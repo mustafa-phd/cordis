@@ -1008,6 +1008,36 @@ impl TopicBuckets {
       Self::Multi { total, map } => { let c = map.get_mut(&priority)?; let r = Self::remove_from_chain(c, entry)?; *total = total.saturating_sub(1); if c.is_empty() { map.remove(&priority); if map.is_empty() { *s = Self::Empty; } } Some(r) }
     };
   }
+  fn remove_where(&mut self, mut pred: impl FnMut(&HookEntry) -> bool, out: &mut Vec<Arc<HookEntry>>) -> bool {
+    let before = out.len();
+    match self {
+      Self::Empty => {}
+      Self::Single(_, e) if pred(e) => {
+        if let Self::Single(_, e) = std::mem::replace(self, Self::Empty) {
+          out.push(e);
+        }
+      }
+      Self::Single(..) => {}
+      Self::Multi { total, map } => {
+        let mut keys = Vec::new();
+        map.retain(|_, c| {
+          keys.clear();
+          keys.extend(c.iter().filter(|(_, e)| pred(e)).map(|(k, _)| k));
+          for k in keys.drain(..) {
+            if let Some(e) = c.remove(k) {
+              *total = total.saturating_sub(1);
+              out.push(e);
+            }
+          }
+          !c.is_empty()
+        });
+        if map.is_empty() {
+          *self = Self::Empty;
+        }
+      }
+    }
+    out.len() > before
+  }
 }
 #[derive(Default)]
 struct TopicBucket {
@@ -1278,6 +1308,61 @@ impl<K: Eq + Hash + Clone, S> BucketStore<K, S> {
     drop((removed, old_snap));
     hit
   }
+  fn remove_matching_key<Q: ?Sized + Eq + Hash>(
+    &self, key: &Q, pred: impl FnMut(&HookEntry) -> bool, should_prune: impl FnOnce(&S) -> bool, prune: impl FnOnce(Arc<S>) -> Arc<S>,
+  ) -> Vec<Arc<HookEntry>>
+  where
+    K: Borrow<Q>,
+  {
+    let mut removed = Vec::new();
+    let old_snap = {
+      let mut st = lock(&self.state);
+      let Some(dk) = st.buckets.get_key_value(key).map(|(k, _)| k.clone()) else {
+        return removed;
+      };
+      let empty_now = if let Some(bp) = st.buckets.get_mut(key) {
+        if bp.buckets.remove_where(pred, &mut removed) {
+          bp.buckets.is_empty()
+        } else {
+          return removed;
+        }
+      } else {
+        return removed;
+      };
+      if empty_now {
+        st.buckets.remove(key);
+      }
+      st.mark_dirty(dk);
+      self.invalidate_after_remove(&mut st, should_prune, prune)
+    };
+    drop(old_snap);
+    removed
+  }
+  fn remove_matching_all(&self, mut pred: impl FnMut(&HookEntry) -> bool, should_prune: impl FnOnce(&S, &[K]) -> bool, prune: impl FnOnce(Arc<S>, &[K]) -> Arc<S>) -> Vec<Arc<HookEntry>> {
+    let mut removed = Vec::new();
+    let old_snap = {
+      let mut st = lock(&self.state);
+      if st.buckets.is_empty() {
+        return removed;
+      }
+      let mut touched = Vec::new();
+      st.buckets.retain_kv_mut(|k, bp| {
+        if bp.buckets.remove_where(&mut pred, &mut removed) {
+          touched.push(k.clone());
+        }
+        !bp.buckets.is_empty()
+      });
+      if touched.is_empty() {
+        return removed;
+      }
+      for k in &touched {
+        st.mark_dirty(k.clone());
+      }
+      self.invalidate_after_remove(&mut st, |cur| should_prune(cur, &touched), |cur| prune(cur, &touched))
+    };
+    drop(old_snap);
+    removed
+  }
 }
 
 type ShardSnap = SingleOrMap<&'static str, Arc<HookSnap>>;
@@ -1313,6 +1398,29 @@ impl EventShard {
       |mut cur| {
         let next = Arc::make_mut(&mut cur);
         items.iter().for_each(|(name, _, _)| _ = next.remove(*name));
+        if next.is_empty() { Arc::clone(&EMPTY_SHARD_SNAP) } else { cur }
+      },
+    )
+  }
+  fn remove_for_key(&self, name: &str, pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
+    self.store.remove_matching_key(
+      name,
+      pred,
+      |cur| cur.get(name).is_some(),
+      |mut cur| {
+        let next = Arc::make_mut(&mut cur);
+        let _ = next.remove(name);
+        if next.is_empty() { Arc::clone(&EMPTY_SHARD_SNAP) } else { cur }
+      },
+    )
+  }
+  fn remove_matching(&self, pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
+    self.store.remove_matching_all(
+      pred,
+      |cur, keys| keys.iter().any(|k| cur.get(*k).is_some()),
+      |mut cur, keys| {
+        let next = Arc::make_mut(&mut cur);
+        keys.iter().for_each(|k| _ = next.remove(*k));
         if next.is_empty() { Arc::clone(&EMPTY_SHARD_SNAP) } else { cur }
       },
     )
@@ -1619,6 +1727,8 @@ impl WildcardRegistry {
     fn bump_epochs(&self, has_sync: bool) => { if has_sync { s.sync_epoch.fetch_add(1, Ordering::Release); if !Arc::ptr_eq(&s.sync_wild_cache.load(), &EMPTY_WILD_ONLY_CACHE) { s.sync_wild_cache.store(Arc::clone(&EMPTY_WILD_ONLY_CACHE)); } } s.epoch.fetch_add(1, Ordering::Release); };
     fn insert(&self, wk: WildcardKey, priority: i32, entry: Arc<HookEntry>, prepend: bool, max_guard: Option<(usize, u64)>) -> Option<usize> => { let is_sync = entry.is_sync_wildcard(); let c = s.store.insert_with(|_| wk, priority, entry, prepend, max_guard, |wk| HookSlot::Wildcard(wk.clone(), priority)); s.bump_epochs(is_sync); c };
     fn remove_items(&self, items: &[(&WildcardKey, i32, &HookEntry)]) -> bool => s.store.remove_items(items, |_| false, |c| c) && { s.bump_epochs(items.iter().any(|(_, _, e)| e.is_sync_wildcard())); true };
+    fn remove_for_key(&self, wk: &WildcardKey, pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> => { let r = s.store.remove_matching_key(wk, pred, |_| false, |c| c); if !r.is_empty() { s.bump_epochs(r.iter().any(|e| e.is_sync_wildcard())); } r };
+    fn remove_matching(&self, pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> => { let r = s.store.remove_matching_all(pred, |_, _| false, |c, _| c); if !r.is_empty() { s.bump_epochs(r.iter().any(|e| e.is_sync_wildcard())); } r };
   }
   fns! {
     fn apply_key(next: &mut WildcardIndex, wk: &WildcardKey, bucket: Option<&TopicBuckets>) => match wk {
@@ -2121,31 +2231,92 @@ impl EventBus {
     }
     true
   }
+  fn finalize_bulk_removed(&self, removed: Vec<Arc<HookEntry>>, bump_bus_epoch: bool) -> usize {
+    let mut killed = Vec::with_capacity(removed.len());
+    for h in &removed {
+      if h.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD {
+        killed.push(h);
+      }
+    }
+    if killed.is_empty() {
+      drop(removed);
+      return 0;
+    }
+    if bump_bus_epoch {
+      self.dispose_epoch.0.fetch_add(1, Ordering::SeqCst);
+    }
+    for h in &killed {
+      h.clear_abort_sub();
+      h.handler.clear_wildcard();
+      self.delta_live(h.wildcard_kind(), false);
+      if let Some(d) = h.disposable.get().and_then(Weak::upgrade) {
+        let _ = d.dispose_sync_only();
+      }
+    }
+    let count = killed.len();
+    drop(removed);
+    count
+  }
   fn remove_all_listeners(&self, name: Option<&str>, scope: &Scope, only_matching: bool) -> usize {
-    let mut entries = Vec::new();
-    let mut push = |slice: &[Arc<HookEntry>]| entries.extend(slice.iter().filter(|h| h.is_alive() && (!only_matching || h.matches(scope))).cloned());
-    match name {
-      None => self.for_each_bucket(|_, slice| push(slice)),
-      Some(name) => {
-        if let Some(wk) = Self::parse_wild_name(name) {
-          if self.wildcards.has_any() {
-            push(self.wildcards.load_index().bucket(&wk));
-          }
-        } else {
-          self.with_snap(name, (), |snap| push(&snap.entries));
+    if !self.has_any_hooks() {
+      return 0;
+    }
+    if let Some(name) = name {
+      if let Some(wk) = Self::parse_wild_name(name) {
+        if !self.wildcards.has_any() {
+          return 0;
         }
+        let removed = self.wildcards.remove_for_key(&wk, |h| !only_matching || h.matches(scope));
+        if removed.is_empty() {
+          return 0;
+        }
+        let has_sync = removed.iter().any(|h| h.is_sync_wildcard());
+        let count = self.finalize_bulk_removed(removed, true);
+        let _ = self.wildcards.load_index();
+        if count > 0 && has_sync && self.tls_populated.load(Ordering::Acquire) {
+          clear_event_tls_bus(self.id);
+        }
+        return count;
+      }
+      let name_hash = hash_str_const(name);
+      let shard = self.shard_hashed(name_hash);
+      let removed = shard.remove_for_key(name, |h| !only_matching || h.matches(scope));
+      if removed.is_empty() {
+        return 0;
+      }
+      shard.dispose_epoch.fetch_add(1, Ordering::SeqCst);
+      let count = self.finalize_bulk_removed(removed, self.wildcards.has_any());
+      if count > 0 && self.tls_populated.load(Ordering::Acquire) {
+        clear_event_tls_slot(self.id, name_hash);
+      }
+      return count;
+    }
+    let (mut all_removed, mut had_wild) = (Vec::new(), false);
+    for shard in &self.shards {
+      let r = shard.remove_matching(|h| !only_matching || h.matches(scope));
+      if !r.is_empty() {
+        shard.dispose_epoch.fetch_add(1, Ordering::SeqCst);
+        all_removed.extend(r);
       }
     }
-    let mut removed = 0;
-    for h in entries {
-      if self.dispose_hook(&h) {
-        removed += 1;
-        if let Some(d) = h.disposable.get().and_then(Weak::upgrade) {
-          let _ = d.dispose_sync_only();
-        }
+    if self.wildcards.has_any() {
+      let r = self.wildcards.remove_matching(|h| !only_matching || h.matches(scope));
+      if !r.is_empty() {
+        had_wild = true;
+        all_removed.extend(r);
       }
     }
-    removed
+    if all_removed.is_empty() {
+      return 0;
+    }
+    let count = self.finalize_bulk_removed(all_removed, had_wild || self.wildcards.has_any());
+    if had_wild {
+      let _ = self.wildcards.load_index();
+    }
+    if count > 0 && self.tls_populated.load(Ordering::Acquire) {
+      clear_event_tls_bus(self.id);
+    }
+    count
   }
   fn merged_entries_hashed(&self, name_hash: u64, name: &str) -> Option<MergedEntries> {
     if let Some(s) = self.shard_hashed(name_hash).load_snap().get(name).cloned() {
