@@ -546,3 +546,25 @@ fn keygen_atomic_write_refuses_symlinks_and_existing_without_force() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "do-not-overwrite");
   }
 }
+#[cfg(unix)]
+#[test]
+fn sign_and_verify_ledger_preserves_raw_non_utf8_os_bytes() {
+  use std::ffi::OsStr;
+  use std::os::unix::ffi::OsStrExt;
+  let dir = TestProject::new("non-utf8-ledger-sidecar");
+  let kg = gen_key(&dir, "cp", KeygenRole::Checkpoint, None, true).unwrap();
+  let ts = kg.trust_store_path.as_ref().unwrap();
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("boot", blake3_hash(b"non-utf8-entry")).unwrap();
+  let ledger_path = dir.path().join(OsStr::from_bytes(b"audit-\xff-ledger.bin"));
+  std::fs::write(&ledger_path, ledger.to_postcard().unwrap()).unwrap();
+  let expected_sig = cordis_integrity::LedgerCheckpoint::sidecar_path_for(&ledger_path);
+  let signed = cordis_cli::run_sign_ledger_at(&ledger_path, &kg.secret_key_path, None).unwrap();
+  assert_eq!(signed.signature_path, expected_sig);
+  assert_eq!(signed.signature_path.file_name().unwrap().as_bytes(), b"audit-\xff-ledger.bin.sig");
+  assert!(signed.signature_path.is_file());
+  let verified = cordis_cli::run_verify_ledger_at(&ledger_path, None, &[ps(ts)]).unwrap();
+  assert_eq!(verified.signature_path.as_deref(), Some(expected_sig.as_path()));
+  assert_eq!(verified.signer_key_id, Some(kg.key_id));
+  assert_eq!(verified.entry_count, 1);
+}

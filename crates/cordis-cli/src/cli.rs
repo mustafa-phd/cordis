@@ -18,8 +18,8 @@ use std::{
 };
 pub_structs! {
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct CliSyntaxError { command: String, message: String }
-  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct CliOutputOptions { quiet: bool, color: ColorChoice }
-  #[derive(Debug, Clone, Default, PartialEq, Eq)] pub struct GlobalOptions { cwd: Option<PathBuf>, quiet: bool, color: ColorChoice }
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct CliOutputOptions { quiet: bool, verbose: bool, color: ColorChoice }
+  #[derive(Debug, Clone, Default, PartialEq, Eq)] pub struct GlobalOptions { cwd: Option<PathBuf>, quiet: bool, verbose: bool, color: ColorChoice }
   #[derive(Debug, Clone, Copy)] pub struct OptSpec { long: &'static str, short: Option<char>, short_aliases: &'static [char], kind: OptKind, desc: &'static str, values: &'static [&'static str], value_aliases: &'static [&'static str] }
   #[derive(Debug, Clone, Copy)] pub struct CmdSpec { name: &'static str, aliases: &'static [&'static str], subcommands: &'static [&'static str], usage: &'static str, desc: &'static str, options: &'static [OptSpec] }
 }
@@ -43,11 +43,29 @@ fns! {
   fn split_long_opt(tok: &str) -> Option<(&str, Option<&str>)> { tok.strip_prefix("--").map(|rest| rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v)))) }
   pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String { let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") }; if use_color { format!("\x1b[1;31mcordis{p} error:\x1b[0m {msg}\nRun `cordis{p} --help` for usage.") } else { format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.") } }
   impl ColorChoice {
-    pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool { matches!(self, Self::Always) || (matches!(self, Self::Auto) && is_tty && no_color_env.is_none_or(str::is_empty)) }
-    pub fn should_color_stdout(self) -> bool { self.use_color(std::io::IsTerminal::is_terminal(&std::io::stdout()), std::env::var("NO_COLOR").ok().as_deref()) }
-    pub fn should_color_stderr(self) -> bool { self.use_color(std::io::IsTerminal::is_terminal(&std::io::stderr()), std::env::var("NO_COLOR").ok().as_deref()) }
+    pub fn use_color_with_env(self, is_tty: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+      match self {
+        Self::Always => true,
+        Self::Never => false,
+        Self::Auto => {
+          if env("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+            return false;
+          }
+          if env("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0") || env("FORCE_COLOR").is_some_and(|v| !v.is_empty() && v != "0") {
+            return true;
+          }
+          if env("CLICOLOR").as_deref() == Some("0") || env("TERM").as_deref() == Some("dumb") {
+            return false;
+          }
+          is_tty
+        }
+      }
+    }
+    pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool { self.use_color_with_env(is_tty, |k| (k == "NO_COLOR").then(|| no_color_env.map(str::to_owned)).flatten()) }
+    pub fn should_color_stdout(self) -> bool { self.use_color_with_env(std::io::IsTerminal::is_terminal(&std::io::stdout()), |k| std::env::var(k).ok()) }
+    pub fn should_color_stderr(self) -> bool { self.use_color_with_env(std::io::IsTerminal::is_terminal(&std::io::stderr()), |k| std::env::var(k).ok()) }
   }
-  impl GlobalOptions { pub const fn output_options(&self) -> CliOutputOptions { CliOutputOptions { quiet: self.quiet, color: self.color } } }
+  impl GlobalOptions { pub const fn output_options(&self) -> CliOutputOptions { CliOutputOptions { quiet: self.quiet, verbose: self.verbose, color: self.color } } }
   impl OptSpec { pub(crate) fn all_shorts(&self) -> impl Iterator<Item = char> + '_ { self.short.into_iter().chain(self.short_aliases.iter().copied()) } }
   impl CmdOptIndex { #[inline] fn get_short(&self, ch: char) -> Option<usize> { let b = u32::from(ch); (b < 128).then(|| self.by_short[b as usize]).filter(|&i| i != u8::MAX).map(usize::from) } }
 }
@@ -103,6 +121,7 @@ pub(crate) const ROOT_O: &[OptSpec] = &[
   opt!(b "version", Some('v'), ['V'], "Show version"),
   opt!(v "cwd", Some('C'), "dir", "Change working directory"),
   opt!(b "quiet", Some('q'), "Suppress routine informational output"),
+  opt!(b "verbose", None, "Enable verbose diagnostic output"),
   opt!(v "color", None, "when", "Control ANSI color output", ["auto", "always", "never"]),
   H,
 ];
@@ -226,7 +245,7 @@ fn take_opt_val<'a, S: AsRef<str>>(args: &'a [S], i: &mut usize, inline: Option<
   }
 }
 /// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>`, `-q` / `--quiet`,
-/// and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
+/// `--verbose`, and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
 pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
   const COLOR_VALUES: &[&str] = &["auto", "always", "never"];
   let (mut globals, mut out, mut i) = (GlobalOptions::default(), Vec::with_capacity(args.len()), 0);
@@ -249,6 +268,7 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
       match name {
         "cwd" => apply_cwd(&mut globals.cwd, take_opt_val(args, &mut i, inl, "", || "global option `-C`/`--cwd` requires a directory argument".into())?)?,
         "quiet" => (globals.quiet = inl.map_or(Ok(true), |v| parse_bool_val("", "--quiet", v))?, i += 1).0,
+        "verbose" => (globals.verbose = inl.map_or(Ok(true), |v| parse_bool_val("", "--verbose", v))?, i += 1).0,
         "color" => {
           let v = take_opt_val(args, &mut i, inl, "", || "global option `--color` requires a value (expected one of: auto, always, never)".into())?;
           globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, COLOR_VALUES)))?;
@@ -392,7 +412,7 @@ pub fn show_command_list() -> String {
   });
   CACHE.clone()
 }
-pub(crate) const SUBCMD_GLOBAL_O: &[OptSpec] = &[ROOT_O[1], ROOT_O[2], ROOT_O[3]];
+pub(crate) const SUBCMD_GLOBAL_O: &[OptSpec] = &[ROOT_O[1], ROOT_O[2], ROOT_O[3], ROOT_O[4]];
 fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, String)> {
   match (spec.name, sub) {
     ("manifest", "compile") => Some(("Compile a JSON/YAML WASM manifest into postcard binary format", "cordis manifest compile <path> [--out <path>]".into())),

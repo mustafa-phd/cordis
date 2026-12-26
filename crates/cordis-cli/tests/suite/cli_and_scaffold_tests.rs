@@ -1208,6 +1208,9 @@ fn logger_json_output_format_returns_feature_error_without_json_feature() {
     level: 2,
     args: vec![cordis_logger::LogValue::String("hello".into())],
     bindings: Default::default(),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   };
   assert!(cordis_logger::encode_record(cordis_logger::FormatOptions { format: OutputFormat::Json, ..Default::default() }, &msg).unwrap_err().contains("json"));
 }
@@ -1411,5 +1414,75 @@ fn rust_app_scaffold_disables_postcard_default_features_and_cli_formats_errors_a
     assert!(!check_out.status.success(), "invalid config must fail check");
     let check_err = String::from_utf8_lossy(&check_out.stderr);
     assert!(check_err.contains("\x1b[1;31mFAIL\x1b[0m"), "expected ANSI-colored FAIL in check stderr, got: {check_err:?}");
+  }
+}
+#[test]
+fn color_env_precedence_and_global_verbose_flag_and_completions() {
+  let eval = |choice: ColorChoice, is_tty: bool, pairs: &[(&str, &str)]| choice.use_color_with_env(is_tty, |k| pairs.iter().find(|&&(ek, _)| ek == k).map(|&(_, v)| v.to_owned()));
+  // NO_COLOR (non-empty) disables color even if CLICOLOR_FORCE/FORCE_COLOR are set, unless ColorChoice::Always.
+  assert!(!eval(ColorChoice::Auto, true, &[("NO_COLOR", "1")]));
+  assert!(!eval(ColorChoice::Auto, true, &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1"), ("FORCE_COLOR", "1")]));
+  assert!(eval(ColorChoice::Auto, true, &[("NO_COLOR", "")]));
+  assert!(eval(ColorChoice::Always, false, &[("NO_COLOR", "1"), ("TERM", "dumb"), ("CLICOLOR", "0")]));
+  assert!(!eval(ColorChoice::Never, true, &[("CLICOLOR_FORCE", "1"), ("FORCE_COLOR", "1")]));
+  // CLICOLOR_FORCE / FORCE_COLOR force color even when not a TTY or when CLICOLOR=0 / TERM=dumb.
+  assert!(eval(ColorChoice::Auto, false, &[("CLICOLOR_FORCE", "1")]));
+  assert!(eval(ColorChoice::Auto, false, &[("CLICOLOR_FORCE", "yes"), ("TERM", "dumb"), ("CLICOLOR", "0")]));
+  assert!(!eval(ColorChoice::Auto, false, &[("CLICOLOR_FORCE", "0")]));
+  assert!(!eval(ColorChoice::Auto, false, &[("CLICOLOR_FORCE", "")]));
+  assert!(eval(ColorChoice::Auto, false, &[("FORCE_COLOR", "1")]));
+  assert!(eval(ColorChoice::Auto, false, &[("FORCE_COLOR", "true"), ("TERM", "dumb")]));
+  assert!(!eval(ColorChoice::Auto, false, &[("FORCE_COLOR", "0")]));
+  assert!(!eval(ColorChoice::Auto, false, &[("FORCE_COLOR", "")]));
+  // CLICOLOR=0 and TERM=dumb disable color even on a TTY.
+  assert!(!eval(ColorChoice::Auto, true, &[("CLICOLOR", "0")]));
+  assert!(eval(ColorChoice::Auto, true, &[("CLICOLOR", "1")]));
+  assert!(!eval(ColorChoice::Auto, false, &[("CLICOLOR", "1")]));
+  assert!(!eval(ColorChoice::Auto, true, &[("TERM", "dumb")]));
+  assert!(eval(ColorChoice::Auto, true, &[("TERM", "xterm-256color")]));
+  assert!(!eval(ColorChoice::Auto, false, &[("TERM", "xterm-256color")]));
+  // Global --verbose extraction (long-only; -v stays strictly --version).
+  let (g1, r1) = extract_global_options(&sv(&["--verbose", "run", "app.yml"])).unwrap();
+  assert!(g1.verbose && !g1.quiet && r1 == sv(&["run", "app.yml"]));
+  let (g2, r2) = extract_global_options(&sv(&["dev", "--verbose=true", "--quiet"])).unwrap();
+  assert!(g2.verbose && g2.quiet && r2 == sv(&["dev"]));
+  let (g3, r3) = extract_global_options(&sv(&["--verbose=false", "check"])).unwrap();
+  assert!(!g3.verbose && r3 == sv(&["check"]));
+  let (g4, r4) = extract_global_options(&sv(&["-v"])).unwrap();
+  assert!(!g4.verbose && r4 == sv(&["-v"]));
+  assert!(matches!(parse(&["-v"]).unwrap(), CliAction::Output(out) if out.contains(cordis_cli::CORDIS_VERSION)));
+  assert!(matches!(extract_global_options(&sv(&["--verbose=maybe"])), Err(CliError::Syntax(_))));
+  // Help & shell completions include --verbose.
+  assert!(show_command_list().contains("--verbose"));
+  assert!(show_command_help("run").unwrap().contains("--verbose"));
+  assert!(show_command_help("dev").unwrap().contains("--verbose"));
+  for (sh, needle) in [(Shell::Bash, "--verbose"), (Shell::Zsh, "--verbose"), (Shell::Fish, "-l verbose"), (Shell::PowerShell, "--verbose")] {
+    assert!(generate_completions(sh).contains(needle), "completions for {sh:?} missing {needle}");
+  }
+  // WorkerConfig::apply_output_log_level precedence: explicit --log-level > --quiet > --verbose.
+  let mut c_verbose = WorkerConfig::default();
+  c_verbose.apply_output_log_level(cordis_cli::CliOutputOptions { quiet: false, verbose: true, color: ColorChoice::Auto });
+  assert_eq!(c_verbose.log_level.as_deref(), Some("debug"));
+  let mut c_both = WorkerConfig::default();
+  c_both.apply_output_log_level(cordis_cli::CliOutputOptions { quiet: true, verbose: true, color: ColorChoice::Auto });
+  assert_eq!(c_both.log_level.as_deref(), Some("error"));
+  let mut c_explicit = WorkerConfig { log_level: Some("warn".into()), ..WorkerConfig::default() };
+  c_explicit.apply_output_log_level(cordis_cli::CliOutputOptions { quiet: false, verbose: true, color: ColorChoice::Auto });
+  assert_eq!(c_explicit.log_level.as_deref(), Some("warn"));
+  #[cfg(feature = "builder")]
+  {
+    let dir = TestProject::new("cli-color-env-vars");
+    dir.write_file("cordis.yml", "plugins: []\n");
+    let d = dir.path().to_str().unwrap();
+    let f1 = run_bin(&["check", "--color", "auto", "-C", d], &[("FORCE_COLOR", "1")]);
+    assert!(f1.status.success() && String::from_utf8_lossy(&f1.stdout).contains("\x1b["));
+    let f2 = run_bin(&["check", "--color", "auto", "-C", d], &[("CLICOLOR_FORCE", "1")]);
+    assert!(f2.status.success() && String::from_utf8_lossy(&f2.stdout).contains("\x1b["));
+    let f3 = run_bin(&["check", "--color", "auto", "-C", d], &[("FORCE_COLOR", "1"), ("NO_COLOR", "1")]);
+    assert!(f3.status.success() && !String::from_utf8_lossy(&f3.stdout).contains("\x1b["));
+    let f4 = run_bin(&["check", "--color", "auto", "-C", d], &[("FORCE_COLOR", "0"), ("CLICOLOR_FORCE", "0")]);
+    assert!(f4.status.success() && !String::from_utf8_lossy(&f4.stdout).contains("\x1b["));
+    let v_sub = run_bin(&["--verbose", "check", "-C", d], &[]);
+    assert!(v_sub.status.success() && String::from_utf8_lossy(&v_sub.stdout).contains("OK:"));
   }
 }

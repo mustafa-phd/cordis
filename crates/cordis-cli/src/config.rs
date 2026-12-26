@@ -132,6 +132,15 @@ impl_default! {
   };
 }
 impl WorkerConfig {
+  pub fn apply_output_log_level(&mut self, output: crate::cli::CliOutputOptions) {
+    if self.log_level.is_none() {
+      if output.quiet {
+        self.log_level = Some("error".to_owned());
+      } else if output.verbose {
+        self.log_level = Some("debug".to_owned());
+      }
+    }
+  }
   pub(crate) fn validate_plugins(&self) -> Result<(), PluginPolicyError> {
     self.wasm_plugins.iter().try_for_each(|p| validate_wasm_plugin_path(p))?;
     self.plugin_builds.iter().try_for_each(PluginBuildConfig::validate)
