@@ -53,35 +53,33 @@ impl Html {
   #[cold]
   #[inline(never)]
   fn drop_iterative(&mut self) {
-    fn push_non_empty(slot: &mut Html, stack: &mut Vec<Html>) {
+    let push = |slot: &mut Html, st: &mut Vec<Html>| {
       let child = std::mem::replace(slot, Html::Empty);
       if !matches!(child, Html::Empty) {
-        stack.push(child);
+        st.push(child);
       }
-    }
-    fn take_children(node: &mut Html, stack: &mut Vec<Html>) {
-      match node {
-        Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if !v.is_empty() => stack.extend(std::mem::take(v)),
-        Html::Island(island) => {
-          push_non_empty(&mut island.child, stack);
-          if let Some(fb) = island.fallback.as_mut() {
-            push_non_empty(fb, stack);
-          }
+    };
+    let take = |node: &mut Html, st: &mut Vec<Html>| match node {
+      Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if !v.is_empty() => st.extend(std::mem::take(v)),
+      Html::Island(i) => {
+        push(&mut i.child, st);
+        if let Some(fb) = i.fallback.as_mut() {
+          push(fb, st);
         }
-        Html::Suspense(fb, efb, _) => {
-          push_non_empty(fb, stack);
-          if let Some(e) = efb.as_mut() {
-            push_non_empty(e, stack);
-          }
-        }
-        Html::Blocking(Some(e), _) => push_non_empty(e, stack),
-        _ => {}
       }
-    }
+      Html::Suspense(fb, efb, _) => {
+        push(fb, st);
+        if let Some(e) = efb.as_mut() {
+          push(e, st);
+        }
+      }
+      Html::Blocking(Some(e), _) => push(e, st),
+      _ => {}
+    };
     let mut stack = Vec::new();
-    take_children(self, &mut stack);
+    take(self, &mut stack);
     while let Some(mut node) = stack.pop() {
-      take_children(&mut node, &mut stack);
+      take(&mut node, &mut stack);
     }
   }
 }
@@ -117,11 +115,9 @@ impl<T: Into<Html>> From<Vec<T>> for Html {
 pub fn h(tag: &'static str) -> Html {
   Html::Element(tag, Vec::new(), Vec::new())
 }
-
 pub fn raw(s: impl Into<Cow<'static, str>>) -> Html {
   Html::Raw(s.into())
 }
-
 pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
   let css = css.into();
   h("style").child(Html::Raw(match escape_style(&css) {
@@ -129,70 +125,55 @@ pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
     Cow::Owned(s) => Cow::Owned(s),
   }))
 }
-
 pub fn fragment(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
   Html::Fragment(items.into_iter().map(Into::into).collect())
 }
-
 pub fn suspense(fb: impl Into<Html>, c: impl Future<Output = Html> + Send + 'static) -> Html {
   try_suspense(fb, async move { Ok::<Html, SsrError>(c.await) })
 }
-
 pub fn try_suspense<E: Into<SsrError>>(fb: impl Into<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
   try_suspense_with_fallback(fb, None, c)
 }
-
 pub fn try_suspense_with_fallback<E: Into<SsrError>>(loading: impl Into<Html>, error_fallback: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
   Html::Suspense(Box::new(loading.into()), error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
 }
-
 /// Creates a critical blocking async boundary that resolves before HTTP status/headers commit in partially blocked streaming.
 pub fn blocking(c: impl Future<Output = Html> + Send + 'static) -> Html {
   try_blocking(async move { Ok::<Html, SsrError>(c.await) })
 }
-
 /// Creates a fallible critical blocking async boundary that resolves before HTTP status/headers commit in partially blocked streaming.
 pub fn try_blocking<E: Into<SsrError>>(c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
   try_blocking_with_fallback(None, c)
 }
-
 /// Creates a fallible critical blocking async boundary with an optional error fallback node.
 pub fn try_blocking_with_fallback<E: Into<SsrError>>(error_fallback: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
   Html::Blocking(error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
 }
-
 pub fn island(name: impl Into<Cow<'static, str>>, props: Vec<u8>, directive: Option<ClientDirective>, child: impl Into<Html>) -> Html {
   Html::Island(Box::new(Island { name: name.into(), props, directive, module_url: None, child: child.into(), fallback: None }))
 }
-
 #[inline]
 pub fn document(lang: &'static str, head: Html, body: Html) -> Html {
   Html::Fragment(vec![raw("<!doctype html>"), Html::Element("html", vec![(Cow::Borrowed("lang"), Cow::Borrowed(lang))], vec![head, body])])
 }
-
 pub fn head(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
   Html::Head(items.into_iter().map(Into::into).collect())
 }
-
 #[inline]
 pub fn title(text: impl Into<Cow<'static, str>>) -> Html {
   Html::Element("title", Vec::new(), vec![Html::Text(text.into())])
 }
-
 #[inline]
 pub fn charset(enc: impl Into<Cow<'static, str>>) -> Html {
   Html::Element("meta", vec![(Cow::Borrowed("charset"), enc.into())], Vec::new())
 }
-
 #[inline]
 pub fn meta(name: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html {
   Html::Element("meta", vec![(Cow::Borrowed("name"), name.into()), (Cow::Borrowed("content"), content.into())], Vec::new())
 }
-
 pub fn html_attrs() -> Html {
   Html::HtmlAttrs(Vec::new())
 }
-
 pub fn body_attrs() -> Html {
   Html::BodyAttrs(Vec::new())
 }

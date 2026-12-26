@@ -244,7 +244,6 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
   ] {
     assert_eq!(scan_tag_open_with(input, None).ok(), expected, "scan_tag_open_with({input:?})");
   }
-
   for (input, expected) in [
     ("<!-- hello -->after", Some(14)),
     ("<!-- unclosed", None),
@@ -259,7 +258,6 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
   ] {
     assert_eq!(scan_markup_decl(input), expected);
   }
-
   for (src, tag, expected) in [
     ("</STYLE \t>rest", "style", Some(10)),
     ("</style >", "style", Some(9)),
@@ -283,7 +281,6 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
   ] {
     assert_eq!(scan_close_tag(src, tag), expected, "scan_close_tag({src:?}, {tag:?})");
   }
-
   for (src, tag, expected) in [
     ("</Header>rest", "Header", Some(9)),
     ("</Header \t>rest", "Header", Some(11)),
@@ -300,37 +297,38 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
   ] {
     assert_eq!(scan_close_tag_exact(src, tag), expected, "scan_close_tag_exact({src:?}, {tag:?})");
   }
+  use CloseTagScan::{Matched, NoGt, NoMatch};
   for (src, tag, expected) in [
-    ("</DIV>rest", "div", CloseTagScan::Matched(6)),
-    ("</div \t>rest", "div", CloseTagScan::Matched(8)),
-    ("</div \"foo>rest", "div", CloseTagScan::Matched(11)),
-    ("</div 'foo>rest", "div", CloseTagScan::Matched(11)),
-    ("</div a=\"unclosed>rest", "div", CloseTagScan::Matched(18)),
-    ("</div a=\">unclosed", "div", CloseTagScan::Matched(10)),
-    ("</script ' >rest", "script", CloseTagScan::Matched(12)),
-    ("</div \"foo", "div", CloseTagScan::NoGt),
-    ("</div 'foo", "div", CloseTagScan::NoGt),
-    ("</div  unclosed", "div", CloseTagScan::NoGt),
-    ("</DIV/unclosed", "div", CloseTagScan::NoGt),
-    ("</divx>", "div", CloseTagScan::NoMatch),
-    ("</span >rest", "div", CloseTagScan::NoMatch),
-    ("</div", "div", CloseTagScan::NoMatch),
+    ("</DIV>rest", "div", Matched(6)),
+    ("</div \t>rest", "div", Matched(8)),
+    ("</div \"foo>rest", "div", Matched(11)),
+    ("</div 'foo>rest", "div", Matched(11)),
+    ("</div a=\"unclosed>rest", "div", Matched(18)),
+    ("</div a=\">unclosed", "div", Matched(10)),
+    ("</script ' >rest", "script", Matched(12)),
+    ("</div \"foo", "div", NoGt),
+    ("</div 'foo", "div", NoGt),
+    ("</div  unclosed", "div", NoGt),
+    ("</DIV/unclosed", "div", NoGt),
+    ("</divx>", "div", NoMatch),
+    ("</span >rest", "div", NoMatch),
+    ("</div", "div", NoMatch),
   ] {
     assert_eq!(scan_close_tag_status(src, tag), expected, "scan_close_tag_status({src:?}, {tag:?})");
   }
   for (src, tag, expected) in [
-    ("</Div \"foo>rest", "Div", CloseTagScan::Matched(11)),
-    ("</div \"foo>rest", "Div", CloseTagScan::NoMatch),
-    ("</Div \"foo", "Div", CloseTagScan::NoGt),
-    ("</Card>rest", "Card", CloseTagScan::Matched(7)),
-    ("</Card \n>rest", "Card", CloseTagScan::Matched(9)),
-    ("</Card a=\">unclosed", "Card", CloseTagScan::Matched(11)),
-    ("</card>rest", "Card", CloseTagScan::NoMatch),
-    ("</card  unclosed", "Card", CloseTagScan::NoMatch),
-    ("</CardExtra>", "Card", CloseTagScan::NoMatch),
-    ("</Card", "Card", CloseTagScan::NoMatch),
-    ("</Card  unclosed", "Card", CloseTagScan::NoGt),
-    ("</Card/unclosed", "Card", CloseTagScan::NoGt),
+    ("</Div \"foo>rest", "Div", Matched(11)),
+    ("</div \"foo>rest", "Div", NoMatch),
+    ("</Div \"foo", "Div", NoGt),
+    ("</Card>rest", "Card", Matched(7)),
+    ("</Card \n>rest", "Card", Matched(9)),
+    ("</Card a=\">unclosed", "Card", Matched(11)),
+    ("</card>rest", "Card", NoMatch),
+    ("</card  unclosed", "Card", NoMatch),
+    ("</CardExtra>", "Card", NoMatch),
+    ("</Card", "Card", NoMatch),
+    ("</Card  unclosed", "Card", NoGt),
+    ("</Card/unclosed", "Card", NoGt),
   ] {
     assert_eq!(scan_close_tag_exact_status(src, tag), expected, "scan_close_tag_exact_status({src:?}, {tag:?})");
   }
@@ -406,11 +404,10 @@ fn find_raw_tag_close_handles_quotes_comments_and_double_escaped_scripts() {
     "<!-- <script></script> var x = '{payload}'; // -->", "<!-- <script></script> // --></script", "<!--<script", "<script><!--<script", "<!--<script></script", "<script><!--<script></script",
     "<!--<SCRIPT", "<!--<script></SCRIPT", "<!--<script ", "<!--<script></script ", "<!--", "<!---", "<!-->", "--->", "</script", "</script ",
   ] {
-    assert_eq!(find_raw_tag_close(unclosed, "script"), None, "expected None for {unclosed:?}");
-    assert_eq!(find_raw_tag_close(unclosed, "SCRIPT"), None, "expected None for {unclosed:?}");
+    assert_eq!((find_raw_tag_close(unclosed, "script"), find_raw_tag_close(unclosed, "SCRIPT")), (None, None), "expected None for {unclosed:?}");
   }
   for (src, tag) in [("</style", "style"), ("</style ", "style"), ("</textarea", "textarea"), ("</title", "title"), ("</head", "head")] {
-    assert_eq!(find_raw_tag_close(src, tag), None, "expected None for ({src:?}, {tag:?})");
+    assert_eq!(find_raw_tag_close(src, tag), None);
   }
 }
 
@@ -1032,8 +1029,7 @@ fn head_element_security_allowlists_and_css_hardening() {
   ] {
     let el = he_link(rel, "/docs/x");
     let expected = format!(r#"<link rel="{canonical}" href="/docs/x">"#);
-    assert_eq!(render_sync(el.clone().into_html()), expected);
-    assert_eq!(render_head_elements(&[el]), expected);
+    assert_eq!((render_sync(el.clone().into_html()), render_head_elements(&[el])), (expected.clone(), expected));
   }
   for (rel, canonical) in [("dns-prefetch", "dns-prefetch"), ("preconnect", "preconnect")] {
     let same = he_link(rel, "/assets");
@@ -1125,33 +1121,43 @@ fn head_element_security_allowlists_and_css_hardening() {
   blocked.extend(
     ["http-equiv", "refresh", "content-security-policy", "set-cookie", "referrer", "evil:prop", "og:", "og:bad name", "og:title\n", "og:title\0", "", "   "].into_iter().map(|p| he_prop(p, "val")),
   );
-  blocked.extend([
-    he_link("canonical", "relative/no-slash"),
-    he_link("canonical", "/bad path"),
-    he_link("canonical", "mailto:admin@example.com"),
-    he_link("canonical", "tel:+15551234567"),
-    he_link("canonical", "https://example.com/\r\ninject"),
-    he_link("canonical", ""),
-    he_link("preconnect", "https://evil.example"),
-    he_link("dns-prefetch", "https://evil.example"),
-    he_link("preconnect", "//evil.example"),
-    he_charset("utf-7"),
-    he_charset("utf-16"),
-    he_http_equiv("refresh", "0;url=https://evil.test"),
-    he_http_equiv("Set-Cookie", "a=1"),
-    he_http_equiv("Content-Security-Policy", "default-src *"),
-    he_http_equiv("content-type", "text/html; charset=utf-7"),
-    he_preload("https://cdn.example.com/f.woff2", "font", None),
-    he_preload("http://evil.example/a.png", "image", None),
-    he_preload("//evil.com/f.woff2", "font", None),
-    he_preload("/\\evil.com/f.woff2", "font", None),
-    he_preload("/\t/evil.example/a.png", "image", None),
-    he_preload("javascript:alert(1)", "style", Some("")),
-    he_preload("/evil.js", "script", None),
-    he_preload("/doc.html", "document", None),
-    he_preload("/f.woff2", "font", Some("evil")),
-    he_preload("relative-without-slash.png", "image", None),
-  ]);
+  blocked.extend(
+    [
+      ("canonical", "relative/no-slash"),
+      ("canonical", "/bad path"),
+      ("canonical", "mailto:admin@example.com"),
+      ("canonical", "tel:+15551234567"),
+      ("canonical", "https://example.com/\r\ninject"),
+      ("canonical", ""),
+      ("preconnect", "https://evil.example"),
+      ("dns-prefetch", "https://evil.example"),
+      ("preconnect", "//evil.example"),
+    ]
+    .into_iter()
+    .map(|(r, h)| he_link(r, h)),
+  );
+  blocked.extend(["utf-7", "utf-16"].into_iter().map(he_charset));
+  blocked.extend(
+    [("refresh", "0;url=https://evil.test"), ("Set-Cookie", "a=1"), ("Content-Security-Policy", "default-src *"), ("content-type", "text/html; charset=utf-7")]
+      .into_iter()
+      .map(|(k, v)| he_http_equiv(k, v)),
+  );
+  blocked.extend(
+    [
+      ("https://cdn.example.com/f.woff2", "font", None),
+      ("http://evil.example/a.png", "image", None),
+      ("//evil.com/f.woff2", "font", None),
+      ("/\\evil.com/f.woff2", "font", None),
+      ("/\t/evil.example/a.png", "image", None),
+      ("javascript:alert(1)", "style", Some("")),
+      ("/evil.js", "script", None),
+      ("/doc.html", "document", None),
+      ("/f.woff2", "font", Some("evil")),
+      ("relative-without-slash.png", "image", None),
+    ]
+    .into_iter()
+    .map(|(h, a, c)| he_preload(h, a, c)),
+  );
   for el in &blocked {
     assert!(!is_safe_head_element(el), "must reject {el:?}");
   }
@@ -1392,23 +1398,18 @@ fn simd_style_sanitizer_differential_matches_reference_scalar() {
       if c.is_ascii_alphanumeric() || c == b'-' {
         self.wait = 0;
         let n = self.ident_len as usize;
-        if n == 0 && !matches!(c, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v') {
+        if (n == 0 && !matches!(c, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v')) || n >= self.ident.len() {
           self.ident_len = u8::MAX;
           return false;
         }
-        if n < self.ident.len() {
-          self.ident[n] = c;
-          let new_len = n + 1;
-          self.ident_len = new_len as u8;
-          return match new_len {
-            6 => self.at && &self.ident[..6] == b"import",
-            7 => self.at && &self.ident[..7] == b"charset",
-            12 => &self.ident[..12] == b"-moz-binding",
-            _ => false,
-          };
-        }
-        self.ident_len = u8::MAX;
-        return false;
+        self.ident[n] = c;
+        self.ident_len = (n + 1) as u8;
+        return match n + 1 {
+          6 => self.at && &self.ident[..6] == b"import",
+          7 => self.at && &self.ident[..7] == b"charset",
+          12 => &self.ident[..12] == b"-moz-binding",
+          _ => false,
+        };
       }
       self.at = false;
       if self.wait != 0 {
@@ -1418,23 +1419,18 @@ fn simd_style_sanitizer_differential_matches_reference_scalar() {
         if !c.is_ascii_whitespace() {
           self.wait = 0;
         }
-      } else if self.ident_len >= 3 && self.ident_len <= self.ident.len() as u8 {
-        let expected = match self.ident_len {
-          3 if &self.ident[..3] == b"url" => b'(',
-          4 if &self.ident[..4] == b"data" => b':',
-          8 if matches!(&self.ident[..8], b"vbscript" | b"behavior") => b':',
-          9 if &self.ident[..9] == b"image-set" => b'(',
-          10 if &self.ident[..10] == b"javascript" => b':',
-          10 if &self.ident[..10] == b"expression" => b'(',
-          17 if &self.ident[..17] == b"-webkit-image-set" => b'(',
+      } else if (3..=self.ident.len() as u8).contains(&self.ident_len) {
+        let exp = match &self.ident[..self.ident_len as usize] {
+          b"url" | b"image-set" | b"expression" | b"-webkit-image-set" => b'(',
+          b"data" | b"vbscript" | b"behavior" | b"javascript" => b':',
           _ => 0,
         };
-        if expected != 0 {
-          if c == expected {
+        if exp != 0 {
+          if c == exp {
             return true;
           }
           if c.is_ascii_whitespace() {
-            self.wait = expected;
+            self.wait = exp;
           }
         }
       }
@@ -1473,8 +1469,7 @@ fn simd_style_sanitizer_differential_matches_reference_scalar() {
           i += 1 + usize::from(b[i] == b'\r' && b.get(i + 1) == Some(&b'\n'));
           continue;
         } else if b[i].is_ascii_hexdigit() {
-          let end = (i + 6).min(b.len());
-          let mut val = 0u32;
+          let (end, mut val) = ((i + 6).min(b.len()), 0u32);
           while i < end && b[i].is_ascii_hexdigit() {
             let x = b[i];
             val = (val << 4) | u32::from(if x.is_ascii_digit() { x - b'0' } else { x.to_ascii_lowercase() - b'a' + 10 });
@@ -1501,10 +1496,7 @@ fn simd_style_sanitizer_differential_matches_reference_scalar() {
         i += 1;
         c.to_ascii_lowercase()
       };
-      if spaced.feed(ch) {
-        return false;
-      }
-      if has_comment && stripped.feed(ch) {
+      if spaced.feed(ch) || (has_comment && stripped.feed(ch)) {
         return false;
       }
     }
@@ -1512,107 +1504,55 @@ fn simd_style_sanitizer_differential_matches_reference_scalar() {
   }
 
   let pad = ".card-header > .title { color: #1e293b; background: rgb(248, 250, 252); margin: 0 12px; }\n".repeat(2);
-  let cases: Vec<String> = vec![
-    String::new(),
-    "body { color: red; }".into(),
-    "/* license */ body { color: red; }".into(),
-    format!("/* license */ {pad}"),
-    format!("{pad} /* mid comment */ {pad}"),
-    format!("{pad} content: \"/* not a comment */\"; {pad}"),
-    format!("{pad} content: 'unclosed /* comment';"),
-    format!("{pad} content: \"a\\nb\";"),
-    format!("{pad} content: \"a\\\nb\";"),
-    format!("{pad} content: \"a\\\r\nb\";"),
-    format!("{pad} content: \"a\nb\";"),
-    format!("{pad} content: 'a\rb';"),
-    format!("{pad} content: \"a\x0Cb\";"),
-    format!("{pad} a {{ background: u/*x*/rl(x); }}"),
-    format!("{pad} a {{ background: ja/*x*/vascript:alert(1); }}"),
-    format!("{pad} @im/*x*/port 'x.css';"),
-    format!("{pad} @char/*x*/set 'utf-8';"),
-    format!("{pad} a {{ -moz-/*x*/binding: none; }}"),
-    format!("{pad} a {{ background: \\75rl(x); }}"),
-    format!("{pad} a {{ background: \\000075 rl(x); }}"),
-    format!("{pad} a {{ background: url\\28 x); }}"),
-    format!("{pad} a {{ content: \"\\0\"; }}"),
-    format!("{pad} a {{ content: \"ok\\"),
-    format!("{pad} a {{ color: red; }}\\"),
-    format!("{pad} a {{ background: URL \t\n (x); }}"),
-    format!("{pad} a {{ background: IMAGE-SET(x); }}"),
-    format!("{pad} a {{ background: -WebKit-Image-Set (x); }}"),
-    format!("{pad} a {{ width: ExPrEsSiOn(1); }}"),
-    format!("{pad} a {{ behavior : url; }}"),
-    format!("{pad} a {{ content: 'vbscript :1'; }}"),
-    format!("{pad} a {{ content: 'data :text/html'; }}"),
-    format!("{pad} a {{ -MOZ-BINDING: 1; }}"),
-    format!("{pad} a {{ foo-moz-binding: 1; }}"),
-    format!("{pad} a {{ foo-url(1); --data: 2; }}"),
-    format!("{pad} a {{ content: \"a/b/c\"; }} /* * / ** */ body {{ color: #000; }}"),
-    format!("{pad} a {{ content: \"open quote across comment /* still string */ end\"; }}"),
-    format!("{pad} a {{ content: \"open quote across \\\" escaped quote\"; }}"),
-    format!("{pad} /* leading */ a {{ color: red; }} /* url( */ b {{ background: url(x); }}"),
-    format!("{pad} url/*x*/(a)"),
-    format!("{pad} data/*x*/:text/plain,1"),
-    format!("{pad} a {{ color: \0; }}"),
-    "/* comment with \0 */ body { color: red; }".into(),
-    "@@import 'x';".into(),
-    "@-moz-binding: 1;".into(),
-    "a { content: \"url(x)\"; }".into(),
-    "a { content: 'javascript:1'; }".into(),
-    "/* unclosed comment".into(),
-    "a { content: \"unclosed".into(),
-  ];
-
-  for css in &cases {
-    assert_eq!(is_safe_head_element(&he_style(css)), ref_is_safe_css(css), "differential mismatch on CSS: {css:?}");
+  for raw_css in [
+    "", "body { color: red; }", "/* license */ body { color: red; }", "/* comment with \0 */ body { color: red; }", "@@import 'x';", "@-moz-binding: 1;", "a { content: \"url(x)\"; }",
+    "a { content: 'javascript:1'; }", "/* unclosed comment", "a { content: \"unclosed",
+  ] {
+    assert_eq!(is_safe_head_element(&he_style(raw_css)), ref_is_safe_css(raw_css), "differential mismatch on CSS: {raw_css:?}");
+  }
+  for css in [format!("/* license */ {pad}"), format!("{pad} /* mid comment */ {pad}"), format!("{pad} content: \"/* not a comment */\"; {pad}")] {
+    assert_eq!(is_safe_head_element(&he_style(&css)), ref_is_safe_css(&css), "differential mismatch on CSS: {css:?}");
+  }
+  for suffix in [
+    "content: 'unclosed /* comment';", "content: \"a\\nb\";", "content: \"a\\\nb\";", "content: \"a\\\r\nb\";", "content: \"a\nb\";", "content: 'a\rb';", "content: \"a\x0Cb\";",
+    "a { background: u/*x*/rl(x); }", "a { background: ja/*x*/vascript:alert(1); }", "@im/*x*/port 'x.css';", "@char/*x*/set 'utf-8';", "a { -moz-/*x*/binding: none; }",
+    "a { background: \\75rl(x); }", "a { background: \\000075 rl(x); }", "a { background: url\\28 x); }", "a { content: \"\\0\"; }", "a { content: \"ok\\", "a { color: red; }\\",
+    "a { background: URL \t\n (x); }", "a { background: IMAGE-SET(x); }", "a { background: -WebKit-Image-Set (x); }", "a { width: ExPrEsSiOn(1); }", "a { behavior : url; }",
+    "a { content: 'vbscript :1'; }", "a { content: 'data :text/html'; }", "a { -MOZ-BINDING: 1; }", "a { foo-moz-binding: 1; }", "a { foo-url(1); --data: 2; }",
+    "a { content: \"a/b/c\"; } /* * / ** */ body { color: #000; }", "a { content: \"open quote across comment /* still string */ end\"; }", "a { content: \"open quote across \\\" escaped quote\"; }",
+    "/* leading */ a { color: red; } /* url( */ b { background: url(x); }", "url/*x*/(a)", "data/*x*/:text/plain,1", "a { color: \0; }",
+  ] {
+    let css = format!("{pad} {suffix}");
+    assert_eq!(is_safe_head_element(&he_style(&css)), ref_is_safe_css(&css), "differential mismatch on CSS: {css:?}");
   }
 }
 
 #[test]
 fn simd_tag_open_scanner_differential_and_error_offsets() {
-  fn ref_step(st: u8, c: u8) -> u8 {
-    if c.is_ascii_whitespace() {
-      match st {
-        2 => 3,
-        0 | 5 | 6 => 1,
-        _ => st,
-      }
-    } else if matches!(st, 2 | 3) && c == b'=' {
-      4
-    } else if matches!(st, 1 | 3 | 6) {
-      2
-    } else if st == 4 {
-      5
-    } else {
-      st
-    }
-  }
   fn ref_scan_tag_open(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> {
-    let b = s.as_bytes();
-    let (mut p, mut st) = (0usize, 0u8);
+    let (b, mut p, mut st) = (s.as_bytes(), 0usize, 0u8);
     while p < b.len() {
       match b[p] {
-        b'>' => {
-          let sc = st == 6;
-          let end = if sc { p - 1 } else { p };
-          return Ok((&s[..end], &s[p + 1..], sc));
-        }
-        b'/' if st <= 3 => {
-          st = 6;
-          p += 1;
-        }
-        c @ (b'"' | b'\'') if st == 4 => {
-          let off = b[p + 1..].iter().position(|&x| x == c).ok_or(TagOpenError::UnclosedQuote(p))?;
-          p += off + 2;
-          st = 1;
-        }
-        b'{' if brace_hook.is_some() => {
-          let hook = brace_hook.unwrap();
-          p += 2 + hook(&s[p + 1..]).ok_or(TagOpenError::UnbalancedBrace(p))?;
-          st = 1;
-        }
+        b'>' => return Ok((&s[..if st == 6 { p - 1 } else { p }], &s[p + 1..], st == 6)),
+        b'/' if st <= 3 => (st, p) = (6, p + 1),
+        c @ (b'"' | b'\'') if st == 4 => (st, p) = (1, p + 2 + b[p + 1..].iter().position(|&x| x == c).ok_or(TagOpenError::UnclosedQuote(p))?),
+        b'{' if brace_hook.is_some() => (st, p) = (1, p + 2 + brace_hook.unwrap()(&s[p + 1..]).ok_or(TagOpenError::UnbalancedBrace(p))?),
         c => {
-          st = ref_step(st, c);
+          st = if c.is_ascii_whitespace() {
+            match st {
+              2 => 3,
+              0 | 5 | 6 => 1,
+              _ => st,
+            }
+          } else if matches!(st, 2 | 3) && c == b'=' {
+            4
+          } else if matches!(st, 1 | 3 | 6) {
+            2
+          } else if st == 4 {
+            5
+          } else {
+            st
+          };
           p += 1;
         }
       }
@@ -1620,53 +1560,55 @@ fn simd_tag_open_scanner_differential_and_error_offsets() {
     Err(TagOpenError::UnclosedTag)
   }
 
-  let inputs = [
+  for input in [
     ">", "/>", "//>", "///>", "div>", "div/>", "div//>", "div///>", "div a=1/>rest", "div a=1 //>rest", "div a=1 ///>rest", "div a=http://example.com/x=1&y=2/>rest",
     "div a=http://example.com/x=1 />rest", "div a = \"hello > world\" b = 'x=y/>' />tail", "div a=\"unclosed>tail", "div a = 'unclosed", "div {expr} a={nested{1}} />tail", "div a = {unbalanced>tail",
     "div {unbalanced", "div a=x{y}z/>tail", "div=foo>tail", "div = >tail", "div a= >tail", "div a=/>tail", "div a= />tail", "div / / >tail", "div // / >tail", "unclosed tag",
-  ];
-  for input in inputs {
+  ] {
     assert_eq!(scan_tag_open_with(input, None), ref_scan_tag_open(input, None), "no-hook mismatch on {input:?}");
     assert_eq!(scan_tag_open_with(input, Some(find_closing_brace)), ref_scan_tag_open(input, Some(find_closing_brace)), "hook mismatch on {input:?}");
   }
 
-  // Exact error offsets
-  assert_eq!(scan_tag_open_with("div a=\"unclosed", None), Err(TagOpenError::UnclosedQuote(6)));
-  assert_eq!(scan_tag_open_with("div a = 'unclosed", None), Err(TagOpenError::UnclosedQuote(8)));
-  assert_eq!(scan_tag_open_with("div a={unbalanced", Some(find_closing_brace)), Err(TagOpenError::UnbalancedBrace(6)));
-  assert_eq!(scan_tag_open_with("div {unbalanced", Some(find_closing_brace)), Err(TagOpenError::UnbalancedBrace(4)));
+  for (inp, hook, err) in [
+    ("div a=\"unclosed", None, TagOpenError::UnclosedQuote(6)),
+    ("div a = 'unclosed", None, TagOpenError::UnclosedQuote(8)),
+    ("div a={unbalanced", Some(find_closing_brace as fn(&str) -> Option<usize>), TagOpenError::UnbalancedBrace(6)),
+    ("div {unbalanced", Some(find_closing_brace), TagOpenError::UnbalancedBrace(4)),
+  ] {
+    assert_eq!(scan_tag_open_with(inp, hook), Err(err));
+  }
 
-  // find_closing_brace & scan_unquoted_bytes edge cases (including 64-byte hybrid boundary)
-  assert_eq!(find_closing_brace(r#"a + "}" + { b: '\"' } + '\\'}rest"#), Some(28));
-  assert_eq!(find_closing_brace(r#""unclosed\"#), None);
-  assert_eq!(find_closing_brace(r#""escaped\\"}rest"#), Some(11));
-  let b63_esc = format!("{}\"a\\\"", "x".repeat(60));
-  assert_eq!(find_closing_brace(&format!("{b63_esc}still_in_quote\"}}tail")), Some(b63_esc.len() + 15));
-  let b60_span = format!("{}\"open_before_64}}close_after_64\"}}tail", "x".repeat(60));
-  assert_eq!(find_closing_brace(&b60_span), Some(b60_span.len() - 5));
-  let b60_unclosed = format!("{}\"unclosed_across_64_boundary}}", "x".repeat(60));
-  assert_eq!(find_closing_brace(&b60_unclosed), None);
-  let b63_trail_bs = format!("{}\"a\\", "x".repeat(60));
-  assert_eq!(find_closing_brace(&b63_trail_bs), None);
+  let (b63_esc, b60_span, b60_unclosed, b63_trail_bs) = (
+    format!("{}\"a\\\"", "x".repeat(60)),
+    format!("{}\"open_before_64}}close_after_64\"}}tail", "x".repeat(60)),
+    format!("{}\"unclosed_across_64_boundary}}", "x".repeat(60)),
+    format!("{}\"a\\", "x".repeat(60)),
+  );
+  for (inp, exp) in [
+    (r#"a + "}" + { b: '\"' } + '\\'}rest"#, Some(28)),
+    (r#""unclosed\"#, None),
+    (r#""escaped\\"}rest"#, Some(11)),
+    (&format!("{b63_esc}still_in_quote\"}}tail"), Some(b63_esc.len() + 15)),
+    (&b60_span, Some(b60_span.len() - 5)),
+    (&b60_unclosed, None),
+    (&b63_trail_bs, None),
+  ] {
+    assert_eq!(find_closing_brace(inp), exp);
+  }
   assert_eq!(scan_unquoted_bytes(br#""skip:x" 'skip\'s:y' target:here"#, |_, b| b == b':'), Some(27));
   assert_eq!(scan_unquoted_bytes(br#""unclosed\"#, |_, b| b == b'u'), None);
 
-  // scan_html_attr_with unquoted lookup table edge cases
   let attr_src = "href=https://a.com/x?k=v&c=1}/>rest";
   let a = scan_html_attr_with(attr_src, 0, attr_src.len(), |_, _| Ok(None)).unwrap().unwrap();
-  assert_eq!(a.name, "href");
-  assert_eq!(a.val, Some((5, None, 5, 29)));
+  assert_eq!((a.name, a.val), ("href", Some((5, None, 5, 29))));
   assert_eq!(scan_html_attr_with("a=x\"y>", 0, 6, |_, _| Ok(None)), Ok(Some(HtmlAttr { name: "a", after_name: 1, val: Some((2, None, 2, 5)), next: 5 })));
   assert_eq!(scan_html_attr_with("a=x{bad>", 0, 8, |_, _| Err(())), Err(AttrScanError::UnbalancedBrace(3)));
 
-  // SWAR exactness on adjacent bytes (e.g. &' in text, "# in attr, <= in text) across all 8-byte alignments
   for pad_len in 0..8 {
     let p = "a".repeat(pad_len);
     assert_eq!(escape_text(&format!("{p}<script>\"&'</script>")).as_ref(), format!("{p}&lt;script&gt;\"&amp;'&lt;/script&gt;"));
     assert_eq!(escape_text(&format!("{p}<=&'")).as_ref(), format!("{p}&lt;=&amp;'"));
-    let mut attr_out = String::new();
-    write_escaped_attr(&format!("{p}\"#&'<>"), &mut attr_out);
-    assert_eq!(attr_out, format!("{p}&quot;#&amp;&#39;&lt;&gt;"));
+    assert_attr_esc(&format!("{p}\"#&'<>"), &format!("{p}&quot;#&amp;&#39;&lt;&gt;"));
   }
 }
 
@@ -1711,14 +1653,8 @@ fn swar_adjacent_borrow_pairs_chunk_boundaries_long_inputs_and_utf8() {
 
 #[test]
 fn swar_le_word_decoding_avoids_big_endian_cross_byte_borrow() {
-  // Exercise real cordis_ssr production SWAR escaping on counterexample 8-byte chunks where byte i is
-  // (target + 1) and byte i+1 is target — inputs that trigger cross-byte borrows under naive BE/Mycroft
-  // decoding — across all 8-byte alignment offsets (0..=8) and with multi-word prefixes/suffixes.
   for pad in 0..=8 {
-    let pre = "a".repeat(pad);
-    let suf = "b".repeat(8 - pad);
-
-    // 1. HTML text SWAR: '&' (0x26) preceded by '\'' (0x27), '<' (0x3C) preceded by '=' (0x3D), '>' (0x3E) preceded by '?' (0x3F).
+    let (pre, suf) = ("a".repeat(pad), "b".repeat(8 - pad));
     for (chunk, expected) in [
       ("'&      ", "'&amp;      "),
       ("=<      ", "=&lt;      "),
@@ -1728,17 +1664,10 @@ fn swar_le_word_decoding_avoids_big_endian_cross_byte_borrow() {
       ("      =<", "      =&lt;"),
       ("      ?>", "      ?&gt;"),
     ] {
-      let input = format!("{pre}{chunk}{suf}");
-      let want = format!("{pre}{expected}{suf}");
-      assert_eq!(escape_text(&input).as_ref(), want, "escape_text mismatch at pad={pad} for {chunk:?}");
-      let mut buf = String::new();
-      write_escaped_text(&input, &mut buf);
-      assert_eq!(buf, want, "write_escaped_text mismatch at pad={pad} for {chunk:?}");
-      let rendered = render_sync(h("p").text(input));
-      assert_eq!(rendered, format!("<p>{want}</p>"), "render_sync text mismatch at pad={pad} for {chunk:?}");
+      let (input, want) = (format!("{pre}{chunk}{suf}"), format!("{pre}{expected}{suf}"));
+      assert_esc(escape_text, write_escaped_text, &input, &want);
+      assert_eq!(render_sync(h("p").text(input)), format!("<p>{want}</p>"));
     }
-
-    // 2. HTML attribute SWAR: '"' (0x22) preceded by '#' (0x23), '\'' (0x27) preceded by '(' (0x28), '&' preceded by '\''.
     for (chunk, expected) in [
       ("#\"      ", "#&quot;      "),
       ("('      ", "(&#39;      "),
@@ -1748,22 +1677,14 @@ fn swar_le_word_decoding_avoids_big_endian_cross_byte_borrow() {
       ("      #\"", "      #&quot;"),
       ("      ('", "      (&#39;"),
     ] {
-      let input = format!("{pre}{chunk}{suf}");
-      let want = format!("{pre}{expected}{suf}");
-      let mut buf = String::new();
-      write_escaped_attr(&input, &mut buf);
-      assert_eq!(buf, want, "write_escaped_attr mismatch at pad={pad} for {chunk:?}");
-      let rendered = render_sync(h("div").attr("title", input));
-      assert_eq!(rendered, format!("<div title=\"{want}\"></div>"), "render_sync attr mismatch at pad={pad} for {chunk:?}");
+      let (input, want) = (format!("{pre}{chunk}{suf}"), format!("{pre}{expected}{suf}"));
+      assert_attr_esc(&input, &want);
+      assert_eq!(render_sync(h("div").attr("title", input)), format!("<div title=\"{want}\"></div>"));
     }
-
-    // 3. Script JSON SWAR: '&' preceded by '\'' followed by multibyte UTF-8, '<' preceded by '=', U+2028/U+2029 (0xE2) preceded by 0xE3 (Japanese UTF-8).
     for (chunk, expected) in
       [("'&\u{00e9}    ", "'\\u0026\u{00e9}    "), ("=<      ", "=\\u003c      "), ("?>      ", "?\\u003e      "), ("\u{3042}\u{2028} ", "\u{3042}\\u2028 "), ("\u{3042}\u{2029} ", "\u{3042}\\u2029 ")]
     {
-      let input = format!("{pre}{chunk}{suf}");
-      let want = format!("{pre}{expected}{suf}");
-      assert_eq!(escape_script_json(&input).as_ref(), want, "escape_script_json mismatch at pad={pad} for {chunk:?}");
+      assert_eq!(escape_script_json(&format!("{pre}{chunk}{suf}")).as_ref(), format!("{pre}{expected}{suf}"));
     }
   }
 }
@@ -1883,209 +1804,146 @@ fn unicode_whitespace_fragment_ids_and_sanitize_url_slice() {
   for allowed in ["card-1", "section_main", "user\u{00A0}profile", "my-location", "item-42"] {
     assert!(!is_blocked_fragment_id(allowed), "expected allowed fragment id for {allowed:?}");
   }
-
-  assert_eq!(sanitize_url_slice("https://example.com/a?b=1"), "https://example.com/a?b=1");
-  assert_eq!(sanitize_url_slice("http://example.com/a"), "http://example.com/a");
-  assert_eq!(sanitize_url_slice("/relative/path"), "/relative/path");
-  assert_eq!(sanitize_url_slice("#anchor"), "#anchor");
-  assert_eq!(sanitize_url_slice("mailto:user@example.com"), "mailto:user@example.com");
-  assert_eq!(sanitize_url_slice(""), "");
-  assert_eq!(sanitize_url_slice("   \t\n"), "");
-  assert_eq!(sanitize_url_slice("javascript:alert(1)"), "about:blank");
-  assert_eq!(sanitize_url_slice("  \tJaVaScRiPt:alert(1)"), "about:blank");
-  assert_eq!(sanitize_url_slice("vbscript:msgbox(1)"), "about:blank");
-  assert_eq!(sanitize_url_slice("data:text/html,<script>1</script>"), "about:blank");
-  assert_eq!(sanitize_url_slice("//evil.example/x"), "about:blank");
-  assert_eq!(sanitize_url_slice("/\\evil.example/x"), "about:blank");
+  for (inp, exp) in [
+    ("https://example.com/a?b=1", "https://example.com/a?b=1"),
+    ("http://example.com/a", "http://example.com/a"),
+    ("/relative/path", "/relative/path"),
+    ("#anchor", "#anchor"),
+    ("mailto:user@example.com", "mailto:user@example.com"),
+    ("", ""),
+    ("   \t\n", ""),
+    ("javascript:alert(1)", "about:blank"),
+    ("  \tJaVaScRiPt:alert(1)", "about:blank"),
+    ("vbscript:msgbox(1)", "about:blank"),
+    ("data:text/html,<script>1</script>", "about:blank"),
+    ("//evil.example/x", "about:blank"),
+    ("/\\evil.example/x", "about:blank"),
+  ] {
+    assert_eq!(sanitize_url_slice(inp), exp);
+  }
 }
 
 #[test]
 fn write_escaped_empty_buffer_192_byte_threshold_and_capacity_boundaries() {
   for len in [1, 16, 191, 192, 193, 512] {
-    let mut text_in = "a".repeat(len);
-    text_in.replace_range(len - 1..len, "&");
+    let text_in = format!("{}&", "a".repeat(len - 1));
     let text_expected = format!("{}&amp;", "a".repeat(len - 1));
-
-    // Pre-allocated empty buffer with exact max_len capacity (hits Vec<u8> fast path for len <= 192, String SWAR for len > 192)
-    let mut buf = String::with_capacity(len * 5);
-    write_escaped_text(&text_in, &mut buf);
-    assert_eq!(buf, text_expected, "text exact-cap mismatch for len={len}");
-
-    // Empty buffer with insufficient capacity (must fall through to String SWAR loop cleanly)
-    let mut under_cap = String::with_capacity(len);
-    write_escaped_text(&text_in, &mut under_cap);
-    assert_eq!(under_cap, text_expected, "text under-cap mismatch for len={len}");
-
-    // Zero-capacity empty buffer
-    let mut zero_cap = String::new();
-    write_escaped_text(&text_in, &mut zero_cap);
-    assert_eq!(zero_cap, text_expected, "text zero-cap mismatch for len={len}");
-
-    let mut attr_in = "b".repeat(len);
-    attr_in.replace_range(0..1, "'");
-    if len > 1 {
-      attr_in.replace_range(len - 1..len, "\"");
+    for cap in [len * 5, len, 0] {
+      let mut buf = String::with_capacity(cap);
+      write_escaped_text(&text_in, &mut buf);
+      assert_eq!(buf, text_expected, "text cap={cap} len={len}");
     }
-    let attr_expected = if len == 1 { "&#39;".to_owned() } else { format!("&#39;{}&quot;", "b".repeat(len - 2)) };
-
-    let mut abuf = String::with_capacity(len * 6);
-    write_escaped_attr(&attr_in, &mut abuf);
-    assert_eq!(abuf, attr_expected, "attr exact-cap mismatch for len={len}");
-
-    let mut a_under = String::with_capacity(len * 6 - 1);
-    write_escaped_attr(&attr_in, &mut a_under);
-    assert_eq!(a_under, attr_expected, "attr under-cap mismatch for len={len}");
-
-    let mut a_zero = String::new();
-    write_escaped_attr(&attr_in, &mut a_zero);
-    assert_eq!(a_zero, attr_expected, "attr zero-cap mismatch for len={len}");
+    let attr_in = if len == 1 { "'".into() } else { format!("'{}\"", "b".repeat(len - 2)) };
+    let attr_expected = if len == 1 { "&#39;".into() } else { format!("&#39;{}&quot;", "b".repeat(len - 2)) };
+    for cap in [len * 6, len * 6 - 1, 0] {
+      let mut abuf = String::with_capacity(cap);
+      write_escaped_attr(&attr_in, &mut abuf);
+      assert_eq!(abuf, attr_expected, "attr cap={cap} len={len}");
+    }
   }
 }
 
 #[test]
 fn inline_style_attribute_strict_css_sanitization() {
-  use cordis_ssr::{body_attrs, html_attrs, is_safe_css, is_style_attr, sanitize_style_attr, visit_sanitized_style_attr};
-
   assert!(is_style_attr("style") && is_style_attr("STYLE") && is_style_attr("Style"));
   assert!(!is_style_attr("class") && !is_style_attr("data-style"));
-
-  // Legitimate inline styles pass validation and are HTML-attribute-escaped.
-  let safe_cases = [
-    "color: red; font-weight: 600", "display: flex; gap: 0.5rem; align-items: center", "background-color: #fafafa; border: 1px solid rgba(0, 0, 0, 0.1)", "content: \"hello 'world'\"",
-    "width: calc(100% - 2rem); z-index: 10",
-  ];
-  for css in safe_cases {
-    assert!(is_safe_css(css), "expected safe CSS: {css}");
-    assert_eq!(sanitize_style_attr(css), Some(css));
+  let visit_style = |css: &str| {
     let mut visited = String::new();
     visit_sanitized_style_attr::<()>(css, |s| {
       visited.push_str(s);
       Ok(())
     })
     .unwrap();
-    assert_eq!(visited, css);
+    visited
+  };
+  for css in [
+    "color: red; font-weight: 600", "display: flex; gap: 0.5rem; align-items: center", "background-color: #fafafa; border: 1px solid rgba(0, 0, 0, 0.1)", "content: \"hello 'world'\"",
+    "width: calc(100% - 2rem); z-index: 10",
+  ] {
+    assert!(is_safe_css(css) && sanitize_style_attr(css) == Some(css) && visit_style(css) == css);
     let rendered = render_sync(h("div").attr("style", css).text("ok"));
     assert!(rendered.starts_with("<div style=\"") && rendered.ends_with(">ok</div>"), "safe style dropped: {rendered}");
   }
   assert_eq!(render_sync(h("div").attr("style", "content: \"a\"")), "<div style=\"content: &quot;a&quot;\"></div>");
-
-  // Malicious CSS payloads (exfiltration, script execution, UI redressing, escapes, comment-splitting, NUL, unclosed) are dropped.
-  let malicious_cases = [
+  for bad in [
     "background: url(https://evil.example/leak?c=1)", "background-image: URL('https://evil.example/x.png')", "background: u/**/rl(https://evil.example/split)",
     "background: \\75rl(https://evil.example/esc)", "background: \\75\\72\\6c(https://evil.example/hex)", "width: expression(alert(1))", "width: EXPR/**/ESSION(alert(1))",
     "@import url(https://evil.example/a.css);", "@charset \"utf-7\";", "-moz-binding: url(https://evil.example/xbl#xss)", "behavior: url(xss.htc)", "background-image: image-set(url(a.png) 1x)",
     "background-image: -webkit-image-set(url(a.png) 1x)", "background: javascript:alert(1)", "background: vbscript:msgbox(1)", "background: data:text/html,<script>alert(1)</script>",
     "color: red; /* unclosed comment", "content: \"unclosed string", "content: \"line1\nline2\"", "color:\0red",
-  ];
-  for bad in malicious_cases {
-    assert!(!is_safe_css(bad), "expected unsafe CSS to be rejected: {bad:?}");
-    assert_eq!(sanitize_style_attr(bad), None, "sanitize_style_attr must reject: {bad:?}");
-    let mut visited = String::new();
-    visit_sanitized_style_attr::<()>(bad, |s| {
-      visited.push_str(s);
-      Ok(())
-    })
-    .unwrap();
-    assert!(visited.is_empty(), "visit_sanitized_style_attr must emit nothing for: {bad:?}");
+  ] {
+    assert!(!is_safe_css(bad) && sanitize_style_attr(bad).is_none() && visit_style(bad).is_empty(), "must reject: {bad:?}");
     for attr_name in ["style", "STYLE", "Style"] {
-      let rendered = render_sync(h("div").attr(attr_name, bad).attr("class", "keep").text("ok"));
-      assert_eq!(rendered, "<div class=\"keep\">ok</div>", "unsafe {attr_name} leaked for {bad:?}: {rendered}");
+      assert_eq!(render_sync(h("div").attr(attr_name, bad).attr("class", "keep").text("ok")), "<div class=\"keep\">ok</div>");
     }
   }
-
-  // Root attr hoisting (html_attrs / body_attrs) also sanitizes inline style attributes.
-  let root_doc = crate::doc(
+  let root_out = render_sync(crate::doc(
     [h("title").text("Style")],
     [html_attrs().attr("style", "background: url(https://evil.example/html)").attr("data-ok", "1"), body_attrs().attr("style", "color: #111").attr("class", "app"), h("p").text("hi")],
-  );
-  let root_out = render_sync(root_doc);
-  assert!(root_out.contains("<html lang=\"en\" data-ok=\"1\">"), "unsafe html style must be dropped: {root_out}");
-  assert!(root_out.contains("<body style=\"color: #111\" class=\"app\">"), "safe body style must be kept: {root_out}");
+  ));
+  assert!(root_out.contains("<html lang=\"en\" data-ok=\"1\">") && root_out.contains("<body style=\"color: #111\" class=\"app\">"));
 }
 
 #[test]
 fn html5_unquoted_attr_quotes_preserve_trailing_attrs_and_foreign_breakouts() {
-  use cordis_ssr::{body_attrs, html_attrs};
-
-  // 1. Root tag attribute splicing preserves trailing attributes after unquoted values containing `"` or `'`.
-  let raw_dq = raw("<!doctype html><html data-x=a\"b lang=\"en\" data-h=\"keep\"><head><title>T</title></head><body data-y=c'd class=\"orig\" data-b=\"keep\"><p>ok</p></body></html>");
-  let spliced = render_sync(fragment([raw_dq, html_attrs().attr("dir", "ltr"), body_attrs().attr("class", "extra").attr("data-added", "1")]));
-  assert!(spliced.contains("data-x=\"a&quot;b\""), "unquoted double-quote attr preserved: {spliced}");
-  assert!(spliced.contains("lang=\"en\"") && spliced.contains("data-h=\"keep\"") && spliced.contains("dir=\"ltr\""), "trailing html attrs preserved: {spliced}");
-  assert!(spliced.contains("data-y=\"c&#39;d\""), "unquoted single-quote attr preserved: {spliced}");
-  assert!(spliced.contains("class=\"orig extra\"") && spliced.contains("data-b=\"keep\"") && spliced.contains("data-added=\"1\""), "trailing body attrs preserved: {spliced}");
-
-  // 2. Foreign namespace breakout on <font> works when preceded by an unquoted attr containing quotes.
-  let svg_font_raw = raw("<!doctype html><html><head><svg><font data-x=a\"b color=red></head><body><p>ok</p></body></html>");
-  let svg_font_out = render_sync(fragment([svg_font_raw, Html::Head(vec![meta("description", "hoisted")])]));
-  let meta_pos = svg_font_out.find("<meta name=\"description\" content=\"hoisted\">").expect("hoisted meta");
-  let head_close = svg_font_out.find("</head>").expect("head close");
-  assert!(meta_pos < head_close, "hoisted head must splice before </head> after <svg><font data-x=a\"b color=red>: {svg_font_out}");
-
-  // 3. MathML <annotation-xml> HTML integration point works when preceded by an unquoted attr containing quotes.
-  let math_ann_raw = raw("<!doctype html><html><head><math><annotation-xml data-x=a'b encoding=text/html></head></annotation-xml></math><body><p>ok</p></body></html>");
-  let math_ann_out = render_sync(fragment([math_ann_raw, Html::Head(vec![meta("robots", "noindex")])]));
-  let robots_pos = math_ann_out.find("<meta name=\"robots\" content=\"noindex\">").expect("hoisted robots");
-  let math_head_close = math_ann_out.find("</head>").expect("head close");
-  assert!(robots_pos < math_head_close, "hoisted head must splice before </head> inside <annotation-xml data-x=a'b encoding=text/html>: {math_ann_out}");
+  let spliced = render_sync(fragment([
+    raw("<!doctype html><html data-x=a\"b lang=\"en\" data-h=\"keep\"><head><title>T</title></head><body data-y=c'd class=\"orig\" data-b=\"keep\"><p>ok</p></body></html>"),
+    html_attrs().attr("dir", "ltr"),
+    body_attrs().attr("class", "extra").attr("data-added", "1"),
+  ]));
+  for want in ["data-x=\"a&quot;b\"", "lang=\"en\"", "data-h=\"keep\"", "dir=\"ltr\"", "data-y=\"c&#39;d\"", "class=\"orig extra\"", "data-b=\"keep\"", "data-added=\"1\""] {
+    assert!(spliced.contains(want), "missing {want}: {spliced}");
+  }
+  for (raw_doc, head_el, expected_meta) in [
+    ("<!doctype html><html><head><svg><font data-x=a\"b color=red></head><body><p>ok</p></body></html>", meta("description", "hoisted"), "<meta name=\"description\" content=\"hoisted\">"),
+    (
+      "<!doctype html><html><head><math><annotation-xml data-x=a'b encoding=text/html></head></annotation-xml></math><body><p>ok</p></body></html>",
+      meta("robots", "noindex"),
+      "<meta name=\"robots\" content=\"noindex\">",
+    ),
+  ] {
+    let out = render_sync(fragment([raw(raw_doc), Html::Head(vec![head_el])]));
+    assert!(out.find(expected_meta).expect("meta") < out.find("</head>").expect("head close"), "wrong splice: {out}");
+  }
 }
 
 #[test]
 fn escape_non_empty_buffers_multibyte_utf8_and_dense_dirty_payloads() {
-  // 1. Non-empty pre-populated buffers of varying sizes (small, <=192, >192)
-  for prefix in ["<p>", "x".repeat(64).as_str(), "y".repeat(256).as_str()] {
-    let dirty_text = "é<&>日本語&<🚀>—&";
+  let check_prefixed = |prefix: &str, input: &str, writer: fn(&str, &mut String), expected_suffix: &str| {
     let mut buf = String::from(prefix);
-    write_escaped_text(dirty_text, &mut buf);
-    assert_eq!(buf, format!("{prefix}é&lt;&amp;&gt;日本語&amp;&lt;🚀&gt;—&amp;"));
-
-    let dirty_attr = "café\"'&<>🚀\"'&";
-    let mut abuf = String::from(prefix);
-    write_escaped_attr(dirty_attr, &mut abuf);
-    assert_eq!(abuf, format!("{prefix}café&quot;&#39;&amp;&lt;&gt;🚀&quot;&#39;&amp;"));
+    writer(input, &mut buf);
+    assert_eq!(buf, format!("{prefix}{expected_suffix}"));
+  };
+  for prefix in ["<p>", "x".repeat(64).as_str(), "y".repeat(256).as_str()] {
+    check_prefixed(prefix, "é<&>日本語&<🚀>—&", write_escaped_text, "é&lt;&amp;&gt;日本語&amp;&lt;🚀&gt;—&amp;");
+    check_prefixed(prefix, "café\"'&<>🚀\"'&", write_escaped_attr, "café&quot;&#39;&amp;&lt;&gt;🚀&quot;&#39;&amp;");
   }
-
-  // 2. Dense dirty inputs that expand 5x-6x beyond input length
-  let dense_text = "&<>".repeat(80);
-  let esc_t = escape_text(&dense_text);
-  assert_eq!(esc_t.as_ref(), "&amp;&lt;&gt;".repeat(80));
-  let mut tbuf = String::from("pre:");
-  write_escaped_text(&dense_text, &mut tbuf);
-  assert_eq!(tbuf, format!("pre:{}", "&amp;&lt;&gt;".repeat(80)));
-
-  let dense_attr = "\"'&<>".repeat(64);
-  let esc_a = escape_attr(&dense_attr);
-  assert_eq!(esc_a.as_ref(), "&quot;&#39;&amp;&lt;&gt;".repeat(64));
-  let mut abuf = String::from("pre:");
-  write_escaped_attr(&dense_attr, &mut abuf);
-  assert_eq!(abuf, format!("pre:{}", "&quot;&#39;&amp;&lt;&gt;".repeat(64)));
-
-  let dense_json = "<>&\u{2028}\u{2029}é🚀—".repeat(40);
-  let esc_j = escape_script_json(&dense_json);
-  assert_eq!(esc_j.as_ref(), r"\u003c\u003e\u0026\u2028\u2029é🚀—".repeat(40));
+  let (dense_text, want_text) = ("&<>".repeat(80), "&amp;&lt;&gt;".repeat(80));
+  assert_eq!(escape_text(&dense_text).as_ref(), want_text);
+  check_prefixed("pre:", &dense_text, write_escaped_text, &want_text);
+  let (dense_attr, want_attr) = ("\"'&<>".repeat(64), "&quot;&#39;&amp;&lt;&gt;".repeat(64));
+  assert_eq!(escape_attr(&dense_attr).as_ref(), want_attr);
+  check_prefixed("pre:", &dense_attr, write_escaped_attr, &want_attr);
+  assert_eq!(escape_script_json(&"<>&\u{2028}\u{2029}é🚀—".repeat(40)).as_ref(), r"\u003c\u003e\u0026\u2028\u2029é🚀—".repeat(40));
 }
 
 #[test]
 fn write_escaped_nonempty_large_utf8_and_root_attr_entity_preservation() {
-  use cordis_ssr::{body_attrs, html_attrs, write_escaped_attr, write_escaped_text};
-
-  // 1. Non-empty buffers and >192-byte UTF-8 payloads match escape_text / escape_attr exactly.
   let long_utf8 = "Café — 日本語 & <tag attr=\"val\" 'single'> ".repeat(12);
   assert!(long_utf8.len() > 192);
-  let mut text_buf = String::from("<p>prefix:");
-  write_escaped_text(&long_utf8, &mut text_buf);
-  assert_eq!(text_buf, format!("<p>prefix:{}", escape_text(&long_utf8)));
+  let (mut tbuf, mut abuf) = (String::from("<p>prefix:"), String::from("<div data-x=\"prefix:"));
+  write_escaped_text(&long_utf8, &mut tbuf);
+  write_escaped_attr(&long_utf8, &mut abuf);
+  assert_eq!(tbuf, format!("<p>prefix:{}", escape_text(&long_utf8)));
+  assert_eq!(abuf, format!("<div data-x=\"prefix:{}", escape_attr(&long_utf8)));
 
-  let mut attr_buf = String::from("<div data-x=\"prefix:");
-  write_escaped_attr(&long_utf8, &mut attr_buf);
-  assert_eq!(attr_buf, format!("<div data-x=\"prefix:{}", escape_attr(&long_utf8)));
-
-  // 2. Root tag attribute splicing preserves valid HTML named/numeric entities without double-escaping,
-  //    while still escaping raw '&' / quotes and blocking unsafe style/event/id attributes.
-  let raw_doc = raw(
-    r#"<!doctype html><html lang="en" data-copy="&copy; 2026 &mdash; A & B &nbsp; &#169; &#x2014; &amp;copy;" onclick="alert(1)" style="background:url(javascript:alert(1))"><head><title>E</title></head><body class="a&nbsp;b" title="Tom &amp; Jerry &copy;" id="cordis-s-0" style="color: red"><p>ok</p></body></html>"#,
-  );
-  let out = render_sync(fragment([raw_doc, html_attrs().attr("dir", "ltr"), body_attrs().attr("class", "extra").attr("data-ok", "1")]));
-  assert!(out.contains(r#"<html lang="en" data-copy="&copy; 2026 &mdash; A &amp; B &nbsp; &#169; &#x2014; &amp;copy;" dir="ltr">"#), "html entities/sanitization mismatch: {out}");
-  assert!(out.contains(r#"<body class="a&nbsp;b extra" title="Tom &amp; Jerry &copy;" style="color: red" data-ok="1">"#), "body entities/sanitization mismatch: {out}");
+  let out = render_sync(fragment([
+    raw(
+      r#"<!doctype html><html lang="en" data-copy="&copy; 2026 &mdash; A & B &nbsp; &#169; &#x2014; &amp;copy;" onclick="alert(1)" style="background:url(javascript:alert(1))"><head><title>E</title></head><body class="a&nbsp;b" title="Tom &amp; Jerry &copy;" id="cordis-s-0" style="color: red"><p>ok</p></body></html>"#,
+    ),
+    html_attrs().attr("dir", "ltr"),
+    body_attrs().attr("class", "extra").attr("data-ok", "1"),
+  ]));
+  assert!(out.contains(r#"<html lang="en" data-copy="&copy; 2026 &mdash; A &amp; B &nbsp; &#169; &#x2014; &amp;copy;" dir="ltr">"#));
+  assert!(out.contains(r#"<body class="a&nbsp;b extra" title="Tom &amp; Jerry &copy;" style="color: red" data-ok="1">"#));
 }
