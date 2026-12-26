@@ -7,9 +7,7 @@ use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{ErrorKind, Write as _};
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::{Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
+use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,7 +69,7 @@ pub fn format_tile_index(index: u64) -> String {
 pub fn format_tile_path(prefix: &str, level: u8, index: u64, width: usize) -> Result<String, IntegrityError> {
   validate_tile_coords(level, width)?;
   let trimmed = prefix.trim_end_matches('/');
-  if trimmed.starts_with('/') || trimmed.split('/').any(|seg| seg == "..") {
+  if prefix.starts_with('/') || (!trimmed.is_empty() && (trimmed.bytes().any(|b| matches!(b, b'\\' | b':' | 0)) || trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == ".."))) {
     return Err(IntegrityError::Serialization(format!("invalid tile path prefix: {prefix:?}")));
   }
   let idx = format_tile_index(index);
@@ -291,7 +289,7 @@ pub struct PosixTileStore {
   root: PathBuf,
   prefix: String,
   temp_seq: AtomicU64,
-  write_lock: Mutex<()>,
+  lock: RwLock<()>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -305,9 +303,12 @@ impl PosixTileStore {
   pub fn with_prefix(root: impl Into<PathBuf>, prefix: impl Into<String>) -> Result<Self, IntegrityError> {
     let root = root.into();
     let prefix = prefix.into();
-    let _ = format_tile_path(&prefix, 0, 0, TILE_WIDTH)?;
+    let rel = format_tile_path(&prefix, 0, 0, TILE_WIDTH)?;
+    if !Path::new(&rel).components().all(|c| matches!(c, Component::Normal(_))) {
+      return Err(IntegrityError::Serialization(format!("invalid tile path prefix: {prefix:?}")));
+    }
     fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
-    Ok(Self { root, prefix: prefix.trim_end_matches('/').to_owned(), temp_seq: AtomicU64::new(0), write_lock: Mutex::new(()) })
+    Ok(Self { root, prefix: prefix.trim_end_matches('/').to_owned(), temp_seq: AtomicU64::new(0), lock: RwLock::new(()) })
   }
 
   pub fn root(&self) -> &Path {
@@ -320,7 +321,12 @@ impl PosixTileStore {
 
   /// Resolves the filesystem path for tile `(level, index)` with `width` (`1..=256`).
   pub fn tile_path(&self, level: u8, index: u64, width: usize) -> Result<PathBuf, IntegrityError> {
-    Ok(self.root.join(format_tile_path(&self.prefix, level, index, width)?))
+    let rel = format_tile_path(&self.prefix, level, index, width)?;
+    let rel_path = Path::new(&rel);
+    if !rel_path.components().all(|c| matches!(c, Component::Normal(_))) {
+      return Err(IntegrityError::Serialization(format!("invalid tile path: {rel:?}")));
+    }
+    Ok(self.root.join(rel_path))
   }
 
   fn partial_dir(&self, level: u8, index: u64) -> Result<PathBuf, IntegrityError> {
@@ -448,56 +454,74 @@ enum PosixWriteAction {
 impl MerkleTileStore for PosixTileStore {
   fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
     validate_tile_coords(level, width)?;
+    let _guard = self.lock.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let full_path = self.tile_path(level, index, TILE_WIDTH)?;
-    match fs::read(&full_path) {
-      Ok(bytes) => {
-        let mut full = decode_tile_bytes(&bytes, TILE_WIDTH)?;
-        if width < TILE_WIDTH {
-          full.truncate(width);
-        }
-        return Ok(Some(full));
-      }
-      Err(e) if e.kind() == ErrorKind::NotFound => {}
-      Err(e) => return Err(io_err(&full_path, e)),
-    }
-    if width == TILE_WIDTH {
-      return Ok(None);
-    }
-    let path = self.tile_path(level, index, width)?;
-    match fs::read(&path) {
-      Ok(bytes) => return decode_tile_bytes(&bytes, width).map(Some),
-      Err(e) if e.kind() == ErrorKind::NotFound => {}
-      Err(e) => return Err(io_err(&path, e)),
-    }
-    let pdir = self.partial_dir(level, index)?;
-    let entries = match fs::read_dir(&pdir) {
-      Ok(it) => it,
-      Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-      Err(e) => return Err(io_err(&pdir, e)),
-    };
-    let mut widest: Option<(usize, PathBuf)> = None;
-    for entry in entries {
-      let entry = entry.map_err(|e| io_err(&pdir, e))?;
-      let name = entry.file_name();
-      if let Some(s) = name.to_str()
-        && let Ok(w) = s.parse::<usize>()
-        && w > width
-        && w < TILE_WIDTH
-        && widest.as_ref().is_none_or(|(best, _)| w > *best)
-      {
-        widest = Some((w, entry.path()));
-      }
-    }
-    if let Some((w, wider_path)) = widest {
-      match fs::read(&wider_path) {
+    let exact_path = if width < TILE_WIDTH { Some(self.tile_path(level, index, width)?) } else { None };
+    let pdir = if width < TILE_WIDTH { Some(self.partial_dir(level, index)?) } else { None };
+
+    for attempt in 0..2 {
+      match fs::read(&full_path) {
         Ok(bytes) => {
-          let mut hashes = decode_tile_bytes(&bytes, w)?;
-          hashes.truncate(width);
-          return Ok(Some(hashes));
+          let mut full = decode_tile_bytes(&bytes, TILE_WIDTH)?;
+          if width < TILE_WIDTH {
+            full.truncate(width);
+          }
+          return Ok(Some(full));
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(io_err(&wider_path, e)),
+        Err(e) => return Err(io_err(&full_path, e)),
       }
+      if width == TILE_WIDTH {
+        return Ok(None);
+      }
+      if let Some(ref path) = exact_path {
+        match fs::read(path) {
+          Ok(bytes) => return decode_tile_bytes(&bytes, width).map(Some),
+          Err(e) if e.kind() == ErrorKind::NotFound => {}
+          Err(e) => return Err(io_err(path, e)),
+        }
+      }
+      let Some(ref pdir) = pdir else {
+        return Ok(None);
+      };
+      let entries = match fs::read_dir(pdir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err(pdir, e)),
+      };
+      let mut widest: Option<(usize, PathBuf)> = None;
+      for entry in entries {
+        let entry = match entry {
+          Ok(e) => e,
+          Err(e) if e.kind() == ErrorKind::NotFound => continue,
+          Err(e) => return Err(io_err(pdir, e)),
+        };
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+          && let Ok(w) = s.parse::<usize>()
+          && w > width
+          && w < TILE_WIDTH
+          && widest.as_ref().is_none_or(|(best, _)| w > *best)
+        {
+          widest = Some((w, entry.path()));
+        }
+      }
+      if let Some((w, wider_path)) = widest {
+        match fs::read(&wider_path) {
+          Ok(bytes) => {
+            let mut hashes = decode_tile_bytes(&bytes, w)?;
+            hashes.truncate(width);
+            return Ok(Some(hashes));
+          }
+          Err(e) if e.kind() == ErrorKind::NotFound => {
+            if attempt == 0 {
+              continue;
+            }
+          }
+          Err(e) => return Err(io_err(&wider_path, e)),
+        }
+      }
+      return Ok(None);
     }
     Ok(None)
   }
@@ -528,7 +552,7 @@ impl MerkleTileStore for PosixTileStore {
     // Commit parent tiles (higher level) before full child tiles.
     coalesced.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| (a.hashes.len() == TILE_WIDTH).cmp(&(b.hashes.len() == TILE_WIDTH))));
 
-    let _guard = self.write_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = self.lock.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut planned: Vec<(u8, u64, usize, PathBuf, Vec<u8>)> = Vec::with_capacity(coalesced.len());
     let mut prunes: Vec<(u8, u64, usize)> = Vec::with_capacity(coalesced.len());
     for tile in coalesced {
