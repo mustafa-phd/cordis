@@ -17,7 +17,8 @@ use crate::limits::{WasmResourceLimits, WasmResourceProfile};
 use crate::manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
 use crate::safe_open::{CapDir, is_symlink_io_error, open_dir_nofollow};
 use crate::signature::{
-  TrustStore, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, verify_wasm_envelope_with_precomputed_digest, wasm_signature_sidecar_path,
+  TrustStore, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, revalidate_cached_signer, verify_wasm_envelope_with_precomputed_digest,
+  wasm_signature_sidecar_path,
 };
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{Component, CoreError, EffectOutput, Inject, LruCache};
@@ -31,13 +32,34 @@ use tokio::sync::watch;
 use wasmtime::component::{Component as WasmComponent, Linker};
 use wasmtime::{Cache, Engine};
 
+static NEXT_TRUST_STORE_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_trust_store_gen() -> u64 {
+  NEXT_TRUST_STORE_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+fn merge_validity_windows(a: (Option<u64>, Option<u64>), b: (Option<u64>, Option<u64>)) -> (Option<u64>, Option<u64>) {
+  let nb = match (a.0, b.0) {
+    (Some(x), Some(y)) => Some(x.max(y)),
+    (x, y) => x.or(y),
+  };
+  let exp = match (a.1, b.1) {
+    (Some(x), Some(y)) => Some(x.min(y)),
+    (x, y) => x.or(y),
+  };
+  (nb, exp)
+}
+
 struct PreparedWasmMeta {
   name: String,
   digest: Blake3Hash,
   signer: Option<Blake3Hash>,
   verified_manifest_digest: Option<Blake3Hash>,
   verified_manifest_envelope: Option<Arc<WasmSignedEnvelope>>,
-  trust_store_epoch: u64,
+  trust_store_gen: u64,
+  verified_validity_window: (Option<u64>, Option<u64>),
 }
 
 impl PreparedWasmMeta {
@@ -48,7 +70,8 @@ impl PreparedWasmMeta {
       signer_key_id: self.signer,
       verified_manifest_digest: self.verified_manifest_digest,
       verified_manifest_envelope: self.verified_manifest_envelope,
-      trust_store_epoch: self.trust_store_epoch,
+      trust_store_gen: self.trust_store_gen,
+      verified_validity_window: self.verified_validity_window,
       plugin_pre: cached.plugin_pre,
     }
   }
@@ -174,8 +197,7 @@ pub struct WasmPluginLoader {
   module_root_anchor: Arc<OnceLock<ModuleRootAnchor>>,
   capability_ceiling: WasmCapabilityCeilingPolicy,
   trust_policy: WasmTrustPolicy,
-  trust_store: Arc<RwLock<Arc<TrustStore>>>,
-  trust_store_epoch: Arc<AtomicU64>,
+  trust_store: Arc<RwLock<(Arc<TrustStore>, u64)>>,
   ledger: Arc<Mutex<IntegrityLedger>>,
   component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
   last_compiled: Arc<RwLock<Option<(Blake3Hash, CachedCompiledPlugin)>>>,
@@ -226,8 +248,7 @@ impl WasmPluginLoader {
       module_root_anchor: Arc::new(OnceLock::new()),
       capability_ceiling: WasmCapabilityCeilingPolicy::deny_all(),
       trust_policy: WasmTrustPolicy::Strict,
-      trust_store: Arc::new(RwLock::new(Arc::new(TrustStore::new()))),
-      trust_store_epoch: Arc::new(AtomicU64::new(0)),
+      trust_store: Arc::new(RwLock::new((Arc::new(TrustStore::new()), next_trust_store_gen()))),
       ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
       last_compiled: Arc::new(RwLock::new(None)),
@@ -241,11 +262,10 @@ impl WasmPluginLoader {
   pub fn with_trusted_key(self, pk: MlDsa65PublicKey) -> Self {
     {
       let mut guard = write(&self.trust_store);
-      let mut next = (**guard).clone();
+      let mut next = (*guard.0).clone();
       let _ = next.insert(pk);
-      *guard = Arc::new(next);
+      *guard = (Arc::new(next), next_trust_store_gen());
     }
-    self.trust_store_epoch.fetch_add(1, Ordering::AcqRel);
     self
   }
   pub fn with_trust_store(self, store: TrustStore) -> Self {
@@ -254,13 +274,11 @@ impl WasmPluginLoader {
   }
   /// Atomically replaces the active [`TrustStore`] without rebuilding the loader.
   pub fn replace_trust_store(&self, store: TrustStore) {
-    *write(&self.trust_store) = Arc::new(store);
-    self.trust_store_epoch.fetch_add(1, Ordering::AcqRel);
+    *write(&self.trust_store) = (Arc::new(store), next_trust_store_gen());
   }
   fn load_trust_store(&self) -> (Arc<TrustStore>, u64) {
-    let store = Arc::clone(&read(&self.trust_store));
-    let epoch = self.trust_store_epoch.load(Ordering::Acquire);
-    (store, epoch)
+    let guard = read(&self.trust_store);
+    (Arc::clone(&guard.0), guard.1)
   }
   pub fn with_fs_root(mut self, root: impl Into<String>) -> Result<Self, WasmHostError> {
     self.fs_root = Some(validate_fs_root(&root.into())?);
@@ -317,7 +335,7 @@ impl WasmPluginLoader {
   }
   loader_accessors! {
     trust_policy(&self) -> WasmTrustPolicy => self.trust_policy;
-    trust_store(&self) -> Arc<TrustStore> => Arc::clone(&read(&self.trust_store));
+    trust_store(&self) -> Arc<TrustStore> => Arc::clone(&read(&self.trust_store).0);
     #[doc(hidden)] compile_count(&self) -> u64 => self.compile_count.load(Ordering::Acquire);
     #[doc(hidden)] tick_epoch(&self) -> u64 => self.tick_epoch.load(Ordering::Acquire);
     #[doc(hidden)] effective_epoch_tick_interval(&self) -> Option<Duration> => self.epoch_tick_interval;
@@ -440,14 +458,27 @@ impl WasmPluginLoader {
   }
   fn resolve_manifest_wasi_policy_with_limits(&self, m: &WasmPluginManifest, l: &WasmResourceLimits) -> Result<WasmWasiPolicy, WasmHostError> {
     self.validate_loader_wasi_policy()?;
-    let req = match &m.wasi {
+    match &m.wasi {
       Some(p) => {
         p.validate()?;
-        p
+        Ok(clamp_wasi_with_limits(p, &self.wasi_policy, l))
       }
-      None => &self.wasi_policy,
-    };
-    Ok(clamp_wasi_with_limits(req, &self.wasi_policy, l))
+      None => {
+        let req = WasmWasiPolicy {
+          stdio_mode: self.wasi_policy.stdio_mode,
+          allow_stdout: self.wasi_policy.allow_stdout,
+          allow_stderr: self.wasi_policy.allow_stderr,
+          env: self.wasi_policy.env.clone(),
+          args: self.wasi_policy.args.clone(),
+          allow_wall_clock: self.wasi_policy.allow_wall_clock,
+          allow_monotonic_clock: self.wasi_policy.allow_monotonic_clock,
+          max_stdio_line_bytes: self.wasi_policy.max_stdio_line_bytes,
+          max_stdio_buffer_bytes: self.wasi_policy.max_stdio_buffer_bytes,
+          preopened_dirs: Vec::new(),
+        };
+        Ok(clamp_wasi_with_limits(&req, &self.wasi_policy, l))
+      }
+    }
   }
   pub fn resolve_manifest_fs_root(&self, m: &WasmPluginManifest) -> Result<Option<String>, WasmHostError> {
     let manifest_root = m.fs_root.as_deref().map(validate_fs_root).transpose()?;
@@ -521,8 +552,25 @@ impl WasmPluginLoader {
     self.engine.increment_epoch();
   }
 
+  fn revalidate_compiled_signer(&self, compiled: &mut CompiledWasmPlugin, trust_store: &TrustStore, plugin_name: &str) -> Result<(), WasmHostError> {
+    let Some(key_id) = compiled.signer_key_id else {
+      return Ok(());
+    };
+    if let Err(err) = revalidate_cached_signer(trust_store, key_id, compiled.verified_validity_window) {
+      if self.trust_policy == WasmTrustPolicy::Strict {
+        self.record_ledger_event("wasm.rejected", plugin_name, compiled.digest, Some(key_id));
+        return Err(err);
+      }
+      compiled.signer_key_id = None;
+      compiled.verified_manifest_digest = None;
+      compiled.verified_manifest_envelope = None;
+      compiled.verified_validity_window = (None, None);
+    }
+    Ok(())
+  }
+
   fn verify_manifest_integrity(
-    &self, trust_store: &TrustStore, manifest: &WasmPluginManifest, plugin_name: &str, existing_signer: Option<Blake3Hash>, digest: Blake3Hash, manifest_digest: Option<Blake3Hash>,
+    &self, trust_store: &TrustStore, manifest: &WasmPluginManifest, plugin_name: &str, digest: Blake3Hash, manifest_digest: Option<Blake3Hash>,
   ) -> Result<VerifiedWasmArtifact, WasmHostError> {
     manifest.validate()?;
     let reject = |key_id| self.record_ledger_event("wasm.rejected", plugin_name, digest, key_id);
@@ -537,7 +585,7 @@ impl WasmPluginLoader {
       let md = manifest_digest.unwrap_or_else(|| manifest_canonical_digest(manifest));
       Self::verify_manifest_signature_with_store(trust_store, manifest, digest, env, md).inspect_err(|_| reject(Some(env.key_id)))?.signer_key_id
     } else {
-      existing_signer
+      None
     };
     Ok(VerifiedWasmArtifact { digest, signer_key_id })
   }
@@ -661,17 +709,18 @@ impl WasmPluginLoader {
         (bytes, digest, Some(resolved_path), default_name)
       }
     };
-    let (trust_store, trust_store_epoch) = self.load_trust_store();
+    let (trust_store, trust_store_gen) = self.load_trust_store();
     let require_signature = self.trust_policy == WasmTrustPolicy::Strict;
     let manifest_digest = manifest.as_ref().map(manifest_canonical_digest);
-    let (v_signer, verified_manifest_envelope) = match manifest.as_ref() {
+    let (v_signer, verified_manifest_envelope, manifest_window) = match manifest.as_ref() {
       Some(m) => {
         let label = if !m.name.trim().is_empty() { m.name.trim() } else { source_name.as_str() };
-        let v = self.verify_manifest_integrity(&trust_store, m, label, None, digest, manifest_digest)?;
+        let v = self.verify_manifest_integrity(&trust_store, m, label, digest, manifest_digest)?;
         let verified_env = m.signature.as_ref().map(|env| Arc::new(env.clone()));
-        (v.signer_key_id, verified_env)
+        let window = m.signature.as_ref().map_or((None, None), |env| (env.body.not_before, env.body.expires_at));
+        (v.signer_key_id, verified_env, window)
       }
-      None => (None, None),
+      None => (None, None, (None, None)),
     };
     let effective_env = if let Some(env) = envelope {
       Some(env)
@@ -684,7 +733,7 @@ impl WasmPluginLoader {
     } else {
       None
     };
-    let (signer, verified_manifest_digest, manifest_sig_verified) = if let Some(env) = effective_env.as_ref() {
+    let (signer, verified_manifest_digest, manifest_sig_verified, verified_validity_window) = if let Some(env) = effective_env.as_ref() {
       if require_signature && manifest.as_ref().is_some_and(WasmPluginManifest::has_policy_overrides) && env.body.manifest_digest.is_none() {
         self.record_ledger_event("wasm.rejected", &source_name, digest, None);
         return Err(WasmHostError::UnsignedPluginRejected { plugin_name: source_name });
@@ -693,11 +742,13 @@ impl WasmPluginLoader {
       let check_md = manifest_digest.filter(|_| env.body.manifest_digest.is_some());
       let verified = self.verify_envelope_sync(&trust_store, check_name, digest, env, manifest.as_ref().map(|m| m.name.as_str()), check_md)?;
       let md_verified = env.body.manifest_digest.is_some() && env.body.manifest_digest == manifest_digest;
-      (verified.signer_key_id, env.body.manifest_digest, md_verified || env.body.plugin_name.as_deref() == Some(check_name))
+      let env_window = (env.body.not_before, env.body.expires_at);
+      let window = if verified_manifest_envelope.is_some() { merge_validity_windows(manifest_window, env_window) } else { env_window };
+      (verified.signer_key_id, env.body.manifest_digest, md_verified || env.body.plugin_name.as_deref() == Some(check_name), window)
     } else if manifest.as_ref().is_some_and(|m| m.signature.is_some()) {
-      (v_signer, manifest_digest, true)
+      (v_signer, manifest_digest, true, manifest_window)
     } else {
-      (v_signer, None, false)
+      (v_signer, None, false, (None, None))
     };
     let name = if manifest_sig_verified
       && let Some(m) = manifest.as_ref()
@@ -710,7 +761,7 @@ impl WasmPluginLoader {
     if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
       return Ok(None);
     }
-    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer, verified_manifest_digest, verified_manifest_envelope, trust_store_epoch } }))
+    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer, verified_manifest_digest, verified_manifest_envelope, trust_store_gen, verified_validity_window } }))
   }
 
   async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
@@ -812,14 +863,23 @@ impl WasmPluginLoader {
         if options.skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
           return Ok(None);
         }
-        let trust_store_epoch = self.trust_store_epoch.load(Ordering::Acquire);
+        let trust_store_gen = read(&self.trust_store).1;
         if let Some(c) = self.lookup_cached_component(&digest) {
-          return Ok(Some(CompiledWasmPlugin { name, digest, signer_key_id: None, verified_manifest_digest: None, verified_manifest_envelope: None, trust_store_epoch, plugin_pre: c.plugin_pre }));
+          return Ok(Some(CompiledWasmPlugin {
+            name,
+            digest,
+            signer_key_id: None,
+            verified_manifest_digest: None,
+            verified_manifest_envelope: None,
+            trust_store_gen,
+            verified_validity_window: (None, None),
+            plugin_pre: c.plugin_pre,
+          }));
         }
         return self
           .compile_verified_bytes_async_inner(PreparedWasmModule {
             bytes,
-            meta: PreparedWasmMeta { name, digest, signer: None, verified_manifest_digest: None, verified_manifest_envelope: None, trust_store_epoch },
+            meta: PreparedWasmMeta { name, digest, signer: None, verified_manifest_digest: None, verified_manifest_envelope: None, trust_store_gen, verified_validity_window: (None, None) },
           })
           .await
           .map(Some);
@@ -872,9 +932,11 @@ impl WasmPluginLoader {
   }
 
   fn build_component_from_compiled(&self, mut compiled: CompiledWasmPlugin, options: ComponentOptions, precomputed_manifest_digest: Option<Blake3Hash>) -> Result<Component, WasmHostError> {
+    let (trust_store, current_gen) = self.load_trust_store();
     let Some(ref m) = options.manifest else {
+      let plugin_name = compiled.name().to_owned();
+      self.revalidate_compiled_signer(&mut compiled, &trust_store, &plugin_name)?;
       if self.trust_policy == WasmTrustPolicy::Strict && (compiled.signer_key_id().is_none() || compiled.verified_manifest_digest().is_some()) {
-        let plugin_name = compiled.name().to_owned();
         self.record_ledger_event("wasm.rejected", &plugin_name, compiled.digest(), None);
         return Err(WasmHostError::UnsignedPluginRejected { plugin_name });
       }
@@ -886,16 +948,16 @@ impl WasmPluginLoader {
     let digest = compiled.digest();
     let trimmed_m_name = m.name.trim();
     let plugin_name = if !trimmed_m_name.is_empty() { trimmed_m_name.to_owned() } else { compiled.name().to_owned() };
-    let (trust_store, current_epoch) = self.load_trust_store();
     let actual_md = precomputed_manifest_digest.unwrap_or_else(|| manifest_canonical_digest(m));
     let already_verified = compiled.signer_key_id.is_some()
-      && compiled.trust_store_epoch == current_epoch
+      && compiled.trust_store_gen == current_gen
       && compiled.verified_manifest_digest == Some(actual_md)
       && match m.signature.as_ref() {
         Some(env) => compiled.verified_manifest_envelope.as_deref() == Some(env),
         None => true,
       };
     if already_verified {
+      self.revalidate_compiled_signer(&mut compiled, &trust_store, &plugin_name)?;
       if precomputed_manifest_digest.is_none() {
         m.validate()?;
         if let Some(ref hex) = m.expected_blake3 {
@@ -907,16 +969,22 @@ impl WasmPluginLoader {
         }
       }
     } else {
-      let v = self.verify_manifest_integrity(&trust_store, m, &plugin_name, compiled.signer_key_id, digest, Some(actual_md))?;
-      compiled.signer_key_id = v.signer_key_id;
+      let v = self.verify_manifest_integrity(&trust_store, m, &plugin_name, digest, Some(actual_md))?;
       if let Some(ref env) = m.signature {
+        compiled.signer_key_id = v.signer_key_id;
         compiled.verified_manifest_digest = Some(actual_md);
         compiled.verified_manifest_envelope = Some(Arc::new(env.clone()));
-        compiled.trust_store_epoch = current_epoch;
+        compiled.trust_store_gen = current_gen;
+        compiled.verified_validity_window = (env.body.not_before, env.body.expires_at);
+      } else {
+        self.revalidate_compiled_signer(&mut compiled, &trust_store, &plugin_name)?;
+        if compiled.signer_key_id.is_some() {
+          compiled.trust_store_gen = current_gen;
+        }
       }
     }
     let trimmed_compiled_name = compiled.name().trim();
-    let manifest_sig_verified = m.signature.is_some() || (compiled.signer_key_id.is_some() && compiled.trust_store_epoch == current_epoch && compiled.verified_manifest_digest == Some(actual_md));
+    let manifest_sig_verified = compiled.signer_key_id.is_some() && compiled.trust_store_gen == current_gen && compiled.verified_manifest_digest == Some(actual_md);
     if self.trust_policy == WasmTrustPolicy::Strict
       && (compiled.signer_key_id().is_none()
         || (compiled.verified_manifest_digest().is_some() && !manifest_sig_verified)

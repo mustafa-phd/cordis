@@ -422,3 +422,60 @@ fn wasi_http_request_constructors_parse_full_urls_and_edge_cases() {
     assert_eq!(r.path_with_query(), bad, "malformed input {bad:?} must stay verbatim");
   }
 }
+
+#[test]
+fn wasi_http_router_exact_over_any_per_route_params_empty_tail_wildcard_and_merged_405() {
+  use cordis_package_sdk::wasi_http::Router;
+
+  let mut router = Router::new();
+  router
+    // 1. Register `any` BEFORE exact `get` on the same path — exact must always win.
+    .any("/x", |req, _params| Response::text(format!("any:{}", req.method())))
+    .get("/x", |_req, _params| Response::text("exact:GET"))
+    // 2. Sibling exact route + wildcard route on `/files` and `/files/*rest`.
+    .get("/files", |_req, _params| Response::text("files-index"))
+    .post("/files/*rest", |_req, params| Response::text(format!("files-post:{}", params.get("rest").unwrap_or("<missing>"))))
+    // 3. Sibling param routes with distinct parameter names at the same trie depth.
+    .get("/users/:user_id/posts", |_req, params| Response::text(format!("user_id={}", params.get("user_id").unwrap_or("<missing>"))))
+    .post("/users/:id/settings", |_req, params| Response::text(format!("id={}", params.get("id").unwrap_or("<missing>"))))
+    // 4. Overlapping static, param, wildcard, and custom methods for merged 405 Allow.
+    .get("/items/me", |_req, _params| Response::text("item-me"))
+    .delete("/items/:item_id", |_req, params| Response::text(format!("del:{}", params.get("item_id").unwrap_or(""))))
+    .post("/items/*tail", |_req, params| Response::text(format!("post:{}", params.get("tail").unwrap_or(""))))
+    .route(Method::Other(String::from("PURGE")), "/items/:other_id", |_req, _params| Response::text("purge"));
+
+  // Exact GET beats earlier `any` registration; other methods still hit `any`.
+  assert_eq!(router.handle(Request::get("/x")).body_text().unwrap(), "exact:GET");
+  assert_eq!(router.handle(Request::post("/x")).body_text().unwrap(), "any:POST");
+
+  // Empty-tail wildcard matches even when sibling exact handler exists on `/files`.
+  assert_eq!(router.handle(Request::get("/files")).body_text().unwrap(), "files-index");
+  assert_eq!(router.handle(Request::post("/files")).body_text().unwrap(), "files-post:");
+  assert_eq!(router.handle(Request::post("/files/a/b")).body_text().unwrap(), "files-post:a/b");
+  let files_405 = router.handle(Request::delete("/files"));
+  assert_eq!(files_405.status_code(), 405);
+  assert_eq!(files_405.header_value("allow"), Some("GET, POST"));
+
+  // Per-route parameter names are preserved independently.
+  assert_eq!(router.handle(Request::get("/users/alice/posts")).body_text().unwrap(), "user_id=alice");
+  assert_eq!(router.handle(Request::post("/users/42/settings")).body_text().unwrap(), "id=42");
+
+  // Merged 405 Allow across static + param + wildcard + custom methods, sorted and deduplicated.
+  let items_405 = router.handle(Request::patch("/items/me"));
+  assert_eq!(items_405.status_code(), 405);
+  assert_eq!(items_405.header_value("allow"), Some("DELETE, GET, POST, PURGE"));
+}
+
+#[test]
+fn wasi_http_forbidden_headers_shared_predicate() {
+  use cordis_package_wasm::wire::services::http::is_forbidden_http_header;
+
+  for forbidden in
+    ["host", "Host", "connection", "Connection", "keep-alive", "transfer-encoding", "content-length", "te", "upgrade", "trailer", "proxy-connection", "proxy-authenticate", "proxy-authorization"]
+  {
+    assert!(is_forbidden_http_header(forbidden), "{forbidden} must be forbidden");
+  }
+  for allowed in ["content-type", "x-custom", "cache-control", "accept"] {
+    assert!(!is_forbidden_http_header(allowed), "{allowed} must be allowed");
+  }
+}

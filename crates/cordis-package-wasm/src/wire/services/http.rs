@@ -13,9 +13,8 @@ pub const MAX_HTTP_HEADER_VALUE_BYTES: usize = 8 * 1024;
 pub const MAX_HTTP_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_METHOD_BYTES: usize = 64;
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "wasi-http", feature = "bridge-http", feature = "bridge-server")))]
 #[inline]
-pub(crate) fn is_forbidden_http_header(name: &str) -> bool {
+pub fn is_forbidden_http_header(name: &str) -> bool {
   match name.len() {
     2 => name.eq_ignore_ascii_case("te"),
     4 => name.eq_ignore_ascii_case("host"),

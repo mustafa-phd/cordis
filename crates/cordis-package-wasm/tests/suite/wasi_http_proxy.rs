@@ -2761,10 +2761,7 @@ async fn wasi_http_finish_before_stream_drop_and_per_chunk_cap_and_trailers() {
   f_tr.dispose().await.expect("dispose trailers");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wasi_http_sdk_wasm32_wasip2_export_macros_and_large_outgoing_body() {
-  use cordis_package_wasm::WasiHttpStreamingIncomingRequest;
-  use futures_util::{StreamExt, stream};
+fn build_sdk_http_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
   use std::path::Path;
   use std::process::Command;
 
@@ -2772,37 +2769,41 @@ async fn wasi_http_sdk_wasm32_wasip2_export_macros_and_large_outgoing_body() {
   let sdk_path = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir").join("cordis-package-sdk");
   let target_dir = std::env::temp_dir().join("cordis-wasm-sdk-http-guest-target");
 
-  let build_sdk_component = |crate_name: &str, lib_rs: &str| -> Vec<u8> {
-    let dir = crate::common::TempDir::new(crate_name);
-    let src_dir = dir.path().join("src");
-    std::fs::create_dir_all(&src_dir).expect("mkdir src");
-    // Crucially: NO [features] table in the downstream crate! Enabling `wasi-http` ONLY on
-    // `cordis-package-sdk` must export `wasi:http/incoming-handler@0.2.0` on wasm32-wasip2.
-    let cargo_toml = format!(
-      "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\ncordis-package-sdk = {{ path = {:?}, features = [\"wasi-http\"] }}\n",
-      sdk_path
-    );
-    std::fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
-    std::fs::write(src_dir.join("lib.rs"), lib_rs).expect("write lib.rs");
+  let dir = crate::common::TempDir::new(crate_name);
+  let src_dir = dir.path().join("src");
+  std::fs::create_dir_all(&src_dir).expect("mkdir src");
+  // Crucially: NO [features] table in the downstream crate! Enabling `wasi-http` ONLY on
+  // `cordis-package-sdk` must export `wasi:http/incoming-handler@0.2.0` on wasm32-wasip2.
+  let cargo_toml = format!(
+    "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\ncordis-package-sdk = {{ path = {:?}, features = [\"wasi-http\"] }}\n",
+    sdk_path
+  );
+  std::fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
+  std::fs::write(src_dir.join("lib.rs"), lib_rs).expect("write lib.rs");
 
-    let status = Command::new("cargo")
-      .arg("build")
-      .arg("--manifest-path")
-      .arg(dir.path().join("Cargo.toml"))
-      .args(["--target", "wasm32-wasip2", "--target-dir"])
-      .arg(&target_dir)
-      .status()
-      .expect("spawn cargo build for sdk wasm32-wasip2 guest");
-    assert!(status.success(), "cargo build failed for {crate_name}: {status}");
-    let wasm_name = format!("{}.wasm", crate_name.replace('-', "_"));
-    std::fs::read(target_dir.join("wasm32-wasip2").join("debug").join(wasm_name)).expect("read compiled wasm32-wasip2 component")
-  };
+  let status = Command::new("cargo")
+    .arg("build")
+    .arg("--manifest-path")
+    .arg(dir.path().join("Cargo.toml"))
+    .args(["--target", "wasm32-wasip2", "--target-dir"])
+    .arg(&target_dir)
+    .status()
+    .expect("spawn cargo build for sdk wasm32-wasip2 guest");
+  assert!(status.success(), "cargo build failed for {crate_name}: {status}");
+  let wasm_name = format!("{}.wasm", crate_name.replace('-', "_"));
+  std::fs::read(target_dir.join("wasm32-wasip2").join("debug").join(wasm_name)).expect("read compiled wasm32-wasip2 component")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_sdk_wasm32_wasip2_export_macros_and_large_outgoing_body() {
+  use cordis_package_wasm::WasiHttpStreamingIncomingRequest;
+  use futures_util::{StreamExt, stream};
 
   // Spawn local HTTP/1.1 upstream server that counts received POST body bytes (> 16 KiB).
   let (authority, server_task) = spawn_body_counter_server("sdk-received").await;
 
   // 1. Buffered export_http_handler! guest (no downstream `wasi-http` feature) + >16 KiB outgoing POST.
-  let buffered_wasm = build_sdk_component(
+  let buffered_wasm = build_sdk_http_component(
     "sdk-http-buffered-guest",
     r#"
 use cordis_package_sdk::wasi_http::{HttpHandler, Request, Response, Scheme, send};
@@ -2835,7 +2836,7 @@ cordis_package_sdk::export_http_handler!(MyHandler);
   );
 
   // 2. Streaming export_streaming_http_handler! guest (no downstream `wasi-http` feature).
-  let streaming_wasm = build_sdk_component(
+  let streaming_wasm = build_sdk_http_component(
     "sdk-http-streaming-guest",
     r#"
 use cordis_package_sdk::wasi_http::{HttpError, ResponseWriter, StreamingHttpHandler, StreamingRequest};
@@ -3315,4 +3316,125 @@ async fn wasi_http_error_code_maps_stream_errors_and_returns_none_for_non_http()
   let fs_resp = h_fs.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("non-http resp");
   assert_eq!(fs_resp.body.as_slice(), &[0], "non-HTTP IoError must map to None (0), got {:?}", fs_resp.body);
   f_fs.dispose().await.expect("dispose non-http");
+}
+
+#[tokio::test]
+async fn wasi_http_streaming_forbidden_and_oversized_headers_preserve_outparam_500_fallback() {
+  let wasm = build_sdk_http_component(
+    "sdk-stream-header-fallback",
+    r#"
+use cordis_package_sdk::wasi_http::{HttpError, ResponseWriter, StreamingHttpHandler, StreamingRequest};
+
+struct BadHeaderStreamHandler;
+impl StreamingHttpHandler for BadHeaderStreamHandler {
+  fn handle(req: StreamingRequest, res: ResponseWriter) -> Result<(), HttpError> {
+    let headers = match req.path() {
+      "/forbidden" => vec![("connection".into(), "close".into())],
+      "/oversized" => vec![("x-".repeat(200), "1".into())],
+      _ => vec![("x-ok".into(), "1".into())],
+    };
+    let mut writer = res.start(200, headers)?;
+    writer.write_str("ok")?;
+    writer.finish()
+  }
+}
+cordis_package_sdk::export_streaming_http_handler!(BadHeaderStreamHandler);
+"#,
+  );
+
+  let ctx = Context::new();
+  let (fiber, handle) = mount_loaded(&ctx, &default_loader(), "sdk-stream-header-fallback", wasm).await.expect("mount");
+
+  for path in ["/forbidden", "/oversized"] {
+    let resp = handle.handle_wasi_http_request(wasi_get_request("localhost", path)).await.unwrap_or_else(|e| panic!("path {path} must return 500 fallback, not protocol error: {e}"));
+    assert_eq!(resp.status, 500, "path {path} should produce 500 fallback response");
+  }
+  let ok_resp = handle.handle_wasi_http_request(wasi_get_request("localhost", "/ok")).await.expect("valid request");
+  assert_eq!((ok_resp.status, ok_resp.body.as_slice()), (200, b"ok".as_slice()));
+  fiber.dispose().await.expect("dispose");
+}
+
+#[tokio::test]
+async fn wasi_http_outbound_connect_and_first_byte_timeout_budgeting() {
+  // 1. connect_timeout = 25s, first_byte_timeout = None, host_cap_ms = 60s:
+  //    must NOT be truncated to the 10s default when waiting 15s (virtual clock) for headers.
+  let req_arrived = Arc::new(Notify::new());
+  let release_resp = Arc::new(Notify::new());
+  let (ra_srv, rr_srv) = (Arc::clone(&req_arrived), Arc::clone(&release_resp));
+  let (authority, server_task) = spawn_tcp_server(2, move |_, mut sock| {
+    let (ra, rr) = (Arc::clone(&ra_srv), Arc::clone(&rr_srv));
+    async move {
+      let mut buf = [0u8; 1024];
+      let _ = sock.read(&mut buf).await;
+      ra.notify_one();
+      tokio::time::timeout(Duration::from_secs(60), rr.notified()).await.expect("release response");
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    }
+  })
+  .await;
+
+  let build_probe = |setter: &str, ns: u64| {
+    let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "/budget")"#);
+    let mut imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
+    imports.extend(["opt-new", setter]);
+    let body = format!(
+      r#"(local $oreq i32) (local $opt i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32)
+        (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+        (local.set $oreq (call $out-req-new (call $fields-new)))
+        (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+        (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+        (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 7)))
+        (local.set $opt (call $opt-new))
+        (drop (call ${setter} (local.get $opt) (i32.const 1) (i64.const {ns})))
+        (call $oh-handle (local.get $oreq) (i32.const 1) (local.get $opt) (i32.const 2048))
+        (local.set $fut (i32.load (i32.const 2056)))
+        (local.set $poll (call $fut-sub (local.get $fut))) (call $poll-block (local.get $poll)) (call $poll-drop (local.get $poll))
+        (call $fut-get (local.get $fut) (i32.const 2048))
+        (if (i32.ne (i32.load8_u (i32.const 2064)) (i32.const 0)) (then
+          (local.set $resp (call $resp-new (call $fields-new)))
+          (drop (call $resp-set-status (local.get $resp) (i32.add (i32.const 500) (i32.load8_u (i32.const 2072)))))
+          (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+          (return)))
+        {FORWARD_UPSTREAM_BODY_WAT}"#,
+      auth_len = authority.len()
+    );
+    compile_wasi_http_component(setter, WasiHttpWatSpec { pages: 2, bump_start: 16384, outgoing_handler: true, data: &data, imports: &imports, body: &body, ..Default::default() })
+  };
+
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { max_outbound_http_timeout_ms: 60_000, max_call_duration: Some(Duration::from_secs(60)), ..Default::default() };
+  let loader = outbound_loader(limits, [format!("http://{authority}")]);
+
+  // (Some(25s), None) -> overall_timeout_ms = 35s (>= 25s, clamped to 60s), survives 15s wait past 10s default.
+  let connect_wasm = build_probe("opt-set-connect", 25_000_000_000);
+  let (f1, h1) = mount_loaded(&ctx, &loader, "connect-25s", connect_wasm).await.expect("mount connect-25s");
+  let arrived = req_arrived.notified();
+  tokio::pin!(arrived);
+  arrived.as_mut().enable();
+  let req_task = tokio::spawn(async move { h1.handle_wasi_http_request(wasi_get_request("localhost", "/")).await });
+  tokio::time::timeout(Duration::from_secs(3), arrived).await.expect("request arrived");
+  tokio::time::pause();
+  tokio::time::advance(Duration::from_secs(15)).await;
+  tokio::time::resume();
+  release_resp.notify_one();
+  let resp = tokio::time::timeout(Duration::from_secs(3), req_task).await.expect("completed").expect("join").expect("connect 25s should not abort at 10s");
+  assert_eq!((resp.status, resp.body.as_slice()), (200, b"ok".as_slice()));
+  f1.dispose().await.expect("dispose f1");
+
+  // (None, Some(500ms)) -> first_byte_timeout = 500ms fires when server delays headers past 600ms.
+  let fb_wasm = build_probe("opt-set-first-byte", 500_000_000);
+  let (f2, h2) = mount_loaded(&ctx, &loader, "first-byte-500ms", fb_wasm).await.expect("mount fb-500ms");
+  let arrived2 = req_arrived.notified();
+  tokio::pin!(arrived2);
+  arrived2.as_mut().enable();
+  let req_task2 = tokio::spawn(async move { h2.handle_wasi_http_request(wasi_get_request("localhost", "/")).await });
+  tokio::time::timeout(Duration::from_secs(3), arrived2).await.expect("request 2 arrived");
+  tokio::time::pause();
+  tokio::time::advance(Duration::from_millis(600)).await;
+  tokio::time::resume();
+  let resp2 = tokio::time::timeout(Duration::from_secs(3), req_task2).await.expect("completed 2").expect("join 2").expect("guest returns mapped error status");
+  assert!(resp2.status >= 500, "expected timeout error mapped to >= 500, got {}", resp2.status);
+  release_resp.notify_one();
+  f2.dispose().await.expect("dispose f2");
+  server_task.await.expect("server join");
 }

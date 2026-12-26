@@ -2045,12 +2045,13 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
     let connect_ms = ns_to_clamped_ms(opts.connect_timeout, host_cap_ms);
     let first_byte_ms = ns_to_clamped_ms(opts.first_byte_timeout, host_cap_ms);
     let between_bytes_ms = ns_to_clamped_ms(opts.between_bytes_timeout, host_cap_ms);
-    let overall_timeout_ms = match (connect_ms, first_byte_ms) {
-      (Some(c), Some(fb)) => c.saturating_add(fb),
-      (None, Some(fb)) => fb,
-      (_, None) => DEFAULT_WASI_HTTP_TIMEOUT_MS,
-    }
-    .clamp(1, host_cap_ms);
+    let (overall_timeout_ms, effective_connect_ms) = match (connect_ms, first_byte_ms) {
+      (Some(c), Some(fb)) => (c.saturating_add(fb), Some(c)),
+      (Some(c), None) => (c.saturating_add(default_timeout_ms), Some(c)),
+      (None, Some(fb)) => (default_timeout_ms.saturating_add(fb), Some(default_timeout_ms)),
+      (None, None) => (default_timeout_ms, None),
+    };
+    let overall_timeout_ms = overall_timeout_ms.clamp(1, host_cap_ms);
     let between_bytes_timeout = Duration::from_millis(between_bytes_ms.unwrap_or(default_timeout_ms));
     let max_resp_bytes = self.caller_context.max_payload_bytes();
 
@@ -2061,7 +2062,7 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
       .allow_loopback(allow_loopback)
       .max_body_bytes(max_resp_bytes.max(1))
       .timeout(overall_timeout_ms);
-    if let Some(ms) = connect_ms {
+    if let Some(ms) = effective_connect_ms {
       cfg = cfg.connect_timeout(ms);
     }
     if let Some(ms) = first_byte_ms {

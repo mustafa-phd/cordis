@@ -234,6 +234,36 @@ pub fn verify_wasm_envelope_with_digest_at(
   verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest.map(|m| m.name.as_str()), expected_manifest_digest, now_unix_secs)
 }
 
+fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError {
+  match err {
+    IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
+    IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
+    IntegrityError::UnauthorizedRole { key_id, required, actual } => WasmHostError::UnauthorizedKeyRole { key_id, required, actual },
+    IntegrityError::NotYetValid { key_id, not_before, now } => WasmHostError::SignatureNotYetValid { key_id, not_before, now },
+    IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
+    IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id },
+    other => sig_err(other),
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, (not_before, expires_at): (Option<u64>, Option<u64>)) -> Result<(), WasmHostError> {
+  let now_unix_secs = current_unix_secs()?;
+  validate_validity_window(not_before, expires_at)?;
+  store.resolve_key_for_role_at(&key_id, KeyRoles::WASM_PLUGIN, now_unix_secs).map_err(|err| map_trust_store_err(err, key_id))?;
+  if let Some(nb) = not_before
+    && now_unix_secs < nb
+  {
+    return Err(WasmHostError::SignatureNotYetValid { key_id, not_before: nb, now: now_unix_secs });
+  }
+  if let Some(exp) = expires_at
+    && now_unix_secs > exp
+  {
+    return Err(WasmHostError::SignatureExpired { key_id, expires_at: exp, now: now_unix_secs });
+  }
+  Ok(())
+}
+
 fn verify_wasm_envelope_with_precomputed_digest_at(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>, now_unix_secs: u64,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
@@ -246,15 +276,7 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   }
   env
     .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
-    .map_err(|err| match err {
-      IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
-      IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
-      IntegrityError::UnauthorizedRole { key_id, required, actual } => WasmHostError::UnauthorizedKeyRole { key_id, required, actual },
-      IntegrityError::NotYetValid { key_id, not_before, now } => WasmHostError::SignatureNotYetValid { key_id, not_before, now },
-      IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
-      IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id: env.key_id },
-      other => sig_err(other),
-    })?;
+    .map_err(|err| map_trust_store_err(err, env.key_id))?;
   if let Some(not_before) = env.body.not_before
     && now_unix_secs < not_before
   {

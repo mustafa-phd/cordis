@@ -20,7 +20,7 @@ use core::str::Utf8Error;
 pub use crate::wasi_router::{RouteHandler, RouteParams, Router, StreamingRouteHandler, StreamingRouter};
 
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
-use cordis_package_wasm::wire::services::http::{find_http_header, http_header_values, push_http_header, remove_http_header, set_http_header, validate_http_headers};
+use cordis_package_wasm::wire::services::http::{find_http_header, http_header_values, is_forbidden_http_header, push_http_header, remove_http_header, set_http_header, validate_http_headers};
 use cordis_package_wasm::wire::services::server::POSTCARD_CONTENT_TYPE;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -868,12 +868,12 @@ impl ResponseWriter {
     if let Err(msg) = validate_http_headers(&headers) {
       return Err(HttpError::InvalidHeader(String::from(msg)));
     }
+    if let Some((name, _)) = headers.iter().find(|(k, _)| is_forbidden_http_header(k)) {
+      return Err(HttpError::InvalidHeader(format!("forbidden HTTP header `{name}`")));
+    }
     match &mut self.inner {
       #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
-      ResponseWriterInner::Wasi { outparam, .. } => {
-        let out = outparam.borrow_mut().take().ok_or_else(|| HttpError::Transport(String::from("response-outparam already consumed")))?;
-        imp::start_streaming_response(out, status, &headers)
-      }
+      ResponseWriterInner::Wasi { outparam, .. } => imp::start_streaming_response(outparam, status, &headers),
       #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
       ResponseWriterInner::Unsupported => Err(HttpError::Unsupported("wasi:http streaming responses require wasm32 with the `wasi-http` feature")),
     }
@@ -1110,12 +1110,16 @@ mod imp {
     Ok(())
   }
 
-  pub(super) fn start_streaming_response(response_out: types::ResponseOutparam, status: u16, headers: &[(String, String)]) -> Result<OutgoingBodyWriter, HttpError> {
+  pub(super) fn start_streaming_response(outparam: &Rc<RefCell<Option<types::ResponseOutparam>>>, status: u16, headers: &[(String, String)]) -> Result<OutgoingBodyWriter, HttpError> {
+    if outparam.borrow().is_none() {
+      return Err(HttpError::Transport(String::from("response-outparam already consumed")));
+    }
     let fields = encode_headers(headers)?;
     let out_resp = types::OutgoingResponse::new(fields);
     out_resp.set_status_code(status).map_err(|()| HttpError::InvalidStatus(status))?;
     let body = out_resp.body().map_err(|()| HttpError::Transport(String::from("failed to acquire outgoing HTTP response body")))?;
     let stream = body.write().map_err(|()| HttpError::Transport(String::from("failed to open outgoing HTTP response stream")))?;
+    let response_out = outparam.borrow_mut().take().ok_or_else(|| HttpError::Transport(String::from("response-outparam already consumed")))?;
     types::ResponseOutparam::set(response_out, Ok(out_resp));
     Ok(OutgoingBodyWriter { inner: OutgoingBodyInner::Wasi { body: Some(body), stream: Some(stream) } })
   }
