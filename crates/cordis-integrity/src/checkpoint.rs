@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, WireReader, encode_postcard_bounded};
-use crate::envelope::{SignedEnvelope, SignedEnvelopeRef};
-use crate::error::{IntegrityError, check_version, map_decode_err, ser_err, version_err};
+use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, encode_postcard_bounded};
+use crate::envelope::{SignedEnvelope, SignedEnvelopeRef, decode_signed_envelope_wire};
+use crate::error::{IntegrityError, check_version, map_decode_err, ser_err};
 use crate::hash::{Blake3Hash, Blake3Hasher, blake3_hash};
 use crate::ledger::IntegrityLedger;
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof};
-use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
+use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
 use crate::trust_store::{KeyRoles, TrustStore};
 
 pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
@@ -204,30 +204,28 @@ impl LedgerCheckpoint {
     crate::sidecar_path_for(p, "sig")
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
-    if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
-      return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
-    }
-    let mut r = WireReader::new(bytes, LEDGER_CHECKPOINT_LABEL);
-    let version = r.read_u16()?;
-    if version != LEDGER_CHECKPOINT_VERSION {
-      return Err(version_err(version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL));
-    }
-    let key_id = r.read_hash()?;
-    let origin_len = r.read_usize()?;
-    if origin_len == 0 {
-      return Err(IntegrityError::Serialization("ledger checkpoint origin cannot be empty".into()));
-    }
-    if origin_len > MAX_LEDGER_ORIGIN_BYTES {
-      return Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: origin_len });
-    }
-    let origin_bytes = r.read_bytes(origin_len)?;
-    let origin = core::str::from_utf8(origin_bytes).map_err(|e| ser_err(format!("failed to decode {LEDGER_CHECKPOINT_LABEL}: {e}")))?.to_owned();
-    let entry_count = r.read_varint_u64()?;
-    let head_hash = r.read_hash()?;
-    let merkle_root = r.read_hash()?;
-    let sig_bytes = r.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?;
-    r.finish()?;
-    Ok(Self { version, origin, entry_count, head_hash, merkle_root, key_id, signature: MlDsa65Signature::try_from_slice(sig_bytes)? })
+    decode_signed_envelope_wire(bytes, DEFAULT_MAX_POSTCARD_BYTES, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL, |r| {
+      let origin_len = r.read_usize()?;
+      if origin_len == 0 {
+        return Err(IntegrityError::Serialization("ledger checkpoint origin cannot be empty".into()));
+      }
+      if origin_len > MAX_LEDGER_ORIGIN_BYTES {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: origin_len });
+      }
+      let origin_bytes = r.read_bytes(origin_len)?;
+      let origin = core::str::from_utf8(origin_bytes).map_err(|e| ser_err(format!("failed to decode {LEDGER_CHECKPOINT_LABEL}: {e}")))?.to_owned();
+      let entry_count = r.read_varint_u64()?;
+      let head_hash = r.read_hash()?;
+      let merkle_root = r.read_hash()?;
+      Ok(CheckpointBody { origin, entry_count, head_hash, merkle_root })
+    })
+    .map(Self::from_envelope)
+  }
+  #[inline]
+  fn resolve_verified_key<'a>(&self, policy: &VerifyPolicy<'a>) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
+    check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+    self.check_origin(policy.origin)?;
+    policy.resolve_key(&self.key_id)
   }
   fn verify_with_resolved(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     validate_origin(&self.origin)?;
@@ -239,9 +237,7 @@ impl LedgerCheckpoint {
   }
   /// Verifies this checkpoint's version, origin binding, and ML-DSA-65 signature under `policy`.
   pub fn verify(&self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
-    check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    self.check_origin(policy.origin)?;
-    self.verify_with_resolved(policy.resolve_key(&self.key_id)?)
+    self.verify_with_resolved(self.resolve_verified_key(policy)?)
   }
   /// Verifies an O(log N) Merkle inclusion proof for `entry_hash` against this checkpoint's `merkle_root`.
   pub fn verify_inclusion(&self, proof: &MerkleInclusionProof, entry_hash: &Blake3Hash) -> Result<(), IntegrityError> {
@@ -322,21 +318,15 @@ impl IntegrityLedger {
   }
   /// Verifies that this ledger is an append-only extension of `earlier` under `policy`.
   pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
-    check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    earlier.check_origin(policy.origin)?;
-    let pk = policy.resolve_key(&earlier.key_id)?;
+    let pk = earlier.resolve_verified_key(policy)?;
     self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
     self.verify_prefix_merkle_root(earlier.entry_count, &earlier.merkle_root)?;
     earlier.verify_with_resolved(pk)
   }
   /// Verifies monotonic continuity from `earlier` to `newer` against this ledger under `policy`.
   pub fn verify_checkpoint_continuity(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
-    check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    check_version(newer.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    earlier.check_origin(policy.origin)?;
-    newer.check_origin(policy.origin)?;
-    let earlier_pk = policy.resolve_key(&earlier.key_id)?;
-    let newer_pk = policy.resolve_key(&newer.key_id)?;
+    let earlier_pk = earlier.resolve_verified_key(policy)?;
+    let newer_pk = newer.resolve_verified_key(policy)?;
     if newer.entry_count < earlier.entry_count {
       return Err(IntegrityError::SequenceMismatch { index: self.len(), expected: earlier.entry_count, actual: newer.entry_count });
     }

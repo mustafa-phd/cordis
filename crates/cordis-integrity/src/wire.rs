@@ -30,6 +30,28 @@ fn map_decode_err(err: PostcardDecodeError) -> postcard::Error {
   }
 }
 
+macro_rules! impl_envelope_postcard {
+  ($ty:ty) => {
+    impl $ty {
+      pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, PostcardDecodeError> {
+        self.validate_headers().map_err(|_| PostcardDecodeError::Postcard(postcard::Error::SerdeSerCustom))?;
+        encode_postcard_bounded(self, DEFAULT_MAX_ENVELOPE_BYTES)
+      }
+      pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
+        let value: Self = decode_postcard_with_limits(bytes, DEFAULT_MAX_ENVELOPE_BYTES, DEFAULT_MAX_POSTCARD_DEPTH)?;
+        value.validate_headers().map_err(|_| PostcardDecodeError::Postcard(postcard::Error::DeserializeBadEncoding))?;
+        Ok(value)
+      }
+      pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        self.to_postcard_bounded().map_err(map_encode_err)
+      }
+      pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        Self::from_postcard_bounded(bytes).map_err(map_decode_err)
+      }
+    }
+  };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpRequestEnvelope {
   pub method: String,
@@ -67,22 +89,8 @@ impl HttpRequestEnvelope {
   pub fn validate_headers(&self) -> Result<(), &'static str> {
     validate_http_headers(&self.headers)
   }
-  pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, PostcardDecodeError> {
-    self.validate_headers().map_err(|_| PostcardDecodeError::Postcard(postcard::Error::SerdeSerCustom))?;
-    encode_postcard_bounded(self, DEFAULT_MAX_ENVELOPE_BYTES)
-  }
-  pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
-    let value: Self = decode_postcard_with_limits(bytes, DEFAULT_MAX_ENVELOPE_BYTES, DEFAULT_MAX_POSTCARD_DEPTH)?;
-    value.validate_headers().map_err(|_| PostcardDecodeError::Postcard(postcard::Error::DeserializeBadEncoding))?;
-    Ok(value)
-  }
-  pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-    self.to_postcard_bounded().map_err(map_encode_err)
-  }
-  pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-    Self::from_postcard_bounded(bytes).map_err(map_decode_err)
-  }
 }
+impl_envelope_postcard!(HttpRequestEnvelope);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpResponseEnvelope {
@@ -154,22 +162,8 @@ impl HttpResponseEnvelope {
     }
     validate_http_headers(&self.headers)
   }
-  pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, PostcardDecodeError> {
-    self.validate_headers().map_err(|_| PostcardDecodeError::Postcard(postcard::Error::SerdeSerCustom))?;
-    encode_postcard_bounded(self, DEFAULT_MAX_ENVELOPE_BYTES)
-  }
-  pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
-    let value: Self = decode_postcard_with_limits(bytes, DEFAULT_MAX_ENVELOPE_BYTES, DEFAULT_MAX_POSTCARD_DEPTH)?;
-    value.validate_headers().map_err(|_| PostcardDecodeError::Postcard(postcard::Error::DeserializeBadEncoding))?;
-    Ok(value)
-  }
-  pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-    self.to_postcard_bounded().map_err(map_encode_err)
-  }
-  pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-    Self::from_postcard_bounded(bytes).map_err(map_decode_err)
-  }
 }
+impl_envelope_postcard!(HttpResponseEnvelope);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

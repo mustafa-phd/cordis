@@ -2611,12 +2611,14 @@ fn merkle_inclusion_proofs_cover_single_pow2_non_pow2_eviction_and_tampering() {
   }
   assert_eq!(bounded.evicted_count(), 7);
   assert_eq!(bounded.merkle_root(), ref_mth(&bounded_hashes));
-  // Evicted leaf cannot produce an inclusion proof; all retained leaves [7..11) succeed.
-  assert!(matches!(bounded.merkle_inclusion_proof(6), Err(IntegrityError::SequenceMismatch { .. })));
-  for seq in 7..11u64 {
+  // Tile-backed ledger produces valid inclusion proofs for both evicted [0..7) and retained [7..11) leaves.
+  for seq in 0..11u64 {
     let p = bounded.merkle_inclusion_proof(seq).unwrap();
     assert!(p.verify_inclusion(&bounded_hashes[seq as usize], &bounded.merkle_root()).is_ok());
   }
+  // Deserialized ledger without an attached tile store still rejects evicted leaves.
+  let untiled = IntegrityLedger::from_postcard_verified(&bounded.to_postcard().unwrap()).unwrap();
+  assert!(matches!(untiled.merkle_inclusion_proof(6), Err(IntegrityError::SequenceMismatch { .. })));
 
   // Standalone MerkleFrontier matches ref_mth.
   let mut frontier = MerkleFrontier::new();

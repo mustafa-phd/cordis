@@ -45,6 +45,8 @@ pub mod merkle;
 mod mldsa65_verify;
 #[cfg(feature = "pqc")]
 pub mod pqc;
+#[cfg(feature = "ledger")]
+pub mod tile;
 #[cfg(feature = "pqc")]
 mod trust_store;
 pub mod wire;
@@ -66,6 +68,8 @@ pub use merkle::{MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, m
 pub use postcard::Error as PostcardError;
 #[cfg(feature = "pqc")]
 pub use pqc::*;
+#[cfg(feature = "ledger")]
+pub use tile::*;
 pub use wire::{DEFAULT_MAX_ENVELOPE_BYTES, DirEntry, EntryType, HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, Stats};
 
 #[cfg(feature = "std")]

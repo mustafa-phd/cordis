@@ -83,6 +83,11 @@ fn next_depth(depth: usize, max_depth: usize) -> Result<usize, ConfigDecodeError
   if depth >= max_depth { Err(ConfigDecodeError::DepthExceeded { max: max_depth }) } else { Ok(depth + 1) }
 }
 
+#[inline]
+fn child_deserializer<N>(node: N, options: ConfigDecodeOptions, depth: usize) -> Result<ConfigNodeDeserializer<N>, ConfigDecodeError> {
+  Ok(ConfigNodeDeserializer { node, options, depth: next_depth(depth, options.max_depth)? })
+}
+
 fn check_depth<'de, N: ConfigNode<'de>>(node: N, depth: usize, max_depth: usize) -> Result<(), ConfigDecodeError> {
   if depth > max_depth {
     return Err(ConfigDecodeError::DepthExceeded { max: max_depth });
@@ -269,7 +274,7 @@ impl<'de, N: ConfigNode<'de>> SeqAccess<'de> for NodeSeqAccess<N> {
     let Some(child) = self.node.array_get(idx) else {
       return Ok(None);
     };
-    seed.deserialize(ConfigNodeDeserializer { node: child, options: self.options, depth: next_depth(self.depth, self.options.max_depth)? }).map(Some)
+    seed.deserialize(child_deserializer(child, self.options, self.depth)?).map(Some)
   }
 
   #[inline]
@@ -287,48 +292,48 @@ struct DirectMapAccess<N> {
   depth: usize,
 }
 
+impl<'de, N: ConfigNode<'de>> DirectMapAccess<N> {
+  #[inline]
+  fn next_pair(&mut self) -> Option<(&'de str, N)> {
+    while self.index < self.len {
+      let idx = self.index;
+      self.index += 1;
+      let (k, v) = self.node.object_get(idx)?;
+      if self.options.skip_null_fields && matches!(v.kind(), ConfigNodeKind::Null) {
+        continue;
+      }
+      return Some((k, v));
+    }
+    None
+  }
+}
+
 impl<'de, N: ConfigNode<'de>> MapAccess<'de> for DirectMapAccess<N> {
   type Error = ConfigDecodeError;
 
   #[inline]
   fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-    while self.index < self.len {
-      let idx = self.index;
-      self.index += 1;
-      let Some((k, v)) = self.node.object_get(idx) else {
-        return Ok(None);
-      };
-      if self.options.skip_null_fields && matches!(v.kind(), ConfigNodeKind::Null) {
-        continue;
-      }
-      self.next_val = Some(v);
-      return seed.deserialize(IntoDeserializer::<ConfigDecodeError>::into_deserializer(k)).map(Some);
-    }
-    Ok(None)
+    let Some((k, v)) = self.next_pair() else {
+      return Ok(None);
+    };
+    self.next_val = Some(v);
+    seed.deserialize(IntoDeserializer::<ConfigDecodeError>::into_deserializer(k)).map(Some)
   }
 
   #[inline]
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
     let node = self.next_val.take().ok_or_else(|| ConfigDecodeError::Message("missing map value".into()))?;
-    seed.deserialize(ConfigNodeDeserializer { node, options: self.options, depth: next_depth(self.depth, self.options.max_depth)? })
+    seed.deserialize(child_deserializer(node, self.options, self.depth)?)
   }
 
   #[inline]
   fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, kseed: K, vseed: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
-    while self.index < self.len {
-      let idx = self.index;
-      self.index += 1;
-      let Some((k, node)) = self.node.object_get(idx) else {
-        return Ok(None);
-      };
-      if self.options.skip_null_fields && matches!(node.kind(), ConfigNodeKind::Null) {
-        continue;
-      }
-      let key = kseed.deserialize(IntoDeserializer::<ConfigDecodeError>::into_deserializer(k))?;
-      let val = vseed.deserialize(ConfigNodeDeserializer { node, options: self.options, depth: next_depth(self.depth, self.options.max_depth)? })?;
-      return Ok(Some((key, val)));
-    }
-    Ok(None)
+    let Some((k, node)) = self.next_pair() else {
+      return Ok(None);
+    };
+    let key = kseed.deserialize(IntoDeserializer::<ConfigDecodeError>::into_deserializer(k))?;
+    let val = vseed.deserialize(child_deserializer(node, self.options, self.depth)?)?;
+    Ok(Some((key, val)))
   }
 
   #[inline]
@@ -360,7 +365,7 @@ impl<'de, N: ConfigNode<'de>> MapAccess<'de> for NormalizedMapAccess<'de, N> {
   #[inline]
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
     let node = self.next_val.take().ok_or_else(|| ConfigDecodeError::Message("missing map value".into()))?;
-    seed.deserialize(ConfigNodeDeserializer { node, options: self.options, depth: next_depth(self.depth, self.options.max_depth)? })
+    seed.deserialize(child_deserializer(node, self.options, self.depth)?)
   }
 
   #[inline]
@@ -393,14 +398,14 @@ impl<'de, N: ConfigNode<'de>> VariantAccess<'de> for NodeEnumAccess<'de, N> {
   }
 
   fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
-    seed.deserialize(ConfigNodeDeserializer { node: self.payload, options: self.options, depth: next_depth(self.depth, self.options.max_depth)? })
+    seed.deserialize(child_deserializer(self.payload, self.options, self.depth)?)
   }
 
   fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
-    de::Deserializer::deserialize_seq(ConfigNodeDeserializer { node: self.payload, options: self.options, depth: next_depth(self.depth, self.options.max_depth)? }, visitor)
+    de::Deserializer::deserialize_seq(child_deserializer(self.payload, self.options, self.depth)?, visitor)
   }
 
   fn struct_variant<V: Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-    de::Deserializer::deserialize_map(ConfigNodeDeserializer { node: self.payload, options: self.options, depth: next_depth(self.depth, self.options.max_depth)? }, visitor)
+    de::Deserializer::deserialize_map(child_deserializer(self.payload, self.options, self.depth)?, visitor)
   }
 }

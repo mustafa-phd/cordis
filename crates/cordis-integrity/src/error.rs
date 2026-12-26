@@ -162,6 +162,18 @@ pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserial
   d.deserialize_seq(SeqVisitor(max, kind, core::marker::PhantomData))
 }
 
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[inline]
+pub(crate) fn map_encode_bounded_err<T: serde::Serialize + ?Sized>(value: &T, err: crate::codec::PostcardDecodeError, kind: &'static str) -> IntegrityError {
+  match err {
+    crate::codec::PostcardDecodeError::PayloadTooLarge { actual, max } => {
+      let exact = crate::codec::encoded_postcard_len(value).unwrap_or(actual);
+      IntegrityError::LimitExceeded { kind, limit: max, actual: exact }
+    }
+    other => ser_err(other),
+  }
+}
+
 #[cfg(feature = "pqc")]
 pub(crate) fn map_decode_err(err: crate::codec::PostcardDecodeError, bytes_kind: &'static str, label: &str) -> IntegrityError {
   use crate::codec::PostcardDecodeError as E;

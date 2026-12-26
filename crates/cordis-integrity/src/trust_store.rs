@@ -8,7 +8,7 @@ use serde::de;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, PostcardDecodeError, WireReader, encode_postcard_bounded, encoded_postcard_len};
+use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, WireReader, encode_postcard_bounded};
 
 #[inline]
 fn folded_mul(a: u64, b: u64) -> u64 {
@@ -66,10 +66,10 @@ impl Hasher for FoldBlake3Hasher {
 
 type Blake3Map<V> = HashMap<Blake3Hash, V, FoldBlake3BuildHasher>;
 type Blake3Set = HashSet<Blake3Hash, FoldBlake3BuildHasher>;
-use crate::envelope::SignedEnvelope;
-use crate::error::{IntegrityError, check_version, de_bounded_seq, ser_err, version_err};
+use crate::envelope::{SignedEnvelope, decode_signed_envelope_wire};
+use crate::error::{IntegrityError, check_version, de_bounded_seq, map_encode_bounded_err};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash};
-use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
+use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, current_unix_secs};
 
 pub const TRUST_STORE_UPDATE_VERSION: u16 = 1;
 const TRUST_STORE_UPDATE_CONTEXT: &[u8] = b"cordis:integrity:trust-store-update:v1";
@@ -276,22 +276,13 @@ impl TrustStoreUpdate {
     Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES)
   }
   pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize) -> Result<SignedTrustStoreUpdate, IntegrityError> {
-    if bytes.len() > max_bytes {
-      return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: max_bytes, actual: bytes.len() });
-    }
-    let mut r = WireReader::new(bytes, TRUST_STORE_UPDATE_LABEL);
-    let envelope_version = r.read_u16()?;
-    if envelope_version != TRUST_STORE_UPDATE_VERSION {
-      return Err(version_err(envelope_version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL));
-    }
-    let key_id = r.read_hash()?;
-    let body_version = r.read_varint_u64()?;
-    let expires_at = r.read_varint_u64()?;
-    let (store, rem) = TrustStore::decode_canonical_wire_prefix(r.remaining())?;
-    let mut r = WireReader::new(rem, TRUST_STORE_UPDATE_LABEL);
-    let sig_bytes = r.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?;
-    r.finish()?;
-    Ok(SignedEnvelope { version: envelope_version, key_id, body: Self { version: body_version, expires_at, store }, signature: MlDsa65Signature::try_from_slice(sig_bytes)? })
+    decode_signed_envelope_wire(bytes, max_bytes, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL, |r| {
+      let version = r.read_varint_u64()?;
+      let expires_at = r.read_varint_u64()?;
+      let (store, rem) = TrustStore::decode_canonical_wire_prefix(r.remaining())?;
+      r.set_remaining(rem);
+      Ok(Self { version, expires_at, store })
+    })
   }
 }
 
@@ -558,13 +549,7 @@ impl TrustStore {
 
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
     self.check_limits()?;
-    encode_postcard_bounded(self, DEFAULT_MAX_POSTCARD_BYTES).map_err(|err| match err {
-      PostcardDecodeError::PayloadTooLarge { actual, max } => {
-        let exact = encoded_postcard_len(self).unwrap_or(actual);
-        IntegrityError::LimitExceeded { kind: "trust store bytes", limit: max, actual: exact }
-      }
-      other => ser_err(other),
-    })
+    encode_postcard_bounded(self, DEFAULT_MAX_POSTCARD_BYTES).map_err(|err| map_encode_bounded_err(self, err, "trust store bytes"))
   }
 
   fn try_raw_key(bytes: &[u8]) -> Option<Self> {
