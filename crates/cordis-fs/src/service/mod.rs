@@ -448,9 +448,9 @@ impl Fs {
     ensure(!req.is_empty(), || inv_path(&url, "open requires at least one of read, write, or append"))?;
     let (m, c, ctx) = self.prep_confined(&url, req, |o| o.open, "open", !opts.create_new).await?;
     validate_open_opts(&opts, &url)?;
-    let (can_read, can_write) = (opts.read, opts.write || opts.append);
+    let (can_read, can_write, append) = (opts.read, opts.write || opts.append, opts.append);
     let handle = m.provider.open(c, opts, &ctx).await.map_err(|e| self.redact_err(e, &url, req, "open"))?;
-    Ok(OpenedFile::new(url, handle, can_read, can_write))
+    Ok(OpenedFile::new(url, handle, can_read, can_write, append))
   }
   pub async fn scope<F: FnOnce(Fs) -> Fut, Fut: Future<Output = T>, T>(&self, f: F) -> T {
     f(self.clone()).await

@@ -4,9 +4,13 @@ use crate::{
   error::{ensure, fserr, inv_path},
 };
 use cordis_core::lock::{read, write};
+use futures_util::io::{AsyncRead, AsyncSeek, AsyncWrite};
 use std::{
   fmt,
-  sync::{Arc, RwLock},
+  io::{self, SeekFrom},
+  pin::Pin,
+  sync::{Arc, Mutex, PoisonError, RwLock},
+  task::{Context, Poll, ready},
 };
 use url::Url;
 
@@ -14,21 +18,57 @@ struct OpenedFileInner {
   url: Url,
   can_read: bool,
   can_write: bool,
+  append: bool,
   handle: RwLock<Option<Arc<dyn FileHandle>>>,
 }
 
-#[derive(Clone)]
+impl OpenedFileInner {
+  fn active(&self) -> FsResult<Arc<dyn FileHandle>> {
+    read(&self.handle).as_ref().map(Arc::clone).ok_or_else(|| inv_path(&self.url, "file handle is closed"))
+  }
+  fn active_for(&self, allowed: bool, op: &str) -> FsResult<Arc<dyn FileHandle>> {
+    let h = self.active()?;
+    ensure(allowed, || fserr(FsErrorCode::PermissionDenied, &self.url, format!("file handle not opened for {op}")))?;
+    Ok(h)
+  }
+  fn take_handle(&self) -> Option<Arc<dyn FileHandle>> {
+    write(&self.handle).take()
+  }
+}
+
+enum IoState {
+  Idle,
+  Read(BoxFuture<'static, FsResult<Vec<u8>>>),
+  Write(BoxFuture<'static, FsResult<(usize, u64)>>),
+  Flush(BoxFuture<'static, FsResult<()>>),
+  Close(BoxFuture<'static, FsResult<()>>),
+  SeekEnd { delta: i64, fut: BoxFuture<'static, FsResult<Stats>> },
+}
+
 pub struct OpenedFile {
   inner: Arc<OpenedFileInner>,
+  cursor: u64,
+  state: Mutex<IoState>,
 }
+
+impl Clone for OpenedFile {
+  fn clone(&self) -> Self {
+    Self { inner: Arc::clone(&self.inner), cursor: self.cursor, state: Mutex::new(IoState::Idle) }
+  }
+}
+
+fn checked_seek(base: u64, delta: i64) -> io::Result<u64> {
+  base.checked_add_signed(delta).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek to a negative or overflowing position"))
+}
+
 macro_rules! fwd_active {
   ($($name:ident -> $ret:ty;)*) => {
-    $(pub async fn $name(&self) -> FsResult<$ret> { self.active()?.$name().await })*
+    $(pub async fn $name(&self) -> FsResult<$ret> { self.inner.active()?.$name().await })*
   };
 }
 impl OpenedFile {
-  pub(super) fn new(url: Url, handle: Box<dyn FileHandle>, can_read: bool, can_write: bool) -> Self {
-    Self { inner: Arc::new(OpenedFileInner { url, can_read, can_write, handle: RwLock::new(Some(Arc::from(handle))) }) }
+  pub(super) fn new(url: Url, handle: Box<dyn FileHandle>, can_read: bool, can_write: bool, append: bool) -> Self {
+    Self { inner: Arc::new(OpenedFileInner { url, can_read, can_write, append, handle: RwLock::new(Some(Arc::from(handle))) }), cursor: 0, state: Mutex::new(IoState::Idle) }
   }
   pub fn url(&self) -> &Url {
     &self.inner.url
@@ -36,22 +76,14 @@ impl OpenedFile {
   pub fn is_closed(&self) -> bool {
     read(&self.inner.handle).is_none()
   }
-  fn active(&self) -> FsResult<Arc<dyn FileHandle>> {
-    read(&self.inner.handle).as_ref().map(Arc::clone).ok_or_else(|| inv_path(&self.inner.url, "file handle is closed"))
-  }
-  fn active_for(&self, allowed: bool, op: &str) -> FsResult<Arc<dyn FileHandle>> {
-    let h = self.active()?;
-    ensure(allowed, || fserr(FsErrorCode::PermissionDenied, &self.inner.url, format!("file handle not opened for {op}")))?;
-    Ok(h)
-  }
   pub async fn read_at(&self, offset: u64, len: usize) -> FsResult<Vec<u8>> {
-    self.active_for(self.inner.can_read, "reading")?.read_at(offset, len).await
+    self.inner.active_for(self.inner.can_read, "reading")?.read_at(offset, len).await
   }
   pub async fn write_at(&self, offset: u64, data: impl AsRef<[u8]>) -> FsResult<usize> {
-    self.active_for(self.inner.can_write, "writing")?.write_at(offset, data.as_ref().to_vec()).await
+    self.inner.active_for(self.inner.can_write, "writing")?.write_at(offset, data.as_ref().to_vec()).await
   }
   pub async fn truncate(&self, len: u64) -> FsResult<()> {
-    self.active_for(self.inner.can_write, "writing")?.truncate(len).await
+    self.inner.active_for(self.inner.can_write, "writing")?.truncate(len).await
   }
   fwd_active! {
     stat -> Stats;
@@ -64,8 +96,7 @@ impl OpenedFile {
     unlock -> ();
   }
   pub async fn close(&self) -> FsResult<()> {
-    let h = write(&self.inner.handle).take();
-    if let Some(h) = h {
+    if let Some(h) = self.inner.take_handle() {
       h.close().await?;
     }
     Ok(())
@@ -91,12 +122,136 @@ impl FileHandle for OpenedFile {
     fn close(&self) -> ();
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
-    Box::pin(async move { self.active_for(self.inner.can_write, "writing")?.write_at(offset, data).await })
+    Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.write_at(offset, data).await })
+  }
+}
+impl AsyncRead for OpenedFile {
+  fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+    let this = self.get_mut();
+    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    let res = loop {
+      if let IoState::Read(fut) = state {
+        break ready!(fut.as_mut().poll(cx));
+      }
+      *state = IoState::Idle;
+      let handle = this.inner.active_for(this.inner.can_read, "reading")?;
+      if buf.is_empty() {
+        return Poll::Ready(Ok(0));
+      }
+      let (offset, len) = (this.cursor, buf.len());
+      *state = IoState::Read(Box::pin(async move { handle.read_at(offset, len).await }));
+    };
+    *state = IoState::Idle;
+    let bytes = res?;
+    let n = bytes.len().min(buf.len());
+    buf[..n].copy_from_slice(&bytes[..n]);
+    this.cursor = this.cursor.saturating_add(n as u64);
+    Poll::Ready(Ok(n))
+  }
+}
+impl AsyncWrite for OpenedFile {
+  fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    let this = self.get_mut();
+    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    let res = loop {
+      if let IoState::Write(fut) = state {
+        break ready!(fut.as_mut().poll(cx));
+      }
+      *state = IoState::Idle;
+      let handle = this.inner.active_for(this.inner.can_write, "writing")?;
+      if buf.is_empty() {
+        return Poll::Ready(Ok(0));
+      }
+      let (append, offset, data) = (this.inner.append, this.cursor, buf.to_vec());
+      *state = IoState::Write(Box::pin(async move {
+        let base = if append { handle.stat().await?.size } else { offset };
+        let n = handle.write_at(base, data).await?;
+        Ok((n, base.saturating_add(n as u64)))
+      }));
+    };
+    *state = IoState::Idle;
+    let (n, next_cursor) = res?;
+    this.cursor = next_cursor;
+    Poll::Ready(Ok(n))
+  }
+  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    let this = self.get_mut();
+    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    let res = loop {
+      if let IoState::Flush(fut) = state {
+        break ready!(fut.as_mut().poll(cx));
+      }
+      *state = IoState::Idle;
+      let handle = this.inner.active()?;
+      *state = IoState::Flush(Box::pin(async move { handle.sync_data().await }));
+    };
+    *state = IoState::Idle;
+    Poll::Ready(res.map_err(Into::into))
+  }
+  fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    let this = self.get_mut();
+    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    let res = loop {
+      if let IoState::Close(fut) = state {
+        break ready!(fut.as_mut().poll(cx));
+      }
+      *state = IoState::Idle;
+      let Some(handle) = this.inner.take_handle() else {
+        return Poll::Ready(Ok(()));
+      };
+      *state = IoState::Close(Box::pin(async move { handle.close().await }));
+    };
+    *state = IoState::Idle;
+    Poll::Ready(res.map_err(Into::into))
+  }
+}
+impl AsyncSeek for OpenedFile {
+  fn poll_seek(self: Pin<&mut Self>, cx: &mut Context<'_>, pos: SeekFrom) -> Poll<io::Result<u64>> {
+    let this = self.get_mut();
+    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    match pos {
+      SeekFrom::Start(offset) => {
+        *state = IoState::Idle;
+        this.inner.active()?;
+        this.cursor = offset;
+        Poll::Ready(Ok(offset))
+      }
+      SeekFrom::Current(delta) => {
+        *state = IoState::Idle;
+        this.inner.active()?;
+        let next = checked_seek(this.cursor, delta)?;
+        this.cursor = next;
+        Poll::Ready(Ok(next))
+      }
+      SeekFrom::End(delta) => {
+        let res = loop {
+          if let IoState::SeekEnd { delta: prev, fut } = state
+            && *prev == delta
+          {
+            break ready!(fut.as_mut().poll(cx));
+          }
+          *state = IoState::Idle;
+          let handle = this.inner.active()?;
+          *state = IoState::SeekEnd { delta, fut: Box::pin(async move { handle.stat().await }) };
+        };
+        *state = IoState::Idle;
+        let next = checked_seek(res?.size, delta)?;
+        this.cursor = next;
+        Poll::Ready(Ok(next))
+      }
+    }
   }
 }
 impl fmt::Debug for OpenedFile {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("OpenedFile").field("url", &self.inner.url.as_str()).field("can_read", &self.inner.can_read).field("can_write", &self.inner.can_write).field("closed", &self.is_closed()).finish()
+    f.debug_struct("OpenedFile")
+      .field("url", &self.inner.url.as_str())
+      .field("can_read", &self.inner.can_read)
+      .field("can_write", &self.inner.can_write)
+      .field("append", &self.inner.append)
+      .field("cursor", &self.cursor)
+      .field("closed", &self.is_closed())
+      .finish()
   }
 }
 
