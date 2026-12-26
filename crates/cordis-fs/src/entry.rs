@@ -50,6 +50,58 @@ pub struct WriteOptions {
   pub sync: bool,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenOptions {
+  pub read: bool,
+  pub write: bool,
+  pub append: bool,
+  pub create: bool,
+  pub create_new: bool,
+  pub truncate: bool,
+  pub mode: Option<u32>,
+  pub if_match: Option<String>,
+}
+impl OpenOptions {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn read(mut self, read: bool) -> Self {
+    self.read = read;
+    self
+  }
+  pub fn write(mut self, write: bool) -> Self {
+    self.write = write;
+    self
+  }
+  pub fn append(mut self, append: bool) -> Self {
+    self.append = append;
+    self
+  }
+  pub fn create(mut self, create: bool) -> Self {
+    self.create = create;
+    self
+  }
+  pub fn create_new(mut self, create_new: bool) -> Self {
+    self.create_new = create_new;
+    self
+  }
+  pub fn truncate(mut self, truncate: bool) -> Self {
+    self.truncate = truncate;
+    self
+  }
+  pub fn mode(mut self, mode: u32) -> Self {
+    self.mode = Some(mode);
+    self
+  }
+  pub fn if_match(mut self, version: impl Into<String>) -> Self {
+    self.if_match = Some(version.into());
+    self
+  }
+  pub(crate) fn wants_write(&self) -> bool {
+    self.write || self.append || self.create || self.create_new || self.truncate
+  }
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteResult {
   pub version: Option<String>,
 }

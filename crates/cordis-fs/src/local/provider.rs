@@ -3,17 +3,17 @@ use super::{
   confinement::{ConfinedRoot, RootCache, Target, new_root_cache, resolve_realpath_sync},
   io_util::{Op, assert_file, denied, io_err, ms_to_system_time, not_dir, to_entry_owned, to_path, to_version},
   ops::{
-    LocalWalkState, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, mkdir_sync, open_for_write, open_local, read_chunk_std, read_dir_batch,
-    read_link_sync, read_to_eof_std, rename_sync, resolve_and_open_with_root, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_from_file, stream_write_chunks, symlink_sync, unlink_if_inode,
-    walk_next_batch,
+    LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, mkdir_sync, open_for_write, open_local, read_chunk_std,
+    read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_and_open_with_root, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_from_file, stream_write_chunks, symlink_sync,
+    unlink_if_inode, walk_next_batch,
   },
-  safe_open::SafeOpenOptions,
+  safe_open::{CapDir, SafeOpenOptions},
   watcher::watch_path,
 };
 use crate::{
-  BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntryStream, EntryType, FileTimes, FsErrorCode, FsPolicy, FsProvider, FsResult, GlobMatcher, OpContext,
-  RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WalkEntry, WalkOptions, WatchDisposer, Watcher, WriteOptions,
-  WriteResult,
+  BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy, FsProvider, FsResult, GlobMatcher,
+  OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WalkEntry, WalkOptions,
+  WatchDisposer, Watcher, WriteOptions, WriteResult,
   entry::validate_write_opts,
   error::{ensure, fserr},
 };
@@ -21,7 +21,7 @@ use futures_util::stream::{self, BoxStream};
 use std::{
   collections::VecDeque,
   io::{Seek, SeekFrom, Write},
-  path::PathBuf,
+  path::{Path, PathBuf},
   sync::Arc,
 };
 use url::Url;
@@ -67,6 +67,24 @@ impl LocalFs {
         assert_file(tt, &dest)?;
       }
       spawn_fs(move || f(to_entry_owned(fp), to_entry_owned(tp), ft || tt, ctx, roots, src, dest)).await
+    })
+  }
+  fn run_batch<T: Send + 'static>(
+    &self, urls: &[Url], opts: StatOptions, ctx: &OpContext, f: impl Fn(&Url, Option<(&Path, Result<&ConfinedRoot, &FsError>)>, bool, &mut Option<(PathBuf, CapDir)>) -> FsResult<T> + Send + 'static,
+  ) -> BoxFuture<'_, Vec<FsResult<T>>> {
+    let (urls, roots, ctx) = (urls.to_vec(), Arc::clone(&self.roots), ctx.clone());
+    Box::pin(async move {
+      if urls.is_empty() {
+        return Vec::new();
+      }
+      let (len, follow) = (urls.len(), opts.follow);
+      spawn_fs(move || {
+        let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &urls[0], Op::Other, false)));
+        let mut batch_parent = None;
+        Ok(urls.iter().map(|u| f(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, &mut batch_parent)).collect())
+      })
+      .await
+      .unwrap_or_else(|e| (0..len).map(|_| Err(e.clone())).collect())
     })
   }
 }
@@ -348,37 +366,39 @@ impl FsProvider for LocalFs {
       .await
     })
   }
-  fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-    let (urls, roots, ctx) = (urls.to_vec(), Arc::clone(&self.roots), ctx.clone());
+  fn open(&self, url: Url, opts: OpenOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
     Box::pin(async move {
-      if urls.is_empty() {
-        return Vec::new();
-      }
-      let (len, follow) = (urls.len(), opts.follow);
       spawn_fs(move || {
-        let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &urls[0], Op::Other, false)));
-        let mut batch_parent = None;
-        Ok(urls.iter().map(|u| resolve_and_stat_with_root(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, Some(&mut batch_parent))).collect())
+        let (p, t) = super::io_util::to_path_cow(&url)?;
+        assert_file(t, &url)?;
+        let e = super::io_util::to_entry(&p);
+        let op = if opts.wants_write() { Op::Mut } else { Op::Read };
+        let no_im = opts.if_match.is_none();
+        let spec = SafeOpenOptions {
+          read: opts.read,
+          write: opts.write,
+          append: opts.append,
+          create: !opts.create_new && opts.create,
+          create_new: opts.create_new,
+          truncate: opts.truncate && no_im,
+          mode: no_im.then_some(opts.mode).flatten(),
+          ..Default::default()
+        };
+        let (file, _) = open_local(&e, ctx.primary_root(), Some(&roots), &url, op, spec, opts.if_match.as_deref())?;
+        if !no_im && opts.truncate {
+          file.set_len(0).map_err(|er| io_err(er, &url, Op::Mut))?;
+        }
+        Ok(Box::new(LocalFileHandle::new(file, url)) as Box<dyn FileHandle>)
       })
       .await
-      .unwrap_or_else(|e| vec![Err(e); len])
     })
   }
+  fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+    self.run_batch(urls, opts, ctx, |u, opened, follow, bp| resolve_and_stat_with_root(u, opened, follow, Some(bp)))
+  }
   fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndOpenResult>>> {
-    let (urls, roots, ctx) = (urls.to_vec(), Arc::clone(&self.roots), ctx.clone());
-    Box::pin(async move {
-      if urls.is_empty() {
-        return Vec::new();
-      }
-      let (len, follow) = (urls.len(), opts.follow);
-      spawn_fs(move || {
-        let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &urls[0], Op::Other, false)));
-        let mut batch_parent = None;
-        Ok(urls.iter().map(|u| resolve_and_open_with_root(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, inline_limit, Some(&mut batch_parent))).collect())
-      })
-      .await
-      .unwrap_or_else(|e| (0..len).map(|_| Err(e.clone())).collect())
-    })
+    self.run_batch(urls, opts, ctx, move |u, opened, follow, bp| resolve_and_open_with_root(u, opened, follow, inline_limit, Some(bp)))
   }
   fn walk(
     &self, root: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>, ctx: &OpContext,

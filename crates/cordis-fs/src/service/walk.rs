@@ -130,9 +130,9 @@ impl<D> WalkCore<D> {
     entry
   }
   #[inline]
-  pub(crate) fn yield_entry(&mut self, entry: WalkEntry) -> Option<FsResult<WalkEntry>> {
+  pub(crate) fn record_yield(&mut self, entry: WalkEntry) -> WalkEntry {
     self.yielded += 1;
-    Some(Ok(entry))
+    entry
   }
   #[inline]
   pub(crate) fn next_task(&mut self) -> Option<WalkTask<D>> {
@@ -175,16 +175,17 @@ impl WalkState {
     self.core.push_root(root_url, canon);
     Ok(true)
   }
-  async fn next_item(&mut self) -> Option<FsResult<WalkEntry>> {
+  async fn next_item_inner(&mut self) -> FsResult<Option<WalkEntry>> {
     if self.core.check_limit() {
-      return None;
+      return Ok(None);
     }
     if let Some(root_url) = self.init_root.take() {
       match self.init_walk(root_url).await {
         Ok(true) => {}
         res => {
           self.core.done = true;
-          return res.err().map(Err);
+          res?;
+          return Ok(None);
         }
       }
     }
@@ -192,19 +193,13 @@ impl WalkState {
       if let Some(DirEntry { name, entry_type: raw_type }) = self.pending.pop() {
         let Some(p) = self.core.plan_entry(&name, raw_type) else { continue };
         let Some(f_url) = self.core.cur.as_ref().map(|f| &f.dir) else { continue };
-        let url = match join_child_url(f_url, &name) {
-          Ok(u) => u,
-          Err(e) => return Some(Err(e)),
-        };
+        let url = join_child_url(f_url, &name)?;
         if !self.core.permits_read(&url) {
           continue;
         }
         let canon_child = if p.is_dir {
-          match self.core.visit_dir_canon(&name) {
-            Ok(Some(c)) => c,
-            Ok(None) => continue,
-            Err(e) => return Some(Err(e)),
-          }
+          let Some(c) = self.core.visit_dir_canon(&name)? else { continue };
+          c
         } else {
           None
         };
@@ -218,17 +213,17 @@ impl WalkState {
             Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
             Err(e) if e.code == FsErrorCode::NotFound => {
               if p.can_yield {
-                return self.core.yield_entry(WalkEntry { url, relative_path: rel, entry_type: EntryType::Symlink, depth: p.depth });
+                return Ok(Some(self.core.record_yield(WalkEntry { url, relative_path: rel, entry_type: EntryType::Symlink, depth: p.depth })));
               }
               continue;
             }
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Err(e),
           };
           let et = match self.fs.stat(&canon).await {
             Ok(st) => st.entry_type,
             Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
             Err(e) if e.code == FsErrorCode::NotFound => EntryType::Symlink,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Err(e),
           };
           if et == EntryType::Directory {
             let Some(c) = (!self.core.is_excluded(&rel, true)).then(|| self.core.visit_canon(canon)).flatten() else { continue };
@@ -240,12 +235,13 @@ impl WalkState {
           p.can_yield.then_some(WalkEntry { url, relative_path: rel, entry_type: raw_type, depth: p.depth })
         };
         if let Some(entry) = item {
-          return self.core.yield_entry(entry);
+          return Ok(Some(self.core.record_yield(entry)));
         }
         continue;
       }
-      let frame = match self.core.next_task()? {
-        WalkTask::Leave(entry) => return Some(Ok(entry)),
+      let Some(task) = self.core.next_task() else { return Ok(None) };
+      let frame = match task {
+        WalkTask::Leave(entry) => return Ok(Some(entry)),
         WalkTask::Enter(frame) => frame,
       };
       if !self.core.permits_read(&frame.dir) {
@@ -254,12 +250,15 @@ impl WalkState {
       let mut entries = match self.fs.readdir_all_resolved(frame.dir.clone()).await {
         Ok(v) => v,
         Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
-        Err(e) => return Some(Err(e)),
+        Err(e) => return Err(e),
       };
       entries.sort_unstable_by(|a, b| b.name.cmp(&a.name));
       self.pending = entries;
       self.core.cur = Some(frame);
     }
+  }
+  async fn next_item(&mut self) -> Option<FsResult<WalkEntry>> {
+    self.next_item_inner().await.transpose()
   }
 }
 

@@ -3,14 +3,14 @@ mod file_ref;
 mod mount;
 mod walk;
 
-pub use file_ref::{FileRef, WriteSource};
+pub use file_ref::{FileRef, OpenedFile, WriteSource};
 pub use mount::MountGuard;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub(crate) use walk::{WalkCore, WalkFrame, WalkTask};
 
 use crate::{
-  BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, PathInput,
-  RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WatchOptions, Watcher, WriteOptions,
+  BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, OpenOptions,
+  PathInput, RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WatchOptions, Watcher, WriteOptions,
   WriteResult, bytes_stream,
   entry::{clamp_range, match_version, validate_atomic_target, validate_write_opts},
   error::{denied, ensure, fserr, inv_path, not_sup},
@@ -285,6 +285,24 @@ impl Fs {
   }
   pub fn file(&self, p: impl Into<PathInput>) -> FsResult<FileRef> {
     Ok(FileRef::new(self.clone(), self.resolve(p)?))
+  }
+  pub async fn open(&self, p: impl Into<PathInput>, opts: OpenOptions) -> FsResult<OpenedFile> {
+    let url = self.resolve(p)?;
+    let mut req = FsPermissionSet::NONE;
+    if opts.read {
+      req |= FsPermissionSet::READ;
+    }
+    if opts.wants_write() {
+      req |= FsPermissionSet::WRITE;
+    }
+    ensure(!req.is_empty(), || inv_path(&url, "open requires at least one of read, write, or append"))?;
+    let (m, c, ctx) = self.prep_confined(&url, req, |o| o.open, "open", !opts.create_new).await?;
+    ensure(!(opts.create_new && opts.if_match.is_some()), || inv_path(&url, "cannot combine create_new and if_match"))?;
+    ensure(!((opts.create || opts.create_new || opts.truncate) && !(opts.write || opts.append)), || inv_path(&url, "create/truncate requires write or append"))?;
+    let can_read = opts.read;
+    let can_write = opts.write || opts.append;
+    let handle = m.provider.open(c, opts, &ctx).await.map_err(|e| self.redact_err(e, &url, req, "open"))?;
+    Ok(OpenedFile::new(url, handle, can_read, can_write))
   }
   pub async fn scope<F: FnOnce(Fs) -> Fut, Fut: Future<Output = T>, T>(&self, f: F) -> T {
     f(self.clone()).await

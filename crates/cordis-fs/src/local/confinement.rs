@@ -327,44 +327,39 @@ fn ancestors_are_real_dirs(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn make_proc_fd_path(dir: &CapDir) -> Option<PathBuf> {
+#[inline]
+fn fmt_proc_fd<'a>(dir: &CapDir, buf: &'a mut [u8; 40]) -> Option<&'a str> {
   use std::os::fd::{AsFd as _, AsRawFd as _};
   let fd = dir.as_fd().as_raw_fd();
   if fd < 0 {
     return None;
   }
+  const PREFIX: &[u8] = b"/proc/self/fd/";
   let mut num = [0u8; 20];
   let digits = cordis_integrity::ascii::fmt_u64(fd as u64, &mut num);
-  let mut s = String::with_capacity(14 + digits.len());
-  s.push_str("/proc/self/fd/");
-  s.push_str(std::str::from_utf8(digits).ok()?);
-  Some(PathBuf::from(s))
+  let len = PREFIX.len() + digits.len();
+  buf[..PREFIX.len()].copy_from_slice(PREFIX);
+  buf[PREFIX.len()..len].copy_from_slice(digits);
+  std::str::from_utf8(&buf[..len]).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn make_proc_fd_path(dir: &CapDir) -> Option<PathBuf> {
+  let mut buf = [0u8; 40];
+  Some(PathBuf::from(fmt_proc_fd(dir, &mut buf)?))
 }
 
 #[cfg(target_os = "linux")]
 fn proc_fd_path_matches(dir: &CapDir, cached_proc_path: Option<&Path>, expected: &Path) -> Option<bool> {
-  if let Some(p) = cached_proc_path {
-    return match std::fs::read_link(p) {
-      Ok(actual) => Some(actual == expected),
-      Err(_) => None,
-    };
-  }
-  use std::os::fd::{AsFd as _, AsRawFd as _};
-  let fd = dir.as_fd().as_raw_fd();
-  if fd < 0 {
-    return Some(false);
-  }
-  let mut num = [0u8; 20];
-  let digits = cordis_integrity::ascii::fmt_u64(fd as u64, &mut num);
   let mut buf = [0u8; 40];
-  const PREFIX: &[u8] = b"/proc/self/fd/";
-  buf[..PREFIX.len()].copy_from_slice(PREFIX);
-  buf[PREFIX.len()..PREFIX.len() + digits.len()].copy_from_slice(digits);
-  let path_str = std::str::from_utf8(&buf[..PREFIX.len() + digits.len()]).ok()?;
-  match std::fs::read_link(path_str) {
-    Ok(actual) => Some(actual == expected),
-    Err(_) => None,
-  }
+  let path: &Path = match cached_proc_path {
+    Some(p) => p,
+    None => match fmt_proc_fd(dir, &mut buf) {
+      Some(s) => Path::new(s),
+      None => return Some(false),
+    },
+  };
+  std::fs::read_link(path).ok().map(|actual| actual == expected)
 }
 
 fn dir_is_live(dir: &CapDir, #[cfg(target_os = "linux")] cached_proc_path: Option<&Path>, entry_path: &Path, canon: &Path, has_distinct_canon: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {

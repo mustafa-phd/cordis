@@ -243,6 +243,22 @@ pub(crate) fn append_encoded_segments(base: &Url, segs: &[String], trailing: boo
 fn needs_name_encode(b: u8) -> bool {
   b <= 0x20 || matches!(b, b'%' | b'?' | b'#' | b'\\') || b >= 0x80
 }
+#[inline]
+fn is_windows_drive_pipe(b: &[u8]) -> bool {
+  b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b'|'
+}
+#[inline]
+fn try_extend_segments(base: &Url, f: impl FnOnce(&mut url::PathSegmentsMut<'_>)) -> Option<Url> {
+  let mut out = base.clone();
+  let ok = if let Ok(mut segs) = out.path_segments_mut() {
+    segs.pop_if_empty();
+    f(&mut segs);
+    true
+  } else {
+    false
+  };
+  ok.then_some(out)
+}
 #[cfg(feature = "memory")]
 pub(crate) fn push_encoded_path(out: &mut String, s: &str) {
   if s.as_bytes().iter().all(|&c| !needs_name_encode(c)) {
@@ -319,20 +335,15 @@ pub(crate) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
       clean = false;
     }
   }
-  if b.len() == 2 && b[1] == b'|' && b[0].is_ascii_alphabetic() && dir.scheme() == "file" {
+  if is_windows_drive_pipe(b) && dir.scheme() == "file" {
     return resolve_path([name], Some(dir));
   }
-  if clean {
-    let mut out = dir.clone();
-    let ok = if let Ok(mut segs) = out.path_segments_mut() {
-      segs.pop_if_empty().push(name);
-      true
-    } else {
-      false
-    };
-    if ok {
-      return Ok(out);
-    }
+  if clean
+    && let Some(out) = try_extend_segments(dir, |s| {
+      s.push(name);
+    })
+  {
+    return Ok(out);
   }
   let base_path = dir.path().trim_end_matches('/');
   let mut p = String::with_capacity(base_path.len() + 1 + name.len());
@@ -414,7 +425,7 @@ fn write_segments<'a>(names: impl IntoIterator<Item = &'a str>, base: &Url, out:
       out.push('/');
     }
     let b = n.as_bytes();
-    if base.scheme() == "file" && b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b'|' && (count == 0 || last_was_dotdot) {
+    if base.scheme() == "file" && is_windows_drive_pipe(b) && (count == 0 || last_was_dotdot) {
       let mut probe = String::with_capacity(out.len() + 2);
       probe.push_str(out);
       probe.push_str(n);
@@ -452,7 +463,7 @@ fn is_simple_rel_path(s: &str, base: &Url) -> bool {
         return false;
       }
       let seg = &b[seg_start..i];
-      if seg == b"." || seg == b".." || (is_file && seg_start == 0 && seg.len() == 2 && seg[0].is_ascii_alphabetic() && seg[1] == b'|') {
+      if seg == b"." || seg == b".." || (is_file && seg_start == 0 && is_windows_drive_pipe(seg)) {
         return false;
       }
       seg_start = i + 1;
@@ -464,7 +475,7 @@ fn is_simple_rel_path(s: &str, base: &Url) -> bool {
     }
   }
   let tail = &b[seg_start..];
-  !(tail == b"." || tail == b".." || (is_file && seg_start == 0 && tail.len() == 2 && tail[0].is_ascii_alphabetic() && tail[1] == b'|'))
+  !(tail == b"." || tail == b".." || (is_file && seg_start == 0 && is_windows_drive_pipe(tail)))
 }
 pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<Url> {
   let (input, bad) = (path.into(), |m: &str, inp: &PathInput| FsError::invalid_path(None, format!("{m}: {inp:?}")));
@@ -485,14 +496,9 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
         }) {
           return Ok(out);
         }
-        let mut out = base.clone();
-        let ok = if let Ok(mut segs) = out.path_segments_mut() {
-          segs.pop_if_empty().extend(s.split('/'));
-          true
-        } else {
-          false
-        };
-        if ok {
+        if let Some(out) = try_extend_segments(base, |segs| {
+          segs.extend(s.split('/'));
+        }) {
           return Ok(out);
         }
       }
@@ -504,7 +510,7 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
           if sb.is_empty() || sb == b"." || sb == b".." {
             return Err(bad("invalid segment", &input));
           }
-          if idx == 0 && is_file && sb.len() == 2 && sb[1] == b'|' && sb[0].is_ascii_alphabetic() {
+          if idx == 0 && is_file && is_windows_drive_pipe(sb) {
             all_simple = false;
           }
           for &c in sb {
@@ -516,17 +522,12 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
             }
           }
         }
-        if all_simple {
-          let mut out = base.clone();
-          let ok = if let Ok(mut segs) = out.path_segments_mut() {
-            segs.pop_if_empty().extend(ns.iter().map(String::as_str));
-            true
-          } else {
-            false
-          };
-          if ok {
-            return Ok(out);
-          }
+        if all_simple
+          && let Some(out) = try_extend_segments(base, |segs| {
+            segs.extend(ns.iter().map(String::as_str));
+          })
+        {
+          return Ok(out);
         }
       }
       let mut dir = base.clone();

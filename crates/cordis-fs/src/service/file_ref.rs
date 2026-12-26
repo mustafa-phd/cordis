@@ -1,11 +1,104 @@
 use super::{Fs, decode_utf8_strip_bom};
 use crate::{
-  ByteStream, FsResult, VersionedText, WriteOptions, WriteResult, collect_stream,
-  error::{ensure, inv_path},
+  BoxFuture, ByteStream, FileHandle, FsErrorCode, FsResult, OpenOptions, Stats, VersionedText, WriteOptions, WriteResult, collect_stream,
+  error::{ensure, fserr, inv_path},
   path::{decoded_leaf, impl_from},
 };
-use std::fmt;
+use cordis_core::lock::{read, write};
+use std::{
+  fmt,
+  sync::{Arc, RwLock},
+};
 use url::Url;
+
+struct OpenedFileInner {
+  url: Url,
+  can_read: bool,
+  can_write: bool,
+  handle: RwLock<Option<Arc<dyn FileHandle>>>,
+}
+
+#[derive(Clone)]
+pub struct OpenedFile {
+  inner: Arc<OpenedFileInner>,
+}
+impl OpenedFile {
+  pub(super) fn new(url: Url, handle: Box<dyn FileHandle>, can_read: bool, can_write: bool) -> Self {
+    Self { inner: Arc::new(OpenedFileInner { url, can_read, can_write, handle: RwLock::new(Some(Arc::from(handle))) }) }
+  }
+  pub fn url(&self) -> &Url {
+    &self.inner.url
+  }
+  pub fn is_closed(&self) -> bool {
+    read(&self.inner.handle).is_none()
+  }
+  fn active(&self) -> FsResult<Arc<dyn FileHandle>> {
+    read(&self.inner.handle).as_ref().map(Arc::clone).ok_or_else(|| inv_path(&self.inner.url, "file handle is closed"))
+  }
+  fn active_read(&self) -> FsResult<Arc<dyn FileHandle>> {
+    let h = self.active()?;
+    ensure(self.inner.can_read, || fserr(FsErrorCode::PermissionDenied, &self.inner.url, "file handle not opened for reading"))?;
+    Ok(h)
+  }
+  fn active_write(&self) -> FsResult<Arc<dyn FileHandle>> {
+    let h = self.active()?;
+    ensure(self.inner.can_write, || fserr(FsErrorCode::PermissionDenied, &self.inner.url, "file handle not opened for writing"))?;
+    Ok(h)
+  }
+  pub async fn read_at(&self, offset: u64, len: usize) -> FsResult<Vec<u8>> {
+    self.active_read()?.read_at(offset, len).await
+  }
+  pub async fn write_at(&self, offset: u64, data: impl AsRef<[u8]>) -> FsResult<usize> {
+    self.active_write()?.write_at(offset, data.as_ref().to_vec()).await
+  }
+  pub async fn truncate(&self, len: u64) -> FsResult<()> {
+    self.active_write()?.truncate(len).await
+  }
+  pub async fn stat(&self) -> FsResult<Stats> {
+    self.active()?.stat().await
+  }
+  pub async fn sync_data(&self) -> FsResult<()> {
+    self.active()?.sync_data().await
+  }
+  pub async fn sync_all(&self) -> FsResult<()> {
+    self.active()?.sync_all().await
+  }
+  pub async fn close(&self) -> FsResult<()> {
+    let taken = write(&self.inner.handle).take();
+    if let Some(h) = taken {
+      h.close().await?;
+    }
+    Ok(())
+  }
+}
+impl FileHandle for OpenedFile {
+  fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+    Box::pin(OpenedFile::read_at(self, offset, len))
+  }
+  fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+    Box::pin(async move { self.active_write()?.write_at(offset, data).await })
+  }
+  fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(OpenedFile::truncate(self, len))
+  }
+  fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+    Box::pin(OpenedFile::stat(self))
+  }
+  fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(OpenedFile::sync_data(self))
+  }
+  fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(OpenedFile::sync_all(self))
+  }
+  fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(OpenedFile::close(self))
+  }
+}
+impl fmt::Debug for OpenedFile {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("OpenedFile").field("url", &self.inner.url.as_str()).field("can_read", &self.inner.can_read).field("can_write", &self.inner.can_write).field("closed", &self.is_closed()).finish()
+  }
+}
 
 pub enum WriteSource {
   Bytes(Vec<u8>),
@@ -62,6 +155,10 @@ impl FileRef {
   pub async fn write_with(&self, data: impl Into<WriteSource>, opts: WriteOptions) -> FsResult<WriteResult> {
     self.reject_slice("write")?;
     self.fs.write_source(self.url.clone(), data.into(), opts).await
+  }
+  pub async fn open(&self, opts: OpenOptions) -> FsResult<OpenedFile> {
+    self.reject_slice("open")?;
+    self.fs.open(&self.url, opts).await
   }
 }
 impl fmt::Debug for FileRef {

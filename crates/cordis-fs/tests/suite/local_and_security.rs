@@ -2440,3 +2440,49 @@ async fn local_resolve_and_open_batch_inline_stream_head_and_confinement() {
     assert!(!err.message.contains("outside/secret.txt"));
   }
 }
+
+#[tokio::test]
+async fn local_file_handle_conformance_and_confinement_security() {
+  use cordis_fs::OpenOptions;
+
+  let root = TestDir::new("fh-root");
+  let outside = TestDir::new("fh-outside");
+  let secret = outside.write("secret.txt", "top-secret");
+  #[cfg(unix)]
+  {
+    root.symlink(&secret, "escape_read.txt");
+    root.symlink(outside.path(), "escape_dir");
+  }
+  #[cfg(not(unix))]
+  let _ = secret;
+
+  let root_url = root.url("");
+  let fs = confined_local_fs(&root_url, FsPermissionSet::ALL);
+  crate::common::assert_file_handle_conformance(&fs, &root_url).await;
+
+  // Direct outside open is denied by FsPolicy.
+  assert_eq!(fs.open(outside.url("secret.txt"), OpenOptions::new().read(true)).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Symlink escapes through CapDir are blocked without leaking outside paths.
+  #[cfg(unix)]
+  {
+    let outside_str = outside.path().to_string_lossy().to_string();
+    for (url, opts) in [
+      (root.url("escape_read.txt"), OpenOptions::new().read(true)),
+      (root.url("escape_read.txt"), OpenOptions::new().write(true)),
+      (root.url("escape_dir/new.txt"), OpenOptions::new().write(true).create(true)),
+      (root.url("escape_dir/excl.txt"), OpenOptions::new().write(true).create_new(true)),
+    ] {
+      let err = fs.open(url, opts).await.unwrap_err();
+      assert_eq!(err.code, FsErrorCode::InterceptDenied, "expected InterceptDenied, got {err:?}");
+      assert!(!err.message.contains(&outside_str), "leaked outside path: {}", err.message);
+    }
+
+    // Mode option sets permissions on newly created local files.
+    let mode_url = root.url("private.bin");
+    let h = fs.open(&mode_url, OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)).await.unwrap();
+    let st = h.stat().await.unwrap();
+    assert_eq!(st.mode.map(|m| m & 0o777), Some(0o600));
+    h.close().await.unwrap();
+  }
+}

@@ -1804,3 +1804,52 @@ async fn resolve_and_open_batch_fallback_on_memory_fs() {
   assert!(matches!(head[0].as_ref().unwrap().body, OpenedBody::None));
   assert!(matches!(head[1].as_ref().unwrap().body, OpenedBody::None));
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_file_handle_conformance_quota_and_watcher() {
+  use cordis_fs::{OpenOptions, WatchEventKind};
+
+  let fs = mounted_mem();
+  let root = Url::parse("memory:///handles/").unwrap();
+  fs.mkdir_all(&root).await.unwrap();
+  crate::common::assert_file_handle_conformance(&fs, &root).await;
+
+  // Quota enforcement on write_at and truncate.
+  let capped_fs = Fs::new();
+  let _g = capped_fs.mount("capped:", Arc::new(MemoryFs::with_max_file_bytes(16))).unwrap();
+  let q_url = Url::parse("capped:///quota.bin").unwrap();
+  let qh = capped_fs.open(&q_url, OpenOptions::new().read(true).write(true).create(true)).await.unwrap();
+  assert_eq!(qh.write_at(0, b"0123456789abcdef").await.unwrap(), 16);
+  assert_eq!(qh.write_at(16, b"!").await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(qh.write_at(100, b"x").await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(qh.truncate(17).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(qh.read_at(0, 32).await.unwrap(), b"0123456789abcdef");
+
+  // Watcher events emitted on open(create), write_at, and truncate.
+  let watch_dir = Url::parse("memory:///watched_handles/").unwrap();
+  fs.mkdir_all(&watch_dir).await.unwrap();
+  let w = fs.watch(&watch_dir).unwrap();
+  let (mut rx, _unsub) = watch_rx(&w);
+  let wf = watch_dir.join("log.bin").unwrap();
+  let h = fs.open(&wf, OpenOptions::new().read(true).write(true).create(true)).await.unwrap();
+  assert_eq!(rx.try_recv().unwrap().kind, WatchEventKind::Create);
+  h.write_at(0, b"abc").await.unwrap();
+  assert_eq!(rx.try_recv().unwrap().kind, WatchEventKind::Modify);
+  h.truncate(1).await.unwrap();
+  assert_eq!(rx.try_recv().unwrap().kind, WatchEventKind::Modify);
+  h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn custom_provider_without_open_returns_not_supported() {
+  use cordis_fs::{FsProvider, OpenOptions};
+
+  struct NoOpenProvider;
+  impl FsProvider for NoOpenProvider {}
+
+  let fs = Fs::new();
+  let _g = fs.mount("noop:", Arc::new(NoOpenProvider)).unwrap();
+  let err = fs.open("noop:///a.txt", OpenOptions::new().read(true)).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotSupported);
+}
