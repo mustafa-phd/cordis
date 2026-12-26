@@ -3801,3 +3801,235 @@ fn console_stream_routing_split_and_stderr_in_subprocess() {
   assert!(stderr_p.lines().any(|l| l == "[I] cs coexist-stderr-info"), "missing coexisting stderr info line in stderr:\n{stderr_p}");
   assert!(!stdout_p.lines().any(|l| l == "[I] cs coexist-stderr-info"), "coexisting stderr info line leaked to stdout:\n{stdout_p}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_console_exporter_block_mode_concurrent_shutdown_never_deadlocks() {
+  const CHILD_ENV: &str = "CORDIS_TEST_SHARED_BLOCK_SHUTDOWN_CHILD";
+  const COUNTS_ENV: &str = "CORDIS_TEST_SHARED_BLOCK_SHUTDOWN_COUNTS";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    let counts_path = std::env::var_os(COUNTS_ENV).expect("counts path env");
+    let exp = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)));
+    let sibling = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)));
+    exp.export(&make_msg(0, 0, "warm", LoggerType::Info, "init")).unwrap();
+    exp.flush();
+
+    const WRITERS: usize = 8;
+    const PER_WRITER: usize = 1_500;
+    let start_barrier = Arc::new(Barrier::new(WRITERS + 1));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let pad = "B".repeat(2_048);
+
+    let handles: Vec<_> = (0..WRITERS)
+      .map(|t| {
+        let (exp, b, entered, accepted, rejected, ready_tx, pad) =
+          (Arc::clone(&exp), Arc::clone(&start_barrier), Arc::clone(&entered), Arc::clone(&accepted), Arc::clone(&rejected), ready_tx.clone(), pad.clone());
+        std::thread::spawn(move || {
+          b.wait();
+          for i in 0..PER_WRITER {
+            if i == 16 && entered.fetch_add(1, Ordering::AcqRel) + 1 == WRITERS {
+              let _ = ready_tx.try_send(());
+            }
+            let sn = (t * PER_WRITER + i + 1) as u64;
+            match exp.export(&make_msg(sn, sn, "blksh", LoggerType::Info, &format!("t{t}-i{i:04}-{pad}"))) {
+              Ok(()) => {
+                accepted.fetch_add(1, Ordering::Relaxed);
+              }
+              Err(e) => {
+                assert_eq!(e, "console exporter worker disconnected");
+                rejected.fetch_add(1, Ordering::Relaxed);
+              }
+            }
+          }
+        })
+      })
+      .collect();
+
+    start_barrier.wait();
+    let _ = ready_rx.recv_timeout(Duration::from_secs(5));
+    // Must not deadlock even while writers are concurrently in BackpressureMode::Block enqueue.
+    exp.shutdown();
+
+    for h in handles {
+      h.join().unwrap();
+    }
+    assert_eq!(exp.export(&make_msg(999_999, 999_999, "blksh", LoggerType::Info, "post-sd")), Err("console exporter worker disconnected".to_owned()));
+    assert_eq!(exp.dropped_count(), 0);
+
+    // Sibling exporter sharing STDIO_WORKER remains fully operational.
+    sibling.export(&make_msg(1, 1, "blksib", LoggerType::Info, "sibling-alive")).unwrap();
+    sibling.shutdown();
+    assert_eq!(sibling.last_error(), None);
+
+    let summary = format!("{}\n{}\n", accepted.load(Ordering::Acquire), rejected.load(Ordering::Acquire));
+    std::fs::write(counts_path, summary).unwrap();
+    std::process::exit(0);
+  }
+
+  let dir = TempDir::new("shared-block-sd");
+  let counts_path = dir.path().join("counts.txt");
+  let output = run_child_test_with_env("shared_console_exporter_block_mode_concurrent_shutdown_never_deadlocks", CHILD_ENV, &[(COUNTS_ENV, counts_path.as_os_str())], Duration::from_secs(20));
+
+  let raw = std::fs::read_to_string(&counts_path).unwrap();
+  let mut lines = raw.lines();
+  let accepted: usize = lines.next().unwrap().parse().unwrap();
+  let rejected: usize = lines.next().unwrap().parse().unwrap();
+  assert!(accepted > 0, "expected some accepted records before shutdown");
+  assert_eq!(accepted + rejected, 8 * 1_500);
+
+  let stdout_str = std::str::from_utf8(&output.stdout).unwrap();
+  assert!(!stdout_str.contains("post-sd"), "post-shutdown record must never be written");
+  assert!(stdout_str.lines().any(|l| l == "[I] blksib sibling-alive"), "sibling shared console exporter must continue working");
+  let actual = stdout_str.lines().filter(|l| l.starts_with("[I] blksh ")).count();
+  assert_eq!(actual, accepted, "all accepted records must flush before shutdown returns");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_console_exporter_many_siblings_preserve_independent_error_slots() {
+  const CHILD_ENV: &str = "CORDIS_TEST_MANY_SIBLING_SLOTS_CHILD";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    println!();
+    const EXPORTERS: usize = 64;
+    let ok_exporters: Vec<Arc<ConsoleExporter>> =
+      (0..EXPORTERS).map(|_| Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)))).collect();
+    let bad_exporter = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_format(OutputFormat::Json).with_backpressure(BackpressureMode::Block)));
+
+    let mut bad_msg = make_msg(1, 1, "bad", LoggerType::Info, "nan");
+    bad_msg.args.push(LogValue::Float(f64::NAN));
+    let expected_err = bad_exporter.export(&bad_msg).unwrap_err();
+
+    let barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4usize)
+      .map(|t| {
+        let (exps, b) = (ok_exporters.clone(), Arc::clone(&barrier));
+        std::thread::spawn(move || {
+          b.wait();
+          for round in 0..8usize {
+            for (idx, exp) in exps.iter().enumerate() {
+              if idx % 4 == t {
+                let kind = if round % 2 == 0 { LoggerType::Info } else { LoggerType::Warn };
+                exp.export(&make_msg((round * EXPORTERS + idx) as u64, 1, "msib", kind, &format!("e{idx:02}-r{round}"))).unwrap();
+              }
+            }
+          }
+        })
+      })
+      .collect();
+    for h in handles {
+      h.join().unwrap();
+    }
+    for exp in &ok_exporters {
+      exp.flush();
+      assert_eq!(exp.last_error(), None, "healthy sibling exporter must have no error");
+    }
+    bad_exporter.flush();
+    assert_eq!(bad_exporter.last_error().as_deref(), Some(expected_err.as_str()), "sibling writes must not clear bad_exporter error");
+    std::process::exit(0);
+  }
+
+  let output = run_child_test("shared_console_exporter_many_siblings_preserve_independent_error_slots", CHILD_ENV);
+  let out_count = std::str::from_utf8(&output.stdout).unwrap().lines().filter(|l| l.starts_with("[I] msib ")).count();
+  let err_count = std::str::from_utf8(&output.stderr).unwrap().lines().filter(|l| l.starts_with("[W] msib ")).count();
+  assert_eq!(out_count, 64 * 4);
+  assert_eq!(err_count, 64 * 4);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_rotation_coalescing_preserves_exact_boundaries_across_policies() {
+  // 1. RotationPolicy::Size: coalesced bursts must never overflow the size limit on any archive.
+  let size_dir = TempDir::new("rot-coal-size");
+  let size_path = size_dir.path().join("sized.log");
+  const SIZE_LIMIT: u64 = 256;
+  let size_exp = FileExporter::new(
+    FileExporterConfig::new(&size_path).with_rotation(RotationPolicy::Size(SIZE_LIMIT)).with_exporter_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)),
+  )
+  .unwrap();
+  // Each record is "[I] s r000-XXXXXXXXXXXX\n" = 24 bytes -> 10 records = 240 <= 256, 11th triggers rotation.
+  for i in 0..85u64 {
+    size_exp.export(&make_msg(i + 1, DAY_MS + i, "s", LoggerType::Info, &format!("r{i:03}-XXXXXXXXXXXX"))).unwrap();
+  }
+  size_exp.flush();
+  size_exp.shutdown();
+
+  let size_archives = list_rotated(size_dir.path(), "sized.log.");
+  assert_eq!(size_archives.len(), 8, "expected 8 exact size-bounded archives for 85 x 24B records under 256B limit, got {size_archives:?}");
+  let mut total_size_lines = 0usize;
+  for name in &size_archives {
+    let raw = std::fs::read(size_dir.path().join(name)).unwrap();
+    assert!(raw.len() as u64 <= SIZE_LIMIT, "archive {name} exceeded size limit: {} > {SIZE_LIMIT}", raw.len());
+    assert_eq!(raw.len(), 240, "archive {name} must contain exactly 10 records (240B)");
+    total_size_lines += std::str::from_utf8(&raw).unwrap().lines().count();
+  }
+  let active_raw = std::fs::read(&size_path).unwrap();
+  assert!(active_raw.len() as u64 <= SIZE_LIMIT);
+  total_size_lines += std::str::from_utf8(&active_raw).unwrap().lines().count();
+  assert_eq!(total_size_lines, 85);
+
+  // 2. RotationPolicy::Daily: same-day records coalesce and day-crossing records split mid-batch.
+  let daily_dir = TempDir::new("rot-coal-daily");
+  let daily_path = daily_dir.path().join("daily.log");
+  let daily_exp = FileExporter::new(
+    FileExporterConfig::new(&daily_path).with_rotation(RotationPolicy::Daily).with_exporter_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)),
+  )
+  .unwrap();
+  for day in 1u64..=3 {
+    for i in 0..20u64 {
+      daily_exp.export(&make_msg(day * 100 + i, day * DAY_MS + i, "d", LoggerType::Info, &format!("d{day}-r{i:02}"))).unwrap();
+    }
+  }
+  daily_exp.flush();
+  daily_exp.shutdown();
+
+  let daily_archives = list_rotated(daily_dir.path(), "daily.log.");
+  assert_eq!(daily_archives, vec!["daily.log.1970-01-02.000001", "daily.log.1970-01-03.000001"]);
+  assert_eq!(std::fs::read_to_string(daily_dir.path().join(&daily_archives[0])).unwrap().lines().count(), 20);
+  assert_eq!(std::fs::read_to_string(daily_dir.path().join(&daily_archives[1])).unwrap().lines().count(), 20);
+  assert_eq!(std::fs::read_to_string(&daily_path).unwrap().lines().count(), 20);
+
+  // 3. RotationPolicy::DailyOrSize with concurrent multi-threaded writers and mixed inline/owned payloads.
+  let combo_dir = TempDir::new("rot-coal-combo");
+  let combo_path = combo_dir.path().join("combo.log");
+  let combo_exp = Arc::new(
+    FileExporter::new(
+      FileExporterConfig::new(&combo_path)
+        .with_rotation(RotationPolicy::DailyOrSize(1_024))
+        .with_exporter_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)),
+    )
+    .unwrap(),
+  );
+  let barrier = Arc::new(Barrier::new(4));
+  let big = "L".repeat(5_000);
+  let handles: Vec<_> = (0..4usize)
+    .map(|t| {
+      let (exp, b, big) = (Arc::clone(&combo_exp), Arc::clone(&barrier), big.clone());
+      std::thread::spawn(move || {
+        b.wait();
+        for i in 0..40usize {
+          let ts = if i < 20 { DAY_MS + i as u64 } else { 2 * DAY_MS + i as u64 };
+          let body = if i % 15 == 0 { format!("t{t}-big-{i}-{big}") } else { format!("t{t}-small-{i:02}-payload") };
+          exp.export(&make_msg((t * 40 + i + 1) as u64, ts, "c", LoggerType::Info, &body)).unwrap();
+        }
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+  combo_exp.flush();
+  combo_exp.shutdown();
+
+  let combo_archives = list_rotated(combo_dir.path(), "combo.log.");
+  assert!(!combo_archives.is_empty(), "expected DailyOrSize rotations under concurrent burst");
+  let mut total_combo = std::fs::read_to_string(&combo_path).unwrap().lines().count();
+  for name in &combo_archives {
+    total_combo += std::fs::read_to_string(combo_dir.path().join(name)).unwrap().lines().count();
+  }
+  assert_eq!(total_combo, 160, "all 160 concurrent records must be preserved across rotated archives");
+}

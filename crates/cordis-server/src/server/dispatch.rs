@@ -50,14 +50,34 @@ fn format_req_id(id: u64, buf: &mut [u8; 20]) -> &[u8] {
   buf
 }
 
+struct RequestOverrideGuard<'a> {
+  req: &'a Request,
+  prev_body_limit: usize,
+  #[cfg(feature = "compression")]
+  prev_decompression: u8,
+}
+impl Drop for RequestOverrideGuard<'_> {
+  fn drop(&mut self) {
+    self.req.restore_body_limit_raw(self.prev_body_limit);
+    #[cfg(feature = "compression")]
+    self.req.restore_request_decompression_raw(self.prev_decompression);
+  }
+}
+
 impl_delegators! {
   pub(super) fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData => { let (mut r, native) = early_response_native(status, body, close_hdr); if let Some(nb) = native { r.body = nb.into_finalized(None); } r };
   pub(super) fn check_early_reject_native(state: &ServerState, hbytes: usize) -> Option<(HttpResponseData, Option<NativeBody>)> => if state.closing.load(Ordering::Acquire) && state.config.return_503_on_closing { Some(early_response_native(503, b"Service Unavailable", true)) } else if state.config.max_header_bytes > 0 && hbytes > state.config.max_header_bytes { Some(early_response_native(431, b"Request Header Fields Too Large", true)) } else { None };
   pub(super) fn single_content_length(headers: &Headers) -> Option<u64> => { let mut it = headers.get_all_iter("content-length"); it.next().filter(|_| it.next().is_none())?.parse::<u64>().ok() };
-  fn apply_route_request_overrides(req: &Request, state: &ServerState, options: &RouteOptions) => {
-    req.set_body_limit(options.body_limit.unwrap_or(state.config.body_limit));
+  fn apply_route_request_overrides['a](req: &'a Request, state: &ServerState, options: &RouteOptions) -> RequestOverrideGuard<'a> => {
+    let prev_body_limit = req.swap_body_limit_raw(options.body_limit.unwrap_or(state.config.body_limit));
     #[cfg(feature = "compression")]
-    req.set_request_decompression(options.request_decompression);
+    let prev_decompression = req.swap_request_decompression_raw(options.request_decompression);
+    RequestOverrideGuard {
+      req,
+      prev_body_limit,
+      #[cfg(feature = "compression")]
+      prev_decompression,
+    }
   };
   fn req_timeout_err() -> ServerError => HttpError::new(408, Some("Request Timeout")).into();
   fn noop_next() -> RouteNext => { static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) }))); Arc::clone(&NOOP) };
@@ -357,7 +377,7 @@ async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &
     if has_route_check && route_bailed(state, req.clone(), &entry.0) {
       continue;
     }
-    apply_route_request_overrides(req, state, &entry.0.options);
+    let _override_guard = apply_route_request_overrides(req, state, &entry.0.options);
     res.status(404);
     if let Some(data) = with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req.clone(), res.clone(), noop_next())).await? {
       res.apply_data(data);
@@ -430,9 +450,9 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
         all_bailed = true;
         None
       } else {
-        apply_route_request_overrides(&req, state, &entry.0.options);
+        let _override_guard = apply_route_request_overrides(&req, state, &entry.0.options);
         req.set_matched_route(&entry.0);
-        invoke_route_entry(state, entry, req, res, noop_next(), dl).await?
+        invoke_route_entry(state, entry, req.clone(), res, noop_next(), dl).await?
       }
     }
     RouteLookup::Matched(matched) => {
@@ -552,7 +572,7 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
         return run_chain(ctx, idx + 1).await;
       }
     }
-    apply_route_request_overrides(&ctx.1, state, &entry.0.options);
+    let _override_guard = apply_route_request_overrides(&ctx.1, state, &entry.0.options);
     let next: RouteNext = if idx + 1 >= ctx.3.len() {
       noop_next()
     } else {
