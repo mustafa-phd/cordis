@@ -90,6 +90,24 @@ impl WitnessCosignature {
     let body = checkpoint.to_c2sp_body()?;
     self.verify_body(pk, &body)
   }
+
+  fn write_c2sp_signature_line(&self, out: &mut String, raw_cosig: &mut [u8; C2SP_COSIG_PAYLOAD_LEN]) -> Result<(), IntegrityError> {
+    validate_c2sp_signer_name(&self.signer_name)?;
+    raw_cosig[..C2SP_KEY_HASH_LEN].copy_from_slice(&self.key_hash);
+    raw_cosig[C2SP_KEY_HASH_LEN..C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN].copy_from_slice(&self.timestamp.to_be_bytes());
+    raw_cosig[C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN..].copy_from_slice(self.signature.as_slice());
+    let cosig_b64 = BASE64_STANDARD.encode(&raw_cosig[..]);
+    let _ = writeln!(out, "{C2SP_SIG_PREFIX}{} {cosig_b64}", self.signer_name);
+    Ok(())
+  }
+
+  /// Formats this cosignature as a single C2SP `tlog-cosignature` v1 signature line ending in LF.
+  pub fn to_c2sp_signature_line(&self) -> Result<String, IntegrityError> {
+    let mut raw_cosig = [0u8; C2SP_COSIG_PAYLOAD_LEN];
+    let mut out = String::with_capacity(C2SP_SIG_PREFIX.len() + self.signer_name.len() + 2 + C2SP_COSIG_PAYLOAD_LEN.div_ceil(3) * 4);
+    self.write_c2sp_signature_line(&mut out, &mut raw_cosig)?;
+    Ok(out)
+  }
 }
 
 /// Verification key source for [`VerifyPolicy`].
@@ -198,7 +216,7 @@ fn validate_origin_len(len: usize) -> Result<(), IntegrityError> {
   check_bounded_str(len, MAX_LEDGER_ORIGIN_BYTES, "ledger checkpoint origin bytes", Some("ledger checkpoint origin cannot be empty"))
 }
 
-fn validate_c2sp_origin(origin: &str) -> Result<(), IntegrityError> {
+pub(crate) fn validate_c2sp_origin(origin: &str) -> Result<(), IntegrityError> {
   validate_origin_len(origin.len())?;
   if origin.chars().any(|c| c == '\0' || c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')) {
     return Err(ser_err("C2SP checkpoint origin must not contain NUL, control characters, or line/paragraph separators"));
@@ -206,7 +224,7 @@ fn validate_c2sp_origin(origin: &str) -> Result<(), IntegrityError> {
   Ok(())
 }
 
-fn validate_c2sp_signer_name(signer_name: &str) -> Result<(), IntegrityError> {
+pub(crate) fn validate_c2sp_signer_name(signer_name: &str) -> Result<(), IntegrityError> {
   check_bounded_str(signer_name.len(), MAX_LEDGER_ORIGIN_BYTES, "C2SP signer name bytes", Some("C2SP signer name cannot be empty"))?;
   if signer_name.chars().any(|c| c.is_whitespace() || c.is_control() || c == '+') {
     return Err(ser_err("C2SP signer name must not contain whitespace, control characters, or '+'"));
@@ -214,7 +232,7 @@ fn validate_c2sp_signer_name(signer_name: &str) -> Result<(), IntegrityError> {
   Ok(())
 }
 
-fn parse_canonical_u64(s: &str, label: &str) -> Result<u64, IntegrityError> {
+pub(crate) fn parse_canonical_u64(s: &str, label: &str) -> Result<u64, IntegrityError> {
   if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
     return Err(ser_err(format!("invalid C2SP {label}: {s:?}")));
   }
@@ -404,12 +422,7 @@ impl LedgerCheckpoint {
     if !self.cosignatures.is_empty() {
       let mut raw_cosig = [0u8; C2SP_COSIG_PAYLOAD_LEN];
       for cosig in &self.cosignatures {
-        validate_c2sp_signer_name(&cosig.signer_name)?;
-        raw_cosig[..C2SP_KEY_HASH_LEN].copy_from_slice(&cosig.key_hash);
-        raw_cosig[C2SP_KEY_HASH_LEN..C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN].copy_from_slice(&cosig.timestamp.to_be_bytes());
-        raw_cosig[C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN..].copy_from_slice(cosig.signature.as_slice());
-        let cosig_b64 = BASE64_STANDARD.encode(raw_cosig);
-        let _ = writeln!(note, "{C2SP_SIG_PREFIX}{} {cosig_b64}", cosig.signer_name);
+        cosig.write_c2sp_signature_line(&mut note, &mut raw_cosig)?;
       }
     }
     if note.len() > DEFAULT_MAX_POSTCARD_BYTES {

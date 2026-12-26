@@ -18,6 +18,8 @@ use crate::tile::{
   MAX_TILE_LEVEL, MemoryLevels, MerkleTileStore, ProofTileCache, TILE_WIDTH, TileWrite, build_consistency_subproof_with, build_inclusion_path_with, format_tile_path, merkle_complete_root,
   tile_complete_subtree_hash, tile_coords, tile_merkle_root, tile_subtree_hash_with,
 };
+#[cfg(feature = "pqc")]
+pub use crate::witness::*;
 
 pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_LEDGER_MAX_BYTES: usize = 16 * 1024 * 1024;
