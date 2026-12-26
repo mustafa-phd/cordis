@@ -225,42 +225,39 @@ impl<T> UrlPrefixTrie<T> {
   }
   fn get_or_insert_prefix_root(&mut self, sc: &str) -> &mut TrieNode<T> {
     if let Some(i) = self.prefixes.iter().position(|(k, _)| k.as_str() == sc) {
-      &mut self.prefixes[i].1
-    } else {
-      self.prefixes.push((sc.to_owned(), TrieNode::default()));
-      let last = self.prefixes.len() - 1;
-      &mut self.prefixes[last].1
+      return &mut self.prefixes[i].1;
     }
+    let i = self.prefixes.len();
+    self.prefixes.push((sc.to_owned(), TrieNode::default()));
+    &mut self.prefixes[i].1
   }
-  pub(crate) fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
+  fn slot_mut(&mut self, prefix: &str) -> Option<&mut Option<T>> {
     if prefix.is_empty() {
-      return Some(self.catch_all.get_or_insert_with(init));
-    }
-    if let Some(sc) = prefix.strip_suffix(':') {
-      return if let Some(i) = self.schemes.iter().position(|(k, _)| k.as_str() == sc) {
-        Some(&mut self.schemes[i].1)
-      } else {
-        self.schemes.push((sc.to_owned(), init()));
-        let last = self.schemes.len() - 1;
-        Some(&mut self.schemes[last].1)
-      };
+      return Some(&mut self.catch_all);
     }
     let (sc, root_seg, tail) = url_segments(prefix)?;
-    Some(trie_segs(root_seg, tail).fold(self.get_or_insert_prefix_root(sc), |n, s| n.get_or_insert_child(s)).value.get_or_insert_with(init))
+    Some(&mut trie_segs(root_seg, tail).fold(self.get_or_insert_prefix_root(sc), |n, s| n.get_or_insert_child(s)).value)
+  }
+  pub(crate) fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
+    if let Some(sc) = prefix.strip_suffix(':') {
+      if let Some(i) = self.schemes.iter().position(|(k, _)| k.as_str() == sc) {
+        return Some(&mut self.schemes[i].1);
+      }
+      let i = self.schemes.len();
+      self.schemes.push((sc.to_owned(), init()));
+      return Some(&mut self.schemes[i].1);
+    }
+    Some(self.slot_mut(prefix)?.get_or_insert_with(init))
   }
   pub(crate) fn insert_unique(&mut self, prefix: &str, value: T) -> Result<(), Option<&T>> {
-    let slot = if prefix.is_empty() {
-      &mut self.catch_all
-    } else if let Some(sc) = prefix.strip_suffix(':') {
+    if let Some(sc) = prefix.strip_suffix(':') {
       if let Some(i) = self.schemes.iter().position(|(k, _)| k.as_str() == sc) {
         return Err(Some(&self.schemes[i].1));
       }
       self.schemes.push((sc.to_owned(), value));
       return Ok(());
-    } else {
-      let Some((sc, root_seg, tail)) = url_segments(prefix) else { return Err(None) };
-      &mut trie_segs(root_seg, tail).fold(self.get_or_insert_prefix_root(sc), |n, s| n.get_or_insert_child(s)).value
-    };
+    }
+    let slot = self.slot_mut(prefix).ok_or(None)?;
     if slot.is_some() {
       return Err(slot.as_ref());
     }
@@ -282,8 +279,7 @@ impl<T> UrlPrefixTrie<T> {
     }
   }
   pub(crate) fn has_descendant(&self, url: &Url) -> bool {
-    let Some((_, first_node)) = self.prefixes.iter().find(|(k, _)| k.as_str() == url.scheme()) else { return false };
-    let mut node = first_node;
+    let Some(mut node) = self.prefixes.iter().find(|(k, _)| k.as_str() == url.scheme()).map(|(_, n)| n) else { return false };
     let Some((_, root_seg, tail)) = url_segments(url.as_str()) else { return false };
     for seg in trie_segs(root_seg, tail) {
       let Some(next) = node.get_child(seg) else { return false };
@@ -293,8 +289,7 @@ impl<T> UrlPrefixTrie<T> {
   }
   #[inline]
   pub(crate) fn walk_prefixes<'a>(&'a self, sc: &str, url: &str, mut visit: impl FnMut(&'a T) -> bool) {
-    let Some((_, first_node)) = self.prefixes.iter().find(|(k, _)| k.as_str() == sc) else { return };
-    let mut node = first_node;
+    let Some(mut node) = self.prefixes.iter().find(|(k, _)| k.as_str() == sc).map(|(_, n)| n) else { return };
     let Some((_, root_seg, tail)) = url_segments(url) else { return };
     if node.value.as_ref().is_some_and(&mut visit) {
       return;
@@ -407,64 +402,42 @@ impl PolicyIndex {
     }
   }
   fn finalize_fast(&mut self, rules: &[FsInterceptRule]) {
-    let mut entries = Vec::new();
-    let mut all_slash = true;
-    for r in rules {
-      if r.permissions.is_empty() || r.prefix.is_empty() || r.prefix.ends_with(':') {
-        continue;
-      }
-      all_slash &= r.prefix.ends_with('/');
-      let trimmed = trim_prefix_key(&r.prefix);
-      entries.push((r.prefix.clone(), trimmed.to_owned(), PolicyEntry::from_prefix(trimmed, r.permissions)));
-    }
+    let mut entries: Vec<_> = rules
+      .iter()
+      .filter(|r| !r.permissions.is_empty() && !r.prefix.is_empty() && !r.prefix.ends_with(':'))
+      .map(|r| {
+        let trimmed = trim_prefix_key(&r.prefix);
+        (r.prefix.clone(), trimmed.to_owned(), PolicyEntry::from_prefix(trimmed, r.permissions))
+      })
+      .collect();
     if entries.len() == 1 {
       let (_, trimmed, e) = entries.remove(0);
       self.fast = PolicyFastPath::Single(Box::new((trimmed, e)));
-      return;
-    }
-    if entries.len() <= 8 {
+    } else if entries.len() <= 8 {
       entries.sort_by_key(|(_, trimmed, _)| trimmed.len());
-      let (mut prefixes, mut vals) = (Vec::with_capacity(entries.len()), Vec::with_capacity(entries.len()));
-      for (_, trimmed, e) in entries {
-        prefixes.push(trimmed);
-        vals.push(e);
-      }
+      let (prefixes, vals) = entries.into_iter().map(|(_, t, e)| (t, e)).unzip();
       self.fast = PolicyFastPath::Flat { prefixes, entries: vals };
-      return;
-    }
-    if all_slash {
+    } else if entries.iter().all(|(p, _, _)| p.ends_with('/')) {
       entries.sort_unstable_by(|(a, _, _), (b, _, _)| a.cmp(b));
-      let disjoint = entries.windows(2).all(|w| !w[1].0.starts_with(w[0].0.as_str()));
-      if disjoint {
-        let (first, last) = (entries[0].0.as_bytes(), entries[entries.len() - 1].0.as_bytes());
-        let mut lcp = first.iter().zip(last.iter()).take_while(|(a, b)| a == b).count();
+      if entries.windows(2).all(|w| !w[1].0.starts_with(w[0].0.as_str())) {
+        let mut lcp = entries[0].0.bytes().zip(entries[entries.len() - 1].0.bytes()).take_while(|(a, b)| a == b).count();
         while lcp > 0 && !entries[0].0.is_char_boundary(lcp) {
           lcp -= 1;
         }
-        fn key_of(s: &str) -> &str {
-          s.strip_suffix('/').unwrap_or(s)
-        }
-        let first_key = key_of(&entries[0].0);
+        let first_key = entries[0].0.strip_suffix('/').unwrap_or(&entries[0].0);
         if first_key.len() >= lcp {
-          let first_rem = first_key.as_bytes()[lcp..].iter().filter(|&&b| b == b'/').count();
+          let rem_slashes = first_key.as_bytes()[lcp..].iter().filter(|&&b| b == b'/').count();
           if entries.iter().all(|(s, _, _)| {
-            let k = key_of(s);
-            k.len() >= lcp && k.as_bytes()[lcp..].iter().filter(|&&b| b == b'/').count() == first_rem
+            let k = s.strip_suffix('/').unwrap_or(s);
+            k.len() >= lcp && k.as_bytes()[lcp..].iter().filter(|&&b| b == b'/').count() == rem_slashes
           }) {
             let common = entries[0].0[..lcp].to_owned();
-            let mut map = FastHashMap::with_capacity_and_hasher(entries.len(), Default::default());
-            for (slash_pre, _, e) in entries {
-              map.insert(key_of(&slash_pre)[lcp..].to_owned(), e);
-            }
-            self.fast = PolicyFastPath::DisjointFixedDepth { common, rem_slashes: first_rem, entries: map };
+            let map = entries.into_iter().map(|(sp, _, e)| (sp.strip_suffix('/').unwrap_or(&sp)[lcp..].to_owned(), e)).collect();
+            self.fast = PolicyFastPath::DisjointFixedDepth { common, rem_slashes, entries: map };
             return;
           }
         }
-        let (mut prefixes, mut vals) = (Vec::with_capacity(entries.len()), Vec::with_capacity(entries.len()));
-        for (slash_pre, _, e) in entries {
-          prefixes.push(slash_pre);
-          vals.push(e);
-        }
+        let (prefixes, vals) = entries.into_iter().map(|(sp, _, e)| (sp, e)).unzip();
         self.fast = PolicyFastPath::DisjointSorted { prefixes, entries: vals };
       }
     }
@@ -501,66 +474,36 @@ impl PolicyIndex {
     match &self.fast {
       PolicyFastPath::Single(pair) => {
         let (pre, e) = &**pair;
-        if flat_prefix_matches(pre, url.as_str()) && e.grants(&mut g, req) {
-          return Some(e);
-        }
-        return None;
+        return (flat_prefix_matches(pre, url.as_str()) && e.grants(&mut g, req)).then_some(e);
       }
       PolicyFastPath::Flat { prefixes, entries } => {
         let s = url.as_str();
-        for (i, pre) in prefixes.iter().enumerate() {
-          if flat_prefix_matches(pre, s) && entries[i].grants(&mut g, req) {
-            return Some(&entries[i]);
-          }
-        }
-        return None;
+        return prefixes.iter().zip(entries).find(|(pre, e)| flat_prefix_matches(pre, s) && e.grants(&mut g, req)).map(|(_, e)| e);
       }
       PolicyFastPath::DisjointFixedDepth { common, rem_slashes, entries } => {
         let tail = url.as_str().strip_prefix(common.as_str())?;
-        let tb = tail.as_bytes();
-        let cand = if *rem_slashes == 0 {
-          match tb.iter().position(|&b| b == b'/') {
-            Some(p) => &tail[..p],
-            None => tail,
+        let mut seen = 0usize;
+        let cut = tail.as_bytes().iter().position(|&b| {
+          if b != b'/' {
+            return false;
           }
-        } else {
-          let mut seen = 0usize;
-          let mut cut = None;
-          for (i, &b) in tb.iter().enumerate() {
-            if b == b'/' {
-              if seen == *rem_slashes {
-                cut = Some(i);
-                break;
-              }
-              seen += 1;
-            }
+          if seen == *rem_slashes {
+            return true;
           }
-          if let Some(p) = cut {
-            &tail[..p]
-          } else if seen == *rem_slashes {
-            tail
-          } else {
-            return None;
-          }
+          seen += 1;
+          false
+        });
+        let cand = match cut {
+          Some(p) => &tail[..p],
+          None if seen == *rem_slashes => tail,
+          None => return None,
         };
-        if let Some(e) = entries.get(cand)
-          && e.grants(&mut g, req)
-        {
-          return Some(e);
-        }
-        return None;
+        return entries.get(cand).filter(|e| e.grants(&mut g, req));
       }
       PolicyFastPath::DisjointSorted { prefixes, entries } => {
         let s = url.as_str();
         let idx = prefixes.partition_point(|p| cmp_prefix_with_url(p, s) != std::cmp::Ordering::Greater);
-        if idx > 0 {
-          let pre = &prefixes[idx - 1];
-          let e = &entries[idx - 1];
-          if (s.starts_with(pre.as_str()) || (s.len() + 1 == pre.len() && pre.starts_with(s))) && e.grants(&mut g, req) {
-            return Some(e);
-          }
-        }
-        return None;
+        return (idx > 0).then(|| (&prefixes[idx - 1], &entries[idx - 1])).filter(|(pre, e)| flat_prefix_matches(pre, s) && e.grants(&mut g, req)).map(|(_, e)| e);
       }
       PolicyFastPath::None => {}
     }
