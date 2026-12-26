@@ -856,8 +856,16 @@ pub(super) fn resolve_and_open_with_root(
       match dir.open_with(name, &SafeOpenOptions::read_only().to_cap_options(!fl)) {
         Ok(f) => read_opened_file(f.into_std(), canonical, inline_limit, true),
         Err(err) => {
-          let m = dir.metadata(name).map_err(|_| err_for(true, err, &canonical, Op::Read))?;
-          Ok(ResolveAndOpenResult { url: canonical, stats: cap_to_stats(&m), body: OpenedBody::None })
+          if fl
+            && !is_escape_err(&err)
+            && let Ok(m) = dir.metadata(name)
+          {
+            let stats = cap_to_stats(&m);
+            if stats.entry_type != EntryType::File {
+              return Ok(ResolveAndOpenResult { url: canonical, stats, body: OpenedBody::None });
+            }
+          }
+          Err(err_for(true, err, &canonical, Op::Read))
         }
       }
     }
