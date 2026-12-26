@@ -2,7 +2,7 @@ use crate::{
   context::Context,
   fiber::{Fiber, FiberInner},
   service::Service,
-  utils::{AnyArc, CoreError, FastMap, lock::read},
+  utils::{AnyArc, CoreError, InlineStr, SingleOrMap, lock::read},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,25 +56,6 @@ impl Drop for InterceptLink {
 }
 
 #[derive(Clone)]
-enum SmallName {
-  Borrowed(&'static str),
-  Inline(crate::utils::InlineStr),
-}
-impl SmallName {
-  #[inline]
-  fn from_str(s: &str) -> Self {
-    Self::Inline(crate::utils::InlineStr::from_str(s))
-  }
-  #[inline]
-  fn as_str(&self) -> &str {
-    match self {
-      Self::Borrowed(s) => s,
-      Self::Inline(s) => s.as_str(),
-    }
-  }
-}
-
-#[derive(Clone)]
 struct InjectEntry {
   required: bool,
   metadata: Option<AnyArc>,
@@ -83,8 +64,8 @@ struct InjectEntry {
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum InjectEntries {
-  Inline { len: u8, items: [Option<(SmallName, InjectEntry)>; 4] },
-  Many(Vec<(SmallName, InjectEntry)>),
+  Inline { len: u8, items: [Option<(InlineStr, InjectEntry)>; 4] },
+  Many(Vec<(InlineStr, InjectEntry)>),
 }
 impl Default for InjectEntries {
   #[inline]
@@ -121,8 +102,8 @@ impl InjectEntries {
   }
 }
 enum InjectIter<'a> {
-  Inline(std::slice::Iter<'a, Option<(SmallName, InjectEntry)>>),
-  Many(std::slice::Iter<'a, (SmallName, InjectEntry)>),
+  Inline(std::slice::Iter<'a, Option<(InlineStr, InjectEntry)>>),
+  Many(std::slice::Iter<'a, (InlineStr, InjectEntry)>),
 }
 impl<'a> Iterator for InjectIter<'a> {
   type Item = (&'a str, &'a InjectEntry);
@@ -149,13 +130,13 @@ macro_rules! inject_builders {
   ($($svc:ident, $meta:ident, $name:ident, $nmeta:ident => $req:expr;)+) => {
     $(
       #[inline]
-      pub fn $svc<S: Service>(self) -> Self { self.insert(SmallName::Borrowed(S::NAME), $req, None) }
+      pub fn $svc<S: Service>(self) -> Self { self.insert(InlineStr::Borrowed(S::NAME), $req, None) }
       #[inline]
-      pub fn $meta<S: Service>(self, metadata: S::Metadata) -> Self { self.insert(SmallName::Borrowed(S::NAME), $req, Some(Arc::new(metadata))) }
+      pub fn $meta<S: Service>(self, metadata: S::Metadata) -> Self { self.insert(InlineStr::Borrowed(S::NAME), $req, Some(Arc::new(metadata))) }
       #[inline]
-      pub fn $name(self, name: impl AsRef<str>) -> Self { self.insert(SmallName::from_str(name.as_ref()), $req, None) }
+      pub fn $name(self, name: impl AsRef<str>) -> Self { self.insert(InlineStr::from_str(name.as_ref()), $req, None) }
       #[inline]
-      pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self { self.insert(SmallName::from_str(name.as_ref()), $req, Some(Arc::new(metadata))) }
+      pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self { self.insert(InlineStr::from_str(name.as_ref()), $req, Some(Arc::new(metadata))) }
     )+
   };
 }
@@ -166,15 +147,10 @@ impl Inject {
   }
   #[inline]
   pub fn of<S: Service>() -> Self {
-    Self { entries: InjectEntries::Inline { len: 1, items: [Some((SmallName::Borrowed(S::NAME), InjectEntry { required: true, metadata: None })), None, None, None] }, required_count: 1 }
+    Self { entries: InjectEntries::Inline { len: 1, items: [Some((InlineStr::Borrowed(S::NAME), InjectEntry { required: true, metadata: None })), None, None, None] }, required_count: 1 }
   }
   pub fn from_names<I: IntoIterator<Item = S>, S: Into<String>>(names: I) -> Self {
-    let mut inj = Self::empty();
-    for n in names {
-      let s = n.into();
-      inj = inj.insert(SmallName::from_str(&s), true, None);
-    }
-    inj
+    names.into_iter().fold(Self::empty(), |inj, n| inj.insert(InlineStr::from_str(&n.into()), true, None))
   }
   #[inline]
   fn adjust_required(&mut self, was_req: bool, now_req: bool) {
@@ -187,7 +163,7 @@ impl Inject {
     }
   }
   #[inline]
-  fn insert(mut self, name: SmallName, required: bool, metadata: Option<AnyArc>) -> Self {
+  fn insert(mut self, name: InlineStr, required: bool, metadata: Option<AnyArc>) -> Self {
     match &mut self.entries {
       InjectEntries::Inline { len, items } => {
         let n = usize::from(*len);
@@ -262,7 +238,6 @@ impl Inject {
 impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |n| Self::empty().with_name(n); Vec<String> => Inject: |n| Self::from_names(n); Vec<&str> => Inject: |n| Self::from_names(n); &[&str] => Inject: |n| Self::from_names(n.iter().copied()); }
 
 const ADM_CACHE_CAP: usize = 512;
-const ADM_SMALL_CAP: usize = 8;
 
 #[derive(Clone, Copy)]
 pub(super) enum AdmHit {
@@ -305,68 +280,28 @@ impl AdmCached {
   }
 }
 
-#[derive(Clone)]
-struct AdmEntry {
-  name: Arc<str>,
-  realm: RealmId,
-  iso_ver: u64,
-  svc_epoch: u64,
-  val: AdmCached,
-}
-
-type AdmMap = FastMap<Arc<str>, FastMap<(RealmId, u64), (u64, AdmCached)>>;
-
-#[derive(Clone)]
-enum AdmEntries {
-  Small(Vec<AdmEntry>),
-  Map(AdmMap, usize),
-}
+type AdmRealmEntries = SingleOrMap<(RealmId, u64), (u64, AdmCached)>;
 
 #[derive(Clone)]
 pub(super) struct FiberAdmCache {
   struct_epoch: u64,
-  entries: AdmEntries,
+  entries: SingleOrMap<Arc<str>, AdmRealmEntries>,
+  len: usize,
 }
 impl FiberAdmCache {
   fn new(struct_epoch: u64) -> Self {
-    Self { struct_epoch, entries: AdmEntries::Small(Vec::new()) }
-  }
-  fn len(&self) -> usize {
-    match &self.entries {
-      AdmEntries::Small(v) => v.len(),
-      AdmEntries::Map(_, len) => *len,
-    }
+    Self { struct_epoch, entries: SingleOrMap::Empty, len: 0 }
   }
   #[inline]
   fn get(&self, struct_ep: u64, svc_ep: u64, name: &str, realm: RealmId, iso_ver: u64) -> Option<&AdmCached> {
     if self.struct_epoch != struct_ep {
       return None;
     }
-    match &self.entries {
-      AdmEntries::Small(v) => v.iter().find(|e| e.realm == realm && e.iso_ver == iso_ver && e.name.as_ref() == name).and_then(|e| (e.svc_epoch == svc_ep).then_some(&e.val)),
-      AdmEntries::Map(m, _) => m.get(name)?.get(&(realm, iso_ver)).and_then(|(ep, v)| (*ep == svc_ep).then_some(v)),
-    }
+    self.entries.get(name)?.get(&(realm, iso_ver)).and_then(|(ep, v)| (*ep == svc_ep).then_some(v))
   }
   fn insert(&mut self, name: &str, realm: RealmId, iso_ver: u64, svc_epoch: u64, val: AdmCached) {
-    if let AdmEntries::Small(v) = &mut self.entries {
-      if let Some(e) = v.iter_mut().find(|e| e.realm == realm && e.iso_ver == iso_ver && e.name.as_ref() == name) {
-        (e.svc_epoch, e.val) = (svc_epoch, val);
-        return;
-      }
-      if v.len() < ADM_SMALL_CAP {
-        v.push(AdmEntry { name: Arc::from(name), realm, iso_ver, svc_epoch, val });
-        return;
-      }
-      let (mut m, mut len) = (AdmMap::default(), 0);
-      for e in v.drain(..) {
-        len += usize::from(m.entry(e.name).or_default().insert((e.realm, e.iso_ver), (e.svc_epoch, e.val)).is_none());
-      }
-      self.entries = AdmEntries::Map(m, len);
-    }
-    if let AdmEntries::Map(m, len) = &mut self.entries {
-      let inner = if let Some(inner) = m.get_mut(name) { inner } else { m.entry(Arc::from(name)).or_default() };
-      *len += usize::from(inner.insert((realm, iso_ver), (svc_epoch, val)).is_none());
-    }
+    let inner = if let Some(inner) = self.entries.get_mut(name) { inner } else { self.entries.entry_or_default(Arc::from(name)) };
+    self.len += usize::from(inner.insert((realm, iso_ver), (svc_epoch, val)).is_none());
   }
 }
 
@@ -533,7 +468,7 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, q: AdmQuery<'_>) -> AdmR
   };
   fiber.inner.adm_cache.rcu(|cur| {
     let mut next = match cur.as_deref() {
-      Some(c) if c.struct_epoch == q.struct_ep && c.len() < ADM_CACHE_CAP => c.clone(),
+      Some(c) if c.struct_epoch == q.struct_ep && c.len < ADM_CACHE_CAP => c.clone(),
       _ => FiberAdmCache::new(q.struct_ep),
     };
     next.insert(q.name, q.realm, q.iso_ver, q.svc_ep, stored.clone());

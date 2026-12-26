@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component as PathComp, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use arc_swap::ArcSwapOption;
 use cordis_core::lock;
@@ -39,6 +39,8 @@ pub struct CacheUpdateOutcome {
   pub hash: Blake3Hash,
   pub template: Arc<CompiledTemplate>,
 }
+
+static EMPTY_COMPONENTS: LazyLock<Arc<ComponentLibrary>> = LazyLock::new(|| Arc::new(ComponentLibrary::new()));
 
 #[derive(Default)]
 pub(crate) struct ResolvedGraph {
@@ -99,7 +101,7 @@ fn build_root_children(tpl: &CompiledTemplate, graph: &ResolvedGraph) -> Vec<Res
   let scope_map = (!tpl.imports.is_empty()).then(|| root_path.and_then(|p| graph.scoped.scope_map(p))).flatten();
   (0..prog.component_count())
     .map(|idx| {
-      let (name, _, _) = prog.component(idx as u32);
+      let (name, _, _, _) = prog.component(idx as u32);
       scope_map
         .and_then(|m| m.get(name))
         .map(|(dp, dt)| (Some(Arc::clone(dp)), Arc::clone(dt)))
@@ -281,6 +283,18 @@ impl ResolvedCache {
     }
   }
   #[inline]
+  pub(crate) fn with_last_hit<R>(&self, raw_path: &Path, f: impl FnOnce(&ResolvedEntry) -> R) -> Option<R> {
+    let ver = self.version.load(AtomicOrdering::Acquire);
+    let guard = self.last.load();
+    if let Some(last) = guard.as_deref()
+      && last.0 == ver
+      && last.1.as_os_str() == raw_path.as_os_str()
+    {
+      return Some(f(&last.2));
+    }
+    None
+  }
+  #[inline]
   pub(crate) fn with_cached<R>(&self, norm_path: &Path, namespace: Option<&Path>, f: impl FnOnce(&ResolvedEntry) -> R) -> Option<R> {
     if namespace.is_none() {
       let ver = self.version.load(AtomicOrdering::Acquire);
@@ -363,7 +377,6 @@ impl ResolvedCache {
   }
   fn patch_all(&self, patch_fn: impl FnOnce(&ResolvedGraph) -> Option<ResolvedGraph>) {
     let _g = lock::lock(&self.all_write_lock);
-    self.version.fetch_add(1, AtomicOrdering::AcqRel);
     self.all.store(self.all.load_full().and_then(|prev| patch_fn(&prev)).map(Arc::new));
   }
 }
@@ -1023,9 +1036,7 @@ impl TemplateCache {
   fn resolve_graph_locked(&self, root: Option<ResolvedNode>, namespace: Option<&Path>) -> Result<ResolvedGraph, TemplateError> {
     if let Some((rid, rpath, rtpl)) = root {
       if rtpl.imports.is_empty() {
-        let mut hash_to_path = HashMap::with_capacity(1);
-        hash_to_path.insert(rtpl.hash, Some(Arc::clone(&rpath)));
-        return Ok(ResolvedGraph { components: Arc::new(ComponentLibrary::new()), scoped: Arc::new(ScopedComponents::from_parts(Some(rpath), HashMap::new(), hash_to_path, HashMap::new())) });
+        return Ok(ResolvedGraph { components: Arc::clone(&EMPTY_COMPONENTS), scoped: Arc::new(ScopedComponents::with_root(Some(rpath))) });
       }
       let n = rtpl.imports.len();
       let mut by_path = HashMap::with_capacity(1);

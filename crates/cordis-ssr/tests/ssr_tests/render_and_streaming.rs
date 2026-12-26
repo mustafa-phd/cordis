@@ -913,9 +913,13 @@ async fn csp_nonce_html5_markers_byte_stream_and_64_wave_stress() {
   let mut chunks = vec![next_ok(&mut stream).await];
   for (wave, &count) in wave_counts.iter().enumerate() {
     wave_gates[wave].open();
-    for _ in 0..count {
-      chunks.push(next_ok(&mut stream).await);
+    let mut got = 0usize;
+    while got < count {
+      let c = next_ok(&mut stream).await;
+      got += c.matches("$cordisRC(").count();
+      chunks.push(c);
     }
+    assert_eq!(got, count);
   }
   assert!(stream.next().await.is_none());
   let joined = chunks.concat();
@@ -4022,10 +4026,13 @@ fn html5_scanner_foreign_script_template_breakout_cdata_and_quoted_end_tags() {
   let tag = "<meta name=\"description\" content=\"scanner-ok\">";
 
   for (label, prefix, suffix) in [
-    // Foreign content <script> rawtext scanning prevents injecting inside executable inline scripts
+    // Foreign content <script> stays in foreign data state per WHATWG HTML5 13.2.6.5
     ("svg script containing </head>", "<!DOCTYPE html><html><head><svg><script>var s = \"</head>\";</script></svg>", "</head><body>ok</body></html>"),
-    ("svg script containing </svg><div></head>", "<!DOCTYPE html><html><head><svg><script>var s = \"</svg><div></head>\";</script></svg>", "</head><body>ok</body></html>"),
-    ("math script containing </math></head>", "<!DOCTYPE html><html><head><math><script>var s = \"</math></head>\";</script></math>", "</head><body>ok</body></html>"),
+    ("svg script closing svg exits foreign mode", "<!DOCTYPE html><html><head><svg><script>var s = \"</svg><div>", "</head>\";</script></svg></head><body>ok</body></html>"),
+    ("math script closing math exits foreign mode", "<!DOCTYPE html><html><head><math><script>var s = \"</math>", "</head>\";</script></math></head><body>ok</body></html>"),
+    ("svg script with CDATA containing </script>", "<!DOCTYPE html><html><head><svg><script><![CDATA[</script>]]></script></svg>", "</head><body>ok</body></html>"),
+    ("svg script breakout tag exits foreign mode", "<!DOCTYPE html><html><head><svg><script><div>", "</head><body>ok</body></html>"),
+    ("svg foreignObject HTML integration point script is rawtext", "<!DOCTYPE html><html><head><svg><foreignObject><script></head></script></foreignObject></svg>", "</head><body>ok</body></html>"),
     ("self-closing script inside svg", "<!DOCTYPE html><html><head><svg><script/></svg>", "</head><body>ok</body></html>"),
     // Closing </template> inside foreign content restores HTML mode so </head> is not missed
     ("template closed inside svg", "<!DOCTYPE html><html><head><template><svg></template>", "</head><body>ok</body></html>"),
@@ -4634,18 +4641,199 @@ async fn crawler_user_agent_auto_switches_to_in_order_streaming_while_browsers_k
   assert!(browser_html.contains("$cordisRC(0)"));
 }
 
+#[tokio::test]
+async fn root_attr_entity_preservation_and_forward_assembly_across_modes() {
+  let raw_shell = format!(
+    "<!DOCTYPE html><html lang=\"en\" data-copy=\"&copy; 2026 &mdash; &eacute; &nbsp; &amp;\" class=\"shell-root &copy;\" onclick=\"alert(1)\"><head><meta charset=\"utf-8\"></head><body data-note=\"a&nbsp;b&mdash;c\" class=\"shell-body\" style=\"color:red;background:url(javascript:alert(1))\"><main>{}</main><p>literal &lt;body&gt; and &lt;/head&gt;</p></body></html>",
+    "x".repeat(64 * 1024)
+  );
+  let make_node = || {
+    fragment([
+      raw(raw_shell.clone()),
+      head([title("Merged & Ready")]),
+      html_attrs().attr("class", "hoisted-html").attr("data-extra", "a&b").attr("lang", "fr"),
+      body_attrs().attr("class", "hoisted-body").attr("data-body", "ok"),
+    ])
+  };
+
+  let sync_html = render_to_string(make_node()).await;
+  let ooo_html = collect_stream_str(make_node(), Some(no_nonce_opts())).await;
+  let io_html = collect_stream_str(make_node(), Some(in_order_opts(ErrorMode::Fallback))).await;
+  let prep = prepare_stream_with_options(make_node(), no_nonce_opts()).await.expect("prepare_stream ok");
+  let prep_html = collect_html_stream(prep.into_stream()).await;
+
+  for (label, html) in [("sync", &sync_html), ("ooo", &ooo_html), ("in_order", &io_html), ("prepare", &prep_html)] {
+    assert!(html.contains("data-copy=\"&copy; 2026 &mdash; &eacute; &nbsp; &amp;\""), "{label}: raw entities on <html> must be preserved verbatim");
+    assert!(!html.contains("&amp;copy;"), "{label}: entities must not be double-escaped");
+    assert!(html.contains("class=\"shell-root &copy; hoisted-html\""), "{label}: html class must concatenate raw existing + escaped hoisted");
+    assert!(html.contains("lang=\"fr\""), "{label}: hoisted lang must override existing");
+    assert!(!html.contains("onclick="), "{label}: blocked event handler must be stripped");
+    assert!(html.contains("data-extra=\"a&amp;b\""), "{label}: hoisted normal attr must be escaped");
+    assert!(html.contains("<title>Merged &amp; Ready</title></head>"), "{label}: head must be injected before </head>");
+    assert!(html.contains("data-note=\"a&nbsp;b&mdash;c\""), "{label}: raw entities on <body> must be preserved verbatim");
+    assert!(html.contains("class=\"shell-body hoisted-body\""), "{label}: body class must concatenate");
+    assert!(html.contains("data-body=\"ok\""), "{label}: hoisted body attr must be present");
+    assert!(!html.contains("javascript:"), "{label}: unsafe style url must be stripped");
+    assert!(!html.contains("style="), "{label}: unsafe style attribute must fail closed");
+  }
+}
+
+async fn collect_html_stream(mut stream: HtmlStream) -> String {
+  let mut out = String::new();
+  while let Some(res) = stream.next().await {
+    out.push_str(&res.expect("stream chunk ok"));
+  }
+  out
+}
+
+#[tokio::test]
+async fn fused_blocking_walk_nested_errors_strict_and_50_nested_ooo_templates() {
+  // Nested blocking inside blocking + sibling suspense: verify single-pass resolution and monotonic IDs.
+  let nested_blocking = doc(
+    [title("Base")],
+    [h("main").children([
+      blocking(async { fragment([head([meta("description", "outer-block")]), h("section").child(blocking(async { fragment([head([meta("author", "inner-block")]), h("p").text("inner-done")]) }))]) }),
+      suspense("loading-s", async { h("span").text("resolved-s") }),
+    ])],
+  );
+
+  let prep = prepare_stream_with_options(nested_blocking, no_nonce_opts()).await.expect("nested blocking ok");
+  let html = collect_html_stream(prep.into_stream()).await;
+  assert!(html.contains("outer-block"));
+  assert!(html.contains("inner-block"));
+  assert!(html.contains("<section><p>inner-done</p></section>"));
+  assert!(html.contains("<span"));
+  assert!(html.contains("resolved-s"));
+  assert!(html.contains("$cordisRC("));
+
+  // Blocking error in Fallback mode renders fallback; in Strict mode fails prepare_stream.
+  let make_err_page = || doc([title("Err")], [try_blocking_with_fallback(Some(h("div").attr("class", "err-fb").text("boom-fb")), async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) })]);
+  let fb_prep = prepare_stream_with_options(make_err_page(), no_nonce_opts()).await.expect("fallback mode succeeds");
+  let fb_html = collect_html_stream(fb_prep.into_stream()).await;
+  assert!(fb_html.contains("class=\"err-fb\">boom-fb</div>"), "fallback HTML: {fb_html}");
+
+  let mut strict_opts = no_nonce_opts();
+  strict_opts.error_mode = ErrorMode::Strict;
+  let strict_res = prepare_stream_with_options(make_err_page(), strict_opts).await;
+  assert!(strict_res.is_err(), "Strict mode must propagate blocking error");
+
+  // 50 nested OOO suspense templates exercising tmpl_scratch reuse without bleed.
+  fn build_nested_ooo(depth: usize) -> Html {
+    if depth == 0 {
+      return h("em").text("leaf-50");
+    }
+    let tag = format!("lvl-{depth}");
+    suspense(format!("fb-{depth}"), async move {
+      let inner = build_nested_ooo(depth - 1);
+      h("div").attr("data-lvl", tag).child(inner)
+    })
+  }
+  let nested_50 = doc([title("Nested 50")], [h("main").child(build_nested_ooo(50))]);
+  let nested_html = collect_stream_str(nested_50, Some(no_nonce_opts())).await;
+  assert!(nested_html.contains("leaf-50"));
+  assert!(nested_html.contains("data-lvl=\"lvl-50\""));
+  assert!(nested_html.contains("data-lvl=\"lvl-1\""));
+  assert_eq!(nested_html.matches("$cordisRC(").count(), 50, "all 50 nested OOO boundaries must emit $cordisRC");
+}
+
+#[tokio::test]
+async fn in_order_fifo_order_pending_prefix_wakeup_nested_strict_and_large_spillover() {
+  // 1. Out-of-order completion of 4 InOrder slots: slot 3, 2, 1 resolve before slot 0.
+  //    Must block until slot 0 resolves, then emit in strict 0, 1, 2, 3 order with coalescing.
+  let (tx0, rx0) = tokio::sync::oneshot::channel::<&'static str>();
+  let (tx1, rx1) = tokio::sync::oneshot::channel::<&'static str>();
+  let (tx2, rx2) = tokio::sync::oneshot::channel::<&'static str>();
+  let (tx3, rx3) = tokio::sync::oneshot::channel::<&'static str>();
+
+  let page = doc(
+    std::iter::empty::<Html>(),
+    [h("ol").children([
+      suspense("f0", async move { h("li").text(rx0.await.unwrap()) }),
+      suspense("f1", async move { h("li").text(rx1.await.unwrap()) }),
+      suspense("f2", async move { h("li").text(rx2.await.unwrap()) }),
+      suspense("f3", async move { h("li").text(rx3.await.unwrap()) }),
+    ])],
+  );
+
+  let mut stream = render_stream_with_options(page, in_order_opts(ErrorMode::Fallback));
+  let first_chunk = next_ok(&mut stream).await;
+  assert!(first_chunk.contains("<ol>"), "prefix should contain <ol>: {first_chunk}");
+  assert!(!first_chunk.contains("s0"));
+
+  // Resolve 3, 2, 1 while 0 is still pending.
+  tx3.send("s3").unwrap();
+  tx2.send("s2").unwrap();
+  tx1.send("s1").unwrap();
+  tx0.send("s0").unwrap();
+
+  let rest = collect_html_stream(stream).await;
+  let full = format!("{first_chunk}{rest}");
+  assert_js_free_in_order_html(&full);
+  assert!(full.contains("<ol><li>s0</li><li>s1</li><li>s2</li><li>s3</li></ol>"), "strict FIFO order: {full}");
+
+  // 2. Nested InOrder suspense in Strict mode propagates error.
+  let nested_strict = doc(
+    std::iter::empty::<Html>(),
+    [suspense("outer", async { try_suspense_with_fallback("inner", Some(h("span").text("inner-fb")), async { Err::<Html, SsrError>(SsrError::Deferred("inner-fail".into())) }) })],
+  );
+  let mut strict_stream = render_stream_with_options(nested_strict, in_order_opts(ErrorMode::Strict));
+  let mut saw_err = false;
+  while let Some(res) = strict_stream.next().await {
+    if res.is_err() {
+      saw_err = true;
+      break;
+    }
+  }
+  assert!(saw_err, "InOrder Strict mode must propagate nested suspense error");
+
+  // 3. Large spillover (>16 concurrent boundaries) in both InOrder and OutOfOrder modes.
+  let make_many = |n: usize| {
+    let mut children = Vec::with_capacity(n);
+    for i in 0..n {
+      children.push(suspense(format!("fb-{i}"), async move {
+        if i % 2 == 0 {
+          tokio::task::yield_now().await;
+        }
+        h("p").text(format!("item-{i}"))
+      }));
+    }
+    doc([title("Many")], [h("div").children(children)])
+  };
+
+  let io_many = collect_stream_str(make_many(24), Some(in_order_opts(ErrorMode::Fallback))).await;
+  assert_js_free_in_order_html(&io_many);
+  let mut prev_pos = 0usize;
+  for i in 0..24 {
+    let needle = format!("<p>item-{i}</p>");
+    let pos = io_many.find(&needle).unwrap_or_else(|| panic!("missing {needle}"));
+    assert!(pos >= prev_pos, "InOrder spillover item-{i} out of order");
+    prev_pos = pos;
+  }
+
+  let ooo_many = collect_stream_str(make_many(24), Some(no_nonce_opts())).await;
+  for i in 0..24 {
+    assert!(ooo_many.contains(&format!("<p>item-{i}</p>")), "OOO spillover missing item-{i}");
+  }
+  assert_eq!(ooo_many.matches("$cordisRC(").count(), 24);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn in_flight_fifo_completion_order_and_single_pass_blocking_prepare() {
   use cordis_ssr::{blocking, body_attrs, html_attrs, prepare_stream_with_options};
 
-  // 1. Multiple immediately-ready boundaries in OOO mode must complete in FIFO order (no swap_remove(0) reversal).
+  // 1. Multiple immediately-ready boundaries in OOO mode must complete in FIFO order (no swap_remove(0) reversal),
+  //    even when immediately-ready slots are coalesced into a single emitted chunk.
   let fifo_page = doc([title("FIFO")], (0..6usize).map(|i| suspense("...", async move { h("span").text(format!("slot-{i}")) })).collect::<Vec<_>>());
   let chunks = collect_stream(fifo_page, Some(no_nonce_opts())).await;
-  assert!(chunks.len() >= 7, "expected shell + 6 slot chunks, got {}: {chunks:?}", chunks.len());
+  assert!(chunks.len() >= 2, "expected shell + slot chunks, got {}: {chunks:?}", chunks.len());
+  let slot_stream: String = chunks[1..].concat();
+  let mut prev_pos = 0usize;
   for i in 0..6usize {
     let expected = format!(r#"<template id="cordis-c-{i}" data-cordis-c="{i}"><span>slot-{i}</span></template>"#);
-    assert!(chunks[i + 1].contains(&expected), "chunk {} should be slot {i} in FIFO order, got: {}", i + 1, chunks[i + 1]);
+    let pos = slot_stream.find(&expected).unwrap_or_else(|| panic!("missing slot {i} in FIFO stream: {slot_stream}"));
+    assert!(pos >= prev_pos, "slot {i} appeared out of FIFO order (pos {pos} < prev {prev_pos}) in: {slot_stream}");
+    prev_pos = pos + expected.len();
   }
 
   // 2. Single-pass prepare_stream_with_options (OutOfOrder) matches InOrder and buffered rendering

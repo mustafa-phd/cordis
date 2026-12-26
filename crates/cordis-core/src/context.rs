@@ -4,13 +4,14 @@ use crate::{
   fiber::{Disposable, EffectOutput, Fiber, FiberInner, RuntimeTracker},
   reflect::{InterceptLink, NEXT_ISOLATE_VER, RealmId},
   service::{Service, ServiceRegistryInner},
-  utils::{AnyArc, CachePadded, CoreError, InlineStr, SmallArcMap},
+  utils::{AnyArc, CachePadded, CoreError, FastBuildHasher, FastMap, InlineStr},
 };
 use futures_util::future::BoxFuture;
 use std::{
   any::Any,
   borrow::Cow,
   fmt,
+  hash::Hash,
   sync::{
     Arc, OnceLock, Weak,
     atomic::{AtomicU64, Ordering},
@@ -57,6 +58,41 @@ impl RootState {
   #[inline]
   pub(super) fn bump_adm_structural(&self) {
     self.adm_struct_epoch.fetch_add(1, Ordering::Release);
+  }
+}
+
+#[derive(Clone, Default)]
+enum SmallArcMap<K, V> {
+  #[default]
+  Empty,
+  Single(K, V),
+  Many(Arc<FastMap<K, V>>),
+}
+impl<K: Clone + Eq + Hash, V: Clone> SmallArcMap<K, V> {
+  #[inline(always)]
+  fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
+  where
+    K: std::borrow::Borrow<Q>,
+  {
+    match self {
+      Self::Empty => None,
+      Self::Single(k, v) => (k.borrow() == key).then_some(v),
+      Self::Many(m) => m.get(key),
+    }
+  }
+  fn insert(&mut self, key: K, val: V) {
+    match self {
+      Self::Empty => *self = Self::Single(key, val),
+      Self::Single(k, v) if *k == key => *v = val,
+      Self::Single(..) => {
+        let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) else { unreachable!() };
+        let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
+        m.insert(k0, v0);
+        m.insert(key, val);
+        *self = Self::Many(Arc::new(m));
+      }
+      Self::Many(m) => _ = Arc::make_mut(m).insert(key, val),
+    }
   }
 }
 
