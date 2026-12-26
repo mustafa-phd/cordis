@@ -17,7 +17,7 @@ use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::cache::{ResolvedPlan, ScopeMap, ScopedComponents, fill_prop_map, fill_slot_map};
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::eval::{EvalEnv, FastVal, MappedProps, Props, SlotTable, SlotVal, VmBudget, eval_expr_prog, eval_slot_field, format_compound_value, push_i64_str, with_slot_env};
+use crate::eval::{EvalEnv, FastVal, MappedProps, NULL_VALUE, Props, SlotTable, SlotVal, VmBudget, eval_expr_prog, eval_slot_field, format_compound_value, push_i64_str, with_slot_env};
 use crate::ir::{
   AsyncSlotProducer, BlockBatch, CompiledTemplate, ComponentLibrary, ComponentSlot, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, ExecOp, ExecProgram, FastPropArg, GuardedTarget, HostRegistry, OpRange,
   SanitizedAttrKind, SimpleRef, StrSpan, VmLimits, WriteCtx,
@@ -1633,7 +1633,7 @@ impl<'a> Eval<'_, 'a> {
       FastPropArg::Ref { target, span } => Ok(match eval_simple_ref_inner::<0, true>(self.budget, *target, prog, env, slot_slice, prog.span(*span))? {
         RefVal::Val(v) => Cow::Borrowed(v),
         RefVal::Int(n) => Cow::Owned(TemplateValue::Int(n)),
-        RefVal::Null => Cow::Borrowed(&TemplateValue::Null),
+        RefVal::Null => Cow::Borrowed(&NULL_VALUE),
       }),
       FastPropArg::Expr { prog_idx, span } => {
         let sp = prog.span(*span);

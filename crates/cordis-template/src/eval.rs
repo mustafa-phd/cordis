@@ -12,6 +12,7 @@ use crate::ir::{BinOp, ExecProgram, ExprInstr, FastPropArg, HostEntry, HostRegis
 
 const FUEL_CANCEL_STRIDE: u64 = 64;
 const STR_CMP_CHUNK: usize = 64;
+pub(crate) static NULL_VALUE: TemplateValue = TemplateValue::Null;
 
 #[inline]
 pub(crate) fn push_i64_str(out: &mut String, v: i64) {
@@ -645,7 +646,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
     'a: 'e,
   {
     match self {
-      Self::Null => Ok(Cow::Borrowed(&TemplateValue::Null)),
+      Self::Null => Ok(Cow::Borrowed(&NULL_VALUE)),
       Self::Borrowed(v) => Ok(Cow::Borrowed(v)),
       Self::Local(v) => Ok(Cow::Borrowed(v)),
       Self::Owned(v) => Ok(Cow::Owned(v)),
@@ -719,11 +720,11 @@ impl<'a, 'e> FastVal<'a, 'e> {
 }
 
 #[inline]
-fn fast_field<'a, 'e>(val: FastVal<'a, 'e>, field: &str, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
+fn fast_field<'a, 'e>(mut val: FastVal<'a, 'e>, field: &str, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
   match val {
     FastVal::Borrowed(TemplateValue::Map(m)) => Ok(m.get(field).map_or(FastVal::Null, FastVal::from_borrowed)),
     FastVal::Local(TemplateValue::Map(m)) => Ok(m.get(field).map_or(FastVal::Null, FastVal::from_local)),
-    FastVal::Owned(TemplateValue::Map(mut m)) => Ok(m.remove(field).map_or(FastVal::Null, FastVal::from_owned)),
+    FastVal::Owned(TemplateValue::Map(ref mut m)) => Ok(m.remove(field).map_or(FastVal::Null, FastVal::from_owned)),
     FastVal::Null => Ok(FastVal::Null),
     _ if field == "length" => match val.as_tv() {
       Some(TemplateValue::List(xs)) => Ok(FastVal::Int(xs.len() as i64)),
@@ -738,7 +739,7 @@ fn fast_field<'a, 'e>(val: FastVal<'a, 'e>, field: &str, sp: SourceSpan) -> Resu
 }
 
 #[inline]
-fn fast_index<'a, 'e>(val: FastVal<'a, 'e>, idx: &FastVal<'_, '_>, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
+fn fast_index<'a, 'e>(mut val: FastVal<'a, 'e>, idx: &FastVal<'_, '_>, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
   match val {
     FastVal::Null => Ok(FastVal::Null),
     FastVal::Borrowed(TemplateValue::List(_)) | FastVal::Local(TemplateValue::List(_)) | FastVal::Owned(TemplateValue::List(_)) => {
@@ -747,7 +748,7 @@ fn fast_index<'a, 'e>(val: FastVal<'a, 'e>, idx: &FastVal<'_, '_>, sp: SourceSpa
       match val {
         FastVal::Borrowed(TemplateValue::List(xs)) => Ok(u.and_then(|j| xs.get(j)).map_or(FastVal::Null, FastVal::from_borrowed)),
         FastVal::Local(TemplateValue::List(xs)) => Ok(u.and_then(|j| xs.get(j)).map_or(FastVal::Null, FastVal::from_local)),
-        FastVal::Owned(TemplateValue::List(mut xs)) => Ok(u.filter(|&j| j < xs.len()).map_or(FastVal::Null, |j| FastVal::from_owned(xs.swap_remove(j)))),
+        FastVal::Owned(TemplateValue::List(ref mut xs)) => Ok(u.filter(|&j| j < xs.len()).map_or(FastVal::Null, |j| FastVal::from_owned(xs.swap_remove(j)))),
         _ => unreachable!(),
       }
     }
@@ -1093,7 +1094,7 @@ fn eval_int_binop<'a, 'e>(op: BinOp, a: i64, b: i64, sp: SourceSpan) -> Result<F
 
 #[cold]
 #[inline(never)]
-fn eval_bin_slow<'a, 'e>(op: BinOp, l: FastVal<'a, 'e>, r: FastVal<'a, 'e>, budget: &mut VmBudget, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
+fn eval_bin_slow<'a, 'e>(op: BinOp, mut l: FastVal<'a, 'e>, r: FastVal<'a, 'e>, budget: &mut VmBudget, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
   Ok(match op {
     BinOp::Eq => FastVal::Bool(fast_eq(&l, &r, budget, sp)?),
     BinOp::Ne => FastVal::Bool(!fast_eq(&l, &r, budget, sp)?),
@@ -1122,7 +1123,7 @@ fn eval_bin_slow<'a, 'e>(op: BinOp, l: FastVal<'a, 'e>, r: FastVal<'a, 'e>, budg
         p
       };
       let mut s = match l {
-        FastVal::Owned(TemplateValue::String(a)) => a,
+        FastVal::Owned(TemplateValue::String(ref mut a)) => core::mem::take(a),
         other => {
           let mut buf = if compound { String::new() } else { String::with_capacity(other.as_str().map_or(20, str::len) + r.as_str().map_or(20, str::len)) };
           if compound {
