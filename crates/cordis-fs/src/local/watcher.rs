@@ -248,16 +248,19 @@ impl Worker {
         break;
       }
       let next_depth = depth + 1;
-      let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
-        let Ok(it) = cs.read_dir(&dir, w.url()) else { continue };
-        it.collect()
+      if let Some(cs) = self.conf.as_ref() {
+        let Ok(subdirs) = cs.read_dir(&dir, w.url()) else { continue };
+        for p in subdirs {
+          if !self.seed_dir(&mut queue, p, next_depth) {
+            break;
+          }
+        }
       } else {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()
-      };
-      for p in subdirs {
-        if !self.seed_dir(&mut queue, p, next_depth) {
-          break;
+        for entry in rd.flatten() {
+          if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) && !self.seed_dir(&mut queue, entry.path(), next_depth) {
+            break;
+          }
         }
       }
     }

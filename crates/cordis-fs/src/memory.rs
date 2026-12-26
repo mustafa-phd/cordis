@@ -730,7 +730,10 @@ impl MemoryFileHandle {
       let node = read(&self.node);
       let mut lk = lock(&node.lock);
       let released = match self.held_lock.swap(LOCK_NONE, Ordering::Relaxed) {
-        LOCK_SHARED => (lk.shared = lk.shared.saturating_sub(1), true).1,
+        LOCK_SHARED => {
+          lk.shared = lk.shared.saturating_sub(1);
+          true
+        }
         LOCK_EXCLUSIVE => {
           if lk.exclusive == Some(self.handle_id) {
             lk.exclusive = None;
@@ -1101,7 +1104,9 @@ impl MemoryFs {
           g.data = Arc::new(inc);
         }
         let ver = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
-        (g.tracked_bytes, g.mtime, g.version) = (new_len, now, ver);
+        g.tracked_bytes = new_len;
+        g.mtime = now;
+        g.version = ver;
         if let Some(m) = opts.mode {
           g.mode = m & 0o7777;
         }
@@ -1436,7 +1441,9 @@ impl FsProvider for MemoryFs {
         let pending = if opts.truncate {
           let old_len = g.tracked_bytes;
           Arc::make_mut(&mut g.data).clear();
-          (g.tracked_bytes, g.mtime, g.version) = (0, now, st.next_version());
+          g.tracked_bytes = 0;
+          g.mtime = now;
+          g.version = st.next_version();
           g.quota.release_bytes(old_len);
           pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify)
         } else {

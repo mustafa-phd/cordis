@@ -484,13 +484,17 @@ impl PolicyIndex {
         let cand = if *rem_slashes == 0 {
           tail.as_bytes().iter().position(|&b| b == b'/').map_or(tail, |p| &tail[..p])
         } else {
-          match tail.as_bytes().iter().position(|&b| {
-            b == b'/' && {
-              let hit = seen == *rem_slashes;
-              seen += 1;
-              hit
+          let cut = tail.as_bytes().iter().position(|&b| {
+            if b != b'/' {
+              return false;
             }
-          }) {
+            if seen == *rem_slashes {
+              return true;
+            }
+            seen += 1;
+            false
+          });
+          match cut {
             Some(p) => &tail[..p],
             None if seen == *rem_slashes => tail,
             None => return None,

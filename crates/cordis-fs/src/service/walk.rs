@@ -282,10 +282,17 @@ impl<P: Default> WalkCore<(P, Url)> {
             let st = if need_stat { backend.stat_opt(&cp)? } else { None };
             let descend = p.descend && !self.crosses_fs(st.as_ref().and_then(|s| s.dev));
             let stat = self.opts.stat.then_some(st).flatten();
-            let next_dir = descend.then(|| (cp, entry_url.clone().unwrap_or_else(|| root_url.clone())));
-            self.finish_dir_opt(next_dir, p.can_yield.then_some(entry_url).flatten(), canon_child, rel, p.depth, stat)
+            let (next_dir, yield_url) = if descend {
+              let yield_url = p.can_yield.then(|| entry_url.clone()).flatten();
+              let dir_url = entry_url.unwrap_or_else(|| root_url.clone());
+              (Some((cp, dir_url)), yield_url)
+            } else {
+              (None, p.can_yield.then_some(entry_url).flatten())
+            };
+            self.finish_dir_opt(next_dir, yield_url, canon_child, rel, p.depth, stat)
           } else if p.is_sym {
-            let (cp, sym_url) = (child_path.unwrap_or_default(), entry_url.unwrap_or_else(|| root_url.clone()));
+            let cp = child_path.unwrap_or_default();
+            let sym_url = entry_url.unwrap_or_else(|| root_url.clone());
             let (canon, et, target_path, st) = match backend.resolve_symlink(&cp, &sym_url) {
               Ok(Some(v)) if self.permits_read(&v.0) => v,
               Ok(_) => continue,
@@ -299,7 +306,8 @@ impl<P: Default> WalkCore<(P, Url)> {
               }
               Err(e) => return Err(e),
             };
-            let (dev, stat) = (st.dev, self.opts.stat.then_some(st));
+            let dev = st.dev;
+            let stat = self.opts.stat.then_some(st);
             self.finish_symlink(&p, ResolvedSym { url: sym_url.clone(), rel, canon, entry_type: et, dir: (target_path, sym_url), stat, dev })
           } else if p.can_yield {
             let stat = if let Some(ref cp) = child_path { backend.stat_opt(cp)? } else { None };
@@ -389,12 +397,14 @@ impl WalkState {
             let st = if need_stat { self.lstat_opt(&url).await? } else { None };
             let descend = p.descend && !self.core.crosses_fs(st.as_ref().and_then(|s| s.dev));
             let stat = self.core.opts.stat.then_some(st).flatten();
-            let eu = p.can_yield.then(|| url.clone());
-            let du = descend.then(|| {
+            let (du, eu) = if descend {
+              let eu = p.can_yield.then(|| url.clone());
               let mut d = url;
               ensure_trailing_slash(&mut d);
-              d
-            });
+              (Some(d), eu)
+            } else {
+              (None, p.can_yield.then_some(url))
+            };
             self.core.finish_dir_opt(du, eu, canon_child, rel, p.depth, stat)
           } else if p.is_sym {
             let canon = match self.fs.realpath(&url).await {

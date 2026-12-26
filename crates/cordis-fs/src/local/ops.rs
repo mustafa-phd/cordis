@@ -585,21 +585,23 @@ static LOCAL_LOCK_TABLE: LazyLock<Mutex<FastHashMap<LockKey, Weak<LockWaiters>>>
 
 fn get_lock_waiters(meta: &Metadata, url: &Url) -> Arc<LockWaiters> {
   #[cfg(unix)]
-  let (key, table_key) = {
+  let key: LockKey = {
     let _ = url;
-    let k = dev_ino_of(meta);
-    (k, k)
+    dev_ino_of(meta)
   };
   #[cfg(not(unix))]
-  let (key, table_key) = {
+  let key: LockKey = {
     let _ = meta;
-    let k = url.as_str().to_owned();
-    (k.clone(), k)
+    url.as_str().to_owned()
   };
   let mut table = lock_mutex(&LOCAL_LOCK_TABLE);
   if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
     return existing;
   }
+  #[cfg(unix)]
+  let table_key = key;
+  #[cfg(not(unix))]
+  let table_key = key.clone();
   let arc = Arc::new(LockWaiters { key, state: Mutex::new(LockWaiterState::default()) });
   table.insert(table_key, Arc::downgrade(&arc));
   arc
