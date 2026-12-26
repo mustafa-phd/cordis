@@ -558,6 +558,7 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
     pub(super) fn remove[Q: ?Sized + Eq + Hash](&mut self, key: &Q) -> Option<V> where [K: Borrow<Q>] => match s { Self::Single(k, _) if <K as Borrow<Q>>::borrow(k) == key => { let Self::Single(_, v) = std::mem::replace(s, Self::Empty) else { unreachable!() }; Some(v) } Self::Empty | Self::Single(..) => None, Self::Map(m) => { let val = m.remove(key); if m.is_empty() { *s = Self::Empty; } val } };
     #[inline] pub(super) fn drain_keys(&mut self, f: impl FnMut(K)) => { let mut f = f; match std::mem::replace(s, Self::Empty) { Self::Empty => {} Self::Single(k, _) => f(k), Self::Map(mut m) => { m.drain().for_each(|(k, _)| f(k)); *s = Self::Map(m); } } };
     pub(super) fn retain_mut(&mut self, f: impl FnMut(&mut V) -> bool) -> bool => { let mut f = f; match s { Self::Empty => false, Self::Single(_, v) => f(v) || { *s = Self::Empty; false }, Self::Map(m) => { m.retain(|_, v| f(v)); !m.is_empty() } } };
+    pub(super) fn retain_kv_mut(&mut self, f: impl FnMut(&K, &mut V) -> bool) => { let mut f = f; match s { Self::Empty => {} Self::Single(k, v) => if !f(k, v) { *s = Self::Empty; }, Self::Map(m) => { m.retain(|k, v| f(k, v)); if m.is_empty() { *s = Self::Empty; } } } };
   }
   pub(super) fn into_values(self) -> impl Iterator<Item = V> {
     match self {

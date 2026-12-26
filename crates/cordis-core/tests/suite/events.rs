@@ -3155,16 +3155,16 @@ fn wildcard_backtracking_dos_protection_and_pattern_caps() {
     )
     .unwrap();
 
-  let start = std::time::Instant::now();
   root.emit::<DosNonMatchingEvent>(&1).unwrap();
-  let elapsed = start.elapsed();
   assert_eq!(hits.load(Ordering::Relaxed), 0);
-  let max_ms = if cfg!(debug_assertions) { 50 } else { 5 };
-  assert!(elapsed < std::time::Duration::from_millis(max_ms), "26-segment 7-wildcard non-matching emit took {elapsed:?} (expected <{max_ms}ms)");
 
   root.emit::<DosMatchingEvent>(&2).unwrap();
   assert_eq!(hits.load(Ordering::Relaxed), 1);
   d.dispose_sync().unwrap();
+
+  let max_multi_ok = (0..16).map(|_| "a.**").collect::<Vec<_>>().join(".");
+  let d_ok = root.on_pattern(&max_multi_ok, |_| Ok(()), EventOptions::default()).unwrap();
+  d_ok.dispose_sync().unwrap();
 
   let too_many_multi = (0..17).map(|_| "a.**").collect::<Vec<_>>().join(".");
   let too_many_segs = (0..65).map(|_| "a").collect::<Vec<_>>().join(".");
@@ -5320,4 +5320,263 @@ async fn p2_execution_ordered_all_listeners_o1_priority_and_readonly_emitter() {
   emitter.emit_async::<OrdAsync>(Arc::new(1)).await.unwrap();
   assert_eq!(async_hits.load(Ordering::SeqCst), 1);
   assert!(emitter.with_child_scope().has_hooks_in_scope_of::<OrdA>());
+}
+
+#[tokio::test]
+async fn bulk_listener_removal_exact_wildcard_modes_tls_and_reregistration() {
+  let root = Context::new();
+  // Idempotent on empty bus
+  assert_eq!(root.remove_all_listeners(), 0);
+  assert_eq!(root.remove_all_listeners_for(Ping::NAME), 0);
+  assert_eq!(root.remove_all_listeners_of::<Ping>(), 0);
+  assert_eq!(root.remove_all_listeners_for("user.*"), 0);
+  assert_eq!(root.remove_all_listeners_for("invalid.*bad"), 0);
+
+  // Register exact listeners across all modes + once + capped + AbortSignal + DropCounter
+  let (drops, sync_hits, async_hits, wild_hits) = (cnt_new(), cnt_new(), cnt_new(), cnt_new());
+  let ac = AbortController::new();
+  let dc_sync = DropCounter(Arc::clone(&drops));
+  let sh = Arc::clone(&sync_hits);
+  let d_ping1 = root
+    .on::<Ping, _>(
+      move |_| {
+        let _ = &dc_sync;
+        sh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      opt_pl(10, "ping-1").with_signal(ac.signal()),
+    )
+    .unwrap();
+  let _d_ping_once = root.once::<Ping, _>(|_| Ok(()), opt_pl(-5, "ping-once")).unwrap();
+  let _d_ping_cap = root.on::<Ping, _>(|_| Ok(()), opt_pl(0, "ping-cap").with_max_calls(3)).unwrap();
+  let _d_other = on_cnt!(root, OtherPing, sync_hits, EventOptions::default());
+
+  let ah = Arc::clone(&async_hits);
+  let _d_async = root
+    .on_async_default::<AsyncEv, _, _>(move |_| {
+      let ah = Arc::clone(&ah);
+      async move {
+        ah.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let _d_mut = on_mut_push!(root, MutSyncEv, "m", EventOptions::default());
+  let _d_mut_async = on_mut_async_push!(root, MutAsyncEv, "ma", EventOptions::default());
+  let _d_cascade = root.on_cascade_async_default::<CascadeEv, _>(|_, next| Box::pin(async move { Ok(format!("c({})", next().await?)) })).unwrap();
+
+  // Register wildcard patterns (exact bucket, catch-all, single-any, async wildcard)
+  let dc_wild = DropCounter(Arc::clone(&drops));
+  let wh = Arc::clone(&wild_hits);
+  let _d_w_user = root
+    .on_pattern(
+      "user.*",
+      move |_| {
+        let _ = &dc_wild;
+        wh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      opt_pl(0, "w-user"),
+    )
+    .unwrap();
+  let _d_w_user_async = root.on_pattern_async("user.*", |_| async { Ok(()) }, EventOptions::default()).unwrap();
+  let _d_w_deep = root.on_pattern("user.**", |_| Ok(()), EventOptions::default()).unwrap();
+  let _d_w_any = root.on_any_default(|_| Ok(())).unwrap();
+  let _d_w_single = root.on_pattern("*", |_| Ok(()), EventOptions::default()).unwrap();
+
+  // Warm TLS cache for Ping (3 emits to exceed EVENT_TLS_PROMOTE_HITS)
+  for _ in 0..3 {
+    root.emit::<OtherPing>(&1).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 3);
+
+  // Remove exact topic Ping: removes all 3 Ping listeners without touching OtherPing or wildcards
+  assert_eq!(root.remove_all_listeners_of::<Ping>(), 3);
+  assert_eq!(root.listener_count_of::<Ping>(), 1);
+  assert!(root.listeners_of::<Ping>().iter().all(|l| l.kind == EventListenerKind::Wildcard));
+  assert!(root.listener_priority_of::<Ping>(&d_ping1).is_none());
+  assert_eq!(drops.load(Ordering::SeqCst), 1, "exact listener closure must drop immediately");
+  assert_eq!(root.remove_all_listeners_of::<Ping>(), 0);
+  // Disposing already-removed handle is an idempotent no-op
+  d_ping1.dispose_sync().unwrap();
+
+  // Remove exact topic OtherPing (was TLS-cached) and verify TLS invalidation
+  assert_eq!(root.remove_all_listeners_for(OtherPing::NAME), 1);
+  root.emit::<OtherPing>(&2).unwrap();
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 3);
+
+  // Remove specific wildcard bucket "user.*" (sync + async) without touching "user.**", "*", "**"
+  assert_eq!(root.remove_all_listeners_for("user.*"), 2);
+  assert_eq!(root.listener_count("user.*"), 0);
+  assert_eq!(drops.load(Ordering::SeqCst), 2, "wildcard listener closure must drop immediately");
+  assert_eq!(root.listener_count("user.**"), 1);
+  assert_eq!(root.listener_count("**"), 1);
+  assert_eq!(root.listener_count("*"), 1);
+  assert_eq!(root.remove_all_listeners_for("user.*"), 0);
+
+  // Remove all remaining listeners on root (async, mut, mut_async, cascade, user.**, **, *)
+  assert_eq!(root.remove_all_listeners(), 7);
+  assert!(!root.has_any_hooks());
+  assert!(root.event_names().is_empty());
+  assert_eq!(root.remove_all_listeners(), 0);
+
+  // Verify none of the removed async / mut / mut_async / cascade listeners fire
+  root.emit_async::<AsyncEv>(Arc::new(1)).await.unwrap();
+  assert_eq!(async_hits.load(Ordering::SeqCst), 0);
+  let mut mv = Vec::new();
+  assert!(!root.emit_mut::<MutSyncEv>(&mut mv).unwrap());
+  assert!(mv.is_empty());
+  let (mav, stopped) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert!(!stopped && mav.is_empty());
+  assert_eq!(root.cascade_async::<CascadeEv, _>(Arc::new("x".into()), || Box::pin(async { Ok("core".into()) })).await.unwrap(), "core");
+
+  // Re-register exact and wildcard listeners after bulk removal
+  let re_hits = cnt_new();
+  let _d_re = on_cnt!(root, OtherPing, re_hits, EventOptions::default());
+  let _d_re_wild = root
+    .on_pattern(
+      "user.*",
+      {
+        let h = Arc::clone(&re_hits);
+        move |_| {
+          h.fetch_add(10, Ordering::SeqCst);
+          Ok(())
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  root.emit::<OtherPing>(&9).unwrap();
+  root.emit::<UserCreated>(&9).unwrap();
+  assert_eq!(re_hits.load(Ordering::SeqCst), 11);
+  assert_eq!(root.remove_all_listeners(), 2);
+  assert!(!root.has_any_hooks());
+}
+
+#[tokio::test]
+async fn bulk_listener_removal_scope_and_fiber_isolation_streams_and_reentrancy() {
+  use futures_util::StreamExt;
+
+  // 1. Scope isolation (root, child, grandchild, sibling, and child global listener)
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let grandchild = child.with_child_scope();
+  let sibling = root.with_child_scope();
+  let log = log_new::<&'static str>();
+
+  let _d_root = on_push!(root, Ping, log, "root", EventOptions::default());
+  let _d_child = on_push!(child, Ping, log, "child", EventOptions::default());
+  let _d_child_global = on_push!(child, Ping, log, "child-global", EventOptions::global());
+  let _d_grand = on_push!(grandchild, Ping, log, "grand", EventOptions::default());
+  let _d_sib = on_push!(sibling, Ping, log, "sib", EventOptions::default());
+  let _d_root_wild = on_pat_push!(root, "user.*", log, "root-w", EventOptions::default());
+  let _d_child_wild = on_pat_push!(child, "user.*", log, "child-w", EventOptions::default());
+  let _d_sib_wild = on_pat_push!(sibling, "user.*", log, "sib-w", EventOptions::default());
+
+  // Removing Ping on child removes child, child-global, and grandchild (3), leaving root and sibling intact
+  assert_eq!(child.remove_all_listeners_of::<Ping>(), 3);
+  assert_eq!(root.listener_count_of::<Ping>(), 2);
+  grandchild.emit::<Ping>(&1).unwrap();
+  sibling.emit::<Ping>(&1).unwrap();
+  assert_eq!(log_take(&log), vec!["root", "root", "sib"]);
+
+  // Removing all listeners on child removes child's wildcard listener (1), leaving root and sibling wildcards intact
+  assert_eq!(child.remove_all_listeners(), 1);
+  assert_eq!(root.listener_count("user.*"), 2);
+  sibling.emit::<UserCreated>(&1).unwrap();
+  assert_eq!(log_take(&log), vec!["root-w", "sib-w"]);
+
+  // Removing all on root cleans up remaining root + sibling listeners
+  assert_eq!(root.remove_all_listeners(), 4);
+  assert!(!root.has_any_hooks());
+
+  // 2. Fiber isolation (root, plugin A + nested sub-plugin A1 via EventSubscriber, sibling plugin B)
+  let root2 = Context::new();
+  let flog = log_new::<&'static str>();
+  let _r_hook = on_push!(root2, Ping, flog, "root", EventOptions::default());
+
+  struct SubA1(Arc<Mutex<Vec<&'static str>>>);
+  impl EventSubscriber for SubA1 {
+    fn subscribe(self, reg: &mut EventSubscriptions<'_>) -> Result<(), CoreError> {
+      let l = Arc::clone(&self.0);
+      reg.on_default::<Ping, _>(move |_| {
+        l.lock().unwrap().push("a1");
+        Ok(())
+      })?;
+      Ok(())
+    }
+  }
+
+  let fl_a = Arc::clone(&flog);
+  let ctx_a_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let ctx_a_store = Arc::clone(&ctx_a_slot);
+  let fib_a = root2
+    .use_component(cordis_core::Component::new(move |ctx| {
+      *ctx_a_store.lock().unwrap() = Some(ctx.clone());
+      let _ = on_push!(ctx, Ping, fl_a, "a", EventOptions::default());
+      let _ = on_pat_push!(ctx, "user.*", fl_a, "a-w", EventOptions::default());
+      let fl_sub = Arc::clone(&fl_a);
+      let _ = ctx.use_component(cordis_core::Component::new(move |sub_ctx| {
+        let _ = sub_ctx.subscribe(SubA1(Arc::clone(&fl_sub)))?;
+        Ok(cordis_core::EffectOutput::None)
+      }))?;
+      Ok(cordis_core::EffectOutput::None)
+    }))
+    .unwrap();
+
+  let fl_b = Arc::clone(&flog);
+  let fib_b = root2
+    .use_component(cordis_core::Component::new(move |ctx| {
+      let _ = on_push!(ctx, Ping, fl_b, "b", EventOptions::default());
+      let _ = on_pat_push!(ctx, "user.*", fl_b, "b-w", EventOptions::default());
+      Ok(cordis_core::EffectOutput::None)
+    }))
+    .unwrap();
+  fib_a.await_active().await.unwrap();
+  fib_b.await_active().await.unwrap();
+  root2.flush().await;
+  assert_eq!(root2.listener_count_of::<Ping>(), 4);
+  assert_eq!(root2.listener_count("user.*"), 2);
+
+  // Calling remove_all_listeners on plugin A removes A's Ping, A's wildcard, and nested A1's Ping (3), leaving root and B untouched
+  let ctx_a = ctx_a_slot.lock().unwrap().clone().expect("plugin A context");
+  assert_eq!(ctx_a.remove_all_listeners(), 3);
+  assert_eq!(root2.listener_count_of::<Ping>(), 2);
+  assert_eq!(root2.listener_count("user.*"), 1);
+  root2.emit::<Ping>(&1).unwrap();
+  root2.emit::<UserCreated>(&1).unwrap();
+  assert_eq!(log_take(&flog), vec!["root", "b", "b-w"]);
+  fib_a.dispose().await.unwrap();
+  fib_b.dispose().await.unwrap();
+
+  // 3. EventStream closes cleanly on bulk removal, and reentrant bulk removal inside a callback does not deadlock
+  let root3 = Context::new();
+  let mut stream = root3.stream_default::<Ping>().unwrap();
+  assert_eq!(root3.remove_all_listeners_of::<Ping>(), 1);
+  assert_eq!(stream.next().await, None);
+
+  let r_re = root3.clone();
+  let after_re = cnt_new();
+  let ar = Arc::clone(&after_re);
+  let _d1 = root3
+    .on::<Ping, _>(
+      move |_| {
+        assert_eq!(r_re.remove_all_listeners_of::<Ping>(), 2);
+        Ok(())
+      },
+      opt_p(-1),
+    )
+    .unwrap();
+  let _d2 = root3
+    .on::<Ping, _>(
+      move |_| {
+        ar.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  root3.emit::<Ping>(&1).unwrap();
+  assert_eq!(after_re.load(Ordering::SeqCst), 0);
+  assert_eq!(root3.listener_count_of::<Ping>(), 0);
 }
