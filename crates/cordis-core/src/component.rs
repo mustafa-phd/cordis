@@ -218,11 +218,7 @@ enum FiberSet {
 impl FiberSet {
   #[inline]
   fn is_empty(&self) -> bool {
-    match self {
-      Self::Empty => true,
-      Self::One(_) => false,
-      Self::Many(c, _) => c.is_empty(),
-    }
+    matches!(self, Self::Empty) || matches!(self, Self::Many(c, _) if c.is_empty())
   }
   fn to_vec(&self) -> Vec<Fiber> {
     match self {
@@ -234,27 +230,21 @@ impl FiberSet {
   fn add(&mut self, fiber: Fiber) {
     match self {
       Self::Empty => *self = Self::One(fiber),
-      Self::One(existing) if existing.id() == fiber.id() => {}
+      Self::One(e) if e.id() == fiber.id() => {}
       Self::One(_) => {
-        let Self::One(existing) = std::mem::replace(self, Self::Empty) else { unreachable!() };
+        let Self::One(e) = std::mem::replace(self, Self::Empty) else { unreachable!() };
         let (mut c, mut m) = (Chain::new(), FastMap::default());
-        let k0 = c.push_back(existing.clone());
-        m.insert(existing.id(), k0);
-        let k1 = c.push_back(fiber.clone());
-        m.insert(fiber.id(), k1);
+        m.insert(e.id(), c.push_back(e));
+        m.insert(fiber.id(), c.push_back(fiber));
         *self = Self::Many(c, m);
       }
-      Self::Many(c, m) => {
-        if let std::collections::hash_map::Entry::Vacant(s) = m.entry(fiber.id()) {
-          s.insert(c.push_back(fiber));
-        }
-      }
+      Self::Many(c, m) => _ = m.entry(fiber.id()).or_insert_with(|| c.push_back(fiber)),
     }
   }
   fn remove(&mut self, fiber_id: u64) -> bool {
     match self {
       Self::Empty => true,
-      Self::One(existing) if existing.id() == fiber_id => {
+      Self::One(e) if e.id() == fiber_id => {
         *self = Self::Empty;
         true
       }
@@ -263,11 +253,9 @@ impl FiberSet {
         if let Some(k) = m.remove(&fiber_id) {
           c.remove(k);
         }
-        if c.is_empty() {
+        c.is_empty() && {
           *self = Self::Empty;
           true
-        } else {
-          false
         }
       }
     }

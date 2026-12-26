@@ -130,31 +130,27 @@ impl EffectEntry {
       i.remove_disposable(k, id);
     }
   }
-  fn new(has_async_subtree: bool, children: Vec<Arc<Self>>, disposer: Option<InternalDisposer>, label: Option<EffectLabel>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
+  fn new(
+    has_async_subtree: bool, children: Vec<Arc<Self>>, disposer: Option<InternalDisposer>, label: Option<EffectLabel>, owner_fiber: Option<Weak<FiberInner>>, owner_key: Option<Key>,
+  ) -> Arc<Self> {
     Arc::new(Self {
       id: NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed),
       label,
       has_async_subtree,
       disposed: AtomicBool::new(false),
-      state: Mutex::new(EffectState { children, disposer, owner_fiber, owner_key: None }),
+      state: Mutex::new(EffectState { children, disposer, owner_fiber, owner_key }),
     })
   }
   pub(super) fn from_internal(disposer: InternalDisposer, label: Option<EffectLabel>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
-    Self::new(disposer.is_async(), Vec::new(), Some(disposer), label, owner_fiber)
+    Self::new(disposer.is_async(), Vec::new(), Some(disposer), label, owner_fiber, None)
   }
   fn from_internal_with_key(disposer: InternalDisposer, label: Option<EffectLabel>, owner_fiber: Option<Weak<FiberInner>>, owner_key: Key) -> Arc<Self> {
-    Arc::new(Self {
-      id: NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed),
-      label,
-      has_async_subtree: disposer.is_async(),
-      disposed: AtomicBool::new(false),
-      state: Mutex::new(EffectState { children: Vec::new(), disposer: Some(disposer), owner_fiber, owner_key: Some(owner_key) }),
-    })
+    Self::new(disposer.is_async(), Vec::new(), Some(disposer), label, owner_fiber, Some(owner_key))
   }
   fn from_output(output: EffectOutput, label: Option<EffectLabel>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
     match output {
-      EffectOutput::None => Self::new(false, Vec::new(), None, label, owner_fiber),
-      EffectOutput::Disposer(d) => Self::new(matches!(d, DisposerFn::Async(_)), Vec::new(), Some(InternalDisposer::User(d)), label, owner_fiber),
+      EffectOutput::None => Self::new(false, Vec::new(), None, label, owner_fiber, None),
+      EffectOutput::Disposer(d) => Self::new(matches!(d, DisposerFn::Async(_)), Vec::new(), Some(InternalDisposer::User(d)), label, owner_fiber, None),
       EffectOutput::Children(ds) => Self::new(
         ds.iter().any(|d| d.entry.has_async_subtree),
         ds.into_iter()
@@ -166,6 +162,7 @@ impl EffectEntry {
         None,
         label,
         owner_fiber,
+        None,
       ),
     }
   }
@@ -534,6 +531,13 @@ pub(super) struct FiberData {
   pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
   pending_update: Option<PendingUpdate>,
 }
+struct CleanupParts {
+  signal: Option<AbortSignal>,
+  tasks_cancel: Option<AbortSignal>,
+  disposables: Chain<Arc<EffectEntry>>,
+  provisions: RealmMap<Arc<ServiceBinding>>,
+  deps: RealmMap<Arc<ServiceBinding>>,
+}
 impl FiberData {
   fn is_running(&self) -> bool {
     !self.disposed && matches!(self.state, FiberState::Loading | FiberState::Active | FiberState::Updating)
@@ -541,6 +545,17 @@ impl FiberData {
   #[inline]
   fn is_busy(&self) -> bool {
     self.driver_active || self.needs_restart || self.needs_reeval || self.pending_update.is_some()
+  }
+  fn take_cleanup_parts(&mut self) -> CleanupParts {
+    self.live = false;
+    self.optional_ids.clear();
+    CleanupParts {
+      signal: self.signal.take(),
+      tasks_cancel: self.tasks_cancel.take(),
+      disposables: std::mem::take(&mut self.disposables),
+      provisions: std::mem::take(&mut self.provisions),
+      deps: std::mem::take(&mut self.dependencies),
+    }
   }
 }
 impl Drop for FiberInner {
@@ -773,28 +788,21 @@ impl Fiber {
       provisions.values().for_each(|b| self.inner.root.services.wake_contenders(&b.name, b.realm));
     }
   }
-  fn run_sync_fallback_cleanup(
-    &self, signal: Option<AbortSignal>, tasks_cancel: Option<AbortSignal>, mut disposables: Chain<Arc<EffectEntry>>, provisions: &RealmMap<Arc<ServiceBinding>>, deps: RealmMap<Arc<ServiceBinding>>,
-  ) {
-    self.cleanup_provisions_sync(provisions, false);
-    signal.into_iter().for_each(|s| s.trigger(None));
-    tasks_cancel.into_iter().for_each(|c| c.trigger(None));
-    while let Some(entry) = disposables.pop_back() {
+  fn run_sync_fallback_cleanup(&self, mut p: CleanupParts) {
+    self.cleanup_provisions_sync(&p.provisions, false);
+    p.signal.into_iter().for_each(|s| s.trigger(None));
+    p.tasks_cancel.into_iter().for_each(|c| c.trigger(None));
+    while let Some(entry) = p.disposables.pop_back() {
       self.report_if_err(entry.dispose_sync_inner(false, &mut SyncMode::Fallback));
     }
-    deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
+    p.deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
   }
   fn cleanup_sync_fallback(&self) {
-    let (signal, tasks_cancel, disposables, provisions, deps) = {
-      let mut d = write(&self.inner.data);
-      d.live = false;
-      d.optional_ids.clear();
-      (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.provisions), std::mem::take(&mut d.dependencies))
-    };
-    self.run_sync_fallback_cleanup(signal, tasks_cancel, disposables, &provisions, deps);
+    let parts = write(&self.inner.data).take_cleanup_parts();
+    self.run_sync_fallback_cleanup(parts);
   }
   fn dispose_sync_fallback(&self) {
-    let (signal, tasks_cancel, disposables, provisions, deps) = {
+    let parts = {
       let mut d = write(&self.inner.data);
       if d.state == FiberState::Disposed {
         return;
@@ -805,14 +813,13 @@ impl Fiber {
         self.sync_bits(&d);
         return;
       }
-      (d.disposed, d.needs_restart, d.needs_reeval, d.live, d.driver_active) = (true, false, false, false, true);
+      (d.disposed, d.needs_restart, d.needs_reeval, d.driver_active) = (true, false, false, true);
       d.requested += 1;
-      d.optional_ids.clear();
       d.parent_disposer = None;
       self.set_state_locked(&mut d, FiberState::Unloading);
-      (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.provisions), std::mem::take(&mut d.dependencies))
+      d.take_cleanup_parts()
     };
-    self.run_sync_fallback_cleanup(signal, tasks_cancel, disposables, &provisions, deps);
+    self.run_sync_fallback_cleanup(parts);
     self.complete_disposed(true);
   }
   fn finish_sync_driver_locked(&self, d: &mut FiberData) -> SyncFinish {
@@ -1049,13 +1056,26 @@ impl Fiber {
     });
     Disposable { entry: out.unwrap_or_else(|| EffectEntry::from_output(EffectOutput::None, None, None)) }
   }
+  fn ensure_running_gen_locked(&self, d: &FiberData, gen_id: u64, stale_on_stopped: bool) -> Result<(), CoreError> {
+    if !d.is_running() {
+      return Err(if stale_on_stopped {
+        CoreError::StaleContext { expected: d.generation, actual: gen_id }
+      } else if d.disposed {
+        CoreError::Disposed
+      } else {
+        CoreError::NotRunning
+      });
+    }
+    if !self.is_root() && d.generation != gen_id {
+      return Err(CoreError::StaleContext { expected: d.generation, actual: gen_id });
+    }
+    Ok(())
+  }
   pub(super) fn attach_provider(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding>, label: EffectLabel) -> Result<Disposable, CoreError> {
     let (n, r, h) = (Arc::clone(&binding.name), binding.realm, binding.name_hash);
     let (inserted, disp) = {
       let mut d = write(&self.inner.data);
-      if !d.is_running() || (!self.is_root() && d.generation != ctx.generation()) {
-        return Err(CoreError::StaleContext { expected: d.generation, actual: ctx.generation() });
-      }
+      self.ensure_running_gen_locked(&d, ctx.generation(), true)?;
       let inserted = d.provisions.insert(Arc::clone(&n), r, Arc::clone(&binding)).is_none();
       if inserted && !self.is_root() {
         d.has_provider_entry = true;
@@ -1072,20 +1092,13 @@ impl Fiber {
   }
   pub(super) fn attach_child_fiber(&self, ctx: &Context, child: Fiber) -> Result<Disposable, CoreError> {
     let mut d = write(&self.inner.data);
-    if !d.is_running() {
-      return Err(if d.disposed { CoreError::Disposed } else { CoreError::NotRunning });
-    }
-    if !self.is_root() && d.generation != ctx.generation() {
-      return Err(CoreError::StaleContext { expected: d.generation, actual: ctx.generation() });
-    }
+    self.ensure_running_gen_locked(&d, ctx.generation(), false)?;
     Ok(self.push_internal_disposable(&mut d, InternalDisposer::ChildFiber(child), Some(EffectLabel::Borrowed("fiber"))))
   }
   pub(super) fn effect_sync_dispose<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, ctx: &Context, f: F) -> Result<Disposable, CoreError> {
     self.assert_running_generation(ctx.generation())?;
     let mut d = write(&self.inner.data);
-    if !d.is_running() || (!self.is_root() && d.generation != ctx.generation()) {
-      return Err(CoreError::StaleContext { expected: d.generation, actual: ctx.generation() });
-    }
+    self.ensure_running_gen_locked(&d, ctx.generation(), true)?;
     Ok(self.push_internal_disposable(&mut d, InternalDisposer::User(DisposerFn::Sync(Box::new(f))), Some(EffectLabel::Borrowed("dispose"))))
   }
   pub(super) fn effect_with_label<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, ctx: &Context, setup: F, label: Option<EffectLabel>) -> Result<Disposable, CoreError> {

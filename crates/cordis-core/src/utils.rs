@@ -94,6 +94,14 @@ pub mod chain {
     fn pop_end(&mut self, idx: u32) -> Option<T> {
       (idx != NIL).then(|| Key { index: idx, version: self.nodes[idx as usize].version }).and_then(|k| self.remove(k))
     }
+    pub(super) fn pop_front_keyed(&mut self) -> Option<(Key, T)> {
+      let k = (self.head != NIL).then(|| Key { index: self.head, version: self.nodes[self.head as usize].version })?;
+      self.remove(k).map(|v| (k, v))
+    }
+    pub(super) fn clear(&mut self) {
+      self.nodes.clear();
+      (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
+    }
     pub fn pop_front(&mut self) -> Option<T> {
       self.pop_end(self.head)
     }
@@ -320,93 +328,55 @@ impl fmt::Display for CoreError {
 impl std::error::Error for CoreError {}
 impl_from! { AggregateError => CoreError: |v| Self::Aggregate(v); String => CoreError: |v| Self::Custom(v); &str => CoreError: |v| Self::Custom(v.to_owned()); }
 
-const LRU_NIL: u32 = u32::MAX;
-const LRU_TOMBSTONE: u32 = u32::MAX - 1;
+const LRU_NIL: u64 = chain::Key::NONE_RAW;
+const LRU_TOMBSTONE: u64 = u64::MAX - 1;
 
-struct LruNode<K, V> {
+struct LruEntry<K, V> {
   hash: u64,
-  prev: u32,
-  next: u32,
-  key: Option<K>,
-  val: Option<V>,
+  key: K,
+  val: V,
 }
 
 pub struct LruCache<K, V> {
   cap: usize,
   hasher: FastBuildHasher,
-  slots: Vec<u32>,
-  nodes: Vec<LruNode<K, V>>,
-  head: u32,
-  tail: u32,
-  free: u32,
-  len: usize,
+  slots: Vec<u64>,
+  chain: chain::Chain<LruEntry<K, V>>,
   tombstones: usize,
 }
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   pub fn with_capacity(cap: usize) -> Self {
     let slot_cap = if cap == 0 { 0 } else { (cap.min(64) * 2).next_power_of_two().max(8) };
-    Self { cap, hasher: FastBuildHasher::default(), slots: vec![LRU_NIL; slot_cap], nodes: Vec::with_capacity(cap.min(64)), head: LRU_NIL, tail: LRU_NIL, free: LRU_NIL, len: 0, tombstones: 0 }
+    Self { cap, hasher: FastBuildHasher::default(), slots: vec![LRU_NIL; slot_cap], chain: chain::Chain::new(), tombstones: 0 }
   }
   getters! { |s|
-    pub fn len(&self) -> usize => s.len;
-    pub fn is_empty(&self) -> bool => s.len == 0;
-    #[doc(hidden)] pub fn slab_len(&self) -> usize => s.nodes.len();
+    pub fn len(&self) -> usize => s.chain.len();
+    pub fn is_empty(&self) -> bool => s.chain.is_empty();
+    #[doc(hidden)] pub fn slab_len(&self) -> usize => s.chain.slot_count();
   }
   #[inline]
   fn hash_key<Q: ?Sized + Hash>(&self, k: &Q) -> u64 {
     self.hasher.hash_one(k)
   }
   #[inline]
-  fn link_back(&mut self, idx: u32) {
-    let prev = self.tail;
-    let n = &mut self.nodes[idx as usize];
-    n.prev = prev;
-    n.next = LRU_NIL;
-    self.tail = idx;
-    if prev == LRU_NIL {
-      self.head = idx;
-    } else {
-      self.nodes[prev as usize].next = idx;
-    }
-  }
-  #[inline]
-  fn unlink(&mut self, idx: u32) {
-    let (p, n) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
-    if p == LRU_NIL {
-      self.head = n;
-    } else {
-      self.nodes[p as usize].next = n;
-    }
-    if n == LRU_NIL {
-      self.tail = p;
-    } else {
-      self.nodes[n as usize].prev = p;
-    }
-  }
-  #[inline]
-  fn move_to_back(&mut self, idx: u32) {
-    if self.tail != idx {
-      self.unlink(idx);
-      self.link_back(idx);
-    }
-  }
-  #[inline]
-  fn find_slot<Q: ?Sized + Eq + Hash>(&self, k: &Q, hash: u64) -> Option<(usize, u32)>
+  fn find_slot<Q: ?Sized + Eq + Hash>(&self, k: &Q, hash: u64) -> Option<(usize, chain::Key)>
   where
     K: Borrow<Q>,
   {
     let mask = self.slots.len().checked_sub(1)?;
     let mut pos = (hash as usize) & mask;
     loop {
-      let idx = self.slots[pos];
-      if idx == LRU_NIL {
+      let raw = self.slots[pos];
+      if raw == LRU_NIL {
         return None;
       }
-      if idx != LRU_TOMBSTONE {
-        let node = &self.nodes[idx as usize];
-        if node.hash == hash && node.key.as_ref().is_some_and(|nk| nk.borrow() == k) {
-          return Some((pos, idx));
-        }
+      if raw != LRU_TOMBSTONE
+        && let Some(key) = chain::Key::from_u64(raw)
+        && let Some(e) = self.chain.get(key)
+        && e.hash == hash
+        && e.key.borrow() == k
+      {
+        return Some((pos, key));
       }
       pos = (pos + 1) & mask;
     }
@@ -415,15 +385,12 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     let new_cap = new_cap.next_power_of_two().max(8);
     let mask = new_cap - 1;
     let mut slots = vec![LRU_NIL; new_cap];
-    let mut cur = self.head;
-    while cur != LRU_NIL {
-      let node = &self.nodes[cur as usize];
-      let mut pos = (node.hash as usize) & mask;
+    for (key, e) in self.chain.iter() {
+      let mut pos = (e.hash as usize) & mask;
       while slots[pos] != LRU_NIL {
         pos = (pos + 1) & mask;
       }
-      slots[pos] = cur;
-      cur = node.next;
+      slots[pos] = key.to_u64();
     }
     self.slots = slots;
     self.tombstones = 0;
@@ -433,8 +400,8 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     if self.slots.is_empty() {
       self.rehash((self.cap.min(64) * 2).max(8));
       true
-    } else if (self.len + self.tombstones + 1) * 4 >= self.slots.len() * 3 {
-      let target = if (self.len + 1) * 2 >= self.slots.len() { self.slots.len() * 2 } else { self.slots.len() };
+    } else if (self.chain.len() + self.tombstones + 1) * 4 >= self.slots.len() * 3 {
+      let target = if (self.chain.len() + 1) * 2 >= self.slots.len() { self.slots.len() * 2 } else { self.slots.len() };
       self.rehash(target);
       true
     } else {
@@ -442,12 +409,12 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     }
   }
   #[inline]
-  fn remove_slot_by_idx(&mut self, idx: u32, hash: u64) {
+  fn remove_slot_by_raw(&mut self, raw: u64, hash: u64) {
     let mask = self.slots.len() - 1;
     let mut pos = (hash as usize) & mask;
     loop {
       let s = self.slots[pos];
-      if s == idx {
+      if s == raw {
         self.slots[pos] = LRU_TOMBSTONE;
         self.tombstones += 1;
         return;
@@ -459,18 +426,16 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     }
   }
   #[inline]
-  fn insert_slot(&mut self, idx: u32, hash: u64) {
+  fn insert_slot(&mut self, raw: u64, hash: u64) {
     let mask = self.slots.len() - 1;
     let mut pos = (hash as usize) & mask;
     loop {
       let s = self.slots[pos];
-      if s == LRU_NIL {
-        self.slots[pos] = idx;
-        return;
-      }
-      if s == LRU_TOMBSTONE {
-        self.slots[pos] = idx;
-        self.tombstones -= 1;
+      if s == LRU_NIL || s == LRU_TOMBSTONE {
+        if s == LRU_TOMBSTONE {
+          self.tombstones -= 1;
+        }
+        self.slots[pos] = raw;
         return;
       }
       pos = (pos + 1) & mask;
@@ -478,99 +443,72 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   }
   pub fn clear(&mut self) {
     self.slots.fill(LRU_NIL);
-    self.nodes.clear();
-    (self.head, self.tail, self.free, self.len, self.tombstones) = (LRU_NIL, LRU_NIL, LRU_NIL, 0, 0);
+    self.chain.clear();
+    self.tombstones = 0;
   }
   pub fn drain_all(&mut self) -> Vec<V> {
     self.slots.fill(LRU_NIL);
-    (self.head, self.tail, self.free, self.len, self.tombstones) = (LRU_NIL, LRU_NIL, LRU_NIL, 0, 0);
-    self.nodes.drain(..).filter_map(|n| n.val).collect()
+    self.tombstones = 0;
+    self.chain.drain_values().into_iter().map(|e| e.val).collect()
   }
   #[inline]
-  fn touch<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<usize>
+  fn touch<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<chain::Key>
   where
     K: Borrow<Q>,
   {
     let hash = self.hash_key(k);
-    let (_, idx) = self.find_slot(k, hash)?;
-    self.move_to_back(idx);
-    Some(idx as usize)
+    let (_, key) = self.find_slot(k, hash)?;
+    self.chain.move_to_back(key);
+    Some(key)
   }
   #[inline]
   pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
   where
     K: Borrow<Q>,
   {
-    let idx = self.touch(k)?;
-    self.nodes[idx].val.as_ref()
+    let key = self.touch(k)?;
+    self.chain.get(key).map(|e| &e.val)
   }
   #[inline]
   pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
   where
     K: Borrow<Q>,
   {
-    let idx = self.touch(k)?;
-    self.nodes[idx].val.as_mut()
+    let key = self.touch(k)?;
+    self.chain.get_mut(key).map(|e| &mut e.val)
   }
   pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
   where
     K: Borrow<Q>,
   {
     let hash = self.hash_key(k);
-    let (pos, idx) = self.find_slot(k, hash)?;
+    let (pos, key) = self.find_slot(k, hash)?;
     self.slots[pos] = LRU_TOMBSTONE;
     self.tombstones += 1;
-    self.unlink(idx);
-    let node = &mut self.nodes[idx as usize];
-    node.key = None;
-    let val = node.val.take();
-    node.prev = LRU_NIL;
-    node.next = self.free;
-    self.free = idx;
-    self.len -= 1;
-    val
+    self.chain.remove(key).map(|e| e.val)
   }
   pub fn insert(&mut self, k: K, v: V) -> Option<V> {
     if self.cap == 0 {
       return None;
     }
     let hash = self.hash_key(&k);
-    if let Some((_, idx)) = self.find_slot(&k, hash) {
-      self.move_to_back(idx);
-      return self.nodes[idx as usize].val.replace(v);
+    if let Some((_, key)) = self.find_slot(&k, hash) {
+      self.chain.move_to_back(key);
+      return self.chain.get_mut(key).map(|e| std::mem::replace(&mut e.val, v));
     }
-    if self.len >= self.cap && self.head != LRU_NIL {
-      let idx = self.head;
-      let old_hash = self.nodes[idx as usize].hash;
-      self.remove_slot_by_idx(idx, old_hash);
-      let node = &mut self.nodes[idx as usize];
-      node.hash = hash;
-      node.key = Some(k);
-      let evicted = node.val.replace(v);
-      self.move_to_back(idx);
-      if !self.ensure_slot_capacity() {
-        self.insert_slot(idx, hash);
-      }
-      return evicted;
-    }
-    self.ensure_slot_capacity();
-    let idx = if self.free != LRU_NIL {
-      let idx = self.free;
-      let node = &mut self.nodes[idx as usize];
-      self.free = node.next;
-      node.hash = hash;
-      node.key = Some(k);
-      node.val = Some(v);
-      idx
+    let evicted = if self.chain.len() >= self.cap
+      && let Some((old_key, old)) = self.chain.pop_front_keyed()
+    {
+      self.remove_slot_by_raw(old_key.to_u64(), old.hash);
+      Some(old.val)
     } else {
-      let idx = u32::try_from(self.nodes.len()).unwrap_or(LRU_NIL);
-      self.nodes.push(LruNode { hash, prev: LRU_NIL, next: LRU_NIL, key: Some(k), val: Some(v) });
-      idx
+      None
     };
-    self.len += 1;
-    self.link_back(idx);
-    self.insert_slot(idx, hash);
-    None
+    let key = self.chain.push_back(LruEntry { hash, key: k, val: v });
+    if !self.ensure_slot_capacity() {
+      self.insert_slot(key.to_u64(), hash);
+    }
+    evicted
   }
 }
 
@@ -685,6 +623,9 @@ impl Default for FastHasher {
     Self(hash_seed())
   }
 }
+macro_rules! fast_hash_ints {
+  ($($m:ident($ty:ty));+ $(;)?) => { $(#[inline] fn $m(&mut self, i: $ty) { self.0 = hash_mix(self.0, i as u64); })+ };
+}
 impl Hasher for FastHasher {
   #[inline]
   fn finish(&self) -> u64 {
@@ -701,30 +642,11 @@ impl Hasher for FastHasher {
     }
     self.0 = h;
   }
-  #[inline]
-  fn write_u8(&mut self, i: u8) {
-    self.0 = hash_mix(self.0, u64::from(i));
-  }
-  #[inline]
-  fn write_u16(&mut self, i: u16) {
-    self.0 = hash_mix(self.0, u64::from(i));
-  }
-  #[inline]
-  fn write_u32(&mut self, i: u32) {
-    self.0 = hash_mix(self.0, u64::from(i));
-  }
-  #[inline]
-  fn write_u64(&mut self, i: u64) {
-    self.0 = hash_mix(self.0, i);
-  }
+  fast_hash_ints!(write_u8(u8); write_u16(u16); write_u32(u32); write_u64(u64); write_usize(usize));
   #[inline]
   fn write_u128(&mut self, i: u128) {
     self.write_u64(i as u64);
     self.write_u64((i >> 64) as u64);
-  }
-  #[inline]
-  fn write_usize(&mut self, i: usize) {
-    self.write_u64(i as u64);
   }
 }
 impl BuildHasher for FastBuildHasher {
@@ -816,6 +738,7 @@ impl fmt::Debug for EffectLabel {
 
 #[derive(Clone)]
 pub(super) enum InlineStr {
+  Borrowed(&'static str),
   Inline { len: u8, buf: [u8; 23] },
   Shared(Arc<str>),
 }
@@ -834,6 +757,7 @@ impl InlineStr {
   #[inline]
   pub(super) fn as_str(&self) -> &str {
     match self {
+      Self::Borrowed(s) => s,
       Self::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
       Self::Shared(s) => s,
     }
@@ -905,6 +829,68 @@ impl<const N: usize> IdPath<N> {
   }
 }
 
+pub(super) enum SmallBuf<T, const N: usize> {
+  Inline { len: usize, buf: [T; N] },
+  Heap(Vec<T>),
+}
+impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
+  #[inline]
+  pub(super) fn new() -> Self {
+    Self::Inline { len: 0, buf: [T::default(); N] }
+  }
+  #[inline]
+  pub(super) fn push(&mut self, val: T) {
+    match self {
+      Self::Inline { len, buf } if *len < N => {
+        buf[*len] = val;
+        *len += 1;
+      }
+      Self::Inline { len, buf } => {
+        let mut v = Vec::with_capacity((N * 2).max(4));
+        v.extend_from_slice(&buf[..*len]);
+        v.push(val);
+        *self = Self::Heap(v);
+      }
+      Self::Heap(v) => v.push(val),
+    }
+  }
+  #[inline]
+  pub(super) fn pop(&mut self) -> Option<T> {
+    match self {
+      Self::Inline { len, buf } if *len > 0 => {
+        *len -= 1;
+        Some(buf[*len])
+      }
+      Self::Inline { .. } => None,
+      Self::Heap(v) => v.pop(),
+    }
+  }
+  #[inline]
+  pub(super) fn as_slice(&self) -> &[T] {
+    match self {
+      Self::Inline { len, buf } => &buf[..*len],
+      Self::Heap(v) => v,
+    }
+  }
+}
+
+enum OneOrManyIter<T, I> {
+  Empty,
+  One(Option<T>),
+  Many(I),
+}
+impl<T, I: Iterator<Item = T>> Iterator for OneOrManyIter<T, I> {
+  type Item = T;
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      Self::Empty => None,
+      Self::One(v) => v.take(),
+      Self::Many(it) => it.next(),
+    }
+  }
+}
+
 #[derive(Clone, Default)]
 pub(super) enum SingleOrMap<K, V> {
   #[default]
@@ -915,7 +901,11 @@ pub(super) enum SingleOrMap<K, V> {
 impl<K: Eq + Hash, V> SingleOrMap<K, V> {
   #[inline]
   pub(super) fn is_empty(&self) -> bool {
-    matches!(self, Self::Empty)
+    match self {
+      Self::Empty => true,
+      Self::Single(..) => false,
+      Self::Map(m) => m.is_empty(),
+    }
   }
   #[inline(always)]
   pub(super) fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
@@ -957,42 +947,45 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       Self::Map(m) => m.get_key_value(key),
     }
   }
-  pub(super) fn insert(&mut self, key: K, val: V) {
+  fn promote_to_map(&mut self) -> &mut FastMap<K, V> {
+    if matches!(self, Self::Single(..))
+      && let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty)
+    {
+      let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
+      m.insert(k0, v0);
+      *self = Self::Map(m);
+    }
+    let Self::Map(m) = self else { unreachable!() };
+    m
+  }
+  pub(super) fn insert(&mut self, key: K, val: V) -> Option<V> {
     match self {
-      Self::Empty => *self = Self::Single(key, val),
-      Self::Single(k, v) if *k == key => *v = val,
-      Self::Single(..) => {
-        if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
-          let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
-          m.insert(k0, v0);
-          m.insert(key, val);
-          *self = Self::Map(m);
-        }
+      Self::Empty => {
+        *self = Self::Single(key, val);
+        None
       }
-      Self::Map(m) => _ = m.insert(key, val),
+      Self::Single(k, v) if *k == key => Some(std::mem::replace(v, val)),
+      Self::Single(..) => self.promote_to_map().insert(key, val),
+      Self::Map(m) => m.insert(key, val),
     }
   }
   pub(super) fn entry_or_default(&mut self, key: K) -> &mut V
   where
     V: Default,
   {
-    if let Self::Empty = self {
-      *self = Self::Single(key, V::default());
-      let Self::Single(_, v) = self else { unreachable!() };
-      return v;
-    }
-    if let Self::Single(k, _) = self {
-      if *k == key {
+    match self {
+      Self::Empty => {
+        *self = Self::Single(key, V::default());
         let Self::Single(_, v) = self else { unreachable!() };
-        return v;
+        v
       }
-      let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) else { unreachable!() };
-      let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
-      m.insert(k0, v0);
-      *self = Self::Map(m);
+      Self::Single(k, _) if *k == key => {
+        let Self::Single(_, v) = self else { unreachable!() };
+        v
+      }
+      Self::Single(..) => self.promote_to_map().entry(key).or_default(),
+      Self::Map(m) => m.entry(key).or_default(),
     }
-    let Self::Map(m) = self else { unreachable!() };
-    m.entry(key).or_default()
   }
   pub(super) fn remove<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<V>
   where
@@ -1014,6 +1007,57 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       }
     }
   }
+  #[inline]
+  pub(super) fn clear_keep_cap(&mut self) {
+    match self {
+      Self::Map(m) => m.clear(),
+      _ => *self = Self::Empty,
+    }
+  }
+  #[inline]
+  pub(super) fn drain_keys(&mut self, mut f: impl FnMut(K)) {
+    match std::mem::replace(self, Self::Empty) {
+      Self::Empty => {}
+      Self::Single(k, _) => f(k),
+      Self::Map(mut m) => {
+        for (k, _) in m.drain() {
+          f(k);
+        }
+        *self = Self::Map(m);
+      }
+    }
+  }
+  pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+    match self {
+      Self::Empty => OneOrManyIter::Empty,
+      Self::Single(_, v) => OneOrManyIter::One(Some(v)),
+      Self::Map(m) => OneOrManyIter::Many(m.values()),
+    }
+  }
+  pub(super) fn into_values(self) -> impl Iterator<Item = V> {
+    match self {
+      Self::Empty => OneOrManyIter::Empty,
+      Self::Single(_, v) => OneOrManyIter::One(Some(v)),
+      Self::Map(m) => OneOrManyIter::Many(m.into_values()),
+    }
+  }
+  pub(super) fn retain_mut(&mut self, mut f: impl FnMut(&mut V) -> bool) -> bool {
+    match self {
+      Self::Empty => false,
+      Self::Single(_, v) => {
+        if f(v) {
+          true
+        } else {
+          *self = Self::Empty;
+          false
+        }
+      }
+      Self::Map(m) => {
+        m.retain(|_, v| f(v));
+        !m.is_empty()
+      }
+    }
+  }
   pub(super) fn for_each(&self, mut f: impl FnMut(&K, &V)) {
     match self {
       Self::Empty => {}
@@ -1023,139 +1067,10 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
   }
 }
 
-#[derive(Default)]
-pub(super) enum DirtyKeys<K> {
-  #[default]
-  Empty,
-  One(K),
-  Many(FastSet<K>),
-}
-impl<K: Eq + Hash> DirtyKeys<K> {
-  #[inline]
-  pub(super) fn insert(&mut self, key: K) {
-    match self {
-      Self::Empty => *self = Self::One(key),
-      Self::One(k) if *k == key => {}
-      Self::One(_) => {
-        if let Self::One(k0) = std::mem::replace(self, Self::Empty) {
-          let mut set = FastSet::with_capacity_and_hasher(4, FastBuildHasher::default());
-          set.insert(k0);
-          set.insert(key);
-          *self = Self::Many(set);
-        }
-      }
-      Self::Many(s) => {
-        s.insert(key);
-      }
-    }
-  }
-  #[inline]
-  pub(super) fn clear(&mut self) {
-    match self {
-      Self::Many(s) => s.clear(),
-      _ => *self = Self::Empty,
-    }
-  }
-  #[inline]
-  pub(super) fn drain_each(&mut self, mut f: impl FnMut(K)) {
-    match std::mem::replace(self, Self::Empty) {
-      Self::Empty => {}
-      Self::One(k) => f(k),
-      Self::Many(mut s) => {
-        for k in s.drain() {
-          f(k);
-        }
-        *self = Self::Many(s);
-      }
-    }
-  }
-}
+pub(super) type DirtyKeys<K> = SingleOrMap<K, ()>;
 
 #[derive(Clone)]
-pub(super) enum RealmSlot<V> {
-  One(RealmId, V),
-  Many(FastMap<RealmId, V>),
-}
-enum OneOrManyIter<T, I> {
-  One(Option<T>),
-  Many(I),
-}
-impl<T, I: Iterator<Item = T>> Iterator for OneOrManyIter<T, I> {
-  type Item = T;
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    match self {
-      Self::One(v) => v.take(),
-      Self::Many(it) => it.next(),
-    }
-  }
-}
-impl<V> RealmSlot<V> {
-  #[inline]
-  pub(super) fn get(&self, realm: RealmId) -> Option<&V> {
-    match self {
-      Self::One(r, v) => (*r == realm).then_some(v),
-      Self::Many(m) => m.get(&realm),
-    }
-  }
-  #[inline]
-  pub(super) fn get_mut(&mut self, realm: RealmId) -> Option<&mut V> {
-    match self {
-      Self::One(r, v) => (*r == realm).then_some(v),
-      Self::Many(m) => m.get_mut(&realm),
-    }
-  }
-  fn promote_to_map(&mut self) -> &mut FastMap<RealmId, V> {
-    if matches!(self, Self::One(..)) {
-      let mut m = FastMap::with_capacity_and_hasher(2, FastBuildHasher::default());
-      if let Self::One(r0, v0) = std::mem::replace(self, Self::Many(FastMap::default())) {
-        m.insert(r0, v0);
-      }
-      *self = Self::Many(m);
-    }
-    let Self::Many(m) = self else { unreachable!() };
-    m
-  }
-  pub(super) fn insert(&mut self, realm: RealmId, value: V) -> Option<V> {
-    if let Self::One(r, v) = self
-      && *r == realm
-    {
-      return Some(std::mem::replace(v, value));
-    }
-    self.promote_to_map().insert(realm, value)
-  }
-  fn entry_or_default(&mut self, realm: RealmId) -> &mut V
-  where
-    V: Default,
-  {
-    if let Self::One(r, _) = self
-      && *r == realm
-    {
-      let Self::One(_, v) = self else { unreachable!() };
-      return v;
-    }
-    self.promote_to_map().entry(realm).or_default()
-  }
-  pub(super) fn remove(&mut self, realm: RealmId) -> (Option<V>, bool) {
-    match self {
-      Self::One(r, _) if *r == realm => {
-        let prev = std::mem::replace(self, Self::Many(FastMap::default()));
-        match prev {
-          Self::One(_, v) => (Some(v), true),
-          Self::Many(_) => (None, true),
-        }
-      }
-      Self::One(..) => (None, false),
-      Self::Many(m) => {
-        let v = m.remove(&realm);
-        (v, m.is_empty())
-      }
-    }
-  }
-}
-
-#[derive(Clone)]
-pub(super) struct RealmMap<V>(FastMap<Arc<str>, RealmSlot<V>>);
+pub(super) struct RealmMap<V>(FastMap<Arc<str>, SingleOrMap<RealmId, V>>);
 impl<V> Default for RealmMap<V> {
   fn default() -> Self {
     Self(FastMap::default())
@@ -1165,19 +1080,19 @@ impl<V> RealmMap<V> {
   getters! { |s|
     pub(super) fn is_empty(&self) -> bool => s.0.is_empty();
     pub(super) fn len(&self) -> usize => s.0.len();
-    pub(super) fn get(&self, name: &str, realm: RealmId) -> Option<&V> => s.0.get(name)?.get(realm);
+    pub(super) fn get(&self, name: &str, realm: RealmId) -> Option<&V> => s.0.get(name)?.get(&realm);
     pub(super) fn contains(&self, name: &str, realm: RealmId) -> bool => s.get(name, realm).is_some();
     pub(super) fn contains_name(&self, name: &str) -> bool => s.0.contains_key(name);
   }
   #[inline]
   pub(super) fn get_mut(&mut self, name: &str, realm: RealmId) -> Option<&mut V> {
-    self.0.get_mut(name)?.get_mut(realm)
+    self.0.get_mut(name)?.get_mut(&realm)
   }
   pub(super) fn insert(&mut self, name: Arc<str>, realm: RealmId, value: V) -> Option<V> {
     match self.0.get_mut(name.as_ref()) {
       Some(slot) => slot.insert(realm, value),
       None => {
-        self.0.insert(name, RealmSlot::One(realm, value));
+        self.0.insert(name, SingleOrMap::Single(realm, value));
         None
       }
     }
@@ -1186,45 +1101,24 @@ impl<V> RealmMap<V> {
   where
     V: Default,
   {
-    match self.0.entry(name) {
-      std::collections::hash_map::Entry::Occupied(e) => e.into_mut().entry_or_default(realm),
-      std::collections::hash_map::Entry::Vacant(e) => match e.insert(RealmSlot::One(realm, V::default())) {
-        RealmSlot::One(_, v) => v,
-        RealmSlot::Many(_) => unreachable!(),
-      },
-    }
+    self.0.entry(name).or_default().entry_or_default(realm)
   }
   pub(super) fn clear(&mut self) {
     self.0.clear();
   }
   pub(super) fn values(&self) -> impl Iterator<Item = &V> {
-    self.0.values().flat_map(|s| match s {
-      RealmSlot::One(_, v) => OneOrManyIter::One(Some(v)),
-      RealmSlot::Many(m) => OneOrManyIter::Many(m.values()),
-    })
+    self.0.values().flat_map(SingleOrMap::values)
   }
   pub(super) fn into_values(self) -> impl Iterator<Item = V> {
-    self.0.into_values().flat_map(|s| match s {
-      RealmSlot::One(_, v) => OneOrManyIter::One(Some(v)),
-      RealmSlot::Many(m) => OneOrManyIter::Many(m.into_values()),
-    })
+    self.0.into_values().flat_map(SingleOrMap::into_values)
   }
   pub(super) fn retain(&mut self, mut f: impl FnMut(&V) -> bool) {
-    self.retain_mut(|v| f(v));
-  }
-  pub(super) fn retain_mut(&mut self, mut f: impl FnMut(&mut V) -> bool) {
-    self.0.retain(|_, s| match s {
-      RealmSlot::One(_, v) => f(v),
-      RealmSlot::Many(m) => {
-        m.retain(|_, v| f(v));
-        !m.is_empty()
-      }
-    });
+    self.0.retain(|_, s| s.retain_mut(|v| f(v)));
   }
   pub(super) fn remove(&mut self, name: &str, realm: RealmId) -> Option<V> {
     let slot = self.0.get_mut(name)?;
-    let (val, empty) = slot.remove(realm);
-    if empty {
+    let val = slot.remove(&realm);
+    if slot.is_empty() {
       self.0.remove(name);
     }
     val
