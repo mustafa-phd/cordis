@@ -270,6 +270,36 @@ fn wasi_http_router_params_wildcards_method_dispatch_404_and_405() {
 }
 
 #[test]
+fn wasi_http_router_empty_segment_resolution_and_empty_wildcard_tail() {
+  use cordis_package_sdk::wasi_http::Router;
+
+  // Empty router returns 404 for root and empty paths
+  let empty_router = Router::new();
+  assert_eq!(empty_router.handle(Request::get("/")).status_code(), 404);
+  assert_eq!(empty_router.handle(Request::get("")).status_code(), 404);
+
+  // Root handler, root 405, and wildcard empty-tail matching
+  let mut router = Router::new();
+  router
+    .get("/", |_req, _params| Response::text("root-get"))
+    .head("/", |_req, _params| Response::no_content())
+    .get("/files/*path", |_req, params| Response::text(format!("file:{}", params.get("path").unwrap_or("<missing>"))));
+
+  assert_eq!(router.handle(Request::get("/")).body_text().expect("utf8"), "root-get");
+  assert_eq!(router.handle(Request::get("")).body_text().expect("utf8"), "root-get");
+
+  let root_405 = router.handle(Request::post("/"));
+  assert_eq!(root_405.status_code(), 405);
+  assert_eq!(root_405.header_value("allow"), Some("GET, HEAD"));
+
+  assert_eq!(router.handle(Request::get("/files")).body_text().expect("utf8"), "file:");
+  assert_eq!(router.handle(Request::get("/files/")).body_text().expect("utf8"), "file:");
+  let files_405 = router.handle(Request::post("/files"));
+  assert_eq!(files_405.status_code(), 405);
+  assert_eq!(files_405.header_value("allow"), Some("GET"));
+}
+
+#[test]
 fn wire_encode_into_bounded_reuses_caller_buffer() {
   use cordis_package_sdk::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, decode, encode_into_bounded};
 
