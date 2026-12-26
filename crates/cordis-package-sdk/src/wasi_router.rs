@@ -1,5 +1,5 @@
 //! Compact `#![no_std]` + `alloc` segment-trie HTTP router for WASI HTTP (`wasi:http@0.2.0`).
-use crate::wasi_http::{HttpError, Method, Request, Response, ResponseWriter, StreamingRequest};
+use crate::wasi_http::{HttpError, IntoResponse, Method, Request, Response, ResponseWriter, StreamingRequest};
 use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::{fmt, str::FromStr};
 
@@ -133,7 +133,9 @@ fn trim_slashes(s: &str) -> &str {
 
 #[inline]
 fn split_seg(rem: &str) -> Option<(&str, &str)> {
-  bail_if!(rem.is_empty(), None);
+  if rem.is_empty() {
+    return None;
+  }
   let (b, mut i) = (rem.as_bytes(), 0);
   while i < b.len() && b[i] != b'/' {
     i += 1;
@@ -144,7 +146,9 @@ fn split_seg(rem: &str) -> Option<(&str, &str)> {
 #[inline]
 fn normalize_wildcard(rem: &str) -> Cow<'_, str> {
   let t = rem.trim_matches('/');
-  bail_if!(!t.contains("//"), Cow::Borrowed(t));
+  if !t.contains("//") {
+    return Cow::Borrowed(t);
+  }
   let mut out = String::with_capacity(t.len());
   for s in t.split('/').filter(|s| !s.is_empty()) {
     if !out.is_empty() {
@@ -202,6 +206,19 @@ impl<'p> MatchValues<'p> {
       self.len = self.len.min(mark);
     }
   }
+  #[cold]
+  fn clone_prefix(&self, count: usize) -> Self {
+    if count == 0 {
+      return Self::new();
+    }
+    if let Some(v) = &self.spill {
+      let n = count.min(v.len());
+      return Self { inline: [""; INLINE_PARAM_SLOTS], len: 0, spill: Some(v[..n].to_vec()) };
+    }
+    let n = count.min(self.len);
+    Self { inline: self.inline, len: n, spill: None }
+  }
+
   #[inline]
   fn into_param_values(self, count: usize) -> ParamValues {
     if let Some(v) = self.spill {
@@ -209,7 +226,9 @@ impl<'p> MatchValues<'p> {
       return if n == 0 { ParamValues::Empty } else { ParamValues::Heap(v.into_iter().take(n).map(Cow::into_owned).collect()) };
     }
     let n = count.min(self.len);
-    bail_if!(n == 0, ParamValues::Empty);
+    if n == 0 {
+      return ParamValues::Empty;
+    }
     let total = self.inline[..n].iter().fold(0usize, |a, s| a.saturating_add(s.len()));
     if total <= INLINE_PARAM_BYTES {
       let (mut buf, mut ranges, mut pos) = ([0u8; INLINE_PARAM_BYTES], [(0u16, 0u16); INLINE_PARAM_SLOTS], 0usize);
@@ -239,19 +258,19 @@ impl<'a> AllowedMethods<'a> {
   }
   #[inline]
   fn add(&mut self, method: &'a Method) {
-    let bit = match method {
-      Method::Connect => 0,
-      Method::Delete => 1,
-      Method::Get => 2,
-      Method::Head => 3,
-      Method::Options => 4,
-      Method::Patch => 5,
-      Method::Post => 6,
-      Method::Put => 7,
-      Method::Trace => 8,
+    let bits = match method {
+      Method::Connect => 1 << 0,
+      Method::Delete => 1 << 1,
+      Method::Get => (1 << 2) | (1 << 3),
+      Method::Head => 1 << 3,
+      Method::Options => 1 << 4,
+      Method::Patch => 1 << 5,
+      Method::Post => 1 << 6,
+      Method::Put => 1 << 7,
+      Method::Trace => 1 << 8,
       Method::Other(s) => return self.custom.push(s.as_str()),
     };
-    self.standard_mask |= 1 << bit;
+    self.standard_mask |= bits;
   }
   #[cold]
   fn to_allow_header(&self) -> String {
@@ -274,13 +293,24 @@ struct RouteEntry<H> {
   handler: H,
   param_names: Option<Arc<[Box<str>]>>,
 }
+struct FallbackMatch<'a, 'p, H> {
+  entry: &'a RouteEntry<H>,
+  values: MatchValues<'p>,
+}
+impl<'a, 'p, H> FallbackMatch<'a, 'p, H> {
+  #[cold]
+  fn capture(entry: &'a RouteEntry<H>, values: &MatchValues<'p>) -> Box<Self> {
+    let count = entry.param_names.as_deref().map_or(0, |n| n.len());
+    Box::new(Self { entry, values: values.clone_prefix(count) })
+  }
+}
 struct TrieNode<H> {
   static_children: Vec<(Box<str>, TrieNode<H>)>,
   param_child: Option<Box<TrieNode<H>>>,
   wildcard_child: Option<Box<TrieNode<H>>>,
   exact_handlers: Vec<(Method, RouteEntry<H>)>,
   any_handler: Option<RouteEntry<H>>,
-  fallback: Option<H>,
+  fallback: Option<Box<RouteEntry<H>>>,
 }
 impl<H> Default for TrieNode<H> {
   fn default() -> Self {
@@ -289,7 +319,9 @@ impl<H> Default for TrieNode<H> {
 }
 
 fn combine_param_names(prefix: &[Box<str>], existing: Option<Arc<[Box<str>]>>) -> Option<Arc<[Box<str>]>> {
-  bail_if!(prefix.is_empty(), existing);
+  if prefix.is_empty() {
+    return existing;
+  }
   let mut names = Vec::with_capacity(prefix.len() + existing.as_deref().map_or(0, |e| e.len()));
   names.extend(prefix.iter().cloned());
   if let Some(ex) = existing {
@@ -359,7 +391,7 @@ impl<H> TrieNode<H> {
       wildcard_child: self.wildcard_child.map(|c| Box::new(c.map_handlers(wrap))),
       exact_handlers: self.exact_handlers.into_iter().map(|(m, e)| (m, RouteEntry { handler: wrap(e.handler), param_names: e.param_names })).collect(),
       any_handler: self.any_handler.map(|e| RouteEntry { handler: wrap(e.handler), param_names: e.param_names }),
-      fallback: self.fallback.map(wrap),
+      fallback: self.fallback.map(|e| Box::new(RouteEntry { handler: wrap(e.handler), param_names: e.param_names })),
     }
   }
   fn merge_from(&mut self, other: Self, prefix: &[Box<str>]) {
@@ -371,8 +403,9 @@ impl<H> TrieNode<H> {
       entry.param_names = combine_param_names(prefix, entry.param_names);
       self.any_handler = Some(entry);
     }
-    if other.fallback.is_some() {
-      self.fallback = other.fallback;
+    if let Some(mut entry) = other.fallback {
+      entry.param_names = combine_param_names(prefix, entry.param_names);
+      self.fallback = Some(entry);
     }
     for (seg, child) in other.static_children {
       self.get_or_insert_static(&seg).merge_from(child, prefix);
@@ -402,7 +435,69 @@ impl<H> TrieNode<H> {
     }
     None
   }
-  fn resolve<'a, 'p>(&'a self, mut rem: &'p str, method: &Method, values: &mut MatchValues<'p>, allowed: &mut AllowedMethods<'a>, fallback: &mut Option<&'a H>) -> Option<(&'a RouteEntry<H>, bool)> {
+  #[inline]
+  fn has_children(&self) -> bool {
+    !self.static_children.is_empty() || self.param_child.is_some() || self.wildcard_child.is_some()
+  }
+
+  #[cold]
+  fn resolve_wildcard_nested<'a, 'p>(
+    &'a self, rem: &'p str, method: &Method, values: &mut MatchValues<'p>, allowed: &mut AllowedMethods<'a>, fallback: &mut Option<Box<FallbackMatch<'a, 'p, H>>>,
+  ) -> Option<(&'a RouteEntry<H>, bool)> {
+    let mark = values.len();
+    let mut scan = rem;
+    while let Some((seg, next_tail)) = split_seg(scan) {
+      let consumed = rem.len() - scan.len();
+      values.push_cow(if consumed == 0 { Cow::Borrowed("") } else { normalize_wildcard(&rem[..consumed]) });
+      let child_mark = values.len();
+      if let Some(child) = self.find_static(seg) {
+        if let Some(hit) = child.resolve(next_tail, method, values, allowed, fallback) {
+          return Some(hit);
+        }
+        values.truncate(child_mark);
+      }
+      if let Some(child) = &self.param_child {
+        values.push_str(seg);
+        if let Some(hit) = child.resolve(next_tail, method, values, allowed, fallback) {
+          return Some(hit);
+        }
+        values.truncate(child_mark);
+      }
+      if let Some(child) = &self.wildcard_child {
+        if child.has_children() {
+          if let Some(hit) = child.resolve_wildcard_nested(scan, method, values, allowed, fallback) {
+            return Some(hit);
+          }
+        } else if let Some(hit) = child.match_leaf(method, allowed) {
+          values.push_cow(normalize_wildcard(scan));
+          return Some(hit);
+        } else if fallback.is_none()
+          && let Some(fb) = child.fallback.as_ref()
+        {
+          values.push_cow(normalize_wildcard(scan));
+          *fallback = Some(FallbackMatch::capture(fb, values));
+        }
+      }
+      values.truncate(mark);
+      scan = trim_slashes(next_tail);
+    }
+    if let Some(hit) = self.match_leaf(method, allowed) {
+      values.push_cow(normalize_wildcard(rem));
+      return Some(hit);
+    }
+    if fallback.is_none()
+      && let Some(fb) = self.fallback.as_ref()
+    {
+      values.push_cow(normalize_wildcard(rem));
+      *fallback = Some(FallbackMatch::capture(fb, values));
+      values.truncate(mark);
+    }
+    None
+  }
+
+  fn resolve<'a, 'p>(
+    &'a self, mut rem: &'p str, method: &Method, values: &mut MatchValues<'p>, allowed: &mut AllowedMethods<'a>, fallback: &mut Option<Box<FallbackMatch<'a, 'p, H>>>,
+  ) -> Option<(&'a RouteEntry<H>, bool)> {
     let mut node = self;
     loop {
       rem = trim_slashes(rem);
@@ -410,14 +505,24 @@ impl<H> TrieNode<H> {
         if let Some(hit) = node.match_leaf(method, allowed) {
           return Some(hit);
         }
-        if let Some(child) = &node.wildcard_child
-          && let Some(hit) = child.match_leaf(method, allowed)
-        {
-          values.push_str("");
-          return Some(hit);
+        if let Some(child) = &node.wildcard_child {
+          if let Some(hit) = child.match_leaf(method, allowed) {
+            values.push_str("");
+            return Some(hit);
+          }
+          if fallback.is_none()
+            && let Some(fb) = child.fallback.as_ref()
+          {
+            let mark = values.len();
+            values.push_str("");
+            *fallback = Some(FallbackMatch::capture(fb, values));
+            values.truncate(mark);
+          }
         }
-        if fallback.is_none() {
-          *fallback = node.fallback.as_ref();
+        if fallback.is_none()
+          && let Some(fb) = node.fallback.as_ref()
+        {
+          *fallback = Some(FallbackMatch::capture(fb, values));
         }
         return None;
       };
@@ -441,14 +546,27 @@ impl<H> TrieNode<H> {
         }
         values.truncate(mark);
       }
-      if let Some(child) = &node.wildcard_child
-        && let Some(hit) = child.match_leaf(method, allowed)
-      {
-        values.push_cow(normalize_wildcard(rem));
-        return Some(hit);
+      if let Some(child) = &node.wildcard_child {
+        if child.has_children() {
+          if let Some(hit) = child.resolve_wildcard_nested(rem, method, values, allowed, fallback) {
+            return Some(hit);
+          }
+          values.truncate(mark);
+        } else if let Some(hit) = child.match_leaf(method, allowed) {
+          values.push_cow(normalize_wildcard(rem));
+          return Some(hit);
+        } else if fallback.is_none()
+          && let Some(fb) = child.fallback.as_ref()
+        {
+          values.push_cow(normalize_wildcard(rem));
+          *fallback = Some(FallbackMatch::capture(fb, values));
+          values.truncate(mark);
+        }
       }
-      if fallback.is_none() {
-        *fallback = node.fallback.as_ref();
+      if fallback.is_none()
+        && let Some(fb) = node.fallback.as_ref()
+      {
+        *fallback = Some(FallbackMatch::capture(fb, values));
       }
       return None;
     }
@@ -479,6 +597,18 @@ fn dispatch_streaming_middlewares(mws: &[StreamingRouteMiddleware], req: Streami
   }
 }
 
+#[inline]
+fn run_middlewares(mws: &[RouteMiddleware], req: Request, params: RouteParams, leaf: impl Fn(Request, RouteParams) -> Response) -> Response {
+  if mws.is_empty() { leaf(req, params) } else { dispatch_middlewares(mws, req, params, &leaf) }
+}
+
+#[inline]
+fn run_streaming_middlewares(
+  mws: &[StreamingRouteMiddleware], req: StreamingRequest, params: RouteParams, writer: ResponseWriter, leaf: impl Fn(StreamingRequest, RouteParams, ResponseWriter) -> Result<(), HttpError>,
+) -> Result<(), HttpError> {
+  if mws.is_empty() { leaf(req, params, writer) } else { dispatch_streaming_middlewares(mws, req, params, writer, &leaf) }
+}
+
 pub type RouteHandler = Box<dyn Fn(Request, RouteParams) -> Response>;
 pub type RouteNext<'a> = &'a dyn Fn(Request, RouteParams) -> Response;
 pub type RouteMiddleware = Arc<dyn Fn(Request, RouteParams, RouteNext<'_>) -> Response>;
@@ -488,11 +618,13 @@ pub type StreamingRouteMiddleware = Arc<dyn Fn(StreamingRequest, RouteParams, Re
 
 macro_rules! define_router {
   (
-    $name:ident, $handler_ty:ty, $mw_ty:ty, $fn_ty:tt, $mw_fn_ty:tt, $ret_ty:ty;
+    $name:ident, $handler_ty:ty, $mw_ty:ty, $fn_ty:tt, $mw_fn_ty:tt, [$($r_gen:ident : $r_bound:path),*], $ret_ty:ty;
+    box_handler($bh:ident) => $box_expr:expr;
+    arc_mw($amw:ident) => $arc_expr:expr;
     wrap_handler($mws:ident, $h:ident) => $wrap_expr:expr;
     handle($self:ident, $req:ident: $req_ty:ty $(, $w:ident: $w_ty:ty)?) -> $h_ret:ty {
       found($e:ident, $p:ident, $strip:ident) => $found:expr,
-      fallback($fb:ident) => $fb_expr:expr,
+      fallback($fb:ident, $fb_p:ident) => $fb_expr:expr,
       err($r:ident) => $err:expr
     }
   ) => {
@@ -510,29 +642,30 @@ macro_rules! define_router {
         self.nest("", other)
       }
 
-      pub fn route<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, method: Method, path: &str, handler: F) -> &mut Self {
-        self.root.insert(strip_query(path), RouteMethod::Exact(method), Box::new(handler));
+      pub fn route<$($r_gen: $r_bound + 'static,)* F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, method: Method, path: &str, $bh: F) -> &mut Self {
+        self.root.insert(strip_query(path), RouteMethod::Exact(method), $box_expr);
         self
       }
 
-      pub fn any<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self {
-        self.root.insert(strip_query(path), RouteMethod::Any, Box::new(handler));
+      pub fn any<$($r_gen: $r_bound + 'static,)* F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, $bh: F) -> &mut Self {
+        self.root.insert(strip_query(path), RouteMethod::Any, $box_expr);
         self
       }
 
-      pub fn fallback<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, handler: F) -> &mut Self {
-        self.root.fallback = Some(Box::new(handler));
+      pub fn fallback<$($r_gen: $r_bound + 'static,)* F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, $bh: F) -> &mut Self {
+        self.root.fallback = Some(Box::new(RouteEntry { handler: $box_expr, param_names: None }));
         self
       }
 
-      pub fn middleware<M: Fn$mw_fn_ty -> $ret_ty + 'static>(&mut self, mw: M) -> &mut Self {
-        self.middlewares.push(Arc::new(mw));
+      pub fn middleware<$($r_gen: $r_bound + 'static,)* M: Fn$mw_fn_ty -> $ret_ty + 'static>(&mut self, $amw: M) -> &mut Self {
+        self.middlewares.push($arc_expr);
         self
       }
 
-      pub fn layer<M: Fn$mw_fn_ty -> $ret_ty + 'static>(&mut self, mw: M) -> &mut Self {
+      pub fn layer<$($r_gen: $r_bound + 'static,)* M: Fn$mw_fn_ty -> $ret_ty + 'static>(&mut self, mw: M) -> &mut Self {
         self.middleware(mw)
       }
+
       pub fn nest(&mut self, prefix: &str, sub: Self) -> &mut Self {
         let sub_root = if sub.middlewares.is_empty() {
           sub.root
@@ -544,7 +677,9 @@ macro_rules! define_router {
         self.root.walk_mut(strip_query(prefix), &mut params).merge_from(sub_root, &params);
         self
       }
-      define_router!(@verbs $fn_ty, $ret_ty; get => Get, post => Post, put => Put, patch => Patch, delete => Delete, head => Head, options => Options);
+
+      define_router!(@verbs $fn_ty, [$($r_gen : $r_bound),*], $ret_ty; get => Get, post => Post, put => Put, patch => Patch, delete => Delete, head => Head, options => Options);
+
       pub fn handle(&$self, $req: $req_ty $(, $w: $w_ty)?) -> $h_ret {
         let (mut values, mut allowed, mut fb) = (MatchValues::new(), AllowedMethods::default(), None);
         if let Some(($e, $strip)) = $self.root.resolve($req.path(), &$req.method, &mut values, &mut allowed, &mut fb) {
@@ -553,7 +688,9 @@ macro_rules! define_router {
         } else if !allowed.is_empty() {
           let $r = method_not_allowed_response(&allowed);
           $err
-        } else if let Some($fb) = fb {
+        } else if let Some(fb_match) = fb {
+          let $fb = &fb_match.entry.handler;
+          let $fb_p = build_route_params(&fb_match.entry.param_names, fb_match.values);
           $fb_expr
         } else {
           let $r = Response::not_found("Not Found");
@@ -562,33 +699,47 @@ macro_rules! define_router {
       }
     }
   };
-  (@verbs $fn_ty:tt, $ret_ty:ty; $($verb_fn:ident => $verb_var:ident),+) => {
-    $(pub fn $verb_fn<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self { self.route(Method::$verb_var, path, handler) })+
+  (@verbs $fn_ty:tt, [$r_gen:ident : $r_bound:path], $ret_ty:ty; $($verb_fn:ident => $verb_var:ident),+) => {
+    $(pub fn $verb_fn<$r_gen: $r_bound + 'static, F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self {
+      self.route(Method::$verb_var, path, handler)
+    })+
+  };
+  (@verbs $fn_ty:tt, [], $ret_ty:ty; $($verb_fn:ident => $verb_var:ident),+) => {
+    $(pub fn $verb_fn<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self {
+      self.route(Method::$verb_var, path, handler)
+    })+
   };
 }
 
 define_router!(
-  Router, RouteHandler, RouteMiddleware, (Request, RouteParams), (Request, RouteParams, RouteNext<'_>), Response;
+  Router, RouteHandler, RouteMiddleware, (Request, RouteParams), (Request, RouteParams, RouteNext<'_>), [R: IntoResponse], R;
+  box_handler(handler) => Box::new(move |req, params| handler(req, params).into_response());
+  arc_mw(mw) => Arc::new(move |req, params, next| mw(req, params, next).into_response());
   wrap_handler(mws, h) => { let mws = Arc::clone(&mws); Box::new(move |req, params| dispatch_middlewares(&mws, req, params, &*h)) };
   handle(self, request: Request) -> Response {
-    found(e, params, strip) => {
-      let run = |req, p| { let mut resp = (e.handler)(req, p); if strip { resp.body.clear(); } resp };
-      if self.middlewares.is_empty() { run(request, params) } else { dispatch_middlewares(&self.middlewares, request, params, &run) }
-    },
-    fallback(fb) => if self.middlewares.is_empty() { fb(request, RouteParams::default()) } else { dispatch_middlewares(&self.middlewares, request, RouteParams::default(), &|r, p| fb(r, p)) },
-    err(resp) => if self.middlewares.is_empty() { resp } else { dispatch_middlewares(&self.middlewares, request, RouteParams::default(), &|_, _| resp.clone()) }
+    found(e, params, strip) => run_middlewares(&self.middlewares, request, params, |req, p| {
+      let mut resp = (e.handler)(req, p);
+      if strip {
+        resp.body.clear();
+      }
+      resp
+    }),
+    fallback(fb, params) => run_middlewares(&self.middlewares, request, params, fb),
+    err(resp) => run_middlewares(&self.middlewares, request, RouteParams::default(), |_, _| resp.clone())
   }
 );
 define_router!(
-  StreamingRouter, StreamingRouteHandler, StreamingRouteMiddleware, (StreamingRequest, RouteParams, ResponseWriter), (StreamingRequest, RouteParams, ResponseWriter, StreamingRouteNext<'_>), Result<(), HttpError>;
+  StreamingRouter, StreamingRouteHandler, StreamingRouteMiddleware, (StreamingRequest, RouteParams, ResponseWriter), (StreamingRequest, RouteParams, ResponseWriter, StreamingRouteNext<'_>), [], Result<(), HttpError>;
+  box_handler(handler) => Box::new(handler);
+  arc_mw(mw) => Arc::new(mw);
   wrap_handler(mws, h) => { let mws = Arc::clone(&mws); Box::new(move |req, params, writer| dispatch_streaming_middlewares(&mws, req, params, writer, &*h)) };
   handle(self, request: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> {
     found(e, params, strip) => {
       let writer = if strip { writer.suppress_body() } else { writer };
-      if self.middlewares.is_empty() { (e.handler)(request, params, writer) } else { dispatch_streaming_middlewares(&self.middlewares, request, params, writer, &|r, p, w| (e.handler)(r, p, w)) }
+      run_streaming_middlewares(&self.middlewares, request, params, writer, |r, p, w| (e.handler)(r, p, w))
     },
-    fallback(fb) => if self.middlewares.is_empty() { fb(request, RouteParams::default(), writer) } else { dispatch_streaming_middlewares(&self.middlewares, request, RouteParams::default(), writer, &|r, p, w| fb(r, p, w)) },
-    err(resp) => if self.middlewares.is_empty() { writer.send(resp) } else { dispatch_streaming_middlewares(&self.middlewares, request, RouteParams::default(), writer, &|_, _, w| w.send(resp.clone())) }
+    fallback(fb, params) => run_streaming_middlewares(&self.middlewares, request, params, writer, fb),
+    err(resp) => run_streaming_middlewares(&self.middlewares, request, RouteParams::default(), writer, |_, _, w| w.send(resp.clone()))
   }
 );
 

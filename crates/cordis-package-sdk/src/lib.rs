@@ -5,20 +5,6 @@
 
 extern crate alloc;
 
-#[allow(unused_macros)]
-macro_rules! bail_if {
-  ($cond:expr) => {
-    if $cond {
-      return;
-    }
-  };
-  ($cond:expr, $ret:expr) => {
-    if $cond {
-      return $ret;
-    }
-  };
-}
-
 pub mod config;
 #[cfg(feature = "runtime")]
 mod host;
