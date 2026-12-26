@@ -1613,3 +1613,201 @@ fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
   }
   assert!(mut_defs.validate(&cfg_val!(5)).is_err() && mut_defs.validate(&cfg_val!(150)).is_ok());
 }
+
+#[test]
+fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
+  // 1. In-place mutation of String { one_of } (>=8 entries)
+  let mut s_oneof = SchemaType::one_of((0..16).map(|i| format!("old_{i:02}")));
+  let old_val = cfg_val!("old_11");
+  let new_val = cfg_val!("new_11");
+  assert!(s_oneof.validate(&old_val).is_ok());
+  assert_eq!(s_oneof.resolve(&old_val).unwrap(), old_val);
+  assert!(s_oneof.validate(&new_val).is_err());
+  if let SchemaType::String { one_of: Some(vals), .. } = &mut s_oneof {
+    for (i, v) in vals.iter_mut().enumerate() {
+      *v = format!("new_{i:02}");
+    }
+  }
+  assert!(s_oneof.validate(&old_val).is_err());
+  assert!(s_oneof.resolve(&old_val).is_err());
+  assert!(s_oneof.validate(&new_val).is_ok());
+  assert_eq!(s_oneof.resolve(&new_val).unwrap(), new_val);
+  assert_compiled_parity(&s_oneof, &[old_val, new_val]);
+
+  // 2. In-place mutation of tagged Union (same variant count, mutated tags/fields)
+  let mut u = SchemaType::Union { variants: tagged_variants(10, "kind", |i| format!("v{i:02}"), |b, _| b.required_field("n", s_ir(Some(0), Some(10)))) };
+  let u_old = cfg_val!({ "kind" => "v05", "n" => 5 });
+  let u_new = cfg_val!({ "kind" => "w05", "n" => 50 });
+  assert!(u.validate(&u_old).is_ok());
+  assert_eq!(u.resolve(&u_old).unwrap(), u_old);
+  if let SchemaType::Union { variants } = &mut u {
+    *variants = tagged_variants(10, "kind", |i| format!("w{i:02}"), |b, _| b.required_field("n", s_ir(Some(40), Some(60))));
+  }
+  assert!(u.validate(&u_old).is_err());
+  assert!(u.resolve(&u_old).is_err());
+  assert!(u.validate(&u_new).is_ok());
+  assert_eq!(u.resolve(&u_new).unwrap(), u_new);
+  assert_compiled_parity(&u, &[u_old, u_new]);
+
+  // 3. In-place mutation of nested Object schema (same field count, mutated child one_of & range)
+  let mut nested = SchemaType::object()
+    .required_field("inner", SchemaType::object().required_field("tag", SchemaType::one_of((0..12).map(|i| format!("alpha_{i:02}")))).required_field("count", s_ir(Some(0), Some(10))).build())
+    .build();
+  let n_old = cfg_val!({ "inner" => { "tag" => "alpha_09", "count" => 5 } });
+  let n_new = cfg_val!({ "inner" => { "tag" => "beta_09", "count" => 50 } });
+  assert!(nested.validate(&n_old).is_ok());
+  assert_eq!(nested.resolve(&n_old).unwrap(), n_old);
+  if let SchemaType::Object { fields, .. } = &mut nested
+    && let SchemaType::Object { fields: inner_fields, .. } = &mut fields.get_mut("inner").unwrap().schema
+  {
+    inner_fields.get_mut("tag").unwrap().schema = SchemaType::one_of((0..12).map(|i| format!("beta_{i:02}")));
+    inner_fields.get_mut("count").unwrap().schema = s_ir(Some(40), Some(60));
+  }
+  assert!(nested.validate(&n_old).is_err());
+  assert!(nested.resolve(&n_old).is_err());
+  assert!(nested.validate(&n_new).is_ok());
+  assert_eq!(nested.resolve(&n_new).unwrap(), n_new);
+  assert_compiled_parity(&nested, &[n_old, n_new]);
+
+  // 4. Stack pointer address reuse across distinct SchemaType values in a loop
+  let mut prev_addr = 0usize;
+  let mut saw_stack_reuse = false;
+  for i in 0..16usize {
+    let s = SchemaType::one_of((0..12).map(|j| format!("stack_{i}_{j:02}")));
+    let addr = (&s as *const SchemaType) as usize;
+    if i > 0 && addr == prev_addr {
+      saw_stack_reuse = true;
+    }
+    prev_addr = addr;
+    let cur = cfg_val!(format!("stack_{i}_07"));
+    assert!(s.validate(&cur).is_ok());
+    assert_eq!(s.resolve(&cur).unwrap(), cur);
+    if i > 0 {
+      let stale = cfg_val!(format!("stack_{}_07", i - 1));
+      assert!(s.validate(&stale).is_err());
+      assert!(s.resolve(&stale).is_err());
+    }
+  }
+  assert!(saw_stack_reuse, "expected local SchemaType stack slot to be reused across loop iterations");
+
+  // 5. Heap pointer address reuse across distinct tagged Union schemas
+  let mut saw_heap_reuse = false;
+  for i in 0..32usize {
+    let b1 = Box::new(SchemaType::Union { variants: tagged_variants(10, "t", |j| format!("a_{i}_{j:02}"), |b, _| b.required_field("x", s_int())) });
+    let p1 = (&*b1 as *const SchemaType) as usize;
+    let v1 = cfg_val!({ "t" => format!("a_{i}_04"), "x" => 1 });
+    assert!(b1.validate(&v1).is_ok());
+    assert_eq!(b1.resolve(&v1).unwrap(), v1);
+    drop(b1);
+
+    let b2 = Box::new(SchemaType::Union { variants: tagged_variants(10, "t", |j| format!("b_{i}_{j:02}"), |b, _| b.required_field("x", s_int())) });
+    let p2 = (&*b2 as *const SchemaType) as usize;
+    if p1 == p2 {
+      saw_heap_reuse = true;
+    }
+    let v2 = cfg_val!({ "t" => format!("b_{i}_04"), "x" => 2 });
+    assert!(b2.validate(&v1).is_err());
+    assert!(b2.resolve(&v1).is_err());
+    assert!(b2.validate(&v2).is_ok());
+    assert_eq!(b2.resolve(&v2).unwrap(), v2);
+  }
+  assert!(saw_heap_reuse, "expected allocator to reuse Box<SchemaType> address");
+}
+
+#[test]
+fn fixed_point_kind_masks_step_budget_and_unified_node_limits() {
+  // 1. 3-node cyclic Defs/Ref schema (both Union and AllOf) compiles & evaluates in bounded time
+  let cyclic_union =
+    SchemaType::ref_def("A").with_defs([("A", SchemaType::union([SchemaType::ref_def("B"), SchemaType::ref_def("C")])), ("B", SchemaType::ref_def("A")), ("C", SchemaType::ref_def("A"))]);
+  assert!(cyclic_union.compile().validate(&cfg_val!(null)).is_err());
+  assert!(cyclic_union.validate(&cfg_val!(null)).is_err());
+  assert!(cyclic_union.resolve(&cfg_val!(null)).is_err());
+
+  let cyclic_allof =
+    SchemaType::ref_def("A").with_defs([("A", SchemaType::all_of([SchemaType::ref_def("B"), SchemaType::ref_def("C")])), ("B", SchemaType::ref_def("A")), ("C", SchemaType::ref_def("A"))]);
+  assert!(cyclic_allof.compile().validate(&cfg_val!(null)).is_err());
+  assert!(cyclic_allof.validate(&cfg_val!(null)).is_err());
+
+  // 2. 32-node branching Ref DAG (exponential without fixed-point masks + step budget)
+  let mut dag_defs = Vec::with_capacity(33);
+  for i in 0..32usize {
+    let next = format!("N{}", i + 1);
+    dag_defs.push((format!("N{i}"), SchemaType::union([SchemaType::ref_def(&next), SchemaType::ref_def(&next)])));
+  }
+  dag_defs.push(("N32".into(), SchemaType::integer_range(Some(10), Some(20))));
+  let dag_schema = SchemaType::ref_def("N0").with_defs(dag_defs);
+  let dag_compiled = dag_schema.compile();
+  assert!(dag_compiled.validate(&cfg_val!(null)).is_err());
+  assert!(dag_schema.validate(&cfg_val!(null)).is_err());
+  assert_err_contains(dag_compiled.validate(&cfg_val!(0)), "step budget exceeded");
+  assert_err_contains(dag_schema.validate(&cfg_val!(0)), "step budget exceeded");
+  assert!(dag_compiled.validate(&cfg_val!(15)).is_ok());
+
+  // 3. Valid recursive container schemas (Object + Array) still validate & resolve properly
+  let tree = SchemaType::ref_def("Node").with_def(
+    "Node",
+    SchemaType::object().required_field("val", s_int()).field_with_default("weight", s_int(), cfg_val!(1)).optional_field("children", SchemaType::array(SchemaType::ref_def("Node")).build()).build(),
+  );
+  let tree_val = cfg_val!({ "val" => 1, "children" => [{ "val" => 2 }, { "val" => 3, "children" => [{ "val" => 4 }] }] });
+  assert!(tree.validate(&tree_val).is_ok());
+  let resolved_tree = tree.resolve(&tree_val).unwrap();
+  assert_eq!(resolved_tree.get("weight"), Some(&cfg_val!(1)));
+  assert_eq!(resolved_tree.get("children").unwrap().as_array().unwrap()[0].get("weight"), Some(&cfg_val!(1)));
+  assert_compiled_parity(&tree, &[tree_val, cfg_val!({ "val" => 1, "children" => [{ "val" => "bad" }] })]);
+
+  // 4. Nested object schema with >4,096 total nodes fails closed EVERYWHERE even on empty {}
+  let mut nested_over_builder = SchemaType::object();
+  for i in 0..100usize {
+    let mut child = SchemaType::object();
+    for j in 0..42usize {
+      child = child.optional_field(&format!("c{j:02}"), s_int());
+    }
+    nested_over_builder = nested_over_builder.optional_field(&format!("g{i:02}"), child.build());
+  }
+  let nested_over = nested_over_builder.build();
+  let empty = cfg_val!({});
+  assert_err_contains(nested_over.validate(&empty), "schema node limit exceeded");
+  assert_err_contains(nested_over.resolve(&empty), "schema node limit exceeded");
+  let compiled_over = nested_over.compile();
+  assert_err_contains(compiled_over.validate(&empty), "schema node limit exceeded");
+  assert_err_contains(compiled_over.resolve(&empty), "schema node limit exceeded");
+  assert_err_contains(compiled_over.validate(&cfg_val!(null)), "schema node limit exceeded");
+
+  // Deserialization enforces MAX_SCHEMA_NODES and cleanly resets thread-local counter on error
+  let over_bytes = postcard::to_allocvec(&nested_over).expect("encode oversized schema");
+  assert_eq!(postcard::from_bytes::<SchemaType>(&over_bytes), Err(postcard::Error::SerdeDeCustom));
+  let small = SchemaType::object().required_field("ok", SchemaType::boolean()).build();
+  assert_postcard_rt(&small);
+
+  // 5. JSON Schema export caps total emitted nodes at MAX_SCHEMA_NODES on wide schemas
+  fn count_json_nodes(v: &ConfigValue) -> usize {
+    match v {
+      ConfigValue::Object(obj) => {
+        let mut n = 1usize;
+        if let Some(ConfigValue::Object(props)) = obj.get("properties") {
+          n += props.iter().map(|(_, pv)| count_json_nodes(pv)).sum::<usize>();
+        }
+        for kw in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+          if let Some(ConfigValue::Array(arr)) = obj.get(kw) {
+            n += arr.iter().map(count_json_nodes).sum::<usize>();
+          }
+        }
+        if let Some(ConfigValue::Object(defs)) = obj.get("$defs") {
+          n += defs.iter().map(|(_, dv)| count_json_nodes(dv)).sum::<usize>();
+        }
+        n
+      }
+      _ => 0,
+    }
+  }
+  let mut wide_obj = SchemaType::object();
+  for i in 0..(MAX_SCHEMA_NODES + 500) {
+    wide_obj = wide_obj.optional_field(&format!("f{i:05}"), s_int());
+  }
+  let wide_obj_js = wide_obj.build().to_json_schema(None, None);
+  assert_eq!(count_json_nodes(&wide_obj_js), MAX_SCHEMA_NODES);
+
+  let wide_union = SchemaType::union((0..(MAX_SCHEMA_NODES + 500)).map(|_| s_int()).collect::<Vec<_>>());
+  let wide_union_js = wide_union.to_json_schema(None, None);
+  assert_eq!(count_json_nodes(&wide_union_js), MAX_SCHEMA_NODES);
+}
