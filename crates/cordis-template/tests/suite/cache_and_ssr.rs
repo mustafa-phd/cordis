@@ -1956,32 +1956,232 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
   }
 
   // Invalid enum values are rejected
-  for payload in [json!({ "render_options": { "nonce_policy": "static" } }), json!({ "render_options": { "error_mode": "lenient" } }), json!({ "render_options": { "streaming_mode": "buffered" } })] {
-    assert!(validate(&payload).is_err(), "expected schema rejection for {payload}");
-    assert!(serde_json::from_value::<TemplateConfig>(payload.clone()).is_err(), "expected serde rejection for {payload}");
+  for (payload, field) in [
+    (json!({ "render_options": { "nonce_policy": "static" } }), "nonce_policy"),
+    (json!({ "render_options": { "error_mode": "lenient" } }), "error_mode"),
+    (json!({ "render_options": { "streaming_mode": "buffered" } }), "streaming_mode"),
+  ] {
+    let schema_err = validate(&payload).unwrap_err().to_string();
+    assert!(schema_err.contains(field), "expected schema error mentioning `{field}`, got: {schema_err}");
+    let serde_err = serde_json::from_value::<TemplateConfig>(payload).err().expect("expected serde error").to_string();
+    assert!(serde_err.contains("unknown variant") || serde_err.contains("invalid"), "unexpected serde error for `{field}`: {serde_err}");
   }
 
   // Zero values for positive-only limits are rejected
   for field in ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard", "max_concurrent_renders"] {
     let payload = json!({ field: 0 });
-    assert!(validate(&payload).is_err(), "expected schema rejection for zero `{field}`");
-    assert!(serde_json::from_value::<TemplateConfig>(payload).is_err(), "expected serde rejection for zero `{field}`");
+    let schema_err = validate(&payload).unwrap_err().to_string();
+    assert!(schema_err.contains(field), "expected schema error mentioning `{field}`, got: {schema_err}");
+    let serde_err = serde_json::from_value::<TemplateConfig>(payload).err().expect("expected serde error").to_string();
+    assert!(serde_err.contains(">= 1") || serde_err.contains("nonzero") || serde_err.contains("zero") || serde_err.contains("at least 1"), "unexpected serde error for zero `{field}`: {serde_err}");
   }
   for field in ["max_output_bytes", "max_suspense_boundaries"] {
     let payload = json!({ "render_options": { field: 0 } });
-    assert!(validate(&payload).is_err(), "expected schema rejection for zero `render_options.{field}`");
-    assert!(serde_json::from_value::<TemplateConfig>(payload).is_err(), "expected serde rejection for zero `render_options.{field}`");
+    let schema_err = validate(&payload).unwrap_err().to_string();
+    assert!(schema_err.contains(field), "expected schema error mentioning `{field}`, got: {schema_err}");
+    let serde_err = serde_json::from_value::<TemplateConfig>(payload).err().expect("expected serde error").to_string();
+    assert!(
+      serde_err.contains(">= 1") || serde_err.contains("nonzero") || serde_err.contains("zero") || serde_err.contains("at least 1"),
+      "unexpected serde error for zero `render_options.{field}`: {serde_err}"
+    );
   }
 
   // Negative values for non-negative timeout fields are rejected
-  for payload in [json!({ "render_permit_timeout_ms": -1 }), json!({ "render_options": { "boundary_timeout_ms": -1 } }), json!({ "render_options": { "render_timeout_ms": -1 } })] {
-    assert!(validate(&payload).is_err(), "expected schema rejection for {payload}");
-    assert!(serde_json::from_value::<TemplateConfig>(payload.clone()).is_err(), "expected serde rejection for {payload}");
+  for (payload, field) in [
+    (json!({ "render_permit_timeout_ms": -1 }), "render_permit_timeout_ms"),
+    (json!({ "render_options": { "boundary_timeout_ms": -1 } }), "boundary_timeout_ms"),
+    (json!({ "render_options": { "render_timeout_ms": -1 } }), "render_timeout_ms"),
+  ] {
+    let schema_err = validate(&payload).unwrap_err().to_string();
+    assert!(schema_err.contains(field), "expected schema error mentioning `{field}`, got: {schema_err}");
+    let serde_err = serde_json::from_value::<TemplateConfig>(payload).err().expect("expected serde error").to_string();
+    assert!(serde_err.contains("invalid value") || serde_err.contains("expected u64"), "unexpected serde error for negative `{field}`: {serde_err}");
   }
 
   // Unknown fields at top level and inside render_options are rejected
-  for payload in [json!({ "unknown_top_level": 1 }), json!({ "render_options": { "unknown_render_opt": true } }), json!({ "render_options": { "emit_link_headers": "yes" } })] {
-    assert!(validate(&payload).is_err(), "expected schema rejection for {payload}");
-    assert!(serde_json::from_value::<TemplateConfig>(payload.clone()).is_err(), "expected serde rejection for {payload}");
+  for (payload, field) in [
+    (json!({ "unknown_top_level": 1 }), "unknown_top_level"),
+    (json!({ "render_options": { "unknown_render_opt": true } }), "unknown_render_opt"),
+    (json!({ "render_options": { "emit_link_headers": "yes" } }), "emit_link_headers"),
+  ] {
+    let schema_err = validate(&payload).unwrap_err().to_string();
+    assert!(schema_err.contains(field), "expected schema error mentioning `{field}`, got: {schema_err}");
+    let serde_err = serde_json::from_value::<TemplateConfig>(payload).err().expect("expected serde error").to_string();
+    assert!(serde_err.contains("unknown field") || serde_err.contains("invalid type"), "unexpected serde error for `{field}`: {serde_err}");
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cache_dir_prefix_index_invalidation_and_single_file_no_sibling_eviction() {
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::{TemplateWatchEviction, TemplateWatchOptions, TemplateWatcher};
+
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+  let (id_c, id_d) = {
+    let mut c = cache.write().unwrap();
+    let id_c = c.compile_and_insert("a/b/c.cordis", "<p>c</p>").unwrap().id;
+    let id_d = c.compile_and_insert("a/b/sub/d.cordis", "<p>d</p>").unwrap().id;
+    c.compile_and_insert("a/b2/e.cordis", "<p>e</p>").unwrap();
+    c.compile_and_insert("a/other.cordis", "<p>other</p>").unwrap();
+    c.compile_and_insert("x/y.cordis", "<p>y</p>").unwrap();
+    c.compile_and_insert("/site/abs/p1.cordis", "<p>p1</p>").unwrap();
+    c.compile_and_insert("/site/abs/sub/p2.cordis", "<p>p2</p>").unwrap();
+    c.compile_and_insert("/site/abs_sibling.cordis", "<p>sib</p>").unwrap();
+    // Waiting dependency under a/b/missing.cordis
+    c.compile_and_insert("pages/waiter.cordis", "---\nimport M from '../a/b/missing.cordis';\n---\n<M />").unwrap();
+    (id_c, id_d)
+  };
+
+  let fs_watcher = Arc::new(Watcher::new(url::Url::parse("mem:///site").unwrap(), WatchOptions::default()));
+  let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let ev_cl = Arc::clone(&events);
+  let _w = TemplateWatcher::attach_with_options(
+    Arc::clone(&fs_watcher),
+    Arc::clone(&cache),
+    TemplateWatchOptions::new().with_root_dir("/site").with_eviction(TemplateWatchEviction::Immediate),
+    Some(Arc::new(move |inv| ev_cl.lock().unwrap().push(inv))),
+  );
+
+  // Directory-prefix invalidation evicts nested children under `a/b` without touching `a/b2`, `a/other`, `x/y`, or `/site/abs/...`
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/a/b").unwrap(), kind: WatchEventKind::RemoveDir });
+  {
+    let evs = events.lock().unwrap();
+    assert_eq!(evs.len(), 1);
+    assert!(evs[0].invalidated.contains(&id_c));
+    assert!(evs[0].invalidated.contains(&id_d));
+  }
+  {
+    let r = cache.read().unwrap();
+    assert!(r.get_by_path("a/b/c.cordis").is_none());
+    assert!(r.get_by_path("a/b/sub/d.cordis").is_none());
+    assert!(r.get_by_path("a/b2/e.cordis").is_some(), "prefix boundary must not evict sibling dir a/b2");
+    assert!(r.get_by_path("a/other.cordis").is_some());
+    assert!(r.get_by_path("x/y.cordis").is_some());
+    assert!(r.get_by_path("/site/abs/p1.cordis").is_some());
+    assert!(r.get_by_path("/site/abs/sub/p2.cordis").is_some());
+  }
+
+  // Absolute directory-prefix invalidation evicts `/site/abs/**` without touching `/site/abs_sibling.cordis`
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/abs").unwrap(), kind: WatchEventKind::RemoveDir });
+  {
+    let r = cache.read().unwrap();
+    assert!(r.get_by_path("/site/abs/p1.cordis").is_none());
+    assert!(r.get_by_path("/site/abs/sub/p2.cordis").is_none());
+    assert!(r.get_by_path("/site/abs_sibling.cordis").is_some());
+  }
+
+  // Single-file WatchEventKind::Any evicts only that file and skips prefix scans (leaves siblings intact)
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/a/other.cordis").unwrap(), kind: WatchEventKind::Any });
+  let r = cache.read().unwrap();
+  assert!(r.get_by_path("a/other.cordis").is_none());
+  assert!(r.get_by_path("a/b2/e.cordis").is_some());
+  assert!(r.get_by_path("x/y.cordis").is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn watcher_on_remove_only_preserves_cache_on_any_and_root_create_dir() {
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::{TemplateWatchEviction, TemplateWatchOptions, TemplateWatcher};
+
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+  {
+    let mut c = cache.write().unwrap();
+    c.compile_and_insert("pages/home.cordis", "<p>home</p>").unwrap();
+    c.compile_and_insert("comp/card.cordis", "<div>card</div>").unwrap();
+  }
+  let fs_watcher = Arc::new(Watcher::new(url::Url::parse("mem:///workspace").unwrap(), WatchOptions::default()));
+  let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let ev_cl = Arc::clone(&events);
+  let _w = TemplateWatcher::attach_with_options(
+    Arc::clone(&fs_watcher),
+    Arc::clone(&cache),
+    TemplateWatchOptions::new().with_root_dir("/workspace/site").with_eviction(TemplateWatchEviction::OnRemoveOnly),
+    Some(Arc::new(move |inv| ev_cl.lock().unwrap().push(inv))),
+  );
+
+  // Root CreateDir, root Any, template file Any, and subdirectory Any must NOT prematurely evict under OnRemoveOnly
+  for (url, kind) in [
+    ("mem:///workspace/site", WatchEventKind::CreateDir),
+    ("mem:///workspace/site", WatchEventKind::Any),
+    ("mem:///workspace/site/pages/home.cordis", WatchEventKind::Any),
+    ("mem:///workspace/site/pages", WatchEventKind::Any),
+  ] {
+    fs_watcher.emit_event(WatchEvent { url: url::Url::parse(url).unwrap(), kind });
+  }
+  {
+    let evs = events.lock().unwrap();
+    assert_eq!(evs.len(), 4, "listener must be notified for root CreateDir and Any events");
+    assert!(evs.iter().all(|e| e.invalidated.is_empty()), "OnRemoveOnly must not evict on Any or root CreateDir");
+  }
+  {
+    let r = cache.read().unwrap();
+    assert!(r.get_by_path("pages/home.cordis").is_some());
+    assert!(r.get_by_path("comp/card.cordis").is_some());
+  }
+
+  // RemoveDir still evicts the removed subtree
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site/pages").unwrap(), kind: WatchEventKind::RemoveDir });
+  assert!(cache.read().unwrap().get_by_path("pages/home.cordis").is_none());
+  assert!(cache.read().unwrap().get_by_path("comp/card.cordis").is_some());
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn watcher_rotated_canonical_root_retains_prev_root_for_confinement() {
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::{TemplateWatchEviction, TemplateWatchOptions, TemplateWatcher};
+  use std::os::unix::fs::symlink;
+
+  struct Cleanup(std::path::PathBuf);
+  impl Drop for Cleanup {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+  let base = std::env::temp_dir().join(format!("cordis-tpl-rot-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+  std::fs::create_dir_all(&base).unwrap();
+  let _cleanup = Cleanup(base.clone());
+
+  let v1 = base.join("v1");
+  let v2 = base.join("v2");
+  let outside = base.join("outside");
+  std::fs::create_dir_all(v1.join("pages")).unwrap();
+  std::fs::create_dir_all(v2.join("pages")).unwrap();
+  std::fs::create_dir_all(outside.join("pages")).unwrap();
+  let current = base.join("current");
+  symlink(&v1, &current).unwrap();
+  let v1_canon = std::fs::canonicalize(&v1).unwrap();
+  let outside_canon = std::fs::canonicalize(&outside).unwrap();
+
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+  cache.write().unwrap().compile_and_insert("pages/home.cordis", "<p>v1</p>").unwrap();
+
+  let root_url = url::Url::from_directory_path(&current).unwrap();
+  let fs_watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+  let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let ev_cl = Arc::clone(&events);
+  let _w = TemplateWatcher::attach_with_options(
+    Arc::clone(&fs_watcher),
+    Arc::clone(&cache),
+    TemplateWatchOptions::new().with_root_dir(&current).with_eviction(TemplateWatchEviction::Immediate),
+    Some(Arc::new(move |inv| ev_cl.lock().unwrap().push(inv))),
+  );
+
+  // Rotate `current` symlink from v1 -> v2
+  std::fs::remove_file(&current).unwrap();
+  symlink(&v2, &current).unwrap();
+
+  // An unrelated path outside both current and previous canonical roots is still dropped
+  let outside_url = url::Url::from_file_path(outside_canon.join("pages/home.cordis")).unwrap();
+  fs_watcher.emit_event(WatchEvent { url: outside_url, kind: WatchEventKind::Modify });
+  assert!(events.lock().unwrap().is_empty());
+  assert!(cache.read().unwrap().get_by_path("pages/home.cordis").is_some());
+
+  // An in-flight event emitted under the previous canonical root (`v1`) is NOT dropped after rotation
+  let old_root_url = url::Url::from_file_path(v1_canon.join("pages/home.cordis")).unwrap();
+  fs_watcher.emit_event(WatchEvent { url: old_root_url, kind: WatchEventKind::Modify });
+  assert_eq!(events.lock().unwrap().len(), 1);
+  assert!(cache.read().unwrap().get_by_path("pages/home.cordis").is_none());
 }

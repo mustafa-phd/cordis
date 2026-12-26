@@ -13,6 +13,7 @@ pub(crate) const DEFAULT_SLOT: &str = "default";
 pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v4\0";
 pub(crate) const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
+pub const MAX_EXEC_BUILD_DEPTH: usize = 64;
 pub const MAX_EXPR_ARITY: usize = 1024;
 pub const MAX_EXPR_STACK: usize = 2048;
 pub const MAX_EXPR_NODES: usize = 65_536;
@@ -112,12 +113,14 @@ pub enum EscapeContext {
   AttrUnquoted,
   UrlAttr,
   SrcsetAttr,
+  StyleAttr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SanitizedAttrKind {
   Url,
   Srcset,
+  Style,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,6 +261,7 @@ pub(crate) enum WriteCtx {
   AttrUnquoted,
   UrlAttr,
   SrcsetAttr,
+  StyleAttr,
 }
 impl From<EscapeContext> for WriteCtx {
   #[inline]
@@ -268,6 +272,7 @@ impl From<EscapeContext> for WriteCtx {
       EscapeContext::AttrUnquoted => Self::AttrUnquoted,
       EscapeContext::UrlAttr => Self::UrlAttr,
       EscapeContext::SrcsetAttr => Self::SrcsetAttr,
+      EscapeContext::StyleAttr => Self::StyleAttr,
     }
   }
 }
@@ -454,74 +459,54 @@ pub(crate) struct ExecProgram {
 }
 
 #[allow(clippy::type_complexity)]
-pub(crate) trait ExecProgAccess {
-  fn pool_str(&self, off: u32, len: u32) -> &str;
-  fn const_val(&self, idx: u32) -> &TemplateValue;
-  fn span(&self, idx: u32) -> SourceSpan;
-  fn root_range(&self) -> (u32, u32);
-  fn max_slots(&self) -> u32;
-  fn fm_bindings(&self) -> &[(u32, u32, u32)];
-  fn ops_slice(&self, start: u32, end: u32) -> &[ExecOp];
-  fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16);
-  fn ternary(&self, idx: u32) -> (u32, &str, u32, u32, Option<(&str, &str)>, WriteCtx, SourceSpan);
-  fn cond(&self, idx: u32) -> (&[(u32, u32, u32, u32)], u32, u32, SourceSpan);
-  fn loop_info(&self, idx: u32) -> (u32, u32, Option<u32>, SourceSpan, u32, u32, u32, u32, u32, u32, u32, u16, bool);
-  fn sanitized(&self, idx: u32) -> (SanitizedAttrKind, u32, u32, SourceSpan);
-  fn guarded(&self, idx: u32) -> (&str, char, u32, u32, SourceSpan);
-  fn guarded_expr(&self, idx: u32) -> (&str, char, GuardedTarget, SourceSpan);
-  fn slot(&self, idx: u32) -> (&str, u32, u32);
-  fn component_count(&self) -> usize;
-  fn component(&self, idx: u32) -> (&str, &[(u32, u32, FastPropArg)], &[(u32, u32, u32, u32)]);
-}
-
-impl ExecProgAccess for ExecProgram {
+impl ExecProgram {
   #[inline]
-  fn pool_str(&self, off: u32, len: u32) -> &str {
+  pub(crate) fn pool_str(&self, off: u32, len: u32) -> &str {
     let start = off as usize;
     &self.pool[start..start + len as usize]
   }
   #[inline]
-  fn const_val(&self, idx: u32) -> &TemplateValue {
+  pub(crate) fn const_val(&self, idx: u32) -> &TemplateValue {
     &self.consts[idx as usize]
   }
   #[inline]
-  fn span(&self, idx: u32) -> SourceSpan {
+  pub(crate) fn span(&self, idx: u32) -> SourceSpan {
     self.spans.get(idx as usize).copied().unwrap_or_default()
   }
   #[inline]
-  fn root_range(&self) -> (u32, u32) {
+  pub(crate) fn root_range(&self) -> (u32, u32) {
     (self.root_start, self.root_end)
   }
   #[inline]
-  fn max_slots(&self) -> u32 {
+  pub(crate) fn max_slots(&self) -> u32 {
     self.max_slots
   }
   #[inline]
-  fn fm_bindings(&self) -> &[(u32, u32, u32)] {
+  pub(crate) fn fm_bindings(&self) -> &[(u32, u32, u32)] {
     &self.fm_bindings
   }
   #[inline]
-  fn ops_slice(&self, start: u32, end: u32) -> &[ExecOp] {
+  pub(crate) fn ops_slice(&self, start: u32, end: u32) -> &[ExecOp] {
     &self.ops[start as usize..end as usize]
   }
   #[inline]
-  fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
+  pub(crate) fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
     let ep = self.expr_progs[idx as usize];
     (&self.expr_instrs[ep.start as usize..ep.end as usize], ep.static_fuel, ep.max_depth, ep.max_stack)
   }
   #[inline]
-  fn ternary(&self, idx: u32) -> (u32, &str, u32, u32, Option<(&str, &str)>, WriteCtx, SourceSpan) {
+  pub(crate) fn ternary(&self, idx: u32) -> (u32, &str, u32, u32, Option<(&str, &str)>, WriteCtx, SourceSpan) {
     let t = self.ternaries[idx as usize];
     let pre = t.has_pre_rendered.then(|| (self.pool_str(t.then_off, t.then_len), self.pool_str(t.else_off, t.else_len)));
     (t.slot, self.pool_str(t.field_off, t.field_len), t.then_prog, t.else_prog, pre, t.ctx, self.span(t.span))
   }
   #[inline]
-  fn cond(&self, idx: u32) -> (&[(u32, u32, u32, u32)], u32, u32, SourceSpan) {
+  pub(crate) fn cond(&self, idx: u32) -> (&[(u32, u32, u32, u32)], u32, u32, SourceSpan) {
     let c = &self.conds[idx as usize];
     (&c.branches, c.else_start, c.else_end, self.span(c.default_span))
   }
   #[inline]
-  fn loop_info(&self, idx: u32) -> (u32, u32, Option<u32>, SourceSpan, u32, u32, u32, u32, u32, u32, u32, u16, bool) {
+  pub(crate) fn loop_info(&self, idx: u32) -> (u32, u32, Option<u32>, SourceSpan, u32, u32, u32, u32, u32, u32, u32, u16, bool) {
     let l = self.loops[idx as usize];
     (
       l.iterable_prog,
@@ -540,32 +525,32 @@ impl ExecProgAccess for ExecProgram {
     )
   }
   #[inline]
-  fn sanitized(&self, idx: u32) -> (SanitizedAttrKind, u32, u32, SourceSpan) {
+  pub(crate) fn sanitized(&self, idx: u32) -> (SanitizedAttrKind, u32, u32, SourceSpan) {
     let s = self.sanitized[idx as usize];
     (s.kind, s.parts_start, s.parts_end, self.span(s.span))
   }
   #[inline]
-  fn guarded(&self, idx: u32) -> (&str, char, u32, u32, SourceSpan) {
+  pub(crate) fn guarded(&self, idx: u32) -> (&str, char, u32, u32, SourceSpan) {
     let g = self.guarded[idx as usize];
     (self.pool_str(g.prefix_off, g.prefix_len), g.quote, g.parts_start, g.parts_end, self.span(g.span))
   }
   #[inline]
-  fn guarded_expr(&self, idx: u32) -> (&str, char, GuardedTarget, SourceSpan) {
+  pub(crate) fn guarded_expr(&self, idx: u32) -> (&str, char, GuardedTarget, SourceSpan) {
     let g = self.guarded_exprs[idx as usize];
     (self.pool_str(g.prefix_quote_off, g.prefix_quote_len), g.quote, g.target, self.span(g.span))
   }
   #[inline]
-  fn slot(&self, idx: u32) -> (&str, u32, u32) {
+  pub(crate) fn slot(&self, idx: u32) -> (&str, u32, u32) {
     let s = self.slots[idx as usize];
     let key = if s.has_name { self.pool_str(s.name_off, s.name_len) } else { DEFAULT_SLOT };
     (key, s.fb_start, s.fb_end)
   }
   #[inline]
-  fn component_count(&self) -> usize {
+  pub(crate) fn component_count(&self) -> usize {
     self.components.len()
   }
   #[inline]
-  fn component(&self, idx: u32) -> (&str, &[(u32, u32, FastPropArg)], &[(u32, u32, u32, u32)]) {
+  pub(crate) fn component(&self, idx: u32) -> (&str, &[(u32, u32, FastPropArg)], &[(u32, u32, u32, u32)]) {
     let c = &self.components[idx as usize];
     (self.pool_str(c.name_off, c.name_len), &c.props, &c.slots)
   }
@@ -584,7 +569,7 @@ impl ExecProgram {
         prog.fm_bindings.push((slot, prog_idx, sp_idx));
       }
     }
-    let (root_start, root_end, _) = prog.emit_block(exprs, root_ops)?;
+    let (root_start, root_end, _) = prog.emit_block(exprs, root_ops, 0)?;
     prog.root_start = root_start;
     prog.root_end = root_end;
     Ok(prog)
@@ -637,7 +622,7 @@ impl ExecProgram {
       (TemplateValue::String(s), WriteCtx::Raw) => tmp.push_str(s),
       (TemplateValue::String(s), WriteCtx::Text) => cordis_ssr::write_escaped_text(s, &mut tmp),
       (TemplateValue::String(s), WriteCtx::AttrQuoted | WriteCtx::AttrUnquoted) => cordis_ssr::write_escaped_attr(s, &mut tmp),
-      (TemplateValue::String(_), WriteCtx::UrlAttr | WriteCtx::SrcsetAttr) => return Ok(None),
+      (TemplateValue::String(_), WriteCtx::UrlAttr | WriteCtx::SrcsetAttr | WriteCtx::StyleAttr) => return Ok(None),
       _ => return Ok(None),
     }
     if quote {
@@ -674,6 +659,9 @@ impl ExecProgram {
       }
       fn emit(&mut self, id: ExprId, depth: u16) -> Result<(u32, u16), TemplateError> {
         let d = depth.saturating_add(1);
+        if usize::from(d) > MAX_EXEC_BUILD_DEPTH {
+          return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: MAX_EXEC_BUILD_DEPTH }, SourceSpan::default()));
+        }
         if self.overflowed {
           return Ok((1, d));
         }
@@ -926,7 +914,10 @@ impl ExecProgram {
       }
     }
   }
-  fn emit_block(&mut self, exprs: &[ExprNode], ir_ops: &[IrOp]) -> Result<(u32, u32, BlockStats), TemplateError> {
+  fn emit_block(&mut self, exprs: &[ExprNode], ir_ops: &[IrOp], depth: usize) -> Result<(u32, u32, BlockStats), TemplateError> {
+    if depth > MAX_EXEC_BUILD_DEPTH {
+      return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: MAX_EXEC_BUILD_DEPTH }, SourceSpan::default()));
+    }
     let start = self.ops.len();
     let start_u32 = checked_u32(start, "exec op")?;
     let end_usize = start.checked_add(ir_ops.len()).ok_or_else(|| TemplateError::Codec("exec op count exceeds u32::MAX".into()))?;
@@ -964,7 +955,7 @@ impl ExecProgram {
           straight_line = false;
           est_bytes = est_bytes.saturating_add(32);
           let sp = self.push_span(*span)?;
-          let (parts_start, parts_end, _) = self.emit_block(exprs, parts)?;
+          let (parts_start, parts_end, _) = self.emit_block(exprs, parts, depth + 1)?;
           let idx = checked_u32(self.sanitized.len(), "sanitized attr")?;
           self.sanitized.push(SanitizedExec { kind: *kind, parts_start, parts_end, span: sp });
           ExecOp::SanitizedAttr(idx)
@@ -1015,7 +1006,7 @@ impl ExecProgram {
             straight_line = false;
             let (prefix_off, prefix_len) = self.push_pool(prefix)?;
             let sp = self.push_span(*span)?;
-            let (parts_start, parts_end, _) = self.emit_block(exprs, parts)?;
+            let (parts_start, parts_end, _) = self.emit_block(exprs, parts, depth + 1)?;
             let idx = checked_u32(self.guarded.len(), "guarded attr")?;
             self.guarded.push(GuardedExec { prefix_off, prefix_len, quote: *quote, parts_start, parts_end, span: sp });
             ExecOp::GuardedAttr(idx)
@@ -1031,10 +1022,10 @@ impl ExecProgram {
           for &(cond, sp, ref bops) in branches {
             let cond_prog = self.compile_expr(exprs, cond)?;
             let sp_idx = self.push_span(sp)?;
-            let (bs, be, _) = self.emit_block(exprs, bops)?;
+            let (bs, be, _) = self.emit_block(exprs, bops, depth + 1)?;
             b_exec.push((cond_prog, sp_idx, bs, be));
           }
-          let (else_start, else_end, _) = self.emit_block(exprs, else_ops)?;
+          let (else_start, else_end, _) = self.emit_block(exprs, else_ops, depth + 1)?;
           let idx = checked_u32(self.conds.len(), "conditional op")?;
           self.conds.push(CondExec { branches: b_exec, else_start, else_end, default_span });
           ExecOp::Cond(idx)
@@ -1049,8 +1040,8 @@ impl ExecProgram {
           }
           let iterable_prog = self.compile_expr(exprs, *iterable)?;
           let sp = self.push_span(*span)?;
-          let (body_start, body_end, (est_body_bytes, body_static_fuel, body_static_bytes, body_max_depth, body_straight_line)) = self.emit_block(exprs, body)?;
-          let (else_start, else_end, _) = self.emit_block(exprs, else_ops)?;
+          let (body_start, body_end, (est_body_bytes, body_static_fuel, body_static_bytes, body_max_depth, body_straight_line)) = self.emit_block(exprs, body, depth + 1)?;
+          let (else_start, else_end, _) = self.emit_block(exprs, else_ops, depth + 1)?;
           let idx = checked_u32(self.loops.len(), "loop op")?;
           self.loops.push(LoopExec {
             iterable_prog,
@@ -1079,7 +1070,7 @@ impl ExecProgram {
             }
             None => (false, 0, 0),
           };
-          let (fb_start, fb_end, _) = self.emit_block(exprs, fallback)?;
+          let (fb_start, fb_end, _) = self.emit_block(exprs, fallback, depth + 1)?;
           let idx = checked_u32(self.slots.len(), "slot outlet")?;
           self.slots.push(SlotExec { name_off, name_len, has_name, fb_start, fb_end });
           ExecOp::SlotOutlet(idx)
@@ -1121,7 +1112,7 @@ impl ExecProgram {
           let mut slot_ranges = Vec::with_capacity(slots.len());
           for (sname, sops) in slots {
             let (so, sl) = self.push_pool(sname)?;
-            let (ss, se, _) = self.emit_block(exprs, sops)?;
+            let (ss, se, _) = self.emit_block(exprs, sops, depth + 1)?;
             slot_ranges.push((so, sl, ss, se));
           }
           let idx = checked_u32(self.components.len(), "component call")?;
@@ -1193,26 +1184,19 @@ pub struct CompiledTemplate {
   #[serde(skip)]
   exec: ExecSlot,
 }
-pub(crate) trait CompiledTemplateOps: Sized {
-  fn from_compiled(hash: Blake3Hash, frontmatter: Option<Frontmatter>, prop_schema: PropSchema, imports: Vec<TemplateImport>, exprs: Vec<ExprNode>, fm_slots: u32, ops: Vec<IrOp>) -> Self;
-  fn summary_flags(&self) -> (bool, bool, bool, usize);
-  fn exec_program(&self) -> Result<&ExecProgram, TemplateError>;
-}
-impl CompiledTemplateOps for CompiledTemplate {
-  fn from_compiled(hash: Blake3Hash, frontmatter: Option<Frontmatter>, prop_schema: PropSchema, imports: Vec<TemplateImport>, exprs: Vec<ExprNode>, fm_slots: u32, ops: Vec<IrOp>) -> Self {
+impl CompiledTemplate {
+  pub(crate) fn from_compiled(hash: Blake3Hash, frontmatter: Option<Frontmatter>, prop_schema: PropSchema, imports: Vec<TemplateImport>, exprs: Vec<ExprNode>, fm_slots: u32, ops: Vec<IrOp>) -> Self {
     let (inline_summary, estimated_size) = compute_template_summary(frontmatter.as_ref(), &exprs, &ops);
     Self { hash, frontmatter, prop_schema, imports, exprs, fm_slots, ops, estimated_size, inline_summary, exec: ExecSlot::default() }
   }
   #[inline]
-  fn summary_flags(&self) -> (bool, bool, bool, usize) {
+  pub(crate) fn summary_flags(&self) -> (bool, bool, bool, usize) {
     (self.inline_summary.has_host_call, self.inline_summary.has_loop, self.inline_summary.has_component_call, self.inline_summary.op_count)
   }
   #[inline]
-  fn exec_program(&self) -> Result<&ExecProgram, TemplateError> {
+  pub(crate) fn exec_program(&self) -> Result<&ExecProgram, TemplateError> {
     self.exec.0.get_or_init(|| ExecProgram::build(self.frontmatter.as_ref(), &self.exprs, &self.ops, self.fm_slots, self.estimated_size, self.inline_summary.op_count)).as_ref().map_err(Clone::clone)
   }
-}
-impl CompiledTemplate {
   pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
     encode_postcard(self).map_err(|e| TemplateError::Codec(e.to_string()))
   }

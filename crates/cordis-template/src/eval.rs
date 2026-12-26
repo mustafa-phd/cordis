@@ -9,7 +9,7 @@ use cordis_integrity::InlineMap;
 use cordis_ssr::TemplateValue;
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{BinOp, ExecProgAccess, ExecProgram, ExprInstr, HostEntry, HostRegistry, MAX_EXPR_STACK, PropSchema, VmLimits};
+use crate::ir::{BinOp, ExecProgram, ExprInstr, HostEntry, HostRegistry, MAX_EXPR_STACK, PropSchema, VmLimits};
 
 #[inline]
 pub(crate) fn push_i64_str(out: &mut String, v: i64) {
@@ -89,60 +89,47 @@ impl VmBudget {
     self.loop_iterations = self.loop_iterations.saturating_add(1);
     if self.loop_iterations <= self.limits.max_loop_iterations { Ok(()) } else { Err(TemplateError::vm(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp)) }
   }
-}
-
-pub(crate) trait VmBudgetOps {
-  fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError>;
-  fn remaining_alloc(&self) -> usize;
-  fn check_depth(&self, extra: usize, sp: SourceSpan) -> Result<(), TemplateError>;
-  fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError>;
-  fn charge_extra(&mut self, need: usize, precharged: usize, sp: SourceSpan) -> Result<(), TemplateError>;
-  fn charge_str_fuel(&mut self, len: usize, sp: SourceSpan) -> Result<(), TemplateError>;
-  fn has_batch_headroom(&self, fuel: u64, alloc: usize, max_depth: usize) -> bool;
-  fn commit_batch_unchecked(&mut self, fuel: u64, alloc: usize);
-}
-impl VmBudgetOps for VmBudget {
   #[inline]
-  fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
+  pub(crate) fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
     if self.cancel.as_deref().is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, sp));
     }
     Ok(())
   }
   #[inline]
-  fn remaining_alloc(&self) -> usize {
+  pub(crate) fn remaining_alloc(&self) -> usize {
     self.limits.max_allocations.saturating_sub(self.allocations)
   }
   #[inline]
-  fn check_depth(&self, extra: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+  pub(crate) fn check_depth(&self, extra: usize, sp: SourceSpan) -> Result<(), TemplateError> {
     if self.depth.saturating_add(extra) <= self.limits.max_depth { Ok(()) } else { Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp)) }
   }
   #[inline]
-  fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+  pub(crate) fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
     let next = self.allocations.saturating_add(units);
     self.allocations = next;
     if next <= self.limits.max_allocations { Ok(()) } else { Err(TemplateError::vm(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp)) }
   }
   #[inline]
-  fn charge_extra(&mut self, need: usize, precharged: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+  pub(crate) fn charge_extra(&mut self, need: usize, precharged: usize, sp: SourceSpan) -> Result<(), TemplateError> {
     if need > precharged {
       self.charge_alloc(need - precharged, sp)?;
     }
     Ok(())
   }
   #[inline]
-  fn charge_str_fuel(&mut self, len: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+  pub(crate) fn charge_str_fuel(&mut self, len: usize, sp: SourceSpan) -> Result<(), TemplateError> {
     self.charge_fuel(len.div_ceil(STR_CMP_CHUNK) as u64, sp)
   }
   #[inline]
-  fn has_batch_headroom(&self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
+  pub(crate) fn has_batch_headroom(&self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
     self.depth.saturating_add(max_depth) <= self.limits.max_depth
       && self.allocations.saturating_add(alloc) <= self.limits.max_allocations
       && self.cancel_floor != u64::MAX
       && self.fuel_remaining.checked_sub(fuel).is_some_and(|next| next >= self.cancel_floor)
   }
   #[inline]
-  fn commit_batch_unchecked(&mut self, fuel: u64, alloc: usize) {
+  pub(crate) fn commit_batch_unchecked(&mut self, fuel: u64, alloc: usize) {
     self.fuel_remaining -= fuel;
     self.allocations += alloc;
   }
@@ -212,15 +199,9 @@ pub(crate) enum SlotTable<'a> {
   Inline16 { slots: [SlotVal<'a>; 16], len: usize },
   Heap(Vec<SlotVal<'a>>),
 }
-pub(crate) trait SlotTableOps<'a>: Sized {
-  fn new_budgeted(len: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError>;
-  fn from_slice_budgeted(src: &[SlotVal<'a>], budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError>;
-  fn as_slice(&self) -> &[SlotVal<'a>];
-  fn as_mut_slice(&mut self) -> &mut [SlotVal<'a>];
-}
-impl<'a> SlotTableOps<'a> for SlotTable<'a> {
+impl<'a> SlotTable<'a> {
   #[inline]
-  fn new_budgeted(len: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
+  pub(crate) fn new_budgeted(len: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
     if len == 0 {
       Ok(Self::Empty)
     } else if len <= 4 {
@@ -233,7 +214,7 @@ impl<'a> SlotTableOps<'a> for SlotTable<'a> {
     }
   }
   #[inline]
-  fn from_slice_budgeted(src: &[SlotVal<'a>], budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
+  pub(crate) fn from_slice_budgeted(src: &[SlotVal<'a>], budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
     let len = src.len();
     if len == 0 {
       Ok(Self::Empty)
@@ -251,7 +232,7 @@ impl<'a> SlotTableOps<'a> for SlotTable<'a> {
     }
   }
   #[inline]
-  fn as_slice(&self) -> &[SlotVal<'a>] {
+  pub(crate) fn as_slice(&self) -> &[SlotVal<'a>] {
     match self {
       Self::Empty => &[],
       Self::Inline4 { slots, len } => &slots[..*len],
@@ -260,7 +241,7 @@ impl<'a> SlotTableOps<'a> for SlotTable<'a> {
     }
   }
   #[inline]
-  fn as_mut_slice(&mut self) -> &mut [SlotVal<'a>] {
+  pub(crate) fn as_mut_slice(&mut self) -> &mut [SlotVal<'a>] {
     match self {
       Self::Empty => &mut [],
       Self::Inline4 { slots, len } => &mut slots[..*len],
@@ -328,42 +309,33 @@ pub(crate) struct EvalEnv<'a, 'e> {
   prop_schema: Option<&'a PropSchema>,
   slots: SlotsView<'a, 'e>,
 }
-pub(crate) trait EvalEnvOps<'a, 'e>: Sized {
-  fn with_table(props: Props<'a>, prop_schema: Option<&'a PropSchema>, slots: &'e [SlotVal<'e>]) -> Self;
-  fn rebind_table<'n>(&self, slots: &'n [SlotVal<'n>]) -> EvalEnv<'a, 'n>;
-  fn single_unschematized_prop(&self) -> Option<(&'a str, &'a TemplateValue)>;
-  fn get_prop(&self, name: &str) -> Option<&'a TemplateValue>;
-  fn slot_table_slice(&self) -> &'e [SlotVal<'e>];
-}
-impl<'a, 'e> EvalEnvOps<'a, 'e> for EvalEnv<'a, 'e> {
+impl<'a, 'e> EvalEnv<'a, 'e> {
   #[inline]
-  fn with_table(props: Props<'a>, prop_schema: Option<&'a PropSchema>, slots: &'e [SlotVal<'e>]) -> Self {
+  pub(crate) fn with_table(props: Props<'a>, prop_schema: Option<&'a PropSchema>, slots: &'e [SlotVal<'e>]) -> Self {
     Self { props, prop_schema, slots: SlotsView::Table(slots) }
   }
   #[inline]
-  fn rebind_table<'n>(&self, slots: &'n [SlotVal<'n>]) -> EvalEnv<'a, 'n> {
+  pub(crate) fn rebind_table<'n>(&self, slots: &'n [SlotVal<'n>]) -> EvalEnv<'a, 'n> {
     EvalEnv { props: self.props, prop_schema: self.prop_schema, slots: SlotsView::Table(slots) }
   }
   #[inline]
-  fn single_unschematized_prop(&self) -> Option<(&'a str, &'a TemplateValue)> {
+  pub(crate) fn single_unschematized_prop(&self) -> Option<(&'a str, &'a TemplateValue)> {
     match (self.props, self.prop_schema) {
       (Props::Single(k, v), None) => Some((k, v)),
       _ => None,
     }
   }
   #[inline]
-  fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
+  pub(crate) fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
     self.props.get(name).or_else(|| self.prop_schema.and_then(|s| s.get(name)?.as_ref()))
   }
   #[inline]
-  fn slot_table_slice(&self) -> &'e [SlotVal<'e>] {
+  pub(crate) fn slot_table_slice(&self) -> &'e [SlotVal<'e>] {
     match self.slots {
       SlotsView::Table(s) => s,
       SlotsView::Locals(_) => &[],
     }
   }
-}
-impl<'a, 'e> EvalEnv<'a, 'e> {
   #[inline]
   fn get_slot(&self, slot: u32) -> SlotVal<'e> {
     match self.slots {
@@ -405,19 +377,9 @@ pub(crate) enum FastVal<'a, 'e> {
   Local(&'e TemplateValue),
   Owned(TemplateValue),
 }
-pub(crate) trait FastValOps<'a, 'e>: Sized {
-  fn from_borrowed(v: &'a TemplateValue) -> Self;
-  fn from_local(v: &'e TemplateValue) -> Self;
-  fn is_truthy(&self) -> bool;
-  fn type_name(&self) -> &'static str;
-  fn into_cow(self) -> Cow<'e, TemplateValue>
-  where
-    'a: 'e;
-  fn field(self, field: &str, sp: SourceSpan) -> Result<Self, TemplateError>;
-}
-impl<'a, 'e> FastValOps<'a, 'e> for FastVal<'a, 'e> {
+impl<'a, 'e> FastVal<'a, 'e> {
   #[inline]
-  fn from_borrowed(v: &'a TemplateValue) -> Self {
+  pub(crate) fn from_borrowed(v: &'a TemplateValue) -> Self {
     match v {
       TemplateValue::Null => Self::Null,
       TemplateValue::Bool(b) => Self::Bool(*b),
@@ -427,7 +389,7 @@ impl<'a, 'e> FastValOps<'a, 'e> for FastVal<'a, 'e> {
     }
   }
   #[inline]
-  fn from_local(v: &'e TemplateValue) -> Self {
+  pub(crate) fn from_local(v: &'e TemplateValue) -> Self {
     match v {
       TemplateValue::Null => Self::Null,
       TemplateValue::Bool(b) => Self::Bool(*b),
@@ -437,7 +399,7 @@ impl<'a, 'e> FastValOps<'a, 'e> for FastVal<'a, 'e> {
     }
   }
   #[inline]
-  fn is_truthy(&self) -> bool {
+  pub(crate) fn is_truthy(&self) -> bool {
     match self {
       Self::Null => false,
       Self::Bool(b) => *b,
@@ -450,7 +412,7 @@ impl<'a, 'e> FastValOps<'a, 'e> for FastVal<'a, 'e> {
     }
   }
   #[inline]
-  fn type_name(&self) -> &'static str {
+  pub(crate) fn type_name(&self) -> &'static str {
     match self {
       Self::Null => "null",
       Self::Bool(_) => "bool",
@@ -463,7 +425,7 @@ impl<'a, 'e> FastValOps<'a, 'e> for FastVal<'a, 'e> {
     }
   }
   #[inline]
-  fn into_cow(self) -> Cow<'e, TemplateValue>
+  pub(crate) fn into_cow(self) -> Cow<'e, TemplateValue>
   where
     'a: 'e,
   {
@@ -479,11 +441,9 @@ impl<'a, 'e> FastValOps<'a, 'e> for FastVal<'a, 'e> {
     }
   }
   #[inline]
-  fn field(self, field: &str, sp: SourceSpan) -> Result<Self, TemplateError> {
+  pub(crate) fn field(self, field: &str, sp: SourceSpan) -> Result<Self, TemplateError> {
     fast_field(self, field, sp)
   }
-}
-impl<'a, 'e> FastVal<'a, 'e> {
   #[inline]
   fn from_owned(v: TemplateValue) -> Self {
     match v {

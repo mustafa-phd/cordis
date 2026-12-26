@@ -12,11 +12,10 @@ use cordis_ssr::{RenderOptions, TemplateValue, prepare_stream_with_options};
 use futures_util::stream::Stream;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::cache::ResolvedEntryOps;
 use crate::error::{TemplateError, VmErrorKind};
 use crate::ir::CompiledTemplate;
-use crate::render::{RenderContext, SlotErrorStore, TemplateStream, TemplateStreamOps, render_to_ssr_html_inner, render_to_string};
-use crate::service::{TemplateService, TemplateServiceOps, resolve_scoped_entry};
+use crate::render::{RenderContext, SlotErrorStore, TemplateStream, render_to_ssr_html_inner, render_to_string};
+use crate::service::{TemplateService, resolve_scoped_entry};
 
 const TEMPLATE_RENDER_TIMEOUT: Duration = Duration::from_secs(5);
 
