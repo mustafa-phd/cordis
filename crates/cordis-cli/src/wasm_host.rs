@@ -933,14 +933,9 @@ fn resolve_wasm_manifest_with_sidecar_override(
     }
   };
   let mut manifest = resolve_decl_wasm_manifest_with_sidecar(decl, effective_sidecar, sig.clone()).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
-  if !sig.is_signed() && manifest.signature.is_none() {
-    if !cli_inject.is_empty() {
-      manifest.inject.extend(cli_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned));
-      manifest.validate().map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
-    }
-    if manifest.wasi.is_none() && loader.is_some_and(|l| !l.wasi_policy().preopened_dirs.is_empty()) {
-      manifest.wasi = Some(WasmWasiPolicy::bounded_logger());
-    }
+  if !sig.is_signed() && manifest.signature.is_none() && !cli_inject.is_empty() {
+    manifest.inject.extend(cli_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned));
+    manifest.validate().map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
   }
   if let Some(ref s) = manifest.config_schema {
     validate_decl_wasm_config(name, decl.get("config"), s).map_err(|e| herr("INVALID_WASM_CONFIG", e))?;

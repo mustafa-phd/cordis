@@ -316,35 +316,11 @@ pub fn dump_yaml(value: &ConfigValue) -> String {
     _ => 64,
   };
   let mut out = String::with_capacity(est);
-  write_yaml(&mut out, value, 0);
+  write_yaml_depth(&mut out, value, 0, 0);
   if out.ends_with('\n') {
     out.pop();
   }
   out
-}
-
-#[inline]
-fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
-  let (neg, digits) = match bytes.first()? {
-    b'-' => (true, &bytes[1..]),
-    b'+' => (false, &bytes[1..]),
-    _ => (false, bytes),
-  };
-  if digits.is_empty() {
-    return None;
-  }
-  let mut acc = 0u64;
-  let limit = if neg { i64::MIN.unsigned_abs() } else { i64::MAX as u64 };
-  for &b in digits {
-    if !b.is_ascii_digit() {
-      return None;
-    }
-    acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    if acc > limit {
-      return None;
-    }
-  }
-  Some(if neg { if acc == i64::MIN.unsigned_abs() { i64::MIN } else { -(acc as i64) } } else { acc as i64 })
 }
 
 #[inline]
@@ -353,7 +329,6 @@ fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
   if bytes.is_empty() {
     return Some(ConfigValue::Null);
   }
-  let first = bytes[0];
   if bytes.len() <= 5 {
     match s {
       "~" | "null" | "Null" | "NULL" => return Some(ConfigValue::Null),
@@ -365,6 +340,7 @@ fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
       _ => {}
     }
   }
+  let first = bytes[0];
   if !matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.') {
     return None;
   }
@@ -379,19 +355,14 @@ fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
   for (i, &b) in bytes.iter().enumerate() {
     match b {
       b'0'..=b'9' => {}
-      b'.' => {
-        dots += 1;
-        if dots > 1 {
-          return None;
-        }
-      }
+      b'.' if dots == 0 => dots = 1,
       b'e' | b'E' => has_exp = true,
       b'+' | b'-' if i == 0 || has_exp => {}
       _ => return None,
     }
   }
   if dots == 0 && !has_exp {
-    return parse_i64_fast(bytes).map(ConfigValue::Int);
+    return s.parse::<i64>().ok().map(ConfigValue::Int);
   }
   s.parse::<f64>().ok().filter(|v| v.is_finite()).map(ConfigValue::Float)
 }
@@ -451,34 +422,30 @@ fn push_val(val: ConfigValue, stack: &mut [Frame], root: &mut Option<ConfigValue
 }
 
 fn subtree_node_count(val: &ConfigValue, cap: usize) -> usize {
-  fn walk(v: &ConfigValue, acc: &mut usize, cap: usize) {
-    if *acc >= cap {
-      return;
-    }
-    *acc += 1;
-    match v {
-      ConfigValue::Array(a) => {
-        for item in a {
-          walk(item, acc, cap);
-          if *acc >= cap {
-            return;
-          }
-        }
-      }
-      ConfigValue::Object(m) => {
-        for (_, item) in m {
-          walk(item, acc, cap);
-          if *acc >= cap {
-            return;
-          }
-        }
-      }
-      _ => {}
-    }
+  if cap == 0 {
+    return 0;
   }
-  let mut count = 0usize;
-  walk(val, &mut count, cap);
-  count
+  let mut acc = 1;
+  match val {
+    ConfigValue::Array(a) => {
+      for item in a {
+        acc += subtree_node_count(item, cap - acc);
+        if acc >= cap {
+          return cap;
+        }
+      }
+    }
+    ConfigValue::Object(m) => {
+      for (_, item) in m {
+        acc += subtree_node_count(item, cap - acc);
+        if acc >= cap {
+          return cap;
+        }
+      }
+    }
+    _ => {}
+  }
+  acc
 }
 
 fn tag_sfx(tag: Option<&saphyr_parser::Tag>) -> Option<&str> {
@@ -596,10 +563,6 @@ const SPACES: &str = "                                                          
 
 #[inline]
 fn push_indent(out: &mut String, mut n: usize) {
-  if n <= SPACES.len() {
-    out.push_str(&SPACES[..n]);
-    return;
-  }
   while n > 0 {
     let chunk = n.min(SPACES.len());
     out.push_str(&SPACES[..chunk]);
@@ -722,10 +685,6 @@ fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
     ConfigValue::Array(_) => out.push_str("[]"),
     ConfigValue::Object(_) => out.push_str("{}"),
   }
-}
-
-fn write_yaml(out: &mut String, val: &ConfigValue, indent: usize) {
-  write_yaml_depth(out, val, indent, 0);
 }
 
 fn write_yaml_kv(out: &mut String, k: &str, v: &ConfigValue, child_indent: usize, depth: usize) {
