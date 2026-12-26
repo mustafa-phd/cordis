@@ -1,6 +1,6 @@
 use crate::{
   error::SsrError,
-  escape::{escape_text, write_attr, write_escaped_attr, write_escaped_text},
+  escape::{escape_text, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_text},
   head::{AttrCollector, HeadCollector, HeadKeySet, SmallStringSet, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, Island, raw},
   response::{
@@ -55,13 +55,13 @@ impl Future for PendingBoundary {
 const IN_FLIGHT_SMALL_CAP: usize = 16;
 
 enum InFlight {
-  Small(Vec<PendingBoundary>),
+  Small(VecDeque<PendingBoundary>),
   Large(FuturesUnordered<PendingBoundary>),
 }
 
 impl Default for InFlight {
   fn default() -> Self {
-    Self::Small(Vec::new())
+    Self::Small(VecDeque::new())
   }
 }
 
@@ -77,7 +77,7 @@ impl InFlight {
   }
   fn push(&mut self, item: PendingBoundary) {
     match self {
-      Self::Small(v) if v.len() < IN_FLIGHT_SMALL_CAP => v.push(item),
+      Self::Small(v) if v.len() < IN_FLIGHT_SMALL_CAP => v.push_back(item),
       Self::Small(v) => {
         let f = FuturesUnordered::new();
         for b in v.drain(..) {
@@ -97,7 +97,11 @@ impl InFlight {
         }
         for i in 0..v.len() {
           if let Poll::Ready(res) = Pin::new(&mut v[i]).poll(cx) {
-            v.swap_remove(i);
+            if i == 0 {
+              v.pop_front();
+            } else {
+              v.remove(i);
+            }
             return Poll::Ready(Some(res));
           }
         }
@@ -251,15 +255,32 @@ fn make_to(opts: &RenderOptions) -> To {
 }
 
 #[derive(Default)]
-struct HeadState {
-  hoisted: HeadCollector,
+struct HeadShell {
   pre: Option<String>,
   close_tag: Option<&'static str>,
+  html_span: Option<(usize, usize)>,
+  body_open: Option<String>,
+  body_span: Option<(usize, usize)>,
+}
+
+impl HeadShell {
+  fn byte_len(&self) -> usize {
+    self.pre.as_ref().map_or(0, String::len).saturating_add(self.close_tag.map_or(0, |t| t.len() + 3)).saturating_add(self.body_open.as_ref().map_or(0, String::len))
+  }
+  fn is_some(&self) -> bool {
+    self.pre.is_some() || self.close_tag.is_some() || self.body_open.is_some()
+  }
+}
+
+#[derive(Default)]
+struct HeadState {
+  hoisted: HeadCollector,
+  shell: HeadShell,
 }
 
 impl HeadState {
   fn pre_len(&self) -> usize {
-    self.pre.as_ref().map_or(0, String::len).saturating_add(self.close_tag.map_or(0, |t| t.len() + 3))
+    self.shell.byte_len()
   }
   #[inline]
   fn extend_root_attrs(&mut self, is_body: bool, attrs: Attrs) {
@@ -270,16 +291,30 @@ impl HeadState {
     }
   }
   #[inline]
+  fn record_root_open(&mut self, is_body: bool, attr_start: usize, attr_end: usize, out: &mut String, budget: Option<&mut WalkBudget>) {
+    if !is_body {
+      if self.shell.pre.is_none() && self.shell.html_span.is_none() {
+        self.shell.html_span = Some((attr_start, attr_end));
+      }
+    } else if self.shell.pre.is_some() && self.shell.body_open.is_none() && out.len() <= 256 {
+      if let Some(b) = budget {
+        b.add_base_bytes(out.len());
+      }
+      self.shell.body_open = Some(take_prefix_keeping_cap(out));
+      self.shell.body_span = Some((attr_start, attr_end));
+    }
+  }
+  #[inline]
   fn capture_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: Option<&mut WalkBudget>, defer_close: bool) {
     self.hoisted.extend(ch);
-    if self.pre.is_none() {
+    if self.shell.pre.is_none() {
       if let Some(b) = budget {
         let extra = if defer_close { tag.len() + 3 } else { 0 };
         b.add_base_bytes(out.len().saturating_add(extra));
       }
-      self.pre = Some(take_prefix_keeping_cap(out));
+      self.shell.pre = Some(take_prefix_keeping_cap(out));
       if defer_close {
-        self.close_tag = Some(tag);
+        self.shell.close_tag = Some(tag);
         return;
       }
     }
@@ -497,50 +532,52 @@ fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> usize {
 }
 
 #[inline]
+fn write_one_elem_attr(n: &str, v: &str, out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
+  let val = match classify_attr(n) {
+    AttrKind::Blocked => return true,
+    AttrKind::DomId if is_blocked_fragment_id(v) => return true,
+    AttrKind::Url => sanitize_url_slice(v),
+    AttrKind::Style => {
+      let Some(s) = sanitize_style_attr(v) else { return true };
+      s
+    }
+    AttrKind::DomId | AttrKind::Normal => v,
+    AttrKind::Srcset => {
+      if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(4)) {
+        return false;
+      }
+      out.reserve(n.len() + v.len() + 4);
+      out.push(' ');
+      out.push_str(n);
+      out.push_str("=\"");
+      if visit_sanitized_srcset_attr::<()>(v, |seg| {
+        if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(seg.len()).saturating_add(1)) {
+          return Err(());
+        }
+        write_escaped_attr(seg, out);
+        Ok(())
+      })
+      .is_err()
+      {
+        return false;
+      }
+      out.push('"');
+      return budget.check_bytes(prefix_len.saturating_add(out.len()));
+    }
+  };
+  let before = out.len();
+  let min_end = prefix_len.saturating_add(before).saturating_add(n.len()).saturating_add(val.len()).saturating_add(4);
+  if !budget.check_bytes(min_end) {
+    return false;
+  }
+  write_attr(out, n, val);
+  !(out.len() > before + n.len() + val.len() + 4 && !budget.check_bytes(prefix_len.saturating_add(out.len())))
+}
+
+#[inline]
 fn write_elem_attrs(attrs: &[(Cow<'static, str>, Cow<'static, str>)], out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
   for (n, v) in attrs {
-    let val = match classify_attr(n) {
-      AttrKind::Blocked => continue,
-      AttrKind::DomId if is_blocked_fragment_id(v) => continue,
-      AttrKind::Url => sanitize_url_slice(v),
-      AttrKind::Style => {
-        let Some(s) = sanitize_style_attr(v) else { continue };
-        s
-      }
-      AttrKind::DomId | AttrKind::Normal => v.as_ref(),
-      AttrKind::Srcset => {
-        if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(4)) {
-          return false;
-        }
-        out.reserve(n.len() + v.len() + 4);
-        out.push(' ');
-        out.push_str(n);
-        out.push_str("=\"");
-        if visit_sanitized_srcset_attr::<()>(v, |seg| {
-          if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(seg.len()).saturating_add(1)) {
-            return Err(());
-          }
-          write_escaped_attr(seg, out);
-          Ok(())
-        })
-        .is_err()
-        {
-          return false;
-        }
-        out.push('"');
-        if !budget.check_bytes(prefix_len.saturating_add(out.len())) {
-          return false;
-        }
-        continue;
-      }
-    };
-    let before = out.len();
-    let min_end = prefix_len.saturating_add(before).saturating_add(n.len()).saturating_add(val.len()).saturating_add(4);
-    if !budget.check_bytes(min_end) {
-      return false;
-    }
-    write_attr(out, n, val);
-    if out.len() > before + n.len() + val.len() + 4 && !budget.check_bytes(prefix_len.saturating_add(out.len())) {
+    if !write_one_elem_attr(n, v, out, prefix_len, budget) {
       return false;
     }
   }
@@ -583,7 +620,7 @@ impl TmplSink for NoTmpl {
 
 struct WithTmpl<'a> {
   state: &'a mut TemplateScanState,
-  scratch: String,
+  scratch: &'a mut String,
 }
 
 impl TmplSink for WithTmpl<'_> {
@@ -607,10 +644,10 @@ impl TmplSink for WithTmpl<'_> {
       write_fn(out, 0)
     } else {
       self.scratch.clear();
-      if !write_fn(&mut self.scratch, out.len()) {
+      if !write_fn(self.scratch, out.len()) {
         return false;
       }
-      self.state.push_raw(&self.scratch, out);
+      self.state.push_raw(self.scratch, out);
       true
     }
   }
@@ -635,10 +672,12 @@ trait WalkMode {
   fn track_rawtext(&self) -> bool;
   fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>>;
   fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget);
+  fn on_root_open(&mut self, _is_body: bool, _attr_start: usize, _attr_end: usize, _out: &mut String, _budget: &mut WalkBudget) {}
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool;
   fn on_async<T: TmplSink>(
     &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)>;
+  fn on_end_slot(&mut self) {}
 }
 
 struct OooWalk<'a, 'b> {
@@ -671,6 +710,12 @@ impl WalkMode for OooWalk<'_, '_> {
     }
   }
   #[inline]
+  fn on_root_open(&mut self, is_body: bool, attr_start: usize, attr_end: usize, out: &mut String, budget: &mut WalkBudget) {
+    if let Some(hs) = self.head.as_deref_mut() {
+      hs.record_root_open(is_body, attr_start, attr_end, out, Some(budget));
+    }
+  }
+  #[inline]
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
     let Some(hs) = self.head.as_deref_mut() else { return false };
     hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), false);
@@ -690,6 +735,112 @@ impl WalkMode for OooWalk<'_, '_> {
       None
     };
     Some((fb_node, slot_id))
+  }
+}
+
+enum OooPart {
+  Html(String),
+  Blocking(u64),
+  Head(Vec<Html>),
+  RootAttrs(bool, Attrs),
+}
+
+struct BlockingOooWalk<'a> {
+  head: Option<&'a mut HeadState>,
+  parts: &'a mut Vec<OooPart>,
+  blocking_pend: &'a mut Vec<PendItem>,
+  suspense_pend: &'a mut Vec<PendItem>,
+  nid: &'a mut u64,
+  fb_depth: usize,
+}
+
+impl BlockingOooWalk<'_> {
+  #[inline]
+  fn flush_out(&mut self, out: &mut String, budget: &mut WalkBudget) {
+    if !out.is_empty() {
+      budget.add_base_bytes(out.len());
+      self.parts.push(OooPart::Html(take_prefix_keeping_cap(out)));
+    }
+  }
+}
+
+impl WalkMode for BlockingOooWalk<'_> {
+  #[inline]
+  fn track_rawtext(&self) -> bool {
+    true
+  }
+  #[inline]
+  fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>> {
+    if !self.parts.is_empty() || self.head.is_none() {
+      self.flush_out(out, budget);
+      self.parts.push(OooPart::Head(v));
+      None
+    } else if let Some(hs) = self.head.as_deref_mut() {
+      hs.hoisted.extend(v);
+      None
+    } else {
+      None
+    }
+  }
+  #[inline]
+  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget) {
+    if !self.parts.is_empty() || self.head.is_none() {
+      self.flush_out(out, budget);
+      self.parts.push(OooPart::RootAttrs(is_body, attrs));
+    } else if let Some(hs) = self.head.as_deref_mut() {
+      hs.extend_root_attrs(is_body, attrs);
+    }
+  }
+  #[inline]
+  fn on_root_open(&mut self, is_body: bool, attr_start: usize, attr_end: usize, out: &mut String, budget: &mut WalkBudget) {
+    if self.parts.is_empty()
+      && let Some(hs) = self.head.as_deref_mut()
+    {
+      hs.record_root_open(is_body, attr_start, attr_end, out, Some(budget));
+    }
+  }
+  #[inline]
+  fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    if !self.parts.is_empty() {
+      return false;
+    }
+    let Some(hs) = self.head.as_deref_mut() else { return false };
+    hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), false);
+    true
+  }
+  #[inline]
+  fn on_async<T: TmplSink>(
+    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    if fb_node.is_none() && self.fb_depth == 0 {
+      if !budget.check_suspense(*self.nid) {
+        return None;
+      }
+      let id = *self.nid;
+      *self.nid += 1;
+      self.blocking_pend.push((id, err_fb.map(|b| *b), content));
+      self.flush_out(out, budget);
+      self.parts.push(OooPart::Blocking(id));
+      return None;
+    }
+    let slot_id = if budget.rawtext_depth == 0 {
+      if !budget.check_suspense(*self.nid) {
+        return None;
+      }
+      let id = *self.nid;
+      *self.nid += 1;
+      self.suspense_pend.push((id, err_fb.map(|b| *b), content));
+      emit_suspense_placeholder(tmpl, out, id);
+      self.fb_depth += 1;
+      Some(id)
+    } else {
+      None
+    };
+    Some((fb_node, slot_id))
+  }
+  #[inline]
+  fn on_end_slot(&mut self) {
+    self.fb_depth = self.fb_depth.saturating_sub(1);
   }
 }
 
@@ -769,6 +920,12 @@ impl WalkMode for SyncOrAsyncWalk {
     }
   }
   #[inline]
+  fn on_root_open(&mut self, is_body: bool, attr_start: usize, attr_end: usize, out: &mut String, budget: &mut WalkBudget) {
+    if !self.in_order && self.hoist_head {
+      self.hs.record_root_open(is_body, attr_start, attr_end, out, Some(budget));
+    }
+  }
+  #[inline]
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
     if self.in_order {
       push_seg(&mut self.segs, out, Seg::HeadTag(tag, std::mem::take(ch)), budget);
@@ -819,6 +976,7 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
 
   #[inline]
   fn emit_end_slot(&mut self, id: u64) {
+    self.mode.on_end_slot();
     self.tmpl.emit(self.out, TemplateScanState::is_root_html_data, |o, _| {
       o.reserve(36);
       o.push_str("<!--/cordis-s-");
@@ -861,7 +1019,7 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
   #[inline]
   fn reserve_children(&mut self, len: usize) {
     if len >= 8 {
-      let est = len.saturating_mul(32).min(65536).min(self.budget.limit.saturating_sub(self.out.len()));
+      let est = len.saturating_mul(128).min(512 * 1024).min(self.budget.limit.saturating_sub(self.out.len()));
       self.out.reserve(est);
     }
   }
@@ -919,6 +1077,8 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
         }
         let skip_close = T::HAS_TMPL && flags.is_plaintext() && self.tmpl.is_html_data();
         let auto_nonce = self.nonce.filter(|_| (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) && !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
+        let track_root = !T::HAS_TMPL && (flags.is_html() || flags.is_body());
+        let attr_start = if track_root { self.out.len() + 1 + tag.len() } else { 0 };
         let ok = self.tmpl.emit(
           self.out,
           |s| !flags.is_special_tmpl() && s.is_root_html_data(),
@@ -944,6 +1104,10 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
         );
         if !ok || self.budget.err.is_some() {
           return;
+        }
+        if track_root {
+          let attr_end = self.out.len() - 1;
+          self.mode.on_root_open(flags.is_body(), attr_start, attr_end, self.out, self.budget);
         }
         if !flags.is_void() {
           if flags.is_head() && !T::HAS_TMPL && self.mode.on_head_tag(tag, ch, self.out, self.budget) {
@@ -1067,41 +1231,119 @@ fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink>(nodes:
 }
 
 #[inline]
-fn walk_with_mode<I: IntoIterator<Item = Html>, M: WalkMode>(nodes: I, target: WalkTarget<'_>, mode: &mut M, tmpl: Option<&mut TemplateScanState>) {
+fn walk_with_mode<I: IntoIterator<Item = Html>, M: WalkMode>(nodes: I, target: WalkTarget<'_>, mode: &mut M, tmpl: Option<(&mut TemplateScanState, &mut String)>) {
   match tmpl {
-    Some(state) => walk_with_sink(nodes, target, mode, WithTmpl { state, scratch: String::new() }),
+    Some((state, scratch)) => walk_with_sink(nodes, target, mode, WithTmpl { state, scratch }),
     None => walk_with_sink(nodes, target, mode, NoTmpl),
   }
 }
 
 #[inline]
-fn walk_v<I: IntoIterator<Item = Html>>(v: I, target: WalkTarget<'_>, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>) {
+fn walk_v<I: IntoIterator<Item = Html>>(v: I, target: WalkTarget<'_>, h: Option<&mut HeadState>, t: Option<(&mut TemplateScanState, &mut String)>, p: Option<&mut Pend>) {
   let mut mode = OooWalk { head: h, pend: p };
   walk_with_mode(v, target, &mut mode, t);
 }
 
-fn parse_open_tag_attrs(attr_str: &str, dst: &mut AttrCollector) {
-  for_each_html_attr(attr_str, |name, val| {
-    let decoded = match val {
-      Some(v) => Cow::Owned(decode_entities(v).into_owned()),
-      None => Cow::Borrowed(""),
-    };
-    dst.push(Cow::Owned(name.to_owned()), decoded);
-    false
-  });
+#[inline]
+fn push_lower_attr_name(out: &mut String, name: &str) {
+  if name.bytes().any(|b| b.is_ascii_uppercase()) {
+    for &b in name.as_bytes() {
+      out.push(b.to_ascii_lowercase() as char);
+    }
+  } else {
+    out.push_str(name);
+  }
 }
 
 fn splice_one_root_tag(html: &mut String, (start, end): (usize, usize), hoisted: &AttrCollector, max_output_bytes: Option<usize>) -> Result<(), SsrError> {
-  let mut merged = AttrCollector::default();
-  parse_open_tag_attrs(&html[start..end], &mut merged);
-  for (k, v) in hoisted.as_slice() {
-    merged.push(k.clone(), v.clone());
-  }
+  let existing = &html[start..end];
+  let mut raw_attrs: Vec<(&str, Cow<'_, str>)> = Vec::new();
+  for_each_html_attr(existing, |name, val| {
+    let raw_val = val.unwrap_or("");
+    if let Some((_, prev)) = raw_attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+      if name.eq_ignore_ascii_case("class") {
+        if !raw_val.is_empty() {
+          if prev.is_empty() {
+            *prev = Cow::Borrowed(raw_val);
+          } else {
+            let s = prev.to_mut();
+            s.push(' ');
+            s.push_str(raw_val);
+          }
+        }
+      } else {
+        *prev = Cow::Borrowed(raw_val);
+      }
+    } else {
+      raw_attrs.push((name, Cow::Borrowed(raw_val)));
+    }
+    false
+  });
+  let hoisted_slice = hoisted.as_slice();
+  let mut used = vec![false; hoisted_slice.len()];
   let base = html.len().saturating_sub(end - start);
   let mut budget = WalkBudget::new(base, max_output_bytes, None);
   let mut rendered = String::with_capacity(end - start + 32);
-  if !write_elem_attrs(merged.as_slice(), &mut rendered, 0, &mut budget) {
-    return Err(budget.err.unwrap_or_else(|| SsrError::Limit("max output bytes exceeded".into())));
+  for (raw_name, raw_val) in &raw_attrs {
+    let kind = classify_attr(raw_name);
+    if kind == AttrKind::Blocked {
+      continue;
+    }
+    let hoisted_idx = hoisted_slice.iter().position(|(k, _)| k.eq_ignore_ascii_case(raw_name));
+    if raw_name.eq_ignore_ascii_case("class")
+      && let Some(hi) = hoisted_idx
+    {
+      used[hi] = true;
+      let hv = hoisted_slice[hi].1.as_ref();
+      let min_end = rendered.len().saturating_add(9).saturating_add(raw_val.len()).saturating_add(hv.len());
+      if !budget.check_bytes(min_end) {
+        return Err(budget.err.unwrap_or_else(|| SsrError::Limit("max output bytes exceeded".into())));
+      }
+      rendered.push_str(" class=\"");
+      write_escaped_attr_preserving_entities(raw_val, &mut rendered);
+      if !raw_val.is_empty() && !hv.is_empty() {
+        rendered.push(' ');
+      }
+      write_escaped_attr(hv, &mut rendered);
+      rendered.push('"');
+      if !budget.check_bytes(rendered.len()) {
+        return Err(budget.err.unwrap_or_else(|| SsrError::Limit("max output bytes exceeded".into())));
+      }
+      continue;
+    }
+    if let Some(hi) = hoisted_idx {
+      used[hi] = true;
+      let (hk, hv) = &hoisted_slice[hi];
+      if !write_one_elem_attr(hk, hv, &mut rendered, 0, &mut budget) {
+        return Err(budget.err.unwrap_or_else(|| SsrError::Limit("max output bytes exceeded".into())));
+      }
+      continue;
+    }
+    if kind == AttrKind::Normal {
+      let min_end = rendered.len().saturating_add(raw_name.len()).saturating_add(raw_val.len()).saturating_add(4);
+      if !budget.check_bytes(min_end) {
+        return Err(budget.err.unwrap_or_else(|| SsrError::Limit("max output bytes exceeded".into())));
+      }
+      rendered.push(' ');
+      push_lower_attr_name(&mut rendered, raw_name);
+      rendered.push_str("=\"");
+      write_escaped_attr_preserving_entities(raw_val, &mut rendered);
+      rendered.push('"');
+      if !budget.check_bytes(rendered.len()) {
+        return Err(budget.err.unwrap_or_else(|| SsrError::Limit("max output bytes exceeded".into())));
+      }
+    } else {
+      let decoded = decode_entities(raw_val);
+      let lower_name = if raw_name.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(raw_name.to_ascii_lowercase()) } else { Cow::Borrowed(*raw_name) };
+      if !write_one_elem_attr(&lower_name, &decoded, &mut rendered, 0, &mut budget) {
+        return Err(budget.err.unwrap_or_else(|| SsrError::Limit("max output bytes exceeded".into())));
+      }
+    }
+  }
+  for (hi, (hk, hv)) in hoisted_slice.iter().enumerate() {
+    if !used[hi] && !write_one_elem_attr(hk, hv, &mut rendered, 0, &mut budget) {
+      return Err(budget.err.unwrap_or_else(|| SsrError::Limit("max output bytes exceeded".into())));
+    }
   }
   html.replace_range(start..end, &rendered);
   Ok(())
@@ -1137,31 +1379,32 @@ fn merge_unspliced(mut prev: AttrCollector, next: AttrCollector) -> AttrCollecto
   }
 }
 
-fn write_root_attr_tpl(prefix: &str, id: u64, attrs: &AttrCollector, out: &mut String, budget: &mut WalkBudget) {
+fn write_root_attr_tpl(prefix: &str, id: u64, attrs: &AttrCollector, out: &mut String, scratch: &mut String, budget: &mut WalkBudget) {
   if attrs.is_empty() {
     return;
   }
-  let mut rendered = String::new();
-  if !write_elem_attrs(attrs.as_slice(), &mut rendered, out.len(), budget) || rendered.is_empty() {
+  scratch.clear();
+  if !write_elem_attrs(attrs.as_slice(), scratch, out.len(), budget) || scratch.is_empty() {
     return;
   }
-  out.reserve(prefix.len() + rendered.len() + 48);
+  out.reserve(prefix.len() + scratch.len() + 48);
   out.push_str("<template id=\"");
   out.push_str(prefix);
   push_u64(out, id);
   out.push_str("\"><i");
-  out.push_str(&rendered);
+  out.push_str(scratch);
   out.push_str("></i></template>");
   budget.check_bytes(out.len());
 }
 
-fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head: String, mut post: String, extra: usize) -> String {
+fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head: String, body_open: Option<String>, mut post: String, extra: usize) -> String {
+  let bo = body_open.as_deref().unwrap_or("");
   match pre {
     Some(mut p) => {
       let close_len = close_tag.map_or(0, |t| t.len() + 3);
-      let prefix_len = p.len() + head.len() + close_len;
+      let prefix_len = p.len() + head.len() + close_len + bo.len();
       if post.capacity() >= prefix_len + post.len() + extra {
-        if head.is_empty() && close_tag.is_none() {
+        if head.is_empty() && close_tag.is_none() && bo.is_empty() {
           post.insert_str(0, &p);
           return post;
         }
@@ -1180,24 +1423,28 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
             buf[n] = b'>';
             n += 1;
           }
+          buf[n..n + bo.len()].copy_from_slice(bo.as_bytes());
+          n += bo.len();
           if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
             post.insert_str(0, prefix);
             return post;
           }
         }
-        p.reserve(head.len() + close_len);
+        p.reserve(head.len() + close_len + bo.len());
         p.push_str(&head);
         if let Some(tag) = close_tag {
           p.extend(["</", tag, ">"]);
         }
+        p.push_str(bo);
         post.insert_str(0, &p);
         return post;
       }
-      p.reserve_exact(head.len() + close_len + post.len() + extra);
+      p.reserve_exact(head.len() + close_len + bo.len() + post.len() + extra);
       p.push_str(&head);
       if let Some(tag) = close_tag {
         p.extend(["</", tag, ">"]);
       }
+      p.push_str(bo);
       p.push_str(&post);
       p
     }
@@ -1230,6 +1477,77 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
   }
 }
 
+fn assemble_head_chunks(pre: Option<String>, close_tag: Option<&'static str>, head: String, body_open: Option<String>, chunks: Vec<String>, total_body: usize, extra: usize) -> String {
+  if pre.is_none() && !head.is_empty() {
+    let mut post = String::with_capacity(total_body + head.len() + extra);
+    for c in chunks {
+      post.push_str(&c);
+    }
+    return assemble_head(None, None, head, None, post, extra);
+  }
+  let close_len = close_tag.map_or(0, |t| t.len() + 3);
+  let bo = body_open.as_deref().unwrap_or("");
+  let mut out = match pre {
+    Some(mut p) => {
+      p.reserve_exact(head.len() + close_len + bo.len() + total_body + extra);
+      p.push_str(&head);
+      if let Some(tag) = close_tag {
+        p.extend(["</", tag, ">"]);
+      }
+      p.push_str(bo);
+      p
+    }
+    None => String::with_capacity(total_body + extra),
+  };
+  for c in chunks {
+    out.push_str(&c);
+  }
+  out
+}
+
+fn assemble_with_root_attrs(
+  shell: HeadShell, head_html: String, post: String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, extra: usize, max_output_bytes: Option<usize>,
+) -> Result<(String, bool, bool), SsrError> {
+  assemble_with_root_attrs_chunks(shell, head_html, post, Vec::new(), 0, html_attrs, body_attrs, extra, max_output_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_with_root_attrs_chunks(
+  shell: HeadShell, head_html: String, post: String, chunks: Vec<String>, total_chunks: usize, html_attrs: &AttrCollector, body_attrs: &AttrCollector, extra: usize, max_output_bytes: Option<usize>,
+) -> Result<(String, bool, bool), SsrError> {
+  let HeadShell { mut pre, close_tag, html_span, mut body_open, body_span } = shell;
+  let body_len = if chunks.is_empty() { post.len() } else { total_chunks };
+  let total_without_pre = head_html.len() + close_tag.map_or(0, |t| t.len() + 3) + body_open.as_ref().map_or(0, String::len) + body_len;
+  let mut html_spliced = false;
+  if !html_attrs.is_empty()
+    && let (Some(p), Some(span)) = (pre.as_mut(), html_span)
+  {
+    let pre_max = max_output_bytes.map(|m| m.saturating_sub(total_without_pre));
+    splice_one_root_tag(p, span, html_attrs, pre_max)?;
+    html_spliced = true;
+  }
+  let mut body_spliced = false;
+  if !body_attrs.is_empty()
+    && let (Some(bo), Some(span)) = (body_open.as_mut(), body_span)
+  {
+    let total_without_bo = pre.as_ref().map_or(0, String::len) + head_html.len() + close_tag.map_or(0, |t| t.len() + 3) + body_len;
+    let bo_max = max_output_bytes.map(|m| m.saturating_sub(total_without_bo));
+    splice_one_root_tag(bo, span, body_attrs, bo_max)?;
+    body_spliced = true;
+  }
+  let mut res =
+    if chunks.is_empty() { assemble_head(pre, close_tag, head_html, body_open, post, extra) } else { assemble_head_chunks(pre, close_tag, head_html, body_open, chunks, total_chunks, extra) };
+  let need_html = !html_attrs.is_empty() && !html_spliced;
+  let need_body = !body_attrs.is_empty() && !body_spliced;
+  if need_html || need_body {
+    let empty = AttrCollector::default();
+    let (hs, bs) = splice_root_attrs(&mut res, if need_html { html_attrs } else { &empty }, if need_body { body_attrs } else { &empty }, max_output_bytes)?;
+    html_spliced |= hs;
+    body_spliced |= bs;
+  }
+  Ok((res, html_spliced, body_spliced))
+}
+
 fn write_script_open(out: &mut String, nonce: Option<&str>) {
   out.push_str("<script");
   if let Some(n) = nonce {
@@ -1256,8 +1574,7 @@ fn island_runtime_extra(has_island: bool, nonce: Option<&str>) -> usize {
 }
 
 struct SyncHtmlParts<'a> {
-  pre: Option<String>,
-  close_tag: Option<&'static str>,
+  shell: HeadShell,
   head_html: String,
   body: String,
   html_attrs: &'a AttrCollector,
@@ -1269,9 +1586,8 @@ struct SyncHtmlParts<'a> {
 }
 
 fn finalize_sync_html(parts: SyncHtmlParts<'_>) -> Result<String, SsrError> {
-  let SyncHtmlParts { pre, close_tag, head_html, body, html_attrs, body_attrs, has_island, nonce, nonce_policy, max_output_bytes } = parts;
-  let mut res = assemble_head(pre, close_tag, head_html, body, island_runtime_extra(has_island, nonce));
-  splice_root_attrs(&mut res, html_attrs, body_attrs, max_output_bytes)?;
+  let SyncHtmlParts { shell, head_html, body, html_attrs, body_attrs, has_island, nonce, nonce_policy, max_output_bytes } = parts;
+  let (mut res, _, _) = assemble_with_root_attrs(shell, head_html, body, html_attrs, body_attrs, island_runtime_extra(has_island, nonce), max_output_bytes)?;
   maybe_append_island_runtime(&mut res, has_island, nonce, nonce_policy)?;
   check_max_bytes(res.len(), max_output_bytes)?;
   Ok(res)
@@ -1293,7 +1609,7 @@ fn maybe_append_island_runtime(html: &mut String, has_island: bool, nonce: Optio
   Ok(())
 }
 
-fn write_template<I>(write_open: impl FnOnce(&mut String), nodes: I, target: WalkTarget<'_>, head: Option<&mut HeadState>, p: Option<&mut Pend>)
+fn write_template<I>(write_open: impl FnOnce(&mut String), nodes: I, target: WalkTarget<'_>, head: Option<&mut HeadState>, p: Option<&mut Pend>, scratch: &mut String)
 where
   I: IntoIterator<Item = Html>,
   I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
@@ -1301,7 +1617,7 @@ where
   let WalkTarget { out, has_island, nonce, budget } = target;
   write_open(out);
   let mut state = TemplateScanState::default();
-  walk_v(nodes, WalkTarget { out, has_island, nonce, budget }, head, Some(&mut state), p);
+  walk_v(nodes, WalkTarget { out, has_island, nonce, budget }, head, Some((&mut state, scratch)), p);
   if budget.err.is_some() {
     return;
   }
@@ -1309,10 +1625,10 @@ where
   out.push_str("</template>");
 }
 
-fn write_root_attr_tpls(id: u64, html_attrs: &AttrCollector, body_attrs: &AttrCollector, out: &mut String, budget: &mut WalkBudget) {
-  write_root_attr_tpl("cordis-ha-", id, html_attrs, out, budget);
+fn write_root_attr_tpls(id: u64, html_attrs: &AttrCollector, body_attrs: &AttrCollector, out: &mut String, scratch: &mut String, budget: &mut WalkBudget) {
+  write_root_attr_tpl("cordis-ha-", id, html_attrs, out, scratch, budget);
   if budget.err.is_none() {
-    write_root_attr_tpl("cordis-ba-", id, body_attrs, out, budget);
+    write_root_attr_tpl("cordis-ba-", id, body_attrs, out, scratch, budget);
   }
 }
 
@@ -1458,13 +1774,13 @@ struct OooMode {
   tail: Option<String>,
   open: String,
   act: SlotBitSet,
+  tmpl_scratch: String,
 }
 
 struct HeadFlushPending {
   hq: VecDeque<Seg>,
   head_html: String,
-  pre: Option<String>,
-  close_tag: Option<&'static str>,
+  shell: HeadShell,
   html_attrs: AttrCollector,
   body_attrs: AttrCollector,
   is_final: bool,
@@ -1494,6 +1810,7 @@ struct InOrderMode {
   buffered_bytes: usize,
   limit_err: Option<SsrError>,
   head_flush: Option<HeadFlushPending>,
+  tmpl_scratch: String,
 }
 
 impl InOrderMode {
@@ -1526,8 +1843,8 @@ impl InOrderMode {
 }
 
 enum PreparedHeadFlush {
-  Ready { pre: Option<String>, close_tag: Option<&'static str>, html_attrs: AttrCollector, body_attrs: AttrCollector, head_html: String },
-  Pending { pre: Option<String>, close_tag: Option<&'static str>, html_attrs: AttrCollector, body_attrs: AttrCollector, hq: VecDeque<Seg> },
+  Ready { shell: HeadShell, html_attrs: AttrCollector, body_attrs: AttrCollector, head_html: String },
+  Pending { shell: HeadShell, html_attrs: AttrCollector, body_attrs: AttrCollector, hq: VecDeque<Seg> },
 }
 
 type HeadFlushResult = Result<(Option<String>, bool, Option<(u64, SsrError)>), SsrError>;
@@ -1570,11 +1887,21 @@ impl StreamEngine {
   }
 
   fn init_ooo(mut html: Html, opts: &RenderOptions, start_id: u64, to: To) -> Self {
-    let fail = |e| Self { core: StreamCore::default(), mode: EngineMode::Ooo(OooMode { queued: Some(Err(e)), tail: None, open: String::new(), act: SlotBitSet::default() }) };
+    let fail =
+      |e| Self { core: StreamCore::default(), mode: EngineMode::Ooo(OooMode { queued: Some(Err(e)), tail: None, open: String::new(), act: SlotBitSet::default(), tmpl_scratch: String::new() }) };
     if let Html::Raw(ref mut s) = html {
       let mut core = StreamCore::new(opts, start_id, false, to);
       return match core.account_bytes(s.len()) {
-        Ok(()) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!s.is_empty()).then(|| Ok(std::mem::take(s).into_owned())), tail: None, open: String::new(), act: SlotBitSet::default() }) },
+        Ok(()) => Self {
+          core,
+          mode: EngineMode::Ooo(OooMode {
+            queued: (!s.is_empty()).then(|| Ok(std::mem::take(s).into_owned())),
+            tail: None,
+            open: String::new(),
+            act: SlotBitSet::default(),
+            tmpl_scratch: String::new(),
+          }),
+        },
         Err(e) => fail(e),
       };
     }
@@ -1585,12 +1912,25 @@ impl StreamEngine {
     if let Some(e) = budget.err.take() {
       return fail(e);
     }
+    Self::finish_ooo_init(shell, Vec::new(), 0, hs, pend, has_island, opts, start_id, to, budget)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn finish_ooo_init(
+    mut shell: String, mut body_chunks: Vec<String>, mut total_chunks: usize, mut hs: HeadState, mut pend: Pend, mut has_island: bool, opts: &RenderOptions, start_id: u64, to: To,
+    mut budget: WalkBudget,
+  ) -> Self {
+    let fail =
+      |e| Self { core: StreamCore::default(), mode: EngineMode::Ooo(OooMode { queued: Some(Err(e)), tail: None, open: String::new(), act: SlotBitSet::default(), tmpl_scratch: String::new() }) };
+    let elem_nonce = active_nonce(opts.nonce.as_deref());
     let mut core = StreamCore::new(opts, start_id, has_island, to);
+    let pre_len = hs.pre_len();
     let (html_attrs, body_attrs) = hs.hoisted.take_root_attrs();
     let hoisted_nodes = hs.hoisted.drain_keys(&mut core.head_keys);
     core.synthesize_links(&hoisted_nodes);
     let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
-    budget.set_base_bytes(hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len()));
+    let body_len = if body_chunks.is_empty() { shell.len() } else { total_chunks };
+    budget.set_base_bytes(pre_len.saturating_add(body_len));
     let head_pend_start = pend.0.len();
     walk_v(hoisted_nodes, WalkTarget { out: &mut head_html, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, None, None, Some(&mut pend));
     if let Some(e) = budget.err.take() {
@@ -1601,19 +1941,26 @@ impl StreamEngine {
     core.nid = nid;
     core.island_emitted = has_island;
     if pending.is_empty() {
-      return match finalize_sync_html(SyncHtmlParts {
-        pre: hs.pre,
-        close_tag: None,
+      let res = assemble_with_root_attrs_chunks(
+        hs.shell,
         head_html,
-        body: shell,
-        html_attrs: &html_attrs,
-        body_attrs: &body_attrs,
-        has_island,
-        nonce: opts.nonce.as_deref(),
-        nonce_policy: opts.nonce_policy,
-        max_output_bytes: opts.max_output_bytes,
-      }) {
-        Ok(init) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: None, open: String::new(), act: SlotBitSet::default() }) },
+        shell,
+        body_chunks,
+        total_chunks,
+        &html_attrs,
+        &body_attrs,
+        island_runtime_extra(has_island, opts.nonce.as_deref()),
+        opts.max_output_bytes,
+      )
+      .and_then(|(mut init, _, _)| {
+        maybe_append_island_runtime(&mut init, has_island, opts.nonce.as_deref(), opts.nonce_policy)?;
+        check_max_bytes(init.len(), opts.max_output_bytes)?;
+        Ok(init)
+      });
+      return match res {
+        Ok(init) => {
+          Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: None, open: String::new(), act: SlotBitSet::default(), tmpl_scratch: String::new() }) }
+        }
         Err(e) => fail(e),
       };
     }
@@ -1623,12 +1970,19 @@ impl StreamEngine {
     };
     let mut open = String::with_capacity(nonce.map_or(8, |n| n.len() + 18));
     write_script_open(&mut open, nonce);
-    let tail = shell.ends_with(CLOSING_TAIL).then(|| shell.split_off(shell.len() - CLOSING_TAIL.len()));
+    let tail = if let Some(last) = body_chunks.last_mut() {
+      last.ends_with(CLOSING_TAIL).then(|| {
+        total_chunks = total_chunks.saturating_sub(CLOSING_TAIL.len());
+        last.split_off(last.len() - CLOSING_TAIL.len())
+      })
+    } else {
+      shell.ends_with(CLOSING_TAIL).then(|| shell.split_off(shell.len() - CLOSING_TAIL.len()))
+    };
     let extra = open.len() + SWAP_RUNTIME_BODY.len() + 9 + usize::from(has_island) * (open.len() + ISLAND_RUNTIME_BODY.len() + 9);
-    let mut init = assemble_head(hs.pre, None, head_html, shell, extra);
-    if let Err(e) = splice_root_attrs(&mut init, &html_attrs, &body_attrs, opts.max_output_bytes) {
-      return fail(e);
-    }
+    let (mut init, _, _) = match assemble_with_root_attrs_chunks(hs.shell, head_html, shell, body_chunks, total_chunks, &html_attrs, &body_attrs, extra, opts.max_output_bytes) {
+      Ok(v) => v,
+      Err(e) => return fail(e),
+    };
     init.extend([open.as_str(), SWAP_RUNTIME_BODY, "</script>"]);
     if has_island {
       init.extend([open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
@@ -1638,7 +1992,7 @@ impl StreamEngine {
     }
     let mut act = SlotBitSet::default();
     core.spawn(pending, Some(&mut act));
-    Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act }) }
+    Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act, tmpl_scratch: String::new() }) }
   }
 
   fn init_in_order(html: Html, opts: &RenderOptions, start_id: u64, to: To) -> Self {
@@ -1657,7 +2011,8 @@ impl StreamEngine {
     engine
   }
 
-  fn write_ooo_slot(core: &mut StreamCore, open: &str, id: u64, body: Html, out: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
+  #[allow(clippy::too_many_arguments)]
+  fn write_ooo_slot(core: &mut StreamCore, open: &str, id: u64, body: Html, out: &mut String, scratch: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
     let (body, is_head_slot) = core.filter_head_slot(id, body);
     let pend_start = p.as_deref().map_or(0, |(v, _)| v.len());
     let (mut hs, mut has_island) = (HeadState::default(), false);
@@ -1675,6 +2030,7 @@ impl StreamEngine {
       WalkTarget { out, has_island: &mut has_island, nonce: elem_nonce, budget },
       Some(&mut hs),
       p.as_deref_mut(),
+      scratch,
     );
     if budget.err.is_some() {
       return;
@@ -1698,6 +2054,7 @@ impl StreamEngine {
         WalkTarget { out, has_island: &mut has_island, nonce: elem_nonce, budget },
         None,
         p.as_deref_mut(),
+        scratch,
       );
       if budget.err.is_some() {
         return;
@@ -1706,7 +2063,7 @@ impl StreamEngine {
         core.mark_head_slots(&v[head_pend_start..]);
       }
     }
-    write_root_attr_tpls(id, &html_attrs, &body_attrs, out, budget);
+    write_root_attr_tpls(id, &html_attrs, &body_attrs, out, scratch, budget);
     if budget.err.is_some() {
       return;
     }
@@ -1851,7 +2208,9 @@ impl StreamEngine {
           out.push_str("</template>");
           if !late_ha.is_empty() || !late_ba.is_empty() {
             let mut budget = self.core.budget(self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()));
-            write_root_attr_tpls(hid, &late_ha, &late_ba, out, &mut budget);
+            let mut scratch = std::mem::take(&mut self.io_mut().tmpl_scratch);
+            write_root_attr_tpls(hid, &late_ha, &late_ba, out, &mut scratch, &mut budget);
+            self.io_mut().tmpl_scratch = scratch;
             if let Some(e) = budget.err.take() {
               return DrainStop::FatalErr(e);
             }
@@ -2005,7 +2364,9 @@ impl StreamEngine {
     };
     let mut budget = self.core.budget(self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()));
     let before = out.len();
-    write_root_attr_tpls(hid, html_attrs, body_attrs, out, &mut budget);
+    let mut scratch = std::mem::take(&mut self.io_mut().tmpl_scratch);
+    write_root_attr_tpls(hid, html_attrs, body_attrs, out, &mut scratch, &mut budget);
+    self.io_mut().tmpl_scratch = scratch;
     if let Some(e) = budget.err.take() {
       return Err(e);
     }
@@ -2035,18 +2396,20 @@ impl StreamEngine {
     Ok(())
   }
 
-  fn finish_head_chunk(
-    &mut self, pre: Option<String>, close_tag: Option<&'static str>, html_attrs: AttrCollector, body_attrs: AttrCollector, head_html: String, is_final: bool,
-  ) -> Result<Option<String>, SsrError> {
+  fn finish_head_chunk(&mut self, shell: HeadShell, html_attrs: AttrCollector, body_attrs: AttrCollector, head_html: String, is_final: bool) -> Result<Option<String>, SsrError> {
     let (has_island, out, html_attrs, body_attrs) = {
       let io = self.io_mut();
       (io.has_island, std::mem::take(&mut io.out), merge_unspliced(std::mem::take(&mut io.unspliced_html_attrs), html_attrs), merge_unspliced(std::mem::take(&mut io.unspliced_body_attrs), body_attrs))
     };
     let need_island = is_final && has_island && !self.core.island_emitted;
     let island_extra = island_runtime_extra(need_island, self.core.nonce.as_deref());
-    let mut chunk = (pre.is_some() || close_tag.is_some() || !out.is_empty() || !head_html.is_empty()).then(|| assemble_head(pre, close_tag, head_html, out, island_extra));
     let max_bytes = self.core.max_output_bytes.map(|m| m.saturating_sub(self.core.emitted_bytes));
-    let (html_spliced, body_spliced) = if let Some(ref mut c) = chunk { splice_root_attrs(c, &html_attrs, &body_attrs, max_bytes)? } else { (false, false) };
+    let (mut chunk, html_spliced, body_spliced) = if shell.is_some() || !out.is_empty() || !head_html.is_empty() {
+      let (c, hs, bs) = assemble_with_root_attrs(shell, head_html, out, &html_attrs, &body_attrs, island_extra, max_bytes)?;
+      (Some(c), hs, bs)
+    } else {
+      (None, false, false)
+    };
     if !is_final {
       let io = self.io_mut();
       if !html_spliced && !html_attrs.is_empty() {
@@ -2067,16 +2430,16 @@ impl StreamEngine {
   }
 
   fn prepare_head_flush(&mut self) -> Result<PreparedHeadFlush, SsrError> {
-    let (nodes, html_attrs, body_attrs, pre, close_tag, out_len) = {
+    let (nodes, html_attrs, body_attrs, shell, out_len) = {
       let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
       let mut hoisted = std::mem::take(&mut io.hs.hoisted);
       let (ha, ba) = hoisted.take_root_attrs();
-      (hoisted.drain_keys(&mut self.core.head_keys), ha, ba, io.hs.pre.take(), io.hs.close_tag.take(), io.out.len())
+      (hoisted.drain_keys(&mut self.core.head_keys), ha, ba, std::mem::take(&mut io.hs.shell), io.out.len())
     };
-    let pre_len = pre.as_ref().map_or(0, String::len).saturating_add(close_tag.map_or(0, |t| t.len() + 3));
+    let pre_len = shell.byte_len();
     self.core.synthesize_links(&nodes);
     if nodes.is_empty() {
-      return Ok(PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html: String::new() });
+      return Ok(PreparedHeadFlush::Ready { shell, html_attrs, body_attrs, head_html: String::new() });
     }
     let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 256)?;
     if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
@@ -2084,22 +2447,22 @@ impl StreamEngine {
         Some(Seg::Html(h)) => h,
         _ => String::new(),
       };
-      return Ok(PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html });
+      return Ok(PreparedHeadFlush::Ready { shell, html_attrs, body_attrs, head_html });
     }
     self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
-    Ok(PreparedHeadFlush::Pending { pre, close_tag, html_attrs, body_attrs, hq: VecDeque::from(segs) })
+    Ok(PreparedHeadFlush::Pending { shell, html_attrs, body_attrs, hq: VecDeque::from(segs) })
   }
 
   async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
-    let (pre, close_tag, html_attrs, body_attrs, head_html) = match self.prepare_head_flush()? {
-      PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html } => (pre, close_tag, html_attrs, body_attrs, head_html),
-      PreparedHeadFlush::Pending { pre, close_tag, mut html_attrs, mut body_attrs, mut hq } => {
+    let (shell, html_attrs, body_attrs, head_html) = match self.prepare_head_flush()? {
+      PreparedHeadFlush::Ready { shell, html_attrs, body_attrs, head_html } => (shell, html_attrs, body_attrs, head_html),
+      PreparedHeadFlush::Pending { shell, mut html_attrs, mut body_attrs, mut hq } => {
         let mut head_html = String::new();
         self.drain_to_completion(&mut hq, &mut head_html, false, Some((&mut html_attrs, &mut body_attrs))).await?;
-        (pre, close_tag, html_attrs, body_attrs, head_html)
+        (shell, html_attrs, body_attrs, head_html)
       }
     };
-    self.finish_head_chunk(pre, close_tag, html_attrs, body_attrs, head_html, is_final)
+    self.finish_head_chunk(shell, html_attrs, body_attrs, head_html, is_final)
   }
 
   async fn render_buffered(mut self) -> Result<String, SsrError> {
@@ -2121,7 +2484,7 @@ impl StreamEngine {
       let stop = self.drain_queue(&mut hf.hq, &mut hf.head_html, false, Some((&mut hf.html_attrs, &mut hf.body_attrs)));
       match stop {
         DrainStop::Done => {
-          let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, hf.html_attrs, hf.body_attrs, hf.head_html, hf.is_final)?;
+          let chunk = self.finish_head_chunk(hf.shell, hf.html_attrs, hf.body_attrs, hf.head_html, hf.is_final)?;
           return Poll::Ready(Ok((chunk, hf.is_final, hf.deferred_strict)));
         }
         DrainStop::StrictErr(_, e) | DrainStop::FatalErr(e) => return Poll::Ready(Err(e)),
@@ -2135,7 +2498,7 @@ impl StreamEngine {
             self.record_resolved_in_order(id, res)?;
           }
           Poll::Ready(None) => {
-            let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, hf.html_attrs, hf.body_attrs, hf.head_html, hf.is_final)?;
+            let chunk = self.finish_head_chunk(hf.shell, hf.html_attrs, hf.body_attrs, hf.head_html, hf.is_final)?;
             return Poll::Ready(Ok((chunk, hf.is_final, hf.deferred_strict)));
           }
         },
@@ -2145,9 +2508,9 @@ impl StreamEngine {
 
   fn begin_head_flush(&mut self, is_final: bool, deferred_strict: &mut Option<(u64, SsrError)>) -> Result<Option<String>, SsrError> {
     match self.prepare_head_flush()? {
-      PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html } => self.finish_head_chunk(pre, close_tag, html_attrs, body_attrs, head_html, is_final),
-      PreparedHeadFlush::Pending { pre, close_tag, html_attrs, body_attrs, hq } => {
-        self.io_mut().head_flush = Some(HeadFlushPending { hq, head_html: String::new(), pre, close_tag, html_attrs, body_attrs, is_final, deferred_strict: deferred_strict.take() });
+      PreparedHeadFlush::Ready { shell, html_attrs, body_attrs, head_html } => self.finish_head_chunk(shell, html_attrs, body_attrs, head_html, is_final),
+      PreparedHeadFlush::Pending { shell, html_attrs, body_attrs, hq } => {
+        self.io_mut().head_flush = Some(HeadFlushPending { hq, head_html: String::new(), shell, html_attrs, body_attrs, is_final, deferred_strict: deferred_strict.take() });
         Ok(None)
       }
     }
@@ -2186,7 +2549,7 @@ impl Stream for StreamEngine {
             let base_id = this.core.base_id;
             for idx in std::mem::take(&mut ooo.act).into_indices() {
               let rid = base_id + idx as u64;
-              Self::write_ooo_slot(&mut this.core, &ooo.open, rid, raw(FALLBACK), &mut c, None, &mut budget);
+              Self::write_ooo_slot(&mut this.core, &ooo.open, rid, raw(FALLBACK), &mut c, &mut ooo.tmpl_scratch, None, &mut budget);
               if let Some(le) = budget.err.take() {
                 return this.abort_in_place(le);
               }
@@ -2203,7 +2566,7 @@ impl Stream for StreamEngine {
           }
         };
         let (mut chunk, mut pend, mut budget) = (String::with_capacity(256), (Vec::new(), this.core.nid), this.core.budget(0));
-        Self::write_ooo_slot(&mut this.core, &ooo.open, id, node, &mut chunk, Some(&mut pend), &mut budget);
+        Self::write_ooo_slot(&mut this.core, &ooo.open, id, node, &mut chunk, &mut ooo.tmpl_scratch, Some(&mut pend), &mut budget);
         if let Some(e) = budget.err.take() {
           return this.abort_in_place(e);
         }
@@ -2361,8 +2724,8 @@ impl PreparedStream {
   }
 }
 
-async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> Result<(Html, u64), SsrError> {
-  let mut total_boundaries = 0u64;
+async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To, start_id: u64) -> Result<(Html, u64), SsrError> {
+  let mut total_boundaries = start_id;
   let mut frontier: Vec<&mut Html> = vec![&mut root];
   loop {
     let mut targets: Vec<&mut Html> = Vec::new();
@@ -2485,21 +2848,10 @@ async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) ->
         let mut hq = VecDeque::from(head_mode.segs);
         let mut resolved_head = String::new();
         engine.drain_to_completion(&mut hq, &mut resolved_head, false, Some((&mut html_attrs, &mut body_attrs))).await?;
-        return Ok(engine.finish_head_chunk(mode.hs.pre, mode.hs.close_tag, html_attrs, body_attrs, resolved_head, true)?.unwrap_or_default());
+        return Ok(engine.finish_head_chunk(mode.hs.shell, html_attrs, body_attrs, resolved_head, true)?.unwrap_or_default());
       }
     }
-    return finalize_sync_html(SyncHtmlParts {
-      pre: mode.hs.pre,
-      close_tag: mode.hs.close_tag,
-      head_html,
-      body: out,
-      html_attrs: &html_attrs,
-      body_attrs: &body_attrs,
-      has_island,
-      nonce,
-      nonce_policy,
-      max_output_bytes,
-    });
+    return finalize_sync_html(SyncHtmlParts { shell: mode.hs.shell, head_html, body: out, html_attrs: &html_attrs, body_attrs: &body_attrs, has_island, nonce, nonce_policy, max_output_bytes });
   }
   if !out.is_empty() {
     mode.segs.push(Seg::Html(out));
@@ -2536,14 +2888,150 @@ pub async fn prepare_stream(html: Html) -> Result<PreparedStream, SsrError> {
   prepare_stream_with_options(html, RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled)).await
 }
 
-/// Prepares a streaming HTML response with custom [`RenderOptions`].
-pub async fn prepare_stream_with_options(html: Html, opts: RenderOptions) -> Result<PreparedStream, SsrError> {
-  let to = make_to(&opts);
-  let (resolved, blocking_count) = resolve_blocking_tree(html, &opts, to).await?;
-  let mut engine = StreamEngine::new(resolved, &opts, opts.streaming_mode, blocking_count, to);
+fn has_blocking_node(nodes: &[Html]) -> bool {
+  let mut st: Vec<&Html> = nodes.iter().collect();
+  while let Some(n) = st.pop() {
+    match n {
+      Html::Blocking(..) => return true,
+      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => st.extend(ch.iter()),
+      Html::Island(island) => {
+        if matches!(island.directive, Some(ClientDirective::Only(_))) {
+          if let Some(fb) = island.fallback.as_ref() {
+            st.push(fb);
+          }
+        } else {
+          st.push(&island.child);
+        }
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to: To) -> Result<Vec<(u64, Html)>, SsrError> {
+  let wave_len = pending.len();
+  let mut err_fbs: Vec<(u64, Option<Html>)> = Vec::with_capacity(wave_len);
+  let mut inf = InFlight::new();
+  let rem = remaining(to);
+  for (id, efb, fut) in pending {
+    err_fbs.push((id, efb));
+    inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2) });
+  }
+  let mut resolved: Vec<Option<(u64, Html)>> = (0..wave_len).map(|_| None).collect();
+  while let Some((id, res)) = inf.next().await {
+    if let Some(idx) = err_fbs.iter().position(|(eid, _)| *eid == id) {
+      let fb = err_fbs[idx].1.take();
+      let node = match res {
+        Ok(n) => n,
+        Err(e) if opts.error_mode == ErrorMode::Strict => return Err(e),
+        Err(e) => fb.unwrap_or_else(|| raw(opts.error_fallback.as_ref().map_or(Cow::Borrowed(FALLBACK), |f| Cow::Owned(f(&e))))),
+      };
+      resolved[idx] = Some((id, node));
+    }
+  }
+  Ok(resolved.into_iter().flatten().collect())
+}
+
+async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To) -> Result<StreamEngine, SsrError> {
+  if let Html::Raw(_) = &html {
+    let mut engine = StreamEngine::init_ooo(html, opts, 0, to);
+    if let Some(err) = engine.take_init_error() {
+      return Err(err);
+    }
+    return Ok(engine);
+  }
+  let elem_nonce = active_nonce(opts.nonce.as_deref());
+  let (mut shell, mut hs, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), false);
+  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
+  let (mut parts, mut blocking_pend, mut suspense_pend, mut nid) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+  {
+    let mut mode = BlockingOooWalk { head: Some(&mut hs), parts: &mut parts, blocking_pend: &mut blocking_pend, suspense_pend: &mut suspense_pend, nid: &mut nid, fb_depth: 0 };
+    walk_with_sink([html], WalkTarget { out: &mut shell, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, &mut mode, NoTmpl);
+  }
+  if let Some(e) = budget.err.take() {
+    return Err(e);
+  }
+  let mut body_chunks: Vec<String> = Vec::new();
+  let mut total_chunks = 0usize;
+  if !blocking_pend.is_empty() {
+    if !shell.is_empty() {
+      budget.add_base_bytes(shell.len());
+      parts.push(OooPart::Html(std::mem::take(&mut shell)));
+    }
+    let mut resolved_map: SlotVec<Vec<OooPart>> = SlotVec::default();
+    while !blocking_pend.is_empty() {
+      let wave = resolve_blocking_wave(std::mem::take(&mut blocking_pend), opts, to).await?;
+      for (id, node) in wave {
+        let mut sub_out = String::new();
+        let mut sub_parts = Vec::new();
+        {
+          let mut mode = BlockingOooWalk { head: None, parts: &mut sub_parts, blocking_pend: &mut blocking_pend, suspense_pend: &mut suspense_pend, nid: &mut nid, fb_depth: 0 };
+          walk_with_sink([node], WalkTarget { out: &mut sub_out, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, &mut mode, NoTmpl);
+        }
+        if let Some(e) = budget.err.take() {
+          return Err(e);
+        }
+        if !sub_out.is_empty() {
+          budget.add_base_bytes(sub_out.len());
+          sub_parts.push(OooPart::Html(sub_out));
+        }
+        resolved_map.insert(id as usize, sub_parts);
+      }
+    }
+    let mut stack: Vec<OooPart> = parts.into_iter().rev().collect();
+    while let Some(part) = stack.pop() {
+      match part {
+        OooPart::Html(s) => {
+          total_chunks = total_chunks.saturating_add(s.len());
+          body_chunks.push(s);
+        }
+        OooPart::Blocking(id) => {
+          if let Some(sub) = resolved_map.take(id as usize) {
+            stack.extend(sub.into_iter().rev());
+          }
+        }
+        OooPart::Head(v) => hs.hoisted.extend(v),
+        OooPart::RootAttrs(is_body, a) => hs.extend_root_attrs(is_body, a),
+      }
+    }
+    if body_chunks.len() == 1 {
+      shell = body_chunks.pop().unwrap_or_default();
+      total_chunks = 0;
+    }
+  }
+  if has_blocking_node(hs.hoisted.nodes()) {
+    let head_nodes = hs.hoisted.take_nodes();
+    let (resolved_head, head_blk_count) = resolve_blocking_tree(Html::Fragment(head_nodes), opts, to, nid).await?;
+    nid = head_blk_count;
+    let mut new_hc = HeadCollector::default();
+    let (ha, ba) = hs.hoisted.take_root_attrs();
+    new_hc.extend_html_attrs(ha.into_attrs());
+    new_hc.extend_body_attrs(ba.into_attrs());
+    new_hc.extend([resolved_head]);
+    hs.hoisted = new_hc;
+  }
+  let mut engine = StreamEngine::finish_ooo_init(shell, body_chunks, total_chunks, hs, (suspense_pend, nid), has_island, opts, 0, to, budget);
   if let Some(err) = engine.take_init_error() {
     return Err(err);
   }
+  Ok(engine)
+}
+
+/// Prepares a streaming HTML response with custom [`RenderOptions`].
+pub async fn prepare_stream_with_options(html: Html, opts: RenderOptions) -> Result<PreparedStream, SsrError> {
+  let to = make_to(&opts);
+  let mut engine = match opts.streaming_mode {
+    StreamingMode::OutOfOrder => prepare_ooo_stream(html, &opts, to).await?,
+    StreamingMode::InOrder => {
+      let (resolved, blocking_count) = resolve_blocking_tree(html, &opts, to, 0).await?;
+      let mut eng = StreamEngine::new(resolved, &opts, StreamingMode::InOrder, blocking_count, to);
+      if let Some(err) = eng.take_init_error() {
+        return Err(err);
+      }
+      eng
+    }
+  };
   let link_headers = std::mem::take(&mut engine.core.link_headers);
   Ok(PreparedStream { options: opts, stream: engine.into_stream(), link_headers })
 }

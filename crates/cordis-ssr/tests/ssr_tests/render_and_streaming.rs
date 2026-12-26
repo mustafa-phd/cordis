@@ -4633,3 +4633,52 @@ async fn crawler_user_agent_auto_switches_to_in_order_streaming_while_browsers_k
   assert!(browser_html.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><article>Full SEO Content</article></template>"));
   assert!(browser_html.contains("$cordisRC(0)"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_flight_fifo_completion_order_and_single_pass_blocking_prepare() {
+  use cordis_ssr::{blocking, body_attrs, html_attrs, prepare_stream_with_options};
+
+  // 1. Multiple immediately-ready boundaries in OOO mode must complete in FIFO order (no swap_remove(0) reversal).
+  let fifo_page = doc([title("FIFO")], (0..6usize).map(|i| suspense("...", async move { h("span").text(format!("slot-{i}")) })).collect::<Vec<_>>());
+  let chunks = collect_stream(fifo_page, Some(no_nonce_opts())).await;
+  assert!(chunks.len() >= 7, "expected shell + 6 slot chunks, got {}: {chunks:?}", chunks.len());
+  for i in 0..6usize {
+    let expected = format!(r#"<template id="cordis-c-{i}" data-cordis-c="{i}"><span>slot-{i}</span></template>"#);
+    assert!(chunks[i + 1].contains(&expected), "chunk {} should be slot {i} in FIFO order, got: {}", i + 1, chunks[i + 1]);
+  }
+
+  // 2. Single-pass prepare_stream_with_options (OutOfOrder) matches InOrder and buffered rendering
+  //    with blocking before <head>, blocking inside <head>, and nested blocking hoisting head + root attrs.
+  let make_complex_blocking_doc = || {
+    fragment([
+      blocking(async { raw("<!DOCTYPE html>") }),
+      h("html").attr("lang", "en").child(h("head").child(title("Prepared")).child(blocking(async { meta("author", "cordis") }))).child(
+        h("body")
+          .attr("class", "base")
+          .child(blocking(async {
+            fragment([
+              h("header").text("hero"),
+              blocking(async {
+                fragment([Html::Head(vec![meta("description", "nested-blocking")]), html_attrs().attr("data-ready", "yes"), body_attrs().attr("class", "ready"), h("p").text("nested-ok")])
+              }),
+            ])
+          }))
+          .child(h("main").text("static-body")),
+      ),
+    ])
+  };
+  let ooo_prep = prepare_stream_with_options(make_complex_blocking_doc(), no_nonce_opts()).await.expect("ooo prepare");
+  let mut ooo_html = String::new();
+  drain_stream(&mut ooo_prep.into_stream(), &mut ooo_html).await;
+
+  let io_prep = prepare_stream_with_options(make_complex_blocking_doc(), in_order_opts(ErrorMode::Fallback)).await.expect("in-order prepare");
+  let mut io_html = String::new();
+  drain_stream(&mut io_prep.into_stream(), &mut io_html).await;
+
+  assert_eq!(ooo_html, io_html, "single-pass OOO prepare must match InOrder prepare");
+  assert!(ooo_html.starts_with("<!DOCTYPE html><html lang=\"en\" data-ready=\"yes\"><head>"), "unexpected prefix: {ooo_html}");
+  assert!(ooo_html.contains("<meta name=\"author\" content=\"cordis\">"), "missing head blocking meta: {ooo_html}");
+  assert!(ooo_html.contains("<meta name=\"description\" content=\"nested-blocking\">"), "missing nested blocking hoisted meta: {ooo_html}");
+  assert!(ooo_html.contains("<body class=\"base ready\"><header>hero</header><p>nested-ok</p><main>static-body</main></body>"), "unexpected body: {ooo_html}");
+}

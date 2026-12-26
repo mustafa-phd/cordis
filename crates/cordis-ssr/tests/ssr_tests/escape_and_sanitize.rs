@@ -2029,3 +2029,28 @@ fn html5_unquoted_attr_quotes_preserve_trailing_attrs_and_foreign_breakouts() {
   let math_head_close = math_ann_out.find("</head>").expect("head close");
   assert!(robots_pos < math_head_close, "hoisted head must splice before </head> inside <annotation-xml data-x=a'b encoding=text/html>: {math_ann_out}");
 }
+
+#[test]
+fn write_escaped_nonempty_large_utf8_and_root_attr_entity_preservation() {
+  use cordis_ssr::{body_attrs, html_attrs, write_escaped_attr, write_escaped_text};
+
+  // 1. Non-empty buffers and >192-byte UTF-8 payloads match escape_text / escape_attr exactly.
+  let long_utf8 = "Café — 日本語 & <tag attr=\"val\" 'single'> ".repeat(12);
+  assert!(long_utf8.len() > 192);
+  let mut text_buf = String::from("<p>prefix:");
+  write_escaped_text(&long_utf8, &mut text_buf);
+  assert_eq!(text_buf, format!("<p>prefix:{}", escape_text(&long_utf8)));
+
+  let mut attr_buf = String::from("<div data-x=\"prefix:");
+  write_escaped_attr(&long_utf8, &mut attr_buf);
+  assert_eq!(attr_buf, format!("<div data-x=\"prefix:{}", escape_attr(&long_utf8)));
+
+  // 2. Root tag attribute splicing preserves valid HTML named/numeric entities without double-escaping,
+  //    while still escaping raw '&' / quotes and blocking unsafe style/event/id attributes.
+  let raw_doc = raw(
+    r#"<!doctype html><html lang="en" data-copy="&copy; 2026 &mdash; A & B &nbsp; &#169; &#x2014; &amp;copy;" onclick="alert(1)" style="background:url(javascript:alert(1))"><head><title>E</title></head><body class="a&nbsp;b" title="Tom &amp; Jerry &copy;" id="cordis-s-0" style="color: red"><p>ok</p></body></html>"#,
+  );
+  let out = render_sync(fragment([raw_doc, html_attrs().attr("dir", "ltr"), body_attrs().attr("class", "extra").attr("data-ok", "1")]));
+  assert!(out.contains(r#"<html lang="en" data-copy="&copy; 2026 &mdash; A &amp; B &nbsp; &#169; &#x2014; &amp;copy;" dir="ltr">"#), "html entities/sanitization mismatch: {out}");
+  assert!(out.contains(r#"<body class="a&nbsp;b extra" title="Tom &amp; Jerry &copy;" style="color: red" data-ok="1">"#), "body entities/sanitization mismatch: {out}");
+}
