@@ -55,13 +55,13 @@ impl Future for PendingBoundary {
 const IN_FLIGHT_SMALL_CAP: usize = 16;
 
 enum InFlight {
-  Small(VecDeque<PendingBoundary>),
+  Small { items: VecDeque<PendingBoundary>, cursor: usize },
   Large(FuturesUnordered<PendingBoundary>),
 }
 
 impl Default for InFlight {
   fn default() -> Self {
-    Self::Small(VecDeque::new())
+    Self::Small { items: VecDeque::new(), cursor: 0 }
   }
 }
 
@@ -69,18 +69,12 @@ impl InFlight {
   fn new() -> Self {
     Self::default()
   }
-  fn is_empty(&self) -> bool {
-    match self {
-      Self::Small(v) => v.is_empty(),
-      Self::Large(f) => f.is_empty(),
-    }
-  }
   fn push(&mut self, item: PendingBoundary) {
     match self {
-      Self::Small(v) if v.len() < IN_FLIGHT_SMALL_CAP => v.push_back(item),
-      Self::Small(v) => {
+      Self::Small { items, .. } if items.len() < IN_FLIGHT_SMALL_CAP => items.push_back(item),
+      Self::Small { items, .. } => {
         let f = FuturesUnordered::new();
-        for b in v.drain(..) {
+        for b in items.drain(..) {
           f.push(b);
         }
         f.push(item);
@@ -91,17 +85,24 @@ impl InFlight {
   }
   fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<Html, SsrError>)>> {
     match self {
-      Self::Small(v) => {
-        if v.is_empty() {
+      Self::Small { items, cursor } => {
+        let len = items.len();
+        if len == 0 {
           return Poll::Ready(None);
         }
-        for i in 0..v.len() {
-          if let Poll::Ready(res) = Pin::new(&mut v[i]).poll(cx) {
-            if i == 0 {
-              v.pop_front();
+        let start = *cursor % len;
+        for step in 0..len {
+          let idx = (start + step) % len;
+          if let Poll::Ready(res) = Pin::new(&mut items[idx]).poll(cx) {
+            if idx == 0 {
+              items.pop_front();
+            } else if idx + 1 == len {
+              items.pop_back();
             } else {
-              v.remove(i);
+              items.remove(idx);
             }
+            let new_len = len - 1;
+            *cursor = if new_len == 0 { 0 } else { idx % new_len };
             return Poll::Ready(Some(res));
           }
         }
@@ -1616,8 +1617,12 @@ where
 {
   let WalkTarget { out, has_island, nonce, budget } = target;
   write_open(out);
+  scratch.clear();
   let mut state = TemplateScanState::default();
   walk_v(nodes, WalkTarget { out, has_island, nonce, budget }, head, Some((&mut state, scratch)), p);
+  if scratch.capacity() > 8192 {
+    *scratch = String::new();
+  }
   if budget.err.is_some() {
     return;
   }
@@ -2298,6 +2303,42 @@ impl StreamEngine {
     Ok(())
   }
 
+  fn resolve_or_stream_in_order(&mut self, id: u64, res: Result<Html, SsrError>) -> Result<(), SsrError> {
+    if let Ok(node) = res {
+      let direct = self.io().head_tmpl.is_none() && matches!(self.io().q.front(), Some(Seg::Slot(fid)) if *fid == id);
+      if direct {
+        self.io_mut().q.pop_front();
+        self.core.take_err_fb(id);
+        let (node, is_head_slot) = self.core.filter_head_slot(id, node);
+        let base = self.io().buffered_bytes.saturating_add(self.io().hs.pre_len());
+        let (mut segs, mut pend) = (Vec::new(), (Vec::new(), self.core.nid));
+        let mut budget = self.core.budget(base);
+        let mut mode = InOrderWalk { segs: &mut segs, pend: &mut pend };
+        let elem_nonce = self.core.active_nonce();
+        let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
+        walk_with_mode([node], WalkTarget { out: &mut io.out, has_island: &mut io.has_island, nonce: elem_nonce, budget: &mut budget }, &mut mode, None);
+        if let Some(e) = budget.err.take() {
+          return Err(e);
+        }
+        if !segs.is_empty() {
+          if !io.out.is_empty() {
+            segs.push(Seg::Html(std::mem::take(&mut io.out)));
+          }
+          io.buffered_bytes = io.buffered_bytes.saturating_add(segs_bytes(&segs));
+          prepend(&mut io.q, segs);
+        }
+        if is_head_slot {
+          self.core.mark_head_slots(&pend.0);
+        }
+        self.core.nid = pend.1;
+        self.core.spawn(pend.0, None);
+        return Ok(());
+      }
+      return self.record_resolved_in_order(id, Ok(node));
+    }
+    self.record_resolved_in_order(id, res)
+  }
+
   async fn poll_in_order(&mut self) -> Result<bool, SsrError> {
     let Some((id, res)) = self.core.inf.next().await else { return Ok(false) };
     self.record_resolved_in_order(id, res)?;
@@ -2532,7 +2573,7 @@ impl Stream for StreamEngine {
         if let Some(r) = ooo.queued.take() {
           return Poll::Ready(Some(r));
         }
-        let (id, res) = match this.core.inf.poll_next_item(cx) {
+        let mut next_item = match this.core.inf.poll_next_item(cx) {
           Poll::Pending => return Poll::Pending,
           Poll::Ready(None) => {
             let Some(t) = ooo.tail.take() else { return Poll::Ready(None) };
@@ -2540,40 +2581,49 @@ impl Stream for StreamEngine {
           }
           Poll::Ready(Some(item)) => item,
         };
-        let slot_fb = this.core.take_err_fb(id);
-        let node = match res {
-          Err(e) if this.core.mode == ErrorMode::Strict => {
-            (this.core.inf, ooo.queued) = (InFlight::new(), Some(Err(e)));
-            this.core.err_fbs.clear();
-            let (mut c, mut budget) = (String::new(), this.core.budget(0));
-            let base_id = this.core.base_id;
-            for idx in std::mem::take(&mut ooo.act).into_indices() {
-              let rid = base_id + idx as u64;
-              Self::write_ooo_slot(&mut this.core, &ooo.open, rid, raw(FALLBACK), &mut c, &mut ooo.tmpl_scratch, None, &mut budget);
-              if let Some(le) = budget.err.take() {
+        let (mut chunk, mut pend, mut budget) = (String::with_capacity(256), (Vec::new(), this.core.nid), this.core.budget(0));
+        loop {
+          let (id, res) = next_item;
+          let slot_fb = this.core.take_err_fb(id);
+          let node = match res {
+            Err(e) if this.core.mode == ErrorMode::Strict => {
+              (this.core.inf, ooo.queued) = (InFlight::new(), Some(Err(e)));
+              this.core.err_fbs.clear();
+              let base_id = this.core.base_id;
+              for idx in std::mem::take(&mut ooo.act).into_indices() {
+                let rid = base_id + idx as u64;
+                Self::write_ooo_slot(&mut this.core, &ooo.open, rid, raw(FALLBACK), &mut chunk, &mut ooo.tmpl_scratch, None, &mut budget);
+                if let Some(le) = budget.err.take() {
+                  return this.abort_in_place(le);
+                }
+              }
+              chunk.push_str(ooo.tail.take().as_deref().unwrap_or(""));
+              if let Err(le) = this.core.account_bytes(chunk.len()) {
                 return this.abort_in_place(le);
               }
+              return Poll::Ready(Some(Ok(chunk)));
             }
-            c.push_str(ooo.tail.take().as_deref().unwrap_or(""));
-            if let Err(le) = this.core.account_bytes(c.len()) {
-              return this.abort_in_place(le);
+            r => {
+              ooo.act.remove(this.core.slot_idx(id));
+              r.unwrap_or_else(|e| slot_fb.unwrap_or_else(|| raw(this.core.fallback_html(&e))))
             }
-            return Poll::Ready(Some(Ok(c)));
+          };
+          Self::write_ooo_slot(&mut this.core, &ooo.open, id, node, &mut chunk, &mut ooo.tmpl_scratch, Some(&mut pend), &mut budget);
+          if let Some(e) = budget.err.take() {
+            return this.abort_in_place(e);
           }
-          r => {
-            ooo.act.remove(this.core.slot_idx(id));
-            r.unwrap_or_else(|e| slot_fb.unwrap_or_else(|| raw(this.core.fallback_html(&e))))
+          this.core.nid = pend.1;
+          if !pend.0.is_empty() {
+            this.core.spawn(std::mem::take(&mut pend.0), Some(&mut ooo.act));
           }
-        };
-        let (mut chunk, mut pend, mut budget) = (String::with_capacity(256), (Vec::new(), this.core.nid), this.core.budget(0));
-        Self::write_ooo_slot(&mut this.core, &ooo.open, id, node, &mut chunk, &mut ooo.tmpl_scratch, Some(&mut pend), &mut budget);
-        if let Some(e) = budget.err.take() {
-          return this.abort_in_place(e);
-        }
-        this.core.nid = pend.1;
-        this.core.spawn(pend.0, Some(&mut ooo.act));
-        if this.core.inf.is_empty() {
-          chunk.push_str(ooo.tail.take().as_deref().unwrap_or(""));
+          match this.core.inf.poll_next_item(cx) {
+            Poll::Ready(Some(item)) => next_item = item,
+            Poll::Ready(None) => {
+              chunk.push_str(ooo.tail.take().as_deref().unwrap_or(""));
+              break;
+            }
+            Poll::Pending => break,
+          }
         }
         if let Err(e) = this.core.account_bytes(chunk.len()) {
           return this.abort_in_place(e);
@@ -2616,16 +2666,36 @@ impl Stream for StreamEngine {
           let mut stop = stop;
           if !matches!(stop, DrainStop::Done) {
             if this.io().flushed {
-              if !this.io().out.is_empty() {
-                let mut b = std::mem::take(&mut this.io_mut().out);
-                if let Err(e) = this.splice_pending_root_attrs(&mut b).and_then(|()| this.core.account_bytes(b.len())) {
-                  return this.abort_in_place(e);
-                }
-                if let DrainStop::StrictErr(id, e) = stop {
+              if let DrainStop::StrictErr(id, e) = stop {
+                if !this.io().out.is_empty() {
+                  let mut b = std::mem::take(&mut this.io_mut().out);
+                  if let Err(le) = this.splice_pending_root_attrs(&mut b).and_then(|()| this.core.account_bytes(b.len())) {
+                    return this.abort_in_place(le);
+                  }
                   let idx = this.core.slot_idx(id);
                   this.io_mut().requeue_strict_err(id, idx, e);
+                  return Poll::Ready(Some(Ok(b)));
                 }
-                return Poll::Ready(Some(Ok(b)));
+                return this.abort_in_place(e);
+              }
+              match this.core.inf.poll_next_item(cx) {
+                Poll::Pending => {
+                  if !this.io().out.is_empty() {
+                    let mut b = std::mem::take(&mut this.io_mut().out);
+                    return match this.splice_pending_root_attrs(&mut b).and_then(|()| this.core.account_bytes(b.len())) {
+                      Ok(()) => Poll::Ready(Some(Ok(b))),
+                      Err(e) => this.abort_in_place(e),
+                    };
+                  }
+                  return Poll::Pending;
+                }
+                Poll::Ready(Some((id, res))) => {
+                  if let Err(e) = this.resolve_or_stream_in_order(id, res) {
+                    return this.abort_in_place(e);
+                  }
+                  continue;
+                }
+                Poll::Ready(None) => stop = DrainStop::Done,
               }
             } else {
               let mut deferred_strict = match stop {
@@ -2656,7 +2726,7 @@ impl Stream for StreamEngine {
             DrainStop::Blocked => match this.core.inf.poll_next_item(cx) {
               Poll::Pending => return Poll::Pending,
               Poll::Ready(Some((id, res))) => {
-                if let Err(e) = this.record_resolved_in_order(id, res) {
+                if let Err(e) = this.resolve_or_stream_in_order(id, res) {
                   return this.abort_in_place(e);
                 }
                 continue;

@@ -391,6 +391,7 @@ async fn run_all_benchmarks() {
     let payload_64k = vec![0x5Au8; 64 * 1024];
     bench_sync("wire_codec_encode_bounded_64k", 5_000, || {
       let b = encode_bounded(black_box(&payload_64k), 1024 * 1024).expect("enc 64k");
+      debug_assert_eq!(b.capacity(), b.len());
       black_box(b);
     });
   }

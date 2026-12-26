@@ -2,6 +2,7 @@
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -12,86 +13,53 @@ use core::str::FromStr;
 use crate::wasi_http::{HttpError, Method, Request, Response, ResponseWriter, StreamingRequest};
 
 const INLINE_PARAM_SLOTS: usize = 4;
-const INLINE_VALUE_BYTES: usize = 24;
+const INLINE_PARAM_BYTES: usize = 64;
+const INLINE_MATCH_SLOTS: usize = 8;
 
 #[derive(Clone)]
-enum ParamValue {
-  Inline { buf: [u8; INLINE_VALUE_BYTES], len: u8 },
-  Heap(String),
+enum ParamValues {
+  Empty,
+  Inline { buf: [u8; INLINE_PARAM_BYTES], ranges: [(u16, u16); INLINE_PARAM_SLOTS], len: u8 },
+  Heap(Vec<String>),
 }
 
-impl ParamValue {
+impl ParamValues {
   #[inline]
-  fn from_str_slice(s: &str) -> Self {
-    if s.len() <= INLINE_VALUE_BYTES {
-      let mut buf = [0u8; INLINE_VALUE_BYTES];
-      buf[..s.len()].copy_from_slice(s.as_bytes());
-      Self::Inline { buf, len: s.len() as u8 }
-    } else {
-      Self::Heap(String::from(s))
-    }
-  }
-
-  #[inline]
-  fn from_cow(s: Cow<'_, str>) -> Self {
-    match s {
-      Cow::Borrowed(b) => Self::from_str_slice(b),
-      Cow::Owned(o) => {
-        if o.len() <= INLINE_VALUE_BYTES {
-          Self::from_str_slice(&o)
-        } else {
-          Self::Heap(o)
-        }
-      }
-    }
-  }
-
-  #[inline]
-  fn as_str(&self) -> &str {
+  fn len(&self) -> usize {
     match self {
-      Self::Inline { buf, len } => core::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
-      Self::Heap(s) => s.as_str(),
+      Self::Empty => 0,
+      Self::Inline { len, .. } => usize::from(*len),
+      Self::Heap(v) => v.len(),
     }
   }
-}
 
-impl fmt::Debug for ParamValue {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    fmt::Debug::fmt(self.as_str(), f)
-  }
-}
-
-impl PartialEq for ParamValue {
   #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    self.as_str() == other.as_str()
-  }
-}
-
-impl Eq for ParamValue {}
-
-#[derive(Clone)]
-enum ParamStorage {
-  Inline { entries: [Option<(Arc<str>, ParamValue)>; INLINE_PARAM_SLOTS], len: u8 },
-  Heap(Vec<(Arc<str>, ParamValue)>),
-}
-
-impl Default for ParamStorage {
-  #[inline]
-  fn default() -> Self {
-    Self::Inline { entries: [None, None, None, None], len: 0 }
+  fn get(&self, idx: usize) -> Option<&str> {
+    match self {
+      Self::Empty => None,
+      Self::Inline { buf, ranges, len } => {
+        if idx >= usize::from(*len) {
+          return None;
+        }
+        let (start, end) = ranges[idx];
+        core::str::from_utf8(&buf[usize::from(start)..usize::from(end)]).ok()
+      }
+      Self::Heap(v) => v.get(idx).map(String::as_str),
+    }
   }
 }
 
 /// Extracted path parameters from a matched route (e.g. `:id`, `{id}`, `*rest`).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RouteParams {
-  storage: ParamStorage,
+  names: Option<Arc<[Box<str>]>>,
+  values: ParamValues,
 }
 
-impl fmt::Debug for RouteParams {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("RouteParams").field("entries", &self.iter().collect::<Vec<_>>()).finish()
+impl Default for RouteParams {
+  #[inline]
+  fn default() -> Self {
+    Self { names: None, values: ParamValues::Empty }
   }
 }
 
@@ -103,6 +71,16 @@ impl PartialEq for RouteParams {
 
 impl Eq for RouteParams {}
 
+impl fmt::Debug for RouteParams {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut map = f.debug_map();
+    for (k, v) in self.iter() {
+      map.entry(&k, &v);
+    }
+    map.finish()
+  }
+}
+
 impl RouteParams {
   /// Creates an empty parameter collection.
   #[inline]
@@ -113,10 +91,9 @@ impl RouteParams {
   /// Returns the raw parameter value for `name`, if present.
   #[inline]
   pub fn get(&self, name: &str) -> Option<&str> {
-    match &self.storage {
-      ParamStorage::Inline { entries, len } => entries[..usize::from(*len)].iter().flatten().find(|(k, _)| k.as_ref() == name).map(|(_, v)| v.as_str()),
-      ParamStorage::Heap(entries) => entries.iter().find(|(k, _)| k.as_ref() == name).map(|(_, v)| v.as_str()),
-    }
+    let names = self.names.as_deref()?;
+    let idx = names.iter().position(|k| &**k == name)?;
+    self.values.get(idx)
   }
 
   /// Parses the parameter `name` into type `T` using [`FromStr`].
@@ -131,10 +108,8 @@ impl RouteParams {
   /// Returns the number of captured parameters.
   #[inline]
   pub fn len(&self) -> usize {
-    match &self.storage {
-      ParamStorage::Inline { len, .. } => usize::from(*len),
-      ParamStorage::Heap(entries) => entries.len(),
-    }
+    let name_len = self.names.as_deref().map_or(0, |n| n.len());
+    name_len.min(self.values.len())
   }
 
   /// Returns `true` if no parameters were captured.
@@ -145,12 +120,9 @@ impl RouteParams {
 
   /// Iterates over `(name, value)` pairs in capture order.
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-    type ParamEntry = (Arc<str>, ParamValue);
-    let (inline_slice, heap_slice): (&[Option<ParamEntry>], &[ParamEntry]) = match &self.storage {
-      ParamStorage::Inline { entries, len } => (&entries[..usize::from(*len)], &[]),
-      ParamStorage::Heap(entries) => (&[], entries.as_slice()),
-    };
-    inline_slice.iter().flatten().map(|(k, v)| (k.as_ref(), v.as_str())).chain(heap_slice.iter().map(|(k, v)| (k.as_ref(), v.as_str())))
+    let len = self.len();
+    let names = self.names.as_deref().unwrap_or(&[]);
+    (0..len).filter_map(move |i| Some((&*names[i], self.values.get(i)?)))
   }
 }
 
@@ -187,56 +159,47 @@ fn parse_segment(seg: &str) -> SegmentKind<'_> {
 
 #[inline]
 fn strip_query(path: &str) -> &str {
-  match path.as_bytes().iter().position(|&b| b == b'?') {
-    Some(i) => &path[..i],
-    None => path,
-  }
+  path.split_once('?').map_or(path, |(p, _)| p)
 }
 
 #[inline]
-fn next_segment(rest: &str) -> Option<(&str, &str)> {
-  let trimmed = rest.trim_start_matches('/');
-  if trimmed.is_empty() {
+fn next_segment(path: &str) -> Option<(&str, &str)> {
+  let rem = path.trim_start_matches('/');
+  if rem.is_empty() {
     return None;
   }
-  match trimmed.as_bytes().iter().position(|&b| b == b'/') {
-    Some(i) => Some((&trimmed[..i], &trimmed[i + 1..])),
-    None => Some((trimmed, "")),
+  match rem.find('/') {
+    Some(idx) => Some((&rem[..idx], &rem[idx + 1..])),
+    None => Some((rem, "")),
   }
 }
 
 #[inline]
-fn normalize_wildcard(rest: &str) -> Cow<'_, str> {
-  let trimmed = rest.trim_matches('/');
+fn normalize_wildcard(rem: &str) -> Cow<'_, str> {
+  let trimmed = rem.trim_matches('/');
   if !trimmed.contains("//") {
     return Cow::Borrowed(trimmed);
   }
   let mut out = String::with_capacity(trimmed.len());
-  let mut cur = trimmed;
-  while let Some((seg, next)) = next_segment(cur) {
+  for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
     if !out.is_empty() {
       out.push('/');
     }
     out.push_str(seg);
-    cur = next;
   }
   Cow::Owned(out)
 }
 
-fn split_path(path: &str) -> Vec<&str> {
-  strip_query(path).split('/').filter(|s| !s.is_empty()).collect()
-}
-
-struct ParamBuf<'p> {
-  inline: [Option<Cow<'p, str>>; INLINE_PARAM_SLOTS],
+struct MatchValues<'p> {
+  inline: [Cow<'p, str>; INLINE_MATCH_SLOTS],
   len: usize,
   overflow: Vec<Cow<'p, str>>,
 }
 
-impl<'p> ParamBuf<'p> {
+impl<'p> MatchValues<'p> {
   #[inline]
   fn new() -> Self {
-    Self { inline: [None, None, None, None], len: 0, overflow: Vec::new() }
+    Self { inline: [const { Cow::Borrowed("") }; INLINE_MATCH_SLOTS], len: 0, overflow: Vec::new() }
   }
 
   #[inline]
@@ -246,8 +209,8 @@ impl<'p> ParamBuf<'p> {
 
   #[inline]
   fn push(&mut self, val: Cow<'p, str>) {
-    if self.len < INLINE_PARAM_SLOTS {
-      self.inline[self.len] = Some(val);
+    if self.len < INLINE_MATCH_SLOTS {
+      self.inline[self.len] = val;
     } else {
       self.overflow.push(val);
     }
@@ -255,20 +218,58 @@ impl<'p> ParamBuf<'p> {
   }
 
   #[inline]
-  fn truncate(&mut self, new_len: usize) {
-    if new_len >= self.len {
+  fn truncate(&mut self, mark: usize) {
+    if mark >= self.len {
       return;
     }
-    if new_len < INLINE_PARAM_SLOTS {
-      let end = self.len.min(INLINE_PARAM_SLOTS);
-      for slot in &mut self.inline[new_len..end] {
-        *slot = None;
-      }
-      self.overflow.clear();
-    } else {
-      self.overflow.truncate(new_len - INLINE_PARAM_SLOTS);
+    if self.len > INLINE_MATCH_SLOTS {
+      self.overflow.truncate(mark.saturating_sub(INLINE_MATCH_SLOTS));
     }
-    self.len = new_len;
+    let clear_end = self.len.min(INLINE_MATCH_SLOTS);
+    for slot in &mut self.inline[mark.min(INLINE_MATCH_SLOTS)..clear_end] {
+      *slot = Cow::Borrowed("");
+    }
+    self.len = mark;
+  }
+
+  #[inline]
+  fn get(&self, idx: usize) -> &str {
+    if idx < INLINE_MATCH_SLOTS { self.inline[idx].as_ref() } else { self.overflow[idx - INLINE_MATCH_SLOTS].as_ref() }
+  }
+
+  fn into_param_values(mut self, count: usize) -> ParamValues {
+    let n = count.min(self.len);
+    if n == 0 {
+      return ParamValues::Empty;
+    }
+    if n <= INLINE_PARAM_SLOTS {
+      let mut total = 0usize;
+      for i in 0..n {
+        total = total.saturating_add(self.get(i).len());
+      }
+      if total <= INLINE_PARAM_BYTES {
+        let mut buf = [0u8; INLINE_PARAM_BYTES];
+        let mut ranges = [(0u16, 0u16); INLINE_PARAM_SLOTS];
+        let mut pos = 0usize;
+        for (i, range) in ranges.iter_mut().enumerate().take(n) {
+          let bytes = self.get(i).as_bytes();
+          let end = pos + bytes.len();
+          buf[pos..end].copy_from_slice(bytes);
+          *range = (pos as u16, end as u16);
+          pos = end;
+        }
+        return ParamValues::Inline { buf, ranges, len: n as u8 };
+      }
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+      if i < INLINE_MATCH_SLOTS {
+        out.push(core::mem::replace(&mut self.inline[i], Cow::Borrowed("")).into_owned());
+      } else {
+        out.push(self.overflow[i - INLINE_MATCH_SLOTS].as_ref().into());
+      }
+    }
+    ParamValues::Heap(out)
   }
 }
 
@@ -340,11 +341,11 @@ impl<'a> AllowedMethods<'a> {
 
 struct RouteEntry<H> {
   handler: H,
-  param_names: Vec<Arc<str>>,
+  param_names: Option<Arc<[Box<str>]>>,
 }
 
 struct TrieNode<H> {
-  static_children: Vec<(Box<str>, TrieNode<H>)>,
+  static_children: BTreeMap<String, TrieNode<H>>,
   param_child: Option<Box<TrieNode<H>>>,
   wildcard_child: Option<Box<TrieNode<H>>>,
   exact_handlers: Vec<(Method, RouteEntry<H>)>,
@@ -353,7 +354,7 @@ struct TrieNode<H> {
 
 impl<H> Default for TrieNode<H> {
   fn default() -> Self {
-    Self { static_children: Vec::new(), param_child: None, wildcard_child: None, exact_handlers: Vec::new(), any_handler: None }
+    Self { static_children: BTreeMap::new(), param_child: None, wildcard_child: None, exact_handlers: Vec::new(), any_handler: None }
   }
 }
 
@@ -364,24 +365,10 @@ enum MatchResult<'a, H> {
 }
 
 impl<H> TrieNode<H> {
-  #[inline]
-  fn get_static_child(&self, lit: &str) -> Option<&TrieNode<H>> {
-    self.static_children.binary_search_by(|(k, _)| k.as_ref().cmp(lit)).ok().map(|idx| &self.static_children[idx].1)
-  }
-
-  fn get_or_insert_static_child(&mut self, lit: &str) -> &mut TrieNode<H> {
-    match self.static_children.binary_search_by(|(k, _)| k.as_ref().cmp(lit)) {
-      Ok(idx) => &mut self.static_children[idx].1,
-      Err(idx) => {
-        self.static_children.insert(idx, (Box::from(lit), TrieNode::default()));
-        &mut self.static_children[idx].1
-      }
-    }
-  }
-
-  fn insert(&mut self, segments: &[&str], method: RouteMethod, handler: H, mut param_names: Vec<Arc<str>>) {
-    let Some((&first, rest)) = segments.split_first() else {
-      let entry = RouteEntry { handler, param_names };
+  fn insert(&mut self, path: &str, method: RouteMethod, handler: H, mut param_names: Vec<Box<str>>) {
+    let Some((first, rest)) = next_segment(path) else {
+      let names = (!param_names.is_empty()).then(|| Arc::<[Box<str>]>::from(param_names));
+      let entry = RouteEntry { handler, param_names: names };
       match method {
         RouteMethod::Any => self.any_handler = Some(entry),
         RouteMethod::Exact(m) => {
@@ -396,24 +383,24 @@ impl<H> TrieNode<H> {
     };
     match parse_segment(first) {
       SegmentKind::Static(lit) => {
-        let child = self.get_or_insert_static_child(lit);
+        let child = self.static_children.entry(String::from(lit)).or_default();
         child.insert(rest, method, handler, param_names);
       }
       SegmentKind::Param(name) => {
-        param_names.push(Arc::from(name));
+        param_names.push(Box::from(name));
         let child = self.param_child.get_or_insert_with(|| Box::new(TrieNode::default()));
         child.insert(rest, method, handler, param_names);
       }
       SegmentKind::Wildcard(name) => {
-        param_names.push(Arc::from(name));
+        param_names.push(Box::from(name));
         let child = self.wildcard_child.get_or_insert_with(|| Box::new(TrieNode::default()));
-        child.insert(&[], method, handler, param_names);
+        child.insert("", method, handler, param_names);
       }
     }
   }
 
   #[inline]
-  fn match_terminal<'a>(&'a self, method: &Method, allowed: &mut AllowedMethods<'a>) -> Option<&'a RouteEntry<H>> {
+  fn match_leaf<'a>(&'a self, method: &Method, allowed: &mut AllowedMethods<'a>) -> Option<&'a RouteEntry<H>> {
     if let Some((_, entry)) = self.exact_handlers.iter().find(|(m, _)| m == method) {
       return Some(entry);
     }
@@ -426,13 +413,12 @@ impl<H> TrieNode<H> {
     None
   }
 
-  #[inline]
-  fn probe_child<'a, 'p>(&'a self, rest: &'p str, method: &Method, values: &mut ParamBuf<'p>, pushed: Option<Cow<'p, str>>, allowed: &mut AllowedMethods<'a>) -> Option<&'a RouteEntry<H>> {
+  fn probe_child<'a, 'p>(&'a self, rem: &'p str, method: &Method, values: &mut MatchValues<'p>, pushed: Option<&'p str>, allowed: &mut AllowedMethods<'a>) -> Option<&'a RouteEntry<H>> {
     let mark = values.len();
     if let Some(val) = pushed {
-      values.push(val);
+      values.push(Cow::Borrowed(val));
     }
-    match self.resolve(rest, method, values) {
+    match self.resolve(rem, method, values) {
       MatchResult::Found(entry) => Some(entry),
       MatchResult::MethodNotAllowed(allow) => {
         values.truncate(mark);
@@ -446,14 +432,15 @@ impl<H> TrieNode<H> {
     }
   }
 
-  fn resolve<'a, 'p>(&'a self, rest: &'p str, method: &Method, values: &mut ParamBuf<'p>) -> MatchResult<'a, H> {
-    let Some((head, tail)) = next_segment(rest) else {
+  fn resolve<'a, 'p>(&'a self, rem: &'p str, method: &Method, values: &mut MatchValues<'p>) -> MatchResult<'a, H> {
+    let rem = rem.trim_start_matches('/');
+    let Some((head, tail)) = next_segment(rem) else {
       let mut allowed = AllowedMethods::default();
-      if let Some(entry) = self.match_terminal(method, &mut allowed) {
+      if let Some(entry) = self.match_leaf(method, &mut allowed) {
         return MatchResult::Found(entry);
       }
       if let Some(child) = &self.wildcard_child
-        && let Some(entry) = child.match_terminal(method, &mut allowed)
+        && let Some(entry) = child.match_leaf(method, &mut allowed)
       {
         values.push(Cow::Borrowed(""));
         return MatchResult::Found(entry);
@@ -463,7 +450,7 @@ impl<H> TrieNode<H> {
     let mut allowed = AllowedMethods::default();
 
     // 1. Static match (highest priority).
-    if let Some(child) = self.get_static_child(head)
+    if let Some(child) = self.static_children.get(head)
       && let Some(entry) = child.probe_child(tail, method, values, None, &mut allowed)
     {
       return MatchResult::Found(entry);
@@ -471,16 +458,16 @@ impl<H> TrieNode<H> {
 
     // 2. Named parameter match (`:id` / `{id}`).
     if let Some(child) = &self.param_child
-      && let Some(entry) = child.probe_child(tail, method, values, Some(Cow::Borrowed(head)), &mut allowed)
+      && let Some(entry) = child.probe_child(tail, method, values, Some(head), &mut allowed)
     {
       return MatchResult::Found(entry);
     }
 
-    // 3. Wildcard match (`*` / `*rest` / `{*rest}`) — check method before normalizing wildcard slice.
+    // 3. Wildcard match (`*` / `*rest` / `{*rest}`) — check method before normalizing/allocating.
     if let Some(child) = &self.wildcard_child
-      && let Some(entry) = child.match_terminal(method, &mut allowed)
+      && let Some(entry) = child.match_leaf(method, &mut allowed)
     {
-      values.push(normalize_wildcard(rest));
+      values.push(normalize_wildcard(rem));
       return MatchResult::Found(entry);
     }
 
@@ -489,30 +476,12 @@ impl<H> TrieNode<H> {
 }
 
 #[inline]
-fn build_route_params(names: &[Arc<str>], mut values: ParamBuf<'_>) -> RouteParams {
-  let count = names.len().min(values.len());
-  if count == 0 {
-    return RouteParams::new();
-  }
-  if count <= INLINE_PARAM_SLOTS {
-    let mut entries: [Option<(Arc<str>, ParamValue)>; INLINE_PARAM_SLOTS] = [None, None, None, None];
-    for i in 0..count {
-      if let Some(val) = values.inline[i].take() {
-        entries[i] = Some((Arc::clone(&names[i]), ParamValue::from_cow(val)));
-      }
-    }
-    return RouteParams { storage: ParamStorage::Inline { entries, len: count as u8 } };
-  }
-  let mut entries = Vec::with_capacity(count);
-  for i in 0..INLINE_PARAM_SLOTS {
-    if let Some(val) = values.inline[i].take() {
-      entries.push((Arc::clone(&names[i]), ParamValue::from_cow(val)));
-    }
-  }
-  for (name, val) in names[INLINE_PARAM_SLOTS..count].iter().zip(values.overflow) {
-    entries.push((Arc::clone(name), ParamValue::from_cow(val)));
-  }
-  RouteParams { storage: ParamStorage::Heap(entries) }
+fn build_route_params(names: &Option<Arc<[Box<str>]>>, values: MatchValues<'_>) -> RouteParams {
+  let Some(names) = names else {
+    return RouteParams::default();
+  };
+  let count = names.len();
+  RouteParams { names: Some(Arc::clone(names)), values: values.into_param_values(count) }
 }
 
 fn method_not_allowed_response(allowed: &AllowedMethods<'_>) -> Response {
@@ -552,8 +521,7 @@ macro_rules! impl_router_methods {
       where
         F: $($handler_bound)+ + 'static,
       {
-        let segs = split_path(path);
-        self.root.insert(&segs, RouteMethod::Exact(method), Box::new(handler), Vec::new());
+        self.root.insert(strip_query(path), RouteMethod::Exact(method), Box::new(handler), Vec::new());
         self
       }
 
@@ -561,8 +529,7 @@ macro_rules! impl_router_methods {
       where
         F: $($handler_bound)+ + 'static,
       {
-        let segs = split_path(path);
-        self.root.insert(&segs, RouteMethod::Any, Box::new(handler), Vec::new());
+        self.root.insert(strip_query(path), RouteMethod::Any, Box::new(handler), Vec::new());
         self
       }
 
@@ -577,9 +544,8 @@ impl Router {
   /// Dispatches `request` against registered routes, returning automatic `404 Not Found`
   /// or `405 Method Not Allowed` (with sorted `Allow` header) when unmatched.
   pub fn handle(&self, request: Request) -> Response {
-    let clean = strip_query(request.path());
-    let mut values = ParamBuf::new();
-    match self.root.resolve(clean, &request.method, &mut values) {
+    let mut values = MatchValues::new();
+    match self.root.resolve(request.path(), &request.method, &mut values) {
       MatchResult::Found(entry) => {
         let params = build_route_params(&entry.param_names, values);
         (entry.handler)(request, params)
@@ -605,9 +571,8 @@ impl StreamingRouter {
   /// Dispatches a [`StreamingRequest`] against registered routes, automatically writing
   /// `404 Not Found` or `405 Method Not Allowed` (with `Allow` header) when unmatched.
   pub fn handle(&self, request: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> {
-    let clean = strip_query(request.path());
-    let mut values = ParamBuf::new();
-    match self.root.resolve(clean, &request.method, &mut values) {
+    let mut values = MatchValues::new();
+    match self.root.resolve(request.path(), &request.method, &mut values) {
       MatchResult::Found(entry) => {
         let params = build_route_params(&entry.param_names, values);
         (entry.handler)(request, params, writer)
