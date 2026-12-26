@@ -646,7 +646,7 @@ impl<'a, 'b> WireReader<'a, 'b> {
   }
   #[cfg(feature = "pqc")]
   #[inline]
-  pub(crate) fn read_u8(&mut self) -> Result<u8, crate::error::IntegrityError> {
+  fn read_u8(&mut self) -> Result<u8, crate::error::IntegrityError> {
     self.cursor.read_u8().map_err(|e| self.err(e))
   }
   #[inline]
