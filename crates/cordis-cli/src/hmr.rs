@@ -22,7 +22,7 @@ use futures_util::future::join_all;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -629,19 +629,22 @@ impl WasmHmr {
       Err(err) => return mk_err(&fallback_name, ReloadErrorPhase::Compile, format!("reload preparation task failed: {err}"), vec![]),
     };
     let (sig_unchanged, manifest_unchanged) = (cur_sig_digest == e.sig_digest, cur_manifest_digest == e.manifest_digest);
+    let invalidate_digests = || {
+      if (!sig_unchanged || !manifest_unchanged)
+        && let Some(slot) = lock(&self.inner.plugins).get_mut(&key)
+      {
+        if !sig_unchanged {
+          slot.sig_digest = Some(Blake3Hash::ZERO);
+        }
+        if !manifest_unchanged {
+          slot.manifest_digest = Some(Blake3Hash::ZERO);
+        }
+      }
+    };
     let effective_manifest = match resolved_manifest {
       Ok(m) => m,
       Err(message) => {
-        if (!sig_unchanged || !manifest_unchanged)
-          && let Some(slot) = lock(&self.inner.plugins).get_mut(&key)
-        {
-          if !sig_unchanged {
-            slot.sig_digest = Some(Blake3Hash::ZERO);
-          }
-          if !manifest_unchanged {
-            slot.manifest_digest = Some(Blake3Hash::ZERO);
-          }
-        }
+        invalidate_digests();
         return mk_err(&fallback_name, ReloadErrorPhase::Compile, message, vec![]);
       }
     };
@@ -651,16 +654,7 @@ impl WasmHmr {
       Ok(Some(c)) => c,
       Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
       Err(er) => {
-        if (!sig_unchanged || !manifest_unchanged)
-          && let Some(slot) = lock(&self.inner.plugins).get_mut(&key)
-        {
-          if !sig_unchanged {
-            slot.sig_digest = Some(Blake3Hash::ZERO);
-          }
-          if !manifest_unchanged {
-            slot.manifest_digest = Some(Blake3Hash::ZERO);
-          }
-        }
+        invalidate_digests();
         return mk_err(&name, ReloadErrorPhase::Compile, er.to_string(), vec![]);
       }
     };
@@ -763,32 +757,7 @@ impl WasmHmr {
   }
   #[cfg(feature = "template")]
   fn collect_disk_template_paths(scan_root: &Path, max_artifacts: usize) -> Vec<(PathBuf, PathBuf)> {
-    let Ok(canon_root) = std::fs::canonicalize(scan_root) else { return Vec::new() };
-    let (mut stack, mut out) = (vec![canon_root.clone()], Vec::new());
-    while let Some(dir) = stack.pop().filter(|_| out.len() < max_artifacts) {
-      let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-      let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-      entries.sort_by_key(|e| e.file_name());
-      for entry in entries {
-        if out.len() >= max_artifacts {
-          break;
-        }
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
-          continue;
-        }
-        let path = entry.path();
-        if ft.is_dir() && !entry.file_name().to_str().is_some_and(crate::runtime::is_default_ignored_watch_dir) {
-          stack.push(path);
-        } else if ft.is_file()
-          && cordis_template::is_template_path(&path)
-          && let Ok(rel) = path.strip_prefix(&canon_root)
-        {
-          out.push((rel.to_path_buf(), path));
-        }
-      }
-    }
-    out
+    crate::runtime::collect_template_paths_under(scan_root, max_artifacts)
   }
   #[cfg(feature = "template")]
   fn collect_disk_templates(scan_root: &Path, max_artifacts: usize) -> Vec<(PathBuf, String)> {
@@ -838,6 +807,39 @@ impl WasmHmr {
     norm_path.starts_with(nr) || cr.is_some_and(|r| norm_path.starts_with(r)) || canon_path.is_some_and(|cp| cp.starts_with(nr) || cr.is_some_and(|r| cp.starts_with(r)))
   }
   #[cfg(feature = "template")]
+  fn evict_removed_dir(
+    cache: &std::sync::RwLock<cordis_template::TemplateCache>, norm_path: &Path, canon_path: Option<&Path>, root_dir: Option<(&Path, Option<&Path>)>, watcher_roots: &[(PathBuf, PathBuf)],
+    known: &mut HashSet<PathBuf>,
+  ) {
+    let rel_prefix = if let Some((nr, cr)) = root_dir {
+      canon_path
+        .and_then(|cp| cr.and_then(|r| cp.strip_prefix(r).ok()).or_else(|| cp.strip_prefix(nr).ok()))
+        .or_else(|| cr.and_then(|r| norm_path.strip_prefix(r).ok()))
+        .or_else(|| norm_path.strip_prefix(nr).ok())
+        .map(Path::to_path_buf)
+    } else {
+      watcher_roots.iter().find_map(|(raw, canon)| {
+        canon_path
+          .and_then(|cp| cp.strip_prefix(canon).ok().or_else(|| cp.strip_prefix(raw).ok()))
+          .or_else(|| norm_path.strip_prefix(canon).ok())
+          .or_else(|| norm_path.strip_prefix(raw).ok())
+          .map(Path::to_path_buf)
+      })
+    };
+    let evicted: Vec<PathBuf> = known
+      .iter()
+      .filter(|k| rel_prefix.as_deref().is_some_and(|p| p.as_os_str().is_empty() || k.starts_with(p)) || k.starts_with(norm_path) || canon_path.is_some_and(|cp| k.starts_with(cp)))
+      .cloned()
+      .collect();
+    if !evicted.is_empty() {
+      let mut guard = cordis_core::lock::write(cache);
+      for k in evicted {
+        let _ = guard.remove_path(&k);
+        known.remove(&k);
+      }
+    }
+  }
+  #[cfg(feature = "template")]
   fn restore_evicted_templates(cache: &std::sync::RwLock<cordis_template::TemplateCache>, scan_roots: &[PathBuf], known: &mut HashSet<PathBuf>) {
     let max_art = cordis_core::lock::read(cache).max_artifacts();
     for root in scan_roots {
@@ -881,6 +883,9 @@ impl WasmHmr {
           let canon_path = Self::canonicalize_best_effort(path);
           let is_dir_or_any = matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any);
           if is_dir_or_any && Self::path_in_root(&norm_path, canon_path.as_deref(), root_ref) {
+            if matches!(kind, cordis_fs::WatchEventKind::RemoveDir) {
+              Self::evict_removed_dir(&cache, &norm_path, canon_path.as_deref(), root_ref, &roots, &mut known);
+            }
             needs_dir_recovery = true;
             touched = true;
             if !cordis_template::is_template_path(path) {
@@ -1262,49 +1267,36 @@ impl HmrHttpControl {
     (vals.len() == 1 && vals[0].len() <= max).then(|| vals[0])
   }
   fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
-    let mut data = String::with_capacity(192);
-    let _ = write!(data, "{{\"seq\":{},\"timestamp_ms\":{},\"type\":\"{}\",\"event\":{{", env.seq, env.timestamp_ms, env.event.event_type());
-    let qs = |o: &mut String, pairs: &[(&str, &str)]| {
-      for (i, &(k, v)) in pairs.iter().enumerate() {
-        if i > 0 {
-          o.push(',');
-        }
-        let _ = write!(o, "\"{k}\":");
-        crate::yaml::write_yaml_quoted(o, v);
-      }
-    };
-    match &env.event {
-      ReloadEvent::Connected { latest_seq } => _ = write!(data, "\"latest_seq\":{latest_seq}"),
-      ReloadEvent::FullReload { reason } => qs(&mut data, &[("reason", reason)]),
-      ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => {
-        qs(&mut data, &[("path", path), ("plugin_name", plugin_name)]);
-        let _ = write!(data, ",\"replaced_fibers\":{replaced_fibers}");
-      }
-      ReloadEvent::Failed { path, error } => {
-        let phase = match error.phase {
-          ReloadErrorPhase::Compile => "compile",
-          ReloadErrorPhase::SettleRollback => "settle_rollback",
-        };
-        qs(&mut data, &[("path", path)]);
-        data.push_str(",\"error\":{");
-        qs(&mut data, &[("phase", phase), ("plugin_name", &error.plugin_name), ("path", &error.path), ("message", &error.message)]);
-        data.push_str(",\"fiber_ids\":[");
-        for (i, id) in error.fiber_ids.iter().enumerate() {
-          if i > 0 {
-            data.push(',');
-          }
-          push_u64(&mut data, *id);
-        }
-        data.push_str("]}");
-      }
-      ReloadEvent::Skipped { path, reason } => qs(&mut data, &[("path", path), ("reason", reason)]),
-      ReloadEvent::Custom { event, payload } => qs(&mut data, &[("event", event), ("payload", payload)]),
-      ReloadEvent::CssUpdated { path, href, timestamp_ms } => {
-        qs(&mut data, &[("path", path), ("href", href)]);
-        let _ = write!(data, ",\"timestamp_ms\":{timestamp_ms}");
-      }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum SseBody<'a> {
+      Connected { latest_seq: u64 },
+      FullReload { reason: &'a str },
+      Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
+      Failed { path: &'a str, error: &'a ReloadError },
+      Skipped { path: &'a str, reason: &'a str },
+      Custom { event: &'a str, payload: &'a str },
+      CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
     }
-    data.push_str("}}");
+    #[derive(Serialize)]
+    struct SsePayload<'a> {
+      seq: u64,
+      timestamp_ms: u64,
+      #[serde(rename = "type")]
+      kind: &'static str,
+      event: SseBody<'a>,
+    }
+    let event = match &env.event {
+      ReloadEvent::Connected { latest_seq } => SseBody::Connected { latest_seq: *latest_seq },
+      ReloadEvent::FullReload { reason } => SseBody::FullReload { reason },
+      ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => SseBody::Reloaded { path, plugin_name, replaced_fibers: *replaced_fibers },
+      ReloadEvent::Failed { path, error } => SseBody::Failed { path, error },
+      ReloadEvent::Skipped { path, reason } => SseBody::Skipped { path, reason },
+      ReloadEvent::Custom { event, payload } => SseBody::Custom { event, payload },
+      ReloadEvent::CssUpdated { path, href, timestamp_ms } => SseBody::CssUpdated { path, href, timestamp_ms: *timestamp_ms },
+    };
+    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event })
+      .map_err(|e| ServerError::Internal(format!("failed to serialize HMR SSE event: {e}")))?;
     let mut id_buf = String::with_capacity(20);
     push_u64(&mut id_buf, env.seq);
     Ok(SseEvent::new().id(id_buf)?.event(env.event.event_type())?.data(data))

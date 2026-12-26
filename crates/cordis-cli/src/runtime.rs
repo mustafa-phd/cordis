@@ -233,15 +233,15 @@ fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
   Ok(())
 }
 #[cfg(feature = "template")]
-fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) -> Vec<PathBuf> {
+pub(crate) fn collect_template_paths_under(root: &Path, max_artifacts: usize) -> Vec<(PathBuf, PathBuf)> {
   let Ok(canon_root) = std::fs::canonicalize(root) else { return Vec::new() };
-  let (mut stack, mut loaded) = (vec![canon_root.clone()], Vec::new());
-  while let Some(dir) = stack.pop().filter(|_| loaded.len() < max_artifacts) {
+  let (mut stack, mut out) = (vec![canon_root.clone()], Vec::new());
+  while let Some(dir) = stack.pop().filter(|_| out.len() < max_artifacts) {
     let Ok(rd) = std::fs::read_dir(&dir) else { continue };
     let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-      if loaded.len() >= max_artifacts {
+      if out.len() >= max_artifacts {
         break;
       }
       let Ok(ft) = entry.file_type() else { continue };
@@ -254,14 +254,22 @@ fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Pat
       } else if ft.is_file()
         && cordis_template::is_template_path(&path)
         && let Ok(rel) = path.strip_prefix(&canon_root)
-        && let Ok(source) = crate::read_bounded_string(&path, max_source_bytes)
-        && svc.register_template(rel, &source).is_ok()
       {
-        loaded.push(rel.to_path_buf());
+        out.push((rel.to_path_buf(), path));
       }
     }
   }
-  loaded
+  out
+}
+#[cfg(feature = "template")]
+fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) -> Vec<PathBuf> {
+  collect_template_paths_under(root, max_artifacts)
+    .into_iter()
+    .filter_map(|(rel, path)| {
+      let source = crate::read_bounded_string(&path, max_source_bytes).ok()?;
+      svc.register_template(&rel, &source).ok().map(|_| rel)
+    })
+    .collect()
 }
 pub struct BuiltinComponentDeps {
   pub fs: Fs,
@@ -438,13 +446,12 @@ pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, Startup
   if let Some(ref lvl) = config.log_level {
     svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| lvl.clone()));
   }
-  let exp_cfg = config.log_format.map_or_else(ExporterConfig::default, |f| ExporterConfig::default().with_format(f));
-  if config.log_format.is_some() {
-    if let Some(id) = svc.console_exporter_id() {
-      svc.remove_exporter(id);
-    }
-    svc.register_exporter(Arc::new(ConsoleExporter::with_config(exp_cfg.clone())));
+  let base_cfg = config.log_format.map_or_else(ExporterConfig::default, |f| ExporterConfig::default().with_format(f));
+  let console_cfg = base_cfg.clone().with_ansi(config.color.should_color_stderr());
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
   }
+  svc.register_exporter(Arc::new(ConsoleExporter::with_config(console_cfg)));
   let rotation = match config.log_rotate.as_deref() {
     Some(spec) => spec.parse::<RotationPolicy>().map_err(StartupError::boot)?,
     None => RotationPolicy::None,
@@ -454,7 +461,7 @@ pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, Startup
     return Err(StartupError::boot("`--log-rotate` and `--log-max-files` require `--log-file`"));
   }
   if let Some(ref path) = config.log_file {
-    let fcfg = FileExporterConfig::new(path).with_exporter_config(exp_cfg).with_rotation(rotation).with_max_files(config.log_max_files);
+    let fcfg = FileExporterConfig::new(path).with_exporter_config(base_cfg.with_ansi(false)).with_rotation(rotation).with_max_files(config.log_max_files);
     let exp = FileExporter::new(fcfg).map_err(|e| StartupError::boot(format!("failed to open log file `{path}`: {e}")))?;
     svc.register_exporter(Arc::new(exp));
   }
@@ -631,7 +638,8 @@ impl NativeRuntime {
         (config.trust_keys.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), config.wasm_plugins.clone(), icfg.wasm_manifests.clone(), preloaded.effective_tree.clone());
       tokio::task::spawn_blocking(move || -> Result<_, StartupError> {
         let trust_store = build_runtime_trust_store(&trust_keys_b, &extra_keys_b, Some(&base_dir_b), Some(&cfg_dir_b)).map_err(StartupError::boot)?;
-        let verified_sidecars = crate::wasm_host::collect_verified_sidecars(&wasm_plugins_b, &wasm_manifests_b, &cfg_dir_b, &tree_b, trust_store.as_ref(), MAX_WASM_FILE_BYTES);
+        let verified_sidecars =
+          crate::wasm_host::collect_verified_sidecars(&wasm_plugins_b, &wasm_manifests_b, &cfg_dir_b, &tree_b, trust_store.as_ref(), MAX_WASM_FILE_BYTES).map_err(StartupError::boot)?;
         Ok((trust_store, verified_sidecars))
       })
       .await
@@ -1014,7 +1022,7 @@ impl TemplateServiceRegistry {
     let root = root.map(|r| std::fs::canonicalize(&r).unwrap_or(r));
     self.register_with_root_and_paths(svc, root, Vec::new())
   }
-  pub(crate) fn register_with_root_and_paths(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>, paths: Vec<PathBuf>) -> u64 {
+  fn register_with_root_and_paths(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>, paths: Vec<PathBuf>) -> u64 {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let listeners: Vec<_> = {
       let mut st = lock(&self.state);
