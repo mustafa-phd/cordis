@@ -180,78 +180,39 @@ impl WitnessStateStore for MemoryWitnessStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod posix {
-  use std::fs;
-  use std::io::{ErrorKind, Read as _, Write as _};
   use std::path::{Path, PathBuf};
-  use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Mutex, PoisonError};
 
-  use cap_std::ambient_authority;
-  #[cfg(any(unix, windows))]
-  use cap_std::fs::OpenOptionsExt as _;
-  use cap_std::fs::{Dir as CapDir, OpenOptions as CapOpenOptions};
+  use cap_std::fs::Dir as CapDir;
 
   use super::{WitnessAdvanceOutcome, WitnessOriginState, WitnessStateStore, check_monotonic_advance};
   use crate::codec::{decode_postcard_bounded, encode_postcard_bounded};
   use crate::error::{IntegrityError, map_decode_err, map_encode_bounded_err};
   use crate::fxhash::fx_hash_str;
   use crate::hash::blake3_hash;
+  use crate::posix as store_posix;
 
   const WRITE_LOCK_STRIPES: usize = 64;
   const MAX_WITNESS_STATE_BYTES: usize = 256;
   const WITNESS_STATE_LABEL: &str = "witness origin state";
-  static POSIX_WITNESS_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-  #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "aarch64", target_arch = "arm")))]
-  const O_NOFOLLOW_FLAG: i32 = 0x10000;
-  #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "aarch64", target_arch = "arm"))))]
-  const O_NOFOLLOW_FLAG: i32 = 0x20000;
-  #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd"))]
-  const O_NOFOLLOW_FLAG: i32 = 0x0100;
-  #[cfg(windows)]
-  const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+  const STORE_KIND: &str = "witness";
 
   #[inline]
   fn stripe_for(origin: &str) -> usize {
     (fx_hash_str(origin) as usize) & (WRITE_LOCK_STRIPES - 1)
   }
 
-  fn io_err(path: &Path, err: std::io::Error) -> IntegrityError {
-    IntegrityError::Io { path: path.display().to_string(), message: err.to_string() }
-  }
-
-  fn apply_nofollow(opts: &mut CapOpenOptions) {
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd"))]
-    {
-      opts.custom_flags(O_NOFOLLOW_FLAG);
-    }
-    #[cfg(windows)]
-    {
-      opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-  }
-
-  fn read_nofollow_opts() -> CapOpenOptions {
-    let mut opts = CapOpenOptions::new();
-    opts.read(true);
-    apply_nofollow(&mut opts);
-    opts
-  }
-
-  fn create_new_nofollow_opts() -> CapOpenOptions {
-    let mut opts = CapOpenOptions::new();
-    opts.write(true).create_new(true);
-    apply_nofollow(&mut opts);
-    opts
-  }
-
   fn origin_rel_name(origin: &str) -> PathBuf {
-    let hex = blake3_hash(origin.as_bytes()).to_hex();
-    PathBuf::from(format!("{hex}.state"))
+    PathBuf::from(format!("{}.state", blake3_hash(origin.as_bytes()).to_hex()))
+  }
+
+  fn origin_lock_name(origin: &str) -> PathBuf {
+    PathBuf::from(format!("{}.lock", blake3_hash(origin.as_bytes()).to_hex()))
   }
 
   /// Durable POSIX filesystem [`WitnessStateStore`] using `cap-std` confinement,
-  /// striped per-origin mutexes, `O_NOFOLLOW`, `sync_all`, and atomic temp-file renames.
+  /// striped per-origin mutexes, per-origin OS file locks, `O_NOFOLLOW`, `sync_all`,
+  /// and atomic temp-file renames.
   #[derive(Debug)]
   pub struct PosixWitnessStore {
     root: PathBuf,
@@ -262,8 +223,7 @@ mod posix {
   impl PosixWitnessStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, IntegrityError> {
       let root = root.into();
-      fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
-      let root_dir = CapDir::open_ambient_dir(&root, ambient_authority()).map_err(|e| io_err(&root, e))?;
+      let root_dir = store_posix::open_root_dir(&root)?;
       let stripes = Box::new(std::array::from_fn(|_| Mutex::new(())));
       Ok(Self { root, root_dir, stripes })
     }
@@ -276,62 +236,12 @@ mod posix {
       self.root.join(origin_rel_name(origin))
     }
 
-    fn rel_io_err(&self, rel: &Path, err: std::io::Error) -> IntegrityError {
-      io_err(&self.root.join(rel), err)
-    }
-
-    fn reject_symlink_target(&self, rel: &Path) -> Result<(), IntegrityError> {
-      match self.root_dir.symlink_metadata(rel) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(IntegrityError::Io { path: self.root.join(rel).display().to_string(), message: "refusing to traverse symlink inside witness store".into() }),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(self.rel_io_err(rel, e)),
-      }
-    }
-
     fn read_state_file(&self, rel: &Path) -> Result<Option<WitnessOriginState>, IntegrityError> {
-      self.reject_symlink_target(rel)?;
-      let file = match self.root_dir.open_with(rel, &read_nofollow_opts()) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(self.rel_io_err(rel, e)),
+      let Some(bytes) = store_posix::read_file_nofollow_bounded(&self.root, &self.root_dir, rel, MAX_WITNESS_STATE_BYTES, "witness origin state bytes", STORE_KIND)? else {
+        return Ok(None);
       };
-      let mut bytes = Vec::new();
-      file.take((MAX_WITNESS_STATE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|e| self.rel_io_err(rel, e))?;
-      if bytes.len() > MAX_WITNESS_STATE_BYTES {
-        return Err(IntegrityError::LimitExceeded { kind: "witness origin state bytes", limit: MAX_WITNESS_STATE_BYTES, actual: bytes.len() });
-      }
       let state = decode_postcard_bounded(&bytes).map_err(|e| map_decode_err(e, "witness origin state bytes", WITNESS_STATE_LABEL))?;
       Ok(Some(state))
-    }
-
-    fn stage_temp_file(&self, target_rel: &Path, bytes: &[u8]) -> Result<PathBuf, IntegrityError> {
-      const MAX_TEMP_RETRIES: usize = 64;
-      let pid = std::process::id();
-      let opts = create_new_nofollow_opts();
-      for attempt in 0..MAX_TEMP_RETRIES {
-        let tmp = PathBuf::from(format!(".tmp.{pid}.{}", POSIX_WITNESS_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-        let mut file = match self.root_dir.open_with(&tmp, &opts) {
-          Ok(f) => f,
-          Err(err) if err.kind() == ErrorKind::AlreadyExists && attempt + 1 < MAX_TEMP_RETRIES => continue,
-          Err(err) => return Err(self.rel_io_err(&tmp, err)),
-        };
-        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-          drop(file);
-          let _ = self.root_dir.remove_file(&tmp);
-          return Err(self.rel_io_err(&tmp, err));
-        }
-        return Ok(tmp);
-      }
-      Err(IntegrityError::Io { path: self.root.join(target_rel).display().to_string(), message: "failed to allocate unique temporary witness state file".into() })
-    }
-
-    fn sync_dir(&self) -> Result<(), IntegrityError> {
-      #[cfg(unix)]
-      {
-        self.root_dir.open_with(Path::new("."), &read_nofollow_opts()).and_then(|f| f.sync_all()).map_err(|e| io_err(&self.root, e))?;
-      }
-      Ok(())
     }
   }
 
@@ -344,6 +254,7 @@ mod posix {
       check_monotonic_advance(expected, next)?;
       let rel = origin_rel_name(origin);
       let _guard = self.stripes[stripe_for(origin)].lock().unwrap_or_else(PoisonError::into_inner);
+      let _file_lock = store_posix::lock_exclusive_nofollow(&self.root, &self.root_dir, &origin_lock_name(origin), STORE_KIND)?;
       let existing = self.read_state_file(&rel)?;
       let current = existing.unwrap_or_else(WitnessOriginState::empty);
       if current != expected {
@@ -353,16 +264,16 @@ mod posix {
         return Ok(WitnessAdvanceOutcome::Advanced);
       }
       let bytes = encode_postcard_bounded(&next, MAX_WITNESS_STATE_BYTES).map_err(|e| map_encode_bounded_err(&next, e, "witness origin state bytes"))?;
-      let tmp = self.stage_temp_file(&rel, &bytes)?;
-      if let Err(err) = self.reject_symlink_target(&rel) {
+      let tmp = store_posix::stage_temp_file(&self.root, &self.root_dir, &rel, &bytes, STORE_KIND)?;
+      if let Err(err) = store_posix::reject_symlink_components(&self.root, &self.root_dir, &rel, STORE_KIND) {
         let _ = self.root_dir.remove_file(&tmp);
         return Err(err);
       }
       if let Err(err) = self.root_dir.rename(&tmp, &self.root_dir, &rel) {
         let _ = self.root_dir.remove_file(&tmp);
-        return Err(self.rel_io_err(&rel, err));
+        return Err(store_posix::rel_io_err(&self.root, &rel, err));
       }
-      self.sync_dir()?;
+      store_posix::sync_dir(&self.root, &self.root_dir, Path::new(""), STORE_KIND)?;
       Ok(WitnessAdvanceOutcome::Advanced)
     }
   }
@@ -495,7 +406,14 @@ impl<S: WitnessStateStore> TlogWitness<S> {
     let mut map = FxHashMap::default();
     for cfg in logs {
       validate_c2sp_origin(&cfg.origin)?;
-      map.insert(cfg.origin.clone(), cfg);
+      match map.entry(cfg.origin.clone()) {
+        std::collections::hash_map::Entry::Vacant(vac) => {
+          vac.insert(cfg);
+        }
+        std::collections::hash_map::Entry::Occupied(_) => {
+          return Err(ser_err(format!("duplicate witness log origin: {:?}", cfg.origin)));
+        }
+      }
     }
     Self::new(secret_key, signer_name, map, store)
   }

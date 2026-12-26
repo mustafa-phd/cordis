@@ -1186,3 +1186,27 @@ fn synthetic_level2_merkle_tile_boundary_65535_65536_65537() {
   verify_consistency(&tile_consistency_proof(&store, 65_535, 65_537).unwrap(), &root_65535, &root_65537).unwrap();
   verify_consistency(&tile_consistency_proof(&store, 65_536, 65_537).unwrap(), &root_65536, &root_65537).unwrap();
 }
+
+#[test]
+fn posix_tile_store_rejects_oversized_tile_files_with_limit_exceeded() {
+  let tmp = TempDir::new("posix-oversized-tile");
+  let store = PosixTileStore::new(tmp.path()).unwrap();
+  let hashes = tile_hashes();
+
+  // Write a valid full tile (8,192 bytes) and a valid partial tile (width 3 -> 96 bytes).
+  store.write_tile(0, 0, &hashes).unwrap();
+  store.write_tile(0, 1, &hashes[..3]).unwrap();
+
+  // Corrupt full tile on disk with 64 KiB (> FULL_TILE_BYTES).
+  let full_path = store.tile_path(0, 0, TILE_WIDTH).unwrap();
+  fs::write(&full_path, vec![0xABu8; 64 * 1024]).unwrap();
+  // Read stops at FULL_TILE_BYTES + 1 = 8,193 bytes instead of allocating 64 KiB.
+  assert_eq!(store.read_tile(0, 0, TILE_WIDTH), Err(IntegrityError::LimitExceeded { kind: "merkle tile bytes", limit: FULL_TILE_BYTES, actual: FULL_TILE_BYTES + 1 }));
+  // Writing over the corrupted full tile also fails via bounded check_file_prefix.
+  assert_eq!(store.write_tile(0, 0, &hashes), Err(IntegrityError::LimitExceeded { kind: "merkle tile bytes", limit: FULL_TILE_BYTES, actual: FULL_TILE_BYTES + 1 }));
+
+  // Corrupt partial tile (width 3 -> expected 96 bytes) on disk with 4,096 bytes.
+  let partial_path = store.tile_path(0, 1, 3).unwrap();
+  fs::write(&partial_path, vec![0xCDu8; 4_096]).unwrap();
+  assert_eq!(store.read_tile(0, 1, 3), Err(IntegrityError::LimitExceeded { kind: "merkle tile bytes", limit: 3 * TILE_HASH_LEN, actual: 3 * TILE_HASH_LEN + 1 }));
+}

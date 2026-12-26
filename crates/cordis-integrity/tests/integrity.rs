@@ -1488,7 +1488,9 @@ fn checkpoint_rejects_overlong_non_canonical_varints_and_matches_serde_wire() {
   assert_eq!(LedgerCheckpoint::from_postcard(&wire).unwrap(), cp);
 
   let sig_len = encode_postcard(&(ML_DSA_65_SIGNATURE_LEN as u64)).unwrap();
-  assert_eq!(build_cp_wire(&cp, &[0x01], &[0x03], &[0x01], &sig_len), wire);
+  let legacy_v1 = build_cp_wire(&cp, &[0x01], &[0x03], &[0x01], &sig_len);
+  assert_eq!(LedgerCheckpoint::from_postcard(&legacy_v1).unwrap(), cp);
+  assert_eq!(concat(&[&legacy_v1, &[0x00]]), wire);
   for bad in [
     build_cp_wire(&cp, &[0x81, 0x00], &[0x03], &[0x01], &sig_len),
     build_cp_wire(&cp, &[0x01], &[0x83, 0x00], &[0x01], &sig_len),
@@ -2102,7 +2104,7 @@ fn ledger_continuity_rejects_tampered_prefix_merkle_root() {
   }
 }
 
-#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "c2sp")]
 #[test]
 fn ledger_checkpoint_c2sp_signed_note_roundtrip_and_postcard_compatibility() {
   let k = kp(141);
@@ -2166,7 +2168,7 @@ fn ledger_checkpoint_c2sp_signed_note_roundtrip_and_postcard_compatibility() {
   assert!(matches!(LedgerCheckpoint::from_c2sp_note(&with_unknown_ext), Err(IntegrityError::Serialization(_))));
 }
 
-#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "c2sp")]
 #[test]
 fn ledger_checkpoint_c2sp_signed_note_rejects_malformed_and_oversized_inputs() {
   let k = kp(142);
@@ -2259,7 +2261,7 @@ fn ledger_checkpoint_c2sp_signed_note_rejects_malformed_and_oversized_inputs() {
   assert!(matches!(LedgerCheckpoint::from_c2sp_note(&truncated_sig_note), Err(IntegrityError::InvalidLength { expected: ML_DSA_65_SIGNATURE_LEN, actual: 5, .. })));
 }
 
-#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "c2sp")]
 #[test]
 fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowing() {
   const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2370,7 +2372,7 @@ fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowin
   assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&only_forged_note, &pol), Err(IntegrityError::VerificationFailed));
 }
 
-#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "c2sp")]
 #[test]
 fn ledger_checkpoint_c2sp_witness_cosignatures_and_policy() {
   let (cp_kp, w1_kp, w2_kp, w_revoked_kp, w_expired_kp, w_wrong_role_kp) = (kp(151), kp(152), kp(153), kp(154), kp(155), kp(156));
@@ -2398,23 +2400,27 @@ fn ledger_checkpoint_c2sp_witness_cosignatures_and_policy() {
   cp.add_cosignature(c2.clone()).unwrap();
   assert_eq!(cp.cosignatures().len(), 2);
 
-  // C2SP signed note preserves witness cosignatures across round-trips
+  // C2SP signed note preserves witness cosignatures across round-trips,
+  // and blocks re-serialization until verify_and_normalize succeeds.
   let note = cp.to_c2sp_note("cordis.example/log").unwrap();
-  let rt = LedgerCheckpoint::from_c2sp_note(&note).unwrap();
+  let mut rt = LedgerCheckpoint::from_c2sp_note(&note).unwrap();
   assert_eq!(rt, cp);
   assert_eq!(rt.cosignatures(), &[c1.clone(), c2.clone()]);
-  assert_eq!(rt.to_c2sp_note("cordis.example/log").unwrap(), note);
+  assert!(matches!(rt.to_c2sp_note("cordis.example/log"), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(rt.to_postcard(), Err(IntegrityError::Serialization(_))));
 
-  // Postcard wire format remains backward-compatible (omits cosignatures)
+  // Postcard wire format preserves all witness cosignatures losslessly.
   let pc_rt = LedgerCheckpoint::from_postcard(&cp.to_postcard().unwrap()).unwrap();
-  assert!(pc_rt.cosignatures().is_empty());
-  assert_eq!(pc_rt.signature, cp.signature);
+  assert_eq!(pc_rt, cp);
+  assert_eq!(pc_rt.cosignatures(), &[c1.clone(), c2.clone()]);
 
   // Threshold enforcement & skew bounds
   let pol_2 = VerifyPolicy::with_trust_store(&store).with_origin(origin).with_signer_name("cordis.example/log").at(2_010).with_min_witnesses(2).with_max_witness_skew_secs(30);
   assert!(rt.verify(&pol_2).is_ok());
   assert!(ledger.verify_checkpoint(&rt, &pol_2).is_ok());
   assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&note, &pol_2).unwrap(), cp);
+  rt.verify_and_normalize(&pol_2).unwrap();
+  assert_eq!(rt.to_c2sp_note("cordis.example/log").unwrap(), note);
 
   let pol_3 = pol_2.with_min_witnesses(3);
   assert_eq!(rt.verify(&pol_3), Err(IntegrityError::VerificationFailed));
@@ -2532,7 +2538,7 @@ fn checkpoint_read_usize_overflow_varints_fail_closed() {
   }
 }
 
-#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "c2sp")]
 #[test]
 fn ledger_checkpoint_c2sp_signer_binding_origin_controls_and_lowercase_hex() {
   let k = kp(146);
@@ -2610,4 +2616,125 @@ fn ledger_checkpoint_c2sp_signer_binding_origin_controls_and_lowercase_hex() {
   let bad_key_note = origin_note.replacen(&format!("key={key_hex}"), &format!("key={upper_key}"), 1);
   assert!(matches!(LedgerCheckpoint::from_c2sp_note(&bad_head_note), Err(IntegrityError::InvalidHex(_))));
   assert!(matches!(LedgerCheckpoint::from_c2sp_note(&bad_key_note), Err(IntegrityError::InvalidHex(_))));
+}
+
+#[cfg(feature = "c2sp")]
+#[test]
+fn ledger_checkpoint_verify_and_normalize_filters_cosignatures_binds_signer_names_and_roundtrips_postcard() {
+  let (cp_kp, w1_kp, w2_kp, w_exp_kp, w_rev_kp, w_unknown_kp) = (kp(160), kp(161), kp(162), kp(163), kp(164), kp(165));
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..4u64 {
+    ledger.append(format!("filt-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let origin = "cordis.example/filtered/v1";
+  let base_cp = ledger.sign_checkpoint_for_origin_deterministic(cp_kp.secret_key(), origin).unwrap();
+
+  // Build TrustStore with bound canonical witness signer names (O(1) lookup).
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(cp_kp.public_key().clone(), Some(1_000), Some(5_000), KeyRoles::CHECKPOINT).unwrap();
+  let w1_id = store.insert_with_window_roles_and_signer_name(w1_kp.public_key().clone(), Some(1_000), Some(5_000), KeyRoles::WITNESS, "witness-1.example/v1").unwrap();
+  let w2_id = store.insert_witness(w2_kp.public_key().clone(), "witness-2.example/v1").unwrap();
+  store.insert_with_window_roles_and_signer_name(w_exp_kp.public_key().clone(), Some(1_000), Some(1_500), KeyRoles::WITNESS, "witness-exp.example/v1").unwrap();
+  let w_rev_id = store.insert_witness(w_rev_kp.public_key().clone(), "witness-rev.example/v1").unwrap();
+  store.revoke(w_rev_id);
+
+  assert_eq!(store.signer_name(&w1_id), Some("witness-1.example/v1"));
+  assert_eq!(store.signer_name(&w2_id), Some("witness-2.example/v1"));
+  assert_eq!(store.signer_name(&w_rev_id), None);
+
+  // Conflicting signer names fail atomically in try_extend_from.
+  let mut conflict_store = TrustStore::new();
+  conflict_store.insert_witness(w2_kp.public_key().clone(), "witness-2-conflict.example/v1").unwrap();
+  assert!(matches!(store.clone().try_extend_from(conflict_store), Err(IntegrityError::InvalidKey(_))));
+
+  // Construct valid and invalid cosignatures.
+  let valid_w1 = WitnessCosignature::sign_deterministic(w1_kp.secret_key(), "witness-1.example/v1", 2_000, &base_cp).unwrap();
+  let dup_w1 = WitnessCosignature::sign_deterministic(w1_kp.secret_key(), "witness-1.example/v1", 2_002, &base_cp).unwrap();
+  let wrong_name_w1 = WitnessCosignature::sign_deterministic(w1_kp.secret_key(), "spoofed-name.example/v1", 2_003, &base_cp).unwrap();
+  let valid_w2 = WitnessCosignature::sign_deterministic(w2_kp.secret_key(), "witness-2.example/v1", 2_005, &base_cp).unwrap();
+  let mut forged_w2 = valid_w2.clone();
+  forged_w2.signature = flip_sig(&forged_w2.signature);
+  let expired_cosig = WitnessCosignature::sign_deterministic(w_exp_kp.secret_key(), "witness-exp.example/v1", 2_000, &base_cp).unwrap();
+  let revoked_cosig = WitnessCosignature::sign_deterministic(w_rev_kp.secret_key(), "witness-rev.example/v1", 2_000, &base_cp).unwrap();
+  let past_skew_w2 = WitnessCosignature::sign_deterministic(w2_kp.secret_key(), "witness-2.example/v1", 1_900, &base_cp).unwrap();
+  let future_skew_w2 = WitnessCosignature::sign_deterministic(w2_kp.secret_key(), "witness-2.example/v1", 2_100, &base_cp).unwrap();
+  let unknown_cosig = WitnessCosignature::sign_deterministic(w_unknown_kp.secret_key(), "unknown.example/v1", 2_000, &base_cp).unwrap();
+
+  // Assemble a dirty C2SP note containing valid + forged + expired + revoked + out-of-skew + duplicate + wrong-name + unknown cosignatures.
+  let mut dirty_cp = base_cp.clone();
+  for cosig in [&wrong_name_w1, &forged_w2, &expired_cosig, &revoked_cosig, &past_skew_w2, &future_skew_w2, &unknown_cosig, &valid_w1, &dup_w1, &valid_w2] {
+    dirty_cp.add_cosignature(cosig.clone()).unwrap();
+  }
+  let dirty_note = dirty_cp.to_c2sp_note(origin).unwrap();
+
+  // Loading via from_c2sp_note blocks to_c2sp_note, to_postcard, and Serialize before verify_and_normalize.
+  let mut parsed = LedgerCheckpoint::from_c2sp_note(&dirty_note).unwrap();
+  assert_eq!(parsed.cosignatures().len(), 10);
+  assert!(matches!(parsed.to_c2sp_note(origin), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(parsed.to_postcard(), Err(IntegrityError::Serialization(_))));
+  assert!(serde_json::to_string(&parsed).is_err());
+
+  // verify_and_normalize with min_witnesses = 1 does NOT stop early at quorum:
+  // it validates every entry, strips all invalid/duplicate/wrong-name entries, and retains both unique valid witnesses.
+  let pol = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(2_010).with_min_witnesses(1).with_max_witness_skew_secs(30);
+  parsed.verify_and_normalize(&pol).unwrap();
+  assert_eq!(parsed.cosignatures(), &[valid_w1.clone(), valid_w2.clone()]);
+
+  // Re-serialized C2SP note contains ONLY the two verified witness cosignatures.
+  let clean_note = parsed.to_c2sp_note(origin).unwrap();
+  let (_, sig_block) = clean_note.split_once("\n\n").unwrap();
+  let sig_lines: Vec<&str> = sig_block.trim_end_matches('\n').split('\n').collect();
+  assert_eq!(sig_lines.len(), 3, "expected 1 checkpoint sig + 2 verified witness cosigs: {sig_lines:?}");
+  assert!(sig_lines[1].contains("witness-1.example/v1"));
+  assert!(sig_lines[2].contains("witness-2.example/v1"));
+
+  // Wrong-name cosignature alone fails verification even though its ML-DSA-65 signature is cryptographically valid.
+  let mut wrong_name_only = base_cp.clone();
+  wrong_name_only.add_cosignature(wrong_name_w1).unwrap();
+  let wrong_name_note = wrong_name_only.to_c2sp_note(origin).unwrap();
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&wrong_name_note, &pol), Err(IntegrityError::VerificationFailed));
+
+  // When min_witnesses == 0 and no witness store is supplied, verify_and_normalize clears all cosignatures.
+  let no_witness_pol = VerifyPolicy::with_public_key(cp_kp.public_key()).with_origin(origin);
+  let mut cleared = LedgerCheckpoint::from_c2sp_note(&dirty_note).unwrap();
+  assert_eq!(cleared.cosignatures().len(), 10);
+  cleared.verify_and_normalize(&no_witness_pol).unwrap();
+  assert!(cleared.cosignatures().is_empty());
+  assert_eq!(cleared, base_cp);
+  assert_eq!(cleared.to_c2sp_note(origin).unwrap(), base_cp.to_c2sp_note(origin).unwrap());
+
+  // When min_witnesses == 0 WITH a witness store, verify_and_normalize still strips invalid entries and keeps verified ones.
+  let pol_zero = pol.with_min_witnesses(0);
+  let mut filtered_zero = LedgerCheckpoint::from_c2sp_note(&dirty_note).unwrap();
+  filtered_zero.verify_and_normalize(&pol_zero).unwrap();
+  assert_eq!(filtered_zero.cosignatures(), &[valid_w1.clone(), valid_w2.clone()]);
+
+  // Lossless postcard round-trip equality for 0, 1, and multiple witness cosignatures.
+  let mut one_cp = base_cp.clone();
+  one_cp.add_cosignature(valid_w1.clone()).unwrap();
+  let mut two_cp = one_cp.clone();
+  two_cp.add_cosignature(valid_w2.clone()).unwrap();
+
+  for cp_case in [&base_cp, &one_cp, &two_cp] {
+    let wire = cp_case.to_postcard().unwrap();
+    assert_eq!(wire, encode_postcard(cp_case).unwrap());
+    let decoded = LedgerCheckpoint::from_postcard(&wire).unwrap();
+    assert_eq!(decoded, *cp_case);
+    let json = serde_json::to_string(cp_case).unwrap();
+    assert_eq!(serde_json::from_str::<LedgerCheckpoint>(&json).unwrap(), *cp_case);
+  }
+
+  // Legacy v1 postcard payload (signed envelope with no trailing cosignatures bytes) decodes with empty cosignatures.
+  let wire0 = base_cp.to_postcard().unwrap();
+  assert_eq!(wire0.last().copied(), Some(0x00));
+  let legacy_v1_bytes = &wire0[..wire0.len() - 1];
+  let legacy_decoded = LedgerCheckpoint::from_postcard(legacy_v1_bytes).unwrap();
+  assert_eq!(legacy_decoded, base_cp);
+  assert!(legacy_decoded.cosignatures().is_empty());
+
+  // Exceeding MAX_C2SP_WITNESS_COSIGNATURES in postcard fails with LimitExceeded.
+  let max_cosigs = cordis_integrity::MAX_C2SP_WITNESS_COSIGNATURES;
+  let mut too_many_wire = legacy_v1_bytes.to_vec();
+  too_many_wire.extend_from_slice(&encode_postcard(&((max_cosigs + 1) as u64)).unwrap());
+  assert_eq!(LedgerCheckpoint::from_postcard(&too_many_wire), Err(IntegrityError::LimitExceeded { kind: "C2SP witness cosignatures", limit: max_cosigs, actual: max_cosigs + 1 }));
 }

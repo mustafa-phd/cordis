@@ -10,10 +10,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, WireReader, encode_postcard_bounded};
 use crate::envelope::{SignedEnvelope, decode_signed_envelope_wire};
-use crate::error::{IntegrityError, check_version, de_bounded_seq, map_encode_bounded_err};
+use crate::error::{IntegrityError, check_version, de_bounded_seq, map_encode_bounded_err, ser_err};
+#[cfg(feature = "ledger")]
 use crate::fxhash::FxHashMap;
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, current_unix_secs};
+
+pub(crate) const MAX_C2SP_SIGNER_NAME_BYTES: usize = 256;
+
+pub(crate) fn validate_c2sp_signer_name(signer_name: &str) -> Result<(), IntegrityError> {
+  if signer_name.is_empty() {
+    return Err(ser_err("C2SP signer name cannot be empty"));
+  }
+  if signer_name.len() > MAX_C2SP_SIGNER_NAME_BYTES {
+    return Err(IntegrityError::LimitExceeded { kind: "C2SP signer name bytes", limit: MAX_C2SP_SIGNER_NAME_BYTES, actual: signer_name.len() });
+  }
+  if signer_name.chars().any(|c| c.is_whitespace() || c.is_control() || c == '+') {
+    return Err(ser_err("C2SP signer name must not contain whitespace, control characters, or '+'"));
+  }
+  Ok(())
+}
 
 #[inline(always)]
 fn folded_mul(a: u64, b: u64) -> u64 {
@@ -228,11 +244,13 @@ fn upsert_active(entries: &mut Blake3Map<TrustStoreSlot>, active_len: &mut usize
   Ok(())
 }
 
+#[cfg(feature = "ledger")]
 #[derive(Debug, Clone)]
 enum PrefixSlot {
   One(Blake3Hash),
   Many(Vec<Blake3Hash>),
 }
+#[cfg(feature = "ledger")]
 impl PrefixSlot {
   #[inline]
   fn as_slice(&self) -> &[Blake3Hash] {
@@ -275,18 +293,20 @@ impl PrefixSlot {
 }
 
 /// O(1) ML-DSA-65 trust store with permanent revocation tracking, optional key validity windows,
-/// and canonical sorted serde.
+/// optional canonical witness signer-name bindings, and canonical sorted serde.
 #[derive(Debug, Clone, Default)]
 pub struct TrustStore {
   entries: Blake3Map<TrustStoreSlot>,
+  #[cfg(feature = "ledger")]
   prefix_index: FxHashMap<[u8; 4], PrefixSlot>,
+  signer_names: Blake3Map<String>,
   active_len: usize,
   revoked_len: usize,
   version: u64,
 }
 impl PartialEq for TrustStore {
   fn eq(&self, other: &Self) -> bool {
-    self.version == other.version && self.active_len == other.active_len && self.revoked_len == other.revoked_len && self.entries == other.entries
+    self.version == other.version && self.active_len == other.active_len && self.revoked_len == other.revoked_len && self.entries == other.entries && self.signer_names == other.signer_names
   }
 }
 impl Eq for TrustStore {}
@@ -347,11 +367,13 @@ impl TrustStore {
     let _ = self.insert(pk);
     self
   }
+  #[cfg(feature = "ledger")]
   #[inline]
   fn key_prefix(id: &Blake3Hash) -> [u8; 4] {
     let b = id.as_bytes();
     [b[0], b[1], b[2], b[3]]
   }
+  #[cfg(feature = "ledger")]
   fn index_prefix(index: &mut FxHashMap<[u8; 4], PrefixSlot>, id: Blake3Hash) {
     match index.entry(Self::key_prefix(&id)) {
       Entry::Occupied(mut occ) => occ.get_mut().insert(id),
@@ -360,6 +382,7 @@ impl TrustStore {
       }
     }
   }
+  #[cfg(feature = "ledger")]
   fn unindex_prefix(index: &mut FxHashMap<[u8; 4], PrefixSlot>, id: &Blake3Hash) {
     if let Entry::Occupied(mut occ) = index.entry(Self::key_prefix(id))
       && occ.get_mut().remove(id)
@@ -372,25 +395,42 @@ impl TrustStore {
   pub(crate) fn key_ids_by_prefix(&self, prefix: [u8; 4]) -> &[Blake3Hash] {
     self.prefix_index.get(&prefix).map_or(&[], PrefixSlot::as_slice)
   }
+  /// Returns the optional canonical C2SP signer name bound to an active key in O(1) time.
+  #[inline]
+  pub fn signer_name(&self, id: &Blake3Hash) -> Option<&str> {
+    self.signer_names.get(id).map(String::as_str)
+  }
+  /// Binds a canonical C2SP signer name to an existing active key in this store.
+  pub fn set_signer_name(&mut self, id: &Blake3Hash, signer_name: impl Into<String>) -> Result<(), IntegrityError> {
+    let _ = self.resolve_key(id)?;
+    let signer_name = signer_name.into();
+    validate_c2sp_signer_name(&signer_name)?;
+    self.signer_names.insert(*id, signer_name);
+    Ok(())
+  }
   pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
     let Entry::Occupied(occ) = self.entries.entry(*id) else { return None };
     if !matches!(occ.get(), TrustStoreSlot::Active(_)) {
       return None;
     }
     self.active_len -= 1;
+    #[cfg(feature = "ledger")]
     Self::unindex_prefix(&mut self.prefix_index, id);
+    self.signer_names.remove(id);
     match occ.remove() {
       TrustStoreSlot::Active(e) => Some(e.key),
       TrustStoreSlot::Revoked => None,
     }
   }
   pub fn revoke(&mut self, id: Blake3Hash) -> bool {
+    self.signer_names.remove(&id);
     match self.entries.insert(id, TrustStoreSlot::Revoked) {
       Some(TrustStoreSlot::Revoked) => false,
       prev => {
         if prev.is_some() {
           self.active_len -= 1;
         }
+        #[cfg(feature = "ledger")]
         Self::index_prefix(&mut self.prefix_index, id);
         self.revoked_len += 1;
         true
@@ -507,9 +547,12 @@ impl TrustStore {
       return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: total_rev });
     }
     let mut next: Blake3Map<TrustStoreSlot> = HashMap::with_capacity_and_hasher(total_rev + update.body.store.active_len, FoldBlake3BuildHasher::default());
+    #[cfg(feature = "ledger")]
     let mut next_prefix: FxHashMap<[u8; 4], PrefixSlot> = FxHashMap::with_capacity_and_hasher(total_rev + update.body.store.active_len, Default::default());
+    let mut next_names: Blake3Map<String> = HashMap::with_capacity_and_hasher(update.body.store.signer_names.len(), FoldBlake3BuildHasher::default());
     for &id in self.revoked().chain(update.body.store.revoked()) {
       next.insert(id, TrustStoreSlot::Revoked);
+      #[cfg(feature = "ledger")]
       Self::index_prefix(&mut next_prefix, id);
     }
     let mut next_active = 0usize;
@@ -518,14 +561,22 @@ impl TrustStore {
         && !next.contains_key(&id)
       {
         next.insert(id, TrustStoreSlot::Active(e.clone()));
+        #[cfg(feature = "ledger")]
         Self::index_prefix(&mut next_prefix, id);
+        if let Some(name) = update.body.store.signer_names.get(&id) {
+          next_names.insert(id, name.clone());
+        }
         next_active += 1;
       }
     }
     if next_active > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
       return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: next_active });
     }
-    (self.entries, self.prefix_index, self.active_len, self.revoked_len, self.version) = (next, next_prefix, next_active, total_rev, update.body.version);
+    #[cfg(feature = "ledger")]
+    {
+      self.prefix_index = next_prefix;
+    }
+    (self.entries, self.signer_names, self.active_len, self.revoked_len, self.version) = (next, next_names, next_active, total_rev, update.body.version);
     Ok(signer)
   }
   pub fn keys(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey)> {
@@ -557,8 +608,25 @@ impl TrustStore {
     validate_roles(&id, roles)?;
     validate_window(&id, not_before, expires_at)?;
     upsert_active(&mut self.entries, &mut self.active_len, id, TrustStoreEntry::new(pk, not_before, expires_at, roles), Some(Self::DEFAULT_MAX_TRUST_STORE_KEYS))?;
+    #[cfg(feature = "ledger")]
     Self::index_prefix(&mut self.prefix_index, id);
     Ok(id)
+  }
+
+  /// Inserts a key with explicit validity window, roles, and a bound canonical C2SP signer name.
+  pub fn insert_with_window_roles_and_signer_name(
+    &mut self, pk: MlDsa65PublicKey, not_before: Option<u64>, expires_at: Option<u64>, roles: KeyRoles, signer_name: impl Into<String>,
+  ) -> Result<Blake3Hash, IntegrityError> {
+    let signer_name = signer_name.into();
+    validate_c2sp_signer_name(&signer_name)?;
+    let id = self.insert_with_window_and_roles(pk, not_before, expires_at, roles)?;
+    self.signer_names.insert(id, signer_name);
+    Ok(id)
+  }
+
+  /// Inserts a [`KeyRoles::WITNESS`] key bound to a canonical C2SP witness signer name.
+  pub fn insert_witness(&mut self, pk: MlDsa65PublicKey, signer_name: impl Into<String>) -> Result<Blake3Hash, IntegrityError> {
+    self.insert_with_window_roles_and_signer_name(pk, None, None, KeyRoles::WITNESS, signer_name)
   }
 
   pub fn try_extend_from(&mut self, other: Self) -> Result<(), IntegrityError> {
@@ -576,6 +644,11 @@ impl TrustStore {
         Some(TrustStoreSlot::Active(existing)) => {
           intersect_windows(id, existing.window(), entry.window())?;
           intersect_roles(id, existing.roles(), entry.roles())?;
+          if let (Some(a), Some(b)) = (self.signer_names.get(id), other.signer_names.get(id))
+            && a != b
+          {
+            return Err(IntegrityError::InvalidKey(format!("conflicting signer names for ML-DSA-65 key {id}: {a:?} vs {b:?}")));
+          }
         }
         None => {
           validate_roles(id, entry.roles())?;
@@ -587,6 +660,7 @@ impl TrustStore {
     if total_keys > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
       return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: total_keys });
     }
+    let mut other_names = other.signer_names;
     for (id, slot) in other.entries {
       match slot {
         TrustStoreSlot::Revoked => {
@@ -594,7 +668,11 @@ impl TrustStore {
         }
         TrustStoreSlot::Active(entry) if !self.is_revoked(&id) => {
           upsert_active(&mut self.entries, &mut self.active_len, id, entry, None)?;
+          #[cfg(feature = "ledger")]
           Self::index_prefix(&mut self.prefix_index, id);
+          if let Some(name) = other_names.remove(&id) {
+            self.signer_names.insert(id, name);
+          }
         }
         TrustStoreSlot::Active(_) => {}
       }
@@ -615,10 +693,12 @@ impl TrustStore {
       return Err(IntegrityError::Serialization(format!("trust store key roles count ({}) does not match key count ({})", roles.len(), wire_keys.len())));
     }
     let mut entries: Blake3Map<TrustStoreSlot> = HashMap::with_capacity_and_hasher(wire_keys.len() + revoked.len(), FoldBlake3BuildHasher::default());
+    #[cfg(feature = "ledger")]
     let mut prefix_index: FxHashMap<[u8; 4], PrefixSlot> = FxHashMap::with_capacity_and_hasher(wire_keys.len() + revoked.len(), Default::default());
     let mut revoked_len = 0usize;
     for id in revoked {
       if entries.insert(id, TrustStoreSlot::Revoked).is_none() {
+        #[cfg(feature = "ledger")]
         Self::index_prefix(&mut prefix_index, id);
         revoked_len += 1;
       }
@@ -633,10 +713,19 @@ impl TrustStore {
       validate_window(&id, not_before, expires_at)?;
       if !matches!(entries.get(&id), Some(TrustStoreSlot::Revoked)) {
         upsert_active(&mut entries, &mut active_len, id, TrustStoreEntry::new(key, not_before, expires_at, key_roles), None)?;
+        #[cfg(feature = "ledger")]
         Self::index_prefix(&mut prefix_index, id);
       }
     }
-    Ok(Self { entries, prefix_index, active_len, revoked_len, version })
+    Ok(Self {
+      entries,
+      #[cfg(feature = "ledger")]
+      prefix_index,
+      signer_names: HashMap::with_hasher(FoldBlake3BuildHasher::default()),
+      active_len,
+      revoked_len,
+      version,
+    })
   }
 
   fn check_limits(&self) -> Result<(), IntegrityError> {

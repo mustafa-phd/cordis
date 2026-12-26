@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![cfg(all(feature = "ledger", feature = "pqc"))]
+#![cfg(feature = "c2sp")]
 
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -407,4 +407,158 @@ fn posix_witness_store_handles_concurrent_contention_atomically() {
   assert_eq!(outcomes.iter().filter(|r| r.status_code() == 200).count(), 1);
   assert_eq!(outcomes.iter().filter(|r| **r == AddCheckpointResponse::Conflict { known_size: 7 }).count(), 3);
   assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 7, merkle_root: ledger.merkle_root() }));
+}
+
+#[test]
+fn tlog_witness_from_logs_rejects_duplicate_origins() {
+  let witness_kp = kp(60);
+  let log_kp_1 = kp(61);
+  let log_kp_2 = kp(62);
+  let cfg1 = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp_1.public_key().clone()).unwrap();
+  let cfg2 = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp_2.public_key().clone()).unwrap();
+  let err = match TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg1, cfg2], MemoryWitnessStore::new()) {
+    Ok(_) => panic!("expected duplicate origin error"),
+    Err(err) => err,
+  };
+  assert!(matches!(err, IntegrityError::Serialization(ref msg) if msg.contains(ORIGIN_A)), "unexpected error: {err:?}");
+}
+
+#[test]
+fn posix_witness_store_dual_instance_concurrency_prevents_split_view() {
+  let tmp = TempDir::new("cordis-witness-dual-inst");
+  let witness_kp = kp(63);
+  let log_kp = kp(64);
+
+  let mut fork_a = IntegrityLedger::new();
+  append_entries(&mut fork_a, 0..4, "fork-a");
+  let (_, wire_a) = build_request_wire(&fork_a, 0, &log_kp, ORIGIN_A, ORIGIN_A);
+
+  let mut fork_b = IntegrityLedger::new();
+  append_entries(&mut fork_b, 0..4, "fork-b");
+  let (_, wire_b) = build_request_wire(&fork_b, 0, &log_kp, ORIGIN_A, ORIGIN_A);
+  assert_ne!(fork_a.merkle_root(), fork_b.merkle_root());
+
+  let barrier = Arc::new(Barrier::new(4));
+  let mut handles = Vec::new();
+  for idx in 0..4u64 {
+    let dir = tmp.path().to_path_buf();
+    let w_sk = witness_kp.secret_key().clone();
+    let l_pk = log_kp.public_key().clone();
+    let b = Arc::clone(&barrier);
+    let wire = if idx % 2 == 0 { wire_a.clone() } else { wire_b.clone() };
+    handles.push(thread::spawn(move || {
+      let store = PosixWitnessStore::new(&dir).unwrap();
+      let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, l_pk).unwrap();
+      let witness = TlogWitness::from_logs(w_sk, WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
+      b.wait();
+      witness.handle_add_checkpoint_at(&wire, 700 + idx).unwrap()
+    }));
+  }
+
+  let outcomes: Vec<AddCheckpointResponse> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+  assert_eq!(outcomes.iter().filter(|r| r.status_code() == 200).count(), 1, "exactly one instance must win: {outcomes:?}");
+  assert_eq!(outcomes.iter().filter(|r| **r == AddCheckpointResponse::Conflict { known_size: 4 }).count(), 3);
+
+  let final_state = PosixWitnessStore::new(tmp.path()).unwrap().load_origin(ORIGIN_A).unwrap().unwrap();
+  assert_eq!(final_state.tree_size, 4);
+  assert!(final_state.merkle_root == fork_a.merkle_root() || final_state.merkle_root == fork_b.merkle_root());
+}
+
+#[test]
+#[ignore = "worker invoked by posix_witness_store_multiprocess_prevents_split_view"]
+fn posix_witness_multiprocess_worker() {
+  use std::io::{self, Read as _, Write as _};
+
+  let Ok(dir) = std::env::var("CORDIS_WITNESS_MP_DIR") else { return };
+  let fork = std::env::var("CORDIS_WITNESS_MP_FORK").unwrap_or_else(|_| "a".into());
+  let idx: u64 = std::env::var("CORDIS_WITNESS_MP_IDX").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+
+  let witness_kp = kp(65);
+  let log_kp = kp(66);
+  let mut ledger = IntegrityLedger::new();
+  append_entries(&mut ledger, 0..5, &format!("mp-fork-{fork}"));
+  let (_, wire) = build_request_wire(&ledger, 0, &log_kp, ORIGIN_A, ORIGIN_A);
+
+  let store = PosixWitnessStore::new(&dir).unwrap();
+  let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
+  let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
+
+  let mut stdout = io::stdout().lock();
+  writeln!(stdout, "READY").unwrap();
+  stdout.flush().unwrap();
+  let mut go = Vec::new();
+  let _ = io::stdin().read_to_end(&mut go);
+
+  let resp = witness.handle_add_checkpoint_at(&wire, 800 + idx).unwrap();
+  writeln!(stdout, "STATUS:{}", resp.status_code()).unwrap();
+  stdout.flush().unwrap();
+}
+
+#[test]
+fn posix_witness_store_multiprocess_prevents_split_view() {
+  use std::io::{BufRead as _, BufReader};
+  use std::process::{Command, Stdio};
+
+  let tmp = TempDir::new("cordis-witness-mp");
+  let exe = std::env::current_exe().unwrap();
+  let mut children = Vec::new();
+  let mut stdins = Vec::new();
+  let mut stdouts = Vec::new();
+
+  for idx in 0..4u64 {
+    let fork = if idx % 2 == 0 { "a" } else { "b" };
+    let mut child = Command::new(&exe)
+      .args(["--exact", "posix_witness_multiprocess_worker", "--ignored", "--nocapture"])
+      .env("CORDIS_WITNESS_MP_DIR", tmp.path())
+      .env("CORDIS_WITNESS_MP_FORK", fork)
+      .env("CORDIS_WITNESS_MP_IDX", idx.to_string())
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).unwrap();
+      assert!(n > 0, "worker exited before READY");
+      if line.trim() == "READY" {
+        break;
+      }
+    }
+    stdins.push(stdin);
+    stdouts.push(reader);
+    children.push(child);
+  }
+
+  // Release all 4 OS processes simultaneously by closing their stdin pipes.
+  drop(stdins);
+
+  let mut statuses = Vec::new();
+  for (mut child, mut reader) in children.into_iter().zip(stdouts) {
+    let mut status_code = None;
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+      if let Some(rest) = line.trim().strip_prefix("STATUS:") {
+        status_code = Some(rest.parse::<u16>().unwrap());
+      }
+      line.clear();
+    }
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "worker failed with {exit}");
+    statuses.push(status_code.expect("worker must emit STATUS:<code"));
+  }
+
+  assert_eq!(statuses.iter().filter(|&&c| c == 200).count(), 1, "exactly one process must win: {statuses:?}");
+  assert_eq!(statuses.iter().filter(|&&c| c == 409).count(), 3, "other three processes must see 409 Conflict: {statuses:?}");
+
+  let mut fork_a = IntegrityLedger::new();
+  append_entries(&mut fork_a, 0..5, "mp-fork-a");
+  let mut fork_b = IntegrityLedger::new();
+  append_entries(&mut fork_b, 0..5, "mp-fork-b");
+  let final_state = PosixWitnessStore::new(tmp.path()).unwrap().load_origin(ORIGIN_A).unwrap().unwrap();
+  assert_eq!(final_state.tree_size, 5);
+  assert!(final_state.merkle_root == fork_a.merkle_root() || final_state.merkle_root == fork_b.merkle_root());
 }

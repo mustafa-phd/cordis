@@ -6,15 +6,11 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 #[cfg(not(target_arch = "wasm32"))]
-use std::fs;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::ErrorKind;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use crate::error::IntegrityError;
@@ -267,33 +263,18 @@ impl MerkleTileStore for MemoryTileStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod posix {
-  use cap_std::ambient_authority;
-  #[cfg(any(unix, windows))]
-  use cap_std::fs::OpenOptionsExt as _;
-  use cap_std::fs::{Dir as CapDir, OpenOptions as CapOpenOptions};
+  use cap_std::fs::Dir as CapDir;
 
   use super::*;
   use crate::fxhash::fx_mix;
+  use crate::posix as store_posix;
 
   const WRITE_LOCK_STRIPES: usize = 64;
-  static POSIX_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-  #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "aarch64", target_arch = "arm")))]
-  const O_NOFOLLOW_FLAG: i32 = 0x10000;
-  #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "aarch64", target_arch = "arm"))))]
-  const O_NOFOLLOW_FLAG: i32 = 0x20000;
-  #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd"))]
-  const O_NOFOLLOW_FLAG: i32 = 0x0100;
-  #[cfg(windows)]
-  const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+  const STORE_KIND: &str = "tile";
 
   #[inline]
   fn stripe_for(level: u8, index: u64) -> usize {
     (fx_mix(u64::from(level), index) as usize) & (WRITE_LOCK_STRIPES - 1)
-  }
-
-  fn io_err(path: &Path, err: std::io::Error) -> IntegrityError {
-    IntegrityError::Io { path: path.display().to_string(), message: err.to_string() }
   }
 
   fn decode_tile_bytes(bytes: &[u8], expected_hashes: usize) -> Result<Vec<Blake3Hash>, IntegrityError> {
@@ -312,31 +293,6 @@ mod posix {
     }
     let w = s.parse::<usize>().ok()?;
     (w < TILE_WIDTH).then_some(w)
-  }
-
-  fn apply_nofollow(opts: &mut CapOpenOptions) {
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd"))]
-    {
-      opts.custom_flags(O_NOFOLLOW_FLAG);
-    }
-    #[cfg(windows)]
-    {
-      opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-  }
-
-  fn read_nofollow_opts() -> CapOpenOptions {
-    let mut opts = CapOpenOptions::new();
-    opts.read(true);
-    apply_nofollow(&mut opts);
-    opts
-  }
-
-  fn create_new_nofollow_opts() -> CapOpenOptions {
-    let mut opts = CapOpenOptions::new();
-    opts.write(true).create_new(true);
-    apply_nofollow(&mut opts);
-    opts
   }
 
   enum PosixWriteAction {
@@ -365,8 +321,7 @@ mod posix {
       if !Path::new(&rel).components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(IntegrityError::Serialization(format!("invalid tile path prefix: {prefix:?}")));
       }
-      fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
-      let root_dir = CapDir::open_ambient_dir(&root, ambient_authority()).map_err(|e| io_err(&root, e))?;
+      let root_dir = store_posix::open_root_dir(&root)?;
       let stripes = Box::new(std::array::from_fn(|_| Mutex::new(())));
       Ok(Self { root, root_dir, prefix: prefix.trim_end_matches('/').to_owned(), stripes })
     }
@@ -393,76 +348,17 @@ mod posix {
       Ok(PathBuf::from(os))
     }
     fn rel_io_err(&self, rel: &Path, err: std::io::Error) -> IntegrityError {
-      io_err(&self.root.join(rel), err)
+      store_posix::rel_io_err(&self.root, rel, err)
     }
     fn reject_symlink_components(&self, rel: &Path) -> Result<(), IntegrityError> {
-      let mut cur = PathBuf::new();
-      for comp in rel.components() {
-        let Component::Normal(seg) = comp else {
-          return Err(IntegrityError::Serialization(format!("invalid relative tile path: {}", rel.display())));
-        };
-        cur.push(seg);
-        match self.root_dir.symlink_metadata(&cur) {
-          Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(IntegrityError::Io { path: self.root.join(&cur).display().to_string(), message: "refusing to traverse symlink inside tile store".into() });
-          }
-          Ok(_) => {}
-          Err(e) if e.kind() == ErrorKind::NotFound => break,
-          Err(e) => return Err(self.rel_io_err(&cur, e)),
-        }
-      }
-      Ok(())
+      store_posix::reject_symlink_components(&self.root, &self.root_dir, rel, STORE_KIND)
     }
-    fn ensure_dir_all(&self, rel_dir: &Path) -> Result<(), IntegrityError> {
-      if rel_dir.as_os_str().is_empty() {
-        return Ok(());
-      }
-      let mut cur = PathBuf::new();
-      for comp in rel_dir.components() {
-        let Component::Normal(seg) = comp else {
-          return Err(IntegrityError::Serialization(format!("invalid tile directory path: {}", rel_dir.display())));
-        };
-        cur.push(seg);
-        match self.root_dir.symlink_metadata(&cur) {
-          Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(IntegrityError::Io { path: self.root.join(&cur).display().to_string(), message: "refusing to traverse symlink inside tile store".into() });
-          }
-          Ok(meta) if meta.is_dir() => continue,
-          Ok(_) => {
-            return Err(self.rel_io_err(&cur, std::io::Error::new(ErrorKind::AlreadyExists, "non-directory component blocks tile directory creation")));
-          }
-          Err(e) if e.kind() == ErrorKind::NotFound => match self.root_dir.create_dir(&cur) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-              let meta = self.root_dir.symlink_metadata(&cur).map_err(|e| self.rel_io_err(&cur, e))?;
-              if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(self.rel_io_err(&cur, err));
-              }
-            }
-            Err(err) => return Err(self.rel_io_err(&cur, err)),
-          },
-          Err(e) => return Err(self.rel_io_err(&cur, e)),
-        }
-      }
-      Ok(())
-    }
-    fn read_file_nofollow(&self, rel: &Path) -> Result<Option<Vec<u8>>, IntegrityError> {
-      if let Some(parent) = rel.parent()
-        && !parent.as_os_str().is_empty()
-      {
-        self.reject_symlink_components(parent)?;
-      }
-      let mut file = match self.root_dir.open_with(rel, &read_nofollow_opts()) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(self.rel_io_err(rel, e)),
-      };
-      let mut bytes = Vec::new();
-      file.read_to_end(&mut bytes).map_err(|e| self.rel_io_err(rel, e))?;
-      Ok(Some(bytes))
+    fn read_file_nofollow(&self, rel: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
+      store_posix::read_file_nofollow_bounded(&self.root, &self.root_dir, rel, max_bytes, "merkle tile bytes", STORE_KIND)
     }
     fn read_tile_file(&self, rel: &Path, expected_hashes: usize, truncate_to: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
-      let Some(bytes) = self.read_file_nofollow(rel)? else { return Ok(None) };
+      let max_bytes = expected_hashes.saturating_mul(TILE_HASH_LEN).min(FULL_TILE_BYTES);
+      let Some(bytes) = self.read_file_nofollow(rel, max_bytes)? else { return Ok(None) };
       let mut hashes = decode_tile_bytes(&bytes, expected_hashes)?;
       if truncate_to < expected_hashes {
         hashes.truncate(truncate_to);
@@ -500,47 +396,14 @@ mod posix {
       }
     }
     fn sync_dir(&self, rel_dir: &Path) -> Result<(), IntegrityError> {
-      #[cfg(unix)]
-      {
-        let dir_path = if rel_dir.as_os_str().is_empty() { Path::new(".") } else { rel_dir };
-        if dir_path != Path::new(".") {
-          self.reject_symlink_components(dir_path)?;
-        }
-        self.root_dir.open_with(dir_path, &read_nofollow_opts()).and_then(|f| f.sync_all()).map_err(|e| self.rel_io_err(rel_dir, e))?;
-      }
-      #[cfg(not(unix))]
-      let _ = rel_dir;
-      Ok(())
+      store_posix::sync_dir(&self.root, &self.root_dir, rel_dir, STORE_KIND)
     }
     fn stage_temp_file(&self, target_rel: &Path, bytes: &[u8]) -> Result<PathBuf, IntegrityError> {
-      const MAX_TEMP_RETRIES: usize = 64;
-      let parent = target_rel.parent().unwrap_or_else(|| Path::new(""));
-      self.ensure_dir_all(parent)?;
-      let pid = std::process::id();
-      let opts = create_new_nofollow_opts();
-      for attempt in 0..MAX_TEMP_RETRIES {
-        let tmp_name = format!(".tmp.{pid}.{}", POSIX_TEMP_SEQ.fetch_add(1, Ordering::Relaxed));
-        let tmp = if parent.as_os_str().is_empty() { PathBuf::from(tmp_name) } else { parent.join(tmp_name) };
-        let mut file = match self.root_dir.open_with(&tmp, &opts) {
-          Ok(f) => f,
-          Err(err) if err.kind() == ErrorKind::AlreadyExists && attempt + 1 < MAX_TEMP_RETRIES => continue,
-          Err(err) if err.kind() == ErrorKind::NotFound && attempt + 1 < MAX_TEMP_RETRIES => {
-            self.ensure_dir_all(parent)?;
-            continue;
-          }
-          Err(err) => return Err(self.rel_io_err(&tmp, err)),
-        };
-        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-          drop(file);
-          let _ = self.root_dir.remove_file(&tmp);
-          return Err(self.rel_io_err(&tmp, err));
-        }
-        return Ok(tmp);
-      }
-      Err(IntegrityError::Io { path: self.root.join(target_rel).display().to_string(), message: "failed to allocate unique temporary tile file".into() })
+      store_posix::stage_temp_file(&self.root, &self.root_dir, target_rel, bytes, STORE_KIND)
     }
     fn check_file_prefix(&self, rel: &Path, expected_w: usize, bytes: &[u8], is_full: bool) -> Result<bool, IntegrityError> {
-      let Some(existing) = self.read_file_nofollow(rel)? else { return Ok(false) };
+      let max_bytes = expected_w.saturating_mul(TILE_HASH_LEN).min(FULL_TILE_BYTES);
+      let Some(existing) = self.read_file_nofollow(rel, max_bytes)? else { return Ok(false) };
       if existing.len() != expected_w * TILE_HASH_LEN {
         return Err(IntegrityError::InvalidLength { kind: "merkle tile bytes", expected: expected_w * TILE_HASH_LEN, actual: existing.len() });
       }
