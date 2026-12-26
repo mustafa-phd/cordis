@@ -1775,3 +1775,73 @@ async fn render_to_string_async_single_slot_failure_and_timeout_emit_default_fal
   assert_eq!(render_to_string_async(&empty_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), expected_default);
   assert_eq!(render_to_string_async(&inline_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), "<main><em>local</em></main>");
 }
+
+#[tokio::test]
+async fn sanitized_attr_fast_path_parity_and_srcset_bypass_regression() {
+  let ctx = RenderContext::new();
+  let ref_srcset = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_srcset_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    out
+  };
+  let ref_url = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_url_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    out
+  };
+
+  let srcset_tpl = compile("<img srcset={v} />");
+  let imagesrcset_tpl = compile("<link rel=\"preload\" as=\"image\" imagesrcset={v} />");
+
+  // Cases where a second candidate is javascript: (no whitespace before comma, no whitespace after comma, or control chars)
+  // must never emit `javascript:` and must match visit_sanitized_srcset_attr identically.
+  let blocked_js_srcsets = [
+    "https://a.com/1.png, javascript:alert(1)", "https://a.com/1.png, javascript:evil", "http://a.com/1.png, javascript:evil", "https://a.com/1.png 1x,javascript:alert(1)",
+    "https://a.com/1.png 1x,javascript:evil", "https://a.com/1.png\x00, javascript:evil", "https://a.com/1.png\x1f, javascript:evil", "https://a.com/1.png\x7f, javascript:evil",
+    "https://a.com/1.png 1x\x00, javascript:evil", "https://a.com/1.png 1x\x1f, javascript:evil", "https://a.com/1.png 1x\x7f, javascript:evil", "https://a.com/1.png 1x, \x00javascript:alert(1)",
+    "https://a.com/1.png 1x, \x1fjavascript:evil",
+  ];
+  for val in blocked_js_srcsets {
+    let expected = ref_srcset(val);
+    assert!(!expected.contains("javascript:"), "reference sanitizer unexpectedly kept javascript: for {val:?}: {expected:?}");
+    let p = props([("v", val.into())]);
+    let img = render_all_modes(&srcset_tpl, &p, &ctx).await;
+    assert_eq!(img, format!("<img srcset=\"{expected}\" />"), "srcset mismatch for {val:?}");
+    assert!(!img.contains("javascript:"), "srcset leaked javascript: for {val:?}: {img}");
+    let link = render_all_modes(&imagesrcset_tpl, &p, &ctx).await;
+    assert_eq!(link, format!("<link rel=\"preload\" as=\"image\" imagesrcset=\"{expected}\" />"), "imagesrcset mismatch for {val:?}");
+    assert!(!link.contains("javascript:"), "imagesrcset leaked javascript: for {val:?}: {link}");
+  }
+
+  // Parity with visit_sanitized_srcset_attr on comma-in-URL without whitespace, control chars, and normal http/https srcsets.
+  let parity_srcsets = [
+    "https://a.com/1.png,javascript:alert(1)", "https://a.com/1.png,2.png 1x, https://b.com/3.png 2x", "https://a.com/1.png\x00 1x", "https://a.com/1.png\x1f 1x", "https://a.com/1.png\x7f 1x",
+    "https://a.com/1.png 1x\x00", "https://a.com/1.png 1x\x1f", "https://a.com/1.png 1x\x7f", "https://a.com/1.png 1x, \x00 2x", "https://a.com/1.png?a=1&b=2 1x, http://b.com/2.png?c=3&d=4 2x",
+    "https://a.com/1.png 1x, https://b.com/2.png 2x",
+  ];
+  for val in parity_srcsets {
+    let expected = ref_srcset(val);
+    let p = props([("v", val.into())]);
+    assert_eq!(render_all_modes(&srcset_tpl, &p, &ctx).await, format!("<img srcset=\"{expected}\" />"), "srcset parity mismatch for {val:?}");
+  }
+
+  // SanitizedAttrKind::Url (href & src) parity with visit_sanitized_url_attr across control chars, whitespace, and special chars.
+  let href_tpl = compile("<a href={v}>x</a>");
+  let src_tpl = compile("<img src={v} />");
+  let url_cases = [
+    "https://example.com/a\x00b", "http://example.com/a\x1fb", "https://example.com/a\x7fb", "https://example.com/a\tb\nc\rd", "http://example.com/path with spaces", "https://example.com/trailing ",
+    "https://example.com/trailing\t", "http://example.com/?a=1&b=\"<'>\"", "https://example.com/ok?x=1&y=2", " \x00https://example.com/leading", " \x1fjavascript:alert(1)",
+  ];
+  for val in url_cases {
+    let expected = ref_url(val);
+    let p = props([("v", val.into())]);
+    assert_eq!(render_all_modes(&href_tpl, &p, &ctx).await, format!("<a href=\"{expected}\">x</a>"), "href parity mismatch for {val:?}");
+    assert_eq!(render_all_modes(&src_tpl, &p, &ctx).await, format!("<img src=\"{expected}\" />"), "src parity mismatch for {val:?}");
+  }
+}

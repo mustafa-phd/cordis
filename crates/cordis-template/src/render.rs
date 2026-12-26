@@ -569,7 +569,7 @@ fn try_write_fast_http_srcset(s: &str, buf: &mut String) -> bool {
     }
     while i < b.len() && !b[i].is_ascii_whitespace() {
       let c = b[i];
-      if c <= 0x20 {
+      if c == b',' || c <= 0x20 || c == 0x7f {
         return false;
       }
       needs_escape |= matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'');
@@ -577,7 +577,7 @@ fn try_write_fast_http_srcset(s: &str, buf: &mut String) -> bool {
     }
     while i < b.len() && b[i] != b',' {
       let c = b[i];
-      if c == b'(' {
+      if c == b'(' || c < 0x20 || c == 0x7f {
         return false;
       }
       needs_escape |= matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'');
