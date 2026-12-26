@@ -17,7 +17,7 @@ use crate::cache::{
 use crate::compiler::TemplateCompiler;
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits};
-use crate::render::{EvalCtx, RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, eval_to_string, render_stream};
+use crate::render::{EvalCtx, RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, eval_to_string, has_bootstrap, render_raw_via_ssr_sync, render_stream};
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 pub const DEFAULT_MAX_CONCURRENT_RENDERS: usize = 32;
@@ -400,7 +400,12 @@ impl TemplateService {
     #[cfg(target_arch = "wasm32")]
     let _ = acquire_permit;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
-      Ok(TemplateResponse { digest: entry.parts().0.hash, html: self.eval_entry_with_limits(entry, props, self.limits, cancel)? })
+      let mut html = self.eval_entry_with_limits(entry, props, self.limits, cancel)?;
+      if has_bootstrap(&self.render_options) {
+        let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
+        html = render_raw_via_ssr_sync(html, &opts)?;
+      }
+      Ok(TemplateResponse { digest: entry.parts().0.hash, html })
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
@@ -450,6 +455,9 @@ impl TemplateService {
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn try_render_inline(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, RenderOptions)>, TemplateError> {
+    if has_bootstrap(&self.render_options) {
+      return Ok(None);
+    }
     let Some(entry) = self.resolved.get(&normalize_path_cow(path), namespace) else { return Ok(None) };
     if !entry.is_inline_safe() {
       return Ok(None);

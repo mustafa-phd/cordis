@@ -74,7 +74,11 @@ async fn apply_head_to_buffered(
     return Ok(html);
   }
   opts.render_timeout = Some(remaining_budget(deadline));
-  run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(render_to_string_with_options(fragment([Html::Head(head_nodes), raw(html)]), opts), Some(cancel), slot_errors)).await
+  let (saved_scripts, saved_modules) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules));
+  let res = run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(render_to_string_with_options(fragment([Html::Head(head_nodes), raw(html)]), opts), Some(cancel), slot_errors)).await;
+  opts.bootstrap_scripts = saved_scripts;
+  opts.bootstrap_modules = saved_modules;
+  res
 }
 
 async fn apply_head_to_stream_html(

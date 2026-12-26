@@ -1886,13 +1886,29 @@ pub(crate) fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, Tem
   Ok(html)
 }
 
+#[inline]
+pub(crate) fn has_bootstrap(opts: &RenderOptions) -> bool {
+  !opts.bootstrap_scripts.is_empty() || !opts.bootstrap_modules.is_empty()
+}
+
+pub(crate) fn render_raw_via_ssr_sync(html: String, opts: &RenderOptions) -> Result<String, TemplateError> {
+  let node = if html.is_empty() { Html::Empty } else { raw(html) };
+  futures_util::FutureExt::now_or_never(render_to_string_with_options(node, opts))
+    .ok_or_else(|| TemplateError::Render("synchronous SSR render unexpectedly yielded pending".into()))?
+    .map_err(|e| TemplateError::Render(e.to_string()))
+}
+
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
-  eval_to_string(tpl, props, EvalCtx::from_render_context(ctx))
+  let html = eval_to_string(tpl, props, EvalCtx::from_render_context(ctx))?;
+  if !has_bootstrap(&ctx.options) {
+    return Ok(html);
+  }
+  render_raw_via_ssr_sync(html, &ctx.options)
 }
 
 pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
   let seg_buf = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?;
-  if seg_buf.segs.is_empty() && ctx.options.abort_signal.is_none() && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
+  if seg_buf.segs.is_empty() && !has_bootstrap(&ctx.options) && ctx.options.abort_signal.is_none() && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::ready(seg_buf.buf, ctx.cancel.clone()));
   }
@@ -1972,72 +1988,75 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
     ctx.options.notify_error(&err);
     TemplateError::Render(err.to_string())
   };
-  if seg_buf.segs.is_empty() && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
+  let bootstrap = has_bootstrap(&ctx.options);
+  if !bootstrap && seg_buf.segs.is_empty() && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
     check_not_cancelled(ctx.cancel.as_ref())?;
     if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
       return Err(notify_aborted());
     }
     return Ok(seg_buf.buf);
   }
-  let mut pending_count = 0usize;
-  let mut pending_idx = 0usize;
-  let mut total_static = seg_buf.buf.len();
-  let mut has_dynamic_fb = false;
-  for (i, seg) in seg_buf.segs.iter().enumerate() {
-    if let Some(s) = seg.as_str() {
-      total_static = total_static.saturating_add(s.len());
-    } else {
-      if matches!(seg, Seg::Pending(Some(SlotFallback::Dynamic(_)), _)) {
-        has_dynamic_fb = true;
-      }
-      pending_count += 1;
-      pending_idx = i;
-    }
-  }
-  if pending_count == 1 && !has_dynamic_fb && ctx.options.error_fallback.is_none() && ctx.options.max_suspense_boundaries.is_none_or(|m| m >= 1) {
-    if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
-      return Err(notify_aborted());
-    }
-    check_max_output_with_opts(total_static, &ctx.options)?;
-    let handle_slot_err = |ssr_err: SsrError, tpl_err: TemplateError, fb: Option<&str>| -> Result<String, TemplateError> {
-      ctx.options.notify_error(&ssr_err);
-      if ctx.options.error_mode == ErrorMode::Strict { Err(tpl_err) } else { Ok(fb.filter(|f| !f.is_empty()).map_or_else(|| FALLBACK.to_owned(), str::to_owned)) }
-    };
-    let slot_html = match std::mem::replace(&mut seg_buf.segs[pending_idx], Seg::Ready(String::new())) {
-      Seg::Pending(fb, src) => {
-        let static_fb = match fb {
-          Some(SlotFallback::Static(s)) => Some(s),
-          _ => None,
-        };
-        match await_single_slot(src, static_fb.as_deref(), ctx.cancel.as_ref(), &ctx.options).await {
-          Ok(s) => s,
-          Err(SingleSlotErr::Cancelled(err)) => return Err(err),
-          Err(SingleSlotErr::Aborted) => return Err(notify_aborted()),
-          Err(SingleSlotErr::Timeout(msg)) => handle_slot_err(SsrError::Timeout(msg.clone()), TemplateError::Render(msg), static_fb.as_deref())?,
-          Err(SingleSlotErr::Deferred(err)) => handle_slot_err(SsrError::Deferred(err.to_string()), err, static_fb.as_deref())?,
+  if !bootstrap {
+    let mut pending_count = 0usize;
+    let mut pending_idx = 0usize;
+    let mut total_static = seg_buf.buf.len();
+    let mut has_dynamic_fb = false;
+    for (i, seg) in seg_buf.segs.iter().enumerate() {
+      if let Some(s) = seg.as_str() {
+        total_static = total_static.saturating_add(s.len());
+      } else {
+        if matches!(seg, Seg::Pending(Some(SlotFallback::Dynamic(_)), _)) {
+          has_dynamic_fb = true;
         }
+        pending_count += 1;
+        pending_idx = i;
       }
-      _ => String::new(),
-    };
-    let total = total_static.saturating_add(slot_html.len());
-    check_max_output_with_opts(total, &ctx.options)?;
-    if pending_idx == 1
-      && let Some(Seg::Ready(mut first)) = seg_buf.segs.first_mut().map(|s| std::mem::replace(s, Seg::Ready(String::new())))
-    {
-      first.reserve(total.saturating_sub(first.len()));
-      first.push_str(&slot_html);
-      for seg in seg_buf.segs.into_iter().skip(2) {
-        first.push_str(seg.as_str().unwrap_or(""));
+    }
+    if pending_count == 1 && !has_dynamic_fb && ctx.options.error_fallback.is_none() && ctx.options.max_suspense_boundaries.is_none_or(|m| m >= 1) {
+      if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+        return Err(notify_aborted());
       }
-      first.push_str(&seg_buf.buf);
-      return Ok(first);
+      check_max_output_with_opts(total_static, &ctx.options)?;
+      let handle_slot_err = |ssr_err: SsrError, tpl_err: TemplateError, fb: Option<&str>| -> Result<String, TemplateError> {
+        ctx.options.notify_error(&ssr_err);
+        if ctx.options.error_mode == ErrorMode::Strict { Err(tpl_err) } else { Ok(fb.filter(|f| !f.is_empty()).map_or_else(|| FALLBACK.to_owned(), str::to_owned)) }
+      };
+      let slot_html = match std::mem::replace(&mut seg_buf.segs[pending_idx], Seg::Ready(String::new())) {
+        Seg::Pending(fb, src) => {
+          let static_fb = match fb {
+            Some(SlotFallback::Static(s)) => Some(s),
+            _ => None,
+          };
+          match await_single_slot(src, static_fb.as_deref(), ctx.cancel.as_ref(), &ctx.options).await {
+            Ok(s) => s,
+            Err(SingleSlotErr::Cancelled(err)) => return Err(err),
+            Err(SingleSlotErr::Aborted) => return Err(notify_aborted()),
+            Err(SingleSlotErr::Timeout(msg)) => handle_slot_err(SsrError::Timeout(msg.clone()), TemplateError::Render(msg), static_fb.as_deref())?,
+            Err(SingleSlotErr::Deferred(err)) => handle_slot_err(SsrError::Deferred(err.to_string()), err, static_fb.as_deref())?,
+          }
+        }
+        _ => String::new(),
+      };
+      let total = total_static.saturating_add(slot_html.len());
+      check_max_output_with_opts(total, &ctx.options)?;
+      if pending_idx == 1
+        && let Some(Seg::Ready(mut first)) = seg_buf.segs.first_mut().map(|s| std::mem::replace(s, Seg::Ready(String::new())))
+      {
+        first.reserve(total.saturating_sub(first.len()));
+        first.push_str(&slot_html);
+        for seg in seg_buf.segs.into_iter().skip(2) {
+          first.push_str(seg.as_str().unwrap_or(""));
+        }
+        first.push_str(&seg_buf.buf);
+        return Ok(first);
+      }
+      let mut resolved = String::with_capacity(total);
+      for (i, seg) in seg_buf.segs.into_iter().enumerate() {
+        resolved.push_str(if i == pending_idx { &slot_html } else { seg.as_str().unwrap_or("") });
+      }
+      resolved.push_str(&seg_buf.buf);
+      return Ok(resolved);
     }
-    let mut resolved = String::with_capacity(total);
-    for (i, seg) in seg_buf.segs.into_iter().enumerate() {
-      resolved.push_str(if i == pending_idx { &slot_html } else { seg.as_str().unwrap_or("") });
-    }
-    resolved.push_str(&seg_buf.buf);
-    return Ok(resolved);
   }
   let slot_errors = SlotErrorStore::default();
   let html = seg_buf_to_ssr_html(seg_buf, ctx, false, Some(&slot_errors));
