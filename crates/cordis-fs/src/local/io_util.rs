@@ -2,7 +2,7 @@ pub(super) use super::safe_open_prim::{has_trailing_separator, is_eloop};
 use crate::{
   EntryType, FsError, FsErrorCode, FsResult, Stats,
   error::{ensure, fserr},
-  path::{HEX_LOWER, ensure_trailing_slash},
+  path::{HEX_LOWER, clone_url_with_path, ensure_trailing_slash},
 };
 #[cfg(unix)]
 use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -157,22 +157,7 @@ pub(super) fn join_rel_to_url(base_url: Option<&Url>, canon_root: &Path, rel: &P
     if let Some(rs) = rel.to_str()
       && rs.as_bytes().iter().all(|&b| b > 0x20 && !matches!(b, b'%' | b'?' | b'#' | b'\\') && b < 0x80)
     {
-      let bp = base.path().trim_end_matches('/');
-      let total = bp.len() + 1 + rs.len() + usize::from(dir);
-      if total <= 512 {
-        let mut buf = [0u8; 512];
-        buf[..bp.len()].copy_from_slice(bp.as_bytes());
-        buf[bp.len()] = b'/';
-        buf[bp.len() + 1..bp.len() + 1 + rs.len()].copy_from_slice(rs.as_bytes());
-        if dir {
-          buf[total - 1] = b'/';
-        }
-        if let Ok(p) = std::str::from_utf8(&buf[..total]) {
-          let mut out = base.clone();
-          out.set_path(p);
-          return Ok(out);
-        }
-      }
+      return Ok(clone_url_with_path(base, &[base.path().trim_end_matches('/'), "/", rs, if dir { "/" } else { "" }]));
     }
   }
   #[cfg(not(unix))]
