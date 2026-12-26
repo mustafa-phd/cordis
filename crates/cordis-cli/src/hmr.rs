@@ -587,7 +587,7 @@ impl WasmHmr {
     let prep_res = tokio::task::spawn_blocking(move || {
       let (cur_sig, cur_man, sidecar_base) = (Self::hash_sidecar(&prep_key), Self::hash_manifest_sidecar(&prep_key), non_empty_parent(&prep_key));
       let resolved = if let Some(ref rc) = prep_rc {
-        resolve_wasm_manifest_for_path(&prep_key, &prep_fallback, &rc.decl, rc.base_dir.as_deref().or(sidecar_base), Some(&prep_loader), rc.preloaded_manifest.as_ref())
+        resolve_wasm_manifest_for_path(&prep_key, &prep_fallback, &rc.decl, rc.base_dir.as_deref().or(sidecar_base), Some(&prep_loader), rc.preloaded_manifest.as_ref(), &rc.cli_inject)
           .map(Arc::new)
           .map_err(|er| format!("{}: {}", er.0, er.1))
       } else {

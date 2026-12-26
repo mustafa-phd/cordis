@@ -3215,3 +3215,56 @@ fn decl_pos_index_preserves_earliest_mixed_case_declaration_order() {
   assert_eq!(list[1].get("id"), Some(&cfg_val!("myplugin")));
   assert_eq!(list[1].get("config").and_then(|c| c.get("port")), Some(&cfg_val!(2000)));
 }
+
+#[test]
+fn run_check_validates_declarative_wasi_http_routes() {
+  let dir = TestProject::new("check-wasi-http-routes");
+  let wasm_bytes = build_static_plugin_wasm(b"ok", b"ev");
+  for name in ["bad_routes.wasm", "bad_camel.wasm", "disabled_bad.wasm", "good_routes.wasm"] {
+    std::fs::write(dir.path().join(name), &wasm_bytes).unwrap();
+  }
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    r#"
+- id: bad-routes
+  name: ./bad_routes.wasm
+  routes:
+    - method: BOGUS
+      path: /api/test
+- id: bad-camel
+  name: ./bad_camel.wasm
+  httpRoutes:
+    - method: GET
+      path: missing-leading-slash
+- id: disabled-bad
+  name: ./disabled_bad.wasm
+  disabled: true
+  routes:
+    - method: BOGUS
+      path: nope
+- id: good-routes
+  name: ./good_routes.wasm
+  routes:
+    - method: GET
+      path: /health
+"#,
+  );
+
+  let report = cordis_cli::run_check(
+    &cordis_cli::CheckOptions { path: cfg_path.to_string_lossy().into_owned(), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None },
+    Some(&BTreeMap::new()),
+  );
+  assert!(!report.is_ok(), "malformed declarative WASI HTTP routes must fail check");
+  assert!(
+    report.diagnostics.iter().any(|d| d.kind == "invalid_config" && d.path.as_deref() == Some("./bad_routes.wasm")),
+    "expected invalid_config for ./bad_routes.wasm, got: {:?}",
+    report.diagnostics
+  );
+  assert!(
+    report.diagnostics.iter().any(|d| d.kind == "invalid_config" && d.path.as_deref() == Some("./bad_camel.wasm")),
+    "expected invalid_config for ./bad_camel.wasm, got: {:?}",
+    report.diagnostics
+  );
+  assert!(!report.diagnostics.iter().any(|d| d.path.as_deref() == Some("./disabled_bad.wasm")), "disabled plugin routes must be skipped, got: {:?}", report.diagnostics);
+  assert!(!report.diagnostics.iter().any(|d| d.path.as_deref() == Some("./good_routes.wasm")), "valid routes must not produce diagnostics, got: {:?}", report.diagnostics);
+}

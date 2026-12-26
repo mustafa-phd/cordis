@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 cordis-package-sdk = { version = "0.1.0", features = ["wasi-cloud"] }
 
 [lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

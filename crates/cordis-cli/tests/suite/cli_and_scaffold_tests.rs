@@ -1863,3 +1863,111 @@ fn cli_dir_flag_parsing_validation_and_help() {
   let dup_err = parse_args(&sv(&["run", "--dir", "./a::/data", "--dir", "./b::data/"]), WorkerConfig::default()).expect_err("duplicate normalized guest path must fail").to_string();
   assert!(dup_err.contains("duplicate `--dir` guest path"), "unexpected duplicate error: {dup_err}");
 }
+
+#[test]
+fn scaffold_templates_compile_and_pass_tests_offline() {
+  let dir = TestProject::new("scaffold-compile-templates");
+  let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+  let workspace_root = manifest_dir.parent().and_then(Path::parent).expect("workspace root");
+  let sdk_path = workspace_root.join("crates/cordis-package-sdk");
+  let workspace_lock = workspace_root.join("Cargo.lock");
+  let shared_target_dir = dir.path().join("shared-target");
+
+  let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+  let has_wasip2 = sysroot.is_some_and(|sr| sr.join("lib/rustlib/wasm32-wasip2").is_dir());
+
+  // Verify wasi-cloud uses its own template files rather than borrowing from wasi-http.
+  let wasi_cloud_tpl = manifest_dir.join("templates/wasi-cloud");
+  assert!(wasi_cloud_tpl.join("rust-toolchain.toml").is_file(), "wasi-cloud must have its own rust-toolchain.toml");
+  assert!(wasi_cloud_tpl.join("gitignore.tmpl").is_file(), "wasi-cloud must have its own gitignore.tmpl");
+
+  for (tpl, proj_name) in [("wasm-plugin", "demo-wasm-plugin"), ("wasi-http", "demo-wasi-http"), ("wasi-cloud", "demo-wasi-cloud")] {
+    let mut rdr = Cursor::new(Vec::<u8>::new());
+    let code = run_scaffold_with_args_reader(
+      ScaffoldOptions::default(),
+      CreateArgs { project: Some(proj_name.into()), template: Some(tpl.into()), yes: true, git: false, ..Default::default() },
+      dir.path(),
+      &mut rdr,
+    );
+    assert_eq!(code, 0, "scaffolding template `{tpl}` failed");
+
+    let proj_dir = dir.path().join(proj_name);
+    std::fs::copy(&workspace_lock, proj_dir.join("Cargo.lock")).expect("copy workspace Cargo.lock");
+    let cargo_toml_path = proj_dir.join("Cargo.toml");
+    let mut cargo_toml = std::fs::read_to_string(&cargo_toml_path).expect("read Cargo.toml");
+    let sdk_escaped = sdk_path.to_string_lossy().replace('\\', "/");
+    cargo_toml.push_str(&format!("\n[patch.crates-io]\ncordis-package-sdk = {{ path = \"{sdk_escaped}\" }}\n"));
+    std::fs::write(&cargo_toml_path, cargo_toml).expect("patch Cargo.toml");
+
+    let test_out = Command::new("cargo").args(["test", "--offline"]).current_dir(&proj_dir).env("CARGO_TARGET_DIR", &shared_target_dir).output().expect("run cargo test on scaffolded template");
+    assert!(
+      test_out.status.success(),
+      "scaffolded `{tpl}` failed `cargo test --offline`:\nstdout:\n{}\nstderr:\n{}",
+      String::from_utf8_lossy(&test_out.stdout),
+      String::from_utf8_lossy(&test_out.stderr),
+    );
+
+    if has_wasip2 {
+      let wasm_out = Command::new("cargo")
+        .args(["check", "--offline", "--target", "wasm32-wasip2"])
+        .current_dir(&proj_dir)
+        .env("CARGO_TARGET_DIR", &shared_target_dir)
+        .output()
+        .expect("run cargo check --target wasm32-wasip2 on scaffolded template");
+      let wasm_stderr = String::from_utf8_lossy(&wasm_out.stderr);
+      if !wasm_out.status.success() && !wasm_stderr.contains("attempting to make an HTTP request, but --offline was specified") {
+        panic!("scaffolded `{tpl}` failed `cargo check --offline --target wasm32-wasip2`:\nstdout:\n{}\nstderr:\n{wasm_stderr}", String::from_utf8_lossy(&wasm_out.stdout));
+      }
+    }
+  }
+}
+
+#[test]
+fn build_watch_run_rejects_json_and_lean_json_fails_fast() {
+  // Reject `--json` combined with `--watch` and `--run` in parse_args on all builds.
+  let err = parse_args(&sv(&["build", "--watch", "--run", "--json"]), WorkerConfig::default()).expect_err("build --watch --run --json must be rejected").to_string();
+  assert!(err.contains("--json") && err.contains("--watch") && err.contains("--run"), "unexpected error: {err}");
+
+  // `--watch --json` and `--run --json` individually remain valid syntax.
+  assert!(matches!(parse_args(&sv(&["build", "--watch", "--json"]), WorkerConfig::default()), Ok(CliAction::Build(o)) if o.json && o.watch && !o.run));
+  assert!(matches!(parse_args(&sv(&["build", "--run", "--json"]), WorkerConfig::default()), Ok(CliAction::Build(o)) if o.json && !o.watch && o.run));
+
+  #[cfg(feature = "builder")]
+  {
+    let out = run_bin(&["build", "--watch", "--run", "--json"], &[]);
+    assert_eq!(out.status.code(), Some(2), "build --watch --run --json must exit with syntax status 2");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--json"), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+  }
+
+  #[cfg(all(feature = "builder", not(feature = "json")))]
+  {
+    use cordis_integrity::MlDsa65Keypair;
+
+    let dir = TestProject::new("lean-json-fail-fast");
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let sk_path = dir.path().join("dev.ml-dsa-65.sk");
+    let pk_path = dir.path().join("dev.ml-dsa-65.pk");
+    std::fs::write(&sk_path, kp.secret_key().try_to_bytes().unwrap()).unwrap();
+    std::fs::write(&pk_path, kp.public_key().to_bytes()).unwrap();
+    let wasm_path = dir.path().join("plug.wasm");
+    std::fs::write(&wasm_path, crate::common::build_static_plugin_wasm(b"ok", b"ev")).unwrap();
+    let cfg_path = dir.write_file("cordis.yml", "- id: plug\n  name: ./plug.wasm\n  sign_key: ./dev.ml-dsa-65.sk\n");
+
+    // `doctor --fix --json` must fail fast BEFORE mutating disk (no `.wasm.sig` created).
+    let doc_out = run_bin(&["doctor", "--no-env", "--fix", "--json", "--trust-key", pk_path.to_str().unwrap(), cfg_path.to_str().unwrap()], &[]);
+    assert!(!doc_out.status.success(), "lean `doctor --fix --json` must fail");
+    assert!(String::from_utf8_lossy(&doc_out.stderr).contains("requires the `json` feature"), "stderr: {}", String::from_utf8_lossy(&doc_out.stderr));
+    assert!(!dir.path().join("plug.wasm.sig").exists(), "lean `doctor --fix --json` must not mutate files before failing");
+
+    // `info --json --graph`, `check --json --graph`, and `build --json` must also fail fast.
+    for args in [
+      vec!["info", "--no-env", "--json", "--graph", "dot", cfg_path.to_str().unwrap()],
+      vec!["check", "--no-env", "--json", "--graph", "dot", cfg_path.to_str().unwrap()],
+      vec!["build", "--no-env", "--json", cfg_path.to_str().unwrap()],
+    ] {
+      let out = run_bin(&args, &[]);
+      assert!(!out.status.success(), "lean `{}` must fail", args.join(" "));
+      assert!(String::from_utf8_lossy(&out.stderr).contains("requires the `json` feature"), "stderr for `{}`: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    }
+  }
+}

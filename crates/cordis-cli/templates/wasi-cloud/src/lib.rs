@@ -1,4 +1,4 @@
-#![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 
 //! Minimal Cordis WASI Cloud plugin (`cordis:plugin@1.0.0` + `cordis:wasi-cloud@0.1.0`)
 //! targeting `wasm32-wasip2` with pure-Rust testable state and variable helpers.
@@ -45,7 +45,8 @@ impl CordisPlugin for Plugin {
                 encode(&message).map_err(|err| err.to_string())
             }
             other => Err(format!("unknown method: {other}")),
-        })
+        })?;
+        Ok(())
     }
 }
 

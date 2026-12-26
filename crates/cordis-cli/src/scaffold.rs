@@ -57,7 +57,7 @@ define_templates! {
     f!(".gitignore" => "wasi-http/gitignore.tmpl"), f!("README.md" => "wasi-http/README.md")
   ];
   WasiCloud, "wasi-cloud" | "wasi-cloud-plugin", "Cordis Rust WASI Cloud plugin (cordis:wasi-cloud, wasm32-wasip2, keyvalue/config/logging)", [
-    f!("rust-toolchain.toml" => "wasi-http/rust-toolchain.toml"), f!("Cargo.toml" => "wasi-cloud/Cargo.toml.tmpl"),
+    f!("rust-toolchain.toml" => "wasi-cloud/rust-toolchain.toml"), f!("Cargo.toml" => "wasi-cloud/Cargo.toml.tmpl"),
     f!("cordis.yml" => "wasi-cloud/cordis.yml"), f!("src/lib.rs" => "wasi-cloud/src/lib.rs"),
     f!("tests/cloud_tests.rs" => "wasi-cloud/tests/cloud_tests.rs"),
     tf("wit/world.wit", CANONICAL_WASI_CLOUD_WIT_FILES[0].1),
@@ -66,7 +66,7 @@ define_templates! {
     tf("wit/deps/keyvalue-draft/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[3].1),
     tf("wit/deps/keyvalue-draft2/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[4].1),
     tf("wit/deps/logging-draft/logging.wit", CANONICAL_WASI_CLOUD_WIT_FILES[5].1),
-    f!(".gitignore" => "wasi-http/gitignore.tmpl"), f!("README.md" => "wasi-cloud/README.md")
+    f!(".gitignore" => "wasi-cloud/gitignore.tmpl"), f!("README.md" => "wasi-cloud/README.md")
   ];
 }
 pub fn to_valid_cargo_name(name: &str) -> String {

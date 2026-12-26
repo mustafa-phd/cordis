@@ -3196,3 +3196,57 @@ async fn template_hmr_single_file_o1_reload_and_compile_error_overlay() {
 
   harness.shutdown().await;
 }
+
+#[cfg(all(feature = "hmr", feature = "builder"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hmr_reload_preserves_cli_inject_for_unsigned_plugin_and_ignores_for_signed() {
+  let dir = TestProject::new("hmr-cli-inject-reload");
+  let unsigned_path = dir.path().join("unsigned.wasm");
+  let signed_path = dir.path().join("signed.wasm");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let pk_path = dir.path().join("dev.ml-dsa-65.pk");
+  std::fs::write(&pk_path, kp.public_key().to_bytes()).unwrap();
+
+  let v1 = v_bytes("1.0.0", 1, b"ev1");
+  let v2 = v_bytes("2.0.0", 2, b"ev2");
+  std::fs::write(&unsigned_path, &v1).unwrap();
+  write_signed_wasm(&kp, &signed_path, &v1, Some("signed-plug"));
+
+  dir.write_file("cordis.yml", "- id: unsigned-plug\n  name: ./unsigned.wasm\n- id: signed-plug\n  name: ./signed.wasm\n");
+  let cfg = WorkerConfig {
+    path: dir.cfg_path().to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: false,
+    allow_unsigned_wasm: true,
+    trust_keys: vec![pk_path.to_string_lossy().into_owned()],
+    wasm_inject: vec!["fs".into()],
+    env: no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime with wasm_inject");
+  let hmr = WasmHmr::with_defaults(rt.ctx().clone(), rt.wasm_loader().clone());
+  sync_hmr_wasm_plugins(&hmr, &rt.include().wasm_plugins());
+
+  // Initial state: unsigned plugin receives `--wasm-inject fs`, signed plugin ignores it.
+  let unsigned_init = hmr.get_component(&unsigned_path).expect("unsigned component registered");
+  assert!(unsigned_init.inject_deps().contains("fs"), "unsigned plugin must have cli_inject `fs` at boot: {:?}", unsigned_init.inject_deps().names());
+  let signed_init = hmr.get_component(&signed_path).expect("signed component registered");
+  assert!(!signed_init.inject_deps().contains("fs"), "signed plugin must ignore cli_inject `fs` at boot: {:?}", signed_init.inject_deps().names());
+
+  // Hot-reload both plugins with new bytes.
+  write_wasm_atomic(&unsigned_path, &v2);
+  write_signed_wasm(&kp, &signed_path, &v2, Some("signed-plug"));
+  let events = hmr.reload_paths(&[unsigned_path.to_string_lossy().into_owned(), signed_path.to_string_lossy().into_owned()]).await;
+  assert_eq!(events.len(), 2);
+  for ev in &events {
+    assert!(matches!(ev, ReloadEvent::Reloaded { .. }), "expected Reloaded, got: {ev:?}");
+  }
+
+  let unsigned_after = hmr.get_component(&unsigned_path).expect("unsigned component after reload");
+  assert!(unsigned_after.inject_deps().contains("fs"), "unsigned plugin must preserve cli_inject `fs` across HMR reload: {:?}", unsigned_after.inject_deps().names());
+  let signed_after = hmr.get_component(&signed_path).expect("signed component after reload");
+  assert!(!signed_after.inject_deps().contains("fs"), "signed plugin must continue ignoring cli_inject `fs` across HMR reload: {:?}", signed_after.inject_deps().names());
+
+  hmr.dispose();
+  rt.shutdown().await;
+}

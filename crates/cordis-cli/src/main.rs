@@ -62,16 +62,21 @@ mod app {
       .into_iter()
       .fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, (k, v)| acc.replace(k, v))
   }
+  #[cfg(not(feature = "json"))]
+  fn reject_json(cmd: &str, json: bool, color_err: bool) {
+    if json {
+      die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err);
+    }
+  }
+  #[cfg(feature = "json")]
+  fn reject_json(_cmd: &str, _json: bool, _color_err: bool) {}
   fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool, color_out: bool, color_err: bool) {
     #[cfg(feature = "json")]
     if json {
       println!("{}", format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err)));
       return;
     }
-    #[cfg(not(feature = "json"))]
-    if json {
-      die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err);
-    }
+    reject_json(cmd, json, color_err);
     let text = colorize_report(fmt(v), if to_err { color_err } else { color_out });
     if to_err { eprintln!("{text}") } else { println!("{text}") }
   }
@@ -140,11 +145,15 @@ mod app {
       CliAction::Init(o) | CliAction::New(o) => {
         exit_if(run_scaffold_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), output: out_opts, ..Default::default() }, o, &cwd))
       }
-      CliAction::Info(o) => match o.graph {
-        Some(gf) => emit_graph("info", &o.config_path, &o.env, &o.config_overrides, gf, c_err),
-        None => emit_report("info", o.json, &try_collect_info(&o).unwrap_or_else(|e| die("info", e, c_err)), format_info, false, c_out, c_err),
-      },
+      CliAction::Info(o) => {
+        reject_json("info", o.json, c_err);
+        match o.graph {
+          Some(gf) => emit_graph("info", &o.config_path, &o.env, &o.config_overrides, gf, c_err),
+          None => emit_report("info", o.json, &try_collect_info(&o).unwrap_or_else(|e| die("info", e, c_err)), format_info, false, c_out, c_err),
+        }
+      }
       CliAction::Check(o) => {
+        reject_json("check", o.json, c_err);
         let r = run_check(&o, None);
         if !r.is_ok() {
           emit_report("check", o.json, &r, format_check_report, true, c_out, c_err);
@@ -158,6 +167,7 @@ mod app {
       }
       CliAction::Config(o) => emit_out("config", run_config(&o, None).unwrap_or_else(|e| die("config", e, c_err)), c_err),
       CliAction::Doctor(o) => {
+        reject_json("doctor", o.json, c_err);
         let r = run_doctor(&o, None, None);
         if !quiet || o.json || r.has_failures() {
           emit_report("doctor", o.json, &r, format_doctor_report, false, c_out, c_err);
@@ -180,6 +190,7 @@ mod app {
       CliAction::Manifest(a) => emit_cmd_output("manifest", run_manifest_output(&a), quiet, c_out, c_err),
       CliAction::Completions(sh) => print!("{}", generate_completions(sh)),
       CliAction::Build(o) => {
+        reject_json("build", o.json, c_err);
         let env = load_env(&o.path, &o.env, quiet, c_err);
         let mk_cfg = |o: &BuildOptions, watch: bool| {
           let mut c = WorkerConfig {
