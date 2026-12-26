@@ -51,22 +51,13 @@ fn init_shard(cell: &Cell<usize>) -> usize {
 
 #[inline]
 fn alloc_message<F: FnOnce(&mut Bindings)>(
-  meta: (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<SpanContext>, fill_bindings: F,
-) -> (Arc<Message>, usize) {
+  meta: (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<SpanContext>, pooled: Option<Arc<Message>>, fill_bindings: F,
+) -> Arc<Message> {
   let (sn, ts, kind, level) = meta;
   let (trace_id, span_id, trace_flags) = match span {
     Some(ctx) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags()),
     _ => (None, None, 0),
   };
-  #[cfg(not(target_arch = "wasm32"))]
-  let (pooled, shard) = LOCAL
-    .try_with(|l| {
-      let idx = l.shard.get();
-      (l.msg.take(), if idx != usize::MAX { idx } else { init_shard(&l.shard) })
-    })
-    .unwrap_or((None, 0));
-  #[cfg(target_arch = "wasm32")]
-  let shard = 0usize;
   let resolve_name = || if shared_name.as_ref() == name { Arc::clone(shared_name) } else { Arc::from(name) };
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(mut pooled) = pooled
@@ -77,11 +68,13 @@ fn alloc_message<F: FnOnce(&mut Bindings)>(
       m.name = resolve_name();
     }
     fill_bindings(&mut m.bindings);
-    return (pooled, shard);
+    return pooled;
   }
+  #[cfg(target_arch = "wasm32")]
+  let _ = pooled;
   let mut bindings = Bindings::default();
   fill_bindings(&mut bindings);
-  (Arc::new(Message { sn, ts, name: resolve_name(), kind, level, args, bindings, trace_id, span_id, trace_flags }), shard)
+  Arc::new(Message { sn, ts, name: resolve_name(), kind, level, args, bindings, trace_id, span_id, trace_flags })
 }
 
 #[inline]
@@ -290,31 +283,35 @@ impl LoggerService {
     }
   }
   #[inline]
-  fn next_sn(&self, is_report: bool) -> u64 {
+  fn acquire_local(&self, is_report: bool) -> (u64, Option<Arc<Message>>, usize) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-      if is_report {
-        return self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1;
-      }
       let (svc_id, err_ep) = (self.inner.service_id, self.inner.err_epoch.0.load(Ordering::Relaxed));
       LOCAL
         .try_with(|l| {
-          let (s, e, cur, end) = l.seq.get();
-          if s == svc_id && e == err_ep && cur < end {
-            l.seq.set((s, e, cur + 1, end));
-            cur
+          let sn = if is_report {
+            self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1
           } else {
-            let base = self.inner.seq.0.fetch_add(SEQ_BATCH, Ordering::Relaxed) + 1;
-            l.seq.set((svc_id, err_ep, base + 1, base + SEQ_BATCH));
-            base
-          }
+            let (s, e, cur, end) = l.seq.get();
+            if s == svc_id && e == err_ep && cur < end {
+              l.seq.set((s, e, cur + 1, end));
+              cur
+            } else {
+              let base = self.inner.seq.0.fetch_add(SEQ_BATCH, Ordering::Relaxed) + 1;
+              l.seq.set((svc_id, err_ep, base + 1, base + SEQ_BATCH));
+              base
+            }
+          };
+          let idx = l.shard.get();
+          let shard = if idx != usize::MAX { idx } else { init_shard(&l.shard) };
+          (sn, l.msg.take(), shard)
         })
-        .unwrap_or_else(|_| self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1)
+        .unwrap_or_else(|_| (self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1, None, 0))
     }
     #[cfg(target_arch = "wasm32")]
     {
       let _ = is_report;
-      self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1
+      (self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1, None, 0)
     }
   }
   #[inline]
@@ -435,15 +432,21 @@ impl LoggerService {
       };
       i
     };
-    let sn = self.next_sn(is_report);
+    let (sn, pooled, shard_idx) = self.acquire_local(is_report);
     let span = if is_report { None } else { current_span_context() };
-    let (msg, shard_idx) = alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, span, fill_bindings);
+    let msg = alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, span, pooled, fill_bindings);
     let mut failures = Vec::new();
-    for (idx, entry) in exporters[first_idx..].iter().enumerate() {
-      if (idx == 0 || snap.entry_allows(entry, name, level, level_override, &mut fb_cache))
-        && let Some(err) = self.export_one(entry, &msg, shard_idx, sn, is_report)
-      {
+    if let [entry] = exporters {
+      if let Some(err) = self.export_one(entry, &msg, shard_idx, sn, is_report) {
         failures.push(err);
+      }
+    } else {
+      for (idx, entry) in exporters[first_idx..].iter().enumerate() {
+        if (idx == 0 || snap.entry_allows(entry, name, level, level_override, &mut fb_cache))
+          && let Some(err) = self.export_one(entry, &msg, shard_idx, sn, is_report)
+        {
+          failures.push(err);
+        }
       }
     }
     recycle_message(msg);

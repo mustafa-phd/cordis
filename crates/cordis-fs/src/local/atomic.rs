@@ -1,7 +1,8 @@
 use super::{
   confinement::{CapHandle, ConfinedDir, ConfinedRoot, FileRootIdentity, RootCache, clean_rel_cow, resolve_realpath_sync},
   io_util::{Op, cap_to_stats, classify_io, denied, err_for, io_err, is_dir_err, mismatch, not_dir, to_path},
-  safe_open::{SafeOpenOptions, open_dir_step, walk_dirs_nofollow},
+  safe_open::SafeOpenOptions,
+  safe_open_prim::walk_dirs_nofollow_ref,
 };
 use crate::{
   FsError, FsErrorCode, FsResult, Stats, WriteOptions,
@@ -89,13 +90,7 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
       ConfinedRoot::Dir(vd) => {
         let comps: Vec<&OsStr> = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None }).collect();
         let (&leaf_os, parents) = comps.split_last().ok_or_else(|| is_dir_err(url))?;
-        let h = match parents.split_first() {
-          None => CapHandle::Cached(Arc::clone(&vd)),
-          Some((&first, rest)) => {
-            let d = open_dir_step(&vd.dir, first, false).and_then(|cur| walk_dirs_nofollow(cur, rest, None)).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?;
-            CapHandle::Owned(d)
-          }
-        };
+        let h = walk_dirs_nofollow_ref(&vd.dir, parents, None).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?.map_or_else(|| CapHandle::Cached(Arc::clone(&vd)), CapHandle::Owned);
         let st = match h.symlink_metadata(leaf_os) {
           Ok(m) if m.file_type().is_symlink() => return Err(denied(url, "leaf symlink rejected")),
           Ok(m) => Some(cap_to_stats(&m)),

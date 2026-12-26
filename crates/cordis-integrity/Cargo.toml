@@ -11,10 +11,11 @@ repository.workspace = true
 default = ["std", "hash"]
 std = []
 hash = ["dep:blake3"]
-pqc = ["std", "hash", "dep:fips203", "dep:fips204", "dep:zeroize"]
-ledger = ["std", "hash"]
+pqc = ["std", "hash", "dep:base64", "dep:fips203", "dep:fips204", "dep:zeroize"]
+ledger = ["std", "hash", "dep:cap-std"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 fips203 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
@@ -23,6 +24,7 @@ serde = { workspace = true }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cap-std = { workspace = true, optional = true }
 fips203 = { workspace = true, features = ["default-rng"], optional = true }
 fips204 = { workspace = true, features = ["default-rng"], optional = true }
 
