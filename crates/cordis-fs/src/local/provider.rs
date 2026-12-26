@@ -14,7 +14,7 @@ use crate::{
   BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy, FsProvider, FsResult, GlobMatcher,
   OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WalkEntry, WalkOptions,
   WatchDisposer, Watcher, WriteOptions, WriteResult,
-  entry::validate_write_opts,
+  entry::{validate_open_opts, validate_write_opts},
   error::{ensure, fserr},
 };
 use futures_util::stream::{self, BoxStream};
@@ -367,6 +367,9 @@ impl FsProvider for LocalFs {
     })
   }
   fn open(&self, url: Url, opts: OpenOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+    if let Err(e) = validate_open_opts(&opts, &url) {
+      return Box::pin(std::future::ready(Err(e)));
+    }
     let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
     Box::pin(async move {
       spawn_fs(move || {
@@ -389,7 +392,7 @@ impl FsProvider for LocalFs {
         if !no_im && opts.truncate {
           file.set_len(0).map_err(|er| io_err(er, &url, Op::Mut))?;
         }
-        Ok(Box::new(LocalFileHandle::new(file, url)) as Box<dyn FileHandle>)
+        Ok(Box::new(LocalFileHandle::new(file, url, opts.read, opts.write || opts.append, opts.append)) as Box<dyn FileHandle>)
       })
       .await
     })

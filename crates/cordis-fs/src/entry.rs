@@ -176,6 +176,11 @@ pub(crate) fn validate_write_opts(opts: &WriteOptions, url: &Url) -> FsResult<()
   ensure(!(opts.exclusive && opts.if_match.is_some()), || inv_path(url, "cannot combine exclusive and ifMatch"))?;
   ensure(!(opts.atomic && opts.append), || inv_path(url, "cannot combine atomic and append"))
 }
+pub(crate) fn validate_open_opts(opts: &OpenOptions, url: &Url) -> FsResult<()> {
+  ensure(opts.read || opts.write || opts.append, || inv_path(url, "open requires at least one of read, write, or append"))?;
+  ensure(!(opts.create_new && opts.if_match.is_some()), || inv_path(url, "cannot combine create_new and if_match"))?;
+  ensure(!((opts.create || opts.create_new || opts.truncate) && !(opts.write || opts.append)), || inv_path(url, "create/truncate requires write or append"))
+}
 pub(crate) fn validate_atomic_target(stats: Option<&Stats>, req_url: &Url, dest_url: &Url, exclusive: bool) -> FsResult<()> {
   if let Some(st) = stats {
     ensure(st.entry_type != EntryType::Directory, || fserr(FsErrorCode::IsADirectory, req_url, "is a directory"))?;

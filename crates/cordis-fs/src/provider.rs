@@ -143,6 +143,7 @@ impl SupportedOps {
     open: true,
   };
 }
+pub const MAX_READ_AT_LEN: usize = 16 * 1024 * 1024;
 pub trait FileHandle: Send + Sync {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>>;
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>>;

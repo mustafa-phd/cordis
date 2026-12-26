@@ -2,9 +2,9 @@
 
 use crate::{
   BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsProvider,
-  FsResult, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteOptions, WriteResult,
-  bytes_stream,
-  entry::clamp_range,
+  FsResult, MAX_READ_AT_LEN, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteOptions,
+  WriteResult, bytes_stream,
+  entry::{clamp_range, validate_open_opts},
   error::{ensure, fserr, inv_path},
   now_millis,
   path::{FastHashMap, MAX_LINKS, ensure_trailing_slash, push_encoded_path},
@@ -637,14 +637,25 @@ struct MemoryFileHandle {
   key: String,
   url: Url,
   max_file_bytes: u64,
+  can_read: bool,
+  can_write: bool,
+  append: bool,
   closed: AtomicBool,
 }
 impl MemoryFileHandle {
   fn check_open(&self) -> FsResult<()> {
     ensure(!self.closed.load(Ordering::Acquire), || inv_path(&self.url, "file handle is closed"))
   }
-  fn with_write<T>(&self, f: impl FnOnce(&mut State, bool) -> FsResult<(T, Option<PendingBatch>)>) -> FsResult<T> {
+  fn check_read(&self) -> FsResult<()> {
     self.check_open()?;
+    ensure(self.can_read, || fserr(FsErrorCode::PermissionDenied, &self.url, "file handle not opened for reading"))
+  }
+  fn check_write(&self) -> FsResult<()> {
+    self.check_open()?;
+    ensure(self.can_write, || fserr(FsErrorCode::PermissionDenied, &self.url, "file handle not opened for writing"))
+  }
+  fn with_write<T>(&self, f: impl FnOnce(&mut State, bool) -> FsResult<(T, Option<PendingBatch>)>) -> FsResult<T> {
+    self.check_write()?;
     let (val, pending) = {
       let mut st = write(&self.state);
       f(&mut st, self.watchers.has_any())?
@@ -658,38 +669,49 @@ impl MemoryFileHandle {
 impl FileHandle for MemoryFileHandle {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
     ready_fut((|| {
-      self.check_open()?;
+      self.check_read()?;
+      if len == 0 {
+        return Ok(Vec::new());
+      }
       let st = read(&self.state);
       let entry = st.entry(&self.root, &self.key).ok_or_else(|| err(FsErrorCode::NotFound, &self.url))?;
       let EntryKind::File { data, .. } = &entry.kind else {
         return Err(err(FsErrorCode::IsADirectory, &self.url));
       };
-      if len == 0 || offset >= data.len() as u64 {
+      if offset >= data.len() as u64 {
         return Ok(Vec::new());
       }
       let start = offset as usize;
-      let end = start.saturating_add(len).min(data.len());
+      let end = start.saturating_add(len.min(MAX_READ_AT_LEN)).min(data.len());
       Ok(data[start..end].to_vec())
     })())
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+    if data.is_empty() {
+      return ready_fut(self.check_write().map(|()| 0));
+    }
     ready_fut(self.with_write(|st, hw| {
       let n = data.len();
-      let end_u64 = offset.checked_add(n as u64).ok_or_else(|| size_limit_err(u64::MAX, self.max_file_bytes, &self.url))?;
-      ensure(end_u64 <= self.max_file_bytes, || size_limit_err(end_u64, self.max_file_bytes, &self.url))?;
-      let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
-      let start = offset as usize;
       let ver = st.next_ver + 1;
       let now = now_millis();
       let entry = st.entry_mut(&self.root, &self.key).ok_or_else(|| err(FsErrorCode::NotFound, &self.url))?;
       let EntryKind::File { data: buf, version } = &mut entry.kind else {
         return Err(err(FsErrorCode::IsADirectory, &self.url));
       };
+      let start_u64 = if self.append { buf.len() as u64 } else { offset };
+      let end_u64 = start_u64.checked_add(n as u64).ok_or_else(|| size_limit_err(u64::MAX, self.max_file_bytes, &self.url))?;
+      ensure(end_u64 <= self.max_file_bytes, || size_limit_err(end_u64, self.max_file_bytes, &self.url))?;
+      let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
       let vec = Arc::make_mut(buf);
-      if end > vec.len() {
-        vec.resize(end, 0);
+      if self.append {
+        vec.extend_from_slice(&data);
+      } else {
+        let start = start_u64 as usize;
+        if end > vec.len() {
+          vec.resize(end, 0);
+        }
+        vec[start..end].copy_from_slice(&data);
       }
-      vec[start..end].copy_from_slice(&data);
       entry.mtime = now;
       *version = ver;
       st.next_ver = ver;
@@ -1284,6 +1306,9 @@ impl FsProvider for MemoryFs {
     })
   }
   fn open(&self, url: Url, opts: OpenOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+    if let Err(e) = validate_open_opts(&opts, &url) {
+      return ready_fut(Err(e));
+    }
     let has_im = opts.if_match.is_some();
     self.write_op(url, |loc, st, hw| {
       loc.check_file(has_im)?;
@@ -1337,6 +1362,9 @@ impl FsProvider for MemoryFs {
         key,
         url: loc.url,
         max_file_bytes: self.max_file_bytes,
+        can_read: opts.read,
+        can_write: opts.write || opts.append,
+        append: opts.append,
         closed: AtomicBool::new(false),
       };
       Ok((Box::new(handle) as Box<dyn FileHandle>, pending))

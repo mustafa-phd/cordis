@@ -2460,6 +2460,10 @@ async fn local_file_handle_conformance_and_confinement_security() {
   let fs = confined_local_fs(&root_url, FsPermissionSet::ALL);
   crate::common::assert_file_handle_conformance(&fs, &root_url).await;
 
+  // Direct LocalFs::open invariants (bypassing Fs/OpenedFile).
+  let direct_local = LocalFs::new();
+  crate::common::assert_direct_provider_handle_invariants(&direct_local, &root_url, &cordis_fs::OpContext::confined(root.path())).await;
+
   // Direct outside open is denied by FsPolicy.
   assert_eq!(fs.open(outside.url("secret.txt"), OpenOptions::new().read(true)).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 

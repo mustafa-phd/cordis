@@ -7,8 +7,8 @@ use super::{
   safe_open::{SafeOpenOptions, open_dir_nofollow},
 };
 use crate::{
-  BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, OpenedBody, ResolveAndOpenResult, ResolveAndStatResult, Stats, WalkEntry,
-  WalkOptions, WriteOptions,
+  BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpenedBody, ResolveAndOpenResult, ResolveAndStatResult,
+  Stats, WalkEntry, WalkOptions, WriteOptions,
   error::{ensure, fserr},
   path::{ensure_trailing_slash, join_rel_url},
   service::{WalkCore, WalkFrame, WalkTask},
@@ -472,53 +472,89 @@ fn write_at_all(file: &std::fs::File, offset: u64, data: &[u8], url: &Url) -> Fs
   Ok(written)
 }
 
+fn write_append_all(file: &std::fs::File, data: &[u8], url: &Url) -> FsResult<usize> {
+  use std::io::Write as _;
+  let mut written = 0;
+  while written < data.len() {
+    match (&*file).write(&data[written..]) {
+      Ok(0) => return Err(io_err(io::Error::new(ErrorKind::WriteZero, "failed to write whole buffer"), url, Op::Mut)),
+      Ok(n) => written += n,
+      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+      Err(e) => return Err(io_err(e, url, Op::Mut)),
+    }
+  }
+  Ok(written)
+}
+
 pub(super) struct LocalFileHandle {
   file: RwLock<Option<Arc<std::fs::File>>>,
   url: Url,
+  can_read: bool,
+  can_write: bool,
+  append: bool,
 }
 impl LocalFileHandle {
-  pub(super) fn new(file: std::fs::File, url: Url) -> Self {
-    Self { file: RwLock::new(Some(Arc::new(file))), url }
+  pub(super) fn new(file: std::fs::File, url: Url, can_read: bool, can_write: bool, append: bool) -> Self {
+    Self { file: RwLock::new(Some(Arc::new(file))), url, can_read, can_write, append }
   }
   fn get_file(&self) -> FsResult<Arc<std::fs::File>> {
     lock_read(&self.file).as_ref().map(Arc::clone).ok_or_else(|| inv(&self.url, "file handle is closed"))
   }
-  fn run_file<T: Send + 'static>(&self, f: impl FnOnce(Arc<std::fs::File>, Url) -> FsResult<T> + Send + 'static) -> BoxFuture<'_, FsResult<T>> {
-    let res = self.get_file();
+  fn get_file_read(&self) -> FsResult<Arc<std::fs::File>> {
+    let file = self.get_file()?;
+    ensure(self.can_read, || fserr(FsErrorCode::PermissionDenied, &self.url, "file handle not opened for reading"))?;
+    Ok(file)
+  }
+  fn get_file_write(&self) -> FsResult<Arc<std::fs::File>> {
+    let file = self.get_file()?;
+    ensure(self.can_write, || fserr(FsErrorCode::PermissionDenied, &self.url, "file handle not opened for writing"))?;
+    Ok(file)
+  }
+  fn run_with<T: Send + 'static>(&self, res: FsResult<Arc<std::fs::File>>, f: impl FnOnce(Arc<std::fs::File>, Url) -> FsResult<T> + Send + 'static) -> BoxFuture<'_, FsResult<T>> {
     let url = self.url.clone();
     Box::pin(async move {
       let file = res?;
       spawn_fs(move || f(file, url)).await
     })
   }
+  fn run_file<T: Send + 'static>(&self, f: impl FnOnce(Arc<std::fs::File>, Url) -> FsResult<T> + Send + 'static) -> BoxFuture<'_, FsResult<T>> {
+    self.run_with(self.get_file(), f)
+  }
 }
 impl FileHandle for LocalFileHandle {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+    let file_res = self.get_file_read();
     if len == 0 {
-      let res = self.get_file().map(|_| Vec::new());
-      return Box::pin(std::future::ready(res));
+      return Box::pin(std::future::ready(file_res.map(|_| Vec::new())));
     }
-    self.run_file(move |file, url| {
+    self.run_with(file_res, move |file, url| {
       if len <= SMALL_READ_STACK {
         let mut stack = [0u8; SMALL_READ_STACK];
         let filled = read_at_buf(&file, offset, &mut stack[..len], &url)?;
         return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
       }
-      let mut buf = vec![0u8; len];
+      let file_len = file.metadata().map_err(|e| io_err(e, &url, Op::Read))?.len();
+      if offset >= file_len {
+        return Ok(Vec::new());
+      }
+      let rem = usize::try_from(file_len - offset).unwrap_or(usize::MAX);
+      let cap = len.min(MAX_READ_AT_LEN).min(rem);
+      let mut buf = vec![0u8; cap];
       let filled = read_at_buf(&file, offset, &mut buf, &url)?;
       buf.truncate(filled);
       Ok(buf)
     })
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+    let file_res = self.get_file_write();
     if data.is_empty() {
-      let res = self.get_file().map(|_| 0);
-      return Box::pin(std::future::ready(res));
+      return Box::pin(std::future::ready(file_res.map(|_| 0)));
     }
-    self.run_file(move |file, url| write_at_all(&file, offset, &data, &url))
+    let append = self.append;
+    self.run_with(file_res, move |file, url| if append { write_append_all(&file, &data, &url) } else { write_at_all(&file, offset, &data, &url) })
   }
   fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
-    self.run_file(move |file, url| file.set_len(len).map_err(|e| io_err(e, &url, Op::Mut)))
+    self.run_with(self.get_file_write(), move |file, url| file.set_len(len).map_err(|e| io_err(e, &url, Op::Mut)))
   }
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
     self.run_file(move |file, url| file.metadata().map(|m| std_to_stats(&m)).map_err(|e| io_err(e, &url, Op::Read)))
