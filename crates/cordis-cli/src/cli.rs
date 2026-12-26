@@ -26,7 +26,7 @@ pub_structs! {
 impl_err!(CliSyntaxError, |s, f| if s.command.is_empty() { f.write_str(&s.message) } else { write!(f, "{}: {}", s.command, s.message) });
 pub_enums! {
   #[derive(Debug, Clone, PartialEq, Eq)] pub enum CliError { Syntax(CliSyntaxError), Runtime(String) }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum OptKind { Bool, Value(&'static str), Multi(&'static str) }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum OptKind { Bool, Value(&'static str), OptionalValue(&'static str), Multi(&'static str) }
 }
 impl_err!(CliError, |s, f| match s {
   Self::Syntax(e) => write!(f, "{e}"),
@@ -101,6 +101,7 @@ macro_rules! opt {
   (v $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[], value_aliases: &[] } };
   (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[$($val),*], value_aliases: &[] } };
   (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?], [$($al:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[$($val),*], value_aliases: &[$($al),*] } };
+  (ov $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::OptionalValue($m), desc: $d, values: &[], value_aliases: &[] } };
   (m $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Multi($m), desc: $d, values: &[], value_aliases: &[] } };
 }
 macro_rules! cmd_table {
@@ -163,6 +164,9 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
   "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : &[
     opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"),
     opt!(b "no-hmr", None, "Disable HMR server"), opt!(b "skip-build", None, "Skip initial plugin builds"),
+    opt!(ov "open", None, "path", "Open browser on startup (optional relative path via --open=<path>)"),
+    opt!(b "clear-screen", None, "Clear terminal screen before startup and rebuild output"),
+    opt!(b "no-clear-screen", None, "Do not clear terminal screen before startup and rebuild output"),
     PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H
   ];
   "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : &[
@@ -291,8 +295,10 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
         }
         _ => {
           out.push(tok.clone());
-          let takes_val =
-            inl.is_none() && active_cmd_idx.and_then(|ci| opt_index_for_idx(ci).by_long.get(name).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)])).is_some_and(|o| !matches!(o.kind, OptKind::Bool));
+          let takes_val = inl.is_none()
+            && active_cmd_idx
+              .and_then(|ci| opt_index_for_idx(ci).by_long.get(name).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)]))
+              .is_some_and(|o| !matches!(o.kind, OptKind::Bool | OptKind::OptionalValue(_)));
           if takes_val && let Some(next) = args.get(i + 1) {
             out.push(next.clone());
             i += 2;
@@ -308,7 +314,7 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
     if !body.as_bytes().iter().any(|&b| b == b'C' || b == b'q') {
       let mut sub_next = false;
       for (byte_pos, ch) in body.char_indices() {
-        if idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool)) {
+        if idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool | OptKind::OptionalValue(_))) {
           sub_next = byte_pos + ch.len_utf8() == body.len() && args.get(i + 1).is_some();
           break;
         }
@@ -343,7 +349,7 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
         kept.push('-');
       }
       kept.push(ch);
-      if idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool)) {
+      if idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool | OptKind::OptionalValue(_))) {
         kept.push_str(rem);
         sub_next = rem.is_empty() && args.get(i + 1).is_some();
         break;
@@ -440,8 +446,14 @@ fn fmt_opt_into(buf: &mut String, o: &OptSpec) {
     buf.push_str("    ");
   }
   let _ = write!(buf, "--{}", o.long);
-  if let OptKind::Value(m) | OptKind::Multi(m) = o.kind {
-    let _ = write!(buf, " <{m}>");
+  match o.kind {
+    OptKind::Value(m) | OptKind::Multi(m) => {
+      let _ = write!(buf, " <{m}>");
+    }
+    OptKind::OptionalValue(m) => {
+      let _ = write!(buf, "[=<{m}>]");
+    }
+    OptKind::Bool => {}
   }
   let pad = 28usize.saturating_sub(buf.len() - col_start);
   let _ = write!(buf, "{:pad$} {}", "", o.desc);
@@ -560,7 +572,7 @@ mod rt {
   }
   define_opts! {
     pub struct RunOptions { config: WorkerConfig, in_process: bool, env: EnvLoadOptions }
-    pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, plugins: Vec<String>, skip_build: bool, debounce_ms: u64, hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, env: EnvLoadOptions }
+    pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, plugins: Vec<String>, skip_build: bool, debounce_ms: u64, hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, open: Option<String>, clear_screen: bool, env: EnvLoadOptions }
     #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, json: bool, watch: bool, run: bool }
     #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
@@ -573,7 +585,7 @@ mod rt {
     #[derive(Eq)] pub struct VerifyWasmOptions { wasm_path: String, sig_path: Option<String>, trust_keys: Vec<String>, plugin_name: Option<String>, manifest_path: Option<String> }
   }
   impl_default! {
-    DevOptions => Self { config: WorkerConfig::default(), build: BuildRunOptions::default(), plugins: vec![], skip_build: false, debounce_ms: DEFAULT_DEV_DEBOUNCE_MS, hmr_port: DEFAULT_DEV_HMR_PORT, hmr_port_explicit: false, no_hmr: false, env: EnvLoadOptions::default() };
+    DevOptions => Self { config: WorkerConfig::default(), build: BuildRunOptions::default(), plugins: vec![], skip_build: false, debounce_ms: DEFAULT_DEV_DEBOUNCE_MS, hmr_port: DEFAULT_DEV_HMR_PORT, hmr_port_explicit: false, no_hmr: false, open: None, clear_screen: true, env: EnvLoadOptions::default() };
     BuildOptions => Self { path: crate::DEFAULT_CONFIG_PATH.into(), build: BuildRunOptions::default(), env: EnvLoadOptions::default(), config_overrides: vec![], plugins: vec![], trust_keys: vec![], allow_unsigned_wasm: false, json: false, watch: false, run: false };
     DoctorOptions => Self { path: crate::DEFAULT_CONFIG_PATH.into(), target: None, extra_plugins: vec![], trust_keys: vec![], allow_unsigned_wasm: false, env: EnvLoadOptions::default(), config_overrides: vec![], json: false, fix: false, dry_run: false };
   }
@@ -651,8 +663,21 @@ mod rt {
         let debounce_ms = p.opt("debounce").map_or(Ok(DEFAULT_DEV_DEBOUNCE_MS), |v| v.parse().map_err(|_| syn(c, format!("invalid debounce `{v}`"))))?;
         let hmr_opt = p.opt("hmr-port");
         let hmr_port = hmr_opt.map_or(Ok(DEFAULT_DEV_HMR_PORT), |v| v.parse().map_err(|_| syn(c, format!("invalid hmr-port `{v}`"))))?;
+        let (clear_flag, no_clear_flag) = (p.fl("clear-screen"), p.fl("no-clear-screen"));
+        ensure(!(clear_flag && no_clear_flag), || syn(c, "cannot use `--clear-screen` and `--no-clear-screen` together"))?;
+        let clear_screen = !no_clear_flag;
+        let open = if p.fl("open") {
+          let raw = p.opt("open").unwrap_or("");
+          ensure(!raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f), || syn(c, "invalid `--open` path: control characters and NUL bytes are not allowed"))?;
+          let trimmed = raw.trim();
+          let has_scheme = trimmed.split_once(':').is_some_and(|(prefix, _)| !prefix.is_empty() && !prefix.contains(['/', '?', '#']));
+          ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || has_scheme), || syn(c, format!("invalid `--open` path `{raw}`: expected a relative path")))?;
+          Some(trimmed.to_owned())
+        } else {
+          None
+        };
         let (build, plugins, skip_build, no_hmr) = (p.build_opts(c)?, p.list("plugin"), p.fl("skip-build"), p.fl("no-hmr"));
-        Ok(CliAction::Dev(Box::new(DevOptions { config, build, plugins, skip_build, debounce_ms, hmr_port, hmr_port_explicit: hmr_opt.is_some(), no_hmr, env })))
+        Ok(CliAction::Dev(Box::new(DevOptions { config, build, plugins, skip_build, debounce_ms, hmr_port, hmr_port_explicit: hmr_opt.is_some(), no_hmr, open, clear_screen, env })))
       }
       "build" => {
         let (json, watch, run) = (p.fl("json"), p.fl("watch"), p.fl("run"));
@@ -784,7 +809,7 @@ mod rt {
         for (byte_pos, ch) in body.char_indices() {
           let oi = idx.get_short(ch).ok_or_else(|| syn(spec.name, unknown_short_opt_msg(spec, ch)))?;
           let o = &spec.options[oi];
-          if matches!(o.kind, OptKind::Bool) {
+          if matches!(o.kind, OptKind::Bool | OptKind::OptionalValue(_)) {
             p.set_flag_idx(oi, true);
           } else {
             let rem = &body[byte_pos + ch.len_utf8()..];
@@ -798,18 +823,28 @@ mod rt {
         };
         val_opt
       };
-      if matches!(opt.kind, OptKind::Bool) {
-        p.set_flag_idx(oi, inline.map_or(Ok(true), |raw| parse_bool_val(spec.name, &lbl.render(), raw))?);
-        i += 1;
-      } else {
-        let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl.render()))?;
-        let matches_allowed = || opt.values.iter().chain(opt.value_aliases.iter()).any(|&a| a.eq_ignore_ascii_case(v));
-        if opt.long == "log-level" && (v.contains(',') || v.contains('=')) {
-          validate_log_level_directive(v).map_err(|e| syn(spec.name, format!("invalid log level `{v}`: {e}")))?;
-        } else {
-          ensure(opt.values.is_empty() || matches_allowed(), || syn(spec.name, format_invalid_opt_value(&lbl.render(), v, opt.values)))?;
+      match opt.kind {
+        OptKind::Bool => {
+          p.set_flag_idx(oi, inline.map_or(Ok(true), |raw| parse_bool_val(spec.name, &lbl.render(), raw))?);
+          i += 1;
         }
-        p.push_val_idx(oi, matches!(opt.kind, OptKind::Multi(_)), v);
+        OptKind::OptionalValue(_) => {
+          p.set_flag_idx(oi, true);
+          if let Some(v) = inline {
+            p.push_val_idx(oi, false, v);
+          }
+          i += 1;
+        }
+        OptKind::Value(_) | OptKind::Multi(_) => {
+          let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl.render()))?;
+          let matches_allowed = || opt.values.iter().chain(opt.value_aliases.iter()).any(|&a| a.eq_ignore_ascii_case(v));
+          if opt.long == "log-level" && (v.contains(',') || v.contains('=')) {
+            validate_log_level_directive(v).map_err(|e| syn(spec.name, format!("invalid log level `{v}`: {e}")))?;
+          } else {
+            ensure(opt.values.is_empty() || matches_allowed(), || syn(spec.name, format_invalid_opt_value(&lbl.render(), v, opt.values)))?;
+          }
+          p.push_val_idx(oi, matches!(opt.kind, OptKind::Multi(_)), v);
+        }
       }
     }
     Ok(p)

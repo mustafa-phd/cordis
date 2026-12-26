@@ -2625,3 +2625,36 @@ async fn http_bridge_quota_releases_owner_entries_across_reloads() {
   }
   server_task.abort();
 }
+
+#[cfg(feature = "bridge-ssr")]
+#[tokio::test]
+async fn ssr_bridge_has_slot_provider_tracks_per_slot_registration() {
+  use cordis_package_wasm::bridges::ssr::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::ssr::{RegisterSlotProviderRequest, RegisterSlotProviderResponse, SlotProviderSource, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse};
+  let bridge = SsrBridge::new();
+  assert!(!bridge.has_slot_provider("header"));
+  assert!(!bridge.has_slot_provider("footer"));
+
+  let svc = ssr_rpc_service(bridge.clone());
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits);
+  let raw = svc
+    .call_with_context(
+      &caller,
+      "register_slot_provider",
+      encode_postcard(&RegisterSlotProviderRequest { slot_name: "header".into(), priority: 0, source: SlotProviderSource::Text("<nav/>".into()) }).unwrap(),
+    )
+    .await
+    .expect("register_slot_provider must succeed");
+  let resp: RegisterSlotProviderResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+  assert!(bridge.has_slot_provider("header"));
+  assert!(!bridge.has_slot_provider("footer"));
+
+  let unreg_raw = svc
+    .call_with_context(&caller, "unregister_slot_provider", encode_postcard(&UnregisterSlotProviderRequest { slot_id: resp.slot_id }).unwrap())
+    .await
+    .expect("unregister_slot_provider must succeed");
+  let unreg: UnregisterSlotProviderResponse = cordis_package_wasm::decode_postcard(&unreg_raw).unwrap();
+  assert!(unreg.removed);
+  assert!(!bridge.has_slot_provider("header"));
+}

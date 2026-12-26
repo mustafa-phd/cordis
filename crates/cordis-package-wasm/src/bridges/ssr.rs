@@ -175,6 +175,7 @@ impl SsrBridge {
   methods! {
     pub fn head_hook_count(&self) -> usize => lock(&self.inner).head_hooks.len();
     pub fn slot_provider_count(&self) -> usize => lock(&self.inner).slot_providers.len();
+    pub fn has_slot_provider(&self, slot_name: &str) -> bool => read(&self.slots_snapshot).get(slot_name).is_some_and(|providers| !providers.is_empty());
   }
   methods! { pub fn to_ssr_head_element(el: &SsrHeadElement) -> cordis_ssr::HeadElement => el.clone(); }
   methods! { pub fn render_head_elements(elements: &[SsrHeadElement]) -> String => cordis_ssr::render_head_elements(elements); }

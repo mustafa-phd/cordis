@@ -124,8 +124,47 @@ pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
   return ("open", vec![url.to_owned()]);
   #[cfg(target_os = "windows")]
   return ("cmd", vec!["/C".into(), "start".into(), String::new(), url.to_owned()]);
-  #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+  #[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")))]
   ("xdg-open", vec![url.to_owned()])
+}
+pub fn resolve_dev_open_url(base_url: &str, open_path: Option<&str>) -> Result<String, String> {
+  let Some(raw) = open_path else {
+    return Ok(base_url.to_owned());
+  };
+  if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+    return Err("invalid `--open` path: control characters and NUL bytes are not allowed".to_owned());
+  }
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return Ok(base_url.to_owned());
+  }
+  if trimmed.contains("://") || trimmed.starts_with("//") {
+    return Err(format!("invalid `--open` path `{raw}`: expected a relative path"));
+  }
+  let base = base_url.trim_end_matches('/');
+  if trimmed.starts_with('/') || trimmed.starts_with('?') || trimmed.starts_with('#') { Ok(format!("{base}{trimmed}")) } else { Ok(format!("{base}/{trimmed}")) }
+}
+fn clear_terminal_screen() {
+  let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x1b[2J\x1b[H").and_then(|_| std::io::Write::flush(&mut std::io::stdout()));
+}
+fn maybe_clear_dev_screen(clear_screen: bool, output: CliOutputOptions) {
+  if clear_screen && !output.quiet && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+    clear_terminal_screen();
+  }
+}
+fn open_dev_browser(base_url: Option<&str>, open_path: Option<&str>) {
+  match base_url {
+    Some(base) => match resolve_dev_open_url(base, open_path) {
+      Ok(url) => {
+        let (prog, args) = browser_open_command(&url);
+        if let Err(e) = tokio::process::Command::new(prog).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+          eprintln!("cordis dev: failed to open `{url}` with `{prog}`: {e}");
+        }
+      }
+      Err(e) => eprintln!("cordis dev: {e}"),
+    },
+    None => println!("cordis dev: no active server or HMR URL to open"),
+  }
 }
 pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
@@ -215,6 +254,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
           continue;
         }
         let rsum = build_all_plugins_with_signing_and_env(&rebuild, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await;
+        maybe_clear_dev_screen(opts.clear_screen, output);
         crate::builder::print_build_summary_with_output(&rsum, output);
         for (sp, o) in rebuild.iter().zip(rsum.outcomes.iter()) {
           if matches!(o, PluginBuildOutcome::Success(_)) {
@@ -274,11 +314,15 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let (hmr_url, hmr_fallback): (Option<String>, &str) = (None, if opts.no_hmr { "disabled" } else { "unavailable" });
   let hmr_status = hmr_url.as_deref().unwrap_or(hmr_fallback);
   let active_mode = opts.config.mode.as_deref().unwrap_or(&current_env.mode);
+  maybe_clear_dev_screen(opts.clear_screen, output);
   if !output.quiet {
     println!("{}", format_dev_readiness_banner_with_color(active_mode, &opts.config.path, hmr_status, specs.len(), output.color.should_color_stdout()));
     if shortcut_rx.is_some() {
       println!("press h + enter to show help");
     }
+  }
+  if let Some(ref open_path) = opts.open {
+    open_dev_browser(active_dev_server_url(&rt).or_else(|| hmr_url.clone()).as_deref(), Some(open_path.as_str()));
   }
   let has_runtime_env_watch = rt.env_watch_count() > 0;
   let bg_state = Arc::new(std::sync::Mutex::new((specs, plugin_ws, Arc::new(current_env.loaded.env.as_map().clone()))));
@@ -302,6 +346,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
   #[cfg(not(feature = "hmr"))]
   let no_hmr_bg = opts.no_hmr;
+  let clear_screen_bg = opts.clear_screen;
   let task = tokio::spawn(async move {
     let deb = WatchDebouncer::with_limits(win, max_wait, initial_len);
     run_debounced_channel_loop(rx, ov_task, deb, move |batch| {
@@ -337,6 +382,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
         if !dirty.is_empty() {
           let build_env = reloaded_env_map.unwrap_or_else(|| if has_runtime_env_watch { live_env.snapshot() } else { Arc::clone(&lock(&bg_state).2) });
           let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(build_env.as_ref())).await;
+          maybe_clear_dev_screen(clear_screen_bg, output);
           crate::builder::print_build_summary_with_output(&sum, output);
           #[cfg(feature = "hmr")]
           if let Some(ref hmr_bg) = hmr_bg {
@@ -384,16 +430,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
         ev = sc_rx.recv() => match ev {
           Some(DevShortcut::Help) => println!("{}", format_dev_shortcut_help()),
           Some(DevShortcut::ShowUrls) => println!("{}", format_dev_urls(active_dev_server_url(&rt).as_deref(), hmr_url.as_deref())),
-          Some(DevShortcut::ClearScreen) => { let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x1b[2J\x1b[H").and_then(|_| std::io::Write::flush(&mut std::io::stdout())); }
-          Some(DevShortcut::OpenBrowser) => match active_dev_server_url(&rt).or_else(|| hmr_url.clone()) {
-            Some(url) => {
-              let (prog, args) = browser_open_command(&url);
-              if let Err(e) = tokio::process::Command::new(prog).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-                eprintln!("cordis dev: failed to open `{url}` with `{prog}`: {e}");
-              }
-            }
-            None => println!("cordis dev: no active server or HMR URL to open"),
-          },
+          Some(DevShortcut::ClearScreen) => clear_terminal_screen(),
+          Some(DevShortcut::OpenBrowser) => open_dev_browser(active_dev_server_url(&rt).or_else(|| hmr_url.clone()).as_deref(), None),
           Some(DevShortcut::Rebuild) => {
             if !output.quiet { println!("cordis dev: triggering full rebuild and HMR reload..."); }
             if !lock(&bg_state_main).0.is_empty() {

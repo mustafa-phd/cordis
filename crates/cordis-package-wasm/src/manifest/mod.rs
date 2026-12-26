@@ -435,7 +435,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_io;
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-pub use sidecar_io::{ConfinedWasmBundle, read_confined_wasm_bundle};
+pub use sidecar_io::{ConfinedWasmBundle, ConfinedWasmSidecars, read_confined_wasm_bundle, read_confined_wasm_bundle_if_signed, read_confined_wasm_sidecars};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sidecar_io::{
   decode_and_validate_sidecar, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io,
