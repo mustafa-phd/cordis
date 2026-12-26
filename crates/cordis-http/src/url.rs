@@ -45,15 +45,13 @@ fwd_methods! {
   };
   #[inline]
   fn hex_byte(b: &[u8], pos: usize) -> Option<u8> => { bail_if!(pos + 2 >= b.len(), None); Some((cordis_integrity::hex_nibble(b[pos + 1])? << 4) | cordis_integrity::hex_nibble(b[pos + 2])?) };
-  #[cold]
-  fn decode_percent_lenient_bytes(b: &[u8], mut out: Vec<u8>, mut pos: usize) -> Cow<'static, str> => {
-    while pos < b.len() {
-      let start = pos;
-      while pos < b.len() && b[pos] != b'%' { pos += 1; }
-      out.extend_from_slice(&b[start..pos]);
-      if pos >= b.len() { break; }
-      if let Some(byte) = hex_byte(b, pos) { out.push(byte); pos += 3; } else { out.push(b'%'); pos += 1; }
-    }
+  #[inline]
+  pub fn decode_percent_lenient(input: &str) -> Cow<'_, str> => {
+    let b = input.as_bytes();
+    let Some(first) = memchr::memchr_iter(b'%', b).find(|&p| p + 2 < b.len() && b[p + 1].is_ascii_hexdigit() && b[p + 2].is_ascii_hexdigit()) else { return Cow::Borrowed(input) };
+    let mut out = Vec::with_capacity(b.len());
+    out.extend_from_slice(&b[..first]);
+    out.extend(percent_encoding::percent_decode_str(&input[first..]));
     Cow::Owned(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
   };
   pub fn to_postcard_bytes[T: Serialize + ?Sized](v: &T) -> Result<Vec<u8>, HttpError> => cordis_integrity::codec::encode_postcard(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}")));
@@ -78,40 +76,6 @@ fwd_methods! {
     base.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}")))
   };
   fn parse_base_url_cached(raw: &str) -> Result<Url, HttpError> => { thread_local! { static TLS_BASE_URL: TlsSlotCache<Url, 4> = TlsSlotCache::new(); } TLS_BASE_URL.with(|c| c.get_or_try_insert(raw, || Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}"))))) };
-}
-#[inline]
-pub fn decode_percent_lenient(input: &str) -> Cow<'_, str> {
-  let b = input.as_bytes();
-  let Some(first) = memchr::memchr(b'%', b) else { return Cow::Borrowed(input) };
-  let mut out = String::with_capacity(b.len());
-  out.push_str(&input[..first]);
-  let mut pos = first;
-  while pos < b.len() {
-    if let Some(byte) = hex_byte(b, pos) {
-      if byte < 0x80 {
-        out.push(byte as char);
-        pos += 3;
-      } else {
-        let mut vec = out.into_bytes();
-        vec.push(byte);
-        return decode_percent_lenient_bytes(b, vec, pos + 3);
-      }
-    } else if pos + 2 < b.len() {
-      out.push('%');
-      pos += 1;
-    } else {
-      out.push_str(&input[pos..]);
-      break;
-    }
-    let start = pos;
-    while pos < b.len() && b[pos] != b'%' {
-      pos += 1;
-    }
-    if pos > start {
-      out.push_str(&input[start..pos]);
-    }
-  }
-  Cow::Owned(out)
 }
 pub fn sanitize_parsed_url(url: &Url) -> String {
   bail_if!(url.username().is_empty() && url.password().is_none(), url.as_str().to_owned());

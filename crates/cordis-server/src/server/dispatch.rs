@@ -59,7 +59,7 @@ impl Drop for RequestOverrideGuard<'_> {
   }
 }
 
-impl_delegators! {
+cordis_http::fwd_methods! {
   pub(super) fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData => { let (mut r, native) = early_response_native(status, body, close_hdr); if let Some(nb) = native { r.body = nb.into_finalized(None); } r };
   pub(super) fn check_early_reject_native(state: &ServerState, hbytes: usize) -> Option<(HttpResponseData, Option<NativeBody>)> => if state.flags.closing.load(Ordering::Acquire) && state.config.return_503_on_closing { Some(early_response_native(503, b"Service Unavailable", true)) } else if state.config.max_header_bytes > 0 && hbytes > state.config.max_header_bytes { Some(early_response_native(431, b"Request Header Fields Too Large", true)) } else { None };
   pub(super) fn single_content_length(headers: &Headers) -> Option<u64> => { let mut it = headers.get_all_iter("content-length"); it.next().filter(|_| it.next().is_none())?.parse::<u64>().ok() };
@@ -233,7 +233,7 @@ struct RequestDeadline {
   state: Option<Arc<DeadlineState>>,
 }
 impl RequestDeadline {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     fn lazy(ms: u64) -> Self => Self { timeout_ms: ms, base: None, state: None };
     fn from_ms(ms: u64, pausable: bool) -> Self => if ms == 0 { Self::default() } else { Self { timeout_ms: ms, base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), state: pausable.then(|| Arc::new(DeadlineState::default())) } };
     fn to_pausable(&self) -> Self => if self.timeout_ms > 0 && self.state.is_none() { Self { timeout_ms: self.timeout_ms, base: self.base.or_else(|| Some(tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms))), state: Some(Arc::new(DeadlineState::default())) } } else { self.clone() };
@@ -535,57 +535,30 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   })
 }
 
-fn push_json_str(out: &mut Vec<u8>, s: &str) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  out.push(b'"');
-  let (bytes, mut start) = (s.as_bytes(), 0);
-  for (i, &b) in bytes.iter().enumerate() {
-    let esc: &[u8] = match b {
-      b'"' => b"\\\"",
-      b'\\' => b"\\\\",
-      0x08 => b"\\b",
-      0x0c => b"\\f",
-      b'\n' => b"\\n",
-      b'\r' => b"\\r",
-      b'\t' => b"\\t",
-      0..=0x1f => {
-        out.extend_from_slice(&bytes[start..i]);
-        out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]);
-        start = i + 1;
-        continue;
-      }
-      _ => continue,
-    };
-    out.extend_from_slice(&bytes[start..i]);
-    out.extend_from_slice(esc);
-    start = i + 1;
-  }
-  out.extend_from_slice(&bytes[start..]);
-  out.push(b'"');
-}
-
 fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&str>) -> (NativeBytes, HeaderValue) {
-  use std::io::Write;
-  let mut buf = Vec::with_capacity(96 + msg.len() + code.map_or(0, str::len));
-  let ct = match format {
-    ErrorFormat::ProblemDetails => {
-      buf.extend_from_slice(br#"{"type":"about:blank","title":"#);
-      push_json_str(&mut buf, default_status_message(status));
-      let _ = write!(&mut buf, r#","status":{status},"detail":"#);
-      push_json_str(&mut buf, msg);
-      HeaderValue::from_static("application/problem+json")
-    }
-    ErrorFormat::Legacy => {
-      let _ = write!(&mut buf, r#"{{"status":{status},"message":"#);
-      push_json_str(&mut buf, msg);
-      HeaderValue::from_static("application/json")
-    }
-  };
-  if let Some(c) = code {
-    buf.extend_from_slice(br#","code":"#);
-    push_json_str(&mut buf, c);
+  #[derive(serde::Serialize)]
+  struct Problem<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
   }
-  buf.push(b'}');
+  #[derive(serde::Serialize)]
+  struct Legacy<'a> {
+    status: u16,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
+  }
+  let (buf, ct) = match format {
+    ErrorFormat::ProblemDetails => {
+      (serde_json::to_vec(&Problem { kind: "about:blank", title: default_status_message(status), status, detail: msg, code }).unwrap_or_default(), HeaderValue::from_static("application/problem+json"))
+    }
+    ErrorFormat::Legacy => (serde_json::to_vec(&Legacy { status, message: msg, code }).unwrap_or_default(), HeaderValue::from_static("application/json")),
+  };
   (NativeBytes::from(buf), ct)
 }
 

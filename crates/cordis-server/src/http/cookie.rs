@@ -29,7 +29,7 @@ impl Default for CookieOptions {
   }
 }
 impl CookieOptions {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn new() -> Self => Self::default();
     pub fn with_path(mut self, p: impl Into<String>) -> Self => { self.path = Some(p.into()); self };
     pub fn with_domain(mut self, d: impl Into<String>) -> Self => { self.domain = Some(d.into()); self };
@@ -91,7 +91,7 @@ impl std::fmt::Debug for CookieKeyRing {
   }
 }
 impl CookieKeyRing {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn new(primary: CookieKey) -> Self => Self { primary, fallbacks: Vec::new() };
     pub fn with_fallback(mut self, key: CookieKey) -> Self => { self.fallbacks.push(key); self };
     pub fn with_fallbacks(mut self, keys: impl IntoIterator<Item = CookieKey>) -> Self => { self.fallbacks.extend(keys); self };

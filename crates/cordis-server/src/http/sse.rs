@@ -58,7 +58,7 @@ impl SseEvent {
     self.buf.extend_from_slice(b"\n");
     self.buf.freeze()
   }
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn new() -> Self => Self { buf: SseBytesMut::with_capacity(128) };
     pub fn event(self, name: impl AsRef<str>) -> Res<Self> => self.field(b"event: ", name.as_ref(), false);
     pub fn id(self, id: impl AsRef<str>) -> Res<Self> => self.field(b"id: ", id.as_ref(), true);
@@ -124,7 +124,7 @@ impl Default for SseKeepAlive {
   }
 }
 impl SseKeepAlive {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn new() -> Self => Self::default();
     pub fn interval(mut self, interval: Duration) -> Self => { self.interval = interval; self };
     pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> => { self.frame = SseEvent::new().comment(text)?.into_frame(); Ok(self) };
@@ -173,7 +173,7 @@ pub struct Sse<S> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl<S> Sse<S> {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn new(stream: S) -> Self => Self { stream, keep_alive: None };
     pub fn keep_alive(mut self, keep_alive: SseKeepAlive) -> Self => { self.keep_alive = Some(keep_alive); self };
   }

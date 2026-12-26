@@ -22,7 +22,7 @@ const M_CONNECT: u16 = 1 << 8;
 const M_ALL: u16 = 1 << 9;
 const M_CUSTOM: u16 = 1 << 10;
 
-impl_delegators! {
+cordis_http::fwd_methods! {
   #[inline]
   fn skip_slashes(s: &str, mut i: usize) -> usize => { let b = s.as_bytes(); while i < b.len() && b[i] == b'/' { i += 1; } i };
   #[inline]
@@ -146,7 +146,7 @@ enum StatChildren<N> {
   Map(RouteMap<Box<str>, N>),
 }
 impl<N> StatChildren<N> {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     #[inline]
     fn is_empty(&self) -> bool => match self { Self::Empty => true, Self::Small(v) => v.is_empty(), Self::Map(m) => m.is_empty() };
     #[inline]
@@ -586,7 +586,7 @@ enum ParamCap<'a> {
   Heap(Vec<&'a str>),
 }
 impl<'a> ParamCap<'a> {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     #[inline] fn new() -> Self => Self::Inline { buf: [""; 8], len: 0 };
     #[inline] fn len(&self) -> usize => match self { Self::Inline { len, .. } => *len, Self::Heap(v) => v.len() };
     #[inline] fn truncate(&mut self, n: usize) => match self { Self::Inline { len, .. } => *len = (*len).min(n), Self::Heap(v) => v.truncate(n) };
@@ -629,28 +629,18 @@ impl<K: AsRef<str>, V: AsRef<str>> UrlParam for &(K, V) {
   }
 }
 
-#[inline]
-fn is_rfc3986_unreserved(b: u8) -> bool {
-  b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
-}
+const RFC3986_UNRESERVED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
 fn push_percent_encoded_with_extra(out: &mut String, val: &str, extra: Option<u8>) {
-  const HEX: &[u8; 16] = b"0123456789ABCDEF";
-  let bytes = val.as_bytes();
-  let mut start = 0;
-  for (i, &b) in bytes.iter().enumerate() {
-    if !is_rfc3986_unreserved(b) || extra == Some(b) {
-      if i > start {
-        out.push_str(&val[start..i]);
+  if let Some(b) = extra.filter(u8::is_ascii) {
+    for (i, part) in val.split(b as char).enumerate() {
+      if i > 0 {
+        out.push_str(percent_encoding::percent_encode_byte(b));
       }
-      out.push('%');
-      out.push(HEX[(b >> 4) as usize] as char);
-      out.push(HEX[(b & 0xf) as usize] as char);
-      start = i + 1;
+      out.extend(percent_encoding::utf8_percent_encode(part, RFC3986_UNRESERVED));
     }
-  }
-  if start < val.len() {
-    out.push_str(&val[start..]);
+  } else {
+    out.extend(percent_encoding::utf8_percent_encode(val, RFC3986_UNRESERVED));
   }
 }
 

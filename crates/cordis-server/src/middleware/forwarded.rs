@@ -1,6 +1,5 @@
-use super::parse_port_bytes;
 pub use cordis_http::IpRange;
-use cordis_http::normalize_ip;
+use cordis_http::{HostPatternSet, normalize_ip, parse_bracketed_ipv6};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
@@ -10,12 +9,8 @@ pub fn parse_ip(raw: &str) -> Option<IpAddr> {
   if s.is_empty() {
     return None;
   }
-  if let Some(rest) = s.strip_prefix('[') {
-    let (host, tail) = rest.split_once(']')?;
-    if !tail.is_empty() {
-      parse_port_bytes(tail.strip_prefix(':')?.as_bytes())?;
-    }
-    return host.parse::<Ipv6Addr>().ok().map(|v| normalize_ip(IpAddr::V6(v)));
+  if s.starts_with('[') {
+    return parse_bracketed_ipv6(s).map(|(v, _)| normalize_ip(IpAddr::V6(v)));
   }
   s.parse::<IpAddr>().ok().map(normalize_ip).or_else(|| s.parse::<SocketAddrV4>().ok().map(|sa| IpAddr::V4(*sa.ip())))
 }
@@ -35,7 +30,7 @@ enum CompiledTrustProxy {
   None,
   All,
   Hops(usize),
-  Ranges { v4: Box<[(u32, u32)]>, v6: Box<[(u128, u128)]> },
+  Ranges(Box<HostPatternSet>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,41 +42,31 @@ impl TrustProxyMatcher {
       TrustProxyConfig::All(true) => CompiledTrustProxy::All,
       TrustProxyConfig::Hops(n) => CompiledTrustProxy::Hops(*n),
       TrustProxyConfig::Ranges(list) => {
-        let (mut v4, mut v6) = (Vec::with_capacity(list.len()), Vec::new());
-        let mut push = |r: IpRange| match r.parts() {
-          (IpAddr::V4(ip), pfx) => {
-            let m = if pfx == 0 { 0u32 } else { !0u32 << (32 - pfx) };
-            v4.push((u32::from(ip) & m, m));
-          }
-          (IpAddr::V6(ip), pfx) => {
-            let m = if pfx == 0 { 0u128 } else { !0u128 << (128 - pfx) };
-            v6.push((u128::from(ip) & m, m));
-          }
-        };
+        let mut ranges = Vec::with_capacity(list.len());
         for e in list {
           match e.trim().to_ascii_lowercase().as_str() {
             "loopback" => {
-              push(IpRange::new(Ipv4Addr::new(127, 0, 0, 0).into(), 8));
-              push(IpRange::new(Ipv6Addr::LOCALHOST.into(), 128));
+              ranges.push(IpRange::new(Ipv4Addr::new(127, 0, 0, 0).into(), 8));
+              ranges.push(IpRange::new(Ipv6Addr::LOCALHOST.into(), 128));
             }
             "linklocal" => {
-              push(IpRange::new(Ipv4Addr::new(169, 254, 0, 0).into(), 16));
-              push(IpRange::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0).into(), 10));
+              ranges.push(IpRange::new(Ipv4Addr::new(169, 254, 0, 0).into(), 16));
+              ranges.push(IpRange::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0).into(), 10));
             }
             "uniquelocal" => {
               for (a, b, p) in [(10, 0, 8), (172, 16, 12), (192, 168, 16)] {
-                push(IpRange::new(Ipv4Addr::new(a, b, 0, 0).into(), p));
+                ranges.push(IpRange::new(Ipv4Addr::new(a, b, 0, 0).into(), p));
               }
-              push(IpRange::new(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0).into(), 7));
+              ranges.push(IpRange::new(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0).into(), 7));
             }
             other => {
               if let Some(r) = IpRange::parse(other) {
-                push(r);
+                ranges.push(r);
               }
             }
           }
         }
-        CompiledTrustProxy::Ranges { v4: v4.into_boxed_slice(), v6: v6.into_boxed_slice() }
+        CompiledTrustProxy::Ranges(Box::new(HostPatternSet::from_ip_ranges(ranges)))
       }
     };
     Self(inner)
@@ -96,16 +81,7 @@ impl TrustProxyMatcher {
       CompiledTrustProxy::None => false,
       CompiledTrustProxy::All => true,
       CompiledTrustProxy::Hops(n) => hop < *n,
-      CompiledTrustProxy::Ranges { v4, v6 } => match ip {
-        IpAddr::V4(a) => {
-          let bits = u32::from(a);
-          v4.iter().any(|&(net, mask)| (bits & mask) == net)
-        }
-        IpAddr::V6(a) => {
-          let bits = u128::from(a);
-          v6.iter().any(|&(net, mask)| (bits & mask) == net)
-        }
-      },
+      CompiledTrustProxy::Ranges(set) => set.matches_cidr_ip(ip),
     }
   }
   #[inline]
@@ -126,7 +102,7 @@ impl TrustProxyMatcher {
   }
 }
 impl TrustProxyConfig {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn compile(&self) -> TrustProxyMatcher => TrustProxyMatcher::new(self);
     pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr => self.compile().resolve_client_ip(peer_ip, xff);
   }

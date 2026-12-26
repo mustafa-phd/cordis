@@ -33,7 +33,7 @@ type OnErrorHook = Arc<dyn Fn(ServerError, Request, Response) -> OnSendOut + Sen
 pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
 pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
-impl_delegators! {
+cordis_http::fwd_methods! {
   /// Wraps a plain async `(Request, Response) -> Result<(), ServerError>` function or closure into an `HttpMiddleware`.
   pub fn async_handler[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => Arc::new(move |req, res, _| { let fut = f(req, res); Box::pin(async move { fut.await.map(|()| None) }) });
   /// Wraps a typed async handler implementing [`Handler`] into an `HttpMiddleware`.
@@ -394,7 +394,7 @@ impl Server {
     *lock(&server.state.runtime) = Some((srv, sys, Some(th)));
     Ok(server)
   }
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> => { let p = cfg.port; Self::create(ctx, cfg, p) };
     pub fn port(&self) -> u16 => self.state.bound_port;
     pub fn url_for[I, P](&self, name: &str, params: I) -> Res<String> where [I: IntoIterator<Item = P>, P: UrlParam] => self.state.load_dispatch().routes.url_for(name, params);
@@ -571,7 +571,7 @@ pub struct RouteHooks {
   on_send: Vec<OnSendHook>,
 }
 impl RouteHooks {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn new() -> Self => Self::default();
     pub fn pre_handler[F, Fut](mut self, h: F) -> Self where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { self.pre_handlers.push(Arc::new(move |req, res| Box::pin(h(req, res)))); self };
     pub fn middleware(mut self, mw: HttpMiddleware) -> Self => { self.middlewares.push(mw); self };
@@ -663,7 +663,7 @@ pub struct RouteGroup {
   hooks: RouteHooks,
 }
 impl RouteGroup {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn prefix(&self) -> &str => &self.prefix;
     pub fn group(&self, sub: impl Into<String>) -> Self => Self { prefix: join_prefix(&self.prefix, &sub.into()), ..self.clone() };
     pub fn with_options(mut self, o: RouteOptions) -> Self => { self.options.merge_overrides(&o); self.options.name = None; self };

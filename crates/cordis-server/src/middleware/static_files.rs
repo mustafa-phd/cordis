@@ -98,7 +98,7 @@ mod native {
   const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
   type FileCandidate = (Url, Url, Option<&'static str>);
 
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     fn fs_err(code: FsErrorCode, msg: impl Into<String>) -> FsError => FsError::new(code, None, msg);
     fn ver_err(msg: &str) -> FsError => fs_err(FsErrorCode::VersionMismatch, msg);
     fn is_retryable(code: FsErrorCode) -> bool => matches!(code, FsErrorCode::Unknown | FsErrorCode::Busy | FsErrorCode::VersionMismatch);
