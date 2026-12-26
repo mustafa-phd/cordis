@@ -2,71 +2,61 @@
 
 use alloc::string::String;
 
-const TCHAR_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let b = i as u8;
-    if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') {
-      t[i] = 1;
+macro_rules! byte_lut {
+  (|$b:ident| $pred:expr) => {{
+    let (mut t, mut i) = ([0u8; 256], 0usize);
+    while i < 256 {
+      let $b = i as u8;
+      t[i] = ($pred) as u8;
+      i += 1;
     }
-    i += 1;
-  }
-  t
-};
+    t
+  }};
+}
 
-const FIELD_VAL_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let b = i as u8;
-    if b == b'\t' || (b >= 0x20 && b != 0x7F) {
-      t[i] = 1;
-    }
-    i += 1;
-  }
-  t
-};
-
-const HOST_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let b = i as u8;
-    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'%' | b':' | b'[' | b']') {
-      t[i] = 1;
-    }
-    i += 1;
-  }
-  t
-};
+const TCHAR_LUT: [u8; 256] = byte_lut!(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
+const FIELD_VAL_LUT: [u8; 256] = byte_lut!(|b| b == b'\t' || (b >= 0x20 && b != 0x7F));
+const HOST_LUT: [u8; 256] =
+  byte_lut!(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'%' | b':' | b'[' | b']'));
 
 /// Returns `true` if `bytes` is a valid non-empty HTTP `Host` / authority (`host [ ":" port ]`),
 /// rejecting empty values, control bytes, whitespace, non-ASCII bytes, forbidden delimiters
 /// (`/`, `?`, `#`, `@`), and malformed IPv6 brackets or port suffixes.
 #[inline]
 pub fn is_valid_http_host_bytes(bytes: &[u8]) -> bool {
-  if bytes.is_empty() || !bytes.iter().all(|&b| HOST_LUT[b as usize] != 0) {
-    return false;
-  }
-  if bytes[0] == b'[' {
-    let Some(close) = bytes[1..].iter().position(|&b| b == b']').map(|p| p + 1) else {
-      return false;
-    };
-    if close == 1 || bytes[1..close].iter().any(|&b| b == b'[' || b == b']') {
+  let Some((&first, tail)) = bytes.split_first() else { return false };
+  if first == b'[' {
+    let mut i = 0;
+    while i < tail.len() && tail[i] != b']' {
+      if tail[i] == b'[' || HOST_LUT[tail[i] as usize] == 0 {
+        return false;
+      }
+      i += 1;
+    }
+    if i == 0 || i == tail.len() {
       return false;
     }
-    let rest = &bytes[close + 1..];
+    let rest = &tail[i + 1..];
     return rest.is_empty() || (rest[0] == b':' && rest.len() > 1 && rest[1..].iter().all(u8::is_ascii_digit));
   }
-  if bytes.iter().any(|&b| b == b'[' || b == b']') {
-    return false;
+  let mut in_port = false;
+  let mut port_digits = false;
+  for (i, &b) in bytes.iter().enumerate() {
+    if in_port {
+      if !b.is_ascii_digit() {
+        return false;
+      }
+      port_digits = true;
+    } else if b == b':' {
+      if i == 0 {
+        return false;
+      }
+      in_port = true;
+    } else if b == b'[' || b == b']' || HOST_LUT[b as usize] == 0 {
+      return false;
+    }
   }
-  if let Some(colon) = bytes.iter().position(|&b| b == b':') {
-    let port = &bytes[colon + 1..];
-    return colon > 0 && !port.is_empty() && port.iter().all(u8::is_ascii_digit);
-  }
-  true
+  !in_port || port_digits
 }
 
 /// Returns `true` if `s` is a valid non-empty HTTP `Host` / authority (`host [ ":" port ]`).

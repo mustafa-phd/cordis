@@ -32,6 +32,27 @@ use cordis_integrity::{
 };
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
+const ABOVE_U32_MAX_VARINT: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+const U64_MAX_VARINT: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+const ABOVE_U64_MAX_VARINT: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+fn assert_usize_overflow_res<T: std::fmt::Debug>(res: Result<T, IntegrityError>, expected_u64: u64, expected_kind: &str) {
+  #[cfg(target_pointer_width = "32")]
+  {
+    let _ = (expected_u64, expected_kind);
+    assert!(matches!(res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+  }
+  #[cfg(target_pointer_width = "64")]
+  {
+    let expected_actual = usize::try_from(expected_u64).unwrap();
+    assert!(matches!(res, Err(IntegrityError::LimitExceeded { kind, actual, .. }) if kind == expected_kind && actual == expected_actual));
+  }
+}
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
 fn concat(parts: &[&[u8]]) -> Vec<u8> {
   let mut out = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
   for p in parts {
@@ -516,34 +537,27 @@ fn trust_store_windows_revocation_merge_serde_and_signed_envelope() {
   let env = SignedEnvelope::sign_deterministic(kp1.secret_key(), 1, "payload".to_owned(), simple_digest, b"env").unwrap();
   let env_wire = env.to_postcard().unwrap();
   let env_rt = SignedEnvelope::<String>::from_postcard(&env_wire, 1, "test").unwrap();
+  let v_at = |r, ts| env_rt.verify_with_trust_store_for_role_at(1, &store, r, ts, simple_digest, b"env", "test");
   assert!(env_rt.verify_signature(1, kp1.public_key(), simple_digest, b"env", "test").is_ok());
-  assert!(matches!(
-    env_rt.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 119, simple_digest, b"env", "test"),
-    Err(IntegrityError::NotYetValid { not_before: 120, now: 119, .. })
-  ));
+  assert!(matches!(v_at(KeyRoles::WASM_PLUGIN, 119), Err(IntegrityError::NotYetValid { not_before: 120, now: 119, .. })));
   for ts in [120, 150, 180] {
-    assert_eq!(env_rt.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, ts, simple_digest, b"env", "test").unwrap(), id1);
+    assert_eq!(v_at(KeyRoles::WASM_PLUGIN, ts).unwrap(), id1);
   }
-  assert!(matches!(env_rt.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 181, simple_digest, b"env", "test"), Err(IntegrityError::Expired { expires_at: 180, now: 181, .. })));
+  assert!(matches!(v_at(KeyRoles::WASM_PLUGIN, 181), Err(IntegrityError::Expired { expires_at: 180, now: 181, .. })));
   for req in [KeyRoles::NONE, KeyRoles::ROOT] {
-    assert_eq!(
-      env_rt.verify_with_trust_store_for_role_at(1, &store, req, 150, simple_digest, b"env", "test"),
-      Err(IntegrityError::UnauthorizedRole { key_id: id1, required: req, actual: KeyRoles::OPERATIONAL })
-    );
+    assert_eq!(v_at(req, 150), Err(IntegrityError::UnauthorizedRole { key_id: id1, required: req, actual: KeyRoles::OPERATIONAL }));
   }
   #[cfg(not(target_arch = "wasm32"))]
   {
-    assert!(matches!(env_rt.verify_with_trust_store_for_role(1, &store, KeyRoles::WASM_PLUGIN, simple_digest, b"env", "test"), Err(IntegrityError::Expired { expires_at: 180, .. })));
+    let v_now = |st: &TrustStore, r| env_rt.verify_with_trust_store_for_role(1, st, r, simple_digest, b"env", "test");
+    assert!(matches!(v_now(&store, KeyRoles::WASM_PLUGIN), Err(IntegrityError::Expired { expires_at: 180, .. })));
     let mut future = TrustStore::new();
     future.insert_with_window(kp1.public_key().clone(), Some(u64::MAX - 1), Some(u64::MAX)).unwrap();
-    assert!(matches!(env_rt.verify_with_trust_store_for_role(1, &future, KeyRoles::WASM_PLUGIN, simple_digest, b"env", "test"), Err(IntegrityError::NotYetValid { .. })));
+    assert!(matches!(v_now(&future, KeyRoles::WASM_PLUGIN), Err(IntegrityError::NotYetValid { .. })));
     let unbounded = TrustStore::new().with_key(kp1.public_key().clone());
-    assert_eq!(env_rt.verify_with_trust_store_for_role(1, &unbounded, KeyRoles::WASM_PLUGIN, simple_digest, b"env", "test").unwrap(), id1);
+    assert_eq!(v_now(&unbounded, KeyRoles::WASM_PLUGIN).unwrap(), id1);
     for req in [KeyRoles::NONE, KeyRoles::ROOT] {
-      assert_eq!(
-        env_rt.verify_with_trust_store_for_role(1, &unbounded, req, simple_digest, b"env", "test"),
-        Err(IntegrityError::UnauthorizedRole { key_id: id1, required: req, actual: KeyRoles::OPERATIONAL })
-      );
+      assert_eq!(v_now(&unbounded, req), Err(IntegrityError::UnauthorizedRole { key_id: id1, required: req, actual: KeyRoles::OPERATIONAL }));
     }
   }
   #[cfg(target_arch = "wasm32")]
@@ -570,79 +584,57 @@ fn signed_envelope_negative_security_cases() {
   store.insert(kp_revoked.public_key().clone()).unwrap();
   assert!(store.revoke(id_revoked));
 
+  let v_at = |e: &SignedEnvelope<String>, ver, role, ts, ctx: &[u8]| e.verify_with_trust_store_for_role_at(ver, &store, role, ts, digest_fn, ctx, "test");
   let env = SignedEnvelope::sign_deterministic(kp_valid.secret_key(), 1, "authentic-body".to_owned(), digest_fn, b"ctx-v1").unwrap();
-  assert_eq!(env.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 1_000, digest_fn, b"ctx-v1", "test").unwrap(), id_valid);
-  assert_eq!(env.verify_with_trust_store_for_role_at(1, &store, KeyRoles::CHECKPOINT, 2_000, digest_fn, b"ctx-v1", "test").unwrap(), id_valid);
+  assert_eq!(v_at(&env, 1, KeyRoles::WASM_PLUGIN, 1_000, b"ctx-v1").unwrap(), id_valid);
+  assert_eq!(v_at(&env, 1, KeyRoles::CHECKPOINT, 2_000, b"ctx-v1").unwrap(), id_valid);
   for req in [KeyRoles::ROOT, KeyRoles::NONE] {
-    assert_eq!(
-      env.verify_with_trust_store_for_role_at(1, &store, req, 1_500, digest_fn, b"ctx-v1", "test"),
-      Err(IntegrityError::UnauthorizedRole { key_id: id_valid, required: req, actual: KeyRoles::OPERATIONAL })
-    );
+    assert_eq!(v_at(&env, 1, req, 1_500, b"ctx-v1"), Err(IntegrityError::UnauthorizedRole { key_id: id_valid, required: req, actual: KeyRoles::OPERATIONAL }));
   }
-  assert!(
-    matches!(env.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 999, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::NotYetValid { key_id, not_before: 1_000, now: 999 }) if key_id == id_valid)
-  );
-  assert!(
-    matches!(env.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 2_001, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::Expired { key_id, expires_at: 2_000, now: 2_001 }) if key_id == id_valid)
-  );
+  assert!(matches!(v_at(&env, 1, KeyRoles::WASM_PLUGIN, 999, b"ctx-v1"), Err(IntegrityError::NotYetValid { key_id, not_before: 1_000, now: 999 }) if key_id == id_valid));
+  assert!(matches!(v_at(&env, 1, KeyRoles::WASM_PLUGIN, 2_001, b"ctx-v1"), Err(IntegrityError::Expired { key_id, expires_at: 2_000, now: 2_001 }) if key_id == id_valid));
 
   let revoked_env = SignedEnvelope::sign_deterministic(kp_revoked.secret_key(), 1, "revoked-body".to_owned(), digest_fn, b"ctx-v1").unwrap();
   let untrusted_env = SignedEnvelope::sign_deterministic(kp_untrusted.secret_key(), 1, "rogue-body".to_owned(), digest_fn, b"ctx-v1").unwrap();
-  assert!(matches!(revoked_env.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::RevokedKey(id)) if id == id_revoked));
-  assert!(
-    matches!(untrusted_env.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::UntrustedKey(id)) if id == id_untrusted)
-  );
+  assert!(matches!(v_at(&revoked_env, 1, KeyRoles::WASM_PLUGIN, 1_500, b"ctx-v1"), Err(IntegrityError::RevokedKey(id)) if id == id_revoked));
+  assert!(matches!(v_at(&untrusted_env, 1, KeyRoles::WASM_PLUGIN, 1_500, b"ctx-v1"), Err(IntegrityError::UntrustedKey(id)) if id == id_untrusted));
 
   let long_ctx = vec![b'x'; ML_DSA_65_MAX_CONTEXT_LEN + 1];
-  assert!(matches!(env.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 1_500, digest_fn, b"wrong-ctx", "test"), Err(IntegrityError::VerificationFailed)));
+  assert!(matches!(v_at(&env, 1, KeyRoles::WASM_PLUGIN, 1_500, b"wrong-ctx"), Err(IntegrityError::VerificationFailed)));
   assert!(matches!(env.verify_signature(1, kp_valid.public_key(), digest_fn, b"wrong-ctx", "test"), Err(IntegrityError::VerificationFailed)));
-  assert!(matches!(env.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 1_500, digest_fn, &long_ctx, "test"), Err(IntegrityError::ContextTooLong { .. })));
+  assert!(matches!(v_at(&env, 1, KeyRoles::WASM_PLUGIN, 1_500, &long_ctx), Err(IntegrityError::ContextTooLong { .. })));
 
-  let mut bad_body = env.clone();
-  bad_body.body = "tampered-body".to_owned();
-  let mut bad_sig = env.clone();
-  bad_sig.signature = flip_sig(&bad_sig.signature);
-  let mut bad_ver = env.clone();
-  bad_ver.version = 2;
-  let mut swapped_trusted = env.clone();
-  swapped_trusted.key_id = id_other;
-  let mut swapped_unknown = env.clone();
-  swapped_unknown.key_id = id_untrusted;
+  let (mut bad_body, mut bad_sig, mut bad_ver, mut swapped_trusted, mut swapped_unknown) = (env.clone(), env.clone(), env.clone(), env.clone(), env.clone());
+  (bad_body.body, bad_sig.signature, bad_ver.version, swapped_trusted.key_id, swapped_unknown.key_id) = ("tampered-body".to_owned(), flip_sig(&bad_sig.signature), 2, id_other, id_untrusted);
 
   for bad in [&bad_body, &bad_sig, &swapped_trusted] {
-    assert!(matches!(bad.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+    assert!(matches!(v_at(bad, 1, KeyRoles::WASM_PLUGIN, 1_500, b"ctx-v1"), Err(IntegrityError::VerificationFailed)));
     assert!(matches!(bad.verify_signature(1, kp_valid.public_key(), digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
   }
-  assert!(matches!(bad_ver.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::Serialization(_))));
-  assert!(matches!(bad_ver.verify_with_trust_store_for_role_at(2, &store, KeyRoles::WASM_PLUGIN, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+  assert!(matches!(v_at(&bad_ver, 1, KeyRoles::WASM_PLUGIN, 1_500, b"ctx-v1"), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(v_at(&bad_ver, 2, KeyRoles::WASM_PLUGIN, 1_500, b"ctx-v1"), Err(IntegrityError::VerificationFailed)));
   assert!(matches!(bad_ver.verify_signature(1, kp_valid.public_key(), digest_fn, b"ctx-v1", "test"), Err(IntegrityError::Serialization(_))));
   assert!(matches!(bad_ver.verify_signature(2, kp_valid.public_key(), digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
-  assert!(
-    matches!(swapped_unknown.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::UntrustedKey(id)) if id == id_untrusted)
-  );
+  assert!(matches!(v_at(&swapped_unknown, 1, KeyRoles::WASM_PLUGIN, 1_500, b"ctx-v1"), Err(IntegrityError::UntrustedKey(id)) if id == id_untrusted));
 
   #[cfg(not(target_arch = "wasm32"))]
   {
+    let v_now = |e: &SignedEnvelope<String>, st: &TrustStore, role, ctx: &[u8]| e.verify_with_trust_store_for_role(1, st, role, digest_fn, ctx, "test");
     let unbounded = TrustStore::new().with_key(kp_valid.public_key().clone());
-    assert_eq!(env.verify_with_trust_store_for_role(1, &unbounded, KeyRoles::WASM_PLUGIN, digest_fn, b"ctx-v1", "test").unwrap(), id_valid);
+    assert_eq!(v_now(&env, &unbounded, KeyRoles::WASM_PLUGIN, b"ctx-v1").unwrap(), id_valid);
     for req in [KeyRoles::ROOT, KeyRoles::NONE] {
-      assert_eq!(
-        env.verify_with_trust_store_for_role(1, &unbounded, req, digest_fn, b"ctx-v1", "test"),
-        Err(IntegrityError::UnauthorizedRole { key_id: id_valid, required: req, actual: KeyRoles::OPERATIONAL })
-      );
+      assert_eq!(v_now(&env, &unbounded, req, b"ctx-v1"), Err(IntegrityError::UnauthorizedRole { key_id: id_valid, required: req, actual: KeyRoles::OPERATIONAL }));
     }
-    assert!(
-      matches!(env.verify_with_trust_store_for_role(1, &store, KeyRoles::WASM_PLUGIN, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::Expired { key_id, expires_at: 2_000, .. }) if key_id == id_valid)
-    );
+    assert!(matches!(v_now(&env, &store, KeyRoles::WASM_PLUGIN, b"ctx-v1"), Err(IntegrityError::Expired { key_id, expires_at: 2_000, .. }) if key_id == id_valid));
     let mut future = TrustStore::new();
     future.insert_with_window(kp_valid.public_key().clone(), Some(u64::MAX - 1), Some(u64::MAX)).unwrap();
-    assert!(matches!(env.verify_with_trust_store_for_role(1, &future, KeyRoles::WASM_PLUGIN, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::NotYetValid { key_id, .. }) if key_id == id_valid));
-    assert!(matches!(revoked_env.verify_with_trust_store_for_role(1, &store, KeyRoles::WASM_PLUGIN, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::RevokedKey(id)) if id == id_revoked));
-    assert!(matches!(untrusted_env.verify_with_trust_store_for_role(1, &store, KeyRoles::WASM_PLUGIN, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::UntrustedKey(id)) if id == id_untrusted));
-    assert!(matches!(env.verify_with_trust_store_for_role(1, &unbounded, KeyRoles::WASM_PLUGIN, digest_fn, b"wrong-ctx", "test"), Err(IntegrityError::VerificationFailed)));
-    assert!(matches!(bad_body.verify_with_trust_store_for_role(1, &unbounded, KeyRoles::WASM_PLUGIN, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
-    assert!(matches!(bad_sig.verify_with_trust_store_for_role(1, &unbounded, KeyRoles::WASM_PLUGIN, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
-    assert!(matches!(bad_ver.verify_with_trust_store_for_role(1, &unbounded, KeyRoles::WASM_PLUGIN, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::Serialization(_))));
+    assert!(matches!(v_now(&env, &future, KeyRoles::WASM_PLUGIN, b"ctx-v1"), Err(IntegrityError::NotYetValid { key_id, .. }) if key_id == id_valid));
+    assert!(matches!(v_now(&revoked_env, &store, KeyRoles::WASM_PLUGIN, b"ctx-v1"), Err(IntegrityError::RevokedKey(id)) if id == id_revoked));
+    assert!(matches!(v_now(&untrusted_env, &store, KeyRoles::WASM_PLUGIN, b"ctx-v1"), Err(IntegrityError::UntrustedKey(id)) if id == id_untrusted));
+    assert!(matches!(v_now(&env, &unbounded, KeyRoles::WASM_PLUGIN, b"wrong-ctx"), Err(IntegrityError::VerificationFailed)));
+    assert!(matches!(v_now(&bad_body, &unbounded, KeyRoles::WASM_PLUGIN, b"ctx-v1"), Err(IntegrityError::VerificationFailed)));
+    assert!(matches!(v_now(&bad_sig, &unbounded, KeyRoles::WASM_PLUGIN, b"ctx-v1"), Err(IntegrityError::VerificationFailed)));
+    assert!(matches!(v_now(&bad_ver, &unbounded, KeyRoles::WASM_PLUGIN, b"ctx-v1"), Err(IntegrityError::Serialization(_))));
   }
   #[cfg(target_arch = "wasm32")]
   assert!(matches!(env.verify_with_trust_store_for_role(1, &store, KeyRoles::WASM_PLUGIN, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::ClockUnavailable(_))));
@@ -2324,47 +2316,29 @@ fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowin
 #[cfg(feature = "ledger")]
 #[test]
 fn ledger_read_usize_overflow_varints_fail_closed() {
-  const ABOVE_U32_MAX: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
-  const U64_MAX_VARINT: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
-  const ABOVE_U64_MAX: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
-
-  assert_eq!(encode_postcard(&(u64::from(u32::MAX) + 1)).unwrap(), ABOVE_U32_MAX);
+  assert_eq!(encode_postcard(&(u64::from(u32::MAX) + 1)).unwrap(), ABOVE_U32_MAX_VARINT);
   assert_eq!(encode_postcard(&u64::MAX).unwrap(), U64_MAX_VARINT);
 
   let limits = LedgerLimits { max_entries: 16, max_bytes: 4096, max_kind_bytes: 64 };
   let unbounded_limits = LedgerLimits { max_entries: usize::MAX, max_bytes: 4096, max_kind_bytes: usize::MAX };
-  let zero = Blake3Hash::ZERO;
-  let payload = blake3_hash(b"overflow-varint");
-
+  let (zero, payload) = (Blake3Hash::ZERO, blake3_hash(b"overflow-varint"));
   let wire_peaks = |v: &[u8]| concat(&[&[0x00], zero.as_bytes(), v, &[0x00]]);
   let wire_count = |v: &[u8]| concat(&[&[0x00], zero.as_bytes(), &[0x00], v]);
   let wire_kind = |v: &[u8]| concat(&[&[0x00], zero.as_bytes(), &[0x00], &[0x01], &[0x00], zero.as_bytes(), payload.as_bytes(), v]);
 
-  // > u64::MAX must fail closed with varint overflow on every architecture.
-  for wire in [wire_peaks(&ABOVE_U64_MAX), wire_count(&ABOVE_U64_MAX), wire_kind(&ABOVE_U64_MAX)] {
-    assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&wire, limits), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
-    assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&wire, unbounded_limits), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+  for wire in [wire_peaks(&ABOVE_U64_MAX_VARINT), wire_count(&ABOVE_U64_MAX_VARINT), wire_kind(&ABOVE_U64_MAX_VARINT)] {
+    for lim in [limits, unbounded_limits] {
+      assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&wire, lim), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+    }
   }
-
-  // > u32::MAX (and u64::MAX) must fail closed with varint overflow on 32-bit/wasm32
-  // instead of saturating to usize::MAX, and fail closed cleanly on 64-bit.
-  for (varint, expected_u64) in [(&ABOVE_U32_MAX[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
-    let cases = [(wire_peaks(varint), "ledger evicted frontier peaks"), (wire_count(varint), "ledger entries"), (wire_kind(varint), "ledger entry kind bytes")];
-    for (wire, expected_kind) in cases {
-      let res = IntegrityLedger::from_postcard_verified_with_limits(&wire, limits);
+  for (varint, expected_u64) in [(&ABOVE_U32_MAX_VARINT[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
+    for (wire, expected_kind) in [(wire_peaks(varint), "ledger evicted frontier peaks"), (wire_count(varint), "ledger entries"), (wire_kind(varint), "ledger entry kind bytes")] {
+      assert_usize_overflow_res(IntegrityLedger::from_postcard_verified_with_limits(&wire, limits), expected_u64, expected_kind);
       let unbounded_res = IntegrityLedger::from_postcard_verified_with_limits(&wire, unbounded_limits);
       #[cfg(target_pointer_width = "32")]
-      {
-        let _ = (expected_u64, expected_kind);
-        assert!(matches!(res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
-        assert!(matches!(unbounded_res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
-      }
+      assert!(matches!(unbounded_res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
       #[cfg(target_pointer_width = "64")]
-      {
-        let expected_actual = usize::try_from(expected_u64).unwrap();
-        assert!(matches!(res, Err(IntegrityError::LimitExceeded { kind, actual, .. }) if kind == expected_kind && actual == expected_actual));
-        assert!(matches!(unbounded_res, Err(IntegrityError::LimitExceeded { .. } | IntegrityError::Serialization(_))));
-      }
+      assert!(matches!(unbounded_res, Err(IntegrityError::LimitExceeded { .. } | IntegrityError::Serialization(_))));
     }
   }
 }
@@ -2372,37 +2346,21 @@ fn ledger_read_usize_overflow_varints_fail_closed() {
 #[cfg(feature = "pqc")]
 #[test]
 fn trust_store_read_usize_overflow_varints_fail_closed() {
-  const ABOVE_U32_MAX: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
-  const U64_MAX_VARINT: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
-  const ABOVE_U64_MAX: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
-
   let k = kp(144);
   let pk_len = encode_postcard(&(ML_DSA_65_PUBLIC_KEY_LEN as u64)).unwrap();
   let bs = |kl: &[u8], rl: &[u8], wl: &[u8], roles_len: &[u8]| build_store_wire(k.public_key(), [kl, &pk_len, rl, wl, &[1], &[2], &[0], roles_len]);
 
-  for wire in [bs(&ABOVE_U64_MAX, &[0], &[1], &[1]), bs(&[1], &ABOVE_U64_MAX, &[1], &[1]), bs(&[1], &[0], &ABOVE_U64_MAX, &[1]), bs(&[1], &[0], &[1], &ABOVE_U64_MAX)] {
+  for wire in [bs(&ABOVE_U64_MAX_VARINT, &[0], &[1], &[1]), bs(&[1], &ABOVE_U64_MAX_VARINT, &[1], &[1]), bs(&[1], &[0], &ABOVE_U64_MAX_VARINT, &[1]), bs(&[1], &[0], &[1], &ABOVE_U64_MAX_VARINT)] {
     assert!(matches!(TrustStore::from_postcard(&wire), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
   }
-
-  for (varint, expected_u64) in [(&ABOVE_U32_MAX[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
-    let cases = [
+  for (varint, expected_u64) in [(&ABOVE_U32_MAX_VARINT[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
+    for (wire, kind) in [
       (bs(varint, &[0], &[1], &[1]), "trust store keys"),
       (bs(&[1], varint, &[1], &[1]), "trust store revocations"),
       (bs(&[1], &[0], varint, &[1]), "trust store keys"),
       (bs(&[1], &[0], &[1], varint), "trust store key roles"),
-    ];
-    for (wire, expected_kind) in cases {
-      let res = TrustStore::from_postcard(&wire);
-      #[cfg(target_pointer_width = "32")]
-      {
-        let _ = (expected_u64, expected_kind);
-        assert!(matches!(res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
-      }
-      #[cfg(target_pointer_width = "64")]
-      {
-        let expected_actual = usize::try_from(expected_u64).unwrap();
-        assert!(matches!(res, Err(IntegrityError::LimitExceeded { kind, actual, .. }) if kind == expected_kind && actual == expected_actual));
-      }
+    ] {
+      assert_usize_overflow_res(TrustStore::from_postcard(&wire), expected_u64, kind);
     }
   }
 }
@@ -2410,31 +2368,15 @@ fn trust_store_read_usize_overflow_varints_fail_closed() {
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 #[test]
 fn checkpoint_read_usize_overflow_varints_fail_closed() {
-  const ABOVE_U32_MAX: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
-  const U64_MAX_VARINT: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
-  const ABOVE_U64_MAX: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
-
   let k = kp(145);
   let mut ledger = IntegrityLedger::new();
   ledger.append("ovf", blake3_hash(b"cp")).unwrap();
   let cp = ledger.sign_checkpoint_for_origin_deterministic(k.secret_key(), "abc").unwrap();
   let sig_len = encode_postcard(&(ML_DSA_65_SIGNATURE_LEN as u64)).unwrap();
 
-  let wire_u64_ovf = build_cp_wire(&cp, &[1], &ABOVE_U64_MAX, &[1], &sig_len);
+  let wire_u64_ovf = build_cp_wire(&cp, &[1], &ABOVE_U64_MAX_VARINT, &[1], &sig_len);
   assert!(matches!(LedgerCheckpoint::from_postcard(&wire_u64_ovf), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
-
-  for (varint, expected_u64) in [(&ABOVE_U32_MAX[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
-    let wire = build_cp_wire(&cp, &[1], varint, &[1], &sig_len);
-    let res = LedgerCheckpoint::from_postcard(&wire);
-    #[cfg(target_pointer_width = "32")]
-    {
-      let _ = expected_u64;
-      assert!(matches!(res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
-    }
-    #[cfg(target_pointer_width = "64")]
-    {
-      let expected_actual = usize::try_from(expected_u64).unwrap();
-      assert_eq!(res, Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: expected_actual }));
-    }
+  for (varint, expected_u64) in [(&ABOVE_U32_MAX_VARINT[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
+    assert_usize_overflow_res(LedgerCheckpoint::from_postcard(&build_cp_wire(&cp, &[1], varint, &[1], &sig_len)), expected_u64, "ledger checkpoint origin bytes");
   }
 }

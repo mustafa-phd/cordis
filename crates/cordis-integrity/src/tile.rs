@@ -316,6 +316,12 @@ mod posix {
     Ok(())
   }
 
+  fn remove_temps(staged: &[(PathBuf, PathBuf)]) {
+    for (tmp, _) in staged {
+      let _ = fs::remove_file(tmp);
+    }
+  }
+
   fn sync_dir(dir: &Path) -> Result<(), IntegrityError> {
     #[cfg(unix)]
     fs::File::open(dir).and_then(|f| f.sync_all()).map_err(|e| io_err(dir, e))?;
@@ -443,26 +449,20 @@ mod posix {
       validate_tile_coords(level, width)?;
       let _guard = self.lock.read().unwrap_or_else(PoisonError::into_inner);
       let full_path = self.tile_path(level, index, TILE_WIDTH)?;
-      let exact_path = (width < TILE_WIDTH).then(|| self.tile_path(level, index, width)).transpose()?;
-      let pdir = (width < TILE_WIDTH).then(|| self.partial_dir(level, index)).transpose()?;
-
-      const MAX_READ_ATTEMPTS: usize = 8;
+      if width == TILE_WIDTH {
+        return read_tile_file(&full_path, TILE_WIDTH, width);
+      }
+      let (exact_path, pdir) = (self.tile_path(level, index, width)?, self.partial_dir(level, index)?);
       let mut retried_empty = false;
-      for _ in 0..MAX_READ_ATTEMPTS {
+      for _ in 0..8 {
         if let Some(full) = read_tile_file(&full_path, TILE_WIDTH, width)? {
           return Ok(Some(full));
         }
-        if width == TILE_WIDTH {
-          return Ok(None);
-        }
-        if let Some(ref path) = exact_path
-          && let Some(exact) = read_tile_file(path, width, width)?
-        {
+        if let Some(exact) = read_tile_file(&exact_path, width, width)? {
           return Ok(Some(exact));
         }
-        let Some(ref pdir) = pdir else { return Ok(None) };
         let mut widest: Option<(usize, PathBuf)> = None;
-        for_each_partial_entry(pdir, |w, p| {
+        for_each_partial_entry(&pdir, |w, p| {
           if w > width && widest.as_ref().is_none_or(|(best, _)| w > *best) {
             widest = Some((w, p));
           }
@@ -474,8 +474,7 @@ mod posix {
           }
           continue;
         }
-        if !retried_empty {
-          retried_empty = true;
+        if !core::mem::replace(&mut retried_empty, true) {
           continue;
         }
         return Ok(None);
@@ -493,15 +492,12 @@ mod posix {
         return Ok(());
       }
       coalesced.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| (a.hashes.len() == TILE_WIDTH).cmp(&(b.hashes.len() == TILE_WIDTH))));
-
       let _guard = self.lock.write().unwrap_or_else(PoisonError::into_inner);
       let (mut planned, mut prunes) = (Vec::with_capacity(coalesced.len()), Vec::with_capacity(coalesced.len()));
       for tile in coalesced {
         let width = tile.hashes.len();
         let mut bytes = Vec::with_capacity(width * TILE_HASH_LEN);
-        for h in tile.hashes {
-          bytes.extend_from_slice(h.as_bytes());
-        }
+        tile.hashes.iter().for_each(|h| bytes.extend_from_slice(h.as_bytes()));
         match self.validate_write_locked(tile.level, tile.index, width, &bytes)? {
           PosixWriteAction::NoOp { prune_width } => prunes.push((tile.level, tile.index, prune_width)),
           PosixWriteAction::Write { target } => {
@@ -510,14 +506,12 @@ mod posix {
           }
         }
       }
-      let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned.len());
+      let mut staged = Vec::with_capacity(planned.len());
       for (target, bytes) in &planned {
         match self.stage_temp_file(target, bytes) {
           Ok(tmp) => staged.push((tmp, target.clone())),
           Err(err) => {
-            for (tmp, _) in &staged {
-              let _ = fs::remove_file(tmp);
-            }
+            remove_temps(&staged);
             return Err(err);
           }
         }
@@ -525,21 +519,15 @@ mod posix {
       let mut synced_dirs: HashSet<&Path> = HashSet::with_capacity(staged.len());
       for (idx, (tmp, target)) in staged.iter().enumerate() {
         if let Err(err) = fs::rename(tmp, target) {
-          for (rem_tmp, _) in &staged[idx..] {
-            let _ = fs::remove_file(rem_tmp);
-          }
+          remove_temps(&staged[idx..]);
           return Err(io_err(target, err));
         }
         if let Some(parent) = target.parent() {
           synced_dirs.insert(parent);
         }
       }
-      for dir in synced_dirs {
-        sync_dir(dir)?;
-      }
-      for (level, index, prune_width) in prunes {
-        self.prune_superseded_partials(level, index, prune_width);
-      }
+      synced_dirs.into_iter().try_for_each(sync_dir)?;
+      prunes.into_iter().for_each(|(l, i, w)| self.prune_superseded_partials(l, i, w));
       Ok(())
     }
   }
