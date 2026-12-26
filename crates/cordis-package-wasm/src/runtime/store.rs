@@ -15,7 +15,7 @@ use cordis_core::{Context, Inject};
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -233,7 +233,7 @@ pub struct WasmStoreState {
   pub(super) last_service: Option<(Arc<str>, Arc<WasmRpcService>)>,
   pub(super) service_cache: HashMap<String, Arc<WasmRpcService>>,
   pub(super) service_cache_epoch: (u64, u64),
-  pub(super) host_calls_used: u32,
+  pub(super) host_calls_used: Arc<AtomicU32>,
   pub(super) invocation_fuel_budget: Option<u64>,
   pub(super) tick_epoch: Arc<AtomicU64>,
   pub(super) deadline_tick: u64,
@@ -278,20 +278,17 @@ impl WasmStoreState {
     let allow_err = wp.effective_allow_stderr() && max_buf > 0 && max_line > 0;
     let stdio_enabled = allow_out || allow_err;
     let mut wb = wasmtime_wasi::WasiCtxBuilder::new();
-    let stdout_stream = if allow_out {
-      let s = BoundedStdioStream::new(max_line, max_buf);
-      wb.stdout(s.clone());
-      s
-    } else {
-      BoundedStdioStream::disabled()
+    let mut make_stdio = |allow: bool, attach: fn(&mut wasmtime_wasi::WasiCtxBuilder, BoundedStdioStream) -> &mut wasmtime_wasi::WasiCtxBuilder| {
+      if allow {
+        let s = BoundedStdioStream::new(max_line, max_buf);
+        attach(&mut wb, s.clone());
+        s
+      } else {
+        BoundedStdioStream::disabled()
+      }
     };
-    let stderr_stream = if allow_err {
-      let s = BoundedStdioStream::new(max_line, max_buf);
-      wb.stderr(s.clone());
-      s
-    } else {
-      BoundedStdioStream::disabled()
-    };
+    let stdout_stream = make_stdio(allow_out, |b, s| b.stdout(s));
+    let stderr_stream = make_stdio(allow_err, |b, s| b.stderr(s));
     if !wp.args.is_empty() {
       wb.args(&wp.args);
     }
@@ -346,7 +343,7 @@ impl WasmStoreState {
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),
       #[cfg(feature = "wasi-http")]
-      wasi_http_tasks: wasi_http::WasiHttpTaskTracker::default(),
+      wasi_http_tasks: wasi_http::WasiHttpTaskTracker::new(limits.max_wasi_http_host_bytes),
       #[cfg(feature = "wasi-cloud")]
       wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker::default(),
       #[cfg(feature = "wasi-cloud")]
@@ -374,7 +371,7 @@ impl WasmStoreState {
       last_service: None,
       service_cache: HashMap::new(),
       resources: inst.resources,
-      host_calls_used: 0,
+      host_calls_used: Arc::new(AtomicU32::new(0)),
       invocation_fuel_budget,
       tick_epoch: Arc::clone(&spec.tick_epoch),
       deadline_tick: u64::MAX,
@@ -396,7 +393,7 @@ impl WasmStoreState {
   }
 
   pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) {
-    self.host_calls_used = 0;
+    self.host_calls_used.store(0, Ordering::Relaxed);
     self.invocation_fuel_budget = fuel_budget;
   }
 
@@ -667,7 +664,7 @@ impl WasmStoreState {
 #[inline]
 pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<Result<(), String>> {
   let state = store.data();
-  let next_calls = state.host_calls_used.saturating_add(1);
+  let next_calls = state.host_calls_used.load(Ordering::Relaxed).saturating_add(1);
   if let Some(max_calls) = state.max_host_calls
     && next_calls > max_calls
   {
@@ -688,7 +685,7 @@ pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, 
       }
     }
   }
-  store.data_mut().host_calls_used = next_calls;
+  store.data().host_calls_used.store(next_calls, Ordering::Relaxed);
   Ok(Ok(()))
 }
 

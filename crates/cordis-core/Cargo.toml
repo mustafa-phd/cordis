@@ -23,6 +23,7 @@ tokio = { workspace = true, features = ["macros", "test-util"] }
 [[bench]]
 name = "wait_free_service_lookup"
 harness = false
+test = false
 
 [lints]
 workspace = true

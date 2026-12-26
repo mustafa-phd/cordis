@@ -173,10 +173,7 @@ pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
 #[cfg(feature = "template")]
 fn template_service_config_schema() -> &'static SchemaType {
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let u1 = || SchemaType::integer_range(Some(1), None);
-    let u0 = || SchemaType::integer_range(Some(0), None);
     let s1 = || SchemaType::String { min_len: Some(1), max_len: None, one_of: None, format: None };
-    let en = |vs: &[&str]| SchemaType::one_of(vs.iter().copied());
     let route_detailed = SchemaType::object()
       .field("template", s1(), true)
       .with_description("Relative template path to render")
@@ -191,26 +188,7 @@ fn template_service_config_schema() -> &'static SchemaType {
       .field("stream", SchemaType::Boolean, false)
       .with_description("Enable streaming HTML responses")
       .build();
-    let routes_schema =
-      SchemaType::Union { variants: vec![SchemaType::Map { values: Box::new(SchemaType::Union { variants: vec![s1(), route_detailed] }) }, SchemaType::array(route_list_item).build()] };
-    let render_options_schema = SchemaType::object()
-      .field("nonce_policy", en(&["per_request", "per-request", "perrequest", "disabled", "none"]), false)
-      .with_description("CSP nonce policy for rendered responses")
-      .field("error_mode", en(&["fallback", "strict"]), false)
-      .with_description("Error handling mode for template rendering")
-      .field("streaming_mode", en(&["out_of_order", "out-of-order", "outoforder", "in_order", "in-order", "inorder"]), false)
-      .with_description("Streaming suspense flush order")
-      .field("boundary_timeout_ms", u0(), false)
-      .with_description("Suspense boundary timeout in milliseconds (0 disables)")
-      .field("render_timeout_ms", u0(), false)
-      .with_description("Overall render timeout in milliseconds (0 disables)")
-      .field("max_output_bytes", u1(), false)
-      .with_description("Maximum rendered HTML output size in bytes")
-      .field("max_suspense_boundaries", u1(), false)
-      .with_description("Maximum suspense boundaries per render")
-      .field("emit_link_headers", SchemaType::Boolean, false)
-      .with_description("Emit HTTP Link preload headers for rendered assets")
-      .build();
+    let routes_schema = SchemaType::Union { variants: vec![SchemaType::map(SchemaType::Union { variants: vec![s1(), route_detailed] }), SchemaType::array(route_list_item).build()] };
     let cli_fields = SchemaType::object()
       .field("dir", s1(), false)
       .with_description("Relative directory under project root to preload and watch templates")
@@ -218,8 +196,6 @@ fn template_service_config_schema() -> &'static SchemaType {
       .with_description("Alias for `dir`")
       .field("routes", routes_schema, false)
       .with_description("Declarative HTTP routes mapped to templates (map or list form)")
-      .field("render_options", render_options_schema, false)
-      .with_description("SSR rendering options")
       .build();
     cordis_template::config_schema().clone().merge(cli_fields)
   });

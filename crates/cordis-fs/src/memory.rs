@@ -1307,7 +1307,7 @@ impl FsProvider for MemoryFs {
     self.write_op(url, |loc, st, hw| {
       loc.check_file(has_im)?;
       let now = now_millis();
-      let allow_create = opts.create || opts.create_new;
+      let allow_create = !has_im && (opts.create || opts.create_new);
       if allow_create {
         st.root_mut(&loc.root, now);
       }

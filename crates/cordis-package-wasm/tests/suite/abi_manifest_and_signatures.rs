@@ -1359,14 +1359,16 @@ fn decl_wasm_manifest_schema_matches_runtime_signed_manifest_and_rejects_legacy_
     "name": "bad-limits",
     "limits": { "max_concurrent_instances": 4 }
   }));
-  assert!(schema.validate(&bad_limits).is_err(), "nonexistent max_concurrent_instances must be rejected");
+  let bad_limits_err = schema.validate(&bad_limits).unwrap_err().to_string();
+  assert!(bad_limits_err.contains("max_concurrent_instances"), "nonexistent max_concurrent_instances must be rejected, got: {bad_limits_err}");
 
   // Legacy signature.algorithm field must be rejected.
   let bad_sig = json_to_config_value(serde_json::json!({
     "name": "bad-sig",
     "signature": { "algorithm": "ml-dsa-65", "key_id": "abc", "signature": "def" }
   }));
-  assert!(schema.validate(&bad_sig).is_err(), "legacy signature schema must be rejected");
+  let bad_sig_err = schema.validate(&bad_sig).unwrap_err().to_string();
+  assert!(bad_sig_err.contains("algorithm") || bad_sig_err.contains("signature"), "legacy signature schema must be rejected, got: {bad_sig_err}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1510,4 +1512,81 @@ async fn wasm_loader_concurrent_replace_trust_store_and_compile_atomic_generatio
   loader.replace_trust_store(store_b);
   let err = loader.into_component(compiled_a, ComponentOptions::new()).err().expect("kp_a must be rejected after final rotation to kp_b");
   assert!(matches!(err, WasmHostError::UntrustedKey { .. }), "expected UntrustedKey, got {err:?}");
+}
+
+#[test]
+fn iso29119_inline_to_spill_boundary_tests_store_dir_host_rules_cap_set_and_extra_ports() {
+  use cordis_package_wasm::{KvStore, OutboundHostMatcher, WasmResourceLimits, WasmRpcCallerContext};
+  use std::collections::HashSet;
+
+  // 1. StoreDir boundary: 16 (Small) vs 17 (Large HashMap spill).
+  let kv = KvStore::new();
+  for i in 0..16usize {
+    kv.set(format!("store-{i:02}"), "k".into(), format!("v{i}").into_bytes(), None).expect("set within 16 inline stores");
+  }
+  for i in 0..16usize {
+    assert_eq!(kv.get(&format!("store-{i:02}"), "k"), Some(format!("v{i}").into_bytes()));
+  }
+  assert_eq!(kv.get("store-16", "k"), None);
+  // 17th store triggers spill from Small to Large.
+  kv.set("store-16".into(), "k".into(), b"v16".to_vec(), None).expect("set 17th store triggers spill");
+  for i in 0..17usize {
+    assert_eq!(kv.get(&format!("store-{i:02}"), "k"), Some(format!("v{i}").into_bytes()));
+  }
+  assert_eq!(kv.get("store-17", "k"), None);
+
+  let limits = WasmResourceLimits::default();
+  let empty = Arc::new(HashSet::new());
+  let parse = |s: &str| url::Url::parse(s).expect("valid test url");
+
+  // 2. HostRuleTable boundary: 16 (inline) vs 17 (HashMap spill).
+  let hosts_16: Vec<String> = (0..16).map(|i| format!("https://h{i:02}.example.test")).collect();
+  let m16 = Arc::new(OutboundHostMatcher::compile(hosts_16.iter().map(String::as_str)).expect("compile 16 hosts"));
+  let ctx_16 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&empty), &limits).with_allowed_outbound_hosts(m16);
+  for i in 0..16 {
+    assert!(ctx_16.check_outbound_host(&parse(&format!("https://h{i:02}.example.test/ok"))).is_ok());
+  }
+  assert!(ctx_16.check_outbound_host(&parse("https://h16.example.test/no")).unwrap_err().contains("allowed_outbound_hosts"));
+
+  let hosts_17: Vec<String> = (0..17).map(|i| format!("https://h{i:02}.example.test")).collect();
+  let m17 = Arc::new(OutboundHostMatcher::compile(hosts_17.iter().map(String::as_str)).expect("compile 17 hosts"));
+  let ctx_17 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&empty), &limits).with_allowed_outbound_hosts(m17);
+  for i in 0..17 {
+    assert!(ctx_17.check_outbound_host(&parse(&format!("https://h{i:02}.example.test/ok"))).is_ok());
+  }
+  assert!(ctx_17.check_outbound_host(&parse("https://h17.example.test/no")).unwrap_err().contains("allowed_outbound_hosts"));
+
+  // 3. CapStringSet boundary: 12 (inline) vs 13 (HashSet spill) via allowed_kv_stores & allowed_events.
+  let caps_12: Arc<HashSet<String>> = Arc::new((0..12).map(|i| format!("cap-{i:02}")).collect());
+  let ctx_cap_12 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&caps_12), &limits).with_allowed_kv_stores(Arc::clone(&caps_12));
+  for i in 0..12 {
+    assert!(ctx_cap_12.check_kv_store(&format!("cap-{i:02}")).is_ok());
+    assert!(ctx_cap_12.check_event_capability(&format!("cap-{i:02}")).is_ok());
+  }
+  assert!(ctx_cap_12.check_kv_store("cap-12").unwrap_err().contains("capability denied"));
+  assert!(ctx_cap_12.check_event_capability("cap-12").unwrap_err().contains("capability denied"));
+
+  let caps_13: Arc<HashSet<String>> = Arc::new((0..13).map(|i| format!("cap-{i:02}")).collect());
+  let ctx_cap_13 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&caps_13), &limits).with_allowed_kv_stores(Arc::clone(&caps_13));
+  for i in 0..13 {
+    assert!(ctx_cap_13.check_kv_store(&format!("cap-{i:02}")).is_ok());
+    assert!(ctx_cap_13.check_event_capability(&format!("cap-{i:02}")).is_ok());
+  }
+  assert!(ctx_cap_13.check_kv_store("cap-13").unwrap_err().contains("capability denied"));
+  assert!(ctx_cap_13.check_event_capability("cap-13").unwrap_err().contains("capability denied"));
+
+  // 4. SchemePortRules::extra_ports boundary: 2 vs 3 non-default ports on the same host (inline_port + extra_ports).
+  let ports_2 = Arc::new(OutboundHostMatcher::compile(["http://multi.example.test:8080", "http://multi.example.test:8081"]).expect("compile 2 ports"));
+  let ctx_p2 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&empty), &limits).with_allowed_outbound_hosts(ports_2);
+  assert!(ctx_p2.check_outbound_host(&parse("http://multi.example.test:8080/a")).is_ok());
+  assert!(ctx_p2.check_outbound_host(&parse("http://multi.example.test:8081/b")).is_ok());
+  assert!(ctx_p2.check_outbound_host(&parse("http://multi.example.test:8082/c")).unwrap_err().contains("allowed_outbound_hosts"));
+
+  let ports_3 = Arc::new(OutboundHostMatcher::compile(["http://multi.example.test:8080", "http://multi.example.test:8081", "http://multi.example.test:8082"]).expect("compile 3 ports"));
+  let ctx_p3 = WasmRpcCallerContext::for_plugin(1, empty, &limits).with_allowed_outbound_hosts(ports_3);
+  for port in [8080, 8081, 8082] {
+    assert!(ctx_p3.check_outbound_host(&parse(&format!("http://multi.example.test:{port}/ok"))).is_ok());
+  }
+  assert!(ctx_p3.check_outbound_host(&parse("http://multi.example.test:8083/no")).unwrap_err().contains("allowed_outbound_hosts"));
+  assert!(ctx_p3.check_outbound_host(&parse("https://multi.example.test:8080/wrong-scheme")).unwrap_err().contains("allowed_outbound_hosts"));
 }

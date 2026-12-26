@@ -198,159 +198,7 @@ impl<K: FlatKey, V> FlatTable<K, V> {
 type FlatStrTable<V> = FlatTable<StrKey, V>;
 type FlatPairTable<V> = FlatTable<PairKey, V>;
 
-// --- Stack-to-scratch bounded postcard encoder ---
-
-const STACK_ENCODE_CAP: usize = 128;
-const MAX_SCRATCH_CAP: usize = 64 * 1024;
-const MAX_SCRATCH_SPILL: usize = 5;
-
-enum EncodeBuf {
-  Stack { buf: [u8; STACK_ENCODE_CAP], len: usize },
-  Heap(Vec<u8>),
-}
-
-impl EncodeBuf {
-  #[inline]
-  const fn new() -> Self {
-    Self::Stack { buf: [0u8; STACK_ENCODE_CAP], len: 0 }
-  }
-
-  #[inline]
-  fn as_slice(&self) -> &[u8] {
-    match self {
-      Self::Stack { buf, len } => &buf[..*len],
-      Self::Heap(v) => v.as_slice(),
-    }
-  }
-
-  #[cold]
-  fn spill_to_heap(&mut self, extra: usize, overflow_size: &mut usize) -> Result<&mut Vec<u8>, postcard::Error> {
-    let (cur_len, stack_copy) = match self {
-      Self::Stack { buf, len } => (*len, Some((*buf, *len))),
-      Self::Heap(v) => return Ok(v),
-    };
-    let needed = cur_len.saturating_add(extra);
-    if needed > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-      *overflow_size = needed;
-      return Err(postcard::Error::SerializeBufferFull);
-    }
-    let mut v = take_scratch(needed);
-    if let Some((buf, len)) = stack_copy {
-      v.extend_from_slice(&buf[..len]);
-    }
-    *self = Self::Heap(v);
-    match self {
-      Self::Heap(v) => Ok(v),
-      Self::Stack { .. } => {
-        *overflow_size = needed;
-        Err(postcard::Error::SerializeBufferFull)
-      }
-    }
-  }
-}
-
-struct EncodeBufFlavor<'a> {
-  buf: &'a mut EncodeBuf,
-  overflow_size: &'a mut usize,
-}
-
-impl postcard::ser_flavors::Flavor for EncodeBufFlavor<'_> {
-  type Output = ();
-
-  #[inline]
-  fn try_push(&mut self, b: u8) -> Result<(), postcard::Error> {
-    match self.buf {
-      EncodeBuf::Stack { buf, len } if *len < STACK_ENCODE_CAP => {
-        buf[*len] = b;
-        *len += 1;
-        Ok(())
-      }
-      EncodeBuf::Stack { .. } => {
-        let v = self.buf.spill_to_heap(1, self.overflow_size)?;
-        v.push(b);
-        Ok(())
-      }
-      EncodeBuf::Heap(v) => {
-        let next = v.len().saturating_add(1);
-        if next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-          *self.overflow_size = next;
-          return Err(postcard::Error::SerializeBufferFull);
-        }
-        v.push(b);
-        Ok(())
-      }
-    }
-  }
-
-  #[inline]
-  fn try_extend(&mut self, bytes: &[u8]) -> Result<(), postcard::Error> {
-    match self.buf {
-      EncodeBuf::Stack { buf, len } if bytes.len() <= STACK_ENCODE_CAP - *len => {
-        if let [b] = bytes {
-          buf[*len] = *b;
-          *len += 1;
-        } else {
-          let end = *len + bytes.len();
-          buf[*len..end].copy_from_slice(bytes);
-          *len = end;
-        }
-        Ok(())
-      }
-      EncodeBuf::Stack { .. } => {
-        let v = self.buf.spill_to_heap(bytes.len(), self.overflow_size)?;
-        v.extend_from_slice(bytes);
-        Ok(())
-      }
-      EncodeBuf::Heap(v) => {
-        let next = v.len().saturating_add(bytes.len());
-        if next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-          *self.overflow_size = next;
-          return Err(postcard::Error::SerializeBufferFull);
-        }
-        v.extend_from_slice(bytes);
-        Ok(())
-      }
-    }
-  }
-
-  #[inline]
-  fn finalize(self) -> Result<Self::Output, postcard::Error> {
-    Ok(())
-  }
-}
-
-impl Drop for EncodeBuf {
-  #[inline]
-  fn drop(&mut self) {
-    if let Self::Heap(buf) = self {
-      let mut v = core::mem::take(buf);
-      if v.capacity() > 0 && v.capacity() <= MAX_SCRATCH_CAP {
-        v.clear();
-        let prev = SCRATCH_FAST.with(|c| c.replace(v));
-        if prev.capacity() > 0 {
-          SCRATCH_SPILL.with(|p| {
-            let mut pool = p.borrow_mut();
-            if pool.len() < MAX_SCRATCH_SPILL {
-              pool.push(prev);
-            }
-          });
-        }
-      }
-    }
-  }
-}
-
-fn take_scratch(min_cap: usize) -> Vec<u8> {
-  let mut v = SCRATCH_FAST.with(Cell::take);
-  if v.capacity() == 0 {
-    v = SCRATCH_SPILL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-  }
-  v.clear();
-  if v.capacity() < min_cap {
-    v.reserve(min_cap - v.len());
-  }
-  v
-}
+// --- Bounded postcard codec helpers ---
 
 /// Zero-allocation-on-error bounded postcard decoder for speculative callers.
 #[inline]
@@ -364,17 +212,10 @@ pub(crate) fn decode_fast<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestE
   decode_raw(bytes).map_err(GuestError::from)
 }
 
-/// Encodes `value` with single-pass stack-to-scratch bounded `postcard` serialization and passes `&[u8]` to `f`.
+/// Encodes `value` with single-pass stack-to-heap bounded `postcard` serialization and passes `&[u8]` to `f`.
 #[inline]
 pub(crate) fn with_encoded<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> R) -> Result<R, GuestError> {
-  let mut buf = EncodeBuf::new();
-  let mut overflow_size = 0usize;
-  let flavor = EncodeBufFlavor { buf: &mut buf, overflow_size: &mut overflow_size };
-  match postcard::serialize_with_flavor(value, flavor) {
-    Ok(()) => Ok(f(buf.as_slice())),
-    Err(postcard::Error::SerializeBufferFull) if overflow_size > 0 => Err(GuestError::PayloadTooLarge { size: overflow_size, limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }),
-    Err(err) => Err(GuestError::Postcard(err)),
-  }
+  cordis_integrity::codec::with_encoded_postcard_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, f).map_err(GuestError::from)
 }
 
 /// Encodes `value` into a bounded `Vec<u8>` via direct single-pass `postcard` serialization.
@@ -396,8 +237,6 @@ struct RuntimeState {
 std::thread_local! {
   static RUNTIME: RefCell<RuntimeState> = RefCell::new(RuntimeState::default());
   static HAS_EVENTS: Cell<bool> = const { Cell::new(false) };
-  static SCRATCH_FAST: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
-  static SCRATCH_SPILL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
