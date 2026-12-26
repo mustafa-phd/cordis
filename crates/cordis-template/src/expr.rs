@@ -1,7 +1,7 @@
 use cordis_ssr::{TemplateValue, find_byte2, scan_unquoted_bytes};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, TemplateImport, VmLimits};
+use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, MAX_EXPR_ARITY, TemplateImport, VmLimits};
 
 pub(crate) trait ExprStrExt {
   fn compile_expr_into(&self, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &dyn Fn(&str) -> Option<u32>) -> Result<ExprId, TemplateError>;
@@ -259,6 +259,9 @@ impl<'a> ExprParser<'a, '_> {
   fn parse_list(&mut self, close: u8) -> Result<Vec<ExprId>, TemplateError> {
     let mut out = Vec::new();
     while !self.eat_byte(close) {
+      if out.len() >= MAX_EXPR_ARITY {
+        return Err(TemplateError::parse(format!("expression arity exceeds maximum of {MAX_EXPR_ARITY}"), self.span()));
+      }
       out.push(self.scoped_depth(true, Self::parse_ternary)?);
       if !self.eat_byte(b',') {
         return self.eat_byte(close).then_some(out).ok_or_else(|| TemplateError::parse(format!("expected `,` or `{}`", close as char), self.span()));

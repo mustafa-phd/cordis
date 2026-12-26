@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use cordis_template::{
-  CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, IrOp, PropSchema, RenderContext, SourceSpan, TemplateCompiler, TemplateError,
-  TemplateService, TemplateValue, VmBudget, VmErrorKind, VmLimits, render_stream, render_to_string, render_to_string_async,
+  CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, ExprId, ExprNode, HostEntry, HostRegistry, IrOp, MAX_EXPR_ARITY, MAX_EXPR_STACK, PropSchema, RenderContext,
+  SourceSpan, TemplateCompiler, TemplateError, TemplateService, TemplateValue, VmBudget, VmErrorKind, VmLimits, render_stream, render_to_string, render_to_string_async,
 };
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{Notify, oneshot};
@@ -1238,4 +1238,124 @@ fn batched_single_prop_loops_and_consistent_apos_attr_escaping() {
       "p".repeat(32),
     ),
   );
+}
+
+#[test]
+fn bound_vm_stack_depth_and_expression_arity_regressions() {
+  let csv_zeros = |n: usize| std::iter::repeat_n("0", n).collect::<Vec<_>>().join(",");
+
+  // 1. 65,536-item list literal parsing rejection, MAX_EXPR_ARITY boundary, and over-arity call rejection.
+  let huge_list = format!("{{[{}]}}", csv_zeros(65_536));
+  assert!(huge_list.len() < DEFAULT_MAX_SOURCE_BYTES);
+  assert_parse_err(&huge_list, "arity");
+
+  let over_arity_list = format!("{{[{}]}}", csv_zeros(MAX_EXPR_ARITY + 1));
+  assert_parse_err(&over_arity_list, "arity");
+
+  let exact_arity_list = format!("{{[{}].length}}", csv_zeros(MAX_EXPR_ARITY));
+  assert_eq!(render_empty(&exact_arity_list), MAX_EXPR_ARITY.to_string());
+
+  let over_arity_call = format!("{{f({})}}", csv_zeros(MAX_EXPR_ARITY + 1));
+  assert_parse_err(&over_arity_call, "arity");
+
+  let exact_arity_call = format!("{{f({})}}", csv_zeros(MAX_EXPR_ARITY));
+  assert!(TemplateCompiler::new().compile(&exact_arity_call).is_ok());
+
+  // 2. Oversized decoded postcard IR rejection (over-arity List/Call, nested stack overflow, non-topological DAG).
+  let make_tpl = |exprs: Vec<ExprNode>, root: ExprId| {
+    let mut tpl = compile("{0}");
+    tpl.exprs = exprs;
+    tpl.ops = vec![IrOp::TextExpr { expr: root, span: SourceSpan::default(), context: cordis_template::EscapeContext::Text }];
+    tpl
+  };
+
+  let over_list_tpl = make_tpl(vec![ExprNode::Literal(TemplateValue::Int(0)), ExprNode::List(vec![ExprId(0); MAX_EXPR_ARITY + 1])], ExprId(1));
+  assert!(matches!(CompiledTemplate::from_postcard(&over_list_tpl.to_postcard().unwrap()), Err(TemplateError::Codec(_))));
+
+  let over_call_tpl = make_tpl(vec![ExprNode::Literal(TemplateValue::Int(0)), ExprNode::Call { name: "f".into(), args: vec![ExprId(0); MAX_EXPR_ARITY + 1] }], ExprId(1));
+  assert!(matches!(CompiledTemplate::from_postcard(&over_call_tpl.to_postcard().unwrap()), Err(TemplateError::Codec(_))));
+
+  // Nested lists with each node <= MAX_EXPR_ARITY, accumulating peak stack > MAX_EXPR_STACK.
+  let chunk = (MAX_EXPR_ARITY / 2).max(1);
+  let mut nested_exprs = vec![ExprNode::Literal(TemplateValue::Int(1))];
+  let mut cur = ExprId(0);
+  let mut acc_peak = 1usize;
+  while acc_peak <= MAX_EXPR_STACK {
+    let mut items = vec![ExprId(0); chunk - 1];
+    items.push(cur);
+    let next_id = ExprId(nested_exprs.len() as u32);
+    nested_exprs.push(ExprNode::List(items));
+    cur = next_id;
+    acc_peak += chunk - 1;
+  }
+  let nested_overflow_tpl = make_tpl(nested_exprs.clone(), cur);
+  assert!(matches!(CompiledTemplate::from_postcard(&nested_overflow_tpl.to_postcard().unwrap()), Err(TemplateError::Codec(_))));
+
+  // Out-of-order (non-topological) DAG exercising fallback 3-color DFS peak stack validation.
+  let n = nested_exprs.len();
+  let remap = |id: ExprId| ExprId((n - 1 - id.0 as usize) as u32);
+  let rev_exprs: Vec<ExprNode> = nested_exprs
+    .iter()
+    .rev()
+    .map(|node| match node {
+      ExprNode::List(xs) => ExprNode::List(xs.iter().copied().map(remap).collect()),
+      other => other.clone(),
+    })
+    .collect();
+  let rev_overflow_tpl = make_tpl(rev_exprs, remap(cur));
+  assert!(matches!(CompiledTemplate::from_postcard(&rev_overflow_tpl.to_postcard().unwrap()), Err(TemplateError::Codec(_))));
+
+  // 3. Manually constructed CompiledTemplate overflowing MAX_EXPR_STACK during lazy ExecProgram::build returns TemplateError::Vm.
+  let manual_65536 = make_tpl(vec![ExprNode::Literal(TemplateValue::Int(0)), ExprNode::List(vec![ExprId(0); 65_536])], ExprId(1));
+  assert!(matches!(
+    render_to_string(&manual_65536, &HashMap::new(), &RenderContext::new()),
+    Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit }, .. }) if limit == MAX_EXPR_STACK
+  ));
+  assert!(matches!(
+    render_to_string(&nested_overflow_tpl, &HashMap::new(), &RenderContext::new()),
+    Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit }, .. }) if limit == MAX_EXPR_STACK
+  ));
+
+  // 4. Tight VmLimits::max_allocations rejects heap stack allocation when max_stack > 32, while normal expressions stay on 32-slot fast path.
+  let mut hosts = HostRegistry::new();
+  hosts.insert("zero_slice".into(), HostEntry::Slice(Arc::new(|args| Ok(TemplateValue::Int(if args.is_empty() { 7 } else { -1 })))));
+  hosts.insert("zero_ref".into(), HostEntry::Ref(Arc::new(|args| Ok(TemplateValue::Int(if args.is_empty() { 9 } else { -1 })))));
+  hosts.insert(
+    "sum_slice".into(),
+    HostEntry::Slice(Arc::new(|args| {
+      let sum: i64 = args
+        .iter()
+        .filter_map(|v| match v {
+          TemplateValue::Int(n) => Some(*n),
+          _ => None,
+        })
+        .sum();
+      Ok(TemplateValue::Int(sum))
+    })),
+  );
+  let mut host_ctx = RenderContext::new();
+  host_ctx.hosts = Arc::new(hosts);
+
+  let spill_list_tpl = compile(&format!("{{[{}].length}}", csv_zeros(40)));
+  let spill_call_tpl = compile(&format!("{{sum_slice({})}}", csv_zeros(40)));
+  let mut tight_ctx = host_ctx.clone();
+  tight_ctx.limits.max_allocations = 39;
+  assert!(matches!(render_to_string(&spill_list_tpl, &HashMap::new(), &tight_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 39 }, .. })));
+  assert!(matches!(render_to_string(&spill_call_tpl, &HashMap::new(), &tight_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 39 }, .. })));
+
+  // Normal expressions with max_stack <= 32 stay on the zero-allocation 32-slot fast path.
+  let fast_tpl = compile("{1 + 2 * 3}");
+  let mut tiny_alloc_ctx = RenderContext::new();
+  tiny_alloc_ctx.limits.max_allocations = 1;
+  assert_eq!(render_to_string(&fast_tpl, &HashMap::new(), &tiny_alloc_ctx).unwrap(), "7");
+
+  let small_list_tpl = compile("{[1, 2, 3].length}");
+  let mut small_alloc_ctx = RenderContext::new();
+  small_alloc_ctx.limits.max_allocations = 10;
+  assert_eq!(render_to_string(&small_list_tpl, &HashMap::new(), &small_alloc_ctx).unwrap(), "3");
+
+  // 5. Empty lists [], zero-arg calls f(), and nested lists/calls accumulating stack depth.
+  let nested_ok_tpl =
+    compile("{[].length}|{zero_slice()}|{zero_ref()}|{[1, [2, 3, 4], []].length}|{[1, [2, 3, 4], []][1][2]}|{1 + [10, 20, 30][2]}|{sum_slice([1, 2].length, [3, 4, 5].length, zero_slice())}");
+  assert_eq!(render_to_string(&nested_ok_tpl, &HashMap::new(), &host_ctx).unwrap(), "0|7|9|3|4|31|12");
 }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use cordis_ssr::TemplateValue;
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{BinOp, ExecProgAccess, ExecProgram, ExprInstr, HostEntry, HostRegistry, PropSchema, VmLimits};
+use crate::ir::{BinOp, ExecProgAccess, ExecProgram, ExprInstr, HostEntry, HostRegistry, MAX_EXPR_STACK, PropSchema, VmLimits};
 
 #[inline]
 pub(crate) fn push_i64_str(out: &mut String, v: i64) {
@@ -648,6 +648,36 @@ fn fast_eq(l: &FastVal<'_, '_>, r: &FastVal<'_, '_>, budget: &mut VmBudget, sp: 
   }
 }
 
+#[cold]
+#[inline(never)]
+fn stack_bounds_err(limit: usize, sp: SourceSpan) -> TemplateError {
+  TemplateError::vm(VmErrorKind::DepthExceeded { limit }, sp)
+}
+
+#[inline]
+fn stack_push<'a, 'e>(stack: &mut [FastVal<'a, 'e>], top: &mut usize, val: FastVal<'a, 'e>, sp: SourceSpan) -> Result<(), TemplateError> {
+  let limit = stack.len().min(MAX_EXPR_STACK);
+  let slot = stack.get_mut(*top).ok_or_else(|| stack_bounds_err(limit, sp))?;
+  *slot = val;
+  *top += 1;
+  Ok(())
+}
+
+#[inline]
+fn stack_top_mut<'a, 'e, 's>(stack: &'s mut [FastVal<'a, 'e>], top: usize, sp: SourceSpan) -> Result<&'s mut FastVal<'a, 'e>, TemplateError> {
+  let limit = stack.len().min(MAX_EXPR_STACK);
+  top.checked_sub(1).and_then(|i| stack.get_mut(i)).ok_or_else(|| stack_bounds_err(limit, sp))
+}
+
+#[inline]
+fn stack_pop<'a, 'e>(stack: &mut [FastVal<'a, 'e>], top: &mut usize, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
+  let limit = stack.len().min(MAX_EXPR_STACK);
+  let idx = top.checked_sub(1).ok_or_else(|| stack_bounds_err(limit, sp))?;
+  let slot = stack.get_mut(idx).ok_or_else(|| stack_bounds_err(limit, sp))?;
+  *top = idx;
+  Ok(std::mem::replace(slot, FastVal::Null))
+}
+
 pub(crate) fn eval_expr_prog<'a, 'e>(
   prog: &'a ExecProgram, prog_idx: u32, env: &'e EvalEnv<'a, 'e>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan, precharged: bool,
 ) -> Result<FastVal<'a, 'e>, TemplateError>
@@ -663,6 +693,10 @@ where
     let mut stack: [FastVal<'a, 'e>; 32] = [const { FastVal::Null }; 32];
     eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
   } else {
+    if max_stack as usize > MAX_EXPR_STACK {
+      return Err(stack_bounds_err(MAX_EXPR_STACK, sp));
+    }
+    budget.charge_alloc(max_stack as usize, sp)?;
     let mut stack = Vec::with_capacity(max_stack as usize);
     stack.resize_with(max_stack as usize, || FastVal::Null);
     eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
@@ -679,50 +713,32 @@ where
   let mut pc = 0usize;
   while pc < instrs.len() {
     match instrs[pc] {
-      ExprInstr::PushInt(n) => {
-        stack[top] = FastVal::Int(n);
-        top += 1;
-      }
-      ExprInstr::PushFloat(f) => {
-        stack[top] = FastVal::Float(f);
-        top += 1;
-      }
-      ExprInstr::PushBool(b) => {
-        stack[top] = FastVal::Bool(b);
-        top += 1;
-      }
-      ExprInstr::PushNull => {
-        stack[top] = FastVal::Null;
-        top += 1;
-      }
-      ExprInstr::PushStr { off, len } => {
-        stack[top] = FastVal::Str(prog.pool_str(off, len));
-        top += 1;
-      }
-      ExprInstr::PushConst(idx) => {
-        stack[top] = FastVal::from_borrowed(prog.const_val(idx));
-        top += 1;
-      }
+      ExprInstr::PushInt(n) => stack_push(stack, &mut top, FastVal::Int(n), sp)?,
+      ExprInstr::PushFloat(f) => stack_push(stack, &mut top, FastVal::Float(f), sp)?,
+      ExprInstr::PushBool(b) => stack_push(stack, &mut top, FastVal::Bool(b), sp)?,
+      ExprInstr::PushNull => stack_push(stack, &mut top, FastVal::Null, sp)?,
+      ExprInstr::PushStr { off, len } => stack_push(stack, &mut top, FastVal::Str(prog.pool_str(off, len)), sp)?,
+      ExprInstr::PushConst(idx) => stack_push(stack, &mut top, FastVal::from_borrowed(prog.const_val(idx)), sp)?,
       ExprInstr::LoadLocal(slot) => {
-        stack[top] = match env.get_slot(slot) {
+        let v = match env.get_slot(slot) {
           SlotVal::Int(n) => FastVal::Int(n),
           SlotVal::Ref(v) => FastVal::from_local(v),
           SlotVal::Empty => FastVal::Null,
         };
-        top += 1;
+        stack_push(stack, &mut top, v, sp)?;
       }
       ExprInstr::LoadLocalField { slot, field_off, field_len } => {
         let field = prog.pool_str(field_off, field_len);
-        stack[top] = match env.get_slot(slot) {
+        let v = match env.get_slot(slot) {
           SlotVal::Ref(TemplateValue::Map(m)) => m.get(field).map_or(FastVal::Null, FastVal::from_local),
           SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => FastVal::Null,
           SlotVal::Ref(v) => fast_field(FastVal::from_local(v), field, sp)?,
           SlotVal::Int(n) => fast_field(FastVal::Int(n), field, sp)?,
         };
-        top += 1;
+        stack_push(stack, &mut top, v, sp)?;
       }
       ExprInstr::LoadPropsMap => {
-        stack[top] = if let Some(v) = env.get_prop("props") {
+        let v = if let Some(v) = env.get_prop("props") {
           FastVal::from_borrowed(v)
         } else {
           let (mut total, limit) = (1usize, budget.remaining_alloc());
@@ -738,32 +754,34 @@ where
           });
           FastVal::Owned(TemplateValue::Map(merged))
         };
-        top += 1;
+        stack_push(stack, &mut top, v, sp)?;
       }
       ExprInstr::LoadPropField { field_off, field_len, check_props_key } => {
         let field = prog.pool_str(field_off, field_len);
-        stack[top] = if check_props_key && let Some(pv) = env.get_prop("props") {
+        let v = if check_props_key && let Some(pv) = env.get_prop("props") {
           budget.check_depth(1, sp)?;
           budget.charge_fuel(1, sp)?;
           fast_field(FastVal::from_borrowed(pv), field, sp)?
         } else {
           env.get_prop(field).map_or(FastVal::Null, FastVal::from_borrowed)
         };
-        top += 1;
+        stack_push(stack, &mut top, v, sp)?;
       }
       ExprInstr::Field { field_off, field_len } => {
-        let base = std::mem::replace(&mut stack[top - 1], FastVal::Null);
-        stack[top - 1] = fast_field(base, prog.pool_str(field_off, field_len), sp)?;
+        let slot = stack_top_mut(stack, top, sp)?;
+        let base = std::mem::replace(slot, FastVal::Null);
+        *slot = fast_field(base, prog.pool_str(field_off, field_len), sp)?;
       }
       ExprInstr::Index => {
-        let idx = std::mem::replace(&mut stack[top - 1], FastVal::Null);
-        let base = std::mem::replace(&mut stack[top - 2], FastVal::Null);
-        top -= 1;
-        stack[top - 1] = fast_index(base, &idx, sp)?;
+        let idx = stack_pop(stack, &mut top, sp)?;
+        let slot = stack_top_mut(stack, top, sp)?;
+        let base = std::mem::replace(slot, FastVal::Null);
+        *slot = fast_index(base, &idx, sp)?;
       }
       ExprInstr::PropIndex => {
-        let idx = std::mem::replace(&mut stack[top - 1], FastVal::Null);
-        stack[top - 1] = if let Some(pv) = env.get_prop("props") {
+        let slot = stack_top_mut(stack, top, sp)?;
+        let idx = std::mem::replace(slot, FastVal::Null);
+        *slot = if let Some(pv) = env.get_prop("props") {
           budget.check_depth(1, sp)?;
           budget.charge_fuel(1, sp)?;
           fast_index(FastVal::from_borrowed(pv), &idx, sp)?
@@ -775,21 +793,22 @@ where
         };
       }
       ExprInstr::Not => {
-        let b = !stack[top - 1].is_truthy();
-        stack[top - 1] = FastVal::Bool(b);
+        let slot = stack_top_mut(stack, top, sp)?;
+        *slot = FastVal::Bool(!slot.is_truthy());
       }
       ExprInstr::Neg => {
-        stack[top - 1] = match &stack[top - 1] {
+        let slot = stack_top_mut(stack, top, sp)?;
+        *slot = match slot {
           FastVal::Int(n) => FastVal::Int(n.checked_neg().ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer negation overflow".into()), sp))?),
           FastVal::Float(f) => FastVal::Float(-*f),
           o => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot negate {}", o.type_name())), sp)),
         };
       }
       ExprInstr::Bin(op) => {
-        let r = std::mem::replace(&mut stack[top - 1], FastVal::Null);
-        let l = std::mem::replace(&mut stack[top - 2], FastVal::Null);
-        top -= 1;
-        stack[top - 1] = match (op, &l, &r) {
+        let r = stack_pop(stack, &mut top, sp)?;
+        let slot = stack_top_mut(stack, top, sp)?;
+        let l = std::mem::replace(slot, FastVal::Null);
+        *slot = match (op, &l, &r) {
           (BinOp::Add, FastVal::Int(a), FastVal::Int(b)) => FastVal::Int(a.checked_add(*b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer addition overflow".into()), sp))?),
           (BinOp::Sub, FastVal::Int(a), FastVal::Int(b)) => FastVal::Int(a.checked_sub(*b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer subtraction overflow".into()), sp))?),
           (BinOp::Mul, FastVal::Int(a), FastVal::Int(b)) => {
@@ -852,19 +871,19 @@ where
         };
       }
       ExprInstr::JumpIfFalse { target } => {
-        let cond = std::mem::replace(&mut stack[top - 1], FastVal::Null);
-        top -= 1;
+        let cond = stack_pop(stack, &mut top, sp)?;
         if !cond.is_truthy() {
           pc = target as usize;
           continue;
         }
       }
       ExprInstr::ShortCircuit { is_or, target } => {
-        if stack[top - 1].is_truthy() == is_or {
+        let slot = stack_top_mut(stack, top, sp)?;
+        if slot.is_truthy() == is_or {
           pc = target as usize;
           continue;
         }
-        stack[top - 1] = FastVal::Null;
+        *slot = FastVal::Null;
         top -= 1;
       }
       ExprInstr::Jump { target } => {
@@ -886,17 +905,19 @@ where
         let name = prog.pool_str(name_off, name_len);
         let entry = hosts.get(name).ok_or_else(|| TemplateError::vm(VmErrorKind::UnknownHostFunction(name.to_owned()), sp))?;
         let n = argc as usize;
-        let base = top - n;
+        let limit = stack.len().min(MAX_EXPR_STACK);
+        let base = top.checked_sub(n).ok_or_else(|| stack_bounds_err(limit, sp))?;
+        let args_slice = stack.get_mut(base..top).ok_or_else(|| stack_bounds_err(limit, sp))?;
         let out = match entry {
           HostEntry::Slice(func) => match n {
             0 => func(&[]),
             1 => {
-              let v = std::mem::replace(&mut stack[base], FastVal::Null).into_cow();
+              let v = std::mem::replace(&mut args_slice[0], FastVal::Null).into_cow();
               func(std::slice::from_ref(v.as_ref()))
             }
             _ => {
               let mut evaluated = Vec::with_capacity(n);
-              for item in &mut stack[base..top] {
+              for item in args_slice {
                 let v = std::mem::replace(item, FastVal::Null);
                 evaluated.push(v.into_owned_budgeted(budget, sp)?);
               }
@@ -907,7 +928,7 @@ where
             0 => func(&[]),
             n if n <= 8 => {
               let mut vals: [Cow<'_, TemplateValue>; 8] = [const { Cow::Borrowed(&TemplateValue::Null) }; 8];
-              for (dst, item) in vals.iter_mut().zip(&mut stack[base..top]) {
+              for (dst, item) in vals.iter_mut().zip(args_slice) {
                 *dst = std::mem::replace(item, FastVal::Null).into_cow();
               }
               let mut refs: [&TemplateValue; 8] = [&TemplateValue::Null; 8];
@@ -917,7 +938,7 @@ where
               func(&refs[..n])
             }
             _ => {
-              let vals: Vec<_> = stack[base..top].iter_mut().map(|item| std::mem::replace(item, FastVal::Null).into_cow()).collect();
+              let vals: Vec<_> = args_slice.iter_mut().map(|item| std::mem::replace(item, FastVal::Null).into_cow()).collect();
               let refs: Vec<&TemplateValue> = vals.iter().map(Cow::as_ref).collect();
               func(&refs)
             }
@@ -926,26 +947,29 @@ where
         .map_err(|m| TemplateError::vm(VmErrorKind::HostCallFailed(m), sp))?;
         budget.check_cancelled(sp)?;
         budget.charge_alloc(out.alloc_weight_capped(budget.remaining_alloc()), sp)?;
-        top = base + 1;
-        stack[base] = FastVal::from_owned(out);
+        top = base;
+        stack_push(stack, &mut top, FastVal::from_owned(out), sp)?;
       }
       ExprInstr::MakeList(count) => {
         let n = count as usize;
-        let base = top - n;
+        let limit = stack.len().min(MAX_EXPR_STACK);
+        let base = top.checked_sub(n).ok_or_else(|| stack_bounds_err(limit, sp))?;
+        let items_slice = stack.get_mut(base..top).ok_or_else(|| stack_bounds_err(limit, sp))?;
         let mut out = Vec::with_capacity(n);
-        for item in &mut stack[base..top] {
+        for item in items_slice {
           let v = std::mem::replace(item, FastVal::Null);
           out.push(v.into_owned_budgeted(budget, sp)?);
         }
         budget.charge_alloc(out.len().max(1), sp)?;
-        top = base + 1;
-        stack[base] = FastVal::Owned(TemplateValue::List(out));
+        top = base;
+        stack_push(stack, &mut top, FastVal::Owned(TemplateValue::List(out)), sp)?;
       }
       ExprInstr::OobErr(id) => return Err(expr_oob_err(id)),
+      ExprInstr::StackOverflowErr => return Err(stack_bounds_err(MAX_EXPR_STACK, sp)),
     }
     pc += 1;
   }
-  Ok(std::mem::replace(&mut stack[0], FastVal::Null))
+  Ok(stack.first_mut().map_or(FastVal::Null, |slot| std::mem::replace(slot, FastVal::Null)))
 }
 
 const STR_CMP_CHUNK: usize = 64;

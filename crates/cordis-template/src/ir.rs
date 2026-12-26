@@ -13,6 +13,8 @@ pub(crate) const DEFAULT_SLOT: &str = "default";
 pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v4\0";
 pub(crate) const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
+pub const MAX_EXPR_ARITY: usize = 1024;
+pub const MAX_EXPR_STACK: usize = 2048;
 
 pub type PropSchema = BTreeMap<String, Option<TemplateValue>>;
 pub type ComponentLibrary = HashMap<String, Arc<CompiledTemplate>>;
@@ -285,6 +287,7 @@ pub(crate) enum ExprInstr {
   Jump { target: u32 },
   BranchGuard { fuel: u32, max_depth: u16 },
   OobErr(u32),
+  StackOverflowErr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,21 +631,33 @@ impl ExecProgram {
       exprs: &'a [ExprNode],
       prog: &'a mut ExecProgram,
       instrs: Vec<ExprInstr>,
-      cur_stack: u16,
-      max_stack: u16,
+      cur_stack: usize,
+      max_stack: usize,
+      overflowed: bool,
     }
     impl ExprBuilder<'_> {
-      fn push_stack(&mut self, n: u16) {
-        self.cur_stack = self.cur_stack.saturating_add(n);
-        if self.cur_stack > self.max_stack {
-          self.max_stack = self.cur_stack;
+      fn push_stack(&mut self, n: usize) {
+        match self.cur_stack.checked_add(n) {
+          Some(next) if next <= MAX_EXPR_STACK => {
+            self.cur_stack = next;
+            if next > self.max_stack {
+              self.max_stack = next;
+            }
+          }
+          _ => self.overflowed = true,
         }
       }
-      fn pop_stack(&mut self, n: u16) {
-        self.cur_stack = self.cur_stack.saturating_sub(n);
+      fn pop_stack(&mut self, n: usize) {
+        match self.cur_stack.checked_sub(n) {
+          Some(next) => self.cur_stack = next,
+          None => self.overflowed = true,
+        }
       }
       fn emit(&mut self, id: ExprId, depth: u16) -> (u32, u16) {
         let d = depth.saturating_add(1);
+        if self.overflowed {
+          return (1, d);
+        }
         let Some(node) = self.exprs.get(id.0 as usize) else {
           self.push_stack(1);
           self.instrs.push(ExprInstr::OobErr(id.0));
@@ -778,11 +793,14 @@ impl ExecProgram {
               let mut arg_depth = d;
               for &arg in args {
                 let (af, ad) = self.emit(arg, d);
+                if self.overflowed {
+                  return (1, d);
+                }
                 arg_fuel = arg_fuel.saturating_add(af);
                 arg_depth = arg_depth.max(ad);
               }
               self.instrs[guard_pos] = ExprInstr::BranchGuard { fuel: arg_fuel, max_depth: arg_depth };
-              self.pop_stack((args.len() - 1) as u16);
+              self.pop_stack(args.len() - 1);
               self.instrs.push(ExprInstr::Call { name_off, name_len, argc: args.len() as u32 });
               (1, d)
             }
@@ -792,13 +810,16 @@ impl ExecProgram {
             let mut md = d;
             for &item in items {
               let (f, id_d) = self.emit(item, d);
+              if self.overflowed {
+                return (1, d);
+              }
               fuel = fuel.saturating_add(f);
               md = md.max(id_d);
             }
             if items.is_empty() {
               self.push_stack(1);
             } else {
-              self.pop_stack((items.len() - 1) as u16);
+              self.pop_stack(items.len() - 1);
             }
             self.instrs.push(ExprInstr::MakeList(items.len() as u32));
             (fuel, md)
@@ -806,9 +827,10 @@ impl ExecProgram {
         }
       }
     }
-    let mut b = ExprBuilder { exprs, prog: self, instrs: Vec::with_capacity(16), cur_stack: 0, max_stack: 0 };
+    let mut b = ExprBuilder { exprs, prog: self, instrs: Vec::with_capacity(16), cur_stack: 0, max_stack: 0, overflowed: false };
     let (static_fuel, max_depth) = b.emit(root, 0);
-    let (instrs, max_stack) = (b.instrs, b.max_stack.max(1));
+    let (instrs, static_fuel, max_depth, max_stack) =
+      if b.overflowed || b.max_stack > MAX_EXPR_STACK { (vec![ExprInstr::StackOverflowErr], 1, 1, 1) } else { (b.instrs, static_fuel, max_depth, b.max_stack.max(1) as u16) };
     let start = self.expr_instrs.len() as u32;
     self.expr_instrs.extend(instrs);
     let end = self.expr_instrs.len() as u32;
@@ -1190,15 +1212,18 @@ impl CompiledTemplate {
         check_id(expr_id)?;
       }
     }
-    // Validate expr arena DAG acyclicity, child bounds, and max_depth.
+    // Validate expr arena DAG acyclicity, child bounds, arity, max_depth, and peak stack depth.
     // Fast path: compiler always emits exprs in topological order (child.0 < idx).
     let mut has_host_call = false;
     let mut expr_lit_bytes = 0usize;
     let mut stack_depths = [0u16; 64];
+    let mut stack_peaks = [0u16; 64];
     let use_stack = len <= stack_depths.len() && max_depth < u16::MAX as usize;
     let mut heap_depths: Vec<u32> = if use_stack { Vec::new() } else { vec![0u32; len] };
+    let mut heap_peaks: Vec<u16> = if use_stack { Vec::new() } else { vec![0u16; len] };
     let mut topo_ok = true;
     for (idx, node) in self.exprs.iter().enumerate() {
+      check_expr_arity(node)?;
       match node {
         ExprNode::Call { .. } => has_host_call = true,
         ExprNode::Literal(TemplateValue::String(s)) => expr_lit_bytes = expr_lit_bytes.saturating_add(s.len()),
@@ -1229,10 +1254,13 @@ impl CompiledTemplate {
           if d as usize > max_depth {
             return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max_depth }, SourceSpan::default()));
           }
+          let peak = expr_node_peak_stack(node, |cid| usize::from(if use_stack { stack_peaks[cid.0 as usize] } else { heap_peaks[cid.0 as usize] }))?;
           if use_stack {
             stack_depths[idx] = d as u16;
+            stack_peaks[idx] = peak;
           } else {
             heap_depths[idx] = d;
+            heap_peaks[idx] = peak;
           }
         }
       }
@@ -1241,6 +1269,7 @@ impl CompiledTemplate {
       // Fallback: iterative 3-color DFS for out-of-order or cyclic DAGs.
       let mut state = vec![0u8; len];
       let mut depths = vec![0u32; len];
+      let mut peaks = vec![0u16; len];
       let mut stack: Vec<(usize, bool)> = Vec::new();
       for root in 0..len {
         if state[root] != 0 {
@@ -1257,6 +1286,7 @@ impl CompiledTemplate {
             if d as usize > max_depth {
               return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max_depth }, SourceSpan::default()));
             }
+            peaks[idx] = expr_node_peak_stack(&self.exprs[idx], |cid| usize::from(peaks[cid.0 as usize]))?;
             depths[idx] = d;
             state[idx] = 2;
             continue;
@@ -1294,6 +1324,34 @@ impl CompiledTemplate {
     self.exec = ExecSlot::default();
     Ok(())
   }
+}
+
+fn check_expr_arity(node: &ExprNode) -> Result<(), TemplateError> {
+  match node {
+    ExprNode::Call { args, .. } | ExprNode::List(args) if args.len() > MAX_EXPR_ARITY => Err(TemplateError::Codec(format!("expression arity {} exceeds maximum of {MAX_EXPR_ARITY}", args.len()))),
+    _ => Ok(()),
+  }
+}
+
+fn expr_node_peak_stack(node: &ExprNode, child_peak: impl Fn(ExprId) -> usize) -> Result<u16, TemplateError> {
+  let peak = match node {
+    ExprNode::Literal(_) | ExprNode::Local(_) | ExprNode::Var(_) | ExprNode::PropsMap | ExprNode::PropField(_) => 1,
+    ExprNode::PropIndex(a) | ExprNode::Field(a, _) | ExprNode::Not(a) | ExprNode::Neg(a) => child_peak(*a).max(1),
+    ExprNode::Binary { op: BinOp::Or | BinOp::And, left, right } => child_peak(*left).max(child_peak(*right)).max(1),
+    ExprNode::Index(a, b) | ExprNode::Binary { left: a, right: b, .. } => child_peak(*a).max(child_peak(*b).saturating_add(1)).max(1),
+    ExprNode::Ternary { cond, then_expr, else_expr } => child_peak(*cond).max(child_peak(*then_expr)).max(child_peak(*else_expr)).max(1),
+    ExprNode::Call { args, .. } | ExprNode::List(args) => {
+      let mut p = 1usize;
+      for (i, &arg) in args.iter().enumerate() {
+        p = p.max(i.saturating_add(child_peak(arg)));
+      }
+      p
+    }
+  };
+  if peak > MAX_EXPR_STACK {
+    return Err(TemplateError::Codec(format!("expression stack depth {peak} exceeds maximum of {MAX_EXPR_STACK}")));
+  }
+  Ok(peak as u16)
 }
 
 fn for_each_expr_child(node: &ExprNode, mut f: impl FnMut(ExprId)) {
