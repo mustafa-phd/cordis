@@ -855,10 +855,10 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
   let Some(raw) = decl.get("inject") else { return Ok(Inject::empty()) };
   let mut inject = Inject::empty();
   match raw {
-    ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(normalize_service_alias(n).to_owned()),
+    ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(normalize_service_alias(n)),
     ConfigValue::Array(items) => {
       for n in items.iter().filter_map(ConfigValue::as_str).filter(|s| !s.is_empty()) {
-        inject = inject.with_name(normalize_service_alias(n).to_owned());
+        inject = inject.with_name(normalize_service_alias(n));
       }
     }
     ConfigValue::Object(entries) => {
@@ -870,8 +870,8 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
         let optional = matches!(raw_spec, ConfigValue::Object(_) if matches!(raw_spec.get("required"), Some(ConfigValue::Bool(false))));
         match raw_spec {
           ConfigValue::Bool(false) | ConfigValue::Null => {}
-          ConfigValue::Bool(true) => inject = inject.with_name(canon.to_owned()),
-          ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => inject = inject.optional_name(canon.to_owned()),
+          ConfigValue::Bool(true) => inject = inject.with_name(canon),
+          ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => inject = inject.optional_name(canon),
           other if svc == Fs::NAME => inject = add_inject_meta(inject, optional, svc.clone(), parse_fs_intercept(other)?),
           other if svc == TEMPLATE_SERVICE_NAME || svc == "template" => {
             #[cfg(feature = "template")]
