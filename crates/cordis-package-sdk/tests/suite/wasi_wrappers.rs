@@ -306,3 +306,89 @@ fn wasi_cloud_native_unsupported_and_types() {
   assert!(matches!(cas_err, kv::CasError::StoreError(kv::KvError::AccessDenied)));
   assert_eq!(cas_err.to_string(), "key-value store access denied");
 }
+
+#[test]
+fn wasi_http_request_constructors_parse_full_urls_and_edge_cases() {
+  // HTTP & HTTPS full URLs with paths and queries across method constructors
+  let get_req = Request::get("http://api.example.com:8080/v1/items?limit=10&sort=asc");
+  assert_eq!(get_req.method(), &Method::Get);
+  assert_eq!(get_req.scheme_ref(), Some(&Scheme::Http));
+  assert_eq!(get_req.authority_str(), Some("api.example.com:8080"));
+  assert_eq!(get_req.path_with_query(), "/v1/items?limit=10&sort=asc");
+
+  let post_req = Request::post("https://secure.example.test/submit");
+  assert_eq!(post_req.method(), &Method::Post);
+  assert_eq!(post_req.scheme_ref(), Some(&Scheme::Https));
+  assert_eq!(post_req.authority_str(), Some("secure.example.test"));
+  assert_eq!(post_req.path_with_query(), "/submit");
+
+  // Uppercase & mixed-case schemes, plus custom RFC 3986 schemes
+  let upper = Request::put("HTTPS://Example.COM/Upper");
+  assert_eq!(upper.scheme_ref(), Some(&Scheme::Https));
+  assert_eq!(upper.authority_str(), Some("Example.COM"));
+  assert_eq!(upper.path_with_query(), "/Upper");
+
+  let upper_http = Request::delete("HtTp://host.local/x");
+  assert_eq!(upper_http.scheme_ref(), Some(&Scheme::Http));
+  assert_eq!(upper_http.authority_str(), Some("host.local"));
+  assert_eq!(upper_http.path_with_query(), "/x");
+
+  let custom = Request::patch("Custom+v1.2-beta://svc.internal/rpc?a=1");
+  assert_eq!(custom.scheme_ref(), Some(&Scheme::Other(String::from("custom+v1.2-beta"))));
+  assert_eq!(custom.authority_str(), Some("svc.internal"));
+  assert_eq!(custom.path_with_query(), "/rpc?a=1");
+
+  // Host-only URL defaults path to "/"
+  let host_only = Request::head("https://host-only.test");
+  assert_eq!(host_only.scheme_ref(), Some(&Scheme::Https));
+  assert_eq!(host_only.authority_str(), Some("host-only.test"));
+  assert_eq!(host_only.path_with_query(), "/");
+
+  // Query-only remainder prepends "/"
+  let query_only = Request::options("http://host.test?k=v&x=1");
+  assert_eq!(query_only.scheme_ref(), Some(&Scheme::Http));
+  assert_eq!(query_only.authority_str(), Some("host.test"));
+  assert_eq!(query_only.path_with_query(), "/?k=v&x=1");
+
+  // IPv6 bracketed authority with port
+  let ipv6 = Request::get("http://[::1]:8080/health?ok=1");
+  assert_eq!(ipv6.scheme_ref(), Some(&Scheme::Http));
+  assert_eq!(ipv6.authority_str(), Some("[::1]:8080"));
+  assert_eq!(ipv6.path_with_query(), "/health?ok=1");
+
+  let ipv6_host_only = Request::get("https://[2001:db8::1]");
+  assert_eq!(ipv6_host_only.scheme_ref(), Some(&Scheme::Https));
+  assert_eq!(ipv6_host_only.authority_str(), Some("[2001:db8::1]"));
+  assert_eq!(ipv6_host_only.path_with_query(), "/");
+
+  // Fragment stripping (with path, query-only, and host-only)
+  let frag_path = Request::get("https://example.test/docs/guide?v=2#section-1");
+  assert_eq!(frag_path.path_with_query(), "/docs/guide?v=2");
+  let frag_host = Request::get("https://example.test#top");
+  assert_eq!(frag_host.authority_str(), Some("example.test"));
+  assert_eq!(frag_host.path_with_query(), "/");
+  let frag_query = Request::get("https://example.test?a=1#frag");
+  assert_eq!(frag_query.path_with_query(), "/?a=1");
+
+  // Relative paths & empty input keep O(1) pass-through with scheme=None, authority=None
+  for rel in ["/", "/api/v1?x=1", ""] {
+    let r = Request::get(rel);
+    assert_eq!(r.scheme_ref(), None);
+    assert_eq!(r.authority_str(), None);
+    assert_eq!(r.path_with_query(), rel);
+  }
+
+  // Explicit .scheme(...) and .authority(...) overrides win over parsed values
+  let overridden = Request::post("http://old.test/path").scheme(Scheme::Https).authority("new.test:443");
+  assert_eq!(overridden.scheme_ref(), Some(&Scheme::Https));
+  assert_eq!(overridden.authority_str(), Some("new.test:443"));
+  assert_eq!(overridden.path_with_query(), "/path");
+
+  // Malformed inputs (empty authority, invalid scheme chars, missing "//") stay unparsed
+  for bad in ["https:///path", "http://", "http://?k=v", "http://#frag", "1http://host/path", "ht_tp://host/path", "http:/single-slash", "just-a-path"] {
+    let r = Request::new(Method::Get, bad);
+    assert_eq!(r.scheme_ref(), None, "malformed input {bad:?} must not parse scheme");
+    assert_eq!(r.authority_str(), None, "malformed input {bad:?} must not parse authority");
+    assert_eq!(r.path_with_query(), bad, "malformed input {bad:?} must stay verbatim");
+  }
+}

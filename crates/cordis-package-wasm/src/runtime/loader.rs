@@ -389,15 +389,32 @@ impl WasmPluginLoader {
     Self::verify_manifest_signature_with_store(&store, m, digest, env, md).is_ok()
   }
 
+  #[inline]
+  fn resolve_canonical_plugin_name<'a>(manifest_name: &'a str, compiled_name: &'a str, manifest_sig_verified: bool) -> &'a str {
+    let trimmed_manifest = manifest_name.trim();
+    let trimmed_compiled = compiled_name.trim();
+    if !trimmed_manifest.is_empty() && (manifest_sig_verified || trimmed_manifest == trimmed_compiled) { trimmed_manifest } else { trimmed_compiled }
+  }
+
   pub fn resolve_manifest_inject(&self, m: &WasmPluginManifest) -> Inject {
+    self.resolve_manifest_inject_for_plugin(m, None)
+  }
+
+  /// Resolves the allowed [`Inject`] set for `m` under the loader's capability ceiling,
+  /// applying the verified canonical plugin identity rule when a host-supplied `compiled_name` is provided.
+  pub fn resolve_manifest_inject_for_plugin(&self, m: &WasmPluginManifest, compiled_name: Option<&str>) -> Inject {
     if m.inject.is_empty() {
       return Inject::default();
     }
     let allowed = match &self.capability_ceiling {
       WasmCapabilityCeilingPolicy::Allowlist(ceiling) => ceiling.allowed_inject(),
       WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
-        let sig_invalid = m.signature.is_some() && !self.manifest_signature_eligible_for_passthrough(m);
-        let key = m.name.trim();
+        let sig_verified = m.signature.is_some() && self.manifest_signature_eligible_for_passthrough(m);
+        let sig_invalid = m.signature.is_some() && !sig_verified;
+        let key = match compiled_name {
+          Some(host_label) => Self::resolve_canonical_plugin_name(&m.name, host_label, sig_verified),
+          None => m.name.trim(),
+        };
         let ceiling = if sig_invalid || key.is_empty() { default } else { ceilings.get(key).unwrap_or(default) };
         ceiling.allowed_inject()
       }
@@ -788,40 +805,31 @@ impl WasmPluginLoader {
   /// Compiles a WASM plugin from bytes or a `.wasm` file with optional signature envelope, manifest, and skip-if-digest caching.
   pub async fn compile(&self, source: WasmSource, options: CompileOptions) -> Result<Option<CompiledWasmPlugin>, WasmHostError> {
     const INLINE_PREPARE_MAX_BYTES: usize = 256 * 1024;
-    if self.trust_policy != WasmTrustPolicy::Strict
-      && options.envelope.is_none()
-      && options.manifest.is_none()
-      && let WasmSource::Bytes { ref name, ref bytes } = source
-      && bytes.len() <= INLINE_PREPARE_MAX_BYTES
-    {
-      self.check_wasm_bytes_len(name, bytes)?;
-      let digest = blake3_hash(bytes);
-      if options.skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
-        return Ok(None);
-      }
-      if let Some(c) = self.lookup_cached_component(&digest) {
-        let WasmSource::Bytes { name, .. } = source else {
+    let source = match source {
+      WasmSource::Bytes { name, bytes } if self.trust_policy != WasmTrustPolicy::Strict && options.envelope.is_none() && options.manifest.is_none() && bytes.len() <= INLINE_PREPARE_MAX_BYTES => {
+        self.check_wasm_bytes_len(&name, &bytes)?;
+        let digest = blake3_hash(&bytes);
+        if options.skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
           return Ok(None);
-        };
+        }
         let trust_store_epoch = self.trust_store_epoch.load(Ordering::Acquire);
-        return Ok(Some(CompiledWasmPlugin { name, digest, signer_key_id: None, verified_manifest_digest: None, verified_manifest_envelope: None, trust_store_epoch, plugin_pre: c.plugin_pre }));
+        if let Some(c) = self.lookup_cached_component(&digest) {
+          return Ok(Some(CompiledWasmPlugin { name, digest, signer_key_id: None, verified_manifest_digest: None, verified_manifest_envelope: None, trust_store_epoch, plugin_pre: c.plugin_pre }));
+        }
+        return self
+          .compile_verified_bytes_async_inner(PreparedWasmModule {
+            bytes,
+            meta: PreparedWasmMeta { name, digest, signer: None, verified_manifest_digest: None, verified_manifest_envelope: None, trust_store_epoch },
+          })
+          .await
+          .map(Some);
       }
-      let WasmSource::Bytes { name, bytes } = source else {
-        return Ok(None);
-      };
-      let trust_store_epoch = self.trust_store_epoch.load(Ordering::Acquire);
-      return self
-        .compile_verified_bytes_async_inner(PreparedWasmModule {
-          bytes,
-          meta: PreparedWasmMeta { name, digest, signer: None, verified_manifest_digest: None, verified_manifest_envelope: None, trust_store_epoch },
-        })
-        .await
-        .map(Some);
-    }
+      other => other,
+    };
     let run_inline = matches!(&source, WasmSource::Bytes { bytes, .. } if bytes.len() <= INLINE_PREPARE_MAX_BYTES)
       && self.trust_policy != WasmTrustPolicy::Strict
       && options.envelope.is_none()
-      && options.manifest.as_ref().is_none_or(|m| m.signature.is_none());
+      && options.manifest.as_ref().is_some_and(|m| m.signature.is_none());
     let prepared = if run_inline {
       self.prepare_input(source, options)?
     } else {
@@ -921,9 +929,9 @@ impl WasmPluginLoader {
     let limits = self.resolve_manifest_limits(m)?;
     let wasi = self.resolve_manifest_wasi_policy_with_limits(m, &limits)?;
     let fs_root = self.resolve_manifest_fs_root(m)?;
-    let effective_name = if manifest_sig_verified && !trimmed_m_name.is_empty() { trimmed_m_name } else { trimmed_compiled_name };
+    let canonical_name = Self::resolve_canonical_plugin_name(trimmed_m_name, trimmed_compiled_name, manifest_sig_verified);
     let trust_verified = compiled.signer_key_id().is_some() && (!m.has_policy_overrides() || manifest_sig_verified);
-    let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, effective_name, trust_verified);
+    let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, canonical_name, trust_verified);
     let schema = m.config_schema.clone().map(Arc::new);
     let inject = if !options.inject.names().is_empty() {
       options.inject
@@ -932,8 +940,8 @@ impl WasmPluginLoader {
     } else {
       Inject::from_names(caps.allowed_inject().iter().cloned())
     };
-    if manifest_sig_verified && !trimmed_m_name.is_empty() {
-      compiled.name = trimmed_m_name.to_owned();
+    if canonical_name != compiled.name() {
+      compiled.name = canonical_name.to_owned();
     }
     Ok(self.build_component(compiled, inject, limits, wasi, fs_root, caps, CapabilitySource::Manifest, schema, options.observer))
   }

@@ -377,9 +377,71 @@ pub struct Request {
   pub body: Vec<u8>,
 }
 
+/// Single-pass O(N) `#![no_std]` URL parser splitting absolute URLs into `(scheme, authority, path_with_query)`.
+/// Returns `(None, None, input)` in O(1) when `input` is empty or starts with `/`.
+/// Leaves malformed URLs (invalid scheme or empty authority) unparsed so host validation rejects them.
+fn parse_request_target(input: String) -> (Option<Scheme>, Option<String>, String) {
+  let bytes = input.as_bytes();
+  if bytes.is_empty() || bytes[0] == b'/' || !bytes[0].is_ascii_alphabetic() {
+    return (None, None, input);
+  }
+  let mut i = 1usize;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if b == b':' {
+      break;
+    }
+    if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.') {
+      return (None, None, input);
+    }
+    i += 1;
+  }
+  if i + 2 >= bytes.len() || bytes[i] != b':' || bytes[i + 1] != b'/' || bytes[i + 2] != b'/' {
+    return (None, None, input);
+  }
+  let scheme_str = &input[..i];
+  let auth_start = i + 3;
+  let mut j = auth_start;
+  while j < bytes.len() {
+    let b = bytes[j];
+    if b == b'/' || b == b'?' || b == b'#' {
+      break;
+    }
+    j += 1;
+  }
+  if j == auth_start {
+    return (None, None, input);
+  }
+  let scheme = if scheme_str.eq_ignore_ascii_case("http") {
+    Scheme::Http
+  } else if scheme_str.eq_ignore_ascii_case("https") {
+    Scheme::Https
+  } else {
+    Scheme::Other(scheme_str.to_ascii_lowercase())
+  };
+  let authority = String::from(&input[auth_start..j]);
+  let mut end = j;
+  while end < bytes.len() && bytes[end] != b'#' {
+    end += 1;
+  }
+  let rem = &input[j..end];
+  let path_with_query = if rem.is_empty() {
+    String::from("/")
+  } else if rem.as_bytes()[0] == b'?' {
+    let mut s = String::with_capacity(rem.len() + 1);
+    s.push('/');
+    s.push_str(rem);
+    s
+  } else {
+    String::from(rem)
+  };
+  (Some(scheme), Some(authority), path_with_query)
+}
+
 impl Request {
   pub fn new(method: Method, path_with_query: impl Into<String>) -> Self {
-    Self { method, path_with_query: path_with_query.into(), scheme: None, authority: None, headers: Vec::new(), body: Vec::new() }
+    let (scheme, authority, path_with_query) = parse_request_target(path_with_query.into());
+    Self { method, path_with_query, scheme, authority, headers: Vec::new(), body: Vec::new() }
   }
 
   impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
@@ -772,7 +834,8 @@ pub struct StreamingRequest {
 impl StreamingRequest {
   /// Constructs a [`StreamingRequest`] from metadata and an [`IncomingBodyStream`].
   pub fn new(method: Method, path_with_query: impl Into<String>, body: IncomingBodyStream) -> Self {
-    Self { method, path_with_query: path_with_query.into(), scheme: None, authority: None, headers: Vec::new(), body }
+    let (scheme, authority, path_with_query) = parse_request_target(path_with_query.into());
+    Self { method, path_with_query, scheme, authority, headers: Vec::new(), body }
   }
 
   impl_http_header_methods!();

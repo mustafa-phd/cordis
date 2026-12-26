@@ -1,6 +1,6 @@
 //! Real compiled WASI cloud (`wasi:config/store`, `wasi:keyvalue/{store,atomics,batch}`, `wasi:logging/logging`) component tests.
 
-use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, default_loader, escape_wat_bytes, mem_mod_wat, mount_loaded, permissive_loader};
+use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, WasiKvWatSpec, compile_wasi_kv_component, default_loader, escape_wat_bytes, mem_mod_wat, mount_loaded, permissive_loader};
 #[cfg(feature = "wasi-http")]
 use crate::common::{WasiHttpWatSpec, compile_wasi_http_component, wasi_get_request};
 use cordis_core::{Context, Fiber};
@@ -1535,48 +1535,15 @@ async fn wasi_keyvalue_atomics_cas_boundaries_and_handle_cleanup() {
 
   // Concurrent oversized overwrite: cas.new -> host overwrites with 64B during same invocation -> swap => CasError::StoreError(Other)
   let kv_hook = kv.clone();
-  let overwrite_wat = format!(
-    r#"(component
-  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $store
-    (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
-    (export "error" (type $err (eq $err-def)))
-    (export "bucket" (type $bucket (sub resource)))
-    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
-  ))
-  (alias export $store "error" (type $store-err))
-  (alias export $store "bucket" (type $bucket-t))
-  (import "wasi:keyvalue/atomics@0.2.0-draft2" (instance $atomics
-    (export "error" (type $a-err (eq $store-err)))
-    (export "bucket" (type $a-bucket (eq $bucket-t)))
-    (export "cas" (type $cas (sub resource)))
-    (type $cas-err-def (variant (case "store-error" $a-err) (case "cas-failed" (own $cas))))
-    (export "cas-error" (type $cas-err (eq $cas-err-def)))
-    (export "[static]cas.new" (func (param "bucket" (borrow $a-bucket)) (param "key" string) (result (result (own $cas) (error $a-err)))))
-    (export "swap" (func (param "cas" (own $cas)) (param "value" (list u8)) (result (result (error $cas-err)))))
-  ))
-  (import "wasi:logging/logging@0.1.0-draft" (instance $log
-    (type $lvl (enum "trace" "debug" "info" "warn" "error" "critical"))
-    (export "level" (type $lvl-t (eq $lvl)))
-    (export "log" (func (param "level" $lvl-t) (param "context" string) (param "message" string)))
-  ))
-  (alias export $store "open" (func $open))
-  (alias export $atomics "[static]cas.new" (func $cas-new))
-  (alias export $atomics "swap" (func $swap))
-  (alias export $log "log" (func $wasi-log))
-  {}
-  (core func $c-open (canon lower (func $open) (memory $memory) (realloc $realloc)))
-  (core func $c-cas-new (canon lower (func $cas-new) (memory $memory) (realloc $realloc)))
-  (core func $c-swap (canon lower (func $swap) (memory $memory) (realloc $realloc)))
-  (core func $c-bdrop (canon resource.drop $bucket-t))
-  (core func $c-log (canon lower (func $wasi-log) (memory $memory)))
-  (core module $impl
-    (import "env" "memory" (memory 2))
-    (import "env" "open" (func $open (param i32 i32 i32)))
-    (import "env" "cas-new" (func $cas-new (param i32 i32 i32 i32)))
-    (import "env" "swap" (func $swap (param i32 i32 i32 i32)))
-    (import "env" "bdrop" (func $bdrop (param i32)))
-    (import "env" "wasi-log" (func $wasi-log (param i32 i32 i32 i32 i32)))
-    (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+  let overwrite_wasm = compile_wasi_kv_component(
+    "kv-cas-overwrite",
+    WasiKvWatSpec {
+      data: r#"(data (i32.const 4096) "app") (data (i32.const 4128) "cc") (data (i32.const 4160) "vvvv")"#,
+      with_atomics: true,
+      with_drop_bucket: true,
+      with_logging: true,
+      impl_body: &format!(
+        r#"(func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
     (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
     (func (export "dispose"))
     (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
@@ -1588,34 +1555,25 @@ async fn wasi_keyvalue_atomics_cas_boundaries_and_handle_cleanup() {
       (local.set $c (i32.load (i32.const 516)))
       ;; Trigger host overwrite with 64B value during this invocation
       (call $wasi-log (i32.const 2) (i32.const 4096) (i32.const 3) (i32.const 4128) (i32.const 2))
-      (call $swap (local.get $c) (i32.const 4160) (i32.const 4) (i32.const 512))
-      (call $bdrop (local.get $b))
+      (call $cas-swap (local.get $c) (i32.const 4160) (i32.const 4) (i32.const 512))
+      (call $drop-bucket (local.get $b))
       (i32.store8 (i32.const 2048) (i32.add (i32.load8_u (i32.const 512)) (i32.const 1)))
       (i32.store8 (i32.const 2049) (i32.add (i32.load8_u (i32.const 520)) (i32.const 1)))
       (i32.store (i32.const 256) (i32.const 0))
       (i32.store (i32.const 260) (i32.const 2048))
       (i32.store (i32.const 264) (i32.const 2))
       (i32.const 256)
-    )
-  )
-  (core instance $impl_inst (instantiate $impl (with "env" (instance
-    (export "memory" (memory $memory))
-    (export "open" (func $c-open))
-    (export "cas-new" (func $c-cas-new))
-    (export "swap" (func $c-swap))
-    (export "bdrop" (func $c-bdrop))
-    (export "wasi-log" (func $c-log))
-  ))))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)"#,
-    mem_mod_wat(2, 16384, r#"(data (i32.const 4096) "app") (data (i32.const 4128) "cc") (data (i32.const 4160) "vvvv")"#),
+    )"#
+      ),
+      ..Default::default()
+    },
   );
   let loader_overwrite = permissive_loader(WasmResourceLimits { max_payload_bytes: 16, ..WasmResourceLimits::default() }).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]).with_log_sink(
     Arc::new(move |_, _, _| {
       kv_hook.set("app".to_owned(), "cc".to_owned(), vec![b'x'; 64], None).unwrap();
     }),
   );
-  let (_co, _fo, ho) = load_guest_handle(&loader_overwrite, "kv-cas-overwrite", wat::parse_str(&overwrite_wat).unwrap()).await.unwrap();
+  let (_co, _fo, ho) = load_guest_handle(&loader_overwrite, "kv-cas-overwrite", overwrite_wasm).await.unwrap();
   assert_eq!(ho.call_service("s", "run", Vec::new()).await.unwrap(), vec![2, 3]);
 
   // 2. cas.new max_wasi_resources exhaustion (1 bucket + 2 cas = 3, 3rd cas fails with Error::Other)
@@ -1763,93 +1721,15 @@ async fn wasi_logging_missing_sink_zero_bounds_tighter_bound_and_utf8_truncation
   }
 }
 
-fn compile_wasi_kv_component(label: &str, data: &str, with_atomics: bool, with_get: bool, with_drop_bucket: bool, impl_body: &str) -> Vec<u8> {
-  let mem = mem_mod_wat(2, 16384, data);
-  let get_export =
-    if with_get { "\n    (export \"[method]bucket.get\" (func (param \"self\" (borrow $bucket)) (param \"key\" string) (result (result (option (list u8)) (error $err)))))" } else { "" };
-  let atomics_decl = if with_atomics {
-    r#"
-  (alias export $kv-store "error" (type $store-err))
-  (alias export $kv-store "bucket" (type $bucket-t))
-  (import "wasi:keyvalue/atomics@0.2.0-draft2" (instance $atomics
-    (export "error" (type $a-err (eq $store-err)))
-    (export "bucket" (type $a-bucket (eq $bucket-t)))
-    (export "cas" (type $cas (sub resource)))
-    (type $cas-err-def (variant (case "store-error" $a-err) (case "cas-failed" (own $cas))))
-    (export "cas-error" (type $cas-err (eq $cas-err-def)))
-    (export "[static]cas.new" (func (param "bucket" (borrow $a-bucket)) (param "key" string) (result (result (own $cas) (error $a-err)))))
-    (export "[method]cas.current" (func (param "self" (borrow $cas)) (result (result (option (list u8)) (error $a-err)))))
-    (export "swap" (func (param "cas" (own $cas)) (param "value" (list u8)) (result (result (error $cas-err)))))
-  ))
-  (alias export $atomics "[static]cas.new" (func $cas-new))
-  (alias export $atomics "[method]cas.current" (func $cas-current))
-  (alias export $atomics "swap" (func $cas-swap))"#
-  } else {
-    ""
-  };
-  let (mut aliases, mut lowers, mut core_imports, mut env_exports) = (String::new(), String::new(), String::new(), String::new());
-  if with_get {
-    aliases.push_str("\n  (alias export $kv-store \"[method]bucket.get\" (func $f-get))");
-    lowers.push_str("\n  (core func $c-get (canon lower (func $f-get) (memory $memory) (realloc $realloc)))");
-    core_imports.push_str("\n    (import \"env\" \"get\" (func $get (param i32 i32 i32 i32)))");
-    env_exports.push_str("\n    (export \"get\" (func $c-get))");
-  }
-  if with_drop_bucket {
-    aliases.push_str("\n  (alias export $kv-store \"bucket\" (type $bucket-drop))");
-    lowers.push_str("\n  (core func $c-drop (canon resource.drop $bucket-drop))");
-    core_imports.push_str("\n    (import \"env\" \"drop-bucket\" (func $drop-bucket (param i32)))");
-    env_exports.push_str("\n    (export \"drop-bucket\" (func $c-drop))");
-  }
-  if with_atomics {
-    lowers.push_str(
-      "\n  (core func $c-cas-new (canon lower (func $cas-new) (memory $memory) (realloc $realloc)))\n  (core func $c-cas-current (canon lower (func $cas-current) (memory $memory) (realloc $realloc)))\n  (core func $c-cas-swap (canon lower (func $cas-swap) (memory $memory) (realloc $realloc)))",
-    );
-    core_imports.push_str(
-      "\n    (import \"env\" \"cas-new\" (func $cas-new (param i32 i32 i32 i32)))\n    (import \"env\" \"cas-current\" (func $cas-current (param i32 i32)))\n    (import \"env\" \"cas-swap\" (func $cas-swap (param i32 i32 i32 i32)))",
-    );
-    env_exports.push_str("\n    (export \"cas-new\" (func $c-cas-new))\n    (export \"cas-current\" (func $c-cas-current))\n    (export \"cas-swap\" (func $c-cas-swap))");
-  }
-  let wat = format!(
-    r#"(component
-  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv-store
-    (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
-    (export "error" (type $err (eq $err-def)))
-    (export "bucket" (type $bucket (sub resource)))
-    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
-    (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $err))))){get_export}
-  )){atomics_decl}
-  (alias export $kv-store "open" (func $f-open))
-  (alias export $kv-store "[method]bucket.set" (func $f-set)){aliases}
-  {mem}
-  (core func $c-open (canon lower (func $f-open) (memory $memory) (realloc $realloc)))
-  (core func $c-set (canon lower (func $f-set) (memory $memory) (realloc $realloc))){lowers}
-  (core module $impl
-    (import "env" "memory" (memory 2))
-    (import "env" "open" (func $open (param i32 i32 i32)))
-    (import "env" "set" (func $set (param i32 i32 i32 i32 i32 i32))){core_imports}
-    {impl_body}
-  )
-  (core instance $impl_inst (instantiate $impl (with "env" (instance
-    (export "memory" (memory $memory))
-    (export "open" (func $c-open))
-    (export "set" (func $c-set)){env_exports}
-  ))))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)"#
-  );
-  wat::parse_str(&wat).unwrap_or_else(|e| panic!("parse {label} WAT: {e}\n{wat}"))
-}
-
 #[tokio::test]
 async fn wasi_cloud_pooled_checkin_reclaims_leaked_bucket_and_cas_handles_without_table_exhaustion() {
   let wasm = compile_wasi_kv_component(
     "leaking WASI KV component",
-    r#"(data (i32.const 4096) "app") (data (i32.const 4128) "k") (data (i32.const 4160) "bumped") (data (i32.const 4192) "stale")"#,
-    true,
-    false,
-    false,
-    &format!(
-      r#"(func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+    WasiKvWatSpec {
+      data: r#"(data (i32.const 4096) "app") (data (i32.const 4128) "k") (data (i32.const 4160) "bumped") (data (i32.const 4192) "stale")"#,
+      with_atomics: true,
+      impl_body: &format!(
+        r#"(func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
     (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
     (func (export "dispose"))
     (func $ret (param $p i32) (param $l i32) (result i32)
@@ -1872,7 +1752,9 @@ async fn wasi_cloud_pooled_checkin_reclaims_leaked_bucket_and_cas_handles_withou
       (local.set $vp (i32.load (i32.const 520))) (local.set $vl (i32.load (i32.const 524)))
       (i32.store8 (i32.const 2048) (i32.const 0)) (memory.copy (i32.const 2049) (local.get $vp) (local.get $vl))
       (call $ret (i32.const 2048) (i32.add (local.get $vl) (i32.const 1))))"#
-    ),
+      ),
+      ..Default::default()
+    },
   );
 
   let kv = KvStore::new();
@@ -1902,12 +1784,10 @@ async fn wasi_cloud_pooled_checkin_reclaims_leaked_bucket_and_cas_handles_withou
 async fn wasi_cloud_cleans_up_resources_leaked_in_apply_and_dispose() {
   let wasm = compile_wasi_kv_component(
     "apply/dispose leaking KV component",
-    r#"(data (i32.const 1024) "app")"#,
-    false,
-    false,
-    false,
-    &format!(
-      r#"(func $leak-two (result i32)
+    WasiKvWatSpec {
+      data: r#"(data (i32.const 1024) "app")"#,
+      impl_body: &format!(
+        r#"(func $leak-two (result i32)
       (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
       (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (i32.const 1))))
       (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
@@ -1919,7 +1799,9 @@ async fn wasi_cloud_cleans_up_resources_leaked_in_apply_and_dispose() {
       (i32.store8 (i32.const 2048) (call $leak-two))
       (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 2048)) (i32.store (i32.const 264) (i32.const 1)) (i32.const 256))
     (func (export "dispose") (drop (call $leak-two)))"#
-    ),
+      ),
+      ..Default::default()
+    },
   );
 
   // High-water mark is (max_wasi_resources / 2).max(1).
@@ -1952,12 +1834,12 @@ async fn wasi_cloud_preserves_cached_handles_across_plugin_lifecycle() {
   //    reads/writes in `on-call`, and writes + drops it in `dispose()`.
   let wasm = compile_wasi_kv_component(
     "cached bucket lifecycle",
-    r#"(data (i32.const 1024) "app") (data (i32.const 1040) "ev") (data (i32.const 1048) "call") (data (i32.const 1056) "disp") (data (i32.const 1064) "ok")"#,
-    false,
-    true,
-    true,
-    &format!(
-      r#"(global $cached (mut i32) (i32.const 0))
+    WasiKvWatSpec {
+      data: r#"(data (i32.const 1024) "app") (data (i32.const 1040) "ev") (data (i32.const 1048) "call") (data (i32.const 1056) "disp") (data (i32.const 1064) "ok")"#,
+      with_get: true,
+      with_drop_bucket: true,
+      impl_body: &format!(
+        r#"(global $cached (mut i32) (i32.const 0))
     (func (export "apply") (param i32 i32) (result i32)
       (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
       (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
@@ -1976,7 +1858,9 @@ async fn wasi_cloud_preserves_cached_handles_across_plugin_lifecycle() {
       (call $set (global.get $cached) (i32.const 1056) (i32.const 4) (i32.const 1064) (i32.const 2) (i32.const 512))
       (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
       (call $drop-bucket (global.get $cached)))"#
-    ),
+      ),
+      ..Default::default()
+    },
   );
 
   let kv = KvStore::new();
@@ -1999,12 +1883,10 @@ async fn wasi_cloud_preserves_cached_handles_across_plugin_lifecycle() {
   // 2. Plugin lazily opens a bucket on first `on-call`, caches it in a global, and reuses it on subsequent calls.
   let lazy_wasm = compile_wasi_kv_component(
     "lazy bucket",
-    r#"(data (i32.const 1024) "app") (data (i32.const 1040) "lazy") (data (i32.const 1048) "v")"#,
-    false,
-    false,
-    false,
-    &format!(
-      r#"(global $has_bucket (mut i32) (i32.const 0)) (global $bucket (mut i32) (i32.const 0)) (global $opens (mut i32) (i32.const 0))
+    WasiKvWatSpec {
+      data: r#"(data (i32.const 1024) "app") (data (i32.const 1040) "lazy") (data (i32.const 1048) "v")"#,
+      impl_body: &format!(
+        r#"(global $has_bucket (mut i32) (i32.const 0)) (global $bucket (mut i32) (i32.const 0)) (global $opens (mut i32) (i32.const 0))
     (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
     (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
     (func (export "dispose"))
@@ -2019,7 +1901,9 @@ async fn wasi_cloud_preserves_cached_handles_across_plugin_lifecycle() {
       (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
       (i32.store8 (i32.const 2048) (global.get $opens))
       (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 2048)) (i32.store (i32.const 264) (i32.const 1)) (i32.const 256))"#
-    ),
+      ),
+      ..Default::default()
+    },
   );
   let lazy_kv = KvStore::new();
   let lazy_loader = permissive_loader(WasmResourceLimits { max_wasi_resources: 8, max_concurrent_instances: Some(1), max_invocations_per_instance: Some(100), ..WasmResourceLimits::default() })

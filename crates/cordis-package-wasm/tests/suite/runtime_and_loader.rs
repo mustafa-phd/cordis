@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cordis_core::{Context, ErrorEvent, EventKey, EventOptions, Fiber, FiberOptions, FiberSnapshot, FiberState, Inject};
+use cordis_core::{Context, ErrorEvent, EventKey, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject};
 #[cfg(feature = "bridges")]
 use cordis_fs::{Fs, MemoryFs};
 use cordis_integrity::{MlDsa65Keypair, blake3_hash};
@@ -29,9 +29,9 @@ use cordis_package_wasm::wire::services::ssr::{
   FragmentBody, HeadElement, HtmlNode, RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, SlotProviderSource,
 };
 use cordis_package_wasm::{
-  CapabilitySource, CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmCapabilitySet, WasmEvent, WasmEventEnvelope, WasmLogLevel, WasmLogSink, WasmManifestLimits, WasmPluginConfig,
-  WasmPluginHandle, WasmPluginHealth, WasmPluginLoader, WasmPluginManifest, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcCallerContext, WasmTrapKind,
-  WasmWasiPolicy, WasmWasiPreopenDir, WasmWasiPreopenMode, decode_postcard, encode_postcard,
+  CapabilitySource, CompileOptions, ComponentOptions, WasmCapabilitySet, WasmEvent, WasmEventEnvelope, WasmLogLevel, WasmLogSink, WasmManifestLimits, WasmPluginConfig, WasmPluginHandle,
+  WasmPluginHealth, WasmPluginLoader, WasmPluginManifest, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcCallerContext, WasmTrapKind, WasmWasiPolicy,
+  WasmWasiPreopenDir, WasmWasiPreopenMode, decode_postcard, encode_postcard,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Barrier, Notify, mpsc};
@@ -42,19 +42,11 @@ use crate::common::rpc_call;
 use crate::common::{
   self, GUEST_LIFTS_AND_EXPORT_WAT, PluginSpec, TempDir, build_event_emit_plugin_wasm_with_payload, build_event_forwarding_plugin_wasm, build_event_pubsub_plugin_wasm, build_gated_loop_plugin_wasm,
   build_prewarm_and_fault_probe_plugin_wasm, build_service_calling_plugin_wasm, build_service_calling_plugin_wasm_with_payload, build_service_dispatch_plugin_wasm, build_static_plugin_wasm,
-  compile_bytes as compile_bytes_opts, compile_file, compile_plugin, default_loader, escape_wat_bytes, mem_mod_wat, mount_active as common_mount_active, opts_manifest, permissive_loader, poll_until,
-  rpc_dec, rpc_ok, sign_bytes, trusted_loader, wait_until, with_inline_sig, write_sidecar_sig,
+  compile_bytes, compile_file, compile_plugin, default_loader, escape_wat_bytes, mem_mod_wat, mount_active, opts_manifest, permissive_loader, poll_until, rpc_dec, rpc_ok, sign_bytes, trusted_loader,
+  wait_until, with_inline_sig, write_sidecar_sig,
 };
 
 // ── Shared helpers ──────────────────────────────────────────────────────────
-
-async fn compile_bytes(loader: &WasmPluginLoader, name: &str, bytes: Vec<u8>) -> Result<CompiledWasmPlugin, WasmHostError> {
-  compile_bytes_opts(loader, name, bytes, CompileOptions::default()).await
-}
-
-async fn mount_active(ctx: &Context, loader: &WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: Inject, manifest: Option<WasmPluginManifest>) -> (Fiber, WasmPluginHandle, WasmPluginObserver) {
-  common_mount_active(ctx, loader, name, wasm, inject, manifest, None).await
-}
 
 fn minimal_bytes(tag: u8) -> Vec<u8> {
   build_static_plugin_wasm(&[tag], &[tag])
@@ -314,8 +306,8 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   }
   assert_eq!(wire.publish(&ctx, "unsub", vec![0xAA; 16], 0).unwrap(), 0);
   let loader = default_loader().with_allowed_events(["t:direct", "t:inner"]);
-  let (fa, _, _) = mount_active(&ctx, &loader, "da", build_event_pubsub_plugin_wasm("t:direct", "ra"), Inject::from_names(["ra"]), None).await;
-  let (fb, _, _) = mount_active(&ctx, &loader, "db", build_event_pubsub_plugin_wasm("t:direct", "rb"), Inject::from_names(["rb"]), None).await;
+  let (fa, _, _) = mount_active(&ctx, &loader, "da", build_event_pubsub_plugin_wasm("t:direct", "ra"), Inject::from_names(["ra"]), None, None).await;
+  let (fb, _, _) = mount_active(&ctx, &loader, "db", build_event_pubsub_plugin_wasm("t:direct", "rb"), Inject::from_names(["rb"]), None, None).await;
   assert_eq!((ctx.listener_count_of::<WasmEvent>(), wire.topic_count(), wire.publish(&ctx, "unsub", vec![0xBB; 16], 0).unwrap()), (1, 1, 0));
 
   for size in [64usize, 4 * 1024, 16 * 1024] {
@@ -340,7 +332,7 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
       })),
     )
     .unwrap();
-  let (fin, _, _) = mount_active(&ctx, &loader, "din", build_event_pubsub_plugin_wasm("t:inner", "rin"), Inject::from_names(["rin"]), None).await;
+  let (fin, _, _) = mount_active(&ctx, &loader, "din", build_event_pubsub_plugin_wasm("t:inner", "rin"), Inject::from_names(["rin"]), None, None).await;
   let (arcs1, arcs2, inner_cnt) = (Arc::new(Mutex::new(Vec::<Arc<[u8]>>::new())), Arc::new(Mutex::new(Vec::<Arc<[u8]>>::new())), Arc::new(Mutex::new(None::<u32>)));
   let (a1, a2, ic, wc, cc) = (Arc::clone(&arcs1), Arc::clone(&arcs2), Arc::clone(&inner_cnt), Arc::clone(&wire), ctx.clone());
   let d1 = ctx
@@ -407,8 +399,8 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
     )
     .unwrap();
   let rloader = default_loader().with_allowed_events(["r:a", "r:b"]);
-  let ca = compile_bytes(&rloader, "ra", build_event_pubsub_plugin_wasm("r:a", "rr")).await.unwrap();
-  let cb = compile_bytes(&rloader, "rb", build_event_pubsub_plugin_wasm("r:b", "rr")).await.unwrap();
+  let ca = compile_bytes(&rloader, "ra", build_event_pubsub_plugin_wasm("r:a", "rr"), CompileOptions::default()).await.unwrap();
+  let cb = compile_bytes(&rloader, "rb", build_event_pubsub_plugin_wasm("r:b", "rr"), CompileOptions::default()).await.unwrap();
   let inj = Inject::from_names(["rr"]);
   let (stop, pub_total) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
   let (pause_tx, mut pause_rx) = tokio::sync::watch::channel(false);
@@ -524,7 +516,7 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
 
   // Inject capability denial + native addon rejection.
   ctx.provide_named("secret", Arc::new(WasmRpcService::new_sync("secret", |_, _| Ok(vec![])))).unwrap();
-  let unauth = compile_bytes(&loader, "unauth", build_service_calling_plugin_wasm("secret", "steal", None)).await.unwrap();
+  let unauth = compile_bytes(&loader, "unauth", build_service_calling_plugin_wasm("secret", "steal", None), CompileOptions::default()).await.unwrap();
   let uf = ctx.use_component_with(loader.into_component(unauth, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert!(matches!(uf.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
   for ext in ["node", "so", "dylib", "dll"] {
@@ -544,8 +536,8 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
     )
     .unwrap();
   let ev_l = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_payload_bytes: 512, ..Default::default() }).with_allowed_events(["t:alpha", "t:beta"]);
-  let (f1, h1, _) = mount_active(&ctx, &ev_l, "sub1", build_event_pubsub_plugin_wasm("t:alpha", "rec"), Inject::from(["rec"]), None).await;
-  let (f2, _, _) = mount_active(&ctx, &ev_l, "sub2", build_event_pubsub_plugin_wasm("t:beta", "rec"), Inject::from(["rec"]), None).await;
+  let (f1, h1, _) = mount_active(&ctx, &ev_l, "sub1", build_event_pubsub_plugin_wasm("t:alpha", "rec"), Inject::from(["rec"]), None, None).await;
+  let (f2, _, _) = mount_active(&ctx, &ev_l, "sub2", build_event_pubsub_plugin_wasm("t:beta", "rec"), Inject::from(["rec"]), None, None).await;
   assert_eq!(ctx.listener_count(WasmEvent::NAME), 1);
 
   ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:other".into(), payload: Arc::from(b"x".as_slice()), hops: 0 }).unwrap();
@@ -584,9 +576,9 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   let bl = default_loader().with_allowed_inject(["rec"]).with_allowed_events(["b:to-native"]);
   let msg = EchoResp { reply: "hi".into(), count: 7 };
   let ew = build_event_emit_plugin_wasm_with_payload("b:to-native", &encode_postcard(&msg).unwrap());
-  let (fe, _, _) = mount_active(&ctx, &bl, "em-ok", ew.clone(), Inject::default(), Some(WasmPluginManifest::new("em-ok").with_allowed_events(["b:to-native"]))).await;
+  let (fe, _, _) = mount_active(&ctx, &bl, "em-ok", ew.clone(), Inject::default(), Some(WasmPluginManifest::new("em-ok").with_allowed_events(["b:to-native"])), None).await;
   assert_eq!(*native_seen.lock().unwrap(), vec![msg]);
-  let (fd, _, _) = mount_active(&ctx, &bl, "em-deny", ew, Inject::default(), Some(WasmPluginManifest::new("em-deny"))).await;
+  let (fd, _, _) = mount_active(&ctx, &bl, "em-deny", ew, Inject::default(), Some(WasmPluginManifest::new("em-deny")), None).await;
   assert_eq!(native_seen.lock().unwrap().len(), 1);
   fe.dispose().await.unwrap();
   fd.dispose().await.unwrap();
@@ -618,7 +610,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
     )
     .unwrap();
   let l4 = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(4), ..Default::default() }).with_allowed_events(["job", "err.ev", "hang.ev"]);
-  let (f_par, h_par, _) = mount_active(&ctx, &l4, "par-sub", build_event_pubsub_plugin_wasm("job", "work"), Inject::from_names(["work"]), None).await;
+  let (f_par, h_par, _) = mount_active(&ctx, &l4, "par-sub", build_event_pubsub_plugin_wasm("job", "work"), Inject::from_names(["work"]), None, None).await;
   let par_tasks: Vec<_> = (0u8..4)
     .map(|i| {
       let h = h_par.clone();
@@ -658,7 +650,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
     )
     .unwrap();
   let l1 = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), ..Default::default() }).with_allowed_events(["fifo"]);
-  let (f_ser, _, _) = mount_active(&ctx, &l1, "ser-sub", build_event_pubsub_plugin_wasm("fifo", "serial"), Inject::from_names(["serial"]), None).await;
+  let (f_ser, _, _) = mount_active(&ctx, &l1, "ser-sub", build_event_pubsub_plugin_wasm("fifo", "serial"), Inject::from_names(["serial"]), None, None).await;
   for i in 0u8..4 {
     ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "fifo".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
@@ -675,7 +667,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
       en.notify_one();
     }
   });
-  let c_err = compile_bytes(&l4, "err-sub", build_event_pubsub_plugin_wasm("err.ev", "fail_svc")).await.unwrap();
+  let c_err = compile_bytes(&l4, "err-sub", build_event_pubsub_plugin_wasm("err.ev", "fail_svc"), CompileOptions::default()).await.unwrap();
   let f_err = ctx
     .use_component_with(
       l4.into_component(c_err, ComponentOptions { inject: Inject::from_names(["fail_svc"]), manifest: None, observer: Some(err_obs.clone()) }).unwrap(),
@@ -707,7 +699,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
       })),
     )
     .unwrap();
-  let (f_hang, _, _) = mount_active(&ctx, &l4, "hang-sub", build_event_pubsub_plugin_wasm("hang.ev", "hang_svc"), Inject::from_names(["hang_svc"]), None).await;
+  let (f_hang, _, _) = mount_active(&ctx, &l4, "hang-sub", build_event_pubsub_plugin_wasm("hang.ev", "hang_svc"), Inject::from_names(["hang_svc"]), None, None).await;
   for i in 0u8..4 {
     ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "hang.ev".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
@@ -736,7 +728,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   });
   let pl = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(2), ..Default::default() }).with_allowed_inject(["panic_rpc"]).with_allowed_events(["p:ev"]);
   let pm = WasmPluginManifest::new("panic-p").with_inject(["panic_rpc"]).with_allowed_events(["p:ev"]);
-  let pc = compile_bytes_opts(&pl, "panic-p", build_event_pubsub_plugin_wasm("p:ev", "panic_rpc"), opts_manifest(pm.clone())).await.unwrap();
+  let pc = compile_bytes(&pl, "panic-p", build_event_pubsub_plugin_wasm("p:ev", "panic_rpc"), opts_manifest(pm.clone())).await.unwrap();
   let pf = pctx
     .use_component_with(
       pl.into_component(pc, ComponentOptions { manifest: Some(pm), observer: Some(pobs.clone()), ..Default::default() }).unwrap(),
@@ -773,7 +765,7 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
     )
     .unwrap();
   let l8 = permissive_loader(WasmResourceLimits::default());
-  let (f8, h8, _) = mount_active(&ctx, &l8, "par8", build_event_forwarding_plugin_wasm("par8"), Inject::from(["par8"]), None).await;
+  let (f8, h8, _) = mount_active(&ctx, &l8, "par8", build_event_forwarding_plugin_wasm("par8"), Inject::from(["par8"]), None, None).await;
   let tasks: Vec<_> = (0..16u8)
     .map(|i| {
       let h = h8.clone();
@@ -814,7 +806,7 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
       )
       .unwrap();
     let pl = permissive_loader(WasmResourceLimits::default());
-    let (fp, hp, _) = mount_active(&pctx, &pl, "lifo", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+    let (fp, hp, _) = mount_active(&pctx, &pl, "lifo", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
     let wtasks: Vec<_> = (0..4)
       .map(|_| {
         let h = hp.clone();
@@ -875,7 +867,7 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
     .unwrap();
   ctx.provide_named("pm_disp", Arc::new(WasmRpcService::new_sync("pm_disp", |_, _| Ok(vec![])))).unwrap();
   let l2 = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(2), ..Default::default() });
-  let (fm, hm, om) = mount_active(&ctx, &l2, "pm", build_gated_loop_plugin_wasm("pm_gate", "pm_disp", 1, b"done"), Inject::from_names(["pm_gate", "pm_disp"]), None).await;
+  let (fm, hm, om) = mount_active(&ctx, &l2, "pm", build_gated_loop_plugin_wasm("pm_gate", "pm_disp", 1, b"done"), Inject::from_names(["pm_gate", "pm_disp"]), None, None).await;
   assert_eq!((hm.health(), om.snapshot()), (WasmPluginHealth::Healthy, WasmPluginMetricsSnapshot::default()));
   let hc = hm.clone();
   let live = tokio::spawn(async move { hc.call_service("svc", "w", vec![]).await });
@@ -915,7 +907,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     },
   );
   let el = permissive_loader(WasmResourceLimits { max_payload_bytes: 8, ..Default::default() }).with_allowed_events(["ev:ok"]).with_log_sink(sink);
-  let ec = compile_bytes(&el, "big-emit", emit_w).await.unwrap();
+  let ec = compile_bytes(&el, "big-emit", emit_w, CompileOptions::default()).await.unwrap();
   let ef = ctx.use_component_with(el.into_component(ec, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert!(matches!(ef.settle().await, FiberSnapshot::Failed { reason } if reason.contains("16") && reason.contains("8") && reason.contains("payload")));
   assert!(logs.lock().unwrap().iter().any(|(_, l, m)| *l == WasmLogLevel::Warn && m.contains("payload")));
@@ -949,7 +941,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   );
   let (csink, clogs) = capture_sink();
   let cl = permissive_loader(WasmResourceLimits { max_host_calls: Some(2), host_call_fuel_cost: Some(50_000), ..Default::default() }).with_allowed_events(["ev:cap"]).with_log_sink(csink);
-  let (fc, hc, oc) = mount_active(&ctx, &cl, "cap", cap_w, Inject::from_names(["echo"]), None).await;
+  let (fc, hc, oc) = mount_active(&ctx, &cl, "cap", cap_w, Inject::from_names(["echo"]), None, None).await;
   hc.call_service("s", "log5", vec![]).await.unwrap();
   assert_eq!(clogs.lock().unwrap().iter().filter(|(_, l, _)| *l == WasmLogLevel::Info).count(), 2);
   assert!(oc.last_fuel_consumed() >= 100_000);
@@ -987,7 +979,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
         lcc.fetch_add(1, Ordering::SeqCst);
       }),
     );
-    let (ff, hf, of) = mount_active(&ctx, &fl, "uf", fuel_w.clone(), Inject::default(), None).await;
+    let (ff, hf, of) = mount_active(&ctx, &fl, "uf", fuel_w.clone(), Inject::default(), None, None).await;
     let res = hf.call_service("s", meth, vec![]).await;
     if expect_trap {
       assert_eq!(res.unwrap_err().trap_kind(), Some(&WasmTrapKind::OutOfFuel { budget: Some(100_000) }));
@@ -1018,7 +1010,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     epoch_tick_interval: None,
     ..Default::default()
   });
-  let (ft, ht, ot) = mount_active(&ctx, &tl, "tf", fuel_w, Inject::from_names(["slow"]), None).await;
+  let (ft, ht, ot) = mount_active(&ctx, &tl, "tf", fuel_w, Inject::from_names(["slow"]), None, None).await;
   assert!(matches!(ht.call_service("s", "slow", vec![]).await.unwrap_err().trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })));
   assert!(ot.last_fuel_consumed() >= 25_000);
   ft.dispose().await.unwrap();
@@ -1033,7 +1025,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     max_call_duration: Some(Duration::from_millis(80)),
     ..Default::default()
   });
-  let sc = compile_bytes(&sl, "spin-start", spin_start).await.unwrap();
+  let sc = compile_bytes(&sl, "spin-start", spin_start, CompileOptions::default()).await.unwrap();
   let t0 = Instant::now();
   let sf = ctx.use_component_with(sl.into_component(sc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert!(matches!(sf.settle().await, FiberSnapshot::Failed { reason } if reason.contains("instantiate") && reason.contains("wall-clock call timeout exceeded")));
@@ -1063,7 +1055,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     max_call_duration: Some(Duration::from_millis(80)),
     ..Default::default()
   });
-  let hc2 = compile_bytes(&hl, "ah", build_prewarm_and_fault_probe_plugin_wasm("app_hang", "wnoop")).await.unwrap();
+  let hc2 = compile_bytes(&hl, "ah", build_prewarm_and_fault_probe_plugin_wasm("app_hang", "wnoop"), CompileOptions::default()).await.unwrap();
   let hf2 = ctx
     .use_component_with(
       hl.into_component(hc2, ComponentOptions { inject: Inject::from_names(["app_hang", "wnoop"]), ..Default::default() }).unwrap(),
@@ -1102,7 +1094,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     max_call_duration: Some(Duration::from_nanos(1)),
     ..Default::default()
   });
-  let zc = compile_bytes(&zl, "zr", burn_start).await.unwrap();
+  let zc = compile_bytes(&zl, "zr", burn_start, CompileOptions::default()).await.unwrap();
   let zf = ctx
     .use_component_with(
       zl.into_component(zc, ComponentOptions { inject: Inject::from_names(["app_never"]), ..Default::default() }).unwrap(),
@@ -1168,7 +1160,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
       ..Default::default()
     },
   );
-  let (fpd, hpd, _) = mount_active(&ctx, &pd_l, "pd", pd_w, Inject::from_names(["pd_gate", "pd_disp"]), None).await;
+  let (fpd, hpd, _) = mount_active(&ctx, &pd_l, "pd", pd_w, Inject::from_names(["pd_gate", "pd_disp"]), None, None).await;
   let hpdc = hpd.clone();
   let hung = tokio::spawn(async move { hpdc.call_service("s", "hang", vec![]).await });
   erx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1201,7 +1193,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
       )
       .unwrap();
     let dl = permissive_loader(lim);
-    let (fd, _, _) = mount_active(&dctx, &dl, "id", inf_d.clone(), Inject::empty(), None).await;
+    let (fd, _, _) = mount_active(&dctx, &dl, "id", inf_d.clone(), Inject::empty(), None, None).await;
     fd.dispose().await.unwrap();
     assert!(errs.lock().unwrap().iter().any(|m| m.contains(expect)), "expected {expect}, got {:?}", errs.lock().unwrap());
   }
@@ -1235,7 +1227,7 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
     )
     .unwrap();
   let lj = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(2), ..Default::default() }).with_allowed_events(["s:js"]);
-  let cj = compile_bytes(&lj, "sjs", build_event_pubsub_plugin_wasm("s:js", "re_ev")).await.unwrap();
+  let cj = compile_bytes(&lj, "sjs", build_event_pubsub_plugin_wasm("s:js", "re_ev"), CompileOptions::default()).await.unwrap();
   let fj = ctx
     .use_component_with(
       lj.into_component(cj, ComponentOptions { inject: Inject::from_names(["re_ev"]), manifest: None, observer: Some(obs_j.clone()) }).unwrap(),
@@ -1266,7 +1258,7 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
     .unwrap();
   ctx.provide_named("ord_w", Arc::new(WasmRpcService::new_sync("ord_w", |_, p| Ok(p)))).unwrap();
   let lo = permissive_loader(WasmResourceLimits::default());
-  let co = compile_bytes(&lo, "ord", build_prewarm_and_fault_probe_plugin_wasm("ord_p", "ord_w")).await.unwrap();
+  let co = compile_bytes(&lo, "ord", build_prewarm_and_fault_probe_plugin_wasm("ord_p", "ord_w"), CompileOptions::default()).await.unwrap();
   let f_fail = ctx
     .use_component_with(
       lo.into_component(co.clone(), ComponentOptions { inject: Inject::from_names(["ord_p", "ord_w"]), ..Default::default() }).unwrap(),
@@ -1297,7 +1289,7 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
 
   // Service-providing plugin succeeds across repeated runs & rejects second fiber.
   let lp = permissive_loader(WasmResourceLimits::default()).with_allowed_provides(["pw_svc"]);
-  let cp = compile_bytes(&lp, "pw", build_echo_provide_plugin_wasm("pw_svc")).await.unwrap();
+  let cp = compile_bytes(&lp, "pw", build_echo_provide_plugin_wasm("pw_svc"), CompileOptions::default()).await.unwrap();
   for run in 0..3 {
     let pctx = Context::new();
     let po = WasmPluginObserver::new();
@@ -1329,7 +1321,7 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
     )
     .unwrap();
   let lb = permissive_loader(WasmResourceLimits { max_call_duration: Some(Duration::from_millis(120)), ..Default::default() });
-  let (fbw, hbw, _) = mount_active(&ctx, &lb, "bw", build_prewarm_and_fault_probe_plugin_wasm("bw_app", "bw_work"), Inject::from_names(["bw_app", "bw_work"]), None).await;
+  let (fbw, hbw, _) = mount_active(&ctx, &lb, "bw", build_prewarm_and_fault_probe_plugin_wasm("bw_app", "bw_work"), Inject::from_names(["bw_app", "bw_work"]), None, None).await;
   assert!(matches!(hbw.call_service("s", "slow", b"S".to_vec()).await.unwrap_err().trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })));
   fbw.dispose().await.unwrap();
   assert_eq!(hbw.health(), WasmPluginHealth::Disposed);
@@ -1343,7 +1335,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   // Fast path with/without timeout and observer.
   for timeout in [Some(Duration::from_secs(30)), None] {
     let l = permissive_loader(WasmResourceLimits { max_call_duration: timeout, ..Default::default() });
-    let (f, h, o) = mount_active(&ctx, &l, "fp", build_static_plugin_wasm(b"fp", b"pong"), Inject::default(), None).await;
+    let (f, h, o) = mount_active(&ctx, &l, "fp", build_static_plugin_wasm(b"fp", b"pong"), Inject::default(), None, None).await;
     for _ in 0..3 {
       assert_eq!(h.call_service_bytes("s", "p", b"r").await.unwrap(), b"pong");
     }
@@ -1386,7 +1378,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
     .unwrap();
   ctx.provide_named("cd", Arc::new(WasmRpcService::new_sync("cd", |_, _| Ok(vec![])))).unwrap();
   let l1 = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_call_duration: None, ..Default::default() });
-  let (f1, h1, o1) = mount_active(&ctx, &l1, "cont", build_gated_loop_plugin_wasm("cg", "cd", 1, b"done"), Inject::from_names(["cg", "cd"]), None).await;
+  let (f1, h1, o1) = mount_active(&ctx, &l1, "cont", build_gated_loop_plugin_wasm("cg", "cd", 1, b"done"), Inject::from_names(["cg", "cd"]), None, None).await;
   let (ha, hb) = (h1.clone(), h1.clone());
   let t1 = tokio::spawn(async move { ha.call_service_bytes("s", "r", b"1").await });
   tokio::time::timeout(Duration::from_secs(5), ent.notified()).await.expect("contended holder entered");
@@ -1430,7 +1422,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
       )
       .unwrap();
     let lr = permissive_loader(WasmResourceLimits::default());
-    let cr = compile_bytes(&lr, svc_n, build_service_dispatch_plugin_wasm(svc_n)).await.unwrap();
+    let cr = compile_bytes(&lr, svc_n, build_service_dispatch_plugin_wasm(svc_n), CompileOptions::default()).await.unwrap();
     let fr = ctx
       .use_component_with(lr.into_component(cr, ComponentOptions { inject: Inject::from_names([svc_n]), manifest: None, observer: Some(obs.clone()) }).unwrap(), Arc::new(()), FiberOptions::default())
       .unwrap();
@@ -1445,7 +1437,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   // Instance recycling after max_invocations_per_instance and max_idle_memory_bytes resets store state.
   ctx.provide_named("af_g", Arc::new(WasmRpcService::new_sync("af_g", |_, _| Ok(vec![])))).unwrap();
   let li = permissive_loader(WasmResourceLimits { max_invocations_per_instance: Some(2), ..Default::default() });
-  let (fi, hi, _) = mount_active(&ctx, &li, "rinv", build_stateful_affinity_plugin_wasm("af_g"), Inject::from_names(["af_g"]), None).await;
+  let (fi, hi, _) = mount_active(&ctx, &li, "rinv", build_stateful_affinity_plugin_wasm("af_g"), Inject::from_names(["af_g"]), None, None).await;
   assert_eq!(hi.call_service_typed::<u8, (u8, u8)>("s", "set", &77u8).await.unwrap(), (77, 1));
   assert_eq!(hi.call_service_typed::<u8, (u8, u8)>("s", "get", &0u8).await.unwrap(), (77, 2));
   // 2 invocations reached -> recycled -> fresh store has counter reset to 1.
@@ -1462,7 +1454,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   );
   let parse_pages = |b: Vec<u8>| -> (u32, u32) { (u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap())) };
   let lm = permissive_loader(WasmResourceLimits { max_idle_memory_bytes: Some(128 * 1024), ..Default::default() });
-  let (fm, hm, _) = mount_active(&ctx, &lm, "rmem", mem_grow_wasm.clone(), Inject::default(), None).await;
+  let (fm, hm, _) = mount_active(&ctx, &lm, "rmem", mem_grow_wasm.clone(), Inject::default(), None, None).await;
   // Call 1 grows linear memory from 1 page (64 KiB) to 5 pages (320 KiB > 128 KiB cap) -> recycled on check-in.
   assert_eq!(parse_pages(hm.call_service_bytes("s", "g", b"").await.unwrap()), (1, 5));
   // Call 2 MUST observe a fresh 1-page linear memory (reset by pooling/instance recycle), not 5 pages.
@@ -1470,7 +1462,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   fm.dispose().await.unwrap();
   // Control check without max_idle_memory_bytes: same store retains grown pages across invocations.
   let lm_norec = permissive_loader(WasmResourceLimits { max_idle_memory_bytes: None, ..Default::default() });
-  let (fm2, hm2, _) = mount_active(&ctx, &lm_norec, "rmem-norec", mem_grow_wasm, Inject::default(), None).await;
+  let (fm2, hm2, _) = mount_active(&ctx, &lm_norec, "rmem-norec", mem_grow_wasm, Inject::default(), None, None).await;
   assert_eq!(parse_pages(hm2.call_service_bytes("s", "g", b"").await.unwrap()), (1, 5));
   assert_eq!(parse_pages(hm2.call_service_bytes("s", "g", b"").await.unwrap()), (5, 9));
   fm2.dispose().await.unwrap();
@@ -1509,7 +1501,7 @@ async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
 
   let timeout = Duration::from_millis(100);
   let l = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_call_duration: Some(timeout), epoch_tick_interval: None, ..Default::default() });
-  let (f, h, obs) = mount_active(&ctx, &l, "ts", build_gated_loop_plugin_wasm("tg", "td", 1, b"ok"), Inject::from_names(["tg", "td"]), None).await;
+  let (f, h, obs) = mount_active(&ctx, &l, "ts", build_gated_loop_plugin_wasm("tg", "td", 1, b"ok"), Inject::from_names(["tg", "td"]), None, None).await;
   // Timeout during permit wait.
   let (h1, h2) = (h.clone(), h.clone());
   let holder = tokio::spawn(async move { h1.call_service_bytes("s", "h", b"").await });
@@ -1543,7 +1535,7 @@ async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
   // idle_ttl evicts expired store on next call and resets guest state.
   ctx.provide_named("ttl_g", Arc::new(WasmRpcService::new_sync("ttl_g", |_, _| Ok(vec![])))).unwrap();
   let lt = permissive_loader(WasmResourceLimits { idle_ttl: Some(Duration::from_secs(10)), ..Default::default() });
-  let (ft, ht, _) = mount_active(&ctx, &lt, "ttl", build_stateful_affinity_plugin_wasm("ttl_g"), Inject::from_names(["ttl_g"]), None).await;
+  let (ft, ht, _) = mount_active(&ctx, &lt, "ttl", build_stateful_affinity_plugin_wasm("ttl_g"), Inject::from_names(["ttl_g"]), None, None).await;
   assert_eq!(ht.call_service_typed::<u8, (u8, u8)>("s", "set", &55u8).await.unwrap(), (55, 1));
   tokio::time::advance(Duration::from_secs(5)).await;
   assert_eq!(ht.call_service_typed::<u8, (u8, u8)>("s", "get", &0u8).await.unwrap(), (55, 2));
@@ -1559,27 +1551,27 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   // LRU cache: cap 0, 1, 2, 3, touch/evict/clear.
   let (a, b, c, d) = (minimal_bytes(1), minimal_bytes(2), minimal_bytes(3), minimal_bytes(4));
   let cap0 = permissive_loader(WasmResourceLimits { max_cached_components: 0, ..Default::default() });
-  compile_bytes(&cap0, "a0", a.clone()).await.unwrap();
+  compile_bytes(&cap0, "a0", a.clone(), CompileOptions::default()).await.unwrap();
   assert!((cap0.cached_component_count(), cap0.evict_cached_component(&a)) == (0, false));
 
   let cap1 = permissive_loader(WasmResourceLimits { max_cached_components: 1, ..Default::default() });
-  let c1 = compile_bytes(&cap1, "a1", a.clone()).await.unwrap();
-  assert!(c1.same_pre(&compile_bytes(&cap1, "a1-h", a.clone()).await.unwrap()) && cap1.compile_count() == 1);
-  compile_bytes(&cap1, "b1", b.clone()).await.unwrap();
+  let c1 = compile_bytes(&cap1, "a1", a.clone(), CompileOptions::default()).await.unwrap();
+  assert!(c1.same_pre(&compile_bytes(&cap1, "a1-h", a.clone(), CompileOptions::default()).await.unwrap()) && cap1.compile_count() == 1);
+  compile_bytes(&cap1, "b1", b.clone(), CompileOptions::default()).await.unwrap();
   assert!(!cap1.evict_cached_component(&a) && cap1.evict_cached_component(&b) && cap1.cached_component_count() == 0);
 
   let cap2 = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
-  compile_bytes(&cap2, "a", a.clone()).await.unwrap();
-  compile_bytes(&cap2, "b", b.clone()).await.unwrap();
-  compile_bytes(&cap2, "a-hit", a.clone()).await.unwrap();
-  compile_bytes(&cap2, "c", c.clone()).await.unwrap();
+  compile_bytes(&cap2, "a", a.clone(), CompileOptions::default()).await.unwrap();
+  compile_bytes(&cap2, "b", b.clone(), CompileOptions::default()).await.unwrap();
+  compile_bytes(&cap2, "a-hit", a.clone(), CompileOptions::default()).await.unwrap();
+  compile_bytes(&cap2, "c", c.clone(), CompileOptions::default()).await.unwrap();
   assert!(!cap2.evict_cached_component(&b) && cap2.evict_cached_component(&a) && cap2.cached_component_count() == 1);
   cap2.clear_component_cache();
   assert_eq!(cap2.cached_component_count(), 0);
 
   let cap3 = permissive_loader(WasmResourceLimits { max_cached_components: 3, ..Default::default() });
   for (n, bs) in [("a", &a), ("b", &b), ("c", &c), ("a1", &a), ("a2", &a), ("d", &d)] {
-    compile_bytes(&cap3, n, bs.clone()).await.unwrap();
+    compile_bytes(&cap3, n, bs.clone(), CompileOptions::default()).await.unwrap();
   }
   assert!(!cap3.evict_cached_component(&b) && cap3.evict_cached_component(&c) && cap3.cached_component_count() == 2);
 
@@ -1592,7 +1584,7 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
     let (l, bs, br) = (sf_l.clone(), sf_b.clone(), Arc::clone(&bar));
     js.spawn(async move {
       br.wait().await;
-      compile_bytes(&l, &format!("sf-{i}"), bs).await.unwrap()
+      compile_bytes(&l, &format!("sf-{i}"), bs, CompileOptions::default()).await.unwrap()
     });
   }
   let mut res = Vec::new();
@@ -1602,7 +1594,7 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   assert_eq!((sf_l.compile_count(), sf_l.cached_component_count(), sf_l.in_flight_len()), (1, 1, 0));
   assert!(res[1..].iter().all(|x| res[0].same_pre(x) && res[0].digest() == x.digest()));
   let bad = b"\0asm\x0d\x00\x01\x00invalid".to_vec();
-  let (r1, r2) = tokio::join!(compile_bytes(&sf_l, "b1", bad.clone()), compile_bytes(&sf_l, "b2", bad));
+  let (r1, r2) = tokio::join!(compile_bytes(&sf_l, "b1", bad.clone(), CompileOptions::default()), compile_bytes(&sf_l, "b2", bad, CompileOptions::default()));
   for err in [r1.err().expect("r1 err"), r2.err().expect("r2 err")] {
     assert!(matches!(&err, WasmHostError::Plugin { source, .. } if matches!(source.as_ref(), WasmHostError::Wasmtime(_) | WasmHostError::InvalidArtifact { .. })), "unexpected compile error: {err:?}");
   }
@@ -1615,34 +1607,31 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   let base_m = WasmPluginManifest::new("signed-p").with_inject(["logger"]).with_allowed_events(["ping"]);
   let signed_m = with_inline_sig(&kp, &wb, base_m);
   let sig_l = trusted_loader(&kp);
-  let c_sig = compile_bytes_opts(&sig_l, &signed_m.name, wb.clone(), opts_manifest(signed_m.clone())).await.unwrap();
+  let c_sig = compile_bytes(&sig_l, &signed_m.name, wb.clone(), opts_manifest(signed_m.clone())).await.unwrap();
   assert_eq!((c_sig.digest(), c_sig.signer_key_id()), (dig, Some(kp.public_key().key_id())));
   let tmp = TempDir::new("loader-suite");
   let spath = tmp.join("p.wasm");
   std::fs::write(&spath, &wb).unwrap();
   let c_file = compile_file(&sig_l.clone().with_module_root(&tmp), &spath, opts_manifest(signed_m.clone())).await.unwrap();
   assert_eq!((c_file.digest(), c_file.signer_key_id()), (dig, Some(kp.public_key().key_id())));
-  assert!(matches!(compile_bytes_opts(&sig_l, &signed_m.name, minimal_bytes(78), opts_manifest(signed_m.clone())).await.err().unwrap(), WasmHostError::DigestMismatch { .. }));
+  assert!(matches!(compile_bytes(&sig_l, &signed_m.name, minimal_bytes(78), opts_manifest(signed_m.clone())).await.err().unwrap(), WasmHostError::DigestMismatch { .. }));
   let mut ren = signed_m.clone();
   ren.name = "other".into();
-  assert!(matches!(
-    compile_bytes_opts(&sig_l, &ren.name.clone(), wb.clone(), opts_manifest(ren)).await.err().unwrap(),
-    WasmHostError::PluginNameMismatch { .. } | WasmHostError::IntegrityMismatch { .. }
-  ));
+  assert!(matches!(compile_bytes(&sig_l, &ren.name.clone(), wb.clone(), opts_manifest(ren)).await.err().unwrap(), WasmHostError::PluginNameMismatch { .. } | WasmHostError::IntegrityMismatch { .. }));
   let mut esc = signed_m.clone();
   esc.inject.insert("http".into());
-  assert!(matches!(compile_bytes_opts(&sig_l, &esc.name.clone(), wb.clone(), opts_manifest(esc)).await.err().unwrap(), WasmHostError::IntegrityMismatch { .. }));
+  assert!(matches!(compile_bytes(&sig_l, &esc.name.clone(), wb.clone(), opts_manifest(esc)).await.err().unwrap(), WasmHostError::IntegrityMismatch { .. }));
   let unt = WasmPluginLoader::with_defaults().unwrap();
-  assert!(matches!(compile_bytes_opts(&unt, &signed_m.name.clone(), wb.clone(), opts_manifest(signed_m)).await.err().unwrap(), WasmHostError::UntrustedKey { .. }));
+  assert!(matches!(compile_bytes(&unt, &signed_m.name.clone(), wb.clone(), opts_manifest(signed_m)).await.err().unwrap(), WasmHostError::UntrustedKey { .. }));
   assert_eq!(unt.ledger_len(), 1);
   assert!(unt.verify_ledger().is_ok());
 
   let b3_m = WasmPluginManifest::new("b3").with_expected_blake3(dig.to_hex());
-  let c_b3 = compile_bytes_opts(&sf_l, "b3", wb.clone(), opts_manifest(b3_m.clone())).await.unwrap();
+  let c_b3 = compile_bytes(&sf_l, "b3", wb.clone(), opts_manifest(b3_m.clone())).await.unwrap();
   assert_eq!(c_b3.digest(), dig);
   let _ = sf_l.into_component(c_b3, ComponentOptions { manifest: Some(b3_m), ..Default::default() }).unwrap();
   assert!(matches!(
-    compile_bytes_opts(&sf_l, "b3-bad", wb.clone(), opts_manifest(WasmPluginManifest::new("b3-bad").with_expected_blake3("0".repeat(64)))).await.err().unwrap(),
+    compile_bytes(&sf_l, "b3-bad", wb.clone(), opts_manifest(WasmPluginManifest::new("b3-bad").with_expected_blake3("0".repeat(64)))).await.err().unwrap(),
     WasmHostError::DigestMismatch { .. }
   ));
 
@@ -1651,16 +1640,16 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   let cpath = tmp.join("core.wasm");
   std::fs::write(&cpath, &core).unwrap();
   assert!(matches!(compile_file(&sf_l, &cpath, CompileOptions::default()).await.err().unwrap(), WasmHostError::UnsupportedCoreModule { path: Some(_) }));
-  let cerr = compile_bytes(&sf_l, "core", core.clone()).await.err().unwrap();
+  let cerr = compile_bytes(&sf_l, "core", core.clone(), CompileOptions::default()).await.err().unwrap();
   assert!(cerr.stage() == Some(WasmLifecycleStage::Compile) && cerr.to_string().contains("Component Model"));
   let cenv = sign_bytes(&kp, &core, Some("core"));
-  assert!(matches!(compile_bytes(&sig_l, "core", core.clone()).await.err().unwrap(), WasmHostError::UnsignedPluginRejected { .. }));
-  assert!(compile_bytes_opts(&sig_l, "core", core, CompileOptions { envelope: Some(cenv), ..Default::default() }).await.err().unwrap().to_string().contains("Component Model"));
+  assert!(matches!(compile_bytes(&sig_l, "core", core.clone(), CompileOptions::default()).await.err().unwrap(), WasmHostError::UnsignedPluginRejected { .. }));
+  assert!(compile_bytes(&sig_l, "core", core, CompileOptions { envelope: Some(cenv), ..Default::default() }).await.err().unwrap().to_string().contains("Component Model"));
   for (lbl, bs) in [("empty", b"".as_slice()), ("magic", b"\0asm".as_slice()), ("seven", b"\0asm\x01\x00\x00".as_slice()), ("ver", b"\0asm\x99\x00\x00\x00".as_slice())] {
     let p = tmp.join(format!("{lbl}.wasm"));
     std::fs::write(&p, bs).unwrap();
     assert!(matches!(compile_file(&sf_l, &p, CompileOptions::default()).await.err().unwrap(), WasmHostError::InvalidArtifact { .. }));
-    assert_eq!(compile_bytes(&sf_l, lbl, bs.to_vec()).await.err().unwrap().stage(), Some(WasmLifecycleStage::Compile));
+    assert_eq!(compile_bytes(&sf_l, lbl, bs.to_vec(), CompileOptions::default()).await.err().unwrap().stage(), Some(WasmLifecycleStage::Compile));
   }
   let bad_ext = tmp.join("x.bin");
   std::fs::write(&bad_ext, b"\0asm").unwrap();
@@ -1723,7 +1712,7 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   // Loader compile & cache count tracking.
   let m_l = default_loader();
   assert_eq!(m_l.compile_count(), 0);
-  compile_bytes(&m_l, "m1", minimal_bytes(91)).await.unwrap();
+  compile_bytes(&m_l, "m1", minimal_bytes(91), CompileOptions::default()).await.unwrap();
   assert_eq!((m_l.cached_component_count(), m_l.compile_count()), (1, 1));
 }
 
@@ -1859,7 +1848,7 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
 
   let ctx = Context::new();
   let wl = default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(preopen_dir.to_string_lossy().into_owned(), "/data"));
-  let (fw, hw, _) = mount_active(&ctx, &wl, "wasi-fs", wasi_fs_w.clone(), Inject::default(), None).await;
+  let (fw, hw, _) = mount_active(&ctx, &wl, "wasi-fs", wasi_fs_w.clone(), Inject::default(), None, None).await;
   // Read inside ReadOnly preopen succeeds and returns exact file bytes.
   assert_eq!(hw.call_service_bytes("fs", "read", b"hello.txt").await.unwrap(), b"wasi-readonly-ok");
   // Write/create inside ReadOnly preopen is blocked and does not create or modify files.
@@ -1873,7 +1862,7 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
   fw.dispose().await.unwrap();
 
   let bl = default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(tmp.path().join("nope").to_string_lossy().into_owned(), "/data"));
-  let bc = compile_bytes(&bl, "wasi-fs-bad", wasi_fs_w).await.unwrap();
+  let bc = compile_bytes(&bl, "wasi-fs-bad", wasi_fs_w, CompileOptions::default()).await.unwrap();
   let bf = ctx.use_component_with(bl.into_component(bc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_ne!(bf.settle().await, FiberSnapshot::Active);
   let _ = bf.dispose().await;
@@ -2074,6 +2063,7 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
       build_ssr_plugin("register_head_hook", &reg, "sg4", &resp, name),
       Inject::from_names([SERVICE_SSR, "sg4"]),
       Some(WasmPluginManifest::new(name).with_inject([SERVICE_SSR, "sg4"])),
+      None,
     )
     .await;
     fibers.push(f);
@@ -2118,6 +2108,7 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
     build_ssr_plugin("register_slot_provider", &s_reg, "sg2", &encode_postcard(&"rendered-hero").unwrap(), "sp"),
     Inject::from_names([SERVICE_SSR, "sg2"]),
     Some(WasmPluginManifest::new("sp").with_inject([SERVICE_SSR, "sg2"])),
+    None,
   )
   .await;
   let (fh, _, _) = mount_active(
@@ -2127,6 +2118,7 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
     build_ssr_plugin("register_head_hook", &h_reg, "sg2", &encode_postcard(&vec![HeadElement::Meta { name: "description".into(), content: "parallel".into() }]).unwrap(), "hp"),
     Inject::from_names([SERVICE_SSR, "sg2"]),
     Some(WasmPluginManifest::new("hp").with_inject([SERVICE_SSR, "sg2"])),
+    None,
   )
   .await;
   let frag: RenderFragmentResponse =
@@ -2229,7 +2221,7 @@ async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
       )
       .unwrap();
     let loader = permissive_loader(limits);
-    let (fiber, handle, _) = mount_active(&ctx, &loader, "probe-dispose", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+    let (fiber, handle, _) = mount_active(&ctx, &loader, "probe-dispose", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
     (ctx, fiber, handle, disp_ids)
   }
 
@@ -2307,7 +2299,7 @@ async fn on_demand_instantiation_enforces_caller_deadline() {
   // instantiate on demand with only 200ms of its 500ms caller deadline remaining.
   let limits = WasmResourceLimits { max_concurrent_instances: Some(1), max_invocations_per_instance: Some(1), max_call_duration: Some(Duration::from_millis(500)), ..Default::default() };
   let loader = permissive_loader(limits);
-  let (fiber, handle, _) = mount_active(&ctx, &loader, "ondemand-deadline", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "ondemand-deadline", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
 
   // Call #1 occupies the sole warm instance.
   let h1 = handle.clone();
@@ -2386,7 +2378,7 @@ async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose()
 
     let limits = WasmResourceLimits { max_concurrent_instances: Some(2), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: Some(Duration::from_millis(500)), ..Default::default() };
     let loader = permissive_loader(limits);
-    let (fiber, handle, _) = mount_active(&ctx, &loader, "idle-disp-deadline", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+    let (fiber, handle, _) = mount_active(&ctx, &loader, "idle-disp-deadline", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
 
     // Warm 2 concurrent instances into the idle pool.
     let (h1, h2) = (handle.clone(), handle.clone());
@@ -2444,7 +2436,7 @@ async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose()
 
     let limits = WasmResourceLimits { max_concurrent_instances: Some(1), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: None, ..Default::default() };
     let loader = permissive_loader(limits);
-    let (fiber, handle, _) = mount_active(&ctx, &loader, "idle-disp-abort", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+    let (fiber, handle, _) = mount_active(&ctx, &loader, "idle-disp-abort", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
 
     handle.call_service_bytes("s", "work", b"1").await.unwrap();
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -2495,7 +2487,7 @@ async fn reentrant_call_during_dispose_fails_fast_without_deadlock() {
   // Concurrency 1 + idle_ttl triggers LivePluginInstance::dispose while run_call holds _permit.
   let limits = WasmResourceLimits { max_concurrent_instances: Some(1), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: Some(Duration::from_secs(30)), ..Default::default() };
   let loader = permissive_loader(limits);
-  let (fiber, handle, _) = mount_active(&ctx, &loader, "dispose-reentrancy", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "dispose-reentrancy", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
   *handle_slot.lock().unwrap() = Some(handle.clone());
 
   handle.call_service_bytes("s", "work", b"first").await.unwrap();
@@ -2549,7 +2541,7 @@ async fn lifo_idle_pool_evicts_expired_cold_instances_while_reusing_hot_instance
 
   let limits = WasmResourceLimits { max_concurrent_instances: Some(2), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: None, ..Default::default() };
   let loader = permissive_loader(limits);
-  let (fiber, handle, _) = mount_active(&ctx, &loader, "lifo-idle-evict", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "lifo-idle-evict", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
 
   // 1. Scale up to 2 concurrent instances so both enter the idle pool at t=0s.
   let (r1, r2) = tokio::join!(handle.call_service_bytes("s", "work", b"concurrent"), handle.call_service_bytes("s", "work", b"concurrent"));
@@ -2623,7 +2615,7 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
     ..Default::default()
   };
   let loader = permissive_loader(limits);
-  let (fiber, handle, _) = mount_active(&ctx, &loader, "chk-disp-gated", gated_disp_wasm, Inject::from_names(["chk_disp_gate"]), None).await;
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "chk-disp-gated", gated_disp_wasm, Inject::from_names(["chk_disp_gate"]), None, None).await;
 
   let h1 = handle.clone();
   let t1 = tokio::spawn(async move { h1.call_service_bytes("s", "one", b"").await });
@@ -2674,7 +2666,7 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
     epoch_deadline: None,
     ..Default::default()
   });
-  let (fiber_inf, handle_inf, _) = mount_active(&ctx, &inf_loader, "chk-disp-inf", inf_disp_wasm.clone(), Inject::from_names(["chk_spin_ready"]), None).await;
+  let (fiber_inf, handle_inf, _) = mount_active(&ctx, &inf_loader, "chk-disp-inf", inf_disp_wasm.clone(), Inject::from_names(["chk_spin_ready"]), None, None).await;
   let h_inf = handle_inf.clone();
   let call_task = tokio::spawn(async move { h_inf.call_service_bytes("s", "spin", b"").await });
   // Wait deterministically until the call has entered its infinite checkin dispose, then dispose the fiber.
@@ -2693,7 +2685,7 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
     epoch_deadline: None,
     ..Default::default()
   });
-  let (fiber_b, handle_b, _) = mount_active(&ctx, &bounded_loader, "chk-disp-bounded", inf_disp_wasm, Inject::from_names(["chk_spin_ready"]), None).await;
+  let (fiber_b, handle_b, _) = mount_active(&ctx, &bounded_loader, "chk-disp-bounded", inf_disp_wasm, Inject::from_names(["chk_spin_ready"]), None, None).await;
   let res = tokio::time::timeout(Duration::from_secs(3), handle_b.call_service_bytes("s", "bounded", b"")).await.expect("bounded checkin dispose must finish within deadline").unwrap();
   assert_eq!(res, b"ok");
   fiber_b.dispose().await.unwrap();
@@ -2708,14 +2700,14 @@ async fn wasmtime_disk_compilation_cache_persists_across_loader_restarts() {
   let limits1 = WasmResourceLimits { enable_compilation_cache: true, compilation_cache_dir: Some(cache_dir.path().to_path_buf()), ..Default::default() };
   let loader1 = permissive_loader(limits1);
   assert_eq!(loader1.compilation_cache_dir(), Some(cache_dir.path()));
-  let _compiled1 = compile_bytes(&loader1, "disk-cache-probe", wasm.clone()).await.expect("first compile");
+  let _compiled1 = compile_bytes(&loader1, "disk-cache-probe", wasm.clone(), CompileOptions::default()).await.expect("first compile");
   assert!(loader1.compilation_cache_misses() >= 1, "first compile should populate the disk cache");
   drop(loader1);
 
   // Second loader simulating a process restart pointing at the same cache directory: hits disk cache.
   let limits2 = WasmResourceLimits { enable_compilation_cache: true, compilation_cache_dir: Some(cache_dir.path().to_path_buf()), ..Default::default() };
   let loader2 = permissive_loader(limits2);
-  let _compiled2 = compile_bytes(&loader2, "disk-cache-probe", wasm).await.expect("second compile");
+  let _compiled2 = compile_bytes(&loader2, "disk-cache-probe", wasm, CompileOptions::default()).await.expect("second compile");
   assert!(loader2.compilation_cache_hits() >= 1, "restarted loader must reuse cached compiled artifact from disk (hits={})", loader2.compilation_cache_hits());
 }
 
@@ -2728,7 +2720,7 @@ async fn strict_trust_rejects_stripped_or_missing_manifest_after_signed_compile(
   let loader = trusted_loader(&kp);
 
   // 1. Detached signature envelope with manifest digest:
-  let compiled_detached = compile_bytes_opts(&loader, "strict-signed-manifest", wasm.clone(), CompileOptions::default().with_envelope(env.clone()).with_manifest(signed_manifest.clone()))
+  let compiled_detached = compile_bytes(&loader, "strict-signed-manifest", wasm.clone(), CompileOptions::default().with_envelope(env.clone()).with_manifest(signed_manifest.clone()))
     .await
     .expect("compile with valid signed envelope");
   assert!(compiled_detached.verified_manifest_digest().is_some());
@@ -2747,7 +2739,7 @@ async fn strict_trust_rejects_stripped_or_missing_manifest_after_signed_compile(
 
   // 2. Inline signature on manifest:
   let signed_inline_manifest = with_inline_sig(&kp, &wasm, signed_manifest);
-  let compiled_re = compile_bytes_opts(&loader, "strict-signed-manifest", wasm, CompileOptions::default().with_envelope(env).with_manifest(signed_inline_manifest.clone())).await.expect("recompile");
+  let compiled_re = compile_bytes(&loader, "strict-signed-manifest", wasm, CompileOptions::default().with_envelope(env).with_manifest(signed_inline_manifest.clone())).await.expect("recompile");
   assert!(matches!(loader.into_component(compiled_re.clone(), ComponentOptions::default()), Err(WasmHostError::UnsignedPluginRejected { .. })));
   assert!(matches!(
     loader.into_component(compiled_re.clone(), ComponentOptions::new().with_manifest(stripped)),
@@ -2764,39 +2756,39 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
 
   // 1. max_cached_components == 0 must never cache in component_cache or last_compiled.
   let loader_zero = permissive_loader(WasmResourceLimits { max_cached_components: 0, ..Default::default() });
-  let z1 = compile_bytes(&loader_zero, "z-a", wasm_a.clone()).await.unwrap();
+  let z1 = compile_bytes(&loader_zero, "z-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_zero.compile_count(), 1);
-  let z2 = compile_bytes(&loader_zero, "z-a", wasm_a.clone()).await.unwrap();
+  let z2 = compile_bytes(&loader_zero, "z-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_zero.compile_count(), 2, "max_cached_components=0 must recompile on repeat call");
   assert!(!z1.same_pre(&z2), "max_cached_components=0 must not return cached PluginPre via last_compiled");
 
   // 2. LRU eviction order under repeated hits with max_cached_components == 2.
   let loader_lru = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
-  let a1 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone()).await.unwrap();
-  let b1 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone()).await.unwrap();
+  let a1 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
+  let b1 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 2);
 
   // Hit A (promotes A to MRU in component_cache and updates last_compiled = A), then hit A again via last_compiled.
-  let a2 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone()).await.unwrap();
-  let a3 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone()).await.unwrap();
+  let a2 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
+  let a3 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 2);
   assert!(a1.same_pre(&a2) && a1.same_pre(&a3));
 
   // Inserting C must evict B (LRU), keeping A cached.
-  let _c1 = compile_bytes(&loader_lru, "lru-c", wasm_c.clone()).await.unwrap();
+  let _c1 = compile_bytes(&loader_lru, "lru-c", wasm_c.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 3);
-  let a4 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone()).await.unwrap();
+  let a4 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 3, "A must still be cached after C evicted B");
   assert!(a1.same_pre(&a4));
 
   // B was evicted so compiling B must increment compile_count and produce a new PluginPre.
-  let b2 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone()).await.unwrap();
+  let b2 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 4, "B must have been evicted as LRU");
   assert!(!b1.same_pre(&b2));
 
   // Evicting the MRU/last_compiled entry (B) must force recompilation on next compile.
   assert!(loader_lru.evict_cached_component(&wasm_b));
-  let b3 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone()).await.unwrap();
+  let b3 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 5);
   assert!(!b2.same_pre(&b3));
 
@@ -2810,7 +2802,7 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
     tasks.push(tokio::spawn(async move {
       for round in 0..8usize {
         let bytes = if (i + round) % 2 == 0 { wa.clone() } else { wb.clone() };
-        compile_bytes(&l, "race", bytes).await.unwrap();
+        compile_bytes(&l, "race", bytes, CompileOptions::default()).await.unwrap();
         if round % 3 == 0 {
           l.evict_cached_component(&wa);
         } else if round % 5 == 0 {
@@ -2824,6 +2816,6 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
   }
   loader_race.clear_component_cache();
   let before = loader_race.compile_count();
-  let _ = compile_bytes(&loader_race, "after-clear", wasm_a).await.unwrap();
+  let _ = compile_bytes(&loader_race, "after-clear", wasm_a, CompileOptions::default()).await.unwrap();
   assert_eq!(loader_race.compile_count(), before + 1, "clear_component_cache must leave last_compiled empty");
 }

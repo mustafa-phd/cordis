@@ -4,7 +4,7 @@
 use crate::common::spawn_static_http_server;
 use crate::common::{
   self, OK_UNIT_WAT, TempDir, WasiHttpWatSpec, compile_bytes, compile_wasi_http_component, default_loader, mount_loaded, opts_envelope, outbound_loader, permissive_loader, read_http_headers,
-  sign_bytes, spawn_tcp_server, spawn_tcp_server_concurrent, trusted_loader, wasi_get_request,
+  sign_bytes, spawn_holding_tcp_server, spawn_tcp_server, spawn_tcp_server_concurrent, trusted_loader, wasi_get_request,
 };
 use cordis_core::Context;
 #[cfg(feature = "bridge-server")]
@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::{Barrier, Notify, oneshot, watch};
 
 async fn spawn_barrier_parallel_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -39,27 +38,12 @@ async fn spawn_barrier_parallel_server() -> (String, tokio::task::JoinHandle<()>
 }
 
 async fn spawn_holding_server(max_conns: usize) -> (String, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-  let authority = listener.local_addr().expect("addr").to_string();
-  let (rel_tx, mut rel_rx) = watch::channel(false);
-  let task = tokio::spawn(async move {
-    let mut held = Vec::new();
-    for _ in 0..max_conns {
-      tokio::select! {
-        accepted = listener.accept() => {
-          if let Ok((mut sock, _)) = accepted {
-            let mut buf = [0u8; 512];
-            let _ = sock.read(&mut buf).await;
-            held.push(sock);
-          }
-        }
-        _ = rel_rx.changed() => break,
-      }
-    }
-    let _ = rel_rx.wait_for(|&released| released).await;
-    drop(held);
-  });
-  (authority, rel_tx, task)
+  spawn_holding_tcp_server(Some(max_conns), |_, mut sock| async move {
+    let mut buf = [0u8; 512];
+    let _ = sock.read(&mut buf).await;
+    Some(sock)
+  })
+  .await
 }
 
 async fn spawn_body_counter_server(prefix: &'static str) -> (String, tokio::task::JoinHandle<()>) {
@@ -660,32 +644,23 @@ async fn wasi_http_response_size_cap_streaming_wakeup_cancel_safe_poll_and_concu
   fiber_post.dispose().await.expect("dispose post");
 
   // 3. Cancel-safe future-incoming-response pollable (raced against monotonic clock timer).
-  let cs_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cs");
-  let cs_auth = format!("127.0.0.1:{}", cs_listener.local_addr().expect("addr").port());
   let cs_release = Arc::new(Notify::new());
   let cs_rel_s = Arc::clone(&cs_release);
-  let cs_task = tokio::spawn(async move {
-    let first = if let Ok((mut sock, _)) = tokio::time::timeout(Duration::from_secs(3), cs_listener.accept()).await.expect("accept slow") {
+  let (cs_auth, cs_task) = spawn_tcp_server_concurrent(2, move |idx, mut sock| {
+    let rel = Arc::clone(&cs_rel_s);
+    async move {
       let mut buf = [0u8; 512];
       let _ = sock.read(&mut buf).await;
-      let rel = Arc::clone(&cs_rel_s);
-      Some(tokio::spawn(async move {
+      if idx == 0 {
         tokio::time::timeout(Duration::from_secs(3), rel.notified()).await.expect("release cancel-safe upstream");
         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\ncancel-safe").await;
-      }))
-    } else {
-      None
-    };
-    if let Ok((mut ack, _)) = tokio::time::timeout(Duration::from_secs(3), cs_listener.accept()).await.expect("accept post-poll ack") {
-      let mut buf = [0u8; 512];
-      let _ = ack.read(&mut buf).await;
-      cs_rel_s.notify_one();
-      let _ = ack.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+      } else {
+        rel.notify_one();
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+      }
     }
-    if let Some(t) = first {
-      let _ = t.await;
-    }
-  });
+  })
+  .await;
   let cs_loader = outbound_loader(WasmResourceLimits { wasi_allow_monotonic_clock: true, ..Default::default() }, [format!("http://{cs_auth}")])
     .with_wasi_policy(WasmWasiPolicy::bounded_logger().with_monotonic_clock(true));
   let (fiber_cs, cs_handle) = mount_loaded(&ctx, &cs_loader, "cancel-safe", build_wasi_http_cancel_safe_poll_wasm(&cs_auth, "/slow")).await.expect("mount cs");
@@ -944,15 +919,15 @@ async fn wasi_http_streaming_request_body_overflow_aborts_upstream() {
 
 #[tokio::test]
 async fn wasi_http_asterisk_path_rejected_for_host_and_host_port() {
-  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-  let addr = listener.local_addr().expect("addr");
   let server_hit = Arc::new(AtomicBool::new(false));
   let hit_c = Arc::clone(&server_hit);
-  let server_task = tokio::spawn(async move {
-    if listener.accept().await.is_ok() {
+  let (host_port, server_task) = spawn_tcp_server(1, move |_, _| {
+    let hit_c = Arc::clone(&hit_c);
+    async move {
       hit_c.store(true, Ordering::SeqCst);
     }
-  });
+  })
+  .await;
 
   let run_asterisk_case = |authority: String, allowed_host: String| async move {
     let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "*")"#);
@@ -992,7 +967,6 @@ async fn wasi_http_asterisk_path_rejected_for_host_and_host_port() {
   let err_host = run_asterisk_case("example.com".into(), "http://example.com".into()).await;
   assert!(err_host.contains("HttpRequestUriInvalid"), "expected HttpRequestUriInvalid for host with '*', got: {err_host}");
 
-  let host_port = format!("127.0.0.1:{}", addr.port());
   let err_host_port = run_asterisk_case(host_port.clone(), format!("http://{host_port}")).await;
   assert!(err_host_port.contains("HttpRequestUriInvalid"), "expected HttpRequestUriInvalid for host:port with '*', got: {err_host_port}");
   assert!(!server_hit.load(Ordering::SeqCst), "asterisk-form request must be rejected before contacting upstream");
@@ -1077,29 +1051,17 @@ async fn wasi_http_sequential_outbound_requests_exceeding_stream_limit_succeed()
 
 #[tokio::test]
 async fn wasi_http_dropping_untaken_future_incoming_response_frees_permit_immediately() {
-  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-  let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
-  let (rel_tx, mut rel_rx) = watch::channel(false);
-
-  let server_task = tokio::spawn(async move {
-    let mut held = Vec::new();
-    loop {
-      tokio::select! {
-        accepted = listener.accept() => {
-          let Ok((mut sock, _)) = accepted else { break };
-          let mut buf = [0u8; 512];
-          let n = sock.read(&mut buf).await.unwrap_or(0);
-          if buf[..n].starts_with(b"GET /fast") {
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfast").await;
-          } else {
-            held.push(sock);
-          }
-        }
-        _ = rel_rx.changed() => break,
-      }
+  let (authority, rel_tx, server_task) = spawn_holding_tcp_server(None, |_, mut sock| async move {
+    let mut buf = [0u8; 512];
+    let n = sock.read(&mut buf).await.unwrap_or(0);
+    if buf[..n].starts_with(b"GET /fast") {
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfast").await;
+      None
+    } else {
+      Some(sock)
     }
-    drop(held);
-  });
+  })
+  .await;
 
   let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "/stall") (data (i32.const 1300) "/fast")"#);
   let body = format!(
@@ -2886,6 +2848,13 @@ impl HttpHandler for MyHandler {
         Ok(resp) => Response::new(resp.status, resp.body),
         Err(err) => Response::internal_error(err.to_string()),
       }
+    } else if req.path() == "/proxy-full-url" {
+      let target = req.header_value("x-target").unwrap_or("127.0.0.1:80");
+      let out = Request::post(format!("http://{target}/upload?mode=full#frag")).body(b"full-url-payload".to_vec());
+      match send(&out) {
+        Ok(resp) => Response::new(resp.status, resp.body),
+        Err(err) => Response::internal_error(err.to_string()),
+      }
     } else {
       Response::text(format!("echo:{}", req.path()))
     }
@@ -2914,8 +2883,20 @@ cordis_package_sdk::export_streaming_http_handler!(MyStreamHandler);
 "#,
   );
 
+  let (full_url_authority, full_url_task) = spawn_tcp_server(1, |_, mut sock| async move {
+    let (raw, header_end) = read_http_headers(&mut sock).await;
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let first_line = head.lines().next().unwrap_or("");
+    assert_eq!(first_line, "POST /upload?mode=full HTTP/1.1", "expected parsed path+query without fragment, got: {first_line}");
+    let reply = b"full-url-ok";
+    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
+    sock.write_all(resp.as_bytes()).await.expect("write resp head");
+    sock.write_all(reply).await.expect("write resp body");
+  })
+  .await;
+
   let ctx = Context::new();
-  let loader = outbound_loader(WasmResourceLimits { max_payload_bytes: 256 * 1024, ..Default::default() }, [format!("http://{authority}")]);
+  let loader = outbound_loader(WasmResourceLimits { max_payload_bytes: 256 * 1024, ..Default::default() }, [format!("http://{authority}"), format!("http://{full_url_authority}")]);
   let (f_buf, h_buf) = mount_loaded(&ctx, &loader, "sdk-http-buffered-guest", buffered_wasm).await.expect("mount buffered sdk component");
 
   let echo_resp = h_buf.handle_wasi_http_request(wasi_get_request("localhost", "/hello")).await.expect("echo ok");
@@ -2926,6 +2907,12 @@ cordis_package_sdk::export_streaming_http_handler!(MyStreamHandler);
   let large_resp = tokio::time::timeout(Duration::from_secs(5), h_buf.handle_wasi_http_request(large_req)).await.expect("sdk send_outgoing >16 KiB must not deadlock").expect("proxy-large ok");
   assert_eq!((large_resp.status, large_resp.body.as_slice()), (200, b"sdk-received:65536".as_slice()));
   server_task.await.expect("server done");
+
+  let mut full_url_req = wasi_get_request("localhost", "/proxy-full-url");
+  full_url_req.headers.push(("x-target".into(), full_url_authority.into_bytes()));
+  let full_url_resp = tokio::time::timeout(Duration::from_secs(5), h_buf.handle_wasi_http_request(full_url_req)).await.expect("full-url request must complete").expect("proxy-full-url ok");
+  assert_eq!((full_url_resp.status, full_url_resp.body.as_slice()), (200, b"full-url-ok".as_slice()));
+  full_url_task.await.expect("full-url server done");
   f_buf.dispose().await.expect("dispose buffered");
 
   let (f_str, h_str) = mount_loaded(&ctx, &default_loader(), "sdk-http-streaming-guest", streaming_wasm).await.expect("mount streaming sdk component");
@@ -3034,4 +3021,328 @@ async fn wasi_http_streaming_observer_records_invocations_on_trap_and_client_dis
   .expect("client disconnect must still record invocation in observer");
   assert_eq!(disc_obs.snapshot().invocation_count, 1);
   disc_fiber.dispose().await.expect("dispose sse");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_error_code_maps_stream_errors_and_returns_none_for_non_http() {
+  use cordis_http::{Bytes, HttpError};
+  use cordis_package_wasm::{WasiHttpStreamingIncomingRequest, WasmWasiPreopenDir};
+  use futures_util::stream;
+
+  // Helper: guest drains incoming request body until LastOperationFailed(io_err), calls
+  // `wasi:http/types@0.2.0.http-error-code(io_err)`, and returns a 12-byte binary probe:
+  //   [0]: option disc (0=None, 1=Some)
+  //   [1]: error-code variant disc
+  //   [2]: inner option<u64> disc (for body-size variants)
+  //   [3]: reserved (0)
+  //   [4..12]: inner u64 value LE (for body-size variants)
+  let incoming_probe_wasm = compile_wasi_http_component(
+    "http-error-code-incoming",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      imports: &[
+        "fields-new", "req-consume", "in-body-stream", "in-stream-read", "in-stream-drop", "http-error-code", "io-err-drop", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish",
+        "outparam-set", "stream-write", "stream-drop",
+      ],
+      body: r#"(local $ibody i32) (local $istream i32) (local $ioerr i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+        (call $req-consume (local.get $req) (i32.const 2048))
+        (local.set $ibody (i32.load (i32.const 2052)))
+        (call $in-body-stream (local.get $ibody) (i32.const 2048))
+        (local.set $istream (i32.load (i32.const 2052)))
+        (block $done
+          (loop $drain
+            (call $in-stream-read (local.get $istream) (i64.const 64) (i32.const 2048))
+            (br_if $done (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0)))
+            (br $drain)))
+        ;; Expect Err(LastOperationFailed(io_err)): [2048]=1, [2052]=0, [2056]=handle
+        (if (i32.and (i32.eq (i32.load8_u (i32.const 2048)) (i32.const 1)) (i32.eq (i32.load8_u (i32.const 2052)) (i32.const 0)))
+          (then
+            (local.set $ioerr (i32.load (i32.const 2056)))
+            (call $http-error-code (local.get $ioerr) (i32.const 2200))
+            (call $io-err-drop (local.get $ioerr))
+            (i32.store8 (i32.const 3000) (i32.load8_u (i32.const 2200)))
+            (i32.store8 (i32.const 3001) (i32.load8_u (i32.const 2208)))
+            (i32.store8 (i32.const 3002) (i32.load8_u (i32.const 2216)))
+            (i32.store8 (i32.const 3003) (i32.const 0))
+            (i64.store (i32.const 3004) (i64.load (i32.const 2224))))
+          (else
+            (i32.store8 (i32.const 3000) (i32.const 255))))
+        (call $in-stream-drop (local.get $istream))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (drop (call $resp-set-status (local.get $resp) (i32.const 200)))
+        (call $resp-body (local.get $resp) (i32.const 2400))
+        (local.set $obody (i32.load (i32.const 2404)))
+        (call $body-write (local.get $obody) (i32.const 2400))
+        (local.set $ostream (i32.load (i32.const 2404)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (call $stream-write (local.get $ostream) (i32.const 3000) (i32.const 12) (i32.const 2400))
+        (call $stream-drop (local.get $ostream))
+        (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2400))"#,
+      ..Default::default()
+    },
+  );
+
+  let ctx = Context::new();
+  let (f_in, h_in) = mount_loaded(&ctx, &default_loader(), "http-error-code-incoming", incoming_probe_wasm).await.expect("mount incoming probe");
+
+  // 1a. Incoming streaming request body-size overflow -> Some(HttpRequestBodySize(Some(4))) (disc 17).
+  let mut overflow_resp = h_in
+    .handle_wasi_http_request_streaming(WasiHttpStreamingIncomingRequest {
+      method: "POST".to_owned(),
+      scheme: Some("http".to_owned()),
+      authority: Some("localhost".to_owned()),
+      path_with_query: Some("/overflow".to_owned()),
+      headers: Vec::new(),
+      body: Box::pin(stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"12345678"))])),
+      max_body_bytes: 4,
+      between_bytes_timeout: None,
+    })
+    .await
+    .expect("overflow response");
+  let mut overflow_probe = Vec::new();
+  while let Some(c) = futures_util::StreamExt::next(&mut overflow_resp.body).await {
+    overflow_probe.extend_from_slice(&c.expect("chunk"));
+  }
+  assert_eq!(overflow_probe.len(), 12);
+  assert_eq!((overflow_probe[0], overflow_probe[1], overflow_probe[2]), (1, 17, 1), "expected Some(HttpRequestBodySize(Some(4))), got {overflow_probe:?}");
+  assert_eq!(u64::from_le_bytes(overflow_probe[4..12].try_into().unwrap()), 4);
+
+  // 1b. Incoming streaming request between-bytes timeout -> Some(ConnectionReadTimeout) (disc 9).
+  let mut timeout_resp = h_in
+    .handle_wasi_http_request_streaming(WasiHttpStreamingIncomingRequest {
+      method: "POST".to_owned(),
+      scheme: Some("http".to_owned()),
+      authority: Some("localhost".to_owned()),
+      path_with_query: Some("/timeout".to_owned()),
+      headers: Vec::new(),
+      body: Box::pin(stream::pending::<Result<Bytes, HttpError>>()),
+      max_body_bytes: 1024,
+      between_bytes_timeout: Some(Duration::from_millis(25)),
+    })
+    .await
+    .expect("timeout response");
+  let mut timeout_probe = Vec::new();
+  while let Some(c) = futures_util::StreamExt::next(&mut timeout_resp.body).await {
+    timeout_probe.extend_from_slice(&c.expect("chunk"));
+  }
+  assert_eq!((timeout_probe[0], timeout_probe[1]), (1, 9), "expected Some(ConnectionReadTimeout), got {timeout_probe:?}");
+
+  // 1c. Incoming streaming request excessive empty chunks -> Some(HttpProtocolError) (disc 35).
+  let empty_chunks = (0..128).map(|_| Ok::<Bytes, HttpError>(Bytes::new())).collect::<Vec<_>>();
+  let mut proto_resp = h_in
+    .handle_wasi_http_request_streaming(WasiHttpStreamingIncomingRequest {
+      method: "POST".to_owned(),
+      scheme: Some("http".to_owned()),
+      authority: Some("localhost".to_owned()),
+      path_with_query: Some("/empty-chunks".to_owned()),
+      headers: Vec::new(),
+      body: Box::pin(stream::iter(empty_chunks)),
+      max_body_bytes: 1024,
+      between_bytes_timeout: None,
+    })
+    .await
+    .expect("proto response");
+  let mut proto_probe = Vec::new();
+  while let Some(c) = futures_util::StreamExt::next(&mut proto_resp.body).await {
+    proto_probe.extend_from_slice(&c.expect("chunk"));
+  }
+  assert_eq!((proto_probe[0], proto_probe[1]), (1, 35), "expected Some(HttpProtocolError), got {proto_probe:?}");
+  f_in.dispose().await.expect("dispose incoming probe");
+
+  // 2. Outbound response mid-stream between-bytes timeout -> Some(HttpResponseTimeout) (disc 33).
+  let (chunk_auth, chunk_task) = spawn_tcp_server(1, move |_, mut sock| async move {
+    let mut buf = [0u8; 512];
+    let _ = sock.read(&mut buf).await;
+    // Send headers + first chunk, then hold open without finishing chunked body so between-bytes timeout fires.
+    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n").await;
+    let _ = sock.read(&mut buf).await;
+  })
+  .await;
+
+  let out_timeout_data = format!(r#"(data (i32.const 1024) "{chunk_auth}") (data (i32.const 1280) "/slow-stream")"#);
+  let out_timeout_body = format!(
+    r#"(local $oreq i32) (local $opts i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $ibody i32)
+      (local $istream i32) (local $ioerr i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+      (local.set $oreq (call $out-req-new (call $fields-new)))
+      (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {})))
+      (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 12)))
+      (local.set $opts (call $opt-new))
+      (drop (call $opt-set-between-bytes (local.get $opts) (i32.const 1) (i64.const 30000000)))
+      (call $oh-handle (local.get $oreq) (i32.const 1) (local.get $opts) (i32.const 2048))
+      (local.set $fut (i32.load (i32.const 2056)))
+      (local.set $poll (call $fut-sub (local.get $fut))) (call $poll-block (local.get $poll)) (call $poll-drop (local.get $poll))
+      (call $fut-get (local.get $fut) (i32.const 2304)) (local.set $iresp (i32.load (i32.const 2328)))
+      (call $in-resp-consume (local.get $iresp) (i32.const 2560)) (local.set $ibody (i32.load (i32.const 2564)))
+      (call $in-body-stream (local.get $ibody) (i32.const 2600)) (local.set $istream (i32.load (i32.const 2604)))
+      (block $done
+        (loop $drain
+          (call $in-stream-read (local.get $istream) (i64.const 64) (i32.const 2700))
+          (br_if $done (i32.ne (i32.load8_u (i32.const 2700)) (i32.const 0)))
+          (br $drain)))
+      (if (i32.and (i32.eq (i32.load8_u (i32.const 2700)) (i32.const 1)) (i32.eq (i32.load8_u (i32.const 2704)) (i32.const 0)))
+        (then
+          (local.set $ioerr (i32.load (i32.const 2708)))
+          (call $http-error-code (local.get $ioerr) (i32.const 2800))
+          (call $io-err-drop (local.get $ioerr))
+          (i32.store8 (i32.const 3000) (i32.load8_u (i32.const 2800)))
+          (i32.store8 (i32.const 3001) (i32.load8_u (i32.const 2808))))
+        (else
+          (i32.store8 (i32.const 3000) (i32.const 255))))
+      (call $in-stream-drop (local.get $istream))
+      (local.set $resp (call $resp-new (call $fields-new)))
+      (drop (call $resp-set-status (local.get $resp) (i32.const 200)))
+      (call $resp-body (local.get $resp) (i32.const 3100)) (local.set $obody (i32.load (i32.const 3104)))
+      (call $body-write (local.get $obody) (i32.const 3100)) (local.set $ostream (i32.load (i32.const 3104)))
+      (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+      (call $stream-write (local.get $ostream) (i32.const 3000) (i32.const 2) (i32.const 3200))
+      (call $stream-drop (local.get $ostream))
+      (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 3200))"#,
+    chunk_auth.len()
+  );
+  let out_timeout_wasm = compile_wasi_http_component(
+    "http-error-code-outbound-timeout",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      outgoing_handler: true,
+      data: &out_timeout_data,
+      imports: &[
+        "fields-new", "out-req-new", "out-req-set-scheme", "out-req-set-authority", "out-req-set-path", "opt-new", "opt-set-between-bytes", "oh-handle", "fut-sub", "poll-block", "poll-drop",
+        "fut-get", "in-resp-consume", "in-body-stream", "in-stream-read", "in-stream-drop", "http-error-code", "io-err-drop", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish",
+        "outparam-set", "stream-write", "stream-drop",
+      ],
+      body: &out_timeout_body,
+      ..Default::default()
+    },
+  );
+  let out_loader = outbound_loader(WasmResourceLimits::default(), [format!("http://{chunk_auth}")]);
+  let (f_out, h_out) = mount_loaded(&ctx, &out_loader, "http-error-code-out-timeout", out_timeout_wasm).await.expect("mount out timeout");
+  let out_resp = tokio::time::timeout(Duration::from_secs(5), h_out.handle_wasi_http_request(wasi_get_request("localhost", "/"))).await.expect("must not hang").expect("out timeout resp");
+  assert_eq!(out_resp.body.as_slice(), &[1, 33], "expected Some(HttpResponseTimeout), got {:?}", out_resp.body);
+  f_out.dispose().await.expect("dispose out timeout");
+  chunk_task.abort();
+  let _ = chunk_task.await;
+
+  // 3. Outgoing response body-size overflow -> Some(HttpResponseBodySize(Some(4))) (disc 28).
+  let out_body_overflow_wasm = compile_wasi_http_component(
+    "http-error-code-out-body-overflow",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      data: r#"(data (i32.const 1024) "12345678")"#,
+      imports: &["fields-new", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop", "http-error-code", "io-err-drop"],
+      body: r#"(local $resp i32) (local $resp2 i32) (local $obody i32) (local $ostream i32) (local $ioerr i32)
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048)) (local.set $obody (i32.load (i32.const 2052)))
+        (call $body-write (local.get $obody) (i32.const 2048)) (local.set $ostream (i32.load (i32.const 2052)))
+        ;; Overflow the 4-byte response body limit with an 8-byte write.
+        (call $stream-write (local.get $ostream) (i32.const 1024) (i32.const 8) (i32.const 2048))
+        (local.set $resp2 (call $resp-new (call $fields-new)))
+        (if (i32.and (i32.eq (i32.load8_u (i32.const 2048)) (i32.const 1)) (i32.eq (i32.load8_u (i32.const 2052)) (i32.const 0)))
+          (then
+            (local.set $ioerr (i32.load (i32.const 2056)))
+            (call $http-error-code (local.get $ioerr) (i32.const 2200))
+            (call $io-err-drop (local.get $ioerr))
+            ;; Verify Some(HttpResponseBodySize(Some(4))): [2200]=1, [2208]=28, [2216]=1, [2224]=4.
+            (if (i32.and
+                  (i32.and (i32.eq (i32.load8_u (i32.const 2200)) (i32.const 1)) (i32.eq (i32.load8_u (i32.const 2208)) (i32.const 28)))
+                  (i32.and (i32.eq (i32.load8_u (i32.const 2216)) (i32.const 1)) (i64.eq (i64.load (i32.const 2224)) (i64.const 4))))
+              (then (drop (call $resp-set-status (local.get $resp2) (i32.const 204))))
+              (else (drop (call $resp-set-status (local.get $resp2) (i32.const 500))))))
+          (else (drop (call $resp-set-status (local.get $resp2) (i32.const 502)))))
+        (call $stream-drop (local.get $ostream))
+        (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2400))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp2) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+  let small_loader = permissive_loader(WasmResourceLimits { max_payload_bytes: 4, ..Default::default() });
+  let (f_ovf, h_ovf) = mount_loaded(&ctx, &small_loader, "http-error-code-out-ovf", out_body_overflow_wasm).await.expect("mount out ovf");
+  let ovf_resp = h_ovf.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("out ovf resp");
+  assert_eq!(ovf_resp.status, 204, "expected guest to observe Some(HttpResponseBodySize(Some(4)))");
+  f_ovf.dispose().await.expect("dispose out ovf");
+
+  // 4. Non-HTTP IoError (wasi:filesystem read-via-stream on a file at invalid offset u64::MAX) -> None.
+  let tmp_dir = TempDir::new("http-error-code-fs");
+  std::fs::write(tmp_dir.path().join("f.txt"), b"hi").expect("write f.txt");
+  let extra_imports = r#"
+  (import "wasi:filesystem/types@0.2.0" (instance $ft
+    (alias outer 1 $input-stream (type $is-outer))
+    (export "input-stream" (type $is (eq $is-outer)))
+    (export "descriptor" (type $descriptor (sub resource)))
+    (type $filesize' u64) (export "filesize" (type $filesize (eq $filesize')))
+    (type $path-flags' (flags "symlink-follow")) (export "path-flags" (type $path-flags (eq $path-flags')))
+    (type $open-flags' (flags "create" "directory" "exclusive" "truncate")) (export "open-flags" (type $open-flags (eq $open-flags')))
+    (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
+    (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
+    (type $error-code' (enum
+      "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
+      "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
+      "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
+      "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
+      "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
+      "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"
+    ))
+    (export "error-code" (type $error-code (eq $error-code')))
+    (type $bdesc (borrow $descriptor)) (type $odesc (own $descriptor))
+    (export "[method]descriptor.open-at" (func (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string) (param "open-flags" $open-flags) (param "flags" $descriptor-flags) (result (result $odesc (error $error-code)))))
+    (export "[method]descriptor.read-via-stream" (func (param "self" $bdesc) (param "offset" $filesize) (result (result (own $is) (error $error-code)))))
+  ))
+  (alias export $ft "descriptor" (type $fs-descriptor))
+  (import "wasi:filesystem/preopens@0.2.0" (instance $preopens
+    (alias outer 1 $fs-descriptor (type $desc-outer))
+    (export "descriptor" (type $descriptor (eq $desc-outer)))
+    (export "get-directories" (func (result (list (tuple (own $descriptor) string)))))
+  ))"#;
+  let non_http_wasm = compile_wasi_http_component(
+    "http-error-code-non-http",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      data: r#"(data (i32.const 1024) "f.txt")"#,
+      imports: &[
+        "fields-new", "in-stream-read", "in-stream-drop", "http-error-code", "io-err-drop", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write",
+        "stream-drop",
+      ],
+      extra_imports,
+      extra_aliases: "\n  (alias export $preopens \"get-directories\" (func $get-dirs))\n  (alias export $ft \"[method]descriptor.open-at\" (func $open-at))\n  (alias export $ft \"[method]descriptor.read-via-stream\" (func $read-via-stream))",
+      extra_lowers: "\n  (core func $c-get-dirs (canon lower (func $get-dirs) (memory $memory) (realloc $realloc)))\n  (core func $c-open-at (canon lower (func $open-at) (memory $memory) (realloc $realloc)))\n  (core func $c-read-via-stream (canon lower (func $read-via-stream) (memory $memory)))\n  (core func $c-desc-drop (canon resource.drop $fs-descriptor))",
+      extra_core_imports: "\n    (import \"env\" \"get-dirs\" (func $get-dirs (param i32)))\n    (import \"env\" \"open-at\" (func $open-at (param i32 i32 i32 i32 i32 i32 i32)))\n    (import \"env\" \"read-via-stream\" (func $read-via-stream (param i32 i64 i32)))\n    (import \"env\" \"desc-drop\" (func $desc-drop (param i32)))",
+      extra_env_exports: "\n      (export \"get-dirs\" (func $c-get-dirs))\n      (export \"open-at\" (func $c-open-at))\n      (export \"read-via-stream\" (func $c-read-via-stream))\n      (export \"desc-drop\" (func $c-desc-drop))",
+      body: r#"(local $dir i32) (local $fd i32) (local $istream i32) (local $ioerr i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+        (call $get-dirs (i32.const 2048))
+        (local.set $dir (i32.load (i32.load (i32.const 2048))))
+        (call $open-at (local.get $dir) (i32.const 1) (i32.const 1024) (i32.const 5) (i32.const 0) (i32.const 1) (i32.const 2080))
+        (local.set $fd (i32.load (i32.const 2084)))
+        (call $read-via-stream (local.get $fd) (i64.const -1) (i32.const 2100))
+        (local.set $istream (i32.load (i32.const 2104)))
+        (call $in-stream-read (local.get $istream) (i64.const 16) (i32.const 2200))
+        (if (i32.and (i32.eq (i32.load8_u (i32.const 2200)) (i32.const 1)) (i32.eq (i32.load8_u (i32.const 2204)) (i32.const 0)))
+          (then
+            (local.set $ioerr (i32.load (i32.const 2208)))
+            (call $http-error-code (local.get $ioerr) (i32.const 2304))
+            (call $io-err-drop (local.get $ioerr))
+            (i32.store8 (i32.const 3000) (i32.load8_u (i32.const 2304))))
+          (else
+            (i32.store8 (i32.const 3000) (i32.const 255))))
+        (call $in-stream-drop (local.get $istream))
+        (call $desc-drop (local.get $fd))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (drop (call $resp-set-status (local.get $resp) (i32.const 200)))
+        (call $resp-body (local.get $resp) (i32.const 2400)) (local.set $obody (i32.load (i32.const 2404)))
+        (call $body-write (local.get $obody) (i32.const 2400)) (local.set $ostream (i32.load (i32.const 2404)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (call $stream-write (local.get $ostream) (i32.const 3000) (i32.const 1) (i32.const 2504))
+        (call $stream-drop (local.get $ostream))
+        (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2504))"#,
+      ..Default::default()
+    },
+  );
+  let fs_loader = default_loader().with_wasi_policy(WasmWasiPolicy::bounded_logger().with_preopened_dir(WasmWasiPreopenDir::read_only(tmp_dir.path().to_string_lossy(), "/mnt")));
+  let (f_fs, h_fs) = mount_loaded(&ctx, &fs_loader, "http-error-code-non-http", non_http_wasm).await.expect("mount non-http");
+  let fs_resp = h_fs.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("non-http resp");
+  assert_eq!(fs_resp.body.as_slice(), &[0], "non-HTTP IoError must map to None (0), got {:?}", fs_resp.body);
+  f_fs.dispose().await.expect("dispose non-http");
 }
