@@ -4,7 +4,7 @@ description: Reference for the native Rust cordis CLI (crates/cordis-cli), cover
 
 # Command Line Interface (CLI)
 
-The native Rust CLI in [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) provides the `cordis` binary, offline project scaffolding, declarative `cordis.yml` runtime execution, daemon supervision over length-prefixed binary `postcard` IPC, WASM plugin builds and HMR, and FIPS 204 ML-DSA-65 signing/verification.
+The native Rust CLI in [`crates/cordis-cli`](https://github.com/mustafa-phd/cordis/tree/main/crates/cordis-cli) provides the `cordis` binary, offline project scaffolding, declarative `cordis.yml` runtime execution, daemon supervision over length-prefixed binary `postcard` IPC, WASM plugin builds and HMR, and FIPS 204 ML-DSA-65 signing/verification.
 
 ## Global Options
 

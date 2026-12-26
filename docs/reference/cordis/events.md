@@ -120,8 +120,8 @@ Every subscription method has a `*_default` convenience variant that uses `Event
 use std::sync::Arc;
 use cordis_core::{AsyncCascadeMode, Context, CoreError, EventOptions, event_key};
 
-event_key!(struct Lookup => "cache:lookup", cordis_core::SyncMode, String, Option<String>);
-event_key!(struct RequestPipe => "http:pipe", AsyncCascadeMode, String, String);
+event_key!(Lookup => "cache:lookup", cordis_core::SyncMode, String, Option<String>);
+event_key!(RequestPipe => "http:pipe", AsyncCascadeMode, String, String);
 
 async fn events_example() -> Result<(), CoreError> {
   let ctx = Context::new();

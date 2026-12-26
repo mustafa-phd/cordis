@@ -221,7 +221,7 @@ When a fiber unloads, asynchronous callbacks (such as event listeners or backgro
 use std::sync::Arc;
 use cordis_core::{Context, CoreError, event_key};
 
-event_key!(struct SyncRequested => "archive/sync", String);
+event_key!(SyncRequested => "archive/sync", String);
 
 fn register_sync(ctx: &Context) -> Result<(), CoreError> {
   let fiber = ctx.fiber().clone();

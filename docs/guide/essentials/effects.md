@@ -71,7 +71,7 @@ use cordis_core::{Context, CoreError, EffectOutput};
 
 async fn open_connection() -> Result<Connection, CoreError> {
   // ...
-  # todo!()
+  Ok(Connection)
 }
 
 struct Connection;
@@ -159,7 +159,7 @@ How failures are surfaced depends on where they occur:
 ```rust
 use cordis_core::{AggregateError, Context, CoreError, event_key};
 
-event_key!(struct ShutdownHook => "app:shutdown");
+event_key!(ShutdownHook => "app:shutdown");
 
 fn handle_shutdown(ctx: &Context) -> Result<(), CoreError> {
   if let Err(agg) = ctx.emit::<ShutdownHook>(&()) {

@@ -4,9 +4,9 @@ description: Build and run a native Rust HTTP server with cordis-server, declara
 
 # HTTP Server
 
-Cordis provides fiber-scoped HTTP routing through [`crates/cordis-server`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-server) (`std:server`), built on **`ntex`**, **`tokio`**, **`serde`**, and **`futures-util`**. Every route registered on `Server` is backed by `ctx.effect()`, so routes are automatically cleaned up when their owning `Fiber` reloads or disposes.
+Cordis provides fiber-scoped HTTP routing through [`crates/cordis-server`](https://github.com/mustafa-phd/cordis/tree/main/crates/cordis-server) (`std:server`), built on **`ntex`**, **`tokio`**, **`serde`**, and **`futures-util`**. Every route registered on `Server` is backed by `ctx.effect()`, so routes are automatically cleaned up when their owning `Fiber` reloads or disposes.
 
-For a complete runnable starter project, see [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server):
+For a complete runnable starter project, see [`examples/rust-server`](https://github.com/mustafa-phd/cordis/tree/main/examples/rust-server):
 
 ```bash
 cargo run --manifest-path examples/rust-server/Cargo.toml

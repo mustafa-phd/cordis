@@ -69,9 +69,9 @@ cargo run --locked -p cordis-cli -- run ./cordis.yml --trust-key ./cordis.ml-dsa
 
 For full runnable starter projects in this repository, see:
 
-- [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) — Native Rust `1.100.1` (edition `2024`) HTTP server built on `cordis-server` (`ntex` + `tokio`) with fiber-scoped routes and binary `postcard` RPC.
-- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Standalone Rust `1.100.1` (edition `2024`) WASM Component Model plugin (`cordis:plugin@1.0.0`) targeting `wasm32-wasip2` with `cordis-package-sdk` (`CordisPlugin`) and binary `postcard`.
-- [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Standalone Wasmtime Component Model plugin host (`cordis-package-wasm`) implementing `cordis:plugin@1.0.0` with `--profile <minimal|standard|polyglot>` over binary `postcard`.
+- [`examples/rust-server`](https://github.com/mustafa-phd/cordis/tree/main/examples/rust-server) — Native Rust `1.100.1` (edition `2024`) HTTP server built on `cordis-server` (`ntex` + `tokio`) with fiber-scoped routes and binary `postcard` RPC.
+- [`examples/wasm-plugin`](https://github.com/mustafa-phd/cordis/tree/main/examples/wasm-plugin) — Standalone Rust `1.100.1` (edition `2024`) WASM Component Model plugin (`cordis:plugin@1.0.0`) targeting `wasm32-wasip2` with `cordis-package-sdk` (`CordisPlugin`) and binary `postcard`.
+- [`examples/wasmtime-plugin`](https://github.com/mustafa-phd/cordis/tree/main/examples/wasmtime-plugin) — Standalone Wasmtime Component Model plugin host (`cordis-package-wasm`) implementing `cordis:plugin@1.0.0` with `--profile <minimal|standard|polyglot>` over binary `postcard`.
 
 ## Next Steps
 
