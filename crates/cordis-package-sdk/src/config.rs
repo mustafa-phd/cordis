@@ -11,19 +11,49 @@ use serde::de::DeserializeOwned;
 const WIRE_OPTS: ConfigDecodeOptions =
   ConfigDecodeOptions { reject_non_finite_floats: true, check_ignored_depth: true, checked_int_narrowing: true, ..ConfigDecodeOptions::new(MAX_CONFIG_DECODE_DEPTH) };
 
-methods! {
-  #[inline] fn map_cfg_err(err: ConfigDecodeError) -> GuestError { match err { ConfigDecodeError::DepthExceeded { max } => GuestError::DepthExceeded { max }, ConfigDecodeError::Message(msg) => GuestError::ConfigDecode(msg) } }
-  /// Deserializes a [`WireConfigValue`] into `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
-  pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> { deserialize_config_node(WireConfigNode(value), WIRE_OPTS).map_err(map_cfg_err) }
+#[inline]
+fn map_cfg_err(err: ConfigDecodeError) -> GuestError {
+  match err {
+    ConfigDecodeError::DepthExceeded { max } => GuestError::DepthExceeded { max },
+    ConfigDecodeError::Message(msg) => GuestError::ConfigDecode(msg),
+  }
+}
+
+/// Deserializes a [`WireConfigValue`] into `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
+pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> {
+  deserialize_config_node(WireConfigNode(value), WIRE_OPTS).map_err(map_cfg_err)
 }
 
 #[derive(Clone, Copy)]
 struct WireConfigNode<'a>(&'a WireConfigValue);
 impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
-  methods! {
-    #[inline] fn kind(self) -> ConfigNodeKind<'de> { match self.0 { WireConfigValue::Null => ConfigNodeKind::Null, WireConfigValue::Bool(b) => ConfigNodeKind::Bool(*b), WireConfigValue::Int(i) => ConfigNodeKind::Int(*i), WireConfigValue::Float(f) => ConfigNodeKind::Float(*f), WireConfigValue::String(s) => ConfigNodeKind::String(s.as_str()), WireConfigValue::Array(items) => ConfigNodeKind::Array(items.len()), WireConfigValue::Object(entries) => ConfigNodeKind::Object(entries.len()) } }
-    #[inline] fn array_get(self, index: usize) -> Option<Self> { match self.0 { WireConfigValue::Array(items) => items.get(index).map(Self), _ => None } }
-    #[inline] fn object_get(self, index: usize) -> Option<(&'de str, Self)> { match self.0 { WireConfigValue::Object(entries) => entries.get(index).map(|(k, v)| (k.as_str(), Self(v))), _ => None } }
+  #[inline]
+  fn kind(self) -> ConfigNodeKind<'de> {
+    match self.0 {
+      WireConfigValue::Null => ConfigNodeKind::Null,
+      WireConfigValue::Bool(b) => ConfigNodeKind::Bool(*b),
+      WireConfigValue::Int(i) => ConfigNodeKind::Int(*i),
+      WireConfigValue::Float(f) => ConfigNodeKind::Float(*f),
+      WireConfigValue::String(s) => ConfigNodeKind::String(s.as_str()),
+      WireConfigValue::Array(items) => ConfigNodeKind::Array(items.len()),
+      WireConfigValue::Object(entries) => ConfigNodeKind::Object(entries.len()),
+    }
+  }
+
+  #[inline]
+  fn array_get(self, index: usize) -> Option<Self> {
+    match self.0 {
+      WireConfigValue::Array(items) => items.get(index).map(Self),
+      _ => None,
+    }
+  }
+
+  #[inline]
+  fn object_get(self, index: usize) -> Option<(&'de str, Self)> {
+    match self.0 {
+      WireConfigValue::Object(entries) => entries.get(index).map(|(k, v)| (k.as_str(), Self(v))),
+      _ => None,
+    }
   }
 }
 
@@ -54,12 +84,33 @@ mod flat_wire {
     InvalidTag,
   }
   impl From<WireCursorError> for InlineErr {
-    methods! { #[inline(always)] fn from(err: WireCursorError) -> Self { Self::Wire(err) } }
+    #[inline(always)]
+    fn from(err: WireCursorError) -> Self {
+      Self::Wire(err)
+    }
   }
-  methods! {
-    #[cold] fn map_wire_err(err: WireCursorError) -> GuestError { GuestError::Postcard(match err { WireCursorError::UnexpectedEnd => PostcardError::DeserializeUnexpectedEnd, WireCursorError::BadVarint(_) | WireCursorError::LimitExceeded { .. } => PostcardError::DeserializeBadVarint, WireCursorError::BadUtf8 => PostcardError::DeserializeBadUtf8 }) }
-    #[cold] fn map_inline_err(err: InlineErr) -> GuestError { match err { InlineErr::Wire(e) => map_wire_err(e), InlineErr::BadBool => GuestError::Postcard(PostcardError::DeserializeBadBool), InlineErr::InvalidTag | InlineErr::Overflow => GuestError::ConfigDecode(String::from("invalid wire config discriminant")) } }
-    #[inline(always)] fn zigzag_i64(zz: u64) -> i64 { ((zz >> 1) as i64) ^ (-((zz & 1) as i64)) }
+
+  #[cold]
+  fn map_wire_err(err: WireCursorError) -> GuestError {
+    GuestError::Postcard(match err {
+      WireCursorError::UnexpectedEnd => PostcardError::DeserializeUnexpectedEnd,
+      WireCursorError::BadVarint(_) | WireCursorError::LimitExceeded { .. } => PostcardError::DeserializeBadVarint,
+      WireCursorError::BadUtf8 => PostcardError::DeserializeBadUtf8,
+    })
+  }
+
+  #[cold]
+  fn map_inline_err(err: InlineErr) -> GuestError {
+    match err {
+      InlineErr::Wire(e) => map_wire_err(e),
+      InlineErr::BadBool => GuestError::Postcard(PostcardError::DeserializeBadBool),
+      InlineErr::InvalidTag | InlineErr::Overflow => GuestError::ConfigDecode(String::from("invalid wire config discriminant")),
+    }
+  }
+
+  #[inline(always)]
+  fn zigzag_i64(zz: u64) -> i64 {
+    ((zz >> 1) as i64) ^ (-((zz & 1) as i64))
   }
 
   struct InlineArena<'de> {
@@ -224,10 +275,19 @@ mod flat_wire {
     #[derive(Clone, Copy)]
     struct EmptyObj;
     impl<'de> ConfigNode<'de> for EmptyObj {
-      methods! {
-        #[inline(always)] fn kind(self) -> ConfigNodeKind<'de> { ConfigNodeKind::Object(0) }
-        #[inline(always)] fn array_get(self, _: usize) -> Option<Self> { None }
-        #[inline(always)] fn object_get(self, _: usize) -> Option<(&'de str, Self)> { None }
+      #[inline(always)]
+      fn kind(self) -> ConfigNodeKind<'de> {
+        ConfigNodeKind::Object(0)
+      }
+
+      #[inline(always)]
+      fn array_get(self, _: usize) -> Option<Self> {
+        None
+      }
+
+      #[inline(always)]
+      fn object_get(self, _: usize) -> Option<(&'de str, Self)> {
+        None
       }
     }
     deserialize_config_node(EmptyObj, FLAT_OPTS).map_err(map_cfg_err)
