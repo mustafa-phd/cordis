@@ -48,39 +48,12 @@ const STEP_60_MASKS: [u64; 61] = {
   }
   tbl
 };
-macro_rules! ensure {
-  ($cond:expr, $err:expr) => {
-    if !$cond {
-      return Err($err);
-    }
-  };
-}
-macro_rules! ret_if {
-  ($cond:expr, $val:expr) => {
-    if $cond {
-      return $val;
-    }
-  };
-}
-macro_rules! def_fns {
-  ($( $(#[$m:meta])* $vis:vis $n:ident($($a:ident : $t:ty),*) -> $r:ty => $b:expr ),* $(,)?) => {
-    $( $(#[$m])* $vis fn $n($($a : $t),*) -> $r { $b } )*
-  };
-  (const $( $(#[$m:meta])* $vis:vis $n:ident($($a:ident : $t:ty),*) -> $r:ty => $b:expr ),* $(,)?) => {
-    $( $(#[$m])* $vis const fn $n($($a : $t),*) -> $r { $b } )*
-  };
-}
 macro_rules! pub_const_methods {
   ($( $(#[$m:meta])* $n:ident(&$this:ident $(, $a:ident : $t:ty)*) -> $r:ty => $b:expr ),* $(,)?) => {
     $( $(#[$m])* pub const fn $n(&$this $(, $a : $t)*) -> $r { $b } )*
   };
   (mut $( $(#[$m:meta])* $n:ident($this:ident $(, $a:ident : $t:ty)*) -> $r:ty => $b:expr ),* $(,)?) => {
     $( $(#[$m])* pub const fn $n(mut $this $(, $a : $t)*) -> $r { $b } )*
-  };
-}
-macro_rules! pub_methods {
-  ($( $(#[$m:meta])* $n:ident($($a:tt)*) -> $r:ty => $b:expr ),* $(,)?) => {
-    $( $(#[$m])* pub fn $n($($a)*) -> $r { $b } )*
   };
 }
 const F_SEC: u8 = 0;
