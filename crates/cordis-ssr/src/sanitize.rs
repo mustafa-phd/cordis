@@ -510,6 +510,25 @@ fn valid_name(n: &str) -> bool {
   !b.is_empty() && b.iter().all(|&c| NAME_CHAR_LUT[c as usize] != 0)
 }
 
+#[inline]
+fn valid_attr_name(n: &str) -> bool {
+  let b = n.as_bytes();
+  if b.is_empty() {
+    return false;
+  }
+  if b.iter().all(|&c| NAME_CHAR_LUT[c as usize] != 0) {
+    return true;
+  }
+  n.chars().all(|c| {
+    if c.is_ascii() {
+      NAME_CHAR_LUT[c as usize] != 0
+    } else {
+      let u = c as u32;
+      !c.is_control() && !c.is_whitespace() && !(0xFDD0..=0xFDEF).contains(&u) && (u & 0xFFFE) != 0xFFFE
+    }
+  })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttrKind {
   Blocked,
@@ -522,7 +541,7 @@ pub(crate) enum AttrKind {
 
 #[inline]
 pub(crate) fn classify_attr(n: &str) -> AttrKind {
-  if !valid_name(n) {
+  if !valid_attr_name(n) {
     return AttrKind::Blocked;
   }
   let b = n.as_bytes();

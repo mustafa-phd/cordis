@@ -32,6 +32,7 @@ const CLOSING_TAIL: &str = "</body></html>";
 const SWAP_RUNTIME_BODY: &str = include_str!("swap_runtime.js");
 const ISLAND_RUNTIME_BODY: &str = include_str!("island_runtime.js");
 const REC_WALK_DEPTH: usize = 64;
+const MAX_BLOCKING_DEPTH: usize = 128;
 const IN_FLIGHT_SMALL_CAP: usize = 16;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -920,7 +921,7 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
   #[inline]
   fn reserve_children(&mut self, len: usize) {
     if len >= 8 {
-      self.out.reserve(len.saturating_mul(32).min(64 * 1024).min(self.budget.limit.saturating_sub(self.out.len())));
+      self.out.reserve(len.saturating_mul(128).min(512 * 1024).min(self.budget.limit.saturating_sub(self.out.len())));
     }
   }
   #[inline(always)]
@@ -1210,7 +1211,7 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
       }
       rendered.push(' ');
       if raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
-        rendered.extend(raw_name.bytes().map(|b| b.to_ascii_lowercase() as char));
+        rendered.extend(raw_name.chars().map(|c| c.to_ascii_lowercase()));
       } else {
         rendered.push_str(raw_name);
       }
@@ -1346,54 +1347,6 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
     Some(mut p) => {
       let close_len = close_tag.map_or(0, |t| t.len() + 3);
       let (b_start, b_end, b_rep) = body_splice.as_ref().map_or((0, 0, ""), |(s, e, r)| (*s, *e, r.as_str()));
-      let prefix_len = p.len() + head.len() + close_len + b_start + b_rep.len();
-      let final_len = prefix_len + (post.len() - b_end);
-      if post.capacity() >= final_len + extra {
-        if head.is_empty() && close_tag.is_none() && b_end == 0 {
-          post.insert_str(0, &p);
-          return post;
-        }
-        if prefix_len <= 1024 {
-          let mut buf = [0u8; 1024];
-          let mut n = 0;
-          buf[n..n + p.len()].copy_from_slice(p.as_bytes());
-          n += p.len();
-          buf[n..n + head.len()].copy_from_slice(head.as_bytes());
-          n += head.len();
-          if let Some(tag) = close_tag {
-            buf[n..n + 2].copy_from_slice(b"</");
-            n += 2;
-            buf[n..n + tag.len()].copy_from_slice(tag.as_bytes());
-            n += tag.len();
-            buf[n] = b'>';
-            n += 1;
-          }
-          if b_start > 0 {
-            buf[n..n + b_start].copy_from_slice(&post.as_bytes()[..b_start]);
-            n += b_start;
-          }
-          if !b_rep.is_empty() {
-            buf[n..n + b_rep.len()].copy_from_slice(b_rep.as_bytes());
-            n += b_rep.len();
-          }
-          if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
-            if b_end == 0 {
-              post.insert_str(0, prefix);
-            } else {
-              post.replace_range(0..b_end, prefix);
-            }
-            return post;
-          }
-        }
-        p.reserve(head.len() + close_len + b_start + b_rep.len());
-        push_head_prefix(&mut p, &head, close_tag, &post[..b_start], b_rep);
-        if b_end == 0 {
-          post.insert_str(0, &p);
-        } else {
-          post.replace_range(0..b_end, &p);
-        }
-        return post;
-      }
       p.reserve_exact(head.len() + close_len + b_start + b_rep.len() + (post.len() - b_end) + extra);
       push_head_prefix(&mut p, &head, close_tag, &post[..b_start], b_rep);
       p.push_str(&post[b_end..]);
@@ -1576,10 +1529,6 @@ fn write_script(out: &mut String, nonce: Option<&str>, body: &str) {
 
 fn check_max_bytes(total: usize, max_bytes: Option<usize>) -> Result<(), SsrError> {
   max_bytes.filter(|&max| total > max).map_or(Ok(()), |max| Err(SsrError::Limit(format!("max output bytes ({max}) exceeded"))))
-}
-
-fn check_max_suspense(next_id: u64, max_suspense: Option<usize>) -> Result<(), SsrError> {
-  max_suspense.filter(|&max| next_id >= max as u64).map_or(Ok(()), |max| Err(SsrError::Limit(format!("max suspense boundaries ({max}) exceeded"))))
 }
 
 fn island_runtime_extra(has_island: bool, nonce: Option<&str>) -> usize {
@@ -2692,14 +2641,15 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs: Vec<(u64, Option<Html>)> = Vec::with_capacity(wave_len);
   let mut inf = InFlight::default();
-  for (id, efb, fut) in pending {
+  for (idx, (id, efb, fut)) in pending.into_iter().enumerate() {
     err_fbs.push((id, efb));
-    inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2).with_abort(opts.abort_signal.clone()) });
+    inf.push(PendingBoundary { id: idx as u64, fut: TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2).with_abort(opts.abort_signal.clone()) });
   }
   let mut resolved: Vec<Option<(u64, Html)>> = (0..wave_len).map(|_| None).collect();
-  while let Some((id, res)) = inf.next().await {
-    if let Some(idx) = err_fbs.iter().position(|(eid, _)| *eid == id) {
-      let fb = err_fbs[idx].1.take();
+  while let Some((slot, res)) = inf.next().await {
+    let idx = slot as usize;
+    if let Some((orig_id, fb_slot)) = err_fbs.get_mut(idx) {
+      let (id, fb) = (*orig_id, fb_slot.take());
       let node = match res {
         Ok(n) => n,
         Err(e @ SsrError::Aborted) => return Err(e),
@@ -2715,28 +2665,53 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
   Ok(resolved.into_iter().flatten().collect())
 }
 
+fn blocking_depth_err() -> SsrError {
+  SsrError::Limit(format!("max blocking traversal depth ({MAX_BLOCKING_DEPTH}) exceeded"))
+}
+
 async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To, mut total_boundaries: u64) -> Result<(Html, u64), SsrError> {
-  let mut frontier: Vec<&mut Html> = vec![&mut root];
+  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
+  let mut frontier: Vec<(&mut Html, usize, bool)> = vec![(&mut root, 0, false)];
   loop {
     let (mut targets, mut pending) = (Vec::new(), Vec::new());
-    while let Some(node) = frontier.pop() {
+    while let Some((node, depth, in_fb)) = frontier.pop() {
+      if depth > MAX_BLOCKING_DEPTH {
+        return Err(blocking_depth_err());
+      }
+      let next_depth = depth + 1;
       match node {
         Html::Blocking(err_fb, fut) => {
-          check_max_suspense(total_boundaries, opts.max_suspense_boundaries)?;
+          if !budget.check_suspense(total_boundaries) {
+            return Err(budget.take_err());
+          }
           let id = total_boundaries;
           total_boundaries += 1;
           pending.push((id, err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty)), std::mem::replace(fut, Box::pin(std::future::pending()))));
-          targets.push(node);
+          targets.push((node, next_depth, in_fb));
         }
-        Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => frontier.extend(ch.iter_mut().rev()),
+        Html::Text(s) | Html::Raw(s) if !in_fb => {
+          budget.add_base_bytes(s.len());
+          if budget.err.is_some() {
+            return Err(budget.take_err());
+          }
+        }
+        Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => {
+          frontier.extend(ch.iter_mut().rev().map(|c| (c, next_depth, in_fb)));
+        }
         Html::Island(island) => {
           if matches!(island.directive, Some(ClientDirective::Only(_))) {
             if let Some(fb) = island.fallback.as_mut() {
-              frontier.push(fb);
+              frontier.push((fb, next_depth, in_fb));
             }
           } else {
-            frontier.push(&mut island.child);
+            frontier.push((&mut island.child, next_depth, in_fb));
           }
+        }
+        Html::Suspense(fb, err_fb, _) => {
+          if let Some(efb) = err_fb.as_mut() {
+            frontier.push((efb, next_depth, true));
+          }
+          frontier.push((fb, next_depth, true));
         }
         _ => {}
       }
@@ -2745,9 +2720,9 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To, mut
       break;
     }
     let wave = resolve_blocking_wave(pending, opts, to).await?;
-    for (target, (_, node)) in targets.into_iter().zip(wave).rev() {
+    for ((target, depth, in_fb), (_, node)) in targets.into_iter().zip(wave).rev() {
       *target = node;
-      frontier.push(target);
+      frontier.push((target, depth, in_fb));
     }
   }
   drop(frontier);
@@ -2769,13 +2744,15 @@ enum SyncRenderOutcome {
   AsyncBody(Box<(SyncOrAsyncWalk, bool)>),
 }
 
-fn render_to_string_sync_pass(mut html: Html, opts: Option<&RenderOptions>) -> Result<SyncRenderOutcome, SsrError> {
-  if opts.and_then(|o| o.abort_signal.as_ref()).is_some_and(AbortSignal::is_aborted) {
+fn render_to_string_sync_pass<const WITH_OPTS: bool>(mut html: Html, opts: Option<&RenderOptions>) -> Result<SyncRenderOutcome, SsrError> {
+  if WITH_OPTS && opts.and_then(|o| o.abort_signal.as_ref()).is_some_and(AbortSignal::is_aborted) {
     return Err(SsrError::Aborted);
   }
-  let (nonce, nonce_policy, max_output_bytes, max_suspense_boundaries, link_target) = match opts {
-    Some(o) => (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes, o.max_suspense_boundaries, o.emit_link_headers.then_some(&o.response)),
-    None => (None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES), None),
+  let (nonce, nonce_policy, max_output_bytes, max_suspense_boundaries, link_target) = if WITH_OPTS {
+    let o = opts.expect("opts required when WITH_OPTS");
+    (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes, o.max_suspense_boundaries, o.emit_link_headers.then_some(&o.response))
+  } else {
+    (None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES), None)
   };
   match &mut html {
     Html::Empty => return Ok(SyncRenderOutcome::Done(String::new())),
@@ -2875,23 +2852,23 @@ async fn render_to_string_async_tail(outcome: SyncRenderOutcome, opts: Option<&R
   }
 }
 
-async fn render_to_string_inner(html: Html, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
-  let res = match render_to_string_sync_pass(html, opts) {
-    Ok(SyncRenderOutcome::Done(s)) => Ok(s),
-    Ok(pending) => Box::pin(render_to_string_async_tail(pending, opts)).await,
-    Err(e) => Err(e),
-  };
-  if let (Err(e), Some(o)) = (&res, opts) {
-    o.notify_error(e);
-  }
-  res
-}
-
 pub async fn render_to_string(html: Html) -> String {
-  render_to_string_inner(html, None).await.unwrap_or_default()
+  match render_to_string_sync_pass::<false>(html, None) {
+    Ok(SyncRenderOutcome::Done(s)) => s,
+    Ok(pending) => Box::pin(render_to_string_async_tail(pending, None)).await.unwrap_or_default(),
+    Err(_) => String::new(),
+  }
 }
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  render_to_string_inner(html, Some(opts)).await
+  let res = match render_to_string_sync_pass::<true>(html, Some(opts)) {
+    Ok(SyncRenderOutcome::Done(s)) => Ok(s),
+    Ok(pending) => Box::pin(render_to_string_async_tail(pending, Some(opts))).await,
+    Err(e) => Err(e),
+  };
+  if let Err(ref e) = res {
+    opts.notify_error(e);
+  }
+  res
 }
 pub fn render_stream(html: Html) -> HtmlStream {
   render_stream_with_options(html, RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled))
@@ -2908,25 +2885,35 @@ pub async fn prepare_stream(html: Html) -> Result<PreparedStream, SsrError> {
   prepare_stream_with_options(html, RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled)).await
 }
 
-fn has_blocking_node(nodes: &[Html]) -> bool {
-  let mut st: Vec<&Html> = nodes.iter().collect();
-  while let Some(n) = st.pop() {
+fn has_blocking_node(nodes: &[Html]) -> Result<bool, SsrError> {
+  let mut st: Vec<(&Html, usize)> = nodes.iter().map(|n| (n, 0)).collect();
+  while let Some((n, depth)) = st.pop() {
+    if depth > MAX_BLOCKING_DEPTH {
+      return Err(blocking_depth_err());
+    }
+    let next_depth = depth + 1;
     match n {
-      Html::Blocking(..) => return true,
-      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => st.extend(ch.iter()),
+      Html::Blocking(..) => return Ok(true),
+      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => st.extend(ch.iter().map(|c| (c, next_depth))),
       Html::Island(island) => {
         if matches!(island.directive, Some(ClientDirective::Only(_))) {
           if let Some(fb) = island.fallback.as_ref() {
-            st.push(fb);
+            st.push((fb, next_depth));
           }
         } else {
-          st.push(&island.child);
+          st.push((&island.child, next_depth));
         }
+      }
+      Html::Suspense(fb, err_fb, _) => {
+        if let Some(efb) = err_fb.as_deref() {
+          st.push((efb, next_depth));
+        }
+        st.push((fb, next_depth));
       }
       _ => {}
     }
   }
-  false
+  Ok(false)
 }
 
 async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To) -> Result<StreamEngine, SsrError> {
@@ -2988,7 +2975,7 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To) -> Result<
     }
     if body_chunks.len() == 1 { BodyOutput::Single(body_chunks.pop().unwrap_or_default()) } else { BodyOutput::Chunks(body_chunks, total_chunks) }
   };
-  if has_blocking_node(hs.hoisted.nodes()) {
+  if has_blocking_node(hs.hoisted.nodes())? {
     let (resolved_head, head_blk_count) = resolve_blocking_tree(Html::Fragment(hs.hoisted.take_nodes()), opts, to, nid).await?;
     nid = head_blk_count;
     let (mut new_hc, (ha, ba)) = (HeadCollector::default(), hs.hoisted.take_root_attrs());
