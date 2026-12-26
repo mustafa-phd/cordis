@@ -364,7 +364,7 @@ impl<'de> Deserialize<'de> for HeaderPatch {
 }
 impl HeaderPatch {
   fn ops_mut(&mut self, extra_len: usize) -> &mut Vec<(String, HeaderPatchOp)> {
-    let arc = self.inner.get_or_insert_with(|| Arc::new(HeaderPatchInner::new(Vec::with_capacity(extra_len.max(1)))));
+    let arc = self.inner.get_or_insert_with(|| Arc::new(HeaderPatchInner::new(Vec::with_capacity(extra_len.max(4)))));
     if Arc::strong_count(arc) > 1 {
       let mut ops = Vec::with_capacity((arc.ops.len() + extra_len).max(4));
       ops.extend_from_slice(&arc.ops);

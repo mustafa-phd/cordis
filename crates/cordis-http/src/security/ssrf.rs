@@ -71,6 +71,7 @@ const IPV4_FIRST_OCTET: [u8; 256] = {
 };
 
 fwd_methods! {
+  #[inline]
   pub const fn normalize_ip(ip: IpAddr) -> IpAddr => match ip { IpAddr::V6(v6) => match v6.to_ipv4_mapped() { Some(v4) => IpAddr::V4(v4), None => ip }, v4 => v4 };
   #[inline]
   pub const fn classify_ipv4(ip: Ipv4Addr) -> IpClass => {

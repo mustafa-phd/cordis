@@ -43,16 +43,51 @@ fwd_methods! {
       b"ico" => "image/x-icon", b"woff2" => "font/woff2", b"wasm" => "application/wasm", b"pdf" => "application/pdf", _ => "application/octet-stream",
     }
   };
-  #[inline]
+  #[inline(always)]
   fn hex_byte(b: &[u8], pos: usize) -> Option<u8> => { bail_if!(pos + 2 >= b.len(), None); Some((cordis_integrity::hex_nibble(b[pos + 1])? << 4) | cordis_integrity::hex_nibble(b[pos + 2])?) };
+  #[cold]
+  fn decode_percent_lenient_long(b: &[u8], input: &str, pct: usize, first_byte: u8) -> Cow<'static, str> => {
+    let mut out = Vec::with_capacity(b.len() - 2);
+    out.extend_from_slice(&b[..pct]);
+    out.push(first_byte);
+    out.extend(percent_encoding::percent_decode_str(&input[pct + 3..]));
+    Cow::Owned(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+  };
   #[inline]
   pub fn decode_percent_lenient(input: &str) -> Cow<'_, str> => {
     let b = input.as_bytes();
-    let Some(first) = memchr::memchr_iter(b'%', b).find(|&p| p + 2 < b.len() && b[p + 1].is_ascii_hexdigit() && b[p + 2].is_ascii_hexdigit()) else { return Cow::Borrowed(input) };
-    let mut out = Vec::with_capacity(b.len());
-    out.extend_from_slice(&b[..first]);
-    out.extend(percent_encoding::percent_decode_str(&input[first..]));
-    Cow::Owned(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    let mut scan = 0usize;
+    let (pct, first_byte) = loop {
+      let Some(rel) = memchr::memchr(b'%', &b[scan..]) else { return Cow::Borrowed(input) };
+      let p = scan + rel;
+      if let Some(decoded) = hex_byte(b, p) {
+        break (p, decoded);
+      }
+      scan = p + 1;
+    };
+    if b.len() > 128 {
+      return decode_percent_lenient_long(b, input, pct, first_byte);
+    }
+    let mut buf = [0u8; 128];
+    buf[..pct].copy_from_slice(&b[..pct]);
+    buf[pct] = first_byte;
+    let (mut w, mut pos) = (pct + 1, pct + 3);
+    while pos < b.len() {
+      let c = b[pos];
+      if c == b'%'
+        && let Some(decoded) = hex_byte(b, pos)
+      {
+        buf[w] = decoded;
+        w += 1;
+        pos += 3;
+        continue;
+      }
+      buf[w] = c;
+      w += 1;
+      pos += 1;
+    }
+    let decoded = &buf[..w];
+    Cow::Owned(std::str::from_utf8(decoded).map_or_else(|_| String::from_utf8_lossy(decoded).into_owned(), str::to_owned))
   };
   pub fn to_postcard_bytes[T: Serialize + ?Sized](v: &T) -> Result<Vec<u8>, HttpError> => cordis_integrity::codec::encode_postcard(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}")));
   pub fn from_postcard_bytes[T: DeserializeOwned](b: &[u8]) -> Result<T, HttpError> => cordis_integrity::codec::decode_postcard(b).map_err(|e| HttpError::decode_error(format!("postcard deserialize: {e}")));
