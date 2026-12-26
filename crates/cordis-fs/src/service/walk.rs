@@ -9,9 +9,9 @@ use url::Url;
 
 pub(crate) struct WalkFrame<D> {
   pub(crate) dir: D,
-  pub(crate) canon: Option<Url>,
+  canon: Option<Url>,
   pub(crate) rel: String,
-  pub(crate) depth: usize,
+  depth: usize,
 }
 enum WalkTask<D> {
   Enter(WalkFrame<D>),
@@ -30,7 +30,7 @@ pub(crate) struct EntryPlan {
   pub(crate) rel_is_name: bool,
   pub(crate) descend: bool,
   pub(crate) can_yield: bool,
-  pub(crate) can_yield_dir: bool,
+  can_yield_dir: bool,
 }
 pub(crate) struct ResolvedSym<D> {
   pub(crate) url: Url,
@@ -106,7 +106,7 @@ impl<D> WalkCore<D> {
     self.cur = Some(frame);
   }
   #[inline]
-  pub(crate) fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
+  fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
     self.exclude.as_ref().is_some_and(|ex| if is_dir { ex.is_match_dir(rel) } else { ex.is_match(rel) })
   }
   #[inline]

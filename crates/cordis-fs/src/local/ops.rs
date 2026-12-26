@@ -498,6 +498,13 @@ fn write_append_all(file: &std::fs::File, data: &[u8], url: &Url) -> FsResult<us
   write_all_loop(data, url, |slice, _| Ok((&*file).write(slice)))
 }
 
+fn map_try_lock_err(e: std::fs::TryLockError, url: &Url) -> FsError {
+  match e {
+    std::fs::TryLockError::WouldBlock => fserr(FsErrorCode::Busy, url, "file is locked"),
+    std::fs::TryLockError::Error(io) => io_err(io, url, Op::Mut),
+  }
+}
+
 pub(super) struct LocalFileHandle {
   file: RwLock<Option<Arc<std::fs::File>>>,
   url: Url,
@@ -588,6 +595,21 @@ impl FileHandle for LocalFileHandle {
   }
   fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
     self.run_file(move |file, url| file.sync_all().map_err(|e| io_err(e, &url, Op::Mut)))
+  }
+  fn lock(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.lock().map_err(|e| io_err(e, &url, Op::Mut)))
+  }
+  fn lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.lock_shared().map_err(|e| io_err(e, &url, Op::Mut)))
+  }
+  fn try_lock(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.try_lock().map_err(|e| map_try_lock_err(e, &url)))
+  }
+  fn try_lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.try_lock_shared().map_err(|e| map_try_lock_err(e, &url)))
+  }
+  fn unlock(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.unlock().map_err(|e| io_err(e, &url, Op::Mut)))
   }
   fn close(&self) -> BoxFuture<'_, FsResult<()>> {
     let taken = lock_write(&self.file).take();
