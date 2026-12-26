@@ -22,16 +22,13 @@ impl TemplateValue {
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
     encode_postcard(self)
   }
-
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
     decode_postcard_bounded(bytes)
   }
-
   #[cfg(feature = "runtime")]
   pub fn from_postcard_map(bytes: &[u8]) -> Result<std::collections::HashMap<String, Self>, PostcardDecodeError> {
     decode_postcard_bounded(bytes)
   }
-
   pub fn is_truthy(&self) -> bool {
     match self {
       Self::Null => false,
@@ -43,12 +40,10 @@ impl TemplateValue {
       Self::Map(m) => !m.is_empty(),
     }
   }
-
   #[cfg(feature = "json")]
   pub fn to_json_string(&self) -> String {
     serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))
   }
-
   #[inline]
   pub fn alloc_weight_capped(&self, limit: usize) -> usize {
     match self {
@@ -59,7 +54,6 @@ impl TemplateValue {
       _ => self.alloc_weight_capped_nested(limit),
     }
   }
-
   fn alloc_weight_capped_nested(&self, limit: usize) -> usize {
     let (mut total, mut st) = (0usize, vec![self]);
     while let Some(node) = st.pop() {
@@ -96,7 +90,6 @@ impl TemplateValue {
     }
     total
   }
-
   pub const fn type_name(&self) -> &'static str {
     match self {
       Self::Null => "null",
@@ -133,14 +126,8 @@ macro_rules! impl_from_template_value {
 }
 
 impl_from_template_value!(
-  bool => |v| Self::Bool(v),
-  i64 => |v| Self::Int(v),
-  i32 => |v| Self::Int(i64::from(v)),
-  f64 => |v| Self::Float(v),
-  String => |v| Self::String(v),
-  &str => |v| Self::String(v.to_owned()),
-  Vec<TemplateValue> => |v| Self::List(v),
-  BTreeMap<String, TemplateValue> => |v| Self::Map(v),
+  bool => |v| Self::Bool(v), i64 => |v| Self::Int(v), i32 => |v| Self::Int(i64::from(v)), f64 => |v| Self::Float(v),
+  String => |v| Self::String(v), &str => |v| Self::String(v.to_owned()), Vec<TemplateValue> => |v| Self::List(v), BTreeMap<String, TemplateValue> => |v| Self::Map(v),
 );
 
 #[cfg(feature = "json")]
