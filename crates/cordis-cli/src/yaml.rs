@@ -2,8 +2,9 @@
 use crate::config::ConfigValueJson;
 use crate::config::merge_objects_tracked;
 use crate::include::{DiagnosticWarning, group_members};
-use crate::macros::{FxHashMap, push_i64};
+use crate::macros::push_i64;
 use crate::{GROUP_NAME, MAX_EVAL_DEPTH, MAX_EVAL_NODES};
+use cordis_integrity::FxHashMap;
 use cordis_spec::ConfigObject;
 use cordis_spec::value::ConfigValue;
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};

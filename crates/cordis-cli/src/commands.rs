@@ -3,7 +3,6 @@ use crate::cli::{CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, Graph
 use crate::config::ConfigValueJson;
 use crate::config::{DiffLeafRef, ResolvedConfig, builtin_service_feature, compiled_features, extract_plugin_builds, lookup_config_key, lookup_config_key_with_paths, resolve_config_sync};
 use crate::env::{CliEnvResult, EnvError, EnvLoadOptions, EnvValueSource, LoadedEnv, is_sensitive_key, load_cli_env_for_config, resolve_effective_mode};
-use crate::macros::{FxHashMap, FxHashSet};
 use crate::runtime::validate_builtin_service_config;
 use crate::signing::{PluginBuildConfig, load_trust_store_from_paths_with_fallback, run_sign_wasm, validate_wasm_plugin_path, write_file_atomic};
 #[cfg(feature = "json")]
@@ -17,6 +16,7 @@ use crate::{
   GROUP_NAME, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, SUPPORTED_WIT_WORLDS, WASM_POLICY_STATUS, encode_postcard, read_bounded_bytes, read_bounded_string,
 };
 use cordis_fs::{parent_dir_or_dot as base_dir, resolve_relative_path as resolve_rel};
+use cordis_integrity::{FxHashMap, FxHashSet};
 use cordis_package_wasm::{is_wasm_path, validate_wasm_component_header};
 #[cfg(feature = "json")]
 use cordis_spec::SchemaType;
