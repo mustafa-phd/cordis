@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-use crate::error::IntegrityError;
+use crate::error::{IntegrityError, check_digest};
 use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash, blake3_hash};
 
 const MERKLE_LEAF_PREFIX: u8 = 0x00;
@@ -141,11 +141,6 @@ impl MerkleInclusionProof {
 }
 
 #[inline]
-fn check_merkle_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash) -> Result<(), IntegrityError> {
-  (expected == actual).then_some(()).ok_or_else(|| IntegrityError::DigestMismatch { label: label.into(), expected, actual })
-}
-
-#[inline]
 fn advance_rfc9162(fn_idx: &mut u64, sn: &mut u64, hashes: &[Blake3Hash], mut step: impl FnMut(&Blake3Hash, bool)) -> Result<(), IntegrityError> {
   for h in hashes {
     if *sn == 0 {
@@ -175,7 +170,7 @@ pub fn verify_inclusion(proof: &MerkleInclusionProof, entry_hash: &Blake3Hash, r
   }
   let (mut fn_idx, mut sn, mut r) = (proof.leaf_index, proof.tree_size - 1, merkle_leaf_hash(entry_hash));
   advance_rfc9162(&mut fn_idx, &mut sn, &proof.hashes, |p, left| r = if left { merkle_node_hash(p, &r) } else { merkle_node_hash(&r, p) })?;
-  check_merkle_digest("merkle inclusion proof", *root, r)
+  check_digest("merkle inclusion proof", *root, r)
 }
 
 /// Compact RFC 9162 Merkle consistency proof authenticating append-only growth from `old_size` to `new_size`.
@@ -204,9 +199,9 @@ pub fn verify_consistency(proof: &MerkleConsistencyProof, old_root: &Blake3Hash,
     if !proof.hashes.is_empty() {
       return Err(IntegrityError::VerificationFailed);
     }
-    check_merkle_digest("merkle consistency old root", merkle_empty_root(), *old_root)?;
+    check_digest("merkle consistency old root", merkle_empty_root(), *old_root)?;
     if proof.new_size == 0 {
-      check_merkle_digest("merkle consistency new root", merkle_empty_root(), *new_root)?;
+      check_digest("merkle consistency new root", merkle_empty_root(), *new_root)?;
     }
     return Ok(());
   }
@@ -214,7 +209,7 @@ pub fn verify_consistency(proof: &MerkleConsistencyProof, old_root: &Blake3Hash,
     if !proof.hashes.is_empty() {
       return Err(IntegrityError::VerificationFailed);
     }
-    return check_merkle_digest("merkle consistency root", *old_root, *new_root);
+    return check_digest("merkle consistency root", *old_root, *new_root);
   }
   let (mut fn_idx, mut sn) = (proof.old_size - 1, proof.new_size - 1);
   while (fn_idx & 1) == 1 {
@@ -236,6 +231,6 @@ pub fn verify_consistency(proof: &MerkleConsistencyProof, old_root: &Blake3Hash,
       sr = merkle_node_hash(&sr, c);
     }
   })?;
-  check_merkle_digest("merkle consistency old root", *old_root, fr)?;
-  check_merkle_digest("merkle consistency new root", *new_root, sr)
+  check_digest("merkle consistency old root", *old_root, fr)?;
+  check_digest("merkle consistency new root", *new_root, sr)
 }

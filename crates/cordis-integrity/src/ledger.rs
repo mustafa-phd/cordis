@@ -5,13 +5,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::de::{self, Visitor};
+use serde::de;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "pqc")]
 pub use crate::checkpoint::*;
 use crate::codec::{WireReader, encode_postcard_bounded};
-use crate::error::{IntegrityError, de_bounded_seq, map_encode_bounded_err, ser_err};
+use crate::error::{IntegrityError, check_digest, de_bounded_seq, de_bounded_str, map_encode_bounded_err, ser_err};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash_postcard};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use crate::tile::{
@@ -43,20 +43,7 @@ impl LedgerLimits {
 }
 
 fn de_bounded_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-  struct KindVisitor;
-  impl Visitor<'_> for KindVisitor {
-    type Value = String;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      write!(f, "ledger entry kind string (max {DEFAULT_LEDGER_MAX_KIND_BYTES} bytes)")
-    }
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
-      if v.len() > DEFAULT_LEDGER_MAX_KIND_BYTES {
-        return Err(E::custom(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: DEFAULT_LEDGER_MAX_KIND_BYTES, actual: v.len() }));
-      }
-      Ok(v.to_owned())
-    }
-  }
-  d.deserialize_str(KindVisitor)
+  de_bounded_str(d, DEFAULT_LEDGER_MAX_KIND_BYTES, "ledger entry kind bytes", None)
 }
 fn de_bounded_peaks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Blake3Hash>, D::Error> {
   de_bounded_seq(d, MAX_MERKLE_PROOF_LEN, "ledger evicted frontier peaks")
@@ -340,10 +327,7 @@ impl IntegrityLedger {
   pub fn attach_tile_store(&mut self, store: Arc<dyn MerkleTileStore>) -> Result<(), IntegrityError> {
     let total = self.total_count();
     if total > 0 {
-      let (actual, expected) = (tile_merkle_root(store.as_ref(), total)?, self.merkle_root());
-      if actual != expected {
-        return Err(IntegrityError::DigestMismatch { label: "attached tile store merkle root".into(), expected, actual });
-      }
+      check_digest("attached tile store merkle root", self.merkle_root(), tile_merkle_root(store.as_ref(), total)?)?;
     }
     self.tiles = LedgerTileStore::External { store, active: Vec::new() };
     Ok(())
@@ -461,10 +445,7 @@ impl IntegrityLedger {
     if evicted_count == 0 && anchor_prev_hash != Blake3Hash::ZERO {
       return Err(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor_prev_hash });
     }
-    let peaks_len = r.read_usize()?;
-    if peaks_len > MAX_MERKLE_PROOF_LEN {
-      return Err(IntegrityError::LimitExceeded { kind: "ledger evicted frontier peaks", limit: MAX_MERKLE_PROOF_LEN, actual: peaks_len });
-    }
+    let peaks_len = r.read_bounded_len(MAX_MERKLE_PROOF_LEN, "ledger evicted frontier peaks")?;
     let expected_peaks = evicted_count.count_ones() as usize;
     if peaks_len != expected_peaks {
       return Err(IntegrityError::Serialization(format!("merkle frontier peak count mismatch: expected {expected_peaks} for size {evicted_count}, got {peaks_len}")));
@@ -474,18 +455,12 @@ impl IntegrityLedger {
       evicted_peaks.push(r.read_hash()?);
     }
     let evicted_frontier = MerkleFrontier::from_parts(evicted_count, evicted_peaks)?;
-    let count = r.read_usize()?;
-    if count > limits.max_entries {
-      return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: limits.max_entries, actual: count });
-    }
+    let count = r.read_bounded_len(limits.max_entries, "ledger entries")?;
     check_anchor(evicted_count, anchor_prev_hash, count)?;
     let max_possible = r.remaining().len() / MIN_ENTRY_WIRE_BYTES;
     let (mut entries, mut frontier, mut prev) = (VecDeque::new(), evicted_frontier.clone(), anchor_prev_hash);
     for index in 0..count {
-      let (seq, prev_hash, payload_hash, kind_len) = (r.read_varint_u64()?, r.read_hash()?, r.read_hash()?, r.read_usize()?);
-      if kind_len > limits.max_kind_bytes {
-        return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: limits.max_kind_bytes, actual: kind_len });
-      }
+      let (seq, prev_hash, payload_hash, kind_len) = (r.read_varint_u64()?, r.read_hash()?, r.read_hash()?, r.read_bounded_len(limits.max_kind_bytes, "ledger entry kind bytes")?);
       let kind_str = core::str::from_utf8(r.read_bytes(kind_len)?).map_err(|e| ser_err(format!("failed to decode ledger: invalid UTF-8: {e}")))?;
       let entry_hash = r.read_hash()?;
       let expected_seq = evicted_count.checked_add(index as u64).ok_or(IntegrityError::SequenceMismatch { index, expected: u64::MAX, actual: evicted_count.saturating_add(index as u64) })?;
@@ -564,10 +539,7 @@ impl IntegrityLedger {
       return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: entry_count, actual: total });
     }
     let actual = self.head_at(entry_count).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: entry_count, actual: self.evicted_count })?;
-    if actual != *head_hash {
-      return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint continuity".into(), expected: *head_hash, actual });
-    }
-    Ok(())
+    check_digest("ledger checkpoint continuity", *head_hash, actual)
   }
 
   fn subtree_hash(&self, lo: u64, hi: u64, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {

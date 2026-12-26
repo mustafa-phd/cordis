@@ -525,12 +525,12 @@ impl TrustStore {
 
   fn decode_canonical_wire_prefix(bytes: &[u8]) -> Result<(Self, &[u8]), IntegrityError> {
     let mut r = WireReader::new(bytes, "trust store");
-    let k_len = read_bounded_len(&mut r, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
+    let k_len = r.read_bounded_len(Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
     let mut keys = Vec::with_capacity(k_len.min(r.remaining().len() / ML_DSA_65_PUBLIC_KEY_LEN));
     for _ in 0..k_len {
       keys.push(MlDsa65PublicKey::try_from_slice(r.read_fixed_prefixed(ML_DSA_65_PUBLIC_KEY_LEN)?)?);
     }
-    let r_len = read_bounded_len(&mut r, Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
+    let r_len = r.read_bounded_len(Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
     if r_len.checked_mul(32).is_none_or(|n| r.remaining().len() < n) {
       return Err(IntegrityError::Serialization("failed to decode trust store: unexpected end of input".into()));
     }
@@ -538,13 +538,13 @@ impl TrustStore {
     for _ in 0..r_len {
       revoked.insert(r.read_hash()?);
     }
-    let w_len = read_bounded_len(&mut r, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
+    let w_len = r.read_bounded_len(Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
     let mut windows = Vec::with_capacity(w_len.min(r.remaining().len() / 2));
     for _ in 0..w_len {
-      windows.push((decode_opt_u64(&mut r)?, decode_opt_u64(&mut r)?));
+      windows.push((r.decode_opt_u64("trust store validity window")?, r.decode_opt_u64("trust store validity window")?));
     }
     let version = r.read_varint_u64()?;
-    let roles_len = read_bounded_len(&mut r, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")?;
+    let roles_len = r.read_bounded_len(Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")?;
     let roles = r.read_bytes(roles_len)?.to_vec();
     Ok((Self::from_wire(keys, revoked, Some(windows), version, Some(roles))?, r.remaining()))
   }
@@ -605,23 +605,6 @@ impl TrustStore {
       hasher.update(id.as_bytes());
     }
     hasher.finalize()
-  }
-}
-
-#[inline]
-fn read_bounded_len(r: &mut WireReader<'_, '_>, limit: usize, kind: &'static str) -> Result<usize, IntegrityError> {
-  let len = r.read_usize()?;
-  if len > limit {
-    return Err(IntegrityError::LimitExceeded { kind, limit, actual: len });
-  }
-  Ok(len)
-}
-
-fn decode_opt_u64(r: &mut WireReader<'_, '_>) -> Result<Option<u64>, IntegrityError> {
-  match r.read_u8()? {
-    0 => Ok(None),
-    1 => Ok(Some(r.read_varint_u64()?)),
-    _ => Err(IntegrityError::Serialization("failed to decode trust store validity window".into())),
   }
 }
 

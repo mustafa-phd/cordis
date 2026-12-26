@@ -417,29 +417,9 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
 }
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-struct SizeCountFlavor(usize);
-#[cfg(any(feature = "ledger", feature = "pqc"))]
-impl postcard::ser_flavors::Flavor for SizeCountFlavor {
-  type Output = usize;
-  #[inline]
-  fn try_push(&mut self, _: u8) -> Result<(), postcard::Error> {
-    self.0 = self.0.saturating_add(1);
-    Ok(())
-  }
-  #[inline]
-  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-    self.0 = self.0.saturating_add(data.len());
-    Ok(())
-  }
-  #[inline]
-  fn finalize(self) -> Result<usize, postcard::Error> {
-    Ok(self.0)
-  }
-}
-#[cfg(any(feature = "ledger", feature = "pqc"))]
 #[inline]
 pub(crate) fn encoded_postcard_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, postcard::Error> {
-  postcard::serialize_with_flavor(value, SizeCountFlavor(0))
+  postcard::serialize_with_flavor(value, postcard::ser_flavors::Size::default())
 }
 
 /// Error returned when decoding a canonical unsigned LEB128 varint.
@@ -658,6 +638,23 @@ impl<'a, 'b> WireReader<'a, 'b> {
   #[inline]
   pub(crate) fn read_usize(&mut self) -> Result<usize, crate::error::IntegrityError> {
     self.cursor.read_varint_usize().map_err(|e| self.map_err(e))
+  }
+  #[inline]
+  pub(crate) fn read_bounded_len(&mut self, limit: usize, kind: &'static str) -> Result<usize, crate::error::IntegrityError> {
+    let len = self.read_usize()?;
+    if len > limit {
+      return Err(crate::error::IntegrityError::LimitExceeded { kind, limit, actual: len });
+    }
+    Ok(len)
+  }
+  #[cfg(feature = "pqc")]
+  #[inline]
+  pub(crate) fn decode_opt_u64(&mut self, field_label: &str) -> Result<Option<u64>, crate::error::IntegrityError> {
+    match self.read_u8()? {
+      0 => Ok(None),
+      1 => Ok(Some(self.read_varint_u64()?)),
+      _ => Err(crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {field_label}"))),
+    }
   }
   #[cfg(feature = "pqc")]
   #[inline]
