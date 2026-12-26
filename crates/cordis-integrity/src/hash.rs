@@ -50,13 +50,14 @@ impl PartialEq for Blake3Hash {
 impl Ord for Blake3Hash {
   #[inline]
   fn cmp(&self, o: &Self) -> core::cmp::Ordering {
-    let a = self.0.as_chunks::<8>().0;
-    let b = o.0.as_chunks::<8>().0;
-    u64::from_be_bytes(a[0])
-      .cmp(&u64::from_be_bytes(b[0]))
-      .then_with(|| u64::from_be_bytes(a[1]).cmp(&u64::from_be_bytes(b[1])))
-      .then_with(|| u64::from_be_bytes(a[2]).cmp(&u64::from_be_bytes(b[2])))
-      .then_with(|| u64::from_be_bytes(a[3]).cmp(&u64::from_be_bytes(b[3])))
+    let (a, b) = (self.0.as_chunks::<8>().0, o.0.as_chunks::<8>().0);
+    for i in 0..4 {
+      let c = u64::from_be_bytes(a[i]).cmp(&u64::from_be_bytes(b[i]));
+      if c != core::cmp::Ordering::Equal {
+        return c;
+      }
+    }
+    core::cmp::Ordering::Equal
   }
 }
 impl PartialOrd for Blake3Hash {
@@ -95,7 +96,6 @@ impl From<Blake3Hash> for [u8; BLAKE3_HASH_LEN] {
 pub struct Blake3Hasher {
   inner: blake3::Hasher,
 }
-
 impl fmt::Debug for Blake3Hasher {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Blake3Hasher").finish_non_exhaustive()
@@ -126,6 +126,25 @@ impl Blake3Hasher {
   }
 }
 
+/// Shared buffered write helper for `Blake3HashFlavor` and `StackBlake3Hasher`.
+#[inline]
+fn buffered_write<const N: usize>(buf: &mut [u8; N], len: &mut usize, data: &[u8], flush_and_update: impl FnOnce(&[u8], Option<&[u8]>)) {
+  if data.len() <= N - *len {
+    buf[*len..*len + data.len()].copy_from_slice(data);
+    *len += data.len();
+  } else {
+    let prev = *len;
+    *len = 0;
+    if data.len() < N {
+      flush_and_update(&buf[..prev], None);
+      buf[..data.len()].copy_from_slice(data);
+      *len = data.len();
+    } else {
+      flush_and_update(&buf[..prev], Some(data));
+    }
+  }
+}
+
 /// Streaming `postcard` serialization flavor that buffers and feeds canonical bytes directly into a [`Blake3Hasher`].
 #[derive(Debug)]
 pub struct Blake3HashFlavor<'a> {
@@ -133,21 +152,12 @@ pub struct Blake3HashFlavor<'a> {
   buf: [u8; 64],
   len: usize,
 }
-
 impl<'a> Blake3HashFlavor<'a> {
   #[inline]
   pub fn new(hasher: &'a mut Blake3Hasher) -> Self {
     Self { hasher, buf: [0u8; 64], len: 0 }
   }
-  #[inline]
-  fn flush(&mut self) {
-    if self.len > 0 {
-      self.hasher.inner.update(&self.buf[..self.len]);
-      self.len = 0;
-    }
-  }
 }
-
 impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
   type Output = ();
   #[inline]
@@ -162,24 +172,22 @@ impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
   }
   #[inline]
   fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
-    let rem = self.buf.len() - self.len;
-    if data.len() <= rem {
-      self.buf[self.len..self.len + data.len()].copy_from_slice(data);
-      self.len += data.len();
-    } else {
-      self.flush();
-      if data.len() < self.buf.len() {
-        self.buf[..data.len()].copy_from_slice(data);
-        self.len = data.len();
-      } else {
-        self.hasher.inner.update(data);
+    let inner = &mut self.hasher.inner;
+    buffered_write(&mut self.buf, &mut self.len, data, |prev, direct| {
+      if !prev.is_empty() {
+        inner.update(prev);
       }
-    }
+      if let Some(d) = direct {
+        inner.update(d);
+      }
+    });
     Ok(())
   }
   #[inline]
-  fn finalize(mut self) -> postcard::Result<Self::Output> {
-    self.flush();
+  fn finalize(self) -> postcard::Result<()> {
+    if self.len > 0 {
+      self.hasher.inner.update(&self.buf[..self.len]);
+    }
     Ok(())
   }
 }
@@ -190,57 +198,33 @@ pub(crate) struct StackBlake3Hasher<const N: usize> {
   len: usize,
   hasher: Option<alloc::boxed::Box<blake3::Hasher>>,
 }
-
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 impl<const N: usize> StackBlake3Hasher<N> {
   #[inline]
   pub(crate) fn new() -> Self {
     Self { buf: [0u8; N], len: 0, hasher: None }
   }
-
   #[cold]
-  fn flush_to_hasher(&mut self) {
-    let h = self.hasher.get_or_insert_with(|| alloc::boxed::Box::new(blake3::Hasher::new()));
-    if self.len > 0 {
-      h.update(&self.buf[..self.len]);
-      self.len = 0;
+  fn spill_update(hasher: &mut Option<alloc::boxed::Box<blake3::Hasher>>, prev: &[u8], direct: Option<&[u8]>) {
+    let h = hasher.get_or_insert_with(|| alloc::boxed::Box::new(blake3::Hasher::new()));
+    if !prev.is_empty() {
+      h.update(prev);
+    }
+    if let Some(d) = direct {
+      h.update(d);
     }
   }
-
-  #[cfg(feature = "ledger")]
-  #[inline]
-  fn push(&mut self, data: u8) {
-    if self.len >= N {
-      self.flush_to_hasher();
-    }
-    self.buf[self.len] = data;
-    self.len += 1;
-  }
-
   #[inline]
   pub(crate) fn update(&mut self, data: &[u8]) {
-    let rem = N - self.len;
-    if data.len() <= rem {
-      self.buf[self.len..self.len + data.len()].copy_from_slice(data);
-      self.len += data.len();
-    } else {
-      self.flush_to_hasher();
-      if data.len() < N {
-        self.buf[..data.len()].copy_from_slice(data);
-        self.len = data.len();
-      } else if let Some(h) = self.hasher.as_mut() {
-        h.update(data);
-      }
-    }
+    let hasher = &mut self.hasher;
+    buffered_write(&mut self.buf, &mut self.len, data, |prev, direct| Self::spill_update(hasher, prev, direct));
   }
-
   #[cfg(feature = "ledger")]
   #[inline]
   pub(crate) fn update_len_prefixed(&mut self, data: &[u8]) {
     self.update(&(data.len() as u64).to_le_bytes());
     self.update(data);
   }
-
   #[inline]
   pub(crate) fn finalize(self) -> Blake3Hash {
     match self.hasher {
@@ -257,13 +241,12 @@ impl<const N: usize> StackBlake3Hasher<N> {
 
 #[cfg(feature = "ledger")]
 struct StackPostcardHashFlavor(StackBlake3Hasher<256>);
-
 #[cfg(feature = "ledger")]
 impl postcard::ser_flavors::Flavor for StackPostcardHashFlavor {
   type Output = Blake3Hash;
   #[inline]
   fn try_push(&mut self, data: u8) -> postcard::Result<()> {
-    self.0.push(data);
+    self.0.update(&[data]);
     Ok(())
   }
   #[inline]
@@ -272,11 +255,10 @@ impl postcard::ser_flavors::Flavor for StackPostcardHashFlavor {
     Ok(())
   }
   #[inline]
-  fn finalize(self) -> postcard::Result<Self::Output> {
+  fn finalize(self) -> postcard::Result<Blake3Hash> {
     Ok(self.0.finalize())
   }
 }
-
 #[cfg(feature = "ledger")]
 #[inline]
 pub(crate) fn blake3_hash_postcard<T: serde::Serialize + ?Sized>(value: &T) -> Result<Blake3Hash, postcard::Error> {

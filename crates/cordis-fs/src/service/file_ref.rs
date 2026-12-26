@@ -35,24 +35,19 @@ impl OpenedFile {
   fn active(&self) -> FsResult<Arc<dyn FileHandle>> {
     read(&self.inner.handle).as_ref().map(Arc::clone).ok_or_else(|| inv_path(&self.inner.url, "file handle is closed"))
   }
-  fn active_read(&self) -> FsResult<Arc<dyn FileHandle>> {
+  fn active_for(&self, allowed: bool, op: &str) -> FsResult<Arc<dyn FileHandle>> {
     let h = self.active()?;
-    ensure(self.inner.can_read, || fserr(FsErrorCode::PermissionDenied, &self.inner.url, "file handle not opened for reading"))?;
-    Ok(h)
-  }
-  fn active_write(&self) -> FsResult<Arc<dyn FileHandle>> {
-    let h = self.active()?;
-    ensure(self.inner.can_write, || fserr(FsErrorCode::PermissionDenied, &self.inner.url, "file handle not opened for writing"))?;
+    ensure(allowed, || fserr(FsErrorCode::PermissionDenied, &self.inner.url, format!("file handle not opened for {op}")))?;
     Ok(h)
   }
   pub async fn read_at(&self, offset: u64, len: usize) -> FsResult<Vec<u8>> {
-    self.active_read()?.read_at(offset, len).await
+    self.active_for(self.inner.can_read, "reading")?.read_at(offset, len).await
   }
   pub async fn write_at(&self, offset: u64, data: impl AsRef<[u8]>) -> FsResult<usize> {
-    self.active_write()?.write_at(offset, data.as_ref().to_vec()).await
+    self.active_for(self.inner.can_write, "writing")?.write_at(offset, data.as_ref().to_vec()).await
   }
   pub async fn truncate(&self, len: u64) -> FsResult<()> {
-    self.active_write()?.truncate(len).await
+    self.active_for(self.inner.can_write, "writing")?.truncate(len).await
   }
   pub async fn stat(&self) -> FsResult<Stats> {
     self.active()?.stat().await
@@ -63,35 +58,50 @@ impl OpenedFile {
   pub async fn sync_all(&self) -> FsResult<()> {
     self.active()?.sync_all().await
   }
+  pub async fn lock(&self) -> FsResult<()> {
+    self.active()?.lock().await
+  }
+  pub async fn lock_shared(&self) -> FsResult<()> {
+    self.active()?.lock_shared().await
+  }
+  pub async fn try_lock(&self) -> FsResult<()> {
+    self.active()?.try_lock().await
+  }
+  pub async fn try_lock_shared(&self) -> FsResult<()> {
+    self.active()?.try_lock_shared().await
+  }
+  pub async fn unlock(&self) -> FsResult<()> {
+    self.active()?.unlock().await
+  }
   pub async fn close(&self) -> FsResult<()> {
-    let taken = write(&self.inner.handle).take();
-    if let Some(h) = taken {
+    let h = write(&self.inner.handle).take();
+    if let Some(h) = h {
       h.close().await?;
     }
     Ok(())
   }
 }
+macro_rules! fwd_handle {
+  ($(fn $name:ident(&self $(, $a:ident: $t:ty)*) -> $ret:ty;)*) => {
+    $(fn $name(&self $(, $a: $t)*) -> BoxFuture<'_, FsResult<$ret>> { Box::pin(OpenedFile::$name(self $(, $a)*)) })*
+  };
+}
 impl FileHandle for OpenedFile {
-  fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
-    Box::pin(OpenedFile::read_at(self, offset, len))
+  fwd_handle! {
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8>;
+    fn truncate(&self, len: u64) -> ();
+    fn stat(&self) -> Stats;
+    fn sync_data(&self) -> ();
+    fn sync_all(&self) -> ();
+    fn lock(&self) -> ();
+    fn lock_shared(&self) -> ();
+    fn try_lock(&self) -> ();
+    fn try_lock_shared(&self) -> ();
+    fn unlock(&self) -> ();
+    fn close(&self) -> ();
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
-    Box::pin(async move { self.active_write()?.write_at(offset, data).await })
-  }
-  fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
-    Box::pin(OpenedFile::truncate(self, len))
-  }
-  fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
-    Box::pin(OpenedFile::stat(self))
-  }
-  fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
-    Box::pin(OpenedFile::sync_data(self))
-  }
-  fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
-    Box::pin(OpenedFile::sync_all(self))
-  }
-  fn close(&self) -> BoxFuture<'_, FsResult<()>> {
-    Box::pin(OpenedFile::close(self))
+    Box::pin(async move { self.active_for(self.inner.can_write, "writing")?.write_at(offset, data).await })
   }
 }
 impl fmt::Debug for OpenedFile {

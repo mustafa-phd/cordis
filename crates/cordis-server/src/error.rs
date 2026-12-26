@@ -61,11 +61,7 @@ pub enum ServerError {
   Internal(String),
   Core(CoreError),
 }
-macro_rules! server_error_ctors {
-  ($($name:ident => $status:literal),* $(,)?) => {
-    $(pub fn $name(msg: impl Into<String>) -> Self { Self::http($status, msg) })*
-  };
-}
+macro_rules! server_error_ctors { ($($name:ident => $status:literal),* $(,)?) => { $(pub fn $name(msg: impl Into<String>) -> Self { Self::http($status, msg) })* }; }
 impl ServerError {
   impl_delegators! {
     pub fn internal(m: impl Into<String>) -> Self => Self::Internal(m.into());

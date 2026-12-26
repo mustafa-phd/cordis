@@ -224,6 +224,11 @@ fn cordis_package_sdk_perf_suite() {
     let resp = http_router.handle(black_box(req));
     black_box(resp);
   });
+  bench("wasi_http_router_wildcard_dispatch", 100_000, || {
+    let req = Request::get("/static/assets/js/app.min.js?v=2");
+    let resp = http_router.handle(black_box(req));
+    black_box(resp);
+  });
 
   run_disposers();
 }

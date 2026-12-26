@@ -1,26 +1,15 @@
 use alloc::string::String;
 pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_token};
 
-fn cmp_ascii_lower(cand: &str, input: &str) -> core::cmp::Ordering {
-  for (&a, &b) in cand.as_bytes().iter().zip(input.as_bytes()) {
-    match a.cmp(&b.to_ascii_lowercase()) {
-      core::cmp::Ordering::Equal => {}
-      ord => return ord,
-    }
-  }
-  cand.len().cmp(&input.len())
-}
-
 #[inline]
 pub(crate) fn lookup_sorted(s: &str, allowed: &[&'static str]) -> Option<&'static str> {
-  allowed.binary_search_by(|cand| cmp_ascii_lower(cand, s)).ok().map(|i| allowed[i])
+  allowed.binary_search_by(|cand| cand.as_bytes().iter().copied().cmp(s.as_bytes().iter().map(u8::to_ascii_lowercase))).ok().map(|i| allowed[i])
 }
 
 #[inline]
 pub(crate) fn is_protocol_relative(s: &str) -> bool {
   let b = s.as_bytes();
-  let Some(&first) = b.first() else { return false };
-  if !matches!(first, b'/' | b'\\' | b'\t' | b'\n' | b'\r') {
+  if !b.first().is_some_and(|c| matches!(c, b'/' | b'\\' | b'\t' | b'\n' | b'\r')) {
     return false;
   }
   let mut it = b.iter().copied().filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'));
@@ -34,18 +23,12 @@ pub(crate) fn is_same_origin_path(s: &str) -> bool {
 
 #[inline]
 pub(crate) fn allowlisted_preload_as(s: &str) -> Option<&'static str> {
-  const ALLOWED: &[&str] = &["audio", "fetch", "font", "image", "style", "track", "video"];
-  lookup_sorted(s, ALLOWED)
+  lookup_sorted(s, &["audio", "fetch", "font", "image", "style", "track", "video"])
 }
 
 #[inline]
 pub(crate) fn allowlisted_crossorigin(s: &str) -> Option<&'static str> {
-  const ALLOWED: &[&str] = &["", "anonymous", "use-credentials"];
-  lookup_sorted(s, ALLOWED)
-}
-
-fn is_valid_link_header_target(url: &str) -> bool {
-  is_same_origin_path(url) && is_valid_http_field_value(url) && !url.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"'))
+  lookup_sorted(s, &["", "anonymous", "use-credentials"])
 }
 
 /// Formats an RFC 8288 HTTP `Link` preload header value for a same-origin stylesheet, modulepreload, or preload asset.
@@ -53,7 +36,7 @@ fn is_valid_link_header_target(url: &str) -> bool {
 /// Rejects unsafe, cross-origin, protocol-relative, or header-injectable target URLs and non-allowlisted parameters.
 pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossorigin: Option<&str>) -> Option<String> {
   let href = href.trim();
-  if !is_valid_link_header_target(href) {
+  if !is_same_origin_path(href) || !is_valid_http_field_value(href) || href.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"')) {
     return None;
   }
   let rel = rel.trim();
@@ -71,19 +54,14 @@ pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossori
     Some(co) => Some(allowlisted_crossorigin(co.trim())?),
   };
   let mut out = String::with_capacity(href.len() + 32);
-  out.push('<');
-  out.push_str(href);
-  out.push_str(">; rel=");
-  out.push_str(out_rel);
+  out.extend(["<", href, ">; rel=", out_rel]);
   if let Some(a) = out_as {
-    out.push_str("; as=");
-    out.push_str(a);
+    out.extend(["; as=", a]);
   }
   if let Some(co) = out_co {
     out.push_str("; crossorigin");
     if !co.is_empty() {
-      out.push('=');
-      out.push_str(co);
+      out.extend(["=", co]);
     }
   }
   Some(out)

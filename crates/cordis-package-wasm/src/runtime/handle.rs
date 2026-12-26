@@ -801,7 +801,7 @@ impl WasmPluginHandle {
     let inbound_cap = self.host.factory.spec.limits.max_inbound_stream_bytes;
     let effective_max_body = if req.max_body_bytes > 0 { req.max_body_bytes.min(inbound_cap) } else { self.host.factory.spec.limits.max_payload_bytes.min(inbound_cap) };
     let inbound_overflowed = Arc::new(AtomicBool::new(false));
-    let (req_res, out_res, mut resp_rx) = match wasi_http::push_streaming_incoming_request_and_outparam(live.store.data_mut(), req, effective_max_body, Arc::clone(&inbound_overflowed)) {
+    let (req_res, out_res, outparam_slot) = match wasi_http::push_streaming_incoming_request_and_outparam(live.store.data_mut(), req, effective_max_body, Arc::clone(&inbound_overflowed)) {
       Ok(handles) => handles,
       Err(err) => {
         drop(live);
@@ -809,15 +809,13 @@ impl WasmPluginHandle {
       }
     };
 
-    let (client_drop_tx, client_drop_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut client_cancel = wasi_http::ClientCancelGuard::new(client_drop_tx);
-    let (bg_done_tx, mut bg_done_rx) = tokio::sync::oneshot::channel::<Result<(), WasmHostError>>();
     let host = Arc::clone(&self.host);
     let plugin_name = Arc::clone(&self.plugin_name);
     let started = host.factory.spec.observer.as_ref().map(|_| Instant::now());
     let bg_overflow = Arc::clone(&inbound_overflowed);
 
-    tokio::spawn(async move {
+    type StreamingCallFut = std::pin::Pin<Box<dyn Future<Output = Result<(), WasmHostError>> + Send + 'static>>;
+    let mut call_fut: Option<StreamingCallFut> = Some(Box::pin(async move {
       struct StreamingInvocationGuard {
         observer: Option<WasmPluginObserver>,
         started: Option<Instant>,
@@ -860,39 +858,21 @@ impl WasmPluginHandle {
           };
           proxy.wasi_http_incoming_handler().call_handle(&mut live.store, req_res, out_res).await
         };
-        let client_cancelled = async {
-          if client_drop_rx.await.is_err() {
-            std::future::pending::<()>().await;
-          }
-        };
-        match select(
-          pin!(client_cancelled),
-          pin!(race_disposed_inner(&host.disposing, &host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, call_fut))),
-        )
-        .await
-        {
-          Either::Left(_) => None,
-          Either::Right((outcome, _)) => Some(outcome),
-        }
-      };
-      let Some(outcome) = outcome else {
-        inv_guard.record(&live, initial_fuel, None);
-        drop(live);
-        return;
+        race_disposed_inner(&host.disposing, &host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, call_fut)).await
       };
       let err_ctx = || WasmErrorContext::new(&*plugin_name, stage).with_event(label_str);
       match outcome {
         None => {
           let err = WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(err_ctx());
           inv_guard.record(&live, initial_fuel, Some(&err));
-          let _ = bg_done_tx.send(Err(err));
           drop(live);
+          Err(err)
         }
         Some(Err(dur)) => {
           let err = WasmHostError::CallTimedOut { timeout: dur }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout: dur }));
           inv_guard.record(&live, initial_fuel, Some(&err));
-          let _ = bg_done_tx.send(Err(err));
           drop(live);
+          Err(err)
         }
         Some(Ok(Ok(()))) => {
           inv_guard.disarm();
@@ -909,7 +889,7 @@ impl WasmPluginHandle {
             dispose_rx: &mut dispose_rx,
           })
           .await;
-          let _ = bg_done_tx.send(Ok(()));
+          Ok(())
         }
         Some(Ok(Err(err))) => {
           let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
@@ -919,57 +899,80 @@ impl WasmPluginHandle {
             contextualize_wasmtime_error(&plugin_name, stage, Some(label_str), &host.factory.spec.limits, err, ex)
           };
           inv_guard.record(&live, initial_fuel, Some(&mapped));
-          let _ = bg_done_tx.send(Err(mapped));
           drop(live);
+          Err(mapped)
         }
       }
-    });
+    }));
 
-    match select(pin!(&mut resp_rx), pin!(&mut bg_done_rx)).await {
-      Either::Left((Ok(Ok(captured)), _)) => wasi_http::into_streaming_response(captured, client_cancel).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx())),
-      Either::Left((Ok(Err(code)), _)) => {
-        client_cancel.disarm();
+    enum PollOutcome {
+      Finished(Result<(), WasmHostError>),
+      StreamingReady(Result<wasi_http::CapturedOutgoingResponse, wasi_http::ErrorCode>),
+    }
+
+    let outcome = std::future::poll_fn(|cx| {
+      let Some(fut) = call_fut.as_mut() else {
+        return std::task::Poll::Ready(PollOutcome::Finished(Ok(())));
+      };
+      match fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(res) => {
+          call_fut = None;
+          std::task::Poll::Ready(PollOutcome::Finished(res))
+        }
+        std::task::Poll::Pending => {
+          if let Some(captured) = outparam_slot.take() {
+            std::task::Poll::Ready(PollOutcome::StreamingReady(captured))
+          } else {
+            std::task::Poll::Pending
+          }
+        }
+      }
+    })
+    .await;
+
+    let map_missing_or_code = |code: Option<wasi_http::ErrorCode>| -> WasmHostError {
+      if inbound_overflowed.load(Ordering::Acquire) {
+        return WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx());
+      }
+      match code {
+        Some(c) => WasmHostError::GuestError(truncate_guest_error(format!("wasi:http response error: {c:?}"))).with_context(err_ctx()),
+        None => WasmHostError::GuestError("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned()).with_context(err_ctx()),
+      }
+    };
+
+    match outcome {
+      PollOutcome::Finished(Err(err)) => Err(err),
+      PollOutcome::Finished(Ok(())) => match outparam_slot.take() {
+        Some(Ok(captured)) => wasi_http::into_streaming_response(captured, None).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx())),
+        Some(Err(code)) => Err(map_missing_or_code(Some(code))),
+        None => Err(map_missing_or_code(None)),
+      },
+      PollOutcome::StreamingReady(Ok(captured)) => {
+        let cancel_guard = call_fut.take().map(|fut| {
+          let (client_drop_tx, client_drop_rx) = tokio::sync::oneshot::channel::<()>();
+          let guard = wasi_http::ClientCancelGuard::new(client_drop_tx);
+          tokio::spawn(async move {
+            let client_cancelled = async {
+              if client_drop_rx.await.is_err() {
+                std::future::pending::<()>().await;
+              }
+            };
+            let _ = select(pin!(client_cancelled), fut).await;
+          });
+          guard
+        });
+        wasi_http::into_streaming_response(captured, cancel_guard).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
+      }
+      PollOutcome::StreamingReady(Err(code)) => {
         if matches!(code, wasi_http::ErrorCode::HttpResponseIncomplete)
-          && let Ok(Err(err)) = bg_done_rx.await
+          && let Some(fut) = call_fut.take()
+          && let Err(err) = fut.await
         {
           return Err(err);
         }
-        if inbound_overflowed.load(Ordering::Acquire) {
-          return Err(WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx()));
-        }
-        Err(WasmHostError::GuestError(truncate_guest_error(format!("wasi:http response error: {code:?}"))).with_context(err_ctx()))
+        drop(call_fut);
+        Err(map_missing_or_code(Some(code)))
       }
-      Either::Left((Err(_), _)) => {
-        client_cancel.disarm();
-        if let Ok(Err(err)) = bg_done_rx.await {
-          return Err(err);
-        }
-        if inbound_overflowed.load(Ordering::Acquire) {
-          return Err(WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx()));
-        }
-        Err(WasmHostError::GuestError("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned()).with_context(err_ctx()))
-      }
-      Either::Right((Ok(Err(err)), _)) => {
-        client_cancel.disarm();
-        Err(err)
-      }
-      Either::Right((Ok(Ok(())), _)) | Either::Right((Err(_), _)) => match resp_rx.try_recv() {
-        Ok(Ok(captured)) => wasi_http::into_streaming_response(captured, client_cancel).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx())),
-        Ok(Err(code)) => {
-          client_cancel.disarm();
-          if inbound_overflowed.load(Ordering::Acquire) {
-            return Err(WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx()));
-          }
-          Err(WasmHostError::GuestError(truncate_guest_error(format!("wasi:http response error: {code:?}"))).with_context(err_ctx()))
-        }
-        Err(_) => {
-          client_cancel.disarm();
-          if inbound_overflowed.load(Ordering::Acquire) {
-            return Err(WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx()));
-          }
-          Err(WasmHostError::GuestError("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned()).with_context(err_ctx()))
-        }
-      },
     }
   }
 

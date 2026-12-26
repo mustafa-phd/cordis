@@ -6,6 +6,7 @@ pub enum SsrError {
   Timeout(String),
   Codec(String),
   Limit(String),
+  Aborted,
 }
 
 impl fmt::Display for SsrError {
@@ -15,6 +16,7 @@ impl fmt::Display for SsrError {
       Self::Timeout(m) => write!(f, "timeout: {m}"),
       Self::Codec(m) => write!(f, "codec: {m}"),
       Self::Limit(m) => write!(f, "limit: {m}"),
+      Self::Aborted => f.write_str("aborted"),
     }
   }
 }

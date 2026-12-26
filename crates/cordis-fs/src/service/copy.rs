@@ -1,4 +1,4 @@
-use super::{Fs, WriteSource, conf_root, mount::Mount, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with, resolve_target_with};
+use super::{Fs, Mount, WriteSource, conf_root, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with, resolve_target_with};
 use crate::{
   ByteStream, CopyOptions, EntryType, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsResult, GlobMatcher, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
   error::{ensure, fserr, inv_path},
@@ -60,14 +60,7 @@ impl Fs {
   async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
     if sm.id == dm.id && sm.provider.supported_ops().copy {
       let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", (true, opts.force)).await?;
-      let single_opts = CopyOptions {
-        recursive: opts.recursive,
-        force: opts.force,
-        error_on_exist: opts.error_on_exist,
-        dereference: opts.dereference,
-        preserve_timestamps: opts.preserve_timestamps,
-        exclude: Vec::new(),
-      };
+      let single_opts = CopyOptions { exclude: Vec::new(), ..opts.clone() };
       match sm.provider.copy_with(cf, ct, single_opts, &ctx).await {
         Ok(n) => return Ok(n),
         Err(e) if !opts.force && e.code == FsErrorCode::NotSupported => {}
@@ -236,11 +229,10 @@ impl Fs {
               rel_buf.push_str(&ent.name);
               &rel_buf
             };
-            if let Some(ref ex) = exclude {
-              let is_dir = ent.entry_type == EntryType::Directory;
-              if if is_dir { ex.is_match_dir(child_rel) } else { ex.is_match(child_rel) } {
-                continue;
-              }
+            if let Some(ref ex) = exclude
+              && if ent.entry_type == EntryType::Directory { ex.is_match_dir(child_rel) } else { ex.is_match(child_rel) }
+            {
+              continue;
             }
             children.push(CopyTask::Visit {
               src: join_child_url(&sd, &ent.name)?,

@@ -361,6 +361,32 @@ pub(crate) async fn drain_stream(stream: &mut HtmlStream, out: &mut String) {
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn drain_to_string(mut stream: HtmlStream) -> String {
+  let mut out = String::new();
+  drain_stream(&mut stream, &mut out).await;
+  out
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn collect_csp(ropts: &RenderOptions) -> Option<String> {
+  collect_headers_via(|st, has, set, app| ropts.apply_response_headers(st, has, set, app)).1.into_iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v)
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn assert_contains_all(haystack: &str, needles: &[&str]) {
+  for &n in needles {
+    assert!(haystack.contains(n), "missing {n:?} in:\n{haystack}");
+  }
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn assert_not_contains_any(haystack: &str, needles: &[&str]) {
+  for &n in needles {
+    assert!(!haystack.contains(n), "unexpected {n:?} in:\n{haystack}");
+  }
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) async fn collect_stream(html: Html, options: Option<RenderOptions>) -> Vec<String> {
   let mut stream = match options {
     Some(o) => render_stream_with_options(html, o),
@@ -394,8 +420,7 @@ pub(crate) async fn collect_bytes(html: Html, options: RenderOptions) -> String 
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) async fn collect_slot(node: Html) -> String {
-  let page = body_doc([suspense("loading", async move { node })]);
-  let mut stream = render_stream(page);
+  let mut stream = render_stream(body_doc([suspense("loading", async move { node })]));
   let _shell = next_ok(&mut stream).await;
   let chunk = next_ok(&mut stream).await;
   assert!(stream.next().await.is_none());
@@ -426,27 +451,80 @@ pub(crate) async fn assert_slot_chunks(chunks: &[&str], expected: &str) {
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn assert_js_free_in_order_html(html: &str) {
-  for forbidden in ["<script", "$cordisRC", "<template id=\"cordis-"] {
-    assert!(!html.contains(forbidden), "unexpected {forbidden} in {html}");
-  }
+  assert_not_contains_any(html, &["<script", "$cordisRC", "<template id=\"cordis-"]);
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) const JS_VM_HARNESS_PRELUDE: &str = r#"
-const assert = require('node:assert/strict');
-const vm = require('node:vm');
+const assert = require('node:assert/strict'), vm = require('node:vm');
 const plain = (v) => JSON.parse(JSON.stringify(v));
-class CustomEvent {
-  constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; this.detail = init.detail; }
+class CustomEvent { constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; this.detail = init.detail; } }
+const makeRegistry = () => { const m = new Map(); return { map: m, api: { get: (n) => m.get(n), define: (n, c) => m.set(n, c) } }; };
+const strictAtob = (s) => { if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4 !== 0) throw new Error('Invalid base64'); return Buffer.from(s, 'base64').toString('binary'); };
+function createIslandEnv({ preIslands, readyState = 'loading', moduleLoader } = {}) {
+  const runtimeSrc = process.env.CORDIS_RUNTIME_JS;
+  assert.ok(runtimeSrc && runtimeSrc.startsWith("if (!customElements.get('cordis-island'))"));
+  const { map: defs, api: customElements } = makeRegistry();
+  const docListeners = new Map(), docEvents = [], ioCalls = [], idleCbs = [], mediaListeners = new Map(), activeTimers = new Map();
+  let nextTimerId = 1;
+  class FakeHTMLElement {
+    constructor(attrs = {}, children = []) { this._attrs = Object.assign(Object.create(null), attrs); this.childNodes = children; this.isConnected = false; }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
+    dispatchEvent(ev) { if (ev.bubbles) sandbox.document.dispatchEvent(ev); return true; }
+  }
+  class FakeIntersectionObserver {
+    constructor(cb, opts) { Object.assign(this, { cb, opts, observed: [], disconnected: false }); ioCalls.push(this); }
+    observe(el) { this.observed.push(el); }
+    disconnect() { this.disconnected = true; }
+    trigger(isIntersecting) { this.cb([{ isIntersecting }]); }
+  }
+  const sandbox = {
+    HTMLElement: FakeHTMLElement, CustomEvent, Uint8Array, Set, Proxy, Object, atob: strictAtob, customElements, IntersectionObserver: FakeIntersectionObserver,
+    document: {
+      readyState, currentScript: { removed: false, remove() { this.removed = true; } },
+      addEventListener(ev, fn, opts) { (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push({ fn, once: !!(opts && opts.once) }); },
+      dispatch(ev) {
+        for (const item of (docListeners.get(ev) || []).slice()) {
+          if (item.once) { const arr = docListeners.get(ev), idx = arr.indexOf(item); if (idx >= 0) arr.splice(idx, 1); }
+          item.fn();
+        }
+      },
+      dispatchEvent(ev) { docEvents.push({ type: ev.type, bubbles: ev.bubbles, detail: ev.detail }); for (const item of (docListeners.get(ev.type) || []).slice()) item.fn(ev); return true; },
+    },
+    requestIdleCallback(cb, opts) { const id = nextTimerId++; activeTimers.set(id, cb); idleCbs.push({ id, cb, opts }); return id; },
+    cancelIdleCallback(id) { activeTimers.delete(id); },
+    matchMedia(q) {
+      const entry = {
+        matches: false, listeners: [],
+        addEventListener(ev, fn) { if (ev === 'change') this.listeners.push(fn); },
+        removeEventListener(ev, fn) { const idx = this.listeners.indexOf(fn); if (idx >= 0) this.listeners.splice(idx, 1); },
+        fire(matches) { this.matches = matches; for (const fn of this.listeners.slice()) fn({ matches }); },
+      };
+      mediaListeners.set(q, entry);
+      return entry;
+    },
+  };
+  sandbox.window = sandbox;
+  if (preIslands !== undefined) sandbox.$cordisIslands = preIslands;
+  vm.createContext(sandbox);
+  if (moduleLoader) {
+    new vm.Script(runtimeSrc, {
+      importModuleDynamically: async (specifier) => {
+        const exportsObj = await moduleLoader(specifier), keys = Object.keys(exportsObj);
+        const mod = new vm.SyntheticModule(keys, function () { for (const k of keys) this.setExport(k, exportsObj[k]); }, { context: sandbox });
+        await mod.link(() => {}); await mod.evaluate(); return mod;
+      },
+    }).runInContext(sandbox);
+  } else {
+    vm.runInContext(runtimeSrc, sandbox);
+  }
+  const IslandCtor = defs.get('cordis-island');
+  assert.ok(IslandCtor, 'cordis-island must be defined');
+  assert.equal(sandbox.document.currentScript.removed, true);
+  const mount = (attrs, children = []) => { const el = new IslandCtor(attrs, children); el.isConnected = true; el.connectedCallback(); return el; };
+  const unmount = (el) => { el.isConnected = false; el.disconnectedCallback(); };
+  return { sandbox, mount, unmount, ioCalls, idleCbs, activeTimers, mediaListeners, docEvents };
 }
-const makeRegistry = () => {
-  const m = new Map();
-  return { map: m, api: { get: (n) => m.get(n), define: (n, c) => m.set(n, c) } };
-};
-const strictAtob = (s) => {
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4 !== 0) throw new Error('Invalid base64');
-  return Buffer.from(s, 'base64').toString('binary');
-};
 "#;
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

@@ -116,18 +116,18 @@ pub(super) fn to_path_cow(url: &Url) -> FsResult<(Cow<'_, Path>, bool)> {
   let (p, trail) = to_path(url)?;
   Ok((Cow::Owned(p), trail))
 }
-pub(super) fn to_entry(p: &Path) -> std::borrow::Cow<'_, Path> {
+pub(super) fn to_entry(p: &Path) -> Cow<'_, Path> {
   if !has_trailing_separator(p) {
-    return std::borrow::Cow::Borrowed(p);
+    return Cow::Borrowed(p);
   }
   let s = p.as_os_str().to_string_lossy();
   let t = if cfg!(windows) { s.trim_end_matches(['/', '\\']) } else { s.trim_end_matches('/') };
-  if t.is_empty() || t.len() == s.len() || (cfg!(windows) && t.ends_with(':')) { std::borrow::Cow::Borrowed(p) } else { std::borrow::Cow::Owned(PathBuf::from(t)) }
+  if t.is_empty() || t.len() == s.len() || (cfg!(windows) && t.ends_with(':')) { Cow::Borrowed(p) } else { Cow::Owned(PathBuf::from(t)) }
 }
 pub(super) fn to_entry_owned(p: PathBuf) -> PathBuf {
   match to_entry(&p) {
-    std::borrow::Cow::Borrowed(_) => p,
-    std::borrow::Cow::Owned(owned) => owned,
+    Cow::Borrowed(_) => p,
+    Cow::Owned(owned) => owned,
   }
 }
 pub(super) fn assert_file(trail: bool, u: &Url) -> FsResult<()> {
@@ -172,33 +172,32 @@ pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
     _ => EntryType::Other,
   }
 }
-fn push_hex_u128(buf: &mut [u8], pos: &mut usize, mut v: u128) {
+fn push_hex_sep(buf: &mut [u8], pos: &mut usize, v: u128, sep: bool) {
   let start = *pos;
+  let mut x = v;
   loop {
-    buf[*pos] = HEX_LOWER[(v & 0xf) as usize];
+    buf[*pos] = HEX_LOWER[(x & 0xf) as usize];
     *pos += 1;
-    v >>= 4;
-    if v == 0 {
+    x >>= 4;
+    if x == 0 {
       break;
     }
   }
   buf[start..*pos].reverse();
+  if sep {
+    buf[*pos] = b':';
+    *pos += 1;
+  }
 }
 fn version_str_nanos(len: u64, mt: u128, di: Option<(u64, u64)>) -> String {
   let mut buf = [0u8; 96];
   let mut pos = 0usize;
   if let Some((d, i)) = di {
-    push_hex_u128(&mut buf, &mut pos, d as u128);
-    buf[pos] = b':';
-    pos += 1;
-    push_hex_u128(&mut buf, &mut pos, i as u128);
-    buf[pos] = b':';
-    pos += 1;
+    push_hex_sep(&mut buf, &mut pos, d as u128, true);
+    push_hex_sep(&mut buf, &mut pos, i as u128, true);
   }
-  push_hex_u128(&mut buf, &mut pos, len as u128);
-  buf[pos] = b':';
-  pos += 1;
-  push_hex_u128(&mut buf, &mut pos, mt);
+  push_hex_sep(&mut buf, &mut pos, len as u128, true);
+  push_hex_sep(&mut buf, &mut pos, mt, false);
   std::str::from_utf8(&buf[..pos]).map_or_else(|_| format!("{len:x}:{mt:x}"), str::to_owned)
 }
 #[cfg(not(unix))]
@@ -269,28 +268,26 @@ fn build_stats(et: EntryType, raw_len: u64, birthtime_ms: Option<i64>, readonly:
     ino: None,
   }
 }
+macro_rules! meta_to_stats {
+  ($m:expr, $conv:expr) => {{
+    let m = $m;
+    let ft = m.file_type();
+    let (et, bt) = (entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()), m.created().ok().map($conv).map(system_time_to_ms));
+    #[cfg(unix)]
+    {
+      build_stats(et, m.len(), bt, m.mode(), (m.dev(), m.ino()), (m.mtime(), m.mtime_nsec()), (m.atime(), m.atime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+      build_stats(et, m.len(), bt, m.permissions().readonly(), m.modified().ok().map($conv), m.accessed().ok().map($conv).map(system_time_to_ms))
+    }
+  }};
+}
 pub(super) fn std_to_stats(m: &Metadata) -> Stats {
-  let ft = m.file_type();
-  let (et, bt) = (entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()), m.created().ok().map(system_time_to_ms));
-  #[cfg(unix)]
-  return build_stats(et, m.len(), bt, m.mode(), (m.dev(), m.ino()), (m.mtime(), m.mtime_nsec()), (m.atime(), m.atime_nsec()));
-  #[cfg(not(unix))]
-  build_stats(et, m.len(), bt, m.permissions().readonly(), m.modified().ok(), m.accessed().ok().map(system_time_to_ms))
+  meta_to_stats!(m, |t| t)
 }
 pub(super) fn cap_to_stats(m: &CapMetadata) -> Stats {
-  let ft = m.file_type();
-  let (et, bt) = (entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()), m.created().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms));
-  #[cfg(unix)]
-  return build_stats(et, m.len(), bt, m.mode(), (m.dev(), m.ino()), (m.mtime(), m.mtime_nsec()), (m.atime(), m.atime_nsec()));
-  #[cfg(not(unix))]
-  build_stats(
-    et,
-    m.len(),
-    bt,
-    m.permissions().readonly(),
-    m.modified().ok().map(cap_std::time::SystemTime::into_std),
-    m.accessed().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms),
-  )
+  meta_to_stats!(m, cap_std::time::SystemTime::into_std)
 }
 pub(super) fn cap_meta(dir: &CapDir, rel: &Path, follow: bool) -> io::Result<CapMetadata> {
   if rel.as_os_str().is_empty() {

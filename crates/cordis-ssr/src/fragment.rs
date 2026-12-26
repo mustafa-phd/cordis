@@ -115,173 +115,157 @@ pub struct FragmentResponse {
 }
 
 #[cfg(feature = "runtime")]
-pub use runtime_ext::*;
-
-#[cfg(feature = "runtime")]
-mod runtime_ext {
-  use super::{FragmentBody, FragmentResponse, HeadElement, HtmlNode};
-  use crate::{
+use {
+  crate::{
     error::SsrError,
     escape::{write_attr, write_escaped_style},
     html::{Attrs, Html, IntoHtml, fragment, style},
     sanitize::{allowlisted_fragment_tag, is_allowed_fragment_attr_pair, is_void_tag, visit_safe_head_element},
-  };
-  use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
-  use serde::de::DeserializeOwned;
-  use std::{borrow::Cow, prelude::v1::*};
+  },
+  cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits},
+  serde::de::DeserializeOwned,
+  std::{borrow::Cow, prelude::v1::*},
+};
 
-  pub fn decode_postcard<T: DeserializeOwned>(b: &[u8], max: usize) -> Result<T, SsrError> {
-    decode_postcard_with_limits(b, max, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| SsrError::Codec(e.to_string()))
-  }
+#[cfg(feature = "runtime")]
+pub fn decode_postcard<T: DeserializeOwned>(b: &[u8], max: usize) -> Result<T, SsrError> {
+  decode_postcard_with_limits(b, max, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| SsrError::Codec(e.to_string()))
+}
 
-  impl HeadElement {
-    fn visit<T>(&self, out: &mut T, on_void: impl FnOnce(&mut T, &'static str, &[(&'static str, &str)]), on_style: impl FnOnce(&mut T, &str)) {
-      visit_safe_head_element(self, out, on_void, on_style);
-    }
-  }
+/// Returns `true` if `el` passes strict untrusted-plugin head validation and will be emitted.
+#[cfg(feature = "runtime")]
+pub fn is_safe_head_element(el: &HeadElement) -> bool {
+  let mut emitted = false;
+  visit_safe_head_element(el, &mut emitted, |flag, _, _| *flag = true, |flag, _| *flag = true);
+  emitted
+}
 
-  /// Returns `true` if `el` passes strict untrusted-plugin head validation and will be emitted.
-  pub fn is_safe_head_element(el: &HeadElement) -> bool {
-    let mut emitted = false;
-    el.visit(&mut emitted, |flag, _, _| *flag = true, |flag, _| *flag = true);
-    emitted
-  }
-
-  impl IntoHtml for HeadElement {
-    type Output = Html;
-    fn into_html(self) -> Html {
-      let mut out = Html::Empty;
-      self.visit(
-        &mut out,
-        |dst, tag, attrs| *dst = Html::Element(tag, attrs.iter().map(|&(k, v)| (Cow::Borrowed(k), Cow::Owned(v.to_owned()))).collect(), Vec::new()),
-        |dst, css| *dst = style(css.to_owned()),
-      );
-      out
-    }
-  }
-
-  #[cold]
-  #[inline(never)]
-  fn html_node_into_html_iter(root: HtmlNode) -> Html {
-    enum ConvFrame {
-      Enter(HtmlNode),
-      Finish { tag: &'static str, attrs: Attrs, children_start: usize },
-    }
-    let mut stack = vec![ConvFrame::Enter(root)];
-    let mut out = Vec::new();
-    while let Some(frame) = stack.pop() {
-      match frame {
-        ConvFrame::Enter(mut node) => match &mut node {
-          HtmlNode::Text(s) => out.push(Html::Text(std::mem::take(s).into())),
-          HtmlNode::Element { tag, attrs, children } => {
-            let Some(canonical_tag) = allowlisted_fragment_tag(tag) else {
-              out.push(Html::Empty);
-              continue;
-            };
-            let clean_attrs = clean_fragment_attrs(std::mem::take(attrs));
-            if is_void_tag(canonical_tag) {
-              out.push(Html::Element(canonical_tag, clean_attrs, Vec::new()));
-            } else {
-              let children_start = out.len();
-              stack.push(ConvFrame::Finish { tag: canonical_tag, attrs: clean_attrs, children_start });
-              stack.extend(std::mem::take(children).into_iter().rev().map(ConvFrame::Enter));
-            }
-          }
-        },
-        ConvFrame::Finish { tag, attrs, children_start } => {
-          let built = out.split_off(children_start);
-          out.push(Html::Element(tag, attrs, built));
-        }
-      }
-    }
-    out.pop().unwrap_or(Html::Empty)
-  }
-
-  #[inline]
-  fn clean_fragment_attrs(attrs: Vec<(String, String)>) -> Attrs {
-    if attrs.is_empty() {
-      return Vec::new();
-    }
-    let mut out = Vec::with_capacity(attrs.len());
-    for (k, v) in attrs {
-      if is_allowed_fragment_attr_pair(&k, &v) {
-        let key = if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k };
-        out.push((Cow::Owned(key), Cow::Owned(v)));
-      }
-    }
+#[cfg(feature = "runtime")]
+impl IntoHtml for HeadElement {
+  type Output = Html;
+  fn into_html(self) -> Html {
+    let mut out = Html::Empty;
+    visit_safe_head_element(
+      &self,
+      &mut out,
+      |dst, tag, attrs| *dst = Html::Element(tag, attrs.iter().map(|&(k, v)| (Cow::Borrowed(k), Cow::Owned(v.to_owned()))).collect(), Vec::new()),
+      |dst, css| *dst = style(css.to_owned()),
+    );
     out
   }
+}
 
-  fn html_node_into_html_rec(mut node: HtmlNode, depth: usize) -> Html {
-    if depth == 0 {
-      return html_node_into_html_iter(node);
+#[cfg(feature = "runtime")]
+#[inline]
+fn clean_fragment_attrs(attrs: Vec<(String, String)>) -> Attrs {
+  if attrs.is_empty() {
+    return Vec::new();
+  }
+  let mut out = Vec::with_capacity(attrs.len());
+  for (k, v) in attrs {
+    if is_allowed_fragment_attr_pair(&k, &v) {
+      let key = if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k };
+      out.push((Cow::Owned(key), Cow::Owned(v)));
     }
-    match &mut node {
-      HtmlNode::Text(s) => Html::Text(std::mem::take(s).into()),
-      HtmlNode::Element { tag, attrs, children } => {
-        let Some(canonical_tag) = allowlisted_fragment_tag(tag) else {
-          return Html::Empty;
-        };
-        let clean_attrs = clean_fragment_attrs(std::mem::take(attrs));
-        if is_void_tag(canonical_tag) {
-          Html::Element(canonical_tag, clean_attrs, Vec::new())
-        } else {
-          let raw_children = std::mem::take(children);
-          let mut built = Vec::with_capacity(raw_children.len());
-          for child in raw_children {
-            built.push(html_node_into_html_rec(child, depth - 1));
+  }
+  out
+}
+
+#[cfg(feature = "runtime")]
+#[cold]
+#[inline(never)]
+fn html_node_into_html_iter(root: HtmlNode) -> Html {
+  enum Frame {
+    Enter(HtmlNode),
+    Finish(&'static str, Attrs, usize),
+  }
+  let (mut stack, mut out) = (vec![Frame::Enter(root)], Vec::new());
+  while let Some(frame) = stack.pop() {
+    match frame {
+      Frame::Enter(mut node) => match &mut node {
+        HtmlNode::Text(s) => out.push(Html::Text(std::mem::take(s).into())),
+        HtmlNode::Element { tag, attrs, children } => {
+          let Some(canonical_tag) = allowlisted_fragment_tag(tag) else {
+            out.push(Html::Empty);
+            continue;
+          };
+          let clean = clean_fragment_attrs(std::mem::take(attrs));
+          if is_void_tag(canonical_tag) {
+            out.push(Html::Element(canonical_tag, clean, Vec::new()));
+          } else {
+            stack.push(Frame::Finish(canonical_tag, clean, out.len()));
+            stack.extend(std::mem::take(children).into_iter().rev().map(Frame::Enter));
           }
-          Html::Element(canonical_tag, clean_attrs, built)
         }
+      },
+      Frame::Finish(tag, attrs, start) => {
+        let built = out.split_off(start);
+        out.push(Html::Element(tag, attrs, built));
       }
     }
   }
+  out.pop().unwrap_or(Html::Empty)
+}
 
-  impl IntoHtml for HtmlNode {
-    type Output = Html;
-    #[inline]
-    fn into_html(self) -> Html {
-      html_node_into_html_rec(self, 64)
+#[cfg(feature = "runtime")]
+fn html_node_into_html_rec(mut node: HtmlNode, depth: usize) -> Html {
+  if depth == 0 {
+    return html_node_into_html_iter(node);
+  }
+  match &mut node {
+    HtmlNode::Text(s) => Html::Text(std::mem::take(s).into()),
+    HtmlNode::Element { tag, attrs, children } => {
+      let Some(canonical_tag) = allowlisted_fragment_tag(tag) else { return Html::Empty };
+      let clean = clean_fragment_attrs(std::mem::take(attrs));
+      let built = if is_void_tag(canonical_tag) { Vec::new() } else { std::mem::take(children).into_iter().map(|c| html_node_into_html_rec(c, depth - 1)).collect() };
+      Html::Element(canonical_tag, clean, built)
     }
   }
+}
 
-  impl IntoHtml for FragmentResponse {
-    type Output = Result<Html, SsrError>;
-    fn into_html(self) -> Result<Html, SsrError> {
-      let body = match self.body {
-        FragmentBody::Text(s) => Html::Text(s.into()),
-        FragmentBody::Nodes(nodes) => {
-          let mut built = Vec::with_capacity(nodes.len());
-          for n in nodes {
-            built.push(html_node_into_html_rec(n, 64));
-          }
-          Html::Fragment(built)
+#[cfg(feature = "runtime")]
+impl IntoHtml for HtmlNode {
+  type Output = Html;
+  #[inline]
+  fn into_html(self) -> Html {
+    html_node_into_html_rec(self, 64)
+  }
+}
+
+#[cfg(feature = "runtime")]
+impl IntoHtml for FragmentResponse {
+  type Output = Result<Html, SsrError>;
+  fn into_html(self) -> Result<Html, SsrError> {
+    let body = match self.body {
+      FragmentBody::Text(s) => Html::Text(s.into()),
+      FragmentBody::Nodes(nodes) => Html::Fragment(nodes.into_iter().map(|n| html_node_into_html_rec(n, 64)).collect()),
+      FragmentBody::Error(m) => return Err(SsrError::Deferred(m)),
+    };
+    Ok(if self.head.is_empty() { body } else { fragment([Html::Head(self.head.into_iter().map(IntoHtml::into_html).collect()), body]) })
+  }
+}
+
+#[cfg(feature = "runtime")]
+pub fn render_head_elements(elements: &[HeadElement]) -> String {
+  let mut out = String::with_capacity(elements.iter().map(|el| el.byte_len().saturating_add(32)).sum());
+  for el in elements {
+    visit_safe_head_element(
+      el,
+      &mut out,
+      |dst, tag, attrs| {
+        dst.push('<');
+        dst.push_str(tag);
+        for &(k, v) in attrs {
+          write_attr(dst, k, v);
         }
-        FragmentBody::Error(m) => return Err(SsrError::Deferred(m)),
-      };
-      Ok(if self.head.is_empty() { body } else { fragment([Html::Head(self.head.into_iter().map(IntoHtml::into_html).collect()), body]) })
-    }
-  }
-
-  fn write_void_elem(out: &mut String, tag: &str, attrs: &[(&str, &str)]) {
-    out.push('<');
-    out.push_str(tag);
-    for &(k, v) in attrs {
-      write_attr(out, k, v);
-    }
-    out.push('>');
-  }
-
-  pub fn render_head_elements(elements: &[HeadElement]) -> String {
-    let cap: usize = elements.iter().map(|el| el.byte_len().saturating_add(32)).sum();
-    let mut out = String::with_capacity(cap);
-    for el in elements {
-      el.visit(&mut out, write_void_elem, |dst, css| {
+        dst.push('>');
+      },
+      |dst, css| {
         dst.push_str("<style>");
         write_escaped_style(css, dst);
         dst.push_str("</style>");
-      });
-    }
-    out
+      },
+    );
   }
+  out
 }

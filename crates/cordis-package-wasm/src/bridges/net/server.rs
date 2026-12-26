@@ -196,8 +196,8 @@ async fn handle_wasi_http_server_request_inner(
     if crate::wire::services::http::is_forbidden_http_header(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) {
       continue;
     }
-    if let Ok(v_str) = std::str::from_utf8(&v) {
-      res.append_header(k, v_str.to_owned());
+    if let Ok(v_str) = String::from_utf8(v) {
+      res.append_header(k, v_str);
     }
   }
   res.stream(Box::pin(resp.body.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))));

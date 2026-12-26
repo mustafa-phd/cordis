@@ -235,22 +235,12 @@ impl L1RootCache {
     Self { slots: [(0, Weak::new()), (0, Weak::new()), (0, Weak::new()), (0, Weak::new())], next: 0 }
   }
   fn get(&self, cache_id: u64, root: &Path) -> Option<Arc<ConfinedDir>> {
-    for (id, weak) in &self.slots {
-      if *id == cache_id
-        && let Some(dir) = weak.upgrade()
-        && dir.root.as_path() == root
-      {
-        return Some(dir);
-      }
-    }
-    None
+    self.slots.iter().find_map(|(id, weak)| (*id == cache_id).then(|| weak.upgrade().filter(|d| d.root.as_path() == root)).flatten())
   }
   fn put(&mut self, cache_id: u64, dir: &Arc<ConfinedDir>) {
-    for (id, weak) in &mut self.slots {
-      if *id == cache_id && weak.upgrade().is_some_and(|d| d.root == dir.root) {
-        *weak = Arc::downgrade(dir);
-        return;
-      }
+    if let Some((_, weak)) = self.slots.iter_mut().find(|(id, weak)| *id == cache_id && weak.upgrade().is_some_and(|d| d.root == dir.root)) {
+      *weak = Arc::downgrade(dir);
+      return;
     }
     let idx = self.next % L1_SLOTS;
     self.slots[idx] = (cache_id, Arc::downgrade(dir));
@@ -356,10 +346,6 @@ impl RootCache {
       guard.free.push(idx);
     }
   }
-}
-
-pub(super) fn new_root_cache() -> RootCache {
-  RootCache::new()
 }
 
 pub(super) fn clean_rel_cow<'a>(root: &Path, path: &'a Path, url: &Url) -> FsResult<Cow<'a, Path>> {
@@ -732,36 +718,38 @@ pub(super) struct Target {
   pub(super) ambient_path: Option<PathBuf>,
 }
 impl Target {
+  fn new(handle: CapHandle, rel: PathBuf, is_root: bool, confined: bool, ambient_path: Option<PathBuf>) -> Self {
+    Self { handle, rel, is_root, confined, ambient_path }
+  }
   pub(super) fn open(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, parent_for_root: bool, allow_missing_root: bool) -> FsResult<Self> {
     let Some(rp) = root else { return Self::open_ambient(path, url, op, parent_for_root) };
     let rel = clean_rel(rp, path, url)?;
     if rel.as_os_str().is_empty() {
       if parent_for_root && rp.parent().is_some() && rp.file_name().is_some() {
         let (dir, name, _) = open_parent_nofollow(rp, url, op)?;
-        return Ok(Self { handle: CapHandle::Owned(dir), rel: PathBuf::from(name), is_root: false, confined: true, ambient_path: None });
+        return Ok(Self::new(CapHandle::Owned(dir), PathBuf::from(name), false, true, None));
       }
       return match ConfinedRoot::open(rp, cache, url, op, allow_missing_root)? {
-        ConfinedRoot::Dir(vd) => Ok(Self { handle: CapHandle::Cached(vd), rel: PathBuf::from("."), is_root: true, confined: true, ambient_path: None }),
-        ConfinedRoot::File { dir, name, .. } => Ok(Self { handle: CapHandle::Owned(dir), rel: PathBuf::from(name), is_root: false, confined: true, ambient_path: None }),
+        ConfinedRoot::Dir(vd) => Ok(Self::new(CapHandle::Cached(vd), PathBuf::from("."), true, true, None)),
+        ConfinedRoot::File { dir, name, .. } => Ok(Self::new(CapHandle::Owned(dir), PathBuf::from(name), false, true, None)),
       };
     }
     let handle = match cache {
       Some(_) => CapHandle::Cached(get_or_open_root(cache, rp, url, op)?),
       None => CapHandle::Owned(open_dir_nofollow(rp).map_err(|e| err_for(true, e, url, op))?),
     };
-    Ok(Self { handle, rel, is_root: false, confined: true, ambient_path: None })
+    Ok(Self::new(handle, rel, false, true, None))
   }
   pub(super) fn open_ambient(path: &Path, url: &Url, op: Op, require_parent: bool) -> FsResult<Self> {
-    if let (Some(par), Some(name)) = (path.parent(), path.file_name()) {
-      let par_dir = if par.as_os_str().is_empty() { Path::new(".") } else { par };
-      let dir = CapDir::open_ambient_dir(par_dir, ambient_authority()).map_err(|e| io_err(e, url, op))?;
-      return Ok(Self { handle: CapHandle::Owned(dir), rel: PathBuf::from(name), is_root: false, confined: false, ambient_path: Some(path.to_path_buf()) });
-    }
-    if require_parent {
-      return Err(fserr(FsErrorCode::PermissionDenied, url, "no parent"));
-    }
-    let dir = CapDir::open_ambient_dir(path, ambient_authority()).map_err(|e| io_err(e, url, op))?;
-    Ok(Self { handle: CapHandle::Owned(dir), rel: PathBuf::from("."), is_root: true, confined: false, ambient_path: Some(path.to_path_buf()) })
+    let (dir_path, rel, is_root) = match (path.parent(), path.file_name()) {
+      (Some(par), Some(name)) => (if par.as_os_str().is_empty() { Path::new(".") } else { par }, PathBuf::from(name), false),
+      _ => {
+        ensure(!require_parent, || fserr(FsErrorCode::PermissionDenied, url, "no parent"))?;
+        (path, PathBuf::from("."), true)
+      }
+    };
+    let dir = CapDir::open_ambient_dir(dir_path, ambient_authority()).map_err(|e| io_err(e, url, op))?;
+    Ok(Self::new(CapHandle::Owned(dir), rel, is_root, false, Some(path.to_path_buf())))
   }
   pub(super) fn open_pair(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, op: Op, allow_missing_dst: bool) -> FsResult<(Self, Self)> {
     Ok((Self::open(src.0, src.1, cache, src.2, op, true, false)?, Self::open(dst.0, dst.1, cache, dst.2, op, true, allow_missing_dst)?))

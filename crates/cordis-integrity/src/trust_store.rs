@@ -9,6 +9,10 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, WireReader, encode_postcard_bounded};
+use crate::envelope::{SignedEnvelope, decode_signed_envelope_wire};
+use crate::error::{IntegrityError, check_version, de_bounded_seq, map_encode_bounded_err};
+use crate::hash::{Blake3Hash, StackBlake3Hasher};
+use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, current_unix_secs};
 
 #[inline]
 fn folded_mul(a: u64, b: u64) -> u64 {
@@ -17,30 +21,24 @@ fn folded_mul(a: u64, b: u64) -> u64 {
 }
 
 #[derive(Clone, Debug)]
-struct FoldBlake3BuildHasher {
-  k: [u64; 6],
-}
-
+struct FoldBlake3BuildHasher([u64; 6]);
 impl Default for FoldBlake3BuildHasher {
   fn default() -> Self {
     let rs = RandomState::new();
-    Self { k: [rs.hash_one(0u64) | 1, rs.hash_one(1u64) | 1, rs.hash_one(2u64) | 1, rs.hash_one(3u64) | 1, rs.hash_one(4u64) | 1, rs.hash_one(5u64) | 1] }
+    Self(core::array::from_fn(|i| rs.hash_one(i as u64) | 1))
   }
 }
-
 struct FoldBlake3Hasher {
   k: [u64; 6],
   acc: u64,
 }
-
 impl BuildHasher for FoldBlake3BuildHasher {
   type Hasher = FoldBlake3Hasher;
   #[inline]
   fn build_hasher(&self) -> Self::Hasher {
-    FoldBlake3Hasher { k: self.k, acc: 0 }
+    FoldBlake3Hasher { k: self.0, acc: 0 }
   }
 }
-
 impl Hasher for FoldBlake3Hasher {
   #[inline]
   fn finish(&self) -> u64 {
@@ -48,13 +46,9 @@ impl Hasher for FoldBlake3Hasher {
   }
   #[inline]
   fn write(&mut self, bytes: &[u8]) {
-    if let Some((chunks, _)) = bytes.as_chunks::<8>().0.split_first_chunk::<4>() {
-      let w0 = u64::from_le_bytes(chunks[0]);
-      let w1 = u64::from_le_bytes(chunks[1]);
-      let w2 = u64::from_le_bytes(chunks[2]);
-      let w3 = u64::from_le_bytes(chunks[3]);
-      let h0 = folded_mul(w0 ^ self.k[0], w1 ^ self.k[1]);
-      let h1 = folded_mul(w2 ^ self.k[2], w3 ^ self.k[3]);
+    if let Some((c, _)) = bytes.as_chunks::<8>().0.split_first_chunk::<4>() {
+      let h0 = folded_mul(u64::from_le_bytes(c[0]) ^ self.k[0], u64::from_le_bytes(c[1]) ^ self.k[1]);
+      let h1 = folded_mul(u64::from_le_bytes(c[2]) ^ self.k[2], u64::from_le_bytes(c[3]) ^ self.k[3]);
       self.acc = folded_mul(h0 ^ self.k[4], h1 ^ self.k[5]);
       return;
     }
@@ -66,10 +60,6 @@ impl Hasher for FoldBlake3Hasher {
 
 type Blake3Map<V> = HashMap<Blake3Hash, V, FoldBlake3BuildHasher>;
 type Blake3Set = HashSet<Blake3Hash, FoldBlake3BuildHasher>;
-use crate::envelope::{SignedEnvelope, decode_signed_envelope_wire};
-use crate::error::{IntegrityError, check_version, de_bounded_seq, map_encode_bounded_err};
-use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash};
-use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, current_unix_secs};
 
 pub const TRUST_STORE_UPDATE_VERSION: u16 = 1;
 const TRUST_STORE_UPDATE_CONTEXT: &[u8] = b"cordis:integrity:trust-store-update:v1";
@@ -114,32 +104,21 @@ impl KeyRoles {
   }
 }
 
-impl BitOr for KeyRoles {
-  type Output = Self;
-  #[inline]
-  fn bitor(self, rhs: Self) -> Self {
-    self.union(rhs)
-  }
+macro_rules! impl_roles_bitops {
+  ($tr:ident, $fn:ident, $atr:ident, $afn:ident, $op:tt) => {
+    impl $tr for KeyRoles {
+      type Output = Self;
+      #[inline]
+      fn $fn(self, rhs: Self) -> Self { Self(self.0 $op rhs.0) }
+    }
+    impl $atr for KeyRoles {
+      #[inline]
+      fn $afn(&mut self, rhs: Self) { self.0 = self.0 $op rhs.0; }
+    }
+  };
 }
-impl BitOrAssign for KeyRoles {
-  #[inline]
-  fn bitor_assign(&mut self, rhs: Self) {
-    self.0 |= rhs.0;
-  }
-}
-impl BitAnd for KeyRoles {
-  type Output = Self;
-  #[inline]
-  fn bitand(self, rhs: Self) -> Self {
-    self.intersection(rhs)
-  }
-}
-impl BitAndAssign for KeyRoles {
-  #[inline]
-  fn bitand_assign(&mut self, rhs: Self) {
-    self.0 &= rhs.0;
-  }
-}
+impl_roles_bitops!(BitOr, bitor, BitOrAssign, bitor_assign, |);
+impl_roles_bitops!(BitAnd, bitand, BitAndAssign, bitand_assign, &);
 impl fmt::Display for KeyRoles {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     if self.is_empty() {
@@ -159,6 +138,8 @@ impl fmt::Display for KeyRoles {
   }
 }
 
+type ValidityWindow = (Option<u64>, Option<u64>);
+
 fn validate_window(id: &Blake3Hash, not_before: Option<u64>, expires_at: Option<u64>) -> Result<(), IntegrityError> {
   if let (Some(nb), Some(exp)) = (not_before, expires_at)
     && nb > exp
@@ -168,7 +149,7 @@ fn validate_window(id: &Blake3Hash, not_before: Option<u64>, expires_at: Option<
   Ok(())
 }
 
-fn intersect_windows(id: &Blake3Hash, a: (Option<u64>, Option<u64>), b: (Option<u64>, Option<u64>)) -> Result<(Option<u64>, Option<u64>), IntegrityError> {
+fn intersect_windows(id: &Blake3Hash, a: ValidityWindow, b: ValidityWindow) -> Result<ValidityWindow, IntegrityError> {
   let not_before = match (a.0, b.0) {
     (Some(x), Some(y)) => Some(x.max(y)),
     (x, y) => x.or(y),
@@ -188,6 +169,14 @@ fn validate_roles(id: &Blake3Hash, roles: KeyRoles) -> Result<(), IntegrityError
   Ok(())
 }
 
+fn intersect_roles(id: &Blake3Hash, a: KeyRoles, b: KeyRoles) -> Result<KeyRoles, IntegrityError> {
+  let next = a & b;
+  if next.is_empty() {
+    return Err(IntegrityError::InvalidKey(format!("disjoint roles for ML-DSA-65 key {id}: {a} & {b} yields NONE")));
+  }
+  Ok(next)
+}
+
 fn upsert_entry(keys: &mut Blake3Map<TrustStoreEntry>, id: Blake3Hash, entry: TrustStoreEntry, max_keys: Option<usize>) -> Result<(), IntegrityError> {
   validate_roles(&id, entry.roles)?;
   let cur_len = keys.len();
@@ -195,12 +184,8 @@ fn upsert_entry(keys: &mut Blake3Map<TrustStoreEntry>, id: Blake3Hash, entry: Tr
     Entry::Occupied(mut occ) => {
       let existing = occ.get_mut();
       let next_window = intersect_windows(&id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
-      let next_roles = existing.roles & entry.roles;
-      if next_roles.is_empty() {
-        return Err(IntegrityError::InvalidKey(format!("disjoint roles for ML-DSA-65 key {id}: {} & {} yields NONE", existing.roles, entry.roles)));
-      }
+      existing.roles = intersect_roles(&id, existing.roles, entry.roles)?;
       (existing.not_before, existing.expires_at) = next_window;
-      existing.roles = next_roles;
     }
     Entry::Vacant(vac) => {
       if let Some(limit) = max_keys
@@ -215,8 +200,7 @@ fn upsert_entry(keys: &mut Blake3Map<TrustStoreEntry>, id: Blake3Hash, entry: Tr
 }
 
 fn check_revoked_cap(existing: &Blake3Set, incoming: &Blake3Set) -> Result<(), IntegrityError> {
-  let new_revoked = incoming.iter().filter(|id| !existing.contains(*id)).count();
-  let total = existing.len().saturating_add(new_revoked);
+  let total = existing.len().saturating_add(incoming.iter().filter(|id| !existing.contains(*id)).count());
   if total > TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED {
     return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: total });
   }
@@ -253,17 +237,14 @@ pub type SignedTrustStoreUpdate = SignedEnvelope<TrustStoreUpdate>;
 
 impl TrustStoreUpdate {
   pub fn signing_payload(envelope_version: u16, key_id: &Blake3Hash, body: &Self) -> Blake3Hash {
-    const D_LEN: usize = TRUST_STORE_UPDATE_DOMAIN.len();
-    const TOTAL: usize = D_LEN + 2 + 32 + 8 + 8 + 32;
-    let store_digest = body.store.digest(TRUST_STORE_UPDATE_DOMAIN);
-    let mut buf = [0u8; TOTAL];
-    buf[..D_LEN].copy_from_slice(TRUST_STORE_UPDATE_DOMAIN);
-    buf[D_LEN..D_LEN + 2].copy_from_slice(&envelope_version.to_le_bytes());
-    buf[D_LEN + 2..D_LEN + 34].copy_from_slice(key_id.as_bytes());
-    buf[D_LEN + 34..D_LEN + 42].copy_from_slice(&body.version.to_le_bytes());
-    buf[D_LEN + 42..D_LEN + 50].copy_from_slice(&body.expires_at.to_le_bytes());
-    buf[D_LEN + 50..TOTAL].copy_from_slice(store_digest.as_bytes());
-    blake3_hash(&buf)
+    let mut h = StackBlake3Hasher::<128>::new();
+    h.update(TRUST_STORE_UPDATE_DOMAIN);
+    h.update(&envelope_version.to_le_bytes());
+    h.update(key_id.as_bytes());
+    h.update(&body.version.to_le_bytes());
+    h.update(&body.expires_at.to_le_bytes());
+    h.update(body.store.digest(TRUST_STORE_UPDATE_DOMAIN).as_bytes());
+    h.finalize()
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign(sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore) -> Result<SignedTrustStoreUpdate, IntegrityError> {
@@ -300,7 +281,7 @@ impl TrustStore {
     self
   }
   pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
-    self.keys.remove(id).map(|entry| entry.key)
+    self.keys.remove(id).map(|e| e.key)
   }
   pub fn revoke(&mut self, id: Blake3Hash) -> bool {
     self.keys.remove(&id);
@@ -308,42 +289,42 @@ impl TrustStore {
   }
   #[inline]
   pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
-    self.keys.get(id).map(|entry| &entry.key)
+    self.keys.get(id).map(|e| &e.key)
   }
   #[inline]
-  pub fn validity_window(&self, id: &Blake3Hash) -> Option<(Option<u64>, Option<u64>)> {
-    self.keys.get(id).map(|entry| (entry.not_before, entry.expires_at))
+  pub fn validity_window(&self, id: &Blake3Hash) -> Option<ValidityWindow> {
+    self.keys.get(id).map(|e| (e.not_before, e.expires_at))
   }
   #[inline]
   pub fn roles(&self, id: &Blake3Hash) -> Option<KeyRoles> {
-    self.keys.get(id).map(|entry| entry.roles)
+    self.keys.get(id).map(|e| e.roles)
   }
   #[inline]
   fn resolve_entry(&self, id: &Blake3Hash) -> Result<&TrustStoreEntry, IntegrityError> {
     self.keys.get(id).ok_or_else(|| if self.revoked.contains(id) { IntegrityError::RevokedKey(*id) } else { IntegrityError::UntrustedKey(*id) })
   }
   #[inline]
-  fn resolve_entry_at(&self, id: &Blake3Hash, now_unix_secs: u64) -> Result<&TrustStoreEntry, IntegrityError> {
+  fn resolve_entry_at(&self, id: &Blake3Hash, now: u64) -> Result<&TrustStoreEntry, IntegrityError> {
     let entry = self.resolve_entry(id)?;
     if let Some(not_before) = entry.not_before
-      && now_unix_secs < not_before
+      && now < not_before
     {
-      return Err(IntegrityError::NotYetValid { key_id: *id, not_before, now: now_unix_secs });
+      return Err(IntegrityError::NotYetValid { key_id: *id, not_before, now });
     }
     if let Some(expires_at) = entry.expires_at
-      && now_unix_secs > expires_at
+      && now > expires_at
     {
-      return Err(IntegrityError::Expired { key_id: *id, expires_at, now: now_unix_secs });
+      return Err(IntegrityError::Expired { key_id: *id, expires_at, now });
     }
     Ok(entry)
   }
   #[inline]
   pub fn resolve_key(&self, id: &Blake3Hash) -> Result<&MlDsa65PublicKey, IntegrityError> {
-    self.resolve_entry(id).map(|entry| &entry.key)
+    self.resolve_entry(id).map(|e| &e.key)
   }
   #[inline]
   pub fn resolve_key_at(&self, id: &Blake3Hash, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
-    self.resolve_entry_at(id, now_unix_secs).map(|entry| &entry.key)
+    self.resolve_entry_at(id, now_unix_secs).map(|e| &e.key)
   }
   #[inline]
   pub fn resolve_key_for_role_at(&self, id: &Blake3Hash, required: KeyRoles, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
@@ -380,15 +361,15 @@ impl TrustStore {
   pub fn verify_signed_update(&self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
     self.verify_signed_update_at(update, current_unix_secs("verify_signed_update_at")?)
   }
-  pub fn verify_signed_update_at(&self, update: &SignedTrustStoreUpdate, now_unix_secs: u64) -> Result<Blake3Hash, IntegrityError> {
+  pub fn verify_signed_update_at(&self, update: &SignedTrustStoreUpdate, now: u64) -> Result<Blake3Hash, IntegrityError> {
     check_version(update.version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)?;
     if update.body.version <= self.version {
       return Err(IntegrityError::TrustStoreRollback { current_version: self.version, update_version: update.body.version });
     }
-    if now_unix_secs > update.body.expires_at {
-      return Err(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now: now_unix_secs });
+    if now > update.body.expires_at {
+      return Err(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now });
     }
-    update.verify_with_trust_store_for_role_at(TRUST_STORE_UPDATE_VERSION, self, KeyRoles::ROOT, now_unix_secs, TrustStoreUpdate::signing_payload, TRUST_STORE_UPDATE_CONTEXT, TRUST_STORE_UPDATE_LABEL)
+    update.verify_with_trust_store_for_role_at(TRUST_STORE_UPDATE_VERSION, self, KeyRoles::ROOT, now, TrustStoreUpdate::signing_payload, TRUST_STORE_UPDATE_CONTEXT, TRUST_STORE_UPDATE_LABEL)
   }
   pub fn apply_signed_update(&mut self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
     self.apply_signed_update_at(update, current_unix_secs("apply_signed_update_at")?)
@@ -408,27 +389,23 @@ impl TrustStore {
     Ok(signer)
   }
   pub fn keys(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey)> {
-    self.keys.iter().map(|(id, entry)| (id, &entry.key))
+    self.keys.iter().map(|(id, e)| (id, &e.key))
   }
-  pub fn entries(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey, (Option<u64>, Option<u64>))> {
-    self.keys.iter().map(|(id, entry)| (id, &entry.key, (entry.not_before, entry.expires_at)))
+  pub fn entries(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey, ValidityWindow)> {
+    self.keys.iter().map(|(id, e)| (id, &e.key, (e.not_before, e.expires_at)))
   }
   pub fn revoked(&self) -> impl Iterator<Item = &Blake3Hash> {
     self.revoked.iter()
   }
-
   pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, IntegrityError> {
     self.insert_with_window_and_roles(pk, None, None, KeyRoles::OPERATIONAL)
   }
-
   pub fn insert_with_window(&mut self, pk: MlDsa65PublicKey, not_before: Option<u64>, expires_at: Option<u64>) -> Result<Blake3Hash, IntegrityError> {
     self.insert_with_window_and_roles(pk, not_before, expires_at, KeyRoles::OPERATIONAL)
   }
-
   pub fn insert_with_roles(&mut self, pk: MlDsa65PublicKey, roles: KeyRoles) -> Result<Blake3Hash, IntegrityError> {
     self.insert_with_window_and_roles(pk, None, None, roles)
   }
-
   pub fn insert_with_window_and_roles(&mut self, pk: MlDsa65PublicKey, not_before: Option<u64>, expires_at: Option<u64>, roles: KeyRoles) -> Result<Blake3Hash, IntegrityError> {
     let id = pk.key_id();
     if self.revoked.contains(&id) {
@@ -456,9 +433,7 @@ impl TrustStore {
       }
       if let Some(existing) = self.keys.get(id) {
         intersect_windows(id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
-        if (existing.roles & entry.roles).is_empty() {
-          return Err(IntegrityError::InvalidKey(format!("disjoint roles for ML-DSA-65 key {id}: {} & {} yields NONE", existing.roles, entry.roles)));
-        }
+        intersect_roles(id, existing.roles, entry.roles)?;
       } else {
         validate_roles(id, entry.roles)?;
         new_keys += 1;
@@ -484,21 +459,17 @@ impl TrustStore {
     self.try_extend_from(other)
   }
 
-  fn from_wire(wire_keys: Vec<MlDsa65PublicKey>, revoked: Blake3Set, wire_windows: Option<Vec<(Option<u64>, Option<u64>)>>, version: u64, wire_roles: Option<Vec<u8>>) -> Result<Self, IntegrityError> {
-    let windows = match wire_windows {
-      Some(w) if w.len() == wire_keys.len() => Some(w),
-      Some(w) => {
-        return Err(IntegrityError::Serialization(format!("trust store validity windows count ({}) does not match key count ({})", w.len(), wire_keys.len())));
-      }
-      None => None,
-    };
-    let roles = match wire_roles {
-      Some(r) if r.len() == wire_keys.len() => Some(r),
-      Some(r) => {
-        return Err(IntegrityError::Serialization(format!("trust store key roles count ({}) does not match key count ({})", r.len(), wire_keys.len())));
-      }
-      None => None,
-    };
+  fn from_wire(wire_keys: Vec<MlDsa65PublicKey>, revoked: Blake3Set, windows: Option<Vec<ValidityWindow>>, version: u64, roles: Option<Vec<u8>>) -> Result<Self, IntegrityError> {
+    if let Some(w) = &windows
+      && w.len() != wire_keys.len()
+    {
+      return Err(IntegrityError::Serialization(format!("trust store validity windows count ({}) does not match key count ({})", w.len(), wire_keys.len())));
+    }
+    if let Some(r) = &roles
+      && r.len() != wire_keys.len()
+    {
+      return Err(IntegrityError::Serialization(format!("trust store key roles count ({}) does not match key count ({})", r.len(), wire_keys.len())));
+    }
     let mut keys: Blake3Map<TrustStoreEntry> = HashMap::with_capacity_and_hasher(wire_keys.len(), FoldBlake3BuildHasher::default());
     for (idx, key) in wire_keys.into_iter().enumerate() {
       let (not_before, expires_at) = windows.as_ref().map_or((None, None), |w| w[idx]);
@@ -540,7 +511,7 @@ impl TrustStore {
   }
 
   fn sorted_revoked(&self) -> Vec<Blake3Hash> {
-    let mut revoked: Vec<Blake3Hash> = if self.revoked.is_empty() { Vec::new() } else { self.revoked.iter().copied().collect() };
+    let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
     if revoked.len() > 1 {
       revoked.sort_unstable();
     }
@@ -552,29 +523,30 @@ impl TrustStore {
     encode_postcard_bounded(self, DEFAULT_MAX_POSTCARD_BYTES).map_err(|err| map_encode_bounded_err(self, err, "trust store bytes"))
   }
 
-  fn try_raw_key(bytes: &[u8]) -> Option<Self> {
-    (bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN).then(|| MlDsa65PublicKey::try_from_slice(bytes).ok()).flatten().map(|pk| Self::new().with_key(pk))
-  }
-
-  fn decode_single_key_or_err(bytes: &[u8], seed_err: Option<IntegrityError>) -> Result<Self, IntegrityError> {
-    let mut r = WireReader::new(bytes, "ML-DSA-65 public key");
-    if let Ok(pk_bytes) = r.read_fixed_prefixed(ML_DSA_65_PUBLIC_KEY_LEN)
-      && r.finish().is_ok()
-      && let Ok(pk) = MlDsa65PublicKey::try_from_slice(pk_bytes)
-    {
-      return Ok(Self::new().with_key(pk));
-    }
-    Err(seed_err.unwrap_or_else(|| IntegrityError::Serialization("failed to decode ML-DSA-65 public key or trust bundle".into())))
-  }
-
   fn decode_canonical_wire_prefix(bytes: &[u8]) -> Result<(Self, &[u8]), IntegrityError> {
     let mut r = WireReader::new(bytes, "trust store");
-    let (keys, revoked) = decode_keys_and_revoked_wire(&mut r)?;
-    let windows = decode_windows_wire(&mut r)?;
+    let k_len = read_bounded_len(&mut r, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
+    let mut keys = Vec::with_capacity(k_len.min(r.remaining().len() / ML_DSA_65_PUBLIC_KEY_LEN));
+    for _ in 0..k_len {
+      keys.push(MlDsa65PublicKey::try_from_slice(r.read_fixed_prefixed(ML_DSA_65_PUBLIC_KEY_LEN)?)?);
+    }
+    let r_len = read_bounded_len(&mut r, Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
+    if r_len.checked_mul(32).is_none_or(|n| r.remaining().len() < n) {
+      return Err(IntegrityError::Serialization("failed to decode trust store: unexpected end of input".into()));
+    }
+    let mut revoked = HashSet::with_capacity_and_hasher(r_len, FoldBlake3BuildHasher::default());
+    for _ in 0..r_len {
+      revoked.insert(r.read_hash()?);
+    }
+    let w_len = read_bounded_len(&mut r, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
+    let mut windows = Vec::with_capacity(w_len.min(r.remaining().len() / 2));
+    for _ in 0..w_len {
+      windows.push((decode_opt_u64(&mut r)?, decode_opt_u64(&mut r)?));
+    }
     let version = r.read_varint_u64()?;
-    let roles = decode_roles_wire(&mut r)?;
-    let store = Self::from_wire(keys, revoked, Some(windows), version, Some(roles))?;
-    Ok((store, r.remaining()))
+    let roles_len = read_bounded_len(&mut r, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")?;
+    let roles = r.read_bytes(roles_len)?.to_vec();
+    Ok((Self::from_wire(keys, revoked, Some(windows), version, Some(roles))?, r.remaining()))
   }
 
   /// Decodes a canonical 5-tuple `TrustStore` bundle, a single postcard-encoded `MlDsa65PublicKey`,
@@ -583,23 +555,29 @@ impl TrustStore {
     if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
       return Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
     }
-    if let Some(store) = Self::try_raw_key(bytes) {
-      return Ok(store);
+    if bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN
+      && let Ok(pk) = MlDsa65PublicKey::try_from_slice(bytes)
+    {
+      return Ok(Self::new().with_key(pk));
     }
     match Self::decode_canonical_wire_prefix(bytes) {
-      Ok((store, rem)) => {
-        if !rem.is_empty() {
-          return Err(IntegrityError::Serialization(format!("failed to decode trust store (unexpected {} trailing byte(s))", rem.len())));
+      Ok((store, [])) => Ok(store),
+      Ok((_, rem)) => Err(IntegrityError::Serialization(format!("failed to decode trust store (unexpected {} trailing byte(s))", rem.len()))),
+      Err(err) => {
+        let mut r = WireReader::new(bytes, "ML-DSA-65 public key");
+        if let Ok(pk_bytes) = r.read_fixed_prefixed(ML_DSA_65_PUBLIC_KEY_LEN)
+          && r.finish().is_ok()
+          && let Ok(pk) = MlDsa65PublicKey::try_from_slice(pk_bytes)
+        {
+          return Ok(Self::new().with_key(pk));
         }
-        Ok(store)
+        Err(err)
       }
-      Err(err) => Self::decode_single_key_or_err(bytes, Some(err)),
     }
   }
 
   pub fn digest(&self, domain: &[u8]) -> Blake3Hash {
-    let active = self.sorted_entries();
-    let revoked = self.sorted_revoked();
+    let (active, revoked) = (self.sorted_entries(), self.sorted_revoked());
     let mut hasher = StackBlake3Hasher::<8192>::new();
     hasher.update(&(domain.len() as u64).to_le_bytes());
     hasher.update(domain);
@@ -607,8 +585,7 @@ impl TrustStore {
     hasher.update(&(active.len() as u64).to_le_bytes());
     let mut entry_buf = [0u8; 56];
     for e in &active {
-      let id = e.key.key_id();
-      entry_buf[..32].copy_from_slice(id.as_bytes());
+      entry_buf[..32].copy_from_slice(e.key.key_id().as_bytes());
       let mut eoff = 32;
       for bound in [e.not_before, e.expires_at] {
         if let Some(ts) = bound {
@@ -621,8 +598,7 @@ impl TrustStore {
         }
       }
       entry_buf[eoff] = e.roles.bits();
-      eoff += 1;
-      hasher.update(&entry_buf[..eoff]);
+      hasher.update(&entry_buf[..eoff + 1]);
     }
     hasher.update(&(revoked.len() as u64).to_le_bytes());
     for id in &revoked {
@@ -632,7 +608,22 @@ impl TrustStore {
   }
 }
 
-type ValidityWindow = (Option<u64>, Option<u64>);
+#[inline]
+fn read_bounded_len(r: &mut WireReader<'_, '_>, limit: usize, kind: &'static str) -> Result<usize, IntegrityError> {
+  let len = r.read_usize()?;
+  if len > limit {
+    return Err(IntegrityError::LimitExceeded { kind, limit, actual: len });
+  }
+  Ok(len)
+}
+
+fn decode_opt_u64(r: &mut WireReader<'_, '_>) -> Result<Option<u64>, IntegrityError> {
+  match r.read_u8()? {
+    0 => Ok(None),
+    1 => Ok(Some(r.read_varint_u64()?)),
+    _ => Err(IntegrityError::Serialization("failed to decode trust store validity window".into())),
+  }
+}
 
 fn de_trust_keys<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MlDsa65PublicKey>, D::Error> {
   de_bounded_seq(d, TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")
@@ -645,61 +636,6 @@ fn de_trust_windows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Validi
 }
 fn de_trust_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
   de_bounded_seq(d, TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")
-}
-
-fn decode_keys_and_revoked_wire(r: &mut WireReader<'_, '_>) -> Result<(Vec<MlDsa65PublicKey>, Blake3Set), IntegrityError> {
-  let k_len = r.read_usize()?;
-  if k_len > TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS {
-    return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: k_len });
-  }
-  let mut keys = Vec::with_capacity(k_len.min(r.remaining().len() / ML_DSA_65_PUBLIC_KEY_LEN));
-  for _ in 0..k_len {
-    let pk_bytes = r.read_fixed_prefixed(ML_DSA_65_PUBLIC_KEY_LEN)?;
-    keys.push(MlDsa65PublicKey::try_from_slice(pk_bytes)?);
-  }
-  let r_len = r.read_usize()?;
-  if r_len > TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED {
-    return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: r_len });
-  }
-  let revoked_bytes_len = r_len.checked_mul(32).ok_or_else(|| IntegrityError::Serialization("failed to decode trust store".into()))?;
-  if r.remaining().len() < revoked_bytes_len {
-    return Err(IntegrityError::Serialization("failed to decode trust store: unexpected end of input".into()));
-  }
-  let mut revoked = HashSet::with_capacity_and_hasher(r_len, FoldBlake3BuildHasher::default());
-  for _ in 0..r_len {
-    revoked.insert(r.read_hash()?);
-  }
-  Ok((keys, revoked))
-}
-
-fn decode_opt_u64(r: &mut WireReader<'_, '_>) -> Result<Option<u64>, IntegrityError> {
-  match r.read_u8()? {
-    0 => Ok(None),
-    1 => Ok(Some(r.read_varint_u64()?)),
-    _ => Err(IntegrityError::Serialization("failed to decode trust store validity window".into())),
-  }
-}
-
-fn decode_windows_wire(r: &mut WireReader<'_, '_>) -> Result<Vec<ValidityWindow>, IntegrityError> {
-  let len = r.read_usize()?;
-  if len > TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS {
-    return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: len });
-  }
-  let mut out = Vec::with_capacity(len.min(r.remaining().len() / 2));
-  for _ in 0..len {
-    let nb = decode_opt_u64(r)?;
-    let exp = decode_opt_u64(r)?;
-    out.push((nb, exp));
-  }
-  Ok(out)
-}
-
-fn decode_roles_wire(r: &mut WireReader<'_, '_>) -> Result<Vec<u8>, IntegrityError> {
-  let len = r.read_usize()?;
-  if len > TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS {
-    return Err(IntegrityError::LimitExceeded { kind: "trust store key roles", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: len });
-  }
-  Ok(r.read_bytes(len)?.to_vec())
 }
 
 #[derive(Deserialize)]
@@ -725,8 +661,7 @@ impl<'a, T: Serialize> Serialize for MappedSeq<'a, T> {
 impl Serialize for TrustStore {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     self.check_limits().map_err(serde::ser::Error::custom)?;
-    let entries = self.sorted_entries();
-    let revoked = self.sorted_revoked();
+    let (entries, revoked) = (self.sorted_entries(), self.sorted_revoked());
     (MappedSeq(&entries, |e| &e.key), &revoked, MappedSeq(&entries, |e| (e.not_before, e.expires_at)), self.version, MappedSeq(&entries, |e| e.roles.bits())).serialize(s)
   }
 }

@@ -30,7 +30,14 @@ impl<'de> WireCursor<'de> {
     self.bytes.is_empty()
   }
 
-  #[inline]
+  #[inline(always)]
+  pub(crate) fn read_byte(&mut self) -> Result<u8, WireErr> {
+    let (&b, rest) = self.bytes.split_first().ok_or(WireErr::UnexpectedEnd)?;
+    self.bytes = rest;
+    Ok(b)
+  }
+
+  #[inline(always)]
   pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'de [u8], WireErr> {
     let (head, rest) = self.bytes.split_at_checked(len).ok_or(WireErr::UnexpectedEnd)?;
     self.bytes = rest;
@@ -57,18 +64,23 @@ impl<'de> WireCursor<'de> {
     Ok(val)
   }
 
-  #[inline]
+  #[inline(always)]
   pub(crate) fn read_varint_usize(&mut self) -> Result<usize, WireErr> {
-    usize::try_from(self.read_varint_u64()?).map_err(|_| WireErr::BadVarint)
+    let (&b0, rest) = self.bytes.split_first().ok_or(WireErr::UnexpectedEnd)?;
+    if b0 < 0x80 {
+      self.bytes = rest;
+      return Ok(usize::from(b0));
+    }
+    usize::try_from(self.read_varint_u64_slow()?).map_err(|_| WireErr::BadVarint)
   }
 
-  #[inline]
+  #[inline(always)]
   pub(crate) fn read_len_bytes(&mut self) -> Result<&'de [u8], WireErr> {
     let len = self.read_varint_usize()?;
     self.read_bytes(len)
   }
 
-  #[inline]
+  #[inline(always)]
   pub(crate) fn read_str(&mut self) -> Result<&'de str, WireErr> {
     let slice = self.read_len_bytes()?;
     core::str::from_utf8(slice).map_err(|_| WireErr::BadUtf8)

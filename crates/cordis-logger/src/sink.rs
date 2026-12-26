@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU8};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_core::lock::lock;
@@ -63,6 +63,15 @@ impl Default for ExporterConfig {
     }
   }
 }
+#[derive(Default)]
+#[repr(align(128))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+macro_rules! impl_config_with {
+  ($($m:ident($f:ident: $t:ty)),+ $(,)?) => { $(pub fn $m(mut self, $f: $t) -> Self { self.$f = $f; self })+ };
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use impl_config_with;
 impl ExporterConfig {
   pub fn new() -> Self {
     Self::default()
@@ -79,49 +88,25 @@ impl ExporterConfig {
     map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
     self.levels = (!map.is_empty()).then_some(map);
   }
-  pub fn with_format(mut self, format: OutputFormat) -> Self {
-    self.format = format;
-    self
-  }
-  pub fn with_timestamps(mut self, enabled: bool) -> Self {
-    self.timestamps = enabled;
-    self
-  }
-  pub fn with_timestamp_format(mut self, timestamp_format: TimestampFormat) -> Self {
-    self.timestamp_format = timestamp_format;
-    self
-  }
-  pub fn with_ansi(mut self, enabled: bool) -> Self {
-    self.ansi = enabled;
-    self
-  }
-  pub fn with_stream(mut self, stream: ConsoleStream) -> Self {
-    self.stream = stream;
-    self
-  }
-  pub fn with_queue_capacity(mut self, capacity: usize) -> Self {
-    self.queue_capacity = capacity;
-    self
-  }
-  pub fn with_queue_max_bytes(mut self, max_bytes: usize) -> Self {
-    self.queue_max_bytes = max_bytes;
-    self
-  }
-  pub fn with_backpressure(mut self, mode: BackpressureMode) -> Self {
-    self.backpressure = mode;
-    self
-  }
+  impl_config_with!(
+    with_format(format: OutputFormat),
+    with_timestamps(timestamps: bool),
+    with_timestamp_format(timestamp_format: TimestampFormat),
+    with_ansi(ansi: bool),
+    with_stream(stream: ConsoleStream),
+    with_queue_capacity(queue_capacity: usize),
+    with_queue_max_bytes(queue_max_bytes: usize),
+    with_backpressure(backpressure: BackpressureMode),
+  );
   #[inline]
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
-    let lvl = self.levels.as_ref().filter(|m| !m.is_empty()).and_then(|m| {
-      if m.len() == 1
-        && let Some(&d) = m.get("default")
-      {
-        return Some(d);
-      }
-      lookup_prefix_with_default(m, name)
-    });
-    lvl.or(fallback).unwrap_or(LoggerLevel::Info.as_u8())
+    self
+      .levels
+      .as_ref()
+      .filter(|m| !m.is_empty())
+      .and_then(|m| if m.len() == 1 { m.get("default").copied().or_else(|| lookup_prefix_with_default(m, name)) } else { lookup_prefix_with_default(m, name) })
+      .or(fallback)
+      .unwrap_or(LoggerLevel::Info.as_u8())
   }
 }
 
@@ -142,100 +127,102 @@ pub trait Exporter: Send + Sync {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 const STATIC_ERRS: [&str; 4] = ["console exporter queue full; record dropped", "console exporter worker disconnected", "file exporter queue full; record dropped", "file exporter worker disconnected"];
 
 #[derive(Default)]
 pub(crate) struct ErrorSlot {
-  // Even = no error active; Odd = error active.
-  epoch: AtomicU32,
-  // 0 = dynamic error in `err`; 1..=4 = STATIC_ERRS[kind - 1].
-  #[cfg(not(target_arch = "wasm32"))]
-  static_kind: AtomicU8,
+  // High 32 bits: epoch (Even = no error; Odd = error active).
+  // Low 8 bits: static_kind (0 = dynamic; 1..=4 = STATIC_ERRS[kind - 1]).
+  state: CachePadded<AtomicU64>,
   err: Mutex<Option<String>>,
 }
 impl ErrorSlot {
-  pub(crate) fn get(&self) -> Option<String> {
-    if (self.epoch.load(Ordering::Acquire) & 1) == 0 {
-      return None;
-    }
-    let g = lock(&self.err);
-    if (self.epoch.load(Ordering::Acquire) & 1) == 0 {
-      return None;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let kind = self.static_kind.load(Ordering::Relaxed) as usize;
-      if let Some(msg) = kind.checked_sub(1).and_then(|i| STATIC_ERRS.get(i)) {
-        return Some((*msg).to_owned());
-      }
-    }
-    g.clone()
+  #[inline]
+  const fn pack(epoch: u32, kind: u8) -> u64 {
+    ((epoch as u64) << 32) | (kind as u64)
   }
   #[inline]
-  #[cfg(not(target_arch = "wasm32"))]
-  fn epoch_relaxed(&self) -> u32 {
-    self.epoch.load(Ordering::Relaxed)
+  const fn unpack(state: u64) -> (u32, u8) {
+    ((state >> 32) as u32, state as u8)
+  }
+  #[inline]
+  const fn next_odd_epoch(cur: u32) -> u32 {
+    cur.wrapping_add(1 + (cur & 1))
+  }
+  pub(crate) fn get(&self) -> Option<String> {
+    let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
+    if (epoch & 1) == 0 {
+      return None;
+    }
+    if let Some(msg) = (kind as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)) {
+      return Some((*msg).to_owned());
+    }
+    let g = lock(&self.err);
+    let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
+    if (epoch & 1) == 0 {
+      return None;
+    }
+    if let Some(msg) = (kind as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)) {
+      return Some((*msg).to_owned());
+    }
+    g.clone()
   }
   #[cold]
   fn set_err(&self, err: String) {
     let mut g = lock(&self.err);
     *g = Some(err);
-    #[cfg(not(target_arch = "wasm32"))]
-    self.static_kind.store(0, Ordering::Release);
-    let cur = self.epoch.load(Ordering::Relaxed);
-    let next = if (cur & 1) == 0 { cur.wrapping_add(1) } else { cur.wrapping_add(2) };
-    self.epoch.store(next, Ordering::Release);
+    let _ = self.state.0.try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
+      let (cur, _) = Self::unpack(st);
+      Some(Self::pack(Self::next_odd_epoch(cur), 0))
+    });
   }
   #[inline]
+  #[cfg(not(target_arch = "wasm32"))]
+  fn epoch_relaxed(&self) -> u32 {
+    (self.state.0.load(Ordering::Relaxed) >> 32) as u32
+  }
+  #[cold]
   #[cfg(not(target_arch = "wasm32"))]
   fn set_static_err(&self, kind: u8) {
-    let cur = self.epoch.load(Ordering::Relaxed);
-    if (cur & 1) != 0 && self.static_kind.load(Ordering::Relaxed) == kind {
-      return;
-    }
-    self.set_static_err_slow(kind);
-  }
-  #[cold]
-  #[cfg(not(target_arch = "wasm32"))]
-  fn set_static_err_slow(&self, kind: u8) {
-    let mut g = lock(&self.err);
-    *g = None;
-    self.static_kind.store(kind, Ordering::Release);
-    let cur = self.epoch.load(Ordering::Relaxed);
-    let next = if (cur & 1) == 0 { cur.wrapping_add(1) } else { cur.wrapping_add(2) };
-    self.epoch.store(next, Ordering::Release);
+    let _ = self.state.0.try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
+      let (cur, _) = Self::unpack(st);
+      Some(Self::pack(Self::next_odd_epoch(cur), kind))
+    });
   }
   #[inline]
   #[cfg(not(target_arch = "wasm32"))]
-  fn clear_if_epoch(&self, expected_epoch: u32) {
-    let cur = self.epoch.load(Ordering::Relaxed);
-    if (cur & 1) == 0 || cur != expected_epoch {
-      return;
+  fn clear_if_epoch(&self, expected: u32) {
+    let st = self.state.0.load(Ordering::Relaxed);
+    let cur = (st >> 32) as u32;
+    if (cur & 1) != 0 && cur == expected {
+      self.clear_if_epoch_slow(expected, st);
     }
-    self.clear_if_epoch_slow(expected_epoch);
   }
   #[cold]
   #[cfg(not(target_arch = "wasm32"))]
-  fn clear_if_epoch_slow(&self, expected_epoch: u32) {
+  fn clear_if_epoch_slow(&self, expected: u32, st: u64) {
+    let next = Self::pack(expected.wrapping_add(1), 0);
+    if (st as u8) != 0 {
+      let _ = self.state.0.compare_exchange(st, next, Ordering::AcqRel, Ordering::Relaxed);
+      return;
+    }
     let mut g = lock(&self.err);
-    let cur = self.epoch.load(Ordering::Acquire);
-    if (cur & 1) != 0 && cur == expected_epoch {
+    let cur_st = self.state.0.load(Ordering::Acquire);
+    let (cur, kind) = Self::unpack(cur_st);
+    if (cur & 1) != 0 && cur == expected && self.state.0.compare_exchange(cur_st, next, Ordering::AcqRel, Ordering::Relaxed).is_ok() && kind == 0 {
       *g = None;
-      self.static_kind.store(0, Ordering::Release);
-      self.epoch.store(cur.wrapping_add(1), Ordering::Release);
     }
   }
   #[cfg(target_arch = "wasm32")]
   fn set(&self, err: Option<String>) {
     match err {
       Some(e) => self.set_err(e),
-      None if (self.epoch.load(Ordering::Relaxed) & 1) != 0 => {
+      None if ((self.state.0.load(Ordering::Relaxed) >> 32) as u32 & 1) != 0 => {
         let mut g = lock(&self.err);
-        *g = None;
-        let cur = self.epoch.load(Ordering::Relaxed);
-        if (cur & 1) != 0 {
-          self.epoch.store(cur.wrapping_add(1), Ordering::Release);
+        let cur_st = self.state.0.load(Ordering::Acquire);
+        let (cur, _) = Self::unpack(cur_st);
+        if (cur & 1) != 0 && self.state.0.compare_exchange(cur_st, Self::pack(cur.wrapping_add(1), 0), Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+          *g = None;
         }
       }
       None => {}
@@ -244,7 +231,18 @@ impl ErrorSlot {
 }
 
 macro_rules! impl_sink_exporter {
-  ($ty:ty) => {
+  ($ty:ty, $inner:ident) => {
+    impl $ty {
+      pub fn last_error(&self) -> Option<String> {
+        self.last_error.get()
+      }
+      pub fn dropped_count(&self) -> u64 {
+        self.$inner.dropped_count()
+      }
+      pub fn shutdown(&self) {
+        self.$inner.shutdown();
+      }
+    }
     impl crate::sink::Exporter for $ty {
       fn config(&self) -> crate::sink::ExporterConfig {
         self.config.clone()
@@ -259,15 +257,15 @@ macro_rules! impl_sink_exporter {
         self.write_record(msg, crate::format::FormatOptions::from_config(config))
       }
       fn flush(&self) {
-        self.flush_sink();
+        self.$inner.flush();
       }
       fn dropped_count(&self) -> u64 {
-        Self::dropped_count(self)
+        self.$inner.dropped_count()
       }
     }
     impl Drop for $ty {
       fn drop(&mut self) {
-        self.shutdown_sink();
+        self.$inner.shutdown();
       }
     }
   };
@@ -281,16 +279,14 @@ mod backend {
 
   use super::*;
 
-  pub(super) struct ConsoleBackend {
-    scratch: Mutex<EncodeScratch>,
-  }
+  pub(super) struct ConsoleBackend(Mutex<EncodeScratch>);
   impl ConsoleBackend {
-    pub(super) fn stdio(_queue_capacity: usize, _queue_max_bytes: usize, _backpressure: BackpressureMode) -> Self {
-      Self { scratch: Mutex::new(EncodeScratch::new(256)) }
+    pub(super) fn stdio(_: usize, _: usize, _: BackpressureMode) -> Self {
+      Self(Mutex::new(EncodeScratch::new(256)))
     }
-    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, _mode: BackpressureMode, stream: ConsoleStream, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, _: BackpressureMode, stream: ConsoleStream, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
       let res = (|| {
-        let mut scratch = lock(&self.scratch);
+        let mut scratch = lock(&self.0);
         encode_record_into(opts, msg, &mut scratch)?;
         let wr = if route_to_stderr(msg.kind, stream) { io::stderr().write_all(scratch.as_bytes()) } else { io::stdout().write_all(scratch.as_bytes()) };
         wr.map_err(|e| e.to_string())
@@ -343,7 +339,6 @@ mod backend {
     cell.set(idx);
     idx
   }
-
   #[inline]
   fn producer_shard_idx() -> usize {
     PRODUCER_SHARD
@@ -379,18 +374,18 @@ mod backend {
     avail_items: usize,
     avail_bytes: usize,
   }
-  impl<P> ShardState<P> {
-    fn new() -> Self {
+  impl<P> Default for ShardState<P> {
+    fn default() -> Self {
       Self { queue: Vec::new(), encoded_bytes: Vec::new(), queued_bytes: 0, avail_items: 0, avail_bytes: 0 }
     }
   }
+  #[derive(Default)]
   struct ParkState {
     closed: bool,
     flushes: Vec<std_mpsc::SyncSender<()>>,
   }
-  #[repr(align(128))]
-  struct CachePadded<T>(T);
 
+  #[derive(Default)]
   struct SharedQueue<P> {
     cap: usize,
     max_bytes: usize,
@@ -400,6 +395,8 @@ mod backend {
     used_items: CachePadded<AtomicUsize>,
     used_bytes: CachePadded<AtomicUsize>,
     non_empty_mask: CachePadded<AtomicU64>,
+    budget_mask: CachePadded<AtomicU64>,
+    reclaiming: CachePadded<AtomicBool>,
     worker_sleeping: CachePadded<AtomicBool>,
     waiters_full: CachePadded<AtomicUsize>,
     closed: AtomicBool,
@@ -411,59 +408,26 @@ mod backend {
   }
   impl<P> SharedQueue<P> {
     #[inline]
-    fn bytes_full(&self, in_flight_bytes: usize, payload_bytes: usize) -> bool {
-      in_flight_bytes.saturating_add(payload_bytes) > self.max_bytes
+    fn bytes_full(&self, in_flight: usize, payload: usize) -> bool {
+      in_flight.saturating_add(payload) > self.max_bytes
     }
     #[inline]
-    fn try_reserve_items(&self, want: usize) -> usize {
-      let mut granted = 0usize;
-      if self
-        .used_items
-        .0
+    fn try_reserve(counter: &AtomicUsize, limit: usize, min_need: usize, want: usize) -> usize {
+      let mut granted = 0;
+      counter
         .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-          let avail = self.cap.saturating_sub(cur);
-          if avail == 0 {
+          if cur.saturating_add(min_need) > limit {
             return None;
           }
-          let take = avail.min(want);
+          let take = limit.saturating_sub(cur).min(want.max(min_need));
           granted = take;
-          Some(cur + take)
+          (take > 0).then_some(cur + take)
         })
-        .is_ok()
-      {
-        granted
-      } else {
-        0
-      }
-    }
-    #[inline]
-    fn try_reserve_bytes(&self, need: usize, want: usize) -> usize {
-      let mut granted = 0usize;
-      if self
-        .used_bytes
-        .0
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-          if self.bytes_full(cur, need) {
-            return None;
-          }
-          let avail = self.max_bytes.saturating_sub(cur);
-          let take = avail.min(want.max(need));
-          granted = take;
-          Some(cur + take)
-        })
-        .is_ok()
-      {
-        granted
-      } else {
-        0
-      }
+        .map_or(0, |_| granted)
     }
     #[cold]
     fn try_reserve_oversized_empty(&self, payload_bytes: usize) -> bool {
-      if self.used_items.0.load(Ordering::Acquire) != 0 {
-        return false;
-      }
-      if self.used_bytes.0.compare_exchange(0, payload_bytes, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+      if self.used_items.0.load(Ordering::Acquire) != 0 || self.used_bytes.0.compare_exchange(0, payload_bytes, Ordering::AcqRel, Ordering::Relaxed).is_err() {
         return false;
       }
       if self.used_items.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
@@ -486,41 +450,74 @@ mod backend {
       }
     }
     #[inline]
-    fn release_unused_if_empty(&self, s: &mut ShardState<P>) {
-      if s.queue.is_empty() && (s.avail_items > 0 || s.avail_bytes > 0) {
-        let ri = std::mem::take(&mut s.avail_items);
-        let rb = std::mem::take(&mut s.avail_bytes);
-        self.release_budget(ri, rb);
+    fn release_unused_budget(&self, shard_idx: usize, s: &mut ShardState<P>) {
+      if s.avail_items > 0 || s.avail_bytes > 0 {
+        self.budget_mask.0.fetch_and(!(1u64 << shard_idx), Ordering::Release);
+        self.release_budget(std::mem::take(&mut s.avail_items), std::mem::take(&mut s.avail_bytes));
+      }
+    }
+    #[cold]
+    fn reclaim_shard_budgets(&self, skip_shard: Option<usize>, idle_only: bool) -> bool {
+      let mut mask = self.budget_mask.0.load(Ordering::Acquire);
+      if idle_only {
+        mask &= !self.non_empty_mask.0.load(Ordering::Acquire);
+      }
+      if let Some(skip) = skip_shard {
+        mask &= !(1u64 << skip);
+      }
+      if mask == 0 {
+        return false;
+      }
+      if idle_only && self.reclaiming.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return false;
+      }
+      let (mut rel_items, mut rel_bytes) = (0usize, 0usize);
+      while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let mut s = if idle_only {
+          match self.shards[idx].0.try_lock() {
+            Ok(g) => g,
+            Err(_) => continue,
+          }
+        } else {
+          lock(&self.shards[idx].0)
+        };
+        if idle_only && !s.queue.is_empty() {
+          continue;
+        }
+        rel_items += std::mem::take(&mut s.avail_items);
+        rel_bytes += std::mem::take(&mut s.avail_bytes);
+        self.budget_mask.0.fetch_and(!(1u64 << idx), Ordering::Release);
+      }
+      if idle_only {
+        self.reclaiming.0.store(false, Ordering::Release);
+      }
+      if rel_items > 0 || rel_bytes > 0 {
+        self.release_budget(rel_items, rel_bytes);
+        true
+      } else {
+        false
       }
     }
     #[inline]
-    fn ensure_budget_locked(&self, s: &mut ShardState<P>, payload_bytes: usize) -> bool {
-      if s.avail_items > 0 && s.avail_bytes >= payload_bytes {
-        return true;
-      }
-      self.ensure_budget_slow(s, payload_bytes)
+    fn ensure_budget_locked(&self, shard_idx: usize, s: &mut ShardState<P>, payload_bytes: usize) -> bool {
+      (s.avail_items > 0 && s.avail_bytes >= payload_bytes) || self.ensure_budget_slow(shard_idx, s, payload_bytes)
     }
     #[cold]
-    fn ensure_budget_slow(&self, s: &mut ShardState<P>, payload_bytes: usize) -> bool {
-      let mut granted_items = 0usize;
-      if s.avail_items == 0 {
-        granted_items = self.try_reserve_items(self.batch_items);
-        if granted_items == 0 {
-          return false;
-        }
-        s.avail_items += granted_items;
+    fn ensure_budget_slow(&self, shard_idx: usize, s: &mut ShardState<P>, payload_bytes: usize) -> bool {
+      let granted_items = if s.avail_items == 0 { Self::try_reserve(&self.used_items.0, self.cap, 1, self.batch_items) } else { 0 };
+      if s.avail_items == 0 && granted_items == 0 {
+        return false;
       }
+      s.avail_items += granted_items;
       let bytes_ok = if payload_bytes == 0 {
         !self.bytes_full(self.used_bytes.0.load(Ordering::Acquire), 0)
       } else if s.avail_bytes < payload_bytes {
         let deficit = payload_bytes - s.avail_bytes;
-        let granted = self.try_reserve_bytes(deficit, self.batch_bytes.max(deficit));
-        if granted > 0 {
-          s.avail_bytes += granted;
-          true
-        } else {
-          false
-        }
+        let g = Self::try_reserve(&self.used_bytes.0, self.max_bytes, deficit, self.batch_bytes.max(deficit));
+        s.avail_bytes += g;
+        g > 0
       } else {
         true
       };
@@ -528,67 +525,46 @@ mod backend {
         s.avail_items -= granted_items;
         self.release_budget(granted_items, 0);
       }
+      if bytes_ok && (s.avail_items > 1 || s.avail_bytes > payload_bytes) {
+        self.budget_mask.0.fetch_or(1u64 << shard_idx, Ordering::Release);
+      }
       bytes_ok
     }
-    #[inline]
-    fn wake_worker(&self) {
-      let _g = lock(&self.park);
-      self.not_empty.notify_one();
-    }
-    fn wake_full_waiters(&self) {
-      let _g = lock(&self.park);
-      self.not_full.notify_all();
-    }
-  }
-  trait CoalesceTarget {
-    fn same_target(&self, other: &Self) -> bool;
-  }
-  impl CoalesceTarget for () {
-    #[inline]
-    fn same_target(&self, _other: &Self) -> bool {
-      true
+    fn poll_park_urgent(&self, p: &mut ParkState, pending_flushes: &mut Vec<std_mpsc::SyncSender<()>>, is_closed: &mut bool, has_waiters: &mut bool) -> u64 {
+      *is_closed = p.closed;
+      if !p.flushes.is_empty() {
+        pending_flushes.append(&mut p.flushes);
+      }
+      if !*is_closed {
+        self.urgent.store(false, Ordering::Relaxed);
+      }
+      *has_waiters = self.waiters_full.0.load(Ordering::Acquire) > 0;
+      let m = self.non_empty_mask.0.swap(0, Ordering::SeqCst);
+      if *is_closed || !pending_flushes.is_empty() || *has_waiters { ALL_SHARDS_MASK } else { m }
     }
   }
-  impl CoalesceTarget for u64 {
-    #[inline]
-    fn same_target(&self, other: &Self) -> bool {
-      *self == *other
-    }
-  }
+
   struct WorkerHandle<P = ()> {
     q: Arc<SharedQueue<P>>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
   }
-  impl<P: Send + 'static> WorkerHandle<P> {
+  impl<P: PartialEq + Send + 'static> WorkerHandle<P> {
     fn spawn_sink<S: Send + 'static>(
       name: &str, cap: usize, max_bytes: usize, mut coalesce_budget: impl FnMut(&S, u64, usize) -> (u64, u64) + Send + 'static, mut state: S,
       mut on_write: impl FnMut(&mut S, RecordPayload, &[u8], u32, P) + Send + 'static, mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
     ) -> Result<Self, String>
     where
-      P: CoalesceTarget,
+      P: Default,
     {
-      let cap = cap.max(1);
-      let max_bytes = max_bytes.max(1);
+      let (cap, max_bytes) = (cap.max(1), max_bytes.max(1));
       let shard_arena_cap = max_bytes.min(INLINE_ARENA_MAX_CAP);
-      let batch_items = (cap / (QUEUE_SHARDS * 2)).clamp(1, 64);
-      let batch_bytes = (max_bytes / (QUEUE_SHARDS * 2)).clamp(1, 128 * 1024);
       let q = Arc::new(SharedQueue {
         cap,
         max_bytes,
         shard_arena_cap,
-        batch_items,
-        batch_bytes,
-        used_items: CachePadded(AtomicUsize::new(0)),
-        used_bytes: CachePadded(AtomicUsize::new(0)),
-        non_empty_mask: CachePadded(AtomicU64::new(0)),
-        worker_sleeping: CachePadded(AtomicBool::new(false)),
-        waiters_full: CachePadded(AtomicUsize::new(0)),
-        closed: AtomicBool::new(false),
-        urgent: AtomicBool::new(false),
-        shards: std::array::from_fn(|_| CachePadded(Mutex::new(ShardState::new()))),
-        park: Mutex::new(ParkState { closed: false, flushes: Vec::new() }),
-        not_empty: Condvar::new(),
-        not_full: Condvar::new(),
+        batch_items: (cap / (QUEUE_SHARDS * 2)).clamp(1, 64),
+        batch_bytes: (max_bytes / (QUEUE_SHARDS * 2)).clamp(1, 128 * 1024),
+        ..SharedQueue::default()
       });
       let worker_q = Arc::clone(&q);
       let handle = thread::Builder::new()
@@ -597,48 +573,28 @@ mod backend {
           let mut local: Vec<QueuedRecord<P>> = Vec::with_capacity(cap.min(1024));
           let mut local_bytes: Vec<u8> = Vec::with_capacity(shard_arena_cap);
           let mut pending_flushes: Vec<std_mpsc::SyncSender<()>> = Vec::new();
-          let mut dirty_since: Option<Instant> = None;
-          let mut writes_since_check: u32 = 0;
+          let (mut dirty_since, mut writes_since_check) = (None::<Instant>, 0u32);
           let mut flush_now = |state: &mut S, dirty: &mut Option<Instant>, count: &mut u32, explicit: bool| {
             on_flush(state, explicit);
-            *dirty = None;
-            *count = 0;
+            (*dirty, *count) = (None, 0);
           };
           'worker: loop {
-            let mut is_closed = false;
-            let mut has_waiters = false;
+            let (mut is_closed, mut has_waiters) = (false, false);
             let mut mask = if worker_q.urgent.load(Ordering::Acquire) {
-              {
-                let mut p = lock(&worker_q.park);
-                is_closed = p.closed;
-                if !p.flushes.is_empty() {
-                  pending_flushes.append(&mut p.flushes);
-                }
-                if !is_closed {
-                  worker_q.urgent.store(false, Ordering::Relaxed);
-                }
-              }
-              has_waiters = worker_q.waiters_full.0.load(Ordering::Acquire) > 0;
-              let m = worker_q.non_empty_mask.0.swap(0, Ordering::SeqCst);
-              if is_closed || !pending_flushes.is_empty() || has_waiters { ALL_SHARDS_MASK } else { m }
+              let mut p = lock(&worker_q.park);
+              worker_q.poll_park_urgent(&mut p, &mut pending_flushes, &mut is_closed, &mut has_waiters)
             } else {
               worker_q.non_empty_mask.0.swap(0, Ordering::AcqRel)
             };
 
             if mask == 0 && !is_closed && pending_flushes.is_empty() {
+              if worker_q.budget_mask.0.load(Ordering::Acquire) != 0 {
+                worker_q.reclaim_shard_budgets(None, false);
+              }
               let mut p = lock(&worker_q.park);
               loop {
-                is_closed = p.closed;
-                if !p.flushes.is_empty() {
-                  pending_flushes.append(&mut p.flushes);
-                }
-                if is_closed || !pending_flushes.is_empty() || worker_q.urgent.load(Ordering::Acquire) {
-                  if !is_closed {
-                    worker_q.urgent.store(false, Ordering::Relaxed);
-                  }
-                  has_waiters = worker_q.waiters_full.0.load(Ordering::Acquire) > 0;
-                  let m = worker_q.non_empty_mask.0.swap(0, Ordering::SeqCst);
-                  mask = if is_closed || !pending_flushes.is_empty() || has_waiters { ALL_SHARDS_MASK } else { m };
+                if p.closed || !p.flushes.is_empty() || worker_q.urgent.load(Ordering::Acquire) {
+                  mask = worker_q.poll_park_urgent(&mut p, &mut pending_flushes, &mut is_closed, &mut has_waiters);
                   if mask != 0 || is_closed || !pending_flushes.is_empty() {
                     break;
                   }
@@ -655,9 +611,9 @@ mod backend {
                   if rem.is_zero() {
                     true
                   } else {
-                    let (next_p, timeout_res) = worker_q.not_empty.wait_timeout(p, rem).unwrap_or_else(|e| e.into_inner());
+                    let (next_p, res) = worker_q.not_empty.wait_timeout(p, rem).unwrap_or_else(|e| e.into_inner());
                     p = next_p;
-                    timeout_res.timed_out() && !p.closed && p.flushes.is_empty() && worker_q.non_empty_mask.0.load(Ordering::SeqCst) == 0
+                    res.timed_out() && !p.closed && p.flushes.is_empty() && worker_q.non_empty_mask.0.load(Ordering::SeqCst) == 0
                   }
                 } else {
                   p = worker_q.not_empty.wait(p).unwrap_or_else(|e| e.into_inner());
@@ -684,7 +640,15 @@ mod backend {
                 || worker_q.used_bytes.0.load(Ordering::Relaxed) > worker_q.max_bytes / 2;
               let (batch_items, batch_bytes, unused_items, unused_bytes) = {
                 let mut s = lock(&worker_q.shards[idx].0);
-                let (ui, ub) = if low_budget { (std::mem::take(&mut s.avail_items), std::mem::take(&mut s.avail_bytes)) } else { (0, 0) };
+                let (ui, ub) = if low_budget {
+                  let (ui, ub) = (std::mem::take(&mut s.avail_items), std::mem::take(&mut s.avail_bytes));
+                  if ui > 0 || ub > 0 {
+                    worker_q.budget_mask.0.fetch_and(!(1u64 << idx), Ordering::Release);
+                  }
+                  (ui, ub)
+                } else {
+                  (0, 0)
+                };
                 if s.queue.is_empty() {
                   (0, 0, ui, ub)
                 } else {
@@ -692,9 +656,7 @@ mod backend {
                   if !s.encoded_bytes.is_empty() {
                     std::mem::swap(&mut s.encoded_bytes, &mut local_bytes);
                   }
-                  let bi = local.len();
-                  let bb = std::mem::take(&mut s.queued_bytes);
-                  (bi, bb, ui, ub)
+                  (local.len(), std::mem::take(&mut s.queued_bytes), ui, ub)
                 }
               };
               if batch_items == 0 {
@@ -703,64 +665,56 @@ mod backend {
                 }
                 continue;
               }
-              let (defer_items, defer_bytes) = if (unused_items > 0 || unused_bytes > 0) && worker_q.waiters_full.0.load(Ordering::Relaxed) > 0 {
-                worker_q.release_budget(unused_items, unused_bytes);
-                (0, 0)
-              } else {
-                (unused_items, unused_bytes)
-              };
+              let (mut rel_items, mut rel_bytes) = (batch_items, batch_bytes);
+              if unused_items > 0 || unused_bytes > 0 {
+                if worker_q.waiters_full.0.load(Ordering::Relaxed) > 0 {
+                  worker_q.release_budget(unused_items, unused_bytes);
+                } else {
+                  (rel_items, rel_bytes) = (rel_items + unused_items, rel_bytes + unused_bytes);
+                }
+              }
               let mut drain = local.drain(..);
-              while let Some(QueuedRecord { payload, mut err_gen, extra }) = drain.next() {
+              while let Some(QueuedRecord { mut payload, mut err_gen, extra }) = drain.next() {
                 let mut merged = 1u32;
-                let payload = match payload {
-                  RecordPayload::Encoded { start, mut end, ts, is_stderr } => {
-                    let (bucket_ms, mut headroom) = coalesce_budget(&state, ts, end - start);
-                    if headroom > 0 {
-                      let (bucket_start, bucket_end) = ts.checked_div(bucket_ms).map_or((0, u64::MAX), |b| (b.saturating_mul(bucket_ms), b.saturating_add(1).saturating_mul(bucket_ms)));
-                      while let Some(QueuedRecord { payload: RecordPayload::Encoded { start: ns, end: ne, ts: nts, is_stderr: nerr }, err_gen: ng, extra: next_extra }) = drain.as_slice().first() {
-                        let nlen = (*ne - *ns) as u64;
-                        if *ns == end && *nerr == is_stderr && extra.same_target(next_extra) && nlen <= headroom && (bucket_ms == 0 || (*nts >= bucket_start && *nts < bucket_end)) {
-                          end = *ne;
-                          headroom -= nlen;
-                          err_gen = *ng;
-                          merged = merged.wrapping_add(1);
-                          let _ = drain.next();
-                        } else {
-                          break;
-                        }
-                      }
+                if let RecordPayload::Encoded { start, ref mut end, ts, is_stderr } = payload {
+                  let (bucket_ms, mut headroom) = coalesce_budget(&state, ts, *end - start);
+                  if headroom > 0 {
+                    let (b_start, b_end) = ts.checked_div(bucket_ms).map_or((0, u64::MAX), |b| (b.saturating_mul(bucket_ms), b.saturating_add(1).saturating_mul(bucket_ms)));
+                    while let Some(QueuedRecord { payload: RecordPayload::Encoded { start: ns, end: ne, ts: nts, is_stderr: nerr }, err_gen: ng, extra: next_extra }) = drain.as_slice().first()
+                      && *ns == *end
+                      && *nerr == is_stderr
+                      && extra == *next_extra
+                      && (*ne - *ns) as u64 <= headroom
+                      && (bucket_ms == 0 || (*nts >= b_start && *nts < b_end))
+                    {
+                      (*end, headroom, err_gen, merged) = (*ne, headroom - (*ne - *ns) as u64, *ng, merged.wrapping_add(1));
+                      let _ = drain.next();
                     }
-                    RecordPayload::Encoded { start, end, ts, is_stderr }
                   }
-                  other => other,
-                };
+                }
                 on_write(&mut state, payload, &local_bytes, err_gen, extra);
                 batch_dirty = true;
-                let prev_bucket = writes_since_check >> 8;
+                let prev = writes_since_check >> 8;
                 writes_since_check = writes_since_check.wrapping_add(merged);
-                if (writes_since_check >> 8) != prev_bucket {
+                if (writes_since_check >> 8) != prev {
                   let now = Instant::now();
-                  match dirty_since {
-                    Some(since) if now.saturating_duration_since(since) >= WORKER_FLUSH_INTERVAL => {
-                      flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
-                      batch_dirty = false;
-                    }
-                    None => dirty_since = Some(now),
-                    Some(_) => {}
+                  if dirty_since.is_some_and(|s| now.saturating_duration_since(s) >= WORKER_FLUSH_INTERVAL) {
+                    flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
+                    batch_dirty = false;
+                  } else if dirty_since.is_none() {
+                    dirty_since = Some(now);
                   }
                 }
               }
               drop(drain);
               local_bytes.clear();
-              worker_q.release_budget(batch_items + defer_items, batch_bytes + defer_bytes);
+              worker_q.release_budget(rel_items, rel_bytes);
             }
 
             if !pending_flushes.is_empty() {
               flush_now(&mut state, &mut dirty_since, &mut writes_since_check, true);
               batch_dirty = false;
-              for ack in pending_flushes.drain(..) {
-                let _ = ack.send(());
-              }
+              pending_flushes.drain(..).for_each(|ack| _ = ack.send(()));
             }
             if is_closed {
               break 'worker;
@@ -776,15 +730,11 @@ mod backend {
             }
           }
           on_flush(&mut state, true);
-          {
-            let mut p = lock(&worker_q.park);
-            p.closed = true;
-            worker_q.closed.store(true, Ordering::SeqCst);
-            for ack in p.flushes.drain(..) {
-              let _ = ack.send(());
-            }
-            worker_q.not_full.notify_all();
-          }
+          let mut p = lock(&worker_q.park);
+          p.closed = true;
+          worker_q.closed.store(true, Ordering::SeqCst);
+          p.flushes.drain(..).for_each(|ack| _ = ack.send(()));
+          worker_q.not_full.notify_all();
         })
         .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
       Ok(Self { q, join: Mutex::new(Some(handle)) })
@@ -792,35 +742,37 @@ mod backend {
     #[inline]
     fn send_with(&self, payload_bytes: usize, mut make_rec: impl FnMut(&mut Vec<u8>) -> QueuedRecord<P>, ctx: &SendCtx<'_>) -> Result<(), String> {
       let shard_idx = producer_shard_idx();
+      let mut reclaimed_once = false;
       loop {
         let outcome = {
           let mut s = lock(&self.q.shards[shard_idx].0);
           if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
-            self.q.release_unused_if_empty(&mut s);
-            return ctx.fail("worker disconnected");
+            self.q.release_unused_budget(shard_idx, &mut s);
+            return ctx.fail(true);
           }
           let is_oversized = payload_bytes > self.q.max_bytes;
           let have_budget = if is_oversized {
-            if ctx.mode == BackpressureMode::Block {
-              self.q.release_unused_if_empty(&mut s);
+            ctx.mode == BackpressureMode::Block && {
+              self.q.release_unused_budget(shard_idx, &mut s);
               self.q.try_reserve_oversized_empty(payload_bytes)
-            } else {
-              false
             }
           } else {
-            self.q.ensure_budget_locked(&mut s, payload_bytes)
+            self.q.ensure_budget_locked(shard_idx, &mut s, payload_bytes)
           };
           if !have_budget {
-            self.q.release_unused_if_empty(&mut s);
+            self.q.release_unused_budget(shard_idx, &mut s);
             if ctx.mode == BackpressureMode::Lossy {
-              ctx.dropped.fetch_add(1, Ordering::Relaxed);
-              return ctx.fail("queue full; record dropped");
+              if is_oversized || reclaimed_once {
+                ctx.dropped.fetch_add(1, Ordering::Relaxed);
+                return ctx.fail(false);
+              }
+              Some(Err(()))
+            } else {
+              None
             }
-            None
           } else {
             if !is_oversized {
-              s.avail_items -= 1;
-              s.avail_bytes -= payload_bytes;
+              (s.avail_items, s.avail_bytes) = (s.avail_items - 1, s.avail_bytes - payload_bytes);
             }
             if s.encoded_bytes.capacity() == 0 && payload_bytes <= INLINE_ENCODE_THRESHOLD {
               s.encoded_bytes.reserve(self.q.shard_arena_cap);
@@ -832,26 +784,36 @@ mod backend {
             if was_empty {
               self.q.non_empty_mask.0.fetch_or(1u64 << shard_idx, Ordering::SeqCst);
             }
-            Some(was_empty && self.q.worker_sleeping.0.load(Ordering::SeqCst))
+            Some(Ok(was_empty && self.q.worker_sleeping.0.load(Ordering::SeqCst)))
           }
         };
-        if let Some(wake) = outcome {
-          if wake {
-            self.q.wake_worker();
+        if let Some(res) = outcome {
+          match res {
+            Ok(wake) => {
+              if wake {
+                let _g = lock(&self.q.park);
+                self.q.not_empty.notify_one();
+              }
+              return Ok(());
+            }
+            Err(()) => {
+              reclaimed_once = true;
+              if self.q.reclaim_shard_budgets(Some(shard_idx), true) {
+                continue;
+              }
+              ctx.dropped.fetch_add(1, Ordering::Relaxed);
+              return ctx.fail(false);
+            }
           }
-          return Ok(());
         }
-        // BackpressureMode::Block slow path: wait until capacity frees or exporter/worker closes.
         let mut p = lock(&self.q.park);
         self.q.waiters_full.0.fetch_add(1, Ordering::SeqCst);
         let disconnected = loop {
           if p.closed || self.q.closed.load(Ordering::SeqCst) || ctx.is_closed() {
             break true;
           }
-          let ui = self.q.used_items.0.load(Ordering::SeqCst);
-          let ub = self.q.used_bytes.0.load(Ordering::SeqCst);
-          let can_try = if payload_bytes > self.q.max_bytes { ui == 0 && ub == 0 } else { ui < self.q.cap && !self.q.bytes_full(ub, payload_bytes) };
-          if can_try {
+          let (ui, ub) = (self.q.used_items.0.load(Ordering::SeqCst), self.q.used_bytes.0.load(Ordering::SeqCst));
+          if if payload_bytes > self.q.max_bytes { ui == 0 && ub == 0 } else { ui < self.q.cap && !self.q.bytes_full(ub, payload_bytes) } {
             break false;
           }
           self.q.urgent.store(true, Ordering::Release);
@@ -861,36 +823,44 @@ mod backend {
         self.q.waiters_full.0.fetch_sub(1, Ordering::SeqCst);
         drop(p);
         if disconnected {
-          return ctx.fail("worker disconnected");
+          return ctx.fail(true);
         }
       }
     }
     #[cold]
-    fn try_lossy_fast_reject(&self, ctx: &SendCtx<'_>) -> Option<&'static str> {
+    fn try_lossy_fast_reject(&self, ctx: &SendCtx<'_>) -> Option<bool> {
       if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
-        return Some("worker disconnected");
+        return Some(true);
       }
       let shard_idx = producer_shard_idx();
-      let s = lock(&self.q.shards[shard_idx].0);
-      if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
-        return Some("worker disconnected");
-      }
-      let items_full = s.avail_items == 0 && self.q.used_items.0.load(Ordering::Acquire) >= self.q.cap;
-      let bytes_full = s.avail_bytes == 0 && self.q.used_bytes.0.load(Ordering::Acquire) >= self.q.max_bytes;
-      if items_full || bytes_full {
-        ctx.dropped.fetch_add(1, Ordering::Relaxed);
-        Some("queue full; record dropped")
-      } else {
-        None
+      let is_full = || {
+        let s = lock(&self.q.shards[shard_idx].0);
+        if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
+          return Ok(true);
+        }
+        Err((s.avail_items == 0 && self.q.used_items.0.load(Ordering::Acquire) >= self.q.cap) || (s.avail_bytes == 0 && self.q.used_bytes.0.load(Ordering::Acquire) >= self.q.max_bytes))
+      };
+      match is_full() {
+        Ok(closed) => Some(closed),
+        Err(false) => None,
+        Err(true) => {
+          if self.q.reclaim_shard_budgets(Some(shard_idx), true) {
+            match is_full() {
+              Ok(closed) => return Some(closed),
+              Err(false) => return None,
+              Err(true) => {}
+            }
+          }
+          ctx.dropped.fetch_add(1, Ordering::Relaxed);
+          Some(false)
+        }
       }
     }
     fn flush_blocking(&self) {
       let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
       let pushed = {
         let mut p = lock(&self.q.park);
-        if p.closed {
-          false
-        } else {
+        !p.closed && {
           p.flushes.push(ack_tx);
           self.q.urgent.store(true, Ordering::SeqCst);
           self.q.not_empty.notify_one();
@@ -904,7 +874,8 @@ mod backend {
       }
     }
     fn wake_full_waiters(&self) {
-      self.q.wake_full_waiters();
+      let _g = lock(&self.q.park);
+      self.q.not_full.notify_all();
     }
     fn shutdown_blocking(&self) {
       {
@@ -927,7 +898,7 @@ mod backend {
     mode: BackpressureMode,
     dropped: &'a AtomicU64,
     last_error: &'a ErrorSlot,
-    label: &'a str,
+    err_base: u8,
     closed: Option<&'a AtomicU8>,
   }
   impl SendCtx<'_> {
@@ -936,46 +907,14 @@ mod backend {
       self.closed.is_some_and(|c| (c.load(Ordering::Acquire) & STATE_CLOSED) != 0)
     }
     #[cold]
-    fn fail(&self, suffix: &str) -> Result<(), String> {
-      let static_kind = match (self.label, suffix) {
-        ("console exporter", "queue full; record dropped") => 1,
-        ("console exporter", "worker disconnected") => 2,
-        ("file exporter", "queue full; record dropped") => 3,
-        ("file exporter", "worker disconnected") => 4,
-        _ => 0,
-      };
-      if let Some(msg) = (static_kind as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)) {
-        self.last_error.set_static_err(static_kind);
-        return Err((*msg).to_owned());
-      }
-      let err = format!("{} {suffix}", self.label);
-      self.last_error.set_err(err.clone());
-      Err(err)
+    fn fail(&self, disconnected: bool) -> Result<(), String> {
+      let idx = usize::from(self.err_base) + usize::from(disconnected);
+      self.last_error.set_static_err((idx + 1) as u8);
+      Err(STATIC_ERRS[idx].to_owned())
     }
   }
 
-  #[inline]
-  fn send_encoded<P: Copy + Send + 'static>(w: &WorkerHandle<P>, bytes: &[u8], ts: u64, is_stderr: bool, extra: P, ctx: &SendCtx<'_>) -> Result<(), String> {
-    let err_gen = ctx.last_error.epoch_relaxed();
-    let len = bytes.len();
-    let mut staged = (len > INLINE_ENCODE_THRESHOLD && (ctx.mode == BackpressureMode::Block || len <= w.q.max_bytes)).then(|| Box::<[u8]>::from(bytes));
-    w.send_with(
-      len,
-      |buf| {
-        let payload = if len <= INLINE_ENCODE_THRESHOLD && len <= buf.capacity().saturating_sub(buf.len()) {
-          let start = buf.len();
-          buf.extend_from_slice(bytes);
-          RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }
-        } else {
-          RecordPayload::OwnedEncoded { bytes: staged.take().unwrap_or_else(|| Box::from(bytes)), ts, is_stderr }
-        };
-        QueuedRecord { payload, err_gen, extra }
-      },
-      ctx,
-    )
-  }
-
-  fn enqueue_record<'a, P: Copy + Send + 'static>(
+  fn enqueue_record<'a, P: Copy + PartialEq + Send + 'static>(
     init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, is_stderr: bool, extra: P, ctx: SendCtx<'_>,
   ) -> Result<(), String> {
     let w = match init() {
@@ -987,14 +926,29 @@ mod backend {
     };
     if ctx.mode == BackpressureMode::Lossy
       && (w.q.used_items.0.load(Ordering::Relaxed) >= w.q.cap || w.q.used_bytes.0.load(Ordering::Relaxed) >= w.q.max_bytes)
-      && let Some(suffix) = w.try_lossy_fast_reject(&ctx)
+      && let Some(disconnected) = w.try_lossy_fast_reject(&ctx)
     {
-      return ctx.fail(suffix);
+      return ctx.fail(disconnected);
     }
     let mut encoded = false;
     with_encoded_record(opts, msg, |bytes| {
       encoded = true;
-      send_encoded(w, bytes, msg.ts, is_stderr, extra, &ctx)
+      let (err_gen, len, ts) = (ctx.last_error.epoch_relaxed(), bytes.len(), msg.ts);
+      let mut staged = (len > INLINE_ENCODE_THRESHOLD && (ctx.mode == BackpressureMode::Block || len <= w.q.max_bytes)).then(|| Box::<[u8]>::from(bytes));
+      w.send_with(
+        len,
+        |buf| {
+          let payload = if len <= INLINE_ENCODE_THRESHOLD && len <= buf.capacity().saturating_sub(buf.len()) {
+            let start = buf.len();
+            buf.extend_from_slice(bytes);
+            RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }
+          } else {
+            RecordPayload::OwnedEncoded { bytes: staged.take().unwrap_or_else(|| Box::from(bytes)), ts, is_stderr }
+          };
+          QueuedRecord { payload, err_gen, extra }
+        },
+        &ctx,
+      )
     })
     .inspect_err(|err| {
       if !encoded {
@@ -1030,8 +984,7 @@ mod backend {
     (u64::from(slot_gen) << 32) | u64::from(idx)
   }
   fn unregister_stdio_slot(key: u64) {
-    let idx = key as u32;
-    let slot_gen = (key >> 32) as u32;
+    let (idx, slot_gen) = (key as u32, (key >> 32) as u32);
     let mut reg = lock(stdio_slots());
     if let Some(entry) = reg.slots.get_mut(idx as usize)
       && entry.as_ref().is_some_and(|(g, _)| *g == slot_gen)
@@ -1044,32 +997,19 @@ mod backend {
   }
   #[cold]
   fn lookup_stdio_slot(key: u64) -> Option<(u32, Arc<ErrorSlot>)> {
-    let idx = key as u32 as usize;
-    let slot_gen = (key >> 32) as u32;
-    let reg = lock(stdio_slots());
-    reg.slots.get(idx).and_then(|e| e.as_ref()).filter(|(g, _)| *g == slot_gen).map(|(g, s)| (*g, Arc::clone(s)))
+    let (idx, slot_gen) = (key as u32 as usize, (key >> 32) as u32);
+    lock(stdio_slots()).slots.get(idx).and_then(Option::as_ref).filter(|(g, _)| *g == slot_gen).map(|(g, s)| (*g, Arc::clone(s)))
   }
 
-  struct ConsoleSink {
+  pub(super) struct ConsoleSink {
     out: BufWriter<io::Stdout>,
     err: BufWriter<io::Stderr>,
     slots: Vec<Option<(u32, Arc<ErrorSlot>, u8)>>,
-    out_pending: Vec<u32>,
-    err_pending: Vec<u32>,
+    pending: [Vec<u32>; 2],
   }
   impl ConsoleSink {
     fn stdio() -> Self {
-      Self { out: BufWriter::with_capacity(64 * 1024, io::stdout()), err: BufWriter::with_capacity(64 * 1024, io::stderr()), slots: Vec::new(), out_pending: Vec::new(), err_pending: Vec::new() }
-    }
-    #[inline]
-    fn resolve_slot(&mut self, key: u64) -> Option<(&Arc<ErrorSlot>, &mut u8)> {
-      let idx = key as u32 as usize;
-      let slot_gen = (key >> 32) as u32;
-      let hit = self.slots.get(idx).and_then(|e| e.as_ref()).is_some_and(|(g, _, _)| *g == slot_gen);
-      if !hit {
-        self.sync_slot(idx, key);
-      }
-      self.slots.get_mut(idx).and_then(|e| e.as_mut()).filter(|(g, _, _)| *g == slot_gen).map(|(_, s, p)| (&*s, p))
+      Self { out: BufWriter::with_capacity(64 * 1024, io::stdout()), err: BufWriter::with_capacity(64 * 1024, io::stderr()), slots: Vec::new(), pending: [Vec::new(), Vec::new()] }
     }
     #[cold]
     fn sync_slot(&mut self, idx: usize, key: u64) {
@@ -1082,26 +1022,20 @@ mod backend {
     }
     fn write_raw(&mut self, buf: &[u8], stderr: bool, key: u64, err_gen: u32) {
       let res = if stderr { self.err.write_all(buf) } else { self.out.write_all(buf) };
-      let idx = key as u32;
-      let bit = if stderr { SLOT_ERR_PENDING } else { SLOT_OUT_PENDING };
-      let mut push_pending = false;
-      if let Some((slot, pending)) = self.resolve_slot(key) {
+      let (idx, slot_gen, bit) = (key as u32 as usize, (key >> 32) as u32, if stderr { SLOT_ERR_PENDING } else { SLOT_OUT_PENDING });
+      if !self.slots.get(idx).and_then(Option::as_ref).is_some_and(|(g, _, _)| *g == slot_gen) {
+        self.sync_slot(idx, key);
+      }
+      if let Some(Some((_, slot, pending))) = self.slots.get_mut(idx).filter(|e| e.as_ref().is_some_and(|(g, _, _)| *g == slot_gen)) {
         match res {
           Ok(()) => {
             slot.clear_if_epoch(err_gen);
             if (*pending & bit) == 0 {
               *pending |= bit;
-              push_pending = true;
+              self.pending[usize::from(stderr)].push(key as u32);
             }
           }
           Err(e) => slot.set_err(e.to_string()),
-        }
-      }
-      if push_pending {
-        if stderr {
-          self.err_pending.push(idx);
-        } else {
-          self.out_pending.push(idx);
         }
       }
     }
@@ -1119,18 +1053,16 @@ mod backend {
       }
     }
     fn flush_dirty(&mut self) {
-      Self::flush_stream(&mut self.out, &mut self.slots, &mut self.out_pending, SLOT_OUT_PENDING);
-      Self::flush_stream(&mut self.err, &mut self.slots, &mut self.err_pending, SLOT_ERR_PENDING);
+      let [out_p, err_p] = &mut self.pending;
+      Self::flush_stream(&mut self.out, &mut self.slots, out_p, SLOT_OUT_PENDING);
+      Self::flush_stream(&mut self.err, &mut self.slots, err_p, SLOT_ERR_PENDING);
       if STDIO_SLOTS_DIRTY.swap(false, Ordering::Acquire) {
         self.reap_dead_slots();
       }
     }
     #[cold]
     fn reap_dead_slots(&mut self) {
-      let dead: Vec<u32> = {
-        let mut reg = lock(stdio_slots());
-        std::mem::take(&mut reg.dead)
-      };
+      let dead = std::mem::take(&mut lock(stdio_slots()).dead);
       for idx in dead {
         if let Some(entry) = self.slots.get_mut(idx as usize)
           && entry.as_ref().is_some_and(|(_, _, p)| *p == 0)
@@ -1150,8 +1082,8 @@ mod backend {
         DEFAULT_QUEUE_MAX_BYTES,
         |_, _, _| (0, u64::MAX),
         ConsoleSink::stdio(),
-        |sink, payload, encoded_bytes, err_gen, key| {
-          let (_ts, is_stderr, buf) = payload.parts(encoded_bytes);
+        |sink, payload, encoded, err_gen, key| {
+          let (_, is_stderr, buf) = payload.parts(encoded);
           sink.write_raw(buf, is_stderr, key, err_gen);
         },
         |sink, _| sink.flush_dirty(),
@@ -1161,7 +1093,7 @@ mod backend {
 
   pub(crate) struct LazyWorker<S> {
     thread_name: &'static str,
-    label: &'static str,
+    err_base: u8,
     queue_capacity: usize,
     queue_max_bytes: usize,
     backpressure: BackpressureMode,
@@ -1171,11 +1103,11 @@ mod backend {
     worker: OnceLock<Result<WorkerHandle<()>, String>>,
   }
   impl<S: Send + 'static> LazyWorker<S> {
-    pub(crate) fn new(thread_name: &'static str, label: &'static str, queue_capacity: usize, queue_max_bytes: usize, backpressure: BackpressureMode, state: S) -> Self {
-      Self { thread_name, label, queue_capacity, queue_max_bytes, backpressure, dropped: AtomicU64::new(0), closed: AtomicBool::new(false), init: Mutex::new(Some(state)), worker: OnceLock::new() }
+    pub(crate) fn new(thread_name: &'static str, err_base: u8, queue_capacity: usize, queue_max_bytes: usize, backpressure: BackpressureMode, state: S) -> Self {
+      Self { thread_name, err_base, queue_capacity, queue_max_bytes, backpressure, dropped: AtomicU64::new(0), closed: AtomicBool::new(false), init: Mutex::new(Some(state)), worker: OnceLock::new() }
     }
     fn disconnected_err(&self) -> String {
-      format!("{} worker disconnected", self.label)
+      STATIC_ERRS[usize::from(self.err_base) + 1].to_owned()
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_record<C, W, F>(
@@ -1186,10 +1118,9 @@ mod backend {
       W: FnMut(&mut S, &mut bool, u64, bool, &[u8]) -> Result<(), String> + Send + 'static,
       F: FnMut(&mut S) -> io::Result<()> + Send + 'static,
     {
+      let ctx = SendCtx { mode: self.backpressure, dropped: &self.dropped, last_error, err_base: self.err_base, closed: None };
       if self.closed.load(Ordering::Acquire) {
-        let err = self.disconnected_err();
-        last_error.set_err(err.clone());
-        return Err(err);
+        return ctx.fail(true);
       }
       enqueue_record(
         || {
@@ -1207,21 +1138,20 @@ mod backend {
               self.thread_name,
               self.queue_capacity,
               self.queue_max_bytes,
-              move |(state, _dirty), ts, len| coalesce_budget(state, ts, len),
+              move |(state, _), ts, len| coalesce_budget(state, ts, len),
               (state, false),
-              move |(state, dirty), payload, encoded_bytes, err_gen, ()| {
-                let (ts, is_stderr, buf) = payload.parts(encoded_bytes);
+              move |(state, dirty), payload, encoded, err_gen, ()| {
+                let (ts, is_stderr, buf) = payload.parts(encoded);
                 match on_write(state, dirty, ts, is_stderr, buf) {
                   Ok(()) => w_slot.clear_if_epoch(err_gen),
                   Err(e) => w_slot.set_err(e),
                 }
               },
               move |(state, dirty), explicit| {
-                if explicit || *dirty {
-                  *dirty = false;
-                  if let Err(e) = on_flush(state) {
-                    f_slot.set_err(e.to_string());
-                  }
+                if (explicit || std::mem::take(dirty))
+                  && let Err(e) = on_flush(state)
+                {
+                  f_slot.set_err(e.to_string());
                 }
               },
             )
@@ -1231,7 +1161,7 @@ mod backend {
         opts,
         is_stderr,
         (),
-        SendCtx { mode: self.backpressure, dropped: &self.dropped, last_error, label: self.label, closed: None },
+        ctx,
       )
     }
     pub(crate) fn dropped_count(&self) -> u64 {
@@ -1257,118 +1187,91 @@ mod backend {
       return None;
     }
     let existing = slot_key.load(Ordering::Acquire);
-    if existing != 0 {
-      let prev = state.fetch_or(STATE_WROTE, Ordering::AcqRel);
-      return ((prev & STATE_CLOSED) == 0).then_some(existing);
-    }
-    let new_key = register_stdio_slot(Arc::clone(last_error));
-    match slot_key.compare_exchange(0, new_key, Ordering::AcqRel, Ordering::Acquire) {
-      Ok(_) => {
-        let prev = state.fetch_or(STATE_WROTE, Ordering::AcqRel);
-        if (prev & STATE_CLOSED) != 0 {
-          if slot_key.compare_exchange(new_key, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            unregister_stdio_slot(new_key);
-          }
-          return None;
+    let key = if existing != 0 {
+      existing
+    } else {
+      let new_key = register_stdio_slot(Arc::clone(last_error));
+      match slot_key.compare_exchange(0, new_key, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => new_key,
+        Err(winner) => {
+          unregister_stdio_slot(new_key);
+          winner
         }
-        Some(new_key)
       }
-      Err(winner) => {
-        unregister_stdio_slot(new_key);
-        let prev = state.fetch_or(STATE_WROTE, Ordering::AcqRel);
-        ((prev & STATE_CLOSED) == 0).then_some(winner)
+    };
+    if (state.fetch_or(STATE_WROTE, Ordering::AcqRel) & STATE_CLOSED) != 0 {
+      if existing == 0 && slot_key.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        unregister_stdio_slot(key);
       }
+      return None;
     }
+    Some(key)
   }
 
-  enum ConsoleWorker {
+  pub(super) enum ConsoleBackend {
     Shared { state: AtomicU8, slot_key: AtomicU64, dropped: CachePadded<AtomicU64> },
     Dedicated(Box<LazyWorker<ConsoleSink>>),
   }
-  pub(super) struct ConsoleBackend(ConsoleWorker);
   impl ConsoleBackend {
-    pub(super) fn stdio(queue_capacity: usize, queue_max_bytes: usize, backpressure: BackpressureMode) -> Self {
-      Self(if queue_capacity == DEFAULT_QUEUE_CAPACITY && queue_max_bytes == DEFAULT_QUEUE_MAX_BYTES {
-        ConsoleWorker::Shared { state: AtomicU8::new(0), slot_key: AtomicU64::new(0), dropped: CachePadded(AtomicU64::new(0)) }
+    pub(super) fn stdio(cap: usize, max_bytes: usize, bp: BackpressureMode) -> Self {
+      if cap == DEFAULT_QUEUE_CAPACITY && max_bytes == DEFAULT_QUEUE_MAX_BYTES {
+        Self::Shared { state: AtomicU8::new(0), slot_key: AtomicU64::new(0), dropped: CachePadded::default() }
       } else {
-        ConsoleWorker::Dedicated(Box::new(LazyWorker::new("cordis-console", "console exporter", queue_capacity, queue_max_bytes, backpressure, ConsoleSink::stdio())))
-      })
+        Self::Dedicated(Box::new(LazyWorker::new("cordis-console", 0, cap, max_bytes, bp, ConsoleSink::stdio())))
+      }
     }
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, stream: ConsoleStream, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
       let is_stderr = route_to_stderr(msg.kind, stream);
-      match &self.0 {
-        ConsoleWorker::Shared { state, slot_key, dropped } => {
+      match self {
+        Self::Shared { state, slot_key, dropped } => {
+          let ctx = SendCtx { mode, dropped: &dropped.0, last_error, err_base: 0, closed: Some(state) };
           let st = state.load(Ordering::Acquire);
-          if (st & STATE_CLOSED) != 0 {
-            let err = "console exporter worker disconnected".to_owned();
-            last_error.set_err(err.clone());
-            return Err(err);
-          }
-          let key = if st == STATE_WROTE {
-            let k = slot_key.load(Ordering::Acquire);
-            if k != 0 {
-              k
-            } else {
-              match init_shared_slot(state, slot_key, last_error) {
-                Some(k) => k,
-                None => {
-                  let err = "console exporter worker disconnected".to_owned();
-                  last_error.set_err(err.clone());
-                  return Err(err);
-                }
-              }
-            }
+          let key = if (st & STATE_CLOSED) != 0 {
+            None
+          } else if st == STATE_WROTE
+            && let k @ 1.. = slot_key.load(Ordering::Acquire)
+          {
+            Some(k)
           } else {
-            match init_shared_slot(state, slot_key, last_error) {
-              Some(k) => k,
-              None => {
-                let err = "console exporter worker disconnected".to_owned();
-                last_error.set_err(err.clone());
-                return Err(err);
-              }
-            }
+            init_shared_slot(state, slot_key, last_error)
           };
-          enqueue_record(stdio_worker, msg, opts, is_stderr, key, SendCtx { mode, dropped: &dropped.0, last_error, label: "console exporter", closed: Some(state) })
+          let Some(key) = key else {
+            return ctx.fail(true);
+          };
+          enqueue_record(stdio_worker, msg, opts, is_stderr, key, ctx)
         }
-        ConsoleWorker::Dedicated(worker) => worker.write_record(
+        Self::Dedicated(worker) => worker.write_record(
           msg,
           opts,
           is_stderr,
           last_error,
           |_, _, _| (0, u64::MAX),
-          |sink, dirty, _ts, is_stderr, bytes| {
-            let res = if is_stderr { sink.err.write_all(bytes) } else { sink.out.write_all(bytes) };
-            res.map(|()| *dirty = true).map_err(|e| e.to_string())
-          },
-          |sink| {
-            let r1 = sink.out.flush();
-            let r2 = sink.err.flush();
-            r1.and(r2)
-          },
+          |sink, dirty, _, is_stderr, bytes| (if is_stderr { sink.err.write_all(bytes) } else { sink.out.write_all(bytes) }).map(|()| *dirty = true).map_err(|e| e.to_string()),
+          |sink| sink.out.flush().and(sink.err.flush()),
         ),
       }
     }
     pub(super) fn dropped_count(&self) -> u64 {
-      match &self.0 {
-        ConsoleWorker::Shared { dropped, .. } => dropped.0.load(Ordering::Relaxed),
-        ConsoleWorker::Dedicated(worker) => worker.dropped_count(),
+      match self {
+        Self::Shared { dropped, .. } => dropped.0.load(Ordering::Relaxed),
+        Self::Dedicated(worker) => worker.dropped_count(),
       }
     }
     pub(super) fn flush(&self) {
-      match &self.0 {
-        ConsoleWorker::Shared { state, .. } => {
+      match self {
+        Self::Shared { state, .. } => {
           if (state.load(Ordering::Acquire) & STATE_WROTE) != 0
             && let Some(Ok(w)) = STDIO_WORKER.get()
           {
             w.flush_blocking();
           }
         }
-        ConsoleWorker::Dedicated(worker) => worker.flush(),
+        Self::Dedicated(worker) => worker.flush(),
       }
     }
     pub(super) fn shutdown(&self) {
-      match &self.0 {
-        ConsoleWorker::Shared { state, slot_key, .. } => {
+      match self {
+        Self::Shared { state, slot_key, .. } => {
           let prev = state.fetch_or(STATE_CLOSED, Ordering::SeqCst);
           if let Some(Ok(w)) = STDIO_WORKER.get() {
             w.wake_full_waiters();
@@ -1381,7 +1284,7 @@ mod backend {
             unregister_stdio_slot(key);
           }
         }
-        ConsoleWorker::Dedicated(worker) => worker.shutdown(),
+        Self::Dedicated(worker) => worker.shutdown(),
       }
     }
   }
@@ -1405,32 +1308,13 @@ impl ConsoleExporter {
     Self::default()
   }
   pub fn with_config(mut config: ExporterConfig) -> Self {
-    if config.queue_capacity == 0 {
-      config.queue_capacity = DEFAULT_QUEUE_CAPACITY;
-    }
-    if config.queue_max_bytes == 0 {
-      config.queue_max_bytes = DEFAULT_QUEUE_MAX_BYTES;
-    }
+    config.queue_capacity = if config.queue_capacity == 0 { DEFAULT_QUEUE_CAPACITY } else { config.queue_capacity };
+    config.queue_max_bytes = if config.queue_max_bytes == 0 { DEFAULT_QUEUE_MAX_BYTES } else { config.queue_max_bytes };
     let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.queue_max_bytes, config.backpressure);
     Self { config, backend, last_error: Arc::default() }
-  }
-  pub fn last_error(&self) -> Option<String> {
-    self.last_error.get()
-  }
-  pub fn dropped_count(&self) -> u64 {
-    self.backend.dropped_count()
-  }
-  pub fn shutdown(&self) {
-    self.shutdown_sink();
   }
   fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
     self.backend.write_record(msg, opts, self.config.backpressure, self.config.stream, &self.last_error)
   }
-  fn flush_sink(&self) {
-    self.backend.flush();
-  }
-  fn shutdown_sink(&self) {
-    self.backend.shutdown();
-  }
 }
-impl_sink_exporter!(ConsoleExporter);
+impl_sink_exporter!(ConsoleExporter, backend);

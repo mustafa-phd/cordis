@@ -885,7 +885,7 @@ fn apply_decl_isolates(base_ctx: &Context, decl: &ConfigValue, local_realms: &mu
   Ok(base_ctx.isolate_named_batch(batch))
 }
 type InterceptBatch = Vec<(String, Arc<dyn Any + Send + Sync>)>;
-fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch, (&'static str, String)> {
+pub(crate) fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch, (&'static str, String)> {
   let entries = match decl.get("intercept") {
     None | Some(ConfigValue::Null) => return Ok(Vec::new()),
     Some(ConfigValue::Object(e)) => e,

@@ -56,13 +56,7 @@ impl SafeOpenOptions {
   }
   pub const fn windows_open_flags(self, nofollow: bool) -> (Option<u32>, u32) {
     let access = if self.write_attributes && !self.read && !self.write && !self.append { Some(FILE_WRITE_ATTRIBUTES) } else { None };
-    let mut flags = 0u32;
-    if self.backup_semantics {
-      flags |= FILE_FLAG_BACKUP_SEMANTICS;
-    }
-    if nofollow {
-      flags |= FILE_FLAG_OPEN_REPARSE_POINT;
-    }
+    let flags = (if self.backup_semantics { FILE_FLAG_BACKUP_SEMANTICS } else { 0 }) | (if nofollow { FILE_FLAG_OPEN_REPARSE_POINT } else { 0 });
     (access, flags)
   }
   pub fn to_cap_options(self, nofollow: bool) -> CapOpenOptions {
@@ -264,18 +258,7 @@ pub fn open_path_nofollow(path: &Path) -> io::Result<PathTarget> {
   if !cfg!(any(unix, windows)) {
     return Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"));
   }
-  let opts = {
-    #[cfg(windows)]
-    {
-      let mut o = SafeOpenOptions::read_only().to_cap_options(true);
-      o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-      o
-    }
-    #[cfg(not(windows))]
-    {
-      SafeOpenOptions::read_only().to_cap_options(true)
-    }
-  };
+  let opts = SafeOpenOptions { backup_semantics: cfg!(windows), ..SafeOpenOptions::read_only() }.to_cap_options(true);
   let file = parent_dir.open_with(leaf, &opts).map_err(|e| map_leaf_err(&parent_dir, leaf, e, false))?.into_std();
   let meta = file.metadata()?;
   if meta.file_type().is_symlink() {
