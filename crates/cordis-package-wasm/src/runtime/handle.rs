@@ -119,7 +119,8 @@ pub struct CompiledWasmPlugin {
   pub(super) signer_key_id: Option<Blake3Hash>,
   pub(super) verified_manifest_digest: Option<Blake3Hash>,
   pub(super) verified_manifest_envelope: Option<Arc<crate::signature::WasmSignedEnvelope>>,
-  pub(super) trust_store_epoch: u64,
+  pub(super) trust_store_gen: u64,
+  pub(super) verified_validity_window: (Option<u64>, Option<u64>),
   pub(super) plugin_pre: Arc<PluginPre>,
 }
 

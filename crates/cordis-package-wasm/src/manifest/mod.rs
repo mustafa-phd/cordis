@@ -294,7 +294,7 @@ impl WasmWasiPolicy {
       }
     }
     let mut preopened_dirs = Vec::new();
-    if !ceiling.preopened_dirs.is_empty() {
+    if !self.preopened_dirs.is_empty() && !ceiling.preopened_dirs.is_empty() {
       let mut seen_guests = HashSet::new();
       for req in &self.preopened_dirs {
         let norm_guest = normalize_guest_preopen_path(&req.guest_path);

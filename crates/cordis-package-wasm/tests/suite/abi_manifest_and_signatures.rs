@@ -1349,3 +1349,146 @@ fn decl_wasm_manifest_schema_matches_runtime_signed_manifest_and_rejects_legacy_
   }));
   assert!(schema.validate(&bad_sig).is_err(), "legacy signature schema must be rejected");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wasm_loader_live_trust_revalidation_revocation_expiry_allow_unsigned_and_wasi_none_preopens() {
+  use cordis_integrity::KeyRoles;
+
+  let wasm = build_plugin(93);
+  let kp_a = MlDsa65Keypair::from_seed(&[0x71u8; ML_DSA_65_SEED_LEN]);
+  let kp_b = MlDsa65Keypair::from_seed(&[0x72u8; ML_DSA_65_SEED_LEN]);
+
+  let loader_a = WasmPluginLoader::with_defaults().unwrap().with_trust_store(TrustStore::new().with_key(kp_a.public_key().clone())).with_trust_policy(WasmTrustPolicy::Strict);
+  let loader_b = WasmPluginLoader::with_defaults().unwrap().with_trust_store(TrustStore::new().with_key(kp_b.public_key().clone())).with_trust_policy(WasmTrustPolicy::Strict);
+
+  // 1. Cross-loader compiled artifact reuse must be rejected under Strict for both detached & signed manifest artifacts.
+  let detached_env = sign_wasm_artifact(kp_a.secret_key(), &wasm, Some("cross-plugin".into()), None).unwrap();
+  let compiled_detached = compile_bytes(&loader_a, "cross-plugin", wasm.clone(), opts_envelope(detached_env)).await.expect("compile detached on A");
+  let cross_detached_err = loader_b.into_component(compiled_detached.clone(), ComponentOptions::new()).err().expect("B must reject A's detached artifact");
+  assert!(matches!(cross_detached_err, WasmHostError::UntrustedKey { .. }), "expected UntrustedKey, got {cross_detached_err:?}");
+
+  let mut signed_manifest = WasmPluginManifest::new("cross-manifest").with_inject(["secret_svc"]);
+  signed_manifest.signature = Some(sign_wasm_artifact(kp_a.secret_key(), &wasm, Some("cross-manifest".into()), Some(&signed_manifest)).unwrap());
+  let compiled_manifest = compile_bytes(&loader_a, "cross-manifest", wasm.clone(), opts_manifest(signed_manifest.clone())).await.expect("compile signed manifest on A");
+  let cross_manifest_err =
+    loader_b.into_component(compiled_manifest.clone(), ComponentOptions::new().with_manifest(signed_manifest.clone())).err().expect("B must reject A's signed manifest artifact");
+  assert!(matches!(cross_manifest_err, WasmHostError::UntrustedKey { .. }), "expected UntrustedKey, got {cross_manifest_err:?}");
+
+  // 2. Live revocation via replace_trust_store rejects cached plugins for manifest: None, unsigned manifest, and signed manifest.
+  let mut revoked_store = TrustStore::new().with_key(kp_a.public_key().clone());
+  revoked_store.revoke(kp_a.public_key().key_id());
+  loader_a.replace_trust_store(revoked_store);
+  let ledger_before = loader_a.ledger_len();
+
+  let err_no_manifest = loader_a.into_component(compiled_detached.clone(), ComponentOptions::new()).err().expect("revoked key must reject manifest: None");
+  assert!(matches!(err_no_manifest, WasmHostError::RevokedKey { .. }), "expected RevokedKey, got {err_no_manifest:?}");
+
+  let unsigned_manifest = WasmPluginManifest::new("cross-plugin");
+  let err_unsigned_manifest = loader_a.into_component(compiled_detached.clone(), ComponentOptions::new().with_manifest(unsigned_manifest)).err().expect("revoked key must reject unsigned manifest");
+  assert!(matches!(err_unsigned_manifest, WasmHostError::RevokedKey { .. }), "expected RevokedKey, got {err_unsigned_manifest:?}");
+
+  let err_signed_manifest = loader_a.into_component(compiled_manifest.clone(), ComponentOptions::new().with_manifest(signed_manifest.clone())).err().expect("revoked key must reject signed manifest");
+  assert!(matches!(err_signed_manifest, WasmHostError::RevokedKey { .. }), "expected RevokedKey, got {err_signed_manifest:?}");
+  assert_eq!(loader_a.ledger_len(), ledger_before + 3, "each revoked rejection must log a wasm.rejected ledger event");
+
+  // 3. Expired key window and unauthorized key role reject cached plugins with SignatureExpired / UnauthorizedKeyRole.
+  let mut expired_store = TrustStore::new();
+  expired_store.insert_with_window(kp_a.public_key().clone(), Some(1), Some(2)).unwrap();
+  loader_a.replace_trust_store(expired_store);
+  let err_expired = loader_a.into_component(compiled_detached.clone(), ComponentOptions::new()).err().expect("expired key must reject cached plugin");
+  assert!(matches!(err_expired, WasmHostError::SignatureExpired { expires_at: 2, .. }), "expected SignatureExpired, got {err_expired:?}");
+
+  let mut wrong_role_store = TrustStore::new();
+  wrong_role_store.insert_with_roles(kp_a.public_key().clone(), KeyRoles::ROOT).unwrap();
+  loader_a.replace_trust_store(wrong_role_store);
+  let err_role = loader_a.into_component(compiled_detached.clone(), ComponentOptions::new()).err().expect("wrong role must reject cached plugin");
+  assert!(matches!(err_role, WasmHostError::UnauthorizedKeyRole { .. }), "expected UnauthorizedKeyRole, got {err_role:?}");
+
+  // 4. AllowUnsigned clears signer_key_id & verified_manifest_digest on revalidation failure so TrustGatedPassthrough is NOT unlocked.
+  let passthrough_loader = WasmPluginLoader::with_defaults()
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(TrustStore::new().with_key(kp_a.public_key().clone()))
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback: WasmCapabilitySet::deny_all() });
+
+  let unsigned_req = WasmPluginManifest::new("cross-plugin").with_inject(["secret_svc"]);
+  let detached_for_passthrough = sign_wasm_artifact(kp_a.secret_key(), &wasm, Some("cross-plugin".into()), Some(&unsigned_req)).unwrap();
+  let compiled_pt = compile_bytes(&passthrough_loader, "cross-plugin", wasm.clone(), CompileOptions::new().with_envelope(detached_for_passthrough).with_manifest(unsigned_req.clone()))
+    .await
+    .expect("compile under AllowUnsigned");
+
+  // While trusted, passthrough grants `secret_svc`.
+  let trusted_comp = passthrough_loader.into_component(compiled_pt.clone(), ComponentOptions::new().with_manifest(unsigned_req.clone())).expect("trusted passthrough");
+  assert!(trusted_comp.inject_deps().contains("secret_svc"));
+
+  // After revoking kp_a, AllowUnsigned clears cached trust metadata so passthrough falls back to deny_all.
+  let mut pt_revoked = TrustStore::new().with_key(kp_a.public_key().clone());
+  pt_revoked.revoke(kp_a.public_key().key_id());
+  passthrough_loader.replace_trust_store(pt_revoked);
+  let downgraded_comp = passthrough_loader.into_component(compiled_pt, ComponentOptions::new().with_manifest(unsigned_req)).expect("AllowUnsigned downgrades revoked plugin");
+  assert!(!downgraded_comp.inject_deps().contains("secret_svc"), "revoked cached plugin under AllowUnsigned must not unlock TrustGatedPassthrough");
+
+  // 5. Manifest with `wasi: None` must return empty preopened_dirs while preserving non-FS WASI defaults.
+  let tmp = TempDir::new("wasi-none-ceiling");
+  let host_dir = tmp.path().to_string_lossy().into_owned();
+  let loader_wasi = WasmWasiPolicy::bounded_logger().with_env("APP_ENV", "prod").with_arg("--flag").with_monotonic_clock(true).with_read_only_dir(&host_dir, "/data");
+  let limits = WasmResourceLimits { wasi_allow_env: true, wasi_allow_args: true, wasi_allow_monotonic_clock: true, ..Default::default() };
+  let wasi_loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_wasi_policy(loader_wasi);
+
+  let manifest_wasi_none = WasmPluginManifest::new("no-wasi-section");
+  assert!(manifest_wasi_none.wasi.is_none());
+  let resolved = wasi_loader.resolve_manifest_wasi_policy(&manifest_wasi_none).expect("resolve wasi: None");
+  assert!(resolved.preopened_dirs.is_empty(), "manifest with wasi: None must not inherit loader preopened_dirs");
+  assert_eq!(resolved.env.get("APP_ENV").map(String::as_str), Some("prod"));
+  assert_eq!(resolved.args, vec!["--flag"]);
+  assert!(resolved.allow_monotonic_clock);
+
+  // Explicit manifest wasi.preopened_dirs still clamps against the loader ceiling, and manifest-less loads still work.
+  let mut manifest_with_dir = WasmPluginManifest::new("with-wasi-dir");
+  manifest_with_dir.wasi = Some(WasmWasiPolicy::bounded_logger().with_read_only_dir(&host_dir, "/data"));
+  let resolved_with_dir = wasi_loader.resolve_manifest_wasi_policy(&manifest_with_dir).expect("resolve explicit dir");
+  assert_eq!(resolved_with_dir.preopened_dirs.len(), 1);
+  let _no_manifest_comp = wasi_loader.load_bytes("manifest-less", wasm, ComponentOptions::new()).await.expect("manifest-less load preserves loader policy");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wasm_loader_concurrent_replace_trust_store_and_compile_atomic_generation() {
+  let wasm = build_plugin(94);
+  let kp_a = MlDsa65Keypair::from_seed(&[0x81u8; ML_DSA_65_SEED_LEN]);
+  let kp_b = MlDsa65Keypair::from_seed(&[0x82u8; ML_DSA_65_SEED_LEN]);
+  let env_a = sign_wasm_artifact(kp_a.secret_key(), &wasm, Some("race-plugin".into()), None).unwrap();
+
+  let store_a = TrustStore::new().with_key(kp_a.public_key().clone());
+  let store_b = TrustStore::new().with_key(kp_b.public_key().clone());
+  let loader = Arc::new(WasmPluginLoader::with_defaults().unwrap().with_trust_store(store_a.clone()).with_trust_policy(WasmTrustPolicy::Strict));
+
+  let mut tasks = Vec::new();
+  for i in 0..8usize {
+    let l = Arc::clone(&loader);
+    let (sa, sb) = (store_a.clone(), store_b.clone());
+    let w = wasm.clone();
+    let ea = env_a.clone();
+    tasks.push(tokio::spawn(async move {
+      for round in 0..8usize {
+        if (i + round) % 2 == 0 {
+          l.replace_trust_store(sa.clone());
+        } else {
+          l.replace_trust_store(sb.clone());
+        }
+        let _ = l.compile(WasmSource::bytes("race-plugin", w.clone()), CompileOptions::new().with_envelope(ea.clone())).await;
+      }
+    }));
+  }
+  for t in tasks {
+    t.await.expect("concurrent task join");
+  }
+
+  // Final state: only kp_b is trusted, so any artifact compiled with kp_a must be rejected on into_component.
+  loader.replace_trust_store(store_a);
+  let compiled_a = compile_bytes(&loader, "race-plugin", wasm, opts_envelope(env_a)).await.expect("compile with kp_a");
+  loader.replace_trust_store(store_b);
+  let err = loader.into_component(compiled_a, ComponentOptions::new()).err().expect("kp_a must be rejected after final rotation to kp_b");
+  assert!(matches!(err, WasmHostError::UntrustedKey { .. }), "expected UntrustedKey, got {err:?}");
+}
