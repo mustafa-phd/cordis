@@ -80,6 +80,13 @@ pub enum TupleRest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ObjectAdditional {
+  Closed,
+  Open,
+  Schema(#[serde(with = "guarded_schema_box")] Box<SchemaType>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaType {
   Boolean,
   Number {
@@ -110,7 +117,7 @@ pub enum SchemaType {
   Object {
     #[serde(with = "guarded_schema_map")]
     fields: BTreeMap<String, Field>,
-    strict: bool,
+    additional: ObjectAdditional,
   },
   Union {
     #[serde(with = "guarded_schema_seq")]
@@ -192,6 +199,23 @@ impl Serialize for Field {
   }
 }
 
+macro_rules! seq_builder_setters {
+  () => {
+    pub fn min_items(mut self, min: usize) -> Self {
+      self.min_items = Some(min);
+      self
+    }
+    pub fn max_items(mut self, max: usize) -> Self {
+      self.max_items = Some(max);
+      self
+    }
+    pub fn unique_items(mut self, unique: bool) -> Self {
+      self.unique_items = unique;
+      self
+    }
+  };
+}
+
 #[derive(Debug, Clone)]
 pub struct ArrayBuilder {
   items: SchemaType,
@@ -200,18 +224,7 @@ pub struct ArrayBuilder {
   unique_items: bool,
 }
 impl ArrayBuilder {
-  pub fn min_items(mut self, min: usize) -> Self {
-    self.min_items = Some(min);
-    self
-  }
-  pub fn max_items(mut self, max: usize) -> Self {
-    self.max_items = Some(max);
-    self
-  }
-  pub fn unique_items(mut self, unique: bool) -> Self {
-    self.unique_items = unique;
-    self
-  }
+  seq_builder_setters!();
   pub fn build(self) -> SchemaType {
     SchemaType::Array { items: Box::new(self.items), max_items: self.max_items, min_items: self.min_items, unique_items: self.unique_items }
   }
@@ -238,18 +251,7 @@ impl TupleBuilder {
     self.rest = TupleRest::Schema(Box::new(schema));
     self
   }
-  pub fn min_items(mut self, min: usize) -> Self {
-    self.min_items = Some(min);
-    self
-  }
-  pub fn max_items(mut self, max: usize) -> Self {
-    self.max_items = Some(max);
-    self
-  }
-  pub fn unique_items(mut self, unique: bool) -> Self {
-    self.unique_items = unique;
-    self
-  }
+  seq_builder_setters!();
   pub fn build(self) -> SchemaType {
     SchemaType::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items }
   }
@@ -258,7 +260,7 @@ impl TupleBuilder {
 #[derive(Debug, Clone)]
 pub struct ObjectBuilder {
   fields: BTreeMap<String, Field>,
-  strict: bool,
+  additional: ObjectAdditional,
   last: Option<String>,
 }
 impl ObjectBuilder {
@@ -291,18 +293,36 @@ impl ObjectBuilder {
     }
     self
   }
+  pub fn strict(mut self) -> Self {
+    self.additional = ObjectAdditional::Closed;
+    self
+  }
   pub fn lenient(mut self) -> Self {
-    self.strict = false;
+    self.additional = ObjectAdditional::Open;
+    self
+  }
+  pub fn catchall(mut self, schema: SchemaType) -> Self {
+    self.additional = ObjectAdditional::Schema(Box::new(schema));
     self
   }
   pub fn build(self) -> SchemaType {
-    SchemaType::Object { fields: self.fields, strict: self.strict }
+    SchemaType::Object { fields: self.fields, additional: self.additional }
   }
 }
 
 macro_rules! schema_ctors {
   ($(const $m:ident($($a:ident: $t:ty),*) -> $r:ty => $e:expr;)+) => { $(pub const fn $m($($a: $t),*) -> $r { $e })+ };
   ($($m:ident($($a:ident: $t:ty),*) -> $r:ty => $e:expr;)+) => { $(pub fn $m($($a: $t),*) -> $r { $e })+ };
+}
+macro_rules! schema_opt_setters {
+  ($($m:ident($t:ty) => $v:ident.$f:ident;)+) => {
+    $(pub fn $m(mut self, val: $t) -> Self {
+      if let Self::$v { $f, .. } = &mut self {
+        *$f = Some(val);
+      }
+      self
+    })+
+  };
 }
 impl SchemaType {
   schema_ctors! {
@@ -319,7 +339,7 @@ impl SchemaType {
   schema_ctors! {
     array(items: SchemaType) -> ArrayBuilder => ArrayBuilder { items, max_items: None, min_items: None, unique_items: false };
     map(values: SchemaType) -> Self => Self::Map { values: Box::new(values) };
-    object() -> ObjectBuilder => ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None };
+    object() -> ObjectBuilder => ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, last: None };
   }
   pub fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder {
     TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, min_items: None, max_items: None, unique_items: false }
@@ -327,35 +347,12 @@ impl SchemaType {
   pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
     Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None }
   }
-  pub fn with_format(mut self, fmt: StringFormat) -> Self {
-    if let Self::String { format, .. } = &mut self {
-      *format = Some(fmt);
-    }
-    self
-  }
-  pub fn exclusive_min_f64(mut self, v: f64) -> Self {
-    if let Self::Number { exclusive_min, .. } = &mut self {
-      *exclusive_min = Some(v);
-    }
-    self
-  }
-  pub fn exclusive_max_f64(mut self, v: f64) -> Self {
-    if let Self::Number { exclusive_max, .. } = &mut self {
-      *exclusive_max = Some(v);
-    }
-    self
-  }
-  pub fn exclusive_min_i64(mut self, v: i64) -> Self {
-    if let Self::Integer { exclusive_min, .. } = &mut self {
-      *exclusive_min = Some(v);
-    }
-    self
-  }
-  pub fn exclusive_max_i64(mut self, v: i64) -> Self {
-    if let Self::Integer { exclusive_max, .. } = &mut self {
-      *exclusive_max = Some(v);
-    }
-    self
+  schema_opt_setters! {
+    with_format(StringFormat) => String.format;
+    exclusive_min_f64(f64) => Number.exclusive_min;
+    exclusive_max_f64(f64) => Number.exclusive_max;
+    exclusive_min_i64(i64) => Integer.exclusive_min;
+    exclusive_max_i64(i64) => Integer.exclusive_max;
   }
   pub fn optional(self) -> Self {
     Self::Optional { inner: Box::new(self) }
@@ -373,9 +370,9 @@ impl SchemaType {
     self
   }
   pub fn merge(mut self, other: Self) -> Self {
-    if let (Self::Object { fields, strict }, Self::Object { fields: rhs, strict: rs }) = (&mut self, other) {
+    if let (Self::Object { fields, additional }, Self::Object { fields: rhs, additional: ra }) = (&mut self, other) {
       fields.extend(rhs);
-      *strict = rs;
+      *additional = ra;
     }
     self
   }
@@ -445,7 +442,7 @@ impl SchemaType {
         1 + usize::from(min.is_some()) + usize::from(max.is_some()) + usize::from(exclusive_min.is_some()) + usize::from(exclusive_max.is_some())
       }
       Self::String { min_len, max_len, one_of, format } => 1 + usize::from(min_len.is_some()) + usize::from(max_len.is_some()) + usize::from(one_of.is_some()) + usize::from(format.is_some()),
-      Self::Object { strict, .. } => 3 + usize::from(*strict),
+      Self::Object { additional, .. } => 3 + usize::from(!matches!(additional, ObjectAdditional::Open)),
     }
   }
   fn build_json_schema_node(&self, depth: usize, desc: Option<&String>, default: Option<&ConfigValue>) -> ConfigValue {
@@ -496,18 +493,20 @@ impl SchemaType {
         (Self::Map { values }, None) => {
           return V::Object(ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("additionalProperties".into(), values.build_json_schema_node(depth + 1, None, None))]));
         }
-        (Self::Object { fields, strict }, None) => {
+        (Self::Object { fields, additional }, None) => {
           let (props, req) = Self::build_object_props(fields, depth + 1);
-          return V::Object(match (!req.is_empty(), *strict) {
-            (true, true) => ConfigObject::from_small_array([
-              ("type".into(), V::String("object".into())),
-              ("properties".into(), props),
-              ("required".into(), V::Array(req)),
-              ("additionalProperties".into(), V::Bool(false)),
-            ]),
-            (true, false) => ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props), ("required".into(), V::Array(req))]),
-            (false, true) => ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props), ("additionalProperties".into(), V::Bool(false))]),
-            (false, false) => ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props)]),
+          let ap = match additional {
+            ObjectAdditional::Closed => Some(V::Bool(false)),
+            ObjectAdditional::Open => None,
+            ObjectAdditional::Schema(s) => Some(s.build_json_schema_node(depth + 1, None, None)),
+          };
+          return V::Object(match (!req.is_empty(), ap) {
+            (true, Some(ap)) => {
+              ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props), ("required".into(), V::Array(req)), ("additionalProperties".into(), ap)])
+            }
+            (true, None) => ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props), ("required".into(), V::Array(req))]),
+            (false, Some(ap)) => ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props), ("additionalProperties".into(), ap)]),
+            (false, None) => ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props)]),
           });
         }
         _ => {}
@@ -533,43 +532,22 @@ impl SchemaType {
       }
       (name.clone(), field.schema.build_json_schema_node(child_depth, field.description.as_ref(), field.default.as_ref()))
     });
+    macro_rules! small_props {
+      ($($x:ident),+) => {
+        if let [$(Some($x)),+] = [$({ let _ = stringify!($x); iter.next() }),+] {
+          ConfigObject::from_small_array([$($x),+])
+        } else {
+          ConfigObject::new()
+        }
+      };
+    }
     let props_obj = match fields.len() {
       0 => ConfigObject::new(),
-      1 => {
-        if let Some(a) = iter.next() {
-          ConfigObject::from_small_array([a])
-        } else {
-          ConfigObject::new()
-        }
-      }
-      2 => {
-        if let (Some(a), Some(b)) = (iter.next(), iter.next()) {
-          ConfigObject::from_small_array([a, b])
-        } else {
-          ConfigObject::new()
-        }
-      }
-      3 => {
-        if let (Some(a), Some(b), Some(c)) = (iter.next(), iter.next(), iter.next()) {
-          ConfigObject::from_small_array([a, b, c])
-        } else {
-          ConfigObject::new()
-        }
-      }
-      4 => {
-        if let (Some(a), Some(b), Some(c), Some(d)) = (iter.next(), iter.next(), iter.next(), iter.next()) {
-          ConfigObject::from_small_array([a, b, c, d])
-        } else {
-          ConfigObject::new()
-        }
-      }
-      5 => {
-        if let (Some(a), Some(b), Some(c), Some(d), Some(e)) = (iter.next(), iter.next(), iter.next(), iter.next(), iter.next()) {
-          ConfigObject::from_small_array([a, b, c, d, e])
-        } else {
-          ConfigObject::new()
-        }
-      }
+      1 => small_props!(a),
+      2 => small_props!(a, b),
+      3 => small_props!(a, b, c),
+      4 => small_props!(a, b, c, d),
+      5 => small_props!(a, b, c, d, e),
       _ => ConfigObject::from_unique_entries(iter.collect()),
     };
     (V::Object(props_obj), req)
@@ -624,11 +602,15 @@ impl SchemaType {
         push_opt(out, "maxItems", max_items.map(int_len));
         push_opt(out, "uniqueItems", (*unique_items).then_some(V::Bool(true)));
       }
-      Self::Object { fields, strict } => {
+      Self::Object { fields, additional } => {
         let (props, req) = Self::build_object_props(fields, depth + 1);
         out.push(("properties".into(), props));
         push_opt(out, "required", (!req.is_empty()).then_some(V::Array(req)));
-        push_opt(out, "additionalProperties", (*strict).then_some(V::Bool(false)));
+        match additional {
+          ObjectAdditional::Closed => out.push(("additionalProperties".into(), V::Bool(false))),
+          ObjectAdditional::Open => {}
+          ObjectAdditional::Schema(s) => out.push(("additionalProperties".into(), s.build_json_schema_node(depth + 1, None, None))),
+        }
       }
       Self::Union { variants } => out.push(("anyOf".into(), V::Array(variants.iter().map(|s| s.build_json_schema_node(depth + 1, None, None)).collect()))),
       Self::OneOf { variants } => out.push(("oneOf".into(), V::Array(variants.iter().map(|s| s.build_json_schema_node(depth + 1, None, None)).collect()))),
@@ -648,91 +630,57 @@ impl SchemaType {
   }
 }
 
-const ID_REF: usize = 0;
-const ID_ANY_OF: usize = 1;
-const ID_ONE_OF: usize = 2;
-const ID_ALL_OF: usize = 3;
-const ID_TYPE: usize = 4;
-const ID_CONST: usize = 5;
-const ID_ENUM: usize = 6;
-const ID_MINIMUM: usize = 7;
-const ID_MAXIMUM: usize = 8;
-const ID_EXCL_MIN: usize = 9;
-const ID_EXCL_MAX: usize = 10;
-const ID_MIN_LEN: usize = 11;
-const ID_MAX_LEN: usize = 12;
-const ID_FORMAT: usize = 13;
-const ID_ITEMS: usize = 14;
-const ID_MIN_ITEMS: usize = 15;
-const ID_MAX_ITEMS: usize = 16;
-const ID_UNIQUE_ITEMS: usize = 17;
-const ID_PROPERTIES: usize = 18;
-const ID_REQUIRED: usize = 19;
-const ID_ADDL_PROPS: usize = 20;
-const ID_PREFIX_ITEMS: usize = 21;
-const ID_DESCRIPTION: usize = 22;
-const ID_DEFAULT: usize = 23;
-const KW_SLOTS: usize = 24;
-
-const KW_REF: u32 = 1 << ID_REF;
-const KW_ANY_OF: u32 = 1 << ID_ANY_OF;
-const KW_ONE_OF: u32 = 1 << ID_ONE_OF;
-const KW_ALL_OF: u32 = 1 << ID_ALL_OF;
-const KW_TYPE: u32 = 1 << ID_TYPE;
-const KW_CONST: u32 = 1 << ID_CONST;
-const KW_ENUM: u32 = 1 << ID_ENUM;
-const KW_MINIMUM: u32 = 1 << ID_MINIMUM;
-const KW_MAXIMUM: u32 = 1 << ID_MAXIMUM;
-const KW_EXCL_MIN: u32 = 1 << ID_EXCL_MIN;
-const KW_EXCL_MAX: u32 = 1 << ID_EXCL_MAX;
-const KW_MIN_LEN: u32 = 1 << ID_MIN_LEN;
-const KW_MAX_LEN: u32 = 1 << ID_MAX_LEN;
-const KW_FORMAT: u32 = 1 << ID_FORMAT;
-const KW_ITEMS: u32 = 1 << ID_ITEMS;
-const KW_MIN_ITEMS: u32 = 1 << ID_MIN_ITEMS;
-const KW_MAX_ITEMS: u32 = 1 << ID_MAX_ITEMS;
-const KW_UNIQUE_ITEMS: u32 = 1 << ID_UNIQUE_ITEMS;
-const KW_PROPERTIES: u32 = 1 << ID_PROPERTIES;
-const KW_REQUIRED: u32 = 1 << ID_REQUIRED;
-const KW_ADDL_PROPS: u32 = 1 << ID_ADDL_PROPS;
-const KW_PREFIX_ITEMS: u32 = 1 << ID_PREFIX_ITEMS;
-
-enum KwKind {
-  Valid(usize),
-  Meta(Option<usize>),
-  Unknown,
+macro_rules! define_keywords {
+  (valid: [$($id:ident, $kw:ident => $name:literal = $idx:expr;)+] meta: [$($mid:ident => $mname:literal = $midx:expr;)+] total: $total:expr;) => {
+    $(const $id: usize = $idx; const $kw: u32 = 1 << $id;)+
+    $(const $mid: usize = $midx;)+
+    const KW_SLOTS: usize = $total;
+    enum KwKind {
+      Valid(usize),
+      Meta(Option<usize>),
+      Unknown,
+    }
+    #[inline]
+    fn classify_keyword(k: &str) -> KwKind {
+      match k {
+        $($name => KwKind::Valid($id),)+
+        $($mname => KwKind::Meta(Some($mid)),)+
+        "title" | "$schema" | "$id" | "$defs" | "definitions" | "examples" | "$comment" | "deprecated" | "readOnly" | "writeOnly" => KwKind::Meta(None),
+        _ => KwKind::Unknown,
+      }
+    }
+  };
 }
-
-#[inline]
-fn classify_keyword(k: &str) -> KwKind {
-  match k {
-    "$ref" => KwKind::Valid(ID_REF),
-    "anyOf" => KwKind::Valid(ID_ANY_OF),
-    "oneOf" => KwKind::Valid(ID_ONE_OF),
-    "allOf" => KwKind::Valid(ID_ALL_OF),
-    "type" => KwKind::Valid(ID_TYPE),
-    "const" => KwKind::Valid(ID_CONST),
-    "enum" => KwKind::Valid(ID_ENUM),
-    "minimum" => KwKind::Valid(ID_MINIMUM),
-    "maximum" => KwKind::Valid(ID_MAXIMUM),
-    "exclusiveMinimum" => KwKind::Valid(ID_EXCL_MIN),
-    "exclusiveMaximum" => KwKind::Valid(ID_EXCL_MAX),
-    "minLength" => KwKind::Valid(ID_MIN_LEN),
-    "maxLength" => KwKind::Valid(ID_MAX_LEN),
-    "format" => KwKind::Valid(ID_FORMAT),
-    "items" => KwKind::Valid(ID_ITEMS),
-    "prefixItems" => KwKind::Valid(ID_PREFIX_ITEMS),
-    "minItems" => KwKind::Valid(ID_MIN_ITEMS),
-    "maxItems" => KwKind::Valid(ID_MAX_ITEMS),
-    "uniqueItems" => KwKind::Valid(ID_UNIQUE_ITEMS),
-    "properties" => KwKind::Valid(ID_PROPERTIES),
-    "required" => KwKind::Valid(ID_REQUIRED),
-    "additionalProperties" => KwKind::Valid(ID_ADDL_PROPS),
-    "description" => KwKind::Meta(Some(ID_DESCRIPTION)),
-    "default" => KwKind::Meta(Some(ID_DEFAULT)),
-    "title" | "$schema" | "$id" | "$defs" | "definitions" | "examples" | "$comment" | "deprecated" | "readOnly" | "writeOnly" => KwKind::Meta(None),
-    _ => KwKind::Unknown,
-  }
+define_keywords! {
+  valid: [
+    ID_REF, KW_REF => "$ref" = 0;
+    ID_ANY_OF, KW_ANY_OF => "anyOf" = 1;
+    ID_ONE_OF, KW_ONE_OF => "oneOf" = 2;
+    ID_ALL_OF, KW_ALL_OF => "allOf" = 3;
+    ID_TYPE, KW_TYPE => "type" = 4;
+    ID_CONST, KW_CONST => "const" = 5;
+    ID_ENUM, KW_ENUM => "enum" = 6;
+    ID_MINIMUM, KW_MINIMUM => "minimum" = 7;
+    ID_MAXIMUM, KW_MAXIMUM => "maximum" = 8;
+    ID_EXCL_MIN, KW_EXCL_MIN => "exclusiveMinimum" = 9;
+    ID_EXCL_MAX, KW_EXCL_MAX => "exclusiveMaximum" = 10;
+    ID_MIN_LEN, KW_MIN_LEN => "minLength" = 11;
+    ID_MAX_LEN, KW_MAX_LEN => "maxLength" = 12;
+    ID_FORMAT, KW_FORMAT => "format" = 13;
+    ID_ITEMS, KW_ITEMS => "items" = 14;
+    ID_MIN_ITEMS, KW_MIN_ITEMS => "minItems" = 15;
+    ID_MAX_ITEMS, KW_MAX_ITEMS => "maxItems" = 16;
+    ID_UNIQUE_ITEMS, KW_UNIQUE_ITEMS => "uniqueItems" = 17;
+    ID_PROPERTIES, KW_PROPERTIES => "properties" = 18;
+    ID_REQUIRED, KW_REQUIRED => "required" = 19;
+    ID_ADDL_PROPS, KW_ADDL_PROPS => "additionalProperties" = 20;
+    ID_PREFIX_ITEMS, KW_PREFIX_ITEMS => "prefixItems" = 21;
+  ]
+  meta: [
+    ID_DESCRIPTION => "description" = 22;
+    ID_DEFAULT => "default" = 23;
+  ]
+  total: 24;
 }
 
 #[inline]
@@ -906,47 +854,43 @@ impl<'a> ImportCtx<'a> {
     if ptr == "#" {
       return Err(self.err_at(ImportSeg::Field("$ref"), "circular $ref \"#\""));
     }
-    if let Some(target) = self.ref_cache.get(ptr) {
-      if self.active_refs.iter().any(|&a| std::ptr::eq(a, target)) {
-        return Err(self.err_at(ImportSeg::Field("$ref"), format!("circular $ref \"{ptr}\"")));
+    let target = if let Some(target) = self.ref_cache.get(ptr) {
+      target
+    } else {
+      if !ptr.starts_with("#/") {
+        let msg = if ptr.starts_with('#') { format!("unsupported local $ref \"{ptr}\": expected JSON Pointer starting with \"#/\"") } else { format!("remote $ref URI \"{ptr}\" is not supported") };
+        return Err(self.err_at(ImportSeg::Field("$ref"), msg));
       }
-      self.active_refs.push(target);
-      let res = self.parse_value(target, depth + 1);
-      self.active_refs.pop();
-      return res;
-    }
-    if !ptr.starts_with("#/") {
-      let msg = if ptr.starts_with('#') { format!("unsupported local $ref \"{ptr}\": expected JSON Pointer starting with \"#/\"") } else { format!("remote $ref URI \"{ptr}\" is not supported") };
-      return Err(self.err_at(ImportSeg::Field("$ref"), msg));
-    }
-    let mut parts = ptr[2..].split('/');
-    let first = parts.next().unwrap_or("");
-    if first != "$defs" && first != "definitions" {
-      return Err(self.err_at(ImportSeg::Field("$ref"), format!("unsupported local $ref \"{ptr}\": pointer must target #/$defs/... or #/definitions/...")));
-    }
-    let Some(mut cur) = self.root.get(first) else {
-      return Err(self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\": root has no \"{first}\"")));
+      let mut parts = ptr[2..].split('/');
+      let first = parts.next().unwrap_or("");
+      if first != "$defs" && first != "definitions" {
+        return Err(self.err_at(ImportSeg::Field("$ref"), format!("unsupported local $ref \"{ptr}\": pointer must target #/$defs/... or #/definitions/...")));
+      }
+      let Some(mut cur) = self.root.get(first) else {
+        return Err(self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\": root has no \"{first}\"")));
+      };
+      let mut saw_segment = false;
+      for raw in parts {
+        saw_segment = true;
+        let key = unescape_pointer_segment(raw).map_err(|m| self.err_at(ImportSeg::Field("$ref"), format!("invalid JSON Pointer \"{ptr}\": {m}")))?;
+        cur = match cur {
+          ConfigValue::Object(o) => o.get(&key),
+          ConfigValue::Array(a) => parse_pointer_array_index(&key).and_then(|i| a.get(i)),
+          _ => None,
+        }
+        .ok_or_else(|| self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\"")))?;
+      }
+      if !saw_segment {
+        return Err(self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\": missing definition name")));
+      }
+      self.ref_cache.insert(ptr, cur);
+      cur
     };
-    let mut saw_segment = false;
-    for raw in parts {
-      saw_segment = true;
-      let key = unescape_pointer_segment(raw).map_err(|m| self.err_at(ImportSeg::Field("$ref"), format!("invalid JSON Pointer \"{ptr}\": {m}")))?;
-      cur = match cur {
-        ConfigValue::Object(o) => o.get(&key),
-        ConfigValue::Array(a) => parse_pointer_array_index(&key).and_then(|i| a.get(i)),
-        _ => None,
-      }
-      .ok_or_else(|| self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\"")))?;
-    }
-    if !saw_segment {
-      return Err(self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\": missing definition name")));
-    }
-    self.ref_cache.insert(ptr, cur);
-    if self.active_refs.iter().any(|&a| std::ptr::eq(a, cur)) {
+    if self.active_refs.iter().any(|&a| std::ptr::eq(a, target)) {
       return Err(self.err_at(ImportSeg::Field("$ref"), format!("circular $ref \"{ptr}\"")));
     }
-    self.active_refs.push(cur);
-    let res = self.parse_value(cur, depth + 1);
+    self.active_refs.push(target);
+    let res = self.parse_value(target, depth + 1);
     self.active_refs.pop();
     res
   }
@@ -1227,10 +1171,10 @@ impl<'a> ImportCtx<'a> {
     if (seen & KW_TYPE) == 0 {
       self.reject_disallowed_keywords(obj, seen, KW_PROPERTIES | KW_REQUIRED | KW_ADDL_PROPS, "object schema")?;
     }
-    let strict = match ap_opt {
-      None | Some(ConfigValue::Bool(true)) => false,
-      Some(ConfigValue::Bool(false)) => true,
-      Some(ConfigValue::Object(_)) => return Err(self.err_at(ImportSeg::Field("additionalProperties"), "cannot combine \"properties\" with schema-valued \"additionalProperties\"")),
+    let additional = match ap_opt {
+      None | Some(ConfigValue::Bool(true)) => ObjectAdditional::Open,
+      Some(ConfigValue::Bool(false)) => ObjectAdditional::Closed,
+      Some(ap_val @ ConfigValue::Object(_)) => ObjectAdditional::Schema(Box::new(self.with_seg(ImportSeg::Field("additionalProperties"), |c| c.parse_value(ap_val, depth + 1))?)),
       Some(other) => return Err(self.err_at(ImportSeg::Field("additionalProperties"), format!("\"additionalProperties\" must be a boolean or schema object, got {}", other.kind()))),
     };
     let mut req_small: &'a [ConfigValue] = &[];
@@ -1297,24 +1241,18 @@ impl<'a> ImportCtx<'a> {
         Ok(())
       })?;
     }
-    if req_table.is_some() {
-      if matched_req != req_heap.len() {
-        for &(k, i) in &req_heap {
-          if !fields.contains_key(k) {
-            return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("required field \"{k}\" is not defined in \"properties\"")));
-          }
-        }
-      }
-    } else if matched_req != req_small.len() {
-      for (i, item) in req_small.iter().enumerate() {
-        if let Some(k) = item.as_str()
-          && !fields.contains_key(k)
-        {
-          return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("required field \"{k}\" is not defined in \"properties\"")));
-        }
+    let req_len = if req_table.is_some() { req_heap.len() } else { req_small.len() };
+    if matched_req != req_len {
+      let missing = if req_table.is_some() {
+        req_heap.iter().copied().find(|&(k, _)| !fields.contains_key(k))
+      } else {
+        req_small.iter().enumerate().find_map(|(i, item)| item.as_str().filter(|&k| !fields.contains_key(k)).map(|k| (k, i)))
+      };
+      if let Some((k, i)) = missing {
+        return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("required field \"{k}\" is not defined in \"properties\"")));
       }
     }
-    Ok(SchemaType::Object { fields, strict })
+    Ok(SchemaType::Object { fields, additional })
   }
   fn parse_f64_bound(&mut self, key: &'static str, val: &ConfigValue) -> Result<f64, SchemaError> {
     match *val {

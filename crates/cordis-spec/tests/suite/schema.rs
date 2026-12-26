@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaType, StringFormat, TupleRest};
+use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaType, StringFormat, TupleRest};
 use cordis_spec::value::ConfigValue;
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -178,7 +178,7 @@ fn json_schema_draft_2020_12_emission_all_variants_and_depth_guard() {
 
   // SchemaType::name sanity.
   let fields = BTreeMap::from([("k".to_owned(), Field::new(SchemaType::Boolean, false))]);
-  assert_eq!(SchemaType::Object { fields, strict: false }.name(), "object");
+  assert_eq!(SchemaType::Object { fields, additional: ObjectAdditional::Open }.name(), "object");
 }
 
 #[test]
@@ -627,8 +627,8 @@ fn json_schema_import_schemars_defs_ref_oneof_const_and_nullables() {
   });
 
   let schema = SchemaType::from_json_schema(&doc).unwrap();
-  let SchemaType::Object { fields, strict } = &schema else { panic!("expected Object") };
-  assert!(*strict);
+  let SchemaType::Object { fields, additional } = &schema else { panic!("expected Object") };
+  assert_eq!(*additional, ObjectAdditional::Closed);
   assert_eq!(fields["primary"].description.as_deref(), Some("Primary endpoint"));
   let SchemaType::OneOf { variants } = &fields["transport"].schema else { panic!("expected OneOf") };
   let SchemaType::Object { fields: tcp_fields, .. } = &variants[0] else { panic!("expected Object") };
@@ -711,7 +711,7 @@ fn json_schema_import_security_cycles_depth_and_error_paths() {
     (cfg_val!({ "type" => ["null"] }), "$.type", "standalone \"null\""),
     (cfg_val!({ "anyOf" => [] }), "$.anyOf", "must not be empty"),
     (cfg_val!({ "type" => "array" }), "$", "requires \"items\""),
-    (cfg_val!({ "type" => "object", "properties" => {}, "additionalProperties" => { "type" => "string" } }), "$.additionalProperties", "cannot combine"),
+    (cfg_val!({ "type" => "object", "properties" => {}, "additionalProperties" => 123 }), "$.additionalProperties", "must be a boolean or schema object"),
     (cfg_val!({ "type" => "object", "properties" => {}, "required" => ["ghost"] }), "$.required[0]", "not defined in \"properties\""),
   ] {
     assert_import_err(&doc, path, needle);
@@ -894,8 +894,8 @@ fn compiled_schema_is_send_sync_and_matches_schema_type_parity() {
   req_def_fields.insert("tags".into(), Field::new(SchemaType::array(SchemaType::string()).max_items(3).build(), false));
   req_def_fields.insert("labels".into(), Field::new(SchemaType::map(SchemaType::integer_range(Some(0), None)), false));
   req_def_fields.insert("nested".into(), Field::new(SchemaType::object().field_with_default("enabled", SchemaType::boolean(), cfg_val!(true)).build(), false));
-  let strict_obj = SchemaType::Object { fields: req_def_fields.clone(), strict: true };
-  let lenient_obj = SchemaType::Object { fields: req_def_fields, strict: false };
+  let strict_obj = SchemaType::Object { fields: req_def_fields.clone(), additional: ObjectAdditional::Closed };
+  let lenient_obj = SchemaType::Object { fields: req_def_fields, additional: ObjectAdditional::Open };
   let obj_cases = vec![
     cfg_val!({ "host" => "localhost", "port" => 3000 }),
     cfg_val!({ "host" => "localhost" }), // missing required field with default: validate errs, resolve succeeds
@@ -1734,8 +1734,8 @@ fn json_schema_import_ref_cache_and_required_fields_over_8_entries() {
   });
 
   let schema = SchemaType::from_json_schema(&doc).unwrap();
-  let SchemaType::Object { fields, strict } = &schema else { panic!("expected Object") };
-  assert!(*strict);
+  let SchemaType::Object { fields, additional } = &schema else { panic!("expected Object") };
+  assert_eq!(*additional, ObjectAdditional::Closed);
   assert_eq!(fields.len(), DEFS * 2);
   for i in 0..DEFS {
     assert_eq!(fields[&format!("f{i}")].required, i < REQ);
@@ -2036,7 +2036,7 @@ fn direct_ast_evaluator_object_error_precedence_and_key_order_parity() {
       ("req_def".into(), Field::new(SchemaType::integer_range(Some(1), Some(10)), true).with_default(ConfigValue::Int(7))),
       ("nested".into(), Field::new(SchemaType::object().required_field("x", SchemaType::integer()).field_with_default("y", SchemaType::string(), ConfigValue::String("def_y".into())).build(), true)),
     ]),
-    strict: true,
+    additional: ObjectAdditional::Closed,
   };
   let input = cfg_val!({ "nested" => { "x" => 42 } });
   assert_compiled_parity(&req_with_def, &[input.clone(), cfg_val!({ "nested" => { "x" => 42 }, "req_def" => 3 })]);
@@ -2209,8 +2209,8 @@ fn wide_bits_260_field_schema_validation_and_resolution() {
       fields.insert(name, Field::new(SchemaType::integer(), false).with_default(cfg_val!(i * 10)));
     }
   }
-  let strict_schema = SchemaType::Object { fields: fields.clone(), strict: true };
-  let lenient_schema = SchemaType::Object { fields, strict: false };
+  let strict_schema = SchemaType::Object { fields: fields.clone(), additional: ObjectAdditional::Closed };
+  let lenient_schema = SchemaType::Object { fields, additional: ObjectAdditional::Open };
   let strict_compiled = strict_schema.compile();
   let lenient_compiled = lenient_schema.compile();
 
@@ -2278,4 +2278,117 @@ fn wide_bits_260_field_schema_validation_and_resolution() {
   let cases = [valid, missing_req_def_hi, overridden, missing_below_256, missing_above_256, bad_above_256, with_unknown, reversed];
   assert_compiled_parity(&strict_schema, &cases);
   assert_compiled_parity(&lenient_schema, &cases);
+}
+
+#[test]
+fn object_catchall_validation_defaults_merge_json_schema_postcard_and_depth() {
+  // 1. ObjectBuilder .strict(), .lenient(), .catchall(), and SchemaType::merge precedence.
+  let scalar_catchall = SchemaType::object()
+    .required_field("id", SchemaType::string())
+    .field_with_default("enabled", SchemaType::boolean(), cfg_val!(true))
+    .lenient()
+    .strict()
+    .catchall(SchemaType::integer_range(Some(0), Some(100)))
+    .build();
+  let SchemaType::Object { additional, .. } = &scalar_catchall else { panic!("expected Object") };
+  assert_eq!(*additional, ObjectAdditional::Schema(Box::new(SchemaType::integer_range(Some(0), Some(100)))));
+
+  let merged_catchall =
+    SchemaType::object().required_field("a", SchemaType::string()).build().merge(SchemaType::object().optional_field("b", SchemaType::boolean()).catchall(SchemaType::string()).build());
+  let SchemaType::Object { fields: mf, additional: ma } = &merged_catchall else { panic!("expected Object") };
+  assert!(mf.contains_key("a") && mf.contains_key("b"));
+  assert_eq!(*ma, ObjectAdditional::Schema(Box::new(SchemaType::string())));
+
+  let merged_closed = merged_catchall.clone().merge(SchemaType::object().strict().build());
+  let SchemaType::Object { additional: mc, .. } = &merged_closed else { panic!("expected Object") };
+  assert_eq!(*mc, ObjectAdditional::Closed);
+
+  // 2. Scalar catchall validation, resolution, exact field-path errors, and compiled/direct parity.
+  let ok_scalar = cfg_val!({ "id" => "svc", "extra_a" => 10, "extra_b" => 100 });
+  let bad_scalar = cfg_val!({ "id" => "svc", "extra_a" => 10, "extra_bad" => 101 });
+  let bad_type_scalar = cfg_val!({ "id" => "svc", "extra_bad" => "nope" });
+  let missing_req_and_bad_extra = cfg_val!({ "extra_bad" => -5 });
+  assert_compiled_parity(&scalar_catchall, &[ok_scalar.clone(), bad_scalar.clone(), bad_type_scalar.clone(), missing_req_and_bad_extra.clone()]);
+  let resolved_scalar = scalar_catchall.compile().resolve(&ok_scalar).unwrap();
+  assert_eq!(resolved_scalar.get("enabled"), Some(&cfg_val!(true)));
+  assert_eq!(resolved_scalar.get("extra_a"), Some(&cfg_val!(10)));
+  let err_bad = scalar_catchall.compile().validate(&bad_scalar).unwrap_err();
+  assert_eq!(err_bad.path, "$.extra_bad");
+  assert!(err_bad.message.contains("above the maximum 100"), "unexpected err: {err_bad}");
+  let err_prec = scalar_catchall.compile().validate(&missing_req_and_bad_extra).unwrap_err();
+  assert_eq!(err_prec.path, "$.extra_bad");
+
+  // 3. Nested object catchall with defaults propagated inside unknown keys.
+  let ext_entry = SchemaType::object().required_field("url", SchemaType::string()).field_with_default("retries", SchemaType::integer_range(Some(0), Some(5)), cfg_val!(3)).build();
+  let nested_catchall = SchemaType::object().required_field("name", SchemaType::string()).field_with_default("version", SchemaType::integer(), cfg_val!(1)).catchall(ext_entry).build();
+  let nested_in = cfg_val!({
+    "name" => "plugin",
+    "hook_a" => { "url" => "https://a.example" },
+    "hook_b" => { "url" => "https://b.example", "retries" => 1 },
+  });
+  let nested_bad = cfg_val!({
+    "name" => "plugin",
+    "hook_a" => { "url" => "https://a.example", "retries" => 9 },
+  });
+  assert_compiled_parity(&nested_catchall, &[nested_in.clone(), nested_bad.clone(), cfg_val!({ "name" => "plugin" })]);
+  let nested_res = nested_catchall.compile().resolve(&nested_in).unwrap();
+  assert_eq!(nested_res.get("version"), Some(&cfg_val!(1)));
+  assert_eq!(nested_res.get("hook_a").unwrap().get("retries"), Some(&cfg_val!(3)));
+  assert_eq!(nested_res.get("hook_b").unwrap().get("retries"), Some(&cfg_val!(1)));
+  let nested_err = nested_catchall.compile().validate(&nested_bad).unwrap_err();
+  assert_eq!(nested_err.path, "$.hook_a.retries");
+
+  // 4. JSON Schema round-trip for Closed, Open, and Schema catchall; properties-less map stays SchemaType::Map.
+  for s in [&scalar_catchall, &nested_catchall] {
+    let exported = s.to_json_schema(Some("Catchall"), None);
+    let imported = SchemaType::from_json_schema(&exported).unwrap();
+    assert_eq!(&imported, s);
+  }
+  let empty_props_catchall_doc = cfg_val!({ "type" => "object", "properties" => {}, "additionalProperties" => { "type" => "string" } });
+  assert_eq!(SchemaType::from_json_schema(&empty_props_catchall_doc).unwrap(), SchemaType::Object { fields: BTreeMap::new(), additional: ObjectAdditional::Schema(Box::new(SchemaType::string())) });
+  let pure_map_doc = cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "string" } });
+  assert_eq!(SchemaType::from_json_schema(&pure_map_doc).unwrap(), SchemaType::map(SchemaType::string()));
+
+  // schemars-style $ref inside additionalProperties alongside properties.
+  let schemars_doc = cfg_val!({
+    "$defs" => { "Tag" => { "type" => "string", "minLength" => 1 } },
+    "type" => "object",
+    "properties" => { "id" => { "type" => "integer" } },
+    "required" => ["id"],
+    "additionalProperties" => { "$ref" => "#/$defs/Tag" },
+  });
+  let schemars_imported = SchemaType::from_json_schema(&schemars_doc).unwrap();
+  assert_compiled_parity(&schemars_imported, &[cfg_val!({ "id" => 1, "env" => "prod" }), cfg_val!({ "id" => 1, "env" => "" })]);
+
+  // 5. postcard round-trip for Closed, Open, and Schema ObjectAdditional + depth guard.
+  for s in
+    [SchemaType::object().required_field("a", SchemaType::boolean()).strict().build(), SchemaType::object().required_field("a", SchemaType::boolean()).lenient().build(), nested_catchall.clone()]
+  {
+    let bytes = postcard::to_allocvec(&s).unwrap();
+    let decoded: SchemaType = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, s);
+  }
+
+  // 6. MAX_SCHEMA_DEPTH enforcement through catchall nesting (both evaluation and serde).
+  let mut deep_catchall = SchemaType::boolean();
+  let mut deep_ok_val = cfg_val!(true);
+  for _ in 0..(MAX_SCHEMA_DEPTH - 1) {
+    deep_catchall = SchemaType::object().catchall(deep_catchall).build();
+    deep_ok_val = cfg_val!({ "k" => deep_ok_val });
+  }
+  assert!(deep_catchall.validate(&deep_ok_val).is_ok());
+  assert_compiled_parity(&deep_catchall, std::slice::from_ref(&deep_ok_val));
+
+  let too_deep_catchall = SchemaType::object().catchall(deep_catchall).build();
+  let too_deep_val = cfg_val!({ "k" => deep_ok_val });
+  assert_compiled_parity(&too_deep_catchall, std::slice::from_ref(&too_deep_val));
+  let depth_err = too_deep_catchall.compile().validate(&too_deep_val).unwrap_err();
+  assert!(depth_err.message.contains("depth exceeded"), "unexpected depth err: {depth_err}");
+
+  // Serde depth guard on ObjectAdditional::Schema (depth 128 fails at 129).
+  let mut serde_deep = SchemaType::Boolean;
+  for _ in 0..=MAX_SCHEMA_DEPTH {
+    serde_deep = SchemaType::Object { fields: BTreeMap::new(), additional: ObjectAdditional::Schema(Box::new(serde_deep)) };
+  }
+  assert_eq!(postcard::to_allocvec(&serde_deep), Err(postcard::Error::SerdeSerCustom));
 }

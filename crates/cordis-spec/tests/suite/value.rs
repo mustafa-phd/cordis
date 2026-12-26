@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use cordis_spec::cmp_i64_f64;
-use cordis_spec::schema::{Field, SchemaType};
+use cordis_spec::schema::{Field, ObjectAdditional, SchemaType};
 use cordis_spec::value::{ConfigObject, ConfigValue, PathSegment, deep_equal};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,10 @@ impl fmt::Display for TestDeErr {
 }
 impl std::error::Error for TestDeErr {}
 
+fn nested_array(depth: usize) -> ConfigValue {
+  (0..depth).fold(ConfigValue::Null, |acc, _| ConfigValue::Array(vec![acc]))
+}
+
 fn decode_strict<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
   let (val, trailing) = postcard::take_from_bytes(bytes)?;
   if !trailing.is_empty() {
@@ -214,17 +218,14 @@ fn postcard_roundtrip_strict_decode_and_corruption_guards() {
 
   // Postcard Field roundtrip with default & description.
   let fields = BTreeMap::from([("f".to_owned(), Field::new(SchemaType::Boolean, false).with_default(cfg_val!(false)))]);
-  let obj_schema = SchemaType::Object { fields, strict: true };
+  let obj_schema = SchemaType::Object { fields, additional: ObjectAdditional::Closed };
   assert_eq!(decode_strict::<SchemaType>(&postcard::to_allocvec(&obj_schema).unwrap()).unwrap(), obj_schema);
 }
 
 #[test]
 fn postcard_depth_limit_enforced_for_config_value_and_schema() {
   // ConfigValue at depth 128 roundtrips; depth 129 fails serialize and forged deep wire bytes fail deserialize.
-  let mut v_ok = ConfigValue::Null;
-  for _ in 0..128 {
-    v_ok = ConfigValue::Array(vec![v_ok]);
-  }
+  let v_ok = nested_array(128);
   let ok_bytes = postcard::to_allocvec(&v_ok).unwrap();
   assert!(decode_strict::<ConfigValue>(&ok_bytes).is_ok());
 
@@ -454,10 +455,7 @@ fn concurrent_and_panic_safe_serde_depth_enforcement() {
   let handles: Vec<_> = (0..8)
     .map(|_| {
       std::thread::spawn(|| {
-        let mut v_ok = ConfigValue::Null;
-        for _ in 0..128 {
-          v_ok = ConfigValue::Array(vec![v_ok]);
-        }
+        let v_ok = nested_array(128);
         let ok_bytes = postcard::to_allocvec(&v_ok).unwrap();
         assert!(decode_strict::<ConfigValue>(&ok_bytes).is_ok());
         let v_deep = ConfigValue::Array(vec![v_ok]);
@@ -516,10 +514,7 @@ fn concurrent_and_panic_safe_serde_depth_enforcement() {
   let nested = ConfigValue::Array(vec![ConfigValue::Array(vec![ConfigValue::Null])]);
   assert!(std::panic::catch_unwind(|| nested.serialize(PanicSer)).is_err());
 
-  let mut v_ok = ConfigValue::Null;
-  for _ in 0..128 {
-    v_ok = ConfigValue::Array(vec![v_ok]);
-  }
+  let v_ok = nested_array(128);
   assert!(postcard::to_allocvec(&v_ok).is_ok());
 }
 
