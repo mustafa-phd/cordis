@@ -138,7 +138,7 @@ impl FsProvider for LocalFs {
       let (p, t) = to_path(url)?;
       let root = policy
         .map(|pol| -> FsResult<_> {
-          let deny = || denied(url, &format!("policy denied watch() for {url}"));
+          let deny = || denied(url, format!("policy denied watch() for {url}"));
           ensure(pol.permits(url, crate::FsPermissionSet::WATCH), deny)?;
           pol.confinement_root(url, crate::FsPermissionSet::WATCH).map(|ru| ru.to_file_path().map_err(|()| deny())).transpose()
         })

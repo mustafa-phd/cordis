@@ -608,14 +608,18 @@ impl NativeRuntime {
     let (env_reload, components) = (EnvReloadRegistry::new(), ComponentMap::new());
     #[cfg(feature = "template")]
     let template_services = TemplateServiceRegistry::new();
-    let (bd, em, rr, alh, wl, er) = (Some(cfg_dir.clone()), Some(Arc::clone(&penv)), bridges.route_registry.clone(), config.allow_loopback_http, Some(loader.clone()), Some(env_reload.clone()));
-    #[cfg(feature = "template")]
-    let tr = Some(template_services.clone());
-    let (fs_c, lg_c) = (fs.clone(), logger.clone());
-    #[cfg(feature = "template")]
-    let deps = BuiltinComponentDeps { fs: fs_c, logger: lg_c, base_dir: bd, env_map: em, route_registry: rr, allow_loopback_http: alh, wasm_loader: wl, env_reload: er, template_registry: tr };
-    #[cfg(not(feature = "template"))]
-    let deps = BuiltinComponentDeps { fs: fs_c, logger: lg_c, base_dir: bd, env_map: em, route_registry: rr, allow_loopback_http: alh, wasm_loader: wl, env_reload: er };
+    let deps = BuiltinComponentDeps {
+      fs: fs.clone(),
+      logger: logger.clone(),
+      base_dir: Some(cfg_dir.clone()),
+      env_map: Some(Arc::clone(&penv)),
+      route_registry: bridges.route_registry.clone(),
+      allow_loopback_http: config.allow_loopback_http,
+      wasm_loader: Some(loader.clone()),
+      env_reload: Some(env_reload.clone()),
+      #[cfg(feature = "template")]
+      template_registry: Some(template_services.clone()),
+    };
     register_builtin_components_with_wasm_loader(&components, deps);
     let (watched_env_paths, env_watches, env_watch_rx) = if config.watch {
       let (cfg_dir_b, env_opts_b, penv_b, logger_b) = (cfg_dir.clone(), config.env.clone(), Arc::clone(&penv), logger.clone());
@@ -635,11 +639,23 @@ impl NativeRuntime {
       spawn_env_watcher_task(rx, Arc::new(EnvWatchCtx { cfg_str, env_opts, penv, include: inc, live_env: le, env_reload: er, logger: lg }))
     });
     let (ledger_out, lg) = (config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| resolve_relative_path(&base_dir, raw)), logger.clone());
-    #[cfg(feature = "template")]
-    let rt = Self { ctx, include, loader, bridges, env_reload, template_services, logger: lg, ledger_out, kv_store_path, _fs_mount, _wasm_fs_mount, watched_env_paths, env_watches, env_watch_task };
-    #[cfg(not(feature = "template"))]
-    let rt = Self { ctx, include, loader, bridges, env_reload, logger: lg, ledger_out, kv_store_path, _fs_mount, _wasm_fs_mount, watched_env_paths, env_watches, env_watch_task };
-    Ok(rt)
+    Ok(Self {
+      ctx,
+      include,
+      loader,
+      bridges,
+      env_reload,
+      #[cfg(feature = "template")]
+      template_services,
+      logger: lg,
+      ledger_out,
+      kv_store_path,
+      _fs_mount,
+      _wasm_fs_mount,
+      watched_env_paths,
+      env_watches,
+      env_watch_task,
+    })
   }
   pub async fn shutdown(mut self) {
     if let Some(t) = self.env_watch_task.take() {

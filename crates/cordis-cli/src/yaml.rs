@@ -43,7 +43,7 @@ impl_err!(YamlError, |s, f| {
 impl_err!(InvalidModeError, |s, f| write!(f, "invalid config mode {:?}: {}", s.mode, s.reason));
 priv_enums! {
   enum Frame { Seq(Vec<ConfigValue>, usize), Map(ConfigObject, Vec<ConfigValue>, Option<(String, bool)>, usize) }
-  #[derive(Clone, PartialEq, Eq)] enum EntryPath { Top(usize), Nested(Vec<usize>) }
+  #[derive(Clone, PartialEq, Eq)] pub(crate) enum EntryPath { Top(usize), Nested(Vec<usize>) }
 }
 pub fn parse_yaml(content: &str) -> ParsedDocument {
   let (mut errors, mut stack, mut anchors) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, (ConfigValue, usize)>::default());
@@ -289,8 +289,8 @@ fns! {
   fn tag_sfx(tag: Option<&saphyr_parser::Tag>) -> Option<&str> { tag.filter(|t| t.handle == "!" || t.handle == "tag:yaml.org,2002:").map(|t| t.suffix.as_str()) }
   pub(crate) fn format_yaml_errors(file: &str, errs: &[YamlError]) -> String { errs.iter().map(|e| format!("{file}:{}:{}: {}", e.line, e.column, e.message)).collect::<Vec<_>>().join("; ") }
   impl EntryPath {
-    fn from_slice(s: &[usize]) -> Self { if s.len() == 1 { Self::Top(s[0]) } else { Self::Nested(s.to_vec()) } }
-    fn as_slice(&self) -> &[usize] { match self { Self::Top(i) => std::slice::from_ref(i), Self::Nested(v) => v.as_slice() } }
+    pub(crate) fn from_slice(s: &[usize]) -> Self { if s.len() == 1 { Self::Top(s[0]) } else { Self::Nested(s.to_vec()) } }
+    #[inline] pub(crate) fn as_slice(&self) -> &[usize] { match self { Self::Top(i) => std::slice::from_ref(i), Self::Nested(v) => v.as_slice() } }
   }
 }
 pub fn dump_yaml(value: &ConfigValue) -> String {
@@ -510,20 +510,12 @@ const fn ascii_mask(bytes: &[u8]) -> u128 {
 fn is_plain_yaml_str(s: &str) -> bool {
   let b = s.as_bytes();
   let (Some(&first), Some(&last)) = (b.first(), b.last()) else { return false };
-  if (first < 128 && ((PLAIN_FIRST_BAD >> first) & 1) != 0) || (last <= b':' && (last == b':' || last.is_ascii_whitespace())) {
-    return false;
-  }
-  if b.len() <= 5 {
-    match first {
-      b'~' if b.len() == 1 => return false,
-      b'n' | b'N' if matches!(s, "null" | "Null" | "NULL") => return false,
-      b't' | b'T' if matches!(s, "true" | "True" | "TRUE") => return false,
-      b'f' | b'F' if matches!(s, "false" | "False" | "FALSE") => return false,
-      b'.' | b'+' if matches!(s, ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" | ".nan" | ".NaN" | ".NAN") => return false,
-      _ => {}
-    }
-  }
-  if first <= b'9' && ((first == b'0' && b.len() >= 2 && matches!(b[1], b'x' | b'o')) || (matches!(first, b'0'..=b'9' | b'+' | b'.') && s.parse::<f64>().is_ok())) {
+  if (first < 128 && ((PLAIN_FIRST_BAD >> first) & 1) != 0)
+    || (last <= b':' && (last == b':' || last.is_ascii_whitespace()))
+    || parse_scalar_non_string(s, true).is_some()
+    || (first == b'0' && b.len() >= 2 && matches!(b[1], b'x' | b'o'))
+    || (matches!(first, b'0'..=b'9' | b'+' | b'.') && s.parse::<f64>().is_ok())
+  {
     return false;
   }
   let mut non_ascii = false;
@@ -542,33 +534,28 @@ fn write_yaml_quoted(out: &mut String, s: &str) {
   let (b, mut lit) = (s.as_bytes(), 0usize);
   out.reserve(b.len() + 2);
   out.push('"');
-  let esc_of = |c: u8| match c {
-    b'"' => Some("\\\""),
-    b'\\' => Some("\\\\"),
-    0x08 => Some("\\b"),
-    0x0c => Some("\\f"),
-    b'\n' => Some("\\n"),
-    b'\r' => Some("\\r"),
-    b'\t' => Some("\\t"),
-    _ => None,
-  };
   for (i, &c) in b.iter().enumerate() {
     if c >= 128 || ((QUOTE_ESC_MASK >> c) & 1) == 0 {
       continue;
     }
-    if lit < i {
-      out.push_str(&s[lit..i]);
-    }
-    if let Some(e) = esc_of(c) {
-      out.push_str(e);
-    } else if let Ok(u) = std::str::from_utf8(&[b'\\', b'u', b'0', b'0', HEX[(c >> 4) as usize], HEX[(c & 0xf) as usize]]) {
-      out.push_str(u);
+    (lit < i).then(|| out.push_str(&s[lit..i]));
+    match c {
+      b'"' => out.push_str("\\\""),
+      b'\\' => out.push_str("\\\\"),
+      0x08 => out.push_str("\\b"),
+      0x0c => out.push_str("\\f"),
+      b'\n' => out.push_str("\\n"),
+      b'\r' => out.push_str("\\r"),
+      b'\t' => out.push_str("\\t"),
+      _ => {
+        if let Ok(u) = std::str::from_utf8(&[b'\\', b'u', b'0', b'0', HEX[(c >> 4) as usize], HEX[(c & 0xf) as usize]]) {
+          out.push_str(u);
+        }
+      }
     }
     lit = i + 1;
   }
-  if lit < b.len() {
-    out.push_str(&s[lit..]);
-  }
+  (lit < b.len()).then(|| out.push_str(&s[lit..]));
   out.push('"');
 }
 #[inline]

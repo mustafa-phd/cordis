@@ -22,6 +22,11 @@ struct OpenedFileInner {
 pub struct OpenedFile {
   inner: Arc<OpenedFileInner>,
 }
+macro_rules! fwd_active {
+  ($($name:ident -> $ret:ty;)*) => {
+    $(pub async fn $name(&self) -> FsResult<$ret> { self.active()?.$name().await })*
+  };
+}
 impl OpenedFile {
   pub(super) fn new(url: Url, handle: Box<dyn FileHandle>, can_read: bool, can_write: bool) -> Self {
     Self { inner: Arc::new(OpenedFileInner { url, can_read, can_write, handle: RwLock::new(Some(Arc::from(handle))) }) }
@@ -49,29 +54,15 @@ impl OpenedFile {
   pub async fn truncate(&self, len: u64) -> FsResult<()> {
     self.active_for(self.inner.can_write, "writing")?.truncate(len).await
   }
-  pub async fn stat(&self) -> FsResult<Stats> {
-    self.active()?.stat().await
-  }
-  pub async fn sync_data(&self) -> FsResult<()> {
-    self.active()?.sync_data().await
-  }
-  pub async fn sync_all(&self) -> FsResult<()> {
-    self.active()?.sync_all().await
-  }
-  pub async fn lock(&self) -> FsResult<()> {
-    self.active()?.lock().await
-  }
-  pub async fn lock_shared(&self) -> FsResult<()> {
-    self.active()?.lock_shared().await
-  }
-  pub async fn try_lock(&self) -> FsResult<()> {
-    self.active()?.try_lock().await
-  }
-  pub async fn try_lock_shared(&self) -> FsResult<()> {
-    self.active()?.try_lock_shared().await
-  }
-  pub async fn unlock(&self) -> FsResult<()> {
-    self.active()?.unlock().await
+  fwd_active! {
+    stat -> Stats;
+    sync_data -> ();
+    sync_all -> ();
+    lock -> ();
+    lock_shared -> ();
+    try_lock -> ();
+    try_lock_shared -> ();
+    unlock -> ();
   }
   pub async fn close(&self) -> FsResult<()> {
     let h = write(&self.inner.handle).take();

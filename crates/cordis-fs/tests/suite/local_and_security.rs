@@ -2158,3 +2158,37 @@ async fn confined_local_fs_atomic_writes_and_mkdir_block_leaf_dangling_and_dir_s
   assert_eq!(std::fs::read_to_string(root.join("inside.txt")).unwrap(), "original");
   assert!(!root.join("dangling_target.txt").exists() && !outside.join("pwn.txt").exists() && !outside.join("a").exists() && !outside.join("direct_pwn.txt").exists());
 }
+
+#[test]
+fn shared_atomic_nofollow_and_canonicalize_best_effort() {
+  let root = TestDir::new("shared-atomic-canon");
+  let nested = root.join("sub/secret.key");
+  cordis_fs::write_file_atomic_nofollow(&nested, b"v1", 0o600, "secret key", false).unwrap();
+  assert_eq!(std::fs::read(&nested).unwrap(), b"v1");
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777, 0o600);
+  }
+  let err = cordis_fs::write_file_atomic_nofollow(&nested, b"v2", 0o600, "secret key", false).unwrap_err();
+  assert!(err.contains("refusing to overwrite existing secret key"), "unexpected error: {err}");
+  assert_eq!(std::fs::read(&nested).unwrap(), b"v1");
+  cordis_fs::write_file_atomic_nofollow(&nested, b"v2", 0o640, "secret key", true).unwrap();
+  assert_eq!(std::fs::read(&nested).unwrap(), b"v2");
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777, 0o640);
+    let sym = root.join("sub/link.key");
+    std::os::unix::fs::symlink(&nested, &sym).unwrap();
+    let sym_err = cordis_fs::write_file_atomic_nofollow(&sym, b"pwn", 0o600, "secret key", true).unwrap_err();
+    assert!(sym_err.contains("refusing to overwrite symlink secret key"), "unexpected error: {sym_err}");
+    assert_eq!(std::fs::read(&nested).unwrap(), b"v2");
+    assert!(cordis_fs::canonicalize_best_effort(&root.join("sub/./missing/tail.wasm")).unwrap().ends_with("sub/missing/tail.wasm"));
+    let broken_link = root.join("sub/broken_link");
+    std::os::unix::fs::symlink(root.join("sub/nonexistent"), &broken_link).unwrap();
+    assert!(cordis_fs::canonicalize_best_effort(&broken_link).is_none());
+  }
+  let dir_err = cordis_fs::write_file_atomic_nofollow(&root.join("sub"), b"x", 0o600, "secret key", true).unwrap_err();
+  assert!(dir_err.contains("refusing to overwrite directory secret key"), "unexpected error: {dir_err}");
+}

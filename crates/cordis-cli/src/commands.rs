@@ -532,28 +532,29 @@ pub fn run_wit_for_world_output(version: &str, world: &str, out_path: Option<&st
   write_file_atomic(path, content.as_bytes(), "WIT")?;
   Ok(CommandOutput::Status(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len())))
 }
+macro_rules! require_json {
+  ($cmd:literal, $unused:expr, $body:expr) => {{
+    #[cfg(feature = "json")]
+    {
+      $body
+    }
+    #[cfg(not(feature = "json"))]
+    {
+      let _ = $unused;
+      Err(concat!("`", $cmd, "` requires the `json` feature").into())
+    }
+  }};
+}
 pub fn run_schema_output(service: Option<&str>, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  #[cfg(feature = "json")]
-  return emit_schema_command_output(export_config_json_schema(service)?, out_path);
-  #[cfg(not(feature = "json"))]
-  {
-    let _ = (service, out_path);
-    Err("`cordis schema` requires the `json` feature".into())
-  }
+  require_json!("cordis schema", (service, out_path), emit_schema_command_output(export_config_json_schema(service)?, out_path))
 }
 pub fn run_schema_file_output(schema_path: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  #[cfg(feature = "json")]
-  {
+  require_json!("cordis schema --schema", (schema_path, out_path), {
     let path = Path::new(schema_path);
     let bytes = read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?;
     let schema: SchemaType = serde_json::from_slice(&bytes).map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
     emit_schema_command_output(export_schema_type_json_schema(&schema, path.file_stem().and_then(|s| s.to_str()), None)?, out_path)
-  }
-  #[cfg(not(feature = "json"))]
-  {
-    let _ = (schema_path, out_path);
-    Err("`cordis schema --schema` requires the `json` feature".into())
-  }
+  })
 }
 pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, String> {
   match action {
@@ -568,23 +569,17 @@ pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, Str
     ManifestAction::Inspect { path, json } => {
       let m = load_wasm_manifest_file(Path::new(path))?;
       if *json {
-        #[cfg(feature = "json")]
-        return serde_json::to_string_pretty(&m).map(CommandOutput::Payload).map_err(|e| e.to_string());
-        #[cfg(not(feature = "json"))]
-        return Err("`cordis manifest inspect --json` requires the `json` feature".into());
+        return require_json!("cordis manifest inspect --json", &m, serde_json::to_string_pretty(&m).map(CommandOutput::Payload).map_err(|e| e.to_string()));
       }
       Ok(CommandOutput::Payload(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject)))
     }
     ManifestAction::Validate { path, json } => {
       let m = load_wasm_manifest_file(Path::new(path))?;
       if *json {
-        #[cfg(feature = "json")]
-        {
+        return require_json!("cordis manifest validate --json", (path, &m), {
           priv_structs! { #[derive(serde::Serialize)] struct ValidManifest<'a> { path: &'a str, name: &'a str, valid: bool } }
-          return serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map(CommandOutput::Payload).map_err(|e| e.to_string());
-        }
-        #[cfg(not(feature = "json"))]
-        return Err("`cordis manifest validate --json` requires the `json` feature".into());
+          serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map(CommandOutput::Payload).map_err(|e| e.to_string())
+        });
       }
       Ok(CommandOutput::Status(format!("OK: valid WASM manifest {path} ({})", m.name)))
     }

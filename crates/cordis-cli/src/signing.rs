@@ -4,7 +4,7 @@ use crate::{
   decode_postcard, encode_postcard, ensure, read_bounded_bytes,
   wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file},
 };
-use cordis_fs::{SafeOpenOptions, open_file_leaf_nofollow, parent_dir_or_dot};
+use cordis_fs::{SafeOpenOptions, open_file_leaf_nofollow};
 use cordis_integrity::{Blake3Hash, IntegrityLedger, KeyRoles, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, PostcardCodec as _, TrustStore, Zeroizing};
 use cordis_package_wasm::{
   WasmPluginManifest, decode_wasm_envelope, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact, validate_wasm_component_header, verify_wasm_envelope,
@@ -58,7 +58,6 @@ fns! {
   }
   impl KeygenRole { pub const fn to_key_roles(self) -> KeyRoles { [KeyRoles::OPERATIONAL, KeyRoles::WASM_PLUGIN, KeyRoles::CHECKPOINT, KeyRoles::ROOT][self as usize] } }
   impl WasmSigVerifyError { pub(crate) fn message(&self) -> &str { match self { Self::MissingSignature(m) | Self::InvalidSignatureEnvelope(m) | Self::SignatureIo(m) | Self::VerificationFailed(m) => m } } }
-  impl Drop for TempFileGuard<'_> { fn drop(&mut self) { (!self.committed).then(|| self.parent.remove_file(&self.name)); } }
   pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> { let t = raw.trim(); SUPPORTED_WIT_WORLDS.iter().copied().find(|&w| w == t).ok_or_else(|| format!("unsupported WIT world \"{t}\" (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))) }
   pub(crate) fn resolve_wasm_plugin_name_with_manifest(wasm_path: &Path, explicit_override: Option<&str>, manifest: Option<&WasmPluginManifest>, explicit_id: Option<&str>) -> Option<String> { [explicit_override, manifest.map(|m| m.name.as_str()), explicit_id, wasm_path.file_stem().and_then(|s| s.to_str())].into_iter().flatten().map(str::trim).find(|s| !s.is_empty()).map(String::from) }
   pub fn validate_secret_key_permissions(path: &Path) -> Result<(), String> { open_secret_key_checked(path).map(|_| ()) }
@@ -251,48 +250,6 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
   let (signature_path, env) = (verified.signature_path, verified.envelope);
   Ok(VerifyWasmOutput { wasm_path: wp, signature_path, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
 }
-priv_structs! { struct TempFileGuard<'a> { parent: &'a cordis_fs::CapDir, name: String, committed: bool } }
 fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
-  use std::io::{ErrorKind, Write};
-  let leaf = p.file_name().ok_or_else(|| format!("create {lbl}: path {} has no file name", p.display()))?;
-  let parent_dir = cordis_fs::create_dir_all_leaf_nofollow(parent_dir_or_dot(p), None).map_err(|e| format!("create parent dir for {lbl}: {e}"))?;
-  let check_target = |dir: &cordis_fs::CapDir| -> std::result::Result<(), String> {
-    match dir.symlink_metadata(leaf) {
-      Ok(m) if m.file_type().is_symlink() => Err(format!("refusing to overwrite symlink {lbl} {}", p.display())),
-      Ok(m) if m.is_dir() => Err(format!("refusing to overwrite directory {lbl} {}", p.display())),
-      Ok(_) if !force => Err(format!("refusing to overwrite existing {lbl} {} without --force", p.display())),
-      Ok(_) => Ok(()),
-      Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-      Err(e) => Err(format!("inspect {lbl}: {e}")),
-    }
-  };
-  check_target(&parent_dir)?;
-  let mut r = [0u8; 16];
-  getrandom::fill(&mut r).map_err(|e| format!("CSPRNG failed: {e}"))?;
-  let tmp_name = format!(".{}.tmp.{}", leaf.to_str().unwrap_or("key"), cordis_integrity::codec::encode_hex_lower(&r));
-  let mut f = cordis_fs::open_file_nofollow_in_dir(&parent_dir, Path::new(&tmp_name), cordis_fs::SafeOpenOptions::write_create_new().with_mode(mode)).map_err(|e| format!("create temp key: {e}"))?;
-  let mut guard = TempFileGuard { parent: &parent_dir, name: tmp_name, committed: false };
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::PermissionsExt;
-    f.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777)).map_err(|e| format!("set permissions for {lbl}: {e}"))?;
-  }
-  f.write_all(b).and_then(|()| f.flush()).and_then(|()| f.sync_all()).map_err(|e| format!("write {lbl}: {e}"))?;
-  drop(f);
-  if !force {
-    match parent_dir.hard_link(&guard.name, &parent_dir, leaf) {
-      Ok(()) => {
-        let _ = parent_dir.remove_file(&guard.name);
-        guard.committed = true;
-        return Ok(());
-      }
-      Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(format!("refusing to overwrite existing {lbl} {} without --force", p.display())),
-      Err(e) if e.kind() != ErrorKind::Unsupported => return Err(format!("replace {lbl}: {e}")),
-      Err(_) => {}
-    }
-  }
-  check_target(&parent_dir)?;
-  parent_dir.rename(&guard.name, &parent_dir, leaf).map_err(|e| format!("replace {lbl}: {e}"))?;
-  guard.committed = true;
-  Ok(())
+  cordis_fs::write_file_atomic_nofollow(p, b, mode, lbl, force)
 }

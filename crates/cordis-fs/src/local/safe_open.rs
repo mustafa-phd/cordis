@@ -235,10 +235,13 @@ pub fn open_leaf_nofollow_in_dir(dir: &CapDir, name: &OsStr, opts: SafeOpenOptio
   let m = file.metadata()?;
   if m.file_type().is_symlink() || !m.is_file() { Err(invalid(format!("path {} is not a regular file", Path::new(name).display()))) } else { Ok(file) }
 }
+pub(super) fn open_ambient_nofollow(path: &Path, allow_temp_prefix: bool, create: Option<Option<u32>>) -> io::Result<CapDir> {
+  let (base, comps) = split_anchor_comps(path, allow_temp_prefix, "directory path cannot be empty")?;
+  walk_dirs_nofollow(open_ambient_dir(&base)?, &comps, create)
+}
 /// Opens or creates a directory without following symlink components.
 pub fn create_dir_all_nofollow(path: &Path, allow_temp_prefix: bool) -> io::Result<CapDir> {
-  let (base, comps) = split_anchor_comps(path, allow_temp_prefix, "directory path cannot be empty")?;
-  walk_dirs_nofollow(open_ambient_dir(&base)?, &comps, Some(None)).map_err(|e| map_integrity_err(e, path.as_os_str()))
+  open_ambient_nofollow(path, allow_temp_prefix, Some(None)).map_err(|e| map_integrity_err(e, path.as_os_str()))
 }
 /// Opens a regular file inside a pinned [`CapDir`] with `O_NOFOLLOW | O_NONBLOCK` (Unix)
 /// or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows).

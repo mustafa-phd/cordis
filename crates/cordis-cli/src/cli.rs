@@ -341,8 +341,22 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
-fn levenshtein_dp<'a, T: Eq>(a: &[T], b: &[T], mut prev: &'a mut [usize], mut curr: &'a mut [usize], max_d: usize) -> usize {
+fn levenshtein_bounded<T: Eq>(a: &[T], b: &[T], max_d: usize) -> usize {
+  if a.is_empty() || b.is_empty() {
+    return a.len().max(b.len());
+  }
+  if a.len().abs_diff(b.len()) > max_d {
+    return max_d + 1;
+  }
   let m = b.len();
+  let mut stack = [0usize; 128];
+  let mut heap = Vec::new();
+  let (mut prev, mut curr) = if m < 64 {
+    stack.split_at_mut(64)
+  } else {
+    heap.resize((m + 1) * 2, 0);
+    heap.split_at_mut(m + 1)
+  };
   prev.iter_mut().enumerate().take(m + 1).for_each(|(j, s)| *s = j);
   for (i, ca) in a.iter().enumerate() {
     curr[0] = i + 1;
@@ -357,22 +371,6 @@ fn levenshtein_dp<'a, T: Eq>(a: &[T], b: &[T], mut prev: &'a mut [usize], mut cu
     std::mem::swap(&mut prev, &mut curr);
   }
   prev[m]
-}
-fn levenshtein_bounded<T: Eq>(a: &[T], b: &[T], max_d: usize) -> usize {
-  if a.is_empty() || b.is_empty() {
-    return a.len().max(b.len());
-  }
-  if a.len().abs_diff(b.len()) > max_d {
-    return max_d + 1;
-  }
-  let m = b.len();
-  if m < 64 {
-    let (mut p, mut c) = ([0usize; 64], [0usize; 64]);
-    levenshtein_dp(a, b, &mut p, &mut c, max_d)
-  } else {
-    let (mut p, mut c) = (vec![0; m + 1], vec![0; m + 1]);
-    levenshtein_dp(a, b, &mut p, &mut c, max_d)
-  }
 }
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
   let (mut cap, ascii, mut best) = ((input.len() / 2).clamp(1, 3), input.is_ascii(), None::<(usize, &'a str)>);
@@ -840,18 +838,18 @@ mod rt {
     };
     #[cfg(not(all(feature = "json", feature = "builder")))]
     let _ = (&text, &out);
-    if ext.eq_ignore_ascii_case("json") {
-      #[cfg(feature = "json")]
-      return push_map(out, serde_json::from_str(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?);
-      #[cfg(not(feature = "json"))]
-      return Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")));
+    macro_rules! parse_var_fmt {
+      ($ext_lit:literal, $feat:literal, $lbl:literal, $parse:expr) => {
+        if ext.eq_ignore_ascii_case($ext_lit) {
+          #[cfg(feature = $feat)]
+          return push_map(out, $parse(&text).map_err(|e| syn(cmd, format!("invalid {} in `--variable` file `{trimmed}`: {e}", $lbl)))?);
+          #[cfg(not(feature = $feat))]
+          return Err(syn(cmd, format!("`--variable` {} file `{trimmed}` requires the `{}` feature", $lbl, $feat)));
+        }
+      };
     }
-    if ext.eq_ignore_ascii_case("toml") {
-      #[cfg(feature = "builder")]
-      return push_map(out, toml::from_str(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?);
-      #[cfg(not(feature = "builder"))]
-      return Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")));
-    }
+    parse_var_fmt!("json", "json", "JSON", serde_json::from_str);
+    parse_var_fmt!("toml", "builder", "TOML", toml::from_str);
     Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`")))
   }
   fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
@@ -909,34 +907,29 @@ mod rt {
     }
     (c.daemon.enabled, c.watch, c.allow_unsigned_wasm, c.allow_loopback_http) =
       (c.daemon.enabled | p.fl("daemon"), c.watch | p.fl("watch"), c.allow_unsigned_wasm | p.fl("allow-unsigned-wasm"), c.allow_loopback_http | p.fl("allow-loopback-http"));
-    c.log_level = p.opt("log-level").map(|l| validate_log_level_directive(l).map_err(|e| syn(cmd, format!("invalid log level `{l}`: {e}")))).transpose()?.or(c.log_level);
-    c.log_format = p
-      .opt("log-format")
-      .map(|f| match f.to_ascii_lowercase().as_str() {
-        "pretty" | "text" => Ok(OutputFormat::Pretty),
-        "json" => Ok(OutputFormat::Json),
-        _ => Err(syn(cmd, format_invalid_choice("invalid log format", f, LF.values, ""))),
-      })
-      .transpose()?
-      .or(c.log_format);
+    fn map_opt<T>(p: &Parsed<'_>, cmd: &str, flag: &str, cur: Option<T>, f: impl FnOnce(&str, &str) -> Result<T, CliError>) -> Result<Option<T>, CliError> {
+      Ok(p.opt(flag).map(|v| f(cmd, v)).transpose()?.or(cur))
+    }
+    c.log_level = map_opt(p, cmd, "log-level", c.log_level, |cmd, l| validate_log_level_directive(l).map_err(|e| syn(cmd, format!("invalid log level `{l}`: {e}"))))?;
+    c.log_format = map_opt(p, cmd, "log-format", c.log_format, |cmd, f| match f.to_ascii_lowercase().as_str() {
+      "pretty" | "text" => Ok(OutputFormat::Pretty),
+      "json" => Ok(OutputFormat::Json),
+      _ => Err(syn(cmd, format_invalid_choice("invalid log format", f, LF.values, ""))),
+    })?;
     c.log_file = p.sopt("log-file").or(c.log_file);
-    c.log_rotate = p.opt("log-rotate").map(|r| validate_log_rotate_spec(r).map_err(|e| syn(cmd, e))).transpose()?.or(c.log_rotate);
-    c.log_max_files = p.opt("log-max-files").map(|mf| posint(cmd, "log-max-files", mf)).transpose()?.or(c.log_max_files);
+    c.log_rotate = map_opt(p, cmd, "log-rotate", c.log_rotate, |cmd, r| validate_log_rotate_spec(r).map_err(|e| syn(cmd, e)))?;
+    c.log_max_files = map_opt(p, cmd, "log-max-files", c.log_max_files, |cmd, mf| posint(cmd, "log-max-files", mf))?;
     ensure(!(c.log_file.as_deref().is_none_or(|f| f.trim().is_empty()) && (c.log_rotate.is_some() || c.log_max_files.is_some())), || {
       syn(cmd, "`--log-rotate` and `--log-max-files` require `--log-file`")
     })?;
     let trim_opt = |flag: &str, msg: &str| p.opt(flag).map(|raw| Some(raw.trim()).filter(|t| !t.is_empty()).map(str::to_owned).ok_or_else(|| syn(cmd, msg))).transpose();
     c.ledger_out = trim_opt("ledger-out", "`--ledger-out` requires a non-empty file path")?.or(c.ledger_out);
-    c.wasm_profile = p
-      .opt("wasm-profile")
-      .map(|pr| match pr.to_ascii_lowercase().as_str() {
-        "minimal" | "strict" => Ok(WasmResourceProfile::Minimal),
-        "standard" | "balanced" => Ok(WasmResourceProfile::Standard),
-        "polyglot" | "permissive" => Ok(WasmResourceProfile::Polyglot),
-        _ => Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, ""))),
-      })
-      .transpose()?
-      .or(c.wasm_profile);
+    c.wasm_profile = map_opt(p, cmd, "wasm-profile", c.wasm_profile, |cmd, pr| match pr.to_ascii_lowercase().as_str() {
+      "minimal" | "strict" => Ok(WasmResourceProfile::Minimal),
+      "standard" | "balanced" => Ok(WasmResourceProfile::Standard),
+      "polyglot" | "permissive" => Ok(WasmResourceProfile::Polyglot),
+      _ => Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, ""))),
+    })?;
     c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
     c.wasm_manifests.extend(p.vals_iter("wasm-manifest").map(str::to_owned));
     c.wasm_inject.extend(p.vals_iter("wasm-inject").map(str::to_owned));
