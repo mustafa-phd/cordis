@@ -2,12 +2,11 @@ use crate::{
   context::Context,
   fiber::{Fiber, FiberInner},
   service::Service,
-  utils::{AnyArc, CoreError, FastMap, hash_str_const, lock::read, pack_short_name},
+  utils::{AnyArc, CoreError, FastMap, lock::read},
 };
 use serde::{Deserialize, Serialize};
 use std::{
   any::{Any, type_name},
-  borrow::Cow,
   sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
@@ -41,8 +40,8 @@ impl_default_new!(RealmId);
 
 pub(super) struct InterceptLink {
   pub(super) parent: Option<Arc<InterceptLink>>,
-  pub(super) name: Cow<'static, str>,
   pub(super) value: AnyArc,
+  pub(super) depth: usize,
 }
 impl Drop for InterceptLink {
   fn drop(&mut self) {
@@ -542,8 +541,9 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, q: AdmQuery<'_>) -> AdmR
   });
   res
 }
-pub(super) fn check_admission(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)> {
+#[inline]
+pub(super) fn check_admission_hashed(ctx: &Context, name: &str, name_hash: u64, packed: Option<(u8, [u64; 3])>) -> Option<(Option<Fiber>, bool)> {
   let (realm, iso_ver) = ctx.realm_and_version(name);
-  let res = resolve_admission_hashed(ctx, name, hash_str_const(name), pack_short_name(name), realm, iso_ver);
+  let res = resolve_admission_hashed(ctx, name, name_hash, packed, realm, iso_ver);
   res.as_ref(ctx.fiber()).map(|(af, opt)| (af.cloned(), opt))
 }
