@@ -1879,3 +1879,46 @@ fn unicode_whitespace_fragment_ids_and_sanitize_url_slice() {
   assert_eq!(sanitize_url_slice("//evil.example/x"), "about:blank");
   assert_eq!(sanitize_url_slice("/\\evil.example/x"), "about:blank");
 }
+
+#[test]
+fn write_escaped_empty_buffer_192_byte_threshold_and_capacity_boundaries() {
+  for len in [1, 16, 191, 192, 193, 512] {
+    let mut text_in = "a".repeat(len);
+    text_in.replace_range(len - 1..len, "&");
+    let text_expected = format!("{}&amp;", "a".repeat(len - 1));
+
+    // Pre-allocated empty buffer with exact max_len capacity (hits Vec<u8> fast path for len <= 192, String SWAR for len > 192)
+    let mut buf = String::with_capacity(len * 5);
+    write_escaped_text(&text_in, &mut buf);
+    assert_eq!(buf, text_expected, "text exact-cap mismatch for len={len}");
+
+    // Empty buffer with insufficient capacity (must fall through to String SWAR loop cleanly)
+    let mut under_cap = String::with_capacity(len);
+    write_escaped_text(&text_in, &mut under_cap);
+    assert_eq!(under_cap, text_expected, "text under-cap mismatch for len={len}");
+
+    // Zero-capacity empty buffer
+    let mut zero_cap = String::new();
+    write_escaped_text(&text_in, &mut zero_cap);
+    assert_eq!(zero_cap, text_expected, "text zero-cap mismatch for len={len}");
+
+    let mut attr_in = "b".repeat(len);
+    attr_in.replace_range(0..1, "'");
+    if len > 1 {
+      attr_in.replace_range(len - 1..len, "\"");
+    }
+    let attr_expected = if len == 1 { "&#39;".to_owned() } else { format!("&#39;{}&quot;", "b".repeat(len - 2)) };
+
+    let mut abuf = String::with_capacity(len * 6);
+    write_escaped_attr(&attr_in, &mut abuf);
+    assert_eq!(abuf, attr_expected, "attr exact-cap mismatch for len={len}");
+
+    let mut a_under = String::with_capacity(len * 6 - 1);
+    write_escaped_attr(&attr_in, &mut a_under);
+    assert_eq!(a_under, attr_expected, "attr under-cap mismatch for len={len}");
+
+    let mut a_zero = String::new();
+    write_escaped_attr(&attr_in, &mut a_zero);
+    assert_eq!(a_zero, attr_expected, "attr zero-cap mismatch for len={len}");
+  }
+}

@@ -449,21 +449,23 @@ enum TagScanStop {
 
 #[inline(always)]
 fn find_close_quote<const STOP_LT: bool>(b: &[u8], start: usize, q: u8) -> Option<usize> {
-  let rest = &b[start..];
-  if STOP_LT { memchr2(b'<', q, rest).filter(|&rel| rest[rel] == q).map(|rel| start + rel) } else { memchr(q, rest).map(|rel| start + rel) }
+  if STOP_LT {
+    let rest = &b[start..];
+    memchr2(b'<', q, rest).filter(|&rel| rest[rel] == q).map(|rel| start + rel)
+  } else {
+    find_quote_fast(b, start, q)
+  }
 }
 
 #[inline(always)]
 fn find_tag_delim<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8], p: usize) -> Option<usize> {
-  let rest = &b[p..];
-  let rel = if STOP_LT {
-    memchr3(b'>', b'<', b'=', rest)
+  if STOP_LT {
+    memchr3(b'>', b'<', b'=', &b[p..]).map(|r| p + r)
   } else if STOP_BRACE {
-    memchr3(b'>', b'=', b'{', rest)
+    memchr3(b'>', b'=', b'{', &b[p..]).map(|r| p + r)
   } else {
-    memchr2(b'>', b'=', rest)
-  };
-  rel.map(|r| p + r)
+    find_gt_or_eq_fast(b, p)
+  }
 }
 
 #[inline(always)]
@@ -544,24 +546,17 @@ pub enum TagOpenError {
   UnclosedTag,
 }
 
-const SWAR_LO: u64 = 0x0101_0101_0101_0101;
-const SWAR_HI: u64 = 0x8080_8080_8080_8080;
-
 #[inline(always)]
 fn find_gt_or_eq_fast(b: &[u8], p: usize) -> Option<usize> {
   let rest = &b[p..];
   if rest.len() >= 16 {
     let w0 = u64::from_le_bytes([rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7]]);
-    let x1 = w0 ^ 0x3D3D_3D3D_3D3D_3D3D;
-    let x2 = w0 ^ 0x3E3E_3E3E_3E3E_3E3E;
-    let m0 = ((x1.wrapping_sub(SWAR_LO) & !x1) | (x2.wrapping_sub(SWAR_LO) & !x2)) & SWAR_HI;
+    let m0 = has_zero_byte(w0 ^ 0x3D3D_3D3D_3D3D_3D3D) | has_zero_byte(w0 ^ 0x3E3E_3E3E_3E3E_3E3E);
     if m0 != 0 {
       return Some(p + first_mask_offset(m0));
     }
     let w1 = u64::from_le_bytes([rest[8], rest[9], rest[10], rest[11], rest[12], rest[13], rest[14], rest[15]]);
-    let y1 = w1 ^ 0x3D3D_3D3D_3D3D_3D3D;
-    let y2 = w1 ^ 0x3E3E_3E3E_3E3E_3E3E;
-    let m1 = ((y1.wrapping_sub(SWAR_LO) & !y1) | (y2.wrapping_sub(SWAR_LO) & !y2)) & SWAR_HI;
+    let m1 = has_zero_byte(w1 ^ 0x3D3D_3D3D_3D3D_3D3D) | has_zero_byte(w1 ^ 0x3E3E_3E3E_3E3E_3E3E);
     if m1 != 0 {
       return Some(p + 8 + first_mask_offset(m1));
     }
@@ -574,16 +569,14 @@ fn find_gt_or_eq_fast(b: &[u8], p: usize) -> Option<usize> {
 fn find_quote_fast(b: &[u8], start: usize, q: u8) -> Option<usize> {
   let rest = &b[start..];
   if rest.len() >= 16 {
-    let q_splat = SWAR_LO * u64::from(q);
+    let q_splat = u64::from_ne_bytes([q; 8]);
     let w0 = u64::from_le_bytes([rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7]]);
-    let x0 = w0 ^ q_splat;
-    let m0 = x0.wrapping_sub(SWAR_LO) & !x0 & SWAR_HI;
+    let m0 = has_zero_byte(w0 ^ q_splat);
     if m0 != 0 {
       return Some(start + first_mask_offset(m0));
     }
     let w1 = u64::from_le_bytes([rest[8], rest[9], rest[10], rest[11], rest[12], rest[13], rest[14], rest[15]]);
-    let x1 = w1 ^ q_splat;
-    let m1 = x1.wrapping_sub(SWAR_LO) & !x1 & SWAR_HI;
+    let m1 = has_zero_byte(w1 ^ q_splat);
     if m1 != 0 {
       return Some(start + 8 + first_mask_offset(m1));
     }
@@ -593,83 +586,7 @@ fn find_quote_fast(b: &[u8], start: usize, q: u8) -> Option<usize> {
 }
 
 #[inline(always)]
-fn scan_tag_open_no_brace(s: &str) -> Result<(&str, &str, bool), TagOpenError> {
-  let b = s.as_bytes();
-  let (mut p, mut st) = (0usize, 0u8);
-  while p < b.len() {
-    let c = b[p];
-    if c == b'>' {
-      return Ok((&s[..p], &s[p + 1..], false));
-    }
-    if c.is_ascii_whitespace() {
-      p += 1;
-      st = 1;
-      break;
-    }
-    if c == b'/' {
-      break;
-    }
-    p += 1;
-  }
-  while p < b.len() {
-    let Some(pos) = find_gt_or_eq_fast(b, p) else {
-      return Err(TagOpenError::UnclosedTag);
-    };
-    if b[pos] == b'>' {
-      let self_closing = if pos > p && b[pos - 1] != b'/' { false } else { is_self_closing_before_gt(st, &b[p..pos]) };
-      let end = if self_closing { pos - 1 } else { pos };
-      return Ok((&s[..end], &s[pos + 1..], self_closing));
-    }
-    if matches!(st, 1..=3) && pos > p && b[pos - 1] > b'/' && pos + 1 < b.len() {
-      let q = b[pos + 1];
-      if q == b'"' || q == b'\'' {
-        let Some(q_pos) = find_quote_fast(b, pos + 2, q) else {
-          return Err(TagOpenError::UnclosedQuote(pos + 1));
-        };
-        st = 1;
-        p = q_pos + 1;
-        continue;
-      }
-    }
-    st = if matches!(st, 1..=3) && pos > p && !b[pos - 1].is_ascii_whitespace() && b[pos - 1] != b'/' { 4 } else { step_tag_attr_state(advance_tag_state_no_eq(st, &b[p..pos]), b'=') };
-    p = pos + 1;
-    if st == 4 {
-      if p >= b.len() {
-        return Err(TagOpenError::UnclosedTag);
-      }
-      if b[p].is_ascii_whitespace() {
-        p += 1;
-        while p < b.len() && b[p].is_ascii_whitespace() {
-          p += 1;
-        }
-        if p >= b.len() {
-          return Err(TagOpenError::UnclosedTag);
-        }
-      }
-      match b[p] {
-        c @ (b'"' | b'\'') => {
-          let Some(q_rel) = memchr(c, &b[p + 1..]) else {
-            return Err(TagOpenError::UnclosedQuote(p));
-          };
-          st = 1;
-          p += q_rel + 2;
-        }
-        b'>' => return Ok((&s[..p], &s[p + 1..], false)),
-        _ => {
-          st = 5;
-          p += 1;
-        }
-      }
-    }
-  }
-  Err(TagOpenError::UnclosedTag)
-}
-
-#[inline(always)]
 fn scan_tag_open_inner<const HAS_BRACE: bool>(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> {
-  if !HAS_BRACE {
-    return scan_tag_open_no_brace(s);
-  }
   let b = s.as_bytes();
   let (mut p, mut st) = (0usize, 0u8);
   while p < b.len() {

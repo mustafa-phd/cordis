@@ -1086,10 +1086,12 @@ impl Eval<'_> {
           }
           let field = prog.pool_str(field_off, field_len);
           let mode = self.write_mode(ctx);
-          if !BATCHED && let Some((k, v)) = env.single_unschematized_prop() {
+          if let Some((k, v)) = env.single_unschematized_prop() {
             if check_props_key && k == "props" {
-              self.budget.check_depth(1, sp)?;
-              self.budget.charge_fuel(1, sp)?;
+              if !BATCHED {
+                self.budget.check_depth(1, sp)?;
+                self.budget.charge_fuel(1, sp)?;
+              }
               let res = FastVal::from_borrowed(v).field(field, sp)?;
               write_fast_val(&res, self.budget, sp, out.out, mode)?;
             } else if k == field {
@@ -1414,64 +1416,8 @@ impl Eval<'_> {
             self.eval_child(child, child_path, Props::Empty, slot_scope.as_ref(), out)?;
           } else if let [(ko, kl, v)] = comp_props {
             let k = prog.pool_str(*ko, *kl);
-            match v {
-              FastPropArg::Static(s) => self.eval_child(child, child_path, Props::Single(k, s), slot_scope.as_ref(), out)?,
-              FastPropArg::Local { slot, span } => {
-                let sp = prog.span(*span);
-                self.budget.check_depth(1, sp)?;
-                self.budget.charge_fuel(1, sp)?;
-                match slot_slice.get(*slot as usize).copied().unwrap_or(SlotVal::Empty) {
-                  SlotVal::Ref(tv) => self.eval_child(child, child_path, Props::Single(k, tv), slot_scope.as_ref(), out)?,
-                  SlotVal::Int(n) => {
-                    let tv = TemplateValue::Int(n);
-                    self.eval_child(child, child_path, Props::Single(k, &tv), slot_scope.as_ref(), out)?;
-                  }
-                  SlotVal::Empty => self.eval_child(child, child_path, Props::Single(k, &TemplateValue::Null), slot_scope.as_ref(), out)?,
-                }
-              }
-              FastPropArg::LocalField { slot, field_off, field_len, span } => {
-                let sp = prog.span(*span);
-                self.budget.check_depth(2, sp)?;
-                self.budget.charge_fuel(2, sp)?;
-                let field = prog.pool_str(*field_off, *field_len);
-                match slot_slice.get(*slot as usize).copied().unwrap_or(SlotVal::Empty) {
-                  SlotVal::Ref(TemplateValue::Map(m)) => {
-                    let tv = m.get(field).unwrap_or(&TemplateValue::Null);
-                    self.eval_child(child, child_path, Props::Single(k, tv), slot_scope.as_ref(), out)?;
-                  }
-                  SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => {
-                    self.eval_child(child, child_path, Props::Single(k, &TemplateValue::Null), slot_scope.as_ref(), out)?;
-                  }
-                  SlotVal::Ref(tv) => {
-                    let res = FastVal::from_local(tv).field(field, sp)?.into_cow();
-                    self.eval_child(child, child_path, Props::Single(k, res.as_ref()), slot_scope.as_ref(), out)?;
-                  }
-                  SlotVal::Int(n) => {
-                    let res = FastVal::Int(n).field(field, sp)?.into_cow();
-                    self.eval_child(child, child_path, Props::Single(k, res.as_ref()), slot_scope.as_ref(), out)?;
-                  }
-                }
-              }
-              FastPropArg::PropField { field_off, field_len, check_props_key, span } => {
-                let sp = prog.span(*span);
-                self.budget.check_depth(1, sp)?;
-                self.budget.charge_fuel(1, sp)?;
-                let field = prog.pool_str(*field_off, *field_len);
-                if *check_props_key && let Some(pv) = env.get_prop("props") {
-                  self.budget.check_depth(1, sp)?;
-                  self.budget.charge_fuel(1, sp)?;
-                  let res = FastVal::from_borrowed(pv).field(field, sp)?.into_cow();
-                  self.eval_child(child, child_path, Props::Single(k, res.as_ref()), slot_scope.as_ref(), out)?;
-                } else {
-                  let tv = env.get_prop(field).unwrap_or(&TemplateValue::Null);
-                  self.eval_child(child, child_path, Props::Single(k, tv), slot_scope.as_ref(), out)?;
-                }
-              }
-              FastPropArg::Expr { prog_idx, span } => {
-                let val = eval_expr_prog(prog, *prog_idx, env, self.ctx.hosts, self.budget, prog.span(*span), false)?.into_cow();
-                self.eval_child(child, child_path, Props::Single(k, val.as_ref()), slot_scope.as_ref(), out)?;
-              }
-            }
+            let val = self.resolve_fast_prop_arg(prog, v, env, slot_slice)?;
+            self.eval_child(child, child_path, Props::Single(k, val.as_ref()), slot_scope.as_ref(), out)?;
           } else {
             self.exec_component_multi_props(prog, comp_props, env, slot_slice, child, child_path, slot_scope.as_ref(), out)?;
           }
@@ -1479,6 +1425,51 @@ impl Eval<'_> {
       }
     }
     Ok(())
+  }
+  #[inline]
+  fn resolve_fast_prop_arg<'a, 'e>(&mut self, prog: &'a ExecProgram, arg: &'a FastPropArg, env: &'e EvalEnv<'a, 'e>, slot_slice: &'e [SlotVal<'e>]) -> Result<Cow<'e, TemplateValue>, TemplateError>
+  where
+    'a: 'e,
+  {
+    match arg {
+      FastPropArg::Static(s) => Ok(Cow::Borrowed(s)),
+      FastPropArg::Local { slot, span } => {
+        let sp = prog.span(*span);
+        self.budget.check_depth(1, sp)?;
+        self.budget.charge_fuel(1, sp)?;
+        Ok(match slot_slice.get(*slot as usize).copied().unwrap_or(SlotVal::Empty) {
+          SlotVal::Ref(tv) => Cow::Borrowed(tv),
+          SlotVal::Int(n) => Cow::Owned(TemplateValue::Int(n)),
+          SlotVal::Empty => Cow::Borrowed(&TemplateValue::Null),
+        })
+      }
+      FastPropArg::LocalField { slot, field_off, field_len, span } => {
+        let sp = prog.span(*span);
+        self.budget.check_depth(2, sp)?;
+        self.budget.charge_fuel(2, sp)?;
+        let field = prog.pool_str(*field_off, *field_len);
+        match slot_slice.get(*slot as usize).copied().unwrap_or(SlotVal::Empty) {
+          SlotVal::Ref(TemplateValue::Map(m)) => Ok(Cow::Borrowed(m.get(field).unwrap_or(&TemplateValue::Null))),
+          SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => Ok(Cow::Borrowed(&TemplateValue::Null)),
+          SlotVal::Ref(tv) => Ok(FastVal::from_local(tv).field(field, sp)?.into_cow()),
+          SlotVal::Int(n) => Ok(FastVal::Int(n).field(field, sp)?.into_cow()),
+        }
+      }
+      FastPropArg::PropField { field_off, field_len, check_props_key, span } => {
+        let sp = prog.span(*span);
+        self.budget.check_depth(1, sp)?;
+        self.budget.charge_fuel(1, sp)?;
+        let field = prog.pool_str(*field_off, *field_len);
+        if *check_props_key && let Some(pv) = env.get_prop("props") {
+          self.budget.check_depth(1, sp)?;
+          self.budget.charge_fuel(1, sp)?;
+          Ok(FastVal::from_borrowed(pv).field(field, sp)?.into_cow())
+        } else {
+          Ok(Cow::Borrowed(env.get_prop(field).unwrap_or(&TemplateValue::Null)))
+        }
+      }
+      FastPropArg::Expr { prog_idx, span } => Ok(eval_expr_prog(prog, *prog_idx, env, self.ctx.hosts, self.budget, prog.span(*span), false)?.into_cow()),
+    }
   }
   #[allow(clippy::too_many_arguments)]
   fn exec_component_multi_props(
@@ -1488,45 +1479,7 @@ impl Eval<'_> {
     let mut cp = InlineMap::new();
     for (ko, kl, v) in props {
       let k = prog.pool_str(*ko, *kl);
-      let val = match v {
-        FastPropArg::Static(s) => Cow::Borrowed(s),
-        FastPropArg::Local { slot, span } => {
-          let sp = prog.span(*span);
-          self.budget.check_depth(1, sp)?;
-          self.budget.charge_fuel(1, sp)?;
-          match slot_slice.get(*slot as usize).copied().unwrap_or(SlotVal::Empty) {
-            SlotVal::Ref(tv) => Cow::Borrowed(tv),
-            SlotVal::Int(n) => Cow::Owned(TemplateValue::Int(n)),
-            SlotVal::Empty => Cow::Borrowed(&TemplateValue::Null),
-          }
-        }
-        FastPropArg::LocalField { slot, field_off, field_len, span } => {
-          let sp = prog.span(*span);
-          self.budget.check_depth(2, sp)?;
-          self.budget.charge_fuel(2, sp)?;
-          let field = prog.pool_str(*field_off, *field_len);
-          match slot_slice.get(*slot as usize).copied().unwrap_or(SlotVal::Empty) {
-            SlotVal::Ref(TemplateValue::Map(m)) => Cow::Borrowed(m.get(field).unwrap_or(&TemplateValue::Null)),
-            SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => Cow::Borrowed(&TemplateValue::Null),
-            SlotVal::Ref(tv) => FastVal::from_local(tv).field(field, sp)?.into_cow(),
-            SlotVal::Int(n) => FastVal::Int(n).field(field, sp)?.into_cow(),
-          }
-        }
-        FastPropArg::PropField { field_off, field_len, check_props_key, span } => {
-          let sp = prog.span(*span);
-          self.budget.check_depth(1, sp)?;
-          self.budget.charge_fuel(1, sp)?;
-          let field = prog.pool_str(*field_off, *field_len);
-          if *check_props_key && let Some(pv) = env.get_prop("props") {
-            self.budget.check_depth(1, sp)?;
-            self.budget.charge_fuel(1, sp)?;
-            FastVal::from_borrowed(pv).field(field, sp)?.into_cow()
-          } else {
-            Cow::Borrowed(env.get_prop(field).unwrap_or(&TemplateValue::Null))
-          }
-        }
-        FastPropArg::Expr { prog_idx, span } => eval_expr_prog(prog, *prog_idx, env, self.ctx.hosts, self.budget, prog.span(*span), false)?.into_cow(),
-      };
+      let val = self.resolve_fast_prop_arg(prog, v, env, slot_slice)?;
       cp.insert(k, val);
     }
     self.eval_child(child, child_path, cp.as_props(), slot_scope, out)
@@ -1735,20 +1688,10 @@ async fn poll_single_async_slot(prod: AsyncSlotProducer, cancel: Option<&Arc<Ato
     return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
   }
   let mut fut = prod();
-  let first = std::future::poll_fn(|cx| {
-    if is_cancelled(cancel) {
-      return Poll::Ready(Some(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))));
-    }
-    match fut.as_mut().poll(cx) {
-      Poll::Ready(res) => {
-        if is_cancelled(cancel) {
-          Poll::Ready(Some(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))))
-        } else {
-          Poll::Ready(Some(res))
-        }
-      }
-      Poll::Pending => Poll::Ready(None),
-    }
+  let first = std::future::poll_fn(|cx| match poll_cancellable(cancel, None, || fut.as_mut().poll(cx)) {
+    Err(err) => Poll::Ready(Some(Err(err))),
+    Ok(Poll::Ready(res)) => Poll::Ready(Some(res)),
+    Ok(Poll::Pending) => Poll::Ready(None),
   })
   .await;
   if let Some(res) = first {
@@ -1762,46 +1705,23 @@ async fn poll_single_async_slot(prod: AsyncSlotProducer, cancel: Option<&Arc<Ato
     };
     if let Some(dur) = timeout {
       let mut sleep = std::pin::pin!(tokio::time::sleep(dur));
-      std::future::poll_fn(|cx| {
-        if is_cancelled(cancel) {
-          return Poll::Ready(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
-        }
-        if let Poll::Ready(r) = fut.as_mut().poll(cx) {
-          return Poll::Ready(if is_cancelled(cancel) { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())) } else { r });
-        }
-        if sleep.as_mut().poll(cx).is_ready() {
-          return Poll::Ready(Err(TemplateError::Render("suspense boundary timed out".into())));
-        }
-        Poll::Pending
+      return std::future::poll_fn(|cx| match poll_cancellable(cancel, None, || fut.as_mut().poll(cx)) {
+        Err(err) => Poll::Ready(Err(err)),
+        Ok(Poll::Ready(res)) => Poll::Ready(res),
+        Ok(Poll::Pending) if sleep.as_mut().poll(cx).is_ready() => Poll::Ready(Err(TemplateError::Render("suspense boundary timed out".into()))),
+        Ok(Poll::Pending) => Poll::Pending,
       })
-      .await
-    } else {
-      std::future::poll_fn(|cx| {
-        if is_cancelled(cancel) {
-          return Poll::Ready(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
-        }
-        match fut.as_mut().poll(cx) {
-          Poll::Ready(r) => Poll::Ready(if is_cancelled(cancel) { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())) } else { r }),
-          Poll::Pending => Poll::Pending,
-        }
-      })
-      .await
+      .await;
     }
   }
   #[cfg(target_arch = "wasm32")]
-  {
-    let _ = opts;
-    std::future::poll_fn(|cx| {
-      if is_cancelled(cancel) {
-        return Poll::Ready(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
-      }
-      match fut.as_mut().poll(cx) {
-        Poll::Ready(r) => Poll::Ready(if is_cancelled(cancel) { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())) } else { r }),
-        Poll::Pending => Poll::Pending,
-      }
-    })
-    .await
-  }
+  let _ = opts;
+  std::future::poll_fn(|cx| match poll_cancellable(cancel, None, || fut.as_mut().poll(cx)) {
+    Err(err) => Poll::Ready(Err(err)),
+    Ok(Poll::Ready(res)) => Poll::Ready(res),
+    Ok(Poll::Pending) => Poll::Pending,
+  })
+  .await
 }
 
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {

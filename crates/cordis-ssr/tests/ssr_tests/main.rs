@@ -428,25 +428,23 @@ const strictAtob = (s) => {
 "#;
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn run_node_vm(js: &str, envs: &[(&str, &str)]) {
+fn run_node_vm_with_args(extra_args: &[&str], js: &str, envs: &[(&str, &str)], label: &str) {
   let script = format!("{JS_VM_HARNESS_PRELUDE}\n{js}");
   let mut cmd = std::process::Command::new("node");
-  cmd.arg("-e").arg(&script);
+  cmd.args(extra_args).arg("-e").arg(&script);
   for &(k, v) in envs {
     cmd.env(k, v);
   }
   let out = cmd.output().expect("spawn node");
-  assert!(out.status.success(), "node VM test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  assert!(out.status.success(), "{label} failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn run_node_vm(js: &str, envs: &[(&str, &str)]) {
+  run_node_vm_with_args(&[], js, envs, "node VM test");
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn run_node_vm_modules(js: &str, envs: &[(&str, &str)]) {
-  let script = format!("{JS_VM_HARNESS_PRELUDE}\n{js}");
-  let mut cmd = std::process::Command::new("node");
-  cmd.arg("--experimental-vm-modules").arg("-e").arg(&script);
-  for &(k, v) in envs {
-    cmd.env(k, v);
-  }
-  let out = cmd.output().expect("spawn node");
-  assert!(out.status.success(), "node VM modules test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  run_node_vm_with_args(&["--experimental-vm-modules"], js, envs, "node VM modules test");
 }
