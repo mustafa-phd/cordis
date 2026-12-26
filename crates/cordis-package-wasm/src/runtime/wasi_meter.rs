@@ -5,10 +5,11 @@ use wasmtime_wasi::{
   clocks::WasiClocksView,
   filesystem::WasiFilesystemView,
   p2::{
-    FsError, FsResult, StreamError, StreamResult,
-    bindings::{cli, clocks, filesystem, io, random},
+    FsError, FsResult, SocketError, SocketResult, StreamError, StreamResult,
+    bindings::{cli, clocks, filesystem, io, random, sockets},
   },
   random::WasiRandomView,
+  sockets::WasiSocketsView,
 };
 
 struct MeteredWasi<'a>(&'a mut WasmStoreState);
@@ -33,6 +34,11 @@ impl MeteredWasi<'_> {
   #[inline]
   fn charge_fs(&self, import_name: &str) -> FsResult<()> {
     self.0.charge_wasi_host_call(import_name).map_err(FsError::trap)
+  }
+
+  #[inline]
+  fn charge_socket(&self, import_name: &str) -> SocketResult<()> {
+    self.0.charge_wasi_host_call(import_name).map_err(SocketError::trap)
   }
 }
 
@@ -493,6 +499,327 @@ impl filesystem::types::HostDirectoryEntryStream for MeteredWasi<'_> {
   }
 }
 
+impl sockets::network::Host for MeteredWasi<'_> {
+  fn convert_error_code(&mut self, err: SocketError) -> wasmtime::Result<sockets::network::ErrorCode> {
+    sockets::network::Host::convert_error_code(&mut self.0.sockets(), err)
+  }
+
+  fn network_error_code(&mut self, err: Resource<io::error::Error>) -> wasmtime::Result<Option<sockets::network::ErrorCode>> {
+    self.charge("wasi:sockets/network.network-error-code")?;
+    sockets::network::Host::network_error_code(&mut self.0.sockets(), err)
+  }
+}
+
+impl sockets::network::HostNetwork for MeteredWasi<'_> {
+  fn drop(&mut self, this: Resource<sockets::network::Network>) -> wasmtime::Result<()> {
+    sockets::network::HostNetwork::drop(&mut self.0.sockets(), this)
+  }
+}
+
+impl sockets::instance_network::Host for MeteredWasi<'_> {
+  fn instance_network(&mut self) -> wasmtime::Result<Resource<sockets::network::Network>> {
+    self.charge("wasi:sockets/instance-network.instance-network")?;
+    sockets::instance_network::Host::instance_network(&mut self.0.sockets())
+  }
+}
+
+impl sockets::ip_name_lookup::Host for MeteredWasi<'_> {
+  fn resolve_addresses(&mut self, network: Resource<sockets::network::Network>, name: String) -> SocketResult<Resource<sockets::ip_name_lookup::ResolveAddressStream>> {
+    self.charge_socket("wasi:sockets/ip-name-lookup.resolve-addresses")?;
+    sockets::ip_name_lookup::Host::resolve_addresses(&mut self.0.sockets(), network, name)
+  }
+}
+
+impl sockets::ip_name_lookup::HostResolveAddressStream for MeteredWasi<'_> {
+  fn resolve_next_address(&mut self, this: Resource<sockets::ip_name_lookup::ResolveAddressStream>) -> SocketResult<Option<sockets::network::IpAddress>> {
+    self.charge_socket("wasi:sockets/ip-name-lookup.resolve-address-stream.resolve-next-address")?;
+    sockets::ip_name_lookup::HostResolveAddressStream::resolve_next_address(&mut self.0.sockets(), this)
+  }
+
+  fn subscribe(&mut self, this: Resource<sockets::ip_name_lookup::ResolveAddressStream>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:sockets/ip-name-lookup.resolve-address-stream.subscribe")?;
+    sockets::ip_name_lookup::HostResolveAddressStream::subscribe(&mut self.0.sockets(), this)
+  }
+
+  async fn drop(&mut self, this: Resource<sockets::ip_name_lookup::ResolveAddressStream>) -> wasmtime::Result<()> {
+    sockets::ip_name_lookup::HostResolveAddressStream::drop(&mut self.0.sockets(), this).await
+  }
+}
+
+impl sockets::tcp_create_socket::Host for MeteredWasi<'_> {
+  fn create_tcp_socket(&mut self, address_family: sockets::network::IpAddressFamily) -> SocketResult<Resource<sockets::tcp::TcpSocket>> {
+    self.charge_socket("wasi:sockets/tcp-create-socket.create-tcp-socket")?;
+    sockets::tcp_create_socket::Host::create_tcp_socket(&mut self.0.sockets(), address_family)
+  }
+}
+
+impl sockets::tcp::Host for MeteredWasi<'_> {}
+
+impl sockets::tcp::HostTcpSocket for MeteredWasi<'_> {
+  async fn start_bind(&mut self, this: Resource<sockets::tcp::TcpSocket>, network: Resource<sockets::network::Network>, local_address: sockets::network::IpSocketAddress) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.start-bind")?;
+    sockets::tcp::HostTcpSocket::start_bind(&mut self.0.sockets(), this, network, local_address).await
+  }
+
+  fn finish_bind(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.finish-bind")?;
+    sockets::tcp::HostTcpSocket::finish_bind(&mut self.0.sockets(), this)
+  }
+
+  fn start_connect(&mut self, this: Resource<sockets::tcp::TcpSocket>, network: Resource<sockets::network::Network>, remote_address: sockets::network::IpSocketAddress) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.start-connect")?;
+    sockets::tcp::HostTcpSocket::start_connect(&mut self.0.sockets(), this, network, remote_address)
+  }
+
+  fn finish_connect(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<(Resource<io::streams::InputStream>, Resource<io::streams::OutputStream>)> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.finish-connect")?;
+    sockets::tcp::HostTcpSocket::finish_connect(&mut self.0.sockets(), this)
+  }
+
+  async fn start_listen(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.start-listen")?;
+    sockets::tcp::HostTcpSocket::start_listen(&mut self.0.sockets(), this).await
+  }
+
+  fn finish_listen(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.finish-listen")?;
+    sockets::tcp::HostTcpSocket::finish_listen(&mut self.0.sockets(), this)
+  }
+
+  fn accept(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<(Resource<sockets::tcp::TcpSocket>, Resource<io::streams::InputStream>, Resource<io::streams::OutputStream>)> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.accept")?;
+    sockets::tcp::HostTcpSocket::accept(&mut self.0.sockets(), this)
+  }
+
+  fn local_address(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<sockets::network::IpSocketAddress> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.local-address")?;
+    sockets::tcp::HostTcpSocket::local_address(&mut self.0.sockets(), this)
+  }
+
+  fn remote_address(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<sockets::network::IpSocketAddress> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.remote-address")?;
+    sockets::tcp::HostTcpSocket::remote_address(&mut self.0.sockets(), this)
+  }
+
+  fn is_listening(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> wasmtime::Result<bool> {
+    self.charge("wasi:sockets/tcp.tcp-socket.is-listening")?;
+    sockets::tcp::HostTcpSocket::is_listening(&mut self.0.sockets(), this)
+  }
+
+  fn address_family(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> wasmtime::Result<sockets::network::IpAddressFamily> {
+    self.charge("wasi:sockets/tcp.tcp-socket.address-family")?;
+    sockets::tcp::HostTcpSocket::address_family(&mut self.0.sockets(), this)
+  }
+
+  fn set_listen_backlog_size(&mut self, this: Resource<sockets::tcp::TcpSocket>, value: u64) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.set-listen-backlog-size")?;
+    sockets::tcp::HostTcpSocket::set_listen_backlog_size(&mut self.0.sockets(), this, value)
+  }
+
+  fn keep_alive_enabled(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<bool> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.keep-alive-enabled")?;
+    sockets::tcp::HostTcpSocket::keep_alive_enabled(&mut self.0.sockets(), this)
+  }
+
+  fn set_keep_alive_enabled(&mut self, this: Resource<sockets::tcp::TcpSocket>, value: bool) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.set-keep-alive-enabled")?;
+    sockets::tcp::HostTcpSocket::set_keep_alive_enabled(&mut self.0.sockets(), this, value)
+  }
+
+  fn keep_alive_idle_time(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<u64> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.keep-alive-idle-time")?;
+    sockets::tcp::HostTcpSocket::keep_alive_idle_time(&mut self.0.sockets(), this)
+  }
+
+  fn set_keep_alive_idle_time(&mut self, this: Resource<sockets::tcp::TcpSocket>, value: u64) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.set-keep-alive-idle-time")?;
+    sockets::tcp::HostTcpSocket::set_keep_alive_idle_time(&mut self.0.sockets(), this, value)
+  }
+
+  fn keep_alive_interval(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<u64> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.keep-alive-interval")?;
+    sockets::tcp::HostTcpSocket::keep_alive_interval(&mut self.0.sockets(), this)
+  }
+
+  fn set_keep_alive_interval(&mut self, this: Resource<sockets::tcp::TcpSocket>, value: u64) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.set-keep-alive-interval")?;
+    sockets::tcp::HostTcpSocket::set_keep_alive_interval(&mut self.0.sockets(), this, value)
+  }
+
+  fn keep_alive_count(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<u32> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.keep-alive-count")?;
+    sockets::tcp::HostTcpSocket::keep_alive_count(&mut self.0.sockets(), this)
+  }
+
+  fn set_keep_alive_count(&mut self, this: Resource<sockets::tcp::TcpSocket>, value: u32) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.set-keep-alive-count")?;
+    sockets::tcp::HostTcpSocket::set_keep_alive_count(&mut self.0.sockets(), this, value)
+  }
+
+  fn hop_limit(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<u8> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.hop-limit")?;
+    sockets::tcp::HostTcpSocket::hop_limit(&mut self.0.sockets(), this)
+  }
+
+  fn set_hop_limit(&mut self, this: Resource<sockets::tcp::TcpSocket>, value: u8) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.set-hop-limit")?;
+    sockets::tcp::HostTcpSocket::set_hop_limit(&mut self.0.sockets(), this, value)
+  }
+
+  fn receive_buffer_size(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<u64> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.receive-buffer-size")?;
+    sockets::tcp::HostTcpSocket::receive_buffer_size(&mut self.0.sockets(), this)
+  }
+
+  fn set_receive_buffer_size(&mut self, this: Resource<sockets::tcp::TcpSocket>, value: u64) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.set-receive-buffer-size")?;
+    sockets::tcp::HostTcpSocket::set_receive_buffer_size(&mut self.0.sockets(), this, value)
+  }
+
+  fn send_buffer_size(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<u64> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.send-buffer-size")?;
+    sockets::tcp::HostTcpSocket::send_buffer_size(&mut self.0.sockets(), this)
+  }
+
+  fn set_send_buffer_size(&mut self, this: Resource<sockets::tcp::TcpSocket>, value: u64) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.set-send-buffer-size")?;
+    sockets::tcp::HostTcpSocket::set_send_buffer_size(&mut self.0.sockets(), this, value)
+  }
+
+  fn subscribe(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:sockets/tcp.tcp-socket.subscribe")?;
+    sockets::tcp::HostTcpSocket::subscribe(&mut self.0.sockets(), this)
+  }
+
+  fn shutdown(&mut self, this: Resource<sockets::tcp::TcpSocket>, shutdown_type: sockets::tcp::ShutdownType) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.shutdown")?;
+    sockets::tcp::HostTcpSocket::shutdown(&mut self.0.sockets(), this, shutdown_type)
+  }
+
+  fn drop(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> wasmtime::Result<()> {
+    sockets::tcp::HostTcpSocket::drop(&mut self.0.sockets(), this)
+  }
+}
+
+impl sockets::udp_create_socket::Host for MeteredWasi<'_> {
+  async fn create_udp_socket(&mut self, address_family: sockets::network::IpAddressFamily) -> SocketResult<Resource<sockets::udp::UdpSocket>> {
+    self.charge_socket("wasi:sockets/udp-create-socket.create-udp-socket")?;
+    sockets::udp_create_socket::Host::create_udp_socket(&mut self.0.sockets(), address_family).await
+  }
+}
+
+impl sockets::udp::Host for MeteredWasi<'_> {}
+
+impl sockets::udp::HostUdpSocket for MeteredWasi<'_> {
+  async fn start_bind(&mut self, this: Resource<sockets::udp::UdpSocket>, network: Resource<sockets::network::Network>, local_address: sockets::network::IpSocketAddress) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.start-bind")?;
+    sockets::udp::HostUdpSocket::start_bind(&mut self.0.sockets(), this, network, local_address).await
+  }
+
+  fn finish_bind(&mut self, this: Resource<sockets::udp::UdpSocket>) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.finish-bind")?;
+    sockets::udp::HostUdpSocket::finish_bind(&mut self.0.sockets(), this)
+  }
+
+  async fn stream(
+    &mut self, this: Resource<sockets::udp::UdpSocket>, remote_address: Option<sockets::network::IpSocketAddress>,
+  ) -> SocketResult<(Resource<sockets::udp::IncomingDatagramStream>, Resource<sockets::udp::OutgoingDatagramStream>)> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.stream")?;
+    sockets::udp::HostUdpSocket::stream(&mut self.0.sockets(), this, remote_address).await
+  }
+
+  fn local_address(&mut self, this: Resource<sockets::udp::UdpSocket>) -> SocketResult<sockets::network::IpSocketAddress> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.local-address")?;
+    sockets::udp::HostUdpSocket::local_address(&mut self.0.sockets(), this)
+  }
+
+  fn remote_address(&mut self, this: Resource<sockets::udp::UdpSocket>) -> SocketResult<sockets::network::IpSocketAddress> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.remote-address")?;
+    sockets::udp::HostUdpSocket::remote_address(&mut self.0.sockets(), this)
+  }
+
+  fn address_family(&mut self, this: Resource<sockets::udp::UdpSocket>) -> wasmtime::Result<sockets::network::IpAddressFamily> {
+    self.charge("wasi:sockets/udp.udp-socket.address-family")?;
+    sockets::udp::HostUdpSocket::address_family(&mut self.0.sockets(), this)
+  }
+
+  fn unicast_hop_limit(&mut self, this: Resource<sockets::udp::UdpSocket>) -> SocketResult<u8> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.unicast-hop-limit")?;
+    sockets::udp::HostUdpSocket::unicast_hop_limit(&mut self.0.sockets(), this)
+  }
+
+  fn set_unicast_hop_limit(&mut self, this: Resource<sockets::udp::UdpSocket>, value: u8) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.set-unicast-hop-limit")?;
+    sockets::udp::HostUdpSocket::set_unicast_hop_limit(&mut self.0.sockets(), this, value)
+  }
+
+  fn receive_buffer_size(&mut self, this: Resource<sockets::udp::UdpSocket>) -> SocketResult<u64> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.receive-buffer-size")?;
+    sockets::udp::HostUdpSocket::receive_buffer_size(&mut self.0.sockets(), this)
+  }
+
+  fn set_receive_buffer_size(&mut self, this: Resource<sockets::udp::UdpSocket>, value: u64) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.set-receive-buffer-size")?;
+    sockets::udp::HostUdpSocket::set_receive_buffer_size(&mut self.0.sockets(), this, value)
+  }
+
+  fn send_buffer_size(&mut self, this: Resource<sockets::udp::UdpSocket>) -> SocketResult<u64> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.send-buffer-size")?;
+    sockets::udp::HostUdpSocket::send_buffer_size(&mut self.0.sockets(), this)
+  }
+
+  fn set_send_buffer_size(&mut self, this: Resource<sockets::udp::UdpSocket>, value: u64) -> SocketResult<()> {
+    self.charge_socket("wasi:sockets/udp.udp-socket.set-send-buffer-size")?;
+    sockets::udp::HostUdpSocket::set_send_buffer_size(&mut self.0.sockets(), this, value)
+  }
+
+  fn subscribe(&mut self, this: Resource<sockets::udp::UdpSocket>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:sockets/udp.udp-socket.subscribe")?;
+    sockets::udp::HostUdpSocket::subscribe(&mut self.0.sockets(), this)
+  }
+
+  fn drop(&mut self, this: Resource<sockets::udp::UdpSocket>) -> wasmtime::Result<()> {
+    sockets::udp::HostUdpSocket::drop(&mut self.0.sockets(), this)
+  }
+}
+
+impl sockets::udp::HostIncomingDatagramStream for MeteredWasi<'_> {
+  fn receive(&mut self, this: Resource<sockets::udp::IncomingDatagramStream>, max_results: u64) -> SocketResult<Vec<sockets::udp::IncomingDatagram>> {
+    self.charge_socket("wasi:sockets/udp.incoming-datagram-stream.receive")?;
+    sockets::udp::HostIncomingDatagramStream::receive(&mut self.0.sockets(), this, max_results)
+  }
+
+  fn subscribe(&mut self, this: Resource<sockets::udp::IncomingDatagramStream>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:sockets/udp.incoming-datagram-stream.subscribe")?;
+    sockets::udp::HostIncomingDatagramStream::subscribe(&mut self.0.sockets(), this)
+  }
+
+  async fn drop(&mut self, this: Resource<sockets::udp::IncomingDatagramStream>) -> wasmtime::Result<()> {
+    sockets::udp::HostIncomingDatagramStream::drop(&mut self.0.sockets(), this).await
+  }
+}
+
+impl sockets::udp::HostOutgoingDatagramStream for MeteredWasi<'_> {
+  fn check_send(&mut self, this: Resource<sockets::udp::OutgoingDatagramStream>) -> SocketResult<u64> {
+    self.charge_socket("wasi:sockets/udp.outgoing-datagram-stream.check-send")?;
+    sockets::udp::HostOutgoingDatagramStream::check_send(&mut self.0.sockets(), this)
+  }
+
+  fn send(&mut self, this: Resource<sockets::udp::OutgoingDatagramStream>, datagrams: Vec<sockets::udp::OutgoingDatagram>) -> SocketResult<u64> {
+    self.charge_socket("wasi:sockets/udp.outgoing-datagram-stream.send")?;
+    sockets::udp::HostOutgoingDatagramStream::send(&mut self.0.sockets(), this, datagrams)
+  }
+
+  fn subscribe(&mut self, this: Resource<sockets::udp::OutgoingDatagramStream>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:sockets/udp.outgoing-datagram-stream.subscribe")?;
+    sockets::udp::HostOutgoingDatagramStream::subscribe(&mut self.0.sockets(), this)
+  }
+
+  async fn drop(&mut self, this: Resource<sockets::udp::OutgoingDatagramStream>) -> wasmtime::Result<()> {
+    sockets::udp::HostOutgoingDatagramStream::drop(&mut self.0.sockets(), this).await
+  }
+}
+
 pub(super) fn add_metered_wasi_p2_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   fn view(state: &mut WasmStoreState) -> MeteredWasi<'_> {
     MeteredWasi(state)
@@ -517,5 +844,12 @@ pub(super) fn add_metered_wasi_p2_to_linker_async(linker: &mut Linker<WasmStoreS
   cli::terminal_stderr::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, view)?;
   filesystem::types::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, view)?;
   filesystem::preopens::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, view)?;
+  sockets::network::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, &Default::default(), view)?;
+  sockets::instance_network::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, view)?;
+  sockets::ip_name_lookup::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, view)?;
+  sockets::tcp_create_socket::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, view)?;
+  sockets::tcp::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, view)?;
+  sockets::udp_create_socket::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, view)?;
+  sockets::udp::add_to_linker::<WasmStoreState, MeteredWasiData>(linker, view)?;
   Ok(())
 }

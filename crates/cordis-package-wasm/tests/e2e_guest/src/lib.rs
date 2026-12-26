@@ -233,6 +233,35 @@ impl CordisPlugin for E2eGuestPlugin {
         })?;
         encode(&id).map_err(|e| e.to_string())
       }
+      "tcp_roundtrip" => {
+        use std::io::{Read, Write};
+        let (addr, msg): (String, Vec<u8>) = decode(payload).map_err(|e| e.to_string())?;
+        let mut stream = std::net::TcpStream::connect(&addr).map_err(|e| format!("tcp connect failed ({:?}): {e}", e.kind()))?;
+        stream.write_all(&msg).map_err(|e| format!("tcp write failed ({:?}): {e}", e.kind()))?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).map_err(|e| format!("tcp read failed ({:?}): {e}", e.kind()))?;
+        Ok(resp)
+      }
+      "udp_bind" => {
+        let addr: String = decode(payload).map_err(|e| e.to_string())?;
+        let sock = std::net::UdpSocket::bind(&addr).map_err(|e| format!("udp bind failed ({:?}): {e}", e.kind()))?;
+        let bound = sock.local_addr().map_err(|e| format!("udp local_addr failed ({:?}): {e}", e.kind()))?.to_string();
+        encode(&bound).map_err(|e| e.to_string())
+      }
+      "dns_lookup" => {
+        use std::net::ToSocketAddrs;
+        let target: String = decode(payload).map_err(|e| e.to_string())?;
+        let addrs: Vec<String> = target.as_str().to_socket_addrs().map_err(|e| format!("dns lookup failed ({:?}): {e}", e.kind()))?.map(|a| a.to_string()).collect();
+        encode(&addrs).map_err(|e| e.to_string())
+      }
+      "tcp_connect_loop" => {
+        let (addr, count): (String, u32) = decode(payload).map_err(|e| e.to_string())?;
+        for _ in 0..count {
+          let _ = std::net::TcpStream::connect(&addr);
+        }
+        Ok(Vec::new())
+      }
       other => Err(format!("unknown method: {other}")),
     })?;
     on_dispose(|| {

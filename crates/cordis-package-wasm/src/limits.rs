@@ -44,6 +44,7 @@ mod native {
     DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256; DEFAULT_MAX_WASM_STACK_BYTES: usize = 512 * 1024; DEFAULT_MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
     POLYGLOT_MAX_WASM_MODULE_BYTES: usize = 64 * 1024 * 1024; DEFAULT_MAX_SIGNATURE_BYTES: usize = 64 * 1024; DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
     DEFAULT_MAX_STDIO_BYTES: usize = 16 * 1024; DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024; DEFAULT_MAX_WASI_ENV_ENTRIES: usize = 64; DEFAULT_MAX_WASI_ARGS: usize = 64;
+    DEFAULT_MAX_WASI_SOCKET_ADDRS: usize = 64;
     DEFAULT_MAX_SUBSCRIPTIONS: usize = 256; DEFAULT_MAX_PROVIDED_SERVICES: usize = 16; DEFAULT_MAX_EVENT_HOPS: u8 = 8; DEFAULT_MAX_ROUTES_PER_PLUGIN: usize = 64;
     DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024; DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN: usize = 64; DEFAULT_MAX_ACTIVE_TIMERS: usize = 64; DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
     DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS: u64 = 60_000; DEFAULT_MAX_OPEN_HTTP_STREAMS: usize = 16; DEFAULT_MAX_INBOUND_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -58,7 +59,8 @@ mod native {
     #[derive(Debug, Clone, PartialEq, Eq)] pub struct WasmResourceLimits {
       pub max_memory_bytes: usize, pub max_wasm_stack_bytes: usize, pub max_wasm_module_bytes: usize, pub max_signature_bytes: usize, pub max_payload_bytes: usize,
       pub max_stdio_bytes: usize, pub max_stdio_line_bytes: usize, pub max_stdio_buffer_bytes: usize, pub max_wasi_env_entries: usize, pub max_wasi_args: usize,
-      pub wasi_allow_stdout: bool, pub wasi_allow_stderr: bool, pub wasi_allow_env: bool, pub wasi_allow_args: bool, pub wasi_allow_wall_clock: bool, pub wasi_allow_monotonic_clock: bool,
+      pub max_wasi_socket_addrs: usize, pub wasi_allow_stdout: bool, pub wasi_allow_stderr: bool, pub wasi_allow_env: bool, pub wasi_allow_args: bool, pub wasi_allow_wall_clock: bool,
+      pub wasi_allow_monotonic_clock: bool, pub wasi_allow_tcp: bool, pub wasi_allow_udp: bool, pub wasi_allow_ip_name_lookup: bool,
       pub max_subscriptions: usize, pub max_provided_services: usize, pub max_event_hops: u8, pub max_routes_per_plugin: usize, pub max_head_hooks_per_plugin: usize,
       pub max_active_timers: usize, pub min_timer_interval_ms: u64, pub max_outbound_http_timeout_ms: u64, pub max_open_http_streams: usize, pub max_inbound_stream_bytes: usize,
       pub max_wasi_http_host_bytes: usize, pub max_wasi_resources: usize, pub event_queue_capacity: usize, pub max_cached_components: usize, pub max_concurrent_instances: Option<usize>,
@@ -114,12 +116,16 @@ mod native {
         max_stdio_buffer_bytes: DEFAULT_MAX_STDIO_BYTES,
         max_wasi_env_entries: DEFAULT_MAX_WASI_ENV_ENTRIES,
         max_wasi_args: DEFAULT_MAX_WASI_ARGS,
+        max_wasi_socket_addrs: DEFAULT_MAX_WASI_SOCKET_ADDRS,
         wasi_allow_stdout: false,
         wasi_allow_stderr: false,
         wasi_allow_env: false,
         wasi_allow_args: false,
         wasi_allow_wall_clock: false,
         wasi_allow_monotonic_clock: false,
+        wasi_allow_tcp: false,
+        wasi_allow_udp: false,
+        wasi_allow_ip_name_lookup: false,
         max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
         max_provided_services: DEFAULT_MAX_PROVIDED_SERVICES,
         max_event_hops: DEFAULT_MAX_EVENT_HOPS,
@@ -194,12 +200,15 @@ mod native {
       }
       cf!(
         min
-        max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_provided_services,
-        max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, max_inbound_stream_bytes, max_wasi_http_host_bytes,
-        max_wasi_resources,
-        event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories
+        max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_wasi_socket_addrs, max_subscriptions,
+        max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, max_inbound_stream_bytes,
+        max_wasi_http_host_bytes, max_wasi_resources, event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories
       );
-      cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock, enable_compilation_cache);
+      cf!(
+        and
+        wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock, wasi_allow_tcp, wasi_allow_udp, wasi_allow_ip_name_lookup,
+        enable_compilation_cache
+      );
       o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
       o.init_fuel = clamp_opt(self.effective_init_fuel(), c.effective_init_fuel(), Ord::min);
       cf!(
