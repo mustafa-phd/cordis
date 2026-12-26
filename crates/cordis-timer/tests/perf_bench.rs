@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use common_bench::bench_median_auto as bench_median;
 use cordis_core::Context;
-use cordis_timer::{CronSchedule, CronTimeZone, JobOptions, TimerSchedule, TimerService};
+#[cfg(feature = "cron-tz")]
+use cordis_timer::CronTimeZone;
+use cordis_timer::{CronSchedule, JobOptions, TimerSchedule, TimerService};
 use tokio::sync::Notify;
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
@@ -153,23 +155,26 @@ fn run_perf_benchmarks() {
   });
 
   // 11: Cron next_utc_secs_after with DST timezones (winter, summer, transition)
-  let c_ny = CronSchedule::parse_with_timezone("0 9 * * *", CronTimeZone::parse("America/New_York").unwrap()).unwrap();
-  let c_berlin = CronSchedule::parse_with_timezone("*/15 * * * *", CronTimeZone::parse("Europe/Berlin").unwrap()).unwrap();
-  let c_sydney = CronSchedule::parse_with_timezone("0 9 * * 1-5", CronTimeZone::parse("Australia/Sydney").unwrap()).unwrap();
-  let ts_winter = 1_705_300_000i64; // 2024-01-15
-  let ts_summer = 1_720_000_000i64; // 2024-07-03
-  let ts_nov = 1_731_500_000i64; // 2024-11-13
-  bench("cron_next_utc_dst_3x3", 100_000, || {
-    black_box(c_ny.next_utc_secs_after(black_box(ts_winter)));
-    black_box(c_ny.next_utc_secs_after(black_box(ts_summer)));
-    black_box(c_ny.next_utc_secs_after(black_box(ts_nov)));
-    black_box(c_berlin.next_utc_secs_after(black_box(ts_winter)));
-    black_box(c_berlin.next_utc_secs_after(black_box(ts_summer)));
-    black_box(c_berlin.next_utc_secs_after(black_box(ts_nov)));
-    black_box(c_sydney.next_utc_secs_after(black_box(ts_winter)));
-    black_box(c_sydney.next_utc_secs_after(black_box(ts_summer)));
-    black_box(c_sydney.next_utc_secs_after(black_box(ts_nov)));
-  });
+  #[cfg(feature = "cron-tz")]
+  {
+    let c_ny = CronSchedule::parse_with_timezone("0 9 * * *", CronTimeZone::parse("America/New_York").unwrap()).unwrap();
+    let c_berlin = CronSchedule::parse_with_timezone("*/15 * * * *", CronTimeZone::parse("Europe/Berlin").unwrap()).unwrap();
+    let c_sydney = CronSchedule::parse_with_timezone("0 9 * * 1-5", CronTimeZone::parse("Australia/Sydney").unwrap()).unwrap();
+    let ts_winter = 1_705_300_000i64; // 2024-01-15
+    let ts_summer = 1_720_000_000i64; // 2024-07-03
+    let ts_nov = 1_731_500_000i64; // 2024-11-13
+    bench("cron_next_utc_dst_3x3", 100_000, || {
+      black_box(c_ny.next_utc_secs_after(black_box(ts_winter)));
+      black_box(c_ny.next_utc_secs_after(black_box(ts_summer)));
+      black_box(c_ny.next_utc_secs_after(black_box(ts_nov)));
+      black_box(c_berlin.next_utc_secs_after(black_box(ts_winter)));
+      black_box(c_berlin.next_utc_secs_after(black_box(ts_summer)));
+      black_box(c_berlin.next_utc_secs_after(black_box(ts_nov)));
+      black_box(c_sydney.next_utc_secs_after(black_box(ts_winter)));
+      black_box(c_sydney.next_utc_secs_after(black_box(ts_summer)));
+      black_box(c_sydney.next_utc_secs_after(black_box(ts_nov)));
+    });
+  }
 }
 
 #[test]

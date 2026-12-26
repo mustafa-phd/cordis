@@ -5,9 +5,8 @@ pub mod cron;
 #[cfg(not(target_arch = "wasm32"))]
 mod service;
 
-pub use cron::{
-  CronError, CronSchedule, CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_TIMEZONE_BYTES, MAX_UTC_OFFSET_SECS,
-  MIN_UTC_OFFSET_SECS,
-};
+pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+#[cfg(feature = "cron-tz")]
+pub use cron::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_TIMEZONE_BYTES};
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{FailurePolicy, JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
