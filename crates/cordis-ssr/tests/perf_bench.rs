@@ -306,6 +306,108 @@ fn perf_bench_cordis_ssr() {
     let html = resp.into_html().expect("into_html");
     black_box((head_html.len(), matches!(html, Html::Fragment(_))));
   });
+
+  // 21: 500 KiB full-document streaming TTFB (head hoisting + root attrs + 500 KiB body)
+  let payload_500k: &'static str = Box::leak(
+    "<article class=\"feed-card\"><header><h3>Breaking Story &amp; Update</h3></header><p>Streaming server-side rendering payload with realistic HTML markup for 500 KiB TTFB.</p><a href=\"/story\">Read more</a></article>"
+      .repeat(2400)
+      .into_boxed_str(),
+  );
+  let make_500k_doc = || {
+    document(
+      "en",
+      h("head").child(charset("utf-8")).child(title("500 KiB Streaming TTFB")).child(h("link").attr("rel", "stylesheet").attr("href", "/assets/app.css")),
+      h("body")
+        .attr("class", "app-shell")
+        .child(html_attrs().attr("data-theme", "dark").attr("class", "js-enabled"))
+        .child(body_attrs().attr("class", "hydrated").attr("data-route", "/feed"))
+        .child(head([meta("description", "500 KiB streaming document"), h("link").attr("rel", "modulepreload").attr("href", "/assets/entry.js")]))
+        .child(h("main").child(raw(payload_500k)))
+        .child(suspense(h("div").text("Loading footer..."), async { h("footer").text("Footer") })),
+    )
+  };
+  bench("stream_ttfb_500k_full_doc", 2_000, || {
+    let page = make_500k_doc();
+    let opts = ooo_opts.clone();
+    let first_len = rt.block_on(async move {
+      let mut s = render_stream_with_options(page, opts);
+      s.next().await.expect("first chunk").expect("ok").len()
+    });
+    black_box(first_len);
+  });
+
+  // 22: 250 KiB blocking suspense (prepare_stream_with_options)
+  let make_250k_blocking_doc = || {
+    let rows: Vec<Html> = (0..1000)
+      .map(|_| {
+        h("div")
+          .attr("class", "row-item")
+          .child(h("span").attr("class", "label").text("Item Label"))
+          .child(h("p").text("Blocking suspense document body content with multiple nested elements and <safe> text escaping."))
+          .child(h("a").attr("href", "https://example.com/items/view").text("Inspect"))
+      })
+      .collect();
+    document(
+      "en",
+      h("head").child(charset("utf-8")).child(title("250 KiB Blocking Suspense")).child(h("link").attr("rel", "stylesheet").attr("href", "/assets/app.css")),
+      h("body")
+        .attr("class", "app-shell")
+        .child(blocking(async { h("section").attr("class", "hero").child(h("h1").text("Critical Blocking Header")) }))
+        .child(h("main").children(rows))
+        .child(blocking(async { h("aside").child(h("p").text("Critical Blocking Summary")) })),
+    )
+  };
+  bench("blocking_suspense_250k_prepare", 1_000, || {
+    let page = make_250k_blocking_doc();
+    let opts = ooo_opts.clone();
+    let total = rt.block_on(async move {
+      let prepared = prepare_stream_with_options(page, opts).await.expect("prepare");
+      let mut s = prepared.into_stream();
+      let mut n = 0usize;
+      while let Some(chunk) = s.next().await {
+        n += chunk.expect("chunk").len();
+      }
+      n
+    });
+    black_box(total);
+  });
+
+  // 23: Out-of-order suspense slots with nested <template> boundaries
+  let make_ooo_nested_tmpl_page = || {
+    let slots: Vec<Html> = (0..32)
+      .map(|_| {
+        suspense(h("div").attr("class", "skeleton").text("Loading..."), async move {
+          h("section")
+            .attr("class", "slot-card")
+            .child(h("h3").text("Slot Title"))
+            .child(h("template").attr("data-slot", "s").child(h("div").attr("class", "tpl-inner").child(h("p").text("Nested template content <safe> & valid"))))
+            .child(h("svg").attr("viewBox", "0 0 16 16").child(h("path").attr("d", "M0 0h16v16H0z")))
+        })
+      })
+      .collect();
+    document("en", h("head").child(charset("utf-8")).child(title("OOO Nested Templates")), h("body").child(h("main").children(slots)))
+  };
+  bench("stream_ooo_32_nested_templates", 3_000, || {
+    let page = make_ooo_nested_tmpl_page();
+    let opts = ooo_opts.clone();
+    let total = rt.block_on(async move {
+      let mut s = render_stream_with_options(page, opts);
+      let mut n = 0usize;
+      while let Some(chunk) = s.next().await {
+        n += chunk.expect("chunk").len();
+      }
+      n
+    });
+    black_box(total);
+  });
+
+  // 24: Non-empty buffer HTML escaping (text + attr)
+  bench("escape_attr_dirty_nonempty_128", 200_000, || {
+    buf.clear();
+    buf.push_str("<div class=\"card\" data-x=\"");
+    write_escaped_attr(black_box(&attr_dirty_128), &mut buf);
+    black_box(buf.len());
+  });
 }
 
 fn make_sized_body_nodes(target_kb: usize) -> Vec<Html> {

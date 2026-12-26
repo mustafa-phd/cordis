@@ -1,7 +1,7 @@
 use crate::{
   context::Context,
   fiber::{Disposable, Fiber, FiberInner},
-  reflect::{Inject, RealmId, check_admission, declared_provisions, resolve_admission_hashed},
+  reflect::{Inject, RealmId, check_admission_hashed, declared_provisions, resolve_admission_hashed},
   utils::{
     AnyArc, CachePadded, CoreError, EffectLabel, FastMap, RealmMap, RealmSlot, SingleOrMap, hash_seed, hash_str_const,
     lock::{lock, read, write},
@@ -47,11 +47,15 @@ pub trait Service: Any + Send + Sync + 'static {
   }
   fn resolve_intercept_with_caller(&self, use_site: &Context, caller: Option<&Context>) -> Self::Metadata {
     let target = caller.unwrap_or(use_site);
-    let leading = check_admission(target, Self::NAME).and_then(|(f, _)| {
-      let f = f?;
-      let d = read(&f.inner.data);
-      (!d.provisions.contains(Self::NAME, target.realm_id(Self::NAME))).then(|| d.inject.get_metadata::<Self::Metadata>(Self::NAME))?
-    });
+    let leading = if target.is_root() {
+      None
+    } else {
+      check_admission_hashed(target, Self::NAME, const { hash_str_const(Self::NAME) }, const { pack_short_name(Self::NAME) }).and_then(|(f, _)| {
+        let f = f?;
+        let d = read(&f.inner.data);
+        (!d.provisions.contains(Self::NAME, target.realm_id(Self::NAME))).then(|| d.inject.get_metadata::<Self::Metadata>(Self::NAME))?
+      })
+    };
     use_site.with_intercepts::<Self::Metadata, _>(Self::NAME, leading, |vals| self.merge_intercept(vals))
   }
   fn filter(&self, service_ctx: &Context, target: &Context) -> bool {
@@ -450,8 +454,8 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn try_get<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>) -> Option<Scoped<T>> {
-    let shard_idx = self.shard_idx(name_hash, ctx.realm_id(name));
     let realm = ctx.realm_id(name);
+    let shard_idx = self.shard_idx(name_hash, realm);
     let (val, check) = if let Some(tid) = typed
       && let Some(e) = self.by_type[shard_idx].load().get(&(tid, realm))
     {

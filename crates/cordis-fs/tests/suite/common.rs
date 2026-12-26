@@ -211,9 +211,21 @@ pub async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
   let cur_ver = fs.stat(&excl_url).await.unwrap().version.expect("ver");
   assert_eq!(fs.open(&excl_url, OpenOptions::new().write(true).truncate(true).if_match("stale")).await.unwrap_err().code, FsErrorCode::VersionMismatch);
   assert_eq!(fs.read_bytes(&excl_url).await.unwrap(), b"init");
-  let mh = fs.open(&excl_url, OpenOptions::new().read(true).write(true).truncate(true).if_match(cur_ver)).await.unwrap();
+  let mh = fs.open(&excl_url, OpenOptions::new().read(true).write(true).create(true).truncate(true).if_match(cur_ver)).await.unwrap();
   assert!(mh.read_at(0, 10).await.unwrap().is_empty());
   mh.close().await.unwrap();
+
+  // create(true) + if_match on missing file/parent must fail with VersionMismatch without leaking an empty file.
+  let missing_im = dir_url.join("missing_if_match.bin").expect("missing_im url");
+  assert_eq!(fs.open(&missing_im, OpenOptions::new().write(true).create(true).if_match("v1")).await.unwrap_err().code, FsErrorCode::VersionMismatch);
+  assert_eq!(fs.stat(&missing_im).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(fs.open(&missing_im, OpenOptions::new().append(true).create(true).if_match("v1")).await.unwrap_err().code, FsErrorCode::VersionMismatch);
+  assert_eq!(fs.stat(&missing_im).await.unwrap_err().code, FsErrorCode::NotFound);
+  let missing_parent_im = dir_url.join("no_such_parent/missing_if_match.bin").expect("missing_parent_im url");
+  assert_eq!(fs.open(&missing_parent_im, OpenOptions::new().write(true).create(true).if_match("v1")).await.unwrap_err().code, FsErrorCode::VersionMismatch);
+  let created_after = fs.open(&missing_im, OpenOptions::new().write(true).create_new(true)).await.unwrap();
+  assert_eq!(created_after.write_at(0, b"created").await.unwrap(), 7);
+  created_after.close().await.unwrap();
 
   // FsPolicy enforcement: READ vs WRITE vs READ|WRITE.
   let ro_fs = fs.with_intercept(FsIntercept::allow(dir_url.as_str(), FsPermissionSet::READ)).unwrap();

@@ -543,10 +543,19 @@ impl Request {
     };
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
     #[inline]
-    pub(crate) fn set_request_decompression(&self, enabled: Option<bool>) => {
+    pub(crate) fn swap_request_decompression_raw(&self, enabled: Option<bool>) -> u8 => {
       let v = match enabled { None => 0, Some(false) => 1, Some(true) => 2 };
-      if self.inner.decompression_override.load(Ordering::Relaxed) != v {
+      let prev = self.inner.decompression_override.load(Ordering::Acquire);
+      if prev != v {
         self.inner.decompression_override.store(v, Ordering::Release);
+      }
+      prev
+    };
+    #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+    #[inline]
+    pub(crate) fn restore_request_decompression_raw(&self, prev: u8) => {
+      if self.inner.decompression_override.load(Ordering::Relaxed) != prev {
+        self.inner.decompression_override.store(prev, Ordering::Release);
       }
     };
     #[inline]
@@ -580,10 +589,19 @@ impl Request {
     pub(crate) fn with_step(&self, params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>>) -> Self => Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Step { params, route })) };
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn set_body_limit(&self, lim: BodyLimit) => {
+    pub(crate) fn swap_body_limit_raw(&self, lim: BodyLimit) -> usize => {
       let n = Self::limit_to_usize(lim);
-      if self.inner.body_limit.load(Ordering::Relaxed) != n {
+      let prev = self.inner.body_limit.load(Ordering::Acquire);
+      if prev != n {
         self.inner.body_limit.store(n, Ordering::Release);
+      }
+      prev
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn restore_body_limit_raw(&self, prev: usize) => {
+      if self.inner.body_limit.load(Ordering::Relaxed) != prev {
+        self.inner.body_limit.store(prev, Ordering::Release);
       }
     };
     pub fn cookie(&self, name: &str) -> Option<&str> => {

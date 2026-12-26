@@ -168,6 +168,52 @@ async fn bailed_route_does_not_leak_body_limit_or_decompression_to_fallback_or_c
 
     dispose(&ctx).await;
   }
+
+  // Part C: Chained route calling next() restores body_limit and request_decompression when inner route returns Ok(None).
+  {
+    let (ctx, srv) = start_with(|cfg| {
+      cfg.compression = cordis_server::CompressionConfig::disabled();
+      cfg.body_limit = BodyLimit::Bytes(48);
+      #[cfg(feature = "compression")]
+      {
+        cfg.request_decompression = RequestDecompressionConfig { enabled: true, ..RequestDecompressionConfig::default() };
+      }
+    })
+    .await;
+
+    srv
+      .post(
+        &ctx,
+        "/chain-restore",
+        async_middleware(|req, res, next| async move {
+          let _ = next().await?;
+          if !res.is_finalized() {
+            let body = req.body_bytes().await?;
+            res.status(200).text(format!("outer:{}", String::from_utf8_lossy(&body)));
+          }
+          Ok(None)
+        }),
+        RouteOptions::new().with_body_limit(BodyLimit::Bytes(256)).with_request_decompression(true),
+      )
+      .unwrap();
+
+    srv.post(&ctx, "/:seg", async_middleware(|_req, _res, _next| async move { Ok(None) }), RouteOptions::new().with_body_limit(BodyLimit::Bytes(8)).with_request_decompression(false)).unwrap();
+
+    // 128-byte payload succeeds in outer route (256-byte limit), proving inner route's 8-byte limit did not leak back.
+    let ok_big = send(&srv, TestRequest::post("/chain-restore").body(vec![b'z'; 128])).await;
+    assert_eq!(ok_big.status, 200, "inner route body_limit must restore to outer route after next() returns");
+    assert_eq!(ok_big.text().len(), "outer:".len() + 128);
+
+    // Gzip payload decompresses in outer route (request_decompression=true), proving inner route's false did not leak back.
+    #[cfg(feature = "compression")]
+    {
+      let gz = cordis_http::codec::compress_bytes(CompressionEncoding::Gzip, b"restored").unwrap();
+      let decomp = send(&srv, TestRequest::post("/chain-restore").header("content-encoding", "gzip").body(gz)).await;
+      assert_eq!((decomp.status, decomp.text().as_str()), (200, "outer:restored"));
+    }
+
+    dispose(&ctx).await;
+  }
 }
 
 // ============================================================================

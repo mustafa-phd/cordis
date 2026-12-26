@@ -216,6 +216,25 @@ impl<H> TrieNode<H> {
     }
   }
 
+  fn probe_child<'a, 'p>(&'a self, segments: &[&'p str], method: &Method, values: &mut Vec<Cow<'p, str>>, pushed: Option<Cow<'p, str>>, allowed: &mut AllowedMethods<'a>) -> Option<&'a RouteEntry<H>> {
+    let mark = values.len();
+    if let Some(val) = pushed {
+      values.push(val);
+    }
+    match self.resolve(segments, method, values) {
+      MatchResult::Found(entry) => Some(entry),
+      MatchResult::MethodNotAllowed(allow) => {
+        values.truncate(mark);
+        allowed.merge(allow);
+        None
+      }
+      MatchResult::NotFound => {
+        values.truncate(mark);
+        None
+      }
+    }
+  }
+
   fn resolve<'a, 'p>(&'a self, segments: &[&'p str], method: &Method, values: &mut Vec<Cow<'p, str>>) -> MatchResult<'a, H> {
     let Some((&head, tail)) = segments.split_first() else {
       if let Some((_, entry)) = self.exact_handlers.iter().find(|(m, _)| m == method) {
@@ -228,61 +247,34 @@ impl<H> TrieNode<H> {
       for (m, _) in &self.exact_handlers {
         allowed.add(m);
       }
-      if let Some(child) = &self.wildcard_child {
-        let mark = values.len();
-        values.push(Cow::Borrowed(""));
-        match child.resolve(&[], method, values) {
-          found @ MatchResult::Found(_) => return found,
-          MatchResult::MethodNotAllowed(w_allow) => {
-            values.truncate(mark);
-            allowed.merge(w_allow);
-          }
-          MatchResult::NotFound => values.truncate(mark),
-        }
+      if let Some(child) = &self.wildcard_child
+        && let Some(entry) = child.probe_child(&[], method, values, Some(Cow::Borrowed("")), &mut allowed)
+      {
+        return MatchResult::Found(entry);
       }
       return if allowed.is_empty() { MatchResult::NotFound } else { MatchResult::MethodNotAllowed(allowed) };
     };
     let mut allowed = AllowedMethods::default();
 
     // 1. Static match (highest priority).
-    if let Some(child) = self.static_children.get(head) {
-      let mark = values.len();
-      match child.resolve(tail, method, values) {
-        found @ MatchResult::Found(_) => return found,
-        MatchResult::MethodNotAllowed(allow) => {
-          values.truncate(mark);
-          allowed.merge(allow);
-        }
-        MatchResult::NotFound => values.truncate(mark),
-      }
+    if let Some(child) = self.static_children.get(head)
+      && let Some(entry) = child.probe_child(tail, method, values, None, &mut allowed)
+    {
+      return MatchResult::Found(entry);
     }
 
     // 2. Named parameter match (`:id` / `{id}`).
-    if let Some(child) = &self.param_child {
-      let mark = values.len();
-      values.push(Cow::Borrowed(head));
-      match child.resolve(tail, method, values) {
-        found @ MatchResult::Found(_) => return found,
-        MatchResult::MethodNotAllowed(allow) => {
-          values.truncate(mark);
-          allowed.merge(allow);
-        }
-        MatchResult::NotFound => values.truncate(mark),
-      }
+    if let Some(child) = &self.param_child
+      && let Some(entry) = child.probe_child(tail, method, values, Some(Cow::Borrowed(head)), &mut allowed)
+    {
+      return MatchResult::Found(entry);
     }
 
     // 3. Wildcard match (`*` / `*rest` / `{*rest}`).
-    if let Some(child) = &self.wildcard_child {
-      let mark = values.len();
-      values.push(Cow::Owned(segments.join("/")));
-      match child.resolve(&[], method, values) {
-        found @ MatchResult::Found(_) => return found,
-        MatchResult::MethodNotAllowed(allow) => {
-          values.truncate(mark);
-          allowed.merge(allow);
-        }
-        MatchResult::NotFound => values.truncate(mark),
-      }
+    if let Some(child) = &self.wildcard_child
+      && let Some(entry) = child.probe_child(&[], method, values, Some(Cow::Owned(segments.join("/"))), &mut allowed)
+    {
+      return MatchResult::Found(entry);
     }
 
     if allowed.is_empty() { MatchResult::NotFound } else { MatchResult::MethodNotAllowed(allowed) }
@@ -305,6 +297,19 @@ pub type RouteHandler = Box<dyn Fn(Request, RouteParams) -> Response>;
 #[derive(Default)]
 pub struct Router {
   root: TrieNode<RouteHandler>,
+}
+
+macro_rules! impl_router_verb_methods {
+  (($($handler_bound:tt)+); $(,)?) => {};
+  (($($handler_bound:tt)+); $fn:ident => $variant:ident $(, $rest_fn:ident => $rest_variant:ident)* $(,)?) => {
+    pub fn $fn<F>(&mut self, path: &str, handler: F) -> &mut Self
+    where
+      F: $($handler_bound)+ + 'static,
+    {
+      self.route(Method::$variant, path, handler)
+    }
+    impl_router_verb_methods!(($($handler_bound)+); $($rest_fn => $rest_variant),*);
+  };
 }
 
 macro_rules! impl_router_methods {
@@ -332,54 +337,7 @@ macro_rules! impl_router_methods {
         self
       }
 
-      pub fn get<F>(&mut self, path: &str, handler: F) -> &mut Self
-      where
-        F: $($handler_bound)+ + 'static,
-      {
-        self.route(Method::Get, path, handler)
-      }
-
-      pub fn post<F>(&mut self, path: &str, handler: F) -> &mut Self
-      where
-        F: $($handler_bound)+ + 'static,
-      {
-        self.route(Method::Post, path, handler)
-      }
-
-      pub fn put<F>(&mut self, path: &str, handler: F) -> &mut Self
-      where
-        F: $($handler_bound)+ + 'static,
-      {
-        self.route(Method::Put, path, handler)
-      }
-
-      pub fn patch<F>(&mut self, path: &str, handler: F) -> &mut Self
-      where
-        F: $($handler_bound)+ + 'static,
-      {
-        self.route(Method::Patch, path, handler)
-      }
-
-      pub fn delete<F>(&mut self, path: &str, handler: F) -> &mut Self
-      where
-        F: $($handler_bound)+ + 'static,
-      {
-        self.route(Method::Delete, path, handler)
-      }
-
-      pub fn head<F>(&mut self, path: &str, handler: F) -> &mut Self
-      where
-        F: $($handler_bound)+ + 'static,
-      {
-        self.route(Method::Head, path, handler)
-      }
-
-      pub fn options<F>(&mut self, path: &str, handler: F) -> &mut Self
-      where
-        F: $($handler_bound)+ + 'static,
-      {
-        self.route(Method::Options, path, handler)
-      }
+      impl_router_verb_methods!(($($handler_bound)+); get => Get, post => Post, put => Put, patch => Patch, delete => Delete, head => Head, options => Options);
     }
   };
 }

@@ -138,7 +138,7 @@ mod app {
       die("", format!("failed to change working directory to `{}`: {e}", d.display()), c_err);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let base_config = WorkerConfig { path: discover_config_path(&cwd), ..WorkerConfig::default() };
+    let base_config = WorkerConfig { path: discover_config_path(&cwd), color: globals.color, ..WorkerConfig::default() };
     match parse_args(&args, base_config).unwrap_or_else(|e| fail_cli(e, c_err)) {
       CliAction::Output(t) => emit_text(&t),
       CliAction::None => {}
@@ -201,6 +201,7 @@ mod app {
             config_overrides: o.config_overrides.clone(),
             trust_keys: o.trust_keys.clone(),
             allow_unsigned_wasm: o.allow_unsigned_wasm,
+            color: globals.color,
             ..WorkerConfig::default()
           };
           apply_quiet(&mut c, quiet);

@@ -2,7 +2,6 @@ use crate::cli::{BuildOptions, CliOutputOptions, validate_wasm_build_target};
 use crate::commands::{CheckStatus, DoctorCheck};
 use crate::config::{WorkerConfig, extract_plugin_builds, resolve_config_sync};
 use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config, resolve_base_process_env};
-use crate::runtime::{WatchDebouncer, next_debounced_batch};
 use crate::signing::{
   BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, validate_secret_key_permissions, validate_wit_world,
   write_file_atomic,
@@ -19,7 +18,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
@@ -28,17 +26,8 @@ pub(crate) type BuildResult<T> = std::result::Result<T, BuildError>;
 pub const DEFAULT_BUILD_CMD_TIMEOUT: Duration = Duration::from_secs(600);
 fn read_stream_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
   let mut out = Vec::new();
-  let mut chunk = [0u8; 8192];
-  loop {
-    let n = reader.read(&mut chunk)?;
-    if n == 0 {
-      break;
-    }
-    if out.len() < max_bytes {
-      let take = n.min(max_bytes - out.len());
-      out.extend_from_slice(&chunk[..take]);
-    }
-  }
+  std::io::copy(&mut reader.by_ref().take(max_bytes as u64), &mut out)?;
+  std::io::copy(&mut reader, &mut std::io::sink())?;
   Ok(out)
 }
 #[doc(hidden)]
@@ -360,9 +349,9 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
   if !opts.watch {
     return Ok(i32::from(!sum.all_succeeded()));
   }
-  let win = Duration::from_millis(DEFAULT_DEV_DEBOUNCE_MS.max(10));
-  let mut wctx = crate::dev::start_watch_context(&specs, &opts.path, DEFAULT_DEV_DEBOUNCE_MS).await?;
-  let reload_cfg = crate::dev::WatchReloadConfig::new(
+  crate::dev::run_build_watch_loop(
+    &mut specs,
+    &mut current_env,
     crate::dev::WatchReloadSpec {
       config_path: opts.path.clone(),
       build: opts.build.clone(),
@@ -371,34 +360,18 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
       config_overrides: config_overrides.to_vec(),
       plugins: opts.plugins.clone(),
     },
-    &wctx.fs,
-    wctx.fs_debounce_ms,
-    &wctx.tx,
-    &wctx.overflow,
-    "cordis build --watch",
-  );
-  let mut deb = WatchDebouncer::with_limits(win, win.saturating_mul(4), specs.len().max(1));
-  tokio::pin!(shutdown);
-  loop {
-    let batch = tokio::select! {
-      () = &mut shutdown => break,
-      b = next_debounced_batch(&mut wctx.rx, &wctx.overflow, &mut deb) => match b { Some(b) => b, None => break }
-    };
-    let overflowed = batch.overflowed || wctx.overflow.swap(false, Ordering::AcqRel);
-    let mut dirty = Vec::new();
-    if let Some(reloaded) = reload_cfg.reload_on_batch(&batch.items, overflowed, &specs).await {
-      current_env = reloaded.env;
-      if let Some((new_specs, new_ws, changed)) = reloaded.specs {
-        (specs, wctx.plugin_ws) = (new_specs, new_ws);
-        dirty.extend(changed);
+    DEFAULT_DEV_DEBOUNCE_MS,
+    shutdown,
+    |dirty, env_map| {
+      let key = key.clone();
+      let jobs = opts.build.jobs;
+      async move {
+        let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, key, Some(&env_map)).await;
+        emit(&sum)
       }
-    }
-    crate::dev::collect_dirty_specs(&specs, &batch.items, overflowed, &mut dirty);
-    if !dirty.is_empty() {
-      emit(&build_all_plugins_with_signing_and_env(&dirty, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await)?;
-    }
-  }
-  drop(wctx);
+    },
+  )
+  .await?;
   Ok(0)
 }
 
@@ -567,17 +540,8 @@ fn preset_build_host_env() -> impl Iterator<Item = (&'static str, std::ffi::OsSt
 
 async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
   let mut out = Vec::new();
-  let mut chunk = [0u8; 8192];
-  loop {
-    let n = reader.read(&mut chunk).await?;
-    if n == 0 {
-      break;
-    }
-    if out.len() < max_bytes {
-      let take = n.min(max_bytes - out.len());
-      out.extend_from_slice(&chunk[..take]);
-    }
-  }
+  tokio::io::copy(&mut (&mut reader).take(max_bytes as u64), &mut out).await?;
+  tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
   Ok(out)
 }
 

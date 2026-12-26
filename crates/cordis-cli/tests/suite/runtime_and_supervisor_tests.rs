@@ -2963,3 +2963,23 @@ fn atomic_write_wasm_writes_valid_components_cleans_temp_files_and_preserves_exi
     assert!(leftovers().is_empty(), "no leftover temp files after rejecting {label}");
   }
 }
+
+#[test]
+fn build_logger_wires_color_choice_keeps_file_logs_plain_and_filters_per_target() {
+  use cordis_cli::ColorChoice;
+
+  let dir = TestProject::new("logger-color-and-target");
+  let log_path = dir.path().join("app.log");
+  let cfg = WorkerConfig { log_level: Some("warn,http=debug".into()), log_file: Some(log_path.to_string_lossy().into()), color: ColorChoice::Always, ..WorkerConfig::default() };
+  let svc = build_logger(&cfg).expect("build_logger with per-target filter and ColorChoice::Always");
+  svc.logger("other").info(vec!["dropped-info".into()]);
+  svc.logger("http").debug(vec!["kept-http-debug".into()]);
+  svc.logger("other").warn(vec!["kept-other-warn".into()]);
+  drop(svc);
+
+  let contents = std::fs::read_to_string(&log_path).expect("read log file");
+  assert!(!contents.contains("\x1b["), "file log must never contain ANSI escape sequences even with --color=always: {contents:?}");
+  assert!(!contents.contains("dropped-info"), "default warn level must drop other::info: {contents:?}");
+  assert!(contents.contains("kept-http-debug"), "http=debug directive must keep http::debug: {contents:?}");
+  assert!(contents.contains("kept-other-warn"), "default warn level must keep other::warn: {contents:?}");
+}

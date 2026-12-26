@@ -64,18 +64,9 @@ pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
 
 #[inline]
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn push_u64(out: &mut String, mut n: u64) {
+pub(crate) fn push_u64(out: &mut String, n: u64) {
   let mut buf = [0u8; 20];
-  let mut i = 20;
-  loop {
-    i -= 1;
-    buf[i] = b'0' + (n % 10) as u8;
-    n /= 10;
-    if n == 0 {
-      break;
-    }
-  }
-  if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+  if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_u64(n, &mut buf)) {
     out.push_str(s);
   }
 }
@@ -83,8 +74,8 @@ pub(crate) fn push_u64(out: &mut String, mut n: u64) {
 #[inline]
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn push_i64(out: &mut String, n: i64) {
-  if n < 0 {
-    out.push('-');
+  let mut buf = [0u8; 21];
+  if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut buf)) {
+    out.push_str(s);
   }
-  push_u64(out, n.unsigned_abs());
 }

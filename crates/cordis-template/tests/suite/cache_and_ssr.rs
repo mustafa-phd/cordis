@@ -166,6 +166,69 @@ async fn async_slots_streaming_and_document_csp_nonce() {
   assert!(async_str.contains("<p>fresh</p>"));
 }
 
+#[test]
+fn single_async_slot_with_timeout_outside_tokio_runtime_does_not_panic() {
+  struct ThreadWaker(std::thread::Thread);
+  impl std::task::Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.unpark();
+    }
+  }
+  struct YieldOnce(bool);
+  impl std::future::Future for YieldOnce {
+    type Output = Result<String, TemplateError>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+      if !self.0 {
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        return std::task::Poll::Pending;
+      }
+      std::task::Poll::Ready(Ok("<p>resolved</p>".into()))
+    }
+  }
+
+  let tpl = compile("<main><slot name=\"feed\" /></main>");
+  let opts = RenderOptions::new().with_boundary_timeout(Some(Duration::from_secs(5))).with_render_timeout(Some(Duration::from_secs(10)));
+  let ctx = RenderContext::new().with_options(opts).with_async_slot("feed", || YieldOnce(false));
+
+  let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+  let mut cx = std::task::Context::from_waker(&waker);
+  let empty = HashMap::new();
+  let mut fut = std::pin::pin!(render_to_string_async(&tpl, &empty, &ctx));
+  let html = loop {
+    match fut.as_mut().poll(&mut cx) {
+      std::task::Poll::Ready(res) => break res.unwrap(),
+      std::task::Poll::Pending => std::thread::park(),
+    }
+  };
+  assert_eq!(html, "<main><p>resolved</p></main>");
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_async_slot_failure_and_timeout_without_inline_fallback_emit_default_fallback() {
+  let tpl_no_fb = compile("<main><slot name=\"feed\" /></main>");
+  let expected_default = format!("<main>{}</main>", cordis_ssr::FALLBACK);
+
+  let fail_ctx = RenderContext::new().with_async_slot("feed", || async { Err(TemplateError::Render("boom".into())) });
+  let fail_html = render_to_string_async(&tpl_no_fb, &HashMap::new(), &fail_ctx).await.unwrap();
+  assert_eq!(fail_html, expected_default);
+
+  let timeout_opts = RenderOptions::new().with_boundary_timeout(Some(Duration::from_millis(50)));
+  let timeout_ctx = RenderContext::new().with_options(timeout_opts).with_async_slot("feed", std::future::pending);
+  let timeout_html = render_to_string_async(&tpl_no_fb, &HashMap::new(), &timeout_ctx).await.unwrap();
+  assert_eq!(timeout_html, expected_default);
+
+  // Inline fallback still takes precedence over default fallback when provided
+  let tpl_with_fb = compile("<main><slot name=\"feed\"><em>inline</em></slot></main>");
+  let inline_fail = render_to_string_async(&tpl_with_fb, &HashMap::new(), &fail_ctx).await.unwrap();
+  assert_eq!(inline_fail, "<main><em>inline</em></main>");
+  let inline_timeout = render_to_string_async(&tpl_with_fb, &HashMap::new(), &timeout_ctx).await.unwrap();
+  assert_eq!(inline_timeout, "<main><em>inline</em></main>");
+}
+
 #[tokio::test]
 async fn template_service_nested_components_scoping_monotonic_intercepts_and_caching() {
   let (app, svc) = start_template_service().await;

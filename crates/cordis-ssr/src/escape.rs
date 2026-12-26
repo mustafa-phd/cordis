@@ -115,16 +115,24 @@ fn find_html_swar<const ATTR: bool>(b: &[u8]) -> Option<usize> {
   None
 }
 
-// HTML entities for '"' (2), '&' (6), '\'' (7), '<' (12), '>' (14) indexed by `c & 15`.
-const HTML_ENTITIES: [&str; 16] = {
-  let mut t = [""; 16];
-  t[(b'"' & 15) as usize] = "&quot;";
-  t[(b'&' & 15) as usize] = "&amp;";
-  t[(b'\'' & 15) as usize] = "&#39;";
-  t[(b'<' & 15) as usize] = "&lt;";
-  t[(b'>' & 15) as usize] = "&gt;";
-  t
-};
+#[inline(always)]
+fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
+  if ATTR {
+    match c {
+      b'&' => o.push_str("&amp;"),
+      b'<' => o.push_str("&lt;"),
+      b'>' => o.push_str("&gt;"),
+      b'"' => o.push_str("&quot;"),
+      _ => o.push_str("&#39;"),
+    }
+  } else {
+    match c {
+      b'&' => o.push_str("&amp;"),
+      b'<' => o.push_str("&lt;"),
+      _ => o.push_str("&gt;"),
+    }
+  }
+}
 
 #[inline(never)]
 fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) {
@@ -136,7 +144,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
   if p > 0 {
     o.push_str(&s[..p]);
   }
-  o.push_str(HTML_ENTITIES[(b[p] & 15) as usize]);
+  push_esc_html_byte::<ATTR>(b[p], o);
   let mut last = p + 1;
   let (chunks, rem) = b[last..].as_chunks::<8>();
   let mut base = last;
@@ -148,7 +156,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
       if last < pos {
         o.push_str(&s[last..pos]);
       }
-      o.push_str(HTML_ENTITIES[(b[pos] & 15) as usize]);
+      push_esc_html_byte::<ATTR>(b[pos], o);
       last = pos + 1;
     }
     base += 8;
@@ -160,8 +168,73 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
       if last < pos {
         o.push_str(&s[last..pos]);
       }
-      o.push_str(HTML_ENTITIES[(c & 15) as usize]);
+      push_esc_html_byte::<ATTR>(c, o);
       last = pos + 1;
+    }
+  }
+  if last < b.len() {
+    o.push_str(&s[last..]);
+  }
+}
+
+#[inline]
+fn html_char_ref_len(b: &[u8]) -> Option<usize> {
+  if b.first() != Some(&b'&') {
+    return None;
+  }
+  let rest = &b[1..];
+  if let Some(after) = rest.strip_prefix(b"#") {
+    let (digits, is_hex) = match after.first() {
+      Some(b'x' | b'X') => (&after[1..], true),
+      _ => (after, false),
+    };
+    let mut n = 0usize;
+    while n < digits.len().min(8) && if is_hex { digits[n].is_ascii_hexdigit() } else { digits[n].is_ascii_digit() } {
+      n += 1;
+    }
+    return (n > 0 && digits.get(n) == Some(&b';')).then_some(2 + usize::from(is_hex) + n + 1);
+  }
+  if !rest.first().is_some_and(u8::is_ascii_alphabetic) {
+    return None;
+  }
+  let mut n = 1usize;
+  while n < rest.len().min(32) && rest[n].is_ascii_alphanumeric() {
+    n += 1;
+  }
+  (rest.get(n) == Some(&b';')).then_some(1 + n + 1)
+}
+
+/// Writes an already-HTML-encoded attribute value into a double-quoted attribute,
+/// escaping `<`, `>`, `"`, `'` and bare `&` while preserving valid HTML character references.
+#[inline]
+pub(crate) fn write_escaped_attr_preserving_entities(s: &str, o: &mut String) {
+  let b = s.as_bytes();
+  let Some(mut i) = find_attr_escape(b) else {
+    o.push_str(s);
+    return;
+  };
+  o.reserve(b.len().saturating_add(16));
+  let mut last = 0usize;
+  while i < b.len() {
+    let c = b[i];
+    if c == b'&'
+      && let Some(len) = html_char_ref_len(&b[i..])
+    {
+      i += len;
+    } else if ATTR_ESC_LUT[c as usize] != 0 {
+      if last < i {
+        o.push_str(&s[last..i]);
+      }
+      push_esc_html_byte::<true>(c, o);
+      i += 1;
+      last = i;
+    } else {
+      i += 1;
+    }
+    if let Some(rel) = find_attr_escape(&b[i..]) {
+      i += rel;
+    } else {
+      break;
     }
   }
   if last < b.len() {

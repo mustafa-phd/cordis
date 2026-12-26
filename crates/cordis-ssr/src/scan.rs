@@ -1208,6 +1208,12 @@ pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_b
   m
 }
 
+/// Finds the first real `</head>` closing tag in HTML data context, stopping at the first real
+/// `<body>` open tag to avoid scanning large body payloads when `</head>` is absent.
+pub(crate) fn find_head_close(s: &str) -> Option<usize> {
+  find_doc_markers(s, true, false, false).head_close
+}
+
 /// Finds the attribute spans `(attr_start, attr_end)` of the first real `<html>` and `<body>`
 /// opening tags in HTML data context.
 pub(crate) fn find_root_open_tags(s: &str, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>) {

@@ -1,222 +1,202 @@
 ---
-description: Register side effects with ctx.effect(), control their disposal and failures, and understand how components run as effects.
+description: Register structured side effects with Context::effect and Context::on_dispose, manage synchronous and asynchronous teardown, and compose LIFO child disposables.
 ---
 
 # Effects
 
-`ctx.effect()` is the single primitive for creating and managing side effects in Cordis. Every Cordis API that produces a side effect is built on `ctx.effect()`, ensuring that all side effects are tracked and reverted consistently. This page covers how to register effects, how to control their lifecycle and failures, and how effects relate to components.
+`Context::effect` is the single primitive for creating and managing side effects in `cordis-core`. Every Cordis API that produces a side effect — event listeners, service provisions, child component fibers, routes, and timers — attaches a disposable to the calling fiber so resources are tracked and reverted automatically when a component reloads or unloads.
 
 ## Registering Effects
 
-`ctx.effect(setup)` runs `setup` immediately and collects any teardown functions that `setup` returns or yields, so the effect can be disposed either manually, or automatically when the component is disposed. `setup` can take various forms depending on whether the effect is synchronous or asynchronous, and whether it involves one step or several.
+`ctx.effect(setup, label)` runs `setup` immediately on the calling context's fiber and turns the returned `EffectOutput` into a tracked `Disposable`:
 
-### Functions
+```rust
+use std::sync::{
+  Arc,
+  atomic::{AtomicBool, Ordering},
+};
+use cordis_core::{Context, CoreError, EffectOutput};
 
-In the simplest form, `setup` runs synchronously and returns a teardown function:
+fn register_heartbeat(ctx: &Context) -> Result<(), CoreError> {
+  let active = Arc::new(AtomicBool::new(true));
+  let flag = Arc::clone(&active);
 
-```ts twoslash
-import { Context } from 'cordis'
-declare const ctx: Context
-// ---cut---
-ctx.effect(() => {
-  const timer = setInterval(() => {
-    console.log('tick')
-  }, 1000)
-  return () => clearInterval(timer)
-}, 'heartbeat')
-```
+  let _handle = ctx.effect(
+    move || {
+      // Acquire resource synchronously, then return a synchronous disposer.
+      Ok(EffectOutput::sync(move || {
+        flag.store(false, Ordering::Release);
+        Ok(())
+      }))
+    },
+    Some("heartbeat"),
+  )?;
 
-### Async Functions
-
-Both setup and teardown can be asynchronous. When `setup` returns a [`Promise`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise), Cordis waits for the promise to resolve before collecting the teardown function; if the teardown function itself returns a [`Promise`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise), Cordis awaits that promise during disposal:
-
-```ts twoslash
-import { Context } from 'cordis'
-declare const ctx: Context
-declare function openConnection(): Promise<{ close(): Promise<void> }>
-// ---cut---
-ctx.effect(async () => {
-  const connection = await openConnection()
-  return async () => {
-    await connection.close()
-  }
-}, 'db-connection')
-```
-
-### Generators
-
-When an effect acquires several resources in sequence, `setup` can be a generator function (or return any sync iterable) that yields each teardown function immediately after acquiring the corresponding resource. During disposal, Cordis runs the yielded teardown functions serially in reverse (LIFO) order:
-
-```ts twoslash
-import { Context } from 'cordis'
-declare const ctx: Context
-declare function acquireLock(): { release(): void }
-declare function openFile(): { close(): void }
-// ---cut---
-ctx.effect(function* () {
-  const lock = acquireLock()
-  yield () => lock.release()
-
-  const file = openFile()
-  yield () => file.close()
-}, 'locked-file')
-```
-
-### Async Generators
-
-Asynchronous steps and multi-step sequences combine in an `async function*` generator (or any async iterable), mixing synchronous and asynchronous setup and teardown steps freely. If disposal begins before the iterator finishes, Cordis closes the iterator via `return()` and runs every teardown function yielded so far in reverse order:
-
-```ts twoslash
-import { Context } from 'cordis'
-declare const ctx: Context
-declare function acquireLock(): { release(): void }
-declare function openConnection(): Promise<{ close(): Promise<void> }>
-// ---cut---
-ctx.effect(async function* () {
-  const lock = acquireLock()
-  yield () => lock.release()
-
-  const connection = await openConnection()
-  yield async () => await connection.close()
-}, 'locked-connection')
-```
-
-## Controlling Effects
-
-Every call to `ctx.effect()` returns a handle for controlling the effect: stopping it early, observing setup completion and failures, and inspecting suppressed errors when multiple teardown functions fail.
-
-### Stopping an Effect
-
-Calling the returned `dispose` function starts disposal immediately and detaches the effect from the component once disposal settles:
-
-```ts twoslash
-import { Context } from 'cordis'
-declare const ctx: Context
-// ---cut---
-const dispose = ctx.effect(() => {
-  const timer = setInterval(() => console.log('tick'), 1000)
-  return () => clearInterval(timer)
-})
-
-dispose()
-```
-
-Disposal runs at most once even if `dispose()` is called multiple times. When setup or teardown is asynchronous, `dispose()` returns a [`Promise`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise) that settles once disposal finishes, and subsequent calls return the same promise so every caller can await the ongoing disposal.
-
-If a teardown function fails, calling `dispose()` propagates the error to the caller, throwing synchronously when both setup and teardown are synchronous or rejecting the returned promise when either is asynchronous. During automatic component disposal, Cordis reports teardown errors through the `error` event of the component registry instead, so other effects on the component still revert.
-
-### Observing Setup
-
-How setup completion and setup failures are observed depends on whether `setup` is synchronous or asynchronous:
-
-- **Synchronous setup**: runs immediately during `ctx.effect()`. If `setup` throws synchronously, `ctx.effect()` throws that error directly and does not register the effect. Any teardown functions yielded before the throw are rolled back in reverse order; rollback errors are logged, and any asynchronous rollback is still awaited when the component is disposed.
-- **Asynchronous setup**: does not throw from `ctx.effect()`. Instead, the returned handle is also a [`Promise`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise). Awaiting the handle waits until setup settles, resolving to a `dispose` function sharing the same disposal on success, or rejecting with the setup error on failure after rolling back any teardown functions collected so far.
-
-```ts twoslash
-import { Context } from 'cordis'
-declare const ctx: Context
-declare function openConnection(): Promise<{ close(): Promise<void> }>
-// ---cut---
-const handle = ctx.effect(async () => {
-  const connection = await openConnection()
-  return () => connection.close()
-})
-
-const dispose = await handle
-await dispose()
-```
-
-Calling `handle()` while asynchronous setup is still in flight waits for setup to finish and then disposes the effect. Calling `handle()` or `dispose()` propagates only teardown or rollback errors and does not rethrow setup errors.
-
-### Suppressed Errors
-
-When a teardown function fails, Cordis still runs every remaining teardown function in the effect. If multiple teardown functions fail during disposal, Cordis combines the errors into a [`SuppressedError`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/SuppressedError) chain, where `error` holds the newer failure and `suppressed` holds the earlier one:
-
-```ts twoslash
-import assert from 'node:assert'
-import { Context } from 'cordis'
-declare const ctx: Context
-// ---cut---
-const dispose = ctx.effect(function* () {
-  yield () => {
-    throw new Error('first')
-  }
-  yield () => {
-    throw new Error('second')
-  }
-  yield () => {
-    throw new Error('third')
-  }
-})
-
-try {
-  dispose()
-} catch (e) {
-  // Teardown functions run in reverse order.
-  assert(e instanceof SuppressedError)
-  assert.equal(e.error.message, 'first')
-  assert(e.suppressed instanceof SuppressedError)
-  assert.equal(e.suppressed.error.message, 'second')
-  assert.equal(e.suppressed.suppressed.message, 'third')
+  Ok(())
 }
 ```
 
-## Effects and Components
+If you do not need a setup phase and only want to register a synchronous teardown callback, use `ctx.on_dispose(f)`:
 
-Components build directly on the effect model: a component's body is itself an effect, and whether teardowns run concurrently or serially depends on whether they are yielded from an iterator.
+```rust
+use cordis_core::{Context, CoreError};
 
-### Components as Effects
-
-A function component, an object component's `apply()` method, and a class component's `[Service.init]()` method are all executed as effects. Any component can therefore return a teardown function, be `async`, or return a sync or async iterator, following the same setup, rollback and disposal semantics as `ctx.effect()`:
-
-```ts twoslash
-import { Context } from 'cordis'
-declare function openDatabase(): Promise<{ close(): Promise<void> }>
-declare function startServer(db: { close(): Promise<void> }): Promise<{ close(): Promise<void> }>
-// ---cut---
-export async function* app(ctx: Context) {
-  const db = await openDatabase()
-  yield () => db.close()
-
-  const server = await startServer(db)
-  yield () => server.close()
+fn register_cleanup(ctx: &Context) -> Result<(), CoreError> {
+  let _handle = ctx.on_dispose(|| {
+    // Runs synchronously when disposed or when the fiber unloads.
+    Ok(())
+  })?;
+  Ok(())
 }
 ```
 
-### Concurrent and Serial Teardown
+### `EffectOutput` Variants
 
-At the component level, effects registered through `ctx.effect()` are unordered with respect to one another; only teardown functions yielded from the same iterator have a guaranteed execution order:
+`EffectOutput` describes what teardown work `ctx.effect` (or a `Component` body) registers:
 
-- **Concurrent teardown**: effects attached directly to a component, whether created during initialization or later at runtime, run concurrently when the component is disposed without waiting for one another to finish.
-- **Serial teardown**: teardown functions yielded from a single iterator effect run serially in reverse (LIFO) order, so each teardown finishes before the previous one starts.
+| Constructor / Variant                                                                 | Description                                                                                                                               |
+| ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `EffectOutput::None` (also `().into()`)                                               | No teardown action is required.                                                                                                           |
+| `EffectOutput::sync(f)`                                                               | Registers a synchronous teardown closure (`DisposerFn::Sync`).                                                                            |
+| `EffectOutput::async_fn(f)`                                                           | Registers an asynchronous teardown closure returning any `Future<Output = Result<(), CoreError>> + Send + 'static` (`DisposerFn::Async`). |
+| `EffectOutput::async_disposer(f)`                                                     | Registers an asynchronous teardown closure returning `BoxFuture<'static, Result<(), CoreError>>` (`DisposerFn::Async`).                   |
+| `EffectOutput::children(vec)` (also `Disposable::into()` / `Vec<Disposable>::into()`) | Detaches each child `Disposable` from the fiber's top-level list and groups them under a single parent effect disposed in LIFO order.     |
 
-To enforce serial teardown across separate `ctx.effect()` calls on the same component, yield each returned `dispose` function inside an iterator effect or a generator component. Yielding a `dispose` function moves that effect out of the component's concurrent disposal set into the enclosing iterator, so the inner effect runs serially with the iterator's other teardowns and reverts whenever the enclosing effect is stopped:
+### Asynchronous Teardown
 
-```ts twoslash
-import { Context } from 'cordis'
-declare const ctx: Context
-declare function openDatabase(): { close(): Promise<void> }
-declare function startWorker(): { drain(): Promise<void> }
-// ---cut---
-function connectDatabase(ctx: Context) {
-  return ctx.effect(async () => {
-    const db = await openDatabase()
-    return () => db.close()
+When teardown requires `.await` (for example, draining a network connection or flushing a handle), return `EffectOutput::async_fn` or `EffectOutput::async_disposer`:
+
+```rust
+use cordis_core::{Context, CoreError, EffectOutput};
+
+async fn open_connection() -> Result<Connection, CoreError> {
+  // ...
+  # todo!()
+}
+
+struct Connection;
+impl Connection {
+  async fn close(self) -> Result<(), CoreError> {
+    Ok(())
+  }
+}
+
+async fn mount_connection(ctx: &Context) -> Result<(), CoreError> {
+  let conn = open_connection().await?;
+  let _handle = ctx.effect(
+    move || Ok(EffectOutput::async_fn(move || async move { conn.close().await })),
+    Some("db-connection"),
+  )?;
+  Ok(())
+}
+```
+
+## Controlling Effects with `Disposable`
+
+Every call to `ctx.effect` or `ctx.on_dispose` returns a `Disposable` handle (`Clone` + `Debug`). Disposal is idempotent: calling `dispose().await` or `dispose_sync()` more than once is a no-op after the first call.
+
+```rust
+use cordis_core::{Context, CoreError, EffectOutput};
+
+async fn example(ctx: &Context) -> Result<(), CoreError> {
+  let handle = ctx.effect(|| Ok(EffectOutput::sync(|| Ok(()))), Some("ephemeral"))?;
+
+  // Synchronous disposal succeeds when neither the effect nor any child is async.
+  handle.dispose_sync()?;
+
+  // Async disposal works for both synchronous and asynchronous disposers.
+  let async_handle = ctx.effect(
+    || Ok(EffectOutput::async_fn(|| async { Ok(()) })),
+    Some("async-ephemeral"),
+  )?;
+  async_handle.dispose().await?;
+  Ok(())
+}
+```
+
+Key behavioral guarantees:
+
+- **`dispose_sync()` vs `dispose().await`**: Calling `dispose_sync()` on a `Disposable` whose subtree contains an asynchronous disposer (or child fiber / service provider) returns `Err(CoreError::AsyncDisposalRequired)` without marking the effect disposed, so you can immediately fall back to `handle.dispose().await`.
+- **Stale or inactive contexts**: Calling `ctx.effect` or `ctx.on_dispose` on a disposed fiber returns `Err(CoreError::Disposed)`, on a non-running fiber returns `Err(CoreError::NotRunning)`, and on a context from an earlier restart generation returns `Err(CoreError::StaleContext { expected, actual })` (rolling back the newly created effect entry automatically).
+- **Panic safety**: Synchronous setup closures, synchronous disposers, and asynchronous disposers are wrapped with `catch_unwind`; panics are converted into `CoreError::Panic(...)` instead of poisoning runtime state.
+
+## LIFO Child Disposal
+
+Disposables attached to a fiber are popped from the back (`pop_back`) when the fiber unloads, so resources acquired later are torn down before resources acquired earlier (LIFO).
+
+Similarly, when an effect returns `EffectOutput::children(vec![first, second])`:
+
+1. Both child handles are detached from the fiber's top-level disposable list and owned by the composite effect.
+2. Disposing the composite effect runs `second` before `first` (strict reverse / LIFO order).
+3. If any child disposer fails, remaining child disposers still run to completion so resources are not leaked.
+
+```rust
+use cordis_core::{Context, CoreError, EffectOutput};
+
+async fn lock_and_open(ctx: &Context) -> Result<(), CoreError> {
+  let lock_disp = ctx.on_dispose(|| Ok(()))?;
+  let file_disp = ctx.on_dispose(|| Ok(()))?;
+
+  // Disposing `composite` tears down `file_disp` first, then `lock_disp`.
+  let composite = ctx.effect(
+    move || Ok(EffectOutput::children(vec![lock_disp, file_disp])),
+    Some("locked-file"),
+  )?;
+
+  composite.dispose().await?;
+  Ok(())
+}
+```
+
+## Error Handling & `AggregateError`
+
+How failures are surfaced depends on where they occur:
+
+- **Manual disposal (`Disposable::dispose` / `Disposable::dispose_sync`)**: Returns `Result<(), CoreError>`. When a composite `EffectOutput::Children` effect runs multiple disposers and more than one fails, every remaining disposer still runs and the first `CoreError` is returned to the caller.
+- **Automatic fiber cleanup**: When a fiber unloads or restarts, every registered disposable is reverted in LIFO order. Any `CoreError` returned by a disposer (or timeout exceeded against `FiberOptions::dispose_timeout`) is reported through `ctx.report_error(err)`, which emits `ErrorEvent` to listeners registered via `ctx.on_error(...)` (falling back to `stderr` if no `ErrorEvent` listener handles it).
+- **Multi-listener failures (`AggregateError`)**: When an event bus dispatch (`Context::emit`, `Context::emit_async`, `Context::emit_mut`, etc.) runs multiple effect-backed listeners and one or more fail, `cordis-core` collects every failure message into an `AggregateError { event, errors, message }` (convertible into `CoreError::Aggregate(AggregateError)`), ensuring no listener failure silently aborts sibling listeners.
+
+```rust
+use cordis_core::{AggregateError, Context, CoreError, event_key};
+
+event_key!(struct ShutdownHook => "app:shutdown");
+
+fn handle_shutdown(ctx: &Context) -> Result<(), CoreError> {
+  if let Err(agg) = ctx.emit::<ShutdownHook>(&()) {
+    let err: AggregateError = agg;
+    eprintln!("{} listener(s) failed for {}: {:?}", err.errors.len(), err.event, err.errors);
+    return Err(CoreError::Aggregate(err));
+  }
+  Ok(())
+}
+```
+
+## Components as Effects
+
+Every `Component` and `Plugin` body returns `Result<EffectOutput, CoreError>` (synchronously via `Component::new` / `Component::with_config`, or asynchronously via `Component::new_async` / `Component::with_config_async` / `Plugin::apply_async`).
+
+```rust
+use cordis_core::{Component, Context, CoreError, EffectOutput, FiberSnapshot};
+
+async fn mount_app(ctx: &Context) -> Result<(), CoreError> {
+  let app = Component::new_async(|child_ctx| async move {
+    let sub = child_ctx.on_dispose(|| Ok(()))?;
+    Ok(EffectOutput::from(sub))
   })
+  .with_name("app");
+
+  let fiber = ctx.use_component(app)?;
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  // Disposing the fiber reverts both the returned EffectOutput and any effects
+  // registered on `child_ctx` in LIFO order.
+  fiber.dispose().await?;
+  Ok(())
 }
-
-function launchWorker(ctx: Context) {
-  return ctx.effect(() => {
-    const worker = startWorker()
-    return async () => await worker.drain()
-  })
-}
-
-// Ensures `worker.drain()` settles before `db.close()` starts.
-const stop = ctx.effect(function* () {
-  yield connectDatabase(ctx)
-  yield launchWorker(ctx)
-})
-
-await stop()
 ```
+
+## See Also
+
+- [Fiber](../advanced/fiber.md) — fiber lifecycle states, dynamic configuration updates, and graceful shutdown.
+- [Context Reference](../../reference/cordis/context.md) — complete `Context` API reference.
+- [Fiber Reference](../../reference/cordis/fiber.md) — complete `Fiber`, `EffectOutput`, and `Disposable` API reference.
