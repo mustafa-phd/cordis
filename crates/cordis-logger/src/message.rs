@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_integrity::codec::PostcardDecodeError;
+use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::{Deserialize, Serialize};
 
 use crate::level::LoggerType;
@@ -17,22 +17,62 @@ pub enum LogValue {
   Float(f64),
   Bool(bool),
   Null,
+  Array(Vec<LogValue>),
+  Object(BTreeMap<String, LogValue>),
 }
+const _: () = assert!(std::mem::size_of::<LogValue>() <= 32);
 impl LogValue {
   pub fn as_str(&self) -> Option<&str> {
     if let Self::String(s) = self { Some(s) } else { None }
   }
+  pub fn as_array(&self) -> Option<&[LogValue]> {
+    if let Self::Array(a) = self { Some(a) } else { None }
+  }
+  pub fn as_object(&self) -> Option<&BTreeMap<String, LogValue>> {
+    if let Self::Object(m) = self { Some(m) } else { None }
+  }
+  fn fmt_bounded(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+    match self {
+      Self::String(s) => f.write_str(s),
+      Self::Int(v) => fmt::Display::fmt(v, f),
+      Self::Uint(v) => fmt::Display::fmt(v, f),
+      Self::Float(v) => fmt::Display::fmt(v, f),
+      Self::Bool(v) => fmt::Display::fmt(v, f),
+      Self::Null => f.write_str("null"),
+      Self::Array(items) => {
+        if depth >= DEFAULT_MAX_POSTCARD_DEPTH {
+          return f.write_str("[...]");
+        }
+        f.write_str("[")?;
+        for (i, item) in items.iter().enumerate() {
+          if i > 0 {
+            f.write_str(", ")?;
+          }
+          item.fmt_bounded(f, depth + 1)?;
+        }
+        f.write_str("]")
+      }
+      Self::Object(map) => {
+        if depth >= DEFAULT_MAX_POSTCARD_DEPTH {
+          return f.write_str("{...}");
+        }
+        f.write_str("{")?;
+        for (i, (k, v)) in map.iter().enumerate() {
+          if i > 0 {
+            f.write_str(", ")?;
+          }
+          f.write_str(k)?;
+          f.write_str(": ")?;
+          v.fmt_bounded(f, depth + 1)?;
+        }
+        f.write_str("}")
+      }
+    }
+  }
 }
 impl fmt::Display for LogValue {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::String(s) => f.write_str(s),
-      Self::Int(v) => v.fmt(f),
-      Self::Uint(v) => v.fmt(f),
-      Self::Float(v) => v.fmt(f),
-      Self::Bool(v) => v.fmt(f),
-      Self::Null => f.write_str("null"),
-    }
+    self.fmt_bounded(f, 0)
   }
 }
 macro_rules! impl_log_value_from {
@@ -49,6 +89,16 @@ impl_log_value_from!(Bool: bool);
 impl<T: Into<LogValue>> From<Option<T>> for LogValue {
   fn from(v: Option<T>) -> Self {
     v.map_or(Self::Null, Into::into)
+  }
+}
+impl<T: Into<LogValue>> From<Vec<T>> for LogValue {
+  fn from(v: Vec<T>) -> Self {
+    Self::Array(v.into_iter().map(Into::into).collect())
+  }
+}
+impl<T: Into<LogValue>> From<BTreeMap<String, T>> for LogValue {
+  fn from(m: BTreeMap<String, T>) -> Self {
+    Self::Object(m.into_iter().map(|(k, v)| (k, v.into())).collect())
   }
 }
 
@@ -134,13 +184,6 @@ impl Bindings {
       (Some(s), true) => s.iter().try_for_each(|(k, v)| f(k, v)),
       (Some(_), false) => self.iter().try_for_each(|(k, v)| f(k, v)),
     }
-  }
-  #[inline]
-  pub(crate) fn for_each_entry(&self, mut f: impl FnMut(&str, &LogValue)) {
-    let _ = self.try_for_each_entry::<std::convert::Infallible>(|k, v| {
-      f(k, v);
-      Ok(())
-    });
   }
   fn find_in<'a>(slice: &'a [(String, LogValue)], key: &str) -> Option<&'a LogValue> {
     slice.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().map(|i| &slice[i].1)
@@ -290,7 +333,7 @@ impl Message {
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
     let mut out = Vec::with_capacity(128);
-    crate::format::encode_message_postcard_into(&mut out, self);
+    crate::format::encode_message_postcard_into(&mut out, self).map_err(|()| postcard::Error::SerdeSerCustom)?;
     Ok(out)
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {

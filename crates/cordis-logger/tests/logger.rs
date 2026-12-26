@@ -3809,3 +3809,204 @@ fn file_exporter_rotation_never_clobbers_existing_or_concurrent_archives() {
   let race_archives = list_rotated(race_dir.path(), "race.log.1970-01-02.");
   assert!(race_archives.len() > 1, "expected additional rotated archives beyond sentinel, got {race_archives:?}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_rotation_retry_cap_and_archive_scan_truncation() {
+  // 1. Retry cap exhaustion: 64 consecutive AlreadyExists collisions return an explicit error instead of spinning.
+  let cap_dir = TempDir::new("rot-retry-cap");
+  let cap_path = cap_dir.path().join("cap.log");
+  for seq in 1..=64u64 {
+    std::fs::write(cap_dir.path().join(format!("cap.log.1970-01-02.{seq:06}")), format!("pre-{seq}\n")).unwrap();
+  }
+  {
+    let cfg = FileExporterConfig::new(&cap_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(32));
+    let exp = FileExporter::new_with_scan_limit_for_test(cfg, 0).unwrap();
+    exp.export(&make_msg(1, DAY_MS + 10, "r", LoggerType::Info, "first-record-padding-0123456789abcdef")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 20, "r", LoggerType::Info, "second-record-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    let err = exp.last_error().expect("64 collisions must record retry cap error");
+    assert!(err.contains("exceeded 64 archive collision retries"), "unexpected retry cap error: {err}");
+  }
+  assert_eq!(std::fs::read_to_string(cap_dir.path().join("cap.log.1970-01-02.000001")).unwrap(), "pre-1\n");
+  assert_eq!(std::fs::read_to_string(cap_dir.path().join("cap.log.1970-01-02.000064")).unwrap(), "pre-64\n");
+
+  // 2. Retry cap boundary: 63 collisions succeed on the 64th attempt (000064).
+  let ok_dir = TempDir::new("rot-retry-ok");
+  let ok_path = ok_dir.path().join("ok.log");
+  for seq in 1..=63u64 {
+    std::fs::write(ok_dir.path().join(format!("ok.log.1970-01-02.{seq:06}")), format!("pre-{seq}\n")).unwrap();
+  }
+  {
+    let cfg = FileExporterConfig::new(&ok_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(32));
+    let exp = FileExporter::new_with_scan_limit_for_test(cfg, 0).unwrap();
+    exp.export(&make_msg(1, DAY_MS + 10, "r", LoggerType::Info, "first-record-padding-0123456789abcdef")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 20, "r", LoggerType::Info, "second-record-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    assert_eq!(exp.last_error(), None);
+  }
+  assert!(std::fs::read_to_string(ok_dir.path().join("ok.log.1970-01-02.000064")).unwrap().contains("first-record-padding"));
+
+  // 3. Archive scan truncation: prunes excess regular archives in window, drops cache, records error, and recovers once un-truncated.
+  let trunc_dir = TempDir::new("rot-trunc");
+  let trunc_path = trunc_dir.path().join("trunc.log");
+  for seq in 1..=5u64 {
+    std::fs::write(trunc_dir.path().join(format!("trunc.log.1970-01-02.{seq:06}")), format!("old-{seq}\n")).unwrap();
+  }
+  for i in 0..6u64 {
+    std::fs::write(trunc_dir.path().join(format!("decoy-{i:02}.tmp")), "x").unwrap();
+  }
+  {
+    let cfg = FileExporterConfig::new(&trunc_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(32)).with_max_files(Some(1));
+    let exp = FileExporter::new_with_scan_limit_for_test(cfg, 8).unwrap();
+    exp.export(&make_msg(1, DAY_MS + 10, "t", LoggerType::Info, "first-trunc-padding-0123456789abcdef")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 20, "t", LoggerType::Info, "second-trunc-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    let err = exp.last_error().expect("truncated archive scan must record error");
+    assert!(err.contains("archive scan truncated after 8 entries"), "unexpected truncation error: {err}");
+    let after_partial = list_rotated(trunc_dir.path(), "trunc.log.");
+    assert!(after_partial.len() < 6, "expected partial prune to remove excess regular archives in window, got {after_partial:?}");
+
+    // Remove decoys so the directory is no longer truncated; next rotation must re-scan (not use stale cache), prune to 1, and clear last_error.
+    for i in 0..6u64 {
+      std::fs::remove_file(trunc_dir.path().join(format!("decoy-{i:02}.tmp"))).unwrap();
+    }
+    exp.export(&make_msg(3, DAY_MS + 30, "t", LoggerType::Info, "third-trunc-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    assert_eq!(exp.last_error(), None, "subsequent un-truncated prune must clear truncation error");
+    assert_eq!(list_rotated(trunc_dir.path(), "trunc.log.").len(), 1);
+  }
+
+  // 4. Production MAX_SCAN_DIR_ENTRIES (16_384) truncation end-to-end via FileExporter::new.
+  let big_dir = TempDir::new("rot-trunc-16k");
+  let big_path = big_dir.path().join("big.log");
+  for i in 0..16_385usize {
+    let _ = std::fs::File::create(big_dir.path().join(format!("z{i:05}"))).unwrap();
+  }
+  {
+    let exp = file_exp(&big_path, block_cfg(), RotationPolicy::Size(32), Some(1));
+    exp.export(&make_msg(1, DAY_MS + 10, "b", LoggerType::Info, "big-first-padding-0123456789abcdef")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 20, "b", LoggerType::Info, "big-second-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    let err = exp.last_error().expect("16385+ entries must trigger MAX_SCAN_DIR_ENTRIES truncation error");
+    assert!(err.contains("archive scan truncated after 16384 entries"), "unexpected 16k truncation error: {err}");
+  }
+}
+
+#[test]
+fn nested_log_value_array_object_parity_and_bounds() {
+  assert!(std::mem::size_of::<LogValue>() <= 32, "LogValue must stay <= 32 bytes");
+
+  // Constructors, accessors, From conversions, and Display.
+  let inner_obj = LogValue::from(BTreeMap::from([("flag".to_owned(), LogValue::Bool(true)), ("nil".to_owned(), LogValue::Null)]));
+  let arr = LogValue::from(vec![LogValue::Int(-5), LogValue::from("two"), inner_obj.clone()]);
+  assert_eq!(arr.as_array().map(<[LogValue]>::len), Some(3));
+  assert_eq!(arr.as_object(), None);
+  assert_eq!(arr.as_str(), None);
+  assert_eq!(inner_obj.as_object().map(BTreeMap::len), Some(2));
+  assert_eq!(inner_obj.as_array(), None);
+  assert_eq!(arr.to_string(), "[-5, two, {flag: true, nil: null}]");
+
+  // Nested args & bindings with control/bidi characters for pretty, JSON, and postcard round-trips.
+  let nested_arg = LogValue::Object(BTreeMap::from([
+    ("items".into(), LogValue::Array(vec![LogValue::from("plain"), LogValue::from("bad\r\n\x1b[31m\u{202E}rtl"), LogValue::Uint(99), LogValue::Float(1.25)])),
+    ("k=space".into(), LogValue::Array(vec![])),
+  ]));
+  let nested_binding = LogValue::Array(vec![LogValue::Object(BTreeMap::from([("nested".into(), LogValue::from("ok\u{2066}v")), ("empty".into(), LogValue::Object(BTreeMap::new()))]))]);
+  let msg = msg_full(77, 1_700_000_000_077, "nested:svc", LoggerType::Info, vec![LogValue::from("evt"), nested_arg], Bindings::from(BTreeMap::from([("ctx".into(), nested_binding)])));
+
+  // Pretty format sanitizes nested control/bidi characters and preserves nested structure.
+  let pretty = enc_str(fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false), &msg);
+  assert!(!pretty.contains('\r') && !pretty.contains('\x1b') && !pretty.contains('\u{202E}') && !pretty.contains('\u{2066}'));
+  assert!(pretty.contains("{items=[plain, \"bad\\r\\n\\x1b[31m\\u{202e}rtl\", 99, 1.25], \"k=space\"=[]}"), "unexpected pretty output: {pretty}");
+  assert!(pretty.contains("ctx=[{empty={}, nested=\"ok\\u{2066}v\"}]"), "unexpected pretty bindings: {pretty}");
+
+  // Postcard round-trip (both to_postcard and framed encode_record match serde postcard wire format).
+  let pc = msg.to_postcard().unwrap();
+  assert_eq!(pc, postcard::to_allocvec(&msg).unwrap());
+  assert_eq!(Message::from_postcard(&pc).unwrap(), msg);
+  let framed = encode_record(fo(OutputFormat::Postcard, false, TimestampFormat::Iso8601, false), &msg).unwrap();
+  let frame_len = u32::from_be_bytes(framed[..4].try_into().unwrap()) as usize;
+  assert_eq!(&framed[4..4 + frame_len], pc.as_slice());
+
+  // JSON format emits valid RFC 8259 nested arrays/objects and rolls back EncodeScratch on nested non-finite floats.
+  #[cfg(feature = "json")]
+  {
+    let json_opts = fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false);
+    let parsed = enc_json(json_opts, &msg);
+    assert_eq!(parsed["args"][1]["items"], serde_json::json!(["plain", "bad\r\n\x1b[31m\\u{202e}rtl", 99, 1.25]));
+    assert_eq!(parsed["args"][1]["k=space"], serde_json::json!([]));
+    assert_eq!(parsed["bindings"]["ctx"], serde_json::json!([{"empty": {}, "nested": "ok\\u{2066}v"}]));
+
+    for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+      let mut scratch = EncodeScratch::new(256);
+      encode_record_into(json_opts, &msg, &mut scratch).unwrap();
+      assert!(!scratch.as_bytes().is_empty());
+
+      let bad_in_arg = msg_full(1, 0, "nf", LoggerType::Info, vec![LogValue::Array(vec![LogValue::Object(BTreeMap::from([("f".into(), LogValue::Float(bad_float))]))])], Bindings::default());
+      let err = encode_record_into(json_opts, &bad_in_arg, &mut scratch).unwrap_err();
+      assert!(err.contains("non-finite"), "expected non-finite error, got {err}");
+      assert!(scratch.as_bytes().is_empty(), "EncodeScratch must be rolled back on nested non-finite arg");
+
+      let bad_in_binding = msg_full(2, 0, "nf", LoggerType::Info, vec![LogValue::from("ok")], Bindings::from(BTreeMap::from([("b".into(), LogValue::Array(vec![LogValue::Float(bad_float)]))])));
+      let err = encode_record_into(json_opts, &bad_in_binding, &mut scratch).unwrap_err();
+      assert!(err.contains("non-finite"), "expected non-finite error, got {err}");
+      assert!(scratch.as_bytes().is_empty(), "EncodeScratch must be rolled back on nested non-finite binding");
+    }
+  }
+
+  // Depth bounds: depth == 128 accepted by encoders, depth == 129 rejected by pretty, JSON, postcard, and bounded Display.
+  let make_nested_arr = |depth: usize| {
+    let mut v = LogValue::Int(1);
+    for _ in 0..depth {
+      v = LogValue::Array(vec![v]);
+    }
+    v
+  };
+  let make_nested_obj = |depth: usize| {
+    let mut v = LogValue::Int(1);
+    for _ in 0..depth {
+      v = LogValue::Object(BTreeMap::from([("k".into(), v)]));
+    }
+    v
+  };
+
+  let ok_depth_msg = msg_full(3, 0, "d128", LoggerType::Info, vec![make_nested_arr(DEFAULT_MAX_POSTCARD_DEPTH)], Bindings::default());
+  assert!(encode_record(fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false), &ok_depth_msg).is_ok());
+  #[cfg(feature = "json")]
+  {
+    let j = encode_record(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &ok_depth_msg).unwrap();
+    assert!(!j.is_empty());
+  }
+  assert!(ok_depth_msg.to_postcard().is_ok());
+
+  let deep_arr = make_nested_arr(DEFAULT_MAX_POSTCARD_DEPTH + 1);
+  let deep_obj = make_nested_obj(DEFAULT_MAX_POSTCARD_DEPTH + 1);
+  assert!(deep_arr.to_string().contains("[...]"));
+  assert!(deep_obj.to_string().contains("{...}"));
+
+  for deep_msg in [
+    msg_full(4, 0, "d129", LoggerType::Info, vec![deep_arr], Bindings::default()),
+    msg_full(5, 0, "d129", LoggerType::Info, vec![LogValue::from("ok")], Bindings::from(BTreeMap::from([("o".into(), deep_obj)]))),
+  ] {
+    let mut scratch = EncodeScratch::new(256);
+    let perr = encode_record_into(fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false), &deep_msg, &mut scratch).unwrap_err();
+    assert!(perr.contains("nesting depth"), "unexpected pretty depth error: {perr}");
+    assert!(scratch.as_bytes().is_empty());
+
+    #[cfg(feature = "json")]
+    {
+      let jerr = encode_record_into(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &deep_msg, &mut scratch).unwrap_err();
+      assert!(jerr.contains("nesting depth"), "unexpected json depth error: {jerr}");
+      assert!(scratch.as_bytes().is_empty());
+    }
+
+    let pc_err = encode_record_into(fo(OutputFormat::Postcard, false, TimestampFormat::Iso8601, false), &deep_msg, &mut scratch).unwrap_err();
+    assert!(pc_err.contains("nesting depth"), "unexpected postcard depth error: {pc_err}");
+    assert!(scratch.as_bytes().is_empty());
+    assert!(deep_msg.to_postcard().is_err());
+
+    let raw_pc = postcard::to_allocvec(&deep_msg).unwrap();
+    assert_eq!(Message::from_postcard(&raw_pc), Err(PostcardDecodeError::DepthExceeded { max: DEFAULT_MAX_POSTCARD_DEPTH }));
+  }
+}

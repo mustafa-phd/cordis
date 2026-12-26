@@ -155,15 +155,15 @@ impl ErrorSlot {
       Some(Self::pack(cur.wrapping_add(1 + (cur & 1)), kind))
     });
   }
-  pub(crate) fn get(&self) -> Option<String> {
+  #[inline]
+  fn load_active(&self) -> Option<Option<String>> {
     let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
-    if (epoch & 1) == 0 {
-      return None;
-    }
-    Self::static_msg(kind).or_else(|| {
+    ((epoch & 1) != 0).then(|| Self::static_msg(kind))
+  }
+  pub(crate) fn get(&self) -> Option<String> {
+    self.load_active()?.or_else(|| {
       let g = lock(&self.err);
-      let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
-      ((epoch & 1) != 0).then(|| Self::static_msg(kind).or_else(|| g.clone())).flatten()
+      self.load_active()?.or_else(|| g.clone())
     })
   }
   #[cold]
@@ -1172,29 +1172,29 @@ mod backend {
         Self::Dedicated(worker) => worker.dropped_count(),
       }
     }
+    fn sync_shared(state: &AtomicU8, close: bool) {
+      let prev = if close { state.fetch_or(STATE_CLOSED, Ordering::SeqCst) } else { state.load(Ordering::Acquire) };
+      let wrote = (prev & STATE_WROTE) != 0;
+      if (close || wrote)
+        && let Some(w) = stdio_worker_if_started()
+      {
+        if close {
+          w.wake_full_waiters();
+        }
+        if wrote {
+          w.flush_blocking();
+        }
+      }
+    }
     pub(super) fn flush(&self) {
       match self {
-        Self::Shared { state, .. } => {
-          if (state.load(Ordering::Acquire) & STATE_WROTE) != 0
-            && let Some(w) = stdio_worker_if_started()
-          {
-            w.flush_blocking();
-          }
-        }
+        Self::Shared { state, .. } => Self::sync_shared(state, false),
         Self::Dedicated(worker) => worker.flush(),
       }
     }
     pub(super) fn shutdown(&self) {
       match self {
-        Self::Shared { state, .. } => {
-          let prev = state.fetch_or(STATE_CLOSED, Ordering::SeqCst);
-          if let Some(w) = stdio_worker_if_started() {
-            w.wake_full_waiters();
-            if (prev & STATE_WROTE) != 0 {
-              w.flush_blocking();
-            }
-          }
-        }
+        Self::Shared { state, .. } => Self::sync_shared(state, true),
         Self::Dedicated(worker) => worker.shutdown(),
       }
     }
