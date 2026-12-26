@@ -4963,3 +4963,205 @@ async fn wasi_dir_ceiling_enforces_ro_rw_isolation_warnings_and_manifestless_cli
     .to_string();
   assert!(err_file.contains("is not a directory"), "unexpected file dir error: {err_file}");
 }
+
+#[tokio::test]
+async fn signed_wasm_plugin_with_wasi_none_cannot_bypass_cli_dir_ceiling() {
+  use cordis_package_wasm::{WasmPluginManifest, WasmWasiPolicy, WasmWasiPreopenDir, WasmWasiPreopenMode, sign_wasm_artifact};
+
+  let build_fs_probe_wasm = |label: &str| -> Vec<u8> {
+    let label_len = label.len();
+    wat::parse_str(format!(
+      r#"(component
+  (import "wasi:filesystem/types@0.2.0" (instance $ft
+    (export "descriptor" (type $descriptor (sub resource)))
+    (type $path-flags' (flags "symlink-follow"))
+    (export "path-flags" (type $path-flags (eq $path-flags')))
+    (type $open-flags' (flags "create" "directory" "exclusive" "truncate"))
+    (export "open-flags" (type $open-flags (eq $open-flags')))
+    (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
+    (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
+    (type $error-code' (enum
+      "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
+      "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
+      "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
+      "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
+      "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
+      "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
+    (export "error-code" (type $error-code (eq $error-code')))
+    (type $bdesc (borrow $descriptor))
+    (type $odesc (own $descriptor))
+    (export "[method]descriptor.open-at" (func
+      (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string)
+      (param "open-flags" $open-flags) (param "flags" $descriptor-flags)
+      (result (result $odesc (error $error-code)))))
+  ))
+  (alias export $ft "descriptor" (type $d))
+  (type $pe (tuple (own $d) string))
+  (import "wasi:filesystem/preopens@0.2.0" (instance $fp
+    (export "get-directories" (func (result (list $pe))))))
+  (import "wasi:logging/logging@0.1.0-draft" (instance $log
+    (type $lvl' (enum "trace" "debug" "info" "warn" "error" "critical"))
+    (export "level" (type $lvl (eq $lvl')))
+    (export "log" (func (param "level" $lvl) (param "context" string) (param "message" string)))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $p i32) (local.set $p (global.get $bump))
+      (global.set $bump (i32.add (local.get $p) (local.get 3))) (local.get $p)))
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $fp "get-directories" (func $get_dirs))
+  (alias export $ft "[method]descriptor.open-at" (func $open_at))
+  (alias export $log "log" (func $wasi_log))
+  (core func $c_get_dirs (canon lower (func $get_dirs) (memory $memory) (realloc $realloc)))
+  (core func $c_open_at (canon lower (func $open_at) (memory $memory) (realloc $realloc)))
+  (core func $c_log (canon lower (func $wasi_log) (memory $memory)))
+  (core module $m
+    (import "env" "memory" (memory 2))
+    (import "env" "get_dirs" (func $get_dirs (param i32)))
+    (import "env" "open_at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32)))
+    (import "env" "log" (func $log (param i32 i32 i32 i32 i32)))
+    (data (i32.const 1024) "{label}")
+    (data (i32.const 1100) "secret.txt")
+    (data (i32.const 1120) "probe.txt")
+    (data (i32.const 1152) "no-preopen")
+    (data (i32.const 1168) "opened-rw")
+    (data (i32.const 1184) "opened-ro")
+    (data (i32.const 1200) "open-denied")
+    (func (export "apply") (param i32 i32) (result i32)
+      (local $dir i32)
+      (call $get_dirs (i32.const 512))
+      (if (i32.eqz (i32.load (i32.const 516)))
+        (then
+          (call $log (i32.const 2) (i32.const 1024) (i32.const {label_len}) (i32.const 1152) (i32.const 10))
+          (i32.store (i32.const 256) (i32.const 0)) (return (i32.const 256))))
+      (local.set $dir (i32.load (i32.load (i32.const 512))))
+      (call $open_at (local.get $dir) (i32.const 0) (i32.const 1120) (i32.const 9) (i32.const 1) (i32.const 2) (i32.const 544))
+      (if (i32.eqz (i32.load8_u (i32.const 544)))
+        (then
+          (call $log (i32.const 2) (i32.const 1024) (i32.const {label_len}) (i32.const 1168) (i32.const 9))
+          (i32.store (i32.const 256) (i32.const 0)) (return (i32.const 256))))
+      (call $open_at (local.get $dir) (i32.const 1) (i32.const 1100) (i32.const 10) (i32.const 0) (i32.const 1) (i32.const 576))
+      (if (i32.eqz (i32.load8_u (i32.const 576)))
+        (then (call $log (i32.const 2) (i32.const 1024) (i32.const {label_len}) (i32.const 1184) (i32.const 9)))
+        (else (call $log (i32.const 2) (i32.const 1024) (i32.const {label_len}) (i32.const 1200) (i32.const 11))))
+      (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
+    (func (export "dispose")))
+  (core instance $impl_inst (instantiate $m (with "env" (instance
+    (export "memory" (memory $memory)) (export "get_dirs" (func $c_get_dirs))
+    (export "open_at" (func $c_open_at)) (export "log" (func $c_log))))))
+  (alias core export $impl_inst "apply" (core func $c_apply))
+  (alias core export $impl_inst "on-event" (core func $c_on_event))
+  (alias core export $impl_inst "on-call" (core func $c_on_call))
+  (alias core export $impl_inst "dispose" (core func $c_dispose))
+  (func $f_apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $c_apply) (memory $memory) (realloc $realloc)))
+  (func $f_on_event (param "event" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $c_on_event) (memory $memory) (realloc $realloc)))
+  (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $c_on_call) (memory $memory) (realloc $realloc)))
+  (func $f_dispose (canon lift (core func $c_dispose)))
+  (instance $guest (export "apply" (func $f_apply)) (export "on-event" (func $f_on_event)) (export "on-call" (func $f_on_call)) (export "dispose" (func $f_dispose)))
+  (export "cordis:plugin/guest@1.0.0" (instance $guest))
+)"#
+    ))
+    .expect("compile fs probe wat")
+  };
+
+  struct CaptureExporter(Arc<std::sync::Mutex<Vec<String>>>);
+  impl cordis_logger::Exporter for CaptureExporter {
+    fn export(&self, message: &cordis_logger::Message) -> Result<(), String> {
+      self.0.lock().unwrap().push(message.args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" "));
+      Ok(())
+    }
+  }
+
+  let dir = TestProject::new("signed-wasi-none-dir-ceiling");
+  let data_dir = dir.create_dir("data");
+  let data_canon = std::fs::canonicalize(&data_dir).unwrap();
+  std::fs::write(data_dir.join("secret.txt"), "top-secret").unwrap();
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let pk_path = dir.path().join("trust.pk");
+  std::fs::write(&pk_path, kp.public_key().to_bytes()).unwrap();
+
+  // 1. Detached-signed plugin with manifest.wasi == None
+  let detached_wasm = build_fs_probe_wasm("detached-none");
+  let detached_path = dir.path().join("detached_none.wasm");
+  std::fs::write(&detached_path, &detached_wasm).unwrap();
+  let detached_manifest = WasmPluginManifest::new("detached-none");
+  let detached_sig = sign_wasm_artifact(kp.secret_key(), &detached_wasm, Some("detached-none".into()), Some(&detached_manifest)).unwrap();
+  std::fs::write(dir.path().join("detached_none.wasm.sig"), encode_postcard(&detached_sig).unwrap()).unwrap();
+
+  // 2. Inline-signed sidecar manifest plugin with manifest.wasi == None
+  let inline_wasm = build_fs_probe_wasm("inline-none");
+  let inline_path = dir.path().join("inline_none.wasm");
+  std::fs::write(&inline_path, &inline_wasm).unwrap();
+  let mut inline_manifest = WasmPluginManifest::new("inline-none");
+  let inline_sig = sign_wasm_artifact(kp.secret_key(), &inline_wasm, Some("inline-none".into()), Some(&inline_manifest)).unwrap();
+  inline_manifest = inline_manifest.with_signature(inline_sig);
+  std::fs::write(dir.path().join("inline_none.wasm.postcard"), encode_postcard(&inline_manifest).unwrap()).unwrap();
+
+  // 3. Detached-signed plugin with explicit wasi.preopened_dirs for /data (rw)
+  let explicit_wasm = build_fs_probe_wasm("explicit-rw");
+  let explicit_path = dir.path().join("explicit_rw.wasm");
+  std::fs::write(&explicit_path, &explicit_wasm).unwrap();
+  let explicit_manifest = WasmPluginManifest::new("explicit-rw").with_wasi(WasmWasiPolicy::new().with_read_write_dir(data_canon.to_string_lossy().into_owned(), "/data"));
+  let explicit_sig = sign_wasm_artifact(kp.secret_key(), &explicit_wasm, Some("explicit-rw".into()), Some(&explicit_manifest)).unwrap();
+  std::fs::write(dir.path().join("explicit_rw.wasm.postcard"), encode_postcard(&explicit_manifest).unwrap()).unwrap();
+  std::fs::write(dir.path().join("explicit_rw.wasm.sig"), encode_postcard(&explicit_sig).unwrap()).unwrap();
+
+  let cfg_path =
+    dir.write_file("cordis.yml", "- id: detached-none\n  name: \"./detached_none.wasm\"\n- id: inline-none\n  name: \"./inline_none.wasm\"\n- id: explicit-rw\n  name: \"./explicit_rw.wasm\"\n");
+
+  let run_with_dir = |preopen: WasmWasiPreopenDir| {
+    let cfg = WorkerConfig {
+      path: cfg_path.to_string_lossy().into(),
+      base_url: Some(dir.path().to_string_lossy().into()),
+      allow_unsigned_wasm: false,
+      trust_keys: vec![pk_path.to_string_lossy().into()],
+      wasm_preopened_dirs: vec![preopen],
+      env: crate::common::no_env_opts(),
+      ..WorkerConfig::default()
+    };
+    async move {
+      let log_svc = cordis_logger::LoggerService::new();
+      let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+      log_svc.register_exporter(Arc::new(CaptureExporter(Arc::clone(&captured))));
+      let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+        .await
+        .expect("signed plugins with --dir must boot");
+      let logs = captured.lock().unwrap().clone();
+      (rt, logs)
+    }
+  };
+
+  // Under --dir ./data::/data:rw: signed wasi:None plugins get ZERO preopened dirs; explicit-rw gets ReadWrite.
+  let (rt_rw, logs_rw) = run_with_dir(WasmWasiPreopenDir::read_write("./data", "/data")).await;
+  assert!(logs_rw.iter().any(|l| l.contains("[detached-none] no-preopen")), "detached signed wasi:None plugin leaked preopen: {logs_rw:?}");
+  assert!(logs_rw.iter().any(|l| l.contains("[inline-none] no-preopen")), "inline signed wasi:None plugin leaked preopen: {logs_rw:?}");
+  assert!(logs_rw.iter().any(|l| l.contains("[explicit-rw] opened-rw")), "signed explicit-rw plugin should have rw access: {logs_rw:?}");
+  for p in rt_rw.include().wasm_plugins().all() {
+    let eff = rt_rw.wasm_loader().resolve_manifest_wasi_policy(&p.manifest).unwrap();
+    if p.manifest.name == "explicit-rw" {
+      assert_eq!(eff.preopened_dirs.len(), 1);
+      assert_eq!(eff.preopened_dirs[0].mode, WasmWasiPreopenMode::ReadWrite);
+    } else {
+      assert!(p.manifest.wasi.is_none(), "signed manifest.wasi must remain None for {}", p.manifest.name);
+      assert!(eff.preopened_dirs.is_empty(), "signed wasi:None plugin {} must resolve zero preopened dirs", p.manifest.name);
+    }
+  }
+  rt_rw.shutdown().await;
+
+  // Under --dir ./data::/data:ro: signed wasi:None plugins still get ZERO dirs; explicit-rw is downgraded to ReadOnly.
+  let _ = std::fs::remove_file(data_dir.join("probe.txt"));
+  let (rt_ro, logs_ro) = run_with_dir(WasmWasiPreopenDir::read_only("./data", "/data")).await;
+  assert!(logs_ro.iter().any(|l| l.contains("[detached-none] no-preopen")), "detached signed wasi:None leaked under ro: {logs_ro:?}");
+  assert!(logs_ro.iter().any(|l| l.contains("[inline-none] no-preopen")), "inline signed wasi:None leaked under ro: {logs_ro:?}");
+  assert!(logs_ro.iter().any(|l| l.contains("[explicit-rw] opened-ro")), "signed explicit-rw should be downgraded to ro: {logs_ro:?}");
+  assert!(logs_ro.iter().any(|l| l.contains("downgraded to read-only")), "missing downgrade warning: {logs_ro:?}");
+  rt_ro.shutdown().await;
+}

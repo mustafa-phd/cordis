@@ -79,31 +79,29 @@ impl fmt::Display for LoadReconcileError {
   }
 }
 impl std::error::Error for LoadReconcileError {}
-macro_rules! define_include_errors {
-  ($($var:ident $(($ty:ty))? => |$v:ident| $fmt:expr),* $(,)?) => {
-    #[derive(Debug)]
-    pub enum IncludeError { $($var $(($ty))?),* }
-    impl fmt::Display for IncludeError {
-      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self { $(define_include_errors!(@bind $var $(($ty))? => $v) => write!(f, "{}", $fmt)),* }
-      }
-    }
-    impl std::error::Error for IncludeError {}
-  };
-  (@bind $var:ident ($ty:ty) => $v:ident) => { Self::$var($v) };
-  (@bind $var:ident => $v:ident) => { Self::$var };
+#[derive(Debug)]
+pub enum IncludeError {
+  UnsupportedExtension(String),
+  Fs(FsError),
+  LoadReconcile(LoadReconcileError),
+  Host(HostError),
+  Core(CoreError),
+  Aggregate(AggregateError),
+  NotFound(String),
+  InvalidConfig(String),
+  Integrity(IntegrityError),
 }
-define_include_errors!(
-  UnsupportedExtension(String) => |p| format!("unsupported config file extension: {p}"),
-  Fs(FsError) => |e| format!("fs error: {e}"),
-  LoadReconcile(LoadReconcileError) => |e| format!("config load/reconcile error: {e}"),
-  Host(HostError) => |e| format!("host error: {e}"),
-  Core(CoreError) => |e| format!("core error: {e}"),
-  Aggregate(AggregateError) => |e| format!("{e}"),
-  NotFound(String) => |p| format!("config file not found: {p}"),
-  InvalidConfig(String) => |m| format!("invalid config: {m}"),
-  Integrity(IntegrityError) => |e| format!("integrity error: {e}"),
-);
+impl_err!(IncludeError, |s, f| match s {
+  Self::UnsupportedExtension(p) => write!(f, "unsupported config file extension: {p}"),
+  Self::Fs(e) => write!(f, "fs error: {e}"),
+  Self::LoadReconcile(e) => write!(f, "config load/reconcile error: {e}"),
+  Self::Host(e) => write!(f, "host error: {e}"),
+  Self::Core(e) => write!(f, "core error: {e}"),
+  Self::Aggregate(e) => write!(f, "{e}"),
+  Self::NotFound(p) => write!(f, "config file not found: {p}"),
+  Self::InvalidConfig(m) => write!(f, "invalid config: {m}"),
+  Self::Integrity(e) => write!(f, "integrity error: {e}"),
+});
 impl_from_err!(LoadReconcileError; Vec<YamlError> => Yaml, HostError => Host);
 impl_from_err!(IncludeError; FsError => Fs, LoadReconcileError => LoadReconcile, HostError => Host, CoreError => Core, AggregateError => Aggregate, IntegrityError => Integrity);
 // ── Group reconciliation ────────────────────────────────────────────────────
@@ -384,18 +382,38 @@ impl Drop for WatchGuard {
     }
   }
 }
+type PrevalidatedWasmMap = HashMap<(Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 impl IncludeInner {
-  fn commit_staged(&mut self, staged: StagedReconcile) -> Result<(), IncludeError> {
-    self.group.apply_actions(&staged.actions, Some(staged.effective_tree.clone()))?;
+  fn commit_prepared(&mut self, revision: u64, prepared: PrevalidatedWasmMap, staged: StagedReconcile, url: &str, digest: Option<Blake3Hash>) -> Result<u64, IncludeError> {
+    let target_rev = revision.wrapping_add(1);
+    let prev_active_rev = self.wasm.active_revision.swap(target_rev, Ordering::AcqRel);
+    let mut inserted_keys = Vec::with_capacity(prepared.len());
+    {
+      let mut pre = lock(&self.wasm.prevalidated);
+      pre.retain(|_, (rev, _, _)| *rev == target_rev);
+      for (k, (p, m)) in prepared {
+        inserted_keys.push(k.clone());
+        pre.insert(k, (target_rev, p, m));
+      }
+    }
+    let commit_res = self.group.apply_actions(&staged.actions, Some(staged.effective_tree.clone())).map_err(IncludeError::from);
+    if let Err(err) = commit_res {
+      self.wasm.active_revision.store(prev_active_rev, Ordering::Release);
+      let mut pre = lock(&self.wasm.prevalidated);
+      for k in inserted_keys {
+        if pre.get(&k).is_some_and(|(rev, _, _)| *rev == target_rev) {
+          pre.remove(&k);
+        }
+      }
+      return Err(err);
+    }
     self.effective_tree = staged.effective_tree;
     self.revision = self.revision.wrapping_add(1);
-    Ok(())
-  }
-  fn finish_commit(&mut self, staged: StagedReconcile, url: &str, digest: Blake3Hash) -> Result<(), IncludeError> {
-    self.commit_staged(staged)?;
-    (self.cached_digest, self.env_dirty, self.patches_dirty) = (Some(digest), false, false);
-    let _ = self.ledger.append_postcard("include.read", &(url, digest));
-    Ok(())
+    if let Some(d) = digest {
+      (self.cached_digest, self.env_dirty, self.patches_dirty) = (Some(d), false, false);
+      let _ = self.ledger.append_postcard("include.read", &(url, d));
+    }
+    Ok(self.revision)
   }
 }
 impl Include {
@@ -558,32 +576,7 @@ impl Include {
       if inner.revision != revision {
         continue;
       }
-      let target_rev = revision.wrapping_add(1);
-      let prev_active_rev = inner.wasm.active_revision.swap(target_rev, Ordering::AcqRel);
-      let mut inserted_keys = Vec::with_capacity(prepared.len());
-      {
-        let mut pre = lock(&inner.wasm.prevalidated);
-        pre.retain(|_, (rev, _, _)| *rev == target_rev);
-        for (k, (p, m)) in prepared {
-          inserted_keys.push(k.clone());
-          pre.insert(k, (target_rev, p, m));
-        }
-      }
-      let commit_res = match digest {
-        Some(d) => inner.finish_commit(staged, st.url.as_str(), d),
-        None => inner.commit_staged(staged),
-      };
-      if let Err(err) = commit_res {
-        inner.wasm.active_revision.store(prev_active_rev, Ordering::Release);
-        let mut pre = lock(&inner.wasm.prevalidated);
-        for k in inserted_keys {
-          if pre.get(&k).is_some_and(|(rev, _, _)| *rev == target_rev) {
-            pre.remove(&k);
-          }
-        }
-        return Err(err);
-      }
-      let rev = inner.revision;
+      let rev = inner.commit_prepared(revision, prepared, staged, st.url.as_str(), digest)?;
       drop(inner);
       let _ = st.reload_tx.send(rev);
       return Ok(());
@@ -655,28 +648,7 @@ impl Include {
     if inner.disposed || inner.revision != revision {
       return Ok(());
     }
-    let target_rev = revision.wrapping_add(1);
-    let prev_active_rev = inner.wasm.active_revision.swap(target_rev, Ordering::AcqRel);
-    let mut inserted_keys = Vec::with_capacity(prepared.len());
-    {
-      let mut pre_map = lock(&inner.wasm.prevalidated);
-      pre_map.retain(|_, (rev, _, _)| *rev == target_rev);
-      for (k, (p, m)) in prepared {
-        inserted_keys.push(k.clone());
-        pre_map.insert(k, (target_rev, p, m));
-      }
-    }
-    if let Err(err) = inner.finish_commit(staged, st.url.as_str(), pre.digest) {
-      inner.wasm.active_revision.store(prev_active_rev, Ordering::Release);
-      let mut pre_map = lock(&inner.wasm.prevalidated);
-      for k in inserted_keys {
-        if pre_map.get(&k).is_some_and(|(rev, _, _)| *rev == target_rev) {
-          pre_map.remove(&k);
-        }
-      }
-      return Err(err);
-    }
-    let rev = inner.revision;
+    let rev = inner.commit_prepared(revision, prepared, staged, st.url.as_str(), Some(pre.digest))?;
     drop(inner);
     let _ = st.reload_tx.send(rev);
     Ok(())
@@ -944,16 +916,9 @@ fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, C
 }
 
 fn prevalidate_decl_fields(decl: &ConfigValue) -> Result<(), HostError> {
-  if let Some(iso) = decl.get("isolate")
-    && !matches!(iso, ConfigValue::Null)
-  {
-    let Some(entries) = iso.as_object_ref() else {
-      return Err(HostError::new("INVALID_CONFIG", format!("isolate must be object, got {}", iso.kind())));
-    };
-    for (svc, raw_t) in entries {
-      if svc.is_empty() {
-        continue;
-      }
+  if let Some(iso) = decl.get("isolate").filter(|v| !matches!(v, ConfigValue::Null)) {
+    let entries = iso.as_object_ref().ok_or_else(|| HostError::new("INVALID_CONFIG", format!("isolate must be object, got {}", iso.kind())))?;
+    for (svc, raw_t) in entries.iter().filter(|(s, _)| !s.is_empty()) {
       match raw_t {
         ConfigValue::Null | ConfigValue::Bool(_) => {}
         ConfigValue::String(l) if !l.trim().is_empty() => {}
@@ -962,16 +927,9 @@ fn prevalidate_decl_fields(decl: &ConfigValue) -> Result<(), HostError> {
       }
     }
   }
-  if let Some(inter) = decl.get("intercept")
-    && !matches!(inter, ConfigValue::Null)
-  {
-    let Some(entries) = inter.as_object_ref() else {
-      return Err(HostError::new("INVALID_CONFIG", format!("intercept must be object, got {}", inter.kind())));
-    };
-    for (svc, meta) in entries {
-      if svc.is_empty() || matches!(meta, ConfigValue::Null) {
-        continue;
-      }
+  if let Some(inter) = decl.get("intercept").filter(|v| !matches!(v, ConfigValue::Null)) {
+    let entries = inter.as_object_ref().ok_or_else(|| HostError::new("INVALID_CONFIG", format!("intercept must be object, got {}", inter.kind())))?;
+    for (svc, meta) in entries.iter().filter(|(s, m)| !s.is_empty() && !matches!(m, ConfigValue::Null)) {
       if svc == Fs::NAME {
         parse_fs_intercept(meta).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
       } else if svc == TEMPLATE_SERVICE_NAME || svc == "template" {
@@ -1175,11 +1133,11 @@ fn actions_have_wasm(actions: &[GroupAction], components: &ComponentMap) -> bool
   actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, components, false)))
 }
 
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn validate_wasm_actions_sync(
   actions: &[GroupAction], base_dir: Option<&std::path::Path>, loader: Option<&cordis_package_wasm::WasmPluginLoader>, components: &ComponentMap,
   preloaded_manifests: &HashMap<String, cordis_package_wasm::WasmPluginManifest>, verified_manifests: &HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>, cli_inject: &[String],
-) -> Result<HashMap<(Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>, HostError> {
+) -> Result<PrevalidatedWasmMap, HostError> {
   let mut out = HashMap::new();
   for a in actions {
     if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
@@ -1196,10 +1154,7 @@ fn validate_wasm_actions_sync(
   Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
-async fn prevalidate_wasm_actions_async(
-  actions: Vec<GroupAction>, wasm: WasmSpawnerState, components: ComponentMap,
-) -> Result<HashMap<(Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>, HostError> {
+async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpawnerState, components: ComponentMap) -> Result<PrevalidatedWasmMap, HostError> {
   if !actions_have_wasm(&actions, &components) {
     return Ok(HashMap::new());
   }

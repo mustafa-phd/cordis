@@ -431,6 +431,26 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
+fn levenshtein_dp<'a, T: Eq>(a: &[T], b: &[T], mut prev: &'a mut [usize], mut curr: &'a mut [usize], max_d: usize) -> usize {
+  let m = b.len();
+  for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
+    *slot = j;
+  }
+  for (i, ca) in a.iter().enumerate() {
+    curr[0] = i + 1;
+    let mut row_min = curr[0];
+    for (j, cb) in b.iter().enumerate() {
+      let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
+      curr[j + 1] = v;
+      row_min = row_min.min(v);
+    }
+    if row_min > max_d {
+      return max_d + 1;
+    }
+    std::mem::swap(&mut prev, &mut curr);
+  }
+  prev[m]
+}
 fn levenshtein_bounded<T: Eq>(a: &[T], b: &[T], max_d: usize) -> usize {
   if a.is_empty() || b.is_empty() {
     return a.len().max(b.len());
@@ -441,43 +461,10 @@ fn levenshtein_bounded<T: Eq>(a: &[T], b: &[T], max_d: usize) -> usize {
   let m = b.len();
   if m < 64 {
     let (mut prev, mut curr) = ([0usize; 64], [0usize; 64]);
-    for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
-      *slot = j;
-    }
-    for (i, ca) in a.iter().enumerate() {
-      curr[0] = i + 1;
-      let mut row_min = curr[0];
-      for (j, cb) in b.iter().enumerate() {
-        let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
-        curr[j + 1] = v;
-        if v < row_min {
-          row_min = v;
-        }
-      }
-      if row_min > max_d {
-        return max_d + 1;
-      }
-      std::mem::swap(&mut prev, &mut curr);
-    }
-    return prev[m];
+    return levenshtein_dp(a, b, &mut prev, &mut curr, max_d);
   }
-  let (mut prev, mut curr) = ((0..=m).collect::<Vec<_>>(), vec![0; m + 1]);
-  for (i, ca) in a.iter().enumerate() {
-    curr[0] = i + 1;
-    let mut row_min = curr[0];
-    for (j, cb) in b.iter().enumerate() {
-      let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
-      curr[j + 1] = v;
-      if v < row_min {
-        row_min = v;
-      }
-    }
-    if row_min > max_d {
-      return max_d + 1;
-    }
-    std::mem::swap(&mut prev, &mut curr);
-  }
-  prev[m]
+  let (mut prev, mut curr) = (vec![0; m + 1], vec![0; m + 1]);
+  levenshtein_dp(a, b, &mut prev, &mut curr, max_d)
 }
 fn edit_distance_bounded(a: &str, b: &str, max_d: usize) -> usize {
   if a.is_ascii() && b.is_ascii() {
@@ -552,28 +539,28 @@ fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, S
     _ => spec.subcommands.contains(&sub).then(|| (spec.desc, format!("cordis {} {sub} [options]", spec.name))),
   }
 }
-fn render_cmd_help(s: &CmdSpec) -> String {
-  let mut out = String::with_capacity(256 + s.options.len() * 64);
-  let _ = write!(out, "{}\n\nUsage:\n  {}\n", s.desc, s.usage);
-  if !s.aliases.is_empty() {
-    let _ = writeln!(out, "\nAliases: {}", s.aliases.join(", "));
+fn render_help_body(desc: &str, usage: &str, aliases: &[&str], subcommands: &[&str], options: &[OptSpec]) -> String {
+  let mut out = String::with_capacity(256 + options.len() * 64);
+  let _ = write!(out, "{desc}\n\nUsage:\n  {usage}\n");
+  if !aliases.is_empty() {
+    let _ = writeln!(out, "\nAliases: {}", aliases.join(", "));
   }
-  if !s.subcommands.is_empty() {
+  if !subcommands.is_empty() {
     out.push_str("\nSubcommands:\n");
-    for &sc in s.subcommands {
+    for &sc in subcommands {
       let _ = writeln!(out, "  {sc}");
     }
   }
-  if !s.options.is_empty() {
+  if !options.is_empty() {
     out.push_str("\nOptions:\n");
-    s.options.iter().for_each(|o| fmt_opt_into(&mut out, o));
+    options.iter().for_each(|o| fmt_opt_into(&mut out, o));
   }
   out.push_str("\nGlobal options:\n");
   SUBCMD_GLOBAL_O.iter().for_each(|o| fmt_opt_into(&mut out, o));
   out
 }
 pub fn show_command_help(name: &str) -> Option<String> {
-  static HELP_CACHE: LazyLock<Vec<String>> = LazyLock::new(|| CMD_SPECS.iter().map(render_cmd_help).collect());
+  static HELP_CACHE: LazyLock<Vec<String>> = LazyLock::new(|| CMD_SPECS.iter().map(|s| render_help_body(s.desc, s.usage, s.aliases, s.subcommands, s.options)).collect());
   let mut parts = name.split_whitespace();
   let Some(cmd) = parts.next() else { return Some(show_command_list()) };
   let ci = cmd_index(cmd)?;
@@ -586,15 +573,7 @@ pub fn show_command_help(name: &str) -> Option<String> {
   };
   let s = &CMD_SPECS[ci];
   let (d, u) = resolve_subcommand_help(s, sub)?;
-  let mut out = String::with_capacity(256 + s.options.len() * 64);
-  let _ = write!(out, "{d}\n\nUsage:\n  {u}\n");
-  if !s.options.is_empty() {
-    out.push_str("\nOptions:\n");
-    s.options.iter().for_each(|o| fmt_opt_into(&mut out, o));
-  }
-  out.push_str("\nGlobal options:\n");
-  SUBCMD_GLOBAL_O.iter().for_each(|o| fmt_opt_into(&mut out, o));
-  Some(out)
+  Some(render_help_body(d, &u, &[], &[], s.options))
 }
 pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String {
   let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
@@ -1327,30 +1306,14 @@ fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<Worker
   c.allow_unsigned_wasm |= p.fl("allow-unsigned-wasm");
   c.allow_loopback_http |= p.fl("allow-loopback-http");
   if let Some(lvl) = p.opt("log-level") {
-    let canon = if lvl.eq_ignore_ascii_case("trace") {
-      "trace"
-    } else if lvl.eq_ignore_ascii_case("debug") {
-      "debug"
-    } else if lvl.eq_ignore_ascii_case("info") {
-      "info"
-    } else if lvl.eq_ignore_ascii_case("warn") {
-      "warn"
-    } else if lvl.eq_ignore_ascii_case("error") {
-      "error"
-    } else if lvl.eq_ignore_ascii_case("silent") {
-      "silent"
-    } else {
-      return Err(syn(cmd, format_invalid_choice("invalid log level", lvl, LL.values, "")));
-    };
+    let canon = LL.values.iter().copied().find(|v| v.eq_ignore_ascii_case(lvl)).ok_or_else(|| syn(cmd, format_invalid_choice("invalid log level", lvl, LL.values, "")))?;
     c.log_level = Some(canon.to_owned());
   }
   if let Some(fmt) = p.opt("log-format") {
-    c.log_format = Some(if fmt.eq_ignore_ascii_case("pretty") || fmt.eq_ignore_ascii_case("text") {
-      OutputFormat::Pretty
-    } else if fmt.eq_ignore_ascii_case("json") {
-      OutputFormat::Json
-    } else {
-      return Err(syn(cmd, format_invalid_choice("invalid log format", fmt, LF.values, "")));
+    c.log_format = Some(match fmt {
+      s if s.eq_ignore_ascii_case("pretty") || s.eq_ignore_ascii_case("text") => OutputFormat::Pretty,
+      s if s.eq_ignore_ascii_case("json") => OutputFormat::Json,
+      _ => return Err(syn(cmd, format_invalid_choice("invalid log format", fmt, LF.values, ""))),
     });
   }
   c.log_file = p.sopt("log-file").or(c.log_file);
@@ -1363,20 +1326,24 @@ fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<Worker
   if c.log_file.as_deref().is_none_or(|f| f.trim().is_empty()) && (c.log_rotate.is_some() || c.log_max_files.is_some()) {
     return Err(syn(cmd, "`--log-rotate` and `--log-max-files` require `--log-file`"));
   }
-  if let Some(lo) = p.opt("ledger-out") {
-    let trimmed = lo.trim();
-    ensure(!(trimmed.is_empty()), || syn(cmd, "`--ledger-out` requires a non-empty file path"))?;
-    c.ledger_out = Some(trimmed.to_owned());
+  let trim_opt = |flag: &str, msg: &str| -> Result<Option<String>, CliError> {
+    p.opt(flag)
+      .map(|raw| {
+        let t = raw.trim();
+        ensure(!t.is_empty(), || syn(cmd, msg))?;
+        Ok(t.to_owned())
+      })
+      .transpose()
+  };
+  if let Some(lo) = trim_opt("ledger-out", "`--ledger-out` requires a non-empty file path")? {
+    c.ledger_out = Some(lo);
   }
   if let Some(pr) = p.opt("wasm-profile") {
-    c.wasm_profile = Some(if pr.eq_ignore_ascii_case("minimal") || pr.eq_ignore_ascii_case("strict") {
-      WasmResourceProfile::Minimal
-    } else if pr.eq_ignore_ascii_case("standard") || pr.eq_ignore_ascii_case("balanced") {
-      WasmResourceProfile::Standard
-    } else if pr.eq_ignore_ascii_case("polyglot") || pr.eq_ignore_ascii_case("permissive") {
-      WasmResourceProfile::Polyglot
-    } else {
-      return Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, "")));
+    c.wasm_profile = Some(match pr {
+      s if s.eq_ignore_ascii_case("minimal") || s.eq_ignore_ascii_case("strict") => WasmResourceProfile::Minimal,
+      s if s.eq_ignore_ascii_case("standard") || s.eq_ignore_ascii_case("balanced") => WasmResourceProfile::Standard,
+      s if s.eq_ignore_ascii_case("polyglot") || s.eq_ignore_ascii_case("permissive") => WasmResourceProfile::Polyglot,
+      _ => return Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, ""))),
     });
   }
   c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
@@ -1385,10 +1352,8 @@ fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<Worker
   c.env_allow.extend(p.vals_iter("env-allow").map(str::to_owned));
   parse_wasi_dir_specs(cmd, p.vals_iter("dir"), &mut c.wasm_preopened_dirs)?;
   parse_variable_specs(cmd, p.vals_iter("variable"), &mut c.variables)?;
-  if let Some(ks) = p.opt("kv-store") {
-    let trimmed = ks.trim();
-    ensure(!trimmed.is_empty(), || syn(cmd, "`--kv-store` requires a non-empty path"))?;
-    c.kv_store = Some(trimmed.to_owned());
+  if let Some(ks) = trim_opt("kv-store", "`--kv-store` requires a non-empty path")? {
+    c.kv_store = Some(ks);
   }
   c.trust_keys = p.trust_keys(c.trust_keys);
   c.config_overrides = merge_overrides(c.config_overrides, p, cmd)?;

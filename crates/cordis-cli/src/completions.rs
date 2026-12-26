@@ -5,27 +5,35 @@ use std::sync::LazyLock;
 fn cmd_names(sp: &CmdSpec) -> impl Iterator<Item = &'static str> + '_ {
   std::iter::once(sp.name).chain(sp.aliases.iter().copied())
 }
-fn push_iter<'a>(out: &mut String, items: impl IntoIterator<Item = &'a str>, sep: &str) {
+fn push_sep<T>(out: &mut String, items: impl IntoIterator<Item = T>, sep: &str, mut emit: impl FnMut(&mut String, T)) {
   for (i, item) in items.into_iter().enumerate() {
     if i > 0 {
       out.push_str(sep);
     }
-    out.push_str(item);
+    emit(out, item);
   }
+}
+fn push_iter<'a>(out: &mut String, items: impl IntoIterator<Item = &'a str>, sep: &str) {
+  push_sep(out, items, sep, |o, s| o.push_str(s));
 }
 fn push_opt_flags(out: &mut String, os: &[OptSpec], leading_space: bool) {
   let mut first = !leading_space;
+  let mut sep = |o: &mut String| {
+    if !std::mem::take(&mut first) {
+      o.push(' ');
+    }
+  };
   for o in os {
     for c in o.all_shorts() {
-      let _ = write!(out, "{}-{c}", if std::mem::take(&mut first) { "" } else { " " });
+      sep(out);
+      let _ = write!(out, "-{c}");
     }
-    let _ = write!(out, "{}--{}", if std::mem::take(&mut first) { "" } else { " " }, o.long);
+    sep(out);
+    let _ = write!(out, "--{}", o.long);
   }
 }
 fn push_no_squote(out: &mut String, s: &str) {
-  for part in s.split('\'') {
-    out.push_str(part);
-  }
+  s.split('\'').for_each(|p| out.push_str(p));
 }
 fn push_zsh_desc(out: &mut String, s: &str) {
   for ch in s.chars() {
@@ -52,13 +60,9 @@ fn push_zsh_opt(out: &mut String, o: &OptSpec) {
     let _ = write!(out, "'--{}", o.long);
   } else {
     out.push_str("'(");
-    for c in o.all_shorts() {
-      let _ = write!(out, "-{c} ");
-    }
+    o.all_shorts().for_each(|c| _ = write!(out, "-{c} "));
     let _ = write!(out, "--{}){{", o.long);
-    for c in o.all_shorts() {
-      let _ = write!(out, "-{c},");
-    }
+    o.all_shorts().for_each(|c| _ = write!(out, "-{c},"));
     let _ = write!(out, "--{}}}", o.long);
   }
   out.push('[');
@@ -88,14 +92,11 @@ fn push_ps_entry(out: &mut String, pfx: &str, name: &str, desc: &str, values: Op
   out.push('\'');
   if let Some(vals) = values {
     out.push_str("; Values = @(");
-    for (i, &v) in vals.iter().enumerate() {
-      if i > 0 {
-        out.push_str(", ");
-      }
-      out.push('\'');
-      push_ps_escaped(out, v);
-      out.push('\'');
-    }
+    push_sep(out, vals.iter().copied(), ", ", |o, v| {
+      o.push('\'');
+      push_ps_escaped(o, v);
+      o.push('\'');
+    });
     out.push(')');
   }
   if let Some(p) = ph {
@@ -190,12 +191,7 @@ fn build_completions(shell: Shell) -> String {
     }
     Shell::Zsh => {
       let (mut out, mut g_zsh) = (String::with_capacity(16384), String::with_capacity(256));
-      for (i, o) in SUBCMD_GLOBAL_O.iter().enumerate() {
-        if i > 0 {
-          g_zsh.push(' ');
-        }
-        push_zsh_opt(&mut g_zsh, o);
-      }
+      push_sep(&mut g_zsh, SUBCMD_GLOBAL_O, " ", push_zsh_opt);
       out.push_str("#compdef cordis\n_cordis() {\n  local -a commands\n  commands=(\n");
       for sp in cmds {
         for n in cmd_names(sp) {
@@ -215,12 +211,7 @@ fn build_completions(shell: Shell) -> String {
         out.push_str("      ");
         push_iter(&mut out, cmd_names(sp), "|");
         out.push_str(") _arguments ");
-        for (i, o) in sp.options.iter().enumerate() {
-          if i > 0 {
-            out.push(' ');
-          }
-          push_zsh_opt(&mut out, o);
-        }
+        push_sep(&mut out, sp.options, " ", push_zsh_opt);
         if !g_zsh.is_empty() {
           let _ = write!(out, "{}{g_zsh}", if sp.options.is_empty() { "" } else { " " });
         }
@@ -341,12 +332,7 @@ fn build_completions(shell: Shell) -> String {
         }
         buf.clear();
         buf.push_str("@(");
-        for (i, &s) in subs.iter().enumerate() {
-          if i > 0 {
-            buf.push_str(", ");
-          }
-          push_ps_entry(&mut buf, "", s, s, None, None);
-        }
+        push_sep(&mut buf, subs.iter().copied(), ", ", |o, s| push_ps_entry(o, "", s, s, None, None));
         buf.push(')');
         for n in cmd_names(sp) {
           let _ = writeln!(out, "    '{n}' = {buf}");

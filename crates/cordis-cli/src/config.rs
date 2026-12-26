@@ -42,27 +42,17 @@ pub_structs! {
 #[derive(Clone)]
 enum DeclPos {
   Top(usize),
-  Inline([usize; 4], u8),
-  Deep(Vec<usize>),
+  Nested(Vec<usize>),
 }
 impl DeclPos {
   fn from_slice(s: &[usize]) -> Self {
-    match s.len() {
-      1 => Self::Top(s[0]),
-      n if n <= 4 => {
-        let mut arr = [0usize; 4];
-        arr[..n].copy_from_slice(s);
-        Self::Inline(arr, n as u8)
-      }
-      _ => Self::Deep(s.to_vec()),
-    }
+    if s.len() == 1 { Self::Top(s[0]) } else { Self::Nested(s.to_vec()) }
   }
   #[inline]
   fn as_slice(&self) -> &[usize] {
     match self {
       Self::Top(i) => std::slice::from_ref(i),
-      Self::Inline(arr, len) => &arr[..usize::from(*len)],
-      Self::Deep(v) => v.as_slice(),
+      Self::Nested(v) => v.as_slice(),
     }
   }
   fn to_path_segments(&self, prefix: &[PathSegment]) -> Vec<PathSegment> {
@@ -484,6 +474,16 @@ fn bind_prefixed_env_core<'a>(
   }
   applied
 }
+#[inline]
+fn lookup_obj_step<'a>(cur: &'a ConfigValue, es: &'a ConfigObject, seg: &str) -> Option<(&'a ConfigValue, bool)> {
+  if let Some(val) = es.get(seg) {
+    Some((val, false))
+  } else if cur.spec_name().is_some() {
+    es.get("config").and_then(ConfigValue::as_object_ref).and_then(|c| c.get(seg)).map(|val| (val, true))
+  } else {
+    None
+  }
+}
 pub fn lookup_config_key_with_paths<'a>(v: &'a ConfigValue, key_path: &str) -> Option<(&'a ConfigValue, String, Vec<PathSegment>)> {
   let (mut cur, mut sem, mut pos) = (v, String::new(), Vec::new());
   let push = |p: &mut String, s: &str| {
@@ -495,20 +495,14 @@ pub fn lookup_config_key_with_paths<'a>(v: &'a ConfigValue, key_path: &str) -> O
   for seg in key_path.split('.').filter(|s| !s.is_empty()) {
     match cur {
       ConfigValue::Object(es) => {
-        if let Some(val) = es.get(seg) {
-          push(&mut sem, seg);
-          pos.push(PathSegment::Key(seg.to_owned()));
-          cur = val;
-        } else if cur.spec_name().is_some()
-          && let Some(val) = es.get("config").and_then(ConfigValue::as_object_ref).and_then(|c| c.get(seg))
-        {
+        let (val, via_cfg) = lookup_obj_step(cur, es, seg)?;
+        if via_cfg {
           push(&mut sem, "config");
-          push(&mut sem, seg);
-          pos.extend([PathSegment::Key("config".into()), PathSegment::Key(seg.to_owned())]);
-          cur = val;
-        } else {
-          return None;
+          pos.push(PathSegment::Key("config".into()));
         }
+        push(&mut sem, seg);
+        pos.push(PathSegment::Key(seg.to_owned()));
+        cur = val;
       }
       ConfigValue::Array(xs) => {
         let (idx, item) = find_array_element(xs, seg)?;
@@ -528,24 +522,11 @@ pub fn lookup_config_key_with_paths<'a>(v: &'a ConfigValue, key_path: &str) -> O
 pub fn lookup_config_key<'a>(v: &'a ConfigValue, key_path: &str) -> Option<&'a ConfigValue> {
   let mut cur = v;
   for seg in key_path.split('.').filter(|s| !s.is_empty()) {
-    match cur {
-      ConfigValue::Object(es) => {
-        if let Some(val) = es.get(seg) {
-          cur = val;
-        } else if cur.spec_name().is_some()
-          && let Some(val) = es.get("config").and_then(ConfigValue::as_object_ref).and_then(|c| c.get(seg))
-        {
-          cur = val;
-        } else {
-          return None;
-        }
-      }
-      ConfigValue::Array(xs) => {
-        let (_, item) = find_array_element(xs, seg)?;
-        cur = item;
-      }
+    cur = match cur {
+      ConfigValue::Object(es) => lookup_obj_step(cur, es, seg)?.0,
+      ConfigValue::Array(xs) => find_array_element(xs, seg)?.1,
       _ => return None,
-    }
+    };
   }
   Some(cur)
 }
@@ -604,20 +585,28 @@ pub fn resolve_config_sync(cfg_path: &Path, env_res: &CliEnvResult, env_prefix: 
       }
     }
   }
-  let (resolved_value, env_origins) =
-    apply_env_and_overrides_to_value(&merged, env_res.loaded.env.as_map(), Some(&env_res.loaded.sources), env_prefix, DEFAULT_ENV_SEPARATOR, cli_overrides, Some(&mut file_origins)).map_err(
-      |issues| {
-        issues
-          .iter()
-          .map(|iss| {
-            let loc = iss.location.as_ref().map_or_else(|| format!("{cs}:1:1"), |l| format!("{}:{}:{}", if l.filename.is_empty() { cs.as_str() } else { l.filename.as_str() }, l.line, l.column));
-            let kp = format_path_segments(&iss.path);
-            if kp.is_empty() { format!("{loc}: {}", iss.message) } else { format!("{loc} ({kp}): {}", iss.message) }
-          })
-          .collect::<Vec<_>>()
-          .join("; ")
-      },
-    )?;
+  let env_map = env_res.loaded.env.as_map();
+  let (resolved_value, env_origins) = apply_env_and_overrides_generic(
+    &merged,
+    env_map,
+    env_map.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    Some(&env_res.loaded.sources),
+    env_prefix,
+    DEFAULT_ENV_SEPARATOR,
+    cli_overrides,
+    Some(&mut file_origins),
+  )
+  .map_err(|issues| {
+    issues
+      .iter()
+      .map(|iss| {
+        let loc = iss.location.as_ref().map_or_else(|| format!("{cs}:1:1"), |l| format!("{}:{}:{}", if l.filename.is_empty() { cs.as_str() } else { l.filename.as_str() }, l.line, l.column));
+        let kp = format_path_segments(&iss.path);
+        if kp.is_empty() { format!("{loc}: {}", iss.message) } else { format!("{loc} ({kp}): {}", iss.message) }
+      })
+      .collect::<Vec<_>>()
+      .join("; ")
+  })?;
   Ok(ResolvedConfig { value: resolved_value, mode, file_origins, env_origins })
 }
 
@@ -772,25 +761,11 @@ fn set_nested_value_fast(root: &mut ConfigValue, segments: &[&str], value: Confi
   for (idx, seg) in into_config.then_some("config").into_iter().chain(segments.iter().copied()).enumerate() {
     let is_last = idx + 1 == total_segs;
     let ConfigValue::Object(obj) = cur else { return false };
-    if obj.contains_key(seg) {
+    let existing = if obj.contains_key(seg) { Some(std::borrow::Cow::Borrowed(seg)) } else { obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(seg)).map(|(k, _)| std::borrow::Cow::Owned(k.clone())) };
+    if let Some(key) = existing {
       canonical.push('.');
-      canonical.push_str(seg);
-      let Some(slot) = obj.get_mut(seg) else { return false };
-      if is_last {
-        *slot = value;
-        return true;
-      }
-      cur = slot;
-      if cur.as_object_mut().is_none() {
-        return false;
-      }
-      continue;
-    }
-    if let Some((existing_k, _)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(seg)) {
-      let existing_k = existing_k.clone();
-      canonical.push('.');
-      canonical.push_str(&existing_k);
-      let Some(slot) = obj.get_mut(&existing_k) else { return false };
+      canonical.push_str(&key);
+      let Some(slot) = obj.get_mut(key.as_ref()) else { return false };
       if is_last {
         *slot = value;
         return true;
@@ -1052,13 +1027,6 @@ fn apply_cli_overrides_with_origins(value: &mut ConfigValue, overrides: &[(Strin
       let _ = set_nested_value(value, &segs, parse_cli_config_value(raw_val), false, false, true, Some(OriginTrack { base_pos: &[], source: "cli", file_origins, env_origins }));
     }
   }
-}
-
-fn apply_env_and_overrides_to_value(
-  merged: &ConfigValue, env_map: &BTreeMap<String, String>, env_sources: Option<&BTreeMap<String, EnvValueSource>>, env_prefix: Option<&str>, env_separator: &str, cli_overrides: &[(String, String)],
-  file_origins: Option<&mut OriginMap>,
-) -> Result<(ConfigValue, OriginMap), Vec<InterpolationIssue>> {
-  apply_env_and_overrides_generic(merged, env_map, env_map.iter().map(|(k, v)| (k.as_str(), v.as_str())), env_sources, env_prefix, env_separator, cli_overrides, file_origins)
 }
 
 #[allow(clippy::too_many_arguments)]
