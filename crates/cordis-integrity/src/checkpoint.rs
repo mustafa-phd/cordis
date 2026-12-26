@@ -1,6 +1,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,9 @@ pub const MAX_LEDGER_ORIGIN_BYTES: usize = 256;
 const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
 const LEDGER_CHECKPOINT_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
 const LEDGER_CHECKPOINT_LABEL: &str = "ledger checkpoint";
+const C2SP_SIG_PREFIX: &str = "\u{2014} ";
+const C2SP_EXT_PREFIX: &str = "cordis ";
+const C2SP_KEY_HASH_LEN: usize = 4;
 
 /// Verification key source for [`VerifyPolicy`].
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +77,50 @@ fn validate_origin_len(len: usize) -> Result<(), IntegrityError> {
     return Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: len });
   }
   Ok(())
+}
+
+fn validate_c2sp_origin(origin: &str) -> Result<(), IntegrityError> {
+  validate_origin_len(origin.len())?;
+  if origin.bytes().any(|b| b == b'\r' || b == b'\n') {
+    return Err(ser_err("C2SP checkpoint origin must not contain CR or LF"));
+  }
+  Ok(())
+}
+
+fn validate_c2sp_signer_name(signer_name: &str) -> Result<(), IntegrityError> {
+  if signer_name.is_empty() {
+    return Err(ser_err("C2SP signer name cannot be empty"));
+  }
+  if signer_name.len() > MAX_LEDGER_ORIGIN_BYTES {
+    return Err(IntegrityError::LimitExceeded { kind: "C2SP signer name bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: signer_name.len() });
+  }
+  if signer_name.chars().any(|c| c.is_whitespace() || c.is_control() || c == '+') {
+    return Err(ser_err("C2SP signer name must not contain whitespace, control characters, or '+'"));
+  }
+  Ok(())
+}
+
+fn parse_canonical_u64(s: &str, label: &str) -> Result<u64, IntegrityError> {
+  if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
+    return Err(ser_err(format!("invalid C2SP {label}: {s:?}")));
+  }
+  s.parse::<u64>().map_err(|e| ser_err(format!("invalid C2SP {label}: {e}")))
+}
+
+fn parse_c2sp_ext_line(rest: &str) -> Result<(u16, Blake3Hash, Blake3Hash), IntegrityError> {
+  let mut parts = rest.split(' ');
+  let ver_str = parts.next().and_then(|s| s.strip_prefix("v=")).ok_or_else(|| ser_err("invalid C2SP cordis extension: missing v="))?;
+  let head_hex = parts.next().and_then(|s| s.strip_prefix("head=")).ok_or_else(|| ser_err("invalid C2SP cordis extension: missing head="))?;
+  let key_hex = parts.next().and_then(|s| s.strip_prefix("key=")).ok_or_else(|| ser_err("invalid C2SP cordis extension: missing key="))?;
+  if parts.next().is_some() {
+    return Err(ser_err("invalid C2SP cordis extension: unexpected trailing field"));
+  }
+  let ver_u64 = parse_canonical_u64(ver_str, "version")?;
+  let version = u16::try_from(ver_u64).map_err(|_| ser_err(format!("unsupported {LEDGER_CHECKPOINT_LABEL} version {ver_u64} (expected {LEDGER_CHECKPOINT_VERSION})")))?;
+  check_version(version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+  let head_hash = Blake3Hash::from_hex(head_hex)?;
+  let key_id = Blake3Hash::from_hex(key_hex)?;
+  Ok((version, head_hash, key_id))
 }
 
 fn de_bounded_origin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -182,6 +231,88 @@ impl LedgerCheckpoint {
       Ok(CheckpointBody { origin, entry_count: r.read_varint_u64()?, head_hash: r.read_hash()?, merkle_root: r.read_hash()? })
     })
     .map(Self::from_envelope)
+  }
+  pub fn to_c2sp_body(&self) -> Result<String, IntegrityError> {
+    validate_c2sp_origin(&self.origin)?;
+    check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+    let root_b64 = BASE64_STANDARD.encode(self.merkle_root.as_bytes());
+    Ok(format!("{}\n{}\n{}\n{}v={} head={} key={}\n", self.origin, self.entry_count, root_b64, C2SP_EXT_PREFIX, self.version, self.head_hash.to_hex(), self.key_id.to_hex()))
+  }
+  pub fn to_c2sp_note(&self, signer_name: &str) -> Result<String, IntegrityError> {
+    validate_c2sp_signer_name(signer_name)?;
+    let body = self.to_c2sp_body()?;
+    let sig_bytes = self.signature.as_slice();
+    let mut raw_sig = Vec::with_capacity(C2SP_KEY_HASH_LEN + sig_bytes.len());
+    raw_sig.extend_from_slice(&self.key_id.as_bytes()[..C2SP_KEY_HASH_LEN]);
+    raw_sig.extend_from_slice(sig_bytes);
+    let sig_b64 = BASE64_STANDARD.encode(&raw_sig);
+    let mut note = String::with_capacity(body.len() + 1 + C2SP_SIG_PREFIX.len() + signer_name.len() + 1 + sig_b64.len() + 1);
+    note.push_str(&body);
+    note.push('\n');
+    note.push_str(C2SP_SIG_PREFIX);
+    note.push_str(signer_name);
+    note.push(' ');
+    note.push_str(&sig_b64);
+    note.push('\n');
+    if note.len() > DEFAULT_MAX_POSTCARD_BYTES {
+      return Err(IntegrityError::LimitExceeded { kind: "C2SP signed note bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: note.len() });
+    }
+    Ok(note)
+  }
+  pub fn from_c2sp_note(text: &str) -> Result<Self, IntegrityError> {
+    if text.len() > DEFAULT_MAX_POSTCARD_BYTES {
+      return Err(IntegrityError::LimitExceeded { kind: "C2SP signed note bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: text.len() });
+    }
+    if text.as_bytes().contains(&b'\r') {
+      return Err(ser_err("C2SP signed note must use LF line endings"));
+    }
+    let (body, sig_block) = text.split_once("\n\n").ok_or_else(|| ser_err("C2SP signed note missing blank-line separator"))?;
+    let mut lines = body.split('\n');
+    let origin = lines.next().ok_or_else(|| ser_err("C2SP checkpoint missing origin line"))?;
+    validate_c2sp_origin(origin)?;
+    let count_str = lines.next().ok_or_else(|| ser_err("C2SP checkpoint missing tree size line"))?;
+    let entry_count = parse_canonical_u64(count_str, "tree size")?;
+    let root_b64 = lines.next().ok_or_else(|| ser_err("C2SP checkpoint missing root hash line"))?;
+    let root_bytes = BASE64_STANDARD.decode(root_b64).map_err(|e| ser_err(format!("invalid C2SP root hash base64: {e}")))?;
+    let merkle_root = Blake3Hash::try_from_slice(&root_bytes)?;
+
+    let mut ext: Option<(u16, Blake3Hash, Blake3Hash)> = None;
+    for line in lines {
+      if line.is_empty() {
+        return Err(ser_err("C2SP checkpoint body must not contain empty lines"));
+      }
+      if let Some(rest) = line.strip_prefix(C2SP_EXT_PREFIX) {
+        if ext.is_some() {
+          return Err(ser_err("duplicate C2SP cordis extension line"));
+        }
+        ext = Some(parse_c2sp_ext_line(rest)?);
+      }
+    }
+    let (version, head_hash, key_id) = ext.ok_or_else(|| ser_err("C2SP checkpoint missing cordis extension line"))?;
+
+    let sig_block = sig_block.strip_suffix('\n').ok_or_else(|| ser_err("C2SP signed note signature block must end with newline"))?;
+    if sig_block.is_empty() {
+      return Err(ser_err("C2SP signed note has empty signature block"));
+    }
+    let expected_key_hash = &key_id.as_bytes()[..C2SP_KEY_HASH_LEN];
+    let mut matched_sig: Option<MlDsa65Signature> = None;
+    for sig_line in sig_block.split('\n') {
+      let rest = sig_line.strip_prefix(C2SP_SIG_PREFIX).ok_or_else(|| ser_err("C2SP signature line missing em-dash prefix"))?;
+      let (signer_name, sig_b64) = rest.split_once(' ').ok_or_else(|| ser_err("C2SP signature line missing space after signer name"))?;
+      validate_c2sp_signer_name(signer_name)?;
+      if sig_b64.is_empty() {
+        return Err(ser_err("C2SP signature line missing base64 payload"));
+      }
+      let decoded = BASE64_STANDARD.decode(sig_b64).map_err(|e| ser_err(format!("invalid C2SP signature base64: {e}")))?;
+      if decoded.len() < C2SP_KEY_HASH_LEN {
+        return Err(ser_err("C2SP signature payload truncated before 4-byte key hash"));
+      }
+      if &decoded[..C2SP_KEY_HASH_LEN] == expected_key_hash && matched_sig.is_none() {
+        matched_sig = Some(MlDsa65Signature::try_from_slice(&decoded[C2SP_KEY_HASH_LEN..])?);
+      }
+    }
+    let signature = matched_sig.ok_or_else(|| ser_err("C2SP signed note missing signature matching checkpoint key_id"))?;
+    Ok(Self { version, origin: origin.to_owned(), entry_count, head_hash, merkle_root, key_id, signature })
   }
   #[inline]
   fn resolve_verified_key<'a>(&self, policy: &VerifyPolicy<'a>) -> Result<&'a MlDsa65PublicKey, IntegrityError> {

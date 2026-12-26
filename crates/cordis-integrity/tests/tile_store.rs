@@ -254,6 +254,7 @@ fn posix_tile_store_persistence_immutability_pruning_and_crash_safety() {
 }
 
 #[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-integrity --test tile_store -- --ignored"]
 fn merkle_tile_store_ologn_scaling_benchmark() {
   let sizes: &[u64] = if cfg!(debug_assertions) { &[1_024, 4_096] } else { &[65_536, 1_000_000] };
   let iters = if cfg!(debug_assertions) { 16u64 } else { 200u64 };
@@ -288,10 +289,8 @@ fn merkle_tile_store_ologn_scaling_benchmark() {
     println!("TILED O(log N) N={n}: inclusion={inc_us:.2} us/op, consistency={con_us:.2} us/op");
     inc_us_by_size.push(inc_us);
   }
-  if !cfg!(debug_assertions) {
-    assert!(inc_us_by_size[0] < 500.0);
-    assert!(inc_us_by_size[1] < inc_us_by_size[0] * 4.0 + 50.0);
-  }
+  assert!(inc_us_by_size[0] < 500.0);
+  assert!(inc_us_by_size[1] < inc_us_by_size[0] * 4.0 + 50.0);
 }
 
 #[test]
@@ -834,6 +833,7 @@ fn retained_boundary_equivalence_across_untiled_memory_and_external_stores() {
 }
 
 #[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-integrity --test tile_store -- --ignored"]
 fn retained_ledger_tile_proof_benchmark() {
   let (n, iters) = if cfg!(debug_assertions) { (1_024u64, 16u64) } else { (DEFAULT_LEDGER_MAX_ENTRIES as u64, 200u64) };
   let limits = LedgerLimits::default();
@@ -865,8 +865,6 @@ fn retained_ledger_tile_proof_benchmark() {
       black_box(ledger.merkle_consistency_proof((i * 3_137 + 257) % n + 1).unwrap());
     });
     println!("RETAINED ({label}) N={n}: root_at={root_us:.2} us/op, inclusion={inc_us:.2} us/op, consistency={con_us:.2} us/op");
-    if !cfg!(debug_assertions) {
-      assert!(root_us < 500.0 && inc_us < 500.0 && con_us < 500.0);
-    }
+    assert!(root_us < 500.0 && inc_us < 500.0 && con_us < 500.0);
   }
 }
