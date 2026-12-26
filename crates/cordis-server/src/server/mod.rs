@@ -40,21 +40,22 @@ impl_delegators! {
   pub fn typed_handler[H, T](h: H) -> HttpMiddleware where [H: Handler<T>] => { let h = Arc::new(h); Arc::new(move |req, res, _| Arc::clone(&h).call(req, res)) };
   /// Wraps an async `(Request, Response, RouteNext) -> Result<Option<HttpResponseData>, ServerError>` function or closure into an `HttpMiddleware`.
   pub fn async_middleware[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => Arc::new(move |req, res, next| Box::pin(f(req, res, next)));
-  pub(super) fn run_mw_chain[F](mws: Arc<[HttpMiddleware]>, req: Request, res: Response, terminal: F) -> RouteOut where [F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static] => run_mw_step(Arc::new(MwChain { mws, req, res, terminal }), 0);
 }
 
-struct MwChain<F> {
-  mws: Arc<[HttpMiddleware]>,
-  req: Request,
-  res: Response,
-  terminal: F,
+pub(super) trait MwChainCtx: Send + Sync + 'static {
+  fn middlewares(&self) -> &[HttpMiddleware];
+  fn req(&self) -> &Request;
+  fn res(&self) -> &Response;
+  fn finish(self: Arc<Self>) -> RouteOut;
 }
-fn run_mw_step<F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static>(ctx: Arc<MwChain<F>>, idx: usize) -> RouteOut {
-  if let Some(mw) = ctx.mws.get(idx) {
+
+#[inline]
+pub(super) fn run_mw_step<C: MwChainCtx>(ctx: Arc<C>, idx: usize) -> RouteOut {
+  if let Some(mw) = ctx.middlewares().get(idx) {
     let next_ctx = Arc::clone(&ctx);
-    mw(ctx.req.clone(), ctx.res.clone(), Arc::new(move || run_mw_step(Arc::clone(&next_ctx), idx + 1)))
+    mw(ctx.req().clone(), ctx.res().clone(), Arc::new(move || run_mw_step(Arc::clone(&next_ctx), idx + 1)))
   } else {
-    (ctx.terminal)(ctx.req.clone(), ctx.res.clone())
+    ctx.finish()
   }
 }
 
@@ -659,6 +660,30 @@ async fn run_on_send_hooks(on_send: &[OnSendHook], req: &Request, res: &Response
   }
   Ok(())
 }
+struct RouteMwCtx {
+  chain: Arc<RouteChain>,
+  req: Request,
+  res: Response,
+  outer_next: RouteNext,
+}
+impl MwChainCtx for RouteMwCtx {
+  #[inline]
+  fn middlewares(&self) -> &[HttpMiddleware] {
+    &self.chain.middlewares
+  }
+  #[inline]
+  fn req(&self) -> &Request {
+    &self.req
+  }
+  #[inline]
+  fn res(&self) -> &Response {
+    &self.res
+  }
+  #[inline]
+  fn finish(self: Arc<Self>) -> RouteOut {
+    (self.chain.handler)(self.req.clone(), self.res.clone(), Arc::clone(&self.outer_next))
+  }
+}
 fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
   if hooks.pre_handlers.is_empty() && hooks.middlewares.is_empty() && hooks.on_send.is_empty() {
     return cb;
@@ -672,8 +697,7 @@ fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
         let out = if chain.middlewares.is_empty() {
           (chain.handler)(req.clone(), res.clone(), outer_next).await?
         } else {
-          let handler = Arc::clone(&chain.handler);
-          run_mw_chain(Arc::clone(&chain.middlewares), req.clone(), res.clone(), move |r, rs| handler(r, rs, Arc::clone(&outer_next))).await?
+          run_mw_step(Arc::new(RouteMwCtx { chain: Arc::clone(&chain), req: req.clone(), res: res.clone(), outer_next }), 0).await?
         };
         if let Some(d) = out {
           res.apply_data(d);

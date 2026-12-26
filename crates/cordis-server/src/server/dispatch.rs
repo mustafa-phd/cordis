@@ -79,7 +79,7 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
     req.attach_app_state(Arc::clone(&snap.app_state));
   }
   #[cfg(feature = "compression")]
-  req.attach_decompression(Arc::clone(&state.request_decompression));
+  req.attach_decompression(&state.request_decompression);
   let req_id_val: Option<ntex::http::header::HeaderValue> = state.request_id_header.as_ref().and_then(|h| {
     if !req.headers().is_empty()
       && let Some(existing) = req.headers().get_ntex_joined(h)
@@ -393,7 +393,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
     RouteLookup::Single(entry, params) => {
       let req = match params {
         None => req.clone(),
-        Some(p) => req.with_params_arc(Arc::new(p)),
+        Some(p) => req.with_params(p),
       };
       req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
       #[cfg(feature = "compression")]
@@ -419,7 +419,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
     RouteLookup::OtherMethods(other_methods) => {
       let mut allowed = BTreeSet::new();
       for (_, entry, params) in other_methods {
-        if has_route_check && route_bailed(state, params.map_or_else(|| req.clone(), |p| req.with_params_arc(p)), &entry.0) {
+        if has_route_check && route_bailed(state, params.map_or_else(|| req.clone(), |p| req.with_step(Some(p), None)), &entry.0) {
           continue;
         }
         let RouteKind::Http { method: ref rm } = entry.0.kind;
@@ -481,11 +481,7 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
     let out = if hooks.middlewares.is_empty() {
       dispatch_route_and_fallbacks(state, snap, req, res, &dl).await?
     } else {
-      let (st, sn, dl_c) = (Arc::clone(state), Arc::clone(snap), dl.clone());
-      let chain = super::run_mw_chain(Arc::clone(&hooks.middlewares), req.clone(), res.clone(), move |req, res| {
-        let (st, sn, dl) = (Arc::clone(&st), Arc::clone(&sn), dl_c.clone());
-        Box::pin(async move { dispatch_route_and_fallbacks(&st, &sn, &req, &res, &dl).await })
-      });
+      let chain = super::run_mw_step(Arc::new(GlobalMwCtx { state: Arc::clone(state), snap: Arc::clone(snap), req: req.clone(), res: res.clone(), dl: dl.clone() }), 0);
       if dl.state.is_none() { with_lazy_deadline(dl.timeout_ms, &mut dl.base, chain).await? } else { with_pausable_deadline(&dl, chain).await? }
     };
     if let Some(data) = out {
@@ -499,16 +495,44 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
   Ok(())
 }
 
+struct GlobalMwCtx {
+  state: Arc<ServerState>,
+  snap: Arc<DispatchSnapshot>,
+  req: Request,
+  res: Response,
+  dl: RequestDeadline,
+}
+impl super::MwChainCtx for GlobalMwCtx {
+  #[inline]
+  fn middlewares(&self) -> &[super::HttpMiddleware] {
+    &self.snap.global_hooks.middlewares
+  }
+  #[inline]
+  fn req(&self) -> &Request {
+    &self.req
+  }
+  #[inline]
+  fn res(&self) -> &Response {
+    &self.res
+  }
+  #[inline]
+  fn finish(self: Arc<Self>) -> RouteOut {
+    Box::pin(async move { dispatch_route_and_fallbacks(&self.state, &self.snap, &self.req, &self.res, &self.dl).await })
+  }
+}
+
 fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   Box::pin(async move {
     let Some((_, entry, params)) = ctx.3.get(idx) else { return Ok(None) };
     let (state, res, dl) = (&ctx.0, &ctx.2, &ctx.4);
-    let req = params.as_ref().map_or_else(|| ctx.1.clone(), |p| ctx.1.with_params_arc(Arc::clone(p)));
-    req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
+    ctx.1.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
     #[cfg(feature = "compression")]
-    req.set_request_decompression(entry.0.options.request_decompression);
-    if state.ctx.has_hooks_of::<ServerRouteCheckEvent>() && route_bailed(state, req.clone(), &entry.0) {
-      return run_chain(ctx, idx + 1).await;
+    ctx.1.set_request_decompression(entry.0.options.request_decompression);
+    if state.ctx.has_hooks_of::<ServerRouteCheckEvent>() {
+      let check_req = params.as_ref().map_or_else(|| ctx.1.clone(), |p| ctx.1.with_step(Some(Arc::clone(p)), None));
+      if route_bailed(state, check_req, &entry.0) {
+        return run_chain(ctx, idx + 1).await;
+      }
     }
     let next: RouteNext = if idx + 1 >= ctx.3.len() {
       noop_next()
@@ -516,7 +540,8 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
       let n = Arc::clone(&ctx);
       Arc::new(move || run_chain(Arc::clone(&n), idx + 1))
     };
-    let result = invoke_route_entry(state, entry, req.with_step_route(Arc::clone(&entry.0)), res, next, dl).await;
+    let step_req = ctx.1.with_step(params.clone(), Some(Arc::clone(&entry.0)));
+    let result = invoke_route_entry(state, entry, step_req, res, next, dl).await;
     if result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized() {
       ctx.1.set_matched_route(&entry.0);
     }
