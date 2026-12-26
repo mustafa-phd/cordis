@@ -40,8 +40,10 @@ const EVENT_TLS_PROMOTE_HITS: u8 = 2;
 const MAX_WILD_ONLY_CACHE_ENTRIES: usize = 64;
 const WILD_ACTIVE_BIT: u64 = 1 << 63;
 const TRACE_ACTIVE_BIT: u64 = 1 << 62;
+const ASYNC_WILD_ACTIVE_BIT: u64 = 1 << 61;
 const FLAG_BITS: u64 = WILD_ACTIVE_BIT | TRACE_ACTIVE_BIT;
-const VERSION_MASK: u64 = !FLAG_BITS;
+const ALL_FLAG_BITS: u64 = FLAG_BITS | ASYNC_WILD_ACTIVE_BIT;
+const VERSION_MASK: u64 = !ALL_FLAG_BITS;
 const WILD_PREFIX_SHARDS: usize = 16;
 const MAX_WILDCARD_PATTERN_BYTES: usize = 512;
 const MAX_WILDCARD_SEGMENTS: usize = 64;
@@ -1638,7 +1640,7 @@ impl<K: Eq + Hash + Clone, S> BucketStore<K, S> {
   #[inline]
   fn mark_clean_version(&self) {
     let _ = self.version.try_update(Ordering::Release, Ordering::Relaxed, |v| {
-      let flags = v & FLAG_BITS;
+      let flags = v & ALL_FLAG_BITS;
       let next = (v & VERSION_MASK).wrapping_add(2) & (VERSION_MASK & !1);
       Some(flags | if next == 0 { 2 } else { next })
     });
@@ -1650,10 +1652,6 @@ impl<K: Eq + Hash + Clone, S> BucketStore<K, S> {
     } else {
       self.version.fetch_and(!bit, Ordering::Release);
     }
-  }
-  #[inline]
-  fn set_wild_active(&self, active: bool) {
-    self.set_version_bit(WILD_ACTIVE_BIT, active);
   }
   #[inline]
   fn set_trace_active(&self, active: bool) {
@@ -2324,6 +2322,7 @@ struct WildcardRegistry {
   sync_epoch: AtomicU64,
   epoch: AtomicU64,
   sync_lock: Mutex<()>,
+  async_lock: Mutex<()>,
   wild_cache_lock: Mutex<()>,
   sync_wild_cache: ArcSwap<WildOnlyCache>,
   store: BucketStore<WildcardKey, WildcardIndex>,
@@ -2336,6 +2335,7 @@ impl Default for WildcardRegistry {
       sync_epoch: AtomicU64::new(0),
       epoch: AtomicU64::new(0),
       sync_lock: Mutex::new(()),
+      async_lock: Mutex::new(()),
       wild_cache_lock: Mutex::new(()),
       sync_wild_cache: ArcSwap::new(Arc::clone(&EMPTY_WILD_ONLY_CACHE)),
       store: BucketStore::with_initial(Arc::clone(&EMPTY_WILD_INDEX)),
@@ -2855,9 +2855,28 @@ impl EventBus {
     self.live_hooks.load(Ordering::Acquire) > 0
   }
   #[inline]
-  fn set_shards_wild_active(&self, active: bool) {
+  fn set_shards_version_bit(&self, bit: u64, active: bool) {
     for s in self.shards.iter() {
-      s.store.set_wild_active(active);
+      s.store.set_version_bit(bit, active);
+    }
+  }
+  #[inline(always)]
+  fn inc_wild_count(&self, count: &AtomicUsize, lock_mu: &Mutex<()>, bit: u64) {
+    if count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1)).is_err() {
+      let _lk = lock(lock_mu);
+      if count.load(Ordering::Acquire) == 0 {
+        self.set_shards_version_bit(bit, true);
+      }
+      count.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+  #[inline(always)]
+  fn dec_wild_count(&self, count: &AtomicUsize, lock_mu: &Mutex<()>, bit: u64) {
+    if count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 1).then_some(n - 1)).is_err() {
+      let _lk = lock(lock_mu);
+      if count.fetch_sub(1, Ordering::AcqRel) == 1 {
+        self.set_shards_version_bit(bit, false);
+      }
     }
   }
   #[inline(always)]
@@ -2865,16 +2884,8 @@ impl EventBus {
     self.live_hooks.fetch_add(1, Ordering::AcqRel);
     match wild {
       WildcardKind::None => {}
-      WildcardKind::Sync => {
-        if self.wildcards.sync_count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1)).is_err() {
-          let _lk = lock(&self.wildcards.sync_lock);
-          if self.wildcards.sync_count.load(Ordering::Acquire) == 0 {
-            self.set_shards_wild_active(true);
-          }
-          self.wildcards.sync_count.fetch_add(1, Ordering::AcqRel);
-        }
-      }
-      WildcardKind::Async => _ = self.wildcards.async_count.fetch_add(1, Ordering::AcqRel),
+      WildcardKind::Sync => self.inc_wild_count(&self.wildcards.sync_count, &self.wildcards.sync_lock, WILD_ACTIVE_BIT),
+      WildcardKind::Async => self.inc_wild_count(&self.wildcards.async_count, &self.wildcards.async_lock, ASYNC_WILD_ACTIVE_BIT),
     }
   }
   #[inline(always)]
@@ -2882,15 +2893,8 @@ impl EventBus {
     self.live_hooks.fetch_sub(1, Ordering::AcqRel);
     match wild {
       WildcardKind::None => {}
-      WildcardKind::Sync => {
-        if self.wildcards.sync_count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 1).then_some(n - 1)).is_err() {
-          let _lk = lock(&self.wildcards.sync_lock);
-          if self.wildcards.sync_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.set_shards_wild_active(false);
-          }
-        }
-      }
-      WildcardKind::Async => _ = self.wildcards.async_count.fetch_sub(1, Ordering::AcqRel),
+      WildcardKind::Sync => self.dec_wild_count(&self.wildcards.sync_count, &self.wildcards.sync_lock, WILD_ACTIVE_BIT),
+      WildcardKind::Async => self.dec_wild_count(&self.wildcards.async_count, &self.wildcards.async_lock, ASYNC_WILD_ACTIVE_BIT),
     }
   }
   pub(super) fn dispose_hook(&self, entry: &HookEntry) {
@@ -3228,7 +3232,7 @@ impl EventBus {
   }
   #[cold]
   fn record_event_tls(&self, tls_idx: usize, shard_idx: usize, tid: TypeId, shard_ver: u64, wild_epoch: u64, make_entry: impl FnOnce() -> EventTlsEntry) {
-    if (shard_ver & (1 | TRACE_ACTIVE_BIT)) != 0 || shard_ver == 0 {
+    if (shard_ver & (1 | TRACE_ACTIVE_BIT)) != 0 || (shard_ver & VERSION_MASK) == 0 {
       return;
     }
     if (shard_ver & WILD_ACTIVE_BIT) != 0 && wild_epoch == 0 {
@@ -3279,7 +3283,7 @@ impl EventBus {
     let shard_idx = self.shard_idx_hashed(name_hash);
     let shard = &self.shards[shard_idx];
     let ver = shard.store.version.load(Ordering::Acquire);
-    if (ver & (1 | FLAG_BITS)) == 0 && ver != 0 {
+    if (ver & (1 | FLAG_BITS)) == 0 && (ver & VERSION_MASK) != 0 {
       let guard = shard.store.snap.load();
       if let Some(snap) = Self::lookup_shard_snap(&guard, D::Key::NAME) {
         return D::run_snap::<true>(self, shard, snap, None, scope, &mut arg);
@@ -3486,10 +3490,10 @@ impl EventBus {
       .map(|ctrl| ctrl.is_propagation_stopped())
   }
   #[inline(always)]
-  fn try_load_fast_clean<T>(&self, name_hash: u64, name: &'static str, extract: impl FnOnce(&AnyArc) -> Option<T>) -> Option<(&EventShard, T, u64)> {
+  fn try_load_fast_clean<T>(&self, name_hash: u64, name: &'static str, flag_mask: u64, extract: impl FnOnce(&AnyArc) -> Option<T>) -> Option<(&EventShard, T, u64)> {
     let shard = self.shard_hashed(name_hash);
     let ver = shard.store.version.load(Ordering::Acquire);
-    if (ver & (1 | FLAG_BITS)) != 0 || ver == 0 {
+    if (ver & (1 | flag_mask)) != 0 || (ver & VERSION_MASK) == 0 {
       return None;
     }
     let guard = shard.store.snap.load();
@@ -3532,7 +3536,7 @@ impl EventBus {
         return Ok((cur, control.is_propagation_stopped()));
       }};
     }
-    if let Some((shard, slice, snap_ep)) = self.try_load_fast_clean(const { hash_str_const(E::NAME) }, E::NAME, |a| a.downcast_ref::<FastMutAsync<E::Payload>>().cloned()) {
+    if let Some((shard, slice, snap_ep)) = self.try_load_fast_clean(const { hash_str_const(E::NAME) }, E::NAME, FLAG_BITS, |a| a.downcast_ref::<FastMutAsync<E::Payload>>().cloned()) {
       let shard_ep = &shard.dispose_epoch;
       run_slice!(slice, payload, |e: &HookEntry| shard_ep.load(Ordering::Acquire) == snap_ep || e.is_alive());
     }
@@ -3577,7 +3581,7 @@ impl EventBus {
     Ok((cur, control.is_propagation_stopped()))
   }
   async fn emit_async_in_scope<E: EventKey<Mode = AsyncMode>>(&self, scope: &Scope, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
-    if let Some((shard, fast, snap_ep)) = self.try_load_fast_clean(const { hash_str_const(E::NAME) }, E::NAME, |a| Arc::clone(a).downcast::<FastAsync<E::Payload>>().ok()) {
+    if let Some((shard, fast, snap_ep)) = self.try_load_fast_clean(const { hash_str_const(E::NAME) }, E::NAME, ALL_FLAG_BITS, |a| Arc::clone(a).downcast::<FastAsync<E::Payload>>().ok()) {
       let shard_ep = &shard.dispose_epoch;
       return run_fast_async_flat!(E::NAME, fast.as_ref(), payload, |e: &HookEntry| shard_ep.load(Ordering::Acquire) == snap_ep || e.is_alive());
     }

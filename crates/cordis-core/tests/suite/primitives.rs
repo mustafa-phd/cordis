@@ -74,6 +74,77 @@ fn lru_cache_eviction_promotion_and_bounded_slab() {
   assert!(cache.is_empty());
 }
 
+#[test]
+fn lru_cache_sustained_evictions_rehash_no_duplicate_slots() {
+  for cap in [1usize, 3, 4] {
+    let mut cache = LruCache::with_capacity(cap);
+
+    // Hundreds of sequential evictions triggering repeated tombstone rehashes.
+    for i in 0..300usize {
+      let evicted = cache.insert(format!("k{i}"), i);
+      if i < cap {
+        assert_eq!(evicted, None);
+      } else {
+        assert_eq!(evicted, Some(i - cap));
+      }
+      assert_eq!(cache.len(), (i + 1).min(cap));
+      assert!(cache.slab_len() <= cap);
+      assert_eq!(cache.get(format!("k{i}").as_str()), Some(&i));
+      if i >= cap {
+        assert_eq!(cache.get(format!("k{}", i - cap).as_str()), None);
+      }
+    }
+
+    // Verify all live keys can be looked up, mutated, removed, and reinserted without duplicates.
+    let live_start = 300 - cap;
+    for i in live_start..300 {
+      let key = format!("k{i}");
+      assert_eq!(cache.get(key.as_str()), Some(&i));
+      *cache.get_mut(key.as_str()).unwrap() = i + 1000;
+      assert_eq!(cache.remove(key.as_str()), Some(i + 1000));
+      assert_eq!(cache.remove(key.as_str()), None);
+      assert_eq!(cache.get(key.as_str()), None);
+    }
+    assert!(cache.is_empty());
+
+    // Non-eviction insert after remove (free-list reuse), then sustained evictions again.
+    for i in 0..120usize {
+      cache.insert(format!("r{i}"), i);
+      if i % 5 == 0 {
+        let _ = cache.remove(format!("r{i}").as_str());
+        assert_eq!(cache.get(format!("r{i}").as_str()), None);
+        cache.insert(format!("r{i}"), i + 1);
+      }
+      assert_eq!(cache.get(format!("r{i}").as_str()), Some(&(if i % 5 == 0 { i + 1 } else { i })));
+    }
+    assert_eq!(cache.len(), cap);
+    assert!(cache.slab_len() <= cap);
+
+    // clear() followed by sustained evictions.
+    cache.clear();
+    assert!(cache.is_empty());
+    for i in 0..100usize {
+      cache.insert(format!("c{i}"), i);
+      assert_eq!(cache.len(), (i + 1).min(cap));
+      assert_eq!(cache.get(format!("c{i}").as_str()), Some(&i));
+    }
+
+    // drain_all() followed by sustained evictions.
+    let drained = cache.drain_all();
+    assert_eq!(drained.len(), cap);
+    assert!(cache.is_empty());
+    for i in 0..100usize {
+      cache.insert(format!("d{i}"), i);
+      assert_eq!(cache.len(), (i + 1).min(cap));
+      assert_eq!(cache.get(format!("d{i}").as_str()), Some(&i));
+    }
+    for i in (100 - cap)..100 {
+      assert_eq!(cache.remove(format!("d{i}").as_str()), Some(i));
+    }
+    assert!(cache.is_empty());
+  }
+}
+
 #[tokio::test]
 async fn abort_controller_listeners_wakers_and_scoped_cleanup() {
   let ctrl = AbortController::new();
