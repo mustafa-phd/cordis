@@ -1,13 +1,14 @@
 ---
-sidebarTitle: Cordis
+sidebarTitle: cordis-core
+description: API reference for cordis-core — Context, Fiber, Component, Service, and typed Events.
 ---
 
-# Cordis
+# `cordis-core`
 
-The package `cordis` contains the core of the framework.
+The `cordis-core` crate provides the native Rust runtime for Cordis (`#![forbid(unsafe_code)]`, Tokio + `futures-util`, WASM-compatible core types). Import commonly used types from `cordis_core::*` or `cordis_core::prelude::*`.
 
-- [Context](./context.md): the object through which a component interacts with its environment.
-- [Fiber](./fiber.md): component instantiations, their lifecycle and effects.
-- [Component](./component.md): component definitions and the component registry.
-- [Service](./service.md): the base class of services and the service registry.
-- [EventEmitter](./events.md): typed event subscription and dispatch.
+- [Context](./context.md) — scoped environment handle for effects, isolation, interception, services, components, and events.
+- [Fiber](./fiber.md) — live component instantiation, lifecycle state machine, dynamic updates, effects, tasks, and `AbortSignal`.
+- [Component](./component.md) — `Component` builders, the `Plugin` trait, `Inject` dependency specs, and component replacement.
+- [Service](./service.md) — the `Service` and `CallableService` traits, `Scoped<T>`, `RealmId`, and service registration/resolution.
+- [Events](./events.md) — typed `EventKey` dispatch, priority ordering, cascades, mutable pipelines, streams, and tracing.

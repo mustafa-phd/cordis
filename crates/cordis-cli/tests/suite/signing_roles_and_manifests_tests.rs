@@ -986,3 +986,69 @@ async fn cli_wasm_manifest_with_wasm_inject_stays_immutable_for_detached_signed_
 
   rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn tampered_or_unreadable_sidecar_manifest_fails_closed_at_boot() {
+  use cordis_cli::{BootOptions, NativeRuntime, build_logger};
+
+  let dir = TestProject::new("sidecar-fail-closed");
+  let kp = MlDsa65Keypair::generate().expect("keygen");
+  let wasm_bytes = crate::common::build_static_plugin_wasm(&[], &[]);
+  dir.write_file("plug.wasm", &wasm_bytes);
+  let cfg_path = dir.write_file("cordis.yml", "- id: plug\n  name: ./plug.wasm\n");
+
+  // 1. Corrupt `.wasm.postcard` sidecar must fail closed during boot (never silently ignored).
+  dir.write_file("plug.wasm.postcard", b"not-valid-postcard-bytes");
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), allow_unsigned_wasm: true, env: no_env_opts(), ..WorkerConfig::default() };
+  let log_svc = build_logger(&cfg).expect("logger");
+  let err = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+    .await
+    .err()
+    .expect("corrupt sidecar manifest must fail closed during boot")
+    .to_string();
+  assert!(err.contains("sidecar") || err.contains("postcard") || err.contains("manifest") || err.contains("decode"), "unexpected error: {err}");
+
+  // 2. Tampered `.wasm.sig` sidecar must also fail closed during boot even with allow_unsigned_wasm: true.
+  dir.remove_file("plug.wasm.postcard");
+  dir.write_file("plug.wasm.sig", b"corrupted-signature-envelope");
+  let err2 = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+    .await
+    .err()
+    .expect("corrupt .wasm.sig must fail closed during boot")
+    .to_string();
+  assert!(err2.contains("signature") || err2.contains("decode"), "unexpected error: {err2}");
+}
+
+#[test]
+fn keygen_atomic_write_refuses_symlinks_and_existing_without_force() {
+  use cordis_cli::{KeygenOptions, KeygenRole, run_keygen};
+
+  let dir = TestProject::new("keygen-atomic-capdir");
+  let sk = dir.path().join("id.ml-dsa-65.sk");
+  let pk = dir.path().join("id.ml-dsa-65.pk");
+  let opts = KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: KeygenRole::WasmPlugin, out_trust_store: None, force: false };
+  let out = run_keygen(&opts).expect("initial keygen");
+  assert_eq!(out.secret_key_path, sk);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::symlink_metadata(&sk).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "secret key must have 0o600 permissions");
+  }
+  // Without --force, writing over an existing key must fail atomically via hard_link.
+  let err = run_keygen(&opts).expect_err("keygen without --force must refuse existing file").to_string();
+  assert!(err.contains("existing") && err.contains("--force"), "got: {err}");
+
+  // Even with --force, a symlink at the destination path must be refused.
+  #[cfg(unix)]
+  {
+    let target = dir.write_file("victim.txt", "do-not-overwrite");
+    let sym_sk = dir.path().join("sym.sk");
+    let sym_pk = dir.path().join("sym.pk");
+    std::os::unix::fs::symlink(&target, &sym_sk).unwrap();
+    let force_opts = KeygenOptions { out_secret: sym_sk.to_string_lossy().into(), out_public: sym_pk.to_string_lossy().into(), role: KeygenRole::WasmPlugin, out_trust_store: None, force: true };
+    let sym_err = run_keygen(&force_opts).expect_err("keygen --force must refuse symlink destination").to_string();
+    assert!(sym_err.contains("symlink"), "got: {sym_err}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "do-not-overwrite");
+  }
+}

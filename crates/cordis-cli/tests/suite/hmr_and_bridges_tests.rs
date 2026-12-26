@@ -2678,7 +2678,7 @@ async fn wasm_hmr_respects_configured_channel_capacity_and_clamps_zero() {
   let mut rx_zero = hmr_zero.subscribe();
   hmr_zero.publish_event(ReloadEvent::FullReload { reason: "one".into() });
   hmr_zero.publish_event(ReloadEvent::FullReload { reason: "two".into() });
-  assert!(matches!(rx_zero.recv().await, Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
+  assert!(matches!(tokio::time::timeout(Duration::from_secs(2), rx_zero.recv()).await.expect("recv timeout"), Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
 
   // channel_capacity == 2 retains 2 events and lags on the 3rd (proving it is not hardcoded to 64).
   let hmr_two = WasmHmr::new(ctx.clone(), loader, HmrConfig { channel_capacity: 2, ..Default::default() });
@@ -2686,7 +2686,7 @@ async fn wasm_hmr_respects_configured_channel_capacity_and_clamps_zero() {
   hmr_two.publish_event(ReloadEvent::FullReload { reason: "e1".into() });
   hmr_two.publish_event(ReloadEvent::FullReload { reason: "e2".into() });
   hmr_two.publish_event(ReloadEvent::FullReload { reason: "e3".into() });
-  assert!(matches!(rx_two.recv().await, Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
+  assert!(matches!(tokio::time::timeout(Duration::from_secs(2), rx_two.recv()).await.expect("recv timeout"), Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -3308,11 +3308,10 @@ async fn template_hmr_evicts_deleted_nested_files_and_dirs_under_symlinked_root(
   assert!(svc.get_by_path("nested/deep/leaf.cordis").is_some());
   assert!(known_after_file.contains(Path::new("nested/deep/leaf.cordis")));
 
-  // 2. Delete an entire nested directory through the symlink path -> path_in_root & multi-level ancestor canonicalization evict cleanly.
+  // 2. Delete an entire nested directory through the symlink path -> RemoveDir alone evicts cleanly without synthetic per-file Remove events.
   let sym_nested_dir = symlink_root.join("nested");
   std::fs::remove_dir_all(&sym_nested_dir).unwrap();
   assert!(hmr.reload_template_paths_for_test(&[(sym_nested_dir, cordis_fs::WatchEventKind::RemoveDir)]).await, "RemoveDir under symlinked root must match path_in_root");
-  assert!(hmr.reload_template_paths_for_test(&[(sym_leaf, cordis_fs::WatchEventKind::Remove)]).await);
   assert!(svc.get_by_path("nested/deep/leaf.cordis").is_none(), "deleted template in removed nested dir under symlink must be evicted from TemplateCache");
   let known_after_dir = hmr.tracked_template_known_paths(&cache).expect("tracked cache");
   assert!(!known_after_dir.contains(Path::new("nested/deep/leaf.cordis")), "deleted template in removed nested dir under symlink must be removed from known_paths");

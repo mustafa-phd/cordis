@@ -820,6 +820,121 @@ fn posix_tile_store_two_instances_sharing_root_write_concurrently() {
 }
 
 #[test]
+fn posix_tile_store_multi_handle_concurrent_promotion_reads_never_miss() {
+  let tmp = TempDir::new("multi-handle-concurrent-promotion");
+  let root = Arc::new(tmp.path().to_path_buf());
+  let hashes: Arc<Vec<Blake3Hash>> = Arc::new((0..TILE_WIDTH as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect());
+
+  for tile_idx in 0..16u64 {
+    let init_store = PosixTileStore::new(root.as_ref()).unwrap();
+    init_store.write_tile(0, tile_idx, &hashes[..1]).unwrap();
+    let committed_width = Arc::new(AtomicUsize::new(1));
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(std::sync::Barrier::new(5));
+
+    let writer = {
+      let root = Arc::clone(&root);
+      let hashes = Arc::clone(&hashes);
+      let committed_width = Arc::clone(&committed_width);
+      let start = Arc::clone(&start);
+      std::thread::spawn(move || {
+        // Dedicated PosixTileStore handle so per-instance RwLock does not serialize against readers.
+        let store = PosixTileStore::new(root.as_ref()).unwrap();
+        start.wait();
+        for w in [2usize, 8, 32, 128, 255, TILE_WIDTH] {
+          store.write_tile(0, tile_idx, &hashes[..w]).unwrap();
+          committed_width.store(w, Ordering::Release);
+        }
+      })
+    };
+
+    let mut readers = Vec::with_capacity(4);
+    for reader_id in 0..4usize {
+      let root = Arc::clone(&root);
+      let hashes = Arc::clone(&hashes);
+      let committed_width = Arc::clone(&committed_width);
+      let writer_done = Arc::clone(&writer_done);
+      let start = Arc::clone(&start);
+      readers.push(std::thread::spawn(move || {
+        // Dedicated PosixTileStore handle per reader thread to exercise lock-free filesystem races.
+        let store = PosixTileStore::new(root.as_ref()).unwrap();
+        start.wait();
+        let mut iter = 0usize;
+        loop {
+          let max_w = committed_width.load(Ordering::Acquire);
+          let w = match (iter + reader_id) % 3 {
+            0 => 1,
+            1 => max_w,
+            _ => (max_w / 2).max(1),
+          };
+          let got = store.read_tile(0, tile_idx, w).unwrap().unwrap_or_else(|| panic!("committed tile {tile_idx} width {w} (max {max_w}) returned None during multi-handle promotion"));
+          assert_eq!(got, hashes[..w]);
+          iter += 1;
+          if writer_done.load(Ordering::Acquire) && iter >= 32 {
+            break;
+          }
+        }
+      }));
+    }
+
+    writer.join().unwrap();
+    writer_done.store(true, Ordering::Release);
+    for reader in readers {
+      reader.join().unwrap();
+    }
+
+    let verifier = PosixTileStore::new(root.as_ref()).unwrap();
+    assert_eq!(verifier.read_tile(0, tile_idx, TILE_WIDTH).unwrap().unwrap(), *hashes);
+    assert_eq!(verifier.read_tile(0, tile_idx, 1).unwrap().unwrap(), hashes[..1]);
+    assert_eq!(verifier.read_tile(0, 999_999, 1).unwrap(), None);
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_temp_file_already_exists_retries_without_deleting_colliding_file() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let probe_tmp = TempDir::new("temp-seq-probe");
+  let probe_store = PosixTileStore::new(probe_tmp.path()).unwrap();
+  let probe_parent = probe_store.tile_path(0, 0, TILE_WIDTH).unwrap().parent().unwrap().to_path_buf();
+  fs::create_dir_all(&probe_parent).unwrap();
+  fs::set_permissions(&probe_parent, fs::Permissions::from_mode(0o500)).unwrap();
+
+  let hashes: Vec<Blake3Hash> = (0..TILE_WIDTH as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect();
+  let probe_err = probe_store.write_tile(0, 0, &hashes).unwrap_err();
+  fs::set_permissions(&probe_parent, fs::Permissions::from_mode(0o700)).unwrap();
+  let probe_path = match probe_err {
+    IntegrityError::Io { path, .. } => path,
+    other => panic!("expected IntegrityError::Io from read-only probe dir, got {other:?}"),
+  };
+  let pid = std::process::id();
+  let prefix = format!(".tmp.{pid}.");
+  let seq_str = probe_path.rsplit('/').next().and_then(|name| name.strip_prefix(&prefix)).expect("probe error path must end with .tmp.<pid>.<seq>");
+  let base_seq: u64 = seq_str.parse().unwrap();
+
+  let tmp = TempDir::new("temp-already-exists");
+  let store = PosixTileStore::new(tmp.path()).unwrap();
+  let target_parent = store.tile_path(0, 0, TILE_WIDTH).unwrap().parent().unwrap().to_path_buf();
+  fs::create_dir_all(&target_parent).unwrap();
+
+  let sentinel = b"foreign-writer-in-flight-temp";
+  let mut colliding = Vec::new();
+  for offset in 1..=32u64 {
+    let p = target_parent.join(format!(".tmp.{pid}.{}", base_seq.wrapping_add(offset)));
+    fs::write(&p, sentinel).unwrap();
+    colliding.push(p);
+  }
+
+  store.write_tile(0, 0, &hashes).unwrap();
+  assert_eq!(store.read_tile(0, 0, TILE_WIDTH).unwrap().unwrap(), hashes);
+
+  for p in &colliding {
+    assert_eq!(fs::read(p).unwrap(), sentinel, "colliding temp file {} must not be deleted or overwritten", p.display());
+  }
+}
+
+#[test]
 fn retained_range_proofs_and_historical_roots_use_attached_tile_store_in_ologn() {
   // All 2,048 entries are retained (evicted_count == 0); proofs and historical roots must use
   // the attached tile store in O(log_256 N) tile reads rather than linearly hashing all leaves.
