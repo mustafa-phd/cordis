@@ -5599,3 +5599,332 @@ async fn bulk_listener_removal_modes_drops_streams_and_reregistration() {
   assert_eq!(root.remove_all_listeners_of::<Ping>(), 1);
   assert_eq!(stream.next().await, None);
 }
+
+#[tokio::test]
+async fn emitter_diagnostic_getters_and_remaining_calls_parity() {
+  cordis_core::event_key!(DiagSync => "diag/sync", u32);
+  cordis_core::event_key!(DiagAsync => "diag/async", AsyncMode, u32);
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let root_em = root.emitter();
+  let child_em = child.emitter();
+
+  // Default diagnostic getters parity
+  assert!(!root_em.is_event_tracing_enabled());
+  assert_eq!(root_em.event_trace_limit(), root.event_trace_limit());
+  assert_eq!(root_em.max_listeners(), 0);
+  assert!(root_em.event_trace_report().is_empty());
+
+  // Mutate via Context, observe via EventEmitter
+  root.set_max_listeners(42);
+  assert_eq!(root_em.max_listeners(), 42);
+  assert_eq!(child_em.max_listeners(), 42);
+
+  root.set_event_trace_limit(128);
+  assert_eq!(root_em.event_trace_limit(), 128);
+  assert_eq!(child_em.event_trace_limit(), 128);
+
+  root.set_event_tracing(true);
+  assert!(root_em.is_event_tracing_enabled());
+  assert!(child_em.is_event_tracing_enabled());
+
+  let _d_uncapped = root.on::<DiagSync, _>(|_| Ok(()), opt_l("uncapped")).unwrap();
+  let _d_once = root.once::<DiagSync, _>(|_| Ok(()), opt_l("once")).unwrap();
+  let _d_times = root.on::<DiagSync, _>(|_| Ok(()), EventOptions::times(3).with_label("times3")).unwrap();
+  let _d_child = child.on::<DiagSync, _>(|_| Ok(()), opt_l("child-only")).unwrap();
+  let _d_async = root.on_async::<DiagAsync, _, _>(|_| async { Ok(()) }, EventOptions::max_calls(2).with_label("async2")).unwrap();
+  let _d_wild = root.on_pattern("diag/*", |_| Ok(()), EventOptions::max_calls(2).with_label("wild2")).unwrap();
+
+  let remaining_by_label = |infos: &[ListenerInfo], lbl: &str| infos.iter().find(|i| i.label.as_deref() == Some(lbl)).map(|i| i.remaining_calls);
+
+  let infos = root_em.listeners_of::<DiagSync>();
+  assert_eq!(remaining_by_label(&infos, "uncapped"), Some(None));
+  assert_eq!(remaining_by_label(&infos, "once"), Some(Some(1)));
+  assert_eq!(remaining_by_label(&infos, "times3"), Some(Some(3)));
+  assert_eq!(remaining_by_label(&infos, "wild2"), Some(Some(2)));
+  for info in &infos {
+    let decoded = postcard_roundtrip(info);
+    assert_eq!(decoded.remaining_calls, info.remaining_calls);
+  }
+
+  let async_infos = root_em.listeners_of::<DiagAsync>();
+  assert_eq!(remaining_by_label(&async_infos, "async2"), Some(Some(2)));
+
+  // Emit 1: once expires, times3 -> 2, wild2 -> 1
+  root_em.emit::<DiagSync>(&1).unwrap();
+  let infos = root_em.listeners_of::<DiagSync>();
+  assert_eq!(remaining_by_label(&infos, "uncapped"), Some(None));
+  assert_eq!(remaining_by_label(&infos, "once"), None);
+  assert_eq!(remaining_by_label(&infos, "times3"), Some(Some(2)));
+  assert_eq!(remaining_by_label(&infos, "wild2"), Some(Some(1)));
+
+  // Emit 2 on child: times3 -> 1, wild2 expires
+  child_em.emit::<DiagSync>(&2).unwrap();
+  let infos = root_em.listeners_of::<DiagSync>();
+  assert_eq!(remaining_by_label(&infos, "times3"), Some(Some(1)));
+  assert_eq!(remaining_by_label(&infos, "wild2"), None);
+
+  // Emit 3: times3 expires
+  root_em.emit::<DiagSync>(&3).unwrap();
+  let infos = root_em.listeners_of::<DiagSync>();
+  assert_eq!(remaining_by_label(&infos, "times3"), None);
+
+  // Async remaining_calls countdown
+  root_em.emit_async::<DiagAsync>(Arc::new(1)).await.unwrap();
+  assert_eq!(remaining_by_label(&root_em.listeners_of::<DiagAsync>(), "async2"), Some(Some(1)));
+  root_em.emit_async::<DiagAsync>(Arc::new(2)).await.unwrap();
+  assert_eq!(remaining_by_label(&root_em.listeners_of::<DiagAsync>(), "async2"), None);
+
+  // EventEmitter trace report matches Context trace report (including scope filtering)
+  assert_eq!(root_em.event_trace_report(), root.event_trace_report());
+  assert_eq!(child_em.event_trace_report(), child.event_trace_report());
+  assert_eq!(root_em.event_trace_report().dispatch_count(), 5);
+  assert_eq!(child_em.event_trace_report().dispatch_count(), 1);
+
+  root.set_event_tracing(false);
+  assert!(!root_em.is_event_tracing_enabled());
+}
+
+#[tokio::test]
+async fn scoped_tls_sync_and_async_fast_path_isolation() {
+  cordis_core::event_key!(ScSync1 => "sc/sync1", u32);
+  cordis_core::event_key!(ScSync2 => "sc/sync2", u32);
+  cordis_core::event_key!(ScSyncN => "sc/syncN", u32);
+  cordis_core::event_key!(ScMut2 => "sc/mut2", MutSyncMode, Vec<&'static str>);
+  cordis_core::event_key!(ScAsync1 => "sc/async1", AsyncMode, u32);
+  cordis_core::event_key!(ScAsync2 => "sc/async2", AsyncMode, u32);
+  cordis_core::event_key!(ScAsyncN => "sc/asyncN", AsyncMode, u32);
+  cordis_core::event_key!(ScMutAsync2 => "sc/mutasync2", MutAsyncMode, Vec<&'static str>);
+
+  let root = Context::new();
+  let child_a = root.with_child_scope();
+  let grandchild_a1 = child_a.with_child_scope();
+  let child_b = root.with_child_scope();
+
+  // 1-listener scoped sync (warms TLS past EVENT_TLS_PROMOTE_HITS)
+  let log1 = log_new::<&'static str>();
+  let _d1 = on_push!(child_a, ScSync1, log1, "a", EventOptions::default());
+  for _ in 0..6 {
+    root.emit::<ScSync1>(&1).unwrap();
+    child_b.emit::<ScSync1>(&1).unwrap();
+    child_a.emit::<ScSync1>(&1).unwrap();
+    grandchild_a1.emit::<ScSync1>(&1).unwrap();
+  }
+  assert_eq!(log_take(&log1).len(), 12, "only child_a and grandchild_a1 must fire");
+
+  // 2-listener scoped sync (FastSlice::Two)
+  let log2 = log_new::<&'static str>();
+  let _d2a = on_push!(child_a, ScSync2, log2, "a", EventOptions::default());
+  let _d2b = on_push!(child_b, ScSync2, log2, "b", EventOptions::default());
+  for _ in 0..6 {
+    root.emit::<ScSync2>(&1).unwrap();
+    assert!(log_take(&log2).is_empty());
+    child_a.emit::<ScSync2>(&1).unwrap();
+    assert_eq!(log_take(&log2), vec!["a"]);
+    grandchild_a1.emit::<ScSync2>(&1).unwrap();
+    assert_eq!(log_take(&log2), vec!["a"]);
+    child_b.emit::<ScSync2>(&1).unwrap();
+    assert_eq!(log_take(&log2), vec!["b"]);
+  }
+
+  // 4-listener scoped sync (FastSlice::Many)
+  let logn = log_new::<&'static str>();
+  let _dna = on_push!(root, ScSyncN, logn, "root", EventOptions::default());
+  let _dnb = on_push!(child_a, ScSyncN, logn, "a", EventOptions::default());
+  let _dnc = on_push!(child_b, ScSyncN, logn, "b", EventOptions::default());
+  let _dnd = on_push!(child_b, ScSyncN, logn, "global", EventOptions::global());
+  for _ in 0..6 {
+    root.emit::<ScSyncN>(&1).unwrap();
+    assert_eq!(log_take(&logn), vec!["root", "global"]);
+    grandchild_a1.emit::<ScSyncN>(&1).unwrap();
+    assert_eq!(log_take(&logn), vec!["root", "a", "global"]);
+    child_b.emit::<ScSyncN>(&1).unwrap();
+    assert_eq!(log_take(&logn), vec!["root", "b", "global"]);
+  }
+
+  // 2-listener scoped MutSync (FastSlice::Two)
+  let _dm1 = on_mut_push!(child_a, ScMut2, "a", EventOptions::default());
+  let _dm2 = on_mut_push!(child_b, ScMut2, "b", EventOptions::default());
+  for _ in 0..6 {
+    let mut v = Vec::new();
+    root.emit_mut::<ScMut2>(&mut v).unwrap();
+    assert!(v.is_empty());
+    grandchild_a1.emit_mut::<ScMut2>(&mut v).unwrap();
+    assert_eq!(v, vec!["a"]);
+    v.clear();
+    child_b.emit_mut::<ScMut2>(&mut v).unwrap();
+    assert_eq!(v, vec!["b"]);
+  }
+
+  // 1-listener, 2-listener, and 4-listener scoped Async (both ready and yielding futures)
+  let alog1 = log_new::<&'static str>();
+  let _da1 = on_async_push!(child_a, ScAsync1, alog1, "a", EventOptions::default());
+  root.emit_async::<ScAsync1>(Arc::new(1)).await.unwrap();
+  child_b.emit_async::<ScAsync1>(Arc::new(1)).await.unwrap();
+  child_a.emit_async::<ScAsync1>(Arc::new(1)).await.unwrap();
+  grandchild_a1.emit_async::<ScAsync1>(Arc::new(1)).await.unwrap();
+  assert_eq!(log_take(&alog1), vec!["a", "a"]);
+
+  let alog2 = log_new::<&'static str>();
+  let l2a = Arc::clone(&alog2);
+  let _da2a = child_a
+    .on_async_default::<ScAsync2, _, _>(move |_| {
+      let l = Arc::clone(&l2a);
+      async move {
+        tokio::task::yield_now().await;
+        l.lock().unwrap().push("a");
+        Ok(())
+      }
+    })
+    .unwrap();
+  let l2b = Arc::clone(&alog2);
+  let _da2b = child_b
+    .on_async_default::<ScAsync2, _, _>(move |_| {
+      let l = Arc::clone(&l2b);
+      async move {
+        tokio::task::yield_now().await;
+        l.lock().unwrap().push("b");
+        Ok(())
+      }
+    })
+    .unwrap();
+  root.emit_async::<ScAsync2>(Arc::new(1)).await.unwrap();
+  assert!(log_take(&alog2).is_empty());
+  grandchild_a1.emit_async::<ScAsync2>(Arc::new(1)).await.unwrap();
+  assert_eq!(log_take(&alog2), vec!["a"]);
+  child_b.emit_async::<ScAsync2>(Arc::new(1)).await.unwrap();
+  assert_eq!(log_take(&alog2), vec!["b"]);
+
+  let alogn = log_new::<&'static str>();
+  let _dan1 = on_async_push!(root, ScAsyncN, alogn, "root", EventOptions::default());
+  let _dan2 = on_async_push!(child_a, ScAsyncN, alogn, "a", EventOptions::default());
+  let _dan3 = on_async_push!(child_b, ScAsyncN, alogn, "b", EventOptions::default());
+  let _dan4 = on_async_push!(child_b, ScAsyncN, alogn, "global", EventOptions::global());
+  grandchild_a1.emit_async::<ScAsyncN>(Arc::new(1)).await.unwrap();
+  assert_eq!(log_take(&alogn), vec!["root", "a", "global"]);
+  child_b.emit_async_parallel::<ScAsyncN>(Arc::new(1), 4).await.unwrap();
+  let mut got = log_take(&alogn);
+  got.sort_unstable();
+  assert_eq!(got, vec!["b", "global", "root"]);
+
+  // 2-listener scoped MutAsync (with yielding future)
+  let _dma1 = child_a
+    .on_mut_async_default::<ScMutAsync2, _, _>(|mut p, c| async move {
+      tokio::task::yield_now().await;
+      p.push("a");
+      Ok((p, c))
+    })
+    .unwrap();
+  let _dma2 = child_b
+    .on_mut_async_default::<ScMutAsync2, _, _>(|mut p, c| async move {
+      tokio::task::yield_now().await;
+      p.push("b");
+      Ok((p, c))
+    })
+    .unwrap();
+  assert_eq!(root.emit_mut_async::<ScMutAsync2>(Vec::new()).await.unwrap(), (Vec::new(), false));
+  assert_eq!(grandchild_a1.emit_mut_async::<ScMutAsync2>(Vec::new()).await.unwrap(), (vec!["a"], false));
+  assert_eq!(child_b.emit_mut_async::<ScMutAsync2>(Vec::new()).await.unwrap(), (vec!["b"], false));
+}
+
+#[tokio::test]
+async fn unregistered_emit_non_eviction_unmatched_tls_and_early_exit_has_hooks() {
+  cordis_core::event_key!(HotReg => "tls/hot-registered", u32);
+  cordis_core::event_key!(Miss00 => "tls/miss-00", u32);
+  cordis_core::event_key!(Miss01 => "tls/miss-01", u32);
+  cordis_core::event_key!(Miss02 => "tls/miss-02", u32);
+  cordis_core::event_key!(Miss03 => "tls/miss-03", u32);
+  cordis_core::event_key!(Miss04 => "tls/miss-04", u32);
+  cordis_core::event_key!(Miss05 => "tls/miss-05", u32);
+  cordis_core::event_key!(Miss06 => "tls/miss-06", u32);
+  cordis_core::event_key!(Miss07 => "tls/miss-07", u32);
+  cordis_core::event_key!(Miss08 => "tls/miss-08", u32);
+  cordis_core::event_key!(Miss09 => "tls/miss-09", u32);
+  cordis_core::event_key!(Miss10 => "tls/miss-10", u32);
+  cordis_core::event_key!(Miss11 => "tls/miss-11", u32);
+  cordis_core::event_key!(Miss12 => "tls/miss-12", u32);
+  cordis_core::event_key!(Miss13 => "tls/miss-13", u32);
+  cordis_core::event_key!(Miss14 => "tls/miss-14", u32);
+  cordis_core::event_key!(Miss15 => "tls/miss-15", u32);
+  cordis_core::event_key!(Miss16 => "tls/miss-16", u32);
+  cordis_core::event_key!(Miss17 => "tls/miss-17", u32);
+  cordis_core::event_key!(LazyAsync => "tls/lazy-async", AsyncMode, u32);
+
+  let root = Context::new();
+  let hot_hits = cnt_new();
+  let _d_hot = on_cnt!(root, HotReg, hot_hits, EventOptions::default());
+
+  // Warm HotReg into TLS
+  for _ in 0..4 {
+    root.emit::<HotReg>(&1).unwrap();
+  }
+  assert_eq!(hot_hits.load(Ordering::SeqCst), 4);
+
+  // Emit 18 distinct unregistered events (>= 16 TLS slots -> guaranteed slot collision) repeatedly
+  macro_rules! emit_all_misses {
+    ($ctx:expr) => {
+      for _ in 0..4 {
+        $ctx.emit::<Miss00>(&0).unwrap();
+        $ctx.emit::<Miss01>(&0).unwrap();
+        $ctx.emit::<Miss02>(&0).unwrap();
+        $ctx.emit::<Miss03>(&0).unwrap();
+        $ctx.emit::<Miss04>(&0).unwrap();
+        $ctx.emit::<Miss05>(&0).unwrap();
+        $ctx.emit::<Miss06>(&0).unwrap();
+        $ctx.emit::<Miss07>(&0).unwrap();
+        $ctx.emit::<Miss08>(&0).unwrap();
+        $ctx.emit::<Miss09>(&0).unwrap();
+        $ctx.emit::<Miss10>(&0).unwrap();
+        $ctx.emit::<Miss11>(&0).unwrap();
+        $ctx.emit::<Miss12>(&0).unwrap();
+        $ctx.emit::<Miss13>(&0).unwrap();
+        $ctx.emit::<Miss14>(&0).unwrap();
+        $ctx.emit::<Miss15>(&0).unwrap();
+        $ctx.emit::<Miss16>(&0).unwrap();
+        $ctx.emit::<Miss17>(&0).unwrap();
+      }
+    };
+  }
+  emit_all_misses!(root);
+  root.emit::<HotReg>(&2).unwrap();
+  assert_eq!(hot_hits.load(Ordering::SeqCst), 5);
+
+  // Now register a listener on previously-missed Miss00: negative TLS cache must invalidate immediately
+  let m0_hits = cnt_new();
+  let d_m0 = on_cnt!(root, Miss00, m0_hits, EventOptions::default());
+  root.emit::<Miss00>(&1).unwrap();
+  assert_eq!(m0_hits.load(Ordering::SeqCst), 1);
+  d_m0.dispose_sync().unwrap();
+
+  // Repeat with an active unrelated wildcard so wildcard-miss TLS path is exercised too
+  let _d_wild = root.on_pattern_default("other/*", |_| Ok(())).unwrap();
+  emit_all_misses!(root);
+  root.emit::<HotReg>(&3).unwrap();
+  assert_eq!(hot_hits.load(Ordering::SeqCst), 6);
+
+  // Verify has_hooks / has_hooks_of / lazy emit helpers
+  assert!(root.has_hooks_of::<HotReg>());
+  assert!(root.has_hooks_in_scope_of::<HotReg>());
+  assert!(!root.has_hooks_of::<Miss01>());
+  assert!(!root.has_hooks_in_scope_of::<Miss01>());
+  let built = cnt_new();
+  let b = Arc::clone(&built);
+  root
+    .emit_with::<Miss01>(move || {
+      b.fetch_add(1, Ordering::SeqCst);
+      1
+    })
+    .unwrap();
+  assert_eq!(built.load(Ordering::SeqCst), 0);
+
+  let b2 = Arc::clone(&built);
+  root
+    .emit_async_with::<LazyAsync>(move || {
+      b2.fetch_add(1, Ordering::SeqCst);
+      1
+    })
+    .await
+    .unwrap();
+  assert_eq!(built.load(Ordering::SeqCst), 0);
+}
