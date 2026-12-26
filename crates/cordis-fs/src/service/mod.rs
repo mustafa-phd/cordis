@@ -3,8 +3,8 @@ mod file_ref;
 mod walk;
 
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
-#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-pub(crate) use walk::{ResolvedSym, WalkCore, WalkFrame, WalkStep};
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+pub(crate) use walk::{SyncSymTarget, SyncWalkBackend, WalkCore};
 
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, OpenOptions,
@@ -402,6 +402,11 @@ impl Fs {
   async fn run_op_resolved<T>(
     &self, u: Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str, fl: bool, f: impl for<'a> FnOnce(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<T>>,
   ) -> FsResult<T> {
+    if self.policy.is_none() {
+      let m = self.route(&u)?;
+      m.require_op(chk, op, &u)?;
+      return f(m.provider.as_ref(), u, &OpContext::unconfined()).await;
+    }
     let (m, c, ctx) = self.prep_confined(&u, req, chk, op, fl).await?;
     f(m.provider.as_ref(), c, &ctx).await.map_err(|e| self.redact_err(e, &u, req, op))
   }

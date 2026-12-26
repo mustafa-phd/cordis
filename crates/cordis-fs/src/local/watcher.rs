@@ -248,19 +248,16 @@ impl Worker {
         break;
       }
       let next_depth = depth + 1;
-      if let Some(cs) = self.conf.as_ref() {
-        let Ok(subdirs) = cs.read_dir(&dir, w.url()) else { continue };
-        for p in subdirs {
-          if !self.seed_dir(&mut queue, p, next_depth) {
-            break;
-          }
-        }
+      let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
+        let Ok(it) = cs.read_dir(&dir, w.url()) else { continue };
+        it.collect()
       } else {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-          if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) && !self.seed_dir(&mut queue, entry.path(), next_depth) {
-            break;
-          }
+        rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()
+      };
+      for p in subdirs {
+        if !self.seed_dir(&mut queue, p, next_depth) {
+          break;
         }
       }
     }
@@ -302,16 +299,11 @@ impl Worker {
         continue;
       }
       if let Some(cs) = self.conf.as_mut() {
-        match *refresh_state {
-          RefreshState::Pending => {
-            if cs.refresh(w.url()).is_err() {
-              *refresh_state = RefreshState::Failed;
-              return true;
-            }
-            *refresh_state = RefreshState::Ok;
-          }
-          RefreshState::Ok => {}
-          RefreshState::Failed => return true,
+        if *refresh_state == RefreshState::Pending {
+          *refresh_state = if cs.refresh(w.url()).is_ok() { RefreshState::Ok } else { RefreshState::Failed };
+        }
+        if *refresh_state == RefreshState::Failed {
+          return true;
         }
       }
       let (meta, is_dir) = stat_path(self.conf.as_ref(), &p, w.url());

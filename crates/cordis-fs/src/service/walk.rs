@@ -155,11 +155,6 @@ impl<D> WalkCore<D> {
     }
     Some(EntryPlan { is_dir, is_sym, depth, rel_is_name, descend, can_yield, can_yield_dir })
   }
-  #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-  #[inline]
-  pub(crate) fn rel_str<'a>(&'a self, name: &'a str, rel_is_name: bool) -> &'a str {
-    if rel_is_name { name } else { &self.rel_buf }
-  }
   #[inline]
   pub(crate) fn take_rel(&self, name: String, rel_is_name: bool) -> String {
     if rel_is_name { name } else { self.rel_buf.clone() }
@@ -230,6 +225,92 @@ impl<D> WalkCore<D> {
       match task {
         WalkTask::Leave(entry) => return WalkStep::Yield(entry),
         WalkTask::Enter(frame) => return WalkStep::EnterDir(frame),
+      }
+    }
+  }
+}
+
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+pub(crate) type SyncSymTarget<P> = (Url, EntryType, P, Stats);
+
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+pub(crate) trait SyncWalkBackend {
+  type Path: Default;
+  fn join_path(parent: &Self::Path, name: &str) -> Self::Path;
+  fn read_dir(&mut self, dir: &Self::Path) -> FsResult<Option<Vec<DirEntry>>>;
+  fn stat_opt(&self, path: &Self::Path) -> FsResult<Option<Stats>>;
+  fn resolve_symlink(&mut self, path: &Self::Path, sym_url: &Url) -> FsResult<Option<SyncSymTarget<Self::Path>>>;
+}
+
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+impl<P: Default> WalkCore<(P, Url)> {
+  pub(crate) fn next_sync_entry<B: SyncWalkBackend<Path = P>>(&mut self, backend: &mut B, root_url: &Url) -> FsResult<Option<WalkEntry>> {
+    loop {
+      match self.next_step() {
+        WalkStep::Done => return Ok(None),
+        WalkStep::Yield(entry) => return Ok(Some(entry)),
+        WalkStep::EnterDir(frame) => {
+          if self.policy.is_some() {
+            let mut dir_url = frame.dir.1.clone();
+            ensure_trailing_slash(&mut dir_url);
+            if !self.permits_read(&dir_url) {
+              continue;
+            }
+          }
+          if let Some(entries) = backend.read_dir(&frame.dir.0)? {
+            self.enter_dir(frame, entries);
+          }
+        }
+        WalkStep::Entry { name, raw_type, plan: p } => {
+          let Some((parent_path, parent_url)) = self.cur.as_ref().map(|f| (&f.dir.0, &f.dir.1)) else { continue };
+          let need_url = self.policy.is_some() || p.is_sym || p.can_yield || (p.is_dir && p.descend);
+          let entry_url = need_url.then(|| join_child_url(parent_url, &name)).transpose()?;
+          if entry_url.as_ref().is_some_and(|u| self.policy.is_some() && !self.permits_read(u)) {
+            continue;
+          }
+          let child_path = (p.is_dir || p.is_sym || self.opts.stat).then(|| B::join_path(parent_path, &name));
+          let canon_child = if p.is_dir {
+            let Some(c) = self.visit_dir_canon(&name)? else { continue };
+            c
+          } else {
+            None
+          };
+          let rel = self.take_rel(name, p.rel_is_name);
+          let item = if p.is_dir {
+            let cp = child_path.unwrap_or_default();
+            let need_stat = (self.opts.stat && p.can_yield) || (self.opts.same_file_system && self.has_root_dev() && p.descend);
+            let st = if need_stat { backend.stat_opt(&cp)? } else { None };
+            let descend = p.descend && !self.crosses_fs(st.as_ref().and_then(|s| s.dev));
+            let stat = self.opts.stat.then_some(st).flatten();
+            let next_dir = descend.then(|| (cp, entry_url.clone().unwrap_or_else(|| root_url.clone())));
+            self.finish_dir_opt(next_dir, p.can_yield.then_some(entry_url).flatten(), canon_child, rel, p.depth, stat)
+          } else if p.is_sym {
+            let (cp, sym_url) = (child_path.unwrap_or_default(), entry_url.unwrap_or_else(|| root_url.clone()));
+            let (canon, et, target_path, st) = match backend.resolve_symlink(&cp, &sym_url) {
+              Ok(Some(v)) if self.permits_read(&v.0) => v,
+              Ok(_) => continue,
+              Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
+              Err(e) if e.code == FsErrorCode::NotFound => {
+                if p.can_yield {
+                  let stat = if self.opts.stat { backend.stat_opt(&cp)? } else { None };
+                  return Ok(Some(self.record_yield(WalkEntry { url: sym_url, relative_path: rel, entry_type: EntryType::Symlink, depth: p.depth, stat })));
+                }
+                continue;
+              }
+              Err(e) => return Err(e),
+            };
+            let (dev, stat) = (st.dev, self.opts.stat.then_some(st));
+            self.finish_symlink(&p, ResolvedSym { url: sym_url.clone(), rel, canon, entry_type: et, dir: (target_path, sym_url), stat, dev })
+          } else if p.can_yield {
+            let stat = if let Some(ref cp) = child_path { backend.stat_opt(cp)? } else { None };
+            Some(WalkEntry { url: entry_url.unwrap_or_else(|| root_url.clone()), relative_path: rel, entry_type: raw_type, depth: p.depth, stat })
+          } else {
+            None
+          };
+          if let Some(entry) = item {
+            return Ok(Some(self.record_yield(entry)));
+          }
+        }
       }
     }
   }
@@ -308,20 +389,12 @@ impl WalkState {
             let st = if need_stat { self.lstat_opt(&url).await? } else { None };
             let descend = p.descend && !self.core.crosses_fs(st.as_ref().and_then(|s| s.dev));
             let stat = self.core.opts.stat.then_some(st).flatten();
-            let (du, eu) = match (descend, p.can_yield) {
-              (true, true) => {
-                let mut d = url.clone();
-                ensure_trailing_slash(&mut d);
-                (Some(d), Some(url))
-              }
-              (true, false) => {
-                let mut d = url;
-                ensure_trailing_slash(&mut d);
-                (Some(d), None)
-              }
-              (false, true) => (None, Some(url)),
-              (false, false) => (None, None),
-            };
+            let eu = p.can_yield.then(|| url.clone());
+            let du = descend.then(|| {
+              let mut d = url;
+              ensure_trailing_slash(&mut d);
+              d
+            });
             self.core.finish_dir_opt(du, eu, canon_child, rel, p.depth, stat)
           } else if p.is_sym {
             let canon = match self.fs.realpath(&url).await {
