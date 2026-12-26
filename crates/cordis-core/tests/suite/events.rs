@@ -6815,3 +6815,78 @@ async fn emit_async_delivers_to_async_wildcards_and_streams_alongside_exact_list
   assert_eq!(exact_hits.load(Ordering::SeqCst), 26);
   assert_eq!(any_hits.load(Ordering::SeqCst), 13);
 }
+
+#[test]
+fn max_listeners_guard_hook_wildcards_and_priority_preservation() {
+  let root = Context::new();
+  assert_eq!(root.max_listeners(), 0);
+
+  let warnings = Arc::new(Mutex::new(Vec::<cordis_core::MaxListenersWarning>::new()));
+  let w = Arc::clone(&warnings);
+  root.set_max_listeners_hook(move |warn| {
+    w.lock().unwrap().push(warn.clone());
+  });
+  root.set_max_listeners(2);
+  assert_eq!(root.max_listeners(), 2);
+
+  let order = Arc::new(Mutex::new(Vec::<i32>::new()));
+  let mut handles = Vec::new();
+  // Register 3 listeners with out-of-order priorities; 3rd exceeds max=2 and triggers warning
+  // while still registering and preserving lower-number-first priority order.
+  for prio in [20, -5, 0] {
+    let o = Arc::clone(&order);
+    handles.push(
+      root
+        .on::<Ping, _>(
+          move |_| {
+            o.lock().unwrap().push(prio);
+            Ok(())
+          },
+          EventOptions::priority(prio),
+        )
+        .unwrap(),
+    );
+  }
+  assert_eq!(root.listener_count_of::<Ping>(), 3);
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(*order.lock().unwrap(), vec![-5, 0, 20]);
+
+  {
+    let ws = warnings.lock().unwrap();
+    assert_eq!(ws.len(), 1);
+    assert_eq!(ws[0].event, Ping::NAME);
+    assert_eq!(ws[0].count, 3);
+    assert_eq!(ws[0].max, 2);
+    assert_eq!(ws[0].fiber_name, "root");
+  }
+
+  // Disposing one listener drops count to 2; adding one more brings count back to 3 and warns again.
+  handles.pop().unwrap().dispose_sync().unwrap();
+  let d_extra = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
+  assert_eq!(warnings.lock().unwrap().len(), 2);
+  d_extra.dispose_sync().unwrap();
+
+  // Wildcard patterns are also guarded per pattern.
+  let _w1 = root.on_pattern_default("warn/*", |_| Ok(())).unwrap();
+  let _w2 = root.on_pattern_default("warn/*", |_| Ok(())).unwrap();
+  assert_eq!(warnings.lock().unwrap().len(), 2);
+  let _w3 = root.on_pattern_default("warn/*", |_| Ok(())).unwrap();
+  {
+    let ws = warnings.lock().unwrap();
+    assert_eq!(ws.len(), 3);
+    assert_eq!(ws[2].event, "warn/*");
+    assert_eq!(ws[2].count, 3);
+  }
+
+  // Panicking diagnostic hook does not break listener registration.
+  root.set_max_listeners_hook(|_| panic!("diagnostic hook boom"));
+  let _d_after_panic = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
+  assert_eq!(root.listener_count_of::<Ping>(), 3);
+
+  // Setting max_listeners to 0 disables warnings.
+  root.clear_max_listeners_hook();
+  root.set_max_listeners(0);
+  assert_eq!(root.max_listeners(), 0);
+  let _d_unlimited = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
+  assert_eq!(root.listener_count_of::<Ping>(), 4);
+}
