@@ -3,34 +3,19 @@
 
 #[path = "../../../tests/common_bench.rs"]
 mod common_bench;
+#[path = "../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use common_bench::bench_median_auto as bench_median;
+use common_temp_dir::TempDir;
 use cordis_logger::{
   BackpressureMode, Bindings, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat,
   RotationPolicy, TimestampFormat, encode_record_into,
 };
-
-struct TempDir(std::path::PathBuf);
-impl TempDir {
-  fn new(tag: &str) -> Self {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("cordis-logger-bench-{tag}-{}-{id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    Self(path)
-  }
-}
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
-}
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
   let _ = bench_median(name, 7, iters, f);
@@ -130,7 +115,7 @@ fn run_perf_benchmarks() {
   let dir = TempDir::new("sink");
 
   let exp_pretty =
-    FileExporter::new(FileExporterConfig::new(dir.0.join("pretty.log")).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty).with_backpressure(BackpressureMode::Block)))
+    FileExporter::new(FileExporterConfig::new(dir.join("pretty.log")).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty).with_backpressure(BackpressureMode::Block)))
       .unwrap();
   bench("sink_file_pretty_1000", 20, || {
     for _ in 0..1_000 {
@@ -143,8 +128,7 @@ fn run_perf_benchmarks() {
   #[cfg(feature = "json")]
   {
     let exp_json =
-      FileExporter::new(FileExporterConfig::new(dir.0.join("out.jsonl")).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json).with_backpressure(BackpressureMode::Block)))
-        .unwrap();
+      FileExporter::new(FileExporterConfig::new(dir.join("out.jsonl")).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json).with_backpressure(BackpressureMode::Block))).unwrap();
     bench("sink_file_json_1000", 20, || {
       for _ in 0..1_000 {
         exp_json.export_shared(&msg_ascii).unwrap();
@@ -155,8 +139,7 @@ fn run_perf_benchmarks() {
   }
 
   let exp_pc =
-    FileExporter::new(FileExporterConfig::new(dir.0.join("out.bin")).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard).with_backpressure(BackpressureMode::Block)))
-      .unwrap();
+    FileExporter::new(FileExporterConfig::new(dir.join("out.bin")).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard).with_backpressure(BackpressureMode::Block))).unwrap();
   bench("sink_file_postcard_1000", 20, || {
     for _ in 0..1_000 {
       exp_pc.export_shared(&msg_ascii).unwrap();
@@ -166,7 +149,7 @@ fn run_perf_benchmarks() {
   exp_pc.shutdown();
 
   let exp_rot = FileExporter::new(
-    FileExporterConfig::new(dir.0.join("rot.log"))
+    FileExporterConfig::new(dir.join("rot.log"))
       .with_rotation(RotationPolicy::Size(16 * 1024))
       .with_max_files(Some(4))
       .with_exporter_config(ExporterConfig::new().with_backpressure(BackpressureMode::Block)),

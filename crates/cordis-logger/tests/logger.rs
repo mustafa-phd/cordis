@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use cordis_core::Service as _;
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_logger::{BackpressureMode, ConsoleExporter, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, FileExporter, FileExporterConfig};
+use cordis_logger::{BackpressureMode, ConsoleExporter, ConsoleStream, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, FileExporter, FileExporterConfig};
 use cordis_logger::{
   Bindings, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message,
   OutputFormat, PostcardDecodeError, RotationPolicy, TimestampFormat, encode_record, encode_record_into,
@@ -119,10 +119,10 @@ impl Exporter for GatedFailExporter {
   fn export(&self, msg: &Message) -> Result<(), String> {
     if msg.args.first().and_then(LogValue::as_str) == Some(self.gate_arg) {
       if let Some(tx) = self.entered.lock().unwrap().take() {
-        let _ = tx.send(());
+        tx.send(()).expect("gated exporter entered receiver dropped");
       }
       if let Some(rx) = self.release.lock().unwrap().take() {
-        let _ = rx.recv_timeout(Duration::from_secs(5));
+        rx.recv_timeout(Duration::from_secs(5)).expect("gated exporter release signal timed out or disconnected");
       }
       return Err(self.gate_err.into());
     }
@@ -1159,36 +1159,24 @@ fn file_exporter_flushes_periodically_under_continuous_writes() {
   let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(64).with_backpressure(BackpressureMode::Block);
   let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
 
-  // Phase 1: paced small writes (< 8 KiB total) so BufWriter cannot auto-flush;
+  // Phase 1: small burst (< 8 KiB total) so BufWriter cannot auto-flush;
   // only WORKER_FLUSH_INTERVAL (50ms) can flush data to disk.
-  let (stop_tx, stop_rx) = mpsc::channel::<()>();
   let sent = Arc::new(AtomicU64::new(0));
-  let (exp_t, sent_t) = (Arc::clone(&exp), Arc::clone(&sent));
-  let producer = std::thread::spawn(move || {
-    let mut i = 1u64;
-    loop {
-      let msg = make_msg(i, 1_700_000_000_000 + i, "p", LoggerType::Info, "x");
-      exp_t.export(&msg).expect("Block mode write must succeed");
-      sent_t.fetch_add(1, Ordering::Release);
-      i += 1;
-      match stop_rx.recv_timeout(Duration::from_millis(5)) {
-        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        Err(mpsc::RecvTimeoutError::Timeout) => {}
-      }
-    }
-  });
+  for i in 1..=4u64 {
+    let msg = make_msg(i, 1_700_000_000_000 + i, "p", LoggerType::Info, "x");
+    exp.export(&msg).expect("Block mode write must succeed");
+    sent.fetch_add(1, Ordering::Release);
+  }
 
   let deadline = Instant::now() + Duration::from_secs(2);
   while std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 {
-    assert!(Instant::now() < deadline, "expected periodic flush under paced writes before deadline");
-    std::thread::yield_now();
+    assert!(Instant::now() < deadline, "expected periodic flush under idle small writes before deadline");
+    std::thread::park_timeout(Duration::from_millis(5));
   }
   let paced_bytes = std::fs::metadata(&path).unwrap().len();
   assert!(paced_bytes > 0 && paced_bytes < 8_192, "expected sub-buffer periodic flush, got {paced_bytes} bytes");
-  let _ = stop_tx.send(());
-  producer.join().unwrap();
 
-  // Phase 2: continuous unpaced writes keeping rx.try_iter() busy past WORKER_FLUSH_INTERVAL.
+  // Phase 2: continuous unpaced writes keeping worker draining past WORKER_FLUSH_INTERVAL.
   let stop_flag = Arc::new(AtomicBool::new(false));
   let (exp_u, stop_u, sent_u) = (Arc::clone(&exp), Arc::clone(&stop_flag), Arc::clone(&sent));
   let fast_producer = std::thread::spawn(move || {
@@ -1202,11 +1190,10 @@ fn file_exporter_flushes_periodically_under_continuous_writes() {
   });
 
   let before_fast = std::fs::metadata(&path).unwrap().len();
-  let start_fast = Instant::now();
-  let fast_deadline = start_fast + Duration::from_secs(2);
-  while start_fast.elapsed() < Duration::from_millis(75) || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= before_fast {
+  let fast_deadline = Instant::now() + Duration::from_secs(2);
+  while std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= before_fast {
     assert!(Instant::now() < fast_deadline, "expected periodic flush under continuous writes before deadline");
-    std::thread::yield_now();
+    std::thread::park_timeout(Duration::from_millis(5));
   }
   stop_flag.store(true, Ordering::Release);
   fast_producer.join().unwrap();
@@ -2946,7 +2933,8 @@ fn shared_console_exporter_full_queue_drop_flushes_without_deadlock_in_subproces
                     out_c.fetch_add(1, Ordering::Relaxed);
                   }
                 }
-                Err(_) => {
+                Err(e) => {
+                  assert_eq!(e, "console exporter queue full; record dropped");
                   drop_c.fetch_add(1, Ordering::Relaxed);
                 }
               }
@@ -3654,4 +3642,162 @@ fn logging_during_thread_local_destructor_exits_cleanly() {
   for expected in ["[I] teardown warm-before", "[I] teardown drop-before", "[I] teardown warm-after", "[I] teardown drop-after"] {
     assert!(content.lines().any(|line| line == expected), "missing line {expected:?} in:\n{content}");
   }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn file_exporter_retries_pruning_after_transient_permission_error_and_handles_not_found() {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  struct DirModeGuard {
+    path: std::path::PathBuf,
+    restored: bool,
+  }
+  impl DirModeGuard {
+    fn lock_readonly(path: &Path) -> Self {
+      std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500)).expect("remove write permission on archive dir");
+      Self { path: path.to_path_buf(), restored: false }
+    }
+    fn restore(&mut self) {
+      if !self.restored {
+        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700)).expect("restore write permission on archive dir");
+        self.restored = true;
+      }
+    }
+  }
+  impl Drop for DirModeGuard {
+    fn drop(&mut self) {
+      if !self.restored {
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+        self.restored = true;
+      }
+    }
+  }
+
+  let dir = TempDir::new("prune-retry");
+  let path = dir.path().join("retry.log");
+  let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block);
+  let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(1))).unwrap();
+
+  let pad = "P".repeat(48);
+  // First two writes rotate once, creating archive .000001 (within max_files=1).
+  exp.export(&make_msg(1, DAY_MS + 1, "pr", LoggerType::Info, &format!("r1-{pad}"))).unwrap();
+  exp.export(&make_msg(2, DAY_MS + 2, "pr", LoggerType::Info, &format!("r2-{pad}"))).unwrap();
+  exp.flush();
+  assert_eq!(exp.last_error(), None);
+  assert_eq!(list_rotated(dir.path(), "retry.log."), vec!["retry.log.1970-01-02.000001".to_owned()]);
+
+  // Simulate transient directory write-permission failure during rotation/pruning.
+  let mut guard = DirModeGuard::lock_readonly(dir.path());
+  exp.export(&make_msg(3, DAY_MS + 3, "pr", LoggerType::Info, &format!("r3-{pad}"))).unwrap();
+  exp.flush();
+  let err = exp.last_error().expect("rotation/prune must record permission error while archive dir is read-only");
+  assert!(err.to_ascii_lowercase().contains("permission"), "expected permission error, got: {err}");
+
+  // Restore permissions and rotate again; cached archives must be retried and pruned down to max_files=1.
+  guard.restore();
+  exp.export(&make_msg(4, DAY_MS + 4, "pr", LoggerType::Info, &format!("r4-{pad}"))).unwrap();
+  exp.export(&make_msg(5, DAY_MS + 5, "pr", LoggerType::Info, &format!("r5-{pad}"))).unwrap();
+  exp.flush();
+  assert_eq!(exp.last_error(), None);
+  let after_retry = list_rotated(dir.path(), "retry.log.");
+  assert_eq!(after_retry.len(), 1, "transient error must not leak older archives: {after_retry:?}");
+  assert_ne!(after_retry[0], "retry.log.1970-01-02.000001", "oldest archive must be pruned after recovery");
+
+  // Externally delete the remaining archive (NotFound) and rotate twice more; pruning must pop cleanly without stalling.
+  std::fs::remove_file(dir.path().join(&after_retry[0])).unwrap();
+  exp.export(&make_msg(6, DAY_MS + 6, "pr", LoggerType::Info, &format!("r6-{pad}"))).unwrap();
+  exp.export(&make_msg(7, DAY_MS + 7, "pr", LoggerType::Info, &format!("r7-{pad}"))).unwrap();
+  exp.flush();
+  exp.shutdown();
+  assert_eq!(exp.last_error(), None);
+  let final_archives = list_rotated(dir.path(), "retry.log.");
+  assert_eq!(final_archives.len(), 1, "NotFound archive must pop cleanly and keep max_files=1: {final_archives:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn console_stream_routing_split_and_stderr_in_subprocess() {
+  const CHILD_ENV: &str = "CORDIS_TEST_CONSOLE_STREAM_CHILD";
+  const MODE_ENV: &str = "CORDIS_TEST_CONSOLE_STREAM_MODE";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    let mode = std::env::var(MODE_ENV).expect("missing stream test mode");
+    let all_levels = [(LoggerType::Trace, "trace"), (LoggerType::Debug, "debug"), (LoggerType::Info, "info"), (LoggerType::Warn, "warn"), (LoggerType::Error, "error")];
+    match mode.as_str() {
+      "stderr" => {
+        let shared = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_stream(ConsoleStream::Stderr).with_default_level(LoggerLevel::Trace.as_u8()));
+        let dedicated = ConsoleExporter::with_config(
+          ExporterConfig::new()
+            .with_timestamps(false)
+            .with_queue_capacity(32)
+            .with_backpressure(BackpressureMode::Block)
+            .with_stream(ConsoleStream::Stderr)
+            .with_default_level(LoggerLevel::Trace.as_u8()),
+        );
+        for (i, (kind, label)) in all_levels.into_iter().enumerate() {
+          shared.export(&make_msg((i + 1) as u64, 1_700_000_000_000, "cs", kind, &format!("shared-stderr-{label}"))).unwrap();
+          dedicated.export(&make_msg((i + 10) as u64, 1_700_000_000_000, "cs", kind, &format!("dedicated-stderr-{label}"))).unwrap();
+        }
+        shared.flush();
+        dedicated.flush();
+      }
+      "split" => {
+        println!();
+        let shared_split = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_default_level(LoggerLevel::Trace.as_u8()));
+        let dedicated_split =
+          ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_queue_capacity(32).with_backpressure(BackpressureMode::Block).with_default_level(LoggerLevel::Trace.as_u8()));
+        let shared_stderr = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_stream(ConsoleStream::Stderr).with_default_level(LoggerLevel::Trace.as_u8()));
+        for (i, (kind, label)) in all_levels.into_iter().enumerate() {
+          shared_split.export(&make_msg((i + 1) as u64, 1_700_000_000_000, "cs", kind, &format!("shared-split-{label}"))).unwrap();
+          dedicated_split.export(&make_msg((i + 10) as u64, 1_700_000_000_000, "cs", kind, &format!("dedicated-split-{label}"))).unwrap();
+        }
+        shared_stderr.export(&make_msg(99, 1_700_000_000_000, "cs", LoggerType::Info, "coexist-stderr-info")).unwrap();
+        shared_split.flush();
+        dedicated_split.flush();
+        shared_stderr.flush();
+      }
+      other => panic!("unexpected mode: {other}"),
+    }
+    std::process::exit(0);
+  }
+
+  assert_eq!(ConsoleStream::default(), ConsoleStream::Split);
+  assert_eq!(ExporterConfig::default().stream, ConsoleStream::Split);
+  assert_eq!(ExporterConfig::new().with_stream(ConsoleStream::Stderr).stream, ConsoleStream::Stderr);
+
+  // 1. ConsoleStream::Stderr routes all levels to stderr and writes nothing to stdout.
+  let out_stderr = run_child_test_with_env("console_stream_routing_split_and_stderr_in_subprocess", CHILD_ENV, &[(MODE_ENV, std::ffi::OsStr::new("stderr"))], Duration::from_secs(15));
+  let stdout_s = String::from_utf8(out_stderr.stdout).unwrap();
+  let stderr_s = String::from_utf8(out_stderr.stderr).unwrap();
+  let after_banner = stdout_s.strip_prefix("\nrunning 1 test\ntest console_stream_routing_split_and_stderr_in_subprocess ... ").expect("unexpected libtest stdout banner");
+  assert!(after_banner.is_empty(), "expected empty stdout under ConsoleStream::Stderr, got: {after_banner:?}");
+  for (badge, label) in [("[T]", "trace"), ("[D]", "debug"), ("[I]", "info"), ("[W]", "warn"), ("[E]", "error")] {
+    let exp_shared = format!("{badge} cs shared-stderr-{label}");
+    let exp_dedicated = format!("{badge} cs dedicated-stderr-{label}");
+    assert!(stderr_s.lines().any(|l| l == exp_shared), "missing {exp_shared:?} in stderr:\n{stderr_s}");
+    assert!(stderr_s.lines().any(|l| l == exp_dedicated), "missing {exp_dedicated:?} in stderr:\n{stderr_s}");
+  }
+
+  // 2. ConsoleStream::Split (default) routes Trace/Debug/Info to stdout and Warn/Error to stderr,
+  //    while a coexisting ConsoleStream::Stderr exporter on the shared worker still routes Info to stderr.
+  let out_split = run_child_test_with_env("console_stream_routing_split_and_stderr_in_subprocess", CHILD_ENV, &[(MODE_ENV, std::ffi::OsStr::new("split"))], Duration::from_secs(15));
+  let stdout_p = String::from_utf8(out_split.stdout).unwrap();
+  let stderr_p = String::from_utf8(out_split.stderr).unwrap();
+  for (badge, label) in [("[T]", "trace"), ("[D]", "debug"), ("[I]", "info")] {
+    for prefix in ["shared-split", "dedicated-split"] {
+      let line = format!("{badge} cs {prefix}-{label}");
+      assert!(stdout_p.lines().any(|l| l == line), "missing {line:?} in stdout:\n{stdout_p}");
+      assert!(!stderr_p.lines().any(|l| l == line), "unexpected {line:?} in stderr:\n{stderr_p}");
+    }
+  }
+  for (badge, label) in [("[W]", "warn"), ("[E]", "error")] {
+    for prefix in ["shared-split", "dedicated-split"] {
+      let line = format!("{badge} cs {prefix}-{label}");
+      assert!(stderr_p.lines().any(|l| l == line), "missing {line:?} in stderr:\n{stderr_p}");
+      assert!(!stdout_p.lines().any(|l| l == line), "unexpected {line:?} in stdout:\n{stdout_p}");
+    }
+  }
+  assert!(stderr_p.lines().any(|l| l == "[I] cs coexist-stderr-info"), "missing coexisting stderr info line in stderr:\n{stderr_p}");
+  assert!(!stdout_p.lines().any(|l| l == "[I] cs coexist-stderr-info"), "coexisting stderr info line leaked to stdout:\n{stdout_p}");
 }

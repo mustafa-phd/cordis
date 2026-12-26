@@ -562,7 +562,7 @@ impl FormatOptions {
 }
 
 pub struct EncodeScratch {
-  pub(crate) buf: Vec<u8>,
+  buf: Vec<u8>,
   last_day: u64,
   last_day_valid: bool,
   last_sec_start: u64,
