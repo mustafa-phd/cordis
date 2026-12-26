@@ -336,12 +336,13 @@ impl TemplateService {
     let root_children = (!entry.root_children().is_empty()).then_some(entry.root_children());
     let graph = entry.graph();
     let scope = EvalScope { scoped_components: Some(graph.scoped()), root_children, cancel };
+    let max_output_bytes = self.render_options.max_output_bytes;
     if entry.has_host_call() {
       let hosts = self.hosts.load();
-      let ctx = EvalCtx::new(graph.components(), &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, scope);
+      let ctx = EvalCtx::new(graph.components(), &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_output_bytes, scope);
       eval_to_string(entry.tpl(), props, ctx)
     } else {
-      let ctx = EvalCtx::new(graph.components(), &EMPTY_HOSTS, limits, DEFAULT_MAX_COMPONENT_DEPTH, scope);
+      let ctx = EvalCtx::new(graph.components(), &EMPTY_HOSTS, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_output_bytes, scope);
       eval_to_string(entry.tpl(), props, ctx)
     }
   }
@@ -351,6 +352,11 @@ impl TemplateService {
   fn render_buffered_inner(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
     if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
+    }
+    if namespace.is_none()
+      && let Some(res) = self.resolved.with_last_hit(path, |entry| Ok(TemplateResponse { digest: entry.tpl().hash, html: self.eval_entry(entry, props, cancel)? }))
+    {
+      return res;
     }
     let norm = normalize_path_cow(path);
     if let Some(res) = self.resolved.with_cached(&norm, namespace, |entry| Ok(TemplateResponse { digest: entry.tpl().hash, html: self.eval_entry(entry, props, cancel)? })) {
@@ -368,6 +374,15 @@ impl TemplateService {
   fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
     if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
+    }
+    if namespace.is_none()
+      && let Some(res) = self.resolved.with_last_hit(path, |entry| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _permit = self.render_permits.try_acquire().map_err(|_| TemplateError::Overloaded)?;
+        Ok(TemplateResponse { digest: entry.tpl().hash, html: self.eval_entry(entry, props, cancel)? })
+      })
+    {
+      return res;
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _permit = self.render_permits.try_acquire().map_err(|_| TemplateError::Overloaded)?;

@@ -1630,6 +1630,97 @@ async fn iso29119_inline_map_and_slot_spill_boundary_values() {
 }
 
 #[test]
+fn vm_value_conversions_and_preallocations_enforce_allocation_budget() {
+  // 1. Frontmatter string literal conversion (FastVal::Str -> into_long_cow) charges allocation budget
+  let big_lit = "x".repeat(256);
+  let fm_tpl = compile(&format!("---\nconst s = \"{big_lit}\";\n---\n{{s}}"));
+  let mut tight = RenderContext::new();
+  tight.limits = VmLimits { max_allocations: 100, ..VmLimits::default() };
+  let err = render_to_string(&fm_tpl, &HashMap::new(), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 100 }, .. }), "frontmatter str literal must charge budget, got {err:?}");
+
+  // 2. Component prop string literal conversion (into_cow_budgeted) charges allocation budget
+  let mut comp_ctx = ctx_with_components([("Echo", "{props.msg}")]);
+  comp_ctx.limits = VmLimits { max_allocations: 100, ..VmLimits::default() };
+  let prop_tpl = compile(&format!(r#"<Echo msg={{true ? "{big_lit}" : ""}} />"#));
+  let err = render_to_string(&prop_tpl, &HashMap::new(), &comp_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 100 }, .. }), "component prop str conversion must charge budget, got {err:?}");
+
+  // 3. MakeList pre-allocation budget check before Vec::with_capacity
+  let list_items = (0..64).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+  let list_tpl = compile(&format!("{{[{list_items}].length}}"));
+  let mut list_ctx = RenderContext::new();
+  list_ctx.limits = VmLimits { max_allocations: 32, ..VmLimits::default() };
+  let err = render_to_string(&list_tpl, &HashMap::new(), &list_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 32 }, .. }), "MakeList must charge pre-allocation budget, got {err:?}");
+
+  // 4. Host call Slice/Ref multi-arg pre-allocation check
+  let mut hosts = HostRegistry::new();
+  hosts.insert("cnt_slice".into(), HostEntry::Slice(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64)))));
+  hosts.insert("cnt_ref".into(), HostEntry::Ref(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64)))));
+  let mut host_ctx = RenderContext::new();
+  host_ctx.hosts = Arc::new(hosts);
+  host_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let args_20 = (0..20).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+  for fn_name in ["cnt_slice", "cnt_ref"] {
+    let tpl = compile(&format!("{{{fn_name}({args_20})}}"));
+    let err = render_to_string(&tpl, &HashMap::new(), &host_ctx).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }), "{fn_name} must charge arg buffer budget, got {err:?}");
+  }
+
+  // 5. Multi-slot SlotScope heap allocation charges budget
+  let mut slot_ctx = ctx_with_components([("Box", r#"<slot name="a"/><slot name="b"/>"#)]);
+  slot_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let slot_tpl = compile(r#"<Box><span slot="a">1</span><span slot="b">2</span></Box>"#);
+  let err = render_to_string(&slot_tpl, &HashMap::new(), &slot_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }), "multi-slot SlotScope must charge budget, got {err:?}");
+}
+
+#[test]
+fn compiler_enforces_expr_node_and_stack_limits_and_linear_scopes() {
+  use std::fmt::Write as _;
+  let compiler = TemplateCompiler::new();
+
+  // 1. MAX_EXPR_STACK (2,048) rejected at compile time on small (< 1 MiB) input
+  let wide_list = format!("{{[{}]}}", (0..2050).map(|_| "0").collect::<Vec<_>>().join(","));
+  assert!(wide_list.len() < 16 * 1024);
+  let err = compiler.compile(&wide_list).unwrap_err();
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected parse error for > MAX_EXPR_STACK list, got {err:?}");
+
+  // 2. MAX_EXPR_NODES (65,536) rejected at compile time on < 1 MiB input
+  let mut many_exprs = String::with_capacity(200_000);
+  for _ in 0..65_540 {
+    many_exprs.push_str("{0}");
+  }
+  assert!(many_exprs.len() < 512 * 1024);
+  let err = compiler.compile(&many_exprs).unwrap_err();
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected parse error for > MAX_EXPR_NODES template, got {err:?}");
+
+  // 3. Large frontmatter scope (500 bindings) compiles in O(N), round-trips postcard, and evaluates accurately
+  let mut fm = String::from("---\nconst v0 = 1;\n");
+  for i in 1..500 {
+    let _ = writeln!(fm, "const v{i} = v{} + 1;", i - 1);
+  }
+  fm.push_str("---\n{v499}");
+  let tpl = compiler.compile(&fm).unwrap();
+  let decoded = CompiledTemplate::from_postcard(&tpl.to_postcard().unwrap()).unwrap();
+  assert_eq!(render_to_string(&decoded, &HashMap::new(), &RenderContext::new()).unwrap(), "500");
+}
+
+#[test]
+fn buffered_render_to_string_enforces_max_output_bytes() {
+  let tpl = compile("<p>{msg}</p>");
+  let mut ctx = RenderContext::new();
+  ctx.options.max_output_bytes = Some(16);
+
+  let ok = render_to_string(&tpl, &props([("msg", "hello".into())]), &ctx).unwrap();
+  assert_eq!(ok, "<p>hello</p>");
+
+  let err = render_to_string(&tpl, &props([("msg", "0123456789abcdef".into())]), &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected max_output_bytes error, got {err:?}");
+}
+
+#[test]
 fn render_to_string_async_single_slot_timeout_outside_tokio_runtime_does_not_panic() {
   struct YieldOnce(bool);
   impl std::future::Future for YieldOnce {

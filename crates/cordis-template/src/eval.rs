@@ -5,7 +5,6 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use cordis_integrity::InlineMap;
 use cordis_ssr::TemplateValue;
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
@@ -122,16 +121,33 @@ impl VmBudget {
     self.charge_fuel(len.div_ceil(STR_CMP_CHUNK) as u64, sp)
   }
   #[inline]
-  pub(crate) fn has_batch_headroom(&self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
-    self.depth.saturating_add(max_depth) <= self.limits.max_depth
-      && self.allocations.saturating_add(alloc) <= self.limits.max_allocations
-      && self.cancel_floor != u64::MAX
-      && self.fuel_remaining.checked_sub(fuel).is_some_and(|next| next >= self.cancel_floor)
-  }
-  #[inline]
-  pub(crate) fn commit_batch_unchecked(&mut self, fuel: u64, alloc: usize) {
-    self.fuel_remaining -= fuel;
-    self.allocations += alloc;
+  pub(crate) fn charge_loop_batch(&mut self, max_count: usize, fuel: u64, alloc: usize, max_depth: usize, sp: SourceSpan) -> Result<usize, TemplateError> {
+    if max_count == 0 || self.depth.saturating_add(max_depth) > self.limits.max_depth || self.cancel_floor == u64::MAX {
+      return Ok(0);
+    }
+    let avail_iters = self.limits.max_loop_iterations.saturating_sub(self.loop_iterations);
+    if avail_iters == 0 {
+      return Ok(0);
+    }
+    let mut k = max_count.min(avail_iters);
+    if self.cancel.is_some() {
+      self.check_cancelled(sp)?;
+      k = k.min(16);
+    }
+    let avail_fuel = self.fuel_remaining.saturating_sub(self.cancel_floor);
+    if let Some(cap) = avail_fuel.checked_div(fuel) {
+      k = k.min(usize::try_from(cap).unwrap_or(usize::MAX));
+    }
+    let avail_alloc = self.limits.max_allocations.saturating_sub(self.allocations);
+    if let Some(cap) = avail_alloc.checked_div(alloc) {
+      k = k.min(cap);
+    }
+    if k > 0 {
+      self.loop_iterations += k;
+      self.fuel_remaining -= fuel.saturating_mul(k as u64);
+      self.allocations += alloc.saturating_mul(k);
+    }
+    Ok(k)
   }
 }
 
@@ -142,13 +158,14 @@ pub(crate) enum LocalSlots<'a> {
   Heap(Vec<Option<Cow<'a, TemplateValue>>>),
 }
 impl<'a> LocalSlots<'a> {
-  fn with_len(len: usize) -> Self {
+  fn with_len_budgeted(len: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
     if len == 0 {
-      Self::Empty
+      Ok(Self::Empty)
     } else if len <= 4 {
-      Self::Inline { slots: [const { None }; 4], len }
+      Ok(Self::Inline { slots: [const { None }; 4], len })
     } else {
-      Self::Heap(vec![None; len])
+      budget.charge_alloc(len.saturating_mul(std::mem::size_of::<usize>()), sp)?;
+      Ok(Self::Heap(vec![None; len]))
     }
   }
   #[inline]
@@ -273,7 +290,7 @@ pub(crate) enum Props<'a> {
   Root(&'a HashMap<String, TemplateValue>),
   Empty,
   Single(&'a str, &'a TemplateValue),
-  Inline(&'a InlineMap<&'a str, Cow<'a, TemplateValue>>),
+  Slice(&'a [(&'a str, Cow<'a, TemplateValue>)]),
 }
 impl<'a> Props<'a> {
   #[inline]
@@ -282,14 +299,14 @@ impl<'a> Props<'a> {
       Self::Root(m) => m.get(name),
       Self::Empty => None,
       Self::Single(k, v) => (*k == name).then_some(*v),
-      Self::Inline(m) => m.get(name).map(Cow::as_ref),
+      Self::Slice(pairs) => pairs.iter().find_map(|(k, v)| (*k == name).then_some(v.as_ref())),
     }
   }
   fn for_each_merged(&self, schema: Option<&'a PropSchema>, mut f: impl FnMut(&str, &TemplateValue) -> bool) {
     match self {
       Self::Root(m) if m.iter().any(|(k, v)| f(k, v)) => return,
       Self::Single(k, v) if f(k, v) => return,
-      Self::Inline(m) if m.iter().any(|(k, v)| f(k, v.as_ref())) => return,
+      Self::Slice(pairs) if pairs.iter().any(|(k, v)| f(k, v.as_ref())) => return,
       _ => {}
     }
     if let Some(s) = schema {
@@ -351,7 +368,7 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
 pub(crate) fn run_frontmatter<'a>(
   prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget,
 ) -> Result<LocalSlots<'a>, TemplateError> {
-  let mut slots = LocalSlots::with_len(fm_slots as usize);
+  let mut slots = LocalSlots::with_len_budgeted(fm_slots as usize, budget, SourceSpan::default())?;
   for &(slot, prog_idx, sp_idx) in prog.fm_bindings() {
     let sp = prog.span(sp_idx);
     let env = EvalEnv { props, prop_schema, slots: SlotsView::Locals(slots.as_slice()) };
@@ -425,19 +442,22 @@ impl<'a, 'e> FastVal<'a, 'e> {
     }
   }
   #[inline]
-  pub(crate) fn into_cow(self) -> Cow<'e, TemplateValue>
+  pub(crate) fn into_cow_budgeted(self, budget: &mut VmBudget, sp: SourceSpan) -> Result<Cow<'e, TemplateValue>, TemplateError>
   where
     'a: 'e,
   {
     match self {
-      Self::Null => Cow::Borrowed(&TemplateValue::Null),
-      Self::Bool(b) => Cow::Owned(TemplateValue::Bool(b)),
-      Self::Int(n) => Cow::Owned(TemplateValue::Int(n)),
-      Self::Float(f) => Cow::Owned(TemplateValue::Float(f)),
-      Self::Str(s) => Cow::Owned(TemplateValue::String(s.to_owned())),
-      Self::Borrowed(v) => Cow::Borrowed(v),
-      Self::Local(v) => Cow::Borrowed(v),
-      Self::Owned(v) => Cow::Owned(v),
+      Self::Null => Ok(Cow::Borrowed(&TemplateValue::Null)),
+      Self::Bool(b) => Ok(Cow::Owned(TemplateValue::Bool(b))),
+      Self::Int(n) => Ok(Cow::Owned(TemplateValue::Int(n))),
+      Self::Float(f) => Ok(Cow::Owned(TemplateValue::Float(f))),
+      Self::Str(s) => {
+        budget.charge_alloc(s.len().max(1), sp)?;
+        Ok(Cow::Owned(TemplateValue::String(s.to_owned())))
+      }
+      Self::Borrowed(v) => Ok(Cow::Borrowed(v)),
+      Self::Local(v) => Ok(Cow::Borrowed(v)),
+      Self::Owned(v) => Ok(Cow::Owned(v)),
     }
   }
   #[inline]
@@ -468,7 +488,10 @@ impl<'a, 'e> FastVal<'a, 'e> {
       Self::Bool(b) => Ok(Cow::Owned(TemplateValue::Bool(b))),
       Self::Int(n) => Ok(Cow::Owned(TemplateValue::Int(n))),
       Self::Float(f) => Ok(Cow::Owned(TemplateValue::Float(f))),
-      Self::Str(s) => Ok(Cow::Owned(TemplateValue::String(s.to_owned()))),
+      Self::Str(s) => {
+        budget.charge_alloc(s.len().max(1), sp)?;
+        Ok(Cow::Owned(TemplateValue::String(s.to_owned())))
+      }
       Self::Borrowed(v) => Ok(Cow::Borrowed(v)),
       Self::Owned(v) => Ok(Cow::Owned(v)),
       Self::Local(v) => {
@@ -647,7 +670,16 @@ where
     budget.check_depth(max_depth as usize, sp)?;
     budget.charge_fuel(u64::from(static_fuel), sp)?;
   }
-  if max_stack <= 32 {
+  if max_stack <= 4 {
+    let mut stack: [FastVal<'a, 'e>; 4] = [const { FastVal::Null }; 4];
+    eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
+  } else if max_stack <= 8 {
+    let mut stack: [FastVal<'a, 'e>; 8] = [const { FastVal::Null }; 8];
+    eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
+  } else if max_stack <= 16 {
+    let mut stack: [FastVal<'a, 'e>; 16] = [const { FastVal::Null }; 16];
+    eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
+  } else if max_stack <= 32 {
     let mut stack: [FastVal<'a, 'e>; 32] = [const { FastVal::Null }; 32];
     eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
   } else {
@@ -763,6 +795,38 @@ where
         };
       }
       ExprInstr::Bin(op) => {
+        if top >= 2
+          && let (FastVal::Int(a), FastVal::Int(b)) = (&stack[top - 2], &stack[top - 1])
+        {
+          let (a, b) = (*a, *b);
+          stack[top - 2] = match op {
+            BinOp::Add => FastVal::Int(a.checked_add(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer addition overflow".into()), sp))?),
+            BinOp::Sub => FastVal::Int(a.checked_sub(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer subtraction overflow".into()), sp))?),
+            BinOp::Mul => FastVal::Int(a.checked_mul(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer multiplication overflow".into()), sp))?),
+            BinOp::Div => {
+              if b == 0 {
+                return Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp));
+              }
+              FastVal::Int(a.checked_div(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer division overflow".into()), sp))?)
+            }
+            BinOp::Mod => {
+              if b == 0 {
+                return Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp));
+              }
+              FastVal::Int(a.checked_rem(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer modulo overflow".into()), sp))?)
+            }
+            BinOp::Lt => FastVal::Bool(a < b),
+            BinOp::Le => FastVal::Bool(a <= b),
+            BinOp::Gt => FastVal::Bool(a > b),
+            BinOp::Ge => FastVal::Bool(a >= b),
+            BinOp::Eq => FastVal::Bool(a == b),
+            BinOp::Ne => FastVal::Bool(a != b),
+            BinOp::Or | BinOp::And => unreachable!(),
+          };
+          top -= 1;
+          pc += 1;
+          continue;
+        }
         let r = stack_pop(stack, &mut top, sp)?;
         let slot = stack_top_mut(stack, top, sp)?;
         let l = std::mem::replace(slot, FastVal::Null);
@@ -870,10 +934,11 @@ where
           HostEntry::Slice(func) => match n {
             0 => func(&[]),
             1 => {
-              let v = std::mem::replace(&mut args_slice[0], FastVal::Null).into_cow();
+              let v = std::mem::replace(&mut args_slice[0], FastVal::Null).into_cow_budgeted(budget, sp)?;
               func(std::slice::from_ref(v.as_ref()))
             }
             _ => {
+              budget.charge_alloc(n, sp)?;
               let mut evaluated = Vec::with_capacity(n);
               for item in args_slice {
                 let v = std::mem::replace(item, FastVal::Null);
@@ -887,7 +952,7 @@ where
             n if n <= 8 => {
               let mut vals: [Cow<'_, TemplateValue>; 8] = [const { Cow::Borrowed(&TemplateValue::Null) }; 8];
               for (dst, item) in vals.iter_mut().zip(args_slice) {
-                *dst = std::mem::replace(item, FastVal::Null).into_cow();
+                *dst = std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)?;
               }
               let mut refs: [&TemplateValue; 8] = [&TemplateValue::Null; 8];
               for (r, v) in refs.iter_mut().zip(&vals[..n]) {
@@ -896,7 +961,11 @@ where
               func(&refs[..n])
             }
             _ => {
-              let vals: Vec<_> = args_slice.iter_mut().map(|item| std::mem::replace(item, FastVal::Null).into_cow()).collect();
+              budget.charge_alloc(n, sp)?;
+              let mut vals = Vec::with_capacity(n);
+              for item in args_slice {
+                vals.push(std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)?);
+              }
               let refs: Vec<&TemplateValue> = vals.iter().map(Cow::as_ref).collect();
               func(&refs)
             }
@@ -913,12 +982,12 @@ where
         let limit = stack.len().min(MAX_EXPR_STACK);
         let base = top.checked_sub(n).ok_or_else(|| stack_bounds_err(limit, sp))?;
         let items_slice = stack.get_mut(base..top).ok_or_else(|| stack_bounds_err(limit, sp))?;
+        budget.charge_alloc(n.max(1), sp)?;
         let mut out = Vec::with_capacity(n);
         for item in items_slice {
           let v = std::mem::replace(item, FastVal::Null);
           out.push(v.into_owned_budgeted(budget, sp)?);
         }
-        budget.charge_alloc(out.len().max(1), sp)?;
         top = base;
         stack_push(stack, &mut top, FastVal::Owned(TemplateValue::List(out)), sp)?;
       }

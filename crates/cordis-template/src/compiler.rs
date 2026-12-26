@@ -10,7 +10,7 @@ use cordis_ssr::{
 };
 
 use crate::error::{SourceSpan, TemplateError};
-use crate::expr::{compile_expr_into, compile_frontmatter_into, trim_with_lead};
+use crate::expr::{ScopeTable, compile_expr_into, compile_frontmatter_into, trim_with_lead};
 use crate::ir::{CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExprId, ExprNode, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash};
 use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
 
@@ -69,7 +69,7 @@ impl TemplateCompiler {
       pos += rel + 1;
       line_starts.push(pos);
     }
-    let mut lower = LowerState { exprs: Vec::with_capacity((source.len() / 32).clamp(8, 128)), scopes: Vec::with_capacity(8), next_slot: 0 };
+    let mut lower = LowerState { exprs: Vec::with_capacity((source.len() / 32).clamp(8, 128)), scopes: ScopeTable::new(), next_slot: 0 };
     let frontmatter = fm_src
       .filter(|(fm, _)| !fm.trim().is_empty())
       .map(|(fm, fm_off)| compile_frontmatter_into(fm, span_at(&line_starts, source.len(), fm_off), &self.limits, &mut lower.exprs, &mut lower.scopes, &mut lower.next_slot))
@@ -128,7 +128,7 @@ fn push_space(lit: &mut String, need_space: bool) {
 
 struct LowerState<'a> {
   exprs: Vec<ExprNode>,
-  scopes: Vec<(&'a str, u32)>,
+  scopes: ScopeTable<'a>,
   next_slot: u32,
 }
 
@@ -147,7 +147,7 @@ struct Scanner<'a, 'b> {
 impl<'a, 'b> Scanner<'a, 'b> {
   fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
     let scopes = &self.lower.scopes;
-    compile_expr_into(src, sp, self.limits, &mut self.lower.exprs, &|name| scopes.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)))
+    compile_expr_into(src, sp, self.limits, &mut self.lower.exprs, &|name| scopes.get(name))
   }
   fn rest(&self) -> &'a str {
     &self.src[self.i..self.end]
@@ -744,20 +744,22 @@ impl<'a, 'b> Scanner<'a, 'b> {
     let (iter_trimmed, iter_lead) = trim_with_lead(iter_src);
     let iter_sp = self.sp(sp.offset + iter_lead);
     let iterable = self.compile_lower(iter_trimmed, iter_sp)?;
-    let saved_scopes = self.lower.scopes.len();
     let saved_slot = self.lower.next_slot;
     let item_slot = self.lower.next_slot;
     self.lower.next_slot += 1;
-    let index_slot = index.map(|idx_name| {
+    let idx_undo = index.map(|idx_name| {
       let s = self.lower.next_slot;
       self.lower.next_slot += 1;
-      self.lower.scopes.push((idx_name, s));
-      s
+      (s, self.lower.scopes.push_scoped(idx_name, s))
     });
+    let index_slot = idx_undo.map(|(s, _)| s);
     // Push item after index so item shadows index if identically named (matching runtime precedence).
-    self.lower.scopes.push((item, item_slot));
+    let item_undo = self.lower.scopes.push_scoped(item, item_slot);
     let body_res = self.scan_block_body(mode, &[":else", "/each"]);
-    self.lower.scopes.truncate(saved_scopes);
+    self.lower.scopes.pop_scoped(item_undo);
+    if let Some((_, u)) = idx_undo {
+      self.lower.scopes.pop_scoped(u);
+    }
     self.lower.next_slot = saved_slot;
     let mut body = body_res?;
     if matches!(mode, BlockMode::HtmlAttrs(_))
