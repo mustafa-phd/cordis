@@ -86,16 +86,24 @@ fn page_info_for_request(req: &Request, props: &HashMap<String, TemplateValue>) 
   PageInfo::new(req.path().to_owned(), title)
 }
 
-async fn run_with_timeout<T>(timeout: Duration, cancel: &Arc<AtomicBool>, fut: impl std::future::Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
-  match tokio::time::timeout(timeout, fut).await {
-    Ok(Ok(v)) => Ok(v),
-    Ok(Err(TemplateError::Cache(_))) => Err(HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into()),
-    Ok(Err(e)) => Err(ServerError::internal(e.redacted_message())),
-    Err(_) => {
-      cancel.store(true, AtomicOrdering::Release);
-      Err(ServerError::internal(VmErrorKind::Cancelled.redacted_label()))
-    }
+fn map_tpl_err(e: TemplateError) -> ServerError {
+  match e {
+    TemplateError::Cache(_) => HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into(),
+    other => ServerError::internal(other.redacted_message()),
   }
+}
+
+fn timeout_cancel(cancel: &Arc<AtomicBool>) -> ServerError {
+  cancel.store(true, AtomicOrdering::Release);
+  ServerError::internal(VmErrorKind::Cancelled.redacted_label())
+}
+
+async fn run_with_timeout<T>(timeout: Duration, cancel: &Arc<AtomicBool>, fut: impl std::future::Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
+  tokio::time::timeout(timeout, fut).await.map_err(|_| timeout_cancel(cancel))?.map_err(map_tpl_err)
+}
+
+async fn run_blocking<T: Send + 'static>(timeout: Duration, cancel: &Arc<AtomicBool>, f: impl FnOnce() -> Result<T, TemplateError> + Send + 'static) -> Result<T, ServerError> {
+  tokio::time::timeout(timeout, tokio::task::spawn_blocking(f)).await.map_err(|_| timeout_cancel(cancel))?.map_err(|_| ServerError::internal("template render task failed"))?.map_err(map_tpl_err)
 }
 
 async fn apply_head_to_buffered(
@@ -167,25 +175,15 @@ async fn render_mounted<T: Send + 'static>(
   t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, cancel: &Arc<AtomicBool>, slot_resolver: Option<TemplateSlotResolverService>,
   render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderOptions, OwnedSemaphorePermit), ServerError> {
-  let render_timeout = t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT);
-  let cancel_bg = Arc::clone(cancel);
-  let task = tokio::task::spawn_blocking(move || {
+  let (render_timeout, cancel_bg) = (t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT), Arc::clone(cancel));
+  run_blocking(render_timeout, cancel, move || {
     let (tpl, mut rc) = t.resolve_with_context(&resolved.0, resolved.1.as_deref(), cancel_bg)?;
     if let Some(resolver) = slot_resolver {
       rc.set_slot_resolver(Some(resolver));
     }
     Ok((render(&tpl, &rc)?, rc.options, permit))
-  });
-  match tokio::time::timeout(render_timeout, task).await {
-    Ok(Ok(Ok(v))) => Ok(v),
-    Ok(Ok(Err(TemplateError::Cache(_)))) => Err(HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into()),
-    Ok(Ok(Err(e))) => Err(ServerError::internal(e.redacted_message())),
-    Ok(Err(_)) => Err(ServerError::internal("template render task failed")),
-    Err(_) => {
-      cancel.store(true, AtomicOrdering::Release);
-      Err(ServerError::internal(VmErrorKind::Cancelled.redacted_label()))
-    }
-  }
+  })
+  .await
 }
 
 fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
@@ -239,10 +237,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         }
         let prepared = tokio::time::timeout(prepare_timeout, prepare_stream_with_options(html, opts))
           .await
-          .map_err(|_| {
-            cancel.store(true, AtomicOrdering::Release);
-            ServerError::internal(VmErrorKind::Cancelled.redacted_label())
-          })?
+          .map_err(|_| timeout_cancel(&cancel))?
           .map_err(|err| internal(TemplateStream::map_ssr_err(err, Some(&slot_errors))))?;
         drop(permit);
         prepared.apply_response_headers(
@@ -263,35 +258,19 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         let render_timeout = t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT);
         let page = head_active.then(|| page_info_for_request(&req, &props));
         let (mut html, mut opts, _permit) = if slots_active {
-          let cancel_bg = Arc::clone(&cancel);
-          let resolved_bg = Arc::clone(&resolved);
-          let t_bg = t.clone();
-          let (tpl, mut rc) = tokio::time::timeout(render_timeout, tokio::task::spawn_blocking(move || t_bg.resolve_with_context(&resolved_bg.0, resolved_bg.1.as_deref(), cancel_bg)))
-            .await
-            .map_err(|_| {
-              cancel.store(true, AtomicOrdering::Release);
-              ServerError::internal(VmErrorKind::Cancelled.redacted_label())
-            })?
-            .map_err(|_| ServerError::internal("template render task failed"))?
-            .map_err(|e| match e {
-              TemplateError::Cache(_) => HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into(),
-              other => ServerError::internal(other.redacted_message()),
-            })?;
+          let (cancel_bg, resolved_bg, t_bg) = (Arc::clone(&cancel), Arc::clone(&resolved), t.clone());
+          let (tpl, mut rc) = run_blocking(render_timeout, &cancel, move || t_bg.resolve_with_context(&resolved_bg.0, resolved_bg.1.as_deref(), cancel_bg)).await?;
           if let Some(r) = active_resolver {
             rc.set_slot_resolver(Some(r));
           }
-          if rc.options.render_timeout.is_none() {
-            rc.options.render_timeout = Some(TEMPLATE_RENDER_TIMEOUT);
-          }
+          rc.options.render_timeout.get_or_insert(TEMPLATE_RENDER_TIMEOUT);
           let rendered = run_with_timeout(render_timeout, &cancel, render_to_string_async(&tpl, &props, &rc)).await?;
           (rendered, rc.options, permit)
         } else {
           render_mounted(t, resolved, permit, &cancel, None, move |tpl, rc| render_to_string(tpl, &props, rc)).await?
         };
         if let (Some(h_svc), Some(ref p)) = (head.as_ref().filter(|_| head_active), page) {
-          if opts.render_timeout.is_none() {
-            opts.render_timeout = Some(TEMPLATE_RENDER_TIMEOUT);
-          }
+          opts.render_timeout.get_or_insert(TEMPLATE_RENDER_TIMEOUT);
           let slot_errors = SlotErrorStore::default();
           html = apply_head_to_buffered(html, h_svc, p, &opts, render_timeout, &cancel, &slot_errors).await?;
         }

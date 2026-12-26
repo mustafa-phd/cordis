@@ -192,7 +192,8 @@ async fn cross_shard_groups_pause_resume_cancel_and_drain() {
 
 #[tokio::test(start_paused = true)]
 async fn persistent_repeat_every_and_cron_concurrent_control_transitions() {
-  let (root, timer, every_runs, every_ran) = (Context::new(), TimerService, Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+  let (root, timer) = (Context::new(), TimerService);
+  let (every_runs, every_ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
   let (c, ran) = (Arc::clone(&every_runs), Arc::clone(&every_ran));
   let every_h = timer.every_in(&root, Duration::from_millis(50), move || {
     let (c, ran) = (Arc::clone(&c), Arc::clone(&ran));
@@ -209,15 +210,19 @@ async fn persistent_repeat_every_and_cron_concurrent_control_transitions() {
   assert_eq!(every_runs.load(Ordering::Relaxed), 2);
   assert!(every_h.pause());
   tokio::time::advance(Duration::from_millis(200)).await;
-  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await && every_runs.load(Ordering::Relaxed) == 2);
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
+  assert_eq!(every_runs.load(Ordering::Relaxed), 2);
   assert!(every_h.trigger());
   every_ran.notified().await;
-  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await && every_runs.load(Ordering::Relaxed) == 3 && every_h.is_paused());
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
+  assert_eq!(every_runs.load(Ordering::Relaxed), 3);
+  assert!(every_h.is_paused());
   every_h.reschedule(TimerSchedule::Every(Duration::from_millis(25))).unwrap();
   assert!(every_h.resume());
   tokio::time::advance(Duration::from_millis(25)).await;
   every_ran.notified().await;
-  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await && every_runs.load(Ordering::Relaxed) == 4);
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
+  assert_eq!(every_runs.load(Ordering::Relaxed), 4);
   every_h.cancel();
   assert!(every_h.is_cancelled());
   let (cron_runs, cron_ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
@@ -229,11 +234,14 @@ async fn persistent_repeat_every_and_cron_concurrent_control_transitions() {
       ran.notify_one();
     }
   });
-  assert!(cron_h.next_run().is_some() && cron_h.trigger());
+  assert!(cron_h.next_run().is_some());
+  assert!(cron_h.trigger());
   cron_ran.notified().await;
-  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await && cron_runs.load(Ordering::Relaxed) == 1);
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
+  assert_eq!(cron_runs.load(Ordering::Relaxed), 1);
   cron_h.cancel();
-  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await && timer.jobs().is_empty());
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
+  assert!(timer.jobs().is_empty());
   root.fiber().dispose().await.unwrap();
 }
 

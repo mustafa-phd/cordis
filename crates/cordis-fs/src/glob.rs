@@ -1,7 +1,5 @@
-use super::{
-  FsError, FsResult,
-  path::{FastHashSet, path_prefix_match, with_stack_str},
-};
+use super::{FsError, FsResult, path::path_prefix_match};
+use cordis_core::FastSet as FastHashSet;
 
 const MAX_BRACE_DEPTH: usize = 16;
 const MAX_EXPANDED: usize = 4096;
@@ -243,7 +241,20 @@ impl GlobMatcher {
     if self.patterns.iter().any(|pat| pat.is_match(n)) {
       return true;
     }
-    is_dir && self.has_trail_patterns && with_stack_str(&[n, "/"], |ws| self.patterns.iter().any(|pat| pat.trail && pat.is_match(ws)))
+    is_dir && self.has_trail_patterns && {
+      let mut buf = [0u8; 512];
+      if n.len() < buf.len() {
+        buf[..n.len()].copy_from_slice(n.as_bytes());
+        buf[n.len()] = b'/';
+        let ws = std::str::from_utf8(&buf[..n.len() + 1]).unwrap_or(n);
+        self.patterns.iter().any(|pat| pat.trail && pat.is_match(ws))
+      } else {
+        let mut ws = String::with_capacity(n.len() + 1);
+        ws.push_str(n);
+        ws.push('/');
+        self.patterns.iter().any(|pat| pat.trail && pat.is_match(&ws))
+      }
+    }
   }
   pub(super) fn matches_upward(&self, path: &str) -> bool {
     let n = path.trim_start_matches('/');

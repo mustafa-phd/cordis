@@ -3018,3 +3018,64 @@ http_test!(decompress_stream_supports_more_than_four_layers_enforces_ratio_and_p
   }
   assert_eq!(seen.as_deref(), Some("UPSTREAM_SENTINEL"));
 });
+
+http_test!(resolve_overrides_single_multi_redirect_port0_precedence_extend_and_ssrf, {
+  let srv_a = RouteServer::new()
+    .route("/ok", |_| RouteAction::ok("from-a"))
+    .route("/redir", |_| RouteAction::raw(b"HTTP/1.1 302 Found\r\nLocation: http://service-b.cordis.test/final\r\nContent-Length: 0\r\n\r\n", true))
+    .spawn()
+    .await;
+  let srv_b = RouteServer::new().route("/final", |_| RouteAction::ok("from-b")).route("/ok", |_| RouteAction::ok("from-b-ok")).spawn().await;
+  let srv_c = RouteServer::new().route("/final", |_| RouteAction::ok("from-c")).route("/ok", |_| RouteAction::ok("from-c-ok")).spawn().await;
+
+  // Bind and immediately drop a listener to get a guaranteed refused port for failover testing.
+  let refused_addr = {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap()
+  };
+
+  let (ctx, http) = single_worker_http(
+    HttpConfig::new()
+      .resolve("Service-A.Cordis.Test", srv_a.addr())
+      .resolve_to_addrs("service-b.cordis.test", [refused_addr, srv_b.addr()])
+      .resolve("port0.cordis.test", SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+  );
+
+  // 1. Single-address resolve override routes synthetic hostname to srv_a.
+  assert_eq!(http.get("http://service-a.cordis.test/ok").send().await.unwrap().text().await.unwrap(), "from-a");
+
+  // 2. Multi-address resolve_to_addrs fails over from refused_addr to srv_b.
+  assert_eq!(http.get("http://service-b.cordis.test/final").send().await.unwrap().text().await.unwrap(), "from-b");
+
+  // 3. Cross-origin redirect clears prior pinned_addrs and re-resolves service-b.cordis.test from HttpConfig.
+  assert_eq!(http.get("http://service-a.cordis.test/redir").send().await.unwrap().text().await.unwrap(), "from-b");
+
+  // 4. Port-0 override substitutes the URL's effective port.
+  assert_eq!(http.get(format!("http://port0.cordis.test:{}/ok", srv_a.port())).send().await.unwrap().text().await.unwrap(), "from-a");
+
+  // 5. Per-request RequestConfig::pinned_addrs takes precedence over HttpConfig::resolve_overrides.
+  assert_eq!(http.get("http://service-a.cordis.test/ok").pinned_addrs(vec![srv_c.addr()]).send().await.unwrap().text().await.unwrap(), "from-c-ok");
+
+  // 6. RedirectAction::follow_pinned takes precedence over HttpConfig::resolve_overrides on cross-origin redirect.
+  let c_addr = srv_c.addr();
+  let hook = Arc::new(move |_hop| {
+    let fut: BoxFuture<'static, Result<RedirectAction, HttpError>> = Box::pin(async move { Ok(RedirectAction::follow_pinned(vec![c_addr])) });
+    fut
+  });
+  assert_eq!(http.get("http://service-a.cordis.test/redir").on_redirect(hook).send().await.unwrap().text().await.unwrap(), "from-c");
+
+  // 7. Http::extend merges resolve_overrides (preserves base host, adds/overrides child host).
+  let extended = http.extend(HttpConfig::new().resolve("service-c.cordis.test", srv_c.addr()).resolve("service-b.cordis.test", srv_c.addr()));
+  assert_eq!(extended.get("http://service-a.cordis.test/ok").send().await.unwrap().text().await.unwrap(), "from-a");
+  assert_eq!(extended.get("http://service-c.cordis.test/ok").send().await.unwrap().text().await.unwrap(), "from-c-ok");
+  assert_eq!(extended.get("http://service-a.cordis.test/redir").send().await.unwrap().text().await.unwrap(), "from-c");
+
+  // 8. SSRF protection blocks private/loopback IPs supplied via resolve_overrides when block_private_ips is enabled.
+  let ssrf_err = http.get("http://service-a.cordis.test/ok").block_private_ips(true).send().await.unwrap_err();
+  assert_err_code_msg(&ssrf_err, HttpErrorCode::ConfigError, "SSRF");
+  let private_http = http.extend(HttpConfig::new().block_private_ips(true).resolve("priv.cordis.test", "10.0.0.1:80".parse().unwrap()));
+  let priv_err = private_http.get("http://priv.cordis.test/ok").send().await.unwrap_err();
+  assert_err_code_msg(&priv_err, HttpErrorCode::ConfigError, "SSRF");
+
+  ctx.fiber().dispose().await.unwrap();
+});

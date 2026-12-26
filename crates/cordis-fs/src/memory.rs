@@ -7,11 +7,15 @@ use crate::{
   entry::{clamp_range, validate_open_opts},
   error::{ensure, fserr, inv_path},
   now_millis,
-  path::{FastHashMap, MAX_LINKS, ensure_trailing_slash, push_encoded_path},
+  path::{ensure_trailing_slash, push_encoded_path},
   percent_decode_segment, resolve_path,
-  service::{SyncSymTarget, SyncWalkBackend, WalkCore},
+  service::{WalkBackend, WalkDriver},
 };
-use cordis_core::lock::{lock, read, write};
+use cordis_core::{
+  FastMap as FastHashMap,
+  lock::{lock, read, write},
+};
+const MAX_LINKS: usize = 40;
 use futures_util::{
   StreamExt,
   stream::{self, BoxStream},
@@ -1524,6 +1528,24 @@ impl FsProvider for MemoryFs {
       Ok(entry.stats())
     }))
   }
+  fn statfs(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<crate::StatFs>> {
+    const BSIZE: u64 = 4096;
+    ready_fut(
+      self
+        .read_lookup(url, true, false, false, Some(|| ()), |_, _, entry, trail, u| {
+          ensure(!(trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, u))?;
+          Ok(())
+        })
+        .map(|()| {
+          let max_bytes = self.max_total_bytes();
+          let free_bytes = max_bytes.saturating_sub(self.total_bytes());
+          let bfree = free_bytes / BSIZE;
+          let max_entries = self.max_entries() as u64;
+          let ffree = max_entries.saturating_sub(self.entry_count() as u64);
+          crate::StatFs { fs_type: 0, bsize: BSIZE, blocks: max_bytes / BSIZE, bfree, bavail: bfree, files: max_entries, ffree }
+        }),
+    )
+  }
   fn resolve_and_stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<crate::ResolveAndStatResult>> {
     ready_fut(Self::resolve_and_stat_one(&read(&self.state), &url, follow))
   }
@@ -1557,15 +1579,7 @@ impl FsProvider for MemoryFs {
   fn walk(
     &self, root: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>, _ctx: &OpContext,
   ) -> Option<BoxStream<'static, FsResult<WalkEntry>>> {
-    Some(Box::pin(MemoryWalkState {
-      state: Arc::clone(&self.state),
-      root_url: root,
-      root_key: None,
-      base_url: None,
-      core: WalkCore::new(opts, exclude, matcher, policy),
-      batch: VecDeque::new(),
-      init: false,
-    }))
+    Some(Box::pin(MemoryWalkState { state: Arc::clone(&self.state), root_key: None, base_url: None, driver: WalkDriver::new(root, opts, exclude, matcher, policy), batch: VecDeque::new() }))
   }
   fn readdir(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
     ready_fut(self.read_lookup(url, true, false, false, Some(|| Box::pin(stream::empty()) as DirEntryStream), |store, key, entry, _, u| {
@@ -1645,12 +1659,10 @@ impl FsProvider for MemoryFs {
 
 struct MemoryWalkState {
   state: Arc<RwLock<State>>,
-  root_url: Url,
   root_key: Option<String>,
   base_url: Option<Url>,
-  core: WalkCore<(String, Url)>,
+  driver: WalkDriver<String>,
   batch: VecDeque<FsResult<WalkEntry>>,
-  init: bool,
 }
 impl futures_util::Stream for MemoryWalkState {
   type Item = FsResult<WalkEntry>;
@@ -1659,12 +1671,12 @@ impl futures_util::Stream for MemoryWalkState {
     if let Some(item) = this.batch.pop_front() {
       return Poll::Ready(Some(item));
     }
-    if this.core.done {
+    if this.driver.is_done() {
       return Poll::Ready(None);
     }
     let state = Arc::clone(&this.state);
     if let Err(e) = this.fill_batch(&read(&state)) {
-      this.core.done = true;
+      this.driver.mark_done();
       this.batch.push_back(Err(e));
     }
     Poll::Ready(this.batch.pop_front())
@@ -1672,85 +1684,73 @@ impl futures_util::Stream for MemoryWalkState {
 }
 struct MemWalkBackend<'a> {
   st: &'a State,
-  root_key: &'a str,
+  root_key: &'a mut Option<String>,
   store: Option<&'a RootStore>,
   base_url: &'a mut Option<Url>,
 }
-impl SyncWalkBackend for MemWalkBackend<'_> {
+impl WalkBackend for MemWalkBackend<'_> {
   type Path = String;
   fn join_path(parent: &String, name: &str) -> String {
     join_key(parent, name)
   }
-  fn read_dir(&mut self, dir: &String) -> FsResult<Option<Vec<DirEntry>>> {
-    Ok(Some(self.store.map_or_else(Vec::new, |s| s.direct_children(dir))))
+  fn init(&mut self, root_url: &Url, follow_symlinks: bool, _same_fs: bool) -> impl std::future::Future<Output = FsResult<Option<(String, Option<u64>, Option<Url>)>>> {
+    std::future::ready((|| {
+      let (root, start_key, exists) = if let Some((k, _)) = fast_key(root_url)
+        && let r = fast_root(root_url)
+        && self.st.roots.get(r.as_ref()).is_none_or(|s| s.symlink_count == 0)
+      {
+        let ex = self.st.roots.get(r.as_ref()).is_some_and(|s| s.entries.contains_key(k));
+        (r.into_owned(), k.to_owned(), ex)
+      } else {
+        let loc = locate(root_url.clone())?;
+        let (sk, ex) = if loc.segs.is_empty() && !self.st.roots.contains_key(&loc.root) { (String::new(), false) } else { self.st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)? };
+        (loc.root, sk, ex)
+      };
+      let canon = if follow_symlinks {
+        let base_url = self.base_url.insert(Url::parse(&root).map_err(|e| FsError::invalid_path(None, e.to_string()))?);
+        Some(key_to_url_from_base(base_url, &start_key, true))
+      } else {
+        None
+      };
+      ensure(exists || (start_key.is_empty() && !self.st.roots.contains_key(&root)), || err(FsErrorCode::NotFound, root_url))?;
+      ensure(!exists || self.st.entry(&root, &start_key).is_some_and(Entry::is_dir), || err(FsErrorCode::NotADirectory, root_url))?;
+      self.store = self.st.roots.get(&root);
+      *self.root_key = Some(root);
+      Ok(Some((start_key, None, canon)))
+    })())
   }
-  fn stat_opt(&self, path: &String) -> FsResult<Option<Stats>> {
-    Ok(self.store.and_then(|s| s.entries.get(path)).map(Entry::stats))
+  fn read_dir(&mut self, dir: &String, _dir_url: &Url) -> impl std::future::Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+    std::future::ready(Ok(Some(self.store.map_or_else(Vec::new, |s| s.direct_children(dir)))))
   }
-  fn resolve_symlink(&mut self, path: &String, sym_url: &Url) -> FsResult<Option<SyncSymTarget<String>>> {
-    let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
-    let (target_key, exists) = self.st.resolve(self.root_key, &segs, sym_url, FOLLOW)?;
-    let Some(target_entry) = exists.then(|| self.store.and_then(|s| s.entries.get(&target_key))).flatten() else {
-      return Err(err(FsErrorCode::NotFound, sym_url));
-    };
-    let et = target_entry.entry_type();
-    let base_url = match self.base_url.as_ref() {
-      Some(u) => u,
-      None => self.base_url.insert(Url::parse(self.root_key).map_err(|e| FsError::invalid_path(None, e.to_string()))?),
-    };
-    Ok(Some((key_to_url_from_base(base_url, &target_key, et == EntryType::Directory), et, target_key, target_entry.stats())))
+  fn stat_opt(&self, path: &String, _url: &Url) -> impl std::future::Future<Output = FsResult<Option<Stats>>> {
+    std::future::ready(Ok(self.store.and_then(|s| s.entries.get(path)).map(Entry::stats)))
+  }
+  fn resolve_symlink(&mut self, path: &String, sym_url: &Url) -> impl std::future::Future<Output = FsResult<Option<(Url, EntryType, String, Option<Stats>)>>> {
+    std::future::ready((|| {
+      let Some(root_key) = self.root_key.as_deref() else { return Ok(None) };
+      let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+      let (target_key, exists) = self.st.resolve(root_key, &segs, sym_url, FOLLOW)?;
+      let Some(target_entry) = exists.then(|| self.store.and_then(|s| s.entries.get(&target_key))).flatten() else {
+        return Err(err(FsErrorCode::NotFound, sym_url));
+      };
+      let et = target_entry.entry_type();
+      let base_url = match self.base_url.as_ref() {
+        Some(u) => u,
+        None => self.base_url.insert(Url::parse(root_key).map_err(|e| FsError::invalid_path(None, e.to_string()))?),
+      };
+      Ok(Some((key_to_url_from_base(base_url, &target_key, et == EntryType::Directory), et, target_key, Some(target_entry.stats()))))
+    })())
   }
 }
 
 impl MemoryWalkState {
-  fn init_locked(&mut self, st: &State) -> FsResult<bool> {
-    ensure(self.core.permits_read(&self.root_url), || crate::error::denied(&self.root_url, format!("policy denied walk() for {}", self.root_url)))?;
-    if self.core.opts.max_depth == Some(0) {
-      return Ok(false);
-    }
-    let (root, start_key, exists) = if let Some((k, _)) = fast_key(&self.root_url)
-      && let r = fast_root(&self.root_url)
-      && st.roots.get(r.as_ref()).is_none_or(|s| s.symlink_count == 0)
-    {
-      let ex = st.roots.get(r.as_ref()).is_some_and(|s| s.entries.contains_key(k));
-      (r.into_owned(), k.to_owned(), ex)
-    } else {
-      let loc = locate(self.root_url.clone())?;
-      let (sk, ex) = if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) { (String::new(), false) } else { st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)? };
-      (loc.root, sk, ex)
-    };
-    let canon = if self.core.opts.follow_symlinks {
-      let base_url = self.base_url.insert(Url::parse(&root).map_err(|e| FsError::invalid_path(None, e.to_string()))?);
-      self.core.visit_canon(key_to_url_from_base(base_url, &start_key, true))
-    } else {
-      None
-    };
-    ensure(exists || (start_key.is_empty() && !st.roots.contains_key(&root)), || err(FsErrorCode::NotFound, &self.root_url))?;
-    ensure(!exists || st.entry(&root, &start_key).is_some_and(Entry::is_dir), || err(FsErrorCode::NotADirectory, &self.root_url))?;
-    self.root_key = Some(root);
-    self.core.push_root((start_key, self.root_url.clone()), canon);
-    Ok(true)
-  }
   fn fill_batch(&mut self, st: &State) -> FsResult<()> {
-    if !self.init {
-      self.init = true;
-      if !self.init_locked(st)? {
-        self.core.done = true;
-        return Ok(());
-      }
-    }
-    let Some(root_key) = self.root_key.as_deref() else {
-      self.core.done = true;
-      return Ok(());
-    };
-    let mut backend = MemWalkBackend { st, root_key, store: st.roots.get(root_key), base_url: &mut self.base_url };
-    while self.batch.len() < 512 && !self.core.check_limit() {
-      match self.core.next_sync_entry(&mut backend, &self.root_url)? {
+    let store = self.root_key.as_deref().and_then(|k| st.roots.get(k));
+    let mut backend = MemWalkBackend { st, root_key: &mut self.root_key, store, base_url: &mut self.base_url };
+    while self.batch.len() < 512 && !self.driver.is_done() {
+      match self.driver.next_entry_sync(&mut backend)? {
         Some(entry) => self.batch.push_back(Ok(entry)),
-        None => {
-          self.core.done = true;
-          break;
-        }
+        None => break,
       }
     }
     Ok(())

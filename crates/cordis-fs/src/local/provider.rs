@@ -4,15 +4,15 @@ use super::{
   io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, ms_to_system_time, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
   ops::{
     LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, mkdir_sync, open_for_write, open_local, read_chunk_std,
-    read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_and_open_with_root, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_from_file, stream_write_chunks, symlink_sync,
-    unlink_if_inode, walk_next_batch,
+    read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_and_open_with_root, resolve_and_stat_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file, stream_write_chunks,
+    symlink_sync, unlink_if_inode, walk_next_batch,
   },
   safe_open::{CapDir, SafeOpenOptions},
-  watcher::watch_path,
+  watcher::watch_path_with_root,
 };
 use crate::{
   BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy, FsProvider, FsResult, GlobMatcher,
-  OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WalkEntry, WalkOptions,
+  OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndOpenResult, ResolveAndStatResult, StatFs, StatOptions, Stats, SupportedOps, WalkEntry, WalkOptions,
   WatchDisposer, Watcher, WriteOptions, WriteResult,
   entry::{validate_open_opts, validate_write_opts},
   error::{ensure, fserr},
@@ -61,7 +61,8 @@ impl LocalFs {
   }
   fn effective_ctx(&self, ctx: &OpContext) -> OpContext {
     let Some(ref fixed) = self.confined_root else { return ctx.clone() };
-    OpContext::from_arcs(Some(Self::merge_root(ctx.primary_arc(), fixed)), Some(Self::merge_root(ctx.secondary_arc(), fixed)))
+    let (primary, secondary) = ctx.roots_arc();
+    OpContext::from_arcs(Some(Self::merge_root(primary, fixed)), Some(Self::merge_root(secondary, fixed)))
   }
   fn spawn_with<T: Send + 'static>(&self, ctx: &OpContext, f: impl FnOnce(OpContext, Arc<RootCache>) -> FsResult<T> + Send + 'static) -> BoxFuture<'static, FsResult<T>> {
     let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
@@ -124,14 +125,24 @@ impl FsProvider for LocalFs {
     }
   }
   fn supported_ops(&self) -> SupportedOps {
-    SupportedOps::ALL
+    SupportedOps { statfs: cfg!(unix), ..SupportedOps::ALL }
   }
   fn is_confined(&self) -> bool {
     self.confined_root.is_some()
   }
   fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
-    let path = to_entry_owned(to_path(watcher.url())?.0);
-    watch_path(watcher, path)
+    let url = watcher.url();
+    let path = to_entry_owned(to_path(url)?.0);
+    let pol_root = watcher
+      .policy()
+      .and_then(|p| p.confinement_root(url, crate::FsPermissionSet::WATCH))
+      .map(|ru| ru.to_file_path().map(|p| Arc::from(p.into_boxed_path())).map_err(|()| denied(url, format!("policy denied watch() for {url}"))))
+      .transpose()?;
+    let conf_root = match (&self.confined_root, pol_root) {
+      (Some(fixed), cr) => Some(Self::merge_root(cr.as_ref(), fixed)),
+      (None, cr) => cr,
+    };
+    watch_path_with_root(watcher, path, conf_root.as_deref(), Some(&self.roots))
   }
   fn resolve_watch_url_with_policy(&self, url: &Url, policy: Option<&FsPolicy>) -> Option<FsResult<Url>> {
     Some((|| {
@@ -331,6 +342,9 @@ impl FsProvider for LocalFs {
       let (p, t) = to_path_cow(&url)?;
       stat_sync(&to_entry(&p), ctx.primary_root(), Some(&roots), follow, t, &url)
     })
+  }
+  fn statfs(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<StatFs>> {
+    self.run(url, ctx, false, |e, t, ctx, r, u| statfs_sync(&e, ctx.primary_root(), Some(&r), t, &u))
   }
   fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
     let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use cordis_ssr::{TemplateValue, find_byte2, scan_unquoted_bytes};
+use cordis_ssr::{TemplateValue, find_byte, find_byte2, scan_unquoted_bytes};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, TemplateImport, VmLimits};
@@ -90,7 +90,7 @@ pub(crate) fn compile_frontmatter_into<'a>(
     let (line_off, cur_line, col_base) = (off, line_num, if line_num == base.line { base.column } else { 1 });
     (off, line_num) = (off + line.len(), line_num + 1);
     let b = line.as_bytes();
-    let uncommented = scan_unquoted_bytes(b, |i, c| c == b'/' && b.get(i + 1) == Some(&b'/')).map_or(line, |i| &line[..i]);
+    let uncommented = if find_byte(b'/', b).is_some() { scan_unquoted_bytes(b, |i, c| c == b'/' && b.get(i + 1) == Some(&b'/')).map_or(line, |i| &line[..i]) } else { line };
     let (trimmed, lead_ws) = trim_with_lead(uncommented);
     if trimmed.is_empty() {
       continue;

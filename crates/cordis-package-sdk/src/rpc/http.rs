@@ -72,7 +72,9 @@ impl StreamHandle {
   }
 
   fn close(&mut self) -> Result<bool, String> {
-    bail_if!(self.closed, Ok(false));
+    if self.closed {
+      return Ok(false);
+    }
     self.closed = true;
     stream_close(self.stream_id)
   }
@@ -166,7 +168,9 @@ impl HttpResponseStream {
       } else {
         out.extend_from_slice(&resp.chunk);
       }
-      bail_if!(resp.eof, Ok(out));
+      if resp.eof {
+        return Ok(out);
+      }
     }
   }
 }

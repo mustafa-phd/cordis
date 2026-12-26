@@ -277,15 +277,21 @@ pub type StreamingRequest = Request<IncomingBodyStream>;
 
 #[inline]
 fn parse_request_target(input: String) -> (Option<Scheme>, Option<String>, String) {
-  bail_if!(!input.as_bytes().first().is_some_and(u8::is_ascii_alphabetic), (None, None, input));
+  if !input.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+    return (None, None, input);
+  }
   parse_request_target_slow(input)
 }
 #[cold]
 fn parse_request_target_slow(input: String) -> (Option<Scheme>, Option<String>, String) {
   let Some((scheme_str, rest)) = input.split_once("://") else { return (None, None, input) };
-  bail_if!(!scheme_str.as_bytes()[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')), (None, None, input));
+  if !scheme_str.as_bytes()[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+    return (None, None, input);
+  }
   let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-  bail_if!(auth_end == 0, (None, None, input));
+  if auth_end == 0 {
+    return (None, None, input);
+  }
   let scheme = if scheme_str.eq_ignore_ascii_case("http") {
     Scheme::Http
   } else if scheme_str.eq_ignore_ascii_case("https") {
@@ -478,10 +484,20 @@ impl_response_ct!(str text => TEXT_CONTENT_TYPE, html => HTML_CONTENT_TYPE, json
 pub trait IntoResponse {
   fn into_response(self) -> Response;
 }
+
+/// Converts a handler error into an HTTP error [`Response`].
+///
+/// Custom implementations must sanitize internal failure messages before writing
+/// response bodies so sensitive internal details are not exposed to callers.
+pub trait IntoErrorResponse {
+  fn into_error_response(self) -> Response;
+}
+
 macro_rules! impl_into_response {
   ($($ty:ty => |$v:ident| $body:expr;)*) => {
     $(
       impl IntoResponse for $ty {
+        #[inline]
         fn into_response(self) -> Response {
           let $v = self;
           $body
@@ -492,22 +508,39 @@ macro_rules! impl_into_response {
 }
 impl_into_response! {
   Response => |r| r;
+  HttpError => |e| e.to_response();
   String => |s| Response::text(s);
   &'static str => |s| Response::text(s);
   Vec<u8> => |b| Response::bytes(b);
   &'static [u8] => |b| Response::bytes(b);
   () => |_u| Response::no_content();
 }
+impl IntoErrorResponse for HttpError {
+  fn into_error_response(self) -> Response {
+    self.to_response()
+  }
+}
+macro_rules! impl_into_error_via_http_error {
+  ($($ty:ty),+ $(,)?) => {
+    $(impl IntoErrorResponse for $ty {
+      fn into_error_response(self) -> Response {
+        HttpError::from(self).to_response()
+      }
+    })+
+  };
+}
+impl_into_error_via_http_error!(GuestError, Utf8Error, String, &str);
+
 impl<R: IntoResponse> IntoResponse for (u16, R) {
   fn into_response(self) -> Response {
     self.1.into_response().status(self.0)
   }
 }
-impl<T: IntoResponse, E: fmt::Display> IntoResponse for Result<T, E> {
+impl<T: IntoResponse, E: IntoErrorResponse> IntoResponse for Result<T, E> {
   fn into_response(self) -> Response {
     match self {
       Ok(ok) => ok.into_response(),
-      Err(err) => Response::internal_error(err.to_string()),
+      Err(err) => err.into_error_response(),
     }
   }
 }
@@ -522,7 +555,9 @@ pub trait HttpHandler {
 
 pub fn dispatch_handler<H: HttpHandler>(request: Request) -> Response {
   let limit = H::max_request_body_bytes();
-  bail_if!(request.body.len() > limit, Response::payload_too_large(format!("HTTP request body size {} bytes exceeds limit of {limit} bytes", request.body.len())));
+  if request.body.len() > limit {
+    return HttpError::RequestBodyTooLarge { size: request.body.len(), limit }.to_response();
+  }
   H::handle(request).into_response()
 }
 
@@ -576,7 +611,9 @@ pub struct OutgoingBodyWriter {
 }
 impl OutgoingBodyWriter {
   pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
-    bail_if!(chunk.is_empty() || self.suppress_body, Ok(()));
+    if chunk.is_empty() || self.suppress_body {
+      return Ok(());
+    }
     self.inner.write_chunk(chunk)
   }
 
@@ -601,7 +638,9 @@ impl ResponseWriter {
   }
   pub fn start(self, status: u16, headers: impl Into<HttpHeaders>) -> Result<OutgoingBodyWriter, HttpError> {
     let headers = headers.into();
-    bail_if!(!(100..=599).contains(&status), Err(HttpError::InvalidStatus(status)));
+    if !(100..=599).contains(&status) {
+      return Err(HttpError::InvalidStatus(status));
+    }
     headers.validate().map_err(|msg| HttpError::InvalidHeader(String::from(msg)))?;
     if let Some((name, _)) = headers.iter().find(|(k, _)| is_forbidden_http_header(k)) {
       return Err(HttpError::InvalidHeader(format!("forbidden HTTP header `{name}`")));
@@ -668,12 +707,16 @@ fn validate_req(request: &Request) -> Result<(), HttpError> {
 }
 
 pub fn poll_ready(pending: &[PendingOutgoingResponse]) -> Result<Vec<usize>, HttpError> {
-  bail_if!(pending.is_empty(), Ok(Vec::new()));
+  if pending.is_empty() {
+    return Ok(Vec::new());
+  }
   imp::poll_ready_responses(pending)
 }
 
 pub fn wait_any(pending: &mut Vec<PendingOutgoingResponse>) -> Result<Option<(usize, OutgoingResponseResult)>, HttpError> {
-  bail_if!(pending.is_empty(), Ok(None));
+  if pending.is_empty() {
+    return Ok(None);
+  }
   let ready = poll_ready(pending)?;
   let Some(&idx) = ready.first() else {
     return Err(HttpError::Transport(String::from("wasi:io/poll returned no ready responses")));
@@ -697,7 +740,9 @@ outgoing_fns! {
 pub type OutgoingResponseResult = Result<StreamingResponse, HttpError>;
 pub fn wait_all(mut pending: Vec<PendingOutgoingResponse>) -> Vec<OutgoingResponseResult> {
   let total = pending.len();
-  bail_if!(total == 0, Vec::new());
+  if total == 0 {
+    return Vec::new();
+  }
   let (mut indices, mut results): (Vec<usize>, Vec<Option<OutgoingResponseResult>>) = ((0..total).collect(), (0..total).map(|_| None).collect());
   while !pending.is_empty() {
     match poll_ready(&pending) {
@@ -829,8 +874,12 @@ mod imp {
   }
   fn write_stream_chunk(stream: Option<&OutputStream>, payload: &[u8]) -> Result<(), HttpError> {
     let Some(st) = stream else { return Err(transport("outgoing HTTP body stream already finished")) };
-    bail_if!(payload.is_empty(), Ok(()));
-    bail_if!(payload.len() <= WASI_BLOCKING_WRITE_MAX_BYTES, st.blocking_write_and_flush(payload).map_err(map_write_err));
+    if payload.is_empty() {
+      return Ok(());
+    }
+    if payload.len() <= WASI_BLOCKING_WRITE_MAX_BYTES {
+      return st.blocking_write_and_flush(payload).map_err(map_write_err);
+    }
     let mut rem = payload;
     while !rem.is_empty() {
       let avail = st.check_write().map_err(map_write_err)?;
@@ -875,7 +924,9 @@ mod imp {
   }
   impl ResponseWriterInner {
     pub(super) fn start(self, status: u16, headers: HttpHeaders, suppress_body: bool) -> Result<OutgoingBodyWriter, HttpError> {
-      bail_if!(self.outparam.borrow().is_none(), Err(transport("response-outparam already consumed")));
+      if self.outparam.borrow().is_none() {
+        return Err(transport("response-outparam already consumed"));
+      }
       let out_resp = types::OutgoingResponse::new(encode_headers(&headers)?);
       out_resp.set_status_code(status).map_err(|()| HttpError::InvalidStatus(status))?;
       let body = wit_ok(out_resp.body(), "failed to acquire outgoing HTTP response body")?;
@@ -1068,7 +1119,9 @@ mod imp {
       let Some(d) = self.data.as_ref() else {
         return Err(HttpError::Unsupported(UNSUPPORTED_STREAM));
       };
-      bail_if!(self.offset >= d.len(), Ok(None));
+      if self.offset >= d.len() {
+        return Ok(None);
+      }
       let n = (d.len() - self.offset).min(max_bytes);
       let c = d[self.offset..self.offset + n].to_vec();
       self.offset += n;

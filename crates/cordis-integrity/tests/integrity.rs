@@ -2088,7 +2088,8 @@ fn ledger_checkpoint_c2sp_signed_note_roundtrip_and_postcard_compatibility() {
   let empty_note = empty_cp.to_c2sp_note("cordis.example/empty").unwrap();
   let empty_rt = LedgerCheckpoint::from_c2sp_note(&empty_note).unwrap();
   assert_eq!(empty_rt, empty_cp);
-  assert!(empty_rt.verify(&pol).is_ok());
+  assert_eq!(empty_rt.verify(&pol), Err(IntegrityError::VerificationFailed));
+  assert!(empty_rt.verify(&pol.with_signer_name("cordis.example/empty")).is_ok());
 
   let mut ledger = IntegrityLedger::new();
   for i in 0..5u64 {
@@ -2096,7 +2097,7 @@ fn ledger_checkpoint_c2sp_signed_note_roundtrip_and_postcard_compatibility() {
   }
   let origin = "cordis.example/audit/v1";
   let cp = ledger.sign_checkpoint_for_origin_deterministic(k.secret_key(), origin).unwrap();
-  let origin_pol = VerifyPolicy::with_public_key(k.public_key()).with_origin(origin);
+  let origin_pol = VerifyPolicy::with_public_key(k.public_key()).with_origin(origin).with_signer_name("cordis.example/signer");
 
   // Canonical C2SP tlog-checkpoint body lines
   let body = cp.to_c2sp_body().unwrap();
@@ -2258,7 +2259,7 @@ fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowin
   }
   let origin = "cordis.example/security/v1";
   let cp = ledger.sign_checkpoint_for_origin_deterministic(k.secret_key(), origin).unwrap();
-  let pol = VerifyPolicy::with_public_key(k.public_key()).with_origin(origin);
+  let pol = VerifyPolicy::with_public_key(k.public_key()).with_origin(origin).with_signer_name("cordis.example/log");
   let note = cp.to_c2sp_note("cordis.example/log").unwrap();
   let (body_no_nl, sig_block) = note.split_once("\n\n").unwrap();
   let body_lines: Vec<&str> = body_no_nl.split('\n').collect();
@@ -2383,7 +2384,7 @@ fn ledger_checkpoint_c2sp_witness_cosignatures_and_policy() {
   assert_eq!(pc_rt.signature, cp.signature);
 
   // Threshold enforcement & skew bounds
-  let pol_2 = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(2_010).with_min_witnesses(2).with_max_witness_skew_secs(30);
+  let pol_2 = VerifyPolicy::with_trust_store(&store).with_origin(origin).with_signer_name("cordis.example/log").at(2_010).with_min_witnesses(2).with_max_witness_skew_secs(30);
   assert!(rt.verify(&pol_2).is_ok());
   assert!(ledger.verify_checkpoint(&rt, &pol_2).is_ok());
   assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&note, &pol_2).unwrap(), cp);
@@ -2393,9 +2394,9 @@ fn ledger_checkpoint_c2sp_witness_cosignatures_and_policy() {
   assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&note, &pol_3), Err(IntegrityError::VerificationFailed));
 
   // Timestamp skew rejection (past and future)
-  let pol_tight_past = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(2_050).with_min_witnesses(2).with_max_witness_past_skew_secs(10);
+  let pol_tight_past = VerifyPolicy::with_trust_store(&store).with_origin(origin).with_signer_name("cordis.example/log").at(2_050).with_min_witnesses(2).with_max_witness_past_skew_secs(10);
   assert_eq!(rt.verify(&pol_tight_past), Err(IntegrityError::VerificationFailed));
-  let pol_tight_future = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(1_990).with_min_witnesses(2).with_max_witness_future_skew_secs(10);
+  let pol_tight_future = VerifyPolicy::with_trust_store(&store).with_origin(origin).with_signer_name("cordis.example/log").at(1_990).with_min_witnesses(2).with_max_witness_future_skew_secs(10);
   assert_eq!(rt.verify(&pol_tight_future), Err(IntegrityError::VerificationFailed));
 
   // Duplicate witness key does NOT count twice toward min_witnesses
@@ -2502,4 +2503,84 @@ fn checkpoint_read_usize_overflow_varints_fail_closed() {
   for (varint, expected_u64) in [(&ABOVE_U32_MAX_VARINT[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
     assert_usize_overflow_res(LedgerCheckpoint::from_postcard(&build_cp_wire(&cp, &[1], varint, &[1], &sig_len)), expected_u64, "ledger checkpoint origin bytes");
   }
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_c2sp_signer_binding_origin_controls_and_lowercase_hex() {
+  let k = kp(146);
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..3u64 {
+    ledger.append(format!("bind-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let origin = "cordis.example/prod/log";
+  let cp = ledger.sign_checkpoint_for_origin_deterministic(k.secret_key(), origin).unwrap();
+
+  // 1. Default signer binding requires signer_name == policy.origin
+  let default_pol = VerifyPolicy::with_public_key(k.public_key()).with_origin(origin);
+  let origin_note = cp.to_c2sp_note(origin).unwrap();
+  let origin_rt = LedgerCheckpoint::from_c2sp_note(&origin_note).unwrap();
+  assert_eq!(origin_rt, cp);
+  assert!(origin_rt.verify(&default_pol).is_ok());
+  assert!(ledger.verify_checkpoint(&origin_rt, &default_pol).is_ok());
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&origin_note, &default_pol).unwrap(), cp);
+
+  // 2. Valid ML-DSA-65 signature with mismatched C2SP signer_name is rejected
+  let custom_signer = "cordis.example/custom-signer";
+  let custom_note = cp.to_c2sp_note(custom_signer).unwrap();
+  let custom_rt = LedgerCheckpoint::from_c2sp_note(&custom_note).unwrap();
+  assert_eq!(custom_rt, cp);
+  assert_eq!(custom_rt.verify(&default_pol), Err(IntegrityError::VerificationFailed));
+  assert_eq!(ledger.verify_checkpoint(&custom_rt, &default_pol), Err(IntegrityError::VerificationFailed));
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&custom_note, &default_pol), Err(IntegrityError::VerificationFailed));
+
+  // Explicit with_signer_name accepts the matching signer and rejects any other
+  let custom_pol = default_pol.with_signer_name(custom_signer);
+  assert!(custom_rt.verify(&custom_pol).is_ok());
+  assert!(ledger.verify_checkpoint(&custom_rt, &custom_pol).is_ok());
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&custom_note, &custom_pol).unwrap(), cp);
+  assert_eq!(custom_rt.verify(&default_pol.with_signer_name("cordis.example/other")), Err(IntegrityError::VerificationFailed));
+
+  // 3. Prepended forged sigs and prepended valid sig under wrong signer do not shadow valid signer-matched sig
+  let (body_no_nl, custom_sig_line) = custom_note.split_once("\n\n").unwrap();
+  let valid_sig_b64 = custom_sig_line.trim_end_matches('\n').rsplit_once(' ').unwrap().1;
+  let forged_sig = flip_sig(&cp.signature);
+  let mut forged_cp = cp.clone();
+  forged_cp.signature = forged_sig;
+  let forged_sig_line = forged_cp.to_c2sp_note(custom_signer).unwrap().split_once("\n\n").unwrap().1.to_owned();
+  let shadowed_note = format!("{body_no_nl}\n\n{forged_sig_line}\u{2014} attacker.example/spoof {valid_sig_b64}\n{custom_sig_line}");
+  let mut shadowed = LedgerCheckpoint::from_c2sp_note(&shadowed_note).unwrap();
+  // PartialEq compares canonical fields only (forged_sig != cp.signature before normalization)
+  assert_eq!(shadowed, forged_cp);
+  assert_ne!(shadowed, cp);
+  assert_eq!(shadowed.verify(&default_pol), Err(IntegrityError::VerificationFailed));
+  assert!(shadowed.verify(&custom_pol).is_ok());
+  assert!(matches!(shadowed.to_postcard(), Err(IntegrityError::Serialization(_))));
+  shadowed.verify_and_normalize(&custom_pol).unwrap();
+  assert_eq!(shadowed, cp);
+  assert_eq!(shadowed.signature, cp.signature);
+  assert_eq!(LedgerCheckpoint::from_postcard(&shadowed.to_postcard().unwrap()).unwrap(), cp);
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&shadowed_note, &custom_pol).unwrap(), cp);
+
+  // 4. validate_c2sp_origin rejects NUL, ASCII/Unicode control chars, and Unicode line/paragraph separators
+  for bad_origin in ["bad\0origin", "bad\x07bell", "bad\x7fdel", "bad\u{0085}nel", "bad\u{2028}lsep", "bad\u{2029}psep"] {
+    let mut bad_cp = cp.clone();
+    bad_cp.origin = bad_origin.into();
+    assert!(matches!(bad_cp.to_c2sp_body(), Err(IntegrityError::Serialization(_))), "to_c2sp_body must reject {bad_origin:?}");
+    assert!(matches!(bad_cp.to_c2sp_note(custom_signer), Err(IntegrityError::Serialization(_))), "to_c2sp_note must reject {bad_origin:?}");
+    let bad_note = origin_note.replacen(origin, bad_origin, 1);
+    assert!(matches!(LedgerCheckpoint::from_c2sp_note(&bad_note), Err(IntegrityError::Serialization(_))), "from_c2sp_note must reject {bad_origin:?}");
+  }
+
+  // 5. parse_c2sp_ext_line rejects uppercase hex in head= and key=
+  let head_hex = cp.head_hash.to_hex();
+  let key_hex = cp.key_id.to_hex();
+  let upper_head = head_hex.to_ascii_uppercase();
+  let upper_key = key_hex.to_ascii_uppercase();
+  assert_ne!(head_hex, upper_head, "test hash must contain hex letters");
+  assert_ne!(key_hex, upper_key, "test key_id must contain hex letters");
+  let bad_head_note = origin_note.replacen(&format!("head={head_hex}"), &format!("head={upper_head}"), 1);
+  let bad_key_note = origin_note.replacen(&format!("key={key_hex}"), &format!("key={upper_key}"), 1);
+  assert!(matches!(LedgerCheckpoint::from_c2sp_note(&bad_head_note), Err(IntegrityError::InvalidHex(_))));
+  assert!(matches!(LedgerCheckpoint::from_c2sp_note(&bad_key_note), Err(IntegrityError::InvalidHex(_))));
 }

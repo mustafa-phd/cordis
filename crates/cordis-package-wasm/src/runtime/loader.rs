@@ -11,8 +11,8 @@ use super::handle::{
 use super::wasi_http;
 use super::{rpc::PluginResourceRegistry, store::WasmStoreState};
 use crate::signature::{
-  TrustStore, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, reject_unbound_policy_overrides, revalidate_cached_signer,
-  verify_wasm_envelope_with_precomputed_digest, wasm_signature_sidecar_path,
+  TrustStore, VerifiedSigCacheKey, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, reject_unbound_policy_overrides,
+  revalidate_cached_signer, verified_sig_cache_key, verify_wasm_envelope_cached_with_precomputed_digest, wasm_signature_sidecar_path,
 };
 use crate::{
   abi::WasmLogSink,
@@ -171,7 +171,8 @@ def_struct! {
     #[cfg(feature = "wasi-http")] wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-cloud")] kv_store: Option<crate::stores::KvStore>,
     #[cfg(feature = "wasi-cloud")] variables_store: Option<crate::stores::VariablesStore>, wasi_policy_error: Option<String>, fs_root: Option<String>, log_sink: Option<WasmLogSink>,
     module_root: Option<PathBuf>, module_root_anchor: Arc<OnceLock<ModuleRootAnchor>>, capability_ceiling: WasmCapabilityCeilingPolicy, trust_policy: WasmTrustPolicy,
-    trust_store: Arc<RwLock<(Arc<TrustStore>, u64)>>, ledger: Arc<Mutex<IntegrityLedger>>, component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
+    trust_store: Arc<RwLock<(Arc<TrustStore>, u64)>>, trust_store_gen: Arc<AtomicU64>, verified_signatures: Arc<Mutex<LruCache<VerifiedSigCacheKey, ()>>>,
+    ledger: Arc<Mutex<IntegrityLedger>>, component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
     last_compiled: Arc<RwLock<Option<(Blake3Hash, CachedCompiledPlugin)>>>, in_flight: InFlightCompileMap, tick_epoch: Arc<AtomicU64>, epoch_tick_interval: Option<Duration>,
     compile_count: Arc<AtomicU64>,
   }
@@ -188,6 +189,7 @@ impl WasmPluginLoader {
   fn build_with_log_sink(limits: WasmResourceLimits, log_sink: Option<WasmLogSink>) -> Result<Self, WasmHostError> {
     let (built, dw) = (build_engine_components(&limits)?, WasmWasiPolicy::bounded_logger());
     let (wasi_policy, cap) = (clamp_wasi_with_limits(&dw, &dw, &limits), limits.max_cached_components);
+    let init_gen = next_trust_store_gen();
     Ok(Self {
       engine: built.engine,
       linker: built.linker,
@@ -207,7 +209,9 @@ impl WasmPluginLoader {
       module_root_anchor: Arc::new(OnceLock::new()),
       capability_ceiling: WasmCapabilityCeilingPolicy::deny_all(),
       trust_policy: WasmTrustPolicy::Strict,
-      trust_store: Arc::new(RwLock::new((Arc::new(TrustStore::new()), next_trust_store_gen()))),
+      trust_store: Arc::new(RwLock::new((Arc::new(TrustStore::new()), init_gen))),
+      trust_store_gen: Arc::new(AtomicU64::new(init_gen)),
+      verified_signatures: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
       ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
       last_compiled: Arc::new(RwLock::new(None)),
@@ -222,14 +226,18 @@ impl WasmPluginLoader {
       let mut guard = write(&self.trust_store);
       let mut next = (*guard.0).clone();
       let _ = next.insert(pk);
-      *guard = (Arc::new(next), next_trust_store_gen());
+      let next_gen = next_trust_store_gen();
+      *guard = (Arc::new(next), next_gen);
+      self.trust_store_gen.store(next_gen, Ordering::Release);
     }
     self
   }
   methods! { pub fn with_trust_store(self, store: TrustStore) -> Self => { self.replace_trust_store(store); self }; }
   /// Atomically replaces the active [`TrustStore`] without rebuilding the loader.
   pub fn replace_trust_store(&self, store: TrustStore) {
-    *write(&self.trust_store) = (Arc::new(store), next_trust_store_gen());
+    let next_gen = next_trust_store_gen();
+    *write(&self.trust_store) = (Arc::new(store), next_gen);
+    self.trust_store_gen.store(next_gen, Ordering::Release);
   }
   methods! { fn load_trust_store(&self) -> (Arc<TrustStore>, u64) => { let guard = read(&self.trust_store); (Arc::clone(&guard.0), guard.1) }; }
   pub fn with_fs_root(mut self, root: impl Into<String>) -> Result<Self, WasmHostError> {
@@ -323,11 +331,11 @@ macro_rules! loader_cap_builders {
 loader_cap_builders!(with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides);
 impl WasmPluginLoader {
   fn verify_manifest_signature_with_store(
-    trust_store: &TrustStore, m: &WasmPluginManifest, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest_digest: Blake3Hash,
+    &self, trust_store: &TrustStore, m: &WasmPluginManifest, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest_digest: Blake3Hash,
   ) -> Result<VerifiedWasmArtifact, WasmHostError> {
     let trimmed = m.name.trim();
     let expected_name = (!trimmed.is_empty()).then_some(trimmed).filter(|_| env.body.plugin_name.is_some());
-    verify_wasm_envelope_with_precomputed_digest(trust_store, digest, env, expected_name, Some(m.name.as_str()), Some(manifest_digest))
+    verify_wasm_envelope_cached_with_precomputed_digest(trust_store, digest, env, expected_name, Some(m.name.as_str()), Some(manifest_digest), &self.verified_signatures)
   }
   fn manifest_signature_eligible_for_passthrough(&self, m: &WasmPluginManifest) -> bool {
     let_or!(Some(ref env) = m.signature => return false);
@@ -340,7 +348,7 @@ impl WasmPluginLoader {
     };
     let (store, _) = self.load_trust_store();
     let md = manifest_canonical_digest(m);
-    Self::verify_manifest_signature_with_store(&store, m, digest, env, md).is_ok()
+    self.verify_manifest_signature_with_store(&store, m, digest, env, md).is_ok()
   }
   #[inline]
   fn resolve_canonical_plugin_name<'a>(manifest_name: &'a str, compiled_name: &'a str, manifest_sig_verified: bool) -> &'a str {
@@ -460,9 +468,7 @@ impl WasmPluginLoader {
     self.check_manifest_expected_digest(manifest, plugin_name, digest)?;
     let signer_key_id = if let Some(ref env) = manifest.signature {
       let md = manifest_digest.unwrap_or_else(|| manifest_canonical_digest(manifest));
-      Self::verify_manifest_signature_with_store(trust_store, manifest, digest, env, md)
-        .inspect_err(|_| self.record_ledger_event("wasm.rejected", plugin_name, digest, Some(env.key_id)))?
-        .signer_key_id
+      self.verify_manifest_signature_with_store(trust_store, manifest, digest, env, md).inspect_err(|_| self.record_ledger_event("wasm.rejected", plugin_name, digest, Some(env.key_id)))?.signer_key_id
     } else {
       None
     };
@@ -540,7 +546,7 @@ impl WasmPluginLoader {
   fn verify_envelope_sync(
     &self, trust_store: &TrustStore, name: &str, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest_name: Option<&str>, manifest_digest: Option<Blake3Hash>,
   ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-    verify_wasm_envelope_with_precomputed_digest(trust_store, digest, env, Some(name), manifest_name, manifest_digest)
+    verify_wasm_envelope_cached_with_precomputed_digest(trust_store, digest, env, Some(name), manifest_name, manifest_digest, &self.verified_signatures)
       .inspect_err(|_| self.record_ledger_event("wasm.rejected", name, digest, Some(env.key_id)))
   }
   fn load_sidecar_envelope_sync(&self, path: &Path, name: &str, bytes: &[u8], digest: Option<Blake3Hash>) -> Result<WasmSignedEnvelope, WasmHostError> {
@@ -574,7 +580,7 @@ impl WasmPluginLoader {
     let require_signature = self.trust_policy == WasmTrustPolicy::Strict;
     if !require_signature && envelope.is_none() && manifest.is_none() {
       bail_if!(skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest), Ok(None));
-      let trust_store_gen = read(&self.trust_store).1;
+      let trust_store_gen = self.trust_store_gen.load(Ordering::Acquire);
       return Ok(Some(PreparedWasmModule {
         bytes,
         meta: PreparedWasmMeta { name: source_name, digest, signer: None, verified_manifest_digest: None, verified_manifest_envelope: None, trust_store_gen, verified_validity_window: (None, None) },
@@ -714,10 +720,14 @@ impl WasmPluginLoader {
   /// Compiles a WASM plugin from bytes or a `.wasm` file with optional signature envelope, manifest, and skip-if-digest caching.
   pub async fn compile(&self, source: WasmSource, options: CompileOptions) -> Result<Option<CompiledWasmPlugin>, WasmHostError> {
     const INLINE_PREPARE_MAX_BYTES: usize = 256 * 1024;
-    let run_inline = matches!(&source, WasmSource::Bytes { bytes, .. } if bytes.len() <= INLINE_PREPARE_MAX_BYTES)
-      && self.trust_policy != WasmTrustPolicy::Strict
-      && options.envelope.is_none()
-      && options.manifest.as_ref().is_none_or(|m| m.signature.is_none());
+    let is_small_bytes = matches!(&source, WasmSource::Bytes { bytes, .. } if bytes.len() <= INLINE_PREPARE_MAX_BYTES);
+    let run_inline = is_small_bytes
+      && ((self.trust_policy != WasmTrustPolicy::Strict && options.envelope.is_none() && options.manifest.as_ref().is_none_or(|m| m.signature.is_none()))
+        || (options.envelope.is_some() || options.manifest.as_ref().is_some_and(|m| m.signature.is_some()))
+          && [options.envelope.as_ref(), options.manifest.as_ref().and_then(|m| m.signature.as_ref())]
+            .into_iter()
+            .flatten()
+            .all(|env| lock(&self.verified_signatures).get(&verified_sig_cache_key(env)).is_some()));
     let prepared = if run_inline {
       self.prepare_input(source, options)?
     } else {

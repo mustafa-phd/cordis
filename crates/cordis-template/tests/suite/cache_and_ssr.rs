@@ -1560,12 +1560,11 @@ fn render_context_for_validates_plan_identity_overrides_and_preserves_host_fns()
 #[tokio::test]
 async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_and_cancellation() {
   use crate::get_req;
-  use cordis_server::{FinalizedBody, Server, ServerConfig};
+  use cordis_server::{Server, ServerConfig};
   use cordis_ssr::{ErrorMode, Html, RenderHead, RenderOptions};
   use cordis_template::{
     SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateConfig, TemplateService, TemplateSlotResolver, TemplateSlotResolverService, mount_template_route, mount_template_stream_route,
   };
-  use futures_util::StreamExt;
   use std::sync::atomic::{AtomicBool, Ordering};
   use std::time::Duration;
 
@@ -1575,17 +1574,13 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
       self.0.store(true, Ordering::SeqCst);
     }
   }
-
   enum ResolverMode {
     Slow,
     Fail,
     Oversized,
     WaitCancel(Arc<AtomicBool>, Arc<tokio::sync::Notify>),
   }
-
-  struct TestSlotResolver {
-    mode: ResolverMode,
-  }
+  struct TestSlotResolver(ResolverMode);
   impl TemplateSlotResolver for TestSlotResolver {
     fn has_providers(&self) -> bool {
       true
@@ -1594,12 +1589,12 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
       if slot_name != "target" {
         return Box::pin(async { Ok(None) });
       }
-      match &self.mode {
+      match &self.0 {
         ResolverMode::Slow => Box::pin(futures_util::future::pending()),
         ResolverMode::Fail => Box::pin(async { Err(TemplateError::Render("slot provider boom".to_owned())) }),
         ResolverMode::Oversized => Box::pin(async { Ok(Some("X".repeat(256))) }),
-        ResolverMode::WaitCancel(dropped, entered) => {
-          let (d, e) = (Arc::clone(dropped), Arc::clone(entered));
+        ResolverMode::WaitCancel(d, e) => {
+          let (d, e) = (Arc::clone(d), Arc::clone(e));
           Box::pin(async move {
             let _guard = DropFlag(d);
             e.notify_one();
@@ -1610,112 +1605,67 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
     }
   }
 
-  async fn run_case(cfg: TemplateConfig, resolver: Option<Arc<dyn TemplateSlotResolver>>, head: Option<RenderHead>, stream: bool) -> (u16, String) {
+  let cfg_opts = |opts: RenderOptions| TemplateConfig { render_options: opts, ..Default::default() };
+  let slow_head = || {
+    let mut h = RenderHead::new();
+    h.register_async_fn(|_| futures_util::future::pending::<Vec<Html>>());
+    h
+  };
+  async fn run_case(cfg: TemplateConfig, resolver: Option<ResolverMode>, head: Option<RenderHead>, stream: bool) -> (u16, String) {
     let ctx = cordis_core::Context::new();
     let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
     let svc = Arc::new(TemplateService::with_config(cfg));
     svc.register_template("page.cordis", "<div><slot name=\"target\">FALLBACK_VAL</slot></div>").unwrap();
     let _tp = ctx.provide(Arc::clone(&svc)).unwrap();
-    if let Some(r) = resolver {
-      let _rp = ctx.provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(TemplateSlotResolverService::new(r))).unwrap();
-    }
-    if let Some(h) = head {
-      let _hp = ctx.provide_named("std:ssr", Arc::new(h)).unwrap();
-    }
+    let _rp = resolver.map(|m| ctx.provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(TemplateSlotResolverService::new(Arc::new(TestSlotResolver(m))))).unwrap());
+    let _hp = head.map(|h| ctx.provide_named("std:ssr", Arc::new(h)).unwrap());
     svc.bind_context(&ctx);
-    if stream {
-      mount_template_stream_route(&ctx, "/p", "page.cordis", |_| HashMap::new()).unwrap();
-    } else {
-      mount_template_route(&ctx, "/p", "page.cordis", |_| HashMap::new()).unwrap();
-    }
+    if stream { mount_template_stream_route(&ctx, "/p", "page.cordis", |_| HashMap::new()) } else { mount_template_route(&ctx, "/p", "page.cordis", |_| HashMap::new()) }.unwrap();
     let resp = server.inject(get_req("/p")).await;
-    let status = resp.status;
     let body = match resp.body {
-      FinalizedBody::Empty | FinalizedBody::Head { .. } => String::new(),
-      FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
-      FinalizedBody::Stream { stream: s, .. } => {
-        let mut s = s.into_inner().unwrap();
-        let mut out = Vec::new();
-        while let Some(chunk) = s.next().await {
-          if let Ok(b) = chunk {
-            out.extend_from_slice(&b);
-          }
-        }
-        String::from_utf8(out).unwrap()
-      }
+      cordis_server::FinalizedBody::Empty | cordis_server::FinalizedBody::Head { .. } => String::new(),
+      cordis_server::FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
+      b @ cordis_server::FinalizedBody::Stream { .. } => crate::drain_finalized_body(b, "/p").await,
     };
     ctx.fiber().dispose().await.unwrap();
-    (status, body)
+    (resp.status, body)
   }
 
   // 1. Slow slot resolver respects boundary_timeout + ErrorMode::Fallback vs Strict.
-  let fb_cfg = TemplateConfig { render_options: RenderOptions::default().with_boundary_timeout(Some(Duration::from_millis(15))).with_error_mode(ErrorMode::Fallback), ..Default::default() };
-  let (st_fb, body_fb) = run_case(fb_cfg.clone(), Some(Arc::new(TestSlotResolver { mode: ResolverMode::Slow })), None, false).await;
+  let to = Some(Duration::from_millis(15));
+  let fb_cfg = cfg_opts(RenderOptions::default().with_boundary_timeout(to).with_error_mode(ErrorMode::Fallback));
+  let (st_fb, body_fb) = run_case(fb_cfg.clone(), Some(ResolverMode::Slow), None, false).await;
   assert_eq!((st_fb, body_fb.as_str()), (200, "<div>FALLBACK_VAL</div>"));
-  let (st_fb_s, body_fb_s) = run_case(fb_cfg, Some(Arc::new(TestSlotResolver { mode: ResolverMode::Slow })), None, true).await;
-  assert_eq!(st_fb_s, 200);
-  assert!(body_fb_s.contains("FALLBACK_VAL"), "streaming fallback: {body_fb_s}");
-
-  let strict_cfg = TemplateConfig { render_options: RenderOptions::default().with_boundary_timeout(Some(Duration::from_millis(15))).with_error_mode(ErrorMode::Strict), ..Default::default() };
-  let (st_strict, _) = run_case(strict_cfg.clone(), Some(Arc::new(TestSlotResolver { mode: ResolverMode::Slow })), None, false).await;
-  assert_eq!(st_strict, 500);
+  let (st_fb_s, body_fb_s) = run_case(fb_cfg, Some(ResolverMode::Slow), None, true).await;
+  assert!(st_fb_s == 200 && body_fb_s.contains("FALLBACK_VAL"), "streaming fallback: {body_fb_s}");
+  let strict_cfg = cfg_opts(RenderOptions::default().with_boundary_timeout(to).with_error_mode(ErrorMode::Strict));
+  assert_eq!(run_case(strict_cfg.clone(), Some(ResolverMode::Slow), None, false).await.0, 500);
 
   // 2. Failing slot resolver respects ErrorMode::Fallback vs Strict.
-  let (st_err_fb, body_err_fb) = run_case(
-    TemplateConfig { render_options: RenderOptions::default().with_error_mode(ErrorMode::Fallback), ..Default::default() },
-    Some(Arc::new(TestSlotResolver { mode: ResolverMode::Fail })),
-    None,
-    false,
-  )
-  .await;
+  let (st_err_fb, body_err_fb) = run_case(cfg_opts(RenderOptions::default().with_error_mode(ErrorMode::Fallback)), Some(ResolverMode::Fail), None, false).await;
   assert_eq!((st_err_fb, body_err_fb.as_str()), (200, "<div>FALLBACK_VAL</div>"));
-  let (st_err_st, _) = run_case(strict_cfg, Some(Arc::new(TestSlotResolver { mode: ResolverMode::Fail })), None, false).await;
-  assert_eq!(st_err_st, 500);
+  assert_eq!(run_case(strict_cfg, Some(ResolverMode::Fail), None, false).await.0, 500);
 
   // 3. Slow RenderHead async hook respects render_timeout and ErrorMode (Fallback vs Strict).
-  let mut slow_head_fb = RenderHead::new();
-  slow_head_fb.register_async_fn(|_| futures_util::future::pending::<Vec<Html>>());
-  let (st_head_fb, _) = run_case(
-    TemplateConfig { render_options: RenderOptions::default().with_render_timeout(Some(Duration::from_millis(15))).with_error_mode(ErrorMode::Fallback), ..Default::default() },
-    None,
-    Some(slow_head_fb),
-    false,
-  )
-  .await;
-  assert_eq!(st_head_fb, 200);
-  let mut slow_head_st = RenderHead::new();
-  slow_head_st.register_async_fn(|_| futures_util::future::pending::<Vec<Html>>());
-  let (st_head_to, _) = run_case(
-    TemplateConfig { render_options: RenderOptions::default().with_render_timeout(Some(Duration::from_millis(15))).with_error_mode(ErrorMode::Strict), ..Default::default() },
-    None,
-    Some(slow_head_st),
-    false,
-  )
-  .await;
-  assert_eq!(st_head_to, 500);
+  assert_eq!(run_case(cfg_opts(RenderOptions::default().with_render_timeout(to).with_error_mode(ErrorMode::Fallback)), None, Some(slow_head()), false).await.0, 200);
+  assert_eq!(run_case(cfg_opts(RenderOptions::default().with_render_timeout(to).with_error_mode(ErrorMode::Strict)), None, Some(slow_head()), false).await.0, 500);
 
   // 4. Oversized slot output and oversized head output respect max_output_bytes.
-  let cap_cfg = TemplateConfig { render_options: RenderOptions::default().with_max_output_bytes(Some(64)), ..Default::default() };
-  let (st_slot_cap, _) = run_case(cap_cfg.clone(), Some(Arc::new(TestSlotResolver { mode: ResolverMode::Oversized })), None, false).await;
-  assert_eq!(st_slot_cap, 500);
+  let cap_cfg = cfg_opts(RenderOptions::default().with_max_output_bytes(Some(64)));
+  assert_eq!(run_case(cap_cfg.clone(), Some(ResolverMode::Oversized), None, false).await.0, 500);
   let mut big_head = RenderHead::new();
   big_head.register_fn(|_| vec![Html::Raw(format!("<meta name=\"description\" content=\"{}\">", "A".repeat(128)).into())]);
-  let (st_head_cap, _) = run_case(cap_cfg, None, Some(big_head), false).await;
-  assert_eq!(st_head_cap, 500);
+  assert_eq!(run_case(cap_cfg, None, Some(big_head), false).await.0, 500);
 
   // 5. Dropping an in-flight request cancels the slot resolver future immediately (CancelOnDrop).
-  let dropped = Arc::new(AtomicBool::new(false));
-  let entered = Arc::new(tokio::sync::Notify::new());
+  let (dropped, entered) = (Arc::new(AtomicBool::new(false)), Arc::new(tokio::sync::Notify::new()));
   let ctx = cordis_core::Context::new();
   let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
   let svc = Arc::new(TemplateService::new());
   svc.register_template("cancel.cordis", "<div><slot name=\"target\">FB</slot></div>").unwrap();
   let _tp = ctx.provide(Arc::clone(&svc)).unwrap();
   let _rp = ctx
-    .provide_named(
-      SERVICE_TEMPLATE_SLOT_RESOLVER,
-      Arc::new(TemplateSlotResolverService::new(Arc::new(TestSlotResolver { mode: ResolverMode::WaitCancel(Arc::clone(&dropped), Arc::clone(&entered)) }))),
-    )
+    .provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(TemplateSlotResolverService::new(Arc::new(TestSlotResolver(ResolverMode::WaitCancel(Arc::clone(&dropped), Arc::clone(&entered)))))))
     .unwrap();
   svc.bind_context(&ctx);
   mount_template_route(&ctx, "/cancel", "cancel.cordis", |_| HashMap::new()).unwrap();

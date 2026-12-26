@@ -22,7 +22,9 @@ impl<K: AsRef<str>> Serialize for BorrowedStrSlice<'_, K> {
 #[inline]
 fn kv_set_frame(method: &str, store: &str, key: &str, value: &[u8], ttl_ms: Option<u64>) -> Result<(), String> {
   let total = lp_len(store.len()).saturating_add(lp_len(key.len())).saturating_add(lp_len(value.len())).saturating_add(ttl_ms.map_or(0, varint_u64_len));
-  bail_if!(total > DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Err(payload_too_large(total)));
+  if total > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+    return Err(payload_too_large(total));
+  }
   if total <= 256 {
     let mut buf = [0u8; 256];
     let mut pos = 0;

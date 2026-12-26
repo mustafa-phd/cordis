@@ -4,18 +4,18 @@ mod walk;
 
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-pub(crate) use walk::{SyncSymTarget, SyncWalkBackend, WalkCore};
+pub(crate) use walk::{WalkBackend, WalkDriver};
 
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, OpenOptions,
-  PathInput, RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WatchOptions, Watcher, WriteOptions,
-  WriteResult, bytes_stream,
+  PathInput, RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndOpenResult, ResolveAndStatResult, StatFs, StatOptions, Stats, SupportedOps, WatchOptions, Watcher,
+  WriteOptions, WriteResult, bytes_stream,
   entry::{clamp_range, match_version, validate_atomic_target, validate_open_opts, validate_write_opts},
   error::{denied, ensure, fserr, inv_path, not_sup},
   intercept::UrlPrefixTrie,
   path::{
-    append_encoded_segments, assert_location, ensure_trailing_slash, is_dir_url, is_hierarchical, is_trailing_dir, next_temp_id, normalize_prefix, resolve_path, retry_on_busy_async,
-    retry_temp_alloc_async, split_parent_leaf, strip_to_dir, strip_trailing_slash, temporary_url,
+    append_encoded_segments, assert_location, ensure_trailing_slash, is_hierarchical, is_trailing_dir, next_temp_name, normalize_prefix, percent_decode_segment, push_encoded_path, resolve_path,
+    split_parent_leaf,
   },
 };
 use cordis_core::{
@@ -30,6 +30,110 @@ use std::{
   sync::{Arc, RwLock, Weak},
 };
 use url::Url;
+
+const ATOMIC_TEMP_ATTEMPTS: usize = 16;
+const ATOMIC_RENAME_RETRIES: usize = 10;
+
+fn is_dir_url(u: &Url) -> bool {
+  is_hierarchical(u) && u.path().ends_with('/')
+}
+pub(super) fn strip_trailing_slash(url: &Url) -> Url {
+  if is_trailing_dir(url) {
+    let mut u = url.clone();
+    u.set_path(url.path().trim_end_matches('/'));
+    u
+  } else {
+    url.clone()
+  }
+}
+pub(super) fn decoded_leaf(url: &Url, trim_slash: bool) -> String {
+  let path = if trim_slash { url.path().trim_end_matches('/') } else { url.path() };
+  let raw = path.rsplit('/').next().unwrap_or(if trim_slash { "" } else { path });
+  percent_decode_segment(raw, url).unwrap_or_else(|_| raw.to_owned())
+}
+fn fast_parent_prefix(url: &Url) -> Option<&str> {
+  (is_hierarchical(url) && url.query().is_none() && url.fragment().is_none()).then(|| url.as_str().rfind('/').map(|pos| &url.as_str()[..=pos])).flatten()
+}
+fn join_sibling_url(url: &Url, fast_par: Option<&str>, name: &str) -> FsResult<Url> {
+  if let Some(par) = fast_par {
+    let mut s = String::with_capacity(par.len() + name.len());
+    s.push_str(par);
+    s.push_str(name);
+    if let Ok(u) = Url::parse(&s) {
+      return Ok(u);
+    }
+  }
+  url.join(name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))
+}
+fn sibling_probe_url(url: &Url) -> FsResult<Url> {
+  let name = if url.path().ends_with("/.cordis-000000000000.tmp") { ".cordis-000000000001.tmp" } else { ".cordis-000000000000.tmp" };
+  join_sibling_url(url, fast_parent_prefix(url), name)
+}
+fn temporary_url(url: &Url, occupied: Option<&Url>) -> FsResult<Url> {
+  let leaf = decoded_leaf(url, false);
+  let fast_par = fast_parent_prefix(url);
+  loop {
+    let name = next_temp_name(&leaf);
+    let cand = join_sibling_url(url, fast_par, &name)?;
+    if occupied.is_none_or(|o| o.as_str() != cand.as_str()) {
+      return Ok(cand);
+    }
+  }
+}
+pub(super) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
+  let b = name.as_bytes();
+  if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
+    return Err(inv_path(dir, format!("invalid segment: {name:?}")));
+  }
+  let is_file = dir.scheme() == "file";
+  let win_pipe = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b'|';
+  if is_file && win_pipe {
+    return resolve_path([name], Some(dir));
+  }
+  let clean = b.iter().all(|&c| c > 0x20 && !matches!(c, b'%' | b'?' | b'#' | b'\\') && c < 0x80);
+  if clean {
+    let mut out = dir.clone();
+    let ok = if let Ok(mut segs) = out.path_segments_mut() {
+      segs.pop_if_empty();
+      segs.push(name);
+      true
+    } else {
+      false
+    };
+    if ok {
+      return Ok(out);
+    }
+  }
+  let base_path = dir.path().trim_end_matches('/');
+  let mut p = String::with_capacity(base_path.len() + 1 + name.len());
+  p.push_str(base_path);
+  p.push('/');
+  push_encoded_path(&mut p, name);
+  let mut out = dir.clone();
+  out.set_path(&p);
+  Ok(out)
+}
+async fn retry_async<T, E, Fut, W, WFut>(attempts: usize, mut f: impl FnMut() -> Fut, mut on_retry: W) -> Result<T, E>
+where
+  Fut: Future<Output = Result<T, (E, bool)>>,
+  W: FnMut(usize) -> WFut,
+  WFut: Future<Output = ()>,
+{
+  for a in 0..attempts {
+    match f().await {
+      Ok(v) => return Ok(v),
+      Err((_, true)) if a + 1 < attempts => on_retry(a).await,
+      Err((e, _)) => return Err(e),
+    }
+  }
+  unreachable!()
+}
+async fn retry_temp_alloc_async<T, E, Fut: Future<Output = Result<T, (E, bool)>>>(f: impl FnMut() -> Fut) -> Result<T, E> {
+  retry_async(ATOMIC_TEMP_ATTEMPTS, f, |_| std::future::ready(())).await
+}
+async fn retry_on_busy_async<T, E, Fut: Future<Output = Result<T, (E, bool)>>>(f: impl FnMut() -> Fut) -> Result<T, E> {
+  retry_async(ATOMIC_RENAME_RETRIES + 1, f, |r| cordis_core::sleep_ms(20 * (r as u64 + 1))).await
+}
 
 pub(super) struct MountInner {
   pub(super) id: u64,
@@ -164,7 +268,9 @@ impl Service for Fs {
 }
 fn norm_base(mut url: Url) -> FsResult<Url> {
   ensure(is_hierarchical(&url), || inv_path(&url, format!("invalid base URL {url}")))?;
-  strip_to_dir(&mut url);
+  url.set_query(None);
+  url.set_fragment(None);
+  ensure_trailing_slash(&mut url);
   assert_location(&url).map(|()| url)
 }
 fn has_ver_stat(p: &dyn FsProvider) -> bool {
@@ -365,6 +471,7 @@ impl Fs {
     pub async fn read_link(&self, p: impl Into<PathInput>) -> FsResult<String> => self.run_op(p, FsPermissionSet::READ, |o| o.read_link, "read_link", false, |p, c, ctx| p.read_link(c, ctx)).await;
     pub async fn stat(&self, p: impl Into<PathInput>) -> FsResult<Stats> => self.stat_with(p, StatOptions::default()).await;
     pub async fn lstat(&self, p: impl Into<PathInput>) -> FsResult<Stats> => self.stat_with(p, StatOptions { follow: false }).await;
+    pub async fn statfs(&self, p: impl Into<PathInput>) -> FsResult<StatFs> => self.run_op(p, FsPermissionSet::READ, |o| o.statfs, "statfs", true, |p, c, ctx| p.statfs(c, ctx)).await;
     pub async fn resolve_and_stat(&self, p: impl Into<PathInput>) -> FsResult<ResolveAndStatResult> => self.resolve_and_stat_with(p, StatOptions::default()).await;
     pub async fn readdir_stream(&self, p: impl Into<PathInput>) -> FsResult<DirEntryStream> => self.readdir_stream_resolved(self.resolve_dir(p)?).await;
     pub async fn readdir(&self, p: impl Into<PathInput>) -> FsResult<Vec<ReaddirEntry>> => Ok(self.readdir_all_resolved(self.resolve_dir(p)?).await?.into_iter().map(|e| ReaddirEntry { name: e.name, entry_type: e.entry_type }).collect());
@@ -431,7 +538,8 @@ impl Fs {
     retry_temp_alloc_async(|| {
       let (parent, rp, leaf, m) = (&parent, &rp, &leaf, &m);
       async move {
-        let seg = format!("{leaf}{:012x}", next_temp_id());
+        let tmp = next_temp_name("");
+        let seg = format!("{leaf}{}", &tmp[8..20]);
         let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), true);
         self.check_policy(&cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?;
         let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), true);
@@ -703,7 +811,7 @@ impl Fs {
     if !staged && caps.local_confinement && self.policy.is_some() {
       let root = if opts.atomic {
         ensure(!is_dir_url(url), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
-        conf(&crate::path::sibling_probe_url(url)?)?
+        conf(&sibling_probe_url(url)?)?
       } else {
         fast_root
       };
@@ -784,6 +892,24 @@ impl Fs {
     }
     commit.map_err(redact)
   }
+  fn resolve_watch_for_mount(&self, mount: &Mount, url: &Url) -> FsResult<Url> {
+    mount.require_op(|o| o.watch, "watch", url)?;
+    if let Some(pol) = self.policy.as_deref() {
+      ensure(pol.permits(url, FsPermissionSet::WATCH), || denied(url, format!("policy denied watch() for {url}")))?;
+    }
+    if (self.policy.is_some() || mount.provider.is_confined()) && mount.provider.supported_ops().realpath {
+      let r = mount
+        .provider
+        .resolve_watch_url_with_policy(url, self.policy.as_deref())
+        .ok_or_else(|| denied(url, "provider missing resolve_watch_url()"))?
+        .map_err(|e| self.redact_err(e, url, FsPermissionSet::WATCH, "watch"))?;
+      if let Some(pol) = self.policy.as_deref() {
+        ensure(pol.permits(&r, FsPermissionSet::WATCH), || denied(url, format!("policy denied watch() for {url}")))?;
+      }
+      return Ok(r);
+    }
+    Ok(url.clone())
+  }
   fn reroute_watchers(&self) {
     let (mut disp, mut conn) = (Vec::new(), Vec::new());
     {
@@ -803,7 +929,11 @@ impl Fs {
     }
     disp.into_iter().for_each(|d| d());
     for (w, m) in conn.into_iter().filter(|(w, _)| !w.is_closed()) {
-      match m.require_op(|o| o.watch, "watch", w.url()).and_then(|()| m.provider.watch(Arc::clone(&w))) {
+      let res = self.resolve_watch_for_mount(&m, w.url()).and_then(|resolved| {
+        ensure(resolved == *w.url(), || self.redact_err(denied(w.url(), "watch target URL changed on remount"), w.url(), FsPermissionSet::WATCH, "watch"))?;
+        m.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, w.url(), FsPermissionSet::WATCH, "watch"))
+      });
+      match res {
         Ok(d) => w.set_disposer(Some(d)).into_iter().for_each(|old| old()),
         Err(e) => w.emit_error(e),
       }
@@ -814,19 +944,9 @@ impl Fs {
     let mount = self.route_op(&url, FsPermissionSet::WATCH, |o| o.watch, "watch")?;
     Ok((url, mount))
   }
-  fn start_watcher(&self, mount: &Mount, mut url: Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
+  fn start_watcher(&self, mount: &Mount, url: Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let req_url = url.clone();
-    if let Some(pol) = self.policy.as_deref()
-      && mount.provider.supported_ops().realpath
-    {
-      let r = mount
-        .provider
-        .resolve_watch_url_with_policy(&url, Some(pol))
-        .ok_or_else(|| denied(&req_url, "provider missing resolve_watch_url()"))?
-        .map_err(|e| self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch"))?;
-      ensure(pol.permits(&r, FsPermissionSet::WATCH), || denied(&req_url, format!("policy denied watch() for {req_url}")))?;
-      url = r;
-    }
+    let url = self.resolve_watch_for_mount(mount, &url)?;
     let w = Arc::new(Watcher::new(url, opts).with_policy(self.policy.clone()));
     let d = mount.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch"))?;
     if let Some(old) = w.set_disposer(Some(d)) {

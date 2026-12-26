@@ -2,11 +2,11 @@ use crate::common::{assert_err, recv_timeout, watch_rx};
 #[cfg(feature = "memory")]
 use crate::common::{mkdirs, pos_lt, set_mtime, writes};
 use cordis_fs::{
-  CompiledWatchFilter, CopyOptions, Fs, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
+  CompiledWatchFilter, CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
   is_temporary_file, is_url, resolve_path,
 };
 #[cfg(feature = "memory")]
-use cordis_fs::{EntryType, FileTimes, FsErrorCode, FsProvider, MemoryFs, MemoryTree, OpContext, OpenOptions, RemoveOptions, StatOptions, WriteOptions};
+use cordis_fs::{EntryType, FileTimes, FsProvider, MemoryFs, MemoryTree, OpContext, OpenOptions, RemoveOptions, StatOptions, WriteOptions};
 #[cfg(feature = "memory")]
 use futures_util::{StreamExt, TryStreamExt};
 #[cfg(feature = "memory")]
@@ -1699,4 +1699,45 @@ fn policy_disjoint_utf8_prefixes_handle_multibyte_lcp_boundary() {
   }
   let denied = Url::parse("memory:///prefix/other/file.txt").unwrap();
   assert!(!policy.permits(&denied, FsPermissionSet::READ));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_statfs_reflects_quota_and_errors() {
+  let mem = Arc::new(MemoryFs::with_limits(64 * 1024, 1024 * 1024, 100));
+  assert!(mem.supported_ops().statfs);
+  let fs = Fs::new();
+  let _g = fs.mount("memory:", mem.clone()).unwrap();
+
+  let before = fs.statfs("memory:///").await.unwrap();
+  assert_eq!(before.bsize, 4096);
+  assert_eq!(before.blocks, (1024 * 1024) / 4096);
+  assert_eq!(before.bfree, before.blocks);
+  assert_eq!(before.bavail, before.bfree);
+  assert_eq!(before.files, 100);
+  assert_eq!(before.ffree, 100);
+  let json = serde_json::to_value(before).unwrap();
+  assert_eq!(json["type"], 0);
+
+  fs.write_file("memory:///a.bin", vec![b'x'; 8192]).await.unwrap();
+  let after = fs.statfs("memory:///a.bin").await.unwrap();
+  assert_eq!(after.bfree, before.bfree - 2);
+  assert_eq!(after.bavail, after.bfree);
+  assert_eq!(after.ffree, before.ffree - 1);
+
+  assert_err!(fs.statfs("memory:///a.bin/").await, NotADirectory);
+  assert_err!(fs.statfs("memory:///missing.bin").await, NotFound);
+
+  fs.remove("memory:///a.bin").await.unwrap();
+  let freed = fs.statfs("memory:///").await.unwrap();
+  assert_eq!(freed.bfree, before.bfree);
+  assert_eq!(freed.ffree, before.ffree);
+
+  // Custom provider without statfs returns NotSupported.
+  struct NoStatFs;
+  impl FsProvider for NoStatFs {}
+  let fs2 = Fs::new();
+  let _g2 = fs2.mount("custom:", Arc::new(NoStatFs)).unwrap();
+  assert!(!NoStatFs.supported_ops().statfs);
+  assert_err!(fs2.statfs("custom:///a").await, NotSupported);
 }

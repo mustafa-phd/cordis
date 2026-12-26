@@ -190,15 +190,18 @@ where
   }
 }
 #[inline]
-pub(super) async fn run_with_timeout<T, F: Future<Output = T>>(timeout: Option<Duration>, fut: F) -> Result<T, Duration> {
-  let_or!(Some(dur) = timeout => return Ok(fut.await));
-  let mut fut = pin!(fut);
-  if let Some(val) = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+async fn poll_once_ready<T, F: Future<Output = T>>(fut: &mut std::pin::Pin<&mut F>) -> Option<T> {
+  std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
     std::task::Poll::Ready(val) => std::task::Poll::Ready(Some(val)),
     std::task::Poll::Pending => std::task::Poll::Ready(None),
   })
   .await
-  {
+}
+#[inline]
+pub(super) async fn run_with_timeout<T, F: Future<Output = T>>(timeout: Option<Duration>, fut: F) -> Result<T, Duration> {
+  let_or!(Some(dur) = timeout => return Ok(fut.await));
+  let mut fut = pin!(fut);
+  if let Some(val) = poll_once_ready(&mut fut).await {
     return Ok(val);
   }
   tokio::time::timeout(dur, fut).await.map_err(|_| dur)
@@ -235,12 +238,7 @@ pub(super) async fn race_disposed_inner<T, F: Future<Output = T>>(
     return Some(Err(dur));
   }
   let mut fut = pin!(fut);
-  if let Some(val) = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
-    std::task::Poll::Ready(val) => std::task::Poll::Ready(Some(val)),
-    std::task::Poll::Pending => std::task::Poll::Ready(None),
-  })
-  .await
-  {
+  if let Some(val) = poll_once_ready(&mut fut).await {
     return Some(Ok(val));
   }
   race_disposed_slow(disposed, dispose_tx, dispose_rx, timeout, fut).await

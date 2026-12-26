@@ -226,7 +226,9 @@ enum EventBatch {
 }
 #[inline]
 pub fn dispatch_event(topic: &str, payload: &[u8]) -> Result<(), String> {
-  bail_if!(!HAS_EVENTS.with(Cell::get), Ok(()));
+  if !HAS_EVENTS.with(Cell::get) {
+    return Ok(());
+  }
   let batch = with_state_ref(|state| match state.event_handlers.get(topic).map(Vec::as_slice) {
     None | Some([]) => EventBatch::Empty,
     Some([single]) => EventBatch::One(Rc::clone(single)),
