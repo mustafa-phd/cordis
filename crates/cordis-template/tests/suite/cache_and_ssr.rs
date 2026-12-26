@@ -123,7 +123,8 @@ async fn template_service_nested_components_scoping_monotonic_intercepts_and_cac
     "a\\b.cordis", "is not allowed within namespace `tenant_a`", "a\0b.cordis", "is not allowed within namespace `tenant_a`", ".", "is empty within namespace `tenant_a`", "",
     "is empty within namespace `tenant_a`",
   ]
-  .chunks_exact(2)
+  .as_chunks::<2>()
+  .0
   {
     assert_cache_err(call_path(&scoped_a, pair[0]), pair[1]);
   }
@@ -247,7 +248,7 @@ fn template_cache_o1_reattachment_and_consistent_read_snapshots() {
     b.wait();
     while !d.load(Ordering::Acquire) {
       let _ = s.render_context().unwrap();
-      assert!(s.render(&format!("ns{}/page.cordis", idx % 8), &props).unwrap().html.starts_with(&format!("<p>ns{}-v", idx % 8)));
+      assert!(s.render(format!("ns{}/page.cordis", idx % 8), &props).unwrap().html.starts_with(&format!("<p>ns{}-v", idx % 8)));
       idx = idx.wrapping_add(1);
     }
   }));
@@ -642,12 +643,10 @@ mod native {
       let sym_dir = TempDir::new("tpl-symlink");
       let (real_root, other_root, link_root) = (sym_dir.path().join("real"), sym_dir.path().join("other"), sym_dir.path().join("link"));
       let real_sub = real_root.join("sub");
-      (
-        std::fs::create_dir_all(&real_sub).unwrap(),
-        std::fs::create_dir_all(&other_root).unwrap(),
-        std::fs::write(real_sub.join("page.cordis"), "<p>v1</p>").unwrap(),
-        symlink(&real_root, &link_root).unwrap(),
-      );
+      std::fs::create_dir_all(&real_sub).unwrap();
+      std::fs::create_dir_all(&other_root).unwrap();
+      std::fs::write(real_sub.join("page.cordis"), "<p>v1</p>").unwrap();
+      symlink(&real_root, &link_root).unwrap();
       let canonical_root = std::fs::canonicalize(&real_root).unwrap();
       let (canonical_file, symlink_file, unrelated_file) = (canonical_root.join("sub/page.cordis"), link_root.join("sub/page.cordis"), other_root.join("keep.cordis"));
       let seed_sym = |c: &mut TemplateCache| {
@@ -799,14 +798,17 @@ mod native {
       use std::os::unix::fs::symlink;
       let tmp = TempDir::new("tpl-retarget");
       let (target_a, target_b, link) = (tmp.path().join("target_a"), tmp.path().join("target_b"), tmp.path().join("link"));
-      (std::fs::create_dir_all(&target_a).unwrap(), std::fs::create_dir_all(&target_b).unwrap(), symlink(&target_a, &link).unwrap());
+      std::fs::create_dir_all(&target_a).unwrap();
+      std::fs::create_dir_all(&target_b).unwrap();
+      symlink(&target_a, &link).unwrap();
       let (canon_a, canon_b, link_url) = (std::fs::canonicalize(&target_a).unwrap(), std::fs::canonicalize(&target_b).unwrap(), url::Url::from_directory_path(&link).unwrap());
       let (scache, watcher) = (Arc::new(RwLock::new(TemplateCache::new())), Arc::new(Watcher::new(link_url.clone(), WatchOptions::default())));
       let _tw = TemplateWatcher::attach(Arc::clone(&watcher), Arc::clone(&scache), None);
       scache.write().unwrap().compile_and_insert(link.join("a.cordis"), "<p>a</p>").unwrap();
       watcher.emit_event(WatchEvent { url: url::Url::from_file_path(canon_a.join("a.cordis")).unwrap(), kind: WatchEventKind::Modify });
       assert!(scache.read().unwrap().get_by_path(link.join("a.cordis")).is_none());
-      (std::fs::remove_file(&link).unwrap(), symlink(&target_b, &link).unwrap());
+      std::fs::remove_file(&link).unwrap();
+      symlink(&target_b, &link).unwrap();
       {
         let mut g = scache.write().unwrap();
         g.compile_and_insert(link.join("b.cordis"), "<p>b</p>").unwrap();
@@ -985,7 +987,8 @@ mod native {
       Arc::clone(&cache),
       TemplateWatchOptions::new().with_root_dir(&current).with_eviction(TemplateWatchEviction::Immediate),
     );
-    (std::fs::remove_file(&current).unwrap(), symlink(&v2, &current).unwrap());
+    std::fs::remove_file(&current).unwrap();
+    symlink(&v2, &current).unwrap();
     h.emit(url::Url::from_file_path(outside_canon.join("pages/home.cordis")).unwrap().as_str(), WatchEventKind::Modify);
     assert!(h.take_events().is_empty());
     assert_paths(&cache, &["pages/home.cordis"], &[]);
@@ -1011,12 +1014,12 @@ mod server {
   };
 
   fn mount_empty(ctx: &cordis_core::Context, pairs: &[&str]) {
-    pairs.chunks_exact(2).for_each(|p| {
+    pairs.as_chunks::<2>().0.iter().for_each(|p| {
       mount_template_route(ctx, p[0], p[1], |_| HashMap::new()).unwrap();
     });
   }
   fn mount_stream_empty(ctx: &cordis_core::Context, pairs: &[&str]) {
-    pairs.chunks_exact(2).for_each(|p| {
+    pairs.as_chunks::<2>().0.iter().for_each(|p| {
       mount_template_stream_route(ctx, p[0], p[1], |_| HashMap::new()).unwrap();
     });
   }

@@ -77,12 +77,12 @@ pub async fn render_all_modes(tpl: &CompiledTemplate, props: &HashMap<String, Te
   sync_html
 }
 pub fn register_templates(svc: &TemplateService, pairs: &[&str]) {
-  pairs.chunks_exact(2).for_each(|p| {
+  pairs.as_chunks::<2>().0.iter().for_each(|p| {
     svc.register_template(p[0], p[1]).unwrap();
   });
 }
 pub fn insert_templates(cache: &mut TemplateCache, pairs: &[&str]) {
-  pairs.chunks_exact(2).for_each(|p| {
+  pairs.as_chunks::<2>().0.iter().for_each(|p| {
     cache.compile_and_insert(p[0], p[1]).unwrap();
   });
 }

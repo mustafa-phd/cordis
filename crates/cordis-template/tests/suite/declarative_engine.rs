@@ -46,7 +46,7 @@ fn csv_zeros(n: usize) -> String {
   std::iter::repeat_n("0", n).collect::<Vec<_>>().join(",")
 }
 fn str_props(pairs: &[&str]) -> HashMap<String, TemplateValue> {
-  pairs.chunks_exact(2).map(|p| (p[0].to_owned(), TemplateValue::from(p[1]))).collect()
+  pairs.as_chunks::<2>().0.iter().map(|p| (p[0].to_owned(), TemplateValue::from(p[1]))).collect()
 }
 fn int_list(r: std::ops::Range<i64>) -> TemplateValue {
   TemplateValue::List(r.map(TemplateValue::Int).collect())
@@ -64,12 +64,12 @@ fn assert_alloc_err(res: Result<String, TemplateError>, expected: Option<usize>)
   assert!(matches!(res, Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if expected.is_none_or(|e| limit == e)), "got {res:?}");
 }
 async fn assert_all_modes_pairs(pairs: &[&str], p: &HashMap<String, TemplateValue>, ctx: &RenderContext) {
-  for pair in pairs.chunks_exact(2) {
+  for pair in pairs.as_chunks::<2>().0 {
     assert_eq!(render_all_modes(&compile(pair[0]), p, ctx).await, pair[1], "mismatch for `{}`", pair[0]);
   }
 }
 fn assert_parse_errs(pairs: &[&str]) {
-  for pair in pairs.chunks_exact(2) {
+  for pair in pairs.as_chunks::<2>().0 {
     assert_parse_err(pair[0], pair[1]);
   }
 }
@@ -190,7 +190,8 @@ async fn expressions_arithmetic_comparisons_frontmatter_and_numeric_formatting()
     "big1 > bigf", "true", "nan == nan", "false", "nan != nan", "true", "nan < 1", "false", "nan <= 1", "false", "nan > 1", "false", "nan >= 1", "false", "1 < 2 == true", "true",
     "1 + 2 == 3 && 4 > 2", "true",
   ]
-  .chunks_exact(2)
+  .as_chunks::<2>()
+  .0
   {
     assert_eq!(eval_expr_val(pair[0], &p).unwrap(), pair[1], "expr `{}`", pair[0]);
   }
@@ -293,7 +294,8 @@ fn budgets_fuel_depth_loops_alloc_comparisons_and_linear_scanning() {
   assert!(matches!(render("<Rec />", &HashMap::new(), &low_depth), Err(TemplateError::Render(_))));
   let (deep_a, deep_b) = (nested_map(40, 1.into()), nested_map(40, 1.into()));
   assert_depth_err(render("{a == b}", &props([("a", deep_a.clone()), ("b", deep_b.clone())]), &ctx_with_limits(|l| l.max_depth = 8)), Some(8));
-  (drop_value_iteratively(deep_a), drop_value_iteratively(deep_b));
+  drop_value_iteratively(deep_a);
+  drop_value_iteratively(deep_b);
   assert_alloc_err(render("<a href={u}>x</a>", &props([("u", format!("https://example.com/{}", "a".repeat(2048)).into())]), &ctx_with_limits(|l| l.max_allocations = 128)), None);
   for bad in ["a".repeat(DEFAULT_MAX_SOURCE_BYTES + 1), format!("<div title=\"{}\"></div>", "{a".repeat(4000))] {
     assert!(matches!(TemplateCompiler::new().compile(&bad), Err(TemplateError::Parse { .. })));
@@ -606,7 +608,9 @@ fn guarded_attr_fast_path_and_multipart_parity_and_budgets() {
     "---\nconst lv = v;\n---\n<input id={lv} name={lv} />", "---\nconst lv = v;\n---\n<input id=\"{''}{lv}\" name=\"{''}{lv}\" />", r#"{#each items as it}<input id={it.v} name={it.v} />{/each}"#,
     r#"{#each items as it}<input id="{""}{it.v}" name="{""}{it.v}" />{/each}"#, r#"<div id={v || ""}></div>"#, r#"<div id="{""}{v || ""}"></div>"#,
   ]
-  .chunks_exact(2)
+  .as_chunks::<2>()
+  .0
+  .iter()
   .map(|p| (compile(p[0]), compile(p[1])))
   .collect();
   let (empty, missing_field) = (HashMap::new(), props([("items", TemplateValue::List(vec![TemplateValue::Map(BTreeMap::new())]))]));
