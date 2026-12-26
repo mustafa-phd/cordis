@@ -91,14 +91,6 @@ pub fn parse_dev_shortcut(line: &str) -> Option<DevShortcut> {
     _ => None,
   }
 }
-pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
-  #[cfg(target_os = "macos")]
-  return ("open", vec![url.to_owned()]);
-  #[cfg(target_os = "windows")]
-  return ("cmd", vec!["/C".into(), "start".into(), String::new(), url.to_owned()]);
-  #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-  ("xdg-open", vec![url.to_owned()])
-}
 #[doc(hidden)]
 pub fn diff_plugin_specs(prev: &[ResolvedPluginBuild], next: &[ResolvedPluginBuild]) -> (bool, Vec<ResolvedPluginBuild>) {
   let mut prev_by_id: HashMap<&str, Vec<&ResolvedPluginBuild>> = HashMap::with_capacity(prev.len());
@@ -126,6 +118,14 @@ async fn refresh_dev_trust_store(
   )
   .await?;
   Ok(store.unwrap_or_default())
+}
+pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
+  #[cfg(target_os = "macos")]
+  return ("open", vec![url.to_owned()]);
+  #[cfg(target_os = "windows")]
+  return ("cmd", vec!["/C".into(), "start".into(), String::new(), url.to_owned()]);
+  #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+  ("xdg-open", vec![url.to_owned()])
 }
 pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
@@ -166,14 +166,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let mut extra_trust_keys = refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone()).await?;
   let (win, max_wait) = watch_debounce_window(opts.debounce_ms);
   let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &opts.config.path, opts.debounce_ms).await?;
-  let reload_spec = WatchReloadSpec {
-    config_path: opts.config.path.clone(),
-    build: opts.build.clone(),
-    env: opts.config.env.clone(),
-    base_process_env: base_process_env.clone(),
-    config_overrides: opts.config.config_overrides.clone(),
-    plugins: opts.plugins.clone(),
-  };
+  let (config_path, build, env, config_overrides, plugins) = (opts.config.path.clone(), opts.build.clone(), opts.config.env.clone(), opts.config.config_overrides.clone(), opts.plugins.clone());
+  let reload_spec = WatchReloadSpec { config_path, build, env, base_process_env: base_process_env.clone(), config_overrides, plugins };
   let reload_cfg = Arc::new(WatchReloadConfig::new(reload_spec, &fs, fs_debounce_ms, &tx, &overflow, "cordis dev"));
   tokio::pin!(shutdown);
   if !opts.skip_build && !specs.is_empty() {
@@ -605,22 +599,6 @@ async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, fs_deboun
     ws.push(w, unsub);
   }
 }
-async fn spawn_plugin_watchers(
-  fs: &Fs, specs: &[ResolvedPluginBuild], fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>,
-) -> crate::builder::BuildResult<EnvWatchGuard> {
-  let dirs: Vec<PathBuf> = specs.iter().map(|sp| sp.source_dir.clone()).collect();
-  let canonicals = tokio::task::spawn_blocking(move || dirs.into_iter().map(|d| std::fs::canonicalize(&d).ok()).collect::<Vec<_>>())
-    .await
-    .map_err(|e| crate::builder::bctx("canonicalize plugin watch dirs task failed", e))?;
-  let mut ws = EnvWatchGuard::new();
-  for (sp, canon) in specs.iter().zip(canonicals) {
-    if let Some(canon) = canon {
-      let filter = crate::builder::try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
-      push_dir_watcher(&mut ws, fs, &canon, fs_debounce_ms, filter, (tx, overflow), DevWatchEvent::Plugin(sp.id.clone())).await;
-    }
-  }
-  Ok(ws)
-}
 async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>) -> EnvWatchGuard {
   let mut ws = EnvWatchGuard::new();
   let cfg = Path::new(config_path);
@@ -652,7 +630,23 @@ async fn reload_dev_specs_with_env_on_watch_batch(
   }
   let (cp, bo, eo, pe, ov, pl) =
     (input.config_path.to_owned(), input.build_opts.clone(), input.env_opts.clone(), input.base_process_env.clone(), input.config_overrides.to_vec(), input.plugins_filter.to_vec());
-  Some(tokio::task::spawn_blocking(move || reload_dev_specs(&cp, &bo, &eo, &pe, &ov, &pl)).await.map_err(|e| crate::builder::bctx("reload dev specs task failed", e)).and_then(|r| r))
+  Some(crate::macros::blocking(move || reload_dev_specs(&cp, &bo, &eo, &pe, &ov, &pl), |e| crate::builder::bctx("reload dev specs task failed", e)).await)
+}
+async fn spawn_plugin_watchers(
+  fs: &Fs, specs: &[ResolvedPluginBuild], fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>,
+) -> crate::builder::BuildResult<EnvWatchGuard> {
+  let dirs: Vec<PathBuf> = specs.iter().map(|sp| sp.source_dir.clone()).collect();
+  let canonicals = tokio::task::spawn_blocking(move || dirs.into_iter().map(|d| std::fs::canonicalize(&d).ok()).collect::<Vec<_>>())
+    .await
+    .map_err(|e| crate::builder::bctx("canonicalize plugin watch dirs task failed", e))?;
+  let mut ws = EnvWatchGuard::new();
+  for (sp, canon) in specs.iter().zip(canonicals) {
+    if let Some(canon) = canon {
+      let filter = crate::builder::try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
+      push_dir_watcher(&mut ws, fs, &canon, fs_debounce_ms, filter, (tx, overflow), DevWatchEvent::Plugin(sp.id.clone())).await;
+    }
+  }
+  Ok(ws)
 }
 impl WatchReloadConfig {
   fns! { fn new(spec: WatchReloadSpec, fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str) -> Self { Self { spec, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix } } }

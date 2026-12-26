@@ -424,9 +424,6 @@ pub fn resolve_watched_env_paths(config_file_path: &Path, env_options: &EnvLoadO
   let dir = parent_dir_or_dot(config_file_path);
   resolve_cli_env_files(env_options, process_env).map_or_else(|_| Vec::new(), |cs| cs.into_iter().map(|c| resolve_relative_path(dir, c)).collect())
 }
-type WatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
-pub(crate) struct EnvWatchGuard(Vec<WatchHandle>);
-pub_structs! { #[derive(Default)] pub struct BootOptions<'a> { base_process_env: Option<&'a BTreeMap<String, String>>, preloaded_env: Option<&'a CliEnvResult>, extra_trust_keys: &'a [MlDsa65PublicKey] } }
 pub fn build_runtime_trust_store(trust_keys: &[String], extra_keys: &[MlDsa65PublicKey], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<Option<TrustStore>, String> {
   (!trust_keys.is_empty() || !extra_keys.is_empty())
     .then(|| {
@@ -436,6 +433,9 @@ pub fn build_runtime_trust_store(trust_keys: &[String], extra_keys: &[MlDsa65Pub
     })
     .transpose()
 }
+type WatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
+pub(crate) struct EnvWatchGuard(Vec<WatchHandle>);
+pub_structs! { #[derive(Default)] pub struct BootOptions<'a> { base_process_env: Option<&'a BTreeMap<String, String>>, preloaded_env: Option<&'a CliEnvResult>, extra_trust_keys: &'a [MlDsa65PublicKey] } }
 #[derive(Clone)]
 pub struct LiveEnvReader(LiveEnvMap);
 impl NativeRuntime {
@@ -582,19 +582,14 @@ impl NativeRuntime {
     let sink_logger = logger.clone();
     let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
       use cordis_package_wasm::WasmLogLevel::*;
-      emit_log(
-        &sink_logger,
-        plugin,
-        match level {
-          Error => 0,
-          Warn => 1,
-          Info => 2,
-          Debug => 3,
-          Trace => 4,
-        },
-        msg.to_owned(),
-        Vec::new(),
-      );
+      let lvl = match level {
+        Error => 0,
+        Warn => 1,
+        Info => 2,
+        Debug => 3,
+        Trace => 4,
+      };
+      emit_log(&sink_logger, plugin, lvl, msg.to_owned(), Vec::new());
     });
     #[cfg(any(feature = "http", feature = "server"))]
     let allow_loopback_http = config.allow_loopback_http;
@@ -662,7 +657,7 @@ impl NativeRuntime {
       let (env_opts, inc, le, er, lg) = (config.env.clone(), include.clone(), Arc::clone(&bridges.live_env), env_reload.clone(), logger.clone());
       spawn_env_watcher_task(rx, Arc::new(EnvWatchCtx { cfg_str, env_opts, penv, include: inc, live_env: le, env_reload: er, logger: lg }))
     });
-    let (ledger_out, lg) = (config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| resolve_relative_path(&base_dir, raw)), logger.clone());
+    let ledger_out = config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| resolve_relative_path(&base_dir, raw));
     Ok(Self {
       ctx,
       include,
@@ -671,7 +666,7 @@ impl NativeRuntime {
       env_reload,
       #[cfg(feature = "template")]
       template_services,
-      logger: lg,
+      logger: logger.clone(),
       ledger_out,
       kv_store_path,
       _fs_mount,
@@ -936,6 +931,21 @@ fns! {
   fn resolve_kv_store_path(kv_store: Option<&str>, base_dir: &Path, cfg_dir: &Path) -> Option<PathBuf> { match kv_store.map(str::trim).filter(|s| !s.is_empty()) { Some(raw) if raw.eq_ignore_ascii_case("memory") => None, Some(raw) => Some(resolve_relative_path(base_dir, raw)), None => Some(cfg_dir.join(".cordis").join("kv.postcard")) } }
   fn reg_sync<F: Fn(Context, Arc<ConfigValue>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(map: &ComponentMap, name: &'static str, f: F) { map.register(name, CoreComponent::with_config::<ConfigValue, _>(f).with_name(name)); }
 }
+async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<(Arc<Watcher>, Box<dyn FnOnce() + Send>)>, Option<mpsc::Receiver<()>>) {
+  if by_dir.is_empty() {
+    return (Vec::new(), None);
+  }
+  let ((tx, rx), mut handles) = (mpsc::channel::<()>(1), Vec::new());
+  for (dir, names) in by_dir {
+    let Ok(url) = Url::from_directory_path(&dir) else { continue };
+    let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| matches_env_watch_path(&names, rel, is_dir)));
+    if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }).await {
+      let tx_c = tx.clone();
+      handles.push((w.clone(), w.on_change(move |_| _ = tx_c.try_send(()))));
+    }
+  }
+  if handles.is_empty() { (Vec::new(), None) } else { (handles, Some(rx)) }
+}
 fn register_wasm_rpc_bridges(
   ctx: &Context, logger: &Logger, env_allow: &[String], variables_entries: &[(String, String)], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool,
   provide_default_http: bool,
@@ -949,19 +959,14 @@ fn register_wasm_rpc_bridges(
   let lt = logger.clone();
   let log_svc = wasm_bridges::logger_rpc_service_with_sink(move |e| {
     use cordis_package_wasm::wire::services::logger::LogLevel::*;
-    emit_log(
-      &lt,
-      &e.target,
-      match e.level {
-        Error => 0,
-        Warn => 1,
-        Info => 2,
-        Debug => 3,
-        Trace => 4,
-      },
-      e.message,
-      e.fields,
-    );
+    let lvl = match e.level {
+      Error => 0,
+      Warn => 1,
+      Info => 2,
+      Debug => 3,
+      Trace => 4,
+    };
+    emit_log(&lt, &e.target, lvl, e.message, e.fields);
   });
   pn(ctx, cordis_package_wasm::wire::services::SERVICE_LOGGER, log_svc)?;
   let er = Arc::clone(&live_env);
@@ -1039,21 +1044,6 @@ fn collect_confined_env_watch_targets(cfg_dir: &Path, env_options: &EnvLoadOptio
     }
   }
   (watched, by_dir)
-}
-async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<(Arc<Watcher>, Box<dyn FnOnce() + Send>)>, Option<mpsc::Receiver<()>>) {
-  if by_dir.is_empty() {
-    return (Vec::new(), None);
-  }
-  let ((tx, rx), mut handles) = (mpsc::channel::<()>(1), Vec::new());
-  for (dir, names) in by_dir {
-    let Ok(url) = Url::from_directory_path(&dir) else { continue };
-    let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| matches_env_watch_path(&names, rel, is_dir)));
-    if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }).await {
-      let tx_c = tx.clone();
-      handles.push((w.clone(), w.on_change(move |_| _ = tx_c.try_send(()))));
-    }
-  }
-  if handles.is_empty() { (Vec::new(), None) } else { (handles, Some(rx)) }
 }
 fn spawn_env_watcher_task(rx: mpsc::Receiver<()>, w: Arc<EnvWatchCtx>) -> JoinHandle<()> {
   tokio::spawn(async move {

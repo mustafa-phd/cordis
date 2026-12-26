@@ -558,7 +558,10 @@ fn find_obj_key_idx(obj: &ConfigObject, seg: &str) -> Option<usize> {
 fn apply_origin_leaf(origins: &mut Option<OriginTrack<'_>>, pos_path: &mut Vec<PathSegment>, prev: Option<&ConfigValue>, value: &ConfigValue) {
   if let Some(o) = origins.as_mut() {
     if let Some(old) = prev {
-      walk_origin_paths(old, pos_path, true, &mut |p| _ = (o.file_origins.remove(p), o.env_origins.remove(p)));
+      walk_origin_paths(old, pos_path, true, &mut |p| {
+        o.file_origins.remove(p);
+        o.env_origins.remove(p);
+      });
     }
     record_leaf_origins(value, pos_path, o.source, o.file_origins);
   }
@@ -566,7 +569,10 @@ fn apply_origin_leaf(origins: &mut Option<OriginTrack<'_>>, pos_path: &mut Vec<P
 fn format_canonical_path(decl_id: &str, keys: &[String]) -> String {
   let mut out = String::with_capacity(decl_id.len() + keys.iter().map(|k| k.len() + 1).sum::<usize>());
   out.push_str(decl_id);
-  keys.iter().for_each(|k| (out.push('.'), out.push_str(k)).0);
+  for k in keys {
+    out.push('.');
+    out.push_str(k);
+  }
   out
 }
 fn is_numeric_index_collision(id: &str, idx: usize, len: usize) -> bool {

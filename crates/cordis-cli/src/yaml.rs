@@ -50,239 +50,7 @@ fn is_plain_str_key(s: &str) -> bool {
   s.as_bytes().first().is_some_and(|b| !matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'~'))
     && (s.len() > 5 || !matches!(s, "null" | "Null" | "NULL" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE"))
 }
-#[inline]
-fn is_seq_item(s: &str) -> bool {
-  s == "-" || s.starts_with("- ")
-}
-fn parse_yaml_fast(content: &str) -> Option<ParsedDocument> {
-  if content.is_empty() {
-    return Some(ParsedDocument { value: ConfigValue::Null, errors: Vec::new(), root_pos: None });
-  }
-  let mut lines: Vec<(usize, &str, usize, usize)> = Vec::with_capacity((content.len() / 24).clamp(8, 256));
-  for (i, raw) in content.split('\n').enumerate() {
-    let line = raw.strip_suffix('\r').unwrap_or(raw);
-    let trimmed = line.trim_start_matches(' ');
-    let ind = line.len() - trimmed.len();
-    if trimmed.starts_with('\t') {
-      return None;
-    }
-    let s = trimmed.trim_end_matches([' ', '\t']);
-    if !s.is_empty() && !s.starts_with('#') {
-      if ind == 0 && (matches!(s, "---" | "...") || s.starts_with("--- ") || s.starts_with("... ") || s.starts_with('%')) {
-        return None;
-      }
-      lines.push((ind, s, i + 1, ind + 1));
-    }
-  }
-  if lines.is_empty() {
-    return Some(ParsedDocument { value: ConfigValue::Null, errors: Vec::new(), root_pos: None });
-  }
-  fn strip_comment(s: &str) -> Option<&str> {
-    if !s.as_bytes().contains(&b'#') {
-      return Some(s);
-    }
-    let (b, mut sq, mut dq, mut i) = (s.as_bytes(), false, false, 0);
-    while i < b.len() {
-      match b[i] {
-        b'\\' if dq => i += 2,
-        b'\'' if !dq => (sq = !sq, i += 1).0,
-        b'"' if !sq => (dq = !dq, i += 1).0,
-        b'#' if !sq && !dq && (i == 0 || matches!(b[i - 1], b' ' | b'\t')) => return Some(s[..i].trim_end_matches([' ', '\t'])),
-        _ => i += 1,
-      }
-    }
-    (!sq && !dq).then_some(s)
-  }
-  fn parse_quoted(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    if b.len() < 2 || b[0] != b[b.len() - 1] || !matches!(b[0], b'\'' | b'"') {
-      return None;
-    }
-    let (inner, ib) = (&s[1..b.len() - 1], &b[1..b.len() - 1]);
-    if b[0] == b'\'' {
-      return (!ib.contains(&b'\'')).then(|| inner.to_owned());
-    }
-    if !ib.contains(&b'\\') && !ib.contains(&b'"') {
-      return Some(inner.to_owned());
-    }
-    let (mut out, mut i) = (String::with_capacity(inner.len()), 0);
-    while i < ib.len() {
-      match ib[i] {
-        b'"' => return None,
-        b'\\' => {
-          out.push(match *ib.get(i + 1)? {
-            b'"' => '"',
-            b'\\' => '\\',
-            b'/' => '/',
-            b'n' => '\n',
-            b'r' => '\r',
-            b't' => '\t',
-            b'b' => '\x08',
-            b'f' => '\x0c',
-            _ => return None,
-          });
-          i += 2;
-        }
-        _ => {
-          let start = i;
-          i += 1;
-          while i < ib.len() && !matches!(ib[i], b'\\' | b'"') {
-            i += 1;
-          }
-          out.push_str(&inner[start..i]);
-        }
-      }
-    }
-    Some(out)
-  }
-  #[inline]
-  fn dec(b: &mut usize) -> Option<()> {
-    *b = b.checked_sub(1)?;
-    Some(())
-  }
-  fn parse_scalar_val(s: &str, budget: &mut usize) -> Option<ConfigValue> {
-    dec(budget)?;
-    if s.is_empty() {
-      return Some(ConfigValue::Null);
-    }
-    match s.as_bytes()[0] {
-      b'\'' | b'"' => Some(ConfigValue::String(parse_quoted(s)?)),
-      b'[' if s == "[]" => Some(ConfigValue::Array(Vec::new())),
-      b'{' if s == "{}" => Some(ConfigValue::Object(ConfigObject::new())),
-      b'&' | b'*' | b'!' | b'|' | b'>' | b'?' | b'[' | b'{' | b'%' | b'@' | b'`' => None,
-      _ => {
-        let b = s.as_bytes();
-        (!b.iter().enumerate().any(|(i, &c)| matches!(c, b'[' | b']' | b'{' | b'}') || (c == b':' && b.get(i + 1).is_none_or(|&n| matches!(n, b' ' | b'\t'))))).then(|| parse_scalar(s, true))
-      }
-    }
-  }
-  fn split_kv(s: &str) -> Option<(String, &str)> {
-    let b = s.as_bytes();
-    if b.is_empty() || matches!(b[0], b'&' | b'*' | b'!' | b'?' | b'[' | b'{' | b'-') {
-      return None;
-    }
-    if matches!(b[0], b'\'' | b'"') {
-      let (q, mut i) = (b[0], 1);
-      while i < b.len() {
-        if (q == b'"' && b[i] == b'\\') || (q == b'\'' && b[i] == b'\'' && b.get(i + 1) == Some(&b'\'')) {
-          i += 2;
-        } else if b[i] == q {
-          let rest = s[i + 1..].trim_start_matches([' ', '\t']).strip_prefix(':')?;
-          return (rest.is_empty() || matches!(rest.as_bytes()[0], b' ' | b'\t')).then(|| Some((parse_quoted(&s[..=i])?, rest.trim_start_matches([' ', '\t'])))).flatten();
-        } else {
-          i += 1;
-        }
-      }
-      return None;
-    }
-    for (i, &c) in b.iter().enumerate() {
-      match c {
-        b':' if b.get(i + 1).is_none_or(|&n| matches!(n, b' ' | b'\t')) => {
-          let key = s[..i].trim_end_matches([' ', '\t']);
-          if key.is_empty() || key == "<<" {
-            return None;
-          }
-          let key_str = if is_plain_str_key(key) { key.to_owned() } else { scalar_key(parse_scalar(key, true)).0 };
-          return Some((key_str, s[i + 1..].trim_start_matches([' ', '\t'])));
-        }
-        b'[' | b']' | b'{' | b'}' | b',' => return None,
-        b'#' if i == 0 || matches!(b[i - 1], b' ' | b'\t') => return None,
-        _ => {}
-      }
-    }
-    None
-  }
-  fn parse_map(lines: &[(usize, &str, usize, usize)], idx: &mut usize, map_ind: usize, first_k: String, first_v: &str, depth: usize, budget: &mut usize) -> Option<ConfigValue> {
-    if depth >= MAX_EVAL_DEPTH {
-      return None;
-    }
-    dec(budget)?;
-    let mut entries = Vec::with_capacity(4);
-    entries.push((first_k, parse_map_val(lines, idx, map_ind, first_v, depth + 1, budget)?));
-    while let Some(&(ind, s, _, _)) = lines.get(*idx) {
-      if ind < map_ind {
-        break;
-      }
-      if ind != map_ind {
-        return None;
-      }
-      let (k, v_rest) = split_kv(s)?;
-      *idx += 1;
-      entries.push((k, parse_map_val(lines, idx, map_ind, v_rest, depth + 1, budget)?));
-    }
-    Some(ConfigValue::Object(ConfigObject::from_entries(entries)))
-  }
-  fn parse_map_val(lines: &[(usize, &str, usize, usize)], idx: &mut usize, map_ind: usize, v_rest: &str, depth: usize, budget: &mut usize) -> Option<ConfigValue> {
-    let cleaned = strip_comment(v_rest)?;
-    if cleaned.is_empty() {
-      if let Some(&(ni, ns, _, _)) = lines.get(*idx)
-        && (ni > map_ind || (ni == map_ind && is_seq_item(ns)))
-      {
-        return parse_node(lines, idx, ni, depth, budget);
-      }
-      dec(budget)?;
-      Some(ConfigValue::Null)
-    } else if lines.get(*idx).is_some_and(|l| l.0 > map_ind) {
-      None
-    } else {
-      parse_scalar_val(cleaned, budget)
-    }
-  }
-  fn parse_node(lines: &[(usize, &str, usize, usize)], idx: &mut usize, min_ind: usize, depth: usize, budget: &mut usize) -> Option<ConfigValue> {
-    let &(ind, s, _, _) = lines.get(*idx)?;
-    if depth >= MAX_EVAL_DEPTH || ind < min_ind {
-      return None;
-    }
-    if is_seq_item(s) {
-      dec(budget)?;
-      let mut items = Vec::new();
-      while let Some(&(li, ls, _, _)) = lines.get(*idx) {
-        if li < ind {
-          break;
-        }
-        if li != ind || !is_seq_item(ls) {
-          return None;
-        }
-        *idx += 1;
-        let rest_raw = ls.get(2..).unwrap_or("");
-        let rest_trimmed = rest_raw.trim_start_matches([' ', '\t']);
-        let item_col = ind + 2 + (rest_raw.len() - rest_trimmed.len());
-        let rest = strip_comment(rest_trimmed)?;
-        let item = if rest.is_empty() {
-          if lines.get(*idx).is_some_and(|l| l.0 > ind) {
-            parse_node(lines, idx, ind + 1, depth + 1, budget)?
-          } else {
-            dec(budget)?;
-            ConfigValue::Null
-          }
-        } else if is_seq_item(rest) {
-          return None;
-        } else if let Some((k, v_rest)) = split_kv(rest) {
-          parse_map(lines, idx, item_col, k, v_rest, depth + 1, budget)?
-        } else if lines.get(*idx).is_some_and(|l| l.0 > ind) {
-          return None;
-        } else {
-          parse_scalar_val(rest, budget)?
-        };
-        items.push(item);
-      }
-      Some(ConfigValue::Array(items))
-    } else if let Some((k, v_rest)) = split_kv(s) {
-      *idx += 1;
-      parse_map(lines, idx, ind, k, v_rest, depth, budget)
-    } else {
-      *idx += 1;
-      parse_scalar_val(strip_comment(s)?.trim(), budget)
-    }
-  }
-  let (root_pos, mut idx, mut budget) = (Some((lines[0].2, lines[0].3)), 0usize, MAX_EVAL_NODES);
-  let value = parse_node(&lines, &mut idx, 0, 0, &mut budget)?;
-  (idx == lines.len()).then_some(ParsedDocument { value, errors: Vec::new(), root_pos })
-}
 pub fn parse_yaml(content: &str) -> ParsedDocument {
-  if let Some(doc) = parse_yaml_fast(content) {
-    return doc;
-  }
   let (mut errors, mut stack, mut anchors) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, (ConfigValue, usize)>::default());
   let (mut root, mut root_pos, mut budget) = (None, None, MAX_EVAL_NODES);
   let lim_err = |span| YamlError::at(format!("YAML node limit exceeded (max {MAX_EVAL_NODES})"), span);
@@ -386,13 +154,17 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
 }
 // ── Mode overlays & patching ────────────────────────────────────────────────
 pub fn validate_mode_name(mode: &str) -> Result<&str, InvalidModeError> {
-  let trimmed = mode.trim();
-  let reason = match () {
-    _ if mode.contains('\0') => "mode name cannot contain null bytes",
-    _ if mode.contains(['/', '\\']) => "mode name cannot contain path separators",
-    _ if trimmed.is_empty() => "mode name cannot be empty",
-    _ if trimmed == "." || trimmed == ".." || trimmed.contains("..") => "mode name cannot contain '..' segments",
-    _ => return Ok(trimmed),
+  let t = mode.trim();
+  let reason = if mode.contains('\0') {
+    "mode name cannot contain null bytes"
+  } else if mode.contains(['/', '\\']) {
+    "mode name cannot contain path separators"
+  } else if t.is_empty() {
+    "mode name cannot be empty"
+  } else if t == "." || t == ".." || t.contains("..") {
+    "mode name cannot contain '..' segments"
+  } else {
+    return Ok(t);
   };
   Err(InvalidModeError { mode: mode.to_owned(), reason: reason.to_owned() })
 }
@@ -600,8 +372,8 @@ fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
 fn scalar_key(val: ConfigValue) -> (String, bool) {
   match val {
     ConfigValue::String(s) => {
-      let is_merge = s == "<<";
-      (s, is_merge)
+      let m = s == "<<";
+      (s, m)
     }
     ConfigValue::Int(i) => {
       let mut s = String::with_capacity(20);
@@ -615,15 +387,21 @@ fn scalar_key(val: ConfigValue) -> (String, bool) {
 }
 fn apply_merge(target: &mut ConfigObject, val: &ConfigValue) {
   let mut merge = |map: &ConfigObject| {
-    map.iter().for_each(|(k, v)| {
+    for (k, v) in map {
       if !target.contains_key(k.as_str()) {
         target.insert(k.clone(), v.clone());
       }
-    })
+    }
   };
   match val {
     ConfigValue::Object(m) => merge(m),
-    ConfigValue::Array(items) => items.iter().filter_map(ConfigValue::as_object_ref).for_each(merge),
+    ConfigValue::Array(items) => {
+      for item in items {
+        if let Some(m) = item.as_object_ref() {
+          merge(m);
+        }
+      }
+    }
     _ => {}
   }
 }
@@ -663,7 +441,9 @@ pub(crate) fn parse_top_level_array(filename: &str, content: &str) -> Result<Vec
   let mut doc = parse_yaml(content);
   let fname = (!filename.is_empty()).then(|| filename.to_owned());
   if !doc.errors.is_empty() {
-    doc.errors.iter_mut().for_each(|e| e.filename = fname.clone());
+    for e in &mut doc.errors {
+      e.filename = fname.clone();
+    }
     return Err(doc.errors);
   }
   match doc.value {
@@ -746,8 +526,7 @@ fn push_indent(out: &mut String, mut n: usize) {
   }
 }
 const fn ascii_mask(bytes: &[u8]) -> u128 {
-  let mut m = 0u128;
-  let mut i = 0;
+  let (mut m, mut i) = (0u128, 0);
   while i < bytes.len() {
     m |= 1u128 << bytes[i];
     i += 1;
@@ -787,7 +566,9 @@ fn write_yaml_quoted(out: &mut String, s: &str) {
     if c >= 128 || ((QUOTE_ESC_MASK >> c) & 1) == 0 {
       continue;
     }
-    (lit < i).then(|| out.push_str(&s[lit..i]));
+    if lit < i {
+      out.push_str(&s[lit..i]);
+    }
     match c {
       b'"' => out.push_str("\\\""),
       b'\\' => out.push_str("\\\\"),
@@ -804,7 +585,9 @@ fn write_yaml_quoted(out: &mut String, s: &str) {
     }
     lit = i + 1;
   }
-  (lit < b.len()).then(|| out.push_str(&s[lit..]));
+  if lit < b.len() {
+    out.push_str(&s[lit..]);
+  }
   out.push('"');
 }
 #[inline]
@@ -845,7 +628,12 @@ fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: u
     return;
   }
   match val {
-    ConfigValue::Object(es) if !es.is_empty() => es.iter().for_each(|(k, v)| (push_indent(out, indent), write_yaml_kv(out, k, v, indent + 2, depth)).0),
+    ConfigValue::Object(es) if !es.is_empty() => {
+      for (k, v) in es {
+        push_indent(out, indent);
+        write_yaml_kv(out, k, v, indent + 2, depth);
+      }
+    }
     ConfigValue::Array(xs) if !xs.is_empty() => {
       for item in xs {
         match item {
@@ -858,11 +646,24 @@ fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: u
               write_yaml_kv(out, k, v, indent + 4, depth);
             }
           }
-          ConfigValue::Array(a) if !a.is_empty() => (push_indent(out, indent), out.push_str("-\n"), write_yaml_depth(out, item, indent + 2, depth + 1)).0,
-          _ => (push_indent(out, indent), out.push_str("- "), write_yaml_inline(out, item), out.push('\n')).0,
+          ConfigValue::Array(a) if !a.is_empty() => {
+            push_indent(out, indent);
+            out.push_str("-\n");
+            write_yaml_depth(out, item, indent + 2, depth + 1);
+          }
+          _ => {
+            push_indent(out, indent);
+            out.push_str("- ");
+            write_yaml_inline(out, item);
+            out.push('\n');
+          }
         }
       }
     }
-    _ => (push_indent(out, indent), write_yaml_inline(out, val), out.push('\n')).0,
+    _ => {
+      push_indent(out, indent);
+      write_yaml_inline(out, val);
+      out.push('\n');
+    }
   }
 }

@@ -84,6 +84,20 @@ fn encode_payload(message: &IpcMessage, max: usize) -> Result<([u8; FRAME_HEADER
   check_len(len, max)?;
   Ok((u32::try_from(len).map_err(|_| IpcError::FrameTooLarge { len, max })?.to_be_bytes(), payload))
 }
+fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
+  match len {
+    0 => Err(IpcError::EmptyFrame),
+    n if n > max => Err(IpcError::FrameTooLarge { len: n, max }),
+    _ => Ok(()),
+  }
+}
+pub fn bind_unix_listener(socket_path: &Path) -> std::io::Result<UnixListener> {
+  let _ = std::fs::remove_file(socket_path);
+  let listener = UnixListener::bind(socket_path)?;
+  #[cfg(unix)]
+  std::fs::set_permissions(socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+  Ok(listener)
+}
 fns! {
   pub fn encode_frame(message: &IpcMessage, max: usize) -> Result<Vec<u8>, IpcError> { let (hdr, payload) = encode_payload(message, max)?; Ok([hdr.as_slice(), &payload].concat()) }
   impl WorkerExitStatus { fn resolved_exit_code(&self, ensure_non_zero: bool) -> i32 { let c = self.code.or_else(|| self.signal.map(SignalKind::exit_code)).unwrap_or(1); if ensure_non_zero && c == 0 { 1 } else { c } } }
@@ -219,13 +233,6 @@ pub fn create_private_socket_dir() -> std::io::Result<PathBuf> {
     }
   }
   Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "failed to create unique private socket directory"))
-}
-pub fn bind_unix_listener(socket_path: &Path) -> std::io::Result<UnixListener> {
-  let _ = std::fs::remove_file(socket_path);
-  let listener = UnixListener::bind(socket_path)?;
-  #[cfg(unix)]
-  std::fs::set_permissions(socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-  Ok(listener)
 }
 impl Supervisor {
   fns! {
@@ -383,13 +390,6 @@ impl Supervisor {
     };
     sock_dir_guard.cleanup_async().await;
     Ok(outcome)
-  }
-}
-fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
-  match len {
-    0 => Err(IpcError::EmptyFrame),
-    n if n > max => Err(IpcError::FrameTooLarge { len: n, max }),
-    _ => Ok(()),
   }
 }
 fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {

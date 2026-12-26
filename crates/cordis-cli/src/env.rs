@@ -636,24 +636,6 @@ mod rt_fs {
       _ => EnvError::Io(if e.to_string().starts_with(&format!("{d}: ")) { e.to_string() } else { format!("{d}: {e}") }),
     }
   }
-  impl FileReader for FsFileReader {
-    fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-      ensure(!path.as_bytes().contains(&0), || EnvError::PermissionDenied(format!("{path}: path contains NUL byte")))?;
-      let rel = std::path::Path::new(path);
-      ensure(!has_traversal_or_abs(rel), || EnvError::PermissionDenied(format!("{path}: path escapes base directory")))?;
-      let full = self.base_dir.join(rel);
-      let owned;
-      let anchor = match &self.anchor {
-        Some(dir) => dir.as_ref(),
-        None => {
-          owned = open_dir_leaf_nofollow(&self.base_dir).map_err(|e| map_env_io(e, &full))?;
-          &owned
-        }
-      };
-      read_bounded_string_in_dir(anchor, rel, &full, DEFAULT_MAX_ENV_FILE_BYTES)
-        .map_err(|e| if is_symlink_io_error(&e, anchor, rel) { EnvError::PermissionDenied(format!("{}: symlink rejected", full.display())) } else { map_env_io(e, &full) })
-    }
-  }
   pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
     if opts.env_files.is_empty() {
       return try_resolve_env_files(&build_env_config(opts), penv);
@@ -683,13 +665,31 @@ mod rt_fs {
     let loaded = load_env_from_files(reader, penv, &files, !opts.env_files.is_empty(), &cfg)?;
     Ok(CliEnvResult { loaded, disabled: false, mode })
   }
-  struct ExplicitCliEnvReader(std::path::PathBuf);
   pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>) -> Result<CliEnvResult, EnvError> {
     let env = penv.map_or_else(|| Cow::Owned(std::env::vars().collect()), Cow::Borrowed);
     let base_dir =
       cordis_fs::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf);
     if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), &env, opts) } else { load_cli_env_with_reader(&FsFileReader::new(base_dir), &env, opts) }
   }
+  impl FileReader for FsFileReader {
+    fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
+      ensure(!path.as_bytes().contains(&0), || EnvError::PermissionDenied(format!("{path}: path contains NUL byte")))?;
+      let rel = std::path::Path::new(path);
+      ensure(!has_traversal_or_abs(rel), || EnvError::PermissionDenied(format!("{path}: path escapes base directory")))?;
+      let full = self.base_dir.join(rel);
+      let owned;
+      let anchor = match &self.anchor {
+        Some(dir) => dir.as_ref(),
+        None => {
+          owned = open_dir_leaf_nofollow(&self.base_dir).map_err(|e| map_env_io(e, &full))?;
+          &owned
+        }
+      };
+      read_bounded_string_in_dir(anchor, rel, &full, DEFAULT_MAX_ENV_FILE_BYTES)
+        .map_err(|e| if is_symlink_io_error(&e, anchor, rel) { EnvError::PermissionDenied(format!("{}: symlink rejected", full.display())) } else { map_env_io(e, &full) })
+    }
+  }
+  struct ExplicitCliEnvReader(std::path::PathBuf);
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use rt_fs::*;
