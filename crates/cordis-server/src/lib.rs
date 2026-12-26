@@ -12,9 +12,7 @@ use std::{
 };
 
 macro_rules! impl_from {
-  ($($src:ty => $dst:ty : |$v:ident| $body:expr);* $(;)?) => {
-    $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })*
-  };
+  ($($src:ty => $dst:ty : |$v:ident| $body:expr);* $(;)?) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })* };
 }
 macro_rules! impl_delegators {
   ($($(#[$m:meta])* $vis:vis fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? $(where [$($w:tt)*])? => $body:expr;)*) => {
@@ -64,8 +62,8 @@ pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [
   use std::io::Write;
   let mut cur = std::io::Cursor::new(&mut buf[..]);
   let _ = write!(cur, "{val}");
-  let len = cur.position() as usize;
-  &buf[..len]
+  let n = cur.position() as usize;
+  &buf[..n]
 }
 
 pub use events::*;
@@ -102,41 +100,31 @@ pub use wasm::{WasmHttpHandler, WasmPluginHandler};
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::{SchemaType, value::ConfigValue};
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let s = SchemaType::string;
-    let u0 = || SchemaType::integer_range(Some(0), None);
-    let port = || SchemaType::integer_range(Some(0), Some(65535));
-    let any = || SchemaType::object().lenient().build();
+    let (s, u0, port, any) = (SchemaType::string, || SchemaType::integer_range(Some(0), None), || SchemaType::integer_range(Some(0), Some(65535)), || SchemaType::object().lenient().build());
     let body_limit = SchemaType::union([SchemaType::object().required_field("Bytes", u0()).build(), SchemaType::one_of(["Unlimited"])]);
-    let mut b = SchemaType::object()
-      .field_with_default("host", s(), ConfigValue::String("127.0.0.1".into()))
-      .with_description("Bind host address")
-      .field("port", port(), false)
-      .with_description("Bind TCP port")
-      .field("max_port", port().optional(), false)
-      .with_description("Upper port bound for fallback")
-      .field("public_url", s().optional(), false)
-      .with_description("Externally visible base URL")
-      .field("body_limit", body_limit, false)
-      .with_description("Maximum request body size")
-      .field("force_close_connections", SchemaType::one_of(["Idle", "Force"]), false)
-      .with_description("Connection close policy on shutdown")
-      .field("return_503_on_closing", SchemaType::Boolean, false)
-      .with_description("Return HTTP 503 while shutting down")
-      .field("close_timeout_ms", u0().optional(), false)
-      .field("workers", SchemaType::integer_range(Some(1), None).optional(), false)
-      .with_description("HTTP worker thread count")
-      .field("compression", any(), false)
-      .with_description("Response compression settings")
-      .field("request_decompression", any(), false)
-      .with_description("Incoming request decompression settings")
-      .field("security_headers", any(), false)
-      .with_description("HTTP security response header policy")
-      .field("tls", any().optional(), false)
-      .with_description("TLS certificate and key configuration")
-      .field("request_id_header", s().optional(), false)
-      .field("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), false)
-      .field("expose_internal_errors", SchemaType::Boolean, false)
-      .with_description("Include internal error details in HTTP 500 responses");
+    let mut b = SchemaType::object().field_with_default("host", s(), ConfigValue::String("127.0.0.1".into())).with_description("Bind host address");
+    for (k, ty, desc) in [
+      ("port", port(), Some("Bind TCP port")),
+      ("max_port", port().optional(), Some("Upper port bound for fallback")),
+      ("public_url", s().optional(), Some("Externally visible base URL")),
+      ("body_limit", body_limit, Some("Maximum request body size")),
+      ("force_close_connections", SchemaType::one_of(["Idle", "Force"]), Some("Connection close policy on shutdown")),
+      ("return_503_on_closing", SchemaType::Boolean, Some("Return HTTP 503 while shutting down")),
+      ("close_timeout_ms", u0().optional(), None),
+      ("workers", SchemaType::integer_range(Some(1), None).optional(), Some("HTTP worker thread count")),
+      ("compression", any(), Some("Response compression settings")),
+      ("request_decompression", any(), Some("Incoming request decompression settings")),
+      ("security_headers", any(), Some("HTTP security response header policy")),
+      ("tls", any().optional(), Some("TLS certificate and key configuration")),
+      ("request_id_header", s().optional(), None),
+      ("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), None),
+      ("expose_internal_errors", SchemaType::Boolean, Some("Include internal error details in HTTP 500 responses")),
+    ] {
+      b = b.field(k, ty, false);
+      if let Some(d) = desc {
+        b = b.with_description(d);
+      }
+    }
     for k in ["keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"] {
       b = b.field(k, u0(), false);
     }

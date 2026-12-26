@@ -31,7 +31,6 @@ macro_rules! static_ct {
     }
   }};
 }
-
 const CT_TEXT_PLAIN: StaticCt = static_ct!("text/plain; charset=utf-8");
 const CT_TEXT_HTML: StaticCt = static_ct!("text/html; charset=utf-8");
 #[cfg(feature = "json")]
@@ -91,17 +90,9 @@ pub struct HttpResponseData {
 impl HttpResponseData {
   impl_delegators! {
     pub fn new(status: u16, body: impl Into<Bytes>) -> Self => Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false };
-    pub fn text(status: u16, text: impl Into<String>) -> Self => {
-      let mut r = Self::new(status, text.into().into_bytes());
-      set_static_ct(&mut r.headers, CT_TEXT_PLAIN, true);
-      r
-    };
+    pub fn text(status: u16, text: impl Into<String>) -> Self => { let mut r = Self::new(status, text.into().into_bytes()); set_static_ct(&mut r.headers, CT_TEXT_PLAIN, true); r };
     #[cfg(feature = "json")]
-    pub fn json[T: Serialize + ?Sized](status: u16, value: &T) -> Res<Self> => {
-      let mut r = Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?);
-      set_static_ct(&mut r.headers, CT_JSON, true);
-      Ok(r)
-    };
+    pub fn json[T: Serialize + ?Sized](status: u16, value: &T) -> Res<Self> => { let mut r = Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?); set_static_ct(&mut r.headers, CT_JSON, true); Ok(r) };
     pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.headers.set_sanitized(k.as_ref(), &v.into()); self };
     pub fn body_bytes(&self) -> Option<&[u8]> => self.body.as_bytes();
     #[cfg(not(target_arch = "wasm32"))]
@@ -164,6 +155,11 @@ impl ResponseInner {
     self.native = nb;
     self.finalized = true;
   }
+  fn take_data(&mut self) -> HttpResponseData {
+    self.finalized = true;
+    let st = self.data.status;
+    std::mem::replace(&mut self.data, HttpResponseData::new(st, Bytes::new()))
+  }
 }
 
 #[derive(Clone)]
@@ -181,7 +177,6 @@ impl Response {
     pub fn status(&self, s: u16) -> &Self => { lock(&self.inner).data.set_status(s); self };
     pub fn status_code(&self) -> u16 => lock(&self.inner).data.status;
     pub fn status_text(&self) -> String => { let g = lock(&self.inner); g.data.status_text.as_deref().unwrap_or_else(|| crate::protocol::default_status_message(g.data.status)).to_owned() };
-    /// Sets a custom HTTP reason phrase (sanitized to strip CR/LF and control bytes).
     pub fn set_status_text(&self, text: impl Into<String>) -> &Self => { lock(&self.inner).data.status_text = sanitize_status_text(text.into()); self };
     pub fn header(&self, name: impl AsRef<str>) -> Option<String> => lock(&self.inner).data.headers.get_joined(name.as_ref()).map(Cow::into_owned);
     pub fn has_header(&self, name: impl AsRef<str>) -> bool => lock(&self.inner).data.headers.has(name.as_ref());
@@ -191,20 +186,14 @@ impl Response {
     pub fn with_headers(&self, f: impl FnOnce(&mut Headers)) -> &Self => { f(&mut lock(&self.inner).data.headers); self };
     pub(crate) fn with_data(&self, f: impl FnOnce(&mut HttpResponseData, &mut bool)) -> &Self => {
       let mut g = lock(&self.inner);
-      #[cfg(not(target_arch = "wasm32"))]
-      { g.native = None; }
+      #[cfg(not(target_arch = "wasm32"))] { g.native = None; }
       let ResponseInner { data, finalized, .. } = &mut *g;
       f(data, finalized);
       self
     };
     pub fn is_finalized(&self) -> bool => lock(&self.inner).finalized;
     fn finish(&self, body: FinalizedBody) -> &Self => self.with_data(|d, fin| (d.body, *fin) = (body, true));
-    fn finish_with_ct(&self, ct: StaticCt, overwrite_ct: bool, b: Vec<u8>) -> &Self => {
-      let mut g = lock(&self.inner);
-      set_static_ct(&mut g.data.headers, ct, overwrite_ct);
-      g.set_vec(b);
-      self
-    };
+    fn finish_with_ct(&self, ct: StaticCt, overwrite_ct: bool, b: Vec<u8>) -> &Self => { let mut g = lock(&self.inner); set_static_ct(&mut g.data.headers, ct, overwrite_ct); g.set_vec(b); self };
     pub(crate) fn finish_empty(&self, status: u16, f: impl FnOnce(&mut Headers)) -> &Self => self.with_data(|d, fin| { d.set_status(status); f(&mut d.headers); (d.body, *fin) = (FinalizedBody::Empty, true); });
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn finish_native_with(&self, f: impl FnOnce(&mut HttpResponseData), nb: Option<NativeBody>) -> &Self => { let mut g = lock(&self.inner); f(&mut g.data); g.set_native(nb); self };
@@ -231,16 +220,9 @@ impl Response {
       Ok(self.finish_with_ct(CT_JSON, true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?))
     };
     pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(CT_POSTCARD, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?));
-    /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
     pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, value, options)?));
-    /// Signs `value` with `ring`'s primary key bound to `name` and appends a formatted `Set-Cookie` header.
-    pub fn set_signed_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions, ring: &http::cookie::CookieKeyRing) -> Res<&Self> => {
-      let signed = http::cookie::sign_cookie_value(name, value, ring);
-      self.set_cookie(name, &signed, options)
-    };
-    /// Appends a `Set-Cookie` header expiring `name` (`Max-Age=0` and `Expires` at Unix epoch) while preserving scope attributes from `options`.
+    pub fn set_signed_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions, ring: &http::cookie::CookieKeyRing) -> Res<&Self> => self.set_cookie(name, &http::cookie::sign_cookie_value(name, value, ring), options);
     pub fn clear_cookie(&self, name: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, "", &http::cookie::CookieOptions { max_age: Some(0), expires: Some(0), ..options.clone() })?));
-    /// Sends a `204 No Content` response, clearing `content-type` and `content-length` and finalizing an empty body.
     pub fn no_content(&self) -> &Self => self.finish_empty(204, |h| { h.delete("content-type"); h.delete("content-length"); });
     pub fn redirect(&self, location: impl AsRef<str>) -> Res<&Self> => self.redirect_with_status(303, location);
     pub fn redirect_temporary(&self, location: impl AsRef<str>) -> Res<&Self> => self.redirect_with_status(307, location);
@@ -331,8 +313,7 @@ impl Response {
   #[cfg(feature = "ssr")]
   pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> {
     Self::resolve_ssr_nonce(&mut opts)?;
-    let prepared = cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?;
-    Ok(self.set_prepared_stream(prepared))
+    Ok(self.set_prepared_stream(cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?))
   }
   pub(crate) fn apply_data(&self, d: HttpResponseData) {
     self.with_data(|dst, fin| {
@@ -354,39 +335,22 @@ impl Response {
       }
       Err(arc) => {
         let mut g = lock(&arc);
-        g.finalized = true;
-        let st = g.data.status;
-        (std::mem::replace(&mut g.data, HttpResponseData::new(st, Bytes::new())), g.native.take())
+        (g.take_data(), g.native.take())
       }
     }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn finalize_native(&self) -> (HttpResponseData, Option<NativeBody>) {
-    let mut g = lock(&self.inner);
-    g.finalized = true;
-    let st = g.data.status;
-    (std::mem::replace(&mut g.data, HttpResponseData::new(st, Bytes::new())), g.native.take())
   }
   pub fn finalize(&self) -> HttpResponseData {
+    let mut g = lock(&self.inner);
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut data = g.take_data();
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      let (mut data, native) = self.finalize_native();
-      if let Some(nb) = native {
-        data.body = nb.into_finalized(None);
-      }
-      data
+    if let Some(nb) = g.native.take() {
+      data.body = nb.into_finalized(None);
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-      let mut g = lock(&self.inner);
-      g.finalized = true;
-      let st = g.data.status;
-      std::mem::replace(&mut g.data, HttpResponseData::new(st, Bytes::new()))
-    }
+    data
   }
 }
 
-/// Converts a typed return value into an HTTP response on [`Response`].
 pub trait IntoResponse: Sized {
   fn into_response(self, res: &Response) -> Res<()>;
   fn to_response_data(self) -> Res<HttpResponseData> {
@@ -396,24 +360,12 @@ pub trait IntoResponse: Sized {
   }
 }
 
-/// JSON response wrapper (`Content-Type: application/json`).
-#[cfg(feature = "json")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Json<T>(pub T);
+macro_rules! def_resp_wrappers { ($($(#[$m:meta])* $ty:ident),* $(,)?) => { $($(#[$m])* #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct $ty<T>(pub T);)* }; }
+def_resp_wrappers!(
+  #[cfg(feature = "json")]
+  Json, Html, Text, Postcard
+);
 
-/// HTML response wrapper (`Content-Type: text/html; charset=utf-8`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Html<T>(pub T);
-
-/// Plain-text response wrapper (`Content-Type: text/plain; charset=utf-8`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Text<T>(pub T);
-
-/// Postcard binary response wrapper (`Content-Type: application/x-cordis-postcard`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Postcard<T>(pub T);
-
-/// HTTP redirect response wrapper delegating to [`Response::redirect_with_status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Redirect {
   status: u16,
@@ -434,38 +386,19 @@ macro_rules! impl_into_resp {
   };
 }
 impl_into_resp! {
-  impl[] () => |self, r| {
-    let mut g = lock(&r.inner);
-    if !g.finalized {
-      #[cfg(not(target_arch = "wasm32"))]
-      { g.native = None; }
-      (g.data.body, g.finalized) = (FinalizedBody::Empty, true);
-    }
-    Ok(())
-  };
+  impl[] () => |self, r| { let mut g = lock(&r.inner); if !g.finalized { #[cfg(not(target_arch = "wasm32"))] { g.native = None; } (g.data.body, g.finalized) = (FinalizedBody::Empty, true); } Ok(()) };
   impl[] String => |self, r| { r.text(self); Ok(()) };
   impl[] &'static str => |self, r| {
     let mut g = lock(&r.inner);
     set_static_ct(&mut g.data.headers, CT_TEXT_PLAIN, false);
-    #[cfg(not(target_arch = "wasm32"))]
-    g.set_native((!self.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(self.as_bytes()))));
-    #[cfg(target_arch = "wasm32")]
-    {
-      g.data.body = FinalizedBody::from_bytes(Bytes::from_static(self.as_bytes()));
-      g.finalized = true;
-    }
+    #[cfg(not(target_arch = "wasm32"))] g.set_native((!self.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(self.as_bytes()))));
+    #[cfg(target_arch = "wasm32")] { g.data.body = FinalizedBody::from_bytes(Bytes::from_static(self.as_bytes())); g.finalized = true; }
     Ok(())
   };
   impl[] Bytes => |self, r| { r.bytes(self); Ok(()) };
   #[cfg(not(target_arch = "wasm32"))] impl[] NativeBytes => |self, r| { r.native_bytes(self); Ok(()) };
   impl[] Vec<u8> => |self, r| { lock(&r.inner).set_vec(self); Ok(()) };
-  impl[] &'static [u8] => |self, r| {
-    #[cfg(not(target_arch = "wasm32"))]
-    r.native_bytes(NativeBytes::from_static(self));
-    #[cfg(target_arch = "wasm32")]
-    r.bytes(Bytes::from_static(self));
-    Ok(())
-  };
+  impl[] &'static [u8] => |self, r| { #[cfg(not(target_arch = "wasm32"))] r.native_bytes(NativeBytes::from_static(self)); #[cfg(target_arch = "wasm32")] r.bytes(Bytes::from_static(self)); Ok(()) };
   impl[] HttpResponseData => |self, r| { r.apply_data(self); Ok(()) };
   #[cfg(feature = "json")] impl[T: Serialize] Json<T> => |self, r| { r.json(&self.0)?; Ok(()) };
   impl[T: Serialize] Postcard<T> => |self, r| { r.postcard(&self.0)?; Ok(()) };

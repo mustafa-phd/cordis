@@ -29,10 +29,7 @@ fn has_invalid_field_byte(bytes: &[u8], nul: bool) -> bool {
   let (chunks, rem) = bytes.as_chunks::<8>();
   for chunk in chunks {
     let w = u64::from_ne_bytes(*chunk);
-    let mut hit = super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK);
-    if nul {
-      hit |= super::has_zero_byte(w);
-    }
+    let hit = super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK) | if nul { super::has_zero_byte(w) } else { 0 };
     if hit != 0 {
       return true;
     }
@@ -68,7 +65,7 @@ impl SseEvent {
     pub fn retry(mut self, duration: Duration) -> Self => {
       let mut tmp = [0u8; 40];
       let digits = crate::fmt_u128(duration.as_millis(), &mut tmp);
-      self.buf.reserve(7 + digits.len() + 1);
+      self.buf.reserve(8 + digits.len());
       self.buf.extend_from_slice(b"retry: ");
       self.buf.extend_from_slice(digits);
       self.buf.extend_from_slice(b"\n");
@@ -76,10 +73,8 @@ impl SseEvent {
     };
     pub fn comment(self, text: impl AsRef<str>) -> Res<Self> => self.field(b":", text.as_ref(), false);
     pub fn into_bytes(self) -> Bytes => {
-      #[cfg(not(target_arch = "wasm32"))]
-      { cordis_http::native_to_bytes(self.into_frame()) }
-      #[cfg(target_arch = "wasm32")]
-      { self.into_frame() }
+      #[cfg(not(target_arch = "wasm32"))] { cordis_http::native_to_bytes(self.into_frame()) }
+      #[cfg(target_arch = "wasm32")] { self.into_frame() }
     };
   }
   pub fn data(mut self, data: impl AsRef<str>) -> Self {
@@ -100,25 +95,24 @@ impl SseEvent {
     }
   }
   #[cfg(feature = "json")]
-  pub fn json_data<T: serde::Serialize>(self, data: T) -> Res<Self> {
+  pub fn json_data<T: serde::Serialize>(mut self, data: T) -> Res<Self> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-      let mut this = self;
-      this.buf.reserve(72);
-      this.buf.extend_from_slice(b"data: ");
-      let mut w = cordis_http::NativeBytesWriter(this.buf);
+      self.buf.reserve(72);
+      self.buf.extend_from_slice(b"data: ");
+      let mut w = cordis_http::NativeBytesWriter(self.buf);
       serde_json::to_writer(&mut w, &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
-      this.buf = w.0;
-      this.buf.extend_from_slice(b"\n");
-      Ok(this)
+      self.buf = w.0;
+      self.buf.extend_from_slice(b"\n");
+      Ok(self)
     }
     #[cfg(target_arch = "wasm32")]
     {
-      let json = serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
-      Ok(self.data(json))
+      Ok(self.data(serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?))
     }
   }
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseKeepAlive {
   interval: Duration,
@@ -137,6 +131,7 @@ impl SseKeepAlive {
     pub fn event(mut self, event: SseEvent) -> Self => { self.frame = event.into_frame(); self };
   }
 }
+
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::Response {
   fn sse_stream(&self, s: BoxNativeByteStream) -> &Self {
@@ -158,8 +153,7 @@ impl crate::Response {
     if period.is_zero() {
       return self.sse(events);
     }
-    let mut events = Box::pin(events);
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let (mut events, mut ticker) = (Box::pin(events), tokio::time::interval_at(tokio::time::Instant::now() + period, period));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     self.sse_stream(Box::pin(futures_util::stream::poll_fn(move |cx| match events.as_mut().poll_next(cx) {
       Poll::Ready(Some(item)) => {
@@ -171,7 +165,7 @@ impl crate::Response {
     })))
   }
 }
-/// Server-Sent Events (`text/event-stream`) [`IntoResponse`](crate::IntoResponse) wrapper.
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Sse<S> {
   stream: S,
@@ -185,11 +179,7 @@ impl<S> Sse<S> {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-impl<S, E> crate::IntoResponse for Sse<S>
-where
-  S: futures_util::Stream<Item = Result<SseEvent, E>> + Send + 'static,
-  E: Into<ServerError> + 'static,
-{
+impl<S: futures_util::Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static> crate::IntoResponse for Sse<S> {
   fn into_response(self, res: &crate::Response) -> Res<()> {
     match self.keep_alive {
       Some(ka) => {

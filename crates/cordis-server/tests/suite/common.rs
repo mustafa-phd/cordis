@@ -81,18 +81,18 @@ impl HookedLocalFs {
       root_url: None,
       target: None,
       denied_suffix: None,
-      read_calls: Arc::new(AtomicUsize::new(0)),
-      root_realpath_calls: Arc::new(AtomicUsize::new(0)),
-      resolve_and_stat_calls: Arc::new(AtomicUsize::new(0)),
-      stat_batch_calls: Arc::new(AtomicUsize::new(0)),
-      open_batch_calls: Arc::new(AtomicUsize::new(0)),
+      read_calls: Default::default(),
+      root_realpath_calls: Default::default(),
+      resolve_and_stat_calls: Default::default(),
+      stat_batch_calls: Default::default(),
+      open_batch_calls: Default::default(),
       last_inline_limit: Arc::new(AtomicUsize::new(usize::MAX)),
-      next_inline_override: Arc::new(Mutex::new(None)),
-      resolve_batches: Arc::new(Mutex::new(Vec::new())),
-      fail_first_root_realpath: Arc::new(AtomicBool::new(false)),
+      next_inline_override: Default::default(),
+      resolve_batches: Default::default(),
+      fail_first_root_realpath: Default::default(),
       fail_non_root_realpath: false,
-      strip_version: Arc::new(AtomicBool::new(false)),
-      actions: Arc::new(Mutex::new(VecDeque::new())),
+      strip_version: Default::default(),
+      actions: Default::default(),
       native_open_batch: false,
     }
   }
@@ -126,9 +126,9 @@ impl HookedLocalFs {
     *self.actions.lock().unwrap() = actions.into();
   }
   pub fn reset_open_counts(&self) {
-    self.open_batch_calls.store(0, Ordering::SeqCst);
-    self.stat_batch_calls.store(0, Ordering::SeqCst);
-    self.read_calls.store(0, Ordering::SeqCst);
+    for c in [&self.open_batch_calls, &self.stat_batch_calls, &self.read_calls] {
+      c.store(0, Ordering::SeqCst);
+    }
     self.last_inline_limit.store(usize::MAX, Ordering::SeqCst);
   }
   pub fn open_counts(&self) -> (usize, usize, usize) {
@@ -159,13 +159,28 @@ impl HookedLocalFs {
     self.root_url.as_deref().is_some_and(|root| url.as_str().trim_end_matches('/') == root)
   }
   fn is_denied(&self, url: &Url) -> bool {
-    self.denied_suffix.as_deref().is_some_and(|suffix| url.path().ends_with(suffix))
+    self.denied_suffix.as_deref().is_some_and(|s| url.path().ends_with(s))
   }
   fn maybe_strip(&self, mut s: Stats) -> Stats {
     if self.strip_version.load(Ordering::SeqCst) {
       s.version = None;
     }
     s
+  }
+  fn map_rs(&self, res: FsResult<ResolveAndStatResult>) -> FsResult<ResolveAndStatResult> {
+    res.map(|mut r| {
+      r.stats = self.maybe_strip(r.stats);
+      r
+    })
+  }
+  fn check_err(&self, url: &Url) -> Option<FsError> {
+    if self.is_denied(url) {
+      Some(FsError::new(FsErrorCode::PermissionDenied, Some(url.clone()), "denied direct target"))
+    } else if self.fail_non_root_realpath && !self.is_root(url) {
+      Some(FsError::not_supported(Some(url.clone()), "no realpath"))
+    } else {
+      None
+    }
   }
 }
 
@@ -210,19 +225,11 @@ impl FsProvider for HookedLocalFs {
   }
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     self.resolve_and_stat_calls.fetch_add(1, Ordering::Relaxed);
-    if self.is_denied(&url) {
-      return Box::pin(async move { Err(FsError::new(FsErrorCode::PermissionDenied, Some(url), "denied direct target")) });
-    }
-    if self.fail_non_root_realpath && !self.is_root(&url) {
-      return Box::pin(async move { Err(FsError::not_supported(Some(url), "no realpath")) });
+    if let Some(e) = self.check_err(&url) {
+      return Box::pin(async move { Err(e) });
     }
     let fut = self.inner.resolve_and_stat(url, follow, ctx);
-    Box::pin(async move {
-      fut.await.map(|mut r| {
-        r.stats = self.maybe_strip(r.stats);
-        r
-      })
-    })
+    Box::pin(async move { self.map_rs(fut.await) })
   }
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
     self.stat_batch_calls.fetch_add(1, Ordering::SeqCst);
@@ -232,33 +239,16 @@ impl FsProvider for HookedLocalFs {
       return Box::pin(async move {
         let mut out = Vec::with_capacity(owned.len());
         for url in owned {
-          out.push(if self.is_denied(&url) {
-            Err(FsError::new(FsErrorCode::PermissionDenied, Some(url), "denied direct target"))
-          } else if self.fail_non_root_realpath && !self.is_root(&url) {
-            Err(FsError::not_supported(Some(url), "no realpath"))
-          } else {
-            self.inner.resolve_and_stat(url, opts.follow, &ctx).await.map(|mut r| {
-              r.stats = self.maybe_strip(r.stats);
-              r
-            })
+          out.push(match self.check_err(&url) {
+            Some(e) => Err(e),
+            None => self.map_rs(self.inner.resolve_and_stat(url, opts.follow, &ctx).await),
           });
         }
         out
       });
     }
     let fut = self.inner.resolve_and_stat_batch(urls, opts, ctx);
-    Box::pin(async move {
-      fut
-        .await
-        .into_iter()
-        .map(|res| {
-          res.map(|mut r| {
-            r.stats = self.maybe_strip(r.stats);
-            r
-          })
-        })
-        .collect()
-    })
+    Box::pin(async move { fut.await.into_iter().map(|r| self.map_rs(r)).collect() })
   }
   fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndOpenResult>>> {
     if !self.native_open_batch {
@@ -267,13 +257,11 @@ impl FsProvider for HookedLocalFs {
     }
     self.open_batch_calls.fetch_add(1, Ordering::SeqCst);
     self.last_inline_limit.store(inline_limit, Ordering::SeqCst);
-    let override_bytes = self.next_inline_override.lock().unwrap().take();
+    let ov = self.next_inline_override.lock().unwrap().take();
     let fut = self.inner.resolve_and_open_batch(urls, opts, inline_limit, ctx);
     Box::pin(async move {
       let mut out = fut.await;
-      if let Some(bytes) = override_bytes
-        && let Some(Ok(first)) = out.first_mut()
-      {
+      if let (Some(bytes), Some(Ok(first))) = (ov, out.first_mut()) {
         first.body = OpenedBody::Inline(bytes);
       }
       out
@@ -362,8 +350,7 @@ pub async fn assert_compressed_get(server: &Server, path: &str, enc: Compression
 
 #[cfg(feature = "compression")]
 pub async fn assert_stream_roundtrip(enc: CompressionEncoding, input: BoxByteStream, expected: &[u8]) {
-  let out = collect_stream(inject_compressed_stream(enc, input).await).await;
-  assert_eq!(decompress_all(enc, &out), expected, "{enc:?}");
+  assert_eq!(decompress_all(enc, &collect_stream(inject_compressed_stream(enc, input).await).await), expected, "{enc:?}");
 }
 
 #[cfg(feature = "static-files")]
@@ -371,7 +358,6 @@ pub use crate::common_temp_dir::TempDir;
 
 #[path = "../../../../tests/common_async.rs"]
 mod common_async;
-
 pub use common_async::timed;
 
 pub fn assert_internal_err<T>(res: Result<T, ServerError>, needle: &str) {
@@ -398,11 +384,7 @@ pub struct TestRequest {
   pub body: Option<Vec<u8>>,
 }
 
-macro_rules! req_verbs {
-  ($($f:ident => $m:literal),* $(,)?) => {
-    $(pub fn $f(url: impl Into<String>) -> Self { Self::new($m, url) })*
-  };
-}
+macro_rules! req_verbs { ($($f:ident => $m:literal),* $(,)?) => { $(pub fn $f(url: impl Into<String>) -> Self { Self::new($m, url) })* }; }
 impl TestRequest {
   pub fn new(m: impl Into<String>, url: impl Into<String>) -> Self {
     Self { method: m.into().to_ascii_uppercase(), url: url.into(), headers: Vec::new(), body: None }
@@ -461,7 +443,7 @@ pub fn assert_hdrs(headers: &Headers, expected: &[(&str, Option<&str>)]) {
 
 pub struct FailingSerialize(pub &'static str);
 impl serde::Serialize for FailingSerialize {
-  fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+  fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
     Err(serde::ser::Error::custom(self.0))
   }
 }
@@ -475,13 +457,48 @@ async fn body_bytes(body: FinalizedBody) -> Vec<u8> {
 }
 
 pub async fn inject_req(server: &Server, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, Headers, Vec<u8>) {
-  let req = Request::new(method, url, hdrs(headers), (!body.is_empty()).then(|| body.to_vec()), BodyLimit::default());
-  let res = server.inject(req).await;
+  let res = server.inject(Request::new(method, url, hdrs(headers), (!body.is_empty()).then(|| body.to_vec()), BodyLimit::default())).await;
   (res.status, res.headers, body_bytes(res.body).await)
 }
-
 pub async fn inject_get(server: &Server, url: &str) -> (u16, Headers, Vec<u8>) {
   inject_req(server, "GET", url, &[], b"").await
+}
+
+pub async fn check_gets(srv: &Server, cases: &[(&str, u16, &str)]) {
+  for &(path, status, body) in cases {
+    let r = send_get(srv, path).await;
+    assert_eq!(r.status, status, "GET {path}");
+    if !body.is_empty() {
+      assert_eq!(r.text(), body, "GET {path}");
+    }
+  }
+}
+
+pub async fn check_inject(srv: &Server, req: Request, status: u16, body: &str) {
+  let r = srv.inject(req).await;
+  assert_eq!(r.status, status);
+  if !body.is_empty() {
+    assert_eq!(r.into_text().await.unwrap(), body);
+  }
+}
+
+pub async fn check_405(srv: &Server, req: TestRequest, allow: &str) {
+  let r = send(srv, req).await;
+  assert_eq!((r.status, r.header("allow").as_deref()), (405, Some(allow)));
+}
+
+pub fn echo_stream_route(srv: &Server, ctx: &Context, path: &str) {
+  srv
+    .on(ctx, "POST", path, |req, res| async move {
+      let mut st = req.stream().await?;
+      let mut out = Vec::new();
+      while let Some(c) = st.next().await {
+        out.extend_from_slice(&c?);
+      }
+      res.bytes(out);
+      Ok(())
+    })
+    .unwrap();
 }
 
 pub async fn collect_stream(mut stream: BoxByteStream) -> Vec<u8> {
@@ -524,8 +541,7 @@ pub struct StaticApp {
 
 #[cfg(feature = "static-files")]
 pub async fn mount_static(root: &Path, provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> (Context, Server, cordis_fs::MountGuard) {
-  let ctx = Context::new();
-  let fs = Fs::new();
+  let (ctx, fs) = (Context::new(), Fs::new());
   let mount = fs.mount("file:///", provider).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
   let server = start_server(&ctx, srv_cfg).await;
@@ -590,12 +606,9 @@ pub fn generate_leaf(sans: Vec<String>, cn: &str, eku: ExtendedKeyUsagePurpose, 
 }
 
 #[cfg(feature = "tls")]
-pub async fn run_tls_client<F, Fut, T>(tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>, name: &'static str, f: F) -> Result<T, String>
-where
-  F: FnOnce(Client) -> Fut + Send + 'static,
-  Fut: std::future::Future<Output = T>,
-  T: Send + 'static,
-{
+pub async fn run_tls_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(
+  tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>, name: &'static str, f: F,
+) -> Result<T, String> {
   let rustls_cfg = build_rustls_client_config(&tls_cfg, alpn).map_err(|e| e.to_string())?;
   tokio::task::spawn_blocking(move || {
     ntex::rt::System::new(name, ntex::rt::DefaultRuntime).block_on(async move {
@@ -619,12 +632,7 @@ pub async fn start_h2_server(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context
 }
 
 #[cfg(feature = "tls")]
-pub async fn run_h2_client<F, Fut, T>(cert_pem: Vec<u8>, f: F) -> T
-where
-  F: FnOnce(Client) -> Fut + Send + 'static,
-  Fut: std::future::Future<Output = T>,
-  T: Send + 'static,
-{
+pub async fn run_h2_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(cert_pem: Vec<u8>, f: F) -> T {
   run_tls_client(HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()], "h2-test-client", f).await.unwrap()
 }
 
@@ -640,8 +648,7 @@ pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
 }
 
 pub async fn start_with(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server) {
-  let ctx = Context::new();
-  let mut cfg = ServerConfig::default();
+  let (ctx, mut cfg) = (Context::new(), ServerConfig::default());
   cfg_fn(&mut cfg);
   let srv = start_server(&ctx, cfg).await;
   (ctx, srv)
@@ -650,15 +657,12 @@ pub async fn start_with(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Ser
 pub async fn start_default() -> (Context, Server) {
   start_with(|_| {}).await
 }
-
 pub async fn start_no_comp() -> (Context, Server) {
   start_with(|c| c.compression = CompressionConfig::disabled()).await
 }
-
 pub async fn dispose(ctx: &Context) {
   ctx.fiber().dispose().await.unwrap();
 }
-
 pub fn in_mem(cfg: ServerConfig) -> (Context, Server) {
   let ctx = Context::new();
   let srv = Server::new_in_memory(&ctx, cfg).unwrap();
@@ -674,21 +678,17 @@ pub fn on_sync(server: &Server, ctx: &Context, method: &str, path: impl Into<Rou
     })
     .unwrap()
 }
-
-pub fn get_sync(server: &Server, ctx: &Context, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
-  on_sync(server, ctx, "GET", path, f)
+pub fn get_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  on_sync(s, c, "GET", p, f)
 }
-
-pub fn post_sync(server: &Server, ctx: &Context, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
-  on_sync(server, ctx, "POST", path, f)
+pub fn post_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  on_sync(s, c, "POST", p, f)
 }
-
-pub fn head_sync(server: &Server, ctx: &Context, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
-  on_sync(server, ctx, "HEAD", path, f)
+pub fn head_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  on_sync(s, c, "HEAD", p, f)
 }
-
-pub fn all_sync(server: &Server, ctx: &Context, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
-  on_sync(server, ctx, "ALL", path, f)
+pub fn all_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  on_sync(s, c, "ALL", p, f)
 }
 
 pub fn wasm_typed(server: &Server, ctx: &Context, method: &str, path: &str, f: impl Fn(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
@@ -713,24 +713,19 @@ pub fn text_route(server: &Server, ctx: &Context, method: &str, path: &str, body
     Ok(())
   });
 }
-
 pub fn ok_route(server: &Server, ctx: &Context, path: &str) {
   text_route(server, ctx, "GET", path, "ok");
 }
 
-pub fn typed_get<F, Fut, R>(server: &Server, ctx: &Context, path: &str, f: F) -> Arc<HttpRoute>
-where
-  F: Fn(Request) -> Fut + Send + Sync + 'static,
-  Fut: std::future::Future<Output = R> + Send + 'static,
-  R: IntoResponse + 'static,
-{
+pub fn typed_get<F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: std::future::Future<Output = R> + Send + 'static, R: IntoResponse + 'static>(
+  server: &Server, ctx: &Context, path: &str, f: F,
+) -> Arc<HttpRoute> {
   server.get(ctx, path, typed_handler(f), RouteOptions::new()).unwrap()
 }
 
 pub fn prefix_text_fallback(server: &Server, ctx: &Context, prefix: impl Into<String>, status: u16, body: &'static str) -> Arc<FallbackHandle> {
   server.prefix_fallback(ctx, prefix.into(), Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) })), RouteOptions::new()).unwrap()
 }
-
 pub fn root_text_fallback(server: &Server, ctx: &Context, status: u16, body: &'static str) -> Arc<FallbackHandle> {
   server.fallback(ctx, Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) }))).unwrap()
 }
@@ -766,12 +761,13 @@ pub fn trace_wrap_hdr(trace: &TraceLog, before: &'static str, after: &'static st
   })
 }
 
-pub fn on_cascade<E, F, Fut>(ctx: &Context, f: F) -> Disposable
-where
+pub fn on_cascade<
   E: EventKey<Mode = AsyncCascadeMode>,
   F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> Fut + Send + Sync + 'static,
   Fut: std::future::Future<Output = Result<E::Output, CoreError>> + Send + 'static,
-{
+>(
+  ctx: &Context, f: F,
+) -> Disposable {
   ctx.on_cascade_async::<E, _>(move |p, next| Box::pin(f(p, next)), Default::default()).unwrap()
 }
 
@@ -812,27 +808,21 @@ impl TraceLog {
 pub async fn inject_raw(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> HttpResponseData {
   server.inject(Request::new(method, path, hdrs(headers), None, BodyLimit::default())).await
 }
-
 pub async fn inject_get_raw(server: &Server, path: &str) -> HttpResponseData {
   inject_raw(server, "GET", path, &[]).await
 }
-
 pub async fn send_get_hdr(server: &Server, url: &str, k: &str, v: &str) -> TestResponse {
   send(server, TestRequest::get(url).header(k, v)).await
 }
-
 pub async fn send_post(server: &Server, url: &str, body: impl Into<Vec<u8>>) -> TestResponse {
   send(server, TestRequest::post(url).body(body.into())).await
 }
-
 pub async fn send_post_ct(server: &Server, url: &str, ct: &str, body: impl Into<Vec<u8>>) -> TestResponse {
   send(server, TestRequest::post(url).header("content-type", ct).body(body.into())).await
 }
-
 pub async fn send_ae(server: &Server, url: &str, ae: &str) -> TestResponse {
   send_get_hdr(server, url, "accept-encoding", ae).await
 }
-
 pub async fn connect_loopback(port: u16) -> TcpStream {
   TcpStream::connect(("127.0.0.1", port)).await.expect("connect to loopback server")
 }
@@ -843,14 +833,12 @@ pub async fn open_raw(server: &Server, wire: &[u8]) -> TcpStream {
   stream.flush().await.expect("flush raw request");
   stream
 }
-
 pub async fn open_raw_get(server: &Server, path: &str) -> TcpStream {
   open_raw(server, format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port()).as_bytes()).await
 }
 
 pub async fn read_stream_until_eof_paced(server: &Server, path: &str, mut on_chunk: impl FnMut(&str)) -> String {
-  let mut stream = open_raw_get(server, path).await;
-  let (mut raw, mut buf) = (Vec::new(), [0u8; 2048]);
+  let (mut stream, mut raw, mut buf) = (open_raw_get(server, path).await, Vec::new(), [0u8; 2048]);
   tokio::time::timeout(Duration::from_secs(5), async {
     while let Ok(n) = stream.read(&mut buf).await {
       if n == 0 {
@@ -896,8 +884,7 @@ pub async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Vec<u8>) 
 }
 
 pub async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
-  let mut stream = open_raw(server, wire).await;
-  let mut raw = Vec::new();
+  let (mut stream, mut raw) = (open_raw(server, wire).await, Vec::new());
   stream.read_to_end(&mut raw).await.unwrap_or_else(|e| panic!("send_raw read failed after {} bytes: {e}", raw.len()));
   raw
 }
@@ -941,7 +928,6 @@ pub async fn send(server: &Server, req: TestRequest) -> TestResponse {
   }
   parse_http_response(&send_raw(server, &wire).await, req.method.eq_ignore_ascii_case("HEAD"))
 }
-
 pub async fn send_get(server: &Server, url: &str) -> TestResponse {
   send(server, TestRequest::get(url)).await
 }
@@ -950,9 +936,7 @@ fn parse_http_response(raw: &[u8], is_head: bool) -> TestResponse {
   let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("malformed HTTP response: {:?}", String::from_utf8_lossy(raw)));
   let mut lines = std::str::from_utf8(&raw[..head_end]).expect("UTF-8 response head").split("\r\n");
   let mut sp = lines.next().expect("status line").splitn(3, ' ');
-  let _ = sp.next();
-  let status: u16 = sp.next().expect("status code").parse().expect("u16 status");
-  let status_text = sp.next().unwrap_or("").to_owned();
+  let (_, status, status_text) = (sp.next(), sp.next().expect("status code").parse::<u16>().expect("u16 status"), sp.next().unwrap_or("").to_owned());
   let (mut headers, mut chunked) = (Headers::new(), false);
   for (k, v) in lines.filter_map(|l| l.split_once(':')) {
     let (k, v) = (k.trim(), v.trim());

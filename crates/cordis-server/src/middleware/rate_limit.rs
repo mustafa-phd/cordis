@@ -34,7 +34,6 @@ struct Entry<K> {
   links: [(u32, u32); 2],
   key: K,
 }
-
 enum Slot<K> {
   Occupied(Entry<K>),
   Free { next: u32 },
@@ -86,28 +85,16 @@ impl<K: Eq + Hash + Clone> Shard<K> {
   #[inline]
   fn sync_head_exp(&mut self) {
     let head = self.lists[LIST_EXP].head;
-    self.head_exp = if head == NONE {
-      None
-    } else if let Some(Slot::Occupied(e)) = self.slots.get(head as usize) {
-      Some(e.exp)
-    } else {
-      None
-    };
+    self.head_exp = (head != NONE).then(|| if let Some(Slot::Occupied(e)) = self.slots.get(head as usize) { Some(e.exp) } else { None }).flatten();
   }
-  fn grow_table(&mut self) {
-    let new_cap = if self.table.is_empty() { 16 } else { self.table.len() * 2 };
-    let mask = new_cap - 1;
-    let mut new_table = vec![NONE; new_cap];
-    for (idx, slot) in self.slots.iter().enumerate() {
-      if let Slot::Occupied(e) = slot {
-        let mut pos = ((e.hash >> 4) as usize) & mask;
-        while new_table[pos] != NONE {
-          pos = (pos + 1) & mask;
-        }
-        new_table[pos] = idx as u32;
-      }
+  #[inline]
+  fn table_insert_into(table: &mut [u32], hash: u64, slot_idx: u32) {
+    let mask = table.len() - 1;
+    let mut pos = ((hash >> 4) as usize) & mask;
+    while table[pos] != NONE {
+      pos = (pos + 1) & mask;
     }
-    self.table = new_table;
+    table[pos] = slot_idx;
   }
   #[inline]
   fn table_find<Q: Eq + ?Sized>(&self, hash: u64, key: &Q) -> Option<u32>
@@ -118,8 +105,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     if tlen == 0 {
       return None;
     }
-    let mask = tlen - 1;
-    let mut pos = ((hash >> 4) as usize) & mask;
+    let (mask, mut pos) = (tlen - 1, ((hash >> 4) as usize) & (tlen - 1));
     loop {
       let slot_idx = self.table[pos];
       if slot_idx == NONE {
@@ -134,34 +120,15 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       pos = (pos + 1) & mask;
     }
   }
-  #[inline]
-  fn table_insert_raw(&mut self, hash: u64, slot_idx: u32) {
-    let mask = self.table.len() - 1;
-    let mut pos = ((hash >> 4) as usize) & mask;
-    while self.table[pos] != NONE {
-      pos = (pos + 1) & mask;
-    }
-    self.table[pos] = slot_idx;
-  }
-  #[inline]
-  fn table_insert(&mut self, hash: u64, slot_idx: u32) {
-    if self.table.is_empty() || (self.len + 1) * 10 >= self.table.len() * 7 {
-      self.grow_table();
-      return;
-    }
-    self.table_insert_raw(hash, slot_idx);
-  }
   fn table_remove(&mut self, hash: u64, slot_idx: u32) {
     let tlen = self.table.len();
     if tlen == 0 {
       return;
     }
-    let mask = tlen - 1;
-    let mut pos = ((hash >> 4) as usize) & mask;
+    let (mask, mut pos) = (tlen - 1, ((hash >> 4) as usize) & (tlen - 1));
     while self.table[pos] != NONE {
       if self.table[pos] == slot_idx {
-        let mut hole = pos;
-        let mut cur = (pos + 1) & mask;
+        let (mut hole, mut cur) = (pos, (pos + 1) & mask);
         while self.table[cur] != NONE {
           let cur_slot = self.table[cur];
           let Some(Slot::Occupied(e)) = self.slots.get(cur_slot as usize) else { break };
@@ -210,39 +177,15 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       self.lists[list_idx].tail = prev;
     }
   }
-  fn push_state(&mut self, idx: u32, throttled: bool) {
+  fn unlink_both(&mut self, idx: u32) {
     if let Some(e) = self.entry_mut(idx) {
-      e.throttled = throttled;
+      let li = usize::from(e.throttled);
+      self.unlink_list(li, LINK_STATE, idx);
     }
-    self.push_list(usize::from(throttled), LINK_STATE, idx);
-  }
-  fn unlink_state(&mut self, idx: u32) {
-    let Some(e) = self.entry_mut(idx) else { return };
-    let list_idx = usize::from(e.throttled);
-    self.unlink_list(list_idx, LINK_STATE, idx);
-  }
-  fn push_exp(&mut self, idx: u32) {
-    let was_empty = self.lists[LIST_EXP].head == NONE;
-    self.push_list(LIST_EXP, LINK_EXP, idx);
-    if was_empty {
-      self.sync_head_exp();
-    }
-  }
-  fn unlink_exp(&mut self, idx: u32) {
     let was_head = self.lists[LIST_EXP].head == idx;
     self.unlink_list(LIST_EXP, LINK_EXP, idx);
     if was_head {
       self.sync_head_exp();
-    }
-  }
-  fn remove_slot(&mut self, idx: u32) {
-    self.unlink_state(idx);
-    self.unlink_exp(idx);
-    let old = std::mem::replace(&mut self.slots[idx as usize], Slot::Free { next: self.free_head });
-    self.free_head = idx;
-    if let Slot::Occupied(entry) = old {
-      self.table_remove(entry.hash, idx);
-      self.len = self.len.saturating_sub(1);
     }
   }
   #[inline]
@@ -253,39 +196,79 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     let mut popped = 0;
     while popped < limit {
       let idx = self.lists[LIST_EXP].head;
-      if idx == NONE {
-        break;
-      }
-      let Some(Slot::Occupied(e)) = self.slots.get(idx as usize) else { break };
+      let Some(Slot::Occupied(e)) = (idx != NONE).then(|| self.slots.get(idx as usize)).flatten() else { break };
       if now < e.exp {
         break;
       }
-      self.remove_slot(idx);
+      self.unlink_both(idx);
+      if let Slot::Occupied(entry) = std::mem::replace(&mut self.slots[idx as usize], Slot::Free { next: self.free_head }) {
+        self.free_head = idx;
+        self.table_remove(entry.hash, idx);
+        self.len = self.len.saturating_sub(1);
+      }
       popped += 1;
     }
     popped
   }
   #[inline]
   fn finalize_window(&mut self, idx: u32, now: Instant, max: u64, exp: Instant) -> RateLimitResult {
-    let allowed = max > 0;
-    let cnt = u64::from(allowed);
-    self.push_state(idx, cnt >= max);
-    self.push_exp(idx);
+    let (allowed, cnt) = (max > 0, u64::from(max > 0));
+    if let Some(e) = self.entry_mut(idx) {
+      e.throttled = cnt >= max;
+    }
+    self.push_list(usize::from(cnt >= max), LINK_STATE, idx);
+    let was_empty = self.lists[LIST_EXP].head == NONE;
+    self.push_list(LIST_EXP, LINK_EXP, idx);
+    if was_empty {
+      self.sync_head_exp();
+    }
     RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
   }
-  fn reset_slot(&mut self, idx: u32, now: Instant, max: u64, win: Duration) -> RateLimitResult {
-    self.unlink_state(idx);
-    self.unlink_exp(idx);
-    let exp = now + win;
-    if let Some(e) = self.entry_mut(idx) {
-      e.count = u64::from(max > 0);
-      e.exp = exp;
+  #[inline]
+  fn check<L: RateLimitLookup<K>>(&mut self, hash: u64, lookup: L, now: Instant, max: u64, win: Duration) -> RateLimitResult
+  where
+    K: Borrow<L::Key>,
+  {
+    self.pop_expired(now, MAX_EXPIRED_POPS_PER_CHECK);
+    if let Some(idx) = self.table_find(hash, lookup.as_lookup())
+      && let Some(e) = self.entry_mut(idx)
+    {
+      if now >= e.exp {
+        self.unlink_both(idx);
+        let exp = now + win;
+        if let Some(e) = self.entry_mut(idx) {
+          (e.count, e.exp) = (u64::from(max > 0), exp);
+        }
+        return self.finalize_window(idx, now, max, exp);
+      }
+      let allowed = e.count < max;
+      e.count += u64::from(allowed);
+      let became_throttled = allowed && e.count == max && !e.throttled;
+      let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.count), reset_secs: e.exp.saturating_duration_since(now).as_secs().max(1) };
+      if became_throttled {
+        self.unlink_list(LIST_ACTIVE, LINK_STATE, idx);
+        if let Some(e) = self.entry_mut(idx) {
+          e.throttled = true;
+        }
+        self.push_list(LIST_THROTTLED, LINK_STATE, idx);
+      }
+      return res;
     }
-    self.finalize_window(idx, now, max, exp)
-  }
-  fn insert_new(&mut self, hash: u64, key: K, now: Instant, max: u64, win: Duration) -> RateLimitResult {
     let (exp, cnt) = (now + win, u64::from(max > 0));
-    let entry = Entry { hash, count: cnt, exp, throttled: cnt >= max, links: [(NONE, NONE); 2], key };
+    let entry = Entry { hash, count: cnt, exp, throttled: cnt >= max, links: [(NONE, NONE); 2], key: lookup.into_owned_key() };
+    if self.len >= self.cap && self.pop_expired(now, 1) == 0 {
+      let victim = if self.lists[LIST_ACTIVE].head != NONE { self.lists[LIST_ACTIVE].head } else { self.lists[LIST_THROTTLED].head };
+      if victim != NONE {
+        self.unlink_both(victim);
+        if let Some(Slot::Occupied(e)) = self.slots.get(victim as usize) {
+          let h = e.hash;
+          self.table_remove(h, victim);
+        }
+        self.slots[victim as usize] = Slot::Occupied(entry);
+        Self::table_insert_into(&mut self.table, hash, victim);
+        return self.finalize_window(victim, now, max, exp);
+      }
+    }
     let idx = if self.free_head != NONE {
       let idx = self.free_head;
       if let Slot::Free { next } = self.slots[idx as usize] {
@@ -298,55 +281,22 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       self.slots.push(Slot::Occupied(entry));
       idx
     };
-    self.table_insert(hash, idx);
+    if self.table.is_empty() || (self.len + 1) * 10 >= self.table.len() * 7 {
+      let mut new_table = vec![NONE; if self.table.is_empty() { 16 } else { self.table.len() * 2 }];
+      for (i, slot) in self.slots.iter().enumerate() {
+        if let Slot::Occupied(e) = slot {
+          Self::table_insert_into(&mut new_table, e.hash, i as u32);
+        }
+      }
+      self.table = new_table;
+    } else {
+      Self::table_insert_into(&mut self.table, hash, idx);
+    }
     self.len += 1;
     self.finalize_window(idx, now, max, exp)
   }
-  #[inline]
-  fn replace_slot(&mut self, idx: u32, hash: u64, key: K, now: Instant, max: u64, win: Duration) -> RateLimitResult {
-    self.unlink_state(idx);
-    self.unlink_exp(idx);
-    if let Some(Slot::Occupied(e)) = self.slots.get(idx as usize) {
-      let old_hash = e.hash;
-      self.table_remove(old_hash, idx);
-    }
-    let (exp, cnt) = (now + win, u64::from(max > 0));
-    self.slots[idx as usize] = Slot::Occupied(Entry { hash, count: cnt, exp, throttled: cnt >= max, links: [(NONE, NONE); 2], key });
-    self.table_insert_raw(hash, idx);
-    self.finalize_window(idx, now, max, exp)
-  }
-  #[inline]
-  fn check<L>(&mut self, hash: u64, lookup: L, now: Instant, max: u64, win: Duration) -> RateLimitResult
-  where
-    L: RateLimitLookup<K>,
-    K: Borrow<L::Key>,
-  {
-    self.pop_expired(now, MAX_EXPIRED_POPS_PER_CHECK);
-    if let Some(idx) = self.table_find(hash, lookup.as_lookup())
-      && let Some(e) = self.entry_mut(idx)
-    {
-      if now >= e.exp {
-        return self.reset_slot(idx, now, max, win);
-      }
-      let allowed = e.count < max;
-      e.count += u64::from(allowed);
-      let became_throttled = allowed && e.count == max && !e.throttled;
-      let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.count), reset_secs: e.exp.saturating_duration_since(now).as_secs().max(1) };
-      if became_throttled {
-        self.unlink_state(idx);
-        self.push_state(idx, true);
-      }
-      return res;
-    }
-    if self.len >= self.cap && self.pop_expired(now, 1) == 0 {
-      let victim = if self.lists[LIST_ACTIVE].head != NONE { self.lists[LIST_ACTIVE].head } else { self.lists[LIST_THROTTLED].head };
-      if victim != NONE {
-        return self.replace_slot(victim, hash, lookup.into_owned_key(), now, max, win);
-      }
-    }
-    self.insert_new(hash, lookup.into_owned_key(), now, max, win)
-  }
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RateLimitConfig {
@@ -362,6 +312,7 @@ impl Default for RateLimitConfig {
     Self { max: 100, window_ms: 60_000, max_keys: 10_000, add_headers: true, error_message: "Too Many Requests".into(), trust_proxy: TrustProxyConfig::None }
   }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimitResult {
   pub allowed: bool,
@@ -369,6 +320,7 @@ pub struct RateLimitResult {
   pub remaining: u64,
   pub reset_secs: u64,
 }
+
 pub struct RateLimitStore<K = Arc<str>> {
   max: u64,
   window: Duration,
@@ -378,41 +330,40 @@ pub struct RateLimitStore<K = Arc<str>> {
 impl<K: Eq + Hash + Clone> RateLimitStore<K> {
   pub fn new(cfg: &RateLimitConfig) -> Self {
     let t = cfg.max_keys.max(1);
-    let shards = std::array::from_fn(|i| Mutex::new(Shard::new((t / SHARDS + usize::from(i < t % SHARDS)).max(1))));
-    Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: FastBuildHasher::new(), shards }
+    Self {
+      max: cfg.max,
+      window: Duration::from_millis(cfg.window_ms.max(1)),
+      hasher: FastBuildHasher::new(),
+      shards: std::array::from_fn(|i| Mutex::new(Shard::new((t / SHARDS + usize::from(i < t % SHARDS)).max(1)))),
+    }
   }
   #[inline]
-  pub fn check_at<L>(&self, key: L, now: Instant) -> RateLimitResult
+  pub fn check_at<L: RateLimitLookup<K>>(&self, key: L, now: Instant) -> RateLimitResult
   where
-    L: RateLimitLookup<K>,
     K: Borrow<L::Key>,
   {
     if self.max == 0 {
       return RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: self.window.as_secs().max(1) };
     }
     let mut hash = self.hasher.hash_one(key.as_lookup());
+    hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
     hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    hash ^= hash >> 33;
-    let i = (hash as usize) & (SHARDS - 1);
-    lock(&self.shards[i]).check(hash, key, now, self.max, self.window)
+    lock(&self.shards[(hash as usize) & (SHARDS - 1)]).check(hash, key, now, self.max, self.window)
   }
   #[inline]
-  pub fn check<L>(&self, key: L) -> RateLimitResult
+  pub fn check<L: RateLimitLookup<K>>(&self, key: L) -> RateLimitResult
   where
-    L: RateLimitLookup<K>,
     K: Borrow<L::Key>,
   {
     self.check_at(key, Instant::now())
   }
 }
+
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn u64_header_value(n: u64) -> ntex::http::header::HeaderValue {
   use ntex::http::header::HeaderValue;
-  macro_rules! small_hv {
-    ($($v:literal),* $(,)?) => { [$(HeaderValue::from_static(stringify!($v))),*] };
-  }
+  macro_rules! small_hv { ($($v:literal),* $(,)?) => { [$(HeaderValue::from_static(stringify!($v))),*] }; }
   const SMALL: [HeaderValue; 65] = small_hv!(
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
@@ -420,28 +371,30 @@ fn u64_header_value(n: u64) -> ntex::http::header::HeaderValue {
   if let Some(v) = SMALL.get(n as usize) {
     return v.clone();
   }
-  let mut buf = [0u8; 20];
-  HeaderValue::from_bytes(crate::fmt_u64(n, &mut buf)).unwrap_or_else(|_| HeaderValue::from_static("0"))
+  HeaderValue::from_bytes(crate::fmt_u64(n, &mut [0u8; 20])).unwrap_or_else(|_| HeaderValue::from_static("0"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
   use ntex::http::header::{HeaderName, HeaderValue};
-  let trust_proxy = cfg.trust_proxy.compile();
-  let limit_str = cfg.max.to_string();
+  let (trust_proxy, limit_str) = (cfg.trust_proxy.compile(), cfg.max.to_string());
   let limit_val = HeaderValue::from_bytes(limit_str.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static("0"));
-  let (h_limit, h_remaining, h_reset) = (HeaderName::from_static("x-ratelimit-limit"), HeaderName::from_static("x-ratelimit-remaining"), HeaderName::from_static("x-ratelimit-reset"));
-  let st = Arc::new((RateLimitStore::<Option<IpAddr>>::new(&cfg), trust_proxy, cfg, h_limit, h_remaining, h_reset, limit_val, limit_str));
+  let st = Arc::new((
+    RateLimitStore::<Option<IpAddr>>::new(&cfg),
+    trust_proxy,
+    cfg,
+    HeaderName::from_static("x-ratelimit-limit"),
+    HeaderName::from_static("x-ratelimit-remaining"),
+    HeaderName::from_static("x-ratelimit-reset"),
+    limit_val,
+    limit_str,
+  ));
   on_request!(ctx, move |p, next| {
-    let key = p.req.remote_ip().map(|ip| {
-      let xff = st.1.needs_xff().then(|| p.req.headers().get_joined("x-forwarded-for")).flatten();
-      st.1.resolve_client_ip(ip, xff.as_deref())
-    });
+    let key = p.req.remote_ip().map(|ip| st.1.resolve_client_ip(ip, st.1.needs_xff().then(|| p.req.headers().get_joined("x-forwarded-for")).flatten().as_deref()));
     let r = st.0.check(key);
     if r.allowed {
       if st.2.add_headers {
-        let rem_val = u64_header_value(r.remaining);
-        let rst_val = u64_header_value(r.reset_secs);
+        let (rem_val, rst_val) = (u64_header_value(r.remaining), u64_header_value(r.reset_secs));
         p.res.with_headers(|h| {
           h.set_ntex_header(st.3.clone(), st.6.clone());
           h.set_ntex_header(st.4.clone(), rem_val);
