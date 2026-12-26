@@ -107,13 +107,14 @@ pub(crate) type FlatBindingsArc = Arc<Vec<(String, LogValue)>>;
 
 #[derive(Debug, Default)]
 pub struct Bindings {
+  span: Option<FlatBindingsArc>,
   parent: Option<FlatBindingsArc>,
   overlay: Vec<(String, LogValue)>,
   len: AtomicUsize,
 }
 impl Clone for Bindings {
   fn clone(&self) -> Self {
-    Self { parent: self.parent.clone(), overlay: self.overlay.clone(), len: AtomicUsize::new(self.len.load(Ordering::Relaxed)) }
+    Self { span: self.span.clone(), parent: self.parent.clone(), overlay: self.overlay.clone(), len: AtomicUsize::new(self.len.load(Ordering::Relaxed)) }
   }
 }
 impl Bindings {
@@ -122,32 +123,48 @@ impl Bindings {
       Self::default()
     } else {
       let len = flat.len();
-      Self { parent: Some(Arc::new(flat)), overlay: Vec::new(), len: AtomicUsize::new(len) }
+      Self { span: None, parent: Some(Arc::new(flat)), overlay: Vec::new(), len: AtomicUsize::new(len) }
     }
   }
   pub fn from_parent(parent: BindingsArc) -> Self {
     Self::from_flat(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
   }
   #[inline]
-  fn set_flat_parent(&mut self, flat: Option<&FlatBindingsArc>, len: usize) {
+  fn assign_flat(slot: &mut Option<FlatBindingsArc>, flat: Option<&FlatBindingsArc>) {
     match flat {
       Some(f) if !f.is_empty() => {
-        if !matches!(&self.parent, Some(cur) if Arc::ptr_eq(cur, f)) {
-          self.parent = Some(Arc::clone(f));
+        if !matches!(slot, Some(cur) if Arc::ptr_eq(cur, f)) {
+          *slot = Some(Arc::clone(f));
         }
       }
-      _ if self.parent.is_some() => self.parent = None,
+      _ if slot.is_some() => *slot = None,
       _ => {}
     }
+  }
+  #[inline]
+  fn set_flat_parents(&mut self, span: Option<&FlatBindingsArc>, parent: Option<&FlatBindingsArc>, len: usize) {
+    Self::assign_flat(&mut self.span, span);
+    Self::assign_flat(&mut self.parent, parent);
     *self.len.get_mut() = len;
   }
   #[inline]
-  pub(crate) fn set_or_clear_flat_parent(&mut self, flat: Option<&FlatBindingsArc>) {
-    self.set_flat_parent(flat, flat.map_or(0, |f| f.len()));
+  pub(crate) fn set_or_clear_flat_parents(&mut self, span: Option<&FlatBindingsArc>, parent: Option<&FlatBindingsArc>) {
+    let span = span.filter(|s| !s.is_empty());
+    let parent = parent.filter(|p| !p.is_empty());
+    let len = match (span, parent) {
+      (None, None) => 0,
+      (Some(s), None) => s.len(),
+      (None, Some(p)) => p.len(),
+      (Some(_), Some(_)) => usize::MAX,
+    };
+    self.set_flat_parents(span, parent, len);
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
   pub(crate) fn clear_keep_capacity(&mut self) {
+    if !matches!(&self.span, Some(f) if f.len() <= 16) {
+      self.span = None;
+    }
     if !matches!(&self.parent, Some(f) if f.len() <= 16) {
       self.parent = None;
     }
@@ -157,12 +174,13 @@ impl Bindings {
     }
     *self.len.get_mut() = 0;
   }
-  pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, parent: Option<&FlatBindingsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) {
+  pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&FlatBindingsArc>, parent: Option<&FlatBindingsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) {
+    let span = span.filter(|s| !s.is_empty());
     let parent = parent.filter(|p| !p.is_empty());
     let items = &mut self.overlay;
     items.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
     if items.is_empty() {
-      return self.set_or_clear_flat_parent(parent);
+      return self.set_or_clear_flat_parents(span, parent);
     }
     if items.len() >= 2 {
       items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -174,26 +192,27 @@ impl Bindings {
         eq
       });
     }
-    let len = if parent.is_some() { usize::MAX } else { items.len() };
-    self.set_flat_parent(parent, len);
+    let len = if span.is_some() || parent.is_some() { usize::MAX } else { items.len() };
+    self.set_flat_parents(span, parent, len);
   }
   #[inline]
   pub(crate) fn try_for_each_entry<E>(&self, mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
-    match (self.parent.as_ref(), self.overlay.is_empty()) {
-      (None, _) => self.overlay.iter().try_for_each(|(k, v)| f(k, v)),
-      (Some(s), true) => s.iter().try_for_each(|(k, v)| f(k, v)),
-      (Some(_), false) => self.iter().try_for_each(|(k, v)| f(k, v)),
+    match (self.span.as_ref(), self.parent.as_ref(), self.overlay.is_empty()) {
+      (None, None, _) => self.overlay.iter().try_for_each(|(k, v)| f(k, v)),
+      (Some(s), None, true) => s.iter().try_for_each(|(k, v)| f(k, v)),
+      (None, Some(p), true) => p.iter().try_for_each(|(k, v)| f(k, v)),
+      _ => self.iter().try_for_each(|(k, v)| f(k, v)),
     }
   }
   fn find_in<'a>(slice: &'a [(String, LogValue)], key: &str) -> Option<&'a LogValue> {
     slice.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().map(|i| &slice[i].1)
   }
   pub fn get(&self, key: &str) -> Option<&LogValue> {
-    Self::find_in(&self.overlay, key).or_else(|| self.parent.as_deref().and_then(|p| Self::find_in(p, key)))
+    Self::find_in(&self.overlay, key).or_else(|| self.parent.as_deref().and_then(|p| Self::find_in(p, key))).or_else(|| self.span.as_deref().and_then(|s| Self::find_in(s, key)))
   }
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.parent.is_none() && self.overlay.is_empty()
+    self.span.is_none() && self.parent.is_none() && self.overlay.is_empty()
   }
   #[inline]
   pub fn len(&self) -> usize {
@@ -204,20 +223,26 @@ impl Bindings {
   }
   #[cold]
   fn compute_len(&self) -> usize {
-    let n = match self.parent.as_deref() {
-      None => self.overlay.len(),
-      Some(p) => p.len() + self.overlay.iter().filter(|(k, _)| Self::find_in(p, k).is_none()).count(),
+    let n = match (self.span.as_deref(), self.parent.as_deref(), self.overlay.is_empty()) {
+      (None, None, _) => self.overlay.len(),
+      (Some(s), None, true) => s.len(),
+      (None, Some(p), true) => p.len(),
+      (None, Some(p), false) => p.len() + self.overlay.iter().filter(|(k, _)| Self::find_in(p, k).is_none()).count(),
+      (Some(s), None, false) => s.len() + self.overlay.iter().filter(|(k, _)| Self::find_in(s, k).is_none()).count(),
+      (Some(s), Some(p), true) => s.len() + p.iter().filter(|(k, _)| Self::find_in(s, k).is_none()).count(),
+      (Some(_), Some(_), false) => self.iter().count(),
     };
     self.len.store(n, Ordering::Relaxed);
     n
   }
   #[inline]
   pub fn iter(&self) -> BindingsIter<'_> {
-    BindingsIter { parent: self.parent.as_deref().map_or(&[], Vec::as_slice), overlay: &self.overlay }
+    BindingsIter { span: self.span.as_deref().map_or(&[], Vec::as_slice), parent: self.parent.as_deref().map_or(&[], Vec::as_slice), overlay: &self.overlay }
   }
 }
 
 pub struct BindingsIter<'a> {
+  span: &'a [(String, LogValue)],
   parent: &'a [(String, LogValue)],
   overlay: &'a [(String, LogValue)],
 }
@@ -225,23 +250,43 @@ impl<'a> Iterator for BindingsIter<'a> {
   type Item = (&'a str, &'a LogValue);
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let take = |s: &mut &'a [(String, LogValue)]| {
-      let (first, rest) = s.split_first()?;
-      *s = rest;
-      Some((first.0.as_str(), &first.1))
-    };
-    match (self.parent.first(), self.overlay.first()) {
-      (None, _) => take(&mut self.overlay),
-      (_, None) => take(&mut self.parent),
-      (Some(p), Some(o)) => match p.0.as_str().cmp(o.0.as_str()) {
-        std::cmp::Ordering::Less => take(&mut self.parent),
-        std::cmp::Ordering::Equal => {
-          self.parent = &self.parent[1..];
-          take(&mut self.overlay)
-        }
-        std::cmp::Ordering::Greater => take(&mut self.overlay),
-      },
+    let mut min_key: Option<&'a str> = None;
+    if let Some(e) = self.span.first() {
+      min_key = Some(e.0.as_str());
     }
+    if let Some(e) = self.parent.first() {
+      let k = e.0.as_str();
+      if min_key.is_none_or(|m| k < m) {
+        min_key = Some(k);
+      }
+    }
+    if let Some(e) = self.overlay.first() {
+      let k = e.0.as_str();
+      if min_key.is_none_or(|m| k < m) {
+        min_key = Some(k);
+      }
+    }
+    let key = min_key?;
+    let mut val: Option<&'a LogValue> = None;
+    if let Some((first, rest)) = self.span.split_first()
+      && first.0.as_str() == key
+    {
+      self.span = rest;
+      val = Some(&first.1);
+    }
+    if let Some((first, rest)) = self.parent.split_first()
+      && first.0.as_str() == key
+    {
+      self.parent = rest;
+      val = Some(&first.1);
+    }
+    if let Some((first, rest)) = self.overlay.split_first()
+      && first.0.as_str() == key
+    {
+      self.overlay = rest;
+      val = Some(&first.1);
+    }
+    val.map(|v| (key, v))
   }
 }
 impl<'a> IntoIterator for &'a Bindings {
@@ -259,7 +304,9 @@ impl PartialEq for Bindings {
     if self.len() != other.len() {
       return false;
     }
-    if self.overlay.is_empty()
+    if self.span.is_none()
+      && other.span.is_none()
+      && self.overlay.is_empty()
       && other.overlay.is_empty()
       && let (Some(a), Some(b)) = (&self.parent, &other.parent)
     {
@@ -305,6 +352,16 @@ fn ser_arc_str<S: serde::Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::E
 fn de_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Arc<str>, D::Error> {
   String::deserialize(de).map(Arc::from)
 }
+#[inline]
+fn ser_opt_arc_str<S: serde::Serializer>(s: &Option<Arc<str>>, ser: S) -> Result<S::Ok, S::Error> {
+  match s {
+    Some(v) => ser.serialize_some(v.as_ref()),
+    None => ser.serialize_none(),
+  }
+}
+fn de_opt_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Arc<str>>, D::Error> {
+  Option::<String>::deserialize(de).map(|opt| opt.map(Arc::from))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -324,6 +381,8 @@ pub struct Message {
   pub span_id: Option<[u8; 8]>,
   #[serde(default)]
   pub trace_flags: u8,
+  #[serde(default, serialize_with = "ser_opt_arc_str", deserialize_with = "de_opt_arc_str")]
+  pub span_name: Option<Arc<str>>,
 }
 impl Message {
   #[inline]

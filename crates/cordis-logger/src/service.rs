@@ -12,7 +12,7 @@ use cordis_core::lock::lock;
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, PrefixMap, env_filter, level_allows};
 use crate::message::{Bindings, BindingsArc, FlatBindingsArc, LogValue, Message};
 use crate::sink::{CachePadded, ConsoleExporter, Exporter, ExporterConfig};
-use crate::trace::{SpanContext, current_span_context};
+use crate::trace::{SpanContext, SpanMeta, with_current_span};
 
 #[cfg(not(target_arch = "wasm32"))]
 const OK_SHARDS: usize = 32;
@@ -50,14 +50,15 @@ fn init_shard(cell: &Cell<usize>) -> usize {
 }
 
 #[inline]
-fn alloc_message<F: FnOnce(&mut Bindings)>(
-  meta: (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<SpanContext>, pooled: Option<Arc<Message>>, fill_bindings: F,
+fn alloc_message<F: FnOnce(&mut Bindings, Option<&FlatBindingsArc>)>(
+  meta: (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>, pooled: Option<Arc<Message>>, fill_bindings: F,
 ) -> Arc<Message> {
   let (sn, ts, kind, level) = meta;
-  let (trace_id, span_id, trace_flags) = match span {
-    Some(ctx) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags()),
-    _ => (None, None, 0),
+  let (trace_id, span_id, trace_flags, span_meta) = match span {
+    Some((ctx, sm)) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags(), sm),
+    _ => (None, None, 0, None),
   };
+  let span_fields = span_meta.and_then(|m| m.fields.as_ref());
   let resolve_name = || if shared_name.as_ref() == name { Arc::clone(shared_name) } else { Arc::from(name) };
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(mut pooled) = pooled
@@ -67,14 +68,24 @@ fn alloc_message<F: FnOnce(&mut Bindings)>(
     if m.name.as_ref() != name {
       m.name = resolve_name();
     }
-    fill_bindings(&mut m.bindings);
+    match span_meta {
+      Some(sm) => {
+        if !matches!(&m.span_name, Some(cur) if Arc::ptr_eq(cur, &sm.name)) {
+          m.span_name = Some(Arc::clone(&sm.name));
+        }
+      }
+      None if m.span_name.is_some() => m.span_name = None,
+      None => {}
+    }
+    fill_bindings(&mut m.bindings, span_fields);
     return pooled;
   }
   #[cfg(target_arch = "wasm32")]
   let _ = pooled;
   let mut bindings = Bindings::default();
-  fill_bindings(&mut bindings);
-  Arc::new(Message { sn, ts, name: resolve_name(), kind, level, args, bindings, trace_id, span_id, trace_flags })
+  fill_bindings(&mut bindings, span_fields);
+  let span_name = span_meta.map(|sm| Arc::clone(&sm.name));
+  Arc::new(Message { sn, ts, name: resolve_name(), kind, level, args, bindings, trace_id, span_id, trace_flags, span_name })
 }
 
 #[inline]
@@ -83,7 +94,7 @@ fn recycle_message(#[allow(unused_mut)] mut msg: Arc<Message>) {
   if let Some(m) = Arc::get_mut(&mut msg) {
     m.args = Vec::new();
     m.bindings.clear_keep_capacity();
-    (m.trace_id, m.span_id, m.trace_flags) = (None, None, 0);
+    (m.trace_id, m.span_id, m.trace_flags, m.span_name) = (None, None, 0, None);
     let _ = LOCAL.try_with(|l| l.msg.replace(Some(msg)));
   }
   #[cfg(target_arch = "wasm32")]
@@ -413,7 +424,9 @@ impl LoggerService {
     }
   }
   #[inline]
-  fn dispatch_checked<F: FnOnce(&mut Bindings)>(&self, meta: (LoggerType, u8, bool, u64), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, fill_bindings: F) {
+  fn dispatch_checked<F: FnOnce(&mut Bindings, Option<&FlatBindingsArc>)>(
+    &self, meta: (LoggerType, u8, bool, u64), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, fill_bindings: F,
+  ) {
     let (kind, level, is_report, known_epoch) = meta;
     let snap = self.snapshot();
     let exporters = snap.exporters.as_slice();
@@ -433,8 +446,11 @@ impl LoggerService {
       i
     };
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
-    let span = if is_report { None } else { current_span_context() };
-    let msg = alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, span, pooled, fill_bindings);
+    let msg = if is_report {
+      alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, None, pooled, fill_bindings)
+    } else {
+      with_current_span(|span| alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, span, pooled, fill_bindings))
+    };
     let mut failures = Vec::new();
     if let [entry] = exporters {
       if let Some(err) = self.export_one(entry, &msg, shard_idx, sn, is_report) {
@@ -461,7 +477,7 @@ impl LoggerService {
       return;
     }
     for err in failures {
-      self.dispatch_checked((LoggerType::Error, 0, true, 0), &self.inner.logger_name, &self.inner.logger_name, None, vec![LogValue::String(err)], |b| b.set_or_clear_flat_parent(None));
+      self.dispatch_checked((LoggerType::Error, 0, true, 0), &self.inner.logger_name, &self.inner.logger_name, None, vec![LogValue::String(err)], |b, _| b.set_or_clear_flat_parents(None, None));
     }
   }
 }
@@ -557,17 +573,17 @@ impl Logger {
   #[inline(always)]
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
     if self.service.maybe_enabled(level, self.level) {
-      self.dispatch_enabled(kind, level, args, |b| b.set_or_clear_flat_parent(self.flat_bindings.as_ref()));
+      self.dispatch_enabled(kind, level, args, |b, span| b.set_or_clear_flat_parents(span, self.flat_bindings.as_ref()));
     }
   }
   #[inline(always)]
   pub fn log_with_fields<K: Into<String>>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
     if self.service.maybe_enabled(level, self.level) {
-      self.dispatch_enabled(kind, level, args, |b| b.fill_flat_overlay(self.flat_bindings.as_ref(), fields));
+      self.dispatch_enabled(kind, level, args, |b, span| b.fill_flat_overlay(span, self.flat_bindings.as_ref(), fields));
     }
   }
   #[inline(never)]
-  fn dispatch_enabled<F: FnOnce(&mut Bindings)>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fill: F) {
+  fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&FlatBindingsArc>)>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fill: F) {
     if let Some(known_epoch) = self.check_enabled_with_gate(self.service.load_gate(), level) {
       self.service.dispatch_checked((kind, level, false, known_epoch), &self.name, &self.target.shared_name, self.level, args, fill);
     }

@@ -40,6 +40,7 @@ fn ascii_msg() -> Arc<Message> {
     trace_id: None,
     span_id: None,
     trace_flags: 0,
+    span_name: None,
   })
 }
 
@@ -55,6 +56,7 @@ fn escaped_msg() -> Arc<Message> {
     trace_id: None,
     span_id: None,
     trace_flags: 0,
+    span_name: None,
   })
 }
 
@@ -131,6 +133,48 @@ fn run_perf_benchmarks() {
   bench("span_enter_exit", 500_000, || {
     let _g = span.enter();
     black_box(SpanContext::current());
+  });
+
+  let named_span = Span::named_with_fields("http:request", [("req_id", LogValue::from("req-0192837465")), ("tenant", LogValue::from("acme")), ("region", LogValue::from("us-east"))]);
+  bench("named_span_enter_exit", 500_000, || {
+    let _g = named_span.enter();
+    black_box(SpanContext::current());
+  });
+
+  struct NoopExporter(ExporterConfig);
+  impl Exporter for NoopExporter {
+    fn config(&self) -> ExporterConfig {
+      self.0.clone()
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      black_box(msg.sn);
+      Ok(())
+    }
+    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+      black_box(msg.sn);
+      Ok(())
+    }
+  }
+  let noop_svc = LoggerService::new();
+  if let Some(cid) = noop_svc.console_exporter_id() {
+    noop_svc.remove_exporter(cid);
+  }
+  noop_svc.refresh_env_log_filter_from(|_| None);
+  noop_svc.register_exporter(Arc::new(NoopExporter(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()))));
+  let base_log = noop_svc.logger("http:router");
+  let child_log = base_log.child([("req_id", LogValue::from("req-0192837465")), ("tenant", LogValue::from("acme")), ("region", LogValue::from("us-east"))]);
+  bench("dispatch_child_logger_3fields", 200_000, || {
+    child_log.info(black_box(Vec::new()));
+  });
+  span.in_scope(|| {
+    bench("dispatch_anon_span", 200_000, || {
+      base_log.info(black_box(Vec::new()));
+    });
+  });
+  named_span.in_scope(|| {
+    bench("dispatch_named_span_3fields", 200_000, || {
+      base_log.info(black_box(Vec::new()));
+    });
   });
 
   let dir = TempDir::new("sink");

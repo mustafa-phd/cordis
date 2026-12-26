@@ -1206,6 +1206,7 @@ fn logger_json_output_format_returns_feature_error_without_json_feature() {
     trace_id: None,
     span_id: None,
     trace_flags: 0,
+    span_name: None,
   };
   assert!(cordis_logger::encode_record(cordis_logger::FormatOptions { format: OutputFormat::Json, ..Default::default() }, &msg).unwrap_err().contains("json"));
 }

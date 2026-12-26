@@ -353,6 +353,10 @@ fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, ti
     return Err(depth_exceeded_err());
   }
   if let Some(ctx) = msg.valid_span_context() {
+    if let Some(span_name) = msg.span_name.as_deref() {
+      out.extend_from_slice(b" span_name=");
+      push_sanitized(out, span_name);
+    }
     out.extend_from_slice(b" trace_id=");
     out.extend_from_slice(encode_hex_lower(&ctx.trace_id()).as_bytes());
     out.extend_from_slice(b" span_id=");
@@ -567,6 +571,10 @@ mod json_ser {
     }
     out.push(b'}');
     if let Some(ctx) = msg.valid_span_context() {
+      if let Some(span_name) = msg.span_name.as_deref() {
+        out.extend_from_slice(b",\"span_name\":");
+        write_json_str(out, span_name);
+      }
       out.extend_from_slice(b",\"trace_id\":\"");
       out.extend_from_slice(encode_hex_lower(&ctx.trace_id()).as_bytes());
       out.extend_from_slice(b"\",\"span_id\":\"");
@@ -686,8 +694,15 @@ pub(crate) fn encode_message_postcard_into(out: &mut Vec<u8>, msg: &Message) -> 
     out.push(1);
     out.extend_from_slice(&ctx.span_id());
     out.push(ctx.trace_flags());
+    match msg.span_name.as_deref() {
+      Some(sn) => {
+        out.push(1);
+        push_pc_str(out, sn);
+      }
+      None => out.push(0),
+    }
   } else {
-    out.extend_from_slice(&[0, 0, 0]);
+    out.extend_from_slice(&[0, 0, 0, 0]);
   }
   Ok(())
 }
