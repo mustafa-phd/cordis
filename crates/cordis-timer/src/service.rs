@@ -1724,14 +1724,26 @@ fn drop_evicted_batch(sched_opt: Option<&Arc<Scheduler>>, shard: &Shard, pending
   }
 }
 
+enum FiberMetaInit {
+  Ready(Arc<FiberMeta>),
+  SchedulerRemoved,
+  InactiveContext,
+}
+
 #[inline]
-fn get_or_init_fiber_meta(sched: &Arc<Scheduler>, fk: FiberKey, signal: &AbortSignal, fiber: &cordis_core::Fiber, ctx: &Context) -> Option<Arc<FiberMeta>> {
-  let (meta, needs_sub) = match lock(&sched.fiber_meta).entry(fk) {
-    Entry::Occupied(e) => (Arc::clone(e.get()), false),
-    Entry::Vacant(e) => {
-      let meta = Arc::new(FiberMeta { shard_mask: AtomicU32::new(0), sub: Arc::new(OnceLock::new()) });
-      e.insert(Arc::clone(&meta));
-      (meta, true)
+fn get_or_init_fiber_meta(sched: &Arc<Scheduler>, fk: FiberKey, signal: &AbortSignal, fiber: &cordis_core::Fiber, ctx: &Context) -> FiberMetaInit {
+  let (meta, needs_sub) = {
+    let mut fiber_meta = lock(&sched.fiber_meta);
+    if sched.removed.load(Ordering::Acquire) {
+      return FiberMetaInit::SchedulerRemoved;
+    }
+    match fiber_meta.entry(fk) {
+      Entry::Occupied(e) => (Arc::clone(e.get()), false),
+      Entry::Vacant(e) => {
+        let meta = Arc::new(FiberMeta { shard_mask: AtomicU32::new(0), sub: Arc::new(OnceLock::new()) });
+        e.insert(Arc::clone(&meta));
+        (meta, true)
+      }
     }
   };
   if needs_sub {
@@ -1743,10 +1755,10 @@ fn get_or_init_fiber_meta(sched: &Arc<Scheduler>, fk: FiberKey, signal: &AbortSi
     }));
     if signal.is_aborted() || !is_fiber_live(fiber, ctx) {
       sched.cancel_fiber(fk);
-      return None;
+      return FiberMetaInit::InactiveContext;
     }
   }
-  Some(meta)
+  FiberMetaInit::Ready(meta)
 }
 
 fn check_and_evict_stale_name(sched: &Scheduler, by_name: &mut FastMap<Arc<str>, u64>, name: &str) -> Result<Option<EvictedJob>, ScheduleError> {
@@ -1792,10 +1804,17 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
   let mut kind_opt = Some(kind);
   let mut extra_opt = extra;
   let mut signal_opt = Some(signal);
-  let mut fiber_meta_opt: Option<Arc<FiberMeta>> = None;
+  let mut fiber_meta_opt: Option<(Arc<Scheduler>, Arc<FiberMeta>)> = None;
   loop {
     let has_name = extra_opt.as_deref().and_then(|e| e.name.as_ref()).is_some();
-    let (sched_opt, shard) = if is_repeat || has_name {
+    if fiber_meta_opt.as_ref().is_some_and(|(s, _)| s.removed.load(Ordering::Acquire)) {
+      fiber_meta_opt = None;
+    }
+    let (sched_opt, shard) = if let Some((meta_sched, _)) = &fiber_meta_opt {
+      let sched = Arc::clone(meta_sched);
+      let shard = Arc::clone(&sched.shards[shard_idx]);
+      (Some(sched), shard)
+    } else if is_repeat || has_name {
       let sched = get_or_create_scheduler_for(&handle);
       let shard = Arc::clone(&sched.shards[shard_idx]);
       (Some(sched), shard)
@@ -1812,6 +1831,7 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
     let mut evicted = None;
     let mut pending_evicted = Vec::new();
     let mut need_fiber_meta = false;
+    let mut shard_removed = false;
     let locked_res = {
       let mut by_name_guard = has_name.then(|| sched_opt.as_ref().map(|s| lock(&s.by_name))).flatten();
       let name_arc = by_name_guard.as_ref().and_then(|_| extra_opt.as_deref().and_then(|e| e.name.clone()));
@@ -1825,7 +1845,7 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
           stale_evicted = stale;
           let mut inner = lock(&shard.inner);
           if inner.removed {
-            fiber_meta_opt = None;
+            shard_removed = true;
             None
           } else {
             if !pending_ids.is_empty() {
@@ -1850,7 +1870,7 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
                 None => return Err(ScheduleError::RuntimeUnavailable),
               };
               let sig = signal_opt.take().unwrap_or_else(|| ctx.fiber().signal());
-              let (slot, state) = inner.insert_job(&shard, ctx.clone(), (fk, fiber_meta_opt.take()), body, extra_opt.take(), sig);
+              let (slot, state) = inner.insert_job(&shard, ctx.clone(), (fk, fiber_meta_opt.take().map(|(_, m)| m)), body, extra_opt.take(), sig);
               if state.signal.is_aborted() || !is_fiber_live(fiber, ctx) {
                 evicted = inner.terminal_evict_slot(slot, &shard, FLAG_CANCELLED | FLAG_FINISHED).map(|(ev, _)| ev);
                 Some(Err((ScheduleError::InactiveContext, !inner.needs_driver() && inner.active_driver.is_some() && inner.take_notify_token(), inner.active_driver.is_none() && inner.is_empty())))
@@ -1890,13 +1910,18 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
     if !pending_evicted.is_empty() || stale_evicted.is_some() || evicted.is_some() {
       drop_evicted_batch(sched_opt.as_ref(), &shard, pending_evicted, stale_evicted, evicted);
     }
+    if shard_removed {
+      fiber_meta_opt = None;
+      continue;
+    }
     if need_fiber_meta {
       let sched = sched_opt.as_ref().cloned().or_else(|| shard.sched()).unwrap_or_else(|| get_or_create_scheduler_for(&handle));
       let sig = signal_opt.as_ref().ok_or(ScheduleError::InactiveContext)?;
-      let Some(meta) = get_or_init_fiber_meta(&sched, fk, sig, fiber, ctx) else {
-        return Err(ScheduleError::InactiveContext);
-      };
-      fiber_meta_opt = Some(meta);
+      match get_or_init_fiber_meta(&sched, fk, sig, fiber, ctx) {
+        FiberMetaInit::Ready(meta) => fiber_meta_opt = Some((sched, meta)),
+        FiberMetaInit::SchedulerRemoved => {}
+        FiberMetaInit::InactiveContext => return Err(ScheduleError::InactiveContext),
+      }
       continue;
     }
     let Some(res) = locked_res else { continue };

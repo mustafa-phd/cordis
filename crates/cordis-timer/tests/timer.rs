@@ -4756,4 +4756,53 @@ mod native {
     assert_eq!(timer.active_count(), 0);
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn fresh_fiber_after_in_racing_idle_scheduler_prune_preserves_jobs_in_and_disposal() {
+    let rt_handle = tokio::runtime::Handle::current();
+    let metrics = rt_handle.metrics();
+    let (root, timer) = (Context::new(), TimerService);
+    let baseline = metrics.num_alive_tasks();
+    for round in 0..80usize {
+      let sentinel = timer.after_in(&root, secs(3600), async {});
+      assert!(sentinel.pause(), "sentinel must pause before prune race (round {round})");
+      wait_for_alive_tasks(&metrics, baseline, "driver exit for paused sentinel before prune race").await;
+      let mut children = Vec::with_capacity(3);
+      let mut child_ctxs = Vec::with_capacity(3);
+      for _ in 0..3 {
+        let (child, child_ctx) = spawn_child_ctx(&root).await;
+        children.push(child);
+        child_ctxs.push(child_ctx);
+      }
+      let gate = Arc::new(std::sync::Barrier::new(4));
+      let mut registrars = Vec::with_capacity(3);
+      for ctx in &child_ctxs {
+        let (g, h, ctx) = (Arc::clone(&gate), rt_handle.clone(), ctx.clone());
+        registrars.push(std::thread::spawn(move || {
+          let _enter = h.enter();
+          g.wait();
+          TimerService.after_in(&ctx, secs(3600), async {})
+        }));
+      }
+      gate.wait();
+      sentinel.cancel();
+      let handles: Vec<TimerHandle> = registrars.into_iter().map(|t| t.join().expect("registrar thread must not panic")).collect();
+      assert_eq!(timer.active_count(), handles.len(), "all fresh child timers must be counted (round {round})");
+      for (i, (ctx, h)) in child_ctxs.iter().zip(&handles).enumerate() {
+        assert!(h.is_active() && !h.is_cancelled(), "fresh child timer {i} must remain active (round {round})");
+        assert!(timer.job(h.id()).is_some(), "fresh child timer {i} must be visible in job() (round {round})");
+        let in_fiber: Vec<u64> = timer.jobs_in(ctx).into_iter().map(|j| j.id()).collect();
+        assert_eq!(in_fiber, vec![h.id()], "fresh child timer {i} must be visible in jobs_in() (round {round})");
+      }
+      for (i, (child, (ctx, h))) in children.into_iter().zip(child_ctxs.iter().zip(&handles)).enumerate() {
+        child.dispose().await.unwrap();
+        assert!(h.is_cancelled() && !h.is_active(), "disposing child {i} must cancel its timer (round {round})");
+        assert!(timer.jobs_in(ctx).is_empty(), "disposed child {i} must have empty jobs_in() (round {round})");
+      }
+      assert_eq!(timer.active_count(), 0, "disposing all child fibers must return active_count to 0 (round {round})");
+      assert!(timer.jobs().is_empty(), "no leaked timers may remain after child disposal (round {round})");
+      wait_for_alive_tasks(&metrics, baseline, "driver exit after prune race round").await;
+    }
+    root.fiber().dispose().await.unwrap();
+  }
 }
