@@ -2321,7 +2321,17 @@ async fn wasi_http_proxy_supports_0_2_2_and_0_2_6_inbound_and_outbound_component
     let mem = common::mem_mod_wat(pages, bump, data);
     let out_decl = if outgoing {
       format!(
-        r#"(alias export $http-types "outgoing-request" (type $out-req-ty)) (alias export $http-types "request-options" (type $req-opts-ty)) (alias export $http-types "future-incoming-response" (type $fut-resp-ty)) (alias export $http-types "error-code" (type $err-code-ty)) (import "wasi:http/outgoing-handler@{ver}" (instance $outgoing-handler (alias outer 1 $out-req-ty (type $or-o)) (export "outgoing-request" (type $or (eq $or-o))) (alias outer 1 $req-opts-ty (type $ro-o)) (export "request-options" (type $ro (eq $ro-o))) (alias outer 1 $fut-resp-ty (type $fr-o)) (export "future-incoming-response" (type $fr (eq $fr-o))) (alias outer 1 $err-code-ty (type $ec-o)) (export "error-code" (type $ec (eq $ec-o))) (export "handle" (func (param "request" (own $or)) (param "options" (option (own $ro))) (result (result (own $fr) (error $ec)))))))"#
+        r#"(alias export $http-types "outgoing-request" (type $out-req-ty))
+  (alias export $http-types "request-options" (type $req-opts-ty))
+  (alias export $http-types "future-incoming-response" (type $fut-resp-ty))
+  (alias export $http-types "error-code" (type $err-code-ty))
+  (import "wasi:http/outgoing-handler@{ver}" (instance $outgoing-handler
+    (alias outer 1 $out-req-ty (type $or-o)) (export "outgoing-request" (type $or (eq $or-o)))
+    (alias outer 1 $req-opts-ty (type $ro-o)) (export "request-options" (type $ro (eq $ro-o)))
+    (alias outer 1 $fut-resp-ty (type $fr-o)) (export "future-incoming-response" (type $fr (eq $fr-o)))
+    (alias outer 1 $err-code-ty (type $ec-o)) (export "error-code" (type $ec (eq $ec-o)))
+    (export "handle" (func (param "request" (own $or)) (param "options" (option (own $ro))) (result (result (own $fr) (error $ec)))))
+  ))"#
       )
     } else {
       String::new()
@@ -2329,17 +2339,35 @@ async fn wasi_http_proxy_supports_0_2_2_and_0_2_6_inbound_and_outbound_component
     let (mut aliases, mut lowers, mut imports, mut exports) = (String::new(), String::new(), String::new(), String::new());
     for &(name, src, lower_opts, sig) in items {
       if let Some(res_ty) = src.strip_prefix("drop:") {
-        lowers.push_str(&format!("(core func $c-{name} (canon resource.drop ${res_ty})) "));
+        lowers.push_str(&format!("  (core func $c-{name} (canon resource.drop ${res_ty}))\n"));
       } else {
         let (inst, wit) = src.split_once('|').unwrap();
-        aliases.push_str(&format!(r#"(alias export ${inst} "{wit}" (func ${name})) "#));
-        lowers.push_str(&format!("(core func $c-{name} (canon lower (func ${name}) {lower_opts})) "));
+        aliases.push_str(&format!("  (alias export ${inst} \"{wit}\" (func ${name}))\n"));
+        lowers.push_str(&format!("  (core func $c-{name} (canon lower (func ${name}) {lower_opts}))\n"));
       }
-      imports.push_str(&format!(r#"(import "env" "{name}" (func ${name} {sig})) "#));
-      exports.push_str(&format!(r#"(export "{name}" (func $c-{name})) "#));
+      imports.push_str(&format!("    (import \"env\" \"{name}\" (func ${name} {sig}))\n"));
+      exports.push_str(&format!("    (export \"{name}\" (func $c-{name}))\n"));
     }
     let wat = format!(
-      r#"(component {types_decl} {out_decl} {mem} {aliases} {lowers} (core module $impl_mod (import "env" "memory" (memory {pages})) {imports} (func (export "handle") (param $req i32) (param $out i32) {handle_body})) (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)) {exports})))) (alias export $http-types "incoming-request" (type $inc-req)) (alias export $http-types "response-outparam" (type $resp-out)) (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle"))) (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle))) (export "wasi:http/incoming-handler@{ver}" (instance $ih)))"#
+      r#"(component
+  {types_decl}
+  {out_decl}
+  {mem}
+{aliases}{lowers}  (core module $impl_mod
+    (import "env" "memory" (memory {pages}))
+{imports}    (func (export "handle") (param $req i32) (param $out i32)
+      {handle_body}
+    )
+  )
+  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+    (export "memory" (memory $memory))
+{exports}  ))))
+  (alias export $http-types "incoming-request" (type $inc-req))
+  (alias export $http-types "response-outparam" (type $resp-out))
+  (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
+  (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
+  (export "wasi:http/incoming-handler@{ver}" (instance $ih))
+)"#
     );
     wat::parse_str(&wat).unwrap_or_else(|e| panic!("versioned component {ver} WAT failed: {e}"))
   }
@@ -2359,9 +2387,21 @@ async fn wasi_http_proxy_supports_0_2_2_and_0_2_6_inbound_and_outbound_component
     items.push(("fields-append", "http-types|[method]fields.append", "(memory $memory)", "(param i32 i32 i32 i32 i32 i32)"));
     let data = format!(r#"(data (i32.const 1024) "{}") (data (i32.const 1536) "x-wasi-ver") (data (i32.const 1600) "{ver}")"#, common::escape_wat_bytes(body.as_bytes()));
     let hbody = format!(
-      r#"(local $hdrs i32) (local $resp i32) (local $obody i32) (local $ostream i32) (local.set $hdrs (call $fields-new)) (call $fields-append (local.get $hdrs) (i32.const 1536) (i32.const 10) (i32.const 1600) (i32.const {}) (i32.const 2048)) (local.set $resp (call $resp-new (local.get $hdrs))) (drop (call $resp-set-status (local.get $resp) (i32.const {status}))) (call $resp-body (local.get $resp) (i32.const 2048)) (local.set $obody (i32.load (i32.const 2052))) (call $body-write (local.get $obody) (i32.const 2048)) (local.set $ostream (i32.load (i32.const 2052))) (call $stream-write (local.get $ostream) (i32.const 1024) (i32.const {}) (i32.const 2048)) (call $stream-drop (local.get $ostream)) (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2048)) (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
-      ver.len(),
-      body.len()
+      r#"(local $hdrs i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+      (local.set $hdrs (call $fields-new))
+      (call $fields-append (local.get $hdrs) (i32.const 1536) (i32.const 10) (i32.const 1600) (i32.const {ver_len}) (i32.const 2048))
+      (local.set $resp (call $resp-new (local.get $hdrs)))
+      (drop (call $resp-set-status (local.get $resp) (i32.const {status})))
+      (call $resp-body (local.get $resp) (i32.const 2048))
+      (local.set $obody (i32.load (i32.const 2052)))
+      (call $body-write (local.get $obody) (i32.const 2048))
+      (local.set $ostream (i32.load (i32.const 2052)))
+      (call $stream-write (local.get $ostream) (i32.const 1024) (i32.const {body_len}) (i32.const 2048))
+      (call $stream-drop (local.get $ostream))
+      (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ver_len = ver.len(),
+      body_len = body.len(),
     );
     build_versioned_http_component(ver, 1, 4096, &data, false, &items, &hbody)
   };
@@ -2384,9 +2424,21 @@ async fn wasi_http_proxy_supports_0_2_2_and_0_2_6_inbound_and_outbound_component
     ]);
     let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "{path}")"#);
     let hbody = format!(
-      r#"(local $hdrs i32) (local $oreq i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32) (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32) (local.set $hdrs (call $fields-new)) (local.set $oreq (call $out-req-new (local.get $hdrs))) (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0))) (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {}))) (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {}))) (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048)) (local.set $fut (i32.load (i32.const 2056))) (local.set $poll (call $fut-sub (local.get $fut))) (call $poll-block (local.get $poll)) (call $poll-drop (local.get $poll)) (call $fut-get (local.get $fut) (i32.const 2048)) {FORWARD_UPSTREAM_BODY_WAT}"#,
-      authority.len(),
-      path.len()
+      r#"(local $hdrs i32) (local $oreq i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32) (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+      (local.set $hdrs (call $fields-new))
+      (local.set $oreq (call $out-req-new (local.get $hdrs)))
+      (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+      (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {path_len})))
+      (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (local.set $fut (i32.load (i32.const 2056)))
+      (local.set $poll (call $fut-sub (local.get $fut)))
+      (call $poll-block (local.get $poll))
+      (call $poll-drop (local.get $poll))
+      (call $fut-get (local.get $fut) (i32.const 2048))
+      {FORWARD_UPSTREAM_BODY_WAT}"#,
+      auth_len = authority.len(),
+      path_len = path.len(),
     );
     build_versioned_http_component(ver, 2, 8192, &data, true, &items, &hbody)
   };
@@ -2483,14 +2535,75 @@ async fn wasi_http_server_bridge_returns_413_for_wrapped_payload_too_large() {
 }
 #[tokio::test]
 async fn wasi_http_aliased_fields_from_list_and_set_reject_without_oom() {
+  // 2 pages (128 KiB) guest memory builds a 2048-entry aliased list where every entry
+  // points to the same 4 KiB value buffer (~8 MiB logical size from 128 KiB guest memory).
   let build_aliased_fields_wasm = |use_set: bool| -> Vec<u8> {
     let body = if use_set {
-      r#"(local $f i32) (local $i i32) (local $off i32) (memory.fill (i32.const 4096) (i32.const 98) (i32.const 4096)) (local.set $f (call $fields-new)) (loop $fill (local.set $off (i32.add (i32.const 16384) (i32.mul (local.get $i) (i32.const 8)))) (i32.store (local.get $off) (i32.const 4096)) (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 4096)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $fill (i32.lt_u (local.get $i) (i32.const 2048)))) (call $fields-set (local.get $f) (i32.const 1024) (i32.const 6) (i32.const 16384) (i32.const 2048) (i32.const 2048))"#
+      r#"(local $f i32) (local $i i32) (local $off i32)
+        (memory.fill (i32.const 4096) (i32.const 98) (i32.const 4096))
+        (local.set $f (call $fields-new))
+        (loop $fill
+          (local.set $off (i32.add (i32.const 16384) (i32.mul (local.get $i) (i32.const 8))))
+          (i32.store (local.get $off) (i32.const 4096))
+          (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 4096))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $fill (i32.lt_u (local.get $i) (i32.const 2048)))
+        )
+        (call $fields-set (local.get $f) (i32.const 1024) (i32.const 6) (i32.const 16384) (i32.const 2048) (i32.const 2048))"#
     } else {
-      r#"(local $i i32) (local $off i32) (memory.fill (i32.const 4096) (i32.const 97) (i32.const 4096)) (loop $fill (local.set $off (i32.add (i32.const 16384) (i32.mul (local.get $i) (i32.const 16)))) (i32.store (local.get $off) (i32.const 1024)) (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 6)) (i32.store (i32.add (local.get $off) (i32.const 8)) (i32.const 4096)) (i32.store (i32.add (local.get $off) (i32.const 12)) (i32.const 4096)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $fill (i32.lt_u (local.get $i) (i32.const 2048)))) (call $fields-from-list (i32.const 16384) (i32.const 2048) (i32.const 2048))"#
+      r#"(local $i i32) (local $off i32)
+        (memory.fill (i32.const 4096) (i32.const 97) (i32.const 4096))
+        (loop $fill
+          (local.set $off (i32.add (i32.const 16384) (i32.mul (local.get $i) (i32.const 16))))
+          (i32.store (local.get $off) (i32.const 1024))
+          (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 6))
+          (i32.store (i32.add (local.get $off) (i32.const 8)) (i32.const 4096))
+          (i32.store (i32.add (local.get $off) (i32.const 12)) (i32.const 4096))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $fill (i32.lt_u (local.get $i) (i32.const 2048)))
+        )
+        (call $fields-from-list (i32.const 16384) (i32.const 2048) (i32.const 2048))"#
     };
     let wat = format!(
-      r#"(component (import "wasi:http/types@0.2.0" (instance $http-types (type $hdr-err-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable"))) (export "header-error" (type $hdr-err (eq $hdr-err-def))) (export "fields" (type $fields (sub resource))) (export "incoming-request" (type $inc-req (sub resource))) (export "response-outparam" (type $resp-out (sub resource))) (export "[constructor]fields" (func (result (own $fields)))) (export "[static]fields.from-list" (func (param "entries" (list (tuple string (list u8)))) (result (result (own $fields) (error $hdr-err))))) (export "[method]fields.set" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list (list u8))) (result (result (error $hdr-err))))))) {mem} (alias export $http-types "[constructor]fields" (func $fields-new)) (alias export $http-types "[static]fields.from-list" (func $fields-from-list)) (alias export $http-types "[method]fields.set" (func $fields-set)) (core func $c-fields-new (canon lower (func $fields-new))) (core func $c-fields-from-list (canon lower (func $fields-from-list) (memory $memory))) (core func $c-fields-set (canon lower (func $fields-set) (memory $memory))) (core module $impl (import "env" "memory" (memory 2)) (import "env" "fields-new" (func $fields-new (result i32))) (import "env" "fields-from-list" (func $fields-from-list (param i32 i32 i32))) (import "env" "fields-set" (func $fields-set (param i32 i32 i32 i32 i32 i32))) (func (export "handle") (param $req i32) (param $out i32) {body})) (core instance $impl_inst (instantiate $impl (with "env" (instance (export "memory" (memory $memory)) (export "fields-new" (func $c-fields-new)) (export "fields-from-list" (func $c-fields-from-list)) (export "fields-set" (func $c-fields-set)))))) (alias export $http-types "incoming-request" (type $inc-req)) (alias export $http-types "response-outparam" (type $resp-out)) (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle"))) (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle))) (export "wasi:http/incoming-handler@0.2.0" (instance $ih)))"#,
+      r#"(component
+        (import "wasi:http/types@0.2.0" (instance $http-types
+          (type $hdr-err-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
+          (export "header-error" (type $hdr-err (eq $hdr-err-def)))
+          (export "fields" (type $fields (sub resource)))
+          (export "incoming-request" (type $inc-req (sub resource)))
+          (export "response-outparam" (type $resp-out (sub resource)))
+          (export "[constructor]fields" (func (result (own $fields))))
+          (export "[static]fields.from-list" (func (param "entries" (list (tuple string (list u8)))) (result (result (own $fields) (error $hdr-err)))))
+          (export "[method]fields.set" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list (list u8))) (result (result (error $hdr-err)))))
+        ))
+        {mem}
+        (alias export $http-types "[constructor]fields" (func $fields-new))
+        (alias export $http-types "[static]fields.from-list" (func $fields-from-list))
+        (alias export $http-types "[method]fields.set" (func $fields-set))
+        (core func $c-fields-new (canon lower (func $fields-new)))
+        (core func $c-fields-from-list (canon lower (func $fields-from-list) (memory $memory)))
+        (core func $c-fields-set (canon lower (func $fields-set) (memory $memory)))
+        (core module $impl
+          (import "env" "memory" (memory 2))
+          (import "env" "fields-new" (func $fields-new (result i32)))
+          (import "env" "fields-from-list" (func $fields-from-list (param i32 i32 i32)))
+          (import "env" "fields-set" (func $fields-set (param i32 i32 i32 i32 i32 i32)))
+          (func (export "handle") (param $req i32) (param $out i32)
+            {body}
+          )
+        )
+        (core instance $impl_inst (instantiate $impl (with "env" (instance
+          (export "memory" (memory $memory))
+          (export "fields-new" (func $c-fields-new))
+          (export "fields-from-list" (func $c-fields-from-list))
+          (export "fields-set" (func $c-fields-set))
+        ))))
+        (alias export $http-types "incoming-request" (type $inc-req))
+        (alias export $http-types "response-outparam" (type $resp-out))
+        (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
+        (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
+        (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+      )"#,
       mem = common::mem_mod_wat(2, 65536, r#"(data (i32.const 1024) "x-test")"#),
     );
     wat::parse_str(&wat).expect("parse aliased fields WAT")
