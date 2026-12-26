@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use cordis_ssr::{TemplateValue, find_byte2, scan_unquoted_bytes};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, TemplateImport, VmLimits};
+use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, TemplateImport, VmLimits};
 
 const SCOPE_MAP_THRESHOLD: usize = 16;
 
@@ -70,7 +70,11 @@ impl<'a> ScopeTable<'a> {
 }
 
 pub(crate) fn compile_expr_into(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &dyn Fn(&str) -> Option<u32>) -> Result<ExprId, TemplateError> {
-  let mut p = ExprParser { s: src, i: 0, base, depth: 0, max_depth: limits.max_depth, arena, lookup_slot };
+  let max_depth = limits.max_depth.min(MAX_EXEC_BUILD_DEPTH);
+  if max_depth == 0 {
+    return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: 0 }, base));
+  }
+  let mut p = ExprParser { s: src, i: 0, base, depth: 1, max_depth, arena, lookup_slot };
   p.ws();
   if p.i >= p.s.len() {
     return Err(TemplateError::parse("empty expression", base));
@@ -109,7 +113,7 @@ pub(crate) fn compile_frontmatter_into<'a>(
     }
     let sp = SourceSpan::new(cur_line, col_base + lead_ws, line_off + lead_ws);
     let stmt = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
-    let mut p = ExprParser { s: stmt, i: 0, base: sp, depth: 0, max_depth: limits.max_depth, arena, lookup_slot: &|_| None };
+    let mut p = ExprParser { s: stmt, i: 0, base: sp, depth: 1, max_depth: limits.max_depth.min(MAX_EXEC_BUILD_DEPTH), arena, lookup_slot: &|_| None };
     if p.eat_kw("import") {
       let name = p.take_ident().filter(|_| p.eat_kw("from")).ok_or_else(|| TemplateError::parse("expected `import Name from \"./path\"`", sp))?.to_owned();
       let path = p.parse_string()?;

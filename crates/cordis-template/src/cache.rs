@@ -14,7 +14,7 @@ use crate::error::TemplateError;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 use crate::ir::DEFAULT_MAX_COMPONENT_DEPTH;
 use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash};
-use crate::render::{ResolvedChildSlot, ScopedComponents};
+use crate::render::{ResolvedCall, ResolvedNodePlan, ResolvedPlan, ScopedComponents, build_prop_map};
 
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
 pub const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
@@ -61,7 +61,7 @@ impl ResolvedGraph {
 pub(crate) struct ResolvedEntry {
   tpl: Arc<CompiledTemplate>,
   graph: ResolvedGraph,
-  root_children: Vec<ResolvedChildSlot>,
+  plan: ResolvedPlan,
   has_host_call: bool,
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   inline_safe: bool,
@@ -76,8 +76,8 @@ impl ResolvedEntry {
     &self.graph
   }
   #[inline]
-  pub(crate) fn root_children(&self) -> &[ResolvedChildSlot] {
-    &self.root_children
+  pub(crate) fn plan(&self) -> Option<&ResolvedPlan> {
+    (!self.plan.nodes.is_empty()).then_some(&self.plan)
   }
   #[inline]
   pub(crate) fn has_host_call(&self) -> bool {
@@ -90,24 +90,60 @@ impl ResolvedEntry {
   }
 }
 
-fn build_root_children(tpl: &CompiledTemplate, graph: &ResolvedGraph) -> Vec<ResolvedChildSlot> {
+fn build_resolved_plan(tpl: &Arc<CompiledTemplate>, root_path: Option<Arc<Path>>, graph: &ResolvedGraph) -> ResolvedPlan {
   if !tpl.summary_flags().2 {
-    return Vec::new();
+    return ResolvedPlan::default();
   }
-  let Ok(prog) = tpl.exec_program() else {
-    return Vec::new();
-  };
-  let root_path = graph.scoped.root();
-  let scope_map = (!tpl.imports.is_empty()).then(|| root_path.and_then(|p| graph.scoped.scope_map(p))).flatten();
-  (0..prog.component_count())
-    .map(|idx| {
-      let (name, _, _, _) = prog.component(idx as u32);
-      scope_map
+  let mut nodes: Vec<ResolvedNodePlan> = Vec::with_capacity(4);
+  nodes.push(ResolvedNodePlan { tpl: Arc::clone(tpl), path: root_path.clone(), children: Vec::new() });
+  let mut cur = 0usize;
+  while cur < nodes.len() {
+    if !nodes[cur].tpl.summary_flags().2 {
+      cur += 1;
+      continue;
+    }
+    let cur_tpl = Arc::clone(&nodes[cur].tpl);
+    let cur_path = nodes[cur].path.clone();
+    let Ok(prog) = cur_tpl.exec_program() else {
+      cur += 1;
+      continue;
+    };
+    let count = prog.component_count();
+    if count == 0 {
+      cur += 1;
+      continue;
+    }
+    let scope_map = (!cur_tpl.imports.is_empty()).then(|| cur_path.as_deref().and_then(|p| graph.scoped.scope_map(p))).flatten();
+    let allow_flat = !(cur_path.is_some() && root_path.as_deref() != cur_path.as_deref());
+    let mut children = Vec::with_capacity(count);
+    for idx in 0..count {
+      let (name, comp_props, _, has_dup_props, has_props_key) = prog.component(idx as u32);
+      let resolved = scope_map
         .and_then(|m| m.get(name))
         .map(|(dp, dt)| (Some(Arc::clone(dp)), Arc::clone(dt)))
-        .or_else(|| graph.components.get(name).map(|dt| (graph.scoped.resolve_fallback_arc_path(name, &dt.hash), Arc::clone(dt))))
-    })
-    .collect()
+        .or_else(|| allow_flat.then(|| graph.components.get(name).map(|dt| (graph.scoped.resolve_fallback_arc_path(name, &dt.hash), Arc::clone(dt)))).flatten());
+      let call = resolved.map(|(child_path, child_tpl)| {
+        let prop_map = if !has_dup_props && !has_props_key && comp_props.len() > 1 {
+          child_tpl.exec_program().ok().and_then(|cprog| build_prop_map(prog, comp_props, cprog, has_dup_props, has_props_key))
+        } else {
+          None
+        };
+        let ptr = Arc::as_ptr(&child_tpl);
+        let node_idx = if let Some(existing) = nodes.iter().position(|n| Arc::as_ptr(&n.tpl) == ptr && n.path.as_deref() == child_path.as_deref()) {
+          existing as u32
+        } else {
+          let next_idx = nodes.len() as u32;
+          nodes.push(ResolvedNodePlan { tpl: child_tpl, path: child_path, children: Vec::new() });
+          next_idx
+        };
+        ResolvedCall { node_idx, prop_map }
+      });
+      children.push(call);
+    }
+    nodes[cur].children = children;
+    cur += 1;
+  }
+  ResolvedPlan { nodes }
 }
 
 fn graph_has_host_call(tpl: &CompiledTemplate, graph: &ResolvedGraph) -> bool {
@@ -401,7 +437,13 @@ impl WaitingDeps {
   fn index_path(&mut self, path: &Arc<Path>) {
     for anc in path.ancestors().skip(1) {
       if !anc.as_os_str().is_empty() {
-        self.dir_index.entry(anc.to_path_buf()).or_default().insert(Arc::clone(path));
+        if let Some(set) = self.dir_index.get_mut(anc) {
+          set.insert(Arc::clone(path));
+        } else {
+          let mut set = HashSet::new();
+          set.insert(Arc::clone(path));
+          self.dir_index.insert(anc.to_path_buf(), set);
+        }
       }
     }
     if path.is_relative() {
@@ -791,7 +833,13 @@ impl TemplateCache {
     {
       for anc in path.ancestors().skip(1) {
         if !anc.as_os_str().is_empty() {
-          self.dir_index.entry(anc.to_path_buf()).or_default().insert(id);
+          if let Some(set) = self.dir_index.get_mut(anc) {
+            set.insert(id);
+          } else {
+            let mut set = HashSet::new();
+            set.insert(id);
+            self.dir_index.insert(anc.to_path_buf(), set);
+          }
         }
       }
       if path.is_relative() {
@@ -1206,14 +1254,14 @@ impl TemplateCache {
       let graph = guard.resolve_graph_locked(Some((id, Arc::clone(&entry_path), Arc::clone(&tpl))), namespace)?;
       (ver, entry_path, tpl, graph)
     };
-    let root_children = build_root_children(&tpl, &graph);
+    let plan = build_resolved_plan(&tpl, Some(Arc::clone(&entry_path)), &graph);
     let has_host_call = graph_has_host_call(&tpl, &graph);
     #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
     let inline_safe = is_inline_safe(&tpl, &graph);
     let entry = Arc::new(ResolvedEntry {
       tpl,
       graph,
-      root_children,
+      plan,
       has_host_call,
       #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
       inline_safe,
