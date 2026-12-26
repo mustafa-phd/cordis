@@ -143,10 +143,7 @@ async fn handle_wasi_http_server_request_inner(
   };
   let resp = match handle.handle_wasi_http_request_streaming(incoming).await {
     Ok(resp) => resp,
-    Err(crate::WasmHostError::PayloadTooLarge { .. }) => {
-      return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
-    }
-    Err(_) if inbound_server_overflow.load(Ordering::Acquire) => {
+    Err(err) if err.is_payload_too_large() || inbound_server_overflow.load(Ordering::Acquire) => {
       return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
     }
     Err(_) => return Err(HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into()),

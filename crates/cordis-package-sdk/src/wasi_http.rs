@@ -142,6 +142,7 @@ pub enum HttpError {
   InvalidHeader(String),
   InvalidStatus(u16),
   BodyTooLarge { size: usize, limit: usize },
+  RequestBodyTooLarge { size: usize, limit: usize },
   PayloadTooLarge,
   Codec(GuestError),
   Utf8(String),
@@ -149,12 +150,27 @@ pub enum HttpError {
   Unsupported(&'static str),
   Other(String),
 }
+impl HttpError {
+  /// Maps an [`HttpError`] to an HTTP [`Response`], distinguishing incoming client request
+  /// payload overflows (`413 Payload Too Large`) from upstream outgoing response overflows
+  /// (`502 Bad Gateway`).
+  pub fn to_response(&self) -> Response {
+    match self {
+      Self::RequestBodyTooLarge { limit, .. } if *limit > 0 => Response::payload_too_large(format!("HTTP request body exceeds limit of {limit} bytes")),
+      Self::RequestBodyTooLarge { .. } | Self::PayloadTooLarge => Response::payload_too_large("HTTP request body exceeds maximum allowed size"),
+      Self::BodyTooLarge { limit, .. } if *limit > 0 => Response::bad_gateway(format!("upstream HTTP response body exceeds limit of {limit} bytes")),
+      Self::BodyTooLarge { .. } => Response::bad_gateway("upstream HTTP response body exceeds maximum allowed size"),
+      _ => Response::internal_error("internal HTTP request error"),
+    }
+  }
+}
 impl fmt::Display for HttpError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::InvalidHeader(msg) => write!(f, "invalid HTTP header: {msg}"),
       Self::InvalidStatus(code) => write!(f, "invalid HTTP status code: {code}"),
       Self::BodyTooLarge { size, limit } => write!(f, "HTTP body size {size} bytes exceeds limit of {limit} bytes"),
+      Self::RequestBodyTooLarge { size, limit } => write!(f, "HTTP request body size {size} bytes exceeds limit of {limit} bytes"),
       Self::PayloadTooLarge => f.write_str("HTTP request body exceeds maximum allowed size"),
       Self::Codec(err) => write!(f, "HTTP codec error: {err}"),
       Self::Utf8(msg) => write!(f, "invalid UTF-8 in HTTP body: {msg}"),
@@ -433,7 +449,7 @@ impl Response {
   pub fn redirect(status: u16, location: impl Into<String>) -> Self {
     Self::new(status, Vec::new()).header("location", location)
   }
-  impl_status_responses!(bad_request => 400, unauthorized => 401, forbidden => 403, not_found => 404, method_not_allowed => 405, payload_too_large => 413, internal_error => 500);
+  impl_status_responses!(bad_request => 400, unauthorized => 401, forbidden => 403, not_found => 404, method_not_allowed => 405, payload_too_large => 413, internal_error => 500, bad_gateway => 502);
   pub fn status(mut self, status: u16) -> Self {
     self.status = status;
     self
@@ -507,11 +523,25 @@ struct IncomingBodyInner {
   data: Option<Vec<u8>>,
   offset: usize,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IncomingBodyKind {
+  Request,
+  Response,
+}
 /// Incremental incoming HTTP body reader backed by a WASI `input-stream` on `wasm32`.
 pub struct IncomingBodyStream {
   inner: IncomingBodyInner,
+  kind: IncomingBodyKind,
 }
 impl IncomingBodyStream {
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+  pub fn from_request_bytes(data: impl Into<Vec<u8>>) -> Self {
+    Self { inner: IncomingBodyInner { data: Some(data.into()), offset: 0 }, kind: IncomingBodyKind::Request }
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+  pub fn from_response_bytes(data: impl Into<Vec<u8>>) -> Self {
+    Self { inner: IncomingBodyInner { data: Some(data.into()), offset: 0 }, kind: IncomingBodyKind::Response }
+  }
   pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
     #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
     {
@@ -529,12 +559,19 @@ impl IncomingBodyStream {
       Ok(Some(chunk))
     }
   }
-  /// Drains the entire stream into a `Vec<u8>`, returning [`HttpError::BodyTooLarge`] if `max_bytes` is exceeded.
+  /// Drains the entire stream into a `Vec<u8>`, returning [`HttpError::RequestBodyTooLarge`] for
+  /// incoming request streams or [`HttpError::BodyTooLarge`] for upstream response streams if
+  /// `max_bytes` is exceeded.
   pub fn read_to_end(&mut self, max_bytes: usize) -> Result<Vec<u8>, HttpError> {
     let mut out = Vec::new();
     while let Some(chunk) = self.next_chunk(65_536)? {
       let next = out.len().saturating_add(chunk.len());
-      bail_if!(next > max_bytes, Err(HttpError::BodyTooLarge { size: next, limit: max_bytes }));
+      if next > max_bytes {
+        return Err(match self.kind {
+          IncomingBodyKind::Request => HttpError::RequestBodyTooLarge { size: next, limit: max_bytes },
+          IncomingBodyKind::Response => HttpError::BodyTooLarge { size: next, limit: max_bytes },
+        });
+      }
       if out.is_empty() {
         out = chunk;
       } else {
@@ -597,7 +634,7 @@ impl OutgoingBodyWriter {
     {
       let _ = self.inner.stream.take();
       if let Some(b) = self.inner.body.take() {
-        wit::wasi::http::types::OutgoingBody::finish(b, None).map_err(|e| HttpError::Transport(format!("{e:?}")))?;
+        wit::wasi::http::types::OutgoingBody::finish(b, None).map_err(|e| imp::map_error_code(&e))?;
       }
       Ok(())
     }
@@ -702,7 +739,7 @@ pub(crate) fn into_in_memory_streaming(request: Request) -> (StreamingRequest, R
     scheme: request.scheme,
     authority: request.authority,
     headers: request.headers,
-    body: IncomingBodyStream { inner: IncomingBodyInner { data: Some(request.body), offset: 0 } },
+    body: IncomingBodyStream { inner: IncomingBodyInner { data: Some(request.body), offset: 0 }, kind: IncomingBodyKind::Request },
   };
   let slot = Rc::new(RefCell::new(None));
   let writer = ResponseWriter { inner: ResponseWriterInner { slot: Some(Rc::clone(&slot)) }, suppress_body: false };
@@ -877,28 +914,34 @@ mod imp {
   fn incoming_meta(r: &types::IncomingRequest) -> (Method, String, Option<Scheme>, Option<String>, HttpHeaders) {
     (from_wit_method(r.method()), r.path_with_query().unwrap_or_else(|| String::from("/")), r.scheme().map(from_wit_scheme), r.authority(), decode_headers(&r.headers()))
   }
-  fn map_io_error(err: &crate::wasi_http::wit::wasi::io::error::Error) -> HttpError {
+  pub(super) fn map_error_code(code: &types::ErrorCode) -> HttpError {
     use types::ErrorCode as E;
-    match types::http_error_code(err) {
-      Some(E::HttpRequestBodySize(_) | E::HttpResponseBodySize(None)) => HttpError::PayloadTooLarge,
-      Some(E::HttpResponseBodySize(Some(limit))) => {
-        let max = usize::try_from(limit).unwrap_or(usize::MAX);
+    match code {
+      E::HttpRequestBodySize(Some(limit)) => {
+        let max = usize::try_from(*limit).unwrap_or(usize::MAX);
+        HttpError::RequestBodyTooLarge { size: max.saturating_add(1), limit: max }
+      }
+      E::HttpRequestBodySize(None) => HttpError::PayloadTooLarge,
+      E::HttpResponseBodySize(Some(limit)) => {
+        let max = usize::try_from(*limit).unwrap_or(usize::MAX);
         HttpError::BodyTooLarge { size: max.saturating_add(1), limit: max }
       }
-      Some(E::ConnectionReadTimeout | E::HttpResponseTimeout | E::ConnectionTimeout) => transport("HTTP stream timed out"),
-      Some(E::HttpProtocolError) => transport("HTTP stream protocol error"),
-      Some(E::HttpResponseIncomplete) => transport("HTTP stream incomplete"),
-      Some(E::ConnectionTerminated | E::ConnectionRefused) => transport("HTTP connection error"),
-      Some(_) => transport("HTTP stream error"),
+      E::HttpResponseBodySize(None) => HttpError::BodyTooLarge { size: 0, limit: 0 },
+      E::ConnectionReadTimeout | E::HttpResponseTimeout | E::ConnectionTimeout => transport("HTTP stream timed out"),
+      E::HttpProtocolError => transport("HTTP stream protocol error"),
+      E::HttpResponseIncomplete => transport("HTTP stream incomplete"),
+      E::ConnectionTerminated | E::ConnectionRefused => transport("HTTP connection error"),
+      other => HttpError::Transport(format!("{other:?}")),
+    }
+  }
+  fn map_io_error(err: &crate::wasi_http::wit::wasi::io::error::Error) -> HttpError {
+    match types::http_error_code(err) {
+      Some(code) => map_error_code(&code),
       None => transport("HTTP stream operation failed"),
     }
   }
   fn error_to_response(err: HttpError) -> Response {
-    match err {
-      HttpError::BodyTooLarge { limit, .. } if limit > 0 => Response::payload_too_large(format!("HTTP request body exceeds limit of {limit} bytes")),
-      HttpError::BodyTooLarge { .. } | HttpError::PayloadTooLarge => Response::payload_too_large("HTTP request body exceeds maximum allowed size"),
-      _ => Response::internal_error("internal HTTP request error"),
-    }
+    err.to_response()
   }
   fn decode_headers(fields: &types::Fields) -> HttpHeaders {
     HttpHeaders::from_pairs(fields.entries().into_iter().map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())))
@@ -966,7 +1009,7 @@ mod imp {
   }
   fn read_incoming_body(body: types::IncomingBody, max_bytes: usize) -> Result<Vec<u8>, HttpError> {
     let stream = body.stream().map_err(|()| transport("failed to open incoming HTTP body stream"))?;
-    IncomingBodyStream { inner: IncomingBodyInner { body: Some(body), stream: Some(stream) } }.read_to_end(max_bytes)
+    IncomingBodyStream { inner: IncomingBodyInner { body: Some(body), stream: Some(stream) }, kind: IncomingBodyKind::Request }.read_to_end(max_bytes)
   }
   fn write_outgoing_body(body: types::OutgoingBody, payload: &[u8]) -> Result<(), HttpError> {
     if !payload.is_empty() {
@@ -974,7 +1017,7 @@ mod imp {
       write_stream_chunk(Some(&stream), payload)?;
       drop(stream);
     }
-    types::OutgoingBody::finish(body, None).map_err(|e| HttpError::Transport(format!("{e:?}")))
+    types::OutgoingBody::finish(body, None).map_err(|e| map_error_code(&e))
   }
   pub(super) fn write_response_out(response_out: types::ResponseOutparam, resp: Response) {
     let (fields, status, payload) = match encode_headers(&resp.headers) {
@@ -1012,7 +1055,14 @@ mod imp {
       Ok(pair) => pair,
       Err(msg) => return write_response_out(response_out, Response::internal_error(msg)),
     };
-    let req = StreamingRequest { method, path_with_query, scheme, authority, headers, body: IncomingBodyStream { inner: IncomingBodyInner { body: Some(b), stream: Some(s) } } };
+    let req = StreamingRequest {
+      method,
+      path_with_query,
+      scheme,
+      authority,
+      headers,
+      body: IncomingBodyStream { inner: IncomingBodyInner { body: Some(b), stream: Some(s) }, kind: IncomingBodyKind::Request },
+    };
     let slot = Rc::new(RefCell::new(Some(response_out)));
     let res = H::handle(req, ResponseWriter { inner: ResponseWriterInner { outparam: Rc::clone(&slot), send_fallback_on_drop: false }, suppress_body: false });
     if let Some(out) = slot.borrow_mut().take() {
@@ -1050,12 +1100,12 @@ mod imp {
     let (status, headers) = (incoming_resp.status(), decode_headers(&incoming_resp.headers()));
     let incoming_body = incoming_resp.consume().map_err(|()| transport("failed to consume incoming HTTP response body"))?;
     let stream = incoming_body.stream().map_err(|()| transport("failed to open incoming HTTP response body stream"))?;
-    Ok(StreamingResponse { status, headers, body: IncomingBodyStream { inner: IncomingBodyInner { body: Some(incoming_body), stream: Some(stream) } } })
+    Ok(StreamingResponse { status, headers, body: IncomingBodyStream { inner: IncomingBodyInner { body: Some(incoming_body), stream: Some(stream) }, kind: IncomingBodyKind::Response } })
   }
   fn finish_future_result(res: Result<Result<types::IncomingResponse, types::ErrorCode>, ()>) -> Result<StreamingResponse, HttpError> {
     match res {
       Ok(Ok(resp)) => consume_incoming_response(resp),
-      Ok(Err(err)) => Err(HttpError::Transport(format!("{err:?}"))),
+      Ok(Err(err)) => Err(map_error_code(&err)),
       Err(()) => Err(transport("outgoing HTTP response already consumed")),
     }
   }
@@ -1090,7 +1140,7 @@ mod imp {
   pub(super) fn start_outgoing_request(request: &Request, options: Option<&RequestOptions>) -> Result<PendingOutgoingResponse, HttpError> {
     let (out_req, wit_opts) = build_outgoing_request(request, options)?;
     let out_body = (!request.body.is_empty()).then(|| out_req.body().map_err(|()| transport("failed to acquire outgoing HTTP request body"))).transpose()?;
-    let future = outgoing_handler::handle(out_req, wit_opts).map_err(|e| HttpError::Transport(format!("{e:?}")))?;
+    let future = outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_error_code(&e))?;
     if let Some(body) = out_body {
       write_outgoing_body(body, &request.body)?;
     }
@@ -1103,7 +1153,7 @@ mod imp {
     let (out_req, wit_opts) = build_outgoing_request(request, options)?;
     let out_body = out_req.body().map_err(|()| transport("failed to acquire outgoing HTTP request body"))?;
     let stream = out_body.write().map_err(|()| transport("failed to open outgoing HTTP request stream"))?;
-    let future = outgoing_handler::handle(out_req, wit_opts).map_err(|e| HttpError::Transport(format!("{e:?}")))?;
+    let future = outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_error_code(&e))?;
     Ok((
       OutgoingBodyWriter { inner: OutgoingBodyInner { body: Some(out_body), stream: Some(stream) }, suppress_body: false },
       PendingOutgoingResponse { inner: PendingOutgoingResponseInner(Some(future)) },

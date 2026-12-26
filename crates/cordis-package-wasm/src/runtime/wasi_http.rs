@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use url::Url;
-use wasmtime::component::{Linker, Resource, ResourceType};
+use wasmtime::component::{Linker, Resource, ResourceType, WasmList, WasmStr};
 use wasmtime_wasi::{
   ResourceTable,
   p2::{DynInputStream, DynOutputStream, DynPollable, InputStream, OutputStream, Pollable, StreamError, StreamResult, subscribe},
@@ -478,6 +478,16 @@ impl FieldsInner {
     bail_if!(count > MAX_WASI_HTTP_HEADERS, Err(wasmtime::Error::msg(format!("header count exceeds limit ({MAX_WASI_HTTP_HEADERS})"))));
     bail_if!(total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES, Err(wasmtime::Error::msg(format!("header section exceeds limit ({MAX_WASI_HTTP_TOTAL_HEADER_BYTES} bytes)"))));
     Ok(())
+  }
+  fn append_borrowed(&mut self, name: &str, value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
+    when!(let Err(err) = validate_header_name(name) => return Ok(Err(err)));
+    when!(let Err(err) = validate_header_value(value)? => return Ok(Err(err)));
+    let add = name.len().saturating_add(value.len());
+    let next_total = self.total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
+    Self::check_header_limits(self.entry_count + 1, next_total)?;
+    bail_if!(!self.reservation.try_grow(add), Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR)));
+    self.push_bucket(name.to_ascii_lowercase(), value.to_vec(), add);
+    Ok(Ok(()))
   }
   fn append(&mut self, mut name: String, value: Vec<u8>) -> wasmtime::Result<Result<(), HeaderError>> {
     when!(let Err(err) = validate_header_name(&name) => return Ok(Err(err)));
@@ -1401,7 +1411,6 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       wasi_http_wrap!(inst, "wasi:http/types";
         trap "http-error-code" => Host::http_error_code(err: Resource<wasmtime_wasi::p2::IoError>),
         trap "[constructor]fields" => HostFields::new(),
-        trap "[static]fields.from-list" => HostFields::from_list(entries: Vec<(String, Vec<u8>)>),
         trap "[constructor]outgoing-request" => HostOutgoingRequest::new(headers: Resource<WasiHttpFields>),
         trap "[constructor]request-options" => HostRequestOptions::new(),
         void_trap "[static]response-outparam.set" => HostResponseOutparam::set(param: Resource<WasiHttpResponseOutparam>, response: Result<Resource<WasiHttpOutgoingResponse>, ErrorCode>),
@@ -1409,14 +1418,123 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         trap "[constructor]outgoing-response" => HostOutgoingResponse::new(headers: Resource<WasiHttpFields>),
         err_code_pair "[static]outgoing-body.finish" => HostOutgoingBody::finish(this: Resource<WasiHttpOutgoingBody>, trailers: Option<Resource<WasiHttpFields>>),
       );
-      wasi_http_methods!(inst, "wasi:http/types", "fields", HostFields, WasiHttpFields;
-        "get" => get(name: String), "has" => has(name: String), "set" => set(name: String, value: Vec<Vec<u8>>),
-        "delete" => delete(name: String), "append" => append(name: String, value: Vec<u8>), "entries" => entries(), "clone" => clone());
+      inst.func_wrap("[static]fields.from-list", |mut store, (entries,): (WasmList<(WasmStr, WasmList<u8>)>,)| {
+        when!(let Err(err) = charge_host_call(&mut store, "wasi:http/types.[static]fields.from-list")? => return Err(wasmtime::Error::msg(err)));
+        FieldsInner::check_header_limits(entries.len(), 0)?;
+        let budget = store.data().wasi_http_tasks.budget().clone();
+        let mut inner = FieldsInner::with_capacity(entries.len(), &budget);
+        for i in 0..entries.len() {
+          let Some(item) = entries.get(&mut store, i) else {
+            break;
+          };
+          let (k, v) = item?;
+          let k_str = k.to_str(&store)?;
+          let v_slice = v.as_le_slice(&store);
+          when!(let Err(e) = inner.append_borrowed(&k_str, v_slice)? => return Ok((Err(e),)));
+        }
+        Ok((Ok(store.data_mut().push_http(WasiHttpFields::from_sanitized_owned(inner))?),))
+      })?;
+      inst.func_wrap("[method]fields.get", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
+        when!(let Err(err) = charge_host_call(&mut store, "wasi:http/types.[method]fields.get")? => return Err(wasmtime::Error::msg(err)));
+        let n = name.to_str(&store)?;
+        Ok((store.data().wasi_table.get(&self_)?.inner().get(&n),))
+      })?;
+      inst.func_wrap("[method]fields.has", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
+        when!(let Err(err) = charge_host_call(&mut store, "wasi:http/types.[method]fields.has")? => return Err(wasmtime::Error::msg(err)));
+        let n = name.to_str(&store)?;
+        Ok((store.data().wasi_table.get(&self_)?.inner().has(&n),))
+      })?;
+      inst.func_wrap("[method]fields.delete", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
+        when!(let Err(err) = charge_host_call(&mut store, "wasi:http/types.[method]fields.delete")? => return Err(wasmtime::Error::msg(err)));
+        let lower = {
+          let f = store.data().wasi_table.get(&self_)?;
+          bail_if!(!f.mutable || !matches!(f.storage, FieldsStorage::Owned(_)), Ok((Err(HeaderError::Immutable),)));
+          let n = name.to_str(&store)?;
+          when!(let Err(e) = validate_header_name(&n) => return Ok((Err(e),)));
+          n.to_ascii_lowercase()
+        };
+        Ok((store.data_mut().mutate_fields(&self_, |g| Ok(g.delete(&lower)))?,))
+      })?;
+      inst.func_wrap("[method]fields.append", |mut store, (self_, name, value): (Resource<WasiHttpFields>, WasmStr, WasmList<u8>)| {
+        when!(let Err(err) = charge_host_call(&mut store, "wasi:http/types.[method]fields.append")? => return Err(wasmtime::Error::msg(err)));
+        let (k_owned, v_owned) = {
+          let f = store.data().wasi_table.get(&self_)?;
+          bail_if!(!f.mutable || !matches!(f.storage, FieldsStorage::Owned(_)), Ok((Err(HeaderError::Immutable),)));
+          let k_str = name.to_str(&store)?;
+          when!(let Err(e) = validate_header_name(&k_str) => return Ok((Err(e),)));
+          let v_slice = value.as_le_slice(&store);
+          when!(let Err(e) = validate_header_value(v_slice)? => return Ok((Err(e),)));
+          let inner = f.inner();
+          let next_total = inner.total_bytes.checked_add(k_str.len().saturating_add(v_slice.len())).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
+          FieldsInner::check_header_limits(inner.entry_count + 1, next_total)?;
+          (k_str.into_owned(), v_slice.to_vec())
+        };
+        Ok((store.data_mut().mutate_fields(&self_, |g| g.append(k_owned, v_owned))?,))
+      })?;
+      inst.func_wrap("[method]fields.set", |mut store, (self_, name, value): (Resource<WasiHttpFields>, WasmStr, WasmList<WasmList<u8>>)| {
+        when!(let Err(err) = charge_host_call(&mut store, "wasi:http/types.[method]fields.set")? => return Err(wasmtime::Error::msg(err)));
+        FieldsInner::check_header_limits(value.len(), 0)?;
+        let (k_lower, base_count, base_bytes) = {
+          let f = store.data().wasi_table.get(&self_)?;
+          bail_if!(!f.mutable || !matches!(f.storage, FieldsStorage::Owned(_)), Ok((Err(HeaderError::Immutable),)));
+          let k_str = name.to_str(&store)?;
+          when!(let Err(e) = validate_header_name(&k_str) => return Ok((Err(e),)));
+          let k_lower = k_str.to_ascii_lowercase();
+          let inner = f.inner();
+          let (removed_count, removed_bytes) = inner.buckets.get(&k_lower).map_or((0, 0), |b| (b.values.len(), b.bytes));
+          let base_count = inner.entry_count.saturating_sub(removed_count);
+          let base_bytes = inner.total_bytes.saturating_sub(removed_bytes);
+          FieldsInner::check_header_limits(base_count.saturating_add(value.len()), base_bytes)?;
+          (k_lower, base_count, base_bytes)
+        };
+        let mut added_bytes = 0usize;
+        let mut values_owned = Vec::with_capacity(value.len());
+        for i in 0..value.len() {
+          let Some(item) = value.get(&mut store, i) else {
+            break;
+          };
+          let v = item?;
+          let v_slice = v.as_le_slice(&store);
+          when!(let Err(e) = validate_header_value(v_slice)? => return Ok((Err(e),)));
+          added_bytes = added_bytes.checked_add(k_lower.len().saturating_add(v_slice.len())).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
+          FieldsInner::check_header_limits(base_count.saturating_add(values_owned.len() + 1), base_bytes.saturating_add(added_bytes))?;
+          values_owned.push(v_slice.to_vec());
+        }
+        Ok((store.data_mut().mutate_fields(&self_, |g| g.set(k_lower, values_owned))?,))
+      })?;
+      wasi_http_methods!(inst, "wasi:http/types", "fields", HostFields, WasiHttpFields; "entries" => entries(), "clone" => clone());
       wasi_http_methods!(inst, "wasi:http/types", "incoming-request", HostIncomingRequest, WasiHttpIncomingRequest;
         "method" => method(), "path-with-query" => path_with_query(), "scheme" => scheme(), "authority" => authority(), "headers" => headers(), "consume" => consume());
+      inst.func_wrap("[method]outgoing-request.set-path-with-query", |mut store, (self_, p): (Resource<WasiHttpOutgoingRequest>, Option<WasmStr>)| {
+        when!(let Err(err) = charge_host_call(&mut store, "wasi:http/types.[method]outgoing-request.set-path-with-query")? => return Err(wasmtime::Error::msg(err)));
+        let owned = match p {
+          Some(s) => {
+            let p_str = s.to_str(&store)?;
+            bail_if!(p_str.len() > MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES || p_str.bytes().any(|b| b <= 0x20 || b == 0x7F) || (!p_str.starts_with('/') && &*p_str != "*"), Ok((Err(()),)));
+            Some(p_str.into_owned())
+          }
+          None => None,
+        };
+        Ok((<WasmStoreState as HostOutgoingRequest>::set_path_with_query(store.data_mut(), self_, owned)?,))
+      })?;
+      inst.func_wrap("[method]outgoing-request.set-authority", |mut store, (self_, a): (Resource<WasiHttpOutgoingRequest>, Option<WasmStr>)| {
+        when!(let Err(err) = charge_host_call(&mut store, "wasi:http/types.[method]outgoing-request.set-authority")? => return Err(wasmtime::Error::msg(err)));
+        let owned = match a {
+          Some(s) => {
+            let a_str = s.to_str(&store)?;
+            bail_if!(
+              a_str.is_empty() || a_str.len() > MAX_WASI_HTTP_AUTHORITY_BYTES || a_str.contains('@') || a_str.bytes().any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'?' | b'#' | b'\\')),
+              Ok((Err(()),))
+            );
+            Some(a_str.into_owned())
+          }
+          None => None,
+        };
+        Ok((<WasmStoreState as HostOutgoingRequest>::set_authority(store.data_mut(), self_, owned)?,))
+      })?;
       wasi_http_methods!(inst, "wasi:http/types", "outgoing-request", HostOutgoingRequest, WasiHttpOutgoingRequest;
-        "body" => body(), "method" => method(), "set-method" => set_method(method: Method), "path-with-query" => path_with_query(), "set-path-with-query" => set_path_with_query(p: Option<String>),
-        "scheme" => scheme(), "set-scheme" => set_scheme(s: Option<Scheme>), "authority" => authority(), "set-authority" => set_authority(a: Option<String>), "headers" => headers());
+        "body" => body(), "method" => method(), "set-method" => set_method(method: Method), "path-with-query" => path_with_query(),
+        "scheme" => scheme(), "set-scheme" => set_scheme(s: Option<Scheme>), "authority" => authority(), "headers" => headers());
       wasi_http_methods!(inst, "wasi:http/types", "request-options", HostRequestOptions, WasiHttpRequestOptions;
         "connect-timeout" => connect_timeout(), "set-connect-timeout" => set_connect_timeout(d: Option<u64>), "first-byte-timeout" => first_byte_timeout(),
         "set-first-byte-timeout" => set_first_byte_timeout(d: Option<u64>), "between-bytes-timeout" => between_bytes_timeout(), "set-between-bytes-timeout" => set_between_bytes_timeout(d: Option<u64>));

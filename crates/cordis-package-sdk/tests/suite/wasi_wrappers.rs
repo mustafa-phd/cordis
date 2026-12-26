@@ -519,3 +519,38 @@ fn wasi_http_streaming_router_nest_merge_middleware_fallback_and_auto_head() {
   let r_405 = app.handle_buffered(Request::delete("/echo")).expect("405");
   assert_eq!((r_405.status_code(), r_405.header_value("allow")), (405, Some("POST")));
 }
+#[test]
+fn wasi_http_error_direction_and_typed_size_errors() {
+  use cordis_package_sdk::wasi_http::{HttpError, IncomingBodyStream, Response};
+
+  // Incoming client request body overflow -> RequestBodyTooLarge -> HTTP 413
+  let mut req_body = IncomingBodyStream::from_request_bytes(vec![b'a'; 16]);
+  let req_err = req_body.read_to_end(8).expect_err("request body overflow must fail");
+  assert_eq!(req_err, HttpError::RequestBodyTooLarge { size: 16, limit: 8 });
+  let req_resp = req_err.to_response();
+  assert_eq!(req_resp.status_code(), 413);
+  assert_eq!(req_resp.body_text().unwrap(), "HTTP request body exceeds limit of 8 bytes");
+
+  // Upstream outgoing HTTP response body overflow -> BodyTooLarge -> HTTP 502 (not 413)
+  let mut resp_body = IncomingBodyStream::from_response_bytes(vec![b'b'; 16]);
+  let resp_err = resp_body.read_to_end(8).expect_err("upstream response body overflow must fail");
+  assert_eq!(resp_err, HttpError::BodyTooLarge { size: 16, limit: 8 });
+  let resp_out = resp_err.to_response();
+  assert_eq!(resp_out.status_code(), 502);
+  assert_eq!(resp_out.body_text().unwrap(), "upstream HTTP response body exceeds limit of 8 bytes");
+
+  // Unknown-limit variants still classify 413 vs 502 cleanly
+  let req_unknown = HttpError::RequestBodyTooLarge { size: 0, limit: 0 }.to_response();
+  assert_eq!(req_unknown.status_code(), 413);
+  assert_eq!(req_unknown.body_text().unwrap(), "HTTP request body exceeds maximum allowed size");
+
+  let upstream_unknown = HttpError::BodyTooLarge { size: 0, limit: 0 }.to_response();
+  assert_eq!(upstream_unknown.status_code(), 502);
+  assert_eq!(upstream_unknown.body_text().unwrap(), "upstream HTTP response body exceeds maximum allowed size");
+
+  let payload_resp = HttpError::PayloadTooLarge.to_response();
+  assert_eq!(payload_resp.status_code(), 413);
+
+  let gw = Response::bad_gateway("upstream overflow");
+  assert_eq!((gw.status_code(), gw.body_text().unwrap()), (502, "upstream overflow"));
+}

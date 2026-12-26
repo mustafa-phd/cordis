@@ -775,3 +775,123 @@ fn kv_snapshot_repeated_store_blocks_deduplication_long_names_and_concurrent_rea
   }
   handle.join().expect("reader thread");
 }
+#[tokio::test]
+async fn wasi_cloud_aliased_batch_set_many_and_get_many_reject_without_oom() {
+  // 2-page (128 KiB) guest constructs aliased batch lists pointing to a single 4 KiB value buffer:
+  // - method "over-count": set-many with 1500 aliased entries (> DEFAULT_MAX_BATCH_ITEMS=1000)
+  // - method "over-bytes": set-many with 32 aliased 4 KiB entries (~128 KiB > max_payload_bytes=16 KiB)
+  // - method "get-over-count": get-many with 1500 aliased keys
+  let wat = format!(
+    r#"(component
+      (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv-store
+        (type $kv-err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+        (export "error" (type $kv-err (eq $kv-err-def)))
+        (export "bucket" (type $bucket (sub resource)))
+        (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $kv-err)))))
+      ))
+      (alias export $kv-store "error" (type $kv-err-top))
+      (alias export $kv-store "bucket" (type $bucket-top))
+      (import "wasi:keyvalue/batch@0.2.0-draft2" (instance $kv-batch
+        (alias outer 1 $kv-err-top (type $b-err-outer))
+        (export "error" (type $b-err (eq $b-err-outer)))
+        (alias outer 1 $bucket-top (type $b-bucket-outer))
+        (export "bucket" (type $b-bucket (eq $b-bucket-outer)))
+        (export "get-many" (func (param "bucket" (borrow $b-bucket)) (param "keys" (list string)) (result (result (list (tuple string (option (list u8)))) (error $b-err)))))
+        (export "set-many" (func (param "bucket" (borrow $b-bucket)) (param "key-values" (list (tuple string (list u8)))) (result (result (error $b-err)))))
+      ))
+      {mem}
+      (alias export $kv-store "open" (func $open))
+      (alias export $kv-store "bucket" (type $bucket-t))
+      (alias export $kv-batch "get-many" (func $get-many))
+      (alias export $kv-batch "set-many" (func $set-many))
+      (core func $c-open (canon lower (func $open) (memory $memory) (realloc $realloc)))
+      (core func $c-bdrop (canon resource.drop $bucket-t))
+      (core func $c-get-many (canon lower (func $get-many) (memory $memory) (realloc $realloc)))
+      (core func $c-set-many (canon lower (func $set-many) (memory $memory) (realloc $realloc)))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "open" (func $open (param i32 i32 i32)))
+        (import "env" "bdrop" (func $bdrop (param i32)))
+        (import "env" "get-many" (func $get-many (param i32 i32 i32 i32)))
+        (import "env" "set-many" (func $set-many (param i32 i32 i32 i32)))
+        (func $ret (param $p i32) (param $l i32) (result i32)
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (local.get $p))
+          (i32.store (i32.const 264) (local.get $l))
+          (i32.const 256))
+        (func (export "apply") (param i32 i32) (result i32) {ok_unit})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {ok_unit})
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $b i32) (local $i i32) (local $off i32) (local $m0 i32)
+          (local.set $m0 (i32.load8_u (local.get $mp)))
+          (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
+          (local.set $b (i32.load (i32.const 516)))
+          (memory.fill (i32.const 4096) (i32.const 120) (i32.const 4096))
+          (if (i32.eq (local.get $m0) (i32.const 99)) (then
+            ;; "count": set-many with 1500 aliased (key, 4KiB value) entries
+            (loop $f1
+              (local.set $off (i32.add (i32.const 16384) (i32.mul (local.get $i) (i32.const 16))))
+              (i32.store (local.get $off) (i32.const 1032))
+              (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 3))
+              (i32.store (i32.add (local.get $off) (i32.const 8)) (i32.const 4096))
+              (i32.store (i32.add (local.get $off) (i32.const 12)) (i32.const 4096))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $f1 (i32.lt_u (local.get $i) (i32.const 1500)))
+            )
+            (call $set-many (local.get $b) (i32.const 16384) (i32.const 1500) (i32.const 512))
+          ) (else (if (i32.eq (local.get $m0) (i32.const 98)) (then
+            ;; "bytes": set-many with 80 aliased (key, 4KiB value) entries (~320 KiB > 256 KiB)
+            (loop $f2
+              (local.set $off (i32.add (i32.const 16384) (i32.mul (local.get $i) (i32.const 16))))
+              (i32.store (local.get $off) (i32.const 1032))
+              (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 3))
+              (i32.store (i32.add (local.get $off) (i32.const 8)) (i32.const 4096))
+              (i32.store (i32.add (local.get $off) (i32.const 12)) (i32.const 4096))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $f2 (i32.lt_u (local.get $i) (i32.const 80)))
+            )
+            (call $set-many (local.get $b) (i32.const 16384) (i32.const 80) (i32.const 512))
+          ) (else
+            ;; "get": get-many with 1500 aliased keys
+            (loop $f3
+              (local.set $off (i32.add (i32.const 16384) (i32.mul (local.get $i) (i32.const 8))))
+              (i32.store (local.get $off) (i32.const 1032))
+              (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 3))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $f3 (i32.lt_u (local.get $i) (i32.const 1500)))
+            )
+            (call $get-many (local.get $b) (i32.const 16384) (i32.const 1500) (i32.const 512))
+          ))))
+          (call $bdrop (local.get $b))
+          ;; Return 1 byte: 1 if Err(Other(..)), 0 if Ok
+          (i32.store8 (i32.const 2048) (i32.load8_u (i32.const 512)))
+          (call $ret (i32.const 2048) (i32.const 1))
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "open" (func $c-open))
+        (export "bdrop" (func $c-bdrop))
+        (export "get-many" (func $c-get-many))
+        (export "set-many" (func $c-set-many))
+      ))))
+      {lifts}
+    )"#,
+    mem = mem_mod_wat(2, 65536, r#"(data (i32.const 1024) "app") (data (i32.const 1032) "key")"#),
+    ok_unit = OK_UNIT_WAT,
+    lifts = GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  let wasm = wat::parse_str(&wat).expect("parse aliased kv batch WAT");
+  let ctx = Context::new();
+  let kv = KvStore::new();
+  let limits = WasmResourceLimits { max_payload_bytes: 256 * 1024, ..Default::default() };
+  let loader = permissive_loader(limits).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "aliased-kv-batch", wasm).await.expect("mount");
+  for method in ["count", "bytes", "get"] {
+    let out = handle.call_service("kv", method, Vec::new()).await.expect("call_service must return clean Err without trap/OOM");
+    assert_eq!(out, vec![1], "method {method} must return Err(Other) from bounded lazy lifting");
+  }
+  assert_eq!(kv.total_keys(), 0, "rejected aliased batches must not mutate KV store");
+  fiber.dispose().await.expect("dispose");
+}

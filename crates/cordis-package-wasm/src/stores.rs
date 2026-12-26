@@ -5,9 +5,7 @@ use crate::{
 use cordis_core::lock::{read, write};
 use std::{
   cmp::Reverse,
-  collections::hash_map::RandomState,
   collections::{BTreeSet, BinaryHeap, HashMap},
-  hash::{BuildHasher, Hasher},
   ops::Bound,
   sync::atomic::{AtomicU64, AtomicUsize, Ordering},
   sync::{Arc, RwLock},
@@ -21,57 +19,9 @@ consts! {
   pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024; pub const DEFAULT_MAX_BATCH_ITEMS: usize = 1_024;
 }
 def_struct! { struct KvEntry { value: Arc<[u8]>, expires_at: Option<Instant>, version: u64, } }
-#[derive(Clone, Copy)]
-struct FastKeyedBuildHasher {
-  k0: u64,
-  k1: u64,
-}
-impl Default for FastKeyedBuildHasher {
-  methods! { fn default() -> Self => { let rs = RandomState::new(); let (k0, k1) = (rs.hash_one(0x9e37_79b9_7f4a_7c15u64) | 1, rs.hash_one(0xbf58_476d_1ce4_e5b9u64) | 1); Self { k0, k1 } }; }
-}
-struct FastKeyedHasher {
-  state: u64,
-  k1: u64,
-}
-impl FastKeyedHasher {
-  #[inline]
-  fn mix(&mut self, v: u64) {
-    let x = (self.state ^ v).wrapping_mul(self.k1);
-    self.state = x ^ (x >> 32);
-  }
-}
-impl Hasher for FastKeyedHasher {
-  #[inline]
-  fn finish(&self) -> u64 {
-    let x = self.state.wrapping_mul(0x94d0_49bb_1331_11ebu64);
-    x ^ (x >> 31)
-  }
-  #[inline]
-  fn write(&mut self, bytes: &[u8]) {
-    self.mix(bytes.len() as u64);
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-      self.mix(u64::from_le_bytes(*chunk));
-    }
-    if !rem.is_empty() {
-      let mut tail = 0u64;
-      for (i, &b) in rem.iter().enumerate() {
-        tail |= u64::from(b) << (i * 8);
-      }
-      self.mix(tail);
-    }
-  }
-}
-impl BuildHasher for FastKeyedBuildHasher {
-  type Hasher = FastKeyedHasher;
-  #[inline]
-  fn build_hasher(&self) -> Self::Hasher {
-    FastKeyedHasher { state: self.k0, k1: self.k1 }
-  }
-}
 def_struct! {
   #[derive(Default)] struct StoreBucket {
-    entries: HashMap<Arc<str>, KvEntry, FastKeyedBuildHasher>, sorted_keys: BTreeSet<Arc<str>>, sorted_keys_built: bool, bytes: usize, live_ttl_entries: usize,
+    entries: HashMap<Arc<str>, KvEntry>, sorted_keys: BTreeSet<Arc<str>>, sorted_keys_built: bool, bytes: usize, live_ttl_entries: usize,
     expiry_heap: BinaryHeap<Reverse<(Instant, u64, Arc<str>)>>, next_version: u64,
   }
 }
@@ -676,8 +626,12 @@ impl KvStore {
     drop(old);
     Ok(result)
   }
+  #[inline]
+  pub(crate) fn max_batch_items(&self) -> usize {
+    self.inner.max_batch_items.load(Ordering::Acquire)
+  }
   fn check_batch_len(&self, op: &str, len: usize) -> Result<(), String> {
-    let max = self.inner.max_batch_items.load(Ordering::Acquire);
+    let max = self.max_batch_items();
     if len > max { Err(format!("kv {op} batch size ({len}) exceeds maximum allowed ({max} items)")) } else { Ok(()) }
   }
   pub fn get_many_bounded(&self, store: &str, keys: &[String], max_bytes: usize) -> Result<Vec<Option<Arc<[u8]>>>, String> {
