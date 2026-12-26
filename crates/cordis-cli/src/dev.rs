@@ -24,12 +24,26 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use url::Url;
 
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct DevSpecReloadInput<'a> {
+  pub config_path: &'a str,
+  pub build_opts: &'a BuildRunOptions,
+  pub env_opts: &'a EnvLoadOptions,
+  pub base_process_env: &'a BTreeMap<String, String>,
+  pub config_overrides: &'a [(String, String)],
+  pub plugins_filter: &'a [String],
+}
+
 priv_structs! {
   pub(crate) struct DevWatchContext { pub(crate) fs: Fs, _fs_mount: cordis_fs::MountGuard, pub(crate) tx: mpsc::Sender<DevWatchEvent>, pub(crate) rx: mpsc::Receiver<DevWatchEvent>, pub(crate) overflow: Arc<AtomicBool>, pub(crate) fs_debounce_ms: u64, pub(crate) plugin_ws: EnvWatchGuard, pub(crate) config_ws: EnvWatchGuard }
   pub(crate) struct ReloadedWatchSpecs { pub(crate) env: CliEnvResult, pub(crate) specs: Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)> }
-  pub(crate) struct WatchReloadConfig {
+  pub(crate) struct WatchReloadSpec {
     pub(crate) config_path: String, pub(crate) build: BuildRunOptions, pub(crate) env: EnvLoadOptions, pub(crate) base_process_env: BTreeMap<String, String>,
-    pub(crate) config_overrides: Vec<(String, String)>, pub(crate) plugins: Vec<String>, pub(crate) fs: Fs, pub(crate) fs_debounce_ms: u64,
+    pub(crate) config_overrides: Vec<(String, String)>, pub(crate) plugins: Vec<String>,
+  }
+  pub(crate) struct WatchReloadConfig {
+    pub(crate) spec: WatchReloadSpec, pub(crate) fs: Fs, pub(crate) fs_debounce_ms: u64,
     pub(crate) tx: mpsc::Sender<DevWatchEvent>, pub(crate) overflow: Arc<AtomicBool>, pub(crate) log_prefix: &'static str,
   }
 }
@@ -123,12 +137,8 @@ pub fn diff_plugin_specs(prev: &[ResolvedPluginBuild], next: &[ResolvedPluginBui
   (prev.len() != next.len() || !changed.is_empty(), changed)
 }
 #[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub async fn reload_dev_specs_on_watch_batch(
-  batch_items: &[DevWatchEvent], overflowed: bool, config_path: &str, build_opts: &BuildRunOptions, env_opts: &EnvLoadOptions, env_map: &BTreeMap<String, String>,
-  config_overrides: &[(String, String)], plugins_filter: &[String],
-) -> Option<crate::builder::BuildResult<Vec<ResolvedPluginBuild>>> {
-  reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, config_path, build_opts, env_opts, env_map, config_overrides, plugins_filter).await.map(|r| r.map(|(specs, _)| specs))
+pub async fn reload_dev_specs_on_watch_batch(batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>) -> Option<crate::builder::BuildResult<Vec<ResolvedPluginBuild>>> {
+  reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, input).await.map(|r| r.map(|(specs, _)| specs))
 }
 pub fn format_dev_readiness_banner(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize) -> String {
   format!("cordis dev ready (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
@@ -194,12 +204,14 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let max_wait = win.saturating_mul(4);
   let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &opts.config.path, opts.debounce_ms).await?;
   let reload_cfg = Arc::new(WatchReloadConfig::new(
-    opts.config.path.clone(),
-    opts.build.clone(),
-    opts.config.env.clone(),
-    base_process_env.clone(),
-    opts.config.config_overrides.clone(),
-    opts.plugins.clone(),
+    WatchReloadSpec {
+      config_path: opts.config.path.clone(),
+      build: opts.build.clone(),
+      env: opts.config.env.clone(),
+      base_process_env: base_process_env.clone(),
+      config_overrides: opts.config.config_overrides.clone(),
+      plugins: opts.plugins.clone(),
+    },
     &fs,
     fs_debounce_ms,
     &tx,
@@ -670,28 +682,36 @@ fn reload_dev_specs(
   Ok((specs, env_res))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn reload_dev_specs_with_env_on_watch_batch(
-  batch_items: &[DevWatchEvent], overflowed: bool, config_path: &str, build_opts: &BuildRunOptions, env_opts: &EnvLoadOptions, base_process_env: &BTreeMap<String, String>,
-  config_overrides: &[(String, String)], plugins_filter: &[String],
+  batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>,
 ) -> Option<crate::builder::BuildResult<(Vec<ResolvedPluginBuild>, CliEnvResult)>> {
   if !overflowed && !batch_items.contains(&DevWatchEvent::ConfigReload) {
     return None;
   }
-  let (cp, bo, eo, pe, ov, pl) = (config_path.to_owned(), build_opts.clone(), env_opts.clone(), base_process_env.clone(), config_overrides.to_vec(), plugins_filter.to_vec());
+  let (cp, bo, eo, pe, ov, pl) =
+    (input.config_path.to_owned(), input.build_opts.clone(), input.env_opts.clone(), input.base_process_env.clone(), input.config_overrides.to_vec(), input.plugins_filter.to_vec());
   Some(tokio::task::spawn_blocking(move || reload_dev_specs(&cp, &bo, &eo, &pe, &ov, &pl)).await.map_err(|e| crate::builder::bctx("reload dev specs task failed", e)).and_then(|r| r))
 }
 
+impl WatchReloadSpec {
+  fn as_input(&self) -> DevSpecReloadInput<'_> {
+    DevSpecReloadInput {
+      config_path: &self.config_path,
+      build_opts: &self.build,
+      env_opts: &self.env,
+      base_process_env: &self.base_process_env,
+      config_overrides: &self.config_overrides,
+      plugins_filter: &self.plugins,
+    }
+  }
+}
+
 impl WatchReloadConfig {
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn new(
-    config_path: String, build: BuildRunOptions, env: EnvLoadOptions, base_process_env: BTreeMap<String, String>, config_overrides: Vec<(String, String)>, plugins: Vec<String>, fs: &Fs,
-    fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str,
-  ) -> Self {
-    Self { config_path, build, env, base_process_env, config_overrides, plugins, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix }
+  pub(crate) fn new(spec: WatchReloadSpec, fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str) -> Self {
+    Self { spec, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix }
   }
   pub(crate) async fn reload_on_batch(&self, batch_items: &[DevWatchEvent], overflowed: bool, current_specs: &[ResolvedPluginBuild]) -> Option<ReloadedWatchSpecs> {
-    match reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, &self.config_path, &self.build, &self.env, &self.base_process_env, &self.config_overrides, &self.plugins).await? {
+    match reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, self.spec.as_input()).await? {
       Ok((new_specs, env)) => {
         let (changed_any, changed) = diff_plugin_specs(current_specs, &new_specs);
         if !changed_any {
@@ -706,7 +726,7 @@ impl WatchReloadConfig {
         }
       }
       Err(e) => {
-        eprintln!("{}: failed to reload build specs from {}: {e}", self.log_prefix, self.config_path);
+        eprintln!("{}: failed to reload build specs from {}: {e}", self.log_prefix, self.spec.config_path);
         None
       }
     }

@@ -263,11 +263,32 @@ fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Pat
   }
   loaded
 }
-#[allow(clippy::too_many_arguments)]
-pub fn register_builtin_components_with_wasm_loader(
-  map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm_bridges::ServerRouteRegistry, allow_loopback_http: bool,
-  wasm_loader: Option<wasm::WasmPluginLoader>, env_reload: Option<EnvReloadRegistry>, #[cfg(feature = "template")] template_registry: Option<TemplateServiceRegistry>,
-) {
+pub struct BuiltinComponentDeps {
+  pub fs: Fs,
+  pub logger: Logger,
+  pub base_dir: Option<PathBuf>,
+  pub env_map: Option<Arc<BTreeMap<String, String>>>,
+  pub route_registry: wasm_bridges::ServerRouteRegistry,
+  pub allow_loopback_http: bool,
+  pub wasm_loader: Option<wasm::WasmPluginLoader>,
+  pub env_reload: Option<EnvReloadRegistry>,
+  #[cfg(feature = "template")]
+  pub template_registry: Option<TemplateServiceRegistry>,
+}
+
+pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: BuiltinComponentDeps) {
+  let BuiltinComponentDeps {
+    fs,
+    logger,
+    base_dir,
+    env_map,
+    route_registry,
+    allow_loopback_http,
+    wasm_loader,
+    env_reload,
+    #[cfg(feature = "template")]
+    template_registry,
+  } = deps;
   let (bd, em) = (base_dir.clone(), env_map.clone());
   #[cfg(feature = "template")]
   let tpl_base_dir = base_dir;
@@ -693,16 +714,18 @@ impl NativeRuntime {
     let template_services = TemplateServiceRegistry::new();
     register_builtin_components_with_wasm_loader(
       &components,
-      fs.clone(),
-      logger.clone(),
-      Some(cfg_dir.clone()),
-      Some(Arc::clone(&penv)),
-      bridges.route_registry.clone(),
-      config.allow_loopback_http,
-      Some(loader.clone()),
-      Some(env_reload.clone()),
-      #[cfg(feature = "template")]
-      Some(template_services.clone()),
+      BuiltinComponentDeps {
+        fs: fs.clone(),
+        logger: logger.clone(),
+        base_dir: Some(cfg_dir.clone()),
+        env_map: Some(Arc::clone(&penv)),
+        route_registry: bridges.route_registry.clone(),
+        allow_loopback_http: config.allow_loopback_http,
+        wasm_loader: Some(loader.clone()),
+        env_reload: Some(env_reload.clone()),
+        #[cfg(feature = "template")]
+        template_registry: Some(template_services.clone()),
+      },
     );
     let (watched_env_paths, env_watches, env_watch_rx) = if config.watch {
       let (cfg_dir_b, env_opts_b, penv_b, logger_b) = (cfg_dir.clone(), config.env.clone(), Arc::clone(&penv), logger.clone());

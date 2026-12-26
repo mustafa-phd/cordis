@@ -1090,9 +1090,14 @@ fn resolve_effective_tree(
   };
   combined.extend_from_slice(programmatic_patches);
   let candidate = if combined.is_empty() { base_items.to_vec() } else { apply_patches(base_items, &combined).data };
-  let (resolved, _) =
-    crate::config::apply_env_and_overrides_generic(&ConfigValue::Array(candidate), env, env.iter().map(|(k, v)| (k.as_str(), v.as_str())), None, env_prefix, env_separator, cli_overrides, None)
-      .map_err(LoadReconcileError::EnvInterpolation)?;
+  let (resolved, _) = crate::config::apply_env_and_overrides_generic(
+    &ConfigValue::Array(candidate),
+    env,
+    env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    crate::config::EnvOverrideOptions { sources: None, prefix: env_prefix, separator: env_separator, cli_overrides },
+    None,
+  )
+  .map_err(LoadReconcileError::EnvInterpolation)?;
   Ok(match resolved {
     ConfigValue::Array(items) => items,
     _ => Vec::new(),
@@ -1132,11 +1137,16 @@ fn actions_have_wasm(actions: &[GroupAction], components: &ComponentMap) -> bool
   actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, components, false)))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_wasm_actions_sync(
-  actions: &[GroupAction], base_dir: Option<&std::path::Path>, loader: Option<&cordis_package_wasm::WasmPluginLoader>, components: &ComponentMap,
-  preloaded_manifests: &HashMap<String, cordis_package_wasm::WasmPluginManifest>, verified_manifests: &HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>, cli_inject: &[String],
-) -> Result<PrevalidatedWasmMap, HostError> {
+struct WasmValidationCtx<'a> {
+  base_dir: Option<&'a std::path::Path>,
+  loader: Option<&'a cordis_package_wasm::WasmPluginLoader>,
+  preloaded_manifests: &'a HashMap<String, cordis_package_wasm::WasmPluginManifest>,
+  verified_manifests: &'a HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>,
+  cli_inject: &'a [String],
+}
+
+fn validate_wasm_actions_sync(actions: &[GroupAction], components: &ComponentMap, ctx: &WasmValidationCtx<'_>) -> Result<PrevalidatedWasmMap, HostError> {
+  let WasmValidationCtx { base_dir, loader, preloaded_manifests, verified_manifests, cli_inject } = *ctx;
   let mut out = HashMap::new();
   for a in actions {
     if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
@@ -1160,7 +1170,13 @@ async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpa
   let loader = wasm.ensure_loader_async().await.map_err(|e| HostError::new("WASM_LOADER_INIT_FAILED", e.to_string()))?;
   let (base_dir, preloaded_manifests, cli_inject) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests), Arc::clone(&wasm.cli_inject));
   let verified_manifests: HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest> = lock(&wasm.verified_boot).iter().map(|(p, (m, _))| (p.clone(), m.clone())).collect();
-  tokio::task::spawn_blocking(move || validate_wasm_actions_sync(&actions, base_dir.as_deref(), Some(&loader), &components, &preloaded_manifests, &verified_manifests, &cli_inject))
-    .await
-    .map_err(|e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()))?
+  tokio::task::spawn_blocking(move || {
+    validate_wasm_actions_sync(
+      &actions,
+      &components,
+      &WasmValidationCtx { base_dir: base_dir.as_deref(), loader: Some(&loader), preloaded_manifests: &preloaded_manifests, verified_manifests: &verified_manifests, cli_inject: &cli_inject },
+    )
+  })
+  .await
+  .map_err(|e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()))?
 }

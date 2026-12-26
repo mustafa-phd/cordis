@@ -363,12 +363,14 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
   let win = Duration::from_millis(DEFAULT_DEV_DEBOUNCE_MS.max(10));
   let mut wctx = crate::dev::start_watch_context(&specs, &opts.path, DEFAULT_DEV_DEBOUNCE_MS).await?;
   let reload_cfg = crate::dev::WatchReloadConfig::new(
-    opts.path.clone(),
-    opts.build.clone(),
-    opts.env.clone(),
-    base_process_env,
-    config_overrides.to_vec(),
-    opts.plugins.clone(),
+    crate::dev::WatchReloadSpec {
+      config_path: opts.path.clone(),
+      build: opts.build.clone(),
+      env: opts.env.clone(),
+      base_process_env,
+      config_overrides: config_overrides.to_vec(),
+      plugins: opts.plugins.clone(),
+    },
     &wctx.fs,
     wctx.fs_debounce_ms,
     &wctx.tx,

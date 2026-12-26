@@ -1177,16 +1177,18 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
   let logger_svc = LoggerService::new();
   register_builtin_components_with_wasm_loader(
     &map,
-    Fs::new(),
-    logger_svc.logger("test"),
-    Some(dir.path().to_path_buf()),
-    Some(Arc::new(BTreeMap::new())),
-    ServerRouteRegistry::new(),
-    false,
-    None,
-    None,
-    #[cfg(feature = "template")]
-    None,
+    cordis_cli::BuiltinComponentDeps {
+      fs: Fs::new(),
+      logger: logger_svc.logger("test"),
+      base_dir: Some(dir.path().to_path_buf()),
+      env_map: Some(Arc::new(BTreeMap::new())),
+      route_registry: ServerRouteRegistry::new(),
+      allow_loopback_http: false,
+      wasm_loader: None,
+      env_reload: None,
+      #[cfg(feature = "template")]
+      template_registry: None,
+    },
   );
   let comp = map.get("@cordisjs/env").expect("registered");
   let decl = parse_yaml("envDir: config\n").value;

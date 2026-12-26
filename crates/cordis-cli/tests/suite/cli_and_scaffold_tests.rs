@@ -502,7 +502,8 @@ async fn dev_watch_overflow_and_quiet_log_level_e2e() {
 
   let (env_opts, env_map, build_opts) = (crate::common::no_env_opts(), BTreeMap::new(), BuildRunOptions::default());
   let cfg_s = cfg.to_str().unwrap();
-  assert!(reload_dev_specs_on_watch_batch(&[DevWatchEvent::Plugin("plug-a".into())], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.is_none());
+  let reload_input = cordis_cli::DevSpecReloadInput { config_path: cfg_s, build_opts: &build_opts, env_opts: &env_opts, base_process_env: &env_map, config_overrides: &[], plugins_filter: &[] };
+  assert!(reload_dev_specs_on_watch_batch(&[DevWatchEvent::Plugin("plug-a".into())], false, reload_input).await.is_none());
 
   std::fs::write(&cfg, format!("plugins:\n{p_a}{p_b}")).unwrap();
   let (tx, mut rx) = mpsc::channel::<DevWatchEvent>(1);
@@ -517,19 +518,19 @@ async fn dev_watch_overflow_and_quiet_log_level_e2e() {
   let batch = next_debounced_batch(&mut rx, &overflow, &mut deb).await.unwrap();
   assert!(batch.overflowed && !batch.items.contains(&DevWatchEvent::ConfigReload));
 
-  let initial = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
-  let reloaded = reload_dev_specs_on_watch_batch(&batch.items, batch.overflowed, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
+  let initial = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap();
+  let reloaded = reload_dev_specs_on_watch_batch(&batch.items, batch.overflowed, reload_input).await.unwrap().unwrap();
   assert_eq!(reloaded.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["plug-a", "plug-b"]);
   let (unchanged, dirty) = diff_plugin_specs(&initial, &reloaded);
   assert!(!unchanged && dirty.is_empty());
 
   std::fs::write(&cfg, format!("plugins:\n{p_a_mod}{p_b}")).unwrap();
-  let modified = reload_dev_specs_on_watch_batch(&[], true, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
+  let modified = reload_dev_specs_on_watch_batch(&[], true, reload_input).await.unwrap().unwrap();
   let (mod_changed, mod_dirty) = diff_plugin_specs(&reloaded, &modified);
   assert!(mod_changed && mod_dirty.iter().map(|s| s.id.as_str()).collect::<Vec<_>>() == vec!["plug-a"]);
 
   std::fs::write(&cfg, format!("plugins:\n{p_a_mod}")).unwrap();
-  let removed = reload_dev_specs_on_watch_batch(&[], true, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
+  let removed = reload_dev_specs_on_watch_batch(&[], true, reload_input).await.unwrap().unwrap();
   let (rem_changed, rem_dirty) = diff_plugin_specs(&modified, &removed);
   assert!(rem_changed && rem_dirty.is_empty());
 
@@ -1446,36 +1447,31 @@ async fn reload_dev_specs_on_watch_batch_returns_errors_for_malformed_yaml_and_i
   let cfg_path = dir.write_config(valid_cfg);
   let cfg_s = cfg_path.to_str().unwrap();
   let (env_opts, env_map, build_opts) = (cordis_cli::EnvLoadOptions::default(), BTreeMap::new(), BuildRunOptions::default());
+  let reload_input = cordis_cli::DevSpecReloadInput { config_path: cfg_s, build_opts: &build_opts, env_opts: &env_opts, base_process_env: &env_map, config_overrides: &[], plugins_filter: &[] };
 
   // 1. Malformed YAML returns Err without panicking.
   dir.write_config("plugins:\n  - [unterminated\n");
-  let yaml_err = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[])
-    .await
-    .expect("ConfigReload batch must attempt reload")
-    .expect_err("malformed YAML must return Err");
+  let yaml_err =
+    reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.expect("ConfigReload batch must attempt reload").expect_err("malformed YAML must return Err");
   assert!(!yaml_err.to_string().is_empty());
 
   // 2. Invalid UTF-8 .env returns Err without panicking.
   dir.write_config(valid_cfg);
   dir.write_file(".env", [0xff, 0xfe, b'\n']);
-  let utf8_err = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[])
-    .await
-    .expect("ConfigReload batch must attempt reload")
-    .expect_err("invalid UTF-8 .env must return Err");
+  let utf8_err =
+    reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.expect("ConfigReload batch must attempt reload").expect_err("invalid UTF-8 .env must return Err");
   assert!(utf8_err.to_string().contains(".env") || utf8_err.to_string().contains("UTF-8") || !utf8_err.to_string().is_empty());
 
   // 3. Unreadable .env (directory in place of .env, plus missing explicit env_file) returns Err without panicking.
   dir.remove_file(".env");
   dir.create_dir(".env");
-  let unreadable_err = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[])
-    .await
-    .expect("ConfigReload batch must attempt reload")
-    .expect_err("directory .env must return Err");
+  let unreadable_err =
+    reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.expect("ConfigReload batch must attempt reload").expect_err("directory .env must return Err");
   assert!(!unreadable_err.to_string().is_empty());
   std::fs::remove_dir(dir.path().join(".env")).unwrap();
 
   let missing_explicit = cordis_cli::EnvLoadOptions { env_files: vec!["missing.env".into()], ..cordis_cli::EnvLoadOptions::default() };
-  let missing_err = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &missing_explicit, &env_map, &[], &[])
+  let missing_err = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cordis_cli::DevSpecReloadInput { env_opts: &missing_explicit, ..reload_input })
     .await
     .expect("ConfigReload batch must attempt reload")
     .expect_err("missing explicit env file must return Err");
@@ -1483,10 +1479,7 @@ async fn reload_dev_specs_on_watch_batch_returns_errors_for_malformed_yaml_and_i
 
   // 4. Subsequent valid .env and cordis.yml reload cleanly.
   dir.write_file(".env", "OK_KEY=1\n");
-  let ok_specs = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[])
-    .await
-    .expect("ConfigReload batch must attempt reload")
-    .expect("valid files must reload cleanly");
+  let ok_specs = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.expect("ConfigReload batch must attempt reload").expect("valid files must reload cleanly");
   assert_eq!(ok_specs.len(), 1);
   assert_eq!(ok_specs[0].id, "plug-a");
 }
