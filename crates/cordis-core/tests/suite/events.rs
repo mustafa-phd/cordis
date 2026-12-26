@@ -7213,3 +7213,93 @@ async fn smallbuf_overflow_multi_pattern_priority_and_ring_queue_waker_replaceme
   assert_eq!(w2_cnt.0.load(Ordering::SeqCst), 1);
   assert_eq!(stream.next().await, Some(77));
 }
+
+#[test]
+fn single_scoped_listener_isolated_across_sibling_scopes_cold_and_tls_warm() {
+  cordis_core::event_key!(ScopedSyncEv => "scoped.iso.sync", u32);
+  cordis_core::event_key!(ScopedMutSyncEv => "scoped.iso.mut", MutSyncMode, Vec<u32>);
+
+  let root = Context::new();
+  let sibling_scope = root.with_child_scope();
+  let other_scope = root.with_child_scope();
+
+  let sync_hits = Arc::new(AtomicUsize::new(0));
+  let sh = Arc::clone(&sync_hits);
+  let _d_sync = sibling_scope
+    .on_default::<ScopedSyncEv, _>(move |_| {
+      sh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  let mut_hits = Arc::new(AtomicUsize::new(0));
+  let mh = Arc::clone(&mut_hits);
+  let _d_mut = sibling_scope
+    .on_mut_default::<ScopedMutSyncEv, _>(move |v, _| {
+      mh.fetch_add(1, Ordering::SeqCst);
+      v.push(1);
+      Ok(())
+    })
+    .unwrap();
+
+  // 1. Cold emit on other_scope must NOT deliver to sibling_scope's single listener.
+  other_scope.emit::<ScopedSyncEv>(&1).unwrap();
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+  let mut payload = Vec::new();
+  other_scope.emit_mut::<ScopedMutSyncEv>(&mut payload).unwrap();
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 0);
+  assert!(payload.is_empty());
+
+  // 2. Warm up TLS cache (exceed EVENT_TLS_PROMOTE_HITS) and re-verify isolation on both scopes.
+  for i in 0..16_u32 {
+    other_scope.emit::<ScopedSyncEv>(&i).unwrap();
+    other_scope.emit_mut::<ScopedMutSyncEv>(&mut payload).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 0);
+  assert!(payload.is_empty());
+
+  for i in 0..16_u32 {
+    sibling_scope.emit::<ScopedSyncEv>(&i).unwrap();
+    sibling_scope.emit_mut::<ScopedMutSyncEv>(&mut payload).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 16);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 16);
+  assert_eq!(payload.len(), 16);
+
+  // Re-check other_scope after sibling_scope warmed up the same TLS slot.
+  for i in 0..8_u32 {
+    other_scope.emit::<ScopedSyncEv>(&i).unwrap();
+    other_scope.emit_mut::<ScopedMutSyncEv>(&mut payload).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 16);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 16);
+  assert_eq!(payload.len(), 16);
+
+  // 3. With an unrelated wildcard active (WILD_ACTIVE_BIT set -> emit_sync_slow wildcard TLS path),
+  //    warm up TLS cache and verify sibling_scope's single listener still never receives other_scope emits.
+  let _d_wild = root.on_pattern_default("unrelated.ns.*", |_| Ok(())).unwrap();
+  for i in 0..16_u32 {
+    other_scope.emit::<ScopedSyncEv>(&i).unwrap();
+    other_scope.emit_mut::<ScopedMutSyncEv>(&mut payload).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 16);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 16);
+  assert_eq!(payload.len(), 16);
+
+  for i in 0..8_u32 {
+    sibling_scope.emit::<ScopedSyncEv>(&i).unwrap();
+    sibling_scope.emit_mut::<ScopedMutSyncEv>(&mut payload).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 24);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 24);
+  assert_eq!(payload.len(), 24);
+
+  for i in 0..8_u32 {
+    other_scope.emit::<ScopedSyncEv>(&i).unwrap();
+    other_scope.emit_mut::<ScopedMutSyncEv>(&mut payload).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 24);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 24);
+  assert_eq!(payload.len(), 24);
+}

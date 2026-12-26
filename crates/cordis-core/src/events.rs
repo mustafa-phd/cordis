@@ -2489,7 +2489,7 @@ impl<E: EventKey<Mode = SyncMode>> SyncEmitter for SyncDispatch<E> {
     {
       return Self::run_wild_cache(bus, wc, scope, arg);
     }
-    if (TLS_HIT || snap.all_unscoped)
+    if snap.all_unscoped
       && shard.dispose_epoch.load(Ordering::Acquire) == snap.dispose_epoch
       && let Some(FastSlice::One { f, .. }) = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastSync<E::Payload>>())
     {
