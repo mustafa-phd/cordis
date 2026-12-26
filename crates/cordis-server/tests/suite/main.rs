@@ -20,3 +20,5 @@ mod extractors_and_routing;
 mod fixes_and_features;
 #[cfg(not(target_arch = "wasm32"))]
 mod routing_and_middleware;
+#[cfg(not(target_arch = "wasm32"))]
+mod scoped_error_hooks;

@@ -1,4 +1,4 @@
-use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
+use super::{ActiveGuard, DispatchSnapshot, OnErrorHook, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
 use crate::events::*;
 #[cfg(feature = "compression")]
 use crate::http::compression::{apply_compression_headers, compress_bytes_inner_native, compress_stream_inner_native, select_compression};
@@ -663,14 +663,36 @@ fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&s
   (buf.freeze(), ct)
 }
 
+async fn run_error_hook(h: &OnErrorHook, req: &Request, res: &Response, err: &mut ServerError, deadline: Option<tokio::time::Instant>) -> bool {
+  match with_deadline(deadline, async { Ok(AssertUnwindSafe(h(err.clone(), req.clone(), res.clone())).catch_unwind().await) }).await {
+    Ok(Ok(Err(next_err))) if !res.is_finalized() => *err = next_err,
+    Ok(_) => {}
+    Err(_) => return false,
+  }
+  !res.is_finalized()
+}
+
 async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, mut err: ServerError, deadline: Option<tokio::time::Instant>) {
   res.reset_for_error();
   if state.flags.has_error_hooks.load(Ordering::Acquire) {
-    for h in snap.global_hooks.on_error.iter() {
-      match with_deadline(deadline, async { Ok(AssertUnwindSafe(h(err.clone(), req.clone(), res.clone())).catch_unwind().await) }).await {
-        Ok(Ok(Err(next_err))) if !res.is_finalized() => err = next_err,
-        Ok(_) => {}
-        Err(_) => break,
+    let mut keep_going = true;
+    if !snap.error_hooks.hooks.is_empty() {
+      for id in snap.error_hooks.index.match_longest_first(req.path()) {
+        let Some(h) = snap.error_hooks.hooks.get(&id) else { continue };
+        if !run_error_hook(h, req, res, &mut err, deadline).await {
+          keep_going = false;
+          break;
+        }
+      }
+      if res.is_finalized() {
+        return;
+      }
+    }
+    if keep_going {
+      for h in snap.global_hooks.on_error.iter() {
+        if !run_error_hook(h, req, res, &mut err, deadline).await {
+          break;
+        }
       }
       if res.is_finalized() {
         return;

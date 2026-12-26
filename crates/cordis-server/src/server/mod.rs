@@ -10,7 +10,7 @@ use crate::router::{CompiledRouteTable, PrefixIndex, RouteTable, UrlParam, prefi
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::*;
 use cordis_core::lock::{lock, read, write};
-use cordis_core::{Context, EffectOutput, Service};
+use cordis_core::{Context, EffectOutput, FastBuildHasher, Service};
 use futures_util::future::BoxFuture;
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -85,6 +85,11 @@ struct FallbackTable {
   index: PrefixIndex,
   fallbacks: HashMap<u64, Arc<FallbackEntry>>,
 }
+#[derive(Clone, Default)]
+struct ErrorHookTable {
+  index: PrefixIndex,
+  hooks: HashMap<u64, OnErrorHook, FastBuildHasher>,
+}
 #[derive(Default)]
 struct GlobalHookSnapshot {
   pre_handlers: Arc<[PreHook]>,
@@ -116,6 +121,7 @@ struct DispatchSnapshot {
   global_hooks: Arc<GlobalHookSnapshot>,
   app_state: Arc<AppStateMap>,
   fallbacks: Arc<FallbackTable>,
+  error_hooks: Arc<ErrorHookTable>,
 }
 #[derive(Default)]
 struct DispatchMutable {
@@ -125,6 +131,8 @@ struct DispatchMutable {
   app_state: Arc<AppStateMap>,
   fallbacks: FallbackTable,
   fallbacks_dirty: bool,
+  error_hooks: ErrorHookTable,
+  error_hooks_dirty: bool,
 }
 
 static NEXT_SERVER_STATE_ID: AtomicU64 = AtomicU64::new(1);
@@ -180,12 +188,16 @@ impl ServerState {
       next.fallbacks = Arc::new(m.fallbacks.clone());
       m.fallbacks_dirty = false;
     }
+    if m.error_hooks_dirty {
+      next.error_hooks = Arc::new(m.error_hooks.clone());
+      m.error_hooks_dirty = false;
+    }
   }
 
-  fn sync_hook_flags(&self, hooks: &GlobalHooks, next: &mut DispatchSnapshot) {
-    next.global_hooks = hooks.build_snapshot();
-    self.flags.has_global_hooks.store(!hooks.pre_handlers.is_empty() || !hooks.middlewares.is_empty() || !hooks.on_send.is_empty(), Ordering::Release);
-    self.flags.has_error_hooks.store(!hooks.on_error.is_empty(), Ordering::Release);
+  fn sync_hook_flags(&self, m: &DispatchMutable, next: &mut DispatchSnapshot) {
+    next.global_hooks = m.global_hooks.build_snapshot();
+    self.flags.has_global_hooks.store(!m.global_hooks.pre_handlers.is_empty() || !m.global_hooks.middlewares.is_empty() || !m.global_hooks.on_send.is_empty(), Ordering::Release);
+    self.flags.has_error_hooks.store(!m.global_hooks.on_error.is_empty() || !m.error_hooks.hooks.is_empty(), Ordering::Release);
   }
 
   fn remove_global_hook(&self, id: u64) {
@@ -194,14 +206,18 @@ impl ServerState {
       m.global_hooks.middlewares.retain(|(hid, _)| *hid != id);
       m.global_hooks.on_send.retain(|(hid, _)| *hid != id);
       m.global_hooks.on_error.retain(|(hid, _)| *hid != id);
-      self.sync_hook_flags(&m.global_hooks, next);
+      if m.error_hooks.hooks.remove(&id).is_some() {
+        m.error_hooks.index.remove(id);
+        m.error_hooks_dirty = true;
+      }
+      self.sync_hook_flags(m, next);
     })
   }
 
   fn load_dispatch(&self) -> Arc<DispatchSnapshot> {
     if self.flags.dispatch_dirty.load(Ordering::Acquire) {
       let mut m = lock(&self.dispatch_write);
-      if m.routes_dirty || m.fallbacks_dirty {
+      if m.routes_dirty || m.fallbacks_dirty || m.error_hooks_dirty {
         let mut next = (**read(&self.dispatch_pub)).clone();
         Self::flush_dirty_locked(&mut m, &mut next);
         let snap = Arc::new(next);
@@ -500,6 +516,24 @@ impl Server {
     self.register_global_hook(ctx, "server.on_error", |hooks, id| hooks.on_error.push((id, Arc::new(move |err, req, res| Box::pin(h(err, req, res))))))
   }
 
+  pub fn prefix_on_error<F, Fut>(&self, ctx: &Context, prefix: impl Into<RoutePath>, h: F) -> Res<Arc<ServerHookHandle>>
+  where
+    F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Res> + Send + 'static,
+  {
+    let id = self.state.ids.hook.fetch_add(1, Ordering::Relaxed);
+    let intercept_prefix = self.resolve_intercept(ctx).path.map(prefix_from_path).unwrap_or_default();
+    let full_prefix = join_prefix(&intercept_prefix, &prefix.into().0);
+    let handle = ServerHookHandle::register(ctx, "server.prefix_on_error", id, &self.state)?;
+    let mut dm = lock(&self.state.dispatch_write);
+    dm.error_hooks.hooks.insert(id, Arc::new(move |err, req, res| Box::pin(h(err, req, res))));
+    dm.error_hooks.index.insert(id, &full_prefix);
+    dm.error_hooks_dirty = true;
+    self.state.flags.has_error_hooks.store(true, Ordering::Release);
+    self.mark_dispatch_dirty(false);
+    Ok(handle)
+  }
+
   pub fn set_state<T: Send + Sync + 'static>(&self, value: T) -> Option<Arc<T>> {
     self.mutate_state(|m| m.insert(TypeId::of::<T>(), Arc::new(value)))
   }
@@ -531,7 +565,7 @@ impl Server {
     let handle = ServerHookHandle::register(ctx, name, id, &self.state)?;
     self.state.update_dispatch(|m, next| {
       insert(&mut m.global_hooks, id);
-      self.state.sync_hook_flags(&m.global_hooks, next);
+      self.state.sync_hook_flags(m, next);
     });
     Ok(handle)
   }
@@ -864,6 +898,14 @@ impl RouteGroup {
 
   pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
     self.server.prefix_fallback(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone())
+  }
+
+  pub fn on_error<F, Fut>(&self, h: F) -> Res<Arc<ServerHookHandle>>
+  where
+    F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Res> + Send + 'static,
+  {
+    self.server.prefix_on_error(&self.ctx, self.prefix.as_str(), h)
   }
 
   fn register_http(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions) -> RouteRes {
