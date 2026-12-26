@@ -676,3 +676,97 @@ async fn can_dispose_sync_tree_over_64_nested_fibers_disposes_cleanly_in_order()
   // Each component returns EffectOutput after mounting its child, so LIFO disposal runs each fiber's own disposer before its child.
   assert_eq!(*disposed_order.lock().unwrap(), (0..DEPTH).collect::<Vec<_>>());
 }
+
+#[tokio::test]
+async fn dispose_async_is_cancellation_safe_and_handles_self_disposing_task() {
+  let root = Context::new();
+
+  // 1. Dropping a Fiber::dispose() future mid-flight while an async disposer is pending
+  //    must not strand the fiber in Unloading with driver_active = true.
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+  let disposer_finished = Arc::new(AtomicUsize::new(0));
+  let df = Arc::clone(&disposer_finished);
+
+  let async_fiber = root
+    .use_component(Component::new(move |_ctx| {
+      let etx = Arc::clone(&entered_tx);
+      let rrx = Arc::clone(&release_rx);
+      let df = Arc::clone(&df);
+      Ok(EffectOutput::async_fn(move || async move {
+        let tx = etx.lock().unwrap().take();
+        if let Some(tx) = tx {
+          let _ = tx.send(());
+        }
+        let rx = rrx.lock().unwrap().take();
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+        df.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  async_fiber.await_active().await.unwrap();
+
+  // Start dispose() and cancel (drop) the future as soon as the async disposer starts running.
+  {
+    let dispose_fut = async_fiber.dispose();
+    tokio::pin!(dispose_fut);
+    tokio::select! {
+      _ = &mut dispose_fut => panic!("dispose should remain pending until release_tx fires"),
+      res = entered_rx => res.expect("async disposer must enter"),
+    }
+  }
+  // Unblock the detached driver and verify subsequent dispose() settles cleanly without hanging.
+  release_tx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), async_fiber.dispose()).await.expect("second dispose after cancelled dispose must not hang").unwrap();
+  assert_eq!(disposer_finished.load(Ordering::SeqCst), 1);
+  assert_eq!(async_fiber.state(), FiberState::Disposed);
+
+  // 2. Self-disposal from inside a fiber's own tracked task cancelled by fiber.signal()
+  //    must unwind cleanly and allow subsequent dispose()/settle() without deadlock.
+  let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+  let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+  let start_rx = Arc::new(Mutex::new(Some(start_rx)));
+  let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
+
+  let self_fiber = root
+    .use_component(Component::new(move |ctx| {
+      let srx = start_rx.lock().unwrap().take().unwrap();
+      let dtx = dropped_tx.lock().unwrap().take();
+      let sig = ctx.fiber().signal();
+      let c = ctx.clone();
+      ctx.spawn(Box::pin(async move {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+          fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+              let _ = tx.send(());
+            }
+          }
+        }
+        tokio::select! {
+          biased;
+          _ = sig.aborted() => {}
+          _ = async move {
+            let _ = srx.await;
+            let _guard = DropSignal(dtx);
+            let _ = c.fiber().dispose().await;
+          } => {}
+        }
+      }));
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  self_fiber.await_active().await.unwrap();
+
+  start_tx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), dropped_rx).await.expect("self-disposing task must unwind via signal").expect("drop signal");
+  tokio::time::timeout(Duration::from_secs(5), self_fiber.dispose()).await.expect("subsequent dispose after self-disposal must not hang").unwrap();
+  assert_eq!(self_fiber.state(), FiberState::Disposed);
+
+  root.fiber().dispose().await.unwrap();
+}
