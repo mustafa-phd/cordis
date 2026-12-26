@@ -7,7 +7,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::Blake3Hash;
-use cordis_ssr::{RenderOptions, TemplateValue};
+use cordis_ssr::{ErrorMode, NoncePolicy, RenderOptions, StreamingMode, TemplateValue};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{
@@ -79,17 +79,22 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
   type Error = String;
   fn try_from(d: TemplateConfigRaw) -> Result<Self, Self::Error> {
     fn pos<T: PartialEq + From<u8>>(name: &str, val: Option<T>, default: T) -> Result<T, String> {
-      match val {
-        Some(v) if v == T::from(0) => Err(format!("`{name}` must be >= 1")),
-        Some(v) => Ok(v),
-        None => Ok(default),
+      val.map_or(Ok(default), |v| if v == T::from(0) { Err(format!("`{name}` must be >= 1")) } else { Ok(v) })
+    }
+    fn parse_enum<T: Copy>(raw: Option<String>, field: &str, expect: &str, table: &[(&str, T)], dst: &mut T) -> Result<(), String> {
+      if let Some(s) = raw {
+        let low = s.trim().to_ascii_lowercase();
+        *dst = table.iter().find_map(|&(k, v)| (k == low).then_some(v)).ok_or_else(|| format!("invalid `render_options.{field}` `{low}` (expected {expect})"))?;
       }
+      Ok(())
     }
     let mut cfg = Self::default();
-    cfg.limits.max_fuel = pos("max_fuel", d.max_fuel, cfg.limits.max_fuel)?;
-    cfg.limits.max_depth = pos("max_depth", d.max_depth, cfg.limits.max_depth)?;
-    cfg.limits.max_loop_iterations = pos("max_loop_iterations", d.max_loop_iterations, cfg.limits.max_loop_iterations)?;
-    cfg.limits.max_allocations = pos("max_allocations", d.max_allocations, cfg.limits.max_allocations)?;
+    cfg.limits = VmLimits {
+      max_fuel: pos("max_fuel", d.max_fuel, cfg.limits.max_fuel)?,
+      max_depth: pos("max_depth", d.max_depth, cfg.limits.max_depth)?,
+      max_loop_iterations: pos("max_loop_iterations", d.max_loop_iterations, cfg.limits.max_loop_iterations)?,
+      max_allocations: pos("max_allocations", d.max_allocations, cfg.limits.max_allocations)?,
+    };
     cfg.max_artifacts = pos("max_artifacts", d.max_artifacts, cfg.max_artifacts)?;
     cfg.max_source_bytes = pos("max_source_bytes", d.max_source_bytes, cfg.max_source_bytes)?;
     cfg.max_scoped_per_shard = pos("max_scoped_per_shard", d.max_scoped_per_shard, cfg.max_scoped_per_shard)?;
@@ -98,41 +103,45 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
       cfg.render_permit_timeout = Duration::from_millis(ms);
     }
     if let Some(ro) = d.render_options {
-      if let Some(np) = ro.nonce_policy.as_deref() {
-        cfg.render_options.nonce_policy = match np.trim().to_ascii_lowercase().as_str() {
-          "per_request" | "per-request" | "perrequest" => cordis_ssr::NoncePolicy::PerRequest,
-          "disabled" | "none" => cordis_ssr::NoncePolicy::Disabled,
-          other => return Err(format!("invalid `render_options.nonce_policy` `{other}` (expected `per_request` or `disabled`)")),
-        };
+      let o = &mut cfg.render_options;
+      parse_enum(
+        ro.nonce_policy,
+        "nonce_policy",
+        "`per_request` or `disabled`",
+        &[
+          ("per_request", NoncePolicy::PerRequest),
+          ("per-request", NoncePolicy::PerRequest),
+          ("perrequest", NoncePolicy::PerRequest),
+          ("disabled", NoncePolicy::Disabled),
+          ("none", NoncePolicy::Disabled),
+        ],
+        &mut o.nonce_policy,
+      )?;
+      parse_enum(ro.error_mode, "error_mode", "`fallback` or `strict`", &[("fallback", ErrorMode::Fallback), ("strict", ErrorMode::Strict)], &mut o.error_mode)?;
+      parse_enum(
+        ro.streaming_mode,
+        "streaming_mode",
+        "`out_of_order` or `in_order`",
+        &[
+          ("out_of_order", StreamingMode::OutOfOrder),
+          ("out-of-order", StreamingMode::OutOfOrder),
+          ("outoforder", StreamingMode::OutOfOrder),
+          ("in_order", StreamingMode::InOrder),
+          ("in-order", StreamingMode::InOrder),
+          ("inorder", StreamingMode::InOrder),
+        ],
+        &mut o.streaming_mode,
+      )?;
+      o.boundary_timeout = ro.boundary_timeout_ms.map_or(o.boundary_timeout, |ms| (ms > 0).then(|| Duration::from_millis(ms)));
+      o.render_timeout = ro.render_timeout_ms.map_or(o.render_timeout, |ms| (ms > 0).then(|| Duration::from_millis(ms)));
+      if let Some(v) = ro.max_output_bytes {
+        o.max_output_bytes = Some(pos("render_options.max_output_bytes", Some(v), v)?);
       }
-      if let Some(em) = ro.error_mode.as_deref() {
-        cfg.render_options.error_mode = match em.trim().to_ascii_lowercase().as_str() {
-          "fallback" => cordis_ssr::ErrorMode::Fallback,
-          "strict" => cordis_ssr::ErrorMode::Strict,
-          other => return Err(format!("invalid `render_options.error_mode` `{other}` (expected `fallback` or `strict`)")),
-        };
-      }
-      if let Some(sm) = ro.streaming_mode.as_deref() {
-        cfg.render_options.streaming_mode = match sm.trim().to_ascii_lowercase().as_str() {
-          "out_of_order" | "out-of-order" | "outoforder" => cordis_ssr::StreamingMode::OutOfOrder,
-          "in_order" | "in-order" | "inorder" => cordis_ssr::StreamingMode::InOrder,
-          other => return Err(format!("invalid `render_options.streaming_mode` `{other}` (expected `out_of_order` or `in_order`)")),
-        };
-      }
-      if let Some(ms) = ro.boundary_timeout_ms {
-        cfg.render_options.boundary_timeout = (ms > 0).then(|| Duration::from_millis(ms));
-      }
-      if let Some(ms) = ro.render_timeout_ms {
-        cfg.render_options.render_timeout = (ms > 0).then(|| Duration::from_millis(ms));
-      }
-      if let Some(max_out) = ro.max_output_bytes {
-        cfg.render_options.max_output_bytes = Some(pos("render_options.max_output_bytes", Some(max_out), max_out)?);
-      }
-      if let Some(max_susp) = ro.max_suspense_boundaries {
-        cfg.render_options.max_suspense_boundaries = Some(pos("render_options.max_suspense_boundaries", Some(max_susp), max_susp)?);
+      if let Some(v) = ro.max_suspense_boundaries {
+        o.max_suspense_boundaries = Some(pos("render_options.max_suspense_boundaries", Some(v), v)?);
       }
       if let Some(emit) = ro.emit_link_headers {
-        cfg.render_options.emit_link_headers = emit;
+        o.emit_link_headers = emit;
       }
     }
     Ok(cfg)
@@ -142,29 +151,21 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let u1 = || SchemaType::integer_range(Some(1), None);
-    let u0 = || SchemaType::integer_range(Some(0), None);
-    let en = |vs: &[&str]| SchemaType::one_of(vs.iter().copied());
-    let render_options_schema = SchemaType::object()
-      .field("nonce_policy", en(&["per_request", "per-request", "perrequest", "disabled", "none"]), false)
-      .with_description("CSP nonce policy for rendered responses")
-      .field("error_mode", en(&["fallback", "strict"]), false)
-      .with_description("Error handling mode for template rendering")
-      .field("streaming_mode", en(&["out_of_order", "out-of-order", "outoforder", "in_order", "in-order", "inorder"]), false)
-      .with_description("Streaming suspense flush order")
-      .field("boundary_timeout_ms", u0(), false)
-      .with_description("Suspense boundary timeout in milliseconds (0 disables)")
-      .field("render_timeout_ms", u0(), false)
-      .with_description("Overall render timeout in milliseconds (0 disables)")
-      .field("max_output_bytes", u1(), false)
-      .with_description("Maximum rendered HTML output size in bytes")
-      .field("max_suspense_boundaries", u1(), false)
-      .with_description("Maximum suspense boundaries per render")
-      .field("emit_link_headers", SchemaType::Boolean, false)
-      .with_description("Emit HTTP Link preload headers for rendered assets")
-      .build();
-    let mut b = SchemaType::object().field("render_options", render_options_schema, false).with_description("SSR rendering options");
-    for (k, d) in [
+    let (u1, u0, en) = (|| SchemaType::integer_range(Some(1), None), || SchemaType::integer_range(Some(0), None), |vs: &[&str]| SchemaType::one_of(vs.iter().copied()));
+    let ro = [
+      ("nonce_policy", en(&["per_request", "per-request", "perrequest", "disabled", "none"]), "CSP nonce policy for rendered responses"),
+      ("error_mode", en(&["fallback", "strict"]), "Error handling mode for template rendering"),
+      ("streaming_mode", en(&["out_of_order", "out-of-order", "outoforder", "in_order", "in-order", "inorder"]), "Streaming suspense flush order"),
+      ("boundary_timeout_ms", u0(), "Suspense boundary timeout in milliseconds (0 disables)"),
+      ("render_timeout_ms", u0(), "Overall render timeout in milliseconds (0 disables)"),
+      ("max_output_bytes", u1(), "Maximum rendered HTML output size in bytes"),
+      ("max_suspense_boundaries", u1(), "Maximum suspense boundaries per render"),
+      ("emit_link_headers", SchemaType::Boolean, "Emit HTTP Link preload headers for rendered assets"),
+    ]
+    .into_iter()
+    .fold(SchemaType::object(), |b, (k, ty, d)| b.field(k, ty, false).with_description(d))
+    .build();
+    [
       ("max_fuel", "Maximum VM execution fuel per render"),
       ("max_depth", "Maximum template nesting/call depth"),
       ("max_loop_iterations", "Maximum loop iterations per render"),
@@ -173,10 +174,12 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("max_source_bytes", "Maximum template source file size in bytes"),
       ("max_scoped_per_shard", "Maximum scoped compiled templates per cache shard"),
       ("max_concurrent_renders", "Maximum concurrent template renders"),
-    ] {
-      b = b.field(k, u1(), false).with_description(d);
-    }
-    b.field("render_permit_timeout_ms", u0(), false).with_description("Maximum wait time in milliseconds for a render permit (0 fails fast)").build()
+    ]
+    .into_iter()
+    .fold(SchemaType::object().field("render_options", ro, false).with_description("SSR rendering options"), |b, (k, d)| b.field(k, u1(), false).with_description(d))
+    .field("render_permit_timeout_ms", u0(), false)
+    .with_description("Maximum wait time in milliseconds for a render permit (0 fails fast)")
+    .build()
   });
   &SCHEMA
 }
@@ -207,20 +210,15 @@ fn normalize_namespace_str(raw: &str) -> Option<String> {
   if ns.is_empty() || ns.contains(['\0', '\\']) || ns.starts_with('/') || Path::new(ns).is_absolute() || ns.split('/').any(|seg| seg == "..") {
     return None;
   }
-  let mut out = String::with_capacity(ns.len());
-  for comp in Path::new(ns).components() {
-    match comp {
-      PathComp::CurDir => {}
-      PathComp::Normal(seg) => {
-        if !out.is_empty() {
-          out.push('/');
-        }
-        out.push_str(seg.to_str()?);
-      }
-      _ => return None,
-    }
-  }
-  (!out.is_empty()).then_some(out)
+  let segs = Path::new(ns)
+    .components()
+    .filter_map(|c| match c {
+      PathComp::CurDir => None,
+      PathComp::Normal(s) => Some(s.to_str()),
+      _ => Some(None),
+    })
+    .collect::<Option<Vec<_>>>()?;
+  (!segs.is_empty()).then(|| segs.join("/"))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -329,110 +327,82 @@ impl TemplateService {
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub fn is_cached_inline_safe(&self, path: impl AsRef<Path>) -> Option<bool> {
-    self.get_cached_for_render(path.as_ref(), None).map(|entry| entry.inline_safe())
+    self.get_cached_for_render(path.as_ref(), None).map(|entry| entry.inline_safe)
   }
   fn eval_entry_with_limits(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
     static EMPTY_HOSTS: std::sync::LazyLock<HostRegistry> = std::sync::LazyLock::new(HostRegistry::new);
-    let graph = entry.graph();
-    let scope = EvalScope { scoped_components: Some(graph.scoped()), resolved_plan: entry.plan(), cancel };
-    let max_output_bytes = self.render_options.max_output_bytes;
-    if entry.has_host_call() {
+    let scope = EvalScope { scoped_components: Some(&entry.graph.scoped), resolved_plan: entry.plan(), cancel };
+    let max_out = self.render_options.max_output_bytes;
+    if entry.has_host_call {
       let hosts = self.hosts.load();
-      let ctx = EvalCtx::new(graph.components(), &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_output_bytes, scope);
-      eval_to_string(entry.tpl(), props, ctx)
+      eval_to_string(&entry.tpl, props, EvalCtx::new(&entry.graph.components, &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_out, scope))
     } else {
-      let ctx = EvalCtx::new(graph.components(), &EMPTY_HOSTS, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_output_bytes, scope);
-      eval_to_string(entry.tpl(), props, ctx)
+      eval_to_string(&entry.tpl, props, EvalCtx::new(&entry.graph.components, &EMPTY_HOSTS, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_out, scope))
     }
   }
-  fn eval_entry(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
-    self.eval_entry_with_limits(entry, props, self.limits, cancel)
-  }
-  fn render_buffered_inner(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
+  fn render_buffered(
+    &self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>, acquire_permit: bool,
+  ) -> Result<TemplateResponse, TemplateError> {
     if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
     }
+    let eval_resp = |entry: &ResolvedEntry| Ok(TemplateResponse { digest: entry.tpl.hash, html: self.eval_entry_with_limits(entry, props, self.limits, cancel)? });
+    #[cfg(not(target_arch = "wasm32"))]
+    let _permit = acquire_permit.then(|| self.render_permits.try_acquire().map_err(|_| TemplateError::Overloaded)).transpose()?;
+    #[cfg(target_arch = "wasm32")]
+    let _ = acquire_permit;
     if namespace.is_none()
-      && let Some(res) = self.resolved.with_last_hit(path, |entry| Ok(TemplateResponse { digest: entry.tpl().hash, html: self.eval_entry(entry, props, cancel)? }))
+      && let Some(res) = self.resolved.with_last_hit(path, |e| eval_resp(e))
     {
       return res;
     }
     let norm = normalize_path_cow(path);
-    if let Some(res) = self.resolved.with_cached(&norm, namespace, |entry| Ok(TemplateResponse { digest: entry.tpl().hash, html: self.eval_entry(entry, props, cancel)? })) {
+    if let Some(res) = self.resolved.with_cached(&norm, namespace, eval_resp) {
       return res;
     }
-    let entry = self.resolve_for_render(&norm, namespace)?;
-    Ok(TemplateResponse { digest: entry.tpl().hash, html: self.eval_entry(&entry, props, cancel)? })
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  fn render_buffered_with_permit(
-    &self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, _permit: tokio::sync::OwnedSemaphorePermit, cancel: Option<&Arc<AtomicBool>>,
-  ) -> Result<TemplateResponse, TemplateError> {
-    self.render_buffered_inner(path, namespace, props, cancel)
-  }
-  fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
-    if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
-      return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
-    }
-    if namespace.is_none()
-      && let Some(res) = self.resolved.with_last_hit(path, |entry| {
-        #[cfg(not(target_arch = "wasm32"))]
-        let _permit = self.render_permits.try_acquire().map_err(|_| TemplateError::Overloaded)?;
-        Ok(TemplateResponse { digest: entry.tpl().hash, html: self.eval_entry(entry, props, cancel)? })
-      })
-    {
-      return res;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _permit = self.render_permits.try_acquire().map_err(|_| TemplateError::Overloaded)?;
-    self.render_buffered_inner(path, namespace, props, cancel)
+    eval_resp(&*self.resolve_for_render(&norm, namespace)?)
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
-    let resolved = TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved);
-    self.build_render_context(&resolved)
+    self.build_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved))
   }
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let norm = normalize_path_cow(path.as_ref());
     if let Ok(entry) = self.resolve_for_render(&norm, None) {
-      return self.build_render_context(entry.graph());
+      return self.build_render_context(&entry.graph);
     }
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
     Ok(RenderContext::from_parts(Arc::new(ComponentLibrary::new()), self.hosts.load_full(), self.limits, opts, Some(Arc::new(ScopedComponents::with_root(Some(Arc::from(norm.into_owned())))))))
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
-    self.render_buffered(path.as_ref(), None, props, None)
+    self.render_buffered(path.as_ref(), None, props, None, true)
   }
   pub fn render_with_cancel(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Result<TemplateResponse, TemplateError> {
-    let cancel = cancel.into();
-    self.render_buffered(path.as_ref(), None, props, cancel.as_ref())
+    self.render_buffered(path.as_ref(), None, props, cancel.into().as_ref(), true)
   }
   pub fn call_with_cancel(scope: &Scoped<Self>, input: TemplateRequest, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Result<TemplateResponse, TemplateError> {
     let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
-    let cancel = cancel.into();
-    scope.render_buffered(&path, ns.as_deref(), &input.props, cancel.as_ref())
+    scope.render_buffered(&path, ns.as_deref(), &input.props, cancel.into().as_ref(), true)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn call_with_permit_and_cancel(
-    scope: &Scoped<Self>, input: TemplateRequest, permit: tokio::sync::OwnedSemaphorePermit, cancel: impl Into<Option<Arc<AtomicBool>>>,
+    scope: &Scoped<Self>, input: TemplateRequest, _permit: tokio::sync::OwnedSemaphorePermit, cancel: impl Into<Option<Arc<AtomicBool>>>,
   ) -> Result<TemplateResponse, TemplateError> {
     let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
-    let cancel = cancel.into();
-    scope.render_buffered_with_permit(&path, ns.as_deref(), &input.props, permit, cancel.as_ref())
+    scope.render_buffered(&path, ns.as_deref(), &input.props, cancel.into().as_ref(), false)
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
     #[cfg(not(target_arch = "wasm32"))]
     let permit = self.try_acquire_render_permit()?;
     let entry = self.resolve_for_render(path.as_ref(), None)?;
-    let rc = self.build_render_context(entry.graph())?;
-    let stream = render_stream(entry.tpl(), props, &rc)?;
+    let rc = self.build_render_context(&entry.graph)?;
+    let stream = render_stream(&entry.tpl, props, &rc)?;
     #[cfg(not(target_arch = "wasm32"))]
     let stream = stream.with_permit(permit);
     Ok(stream)
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn get_cached_for_render(&self, path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
-    let norm = normalize_path_cow(path);
-    self.resolved.get(&norm, namespace)
+    self.resolved.get(&normalize_path_cow(path), namespace)
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn request_render_options(&self) -> Result<RenderOptions, TemplateError> {
@@ -440,9 +410,7 @@ impl TemplateService {
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn render_entry_inline(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>) -> Result<Option<String>, TemplateError> {
-    const INLINE_RENDER_MAX_FUEL: u64 = 1024;
-    const INLINE_RENDER_MAX_ALLOC: usize = 32 * 1024;
-    let inline_limits = VmLimits { max_fuel: self.limits.max_fuel.min(INLINE_RENDER_MAX_FUEL), max_allocations: self.limits.max_allocations.min(INLINE_RENDER_MAX_ALLOC), ..self.limits };
+    let inline_limits = VmLimits { max_fuel: self.limits.max_fuel.min(1024), max_allocations: self.limits.max_allocations.min(32 * 1024), ..self.limits };
     match self.eval_entry_with_limits(entry, props, inline_limits, None) {
       Ok(html) => Ok(Some(html)),
       Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.limits.max_fuel => Ok(None),
@@ -452,7 +420,7 @@ impl TemplateService {
   }
   pub(crate) fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
-    Ok(RenderContext::from_parts(Arc::clone(resolved.components()), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(resolved.scoped()))))
+    Ok(RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(&resolved.scoped))))
   }
   pub(crate) fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)

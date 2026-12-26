@@ -54,7 +54,7 @@ pub struct TemplateWatcher {
 }
 impl TemplateWatcher {
   pub fn watch(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
-    Self::watch_with_options(fs, root, cache, TemplateWatchOptions { root_dir: None, eviction: TemplateWatchEviction::Immediate, debounce_ms }, on_inv)
+    Self::watch_with_root(fs, root, None, cache, debounce_ms, on_inv)
   }
   pub fn watch_with_root(
     fs: &Fs, watch_root: impl Into<PathInput>, root_dir: Option<PathBuf>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>,
@@ -63,68 +63,58 @@ impl TemplateWatcher {
   }
   pub fn watch_with_options(fs: &Fs, watch_root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, options: TemplateWatchOptions, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
     let watcher = fs.watch_with(watch_root, WatchOptions { filter: None, debounce_ms: options.debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?;
-    Ok(Self::attach_inner(watcher, options.root_dir, options.eviction, cache, on_inv, true))
+    Ok(Self::attach_inner(watcher, options, cache, on_inv, true))
   }
   pub fn attach(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
-    Self::attach_inner(watcher, None, TemplateWatchEviction::Immediate, cache, on_inv, false)
+    Self::attach_with_root(watcher, None, cache, on_inv)
   }
   pub fn attach_with_root(watcher: Arc<Watcher>, root_dir: Option<PathBuf>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
-    Self::attach_inner(watcher, root_dir, TemplateWatchEviction::Immediate, cache, on_inv, false)
+    Self::attach_inner(watcher, TemplateWatchOptions { root_dir, ..Default::default() }, cache, on_inv, false)
   }
   pub fn attach_with_options(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, options: TemplateWatchOptions, on_inv: Option<InvalidationListener>) -> Self {
-    Self::attach_inner(watcher, options.root_dir, options.eviction, cache, on_inv, false)
+    Self::attach_inner(watcher, options, cache, on_inv, false)
   }
-  fn attach_inner(
-    watcher: Arc<Watcher>, root_dir: Option<PathBuf>, eviction: TemplateWatchEviction, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool,
-  ) -> Self {
+  fn attach_inner(watcher: Arc<Watcher>, options: TemplateWatchOptions, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
     let is_file = watcher.url().scheme() == "file";
-    let root_confined = root_dir.is_some();
-    let evict_on_modify = eviction == TemplateWatchEviction::Immediate;
-    let raw_root = root_dir.map(|d| normalize_path(&d)).unwrap_or_else(|| url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path()));
-    #[derive(Clone, Default)]
-    struct CanonRootState {
-      cur: Option<PathBuf>,
-      prev: Option<PathBuf>,
-    }
-    let canon_root: Arc<Mutex<Option<CanonRootState>>> = Arc::new(Mutex::new(if is_file { None } else { Some(CanonRootState::default()) }));
+    let root_confined = options.root_dir.is_some();
+    let evict_on_modify = options.eviction == TemplateWatchEviction::Immediate;
+    let raw_root = options.root_dir.map(|d| normalize_path(&d)).unwrap_or_else(|| url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path()));
+    type CanonPair = (Option<PathBuf>, Option<PathBuf>);
+    let canon_root: Arc<Mutex<Option<CanonPair>>> = Arc::new(Mutex::new((!is_file).then_some((None, None))));
     if is_file {
       #[cfg(feature = "server")]
-      let spawned = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
-        handle.spawn_blocking(move || {
-          let resolved = canonicalize_distinct(&root);
-          let mut g = lock::lock(&cell);
-          if g.is_none() {
-            *g = Some(CanonRootState { cur: resolved, prev: None });
-          }
-        });
-        true
-      } else {
-        false
-      };
+      let spawned = tokio::runtime::Handle::try_current()
+        .map(|handle| {
+          let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
+          handle.spawn_blocking(move || {
+            let resolved = canonicalize_distinct(&root);
+            lock::lock(&cell).get_or_insert((resolved, None));
+          });
+        })
+        .is_ok();
       #[cfg(not(feature = "server"))]
       let spawned = false;
       if !spawned {
-        *lock::lock(&canon_root) = Some(CanonRootState { cur: canonicalize_distinct(&raw_root), prev: None });
+        *lock::lock(&canon_root) = Some((canonicalize_distinct(&raw_root), None));
       }
     }
     let unsub = watcher.on_event(move |ev: WatchEvent| {
       let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());
-      let (prev_canon, canon) = if is_file {
+      let (canon, prev_canon) = if is_file {
         let mut cached = lock::lock(&canon_root);
-        let state = cached.get_or_insert_with(|| CanonRootState { cur: canonicalize_distinct(&raw_root), prev: None });
-        let needs_refresh = path == raw_root
-          || state.cur.as_deref() == Some(path.as_path())
-          || state.prev.as_deref() == Some(path.as_path())
-          || (!path.starts_with(&raw_root) && state.cur.as_deref().is_none_or(|c| !path.starts_with(c)));
-        if needs_refresh {
+        let (cur, prev) = cached.get_or_insert_with(|| (canonicalize_distinct(&raw_root), None));
+        if path == raw_root
+          || cur.as_deref() == Some(path.as_path())
+          || prev.as_deref() == Some(path.as_path())
+          || (!path.starts_with(&raw_root) && cur.as_deref().is_none_or(|c| !path.starts_with(c)))
+        {
           let fresh = canonicalize_distinct(&raw_root);
-          if fresh != state.cur {
-            state.prev = state.cur.take();
-            state.cur = fresh;
+          if fresh != *cur {
+            *prev = cur.take();
+            *cur = fresh;
           }
         }
-        (state.prev.clone(), state.cur.clone())
+        (cur.clone(), prev.clone())
       } else {
         (None, None)
       };
@@ -142,47 +132,37 @@ impl TemplateWatcher {
       }
       let alt_raw = rel_path.as_deref().filter(|_| !path.starts_with(&raw_root)).map(|rp| normalize_path(&raw_root.join(rp)));
       let alt_canon = canon_ref.zip(rel_path.as_deref()).filter(|(c, _)| !path.starts_with(c)).map(|(c, rp)| normalize_path(&c.join(rp)));
-      let path_keys = [Some(path.as_path()), alt_raw.as_deref(), alt_canon.as_deref(), rel_path.as_deref()];
+      let keys = [Some(path.as_path()), alt_raw.as_deref(), alt_canon.as_deref(), rel_path.as_deref()];
+      let evict_if_dir = |non_empty: bool| {
+        let has = lock::read(&cache).has_dir_prefixes(&keys);
+        has.then(|| lock::write(&cache).evict_dir_prefixes(&keys, false)).filter(|e| !non_empty || !e.is_empty())
+      };
+      let is_tpl = is_template_path(&path);
       let inv = match ev.kind {
         WatchEventKind::RemoveDir if is_root => Some(lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), canon_ref, prev_ref], true)),
         WatchEventKind::Any | WatchEventKind::CreateDir if is_root => {
-          if evict_on_modify {
-            Some(lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), canon_ref, prev_ref], true))
-          } else {
-            Some(Vec::new())
+          Some(if evict_on_modify { lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), canon_ref, prev_ref], true) } else { Vec::new() })
+        }
+        WatchEventKind::RemoveDir => evict_if_dir(false),
+        WatchEventKind::CreateDir if evict_on_modify => evict_if_dir(false),
+        WatchEventKind::Any if is_tpl => Some(if evict_on_modify {
+          let mut c = lock::write(&cache);
+          let mut evicted = c.evict_paths(&keys);
+          if c.has_strict_dir_prefixes(&keys) {
+            evicted.extend(c.evict_dir_prefixes(&keys, false));
           }
-        }
-        WatchEventKind::RemoveDir => {
-          let has_prefix = lock::read(&cache).has_dir_prefixes(&path_keys);
-          has_prefix.then(|| lock::write(&cache).evict_dir_prefixes(&path_keys, false))
-        }
-        WatchEventKind::CreateDir if evict_on_modify => {
-          let has_prefix = lock::read(&cache).has_dir_prefixes(&path_keys);
-          has_prefix.then(|| lock::write(&cache).evict_dir_prefixes(&path_keys, false))
-        }
-        WatchEventKind::Any if is_template_path(&path) => {
-          if evict_on_modify {
-            let mut c = lock::write(&cache);
-            let mut evicted = c.evict_paths(&path_keys);
-            if c.has_strict_dir_prefixes(&path_keys) {
-              evicted.extend(c.evict_dir_prefixes(&path_keys, false));
-            }
-            Some(evicted)
-          } else {
-            Some(Vec::new())
-          }
-        }
-        WatchEventKind::Remove if is_template_path(&path) => Some(lock::write(&cache).evict_paths(&path_keys)),
-        WatchEventKind::Create | WatchEventKind::Modify if is_template_path(&path) => {
-          if evict_on_modify {
-            Some(lock::write(&cache).evict_paths(&path_keys))
-          } else {
-            Some(Vec::new())
-          }
-        }
+          evicted
+        } else {
+          Vec::new()
+        }),
+        WatchEventKind::Remove if is_tpl => Some(lock::write(&cache).evict_paths(&keys)),
+        WatchEventKind::Create | WatchEventKind::Modify if is_tpl => Some(if evict_on_modify { lock::write(&cache).evict_paths(&keys) } else { Vec::new() }),
         WatchEventKind::Any => {
-          let has_prefix = lock::read(&cache).has_dir_prefixes(&path_keys);
-          if evict_on_modify { has_prefix.then(|| lock::write(&cache).evict_dir_prefixes(&path_keys, false)).filter(|e| !e.is_empty()) } else { has_prefix.then(Vec::new) }
+          if evict_on_modify {
+            evict_if_dir(true)
+          } else {
+            lock::read(&cache).has_dir_prefixes(&keys).then(Vec::new)
+          }
         }
         _ => None,
       };
@@ -212,8 +192,7 @@ fn canonicalize_distinct(root: &Path) -> Option<PathBuf> {
 }
 
 fn url_to_normalized_path(file_path: Result<PathBuf, ()>, raw_path: &str) -> PathBuf {
-  let path = file_path.unwrap_or_else(|()| cordis_fs::decode_percent_strict(raw_path).map_or_else(|| PathBuf::from(raw_path), PathBuf::from));
-  normalize_path(&path)
+  normalize_path(&file_path.unwrap_or_else(|()| PathBuf::from(cordis_fs::decode_percent_strict(raw_path).unwrap_or_else(|| raw_path.to_owned()))))
 }
 
 pub fn is_template_path(path: &Path) -> bool {
