@@ -104,7 +104,9 @@ fn build_root_children(tpl: &CompiledTemplate, graph: &ResolvedGraph) -> Vec<Res
   if !tpl.summary_flags().2 {
     return Vec::new();
   }
-  let prog = tpl.exec_program();
+  let Ok(prog) = tpl.exec_program() else {
+    return Vec::new();
+  };
   let root_path = graph.scoped.root();
   let scope_map = (!tpl.imports.is_empty()).then(|| root_path.and_then(|p| graph.scoped.scope_map(p))).flatten();
   (0..prog.component_count())

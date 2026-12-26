@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use cordis_template::{
-  CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, ExprId, ExprNode, HostEntry, HostRegistry, IrOp, MAX_EXPR_ARITY, MAX_EXPR_STACK, PropSchema, RenderContext,
-  SourceSpan, TemplateCompiler, TemplateError, TemplateService, TemplateValue, VmBudget, VmErrorKind, VmLimits, render_stream, render_to_string, render_to_string_async,
+  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, ExprId, ExprNode, Frontmatter, HostEntry, HostRegistry, IrOp, MAX_EXPR_ARITY, MAX_EXPR_NODES,
+  MAX_EXPR_STACK, PropSchema, RenderContext, SourceSpan, TemplateCompiler, TemplateError, TemplateService, TemplateValue, VmBudget, VmErrorKind, VmLimits, render_stream, render_to_string,
+  render_to_string_async,
 };
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{Notify, oneshot};
@@ -1358,4 +1359,83 @@ fn bound_vm_stack_depth_and_expression_arity_regressions() {
   let nested_ok_tpl =
     compile("{[].length}|{zero_slice()}|{zero_ref()}|{[1, [2, 3, 4], []].length}|{[1, [2, 3, 4], []][1][2]}|{1 + [10, 20, 30][2]}|{sum_slice([1, 2].length, [3, 4, 5].length, zero_slice())}");
   assert_eq!(render_to_string(&nested_ok_tpl, &HashMap::new(), &host_ctx).unwrap(), "0|7|9|3|4|31|12");
+}
+
+#[test]
+fn bound_expanded_expr_dag_and_bytecode_count() {
+  let make_tpl = |exprs: Vec<ExprNode>, ops: Vec<IrOp>| {
+    let mut tpl = compile("{0}");
+    tpl.exprs = exprs;
+    tpl.ops = ops;
+    tpl
+  };
+  let text_op = |expr: ExprId| IrOp::TextExpr { expr, span: SourceSpan::default(), context: cordis_template::EscapeContext::Text };
+  let build_binary_dag = |nodes: usize| -> Vec<ExprNode> {
+    let mut exprs = Vec::with_capacity(nodes);
+    exprs.push(ExprNode::Literal(TemplateValue::Int(1)));
+    for i in 1..nodes {
+      let prev = ExprId((i - 1) as u32);
+      exprs.push(ExprNode::Binary { op: BinOp::Add, left: prev, right: prev });
+    }
+    exprs
+  };
+
+  // 1. 32-node shared binary DAG (topological order): depth=32, peak_stack=33, expanded weight=2^32-1.
+  let dag32 = build_binary_dag(32);
+  let dag32_tpl = make_tpl(dag32.clone(), vec![text_op(ExprId(31))]);
+  let dag32_bytes = dag32_tpl.to_postcard().unwrap();
+  assert!(matches!(CompiledTemplate::from_postcard_with_limits(&dag32_bytes, &VmLimits::default()), Err(TemplateError::Codec(_))));
+
+  // 2. Out-of-order (non-topological) 32-node shared binary DAG exercising the 3-color DFS fallback.
+  let remap = |id: ExprId| ExprId((31 - id.0 as usize) as u32);
+  let rev_dag32: Vec<ExprNode> = dag32
+    .iter()
+    .rev()
+    .map(|node| match node {
+      ExprNode::Binary { op, left, right } => ExprNode::Binary { op: *op, left: remap(*left), right: remap(*right) },
+      other => other.clone(),
+    })
+    .collect();
+  let rev_dag32_tpl = make_tpl(rev_dag32, vec![text_op(ExprId(0))]);
+  let rev_dag32_bytes = rev_dag32_tpl.to_postcard().unwrap();
+  assert!(matches!(CompiledTemplate::from_postcard_with_limits(&rev_dag32_bytes, &VmLimits::default()), Err(TemplateError::Codec(_))));
+
+  // 3. Unreferenced dead exponential DAG nodes in self.exprs are also rejected.
+  let dead_dag_tpl = make_tpl(dag32.clone(), vec![text_op(ExprId(0))]);
+  let dead_dag_bytes = dead_dag_tpl.to_postcard().unwrap();
+  assert!(matches!(CompiledTemplate::from_postcard_with_limits(&dead_dag_bytes, &VmLimits::default()), Err(TemplateError::Codec(_))));
+
+  // 4. Repeated ExprId references across ops whose combined expanded weight exceeds MAX_EXPR_NODES.
+  // A 10-node binary DAG has expanded weight 2^10 - 1 = 1023 (valid on its own).
+  let dag10 = build_binary_dag(10);
+  let reps = MAX_EXPR_NODES / 1023 + 1;
+  let repeated_ops_tpl = make_tpl(dag10.clone(), vec![text_op(ExprId(9)); reps]);
+  let repeated_ops_bytes = repeated_ops_tpl.to_postcard().unwrap();
+  assert!(matches!(CompiledTemplate::from_postcard_with_limits(&repeated_ops_bytes, &VmLimits::default()), Err(TemplateError::Codec(_))));
+
+  // Repeated ExprId references in frontmatter bindings whose combined weight exceeds MAX_EXPR_NODES.
+  let mut repeated_fm_tpl = make_tpl(dag10, vec![text_op(ExprId(0))]);
+  repeated_fm_tpl.fm_slots = reps as u32;
+  repeated_fm_tpl.frontmatter = Some(Frontmatter { imports: Vec::new(), bindings: (0..reps).map(|i| (i as u32, ExprId(9), SourceSpan::default())).collect() });
+  let repeated_fm_bytes = repeated_fm_tpl.to_postcard().unwrap();
+  assert!(matches!(CompiledTemplate::from_postcard_with_limits(&repeated_fm_bytes, &VmLimits::default()), Err(TemplateError::Codec(_))));
+
+  // 5. Manually constructed 32-node shared binary DAG bypassing from_postcard fails cleanly in ExecProgram::build.
+  assert!(matches!(render_to_string(&dag32_tpl, &HashMap::new(), &RenderContext::new()), Err(TemplateError::Codec(_))));
+
+  // 6. Legitimate compiled templates deserialize via from_postcard_with_limits and render identically.
+  let src = "---\nconst doubled = count * 2;\nconst label = active ? \"on\" : \"off\";\n---\n<section data-state={label}><h1>{title}</h1><p>{doubled + 1}</p>{#each items as item, idx}<span>{idx}:{item}</span>{/each}</section>";
+  let compiled = compile(src);
+  let encoded = compiled.to_postcard().unwrap();
+  let decoded = CompiledTemplate::from_postcard_with_limits(&encoded, &VmLimits::default()).unwrap();
+  let p = props([
+    ("title", TemplateValue::String("Cordis".into())),
+    ("count", TemplateValue::Int(21)),
+    ("active", TemplateValue::Bool(true)),
+    ("items", TemplateValue::List(vec![TemplateValue::String("a".into()), TemplateValue::String("b".into())])),
+  ]);
+  let expected = render_to_string(&compiled, &p, &RenderContext::new()).unwrap();
+  let actual = render_to_string(&decoded, &p, &RenderContext::new()).unwrap();
+  assert_eq!(actual, expected);
+  assert_eq!(actual, "<section data-state=\"on\"><h1>Cordis</h1><p>43</p><span>0:a</span><span>1:b</span></section>");
 }
