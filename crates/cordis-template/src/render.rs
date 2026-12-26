@@ -146,12 +146,6 @@ impl SlotFallback {
       Self::Dynamic(sb) => sb.segs.is_empty() && sb.buf.is_empty(),
     }
   }
-  fn static_str(&self) -> Option<&Arc<str>> {
-    match self {
-      Self::Static(s) => Some(s),
-      Self::Dynamic(_) => None,
-    }
-  }
   fn push_loading_text(&self, out: &mut String) {
     match self {
       Self::Static(s) => out.push_str(s),
@@ -1924,7 +1918,7 @@ enum SingleSlotErr {
   Deferred(TemplateError),
 }
 
-async fn await_single_slot(source: PendingSource, static_fb: Option<Arc<str>>, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions) -> Result<String, SingleSlotErr> {
+async fn await_single_slot(source: PendingSource, static_fb: Option<&str>, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions) -> Result<String, SingleSlotErr> {
   check_not_cancelled(cancel).map_err(SingleSlotErr::Cancelled)?;
   let mut deferred_err: Option<TemplateError> = None;
   let slot_fut = async {
@@ -1942,7 +1936,7 @@ async fn await_single_slot(source: PendingSource, static_fb: Option<Arc<str>>, c
         let mut fut = resolver.resolve_slot(&slot_name);
         std::future::poll_fn(|cx| match poll_cancellable(cancel, None, || fut.as_mut().poll(cx)) {
           Err(err) => Poll::Ready(Err(err)),
-          Ok(Poll::Ready(Ok(opt))) => Poll::Ready(Ok(opt.unwrap_or_else(|| static_fb.as_ref().map_or_else(String::new, |s| s.to_string())))),
+          Ok(Poll::Ready(Ok(opt))) => Poll::Ready(Ok(opt.unwrap_or_else(|| static_fb.map_or_else(String::new, str::to_owned)))),
           Ok(Poll::Ready(Err(err))) => Poll::Ready(Err(err)),
           Ok(Poll::Pending) => Poll::Pending,
         })
@@ -2005,19 +1999,22 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
       return Err(notify_aborted());
     }
     check_max_output_with_opts(total_static, &ctx.options)?;
-    let handle_slot_err = |ssr_err: SsrError, tpl_err: TemplateError, fb: Option<Arc<str>>| -> Result<String, TemplateError> {
+    let handle_slot_err = |ssr_err: SsrError, tpl_err: TemplateError, fb: Option<&str>| -> Result<String, TemplateError> {
       ctx.options.notify_error(&ssr_err);
-      if ctx.options.error_mode == ErrorMode::Strict { Err(tpl_err) } else { Ok(fb.filter(|f| !f.is_empty()).map_or_else(|| FALLBACK.to_owned(), |s| s.to_string())) }
+      if ctx.options.error_mode == ErrorMode::Strict { Err(tpl_err) } else { Ok(fb.filter(|f| !f.is_empty()).map_or_else(|| FALLBACK.to_owned(), str::to_owned)) }
     };
     let slot_html = match std::mem::replace(&mut seg_buf.segs[pending_idx], Seg::Ready(String::new())) {
       Seg::Pending(fb, src) => {
-        let static_fb = fb.as_ref().and_then(SlotFallback::static_str).cloned();
-        match await_single_slot(src, static_fb.clone(), ctx.cancel.as_ref(), &ctx.options).await {
+        let static_fb = match fb {
+          Some(SlotFallback::Static(s)) => Some(s),
+          _ => None,
+        };
+        match await_single_slot(src, static_fb.as_deref(), ctx.cancel.as_ref(), &ctx.options).await {
           Ok(s) => s,
           Err(SingleSlotErr::Cancelled(err)) => return Err(err),
           Err(SingleSlotErr::Aborted) => return Err(notify_aborted()),
-          Err(SingleSlotErr::Timeout(msg)) => handle_slot_err(SsrError::Timeout(msg.clone()), TemplateError::Render(msg), static_fb)?,
-          Err(SingleSlotErr::Deferred(err)) => handle_slot_err(SsrError::Deferred(err.to_string()), err, static_fb)?,
+          Err(SingleSlotErr::Timeout(msg)) => handle_slot_err(SsrError::Timeout(msg.clone()), TemplateError::Render(msg), static_fb.as_deref())?,
+          Err(SingleSlotErr::Deferred(err)) => handle_slot_err(SsrError::Deferred(err.to_string()), err, static_fb.as_deref())?,
         }
       }
       _ => String::new(),

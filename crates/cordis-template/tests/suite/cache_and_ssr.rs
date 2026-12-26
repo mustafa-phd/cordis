@@ -1577,8 +1577,14 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
       self.0.store(true, Ordering::SeqCst);
     }
   }
+  struct ResumeTimeOnDrop;
+  impl Drop for ResumeTimeOnDrop {
+    fn drop(&mut self) {
+      tokio::time::resume();
+    }
+  }
   enum ResolverMode {
-    Slow,
+    Slow(Arc<tokio::sync::Notify>),
     Fail,
     Oversized,
     WaitCancel(Arc<AtomicBool>, Arc<tokio::sync::Notify>),
@@ -1593,7 +1599,13 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
         return Box::pin(async { Ok(None) });
       }
       match &self.0 {
-        ResolverMode::Slow => Box::pin(futures_util::future::pending()),
+        ResolverMode::Slow(entered) => {
+          let entered = Arc::clone(entered);
+          Box::pin(async move {
+            entered.notify_one();
+            futures_util::future::pending().await
+          })
+        }
         ResolverMode::Fail => Box::pin(async { Err(TemplateError::Render("slot provider boom".to_owned())) }),
         ResolverMode::Oversized => Box::pin(async { Ok(Some("X".repeat(256))) }),
         ResolverMode::WaitCancel(d, e) => {
@@ -1609,12 +1621,19 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
   }
 
   let cfg_opts = |opts: RenderOptions| TemplateConfig { render_options: opts, ..Default::default() };
-  let slow_head = || {
+  let slow_head = |entered: Arc<tokio::sync::Notify>| {
     let mut h = RenderHead::new();
-    h.register_async_fn(|_| futures_util::future::pending::<Vec<Html>>());
+    h.register_async_fn(move |_| {
+      let entered = Arc::clone(&entered);
+      async move {
+        entered.notify_one();
+        futures_util::future::pending::<Vec<Html>>().await
+      }
+    });
     h
   };
-  async fn run_case(cfg: TemplateConfig, resolver: Option<ResolverMode>, head: Option<RenderHead>, stream: bool) -> (u16, String) {
+  async fn run_case(cfg: TemplateConfig, resolver: Option<ResolverMode>, head: Option<RenderHead>, stream: bool) -> (u16, String, Vec<String>) {
+    use futures_util::StreamExt as _;
     let ctx = cordis_core::Context::new();
     let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
     let svc = Arc::new(TemplateService::with_config(cfg));
@@ -1629,41 +1648,96 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
       mount_template_route(&ctx, "/p", "page.cordis", |_| HashMap::new()).unwrap();
     }
     let resp = server.inject(get_req("/p")).await;
+    let mut stream_errors = Vec::new();
     let body = match resp.body {
       cordis_server::FinalizedBody::Empty | cordis_server::FinalizedBody::Head { .. } => String::new(),
       cordis_server::FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
-      b @ cordis_server::FinalizedBody::Stream { .. } => crate::drain_finalized_body(b, "/p").await,
+      cordis_server::FinalizedBody::Stream { stream, .. } => {
+        let mut s = stream.into_inner().unwrap();
+        let mut out = Vec::new();
+        while let Some(chunk) = s.next().await {
+          match chunk {
+            Ok(b) => out.extend_from_slice(&b),
+            Err(err) => stream_errors.push(err.to_string()),
+          }
+        }
+        String::from_utf8(out).unwrap()
+      }
     };
     ctx.fiber().dispose().await.unwrap();
-    (resp.status, body)
+    (resp.status, body, stream_errors)
+  }
+  async fn run_case_with_advance(
+    cfg: TemplateConfig, resolver: Option<ResolverMode>, head: Option<RenderHead>, stream: bool, entered: Arc<tokio::sync::Notify>, advance: Duration,
+  ) -> (u16, String, Vec<String>) {
+    let mut fut = std::pin::pin!(run_case(cfg, resolver, head, stream));
+    tokio::select! {
+      biased;
+      _ = entered.notified() => {}
+      res = &mut fut => panic!("expected slow case to enter pending future before completing: {res:?}"),
+    }
+    let _resume = ResumeTimeOnDrop;
+    tokio::time::pause();
+    tokio::time::advance(advance).await;
+    tokio::time::timeout(Duration::from_secs(5), fut).await.expect("timed-out case must complete after deterministic advance")
   }
 
-  // 1. Slow slot resolver respects boundary_timeout + ErrorMode::Fallback vs Strict.
-  let to = Some(Duration::from_millis(15));
+  // 1. Slow slot resolver respects boundary_timeout + ErrorMode::Fallback vs Strict (buffered & streaming).
+  let to = Some(Duration::from_secs(1));
+  let advance = Duration::from_secs(2);
   let fb_cfg = cfg_opts(RenderOptions::default().with_boundary_timeout(to).with_error_mode(ErrorMode::Fallback));
-  let (st_fb, body_fb) = run_case(fb_cfg.clone(), Some(ResolverMode::Slow), None, false).await;
-  assert_eq!((st_fb, body_fb.as_str()), (200, "<div>FALLBACK_VAL</div>"));
-  let (st_fb_s, body_fb_s) = run_case(fb_cfg, Some(ResolverMode::Slow), None, true).await;
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let (st_fb, body_fb, errs_fb) = run_case_with_advance(fb_cfg.clone(), Some(ResolverMode::Slow(Arc::clone(&entered))), None, false, entered, advance).await;
+  assert_eq!((st_fb, body_fb.as_str(), errs_fb.is_empty()), (200, "<div>FALLBACK_VAL</div>", true));
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let (st_fb_s, body_fb_s, errs_fb_s) = run_case_with_advance(fb_cfg, Some(ResolverMode::Slow(Arc::clone(&entered))), None, true, entered, advance).await;
   assert_eq!(st_fb_s, 200);
+  assert!(errs_fb_s.is_empty(), "streaming fallback slow slot must not emit stream errors: {errs_fb_s:?}");
   assert!(body_fb_s.contains("FALLBACK_VAL"), "streaming fallback: {body_fb_s}");
   let strict_cfg = cfg_opts(RenderOptions::default().with_boundary_timeout(to).with_error_mode(ErrorMode::Strict));
-  assert_eq!(run_case(strict_cfg.clone(), Some(ResolverMode::Slow), None, false).await.0, 500);
+  let entered = Arc::new(tokio::sync::Notify::new());
+  assert_eq!(run_case_with_advance(strict_cfg.clone(), Some(ResolverMode::Slow(Arc::clone(&entered))), None, false, entered, advance).await.0, 500);
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let (st_strict_s, _, errs_strict_s) = run_case_with_advance(strict_cfg.clone(), Some(ResolverMode::Slow(Arc::clone(&entered))), None, true, entered, advance).await;
+  assert!(st_strict_s == 500 || !errs_strict_s.is_empty(), "streaming strict slow slot must fail: status={st_strict_s}, errs={errs_strict_s:?}");
 
-  // 2. Failing slot resolver respects ErrorMode::Fallback vs Strict.
-  let (st_err_fb, body_err_fb) = run_case(cfg_opts(RenderOptions::default().with_error_mode(ErrorMode::Fallback)), Some(ResolverMode::Fail), None, false).await;
-  assert_eq!((st_err_fb, body_err_fb.as_str()), (200, "<div>FALLBACK_VAL</div>"));
-  assert_eq!(run_case(strict_cfg, Some(ResolverMode::Fail), None, false).await.0, 500);
+  // 2. Failing slot resolver respects ErrorMode::Fallback vs Strict (buffered & streaming).
+  let err_fb_cfg = cfg_opts(RenderOptions::default().with_error_mode(ErrorMode::Fallback));
+  let (st_err_fb, body_err_fb, errs_err_fb) = run_case(err_fb_cfg.clone(), Some(ResolverMode::Fail), None, false).await;
+  assert_eq!((st_err_fb, body_err_fb.as_str(), errs_err_fb.is_empty()), (200, "<div>FALLBACK_VAL</div>", true));
+  let (st_err_fb_s, body_err_fb_s, errs_err_fb_s) = run_case(err_fb_cfg, Some(ResolverMode::Fail), None, true).await;
+  assert_eq!(st_err_fb_s, 200);
+  assert!(errs_err_fb_s.is_empty(), "streaming fallback failing slot must not emit stream errors: {errs_err_fb_s:?}");
+  assert!(body_err_fb_s.contains("FALLBACK_VAL"), "streaming fallback failing slot: {body_err_fb_s}");
+  assert_eq!(run_case(strict_cfg.clone(), Some(ResolverMode::Fail), None, false).await.0, 500);
+  let (st_err_strict_s, _, errs_err_strict_s) = run_case(strict_cfg, Some(ResolverMode::Fail), None, true).await;
+  assert!(st_err_strict_s == 500 || !errs_err_strict_s.is_empty(), "streaming strict failing slot must fail: status={st_err_strict_s}, errs={errs_err_strict_s:?}");
 
-  // 3. Slow RenderHead async hook respects render_timeout and ErrorMode (Fallback vs Strict).
-  assert_eq!(run_case(cfg_opts(RenderOptions::default().with_render_timeout(to).with_error_mode(ErrorMode::Fallback)), None, Some(slow_head()), false).await.0, 200);
-  assert_eq!(run_case(cfg_opts(RenderOptions::default().with_render_timeout(to).with_error_mode(ErrorMode::Strict)), None, Some(slow_head()), false).await.0, 500);
+  // 3. Slow RenderHead async hook respects render_timeout and ErrorMode (Fallback vs Strict, buffered & streaming).
+  let head_fb_cfg = cfg_opts(RenderOptions::default().with_render_timeout(to).with_error_mode(ErrorMode::Fallback));
+  let head_strict_cfg = cfg_opts(RenderOptions::default().with_render_timeout(to).with_error_mode(ErrorMode::Strict));
+  for stream in [false, true] {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (st, body, errs) = run_case_with_advance(head_fb_cfg.clone(), None, Some(slow_head(Arc::clone(&entered))), stream, entered, advance).await;
+    assert_eq!((st, body.as_str(), errs.is_empty()), (200, "<div>FALLBACK_VAL</div>", true), "slow head fallback stream={stream}: errs={errs:?}");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (st_s, _, _) = run_case_with_advance(head_strict_cfg.clone(), None, Some(slow_head(Arc::clone(&entered))), stream, entered, advance).await;
+    assert_eq!(st_s, 500, "slow head strict stream={stream}");
+  }
 
-  // 4. Oversized slot output and oversized head output respect max_output_bytes.
+  // 4. Oversized slot output and oversized head output respect max_output_bytes (buffered & streaming).
   let cap_cfg = cfg_opts(RenderOptions::default().with_max_output_bytes(Some(64)));
   assert_eq!(run_case(cap_cfg.clone(), Some(ResolverMode::Oversized), None, false).await.0, 500);
-  let mut big_head = RenderHead::new();
-  big_head.register_fn(|_| vec![Html::Raw(format!("<meta name=\"description\" content=\"{}\">", "A".repeat(128)).into())]);
-  assert_eq!(run_case(cap_cfg, None, Some(big_head), false).await.0, 500);
+  let (st_ov_slot_s, _, errs_ov_slot_s) = run_case(cap_cfg.clone(), Some(ResolverMode::Oversized), None, true).await;
+  assert!(st_ov_slot_s == 500 || !errs_ov_slot_s.is_empty(), "streaming oversized slot must fail: status={st_ov_slot_s}, errs={errs_ov_slot_s:?}");
+  let mk_big_head = || {
+    let mut big_head = RenderHead::new();
+    big_head.register_fn(|_| vec![Html::Raw(format!("<meta name=\"description\" content=\"{}\">", "A".repeat(128)).into())]);
+    big_head
+  };
+  assert_eq!(run_case(cap_cfg.clone(), None, Some(mk_big_head()), false).await.0, 500);
+  let (st_ov_head_s, _, errs_ov_head_s) = run_case(cap_cfg, None, Some(mk_big_head()), true).await;
+  assert!(st_ov_head_s == 500 || !errs_ov_head_s.is_empty(), "streaming oversized head must fail: status={st_ov_head_s}, errs={errs_ov_head_s:?}");
 
   // 5. Dropping an in-flight request cancels the slot resolver future immediately (CancelOnDrop).
   let dropped = Arc::new(AtomicBool::new(false));
@@ -1722,11 +1796,12 @@ async fn slot_resolver_per_slot_provider_check_300_item_loop_and_nested_fallback
   assert_eq!(render_to_string(&unmatched_tpl, &HashMap::new(), &ctx).unwrap(), "<section><span>sync-fallback</span></section>");
   assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-  // 2. 300-item streaming loop with unmatched named slots does not exhaust max_suspense_boundaries (4).
+  // 2. 300-item streaming loop with unmatched named slots does not exhaust max_suspense_boundaries (4) and emits zero swap scripts.
   let loop_tpl = compile(r#"<ul>{#each items as x}<li><slot name="unmatched">{x}</slot></li>{/each}</ul>"#);
   let items = props([("items", TemplateValue::List((0..300).map(TemplateValue::Int).collect()))]);
   let streamed_loop = collect_stream(render_stream(&loop_tpl, &items, &ctx).unwrap()).await;
   assert!(streamed_loop.starts_with("<ul><li>0</li>") && streamed_loop.ends_with("<li>299</li></ul>"));
+  assert!(!streamed_loop.contains("<template") && !streamed_loop.contains("$cordisRC("), "expected zero swap scripts: {streamed_loop}");
   assert_eq!(calls.load(Ordering::SeqCst), 0);
   assert_eq!(render_to_string(&loop_tpl, &items, &ctx).unwrap(), streamed_loop);
 
@@ -1880,15 +1955,61 @@ async fn native_ssr_head_hoisting_html5_markers_attrs_response_meta_link_headers
   }
   ctx.fiber().dispose().await.unwrap();
 
-  // Partial fragments with an empty RenderHead (0 hooks) are returned completely unchanged.
+  // Partial fragments with an empty RenderHead (0 hooks) are returned unchanged and keep the sync inline fast path.
   let (ctx2, server2, svc2) = start_server_with_templates(None).await;
   let _hp2 = ctx2.provide_named("std:ssr", Arc::new(RenderHead::new())).unwrap();
   svc2.register_template("partial.cordis", "<div class=\"frag\">bare</div>").unwrap();
   mount_template_route(&ctx2, "/bare-buf", "partial.cordis", |_| HashMap::new()).unwrap();
   mount_template_stream_route(&ctx2, "/bare-stream", "partial.cordis", |_| HashMap::new()).unwrap();
   assert_eq!(inject_bytes(&server2, "/bare-buf").await.2, "<div class=\"frag\">bare</div>");
+  assert_eq!(svc2.is_cached_inline_safe("partial.cordis"), Some(true));
+  {
+    use std::task::{Context as TaskContext, Poll, Waker};
+    let mut tcx = TaskContext::from_waker(Waker::noop());
+    let mut fut = std::pin::pin!(server2.inject(crate::get_req("/bare-buf")));
+    let Poll::Ready(resp) = fut.as_mut().poll(&mut tcx) else { panic!("empty RenderHead must keep head_active=false and stay on sync inline fast path") };
+    let cordis_server::FinalizedBody::Bytes(bytes) = resp.body else { panic!("expected buffered bytes") };
+    assert_eq!((resp.status, std::str::from_utf8(&bytes).unwrap()), (200, "<div class=\"frag\">bare</div>"));
+  }
   assert_eq!(inject_stream(&server2, "/bare-stream").await.2, "<div class=\"frag\">bare</div>");
   ctx2.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_comment_inline_css_sanitization_regression() {
+  use cordis_ssr::{HeadElement, IntoHtml as _, is_safe_css, render_to_string as ssr_render_to_string};
+  use cordis_template::render_to_string;
+
+  let ctx = RenderContext::new();
+  let empty = HashMap::new();
+
+  // Safe CSS with two or more /* ... */ comments is preserved in style="..." and <style> (HeadElement::Style & template raw <style>).
+  for safe_css in ["color: red; /* first */ background: blue; /* second */", "/* a */ display: flex; /* b */ gap: 8px; /* c */"] {
+    assert!(is_safe_css(safe_css), "safe multi-comment CSS must pass: {safe_css:?}");
+    let head_html = ssr_render_to_string(HeadElement::Style(safe_css.into()).into_html()).await;
+    assert_eq!(head_html, format!("<style>{safe_css}</style>"));
+    let static_tpl = compile(&format!("<div style=\"{safe_css}\"></div>"));
+    assert_eq!(render_to_string(&static_tpl, &empty, &ctx).unwrap(), format!("<div style=\"{safe_css}\"></div>"));
+    let dyn_tpl = compile("<div style={css}></div>");
+    assert_eq!(render_to_string(&dyn_tpl, &props([("css", safe_css.into())]), &ctx).unwrap(), format!("<div style=\"{safe_css}\"></div>"));
+  }
+  let safe_sheet = "body { /* header */ margin: 0; /* body */ padding: 4px; }";
+  assert!(is_safe_css(safe_sheet));
+  assert_eq!(ssr_render_to_string(HeadElement::Style(safe_sheet.into()).into_html()).await, format!("<style>{safe_sheet}</style>"));
+  assert_eq!(render_to_string(&compile(&format!("<style>{safe_sheet}</style>")), &empty, &ctx).unwrap(), format!("<style>{safe_sheet}</style>"));
+
+  // Malicious CSS split across two or more /* ... */ comments is rejected in both style="..." and <style>.
+  for bad_css in [
+    "background: u/*1*/r/*2*/l(https://evil.test/x)", "width: expr/*1*/es/*2*/sion(alert(1))", "color: red; /*1*/ /*2*/ java/*3*/script:alert(1)", "/*1*/ @/*2*/im/*3*/port 'https://evil.test/a.css'",
+    "color: red; /*1*/ behavior/*2*/: /*3*/ url(x.htc)", "color: red; /*1*/ -moz-/*2*/bind/*3*/ing: x",
+  ] {
+    assert!(!is_safe_css(bad_css), "malicious multi-comment CSS must be rejected: {bad_css:?}");
+    assert_eq!(ssr_render_to_string(HeadElement::Style(bad_css.into()).into_html()).await, "");
+    let static_tpl = compile(&format!("<div style=\"{bad_css}\"></div>"));
+    assert_eq!(render_to_string(&static_tpl, &empty, &ctx).unwrap(), "<div style=\"\"></div>");
+    let dyn_tpl = compile("<div style={css}></div>");
+    assert_eq!(render_to_string(&dyn_tpl, &props([("css", bad_css.into())]), &ctx).unwrap(), "<div style=\"\"></div>");
+  }
 }
 
 #[cfg(feature = "server")]
