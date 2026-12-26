@@ -4259,3 +4259,179 @@ async fn auto_csp_nonces_on_user_script_and_style_elements() {
     assert!(streamed.contains(&format!("<style nonce=\"{req_nonce}\">.late-head {{ color: green; }}</style>")), "{mode:?}: missing late head style nonce: {streamed}");
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_error_fallback_resolves_async_head_and_root_attrs() {
+  // 1. Post-head-flush failing boundary in StreamingMode::InOrder:
+  //    custom error_fallback with nested Suspense, Blocking, Head (with emit_once dedup), and BodyAttrs.
+  let (open_post, wait_post) = make_gate();
+  let post_fb = fragment([
+    Html::Head(vec![meta("fb-late", "1"), stylesheet("/shared.css"), stylesheet("/fb.css")]),
+    body_attrs().attr("class", "fb-body").attr("data-fb", "late"),
+    suspense("inner-load", async { h("p").text("nested-suspense") }),
+    blocking(async { h("span").text("nested-blocking") }),
+  ]);
+  let post_page = doc(
+    [h("title").text("Post Flush"), stylesheet("/shared.css")],
+    [try_suspense_with_fallback("loading", Some(post_fb), async move {
+      wait_post.await;
+      Err::<Html, &str>("boom")
+    })],
+  );
+  let mut post_stream = render_stream_with_options(post_page, in_order_opts(ErrorMode::Fallback));
+  let head_chunk = next_ok(&mut post_stream).await;
+  assert!(head_chunk.contains("</head><body>"), "head must flush before gated slot resolves: {head_chunk}");
+  open_post();
+  let mut post_rest = String::new();
+  drain_stream(&mut post_stream, &mut post_rest).await;
+  assert!(post_rest.contains("<p>nested-suspense</p>"), "nested Suspense in error_fallback must resolve: {post_rest}");
+  assert!(post_rest.contains("<span>nested-blocking</span>"), "nested Blocking in error_fallback must resolve: {post_rest}");
+  assert!(post_rest.contains("<meta name=\"fb-late\" content=\"1\">"), "Head meta in error_fallback must emit: {post_rest}");
+  assert!(post_rest.contains("<link rel=\"stylesheet\" href=\"/fb.css\">"), "unique Head stylesheet in error_fallback must emit: {post_rest}");
+  assert!(!post_rest.contains("/shared.css"), "duplicate emit_once stylesheet must be deduplicated: {post_rest}");
+  assert!(post_rest.contains("<template id=\"cordis-ba-") && post_rest.contains("class=\"fb-body\" data-fb=\"late\""), "BodyAttrs in error_fallback must emit late patch: {post_rest}");
+
+  // 2. Pre-head-flush failing boundary in StreamingMode::InOrder (before any HTML flushes):
+  //    error_fallback Head and BodyAttrs hoist directly into <head> and <body> with zero JS.
+  let pre_fb = fragment([Html::Head(vec![meta("fb-pre", "yes"), stylesheet("/pre-only.css")]), body_attrs().attr("data-pre-fb", "1")]);
+  let pre_page = fragment([try_suspense_with_fallback("loading", Some(pre_fb), async { Err::<Html, &str>("pre-boom") }), doc([h("title").text("Pre Flush")], [h("main").text("after")])]);
+  let pre_html = collect_stream_str(pre_page, Some(in_order_opts(ErrorMode::Fallback))).await;
+  assert!(pre_html.contains("<head><meta name=\"fb-pre\" content=\"yes\"><link rel=\"stylesheet\" href=\"/pre-only.css\"><title>Pre Flush</title></head>"), "pre-flush Head must hoist: {pre_html}");
+  assert!(pre_html.contains("<body data-pre-fb=\"1\"><main>after</main></body>"), "pre-flush BodyAttrs must splice into <body>: {pre_html}");
+  assert_js_free_in_order_html(&pre_html);
+
+  // 2b. Buffered InOrder (render_to_string_with_options) failing boundary:
+  //     nested Suspense, Blocking, Head, and BodyAttrs all resolve and hoist pre-head-flush.
+  let buf_fb = fragment([
+    Html::Head(vec![meta("fb-buf", "yes"), stylesheet("/buf-only.css")]),
+    body_attrs().attr("data-buf-fb", "1"),
+    suspense("inner", async { h("em").text("buf-nested") }),
+    blocking(async { h("strong").text("buf-block") }),
+  ]);
+  let buf_page = doc([h("title").text("Buf Flush")], [try_suspense_with_fallback("loading", Some(buf_fb), async { Err::<Html, &str>("buf-boom") })]);
+  let buf_html = render_to_string_with_options(buf_page, &in_order_opts(ErrorMode::Fallback)).await.expect("buffered ok");
+  assert!(buf_html.contains("<head><title>Buf Flush</title><meta name=\"fb-buf\" content=\"yes\"><link rel=\"stylesheet\" href=\"/buf-only.css\"></head>"), "buffered Head must hoist: {buf_html}");
+  assert!(buf_html.contains("<body data-buf-fb=\"1\"><em>buf-nested</em><strong>buf-block</strong></body>"), "buffered BodyAttrs and nested async must resolve: {buf_html}");
+  assert_js_free_in_order_html(&buf_html);
+
+  // 3. Failing boundary inside hoisted Html::Head (is_head == true):
+  //    deduplicates both direct and nested-Suspense head entries and hoists BodyAttrs.
+  let head_fb = fragment([
+    stylesheet("/dup.css"),
+    meta("head-fb", "direct"),
+    body_attrs().attr("data-head-fb", "yes"),
+    suspense("head-inner", async { fragment([stylesheet("/dup.css"), meta("head-fb-nested", "ok")]) }),
+  ]);
+  let head_slot_page =
+    doc([h("title").text("Head Slot"), stylesheet("/dup.css")], [Html::Head(vec![try_suspense_with_fallback("", Some(head_fb), async { Err::<Html, &str>("head-boom") })]), h("p").text("body")]);
+  let head_slot_html = collect_stream_str(head_slot_page, Some(in_order_opts(ErrorMode::Fallback))).await;
+  assert_eq!(head_slot_html.matches("/dup.css").count(), 1, "is_head fallback and its nested Suspense must deduplicate: {head_slot_html}");
+  assert!(head_slot_html.contains("<meta name=\"head-fb\" content=\"direct\">"), "head fallback meta missing: {head_slot_html}");
+  assert!(head_slot_html.contains("<meta name=\"head-fb-nested\" content=\"ok\">"), "nested head Suspense meta missing: {head_slot_html}");
+  assert!(head_slot_html.contains("<body data-head-fb=\"yes\"><p>body</p></body>"), "head fallback BodyAttrs must splice into <body>: {head_slot_html}");
+  assert_js_free_in_order_html(&head_slot_html);
+
+  // 4. Custom error_fallback exceeding max_output_bytes fails with SsrError::Limit.
+  let big_fb = h("div").text("x".repeat(512));
+  let limit_page = doc([h("title").text("Limit")], [try_suspense_with_fallback("loading", Some(big_fb), async { Err::<Html, &str>("boom") })]);
+  let mut limit_stream = render_stream_with_options(limit_page, in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(128)));
+  let _first = next_ok(&mut limit_stream).await;
+  let err = next_err(&mut limit_stream).await;
+  assert!(matches!(err, SsrError::Limit(_)), "error_fallback exceeding max_output_bytes must return Limit: {err:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_retains_unspliced_root_attrs_across_head_flush() {
+  // 1. RenderHead::document with BodyAttrs and an async Suspense body in StreamingMode::InOrder.
+  let (open_body, wait_body) = make_gate();
+  let mut rh = RenderHead::new();
+  rh.register_fn(|_| vec![body_attrs().attr("class", "theme-dark").attr("data-layout", "app")]);
+  let page = rh.document(
+    "en",
+    &PageInfo::new("/home", "Early Body Attrs"),
+    suspense("loading", async move {
+      wait_body.await;
+      h("body").attr("class", "shell").child(h("main").text("hello"))
+    }),
+  );
+  let mut stream = render_stream_with_options(page, in_order_opts(ErrorMode::Fallback));
+  let head_chunk = next_ok(&mut stream).await;
+  assert!(head_chunk.contains("<!doctype html><html lang=\"en\"><head>"), "unexpected head chunk: {head_chunk}");
+  assert!(head_chunk.ends_with("</head>"), "head chunk must flush before async body resolves: {head_chunk}");
+  assert!(!head_chunk.contains("<body"), "body must not be in head chunk: {head_chunk}");
+  open_body();
+  let mut rest = String::new();
+  drain_stream(&mut stream, &mut rest).await;
+  assert_eq!(rest, "<body class=\"shell theme-dark\" data-layout=\"app\"><main>hello</main></body></html>");
+  assert_js_free_in_order_html(&format!("{head_chunk}{rest}"));
+
+  // 2. Early BodyAttrs merged with additional BodyAttrs hoisted inside the async Suspense body.
+  let (open_merge, wait_merge) = make_gate();
+  let mut rh2 = RenderHead::new();
+  rh2.register_fn(|_| vec![body_attrs().attr("class", "early").attr("data-k", "1")]);
+  let merge_page = rh2.document(
+    "en",
+    &PageInfo::new("/merge", "Merge Body Attrs"),
+    suspense("loading", async move {
+      wait_merge.await;
+      fragment([body_attrs().attr("class", "inner").attr("data-k", "2"), Html::Head(vec![body_attrs().attr("data-from-head", "yes")]), h("body").attr("class", "tag").child(h("p").text("merged"))])
+    }),
+  );
+  let mut merge_stream = render_stream_with_options(merge_page, in_order_opts(ErrorMode::Fallback));
+  let merge_head = next_ok(&mut merge_stream).await;
+  assert!(merge_head.ends_with("</head>"), "head chunk should flush first: {merge_head}");
+  open_merge();
+  let mut merge_rest = String::new();
+  drain_stream(&mut merge_stream, &mut merge_rest).await;
+  assert!(merge_rest.contains("<body class=\"tag early inner\" data-k=\"2\" data-from-head=\"yes\"><p>merged</p></body>"), "merged body attrs mismatch: {merge_rest}");
+  assert_js_free_in_order_html(&format!("{merge_head}{merge_rest}"));
+
+  // 3. Multi-chunk gap between head flush and <body>, plus unspliced HtmlAttrs when <html> arrives later.
+  let (open_mid, wait_mid) = make_gate();
+  let (open_end, wait_end) = make_gate();
+  let multi_page = fragment([
+    raw("<!doctype html>"),
+    html_attrs().attr("dir", "rtl"),
+    body_attrs().attr("data-multi", "ok"),
+    suspense("mid", async move {
+      wait_mid.await;
+      raw("<!-- mid -->")
+    }),
+    suspense("end", async move {
+      wait_end.await;
+      h("html").attr("lang", "ar").children([h("head").child(h("title").text("Late Root")), h("body").child(h("p").text("final"))])
+    }),
+  ]);
+  let mut multi_stream = render_stream_with_options(multi_page, in_order_opts(ErrorMode::Fallback));
+  let c1 = next_ok(&mut multi_stream).await;
+  assert_eq!(c1, "<!doctype html>");
+  open_mid();
+  let c2 = next_ok(&mut multi_stream).await;
+  assert_eq!(c2, "<!-- mid -->");
+  open_end();
+  let mut c3 = String::new();
+  drain_stream(&mut multi_stream, &mut c3).await;
+  assert_eq!(c3, "<html lang=\"ar\" dir=\"rtl\"><head><title>Late Root</title></head><body data-multi=\"ok\"><p>final</p></body></html>");
+  assert_js_free_in_order_html(&format!("{c1}{c2}{c3}"));
+
+  // 4. Fragment without <body> completes cleanly without invalid HTML or spurious scripts.
+  let (open_frag, wait_frag) = make_gate();
+  let frag_page = fragment([
+    h("div").text("pre"),
+    body_attrs().attr("class", "ignored"),
+    suspense("loading", async move {
+      wait_frag.await;
+      h("div").text("post")
+    }),
+  ]);
+  let mut frag_stream = render_stream_with_options(frag_page, in_order_opts(ErrorMode::Fallback));
+  let f1 = next_ok(&mut frag_stream).await;
+  assert_eq!(f1, "<div>pre</div>");
+  open_frag();
+  let mut f2 = String::new();
+  drain_stream(&mut frag_stream, &mut f2).await;
+  assert_eq!(f2, "<div>post</div>");
+  assert_js_free_in_order_html(&format!("{f1}{f2}"));
+}

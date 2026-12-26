@@ -1108,9 +1108,9 @@ fn splice_one_root_tag(html: &mut String, (start, end): (usize, usize), hoisted:
   Ok(())
 }
 
-fn splice_root_attrs(html: &mut String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, max_output_bytes: Option<usize>) -> Result<(), SsrError> {
+fn splice_root_attrs(html: &mut String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, max_output_bytes: Option<usize>) -> Result<(bool, bool), SsrError> {
   if html_attrs.is_empty() && body_attrs.is_empty() {
-    return Ok(());
+    return Ok((false, false));
   }
   let (html_span, body_span) = html.find_root_open_tags(!html_attrs.is_empty(), !body_attrs.is_empty());
   match (html_span, body_span) {
@@ -1126,7 +1126,16 @@ fn splice_root_attrs(html: &mut String, html_attrs: &AttrCollector, body_attrs: 
     (None, Some(bs)) => splice_one_root_tag(html, bs, body_attrs, max_output_bytes)?,
     (None, None) => {}
   }
-  Ok(())
+  Ok((html_span.is_some(), body_span.is_some()))
+}
+
+fn merge_unspliced(mut prev: AttrCollector, next: AttrCollector) -> AttrCollector {
+  if prev.is_empty() {
+    next
+  } else {
+    prev.extend_attrs(next.into_attrs());
+    prev
+  }
 }
 
 fn write_root_attr_tpl(prefix: &str, id: u64, attrs: &AttrCollector, out: &mut String, budget: &mut WalkBudget) {
@@ -1472,6 +1481,8 @@ struct InOrderMode {
   head_tmpl: Option<TemplateScanState>,
   pending_late_html_attrs: AttrCollector,
   pending_late_body_attrs: AttrCollector,
+  unspliced_html_attrs: AttrCollector,
+  unspliced_body_attrs: AttrCollector,
   ready: SlotQueue<ReadySlot>,
   buffered_bytes: usize,
   limit_err: Option<SsrError>,
@@ -1769,19 +1780,29 @@ impl StreamEngine {
         Seg::Head(v) => {
           let mut hc = HeadCollector::default();
           hc.extend(v);
-          let (html_attrs, body_attrs) = hc.take_root_attrs();
+          let (mut html_attrs, mut body_attrs) = hc.take_root_attrs();
           if !html_attrs.is_empty() || !body_attrs.is_empty() {
             if !hoist_head {
               if let Some((ha, ba)) = &mut root_attrs {
                 ha.extend_attrs(html_attrs.into_attrs());
                 ba.extend_attrs(body_attrs.into_attrs());
               }
-            } else if self.io().head_tmpl.is_some() {
+            } else {
               let io = self.io_mut();
-              io.pending_late_html_attrs.extend_attrs(html_attrs.into_attrs());
-              io.pending_late_body_attrs.extend_attrs(body_attrs.into_attrs());
-            } else if let Err(e) = self.emit_late_root_attrs(out, &html_attrs, &body_attrs) {
-              return DrainStop::FatalErr(e);
+              if !html_attrs.is_empty() && !io.unspliced_html_attrs.is_empty() {
+                io.unspliced_html_attrs.extend_attrs(std::mem::take(&mut html_attrs).into_attrs());
+              }
+              if !body_attrs.is_empty() && !io.unspliced_body_attrs.is_empty() {
+                io.unspliced_body_attrs.extend_attrs(std::mem::take(&mut body_attrs).into_attrs());
+              }
+              if !html_attrs.is_empty() || !body_attrs.is_empty() {
+                if io.head_tmpl.is_some() {
+                  io.pending_late_html_attrs.extend_attrs(html_attrs.into_attrs());
+                  io.pending_late_body_attrs.extend_attrs(body_attrs.into_attrs());
+                } else if let Err(e) = self.emit_late_root_attrs(out, &html_attrs, &body_attrs) {
+                  return DrainStop::FatalErr(e);
+                }
+              }
             }
           }
           let nodes = if hoist_head { hc.filter_emit_once(&mut self.core.em) } else { hc.into_nodes() };
@@ -1842,12 +1863,8 @@ impl StreamEngine {
             Some(ReadySlot::Err(e)) if self.core.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
             Some(ReadySlot::Err(e)) => {
               if let Some(node) = self.core.take_err_fb(id) {
-                let (node, _) = self.core.filter_head_slot(id, node);
-                let mut budget = self.core.budget(self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()));
-                let elem_nonce = self.core.active_nonce();
-                let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
-                walk_v([node], out, None, io.head_tmpl.as_mut(), None, &mut io.has_island, elem_nonce, &mut budget);
-                if let Some(le) = budget.err.take() {
+                let (node, is_head) = self.core.filter_head_slot(id, node);
+                if let Err(le) = self.enqueue_walk(q, vec![node], out.len(), is_head, None) {
                   return DrainStop::FatalErr(le);
                 }
               } else {
@@ -1940,8 +1957,16 @@ impl StreamEngine {
   }
 
   fn push_late_root_attr(&mut self, is_body: bool, a: Attrs, out: &mut String) -> Result<(), SsrError> {
-    if self.io().head_tmpl.is_some() {
-      let io = self.io_mut();
+    let io = self.io_mut();
+    if is_body && !io.unspliced_body_attrs.is_empty() {
+      io.unspliced_body_attrs.extend_attrs(a);
+      return Ok(());
+    }
+    if !is_body && !io.unspliced_html_attrs.is_empty() {
+      io.unspliced_html_attrs.extend_attrs(a);
+      return Ok(());
+    }
+    if io.head_tmpl.is_some() {
       if is_body {
         io.pending_late_body_attrs.extend_attrs(a);
       } else {
@@ -1978,18 +2003,46 @@ impl StreamEngine {
     Ok(())
   }
 
-  fn finish_head_chunk(
-    &mut self, pre: Option<String>, close_tag: Option<&'static str>, html_attrs: &AttrCollector, body_attrs: &AttrCollector, head_html: String, is_final: bool,
-  ) -> Result<Option<String>, SsrError> {
-    let (has_island, out) = {
+  fn splice_pending_root_attrs(&mut self, chunk: &mut String) -> Result<(), SsrError> {
+    let (ha, ba) = {
       let io = self.io_mut();
-      (io.has_island, std::mem::take(&mut io.out))
+      if io.unspliced_html_attrs.is_empty() && io.unspliced_body_attrs.is_empty() {
+        return Ok(());
+      }
+      (std::mem::take(&mut io.unspliced_html_attrs), std::mem::take(&mut io.unspliced_body_attrs))
+    };
+    let max_bytes = self.core.max_output_bytes.map(|m| m.saturating_sub(self.core.emitted_bytes));
+    let (html_spliced, body_spliced) = splice_root_attrs(chunk, &ha, &ba, max_bytes)?;
+    let io = self.io_mut();
+    if !html_spliced && !ha.is_empty() {
+      io.unspliced_html_attrs = ha;
+    }
+    if !body_spliced && !ba.is_empty() {
+      io.unspliced_body_attrs = ba;
+    }
+    Ok(())
+  }
+
+  fn finish_head_chunk(
+    &mut self, pre: Option<String>, close_tag: Option<&'static str>, html_attrs: AttrCollector, body_attrs: AttrCollector, head_html: String, is_final: bool,
+  ) -> Result<Option<String>, SsrError> {
+    let (has_island, out, html_attrs, body_attrs) = {
+      let io = self.io_mut();
+      (io.has_island, std::mem::take(&mut io.out), merge_unspliced(std::mem::take(&mut io.unspliced_html_attrs), html_attrs), merge_unspliced(std::mem::take(&mut io.unspliced_body_attrs), body_attrs))
     };
     let need_island = is_final && has_island && !self.core.island_emitted;
     let island_extra = island_runtime_extra(need_island, self.core.nonce.as_deref());
     let mut chunk = (pre.is_some() || close_tag.is_some() || !out.is_empty() || !head_html.is_empty()).then(|| assemble_head(pre, close_tag, head_html, out, island_extra));
-    if let Some(ref mut c) = chunk {
-      splice_root_attrs(c, html_attrs, body_attrs, self.core.max_output_bytes)?;
+    let max_bytes = self.core.max_output_bytes.map(|m| m.saturating_sub(self.core.emitted_bytes));
+    let (html_spliced, body_spliced) = if let Some(ref mut c) = chunk { splice_root_attrs(c, &html_attrs, &body_attrs, max_bytes)? } else { (false, false) };
+    if !is_final {
+      let io = self.io_mut();
+      if !html_spliced && !html_attrs.is_empty() {
+        io.unspliced_html_attrs = html_attrs;
+      }
+      if !body_spliced && !body_attrs.is_empty() {
+        io.unspliced_body_attrs = body_attrs;
+      }
     }
     if need_island {
       self.core.island_emitted = true;
@@ -2034,7 +2087,7 @@ impl StreamEngine {
         (pre, close_tag, html_attrs, body_attrs, head_html)
       }
     };
-    self.finish_head_chunk(pre, close_tag, &html_attrs, &body_attrs, head_html, is_final)
+    self.finish_head_chunk(pre, close_tag, html_attrs, body_attrs, head_html, is_final)
   }
 
   async fn render_buffered(mut self) -> Result<String, SsrError> {
@@ -2056,7 +2109,7 @@ impl StreamEngine {
       let stop = self.drain_queue(&mut hf.hq, &mut hf.head_html, false, Some((&mut hf.html_attrs, &mut hf.body_attrs)));
       match stop {
         DrainStop::Done => {
-          let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, &hf.html_attrs, &hf.body_attrs, hf.head_html, hf.is_final)?;
+          let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, hf.html_attrs, hf.body_attrs, hf.head_html, hf.is_final)?;
           return Poll::Ready(Ok((chunk, hf.is_final, hf.deferred_strict)));
         }
         DrainStop::StrictErr(_, e) | DrainStop::FatalErr(e) => return Poll::Ready(Err(e)),
@@ -2070,7 +2123,7 @@ impl StreamEngine {
             self.record_resolved_in_order(id, res)?;
           }
           Poll::Ready(None) => {
-            let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, &hf.html_attrs, &hf.body_attrs, hf.head_html, hf.is_final)?;
+            let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, hf.html_attrs, hf.body_attrs, hf.head_html, hf.is_final)?;
             return Poll::Ready(Ok((chunk, hf.is_final, hf.deferred_strict)));
           }
         },
@@ -2080,7 +2133,7 @@ impl StreamEngine {
 
   fn begin_head_flush(&mut self, is_final: bool, deferred_strict: &mut Option<(u64, SsrError)>) -> Result<Option<String>, SsrError> {
     match self.prepare_head_flush()? {
-      PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html } => self.finish_head_chunk(pre, close_tag, &html_attrs, &body_attrs, head_html, is_final),
+      PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html } => self.finish_head_chunk(pre, close_tag, html_attrs, body_attrs, head_html, is_final),
       PreparedHeadFlush::Pending { pre, close_tag, html_attrs, body_attrs, hq } => {
         self.io_mut().head_flush = Some(HeadFlushPending { hq, head_html: String::new(), pre, close_tag, html_attrs, body_attrs, is_final, deferred_strict: deferred_strict.take() });
         Ok(None)
@@ -2189,8 +2242,8 @@ impl Stream for StreamEngine {
           if !matches!(stop, DrainStop::Done) {
             if this.io().flushed {
               if !this.io().out.is_empty() {
-                let b = std::mem::take(&mut this.io_mut().out);
-                if let Err(e) = this.core.account_bytes(b.len()) {
+                let mut b = std::mem::take(&mut this.io_mut().out);
+                if let Err(e) = this.splice_pending_root_attrs(&mut b).and_then(|()| this.core.account_bytes(b.len())) {
                   return this.abort_in_place(e);
                 }
                 if let DrainStop::StrictErr(id, e) = stop {
@@ -2241,8 +2294,8 @@ impl Stream for StreamEngine {
             if this.io().out.is_empty() {
               return Poll::Ready(None);
             }
-            let b = std::mem::take(&mut this.io_mut().out);
-            return match this.core.account_bytes(b.len()) {
+            let mut b = std::mem::take(&mut this.io_mut().out);
+            return match this.splice_pending_root_attrs(&mut b).and_then(|()| this.core.account_bytes(b.len())) {
               Ok(()) => Poll::Ready(Some(Ok(b))),
               Err(e) => this.abort_in_place(e),
             };
@@ -2420,7 +2473,7 @@ async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) ->
         let mut hq = VecDeque::from(head_mode.segs);
         let mut resolved_head = String::new();
         engine.drain_to_completion(&mut hq, &mut resolved_head, false, Some((&mut html_attrs, &mut body_attrs))).await?;
-        return Ok(engine.finish_head_chunk(mode.hs.pre, mode.hs.close_tag, &html_attrs, &body_attrs, resolved_head, true)?.unwrap_or_default());
+        return Ok(engine.finish_head_chunk(mode.hs.pre, mode.hs.close_tag, html_attrs, body_attrs, resolved_head, true)?.unwrap_or_default());
       }
     }
     return finalize_sync_html(mode.hs.pre, mode.hs.close_tag, head_html, out, &html_attrs, &body_attrs, has_island, nonce, nonce_policy, max_output_bytes);
