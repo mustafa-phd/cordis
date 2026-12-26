@@ -4,26 +4,23 @@ mod imp {
   use crate::wit::cordis::plugin::host as wit_host;
   pub(crate) use crate::wit::cordis::plugin::host::{call, emit, provide, subscribe};
   pub(crate) fn log(level: HostLogLevel, message: &str) {
-    wit_host::log(
-      match level {
-        HostLogLevel::Trace => wit_host::Level::Trace,
-        HostLogLevel::Debug => wit_host::Level::Debug,
-        HostLogLevel::Info => wit_host::Level::Info,
-        HostLogLevel::Warn => wit_host::Level::Warn,
-        HostLogLevel::Error => wit_host::Level::Error,
-      },
-      message,
-    );
+    let l = match level {
+      HostLogLevel::Trace => wit_host::Level::Trace,
+      HostLogLevel::Debug => wit_host::Level::Debug,
+      HostLogLevel::Info => wit_host::Level::Info,
+      HostLogLevel::Warn => wit_host::Level::Warn,
+      HostLogLevel::Error => wit_host::Level::Error,
+    };
+    wit_host::log(l, message);
   }
 }
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
   use crate::{HostLogLevel, String, Vec};
-  use std::boxed::Box;
-  use std::cell::RefCell;
-  const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
+  use std::{boxed::Box, cell::RefCell};
   fn unsupported<T>() -> Result<T, String> {
-    Err(String::from(UNSUPPORTED_HOST_MSG))
+    Err(String::from("cordis:plugin/host@1.0.0 is only available on wasm32 targets"))
   }
   #[doc(hidden)]
   pub type NativeCallHandler = Box<dyn FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
@@ -42,37 +39,36 @@ mod imp {
     struct Reset(Option<NativeHostOverride>);
     impl Drop for Reset {
       fn drop(&mut self) {
-        OVERRIDE.with(|slot| *slot.borrow_mut() = self.0.take());
+        OVERRIDE.with(|s| *s.borrow_mut() = self.0.take());
       }
     }
-    let prev = OVERRIDE.with(|slot| slot.borrow_mut().replace(ov));
-    let _reset = Reset(prev);
+    let _reset = Reset(OVERRIDE.with(|s| s.borrow_mut().replace(ov)));
     f()
   }
   pub(crate) fn log(_level: HostLogLevel, _message: &str) {}
   pub(crate) fn subscribe(_topic: &str) -> Result<(), String> {
-    OVERRIDE.with(|slot| if slot.borrow().as_ref().is_some_and(|o| o.allow_subscribe) { Ok(()) } else { unsupported() })
+    OVERRIDE.with(|s| if s.borrow().as_ref().is_some_and(|o| o.allow_subscribe) { Ok(()) } else { unsupported() })
   }
   pub(crate) fn emit(_topic: &str, _payload: &[u8]) -> Result<u32, String> {
     unsupported()
   }
   pub(crate) fn provide(_service: &str) -> Result<(), String> {
-    OVERRIDE.with(|slot| if slot.borrow().as_ref().is_some_and(|o| o.allow_provide) { Ok(()) } else { unsupported() })
+    OVERRIDE.with(|s| if s.borrow().as_ref().is_some_and(|o| o.allow_provide) { Ok(()) } else { unsupported() })
   }
   pub(crate) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let handler = OVERRIDE.with(|slot| slot.borrow_mut().as_mut().and_then(|o| o.on_call.take()));
-    let Some(mut handler) = handler else {
+    let Some(mut handler) = OVERRIDE.with(|s| s.borrow_mut().as_mut().and_then(|o| o.on_call.take())) else {
       return unsupported();
     };
-    let result = handler(service, method, payload);
-    OVERRIDE.with(|slot| {
-      if let Some(o) = slot.borrow_mut().as_mut() {
+    let res = handler(service, method, payload);
+    OVERRIDE.with(|s| {
+      if let Some(o) = s.borrow_mut().as_mut() {
         o.on_call = Some(handler);
       }
     });
-    result
+    res
   }
 }
+
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use imp::{NativeHostOverride, with_native_host};
