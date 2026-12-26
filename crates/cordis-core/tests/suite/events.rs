@@ -4693,18 +4693,19 @@ fn max_listeners_guard_hook_wildcards_and_priority_preservation() {
 
   handles.pop().unwrap().dispose_sync().unwrap();
   let d_extra = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
-  assert_eq!(warnings.lock().unwrap().len(), 2);
+  assert_eq!(warnings.lock().unwrap().len(), 1);
   d_extra.dispose_sync().unwrap();
 
   let _ws = [root.on_pattern_default("warn/*", |_| Ok(())).unwrap(), root.on_pattern_default("warn/*", |_| Ok(())).unwrap()];
-  assert_eq!(warnings.lock().unwrap().len(), 2);
+  assert_eq!(warnings.lock().unwrap().len(), 1);
   let _w3 = root.on_pattern_default("warn/*", |_| Ok(())).unwrap();
   {
     let ws = warnings.lock().unwrap();
-    assert!(ws.len() == 3 && ws[2].event == "warn/*" && ws[2].count == 3);
+    assert!(ws.len() == 2 && ws[1].event == "warn/*" && ws[1].count == 3);
   }
 
   root.set_max_listeners_hook(|_| panic!("diagnostic hook boom"));
+  root.set_max_listeners(1);
   let _d_after = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
   assert_eq!(root.listener_count_of::<Ping>(), 3);
 
@@ -4916,6 +4917,12 @@ fn max_listeners_warns_once_per_crossing_and_resets_when_below_limit() {
   for _ in 0..10 {
     handles.push(root.on_default::<FloodEv, _>(|_| Ok(())).unwrap());
   }
+  assert_eq!(warnings.lock().unwrap().len(), 1);
+  dispose_all(handles.drain(..));
+  assert_eq!(root.listener_count_of::<FloodEv>(), 0);
+  for _ in 0..4 {
+    handles.push(root.on_default::<FloodEv, _>(|_| Ok(())).unwrap());
+  }
   assert!(warnings.lock().unwrap().len() == 2 && warnings.lock().unwrap()[1].count == 4);
 }
 
@@ -5022,4 +5029,295 @@ fn emit_sync_slow_respects_scoped_single_listener_with_and_without_wildcards() {
   assert_eq!(hits.load(Ordering::SeqCst), 7);
   sibling_a.emit::<ScopedSyncEv>(&5).unwrap();
   assert_eq!(hits.load(Ordering::SeqCst), 12);
+}
+
+#[test]
+fn p0_scoped_sync_and_mut_isolation_across_repeated_emits_and_wildcards() {
+  cordis_core::event_key!(P0Sync => "p0.iso.sync", u32);
+  cordis_core::event_key!(P0Mut => "p0.iso.mut", MutSyncMode, Vec<u32>);
+
+  let root = Context::new();
+  let (child_a, child_b) = (root.with_child_scope(), root.with_child_scope());
+  let (sync_hits, mut_hits, wild_hits) = (cnt_new(), cnt_new(), cnt_new());
+
+  let _d1 = on_cnt!(child_a, P0Sync, sync_hits, EventOptions::default());
+  let mh = Arc::clone(&mut_hits);
+  let _d2 = child_a
+    .on_mut_default::<P0Mut, _>(move |p, _| {
+      mh.fetch_add(1, Ordering::SeqCst);
+      p.push(1);
+      Ok(())
+    })
+    .unwrap();
+
+  let mut buf = Vec::new();
+  for i in 0..20_u32 {
+    root.emit::<P0Sync>(&i).unwrap();
+    child_b.emit::<P0Sync>(&i).unwrap();
+    root.emit_mut::<P0Mut>(&mut buf).unwrap();
+    child_b.emit_mut::<P0Mut>(&mut buf).unwrap();
+  }
+  assert!(sync_hits.load(Ordering::SeqCst) == 0 && mut_hits.load(Ordering::SeqCst) == 0 && buf.is_empty());
+
+  for i in 0..10_u32 {
+    child_a.emit::<P0Sync>(&i).unwrap();
+    child_a.emit_mut::<P0Mut>(&mut buf).unwrap();
+  }
+  assert!(sync_hits.load(Ordering::SeqCst) == 10 && mut_hits.load(Ordering::SeqCst) == 10);
+
+  for i in 0..10_u32 {
+    root.emit::<P0Sync>(&i).unwrap();
+    child_b.emit::<P0Sync>(&i).unwrap();
+    root.emit_mut::<P0Mut>(&mut buf).unwrap();
+    child_b.emit_mut::<P0Mut>(&mut buf).unwrap();
+  }
+  assert!(sync_hits.load(Ordering::SeqCst) == 10 && mut_hits.load(Ordering::SeqCst) == 10);
+
+  let wh = Arc::clone(&wild_hits);
+  let _dw = child_a
+    .on_pattern_default("p0.iso.*", move |_| {
+      wh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  for i in 0..15_u32 {
+    root.emit::<P0Sync>(&i).unwrap();
+    child_b.emit::<P0Sync>(&i).unwrap();
+    root.emit_mut::<P0Mut>(&mut buf).unwrap();
+    child_b.emit_mut::<P0Mut>(&mut buf).unwrap();
+  }
+  assert!(sync_hits.load(Ordering::SeqCst) == 10 && mut_hits.load(Ordering::SeqCst) == 10 && wild_hits.load(Ordering::SeqCst) == 0);
+
+  child_a.emit::<P0Sync>(&1).unwrap();
+  assert!(sync_hits.load(Ordering::SeqCst) == 11 && wild_hits.load(Ordering::SeqCst) == 1);
+}
+
+#[test]
+fn p1_temp_context_clone_drop_does_not_thrash_tls_and_cross_thread_disposal_releases_closure() {
+  cordis_core::event_key!(P1EvA => "p1.tls.ev_a", u32);
+  cordis_core::event_key!(P1EvB => "p1.tls.ev_b", u32);
+
+  let (root, token, hits) = (Context::new(), Arc::new(42_u64), cnt_new());
+  let weak_token = Arc::downgrade(&token);
+  let h = Arc::clone(&hits);
+  let sub = root
+    .on_default::<P1EvA, _>(move |_| {
+      let _keep = &token;
+      h.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _sub_b = root.on_default::<P1EvB, _>(|_| Ok(())).unwrap();
+
+  for _ in 0..16 {
+    let tmp = root.clone();
+    tmp.emit::<P1EvA>(&1).unwrap();
+    drop(tmp);
+  }
+  assert_eq!(hits.load(Ordering::SeqCst), 16);
+
+  let ((tx_ready, rx_ready), (tx_go, rx_go), worker_ctx) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>(), root.clone());
+  let worker = std::thread::spawn(move || {
+    for _ in 0..8 {
+      worker_ctx.emit::<P1EvA>(&1).unwrap();
+    }
+    tx_ready.send(()).unwrap();
+    rx_go.recv().unwrap();
+    worker_ctx.emit::<P1EvA>(&1).unwrap();
+  });
+  rx_ready.recv().unwrap();
+  sub.dispose_sync().unwrap();
+  tx_go.send(()).unwrap();
+  worker.join().unwrap();
+  assert_eq!(weak_token.strong_count(), 0, "disposed listener closure must not be retained by worker TLS");
+
+  let (bus1, dead_tok) = (Context::new(), Arc::new(99_u64));
+  let weak_dead = Arc::downgrade(&dead_tok);
+  drop(
+    bus1
+      .on_default::<P1EvA, _>(move |_| {
+        let _keep = &dead_tok;
+        Ok(())
+      })
+      .unwrap(),
+  );
+  let ((tx_r2, rx_r2), (tx_g2, rx_g2), bus1_worker, bus2) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>(), bus1.clone(), Context::new());
+  let _d_b2 = bus2.on_default::<P1EvB, _>(|_| Ok(())).unwrap();
+  let bus2_worker = bus2.clone();
+  let worker2 = std::thread::spawn(move || {
+    for _ in 0..8 {
+      bus1_worker.emit::<P1EvA>(&1).unwrap();
+    }
+    drop(bus1_worker);
+    tx_r2.send(()).unwrap();
+    rx_g2.recv().unwrap();
+    for _ in 0..8 {
+      bus2_worker.emit::<P1EvB>(&1).unwrap();
+    }
+  });
+  rx_r2.recv().unwrap();
+  drop(bus1);
+  tx_g2.send(()).unwrap();
+  worker2.join().unwrap();
+  assert_eq!(weak_dead.strong_count(), 0, "dead bus TLS slot must be evicted when worker emits on another bus");
+}
+
+#[test]
+fn p1_reentrant_disposal_preserves_cross_bus_tls_purge_mask() {
+  cordis_core::event_key!(ReEvA => "p1.reentrant.a", u32);
+  cordis_core::event_key!(ReEvB => "p1.reentrant.b", u32);
+
+  let (bus_a, bus_b, tok_b) = (Context::new(), Context::new(), Arc::new(77_u64));
+  let weak_b = Arc::downgrade(&tok_b);
+  let disp_b = bus_b
+    .on_default::<ReEvB, _>(move |_| {
+      let _keep = &tok_b;
+      Ok(())
+    })
+    .unwrap();
+  for _ in 0..8 {
+    bus_b.emit::<ReEvB>(&1).unwrap();
+  }
+  let ds = Arc::new(Mutex::new(Some(disp_b)));
+  let _disp_a = bus_a
+    .on_default::<ReEvA, _>(move |_| {
+      if let Some(d) = ds.lock().unwrap().take() {
+        d.dispose_sync().unwrap();
+      }
+      Ok(())
+    })
+    .unwrap();
+  for _ in 0..8 {
+    bus_a.emit::<ReEvA>(&1).unwrap();
+  }
+  assert_eq!(weak_b.strong_count(), 0, "re-entrant disposal of Bus B during Bus A emit must flush Bus B from TLS");
+}
+
+#[test]
+fn p2_scoped_trace_session_isolation_and_truncation_reporting() {
+  cordis_core::event_key!(TrEvA => "p2.trace.a", u32);
+  cordis_core::event_key!(TrEvB => "p2.trace.b", u32);
+
+  let root = Context::new();
+  let (child_a, child_b) = (root.with_child_scope(), root.with_child_scope());
+  let (_da, _db) = (child_a.on_default::<TrEvA, _>(|_| Ok(())).unwrap(), child_b.on_default::<TrEvB, _>(|_| Ok(())).unwrap());
+  let (sess_a, sess_root) = (child_a.trace_events(), root.trace_events());
+  child_a.emit::<TrEvA>(&1).unwrap();
+  child_b.emit::<TrEvB>(&2).unwrap();
+
+  let rep_a = sess_a.finish();
+  assert!(rep_a.dispatches.len() == 1 && rep_a.dispatches[0].event == TrEvA::NAME && rep_a.not_called.is_empty() && rep_a.dropped_dispatches == 0 && !rep_a.is_truncated());
+  assert_eq!(sess_root.finish().dispatches.len(), 2);
+
+  root.set_event_trace_limit(2);
+  let sess_trunc = root.trace_events();
+  for i in 0..5_u32 {
+    child_a.emit::<TrEvA>(&i).unwrap();
+  }
+  let rep_trunc = sess_trunc.finish();
+  assert!(rep_trunc.dispatches.len() == 2 && rep_trunc.dropped_dispatches == 3 && rep_trunc.is_truncated());
+
+  root.set_event_trace_limit(0);
+  let sess_zero = root.trace_events();
+  child_a.emit::<TrEvA>(&1).unwrap();
+  child_a.emit::<TrEvA>(&2).unwrap();
+  let rep_zero = sess_zero.finish();
+  assert!(rep_zero.dispatches.is_empty() && rep_zero.dropped_dispatches == 2 && rep_zero.is_truncated());
+}
+
+#[test]
+fn p2_max_listeners_lowering_cap_warns_and_threshold_churn_no_spam() {
+  cordis_core::event_key!(CapEv => "p2.cap.ev", u32);
+  let (root, warnings) = (Context::new(), log_new::<cordis_core::MaxListenersWarning>());
+  let w = Arc::clone(&warnings);
+  root.set_max_listeners_hook(move |warn| w.lock().unwrap().push(warn.clone()));
+  root.set_max_listeners(5);
+  let mut handles: Vec<Disposable> = (0..5).map(|_| root.on_default::<CapEv, _>(|_| Ok(())).unwrap()).collect();
+  assert!(warnings.lock().unwrap().is_empty());
+
+  root.set_max_listeners(2);
+  handles.push(root.on_default::<CapEv, _>(|_| Ok(())).unwrap());
+  {
+    let ws = warnings.lock().unwrap();
+    assert!(ws.len() == 1 && ws[0].max == 2 && ws[0].count == 6);
+  }
+  dispose_all(handles.drain(2..));
+  for _ in 0..5 {
+    root.on_default::<CapEv, _>(|_| Ok(())).unwrap().dispose_sync().unwrap();
+  }
+  assert_eq!(warnings.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn p2_bail_and_cascade_traced_apis_and_ambient_tracing() {
+  cordis_core::event_key!(BailSyncEv => "p2.bail.sync", SyncMode, u32, Option<u32>);
+  cordis_core::event_key!(BailAsyncEv => "p2.bail.async", AsyncMode, u32, Option<u32>);
+  cordis_core::event_key!(CascEv => "p2.cascade.traced", AsyncCascadeMode, u32, u32);
+
+  let root = Context::new();
+  let _b1 = root.on::<BailSyncEv, _>(|_| Ok(None), opt_pl(1, "s1")).unwrap();
+  let _b2 = root.on::<BailSyncEv, _>(|v| Ok(Some(*v * 2)), opt_pl(2, "s2")).unwrap();
+  let _b3 = root.on::<BailSyncEv, _>(|_| Ok(Some(999)), opt_pl(3, "s3")).unwrap();
+  let _ba1 = root.on_async::<BailAsyncEv, _, _>(|v| async move { Ok(Some(*v + 1)) }, opt_pl(1, "a1")).unwrap();
+  let _ba2 = root.on_async::<BailAsyncEv, _, _>(|_| async { Ok(Some(0)) }, opt_pl(2, "a2")).unwrap();
+  let _c1 = root.on_cascade_async::<CascEv, _>(|p, next| Box::pin(async move { Ok(*p + next().await?) }), opt_pl(1, "c1")).unwrap();
+  let _c2 = root.on_cascade_async::<CascEv, _>(|p, _next| Box::pin(async move { Ok(*p * 10) }), opt_pl(2, "c2")).unwrap();
+  let _c3 = root.on_cascade_async::<CascEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(3, "c3")).unwrap();
+
+  let session = root.trace_events();
+  let (sync_res, sync_rep) = root.bail_traced::<BailSyncEv, _>(&21);
+  assert!(sync_res.unwrap() == Some(42) && sync_rep.called.len() == 2 && sync_rep.skipped.len() == 1 && sync_rep.is_propagation_stopped());
+  let (async_res, async_rep) = root.bail_async_traced::<BailAsyncEv, _>(Arc::new(41)).await;
+  assert!(async_res.unwrap() == Some(42) && async_rep.called.len() == 1 && async_rep.skipped.len() == 1 && async_rep.is_propagation_stopped());
+  let (casc_res, casc_rep) = root.cascade_async_traced::<CascEv, _>(Arc::new(5), || Box::pin(async { Ok(999) })).await;
+  assert!(casc_res.unwrap() == 55 && casc_rep.called.len() == 2 && casc_rep.skipped.len() == 1 && casc_rep.is_propagation_stopped());
+  assert_eq!(session.finish().dispatches.len(), 3);
+}
+
+#[tokio::test]
+async fn p2_execution_ordered_all_listeners_o1_priority_and_readonly_emitter() {
+  cordis_core::event_key!(OrdA => "ord.a", u32);
+  cordis_core::event_key!(OrdB => "ord.b", u32);
+  cordis_core::event_key!(OrdAsync => "ord.async", AsyncMode, u32);
+
+  let (root, other_bus) = (Context::new(), Context::new());
+  let child = root.with_child_scope();
+  let d_b10 = root.on::<OrdB, _>(|_| Ok(()), opt_pl(10, "b10")).unwrap();
+  let _d_b_neg = root.on::<OrdB, _>(|_| Ok(()), opt_pl(-5, "b-5")).unwrap();
+  let _d_a2 = root.on::<OrdA, _>(|_| Ok(()), opt_pl(0, "a-append")).unwrap();
+  let _d_a1 = root.on::<OrdA, _>(|_| Ok(()), opt_pl(0, "a-prepend").with_prepend(true)).unwrap();
+  let d_wild = root.on_pattern("ord.*", |_| Ok(()), opt_pl(7, "wild")).unwrap();
+  let _d_child = child.on::<OrdA, _>(|_| Ok(()), opt_pl(5, "child-only")).unwrap();
+  let d_other = other_bus.on::<OrdB, _>(|_| Ok(()), opt_p(3)).unwrap();
+
+  let labels = |xs: Vec<cordis_core::ListenerInfo>| xs.into_iter().filter_map(|l| l.label).collect::<Vec<_>>();
+  assert_eq!(labels(root.all_listeners()), vec!["wild", "a-prepend", "a-append", "child-only", "b-5", "b10"]);
+  assert_eq!(labels(root.all_listeners_in_scope()), vec!["wild", "a-prepend", "a-append", "b-5", "b10"]);
+
+  assert_eq!(root.listener_priority_of::<OrdB>(&d_b10), Some(10));
+  assert_eq!(root.listener_priority_of::<OrdA>(&d_b10), None);
+  assert_eq!(root.listener_priority("ord.*", &d_wild), Some(7));
+  assert_eq!(root.listener_priority("ord.a", &d_wild), Some(7));
+  assert_eq!(root.listener_priority("other.a", &d_wild), None);
+  assert_eq!(root.listener_priority_of::<OrdB>(&d_other), None);
+  d_b10.dispose_sync().unwrap();
+  assert_eq!(root.listener_priority_of::<OrdB>(&d_b10), None);
+
+  let emitter = root.emitter();
+  assert!(emitter.has_any_hooks() && emitter.has_hooks_of::<OrdA>() && emitter.listener_count("ord.*") == 1 && emitter.all_listeners_in_scope().len() == 4);
+  let async_hits = cnt_new();
+  let ah = Arc::clone(&async_hits);
+  let _da = root
+    .on_async_default::<OrdAsync, _, _>(move |_| {
+      let ah = Arc::clone(&ah);
+      async move {
+        ah.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  emitter.emit::<OrdA>(&1).unwrap();
+  emitter.emit_async::<OrdAsync>(Arc::new(1)).await.unwrap();
+  assert_eq!(async_hits.load(Ordering::SeqCst), 1);
+  assert!(emitter.with_child_scope().has_hooks_in_scope_of::<OrdA>());
 }

@@ -516,6 +516,17 @@ fn run_doctor_pass(
     Ok((_, None, errs)) if !errs.is_empty() => checks.push(dcheck("config", Fail, crate::yaml::format_yaml_errors(&cs, &errs))),
     Ok((val, mode_opt, _)) => {
       checks.push(dcheck("config", Pass, mode_opt.map_or_else(|| format!("parsed {cs}"), |m| format!("resolved {cs} (mode={m})"))));
+      let mut decl_entries = Vec::new();
+      collect_plugins(&val, &mut decl_entries);
+      for (_, name, decl, disabled) in decl_entries {
+        if !disabled {
+          if !name.starts_with("@cordisjs/") {
+            validate_wasm_decl_entry(name, decl, |_, msg| checks.push(dcheck(&format!("manifest:{name}"), Fail, msg)));
+          } else if let Err((_, msg)) = crate::include::parse_decl_intercepts(decl) {
+            checks.push(dcheck(&format!("manifest:{name}"), Fail, msg));
+          }
+        }
+      }
       wasm_paths.extend(config_wasm_entries_from_value(&val));
       resolved_value = Some(val);
     }
@@ -820,6 +831,31 @@ fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a s
   });
 }
 
+fn validate_wasm_decl_entry(name: &str, decl: &ConfigValue, mut on_err: impl FnMut(&'static str, String)) {
+  match crate::wasm_host::parse_decl_wasm_manifest(decl) {
+    Ok(manifest) => {
+      if let Some(ref schema) = manifest.config_schema
+        && let Err(e) = crate::wasm_host::validate_decl_wasm_config(name, decl.get("config"), schema)
+      {
+        on_err("invalid_config", e.to_string());
+      }
+      if let Some(cfg) = decl.get("config")
+        && let Err(e) = crate::wasm_host::config_value_to_wire(cfg)
+      {
+        on_err("invalid_config", e.to_string());
+      }
+    }
+    Err(e) => on_err("invalid_config", e.to_string()),
+  }
+  if let Err(e) = crate::wasm_host::parse_decl_wasi_http_routes(decl) {
+    on_err("invalid_config", e.to_string());
+  }
+  if let Err((code, msg)) = crate::include::parse_decl_intercepts(decl) {
+    let kind = if code == "FEATURE_DISABLED" { "feature_disabled" } else { "invalid_config" };
+    on_err(kind, msg);
+  }
+}
+
 fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<CheckDiagnostic>) {
   if let Err(e) = extract_plugin_builds(value) {
     diags.push(fdiag("invalid_config", cfg_path, e.to_string()));
@@ -839,12 +875,16 @@ fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<Check
       if let Err(e) = validate_wasm_plugin_path(name) {
         diags.push(fdiag("plugin_policy", name, e.to_string()));
       }
-      if let Err(e) = crate::wasm_host::parse_decl_wasi_http_routes(decl) {
-        diags.push(fdiag("invalid_config", name, e.to_string()));
+      validate_wasm_decl_entry(name, decl, |kind, msg| diags.push(fdiag(kind, name, msg)));
+    } else {
+      if let Err(e) = validate_builtin_service_config(name, decl.get("config").unwrap_or(&ConfigValue::Null)) {
+        let kind = if builtin_service_feature(name).is_some_and(|c| !c.enabled) { "feature_disabled" } else { "invalid_config" };
+        diags.push(fdiag(kind, name, format!("{name}: {e}")));
       }
-    } else if let Err(e) = validate_builtin_service_config(name, decl.get("config").unwrap_or(&ConfigValue::Null)) {
-      let kind = if builtin_service_feature(name).is_some_and(|c| !c.enabled) { "feature_disabled" } else { "invalid_config" };
-      diags.push(fdiag(kind, name, format!("{name}: {e}")));
+      if let Err((code, msg)) = crate::include::parse_decl_intercepts(decl) {
+        let kind = if code == "FEATURE_DISABLED" { "feature_disabled" } else { "invalid_config" };
+        diags.push(fdiag(kind, name, msg));
+      }
     }
   }
 }

@@ -2,22 +2,36 @@
 //! Pure-Rust HTTP and SSE client service (`std:http`) built on `ntex`.
 
 macro_rules! fwd_methods {
-  ($($(#[$m:meta])* $vis:vis fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? $(where [$($w:tt)*])? => $body:expr;)*) => {
-    $($(#[$m])* $vis fn $name $(<$($g)*>)? ($($args)*) $(-> $ret)? $(where $($w)*)? { $body })*
+  ($($(#[$m:meta])* $vis:vis $(const $(@$c:tt)?)? $(async $(@$a:tt)?)? fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? $(where [$($w:tt)*])? => $body:expr;)*) => {
+    $($(#[$m])* $vis $(const $($c)?)? $(async $($a)?)? fn $name $(<$($g)*>)? ($($args)*) $(-> $ret)? $(where $($w)*)? { $body })*
   };
   ($($sig:item)*) => { $($sig)* };
 }
 pub(crate) use fwd_methods;
-
-macro_rules! option_setters {
-  ($($f:ident: $t:ty),* $(,)?) => {
-    $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })*
+macro_rules! ensure {
+  ($cond:expr, $err:expr) => {
+    if !($cond) {
+      return Err($err);
+    }
   };
 }
+macro_rules! bail_if {
+  ($cond:expr) => {
+    if $cond {
+      return;
+    }
+  };
+  ($cond:expr, $ret:expr) => {
+    if $cond {
+      return $ret;
+    }
+  };
+}
+macro_rules! option_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })* }; }
 pub(crate) use option_setters;
 
 macro_rules! impl_key_lookup {
-  ($trait:ident, $method:ident, $owned:ty, $ref:ty, eq: |$a:ident, $b:ident| $eq:expr, hash: |$r:ident, $st:ident| $hash:block) => {
+  ($trait:ident, $method:ident, $owned:ty, $ref:ty) => {
     trait $trait {
       fn $method(&self) -> $ref;
     }
@@ -38,15 +52,13 @@ macro_rules! impl_key_lookup {
     }
     impl PartialEq for dyn $trait + '_ {
       fn eq(&self, other: &Self) -> bool {
-        let ($a, $b) = (self.$method(), other.$method());
-        $eq
+        self.$method() == other.$method()
       }
     }
     impl Eq for dyn $trait + '_ {}
     impl std::hash::Hash for dyn $trait + '_ {
-      fn hash<H: std::hash::Hasher>(&self, $st: &mut H) {
-        let $r = self.$method();
-        $hash
+      fn hash<H: std::hash::Hasher>(&self, s: &mut H) {
+        std::hash::Hash::hash(&self.$method(), s);
       }
     }
     impl PartialEq for $owned {
@@ -56,27 +68,36 @@ macro_rules! impl_key_lookup {
     }
     impl Eq for $owned {}
     impl std::hash::Hash for $owned {
-      fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self as &dyn $trait).hash(state);
+      fn hash<H: std::hash::Hasher>(&self, s: &mut H) {
+        std::hash::Hash::hash(self as &dyn $trait, s);
       }
     }
   };
 }
 pub(crate) use impl_key_lookup;
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AsciiStr<'a>(pub(crate) &'a str);
+impl PartialEq for AsciiStr<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.0.eq_ignore_ascii_case(other.0)
+  }
+}
+impl Eq for AsciiStr<'_> {}
+impl std::hash::Hash for AsciiStr<'_> {
+  fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    hash_ascii_lower(self.0, state);
+  }
+}
+
 pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
   use std::hash::Hash;
   let bytes = s.as_bytes();
   bytes.len().hash(h);
-  if !bytes.iter().any(u8::is_ascii_uppercase) {
-    h.write(bytes);
-    return;
-  }
+  bail_if!(!bytes.iter().any(u8::is_ascii_uppercase), h.write(bytes));
   let mut buf = [0u8; 64];
   for chunk in bytes.chunks(64) {
-    for (dst, &b) in buf.iter_mut().zip(chunk) {
-      *dst = b.to_ascii_lowercase();
-    }
+    buf.iter_mut().zip(chunk).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
     h.write(&buf[..chunk.len()]);
   }
 }
@@ -131,35 +152,29 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     let any = || SchemaType::object().lenient().build();
     let header_op = SchemaType::union([SchemaType::object().required_field("Set", s()).build(), SchemaType::object().required_field("Append", s()).build(), SchemaType::one_of(["Omit"])]);
     let headers = SchemaType::object().required_field("ops", SchemaType::array(SchemaType::tuple([s(), header_op]).closed().build()).build()).build();
-    let proxy = SchemaType::object()
-      .field("http_proxy", s().optional(), false)
-      .field("https_proxy", s().optional(), false)
-      .field("all_proxy", s().optional(), false)
-      .field("no_proxy", s().optional(), false)
-      .build();
-    let mut b = SchemaType::object()
-      .field("base_url", s().optional(), false)
-      .with_description("Default base URL for outbound requests")
-      .field("headers", headers, false)
-      .with_description("Default request headers")
-      .field("timeout", u0().optional(), false)
-      .with_description("Total request timeout in milliseconds")
-      .field("connect_timeout", u0().optional(), false)
-      .with_description("TCP connect timeout in milliseconds")
-      .field("retry", any().optional(), false)
-      .with_description("Retry policy configuration")
-      .field("tls", any().optional(), false)
-      .with_description("Outbound TLS configuration")
-      .field("proxy", proxy.optional(), false)
-      .with_description("Outbound proxy configuration")
-      .field("block_private_ips", SchemaType::Boolean.optional(), false)
-      .with_description("SSRF protection blocking private IP ranges")
-      .field("allow_loopback", SchemaType::Boolean.optional(), false)
-      .with_description("Permit requests to loopback addresses")
-      .field("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), false)
-      .field("auto_decompress", SchemaType::Boolean.optional(), false)
-      .field("keep_alive", SchemaType::Boolean.optional(), false)
-      .field("max_decompression_ratio", u0().optional(), false);
+    let proxy = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].into_iter().fold(SchemaType::object(), |b, k| b.field(k, s().optional(), false)).build();
+    let mut b = SchemaType::object();
+    for (k, ty, desc) in [
+      ("base_url", s().optional(), Some("Default base URL for outbound requests")),
+      ("headers", headers, Some("Default request headers")),
+      ("timeout", u0().optional(), Some("Total request timeout in milliseconds")),
+      ("connect_timeout", u0().optional(), Some("TCP connect timeout in milliseconds")),
+      ("retry", any().optional(), Some("Retry policy configuration")),
+      ("tls", any().optional(), Some("Outbound TLS configuration")),
+      ("proxy", proxy.optional(), Some("Outbound proxy configuration")),
+      ("block_private_ips", SchemaType::Boolean.optional(), Some("SSRF protection blocking private IP ranges")),
+      ("allow_loopback", SchemaType::Boolean.optional(), Some("Permit requests to loopback addresses")),
+      ("https_only", SchemaType::Boolean.optional(), Some("Require HTTPS scheme for all outbound requests")),
+      ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
+      ("auto_decompress", SchemaType::Boolean.optional(), None),
+      ("keep_alive", SchemaType::Boolean.optional(), None),
+      ("max_decompression_ratio", u0().optional(), None),
+    ] {
+      b = b.field(k, ty, false);
+      if let Some(d) = desc {
+        b = b.with_description(d);
+      }
+    }
     for k in ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "pool_idle_timeout", "pool_max_idle_per_host"] {
       b = b.field(k, u0().optional(), false);
     }

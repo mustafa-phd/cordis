@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OriginPolicy {
@@ -7,6 +8,7 @@ pub enum OriginPolicy {
   Exact(String),
   List(Vec<String>),
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CorsConfig {
@@ -33,17 +35,13 @@ impl Default for CorsConfig {
     }
   }
 }
+
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn is_valid_simple_dns_origin(origin: &str) -> bool {
   let Some(auth) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else { return false };
-  let (host, port) = match auth.as_bytes().iter().position(|&b| b == b':') {
-    Some(i) => (&auth[..i], Some(&auth[i + 1..])),
-    None => (auth, None),
-  };
-  if let Some(p) = port
-    && super::parse_port_bytes(p.as_bytes()).is_none()
-  {
+  let (host, port) = auth.split_once(':').map_or((auth, None), |(h, p)| (h, Some(p)));
+  if port.is_some_and(|p| super::parse_port_bytes(p.as_bytes()).is_none()) {
     return false;
   }
   let hb = host.as_bytes();
@@ -57,8 +55,7 @@ fn is_valid_simple_dns_origin(origin: &str) -> bool {
       if l == 0 || l > 63 || hb[label_start] == b'-' || hb[i - 1] == b'-' {
         return false;
       }
-      label_start = i + 1;
-      last_label_start = label_start;
+      (label_start, last_label_start) = (i + 1, i + 1);
     } else if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
       return false;
     }
@@ -75,6 +72,7 @@ enum CompiledOrigin {
   SmallList(Box<[(Box<str>, ntex::http::header::HeaderValue)]>),
   MapList(std::collections::HashMap<Box<str>, ntex::http::header::HeaderValue, cordis_core::FastBuildHasher>),
 }
+
 #[cfg(not(target_arch = "wasm32"))]
 struct CompiledCors {
   origin: CompiledOrigin,
@@ -88,6 +86,7 @@ struct CompiledCors {
   preflight_continue: bool,
   options_success_status: u16,
 }
+
 #[cfg(not(target_arch = "wasm32"))]
 impl CompiledCors {
   fn new(cfg: CorsConfig) -> Self {
@@ -100,10 +99,7 @@ impl CompiledCors {
         let hv = to_hv(&e);
         CompiledOrigin::Exact(e.into_boxed_str(), hv)
       }
-      OriginPolicy::List(l) if l.len() <= 8 => {
-        let v: Vec<(Box<str>, ntex::http::header::HeaderValue)> = l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect();
-        CompiledOrigin::SmallList(v.into_boxed_slice())
-      }
+      OriginPolicy::List(l) if l.len() <= 8 => CompiledOrigin::SmallList(l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect()),
       OriginPolicy::List(l) => {
         let mut m = std::collections::HashMap::with_capacity_and_hasher(l.len(), cordis_core::FastBuildHasher::default());
         for o in l {
@@ -114,20 +110,15 @@ impl CompiledCors {
         CompiledOrigin::MapList(m)
       }
     };
-    let methods_str = cfg.methods.join(", ");
-    let has_allowed_headers = cfg.allowed_headers.is_some();
-    let allowed_headers_val = cfg.allowed_headers.as_ref().and_then(|a| to_hv(&a.join(", ")));
-    let exposed_headers_val = (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| to_hv(&s));
-    let max_age_val = cfg.max_age.and_then(|m| to_hv(&m.to_string()));
     Self {
       origin,
       varies,
-      methods_val: to_hv(&methods_str),
-      allowed_headers_val,
-      has_allowed_headers,
-      exposed_headers_val,
+      methods_val: to_hv(&cfg.methods.join(", ")),
+      has_allowed_headers: cfg.allowed_headers.is_some(),
+      allowed_headers_val: cfg.allowed_headers.as_ref().and_then(|a| to_hv(&a.join(", "))),
+      exposed_headers_val: (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| to_hv(&s)),
       credentials: cfg.credentials,
-      max_age_val,
+      max_age_val: cfg.max_age.and_then(|m| to_hv(&m.to_string())),
       preflight_continue: cfg.preflight_continue,
       options_success_status: cfg.options_success_status,
     }
@@ -152,12 +143,10 @@ impl CompiledCors {
     }
   }
 }
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-  use ntex::http::header::{
-    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
-    ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, HeaderValue, ORIGIN, VARY,
-  };
+  use ntex::http::header::*;
   const HV_TRUE: HeaderValue = HeaderValue::from_static("true");
   const HV_VARY_ORIGIN: HeaderValue = HeaderValue::from_static("Origin");
   const HV_VARY_ACRH: HeaderValue = HeaderValue::from_static("Access-Control-Request-Headers");
@@ -166,7 +155,6 @@ pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_co
   }
   let cfg = CompiledCors::new(cfg);
   on_request!(ctx, move |p, next| {
-    let varies = cfg.varies;
     let origin = p.req.headers().get_ntex_joined(&ORIGIN);
     let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o));
     let is_preflight = p.req.method().as_bytes() == b"OPTIONS" && matched.is_some() && p.req.headers().get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
@@ -174,15 +162,15 @@ pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_co
     if let Some(ref h) = req_hdrs
       && (!cordis_http::is_valid_http_field_value(h) || !h.is_ascii() || h.contains('\t'))
     {
-      if varies {
+      if cfg.varies {
         p.res.with_headers(|hdrs| hdrs.append_ntex_header(VARY, HV_VARY_ORIGIN));
       }
       return Box::pin(std::future::ready(Ok(Err(crate::HttpError::new(400, Some("Invalid Access-Control-Request-Headers")).into()))));
     }
     let short_circuit = is_preflight && !cfg.preflight_continue;
-    if varies || matched.is_some() {
-      let apply_headers = |h: &mut crate::Headers| {
-        if varies {
+    if cfg.varies || matched.is_some() {
+      let apply = |h: &mut crate::Headers| {
+        if cfg.varies {
           h.append_ntex_header(VARY, HV_VARY_ORIGIN);
         }
         let Some(o) = matched else { return };
@@ -197,17 +185,14 @@ pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_co
           if let Some(ref m) = cfg.methods_val {
             h.set_ntex_header(ACCESS_CONTROL_ALLOW_METHODS, m.clone());
           }
-          match (&cfg.allowed_headers_val, &req_hdrs) {
-            (Some(ah), _) => h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, ah.clone()),
-            (None, rh) => {
-              if !cfg.has_allowed_headers {
-                h.append_ntex_header(VARY, HV_VARY_ACRH);
-                if let Some(h_val) = rh
-                  && let Ok(hv) = HeaderValue::from_bytes(h_val.as_bytes())
-                {
-                  h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
-                }
-              }
+          if let Some(ref ah) = cfg.allowed_headers_val {
+            h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, ah.clone());
+          } else if !cfg.has_allowed_headers {
+            h.append_ntex_header(VARY, HV_VARY_ACRH);
+            if let Some(ref h_val) = req_hdrs
+              && let Ok(hv) = HeaderValue::from_bytes(h_val.as_bytes())
+            {
+              h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
             }
           }
           if let Some(ref ma) = cfg.max_age_val {
@@ -216,9 +201,9 @@ pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_co
         }
       };
       if short_circuit {
-        p.res.finish_empty(cfg.options_success_status, apply_headers);
+        p.res.finish_empty(cfg.options_success_status, apply);
       } else {
-        p.res.with_headers(apply_headers);
+        p.res.with_headers(apply);
       }
     }
     if short_circuit { Box::pin(std::future::ready(Ok(Ok(())))) } else { next() }

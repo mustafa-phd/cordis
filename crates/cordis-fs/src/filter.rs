@@ -62,18 +62,15 @@ impl FilterRule {
 
 impl CompiledWatchFilter {
   pub fn compile(filter: &WatchFilter) -> FsResult<Self> {
-    let WatchFilter::Patterns(entries) = filter else {
-      return Ok(match filter {
-        WatchFilter::Predicate(p) => Self::Predicate(Arc::clone(p)),
-        _ => unreachable!(),
-      });
+    let entries = match filter {
+      WatchFilter::Predicate(p) => return Ok(Self::Predicate(Arc::clone(p))),
+      WatchFilter::Patterns(e) => e,
     };
     let mut rules: Vec<FilterRule> = Vec::with_capacity(entries.len());
     for entry in entries {
       let (neg, raw) = entry.strip_prefix('!').map_or((false, entry.as_str()), |r| (true, r));
       let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
-      let mut base_len = 0usize;
-      let mut base = String::new();
+      let (mut base_len, mut base) = (0usize, String::new());
       for &s in &segs {
         let lit = if !s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[')) {
           std::borrow::Cow::Borrowed(s)
@@ -90,8 +87,8 @@ impl CompiledWatchFilter {
       }
       if base.is_empty() && base_len < segs.len() {
         let joined = segs.join("/");
-        if let Some(FilterRule::RootGroup { neg: prev_neg, matcher }) = rules.last_mut()
-          && *prev_neg == neg
+        if let Some(FilterRule::RootGroup { neg: pn, matcher }) = rules.last_mut()
+          && *pn == neg
         {
           matcher.push_watch_pattern(&joined)?;
         } else {
@@ -101,33 +98,27 @@ impl CompiledWatchFilter {
         }
         continue;
       }
-      let pat = if base_len < segs.len() {
-        let joined = segs.join("/");
-        let compiled = match scan_glob(&joined, &joined, false, &mut 0)? {
-          ScannedGlob::Pattern { fg, .. } => {
-            let pre = fg_globstar_prefix(&fg);
-            GlobPattern::compile(fg, pre, false)
-          }
-          _ => None,
-        };
-        Some(compiled)
-      } else {
-        None
-      };
+      let pat = (base_len < segs.len())
+        .then(|| {
+          let joined = segs.join("/");
+          Ok(match scan_glob(&joined, &joined, false, &mut 0)? {
+            ScannedGlob::Pattern { fg, .. } => {
+              let pre = fg_globstar_prefix(&fg);
+              GlobPattern::compile(fg, pre, false)
+            }
+            _ => None,
+          })
+        })
+        .transpose()?;
       rules.push(FilterRule::Scoped { neg, base, pat });
     }
-    let pred: FilterPredicate = Arc::new(move |path: &str, is_dir: bool| {
+    Ok(Self::Patterns(Arc::new(move |path: &str, is_dir: bool| {
       let best = rules.iter().enumerate().rev().find(|(_, r)| r.matches(path));
       if best.is_some_and(|(_, r)| !r.neg()) {
         return true;
       }
-      if !is_dir {
-        return false;
-      }
-      let min_idx = best.map_or(0, |(i, _)| i + 1);
-      rules[min_idx..].iter().any(|r| !r.neg() && r.dir_overlaps(path))
-    });
-    Ok(Self::Patterns(pred))
+      is_dir && rules[best.map_or(0, |(i, _)| i + 1)..].iter().any(|r| !r.neg() && r.dir_overlaps(path))
+    })))
   }
   pub fn may_match(&self, rel: &str) -> bool {
     match self {

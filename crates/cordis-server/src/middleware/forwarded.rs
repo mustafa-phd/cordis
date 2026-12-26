@@ -17,11 +17,9 @@ pub fn parse_ip(raw: &str) -> Option<IpAddr> {
     }
     return host.parse::<Ipv6Addr>().ok().map(|v| normalize_ip(IpAddr::V6(v)));
   }
-  if let Ok(ip) = s.parse::<IpAddr>() {
-    return Some(normalize_ip(ip));
-  }
-  s.parse::<SocketAddrV4>().ok().map(|sa| IpAddr::V4(*sa.ip()))
+  s.parse::<IpAddr>().ok().map(normalize_ip).or_else(|| s.parse::<SocketAddrV4>().ok().map(|sa| IpAddr::V4(*sa.ip())))
 }
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustProxyConfig {
@@ -31,6 +29,7 @@ pub enum TrustProxyConfig {
   Hops(usize),
   Ranges(Vec<String>),
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CompiledTrustProxy {
   None,
@@ -38,6 +37,7 @@ enum CompiledTrustProxy {
   Hops(usize),
   Ranges { v4: Box<[(u32, u32)]>, v6: Box<[(u128, u128)]> },
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustProxyMatcher(CompiledTrustProxy);
 impl TrustProxyMatcher {
@@ -48,35 +48,35 @@ impl TrustProxyMatcher {
       TrustProxyConfig::Hops(n) => CompiledTrustProxy::Hops(*n),
       TrustProxyConfig::Ranges(list) => {
         let (mut v4, mut v6) = (Vec::with_capacity(list.len()), Vec::new());
-        let mut push_range = |r: IpRange| match r.parts() {
+        let mut push = |r: IpRange| match r.parts() {
           (IpAddr::V4(ip), pfx) => {
-            let mask = if pfx == 0 { 0u32 } else { !0u32 << (32 - pfx) };
-            v4.push((u32::from(ip) & mask, mask));
+            let m = if pfx == 0 { 0u32 } else { !0u32 << (32 - pfx) };
+            v4.push((u32::from(ip) & m, m));
           }
           (IpAddr::V6(ip), pfx) => {
-            let mask = if pfx == 0 { 0u128 } else { !0u128 << (128 - pfx) };
-            v6.push((u128::from(ip) & mask, mask));
+            let m = if pfx == 0 { 0u128 } else { !0u128 << (128 - pfx) };
+            v6.push((u128::from(ip) & m, m));
           }
         };
         for e in list {
           match e.trim().to_ascii_lowercase().as_str() {
             "loopback" => {
-              push_range(IpRange::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8));
-              push_range(IpRange::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 128));
+              push(IpRange::new(Ipv4Addr::new(127, 0, 0, 0).into(), 8));
+              push(IpRange::new(Ipv6Addr::LOCALHOST.into(), 128));
             }
             "linklocal" => {
-              push_range(IpRange::new(IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16));
-              push_range(IpRange::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10));
+              push(IpRange::new(Ipv4Addr::new(169, 254, 0, 0).into(), 16));
+              push(IpRange::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0).into(), 10));
             }
             "uniquelocal" => {
-              push_range(IpRange::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8));
-              push_range(IpRange::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12));
-              push_range(IpRange::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16));
-              push_range(IpRange::new(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7));
+              for (a, b, p) in [(10, 0, 8), (172, 16, 12), (192, 168, 16)] {
+                push(IpRange::new(Ipv4Addr::new(a, b, 0, 0).into(), p));
+              }
+              push(IpRange::new(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0).into(), 7));
             }
             other => {
               if let Some(r) = IpRange::parse(other) {
-                push_range(r);
+                push(r);
               }
             }
           }
@@ -110,10 +110,7 @@ impl TrustProxyMatcher {
   }
   #[inline]
   pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
-    let mut client = match peer_ip {
-      IpAddr::V4(_) => peer_ip,
-      IpAddr::V6(_) => normalize_ip(peer_ip),
-    };
+    let mut client = if peer_ip.is_ipv6() { normalize_ip(peer_ip) } else { peer_ip };
     if self.is_trusted(client, 0)
       && let Some(xff) = xff
     {

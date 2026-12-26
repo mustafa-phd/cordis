@@ -12,32 +12,31 @@ pub(crate) fn has_zero_byte(v: u64) -> u64 {
 }
 
 #[inline]
+pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 {
+  let (mut acc, (chunks, rem)) = (0u8, bytes.as_chunks::<4>());
+  for c in chunks {
+    acc |= lut[c[0] as usize] | lut[c[1] as usize] | lut[c[2] as usize] | lut[c[3] as usize];
+  }
+  for &b in rem {
+    acc |= lut[b as usize];
+  }
+  acc
+}
+
+#[inline]
 pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> Option<usize> {
   let (chunks, rem) = bytes.as_chunks::<8>();
   for (ci, chunk) in chunks.iter().enumerate() {
     if word_hit(u64::from_ne_bytes(*chunk)) != 0 {
-      let base = ci * 8;
-      for (j, &c) in chunk.iter().enumerate() {
-        if byte_hit(c) {
-          return Some(base + j);
-        }
-      }
+      return chunk.iter().position(|&c| byte_hit(c)).map(|j| ci * 8 + j);
     }
   }
-  let tail = chunks.len() * 8;
-  for (j, &c) in rem.iter().enumerate() {
-    if byte_hit(c) {
-      return Some(tail + j);
-    }
-  }
-  None
+  rem.iter().position(|&c| byte_hit(c)).map(|j| chunks.len() * 8 + j)
 }
 
 #[inline]
 pub(crate) fn trim_http_ows(s: &str) -> &str {
-  let bytes = s.as_bytes();
-  let mut start = 0;
-  let mut end = bytes.len();
+  let (bytes, mut start, mut end) = (s.as_bytes(), 0, s.len());
   while start < end && matches!(bytes[start], b' ' | b'\t') {
     start += 1;
   }
@@ -66,8 +65,7 @@ pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::Head
 }
 
 pub fn decode_percent_lenient(input: &str) -> std::borrow::Cow<'_, str> {
-  let b = input.as_bytes();
-  let mut i = 0;
+  let (b, mut i) = (input.as_bytes(), 0);
   while let Some(rel) = b[i..].iter().position(|&c| c == b'%') {
     let p = i + rel;
     if p + 2 < b.len() && b[p + 1].is_ascii_hexdigit() && b[p + 2].is_ascii_hexdigit() {
@@ -84,52 +82,37 @@ pub fn format_http_date(s: u64) -> Option<String> {
 fn mtime_to_system_time(mtime_ms: Option<i64>) -> Option<std::time::SystemTime> {
   mtime_ms.filter(|&m| m >= 0).and_then(|m| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64)))
 }
-#[inline]
-fn get_header_joined<'a>(
-  h: &'a Headers, #[cfg(not(target_arch = "wasm32"))] ntex_name: &ntex::http::header::HeaderName, #[cfg(target_arch = "wasm32")] name: &str,
-) -> Option<std::borrow::Cow<'a, str>> {
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    h.get_ntex_joined(ntex_name)
-  }
-  #[cfg(target_arch = "wasm32")]
-  {
-    h.get_joined(name)
-  }
+macro_rules! get_hdr {
+  ($h:expr, $ntex:ident, $str:literal) => {{
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      $h.get_ntex_joined(&ntex::http::header::$ntex)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      $h.get_joined($str)
+    }
+  }};
 }
 pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
-  #[inline]
-  fn strip(s: &str) -> &str {
+  fn strip_weak(s: &str) -> &str {
     let t = trim_http_ows(s);
     t.strip_prefix("W/").unwrap_or(t)
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  let inm = get_header_joined(h, &ntex::http::header::IF_NONE_MATCH);
-  #[cfg(target_arch = "wasm32")]
-  let inm = get_header_joined(h, "if-none-match");
-  if let Some(inm) = inm {
+  if let Some(inm) = get_hdr!(h, IF_NONE_MATCH, "if-none-match") {
     let t = trim_http_ows(&inm);
-    if t == "*" {
-      return true;
-    }
-    let Some(e) = etag else { return false };
-    let target = strip(e);
-    return t.split(',').any(|x| strip(x) == target);
+    return t == "*"
+      || etag.is_some_and(|e| {
+        let target = strip_weak(e);
+        t.split(',').any(|x| strip_weak(x) == target)
+      });
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  let ims = get_header_joined(h, &ntex::http::header::IF_MODIFIED_SINCE);
-  #[cfg(target_arch = "wasm32")]
-  let ims = get_header_joined(h, "if-modified-since");
-  let (Some(ims), Some(res_time)) = (ims, mtime_to_system_time(mtime_ms)) else { return false };
+  let (Some(ims), Some(res_time)) = (get_hdr!(h, IF_MODIFIED_SINCE, "if-modified-since"), mtime_to_system_time(mtime_ms)) else { return false };
   httpdate::parse_http_date(trim_http_ows(&ims)).is_ok_and(|ims_time| res_time <= ims_time)
 }
 /// Evaluates an `If-Range` precondition per RFC 9110 §13.1.5.
 pub fn if_range_matches(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
-  #[cfg(not(target_arch = "wasm32"))]
-  let ir = get_header_joined(h, &ntex::http::header::IF_RANGE);
-  #[cfg(target_arch = "wasm32")]
-  let ir = get_header_joined(h, "if-range");
-  let Some(ir) = ir else { return true };
+  let Some(ir) = get_hdr!(h, IF_RANGE, "if-range") else { return true };
   let val = trim_http_ows(&ir);
   if val.is_empty() || val.starts_with("W/") || val.starts_with("w/") {
     return false;

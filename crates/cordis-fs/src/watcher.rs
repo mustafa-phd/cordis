@@ -66,8 +66,7 @@ struct State {
 }
 impl State {
   fn rebuild_snapshot(&mut self) {
-    let mut events = Vec::new();
-    let mut changes = Vec::new();
+    let (mut events, mut changes) = (Vec::new(), Vec::new());
     for (_, h) in &self.hooks {
       match h {
         Hook::Event(f) => events.push(Arc::clone(f)),
@@ -139,8 +138,7 @@ impl Watcher {
         return (Box::new(|| {}), false);
       }
       s.next_id += 1;
-      let id = s.next_id;
-      let affects_snap = matches!(hook, Hook::Event(_) | Hook::Change(_));
+      let (id, affects_snap) = (s.next_id, matches!(hook, Hook::Event(_) | Hook::Change(_)));
       s.hooks.push((id, hook));
       if affects_snap {
         s.rebuild_snapshot();
@@ -152,11 +150,10 @@ impl Watcher {
       Box::new(move || {
         if let Some(w) = weak.upgrade() {
           let mut s = write(&w.state);
-          if let Some(pos) = s.hooks.iter().position(|(k, _)| *k == id) {
-            let (_, removed) = s.hooks.swap_remove(pos);
-            if matches!(removed, Hook::Event(_) | Hook::Change(_)) {
-              s.rebuild_snapshot();
-            }
+          if let Some(pos) = s.hooks.iter().position(|(k, _)| *k == id)
+            && matches!(s.hooks.swap_remove(pos).1, Hook::Event(_) | Hook::Change(_))
+          {
+            s.rebuild_snapshot();
           }
         }
       }),

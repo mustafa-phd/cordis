@@ -141,6 +141,54 @@ pub(crate) fn detect_sidecar_signature(wasm_path: &Path, base_dir: Option<&Path>
   }
   Ok(find_confined_detached_signature(wasm_path, base_dir)?.map_or(SidecarSignature::Unsigned, SidecarSignature::Detached))
 }
+#[cfg(feature = "hmr")]
+pub(crate) struct ConfinedSidecarBundle {
+  pub(crate) anchor: cordis_fs::CapDir,
+  pub(crate) rel_wasm: PathBuf,
+  pub(crate) sig: Option<(PathBuf, Vec<u8>)>,
+  pub(crate) manifest: Option<(PathBuf, Vec<u8>)>,
+}
+#[cfg(feature = "hmr")]
+pub(crate) fn read_confined_sidecar_bundle(wasm_path: &Path, base_dir: Option<&Path>, max_sig_bytes: usize, max_manifest_bytes: usize) -> Result<ConfinedSidecarBundle, String> {
+  let (canon_base, rel_wasm) = resolve_confined_anchor_and_rel(wasm_path, base_dir)?;
+  let anchor = cordis_fs::open_dir_nofollow(&canon_base).map_err(|e| format!("failed to open wasm sidecar base directory {}: {e}", canon_base.display()))?;
+  let rel_sig = cordis_package_wasm::wasm_signature_sidecar_path(&rel_wasm);
+  let sig_display = canon_base.join(&rel_sig);
+  let sig = match cordis_package_wasm::read_regular_file_relative_bounded_io(&anchor, &rel_sig, &sig_display, max_sig_bytes) {
+    Ok(bytes) => Some((sig_display, bytes)),
+    Err(cordis_package_wasm::WasmHostError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => None,
+    Err(cordis_package_wasm::WasmHostError::Io { source, .. }) if cordis_fs::is_symlink_io_error(&source, &anchor, &rel_sig) => {
+      return Err(format!("symlink rejected for detached wasm signature {} within base directory {}: {source}", sig_display.display(), canon_base.display()));
+    }
+    Err(e) => return Err(format!("failed to read detached wasm signature {}: {e}", sig_display.display())),
+  };
+  let mut direct_os = rel_wasm.as_os_str().to_os_string();
+  direct_os.push(".postcard");
+  let direct = PathBuf::from(direct_os);
+  let alt = rel_wasm.file_stem().and_then(|s| s.to_str()).map(|s| rel_wasm.with_file_name(format!("{s}.manifest.postcard")));
+  let mut manifest = None;
+  for rel_cand in std::iter::once(direct).chain(alt) {
+    let display = canon_base.join(&rel_cand);
+    match cordis_package_wasm::read_regular_file_relative_bounded_io(&anchor, &rel_cand, &display, max_manifest_bytes) {
+      Ok(bytes) => {
+        manifest = Some((display, bytes));
+        break;
+      }
+      Err(cordis_package_wasm::WasmHostError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => continue,
+      Err(cordis_package_wasm::WasmHostError::Io { source, .. }) if cordis_fs::is_symlink_io_error(&source, &anchor, &rel_cand) => {
+        return Err(format!("symlink rejected for wasm sidecar manifest {} within base directory {}: {source}", display.display(), canon_base.display()));
+      }
+      Err(e) => return Err(format!("failed to read wasm sidecar manifest {}: {e}", display.display())),
+    }
+  }
+  Ok(ConfinedSidecarBundle { anchor, rel_wasm, sig, manifest })
+}
+#[cfg(feature = "hmr")]
+pub(crate) fn decode_sidecar_manifest_bytes(path: &Path, bytes: &[u8]) -> Result<WasmPluginManifest, String> {
+  let m: WasmPluginManifest = cordis_package_wasm::decode_postcard(bytes).map_err(|e| format!("failed to decode postcard wasm sidecar manifest {}: {e}", path.display()))?;
+  m.validate().map_err(|e| format!("invalid wasm sidecar manifest {}: {e}", path.display()))?;
+  Ok(m)
+}
 #[derive(Clone, Copy)]
 enum F {
   Str,
@@ -902,6 +950,41 @@ fn resolve_wasm_manifest_with_sidecar_override(path: &Path, name: &str, decl: &C
   if let Some(l) = loader {
     validate_manifest_policy(l, &manifest).map_err(|e| herr("WASM_POLICY_DENIED", e))?;
   }
+  Ok(manifest)
+}
+
+#[cfg(feature = "hmr")]
+pub(crate) fn resolve_wasm_manifest_from_preread(
+  name: &str, decl: &ConfigValue, loader: &WasmPluginLoader, preloaded: Option<&WasmPluginManifest>, disk_sidecar: Option<(PathBuf, WasmPluginManifest)>, detached_sig: Option<&Path>,
+  cli_inject: &[String],
+) -> Result<WasmPluginManifest, (&'static str, String)> {
+  let sig_for = |m: &WasmPluginManifest| {
+    if m.signature.is_some() { SidecarSignature::Embedded } else { detached_sig.map_or(SidecarSignature::Unsigned, |p| SidecarSignature::Detached(p.to_path_buf())) }
+  };
+  let (effective_sidecar, sig) = match (disk_sidecar, preloaded) {
+    (Some((sp, sc)), preloaded_opt) => {
+      let sig = sig_for(&sc);
+      match preloaded_opt {
+        Some(pm) if sig.is_signed() => {
+          ensure(*pm == sc, || herr("INVALID_WASM_MANIFEST", format!("manifest for `{name}` cannot alter signed sidecar {}{}", sp.display(), sig.suffix())))?;
+          (Some((sp, sc)), sig)
+        }
+        Some(pm) => (Some((PathBuf::from("<cli-manifest>"), pm.clone())), sig_for(pm)),
+        None => (Some((sp, sc)), sig),
+      }
+    }
+    (None, Some(pm)) => (Some((PathBuf::from("<cli-manifest>"), pm.clone())), sig_for(pm)),
+    (None, None) => (None, detached_sig.map_or(SidecarSignature::Unsigned, |p| SidecarSignature::Detached(p.to_path_buf()))),
+  };
+  let mut manifest = resolve_decl_wasm_manifest_with_sidecar(decl, effective_sidecar, sig.clone()).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
+  if !sig.is_signed() && manifest.signature.is_none() && !cli_inject.is_empty() {
+    manifest.inject.extend(cli_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned));
+    manifest.validate().map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
+  }
+  if let Some(ref s) = manifest.config_schema {
+    validate_decl_wasm_config(name, decl.get("config"), s).map_err(|e| herr("INVALID_WASM_CONFIG", e))?;
+  }
+  validate_manifest_policy(loader, &manifest).map_err(|e| herr("WASM_POLICY_DENIED", e))?;
   Ok(manifest)
 }
 

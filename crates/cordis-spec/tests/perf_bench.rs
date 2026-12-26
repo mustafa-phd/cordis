@@ -9,9 +9,22 @@ use common_bench::bench;
 use cordis_spec::schema::SchemaType;
 use cordis_spec::value::{ConfigObject, ConfigValue, deep_equal};
 
+fn str_len(min: usize, max: usize) -> SchemaType {
+  SchemaType::String { min_len: Some(min), max_len: Some(max), one_of: None, format: None }
+}
+fn tagged_union(n: usize, field: &str, prefix: &str, max_v: i64, with_prio: bool) -> SchemaType {
+  SchemaType::Union {
+    variants: (0..n)
+      .map(|i| {
+        let b = SchemaType::object().required_field(field, SchemaType::one_of([format!("{prefix}{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(max_v)));
+        if with_prio { b.field_with_default("priority", SchemaType::integer_range(Some(0), Some(10)), ConfigValue::Int(1)).build() } else { b.build() }
+      })
+      .collect(),
+  }
+}
 fn make_rich_schema() -> SchemaType {
   let item = SchemaType::object()
-    .required_field("id", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None })
+    .required_field("id", str_len(1, 64))
     .required_field("kind", SchemaType::one_of((0..32).map(|i| format!("kind_{i:02}"))))
     .required_field("port", SchemaType::integer_range(Some(1), Some(65535)))
     .required_field("ratio", SchemaType::number_range(Some(0.0), Some(1.0)))
@@ -20,8 +33,7 @@ fn make_rich_schema() -> SchemaType {
     .field_with_default("retries", SchemaType::integer_range(Some(0), Some(10)), ConfigValue::Int(3))
     .field_with_default("mode", SchemaType::one_of(["fast", "safe", "strict"]), ConfigValue::String("safe".into()))
     .build();
-
-  let variants: Vec<SchemaType> = (0..16)
+  let variants = (0..16)
     .map(|i| {
       SchemaType::object()
         .required_field("type", SchemaType::one_of([format!("variant_{i:02}")]))
@@ -30,9 +42,8 @@ fn make_rich_schema() -> SchemaType {
         .build()
     })
     .collect();
-
   SchemaType::object()
-    .required_field("name", SchemaType::String { min_len: Some(1), max_len: Some(128), one_of: None, format: None })
+    .required_field("name", str_len(1, 128))
     .required_field("items", SchemaType::array(item).max_items(500).build())
     .required_field("event", SchemaType::Union { variants })
     .optional_field("labels", SchemaType::map(SchemaType::string()))
@@ -41,284 +52,189 @@ fn make_rich_schema() -> SchemaType {
 }
 
 fn make_obj_schema(n: usize, with_defaults: bool) -> SchemaType {
-  let mut b = SchemaType::object();
-  for i in 0..n {
-    let k = format!("field_{i:03}");
-    if with_defaults && i % 2 == 1 {
-      b = b.field_with_default(&k, SchemaType::integer_range(Some(0), Some(100_000)), ConfigValue::Int(i as i64));
-    } else if i % 3 == 0 {
-      b = b.required_field(&k, SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None });
-    } else if i % 3 == 1 {
-      b = b.required_field(&k, SchemaType::integer_range(Some(0), Some(100_000)));
-    } else {
-      b = b.required_field(&k, SchemaType::boolean());
-    }
-  }
-  b.build()
+  (0..n)
+    .fold(SchemaType::object(), |b, i| {
+      let k = format!("field_{i:03}");
+      if with_defaults && i % 2 == 1 {
+        b.field_with_default(&k, SchemaType::integer_range(Some(0), Some(100_000)), ConfigValue::Int(i as i64))
+      } else if i % 3 == 0 {
+        b.required_field(&k, str_len(1, 64))
+      } else if i % 3 == 1 {
+        b.required_field(&k, SchemaType::integer_range(Some(0), Some(100_000)))
+      } else {
+        b.required_field(&k, SchemaType::boolean())
+      }
+    })
+    .build()
 }
 
 fn make_obj_val(n: usize, skip_odd: bool) -> ConfigValue {
-  let mut entries = Vec::with_capacity(n);
-  for i in 0..n {
-    if skip_odd && i % 2 == 1 {
-      continue;
-    }
-    let k = format!("field_{i:03}");
-    let v = if i % 3 == 0 {
-      ConfigValue::String(format!("value_{i:03}"))
-    } else if i % 3 == 1 {
-      ConfigValue::Int(i as i64 * 7)
-    } else {
-      ConfigValue::Bool(i % 2 == 0)
-    };
-    entries.push((k, v));
-  }
-  ConfigValue::object(entries)
+  ConfigValue::object(
+    (0..n)
+      .filter(|i| !(skip_odd && i % 2 == 1))
+      .map(|i| {
+        let v = if i % 3 == 0 {
+          ConfigValue::String(format!("value_{i:03}"))
+        } else if i % 3 == 1 {
+          ConfigValue::Int(i as i64 * 7)
+        } else {
+          ConfigValue::Bool(i % 2 == 0)
+        };
+        (format!("field_{i:03}"), v)
+      })
+      .collect::<Vec<_>>(),
+  )
+}
+
+fn u32_arr(n: usize) -> ConfigValue {
+  ConfigValue::Array((0..n).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect())
 }
 
 #[cfg(feature = "json-schema-import")]
 fn make_json_schema_with_refs() -> ConfigValue {
-  let mut defs = Vec::new();
-  for i in 0..16 {
-    let mut props = Vec::new();
-    props.push(("id".into(), ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into())), ("minLength".into(), ConfigValue::Int(1))])));
-    props.push(("count".into(), ConfigValue::object(vec![("type".into(), ConfigValue::String("integer".into())), ("minimum".into(), ConfigValue::Int(0))])));
-    if i > 0 {
-      props.push(("prev".into(), ConfigValue::object(vec![("$ref".into(), ConfigValue::String(format!("#/$defs/Node{}", i - 1)))])));
-    }
-    let def = ConfigValue::object(vec![
-      ("type".into(), ConfigValue::String("object".into())),
-      ("properties".into(), ConfigValue::object(props)),
-      ("required".into(), ConfigValue::Array(vec![ConfigValue::String("id".into()), ConfigValue::String("count".into())])),
-      ("additionalProperties".into(), ConfigValue::Bool(false)),
-    ]);
-    defs.push((format!("Node{i}"), def));
-  }
-  let mut root_props = Vec::new();
-  for i in 0..16 {
-    root_props.push((format!("n{i}"), ConfigValue::object(vec![("$ref".into(), ConfigValue::String(format!("#/$defs/Node{i}")))])));
-  }
-  ConfigValue::object(vec![
-    ("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into())),
-    ("type".into(), ConfigValue::String("object".into())),
-    ("$defs".into(), ConfigValue::object(defs)),
-    ("properties".into(), ConfigValue::object(root_props)),
-    ("additionalProperties".into(), ConfigValue::Bool(false)),
+  let obj = |e: Vec<(&str, ConfigValue)>| ConfigValue::object(e.into_iter().map(|(k, v)| (k.into(), v)).collect::<Vec<_>>());
+  let defs = (0..16)
+    .map(|i| {
+      let mut props = vec![("id", obj(vec![("type", "string".into()), ("minLength", 1_i64.into())])), ("count", obj(vec![("type", "integer".into()), ("minimum", 0_i64.into())]))];
+      if i > 0 {
+        props.push(("prev", obj(vec![("$ref", format!("#/$defs/Node{}", i - 1).into())])));
+      }
+      (
+        format!("Node{i}"),
+        obj(vec![("type", "object".into()), ("properties", obj(props)), ("required", ConfigValue::Array(vec!["id".into(), "count".into()])), ("additionalProperties", false.into())]),
+      )
+    })
+    .collect::<Vec<_>>();
+  let root_props = (0..16).map(|i| (format!("n{i}"), obj(vec![("$ref", format!("#/$defs/Node{i}").into())]))).collect::<Vec<_>>();
+  obj(vec![
+    ("$schema", "https://json-schema.org/draft/2020-12/schema".into()),
+    ("type", "object".into()),
+    ("$defs", ConfigValue::object(defs)),
+    ("properties", ConfigValue::object(root_props)),
+    ("additionalProperties", false.into()),
   ])
 }
 
 #[test]
 #[ignore]
 fn run_perf_benchmarks() {
-  // 1-3: ConfigObject operations
-  let small_entries: Vec<(String, ConfigValue)> = (0..5).map(|i| (format!("k{i}"), ConfigValue::Int(i))).collect();
-  let small_obj = ConfigObject::from_entries(small_entries);
+  macro_rules! b {
+    ($name:expr, $n:expr, $e:expr) => {
+      bench($name, $n, || {
+        black_box($e);
+      });
+    };
+    (ok $name:expr, $n:expr, $e:expr) => {
+      bench($name, $n, || {
+        black_box($e).unwrap();
+      });
+    };
+  }
+
+  let small_obj = ConfigObject::from_entries((0..5).map(|i| (format!("k{i}"), ConfigValue::Int(i))).collect());
   bench("value_object_lookup_small", 500_000, || {
     black_box(small_obj.get(black_box("k3")));
     black_box(small_obj.get(black_box("missing")));
   });
 
-  let large_entries: Vec<(String, ConfigValue)> = (0..64).map(|i| (format!("field_{i:03}"), ConfigValue::Int(i))).collect();
+  let large_entries: Vec<_> = (0..64).map(|i| (format!("field_{i:03}"), ConfigValue::Int(i))).collect();
   let large_obj = ConfigObject::from_entries(large_entries.clone());
-  let lookup_keys: Vec<String> = (0..16).map(|i| format!("field_{:03}", i * 4)).collect();
+  let lookup_keys: Vec<_> = (0..16).map(|i| format!("field_{:03}", i * 4)).collect();
   bench("value_object_lookup_large_16", 100_000, || {
     for k in &lookup_keys {
       black_box(large_obj.get(black_box(k.as_str())));
     }
     black_box(large_obj.get(black_box("not_present")));
   });
+  b!("value_object_from_entries_64", 10_000, ConfigObject::from_entries(black_box(large_entries.clone())));
 
-  bench("value_object_from_entries_64", 10_000, || {
-    black_box(ConfigObject::from_entries(black_box(large_entries.clone())));
-  });
-
-  // 4-5: deep_equal
   let eq_a = ConfigValue::object((0..32).map(|i| (format!("k_{i:02}"), make_obj_val(8, false))).collect::<Vec<_>>());
   let eq_b = eq_a.clone();
-  let mut rev_entries: Vec<(String, ConfigValue)> = eq_a.as_object().unwrap().to_vec();
+  let mut rev_entries = eq_a.as_object().unwrap().to_vec();
   rev_entries.reverse();
   let eq_rev = ConfigValue::object(rev_entries);
+  b!("value_deep_equal_same_order", 20_000, deep_equal(black_box(&eq_a), black_box(&eq_b)));
+  b!("value_deep_equal_rev_order", 20_000, deep_equal(black_box(&eq_a), black_box(&eq_rev)));
 
-  bench("value_deep_equal_same_order", 20_000, || {
-    black_box(deep_equal(black_box(&eq_a), black_box(&eq_b)));
-  });
-  bench("value_deep_equal_rev_order", 20_000, || {
-    black_box(deep_equal(black_box(&eq_a), black_box(&eq_rev)));
-  });
-
-  // 6: postcard roundtrip
   let serde_val = make_obj_val(32, false);
   bench("value_postcard_roundtrip_32", 10_000, || {
     let bytes = postcard::to_allocvec(black_box(&serde_val)).unwrap();
-    let decoded: ConfigValue = postcard::from_bytes(black_box(&bytes)).unwrap();
-    black_box(decoded);
+    black_box(postcard::from_bytes::<ConfigValue>(black_box(&bytes)).unwrap());
   });
 
-  // 7: SchemaType::compile
   let rich_schema = make_rich_schema();
-  bench("schema_compile_rich", 5_000, || {
-    black_box(black_box(&rich_schema).compile());
-  });
+  b!("schema_compile_rich", 5_000, black_box(&rich_schema).compile());
 
-  // 8-9: CompiledSchema::validate object (16 and 96 fields)
-  let obj16_schema = make_obj_schema(16, false);
-  let obj16_compiled = obj16_schema.compile();
-  let obj16_val = make_obj_val(16, false);
-  bench("compiled_validate_obj_16", 100_000, || {
-    black_box(obj16_compiled.validate(black_box(&obj16_val))).unwrap();
-  });
+  for (name, n, iters) in [("compiled_validate_obj_16", 16, 100_000), ("compiled_validate_obj_96", 96, 20_000)] {
+    let (c, v) = (make_obj_schema(n, false).compile(), make_obj_val(n, false));
+    b!(ok name, iters, c.validate(black_box(&v)));
+  }
 
-  let obj96_schema = make_obj_schema(96, false);
-  let obj96_compiled = obj96_schema.compile();
-  let obj96_val = make_obj_val(96, false);
-  bench("compiled_validate_obj_96", 20_000, || {
-    black_box(obj96_compiled.validate(black_box(&obj96_val))).unwrap();
-  });
+  let arr_int_c = SchemaType::array(SchemaType::integer_range(Some(0), Some(10_000))).max_items(2000).build().compile();
+  let arr_int_v = ConfigValue::Array((0..1000).map(ConfigValue::Int).collect());
+  b!(ok "compiled_validate_arr_1000_ints", 10_000, arr_int_c.validate(black_box(&arr_int_v)));
 
-  // 10: CompiledSchema::validate array of 1000 ints
-  let arr_int_schema = SchemaType::array(SchemaType::integer_range(Some(0), Some(10_000))).max_items(2000).build();
-  let arr_int_compiled = arr_int_schema.compile();
-  let arr_int_val = ConfigValue::Array((0..1000).map(ConfigValue::Int).collect());
-  bench("compiled_validate_arr_1000_ints", 10_000, || {
-    black_box(arr_int_compiled.validate(black_box(&arr_int_val))).unwrap();
-  });
+  let arr_obj_s = SchemaType::array(make_obj_schema(8, false)).build();
+  let arr_obj_c = arr_obj_s.compile();
+  let arr_obj_v = ConfigValue::Array((0..200).map(|_| make_obj_val(8, false)).collect());
+  b!(ok "compiled_validate_arr_200_objs", 2_000, arr_obj_c.validate(black_box(&arr_obj_v)));
 
-  // 11: CompiledSchema::validate array of 200 objects (8 fields each)
-  let arr_obj_schema = SchemaType::array(make_obj_schema(8, false)).build();
-  let arr_obj_compiled = arr_obj_schema.compile();
-  let arr_obj_val = ConfigValue::Array((0..200).map(|_| make_obj_val(8, false)).collect());
-  bench("compiled_validate_arr_200_objs", 2_000, || {
-    black_box(arr_obj_compiled.validate(black_box(&arr_obj_val))).unwrap();
-  });
+  let tuple_c = SchemaType::tuple([str_len(1, 64), SchemaType::integer_range(Some(0), Some(100_000)), SchemaType::boolean(), SchemaType::number_range(Some(0.0), Some(1.0))])
+    .rest(SchemaType::integer_range(Some(0), Some(10_000)))
+    .max_items(32)
+    .build()
+    .compile();
+  let tuple_v = ConfigValue::Array(vec!["event_alpha".into(), 42_i64.into(), true.into(), 0.75_f64.into(), 10_i64.into(), 20_i64.into(), 30_i64.into(), 40_i64.into()]);
+  b!(ok "compiled_validate_tuple_hetero", 200_000, tuple_c.validate(black_box(&tuple_v)));
 
-  // 11b: CompiledSchema::validate heterogeneous tuple
-  let tuple_schema = SchemaType::tuple([
-    SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None },
-    SchemaType::integer_range(Some(0), Some(100_000)),
-    SchemaType::boolean(),
-    SchemaType::number_range(Some(0.0), Some(1.0)),
-  ])
-  .rest(SchemaType::integer_range(Some(0), Some(10_000)))
-  .max_items(32)
-  .build();
-  let tuple_compiled = tuple_schema.compile();
-  let tuple_val = ConfigValue::Array(vec![
-    ConfigValue::String("event_alpha".into()),
-    ConfigValue::Int(42),
-    ConfigValue::Bool(true),
-    ConfigValue::Float(0.75),
-    ConfigValue::Int(10),
-    ConfigValue::Int(20),
-    ConfigValue::Int(30),
-    ConfigValue::Int(40),
-  ]);
-  bench("compiled_validate_tuple_hetero", 200_000, || {
-    black_box(tuple_compiled.validate(black_box(&tuple_val))).unwrap();
-  });
+  let tagged_s = tagged_union(64, "kind", "v", 1000, false);
+  let tagged_c = tagged_s.compile();
+  let tagged_v = ConfigValue::object(vec![("kind".into(), "v57".into()), ("val".into(), 42_i64.into())]);
+  b!(ok "compiled_validate_tagged_union_64", 200_000, tagged_c.validate(black_box(&tagged_v)));
+  b!(ok "uncompiled_validate_tagged_union_64", 20_000, tagged_s.validate(black_box(&tagged_v)));
+  b!(ok "uncompiled_resolve_tagged_union_64", 20_000, tagged_s.resolve(black_box(&tagged_v)));
 
-  // 12: CompiledSchema & SchemaType::validate/resolve 64-variant tagged union
-  let tagged_variants: Vec<SchemaType> =
-    (0..64).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("v{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(1000))).build()).collect();
-  let tagged_schema = SchemaType::Union { variants: tagged_variants };
-  let tagged_compiled = tagged_schema.compile();
-  let tagged_val = ConfigValue::object(vec![("kind".into(), ConfigValue::String("v57".into())), ("val".into(), ConfigValue::Int(42))]);
-  bench("compiled_validate_tagged_union_64", 200_000, || {
-    black_box(tagged_compiled.validate(black_box(&tagged_val))).unwrap();
-  });
-  bench("uncompiled_validate_tagged_union_64", 20_000, || {
-    black_box(tagged_schema.validate(black_box(&tagged_val))).unwrap();
-  });
-  bench("uncompiled_resolve_tagged_union_64", 20_000, || {
-    black_box(tagged_schema.resolve(black_box(&tagged_val))).unwrap();
-  });
-
-  // 13: CompiledSchema::validate untagged 5-variant OneOf
-  let untagged_compiled = SchemaType::OneOf {
+  let untagged_c = SchemaType::OneOf {
     variants: vec![SchemaType::boolean(), SchemaType::integer_range(Some(0), Some(1000)), SchemaType::string(), SchemaType::array(SchemaType::integer()).build(), make_obj_schema(4, false)],
   }
   .compile();
-  let untagged_val = ConfigValue::Int(500);
-  bench("compiled_validate_untagged_oneof", 200_000, || {
-    black_box(untagged_compiled.validate(black_box(&untagged_val))).unwrap();
-  });
+  let untagged_v = ConfigValue::Int(500);
+  b!(ok "compiled_validate_untagged_oneof", 200_000, untagged_c.validate(black_box(&untagged_v)));
 
-  // 14: CompiledSchema & SchemaType::validate/resolve 32-value string one_of
-  let enum_schema = SchemaType::one_of((0..32).map(|i| format!("option_{i:02}")));
-  let enum_compiled = enum_schema.compile();
-  let enum_val = ConfigValue::String("option_27".into());
-  bench("compiled_validate_str_enum_32", 500_000, || {
-    black_box(enum_compiled.validate(black_box(&enum_val))).unwrap();
-  });
-  bench("uncompiled_validate_str_enum_32", 200_000, || {
-    black_box(enum_schema.validate(black_box(&enum_val))).unwrap();
-  });
-  bench("uncompiled_resolve_str_enum_32", 200_000, || {
-    black_box(enum_schema.resolve(black_box(&enum_val))).unwrap();
-  });
+  let enum_s = SchemaType::one_of((0..32).map(|i| format!("option_{i:02}")));
+  let enum_c = enum_s.compile();
+  let enum_v = ConfigValue::String("option_27".into());
+  b!(ok "compiled_validate_str_enum_32", 500_000, enum_c.validate(black_box(&enum_v)));
+  b!(ok "uncompiled_validate_str_enum_32", 200_000, enum_s.validate(black_box(&enum_v)));
+  b!(ok "uncompiled_resolve_str_enum_32", 200_000, enum_s.resolve(black_box(&enum_v)));
 
-  // 15: CompiledSchema::resolve with defaults
-  let def_schema = make_obj_schema(16, true);
-  let def_compiled = def_schema.compile();
-  let def_input = make_obj_val(16, true);
-  bench("compiled_resolve_obj_16_defs", 50_000, || {
-    black_box(def_compiled.resolve(black_box(&def_input))).unwrap();
-  });
+  let (def_s, def_in) = (make_obj_schema(16, true), make_obj_val(16, true));
+  let def_c = def_s.compile();
+  b!(ok "compiled_resolve_obj_16_defs", 50_000, def_c.resolve(black_box(&def_in)));
+  b!(ok "compiled_resolve_arr_200_no_defs", 2_000, arr_obj_c.resolve(black_box(&arr_obj_v)));
+  b!(ok "uncompiled_resolve_arr_200_no_defs", 1_000, arr_obj_s.resolve(black_box(&arr_obj_v)));
 
-  // 16: CompiledSchema & SchemaType::resolve with NO defaults (200 objects)
-  bench("compiled_resolve_arr_200_no_defs", 2_000, || {
-    black_box(arr_obj_compiled.resolve(black_box(&arr_obj_val))).unwrap();
-  });
-  bench("uncompiled_resolve_arr_200_no_defs", 1_000, || {
-    black_box(arr_obj_schema.resolve(black_box(&arr_obj_val))).unwrap();
-  });
+  let nested_arr_s = SchemaType::object().required_field("items", arr_obj_s.clone()).build();
+  let nested_arr_c = nested_arr_s.compile();
+  let nested_arr_v = ConfigValue::object(vec![("items".into(), arr_obj_v.clone())]);
+  b!(ok "compiled_validate_nested_arr_200_objs", 2_000, nested_arr_c.validate(black_box(&nested_arr_v)));
+  b!(ok "uncompiled_validate_nested_arr_200_objs", 1_000, nested_arr_s.validate(black_box(&nested_arr_v)));
+  b!(ok "compiled_resolve_nested_arr_200_no_defs", 2_000, nested_arr_c.resolve(black_box(&nested_arr_v)));
+  b!(ok "uncompiled_resolve_nested_arr_200_no_defs", 1_000, nested_arr_s.resolve(black_box(&nested_arr_v)));
+  b!(ok "uncompiled_validate_arr_200_objs", 1_000, arr_obj_s.validate(black_box(&arr_obj_v)));
+  b!(ok "uncompiled_resolve_obj_16_defs", 20_000, def_s.resolve(black_box(&def_in)));
 
-  // 16b: Nested array of 200 objects (depth 1, no defaults)
-  let nested_arr_schema = SchemaType::object().required_field("items", arr_obj_schema.clone()).build();
-  let nested_arr_compiled = nested_arr_schema.compile();
-  let nested_arr_val = ConfigValue::object(vec![("items".into(), arr_obj_val.clone())]);
-  bench("compiled_validate_nested_arr_200_objs", 2_000, || {
-    black_box(nested_arr_compiled.validate(black_box(&nested_arr_val))).unwrap();
-  });
-  bench("uncompiled_validate_nested_arr_200_objs", 1_000, || {
-    black_box(nested_arr_schema.validate(black_box(&nested_arr_val))).unwrap();
-  });
-  bench("compiled_resolve_nested_arr_200_no_defs", 2_000, || {
-    black_box(nested_arr_compiled.resolve(black_box(&nested_arr_val))).unwrap();
-  });
-  bench("uncompiled_resolve_nested_arr_200_no_defs", 1_000, || {
-    black_box(nested_arr_schema.resolve(black_box(&nested_arr_val))).unwrap();
-  });
+  let (flat12_s, flat12_v) = (make_obj_schema(12, false), make_obj_val(12, false));
+  let flat12_c = flat12_s.compile();
+  b!(ok "compiled_validate_flat_12", 100_000, flat12_c.validate(black_box(&flat12_v)));
+  b!(ok "uncompiled_validate_flat_12", 50_000, flat12_s.validate(black_box(&flat12_v)));
+  let (flat12_ds, flat12_dv) = (make_obj_schema(12, true), make_obj_val(12, true));
+  let flat12_dc = flat12_ds.compile();
+  b!(ok "compiled_resolve_flat_12", 50_000, flat12_dc.resolve(black_box(&flat12_dv)));
+  b!(ok "uncompiled_resolve_flat_12", 20_000, flat12_ds.resolve(black_box(&flat12_dv)));
 
-  // 17-18: Uncompiled SchemaType::validate & resolve
-  bench("uncompiled_validate_arr_200_objs", 1_000, || {
-    black_box(arr_obj_schema.validate(black_box(&arr_obj_val))).unwrap();
-  });
-  bench("uncompiled_resolve_obj_16_defs", 20_000, || {
-    black_box(def_schema.resolve(black_box(&def_input))).unwrap();
-  });
-
-  // 18b-18e: Flat 12-field & nested/enum 12-field uncompiled vs compiled
-  let flat12_schema = make_obj_schema(12, false);
-  let flat12_compiled = flat12_schema.compile();
-  let flat12_val = make_obj_val(12, false);
-  bench("compiled_validate_flat_12", 100_000, || {
-    black_box(flat12_compiled.validate(black_box(&flat12_val))).unwrap();
-  });
-  bench("uncompiled_validate_flat_12", 50_000, || {
-    black_box(flat12_schema.validate(black_box(&flat12_val))).unwrap();
-  });
-  let flat12_def_schema = make_obj_schema(12, true);
-  let flat12_def_compiled = flat12_def_schema.compile();
-  let flat12_def_val = make_obj_val(12, true);
-  bench("compiled_resolve_flat_12", 50_000, || {
-    black_box(flat12_def_compiled.resolve(black_box(&flat12_def_val))).unwrap();
-  });
-  bench("uncompiled_resolve_flat_12", 20_000, || {
-    black_box(flat12_def_schema.resolve(black_box(&flat12_def_val))).unwrap();
-  });
-
-  let nested_enum_12_schema = SchemaType::object()
-    .required_field("name", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None })
+  let ne12_s = SchemaType::object()
+    .required_field("name", str_len(1, 64))
     .required_field("mode", SchemaType::one_of(["fast", "safe", "strict", "balanced"]))
     .required_field("port", SchemaType::integer_range(Some(1), Some(65535)))
     .required_field("ratio", SchemaType::number_range(Some(0.0), Some(1.0)))
@@ -329,108 +245,60 @@ fn run_perf_benchmarks() {
       "limits",
       SchemaType::object()
         .required_field("max_conn", SchemaType::integer_range(Some(1), Some(10_000)))
-        .field_with_default("timeout_ms", SchemaType::integer_range(Some(1), Some(60_000)), ConfigValue::Int(5000))
+        .field_with_default("timeout_ms", SchemaType::integer_range(Some(1), Some(60_000)), 5000_i64.into())
         .build(),
     )
     .optional_field("meta", SchemaType::map(SchemaType::string()))
-    .field_with_default("retries", SchemaType::integer_range(Some(0), Some(10)), ConfigValue::Int(3))
-    .field_with_default("level", SchemaType::one_of(["debug", "info", "warn", "error"]), ConfigValue::String("info".into()))
-    .field_with_default("version", SchemaType::integer_range(Some(1), Some(99)), ConfigValue::Int(1))
+    .field_with_default("retries", SchemaType::integer_range(Some(0), Some(10)), 3_i64.into())
+    .field_with_default("level", SchemaType::one_of(["debug", "info", "warn", "error"]), "info".into())
+    .field_with_default("version", SchemaType::integer_range(Some(1), Some(99)), 1_i64.into())
     .build();
-  let nested_enum_12_compiled = nested_enum_12_schema.compile();
-  let nested_enum_12_val = ConfigValue::object(vec![
-    ("name".into(), ConfigValue::String("worker".into())),
-    ("mode".into(), ConfigValue::String("safe".into())),
-    ("port".into(), ConfigValue::Int(8080)),
-    ("ratio".into(), ConfigValue::Float(0.5)),
-    ("enabled".into(), ConfigValue::Bool(true)),
-    ("label".into(), ConfigValue::String("prod".into())),
-    ("tags".into(), ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into())])),
-    ("limits".into(), ConfigValue::object(vec![("max_conn".into(), ConfigValue::Int(128))])),
-    ("meta".into(), ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into()))])),
-    ("retries".into(), ConfigValue::Int(2)),
-    ("level".into(), ConfigValue::String("warn".into())),
-    ("version".into(), ConfigValue::Int(1)),
-  ]);
-  let nested_enum_12_resolve_val = ConfigValue::object(vec![
-    ("name".into(), ConfigValue::String("worker".into())),
-    ("mode".into(), ConfigValue::String("safe".into())),
-    ("port".into(), ConfigValue::Int(8080)),
-    ("ratio".into(), ConfigValue::Float(0.5)),
-    ("enabled".into(), ConfigValue::Bool(true)),
-    ("label".into(), ConfigValue::String("prod".into())),
-    ("tags".into(), ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into())])),
-    ("limits".into(), ConfigValue::object(vec![("max_conn".into(), ConfigValue::Int(128))])),
-    ("meta".into(), ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into()))])),
-  ]);
-  bench("compiled_validate_nested_enum_12", 100_000, || {
-    black_box(nested_enum_12_compiled.validate(black_box(&nested_enum_12_val))).unwrap();
-  });
-  bench("uncompiled_validate_nested_enum_12", 20_000, || {
-    black_box(nested_enum_12_schema.validate(black_box(&nested_enum_12_val))).unwrap();
-  });
-  bench("compiled_resolve_nested_enum_12", 50_000, || {
-    black_box(nested_enum_12_compiled.resolve(black_box(&nested_enum_12_resolve_val))).unwrap();
-  });
-  bench("uncompiled_resolve_nested_enum_12", 20_000, || {
-    black_box(nested_enum_12_schema.resolve(black_box(&nested_enum_12_resolve_val))).unwrap();
-  });
+  let ne12_c = ne12_s.compile();
+  let base_e = vec![
+    ("name".into(), "worker".into()),
+    ("mode".into(), "safe".into()),
+    ("port".into(), 8080_i64.into()),
+    ("ratio".into(), 0.5_f64.into()),
+    ("enabled".into(), true.into()),
+    ("label".into(), "prod".into()),
+    ("tags".into(), ConfigValue::Array(vec!["a".into(), "b".into()])),
+    ("limits".into(), ConfigValue::object(vec![("max_conn".into(), 128_i64.into())])),
+    ("meta".into(), ConfigValue::object(vec![("env".into(), "prod".into())])),
+  ];
+  let ne12_res_v = ConfigValue::object(base_e.clone());
+  let mut full_e = base_e;
+  full_e.extend([("retries".into(), 2_i64.into()), ("level".into(), "warn".into()), ("version".into(), 1_i64.into())]);
+  let ne12_v = ConfigValue::object(full_e);
+  b!(ok "compiled_validate_nested_enum_12", 100_000, ne12_c.validate(black_box(&ne12_v)));
+  b!(ok "uncompiled_validate_nested_enum_12", 20_000, ne12_s.validate(black_box(&ne12_v)));
+  b!(ok "compiled_resolve_nested_enum_12", 50_000, ne12_c.resolve(black_box(&ne12_res_v)));
+  b!(ok "uncompiled_resolve_nested_enum_12", 20_000, ne12_s.resolve(black_box(&ne12_res_v)));
 
-  // 18f-18j: AST engine fast-path workloads (nested arrays, tagged union 64, str enum 256, default-free resolve, small N<16)
-  let union32_variants: Vec<SchemaType> =
-    (0..32).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("u{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(10_000))).build()).collect();
-  let union32 = SchemaType::Union { variants: union32_variants };
-  let nested_arr_union32_schema = SchemaType::object().required_field("items", SchemaType::array(union32.clone()).build()).build();
-  let nested_arr_union32_compiled = nested_arr_union32_schema.compile();
-  let nested_arr_1024_val = ConfigValue::object(vec![(
-    "items".into(),
-    ConfigValue::Array((0..1024).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect()),
-  )]);
-  bench("compiled_validate_nested_arr_u32_1024", 1_000, || {
-    black_box(nested_arr_union32_compiled.validate(black_box(&nested_arr_1024_val))).unwrap();
-  });
-  bench("uncompiled_validate_nested_arr_u32_1024", 200, || {
-    black_box(nested_arr_union32_schema.validate(black_box(&nested_arr_1024_val))).unwrap();
-  });
+  let union32 = tagged_union(32, "kind", "u", 10_000, false);
+  let nu32_s = SchemaType::object().required_field("items", SchemaType::array(union32.clone()).build()).build();
+  let nu32_c = nu32_s.compile();
+  let nu32_1024 = ConfigValue::object(vec![("items".into(), u32_arr(1024))]);
+  b!(ok "compiled_validate_nested_arr_u32_1024", 1_000, nu32_c.validate(black_box(&nu32_1024)));
+  b!(ok "uncompiled_validate_nested_arr_u32_1024", 200, nu32_s.validate(black_box(&nu32_1024)));
+  let nu32_8 = ConfigValue::object(vec![("items".into(), u32_arr(8))]);
+  b!(ok "uncompiled_validate_nested_arr_u32_8", 20_000, nu32_s.validate(black_box(&nu32_8)));
 
-  let nested_arr_small_8_val = ConfigValue::object(vec![(
-    "items".into(),
-    ConfigValue::Array((0..8).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect()),
-  )]);
-  bench("uncompiled_validate_nested_arr_u32_8", 20_000, || {
-    black_box(nested_arr_union32_schema.validate(black_box(&nested_arr_small_8_val))).unwrap();
-  });
+  let enum256_s = SchemaType::one_of((0..256).map(|i| format!("option_{i:03}")));
+  let enum256_c = enum256_s.compile();
+  let enum256_v = ConfigValue::String("option_241".into());
+  b!(ok "compiled_validate_str_enum_256", 500_000, enum256_c.validate(black_box(&enum256_v)));
+  b!(ok "uncompiled_validate_str_enum_256", 100_000, enum256_s.validate(black_box(&enum256_v)));
 
-  let enum256_schema = SchemaType::one_of((0..256).map(|i| format!("option_{i:03}")));
-  let enum256_compiled = enum256_schema.compile();
-  let enum256_val = ConfigValue::String("option_241".into());
-  bench("compiled_validate_str_enum_256", 500_000, || {
-    black_box(enum256_compiled.validate(black_box(&enum256_val))).unwrap();
-  });
-  bench("uncompiled_validate_str_enum_256", 100_000, || {
-    black_box(enum256_schema.validate(black_box(&enum256_val))).unwrap();
-  });
+  let arr_u32_s = SchemaType::array(union32).build();
+  let arr_u32_c = arr_u32_s.compile();
+  let arr_u32_v = u32_arr(256);
+  b!(ok "compiled_resolve_arr_u32_256_no_defs", 2_000, arr_u32_c.resolve(black_box(&arr_u32_v)));
+  b!(ok "uncompiled_resolve_arr_u32_256_no_defs", 500, arr_u32_s.resolve(black_box(&arr_u32_v)));
 
-  let arr_u32_schema = SchemaType::array(union32).build();
-  let arr_u32_compiled = arr_u32_schema.compile();
-  let arr_u32_256_val =
-    ConfigValue::Array((0..256).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect());
-  bench("compiled_resolve_arr_u32_256_no_defs", 2_000, || {
-    black_box(arr_u32_compiled.resolve(black_box(&arr_u32_256_val))).unwrap();
-  });
-  bench("uncompiled_resolve_arr_u32_256_no_defs", 500, || {
-    black_box(arr_u32_schema.resolve(black_box(&arr_u32_256_val))).unwrap();
-  });
-
-  // 19-20: JSON Schema import & emission
   #[cfg(feature = "json-schema-import")]
   {
-    let json_schema_doc = make_json_schema_with_refs();
-    bench("schema_from_json_schema_refs", 5_000, || {
-      black_box(SchemaType::from_json_schema(black_box(&json_schema_doc))).unwrap();
-    });
+    let doc = make_json_schema_with_refs();
+    b!(ok "schema_from_json_schema_refs", 5_000, SchemaType::from_json_schema(black_box(&doc)));
   }
-  bench("schema_to_json_schema_rich", 5_000, || {
-    black_box(rich_schema.to_json_schema(Some("Rich"), Some("Benchmark schema")));
-  });
+  b!("schema_to_json_schema_rich", 5_000, rich_schema.to_json_schema(Some("Rich"), Some("Benchmark schema")));
 }

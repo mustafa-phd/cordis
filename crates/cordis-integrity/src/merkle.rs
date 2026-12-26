@@ -27,8 +27,7 @@ pub const fn merkle_empty_root() -> Blake3Hash {
 /// Domain-separated RFC 9162 leaf hash (`BLAKE3(0x00 || entry_hash)`).
 #[inline]
 pub fn merkle_leaf_hash(entry_hash: &Blake3Hash) -> Blake3Hash {
-  let mut buf = [0u8; 1 + BLAKE3_HASH_LEN];
-  buf[0] = MERKLE_LEAF_PREFIX;
+  let mut buf = [MERKLE_LEAF_PREFIX; 1 + BLAKE3_HASH_LEN];
   buf[1..].copy_from_slice(entry_hash.as_bytes());
   blake3_hash(&buf)
 }
@@ -36,8 +35,7 @@ pub fn merkle_leaf_hash(entry_hash: &Blake3Hash) -> Blake3Hash {
 /// Domain-separated RFC 9162 interior node hash (`BLAKE3(0x01 || left || right)`).
 #[inline]
 pub fn merkle_node_hash(left: &Blake3Hash, right: &Blake3Hash) -> Blake3Hash {
-  let mut buf = [0u8; 1 + 2 * BLAKE3_HASH_LEN];
-  buf[0] = MERKLE_NODE_PREFIX;
+  let mut buf = [MERKLE_NODE_PREFIX; 1 + 2 * BLAKE3_HASH_LEN];
   buf[1..1 + BLAKE3_HASH_LEN].copy_from_slice(left.as_bytes());
   buf[1 + BLAKE3_HASH_LEN..].copy_from_slice(right.as_bytes());
   blake3_hash(&buf)
@@ -48,6 +46,12 @@ pub fn merkle_node_hash(left: &Blake3Hash, right: &Blake3Hash) -> Blake3Hash {
 #[inline]
 pub(crate) const fn largest_power_of_two_less_than(n: u64) -> u64 {
   1u64 << (63 - (n - 1).leading_zeros())
+}
+
+#[inline]
+fn fold_peaks(peaks: &[Blake3Hash]) -> Option<Blake3Hash> {
+  let (&last, init) = peaks.split_last()?;
+  Some(init.iter().rev().fold(last, |acc, left| merkle_node_hash(left, &acc)))
 }
 
 /// Compact O(log N) append-only BLAKE3 Merkle frontier storing at most 64 subtree peaks.
@@ -61,7 +65,6 @@ impl MerkleFrontier {
   pub const fn new() -> Self {
     Self { size: 0, peaks: Vec::new() }
   }
-
   #[cfg(feature = "ledger")]
   pub(crate) fn from_parts(size: u64, peaks: Vec<Blake3Hash>) -> Result<Self, IntegrityError> {
     let expected = size.count_ones() as usize;
@@ -70,27 +73,21 @@ impl MerkleFrontier {
     }
     Ok(Self { size, peaks })
   }
-
   #[inline]
   pub const fn len(&self) -> u64 {
     self.size
   }
-
   #[inline]
   pub const fn is_empty(&self) -> bool {
     self.size == 0
   }
-
   #[inline]
   pub fn peaks(&self) -> &[Blake3Hash] {
     &self.peaks
   }
-
-  /// Appends `entry_hash` as the next leaf in amortized O(1) time and O(log N) space.
   pub fn push(&mut self, entry_hash: &Blake3Hash) {
     self.push_leaf_hash(merkle_leaf_hash(entry_hash));
   }
-
   #[inline]
   pub(crate) fn push_leaf_hash(&mut self, mut cur: Blake3Hash) {
     let mut s = self.size;
@@ -103,29 +100,17 @@ impl MerkleFrontier {
     self.peaks.push(cur);
     self.size += 1;
   }
-
-  /// Computes the RFC 9162 Merkle tree head over all pushed leaves in O(log N) time.
   pub fn root(&self) -> Blake3Hash {
-    let Some((&last, init)) = self.peaks.split_last() else {
-      return merkle_empty_root();
-    };
-    init.iter().rev().fold(last, |acc, left| merkle_node_hash(left, &acc))
+    fold_peaks(&self.peaks).unwrap_or_else(merkle_empty_root)
   }
-
-  /// Returns `MTH([lo, hi))` if `[lo, hi)` aligns with peaks inside this prefix (`hi <= self.size`).
   #[cfg(feature = "ledger")]
   pub(crate) fn subtree_hash(&self, lo: u64, hi: u64) -> Option<Blake3Hash> {
     if lo >= hi || hi > self.size {
       return None;
     }
-    let mut pos = 0u64;
-    let mut start_idx = None;
-    let mut end_idx = None;
-    let mut rem = self.size;
-    let mut idx = 0usize;
+    let (mut pos, mut rem, mut idx, mut start_idx, mut end_idx) = (0u64, self.size, 0usize, None, None);
     while rem != 0 {
-      let shift = 63 - rem.leading_zeros();
-      let span = 1u64 << shift;
+      let span = 1u64 << (63 - rem.leading_zeros());
       if pos == lo {
         start_idx = Some(idx);
       }
@@ -137,10 +122,7 @@ impl MerkleFrontier {
       }
       rem ^= span;
     }
-    let (s, e) = (start_idx?, end_idx?);
-    let slice = self.peaks.get(s..e)?;
-    let (&last, init) = slice.split_last()?;
-    Some(init.iter().rev().fold(last, |acc, left| merkle_node_hash(left, &acc)))
+    fold_peaks(self.peaks.get(start_idx?..end_idx?)?)
   }
 }
 
@@ -152,12 +134,35 @@ pub struct MerkleInclusionProof {
   #[serde(deserialize_with = "de_bounded_proof_hashes")]
   pub hashes: Vec<Blake3Hash>,
 }
-
 impl MerkleInclusionProof {
-  /// Verifies that `entry_hash` is included at `self.leaf_index` under `root` in O(log N) time.
   pub fn verify_inclusion(&self, entry_hash: &Blake3Hash, root: &Blake3Hash) -> Result<(), IntegrityError> {
     verify_inclusion(self, entry_hash, root)
   }
+}
+
+#[inline]
+fn check_merkle_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash) -> Result<(), IntegrityError> {
+  (expected == actual).then_some(()).ok_or_else(|| IntegrityError::DigestMismatch { label: label.into(), expected, actual })
+}
+
+#[inline]
+fn advance_rfc9162(fn_idx: &mut u64, sn: &mut u64, hashes: &[Blake3Hash], mut step: impl FnMut(&Blake3Hash, bool)) -> Result<(), IntegrityError> {
+  for h in hashes {
+    if *sn == 0 {
+      return Err(IntegrityError::VerificationFailed);
+    }
+    let is_left = (*fn_idx & 1) == 1 || *fn_idx == *sn;
+    step(h, is_left);
+    if is_left {
+      while (*fn_idx & 1) == 0 && *fn_idx != 0 {
+        *fn_idx >>= 1;
+        *sn >>= 1;
+      }
+    }
+    *fn_idx >>= 1;
+    *sn >>= 1;
+  }
+  (*sn == 0).then_some(()).ok_or(IntegrityError::VerificationFailed)
 }
 
 /// Verifies an RFC 9162 [`MerkleInclusionProof`] against `entry_hash` and `root`.
@@ -168,32 +173,9 @@ pub fn verify_inclusion(proof: &MerkleInclusionProof, entry_hash: &Blake3Hash, r
   if proof.hashes.len() > MAX_MERKLE_PROOF_LEN {
     return Err(IntegrityError::VerificationFailed);
   }
-  let mut fn_idx = proof.leaf_index;
-  let mut sn = proof.tree_size - 1;
-  let mut r = merkle_leaf_hash(entry_hash);
-  for p in &proof.hashes {
-    if sn == 0 {
-      return Err(IntegrityError::VerificationFailed);
-    }
-    if (fn_idx & 1) == 1 || fn_idx == sn {
-      r = merkle_node_hash(p, &r);
-      while (fn_idx & 1) == 0 && fn_idx != 0 {
-        fn_idx >>= 1;
-        sn >>= 1;
-      }
-    } else {
-      r = merkle_node_hash(&r, p);
-    }
-    fn_idx >>= 1;
-    sn >>= 1;
-  }
-  if sn != 0 {
-    return Err(IntegrityError::VerificationFailed);
-  }
-  if r != *root {
-    return Err(IntegrityError::DigestMismatch { label: "merkle inclusion proof".into(), expected: *root, actual: r });
-  }
-  Ok(())
+  let (mut fn_idx, mut sn, mut r) = (proof.leaf_index, proof.tree_size - 1, merkle_leaf_hash(entry_hash));
+  advance_rfc9162(&mut fn_idx, &mut sn, &proof.hashes, |p, left| r = if left { merkle_node_hash(p, &r) } else { merkle_node_hash(&r, p) })?;
+  check_merkle_digest("merkle inclusion proof", *root, r)
 }
 
 /// Compact RFC 9162 Merkle consistency proof authenticating append-only growth from `old_size` to `new_size`.
@@ -204,9 +186,7 @@ pub struct MerkleConsistencyProof {
   #[serde(deserialize_with = "de_bounded_proof_hashes")]
   pub hashes: Vec<Blake3Hash>,
 }
-
 impl MerkleConsistencyProof {
-  /// Verifies that `new_root` (`self.new_size`) is an append-only extension of `old_root` (`self.old_size`).
   pub fn verify_consistency(&self, old_root: &Blake3Hash, new_root: &Blake3Hash) -> Result<(), IntegrityError> {
     verify_consistency(self, old_root, new_root)
   }
@@ -224,12 +204,9 @@ pub fn verify_consistency(proof: &MerkleConsistencyProof, old_root: &Blake3Hash,
     if !proof.hashes.is_empty() {
       return Err(IntegrityError::VerificationFailed);
     }
-    let empty = merkle_empty_root();
-    if *old_root != empty {
-      return Err(IntegrityError::DigestMismatch { label: "merkle consistency old root".into(), expected: empty, actual: *old_root });
-    }
-    if proof.new_size == 0 && *new_root != empty {
-      return Err(IntegrityError::DigestMismatch { label: "merkle consistency new root".into(), expected: empty, actual: *new_root });
+    check_merkle_digest("merkle consistency old root", merkle_empty_root(), *old_root)?;
+    if proof.new_size == 0 {
+      check_merkle_digest("merkle consistency new root", merkle_empty_root(), *new_root)?;
     }
     return Ok(());
   }
@@ -237,13 +214,9 @@ pub fn verify_consistency(proof: &MerkleConsistencyProof, old_root: &Blake3Hash,
     if !proof.hashes.is_empty() {
       return Err(IntegrityError::VerificationFailed);
     }
-    if *old_root != *new_root {
-      return Err(IntegrityError::DigestMismatch { label: "merkle consistency root".into(), expected: *old_root, actual: *new_root });
-    }
-    return Ok(());
+    return check_merkle_digest("merkle consistency root", *old_root, *new_root);
   }
-  let mut fn_idx = proof.old_size - 1;
-  let mut sn = proof.new_size - 1;
+  let (mut fn_idx, mut sn) = (proof.old_size - 1, proof.new_size - 1);
   while (fn_idx & 1) == 1 {
     fn_idx >>= 1;
     sn >>= 1;
@@ -251,38 +224,18 @@ pub fn verify_consistency(proof: &MerkleConsistencyProof, old_root: &Blake3Hash,
   let (first, rest) = if proof.old_size.is_power_of_two() {
     (*old_root, proof.hashes.as_slice())
   } else {
-    let Some((&head, tail)) = proof.hashes.split_first() else {
-      return Err(IntegrityError::VerificationFailed);
-    };
+    let (&head, tail) = proof.hashes.split_first().ok_or(IntegrityError::VerificationFailed)?;
     (head, tail)
   };
-  let mut fr = first;
-  let mut sr = first;
-  for c in rest {
-    if sn == 0 {
-      return Err(IntegrityError::VerificationFailed);
-    }
-    if (fn_idx & 1) == 1 || fn_idx == sn {
+  let (mut fr, mut sr) = (first, first);
+  advance_rfc9162(&mut fn_idx, &mut sn, rest, |c, left| {
+    if left {
       fr = merkle_node_hash(c, &fr);
       sr = merkle_node_hash(c, &sr);
-      while (fn_idx & 1) == 0 && fn_idx != 0 {
-        fn_idx >>= 1;
-        sn >>= 1;
-      }
     } else {
       sr = merkle_node_hash(&sr, c);
     }
-    fn_idx >>= 1;
-    sn >>= 1;
-  }
-  if sn != 0 {
-    return Err(IntegrityError::VerificationFailed);
-  }
-  if fr != *old_root {
-    return Err(IntegrityError::DigestMismatch { label: "merkle consistency old root".into(), expected: *old_root, actual: fr });
-  }
-  if sr != *new_root {
-    return Err(IntegrityError::DigestMismatch { label: "merkle consistency new root".into(), expected: *new_root, actual: sr });
-  }
-  Ok(())
+  })?;
+  check_merkle_digest("merkle consistency old root", *old_root, fr)?;
+  check_merkle_digest("merkle consistency new root", *new_root, sr)
 }

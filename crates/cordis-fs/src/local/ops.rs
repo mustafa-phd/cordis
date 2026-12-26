@@ -48,6 +48,15 @@ fn check_preopen_type(is_file: bool, is_dir: bool, url: &Url, im: Option<&str>) 
     _ => Ok(()),
   }
 }
+fn verify_opened_file(file: std::fs::File, url: &Url, op: Op, im: Option<&str>) -> FsResult<(std::fs::File, Metadata)> {
+  let meta = file.metadata().map_err(|e| io_err(e, url, op))?;
+  check_preopen_type(meta.is_file(), meta.is_dir(), url, im)?;
+  if let Some(exp) = im {
+    let ver = to_version(&meta);
+    ensure(ver == exp, || mismatch(url, exp, &format!("version {ver:?}")))?;
+  }
+  Ok((file, meta))
+}
 pub(super) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, s: SafeOpenOptions, im: Option<&str>) -> FsResult<(std::fs::File, Metadata)> {
   #[cfg(unix)]
   if let Some(rp) = root
@@ -57,19 +66,8 @@ pub(super) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCa
     && let Ok(vd) = get_or_open_root(Some(c), rp, url, op)
   {
     match vd.dir.open_with(&*rel, &s.to_cap_options(false)) {
-      Ok(f) => {
-        let file = f.into_std();
-        let meta = file.metadata().map_err(|e| io_err(e, url, op))?;
-        check_preopen_type(meta.is_file(), meta.is_dir(), url, im)?;
-        if let Some(exp) = im {
-          let ver = to_version(&meta);
-          ensure(ver == exp, || mismatch(url, exp, &format!("version {ver:?}")))?;
-        }
-        return Ok((file, meta));
-      }
-      Err(e) if !is_escape_err(&e) && e.raw_os_error() != Some(libc::ENXIO) && !(s.create_new && e.kind() == ErrorKind::AlreadyExists) => {
-        return Err(map_open_err(e, url, op, im, true));
-      }
+      Ok(f) => return verify_opened_file(f.into_std(), url, op, im),
+      Err(e) if !is_escape_err(&e) && e.raw_os_error() != Some(libc::ENXIO) && !(s.create_new && e.kind() == ErrorKind::AlreadyExists) => return Err(map_open_err(e, url, op, im, true)),
       Err(_) => {}
     }
   }
@@ -111,13 +109,7 @@ pub(super) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCa
       return Err(map_open_err(e, url, op, im, is_conf));
     }
   };
-  let meta = file.metadata().map_err(|e| io_err(e, url, op))?;
-  check_preopen_type(meta.is_file(), meta.is_dir(), url, im)?;
-  if let Some(exp) = im {
-    let ver = to_version(&meta);
-    ensure(ver == exp, || mismatch(url, exp, &format!("version {ver:?}")))?;
-  }
-  Ok((file, meta))
+  verify_opened_file(file, url, op, im)
 }
 pub(super) fn stat_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, follow: bool, trail: bool, url: &Url) -> FsResult<Stats> {
   let fl = follow || trail;
@@ -368,14 +360,62 @@ pub(super) fn read_dir_batch(iter: &mut cap_std::fs::ReadDir, is_conf: bool, url
   (out, false)
 }
 
+#[inline(always)]
+fn read_loop(dst: &mut [u8], url: &Url, mut f: impl FnMut(&mut [u8], usize) -> FsResult<io::Result<usize>>) -> FsResult<usize> {
+  let mut filled = 0;
+  while filled < dst.len() {
+    match f(&mut dst[filled..], filled)? {
+      Ok(0) => break,
+      Ok(n) => filled += n,
+      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+      Err(e) => return Err(io_err(e, url, Op::Read)),
+    }
+  }
+  Ok(filled)
+}
+
+#[inline(always)]
+fn write_all_loop(data: &[u8], url: &Url, mut f: impl FnMut(&[u8], usize) -> FsResult<io::Result<usize>>) -> FsResult<usize> {
+  let mut written = 0;
+  while written < data.len() {
+    match f(&data[written..], written)? {
+      Ok(0) => return Err(io_err(io::Error::new(ErrorKind::WriteZero, "failed to write whole buffer"), url, Op::Mut)),
+      Ok(n) => written += n,
+      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+      Err(e) => return Err(io_err(e, url, Op::Mut)),
+    }
+  }
+  Ok(written)
+}
+
+#[inline]
+fn read_chunk_with(to_read: usize, f: impl FnOnce(&mut [u8]) -> FsResult<usize>) -> FsResult<Vec<u8>> {
+  if to_read == 0 {
+    return Ok(Vec::new());
+  }
+  if to_read <= SMALL_READ_STACK {
+    let mut stack = [0u8; SMALL_READ_STACK];
+    let filled = f(&mut stack[..to_read])?;
+    return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
+  }
+  let mut buf = vec![0u8; to_read];
+  let filled = f(&mut buf)?;
+  buf.truncate(filled);
+  Ok(buf)
+}
+
+#[inline]
+fn read_into_buf(sf: &mut std::fs::File, dst: &mut [u8], url: &Url) -> FsResult<usize> {
+  read_loop(dst, url, |slice, _| Ok(sf.read(slice)))
+}
+
 pub(super) fn read_to_eof_std(sf: &mut std::fs::File, size_hint: u64, url: &Url) -> FsResult<Vec<u8>> {
   let mut buf = if size_hint == 0 {
-    let mut stack = [0u8; SMALL_READ_STACK];
-    let filled = read_into_buf(sf, &mut stack, url)?;
-    if filled < SMALL_READ_STACK {
-      return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
+    let v = read_chunk_with(SMALL_READ_STACK, |dst| read_into_buf(sf, dst, url))?;
+    if v.len() < SMALL_READ_STACK {
+      return Ok(v);
     }
-    stack.to_vec()
+    v
   } else {
     let cap = usize::try_from(size_hint).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| fserr(FsErrorCode::Unknown, url, format!("file size {size_hint} exceeds addressable memory")))?;
     let mut buf = Vec::new();
@@ -410,113 +450,59 @@ pub(super) fn initial_read_len(meta_len: u64, start: u64, rem: Option<u64>) -> u
   }
 }
 
-#[inline]
-fn read_into_buf(sf: &mut std::fs::File, dst: &mut [u8], url: &Url) -> FsResult<usize> {
-  let mut filled = 0;
-  while filled < dst.len() {
-    match sf.read(&mut dst[filled..]) {
-      Ok(0) => break,
-      Ok(n) => filled += n,
-      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-      Err(e) => return Err(io_err(e, url, Op::Read)),
-    }
-  }
-  Ok(filled)
-}
-
 pub(super) fn read_chunk_std(sf: &mut std::fs::File, to_read: usize, url: &Url) -> FsResult<Vec<u8>> {
-  if to_read == 0 {
-    return Ok(Vec::new());
-  }
-  if to_read <= SMALL_READ_STACK {
-    let mut stack = [0u8; SMALL_READ_STACK];
-    let filled = read_into_buf(sf, &mut stack[..to_read], url)?;
-    return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
-  }
-  let mut buf = vec![0u8; to_read];
-  let filled = read_into_buf(sf, &mut buf, url)?;
-  buf.truncate(filled);
-  Ok(buf)
+  read_chunk_with(to_read, |dst| read_into_buf(sf, dst, url))
 }
 
-#[inline]
-fn read_at_file(file: &std::fs::File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::FileExt as _;
-    file.read_at(dst, offset)
-  }
-  #[cfg(windows)]
-  {
-    use std::os::windows::fs::FileExt as _;
-    file.seek_read(dst, offset)
-  }
-  #[cfg(not(any(unix, windows)))]
-  {
-    let _ = (file, dst, offset);
-    Err(io::Error::new(ErrorKind::Unsupported, "positional read unsupported"))
-  }
+macro_rules! impl_pos_io {
+  ($fn_name:ident, $buf_ty:ty, $unix:ident, $win:ident, $what:literal) => {
+    #[inline]
+    fn $fn_name(file: &std::fs::File, buf: $buf_ty, offset: u64) -> io::Result<usize> {
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::FileExt as _;
+        file.$unix(buf, offset)
+      }
+      #[cfg(windows)]
+      {
+        use std::os::windows::fs::FileExt as _;
+        file.$win(buf, offset)
+      }
+      #[cfg(not(any(unix, windows)))]
+      {
+        let _ = (file, buf, offset);
+        Err(io::Error::new(ErrorKind::Unsupported, concat!("positional ", $what, " unsupported")))
+      }
+    }
+  };
 }
-
-#[inline]
-fn write_at_file(file: &std::fs::File, src: &[u8], offset: u64) -> io::Result<usize> {
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::FileExt as _;
-    file.write_at(src, offset)
-  }
-  #[cfg(windows)]
-  {
-    use std::os::windows::fs::FileExt as _;
-    file.seek_write(src, offset)
-  }
-  #[cfg(not(any(unix, windows)))]
-  {
-    let _ = (file, src, offset);
-    Err(io::Error::new(ErrorKind::Unsupported, "positional write unsupported"))
-  }
-}
+impl_pos_io!(read_at_file, &mut [u8], read_at, seek_read, "read");
+impl_pos_io!(write_at_file, &[u8], write_at, seek_write, "write");
 
 fn read_at_buf(file: &std::fs::File, offset: u64, dst: &mut [u8], url: &Url) -> FsResult<usize> {
-  let mut filled = 0;
-  while filled < dst.len() {
-    let off = offset.checked_add(filled as u64).ok_or_else(|| inv(url, "read offset overflow"))?;
-    match read_at_file(file, &mut dst[filled..], off) {
-      Ok(0) => break,
-      Ok(n) => filled += n,
-      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-      Err(e) => return Err(io_err(e, url, Op::Read)),
-    }
-  }
-  Ok(filled)
+  read_loop(dst, url, |slice, done| {
+    let off = offset.checked_add(done as u64).ok_or_else(|| inv(url, "read offset overflow"))?;
+    Ok(read_at_file(file, slice, off))
+  })
 }
 
 fn write_at_all(file: &std::fs::File, offset: u64, data: &[u8], url: &Url) -> FsResult<usize> {
-  let mut written = 0;
-  while written < data.len() {
-    let off = offset.checked_add(written as u64).ok_or_else(|| inv(url, "write offset overflow"))?;
-    match write_at_file(file, &data[written..], off) {
-      Ok(0) => return Err(io_err(io::Error::new(ErrorKind::WriteZero, "failed to write whole buffer"), url, Op::Mut)),
-      Ok(n) => written += n,
-      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-      Err(e) => return Err(io_err(e, url, Op::Mut)),
-    }
-  }
-  Ok(written)
+  write_all_loop(data, url, |slice, done| {
+    let off = offset.checked_add(done as u64).ok_or_else(|| inv(url, "write offset overflow"))?;
+    Ok(write_at_file(file, slice, off))
+  })
 }
 
 fn write_append_all(file: &std::fs::File, data: &[u8], url: &Url) -> FsResult<usize> {
   use std::io::Write as _;
-  let mut written = 0;
-  while written < data.len() {
-    match (&*file).write(&data[written..]) {
-      Ok(0) => return Err(io_err(io::Error::new(ErrorKind::WriteZero, "failed to write whole buffer"), url, Op::Mut)),
-      Ok(n) => written += n,
-      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-      Err(e) => return Err(io_err(e, url, Op::Mut)),
-    }
+  write_all_loop(data, url, |slice, _| Ok((&*file).write(slice)))
+}
+
+fn map_try_lock_err(e: std::fs::TryLockError, url: &Url) -> FsError {
+  match e {
+    std::fs::TryLockError::WouldBlock => fserr(FsErrorCode::Busy, url, "file is locked"),
+    std::fs::TryLockError::Error(io) => io_err(io, url, Op::Mut),
   }
-  Ok(written)
 }
 
 pub(super) struct LocalFileHandle {
@@ -533,14 +519,9 @@ impl LocalFileHandle {
   fn get_file(&self) -> FsResult<Arc<std::fs::File>> {
     lock_read(&self.file).as_ref().map(Arc::clone).ok_or_else(|| inv(&self.url, "file handle is closed"))
   }
-  fn get_file_read(&self) -> FsResult<Arc<std::fs::File>> {
+  fn get_file_for(&self, allowed: bool, what: &str) -> FsResult<Arc<std::fs::File>> {
     let file = self.get_file()?;
-    ensure(self.can_read, || fserr(FsErrorCode::PermissionDenied, &self.url, "file handle not opened for reading"))?;
-    Ok(file)
-  }
-  fn get_file_write(&self) -> FsResult<Arc<std::fs::File>> {
-    let file = self.get_file()?;
-    ensure(self.can_write, || fserr(FsErrorCode::PermissionDenied, &self.url, "file handle not opened for writing"))?;
+    ensure(allowed, || fserr(FsErrorCode::PermissionDenied, &self.url, format!("file handle not opened for {what}")))?;
     Ok(file)
   }
   fn run_with<T: Send + 'static>(&self, res: FsResult<Arc<std::fs::File>>, f: impl FnOnce(Arc<std::fs::File>, Url) -> FsResult<T> + Send + 'static) -> BoxFuture<'_, FsResult<T>> {
@@ -556,7 +537,7 @@ impl LocalFileHandle {
 }
 impl FileHandle for LocalFileHandle {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
-    let file_res = self.get_file_read();
+    let file_res = self.get_file_for(self.can_read, "reading");
     if len == 0 {
       return Box::pin(std::future::ready(file_res.map(|_| Vec::new())));
     }
@@ -567,34 +548,18 @@ impl FileHandle for LocalFileHandle {
     self.run_with(file_res, move |file, url| {
       let max_len = len.min(MAX_READ_AT_LEN);
       if max_len <= SMALL_READ_STACK {
-        let mut stack = [0u8; SMALL_READ_STACK];
-        let filled = read_at_buf(&file, offset, &mut stack[..max_len], &url)?;
-        return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
+        return read_chunk_with(max_len, |dst| read_at_buf(&file, offset, dst, &url));
       }
       let meta_hint = file.metadata().ok().map_or(0, |m| m.len()).saturating_sub(offset);
       let first_cap = if meta_hint == 0 { SMALL_READ_STACK.min(max_len) } else { usize::try_from(meta_hint).unwrap_or(max_len).saturating_add(1).min(max_len) };
-      let mut out = if first_cap <= SMALL_READ_STACK {
-        let mut stack = [0u8; SMALL_READ_STACK];
-        let filled = read_at_buf(&file, offset, &mut stack[..first_cap], &url)?;
-        if filled < first_cap {
-          return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
-        }
-        stack[..filled].to_vec()
-      } else {
-        let mut buf = vec![0u8; first_cap];
-        let filled = read_at_buf(&file, offset, &mut buf, &url)?;
-        buf.truncate(filled);
-        if filled < first_cap {
-          return Ok(buf);
-        }
-        buf
-      };
+      let mut out = read_chunk_with(first_cap, |dst| read_at_buf(&file, offset, dst, &url))?;
+      if out.len() < first_cap {
+        return Ok(out);
+      }
       let mut chunk = SMALL_READ_STACK.max(CHUNK.min(max_len - out.len()));
       while out.len() < max_len {
         let want = (max_len - out.len()).min(chunk);
-        let Some(cur_off) = offset.checked_add(out.len() as u64) else {
-          break;
-        };
+        let Some(cur_off) = offset.checked_add(out.len() as u64) else { break };
         #[cfg(unix)]
         if cur_off > i64::MAX as u64 {
           break;
@@ -612,7 +577,7 @@ impl FileHandle for LocalFileHandle {
     })
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
-    let file_res = self.get_file_write();
+    let file_res = self.get_file_for(self.can_write, "writing");
     if data.is_empty() {
       return Box::pin(std::future::ready(file_res.map(|_| 0)));
     }
@@ -620,7 +585,7 @@ impl FileHandle for LocalFileHandle {
     self.run_with(file_res, move |file, url| if append { write_append_all(&file, &data, &url) } else { write_at_all(&file, offset, &data, &url) })
   }
   fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
-    self.run_with(self.get_file_write(), move |file, url| file.set_len(len).map_err(|e| io_err(e, &url, Op::Mut)))
+    self.run_with(self.get_file_for(self.can_write, "writing"), move |file, url| file.set_len(len).map_err(|e| io_err(e, &url, Op::Mut)))
   }
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
     self.run_file(move |file, url| file.metadata().map(|m| std_to_stats(&m)).map_err(|e| io_err(e, &url, Op::Read)))
@@ -630,6 +595,21 @@ impl FileHandle for LocalFileHandle {
   }
   fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
     self.run_file(move |file, url| file.sync_all().map_err(|e| io_err(e, &url, Op::Mut)))
+  }
+  fn lock(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.lock().map_err(|e| io_err(e, &url, Op::Mut)))
+  }
+  fn lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.lock_shared().map_err(|e| io_err(e, &url, Op::Mut)))
+  }
+  fn try_lock(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.try_lock().map_err(|e| map_try_lock_err(e, &url)))
+  }
+  fn try_lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.try_lock_shared().map_err(|e| map_try_lock_err(e, &url)))
+  }
+  fn unlock(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.unlock().map_err(|e| io_err(e, &url, Op::Mut)))
   }
   fn close(&self) -> BoxFuture<'_, FsResult<()>> {
     let taken = lock_write(&self.file).take();
@@ -837,22 +817,14 @@ fn read_opened_file(mut file: std::fs::File, canonical: Url, inline_limit: usize
   let cap_plus_one = inline_limit.saturating_add(1);
   let first_cap = if meta.len() == 0 { cap_plus_one.min(SMALL_READ_STACK) } else { usize::try_from(meta.len()).unwrap_or(inline_limit).saturating_add(1).min(cap_plus_one) };
   let mut buf = read_chunk_std(&mut file, first_cap, &canonical)?;
-  if buf.len() < first_cap {
-    return Ok(ResolveAndOpenResult { url: canonical, stats, body: OpenedBody::Inline(buf) });
+  if buf.len() == first_cap && buf.len() <= inline_limit {
+    let more_cap = cap_plus_one.saturating_sub(buf.len());
+    if more_cap > 0 {
+      buf.extend_from_slice(&read_chunk_std(&mut file, more_cap, &canonical)?);
+    }
   }
-  if buf.len() > inline_limit {
-    return Ok(ResolveAndOpenResult { url: canonical.clone(), stats, body: OpenedBody::Stream(stream_from_file(file, Some(buf), None, canonical)) });
-  }
-  let more_cap = cap_plus_one.saturating_sub(buf.len());
-  if more_cap > 0 {
-    let tail = read_chunk_std(&mut file, more_cap, &canonical)?;
-    buf.extend_from_slice(&tail);
-  }
-  if buf.len() <= inline_limit {
-    Ok(ResolveAndOpenResult { url: canonical, stats, body: OpenedBody::Inline(buf) })
-  } else {
-    Ok(ResolveAndOpenResult { url: canonical.clone(), stats, body: OpenedBody::Stream(stream_from_file(file, Some(buf), None, canonical)) })
-  }
+  let body = if buf.len() <= inline_limit { OpenedBody::Inline(buf) } else { OpenedBody::Stream(stream_from_file(file, Some(buf), None, canonical.clone())) };
+  Ok(ResolveAndOpenResult { url: canonical, stats, body })
 }
 
 pub(super) fn resolve_and_open_with_root(
@@ -1008,38 +980,24 @@ impl LocalWalkState {
       }
     }
     let mut entries = Vec::new();
+    macro_rules! collect_entries {
+      ($iter:expr, $conf:expr) => {
+        for raw in $iter {
+          let ent = raw.map_err(|e| err_for($conf, e, &self.root_url, Op::Other))?;
+          let ft = ent.file_type().map_err(|e| err_for($conf, e, &self.root_url, Op::Other))?;
+          entries.push(DirEntry { name: decode_os(&ent.file_name(), &self.root_url)?, entry_type: entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()) });
+        }
+      };
+    }
     match &self.root {
-      WalkRoot::Confined { vd } => {
-        let rd = if frame.dir.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(&frame.dir) };
-        match rd {
-          Ok(iter) => {
-            for raw in iter {
-              let ent = raw.map_err(|e| err_for(true, e, &self.root_url, Op::Other))?;
-              let ft = ent.file_type().map_err(|e| err_for(true, e, &self.root_url, Op::Other))?;
-              let name = decode_os(&ent.file_name(), &self.root_url)?;
-              entries.push(DirEntry { name, entry_type: entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()) });
-            }
-          }
-          Err(e) => {
-            let fe = err_for(true, e, &self.root_url, Op::Other);
-            if fe.code == FsErrorCode::InterceptDenied {
-              return Ok(None);
-            }
-            return Err(fe);
-          }
+      WalkRoot::Confined { vd } => match if frame.dir.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(&frame.dir) } {
+        Ok(iter) => collect_entries!(iter, true),
+        Err(e) => {
+          let fe = err_for(true, e, &self.root_url, Op::Other);
+          return if fe.code == FsErrorCode::InterceptDenied { Ok(None) } else { Err(fe) };
         }
-      }
-      WalkRoot::Unconfined => match std::fs::read_dir(&frame.dir) {
-        Ok(iter) => {
-          for raw in iter {
-            let ent = raw.map_err(|e| io_err(e, &self.root_url, Op::Other))?;
-            let ft = ent.file_type().map_err(|e| io_err(e, &self.root_url, Op::Other))?;
-            let name = decode_os(&ent.file_name(), &self.root_url)?;
-            entries.push(DirEntry { name, entry_type: entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()) });
-          }
-        }
-        Err(e) => return Err(io_err(e, &self.root_url, Op::Other)),
       },
+      WalkRoot::Unconfined => collect_entries!(std::fs::read_dir(&frame.dir).map_err(|e| io_err(e, &self.root_url, Op::Other))?, false),
       WalkRoot::Uninit { .. } => return Ok(None),
     }
     Ok(Some(entries))
@@ -1146,15 +1104,12 @@ impl LocalWalkState {
       }
     }
   }
-  fn next_entry(&mut self) -> Option<FsResult<WalkEntry>> {
-    self.next_entry_inner().transpose()
-  }
 }
 
 pub(super) fn walk_next_batch(mut state: LocalWalkState, _url: &Url) -> FsResult<(VecDeque<FsResult<WalkEntry>>, Option<LocalWalkState>)> {
   let mut batch = VecDeque::with_capacity(WALK_BATCH.min(64));
   while batch.len() < WALK_BATCH {
-    match state.next_entry() {
+    match state.next_entry_inner().transpose() {
       Some(Ok(entry)) => batch.push_back(Ok(entry)),
       Some(Err(err)) => {
         batch.push_back(Err(err));

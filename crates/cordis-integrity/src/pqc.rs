@@ -59,7 +59,6 @@ fn de_fixed_bytes<'de, const N: usize, T, D: serde::Deserializer<'de>>(d: D, lab
   struct FixedVisitor<const N: usize, T>(&'static str, fn(&[u8]) -> Result<T, IntegrityError>);
   impl<'de, const N: usize, T> Visitor<'de> for FixedVisitor<N, T> {
     type Value = T;
-
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       write!(f, "{} ({N} bytes)", self.0)
     }
@@ -69,7 +68,6 @@ fn de_fixed_bytes<'de, const N: usize, T, D: serde::Deserializer<'de>>(d: D, lab
       }
       (self.1)(v).map_err(E::custom)
     }
-
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
       if let Some(hint) = seq.size_hint()
         && hint > N
@@ -110,14 +108,12 @@ macro_rules! impl_pqc_arc_bytes {
     pub struct $ty {
       bytes: Arc<[u8; $len]>,
     }
-
     impl PartialEq for $ty {
       fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.bytes, &other.bytes) || self.bytes == other.bytes
       }
     }
     impl Eq for $ty {}
-
     impl $ty {
       pub fn from_bytes(bytes: [u8; $len]) -> Self {
         Self { bytes: Arc::new(bytes) }
@@ -143,50 +139,28 @@ macro_rules! impl_pqc_arc_bytes {
 
 macro_rules! impl_pqc_public_key {
   (@common $ty:ident, $inner_struct:ident, $len:expr, $label:literal, $extra:ident: $extra_ty:ty) => {
-    struct $inner_struct {
-      $extra: $extra_ty,
-      bytes: [u8; $len],
-      key_id: Blake3Hash,
-    }
-
+    struct $inner_struct { $extra: $extra_ty, bytes: [u8; $len], key_id: Blake3Hash }
     #[derive(Clone)]
-    pub struct $ty {
-      inner: Arc<$inner_struct>,
-    }
-
+    pub struct $ty { inner: Arc<$inner_struct> }
     impl $ty {
-      fn from_parts($extra: $extra_ty, bytes: [u8; $len]) -> Self {
-        Self { inner: Arc::new($inner_struct { key_id: blake3_hash(&bytes), $extra, bytes }) }
-      }
-      pub fn as_bytes(&self) -> &[u8; $len] {
-        &self.inner.bytes
-      }
-      pub fn to_bytes(&self) -> [u8; $len] {
-        self.inner.bytes
-      }
-      pub fn key_id(&self) -> Blake3Hash {
-        self.inner.key_id
-      }
+      fn from_parts($extra: $extra_ty, bytes: [u8; $len]) -> Self { Self { inner: Arc::new($inner_struct { key_id: blake3_hash(&bytes), $extra, bytes }) } }
+      pub fn as_bytes(&self) -> &[u8; $len] { &self.inner.bytes }
+      pub fn to_bytes(&self) -> [u8; $len] { self.inner.bytes }
+      pub fn key_id(&self) -> Blake3Hash { self.inner.key_id }
     }
     impl PartialEq for $ty {
-      fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) || (self.inner.key_id == other.inner.key_id && self.inner.bytes == other.inner.bytes)
-      }
+      fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.inner, &o.inner) || (self.inner.key_id == o.inner.key_id && self.inner.bytes == o.inner.bytes) }
     }
     impl Eq for $ty {}
     impl fmt::Debug for $ty {
-      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct(stringify!($ty)).field("key_id", &self.key_id()).finish()
-      }
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct(stringify!($ty)).field("key_id", &self.key_id()).finish() }
     }
     impl_pqc_serde!($ty, $len, $label, as_bytes);
   };
   ($ty:ident, $inner_struct:ident, $raw:ty, $len:expr, $label:literal, $extra:ident: $extra_ty:ty = $init:expr) => {
     impl_pqc_public_key!(@common $ty, $inner_struct, $len, $label, $extra: $extra_ty);
     impl $ty {
-      fn from_parsed(key: $raw) -> Self {
-        Self::from_parts($init, key.into_bytes())
-      }
+      fn from_parsed(key: $raw) -> Self { Self::from_parts($init, key.into_bytes()) }
       pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
         let bytes = to_arr::<$len>(s, $label)?;
         let _ = <$raw>::try_from_bytes(bytes).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
@@ -197,10 +171,7 @@ macro_rules! impl_pqc_public_key {
   ($ty:ident, $inner_struct:ident, $raw:ty, $len:expr, $label:literal, $extra:ident: $raw_field:ty) => {
     impl_pqc_public_key!(@common $ty, $inner_struct, $len, $label, $extra: $raw_field);
     impl $ty {
-      fn from_parsed(key: $raw) -> Self {
-        let bytes = key.clone().into_bytes();
-        Self::from_parts(key, bytes)
-      }
+      fn from_parsed(key: $raw) -> Self { let bytes = key.clone().into_bytes(); Self::from_parts(key, bytes) }
       pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
         let bytes = to_arr::<$len>(s, $label)?;
         Ok(Self::from_parts(<$raw>::try_from_bytes(bytes).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?, bytes))
@@ -216,7 +187,6 @@ macro_rules! impl_pqc_secret_key {
       inner: Option<Box<$raw>>,
       public: $pub_ty,
     }
-
     impl Zeroize for $ty {
       fn zeroize(&mut self) {
         if let Some(mut sk) = self.inner.take() {
@@ -243,7 +213,6 @@ macro_rules! impl_pqc_secret_key {
       pub fn try_to_bytes(&self) -> Result<Zeroizing<[u8; $len]>, IntegrityError> {
         const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<$raw>();
-
         Ok(Zeroizing::new(self.inner()?.clone().into_bytes()))
       }
       pub fn key_id(&self) -> Blake3Hash {
@@ -266,7 +235,6 @@ macro_rules! impl_pqc_keypair {
       public: $pub_ty,
       secret: $sec_ty,
     }
-
     impl $ty {
       fn from_raw(pk: $raw_pub, sk: $raw_sec) -> Self {
         let public = $pub_ty::from_parsed(pk);
@@ -287,23 +255,12 @@ macro_rules! impl_pqc_keypair {
 }
 
 impl_pqc_arc_bytes!(MlDsa65Signature, ML_DSA_65_SIGNATURE_LEN, "ML-DSA-65 signature");
-
-impl_pqc_public_key!(
-  MlDsa65PublicKey,
-  MlDsa65PublicKeyInner,
-  ml_dsa_65::PublicKey,
-  ML_DSA_65_PUBLIC_KEY_LEN,
-  "ML-DSA-65 public key",
-  verify_cache: OnceLock<Box<ExpandedVerifyKey>> = OnceLock::new()
-);
+impl_pqc_public_key!(MlDsa65PublicKey, MlDsa65PublicKeyInner, ml_dsa_65::PublicKey, ML_DSA_65_PUBLIC_KEY_LEN, "ML-DSA-65 public key", verify_cache: OnceLock<Box<ExpandedVerifyKey>> = OnceLock::new());
 
 impl MlDsa65PublicKey {
   #[must_use]
   pub fn verify(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> bool {
-    if ctx.len() > ML_DSA_65_MAX_CONTEXT_LEN {
-      return false;
-    }
-    self.inner.verify_cache.get_or_init(|| Box::new(ExpandedVerifyKey::from_pk_bytes(&self.inner.bytes))).verify(msg, sig.as_bytes(), ctx)
+    ctx.len() <= ML_DSA_65_MAX_CONTEXT_LEN && self.inner.verify_cache.get_or_init(|| Box::new(ExpandedVerifyKey::from_pk_bytes(&self.inner.bytes))).verify(msg, sig.as_bytes(), ctx)
   }
   pub fn verify_strict(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> Result<(), IntegrityError> {
     check_pqc_ctx(ctx)?;
@@ -312,7 +269,6 @@ impl MlDsa65PublicKey {
 }
 
 impl_pqc_secret_key!(MlDsa65SecretKey, MlDsa65PublicKey, ml_dsa_65::PrivateKey, ML_DSA_65_SECRET_KEY_LEN, "ML-DSA-65 secret key has been zeroized");
-
 impl MlDsa65SecretKey {
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
     let raw = Zeroizing::new(to_arr::<ML_DSA_65_SECRET_KEY_LEN>(s, "ML-DSA-65 secret key")?);
@@ -332,7 +288,6 @@ impl MlDsa65SecretKey {
 }
 
 impl_pqc_keypair!(MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, ml_dsa_65::PublicKey, ml_dsa_65::PrivateKey, ml_dsa_65::KG, SigningFailed);
-
 impl MlDsa65Keypair {
   pub fn from_seed(seed: &[u8; ML_DSA_65_SEED_LEN]) -> Self {
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
@@ -356,41 +311,33 @@ pub struct MlKem768SessionKey([u8; ML_KEM_768_SESSION_KEY_LEN]);
 impl MlKem768SessionKey {
   fn derive_from_shared(shared: fips203::SharedSecretKey, context: &[u8]) -> Self {
     let raw = Zeroizing::new(shared.into_bytes());
-    let mut hasher = blake3::Hasher::new_derive_key(ML_KEM_768_SESSION_KEY_CONTEXT);
-    hasher.update(&raw[..]);
-    hasher.update(context);
-    Self(*hasher.finalize().as_bytes())
+    let mut h = blake3::Hasher::new_derive_key(ML_KEM_768_SESSION_KEY_CONTEXT);
+    h.update(&raw[..]).update(context);
+    Self(*h.finalize().as_bytes())
   }
   fn derive_hasher(&self, kdf_context: &str, out_len: Option<usize>, label: &[u8], context: &[u8]) -> blake3::Hasher {
-    let mut hasher = blake3::Hasher::new_derive_key(kdf_context);
-    hasher.update(&self.0);
+    let mut h = blake3::Hasher::new_derive_key(kdf_context);
+    h.update(&self.0);
     if let Some(len) = out_len {
-      hasher.update(&(len as u64).to_le_bytes());
+      h.update(&(len as u64).to_le_bytes());
     }
-    hasher.update(&(label.len() as u64).to_le_bytes());
-    hasher.update(label);
-    hasher.update(context);
-    hasher
+    h.update(&(label.len() as u64).to_le_bytes()).update(label).update(context);
+    h
   }
   pub fn as_bytes(&self) -> &[u8; ML_KEM_768_SESSION_KEY_LEN] {
     &self.0
   }
-  /// Derives a domain-separated 32-byte labeled subkey bound to `label` and `context`.
   pub fn derive_subkey(&self, label: &[u8], context: &[u8]) -> Self {
     Self(*self.derive_hasher(ML_KEM_768_SUBKEY_CONTEXT, None, label, context).finalize().as_bytes())
   }
-  /// Exports arbitrary-length key material bound to output length, `label`, and `context` via BLAKE3 XOF.
   pub fn export_secret(&self, label: &[u8], context: &[u8], out: &mut [u8]) {
-    if out.is_empty() {
-      return;
+    if !out.is_empty() {
+      self.derive_hasher(ML_KEM_768_EXPORT_SECRET_CONTEXT, Some(out.len()), label, context).finalize_xof().fill(out);
     }
-    self.derive_hasher(ML_KEM_768_EXPORT_SECRET_CONTEXT, Some(out.len()), label, context).finalize_xof().fill(out);
   }
-  /// Computes a keyed BLAKE3 authentication tag for `message` under this session key.
   pub fn tag(&self, message: &[u8]) -> Blake3Hash {
     Blake3Hash::from_bytes(*blake3::keyed_hash(&self.0, message).as_bytes())
   }
-  /// Verifies a keyed BLAKE3 authentication tag in constant time.
   #[must_use]
   pub fn verify_tag(&self, message: &[u8], tag: &Blake3Hash) -> bool {
     constant_time_eq_32(self.tag(message).as_bytes(), tag.as_bytes())
@@ -431,13 +378,11 @@ impl MlKem768PublicKey {
 }
 
 impl_pqc_secret_key!(MlKem768SecretKey, MlKem768PublicKey, ml_kem_768::DecapsKey, ML_KEM_768_SECRET_KEY_LEN, "ML-KEM-768 secret key has been zeroized");
-
 impl MlKem768SecretKey {
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
     let raw = Zeroizing::new(to_arr::<ML_KEM_768_SECRET_KEY_LEN>(s, "ML-KEM-768 secret key")?);
     let inner = ml_kem_768::DecapsKey::try_from_bytes(*raw).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
-    let ek_slice = &s[ML_KEM_768_DK_PKE_LEN..ML_KEM_768_DK_PKE_LEN + ML_KEM_768_PUBLIC_KEY_LEN];
-    let public = MlKem768PublicKey::try_from_slice(ek_slice)?;
+    let public = MlKem768PublicKey::try_from_slice(&s[ML_KEM_768_DK_PKE_LEN..ML_KEM_768_DK_PKE_LEN + ML_KEM_768_PUBLIC_KEY_LEN])?;
     Ok(Self { inner: Some(Box::new(inner)), public })
   }
   pub fn decapsulate(&self, ct: &MlKem768Ciphertext) -> Result<MlKem768SessionKey, IntegrityError> {
@@ -451,7 +396,6 @@ impl MlKem768SecretKey {
 }
 
 impl_pqc_keypair!(MlKem768Keypair, MlKem768PublicKey, MlKem768SecretKey, ml_kem_768::EncapsKey, ml_kem_768::DecapsKey, ml_kem_768::KG, KemFailed);
-
 impl MlKem768Keypair {
   pub fn from_seed(d: &[u8; ML_KEM_768_SEED_LEN], z: &[u8; ML_KEM_768_SEED_LEN]) -> Self {
     let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);

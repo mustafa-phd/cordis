@@ -1127,7 +1127,7 @@ mod imp {
   use crate::wasi_http::wit::wasi::io::poll;
   use crate::wasi_http::wit::wasi::io::streams::{InputStream, OutputStream, StreamError};
 
-  const WASI_BLOCKING_WRITE_MAX: usize = 4096;
+  const WASI_BLOCKING_WRITE_MAX_BYTES: usize = 4096;
   const WASI_WRITE_CHUNK_BYTES: usize = 65_536;
   const WASI_READ_CHUNK_BYTES: usize = 65_536;
 
@@ -1173,11 +1173,27 @@ mod imp {
     }
   }
 
+  fn map_io_error(err: &crate::wasi_http::wit::wasi::io::error::Error) -> HttpError {
+    match types::http_error_code(err) {
+      Some(types::ErrorCode::HttpRequestBodySize(_)) | Some(types::ErrorCode::HttpResponseBodySize(None)) => HttpError::PayloadTooLarge,
+      Some(types::ErrorCode::HttpResponseBodySize(Some(limit))) => {
+        let max = usize::try_from(limit).unwrap_or(usize::MAX);
+        HttpError::BodyTooLarge { size: max.saturating_add(1), limit: max }
+      }
+      Some(types::ErrorCode::ConnectionReadTimeout | types::ErrorCode::HttpResponseTimeout | types::ErrorCode::ConnectionTimeout) => HttpError::Transport(String::from("HTTP stream timed out")),
+      Some(types::ErrorCode::HttpProtocolError) => HttpError::Transport(String::from("HTTP stream protocol error")),
+      Some(types::ErrorCode::HttpResponseIncomplete) => HttpError::Transport(String::from("HTTP stream incomplete")),
+      Some(types::ErrorCode::ConnectionTerminated | types::ErrorCode::ConnectionRefused) => HttpError::Transport(String::from("HTTP connection error")),
+      Some(_) => HttpError::Transport(String::from("HTTP stream error")),
+      None => HttpError::Transport(String::from("HTTP stream operation failed")),
+    }
+  }
+
   fn error_to_response(err: HttpError) -> Response {
     match err {
-      HttpError::BodyTooLarge { size, limit } => Response::payload_too_large(format!("HTTP request body size {size} bytes exceeds limit of {limit} bytes")),
-      HttpError::PayloadTooLarge => Response::payload_too_large("HTTP request body exceeds maximum allowed size"),
-      other => Response::internal_error(other.to_string()),
+      HttpError::BodyTooLarge { limit, .. } if limit > 0 => Response::payload_too_large(format!("HTTP request body exceeds limit of {limit} bytes")),
+      HttpError::BodyTooLarge { .. } | HttpError::PayloadTooLarge => Response::payload_too_large("HTTP request body exceeds maximum allowed size"),
+      _ => Response::internal_error("internal HTTP request error"),
     }
   }
 
@@ -1188,20 +1204,6 @@ mod imp {
   fn encode_headers(headers: &HttpHeaders) -> Result<types::Fields, HttpError> {
     let entries: Vec<(String, Vec<u8>)> = headers.iter().map(|(k, v)| (String::from(k), v.as_bytes().to_vec())).collect();
     types::Fields::from_list(&entries).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
-  }
-
-  fn map_stream_io_error(err: crate::wasi_http::wit::wasi::io::error::Error) -> HttpError {
-    if let Some(code) = types::http_error_code(&err) {
-      return match code {
-        types::ErrorCode::HttpRequestBodySize(_) | types::ErrorCode::HttpResponseBodySize(None) => HttpError::PayloadTooLarge,
-        types::ErrorCode::HttpResponseBodySize(Some(limit)) => {
-          let lim = usize::try_from(limit).unwrap_or(usize::MAX);
-          HttpError::BodyTooLarge { size: lim.saturating_add(1), limit: lim }
-        }
-        other => HttpError::Transport(format!("{other:?}")),
-      };
-    }
-    HttpError::Transport(err.to_debug_string())
   }
 
   pub(super) fn next_incoming_chunk(body: &mut Option<types::IncomingBody>, stream: &mut Option<InputStream>, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
@@ -1220,7 +1222,7 @@ mod imp {
           }
           return Ok(None);
         }
-        Err(StreamError::LastOperationFailed(err)) => return Err(map_stream_io_error(err)),
+        Err(StreamError::LastOperationFailed(err)) => return Err(map_io_error(&err)),
       }
     }
   }
@@ -1228,7 +1230,7 @@ mod imp {
   fn map_write_stream_error(err: StreamError) -> HttpError {
     match err {
       StreamError::Closed => HttpError::Transport(String::from("outgoing HTTP body stream closed unexpectedly")),
-      StreamError::LastOperationFailed(io_err) => map_stream_io_error(io_err),
+      StreamError::LastOperationFailed(io_err) => map_io_error(&io_err),
     }
   }
 
@@ -1236,7 +1238,10 @@ mod imp {
     let Some(st) = stream else {
       return Err(HttpError::Transport(String::from("outgoing HTTP body stream already finished")));
     };
-    if payload.len() <= WASI_BLOCKING_WRITE_MAX {
+    if payload.is_empty() {
+      return Ok(());
+    }
+    if payload.len() <= WASI_BLOCKING_WRITE_MAX_BYTES {
       return st.blocking_write_and_flush(payload).map_err(map_write_stream_error);
     }
     let mut rem = payload;

@@ -102,9 +102,7 @@ impl_display_error!(IntegrityError, |s, f| match s {
   Self::Expired { key_id, expires_at, now } => write!(f, "ML-DSA-65 key {key_id} is expired: expires_at {expires_at}, now {now}"),
   Self::ClockUnavailable(m) => f.write_str(m),
   Self::OriginMismatch { expected, actual } => write!(f, "ledger checkpoint origin mismatch: expected {expected:?}, got {actual:?}"),
-  Self::TrustStoreRollback { current_version, update_version } => {
-    write!(f, "trust store update version {update_version} is not greater than current version {current_version}")
-  }
+  Self::TrustStoreRollback { current_version, update_version } => write!(f, "trust store update version {update_version} is not greater than current version {current_version}"),
   Self::TrustStoreExpired { version, expires_at, now } => write!(f, "trust store update version {version} is expired: expires_at {expires_at}, now {now}"),
   Self::Serialization(m) => write!(f, "integrity postcard serialization error: {m}"),
   Self::SequenceMismatch { index, expected, actual } => write!(f, "ledger sequence mismatch at entry {index}: expected {expected}, got {actual}"),
@@ -142,8 +140,7 @@ pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserial
       {
         return Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual: hint }));
       }
-      let cap = seq.size_hint().map_or(0, |h| h.min(self.0).min(1024));
-      let mut out = alloc::vec::Vec::with_capacity(cap);
+      let mut out = alloc::vec::Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(self.0).min(1024)));
       while let Some(item) = seq.next_element()? {
         if out.len() >= self.0 {
           let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
@@ -161,10 +158,7 @@ pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserial
 #[inline]
 pub(crate) fn map_encode_bounded_err<T: serde::Serialize + ?Sized>(value: &T, err: crate::codec::PostcardDecodeError, kind: &'static str) -> IntegrityError {
   match err {
-    crate::codec::PostcardDecodeError::PayloadTooLarge { actual, max } => {
-      let exact = crate::codec::encoded_postcard_len(value).unwrap_or(actual);
-      IntegrityError::LimitExceeded { kind, limit: max, actual: exact }
-    }
+    crate::codec::PostcardDecodeError::PayloadTooLarge { actual, max } => IntegrityError::LimitExceeded { kind, limit: max, actual: crate::codec::encoded_postcard_len(value).unwrap_or(actual) },
     other => ser_err(other),
   }
 }

@@ -67,116 +67,366 @@ impl From<GuestError> for String {
 
 #[doc(hidden)]
 pub const INITIAL_ENCODE_CAPACITY: usize = 64;
-const STACK_ENCODE_TIER: usize = 512;
 
-struct StackTierFlavor<'a> {
-  buf: &'a mut [u8; STACK_ENCODE_TIER],
-  len: usize,
+struct BoundedMutVec<'a> {
+  buf: &'a mut Vec<u8>,
   limit: usize,
   overflow_size: &'a mut Option<usize>,
-  spilled: &'a mut bool,
 }
 
-impl postcard::ser_flavors::Flavor for StackTierFlavor<'_> {
-  type Output = usize;
+impl BoundedMutVec<'_> {
+  #[cold]
+  fn overflow(&mut self, actual: usize) -> Result<(), postcard::Error> {
+    *self.overflow_size = Some(actual);
+    Err(postcard::Error::SerializeBufferFull)
+  }
+}
 
-  #[inline]
+impl postcard::ser_flavors::Flavor for BoundedMutVec<'_> {
+  type Output = ();
+
+  #[inline(always)]
   fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
-    let next = self.len.saturating_add(1);
-    if next > self.limit {
-      *self.overflow_size = Some(next);
-      return Err(postcard::Error::SerializeBufferFull);
+    let len = self.buf.len();
+    if len >= self.limit {
+      return self.overflow(len.saturating_add(1));
     }
-    if next > STACK_ENCODE_TIER {
-      *self.spilled = true;
-      return Err(postcard::Error::SerializeBufferFull);
-    }
-    self.buf[self.len] = data;
-    self.len = next;
+    self.buf.push(data);
     Ok(())
   }
 
   #[inline]
   fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-    let next = self.len.saturating_add(data.len());
-    if next > self.limit {
-      *self.overflow_size = Some(next);
-      return Err(postcard::Error::SerializeBufferFull);
+    let next_len = self.buf.len().saturating_add(data.len());
+    if next_len > self.limit {
+      return self.overflow(next_len);
     }
-    if next > STACK_ENCODE_TIER {
-      *self.spilled = true;
-      return Err(postcard::Error::SerializeBufferFull);
-    }
-    self.buf[self.len..next].copy_from_slice(data);
-    self.len = next;
+    self.buf.extend_from_slice(data);
     Ok(())
   }
 
   #[inline]
-  fn finalize(self) -> Result<usize, postcard::Error> {
-    Ok(self.len)
-  }
-}
-
-struct BoundedSizeCountFlavor<'a> {
-  len: usize,
-  limit: usize,
-  overflow_size: &'a mut Option<usize>,
-}
-
-impl postcard::ser_flavors::Flavor for BoundedSizeCountFlavor<'_> {
-  type Output = usize;
-
-  #[inline]
-  fn try_push(&mut self, _data: u8) -> Result<(), postcard::Error> {
-    let next = self.len.saturating_add(1);
-    if next > self.limit {
-      *self.overflow_size = Some(next);
-      return Err(postcard::Error::SerializeBufferFull);
-    }
-    self.len = next;
+  fn finalize(self) -> Result<Self::Output, postcard::Error> {
     Ok(())
   }
-
-  #[inline]
-  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-    let next = self.len.saturating_add(data.len());
-    if next > self.limit {
-      *self.overflow_size = Some(next);
-      return Err(postcard::Error::SerializeBufferFull);
-    }
-    self.len = next;
-    Ok(())
-  }
-
-  #[inline]
-  fn finalize(self) -> Result<usize, postcard::Error> {
-    Ok(self.len)
-  }
 }
 
-#[cold]
-fn encode_bounded_spill<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError> {
-  let mut overflow_size = None;
-  let exact_len = match postcard::serialize_with_flavor(value, BoundedSizeCountFlavor { len: 0, limit: max_bytes, overflow_size: &mut overflow_size }) {
-    Ok(len) => len,
-    Err(postcard::Error::SerializeBufferFull) => {
-      if let Some(size) = overflow_size {
-        return Err(GuestError::PayloadTooLarge { size, limit: max_bytes });
+struct PresizingPostcardSerializer<'a> {
+  inner: postcard::Serializer<BoundedMutVec<'a>>,
+}
+
+impl<'a> PresizingPostcardSerializer<'a> {
+  #[cold]
+  fn reserve_initial(&mut self) {
+    let initial = INITIAL_ENCODE_CAPACITY.min(self.inner.output.limit);
+    if initial > 0 {
+      self.inner.output.buf.reserve_exact(initial);
+    }
+  }
+
+  #[inline]
+  fn ensure_initial(&mut self) {
+    if self.inner.output.buf.capacity() == 0 {
+      self.reserve_initial();
+    }
+  }
+
+  #[inline]
+  fn reserve_hint(&mut self, additional: usize) {
+    let len = self.inner.output.buf.len();
+    let remaining = self.inner.output.limit.saturating_sub(len);
+    let want = additional.min(remaining);
+    let cap = self.inner.output.buf.capacity();
+    if cap == 0 {
+      let target = want.max(INITIAL_ENCODE_CAPACITY.min(self.inner.output.limit));
+      if target > 0 {
+        self.inner.output.buf.reserve_exact(target);
       }
-      return Err(GuestError::Postcard(postcard::Error::SerializeBufferFull));
+    } else if want > cap - len {
+      self.inner.output.buf.reserve(want);
     }
-    Err(err) => return Err(GuestError::Postcard(err)),
-  };
-  let mut buf = Vec::with_capacity(exact_len);
-  encode_into_bounded(value, &mut buf, max_bytes)?;
-  Ok(buf)
+  }
+}
+
+impl<'a, 'b> serde::Serializer for &'b mut PresizingPostcardSerializer<'a> {
+  type Ok = ();
+  type Error = postcard::Error;
+  type SerializeSeq = Self;
+  type SerializeTuple = Self;
+  type SerializeTupleStruct = Self;
+  type SerializeTupleVariant = Self;
+  type SerializeMap = Self;
+  type SerializeStruct = Self;
+  type SerializeStructVariant = Self;
+
+  #[inline]
+  fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_bool(v)
+  }
+  #[inline]
+  fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_i8(v)
+  }
+  #[inline]
+  fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_i16(v)
+  }
+  #[inline]
+  fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_i32(v)
+  }
+  #[inline]
+  fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_i64(v)
+  }
+  #[inline]
+  fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_i128(v)
+  }
+  #[inline(always)]
+  fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+    postcard::ser_flavors::Flavor::try_push(&mut self.inner.output, v)
+  }
+  #[inline]
+  fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_u16(v)
+  }
+  #[inline]
+  fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_u32(v)
+  }
+  #[inline]
+  fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_u64(v)
+  }
+  #[inline]
+  fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_u128(v)
+  }
+  #[inline]
+  fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_f32(v)
+  }
+  #[inline]
+  fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_f64(v)
+  }
+  #[inline]
+  fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+    self.ensure_initial();
+    self.inner.serialize_char(v)
+  }
+  #[inline]
+  fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+    self.reserve_hint(v.len().saturating_add(10));
+    self.inner.serialize_str(v)
+  }
+  #[inline]
+  fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+    self.reserve_hint(v.len().saturating_add(10));
+    self.inner.serialize_bytes(v)
+  }
+  #[inline]
+  fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+    self.inner.serialize_none()
+  }
+  #[inline]
+  fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+    self.inner.serialize_u8(1)?;
+    value.serialize(self)
+  }
+  #[inline]
+  fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+    self.inner.serialize_unit()
+  }
+  #[inline]
+  fn serialize_unit_struct(self, name: &'static str) -> Result<Self::Ok, Self::Error> {
+    self.inner.serialize_unit_struct(name)
+  }
+  #[inline]
+  fn serialize_unit_variant(self, name: &'static str, variant_index: u32, variant: &'static str) -> Result<Self::Ok, Self::Error> {
+    self.inner.serialize_unit_variant(name, variant_index, variant)
+  }
+  #[inline]
+  fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> Result<Self::Ok, Self::Error> {
+    value.serialize(self)
+  }
+  #[inline]
+  fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _name: &'static str, variant_index: u32, _variant: &'static str, value: &T) -> Result<Self::Ok, Self::Error> {
+    self.inner.serialize_u32(variant_index)?;
+    value.serialize(self)
+  }
+  #[inline]
+  fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+    if let Some(n) = len {
+      self.reserve_hint(n.saturating_add(10));
+    }
+    let _ = self.inner.serialize_seq(len)?;
+    Ok(self)
+  }
+  #[inline]
+  fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+    let _ = self.inner.serialize_tuple(len)?;
+    Ok(self)
+  }
+  #[inline]
+  fn serialize_tuple_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+    let _ = self.inner.serialize_tuple_struct(name, len)?;
+    Ok(self)
+  }
+  #[inline]
+  fn serialize_tuple_variant(self, name: &'static str, variant_index: u32, variant: &'static str, len: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
+    let _ = self.inner.serialize_tuple_variant(name, variant_index, variant, len)?;
+    Ok(self)
+  }
+  #[inline]
+  fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+    if let Some(n) = len {
+      self.reserve_hint(n.saturating_mul(2).saturating_add(10));
+    }
+    let _ = self.inner.serialize_map(len)?;
+    Ok(self)
+  }
+  #[inline]
+  fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct, Self::Error> {
+    let _ = self.inner.serialize_struct(name, len)?;
+    Ok(self)
+  }
+  #[inline]
+  fn serialize_struct_variant(self, name: &'static str, variant_index: u32, variant: &'static str, len: usize) -> Result<Self::SerializeStructVariant, Self::Error> {
+    let _ = self.inner.serialize_struct_variant(name, variant_index, variant, len)?;
+    Ok(self)
+  }
+  #[inline]
+  fn is_human_readable(&self) -> bool {
+    false
+  }
+}
+
+impl serde::ser::SerializeSeq for &mut PresizingPostcardSerializer<'_> {
+  type Ok = ();
+  type Error = postcard::Error;
+  #[inline]
+  fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    value.serialize(&mut **self)
+  }
+  #[inline]
+  fn end(self) -> Result<Self::Ok, Self::Error> {
+    Ok(())
+  }
+}
+
+impl serde::ser::SerializeTuple for &mut PresizingPostcardSerializer<'_> {
+  type Ok = ();
+  type Error = postcard::Error;
+  #[inline]
+  fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    value.serialize(&mut **self)
+  }
+  #[inline]
+  fn end(self) -> Result<Self::Ok, Self::Error> {
+    Ok(())
+  }
+}
+
+impl serde::ser::SerializeTupleStruct for &mut PresizingPostcardSerializer<'_> {
+  type Ok = ();
+  type Error = postcard::Error;
+  #[inline]
+  fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    value.serialize(&mut **self)
+  }
+  #[inline]
+  fn end(self) -> Result<Self::Ok, Self::Error> {
+    Ok(())
+  }
+}
+
+impl serde::ser::SerializeTupleVariant for &mut PresizingPostcardSerializer<'_> {
+  type Ok = ();
+  type Error = postcard::Error;
+  #[inline]
+  fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    value.serialize(&mut **self)
+  }
+  #[inline]
+  fn end(self) -> Result<Self::Ok, Self::Error> {
+    Ok(())
+  }
+}
+
+impl serde::ser::SerializeMap for &mut PresizingPostcardSerializer<'_> {
+  type Ok = ();
+  type Error = postcard::Error;
+  #[inline]
+  fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Self::Error> {
+    key.serialize(&mut **self)
+  }
+  #[inline]
+  fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    value.serialize(&mut **self)
+  }
+  #[inline]
+  fn end(self) -> Result<Self::Ok, Self::Error> {
+    Ok(())
+  }
+}
+
+impl serde::ser::SerializeStruct for &mut PresizingPostcardSerializer<'_> {
+  type Ok = ();
+  type Error = postcard::Error;
+  #[inline]
+  fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &'static str, value: &T) -> Result<(), Self::Error> {
+    value.serialize(&mut **self)
+  }
+  #[inline]
+  fn end(self) -> Result<Self::Ok, Self::Error> {
+    Ok(())
+  }
+}
+
+impl serde::ser::SerializeStructVariant for &mut PresizingPostcardSerializer<'_> {
+  type Ok = ();
+  type Error = postcard::Error;
+  #[inline]
+  fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &'static str, value: &T) -> Result<(), Self::Error> {
+    value.serialize(&mut **self)
+  }
+  #[inline]
+  fn end(self) -> Result<Self::Ok, Self::Error> {
+    Ok(())
+  }
 }
 
 #[doc(hidden)]
 #[inline]
 pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), GuestError> {
-  cordis_integrity::codec::encode_postcard_into_bounded(value, buf, max_bytes).map_err(GuestError::from)
+  buf.clear();
+  let mut overflow_size = None;
+  let mut ser = PresizingPostcardSerializer { inner: postcard::Serializer { output: BoundedMutVec { buf, limit: max_bytes, overflow_size: &mut overflow_size } } };
+  match value.serialize(&mut ser) {
+    Ok(()) => Ok(()),
+    Err(postcard::Error::SerializeBufferFull) => {
+      buf.clear();
+      if let Some(size) = overflow_size { Err(GuestError::PayloadTooLarge { size, limit: max_bytes }) } else { Err(GuestError::Postcard(postcard::Error::SerializeBufferFull)) }
+    }
+    Err(err) => {
+      buf.clear();
+      Err(GuestError::Postcard(err))
+    }
+  }
 }
 
 /// Encodes `value` into a `postcard` binary frame bounded by `max_bytes`.
@@ -194,25 +444,9 @@ pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, 
 /// ```
 #[inline]
 pub fn encode_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError> {
-  let mut stack = [0u8; STACK_ENCODE_TIER];
-  let mut overflow_size = None;
-  let mut spilled = false;
-  match postcard::serialize_with_flavor(value, StackTierFlavor { buf: &mut stack, len: 0, limit: max_bytes, overflow_size: &mut overflow_size, spilled: &mut spilled }) {
-    Ok(len) => {
-      let mut out = Vec::with_capacity(len.max(INITIAL_ENCODE_CAPACITY.min(max_bytes)));
-      out.extend_from_slice(&stack[..len]);
-      Ok(out)
-    }
-    Err(postcard::Error::SerializeBufferFull) if spilled => encode_bounded_spill(value, max_bytes),
-    Err(postcard::Error::SerializeBufferFull) => {
-      if let Some(size) = overflow_size {
-        Err(GuestError::PayloadTooLarge { size, limit: max_bytes })
-      } else {
-        Err(GuestError::Postcard(postcard::Error::SerializeBufferFull))
-      }
-    }
-    Err(err) => Err(GuestError::Postcard(err)),
-  }
+  let mut buf = Vec::new();
+  encode_into_bounded(value, &mut buf, max_bytes)?;
+  Ok(buf)
 }
 
 /// Zero-copy bounded decoder for borrowed postcard structs.

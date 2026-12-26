@@ -1,10 +1,8 @@
 mod copy;
 mod file_ref;
-mod mount;
 mod walk;
 
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
-pub use mount::MountGuard;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub(crate) use walk::{ResolvedSym, WalkCore, WalkFrame, WalkStep};
 
@@ -14,6 +12,7 @@ use crate::{
   WriteResult, bytes_stream,
   entry::{clamp_range, match_version, validate_atomic_target, validate_open_opts, validate_write_opts},
   error::{denied, ensure, fserr, inv_path, not_sup},
+  intercept::UrlPrefixTrie,
   path::{
     append_encoded_segments, assert_location, ensure_trailing_slash, is_dir_url, is_hierarchical, is_trailing_dir, next_temp_id, normalize_prefix, resolve_path, retry_on_busy_async,
     retry_temp_alloc_async, split_parent_leaf, strip_to_dir, strip_trailing_slash, temporary_url,
@@ -24,7 +23,6 @@ use cordis_core::{
   lock::{read, write},
 };
 use futures_util::{StreamExt, stream};
-use mount::{Mount, MountTable};
 use std::{
   collections::HashMap,
   future::Future,
@@ -32,6 +30,58 @@ use std::{
   sync::{Arc, RwLock, Weak},
 };
 use url::Url;
+
+pub(super) struct MountInner {
+  pub(super) id: u64,
+  pub(super) prefix: Box<str>,
+  pub(super) provider: Arc<dyn FsProvider>,
+}
+#[derive(Clone)]
+pub(super) struct Mount(Arc<MountInner>);
+impl std::ops::Deref for Mount {
+  type Target = MountInner;
+  #[inline]
+  fn deref(&self) -> &MountInner {
+    &self.0
+  }
+}
+impl Mount {
+  fn new(id: u64, prefix: &str, provider: Arc<dyn FsProvider>) -> Self {
+    Self(Arc::new(MountInner { id, prefix: Box::from(prefix), provider }))
+  }
+  fn require_op(&self, chk: fn(SupportedOps) -> bool, name: &str, url: &Url) -> FsResult<()> {
+    ensure(chk(self.provider.supported_ops()), || not_sup(url, format!("the provider mounted at {} does not support {name}()", self.prefix)))
+  }
+}
+#[derive(Default)]
+struct MountTable(UrlPrefixTrie<Mount>);
+impl MountTable {
+  fn match_url_ref(&self, url: &Url) -> Option<&Mount> {
+    let (sc, mut best) = (url.scheme(), None);
+    self.0.walk_prefixes(sc, url.as_str(), |m| {
+      best = Some(m);
+      false
+    });
+    best.or_else(|| self.0.get_scheme(sc)).or(self.0.catch_all.as_ref())
+  }
+}
+pub struct MountGuard {
+  fs: Option<Fs>,
+  prefix: String,
+}
+impl MountGuard {
+  pub fn detach(mut self) {
+    self.fs = None;
+  }
+}
+impl Drop for MountGuard {
+  fn drop(&mut self) {
+    if let Some(fs) = self.fs.take() {
+      write(&fs.inner.state).mounts.0.remove(&self.prefix);
+      fs.reroute_watchers();
+    }
+  }
+}
 
 async fn stat_opt(url: &Url, prov: &dyn FsProvider, follow: bool, ctx: &OpContext) -> FsResult<Option<Stats>> {
   if !prov.supported_ops().stat {
@@ -254,10 +304,10 @@ impl Fs {
     s.inner().with_intercept(s.resolve_intercept())
   }
   fn match_mount(&self, url: &Url) -> Option<Mount> {
-    read(&self.inner.state).mounts.match_url(url)
+    read(&self.inner.state).mounts.match_url_ref(url).cloned()
   }
   pub(super) fn has_submounts(&self, url: &Url) -> bool {
-    read(&self.inner.state).mounts.has_submounts(url)
+    read(&self.inner.state).mounts.0.has_descendant(url)
   }
   fn route(&self, url: &Url) -> FsResult<Mount> {
     self.match_mount(url).ok_or_else(|| fserr(FsErrorCode::NoProvider, url, format!("no provider for {url}")))
@@ -288,18 +338,11 @@ impl Fs {
   }
   pub async fn open(&self, p: impl Into<PathInput>, opts: OpenOptions) -> FsResult<OpenedFile> {
     let url = self.resolve(p)?;
-    let mut req = FsPermissionSet::NONE;
-    if opts.read {
-      req |= FsPermissionSet::READ;
-    }
-    if opts.wants_write() {
-      req |= FsPermissionSet::WRITE;
-    }
+    let req = if opts.read { FsPermissionSet::READ } else { FsPermissionSet::NONE } | if opts.wants_write() { FsPermissionSet::WRITE } else { FsPermissionSet::NONE };
     ensure(!req.is_empty(), || inv_path(&url, "open requires at least one of read, write, or append"))?;
     let (m, c, ctx) = self.prep_confined(&url, req, |o| o.open, "open", !opts.create_new).await?;
     validate_open_opts(&opts, &url)?;
-    let can_read = opts.read;
-    let can_write = opts.write || opts.append;
+    let (can_read, can_write) = (opts.read, opts.write || opts.append);
     let handle = m.provider.open(c, opts, &ctx).await.map_err(|e| self.redact_err(e, &url, req, "open"))?;
     Ok(OpenedFile::new(url, handle, can_read, can_write))
   }
@@ -359,11 +402,6 @@ impl Fs {
   async fn run_op_resolved<T>(
     &self, u: Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str, fl: bool, f: impl for<'a> FnOnce(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<T>>,
   ) -> FsResult<T> {
-    if self.policy.is_none() {
-      let m = self.route(&u)?;
-      m.require_op(chk, op, &u)?;
-      return f(m.provider.as_ref(), u, &OpContext::unconfined()).await;
-    }
     let (m, c, ctx) = self.prep_confined(&u, req, chk, op, fl).await?;
     f(m.provider.as_ref(), c, &ctx).await.map_err(|e| self.redact_err(e, &u, req, op))
   }
@@ -527,7 +565,10 @@ impl Fs {
     {
       let mut st = write(&self.inner.state);
       let id = st.next_mount_id;
-      st.mounts.insert(Mount::new(id, &key, provider)).map_err(|o| FsError::new(FsErrorCode::AlreadyExists, None, format!("mount {key} overlaps {o}")))?;
+      st.mounts
+        .0
+        .insert_unique(&key, Mount::new(id, &key, provider))
+        .map_err(|e| FsError::new(FsErrorCode::AlreadyExists, None, format!("mount {key} overlaps {}", e.map_or(key.as_str(), |o| &o.prefix))))?;
       st.next_mount_id += 1;
     }
     self.reroute_watchers();
@@ -744,7 +785,7 @@ impl Fs {
       let FsState { mounts, watchers, .. } = &mut *write(&self.inner.state);
       watchers.retain(|_, (weak, mid)| {
         let Some(w) = weak.upgrade().filter(|w| !w.is_closed()) else { return false };
-        let matched = mounts.match_url(w.url());
+        let matched = mounts.match_url_ref(w.url()).cloned();
         if matched.as_ref().map(|m| m.id) != *mid {
           disp.extend(w.set_disposer(None));
           *mid = matched.as_ref().map(|m| m.id);

@@ -1,17 +1,20 @@
 use cordis_http::HostPatternSet;
 use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AllowedHosts {
   Any,
   List(Vec<String>),
 }
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AclConfig {
   pub allowed_hosts: Option<AllowedHosts>,
   pub deny_hosts: Vec<String>,
 }
+
 #[inline]
 fn is_simple_lower_hostname(s: &str) -> bool {
   let b = s.as_bytes();
@@ -41,35 +44,22 @@ pub struct AclMatcher {
 }
 impl AclMatcher {
   pub fn new(cfg: &AclConfig) -> Self {
-    let mut allow_exact = Vec::new();
     let allow_any = matches!(&cfg.allowed_hosts, None | Some(AllowedHosts::Any));
-    let allow = match &cfg.allowed_hosts {
-      None | Some(AllowedHosts::Any) => HostPatternSet::from_acl_patterns(&["*".into()]),
-      Some(AllowedHosts::List(l)) => {
-        if l.len() <= 16 {
-          for p in l {
-            let trimmed = p.trim().to_ascii_lowercase();
-            if is_simple_lower_hostname(&trimmed) {
-              allow_exact.push(trimmed.into_boxed_str());
-            }
-          }
-        }
-        HostPatternSet::from_acl_patterns(l)
-      }
+    let (allow, allow_exact) = match &cfg.allowed_hosts {
+      None | Some(AllowedHosts::Any) => (HostPatternSet::from_acl_patterns(&["*".into()]), Vec::new()),
+      Some(AllowedHosts::List(l)) => (
+        HostPatternSet::from_acl_patterns(l),
+        if l.len() <= 16 { l.iter().map(|p| p.trim().to_ascii_lowercase()).filter(|t| is_simple_lower_hostname(t)).map(String::into_boxed_str).collect() } else { Vec::new() },
+      ),
     };
     let mut deny_exact = Vec::new();
-    let mut deny_exact_only = cfg.deny_hosts.len() <= 16;
-    if deny_exact_only {
-      for p in &cfg.deny_hosts {
-        let trimmed = p.trim().to_ascii_lowercase();
-        if is_simple_lower_hostname(&trimmed) {
-          deny_exact.push(trimmed.into_boxed_str());
-        } else {
-          deny_exact_only = false;
-          deny_exact.clear();
-          break;
-        }
-      }
+    let deny_exact_only = cfg.deny_hosts.len() <= 16
+      && cfg.deny_hosts.iter().all(|p| {
+        let t = p.trim().to_ascii_lowercase();
+        is_simple_lower_hostname(&t).then(|| deny_exact.push(t.into_boxed_str())).is_some()
+      });
+    if !deny_exact_only {
+      deny_exact.clear();
     }
     Self {
       allow,

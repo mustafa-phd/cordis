@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,10 +66,7 @@ impl Default for SsrfDnsCache {
 impl SsrfDnsCache {
   fn build(cfg: DnsCacheConfig, resolver: Option<DnsResolverFn>) -> Self {
     let cap = cfg.capacity.max(1);
-    let shards = Arc::new(std::array::from_fn(|i| {
-      let shard_cap = (cap / DNS_SHARDS + usize::from(i < cap % DNS_SHARDS)).max(1);
-      Mutex::new(DnsState { cache: LruCache::with_capacity(shard_cap), in_flight: HashMap::new() })
-    }));
+    let shards = Arc::new(std::array::from_fn(|i| Mutex::new(DnsState { cache: LruCache::with_capacity((cap / DNS_SHARDS + usize::from(i < cap % DNS_SHARDS)).max(1)), in_flight: HashMap::new() })));
     Self {
       shards,
       hasher: RandomState::new(),
@@ -90,30 +86,19 @@ impl SsrfDnsCache {
     pub fn shard_index_for(&self, host: &str) -> usize => self.shard_idx(host);
     pub fn new() -> Self => Self::with_config(DnsCacheConfig::default());
     pub fn with_config(cfg: DnsCacheConfig) -> Self => Self::build(cfg, None);
+    pub fn with_config_and_resolver[F: Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static](cfg: DnsCacheConfig, r: F) -> Self => Self::build(cfg, Some(Arc::new(r)));
+    pub fn with_clock[F: Fn() -> Instant + Send + Sync + 'static](mut self, clock: F) -> Self => { self.clock = Some(Arc::new(clock)); self };
+    fn now(&self) -> Instant => self.clock.as_ref().map_or_else(Instant::now, |c| c());
     pub fn ttl(&self) -> Duration => self.ttl;
     pub fn generation(&self) -> u64 => self.generation.load(Ordering::Acquire);
     pub fn len(&self) -> usize => self.shards.iter().map(|s| s.lock().map_or(0, |g| g.cache.len())).sum();
     pub fn is_empty(&self) -> bool => self.shards.iter().all(|s| s.lock().is_ok_and(|g| g.cache.is_empty()));
-    pub fn clear(&self) -> () => { for s in self.shards.iter() { if let Ok(mut g) = s.lock() { g.cache.clear(); } } self.generation.fetch_add(1, Ordering::AcqRel); };
+    pub fn clear(&self) => { for s in self.shards.iter() { if let Ok(mut g) = s.lock() { g.cache.clear(); } } self.generation.fetch_add(1, Ordering::AcqRel); };
   }
-  pub fn with_config_and_resolver<F: Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static>(cfg: DnsCacheConfig, r: F) -> Self {
-    Self::build(cfg, Some(Arc::new(r)))
-  }
-  pub fn with_clock<F: Fn() -> Instant + Send + Sync + 'static>(mut self, clock: F) -> Self {
-    self.clock = Some(Arc::new(clock));
-    self
-  }
-  fn now(&self) -> Instant {
-    self.clock.as_ref().map_or_else(Instant::now, |c| c())
-  }
-  pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {
-    self.resolve_url_with_loopback(url, false).await
-  }
-  pub async fn resolve_url_with_loopback(&self, url: &url::Url, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
-    self.resolve_and_validate(url.host_str().ok_or(SsrfError::InvalidUrl)?, url.port_or_known_default().ok_or(SsrfError::InvalidUrl)?, lb).await
-  }
-  pub async fn resolve_host_port_with_loopback(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
-    self.resolve_and_validate(host, port, lb).await
+  crate::fwd_methods! {
+    pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> => self.resolve_url_with_loopback(url, false).await;
+    pub async fn resolve_url_with_loopback(&self, url: &url::Url, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> => self.resolve_and_validate(url.host_str().ok_or(SsrfError::InvalidUrl)?, url.port_or_known_default().ok_or(SsrfError::InvalidUrl)?, lb).await;
+    pub async fn resolve_host_port_with_loopback(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> => self.resolve_and_validate(host, port, lb).await;
   }
   pub async fn resolve_and_validate(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
     let norm = normalize_hostname_cow(host);
@@ -144,8 +129,7 @@ impl SsrfDnsCache {
       } else if let Some(rx) = g.in_flight.get(norm.as_ref()) {
         (None, Some((rx.clone(), None)))
       } else {
-        let key: Arc<str> = Arc::from(norm.as_ref());
-        let (tx, rx) = watch::channel(None);
+        let (key, (tx, rx)) = (Arc::<str>::from(norm.as_ref()), watch::channel(None));
         g.in_flight.insert(Arc::clone(&key), rx.clone());
         (None, Some((rx, Some((key, tx)))))
       }
@@ -153,12 +137,9 @@ impl SsrfDnsCache {
     if let Some(addrs) = cached {
       return check(&addrs);
     }
-    let Some((mut rx, lead)) = rx_and_lead else {
-      return Err(dns_err("DNS lookup state missing".into()));
-    };
+    let Some((mut rx, lead)) = rx_and_lead else { return Err(dns_err("DNS lookup state missing".into())) };
     if let Some((key, tx)) = lead {
-      let (shards, custom, clock, ttl, sem, lookup_to) =
-        (Arc::clone(&self.shards), self.resolver.as_ref().map(Arc::clone), self.clock.as_ref().map(Arc::clone), self.ttl, Arc::clone(&self.semaphore), self.lookup_timeout);
+      let (shards, custom, clock, ttl, sem, lookup_to) = (Arc::clone(&self.shards), self.resolver.clone(), self.clock.clone(), self.ttl, Arc::clone(&self.semaphore), self.lookup_timeout);
       drop(tokio::spawn(async move {
         let mut guard = CleanupGuard(Arc::clone(&shards), sidx, Arc::clone(&key), true);
         let deadline = tokio::time::Instant::now() + lookup_to;
@@ -190,8 +171,7 @@ impl SsrfDnsCache {
           if let Ok(addrs) = &result
             && !addrs.iter().any(|&ip| is_blocked_ip(ip, lb))
           {
-            let now = clock.as_ref().map_or_else(Instant::now, |c| c());
-            g.cache.insert(Arc::clone(&key), (Arc::clone(addrs), now + ttl));
+            g.cache.insert(Arc::clone(&key), (Arc::clone(addrs), clock.as_ref().map_or_else(Instant::now, |c| c()) + ttl));
           }
         }
         let _ = tx.send(Some(result));

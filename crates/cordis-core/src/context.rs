@@ -29,6 +29,12 @@ pub(super) struct RootState {
   adm_struct_epoch: CachePadded<AtomicU64>,
   root_fiber: OnceLock<Weak<FiberInner>>,
 }
+impl Drop for RootState {
+  #[inline]
+  fn drop(&mut self) {
+    self.events.clear_thread_cache();
+  }
+}
 impl Default for RootState {
   fn default() -> Self {
     Self {
@@ -110,14 +116,37 @@ impl ContextInner {
   }
 }
 
-#[derive(Clone)]
+thread_local! {
+  static LOCAL_CTX_REFS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+#[inline]
+fn inc_local_ctx() {
+  let _ = LOCAL_CTX_REFS.try_with(|c| c.set(c.get().saturating_add(1)));
+}
+
 pub struct Context {
   pub(super) inner: Arc<ContextInner>,
+}
+impl Clone for Context {
+  #[inline]
+  fn clone(&self) -> Self {
+    inc_local_ctx();
+    Self { inner: Arc::clone(&self.inner) }
+  }
 }
 impl Drop for Context {
   #[inline]
   fn drop(&mut self) {
-    self.inner.root.events.clear_thread_cache();
+    let empty = LOCAL_CTX_REFS
+      .try_with(|c| {
+        let next = c.get().saturating_sub(1);
+        c.set(next);
+        next == 0
+      })
+      .unwrap_or(true);
+    if empty {
+      self.inner.root.events.clear_thread_cache();
+    }
   }
 }
 impl_default_new!(Context);
@@ -131,6 +160,7 @@ impl Context {
     Self::root_with_fiber(root, rf)
   }
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
+    inc_local_ctx();
     let is_root = fiber.is_root();
     let root_fiber = (!is_root).then(|| root.root_fiber.get().and_then(Weak::upgrade).map_or_else(|| fiber.clone(), |inner| Fiber { inner }));
     Self {
@@ -150,6 +180,7 @@ impl Context {
   }
   #[inline]
   pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
+    inc_local_ctx();
     let mut i = (*self.inner).clone();
     f(&mut i);
     Self { inner: Arc::new(i) }

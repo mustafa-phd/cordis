@@ -105,6 +105,16 @@ enum SyncMode<'a> {
   Fallback,
 }
 impl EffectEntry {
+  #[inline]
+  pub(super) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
+    if self.disposed.load(Ordering::Acquire) {
+      return None;
+    }
+    match &lock(&self.state).disposer {
+      Some(InternalDisposer::EventHook { bus, entry }) => Some(f(bus, entry)),
+      _ => None,
+    }
+  }
   getters! { |s| fn detach_from_owner(&self) => { let (o, k) = { let mut st = lock(&s.state); (st.owner_fiber.take(), st.owner_key.take()) }; Self::detach_step(s.id, o, k); }; }
   fns! {
     fn detach_step(id: u64, owner: Option<Weak<FiberInner>>, key: Option<Key>) => if let Some((i, k)) = owner.and_then(|w| w.upgrade()).zip(key) { i.remove_disposable(k, id); };

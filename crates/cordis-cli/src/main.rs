@@ -29,6 +29,18 @@ mod app {
       std::process::exit(c);
     }
   }
+  fn die_startup(cmd: &str, err: &dyn std::fmt::Display, path: Option<&str>, use_color: bool) -> ! {
+    let prefix = if cmd.is_empty() { "cordis error".to_owned() } else { format!("cordis {cmd} error") };
+    if use_color {
+      match path {
+        Some(p) => eprintln!("\x1b[1;31m{prefix} ({p}):\x1b[0m {err}"),
+        None => eprintln!("\x1b[1;31m{prefix}:\x1b[0m {err}"),
+      }
+    } else {
+      eprintln!("{}", format_startup_error(&prefix, err, path));
+    }
+    std::process::exit(1);
+  }
   fn run_async<F: std::future::Future>(fut: F, use_color: bool) -> F::Output {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| die("", format!("Tokio init failed: {e}"), use_color)).block_on(fut)
   }
@@ -58,9 +70,19 @@ mod app {
     if !use_color {
       return s;
     }
-    [("[PASS]", "\x1b[32m[PASS]\x1b[0m"), ("[WARN]", "\x1b[33m[WARN]\x1b[0m"), ("[FAIL]", "\x1b[1;31m[FAIL]\x1b[0m"), ("  ERROR", "  \x1b[1;31mERROR\x1b[0m"), ("  WARN", "  \x1b[33mWARN\x1b[0m")]
-      .into_iter()
-      .fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, (k, v)| acc.replace(k, v))
+    [
+      ("[PASS]", "\x1b[32m[PASS]\x1b[0m"),
+      ("[WARN]", "\x1b[33m[WARN]\x1b[0m"),
+      ("[FAIL]", "\x1b[1;31m[FAIL]\x1b[0m"),
+      ("[FIXED]", "\x1b[32m[FIXED]\x1b[0m"),
+      ("[PLANNED]", "\x1b[36m[PLANNED]\x1b[0m"),
+      ("[FAILED]", "\x1b[1;31m[FAILED]\x1b[0m"),
+      ("  PASS", "  \x1b[32mPASS\x1b[0m"),
+      ("  WARN", "  \x1b[33mWARN\x1b[0m"),
+      ("  FAIL", "  \x1b[1;31mFAIL\x1b[0m"),
+    ]
+    .into_iter()
+    .fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, (k, v)| acc.replace(k, v))
   }
   #[cfg(not(feature = "json"))]
   fn reject_json(cmd: &str, json: bool, color_err: bool) {
@@ -117,7 +139,7 @@ mod app {
   fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], quiet: bool, c_err: bool) {
     let cp = cfg.path.clone();
     apply_quiet(&mut cfg, quiet);
-    exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die(cmd, format_startup_error("cordis error", &e, Some(&cp)), c_err)));
+    exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die_startup(cmd, &e, Some(&cp), c_err)));
   }
 
   pub fn run() {
@@ -126,7 +148,7 @@ mod app {
       let c_err = ColorChoice::Auto.should_color_stderr();
       match run_async(run_supervised_worker(&PathBuf::from(&raw_args[1])), c_err) {
         Ok(c) => return exit_if(c),
-        Err(e) => die("worker", format_startup_error("cordis worker error", &e, None), c_err),
+        Err(e) => die_startup("worker", &e, None, c_err),
       }
     }
     let (globals, args) = extract_global_options(&raw_args).unwrap_or_else(|e| fail_cli(e, ColorChoice::Auto.should_color_stderr()));
@@ -257,7 +279,7 @@ mod app {
           if !env.disabled && !r.config.watch {
             sp.extra_env.extend(extra_env_pairs(&env.loaded));
           }
-          exit_if(run_async(Supervisor::new(r.config, sp).run(), c_err).unwrap_or_else(|e| die("supervisor", format_startup_error("cordis supervisor error", &e, Some(&cp)), c_err)).exit_code);
+          exit_if(run_async(Supervisor::new(r.config, sp).run(), c_err).unwrap_or_else(|e| die_startup("supervisor", &e, Some(&cp), c_err)).exit_code);
         }
       }
     }

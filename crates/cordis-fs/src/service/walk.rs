@@ -9,9 +9,9 @@ use url::Url;
 
 pub(crate) struct WalkFrame<D> {
   pub(crate) dir: D,
-  pub(crate) canon: Option<Url>,
+  canon: Option<Url>,
   pub(crate) rel: String,
-  pub(crate) depth: usize,
+  depth: usize,
 }
 enum WalkTask<D> {
   Enter(WalkFrame<D>),
@@ -30,7 +30,7 @@ pub(crate) struct EntryPlan {
   pub(crate) rel_is_name: bool,
   pub(crate) descend: bool,
   pub(crate) can_yield: bool,
-  pub(crate) can_yield_dir: bool,
+  can_yield_dir: bool,
 }
 pub(crate) struct ResolvedSym<D> {
   pub(crate) url: Url,
@@ -106,7 +106,7 @@ impl<D> WalkCore<D> {
     self.cur = Some(frame);
   }
   #[inline]
-  pub(crate) fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
+  fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
     self.exclude.as_ref().is_some_and(|ex| if is_dir { ex.is_match_dir(rel) } else { ex.is_match(rel) })
   }
   #[inline]
@@ -126,13 +126,10 @@ impl<D> WalkCore<D> {
     (self.permits_read(&canon) && self.visited.insert(canon.clone())).then_some(canon)
   }
   pub(crate) fn visit_dir_canon(&mut self, name: &str) -> FsResult<Option<Option<Url>>> {
-    if !self.opts.follow_symlinks {
-      return Ok(Some(None));
+    match self.opts.follow_symlinks.then(|| self.cur.as_ref().and_then(|f| f.canon.as_ref())).flatten() {
+      Some(bc) => Ok(self.visit_canon(join_child_url(bc, name)?).map(Some)),
+      None => Ok(Some(None)),
     }
-    let Some(bc) = self.cur.as_ref().and_then(|f| f.canon.as_ref()) else {
-      return Ok(Some(None));
-    };
-    Ok(self.visit_canon(join_child_url(bc, name)?).map(Some))
   }
   #[inline]
   fn plan_entry(&mut self, name: &str, raw_type: EntryType) -> Option<EntryPlan> {
@@ -334,16 +331,8 @@ impl WalkState {
               Err(e) if e.code == FsErrorCode::NotFound => None,
               Err(e) => return Err(e),
             };
-            let et = st_opt.as_ref().map_or(EntryType::Symlink, |s| s.entry_type);
-            let dev = st_opt.as_ref().and_then(|s| s.dev);
-            let stat = if self.core.opts.stat {
-              match st_opt {
-                Some(s) => Some(s),
-                None => self.lstat_opt(&url).await?,
-              }
-            } else {
-              None
-            };
+            let (et, dev) = (st_opt.as_ref().map_or(EntryType::Symlink, |s| s.entry_type), st_opt.as_ref().and_then(|s| s.dev));
+            let stat = if self.core.opts.stat { st_opt.or(self.lstat_opt(&url).await?) } else { None };
             let mut du = url.clone();
             if et == EntryType::Directory {
               ensure_trailing_slash(&mut du);
@@ -361,9 +350,6 @@ impl WalkState {
         }
       }
     }
-  }
-  async fn next_item(&mut self) -> Option<FsResult<WalkEntry>> {
-    self.next_item_inner().await.transpose()
   }
 }
 
@@ -384,20 +370,16 @@ impl Fs {
         && m.provider.supported_ops().readdir
       {
         let root_conf = conf_root(self.policy.as_deref(), &root_url, &root_url, FsPermissionSet::READ, "walk")?;
-        if self.policy.is_none() || root_conf.is_none() || m.provider.capabilities().local_confinement {
-          let ctx = op_ctx(root_conf);
-          if let Some(stream) = m.provider.walk(root_url.clone(), opts.clone(), exclude.clone(), matcher.clone(), self.policy.clone(), &ctx) {
-            return Ok(stream);
-          }
+        if (self.policy.is_none() || root_conf.is_none() || m.provider.capabilities().local_confinement)
+          && let Some(stream) = m.provider.walk(root_url.clone(), opts.clone(), exclude.clone(), matcher.clone(), self.policy.clone(), &op_ctx(root_conf))
+        {
+          return Ok(stream);
         }
       }
       let state = WalkState { fs: self.clone(), core: WalkCore::new(opts, exclude, matcher, self.policy.clone()), init_root: Some(root_url) };
-      Ok(Box::pin(stream::unfold(state, |mut st| async move { st.next_item().await.map(|item| (item, st)) })))
+      Ok(Box::pin(stream::unfold(state, |mut st| async move { st.next_item_inner().await.transpose().map(|item| (item, st)) })))
     };
-    match build() {
-      Ok(stream) => stream,
-      Err(e) => Box::pin(stream::once(async move { Err(e) })),
-    }
+    build().unwrap_or_else(|e| Box::pin(stream::once(async move { Err(e) })))
   }
   pub fn walk(&self, root: impl Into<PathInput>) -> BoxStream<'static, FsResult<WalkEntry>> {
     self.walk_with(root, WalkOptions::default())

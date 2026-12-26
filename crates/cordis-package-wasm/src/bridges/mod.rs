@@ -88,12 +88,50 @@ fn decode_rpc_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes
 }
 
 #[inline]
-pub(super) fn decode_postcard_str(bytes: &[u8]) -> Option<(&str, &[u8])> {
-  let (raw_len, rest) = cordis_integrity::codec::read_varint_u64(bytes).ok()?;
-  let len = usize::try_from(raw_len).ok()?;
-  let (s_bytes, tail) = rest.split_at_checked(len)?;
-  let s = std::str::from_utf8(s_bytes).ok()?;
-  Some((s, tail))
+pub(super) fn decode_postcard_str(bytes: &[u8]) -> Result<(&str, &[u8]), crate::wire::codec::GuestError> {
+  let Some((&first, rest_after_first)) = bytes.split_first() else {
+    return Err(crate::wire::codec::GuestError::Postcard(postcard::Error::DeserializeUnexpectedEnd));
+  };
+  let (len, rest) = if first < 0x80 {
+    (first as usize, rest_after_first)
+  } else {
+    let (val, rest) = cordis_integrity::codec::read_varint_u64(bytes).map_err(|err| match err {
+      cordis_integrity::codec::VarintError::Eof => crate::wire::codec::GuestError::Postcard(postcard::Error::DeserializeUnexpectedEnd),
+      cordis_integrity::codec::VarintError::Overflow | cordis_integrity::codec::VarintError::NonCanonical => crate::wire::codec::GuestError::Postcard(postcard::Error::DeserializeBadVarint),
+    })?;
+    let len = usize::try_from(val).map_err(|_| crate::wire::codec::GuestError::Postcard(postcard::Error::DeserializeBadVarint))?;
+    (len, rest)
+  };
+  let Some((s_bytes, tail)) = rest.split_at_checked(len) else {
+    return Err(crate::wire::codec::GuestError::Postcard(postcard::Error::DeserializeUnexpectedEnd));
+  };
+  let s = std::str::from_utf8(s_bytes).map_err(|_| crate::wire::codec::GuestError::Postcard(postcard::Error::DeserializeBadUtf8))?;
+  Ok((s, tail))
+}
+
+#[inline]
+pub(super) fn decode_postcard_single_str_bounded(payload: &[u8], max_bytes: usize) -> Result<&str, String> {
+  if payload.len() > max_bytes {
+    return Err(crate::wire::codec::GuestError::PayloadTooLarge { size: payload.len(), limit: max_bytes }.to_string());
+  }
+  let (s, tail) = decode_postcard_str(payload).map_err(|e| e.to_string())?;
+  if !tail.is_empty() {
+    return Err(crate::wire::codec::GuestError::TrailingBytes { remaining: tail.len() }.to_string());
+  }
+  Ok(s)
+}
+
+#[inline]
+pub(super) fn decode_postcard_str_pair_bounded(payload: &[u8], max_bytes: usize) -> Result<(&str, &str), String> {
+  if payload.len() > max_bytes {
+    return Err(crate::wire::codec::GuestError::PayloadTooLarge { size: payload.len(), limit: max_bytes }.to_string());
+  }
+  let (first, rest) = decode_postcard_str(payload).map_err(|e| e.to_string())?;
+  let (second, tail) = decode_postcard_str(rest).map_err(|e| e.to_string())?;
+  if !tail.is_empty() {
+    return Err(crate::wire::codec::GuestError::TrailingBytes { remaining: tail.len() }.to_string());
+  }
+  Ok((first, second))
 }
 
 #[inline]

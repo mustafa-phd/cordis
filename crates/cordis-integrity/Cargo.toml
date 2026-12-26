@@ -11,10 +11,11 @@ repository.workspace = true
 default = ["std", "hash"]
 std = []
 hash = ["dep:blake3"]
-pqc = ["std", "hash", "dep:fips203", "dep:fips204", "dep:zeroize"]
+pqc = ["std", "hash", "dep:base64", "dep:fips203", "dep:fips204", "dep:zeroize"]
 ledger = ["std", "hash"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 fips203 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
