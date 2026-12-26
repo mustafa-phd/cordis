@@ -20,10 +20,16 @@ impl fmt::Debug for ClientIdentity {
   }
 }
 impl ClientIdentity {
-  crate::fwd_methods! {
-    pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self => Self::Pem { cert_chain_pem: c.into(), private_key_pem: k.into() };
-    pub fn from_pem_bundle(p: impl Into<Vec<u8>>) -> Self => Self::PemBundle(p.into());
-    pub fn from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self => Self::Der { cert_chain_der: c, private_key_der: k.into() };
+  pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    Self::Pem { cert_chain_pem: c.into(), private_key_pem: k.into() }
+  }
+
+  pub fn from_pem_bundle(p: impl Into<Vec<u8>>) -> Self {
+    Self::PemBundle(p.into())
+  }
+
+  pub fn from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    Self::Der { cert_chain_der: c, private_key_der: k.into() }
   }
 }
 
@@ -81,14 +87,37 @@ impl HttpTlsConfig {
     copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, session_cache_capacity: usize => with_session_cache_capacity];
     slice: [custom_ca_certs_pem => with_custom_ca_pem, custom_ca_certs_der => with_custom_ca_der]
   );
-  crate::fwd_methods! {
-    pub fn new() -> Self => Self::default();
-    pub fn digest(&self) -> [u8; 32] => *self.cached_digest.0.get_or_init(|| cordis_integrity::codec::encode_postcard(self).map(|b| *cordis_integrity::blake3_hash(&b).as_bytes()).unwrap_or_else(|_| *cordis_integrity::blake3_hash(&[]).as_bytes()));
-    pub fn client_identity(&self) -> Option<&ClientIdentity> => self.client_identity.as_ref();
-    pub fn with_client_identity(mut self, id: ClientIdentity) -> Self => { self.client_identity = Some(id); self.cached_digest = DigestCache::default(); self };
-    pub fn with_client_identity_pem(self, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self => self.with_client_identity(ClientIdentity::from_pem(c, k));
-    pub fn with_client_identity_pem_bundle(self, p: impl Into<Vec<u8>>) -> Self => self.with_client_identity(ClientIdentity::from_pem_bundle(p));
-    pub fn with_client_identity_der(self, c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self => self.with_client_identity(ClientIdentity::from_der(c, k));
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn digest(&self) -> [u8; 32] {
+    *self
+      .cached_digest
+      .0
+      .get_or_init(|| cordis_integrity::codec::encode_postcard(self).map(|b| *cordis_integrity::blake3_hash(&b).as_bytes()).unwrap_or_else(|_| *cordis_integrity::blake3_hash(&[]).as_bytes()))
+  }
+
+  pub fn client_identity(&self) -> Option<&ClientIdentity> {
+    self.client_identity.as_ref()
+  }
+
+  pub fn with_client_identity(mut self, id: ClientIdentity) -> Self {
+    self.client_identity = Some(id);
+    self.cached_digest = DigestCache::default();
+    self
+  }
+
+  pub fn with_client_identity_pem(self, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    self.with_client_identity(ClientIdentity::from_pem(c, k))
+  }
+
+  pub fn with_client_identity_pem_bundle(self, p: impl Into<Vec<u8>>) -> Self {
+    self.with_client_identity(ClientIdentity::from_pem_bundle(p))
+  }
+
+  pub fn with_client_identity_der(self, c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    self.with_client_identity(ClientIdentity::from_der(c, k))
   }
 }
 
@@ -110,14 +139,34 @@ mod native {
   static BUILDS: AtomicU64 = AtomicU64::new(0);
   static HITS: AtomicU64 = AtomicU64::new(0);
 
-  crate::fwd_methods! {
-    fn cache() -> &'static Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>> => { static C: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY))); &C };
-    pub fn validated_tls_cache_builds() -> u64 => BUILDS.load(Ordering::Relaxed);
-    pub fn validated_tls_cache_hits() -> u64 => HITS.load(Ordering::Relaxed);
-    pub fn validated_tls_cache_len() -> usize => cache().lock().map_or(0, |g| g.len());
-    pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> => cached_http_rustls_client_config_with_digest(tls).map(|(cfg, _)| cfg);
-    pub fn parse_pem_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, HttpError> => PrivateKeyDer::from_pem_slice(pem).map_err(|e| HttpError::config_error(format!("invalid key PEM: {e}")));
-    pub fn parse_pem_certs(mut pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, HttpError> => { let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut pem).collect::<Result<_, _>>().map_err(|e| HttpError::config_error(format!("invalid cert PEM: {e}")))?; (!certs.is_empty()).then_some(certs).ok_or_else(|| HttpError::config_error("PEM contained no certificates")) };
+  fn cache() -> &'static Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>> {
+    static C: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
+    &C
+  }
+
+  pub fn validated_tls_cache_builds() -> u64 {
+    BUILDS.load(Ordering::Relaxed)
+  }
+
+  pub fn validated_tls_cache_hits() -> u64 {
+    HITS.load(Ordering::Relaxed)
+  }
+
+  pub fn validated_tls_cache_len() -> usize {
+    cache().lock().map_or(0, |g| g.len())
+  }
+
+  pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> {
+    cached_http_rustls_client_config_with_digest(tls).map(|(cfg, _)| cfg)
+  }
+
+  pub fn parse_pem_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, HttpError> {
+    PrivateKeyDer::from_pem_slice(pem).map_err(|e| HttpError::config_error(format!("invalid key PEM: {e}")))
+  }
+
+  pub fn parse_pem_certs(mut pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, HttpError> {
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut pem).collect::<Result<_, _>>().map_err(|e| HttpError::config_error(format!("invalid cert PEM: {e}")))?;
+    (!certs.is_empty()).then_some(certs).ok_or_else(|| HttpError::config_error("PEM contained no certificates"))
   }
   fn webpki_roots() -> &'static Arc<RootCertStore> {
     static R: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {

@@ -27,14 +27,10 @@ fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
 #[inline]
 fn has_invalid_field_byte(bytes: &[u8], nul: bool) -> bool {
   let (chunks, rem) = bytes.as_chunks::<8>();
-  for chunk in chunks {
+  chunks.iter().any(|chunk| {
     let w = u64::from_ne_bytes(*chunk);
-    let hit = super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK) | if nul { super::has_zero_byte(w) } else { 0 };
-    if hit != 0 {
-      return true;
-    }
-  }
-  rem.iter().any(|&c| c == b'\r' || c == b'\n' || (nul && c == 0))
+    (super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK) | if nul { super::has_zero_byte(w) } else { 0 }) != 0
+  }) || rem.iter().any(|&c| c == b'\r' || c == b'\n' || (nul && c == 0))
 }
 
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
@@ -54,29 +50,49 @@ impl SseEvent {
     self.buf.extend_from_slice(b"\n");
     Ok(self)
   }
+
   fn into_frame(mut self) -> SseBytes {
     self.buf.extend_from_slice(b"\n");
     self.buf.freeze()
   }
-  cordis_http::fwd_methods! {
-    pub fn new() -> Self => Self { buf: SseBytesMut::with_capacity(128) };
-    pub fn event(self, name: impl AsRef<str>) -> Res<Self> => self.field(b"event: ", name.as_ref(), false);
-    pub fn id(self, id: impl AsRef<str>) -> Res<Self> => self.field(b"id: ", id.as_ref(), true);
-    pub fn retry(mut self, duration: Duration) -> Self => {
-      let mut tmp = [0u8; 40];
-      let digits = crate::fmt_u128(duration.as_millis(), &mut tmp);
-      self.buf.reserve(8 + digits.len());
-      self.buf.extend_from_slice(b"retry: ");
-      self.buf.extend_from_slice(digits);
-      self.buf.extend_from_slice(b"\n");
-      self
-    };
-    pub fn comment(self, text: impl AsRef<str>) -> Res<Self> => self.field(b":", text.as_ref(), false);
-    pub fn into_bytes(self) -> Bytes => {
-      #[cfg(not(target_arch = "wasm32"))] { cordis_http::native_to_bytes(self.into_frame()) }
-      #[cfg(target_arch = "wasm32")] { self.into_frame() }
-    };
+
+  pub fn new() -> Self {
+    Self { buf: SseBytesMut::with_capacity(256) }
   }
+
+  pub fn event(self, name: impl AsRef<str>) -> Res<Self> {
+    self.field(b"event: ", name.as_ref(), false)
+  }
+
+  pub fn id(self, id: impl AsRef<str>) -> Res<Self> {
+    self.field(b"id: ", id.as_ref(), true)
+  }
+
+  pub fn retry(mut self, duration: Duration) -> Self {
+    let mut tmp = [0u8; 40];
+    let digits = crate::fmt_u128(duration.as_millis(), &mut tmp);
+    self.buf.reserve(8 + digits.len());
+    self.buf.extend_from_slice(b"retry: ");
+    self.buf.extend_from_slice(digits);
+    self.buf.extend_from_slice(b"\n");
+    self
+  }
+
+  pub fn comment(self, text: impl AsRef<str>) -> Res<Self> {
+    self.field(b":", text.as_ref(), false)
+  }
+
+  pub fn into_bytes(self) -> Bytes {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      cordis_http::native_to_bytes(self.into_frame())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.into_frame()
+    }
+  }
+
   pub fn data(mut self, data: impl AsRef<str>) -> Self {
     let mut rem = data.as_ref().as_bytes();
     self.buf.reserve(rem.len() + 28);
@@ -94,6 +110,7 @@ impl SseEvent {
       }
     }
   }
+
   #[cfg(feature = "json")]
   pub fn json_data<T: serde::Serialize>(mut self, data: T) -> Res<Self> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -124,11 +141,23 @@ impl Default for SseKeepAlive {
   }
 }
 impl SseKeepAlive {
-  cordis_http::fwd_methods! {
-    pub fn new() -> Self => Self::default();
-    pub fn interval(mut self, interval: Duration) -> Self => { self.interval = interval; self };
-    pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> => { self.frame = SseEvent::new().comment(text)?.into_frame(); Ok(self) };
-    pub fn event(mut self, event: SseEvent) -> Self => { self.frame = event.into_frame(); self };
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn interval(mut self, interval: Duration) -> Self {
+    self.interval = interval;
+    self
+  }
+
+  pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> {
+    self.frame = SseEvent::new().comment(text)?.into_frame();
+    Ok(self)
+  }
+
+  pub fn event(mut self, event: SseEvent) -> Self {
+    self.frame = event.into_frame();
+    self
   }
 }
 
@@ -153,7 +182,8 @@ impl crate::Response {
     if period.is_zero() {
       return self.sse(events);
     }
-    let (mut events, mut ticker) = (Box::pin(events), tokio::time::interval_at(tokio::time::Instant::now() + period, period));
+    let mut events = Box::pin(events);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     self.sse_stream(Box::pin(futures_util::stream::poll_fn(move |cx| match events.as_mut().poll_next(cx) {
       Poll::Ready(Some(item)) => {
@@ -173,22 +203,22 @@ pub struct Sse<S> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl<S> Sse<S> {
-  cordis_http::fwd_methods! {
-    pub fn new(stream: S) -> Self => Self { stream, keep_alive: None };
-    pub fn keep_alive(mut self, keep_alive: SseKeepAlive) -> Self => { self.keep_alive = Some(keep_alive); self };
+  pub fn new(stream: S) -> Self {
+    Self { stream, keep_alive: None }
+  }
+
+  pub fn keep_alive(mut self, keep_alive: SseKeepAlive) -> Self {
+    self.keep_alive = Some(keep_alive);
+    self
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl<S: futures_util::Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static> crate::IntoResponse for Sse<S> {
   fn into_response(self, res: &crate::Response) -> Res<()> {
     match self.keep_alive {
-      Some(ka) => {
-        res.sse_with_keepalive(self.stream, ka);
-      }
-      None => {
-        res.sse(self.stream);
-      }
-    }
+      Some(ka) => res.sse_with_keepalive(self.stream, ka),
+      None => res.sse(self.stream),
+    };
     Ok(())
   }
 }

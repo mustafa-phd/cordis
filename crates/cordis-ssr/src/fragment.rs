@@ -120,7 +120,7 @@ use {
     error::SsrError,
     escape::{write_attr, write_escaped_style},
     html::{Attrs, Html, IntoHtml, fragment, style},
-    sanitize::{allowlisted_fragment_tag, is_allowed_fragment_attr_pair, is_void_tag, visit_safe_head_element},
+    sanitize::{allowlisted_fragment_attr_key, allowlisted_fragment_tag, is_void_tag, visit_safe_head_element},
   },
   cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits},
   serde::de::DeserializeOwned,
@@ -163,12 +163,28 @@ fn clean_fragment_attrs(attrs: Vec<(String, String)>) -> Attrs {
   }
   let mut out = Vec::with_capacity(attrs.len());
   for (k, v) in attrs {
-    if is_allowed_fragment_attr_pair(&k, &v) {
-      let key = if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k };
-      out.push((Cow::Owned(key), Cow::Owned(v)));
+    if let Some(canonical) = allowlisted_fragment_attr_key(&k, &v) {
+      let key = match canonical {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k }),
+      };
+      out.push((key, Cow::Owned(v)));
     }
   }
   out
+}
+
+#[cfg(feature = "runtime")]
+#[inline]
+fn lower_html_node_step(mut node: HtmlNode) -> Result<Html, (&'static str, Attrs, Vec<HtmlNode>)> {
+  match &mut node {
+    HtmlNode::Text(s) => Ok(Html::Text(std::mem::take(s).into())),
+    HtmlNode::Element { tag, attrs, children } => {
+      let Some(canonical_tag) = allowlisted_fragment_tag(tag) else { return Ok(Html::Empty) };
+      let clean = clean_fragment_attrs(std::mem::take(attrs));
+      if is_void_tag(canonical_tag) { Ok(Html::Element(canonical_tag, clean, Vec::new())) } else { Err((canonical_tag, clean, std::mem::take(children))) }
+    }
+  }
 }
 
 #[cfg(feature = "runtime")]
@@ -182,20 +198,11 @@ fn html_node_into_html_iter(root: HtmlNode) -> Html {
   let (mut stack, mut out) = (vec![Frame::Enter(root)], Vec::new());
   while let Some(frame) = stack.pop() {
     match frame {
-      Frame::Enter(mut node) => match &mut node {
-        HtmlNode::Text(s) => out.push(Html::Text(std::mem::take(s).into())),
-        HtmlNode::Element { tag, attrs, children } => {
-          let Some(canonical_tag) = allowlisted_fragment_tag(tag) else {
-            out.push(Html::Empty);
-            continue;
-          };
-          let clean = clean_fragment_attrs(std::mem::take(attrs));
-          if is_void_tag(canonical_tag) {
-            out.push(Html::Element(canonical_tag, clean, Vec::new()));
-          } else {
-            stack.push(Frame::Finish(canonical_tag, clean, out.len()));
-            stack.extend(std::mem::take(children).into_iter().rev().map(Frame::Enter));
-          }
+      Frame::Enter(node) => match lower_html_node_step(node) {
+        Ok(html) => out.push(html),
+        Err((tag, clean, children)) => {
+          stack.push(Frame::Finish(tag, clean, out.len()));
+          stack.extend(children.into_iter().rev().map(Frame::Enter));
         }
       },
       Frame::Finish(tag, attrs, start) => {
@@ -208,18 +215,13 @@ fn html_node_into_html_iter(root: HtmlNode) -> Html {
 }
 
 #[cfg(feature = "runtime")]
-fn html_node_into_html_rec(mut node: HtmlNode, depth: usize) -> Html {
+fn html_node_into_html_rec(node: HtmlNode, depth: usize) -> Html {
   if depth == 0 {
     return html_node_into_html_iter(node);
   }
-  match &mut node {
-    HtmlNode::Text(s) => Html::Text(std::mem::take(s).into()),
-    HtmlNode::Element { tag, attrs, children } => {
-      let Some(canonical_tag) = allowlisted_fragment_tag(tag) else { return Html::Empty };
-      let clean = clean_fragment_attrs(std::mem::take(attrs));
-      let built = if is_void_tag(canonical_tag) { Vec::new() } else { std::mem::take(children).into_iter().map(|c| html_node_into_html_rec(c, depth - 1)).collect() };
-      Html::Element(canonical_tag, clean, built)
-    }
+  match lower_html_node_step(node) {
+    Ok(html) => html,
+    Err((tag, clean, children)) => Html::Element(tag, clean, children.into_iter().map(|c| html_node_into_html_rec(c, depth - 1)).collect()),
   }
 }
 

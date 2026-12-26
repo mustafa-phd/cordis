@@ -308,6 +308,18 @@ async fn signed_cookies_roundtrip_tamper_resistance_and_key_rotation() {
   }
   let signed_v2 = cordis_server::http::cookie::sign_cookie_value("sid", "user.42.admin", &ring_v2_rot);
   assert_eq!(cordis_server::http::cookie::verify_cookie_value("sid", &signed_v2, &ring_v2_rot), Some(VerifiedCookie { value: "user.42.admin", rotated: false }));
+
+  // Verify CookieKey implements Zeroize + ZeroizeOnDrop and zeroize() wipes key material.
+  fn assert_zeroize_on_drop<T: zeroize::Zeroize + zeroize::ZeroizeOnDrop>() {}
+  assert_zeroize_on_drop::<CookieKey>();
+  let mut wiped = CookieKey::from_bytes([0xCCu8; 32]);
+  let orig_ring = CookieKeyRing::new(wiped.clone());
+  let orig_signed = cordis_server::http::cookie::sign_cookie_value("sid", "secret", &orig_ring);
+  assert!(cordis_server::http::cookie::verify_cookie_value("sid", &orig_signed, &orig_ring).is_some());
+  zeroize::Zeroize::zeroize(&mut wiped);
+  assert_eq!(wiped, CookieKey::from_bytes([0u8; 32]));
+  assert!(cordis_server::http::cookie::verify_cookie_value("sid", &orig_signed, &CookieKeyRing::new(wiped)).is_none());
+
   dispose(&ctx).await;
 }
 

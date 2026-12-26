@@ -139,11 +139,10 @@ impl TemplateWatcher {
         has.then(|| lock::write(&cache).evict_dir_prefixes(&keys, false)).filter(|e| !non_empty || !e.is_empty())
       };
       let is_tpl = is_template_path(&path);
+      let root_keys = [Some(raw_root.as_path()), canon_ref, prev_ref];
       let inv = match ev.kind {
-        WatchEventKind::RemoveDir if is_root => Some(lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), canon_ref, prev_ref], true)),
-        WatchEventKind::Any | WatchEventKind::CreateDir if is_root => {
-          Some(if evict_on_modify { lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), canon_ref, prev_ref], true) } else { Vec::new() })
-        }
+        WatchEventKind::RemoveDir if is_root => Some(lock::write(&cache).evict_dir_prefixes(&root_keys, true)),
+        WatchEventKind::Any | WatchEventKind::CreateDir if is_root => Some(if evict_on_modify { lock::write(&cache).evict_dir_prefixes(&root_keys, true) } else { Vec::new() }),
         WatchEventKind::RemoveDir => evict_if_dir(false),
         WatchEventKind::CreateDir => {
           if evict_on_modify {

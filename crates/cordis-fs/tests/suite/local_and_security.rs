@@ -1,6 +1,6 @@
 #[cfg(unix)]
 use crate::common::create_fifo;
-use crate::common::{TestDir, WatchHarness, assert_err, confined_local_fs, local_fs, next_matching_event, pos_lt, set_mtime};
+use crate::common::{TestDir, WatchHarness, assert_err, confined_local_fs, local_fs, next_matching_event, pos_lt, recv_timeout, set_mtime};
 use cordis_fs::local::confine::{
   ConfineError, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, normalize_confined_rel_path, read_bounded_bytes, read_bounded_bytes_async, read_bounded_string,
   read_bounded_string_async, read_bounded_string_nofollow,
@@ -11,8 +11,8 @@ use cordis_fs::local::safe_open::{
 };
 use cordis_fs::local::watcher::{classify_event_kind, map_event_kind, merge_event_kind};
 use cordis_fs::{
-  CopyOptions, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, LocalFs, OpenOptions, OpenedBody, RemoveOptions, StatOptions, WalkOptions, WatchEvent, WatchEventKind, WatchFilter,
-  WatchOptions, WriteOptions, collect_stream, is_temporary_file,
+  BoxFuture, Capabilities, CopyOptions, DirEntryStream, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, FsResult, LocalFs, OpContext, OpenOptions, OpenedBody,
+  RealpathResult, RemoveOptions, StatOptions, Stats, SupportedOps, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions, collect_stream, is_temporary_file,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
+use url::Url;
 
 const W10: WatchOptions = WatchOptions { debounce_ms: Some(10), filter: None };
 
@@ -2191,4 +2192,157 @@ fn shared_atomic_nofollow_and_canonicalize_best_effort() {
   }
   let dir_err = cordis_fs::write_file_atomic_nofollow(&root.join("sub"), b"x", 0o600, "secret key", true).unwrap_err();
   assert!(dir_err.contains("refusing to overwrite directory secret key"), "unexpected error: {dir_err}");
+}
+
+#[tokio::test]
+async fn confined_local_watch_and_reroute_enforce_confinement_and_policy() {
+  let tmp = TestDir::new("watch-confine");
+  let root = tmp.path().join("root");
+  let inside = root.join("inside");
+  let outside = tmp.path().join("outside");
+  std::fs::create_dir_all(&inside).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  let inside_url = Url::from_directory_path(&inside).unwrap();
+  let outside_url = Url::from_directory_path(&outside).unwrap();
+
+  // 1. Direct LocalFs::confined(root).watch(...) rejects out-of-root paths and symlink escapes.
+  let confined = LocalFs::confined(&root);
+  let out_watcher = Arc::new(Watcher::new(outside_url.clone(), WatchOptions::default()));
+  assert_eq!(confined.watch(out_watcher).err().unwrap().code, FsErrorCode::InterceptDenied);
+
+  #[cfg(unix)]
+  {
+    let escape = root.join("escape_link");
+    std::os::unix::fs::symlink(&outside, &escape).unwrap();
+    let escape_url = Url::from_directory_path(&escape).unwrap();
+    let esc_watcher = Arc::new(Watcher::new(escape_url, WatchOptions::default()));
+    assert_eq!(confined.watch(esc_watcher).err().unwrap().code, FsErrorCode::InterceptDenied);
+  }
+
+  // Inside path works directly on confined LocalFs.
+  let ok_watcher = Arc::new(Watcher::new(inside_url.clone(), WatchOptions::default()));
+  let disp = confined.watch(ok_watcher).unwrap();
+  disp();
+
+  // 2. Fs with LocalFs::confined(root) and NO FsPolicy still enforces confinement on watch().
+  let fs_no_pol = Fs::new();
+  let _g1 = fs_no_pol.mount("file:", Arc::new(LocalFs::confined(&root))).unwrap();
+  assert_eq!(fs_no_pol.watch(&outside_url).err().unwrap().code, FsErrorCode::InterceptDenied);
+  #[cfg(unix)]
+  {
+    let escape_url = Url::from_directory_path(root.join("escape_link")).unwrap();
+    assert_eq!(fs_no_pol.watch(&escape_url).err().unwrap().code, FsErrorCode::InterceptDenied);
+  }
+  let w_in = fs_no_pol.watch(&inside_url).unwrap();
+  w_in.dispose();
+
+  // 3. Fs with LocalFs::confined(root) AND broader FsPolicy enforces the stricter LocalFs root.
+  let fs_broad_base = Fs::new();
+  let _g2 = fs_broad_base.mount("file:", Arc::new(LocalFs::confined(&root))).unwrap();
+  let fs_broad = fs_broad_base.with_intercept(FsIntercept::allow(Url::from_directory_path(tmp.path()).unwrap().as_str(), FsPermissionSet::ALL)).unwrap();
+  assert_eq!(fs_broad.watch(&outside_url).err().unwrap().code, FsErrorCode::InterceptDenied);
+  let w_broad_in = fs_broad.watch(&inside_url).unwrap();
+  w_broad_in.dispose();
+
+  // 4. Dynamic remount via Fs::reroute_watchers fails closed when new mount confinement rejects w.url().
+  let fs_remount = Fs::new();
+  let _base = fs_remount.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let watcher = fs_remount.watch(&outside_url).unwrap();
+  let (tx_err, mut rx_err) = tokio::sync::mpsc::unbounded_channel();
+  let _unsub = watcher.on_error(move |e| {
+    let _ = tx_err.send(e);
+  });
+  // Mount a stricter confined provider over the same prefix: reroute_watchers must fail closed and emit error.
+  let _overlay = fs_remount.mount(outside_url.as_str(), Arc::new(LocalFs::confined(&root))).unwrap();
+  let err = recv_timeout(&mut rx_err).await;
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  watcher.dispose();
+}
+
+#[tokio::test]
+async fn local_statfs_reports_capacity_and_enforces_confinement() {
+  let tmp = TestDir::new("local-statfs");
+  let root = tmp.path().join("root");
+  let outside = tmp.path().join("outside");
+  std::fs::create_dir_all(&root).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  let file_path = root.join("hello.txt");
+  std::fs::write(&file_path, b"hello").unwrap();
+
+  let fs = Fs::new();
+  let _g = fs.mount("file:", Arc::new(LocalFs::confined(&root))).unwrap();
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let file_url = Url::from_file_path(&file_path).unwrap();
+  let missing_url = Url::from_file_path(root.join("missing.txt")).unwrap();
+  let outside_url = Url::from_directory_path(&outside).unwrap();
+
+  assert_eq!(LocalFs::new().supported_ops().statfs, cfg!(unix));
+
+  #[cfg(unix)]
+  {
+    let st = fs.statfs(&root_url).await.unwrap();
+    assert!(st.bsize > 0);
+    assert!(st.blocks > 0);
+    assert!(st.bfree <= st.blocks);
+    assert!(st.bavail <= st.blocks);
+    let json = serde_json::to_value(st).unwrap();
+    assert!(json.get("type").is_some(), "expected JSON key 'type': {json}");
+
+    // Works on regular file, rejects trailing slash on regular file, rejects missing and outside paths.
+    let st_file = fs.statfs(&file_url).await.unwrap();
+    assert_eq!(st_file.bsize, st.bsize);
+    assert_err!(fs.statfs(format!("{file_url}/")).await, NotADirectory);
+    assert_err!(fs.statfs(&missing_url).await, NotFound);
+    assert_err!(fs.statfs(&outside_url).await, InterceptDenied);
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = (root_url, file_url, missing_url, outside_url);
+  }
+}
+
+#[tokio::test]
+async fn walk_confined_local_matches_generic_fs_walk() {
+  struct NoFastWalk(LocalFs);
+  impl FsProvider for NoFastWalk {
+    fn capabilities(&self) -> Capabilities {
+      self.0.capabilities()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.0.supported_ops()
+    }
+    fn is_confined(&self) -> bool {
+      self.0.is_confined()
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      self.0.stat(url, follow, ctx)
+    }
+    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
+      self.0.readdir(url, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+      self.0.realpath(url, ctx)
+    }
+  }
+
+  let tmp = TestDir::new("walk-parity");
+  let root = tmp.path().join("tree");
+  std::fs::create_dir_all(root.join("a/b")).unwrap();
+  std::fs::write(root.join("top.txt"), b"1").unwrap();
+  std::fs::write(root.join("a/mid.rs"), b"22").unwrap();
+  std::fs::write(root.join("a/b/leaf.rs"), b"333").unwrap();
+  let root_url = Url::from_directory_path(&root).unwrap();
+
+  let fs_fast = Fs::new();
+  let _g1 = fs_fast.mount("file:", Arc::new(LocalFs::confined(&root))).unwrap();
+  let fs_generic = Fs::new();
+  let _g2 = fs_generic.mount("file:", Arc::new(NoFastWalk(LocalFs::confined(&root)))).unwrap();
+
+  let opts = WalkOptions { stat: true, ..WalkOptions::default() };
+  let fast_items: Vec<(String, EntryType, Option<u64>)> =
+    fs_fast.walk_with(&root_url, opts.clone()).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| (e.relative_path, e.entry_type, e.stat.map(|s| s.size))).collect();
+  let generic_items: Vec<(String, EntryType, Option<u64>)> =
+    fs_generic.walk_with(&root_url, opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| (e.relative_path, e.entry_type, e.stat.map(|s| s.size))).collect();
+  assert_eq!(fast_items, generic_items);
+  assert_eq!(fast_items.len(), 5);
 }

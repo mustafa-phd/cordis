@@ -212,7 +212,12 @@ impl<'a> Scanner<'a, '_> {
     (self.i < self.end && self.read_braced()?.0.trim() == close_kw).then_some(ops).ok_or_else(|| TemplateError::parse(format!("expected `{{{close_kw}}}` after `{{:else}}`"), self.sp(open)))
   }
   fn scan_body(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext, mut named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<Vec<IrOp>, TemplateError> {
-    let (mut ops, mut lit, mut same_tag_depth) = (Vec::new(), String::new(), 0usize);
+    let (mut ops, mut lit, mut same_tag_depth) = if self.depth == 0 {
+      let rem = self.end.saturating_sub(self.i);
+      (Vec::with_capacity((rem / 64).clamp(4, 64)), String::with_capacity(rem.min(256)), 0usize)
+    } else {
+      (Vec::new(), String::new(), 0usize)
+    };
     let check_lt = text_ctx == EscapeContext::Text || close_tag.is_some();
     while self.i < self.end {
       let bytes = &self.src.as_bytes()[self.i..self.end];
@@ -992,58 +997,52 @@ fn strip_kw_rel<'a>(s: &'a str, kw: &str) -> Option<(&'a str, usize)> {
 }
 
 fn decode_dom_id_named_entity(ent: &[u8]) -> Option<char> {
-  match (ent.len(), ent.first()? | 0x20) {
-    (2, b'l') if (ent[1] | 0x20) == b't' => Some('<'),
-    (2, b'g') if (ent[1] | 0x20) == b't' => Some('>'),
-    (3, b'a') if ent.eq_ignore_ascii_case(b"amp") => Some('&'),
-    (3, b't') if ent.eq_ignore_ascii_case(b"tab") => Some('\t'),
-    (3, b's') if ent.eq_ignore_ascii_case(b"sol") => Some('/'),
-    (4, b'q') if ent.eq_ignore_ascii_case(b"quot") => Some('"'),
-    (4, b'a') if ent.eq_ignore_ascii_case(b"apos") => Some('\''),
-    (4, b'b') if ent.eq_ignore_ascii_case(b"bsol") => Some('\\'),
-    (4, b'd') if ent.eq_ignore_ascii_case(b"dash") => Some('-'),
-    (5, b'c') if ent.eq_ignore_ascii_case(b"colon") => Some(':'),
-    (6, b'd') if ent.eq_ignore_ascii_case(b"dollar") => Some('$'),
-    (6, b'l') if ent.eq_ignore_ascii_case(b"lowbar") => Some('_'),
-    (6, b'h') if ent.eq_ignore_ascii_case(b"hyphen") => Some('-'),
-    (7, b'n') if ent.eq_ignore_ascii_case(b"newline") => Some('\n'),
-    _ => None,
-  }
+  const NAMED: &[(&[u8], char)] = &[
+    (b"lt", '<'),
+    (b"gt", '>'),
+    (b"amp", '&'),
+    (b"tab", '\t'),
+    (b"sol", '/'),
+    (b"quot", '"'),
+    (b"apos", '\''),
+    (b"bsol", '\\'),
+    (b"dash", '-'),
+    (b"colon", ':'),
+    (b"dollar", '$'),
+    (b"lowbar", '_'),
+    (b"hyphen", '-'),
+    (b"newline", '\n'),
+  ];
+  NAMED.iter().find_map(|&(k, c)| (k.len() == ent.len() && ent.eq_ignore_ascii_case(k)).then_some(c))
 }
 
 fn decode_dom_id_attr(raw: &str) -> Option<Cow<'_, str>> {
   let bytes = raw.as_bytes();
-  let Some(first) = find_byte(b'&', bytes) else { return Some(Cow::Borrowed(raw)) };
+  let Some(mut pos) = find_byte(b'&', bytes) else { return Some(Cow::Borrowed(raw)) };
   let mut out = String::with_capacity(bytes.len());
-  out.push_str(&raw[..first]);
-  let mut pos = first;
+  out.push_str(&raw[..pos]);
   while pos < bytes.len() {
     let rest = &bytes[pos + 1..];
+    let mut handled = false;
     if rest.first() == Some(&b'#') {
       let is_hex = matches!(rest.get(1), Some(b'x' | b'X'));
-      let start_digits = 1 + usize::from(is_hex);
-      let mut idx = start_digits;
-      while idx < rest.len() && if is_hex { rest[idx].is_ascii_hexdigit() } else { rest[idx].is_ascii_digit() } {
-        idx += 1;
-      }
-      if idx > start_digits {
+      let start = 1 + usize::from(is_hex);
+      let idx = start + rest[start..].iter().take_while(|b| if is_hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() }).count();
+      if idx > start {
         let ent_end = pos + 1 + idx + usize::from(rest.get(idx) == Some(&b';'));
         out.push_str(&decode_entities(&raw[pos..ent_end]));
         pos = ent_end;
-      } else {
-        out.push('&');
-        pos += 1;
+        handled = true;
       }
     } else if rest.first().is_some_and(u8::is_ascii_alphabetic) {
       let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
       if rest.get(len) == Some(&b';') {
         out.push(decode_dom_id_named_entity(&rest[..len])?);
         pos += len + 2;
-      } else {
-        out.push('&');
-        pos += 1;
+        handled = true;
       }
-    } else {
+    }
+    if !handled {
       out.push('&');
       pos += 1;
     }
@@ -1051,9 +1050,7 @@ fn decode_dom_id_attr(raw: &str) -> Option<Cow<'_, str>> {
       out.push_str(&raw[pos..]);
       break;
     };
-    if next > 0 {
-      out.push_str(&raw[pos..pos + next]);
-    }
+    out.push_str(&raw[pos..pos + next]);
     pos += next;
   }
   Some(Cow::Owned(out))

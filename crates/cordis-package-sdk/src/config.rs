@@ -1,25 +1,29 @@
 //! Configuration value and schema re-exports and bounded-depth serde deserializers.
 #[cfg(feature = "runtime")]
-use alloc::string::String;
-#[cfg(feature = "runtime")]
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use cordis_integrity::config_de::{ConfigDecodeError, ConfigDecodeOptions, ConfigNode, ConfigNodeKind, deserialize_config_node};
 use cordis_package_wasm::wire::codec::GuestError;
 #[cfg(feature = "runtime")]
-use cordis_package_wasm::wire::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES};
+use cordis_package_wasm::wire::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, PostcardError};
 pub use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WireConfigValue};
 use serde::de::DeserializeOwned;
+
+const WIRE_OPTS: ConfigDecodeOptions =
+  ConfigDecodeOptions { reject_non_finite_floats: true, check_ignored_depth: true, checked_int_narrowing: true, ..ConfigDecodeOptions::new(MAX_CONFIG_DECODE_DEPTH) };
+
 #[inline]
-const fn wire_config_decode_options() -> ConfigDecodeOptions {
-  ConfigDecodeOptions { reject_non_finite_floats: true, check_ignored_depth: true, checked_int_narrowing: true, ..ConfigDecodeOptions::new(MAX_CONFIG_DECODE_DEPTH) }
-}
-#[inline]
-fn map_config_decode_error(err: ConfigDecodeError) -> GuestError {
+fn map_cfg_err(err: ConfigDecodeError) -> GuestError {
   match err {
     ConfigDecodeError::DepthExceeded { max } => GuestError::DepthExceeded { max },
     ConfigDecodeError::Message(msg) => GuestError::ConfigDecode(msg),
   }
 }
+
+/// Deserializes a [`WireConfigValue`] into `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
+pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> {
+  deserialize_config_node(WireConfigNode(value), WIRE_OPTS).map_err(map_cfg_err)
+}
+
 #[derive(Clone, Copy)]
 struct WireConfigNode<'a>(&'a WireConfigValue);
 impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
@@ -35,6 +39,7 @@ impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
       WireConfigValue::Object(entries) => ConfigNodeKind::Object(entries.len()),
     }
   }
+
   #[inline]
   fn array_get(self, index: usize) -> Option<Self> {
     match self.0 {
@@ -42,6 +47,7 @@ impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
       _ => None,
     }
   }
+
   #[inline]
   fn object_get(self, index: usize) -> Option<(&'de str, Self)> {
     match self.0 {
@@ -50,17 +56,16 @@ impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
     }
   }
 }
-/// Deserializes a [`WireConfigValue`] (wire-compatible with `cordis_spec::ConfigValue`)
-/// into any `serde::Deserialize` config type `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
-pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> {
-  deserialize_config_node(WireConfigNode(value), wire_config_decode_options()).map_err(map_config_decode_error)
-}
+
 #[cfg(feature = "runtime")]
 mod flat_wire {
   use super::*;
   use cordis_integrity::{WireCursor, WireCursorError};
+
   const INLINE_ARRAY_SLOTS: usize = 4;
   const INLINE_OBJECT_SLOTS: usize = 8;
+  const FLAT_OPTS: ConfigDecodeOptions = ConfigDecodeOptions { check_ignored_depth: false, ..WIRE_OPTS };
+
   #[derive(Clone, Copy)]
   enum Node<'de, I: Copy> {
     Null,
@@ -84,23 +89,30 @@ mod flat_wire {
       Self::Wire(err)
     }
   }
+
   #[cold]
   fn map_wire_err(err: WireCursorError) -> GuestError {
-    use cordis_package_wasm::wire::codec::PostcardError;
-    match err {
-      WireCursorError::UnexpectedEnd => GuestError::Postcard(PostcardError::DeserializeUnexpectedEnd),
-      WireCursorError::BadVarint(_) | WireCursorError::LimitExceeded { .. } => GuestError::Postcard(PostcardError::DeserializeBadVarint),
-      WireCursorError::BadUtf8 => GuestError::Postcard(PostcardError::DeserializeBadUtf8),
-    }
+    GuestError::Postcard(match err {
+      WireCursorError::UnexpectedEnd => PostcardError::DeserializeUnexpectedEnd,
+      WireCursorError::BadVarint(_) | WireCursorError::LimitExceeded { .. } => PostcardError::DeserializeBadVarint,
+      WireCursorError::BadUtf8 => PostcardError::DeserializeBadUtf8,
+    })
   }
+
   #[cold]
   fn map_inline_err(err: InlineErr) -> GuestError {
     match err {
       InlineErr::Wire(e) => map_wire_err(e),
-      InlineErr::BadBool => GuestError::Postcard(cordis_package_wasm::wire::codec::PostcardError::DeserializeBadBool),
+      InlineErr::BadBool => GuestError::Postcard(PostcardError::DeserializeBadBool),
       InlineErr::InvalidTag | InlineErr::Overflow => GuestError::ConfigDecode(String::from("invalid wire config discriminant")),
     }
   }
+
+  #[inline(always)]
+  fn zigzag_i64(zz: u64) -> i64 {
+    ((zz >> 1) as i64) ^ (-((zz & 1) as i64))
+  }
+
   struct InlineArena<'de> {
     array_items: [Node<'de, u16>; INLINE_ARRAY_SLOTS],
     object_entries: [(&'de str, Node<'de, u16>); INLINE_OBJECT_SLOTS],
@@ -123,9 +135,10 @@ mod flat_wire {
     }
   }
   impl<A, I: Copy> Copy for ArenaNode<'_, '_, A, I> {}
-  macro_rules! impl_arena_config_node {
-    ($arena:ident, $idx:ty) => {
-      impl<'de> ConfigNode<'de> for ArenaNode<'_, 'de, $arena<'de>, $idx> {
+
+  macro_rules! impl_arena_node {
+    ($($arena:ident : $idx:ty),+) => {
+      $(impl<'de> ConfigNode<'de> for ArenaNode<'_, 'de, $arena<'de>, $idx> {
         #[inline(always)]
         fn kind(self) -> ConfigNodeKind<'de> {
           match *self.node {
@@ -152,15 +165,10 @@ mod flat_wire {
             _ => None,
           }
         }
-      }
+      })+
     };
   }
-  impl_arena_config_node!(InlineArena, u16);
-  impl_arena_config_node!(HeapArena, u32);
-  #[inline(always)]
-  fn zigzag_i64(zz: u64) -> i64 {
-    ((zz >> 1) as i64) ^ (-((zz & 1) as i64))
-  }
+  impl_arena_node!(InlineArena: u16, HeapArena: u32);
   #[cold]
   fn parse_scalar_rare<'de, I: Copy>(tag: u8, cursor: &mut WireCursor<'de>) -> Result<Node<'de, I>, InlineErr> {
     match tag {
@@ -170,76 +178,82 @@ mod flat_wire {
         1 => Ok(Node::Bool(true)),
         _ => Err(InlineErr::BadBool),
       },
-      3 => {
-        let arr: [u8; 8] = cursor.read_bytes(8)?.try_into().map_err(|_| WireCursorError::UnexpectedEnd)?;
-        Ok(Node::Float(f64::from_le_bytes(arr)))
-      }
+      3 => Ok(Node::Float(f64::from_le_bytes(cursor.read_bytes(8)?.try_into().map_err(|_| WireCursorError::UnexpectedEnd)?))),
       _ => Err(InlineErr::InvalidTag),
     }
   }
   #[inline(always)]
-  fn parse_scalar<'de, I: Copy>(tag: u8, cursor: &mut WireCursor<'de>) -> Result<Node<'de, I>, InlineErr> {
+  fn parse_inline_child<'de>(tag: u8, cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
     match tag {
       4 => Ok(Node::String(cursor.read_str()?)),
       2 => Ok(Node::Int(zigzag_i64(cursor.read_varint_u64()?))),
-      _ => parse_scalar_rare(tag, cursor),
-    }
-  }
-  #[inline(always)]
-  fn parse_inline_child<'de>(tag: u8, cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, next_cfg: usize) -> Result<Node<'de, u16>, InlineErr> {
-    match tag {
-      4 => Ok(Node::String(cursor.read_str()?)),
-      2 => Ok(Node::Int(zigzag_i64(cursor.read_varint_u64()?))),
-      5 => parse_array_inline(cursor, arena, next_cfg).map(|(start, len)| Node::Array { start, len }),
-      6 => parse_object_inline(cursor, arena, next_cfg).map(|(start, len)| Node::Object { start, len }),
+      5 => parse_array_inline(cursor, arena, depth),
+      6 => parse_object_inline(cursor, arena, depth),
       _ => parse_scalar_rare(tag, cursor),
     }
   }
   #[inline]
-  fn parse_array_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, cfg_depth: usize) -> Result<(u16, u16), InlineErr> {
-    let next_cfg = cfg_depth + 1;
-    bail_if!(next_cfg > MAX_CONFIG_DECODE_DEPTH, Err(InlineErr::Overflow));
+  fn parse_array_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
+    let next = depth + 1;
+    if next > MAX_CONFIG_DECODE_DEPTH {
+      return Err(InlineErr::Overflow);
+    }
     let len = cursor.read_varint_usize()?;
-    bail_if!(len > cursor.remaining_len(), Err(InlineErr::Wire(WireCursorError::UnexpectedEnd)));
+    if len > cursor.remaining_len() {
+      return Err(InlineErr::Wire(WireCursorError::UnexpectedEnd));
+    }
     let (start, end) = (arena.array_len, arena.array_len + len);
-    bail_if!(end > INLINE_ARRAY_SLOTS, Err(InlineErr::Overflow));
+    if end > INLINE_ARRAY_SLOTS {
+      return Err(InlineErr::Overflow);
+    }
     arena.array_len = end;
-    for i in 0..len {
-      let tag = cursor.read_u8()?;
-      arena.array_items[start + i] = parse_inline_child(tag, cursor, arena, next_cfg)?;
+    for i in start..end {
+      let ctag = cursor.read_u8()?;
+      arena.array_items[i] = parse_inline_child(ctag, cursor, arena, next)?;
     }
-    Ok((start as u16, len as u16))
+    Ok(Node::Array { start: start as u16, len: len as u16 })
   }
+
   #[inline]
-  fn parse_object_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, cfg_depth: usize) -> Result<(u16, u16), InlineErr> {
-    let next_cfg = cfg_depth + 1;
-    bail_if!(next_cfg > MAX_CONFIG_DECODE_DEPTH, Err(InlineErr::Overflow));
-    let len = cursor.read_varint_usize()?;
-    bail_if!(len > cursor.remaining_len() / 2, Err(InlineErr::Wire(WireCursorError::UnexpectedEnd)));
-    let (start, end) = (arena.object_len, arena.object_len + len);
-    bail_if!(end > INLINE_OBJECT_SLOTS, Err(InlineErr::Overflow));
-    arena.object_len = end;
-    for i in 0..len {
-      let key = cursor.read_str()?;
-      let tag = cursor.read_u8()?;
-      arena.object_entries[start + i] = (key, parse_inline_child(tag, cursor, arena, next_cfg)?);
+  fn parse_object_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
+    let next = depth + 1;
+    if next > MAX_CONFIG_DECODE_DEPTH {
+      return Err(InlineErr::Overflow);
     }
-    Ok((start as u16, len as u16))
+    let len = cursor.read_varint_usize()?;
+    if len > cursor.remaining_len() / 2 {
+      return Err(InlineErr::Wire(WireCursorError::UnexpectedEnd));
+    }
+    let (start, end) = (arena.object_len, arena.object_len + len);
+    if end > INLINE_OBJECT_SLOTS {
+      return Err(InlineErr::Overflow);
+    }
+    arena.object_len = end;
+    for i in start..end {
+      let key = cursor.read_str()?;
+      let ctag = cursor.read_u8()?;
+      arena.object_entries[i] = (key, parse_inline_child(ctag, cursor, arena, next)?);
+    }
+    Ok(Node::Object { start: start as u16, len: len as u16 })
   }
   #[cold]
   fn parse_node_heap<'de>(cursor: &mut WireCursor<'de>, arena: &mut HeapArena<'de>, wire_depth: usize, cfg_depth: usize) -> Result<Node<'de, u32>, GuestError> {
     let tag = cursor.read_u8().map_err(map_wire_err)?;
     match tag {
-      0..=4 => parse_scalar(tag, cursor).map_err(map_inline_err),
+      4 => Ok(Node::String(cursor.read_str().map_err(map_wire_err)?)),
+      2 => Ok(Node::Int(zigzag_i64(cursor.read_varint_u64().map_err(map_wire_err)?))),
+      0 | 1 | 3 => parse_scalar_rare(tag, cursor).map_err(map_inline_err),
       5 | 6 => {
         let is_obj = tag == 6;
         let next_wire = wire_depth + if is_obj { 3 } else { 2 };
-        bail_if!(next_wire > DEFAULT_MAX_WIRE_DEPTH, Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH }));
+        if next_wire > DEFAULT_MAX_WIRE_DEPTH {
+          return Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH });
+        }
         let next_cfg = cfg_depth + 1;
         arena.max_seen_depth = arena.max_seen_depth.max(next_cfg);
         let len = cursor.read_varint_usize().map_err(map_wire_err)?;
         if len > cursor.remaining_len() / if is_obj { 2 } else { 1 } {
-          return Err(GuestError::Postcard(cordis_package_wasm::wire::codec::PostcardError::DeserializeUnexpectedEnd));
+          return Err(GuestError::Postcard(PostcardError::DeserializeUnexpectedEnd));
         }
         if is_obj {
           let start = arena.object_entries.len();
@@ -266,16 +280,39 @@ mod flat_wire {
     let mut cursor = WireCursor::new(bytes);
     let mut arena = HeapArena { array_items: Vec::new(), object_entries: Vec::new(), max_seen_depth: 0 };
     let root = parse_node_heap(&mut cursor, &mut arena, 0, 0)?;
-    bail_if!(!cursor.is_empty(), Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() }));
-    bail_if!(arena.max_seen_depth > MAX_CONFIG_DECODE_DEPTH, Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH }));
-    let opts = ConfigDecodeOptions { check_ignored_depth: false, ..wire_config_decode_options() };
-    deserialize_config_node(ArenaNode { arena: &arena, node: &root }, opts).map_err(map_config_decode_error)
+    if !cursor.is_empty() {
+      return Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() });
+    }
+    if arena.max_seen_depth > MAX_CONFIG_DECODE_DEPTH {
+      return Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
+    }
+    deserialize_config_node(ArenaNode { arena: &arena, node: &root }, FLAT_OPTS).map_err(map_cfg_err)
   }
-  /// Decodes `postcard`-encoded [`WireConfigValue`] bytes via a stack-inline flat arena
-  /// delegating to the shared host/guest [`deserialize_config_node`].
+  pub(crate) fn decode_empty_object<T: DeserializeOwned>() -> Result<T, GuestError> {
+    #[derive(Clone, Copy)]
+    struct EmptyObj;
+    impl<'de> ConfigNode<'de> for EmptyObj {
+      #[inline(always)]
+      fn kind(self) -> ConfigNodeKind<'de> {
+        ConfigNodeKind::Object(0)
+      }
+
+      #[inline(always)]
+      fn array_get(self, _: usize) -> Option<Self> {
+        None
+      }
+
+      #[inline(always)]
+      fn object_get(self, _: usize) -> Option<(&'de str, Self)> {
+        None
+      }
+    }
+    deserialize_config_node(EmptyObj, FLAT_OPTS).map_err(map_cfg_err)
+  }
   pub(crate) fn decode_wire_config_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
-    const OPTS: ConfigDecodeOptions = ConfigDecodeOptions { check_ignored_depth: false, ..wire_config_decode_options() };
-    bail_if!(bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }));
+    if bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+      return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES });
+    }
     let mut cursor = WireCursor::new(bytes);
     let mut arena = InlineArena { array_items: [Node::Null; INLINE_ARRAY_SLOTS], object_entries: [("", Node::Null); INLINE_OBJECT_SLOTS], array_len: 0, object_len: 0 };
     let root_tag = cursor.read_u8().map_err(map_wire_err)?;
@@ -284,11 +321,12 @@ mod flat_wire {
       Err(InlineErr::Overflow) => return decode_wire_config_bytes_heap(bytes),
       Err(err) => return Err(map_inline_err(err)),
     };
-    bail_if!(!cursor.is_empty(), Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() }));
-    deserialize_config_node(ArenaNode { arena: &arena, node: &root }, OPTS).map_err(map_config_decode_error)
+    if !cursor.is_empty() {
+      return Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() });
+    }
+    deserialize_config_node(ArenaNode { arena: &arena, node: &root }, FLAT_OPTS).map_err(map_cfg_err)
   }
 }
-/// Decodes `postcard`-encoded [`WireConfigValue`] bytes into `T` via the shared
-/// `cordis-integrity` [`ConfigNode`] deserializer with bounded wire and config nesting depth.
+
 #[cfg(feature = "runtime")]
-pub(crate) use flat_wire::decode_wire_config_bytes;
+pub(crate) use flat_wire::{decode_empty_object, decode_wire_config_bytes};

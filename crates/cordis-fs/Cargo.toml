@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["local", "memory"]
-local = ["dep:cap-std", "dep:libc", "dep:notify", "dep:tokio"]
+local = ["dep:cap-std", "dep:libc", "dep:notify", "dep:rustix", "dep:tokio"]
 memory = []
 
 [dependencies]
@@ -28,6 +28,7 @@ tokio = { workspace = true, features = ["rt"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
+rustix = { version = "1.1", default-features = false, features = ["fs"], optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

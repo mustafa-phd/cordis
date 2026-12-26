@@ -17,6 +17,8 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{mpsc, oneshot};
 
+type NtexBoxErr = Rc<dyn std::error::Error>;
+
 pub(super) fn run_ntex(
   st: Arc<ServerState>, listener: std::net::TcpListener, #[cfg(feature = "tls")] tls: Option<ntex::tls::server::TlsServerConfig>, workers: usize,
   rtx: oneshot::Sender<Result<(ntex::server::Server, ntex::rt::System), String>>,
@@ -28,11 +30,13 @@ pub(super) fn run_ntex(
     if st.config.max_header_bytes > 65_535 {
       hcfg = hcfg.set_max_buf_size(st.config.max_header_bytes.saturating_add(4096));
     }
-    let (scfg, sf) = (SharedCfg::new("cordis-server").add(hcfg), Arc::clone(&st));
+    let scfg = SharedCfg::new("cordis-server").add(hcfg);
+    let sf = Arc::clone(&st);
     let mut b = web::HttpServer::new(async move |_| {
       let s = Arc::clone(&sf);
       ntex::service::fn_service(move |r: ntex::http::Request| {
-        let (s, snap) = (Arc::clone(&s), s.load_dispatch());
+        let s = Arc::clone(&s);
+        let snap = s.load_dispatch();
         async move { Ok::<_, ntex::http::error::HttpError>(handle_ntex_request(s, snap, r).await) }
       })
     })
@@ -66,7 +70,8 @@ fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> Result<IncomingBody
   if matches!(payload, ntex::http::Payload::None) {
     return Ok(IncomingBody::Empty);
   }
-  let (mut cx, mut acc) = (std::task::Context::from_waker(std::task::Waker::noop()), cordis_http::ChunkBatch::<NativeBytes>::default());
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  let mut acc = cordis_http::ChunkBatch::<NativeBytes>::default();
   loop {
     match std::pin::Pin::new(&mut payload).poll_next(&mut cx) {
       std::task::Poll::Ready(None) => return Ok(acc.into_option().map_or(IncomingBody::Empty, IncomingBody::Buffered)),
@@ -97,7 +102,8 @@ fn spawn_ntex_body_stream(pre: Option<NativeBytes>, mut payload: ntex::http::Pay
       return;
     }
     while let Ok(permit) = tx.reserve().await {
-      let (next, closed) = (payload.next(), tx.closed());
+      let next = payload.next();
+      let closed = tx.closed();
       futures_util::pin_mut!(next, closed);
       let Some(c) = (match futures_util::future::select(next, closed).await {
         futures_util::future::Either::Left((item, _)) => item,
@@ -121,8 +127,8 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
   let close_hdr = nreq.version() != ntex::http::Version::HTTP_2;
   let authority = match (head_auth, uri_auth) {
     (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
-      let (early, native) = early_response_native(400, b"Bad Request", close_hdr);
-      return encode_ntex_response(early, native);
+      let (e, n) = early_response_native(400, b"Bad Request", close_hdr);
+      return encode_ntex_response(e, n);
     }
     (a, b) => a.or(b),
   };
@@ -130,13 +136,12 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     Ok(Some(auth)) if !nreq.headers().contains_key(&header::HOST) => header::HeaderValue::from_str(auth).ok(),
     Ok(_) => None,
     Err(_) => {
-      let (early, native) = early_response_native(400, b"Bad Request", close_hdr);
-      return encode_ntex_response(early, native);
+      let (e, n) = early_response_native(400, b"Bad Request", close_hdr);
+      return encode_ntex_response(e, n);
     }
   };
-  let peer_ip = nreq.peer_addr().map(|a| a.ip());
-  let inc = poll_ntex_body_eager(nreq.take_payload()).unwrap_or_else(|(pre, payload)| spawn_ntex_body_stream(pre, payload));
-  let uri = nreq.uri().path_and_query().as_str().to_owned();
+  let (peer_ip, inc, uri) =
+    (nreq.peer_addr().map(|a| a.ip()), poll_ntex_body_eager(nreq.take_payload()).unwrap_or_else(|(pre, p)| spawn_ntex_body_stream(pre, p)), nreq.uri().path_and_query().as_str().to_owned());
   let mut raw_headers = std::mem::take(nreq.headers_mut());
   if let Some(hv) = insert_host {
     raw_headers.insert(header::HOST, hv);
@@ -148,17 +153,16 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
 
 fn static_reason_phrase(text: &str) -> Option<&'static str> {
   static REASONS: LazyLock<std::collections::HashSet<&'static str>> =
-    LazyLock::new(|| (100..=599).filter_map(|code| ntex::http::StatusCode::from_u16(code).ok().and_then(|s| s.canonical_reason())).collect());
+    LazyLock::new(|| (100..=599).filter_map(|c| ntex::http::StatusCode::from_u16(c).ok().and_then(|s| s.canonical_reason())).collect());
   REASONS.get(text).copied()
 }
-
-type NtexBoxErr = Rc<dyn std::error::Error>;
 
 fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut b: ntex::http::ResponseBuilder, stream: S, content_length: Option<u64>) -> HttpResponse {
   match content_length {
     Some(0) => b.body(NativeBytes::new()),
-    Some(len) => {
-      let guarded = futures_util::stream::unfold((Some(stream), len), |(strm, mut rem)| async move {
+    Some(len) => b.body(Body::from_message(SizedStream::new(
+      len,
+      Box::pin(futures_util::stream::unfold((Some(stream), len), |(strm, mut rem)| async move {
         let mut s = strm?;
         loop {
           match s.next().await {
@@ -173,9 +177,8 @@ fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut 
             None => return None,
           }
         }
-      });
-      b.body(Body::from_message(SizedStream::new(len, Box::pin(guarded))))
-    }
+      })),
+    ))),
     None => b.streaming(stream.map(|x| x.map_err(|e| std::io::Error::other(e.to_string())))),
   }
 }

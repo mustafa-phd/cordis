@@ -388,7 +388,7 @@ fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
 mod native {
   use super::*;
   use cordis_core::{Context, CoreError, EffectOutput, ErrorEvent, Service as _};
-  use cordis_timer::{DrainOutcome, FailurePolicy, JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
+  use cordis_timer::{DrainOutcome, FailurePolicy, JobContext, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex};
   use std::time::Duration;
@@ -4318,6 +4318,442 @@ mod native {
       assert_eq!(timer.active_count(), 0);
     }
 
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn allow_all_in_flight_reschedule_and_pause_resume_continue_firing() {
+    let root = Context::new();
+    let timer = TimerService;
+    {
+      let slow_gate = Arc::new(tokio::sync::Notify::new());
+      let started = Arc::new(AtomicUsize::new(0));
+      let completed = Arc::new(AtomicUsize::new(0));
+      let gc = Arc::clone(&slow_gate);
+      let sc = Arc::clone(&started);
+      let cc = Arc::clone(&completed);
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(secs(10)), opts().with_overlap(OverlapPolicy::AllowAll), move || {
+          let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+          let g = Arc::clone(&gc);
+          let c = Arc::clone(&cc);
+          async move {
+            if n == 1 {
+              g.notified().await;
+            }
+            c.fetch_add(1, Ordering::SeqCst);
+          }
+        })
+        .unwrap();
+      adv_sy(10).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "allow_all resched run 1").await;
+      h.reschedule(TimerSchedule::Every(ms(50))).unwrap();
+      let nr = h.next_run().expect("allow_all in-flight reschedule must populate next_run immediately");
+      let now_ms = clock_now_ms(&root, &timer);
+      assert!(nr >= now_ms && nr <= now_ms + 60, "expected next_run near +50ms, got delta {}", nr - now_ms);
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 2 && completed.load(Ordering::SeqCst) == 1, "allow_all resched run 2").await;
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 3 && completed.load(Ordering::SeqCst) == 2, "allow_all resched run 3").await;
+      assert!(h.is_running());
+      slow_gate.notify_one();
+      yield_until(|| completed.load(Ordering::SeqCst) == 3 && !h.is_running(), "allow_all resched slow done").await;
+      h.cancel();
+    }
+    {
+      let slow_gate = Arc::new(tokio::sync::Notify::new());
+      let started = Arc::new(AtomicUsize::new(0));
+      let completed = Arc::new(AtomicUsize::new(0));
+      let gc = Arc::clone(&slow_gate);
+      let sc = Arc::clone(&started);
+      let cc = Arc::clone(&completed);
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(OverlapPolicy::AllowAll), move || {
+          let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+          let g = Arc::clone(&gc);
+          let c = Arc::clone(&cc);
+          async move {
+            if n == 1 {
+              g.notified().await;
+            }
+            c.fetch_add(1, Ordering::SeqCst);
+          }
+        })
+        .unwrap();
+      adv_y(100).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "allow_all pause run 1").await;
+      adv_y(40).await;
+      assert!(h.pause());
+      assert_eq!(h.next_run(), None);
+      adv_y(500).await;
+      assert_eq!(started.load(Ordering::SeqCst), 1, "paused AllowAll must not fire new ticks");
+      assert!(h.resume());
+      let nr = h.next_run().expect("allow_all in-flight resume must restore next_run immediately");
+      let now_ms = clock_now_ms(&root, &timer);
+      assert!(nr >= now_ms && nr <= now_ms + 70, "expected remaining ~60ms after resume, got delta {}", nr - now_ms);
+      adv_y(60).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 2 && completed.load(Ordering::SeqCst) == 1, "allow_all resumed run 2").await;
+      assert!(h.is_running());
+      slow_gate.notify_one();
+      yield_until(|| completed.load(Ordering::SeqCst) == 2 && !h.is_running(), "allow_all pause/resume slow done").await;
+      h.cancel();
+    }
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancel_other_next_run_accuracy_and_manual_trigger_preserves_preemption() {
+    struct SetBoolOnDrop(Arc<AtomicBool>);
+    impl Drop for SetBoolOnDrop {
+      fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+      }
+    }
+    struct CountOnDrop(Arc<AtomicUsize>);
+    impl Drop for CountOnDrop {
+      fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    let root = Context::new();
+    let timer = TimerService;
+    {
+      let started = Arc::new(AtomicUsize::new(0));
+      let dropped = Arc::new(AtomicUsize::new(0));
+      let sc = Arc::clone(&started);
+      let dc = Arc::clone(&dropped);
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(OverlapPolicy::CancelOther), move || {
+          let s = Arc::clone(&sc);
+          let d = Arc::clone(&dc);
+          async move {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 3 {
+              let _cd = CountOnDrop(d);
+              std::future::pending::<()>().await;
+            }
+          }
+        })
+        .unwrap();
+      let t0 = h.next_run().expect("initial next_run");
+      adv_y(100).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "co nr 1").await;
+      let t1 = h.next_run().expect("next_run during active CancelOther run 1");
+      assert!(t1 > t0, "next_run must advance while CancelOther run 1 is active: t0={t0}, t1={t1}");
+      let list1 = h.next_runs(3);
+      assert_eq!(list1.len(), 3);
+      assert_eq!(list1[0], t1);
+      assert!(list1[1] > list1[0] && list1[2] > list1[1]);
+      adv_y(100).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 2 && dropped.load(Ordering::SeqCst) == 1, "co nr 2").await;
+      let t2 = h.next_run().expect("next_run during active CancelOther run 2");
+      assert!(t2 > t1, "next_run must advance across consecutive cancellations: t1={t1}, t2={t2}");
+      assert!(h.pause());
+      for _ in 0..4 {
+        tokio::task::yield_now().await;
+      }
+      assert_eq!(h.next_run(), None);
+      assert!(h.next_runs(3).is_empty());
+      assert!(h.resume());
+      yield_until(|| h.next_run().is_some(), "co nr resumed").await;
+      h.reschedule(TimerSchedule::Every(ms(40))).unwrap();
+      yield_until(|| h.next_run().is_some(), "co nr resched").await;
+      let nr_resched = h.next_run().expect("next_run after mid-run reschedule");
+      let now_ms = clock_now_ms(&root, &timer);
+      assert!(nr_resched >= now_ms && nr_resched <= now_ms + 50, "expected rescheduled next_run near +40ms, got {}", nr_resched - now_ms);
+      h.cancel();
+    }
+    {
+      let started = Arc::new(AtomicUsize::new(0));
+      let sc = Arc::clone(&started);
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::CancelOther).with_max_runs(2), move || {
+          let s = Arc::clone(&sc);
+          async move {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+              std::future::pending::<()>().await;
+            }
+          }
+        })
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1, "co max_runs 1").await;
+      assert!(h.next_run().is_some());
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 2 && h.is_running(), "co max_runs 2").await;
+      assert_eq!(h.next_run(), None);
+      assert!(h.next_runs(3).is_empty());
+      h.cancel();
+    }
+    {
+      let now_ms = clock_now_ms(&root, &timer);
+      let started = Arc::new(AtomicUsize::new(0));
+      let sc = Arc::clone(&started);
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(OverlapPolicy::CancelOther).with_end_at_ms(now_ms + 150), move || {
+          let s = Arc::clone(&sc);
+          async move {
+            s.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+          }
+        })
+        .unwrap();
+      adv_y(100).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "co end_at 1").await;
+      assert_eq!(h.next_run(), None, "next_run must be None when end_at_ms precludes next tick");
+      assert!(h.next_runs(3).is_empty());
+      h.cancel();
+    }
+    {
+      let started = Arc::new(AtomicUsize::new(0));
+      let manual_dropped = Arc::new(AtomicBool::new(false));
+      let sc = Arc::clone(&started);
+      let dc = Arc::clone(&manual_dropped);
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(OverlapPolicy::CancelOther), move || {
+          let s = Arc::clone(&sc);
+          let d = Arc::clone(&dc);
+          async move {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+              let _drop = SetBoolOnDrop(d);
+              std::future::pending::<()>().await;
+            }
+          }
+        })
+        .unwrap();
+      adv_y(20).await;
+      assert!(h.trigger(), "manual trigger on unpaused CancelOther must succeed");
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "co manual trigger running").await;
+      assert!(h.next_run().is_some(), "periodic next_run must be preserved after manual trigger");
+      adv_y(80).await;
+      yield_until(|| manual_dropped.load(Ordering::SeqCst) && started.load(Ordering::SeqCst) == 2 && !h.is_running(), "co periodic preempted manual trigger").await;
+      h.cancel();
+    }
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn job_context_metadata_across_kinds_manual_trigger_and_allow_all_isolation() {
+    let root = Context::new();
+    let timer = TimerService;
+    let _err_sub = root.on_error(|_| Ok(())).unwrap();
+    {
+      let seen = Arc::new(Mutex::new(None::<(u64, Option<String>, u64, i64, i64, bool, bool)>));
+      let sc = Arc::clone(&seen);
+      let h = timer.after_in_with_context(&root, ms(50), move |jctx: JobContext| {
+        let s = Arc::clone(&sc);
+        async move {
+          *s.lock().unwrap() =
+            Some((jctx.job_id(), jctx.name().map(str::to_owned), jctx.run_number(), jctx.scheduled_fire_time_ms(), jctx.fire_time_ms(), jctx.is_manual_trigger(), jctx.deadline().is_some()));
+        }
+      });
+      let expected_sched = h.next_run().expect("after next_run");
+      adv_y(50).await;
+      yield_until(|| seen.lock().unwrap().is_some(), "after_in_with_context ran").await;
+      let (id, name, run_num, sched_ms, fire_ms, manual, has_dl) = seen.lock().unwrap().take().unwrap();
+      assert_eq!(id, h.id());
+      assert_eq!(name, None);
+      assert_eq!(run_num, 1);
+      assert!(!manual);
+      assert!(!has_dl);
+      assert_eq!(sched_ms, expected_sched);
+      assert!(fire_ms >= sched_ms);
+    }
+    {
+      let runs_log = Arc::new(Mutex::new(Vec::<(u64, Option<String>, u64, bool, bool)>::new()));
+      let rl = Arc::clone(&runs_log);
+      let h = timer
+        .try_schedule_in_with_context(&root, TimerSchedule::Every(ms(100)), opts().with_name("ctx-every").with_run_timeout(secs(2)), move |jctx: JobContext| {
+          let rl = Arc::clone(&rl);
+          async move {
+            rl.lock().unwrap().push((jctx.job_id(), jctx.name().map(str::to_owned), jctx.run_number(), jctx.is_manual_trigger(), jctx.deadline().is_some()));
+            Ok::<(), CoreError>(())
+          }
+        })
+        .unwrap();
+      adv_y(100).await;
+      yield_until(|| runs_log.lock().unwrap().len() == 1, "ctx every run 1").await;
+      assert!(h.trigger());
+      yield_until(|| runs_log.lock().unwrap().len() == 2, "ctx every manual trigger").await;
+      let log = runs_log.lock().unwrap().clone();
+      assert_eq!(log[0], (h.id(), Some("ctx-every".to_owned()), 1, false, true));
+      assert_eq!(log[1], (h.id(), Some("ctx-every".to_owned()), 2, true, true));
+      h.cancel();
+    }
+    {
+      let seen = Arc::new(Mutex::new(None::<(u64, u64, i64)>));
+      let sc = Arc::clone(&seen);
+      let h = timer.cron_in_with_context(&root, cron("0 * * * * *"), move |jctx: JobContext| {
+        let s = Arc::clone(&sc);
+        async move {
+          *s.lock().unwrap() = Some((jctx.job_id(), jctx.run_number(), jctx.scheduled_fire_time_ms()));
+        }
+      });
+      let target = h.next_run().expect("cron next_run");
+      let delta = target.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
+      adv_y(delta).await;
+      yield_until(|| seen.lock().unwrap().is_some(), "cron_in_with_context ran").await;
+      let (id, run_num, sched_ms) = seen.lock().unwrap().take().unwrap();
+      assert_eq!(id, h.id());
+      assert_eq!(run_num, 1);
+      assert_eq!(sched_ms, target);
+      h.cancel();
+    }
+    {
+      let g2 = Arc::new(tokio::sync::Notify::new());
+      let ctxs = Arc::new(Mutex::new(Vec::<JobContext>::new()));
+      let g2c = Arc::clone(&g2);
+      let cc = Arc::clone(&ctxs);
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::AllowAll).with_run_timeout(ms(80)).with_max_runs(2), move |jctx: JobContext| {
+          let g2 = Arc::clone(&g2c);
+          cc.lock().unwrap().push(jctx.clone());
+          async move {
+            if jctx.run_number() == 1 {
+              jctx.cancelled().await;
+            } else {
+              g2.notified().await;
+            }
+          }
+        })
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| ctxs.lock().unwrap().len() == 1, "allow_all ctx 1").await;
+      adv_y(50).await;
+      yield_until(|| ctxs.lock().unwrap().len() == 2, "allow_all ctx 2").await;
+      adv_y(40).await;
+      yield_until(|| h.error_count() == 1, "allow_all ctx 1 timed out").await;
+      let snapshot = ctxs.lock().unwrap().clone();
+      assert_eq!(snapshot[0].run_number(), 1);
+      assert_eq!(snapshot[1].run_number(), 2);
+      assert!(snapshot[0].is_cancelled(), "run 1 must be cancelled on its own timeout");
+      assert!(!snapshot[1].is_cancelled(), "run 2 must remain uncancelled when run 1 times out");
+      g2.notify_one();
+      yield_until(|| !h.is_active() && !h.is_running(), "allow_all ctx done").await;
+    }
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn job_context_cooperative_cancel_on_cancel_timeout_preempt_dispose_and_drain() {
+    let root = Context::new();
+    let timer = TimerService;
+    let _err_sub = root.on_error(|_| Ok(())).unwrap();
+    {
+      let started = Arc::new(AtomicBool::new(false));
+      let cleaned = Arc::new(AtomicBool::new(false));
+      let sc = Arc::clone(&started);
+      let cc = Arc::clone(&cleaned);
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::After(ms(10)), opts().with_cancel_grace_period(ms(50)), move |jctx: JobContext| {
+          let s = Arc::clone(&sc);
+          let c = Arc::clone(&cc);
+          async move {
+            s.store(true, Ordering::SeqCst);
+            jctx.cancelled().await;
+            tokio::task::yield_now().await;
+            c.store(true, Ordering::SeqCst);
+          }
+        })
+        .unwrap();
+      adv_y(10).await;
+      yield_until(|| started.load(Ordering::SeqCst) && h.is_running(), "coop cancel started").await;
+      h.cancel();
+      yield_until(|| cleaned.load(Ordering::SeqCst) && !h.is_running(), "coop cancel cleaned").await;
+      assert!(h.is_cancelled());
+    }
+    {
+      let started = Arc::new(AtomicBool::new(false));
+      let cleaned = Arc::new(AtomicBool::new(false));
+      let sc = Arc::clone(&started);
+      let cc = Arc::clone(&cleaned);
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::After(ms(10)), opts().with_run_timeout(ms(40)), move |jctx: JobContext| {
+          let s = Arc::clone(&sc);
+          let c = Arc::clone(&cc);
+          async move {
+            s.store(true, Ordering::SeqCst);
+            jctx.cancelled().await;
+            c.store(true, Ordering::SeqCst);
+          }
+        })
+        .unwrap();
+      adv_y(10).await;
+      yield_until(|| started.load(Ordering::SeqCst) && h.is_running(), "coop timeout started").await;
+      adv_y(40).await;
+      yield_until(|| cleaned.load(Ordering::SeqCst) && h.error_count() == 1 && !h.is_running(), "coop timeout cleaned").await;
+    }
+    {
+      let started = Arc::new(AtomicUsize::new(0));
+      let preempt_cleaned = Arc::new(AtomicBool::new(false));
+      let sc = Arc::clone(&started);
+      let pc = Arc::clone(&preempt_cleaned);
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::CancelOther), move |jctx: JobContext| {
+          let s = Arc::clone(&sc);
+          let p = Arc::clone(&pc);
+          async move {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+              jctx.cancelled().await;
+              p.store(true, Ordering::SeqCst);
+            }
+          }
+        })
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "coop preempt 1").await;
+      adv_y(50).await;
+      yield_until(|| preempt_cleaned.load(Ordering::SeqCst) && started.load(Ordering::SeqCst) == 2 && !h.is_running(), "coop preempt 2").await;
+      h.cancel();
+    }
+    {
+      let (child, child_ctx) = spawn_child_ctx(&root).await;
+      let started = Arc::new(AtomicBool::new(false));
+      let cleaned = Arc::new(AtomicBool::new(false));
+      let sc = Arc::clone(&started);
+      let cc = Arc::clone(&cleaned);
+      let h = timer.every_in_with_context(&child_ctx, ms(20), move |jctx: JobContext| {
+        let s = Arc::clone(&sc);
+        let c = Arc::clone(&cc);
+        async move {
+          s.store(true, Ordering::SeqCst);
+          jctx.cancelled().await;
+          c.store(true, Ordering::SeqCst);
+        }
+      });
+      adv_y(20).await;
+      yield_until(|| started.load(Ordering::SeqCst) && h.is_running(), "coop dispose started").await;
+      child.dispose().await.unwrap();
+      yield_until(|| cleaned.load(Ordering::SeqCst) && !h.is_running(), "coop dispose cleaned").await;
+    }
+    {
+      let started = Arc::new(AtomicBool::new(false));
+      let cleaned = Arc::new(AtomicBool::new(false));
+      let sc = Arc::clone(&started);
+      let cc = Arc::clone(&cleaned);
+      let h = timer.every_in_with_context(&root, ms(20), move |jctx: JobContext| {
+        let s = Arc::clone(&sc);
+        let c = Arc::clone(&cc);
+        async move {
+          s.store(true, Ordering::SeqCst);
+          jctx.cancelled().await;
+          tokio::task::yield_now().await;
+          c.store(true, Ordering::SeqCst);
+        }
+      });
+      adv_y(20).await;
+      yield_until(|| started.load(Ordering::SeqCst) && h.is_running(), "coop drain started").await;
+      assert_eq!(timer.drain(Some(secs(5))).await, DrainOutcome::Idle);
+      assert!(cleaned.load(Ordering::SeqCst), "drain must wake ctx.cancelled() and wait for cooperative cleanup");
+    }
+    assert_eq!(timer.active_count(), 0);
     root.fiber().dispose().await.unwrap();
   }
 }

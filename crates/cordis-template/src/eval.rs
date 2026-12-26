@@ -26,6 +26,17 @@ fn is_compound_val(v: &FastVal<'_, '_>) -> bool {
   matches!(v.as_tv(), Some(TemplateValue::List(_) | TemplateValue::Map(_)))
 }
 
+fn precheck_container(len: usize, depth: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
+  budget.check_depth(depth + 1, sp)?;
+  if (len as u64) > budget.fuel_remaining {
+    return budget.charge_fuel(len as u64, sp);
+  }
+  if len > budget.remaining_alloc() {
+    return budget.charge_alloc(len, sp);
+  }
+  budget.charge_alloc(1, sp)
+}
+
 fn format_compound_into(root: &TemplateValue, out: &mut String, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
   enum Frame<'a> {
     Val(&'a TemplateValue, usize),
@@ -75,14 +86,7 @@ fn format_compound_into(root: &TemplateValue, out: &mut String, budget: &mut VmB
           out.push_str(s);
         }
         TemplateValue::List(xs) => {
-          budget.check_depth(depth + 1, sp)?;
-          if (xs.len() as u64) > budget.fuel_remaining {
-            return budget.charge_fuel(xs.len() as u64, sp);
-          }
-          if xs.len() > budget.remaining_alloc() {
-            return budget.charge_alloc(xs.len(), sp);
-          }
-          budget.charge_alloc(1, sp)?;
+          precheck_container(xs.len(), depth, budget, sp)?;
           out.push('[');
           stack.push(Frame::Sep("]"));
           for (i, x) in xs.iter().enumerate().rev() {
@@ -93,14 +97,7 @@ fn format_compound_into(root: &TemplateValue, out: &mut String, budget: &mut VmB
           }
         }
         TemplateValue::Map(m) => {
-          budget.check_depth(depth + 1, sp)?;
-          if (m.len() as u64) > budget.fuel_remaining {
-            return budget.charge_fuel(m.len() as u64, sp);
-          }
-          if m.len() > budget.remaining_alloc() {
-            return budget.charge_alloc(m.len(), sp);
-          }
-          budget.charge_alloc(1, sp)?;
+          precheck_container(m.len(), depth, budget, sp)?;
           out.push('{');
           stack.push(Frame::Sep("}"));
           for (i, (k, val)) in m.iter().enumerate().rev() {
@@ -141,13 +138,13 @@ pub struct VmBudget {
   fuel_remaining: u64,
   cancel_floor: u64,
   loop_iterations: usize,
-  allocations: usize,
+  alloc_remaining: usize,
   depth: usize,
   cancel: Option<Arc<AtomicBool>>,
 }
 impl VmBudget {
   pub const fn new(limits: VmLimits) -> Self {
-    Self { limits, fuel_remaining: limits.max_fuel, cancel_floor: 0, loop_iterations: 0, allocations: 0, depth: 0, cancel: None }
+    Self { limits, fuel_remaining: limits.max_fuel, cancel_floor: 0, loop_iterations: 0, alloc_remaining: limits.max_allocations, depth: 0, cancel: None }
   }
   pub fn with_cancel_flag(mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Self {
     self.set_cancel_flag(cancel);
@@ -169,6 +166,16 @@ impl VmBudget {
     self.check_cancelled(sp)?;
     self.cancel_floor = next & !(FUEL_CANCEL_STRIDE - 1);
     Ok(())
+  }
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn alloc_exceeded(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
+    self.alloc_remaining = 0;
+    Err(TemplateError::vm(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp))
+  }
+  #[inline(always)]
+  pub(crate) fn sub_alloc_sat(&mut self, units: usize) {
+    self.alloc_remaining = self.alloc_remaining.saturating_sub(units);
   }
   #[inline]
   pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
@@ -193,7 +200,7 @@ impl VmBudget {
   }
   #[inline]
   pub(crate) fn remaining_alloc(&self) -> usize {
-    self.limits.max_allocations.saturating_sub(self.allocations)
+    self.alloc_remaining
   }
   #[inline]
   pub(crate) fn check_depth(&self, extra: usize, sp: SourceSpan) -> Result<(), TemplateError> {
@@ -201,8 +208,13 @@ impl VmBudget {
   }
   #[inline]
   pub(crate) fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
-    self.allocations = self.allocations.saturating_add(units);
-    (self.allocations <= self.limits.max_allocations).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp))
+    match self.alloc_remaining.checked_sub(units) {
+      Some(rem) => {
+        self.alloc_remaining = rem;
+        Ok(())
+      }
+      None => self.alloc_exceeded(sp),
+    }
   }
   #[inline]
   pub(crate) fn charge_extra(&mut self, need: usize, precharged: usize, sp: SourceSpan) -> Result<(), TemplateError> {
@@ -226,22 +238,21 @@ impl VmBudget {
     if let Some(cap) = self.fuel_remaining.saturating_sub(self.cancel_floor).checked_div(fuel) {
       k = k.min(usize::try_from(cap).unwrap_or(usize::MAX));
     }
-    if let Some(cap) = self.remaining_alloc().checked_div(alloc) {
+    if let Some(cap) = self.alloc_remaining.checked_div(alloc) {
       k = k.min(cap);
     }
     if k > 0 {
-      (self.loop_iterations, self.fuel_remaining, self.allocations) = (self.loop_iterations + k, self.fuel_remaining - fuel.saturating_mul(k as u64), self.allocations + alloc.saturating_mul(k));
+      (self.loop_iterations, self.fuel_remaining, self.alloc_remaining) =
+        (self.loop_iterations + k, self.fuel_remaining - fuel.saturating_mul(k as u64), self.alloc_remaining - alloc.saturating_mul(k));
     }
     Ok(k)
   }
   #[inline]
   pub(crate) fn try_commit_batch(&mut self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
-    let ok = self.cancel_floor != u64::MAX
-      && self.depth.saturating_add(max_depth) <= self.limits.max_depth
-      && self.fuel_remaining.saturating_sub(self.cancel_floor) >= fuel
-      && self.remaining_alloc() >= alloc;
+    let ok =
+      self.cancel_floor != u64::MAX && self.depth.saturating_add(max_depth) <= self.limits.max_depth && self.fuel_remaining.saturating_sub(self.cancel_floor) >= fuel && self.alloc_remaining >= alloc;
     if ok {
-      (self.fuel_remaining, self.allocations) = (self.fuel_remaining - fuel, self.allocations + alloc);
+      (self.fuel_remaining, self.alloc_remaining) = (self.fuel_remaining - fuel, self.alloc_remaining - alloc);
     }
     ok
   }
@@ -471,7 +482,7 @@ fn run_frontmatter<'a>(
       LocalSlots::Heap(vec![None; len])
     }
   };
-  for &(slot, prog_idx, sp_idx) in prog.fm_bindings() {
+  for &(slot, prog_idx, sp_idx) in &prog.fm_bindings {
     let sp = prog.span(sp_idx);
     let env = EvalEnv { props, prop_schema, slots: SlotsView::Locals(slots.as_slice()) };
     let val = eval_expr_prog(prog, prog_idx, &env, hosts, budget, sp, false)?.into_long_cow(budget, sp)?;
@@ -488,7 +499,7 @@ pub(crate) fn with_slot_env<'a, S, R>(
   state: &mut S, budget_of: impl Fn(&mut S) -> &mut VmBudget, prog: &'a ExecProgram, fm_slots: u32, max_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry,
   f: impl FnOnce(&mut S, &EvalEnv<'a, '_>) -> Result<R, TemplateError>,
 ) -> Result<R, TemplateError> {
-  if prog.fm_bindings().is_empty() {
+  if prog.fm_bindings.is_empty() {
     if max_slots == 0 {
       return f(state, &EvalEnv::with_table(props, prop_schema, &[]));
     }
@@ -835,8 +846,8 @@ where
   'a: 'e,
 {
   let (mut top, mut pc) = (0usize, 0usize);
-  while pc < instrs.len() {
-    match instrs[pc] {
+  while let Some(&instr) = instrs.get(pc) {
+    match instr {
       ExprInstr::PushInt(n) => stack_push(stack, &mut top, FastVal::Int(n), sp)?,
       ExprInstr::PushFloat(f) => stack_push(stack, &mut top, FastVal::Float(f), sp)?,
       ExprInstr::PushBool(b) => stack_push(stack, &mut top, FastVal::Bool(b), sp)?,
@@ -931,23 +942,7 @@ where
         if top >= 2
           && let (FastVal::Int(a), FastVal::Int(b)) = (&stack[top - 2], &stack[top - 1])
         {
-          let (a, b, arith) = (*a, *b, |msg: &str| TemplateError::vm(VmErrorKind::ArithmeticError(msg.into()), sp));
-          stack[top - 2] = match op {
-            BinOp::Add => FastVal::Int(a.checked_add(b).ok_or_else(|| arith("integer addition overflow"))?),
-            BinOp::Sub => FastVal::Int(a.checked_sub(b).ok_or_else(|| arith("integer subtraction overflow"))?),
-            BinOp::Mul => FastVal::Int(a.checked_mul(b).ok_or_else(|| arith("integer multiplication overflow"))?),
-            BinOp::Div if b == 0 => return Err(arith("division by zero")),
-            BinOp::Div => FastVal::Int(a.checked_div(b).ok_or_else(|| arith("integer division overflow"))?),
-            BinOp::Mod if b == 0 => return Err(arith("modulo by zero")),
-            BinOp::Mod => FastVal::Int(a.checked_rem(b).ok_or_else(|| arith("integer modulo overflow"))?),
-            BinOp::Lt => FastVal::Bool(a < b),
-            BinOp::Le => FastVal::Bool(a <= b),
-            BinOp::Gt => FastVal::Bool(a > b),
-            BinOp::Ge => FastVal::Bool(a >= b),
-            BinOp::Eq => FastVal::Bool(a == b),
-            BinOp::Ne => FastVal::Bool(a != b),
-            BinOp::Or | BinOp::And => unreachable!(),
-          };
+          stack[top - 2] = eval_int_binop(op, *a, *b, sp)?;
           top -= 1;
           pc += 1;
           continue;
@@ -955,66 +950,39 @@ where
         let r = stack_pop(stack, &mut top, sp)?;
         let slot = stack_top_mut(stack, top, sp)?;
         let l = std::mem::replace(slot, FastVal::Null);
-        *slot = match op {
-          BinOp::Eq => FastVal::Bool(fast_eq(&l, &r, budget, sp)?),
-          BinOp::Ne => FastVal::Bool(!fast_eq(&l, &r, budget, sp)?),
-          BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let ord = match (&l, &r) {
-              (FastVal::Int(x), FastVal::Float(y)) => cmp_i64_f64(*x, *y),
-              (FastVal::Float(x), FastVal::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
-              (FastVal::Float(x), FastVal::Float(y)) => x.partial_cmp(y),
-              _ => match (l.as_str(), r.as_str()) {
-                (Some(x), Some(y)) => Some(eval_str_cmp(x, y, budget, sp)?),
-                _ => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", l.type_name(), r.type_name())), sp)),
-              },
-            };
-            FastVal::Bool(ord.is_some_and(|o| {
-              matches!((op, o), (BinOp::Lt, Ordering::Less) | (BinOp::Le, Ordering::Less | Ordering::Equal) | (BinOp::Gt, Ordering::Greater) | (BinOp::Ge, Ordering::Greater | Ordering::Equal))
-            }))
-          }
-          BinOp::Add if l.as_str().is_some() || r.as_str().is_some() => {
-            let compound = is_compound_val(&l) || is_compound_val(&r);
-            let pre = if compound {
-              0
-            } else {
-              let rem = budget.remaining_alloc();
-              let p = l.alloc_weight_capped(rem).saturating_add(r.alloc_weight_capped(rem));
-              budget.charge_alloc(p, sp)?;
-              p
-            };
-            let mut s = match l {
-              FastVal::Owned(TemplateValue::String(a)) => a,
-              other => {
-                let mut buf = if compound { String::new() } else { String::with_capacity(other.as_str().map_or(20, str::len) + r.as_str().map_or(20, str::len)) };
-                if compound {
-                  other.push_to_string_budgeted(&mut buf, budget, sp)?;
-                } else {
-                  other.push_to_string(&mut buf);
-                }
-                buf
-              }
-            };
-            if compound {
-              r.push_to_string_budgeted(&mut s, budget, sp)?;
-            } else {
-              r.push_to_string(&mut s);
-              budget.charge_extra(s.len(), pre, sp)?;
-            }
-            FastVal::Owned(TemplateValue::String(s))
-          }
-          BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => FastVal::Float(eval_numeric_binop_float(op, &l, &r, sp)?),
-          BinOp::Or | BinOp::And => unreachable!(),
-        };
+        *slot = eval_bin_slow(op, l, r, budget, sp)?;
+      }
+      ExprInstr::BinIntImm(op, imm) => {
+        let slot = stack_top_mut(stack, top, sp)?;
+        let b = i64::from(imm);
+        if let FastVal::Int(a) = *slot {
+          *slot = eval_int_binop(op, a, b, sp)?;
+        } else {
+          let l = std::mem::replace(slot, FastVal::Null);
+          *slot = eval_bin_slow(op, l, FastVal::Int(b), budget, sp)?;
+        }
       }
       ExprInstr::JumpIfFalse(target) => {
-        if !stack_pop(stack, &mut top, sp)?.is_truthy() {
+        let cond = if top > 0
+          && let FastVal::Bool(b) = stack[top - 1]
+        {
+          top -= 1;
+          b
+        } else {
+          stack_pop(stack, &mut top, sp)?.is_truthy()
+        };
+        if !cond {
           pc = target as usize;
           continue;
         }
       }
       ExprInstr::ShortCircuit(is_or, target) => {
         let slot = stack_top_mut(stack, top, sp)?;
-        if slot.is_truthy() == is_or {
+        let truthy = match *slot {
+          FastVal::Bool(b) => b,
+          _ => slot.is_truthy(),
+        };
+        if truthy == is_or {
           pc = target as usize;
           continue;
         }
@@ -1096,6 +1064,86 @@ where
     pc += 1;
   }
   Ok(stack.first_mut().map_or(FastVal::Null, |slot| std::mem::replace(slot, FastVal::Null)))
+}
+
+#[inline(always)]
+fn eval_int_binop<'a, 'e>(op: BinOp, a: i64, b: i64, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
+  #[cold]
+  #[inline(never)]
+  fn arith(msg: &str, sp: SourceSpan) -> TemplateError {
+    TemplateError::vm(VmErrorKind::ArithmeticError(msg.into()), sp)
+  }
+  Ok(match op {
+    BinOp::Add => FastVal::Int(a.checked_add(b).ok_or_else(|| arith("integer addition overflow", sp))?),
+    BinOp::Sub => FastVal::Int(a.checked_sub(b).ok_or_else(|| arith("integer subtraction overflow", sp))?),
+    BinOp::Mul => FastVal::Int(a.checked_mul(b).ok_or_else(|| arith("integer multiplication overflow", sp))?),
+    BinOp::Div if b == 0 => return Err(arith("division by zero", sp)),
+    BinOp::Div => FastVal::Int(a.checked_div(b).ok_or_else(|| arith("integer division overflow", sp))?),
+    BinOp::Mod if b == 0 => return Err(arith("modulo by zero", sp)),
+    BinOp::Mod => FastVal::Int(a.checked_rem(b).ok_or_else(|| arith("integer modulo overflow", sp))?),
+    BinOp::Lt => FastVal::Bool(a < b),
+    BinOp::Le => FastVal::Bool(a <= b),
+    BinOp::Gt => FastVal::Bool(a > b),
+    BinOp::Ge => FastVal::Bool(a >= b),
+    BinOp::Eq => FastVal::Bool(a == b),
+    BinOp::Ne => FastVal::Bool(a != b),
+    BinOp::Or | BinOp::And => unreachable!(),
+  })
+}
+
+#[cold]
+#[inline(never)]
+fn eval_bin_slow<'a, 'e>(op: BinOp, l: FastVal<'a, 'e>, r: FastVal<'a, 'e>, budget: &mut VmBudget, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
+  Ok(match op {
+    BinOp::Eq => FastVal::Bool(fast_eq(&l, &r, budget, sp)?),
+    BinOp::Ne => FastVal::Bool(!fast_eq(&l, &r, budget, sp)?),
+    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+      let ord = match (&l, &r) {
+        (FastVal::Int(x), FastVal::Float(y)) => cmp_i64_f64(*x, *y),
+        (FastVal::Float(x), FastVal::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
+        (FastVal::Float(x), FastVal::Float(y)) => x.partial_cmp(y),
+        _ => match (l.as_str(), r.as_str()) {
+          (Some(x), Some(y)) => Some(eval_str_cmp(x, y, budget, sp)?),
+          _ => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", l.type_name(), r.type_name())), sp)),
+        },
+      };
+      FastVal::Bool(ord.is_some_and(|o| {
+        matches!((op, o), (BinOp::Lt, Ordering::Less) | (BinOp::Le, Ordering::Less | Ordering::Equal) | (BinOp::Gt, Ordering::Greater) | (BinOp::Ge, Ordering::Greater | Ordering::Equal))
+      }))
+    }
+    BinOp::Add if l.as_str().is_some() || r.as_str().is_some() => {
+      let compound = is_compound_val(&l) || is_compound_val(&r);
+      let pre = if compound {
+        0
+      } else {
+        let rem = budget.remaining_alloc();
+        let p = l.alloc_weight_capped(rem).saturating_add(r.alloc_weight_capped(rem));
+        budget.charge_alloc(p, sp)?;
+        p
+      };
+      let mut s = match l {
+        FastVal::Owned(TemplateValue::String(a)) => a,
+        other => {
+          let mut buf = if compound { String::new() } else { String::with_capacity(other.as_str().map_or(20, str::len) + r.as_str().map_or(20, str::len)) };
+          if compound {
+            other.push_to_string_budgeted(&mut buf, budget, sp)?;
+          } else {
+            other.push_to_string(&mut buf);
+          }
+          buf
+        }
+      };
+      if compound {
+        r.push_to_string_budgeted(&mut s, budget, sp)?;
+      } else {
+        r.push_to_string(&mut s);
+        budget.charge_extra(s.len(), pre, sp)?;
+      }
+      FastVal::Owned(TemplateValue::String(s))
+    }
+    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => FastVal::Float(eval_numeric_binop_float(op, &l, &r, sp)?),
+    BinOp::Or | BinOp::And => unreachable!(),
+  })
 }
 
 fn eval_str_cmp(a: &str, b: &str, budget: &mut VmBudget, sp: SourceSpan) -> Result<Ordering, TemplateError> {

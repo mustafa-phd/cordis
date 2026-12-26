@@ -522,6 +522,21 @@ pub fn wasi_streaming_request(
   }
 }
 #[cfg(feature = "wasi-http")]
+#[allow(dead_code)]
+pub fn wasi_empty_streaming_get(path: &str, max_body_bytes: usize) -> cordis_package_wasm::WasiHttpStreamingIncomingRequest {
+  wasi_streaming_request("GET", path, Box::pin(futures_util::stream::empty()), max_body_bytes, None)
+}
+#[cfg(feature = "wasi-http")]
+#[allow(dead_code)]
+pub async fn collect_stream_body(mut body: cordis_http::BoxByteStream) -> Vec<u8> {
+  use futures_util::StreamExt;
+  let mut out = Vec::new();
+  while let Some(c) = body.next().await {
+    out.extend_from_slice(&c.expect("stream chunk"));
+  }
+  out
+}
+#[cfg(feature = "wasi-http")]
 #[allow(unused_imports)]
 pub use common_wat::{WASI_HTTP_TYPES_IMPORT_DECL, WasiHttpWatSpec, build_wasi_http_responder_wasm, compile_wasi_http_component};
 #[cfg(feature = "wasi-cloud")]

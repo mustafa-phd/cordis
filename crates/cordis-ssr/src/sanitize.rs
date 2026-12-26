@@ -4,17 +4,6 @@ use memchr::{memchr, memchr2, memchr3};
 use std::prelude::v1::*;
 
 #[inline]
-pub(crate) fn lower_ascii<'a>(s: &str, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
-  let b = s.as_bytes();
-  (b.len() <= 16).then(|| {
-    for (dst, &c) in buf.iter_mut().zip(b) {
-      *dst = c.to_ascii_lowercase();
-    }
-    &buf[..b.len()]
-  })
-}
-
-#[inline]
 pub(crate) fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
   s.as_bytes().get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
 }
@@ -27,12 +16,6 @@ pub(crate) fn is_boundary_byte(c: u8) -> bool {
 #[inline]
 pub(crate) fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
   s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && a.as_bytes().get(tag.len()).map_or(allow_eof, |&c| is_boundary_byte(c)))
-}
-
-macro_rules! is_ascii_lower {
-  ($s:expr, $pat:pat) => {
-    lower_ascii($s, &mut [0; 16]).is_some_and(|l| matches!(l, $pat))
-  };
 }
 
 #[inline]
@@ -126,6 +109,22 @@ const fn is_css_ident(c: u8) -> bool {
   c.is_ascii_alphanumeric() || c == b'-'
 }
 
+#[inline]
+fn is_blocked_ident_prefix(at: bool, prefix: &[u8]) -> bool {
+  match prefix[0] {
+    b'u' => b"url".starts_with(prefix),
+    b'd' => b"data".starts_with(prefix),
+    b'v' => b"vbscript".starts_with(prefix),
+    b'b' => b"behavior".starts_with(prefix),
+    b'j' => b"javascript".starts_with(prefix),
+    b'e' => b"expression".starts_with(prefix),
+    b'c' => at && b"charset".starts_with(prefix),
+    b'i' => b"image-set".starts_with(prefix) || (at && b"import".starts_with(prefix)),
+    b'-' => b"-moz-binding".starts_with(prefix) || b"-webkit-image-set".starts_with(prefix),
+    _ => false,
+  }
+}
+
 impl CssTokenMatcher {
   const fn new() -> Self {
     Self { at: false, ident_len: 0, wait: 0, ident: [0; 17] }
@@ -143,13 +142,18 @@ impl CssTokenMatcher {
     if is_css_ident(c) {
       self.wait = 0;
       let n = self.ident_len as usize;
-      if (n == 0 && !matches!(c, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v')) || n >= self.ident.len() {
+      if n >= self.ident.len() {
         self.ident_len = u8::MAX;
         return false;
       }
       self.ident[n] = c;
-      self.ident_len = (n + 1) as u8;
-      return match n + 1 {
+      let len = n + 1;
+      if !is_blocked_ident_prefix(self.at, &self.ident[..len]) {
+        self.ident_len = u8::MAX;
+        return false;
+      }
+      self.ident_len = len as u8;
+      return match len {
         6 => self.at && &self.ident[..6] == b"import",
         7 => self.at && &self.ident[..7] == b"charset",
         12 => &self.ident[..12] == b"-moz-binding",
@@ -297,9 +301,9 @@ fn scan_css_quotes_clean(span: &[u8], allow_trailing_open: bool) -> Option<usize
 /// and unclosed or multiline strings (including via CSS backslash escapes or comment splitting).
 pub fn is_safe_css(css: &str) -> bool {
   let b = css.as_bytes();
-  let (mut spaced, mut stripped, mut has_comment, mut quote, mut i) = (CssTokenMatcher::new(), CssTokenMatcher::new(), false, 0u8, 0usize);
+  let (mut spaced, mut stripped, mut stripped_len, mut quote, mut i) = (CssTokenMatcher::new(), [CssTokenMatcher::new(); 8], 0usize, 0u8, 0usize);
   while i < b.len() {
-    if quote == 0 && !has_comment && spaced.is_idle() {
+    if quote == 0 && stripped_len == 0 && spaced.is_idle() {
       match find_css_special_or_nul(&b[i..]) {
         Err(()) => return false,
         Ok(None) => return scan_css_quotes_clean(&b[i..], false).is_some() && is_safe_css_tokens_clean(&b[i..]),
@@ -331,13 +335,17 @@ pub fn is_safe_css(css: &str) -> bool {
       return false;
     }
     if quote == 0 && c == b'/' && b.get(i + 1) == Some(&b'*') {
-      if !has_comment {
-        (stripped, has_comment) = (spaced, true);
-      }
+      let prev = spaced;
       if spaced.feed(b' ') {
         return false;
       }
-      has_comment &= spaced != stripped;
+      if prev != spaced && prev.ident_len != u8::MAX && !stripped[..stripped_len].contains(&prev) {
+        if stripped_len == stripped.len() {
+          return false;
+        }
+        stripped[stripped_len] = prev;
+        stripped_len += 1;
+      }
       let Some(end) = find_css_comment_end(&b[i + 2..]) else { return false };
       if memchr(0, &b[i + 2..i + 2 + end]).is_some() {
         return false;
@@ -367,10 +375,21 @@ pub fn is_safe_css(css: &str) -> bool {
       i += 1;
       c.to_ascii_lowercase()
     };
-    if spaced.feed(ch) || (has_comment && stripped.feed(ch)) {
+    if spaced.feed(ch) {
       return false;
     }
-    has_comment &= spaced != stripped;
+    let mut w = 0;
+    for k in 0..stripped_len {
+      let mut m = stripped[k];
+      if m.feed(ch) {
+        return false;
+      }
+      if !m.is_idle() && m.ident_len != u8::MAX && m != spaced && !stripped[..w].contains(&m) {
+        stripped[w] = m;
+        w += 1;
+      }
+    }
+    stripped_len = w;
   }
   quote == 0
 }
@@ -483,14 +502,31 @@ pub fn is_reserved_cordis_attr(n: &str) -> bool {
 }
 
 #[inline]
-pub(crate) fn is_allowed_fragment_attr_pair(k: &str, v: &str) -> bool {
+pub(crate) fn allowlisted_fragment_attr_key(k: &str, v: &str) -> Option<Option<&'static str>> {
   if !valid_name(k) || is_reserved_cordis_attr(k) {
-    return false;
+    return None;
   }
-  if k.eq_ignore_ascii_case("id") {
-    return !is_blocked_fragment_id(v);
+  let b = k.as_bytes();
+  let c = match (b.len(), b[0] | 0x20) {
+    (2, b'i') if (b[1] | 0x20) == b'd' => return (!is_blocked_fragment_id(v)).then_some(Some("id")),
+    (3, b'a') if b.eq_ignore_ascii_case(b"alt") => Some("alt"),
+    (3, b'r') if b.eq_ignore_ascii_case(b"rel") => Some("rel"),
+    (3, b's') if b.eq_ignore_ascii_case(b"src") => Some("src"),
+    (4, b'h') if b.eq_ignore_ascii_case(b"href") => Some("href"),
+    (4, b'r') if b.eq_ignore_ascii_case(b"role") => Some("role"),
+    (5, b'c') if b.eq_ignore_ascii_case(b"class") => Some("class"),
+    (5, b't') if b.eq_ignore_ascii_case(b"title") => Some("title"),
+    (6, b's') if b.eq_ignore_ascii_case(b"srcset") => Some("srcset"),
+    (6, b't') if b.eq_ignore_ascii_case(b"target") => Some("target"),
+    _ => None,
+  };
+  if c.is_some() {
+    Some(c)
+  } else if has_ascii_prefix(k, b"data-") || has_ascii_prefix(k, b"aria-") {
+    Some(None)
+  } else {
+    None
   }
-  is_allowed_fragment_attr(k) || has_ascii_prefix(k, b"data-") || has_ascii_prefix(k, b"aria-")
 }
 
 const NAME_CHAR_LUT: [u8; 256] = {
@@ -510,15 +546,9 @@ fn valid_name(n: &str) -> bool {
   !b.is_empty() && b.iter().all(|&c| NAME_CHAR_LUT[c as usize] != 0)
 }
 
-#[inline]
-fn valid_attr_name(n: &str) -> bool {
-  let b = n.as_bytes();
-  if b.is_empty() {
-    return false;
-  }
-  if b.iter().all(|&c| NAME_CHAR_LUT[c as usize] != 0) {
-    return true;
-  }
+#[cold]
+#[inline(never)]
+fn valid_attr_name_non_ascii(n: &str) -> bool {
   n.chars().all(|c| {
     if c.is_ascii() {
       NAME_CHAR_LUT[c as usize] != 0
@@ -527,6 +557,12 @@ fn valid_attr_name(n: &str) -> bool {
       !c.is_control() && !c.is_whitespace() && !(0xFDD0..=0xFDEF).contains(&u) && (u & 0xFFFE) != 0xFFFE
     }
   })
+}
+
+#[inline]
+fn valid_attr_name(n: &str) -> bool {
+  let b = n.as_bytes();
+  !b.is_empty() && (b.iter().all(|&c| NAME_CHAR_LUT[c as usize] != 0) || valid_attr_name_non_ascii(n))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,12 +603,12 @@ pub fn classify_attr(n: &str) -> AttrKind {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TagFlags(u8);
+pub(crate) struct TagFlags(u16);
 
 macro_rules! tag_flag_bits {
   ($($c:ident = $bit:expr => $f:ident;)*) => {
     impl TagFlags {
-      $(const $c: u8 = 1 << $bit;)*
+      $(const $c: u16 = 1 << $bit;)*
       $(#[inline] pub(crate) fn $f(self) -> bool { (self.0 & Self::$c) != 0 })*
       #[inline] pub(crate) fn classify(tag: &str) -> Self { classify_tag(tag) }
     }
@@ -588,6 +624,7 @@ tag_flag_bits!(
   PLAINTEXT = 5 => is_plaintext;
   HTML = 6 => is_html;
   BODY = 7 => is_body;
+  SCRIPT_OR_STYLE = 8 => is_script_or_style;
 );
 
 impl TagFlags {
@@ -602,7 +639,7 @@ fn classify_tag(tag: &str) -> TagFlags {
   if !valid_name(tag) {
     return TagFlags(0);
   }
-  const RAW_TMPL: u8 = TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
+  const RAW_TMPL: u16 = TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
   let b = tag.as_bytes();
   let extra = match (b.len(), b[0] | 0x20) {
     (2, b'b' | b'h') if (b[1] | 0x20) == b'r' => TagFlags::VOID,
@@ -615,9 +652,11 @@ fn classify_tag(tag: &str) -> TagFlags {
     (4, b'm') if b.eq_ignore_ascii_case(b"math") => TagFlags::SPECIAL_TMPL,
     (4, b'm' | b'l' | b'a' | b'b') if b.eq_ignore_ascii_case(b"meta") || b.eq_ignore_ascii_case(b"link") || b.eq_ignore_ascii_case(b"area") || b.eq_ignore_ascii_case(b"base") => TagFlags::VOID,
     (5, b'i' | b'e' | b't') if b.eq_ignore_ascii_case(b"input") || b.eq_ignore_ascii_case(b"embed") || b.eq_ignore_ascii_case(b"track") => TagFlags::VOID,
-    (5, b't' | b's') if b.eq_ignore_ascii_case(b"title") || b.eq_ignore_ascii_case(b"style") => RAW_TMPL,
+    (5, b's') if b.eq_ignore_ascii_case(b"style") => RAW_TMPL | TagFlags::SCRIPT_OR_STYLE,
+    (5, b't') if b.eq_ignore_ascii_case(b"title") => RAW_TMPL,
     (6, b's') if b.eq_ignore_ascii_case(b"source") => TagFlags::VOID,
-    (6, b's' | b'i') if b.eq_ignore_ascii_case(b"script") || b.eq_ignore_ascii_case(b"iframe") => RAW_TMPL,
+    (6, b's') if b.eq_ignore_ascii_case(b"script") => RAW_TMPL | TagFlags::SCRIPT_OR_STYLE,
+    (6, b'i') if b.eq_ignore_ascii_case(b"iframe") => RAW_TMPL,
     (7, b'n') if b.eq_ignore_ascii_case(b"noembed") => RAW_TMPL,
     (8, b't') if b.eq_ignore_ascii_case(b"template") => TagFlags::SPECIAL_TMPL,
     (8, b't' | b'n') if b.eq_ignore_ascii_case(b"textarea") || b.eq_ignore_ascii_case(b"noframes") || b.eq_ignore_ascii_case(b"noscript") => RAW_TMPL,
@@ -629,10 +668,9 @@ fn classify_tag(tag: &str) -> TagFlags {
 
 macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( #[inline] $v fn $f($a: &str) -> bool { $e } )*}; }
 preds!(
-  fn is_allowed_fragment_attr(n) = is_ascii_lower!(n, b"alt" | b"class" | b"href" | b"id" | b"rel" | b"role" | b"src" | b"srcset" | b"target" | b"title");
-  fn is_safe_url_scheme(s) = is_ascii_lower!(s, b"http" | b"https" | b"mailto" | b"tel");
+  fn is_safe_url_scheme(s) = matches!(s.len(), 3..=6) && (s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("mailto") || s.eq_ignore_ascii_case("tel"));
   pub fn is_void_tag(t) = classify_tag(t).is_void();
-  pub fn is_raw_text_tag(t) = is_ascii_lower!(t, b"style" | b"script" | b"textarea" | b"title" | b"xmp" | b"noembed" | b"noframes" | b"plaintext");
+  pub fn is_raw_text_tag(t) = classify_tag(t).is_rawtext_or_rcdata() && !t.eq_ignore_ascii_case("iframe") && !t.eq_ignore_ascii_case("noscript");
   pub fn is_url_attr(n) = classify_attr(n) == AttrKind::Url;
   pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
   pub fn is_dom_id_attr(n) = classify_attr(n) == AttrKind::DomId;

@@ -13,6 +13,10 @@ macro_rules! set_builders {
 fn inv(msg: impl Into<String>) -> WasmHostError {
   WasmHostError::InvalidManifest(msg.into())
 }
+#[inline]
+fn is_blank(s: &str) -> bool {
+  s.is_empty() || (!s.as_bytes()[0].is_ascii_graphic() && s.trim().is_empty())
+}
 pub use crate::wire::config::ConfigFieldType as WasmConfigFieldType;
 pub type WasmConfigFieldSchema = crate::wire::config::ConfigFieldSchema<ConfigValue>;
 pub type WasmConfigSchema = crate::wire::config::ConfigSchema<ConfigValue>;
@@ -22,7 +26,7 @@ impl WasmConfigFieldSchema {
 impl WasmConfigSchema {
   pub fn validate(&self) -> Result<(), WasmHostError> {
     for (field, spec) in &self.fields {
-      bail_if!(field.trim().is_empty(), Err(inv("config_schema field name cannot be empty")));
+      bail_if!(is_blank(field), Err(inv("config_schema field name cannot be empty")));
       if let Some(ref d) = spec.default
         && !matches_cv(d, spec.field_type)
       {
@@ -38,8 +42,9 @@ impl WasmConfigSchema {
       Some(o) => return Err(inv(format!("wasm plugin `{plugin}`: config must be an object when `config_schema` is declared, got {}", o.kind()))),
     };
     for (f, s) in &self.fields {
-      let missing = entries.is_none_or(|es| matches!(es.get(f), None | Some(ConfigValue::Null)));
-      bail_if!(s.required && !s.has_non_null_default() && missing, Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str()))));
+      if s.required && !s.has_non_null_default() && entries.is_none_or(|es| matches!(es.get(f), None | Some(ConfigValue::Null))) {
+        return Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())));
+      }
     }
     if let Some(es) = entries {
       for (k, v) in es.as_slice() {
@@ -324,12 +329,12 @@ impl WasmPluginManifest {
       (&self.allowed_variables, "manifest allowed_variables key cannot be empty"),
       (&self.allowed_provides, "manifest allowed_provides service name cannot be empty"),
     ] {
-      bail_if!(set.iter().any(|s| s.trim().is_empty()), Err(inv(msg)));
+      bail_if!(set.iter().any(|s| is_blank(s)), Err(inv(msg)));
     }
     for svc in &self.allowed_provides {
       bail_if!(is_reserved_service_name(svc), Err(inv(format!("manifest allowed_provides cannot include reserved host service {svc:?}"))));
     }
-    bail_if!(self.fs_root.as_deref().is_some_and(|r| r.trim().is_empty()), Err(inv("manifest fs_root cannot be empty")));
+    bail_if!(self.fs_root.as_deref().is_some_and(is_blank), Err(inv("manifest fs_root cannot be empty")));
     when!(let Some(ref l) = self.limits => l.validate()?);
     when!(let Some(ref w) = self.wasi => w.validate()?);
     when!(let Some(ref s) = self.config_schema => s.validate()?);

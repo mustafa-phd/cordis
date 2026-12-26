@@ -15,29 +15,53 @@ pub struct AclConfig {
   pub deny_hosts: Vec<String>,
 }
 
+#[inline]
+fn is_simple_lower_dns_host(b: &[u8]) -> bool {
+  !b.is_empty() && b[0] != b'.' && b[b.len() - 1] != b'.' && b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.')
+}
+
 #[derive(Debug, Clone)]
 pub struct AclMatcher {
   allow: HostPatternSet,
   deny: HostPatternSet,
   has_deny: bool,
+  allow_any: bool,
+  deny_exact_mask: u64,
+  deny_exact: Box<[Box<str>]>,
 }
 impl AclMatcher {
   pub fn new(cfg: &AclConfig) -> Self {
+    let allow_any = matches!(&cfg.allowed_hosts, None | Some(AllowedHosts::Any));
     let allow = match &cfg.allowed_hosts {
       None | Some(AllowedHosts::Any) => HostPatternSet::from_acl_patterns(&["*".into()]),
       Some(AllowedHosts::List(l)) => HostPatternSet::from_acl_patterns(l),
     };
-    Self { allow, deny: HostPatternSet::from_acl_patterns(&cfg.deny_hosts), has_deny: !cfg.deny_hosts.is_empty() }
+    let mut deny_exact_mask = 0u64;
+    let mut deny_exact = Vec::new();
+    if allow_any && !cfg.deny_hosts.is_empty() && cfg.deny_hosts.iter().all(|h| is_simple_lower_dns_host(h.as_bytes())) {
+      for h in &cfg.deny_hosts {
+        deny_exact_mask |= 1u64 << h.len().min(63);
+        deny_exact.push(Box::from(h.as_str()));
+      }
+    }
+    Self { allow, deny: HostPatternSet::from_acl_patterns(&cfg.deny_hosts), has_deny: !cfg.deny_hosts.is_empty(), allow_any, deny_exact_mask, deny_exact: deny_exact.into_boxed_slice() }
   }
   #[inline]
   pub fn allows_host(&self, raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if self.allow_any && self.deny_exact_mask != 0 && is_simple_lower_dns_host(b) {
+      return (self.deny_exact_mask & (1u64 << b.len().min(63))) == 0 || !self.deny_exact.iter().any(|d| d.as_ref() == raw);
+    }
     HostPatternSet::allows_host(&self.allow, self.has_deny.then_some(&self.deny), raw)
   }
 }
 impl AclConfig {
-  cordis_http::fwd_methods! {
-    pub fn compile(&self) -> AclMatcher => AclMatcher::new(self);
-    pub fn allows_host(&self, raw: &str) -> bool => self.compile().allows_host(raw);
+  pub fn compile(&self) -> AclMatcher {
+    AclMatcher::new(self)
+  }
+
+  pub fn allows_host(&self, raw: &str) -> bool {
+    self.compile().allows_host(raw)
   }
 }
 #[cfg(not(target_arch = "wasm32"))]

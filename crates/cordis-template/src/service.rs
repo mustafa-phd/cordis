@@ -103,12 +103,8 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
     cfg.max_source_bytes = pos("max_source_bytes", d.max_source_bytes, cfg.max_source_bytes)?;
     cfg.max_scoped_per_shard = pos("max_scoped_per_shard", d.max_scoped_per_shard, cfg.max_scoped_per_shard)?;
     cfg.max_concurrent_renders = pos("max_concurrent_renders", d.max_concurrent_renders, cfg.max_concurrent_renders)?;
-    if let Some(ms) = d.render_permit_timeout_ms {
-      cfg.render_permit_timeout = Duration::from_millis(ms);
-    }
-    if let Some(auto) = d.auto_detect_bots {
-      cfg.auto_detect_bots = auto;
-    }
+    cfg.render_permit_timeout = d.render_permit_timeout_ms.map_or(cfg.render_permit_timeout, Duration::from_millis);
+    cfg.auto_detect_bots = d.auto_detect_bots.unwrap_or(cfg.auto_detect_bots);
     if let Some(ro) = d.render_options {
       let o = &mut cfg.render_options;
       parse_enum(
@@ -147,9 +143,7 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
       if let Some(v) = ro.max_suspense_boundaries {
         o.max_suspense_boundaries = Some(pos("render_options.max_suspense_boundaries", Some(v), v)?);
       }
-      if let Some(emit) = ro.emit_link_headers {
-        o.emit_link_headers = emit;
-      }
+      o.emit_link_headers = ro.emit_link_headers.unwrap_or(o.emit_link_headers);
     }
     Ok(cfg)
   }
@@ -410,7 +404,7 @@ impl TemplateService {
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
-    self.build_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved))
+    self.finish_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved), self.hosts.load_full(), None)
   }
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let norm = normalize_path_cow(path.as_ref());
@@ -446,10 +440,13 @@ impl TemplateService {
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
     #[cfg(not(target_arch = "wasm32"))]
-    let _permit = self.try_acquire_render_permit()?;
+    let permit = self.try_acquire_render_permit()?;
     let entry = self.resolve_for_render(path.as_ref(), None)?;
     let rc = self.build_render_context_for_entry_inner(&entry, false)?;
-    render_stream(entry.parts().0, props, &rc)
+    let stream = render_stream(entry.parts().0, props, &rc)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let stream = stream.with_permit(permit);
+    Ok(stream)
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn try_render_inline(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, RenderOptions)>, TemplateError> {
@@ -471,27 +468,16 @@ impl TemplateService {
     let rc = self.build_render_context_for_entry_inner(&entry, false)?.with_cancel_flag(cancel);
     Ok((Arc::clone(entry.parts().0), rc))
   }
-  fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
-    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
-    let (components, scoped) = resolved.parts();
-    let mut rc = RenderContext::from_resolved(Arc::clone(components), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(scoped)), None);
-    if self.has_async_slots.load(AtomicOrdering::Acquire) {
-      rc.async_slots = (**self.async_slots.load()).clone();
-    }
-    if let Some(resolver) = self.slot_resolver.load_full()
-      && resolver.has_providers()
-    {
-      rc.set_slot_resolver(Some((*resolver).clone()));
-    }
-    Ok(rc)
-  }
   fn build_render_context_for_entry_inner(&self, entry: &ResolvedEntry, include_all_hosts: bool) -> Result<RenderContext, TemplateError> {
     static EMPTY_HOSTS_ARC: std::sync::LazyLock<Arc<HostRegistry>> = std::sync::LazyLock::new(|| Arc::new(HostRegistry::new()));
-    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
     let (_, graph, has_host_call) = entry.parts();
-    let (components, scoped) = graph.parts();
     let hosts = if include_all_hosts || has_host_call { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS_ARC) };
-    let mut rc = RenderContext::from_resolved(Arc::clone(components), hosts, self.limits, opts, Some(Arc::clone(scoped)), entry.plan_arc().cloned());
+    self.finish_render_context(graph, hosts, entry.plan_arc().cloned())
+  }
+  fn finish_render_context(&self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, plan: Option<Arc<crate::cache::ResolvedPlan>>) -> Result<RenderContext, TemplateError> {
+    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
+    let (components, scoped) = graph.parts();
+    let mut rc = RenderContext::from_resolved(Arc::clone(components), hosts, self.limits, opts, Some(Arc::clone(scoped)), plan);
     if self.has_async_slots.load(AtomicOrdering::Acquire) {
       rc.async_slots = (**self.async_slots.load()).clone();
     }

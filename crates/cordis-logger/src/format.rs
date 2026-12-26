@@ -1,6 +1,5 @@
-use std::io::Write as _;
-
 use cordis_integrity::ascii::{DEC_DIGITS_LUT, fmt_i64, fmt_u64};
+use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, encode_hex_lower};
 use serde::{Deserialize, Serialize};
 
 use crate::message::{LogValue, Message};
@@ -39,18 +38,45 @@ const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 
+// Bit 0 (1): pretty quote-only (' ', '='); Bit 1 (2): ASCII escape (<0x20, '"', '\\', 0x7F); Bit 2 (4): UTF-8 control lead (0xC2, 0xD8, 0xE2); Bit 3 (8): other non-ASCII.
+const CHAR_CLASS: [u8; 256] = {
+  let (mut t, mut i) = ([0u8; 256], 0);
+  while i < 256 {
+    t[i] = if i < 0x20 || matches!(i as u8, b'"' | b'\\' | 0x7F) {
+      2
+    } else if matches!(i as u8, b' ' | b'=') {
+      1
+    } else if matches!(i as u8, 0xC2 | 0xD8 | 0xE2) {
+      4 | 8
+    } else if i >= 0x80 {
+      8
+    } else {
+      0
+    };
+    i += 1;
+  }
+  t
+};
+
 #[inline]
 const fn swar_has_byte(w: u64, b: u8) -> u64 {
   let x = w ^ (b as u64 * SWAR_LO);
   x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
 }
 #[inline]
-const fn swar_pretty_trigger_mask(w: u64) -> u64 {
-  (w | w.wrapping_sub(0x21 * SWAR_LO) | w.wrapping_add(SWAR_LO) | swar_has_byte(w, b'"') | swar_has_byte(w, b'=') | swar_has_byte(w, b'\\')) & SWAR_HI
+const fn swar_escape_mask(w: u64) -> u64 {
+  (w | w.wrapping_sub(0x20 * SWAR_LO) | w.wrapping_add(SWAR_LO) | swar_has_byte(w, b'"') | swar_has_byte(w, b'\\')) & SWAR_HI
 }
 #[inline]
-const fn swar_pretty_escape_mask(w: u64) -> u64 {
-  (w | w.wrapping_sub(0x20 * SWAR_LO) | w.wrapping_add(SWAR_LO) | swar_has_byte(w, b'"') | swar_has_byte(w, b'\\')) & SWAR_HI
+fn swar_skip_clean(bytes: &[u8], i: &mut usize) {
+  for chunk in bytes[*i..].as_chunks::<8>().0 {
+    let m = swar_escape_mask(u64::from_le_bytes(*chunk));
+    if m != 0 {
+      *i += (m.trailing_zeros() >> 3) as usize;
+      return;
+    }
+    *i += 8;
+  }
 }
 
 #[inline]
@@ -86,13 +112,9 @@ fn push_u64(buf: &mut Vec<u8>, n: u64) {
 fn push_i64(buf: &mut Vec<u8>, n: i64) {
   if n >= 0 { push_u64(buf, n as u64) } else { buf.extend_from_slice(fmt_i64(n, &mut [0u8; 21])) }
 }
-#[inline]
-fn push_hex_lower(out: &mut Vec<u8>, bytes: &[u8]) {
-  out.reserve(bytes.len() * 2);
-  for &b in bytes {
-    out.push(HEX_LOWER[(b >> 4) as usize]);
-    out.push(HEX_LOWER[(b & 0x0F) as usize]);
-  }
+#[cold]
+fn depth_exceeded_err() -> String {
+  format!("log value nesting depth exceeds maximum of {DEFAULT_MAX_POSTCARD_DEPTH}")
 }
 #[inline]
 fn encode_u_brace(c: u16) -> [u8; 8] {
@@ -121,30 +143,6 @@ fn is_pretty_quote_trigger(c: char) -> bool {
   c.is_whitespace() || matches!(c, '=' | '"' | '\\') || (c.is_control() && c != '\t') || classify_control_cp(c as u32, true).is_some()
 }
 
-const PRETTY_TRIGGERS: [u8; 256] = {
-  let (mut t, mut i) = ([0u8; 256], 0);
-  while i < 256 {
-    t[i] = if i < 0x20 || matches!(i as u8, 0x7F | b' ' | b'=' | b'"' | b'\\') {
-      1
-    } else if i >= 0x80 {
-      2
-    } else {
-      0
-    };
-    i += 1;
-  }
-  t
-};
-const PRETTY_ESCAPE_SCAN: [u8; 256] = {
-  let (mut t, mut i) = ([0u8; 256], 0);
-  while i < 0x20 {
-    t[i] = (i != b'\t' as usize) as u8;
-    i += 1;
-  }
-  (t[b'"' as usize], t[b'\\' as usize], t[0x7F], t[0xC2], t[0xD8], t[0xE2]) = (1, 1, 1, 2, 2, 2);
-  t
-};
-
 #[inline]
 fn push_sanitized(out: &mut Vec<u8>, input: &str) {
   if input.is_empty() {
@@ -152,88 +150,155 @@ fn push_sanitized(out: &mut Vec<u8>, input: &str) {
     return;
   }
   let bytes = input.as_bytes();
-  let mut idx = 0;
+  let (mut idx, mut quote) = (0usize, false);
   let (chunks, rem) = bytes.as_chunks::<8>();
   for chunk in chunks {
-    let m = swar_pretty_trigger_mask(u64::from_le_bytes(*chunk));
+    let w = u64::from_le_bytes(*chunk);
+    let m = swar_escape_mask(w);
     if m != 0 {
-      let hit = idx + (m.trailing_zeros() >> 3) as usize;
-      return push_sanitized_slow(out, input, bytes, hit, PRETTY_TRIGGERS[bytes[hit] as usize]);
+      return push_sanitized_slow(out, input, bytes, idx + (m.trailing_zeros() >> 3) as usize, quote);
     }
+    quote |= (swar_has_byte(w, b' ') | swar_has_byte(w, b'=')) != 0;
     idx += 8;
   }
-  if let Some(rel) = rem.iter().position(|&b| PRETTY_TRIGGERS[b as usize] != 0) {
-    return push_sanitized_slow(out, input, bytes, idx + rel, PRETTY_TRIGGERS[rem[rel] as usize]);
+  let flags = rem.iter().fold(0u8, |acc, &b| acc | CHAR_CLASS[b as usize]);
+  if (flags & (2 | 8)) != 0 {
+    let rel = rem.iter().position(|&b| (CHAR_CLASS[b as usize] & (2 | 8)) != 0).unwrap_or(0);
+    return push_sanitized_slow(out, input, bytes, idx + rel, quote || (flags & 1) != 0);
   }
-  out.extend_from_slice(bytes);
+  if quote || (flags & 1) != 0 {
+    out.push(b'"');
+    out.extend_from_slice(bytes);
+    out.push(b'"');
+  } else {
+    out.extend_from_slice(bytes);
+  }
 }
 
 #[inline(never)]
-fn push_sanitized_slow(out: &mut Vec<u8>, input: &str, bytes: &[u8], idx: usize, cls: u8) {
-  let first = if cls == 1 {
-    idx
-  } else if let Some(rel) = input[idx..].find(is_pretty_quote_trigger) {
-    idx + rel
+fn push_sanitized_slow(out: &mut Vec<u8>, input: &str, bytes: &[u8], hit: usize, already_quoted: bool) {
+  let first = if already_quoted || bytes[hit] < 0x80 || match_utf8_control(bytes, hit, true).is_some() {
+    hit
+  } else if let Some(rel) = input[hit..].find(is_pretty_quote_trigger) {
+    hit + rel
   } else {
     return out.extend_from_slice(bytes);
   };
   out.push(b'"');
   let (mut start, mut i) = (0usize, first);
   while i < bytes.len() {
-    for chunk in bytes[i..].as_chunks::<8>().0 {
-      let m = swar_pretty_escape_mask(u64::from_le_bytes(*chunk));
-      if m != 0 {
-        i += (m.trailing_zeros() >> 3) as usize;
-        break;
-      }
-      i += 8;
-    }
+    swar_skip_clean(bytes, &mut i);
     if i >= bytes.len() {
       break;
     }
     let b = bytes[i];
-    match PRETTY_ESCAPE_SCAN[b as usize] {
-      0 => i += 1,
-      1 => {
-        out.extend_from_slice(&bytes[start..i]);
-        match b {
-          b'"' => out.extend_from_slice(b"\\\""),
-          b'\\' => out.extend_from_slice(b"\\\\"),
-          b'\n' => out.extend_from_slice(b"\\n"),
-          b'\r' => out.extend_from_slice(b"\\r"),
-          0x1B => out.extend_from_slice(b"\\x1b"),
-          c => out.extend_from_slice(&encode_u_brace(u16::from(c))),
-        }
-        i += 1;
-        start = i;
+    let cls = CHAR_CLASS[b as usize];
+    if (cls & 2) != 0 && b != b'\t' {
+      out.extend_from_slice(&bytes[start..i]);
+      match b {
+        b'"' => out.extend_from_slice(b"\\\""),
+        b'\\' => out.extend_from_slice(b"\\\\"),
+        b'\n' => out.extend_from_slice(b"\\n"),
+        b'\r' => out.extend_from_slice(b"\\r"),
+        0x1B => out.extend_from_slice(b"\\x1b"),
+        c => out.extend_from_slice(&encode_u_brace(u16::from(c))),
       }
-      _ => match match_utf8_control(bytes, i, true) {
-        Some((cp, width)) => {
-          out.extend_from_slice(&bytes[start..i]);
-          out.extend_from_slice(&encode_u_brace(cp));
-          i += width;
-          start = i;
-        }
-        None => i += if b == 0xE2 { 3 } else { 2 },
-      },
+      i += 1;
+      start = i;
+    } else if (cls & 4) != 0 {
+      if let Some((cp, width)) = match_utf8_control(bytes, i, true) {
+        out.extend_from_slice(&bytes[start..i]);
+        out.extend_from_slice(&encode_u_brace(cp));
+        i += width;
+        start = i;
+      } else {
+        i += if b == 0xE2 { 3 } else { 2 };
+      }
+    } else {
+      i += if b >= 0xF0 {
+        4
+      } else if b >= 0xE0 {
+        3
+      } else if b >= 0xC0 {
+        2
+      } else {
+        1
+      };
     }
   }
   out.extend_from_slice(&bytes[start..]);
   out.push(b'"');
 }
 
-#[inline]
-fn write_val_pretty(out: &mut Vec<u8>, v: &LogValue) {
+#[cold]
+#[inline(never)]
+fn write_val_pretty_nested(out: &mut Vec<u8>, v: &LogValue, depth: usize) -> Result<(), ()> {
+  if depth > DEFAULT_MAX_POSTCARD_DEPTH {
+    return Err(());
+  }
+  match v {
+    LogValue::Array(items) => {
+      out.push(b'[');
+      for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+          out.extend_from_slice(b", ");
+        }
+        match item {
+          LogValue::Array(_) | LogValue::Object(_) => write_val_pretty_nested(out, item, depth + 1)?,
+          _ => write_val_pretty(out, item)?,
+        }
+      }
+      out.push(b']');
+    }
+    LogValue::Object(map) => {
+      out.push(b'{');
+      for (i, (k, val)) in map.iter().enumerate() {
+        if i > 0 {
+          out.extend_from_slice(b", ");
+        }
+        push_sanitized(out, k);
+        out.push(b'=');
+        match val {
+          LogValue::Array(_) | LogValue::Object(_) => write_val_pretty_nested(out, val, depth + 1)?,
+          _ => write_val_pretty(out, val)?,
+        }
+      }
+      out.push(b'}');
+    }
+    _ => write_val_pretty(out, v)?,
+  }
+  Ok(())
+}
+
+#[inline(always)]
+fn write_val_pretty(out: &mut Vec<u8>, v: &LogValue) -> Result<(), ()> {
   match v {
     LogValue::String(s) => push_sanitized(out, s),
     LogValue::Int(n) => push_i64(out, *n),
     LogValue::Uint(n) => push_u64(out, *n),
     LogValue::Float(f) => {
-      let _ = write!(out, "{f}");
+      #[cfg(feature = "json")]
+      if f.is_finite() {
+        let abs = f.abs();
+        if f.fract() == 0.0 && abs < 9_007_199_254_740_992.0 {
+          if *f == 0.0 && f.is_sign_negative() {
+            out.extend_from_slice(b"-0")
+          } else {
+            push_i64(out, *f as i64)
+          }
+          return Ok(());
+        }
+        if (1e-4..1e15).contains(&abs) && serde::Serializer::serialize_f64(&mut serde_json::Serializer::new(&mut *out), *f).is_ok() {
+          return Ok(());
+        }
+      }
+      let _ = std::io::Write::write_fmt(out, format_args!("{f}"));
     }
     LogValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
     LogValue::Null => out.extend_from_slice(b"null"),
+    LogValue::Array(_) | LogValue::Object(_) => return write_val_pretty_nested(out, v, 1),
   }
+  Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -245,9 +310,10 @@ enum TsKind {
 }
 
 #[inline]
-fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, timestamp_format: TimestampFormat, ansi: bool) {
+fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, timestamp_format: TimestampFormat, ansi: bool) -> Result<(), String> {
   let ts_kind = scratch.resolve_ts(timestamps, timestamp_format, msg.ts);
   let out = &mut scratch.buf;
+  let base = out.len();
   match ts_kind {
     TsKind::None => {}
     TsKind::Iso if ansi => out.extend_from_slice(&scratch.last_iso_ansi),
@@ -268,35 +334,48 @@ fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, ti
   out.extend_from_slice(msg.kind.pretty_badge(ansi).as_bytes());
   push_sanitized(out, &msg.name);
   out.push(b' ');
-  for (i, arg) in msg.args.iter().enumerate() {
-    if i > 0 {
-      out.push(b' ');
+  let mut write_body = || -> Result<(), ()> {
+    for (i, arg) in msg.args.iter().enumerate() {
+      if i > 0 {
+        out.push(b' ');
+      }
+      write_val_pretty(out, arg)?;
     }
-    write_val_pretty(out, arg);
+    msg.bindings.try_for_each_entry(|k, v| {
+      out.push(b' ');
+      push_sanitized(out, k);
+      out.push(b'=');
+      write_val_pretty(out, v)
+    })
+  };
+  if write_body().is_err() {
+    out.truncate(base);
+    return Err(depth_exceeded_err());
   }
-  msg.bindings.for_each_entry(|k, v| {
-    out.push(b' ');
-    push_sanitized(out, k);
-    out.push(b'=');
-    write_val_pretty(out, v);
-  });
   if let Some(ctx) = msg.valid_span_context() {
     out.extend_from_slice(b" trace_id=");
-    push_hex_lower(out, &ctx.trace_id());
+    out.extend_from_slice(encode_hex_lower(&ctx.trace_id()).as_bytes());
     out.extend_from_slice(b" span_id=");
-    push_hex_lower(out, &ctx.span_id());
+    out.extend_from_slice(encode_hex_lower(&ctx.span_id()).as_bytes());
   }
   out.push(b'\n');
+  Ok(())
 }
 
 #[cfg(feature = "json")]
 mod json_ser {
-  use std::io;
-
   use serde::Serializer as _;
 
-  use super::{HEX_LOWER, TimestampFormat, TsKind, encode_u_brace, match_utf8_control, push_hex_lower, push_i64, push_u64, swar_pretty_escape_mask};
+  use super::{
+    CHAR_CLASS, DEFAULT_MAX_POSTCARD_DEPTH, HEX_LOWER, TimestampFormat, TsKind, depth_exceeded_err, encode_hex_lower, encode_u_brace, match_utf8_control, push_i64, push_u64, swar_escape_mask,
+    swar_skip_clean,
+  };
   use crate::message::{LogValue, Message};
+
+  enum JsonValErr {
+    NonFinite,
+    DepthExceeded,
+  }
 
   const JSON_TYPE_LEVEL: [&[u8]; 5] =
     [b",\"type\":\"error\",\"level\":", b",\"type\":\"warn\",\"level\":", b",\"type\":\"info\",\"level\":", b",\"type\":\"debug\",\"level\":", b",\"type\":\"trace\",\"level\":"];
@@ -306,72 +385,134 @@ mod json_ser {
     "cannot serialize non-finite float to JSON".into()
   }
 
-  struct SanitizingJsonFormatter;
-  impl serde_json::ser::Formatter for SanitizingJsonFormatter {
-    #[inline]
-    fn write_string_fragment<W: ?Sized + io::Write>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()> {
-      let bytes = fragment.as_bytes();
-      if fragment.is_ascii() && !bytes.contains(&0x7F) {
-        return writer.write_all(bytes);
+  #[inline(never)]
+  fn write_json_str_slow(out: &mut Vec<u8>, bytes: &[u8], hit: usize) {
+    out.push(b'"');
+    let (mut start, mut i) = (0usize, hit);
+    while i < bytes.len() {
+      swar_skip_clean(bytes, &mut i);
+      if i >= bytes.len() {
+        break;
       }
-      let (mut start, mut i) = (0usize, 0usize);
-      while i < bytes.len() {
-        if bytes[i] == 0x7F {
-          writer.write_all(&bytes[start..i])?;
-          writer.write_all(b"\\u007f")?;
-          i += 1;
-          start = i;
-          continue;
+      let b = bytes[i];
+      let cls = CHAR_CLASS[b as usize];
+      if (cls & 2) != 0 {
+        out.extend_from_slice(&bytes[start..i]);
+        match b {
+          b'"' => out.extend_from_slice(b"\\\""),
+          b'\\' => out.extend_from_slice(b"\\\\"),
+          0x08 => out.extend_from_slice(b"\\b"),
+          0x09 => out.extend_from_slice(b"\\t"),
+          0x0A => out.extend_from_slice(b"\\n"),
+          0x0C => out.extend_from_slice(b"\\f"),
+          0x0D => out.extend_from_slice(b"\\r"),
+          c => out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX_LOWER[(c >> 4) as usize], HEX_LOWER[(c & 0xF) as usize]]),
         }
-        if matches!(bytes[i], 0xC2 | 0xD8 | 0xE2)
-          && let Some((cp, width)) = match_utf8_control(bytes, i, false)
-        {
-          writer.write_all(&bytes[start..i])?;
+        i += 1;
+        start = i;
+      } else if (cls & 4) != 0 {
+        if let Some((cp, width)) = match_utf8_control(bytes, i, false) {
+          out.extend_from_slice(&bytes[start..i]);
           if cp <= 0x9F {
-            writer.write_all(&[b'\\', b'u', b'0', b'0', HEX_LOWER[(cp >> 4) as usize], HEX_LOWER[(cp & 0xF) as usize]])?;
+            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX_LOWER[(cp >> 4) as usize], HEX_LOWER[(cp & 0xF) as usize]]);
           } else {
             let e = encode_u_brace(cp);
-            writer.write_all(&[b'\\', e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]])?;
+            out.extend_from_slice(&[b'\\', e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]]);
           }
           i += width;
           start = i;
-          continue;
+        } else {
+          i += if b == 0xE2 { 3 } else { 2 };
         }
-        i += 1;
+      } else {
+        i += if b >= 0xF0 {
+          4
+        } else if b >= 0xE0 {
+          3
+        } else if b >= 0xC0 {
+          2
+        } else {
+          1
+        };
       }
-      writer.write_all(&bytes[start..])
     }
+    out.extend_from_slice(&bytes[start..]);
+    out.push(b'"');
   }
 
   #[inline]
-  fn is_clean_json_ascii(bytes: &[u8]) -> bool {
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    chunks.iter().all(|c| swar_pretty_escape_mask(u64::from_ne_bytes(*c)) == 0) && !rem.iter().fold(false, |bad, &b| bad | !(0x20..0x7F).contains(&b) | (b == b'"') | (b == b'\\'))
-  }
-  #[inline(never)]
-  fn write_json_str_slow(out: &mut Vec<u8>, s: &str) {
-    let _ = serde_json::Serializer::with_formatter(&mut *out, SanitizingJsonFormatter).serialize_str(s);
-  }
-  #[inline]
   fn write_json_str(out: &mut Vec<u8>, s: &str) {
-    if is_clean_json_ascii(s.as_bytes()) {
-      out.push(b'"');
-      out.extend_from_slice(s.as_bytes());
-      out.push(b'"');
-    } else {
-      write_json_str_slow(out, s);
+    let bytes = s.as_bytes();
+    let mut idx = 0;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+      let m = swar_escape_mask(u64::from_le_bytes(*chunk));
+      if m != 0 {
+        return write_json_str_slow(out, bytes, idx + (m.trailing_zeros() >> 3) as usize);
+      }
+      idx += 8;
     }
+    for (rel, &b) in rem.iter().enumerate() {
+      if (CHAR_CLASS[b as usize] & (2 | 8)) != 0 {
+        return write_json_str_slow(out, bytes, idx + rel);
+      }
+    }
+    out.push(b'"');
+    out.extend_from_slice(bytes);
+    out.push(b'"');
   }
-  #[inline]
-  fn write_json_val(out: &mut Vec<u8>, v: &LogValue) -> Result<(), ()> {
+
+  #[cold]
+  #[inline(never)]
+  fn write_json_val_nested(out: &mut Vec<u8>, v: &LogValue, depth: usize) -> Result<(), JsonValErr> {
+    if depth > DEFAULT_MAX_POSTCARD_DEPTH {
+      return Err(JsonValErr::DepthExceeded);
+    }
+    match v {
+      LogValue::Array(items) => {
+        out.push(b'[');
+        for (i, item) in items.iter().enumerate() {
+          if i > 0 {
+            out.push(b',');
+          }
+          match item {
+            LogValue::Array(_) | LogValue::Object(_) => write_json_val_nested(out, item, depth + 1)?,
+            _ => write_json_val(out, item)?,
+          }
+        }
+        out.push(b']');
+      }
+      LogValue::Object(map) => {
+        out.push(b'{');
+        for (i, (k, val)) in map.iter().enumerate() {
+          if i > 0 {
+            out.push(b',');
+          }
+          write_json_str(out, k);
+          out.push(b':');
+          match val {
+            LogValue::Array(_) | LogValue::Object(_) => write_json_val_nested(out, val, depth + 1)?,
+            _ => write_json_val(out, val)?,
+          }
+        }
+        out.push(b'}');
+      }
+      _ => write_json_val(out, v)?,
+    }
+    Ok(())
+  }
+
+  #[inline(always)]
+  fn write_json_val(out: &mut Vec<u8>, v: &LogValue) -> Result<(), JsonValErr> {
     match v {
       LogValue::String(s) => write_json_str(out, s),
       LogValue::Int(n) => push_i64(out, *n),
       LogValue::Uint(n) => push_u64(out, *n),
       LogValue::Float(f) if f.is_finite() && serde_json::Serializer::new(&mut *out).serialize_f64(*f).is_ok() => {}
-      LogValue::Float(_) => return Err(()),
+      LogValue::Float(_) => return Err(JsonValErr::NonFinite),
       LogValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
       LogValue::Null => out.extend_from_slice(b"null"),
+      LogValue::Array(_) | LogValue::Object(_) => return write_json_val_nested(out, v, 1),
     }
     Ok(())
   }
@@ -399,7 +540,7 @@ mod json_ser {
     out.extend_from_slice(JSON_TYPE_LEVEL[msg.kind as usize]);
     push_u64(out, u64::from(msg.level));
     out.extend_from_slice(b",\"args\":[");
-    let mut write_body = || -> Result<(), ()> {
+    let mut write_body = || -> Result<(), JsonValErr> {
       for (i, v) in msg.args.iter().enumerate() {
         if i > 0 {
           out.push(b',');
@@ -417,16 +558,19 @@ mod json_ser {
         write_json_val(out, v)
       })
     };
-    if write_body().is_err() {
+    if let Err(err) = write_body() {
       out.truncate(base);
-      return Err(non_finite_err());
+      return Err(match err {
+        JsonValErr::NonFinite => non_finite_err(),
+        JsonValErr::DepthExceeded => depth_exceeded_err(),
+      });
     }
     out.push(b'}');
     if let Some(ctx) = msg.valid_span_context() {
       out.extend_from_slice(b",\"trace_id\":\"");
-      push_hex_lower(out, &ctx.trace_id());
+      out.extend_from_slice(encode_hex_lower(&ctx.trace_id()).as_bytes());
       out.extend_from_slice(b"\",\"span_id\":\"");
-      push_hex_lower(out, &ctx.span_id());
+      out.extend_from_slice(encode_hex_lower(&ctx.span_id()).as_bytes());
       out.push(b'"');
       if ctx.trace_flags() != 0 {
         out.extend_from_slice(b",\"trace_flags\":");
@@ -438,43 +582,123 @@ mod json_ser {
   }
 }
 
-struct VecFlavor<'a>(&'a mut Vec<u8>);
-impl postcard::ser_flavors::Flavor for VecFlavor<'_> {
-  type Output = ();
-  #[inline(always)]
-  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
-    self.0.push(data);
-    Ok(())
+#[inline]
+fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+  while v >= 0x80 {
+    out.push((v as u8) | 0x80);
+    v >>= 7;
   }
-  #[inline(always)]
-  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-    if data.len() == 1 {
-      self.0.push(data[0])
-    } else {
-      self.0.extend_from_slice(data)
+  out.push(v as u8);
+}
+#[inline]
+fn push_pc_str(out: &mut Vec<u8>, s: &str) {
+  push_varint(out, s.len() as u64);
+  out.extend_from_slice(s.as_bytes());
+}
+#[cold]
+#[inline(never)]
+fn push_pc_val_nested(out: &mut Vec<u8>, v: &LogValue, depth: usize) -> Result<(), ()> {
+  if depth > DEFAULT_MAX_POSTCARD_DEPTH {
+    return Err(());
+  }
+  match v {
+    LogValue::Array(items) => {
+      out.push(6);
+      push_varint(out, items.len() as u64);
+      for item in items {
+        match item {
+          LogValue::Array(_) | LogValue::Object(_) => push_pc_val_nested(out, item, depth + 1)?,
+          _ => push_pc_val(out, item)?,
+        }
+      }
     }
-    Ok(())
+    LogValue::Object(map) => {
+      out.push(7);
+      push_varint(out, map.len() as u64);
+      for (k, val) in map {
+        push_pc_str(out, k);
+        match val {
+          LogValue::Array(_) | LogValue::Object(_) => push_pc_val_nested(out, val, depth + 1)?,
+          _ => push_pc_val(out, val)?,
+        }
+      }
+    }
+    _ => push_pc_val(out, v)?,
   }
-  #[inline(always)]
-  fn finalize(self) -> Result<(), postcard::Error> {
-    Ok(())
+  Ok(())
+}
+
+#[inline(always)]
+fn push_pc_val(out: &mut Vec<u8>, v: &LogValue) -> Result<(), ()> {
+  match v {
+    LogValue::String(s) => {
+      out.push(0);
+      push_pc_str(out, s);
+    }
+    LogValue::Int(n) => {
+      out.push(1);
+      push_varint(out, ((*n << 1) ^ (*n >> 63)) as u64);
+    }
+    LogValue::Uint(n) => {
+      out.push(2);
+      push_varint(out, *n);
+    }
+    LogValue::Float(f) => {
+      out.push(3);
+      out.extend_from_slice(&f.to_le_bytes());
+    }
+    LogValue::Bool(b) => out.extend_from_slice(&[4, u8::from(*b)]),
+    LogValue::Null => out.push(5),
+    LogValue::Array(_) | LogValue::Object(_) => return push_pc_val_nested(out, v, 1),
   }
+  Ok(())
+}
+
+#[inline]
+pub(crate) fn encode_message_postcard_into(out: &mut Vec<u8>, msg: &Message) -> Result<(), ()> {
+  let base = out.len();
+  push_varint(out, msg.sn);
+  push_varint(out, msg.ts);
+  push_pc_str(out, &msg.name);
+  out.extend_from_slice(&[msg.kind as u8, msg.level]);
+  push_varint(out, msg.args.len() as u64);
+  for arg in &msg.args {
+    if push_pc_val(out, arg).is_err() {
+      out.truncate(base);
+      return Err(());
+    }
+  }
+  push_varint(out, msg.bindings.len() as u64);
+  if msg
+    .bindings
+    .try_for_each_entry(|k, v| {
+      push_pc_str(out, k);
+      push_pc_val(out, v)
+    })
+    .is_err()
+  {
+    out.truncate(base);
+    return Err(());
+  }
+  if let Some(ctx) = msg.valid_span_context() {
+    out.push(1);
+    out.extend_from_slice(&ctx.trace_id());
+    out.push(1);
+    out.extend_from_slice(&ctx.span_id());
+    out.push(ctx.trace_flags());
+  } else {
+    out.extend_from_slice(&[0, 0, 0]);
+  }
+  Ok(())
 }
 
 #[inline]
 fn write_postcard_record(out: &mut Vec<u8>, msg: &Message) -> Result<(), String> {
   let base = out.len();
   out.extend_from_slice(&[0u8; 4]);
-  let res = if msg.has_invalid_trace_fields() {
-    let mut sanitized = msg.clone();
-    (sanitized.trace_id, sanitized.span_id, sanitized.trace_flags) = (None, None, 0);
-    postcard::serialize_with_flavor(&sanitized, VecFlavor(out))
-  } else {
-    postcard::serialize_with_flavor(msg, VecFlavor(out))
-  };
-  if let Err(err) = res {
+  if encode_message_postcard_into(out, msg).is_err() {
     out.truncate(base);
-    return Err(err.to_string());
+    return Err(depth_exceeded_err());
   }
   let Ok(len) = u32::try_from(out.len() - base - 4) else {
     out.truncate(base);
@@ -502,9 +726,9 @@ pub struct EncodeScratch {
   last_day: u64,
   last_day_valid: bool,
   last_sec_start: u64,
-  last_ts: Option<u64>,
+  last_ts: u64,
   last_iso_ansi: [u8; 33],
-  last_epoch_ts: Option<u64>,
+  last_epoch_ts: u64,
   last_epoch_ts_len: u8,
   last_epoch_ts_buf: [u8; 20],
 }
@@ -520,9 +744,9 @@ impl EncodeScratch {
       last_day: u64::MAX,
       last_day_valid: false,
       last_sec_start: 0,
-      last_ts: None,
+      last_ts: u64::MAX,
       last_iso_ansi: *b"\x1b[2m1970-01-01T00:00:00.000Z\x1b[0m ",
-      last_epoch_ts: None,
+      last_epoch_ts: u64::MAX,
       last_epoch_ts_len: 0,
       last_epoch_ts_buf: [0u8; 20],
     }
@@ -543,8 +767,8 @@ impl EncodeScratch {
   }
   #[inline]
   fn update_civil_ts(&mut self, ts: u64) -> bool {
-    if self.last_ts != Some(ts) {
-      let ms = if self.last_ts.is_some() && ts.wrapping_sub(self.last_sec_start) < 1_000 {
+    if self.last_ts != ts || ts == u64::MAX {
+      let ms = if self.last_ts != u64::MAX && ts.wrapping_sub(self.last_sec_start) < 1_000 {
         (ts - self.last_sec_start) as u32
       } else {
         let day = ts / 86_400_000;
@@ -562,17 +786,17 @@ impl EncodeScratch {
       };
       let ms_lo = ((ms % 100) as usize) * 2;
       self.last_iso_ansi[24..27].copy_from_slice(&[b'0' + (ms / 100) as u8, DEC_DIGITS_LUT[ms_lo], DEC_DIGITS_LUT[ms_lo + 1]]);
-      self.last_ts = Some(ts);
+      self.last_ts = ts;
     }
     self.last_day_valid
   }
   #[inline]
   fn update_epoch_ts(&mut self, ts: u64) -> usize {
-    if self.last_epoch_ts != Some(ts) {
+    if self.last_epoch_ts != ts || ts == u64::MAX {
       let mut tmp = [0u8; 20];
       let slice = fmt_u64(ts, &mut tmp);
       self.last_epoch_ts_buf[..slice.len()].copy_from_slice(slice);
-      (self.last_epoch_ts_len, self.last_epoch_ts) = (slice.len() as u8, Some(ts));
+      (self.last_epoch_ts_len, self.last_epoch_ts) = (slice.len() as u8, ts);
     }
     self.last_epoch_ts_len as usize
   }
@@ -613,7 +837,7 @@ pub(crate) fn with_encoded_record<R>(opts: FormatOptions, msg: &Message, f: impl
 pub fn encode_record_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
   scratch.buf.clear();
   match opts.format {
-    OutputFormat::Pretty => write_pretty(scratch, msg, opts.timestamps, opts.timestamp_format, opts.ansi),
+    OutputFormat::Pretty => write_pretty(scratch, msg, opts.timestamps, opts.timestamp_format, opts.ansi)?,
     #[cfg(feature = "json")]
     OutputFormat::Json => json_ser::write_json_record(scratch, msg, opts.timestamps, opts.timestamp_format)?,
     #[cfg(not(feature = "json"))]

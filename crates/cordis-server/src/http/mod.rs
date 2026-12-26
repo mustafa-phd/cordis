@@ -13,7 +13,8 @@ pub(crate) fn has_zero_byte(v: u64) -> u64 {
 
 #[inline]
 pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 {
-  let (mut acc, (chunks, rem)) = (0u8, bytes.as_chunks::<4>());
+  let mut acc = 0u8;
+  let (chunks, rem) = bytes.as_chunks::<4>();
   for c in chunks {
     acc |= lut[c[0] as usize] | lut[c[1] as usize] | lut[c[2] as usize] | lut[c[3] as usize];
   }
@@ -36,7 +37,12 @@ pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_h
 
 #[inline]
 pub(crate) fn trim_http_ows(s: &str) -> &str {
-  let (bytes, mut start, mut end) = (s.as_bytes(), 0, s.len());
+  let bytes = s.as_bytes();
+  let mut start = 0;
+  let mut end = bytes.len();
+  if end > 0 && !matches!(bytes[0], b' ' | b'\t') && !matches!(bytes[end - 1], b' ' | b'\t') {
+    return s;
+  }
   while start < end && matches!(bytes[start], b' ' | b'\t') {
     start += 1;
   }
@@ -64,14 +70,16 @@ pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::Head
   ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok()
 }
 
-pub use cordis_http::decode_percent_lenient;
-
 pub fn format_http_date(s: u64) -> Option<String> {
   (s <= 253_402_300_799).then(|| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)).map(httpdate::fmt_http_date)).flatten()
 }
+
 fn mtime_to_system_time(mtime_ms: Option<i64>) -> Option<std::time::SystemTime> {
   mtime_ms.filter(|&m| m >= 0).and_then(|m| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64)))
 }
+
+pub use cordis_http::decode_percent_lenient;
+
 macro_rules! get_hdr {
   ($h:expr, $ntex:ident, $str:literal) => {{
     #[cfg(not(target_arch = "wasm32"))]

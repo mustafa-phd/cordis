@@ -1,14 +1,6 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust HTTP and SSE client service (`std:http`) built on `ntex`.
 
-#[macro_export]
-#[doc(hidden)]
-macro_rules! fwd_methods {
-  ($($(#[$m:meta])* $vis:vis $(const $(@$c:tt)?)? $(async $(@$a:tt)?)? fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? $(where [$($w:tt)*])? => $body:expr;)*) => {
-    $($(#[$m])* $vis $(const $($c)?)? $(async $($a)?)? fn $name $(<$($g)*>)? ($($args)*) $(-> $ret)? $(where $($w)*)? { $body })*
-  };
-  ($($sig:item)*) => { $($sig)* };
-}
 macro_rules! ensure {
   ($cond:expr, $err:expr) => {
     if !($cond) {
@@ -131,7 +123,7 @@ pub use headers::{
   HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, sanitize_header_value,
   validate_authority_and_host, validate_http_headers,
 };
-pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ResolvedProxy, parse_bracketed_ipv6, split_host_port};
+pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ResolvedProxy, parse_bracketed_ipv6, parse_port_bytes, split_host_port};
 pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,
   resolve_retry_policy,
@@ -166,6 +158,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("block_private_ips", SchemaType::Boolean.optional(), Some("SSRF protection blocking private IP ranges")),
       ("allow_loopback", SchemaType::Boolean.optional(), Some("Permit requests to loopback addresses")),
       ("https_only", SchemaType::Boolean.optional(), Some("Require HTTPS scheme for all outbound requests")),
+      ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), Some("Static hostname-to-SocketAddr DNS overrides")),
       ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
       ("auto_decompress", SchemaType::Boolean.optional(), None),
       ("keep_alive", SchemaType::Boolean.optional(), None),

@@ -567,18 +567,21 @@ enum TagScanStop {
 #[inline(always)]
 fn swar_or_memchr(b: &[u8], start: usize, mask_fn: impl Fn(u64) -> u64, fallback: impl FnOnce(&[u8]) -> Option<usize>) -> Option<usize> {
   let rest = &b[start..];
-  if rest.len() >= 16 {
+  if rest.len() >= 8 {
     let w0 = u64::from_le_bytes([rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7]]);
     let m0 = mask_fn(w0);
     if m0 != 0 {
       return Some(start + first_mask_offset(m0));
     }
-    let w1 = u64::from_le_bytes([rest[8], rest[9], rest[10], rest[11], rest[12], rest[13], rest[14], rest[15]]);
-    let m1 = mask_fn(w1);
-    if m1 != 0 {
-      return Some(start + 8 + first_mask_offset(m1));
+    if rest.len() >= 16 {
+      let w1 = u64::from_le_bytes([rest[8], rest[9], rest[10], rest[11], rest[12], rest[13], rest[14], rest[15]]);
+      let m1 = mask_fn(w1);
+      if m1 != 0 {
+        return Some(start + 8 + first_mask_offset(m1));
+      }
+      return fallback(&rest[16..]).map(|r| start + 16 + r);
     }
-    return fallback(&rest[16..]).map(|r| start + 16 + r);
+    return fallback(&rest[8..]).map(|r| start + 8 + r);
   }
   fallback(rest).map(|r| start + r)
 }
@@ -751,19 +754,24 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   scan_markup_decl_in(src, true)
 }
 
+/// Decodes a known ASCII HTML named character reference (without leading `&` or trailing `;`).
 #[inline]
-fn decode_named_entity(ent: &[u8]) -> Option<char> {
+pub fn decode_named_entity(ent: &[u8]) -> Option<u8> {
   match (ent.len(), ent.first()? | 0x20) {
-    (2, b'l') if (ent[1] | 0x20) == b't' => Some('<'),
-    (2, b'g') if (ent[1] | 0x20) == b't' => Some('>'),
-    (3, b'a') if ent.eq_ignore_ascii_case(b"amp") => Some('&'),
-    (3, b't') if ent.eq_ignore_ascii_case(b"tab") => Some('\t'),
-    (3, b's') if ent.eq_ignore_ascii_case(b"sol") => Some('/'),
-    (4, b'q') if ent.eq_ignore_ascii_case(b"quot") => Some('"'),
-    (4, b'a') if ent.eq_ignore_ascii_case(b"apos") => Some('\''),
-    (4, b'b') if ent.eq_ignore_ascii_case(b"bsol") => Some('\\'),
-    (5, b'c') if ent.eq_ignore_ascii_case(b"colon") => Some(':'),
-    (7, b'n') if ent.eq_ignore_ascii_case(b"newline") => Some('\n'),
+    (2, b'l') if (ent[1] | 0x20) == b't' => Some(b'<'),
+    (2, b'g') if (ent[1] | 0x20) == b't' => Some(b'>'),
+    (3, b'a') if ent.eq_ignore_ascii_case(b"amp") => Some(b'&'),
+    (3, b't') if ent.eq_ignore_ascii_case(b"tab") => Some(b'\t'),
+    (3, b's') if ent.eq_ignore_ascii_case(b"sol") => Some(b'/'),
+    (4, b'q') if ent.eq_ignore_ascii_case(b"quot") => Some(b'"'),
+    (4, b'a') if ent.eq_ignore_ascii_case(b"apos") => Some(b'\''),
+    (4, b'b') if ent.eq_ignore_ascii_case(b"bsol") => Some(b'\\'),
+    (4, b'd') if ent.eq_ignore_ascii_case(b"dash") => Some(b'-'),
+    (5, b'c') if ent.eq_ignore_ascii_case(b"colon") => Some(b':'),
+    (6, b'd') if ent.eq_ignore_ascii_case(b"dollar") => Some(b'$'),
+    (6, b'l') if ent.eq_ignore_ascii_case(b"lowbar") => Some(b'_'),
+    (6, b'h') if ent.eq_ignore_ascii_case(b"hyphen") => Some(b'-'),
+    (7, b'n') if ent.eq_ignore_ascii_case(b"newline") => Some(b'\n'),
     _ => None,
   }
 }
@@ -789,10 +797,10 @@ fn parse_num_entity<const HEX: bool>(rb: &[u8]) -> (usize, u32, bool) {
   (idx, val, overflow)
 }
 
-/// Decodes HTML numeric character references and common named entities.
-pub fn decode_entities(s: &str) -> Cow<'_, str> {
+#[inline(always)]
+fn decode_entities_inner<const STRICT: bool>(s: &str) -> Option<Cow<'_, str>> {
   let sb = s.as_bytes();
-  let Some(first) = memchr(b'&', sb) else { return Cow::Borrowed(s) };
+  let Some(first) = memchr(b'&', sb) else { return Some(Cow::Borrowed(s)) };
   let mut out = String::with_capacity(sb.len());
   out.push_str(&s[..first]);
   let mut pos = first + 1;
@@ -807,10 +815,19 @@ pub fn decode_entities(s: &str) -> Cow<'_, str> {
       } else {
         out.push('&');
       }
-    } else if let Some(e) = rb[..rb.len().min(8)].iter().position(|&c| c == b';')
+    } else if STRICT && rb.first().is_some_and(u8::is_ascii_alphabetic) {
+      let len = rb.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+      if rb.get(len) == Some(&b';') {
+        out.push(decode_named_entity(&rb[..len])? as char);
+        pos += len + 1;
+      } else {
+        out.push('&');
+      }
+    } else if !STRICT
+      && let Some(e) = rb[..rb.len().min(8)].iter().position(|&c| c == b';')
       && let Some(c) = decode_named_entity(&rb[..e])
     {
-      out.push(c);
+      out.push(c as char);
       pos += e + 1;
     } else {
       out.push('&');
@@ -824,7 +841,18 @@ pub fn decode_entities(s: &str) -> Cow<'_, str> {
     }
     pos += i + 1;
   }
-  Cow::Owned(out)
+  Some(Cow::Owned(out))
+}
+
+/// Decodes HTML numeric character references and common named entities.
+pub fn decode_entities(s: &str) -> Cow<'_, str> {
+  decode_entities_inner::<false>(s).unwrap_or(Cow::Borrowed(s))
+}
+
+/// Decodes HTML numeric character references and known named entities, returning `None`
+/// if an unrecognized ASCII alphanumeric `&name;` entity is encountered.
+pub fn decode_entities_strict(s: &str) -> Option<Cow<'_, str>> {
+  decode_entities_inner::<true>(s)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1012,7 +1040,13 @@ pub(crate) fn find_doctype_end(s: &str) -> usize {
 
 type TagAttrSpan = (usize, usize);
 
-fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool) -> (Option<usize>, Option<TagAttrSpan>, Option<TagAttrSpan>) {
+/// Finds the byte offset of the first HTML-data `</head>` closing tag in `s`,
+/// ignoring rawtext/script/style/comment/foreign-namespace/template regions.
+pub fn find_head_close(s: &str) -> Option<usize> {
+  find_doc_markers(s, true, false, false).0
+}
+
+pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool) -> (Option<usize>, Option<TagAttrSpan>, Option<TagAttrSpan>) {
   let (mut head_close, mut html_span, mut body_span) = (None, None, None);
   if want_head || want_html || want_body {
     let _ = scan_html_data(s, |is_open, tag, pos, attr_start, attr_end| {
@@ -1033,15 +1067,6 @@ fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool) 
     });
   }
   (head_close, html_span, body_span)
-}
-
-pub(crate) fn find_head_close(s: &str) -> Option<usize> {
-  find_doc_markers(s, true, false, false).0
-}
-
-pub(crate) fn find_root_open_tags(s: &str, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>) {
-  let (_, html_span, body_span) = find_doc_markers(s, false, want_html, want_body);
-  (html_span, body_span)
 }
 
 pub(crate) fn for_each_html_attr<'a>(s: &'a str, mut f: impl FnMut(&'a str, Option<&'a str>) -> bool) -> bool {
@@ -1329,6 +1354,16 @@ pub(crate) struct TemplateScanState {
 
 impl TemplateScanState {
   #[inline]
+  pub(crate) fn reset(&mut self) {
+    self.depth = 0;
+    self.ns.len = 0;
+    self.ns.overflow = 0;
+    self.raw_tag = None;
+    self.script_esc = ScriptEsc::NONE;
+    self.mode = ScanMode::Data;
+    self.buf_len = 0;
+  }
+  #[inline]
   pub(crate) fn in_foreign(&self) -> bool {
     self.ns.in_foreign()
   }
@@ -1603,11 +1638,20 @@ impl TemplateScanState {
               i = pos + 3;
               continue;
             }
-            if ((b1 == b'/' && b2.is_ascii_alphabetic() && (b2 | 0x20) != b't') || (b1.is_ascii_alphabetic() && !is_special_open_prefix(b1, b2)))
-              && let TagScanStop::Gt(gt, _) = scan_tag_unquoted_kernel::<true, false>(b, pos + 2, &mut 0u8)
-            {
-              i = gt + 1;
-              continue;
+            if (b1 == b'/' && b2.is_ascii_alphabetic() && (b2 | 0x20) != b't') || (b1.is_ascii_alphabetic() && !is_special_open_prefix(b1, b2)) {
+              let mut q = pos + 2;
+              let q_end = (q + 16).min(b.len());
+              while q < q_end && !matches!(b[q], b'>' | b'<' | b'=') {
+                q += 1;
+              }
+              if q < q_end && b[q] == b'>' {
+                i = q + 1;
+                continue;
+              }
+              if let TagScanStop::Gt(gt, _) = scan_tag_unquoted_kernel::<true, false>(b, pos + 2, &mut 0u8) {
+                i = gt + 1;
+                continue;
+              }
             }
           }
           if copy_start < pos {

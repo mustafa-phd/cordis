@@ -99,6 +99,13 @@ struct AbortState {
   wakers: Mutex<WakerSlab>,
 }
 
+impl AbortState {
+  #[inline]
+  fn is_aborted(&self) -> bool {
+    self.aborted.load(Ordering::Acquire)
+  }
+}
+
 /// Controller for externally aborting an in-flight SSR render or stream.
 #[derive(Clone, Default)]
 pub struct AbortController(Arc<AbortState>);
@@ -127,7 +134,7 @@ impl AbortController {
     AbortSignal(Arc::clone(&self.0))
   }
   pub fn is_aborted(&self) -> bool {
-    self.0.aborted.load(Ordering::Acquire)
+    self.0.is_aborted()
   }
   pub fn abort(&self) {
     if !self.0.aborted.swap(true, Ordering::AcqRel) {
@@ -142,7 +149,7 @@ impl AbortController {
 impl AbortSignal {
   #[inline]
   pub fn is_aborted(&self) -> bool {
-    self.0.aborted.load(Ordering::Acquire)
+    self.0.is_aborted()
   }
   #[inline]
   fn register(&self, slot: &mut Option<usize>, cx: &mut Context<'_>) -> bool {
@@ -207,6 +214,7 @@ impl Drop for AbortRegistration {
 #[cfg(not(target_arch = "wasm32"))]
 struct TimerState {
   dur: Option<Duration>,
+  deadline: Option<tokio::time::Instant>,
   expired_zero: bool,
   sleep: Option<Pin<Box<tokio::time::Sleep>>>,
   label: &'static str,
@@ -228,7 +236,8 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
     #[cfg(not(target_arch = "wasm32"))]
     {
       let dur = if has_rt { boundary.into_iter().chain(rem).min() } else { None };
-      Self { fut, abort: None, timer: TimerState { dur, expired_zero: dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO), sleep: None, label, id } }
+      let deadline = dur.and_then(|d| tokio::time::Instant::now().checked_add(d));
+      Self { fut, abort: None, timer: TimerState { dur, deadline, expired_zero: dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO), sleep: None, label, id } }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -241,6 +250,18 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
     self.abort = abort.map(AbortRegistration::new);
     self
   }
+  #[inline]
+  fn finish_ready(&mut self, res: Result<T, SsrError>) -> Poll<Result<T, SsrError>> {
+    if let Some(reg) = &mut self.abort {
+      reg.deregister();
+    }
+    Poll::Ready(res)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[cold]
+  fn timeout_err(&mut self, dur: Duration) -> Poll<Result<T, SsrError>> {
+    self.finish_ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, dur.as_millis()))))
+  }
 }
 
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFuture<F> {
@@ -251,29 +272,20 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFutur
     }
     #[cfg(not(target_arch = "wasm32"))]
     if self.timer.expired_zero {
-      if let Some(reg) = &mut self.abort {
-        reg.deregister();
-      }
-      return Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, self.timer.dur.unwrap_or(Duration::ZERO).as_millis()))));
+      let dur = self.timer.dur.unwrap_or(Duration::ZERO);
+      return self.timeout_err(dur);
     }
     if let Poll::Ready(v) = Pin::new(&mut self.fut).poll(cx) {
-      if let Some(reg) = &mut self.abort {
-        reg.deregister();
-      }
-      return Poll::Ready(v);
+      return self.finish_ready(v);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(dur) = self.timer.dur
-      && self.timer.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(dur))).as_mut().poll(cx).is_ready()
+    if let Some(deadline) = self.timer.deadline
+      && self.timer.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline))).as_mut().poll(cx).is_ready()
     {
-      if let Some(reg) = &mut self.abort {
-        reg.deregister();
-      }
-      return Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, dur.as_millis()))));
+      let dur = self.timer.dur.unwrap_or(Duration::ZERO);
+      return self.timeout_err(dur);
     }
-    if let Some(reg) = &mut self.abort
-      && reg.poll_aborted(cx)
-    {
+    if self.abort.as_mut().is_some_and(|reg| reg.poll_aborted(cx)) {
       return Poll::Ready(Err(SsrError::Aborted));
     }
     Poll::Pending
@@ -517,6 +529,7 @@ pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> 
 
 pub(crate) type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
 pub(crate) type ErrorObserver = Arc<dyn Fn(&SsrError) + Send + Sync>;
+pub(crate) type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RenderOptions {
@@ -525,11 +538,15 @@ pub struct RenderOptions {
   pub error_mode: ErrorMode,
   pub streaming_mode: StreamingMode,
   pub boundary_timeout: Option<Duration>,
+  pub shell_timeout: Option<Duration>,
   pub render_timeout: Option<Duration>,
   pub max_output_bytes: Option<usize>,
   pub max_suspense_boundaries: Option<usize>,
   pub error_fallback: Option<ErrorFallback>,
   pub on_error: Option<ErrorObserver>,
+  pub on_shell_ready: Option<LifecycleObserver>,
+  pub on_shell_error: Option<ErrorObserver>,
+  pub on_all_ready: Option<LifecycleObserver>,
   pub abort_signal: Option<AbortSignal>,
   pub response: ResponseMeta,
   pub emit_link_headers: bool,
@@ -543,11 +560,15 @@ impl fmt::Debug for RenderOptions {
       .field("error_mode", &self.error_mode)
       .field("streaming_mode", &self.streaming_mode)
       .field("boundary_timeout", &self.boundary_timeout)
+      .field("shell_timeout", &self.shell_timeout)
       .field("render_timeout", &self.render_timeout)
       .field("max_output_bytes", &self.max_output_bytes)
       .field("max_suspense_boundaries", &self.max_suspense_boundaries)
       .field("error_fallback", &self.error_fallback.as_ref().map(|_| "<fn>"))
       .field("on_error", &self.on_error.as_ref().map(|_| "<fn>"))
+      .field("on_shell_ready", &self.on_shell_ready.as_ref().map(|_| "<fn>"))
+      .field("on_shell_error", &self.on_shell_error.as_ref().map(|_| "<fn>"))
+      .field("on_all_ready", &self.on_all_ready.as_ref().map(|_| "<fn>"))
       .field("abort_signal", &self.abort_signal)
       .field("response", &self.response)
       .field("emit_link_headers", &self.emit_link_headers)
@@ -563,11 +584,15 @@ impl Default for RenderOptions {
       error_mode: ErrorMode::Fallback,
       streaming_mode: StreamingMode::OutOfOrder,
       boundary_timeout: Some(DEFAULT_BOUNDARY_TIMEOUT),
+      shell_timeout: None,
       render_timeout: Some(DEFAULT_RENDER_TIMEOUT),
       max_output_bytes: Some(DEFAULT_MAX_OUTPUT_BYTES),
       max_suspense_boundaries: Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES),
       error_fallback: None,
       on_error: None,
+      on_shell_ready: None,
+      on_shell_error: None,
+      on_all_ready: None,
       abort_signal: None,
       response: ResponseMeta::new(),
       emit_link_headers: true,
@@ -591,6 +616,7 @@ impl RenderOptions {
     with_error_mode(error_mode: ErrorMode => error_mode),
     with_streaming_mode(streaming_mode: StreamingMode => streaming_mode),
     with_boundary_timeout(boundary_timeout: Option<Duration> => boundary_timeout),
+    with_shell_timeout(shell_timeout: Option<Duration> => shell_timeout),
     with_render_timeout(render_timeout: Option<Duration> => render_timeout),
     with_max_output_bytes(max_output_bytes: Option<usize> => max_output_bytes),
     with_max_suspense_boundaries(max_suspense_boundaries: Option<usize> => max_suspense_boundaries),
@@ -606,10 +632,40 @@ impl RenderOptions {
     self.on_error = Some(Arc::new(f));
     self
   }
+  pub fn with_on_shell_ready(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+    self.on_shell_ready = Some(Arc::new(f));
+    self
+  }
+  pub fn with_on_shell_error(mut self, f: impl Fn(&SsrError) + Send + Sync + 'static) -> Self {
+    self.on_shell_error = Some(Arc::new(f));
+    self
+  }
+  pub fn with_on_all_ready(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+    self.on_all_ready = Some(Arc::new(f));
+    self
+  }
   #[inline]
   pub fn notify_error(&self, err: &SsrError) {
     if let Some(cb) = &self.on_error {
       cb(err);
+    }
+  }
+  #[inline]
+  pub fn notify_shell_ready(&self) {
+    if let Some(cb) = &self.on_shell_ready {
+      cb();
+    }
+  }
+  #[inline]
+  pub fn notify_shell_error(&self, err: &SsrError) {
+    if let Some(cb) = &self.on_shell_error {
+      cb(err);
+    }
+  }
+  #[inline]
+  pub fn notify_all_ready(&self) {
+    if let Some(cb) = &self.on_all_ready {
+      cb();
     }
   }
   /// Awaits a single boundary future honoring `boundary_timeout`, `render_timeout`, and `abort_signal`.

@@ -1453,13 +1453,17 @@ http_test!(proxy_stream_upload_100_continue_sharding_eviction_and_wire_limits, {
     drop(tx);
     assert_eq!(timed(task, "upload").await.unwrap(), "rx:hello world");
   }
-  for hdrs in [vec![("transfer-encoding", "gzip")], vec![("transfer-encoding", "chunked"), ("content-length", "5")], vec![("transfer-encoding", "chunked, gzip")]] {
+  for hdrs in [vec![("transfer-encoding", "gzip")], vec![("transfer-encoding", "chunked"), ("content-length", "5")], vec![("transfer-encoding", "chunked, gzip")], vec![("content-length", "+5")]] {
     let mut r = h_up.post("http://example.test/b").body(RequestBody::stream(stream::empty(), None));
     for (k, v) in hdrs {
       r = r.header(k, v);
     }
     expect_err_code(r.send().await, HttpErrorCode::ConfigError);
   }
+  expect_err_code(
+    h_up.post("http://example.test/dup-te").header("transfer-encoding", "chunked").append_header("transfer-encoding", "chunked").body(RequestBody::stream(stream::empty(), None)).send().await,
+    HttpErrorCode::ConfigError,
+  );
 
   // Interim 100 Continue on fixed-length & chunked streaming uploads
   for (c1, c2, chunked) in [
@@ -1648,12 +1652,16 @@ http_test!(https_connect_tunnel_errors_lf_wire_limits_and_https_egress_proxy, {
   );
   ctx_c.fiber().dispose().await.unwrap();
 
-  // Malformed CONNECT responses (bare LF, duplicate CL), LF in error bodies, coalesced TLS alert
+  // Malformed CONNECT responses (bare LF, duplicate CL, 2xx CL/TE framing), LF in error bodies, coalesced TLS alert
   for raw in [
     b"HTTP/1.1 200 Connection Established\n\n".as_slice(),
     b"HTTP/1.1 200 Connection Established\r\nX-F: b\n\r\n",
     b"HTTP/1.1 200 Connection Established\r\nX-F: b\nX-B: q\r\n\r\n",
     b"HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n",
+    b"HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\n\r\n",
+    b"HTTP/1.1 200 Connection Established\r\nContent-Length: 5\r\n\r\nhello",
+    b"HTTP/1.1 200 Connection Established\r\nTransfer-Encoding: chunked\r\n\r\n",
+    b"HTTP/1.1 200 Connection Established\r\nTransfer-Encoding: gzip\r\n\r\n",
   ] {
     let bp = spawn_stalling_server(raw.to_vec(), None).await;
     let (c, h) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::https(bp.url())));
