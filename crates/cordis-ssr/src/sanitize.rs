@@ -109,6 +109,22 @@ const fn is_css_ident(c: u8) -> bool {
   c.is_ascii_alphanumeric() || c == b'-'
 }
 
+#[inline]
+fn is_blocked_ident_prefix(at: bool, prefix: &[u8]) -> bool {
+  match prefix[0] {
+    b'u' => b"url".starts_with(prefix),
+    b'd' => b"data".starts_with(prefix),
+    b'v' => b"vbscript".starts_with(prefix),
+    b'b' => b"behavior".starts_with(prefix),
+    b'j' => b"javascript".starts_with(prefix),
+    b'e' => b"expression".starts_with(prefix),
+    b'c' => at && b"charset".starts_with(prefix),
+    b'i' => b"image-set".starts_with(prefix) || (at && b"import".starts_with(prefix)),
+    b'-' => b"-moz-binding".starts_with(prefix) || b"-webkit-image-set".starts_with(prefix),
+    _ => false,
+  }
+}
+
 impl CssTokenMatcher {
   const fn new() -> Self {
     Self { at: false, ident_len: 0, wait: 0, ident: [0; 17] }
@@ -126,13 +142,18 @@ impl CssTokenMatcher {
     if is_css_ident(c) {
       self.wait = 0;
       let n = self.ident_len as usize;
-      if (n == 0 && !matches!(c, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v')) || n >= self.ident.len() {
+      if n >= self.ident.len() {
         self.ident_len = u8::MAX;
         return false;
       }
       self.ident[n] = c;
-      self.ident_len = (n + 1) as u8;
-      return match n + 1 {
+      let len = n + 1;
+      if !is_blocked_ident_prefix(self.at, &self.ident[..len]) {
+        self.ident_len = u8::MAX;
+        return false;
+      }
+      self.ident_len = len as u8;
+      return match len {
         6 => self.at && &self.ident[..6] == b"import",
         7 => self.at && &self.ident[..7] == b"charset",
         12 => &self.ident[..12] == b"-moz-binding",
@@ -280,9 +301,9 @@ fn scan_css_quotes_clean(span: &[u8], allow_trailing_open: bool) -> Option<usize
 /// and unclosed or multiline strings (including via CSS backslash escapes or comment splitting).
 pub fn is_safe_css(css: &str) -> bool {
   let b = css.as_bytes();
-  let (mut spaced, mut stripped, mut has_comment, mut quote, mut i) = (CssTokenMatcher::new(), CssTokenMatcher::new(), false, 0u8, 0usize);
+  let (mut spaced, mut stripped, mut stripped_len, mut quote, mut i) = (CssTokenMatcher::new(), [CssTokenMatcher::new(); 8], 0usize, 0u8, 0usize);
   while i < b.len() {
-    if quote == 0 && !has_comment && spaced.is_idle() {
+    if quote == 0 && stripped_len == 0 && spaced.is_idle() {
       match find_css_special_or_nul(&b[i..]) {
         Err(()) => return false,
         Ok(None) => return scan_css_quotes_clean(&b[i..], false).is_some() && is_safe_css_tokens_clean(&b[i..]),
@@ -314,13 +335,17 @@ pub fn is_safe_css(css: &str) -> bool {
       return false;
     }
     if quote == 0 && c == b'/' && b.get(i + 1) == Some(&b'*') {
-      if !has_comment {
-        (stripped, has_comment) = (spaced, true);
-      }
+      let prev = spaced;
       if spaced.feed(b' ') {
         return false;
       }
-      has_comment &= spaced != stripped;
+      if prev != spaced && prev.ident_len != u8::MAX && !stripped[..stripped_len].contains(&prev) {
+        if stripped_len == stripped.len() {
+          return false;
+        }
+        stripped[stripped_len] = prev;
+        stripped_len += 1;
+      }
       let Some(end) = find_css_comment_end(&b[i + 2..]) else { return false };
       if memchr(0, &b[i + 2..i + 2 + end]).is_some() {
         return false;
@@ -350,10 +375,21 @@ pub fn is_safe_css(css: &str) -> bool {
       i += 1;
       c.to_ascii_lowercase()
     };
-    if spaced.feed(ch) || (has_comment && stripped.feed(ch)) {
+    if spaced.feed(ch) {
       return false;
     }
-    has_comment &= spaced != stripped;
+    let mut w = 0;
+    for k in 0..stripped_len {
+      let mut m = stripped[k];
+      if m.feed(ch) {
+        return false;
+      }
+      if !m.is_idle() && m.ident_len != u8::MAX && m != spaced && !stripped[..w].contains(&m) {
+        stripped[w] = m;
+        w += 1;
+      }
+    }
+    stripped_len = w;
   }
   quote == 0
 }
