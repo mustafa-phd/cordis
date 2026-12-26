@@ -130,108 +130,51 @@ fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
 }
 
 #[inline(always)]
-fn push_esc_html_bytes<const ATTR: bool>(c: u8, v: &mut Vec<u8>) {
-  if ATTR {
-    match c {
-      b'&' => v.extend_from_slice(b"&amp;"),
-      b'<' => v.extend_from_slice(b"&lt;"),
-      b'>' => v.extend_from_slice(b"&gt;"),
-      b'"' => v.extend_from_slice(b"&quot;"),
-      _ => v.extend_from_slice(b"&#39;"),
-    }
-  } else {
-    match c {
-      b'&' => v.extend_from_slice(b"&amp;"),
-      b'<' => v.extend_from_slice(b"&lt;"),
-      _ => v.extend_from_slice(b"&gt;"),
-    }
-  }
-}
-
-#[inline(always)]
-fn write_escaped_html_from_vec<const ATTR: bool>(b: &[u8], p: usize, v: &mut Vec<u8>) {
-  let max_len = b.len().saturating_mul(if ATTR { 6 } else { 5 });
-  if b.len() <= 192 && max_len <= v.capacity() {
-    v.resize(max_len, 0);
-    let dst = v.as_mut_slice();
-    if p > 0 {
-      dst[..p].copy_from_slice(&b[..p]);
-    }
-    let mut out = p;
-    for &c in &b[p..] {
-      match c {
-        b'&' => {
-          dst[out..out + 5].copy_from_slice(b"&amp;");
-          out += 5;
-        }
-        b'<' => {
-          dst[out..out + 4].copy_from_slice(b"&lt;");
-          out += 4;
-        }
-        b'>' => {
-          dst[out..out + 4].copy_from_slice(b"&gt;");
-          out += 4;
-        }
-        b'"' if ATTR => {
-          dst[out..out + 6].copy_from_slice(b"&quot;");
-          out += 6;
-        }
-        b'\'' if ATTR => {
-          dst[out..out + 5].copy_from_slice(b"&#39;");
-          out += 5;
-        }
-        _ => {
-          dst[out] = c;
-          out += 1;
-        }
-      }
-    }
-    v.truncate(out);
-    return;
-  }
-  v.reserve(b.len().saturating_add((b.len() >> 1).max(32)));
+fn write_escaped_html_from_vec<const ATTR: bool>(b: &[u8], p: usize, max_len: usize, v: &mut Vec<u8>) {
+  v.resize(max_len, 0);
+  let dst = v.as_mut_slice();
   if p > 0 {
-    v.extend_from_slice(&b[..p]);
+    dst[..p].copy_from_slice(&b[..p]);
   }
-  push_esc_html_bytes::<ATTR>(b[p], v);
-  let mut last = p + 1;
-  let (chunks, rem) = b[last..].as_chunks::<8>();
-  let mut base = last;
-  for chunk in chunks {
-    let mut m = swar_html_mask::<ATTR>(u64::from_le_bytes(*chunk));
-    while m != 0 {
-      let pos = base + first_mask_offset(m);
-      m &= m - 1;
-      if last < pos {
-        v.extend_from_slice(&b[last..pos]);
+  let mut out = p;
+  for &c in &b[p..] {
+    match c {
+      b'&' => {
+        dst[out..out + 5].copy_from_slice(b"&amp;");
+        out += 5;
       }
-      push_esc_html_bytes::<ATTR>(b[pos], v);
-      last = pos + 1;
-    }
-    base += 8;
-  }
-  let lut = if ATTR { &ATTR_ESC_LUT } else { &TEXT_ESC_LUT };
-  for (j, &c) in rem.iter().enumerate() {
-    if lut[c as usize] != 0 {
-      let pos = base + j;
-      if last < pos {
-        v.extend_from_slice(&b[last..pos]);
+      b'<' => {
+        dst[out..out + 4].copy_from_slice(b"&lt;");
+        out += 4;
       }
-      push_esc_html_bytes::<ATTR>(c, v);
-      last = pos + 1;
+      b'>' => {
+        dst[out..out + 4].copy_from_slice(b"&gt;");
+        out += 4;
+      }
+      b'"' if ATTR => {
+        dst[out..out + 6].copy_from_slice(b"&quot;");
+        out += 6;
+      }
+      b'\'' if ATTR => {
+        dst[out..out + 5].copy_from_slice(b"&#39;");
+        out += 5;
+      }
+      _ => {
+        dst[out] = c;
+        out += 1;
+      }
     }
   }
-  if last < b.len() {
-    v.extend_from_slice(&b[last..]);
-  }
+  v.truncate(out);
 }
 
 #[inline(never)]
 fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
-  if o.is_empty() {
+  let max_len = b.len().saturating_mul(if ATTR { 6 } else { 5 });
+  if o.is_empty() && b.len() <= 192 && max_len <= o.capacity() {
     let mut v = core::mem::take(o).into_bytes();
-    write_escaped_html_from_vec::<ATTR>(b, p, &mut v);
+    write_escaped_html_from_vec::<ATTR>(b, p, max_len, &mut v);
     if let Ok(valid) = String::from_utf8(v) {
       *o = valid;
       return;

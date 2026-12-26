@@ -1295,6 +1295,13 @@ fn write_template<I>(
   out.push_str("</template>");
 }
 
+fn write_root_attr_tpls(id: u64, html_attrs: &AttrCollector, body_attrs: &AttrCollector, out: &mut String, budget: &mut WalkBudget) {
+  write_root_attr_tpl("cordis-ha-", id, html_attrs, out, budget);
+  if budget.err.is_none() {
+    write_root_attr_tpl("cordis-ba-", id, body_attrs, out, budget);
+  }
+}
+
 #[derive(Default)]
 struct StreamCore {
   base_id: u64,
@@ -1336,6 +1343,29 @@ impl StreamCore {
       max_output_bytes: opts.max_output_bytes,
       max_suspense_boundaries: opts.max_suspense_boundaries,
       ..Self::default()
+    }
+  }
+  fn for_buffered(opts: Option<&RenderOptions>, nid: u64) -> Self {
+    let default_opts;
+    let opts = match opts {
+      Some(o) => o,
+      None => {
+        default_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled);
+        &default_opts
+      }
+    };
+    let mut core = Self::new(opts, 0, false, make_to(opts));
+    core.nid = nid;
+    core
+  }
+  fn synthesize_links_from_segs(&mut self, segs: &[Seg]) {
+    if !self.emit_link_headers {
+      return;
+    }
+    for seg in segs {
+      if let Seg::Head(v) | Seg::HeadTag(_, v) = seg {
+        self.synthesize_links(v);
+      }
     }
   }
   #[inline]
@@ -1452,6 +1482,16 @@ struct InOrderMode {
 }
 
 impl InOrderMode {
+  fn append_buffered_html(&mut self, h: String, out: &mut String) {
+    self.buffered_bytes = self.buffered_bytes.saturating_sub(h.len());
+    if let Some(tmpl) = self.head_tmpl.as_mut() {
+      tmpl.push_raw(&h, out);
+    } else if out.is_empty() {
+      *out = h;
+    } else {
+      out.push_str(&h);
+    }
+  }
   fn take_ready(&mut self, idx: usize) -> Option<ReadySlot> {
     self.ready.take(idx)
   }
@@ -1580,13 +1620,7 @@ impl StreamEngine {
     let mut engine = Self { core: StreamCore::new(opts, start_id, false, to), mode: EngineMode::InOrder(Box::default()) };
     match engine.walk_in_order(html, 0, false, cap) {
       Ok(segs) => {
-        if engine.core.emit_link_headers {
-          for seg in &segs {
-            if let Seg::Head(v) | Seg::HeadTag(_, v) = seg {
-              engine.core.synthesize_links(v);
-            }
-          }
-        }
+        engine.core.synthesize_links_from_segs(&segs);
         let bytes = segs_bytes(&segs);
         let io = engine.io_mut();
         io.buffered_bytes = io.buffered_bytes.saturating_add(bytes);
@@ -1652,11 +1686,7 @@ impl StreamEngine {
         core.mark_head_slots(&v[head_pend_start..]);
       }
     }
-    write_root_attr_tpl("cordis-ha-", id, &html_attrs, out, budget);
-    if budget.err.is_some() {
-      return;
-    }
-    write_root_attr_tpl("cordis-ba-", id, &body_attrs, out, budget);
+    write_root_attr_tpls(id, &html_attrs, &body_attrs, out, budget);
     if budget.err.is_some() {
       return;
     }
@@ -1724,16 +1754,7 @@ impl StreamEngine {
         return DrainStop::FatalErr(e);
       }
       match seg {
-        Seg::Html(h) => {
-          self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_sub(h.len());
-          if let Some(tmpl) = self.io_mut().head_tmpl.as_mut() {
-            tmpl.push_raw(&h, out);
-          } else if out.is_empty() {
-            *out = h;
-          } else {
-            out.push_str(&h);
-          }
-        }
+        Seg::Html(h) => self.io_mut().append_buffered_html(h, out),
         Seg::HtmlAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.extend_html_attrs(a),
         Seg::BodyAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.extend_body_attrs(a),
         Seg::HtmlAttrs(a) if !hoist_head => {
@@ -1747,25 +1768,13 @@ impl StreamEngine {
           }
         }
         Seg::HtmlAttrs(a) => {
-          if self.io().head_tmpl.is_some() {
-            self.io_mut().pending_late_html_attrs.extend_attrs(a);
-          } else {
-            let mut ac = AttrCollector::default();
-            ac.extend_attrs(a);
-            if let Err(e) = self.emit_late_root_attrs(out, &ac, &AttrCollector::default()) {
-              return DrainStop::FatalErr(e);
-            }
+          if let Err(e) = self.push_late_root_attr(false, a, out) {
+            return DrainStop::FatalErr(e);
           }
         }
         Seg::BodyAttrs(a) => {
-          if self.io().head_tmpl.is_some() {
-            self.io_mut().pending_late_body_attrs.extend_attrs(a);
-          } else {
-            let mut ac = AttrCollector::default();
-            ac.extend_attrs(a);
-            if let Err(e) = self.emit_late_root_attrs(out, &AttrCollector::default(), &ac) {
-              return DrainStop::FatalErr(e);
-            }
+          if let Err(e) = self.push_late_root_attr(true, a, out) {
+            return DrainStop::FatalErr(e);
           }
         }
         Seg::Head(v) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.extend(v),
@@ -1821,27 +1830,14 @@ impl StreamEngine {
           out.push_str("</template>");
           if !late_ha.is_empty() || !late_ba.is_empty() {
             let mut budget = self.core.budget(self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()));
-            write_root_attr_tpl("cordis-ha-", hid, &late_ha, out, &mut budget);
-            if let Some(e) = budget.err.take() {
-              return DrainStop::FatalErr(e);
-            }
-            write_root_attr_tpl("cordis-ba-", hid, &late_ba, out, &mut budget);
+            write_root_attr_tpls(hid, &late_ha, &late_ba, out, &mut budget);
             if let Some(e) = budget.err.take() {
               return DrainStop::FatalErr(e);
             }
           }
-          let nonce = match require_script_nonce(self.core.nonce.as_deref(), self.core.nonce_policy) {
-            Ok(n) => n,
-            Err(e) => return DrainStop::FatalErr(e),
-          };
-          if !self.core.swap_emitted {
-            self.core.swap_emitted = true;
-            write_script(out, nonce, SWAP_RUNTIME_BODY);
+          if let Err(e) = self.emit_swap_rc(out, hid) {
+            return DrainStop::FatalErr(e);
           }
-          write_script_open(out, nonce);
-          out.push_str("$cordisRC(");
-          push_u64(out, hid);
-          out.push_str(")</script>");
         }
         Seg::HeadTag(tag, ch) if hoist_head && !self.io().flushed => {
           let hs = &mut self.io_mut().hs;
@@ -1885,14 +1881,7 @@ impl StreamEngine {
             }
             Some(ReadySlot::Html(h)) => {
               self.core.take_err_fb(id);
-              self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_sub(h.len());
-              if let Some(tmpl) = self.io_mut().head_tmpl.as_mut() {
-                tmpl.push_raw(&h, out);
-              } else if out.is_empty() {
-                *out = h;
-              } else {
-                out.push_str(&h);
-              }
+              self.io_mut().append_buffered_html(h, out);
             }
             Some(ReadySlot::Segs(segs)) => {
               self.core.take_err_fb(id);
@@ -1958,6 +1947,35 @@ impl StreamEngine {
     }
   }
 
+  fn emit_swap_rc(&mut self, out: &mut String, hid: u64) -> Result<(), SsrError> {
+    let nonce = require_script_nonce(self.core.nonce.as_deref(), self.core.nonce_policy)?;
+    if !self.core.swap_emitted {
+      self.core.swap_emitted = true;
+      write_script(out, nonce, SWAP_RUNTIME_BODY);
+    }
+    write_script_open(out, nonce);
+    out.push_str("$cordisRC(");
+    push_u64(out, hid);
+    out.push_str(")</script>");
+    Ok(())
+  }
+
+  fn push_late_root_attr(&mut self, is_body: bool, a: Attrs, out: &mut String) -> Result<(), SsrError> {
+    if self.io().head_tmpl.is_some() {
+      let io = self.io_mut();
+      if is_body {
+        io.pending_late_body_attrs.extend_attrs(a);
+      } else {
+        io.pending_late_html_attrs.extend_attrs(a);
+      }
+      return Ok(());
+    }
+    let mut ac = AttrCollector::default();
+    ac.extend_attrs(a);
+    let empty = AttrCollector::default();
+    if is_body { self.emit_late_root_attrs(out, &empty, &ac) } else { self.emit_late_root_attrs(out, &ac, &empty) }
+  }
+
   fn emit_late_root_attrs(&mut self, out: &mut String, html_attrs: &AttrCollector, body_attrs: &AttrCollector) -> Result<(), SsrError> {
     if html_attrs.is_empty() && body_attrs.is_empty() {
       return Ok(());
@@ -1971,24 +1989,12 @@ impl StreamEngine {
     };
     let mut budget = self.core.budget(self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()));
     let before = out.len();
-    write_root_attr_tpl("cordis-ha-", hid, html_attrs, out, &mut budget);
-    if let Some(e) = budget.err.take() {
-      return Err(e);
-    }
-    write_root_attr_tpl("cordis-ba-", hid, body_attrs, out, &mut budget);
+    write_root_attr_tpls(hid, html_attrs, body_attrs, out, &mut budget);
     if let Some(e) = budget.err.take() {
       return Err(e);
     }
     if out.len() > before {
-      let nonce = require_script_nonce(self.core.nonce.as_deref(), self.core.nonce_policy)?;
-      if !self.core.swap_emitted {
-        self.core.swap_emitted = true;
-        write_script(out, nonce, SWAP_RUNTIME_BODY);
-      }
-      write_script_open(out, nonce);
-      out.push_str("$cordisRC(");
-      push_u64(out, hid);
-      out.push_str(")</script>");
+      self.emit_swap_rc(out, hid)?;
     }
     Ok(())
   }
@@ -2426,17 +2432,7 @@ async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) ->
         if !head_html.is_empty() {
           head_mode.segs.push(Seg::Html(head_html));
         }
-        let default_opts;
-        let opts = match opts {
-          Some(o) => o,
-          None => {
-            default_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled);
-            &default_opts
-          }
-        };
-        let to = make_to(opts);
-        let mut core = StreamCore::new(opts, 0, false, to);
-        core.nid = head_mode.pend.1;
+        let mut core = StreamCore::for_buffered(opts, head_mode.pend.1);
         mode.hs.hoisted.record_keys(&mut core.em, &mut core.head_keys);
         core.mark_head_slots(&head_mode.pend.0);
         core.spawn(head_mode.pend.0, None);
@@ -2453,24 +2449,8 @@ async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) ->
   if !out.is_empty() {
     mode.segs.push(Seg::Html(out));
   }
-  let default_opts;
-  let opts = match opts {
-    Some(o) => o,
-    None => {
-      default_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled);
-      &default_opts
-    }
-  };
-  let to = make_to(opts);
-  let mut core = StreamCore::new(opts, 0, false, to);
-  core.nid = mode.pend.1;
-  if core.emit_link_headers {
-    for seg in &mode.segs {
-      if let Seg::Head(v) | Seg::HeadTag(_, v) = seg {
-        core.synthesize_links(v);
-      }
-    }
-  }
+  let mut core = StreamCore::for_buffered(opts, mode.pend.1);
+  core.synthesize_links_from_segs(&mode.segs);
   core.spawn(mode.pend.0, None);
   let bytes = segs_bytes(&mode.segs);
   let engine = StreamEngine { core, mode: EngineMode::InOrder(Box::new(InOrderMode { q: VecDeque::from(mode.segs), hs: mode.hs, has_island, buffered_bytes: bytes, ..InOrderMode::default() })) };

@@ -1200,3 +1200,42 @@ const big = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25
   assert!(matches!(render_to_string(&guarded_tpl, &long_id, &tight_alloc_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
   assert!(matches!(render_to_string(&expr_tpl, &expr_props, &tight_alloc_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
 }
+
+#[test]
+fn batched_single_prop_loops_and_consistent_apos_attr_escaping() {
+  // 1. Component called with a single prop (Props::Single) running a batched straight-line #each loop
+  //    that reads matching prop, missing prop, and `props` key via WritePropField.
+  let ctx = ctx_with_components([
+    ("SingleList", r#"<ul>{#each props.items as it}<li>{it}:{items.length}:{missing}</li>{/each}</ul>"#),
+    ("SingleRepeat", r#"<p>{#each [1, 2, 3] as n}[{n}:{label}:{missing}]{/each}</p>"#),
+    ("SinglePropsObj", r#"<p>{#each [1, 2] as n}[{n}:{props.tag}:{missing}]{/each}</p>"#),
+  ]);
+  let items = TemplateValue::List(vec![TemplateValue::from("a"), TemplateValue::from("b")]);
+  let html = render_ok(
+    r#"<SingleList items={items} /><SingleRepeat label="ok" /><SinglePropsObj props={obj} />"#,
+    &props([("items", items), ("obj", TemplateValue::Map(map([("tag", TemplateValue::from("v1"))])))]),
+    &ctx,
+  );
+  assert_eq!(html, "<ul><li>a:2:</li><li>b:2:</li></ul><p>[1:ok:][2:ok:][3:ok:]</p><p>[1:v1:][2:v1:]</p>");
+
+  // 2. Consistent `&#39;` single-quote escaping across quoted, unquoted, short/long URL, srcset, and sanitized attrs,
+  //    while preserving empty unquoted attr `""` rendering.
+  let long_url = format!("https://example.com/{}/it's?a=1&b=2", "p".repeat(32));
+  let p = props([
+    ("q", TemplateValue::from("a'b\"c&<d>")),
+    ("empty", TemplateValue::from("")),
+    ("short_url", TemplateValue::from("/it's?x=1&y=2")),
+    ("long_url", TemplateValue::from(long_url.as_str())),
+    ("srcset", TemplateValue::from("/img/it's.png 1x, /img/a'b.png 2x")),
+  ]);
+  let rendered =
+    render_ok(r#"<a data-q="pre-{q}" data-u={q} data-empty={empty} href={short_url} data-href="{long_url}" ping="/pre/{short_url}" srcset={srcset} title="x'{q}">{q}</a>"#, &p, &RenderContext::new());
+  assert!(!rendered.contains("&#x27;"), "must emit &#39; rather than &#x27;: {rendered}");
+  assert_eq!(
+    rendered,
+    format!(
+      r#"<a data-q="pre-a&#39;b&quot;c&amp;&lt;d&gt;" data-u="a&#39;b&quot;c&amp;&lt;d&gt;" data-empty="" href="/it&#39;s?x=1&amp;y=2" data-href="https://example.com/{}/it&#39;s?a=1&amp;b=2" ping="/pre//it&#39;s?x=1&amp;y=2" srcset="/img/it&#39;s.png 1x, /img/a&#39;b.png 2x" title="x'a&#39;b&quot;c&amp;&lt;d&gt;">a'b"c&amp;&lt;d&gt;</a>"#,
+      "p".repeat(32),
+    ),
+  );
+}
