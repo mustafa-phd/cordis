@@ -1,14 +1,15 @@
 #![allow(unused_imports)]
-#[cfg(feature = "http")]
-use crate::common::spawn_test_http_server;
 #[cfg(feature = "template")]
 use crate::common::wasm_helpers::build_render_template_wasm;
 #[cfg(feature = "server")]
 use crate::common::wasm_helpers::build_wasi_http_responder_wasm;
 use crate::common::wasm_helpers::{HostImports, build_guest_component_wasm, build_minimal_plugin_wasm as minimal_component_wasm, build_static_plugin_wasm, escape_wat_bytes as wat_bytes};
 use crate::common::{
-  TestProject, assert_err_contains, boot_runtime, boot_runtime_with_env, cfg_val, no_env_opts, sign_manifest_in_place, try_boot_runtime, try_boot_runtime_with_env, try_boot_runtime_with_trust_keys,
+  TestProject, assert_err_contains, boot_runtime, boot_runtime_with_env, cfg_val, no_env_opts, pcaller, rpc_empty_ok, rpc_err, rpc_ok, rpc_unit, sign_manifest_in_place, sset, try_boot_runtime,
+  try_boot_runtime_with_env, try_boot_runtime_with_trust_keys,
 };
+#[cfg(feature = "http")]
+use crate::common::{spawn_static_http, spawn_test_http_server};
 #[cfg(feature = "timer")]
 use cordis_cli::wasm_bridges::timer_rpc_service;
 use cordis_cli::wasm_bridges::{KvStore, VariablesStore, WasmFsScope, env_rpc_service_with_keys, fs_rpc_service, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
@@ -79,33 +80,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use url::Url;
-#[allow(dead_code)]
-async fn rpc_ok<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) -> Resp {
-  let raw = svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_or_else(|e| panic!("{method} failed: {e}"));
-  decode_postcard(&raw).unwrap_or_else(|e| panic!("decode {method}: {e}"))
-}
-#[allow(dead_code)]
-async fn rpc_unit<Req: serde::Serialize>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) {
-  svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_or_else(|e| panic!("{method} failed: {e}"));
-}
-#[allow(dead_code)]
-async fn rpc_err<Req: serde::Serialize>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) -> String {
-  svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_err()
-}
-#[allow(dead_code)]
-async fn rpc_empty_ok<Resp: serde::de::DeserializeOwned>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str) -> Resp {
-  let raw = svc.call_with_context(caller, method, vec![]).await.unwrap_or_else(|e| panic!("{method} failed: {e}"));
-  decode_postcard(&raw).unwrap_or_else(|e| panic!("decode {method}: {e}"))
-}
-fn pcaller(id: u64, limits: &WasmResourceLimits) -> WasmRpcCallerContext {
-  WasmRpcCallerContext::for_plugin(id, Arc::new(HashSet::new()), limits)
-}
-fn sset(xs: &[&str]) -> Arc<HashSet<String>> {
-  Arc::new(xs.iter().map(|s| (*s).to_owned()).collect())
-}
 #[cfg(feature = "http")]
 fn plugin_caller(owner_id: u64, addr: std::net::SocketAddr, limits: &WasmResourceLimits) -> WasmRpcCallerContext {
   pcaller(owner_id, limits).with_allowed_outbound_hosts(Arc::new(OutboundHostMatcher::compile([format!("http://{addr}").as_str()]).unwrap()))
+}
+#[cfg(feature = "http")]
+async fn spawn_stall_http(prefix: &'static [u8]) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+  spawn_test_http_server(move |mut sock| async move {
+    let mut buf = [0u8; 512];
+    let _ = sock.read(&mut buf).await;
+    if !prefix.is_empty() {
+      let _ = sock.write_all(prefix).await;
+    }
+    std::future::pending::<()>().await;
+  })
+  .await
 }
 #[cfg(feature = "http")]
 fn loopback_http_rpc(ctx: &Context, max_timeout_ms: u64) -> WasmRpcService {
@@ -681,13 +670,7 @@ crate::common::mt_test!(http_bridge_streams_over_1mib_upload_and_reads_response,
 });
 #[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_enforces_stream_quota_owner_isolation_and_fiber_disposal, async {
-  let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
-    let mut buf = [0u8; 512];
-    let _ = sock.read(&mut buf).await;
-    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await;
-    std::future::pending::<()>().await;
-  })
-  .await;
+  let (addr, server_task) = spawn_stall_http(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await;
   let root_ctx = Context::new();
   let rpc = loopback_http_rpc(&root_ctx, 10_000);
   let limits = WasmResourceLimits { max_open_http_streams: 2, ..Default::default() };
@@ -800,13 +783,7 @@ crate::common::mt_test!(server_bridge_streams_over_1mib_inbound_response_from_wa
 });
 #[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_repeated_stream_open_close_cycles_and_fiber_disposal, async {
-  let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
-    let mut buf = [0u8; 512];
-    let _ = sock.read(&mut buf).await;
-    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
-    let _ = sock.shutdown().await;
-  })
-  .await;
+  let (addr, server_task) = spawn_static_http(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
   let rpc = loopback_http_rpc(&Context::new(), 5_000);
   let limits = WasmResourceLimits { max_open_http_streams: 2, ..Default::default() };
   let fiber_ctx = Context::new();
@@ -1018,19 +995,8 @@ async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
 }
 #[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout, async {
-  let (stall_addr, stall_task) = spawn_test_http_server(|mut sock| async move {
-    let mut buf = [0u8; 512];
-    let _ = sock.read(&mut buf).await;
-    std::future::pending::<()>().await;
-  })
-  .await;
-  let (ok_addr, ok_task) = spawn_test_http_server(|mut sock| async move {
-    let mut buf = [0u8; 512];
-    let _ = sock.read(&mut buf).await;
-    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
-    let _ = sock.shutdown().await;
-  })
-  .await;
+  let (stall_addr, stall_task) = spawn_stall_http(b"").await;
+  let (ok_addr, ok_task) = spawn_static_http(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
   let http = Arc::new(Http::register(&Context::new(), HttpConfig::default()).unwrap());
   let rpc = http_client_rpc_service_with_policy(http, WasmHttpPolicy { block_private_ips: false, allow_loopback: true, max_redirects: 0, default_timeout_ms: 0, max_timeout_ms: 500 });
   let caller = WasmRpcCallerContext::host();

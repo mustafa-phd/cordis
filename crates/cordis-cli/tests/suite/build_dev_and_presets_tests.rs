@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use crate::common::wasm_helpers::build_static_plugin_wasm;
-use crate::common::{TestProject, assert_err_contains, no_env_opts, sv};
+use crate::common::{TestProject, VALID_COMPONENT_WASM, VALID_COMPONENT_WASM_A, VALID_COMPONENT_WASM_B, assert_err_contains, keygen, no_env_opts, ps, rd, spawn_dev_ready, sv, tmo, wr};
 use cordis_cli::{
   BUILTIN_TEMPLATES, BuildExec, BuildOptions, BuildRunOptions, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CheckStatus, CliAction, CliOutputOptions, ComponentMap,
   DevExec, DevOptions, DevShortcut, DoctorOptions, EnvLoadOptions, Include, IncludeConfig, KeygenOptions, PluginBuildConfig, PluginBuildOutcome, PluginToolchain, SUPPORTED_WIT_WORLDS,
@@ -20,19 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
-const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00];
-const VALID_COMPONENT_WASM_B: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00];
 const FORBIDDEN_0_2_0_SYMBOLS: &[&str] = &["0.2.0", "plugin-with-schema", "config-entry", "lifecycle.init", "lifecycle.on-event", "exports_cordis_plugin_lifecycle_init", "CordisPluginV2"];
-fn ps(p: &Path) -> String {
-  p.to_string_lossy().into_owned()
-}
-fn wr(p: impl AsRef<Path>, s: impl AsRef<[u8]>) {
-  std::fs::write(p, s).unwrap();
-}
-fn rd(p: impl AsRef<Path>) -> String {
-  std::fs::read_to_string(p).unwrap()
-}
 fn repo_root() -> PathBuf {
   Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).expect("workspace root").to_path_buf()
 }
@@ -76,22 +64,28 @@ fn mk_dev_opts(cfg_path: &Path, dir: &Path, env: EnvLoadOptions, debounce_ms: u6
     ..Default::default()
   }
 }
+#[cfg(unix)]
+async fn spawn_dev_cli_env(opts: DevOptions, env: cordis_cli::CliEnvResult, secs: u64) -> (tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<i32, cordis_cli::BuildError>>) {
+  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel::<()>());
+  let h = tokio::spawn(async move {
+    run_dev(opts, DevExec { cli_env: Some(&env), output: CliOutputOptions { quiet: true, ..Default::default() }, ready: Some(ready_tx), ..Default::default() }, async move {
+      let _ = sh_rx.await;
+    })
+    .await
+  });
+  if tmo(secs, "dev ready timeout", ready_rx).await.is_err() {
+    panic!("run_dev exited before ready: {:?}", h.await);
+  }
+  (sh_tx, h)
+}
 #[cfg(all(unix, feature = "hmr"))]
 crate::common::mt_test!(run_dev_ephemeral_signing_boots_strict_without_flags, async {
   let dir = TestProject::new("ephemeral-dev-sign").with_dir("plug-src").with_wasm("stub.wasm", &build_static_plugin_wasm(b"v1", b"ev"));
   let (src_dir, stub_wasm, out_wasm) = (dir.join("plug-src"), dir.join("stub.wasm"), dir.join("plug.wasm"));
   let cfg_path =
     dir.write_config(format!("- id: strict-dev-plug\n  name: \"./plug.wasm\"\n  source: \"{}\"\n  build: [sh, -c, \"cp '{}' '{}'\"]\n", src_dir.display(), stub_wasm.display(), out_wasm.display()));
-  let ((ready_tx, ready_rx), (shutdown_tx, shutdown_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
   let dev_opts = DevOptions { config: WorkerConfig { path: ps(&cfg_path), base_url: Some(ps(dir.path())), ..Default::default() }, debounce_ms: 50, no_hmr: true, ..Default::default() };
-  let handle = tokio::spawn(async move {
-    run_dev(dev_opts, DevExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, async move {
-      let _ = ready_tx.send(());
-      let _ = shutdown_rx.await;
-    })
-    .await
-  });
-  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
+  let (shutdown_tx, handle) = spawn_dev_ready(dev_opts, BTreeMap::new(), 5).await;
   assert!(cordis_package_wasm::wasm_signature_sidecar_path(&out_wasm).is_file());
   let _ = shutdown_tx.send(());
   assert_eq!(handle.await.unwrap().unwrap(), 0);
@@ -363,15 +357,7 @@ crate::common::mt_test!(dev_reloads_cordis_yml_build_specs_without_restart, asyn
   let (stub, out_a, out_b) = (dir.join("stub.wasm"), dir.join("dist/a.wasm"), dir.join("dist/b.wasm"));
   let cfg_path = dir.write_config(format!("- id: dyn-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub.display(), out_a.display()));
   let env_res = load_cli_env_for_config(&cfg_path.to_string_lossy(), &no_env_opts(), Some(&BTreeMap::new())).unwrap();
-  let ((ready_tx, ready_rx), (tx, rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
-  let opts = mk_dev_opts(&cfg_path, dir.path(), no_env_opts(), 40);
-  let dev_task = tokio::spawn(async move {
-    run_dev(opts, DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
-      let _ = rx.await;
-    })
-    .await
-  });
-  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
+  let (tx, dev_task) = spawn_dev_cli_env(mk_dev_opts(&cfg_path, dir.path(), no_env_opts(), 40), env_res, 5).await;
   assert!(out_a.is_file());
   dir.write_config(format!("- id: dyn-b\n  name: ./dist/b.wasm\n  source: plug-b\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n- id: dyn-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub.display(), out_b.display(), stub.display(), out_a.display()));
   let built = poll_until(Duration::from_secs(5), 25, || out_b.is_file(), |_| {}).await;
@@ -507,15 +493,7 @@ crate::common::mt_test!(dev_watch_reloads_edited_dotenv_keys_and_preserves_proce
   let penv = BTreeMap::from([("OS_OVERRIDE".into(), "from-os".into())]);
   let env_res = load_cli_env_for_config(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), Some(&penv)).unwrap();
   assert_eq!(extract_process_env(&env_res.loaded), penv);
-  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
-  let opts = mk_dev_opts(&cfg_path, dir.path(), EnvLoadOptions::default(), 40);
-  let dev_task = tokio::spawn(async move {
-    run_dev(opts, DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
-      let _ = sh_rx.await;
-    })
-    .await
-  });
-  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
+  let (sh_tx, dev_task) = spawn_dev_cli_env(mk_dev_opts(&cfg_path, dir.path(), EnvLoadOptions::default(), 40), env_res, 5).await;
   let log_has = |n: &str| std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains(n));
   assert!(dir.join("dist/dev_v1.wasm").is_file() && log_has("OUT=dev_v1.wasm|FLAG=dev-dotenv-v1|OS=from-os"));
   wr(&env_path, "OUT_WASM=dev_v2.wasm\nBUILD_FLAG=dev-dotenv-v2\nOS_OVERRIDE=dev-dotenv-v2\n");
@@ -543,9 +521,51 @@ crate::common::mt_test!(dev_watch_reloads_edited_dotenv_keys_and_preserves_proce
   assert!(tokio::time::timeout(Duration::from_secs(5), dev_task).await.unwrap().unwrap().unwrap() == 0 && v3);
 });
 #[cfg(unix)]
+async fn assert_watch_env_recovery_sequence(dir: &TestProject, cfg_body: &str, bad_yaml: &str, pfx: &str) {
+  let (env_path, cfg_path, src_file, build_log) = (dir.join(".env"), dir.cfg_path(), dir.join("plug-src/main.rs"), dir.join("build.log"));
+  let log_has = |n: &str| std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains(n));
+  let (fb, v2, v3) = (format!("{pfx}fallback.wasm"), format!("{pfx}v2.wasm"), format!("{pfx}v3.wasm"));
+  std::fs::remove_file(&env_path).unwrap();
+  assert!(poll_until(Duration::from_secs(6), 120, || dir.join(format!("dist/{fb}")).is_file() && log_has(&format!("OUT={fb}|FLAG=unset")), |s| wr(cfg_path, format!("{cfg_body}# del-{s}\n"))).await);
+  wr(&env_path, format!("OUT_WASM={v2}\nBUILD_FLAG=restored\n"));
+  assert!(
+    poll_until(Duration::from_secs(6), 120, || dir.join(format!("dist/{v2}")).is_file() && log_has(&format!("OUT={v2}|FLAG=restored")), |s| wr(cfg_path, format!("{cfg_body}# restore-{s}\n"))).await
+  );
+  wr(&env_path, [0xff, 0xfe, b'\n']);
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || log_has(&format!("SRC=bad-utf8|OUT={v2}|FLAG=restored")),
+      |s| {
+        wr(cfg_path, format!("{cfg_body}# bad-utf8-{s}\n"));
+        wr(&src_file, "bad-utf8");
+      }
+    )
+    .await
+  );
+  wr(cfg_path, format!("{bad_yaml}\n"));
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || log_has(&format!("SRC=bad-yaml|OUT={v2}|FLAG=restored")),
+      |s| {
+        wr(cfg_path, format!("{bad_yaml} # {s}\n"));
+        wr(&src_file, "bad-yaml");
+      }
+    )
+    .await
+  );
+  wr(&env_path, format!("OUT_WASM={v3}\nBUILD_FLAG=recovered\n"));
+  assert!(
+    poll_until(Duration::from_secs(6), 120, || dir.join(format!("dist/{v3}")).is_file() && log_has(&format!("OUT={v3}|FLAG=recovered")), |s| wr(cfg_path, format!("{cfg_body}# ok-{s}\n"))).await
+  );
+}
+#[cfg(unix)]
 crate::common::mt_test!(build_watch_recovers_from_dotenv_deletion_invalid_utf8_and_malformed_config, async {
   let dir = TestProject::new("build-watch-env-recovery").with_file("plug-src/main.rs", "init").with_wasm("stub.wasm", VALID_COMPONENT_WASM).with_file(".env", "OUT_WASM=v1.wasm\nBUILD_FLAG=v1\n");
-  let (env_path, src_dir, src_file, stub, build_log) = (dir.join(".env"), dir.join("plug-src"), dir.join("plug-src/main.rs"), dir.join("stub.wasm"), dir.join("build.log"));
+  let (src_dir, src_file, stub, build_log) = (dir.join("plug-src"), dir.join("plug-src/main.rs"), dir.join("stub.wasm"), dir.join("build.log"));
   let cfg_body = format!(
     "builds:\n  - id: rec-plug\n    source: \"{}\"\n    output: \"./dist/${{OUT_WASM:-fallback.wasm}}\"\n    build:\n      - sh\n      - -c\n      - |\n        mkdir -p '{}'\n        out=\"${{OUT_WASM:-fallback.wasm}}\"\n        cp '{}' \"{}/$out\"\n        printf 'SRC=%s|OUT=%s|FLAG=%s\\n' \"$(cat '{}')\" \"$out\" \"${{BUILD_FLAG:-unset}}\" >> '{}'\n",
     src_dir.display(),
@@ -565,40 +585,8 @@ crate::common::mt_test!(build_watch_recovers_from_dotenv_deletion_invalid_utf8_a
     })
     .await
   });
-  let log_has = |n: &str| std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains(n));
-  assert!(poll_until(Duration::from_secs(6), 25, || log_has("SRC=init|OUT=v1.wasm|FLAG=v1"), |_| {}).await);
-  std::fs::remove_file(&env_path).unwrap();
-  assert!(poll_until(Duration::from_secs(6), 120, || dir.join("dist/fallback.wasm").is_file() && log_has("OUT=fallback.wasm|FLAG=unset"), |s| wr(&cfg_path, format!("{cfg_body}# del-{s}\n"))).await);
-  wr(&env_path, "OUT_WASM=v2.wasm\nBUILD_FLAG=restored\n");
-  assert!(poll_until(Duration::from_secs(6), 120, || dir.join("dist/v2.wasm").is_file() && log_has("OUT=v2.wasm|FLAG=restored"), |s| wr(&cfg_path, format!("{cfg_body}# restore-{s}\n"))).await);
-  wr(&env_path, [0xff, 0xfe, b'\n']);
-  assert!(
-    poll_until(
-      Duration::from_secs(6),
-      120,
-      || log_has("SRC=bad-utf8|OUT=v2.wasm|FLAG=restored"),
-      |s| {
-        wr(&cfg_path, format!("{cfg_body}# bad-utf8-{s}\n"));
-        wr(&src_file, "bad-utf8");
-      }
-    )
-    .await
-  );
-  wr(&cfg_path, "builds:\n  - [unterminated\n");
-  assert!(
-    poll_until(
-      Duration::from_secs(6),
-      120,
-      || log_has("SRC=bad-yaml|OUT=v2.wasm|FLAG=restored"),
-      |s| {
-        wr(&cfg_path, format!("builds:\n  - [unterminated # {s}\n"));
-        wr(&src_file, "bad-yaml");
-      }
-    )
-    .await
-  );
-  wr(&env_path, "OUT_WASM=v3.wasm\nBUILD_FLAG=recovered\n");
-  assert!(poll_until(Duration::from_secs(6), 120, || dir.join("dist/v3.wasm").is_file() && log_has("OUT=v3.wasm|FLAG=recovered"), |s| wr(&cfg_path, format!("{cfg_body}# ok-{s}\n"))).await);
+  assert!(poll_until(Duration::from_secs(6), 25, || std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("SRC=init|OUT=v1.wasm|FLAG=v1")), |_| {}).await);
+  assert_watch_env_recovery_sequence(&dir, &cfg_body, "builds:\n  - [unterminated", "").await;
   let _ = sh_tx.send(());
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap(), 0);
 });
@@ -608,7 +596,7 @@ crate::common::mt_test!(dev_watch_recovers_from_dotenv_deletion_invalid_utf8_and
     .with_file("plug-src/main.rs", "init")
     .with_wasm("stub.wasm", &build_static_plugin_wasm(b"ok", b"ev"))
     .with_file(".env", "OUT_WASM=dev_v1.wasm\nBUILD_FLAG=v1\n");
-  let (env_path, src_dir, src_file, stub, build_log) = (dir.join(".env"), dir.join("plug-src"), dir.join("plug-src/main.rs"), dir.join("stub.wasm"), dir.join("build.log"));
+  let (src_dir, src_file, stub, build_log) = (dir.join("plug-src"), dir.join("plug-src/main.rs"), dir.join("stub.wasm"), dir.join("build.log"));
   let cfg_body = format!(
     "- id: dev-rec-plug\n  name: \"./dist/${{OUT_WASM:-dev_fallback.wasm}}\"\n  source: \"{}\"\n  build:\n    - sh\n    - -c\n    - |\n      mkdir -p '{}'\n      out=\"${{OUT_WASM:-dev_fallback.wasm}}\"\n      cp '{}' \"{}/$out\"\n      printf 'SRC=%s|OUT=%s|FLAG=%s\\n' \"$(cat '{}')\" \"$out\" \"${{BUILD_FLAG:-unset}}\" >> '{}'\n",
     src_dir.display(),
@@ -620,55 +608,11 @@ crate::common::mt_test!(dev_watch_recovers_from_dotenv_deletion_invalid_utf8_and
   );
   let cfg_path = dir.write_config(&cfg_body);
   let env_res = load_cli_env_for_config(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), Some(&BTreeMap::new())).unwrap();
-  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
-  let opts = mk_dev_opts(&cfg_path, dir.path(), EnvLoadOptions::default(), 40);
-  let dev_task = tokio::spawn(async move {
-    run_dev(opts, DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
-      let _ = sh_rx.await;
-    })
-    .await
-  });
-  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
-  let log_has = |n: &str| std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains(n));
-  assert!(log_has("SRC=init|OUT=dev_v1.wasm|FLAG=v1"));
-  std::fs::remove_file(&env_path).unwrap();
-  assert!(
-    poll_until(Duration::from_secs(6), 120, || dir.join("dist/dev_fallback.wasm").is_file() && log_has("OUT=dev_fallback.wasm|FLAG=unset"), |s| wr(&cfg_path, format!("{cfg_body}# del-{s}\n"))).await
-  );
-  wr(&env_path, "OUT_WASM=dev_v2.wasm\nBUILD_FLAG=restored\n");
-  assert!(
-    poll_until(Duration::from_secs(6), 120, || dir.join("dist/dev_v2.wasm").is_file() && log_has("OUT=dev_v2.wasm|FLAG=restored"), |s| wr(&cfg_path, format!("{cfg_body}# restore-{s}\n"))).await
-  );
-  wr(&env_path, [0xff, 0xfe, b'\n']);
-  assert!(
-    poll_until(
-      Duration::from_secs(6),
-      120,
-      || log_has("SRC=bad-utf8|OUT=dev_v2.wasm|FLAG=restored"),
-      |s| {
-        wr(&cfg_path, format!("{cfg_body}# bad-utf8-{s}\n"));
-        wr(&src_file, "bad-utf8");
-      }
-    )
-    .await
-  );
-  wr(&cfg_path, "- [unterminated\n");
-  assert!(
-    poll_until(
-      Duration::from_secs(6),
-      120,
-      || log_has("SRC=bad-yaml|OUT=dev_v2.wasm|FLAG=restored"),
-      |s| {
-        wr(&cfg_path, format!("- [unterminated # {s}\n"));
-        wr(&src_file, "bad-yaml");
-      }
-    )
-    .await
-  );
-  wr(&env_path, "OUT_WASM=dev_v3.wasm\nBUILD_FLAG=recovered\n");
-  assert!(poll_until(Duration::from_secs(6), 120, || dir.join("dist/dev_v3.wasm").is_file() && log_has("OUT=dev_v3.wasm|FLAG=recovered"), |s| wr(&cfg_path, format!("{cfg_body}# ok-{s}\n"))).await);
+  let (sh_tx, dev_task) = spawn_dev_cli_env(mk_dev_opts(&cfg_path, dir.path(), EnvLoadOptions::default(), 40), env_res, 5).await;
+  assert!(std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("SRC=init|OUT=dev_v1.wasm|FLAG=v1")));
+  assert_watch_env_recovery_sequence(&dir, &cfg_body, "- [unterminated", "dev_").await;
   let _ = sh_tx.send(());
-  assert_eq!(tokio::time::timeout(Duration::from_secs(5), dev_task).await.unwrap().unwrap().unwrap(), 0);
+  assert_eq!(tmo(5, "dev_task", dev_task).await.unwrap().unwrap(), 0);
 });
 #[cfg(unix)]
 crate::common::mt_test!(dev_preboot_failure_recovers_when_dotenv_is_restored, async {
@@ -1309,16 +1253,7 @@ async fn dev_config_reload_refreshes_live_wasm_trust_store_on_sign_key_rotation(
     env: no_env_opts(),
     ..Default::default()
   };
-  let ((ready_tx, ready_rx), (shut_tx, shut_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel::<()>());
-  let dev_handle = tokio::spawn(async move {
-    run_dev(dev_opts, DevExec { cli_env: Some(&env), ready: Some(ready_tx), output: CliOutputOptions { quiet: true, ..Default::default() }, ..Default::default() }, async move {
-      let _ = shut_rx.await;
-    })
-    .await
-  });
-  if tokio::time::timeout(Duration::from_secs(15), ready_rx).await.unwrap().is_err() {
-    panic!("run_dev exited before ready: {:?}", dev_handle.await.unwrap());
-  }
+  let (shut_tx, dev_handle) = spawn_dev_cli_env(dev_opts, env, 15).await;
   let sig_path = dir.join("plug.wasm.sig");
   let (key_a_id, key_b_id) = (load_secret_key(&sk_a).unwrap().public_key().key_id(), load_secret_key(&sk_b).unwrap().public_key().key_id());
   assert_eq!(cordis_package_wasm::decode_wasm_envelope(&std::fs::read(&sig_path).unwrap()).unwrap().key_id, key_a_id);

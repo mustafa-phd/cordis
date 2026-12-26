@@ -1,5 +1,5 @@
 #![allow(unused_imports)]
-use crate::common::{TestProject, assert_err_contains, cfg_val, no_env_opts, sv};
+use crate::common::{TestProject, assert_err_contains, cfg_val, has_all, has_none, md, no_env_opts, ps, rd, sv, wr};
 #[cfg(feature = "json")]
 use cordis_cli::export_config_json_schema;
 use cordis_cli::{
@@ -27,30 +27,6 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 fn parse(args: &[&str]) -> Result<CliAction, CliError> {
   parse_args(&sv(args), WorkerConfig::default())
-}
-fn ps(p: &Path) -> String {
-  p.to_string_lossy().into_owned()
-}
-fn rd(p: impl AsRef<Path>) -> String {
-  std::fs::read_to_string(p).unwrap()
-}
-fn wr(p: impl AsRef<Path>, s: impl AsRef<[u8]>) {
-  std::fs::write(p, s).unwrap();
-}
-fn md(p: impl AsRef<Path>) {
-  std::fs::create_dir_all(p).unwrap();
-}
-#[track_caller]
-fn has_all(hay: &str, needles: &[&str]) {
-  for &n in needles {
-    assert!(hay.contains(n), "missing `{n}` in:\n{hay}");
-  }
-}
-#[track_caller]
-fn has_none(hay: &str, needles: &[&str]) {
-  for &n in needles {
-    assert!(!hay.contains(n), "unexpected `{n}` in:\n{hay}");
-  }
 }
 fn scaf(cwd: &Path, args: CreateArgs) -> i32 {
   run_scaffold_with_args(ScaffoldOptions::default(), args, cwd)
@@ -1166,7 +1142,7 @@ fn cli_parses_variable_and_kv_store_flags_on_run_and_dev() {
   let dir = TestProject::new("cli-var-kv-flags");
   let secret_file = dir.write_file("secret.txt", "s3cr3t\n");
   let json_file = dir.write_file("vars.json", r#"{"JSON_A":"hello","JSON_NUM":42,"JSON_BOOL":true}"#);
-  let (secret_arg, json_arg, kv_arg) = (format!("TOKEN=@{}", secret_file.display()), format!("@{}", json_file.display()), ps(&dir.path().join("state.kv")));
+  let (secret_arg, json_arg, kv_arg) = (format!("TOKEN=@{}", secret_file.display()), format!("@{}", json_file.display()), ps(dir.path().join("state.kv")));
   let CliAction::Run(run_cfg) = parse(&["run", "--variable", "PLAIN=val", "--variable", &secret_arg, "--variable", &json_arg, "--kv-store", &kv_arg]).unwrap() else { panic!("expected Run") };
   assert_eq!(run_cfg.config.kv_store.as_deref(), Some(kv_arg.as_str()));
   for pair in [("PLAIN", "val"), ("TOKEN", "s3cr3t"), ("JSON_A", "hello"), ("JSON_NUM", "42"), ("JSON_BOOL", "true")] {

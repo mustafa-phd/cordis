@@ -1,4 +1,4 @@
-use crate::common::{TestProject, assert_err_contains, build_static_plugin_wasm, no_env_opts, sv, try_boot_runtime_with_trust_keys};
+use crate::common::{TestProject, VALID_COMPONENT_WASM, assert_err_contains, build_static_plugin_wasm, no_env_opts, ps, sv, try_boot_runtime_with_trust_keys};
 #[cfg(feature = "json")]
 use cordis_cli::{CheckStatus, DoctorOptions, run_doctor};
 use cordis_cli::{
@@ -13,12 +13,8 @@ use std::collections::BTreeMap;
 #[cfg(any(feature = "json", feature = "builder"))]
 use std::collections::HashSet;
 use std::path::Path;
-const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
-fn ps(p: &Path) -> String {
-  p.to_string_lossy().into_owned()
-}
 fn gen_key(dir: &TestProject, pfx: &str, role: KeygenRole, ts: Option<String>, force: bool) -> Result<KeygenOutput, String> {
-  run_keygen(&KeygenOptions { out_secret: ps(&dir.path().join(format!("{pfx}.sk"))), out_public: ps(&dir.path().join(format!("{pfx}.pk"))), role, out_trust_store: ts, force })
+  run_keygen(&KeygenOptions { out_secret: ps(dir.path().join(format!("{pfx}.sk"))), out_public: ps(dir.path().join(format!("{pfx}.pk"))), role, out_trust_store: ts, force })
 }
 fn sign_w(wasm: &Path, sk: &Path, out: Option<&Path>, name: Option<&str>, man: Option<&Path>) -> Result<cordis_cli::SignWasmOutput, String> {
   run_sign_wasm(&SignWasmOptions { wasm_path: ps(wasm), secret_key_path: ps(sk), out_path: out.map(ps), plugin_name: name.map(str::to_owned), manifest_path: man.map(ps) })
@@ -159,7 +155,7 @@ async fn build_sign_key_binds_sidecar_manifest_and_unselected_rejects_renamed_ar
   dir.write_file("plug_a.wasm.postcard", encode_postcard(&man_a).unwrap());
   let cfg_a = PluginBuildConfig {
     id: Some("plug-a".into()),
-    source: ps(&dir.path().join("src_a")),
+    source: ps(dir.path().join("src_a")),
     toolchain: None,
     world: None,
     sign_key: None,

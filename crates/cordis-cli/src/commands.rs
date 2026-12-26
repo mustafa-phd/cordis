@@ -22,7 +22,6 @@ use cordis_spec::value::ConfigValue;
 use serde::Serialize;
 use std::{
   collections::BTreeMap,
-  fmt::Write as _,
   path::{Path, PathBuf},
 };
 pub_structs! {
@@ -76,17 +75,8 @@ fns! {
     PathBuf::from(format!("{stem}.manifest.{}", cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT))
   }
 }
-pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'static str, &'static str), String> {
-  let v = version.trim();
-  let norm = v.strip_prefix(['v', 'V']).unwrap_or(v);
-  match world.trim() {
-    "plugin" => resolve_wit_contract(version),
-    "wasi-http" => matches!(norm, "0.2.0" | "0.2").then_some(("0.2.0", CANONICAL_WASI_HTTP_PROXY_WIT)).ok_or_else(|| format!("unsupported wasi-http WIT version {norm:?} (supported: 0.2.0)")),
-    "wasi-cloud" => matches!(norm, "0.1.0" | "0.1").then_some(("0.1.0", CANONICAL_WASI_CLOUD_WORLD_WIT)).ok_or_else(|| format!("unsupported wasi-cloud WIT version {norm:?} (supported: 0.1.0)")),
-    o => Err(format!("unsupported WIT world {o:?} (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
-  }
-}
 fns! {
+  pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'static str, &'static str), String> { let v = version.trim(); let norm = v.strip_prefix(['v', 'V']).unwrap_or(v); match world.trim() { "plugin" => resolve_wit_contract(version), "wasi-http" => matches!(norm, "0.2.0" | "0.2").then_some(("0.2.0", CANONICAL_WASI_HTTP_PROXY_WIT)).ok_or_else(|| format!("unsupported wasi-http WIT version {norm:?} (supported: 0.2.0)")), "wasi-cloud" => matches!(norm, "0.1.0" | "0.1").then_some(("0.1.0", CANONICAL_WASI_CLOUD_WORLD_WIT)).ok_or_else(|| format!("unsupported wasi-cloud WIT version {norm:?} (supported: 0.1.0)")), o => Err(format!("unsupported WIT world {o:?} (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))) } }
   impl DoctorFixStatus { const fn tag(self) -> &'static str { [("PLANNED"), ("FIXED"), ("FAILED")][self as usize] } }
   impl CheckStatus { const fn tag(self) -> &'static str { ["PASS", "WARN", "FAIL"][self as usize] } }
   impl CheckReport { pub fn is_ok(&self) -> bool { !self.diagnostics.iter().any(|d| d.severity == CheckStatus::Fail) } }
@@ -95,6 +85,25 @@ fns! {
     fn counts(&self) -> (usize, usize, usize) { self.checks.iter().fold((0, 0, 0), |(p, w, f), c| match c.status { CheckStatus::Pass => (p + 1, w, f), CheckStatus::Warn => (p, w + 1, f), CheckStatus::Fail => (p, w, f + 1) }) }
   }
   impl CommandOutput { pub fn into_text(self) -> String { match self { Self::Payload(s) | Self::Status(s) => s } } }
+  #[inline] fn push_mermaid_node(out: &mut String, id: &str) { if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { out.push_str(id); return; } out.push('"'); push_quoted_escaped(out, id, true); out.push('"'); }
+  pub fn format_info(r: &InfoReport) -> String { let f = if r.features.is_empty() { "(none)".into() } else { r.features.join(", ") }; let e = if r.env_files_loaded.is_empty() { "(none)".into() } else { r.env_files_loaded.join(", ") }; format!("Cordis CLI  : v{}\nConfig      : {}\nMode        : {}\nLog Level   : {}\nWASM Policy : {}\nFeatures    : {f}\nEnv Files   : {e}", r.version, r.config_path, r.mode, r.log_level, r.wasm_policy) }
+  #[cfg(feature = "json")] pub fn export_schema_type_json_schema(schema: &SchemaType, title: Option<&str>, description: Option<&str>) -> Result<String, String> { let doc = schema.to_json_schema(title, description); let mut out = serde_json::to_string_pretty(&ConfigValueJson(&doc)).map_err(|e| e.to_string())?; out.push('\n'); Ok(out) }
+  pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot { let mut es = Vec::new(); collect_plugins(value, &mut es); let (mut seen, mut nodes, mut edges) = (FxHashSet::with_capacity_and_hasher(es.len() + 1, Default::default()), Vec::with_capacity(es.len() + 1), Vec::with_capacity(es.len())); seen.insert("root"); nodes.push("root".to_owned()); for (id, name, _, _) in es.into_iter().filter(|e| !e.3) { let l = id.unwrap_or(name); seen.insert(l).then(|| nodes.push(l.to_owned())); edges.push(("root".to_owned(), l.to_owned())); } DependencyGraphSnapshot { nodes, edges } }
+  fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue { if reveal { return v.clone(); } match v { ConfigValue::Object(es) => ConfigValue::Object(cordis_spec::value::ConfigObject::from_entries(es.iter().map(|(k, val)| (k.clone(), if is_sensitive_key(k) { ConfigValue::String(REDACTED_VALUE.into()) } else { redact_config_value(val, false) })).collect())), ConfigValue::Array(xs) => ConfigValue::Array(xs.iter().map(|x| redact_config_value(x, false)).collect()), other => other.clone() } }
+  fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a str, &'a ConfigValue, bool)>) { let _ = crate::wasm_host::walk_config_objects(v, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, es, disabled| { if let Some(n) = es.get("name").and_then(ConfigValue::as_str).filter(|&n| n != GROUP_NAME) { out.push((es.get("id").and_then(ConfigValue::as_str), n, decl, disabled)); } Ok::<(), std::convert::Infallible>(()) }); }
+  fn validate_wasm_decl_entry(name: &str, decl: &ConfigValue, mut on_err: impl FnMut(&'static str, String)) {
+    match crate::wasm_host::parse_decl_wasm_manifest(decl) {
+      Ok(m) => {
+        if let Some(ref s) = m.config_schema && let Err(e) = crate::wasm_host::validate_decl_wasm_config(name, decl.get("config"), s) { on_err("invalid_config", e.to_string()); }
+        if let Some(c) = decl.get("config") && let Err(e) = crate::wasm_host::config_value_to_wire(c) { on_err("invalid_config", e.to_string()); }
+      }
+      Err(e) => on_err("invalid_config", e.to_string()),
+    }
+    if let Err(e) = crate::wasm_host::parse_decl_wasi_http_routes(decl) { on_err("invalid_config", e.to_string()); }
+    if let Err((code, msg)) = crate::include::parse_decl_intercepts(decl) { on_err(if code == "FEATURE_DISABLED" { "feature_disabled" } else { "invalid_config" }, msg); }
+  }
+  fn loaded_env_files(loaded: &LoadedEnv) -> Vec<String> { let mut seen = std::collections::HashSet::new(); loaded.sources.values().filter_map(|s| match s { EnvValueSource::File { file: p, .. } if seen.insert(p.as_str()) => Some(p.clone()), _ => None }).collect() }
+  fn collect_leaves_for_key<'a>(v: &'a ConfigValue, key: Option<&str>) -> Option<Vec<DiffLeafRef<'a>>> { let mut leaves = Vec::new(); match key { Some(k) => { let (val, sem, mut pos) = lookup_config_key_with_paths(v, k)?; crate::config::collect_diff_leaf_refs(val, &sem, &mut pos, &mut leaves); } None => crate::config::collect_diff_leaf_refs(v, "", &mut Vec::new(), &mut leaves) } Some(leaves) }
 }
 #[inline]
 fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
@@ -111,16 +120,6 @@ fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
   }
   (lit < b.len()).then(|| out.push_str(&s[lit..]));
 }
-#[inline]
-fn push_mermaid_node(out: &mut String, id: &str) {
-  if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-    out.push_str(id);
-    return;
-  }
-  out.push('"');
-  push_quoted_escaped(out, id, true);
-  out.push('"');
-}
 pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) -> Result<ConfigOutput, String> {
   if matches!(fmt, GraphFormat::Postcard) {
     return cordis_integrity::codec::encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string());
@@ -133,58 +132,68 @@ pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) ->
     o.push_str("}\n");
   } else {
     o.push_str("graph TD\n");
-    let connected: FxHashSet<&str> = s.edges.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
+    let mut connected: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(s.nodes.len(), Default::default());
+    for (a, b) in &s.edges {
+      connected.insert(a.as_str());
+      connected.insert(b.as_str());
+    }
     s.nodes.iter().filter(|n| !connected.contains(n.as_str())).for_each(|n| _ = (o.push_str("  "), push_mermaid_node(&mut o, n), o.push('\n')));
     s.edges.iter().for_each(|(a, b)| _ = (o.push_str("  "), push_mermaid_node(&mut o, a), o.push_str(" --> "), push_mermaid_node(&mut o, b), o.push('\n')));
   }
   Ok(ConfigOutput::Text(o))
 }
+macro_rules! push_strs {
+  ($o:expr, $($s:expr),+ $(,)?) => {{ $( $o.push_str($s); )+ }};
+}
 pub fn format_check_report(r: &CheckReport) -> String {
   if r.diagnostics.is_empty() {
-    return format!("OK: {} (mode: {})", r.config_path, r.mode);
+    let mut o = String::with_capacity(14 + r.config_path.len() + r.mode.len());
+    push_strs!(o, "OK: ", &r.config_path, " (mode: ", &r.mode, ")");
+    return o;
   }
   let mut o = String::with_capacity(64 + r.config_path.len() + r.mode.len() + r.diagnostics.len() * 64);
-  let _ = writeln!(o, "Check report for {} (mode: {})", r.config_path, r.mode);
+  push_strs!(o, "Check report for ", &r.config_path, " (mode: ", &r.mode, ")\n");
   for d in &r.diagnostics {
-    match d.path.as_deref() {
-      Some(p) => _ = writeln!(o, "  {} [{p}]: {}", d.severity.tag(), d.message),
-      None => _ = writeln!(o, "  {}: {}", d.severity.tag(), d.message),
+    push_strs!(o, "  ", d.severity.tag());
+    if let Some(p) = d.path.as_deref() {
+      push_strs!(o, " [", p, "]: ");
+    } else {
+      o.push_str(": ");
     }
+    push_strs!(o, &d.message, "\n");
   }
   o
 }
 pub fn format_doctor_report(r: &DoctorReport) -> String {
   let mut o = String::with_capacity(96 + r.config_path.len() + r.checks.len() * 96 + r.fixes.len() * 80);
-  let _ = writeln!(o, "Cordis Doctor ({})", r.config_path);
+  push_strs!(o, "Cordis Doctor (", &r.config_path, ")\n");
   for c in &r.checks {
-    let _ = writeln!(o, "  [{}] {}: {}", c.status.tag(), c.name, c.message);
+    push_strs!(o, "  [", c.status.tag(), "] ", &c.name, ": ", &c.message, "\n");
     if c.status != CheckStatus::Pass {
-      c.fix_hint.as_ref().map(|h| writeln!(o, "    hint: {h}"));
-      c.fix_command.as_ref().map(|cmd| writeln!(o, "    fix : {cmd}{}", if c.fixable { " (auto-fixable with --fix)" } else { "" }));
+      if let Some(h) = c.fix_hint.as_deref() {
+        push_strs!(o, "    hint: ", h, "\n");
+      }
+      if let Some(cmd) = c.fix_command.as_deref() {
+        push_strs!(o, "    fix : ", cmd, if c.fixable { " (auto-fixable with --fix)\n" } else { "\n" });
+      }
     }
   }
   if !r.fixes.is_empty() {
     o.push_str(if r.fixes.iter().all(|f| f.status == DoctorFixStatus::Planned) { "Planned fixes (dry-run):\n" } else { "Fixes:\n" });
-    r.fixes.iter().for_each(|f| _ = writeln!(o, "  [{}] {}: {} (`{}`)", f.status.tag(), f.check, f.message, f.command));
+    for f in &r.fixes {
+      push_strs!(o, "  [", f.status.tag(), "] ", &f.check, ": ", &f.message, " (`", &f.command, "`)\n");
+    }
   }
   let (p, w, f) = r.counts();
-  let _ = write!(o, "Summary: {p} passed, {w} warnings, {f} failed");
+  o.push_str("Summary: ");
+  let mut push_cnt = |n: usize, sfx: &str| {
+    crate::macros::push_u64(&mut o, n as u64);
+    o.push_str(sfx);
+  };
+  push_cnt(p, " passed, ");
+  push_cnt(w, " warnings, ");
+  push_cnt(f, " failed");
   o
-}
-pub fn format_info(r: &InfoReport) -> String {
-  let f = if r.features.is_empty() { "(none)".into() } else { r.features.join(", ") };
-  let e = if r.env_files_loaded.is_empty() { "(none)".into() } else { r.env_files_loaded.join(", ") };
-  format!(
-    "Cordis CLI  : v{}\nConfig      : {}\nMode        : {}\nLog Level   : {}\nWASM Policy : {}\nFeatures    : {f}\nEnv Files   : {e}",
-    r.version, r.config_path, r.mode, r.log_level, r.wasm_policy
-  )
-}
-#[cfg(feature = "json")]
-pub fn export_schema_type_json_schema(schema: &SchemaType, title: Option<&str>, description: Option<&str>) -> Result<String, String> {
-  let doc = schema.to_json_schema(title, description);
-  let mut out = serde_json::to_string_pretty(&ConfigValueJson(&doc)).map_err(|e| e.to_string())?;
-  out.push('\n');
-  Ok(out)
 }
 pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> CheckReport {
   let mut owned = None;
@@ -274,13 +283,7 @@ pub fn run_doctor(o: &DoctorOptions, penv_opt: Option<&BTreeMap<String, String>>
     return report;
   }
   if o.dry_run {
-    report.fixes = planned
-      .into_iter()
-      .map(|p| {
-        let message = p.plan_message();
-        DoctorFixAction { check: p.check, status: DoctorFixStatus::Planned, command: p.command, message }
-      })
-      .collect();
+    report.fixes = planned.into_iter().map(|p| DoctorFixAction { message: p.plan_message(), check: p.check, status: DoctorFixStatus::Planned, command: p.command }).collect();
     return report;
   }
   let fix_env = merged_env.as_ref().unwrap_or(penv);
@@ -451,18 +454,12 @@ fn run_doctor_pass(
       use cordis_package_wasm::WasmHostError;
       let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
       let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|(_, b)| b.id.as_deref()));
-      let (verify_base, verify_target) = match sidecar_base {
-        Some(b) => match std::fs::canonicalize(b) {
-          Ok(canon) => {
-            let target = if p.is_absolute() { p.strip_prefix(&canon).or_else(|_| p.strip_prefix(b)).unwrap_or(&p) } else { &p };
-            (Some(canon), target)
-          }
-          Err(e) => {
-            checks.push(dcheck(&lbl, Fail, se(&format!("failed to canonicalize wasm sidecar base directory {}: {e}", b.display()))));
-            continue;
-          }
-        },
-        None => (None, p.as_path()),
+      let (verify_base, verify_target) = match crate::wasm_host::confine_sidecar_target(&p, sidecar_base, false) {
+        Ok(pair) => pair,
+        Err(e) => {
+          checks.push(dcheck(&lbl, Fail, se(&e)));
+          continue;
+        }
       };
       let sidecar = match load_confined_sidecar_manifest(&p, sidecar_base) {
         Ok(s) => s,
@@ -516,19 +513,6 @@ fn run_doctor_pass(
   }
   let merged_env = collect_fixes.then(|| env_res.as_ref().ok().map(|e| e.loaded.env.as_map().clone())).flatten();
   (DoctorReport { config_path: cs, checks, fixes: Vec::new() }, planned, merged_env)
-}
-pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot {
-  let mut es = Vec::new();
-  collect_plugins(value, &mut es);
-  let (mut seen, mut nodes, mut edges) = (FxHashSet::with_capacity_and_hasher(es.len() + 1, Default::default()), Vec::with_capacity(es.len() + 1), Vec::with_capacity(es.len()));
-  seen.insert("root");
-  nodes.push("root".to_owned());
-  for (id, name, _, _) in es.into_iter().filter(|e| !e.3) {
-    let l = id.unwrap_or(name);
-    seen.insert(l).then(|| nodes.push(l.to_owned()));
-    edges.push(("root".to_owned(), l.to_owned()));
-  }
-  DependencyGraphSnapshot { nodes, edges }
 }
 pub fn run_wit_for_world_output(version: &str, world: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
   let (v, content) = resolve_wit_contract_for_world(version, world)?;
@@ -607,54 +591,6 @@ pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, Str
     }
   }
 }
-fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
-  if reveal {
-    return v.clone();
-  }
-  match v {
-    ConfigValue::Object(es) => {
-      let mut obj = cordis_spec::value::ConfigObject::with_capacity(es.len());
-      for (k, val) in es {
-        obj.insert(k.clone(), if is_sensitive_key(k) { ConfigValue::String(REDACTED_VALUE.into()) } else { redact_config_value(val, false) });
-      }
-      ConfigValue::Object(obj)
-    }
-    ConfigValue::Array(xs) => ConfigValue::Array(xs.iter().map(|x| redact_config_value(x, false)).collect()),
-    other => other.clone(),
-  }
-}
-fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a str, &'a ConfigValue, bool)>) {
-  let _ = crate::wasm_host::walk_config_objects(v, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, es, disabled| {
-    if let Some(n) = es.get("name").and_then(ConfigValue::as_str).filter(|&n| n != GROUP_NAME) {
-      out.push((es.get("id").and_then(ConfigValue::as_str), n, decl, disabled));
-    }
-    Ok::<(), std::convert::Infallible>(())
-  });
-}
-fn validate_wasm_decl_entry(name: &str, decl: &ConfigValue, mut on_err: impl FnMut(&'static str, String)) {
-  match crate::wasm_host::parse_decl_wasm_manifest(decl) {
-    Ok(manifest) => {
-      if let Some(ref schema) = manifest.config_schema
-        && let Err(e) = crate::wasm_host::validate_decl_wasm_config(name, decl.get("config"), schema)
-      {
-        on_err("invalid_config", e.to_string());
-      }
-      if let Some(cfg) = decl.get("config")
-        && let Err(e) = crate::wasm_host::config_value_to_wire(cfg)
-      {
-        on_err("invalid_config", e.to_string());
-      }
-    }
-    Err(e) => on_err("invalid_config", e.to_string()),
-  }
-  if let Err(e) = crate::wasm_host::parse_decl_wasi_http_routes(decl) {
-    on_err("invalid_config", e.to_string());
-  }
-  if let Err((code, msg)) = crate::include::parse_decl_intercepts(decl) {
-    let kind = if code == "FEATURE_DISABLED" { "feature_disabled" } else { "invalid_config" };
-    on_err(kind, msg);
-  }
-}
 fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<CheckDiagnostic>) {
   if let Err(e) = extract_plugin_builds(value) {
     diags.push(fdiag("invalid_config", cfg_path, e.to_string()));
@@ -687,17 +623,6 @@ fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<Check
     }
   }
 }
-fn loaded_env_files(loaded: &LoadedEnv) -> Vec<String> {
-  let mut seen = std::collections::HashSet::new();
-  loaded
-    .sources
-    .values()
-    .filter_map(|s| match s {
-      EnvValueSource::File { file: p, .. } if seen.insert(p.as_str()) => Some(p.clone()),
-      _ => None,
-    })
-    .collect()
-}
 fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorCheck {
   use CheckStatus::*;
   let (st, msg) = match result {
@@ -715,17 +640,6 @@ fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorChe
     }
   };
   dcheck("env", st, msg)
-}
-fn collect_leaves_for_key<'a>(v: &'a ConfigValue, key: Option<&str>) -> Option<Vec<DiffLeafRef<'a>>> {
-  let mut leaves = Vec::new();
-  match key {
-    Some(k) => {
-      let (val, sem, mut pos) = lookup_config_key_with_paths(v, k)?;
-      crate::config::collect_diff_leaf_refs(val, &sem, &mut pos, &mut leaves);
-    }
-    None => crate::config::collect_diff_leaf_refs(v, "", &mut Vec::new(), &mut leaves),
-  }
-  Some(leaves)
 }
 fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: Option<&str>, reveal: bool, show_origins: bool) -> ConfigValue {
   let (red_a, red_b) = (redact_config_value(&active.value, reveal), redact_config_value(&target.value, reveal));
