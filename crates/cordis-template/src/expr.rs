@@ -3,28 +3,7 @@ use cordis_ssr::{TemplateValue, find_byte2, scan_unquoted_bytes};
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, MAX_EXPR_ARITY, TemplateImport, VmLimits};
 
-pub(crate) trait ExprStrExt {
-  fn compile_expr_into(&self, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &dyn Fn(&str) -> Option<u32>) -> Result<ExprId, TemplateError>;
-  fn trim_with_lead(&self) -> (&str, usize);
-  fn compile_frontmatter_into<'a>(
-    &'a self, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, scopes: &mut Vec<(&'a str, u32)>, next_slot: &mut u32,
-  ) -> Result<Frontmatter, TemplateError>;
-}
-impl ExprStrExt for str {
-  fn compile_expr_into(&self, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &dyn Fn(&str) -> Option<u32>) -> Result<ExprId, TemplateError> {
-    compile_expr_into(self, base, limits, arena, lookup_slot)
-  }
-  fn trim_with_lead(&self) -> (&str, usize) {
-    trim_with_lead(self)
-  }
-  fn compile_frontmatter_into<'a>(
-    &'a self, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, scopes: &mut Vec<(&'a str, u32)>, next_slot: &mut u32,
-  ) -> Result<Frontmatter, TemplateError> {
-    compile_frontmatter_into(self, base, limits, arena, scopes, next_slot)
-  }
-}
-
-fn compile_expr_into(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &dyn Fn(&str) -> Option<u32>) -> Result<ExprId, TemplateError> {
+pub(crate) fn compile_expr_into(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &dyn Fn(&str) -> Option<u32>) -> Result<ExprId, TemplateError> {
   let mut p = ExprParser { s: src, i: 0, base, depth: 0, max_depth: limits.max_depth, arena, lookup_slot };
   p.ws();
   if p.i >= p.s.len() {
@@ -46,12 +25,12 @@ fn strip_inline_comment(line: &str) -> &str {
   scan_unquoted_bytes(b, |i, c| c == b'/' && b.get(i + 1) == Some(&b'/')).map_or(line, |i| &line[..i])
 }
 
-fn trim_with_lead(s: &str) -> (&str, usize) {
+pub(crate) fn trim_with_lead(s: &str) -> (&str, usize) {
   let lead = s.len() - s.trim_start().len();
   (s[lead..].trim_end(), lead)
 }
 
-fn compile_frontmatter_into<'a>(
+pub(crate) fn compile_frontmatter_into<'a>(
   src: &'a str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, scopes: &mut Vec<(&'a str, u32)>, next_slot: &mut u32,
 ) -> Result<Frontmatter, TemplateError> {
   let (mut imports, mut bindings, mut off, mut line_num) = (Vec::new(), Vec::new(), base.offset, base.line);

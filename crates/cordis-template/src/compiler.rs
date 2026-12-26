@@ -10,10 +10,8 @@ use cordis_ssr::{
 };
 
 use crate::error::{SourceSpan, TemplateError};
-use crate::expr::ExprStrExt;
-use crate::ir::{
-  CompiledTemplate, CompiledTemplateOps, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExprId, ExprNode, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash,
-};
+use crate::expr::{compile_expr_into, compile_frontmatter_into, trim_with_lead};
+use crate::ir::{CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExprId, ExprNode, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash};
 use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
 
 type FrontmatterSplit<'a> = (Option<(&'a str, usize)>, &'a str, usize);
@@ -44,17 +42,24 @@ impl Default for TemplateCompiler {
     Self { limits: VmLimits::default(), max_source_bytes: DEFAULT_MAX_SOURCE_BYTES }
   }
 }
-pub(crate) trait TemplateCompilerOps {
-  fn check_source_size(&self, source: &str) -> Result<(), TemplateError>;
-  fn compile_with_props_and_hash(&self, source: &str, prop_schema: PropSchema, hash: Blake3Hash) -> Result<CompiledTemplate, TemplateError>;
-}
-impl TemplateCompilerOps for TemplateCompiler {
-  fn check_source_size(&self, source: &str) -> Result<(), TemplateError> {
+impl TemplateCompiler {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn compile(&self, source: &str) -> Result<CompiledTemplate, TemplateError> {
+    self.compile_with_props(source, PropSchema::new())
+  }
+  pub fn compile_with_props(&self, source: &str, prop_schema: PropSchema) -> Result<CompiledTemplate, TemplateError> {
+    self.check_source_size(source)?;
+    let hash = compute_template_hash(source, &prop_schema);
+    self.compile_with_props_and_hash(source, prop_schema, hash)
+  }
+  pub(crate) fn check_source_size(&self, source: &str) -> Result<(), TemplateError> {
     (source.len() <= self.max_source_bytes)
       .then_some(())
       .ok_or_else(|| TemplateError::parse(format!("template source size ({} bytes) exceeds maximum limit ({} bytes)", source.len(), self.max_source_bytes), SourceSpan::new(1, 1, 0)))
   }
-  fn compile_with_props_and_hash(&self, source: &str, prop_schema: PropSchema, hash: Blake3Hash) -> Result<CompiledTemplate, TemplateError> {
+  pub(crate) fn compile_with_props_and_hash(&self, source: &str, prop_schema: PropSchema, hash: Blake3Hash) -> Result<CompiledTemplate, TemplateError> {
     let (fm_src, _, body_offset) = split_frontmatter_with_offset(source)?;
     let mut line_starts = Vec::with_capacity((source.len() / 32).clamp(8, 256));
     line_starts.push(0usize);
@@ -67,7 +72,7 @@ impl TemplateCompilerOps for TemplateCompiler {
     let mut lower = LowerState { exprs: Vec::with_capacity((source.len() / 32).clamp(8, 128)), scopes: Vec::with_capacity(8), next_slot: 0 };
     let frontmatter = fm_src
       .filter(|(fm, _)| !fm.trim().is_empty())
-      .map(|(fm, fm_off)| fm.compile_frontmatter_into(span_at(&line_starts, source.len(), fm_off), &self.limits, &mut lower.exprs, &mut lower.scopes, &mut lower.next_slot))
+      .map(|(fm, fm_off)| compile_frontmatter_into(fm, span_at(&line_starts, source.len(), fm_off), &self.limits, &mut lower.exprs, &mut lower.scopes, &mut lower.next_slot))
       .transpose()?;
     let fm_slots = lower.next_slot;
     let imports = frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone());
@@ -85,19 +90,6 @@ impl TemplateCompilerOps for TemplateCompiler {
     };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, None)?;
     Ok(CompiledTemplate::from_compiled(hash, frontmatter, prop_schema, imports, lower.exprs, fm_slots, ops))
-  }
-}
-impl TemplateCompiler {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn compile(&self, source: &str) -> Result<CompiledTemplate, TemplateError> {
-    self.compile_with_props(source, PropSchema::new())
-  }
-  pub fn compile_with_props(&self, source: &str, prop_schema: PropSchema) -> Result<CompiledTemplate, TemplateError> {
-    self.check_source_size(source)?;
-    let hash = compute_template_hash(source, &prop_schema);
-    self.compile_with_props_and_hash(source, prop_schema, hash)
   }
 }
 
@@ -121,6 +113,11 @@ fn tag_delim(b: Option<&u8>) -> bool {
 fn is_tag_end(bytes: &[u8], i: usize, end: usize) -> bool {
   let b = bytes[i];
   b == b'>' || (b == b'/' && i + 1 < end && bytes[i + 1] == b'>')
+}
+
+#[inline]
+fn is_template_raw_text_tag(tag: &str) -> bool {
+  is_raw_text_tag(tag) || tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("noscript")
 }
 
 fn push_space(lit: &mut String, need_space: bool) {
@@ -150,7 +147,7 @@ struct Scanner<'a, 'b> {
 impl<'a, 'b> Scanner<'a, 'b> {
   fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
     let scopes = &self.lower.scopes;
-    src.compile_expr_into(sp, self.limits, &mut self.lower.exprs, &|name| scopes.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)))
+    compile_expr_into(src, sp, self.limits, &mut self.lower.exprs, &|name| scopes.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)))
   }
   fn rest(&self) -> &'a str {
     &self.src[self.i..self.end]
@@ -315,7 +312,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 }
                 if nlen > 0 && tag_delim(ab.get(nlen)) {
                   let tag = &after_lt[..nlen];
-                  if matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p') && is_raw_text_tag(tag) {
+                  if matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p') && is_template_raw_text_tag(tag) {
                     self.scan_raw_text_element_known(tag, nlen, &mut ops, &mut lit, named_slots.as_deref_mut())?;
                   } else if let Some(slots) = named_slots.as_deref_mut() {
                     let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
@@ -393,7 +390,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
   fn scan_brace_op(&mut self, mode: BlockMode) -> Result<IrOp, TemplateError> {
     let open = self.i;
     let (raw, sp) = self.read_braced()?;
-    let (t, lead) = raw.trim_with_lead();
+    let (t, lead) = trim_with_lead(raw);
     let t_off = sp.offset + lead;
     if let Some((c, rel)) = strip_kw_rel(t, "#if") {
       self.dive(open, |s| s.scan_if(c, s.sp(t_off + rel), open, mode))
@@ -566,7 +563,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
     if find_closing_brace(&self.src[rs + 1..re]) != Some(re - rs - 2) {
       return Ok(None);
     }
-    let (t, lead) = self.src[rs + 1..re - 1].trim_with_lead();
+    let (t, lead) = trim_with_lead(&self.src[rs + 1..re - 1]);
     if t.starts_with(['#', '@', ':', '/']) {
       return Ok(None);
     }
@@ -654,7 +651,11 @@ impl<'a, 'b> Scanner<'a, 'b> {
         if !has_braces {
           write_sanitized_attr_value(&decode_entities(&src[rs..re]), kind, lit);
         } else {
-          let ctx = if kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
+          let ctx = match kind {
+            SanitizedAttrKind::Url => EscapeContext::UrlAttr,
+            SanitizedAttrKind::Srcset => EscapeContext::SrcsetAttr,
+            SanitizedAttrKind::Style => EscapeContext::StyleAttr,
+          };
           if let Some((expr, span)) = self.try_single_attr_expr(rs, re)? {
             Self::flush_lit(ops, lit);
             ops.push(IrOp::TextExpr { expr, span, context: ctx });
@@ -716,7 +717,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
     let mut branches = vec![(self.compile_lower(cond_src, sp)?, sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?)];
     while self.i < self.end {
       let (tag, tsp) = self.read_braced()?;
-      let (trimmed, lead) = tag.trim_with_lead();
+      let (trimmed, lead) = trim_with_lead(tag);
       match trimmed {
         "/if" => return Ok(IrOp::Conditional { branches, else_ops: Vec::new() }),
         ":else" => return Ok(IrOp::Conditional { branches, else_ops: self.scan_else("/if", open, mode)? }),
@@ -740,7 +741,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
       None => (check_ident(binding.trim(), "item")?, None),
       Some((a, b)) => (check_ident(a.trim(), "item")?, Some(check_ident(b.trim(), "index")?)),
     };
-    let (iter_trimmed, iter_lead) = iter_src.trim_with_lead();
+    let (iter_trimmed, iter_lead) = trim_with_lead(iter_src);
     let iter_sp = self.sp(sp.offset + iter_lead);
     let iterable = self.compile_lower(iter_trimmed, iter_sp)?;
     let saved_scopes = self.lower.scopes.len();
@@ -819,7 +820,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
           ComponentAttrVal::Bool => PropArg::Static(TemplateValue::Bool(true)),
           ComponentAttrVal::Str(s) => PropArg::Static(TemplateValue::String(s.to_owned())),
           ComponentAttrVal::Expr { src: expr_src, offset } => {
-            let (trimmed, lead) = expr_src.trim_with_lead();
+            let (trimmed, lead) = trim_with_lead(expr_src);
             let esp = self.sp(offset + lead);
             PropArg::Expr { expr: self.compile_lower(trimmed, esp)?, span: esp }
           }

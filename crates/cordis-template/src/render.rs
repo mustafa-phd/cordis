@@ -11,17 +11,17 @@ use std::task::{Context, Poll};
 use cordis_core::lock;
 use cordis_integrity::{Blake3Hash, InlineMap};
 use cordis_ssr::{
-  ErrorMode, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_reserved_cordis_attr,
-  is_srcdoc_attr, is_srcset_attr, is_url_attr, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_url_attr,
-  write_escaped_attr, write_escaped_text,
+  ErrorMode, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, find_byte, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr,
+  is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, visit_sanitized_srcset_attr,
+  visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::eval::{EvalEnv, EvalEnvOps, FastVal, FastValOps, Props, SlotTable, SlotTableOps, SlotVal, VmBudget, VmBudgetOps, eval_expr_prog, push_i64_str, run_frontmatter};
+use crate::eval::{EvalEnv, FastVal, Props, SlotTable, SlotVal, VmBudget, eval_expr_prog, push_i64_str, run_frontmatter};
 use crate::ir::{
-  AsyncSlotProducer, CompiledTemplate, CompiledTemplateOps, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, EscapeContext, ExecOp, ExecProgAccess, ExecProgram, FastPropArg, GuardedTarget,
-  HostRegistry, SanitizedAttrKind, VmLimits, WriteCtx,
+  AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, EscapeContext, ExecOp, ExecProgram, FastPropArg, GuardedTarget, HostRegistry, SanitizedAttrKind, VmLimits,
+  WriteCtx,
 };
 
 pub(crate) type ResolvedChildSlot = Option<(Option<Arc<Path>>, Arc<CompiledTemplate>)>;
@@ -95,54 +95,41 @@ pub(crate) struct ScopedComponents {
   hash_to_path: HashPathMap,
   flat_paths: Arc<FlatPaths>,
 }
-pub(crate) trait ScopedComponentsOps: Sized {
-  fn with_root(root: Option<Arc<Path>>) -> Self;
-  fn from_parts(root: Option<Arc<Path>>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self;
-  fn with_patched_hash_paths(&self, updates: impl IntoIterator<Item = (Blake3Hash, Option<Option<Arc<Path>>>)>) -> Self;
-  fn root(&self) -> Option<&Path>;
-  fn scope_map(&self, path: &Path) -> Option<&ScopeMap>;
-  fn contains_scope(&self, path: &Path) -> bool;
-  fn resolve_fallback_path(&self, name: &str, hash: &Blake3Hash) -> Option<&Path>;
-  fn resolve_fallback_arc_path(&self, name: &str, hash: &Blake3Hash) -> Option<Arc<Path>>;
-  fn any_scoped_component(&self, f: impl FnMut(&CompiledTemplate) -> bool) -> bool;
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  fn all_scoped_components(&self, f: impl FnMut(&CompiledTemplate) -> bool) -> bool;
-}
-impl ScopedComponentsOps for ScopedComponents {
-  fn with_root(root: Option<Arc<Path>>) -> Self {
+impl ScopedComponents {
+  pub(crate) fn with_root(root: Option<Arc<Path>>) -> Self {
     Self { root, ..Default::default() }
   }
-  fn from_parts(root: Option<Arc<Path>>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
+  pub(crate) fn from_parts(root: Option<Arc<Path>>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
     Self { root, by_path: Arc::new(by_path), hash_to_path: HashPathMap::from_map(hash_to_path), flat_paths: Arc::new(flat_paths) }
   }
-  fn with_patched_hash_paths(&self, updates: impl IntoIterator<Item = (Blake3Hash, Option<Option<Arc<Path>>>)>) -> Self {
+  pub(crate) fn with_patched_hash_paths(&self, updates: impl IntoIterator<Item = (Blake3Hash, Option<Option<Arc<Path>>>)>) -> Self {
     Self { root: None, by_path: Arc::clone(&self.by_path), hash_to_path: self.hash_to_path.with_patched(updates), flat_paths: Arc::clone(&self.flat_paths) }
   }
   #[inline]
-  fn root(&self) -> Option<&Path> {
+  pub(crate) fn root(&self) -> Option<&Path> {
     self.root.as_deref()
   }
   #[inline]
-  fn scope_map(&self, path: &Path) -> Option<&ScopeMap> {
+  pub(crate) fn scope_map(&self, path: &Path) -> Option<&ScopeMap> {
     self.by_path.get(path)
   }
   #[inline]
-  fn contains_scope(&self, path: &Path) -> bool {
+  pub(crate) fn contains_scope(&self, path: &Path) -> bool {
     self.by_path.contains_key(path)
   }
   #[inline]
-  fn resolve_fallback_path(&self, name: &str, hash: &Blake3Hash) -> Option<&Path> {
+  pub(crate) fn resolve_fallback_path(&self, name: &str, hash: &Blake3Hash) -> Option<&Path> {
     self.flat_paths.get(name).filter(|(h, _)| h == hash).map(|(_, p)| p.as_ref()).or_else(|| self.hash_to_path.get_path(hash))
   }
   #[inline]
-  fn resolve_fallback_arc_path(&self, name: &str, hash: &Blake3Hash) -> Option<Arc<Path>> {
+  pub(crate) fn resolve_fallback_arc_path(&self, name: &str, hash: &Blake3Hash) -> Option<Arc<Path>> {
     self.flat_paths.get(name).filter(|(h, _)| h == hash).map(|(_, p)| Arc::clone(p)).or_else(|| self.hash_to_path.get_arc_path(hash))
   }
-  fn any_scoped_component(&self, mut f: impl FnMut(&CompiledTemplate) -> bool) -> bool {
+  pub(crate) fn any_scoped_component(&self, mut f: impl FnMut(&CompiledTemplate) -> bool) -> bool {
     self.by_path.values().any(|m| m.values().any(|(_, c)| f(c)))
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  fn all_scoped_components(&self, mut f: impl FnMut(&CompiledTemplate) -> bool) -> bool {
+  pub(crate) fn all_scoped_components(&self, mut f: impl FnMut(&CompiledTemplate) -> bool) -> bool {
     self.by_path.values().flat_map(|m| m.values().map(|(_, c)| c)).all(|c| f(c))
   }
 }
@@ -311,6 +298,8 @@ pub(crate) fn classify_html_attr(name: &str) -> AttrPolicy {
     b's' => {
       if is_srcdoc_attr(name) {
         AttrPolicy::Strip
+      } else if name.eq_ignore_ascii_case("style") {
+        AttrPolicy::Sanitize(SanitizedAttrKind::Style)
       } else if is_url_attr(name) {
         AttrPolicy::Sanitize(SanitizedAttrKind::Url)
       } else if is_srcset_attr(name) {
@@ -346,10 +335,204 @@ pub(crate) fn classify_html_attr(name: &str) -> AttrPolicy {
   }
 }
 
+#[derive(Clone, Copy)]
+struct CssTokenMatcher {
+  at: bool,
+  ident_len: u8,
+  wait: u8,
+  ident: [u8; 17],
+}
+impl PartialEq for CssTokenMatcher {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.at == other.at
+      && self.ident_len == other.ident_len
+      && self.wait == other.wait
+      && (self.ident_len == 0 || self.ident_len == u8::MAX || self.ident[..self.ident_len as usize] == other.ident[..other.ident_len as usize])
+  }
+}
+impl Eq for CssTokenMatcher {}
+
+#[inline]
+const fn is_css_ident(c: u8) -> bool {
+  c.is_ascii_alphanumeric() || c == b'-'
+}
+
+impl CssTokenMatcher {
+  const fn new() -> Self {
+    Self { at: false, ident_len: 0, wait: 0, ident: [0; 17] }
+  }
+  #[inline]
+  fn feed(&mut self, c: u8) -> bool {
+    if c == b'@' {
+      (self.at, self.ident_len, self.wait) = (true, 0, 0);
+      return false;
+    }
+    if is_css_ident(c) {
+      self.wait = 0;
+      let n = self.ident_len as usize;
+      if n == 0 && !matches!(c, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v') {
+        self.ident_len = u8::MAX;
+        return false;
+      }
+      if n < self.ident.len() {
+        self.ident[n] = c;
+        let new_len = n + 1;
+        self.ident_len = new_len as u8;
+        return match new_len {
+          6 => self.at && &self.ident[..6] == b"import",
+          7 => self.at && &self.ident[..7] == b"charset",
+          12 => &self.ident[..12] == b"-moz-binding",
+          _ => false,
+        };
+      }
+      self.ident_len = u8::MAX;
+      return false;
+    }
+    self.at = false;
+    if self.wait != 0 {
+      if c == self.wait {
+        return true;
+      }
+      if !c.is_ascii_whitespace() {
+        self.wait = 0;
+      }
+    } else if self.ident_len >= 3 && self.ident_len <= self.ident.len() as u8 {
+      let expected = match self.ident_len {
+        3 if &self.ident[..3] == b"url" => b'(',
+        4 if &self.ident[..4] == b"data" => b':',
+        8 if matches!(&self.ident[..8], b"vbscript" | b"behavior") => b':',
+        9 if &self.ident[..9] == b"image-set" => b'(',
+        10 if &self.ident[..10] == b"javascript" => b':',
+        10 if &self.ident[..10] == b"expression" => b'(',
+        17 if &self.ident[..17] == b"-webkit-image-set" => b'(',
+        _ => 0,
+      };
+      if expected != 0 {
+        if c == expected {
+          return true;
+        }
+        if c.is_ascii_whitespace() {
+          self.wait = expected;
+        }
+      }
+    }
+    self.ident_len = 0;
+    false
+  }
+}
+
+#[inline]
+fn find_css_comment_end(bytes: &[u8]) -> Option<usize> {
+  let mut pos = 0;
+  while let Some(off) = find_byte(b'*', &bytes[pos..]) {
+    let star = pos + off;
+    if bytes.get(star + 1) == Some(&b'/') {
+      return Some(star);
+    }
+    pos = star + 1;
+  }
+  None
+}
+
+fn decode_css_escape(b: &[u8], i: &mut usize) -> Result<Option<u8>, ()> {
+  if matches!(b[*i], b'\n' | b'\r' | b'\x0C') {
+    *i += 1 + usize::from(b[*i] == b'\r' && b.get(*i + 1) == Some(&b'\n'));
+    return Ok(None);
+  }
+  if b[*i] == 0 {
+    return Err(());
+  }
+  if b[*i].is_ascii_hexdigit() {
+    let end = (*i + 6).min(b.len());
+    let mut val = 0u32;
+    while *i < end && b[*i].is_ascii_hexdigit() {
+      let c = b[*i];
+      val = (val << 4) | u32::from(if c.is_ascii_digit() { c - b'0' } else { c.to_ascii_lowercase() - b'a' + 10 });
+      *i += 1;
+    }
+    if b.get(*i).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
+      *i += 1 + usize::from(b[*i] == b'\r' && b.get(*i + 1) == Some(&b'\n'));
+    }
+    return (val != 0).then(|| Some(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF })).ok_or(());
+  }
+  let out = b[*i].to_ascii_lowercase();
+  *i += 1;
+  Ok(Some(out))
+}
+
+fn is_safe_inline_style(css: &str) -> bool {
+  let b = css.as_bytes();
+  let (mut spaced, mut stripped, mut has_comment, mut quote, mut i) = (CssTokenMatcher::new(), CssTokenMatcher::new(), false, 0u8, 0usize);
+  while i < b.len() {
+    let c = b[i];
+    if c == 0 || c == b'<' {
+      return false;
+    }
+    if quote == 0 && c == b'/' && b.get(i + 1) == Some(&b'*') {
+      if !has_comment {
+        (stripped, has_comment) = (spaced, true);
+      }
+      if spaced.feed(b' ') {
+        return false;
+      }
+      if spaced == stripped {
+        has_comment = false;
+      }
+      let Some(end) = find_css_comment_end(&b[i + 2..]) else { return false };
+      if find_byte(0, &b[i + 2..i + 2 + end]).is_some() {
+        return false;
+      }
+      i += end + 4;
+      continue;
+    }
+    if quote != 0 && matches!(c, b'\n' | b'\r' | b'\x0C') {
+      return false;
+    }
+    let ch = if c == b'\\' {
+      i += 1;
+      if i >= b.len() {
+        return quote == 0;
+      }
+      match decode_css_escape(b, &mut i) {
+        Ok(Some(d)) => d,
+        Ok(None) => continue,
+        Err(()) => return false,
+      }
+    } else {
+      if quote == 0 && matches!(c, b'"' | b'\'') {
+        quote = c;
+      } else if quote == c {
+        quote = 0;
+      }
+      i += 1;
+      c.to_ascii_lowercase()
+    };
+    if spaced.feed(ch) {
+      return false;
+    }
+    if has_comment {
+      if stripped.feed(ch) {
+        return false;
+      }
+      if spaced == stripped {
+        has_comment = false;
+      }
+    }
+  }
+  quote == 0
+}
+
 fn visit_sanitized<E>(kind: SanitizedAttrKind, val: &str, emit: &mut impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
   match kind {
     SanitizedAttrKind::Url => visit_sanitized_url_attr(val, emit),
     SanitizedAttrKind::Srcset => visit_sanitized_srcset_attr(val, emit),
+    SanitizedAttrKind::Style => {
+      if !val.is_empty() && is_safe_inline_style(val) {
+        emit(val)?;
+      }
+      Ok(())
+    }
   }
 }
 
@@ -396,6 +579,7 @@ fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegB
     WriteMode::Escaped(EscapeContext::AttrUnquoted) => write_charged(s.len().saturating_add(2), precharged, true, budget, sp, out, |buf| write_escaped_attr(s, buf)),
     WriteMode::Escaped(EscapeContext::UrlAttr) => write_sanitized_charged(s, SanitizedAttrKind::Url, precharged, budget, sp, out),
     WriteMode::Escaped(EscapeContext::SrcsetAttr) => write_sanitized_charged(s, SanitizedAttrKind::Srcset, precharged, budget, sp, out),
+    WriteMode::Escaped(EscapeContext::StyleAttr) => write_sanitized_charged(s, SanitizedAttrKind::Style, precharged, budget, sp, out),
     WriteMode::Raw if !s.is_empty() => {
       budget.charge_extra(s.len(), precharged, sp)?;
       out.buf.push_str(s);
@@ -877,6 +1061,7 @@ impl Eval<'_> {
       WriteCtx::AttrUnquoted => WriteMode::Escaped(EscapeContext::AttrUnquoted),
       WriteCtx::UrlAttr => WriteMode::Escaped(EscapeContext::UrlAttr),
       WriteCtx::SrcsetAttr => WriteMode::Escaped(EscapeContext::SrcsetAttr),
+      WriteCtx::StyleAttr => WriteMode::Escaped(EscapeContext::StyleAttr),
     }
   }
   fn eval_buffered(&mut self, range: (u32, u32), frame: EvalFrame<'_>, out: &OutputBuf<'_>, sp: SourceSpan, raw_attr: bool, bump_depth: bool) -> Result<SegBuf, TemplateError> {
@@ -1192,7 +1377,11 @@ impl Eval<'_> {
           }
           self.budget.charge_fuel(1, SourceSpan::default())?;
           let (kind, parts_start, parts_end, sp) = prog.sanitized(idx);
-          let ctx = if kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
+          let ctx = match kind {
+            SanitizedAttrKind::Url => EscapeContext::UrlAttr,
+            SanitizedAttrKind::Srcset => EscapeContext::SrcsetAttr,
+            SanitizedAttrKind::Style => EscapeContext::StyleAttr,
+          };
           self.with_buffered_str(parts_start, parts_end, frame, out, sp, |e, combined, dst| write_str_mode(combined, e.budget, sp, dst, WriteMode::Escaped(ctx), combined.len()))?;
         }
         ExecOp::GuardedAttr(idx) => {
@@ -1509,15 +1698,8 @@ pub struct TemplateStream {
   #[cfg(not(target_arch = "wasm32"))]
   permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
-pub(crate) trait TemplateStreamOps: Sized {
-  fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_errors: SlotErrorStore) -> Self;
-  #[cfg(not(target_arch = "wasm32"))]
-  fn with_permit(self, permit: tokio::sync::OwnedSemaphorePermit) -> Self;
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  fn map_ssr_err(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> TemplateError;
-}
-impl TemplateStreamOps for TemplateStream {
-  fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_errors: SlotErrorStore) -> Self {
+impl TemplateStream {
+  pub(crate) fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_errors: SlotErrorStore) -> Self {
     Self {
       inner: Some(StreamInner::Ssr(inner)),
       cancel,
@@ -1527,16 +1709,14 @@ impl TemplateStreamOps for TemplateStream {
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
-  fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+  pub(crate) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
     self.permit = Some(permit);
     self
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  fn map_ssr_err(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> TemplateError {
+  pub(crate) fn map_ssr_err(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> TemplateError {
     map_ssr_err_with_slot(e, slot_errors)
   }
-}
-impl TemplateStream {
   fn ready(html: String, cancel: Option<Arc<AtomicBool>>) -> Self {
     Self {
       inner: if html.is_empty() { None } else { Some(StreamInner::Ready(Some(html))) },
