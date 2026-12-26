@@ -3,7 +3,7 @@ use crate::{
   html::{Attrs, Html, document, fragment, h, raw},
   http::format_link_header,
   response::{ErrorMode, RenderOptions, ResponseMeta, await_timeout},
-  sanitize::StrSanitizeExt,
+  sanitize::lower_ascii,
 };
 use cordis_integrity::InlineMap;
 use futures_util::future::{BoxFuture, join_all};
@@ -24,12 +24,6 @@ enum HeadKey {
   Stylesheet(Cow<'static, str>),
   ModulePreload(Cow<'static, str>),
   Preload(Option<Cow<'static, str>>, Cow<'static, str>),
-}
-
-impl HeadKey {
-  const fn emit_once(&self) -> bool {
-    matches!(self, Self::Stylesheet(_) | Self::ModulePreload(_) | Self::Preload(_, _))
-  }
 }
 
 #[inline]
@@ -71,7 +65,7 @@ fn head_key(node: &Html) -> Option<HeadKey> {
           }
         }
         let rel = rel?;
-        match rel.as_ref().lower_ascii(&mut [0; 16])? {
+        match lower_ascii(rel.as_ref(), &mut [0; 16])? {
           b"canonical" => Some(HeadKey::Canonical),
           b"stylesheet" => Some(HeadKey::Stylesheet(href?.clone())),
           b"modulepreload" => Some(HeadKey::ModulePreload(href?.clone())),
@@ -157,28 +151,20 @@ pub(crate) struct AttrCollector {
   index: Option<Box<InlineMap<Cow<'static, str>, usize>>>,
 }
 
-pub(crate) trait AttrCollectorOps {
-  fn is_empty(&self) -> bool;
-  fn as_slice(&self) -> &[(Cow<'static, str>, Cow<'static, str>)];
-  fn into_attrs(self) -> Attrs;
-  fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>);
-  fn extend_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>);
-}
-
-impl AttrCollectorOps for AttrCollector {
+impl AttrCollector {
   #[inline]
-  fn is_empty(&self) -> bool {
+  pub(crate) fn is_empty(&self) -> bool {
     self.entries.is_empty()
   }
   #[inline]
-  fn as_slice(&self) -> &[(Cow<'static, str>, Cow<'static, str>)] {
+  pub(crate) fn as_slice(&self) -> &[(Cow<'static, str>, Cow<'static, str>)] {
     &self.entries
   }
   #[inline]
-  fn into_attrs(self) -> Attrs {
+  pub(crate) fn into_attrs(self) -> Attrs {
     self.entries
   }
-  fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
+  pub(crate) fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
     let key = cow_lower(k);
     if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {
       if key.as_ref() == "class" {
@@ -204,7 +190,7 @@ impl AttrCollectorOps for AttrCollector {
     self.index.get_or_insert_with(Default::default).insert_if_absent(key.clone(), idx);
     self.entries.push((key, v));
   }
-  fn extend_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
+  pub(crate) fn extend_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
     for (k, v) in attrs {
       self.push(k, v);
     }
@@ -228,37 +214,24 @@ pub(crate) struct HeadCollector {
   body_attrs: AttrCollector,
 }
 
-pub(crate) trait HeadCollectorOps {
-  fn into_nodes(self) -> Vec<Html>;
-  fn take_nodes(&mut self) -> Vec<Html>;
-  fn extend_html_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>);
-  fn extend_body_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>);
-  fn extend(&mut self, items: impl IntoIterator<Item = Html>);
-  fn take_root_attrs(&mut self) -> (AttrCollector, AttrCollector);
-  fn drain_keys(self, em: &mut HeadKeySet, keys: &mut HeadKeySet) -> Vec<Html>;
-  fn record_keys(self, em: &mut HeadKeySet, keys: &mut HeadKeySet);
-  fn filter_emit_once(self, em: &mut HeadKeySet) -> Vec<Html>;
-  fn filter_resolved(node: Html, seen: &mut HeadKeySet, em: &mut HeadKeySet) -> Html;
-}
-
-impl HeadCollectorOps for HeadCollector {
+impl HeadCollector {
   #[inline]
-  fn into_nodes(self) -> Vec<Html> {
+  pub(crate) fn into_nodes(self) -> Vec<Html> {
     self.nodes
   }
   #[inline]
-  fn take_nodes(&mut self) -> Vec<Html> {
+  pub(crate) fn take_nodes(&mut self) -> Vec<Html> {
     std::mem::take(&mut self.nodes)
   }
   #[inline]
-  fn extend_html_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
+  pub(crate) fn extend_html_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
     self.html_attrs.extend_attrs(attrs);
   }
   #[inline]
-  fn extend_body_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
+  pub(crate) fn extend_body_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
     self.body_attrs.extend_attrs(attrs);
   }
-  fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
+  pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
     let mut stack: Vec<(usize, Html)> = Vec::new();
     for mut root in items {
       match &mut root {
@@ -282,29 +255,24 @@ impl HeadCollectorOps for HeadCollector {
       }
     }
   }
-  fn take_root_attrs(&mut self) -> (AttrCollector, AttrCollector) {
+  pub(crate) fn take_root_attrs(&mut self) -> (AttrCollector, AttrCollector) {
     (std::mem::take(&mut self.html_attrs), std::mem::take(&mut self.body_attrs))
   }
-  fn drain_keys(self, em: &mut HeadKeySet, keys: &mut HeadKeySet) -> Vec<Html> {
-    self.retain_new(keys, em)
+  pub(crate) fn drain_keys(self, keys: &mut HeadKeySet) -> Vec<Html> {
+    self.retain_new(keys)
   }
-  fn record_keys(self, em: &mut HeadKeySet, keys: &mut HeadKeySet) {
+  pub(crate) fn record_keys(self, keys: &mut HeadKeySet) {
     if let Some(map) = self.keys {
       map.for_each(|k, _| {
-        if keys.insert(k.clone()) && k.emit_once() {
-          em.insert(k);
-        }
+        keys.insert(k);
       });
     }
   }
-  fn filter_emit_once(self, em: &mut HeadKeySet) -> Vec<Html> {
-    self.retain_by(|k| !k.emit_once() || em.insert(k))
-  }
-  fn filter_resolved(node: Html, seen: &mut HeadKeySet, em: &mut HeadKeySet) -> Html {
+  pub(crate) fn filter_resolved(node: Html, seen: &mut HeadKeySet) -> Html {
     let mut hc = Self::default();
     hc.extend([node]);
     let (html_attrs, body_attrs) = hc.take_root_attrs();
-    let mut kept = hc.retain_new(seen, em);
+    let mut kept = hc.retain_new(seen);
     if !html_attrs.is_empty() {
       kept.push(Html::HtmlAttrs(html_attrs.into_attrs()));
     }
@@ -317,9 +285,6 @@ impl HeadCollectorOps for HeadCollector {
       _ => Html::Fragment(kept),
     }
   }
-}
-
-impl HeadCollector {
   #[inline]
   fn push_leaf(&mut self, n: Html) {
     if self.nodes.len() >= DEFAULT_MAX_HEAD_ELEMENTS {
@@ -343,22 +308,11 @@ impl HeadCollector {
     }
     self.nodes
   }
-  fn retain_new(self, seen: &mut HeadKeySet, em: &mut HeadKeySet) -> Vec<Html> {
-    self.retain_by(|k| {
-      if !seen.insert(k.clone()) {
-        return false;
-      }
-      if k.emit_once() {
-        em.insert(k);
-      }
-      true
-    })
-  }
-  fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
+  fn retain_new(mut self, seen: &mut HeadKeySet) -> Vec<Html> {
     let mut drop_idx: Option<Vec<bool>> = None;
     if let Some(map) = self.keys {
       map.for_each(|k, i| {
-        if !keep(k) {
+        if !seen.insert(k) {
           drop_idx.get_or_insert_with(|| vec![false; self.nodes.len()])[i] = true;
         }
       });

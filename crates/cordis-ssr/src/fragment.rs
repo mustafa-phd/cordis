@@ -124,7 +124,7 @@ mod runtime_ext {
     error::SsrError,
     escape::{write_attr, write_escaped_style},
     html::{Attrs, Html, IntoHtml, fragment, style},
-    sanitize::{StrSanitizeExt, is_void_tag, visit_safe_head_element},
+    sanitize::{allowlisted_fragment_tag, is_allowed_fragment_attr_pair, is_void_tag, visit_safe_head_element},
   };
   use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
   use serde::de::DeserializeOwned;
@@ -174,7 +174,7 @@ mod runtime_ext {
         ConvFrame::Enter(mut node) => match &mut node {
           HtmlNode::Text(s) => out.push(Html::Text(std::mem::take(s).into())),
           HtmlNode::Element { tag, attrs, children } => {
-            let Some(canonical_tag) = tag.allowlisted_fragment_tag() else {
+            let Some(canonical_tag) = allowlisted_fragment_tag(tag) else {
               out.push(Html::Empty);
               continue;
             };
@@ -204,7 +204,7 @@ mod runtime_ext {
     }
     let mut out = Vec::with_capacity(attrs.len());
     for (k, v) in attrs {
-      if k.is_allowed_fragment_attr_pair(&v) {
+      if is_allowed_fragment_attr_pair(&k, &v) {
         let key = if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k };
         out.push((Cow::Owned(key), Cow::Owned(v)));
       }
@@ -219,7 +219,7 @@ mod runtime_ext {
     match &mut node {
       HtmlNode::Text(s) => Html::Text(std::mem::take(s).into()),
       HtmlNode::Element { tag, attrs, children } => {
-        let Some(canonical_tag) = tag.allowlisted_fragment_tag() else {
+        let Some(canonical_tag) = allowlisted_fragment_tag(tag) else {
           return Html::Empty;
         };
         let clean_attrs = clean_fragment_attrs(std::mem::take(attrs));

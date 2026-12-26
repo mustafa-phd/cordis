@@ -1,6 +1,6 @@
 use crate::{
   error::SsrError,
-  http::{is_valid_http_field_value, is_valid_http_token},
+  http::{is_html_limited_bot, is_valid_http_field_value, is_valid_http_token},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -106,6 +106,15 @@ pub enum StreamingMode {
   #[default]
   OutOfOrder,
   InOrder,
+}
+
+impl StreamingMode {
+  /// Returns [`StreamingMode::InOrder`] for HTML-limited search crawlers and social/link-preview bots,
+  /// or [`StreamingMode::OutOfOrder`] for interactive browsers.
+  #[inline]
+  pub fn for_user_agent(user_agent: Option<&str>) -> Self {
+    if user_agent.is_some_and(is_html_limited_bot) { Self::InOrder } else { Self::OutOfOrder }
+  }
 }
 
 type HeaderEntry = (u64, bool, String, String);
@@ -422,6 +431,19 @@ impl RenderOptions {
   pub fn with_error_fallback(mut self, f: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
     self.error_fallback = Some(Arc::new(f));
     self
+  }
+  /// Switches `streaming_mode` to [`StreamingMode::InOrder`] when `user_agent` identifies
+  /// an HTML-limited search crawler or social/link-preview bot, preserving the configured
+  /// `streaming_mode` otherwise.
+  pub fn with_user_agent(mut self, user_agent: Option<&str>) -> Self {
+    self.streaming_mode = self.resolve_streaming_mode(user_agent);
+    self
+  }
+  /// Resolves the effective [`StreamingMode`] for a request `User-Agent`, switching HTML-limited
+  /// crawlers and link-preview bots to [`StreamingMode::InOrder`].
+  #[inline]
+  pub fn resolve_streaming_mode(&self, user_agent: Option<&str>) -> StreamingMode {
+    if user_agent.is_some_and(is_html_limited_bot) { StreamingMode::InOrder } else { self.streaming_mode }
   }
   /// Applies response status, recorded headers (sealing `ResponseMeta`), CSP nonce header, and security defaults.
   pub fn apply_response_headers(&self, mut set_status: impl FnMut(u16), mut has_header: impl FnMut(&str) -> bool, mut set_header: impl FnMut(&str, &str), mut append_header: impl FnMut(&str, &str)) {
