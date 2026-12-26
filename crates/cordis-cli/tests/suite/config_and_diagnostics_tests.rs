@@ -3268,3 +3268,58 @@ fn run_check_validates_declarative_wasi_http_routes() {
   assert!(!report.diagnostics.iter().any(|d| d.path.as_deref() == Some("./disabled_bad.wasm")), "disabled plugin routes must be skipped, got: {:?}", report.diagnostics);
   assert!(!report.diagnostics.iter().any(|d| d.path.as_deref() == Some("./good_routes.wasm")), "valid routes must not produce diagnostics, got: {:?}", report.diagnostics);
 }
+
+#[test]
+fn check_and_doctor_validate_declarative_wasm_manifests_and_intercepts() {
+  let dir = TestProject::new("check-doctor-wasm-manifest-validation");
+  for name in ["bad_profile.wasm", "bad_limits.wasm", "bad_wasi.wasm", "bad_intercept.wasm", "good_manifest.wasm"] {
+    dir.write_file(name, b"\x00asm\x0d\x00\x01\x00");
+  }
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    r#"
+- id: bad-profile
+  name: ./bad_profile.wasm
+  profile: nonexistent_profile
+- id: bad-limits
+  name: ./bad_limits.wasm
+  limits:
+    max_memory_bytes: -1
+- id: bad-wasi
+  name: ./bad_wasi.wasm
+  wasi:
+    stdio_mode: invalid_mode
+- id: bad-intercept
+  name: ./bad_intercept.wasm
+  intercept:
+    "std:fs":
+      permissions: bogus_perm
+- id: good-manifest
+  name: ./good_manifest.wasm
+  profile: minimal
+  limits:
+    max_memory_bytes: 1048576
+  wasi:
+    stdio_mode: drop
+"#,
+  );
+
+  let check_rep = cordis_cli::run_check(
+    &cordis_cli::CheckOptions { path: cfg_path.to_string_lossy().into_owned(), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None },
+    Some(&BTreeMap::new()),
+  );
+  assert!(!check_rep.is_ok(), "invalid declarative WASM manifests must fail check");
+  for bad in ["./bad_profile.wasm", "./bad_limits.wasm", "./bad_wasi.wasm", "./bad_intercept.wasm"] {
+    assert!(check_rep.diagnostics.iter().any(|d| d.kind == "invalid_config" && d.path.as_deref() == Some(bad)), "expected invalid_config diagnostic for {bad}, got: {:?}", check_rep.diagnostics);
+  }
+  assert!(!check_rep.diagnostics.iter().any(|d| d.path.as_deref() == Some("./good_manifest.wasm")), "valid manifest must pass check, got: {:?}", check_rep.diagnostics);
+
+  let doc_rep =
+    run_doctor(&DoctorOptions { path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, env: no_env_opts(), ..Default::default() }, Some(&BTreeMap::new()), Some(dir.path()));
+  assert!(doc_rep.has_failures(), "invalid declarative WASM manifests must fail doctor");
+  for bad in ["./bad_profile.wasm", "./bad_limits.wasm", "./bad_wasi.wasm", "./bad_intercept.wasm"] {
+    let expected = format!("manifest:{bad}");
+    assert!(doc_rep.checks.iter().any(|c| c.name == expected && c.status == CheckStatus::Fail), "expected failing doctor check `{expected}`, got: {:?}", doc_rep.checks);
+  }
+  assert!(!doc_rep.checks.iter().any(|c| c.name == "manifest:./good_manifest.wasm"), "valid manifest must not emit failing manifest check, got: {:?}", doc_rep.checks);
+}

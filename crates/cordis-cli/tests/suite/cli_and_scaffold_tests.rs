@@ -1982,3 +1982,44 @@ fn log_level_accepts_per_target_directives_and_rejects_malformed_directives() {
     assert!(err.contains("invalid log level"), "for `{bad}` got: {err}");
   }
 }
+
+#[test]
+fn rust_app_scaffold_disables_postcard_default_features_and_cli_formats_errors_and_check_colors() {
+  let dir = TestProject::new("scaffold-postcard-and-cli-ux");
+  let mut rdr = Cursor::new(Vec::<u8>::new());
+  assert_eq!(
+    run_scaffold_with_args_reader(
+      ScaffoldOptions::default(),
+      CreateArgs { project: Some("app-demo".into()), template: Some("rust-app".into()), yes: true, ..Default::default() },
+      dir.path(),
+      &mut rdr
+    ),
+    0
+  );
+  let cargo_toml = std::fs::read_to_string(dir.path().join("app-demo/Cargo.toml")).expect("read rust-app Cargo.toml");
+  assert!(
+    cargo_toml.contains(r#"postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }"#),
+    "rust-app Cargo.toml must set default-features = false on postcard:\n{cargo_toml}"
+  );
+
+  #[cfg(feature = "builder")]
+  {
+    let bin = env!("CARGO_BIN_EXE_cordis");
+    let run_bin = |args: &[&str]| std::process::Command::new(bin).args(args).output().expect("spawn cordis binary");
+
+    // 1. Startup failure must emit a single error prefix (never `cordis error: cordis error:`).
+    let missing_cfg = dir.path().join("missing.yml");
+    let run_out = run_bin(&["--color", "never", "run", "--in-process", "--no-env", missing_cfg.to_str().unwrap()]);
+    assert!(!run_out.status.success(), "missing config must fail");
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(stderr.contains("cordis error ("), "expected single startup error prefix, got: {stderr}");
+    assert!(!stderr.contains("cordis error: cordis error"), "duplicate error prefix detected: {stderr}");
+
+    // 2. `cordis --color always check` must ANSI-color `FAIL` lines.
+    let bad_cfg = dir.write_file("bad_check.yml", "- id: bad\n  name: ./bad.wasm\n  profile: bogus\n");
+    let check_out = run_bin(&["--color", "always", "check", "--no-env", bad_cfg.to_str().unwrap()]);
+    assert!(!check_out.status.success(), "invalid config must fail check");
+    let check_err = String::from_utf8_lossy(&check_out.stderr);
+    assert!(check_err.contains("\x1b[1;31mFAIL\x1b[0m"), "expected ANSI-colored FAIL in check stderr, got: {check_err:?}");
+  }
+}

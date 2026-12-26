@@ -282,3 +282,104 @@ fn run_perf_benchmarks() {
     black_box(format_doctor_report(black_box(&doctor_report)));
   });
 }
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[test]
+#[ignore]
+fn run_hmr_perf_benchmarks() {
+  use std::path::PathBuf;
+  use std::sync::Arc;
+  use std::time::Instant;
+
+  #[path = "../../../tests/common_temp_dir.rs"]
+  mod common_temp_dir;
+  #[path = "../../../tests/common_wat.rs"]
+  mod common_wat;
+
+  let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+
+  // 1. Template HMR batch reload: 1,000 events across 8 template caches.
+  {
+    let tmp = common_temp_dir::TempDir::new("cordis-cli-hmr-tpl-bench");
+    let mut events = Vec::with_capacity(1_000);
+    let registry = cordis_cli::TemplateServiceRegistry::new();
+    let mut services = Vec::with_capacity(8);
+    let mut dirs = Vec::with_capacity(8);
+    for c in 0..8 {
+      let dir = tmp.create_dir(format!("cache_{c}"));
+      let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+      for f in 0..10 {
+        let rel = format!("page_{f}.cordis");
+        let src = format!("<div class=\"c{c}\"><h1>Page {f}</h1><p>{{{{title}}}}</p></div>");
+        let full = dir.join(&rel);
+        std::fs::write(&full, &src).expect("write template");
+        svc.register_template(&rel, &src).expect("register template");
+      }
+      registry.register_with_root(Arc::clone(&svc), Some(dir.clone()));
+      services.push(svc);
+      dirs.push(dir);
+    }
+    for i in 0..1_000 {
+      let c = i % 8;
+      let f = (i / 8) % 10;
+      events.push((dirs[c].join(format!("page_{f}.cordis")), cordis_fs::WatchEventKind::Modify));
+    }
+
+    let ctx = cordis_core::Context::new();
+    let loader = cordis_package_wasm::WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned);
+    let hmr = cordis_cli::WasmHmr::with_defaults(ctx, loader);
+    hmr.bind_template_registry(&registry);
+
+    // Warmup
+    let touched = rt.block_on(hmr.reload_template_paths_for_test(&events));
+    assert!(touched);
+
+    let iters = 5u32;
+    let start = Instant::now();
+    for _ in 0..iters {
+      let ok = rt.block_on(hmr.reload_template_paths_for_test(black_box(&events)));
+      assert!(ok);
+    }
+    let elapsed = start.elapsed();
+    let per_batch_ms = elapsed.as_secs_f64() * 1_000.0 / f64::from(iters);
+    eprintln!("BENCH hmr_reload_template_paths_1000x8 | iters={iters} | total_ms={:.3} | per_batch_ms={:.3}", elapsed.as_secs_f64() * 1_000.0, per_batch_ms);
+    hmr.dispose();
+  }
+
+  // 2. WASM HMR reload_path (exercises reload_one with sidecar manifest + detached signature).
+  {
+    let tmp = common_temp_dir::TempDir::new("cordis-cli-hmr-wasm-bench");
+    let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
+    let store = cordis_integrity::TrustStore::new().with_key(kp.public_key().clone());
+    let wasm_bytes = common_wat::build_apply_calls_wasm(&[], b"ok", false);
+    let wasm_path: PathBuf = tmp.write_file("bench_plugin.wasm", &wasm_bytes);
+    let manifest = cordis_package_wasm::WasmPluginManifest::new("bench_plugin");
+    let manifest_bytes = cordis_package_wasm::encode_postcard(&manifest).expect("encode manifest");
+    tmp.write_file("bench_plugin.manifest.postcard", &manifest_bytes);
+    let sig_env = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("bench_plugin".into()), Some(&manifest)).expect("sign wasm");
+    let sig_bytes = cordis_package_wasm::encode_wasm_envelope(&sig_env).expect("encode sig");
+    tmp.write_file("bench_plugin.wasm.sig", &sig_bytes);
+
+    let ctx = cordis_core::Context::new();
+    let loader = cordis_package_wasm::WasmPluginLoader::with_defaults().expect("loader").with_trust_store(store).with_trust_policy(cordis_package_wasm::WasmTrustPolicy::Strict);
+    let comp = rt.block_on(loader.load_file(&wasm_path, cordis_package_wasm::ComponentOptions { manifest: Some(manifest.clone()), ..Default::default() })).expect("load wasm");
+    let _fiber = ctx.use_component_with(comp.clone(), Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).expect("mount wasm");
+    let hmr = cordis_cli::WasmHmr::with_defaults(ctx, loader);
+    hmr.register(&wasm_path, comp, manifest, None).expect("register hmr");
+
+    // Warmup
+    let ev = rt.block_on(hmr.reload_path(&wasm_path));
+    assert!(matches!(ev, cordis_cli::ReloadEvent::Reloaded { .. }), "unexpected warmup event: {ev:?}");
+
+    let iters = 30u32;
+    let start = Instant::now();
+    for _ in 0..iters {
+      let ev = rt.block_on(hmr.reload_path(black_box(&wasm_path)));
+      assert!(matches!(ev, cordis_cli::ReloadEvent::Reloaded { .. }), "unexpected event: {ev:?}");
+    }
+    let elapsed = start.elapsed();
+    let per_reload_ms = elapsed.as_secs_f64() * 1_000.0 / f64::from(iters);
+    eprintln!("BENCH hmr_wasm_reload_one_signed_sidecar | iters={iters} | total_ms={:.3} | per_reload_ms={:.3}", elapsed.as_secs_f64() * 1_000.0, per_reload_ms);
+    hmr.dispose();
+  }
+}

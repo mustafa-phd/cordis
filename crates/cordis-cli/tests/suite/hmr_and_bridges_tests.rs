@@ -3323,5 +3323,22 @@ async fn template_hmr_evicts_deleted_nested_files_and_dirs_under_symlinked_root(
   assert!(!hmr.reload_template_paths_for_test(&[(outside_file, cordis_fs::WatchEventKind::Remove)]).await);
   assert!(svc.get_by_path("keep.cordis").is_some());
 
+  // 4. Intermediate directory symlink escaping root and broken symlink must be strictly rejected.
+  let secret_dir = dir.path().join("secret_outside");
+  std::fs::create_dir_all(&secret_dir).unwrap();
+  std::fs::write(secret_dir.join("leak.cordis"), "<p>leaked</p>").unwrap();
+  let escape_link = real_root.join("escape_dir");
+  symlink(&secret_dir, &escape_link).unwrap();
+  let broken_link = real_root.join("broken_dir");
+  symlink(dir.path().join("does_not_exist_dir"), &broken_link).unwrap();
+
+  let escaped_event = symlink_root.join("escape_dir/leak.cordis");
+  assert!(!hmr.reload_template_paths_for_test(&[(escaped_event, cordis_fs::WatchEventKind::Modify)]).await, "intermediate symlink escaping root must be rejected");
+  assert!(svc.get_by_path("escape_dir/leak.cordis").is_none(), "escaped template must never enter TemplateCache");
+
+  let broken_event = symlink_root.join("broken_dir/ghost.cordis");
+  assert!(!hmr.reload_template_paths_for_test(&[(broken_event, cordis_fs::WatchEventKind::Modify)]).await, "broken symlink inside root must be rejected");
+  assert!(svc.get_by_path("broken_dir/ghost.cordis").is_none(), "broken symlink template must never enter TemplateCache");
+
   hmr.dispose();
 }
