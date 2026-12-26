@@ -1713,6 +1713,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       max_decompression_ratio: Some(50),
       proxy: Some(proxy.clone()),
       tls: None,
+      resolve_overrides: Default::default(),
     }
   );
   assert_eq!(HttpConfig::new().with_proxy(proxy.clone()), HttpConfig::new().proxy(proxy));
@@ -2366,3 +2367,65 @@ http_test!(zstd_streaming_eof_drains_buffered_output_and_enforces_limits, {
   assert_err_code(&http2.get("/trunc").send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::DecodeError);
   ctx2.fiber().dispose().await.unwrap();
 });
+
+#[test]
+fn parse_port_bytes_boundary_cases() {
+  use cordis_http::parse_port_bytes;
+  for (raw, exp) in [
+    (b"".as_slice(), None),
+    (b"0", Some(0)),
+    (b"80", Some(80)),
+    (b"443", Some(443)),
+    (b"65535", Some(65535)),
+    (b"65536", None),
+    (b"99999", None),
+    (b"80a", None),
+    (b"+80", None),
+    (b"-1", None),
+    (b" 80", None),
+    (b"80 ", None),
+    (b"/", None),
+    (b":", None),
+    (b"00", Some(0)),
+    (b"00080", Some(80)),
+    (b"000080", Some(80)),
+    (b"065535", Some(65535)),
+    (b"065536", None),
+  ] {
+    assert_eq!(parse_port_bytes(raw), exp, "raw={raw:?}");
+  }
+}
+
+#[test]
+fn http_config_resolve_overrides_validation_merge_and_serialization() {
+  use std::net::SocketAddr;
+  let a1: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+  let a2: SocketAddr = "127.0.0.1:8081".parse().unwrap();
+  let a3: SocketAddr = "[::1]:9090".parse().unwrap();
+
+  let base = HttpConfig::new().resolve("API.Example.COM", a1);
+  assert!(!base.is_empty());
+  assert_eq!(base.resolve_overrides.get("api.example.com"), Some(&vec![a1]));
+  validate_http_config(&base).unwrap();
+
+  let ov = HttpConfig::new().resolve_to_addrs("API.Example.COM", [a2, a3]).resolve("Other.Test", a3);
+  let merged = base.merge(&ov);
+  assert_eq!(merged.resolve_overrides.get("api.example.com"), Some(&vec![a2, a3]));
+  assert_eq!(merged.resolve_overrides.get("other.test"), Some(&vec![a3]));
+  assert_eq!(HttpConfig::merge_all([&base, &ov]), merged);
+
+  assert!(validate_http_config(&HttpConfig::new().resolve("", a1)).is_err());
+  assert!(validate_http_config(&HttpConfig::new().resolve("   ", a1)).is_err());
+  assert!(validate_http_config(&HttpConfig::new().resolve_to_addrs("empty.test", [])).is_err());
+
+  let pc_rt: HttpConfig = from_postcard_bytes(&to_postcard_bytes(&merged).unwrap()).unwrap();
+  assert_eq!(pc_rt, merged);
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+  {
+    let jv = serde_json::to_value(&merged).unwrap();
+    assert!(cordis_http::config_schema().validate(&crate::common::json_to_cv(&jv)).is_ok());
+    let json_rt: HttpConfig = serde_json::from_value(jv).unwrap();
+    assert_eq!(json_rt, merged);
+  }
+}

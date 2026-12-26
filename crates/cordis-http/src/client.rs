@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -87,6 +88,7 @@ struct CompiledConfig {
   retry_policy: Option<Arc<ResolvedRetryPolicy>>,
   tls: Option<Arc<HttpTlsConfig>>,
   proxy: Option<Arc<CompiledProxy>>,
+  resolve_overrides: Option<Arc<HashMap<String, Vec<SocketAddr>>>>,
 }
 impl CompiledConfig {
   fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
@@ -103,7 +105,8 @@ impl CompiledConfig {
     }
     let retry_policy = config.retry.as_ref().filter(|r| r.max_retries.unwrap_or(0) > 0).map(|r| Arc::new(resolve_retry_policy(r)));
     let tls = config.tls.clone().map(Arc::new);
-    Ok(Arc::new(Self { config, parsed_base_url, headers_raw, headers_auto_dec, auto_dec, retry_policy, tls, proxy }))
+    let resolve_overrides = (!config.resolve_overrides.is_empty()).then(|| Arc::new(config.resolve_overrides.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect()));
+    Ok(Arc::new(Self { config, parsed_base_url, headers_raw, headers_auto_dec, auto_dec, retry_policy, tls, proxy, resolve_overrides }))
   }
 }
 
@@ -165,6 +168,7 @@ struct HopPolicy {
 
 struct HopCtx {
   proxy: Option<Arc<CompiledProxy>>,
+  resolve_overrides: Option<Arc<HashMap<String, Vec<SocketAddr>>>>,
   on_redirect: Option<RedirectHook>,
   policy: HopPolicy,
 }
@@ -231,7 +235,7 @@ impl Http {
   }
 
   fn resolve_fast_overlay(base: &CompiledConfig, ov: &HttpConfig) -> Result<Option<(HttpHeaders, bool)>, HttpError> {
-    bail_if!(ov.base_url.is_some() || ov.proxy.is_some() || ov.tls.is_some() || ov.retry.is_some(), Ok(None));
+    bail_if!(ov.base_url.is_some() || ov.proxy.is_some() || ov.tls.is_some() || ov.retry.is_some() || !ov.resolve_overrides.is_empty(), Ok(None));
     let touches = ov.headers.validate_for_overlay().map_err(|(name, msg)| HttpError::config_error(format!("headers.{name}: {msg}")))?;
     let eff_auto_dec = ov.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
     if eff_auto_dec == base.config.effective_auto_decompress() {
@@ -377,7 +381,7 @@ impl Http {
       tls: base_compiled.tls.clone(),
       proxy: None,
     });
-    let hop_ctx = HopCtx { proxy: base_compiled.proxy.clone(), on_redirect: req_cfg.on_redirect.take(), policy };
+    let hop_ctx = HopCtx { proxy: base_compiled.proxy.clone(), resolve_overrides: base_compiled.resolve_overrides.clone(), on_redirect: req_cfg.on_redirect.take(), policy };
     let run_attempts = async {
       let mut attempt = 0u32;
       loop {
@@ -426,7 +430,11 @@ impl Http {
       return self.run_fetch_hops(Cow::Borrowed(initial_url), HopState::Owned(base_init), hop_ctx).await;
     }
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: eff.clone() });
-    let (p_in, http, ctx_c) = (Arc::clone(&payload), self.clone(), Arc::new(HopCtx { proxy: hop_ctx.proxy.clone(), on_redirect: hop_ctx.on_redirect.clone(), policy: hop_ctx.policy }));
+    let (p_in, http, ctx_c) = (
+      Arc::clone(&payload),
+      self.clone(),
+      Arc::new(HopCtx { proxy: hop_ctx.proxy.clone(), resolve_overrides: hop_ctx.resolve_overrides.clone(), on_redirect: hop_ctx.on_redirect.clone(), policy: hop_ctx.policy }),
+    );
     self
       .ctx
       .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), HopState::Owned(p_in.take_init()), &ctx_c).await) }))
@@ -474,6 +482,16 @@ impl Http {
       };
       hop_init.signal = hop_sig.clone();
       hop_init.proxy = custom_proxy.clone().or_else(|| hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(cur_url.as_ref())));
+      if hop_init.pinned_addrs.is_none()
+        && let Some(overrides) = hop_ctx.resolve_overrides.as_deref()
+        && let Some(host) = cur_url.host_str()
+      {
+        let addrs = if host.bytes().any(|b| b.is_ascii_uppercase()) { overrides.get(host.to_ascii_lowercase().as_str()) } else { overrides.get(host) };
+        if let Some(addrs) = addrs {
+          let default_port = cur_url.port_or_known_default().unwrap_or(80);
+          hop_init.pinned_addrs = Some(addrs.iter().map(|&sa| if sa.port() == 0 { SocketAddr::new(sa.ip(), default_port) } else { sa }).collect());
+        }
+      }
       let resp = self.shared.transport.fetch(cur_url.as_ref().clone(), hop_init).await?;
       if is_redirect_response(&resp) {
         let mut owned_init = init.into_owned();

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -112,6 +113,8 @@ pub struct HttpConfig {
   pub block_private_ips: Option<bool>,
   pub allow_loopback: Option<bool>,
   pub https_only: Option<bool>,
+  #[serde(default)]
+  pub resolve_overrides: HashMap<String, Vec<SocketAddr>>,
 }
 impl fmt::Debug for HttpConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -150,6 +153,20 @@ impl HttpConfig {
     self.proxy(proxy)
   }
 
+  pub fn resolve(mut self, host: impl Into<String>, addr: SocketAddr) -> Self {
+    let mut host = host.into();
+    host.make_ascii_lowercase();
+    self.resolve_overrides.insert(host, vec![addr]);
+    self
+  }
+
+  pub fn resolve_to_addrs(mut self, host: impl Into<String>, addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
+    let mut host = host.into();
+    host.make_ascii_lowercase();
+    self.resolve_overrides.insert(host, addrs.into_iter().collect());
+    self
+  }
+
   #[inline]
   pub fn is_empty(&self) -> bool {
     self.headers.is_empty()
@@ -172,6 +189,7 @@ impl HttpConfig {
       && self.block_private_ips.is_none()
       && self.allow_loopback.is_none()
       && self.https_only.is_none()
+      && self.resolve_overrides.is_empty()
   }
 
   pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self {
@@ -208,6 +226,11 @@ impl HttpConfig {
       }
       if let Some(ref o) = ov.retry {
         retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o)));
+      }
+      if !ov.resolve_overrides.is_empty() {
+        for (host, addrs) in &ov.resolve_overrides {
+          acc.resolve_overrides.insert(host.to_ascii_lowercase(), addrs.clone());
+        }
       }
     }
     (acc.base_url, acc.tls, acc.proxy, acc.retry) = (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), retry);
@@ -270,6 +293,11 @@ impl HttpConfig {
     }
     if let Some(ref o) = ov.retry {
       out.retry = Some(out.retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o)));
+    }
+    if !ov.resolve_overrides.is_empty() {
+      for (host, addrs) in &ov.resolve_overrides {
+        out.resolve_overrides.insert(host.to_ascii_lowercase(), addrs.clone());
+      }
     }
     out
   }
@@ -418,6 +446,10 @@ pub(crate) fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(Optio
   }
   if let Some(r) = &config.retry {
     validate_retry_config(r)?;
+  }
+  for (host, addrs) in &config.resolve_overrides {
+    ensure!(!host.trim().is_empty(), ve("resolve_overrides".into(), "resolve override hostname must not be empty"));
+    ensure!(!addrs.is_empty(), ve(format!("resolve_overrides.{host}"), "resolve override address list must not be empty"));
   }
   let compiled_proxy = config
     .proxy
