@@ -29,7 +29,7 @@ fn with_ascii_lower<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
   let owned = name.to_ascii_lowercase();
   f(&owned)
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum HttpHeadersStorage {
   Inline(Vec<(String, String)>),
   Indexed(BTreeMap<String, Vec<String>>),
@@ -37,11 +37,41 @@ enum HttpHeadersStorage {
 /// `#![no_std]` HTTP header map that stays inline for small header sets (`<= 8`) and promotes to
 /// a case-insensitive `BTreeMap` index for larger sets, while serializing as a `(String, String)`
 /// sequence for full postcard wire compatibility.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct HttpHeaders {
   storage: HttpHeadersStorage,
   len: usize,
 }
+fn inline_eq_indexed(entries: &[(String, String)], map: &BTreeMap<String, Vec<String>>) -> bool {
+  for (idx, (k, _)) in entries.iter().enumerate() {
+    when!(entries[..idx].iter().any(|(prev_k, _)| prev_k.eq_ignore_ascii_case(k)) => continue);
+    let_or!(Some(map_vals) = with_ascii_lower(k, |lower| map.get(lower)) => return false);
+    let inline_vals = entries[idx..].iter().filter(|(ek, _)| ek.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+    bail_if!(!inline_vals.eq(map_vals.iter().map(String::as_str)), false);
+  }
+  true
+}
+fn inline_eq_inline(a: &[(String, String)], b: &[(String, String)]) -> bool {
+  for (idx, (k, _)) in a.iter().enumerate() {
+    when!(a[..idx].iter().any(|(prev_k, _)| prev_k.eq_ignore_ascii_case(k)) => continue);
+    let a_vals = a[idx..].iter().filter(|(ak, _)| ak.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+    let b_vals = b.iter().filter(|(bk, _)| bk.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+    bail_if!(!a_vals.eq(b_vals), false);
+  }
+  true
+}
+impl PartialEq for HttpHeaders {
+  fn eq(&self, other: &Self) -> bool {
+    bail_if!(self.len != other.len, false);
+    bail_if!(self.len == 0, true);
+    match (&self.storage, &other.storage) {
+      (HttpHeadersStorage::Indexed(a), HttpHeadersStorage::Indexed(b)) => a == b,
+      (HttpHeadersStorage::Inline(a), HttpHeadersStorage::Indexed(b)) | (HttpHeadersStorage::Indexed(b), HttpHeadersStorage::Inline(a)) => inline_eq_indexed(a, b),
+      (HttpHeadersStorage::Inline(a), HttpHeadersStorage::Inline(b)) => inline_eq_inline(a, b),
+    }
+  }
+}
+impl Eq for HttpHeaders {}
 impl_default!(HttpHeaders => Self::new());
 impl HttpHeaders {
   methods! { pub const fn new() -> Self => Self { storage: HttpHeadersStorage::Inline(Vec::new()), len: 0 }; }

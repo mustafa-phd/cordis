@@ -1334,17 +1334,22 @@ async fn template_bridge_enforces_inject_ceiling_and_scoped_render() {
 #[cfg(feature = "bridge-ssr")]
 #[tokio::test]
 async fn ssr_bridge_collect_head_elements_enforces_trust_tier_filtering() {
+  use cordis_ssr::IntoHtml;
   let mixed = vec![
     SsrHeadElement::Style("body { background: url(https://evil.example/exfil); }".into()),
     SsrHeadElement::HttpEquiv { http_equiv: "refresh".into(), content: "0;url=https://evil.example".into() },
     SsrHeadElement::Charset("utf-7".into()),
     SsrHeadElement::Meta { name: "referrer".into(), content: "unsafe-url".into() },
     SsrHeadElement::Meta { name: "content-security-policy".into(), content: "default-src *".into() },
+    SsrHeadElement::Meta { name: "x-custom-meta".into(), content: "blocked".into() },
     SsrHeadElement::Meta { name: "description".into(), content: "safe description".into() },
     SsrHeadElement::PropertyMeta { property: "og:title".into(), content: "Safe OG".into() },
     SsrHeadElement::PropertyMeta { property: "evil:prop".into(), content: "blocked".into() },
     SsrHeadElement::Link { rel: "stylesheet".into(), href: "https://evil.example/a.css".into() },
     SsrHeadElement::Link { rel: "stylesheet".into(), href: "/assets/app.css".into() },
+    SsrHeadElement::Link { rel: "manifest".into(), href: "/manifest.json".into() },
+    SsrHeadElement::Link { rel: "canonical".into(), href: "/docs".into() },
+    SsrHeadElement::Link { rel: "icon".into(), href: "/favicon.ico".into() },
     SsrHeadElement::Preload { href: "https://evil.example/x.js".into(), as_type: "script".into(), crossorigin: Some("anonymous".into()) },
     SsrHeadElement::Preload { href: "/assets/hero.png".into(), as_type: "image".into(), crossorigin: None },
   ];
@@ -1357,15 +1362,21 @@ async fn ssr_bridge_collect_head_elements_enforces_trust_tier_filtering() {
   let u_caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_plugin_handle(slot_u);
   assert!(!u_caller.is_trusted());
   ssr_rpc_service(u_bridge.clone()).call_with_context(&u_caller, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: 0, event_name: "head".into() }).unwrap()).await.unwrap();
+  let collected = u_bridge.collect_head_elements("/", "Home").await;
   assert_eq!(
-    u_bridge.collect_head_elements("/", "Home").await,
+    collected,
     vec![
       SsrHeadElement::Meta { name: "description".into(), content: "safe description".into() },
       SsrHeadElement::PropertyMeta { property: "og:title".into(), content: "Safe OG".into() },
-      SsrHeadElement::Link { rel: "stylesheet".into(), href: "/assets/app.css".into() },
+      SsrHeadElement::Link { rel: "canonical".into(), href: "/docs".into() },
+      SsrHeadElement::Link { rel: "icon".into(), href: "/favicon.ico".into() },
       SsrHeadElement::Preload { href: "/assets/hero.png".into(), as_type: "image".into(), crossorigin: None },
     ]
   );
+  for el in &collected {
+    assert!(!SsrBridge::render_head_elements(std::slice::from_ref(el)).is_empty(), "collected head element must render non-empty via SsrBridge: {el:?}");
+    assert!(!matches!(el.clone().into_html(), cordis_ssr::Html::Empty), "collected head element must render non-empty via IntoHtml: {el:?}");
+  }
   let (t_bridge, slot_t) = (SsrBridge::new(), WasmPluginHandleSlot::new());
   slot_t.set(handle);
   let t_caller = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits).with_trusted(true).with_plugin_handle(slot_t);
@@ -1373,4 +1384,53 @@ async fn ssr_bridge_collect_head_elements_enforces_trust_tier_filtering() {
   ssr_rpc_service(t_bridge.clone()).call_with_context(&t_caller, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: 0, event_name: "head".into() }).unwrap()).await.unwrap();
   assert_eq!(t_bridge.collect_head_elements("/", "Home").await.len(), mixed.len());
   fiber.dispose().await.unwrap();
+}
+#[cfg(all(unix, feature = "bridges"))]
+#[tokio::test]
+async fn fs_rpc_write_paths_reject_leaf_dangling_and_intermediate_symlinks() {
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{MkdirRequest, WriteFileRequest, WriteStreamChunkRequest, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse};
+  let tmp = TempDir::new("fs-write-symlink-confinement");
+  let (sandbox, outside) = (tmp.path().join("sandbox"), tmp.path().join("outside"));
+  std::fs::create_dir_all(sandbox.join("nested")).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  let outside_file = outside.join("target.txt");
+  std::fs::write(&outside_file, b"original-outside").unwrap();
+  symlink(&outside_file, sandbox.join("valid-leaf.txt")).unwrap();
+  symlink(outside.join("dangling-target.txt"), sandbox.join("dangling-leaf.txt")).unwrap();
+  symlink(&outside, sandbox.join("dir-link")).unwrap();
+  symlink(&outside, sandbox.join("nested/inner-link")).unwrap();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let scope = WasmFsScope::new(fs, url::Url::from_directory_path(&sandbox).unwrap()).unwrap();
+  let svc = fs_rpc_service(scope);
+  let caller = WasmRpcCallerContext::host();
+
+  for bad_path in ["valid-leaf.txt", "dangling-leaf.txt", "dir-link/escaped.txt", "nested/inner-link/deep/escaped.txt"] {
+    let wf_err = svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: bad_path.into(), data: b"pwned".to_vec() }).unwrap()).await.unwrap_err();
+    assert!(wf_err.contains("access denied"), "write_file({bad_path}) must be denied, got: {wf_err}");
+    let ws_err = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: bad_path.into() }).unwrap()).await.unwrap_err();
+    assert!(ws_err.contains("access denied"), "write_stream_open({bad_path}) must be denied, got: {ws_err}");
+    for recursive in [false, true] {
+      let mk_err = svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: bad_path.into(), recursive }).unwrap()).await.unwrap_err();
+      assert!(mk_err.contains("access denied"), "mkdir({bad_path}, recursive={recursive}) must be denied, got: {mk_err}");
+    }
+  }
+  assert_eq!(std::fs::read(&outside_file).unwrap(), b"original-outside");
+  assert!(!outside.join("dangling-target.txt").exists());
+  assert!(!outside.join("escaped.txt").exists());
+  assert!(!outside.join("deep").exists());
+
+  // Valid regular writes and nested mkdirs inside sandbox must still succeed.
+  svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "ok-dir".into(), recursive: false }).unwrap()).await.unwrap();
+  svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "ok-nested/a/b".into(), recursive: true }).unwrap()).await.unwrap();
+  svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "ok-nested/a/b/hello.txt".into(), data: b"hello-sandbox".to_vec() }).unwrap()).await.unwrap();
+  assert_eq!(std::fs::read(sandbox.join("ok-nested/a/b/hello.txt")).unwrap(), b"hello-sandbox");
+  let open_bytes = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "ok-dir/streamed.txt".into() }).unwrap()).await.unwrap();
+  let open_resp: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_bytes).unwrap();
+  svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: open_resp.stream_id, chunk: b"streamed-ok".to_vec() }).unwrap()).await.unwrap();
+  svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open_resp.stream_id }).unwrap()).await.unwrap();
+  assert_eq!(std::fs::read(sandbox.join("ok-dir/streamed.txt")).unwrap(), b"streamed-ok");
 }

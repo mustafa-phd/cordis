@@ -795,7 +795,7 @@ async fn wasi_http_enforces_max_host_calls_and_host_call_fuel_cost() {
       ..Default::default()
     },
   );
-  let typed_loader = permissive_loader(WasmResourceLimits { max_host_calls: Some(2), ..Default::default() });
+  let typed_loader = permissive_loader(WasmResourceLimits { max_host_calls: Some(2), ..Default::default() }).with_allowed_outbound_hosts(["http://example.com"]).unwrap();
   let (f_typed, h_typed) = mount_loaded(&ctx, &typed_loader, "http-typed-limit", typed_err_wasm).await.expect("mount typed");
   let fields_trap = h_typed.call_service_bytes("s", "h", b"").await.unwrap_err();
   assert!(fields_trap.to_string().contains("host call limit exceeded"), "expected host call limit trap on fields.append, got: {fields_trap}");
@@ -2362,7 +2362,8 @@ async fn wasi_http_minimal_profile_enforces_host_heap_budget_string_caps_and_hos
       ..Default::default()
     },
   );
-  let (f_caps, h_caps) = mount_loaded(&ctx, &permissive_loader(min_limits.clone()), "string-caps", string_caps_wasm).await.expect("mount string-caps");
+  let (f_caps, h_caps) =
+    mount_loaded(&ctx, &permissive_loader(min_limits.clone()).with_allowed_outbound_hosts(["http://example.com"]).unwrap(), "string-caps", string_caps_wasm).await.expect("mount string-caps");
   let caps_resp = h_caps.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("string-caps ok");
   assert_eq!(caps_resp.body.as_slice(), b"1", "all string cap boundary checks must pass");
   f_caps.dispose().await.expect("dispose string-caps");
@@ -3066,4 +3067,159 @@ cordis_package_sdk::export_streaming_http_handler!(ProxyHandler);
 
   fiber.dispose().await.expect("dispose");
   server_task.await.expect("server task");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_early_outbound_capability_denial_blocks_before_allocation() {
+  use cordis_package_wasm::{OutboundHostMatcher, WasmRpcCallerContext};
+  use std::collections::HashSet;
+  let limits = WasmResourceLimits::default();
+  assert!(WasmRpcCallerContext::host().has_outbound_http_capability());
+  let denied_ctx = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits);
+  assert!(!denied_ctx.has_outbound_http_capability());
+  let allowed_ctx = denied_ctx.with_allowed_outbound_hosts(Arc::new(OutboundHostMatcher::compile(["https://example.com"]).unwrap()));
+  assert!(allowed_ctx.has_outbound_http_capability());
+
+  // Guest calls out-req-new + out-req-body without ever calling outgoing-handler.handle.
+  let alloc_only_wasm = compile_wasi_http_component(
+    "early-outbound-deny",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      imports: &["fields-new", "out-req-new", "out-req-body", "resp-new", "outparam-set"],
+      body: r#"(local $oreq i32) (local.set $oreq (call $out-req-new (call $fields-new))) (call $out-req-body (local.get $oreq) (i32.const 2048)) (call $outparam-set (local.get $out) (i32.const 0) (call $resp-new (call $fields-new)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+  let ctx = Context::new();
+  let (fiber_deny, h_deny) = mount_loaded(&ctx, &default_loader(), "early-deny", alloc_only_wasm.clone()).await.expect("mount deny");
+  let err = h_deny.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("empty allowed_outbound_hosts must fail on HostOutgoingRequest::new");
+  let msg = err.to_string();
+  assert!(msg.contains("HttpRequestDenied") && msg.contains("allowed_outbound_hosts"), "unexpected early denial error: {msg}");
+  fiber_deny.dispose().await.expect("dispose deny");
+
+  let (fiber_ok, h_ok) = mount_loaded(&ctx, &default_loader().with_allowed_outbound_hosts(["https://example.com"]).unwrap(), "early-allow", alloc_only_wasm).await.expect("mount allow");
+  let resp = h_ok.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("allowed plugin may allocate outgoing request");
+  assert_eq!(resp.status, 200);
+  fiber_ok.dispose().await.expect("dispose allow");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_inflight_request_bodies_stay_budgeted_and_reclaim_on_abort() {
+  use cordis_package_wasm::WasmResourceProfile;
+  // Hold up to 5 concurrent connections while the guest fires 5 x 1 MiB buffered POSTs under the 4 MiB Minimal cap.
+  let (hold_auth, release_tx, hold_task) = spawn_holding_server(5).await;
+  let (ok_auth, ok_task) = spawn_body_counter_server("ok").await;
+
+  let build_burst_wasm = |authority: &str, req_count: u32, chunks_per_req: u32, wait_reply: bool| -> Vec<u8> {
+    let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "/upload")"#);
+    let mut imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
+    imports.extend(["out-req-set-method", "out-req-body"]);
+    let tail = if wait_reply {
+      r#"(local.set $poll (call $fut-sub (local.get $fut))) (call $poll-block (local.get $poll)) (call $poll-drop (local.get $poll)) (call $fut-get (local.get $fut) (i32.const 2048)) (local.set $iresp (i32.load (i32.const 2072))) (local.set $status (call $in-resp-status (local.get $iresp))) (call $in-resp-consume (local.get $iresp) (i32.const 2048)) (local.set $ibody (i32.load (i32.const 2052))) (call $in-body-stream (local.get $ibody) (i32.const 2048)) (local.set $istream (i32.load (i32.const 2052))) (call $in-stream-read (local.get $istream) (i64.const 4096) (i32.const 2048)) (local.set $chunk_ptr (i32.load (i32.const 2052))) (local.set $chunk_len (i32.load (i32.const 2056))) (local.set $resp (call $resp-new (call $fields-new))) (drop (call $resp-set-status (local.get $resp) (local.get $status))) (call $resp-body (local.get $resp) (i32.const 2048)) (local.set $obody (i32.load (i32.const 2052))) (call $body-write (local.get $obody) (i32.const 2048)) (local.set $ostream (i32.load (i32.const 2052))) (call $stream-write (local.get $ostream) (local.get $chunk_ptr) (local.get $chunk_len) (i32.const 2048)) (call $stream-drop (local.get $ostream)) (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2048)) (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#
+    } else {
+      r#"(call $outparam-set (local.get $out) (i32.const 0) (call $resp-new (call $fields-new)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#
+    };
+    // 4 KiB payload chunk at offset 16384 (blocking-write-and-flush limit); 256 chunks = 1 MiB per request.
+    let body = format!(
+      r#"(local $r i32) (local $c i32) (local $oreq i32) (local $req_body i32) (local $req_stream i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32) (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+      (memory.fill (i32.const 16384) (i32.const 65) (i32.const 4096))
+      (loop $req_loop
+        (local.set $oreq (call $out-req-new (call $fields-new)))
+        (drop (call $out-req-set-method (local.get $oreq) (i32.const 2) (i32.const 0) (i32.const 0)))
+        (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+        (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+        (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 7)))
+        (call $out-req-body (local.get $oreq) (i32.const 2048))
+        (local.set $req_body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $req_body) (i32.const 2048))
+        (local.set $req_stream (i32.load (i32.const 2052)))
+        (local.set $c (i32.const 0))
+        (loop $chunk_loop
+          (call $stream-write (local.get $req_stream) (i32.const 16384) (i32.const 4096) (i32.const 2048))
+          (local.set $c (i32.add (local.get $c) (i32.const 1)))
+          (br_if $chunk_loop (i32.lt_u (local.get $c) (i32.const {chunks_per_req})))
+        )
+        (call $stream-drop (local.get $req_stream))
+        (call $body-finish (local.get $req_body) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (local.set $fut (i32.load (i32.const 2056)))
+        (local.set $r (i32.add (local.get $r) (i32.const 1)))
+        (br_if $req_loop (i32.lt_u (local.get $r) (i32.const {req_count})))
+      )
+      {tail}"#,
+      auth_len = authority.len(),
+    );
+    compile_wasi_http_component("burst-budget", WasiHttpWatSpec { pages: 2, bump_start: 24576, outgoing_handler: true, data: &data, imports: &imports, body: &body, ..Default::default() })
+  };
+
+  let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Minimal);
+  limits.max_payload_bytes = 1024 * 1024;
+  limits.max_concurrent_instances = Some(1);
+  limits.max_host_calls = Some(10_000);
+  assert_eq!(limits.max_wasi_http_host_bytes, 4 * 1024 * 1024);
+  let ctx = Context::new();
+  let loader = outbound_loader(limits.clone(), [format!("http://{hold_auth}"), format!("http://{ok_auth}")]);
+
+  // 5 x 1 MiB concurrent in-flight buffered POSTs exceed the 4 MiB Minimal budget.
+  let (f_burst, h_burst) = mount_loaded(&ctx, &loader, "burst-exceed", build_burst_wasm(&hold_auth, 5, 256, false)).await.expect("mount burst");
+  let err = h_burst.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("5 x 1 MiB in-flight requests must exceed 4 MiB Minimal budget");
+  assert!(err.to_string().contains("WASI HTTP host heap budget exceeded"), "expected host heap budget trap, got: {err}");
+  f_burst.dispose().await.expect("dispose burst");
+
+  // After aborting/resetting in-flight requests, a normal 1 MiB buffered POST completes cleanly.
+  let (f_ok, h_ok) = mount_loaded(&ctx, &loader, "post-reclaim", build_burst_wasm(&ok_auth, 1, 256, true)).await.expect("mount ok");
+  let resp = h_ok.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("subsequent 1 MiB POST must succeed");
+  assert_eq!((resp.status, resp.body.as_slice()), (200, b"ok:1048576".as_slice()));
+  f_ok.dispose().await.expect("dispose ok");
+
+  let _ = release_tx.send(true);
+  let _ = hold_task.await;
+  ok_task.await.expect("ok server join");
+}
+#[tokio::test]
+async fn wasi_http_captured_response_headers_and_trailers_stay_budgeted_until_finalized() {
+  // Guest creates 2 KiB response headers, sets outparam, finishes body with 1.5 KiB trailers,
+  // and on `/overflow` tries to allocate an extra 1 KiB fields resource (exceeding 4096-byte budget).
+  let wasm = compile_wasi_http_component(
+    "resp-headers-trailers-budget",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 16384,
+      data: r#"(data (i32.const 1024) "x-over") (data (i32.const 1040) "x-hdr") (data (i32.const 1056) "x-trl") (data (i32.const 1072) "x-ext")"#,
+      imports: &["fields-new", "fields-append", "fields-has", "req-headers", "resp-new", "resp-body", "body-finish", "outparam-set"],
+      body: r#"(local $over i32) (local $h i32) (local $t i32) (local $e i32) (local $resp i32) (local $obody i32)
+      (memory.fill (i32.const 4096) (i32.const 97) (i32.const 2048))
+      (local.set $over (call $fields-has (call $req-headers (local.get $req)) (i32.const 1024) (i32.const 6)))
+      (local.set $h (call $fields-new))
+      (call $fields-append (local.get $h) (i32.const 1040) (i32.const 5) (i32.const 4096) (i32.const 2048) (i32.const 2048))
+      (local.set $resp (call $resp-new (local.get $h)))
+      (call $resp-body (local.get $resp) (i32.const 2400))
+      (local.set $obody (i32.load (i32.const 2404)))
+      (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+      (local.set $t (call $fields-new))
+      (call $fields-append (local.get $t) (i32.const 1056) (i32.const 5) (i32.const 4096) (i32.const 1536) (i32.const 2048))
+      (call $body-finish (local.get $obody) (i32.const 1) (local.get $t) (i32.const 2400))
+      (if (local.get $over) (then
+        (local.set $e (call $fields-new))
+        (call $fields-append (local.get $e) (i32.const 1072) (i32.const 5) (i32.const 4096) (i32.const 1024) (i32.const 2048))
+      ))"#,
+      ..Default::default()
+    },
+  );
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { max_wasi_http_host_bytes: 4096, max_concurrent_instances: Some(1), ..Default::default() };
+  let (fiber, handle) = mount_loaded(&ctx, &permissive_loader(limits), "resp-hdr-trl-budget", wasm).await.expect("mount");
+
+  let mut over_req = wasi_get_request("localhost", "/overflow");
+  over_req.headers.push(("x-over".into(), b"1".to_vec()));
+  let err = handle.handle_wasi_http_request(over_req).await.expect_err("captured headers + trailers must remain charged against host heap budget");
+  assert!(err.to_string().contains("WASI HTTP host heap budget exceeded"), "expected host heap budget trap, got: {err}");
+
+  // Repeated normal requests succeed, proving reservations are reclaimed after finalization.
+  for _ in 0..4 {
+    let ok_resp = handle.handle_wasi_http_request(wasi_get_request("localhost", "/ok")).await.expect("within-budget response must succeed");
+    assert_eq!(ok_resp.status, 200);
+    assert!(ok_resp.headers.iter().any(|(k, v)| k == "x-hdr" && v.len() == 2048));
+    assert!(ok_resp.trailers.as_ref().is_some_and(|ts| ts.iter().any(|(k, v)| k == "x-trl" && v.len() == 1536)));
+  }
+  fiber.dispose().await.expect("dispose");
 }

@@ -336,6 +336,80 @@ fn wasi_http_headers_inline_indexed_spill_and_postcard_compat() {
   assert_eq!((&decoded, decoded.get("x-multi"), decoded.get("x-key-8")), (&hdrs, Some("only"), Some("v8")));
 }
 #[test]
+fn wasi_http_headers_logical_equality_across_inline_and_indexed_modes() {
+  use cordis_package_sdk::wasi_http::{HttpHeaders, Request, Response};
+  use cordis_package_sdk::{decode, encode};
+  // 1. Empty Inline vs emptied Indexed (promoted to 9 headers then all removed).
+  let empty_inline = HttpHeaders::new();
+  let mut emptied_indexed = HttpHeaders::new();
+  for i in 0..9 {
+    emptied_indexed.append(format!("X-Tmp-{i}"), format!("v{i}"));
+  }
+  for i in 0..9 {
+    emptied_indexed.remove(&format!("x-tmp-{i}"));
+  }
+  assert!(emptied_indexed.is_empty());
+  assert_eq!(empty_inline, emptied_indexed);
+  assert_eq!(emptied_indexed, empty_inline);
+
+  // 2. Cross-threshold equality after append + remove, with mixed case and different insertion order.
+  let mut indexed = HttpHeaders::new();
+  for i in 0..9 {
+    indexed.append(format!("X-Drop-{i}"), format!("d{i}"));
+  }
+  indexed.append("Content-Type", "text/plain");
+  indexed.append("X-Multi", "first");
+  indexed.append("x-multi", "second");
+  for i in 0..9 {
+    indexed.remove(&format!("x-drop-{i}"));
+  }
+  let mut inline = HttpHeaders::new();
+  inline.append("x-multi", "first");
+  inline.append("CONTENT-TYPE", "text/plain");
+  inline.append("X-MULTI", "second");
+  assert_eq!(inline, indexed);
+  assert_eq!(indexed, inline);
+
+  // 3. Postcard round-trip converts 3-entry Indexed into Inline and stays equal.
+  let decoded: HttpHeaders = decode(&encode(&indexed).expect("encode")).expect("decode");
+  assert_eq!(decoded, indexed);
+  assert_eq!(indexed, decoded);
+  assert_eq!(decoded, inline);
+
+  // 4. Inline vs Inline with different key casing & order.
+  let mut inline_other_order = HttpHeaders::new();
+  inline_other_order.append("content-type", "text/plain");
+  inline_other_order.append("X-Multi", "first");
+  inline_other_order.append("X-Multi", "second");
+  assert_eq!(inline, inline_other_order);
+
+  // 5. Per-key value order and value case sensitivity must be preserved.
+  let mut reversed_vals = HttpHeaders::new();
+  reversed_vals.append("content-type", "text/plain");
+  reversed_vals.append("x-multi", "second");
+  reversed_vals.append("x-multi", "first");
+  assert_ne!(inline, reversed_vals);
+  assert_ne!(indexed, reversed_vals);
+  let mut different_case_val = HttpHeaders::new();
+  different_case_val.append("content-type", "TEXT/PLAIN");
+  different_case_val.append("x-multi", "first");
+  different_case_val.append("x-multi", "second");
+  assert_ne!(inline, different_case_val);
+  assert_ne!(indexed, different_case_val);
+
+  // 6. Request and Response equality propagate logical HttpHeaders equality.
+  let mut req_a = Request::get("https://example.com/a");
+  req_a.headers = inline.clone();
+  let mut req_b = Request::get("https://example.com/a");
+  req_b.headers = indexed.clone();
+  assert_eq!(req_a, req_b);
+  let mut resp_a = Response::text("ok");
+  resp_a.headers = inline;
+  let mut resp_b = Response::text("ok");
+  resp_b.headers = indexed;
+  assert_eq!(resp_a, resp_b);
+}
+#[test]
 fn wasi_http_router_nest_merge_middleware_fallback_and_auto_head() {
   use cordis_package_sdk::wasi_http::Router;
   // 1. Sub-router with scoped middleware, fallback, params, wildcards, and GET/HEAD routes

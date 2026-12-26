@@ -248,6 +248,7 @@ impl WasmRpcCallerContext {
     pub fn check_env_key(&self, k: &str) -> Result<(), String> => self.check_set("env key", k, "allowed_env", |c| &c.allowed_env);
     pub fn check_kv_store(&self, s: &str) -> Result<(), String> => self.check_set("kv store", s, "allowed_kv_stores", |c| &c.allowed_kv_stores);
     #[inline] pub fn is_variable_allowed(&self, k: &str) -> bool => self.capabilities.as_deref().is_none_or(|c| c.allowed_variables.contains(k));
+    #[inline] pub fn has_outbound_http_capability(&self) -> bool => self.capabilities.as_deref().is_none_or(|c| !c.allowed_outbound_hosts().is_empty());
     pub fn check_variable(&self, k: &str) -> Result<(), String> => self.check_set("variable", k, "allowed_variables", |c| &c.allowed_variables);
     pub fn next_event_hops(&self, ev: &str) -> Result<u8, String> => self.active_event_hops().checked_add(1).filter(|&h| h <= self.max_event_hops()).ok_or_else(|| format!("event hop limit exceeded: max {} hops allowed for \"{ev}\"", self.max_event_hops()));
   }

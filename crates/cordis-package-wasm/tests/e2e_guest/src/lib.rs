@@ -2,9 +2,9 @@
 //! End-to-end `cordis:plugin@1.0.0` Component Model guest fixture exercising
 //! `apply`, `on-event`, `on-call`, `dispose`, and the 5 host imports
 //! (`log`, `subscribe`, `emit`, `provide`, `call`) over binary `postcard`.
-use std::cell::RefCell;
 use cordis_package_sdk::{CordisPlugin, HostLogLevel, call, call_raw, decode, emit, emit_raw, encode, export_plugin, log, on, on_dispose, on_raw, provide, rpc};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct E2eConfig {
   pub service_name: String,
