@@ -1271,28 +1271,50 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   assert_failed_contains(sa_bad, &["capability denied"]);
   let (fb_ok, _, _) = mount_active(&ctx, &pp_loader, "plugin-b", wb, Inject::default(), Some(mb), None).await;
   fb_ok.dispose().await.unwrap();
-  // Anti-spoofing: attacker-plugin with manifest naming "plugin-a" must NOT inherit plugin-a's ceiling.
+  // Anti-spoofing: attacker-plugin with manifest naming "plugin-a" must NOT inherit plugin-a's ceiling,
+  // and its runtime component name must remain "attacker-plugin" in both compile+into_component and load_bytes.
+  let spoof_manifest = WasmPluginManifest::new("plugin-a").with_inject(["svc_a"]);
+  assert!(!pp_loader.resolve_manifest_inject_for_plugin(&spoof_manifest, Some("attacker-plugin")).contains("svc_a"), "unsigned mismatched manifest must resolve against host label");
   let c_att = compile_bytes(&pp_loader, "attacker-plugin", wa.clone(), CompileOptions::default()).await.unwrap();
-  let f_spoof = ctx
-    .use_component_with(
-      pp_loader.into_component(c_att, ComponentOptions { manifest: Some(WasmPluginManifest::new("plugin-a").with_inject(["svc_a"])), ..Default::default() }).unwrap(),
-      Arc::new(WasmPluginConfig::empty()),
-      FiberOptions::default(),
-    )
-    .unwrap();
-  assert_failed_contains(f_spoof.settle().await, &["capability denied"]);
-  // Empty manifest name resolves via compiled plugin ID ("plugin-a").
+  let spoof_comp = pp_loader.into_component(c_att, ComponentOptions { manifest: Some(spoof_manifest.clone()), ..Default::default() }).unwrap();
+  assert!(!spoof_comp.inject_deps().contains("svc_a"));
+  let f_spoof = ctx.use_component_with(spoof_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_failed_contains(f_spoof.settle().await, &["capability denied", "attacker-plugin"]);
+
+  let spoof_load_comp = pp_loader.load_bytes("attacker-plugin", wa.clone(), ComponentOptions { manifest: Some(spoof_manifest), ..Default::default() }).await.unwrap();
+  assert!(!spoof_load_comp.inject_deps().contains("svc_a"));
+  let f_spoof_load = ctx.use_component_with(spoof_load_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_failed_contains(f_spoof_load.settle().await, &["capability denied", "attacker-plugin"]);
+
+  // Signed plugin compiled under a versioned filename/label adopts its verified signed manifest.name
+  // for both PerPlugin capability clamping and component naming, matching resolve_manifest_inject_for_plugin.
+  let signed_kp = MlDsa65Keypair::generate().unwrap();
+  let signed_pp_loader = trusted_loader(&signed_kp).with_per_plugin_capabilities(HashMap::from([
+    ("plugin-a".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a"])),
+    ("plugin-b".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_b"])),
+  ]));
+  let signed_ma = with_inline_sig(&signed_kp, &wa, WasmPluginManifest::new("plugin-a").with_inject(["svc_a", "svc_b"]));
+  let resolved_signed = signed_pp_loader.resolve_manifest_inject_for_plugin(&signed_ma, Some("plugin-a-v2.3.wasm"));
+  assert!(resolved_signed.contains("svc_a") && !resolved_signed.contains("svc_b"));
+  let c_ver = compile_bytes(&signed_pp_loader, "plugin-a-v2.3.wasm", wa.clone(), opts_manifest(signed_ma.clone())).await.unwrap();
+  let signed_obs = WasmPluginObserver::new();
+  let signed_comp = signed_pp_loader.into_component(c_ver, ComponentOptions { manifest: Some(signed_ma), observer: Some(signed_obs.clone()), ..Default::default() }).unwrap();
+  assert_eq!(signed_comp.inject_deps().names(), resolved_signed.names());
+  let f_signed = ctx.use_component_with(signed_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_signed.settle().await, FiberSnapshot::Active);
+  assert_eq!(signed_obs.latest_handle().expect("mounted handle").name(), "plugin-a");
+  f_signed.dispose().await.unwrap();
+
+  // Empty manifest name resolves via compiled plugin ID ("plugin-a") in both resolve_manifest_inject_for_plugin and into_component.
+  let empty_m = WasmPluginManifest::new("").with_inject(["svc_a"]);
+  assert!(pp_loader.resolve_manifest_inject_for_plugin(&empty_m, Some("plugin-a")).contains("svc_a"));
   let c_id = compile_bytes(&pp_loader, "plugin-a", wa.clone(), CompileOptions::default()).await.unwrap();
   let f_id = ctx
-    .use_component_with(
-      pp_loader.into_component(c_id, ComponentOptions { manifest: Some(WasmPluginManifest::new("").with_inject(["svc_a"])), ..Default::default() }).unwrap(),
-      Arc::new(WasmPluginConfig::empty()),
-      FiberOptions::default(),
-    )
+    .use_component_with(pp_loader.into_component(c_id, ComponentOptions { manifest: Some(empty_m), ..Default::default() }).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
     .unwrap();
   assert_eq!(f_id.settle().await, FiberSnapshot::Active);
   f_id.dispose().await.unwrap();
-  assert_eq!((ha.load(Ordering::SeqCst), hb.load(Ordering::SeqCst)), (2, 1));
+  assert_eq!((ha.load(Ordering::SeqCst), hb.load(Ordering::SeqCst)), (3, 1));
 }
 
 #[tokio::test]

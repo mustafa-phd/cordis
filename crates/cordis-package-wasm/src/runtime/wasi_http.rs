@@ -2,7 +2,7 @@ use super::store::{WasmStoreState, charge_host_call};
 use crate::wire::services::http::{MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, is_forbidden_http_header, is_valid_http_field_value_bytes};
 use cordis_core::lock::lock;
 use cordis_http::{
-  BoxByteStream, Bytes, Http, HttpConfig, HttpError, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResponseBody, is_blocked_hostname_for_policy, is_blocked_ip_for_policy,
+  BoxByteStream, Bytes, Http, HttpConfig, HttpError, HttpErrorCode, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResponseBody, is_blocked_hostname_for_policy, is_blocked_ip_for_policy,
   is_valid_http_field_value, is_valid_http_token,
 };
 use futures_util::{StreamExt, stream};
@@ -694,7 +694,74 @@ impl InputStream for BoundedWasiInputStream {
   }
 }
 
+#[derive(Debug)]
+struct WasiHttpStreamError(ErrorCode);
+
+impl std::fmt::Display for WasiHttpStreamError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match &self.0 {
+      ErrorCode::ConnectionReadTimeout => f.write_str("HTTP request body stream timed out"),
+      ErrorCode::HttpResponseTimeout => f.write_str("HTTP response body stream timed out"),
+      ErrorCode::HttpRequestBodySize(Some(limit)) => write!(f, "HTTP request body exceeds maximum allowed ({limit} bytes)"),
+      ErrorCode::HttpRequestBodySize(None) => f.write_str("HTTP request body size limit exceeded"),
+      ErrorCode::HttpResponseBodySize(Some(limit)) => write!(f, "HTTP response body exceeds maximum allowed ({limit} bytes)"),
+      ErrorCode::HttpResponseBodySize(None) => f.write_str("HTTP response body size limit exceeded"),
+      ErrorCode::HttpProtocolError => f.write_str("HTTP stream protocol error"),
+      ErrorCode::HttpResponseIncomplete => f.write_str("HTTP response body stream incomplete"),
+      ErrorCode::ConnectionTimeout => f.write_str("HTTP connection timed out"),
+      ErrorCode::ConnectionRefused => f.write_str("HTTP connection refused"),
+      ErrorCode::ConnectionTerminated => f.write_str("HTTP connection terminated"),
+      ErrorCode::DnsError(_) => f.write_str("HTTP DNS resolution failed"),
+      ErrorCode::TlsCertificateError => f.write_str("HTTP TLS certificate error"),
+      ErrorCode::TlsProtocolError => f.write_str("HTTP TLS protocol error"),
+      ErrorCode::HttpRequestDenied => f.write_str("HTTP request denied"),
+      ErrorCode::LoopDetected => f.write_str("HTTP redirect loop detected"),
+      _ => f.write_str("HTTP body stream failed"),
+    }
+  }
+}
+
+impl std::error::Error for WasiHttpStreamError {}
+
+#[inline]
+fn stream_error_from_code(code: ErrorCode) -> StreamError {
+  StreamError::LastOperationFailed(wasmtime::Error::new(WasiHttpStreamError(code)))
+}
+
+#[inline]
+fn body_size_error(kind: BodyChannelKind, max_bytes: Option<usize>) -> ErrorCode {
+  let limit = max_bytes.map(|n| n as u64);
+  match kind {
+    BodyChannelKind::Request => ErrorCode::HttpRequestBodySize(limit),
+    BodyChannelKind::Response => ErrorCode::HttpResponseBodySize(limit),
+  }
+}
+
+fn map_stream_http_error(err: &HttpError, kind: BodyChannelKind) -> ErrorCode {
+  match err.code() {
+    Some(HttpErrorCode::Timeout) => match kind {
+      BodyChannelKind::Request => ErrorCode::ConnectionReadTimeout,
+      BodyChannelKind::Response => ErrorCode::HttpResponseTimeout,
+    },
+    Some(HttpErrorCode::RedirectError) => ErrorCode::LoopDetected,
+    Some(HttpErrorCode::DecodeError) => ErrorCode::HttpProtocolError,
+    Some(HttpErrorCode::Aborted) => match kind {
+      BodyChannelKind::Request => ErrorCode::ConnectionTerminated,
+      BodyChannelKind::Response => ErrorCode::HttpResponseIncomplete,
+    },
+    Some(HttpErrorCode::NetworkError) => match map_http_error(err) {
+      ErrorCode::InternalError(None) => match kind {
+        BodyChannelKind::Request => ErrorCode::ConnectionTerminated,
+        BodyChannelKind::Response => ErrorCode::HttpResponseIncomplete,
+      },
+      other => other,
+    },
+    Some(HttpErrorCode::ConfigError | HttpErrorCode::StatusError) | None => map_http_error(err),
+  }
+}
+
 struct StreamingBodyInner {
+  kind: BodyChannelKind,
   stream: BoxByteStream,
   cancel_body: Option<ResponseBody>,
   max_bytes: usize,
@@ -729,7 +796,7 @@ struct StreamingWasiInputStream {
   pending: Bytes,
   bytes_read: usize,
   eof: bool,
-  failed: bool,
+  error: Option<ErrorCode>,
   _token: Arc<()>,
 }
 
@@ -740,7 +807,7 @@ impl Pollable for StreamingWasiInputStream {
     Self: 'async_trait,
   {
     Box::pin(async move {
-      if !self.pending.is_empty() || self.eof || self.failed {
+      if !self.pending.is_empty() || self.eof || self.error.is_some() {
         return;
       }
       let deadline = tokio::time::Instant::now() + self.inner.between_bytes_timeout;
@@ -751,7 +818,7 @@ impl Pollable for StreamingWasiInputStream {
             if chunk.is_empty() {
               empty_chunks = empty_chunks.saturating_add(1);
               if empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
-                self.failed = true;
+                self.error = Some(ErrorCode::HttpProtocolError);
                 self.inner.cancel_and_release();
                 return;
               }
@@ -761,7 +828,7 @@ impl Pollable for StreamingWasiInputStream {
               if let Some(flag) = &self.inner.overflowed {
                 flag.store(true, Ordering::Release);
               }
-              self.failed = true;
+              self.error = Some(body_size_error(self.inner.kind, Some(self.inner.max_bytes)));
               self.inner.cancel_and_release();
               return;
             };
@@ -774,8 +841,16 @@ impl Pollable for StreamingWasiInputStream {
             self.inner.release_permit();
             return;
           }
-          Ok(Some(Err(_))) | Err(_) => {
-            self.failed = true;
+          Ok(Some(Err(err))) => {
+            self.error = Some(map_stream_http_error(&err, self.inner.kind));
+            self.inner.cancel_and_release();
+            return;
+          }
+          Err(_) => {
+            self.error = Some(match self.inner.kind {
+              BodyChannelKind::Request => ErrorCode::ConnectionReadTimeout,
+              BodyChannelKind::Response => ErrorCode::HttpResponseTimeout,
+            });
             self.inner.cancel_and_release();
             return;
           }
@@ -787,8 +862,8 @@ impl Pollable for StreamingWasiInputStream {
 
 impl InputStream for StreamingWasiInputStream {
   fn read(&mut self, size: usize) -> StreamResult<Bytes> {
-    if self.failed {
-      return Err(StreamError::LastOperationFailed(wasmtime::Error::msg("HTTP response body stream failed")));
+    if let Some(ref code) = self.error {
+      return Err(stream_error_from_code(code.clone()));
     }
     if !self.pending.is_empty() {
       let take = size.min(self.pending.len());
@@ -798,26 +873,22 @@ impl InputStream for StreamingWasiInputStream {
   }
 }
 
-fn check_body_sink_open(finished: bool, aborted: bool, overflowed: bool) -> StreamResult<()> {
+fn check_body_sink_open(finished: bool, aborted: bool, overflowed: bool, kind: BodyChannelKind, max_bytes: Option<usize>) -> StreamResult<()> {
   if finished || aborted {
     return Err(StreamError::Closed);
   }
   if overflowed {
-    return Err(StreamError::LastOperationFailed(wasmtime::Error::msg("HTTP body size limit exceeded")));
+    return Err(stream_error_from_code(body_size_error(kind, max_bytes)));
   }
   Ok(())
 }
 
-fn check_body_sink_advance(current: usize, add: usize, max_bytes: usize, overflowed: &mut bool) -> StreamResult<usize> {
+fn check_body_sink_advance(current: usize, add: usize, max_bytes: usize, overflowed: &mut bool, kind: BodyChannelKind) -> StreamResult<usize> {
   match current.checked_add(add) {
     Some(next) if next <= max_bytes => Ok(next),
-    Some(next) => {
+    Some(_) | None => {
       *overflowed = true;
-      Err(StreamError::LastOperationFailed(wasmtime::Error::msg(format!("HTTP body ({next} bytes) exceeds maximum allowed ({max_bytes} bytes)"))))
-    }
-    None => {
-      *overflowed = true;
-      Err(StreamError::LastOperationFailed(wasmtime::Error::msg("HTTP body size limit exceeded")))
+      Err(stream_error_from_code(body_size_error(kind, Some(max_bytes))))
     }
   }
 }
@@ -832,11 +903,11 @@ impl BoundedWasiOutputStream {
     match &self.sink {
       OutgoingBodySink::Response(buf) => {
         let g = lock(buf);
-        check_body_sink_open(g.finished, g.aborted, g.overflowed)
+        check_body_sink_open(g.finished, g.aborted, g.overflowed, BodyChannelKind::Response, Some(g.max_bytes))
       }
       OutgoingBodySink::Channel(chan) => {
         let g = lock(chan);
-        check_body_sink_open(g.finished, g.aborted, g.overflowed)
+        check_body_sink_open(g.finished, g.aborted, g.overflowed, g.kind, g.max_bytes)
       }
     }
   }
@@ -882,30 +953,32 @@ impl OutputStream for BoundedWasiOutputStream {
     match &self.sink {
       OutgoingBodySink::Response(buf) => {
         let mut g = lock(buf);
-        check_body_sink_open(g.finished, g.aborted, g.overflowed)?;
-        let (cur, max) = (g.data.len(), g.max_bytes);
-        let _ = check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed)?;
+        let max = g.max_bytes;
+        check_body_sink_open(g.finished, g.aborted, g.overflowed, BodyChannelKind::Response, Some(max))?;
+        let cur = g.data.len();
+        let _ = check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed, BodyChannelKind::Response)?;
         g.data.extend_from_slice(&bytes);
         Ok(())
       }
       OutgoingBodySink::Channel(chan) => {
         let mut g = lock(chan);
-        if let Err(err) = check_body_sink_open(g.finished, g.aborted, g.overflowed) {
+        let (kind, max_bytes) = (g.kind, g.max_bytes);
+        if let Err(err) = check_body_sink_open(g.finished, g.aborted, g.overflowed, kind, max_bytes) {
           g.pending_permit = None;
           return Err(err);
         }
-        let next = if let Some(max) = g.max_bytes {
+        let next = if let Some(max) = max_bytes {
           let cur = g.bytes_written;
-          match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed) {
+          match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed, kind) {
             Ok(next) => next,
             Err(err) => {
               g.pending_permit = None;
               if let Some(tx) = g.tx.take() {
-                let kind = match g.kind {
+                let kind_label = match kind {
                   BodyChannelKind::Request => "request",
                   BodyChannelKind::Response => "response",
                 };
-                let _ = tx.try_send(Err(HttpError::config_error(format!("HTTP {kind} body exceeds maximum allowed ({max} bytes)"))));
+                let _ = tx.try_send(Err(HttpError::config_error(format!("HTTP {kind_label} body exceeds maximum allowed ({max} bytes)"))));
               }
               return Err(err);
             }
@@ -1276,6 +1349,7 @@ pub(super) fn push_streaming_incoming_request_and_outparam(
     headers: WasiHttpFields::from_immutable_entries(req.headers),
     body: Some(WasiHttpIncomingBody {
       source: Some(IncomingBodySource::Streaming(StreamingBodyInner {
+        kind: BodyChannelKind::Request,
         stream: req.body,
         cancel_body: None,
         max_bytes: effective_max_body_bytes,
@@ -1565,8 +1639,9 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
 }
 
 impl wasi::http::types::Host for WasmStoreState {
-  fn http_error_code(&mut self, _err: Resource<wasmtime_wasi::p2::IoError>) -> wasmtime::Result<Option<ErrorCode>> {
-    Ok(None)
+  fn http_error_code(&mut self, err: Resource<wasmtime_wasi::p2::IoError>) -> wasmtime::Result<Option<ErrorCode>> {
+    let io_err = self.wasi_table.get(&err)?;
+    Ok(io_err.downcast_ref::<WasiHttpStreamError>().map(|e| e.0.clone()))
   }
 }
 
@@ -1741,7 +1816,7 @@ impl wasi::http::types::HostIncomingBody for WasmStoreState {
     let token = Arc::new(());
     let stream: DynInputStream = match source {
       IncomingBodySource::Buffered(data) => Box::new(BoundedWasiInputStream { data, offset: 0, _token: Arc::clone(&token) }),
-      IncomingBodySource::Streaming(inner) => Box::new(StreamingWasiInputStream { inner, pending: Bytes::new(), bytes_read: 0, eof: false, failed: false, _token: Arc::clone(&token) }),
+      IncomingBodySource::Streaming(inner) => Box::new(StreamingWasiInputStream { inner, pending: Bytes::new(), bytes_read: 0, eof: false, error: None, _token: Arc::clone(&token) }),
     };
     let res = self.wasi_table.push(stream)?;
     self.wasi_http_tasks.track_input_stream(res.rep(), &token);
@@ -2093,7 +2168,15 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
       let _ = tx.send(Ok(IncomingResponseData {
         status,
         headers,
-        body: StreamingBodyInner { stream: body_stream, cancel_body: Some(cancel_body), max_bytes: max_resp_bytes, between_bytes_timeout, overflowed: None, _permit: Some(task_permit) },
+        body: StreamingBodyInner {
+          kind: BodyChannelKind::Response,
+          stream: body_stream,
+          cancel_body: Some(cancel_body),
+          max_bytes: max_resp_bytes,
+          between_bytes_timeout,
+          overflowed: None,
+          _permit: Some(task_permit),
+        },
       }));
     });
     let abort_handle = join.abort_handle();

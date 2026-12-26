@@ -79,6 +79,22 @@ fn codec_bounds_presizing_and_service_constants() {
   assert_eq!(encode_into_bounded(&1u8, &mut buf, 0).unwrap_err(), GuestError::PayloadTooLarge { size: 1, limit: 0 });
   assert!(buf.is_empty());
 
+  // Custom Serialize that writes partial bytes then fails must also leave `buf` empty while preserving capacity.
+  struct FailingAfterPartial;
+  impl Serialize for FailingAfterPartial {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      use serde::ser::SerializeSeq;
+      let mut seq = serializer.serialize_seq(Some(2))?;
+      seq.serialize_element(&0x1234_5678u32)?;
+      Err(serde::ser::Error::custom("partial write failure"))
+    }
+  }
+  let cap_before = buf.capacity();
+  let err = encode_into_bounded(&FailingAfterPartial, &mut buf, 1024).unwrap_err();
+  assert!(matches!(err, GuestError::Postcard(_)), "expected Postcard error, got {err:?}");
+  assert!(buf.is_empty(), "encode_into_bounded must clear partial bytes on serializer error");
+  assert!(buf.capacity() >= cap_before);
+
   assert!(encode_bounded(&42u32, 1024).unwrap().capacity() >= INITIAL_ENCODE_CAPACITY);
   assert!(encode_bounded(&42u32, 16).unwrap().capacity() >= 16);
 }

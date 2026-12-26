@@ -81,32 +81,6 @@ impl<'de> WireCursor<'de> {
   }
 
   #[inline]
-  pub(crate) fn read_varint_u128(&mut self) -> Result<u128, WireErr> {
-    let b0 = self.read_byte()?;
-    if b0 < 0x80 {
-      return Ok(u128::from(b0));
-    }
-    self.read_varint_u128_slow(b0)
-  }
-
-  #[cold]
-  fn read_varint_u128_slow(&mut self, b0: u8) -> Result<u128, WireErr> {
-    let mut out = u128::from(b0 & 0x7F);
-    let mut shift = 7u32;
-    loop {
-      let b = self.read_byte()?;
-      if shift == 126 && b > 3 {
-        return Err(WireErr::BadVarint);
-      }
-      out |= u128::from(b & 0x7F) << shift;
-      if b < 0x80 {
-        return Ok(out);
-      }
-      shift += 7;
-    }
-  }
-
-  #[inline]
   pub(crate) fn read_len_bytes(&mut self) -> Result<&'de [u8], WireErr> {
     let len = self.read_varint_usize()?;
     self.read_bytes(len)

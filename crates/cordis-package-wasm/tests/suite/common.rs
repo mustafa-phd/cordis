@@ -587,6 +587,36 @@ where
 }
 
 #[allow(dead_code)]
+pub async fn spawn_holding_tcp_server<F, Fut>(max_conns: Option<usize>, mut handler: F) -> (String, tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)
+where
+  F: FnMut(usize, tokio::net::TcpStream) -> Fut + Send + 'static,
+  Fut: std::future::Future<Output = Option<tokio::net::TcpStream>> + Send + 'static,
+{
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback tcp server");
+  let authority = listener.local_addr().expect("tcp server local_addr").to_string();
+  let (rel_tx, mut rel_rx) = tokio::sync::watch::channel(false);
+  let task = tokio::spawn(async move {
+    let mut held = Vec::new();
+    let mut idx = 0usize;
+    while max_conns.is_none_or(|limit| idx < limit) {
+      tokio::select! {
+        accepted = listener.accept() => {
+          let Ok((sock, _)) = accepted else { break };
+          if let Some(keep) = handler(idx, sock).await {
+            held.push(keep);
+          }
+          idx += 1;
+        }
+        _ = rel_rx.changed() => break,
+      }
+    }
+    let _ = rel_rx.wait_for(|&released| released).await;
+    drop(held);
+  });
+  (authority, rel_tx, task)
+}
+
+#[allow(dead_code)]
 pub async fn spawn_static_http_server(max_conns: usize, response: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   spawn_tcp_server(max_conns, move |_, mut sock| async move {
@@ -900,6 +930,8 @@ pub const WASI_HTTP_TYPES_IMPORT_DECL: &str = r#"
   (alias export $io-streams "output-stream" (type $output-stream))
 
   (import "wasi:http/types@0.2.0" (instance $http-types
+    (alias outer 1 $error (type $err-outer))
+    (export "io-error" (type $io-err (eq $err-outer)))
     (alias outer 1 $input-stream (type $is-outer))
     (export "input-stream" (type $is (eq $is-outer)))
     (alias outer 1 $output-stream (type $os-outer))
@@ -1003,6 +1035,7 @@ pub const WASI_HTTP_TYPES_IMPORT_DECL: &str = r#"
     (export "[method]incoming-response.status" (func (param "self" (borrow $inc-resp)) (result u16)))
     (export "[method]incoming-response.consume" (func (param "self" (borrow $inc-resp)) (result (result (own $inc-body)))))
     (export "[method]incoming-body.stream" (func (param "self" (borrow $inc-body)) (result (result (own $is)))))
+    (export "http-error-code" (func (param "err" (borrow $io-err)) (result (option $ec))))
   ))
 "#;
 
@@ -1163,6 +1196,8 @@ fn wasi_http_binding_spec(name: &str) -> (&'static str, &'static str, &'static s
     "in-stream-sub" => (r#"(alias export $io-streams "[method]input-stream.subscribe" (func $in-stream-sub))"#, "(canon lower (func $in-stream-sub))", "(param i32) (result i32)"),
     "in-stream-drop" => ("", "(canon resource.drop $input-stream)", "(param i32)"),
     "out-stream-sub" => (r#"(alias export $io-streams "[method]output-stream.subscribe" (func $out-stream-sub))"#, "(canon lower (func $out-stream-sub))", "(param i32) (result i32)"),
+    "http-error-code" => (r#"(alias export $http-types "http-error-code" (func $http-error-code))"#, "(canon lower (func $http-error-code) (memory $memory) (realloc $realloc))", "(param i32 i32)"),
+    "io-err-drop" => ("", "(canon resource.drop $error)", "(param i32)"),
     other => panic!("unknown wasi-http binding: {other}"),
   }
 }
@@ -1236,4 +1271,116 @@ pub fn compile_wasi_http_component(label: &str, s: WasiHttpWatSpec<'_>) -> Vec<u
     extra_imports = s.extra_imports,
   );
   wat::parse_str(&wat).unwrap_or_else(|e| panic!("{label} WAT failed: {e}\n{wat}"))
+}
+
+// ---------------------------------------------------------------------------
+// Parameterized WASI cloud (keyvalue / logging) component WAT builder
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "wasi-cloud")]
+#[allow(dead_code)]
+pub const WASI_LOGGING_IMPORT_DECL: &str = r#"
+  (import "wasi:logging/logging@0.1.0-draft" (instance $log
+    (type $lvl (enum "trace" "debug" "info" "warn" "error" "critical"))
+    (export "level" (type $lvl-t (eq $lvl)))
+    (export "log" (func (param "level" $lvl-t) (param "context" string) (param "message" string)))
+  ))"#;
+
+#[cfg(feature = "wasi-cloud")]
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct WasiKvWatSpec<'a> {
+  pub data: &'a str,
+  pub with_atomics: bool,
+  pub with_get: bool,
+  pub with_drop_bucket: bool,
+  pub with_logging: bool,
+  pub impl_body: &'a str,
+}
+
+#[cfg(feature = "wasi-cloud")]
+#[allow(dead_code)]
+pub fn compile_wasi_kv_component(label: &str, spec: WasiKvWatSpec<'_>) -> Vec<u8> {
+  let mem = mem_mod_wat(2, 16384, spec.data);
+  let get_export =
+    if spec.with_get { "\n    (export \"[method]bucket.get\" (func (param \"self\" (borrow $bucket)) (param \"key\" string) (result (result (option (list u8)) (error $err)))))" } else { "" };
+  let atomics_decl = if spec.with_atomics {
+    r#"
+  (alias export $kv-store "error" (type $store-err))
+  (alias export $kv-store "bucket" (type $bucket-t))
+  (import "wasi:keyvalue/atomics@0.2.0-draft2" (instance $atomics
+    (export "error" (type $a-err (eq $store-err)))
+    (export "bucket" (type $a-bucket (eq $bucket-t)))
+    (export "cas" (type $cas (sub resource)))
+    (type $cas-err-def (variant (case "store-error" $a-err) (case "cas-failed" (own $cas))))
+    (export "cas-error" (type $cas-err (eq $cas-err-def)))
+    (export "[static]cas.new" (func (param "bucket" (borrow $a-bucket)) (param "key" string) (result (result (own $cas) (error $a-err)))))
+    (export "[method]cas.current" (func (param "self" (borrow $cas)) (result (result (option (list u8)) (error $a-err)))))
+    (export "swap" (func (param "cas" (own $cas)) (param "value" (list u8)) (result (result (error $cas-err)))))
+  ))
+  (alias export $atomics "[static]cas.new" (func $cas-new))
+  (alias export $atomics "[method]cas.current" (func $cas-current))
+  (alias export $atomics "swap" (func $cas-swap))"#
+  } else {
+    ""
+  };
+  let logging_decl = if spec.with_logging { WASI_LOGGING_IMPORT_DECL } else { "" };
+  let (mut aliases, mut lowers, mut core_imports, mut env_exports) = (String::new(), String::new(), String::new(), String::new());
+  if spec.with_get {
+    aliases.push_str("\n  (alias export $kv-store \"[method]bucket.get\" (func $f-get))");
+    lowers.push_str("\n  (core func $c-get (canon lower (func $f-get) (memory $memory) (realloc $realloc)))");
+    core_imports.push_str("\n    (import \"env\" \"get\" (func $get (param i32 i32 i32 i32)))");
+    env_exports.push_str("\n    (export \"get\" (func $c-get))");
+  }
+  if spec.with_drop_bucket {
+    aliases.push_str("\n  (alias export $kv-store \"bucket\" (type $bucket-drop))");
+    lowers.push_str("\n  (core func $c-drop (canon resource.drop $bucket-drop))");
+    core_imports.push_str("\n    (import \"env\" \"drop-bucket\" (func $drop-bucket (param i32)))");
+    env_exports.push_str("\n    (export \"drop-bucket\" (func $c-drop))");
+  }
+  if spec.with_atomics {
+    lowers.push_str(
+      "\n  (core func $c-cas-new (canon lower (func $cas-new) (memory $memory) (realloc $realloc)))\n  (core func $c-cas-current (canon lower (func $cas-current) (memory $memory) (realloc $realloc)))\n  (core func $c-cas-swap (canon lower (func $cas-swap) (memory $memory) (realloc $realloc)))",
+    );
+    core_imports.push_str(
+      "\n    (import \"env\" \"cas-new\" (func $cas-new (param i32 i32 i32 i32)))\n    (import \"env\" \"cas-current\" (func $cas-current (param i32 i32)))\n    (import \"env\" \"cas-swap\" (func $cas-swap (param i32 i32 i32 i32)))",
+    );
+    env_exports.push_str("\n    (export \"cas-new\" (func $c-cas-new))\n    (export \"cas-current\" (func $c-cas-current))\n    (export \"cas-swap\" (func $c-cas-swap))");
+  }
+  if spec.with_logging {
+    aliases.push_str("\n  (alias export $log \"log\" (func $wasi-log))");
+    lowers.push_str("\n  (core func $c-log (canon lower (func $wasi-log) (memory $memory)))");
+    core_imports.push_str("\n    (import \"env\" \"wasi-log\" (func $wasi-log (param i32 i32 i32 i32 i32)))");
+    env_exports.push_str("\n    (export \"wasi-log\" (func $c-log))");
+  }
+  let impl_body = spec.impl_body;
+  let wat = format!(
+    r#"(component
+  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv-store
+    (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+    (export "error" (type $err (eq $err-def)))
+    (export "bucket" (type $bucket (sub resource)))
+    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
+    (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $err))))){get_export}
+  )){atomics_decl}{logging_decl}
+  (alias export $kv-store "open" (func $f-open))
+  (alias export $kv-store "[method]bucket.set" (func $f-set)){aliases}
+  {mem}
+  (core func $c-open (canon lower (func $f-open) (memory $memory) (realloc $realloc)))
+  (core func $c-set (canon lower (func $f-set) (memory $memory) (realloc $realloc))){lowers}
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "open" (func $open (param i32 i32 i32)))
+    (import "env" "set" (func $set (param i32 i32 i32 i32 i32 i32))){core_imports}
+    {impl_body}
+  )
+  (core instance $impl_inst (instantiate $impl (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "open" (func $c-open))
+    (export "set" (func $c-set)){env_exports}
+  ))))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+  );
+  wat::parse_str(&wat).unwrap_or_else(|e| panic!("parse {label} WAT: {e}\n{wat}"))
 }

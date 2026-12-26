@@ -1,6 +1,7 @@
 use crate::codec::GuestError;
 use crate::config::{self, WireConfigValue};
 use crate::{String, Vec, format, runtime};
+use cordis_integrity::codec::PostcardDecodeError;
 
 /// Trait implemented by `cordis:plugin@1.0.0` guest plugins.
 pub trait CordisPlugin {
@@ -39,14 +40,14 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
   }
   let raw_err = match runtime::decode_raw::<P::Config>(config_bytes) {
     Ok(cfg) => return P::apply(cfg),
-    Err(err @ (runtime::DeErr::PayloadTooLarge(_) | runtime::DeErr::DepthExceeded)) => return Err(fmt_err(err.into_guest_error())),
+    Err(err @ (PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. })) => return Err(fmt_err(GuestError::from(err))),
     Err(err) => err,
   };
   match config::decode_wire_config_bytes::<P::Config>(config_bytes) {
     Ok(cfg) => P::apply(cfg),
     Err(err @ (GuestError::PayloadTooLarge { .. } | GuestError::DepthExceeded { .. })) => Err(fmt_err(err)),
-    Err(err @ GuestError::TrailingBytes { remaining }) if !matches!(raw_err, runtime::DeErr::TrailingBytes(raw_rem) if raw_rem <= remaining) => Err(fmt_err(err)),
-    Err(_) => Err(fmt_err(raw_err.into_guest_error())),
+    Err(err @ GuestError::TrailingBytes { remaining }) if !matches!(raw_err, PostcardDecodeError::TrailingBytes { count } if count <= remaining) => Err(fmt_err(err)),
+    Err(_) => Err(fmt_err(GuestError::from(raw_err))),
   }
 }
 
