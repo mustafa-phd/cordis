@@ -371,10 +371,10 @@ impl TemplateService {
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let norm = normalize_path_cow(path.as_ref());
     if let Ok(entry) = self.resolve_for_render(&norm, None) {
-      return self.build_render_context_for_entry(&entry);
+      return self.build_render_context_for_entry_inner(&entry, true);
     }
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
-    Ok(RenderContext::from_parts(Arc::new(ComponentLibrary::new()), self.hosts.load_full(), self.limits, opts, Some(Arc::new(ScopedComponents::with_root(Some(Arc::from(norm.into_owned())))))))
+    Ok(RenderContext::from_parts(Arc::new(ComponentLibrary::new()), self.hosts.load_full(), self.limits, opts, Some(Arc::new(ScopedComponents::with_root(Some(Arc::from(norm.into_owned())), None)))))
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     self.render_buffered(path.as_ref(), None, props, None, true)
@@ -418,15 +418,18 @@ impl TemplateService {
       Err(e) => Err(e),
     }
   }
-  pub(crate) fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
+  fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
     Ok(RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(&resolved.scoped))))
   }
-  pub(crate) fn build_render_context_for_entry(&self, entry: &ResolvedEntry) -> Result<RenderContext, TemplateError> {
+  fn build_render_context_for_entry_inner(&self, entry: &ResolvedEntry, include_all_hosts: bool) -> Result<RenderContext, TemplateError> {
     static EMPTY_HOSTS_ARC: std::sync::LazyLock<Arc<HostRegistry>> = std::sync::LazyLock::new(|| Arc::new(HostRegistry::new()));
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
-    let hosts = if entry.has_host_call() { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS_ARC) };
+    let hosts = if include_all_hosts || entry.has_host_call() { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS_ARC) };
     Ok(RenderContext::from_parts(Arc::clone(&entry.graph.components), hosts, self.limits, opts, Some(Arc::clone(&entry.graph.scoped))).with_resolved_plan(entry.plan_arc().cloned()))
+  }
+  pub(crate) fn build_render_context_for_entry(&self, entry: &ResolvedEntry) -> Result<RenderContext, TemplateError> {
+    self.build_render_context_for_entry_inner(entry, false)
   }
   pub(crate) fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)

@@ -575,10 +575,19 @@ impl<'a> Scanner<'a, '_> {
       AttrPolicy::DomId => {
         let Some((val_start, quoted, rs, re)) = attr.val else { return Ok(true) };
         if !has_braces {
-          if is_blocked_fragment_id(&decode_entities(&src[rs..re])) {
+          let Some(decoded) = decode_dom_id_attr(&src[rs..re]) else { return Ok(true) };
+          if is_blocked_fragment_id(&decoded) {
             return Ok(true);
           }
-          push_raw(lit, self.i);
+          if matches!(decoded, Cow::Owned(_)) {
+            let q = quoted.unwrap_or('"');
+            push_raw(lit, val_start);
+            lit.push(q);
+            write_escaped_attr(&decoded, lit);
+            lit.push(q);
+          } else {
+            push_raw(lit, self.i);
+          }
           return Ok(false);
         }
         let q = quoted.unwrap_or('"');
@@ -967,4 +976,72 @@ fn strip_kw_rel<'a>(s: &'a str, kw: &str) -> Option<(&'a str, usize)> {
   let after = s.strip_prefix(kw).filter(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace() || c == '}'))?;
   let ws = after.len() - after.trim_start().len();
   Some((after[ws..].trim_end(), kw.len() + ws))
+}
+
+fn decode_dom_id_named_entity(ent: &[u8]) -> Option<char> {
+  match (ent.len(), ent.first()? | 0x20) {
+    (2, b'l') if (ent[1] | 0x20) == b't' => Some('<'),
+    (2, b'g') if (ent[1] | 0x20) == b't' => Some('>'),
+    (3, b'a') if ent.eq_ignore_ascii_case(b"amp") => Some('&'),
+    (3, b't') if ent.eq_ignore_ascii_case(b"tab") => Some('\t'),
+    (3, b's') if ent.eq_ignore_ascii_case(b"sol") => Some('/'),
+    (4, b'q') if ent.eq_ignore_ascii_case(b"quot") => Some('"'),
+    (4, b'a') if ent.eq_ignore_ascii_case(b"apos") => Some('\''),
+    (4, b'b') if ent.eq_ignore_ascii_case(b"bsol") => Some('\\'),
+    (4, b'd') if ent.eq_ignore_ascii_case(b"dash") => Some('-'),
+    (5, b'c') if ent.eq_ignore_ascii_case(b"colon") => Some(':'),
+    (6, b'd') if ent.eq_ignore_ascii_case(b"dollar") => Some('$'),
+    (6, b'l') if ent.eq_ignore_ascii_case(b"lowbar") => Some('_'),
+    (6, b'h') if ent.eq_ignore_ascii_case(b"hyphen") => Some('-'),
+    (7, b'n') if ent.eq_ignore_ascii_case(b"newline") => Some('\n'),
+    _ => None,
+  }
+}
+
+fn decode_dom_id_attr(raw: &str) -> Option<Cow<'_, str>> {
+  let bytes = raw.as_bytes();
+  let Some(first) = find_byte(b'&', bytes) else { return Some(Cow::Borrowed(raw)) };
+  let mut out = String::with_capacity(bytes.len());
+  out.push_str(&raw[..first]);
+  let mut pos = first;
+  while pos < bytes.len() {
+    let rest = &bytes[pos + 1..];
+    if rest.first() == Some(&b'#') {
+      let is_hex = matches!(rest.get(1), Some(b'x' | b'X'));
+      let start_digits = 1 + usize::from(is_hex);
+      let mut idx = start_digits;
+      while idx < rest.len() && if is_hex { rest[idx].is_ascii_hexdigit() } else { rest[idx].is_ascii_digit() } {
+        idx += 1;
+      }
+      if idx > start_digits {
+        let ent_end = pos + 1 + idx + usize::from(rest.get(idx) == Some(&b';'));
+        out.push_str(&decode_entities(&raw[pos..ent_end]));
+        pos = ent_end;
+      } else {
+        out.push('&');
+        pos += 1;
+      }
+    } else if rest.first().is_some_and(u8::is_ascii_alphabetic) {
+      let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+      if rest.get(len) == Some(&b';') {
+        out.push(decode_dom_id_named_entity(&rest[..len])?);
+        pos += len + 2;
+      } else {
+        out.push('&');
+        pos += 1;
+      }
+    } else {
+      out.push('&');
+      pos += 1;
+    }
+    let Some(next) = find_byte(b'&', &bytes[pos..]) else {
+      out.push_str(&raw[pos..]);
+      break;
+    };
+    if next > 0 {
+      out.push_str(&raw[pos..pos + next]);
+    }
+    pos += next;
+  }
+  Some(Cow::Owned(out))
 }

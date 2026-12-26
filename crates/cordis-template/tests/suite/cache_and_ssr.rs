@@ -1442,3 +1442,58 @@ mod server {
     assert_eq!(cordis_template::render_to_string(&tpl, &HashMap::new(), &rc).unwrap(), r1);
   }
 }
+
+#[test]
+fn render_context_for_validates_plan_identity_overrides_and_preserves_host_fns() {
+  let svc = TemplateService::new();
+  svc.register_host_fn("shout", |args| {
+    let s = match args.first() {
+      Some(TemplateValue::String(v)) => v.to_uppercase(),
+      _ => String::new(),
+    };
+    Ok(TemplateValue::String(s))
+  });
+  register_templates(
+    &svc,
+    &[
+      "app/badge.cordis", "<em>{props.a}:{props.b}:{props.c}</em>", "app/card.cordis", "---\nimport Badge from './badge.cordis';\n---\n<section><Badge a=\"1\" b=\"2\" c=\"3\" /><slot /></section>",
+      "app/page.cordis", "---\nimport Card from './card.cordis';\n---\n<Card><Extra /></Card>",
+    ],
+  );
+  // Warm up the ResolvedPlan for both app/card.cordis and app/page.cordis.
+  assert_eq!(svc.render("app/card.cordis", &HashMap::new()).unwrap().html, "<section><em>1:2:3</em></section>");
+  assert_eq!(svc.render("app/card.cordis", &HashMap::new()).unwrap().html, "<section><em>1:2:3</em></section>");
+  let _ = svc.render_context_for("app/page.cordis").unwrap();
+  let _ = svc.render_context_for("app/page.cordis").unwrap();
+
+  // 1. Mismatched template with fewer props must not panic in MappedProps or dispatch wrong component.
+  let rc_card = svc.render_context_for("app/card.cordis").unwrap();
+  let mismatched = compile("<Other x=\"1\" y=\"2\" />");
+  let err = cordis_template::render_to_string(&mismatched, &HashMap::new(), &rc_card).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("Other")), "expected unregistered Other error, got {err:?}");
+
+  // 2. Host functions registered on TemplateService must be preserved even when target template has no host calls.
+  let host_tpl = compile("<p>{shout('hello')}</p>");
+  assert_eq!(cordis_template::render_to_string(&host_tpl, &HashMap::new(), &rc_card).unwrap(), "<p>HELLO</p>");
+
+  // 3. Mutating rc.components (adding a new component + overriding an imported component with a host call)
+  //    must be honored even after ResolvedPlan is warm.
+  let page_tpl = svc.get_by_path("app/page.cordis").unwrap();
+  let mut rc_add = svc.render_context_for("app/page.cordis").unwrap();
+  Arc::make_mut(&mut rc_add.components).insert("Extra".into(), Arc::new(compile("<b>{shout('hi')}</b>")));
+  assert_eq!(cordis_template::render_to_string(&page_tpl, &HashMap::new(), &rc_add).unwrap(), "<section><em>1:2:3</em><b>HI</b></section>");
+
+  let mut rc_override = svc.render_context_for("app/page.cordis").unwrap();
+  {
+    let comps = Arc::make_mut(&mut rc_override.components);
+    comps.insert("Card".into(), Arc::new(compile("<div class=\"custom\">{shout('ok')}<slot /></div>")));
+    comps.insert("Extra".into(), Arc::new(compile("<span>!</span>")));
+  }
+  assert_eq!(cordis_template::render_to_string(&page_tpl, &HashMap::new(), &rc_override).unwrap(), "<div class=\"custom\">OK<span>!</span></div>");
+
+  // 4. Removing an imported component from rc.components must not fall back to stale ResolvedPlan / scoped map.
+  let mut rc_removed = svc.render_context_for("app/page.cordis").unwrap();
+  Arc::make_mut(&mut rc_removed.components).remove("Card");
+  let err = cordis_template::render_to_string(&page_tpl, &HashMap::new(), &rc_removed).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("Card")), "expected unregistered Card error, got {err:?}");
+}
