@@ -127,52 +127,6 @@ fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
 }
 
 #[inline(never)]
-fn write_escaped_attr_stack(s: &str, p: usize, o: &mut String) {
-  let b = s.as_bytes();
-  let mut buf = [0u8; 1024];
-  let mut w = 0usize;
-  for &c in &b[p..] {
-    let Some(slot) = buf.get_mut(w..w + 6) else { break };
-    match c {
-      b'&' => {
-        slot[..5].copy_from_slice(b"&amp;");
-        w += 5;
-      }
-      b'<' => {
-        slot[..4].copy_from_slice(b"&lt;");
-        w += 4;
-      }
-      b'>' => {
-        slot[..4].copy_from_slice(b"&gt;");
-        w += 4;
-      }
-      b'"' => {
-        slot[..6].copy_from_slice(b"&quot;");
-        w += 6;
-      }
-      b'\'' => {
-        slot[..5].copy_from_slice(b"&#39;");
-        w += 5;
-      }
-      _ => {
-        slot[0] = c;
-        w += 1;
-      }
-    }
-  }
-  if let Ok(escaped) = std::str::from_utf8(&buf[..w]) {
-    let need = p + escaped.len();
-    if o.capacity() - o.len() < need {
-      o.reserve(need);
-    }
-    if p > 0 {
-      o.push_str(&s[..p]);
-    }
-    o.push_str(escaped);
-  }
-}
-
-#[inline(never)]
 fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
   let need = b.len().saturating_add(b.len().max(32));
@@ -189,12 +143,13 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
   for chunk in chunks {
     let mut m = swar_html_mask::<ATTR>(u64::from_le_bytes(*chunk));
     while m != 0 {
-      let pos = base + first_mask_offset(m);
+      let off = first_mask_offset(m);
+      let pos = base + off;
       m &= m - 1;
       if last < pos {
         o.push_str(&s[last..pos]);
       }
-      push_esc_html_byte::<ATTR>(b[pos], o);
+      push_esc_html_byte::<ATTR>(chunk[off], o);
       last = pos + 1;
     }
     base += 8;
@@ -316,13 +271,8 @@ pub fn escape_text(s: &str) -> Cow<'_, str> {
 
 #[inline]
 pub fn write_escaped_attr(s: &str, o: &mut String) {
-  let b = s.as_bytes();
-  if let Some(p) = find_attr_escape(b) {
-    if b.len() >= 48 && b.len() - p <= 169 {
-      write_escaped_attr_stack(s, p, o);
-    } else {
-      write_escaped_html_from::<true>(s, p, o);
-    }
+  if let Some(p) = find_attr_escape(s.as_bytes()) {
+    write_escaped_html_from::<true>(s, p, o);
   } else {
     o.push_str(s);
   }

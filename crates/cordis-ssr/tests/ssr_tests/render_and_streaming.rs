@@ -4969,3 +4969,165 @@ fn linear_multi_attribute_root_splicing_preserves_order_and_escaping() {
   };
   assert!(matches!(err, SsrError::Limit(_)));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn spliced_root_attrs_preserve_multibyte_utf8_when_lowercasing_ascii() {
+  let make_page = || {
+    fragment([
+      raw("<!doctype html><html data-CafÉ=\"latte\" data-日本語Test=\"ok\"><head><title>UTF8</title></head><body data-GrüßE=\"welt\" class=\"base\"><main>hi</main></body></html>"),
+      html_attrs().attr("lang", "de"),
+      body_attrs().attr("class", "extra"),
+    ])
+  };
+
+  let buffered = render_to_string(make_page()).await;
+  let in_order = drain_to_string(prepare_stream_with_options(make_page(), in_order_opts(ErrorMode::Fallback)).await.expect("in-order prep").into_stream()).await;
+  let ooo = drain_to_string(prepare_stream_with_options(make_page(), no_nonce_opts()).await.expect("ooo prep").into_stream()).await;
+
+  for (label, html) in [("buffered", &buffered), ("in-order", &in_order), ("ooo", &ooo)] {
+    assert!(html.contains("data-cafÉ=\"latte\""), "{label}: {html}");
+    assert!(html.contains("data-日本語test=\"ok\""), "{label}: {html}");
+    assert!(html.contains("lang=\"de\""), "{label}: {html}");
+    assert!(html.contains("data-grüße=\"welt\""), "{label}: {html}");
+    assert!(html.contains("class=\"base extra\""), "{label}: {html}");
+    assert!(!html.contains('\u{00c3}'), "{label} must not produce mojibake: {html}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn blocking_tree_enforces_depth_limit_and_walk_budget_before_await() {
+  use std::sync::atomic::AtomicBool;
+  // 1. Deep nesting (> 128) fails fast with SsrError::Limit before awaiting blocking futures.
+  let deep_polled = Arc::new(AtomicBool::new(false));
+  let dp = deep_polled.clone();
+  let mut deep = blocking(async move {
+    dp.store(true, Ordering::SeqCst);
+    h("span").text("unreachable")
+  });
+  for _ in 0..130 {
+    deep = h("div").child(deep);
+  }
+  let deep_err = prepare_stream_with_options(deep, in_order_opts(ErrorMode::Fallback)).await;
+  assert!(matches!(deep_err, Err(SsrError::Limit(ref m)) if m.contains("depth")));
+  assert!(!deep_polled.load(Ordering::SeqCst), "blocking future must not be polled past depth limit");
+
+  // 2. Oversized static Text / Raw exceeds WalkBudget before awaiting blocking futures.
+  for make_big in [|| h("p").text("a".repeat(256)), || raw("b".repeat(256))] {
+    let polled = Arc::new(AtomicBool::new(false));
+    let p = polled.clone();
+    let page = fragment([
+      make_big(),
+      blocking(async move {
+        p.store(true, Ordering::SeqCst);
+        h("span").text("never")
+      }),
+    ]);
+    let opts = in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(128));
+    let res = prepare_stream_with_options(page, opts).await;
+    assert!(matches!(res, Err(SsrError::Limit(_))), "expected byte limit error before await");
+    assert!(!polled.load(Ordering::SeqCst), "blocking future must not be polled when static bytes exceed WalkBudget");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn blocking_tree_traverses_suspense_loading_and_error_fallbacks() {
+  use std::sync::atomic::AtomicBool;
+  // 1. InOrder prepare_stream resolves Html::Blocking nested in Html::Suspense loading & error fallbacks before headers commit.
+  let fb_resolved = Arc::new(AtomicBool::new(false));
+  let err_fb_resolved = Arc::new(AtomicBool::new(false));
+  let (f1, f2) = (fb_resolved.clone(), err_fb_resolved.clone());
+  let opts = in_order_opts(ErrorMode::Fallback);
+  let resp = opts.response.clone();
+  let resp2 = opts.response.clone();
+  let page = doc(
+    [title("SuspenseFallbackBlocking")],
+    [try_suspense_with_fallback(
+      blocking(async move {
+        f1.store(true, Ordering::SeqCst);
+        resp.insert_header("x-fb-blocking", "ready");
+        h("span").text("resolved-loading-fb")
+      }),
+      Some(blocking(async move {
+        f2.store(true, Ordering::SeqCst);
+        resp2.insert_header("x-err-fb-blocking", "ready");
+        h("span").text("resolved-error-fb")
+      })),
+      async { Err::<Html, _>("boom") },
+    )],
+  );
+  let prepared = prepare_stream_with_options(page, opts).await.expect("prepare_stream in-order");
+  assert!(fb_resolved.load(Ordering::SeqCst), "loading fallback blocking node must resolve before headers commit");
+  assert!(err_fb_resolved.load(Ordering::SeqCst), "error fallback blocking node must resolve before headers commit");
+  let hdrs = prepared.response().headers();
+  assert!(hdrs.iter().any(|(k, v)| k == "x-fb-blocking" && v == "ready"));
+  assert!(hdrs.iter().any(|(k, v)| k == "x-err-fb-blocking" && v == "ready"));
+  let html = drain_to_string(prepared.into_stream()).await;
+  assert!(html.contains("<span>resolved-error-fb</span>"), "{html}");
+
+  // 2. OOO prepare_stream discovers and resolves Html::Blocking inside hoisted head Suspense fallbacks.
+  let head_fb_resolved = Arc::new(AtomicBool::new(false));
+  let head_err_resolved = Arc::new(AtomicBool::new(false));
+  let (hf1, hf2) = (head_fb_resolved.clone(), head_err_resolved.clone());
+  let ooo_page = doc(
+    [title("OooHeadFb")],
+    [head([try_suspense_with_fallback(
+      blocking(async move {
+        hf1.store(true, Ordering::SeqCst);
+        meta("x-fb", "1")
+      }),
+      Some(blocking(async move {
+        hf2.store(true, Ordering::SeqCst);
+        meta("x-err-fb", "2")
+      })),
+      async { Err::<Html, _>("head-boom") },
+    )])],
+  );
+  let ooo_prepared = prepare_stream_with_options(ooo_page, no_nonce_opts()).await.expect("prepare_stream ooo");
+  assert!(head_fb_resolved.load(Ordering::SeqCst), "OOO hoisted head loading fallback blocking must resolve");
+  assert!(head_err_resolved.load(Ordering::SeqCst), "OOO hoisted head error fallback blocking must resolve");
+  let ooo_html = drain_to_string(ooo_prepared.into_stream()).await;
+  assert!(ooo_html.contains(r#"<meta name="x-err-fb" content="2">"#), "{ooo_html}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn multi_wave_and_large_blocking_wave_o1_slots_in_order_and_ooo() {
+  let make_page = || {
+    let mut items = Vec::with_capacity(96);
+    for i in 0..64usize {
+      if i % 8 == 0 {
+        // Interleave suspense boundaries so blocking IDs are non-contiguous in OOO mode.
+        items.push(suspense(h("i").text(format!("s-{i}")), async move { h("em").text(format!("susp-{i}")) }));
+      }
+      if i % 10 == 3 {
+        items.push(try_blocking_with_fallback(Some(h("span").text(format!("fb-{i}"))), async move { Err::<Html, _>("err") }));
+      } else if i % 16 == 5 {
+        // Multi-wave: wave 1 resolves to a wave 2 blocking boundary.
+        items.push(blocking(async move { blocking(async move { h("b").text(format!("wave2-{i}")) }) }));
+      } else {
+        items.push(blocking(async move { h("span").text(format!("blk-{i}")) }));
+      }
+    }
+    doc([title("Wave64")], [h("main").children(items)])
+  };
+
+  for (label, opts) in [("in-order", in_order_opts(ErrorMode::Fallback)), ("ooo", no_nonce_opts())] {
+    let prepared = prepare_stream_with_options(make_page(), opts).await.expect("prepare_stream wave");
+    let html = drain_to_string(prepared.into_stream()).await;
+    for i in 0..64usize {
+      if i % 10 == 3 {
+        assert!(html.contains(&format!("<span>fb-{i}</span>")), "{label} missing fb-{i}");
+      } else if i % 16 == 5 {
+        assert!(html.contains(&format!("<b>wave2-{i}</b>")), "{label} missing wave2-{i}");
+      } else {
+        assert!(html.contains(&format!("<span>blk-{i}</span>")), "{label} missing blk-{i}");
+      }
+      if i % 8 == 0 {
+        assert!(html.contains(&format!("<em>susp-{i}</em>")), "{label} missing susp-{i}");
+      }
+    }
+  }
+}
