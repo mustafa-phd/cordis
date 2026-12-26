@@ -547,3 +547,119 @@ async fn inline_matcher_offset_aware_separators_and_utf8() {
     dispose(&ctx).await;
   }
 }
+
+#[tokio::test]
+async fn named_routes_url_for_encoding_errors_and_disposal() {
+  use std::collections::BTreeMap;
+
+  let (ctx, srv) = start_no_comp().await;
+  let no_params: [(&str, &str); 0] = [];
+
+  // Static root, static path, grouped route, :param, {param}, inline, optional, and wildcard routes.
+  let h_root = srv
+    .on_with_options(&ctx, "GET", "/", RouteOptions::new().name("home"), |_, res| async move {
+      res.text("home");
+      Ok(())
+    })
+    .unwrap();
+  let h_user = srv
+    .on_with_options(&ctx, "GET", "/users/:id/posts/{post_id}", RouteOptions::new().name("user_post"), |req, res| async move {
+      let self_url = req.url_for("user_post", [("id", req.param("id").unwrap_or("")), ("post_id", req.param("post_id").unwrap_or(""))])?;
+      let home_url = req.url_for("home", [] as [(&str, &str); 0])?;
+      res.text(format!("{}|{}|{}|{home_url}", req.param("id").unwrap_or(""), req.param("post_id").unwrap_or(""), self_url));
+      Ok(())
+    })
+    .unwrap();
+  let _h_opt = srv
+    .on_with_options(&ctx, "GET", "/archive/:year/:month?", RouteOptions::new().name("archive"), |req, res| async move {
+      res.text(format!("y={};m={}", req.param("year").unwrap_or(""), req.param("month").unwrap_or("none")));
+      Ok(())
+    })
+    .unwrap();
+  let _h_inline = srv
+    .on_with_options(&ctx, "GET", "/coords/:lat-:lng", RouteOptions::new().name("coords"), |req, res| async move {
+      res.text(format!("{},{}", req.param("lat").unwrap_or(""), req.param("lng").unwrap_or("")));
+      Ok(())
+    })
+    .unwrap();
+  let _h_wild = srv
+    .on_with_options(&ctx, "GET", "/files/*filepath", RouteOptions::new().name("files"), |req, res| async move {
+      res.text(req.param("filepath").unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+  let _h_anon_wild = srv
+    .on_with_options(&ctx, "GET", "/raw/{*}", RouteOptions::new().name("raw_wild"), |req, res| async move {
+      res.text(req.params().wildcard.as_deref().unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+  let api = srv.group(&ctx, "/api/v1");
+  let _h_group = api
+    .on_with_options("GET", "/items/{item_id}", RouteOptions::new().name("api_item"), |req, res| async move {
+      res.text(req.param("item_id").unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+
+  // RouteDescriptor exposes the route name.
+  assert!(srv.routes().iter().any(|d| d.name() == Some("user_post")));
+  assert!(srv.routes().iter().any(|d| d.name() == Some("api_item")));
+
+  // Static & grouped URL generation (array, slice, and BTreeMap params).
+  assert_eq!(srv.url_for("home", no_params).unwrap(), "/");
+  assert_eq!(srv.url_for("api_item", [("item_id", "abc-123")].as_slice()).unwrap(), "/api/v1/items/abc-123");
+  let mut map = BTreeMap::new();
+  map.insert("id".to_owned(), "42".to_owned());
+  map.insert("post_id".to_owned(), "hello world".to_owned());
+  assert_eq!(srv.url_for("user_post", &map).unwrap(), "/users/42/posts/hello%20world");
+
+  // Optional & inline parameters.
+  assert_eq!(srv.url_for("archive", [("year", "2026")]).unwrap(), "/archive/2026");
+  assert_eq!(srv.url_for("archive", [("year", "2026"), ("month", "12")]).unwrap(), "/archive/2026/12");
+  assert_eq!(srv.url_for("coords", [("lat", "37.77"), ("lng", "-122.41")]).unwrap(), "/coords/37.77--122.41");
+
+  // Percent-encoding of reserved/UTF-8 chars and round-trip through real HTTP dispatch.
+  let enc_user_url = srv.url_for("user_post", [("id", "a/b?c#d"), ("post_id", "café 100%")]).unwrap();
+  assert_eq!(enc_user_url, "/users/a%2Fb%3Fc%23d/posts/caf%C3%A9%20100%25");
+  let resp = send(&srv, TestRequest::get(&enc_user_url)).await;
+  assert_eq!((resp.status, resp.text()), (200, format!("a/b?c#d|café 100%|{enc_user_url}|/")));
+
+  // Wildcard preserves '/' separators while percent-encoding each segment.
+  let wild_url = srv.url_for("files", [("filepath", "docs/my report/v1#final.pdf")]).unwrap();
+  assert_eq!(wild_url, "/files/docs/my%20report/v1%23final.pdf");
+  let wild_resp = send(&srv, TestRequest::get(&wild_url)).await;
+  assert_eq!((wild_resp.status, wild_resp.text().as_str()), (200, "docs/my report/v1#final.pdf"));
+  assert_eq!(srv.url_for("files", [("filepath", "")]).unwrap(), "/files");
+  assert_eq!(srv.url_for("raw_wild", [("*", "a/b c")]).unwrap(), "/raw/a/b%20c");
+
+  // Error cases: unknown route, missing param, empty required param, standalone Request.
+  let err_unknown = srv.url_for("does_not_exist", no_params).unwrap_err();
+  assert!(matches!(err_unknown, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
+  let err_missing = srv.url_for("user_post", [("id", "42")]).unwrap_err();
+  assert!(matches!(err_missing, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("MISSING_ROUTE_PARAM")));
+  let err_empty = srv.url_for("user_post", [("id", ""), ("post_id", "1")]).unwrap_err();
+  assert!(matches!(err_empty, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("INVALID_ROUTE_PARAM")));
+  let err_wild_missing = srv.url_for("files", no_params).unwrap_err();
+  assert!(matches!(err_wild_missing, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("MISSING_ROUTE_PARAM")));
+  let standalone = cordis_server::Request::get("/");
+  assert!(standalone.url_for("home", no_params).is_err());
+
+  // Disposal cleanup & duplicate-name shadowing restoration.
+  h_root.dispose();
+  assert!(srv.url_for("home", no_params).is_err());
+
+  let h_shadow = srv
+    .on_with_options(&ctx, "GET", "/v2/users/:id/posts/:post_id", RouteOptions::new().name("user_post"), |_, res| async move {
+      res.text("v2");
+      Ok(())
+    })
+    .unwrap();
+  assert_eq!(srv.url_for("user_post", [("id", "7"), ("post_id", "9")]).unwrap(), "/v2/users/7/posts/9");
+  h_shadow.dispose();
+  assert_eq!(srv.url_for("user_post", [("id", "7"), ("post_id", "9")]).unwrap(), "/users/7/posts/9");
+  h_user.dispose();
+  assert!(srv.url_for("user_post", [("id", "7"), ("post_id", "9")]).is_err());
+
+  dispose(&ctx).await;
+}

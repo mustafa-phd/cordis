@@ -1,5 +1,5 @@
 use crate::request::{MatchedParams, MatchedVals, NO_WILDCARD, ParamSchema, ParamVal, RoutePath};
-use crate::{http, protocol};
+use crate::{Res, ServerError, http, protocol};
 use cordis_core::FastBuildHasher;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -291,6 +291,22 @@ impl ParsedSeg {
 fn parse_segment(seg: &str) -> ParsedSeg {
   if let Some(w) = seg.strip_prefix('*') {
     return ParsedSeg::Wildcard((!w.is_empty()).then(|| Box::from(w)));
+  }
+  if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+    if let Some(w) = inner.strip_prefix('*')
+      && (w.is_empty() || w.bytes().all(is_param_char))
+    {
+      return ParsedSeg::Wildcard((!w.is_empty()).then(|| Box::from(w)));
+    }
+    if let Some(name) = inner.strip_suffix('?')
+      && !name.is_empty()
+      && name.bytes().all(is_param_char)
+    {
+      return ParsedSeg::OptParam(Box::from(name));
+    }
+    if !inner.is_empty() && inner.bytes().all(is_param_char) {
+      return ParsedSeg::Param(Box::from(inner));
+    }
   }
   if !seg.as_bytes().contains(&b':') {
     return ParsedSeg::Static(Box::from(seg));
@@ -596,6 +612,138 @@ impl<'a> ParamCap<'a> {
   }
 }
 
+/// Parameter key-value pair accepted by `Server::url_for` and `Request::url_for`.
+pub trait UrlParam {
+  fn as_pair(&self) -> (&str, &str);
+}
+impl<K: AsRef<str>, V: AsRef<str>> UrlParam for (K, V) {
+  #[inline]
+  fn as_pair(&self) -> (&str, &str) {
+    (self.0.as_ref(), self.1.as_ref())
+  }
+}
+impl<K: AsRef<str>, V: AsRef<str>> UrlParam for &(K, V) {
+  #[inline]
+  fn as_pair(&self) -> (&str, &str) {
+    (self.0.as_ref(), self.1.as_ref())
+  }
+}
+
+#[inline]
+fn is_rfc3986_unreserved(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn push_percent_encoded(out: &mut String, val: &str) {
+  const HEX: &[u8; 16] = b"0123456789ABCDEF";
+  let bytes = val.as_bytes();
+  let mut start = 0;
+  for (i, &b) in bytes.iter().enumerate() {
+    if !is_rfc3986_unreserved(b) {
+      if i > start {
+        out.push_str(&val[start..i]);
+      }
+      out.push('%');
+      out.push(HEX[(b >> 4) as usize] as char);
+      out.push(HEX[(b & 0xf) as usize] as char);
+      start = i + 1;
+    }
+  }
+  if start < val.len() {
+    out.push_str(&val[start..]);
+  }
+}
+
+#[derive(Clone)]
+struct NamedRouteTemplate {
+  segs: Box<[ParsedSeg]>,
+}
+impl NamedRouteTemplate {
+  fn render(&self, route_name: &str, pairs: &[(&str, &str)]) -> Res<String> {
+    let find_param = |key: &str| pairs.iter().rev().find_map(|&(k, v)| (k == key).then_some(v));
+    let missing = |p: &str| ServerError::bad_request(format!("missing route parameter '{p}' for route '{route_name}'")).with_code("MISSING_ROUTE_PARAM");
+    let invalid = |p: &str| ServerError::bad_request(format!("invalid empty route parameter '{p}' for route '{route_name}'")).with_code("INVALID_ROUTE_PARAM");
+    let mut out = String::with_capacity(self.segs.len().saturating_mul(16).max(1));
+    for seg in &self.segs {
+      match seg {
+        ParsedSeg::Static(s) => {
+          out.push('/');
+          out.push_str(s);
+        }
+        ParsedSeg::Param(name) => {
+          let val = find_param(name).ok_or_else(|| missing(name))?;
+          if val.is_empty() {
+            return Err(invalid(name));
+          }
+          out.push('/');
+          push_percent_encoded(&mut out, val);
+        }
+        ParsedSeg::OptParam(name) => {
+          if let Some(val) = find_param(name)
+            && !val.is_empty()
+          {
+            out.push('/');
+            push_percent_encoded(&mut out, val);
+          }
+        }
+        ParsedSeg::Inline(matcher, names) => {
+          out.push('/');
+          out.push_str(&matcher.prefix);
+          for (idx, name) in names.iter().enumerate() {
+            let val = find_param(name).ok_or_else(|| missing(name))?;
+            if val.is_empty() {
+              return Err(invalid(name));
+            }
+            push_percent_encoded(&mut out, val);
+            if let Some(sep) = matcher.seps.get(idx) {
+              out.push_str(sep);
+            }
+          }
+          out.push_str(&matcher.suffix);
+        }
+        ParsedSeg::Wildcard(name) => {
+          let key = name.as_deref().unwrap_or("*");
+          let val = find_param(key).ok_or_else(|| missing(key))?;
+          let trimmed = val.trim_start_matches('/');
+          if !trimmed.is_empty() {
+            out.push('/');
+            for (idx, part) in trimmed.split('/').enumerate() {
+              if idx > 0 {
+                out.push('/');
+              }
+              push_percent_encoded(&mut out, part);
+            }
+          }
+        }
+      }
+    }
+    if out.is_empty() {
+      out.push('/');
+    }
+    Ok(out)
+  }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct NamedRouteIndex {
+  by_name: RouteMap<Box<str>, Arc<NamedRouteTemplate>>,
+}
+impl NamedRouteIndex {
+  pub(crate) fn unknown_route_err(name: &str) -> ServerError {
+    ServerError::not_found(format!("unknown route name: '{name}'")).with_code("UNKNOWN_ROUTE")
+  }
+  pub(crate) fn url_for<I, P>(&self, name: &str, params: I) -> Res<String>
+  where
+    I: IntoIterator<Item = P>,
+    P: UrlParam,
+  {
+    let tmpl = self.by_name.get(name).ok_or_else(|| Self::unknown_route_err(name))?;
+    let owned: Vec<P> = params.into_iter().collect();
+    let pairs: Vec<(&str, &str)> = owned.iter().map(UrlParam::as_pair).collect();
+    tmpl.render(name, &pairs)
+  }
+}
+
 #[derive(Clone)]
 enum RouteLocation {
   Exact(String),
@@ -616,6 +764,7 @@ pub(crate) struct RouteTable<E> {
   all_methods: MaskCounts,
   index: RouteMap<u64, Vec<RouteLocation>>,
   descriptors: BTreeMap<u64, Arc<protocol::RouteDescriptor>>,
+  named: RouteMap<Box<str>, Vec<(u64, Arc<NamedRouteTemplate>)>>,
 }
 impl<E> Default for RouteTable<E> {
   fn default() -> Self {
@@ -626,6 +775,7 @@ impl<E> Default for RouteTable<E> {
       all_methods: MaskCounts::default(),
       index: RouteMap::with_hasher(FastBuildHasher::default()),
       descriptors: BTreeMap::new(),
+      named: RouteMap::with_hasher(FastBuildHasher::default()),
     }
   }
 }
@@ -709,6 +859,9 @@ impl<E: Clone> RouteTable<E> {
       }
       locs
     };
+    if let Some(name) = desc.options.name.as_deref().filter(|n| !n.is_empty()) {
+      self.named.entry(Box::from(name)).or_default().push((id, Arc::new(NamedRouteTemplate { segs: parsed.into_boxed_slice() })));
+    }
     self.all_methods.update(method_mask, true);
     self.index.insert(id, locs);
     self.descriptors.insert(id, desc);
@@ -718,6 +871,14 @@ impl<E: Clone> RouteTable<E> {
     if let Some(desc) = self.descriptors.remove(&id) {
       let protocol::RouteKind::Http { ref method } = desc.kind;
       self.all_methods.update(method_bit(method), false);
+      if let Some(name) = desc.options.name.as_deref().filter(|n| !n.is_empty())
+        && let Some(entries) = self.named.get_mut(name)
+      {
+        entries.retain(|(rid, _)| *rid != id);
+        if entries.is_empty() {
+          self.named.remove(name);
+        }
+      }
     }
     for loc in locs {
       match loc {
@@ -754,6 +915,15 @@ impl<E: Clone> RouteTable<E> {
       };
       exact.insert(full_key, CompiledExactEntry { mask: slot.bits.mask, has_dynamic_overlap, routes: slot.routes.clone().into_boxed_slice() });
     }
+    let named = (!self.named.is_empty()).then(|| {
+      let mut by_name = RouteMap::with_capacity_and_hasher(self.named.len(), FastBuildHasher::default());
+      for (name, entries) in &self.named {
+        if let Some((_, tmpl)) = entries.last() {
+          by_name.insert(name.clone(), Arc::clone(tmpl));
+        }
+      }
+      Arc::new(NamedRouteIndex { by_name })
+    });
     CompiledRouteTable {
       exact,
       exact_len_mask,
@@ -761,6 +931,7 @@ impl<E: Clone> RouteTable<E> {
       dynamic_count: self.dynamic_count,
       all_methods_mask: self.all_methods.mask,
       descriptors: self.descriptors.values().cloned().collect(),
+      named,
     }
   }
 }
@@ -819,13 +990,36 @@ pub(crate) struct CompiledRouteTable<E> {
   dynamic_count: usize,
   all_methods_mask: u16,
   descriptors: Box<[Arc<protocol::RouteDescriptor>]>,
+  named: Option<Arc<NamedRouteIndex>>,
 }
 impl<E> Default for CompiledRouteTable<E> {
   fn default() -> Self {
-    Self { exact: RouteMap::with_hasher(FastBuildHasher::default()), exact_len_mask: 0, dynamic_root: CompiledNode::default(), dynamic_count: 0, all_methods_mask: 0, descriptors: Box::new([]) }
+    Self {
+      exact: RouteMap::with_hasher(FastBuildHasher::default()),
+      exact_len_mask: 0,
+      dynamic_root: CompiledNode::default(),
+      dynamic_count: 0,
+      all_methods_mask: 0,
+      descriptors: Box::new([]),
+      named: None,
+    }
   }
 }
 impl<E> CompiledRouteTable<E> {
+  #[inline]
+  pub(crate) fn named_index(&self) -> Option<&Arc<NamedRouteIndex>> {
+    self.named.as_ref()
+  }
+  pub(crate) fn url_for<I, P>(&self, name: &str, params: I) -> Res<String>
+  where
+    I: IntoIterator<Item = P>,
+    P: UrlParam,
+  {
+    match &self.named {
+      Some(idx) => idx.url_for(name, params),
+      None => Err(NamedRouteIndex::unknown_route_err(name)),
+    }
+  }
   pub(crate) fn descriptors(&self) -> Vec<protocol::RouteDescriptor> {
     self.descriptors.iter().map(|d| (**d).clone()).collect()
   }

@@ -93,6 +93,9 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
   if state.flags.has_app_state.load(Ordering::Acquire) {
     req.attach_app_state(Arc::clone(&snap.app_state));
   }
+  if let Some(named) = snap.routes.named_index() {
+    req.attach_named_routes(Arc::clone(named));
+  }
   #[cfg(feature = "compression")]
   req.attach_decompression(&state.request_decompression);
   let req_id_val = state.request_id_header.as_ref().and_then(|h| {
