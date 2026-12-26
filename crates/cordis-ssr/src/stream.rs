@@ -68,6 +68,9 @@ impl Default for InFlight {
 }
 
 impl InFlight {
+  fn with_capacity(cap: usize) -> Self {
+    if cap <= IN_FLIGHT_SMALL_CAP { Self::Small { items: VecDeque::with_capacity(cap), cursor: 0 } } else { Self::Large(FuturesUnordered::new()) }
+  }
   fn push(&mut self, item: PendingBoundary) {
     match self {
       Self::Small { items, .. } if items.len() < IN_FLIGHT_SMALL_CAP => items.push_back(item),
@@ -933,7 +936,7 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
   #[inline]
   fn reserve_children(&mut self, len: usize) {
     if len >= 8 {
-      self.out.reserve(len.saturating_mul(128).min(512 * 1024).min(self.budget.limit.saturating_sub(self.out.len())));
+      self.out.reserve(len.saturating_mul(152).min(512 * 1024).min(self.budget.limit.saturating_sub(self.out.len())));
     }
   }
   #[inline(always)]
@@ -1459,14 +1462,32 @@ fn assemble_with_root_attrs(req: AssembleReq<'_>) -> Result<(String, bool, bool)
     BodyOutput::Chunks(chunks, total_body) => {
       let (b_start, b_end, b_rep) = body_splice.as_ref().map_or((0, 0, ""), |(s, e, r)| (*s, *e, r.as_str()));
       let delta_body = total_body.saturating_sub(b_end - b_start) + b_rep.len();
-      p.reserve_exact(head_html.len() + close_len + delta_body + extra);
-      let body_pre = if b_start > 0 { chunks.first().map_or("", |c| &c[..b_start]) } else { "" };
-      push_head_prefix(&mut p, &head_html, close_tag, body_pre, b_rep);
-      if let Some((first, rest)) = chunks.split_first() {
-        p.push_str(&first[b_end..]);
-        rest.iter().for_each(|c| p.push_str(c));
+      let prefix_len = p.len() + head_html.len() + close_len + b_start + b_rep.len();
+      let final_len = prefix_len + total_body.saturating_sub(b_end);
+      let mut it = chunks.into_iter();
+      if let Some(mut first) = it.next() {
+        if first.len() >= 4096 && first.capacity() >= final_len + extra {
+          p.reserve(head_html.len() + close_len + b_start + b_rep.len());
+          push_head_prefix(&mut p, &head_html, close_tag, &first[..b_start], b_rep);
+          first.replace_range(..b_end, &p);
+          for c in it {
+            first.push_str(&c);
+          }
+          first
+        } else {
+          p.reserve_exact(head_html.len() + close_len + delta_body + extra);
+          push_head_prefix(&mut p, &head_html, close_tag, &first[..b_start], b_rep);
+          p.push_str(&first[b_end..]);
+          for c in it {
+            p.push_str(&c);
+          }
+          p
+        }
+      } else {
+        p.reserve_exact(head_html.len() + close_len + delta_body + extra);
+        push_head_prefix(&mut p, &head_html, close_tag, "", b_rep);
+        p
       }
-      p
     }
   };
   let (need_html, need_body) = (!html_attrs.is_empty() && !html_spliced, !body_attrs.is_empty() && !body_spliced);
@@ -2601,7 +2622,7 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
   }
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs: Vec<(u64, Option<Html>)> = Vec::with_capacity(wave_len);
-  let mut inf = InFlight::default();
+  let mut inf = InFlight::with_capacity(wave_len);
   for (idx, (id, efb, fut)) in pending.into_iter().enumerate() {
     err_fbs.push((id, efb));
     inf.push(PendingBoundary { id: idx as u64, fut: TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2).with_abort(opts.abort_signal.clone()) });
@@ -2898,10 +2919,14 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To) -> Result<
       budget.add_base_bytes(shell.len());
       parts.push(OooPart::Html(std::mem::take(&mut shell)));
     }
-    let mut resolved_map: SlotVec<Vec<OooPart>> = SlotVec::default();
+    enum ResolvedBlocking {
+      Html(String),
+      Parts(Vec<OooPart>),
+    }
+    let mut resolved_map: SlotVec<ResolvedBlocking> = SlotVec(Vec::with_capacity(blocking_pend.len()));
     while !blocking_pend.is_empty() {
       for (id, node) in resolve_blocking_wave(std::mem::take(&mut blocking_pend), opts, to).await? {
-        let (mut sub_out, mut sub_parts) = (String::new(), Vec::new());
+        let (mut sub_out, mut sub_parts) = (String::with_capacity(128), Vec::new());
         {
           let mut mode = BlockingOooWalk { head: None, parts: &mut sub_parts, blocking_pend: &mut blocking_pend, suspense_pend: &mut suspense_pend, nid: &mut nid, fb_depth: 0 };
           walk_with_sink([node], WalkTarget { out: &mut sub_out, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, &mut mode, NoTmpl);
@@ -2909,25 +2934,35 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To) -> Result<
         if let Some(e) = budget.err.take() {
           return Err(e);
         }
-        if !sub_out.is_empty() {
-          budget.add_base_bytes(sub_out.len());
-          sub_parts.push(OooPart::Html(sub_out));
+        if sub_parts.is_empty() {
+          if !sub_out.is_empty() {
+            budget.add_base_bytes(sub_out.len());
+            resolved_map.insert(id as usize, ResolvedBlocking::Html(sub_out));
+          }
+        } else {
+          if !sub_out.is_empty() {
+            budget.add_base_bytes(sub_out.len());
+            sub_parts.push(OooPart::Html(sub_out));
+          }
+          resolved_map.insert(id as usize, ResolvedBlocking::Parts(sub_parts));
         }
-        resolved_map.insert(id as usize, sub_parts);
       }
     }
-    let (mut body_chunks, mut total_chunks, mut stack) = (Vec::new(), 0usize, parts.into_iter().rev().collect::<Vec<_>>());
+    let (mut body_chunks, mut total_chunks, mut stack) = (Vec::with_capacity(parts.len()), 0usize, parts.into_iter().rev().collect::<Vec<_>>());
     while let Some(part) = stack.pop() {
       match part {
         OooPart::Html(s) => {
           total_chunks = total_chunks.saturating_add(s.len());
           body_chunks.push(s);
         }
-        OooPart::Blocking(id) => {
-          if let Some(sub) = resolved_map.take(id as usize) {
-            stack.extend(sub.into_iter().rev());
+        OooPart::Blocking(id) => match resolved_map.take(id as usize) {
+          Some(ResolvedBlocking::Html(s)) => {
+            total_chunks = total_chunks.saturating_add(s.len());
+            body_chunks.push(s);
           }
-        }
+          Some(ResolvedBlocking::Parts(sub)) => stack.extend(sub.into_iter().rev()),
+          None => {}
+        },
         OooPart::Head(v) => hs.hoisted.extend(v),
         OooPart::RootAttrs(is_body, a) => hs.extend_root_attrs(is_body, a),
       }
