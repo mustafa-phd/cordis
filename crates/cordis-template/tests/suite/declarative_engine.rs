@@ -17,10 +17,10 @@ use crate::{
 
 fn drop_value_iteratively(root: TemplateValue) {
   let mut stack = vec![root];
-  while let Some(v) = stack.pop() {
-    match v {
-      TemplateValue::List(xs) => stack.extend(xs),
-      TemplateValue::Map(m) => stack.extend(m.into_values()),
+  while let Some(mut v) = stack.pop() {
+    match &mut v {
+      TemplateValue::List(xs) => stack.extend(core::mem::take(xs)),
+      TemplateValue::Map(m) => stack.extend(core::mem::take(m).into_values()),
       _ => {}
     }
   }
