@@ -84,8 +84,11 @@ pub struct HttpResponseEnvelope {
 }
 
 impl HttpResponseEnvelope {
+  fn with_ct(status: u16, ct: &str, body: Vec<u8>) -> Self {
+    Self { status, status_text: String::new(), headers: vec![("content-type".to_string(), ct.to_string())], body }
+  }
   pub fn new(status: u16, body: Vec<u8>) -> Self {
-    Self { status, status_text: String::new(), headers: vec![("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string())], body }
+    Self::with_ct(status, POSTCARD_CONTENT_TYPE, body)
   }
   pub fn ok(body: impl Into<Vec<u8>>) -> Self {
     Self::new(200, body.into())
@@ -130,10 +133,10 @@ impl HttpResponseEnvelope {
     Ok(Self::new(status, encode_postcard_bounded(value, DEFAULT_MAX_ENVELOPE_BYTES).map_err(PostcardDecodeError::into_postcard_encode_error)?))
   }
   pub fn text(body: impl Into<String>) -> Self {
-    Self { status: 200, status_text: String::new(), headers: vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }
+    Self::with_ct(200, "text/plain;charset=UTF-8", body.into().into_bytes())
   }
   pub fn html(body: impl Into<String>) -> Self {
-    Self { status: 200, status_text: String::new(), headers: vec![("content-type".to_string(), "text/html;charset=UTF-8".to_string())], body: body.into().into_bytes() }
+    Self::with_ct(200, "text/html;charset=UTF-8", body.into().into_bytes())
   }
   pub fn redirect(status: u16, location: impl Into<String>) -> Self {
     Self { status, status_text: String::new(), headers: vec![("location".to_string(), location.into())], body: Vec::new() }

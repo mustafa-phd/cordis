@@ -52,12 +52,7 @@ impl<'a> VerifyPolicy<'a> {
   }
   fn resolve_key(&self, key_id: &Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
     match self.key {
-      VerifyKey::PublicKey(pk) => {
-        if *key_id != pk.key_id() {
-          return Err(IntegrityError::VerificationFailed);
-        }
-        Ok(pk)
-      }
+      VerifyKey::PublicKey(pk) => (*key_id == pk.key_id()).then_some(pk).ok_or(IntegrityError::VerificationFailed),
       VerifyKey::TrustStore(store) => {
         let now = match self.now_unix_secs {
           Some(ts) => ts,
@@ -69,12 +64,12 @@ impl<'a> VerifyPolicy<'a> {
   }
 }
 
-fn validate_origin(origin: &str) -> Result<(), IntegrityError> {
-  if origin.is_empty() {
+fn validate_origin_len(len: usize) -> Result<(), IntegrityError> {
+  if len == 0 {
     return Err(IntegrityError::Serialization("ledger checkpoint origin cannot be empty".into()));
   }
-  if origin.len() > MAX_LEDGER_ORIGIN_BYTES {
-    return Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: origin.len() });
+  if len > MAX_LEDGER_ORIGIN_BYTES {
+    return Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: len });
   }
   Ok(())
 }
@@ -87,7 +82,7 @@ fn de_bounded_origin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D
       write!(f, "non-empty ledger checkpoint origin (max {MAX_LEDGER_ORIGIN_BYTES} bytes)")
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
-      validate_origin(v).map_err(de::Error::custom)?;
+      validate_origin_len(v.len()).map_err(de::Error::custom)?;
       Ok(v.to_owned())
     }
   }
@@ -101,7 +96,6 @@ struct CheckpointBodyWire<'a> {
   head_hash: &'a Blake3Hash,
   merkle_root: &'a Blake3Hash,
 }
-
 #[derive(Deserialize)]
 struct CheckpointBody {
   #[serde(deserialize_with = "de_bounded_origin")]
@@ -121,16 +115,26 @@ pub struct LedgerCheckpoint {
   pub key_id: Blake3Hash,
   pub signature: MlDsa65Signature,
 }
-
 impl Serialize for LedgerCheckpoint {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    self.as_wire().serialize(s)
+    SignedEnvelopeRef {
+      version: self.version,
+      key_id: &self.key_id,
+      body: CheckpointBodyWire { origin: &self.origin, entry_count: self.entry_count, head_hash: &self.head_hash, merkle_root: &self.merkle_root },
+      signature: &self.signature,
+    }
+    .serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for LedgerCheckpoint {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     SignedEnvelope::<CheckpointBody>::deserialize(d).map(Self::from_envelope)
   }
+}
+
+#[inline]
+fn check_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash) -> Result<(), IntegrityError> {
+  (expected == actual).then_some(()).ok_or_else(|| IntegrityError::DigestMismatch { label: label.into(), expected, actual })
 }
 
 impl LedgerCheckpoint {
@@ -145,14 +149,6 @@ impl LedgerCheckpoint {
     h.update_len_prefixed(origin.as_bytes());
     h.finalize()
   }
-  fn as_wire(&self) -> SignedEnvelopeRef<'_, CheckpointBodyWire<'_>> {
-    SignedEnvelopeRef {
-      version: self.version,
-      key_id: &self.key_id,
-      body: CheckpointBodyWire { origin: &self.origin, entry_count: self.entry_count, head_hash: &self.head_hash, merkle_root: &self.merkle_root },
-      signature: &self.signature,
-    }
-  }
   fn from_envelope(env: SignedEnvelope<CheckpointBody>) -> Self {
     Self {
       version: env.version,
@@ -165,14 +161,14 @@ impl LedgerCheckpoint {
     }
   }
   fn check_origin(&self, expected_origin: &str) -> Result<(), IntegrityError> {
-    validate_origin(expected_origin)?;
+    validate_origin_len(expected_origin.len())?;
     if self.origin != expected_origin {
       return Err(IntegrityError::OriginMismatch { expected: expected_origin.to_owned(), actual: self.origin.clone() });
     }
     Ok(())
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
-    validate_origin(&self.origin)?;
+    validate_origin_len(self.origin.len())?;
     encode_postcard_bounded(self, DEFAULT_MAX_POSTCARD_BYTES).map_err(|e| map_decode_err(e, "postcard bytes", LEDGER_CHECKPOINT_LABEL))
   }
   pub fn sidecar_path_for(p: &Path) -> PathBuf {
@@ -181,18 +177,9 @@ impl LedgerCheckpoint {
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
     decode_signed_envelope_wire(bytes, DEFAULT_MAX_POSTCARD_BYTES, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL, |r| {
       let origin_len = r.read_usize()?;
-      if origin_len == 0 {
-        return Err(IntegrityError::Serialization("ledger checkpoint origin cannot be empty".into()));
-      }
-      if origin_len > MAX_LEDGER_ORIGIN_BYTES {
-        return Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: origin_len });
-      }
-      let origin_bytes = r.read_bytes(origin_len)?;
-      let origin = core::str::from_utf8(origin_bytes).map_err(|e| ser_err(format!("failed to decode {LEDGER_CHECKPOINT_LABEL}: {e}")))?.to_owned();
-      let entry_count = r.read_varint_u64()?;
-      let head_hash = r.read_hash()?;
-      let merkle_root = r.read_hash()?;
-      Ok(CheckpointBody { origin, entry_count, head_hash, merkle_root })
+      validate_origin_len(origin_len)?;
+      let origin = core::str::from_utf8(r.read_bytes(origin_len)?).map_err(|e| ser_err(format!("failed to decode {LEDGER_CHECKPOINT_LABEL}: {e}")))?.to_owned();
+      Ok(CheckpointBody { origin, entry_count: r.read_varint_u64()?, head_hash: r.read_hash()?, merkle_root: r.read_hash()? })
     })
     .map(Self::from_envelope)
   }
@@ -203,25 +190,19 @@ impl LedgerCheckpoint {
     policy.resolve_key(&self.key_id)
   }
   fn verify_with_resolved(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    validate_origin(&self.origin)?;
-    pk.verify_strict(
-      Self::signing_payload_with_merkle_root(self.version, &self.origin, self.entry_count, &self.head_hash, &self.merkle_root, &self.key_id).as_bytes(),
-      &self.signature,
-      LEDGER_CHECKPOINT_CONTEXT,
-    )
+    validate_origin_len(self.origin.len())?;
+    let digest = Self::signing_payload_with_merkle_root(self.version, &self.origin, self.entry_count, &self.head_hash, &self.merkle_root, &self.key_id);
+    pk.verify_strict(digest.as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
   }
-  /// Verifies this checkpoint's version, origin binding, and ML-DSA-65 signature under `policy`.
   pub fn verify(&self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     self.verify_with_resolved(self.resolve_verified_key(policy)?)
   }
-  /// Verifies an O(log N) Merkle inclusion proof for `entry_hash` against this checkpoint's `merkle_root`.
   pub fn verify_inclusion(&self, proof: &MerkleInclusionProof, entry_hash: &Blake3Hash) -> Result<(), IntegrityError> {
     if proof.tree_size != self.entry_count {
       return Err(IntegrityError::SequenceMismatch { index: 0, expected: self.entry_count, actual: proof.tree_size });
     }
     proof.verify_inclusion(entry_hash, &self.merkle_root)
   }
-  /// Verifies an O(log N) Merkle consistency proof from `earlier` to `self` without requiring the full ledger.
   pub fn verify_consistency_from(&self, earlier: &Self, proof: &MerkleConsistencyProof) -> Result<(), IntegrityError> {
     if self.origin != earlier.origin {
       return Err(IntegrityError::OriginMismatch { expected: earlier.origin.clone(), actual: self.origin.clone() });
@@ -238,7 +219,7 @@ impl LedgerCheckpoint {
 
 impl IntegrityLedger {
   fn build_cp(&self, sk: &MlDsa65SecretKey, origin: &str, deterministic: bool) -> Result<LedgerCheckpoint, IntegrityError> {
-    validate_origin(origin)?;
+    validate_origin_len(origin.len())?;
     self.ensure_verified()?;
     SignedEnvelope::sign_with(
       sk,
@@ -264,7 +245,6 @@ impl IntegrityLedger {
   pub fn sign_checkpoint_for_origin_deterministic(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> {
     self.build_cp(sk, origin, true)
   }
-  /// Verifies that `cp` matches this ledger's current count and head hash under `policy`.
   pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     check_version(cp.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
     cp.check_origin(policy.origin)?;
@@ -272,46 +252,32 @@ impl IntegrityLedger {
     if cp.entry_count != actual_count {
       return Err(IntegrityError::SequenceMismatch { index: self.len(), expected: cp.entry_count, actual: actual_count });
     }
-    let actual_head = self.head();
-    if cp.head_hash != actual_head {
-      return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint head".into(), expected: cp.head_hash, actual: actual_head });
-    }
-    let actual_root = self.merkle_root();
-    if cp.merkle_root != actual_root {
-      return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint merkle root".into(), expected: cp.merkle_root, actual: actual_root });
-    }
+    check_digest("ledger checkpoint head", cp.head_hash, self.head())?;
+    check_digest("ledger checkpoint merkle root", cp.merkle_root, self.merkle_root())?;
     let pk = policy.resolve_key(&cp.key_id)?;
     self.ensure_verified()?;
     cp.verify_with_resolved(pk)
   }
-  fn verify_prefix_merkle_root(&self, entry_count: u64, expected_root: &Blake3Hash) -> Result<(), IntegrityError> {
-    let actual_root = self.merkle_root_at(entry_count).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: entry_count, actual: self.evicted_count() })?;
-    if actual_root != *expected_root {
-      return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint merkle root".into(), expected: *expected_root, actual: actual_root });
-    }
-    Ok(())
+  fn verify_prefix_with_root(&self, cp: &LedgerCheckpoint) -> Result<(), IntegrityError> {
+    self.verify_prefix(cp.entry_count, &cp.head_hash)?;
+    let actual_root = self.merkle_root_at(cp.entry_count).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: cp.entry_count, actual: self.evicted_count() })?;
+    check_digest("ledger checkpoint merkle root", cp.merkle_root, actual_root)
   }
-  /// Verifies that this ledger is an append-only extension of `earlier` under `policy`.
   pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     let pk = earlier.resolve_verified_key(policy)?;
-    self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
-    self.verify_prefix_merkle_root(earlier.entry_count, &earlier.merkle_root)?;
+    self.verify_prefix_with_root(earlier)?;
     earlier.verify_with_resolved(pk)
   }
-  /// Verifies monotonic continuity from `earlier` to `newer` against this ledger under `policy`.
   pub fn verify_checkpoint_continuity(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
-    let earlier_pk = earlier.resolve_verified_key(policy)?;
-    let newer_pk = newer.resolve_verified_key(policy)?;
+    let (earlier_pk, newer_pk) = (earlier.resolve_verified_key(policy)?, newer.resolve_verified_key(policy)?);
     if newer.entry_count < earlier.entry_count {
       return Err(IntegrityError::SequenceMismatch { index: self.len(), expected: earlier.entry_count, actual: newer.entry_count });
     }
     if newer.entry_count == earlier.entry_count && (newer.head_hash != earlier.head_hash || newer.merkle_root != earlier.merkle_root) {
       return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint continuity".into(), expected: earlier.head_hash, actual: newer.head_hash });
     }
-    self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
-    self.verify_prefix_merkle_root(earlier.entry_count, &earlier.merkle_root)?;
-    self.verify_prefix(newer.entry_count, &newer.head_hash)?;
-    self.verify_prefix_merkle_root(newer.entry_count, &newer.merkle_root)?;
+    self.verify_prefix_with_root(earlier)?;
+    self.verify_prefix_with_root(newer)?;
     earlier.verify_with_resolved(earlier_pk)?;
     newer.verify_with_resolved(newer_pk)
   }
