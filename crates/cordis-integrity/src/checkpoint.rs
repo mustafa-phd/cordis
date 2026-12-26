@@ -24,6 +24,7 @@ const LEDGER_CHECKPOINT_LABEL: &str = "ledger checkpoint";
 const C2SP_SIG_PREFIX: &str = "\u{2014} ";
 const C2SP_EXT_PREFIX: &str = "cordis ";
 const C2SP_KEY_HASH_LEN: usize = 4;
+const MAX_C2SP_CANDIDATE_SIGNATURES: usize = 16;
 
 /// Verification key source for [`VerifyPolicy`].
 #[derive(Debug, Clone, Copy)]
@@ -163,6 +164,7 @@ pub struct LedgerCheckpoint {
   pub merkle_root: Blake3Hash,
   pub key_id: Blake3Hash,
   pub signature: MlDsa65Signature,
+  candidate_signatures: Vec<MlDsa65Signature>,
 }
 impl Serialize for LedgerCheckpoint {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -207,6 +209,7 @@ impl LedgerCheckpoint {
       merkle_root: env.body.merkle_root,
       key_id: env.key_id,
       signature: env.signature,
+      candidate_signatures: Vec::new(),
     }
   }
   fn check_origin(&self, expected_origin: &str) -> Result<(), IntegrityError> {
@@ -286,6 +289,8 @@ impl LedgerCheckpoint {
           return Err(ser_err("duplicate C2SP cordis extension line"));
         }
         ext = Some(parse_c2sp_ext_line(rest)?);
+      } else {
+        return Err(ser_err("unexpected unauthenticated C2SP checkpoint extension line"));
       }
     }
     let (version, head_hash, key_id) = ext.ok_or_else(|| ser_err("C2SP checkpoint missing cordis extension line"))?;
@@ -295,7 +300,8 @@ impl LedgerCheckpoint {
       return Err(ser_err("C2SP signed note has empty signature block"));
     }
     let expected_key_hash = &key_id.as_bytes()[..C2SP_KEY_HASH_LEN];
-    let mut matched_sig: Option<MlDsa65Signature> = None;
+    let mut candidates: Vec<MlDsa65Signature> = Vec::new();
+    let mut first_len_err: Option<IntegrityError> = None;
     for sig_line in sig_block.split('\n') {
       let rest = sig_line.strip_prefix(C2SP_SIG_PREFIX).ok_or_else(|| ser_err("C2SP signature line missing em-dash prefix"))?;
       let (signer_name, sig_b64) = rest.split_once(' ').ok_or_else(|| ser_err("C2SP signature line missing space after signer name"))?;
@@ -307,12 +313,37 @@ impl LedgerCheckpoint {
       if decoded.len() < C2SP_KEY_HASH_LEN {
         return Err(ser_err("C2SP signature payload truncated before 4-byte key hash"));
       }
-      if &decoded[..C2SP_KEY_HASH_LEN] == expected_key_hash && matched_sig.is_none() {
-        matched_sig = Some(MlDsa65Signature::try_from_slice(&decoded[C2SP_KEY_HASH_LEN..])?);
+      if &decoded[..C2SP_KEY_HASH_LEN] == expected_key_hash {
+        match MlDsa65Signature::try_from_slice(&decoded[C2SP_KEY_HASH_LEN..]) {
+          Ok(sig) => {
+            if !candidates.contains(&sig) {
+              if candidates.len() >= MAX_C2SP_CANDIDATE_SIGNATURES {
+                return Err(IntegrityError::LimitExceeded { kind: "C2SP candidate signatures", limit: MAX_C2SP_CANDIDATE_SIGNATURES, actual: candidates.len() + 1 });
+              }
+              candidates.push(sig);
+            }
+          }
+          Err(err) => {
+            first_len_err.get_or_insert(err);
+          }
+        }
       }
     }
-    let signature = matched_sig.ok_or_else(|| ser_err("C2SP signed note missing signature matching checkpoint key_id"))?;
-    Ok(Self { version, origin: origin.to_owned(), entry_count, head_hash, merkle_root, key_id, signature })
+    let mut iter = candidates.into_iter();
+    let signature = match iter.next() {
+      Some(sig) => sig,
+      None => return Err(first_len_err.unwrap_or_else(|| ser_err("C2SP signed note missing signature matching checkpoint key_id"))),
+    };
+    let candidate_signatures = iter.collect();
+    Ok(Self { version, origin: origin.to_owned(), entry_count, head_hash, merkle_root, key_id, signature, candidate_signatures })
+  }
+  pub fn from_c2sp_note_verified(text: &str, policy: &VerifyPolicy<'_>) -> Result<Self, IntegrityError> {
+    let mut cp = Self::from_c2sp_note(text)?;
+    let pk = cp.resolve_verified_key(policy)?;
+    let verified_sig = cp.find_verified_signature(pk)?.clone();
+    cp.signature = verified_sig;
+    cp.candidate_signatures.clear();
+    Ok(cp)
   }
   #[inline]
   fn resolve_verified_key<'a>(&self, policy: &VerifyPolicy<'a>) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
@@ -320,10 +351,18 @@ impl LedgerCheckpoint {
     self.check_origin(policy.origin)?;
     policy.resolve_key(&self.key_id)
   }
-  fn verify_with_resolved(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+  fn find_verified_signature(&self, pk: &MlDsa65PublicKey) -> Result<&MlDsa65Signature, IntegrityError> {
     validate_origin_len(self.origin.len())?;
     let digest = Self::signing_payload_with_merkle_root(self.version, &self.origin, self.entry_count, &self.head_hash, &self.merkle_root, &self.key_id);
-    pk.verify_strict(digest.as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
+    for sig in core::iter::once(&self.signature).chain(self.candidate_signatures.iter()) {
+      if pk.verify_strict(digest.as_bytes(), sig, LEDGER_CHECKPOINT_CONTEXT).is_ok() {
+        return Ok(sig);
+      }
+    }
+    Err(IntegrityError::VerificationFailed)
+  }
+  fn verify_with_resolved(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+    self.find_verified_signature(pk).map(|_| ())
   }
   pub fn verify(&self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     self.verify_with_resolved(self.resolve_verified_key(policy)?)
