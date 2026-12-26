@@ -16,7 +16,7 @@ use crate::error::TemplateError;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 use crate::ir::DEFAULT_MAX_COMPONENT_DEPTH;
 use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash};
-use crate::render::{ResolvedCall, ResolvedNodePlan, ResolvedPlan, ScopedComponents, build_prop_map};
+use crate::render::{ResolvedCall, ResolvedNodePlan, ResolvedPlan, ScopedComponents, build_prop_map, build_slot_map};
 
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
 pub const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
@@ -67,6 +67,9 @@ impl ResolvedEntry {
   }
   #[inline]
   pub(crate) fn plan_arc(&self) -> Option<&Arc<ResolvedPlan>> {
+    if let Some(plan) = self.plan.get() {
+      return plan.as_ref();
+    }
     let (_, has_loop, has_comp, _) = self.tpl.summary_flags();
     if !has_comp || (!has_loop && !self.warm.swap(true, AtomicOrdering::Relaxed)) {
       return None;
@@ -94,17 +97,18 @@ fn build_resolved_plan(tpl: &Arc<CompiledTemplate>, root_path: Option<Arc<Path>>
   if !tpl.summary_flags().2 {
     return ResolvedPlan::default();
   }
+  let Ok(root_prog) = tpl.exec_program_arc() else {
+    return ResolvedPlan::default();
+  };
   let mut nodes = Vec::with_capacity(4);
   type NodeKey = (*const CompiledTemplate, Option<Arc<Path>>);
   let mut node_index: Option<HashMap<NodeKey, usize>> = None;
-  nodes.push(ResolvedNodePlan { tpl: Arc::clone(tpl), path: root_path.clone(), children: Vec::new() });
+  nodes.push(ResolvedNodePlan { tpl: Arc::clone(tpl), prog: root_prog, path: root_path.clone(), children: Vec::new() });
   let mut cur = 0usize;
   while cur < nodes.len() {
-    let (cur_tpl, cur_path) = (Arc::clone(&nodes[cur].tpl), nodes[cur].path.clone());
-    if cur_tpl.summary_flags().2
-      && let Ok(prog) = cur_tpl.exec_program()
-      && !prog.components.is_empty()
-    {
+    let (cur_tpl, cur_prog, cur_path) = (Arc::clone(&nodes[cur].tpl), Arc::clone(&nodes[cur].prog), nodes[cur].path.clone());
+    if cur_tpl.summary_flags().2 && !cur_prog.components.is_empty() {
+      let prog = cur_prog.as_ref();
       let scope_map = (!cur_tpl.imports.is_empty()).then(|| cur_path.as_deref().and_then(|p| graph.scoped.scope_map(p))).flatten();
       let allow_flat = !(cur_path.is_some() && root_path.as_deref() != cur_path.as_deref());
       nodes[cur].children = prog
@@ -116,27 +120,27 @@ fn build_resolved_plan(tpl: &Arc<CompiledTemplate>, root_path: Option<Arc<Path>>
             .and_then(|m| m.get(name))
             .map(|(dp, dt)| (Some(Arc::clone(dp)), Arc::clone(dt)))
             .or_else(|| allow_flat.then(|| graph.components.get(name).map(|dt| (graph.scoped.resolve_fallback(name, &dt.hash).cloned(), Arc::clone(dt)))).flatten())?;
-          let prop_map = (!comp.has_dup_props && !comp.has_props_key && comp.props.len() > 1)
-            .then(|| child_tpl.exec_program().ok().and_then(|cp| build_prop_map(prog, &comp.props, cp, comp.has_dup_props, comp.has_props_key)))
-            .flatten();
+          let child_prog = child_tpl.exec_program_arc().ok()?;
+          let prop_map = (!comp.has_dup_props && !comp.has_props_key && comp.props.len() > 1).then(|| build_prop_map(prog, &comp.props, &child_prog, comp.has_dup_props, comp.has_props_key)).flatten();
+          let slot_map = build_slot_map(prog, &comp.slots, &child_prog);
           let ptr = Arc::as_ptr(&child_tpl);
           let node_idx = if let Some(idx_map) = node_index.as_mut() {
             *idx_map.entry((ptr, child_path.clone())).or_insert_with(|| {
               let i = nodes.len();
-              nodes.push(ResolvedNodePlan { tpl: child_tpl, path: child_path, children: Vec::new() });
+              nodes.push(ResolvedNodePlan { tpl: child_tpl, prog: child_prog, path: child_path, children: Vec::new() });
               i
             })
           } else if let Some(i) = nodes.iter().position(|n| Arc::as_ptr(&n.tpl) == ptr && n.path.as_deref() == child_path.as_deref()) {
             i
           } else {
             let i = nodes.len();
-            nodes.push(ResolvedNodePlan { tpl: child_tpl, path: child_path, children: Vec::new() });
+            nodes.push(ResolvedNodePlan { tpl: child_tpl, prog: child_prog, path: child_path, children: Vec::new() });
             if nodes.len() > 8 {
               node_index = Some(nodes.iter().enumerate().map(|(ni, n)| ((Arc::as_ptr(&n.tpl), n.path.clone()), ni)).collect());
             }
             i
           } as u32;
-          Some(ResolvedCall { node_idx, prop_map })
+          Some(ResolvedCall { node_idx, prop_map, slot_map })
         })
         .collect();
     }

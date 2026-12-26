@@ -100,9 +100,13 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       let cancel = Arc::new(AtomicBool::new(false));
       let mut guard = CancelOnDrop { flag: Arc::clone(&cancel), armed: true };
       if stream {
+        let auto_detect_bots = t.auto_detect_bots();
         let slot_errors = SlotErrorStore::default();
         let slot_errors_bg = slot_errors.clone();
         let (html, mut opts, permit) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
+        if auto_detect_bots {
+          opts = opts.with_user_agent(req.header_first("user-agent"));
+        }
         let prepare_timeout = opts.render_timeout.unwrap_or(TEMPLATE_RENDER_TIMEOUT);
         if opts.render_timeout.is_none() {
           opts.render_timeout = Some(TEMPLATE_RENDER_TIMEOUT);

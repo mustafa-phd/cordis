@@ -28,10 +28,12 @@ use crate::ir::{
 pub(crate) struct ResolvedCall {
   pub(crate) node_idx: u32,
   pub(crate) prop_map: Option<Box<[u16]>>,
+  pub(crate) slot_map: Option<Box<[u16]>>,
 }
 
 pub(crate) struct ResolvedNodePlan {
   pub(crate) tpl: Arc<CompiledTemplate>,
+  pub(crate) prog: Arc<ExecProgram>,
   pub(crate) path: Option<Arc<Path>>,
   pub(crate) children: Vec<Option<ResolvedCall>>,
 }
@@ -68,6 +70,24 @@ pub(crate) fn build_prop_map(caller: &ExecProgram, comp_props: &[(StrSpan, FastP
   }
   let mut map = vec![u16::MAX; callee.prop_names.len()];
   fill_prop_map(caller, comp_props, callee, &mut map);
+  Some(map.into_boxed_slice())
+}
+
+fn fill_slot_map(caller: &ExecProgram, comp_slots: &[ComponentSlot], callee: &ExecProgram, dst: &mut [u16]) {
+  for (oi, slot) in callee.slots.iter().enumerate() {
+    let key = if slot.has_name { callee.pool_str(slot.name) } else { DEFAULT_SLOT };
+    if let Some(ci) = comp_slots.iter().position(|cs| cs.name.1 as usize == key.len() && caller.pool_str(cs.name) == key) {
+      dst[oi] = ci as u16;
+    }
+  }
+}
+
+pub(crate) fn build_slot_map(caller: &ExecProgram, comp_slots: &[ComponentSlot], callee: &ExecProgram) -> Option<Box<[u16]>> {
+  if comp_slots.is_empty() || callee.slots.is_empty() || comp_slots.len() >= u16::MAX as usize {
+    return None;
+  }
+  let mut map = vec![u16::MAX; callee.slots.len()];
+  fill_slot_map(caller, comp_slots, callee, &mut map);
   Some(map.into_boxed_slice())
 }
 
@@ -340,6 +360,9 @@ pub(crate) enum AttrPolicy {
 #[inline]
 pub(crate) fn classify_html_attr(name: &str) -> AttrPolicy {
   let Some(&first) = name.as_bytes().first() else { return AttrPolicy::Normal };
+  if matches!(name, "class" | "alt" | "width" | "height" | "lang" | "type" | "rel" | "role" | "title" | "value") {
+    return AttrPolicy::Normal;
+  }
   match first.to_ascii_lowercase() {
     b'd' if is_reserved_cordis_attr(name) => AttrPolicy::Strip,
     b'o' if is_event_handler_attr(name) => AttrPolicy::Strip,
@@ -372,14 +395,93 @@ pub(crate) fn write_sanitized_attr_value(val: &str, kind: SanitizedAttrKind, out
   });
 }
 
+const SRCSET_FLAGS: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let c = i as u8;
+    let mut f = 0u8;
+    if c <= 0x20 || c == 0x7f || c == b',' {
+      f |= 1;
+    }
+    if c < 0x20 || c == 0x7f || c == b'(' {
+      f |= 2;
+    }
+    if matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'') {
+      f |= 4;
+    }
+    t[i] = f;
+    i += 1;
+  }
+  t
+};
+
+#[inline]
+fn try_write_fast_http_srcset(s: &str, buf: &mut String) -> bool {
+  let (b, mut i, mut esc) = (s.as_bytes(), 0usize, 0u8);
+  while i < b.len() {
+    while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+      i += 1;
+    }
+    if i >= b.len() {
+      break;
+    }
+    if b[i..].starts_with(b"https://") {
+      i += 8;
+    } else if b[i..].starts_with(b"http://") {
+      i += 7;
+    } else {
+      return false;
+    }
+    let mut url_flags = 0u8;
+    while i < b.len() && !b[i].is_ascii_whitespace() {
+      url_flags |= SRCSET_FLAGS[b[i] as usize];
+      i += 1;
+    }
+    if url_flags & 1 != 0 {
+      return false;
+    }
+    let mut desc_flags = 0u8;
+    while i < b.len() && b[i] != b',' {
+      desc_flags |= SRCSET_FLAGS[b[i] as usize];
+      i += 1;
+    }
+    if desc_flags & 2 != 0 {
+      return false;
+    }
+    esc |= (url_flags | desc_flags) & 4;
+    i += usize::from(i < b.len() && b[i] == b',');
+  }
+  if esc != 0 {
+    write_escaped_attr(s, buf);
+  } else {
+    buf.push_str(s);
+  }
+  true
+}
+
 fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
   if s.is_empty() {
     return Ok(());
   }
   budget.charge_str_fuel(s.len(), sp)?;
   let b = s.as_bytes();
-  if kind == SanitizedAttrKind::Url && (b.starts_with(b"https://") || b.starts_with(b"http://")) && !b.last().is_some_and(u8::is_ascii_whitespace) {
+  let is_http = b.starts_with(b"https://") || b.starts_with(b"http://");
+  if kind == SanitizedAttrKind::Url && is_http && !b.last().is_some_and(u8::is_ascii_whitespace) {
     return write_charged(s.len(), precharged, false, budget, sp, out, |buf| write_escaped_attr(s, buf));
+  }
+  if kind == SanitizedAttrKind::Srcset && is_http {
+    if s.len() > precharged && s.len() - precharged > budget.remaining_alloc() {
+      return budget.charge_alloc(s.len() - precharged, sp);
+    }
+    let before = out.buf.len();
+    if try_write_fast_http_srcset(s, &mut out.buf) {
+      if let Err(e) = budget.charge_extra(out.buf.len() - before, precharged, sp) {
+        out.buf.truncate(before);
+        return Err(e);
+      }
+      return Ok(());
+    }
   }
   let (buf, mut credit) = (&mut out.buf, precharged);
   let before = buf.len();
@@ -459,9 +561,39 @@ fn write_guarded_i64(pq: &str, quote: char, n: i64, budget: &mut VmBudget, sp: S
   push_guarded_raw(pq, quote, s, budget, sp, out)
 }
 
+const GUARDED_ID_FLAGS: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let c = i as u8;
+    let mut f = 0u8;
+    if !c.is_ascii_alphabetic() && c != b'_' {
+      f |= 1;
+    }
+    if matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'') {
+      f |= 2;
+    }
+    t[i] = f;
+    i += 1;
+  }
+  t
+};
+
 #[inline]
 fn write_guarded_str(pq: &str, quote: char, s: &str, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
   budget.charge_str_fuel(s.len(), sp)?;
+  let b = s.as_bytes();
+  if precharged == 0
+    && let (Some(&first), Some(&last)) = (b.first(), b.last())
+    && (0x21..=0x7E).contains(&first)
+    && (0x21..=0x7E).contains(&last)
+    && !matches!(first, b'c' | b'C' | b'$')
+  {
+    let flags = b.iter().fold(0u8, |acc, &c| acc | GUARDED_ID_FLAGS[c as usize]);
+    if flags == 1 {
+      return push_guarded_raw(pq, quote, s, budget, sp, out);
+    }
+  }
   if !is_blocked_fragment_id(s) {
     let min_len = pq.len().saturating_add(s.len()).saturating_add(quote.len_utf8());
     write_charged(min_len, precharged, false, budget, sp, out, |buf| {
@@ -471,6 +603,22 @@ fn write_guarded_str(pq: &str, quote: char, s: &str, precharged: usize, budget: 
     })?;
   }
   Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn write_guarded_val_slow(pq: &str, quote: char, v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
+  match v {
+    TemplateValue::Float(_) => {
+      let mut s = String::new();
+      let _ = write!(s, "{v}");
+      write_guarded_str(pq, quote, &s, 0, budget, sp, out)
+    }
+    other => {
+      let formatted = format_compound_value(other, budget, sp)?;
+      write_guarded_str(pq, quote, &formatted, formatted.len(), budget, sp, out)
+    }
+  }
 }
 
 #[inline]
@@ -483,15 +631,7 @@ fn write_guarded_val(pq: &str, quote: char, v: &TemplateValue, budget: &mut VmBu
       budget.charge_fuel(1, sp)?;
       push_guarded_raw(pq, quote, if *b { "true" } else { "false" }, budget, sp, out)
     }
-    TemplateValue::Float(_) => {
-      let mut s = String::new();
-      let _ = write!(s, "{v}");
-      write_guarded_str(pq, quote, &s, 0, budget, sp, out)
-    }
-    other => {
-      let formatted = format_compound_value(other, budget, sp)?;
-      write_guarded_str(pq, quote, &formatted, formatted.len(), budget, sp, out)
-    }
+    other => write_guarded_val_slow(pq, quote, other, budget, sp, out),
   }
 }
 
@@ -511,21 +651,29 @@ fn write_guarded_fast_val(pq: &str, quote: char, v: &FastVal<'_, '_>, budget: &m
   }
 }
 
-#[inline]
-fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, ctx: WriteCtx) -> Result<(), TemplateError> {
+#[cold]
+#[inline(never)]
+fn write_val_slow(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, ctx: WriteCtx) -> Result<(), TemplateError> {
   let quote = ctx == WriteCtx::AttrUnquoted;
   match v {
-    TemplateValue::Null => write_null(budget, sp, out, ctx),
-    TemplateValue::Bool(b) => write_str_ctx(if *b { "true" } else { "false" }, budget, sp, out, ctx, 0),
-    TemplateValue::Int(n) => write_i64(*n, budget, sp, out, ctx),
     TemplateValue::Float(_) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, out, |buf| {
       let _ = write!(buf, "{v}");
     }),
-    TemplateValue::String(s) => write_str_ctx(s, budget, sp, out, ctx, 0),
     other => {
       let formatted = format_compound_value(other, budget, sp)?;
       write_str_ctx(&formatted, budget, sp, out, ctx, formatted.len())
     }
+  }
+}
+
+#[inline]
+fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, ctx: WriteCtx) -> Result<(), TemplateError> {
+  match v {
+    TemplateValue::String(s) => write_str_ctx(s, budget, sp, out, ctx, 0),
+    TemplateValue::Int(n) => write_i64(*n, budget, sp, out, ctx),
+    TemplateValue::Null => write_null(budget, sp, out, ctx),
+    TemplateValue::Bool(b) => write_str_ctx(if *b { "true" } else { "false" }, budget, sp, out, ctx, 0),
+    other => write_val_slow(other, budget, sp, out, ctx),
   }
 }
 
@@ -668,29 +816,23 @@ struct SlotScope<'a> {
   prog: &'a ExecProgram,
   slots: &'a [ComponentSlot],
   states: &'a [RefCell<SlotState>],
+  slot_map: Option<&'a [u16]>,
   parent: EvalFrame<'a>,
 }
 impl<'a> SlotScope<'a> {
   #[inline]
-  fn get(&self, key: &str) -> Option<(&'a ComponentSlot, &RefCell<SlotState>)> {
-    let idx = self.slots.iter().position(|s| s.name.1 as usize == key.len() && self.prog.pool_str(s.name) == key)?;
-    Some((&self.slots[idx], &self.states[idx]))
-  }
-}
-
-#[inline(never)]
-fn append_self_range(buf: &mut String, start: usize, end: usize) {
-  buf.reserve(end - start);
-  let (mut pos, mut chunk_buf) = (start, [0u8; 4096]);
-  while pos < end {
-    let avail = (end - pos).min(chunk_buf.len());
-    let cut = if pos + avail < end { buf.floor_char_boundary(pos + avail) - pos } else { avail };
-    let cut = if cut == 0 { buf[pos..].chars().next().map_or(0, char::len_utf8) } else { cut };
-    chunk_buf[..cut].copy_from_slice(&buf.as_bytes()[pos..pos + cut]);
-    if let Ok(s) = std::str::from_utf8(&chunk_buf[..cut]) {
-      buf.push_str(s);
-    }
-    pos += cut;
+  fn find(&self, outlet_idx: u32, key: &str) -> Option<(usize, &'a ComponentSlot)> {
+    let idx = if let Some(map) = self.slot_map
+      && let Some(&mapped) = map.get(outlet_idx as usize)
+    {
+      if mapped == u16::MAX {
+        return None;
+      }
+      mapped as usize
+    } else {
+      self.slots.iter().position(|s| s.name.1 as usize == key.len() && self.prog.pool_str(s.name) == key)?
+    };
+    Some((idx, &self.slots[idx]))
   }
 }
 
@@ -746,6 +888,14 @@ impl<'a> EvalCtx<'a> {
   }
 }
 
+const COMP_CACHE_SIZE: usize = 32;
+
+#[inline]
+fn comp_cache_slot(prog_ptr: *const ExecProgram, call_idx: u32) -> usize {
+  let h = (prog_ptr as usize).wrapping_mul(0x9e37_79b9) ^ (call_idx as usize).wrapping_mul(0x517c_c1b7);
+  ((h >> 6) ^ h) & (COMP_CACHE_SIZE - 1)
+}
+
 #[derive(Clone, Copy)]
 struct CachedCall<'a> {
   prog_ptr: *const ExecProgram,
@@ -753,9 +903,12 @@ struct CachedCall<'a> {
   allow_flat: bool,
   call_idx: u32,
   child: &'a CompiledTemplate,
+  child_prog: &'a ExecProgram,
   child_path: Option<&'a Path>,
   prop_map: [u16; 8],
   prop_map_len: u8,
+  slot_map: [u16; 8],
+  slot_map_len: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -768,6 +921,7 @@ struct PropEvalCtx<'a, 'e> {
 #[derive(Clone, Copy)]
 struct ChildTarget<'a> {
   tpl: &'a CompiledTemplate,
+  prog: &'a ExecProgram,
   path: Option<&'a Path>,
   plan_node: Option<u32>,
 }
@@ -776,6 +930,42 @@ enum RefVal<'a> {
   Null,
   Int(i64),
   Val(&'a TemplateValue),
+}
+
+fn append_self_range_tl(buf: &mut String, start: usize, end: usize) {
+  const MAX_TL_CAP: usize = 64 * 1024;
+  thread_local! {
+    static COPY_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+  }
+  buf.reserve(end - start);
+  let mut copy_with = |scratch: &mut String| {
+    let mut pos = start;
+    while pos < end {
+      let avail = (end - pos).min(MAX_TL_CAP);
+      let cut = if pos + avail < end { buf.floor_char_boundary(pos + avail) - pos } else { avail };
+      let cut = if cut == 0 { buf[pos..].chars().next().map_or(0, char::len_utf8) } else { cut };
+      scratch.clear();
+      scratch.push_str(&buf[pos..pos + cut]);
+      buf.push_str(scratch);
+      pos += cut;
+    }
+    scratch.clear();
+    if scratch.capacity() > MAX_TL_CAP {
+      scratch.shrink_to(MAX_TL_CAP);
+    }
+  };
+  let used_tl = COPY_SCRATCH.with(|cell| {
+    if let Ok(mut scratch) = cell.try_borrow_mut() {
+      copy_with(&mut scratch);
+      true
+    } else {
+      false
+    }
+  });
+  if !used_tl {
+    let mut local = String::new();
+    copy_with(&mut local);
+  }
 }
 
 struct Eval<'a> {
@@ -787,7 +977,7 @@ struct Eval<'a> {
   allow_async: bool,
   raw_attr_mode: bool,
   scratch: SegBuf,
-  comp_cache: [Option<CachedCall<'a>>; 4],
+  comp_cache: Option<Box<[Option<CachedCall<'a>>; COMP_CACHE_SIZE]>>,
 }
 impl<'a> Eval<'a> {
   fn with_op_depth<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
@@ -803,7 +993,22 @@ impl<'a> Eval<'a> {
   fn write_ctx(&self, ctx: WriteCtx) -> WriteCtx {
     if self.raw_attr_mode { WriteCtx::Raw } else { ctx }
   }
-  #[inline(always)]
+  #[cold]
+  #[inline(never)]
+  fn write_local_field_slow(&mut self, sv: SlotVal<'_>, fname: &str, sp: SourceSpan, out: &mut SegBuf, wctx: WriteCtx) -> Result<(), TemplateError> {
+    match sv {
+      SlotVal::Ref(v) => {
+        let res = FastVal::from_local(v).field(fname, sp)?;
+        write_fast_val(&res, self.budget, sp, out, wctx)
+      }
+      SlotVal::Int(n) => {
+        let res = FastVal::Int(n).field(fname, sp)?;
+        write_fast_val(&res, self.budget, sp, out, wctx)
+      }
+      SlotVal::Empty => write_null(self.budget, sp, out, wctx),
+    }
+  }
+  #[inline]
   fn exec_maybe_batched(&mut self, range: OpRange, extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     let total_fuel = extra_fuel + u64::from(batch.static_fuel);
     if batch.straight_line && !self.raw_attr_mode && self.budget.has_batch_headroom(total_fuel, batch.static_bytes as usize, usize::from(batch.max_depth)) {
@@ -844,12 +1049,13 @@ impl<'a> Eval<'a> {
   #[inline(always)]
   fn eval_child(&mut self, target: ChildTarget<'_>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     self.depth += 1;
-    let res = self.eval_tpl(target.tpl, target.path, target.plan_node, props, slots, out);
+    let res = self.eval_tpl(target.tpl, target.prog, target.path, target.plan_node, props, slots, out);
     self.depth -= 1;
     res
   }
+  #[allow(clippy::too_many_arguments)]
   fn eval_tpl(
-    &mut self, tpl: &CompiledTemplate, cur_path: Option<&Path>, plan_node: Option<u32>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>,
+    &mut self, tpl: &CompiledTemplate, prog: &ExecProgram, cur_path: Option<&Path>, plan_node: Option<u32>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>,
   ) -> Result<(), TemplateError> {
     self.budget.check_cancelled(SourceSpan::default())?;
     if self.depth > self.ctx.max_component_depth {
@@ -860,7 +1066,6 @@ impl<'a> Eval<'a> {
       map: (plan_node.is_none() && !tpl.imports.is_empty()).then(|| self.ctx.scoped_components.filter(|sc| !sc.by_path.is_empty()).zip(cur_path).and_then(|(sc, p)| sc.by_path.get(p))).flatten(),
     };
     let prop_schema = (!tpl.prop_schema.is_empty()).then_some(&tpl.prop_schema);
-    let prog = tpl.exec_program()?;
     if prog.max_slots == 0 && prog.fm_bindings.is_empty() {
       let env = EvalEnv::with_table(props, prop_schema, &[]);
       return self.exec_maybe_batched(prog.root_range, 1, prog.root_batch, EvalFrame { prog, scope, plan_node, env: &env, slots }, out);
@@ -1009,6 +1214,22 @@ impl<'a> Eval<'a> {
             out.out.buf.push_str(prog.pool_str(span));
           }
         }
+        ExecOp::WriteLocalField { slot, field, ctx, span } => {
+          let (sp, wctx) = (prog.span(span), self.write_ctx(ctx));
+          if !BATCHED {
+            self.budget.check_depth(2, sp)?;
+            self.budget.charge_fuel(3, sp)?;
+          }
+          let fname = prog.pool_str(field);
+          match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
+            SlotVal::Ref(TemplateValue::Map(m)) => match m.get(fname) {
+              Some(v) => write_val(v, self.budget, sp, out.out, wctx)?,
+              None => write_null(self.budget, sp, out.out, wctx)?,
+            },
+            SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => write_null(self.budget, sp, out.out, wctx)?,
+            other => self.write_local_field_slow(other, fname, sp, out.out, wctx)?,
+          }
+        }
         ExecOp::WriteRef { target, ctx, span } => {
           let (sp, wctx) = (prog.span(span), self.write_ctx(ctx));
           match self.eval_simple_ref::<1, BATCHED>(target, prog, env, slot_slice, sp)? {
@@ -1070,6 +1291,18 @@ impl<'a> Eval<'a> {
           let sp = prog.span(span);
           let val = eval_expr_prog(prog, prog_idx, env, self.ctx.hosts, self.budget, sp, BATCHED)?;
           write_fast_val(&val, self.budget, sp, out.out, self.write_ctx(ctx))?;
+        }
+        ExecOp::BatchRun(idx) => {
+          if BATCHED {
+            unreachable!();
+          }
+          let seg = prog.batches[idx as usize];
+          if !self.raw_attr_mode && self.budget.has_batch_headroom(u64::from(seg.batch.static_fuel), seg.batch.static_bytes as usize, usize::from(seg.batch.max_depth)) {
+            self.budget.commit_batch_unchecked(u64::from(seg.batch.static_fuel), seg.batch.static_bytes as usize);
+            self.exec_range::<true>(seg.range, frame, out)?;
+          } else {
+            self.exec_range::<false>(seg.range, frame, out)?;
+          }
         }
         ExecOp::GuardedAttrExpr(idx) => {
           let g = prog.guarded_exprs[idx as usize];
@@ -1180,53 +1413,59 @@ impl<'a> Eval<'a> {
     let key = if s.has_name { frame.prog.pool_str(s.name) } else { DEFAULT_SLOT };
     let mut handled = false;
     if let Some(slot_scope) = slots
-      && let Some((slot_info, state_cell)) = slot_scope.get(key)
+      && let Some((slot_idx, slot_info)) = slot_scope.find(idx, key)
     {
-      let state = state_cell.borrow();
-      match &*state {
-        SlotState::Unrendered => {
-          drop(state);
-          let start = out.out.pos();
-          self.with_op_depth(SourceSpan::default(), |e| e.exec_maybe_batched(slot_info.range, 0, slot_info.batch, slot_scope.parent, out))?;
-          let end = out.out.pos();
-          *state_cell.borrow_mut() = if start == end {
-            SlotState::Empty
-          } else {
-            handled = true;
-            if out.main_ref.is_none() {
-              SlotState::InMain(start, end)
+      if let Some(state_cell) = slot_scope.states.get(slot_idx) {
+        let state = state_cell.borrow();
+        match &*state {
+          SlotState::Unrendered => {
+            drop(state);
+            let start = out.out.pos();
+            self.with_op_depth(SourceSpan::default(), |e| e.exec_maybe_batched(slot_info.range, 0, slot_info.batch, slot_scope.parent, out))?;
+            let end = out.out.pos();
+            *state_cell.borrow_mut() = if start == end {
+              SlotState::Empty
             } else {
-              let mut buf = SegBuf::new();
-              copy_seg_range(Some(out.out), start, end, &mut buf, self.budget, true)?;
-              SlotState::Buffered(Box::new(buf))
+              handled = true;
+              if out.main_ref.is_none() {
+                SlotState::InMain(start, end)
+              } else {
+                let mut buf = SegBuf::new();
+                copy_seg_range(Some(out.out), start, end, &mut buf, self.budget, true)?;
+                SlotState::Buffered(Box::new(buf))
+              }
+            };
+          }
+          SlotState::Empty => {}
+          SlotState::InMain(start, end) => {
+            let (start, end) = (*start, *end);
+            drop(state);
+            handled = true;
+            if out.main_ref.is_none() && start.0 == end.0 && start.0 == out.out.segs.len() {
+              if end.1 > start.1 {
+                self.budget.charge_alloc(end.1 - start.1, SourceSpan::default())?;
+                append_self_range_tl(&mut out.out.buf, start.1, end.1);
+              }
+            } else {
+              *state_cell.borrow_mut() = promote_in_main(out.main_ref, start, end, out.out, self.budget, self.allow_async)?;
             }
-          };
-        }
-        SlotState::Empty => {}
-        SlotState::InMain(start, end) => {
-          let (start, end) = (*start, *end);
-          drop(state);
-          handled = true;
-          if out.main_ref.is_none() && start.0 == end.0 && start.0 == out.out.segs.len() {
-            if end.1 > start.1 {
-              self.budget.charge_alloc(end.1 - start.1, SourceSpan::default())?;
-              append_self_range(&mut out.out.buf, start.1, end.1);
-            }
-          } else {
-            *state_cell.borrow_mut() = promote_in_main(out.main_ref, start, end, out.out, self.budget, self.allow_async)?;
+          }
+          SlotState::Shared(arc) => {
+            let arc = Arc::clone(arc);
+            drop(state);
+            handled = true;
+            self.budget.charge_alloc(arc.len(), SourceSpan::default())?;
+            out.out.push_seg(Seg::Shared(arc));
+          }
+          SlotState::Buffered(buf) => {
+            handled = true;
+            copy_seg_range(Some(buf), (0, 0), buf.pos(), out.out, self.budget, self.allow_async)?;
           }
         }
-        SlotState::Shared(arc) => {
-          let arc = Arc::clone(arc);
-          drop(state);
-          handled = true;
-          self.budget.charge_alloc(arc.len(), SourceSpan::default())?;
-          out.out.push_seg(Seg::Shared(arc));
-        }
-        SlotState::Buffered(buf) => {
-          handled = true;
-          copy_seg_range(Some(buf), (0, 0), buf.pos(), out.out, self.budget, self.allow_async)?;
-        }
+      } else {
+        let start = out.out.pos();
+        self.with_op_depth(SourceSpan::default(), |e| e.exec_maybe_batched(slot_info.range, 0, slot_info.batch, slot_scope.parent, out))?;
+        handled = out.out.pos() != start;
       }
     }
     if !handled {
@@ -1249,38 +1488,63 @@ impl<'a> Eval<'a> {
   }
   fn exec_component_call(&mut self, idx: u32, frame: EvalFrame<'_>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     let EvalFrame { prog, scope, plan_node, env, .. } = frame;
-    let slot_slice = env.slot_table_slice();
+    let eval_ctx = PropEvalCtx { prog, env, slot_slice: env.slot_table_slice() };
     let comp = &prog.components[idx as usize];
-    let name = prog.pool_str(comp.name);
-    let mut inline_map_buf = [u16::MAX; 8];
-    let (target, prop_map): (ChildTarget<'_>, Option<&[u16]>) = if let Some(plan) = self.ctx.resolved_plan
+    if let Some(plan) = self.ctx.resolved_plan
       && let Some(node_idx) = plan_node
     {
-      let call = plan.nodes[node_idx as usize].children.get(idx as usize).and_then(Option::as_ref).ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
+      let call = plan.nodes[node_idx as usize]
+        .children
+        .get(idx as usize)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| TemplateError::Render(format!("component `<{}>` is not registered", prog.pool_str(comp.name))))?;
       let child_node = &plan.nodes[call.node_idx as usize];
-      (ChildTarget { tpl: child_node.tpl.as_ref(), path: child_node.path.as_deref(), plan_node: Some(call.node_idx) }, call.prop_map.as_deref())
-    } else {
-      let (prog_ptr, scope_map_ptr) = (std::ptr::from_ref(prog), scope.map.map_or(std::ptr::null(), std::ptr::from_ref));
-      let allow_flat = !(self.ctx.scoped_components.is_some() && scope.path.is_some() && self.root_path != scope.path);
-      if let Some(hit) = self.comp_cache.iter().flatten().find(|c| c.prog_ptr == prog_ptr && c.call_idx == idx && c.scope_map_ptr == scope_map_ptr && c.allow_flat == allow_flat) {
-        let pm = if comp.props.len() > 1 && hit.prop_map_len > 0 {
-          inline_map_buf = hit.prop_map;
-          Some(&inline_map_buf[..hit.prop_map_len as usize])
-        } else {
-          None
-        };
-        (ChildTarget { tpl: hit.child, path: hit.child_path, plan_node: None }, pm)
-      } else {
-        let (target, len) = self.resolve_component_miss(prog, idx, scope, allow_flat, name, &comp.props, comp.has_dup_props, comp.has_props_key, &mut inline_map_buf)?;
-        (target, (len > 0).then_some(&inline_map_buf[..len as usize]))
-      }
-    };
-    let eval_ctx = PropEvalCtx { prog, env, slot_slice };
+      let target = ChildTarget { tpl: child_node.tpl.as_ref(), prog: child_node.prog.as_ref(), path: child_node.path.as_deref(), plan_node: Some(call.node_idx) };
+      return self.dispatch_component_call(eval_ctx, frame, comp, target, call.prop_map.as_deref(), call.slot_map.as_deref(), out);
+    }
+    let (prog_ptr, scope_map_ptr) = (std::ptr::from_ref(prog), scope.map.map_or(std::ptr::null(), std::ptr::from_ref));
+    let allow_flat = !(self.ctx.scoped_components.is_some() && scope.path.is_some() && self.root_path != scope.path);
+    let cache_slot = comp_cache_slot(prog_ptr, idx);
+    let cached =
+      self.comp_cache.as_deref().and_then(|c| c[cache_slot]).filter(|hit| hit.prog_ptr == prog_ptr && hit.call_idx == idx && hit.scope_map_ptr == scope_map_ptr && hit.allow_flat == allow_flat);
+    if let Some(hit) = cached {
+      let target = ChildTarget { tpl: hit.child, prog: hit.child_prog, path: hit.child_path, plan_node: None };
+      let pm = (comp.props.len() > 1 && hit.prop_map_len > 0).then_some(&hit.prop_map[..hit.prop_map_len as usize]);
+      let sm = (!comp.slots.is_empty() && hit.slot_map_len > 0).then_some(&hit.slot_map[..hit.slot_map_len as usize]);
+      return self.dispatch_component_call(eval_ctx, frame, comp, target, pm, sm, out);
+    }
+    let mut inline_prop_buf = [u16::MAX; 8];
+    let mut inline_slot_buf = [u16::MAX; 8];
+    let name = prog.pool_str(comp.name);
+    let (target, plen, slen) =
+      self.resolve_component_miss(prog, idx, cache_slot, scope, allow_flat, name, &comp.props, &comp.slots, comp.has_dup_props, comp.has_props_key, &mut inline_prop_buf, &mut inline_slot_buf)?;
+    self.dispatch_component_call(eval_ctx, frame, comp, target, (plen > 0).then_some(&inline_prop_buf[..plen as usize]), (slen > 0).then_some(&inline_slot_buf[..slen as usize]), out)
+  }
+  #[inline(always)]
+  #[allow(clippy::too_many_arguments)]
+  fn dispatch_component_call(
+    &mut self, eval_ctx: PropEvalCtx<'_, '_>, frame: EvalFrame<'_>, comp: &crate::ir::ComponentExec, target: ChildTarget<'_>, prop_map: Option<&[u16]>, slot_map: Option<&[u16]>,
+    out: &mut OutputBuf<'_>,
+  ) -> Result<(), TemplateError> {
+    if comp.slots.is_empty() {
+      return self.dispatch_component_props(eval_ctx, &comp.props, target, prop_map, comp.has_dup_props, None, out);
+    }
+    if target.prog.single_use_slots {
+      let scope_val = SlotScope { prog: frame.prog, slots: &comp.slots, states: &[], slot_map, parent: frame };
+      return self.dispatch_component_props(eval_ctx, &comp.props, target, prop_map, comp.has_dup_props, Some(&scope_val), out);
+    }
     match comp.slots.len() {
-      0 => self.dispatch_component_props(eval_ctx, &comp.props, target, prop_map, comp.has_dup_props, None, out),
       1 => {
         let states = [RefCell::new(SlotState::Unrendered)];
-        self.dispatch_component_props(eval_ctx, &comp.props, target, prop_map, comp.has_dup_props, Some(&SlotScope { prog, slots: &comp.slots, states: &states, parent: frame }), out)
+        self.dispatch_component_props(
+          eval_ctx,
+          &comp.props,
+          target,
+          prop_map,
+          comp.has_dup_props,
+          Some(&SlotScope { prog: frame.prog, slots: &comp.slots, states: &states, slot_map, parent: frame }),
+          out,
+        )
       }
       2..=4 => {
         let states = [const { RefCell::new(SlotState::Unrendered) }; 4];
@@ -1290,14 +1554,22 @@ impl<'a> Eval<'a> {
           target,
           prop_map,
           comp.has_dup_props,
-          Some(&SlotScope { prog, slots: &comp.slots, states: &states[..comp.slots.len()], parent: frame }),
+          Some(&SlotScope { prog: frame.prog, slots: &comp.slots, states: &states[..comp.slots.len()], slot_map, parent: frame }),
           out,
         )
       }
       n => {
         self.budget.charge_alloc(n.saturating_mul(std::mem::size_of::<RefCell<SlotState>>()), SourceSpan::default())?;
         let states: Vec<_> = (0..n).map(|_| RefCell::new(SlotState::Unrendered)).collect();
-        self.dispatch_component_props(eval_ctx, &comp.props, target, prop_map, comp.has_dup_props, Some(&SlotScope { prog, slots: &comp.slots, states: &states, parent: frame }), out)
+        self.dispatch_component_props(
+          eval_ctx,
+          &comp.props,
+          target,
+          prop_map,
+          comp.has_dup_props,
+          Some(&SlotScope { prog: frame.prog, slots: &comp.slots, states: &states, slot_map, parent: frame }),
+          out,
+        )
       }
     }
   }
@@ -1305,9 +1577,9 @@ impl<'a> Eval<'a> {
   #[inline(never)]
   #[allow(clippy::too_many_arguments)]
   fn resolve_component_miss(
-    &mut self, prog: &ExecProgram, idx: u32, scope: FrameScope<'_>, allow_flat: bool, name: &str, comp_props: &[(StrSpan, FastPropArg)], has_dup_props: bool, has_props_key: bool,
-    inline_map_buf: &mut [u16; 8],
-  ) -> Result<(ChildTarget<'a>, u8), TemplateError> {
+    &mut self, prog: &ExecProgram, idx: u32, cache_slot: usize, scope: FrameScope<'_>, allow_flat: bool, name: &str, comp_props: &[(StrSpan, FastPropArg)], comp_slots: &[ComponentSlot],
+    has_dup_props: bool, has_props_key: bool, inline_prop_buf: &mut [u16; 8], inline_slot_buf: &mut [u16; 8],
+  ) -> Result<(ChildTarget<'a>, u8, u8), TemplateError> {
     let (child_path, child) = if allow_flat && self.ctx.components_overridden {
       self.ctx.components.get(name).map(|dt| (self.ctx.scoped_components.and_then(|s| s.resolve_fallback(name, &dt.hash).map(Arc::as_ref)), dt.as_ref()))
     } else {
@@ -1321,21 +1593,22 @@ impl<'a> Eval<'a> {
         .or_else(|| allow_flat.then(|| self.ctx.components.get(name).map(|dt| (self.ctx.scoped_components.and_then(|s| s.resolve_fallback(name, &dt.hash).map(Arc::as_ref)), dt.as_ref()))).flatten())
     }
     .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
+    let cprog = child.exec_program()?;
     let mut prop_map_len = 0u8;
-    if !has_dup_props
-      && !has_props_key
-      && comp_props.len() > 1
-      && comp_props.len() <= u16::MAX as usize
-      && let Ok(cprog) = child.exec_program()
-      && (1..=8).contains(&cprog.prop_names.len())
-    {
-      fill_prop_map(prog, comp_props, cprog, inline_map_buf);
+    if !has_dup_props && !has_props_key && comp_props.len() > 1 && comp_props.len() <= u16::MAX as usize && (1..=8).contains(&cprog.prop_names.len()) {
+      fill_prop_map(prog, comp_props, cprog, inline_prop_buf);
       prop_map_len = cprog.prop_names.len() as u8;
     }
+    let mut slot_map_len = 0u8;
+    if !comp_slots.is_empty() && comp_slots.len() < u16::MAX as usize && (1..=8).contains(&cprog.slots.len()) {
+      fill_slot_map(prog, comp_slots, cprog, inline_slot_buf);
+      slot_map_len = cprog.slots.len() as u8;
+    }
     let (prog_ptr, scope_map_ptr) = (std::ptr::from_ref(prog), scope.map.map_or(std::ptr::null(), std::ptr::from_ref));
-    self.comp_cache.rotate_right(1);
-    self.comp_cache[0] = Some(CachedCall { prog_ptr, scope_map_ptr, allow_flat, call_idx: idx, child, child_path, prop_map: *inline_map_buf, prop_map_len });
-    Ok((ChildTarget { tpl: child, path: child_path, plan_node: None }, prop_map_len))
+    let cache = self.comp_cache.get_or_insert_with(|| Box::new([None; COMP_CACHE_SIZE]));
+    cache[cache_slot] =
+      Some(CachedCall { prog_ptr, scope_map_ptr, allow_flat, call_idx: idx, child, child_prog: cprog, child_path, prop_map: *inline_prop_buf, prop_map_len, slot_map: *inline_slot_buf, slot_map_len });
+    Ok((ChildTarget { tpl: child, prog: cprog, path: child_path, plan_node: None }, prop_map_len, slot_map_len))
   }
   #[inline]
   #[allow(clippy::too_many_arguments)]
@@ -1403,10 +1676,29 @@ impl<'a> Eval<'a> {
     out: &mut OutputBuf<'_>,
   ) -> Result<(), TemplateError> {
     if let Some(map) = prop_map {
-      return match props.len() {
-        0..=2 => self.exec_mapped_stack::<2>(eval_ctx, props, target, map, slot_scope, out),
-        3..=4 => self.exec_mapped_stack::<4>(eval_ctx, props, target, map, slot_scope, out),
-        5..=8 => self.exec_mapped_stack::<8>(eval_ctx, props, target, map, slot_scope, out),
+      return match props {
+        [(_, v0), (_, v1)] => {
+          let vals = [self.resolve_fast_prop_arg(eval_ctx.prog, v0, eval_ctx.env, eval_ctx.slot_slice)?, self.resolve_fast_prop_arg(eval_ctx.prog, v1, eval_ctx.env, eval_ctx.slot_slice)?];
+          self.eval_child(target, Props::Mapped(&MappedProps { prog: eval_ctx.prog, prop_keys: props, vals: &vals, map }), slot_scope, out)
+        }
+        [(_, v0), (_, v1), (_, v2)] => {
+          let vals = [
+            self.resolve_fast_prop_arg(eval_ctx.prog, v0, eval_ctx.env, eval_ctx.slot_slice)?,
+            self.resolve_fast_prop_arg(eval_ctx.prog, v1, eval_ctx.env, eval_ctx.slot_slice)?,
+            self.resolve_fast_prop_arg(eval_ctx.prog, v2, eval_ctx.env, eval_ctx.slot_slice)?,
+          ];
+          self.eval_child(target, Props::Mapped(&MappedProps { prog: eval_ctx.prog, prop_keys: props, vals: &vals, map }), slot_scope, out)
+        }
+        [(_, v0), (_, v1), (_, v2), (_, v3)] => {
+          let vals = [
+            self.resolve_fast_prop_arg(eval_ctx.prog, v0, eval_ctx.env, eval_ctx.slot_slice)?,
+            self.resolve_fast_prop_arg(eval_ctx.prog, v1, eval_ctx.env, eval_ctx.slot_slice)?,
+            self.resolve_fast_prop_arg(eval_ctx.prog, v2, eval_ctx.env, eval_ctx.slot_slice)?,
+            self.resolve_fast_prop_arg(eval_ctx.prog, v3, eval_ctx.env, eval_ctx.slot_slice)?,
+          ];
+          self.eval_child(target, Props::Mapped(&MappedProps { prog: eval_ctx.prog, prop_keys: props, vals: &vals, map }), slot_scope, out)
+        }
+        _ if props.len() <= 8 => self.exec_mapped_stack::<8>(eval_ctx, props, target, map, slot_scope, out),
         _ => {
           self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<Cow<'_, TemplateValue>>()), SourceSpan::default())?;
           let mut vals = Vec::with_capacity(props.len());
@@ -1416,6 +1708,26 @@ impl<'a> Eval<'a> {
           self.eval_child(target, Props::Mapped(&MappedProps { prog: eval_ctx.prog, prop_keys: props, vals: &vals, map }), slot_scope, out)
         }
       };
+    }
+    if !has_dup_props {
+      match props {
+        [(k0, v0), (k1, v1)] => {
+          let pairs = [
+            (eval_ctx.prog.pool_str(*k0), self.resolve_fast_prop_arg(eval_ctx.prog, v0, eval_ctx.env, eval_ctx.slot_slice)?),
+            (eval_ctx.prog.pool_str(*k1), self.resolve_fast_prop_arg(eval_ctx.prog, v1, eval_ctx.env, eval_ctx.slot_slice)?),
+          ];
+          return self.eval_child(target, Props::Slice(&pairs), slot_scope, out);
+        }
+        [(k0, v0), (k1, v1), (k2, v2)] => {
+          let pairs = [
+            (eval_ctx.prog.pool_str(*k0), self.resolve_fast_prop_arg(eval_ctx.prog, v0, eval_ctx.env, eval_ctx.slot_slice)?),
+            (eval_ctx.prog.pool_str(*k1), self.resolve_fast_prop_arg(eval_ctx.prog, v1, eval_ctx.env, eval_ctx.slot_slice)?),
+            (eval_ctx.prog.pool_str(*k2), self.resolve_fast_prop_arg(eval_ctx.prog, v2, eval_ctx.env, eval_ctx.slot_slice)?),
+          ];
+          return self.eval_child(target, Props::Slice(&pairs), slot_scope, out);
+        }
+        _ => {}
+      }
     }
     match props.len() {
       0..=2 => self.exec_slice_stack::<2>(eval_ctx, props, target, has_dup_props, slot_scope, out),
@@ -1592,9 +1904,17 @@ fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx
   let (mut seg_buf, mut budget) = (SegBuf::with_capacity(cap), VmBudget::new(ctx.limits).with_cancel_flag(ctx.cancel.map(Arc::clone)));
   let root_path = ctx.scoped_components.and_then(|sc| sc.root.as_deref().filter(|_| sc.matches_root(tpl)).or_else(|| sc.hash_to_path.get_entry(&tpl.hash).map(Arc::as_ref)));
   let root_plan = ctx.resolved_plan.filter(|p| p.nodes.first().is_some_and(|root| std::ptr::eq(Arc::as_ptr(&root.tpl), tpl))).map(|_| 0u32);
+  let root_prog = if root_plan.is_some()
+    && let Some(p) = ctx.resolved_plan
+  {
+    p.nodes[0].prog.as_ref()
+  } else {
+    tpl.exec_program()?
+  };
   let mut out = OutputBuf { out: &mut seg_buf, main_ref: None };
-  Eval { budget: &mut budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false, scratch: SegBuf::new(), comp_cache: [None; 4] }.eval_tpl(
+  Eval { budget: &mut budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false, scratch: SegBuf::new(), comp_cache: None }.eval_tpl(
     tpl,
+    root_prog,
     root_path,
     root_plan,
     Props::Root(props),

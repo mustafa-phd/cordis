@@ -150,7 +150,9 @@ impl<'a> Scanner<'a, '_> {
     } else {
       ls[..cur].partition_point(|&s| s <= end).saturating_sub(1)
     };
-    self.last_line.set(idx);
+    if idx != cur {
+      self.last_line.set(idx);
+    }
     SourceSpan::new(idx + 1, end - ls[idx] + 1, end)
   }
   fn push_lit(ops: &mut Vec<IrOp>, text: String) {
@@ -303,7 +305,7 @@ impl<'a> Scanner<'a, '_> {
                     }
                   } else {
                     let (tag_name, self_closing) = self.scan_html_start_tag_known(nlen, &mut ops, &mut lit, None)?;
-                    if !self_closing && !is_void_tag(tag_name) && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) {
+                    if !self_closing && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) && !is_void_tag(tag_name) {
                       same_tag_depth += 1;
                     }
                   }
@@ -657,34 +659,36 @@ impl<'a> Scanner<'a, '_> {
           return Ok(false);
         }
         let Some((val_start, quoted, rs, re)) = attr.val else { return Ok(false) };
-        let fast = if quoted.is_none() { self.try_single_attr_expr(rs, re)? } else { None };
-        let (mut parts, single) = match fast {
-          Some(pair) => (Vec::new(), Some(pair)),
-          None => {
-            let mut p = self.scan_sub_range(rs, re, EscapeContext::AttrQuoted)?;
-            let s = quoted.is_none().then(|| single_expr(&mut p)).flatten();
-            (p, s)
-          }
-        };
-        if let Some((expr, span)) = single {
+        if quoted.is_none()
+          && let Some((expr, span)) = self.try_single_attr_expr(rs, re)?
+        {
           push_raw(lit, val_start);
           Self::flush_lit(ops, lit);
           ops.push(IrOp::TextExpr { expr, span, context: EscapeContext::AttrUnquoted });
-        } else {
-          let q = quoted.unwrap_or('"');
-          push_raw(lit, if quoted.is_some() { rs } else { val_start });
-          if quoted.is_none() {
-            lit.push(q);
-            visit_static_ops(&mut parts, |s| {
-              if s.contains('"') {
-                *s = s.replace('"', "&quot;");
-              }
-            });
-          }
-          Self::flush_lit(ops, lit);
-          Self::push_ops(ops, parts);
-          lit.push(q);
+          return Ok(false);
         }
+        let mut parts = self.scan_sub_range(rs, re, EscapeContext::AttrQuoted)?;
+        if quoted.is_none()
+          && let Some((expr, span)) = single_expr(&mut parts)
+        {
+          push_raw(lit, val_start);
+          Self::flush_lit(ops, lit);
+          ops.push(IrOp::TextExpr { expr, span, context: EscapeContext::AttrUnquoted });
+          return Ok(false);
+        }
+        let q = quoted.unwrap_or('"');
+        push_raw(lit, if quoted.is_some() { rs } else { val_start });
+        if quoted.is_none() {
+          lit.push(q);
+          visit_static_ops(&mut parts, |s| {
+            if s.contains('"') {
+              *s = s.replace('"', "&quot;");
+            }
+          });
+        }
+        Self::flush_lit(ops, lit);
+        Self::push_ops(ops, parts);
+        lit.push(q);
         Ok(false)
       }
     }

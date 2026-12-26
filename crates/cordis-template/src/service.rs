@@ -15,7 +15,7 @@ use crate::cache::{
 };
 use crate::compiler::TemplateCompiler;
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits};
+use crate::ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits};
 use crate::render::{EvalCtx, EvalScope, RenderContext, ScopedComponents, TemplateStream, eval_to_string, render_stream};
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
@@ -32,6 +32,7 @@ pub struct TemplateConfig {
   pub max_scoped_per_shard: usize,
   pub max_concurrent_renders: usize,
   pub render_permit_timeout: Duration,
+  pub auto_detect_bots: bool,
 }
 impl Default for TemplateConfig {
   fn default() -> Self {
@@ -43,6 +44,7 @@ impl Default for TemplateConfig {
       max_scoped_per_shard: DEFAULT_MAX_SCOPED_PER_SHARD,
       max_concurrent_renders: DEFAULT_MAX_CONCURRENT_RENDERS,
       render_permit_timeout: DEFAULT_RENDER_PERMIT_TIMEOUT,
+      auto_detect_bots: true,
     }
   }
 }
@@ -72,6 +74,7 @@ struct TemplateConfigRaw {
   max_scoped_per_shard: Option<usize>,
   max_concurrent_renders: Option<usize>,
   render_permit_timeout_ms: Option<u64>,
+  auto_detect_bots: Option<bool>,
   render_options: Option<RenderOptionsRaw>,
 }
 
@@ -101,6 +104,9 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
     cfg.max_concurrent_renders = pos("max_concurrent_renders", d.max_concurrent_renders, cfg.max_concurrent_renders)?;
     if let Some(ms) = d.render_permit_timeout_ms {
       cfg.render_permit_timeout = Duration::from_millis(ms);
+    }
+    if let Some(auto) = d.auto_detect_bots {
+      cfg.auto_detect_bots = auto;
     }
     if let Some(ro) = d.render_options {
       let o = &mut cfg.render_options;
@@ -179,6 +185,8 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     .fold(SchemaType::object().field("render_options", ro, false).with_description("SSR rendering options"), |b, (k, d)| b.field(k, u1(), false).with_description(d))
     .field("render_permit_timeout_ms", u0(), false)
     .with_description("Maximum wait time in milliseconds for a render permit (0 fails fast)")
+    .field("auto_detect_bots", SchemaType::Boolean, false)
+    .with_description("Automatically switch streaming routes to in-order HTML for crawler/bot User-Agents")
     .build()
   });
   &SCHEMA
@@ -234,16 +242,19 @@ pub struct TemplateResponse {
 }
 
 pub struct TemplateService {
-  cache: Arc<RwLock<TemplateCache>>,
   resolved: Arc<ResolvedCache>,
-  hosts: ArcSwap<HostRegistry>,
-  compiler: TemplateCompiler,
-  limits: VmLimits,
-  render_options: RenderOptions,
-  max_concurrent_renders: usize,
-  render_permit_timeout: Duration,
   #[cfg(not(target_arch = "wasm32"))]
   render_permits: Arc<tokio::sync::Semaphore>,
+  limits: VmLimits,
+  render_options: RenderOptions,
+  hosts: ArcSwap<HostRegistry>,
+  cache: Arc<RwLock<TemplateCache>>,
+  compiler: TemplateCompiler,
+  max_concurrent_renders: usize,
+  render_permit_timeout: Duration,
+  auto_detect_bots: bool,
+  has_async_slots: AtomicBool,
+  async_slots: ArcSwap<HashMap<String, AsyncSlotProducer>>,
 }
 impl Default for TemplateService {
   fn default() -> Self {
@@ -266,14 +277,20 @@ impl TemplateService {
       cache: Arc::new(RwLock::new(cache)),
       resolved,
       hosts: ArcSwap::from_pointee(HostRegistry::new()),
+      async_slots: ArcSwap::from_pointee(HashMap::new()),
+      has_async_slots: AtomicBool::new(false),
       compiler,
       limits: cfg.limits,
       render_options: cfg.render_options,
       max_concurrent_renders,
       render_permit_timeout: cfg.render_permit_timeout,
+      auto_detect_bots: cfg.auto_detect_bots,
       #[cfg(not(target_arch = "wasm32"))]
       render_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_renders)),
     }
+  }
+  pub fn auto_detect_bots(&self) -> bool {
+    self.auto_detect_bots
   }
   pub fn max_source_bytes(&self) -> usize {
     self.compiler.max_source_bytes
@@ -327,6 +344,19 @@ impl TemplateService {
   }
   pub fn register_host_fn_ref<F: Fn(&[&TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
     self.insert_host_entry(name.into(), HostEntry::Ref(Arc::new(f)));
+  }
+  pub fn register_async_slot<F, Fut>(&self, name: impl Into<String>, producer: F)
+  where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<String, TemplateError>> + Send + 'static,
+  {
+    let (name, prod): (String, AsyncSlotProducer) = (name.into(), Arc::new(move || Box::pin(producer())));
+    self.async_slots.rcu(|cur| {
+      let mut next = (**cur).clone();
+      next.insert(name.clone(), Arc::clone(&prod));
+      next
+    });
+    self.has_async_slots.store(true, AtomicOrdering::Release);
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub fn is_cached_inline_safe(&self, path: impl AsRef<Path>) -> Option<bool> {
@@ -420,13 +450,21 @@ impl TemplateService {
   }
   fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
-    Ok(RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(&resolved.scoped))))
+    let mut rc = RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(&resolved.scoped)));
+    if self.has_async_slots.load(AtomicOrdering::Acquire) {
+      rc.async_slots = (**self.async_slots.load()).clone();
+    }
+    Ok(rc)
   }
   fn build_render_context_for_entry_inner(&self, entry: &ResolvedEntry, include_all_hosts: bool) -> Result<RenderContext, TemplateError> {
     static EMPTY_HOSTS_ARC: std::sync::LazyLock<Arc<HostRegistry>> = std::sync::LazyLock::new(|| Arc::new(HostRegistry::new()));
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
     let hosts = if include_all_hosts || entry.has_host_call() { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS_ARC) };
-    Ok(RenderContext::from_parts(Arc::clone(&entry.graph.components), hosts, self.limits, opts, Some(Arc::clone(&entry.graph.scoped))).with_resolved_plan(entry.plan_arc().cloned()))
+    let mut rc = RenderContext::from_parts(Arc::clone(&entry.graph.components), hosts, self.limits, opts, Some(Arc::clone(&entry.graph.scoped))).with_resolved_plan(entry.plan_arc().cloned());
+    if self.has_async_slots.load(AtomicOrdering::Acquire) {
+      rc.async_slots = (**self.async_slots.load()).clone();
+    }
+    Ok(rc)
   }
   pub(crate) fn build_render_context_for_entry(&self, entry: &ResolvedEntry) -> Result<RenderContext, TemplateError> {
     self.build_render_context_for_entry_inner(entry, false)
