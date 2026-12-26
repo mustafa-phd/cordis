@@ -421,14 +421,14 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
         fg.push('}');
       }
       b'*' => {
-        let (prev_ok, mut j) = (i == 0 || matches!(b[i - 1], b'/' | b'{' | b','), i);
+        let mut j = i;
         (is_lit, trim_lead) = (false, false);
         while j < b.len() && b[j] == b'*' {
           fg.push('*');
           j += 1;
         }
         *cost = cost.saturating_add(j - i - 1);
-        unbounded |= j - i == 2 && prev_ok && (j == b.len() || matches!(b[j], b'/' | b'}' | b','));
+        unbounded |= j - i >= 2;
         i = j;
       }
       b'?' | b'[' => {

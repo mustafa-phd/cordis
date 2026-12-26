@@ -72,12 +72,47 @@ fn glob_matcher_indexes_pruning_and_dos_caps() {
   assert_eq!(bounded.max_depth(), Some(3));
   assert!(bounded.is_match("src/a/lib.rs") && !bounded.is_match("src/a/sub/lib.rs"));
 
+  for pat in ["src/**.rs", "a**b", "src/***", "{a/**.rs,b/*.ts}"] {
+    assert_eq!(GlobMatcher::try_new([pat]).unwrap().max_depth(), None, "expected unbounded depth for {pat}");
+  }
+  assert_eq!(GlobMatcher::try_new(["src/*.rs"]).unwrap().max_depth(), Some(2));
+  assert_eq!(GlobMatcher::try_new(["{a/*.rs,b/c/*.ts}"]).unwrap().max_depth(), Some(3));
+  assert_eq!(GlobMatcher::try_new([r"\*\*"]).unwrap().max_depth(), Some(1));
+  assert_eq!(GlobMatcher::try_new([r"src/\*\*.rs"]).unwrap().max_depth(), Some(2));
+  assert_eq!(GlobMatcher::try_new([r"src/\*\*/foo/*.rs"]).unwrap().max_depth(), Some(4));
+  assert_eq!(GlobMatcher::try_new([r"src/\**.rs"]).unwrap().max_depth(), Some(2));
+
   let deep_brace = format!("{}a{}", "{".repeat(20), "}".repeat(20));
   let huge = format!("{}*", "a".repeat(5000));
   for bad in [&deep_brace, &huge] {
     assert_eq!(GlobMatcher::try_new([bad]).unwrap_err().code, FsErrorCode::InvalidPath);
   }
   assert!(!GlobMatcher::try_new(["foo\\"]).unwrap().is_match("foo\\"));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn glob_non_separated_globstar_finds_nested_files() {
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///ws/src/sub/deep").await.unwrap();
+  fs.mkdir_all("memory:///ws/a/x").await.unwrap();
+  fs.write_file("memory:///ws/src/top.rs", "top").await.unwrap();
+  fs.write_file("memory:///ws/src/sub/deep/file.rs", "deep").await.unwrap();
+  fs.write_file("memory:///ws/a/x/b", "ab").await.unwrap();
+
+  let collect_urls = |pat: &'static str| {
+    let fs = fs.clone();
+    async move {
+      let mut urls: Vec<String> = fs.glob("memory:///ws/", [pat]).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.url.to_string()).collect();
+      urls.sort();
+      urls
+    }
+  };
+
+  assert_eq!(collect_urls("src/**.rs").await, vec!["memory:///ws/src/sub/deep/file.rs", "memory:///ws/src/top.rs"]);
+  assert_eq!(collect_urls("a**b").await, vec!["memory:///ws/a/x/b"]);
+  assert!(collect_urls("src/***").await.iter().any(|u| u == "memory:///ws/src/top.rs"));
+  assert_eq!(collect_urls("src/*.rs").await, vec!["memory:///ws/src/top.rs"]);
 }
 
 #[test]
