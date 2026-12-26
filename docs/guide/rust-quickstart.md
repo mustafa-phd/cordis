@@ -19,7 +19,7 @@ If you are working inside a clone of the Cordis repository, `rustup` automatical
 
 ## 1. Run the Native HTTP Server (`cordis-server`)
 
-The standalone starter in [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) boots `cordis_server::Server` on **`ntex`** and **`tokio`**, registers fiber-scoped HTTP routes (including a binary `postcard` RPC endpoint), and drains connections cleanly on `Ctrl+C`.
+The standalone starter in [`examples/rust-server`](https://github.com/mustafa-phd/cordis/tree/main/examples/rust-server) boots `cordis_server::Server` on **`ntex`** and **`tokio`**, registers fiber-scoped HTTP routes (including a binary `postcard` RPC endpoint), and drains connections cleanly on `Ctrl+C`.
 
 Start the server from the repository root:
 
@@ -87,7 +87,7 @@ ctx.fiber().dispose().await?;
 
 ## 2. Run the Native CLI (`cordis-cli`)
 
-The native Rust CLI in [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) implements the `cordis` binary, daemon supervisor with length-prefixed binary `postcard` IPC, and ML-DSA-65 WASM plugin signing commands (`keygen`, `sign-wasm`, `verify-wasm`).
+The native Rust CLI in [`crates/cordis-cli`](https://github.com/mustafa-phd/cordis/tree/main/crates/cordis-cli) implements the `cordis` binary, daemon supervisor with length-prefixed binary `postcard` IPC, and ML-DSA-65 WASM plugin signing commands (`keygen`, `sign-wasm`, `verify-wasm`).
 
 Inspect available commands and flags:
 
@@ -118,7 +118,7 @@ cargo run --locked -p cordis-cli -- verify-wasm ./my_plugin.wasm --trust-key ./c
 
 Cordis enforces a **WASM-only plugin policy**: native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`) are rejected by `WasmPluginLoader`, and all cross-boundary event/RPC payloads use compact binary **`postcard`** serialization over the versioned `cordis:plugin@1.0.0` WIT world (`crates/cordis-package-wasm/wit/plugin.wit`).
 
-Run the standalone Wasmtime host + guest example in [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin):
+Run the standalone Wasmtime host + guest example in [`examples/wasmtime-plugin`](https://github.com/mustafa-phd/cordis/tree/main/examples/wasmtime-plugin):
 
 ```bash
 cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml
