@@ -162,7 +162,10 @@ pub mod loader {
     WasmPluginObserver, WasmSource, validate_fs_root, validate_wasm_component_header,
   };
   #[cfg(feature = "wasi-http")]
-  pub use crate::runtime::{WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse};
+  pub use crate::runtime::{
+    DEFAULT_MAX_HTTP_CHAIN_DEPTH, LOCAL_HTTP_SERVICE_DOMAIN, WasiHttpErrorCode, WasiHttpIncomingRequestData, WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest,
+    WasiHttpOutboundHookResponse, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse,
+  };
   #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
   pub use crate::stores::{KvStore, VariablesStore};
 }

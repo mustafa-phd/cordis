@@ -197,10 +197,14 @@ impl WasmWasiPolicy {
     let mut env = BTreeMap::new();
     if limits.allow_env && limits.max_env_entries > 0 && !ceiling.env.is_empty() {
       let mut tot = 0usize;
-      for (k, v) in self.env.iter().filter(|(k, v)| ceiling.env.contains_key(*k) && k.len() + v.len() <= MAX_ITEM) {
+      for k in self.env.keys() {
         when!(env.len() >= limits.max_env_entries => break);
-        let n = k.len().saturating_add(v.len());
-        when!(tot.saturating_add(n) <= MAX_TOTAL => { tot += n; env.insert(k.clone(), v.clone()); });
+        let_or!(Some(host_val) = ceiling.env.get(k) => continue);
+        let n = k.len().saturating_add(host_val.len());
+        when!(n <= MAX_ITEM && tot.saturating_add(n) <= MAX_TOTAL => {
+          tot += n;
+          env.insert(k.clone(), host_val.clone());
+        });
       }
     }
     let mut args = Vec::new();

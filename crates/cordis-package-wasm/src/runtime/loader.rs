@@ -269,6 +269,28 @@ impl WasmPluginLoader {
     self.wasi_http.block_private_ips = block;
     self
   }
+  #[cfg(feature = "wasi-http")]
+  pub fn with_max_http_chain_depth(mut self, max_depth: u8) -> Self {
+    self.wasi_http.max_chain_depth = max_depth.clamp(1, wasi_http::MAX_HTTP_CHAIN_DEPTH_CAP);
+    self
+  }
+  #[cfg(feature = "wasi-http")]
+  pub fn register_local_http_service(&self, service_name: &str, handle: super::handle::WasmPluginHandle) -> Result<(), WasmHostError> {
+    self.wasi_http.register_local_service(service_name, handle)
+  }
+  #[cfg(feature = "wasi-http")]
+  pub fn unregister_local_http_service(&self, service_name: &str) -> bool {
+    self.wasi_http.unregister_local_service(service_name)
+  }
+  #[cfg(feature = "wasi-http")]
+  pub fn with_outbound_http_hook(self, hook: wasi_http::WasiHttpOutboundHook) -> Self {
+    self.wasi_http.set_outbound_hook(Some(hook));
+    self
+  }
+  #[cfg(feature = "wasi-http")]
+  pub fn set_outbound_http_hook(&self, hook: Option<wasi_http::WasiHttpOutboundHook>) {
+    self.wasi_http.set_outbound_hook(hook);
+  }
   opt_builders! {
     with_log_sink(sink: WasmLogSink) => log_sink = Some(sink);
     #[cfg(feature = "wasi-cloud")]

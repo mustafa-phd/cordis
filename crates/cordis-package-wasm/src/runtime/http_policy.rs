@@ -43,11 +43,16 @@ fn is_blocked_host_for_policy(host: &str, allow_loopback: bool, block_private_ip
   is_blocked_hostname_for_policy(trimmed, allow_loopback, block_private_ips)
 }
 pub(crate) fn check_target_url_policy(url: &Url, caller: &WasmRpcCallerContext, policy: &WasmHttpPolicy, kind: &'static str) -> Result<(), UrlPolicyError> {
+  check_target_url_policy_with_local(url, caller, policy, kind, false)
+}
+pub(crate) fn check_target_url_policy_with_local(url: &Url, caller: &WasmRpcCallerContext, policy: &WasmHttpPolicy, kind: &'static str, allow_local_service: bool) -> Result<(), UrlPolicyError> {
   bail_if!(url.scheme() != "http" && url.scheme() != "https", Err(UrlPolicyError::InvalidScheme { kind, scheme: url.scheme().to_owned() }));
   bail_if!(!url.username().is_empty() || url.password().is_some(), Err(UrlPolicyError::UserinfoNotAllowed { kind }));
   caller.check_outbound_host(url).map_err(UrlPolicyError::HostDenied)?;
   let host = url.host_str().ok_or(UrlPolicyError::MissingHost { kind })?;
-  bail_if!(is_blocked_host_for_policy(host, policy.allow_loopback, policy.block_private_ips), Err(UrlPolicyError::BlockedAddress { kind }));
+  if !allow_local_service {
+    bail_if!(is_blocked_host_for_policy(host, policy.allow_loopback, policy.block_private_ips), Err(UrlPolicyError::BlockedAddress { kind }));
+  }
   Ok(())
 }
 #[cfg(feature = "bridge-http")]

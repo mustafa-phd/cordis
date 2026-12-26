@@ -10,7 +10,7 @@ use cordis_package_sdk::services::ssr::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
 use cordis_package_sdk::services::ssr::{HeadElement as SsrHeadElement, RegisterHeadHookRequest};
 #[cfg(feature = "bridge-ssr")]
 use cordis_package_wasm::WasmPluginHandleSlot;
-#[cfg(any(feature = "bridge-template", feature = "bridge-ssr"))]
+#[cfg(feature = "bridges")]
 use cordis_package_wasm::WasmRpcCallerContext;
 #[cfg(any(feature = "bridge-template", feature = "bridge-ssr"))]
 use cordis_package_wasm::bridges::ssr::{SsrBridge, ssr_rpc_service};
@@ -1113,13 +1113,17 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   let empty_c = WasmWasiPolicy::bounded_logger();
   let cl = WasmWasiPolicy::bounded_logger().with_env("SECRET", "leaked").with_args(["--flag"]).clamp_to(&empty_c, allow_caps(64, 64));
   assert!(cl.env.is_empty() && cl.args.is_empty());
-  let (mut ec, mut er) = (WasmWasiPolicy::bounded_logger().with_env("BIG", "allow"), WasmWasiPolicy::bounded_logger().with_env("BIG", "x".repeat(MAX_WASI_ENV_ENTRY_BYTES + 1)));
+  let (mut ec, mut er) = (
+    WasmWasiPolicy::bounded_logger().with_env("BIG", "x".repeat(MAX_WASI_ENV_ENTRY_BYTES + 1)).with_env("HOST_AUTH", "host-secret"),
+    WasmWasiPolicy::bounded_logger().with_env("BIG", "small").with_env("HOST_AUTH", "untrusted-override"),
+  );
   for i in 0..30 {
     let k = format!("K{i:02}");
-    ec = ec.with_env(k.clone(), "allow");
-    er = er.with_env(k, "v".repeat(3000));
+    ec = ec.with_env(k.clone(), "v".repeat(3000));
+    er = er.with_env(k, "untrusted");
   }
   let ce = er.clamp_to(&ec, allow_caps(100, 100));
+  assert_eq!(ce.env.get("HOST_AUTH").map(String::as_str), Some("host-secret"));
   assert!(!ce.env.contains_key("BIG") && ce.env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() <= MAX_WASI_TOTAL_ENV_BYTES && !ce.env.is_empty());
   let mut av = vec!["a".repeat(MAX_WASI_ARG_BYTES + 1)];
   av.extend((0..30).map(|_| "b".repeat(3000)));
@@ -1433,4 +1437,105 @@ async fn fs_rpc_write_paths_reject_leaf_dangling_and_intermediate_symlinks() {
   svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: open_resp.stream_id, chunk: b"streamed-ok".to_vec() }).unwrap()).await.unwrap();
   svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open_resp.stream_id }).unwrap()).await.unwrap();
   assert_eq!(std::fs::read(sandbox.join("ok-dir/streamed.txt")).unwrap(), b"streamed-ok");
+}
+#[tokio::test]
+async fn wasi_p2_poll_random_cli_and_filesystem_loops_enforce_max_host_calls() {
+  use cordis_package_wasm::WasmWasiPreopenDir;
+  let tmp = TempDir::new("wasi-p2-hostcall-meter");
+  let mem_mod = mem_mod_wat(4, 65536, "");
+  let wat = format!(
+    r#"(component
+      (import "wasi:random/random@0.2.0" (instance $rnd (export "get-random-u64" (func (result u64)))))
+      (import "wasi:cli/environment@0.2.0" (instance $cli_env (export "get-environment" (func (result (list (tuple string string)))))))
+      (import "wasi:io/poll@0.2.0" (instance $io_poll
+        (export "pollable" (type $pollable (sub resource)))
+        (export "poll" (func (param "in" (list (borrow $pollable))) (result (list u32))))
+      ))
+      (alias export $io_poll "pollable" (type $pollable_t))
+      (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mono
+        (export "pollable" (type $mp (eq $pollable_t)))
+        (export "subscribe-duration" (func (param "when" u64) (result (own $mp))))
+      ))
+      (import "wasi:filesystem/types@0.2.0" (instance $fs_types (export "descriptor" (type $desc (sub resource)))))
+      (alias export $fs_types "descriptor" (type $desc_t))
+      (import "wasi:filesystem/preopens@0.2.0" (instance $fs_pre
+        (export "descriptor" (type $pd (eq $desc_t)))
+        (export "get-directories" (func (result (list (tuple (own $pd) string)))))
+      ))
+      {mem_mod}
+      (alias export $rnd "get-random-u64" (func $get_rand))
+      (alias export $cli_env "get-environment" (func $get_env))
+      (alias export $io_poll "poll" (func $poll))
+      (alias export $mono "subscribe-duration" (func $sub_dur))
+      (alias export $fs_pre "get-directories" (func $get_dirs))
+      (core func $c_rand (canon lower (func $get_rand)))
+      (core func $c_env (canon lower (func $get_env) (memory $memory) (realloc $realloc)))
+      (core func $c_poll (canon lower (func $poll) (memory $memory) (realloc $realloc)))
+      (core func $c_sub_dur (canon lower (func $sub_dur)))
+      (core func $c_poll_drop (canon resource.drop $pollable_t))
+      (core func $c_dirs (canon lower (func $get_dirs) (memory $memory) (realloc $realloc)))
+      (core module $impl_mod
+        (import "env" "memory" (memory 4))
+        (import "env" "get_rand" (func $get_rand (result i64)))
+        (import "env" "get_env" (func $get_env (param i32)))
+        (import "env" "poll" (func $poll (param i32 i32 i32)))
+        (import "env" "sub_dur" (func $sub_dur (param i64) (result i32)))
+        (import "env" "poll_drop" (func $poll_drop (param i32)))
+        (import "env" "get_dirs" (func $get_dirs (param i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+          (local $mode i32) (local $i i32) (local $p i32)
+          (local.set $mode (i32.load8_u (local.get $payload_ptr)))
+          (if (i32.eq (local.get $mode) (i32.const 0)) (then
+            (loop $l0 (drop (call $get_rand)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l0 (i32.lt_u (local.get $i) (i32.const 40))))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 1)) (then
+            (loop $l1 (call $get_env (i32.const 1024)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l1 (i32.lt_u (local.get $i) (i32.const 40))))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 2)) (then
+            (local.set $p (call $sub_dur (i64.const 0)))
+            (i32.store (i32.const 1024) (local.get $p))
+            (loop $l2 (call $poll (i32.const 1024) (i32.const 1) (i32.const 1040)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l2 (i32.lt_u (local.get $i) (i32.const 40))))
+            (call $poll_drop (local.get $p))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 3)) (then
+            (loop $l3 (call $get_dirs (i32.const 1024)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l3 (i32.lt_u (local.get $i) (i32.const 40))))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 4)) (then
+            (drop (call $get_rand))
+          ))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+          (i32.const 256)
+        )
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "get_rand" (func $c_rand))
+        (export "get_env" (func $c_env))
+        (export "poll" (func $c_poll))
+        (export "sub_dur" (func $c_sub_dur))
+        (export "poll_drop" (func $c_poll_drop))
+        (export "get_dirs" (func $c_dirs))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse WASI P2 metering WAT");
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { max_host_calls: Some(15), ..Default::default() };
+  let policy = WasmWasiPolicy::bounded_logger().with_preopened_dir(WasmWasiPreopenDir::read_only(tmp.path().to_string_lossy(), "/mnt"));
+  let loader = permissive_loader(limits).with_wasi_policy(policy);
+  let (fiber, handle) = crate::common::mount_loaded(&ctx, &loader, "wasi-p2-meter", wasm).await.expect("mount");
+
+  for (mode, label) in [(0u8, "random"), (1, "cli/env"), (2, "io/poll"), (3, "filesystem/preopens")] {
+    let err = handle.call_service("probe", "run", vec![mode]).await.expect_err(&format!("{label} loop must hit max_host_calls"));
+    assert!(err.to_string().contains("WASM host call limit exceeded"), "{label}: expected host call limit exceeded, got: {err}");
+  }
+  // A single call within budget succeeds after trapped invocations.
+  handle.call_service("probe", "run", vec![4u8]).await.expect("single WASI call within budget must succeed");
+  fiber.dispose().await.expect("dispose");
 }

@@ -18,6 +18,8 @@ use cordis_core::{
   lock::lock,
   {Context, Inject},
 };
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+use std::sync::atomic::AtomicUsize;
 use std::{
   collections::HashMap,
   io,
@@ -152,9 +154,89 @@ impl ResourceLimiter for TrackingStoreLimits {
     ref: instances() -> usize, tables() -> usize, memories() -> usize
   );
 }
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+#[derive(Clone)]
+pub(super) struct HostHeapBudget {
+  used: Arc<AtomicUsize>,
+  limit: usize,
+}
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+impl HostHeapBudget {
+  methods! { pub(super) fn new(limit: usize) -> Self => Self { used: Arc::new(AtomicUsize::new(0)), limit: limit.max(1) }; }
+  fn try_reserve_raw(&self, bytes: usize) -> bool {
+    bytes == 0 || self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(bytes).filter(|&n| n <= self.limit)).is_ok()
+  }
+  methods! { fn release_raw(&self, bytes: usize) => if bytes > 0 { self.used.fetch_sub(bytes, Ordering::Release); }; }
+  methods! {
+    pub(super) fn try_reserve(&self, bytes: usize) -> Option<HostHeapReservation> => self.try_reserve_raw(bytes).then(|| HostHeapReservation { budget: self.clone(), bytes });
+  }
+  #[cfg(feature = "wasi-http")]
+  methods! {
+    pub(super) fn empty_reservation(&self) -> HostHeapReservation => HostHeapReservation { budget: self.clone(), bytes: 0 };
+  }
+}
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+pub(super) struct HostHeapReservation {
+  budget: HostHeapBudget,
+  bytes: usize,
+}
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+impl HostHeapReservation {
+  #[cfg(feature = "wasi-http")]
+  #[inline]
+  pub(super) fn budget(&self) -> &HostHeapBudget {
+    &self.budget
+  }
+  #[cfg(feature = "wasi-http")]
+  #[inline]
+  pub(super) fn bytes(&self) -> usize {
+    self.bytes
+  }
+  #[cfg(feature = "wasi-http")]
+  pub(super) fn try_grow(&mut self, add: usize) -> bool {
+    bail_if!(add == 0, true);
+    let ok = self.budget.try_reserve_raw(add);
+    when!(ok => self.bytes = self.bytes.saturating_add(add));
+    ok
+  }
+  #[cfg(feature = "wasi-http")]
+  pub(super) fn shrink(&mut self, sub: usize) {
+    let actual = sub.min(self.bytes);
+    when!(actual > 0 => { self.bytes -= actual; self.budget.release_raw(actual); });
+  }
+  #[cfg(feature = "wasi-http")]
+  pub(super) fn try_resize(&mut self, next: usize) -> bool {
+    if next > self.bytes {
+      self.try_grow(next - self.bytes)
+    } else {
+      self.shrink(self.bytes - next);
+      true
+    }
+  }
+  #[cfg(feature = "wasi-http")]
+  methods! {
+    pub(super) fn take(&mut self) -> Self => Self { budget: self.budget.clone(), bytes: std::mem::take(&mut self.bytes) };
+  }
+  methods! {
+    pub(super) fn release_all(&mut self) => { let bytes = std::mem::take(&mut self.bytes); self.budget.release_raw(bytes); };
+  }
+  #[cfg(feature = "wasi-http")]
+  pub(super) fn absorb(&mut self, mut other: Self) {
+    debug_assert!(Arc::ptr_eq(&self.budget.used, &other.budget.used));
+    let bytes = std::mem::take(&mut other.bytes);
+    self.bytes = self.bytes.saturating_add(bytes);
+  }
+}
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+impl Drop for HostHeapReservation {
+  fn drop(&mut self) {
+    self.release_all();
+  }
+}
 def_struct! {
   pub struct WasmStoreState {
     pub(super) limits: TrackingStoreLimits, pub(super) wasi_ctx: wasmtime_wasi::WasiCtx, pub(super) wasi_table: wasmtime_wasi::ResourceTable,
+    #[cfg(feature = "wasi-cloud")] pub(super) host_heap_budget: HostHeapBudget,
     #[cfg(feature = "wasi-http")] pub(super) wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-http")] pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker, #[cfg(feature = "wasi-cloud")] pub(super) wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker, #[cfg(feature = "wasi-cloud")] pub(super) kv_store: Option<crate::stores::KvStore>, #[cfg(feature = "wasi-cloud")] pub(super) variables_store: Option<crate::stores::VariablesStore>, pub(super) stdout_stream: BoundedStdioStream, pub(super) stderr_stream: BoundedStdioStream, pub(super) stdio_enabled: bool, pub(super) max_stdio_line_bytes: usize, pub(super) max_stdio_buffer_bytes: usize,
     pub(super) max_payload_bytes: usize, pub(super) max_host_calls: Option<u32>, pub(super) host_call_fuel_cost: u64, pub(super) log_sink: Option<WasmLogSink>, pub(super) ctx: Context,
     pub(super) root_ctx: Context, pub(super) wire: Option<Arc<Wire>>, pub(super) inject: Inject, pub(super) caller_context: Arc<WasmRpcCallerContext>,
@@ -232,6 +314,8 @@ impl WasmStoreState {
       call_flags: Arc::new(AtomicU16::new(0)),
     });
     let service_cache_epoch = (inst.resources.service_epoch(), inst.wire.as_ref().map_or(0, |w| w.service_epoch()));
+    #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+    let host_heap_budget = HostHeapBudget::new(limits.max_wasi_http_host_bytes);
     Ok(Self {
       limits: store_limits,
       wasi_ctx: wb.build(),
@@ -239,7 +323,9 @@ impl WasmStoreState {
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),
       #[cfg(feature = "wasi-http")]
-      wasi_http_tasks: wasi_http::WasiHttpTaskTracker::new(limits.max_wasi_http_host_bytes),
+      wasi_http_tasks: wasi_http::WasiHttpTaskTracker::new(host_heap_budget.clone()),
+      #[cfg(feature = "wasi-cloud")]
+      host_heap_budget,
       #[cfg(feature = "wasi-cloud")]
       wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker::default(),
       #[cfg(feature = "wasi-cloud")]
@@ -283,6 +369,14 @@ impl WasmStoreState {
     self.caller_context.set_reapply(reapply);
   }
   methods! { pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) => { self.host_calls_used.store(0, Ordering::Relaxed); self.invocation_fuel_budget = fuel_budget; }; }
+  #[inline]
+  pub(super) fn charge_wasi_host_call(&self, import_name: &str) -> wasmtime::Result<()> {
+    if let Some(limit) = self.max_host_calls {
+      let prev = self.host_calls_used.fetch_add(1, Ordering::Relaxed);
+      bail_if!(prev >= limit, Err(wasmtime::Error::msg(format!("WASM host call limit exceeded ({limit}) in {import_name}"))));
+    }
+    Ok(())
+  }
   #[cfg(feature = "wasi-http")]
   #[inline]
   pub(super) fn reset_wasi_http_state(&mut self) {

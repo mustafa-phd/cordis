@@ -219,23 +219,11 @@ pub(super) fn extract_config_bytes(raw: &Arc<dyn Any + Send + Sync>, max_bytes: 
   Ok(bytes)
 }
 pub(super) fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
-  use wasmtime_wasi::cli::{WasiCli, WasiCliView};
-  use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemView};
-  use wasmtime_wasi::p2::bindings::{cli, filesystem, random};
-  use wasmtime_wasi::random::{WasiRandom, WasiRandomView};
-  macro_rules! link_wasi {
-    ($ns:ident, $ty:ty, $view:expr; $($iface:ident),+ $(,)?) => {
-      $($ns::$iface::add_to_linker::<WasmStoreState, $ty>(linker, $view)?;)+
-    };
-  }
-  wasmtime_wasi::p2::add_to_linker_proxy_interfaces_async(linker)?;
+  super::wasi_meter::add_metered_wasi_p2_to_linker_async(linker)?;
   #[cfg(feature = "wasi-http")]
   wasi_http::add_to_linker(linker)?;
   #[cfg(feature = "wasi-cloud")]
   wasi_cloud::add_to_linker(linker)?;
-  link_wasi!(random, WasiRandom, WasiRandomView::random; insecure, insecure_seed);
-  link_wasi!(cli, WasiCli, WasiCliView::cli; environment, exit, terminal_input, terminal_output, terminal_stdin, terminal_stdout, terminal_stderr);
-  link_wasi!(filesystem, WasiFilesystem, WasiFilesystemView::filesystem; types, preopens);
   Ok(())
 }
 def_struct! {
