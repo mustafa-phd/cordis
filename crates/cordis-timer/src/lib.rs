@@ -9,4 +9,4 @@ pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGM
 #[cfg(feature = "cron-tz")]
 pub use cron::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_TIMEZONE_BYTES};
 #[cfg(not(target_arch = "wasm32"))]
-pub use service::{FailurePolicy, JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
+pub use service::{DrainOutcome, FailurePolicy, JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};

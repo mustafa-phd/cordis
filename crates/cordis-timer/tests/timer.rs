@@ -13,7 +13,7 @@ use cordis_timer::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_
 #[cfg(feature = "cron-tz")]
 use cordis_timer::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_TIMEZONE_BYTES};
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_timer::{FailurePolicy, JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
+use cordis_timer::{DrainOutcome, FailurePolicy, JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::{mpsc, oneshot};
 
@@ -84,7 +84,7 @@ fn cron_extended_specifiers_vixie_or_leap_years_and_pre_1970() {
   }
 
   // Impossible DOM (Feb 31) rejected when DOW is wildcard; timestamp overflow returns None.
-  assert!(CronSchedule::parse("0 0 31 2 *").is_err());
+  assert!(CronSchedule::parse("0 0 31 2 *").unwrap_err().to_string().contains("can never occur"));
   assert_eq!(CronSchedule::parse("0 0 29 2 *").unwrap().next_utc_secs_after(i64::MAX), None);
 }
 
@@ -101,34 +101,35 @@ fn cron_offsets_validation_and_postcard_wire_bounds() {
   // Offset bounds.
   assert!(CronSchedule::parse_with_offset("* * * * *", MIN_UTC_OFFSET_SECS).is_ok());
   assert!(CronSchedule::parse_with_offset("* * * * *", MAX_UTC_OFFSET_SECS).is_ok());
-  assert!(CronSchedule::parse_with_offset("* * * * *", MIN_UTC_OFFSET_SECS - 1).is_err());
-  assert!(CronSchedule::parse_with_offset("* * * * *", MAX_UTC_OFFSET_SECS + 1).is_err());
+  assert!(CronSchedule::parse_with_offset("* * * * *", MIN_UTC_OFFSET_SECS - 1).unwrap_err().to_string().contains("out of range"));
+  assert!(CronSchedule::parse_with_offset("* * * * *", MAX_UTC_OFFSET_SECS + 1).unwrap_err().to_string().contains("out of range"));
 
   // Invalid expressions & extended tokens.
   for bad in [
     "", "@nope", "* * * *", "* * * * * * *", "60 * * * *", "* 24 * * *", "*/0 * * * *", "5- * * * *", "-2 * * * *", "1-2-3 * * * *", "0 0 L-0 * *", "0 0 L-31 * *", "0 0 32W * *", "0 0 * * 1#0",
     "0 0 * * 1#6", "0 0 * * 1#2#3", "0 0 * * 8L", "1,,2 * * * *", "0 0 30-31 2 *",
   ] {
-    assert!(CronSchedule::parse(bad).is_err(), "expected error for {bad:?}");
+    let err = CronSchedule::parse(bad).unwrap_err();
+    assert!(!err.to_string().is_empty(), "expected descriptive error for {bad:?}");
   }
 
   // Oversized expression & excessive segments rejected in parse and postcard.
   let oversized = format!("{} * * * *", "0,".repeat(MAX_CRON_EXPR_BYTES));
-  assert!(CronSchedule::parse(&oversized).is_err());
+  assert!(CronSchedule::parse(&oversized).unwrap_err().to_string().contains("exceeds maximum"));
   let too_many_segs = format!("{} * * * *", vec!["0"; MAX_CRON_FIELD_SEGMENTS + 1].join(","));
-  assert!(CronSchedule::parse(&too_many_segs).is_err());
+  assert!(CronSchedule::parse(&too_many_segs).unwrap_err().to_string().contains("too many segments"));
 
   let bad_wire = postcard::to_allocvec(&(&oversized, 0i32)).unwrap();
-  assert!(postcard::from_bytes::<CronSchedule>(&bad_wire).is_err());
+  assert_eq!(postcard::from_bytes::<CronSchedule>(&bad_wire), Err(postcard::Error::SerdeDeCustom));
   let bad_off_wire = postcard::to_allocvec(&("* * * * *", MAX_UTC_OFFSET_SECS + 1)).unwrap();
-  assert!(postcard::from_bytes::<CronSchedule>(&bad_off_wire).is_err());
+  assert_eq!(postcard::from_bytes::<CronSchedule>(&bad_off_wire), Err(postcard::Error::SerdeDeCustom));
 
   // CronError serde round-trip & length bound.
   let err = CronSchedule::parse("").unwrap_err();
   let err_wire = postcard::to_allocvec(&err).unwrap();
   assert_eq!(postcard::from_bytes::<CronError>(&err_wire).unwrap(), err);
   let huge_err_wire = postcard::to_allocvec(&"x".repeat(4097)).unwrap();
-  assert!(postcard::from_bytes::<CronError>(&huge_err_wire).is_err());
+  assert_eq!(postcard::from_bytes::<CronError>(&huge_err_wire), Err(postcard::Error::SerdeDeCustom));
 }
 
 #[test]
@@ -3467,7 +3468,8 @@ fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
     "<+1>-1",
     oversized.as_str(),
   ] {
-    assert!(CronTimeZone::parse(bad).is_err(), "expected error for timezone {bad:?}");
+    let err = CronTimeZone::parse(bad).unwrap_err();
+    assert!(!err.to_string().is_empty(), "expected descriptive error for timezone {bad:?}");
   }
 
   // Postcard wire round-trip for UTC, FixedOffset, and DST + DstPolicy.
@@ -3488,12 +3490,12 @@ fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
 
   // Crafted invalid wire payloads are rejected on deserialization.
   let bad_fixed_wire = postcard::to_allocvec(&CronTimeZone::FixedOffset(MAX_UTC_OFFSET_SECS + 1)).unwrap();
-  assert!(postcard::from_bytes::<CronTimeZone>(&bad_fixed_wire).is_err());
+  assert_eq!(postcard::from_bytes::<CronTimeZone>(&bad_fixed_wire), Err(postcard::Error::SerdeDeCustom));
 
   let bad_rule =
     DstRule::new(0, 3600, DstTransition::MonthWeekDay { month: 3, week: 2, weekday: 0, time_secs: 7200 }, DstTransition::MonthWeekDay { month: 11, week: 1, weekday: 0, time_secs: 7200 }).unwrap();
   let mut bad_sched_wire = postcard::to_allocvec(&("0 9 * * *", CronTimeZone::FixedOffset(MIN_UTC_OFFSET_SECS - 1), DstPolicy::default())).unwrap();
-  assert!(postcard::from_bytes::<CronSchedule>(&bad_sched_wire).is_err());
+  assert_eq!(postcard::from_bytes::<CronSchedule>(&bad_sched_wire), Err(postcard::Error::SerdeDeCustom));
   bad_sched_wire = postcard::to_allocvec(&("0 9 * * *", CronTimeZone::Dst(bad_rule), DstPolicy::default())).unwrap();
   assert!(postcard::from_bytes::<CronSchedule>(&bad_sched_wire).is_ok());
 
@@ -3503,7 +3505,7 @@ fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
     MonthWeekDay { month: u8, week: u8, weekday: u8, time_secs: i32 },
   }
   let bad_tr_wire = postcard::to_allocvec(&BadTransition::MonthWeekDay { month: 13, week: 1, weekday: 0, time_secs: 7200 }).unwrap();
-  assert!(postcard::from_bytes::<DstTransition>(&bad_tr_wire).is_err());
+  assert_eq!(postcard::from_bytes::<DstTransition>(&bad_tr_wire), Err(postcard::Error::SerdeDeCustom));
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "cron-tz"))]
@@ -4643,6 +4645,380 @@ async fn timer_ops_in_tls_destructor_do_not_panic() {
   join.join().expect("thread must exit cleanly when timer ops run in a TLS destructor");
   assert!(ran.load(Ordering::Acquire), "TLS destructor must have executed");
   assert_eq!(timer.active_count(), 0);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn paused_cron_backoff_preserved_on_resume() {
+  let root = Context::new();
+  let timer = TimerService;
+  let _err_sub = root.on_default::<ErrorEvent, _>(|_| Ok(()));
+
+  // 1. Cron fails while paused (paused during callback execution): resume must honor saved 250ms backoff instead of waiting 60s.
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (tx, mut rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+  let attempt = Arc::new(AtomicUsize::new(0));
+  let (e_cl, r_cl, a_cl) = (Arc::clone(&entered), Arc::clone(&release), Arc::clone(&attempt));
+  let h = timer
+    .try_schedule_in(
+      &root,
+      TimerSchedule::Cron(CronSchedule::parse("0 * * * * *").unwrap()),
+      JobOptions::new().with_failure_policy(FailurePolicy::Backoff { initial_delay: Duration::from_millis(250), max_delay: Duration::from_secs(2), multiplier: 2 }),
+      move || {
+        let n = a_cl.fetch_add(1, Ordering::SeqCst) + 1;
+        let (e, r, tx) = (Arc::clone(&e_cl), Arc::clone(&r_cl), tx.clone());
+        async move {
+          let _ = tx.send((n, tokio::time::Instant::now()));
+          if n == 1 {
+            e.notify_one();
+            wait_notified(&r, "paused cron backoff release").await;
+            Err(CustomTimerErr("paused-cron-err"))
+          } else if n == 2 {
+            Err(CustomTimerErr("mid-backoff-err"))
+          } else {
+            Ok(())
+          }
+        }
+      },
+    )
+    .unwrap();
+
+  // Trigger run 1, pause while running, then release so it fails while paused.
+  assert!(h.trigger());
+  wait_notified(&entered, "cron run 1 entered").await;
+  let (n1, _) = recv_tick(&mut rx, "cron run 1 start").await;
+  assert_eq!(n1, 1);
+  assert!(h.pause());
+  assert!(h.is_paused());
+  release.notify_one();
+  yield_until(|| !h.is_running() && h.consecutive_failures() == 1, "cron run 1 fail while paused").await;
+
+  // Must not fire while paused even after advancing 10s.
+  tokio::time::advance(Duration::from_secs(10)).await;
+  assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  assert_eq!(h.runs(), 1);
+
+  // Resume: must fire after the saved 250ms backoff (not the next 60s minute boundary).
+  let resume_at = tokio::time::Instant::now();
+  assert!(h.resume());
+  tokio::time::advance(Duration::from_millis(249)).await;
+  assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  tokio::time::advance(Duration::from_millis(1)).await;
+  let (n2, at2) = recv_tick(&mut rx, "cron run 2 resumed backoff").await;
+  assert_eq!(n2, 2);
+  assert_eq!(at2.duration_since(resume_at), Duration::from_millis(250));
+  yield_until(|| !h.is_running() && h.consecutive_failures() == 2, "cron run 2 fail into 500ms backoff").await;
+
+  // 2. Pause mid-backoff (500ms backoff, pause after 150ms -> 350ms remaining) and resume after 5s.
+  tokio::time::advance(Duration::from_millis(150)).await;
+  assert!(h.pause());
+  tokio::time::advance(Duration::from_secs(5)).await;
+  assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+  let resume2_at = tokio::time::Instant::now();
+  assert!(h.resume());
+  tokio::time::advance(Duration::from_millis(349)).await;
+  assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  tokio::time::advance(Duration::from_millis(1)).await;
+  let (n3, at3) = recv_tick(&mut rx, "cron run 3 resumed mid-backoff").await;
+  assert_eq!(n3, 3);
+  assert_eq!(at3.duration_since(resume2_at), Duration::from_millis(350));
+  yield_until(|| !h.is_running() && h.consecutive_failures() == 0, "cron run 3 recovered").await;
+
+  // After recovery, normal 60s cron cadence resumes.
+  let next_cron = h.next_run().expect("recovered cron must schedule next boundary");
+  assert!(next_cron % 60_000 == 0, "recovered cron must align to minute boundary, got {next_cron}");
+
+  h.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn virtual_clock_drift_resync_forward_backward_deadband_and_window_bounds() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Deadband filtering (< 50ms drift ignored) + Backward NTP step delays cron until wall clock reaches target.
+  let (tx_back, mut rx_back) = mpsc::unbounded_channel::<()>();
+  let h_back = timer.cron_in(&root, CronSchedule::parse("0 * * * * *").unwrap(), move || {
+    let tx = tx_back.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  let target_ms = h_back.next_run().expect("cron next_run");
+  let start_ms = clock_now_ms(&root, &timer);
+  let wait_ms = (target_ms - start_ms).max(1) as u64;
+
+  // Small 20ms shift is inside the 50ms deadband and does not perturb wall-clock tracking.
+  timer.__test_shift_wall_clock_ms(20);
+  // Shift backward by 45s (net -44,980ms, well past deadband).
+  timer.__test_shift_wall_clock_ms(-45_000);
+
+  // Advance by original wait_ms: driver wakes, detects backward drift, and must NOT fire early.
+  tokio::time::advance(Duration::from_millis(wait_ms)).await;
+  tokio::task::yield_now().await;
+  assert_eq!(rx_back.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  assert_eq!(h_back.runs(), 0);
+
+  // Advance another 44s: still before wall-clock target.
+  tokio::time::advance(Duration::from_secs(44)).await;
+  tokio::task::yield_now().await;
+  assert_eq!(rx_back.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  assert_eq!(h_back.runs(), 0);
+
+  // Advance final 2s: wall clock reaches target_ms and cron fires cleanly.
+  tokio::time::advance(Duration::from_secs(2)).await;
+  recv_tick(&mut rx_back, "backward-drift aligned cron tick").await;
+  assert_eq!(h_back.runs(), 1);
+  h_back.cancel();
+
+  // 2. Forward step (simulated 1-hour host suspend): 60s wall-clock sleep chunk recovers without waiting an hour,
+  //    firing an hourly cron and expiring a windowed end_at_ms job.
+  let (tx_hr, mut rx_hr) = mpsc::unbounded_channel::<()>();
+  let h_hr = timer.cron_in(&root, CronSchedule::parse("0 0 * * * *").unwrap(), move || {
+    let tx = tx_hr.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  let now_ms = clock_now_ms(&root, &timer);
+  let (tx_win, mut rx_win) = mpsc::unbounded_channel::<()>();
+  let h_win = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(300)), JobOptions::new().with_name("suspend-window").with_end_at_ms(now_ms + 120_000), move || {
+      let tx = tx_win.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  // Simulate 1-hour host suspend while driver is sleeping.
+  timer.__test_shift_wall_clock_ms(3_600_000);
+  // Advance only 60s (the wall-clock sleep chunk cap), NOT 3600s!
+  tokio::time::advance(Duration::from_secs(60)).await;
+  recv_tick(&mut rx_hr, "post-suspend hourly cron recovery").await;
+  assert_eq!(h_hr.runs(), 1);
+
+  // Windowed job past end_at_ms must be evicted and dropped without firing.
+  yield_until(|| !h_win.is_active() && !timer.has_job("suspend-window"), "post-suspend expired window eviction").await;
+  assert_eq!(rx_win.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+  assert_eq!(h_win.runs(), 0);
+
+  h_hr.cancel();
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn job_groups_bulk_list_pause_resume_cancel_and_empty_cleanup() {
+  let root = Context::new();
+  let (child, child_ctx) = spawn_child_ctx(&root).await;
+  let timer = TimerService;
+
+  assert!(timer.jobs_in_group("missing").is_empty());
+  assert_eq!(timer.pause_group("missing"), 0);
+  assert_eq!(timer.resume_group("missing"), 0);
+  assert_eq!(timer.cancel_group("missing"), 0);
+
+  let (sync_tx, mut sync_rx) = mpsc::unbounded_channel::<&'static str>();
+  let (clean_tx, mut clean_rx) = mpsc::unbounded_channel::<&'static str>();
+  let (solo_tx, mut solo_rx) = mpsc::unbounded_channel::<()>();
+
+  let st1 = sync_tx.clone();
+  let h_s1 = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_group("sync"), move || {
+      let tx = st1.clone();
+      async move {
+        let _ = tx.send("s1");
+      }
+    })
+    .unwrap();
+  let st2 = sync_tx.clone();
+  let h_s2 = timer
+    .schedule_in(&child_ctx, TimerSchedule::After(Duration::from_millis(80)), JobOptions::new().with_group("sync"), move || {
+      let tx = st2.clone();
+      async move {
+        let _ = tx.send("s2");
+      }
+    })
+    .unwrap();
+  let ct1 = clean_tx.clone();
+  let h_c1 = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_group("cleanup"), move || {
+      let tx = ct1.clone();
+      async move {
+        let _ = tx.send("c1");
+      }
+    })
+    .unwrap();
+  let ct2 = clean_tx.clone();
+  let h_c2 = timer
+    .schedule_in(&child_ctx, TimerSchedule::After(Duration::from_millis(30)), JobOptions::new().with_group("cleanup"), move || {
+      let tx = ct2.clone();
+      async move {
+        let _ = tx.send("c2");
+      }
+    })
+    .unwrap();
+  let h_solo = timer.after_in(&root, Duration::from_millis(50), async move {
+    let _ = solo_tx.send(());
+  });
+
+  assert_eq!(h_s1.group(), Some("sync"));
+  assert_eq!(h_c1.group(), Some("cleanup"));
+  assert_eq!(h_solo.group(), None);
+  assert_eq!(timer.__test_group_map_len(), 2);
+  assert_eq!(timer.jobs_in_group("sync").into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_s1.id(), h_s2.id()]);
+  assert_eq!(timer.jobs_in_group("cleanup").into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_c1.id(), h_c2.id()]);
+
+  // Pause "sync" only: "cleanup" and ungrouped jobs keep firing.
+  assert_eq!(timer.pause_group("sync"), 2);
+  assert_eq!(timer.pause_group("sync"), 0);
+  assert!(h_s1.is_paused() && h_s2.is_paused());
+  assert!(!h_c1.is_paused() && !h_solo.is_paused());
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  assert_eq!(recv_tick(&mut clean_rx, "cleanup oneshot c2").await, "c2");
+  assert_eq!(recv_tick(&mut clean_rx, "cleanup every c1").await, "c1");
+  recv_tick(&mut solo_rx, "ungrouped solo").await;
+  assert_eq!(sync_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  yield_until(|| !h_c2.is_active(), "c2 natural completion").await;
+  assert_eq!(timer.jobs_in_group("cleanup").into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_c1.id()]);
+
+  // Resume "sync": both jobs fire on their remaining delays (50ms and 80ms).
+  assert_eq!(timer.resume_group("sync"), 2);
+  assert_eq!(timer.resume_group("sync"), 0);
+  assert!(!h_s1.is_paused() && !h_s2.is_paused());
+  tokio::time::advance(Duration::from_millis(80)).await;
+  assert_eq!(recv_tick(&mut sync_rx, "resumed sync tick 1").await, "s1");
+  assert_eq!(recv_tick(&mut sync_rx, "resumed sync tick 2").await, "s2");
+  yield_until(|| !h_s2.is_active(), "s2 completion").await;
+
+  // Cancel "sync": removes remaining s1 and cleans up the empty "sync" map entry while leaving "cleanup" intact.
+  assert_eq!(timer.cancel_group("sync"), 1);
+  assert_eq!(timer.cancel_group("sync"), 0);
+  assert!(h_s1.is_cancelled());
+  assert!(timer.jobs_in_group("sync").is_empty());
+  assert_eq!(timer.__test_group_map_len(), 1);
+  assert!(h_c1.is_active());
+
+  // Fiber disposal unlinks grouped jobs and removes empty group map entries.
+  let h_c3 = timer.schedule_in(&child_ctx, TimerSchedule::Every(Duration::from_secs(10)), JobOptions::new().with_group("child-only"), || async {}).unwrap();
+  assert_eq!(timer.__test_group_map_len(), 2);
+  child.dispose().await.unwrap();
+  assert!(h_c3.is_cancelled());
+  assert!(timer.jobs_in_group("child-only").is_empty());
+  assert_eq!(timer.__test_group_map_len(), 1);
+
+  h_c1.cancel();
+  assert_eq!(timer.__test_group_map_len(), 0);
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn wait_idle_and_drain_clean_completion_and_timeout() {
+  let metrics = tokio::runtime::Handle::current().metrics();
+  let baseline = metrics.num_alive_tasks();
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. wait_idle returns true immediately when nothing is running.
+  assert!(timer.wait_idle(Some(Duration::ZERO)).await);
+  assert_eq!(timer.drain(Some(Duration::ZERO)).await, DrainOutcome::Idle);
+
+  // 2. wait_idle awaits in-flight callbacks without halting future scheduling.
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (e1, r1) = (Arc::clone(&entered), Arc::clone(&release));
+  let h_rep = timer.every_in(&root, Duration::from_millis(50), move || {
+    let (e, r) = (Arc::clone(&e1), Arc::clone(&r1));
+    async move {
+      e.notify_one();
+      wait_notified(&r, "wait_idle repeat release").await;
+    }
+  });
+  tokio::time::advance(Duration::from_millis(50)).await;
+  wait_notified(&entered, "wait_idle repeat entered").await;
+  assert!(h_rep.is_running());
+
+  // Times out while callback is still blocked.
+  assert!(!timer.wait_idle(Some(Duration::from_millis(10))).await);
+
+  // Completes immediately once callback is released, and repeating job stays active.
+  let wait_task = tokio::spawn(async move { TimerService.wait_idle(Some(Duration::from_secs(5))).await });
+  tokio::task::yield_now().await;
+  release.notify_one();
+  assert!(wait_task.await.unwrap());
+  assert!(h_rep.is_active());
+
+  // 3. drain() halts queued/due triggers, rejects new schedules with ScheduleError::Draining, and awaits in-flight callback.
+  let entered2 = Arc::new(tokio::sync::Notify::new());
+  let release2 = Arc::new(tokio::sync::Notify::new());
+  let (e2, r2) = (Arc::clone(&entered2), Arc::clone(&release2));
+  let h_inflight = timer.after_in(&root, Duration::from_millis(10), async move {
+    e2.notify_one();
+    wait_notified(&r2, "drain in-flight release").await;
+  });
+  let pending_fired = Arc::new(AtomicUsize::new(0));
+  let pf = Arc::clone(&pending_fired);
+  let h_pending = timer.after_in(&root, Duration::from_millis(20), async move {
+    pf.fetch_add(1, Ordering::SeqCst);
+  });
+
+  tokio::time::advance(Duration::from_millis(10)).await;
+  wait_notified(&entered2, "drain in-flight entered").await;
+  assert!(h_inflight.is_running());
+  assert!(h_pending.trigger()); // queued trigger must be dropped by drain
+
+  let mut drain_fut = std::pin::pin!(timer.drain(Some(Duration::from_secs(5))));
+  // First poll enters drain_inner synchronously: sets draining=true, drops queued triggers, and cancels non-running jobs.
+  assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(drain_fut.as_mut(), cx).is_pending())).await, "drain must wait while h_inflight is running");
+
+  // New schedules, triggers, and reschedules are rejected while draining.
+  let err = timer.schedule_in(&root, TimerSchedule::After(Duration::from_millis(10)), JobOptions::new(), || async {}).unwrap_err();
+  assert_eq!(err, ScheduleError::Draining);
+  assert!(!err.to_string().is_empty());
+  assert!(!h_rep.trigger());
+  assert!(h_pending.is_cancelled());
+
+  // Release the in-flight callback -> drain resolves cleanly as Idle and prunes scheduler.
+  release2.notify_one();
+  let outcome = drain_fut.await;
+  assert_eq!(outcome, DrainOutcome::Idle);
+  assert!(outcome.is_idle());
+  assert_eq!(pending_fired.load(Ordering::SeqCst), 0);
+  assert_eq!(timer.active_count(), 0);
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after clean drain").await;
+
+  // 4. After drain pruned the scheduler, a fresh schedule works, and drain timeout returns TimedOut without deadlock.
+  let entered3 = Arc::new(tokio::sync::Notify::new());
+  let release3 = Arc::new(tokio::sync::Notify::new());
+  let (e3, r3) = (Arc::clone(&entered3), Arc::clone(&release3));
+  let h_slow = timer.after_in(&root, Duration::from_millis(5), async move {
+    e3.notify_one();
+    wait_notified(&r3, "drain timeout release").await;
+  });
+  tokio::time::advance(Duration::from_millis(5)).await;
+  wait_notified(&entered3, "drain timeout entered").await;
+  assert!(h_slow.is_running());
+
+  let timed_out = timer.drain(Some(Duration::from_millis(30))).await;
+  assert_eq!(timed_out, DrainOutcome::TimedOut { remaining: 1 });
+  assert!(!timed_out.is_idle());
+
+  // Releasing the slow callback afterwards lets wait_idle succeed and driver exit cleanly.
+  release3.notify_one();
+  assert!(timer.wait_idle(Some(Duration::from_secs(5))).await);
+  assert_eq!(timer.active_count(), 0);
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after timed-out drain finishes").await;
 
   root.fiber().dispose().await.unwrap();
 }
