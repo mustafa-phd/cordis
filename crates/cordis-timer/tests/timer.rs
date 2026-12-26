@@ -3701,4 +3701,270 @@ mod native {
     h.cancel();
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn cron_backoff_recovery_pause_resume_preserves_cron_schedule() {
+    let (root, timer) = (Context::new(), TimerService);
+    let _err_sub = root.on_error(|_| Ok(())).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = mpsc::unbounded_channel::<(usize, i64)>();
+    let (calls_c, tx_c, root_c) = (Arc::clone(&calls), tx.clone(), root.clone());
+    // Every 10 seconds on the :00, :10, :20, :30, :40, :50 boundary.
+    let h = timer
+      .try_schedule_in(
+        &root,
+        TimerSchedule::Cron(cron("*/10 * * * * *")),
+        opts().with_failure_policy(FailurePolicy::Backoff { initial_delay: ms(200), max_delay: secs(2), multiplier: 2 }),
+        move || {
+          let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+          let (tx, root_c) = (tx_c.clone(), root_c.clone());
+          async move {
+            let now_ms = clock_now_ms(&root_c, &timer);
+            let _ = tx.send((n, now_ms));
+            if n == 1 { Err(CoreError::custom("transient cron error")) } else { Ok(()) }
+          }
+        },
+      )
+      .unwrap();
+    // Advance to first cron boundary -> fails and enters 200ms backoff.
+    let first_target = h.next_run().expect("initial cron next_run");
+    let now_ms = clock_now_ms(&root, &timer);
+    adv(first_target.saturating_sub(now_ms).max(1) as u64).await;
+    assert_eq!(recv_tick(&mut rx, "cron tick 1 failure").await.0, 1);
+    yield_until(|| !h.is_running(), "cron tick 1 settle").await;
+    assert_eq!(h.consecutive_failures(), 1);
+
+    // Advance 200ms for backoff retry -> succeeds and recovers back to the 10s cron schedule.
+    adv(200).await;
+    assert_eq!(recv_tick(&mut rx, "cron tick 2 backoff recovery").await.0, 2);
+    yield_until(|| !h.is_running(), "cron tick 2 settle").await;
+    assert_eq!(h.consecutive_failures(), 0);
+    let expected_next_boundary = h.next_run().expect("next cron boundary after recovery");
+    assert_eq!(expected_next_boundary % 10_000, 0, "recovered next_run must align to 10s cron boundary");
+
+    // Pause 1s after recovery, stay paused for 4s, then resume.
+    // If backoff state leaked on the shard record, pausing would have saved ~8.8s remaining and
+    // resuming 4s later would fire ~4s AFTER the cron boundary instead of on the exact boundary.
+    adv_s(1).await;
+    assert!(h.pause());
+    adv_s(4).await;
+    assert!(h.resume());
+    let resumed_next = h.next_run().expect("next cron boundary after resume");
+    assert_eq!(resumed_next, expected_next_boundary, "resumed cron must stay locked to exact cron boundary");
+
+    let rem_ms = expected_next_boundary.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
+    adv(rem_ms - 1).await;
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "must not fire before exact cron boundary");
+    adv(1).await;
+    let (n, fired_ms) = recv_tick(&mut rx, "cron tick 3 exact boundary after recovery+pause+resume").await;
+    assert_eq!(n, 3);
+    assert_eq!(fired_ms % 10_000, 0, "tick 3 must fire on exact 10s cron boundary, got {fired_ms}");
+    h.cancel();
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn completed_named_oneshot_promptly_evicted_without_waking_driver() {
+    let (root, timer) = (Context::new(), TimerService);
+    // Keep a long-lived repeating timer active on the same shard so active_count > 0.
+    let keeper = timer.every_in(&root, secs(3600), || async {});
+    // Case 1: async-pending named one-shot completes while no driver wakeup occurs.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (g_c, s_c) = (Arc::clone(&gate), Arc::clone(&started));
+    let h1 = timer
+      .schedule_in(&root, TimerSchedule::After(ms(10)), opts().with_name("evict-async"), move || {
+        let (g, s) = (Arc::clone(&g_c), Arc::clone(&s_c));
+        async move {
+          s.notify_one();
+          g.notified().await;
+        }
+      })
+      .unwrap();
+    adv(10).await;
+    started.notified().await;
+    // Allow driver_loop to reach its idle-exit check while h1 is in-flight.
+    for _ in 0..8 {
+      tokio::task::yield_now().await;
+    }
+    gate.notify_one();
+    yield_until(|| !h1.is_active() && !h1.is_running(), "async named oneshot completion").await;
+    assert!(!timer.has_job("evict-async"));
+    assert_eq!(timer.jobs().len(), 1, "completed async named oneshot must be evicted from shard slots");
+    let h1_reused = timer.schedule_in(&root, TimerSchedule::After(secs(60)), opts().with_name("evict-async"), || async {}).unwrap();
+    assert_ne!(h1_reused.id(), h1.id());
+    h1_reused.cancel();
+
+    // Case 2: inline-ready named one-shot completes while another long-delay one-shot keeps driver sleeping.
+    let sleeper = timer.after_in(&root, secs(3600), async {});
+    let h2 = timer.schedule_in(&root, TimerSchedule::After(ms(10)), opts().with_name("evict-inline"), || async {}).unwrap();
+    adv_y(10).await;
+    yield_until(|| !h2.is_active(), "inline named oneshot completion").await;
+    assert!(!timer.has_job("evict-inline"));
+    assert_eq!(timer.jobs().len(), 2, "completed inline named oneshot must be evicted promptly");
+    let h2_reused = timer.schedule_in(&root, TimerSchedule::After(secs(60)), opts().with_name("evict-inline"), || async {}).unwrap();
+    assert_ne!(h2_reused.id(), h2.id());
+
+    h2_reused.cancel();
+    sleeper.cancel();
+    keeper.cancel();
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn overlap_policy_skip_buffer_one_cancel_other_and_allow_all() {
+    use cordis_timer::OverlapPolicy;
+    use tokio::sync::Notify;
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+      fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+      }
+    }
+    let (root, timer) = (Context::new(), TimerService);
+
+    // 1. Skip (default): overlapping ticks and manual triggers are skipped while running.
+    {
+      let gate = Arc::new(Notify::new());
+      let started = Arc::new(AtomicUsize::new(0));
+      let (g_c, s_c) = (Arc::clone(&gate), Arc::clone(&started));
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::Skip), move || {
+          let (g, s) = (Arc::clone(&g_c), Arc::clone(&s_c));
+          async move {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+              g.notified().await;
+            }
+          }
+        })
+        .unwrap();
+      assert_eq!(h.overlap(), Some(OverlapPolicy::Skip));
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "skip run 1 start").await;
+      assert!(!h.trigger(), "Skip must reject manual trigger while running");
+      adv_y(150).await;
+      assert_eq!(started.load(Ordering::SeqCst), 1, "Skip must not overlap scheduled ticks");
+      gate.notify_one();
+      yield_until(|| !h.is_running(), "skip run 1 finish").await;
+      assert_eq!(started.load(Ordering::SeqCst), 1, "Skip must not immediately fire skipped ticks");
+      h.cancel();
+    }
+
+    // 2. BufferOne: buffers at most one overlapping tick or manual trigger, running it right after completion.
+    {
+      let gate = Arc::new(Notify::new());
+      let started = Arc::new(AtomicUsize::new(0));
+      let (g_c, s_c) = (Arc::clone(&gate), Arc::clone(&started));
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::BufferOne), move || {
+          let (g, s) = (Arc::clone(&g_c), Arc::clone(&s_c));
+          async move {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 || n == 3 {
+              g.notified().await;
+            }
+          }
+        })
+        .unwrap();
+      assert_eq!(h.overlap(), Some(OverlapPolicy::BufferOne));
+      // Scheduled tick overlap: advance 150ms (3 missed ticks) -> buffers exactly 1 run.
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "buffer_one run 1 start").await;
+      adv_y(150).await;
+      assert_eq!(started.load(Ordering::SeqCst), 1);
+      gate.notify_one();
+      yield_until(|| started.load(Ordering::SeqCst) == 2 && !h.is_running(), "buffer_one buffered tick run 2").await;
+      assert_eq!(started.load(Ordering::SeqCst), 2, "BufferOne must run exactly one buffered tick");
+
+      // Manual trigger overlap: first trigger while running succeeds, second is rejected.
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 3 && h.is_running(), "buffer_one run 3 start").await;
+      assert!(h.trigger(), "BufferOne must accept first manual trigger while running");
+      assert!(!h.trigger(), "BufferOne must reject second manual trigger while already buffered");
+      gate.notify_one();
+      yield_until(|| started.load(Ordering::SeqCst) == 4 && !h.is_running(), "buffer_one buffered manual trigger run 4").await;
+      h.cancel();
+    }
+
+    // 3. CancelOther: cancels in-flight invocation on next tick or manual trigger without recording errors.
+    {
+      let run1_dropped = Arc::new(AtomicBool::new(false));
+      let run2_dropped = Arc::new(AtomicBool::new(false));
+      let started = Arc::new(AtomicUsize::new(0));
+      let (d1, d2, s_c) = (Arc::clone(&run1_dropped), Arc::clone(&run2_dropped), Arc::clone(&started));
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::CancelOther), move || {
+          let (d1, d2, s) = (Arc::clone(&d1), Arc::clone(&d2), Arc::clone(&s_c));
+          async move {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+              let _flag = DropFlag(d1);
+              std::future::pending::<()>().await;
+            } else if n == 2 {
+              let _flag = DropFlag(d2);
+              std::future::pending::<()>().await;
+            }
+          }
+        })
+        .unwrap();
+      assert_eq!(h.overlap(), Some(OverlapPolicy::CancelOther));
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "cancel_other run 1 start").await;
+      // Next scheduled tick arrives at +50ms -> drops run 1 and starts run 2.
+      adv_y(50).await;
+      yield_until(|| run1_dropped.load(Ordering::SeqCst) && started.load(Ordering::SeqCst) == 2, "cancel_other tick cancels run 1").await;
+      assert_eq!(h.error_count(), 0, "CancelOther preemption must not count as an error");
+      // Manual trigger while run 2 is in-flight -> drops run 2 and starts run 3 (which completes immediately).
+      assert!(h.trigger(), "CancelOther must accept manual trigger while running");
+      yield_until(|| run2_dropped.load(Ordering::SeqCst) && started.load(Ordering::SeqCst) == 3 && !h.is_running(), "cancel_other trigger cancels run 2").await;
+      assert_eq!(h.error_count(), 0);
+      assert!(h.is_active());
+      h.cancel();
+    }
+
+    // 4. AllowAll: overlapping ticks and manual triggers execute concurrently.
+    {
+      struct ActiveGuard(Arc<AtomicUsize>);
+      impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+          self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+      }
+      let gate = Arc::new(Notify::new());
+      let active_now = Arc::new(AtomicUsize::new(0));
+      let peak_active = Arc::new(AtomicUsize::new(0));
+      let started = Arc::new(AtomicUsize::new(0));
+      let (g_c, a_c, p_c, s_c) = (Arc::clone(&gate), Arc::clone(&active_now), Arc::clone(&peak_active), Arc::clone(&started));
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::AllowAll), move || {
+          let (g, a, p, s) = (Arc::clone(&g_c), Arc::clone(&a_c), Arc::clone(&p_c), Arc::clone(&s_c));
+          async move {
+            s.fetch_add(1, Ordering::SeqCst);
+            let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+            let _guard = ActiveGuard(a);
+            p.fetch_max(cur, Ordering::SeqCst);
+            g.notified().await;
+          }
+        })
+        .unwrap();
+      assert_eq!(h.overlap(), Some(OverlapPolicy::AllowAll));
+      adv_y(50).await;
+      adv_y(50).await;
+      yield_until(|| active_now.load(Ordering::SeqCst) == 2, "allow_all 2 concurrent ticks").await;
+      assert!(h.is_running());
+      // Two concurrent manual triggers on top of the two running ticks.
+      assert!(h.trigger());
+      assert!(h.trigger());
+      yield_until(|| active_now.load(Ordering::SeqCst) == 4, "allow_all 4 concurrent runs").await;
+      assert_eq!(peak_active.load(Ordering::SeqCst), 4);
+      h.cancel();
+      yield_until(|| active_now.load(Ordering::SeqCst) == 0 && !h.is_running(), "allow_all cancel cleans up").await;
+      assert!(timer.wait_idle(Some(secs(1))).await);
+    }
+
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
 }
