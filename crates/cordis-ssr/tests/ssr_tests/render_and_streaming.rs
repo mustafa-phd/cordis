@@ -4736,3 +4736,236 @@ async fn on_error_observer_fires_uniformly_in_fallback_and_strict_modes() {
     assert!(matches!(errs[0], SsrError::Timeout(_)));
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn abort_signal_deregisters_wakers_on_drop_repoll_and_stream_completion() {
+  use std::task::{Context, Poll, Wake, Waker};
+
+  struct TrackedWake {
+    live: Arc<AtomicUsize>,
+    woken: AtomicUsize,
+  }
+  impl TrackedWake {
+    fn new(live: &Arc<AtomicUsize>) -> Arc<Self> {
+      live.fetch_add(1, Ordering::SeqCst);
+      Arc::new(Self { live: Arc::clone(live), woken: AtomicUsize::new(0) })
+    }
+  }
+  impl Drop for TrackedWake {
+    fn drop(&mut self) {
+      self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+  }
+  impl Wake for TrackedWake {
+    fn wake(self: Arc<Self>) {
+      self.woken.fetch_add(1, Ordering::SeqCst);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.woken.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  let controller = AbortController::new();
+  let signal = controller.signal();
+  let live = Arc::new(AtomicUsize::new(0));
+
+  // 1. Repeated cancelled() polls & drops must not leak wakers on a long-lived signal.
+  for _ in 0..2_000 {
+    let mut fut = Box::pin(signal.cancelled());
+    {
+      let w = TrackedWake::new(&live);
+      let waker = Waker::from(w);
+      let mut cx = Context::from_waker(&waker);
+      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert_eq!(live.load(Ordering::SeqCst), 1, "waker should be held while future is alive");
+    drop(fut);
+    assert_eq!(live.load(Ordering::SeqCst), 0, "waker must be deregistered immediately on future drop");
+  }
+
+  // 2. Re-polling the same cancelled() future with a new waker replaces and drops the old waker.
+  {
+    let mut fut = Box::pin(signal.cancelled());
+    let w1 = TrackedWake::new(&live);
+    {
+      let waker1 = Waker::from(Arc::clone(&w1));
+      let mut cx1 = Context::from_waker(&waker1);
+      assert!(matches!(fut.as_mut().poll(&mut cx1), Poll::Pending));
+    }
+    assert_eq!(Arc::strong_count(&w1), 2);
+
+    let w2 = TrackedWake::new(&live);
+    {
+      let waker2 = Waker::from(Arc::clone(&w2));
+      let mut cx2 = Context::from_waker(&waker2);
+      assert!(matches!(fut.as_mut().poll(&mut cx2), Poll::Pending));
+    }
+    assert_eq!(Arc::strong_count(&w1), 1, "replaced waker must be dropped immediately");
+    assert_eq!(Arc::strong_count(&w2), 2);
+    drop(fut);
+    assert_eq!(Arc::strong_count(&w2), 1, "active waker must be dropped on future drop");
+  }
+  assert_eq!(live.load(Ordering::SeqCst), 0);
+
+  // 3. Dropped pending streams (OOO & InOrder) must deregister both stream and boundary wakers.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    for _ in 0..64 {
+      let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode).with_abort_signal(signal.clone());
+      let page = body_doc([suspense("loading", std::future::pending::<Html>())]);
+      let mut stream = render_stream_with_options(page, opts);
+      {
+        let w = TrackedWake::new(&live);
+        let waker = Waker::from(w);
+        let mut cx = Context::from_waker(&waker);
+        loop {
+          match stream.as_mut().poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(_))) => continue,
+            Poll::Pending => break,
+            other => panic!("unexpected poll result in {mode:?}: {other:?}"),
+          }
+        }
+      }
+      assert_eq!(live.load(Ordering::SeqCst), 1);
+      drop(stream);
+      assert_eq!(live.load(Ordering::SeqCst), 0, "dropping pending {mode:?} stream must release all abort wakers");
+    }
+  }
+
+  // 4. Completed streams must deregister wakers when returning Poll::Ready(None), even before drop.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let (release, gate_fut) = make_gate();
+    let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode).with_abort_signal(signal.clone());
+    let mut stream = render_stream_with_options(
+      body_doc([suspense("loading", async move {
+        gate_fut.await;
+        h("p").text("done")
+      })]),
+      opts,
+    );
+    {
+      let w = TrackedWake::new(&live);
+      let waker = Waker::from(w);
+      let mut cx = Context::from_waker(&waker);
+      loop {
+        match stream.as_mut().poll_next(&mut cx) {
+          Poll::Ready(Some(Ok(_))) => continue,
+          Poll::Pending => break,
+          other => panic!("unexpected poll result before gate open: {other:?}"),
+        }
+      }
+    }
+    assert_eq!(live.load(Ordering::SeqCst), 1);
+    release();
+    {
+      let w = TrackedWake::new(&live);
+      let waker = Waker::from(w);
+      let mut cx = Context::from_waker(&waker);
+      loop {
+        match stream.as_mut().poll_next(&mut cx) {
+          Poll::Ready(Some(Ok(_))) => continue,
+          Poll::Ready(None) => break,
+          other => panic!("unexpected poll result after gate open: {other:?}"),
+        }
+      }
+    }
+    assert_eq!(live.load(Ordering::SeqCst), 0, "exhausted {mode:?} stream must deregister abort wakers before drop");
+    drop(stream);
+  }
+
+  // 5. Aborting wakes still-live registered futures once and releases their wakers.
+  let mut live_fut = Box::pin(signal.cancelled());
+  let w_live = TrackedWake::new(&live);
+  {
+    let waker = Waker::from(Arc::clone(&w_live));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(live_fut.as_mut().poll(&mut cx), Poll::Pending));
+  }
+  assert_eq!(Arc::strong_count(&w_live), 2);
+  controller.abort();
+  assert_eq!(w_live.woken.load(Ordering::SeqCst), 1);
+  assert_eq!(Arc::strong_count(&w_live), 1);
+  {
+    let waker = Waker::from(Arc::clone(&w_live));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(live_fut.as_mut().poll(&mut cx), Poll::Ready(())));
+  }
+  drop(live_fut);
+  drop(w_live);
+  assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn linear_multi_attribute_root_splicing_preserves_order_and_escaping() {
+  // Build raw <html> and <body> tags with many attributes, mixed-case duplicates, class merges,
+  // blocked event handlers, HTML entities, and overlapping + appended hoisted attributes.
+  let raw_count = 400usize;
+  let mut raw_html_attrs = String::new();
+  let mut raw_body_attrs = String::new();
+  raw_html_attrs.push_str(r#" lang="en" CLASS="base-h" onclick="evil()" data-ent="a &amp; &quot;b&quot;" DATA-DUP="first""#);
+  raw_body_attrs.push_str(r#" class="base-b" onerror="bad()" data-keep="x &lt; y""#);
+  for i in 0..raw_count {
+    raw_html_attrs.push_str(&format!(r#" data-h-{i}="vh-{i}""#));
+    raw_body_attrs.push_str(&format!(r#" data-b-{i}="vb-{i}""#));
+  }
+  // Duplicate raw attributes at the end must update the first-seen slot in place.
+  raw_html_attrs.push_str(r#" data-dup="second" class="extra-h""#);
+  raw_body_attrs.push_str(r#" CLASS="extra-b""#);
+
+  let raw_shell = format!("<!doctype html><html{raw_html_attrs}><head><title>Linear</title></head><body{raw_body_attrs}><main>content</main></body></html>");
+
+  let mut ha = html_attrs().attr("CLASS", "hoisted-h").attr("data-h-0", "override-0 & <escaped>").attr("data-h-200", "override-200");
+  let mut ba = body_attrs().attr("class", "hoisted-b").attr("data-b-1", "override-b1 \"quoted\"");
+  for i in 0..100usize {
+    ha = ha.attr(format!("data-new-h-{i}"), format!("nh-{i}<&>\""));
+    ba = ba.attr(format!("data-new-b-{i}"), format!("nb-{i}&\"'"));
+  }
+
+  let page = fragment([raw(raw_shell), ha, ba, head([meta("description", "spliced-head")])]);
+  let out = render_sync(page);
+
+  // Verify head was hoisted and both root open tags were spliced accurately.
+  assert!(out.contains(r#"<title>Linear</title><meta name="description" content="spliced-head"></head>"#));
+  assert!(!out.contains("onclick") && !out.contains("onerror"));
+
+  let html_open_end = out.find("><head>").expect("html open end");
+  let html_tag = &out[..=html_open_end];
+  assert!(html_tag.contains(r#"lang="en""#));
+  assert!(html_tag.contains(r#"class="base-h extra-h hoisted-h""#));
+  assert!(html_tag.contains(r#"data-ent="a &amp; &quot;b&quot;""#));
+  assert!(html_tag.contains(r#"data-dup="second""#));
+  assert!(!html_tag.contains("first"));
+  assert!(html_tag.contains(r#"data-h-0="override-0 &amp; &lt;escaped&gt;""#));
+  assert!(html_tag.contains(r#"data-h-200="override-200""#));
+  assert!(html_tag.contains(r#"data-new-h-0="nh-0&lt;&amp;&gt;&quot;""#));
+  assert!(html_tag.contains(r#"data-new-h-99="nh-99&lt;&amp;&gt;&quot;""#));
+
+  // Verify exact relative order: raw attrs first (in first-seen order), then appended hoisted attrs.
+  let pos_lang = html_tag.find(r#"lang="en""#).unwrap();
+  let pos_class = html_tag.find(r#"class="base-h extra-h hoisted-h""#).unwrap();
+  let pos_dup = html_tag.find(r#"data-dup="second""#).unwrap();
+  let pos_h0 = html_tag.find(r#"data-h-0="override-0"#).unwrap();
+  let pos_h399 = html_tag.find(r#"data-h-399="vh-399""#).unwrap();
+  let pos_new0 = html_tag.find(r#"data-new-h-0="#).unwrap();
+  let pos_new99 = html_tag.find(r#"data-new-h-99="#).unwrap();
+  assert!(pos_lang < pos_class && pos_class < pos_dup && pos_dup < pos_h0 && pos_h0 < pos_h399 && pos_h399 < pos_new0 && pos_new0 < pos_new99);
+
+  let body_start = out.find("<body").expect("body open");
+  let body_end = out[body_start..].find("><main>").expect("body open end") + body_start;
+  let body_tag = &out[body_start..=body_end];
+  assert!(body_tag.contains(r#"class="base-b extra-b hoisted-b""#));
+  assert!(body_tag.contains(r#"data-keep="x &lt; y""#));
+  assert!(body_tag.contains(r#"data-b-1="override-b1 &quot;quoted&quot;""#));
+  assert!(body_tag.contains(r#"data-new-b-0="nb-0&amp;&quot;&#39;""#));
+  assert!(body_tag.contains(r#"data-new-b-99="nb-99&amp;&quot;&#39;""#));
+
+  // Verify max_output_bytes is strictly enforced across combined html + body splicing.
+  let limit_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_output_bytes(Some(64));
+  let small_page = fragment([raw("<!doctype html><html><head></head><body><p>hi</p></body></html>"), html_attrs().attr("data-a", "0123456789abcdef"), body_attrs().attr("data-b", "0123456789abcdef")]);
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  let err = match std::pin::pin!(render_to_string_with_options(small_page, &limit_opts)).poll(&mut cx) {
+    std::task::Poll::Ready(Err(e)) => e,
+    other => panic!("expected immediate byte limit error, got {other:?}"),
+  };
+  assert!(matches!(err, SsrError::Limit(_)));
+}

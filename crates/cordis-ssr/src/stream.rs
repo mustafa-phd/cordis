@@ -4,14 +4,15 @@ use crate::{
   head::{AttrCollector, HeadCollector, HeadKeySet, SmallStringSet, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, Island, raw},
   response::{
-    AbortSignal, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, ErrorObserver, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture,
-    is_valid_csp_nonce, require_script_nonce,
+    AbortRegistration, AbortSignal, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, ErrorObserver, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode,
+    TimeoutFuture, is_valid_csp_nonce, require_script_nonce,
   },
   sanitize::{AttrKind, TagFlags, classify_attr, has_ascii_prefix, is_blocked_fragment_id, sanitize_island_module_url, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr},
   scan::{TemplateScanState, decode_entities, find_doctype_end, find_head_close, find_root_open_tags, for_each_html_attr},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use cordis_integrity::InlineMap;
 use futures_util::{
   future::BoxFuture,
   stream::{FuturesUnordered, Stream, StreamExt},
@@ -1134,9 +1135,24 @@ fn walk_v<I: IntoIterator<Item = Html>>(v: I, target: WalkTarget<'_>, h: Option<
 
 fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes: usize, max_output_bytes: Option<usize>) -> Result<String, SsrError> {
   let mut raw_attrs: Vec<(&str, Cow<'_, str>)> = Vec::new();
+  let mut raw_index: InlineMap<Cow<'_, str>, usize> = InlineMap::new();
   for_each_html_attr(raw_span, |name, val| {
     let raw_val = val.unwrap_or("");
-    if let Some((_, prev)) = raw_attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+    let has_upper = name.bytes().any(|b| b.is_ascii_uppercase());
+    let existing_idx = if !has_upper {
+      raw_index.get(name).copied()
+    } else if name.len() <= 64 {
+      let mut buf = [0u8; 64];
+      for (dst, &b) in buf.iter_mut().zip(name.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+      }
+      std::str::from_utf8(&buf[..name.len()]).ok().and_then(|low| raw_index.get(low).copied())
+    } else {
+      let low = name.to_ascii_lowercase();
+      raw_index.get(low.as_str()).copied()
+    };
+    if let Some(idx) = existing_idx {
+      let prev = &mut raw_attrs[idx].1;
       if name.eq_ignore_ascii_case("class") {
         if !raw_val.is_empty() {
           if prev.is_empty() {
@@ -1149,6 +1165,9 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
         *prev = Cow::Borrowed(raw_val);
       }
     } else {
+      let idx = raw_attrs.len();
+      let key = if has_upper { Cow::Owned(name.to_ascii_lowercase()) } else { Cow::Borrowed(name) };
+      raw_index.insert(key, idx);
       raw_attrs.push((name, Cow::Borrowed(raw_val)));
     }
     false
@@ -1156,13 +1175,14 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
   let hoisted_slice = hoisted.as_slice();
   let mut used = vec![false; hoisted_slice.len()];
   let mut budget = WalkBudget::new(base_bytes, max_output_bytes, None);
-  let mut rendered = String::with_capacity(raw_span.len() + 32);
+  let hoisted_est: usize = hoisted_slice.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+  let mut rendered = String::with_capacity(raw_span.len().saturating_add(hoisted_est));
   for (raw_name, raw_val) in &raw_attrs {
     let kind = classify_attr(raw_name);
     if kind == AttrKind::Blocked {
       continue;
     }
-    if let Some(hi) = hoisted_slice.iter().position(|(k, _)| k.eq_ignore_ascii_case(raw_name)) {
+    if let Some(hi) = hoisted.find_index(raw_name) {
       used[hi] = true;
       let (hk, hv) = &hoisted_slice[hi];
       if raw_name.eq_ignore_ascii_case("class") {
@@ -1215,9 +1235,29 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
   Ok(rendered)
 }
 
+fn apply_splices(src: &str, splices: &mut [(usize, usize, &str)], extra: usize) -> String {
+  splices.sort_unstable_by_key(|&(s, e, _)| (s, e));
+  let mut new_len = src.len();
+  for &(s, e, rep) in splices.iter() {
+    new_len = new_len.saturating_sub(e - s).saturating_add(rep.len());
+  }
+  let mut out = String::with_capacity(new_len.saturating_add(extra));
+  let mut pos = 0;
+  for &(s, e, rep) in splices.iter() {
+    if s >= pos {
+      out.push_str(&src[pos..s]);
+      out.push_str(rep);
+      pos = e;
+    }
+  }
+  out.push_str(&src[pos..]);
+  out
+}
+
 fn splice_one_root_tag(html: &mut String, (start, end): (usize, usize), hoisted: &AttrCollector, max_output_bytes: Option<usize>) -> Result<(), SsrError> {
   let rendered = render_spliced_root_attrs(&html[start..end], hoisted, html.len().saturating_sub(end - start), max_output_bytes)?;
-  html.replace_range(start..end, &rendered);
+  let mut splices = [(start, end, rendered.as_str())];
+  *html = apply_splices(html, &mut splices, 0);
   Ok(())
 }
 
@@ -1226,15 +1266,34 @@ fn splice_root_attrs(html: &mut String, html_attrs: &AttrCollector, body_attrs: 
     return Ok((false, false));
   }
   let (html_span, body_span) = find_root_open_tags(html, !html_attrs.is_empty(), !body_attrs.is_empty());
-  let body_first = matches!((html_span, body_span), (Some(hs), Some(bs)) if bs.0 >= hs.0);
-  if body_first && let Some(bs) = body_span {
-    splice_one_root_tag(html, bs, body_attrs, max_output_bytes)?;
+  let mut base = html.len();
+  let html_rep = match html_span {
+    Some((s, e)) => {
+      let rep = render_spliced_root_attrs(&html[s..e], html_attrs, base.saturating_sub(e - s), max_output_bytes)?;
+      base = base.saturating_sub(e - s).saturating_add(rep.len());
+      Some((s, e, rep))
+    }
+    None => None,
+  };
+  let body_rep = match body_span {
+    Some((s, e)) => {
+      let rep = render_spliced_root_attrs(&html[s..e], body_attrs, base.saturating_sub(e - s), max_output_bytes)?;
+      Some((s, e, rep))
+    }
+    None => None,
+  };
+  let mut splices = [(0usize, 0usize, ""); 2];
+  let mut n = 0;
+  if let Some((s, e, ref rep)) = html_rep {
+    splices[n] = (s, e, rep.as_str());
+    n += 1;
   }
-  if let Some(hs) = html_span {
-    splice_one_root_tag(html, hs, html_attrs, max_output_bytes)?;
+  if let Some((s, e, ref rep)) = body_rep {
+    splices[n] = (s, e, rep.as_str());
+    n += 1;
   }
-  if !body_first && let Some(bs) = body_span {
-    splice_one_root_tag(html, bs, body_attrs, max_output_bytes)?;
+  if n > 0 {
+    *html = apply_splices(html, &mut splices[..n], 0);
   }
   Ok((html_span.is_some(), body_span.is_some()))
 }
@@ -1388,7 +1447,60 @@ struct AssembleReq<'a> {
 }
 
 fn assemble_with_root_attrs(req: AssembleReq<'_>) -> Result<(String, bool, bool), SsrError> {
-  let AssembleReq { shell: HeadShell { mut pre, close_tag, html_span, body_span }, head_html, body, html_attrs, body_attrs, extra, max_output_bytes } = req;
+  let AssembleReq { shell: HeadShell { mut pre, close_tag, html_span, body_span }, mut head_html, body, html_attrs, body_attrs, extra, max_output_bytes } = req;
+  if pre.is_none() {
+    let mut post = match body {
+      BodyOutput::Single(s) => s,
+      BodyOutput::Chunks(chunks, total_body) => {
+        let mut s = String::with_capacity(total_body + if head_html.is_empty() && html_attrs.is_empty() && body_attrs.is_empty() { extra } else { 0 });
+        chunks.iter().for_each(|c| s.push_str(c));
+        s
+      }
+    };
+    let head_pos = (!head_html.is_empty()).then(|| find_head_close(&post).unwrap_or_else(|| find_doctype_end(&post)));
+    let (html_span, body_span) = if !html_attrs.is_empty() || !body_attrs.is_empty() { find_root_open_tags(&post, !html_attrs.is_empty(), !body_attrs.is_empty()) } else { (None, None) };
+    let mut base = post.len().saturating_add(head_html.len());
+    let html_rep = match html_span {
+      Some((s, e)) => {
+        let rep = render_spliced_root_attrs(&post[s..e], html_attrs, base.saturating_sub(e - s), max_output_bytes)?;
+        base = base.saturating_sub(e - s).saturating_add(rep.len());
+        Some((s, e, rep))
+      }
+      None => None,
+    };
+    let body_rep = match body_span {
+      Some((s, e)) => {
+        let rep = render_spliced_root_attrs(&post[s..e], body_attrs, base.saturating_sub(e - s), max_output_bytes)?;
+        Some((s, e, rep))
+      }
+      None => None,
+    };
+    let mut splices = [(0usize, 0usize, ""); 3];
+    let mut n = 0;
+    if let Some(hp) = head_pos {
+      splices[n] = (hp, hp, head_html.as_str());
+      n += 1;
+    }
+    if let Some((s, e, ref rep)) = html_rep {
+      splices[n] = (s, e, rep.as_str());
+      n += 1;
+    }
+    if let Some((s, e, ref rep)) = body_rep {
+      splices[n] = (s, e, rep.as_str());
+      n += 1;
+    }
+    let res = if n == 0 {
+      post.reserve(extra);
+      post
+    } else if n == 1 && head_pos == Some(0) && post.capacity() < post.len() + head_html.len() + extra {
+      head_html.reserve_exact(post.len() + extra);
+      head_html.push_str(&post);
+      head_html
+    } else {
+      apply_splices(&post, &mut splices[..n], extra)
+    };
+    return Ok((res, html_span.is_some(), body_span.is_some()));
+  }
   let (close_len, body_len) = (close_tag.map_or(0, |t| t.len() + 3), body.len());
   let mut html_spliced = false;
   if !html_attrs.is_empty()
@@ -1421,28 +1533,22 @@ fn assemble_with_root_attrs(req: AssembleReq<'_>) -> Result<(String, bool, bool)
   let mut res = match body {
     BodyOutput::Single(post) => assemble_head(pre, close_tag, head_html, body_splice, post, extra),
     BodyOutput::Chunks(chunks, total_body) => {
-      if pre.is_none() && !head_html.is_empty() {
-        let mut post = String::with_capacity(total_body + head_html.len() + extra);
-        chunks.iter().for_each(|c| post.push_str(c));
-        assemble_head(None, None, head_html, None, post, extra)
-      } else {
-        let (b_start, b_end, b_rep) = body_splice.as_ref().map_or((0, 0, ""), |(s, e, r)| (*s, *e, r.as_str()));
-        let mut out = match pre {
-          Some(mut p) => {
-            let delta_body = total_body.saturating_sub(b_end - b_start) + b_rep.len();
-            p.reserve_exact(head_html.len() + close_len + delta_body + extra);
-            let body_pre = if b_start > 0 { chunks.first().map_or("", |c| &c[..b_start]) } else { "" };
-            push_head_prefix(&mut p, &head_html, close_tag, body_pre, b_rep);
-            p
-          }
-          None => String::with_capacity(total_body + extra),
-        };
-        if let Some((first, rest)) = chunks.split_first() {
-          out.push_str(&first[b_end..]);
-          rest.iter().for_each(|c| out.push_str(c));
+      let (b_start, b_end, b_rep) = body_splice.as_ref().map_or((0, 0, ""), |(s, e, r)| (*s, *e, r.as_str()));
+      let mut out = match pre {
+        Some(mut p) => {
+          let delta_body = total_body.saturating_sub(b_end - b_start) + b_rep.len();
+          p.reserve_exact(head_html.len() + close_len + delta_body + extra);
+          let body_pre = if b_start > 0 { chunks.first().map_or("", |c| &c[..b_start]) } else { "" };
+          push_head_prefix(&mut p, &head_html, close_tag, body_pre, b_rep);
+          p
         }
-        out
+        None => String::with_capacity(total_body + extra),
+      };
+      if let Some((first, rest)) = chunks.split_first() {
+        out.push_str(&first[b_end..]);
+        rest.iter().for_each(|c| out.push_str(c));
       }
+      out
     }
   };
   let (need_html, need_body) = (!html_attrs.is_empty() && !html_spliced, !body_attrs.is_empty() && !body_spliced);
@@ -1553,7 +1659,7 @@ struct StreamCore {
   mode: ErrorMode,
   fb: Option<ErrorFallback>,
   on_error: Option<ErrorObserver>,
-  abort_signal: Option<AbortSignal>,
+  abort_reg: Option<AbortRegistration>,
   emitted_bytes: usize,
   max_output_bytes: Option<usize>,
   max_suspense_boundaries: Option<usize>,
@@ -1572,7 +1678,7 @@ impl StreamCore {
       mode: opts.error_mode,
       fb: opts.error_fallback.clone(),
       on_error: opts.on_error.clone(),
-      abort_signal: opts.abort_signal.clone(),
+      abort_reg: opts.abort_signal.clone().map(AbortRegistration::new),
       island_emitted,
       max_output_bytes: opts.max_output_bytes,
       max_suspense_boundaries: opts.max_suspense_boundaries,
@@ -1639,7 +1745,7 @@ impl StreamCore {
       if let Some(efb) = err_fb {
         self.err_fbs.insert(idx, efb);
       }
-      self.inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(content, to.0, rem, "boundary", id, to.2).with_abort(self.abort_signal.clone()) });
+      self.inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(content, to.0, rem, "boundary", id, to.2).with_abort(self.abort_reg.as_ref().map(|r| r.signal().clone())) });
     }
   }
   fn take_err_fb(&mut self, id: u64) -> Option<Html> {
@@ -1680,10 +1786,21 @@ impl StreamCore {
     }
   }
   #[inline]
-  fn poll_aborted(&self, cx: &mut Context<'_>) -> bool {
-    self.abort_signal.as_ref().is_some_and(|s| s.poll_aborted(cx))
+  fn is_aborted(&self) -> bool {
+    self.abort_reg.as_ref().is_some_and(AbortRegistration::is_aborted)
+  }
+  #[inline]
+  fn poll_aborted(&mut self, cx: &mut Context<'_>) -> bool {
+    self.abort_reg.as_mut().is_some_and(|r| r.poll_aborted(cx))
+  }
+  #[inline]
+  fn deregister_abort(&mut self) {
+    if let Some(r) = &mut self.abort_reg {
+      r.deregister();
+    }
   }
   fn abort(&mut self) {
+    self.deregister_abort();
     self.inf = InFlight::default();
     self.err_fbs.0.clear();
     self.head_slots.0.clear();
@@ -2322,10 +2439,10 @@ impl Stream for StreamEngine {
     if matches!(this.mode, EngineMode::Done) {
       return Poll::Ready(None);
     }
-    if this.core.poll_aborted(cx) {
+    if this.core.is_aborted() {
       return this.abort_in_place(SsrError::Aborted);
     }
-    match &mut this.mode {
+    let res = match &mut this.mode {
       EngineMode::Done => Poll::Ready(None),
       EngineMode::Ooo(ooo) => {
         if let Some(r) = ooo.queued.take() {
@@ -2335,9 +2452,18 @@ impl Stream for StreamEngine {
           return Poll::Ready(Some(r));
         }
         let mut next_item = match this.core.inf.poll_next_item(cx) {
-          Poll::Pending => return Poll::Pending,
+          Poll::Pending => {
+            if this.core.poll_aborted(cx) {
+              return this.abort_in_place(SsrError::Aborted);
+            }
+            return Poll::Pending;
+          }
           Poll::Ready(None) => {
-            let Some(t) = ooo.tail.take() else { return Poll::Ready(None) };
+            let Some(t) = ooo.tail.take() else {
+              this.core.deregister_abort();
+              this.mode = EngineMode::Done;
+              return Poll::Ready(None);
+            };
             return match this.core.account_bytes(t.len()) {
               Ok(()) => Poll::Ready(Some(Ok(t))),
               Err(e) => this.abort_in_place(e),
@@ -2505,6 +2631,20 @@ impl Stream for StreamEngine {
         }
         res
       }
+    };
+    match res {
+      Poll::Pending => {
+        if this.core.poll_aborted(cx) {
+          return this.abort_in_place(SsrError::Aborted);
+        }
+        Poll::Pending
+      }
+      Poll::Ready(None) => {
+        this.core.deregister_abort();
+        this.mode = EngineMode::Done;
+        Poll::Ready(None)
+      }
+      other => other,
     }
   }
 }
