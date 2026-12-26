@@ -1,5 +1,5 @@
 use crate::format::check_format;
-use crate::schema::{Field, MAX_SCHEMA_DEPTH, SchemaType, StringFormat, TupleRest};
+use crate::schema::{Field, MAX_SCHEMA_DEPTH, ObjectAdditional, SchemaType, StringFormat, TupleRest};
 use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, SlotTable, cmp_i64_f64, deep_equal, hash_config_value, hash_seed, hash_str, hash_str_with_seed, key_fp, swar_match_mask};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +16,8 @@ const OBJECT_FIELD_HASH_THRESHOLD: usize = 8;
 const UNIQUE_LINEAR_THRESHOLD: usize = 8;
 const INLINE_MASKS: usize = 16;
 const NO_UNIQUE: u32 = u32::MAX;
+const ADDL_CLOSED: u32 = u32::MAX;
+const ADDL_OPEN: u32 = u32::MAX - 1;
 const NUM_INTEGER: u8 = 1;
 const NUM_HAS_MIN: u8 = 2;
 const NUM_HAS_MAX: u8 = 4;
@@ -166,16 +168,16 @@ impl FieldBitSet for InlineBits {
     Ok(())
   }
 }
-struct InlineBits256([u64; 4]);
-impl FieldBitSet for InlineBits256 {
+struct SliceBits<T>(T);
+impl<T: AsRef<[u64]> + AsMut<[u64]>> FieldBitSet for SliceBits<T> {
   #[inline(always)]
   fn set(&mut self, i: usize) {
-    self.0[i >> 6] |= 1u64 << (i & 63);
+    self.0.as_mut()[i >> 6] |= 1u64 << (i & 63);
   }
   #[inline(always)]
   fn first_unset<const EXCL_DEF: bool>(&self, obj: &CompiledObject) -> Option<usize> {
     let w = obj.wide_masks.as_ref()?;
-    w.0.iter().zip(&w.1).zip(&self.0).enumerate().find_map(|(wi, ((&r, &d), &s))| {
+    w.0.iter().zip(&w.1).zip(self.0.as_ref()).enumerate().find_map(|(wi, ((&r, &d), &s))| {
       let m = (if EXCL_DEF { r & !d } else { r }) & !s;
       (m != 0).then(|| (wi << 6) + m.trailing_zeros() as usize)
     })
@@ -183,34 +185,7 @@ impl FieldBitSet for InlineBits256 {
   #[inline(always)]
   fn for_each_unset_def<E>(&self, obj: &CompiledObject, mut f: impl FnMut(usize) -> Result<(), E>) -> Result<(), E> {
     let Some(w) = &obj.wide_masks else { return Ok(()) };
-    for (wi, (&d, &s)) in w.1.iter().zip(&self.0).enumerate() {
-      let mut rem = d & !s;
-      while rem != 0 {
-        f((wi << 6) + rem.trailing_zeros() as usize)?;
-        rem &= rem - 1;
-      }
-    }
-    Ok(())
-  }
-}
-struct WideBits(Vec<u64>);
-impl FieldBitSet for WideBits {
-  #[inline(always)]
-  fn set(&mut self, i: usize) {
-    self.0[i >> 6] |= 1u64 << (i & 63);
-  }
-  #[inline(always)]
-  fn first_unset<const EXCL_DEF: bool>(&self, obj: &CompiledObject) -> Option<usize> {
-    let w = obj.wide_masks.as_ref()?;
-    w.0.iter().zip(&w.1).zip(&self.0).enumerate().find_map(|(wi, ((&r, &d), &s))| {
-      let m = (if EXCL_DEF { r & !d } else { r }) & !s;
-      (m != 0).then(|| (wi << 6) + m.trailing_zeros() as usize)
-    })
-  }
-  #[inline(always)]
-  fn for_each_unset_def<E>(&self, obj: &CompiledObject, mut f: impl FnMut(usize) -> Result<(), E>) -> Result<(), E> {
-    let Some(w) = &obj.wide_masks else { return Ok(()) };
-    for (wi, (&d, &s)) in w.1.iter().zip(&self.0).enumerate() {
+    for (wi, (&d, &s)) in w.1.iter().zip(self.0.as_ref()).enumerate() {
       let mut rem = d & !s;
       while rem != 0 {
         f((wi << 6) + rem.trailing_zeros() as usize)?;
@@ -426,6 +401,53 @@ fn find_duplicate_idx(arr: &[ConfigValue]) -> Option<usize> {
   None
 }
 
+#[inline(always)]
+fn check_unique<'a, M: EvalMode<'a>>(unique_items: bool, arr: &[ConfigValue]) -> Result<(), M::Err> {
+  if unique_items && let Some(dup_idx) = find_duplicate_idx(arr) {
+    return Err(M::err_at(Seg::Index(dup_idx), || "duplicate array item".to_owned()));
+  }
+  Ok(())
+}
+
+#[cold]
+fn collect_union_reasons_with<'a, T>(
+  items: &'a [T], v: &'a ConfigValue, d: usize, mut mask_of: impl FnMut(usize, &'a T) -> u8, mut leaf_name: impl FnMut(&'a T) -> &'static str,
+  mut eval_err: impl FnMut(&'a T) -> Option<Box<RawError<'a>>>,
+) -> Vec<(String, String)> {
+  let (vbit, at_limit) = (val_bit(v), d + 1 >= MAX_SCHEMA_DEPTH);
+  let mut reasons = Vec::with_capacity(items.len().min(MAX_UNION_REASONS));
+  for (idx, item) in items.iter().take(MAX_UNION_REASONS).enumerate() {
+    if !at_limit && (mask_of(idx, item) & vbit) == 0 {
+      reasons.push(("$".into(), format!("expected {}, got {}", leaf_name(item), v.kind())));
+    } else if let Some(raw) = eval_err(item) {
+      let e = raw.into_schema_error();
+      reasons.push((e.path, e.message));
+    }
+  }
+  reasons
+}
+
+#[inline(always)]
+fn cow_into_owned(c: Cow<'_, ConfigValue>) -> Option<ConfigValue> {
+  match c {
+    Cow::Owned(v) => Some(v),
+    Cow::Borrowed(_) => None,
+  }
+}
+
+fn fold_all_of_cow<'a, M: EvalMode<'a>, T>(
+  items: &'a [T], v: &'a ConfigValue, mut step_borrowed: impl FnMut(&'a T, &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, M::Err>,
+  mut step_silent: impl FnMut(&'a T, &ConfigValue) -> Result<Option<ConfigValue>, ()>, mut step_detailed: impl FnMut(&'a T, &ConfigValue) -> Result<Option<ConfigValue>, Box<RawError<'static>>>,
+) -> Result<Cow<'a, ConfigValue>, M::Err> {
+  items.iter().try_fold(Cow::Borrowed(v), |cur, item| match cur {
+    Cow::Borrowed(bv) => step_borrowed(item, bv),
+    Cow::Owned(owned) => {
+      let next = if M::SILENT { step_silent(item, &owned).map_err(|()| M::err_plain(String::new))? } else { step_detailed(item, &owned).map_err(|e| M::err_raw(|| e))? };
+      Ok(Cow::Owned(next.unwrap_or(owned)))
+    }
+  })
+}
+
 fn cow_push<T: Clone>(out: &mut Option<Vec<T>>, prefix: &[T], i: usize, val: T) {
   out
     .get_or_insert_with(|| {
@@ -625,7 +647,7 @@ struct CompiledDefault {
 #[derive(Debug, Clone)]
 struct CompiledObject {
   fields: Span,
-  strict: bool,
+  additional: u32,
   small_fps: u64,
   lookup: Option<SlotTable>,
   req_inline: u64,
@@ -792,7 +814,7 @@ impl CompiledSchema {
         let (c, hd) = self.compile_node(values, depth + 1);
         (CompiledNode::Map(c), hd)
       }
-      SchemaType::Object { fields, strict } => {
+      SchemaType::Object { fields, additional } => {
         let (fields_start, fields_len) = (self.fields.len(), fields.len());
         let (mut req_inline, mut def_inline, mut any_def) = (0u64, 0u64, false);
         let mut wide = (fields_len > 64).then(|| Box::new((vec![0u64; fields_len.div_ceil(64)], vec![0u64; fields_len.div_ceil(64)])));
@@ -820,6 +842,15 @@ impl CompiledSchema {
             self.defaults[cf.default_idx as usize].node = cn;
           }
         }
+        let addl_node = match additional {
+          ObjectAdditional::Closed => ADDL_CLOSED,
+          ObjectAdditional::Open => ADDL_OPEN,
+          ObjectAdditional::Schema(s) => {
+            let (an, ahd) = self.compile_node(s, depth + 1);
+            any_def |= ahd;
+            an
+          }
+        };
         let fs = &self.fields[fields_start..fields_start + fields_len];
         let (small_fps, lookup) = if fs.len() > OBJECT_FIELD_HASH_THRESHOLD {
           let seed = hash_seed();
@@ -831,7 +862,7 @@ impl CompiledSchema {
           }
           (fps, None)
         };
-        self.objects.push(CompiledObject { fields: (fields_start as u32, fields_len as u32), strict: *strict, small_fps, lookup, req_inline, def_inline, wide_masks: wide });
+        self.objects.push(CompiledObject { fields: (fields_start as u32, fields_len as u32), additional: addl_node, small_fps, lookup, req_inline, def_inline, wide_masks: wide });
         (CompiledNode::Object(self.objects.len() as u32 - 1), any_def)
       }
       SchemaType::Union { variants } | SchemaType::OneOf { variants } => {
@@ -932,23 +963,22 @@ impl CompiledSchema {
 
   #[cold]
   fn collect_union_reasons<'a>(&'a self, u: &'a CompiledUnion, v: &'a ConfigValue, d: usize, mut eval_err: impl FnMut(u32) -> Option<Box<RawError<'a>>>) -> Vec<(String, String)> {
-    let (vbit, at_limit, variants) = (val_bit(v), d + 1 >= MAX_SCHEMA_DEPTH, self.variant_slice(u.variants));
-    let mut reasons = Vec::with_capacity(variants.len().min(MAX_UNION_REASONS));
-    for (idx, &var_id) in variants.iter().take(MAX_UNION_REASONS).enumerate() {
-      if !at_limit && (u.masks.get(idx) & vbit) == 0 {
+    collect_union_reasons_with(
+      self.variant_slice(u.variants),
+      v,
+      d,
+      |idx, _| u.masks.get(idx),
+      |&var_id| {
         let (mut leaf, mut ld) = (var_id, d + 1);
         while let CompiledNode::Optional(inner) = self.nodes[leaf as usize]
           && ld < MAX_SCHEMA_DEPTH
         {
           (leaf, ld) = (inner, ld + 1);
         }
-        reasons.push(("$".into(), format!("expected {}, got {}", self.nodes[leaf as usize].name(), v.kind())));
-      } else if let Some(raw) = eval_err(var_id) {
-        let e = raw.into_schema_error();
-        reasons.push((e.path, e.message));
-      }
-    }
-    reasons
+        self.nodes[leaf as usize].name()
+      },
+      |&var_id| eval_err(var_id),
+    )
   }
 
   #[inline(always)]
@@ -983,55 +1013,72 @@ impl CompiledSchema {
     }
   }
   #[inline(always)]
-  fn validate_object<'a, M: EvalMode<'a>>(&'a self, obj: &'a CompiledObject, entries: &'a ConfigObject, d: usize) -> Result<(), M::Err> {
+  fn eval_object<'a, M: EvalMode<'a>, const RESOLVE: bool>(&'a self, obj: &'a CompiledObject, entries: &'a ConfigObject, d: usize) -> Result<Option<ConfigValue>, M::Err> {
     let fields = self.obj_fields(obj);
+    let mut out = None;
     if fields.len() <= 64 {
-      self.validate_object_with::<M, _>(obj, fields, entries, d, InlineBits(0))
+      self.eval_object_with::<M, _, RESOLVE>(obj, fields, entries, d, InlineBits(0), &mut out)?;
     } else if fields.len() <= 256 {
-      self.validate_object_with::<M, _>(obj, fields, entries, d, InlineBits256([0u64; 4]))
+      self.eval_object_with::<M, _, RESOLVE>(obj, fields, entries, d, SliceBits([0u64; 4]), &mut out)?;
     } else {
-      self.validate_object_with::<M, _>(obj, fields, entries, d, WideBits(vec![0u64; fields.len().div_ceil(64)]))
+      self.eval_object_with::<M, _, RESOLVE>(obj, fields, entries, d, SliceBits(vec![0u64; fields.len().div_ceil(64)]), &mut out)?;
     }
+    Ok(if RESOLVE { out.map(|e| ConfigValue::Object(ConfigObject::from_unique_entries(e))) } else { None })
   }
-  fn validate_object_with<'a, M: EvalMode<'a>, B: FieldBitSet>(&'a self, obj: &'a CompiledObject, fields: &[CompiledField], entries: &'a ConfigObject, d: usize, mut seen: B) -> Result<(), M::Err> {
-    if M::SILENT && obj.strict && entries.len() > fields.len() {
+  fn eval_object_with<'a, M: EvalMode<'a>, B: FieldBitSet, const RESOLVE: bool>(
+    &'a self, obj: &'a CompiledObject, fields: &[CompiledField], entries: &'a ConfigObject, d: usize, mut seen: B, out: &mut Option<Vec<(String, ConfigValue)>>,
+  ) -> Result<(), M::Err> {
+    if M::SILENT && obj.additional == ADDL_CLOSED && entries.len() > fields.len() {
       return Err(M::err_plain(String::new));
     }
-    let (bytes, mut first_unknown, mut cursor, child_depth) = (self.strings.as_bytes(), None::<&'a str>, 0usize, d + 1);
+    let (bytes, mut first_unknown, target_cap, mut cursor, child_depth) = (self.strings.as_bytes(), None::<&'a str>, entries.len().max(fields.len()), 0usize, d + 1);
     let depth_ok = child_depth < MAX_SCHEMA_DEPTH;
-    for (k, v) in entries.as_slice() {
-      let fi = if cursor < fields.len() && eq_span(bytes, fields[cursor].name, k.as_bytes()) {
+    for (i, (k, v)) in entries.as_slice().iter().enumerate() {
+      let node_id = if cursor < fields.len() && eq_span(bytes, fields[cursor].name, k.as_bytes()) {
         let idx = cursor;
         cursor += 1;
-        idx
+        seen.set(idx);
+        fields[idx].node
       } else if let Some(idx) = obj.find_field(bytes, fields, k) {
         cursor = if idx < cursor { usize::MAX } else { idx + 1 };
-        idx
-      } else {
-        if obj.strict {
-          if M::SILENT {
-            return Err(M::err_plain(String::new));
-          }
-          first_unknown.get_or_insert(k.as_str());
+        seen.set(idx);
+        fields[idx].node
+      } else if obj.additional == ADDL_CLOSED {
+        if M::SILENT {
+          return Err(M::err_plain(String::new));
         }
+        first_unknown.get_or_insert(k.as_str());
         continue;
+      } else if obj.additional == ADDL_OPEN {
+        continue;
+      } else {
+        obj.additional
       };
-      seen.set(fi);
-      let f = fields[fi];
-      let res = if depth_ok {
-        match self.validate_leaf_inline::<M>(self.nodes[f.node as usize], v) {
-          Some(r) => r,
-          None => self.validate_node::<M>(f.node, v, child_depth),
+      if !RESOLVE || !self.has_defaults[node_id as usize] {
+        let res = if depth_ok {
+          match self.validate_leaf_inline::<M>(self.nodes[node_id as usize], v) {
+            Some(r) => r,
+            None => self.validate_node::<M>(node_id, v, child_depth),
+          }
+        } else {
+          Err(M::err_plain(depth_err))
+        };
+        if let Err(e) = res {
+          return Err(M::push_seg(e, Seg::Field(k.as_str())));
         }
       } else {
-        Err(M::err_plain(depth_err))
-      };
-      if let Err(e) = res {
-        return Err(M::push_seg(e, Seg::Field(slice_str(&self.strings, f.name))));
+        match self.resolve_node::<M>(node_id, v, child_depth) {
+          Ok(Cow::Owned(u)) => clone_entries(out, entries, target_cap)[i].1 = u,
+          Ok(Cow::Borrowed(_)) => {}
+          Err(e) => return Err(M::push_seg(e, Seg::Field(k.as_str()))),
+        }
       }
     }
-    if let Some(fi) = seen.first_unset::<false>(obj) {
+    if let Some(fi) = seen.first_unset::<RESOLVE>(obj) {
       return Err(M::err_plain(|| format!("missing required field \"{}\"", slice_str(&self.strings, fields[fi].name))));
+    }
+    if RESOLVE {
+      seen.for_each_unset_def(obj, |fi| self.resolve_field_default::<M>(fields[fi], clone_entries(out, entries, target_cap), d))?;
     }
     if let Some(u) = first_unknown {
       return Err(M::err_plain(|| format!("unknown field \"{u}\"")));
@@ -1052,7 +1099,7 @@ impl CompiledSchema {
         let obj = &self.objects[obj_idx as usize];
         for (i, item) in arr.iter().enumerate() {
           let ConfigValue::Object(entries) = item else { return Err(M::err_at(Seg::Index(i), || format!("expected object, got {}", item.kind()))) };
-          if let Err(e) = self.validate_object::<M>(obj, entries, d + 1) {
+          if let Err(e) = self.eval_object::<M, false>(obj, entries, d + 1) {
             return Err(M::push_seg(e, Seg::Index(i)));
           }
         }
@@ -1097,12 +1144,7 @@ impl CompiledSchema {
         }
       }
     }
-    if t.unique_items
-      && let Some(dup_idx) = find_duplicate_idx(arr)
-    {
-      return Err(M::err_at(Seg::Index(dup_idx), || "duplicate array item".to_owned()));
-    }
-    Ok(())
+    check_unique::<M>(t.unique_items, arr)
   }
   #[inline(always)]
   fn validate_union<'a, M: EvalMode<'a>, const EXCLUSIVE: bool>(&'a self, uid: u32, v: &'a ConfigValue, d: usize) -> Result<(), M::Err> {
@@ -1116,7 +1158,7 @@ impl CompiledSchema {
         if child_depth < MAX_SCHEMA_DEPTH {
           let node = self.nodes[id as usize];
           if let (CompiledNode::Object(obj_idx), ConfigValue::Object(entries)) = (node, v) {
-            return self.validate_object::<Silent>(&self.objects[obj_idx as usize], entries, child_depth).ok();
+            return self.eval_object::<Silent, false>(&self.objects[obj_idx as usize], entries, child_depth).map(|_| ()).ok();
           }
           if let Some(res) = self.validate_leaf_inline::<Silent>(node, v) {
             return res.ok();
@@ -1134,19 +1176,10 @@ impl CompiledSchema {
       return Err(M::err_plain(depth_err));
     }
     let node = self.nodes[node_id as usize];
+    if let Some(res) = self.validate_leaf_inline::<M>(node, val) {
+      return res;
+    }
     match (node, val) {
-      (CompiledNode::DepthExceeded, _) => Err(M::err_plain(depth_err)),
-      (CompiledNode::Boolean, V::Bool(_)) | (CompiledNode::Optional(_), V::Null) => Ok(()),
-      (CompiledNode::Integer { min, max }, V::Int(_) | V::Float(_)) => check_i64_ok(val, min, max).then_some(()).ok_or_else(|| M::err_raw(|| check_i64_err(val, min, max))),
-      (CompiledNode::Number { min, max, flags }, V::Int(_) | V::Float(_)) => check_f64_ok(val, min, max, flags).then_some(()).ok_or_else(|| M::err_raw(|| check_f64_err(val, min, max, flags))),
-      (CompiledNode::String { min_len, max_len, format }, V::String(s)) => check_str::<M>(s, min_len, max_len, format),
-      (CompiledNode::StringConst(sp), V::String(s)) => {
-        if eq_span(self.strings.as_bytes(), sp, s.as_bytes()) {
-          Ok(())
-        } else {
-          Err(M::err_plain(|| format!("value must be one of [{:?}]", slice_str(&self.strings, sp))))
-        }
-      }
       (CompiledNode::StringOneOf(oi), V::String(s)) => {
         let o = &self.one_ofs[oi as usize];
         if o.has_str_checks {
@@ -1164,15 +1197,10 @@ impl CompiledSchema {
         let a = self.arrays[aid as usize];
         check_arr_len::<M>(arr.len(), a.min_items, a.max_items)?;
         self.validate_array_items::<M>(a.items, arr, d)?;
-        if a.unique_items
-          && let Some(dup_idx) = find_duplicate_idx(arr)
-        {
-          return Err(M::err_at(Seg::Index(dup_idx), || "duplicate array item".to_owned()));
-        }
-        Ok(())
+        check_unique::<M>(a.unique_items, arr)
       }
       (CompiledNode::Tuple(tid), V::Array(arr)) => self.validate_tuple::<M>(self.tuples[tid as usize], arr, d),
-      (CompiledNode::Object(obj_idx), V::Object(entries)) => self.validate_object::<M>(&self.objects[obj_idx as usize], entries, d),
+      (CompiledNode::Object(obj_idx), V::Object(entries)) => self.eval_object::<M, false>(&self.objects[obj_idx as usize], entries, d).map(|_| ()),
       (CompiledNode::Map(values), V::Object(entries)) => entries.iter().try_for_each(|(k, v)| self.validate_node::<M>(values, v, d + 1).map_err(|e| M::push_seg(e, Seg::Field(k)))),
       (CompiledNode::Optional(inner), v) => self.validate_node::<M>(inner, v, d + 1),
       (CompiledNode::Union(uid), v) => self.validate_union::<M, false>(uid, v, d),
@@ -1188,73 +1216,6 @@ impl CompiledSchema {
     out_vec.push((fname.to_owned(), resolved.into_owned()));
     Ok(())
   }
-  fn resolve_object<'a, M: EvalMode<'a>>(&'a self, obj: &'a CompiledObject, entries: &'a ConfigObject, val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
-    let fields = self.obj_fields(obj);
-    if fields.len() <= 64 {
-      self.resolve_object_with::<M, _>(obj, fields, entries, val, d, InlineBits(0))
-    } else if fields.len() <= 256 {
-      self.resolve_object_with::<M, _>(obj, fields, entries, val, d, InlineBits256([0u64; 4]))
-    } else {
-      self.resolve_object_with::<M, _>(obj, fields, entries, val, d, WideBits(vec![0u64; fields.len().div_ceil(64)]))
-    }
-  }
-  fn resolve_object_with<'a, M: EvalMode<'a>, B: FieldBitSet>(
-    &'a self, obj: &'a CompiledObject, fields: &[CompiledField], entries: &'a ConfigObject, val: &'a ConfigValue, d: usize, mut seen: B,
-  ) -> Result<Cow<'a, ConfigValue>, M::Err> {
-    if M::SILENT && obj.strict && entries.len() > fields.len() {
-      return Err(M::err_plain(String::new));
-    }
-    let (bytes, mut out, mut first_unknown, target_cap, mut cursor, child_depth) =
-      (self.strings.as_bytes(), None::<Vec<(String, ConfigValue)>>, None::<&'a str>, entries.len().max(fields.len()), 0usize, d + 1);
-    let depth_ok = child_depth < MAX_SCHEMA_DEPTH;
-    for (i, (k, v)) in entries.as_slice().iter().enumerate() {
-      let fi = if cursor < fields.len() && eq_span(bytes, fields[cursor].name, k.as_bytes()) {
-        let idx = cursor;
-        cursor += 1;
-        idx
-      } else if let Some(idx) = obj.find_field(bytes, fields, k) {
-        cursor = if idx < cursor { usize::MAX } else { idx + 1 };
-        idx
-      } else {
-        if obj.strict {
-          if M::SILENT {
-            return Err(M::err_plain(String::new));
-          }
-          first_unknown.get_or_insert(k.as_str());
-        }
-        continue;
-      };
-      seen.set(fi);
-      let f = fields[fi];
-      if !self.has_defaults[f.node as usize] {
-        let res = if depth_ok {
-          match self.validate_leaf_inline::<M>(self.nodes[f.node as usize], v) {
-            Some(r) => r,
-            None => self.validate_node::<M>(f.node, v, child_depth),
-          }
-        } else {
-          Err(M::err_plain(depth_err))
-        };
-        if let Err(e) = res {
-          return Err(M::push_seg(e, Seg::Field(slice_str(&self.strings, f.name))));
-        }
-      } else {
-        match self.resolve_node::<M>(f.node, v, child_depth) {
-          Ok(Cow::Owned(u)) => clone_entries(&mut out, entries, target_cap)[i].1 = u,
-          Ok(Cow::Borrowed(_)) => {}
-          Err(e) => return Err(M::push_seg(e, Seg::Field(slice_str(&self.strings, f.name)))),
-        }
-      }
-    }
-    if let Some(fi) = seen.first_unset::<true>(obj) {
-      return Err(M::err_plain(|| format!("missing required field \"{}\"", slice_str(&self.strings, fields[fi].name))));
-    }
-    seen.for_each_unset_def(obj, |fi| self.resolve_field_default::<M>(fields[fi], clone_entries(&mut out, entries, target_cap), d))?;
-    if let Some(u) = first_unknown {
-      return Err(M::err_plain(|| format!("unknown field \"{u}\"")));
-    }
-    Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(ConfigValue::Object(ConfigObject::from_unique_entries(e)))))
-  }
   fn resolve_array<'a, M: EvalMode<'a>>(&'a self, a: CompiledArray, arr: &'a [ConfigValue], val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
     check_arr_len::<M>(arr.len(), a.min_items, a.max_items)?;
     let mut out: Option<Vec<ConfigValue>> = None;
@@ -1264,11 +1225,7 @@ impl CompiledSchema {
         cow_push(&mut out, arr, i, res.into_owned());
       }
     }
-    if a.unique_items
-      && let Some(dup_idx) = find_duplicate_idx(out.as_deref().unwrap_or(arr))
-    {
-      return Err(M::err_at(Seg::Index(dup_idx), || "duplicate array item".to_owned()));
-    }
+    check_unique::<M>(a.unique_items, out.as_deref().unwrap_or(arr))?;
     Ok(out.map_or(Cow::Borrowed(val), |v| Cow::Owned(ConfigValue::Array(v))))
   }
   fn resolve_tuple<'a, M: EvalMode<'a>>(&'a self, t: CompiledTuple, arr: &'a [ConfigValue], val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
@@ -1291,11 +1248,7 @@ impl CompiledSchema {
         cow_push(&mut out, arr, i, res.into_owned());
       }
     }
-    if t.unique_items
-      && let Some(dup_idx) = find_duplicate_idx(out.as_deref().unwrap_or(arr))
-    {
-      return Err(M::err_at(Seg::Index(dup_idx), || "duplicate array item".to_owned()));
-    }
+    check_unique::<M>(t.unique_items, out.as_deref().unwrap_or(arr))?;
     Ok(out.map_or(Cow::Borrowed(val), |v| Cow::Owned(ConfigValue::Array(v))))
   }
   fn resolve_union<'a, M: EvalMode<'a>, const EXCLUSIVE: bool>(&'a self, uid: u32, v: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
@@ -1324,7 +1277,7 @@ impl CompiledSchema {
       (CompiledNode::Array { items, max_items }, V::Array(arr)) => self.resolve_array::<M>(CompiledArray { items, min_items: 0, max_items, unique_items: false }, arr, val, d),
       (CompiledNode::ArrayEx(aid), V::Array(arr)) => self.resolve_array::<M>(self.arrays[aid as usize], arr, val, d),
       (CompiledNode::Tuple(tid), V::Array(arr)) => self.resolve_tuple::<M>(self.tuples[tid as usize], arr, val, d),
-      (CompiledNode::Object(obj_idx), V::Object(entries)) => self.resolve_object::<M>(&self.objects[obj_idx as usize], entries, val, d),
+      (CompiledNode::Object(obj_idx), V::Object(entries)) => self.eval_object::<M, true>(&self.objects[obj_idx as usize], entries, d).map(|o| o.map_or(Cow::Borrowed(val), Cow::Owned)),
       (CompiledNode::Map(values), V::Object(entries)) => {
         let mut out: Option<Vec<(String, ConfigValue)>> = None;
         for (i, (k, v)) in entries.iter().enumerate() {
@@ -1338,17 +1291,13 @@ impl CompiledSchema {
       (CompiledNode::Optional(inner), v) => self.resolve_node::<M>(inner, v, d + 1),
       (CompiledNode::Union(uid), v) => self.resolve_union::<M, false>(uid, v, d),
       (CompiledNode::OneOf(uid), v) => self.resolve_union::<M, true>(uid, v, d),
-      (CompiledNode::AllOf(vspan), v) => self.variant_slice(vspan).iter().try_fold(Cow::Borrowed(v), |cur, &var_id| match cur {
-        Cow::Borrowed(bv) => self.resolve_node::<M>(var_id, bv, d + 1),
-        Cow::Owned(owned) => {
-          let next = if M::SILENT {
-            self.resolve_node::<Silent>(var_id, &owned, d + 1).map_err(|()| M::err_plain(String::new))?
-          } else {
-            self.resolve_node::<Detailed>(var_id, &owned, d + 1).map_err(|e| M::err_raw(|| e.into_owned_segs()))?
-          };
-          Ok(Cow::Owned(if let Cow::Owned(nv) = next { nv } else { owned }))
-        }
-      }),
+      (CompiledNode::AllOf(vspan), v) => fold_all_of_cow::<M, _>(
+        self.variant_slice(vspan),
+        v,
+        |&var_id, bv| self.resolve_node::<M>(var_id, bv, d + 1),
+        |&var_id, ov| self.resolve_node::<Silent>(var_id, ov, d + 1).map(cow_into_owned),
+        |&var_id, ov| self.resolve_node::<Detailed>(var_id, ov, d + 1).map(cow_into_owned).map_err(|e| e.into_owned_segs()),
+      ),
       (_, got) => Err(M::err_plain(|| format!("expected {}, got {}", node.name(), got.kind()))),
     }
   }
@@ -1365,24 +1314,22 @@ impl CompiledSchema {
 
 #[cold]
 fn collect_union_reasons_direct<const RESOLVE: bool>(variants: &[SchemaType], v: &ConfigValue, d: usize) -> Vec<(String, String)> {
-  let (vbit, at_limit) = (val_bit(v), d + 1 >= MAX_SCHEMA_DEPTH);
-  let mut reasons = Vec::with_capacity(variants.len().min(MAX_UNION_REASONS));
-  for var in variants.iter().take(MAX_UNION_REASONS) {
-    if !at_limit && (compute_kind_mask(var, 0) & vbit) == 0 {
+  collect_union_reasons_with(
+    variants,
+    v,
+    d,
+    |_, var| compute_kind_mask(var, 0),
+    |var| {
       let (mut leaf, mut ld) = (var, d + 1);
       while let SchemaType::Optional { inner } = leaf
         && ld < MAX_SCHEMA_DEPTH
       {
         (leaf, ld) = (inner, ld + 1);
       }
-      let name = if ld >= MAX_SCHEMA_DEPTH { "schema" } else { leaf.name() };
-      reasons.push(("$".into(), format!("expected {name}, got {}", v.kind())));
-    } else if let Err(raw) = eval_direct::<Detailed, RESOLVE>(var, v, d + 1) {
-      let e = raw.into_schema_error();
-      reasons.push((e.path, e.message));
-    }
-  }
-  reasons
+      if ld >= MAX_SCHEMA_DEPTH { "schema" } else { leaf.name() }
+    },
+    |var| eval_direct::<Detailed, RESOLVE>(var, v, d + 1).err(),
+  )
 }
 
 fn eval_union_direct<'a, M: EvalMode<'a>, const RESOLVE: bool, const EXCLUSIVE: bool>(variants: &'a [SchemaType], val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
@@ -1414,16 +1361,22 @@ fn eval_union_direct<'a, M: EvalMode<'a>, const RESOLVE: bool, const EXCLUSIVE: 
 
 #[cold]
 #[inline(never)]
-fn eval_object_direct_err<'a, const RESOLVE: bool>(fields: &'a BTreeMap<String, Field>, strict: bool, entries: &'a ConfigObject, d: usize) -> Box<RawError<'a>> {
+fn eval_object_direct_err<'a, const RESOLVE: bool>(fields: &'a BTreeMap<String, Field>, additional: &'a ObjectAdditional, entries: &'a ConfigObject, d: usize) -> Box<RawError<'a>> {
   let mut first_unknown = None::<&'a str>;
   for (k, v) in entries {
-    let Some(f) = fields.get(k) else {
-      if strict {
-        first_unknown.get_or_insert(k.as_str());
+    let schema = if let Some(f) = fields.get(k) {
+      &f.schema
+    } else {
+      match additional {
+        ObjectAdditional::Closed => {
+          first_unknown.get_or_insert(k.as_str());
+          continue;
+        }
+        ObjectAdditional::Open => continue,
+        ObjectAdditional::Schema(s) => s.as_ref(),
       }
-      continue;
     };
-    if let Err(e) = eval_direct::<Detailed, RESOLVE>(&f.schema, v, d + 1) {
+    if let Err(e) = eval_direct::<Detailed, RESOLVE>(schema, v, d + 1) {
       return Detailed::push_seg(e, Seg::Field(k));
     }
   }
@@ -1467,11 +1420,12 @@ fn eval_leaf_direct_ok(schema: &SchemaType, val: &ConfigValue) -> Option<bool> {
 }
 
 fn eval_object_direct<'a, M: EvalMode<'a>, const RESOLVE: bool>(
-  fields: &'a BTreeMap<String, Field>, strict: bool, entries: &'a ConfigObject, val: &'a ConfigValue, d: usize,
+  fields: &'a BTreeMap<String, Field>, additional: &'a ObjectAdditional, entries: &'a ConfigObject, val: &'a ConfigValue, d: usize,
 ) -> Result<Cow<'a, ConfigValue>, M::Err> {
   let slice = entries.as_slice();
-  if strict && slice.len() > fields.len() {
-    return Err(M::err_raw(|| eval_object_direct_err::<RESOLVE>(fields, strict, entries, d)));
+  let err = || M::err_raw(|| eval_object_direct_err::<RESOLVE>(fields, additional, entries, d));
+  if matches!(additional, ObjectAdditional::Closed) && slice.len() > fields.len() {
+    return Err(err());
   }
   let (mut out, mut matched, mut hint, target_cap, depth_ok) = (None::<Vec<(String, ConfigValue)>>, 0usize, 0usize, slice.len().max(fields.len()), d + 1 < MAX_SCHEMA_DEPTH);
   for (k, f) in fields {
@@ -1491,7 +1445,7 @@ fn eval_object_direct<'a, M: EvalMode<'a>, const RESOLVE: bool>(
       let fv = &slice[i].1;
       if depth_ok && let Some(ok) = eval_leaf_direct_ok(&f.schema, fv) {
         if !ok {
-          return Err(M::err_raw(|| eval_object_direct_err::<RESOLVE>(fields, strict, entries, d)));
+          return Err(err());
         }
       } else {
         match eval_direct::<Silent, RESOLVE>(&f.schema, fv, d + 1) {
@@ -1500,20 +1454,47 @@ fn eval_object_direct<'a, M: EvalMode<'a>, const RESOLVE: bool>(
               clone_entries(&mut out, entries, target_cap)[i].1 = u;
             }
           }
-          Err(()) => return Err(M::err_raw(|| eval_object_direct_err::<RESOLVE>(fields, strict, entries, d))),
+          Err(()) => return Err(err()),
         }
       }
     } else if RESOLVE && let Some(def) = &f.default {
       match eval_direct::<Silent, true>(&f.schema, def, d + 1) {
         Ok(resolved) => clone_entries(&mut out, entries, target_cap).push((k.clone(), resolved.into_owned())),
-        Err(()) => return Err(M::err_raw(|| eval_object_direct_err::<RESOLVE>(fields, strict, entries, d))),
+        Err(()) => return Err(err()),
       }
     } else if f.required {
-      return Err(M::err_raw(|| eval_object_direct_err::<RESOLVE>(fields, strict, entries, d)));
+      return Err(err());
     }
   }
-  if strict && matched != slice.len() {
-    return Err(M::err_raw(|| eval_object_direct_err::<RESOLVE>(fields, strict, entries, d)));
+  if matched != slice.len() {
+    match additional {
+      ObjectAdditional::Closed => return Err(err()),
+      ObjectAdditional::Open => {}
+      ObjectAdditional::Schema(catchall) => {
+        for (i, (k, v)) in slice.iter().enumerate() {
+          if fields.contains_key(k) {
+            continue;
+          }
+          if !RESOLVE
+            && depth_ok
+            && let Some(ok) = eval_leaf_direct_ok(catchall, v)
+          {
+            if !ok {
+              return Err(err());
+            }
+          } else {
+            match eval_direct::<Silent, RESOLVE>(catchall, v, d + 1) {
+              Ok(res) => {
+                if RESOLVE && let Cow::Owned(u) = res {
+                  clone_entries(&mut out, entries, target_cap)[i].1 = u;
+                }
+              }
+              Err(()) => return Err(err()),
+            }
+          }
+        }
+      }
+    }
   }
   Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(ConfigValue::Object(ConfigObject::from_unique_entries(e)))))
 }
@@ -1546,9 +1527,7 @@ fn eval_array_direct<'a, M: EvalMode<'a>, const RESOLVE: bool>(
       }
     }
   }
-  if unique_items && let Some(dup_idx) = find_duplicate_idx(out.as_deref().unwrap_or(arr)) {
-    return Err(M::err_at(Seg::Index(dup_idx), || "duplicate array item".to_owned()));
-  }
+  check_unique::<M>(unique_items, out.as_deref().unwrap_or(arr))?;
   Ok(out.map_or(Cow::Borrowed(val), |v| Cow::Owned(ConfigValue::Array(v))))
 }
 
@@ -1580,9 +1559,7 @@ fn eval_tuple_direct<'a, M: EvalMode<'a>, const RESOLVE: bool>(
       cow_push(&mut out, arr, i, res.into_owned());
     }
   }
-  if unique_items && let Some(dup_idx) = find_duplicate_idx(out.as_deref().unwrap_or(arr)) {
-    return Err(M::err_at(Seg::Index(dup_idx), || "duplicate array item".to_owned()));
-  }
+  check_unique::<M>(unique_items, out.as_deref().unwrap_or(arr))?;
   Ok(out.map_or(Cow::Borrowed(val), |v| Cow::Owned(ConfigValue::Array(v))))
 }
 
@@ -1616,7 +1593,7 @@ fn eval_direct<'a, M: EvalMode<'a>, const RESOLVE: bool>(schema: &'a SchemaType,
     (SchemaType::Tuple { prefix_items, rest, min_items, max_items, unique_items }, V::Array(arr)) => {
       eval_tuple_direct::<M, RESOLVE>(prefix_items, rest, (min_items.unwrap_or(0), max_items.unwrap_or(usize::MAX), *unique_items), arr, val, d)
     }
-    (SchemaType::Object { fields, strict }, V::Object(entries)) => eval_object_direct::<M, RESOLVE>(fields, *strict, entries, val, d),
+    (SchemaType::Object { fields, additional }, V::Object(entries)) => eval_object_direct::<M, RESOLVE>(fields, additional, entries, val, d),
     (SchemaType::Map { values }, V::Object(entries)) => {
       let mut out: Option<Vec<(String, ConfigValue)>> = None;
       for (i, (k, v)) in entries.iter().enumerate() {
@@ -1634,17 +1611,13 @@ fn eval_direct<'a, M: EvalMode<'a>, const RESOLVE: bool>(schema: &'a SchemaType,
       variants.iter().try_for_each(|var| eval_direct::<M, false>(var, v, d + 1).map(|_| ()))?;
       Ok(Cow::Borrowed(val))
     }
-    (SchemaType::AllOf { variants }, v) => variants.iter().try_fold(Cow::Borrowed(v), |cur, var| match cur {
-      Cow::Borrowed(bv) => eval_direct::<M, true>(var, bv, d + 1),
-      Cow::Owned(owned) => {
-        let next = if M::SILENT {
-          eval_direct::<Silent, true>(var, &owned, d + 1).map_err(|()| M::err_plain(String::new))?
-        } else {
-          eval_direct::<Detailed, true>(var, &owned, d + 1).map_err(|e| M::err_raw(|| e.into_owned_segs()))?
-        };
-        Ok(Cow::Owned(if let Cow::Owned(nv) = next { nv } else { owned }))
-      }
-    }),
+    (SchemaType::AllOf { variants }, v) => fold_all_of_cow::<M, _>(
+      variants,
+      v,
+      |var, bv| eval_direct::<M, true>(var, bv, d + 1),
+      |var, ov| eval_direct::<Silent, true>(var, ov, d + 1).map(cow_into_owned),
+      |var, ov| eval_direct::<Detailed, true>(var, ov, d + 1).map(cow_into_owned).map_err(|e| e.into_owned_segs()),
+    ),
     (_, got) => Err(M::err_plain(|| format!("expected {}, got {}", schema.name(), got.kind()))),
   }
 }

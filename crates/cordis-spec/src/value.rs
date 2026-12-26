@@ -153,27 +153,8 @@ impl SlotTable {
     slots[pos] = slot_tag(hash) | (entry_idx as u32 & SLOT_IDX_MASK);
   }
   #[inline(always)]
-  pub(super) fn get_hashed(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> {
-    let slots = &*self.slots;
-    if slots.is_empty() {
-      return None;
-    }
-    let mask = slots.len() - 1;
-    let tag = slot_tag(hash);
-    let mut pos = (hash as usize) & mask;
-    loop {
-      let slot = slots[pos];
-      if slot == EMPTY_SLOT {
-        return None;
-      }
-      if (slot & SLOT_TAG_MASK) == tag {
-        let i = (slot & SLOT_IDX_MASK) as usize;
-        if eq(i) {
-          return Some(i);
-        }
-      }
-      pos = (pos + 1) & mask;
-    }
+  pub(super) fn get_hashed(&self, hash: u64, eq: impl FnMut(usize) -> bool) -> Option<usize> {
+    self.lookup_or_empty(hash, eq).ok()
   }
   #[inline(always)]
   pub(super) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
@@ -314,8 +295,7 @@ struct IndexedObject {
 impl IndexedObject {
   #[inline(always)]
   fn pos(&self, key: &str) -> Option<usize> {
-    let kb = key.as_bytes();
-    self.index.get_hashed(hash_str(key), |i| self.entries[i].0.as_bytes() == kb)
+    self.pos_hashed(key, hash_str(key))
   }
   #[inline(always)]
   fn pos_hashed(&self, key: &str, hash: u64) -> Option<usize> {
@@ -328,8 +308,9 @@ impl IndexedObject {
     let seed = hash_seed();
     SlotTable::build(entries.len(), |i| hash_str_with_seed(&entries[i].0, seed))
   }
-  fn insert(&mut self, key: String, value: ConfigValue) {
-    let h = hash_str(&key);
+  #[inline]
+  fn insert_with_seed(&mut self, key: String, value: ConfigValue, seed: u64) {
+    let h = hash_str_with_seed(&key, seed);
     let kb = key.as_bytes();
     match self.index.lookup_or_empty(h, |i| self.entries[i].0.as_bytes() == kb) {
       Ok(pos) => self.entries[pos].1 = value,
@@ -343,6 +324,9 @@ impl IndexedObject {
         }
       }
     }
+  }
+  fn insert(&mut self, key: String, value: ConfigValue) {
+    self.insert_with_seed(key, value, hash_seed());
   }
 }
 
@@ -403,16 +387,26 @@ impl ConfigObject {
   pub fn get(&self, key: &str) -> Option<&ConfigValue> {
     match &self.0 {
       ObjectRepr::Empty => None,
-      ObjectRepr::Small(s) => {
-        let kb = key.as_bytes();
-        for (k, v) in &**s {
-          if k.as_bytes() == kb {
-            return Some(v);
-          }
-        }
-        None
-      }
+      ObjectRepr::Small(s) => s.iter().find_map(|(k, v)| (k.as_bytes() == key.as_bytes()).then_some(v)),
       ObjectRepr::Indexed(i) => i.pos(key).map(|idx| &i.entries[idx].1),
+    }
+  }
+  #[inline(always)]
+  fn ptr_eq(&self, other: &Self) -> bool {
+    match (&self.0, &other.0) {
+      (ObjectRepr::Empty, ObjectRepr::Empty) => true,
+      (ObjectRepr::Small(a), ObjectRepr::Small(b)) => Arc::ptr_eq(a, b),
+      (ObjectRepr::Indexed(a), ObjectRepr::Indexed(b)) => Arc::ptr_eq(a, b),
+      _ => false,
+    }
+  }
+  fn from_indexed(indexed: IndexedObject) -> Self {
+    if indexed.entries.is_empty() {
+      Self(ObjectRepr::Empty)
+    } else if indexed.entries.len() <= OBJECT_INDEX_THRESHOLD {
+      Self(ObjectRepr::Small(Arc::from(indexed.entries)))
+    } else {
+      Self(ObjectRepr::Indexed(Arc::new(indexed)))
     }
   }
   #[inline]
@@ -637,32 +631,11 @@ impl<'de> Deserialize<'de> for ConfigObject {
         let mut entries: Vec<(String, ConfigValue)> = Vec::with_capacity(cap);
         if cap > OBJECT_INDEX_THRESHOLD {
           let seed = hash_seed();
-          let mut table = SlotTable::with_capacity(cap);
-          let mut grow_at = (table.slots.len() * 7) / 10;
+          let mut indexed = IndexedObject { entries, index: SlotTable::with_capacity(cap) };
           while let Some((k, v)) = seq.next_element::<(String, ConfigValue)>()? {
-            let h = hash_str_with_seed(&k, seed);
-            let kb = k.as_bytes();
-            match table.lookup_or_empty(h, |i| entries[i].0.as_bytes() == kb) {
-              Ok(pos) => entries[pos].1 = v,
-              Err(slot_pos) => {
-                let idx = entries.len();
-                entries.push((k, v));
-                if entries.len() > grow_at {
-                  table = IndexedObject::rebuild_index(&entries);
-                  grow_at = (table.slots.len() * 7) / 10;
-                } else {
-                  table.set_slot(slot_pos, h, idx);
-                }
-              }
-            }
+            indexed.insert_with_seed(k, v, seed);
           }
-          if entries.is_empty() {
-            return Ok(ConfigObject(ObjectRepr::Empty));
-          }
-          if entries.len() <= OBJECT_INDEX_THRESHOLD {
-            return Ok(ConfigObject(ObjectRepr::Small(Arc::from(entries))));
-          }
-          return Ok(ConfigObject(ObjectRepr::Indexed(Arc::new(IndexedObject { entries, index: table }))));
+          return Ok(ConfigObject::from_indexed(indexed));
         }
         while let Some((k, v)) = seq.next_element::<(String, ConfigValue)>()? {
           entries.push((k, v));
@@ -676,11 +649,8 @@ impl<'de> Deserialize<'de> for ConfigObject {
 }
 impl PartialEq for ConfigObject {
   fn eq(&self, other: &Self) -> bool {
-    match (&self.0, &other.0) {
-      (ObjectRepr::Empty, ObjectRepr::Empty) => return true,
-      (ObjectRepr::Small(a), ObjectRepr::Small(b)) if Arc::ptr_eq(a, b) => return true,
-      (ObjectRepr::Indexed(a), ObjectRepr::Indexed(b)) if Arc::ptr_eq(a, b) => return true,
-      _ => {}
+    if self.ptr_eq(other) {
+      return true;
     }
     if self.len() != other.len() {
       return false;
@@ -900,12 +870,13 @@ fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
     (V::Int(x), V::Float(y)) | (V::Float(y), V::Int(x)) => Some(cmp_i64_f64(*x, *y) == Some(Ordering::Equal)),
     (V::String(x), V::String(y)) => Some(x == y),
     (V::Array(x), V::Array(y)) => (x.len() != y.len() || x.is_empty()).then_some(x.is_empty() && y.is_empty()),
-    (V::Object(x), V::Object(y)) => match (&x.0, &y.0) {
-      (ObjectRepr::Empty, ObjectRepr::Empty) => Some(true),
-      (ObjectRepr::Small(a), ObjectRepr::Small(b)) if Arc::ptr_eq(a, b) => Some(true),
-      (ObjectRepr::Indexed(a), ObjectRepr::Indexed(b)) if Arc::ptr_eq(a, b) => Some(true),
-      _ => (x.len() != y.len() || x.is_empty()).then_some(x.is_empty() && y.is_empty()),
-    },
+    (V::Object(x), V::Object(y)) => {
+      if x.ptr_eq(y) {
+        Some(true)
+      } else {
+        (x.len() != y.len() || x.is_empty()).then_some(x.is_empty() && y.is_empty())
+      }
+    }
     _ => Some(false),
   }
 }

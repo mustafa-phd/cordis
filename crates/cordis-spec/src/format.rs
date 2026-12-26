@@ -1,5 +1,5 @@
 use crate::schema::StringFormat;
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[inline]
 pub(super) fn check_format(format: StringFormat, s: &str) -> bool {
@@ -9,7 +9,7 @@ pub(super) fn check_format(format: StringFormat, s: &str) -> bool {
     StringFormat::Uuid => is_uuid(s.as_bytes()),
     StringFormat::DateTime => is_date_time(s.as_bytes()),
     StringFormat::Date => is_date(s.as_bytes()),
-    StringFormat::Ipv4 => is_ipv4(s.as_bytes()),
+    StringFormat::Ipv4 => is_ipv4(s),
     StringFormat::Ipv6 => is_ipv6(s),
     StringFormat::Hostname => is_hostname(s.as_bytes()),
   }
@@ -100,42 +100,9 @@ fn is_uuid(b: &[u8]) -> bool {
   true
 }
 
-fn is_ipv4(b: &[u8]) -> bool {
-  if b.len() < 7 || b.len() > 15 {
-    return false;
-  }
-  let mut parts = 0u8;
-  let mut i = 0usize;
-  while i < b.len() {
-    if parts == 4 {
-      return false;
-    }
-    let start = i;
-    let mut val = 0u16;
-    while i < b.len() && b[i] != b'.' {
-      let c = b[i];
-      if !c.is_ascii_digit() {
-        return false;
-      }
-      val = val * 10 + u16::from(c - b'0');
-      if val > 255 {
-        return false;
-      }
-      i += 1;
-    }
-    let len = i - start;
-    if len == 0 || (len > 1 && b[start] == b'0') {
-      return false;
-    }
-    parts += 1;
-    if i < b.len() {
-      i += 1;
-      if i == b.len() {
-        return false;
-      }
-    }
-  }
-  parts == 4
+#[inline]
+fn is_ipv4(s: &str) -> bool {
+  s.parse::<Ipv4Addr>().is_ok()
 }
 
 #[inline]
