@@ -311,7 +311,7 @@ mod backend {
 mod backend {
   use std::cell::Cell;
   use std::io::{self, BufWriter, Write};
-  use std::sync::atomic::{AtomicU64, AtomicUsize};
+  use std::sync::atomic::AtomicUsize;
   use std::sync::{Condvar, LazyLock, OnceLock, mpsc as std_mpsc};
   use std::thread;
   use std::time::{Duration, Instant};
@@ -325,8 +325,6 @@ mod backend {
   const ALL_SHARDS_MASK: u64 = (1u64 << QUEUE_SHARDS) - 1;
   const STATE_WROTE: u8 = 1;
   const STATE_CLOSED: u8 = 2;
-  const SLOT_OUT_PENDING: u8 = 1;
-  const SLOT_ERR_PENDING: u8 = 2;
 
   thread_local! {
     static PRODUCER_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -362,6 +360,16 @@ mod backend {
       }
     }
   }
+  trait RecordExtra: Default + Send + 'static {
+    fn continues(&self, prev: &Self) -> bool;
+  }
+  impl RecordExtra for () {
+    #[inline]
+    fn continues(&self, _: &Self) -> bool {
+      true
+    }
+  }
+
   struct QueuedRecord<P = ()> {
     payload: RecordPayload,
     err_gen: u32,
@@ -373,10 +381,11 @@ mod backend {
     queued_bytes: usize,
     avail_items: usize,
     avail_bytes: usize,
+    last_tag: usize,
   }
   impl<P> Default for ShardState<P> {
     fn default() -> Self {
-      Self { queue: Vec::new(), encoded_bytes: Vec::new(), queued_bytes: 0, avail_items: 0, avail_bytes: 0 }
+      Self { queue: Vec::new(), encoded_bytes: Vec::new(), queued_bytes: 0, avail_items: 0, avail_bytes: 0, last_tag: 0 }
     }
   }
   #[derive(Default)]
@@ -548,14 +557,11 @@ mod backend {
     q: Arc<SharedQueue<P>>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
   }
-  impl<P: PartialEq + Send + 'static> WorkerHandle<P> {
+  impl<P: RecordExtra> WorkerHandle<P> {
     fn spawn_sink<S: Send + 'static>(
       name: &str, cap: usize, max_bytes: usize, mut coalesce_budget: impl FnMut(&S, u64, usize) -> (u64, u64) + Send + 'static, mut state: S,
       mut on_write: impl FnMut(&mut S, RecordPayload, &[u8], u32, P) + Send + 'static, mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
-    ) -> Result<Self, String>
-    where
-      P: Default,
-    {
+    ) -> Result<Self, String> {
       let (cap, max_bytes) = (cap.max(1), max_bytes.max(1));
       let shard_arena_cap = max_bytes.min(INLINE_ARENA_MAX_CAP);
       let q = Arc::new(SharedQueue {
@@ -683,7 +689,7 @@ mod backend {
                     while let Some(QueuedRecord { payload: RecordPayload::Encoded { start: ns, end: ne, ts: nts, is_stderr: nerr }, err_gen: ng, extra: next_extra }) = drain.as_slice().first()
                       && *ns == *end
                       && *nerr == is_stderr
-                      && extra == *next_extra
+                      && next_extra.continues(&extra)
                       && (*ne - *ns) as u64 <= headroom
                       && (bucket_ms == 0 || (*nts >= b_start && *nts < b_end))
                     {
@@ -740,7 +746,7 @@ mod backend {
       Ok(Self { q, join: Mutex::new(Some(handle)) })
     }
     #[inline]
-    fn send_with(&self, payload_bytes: usize, mut make_rec: impl FnMut(&mut Vec<u8>) -> QueuedRecord<P>, ctx: &SendCtx<'_>) -> Result<(), String> {
+    fn send_with(&self, payload_bytes: usize, mut make_rec: impl FnMut(&mut Vec<u8>, bool, &mut usize) -> QueuedRecord<P>, ctx: &SendCtx<'_>) -> Result<(), String> {
       let shard_idx = producer_shard_idx();
       let mut reclaimed_once = false;
       loop {
@@ -777,8 +783,9 @@ mod backend {
             if s.encoded_bytes.capacity() == 0 && payload_bytes <= INLINE_ENCODE_THRESHOLD {
               s.encoded_bytes.reserve(self.q.shard_arena_cap);
             }
-            let rec = make_rec(&mut s.encoded_bytes);
+            let s = &mut *s;
             let was_empty = s.queue.is_empty();
+            let rec = make_rec(&mut s.encoded_bytes, was_empty, &mut s.last_tag);
             s.queue.push(rec);
             s.queued_bytes = s.queued_bytes.saturating_add(payload_bytes);
             if was_empty {
@@ -833,28 +840,24 @@ mod backend {
         return Some(true);
       }
       let shard_idx = producer_shard_idx();
-      let is_full = || {
-        let s = lock(&self.q.shards[shard_idx].0);
-        if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
-          return Ok(true);
-        }
-        Err((s.avail_items == 0 && self.q.used_items.0.load(Ordering::Acquire) >= self.q.cap) || (s.avail_bytes == 0 && self.q.used_bytes.0.load(Ordering::Acquire) >= self.q.max_bytes))
-      };
-      match is_full() {
-        Ok(closed) => Some(closed),
-        Err(false) => None,
-        Err(true) => {
-          if self.q.reclaim_shard_budgets(Some(shard_idx), true) {
-            match is_full() {
-              Ok(closed) => return Some(closed),
-              Err(false) => return None,
-              Err(true) => {}
-            }
+      for attempt in 0..2 {
+        let full = {
+          let s = lock(&self.q.shards[shard_idx].0);
+          if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
+            return Some(true);
           }
-          ctx.dropped.fetch_add(1, Ordering::Relaxed);
-          Some(false)
+          (s.avail_items == 0 && self.q.used_items.0.load(Ordering::Acquire) >= self.q.cap) || (s.avail_bytes == 0 && self.q.used_bytes.0.load(Ordering::Acquire) >= self.q.max_bytes)
+        };
+        if !full {
+          return None;
         }
+        if attempt == 0 && self.q.reclaim_shard_budgets(Some(shard_idx), true) {
+          continue;
+        }
+        ctx.dropped.fetch_add(1, Ordering::Relaxed);
+        return Some(false);
       }
+      None
     }
     fn flush_blocking(&self) {
       let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
@@ -914,8 +917,8 @@ mod backend {
     }
   }
 
-  fn enqueue_record<'a, P: Copy + PartialEq + Send + 'static>(
-    init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, is_stderr: bool, extra: P, ctx: SendCtx<'_>,
+  fn enqueue_record<'a, P: RecordExtra>(
+    init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, is_stderr: bool, mut make_extra: impl FnMut(bool, &mut usize) -> P, ctx: SendCtx<'_>,
   ) -> Result<(), String> {
     let w = match init() {
       Ok(w) => w,
@@ -937,7 +940,7 @@ mod backend {
       let mut staged = (len > INLINE_ENCODE_THRESHOLD && (ctx.mode == BackpressureMode::Block || len <= w.q.max_bytes)).then(|| Box::<[u8]>::from(bytes));
       w.send_with(
         len,
-        |buf| {
+        |buf, was_empty, last_tag| {
           let payload = if len <= INLINE_ENCODE_THRESHOLD && len <= buf.capacity().saturating_sub(buf.len()) {
             let start = buf.len();
             buf.extend_from_slice(bytes);
@@ -945,7 +948,7 @@ mod backend {
           } else {
             RecordPayload::OwnedEncoded { bytes: staged.take().unwrap_or_else(|| Box::from(bytes)), ts, is_stderr }
           };
-          QueuedRecord { payload, err_gen, extra }
+          QueuedRecord { payload, err_gen, extra: make_extra(was_empty, last_tag) }
         },
         &ctx,
       )
@@ -957,121 +960,69 @@ mod backend {
     })
   }
 
-  struct SlotRegistry {
-    slots: Vec<Option<(u32, Arc<ErrorSlot>)>>,
-    free: Vec<u32>,
-    dead: Vec<u32>,
-    next_gen: u32,
-  }
-  static STDIO_SLOTS: LazyLock<Mutex<SlotRegistry>> = LazyLock::new(|| Mutex::new(SlotRegistry { slots: Vec::new(), free: Vec::new(), dead: Vec::new(), next_gen: 1 }));
-  static STDIO_SLOTS_DIRTY: AtomicBool = AtomicBool::new(false);
-
-  fn register_stdio_slot(slot: Arc<ErrorSlot>) -> u64 {
-    let mut reg = lock(&STDIO_SLOTS);
-    let slot_gen = reg.next_gen;
-    reg.next_gen = reg.next_gen.wrapping_add(1).max(1);
-    let idx = if let Some(idx) = reg.free.pop() {
-      reg.slots[idx as usize] = Some((slot_gen, slot));
-      idx
-    } else {
-      let idx = reg.slots.len() as u32;
-      reg.slots.push(Some((slot_gen, slot)));
-      idx
-    };
-    (u64::from(slot_gen) << 32) | u64::from(idx)
-  }
-  fn unregister_stdio_slot(key: u64) {
-    let (idx, slot_gen) = (key as u32, (key >> 32) as u32);
-    let mut reg = lock(&STDIO_SLOTS);
-    if let Some(entry) = reg.slots.get_mut(idx as usize)
-      && entry.as_ref().is_some_and(|(g, _)| *g == slot_gen)
-    {
-      *entry = None;
-      reg.free.push(idx);
-      reg.dead.push(idx);
-      STDIO_SLOTS_DIRTY.store(true, Ordering::Release);
+  #[derive(Default)]
+  struct SharedSlot(Option<Arc<ErrorSlot>>);
+  impl RecordExtra for SharedSlot {
+    #[inline]
+    fn continues(&self, prev: &Self) -> bool {
+      match (&self.0, &prev.0) {
+        (None, _) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (Some(_), None) => false,
+      }
     }
-  }
-  #[cold]
-  fn lookup_stdio_slot(key: u64) -> Option<(u32, Arc<ErrorSlot>)> {
-    let (idx, slot_gen) = (key as u32 as usize, (key >> 32) as u32);
-    lock(&STDIO_SLOTS).slots.get(idx).and_then(Option::as_ref).filter(|(g, _)| *g == slot_gen).map(|(g, s)| (*g, Arc::clone(s)))
   }
 
   pub(super) struct ConsoleSink {
     out: BufWriter<io::Stdout>,
     err: BufWriter<io::Stderr>,
-    slots: Vec<Option<(u32, Arc<ErrorSlot>, u8)>>,
-    pending: [Vec<u32>; 2],
+    cur_slot: Option<Arc<ErrorSlot>>,
+    pending: [Vec<Arc<ErrorSlot>>; 2],
   }
   impl ConsoleSink {
     fn stdio() -> Self {
-      Self { out: BufWriter::with_capacity(64 * 1024, io::stdout()), err: BufWriter::with_capacity(64 * 1024, io::stderr()), slots: Vec::new(), pending: [Vec::new(), Vec::new()] }
+      Self { out: BufWriter::with_capacity(64 * 1024, io::stdout()), err: BufWriter::with_capacity(64 * 1024, io::stderr()), cur_slot: None, pending: [Vec::new(), Vec::new()] }
     }
-    #[cold]
-    fn sync_slot(&mut self, idx: usize, key: u64) {
-      if let Some((slot_gen, slot)) = lookup_stdio_slot(key) {
-        if self.slots.len() <= idx {
-          self.slots.resize_with(idx + 1, || None);
-        }
-        self.slots[idx] = Some((slot_gen, slot, 0));
-      }
-    }
-    fn write_raw(&mut self, buf: &[u8], stderr: bool, key: u64, err_gen: u32) {
+    fn write_raw(&mut self, buf: &[u8], stderr: bool, slot: Option<Arc<ErrorSlot>>, err_gen: u32) {
       let res = if stderr { self.err.write_all(buf) } else { self.out.write_all(buf) };
-      let (idx, slot_gen, bit) = (key as u32 as usize, (key >> 32) as u32, if stderr { SLOT_ERR_PENDING } else { SLOT_OUT_PENDING });
-      if !self.slots.get(idx).and_then(Option::as_ref).is_some_and(|(g, _, _)| *g == slot_gen) {
-        self.sync_slot(idx, key);
+      if let Some(s) = slot {
+        self.cur_slot = Some(s);
       }
-      if let Some(Some((_, slot, pending))) = self.slots.get_mut(idx).filter(|e| e.as_ref().is_some_and(|(g, _, _)| *g == slot_gen)) {
+      if let Some(slot) = self.cur_slot.as_ref() {
         match res {
           Ok(()) => {
             slot.clear_if_epoch(err_gen);
-            if (*pending & bit) == 0 {
-              *pending |= bit;
-              self.pending[usize::from(stderr)].push(key as u32);
+            let pending = &mut self.pending[usize::from(stderr)];
+            if !pending.last().is_some_and(|s| Arc::ptr_eq(s, slot)) && !pending.iter().any(|s| Arc::ptr_eq(s, slot)) {
+              pending.push(Arc::clone(slot));
             }
           }
           Err(e) => slot.set_err(e.to_string()),
         }
       }
     }
-    fn flush_stream<W: Write>(writer: &mut BufWriter<W>, slots: &mut [Option<(u32, Arc<ErrorSlot>, u8)>], pending_ids: &mut Vec<u32>, bit: u8) {
-      if !pending_ids.is_empty() {
+    fn flush_stream<W: Write>(writer: &mut BufWriter<W>, pending: &mut Vec<Arc<ErrorSlot>>) {
+      if !pending.is_empty() {
         let err = writer.flush().err().map(|e| e.to_string());
-        for idx in pending_ids.drain(..) {
-          if let Some(Some((_, slot, pending))) = slots.get_mut(idx as usize) {
-            *pending &= !bit;
-            if let Some(ref msg) = err {
-              slot.set_err(msg.clone());
-            }
+        for slot in pending.drain(..) {
+          if let Some(ref msg) = err {
+            slot.set_err(msg.clone());
           }
         }
       }
     }
-    fn flush_dirty(&mut self) {
+    fn flush_dirty(&mut self, explicit: bool) {
       let [out_p, err_p] = &mut self.pending;
-      Self::flush_stream(&mut self.out, &mut self.slots, out_p, SLOT_OUT_PENDING);
-      Self::flush_stream(&mut self.err, &mut self.slots, err_p, SLOT_ERR_PENDING);
-      if STDIO_SLOTS_DIRTY.swap(false, Ordering::Acquire) {
-        self.reap_dead_slots();
-      }
-    }
-    #[cold]
-    fn reap_dead_slots(&mut self) {
-      let dead = std::mem::take(&mut lock(&STDIO_SLOTS).dead);
-      for idx in dead {
-        if let Some(entry) = self.slots.get_mut(idx as usize)
-          && entry.as_ref().is_some_and(|(_, _, p)| *p == 0)
-        {
-          *entry = None;
-        }
+      Self::flush_stream(&mut self.out, out_p);
+      Self::flush_stream(&mut self.err, err_p);
+      if explicit {
+        self.cur_slot = None;
       }
     }
   }
 
   static STDIO_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
-  static STDIO_WORKER: LazyLock<Result<WorkerHandle<u64>, String>> = LazyLock::new(|| {
+  static STDIO_WORKER: LazyLock<Result<WorkerHandle<SharedSlot>, String>> = LazyLock::new(|| {
     STDIO_WORKER_STARTED.store(true, Ordering::Release);
     WorkerHandle::spawn_sink(
       "cordis-console-0",
@@ -1079,17 +1030,17 @@ mod backend {
       DEFAULT_QUEUE_MAX_BYTES,
       |_, _, _| (0, u64::MAX),
       ConsoleSink::stdio(),
-      |sink, payload, encoded, err_gen, key| {
+      |sink, payload, encoded, err_gen, slot: SharedSlot| {
         let (_, is_stderr, buf) = payload.parts(encoded);
-        sink.write_raw(buf, is_stderr, key, err_gen);
+        sink.write_raw(buf, is_stderr, slot.0, err_gen);
       },
-      |sink, _| sink.flush_dirty(),
+      |sink, explicit| sink.flush_dirty(explicit),
     )
   });
-  fn stdio_worker() -> &'static Result<WorkerHandle<u64>, String> {
+  fn stdio_worker() -> &'static Result<WorkerHandle<SharedSlot>, String> {
     &STDIO_WORKER
   }
-  fn stdio_worker_if_started() -> Option<&'static WorkerHandle<u64>> {
+  fn stdio_worker_if_started() -> Option<&'static WorkerHandle<SharedSlot>> {
     STDIO_WORKER_STARTED.load(Ordering::Acquire).then(|| STDIO_WORKER.as_ref().ok()).flatten()
   }
 
@@ -1162,7 +1113,7 @@ mod backend {
         msg,
         opts,
         is_stderr,
-        (),
+        |_, _| (),
         ctx,
       )
     }
@@ -1183,41 +1134,14 @@ mod backend {
     }
   }
 
-  #[cold]
-  fn init_shared_slot(state: &AtomicU8, slot_key: &AtomicU64, last_error: &Arc<ErrorSlot>) -> Option<u64> {
-    if (state.load(Ordering::Acquire) & STATE_CLOSED) != 0 {
-      return None;
-    }
-    let existing = slot_key.load(Ordering::Acquire);
-    let key = if existing != 0 {
-      existing
-    } else {
-      let new_key = register_stdio_slot(Arc::clone(last_error));
-      match slot_key.compare_exchange(0, new_key, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => new_key,
-        Err(winner) => {
-          unregister_stdio_slot(new_key);
-          winner
-        }
-      }
-    };
-    if (state.fetch_or(STATE_WROTE, Ordering::AcqRel) & STATE_CLOSED) != 0 {
-      if existing == 0 && slot_key.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-        unregister_stdio_slot(key);
-      }
-      return None;
-    }
-    Some(key)
-  }
-
   pub(super) enum ConsoleBackend {
-    Shared { state: AtomicU8, slot_key: AtomicU64, dropped: CachePadded<AtomicU64> },
+    Shared { state: AtomicU8, dropped: CachePadded<AtomicU64> },
     Dedicated(Box<LazyWorker<ConsoleSink>>),
   }
   impl ConsoleBackend {
     pub(super) fn stdio(cap: usize, max_bytes: usize, bp: BackpressureMode) -> Self {
       if cap == DEFAULT_QUEUE_CAPACITY && max_bytes == DEFAULT_QUEUE_MAX_BYTES {
-        Self::Shared { state: AtomicU8::new(0), slot_key: AtomicU64::new(0), dropped: CachePadded::default() }
+        Self::Shared { state: AtomicU8::new(0), dropped: CachePadded::default() }
       } else {
         Self::Dedicated(Box::new(LazyWorker::new("cordis-console", 0, cap, max_bytes, bp, ConsoleSink::stdio())))
       }
@@ -1225,22 +1149,28 @@ mod backend {
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, stream: ConsoleStream, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
       let is_stderr = route_to_stderr(msg.kind, stream);
       match self {
-        Self::Shared { state, slot_key, dropped } => {
+        Self::Shared { state, dropped } => {
           let ctx = SendCtx { mode, dropped: &dropped.0, last_error, err_base: 0, closed: Some(state) };
           let st = state.load(Ordering::Acquire);
-          let key = if (st & STATE_CLOSED) != 0 {
-            None
-          } else if st == STATE_WROTE
-            && let k @ 1.. = slot_key.load(Ordering::Acquire)
-          {
-            Some(k)
-          } else {
-            init_shared_slot(state, slot_key, last_error)
-          };
-          let Some(key) = key else {
+          if (st & STATE_CLOSED) != 0 || (st != STATE_WROTE && (state.fetch_or(STATE_WROTE, Ordering::AcqRel) & STATE_CLOSED) != 0) {
             return ctx.fail(true);
-          };
-          enqueue_record(stdio_worker, msg, opts, is_stderr, key, ctx)
+          }
+          let tag = Arc::as_ptr(last_error) as usize;
+          enqueue_record(
+            stdio_worker,
+            msg,
+            opts,
+            is_stderr,
+            |was_empty, last_tag| {
+              if !was_empty && *last_tag == tag {
+                SharedSlot(None)
+              } else {
+                *last_tag = tag;
+                SharedSlot(Some(Arc::clone(last_error)))
+              }
+            },
+            ctx,
+          )
         }
         Self::Dedicated(worker) => worker.write_record(
           msg,
@@ -1273,17 +1203,13 @@ mod backend {
     }
     pub(super) fn shutdown(&self) {
       match self {
-        Self::Shared { state, slot_key, .. } => {
+        Self::Shared { state, .. } => {
           let prev = state.fetch_or(STATE_CLOSED, Ordering::SeqCst);
           if let Some(w) = stdio_worker_if_started() {
             w.wake_full_waiters();
             if (prev & STATE_WROTE) != 0 {
               w.flush_blocking();
             }
-          }
-          let key = slot_key.swap(0, Ordering::AcqRel);
-          if key != 0 {
-            unregister_stdio_slot(key);
           }
         }
         Self::Dedicated(worker) => worker.shutdown(),
