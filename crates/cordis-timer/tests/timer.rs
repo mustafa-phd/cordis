@@ -9,10 +9,9 @@ use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_core::{Context, CoreError, EffectOutput, ErrorEvent, Service as _};
-use cordis_timer::{
-  CronError, CronSchedule, CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_TIMEZONE_BYTES, MAX_UTC_OFFSET_SECS,
-  MIN_UTC_OFFSET_SECS,
-};
+use cordis_timer::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+#[cfg(feature = "cron-tz")]
+use cordis_timer::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_TIMEZONE_BYTES};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_timer::{FailurePolicy, JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
 #[cfg(not(target_arch = "wasm32"))]
@@ -3271,6 +3270,7 @@ async fn four_ary_heap_compact_marked_preserves_deadline_order_and_indices() {
   root.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "cron-tz")]
 #[test]
 fn dst_spring_forward_gaps_northern_and_southern_hemispheres() {
   // 1. America/New_York: 2026-03-08 02:00 EST (-5) -> 03:00 EDT (-4) at 07:00:00Z.
@@ -3316,6 +3316,7 @@ fn dst_spring_forward_gaps_northern_and_southern_hemispheres() {
   assert_eq!(lh_0230.next_utc_secs_after(utc(2026, 10, 3, 15, 0, 0)), Some(utc(2026, 10, 3, 15, 30, 0)));
 }
 
+#[cfg(feature = "cron-tz")]
 #[test]
 fn dst_fall_back_folds_first_second_and_both() {
   // 1. America/New_York: 2026-11-01 02:00 EDT (-4) -> 01:00 EST (-5) at 06:00:00Z.
@@ -3376,6 +3377,7 @@ fn dst_fall_back_folds_first_second_and_both() {
   assert_eq!(upcoming(&lh_both, utc(2026, 4, 4, 14, 0, 0), 2), vec![utc(2026, 4, 4, 14, 45, 0), utc(2026, 4, 4, 15, 15, 0)]);
 }
 
+#[cfg(feature = "cron-tz")]
 #[test]
 fn dst_daily_weekly_wall_clock_invariance_and_leap_years() {
   // Daily 09:00 America/New_York shifts 14:00Z (EST) -> 13:00Z (EDT) on 2026-03-08 and back on 2026-11-01.
@@ -3419,6 +3421,7 @@ fn dst_daily_weekly_wall_clock_invariance_and_leap_years() {
   assert_eq!(tz_j0.offset_at_utc(utc(2025, 3, 1, 12, 0, 0)), 3600);
 }
 
+#[cfg(feature = "cron-tz")]
 #[test]
 fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
   // POSIX strings match built-in IANA aliases exactly.
@@ -3503,7 +3506,7 @@ fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
   assert!(postcard::from_bytes::<DstTransition>(&bad_tr_wire).is_err());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cron-tz"))]
 #[tokio::test(start_paused = true)]
 async fn service_job_options_timezone_dst_policy_and_next_runs_across_transitions() {
   let root = Context::new();
@@ -3563,7 +3566,7 @@ async fn service_job_options_timezone_dst_policy_and_next_runs_across_transition
   root.fiber().dispose().await.unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cron-tz"))]
 #[tokio::test(start_paused = true)]
 async fn cron_reschedule_preserves_job_options_timezone_and_dst_policy() {
   let root = Context::new();

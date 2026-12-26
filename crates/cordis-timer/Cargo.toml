@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+cron-tz = []
+
 [dependencies]
 cordis-core = { path = "../cordis-core" }
 serde = { workspace = true }
