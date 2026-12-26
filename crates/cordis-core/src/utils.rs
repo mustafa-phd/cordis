@@ -483,24 +483,30 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     self.nodes.drain(..).filter_map(|n| n.val).collect()
   }
   #[inline]
-  pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
+  fn touch<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<usize>
   where
     K: Borrow<Q>,
   {
     let hash = self.hash_key(k);
     let (_, idx) = self.find_slot(k, hash)?;
     self.move_to_back(idx);
-    self.nodes[idx as usize].val.as_ref()
+    Some(idx as usize)
+  }
+  #[inline]
+  pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
+  where
+    K: Borrow<Q>,
+  {
+    let idx = self.touch(k)?;
+    self.nodes[idx].val.as_ref()
   }
   #[inline]
   pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
   where
     K: Borrow<Q>,
   {
-    let hash = self.hash_key(k);
-    let (_, idx) = self.find_slot(k, hash)?;
-    self.move_to_back(idx);
-    self.nodes[idx as usize].val.as_mut()
+    let idx = self.touch(k)?;
+    self.nodes[idx].val.as_mut()
   }
   pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
   where
@@ -1094,46 +1100,36 @@ impl<V> RealmSlot<V> {
       Self::Many(m) => m.get_mut(&realm),
     }
   }
-  pub(super) fn insert(&mut self, realm: RealmId, value: V) -> Option<V> {
-    match self {
-      Self::One(r, v) if *r == realm => Some(std::mem::replace(v, value)),
-      Self::One(..) => {
-        let mut m = FastMap::with_capacity_and_hasher(2, FastBuildHasher::default());
-        m.insert(realm, value);
-        let prev = std::mem::replace(self, Self::Many(m));
-        if let Self::One(r0, v0) = prev
-          && let Self::Many(m) = self
-        {
-          m.insert(r0, v0);
-        }
-        None
+  fn promote_to_map(&mut self) -> &mut FastMap<RealmId, V> {
+    if matches!(self, Self::One(..)) {
+      let mut m = FastMap::with_capacity_and_hasher(2, FastBuildHasher::default());
+      if let Self::One(r0, v0) = std::mem::replace(self, Self::Many(FastMap::default())) {
+        m.insert(r0, v0);
       }
-      Self::Many(m) => m.insert(realm, value),
+      *self = Self::Many(m);
     }
+    let Self::Many(m) = self else { unreachable!() };
+    m
+  }
+  pub(super) fn insert(&mut self, realm: RealmId, value: V) -> Option<V> {
+    if let Self::One(r, v) = self
+      && *r == realm
+    {
+      return Some(std::mem::replace(v, value));
+    }
+    self.promote_to_map().insert(realm, value)
   }
   fn entry_or_default(&mut self, realm: RealmId) -> &mut V
   where
     V: Default,
   {
-    match self {
-      Self::One(r, _) if *r == realm => match self {
-        Self::One(_, v) => v,
-        Self::Many(_) => unreachable!(),
-      },
-      Self::One(..) => {
-        let mut m = FastMap::with_capacity_and_hasher(2, FastBuildHasher::default());
-        let prev = std::mem::replace(self, Self::Many(FastMap::default()));
-        if let Self::One(r0, v0) = prev {
-          m.insert(r0, v0);
-        }
-        *self = Self::Many(m);
-        match self {
-          Self::Many(m) => m.entry(realm).or_default(),
-          Self::One(..) => unreachable!(),
-        }
-      }
-      Self::Many(m) => m.entry(realm).or_default(),
+    if let Self::One(r, _) = self
+      && *r == realm
+    {
+      let Self::One(_, v) = self else { unreachable!() };
+      return v;
     }
+    self.promote_to_map().entry(realm).or_default()
   }
   pub(super) fn remove(&mut self, realm: RealmId) -> (Option<V>, bool) {
     match self {

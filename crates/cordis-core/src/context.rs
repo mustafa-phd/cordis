@@ -11,6 +11,7 @@ use std::{
   any::Any,
   borrow::Cow,
   fmt,
+  hash::Hash,
   sync::{
     Arc, OnceLock, Weak,
     atomic::{AtomicU64, Ordering},
@@ -61,63 +62,28 @@ impl RootState {
 }
 
 #[derive(Clone, Default)]
-enum IsolateStorage {
+enum SmallArcMap<K, V> {
   #[default]
   Empty,
-  Single(Cow<'static, str>, RealmId, u64),
-  Many(Arc<FastMap<Cow<'static, str>, (RealmId, u64)>>),
+  Single(K, V),
+  Many(Arc<FastMap<K, V>>),
 }
-impl IsolateStorage {
+impl<K: Clone + Eq + Hash, V: Clone> SmallArcMap<K, V> {
   #[inline(always)]
-  fn get(&self, name: &str) -> Option<(RealmId, u64)> {
+  fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
+  where
+    K: std::borrow::Borrow<Q>,
+  {
     match self {
       Self::Empty => None,
-      Self::Single(k, r, v) => (k.as_ref() == name).then_some((*r, *v)),
-      Self::Many(m) => m.get(name).copied(),
-    }
-  }
-  fn insert(&mut self, name: Cow<'static, str>, realm: RealmId, ver: u64) {
-    match self {
-      Self::Empty => *self = Self::Single(name, realm, ver),
-      Self::Single(k, r, v) if k.as_ref() == name.as_ref() => {
-        *r = realm;
-        *v = ver;
-      }
-      Self::Single(..) => {
-        if let Self::Single(k0, r0, v0) = std::mem::replace(self, Self::Empty) {
-          let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
-          m.insert(k0, (r0, v0));
-          m.insert(name, (realm, ver));
-          *self = Self::Many(Arc::new(m));
-        }
-      }
-      Self::Many(m) => {
-        Arc::make_mut(m).insert(name, (realm, ver));
-      }
-    }
-  }
-}
-
-#[derive(Clone, Default)]
-enum MetaStorage {
-  #[default]
-  Empty,
-  Single(InlineStr, AnyArc),
-  Many(Arc<FastMap<InlineStr, AnyArc>>),
-}
-impl MetaStorage {
-  #[inline(always)]
-  fn get(&self, key: &str) -> Option<&AnyArc> {
-    match self {
-      Self::Empty => None,
-      Self::Single(k, v) => (k.as_str() == key).then_some(v),
+      Self::Single(k, v) => (k.borrow() == key).then_some(v),
       Self::Many(m) => m.get(key),
     }
   }
-  fn insert(&mut self, key: InlineStr, val: AnyArc) {
+  fn insert(&mut self, key: K, val: V) {
     match self {
       Self::Empty => *self = Self::Single(key, val),
-      Self::Single(k, v) if k.as_str() == key.as_str() => *v = val,
+      Self::Single(k, v) if *k == key => *v = val,
       Self::Single(..) => {
         if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
           let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
@@ -142,9 +108,9 @@ pub(super) struct ContextInner {
   pub(super) generation: u64,
   pub(super) scope: Scope,
   isolate_id: u64,
-  isolate_named: IsolateStorage,
+  isolate_named: SmallArcMap<Cow<'static, str>, (RealmId, u64)>,
   intercept: Option<Arc<InterceptLink>>,
-  meta: MetaStorage,
+  meta: SmallArcMap<InlineStr, AnyArc>,
 }
 
 #[derive(Clone)]
@@ -173,9 +139,9 @@ impl Context {
         generation: 1,
         scope: Scope::root(),
         isolate_id: 0,
-        isolate_named: IsolateStorage::Empty,
+        isolate_named: SmallArcMap::Empty,
         intercept: None,
-        meta: MetaStorage::Empty,
+        meta: SmallArcMap::Empty,
       }),
     }
   }
@@ -198,13 +164,13 @@ impl Context {
     self.map_inner(|i| {
       let ver = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
       i.isolate_id = ver;
-      i.isolate_named.insert(name, realm.unwrap_or_default(), ver);
+      i.isolate_named.insert(name, (realm.unwrap_or_default(), ver));
     })
   }
   getters! { |s|
     pub(super) fn is_root(&self) -> bool => s.inner.is_root;
     pub(super) fn isolate_id(&self) -> u64 => s.inner.isolate_id;
-    pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.get(name).unwrap_or((RealmId::SHARED, 0));
+    pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.get(name).copied().unwrap_or((RealmId::SHARED, 0));
     pub fn realm_id(&self, name: &str) -> RealmId => s.realm_and_version(name).0;
     pub fn root(&self) -> Context => {
       let rf = s.inner.root.root_fiber.get().and_then(Weak::upgrade).map(|inner| Fiber { inner })
@@ -308,7 +274,7 @@ impl Context {
       it.for_each(|(n, r)| {
         let ver = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
         last_ver = ver;
-        i.isolate_named.insert(Cow::Owned(n.into()), r.unwrap_or_default(), ver);
+        i.isolate_named.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), ver));
       });
       i.isolate_id = last_ver;
     })
