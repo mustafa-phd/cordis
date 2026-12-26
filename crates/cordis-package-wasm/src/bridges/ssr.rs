@@ -385,7 +385,12 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                 self.0.store(true, Ordering::Release);
               }
             }
-            let (render_timeout, permit, cancel) = (svc.render_timeout(), svc.acquire_render_permit().await.map_err(|e| e.redacted_message().to_owned())?, Arc::new(AtomicBool::new(false)));
+            const DEFAULT_TEMPLATE_RENDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+            let (render_timeout, permit, cancel) = (
+              svc.render_timeout().unwrap_or(DEFAULT_TEMPLATE_RENDER_TIMEOUT),
+              svc.acquire_render_permit().await.map_err(|e| e.redacted_message().to_owned())?,
+              Arc::new(AtomicBool::new(false)),
+            );
             let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
             let blocking = tokio::task::spawn_blocking(move || {
               let props = if req.props.is_empty() {
@@ -397,13 +402,10 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                 .map(|resp| resp.html)
                 .map_err(|e| e.redacted_message().to_owned())
             });
-            let html = match render_timeout {
-              Some(dur) => tokio::time::timeout(dur, blocking)
-                .await
-                .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?
-                .map_err(|_| "template render task failed".to_owned())??,
-              None => blocking.await.map_err(|_| "template render task failed".to_owned())??,
-            };
+            let html = tokio::time::timeout(render_timeout, blocking)
+              .await
+              .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?
+              .map_err(|_| "template render task failed".to_owned())??;
             encode_rpc_bounded(&RenderTemplateResponse { html }, max_bytes)
           }
           #[cfg(not(feature = "bridge-template"))]

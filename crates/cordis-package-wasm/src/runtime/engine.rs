@@ -305,11 +305,11 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
     return Ok(PluginPre::CordisPlugin(bindings::PluginPre::new(instance_pre)?));
   }
   #[cfg(feature = "wasi-http")]
-  if component.get_export_index(None, "wasi:http/incoming-handler@0.2.0").is_some() {
-    let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: wasi:http/proxy@0.2.0 component failed to link against host imports: {err}")))?;
-    return Ok(PluginPre::WasiHttpProxy(wasi_http::ProxyPre::new(instance_pre)?));
+  if let Some((iface, handle_idx)) = wasi_http::find_incoming_handler_export(component) {
+    let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: {iface} component failed to link against host imports: {err}")))?;
+    return Ok(PluginPre::WasiHttpProxy(wasi_http::WasiHttpProxyPre::new(instance_pre, handle_idx)));
   }
-  Err(wasmtime::Error::msg("ABI mismatch: component must export `cordis:plugin/guest@1.0.0` or `wasi:http/incoming-handler@0.2.0`"))
+  Err(wasmtime::Error::msg("ABI mismatch: component must export `cordis:plugin/guest@1.0.0` or `wasi:http/incoming-handler@0.2.x`"))
 }
 def_struct! {
   pub(super) struct LivePluginInstance {

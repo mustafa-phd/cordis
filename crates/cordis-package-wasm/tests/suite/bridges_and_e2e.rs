@@ -2487,3 +2487,50 @@ async fn kv_env_and_variables_bridges_reject_overflowing_and_overlong_varints() 
     }
   }
 }
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test(start_paused = true)]
+async fn ssr_render_template_enforces_5s_fallback_timeout_when_render_timeout_disabled() {
+  use cordis_package_wasm::wire::services::ssr::RenderTemplateRequest;
+  use cordis_template::{TemplateConfig, TemplateService, TemplateValue as CTemplateValue, template_component_with_config};
+  let ctx = Context::new();
+  let mut cfg = TemplateConfig::default();
+  // Explicitly disable render_timeout (equivalent to render_timeout_ms: 0)
+  cfg.render_options.render_timeout = None;
+  let tpl_fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
+  tpl_fiber.await_active().await.unwrap();
+  let templates = ctx.get_service::<TemplateService>().unwrap();
+  assert!(templates.render_timeout().is_none(), "precondition: TemplateService::render_timeout() must be None");
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+  let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+  let unblock_slot = Arc::new(Mutex::new(Some(unblock_rx)));
+  let (es_c, us_c) = (Arc::clone(&entered_slot), Arc::clone(&unblock_slot));
+  templates.register_host_fn("hang_forever", move |_| {
+    if let Some(tx) = es_c.lock().unwrap().take() {
+      let _ = tx.send(());
+    }
+    if let Some(rx) = us_c.lock().unwrap().take() {
+      let _ = rx.recv_timeout(Duration::from_secs(10));
+    }
+    Ok(CTemplateValue::String("never".into()))
+  });
+  templates.register_template("hang.cordis", "<p>{hang_forever()}</p>").unwrap();
+  let (ssr_svc, caller) = (ssr_rpc_service(SsrBridge::new()), WasmRpcCallerContext::host().with_context(ctx.clone()));
+  let req = encode_postcard(&RenderTemplateRequest { template_id: "hang.cordis".into(), props: Vec::new() }).unwrap();
+  let wall_start = std::time::Instant::now();
+  let virt_start = tokio::time::Instant::now();
+  let mut render_fut = std::pin::pin!(ssr_svc.call_with_context(&caller, "render_template", req));
+  tokio::select! {
+    res = &mut render_fut => panic!("render completed before entering blocking host fn: {res:?}"),
+    entered = entered_rx => entered.expect("blocking host fn entered"),
+  }
+  tokio::time::advance(Duration::from_secs(5)).await;
+  let err = render_fut.await.expect_err("5s fallback timeout must cancel hanging template render when render_timeout is None");
+  let virt_elapsed = virt_start.elapsed();
+  let wall_elapsed = wall_start.elapsed();
+  assert_eq!(err, cordis_template::VmErrorKind::Cancelled.redacted_label());
+  assert!(virt_elapsed >= Duration::from_secs(5), "expected virtual timeout >= 5s, got {virt_elapsed:?}");
+  assert!(wall_elapsed < Duration::from_secs(2), "paused clock must not sleep on wall clock, took {wall_elapsed:?}");
+  let _ = unblock_tx.send(());
+  tpl_fiber.dispose().await.unwrap();
+}

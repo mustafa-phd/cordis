@@ -1,6 +1,7 @@
 use alloc::{format, string::String, vec::Vec};
 use cordis_integrity::codec::PostcardDecodeError;
 use core::fmt;
+pub use postcard::Error as PostcardError;
 use serde::{Serialize, de::DeserializeOwned};
 pub const DEFAULT_MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_WIRE_DEPTH: usize = 128;

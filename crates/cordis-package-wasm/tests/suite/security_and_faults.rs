@@ -621,10 +621,7 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   assert_eq!(decode_probe_output(&h3.call_service("p", "r", Vec::new()).await.unwrap()), (0, 0, 0, 0));
   f3.dispose().await.unwrap();
   for (name, wat) in [
-    (
-      "raw-wasi-fs",
-      r#"(component (import "wasi:filesystem/types@0.2.0" (instance $t (export "descriptor" (type $d (sub resource))))) (alias export $t "descriptor" (type $dt)) (import "wasi:filesystem/preopens@0.2.0" (instance $p (export "descriptor" (type $da (eq $dt))) (export "get-directories" (func (result (list (tuple (own $da) string))))))))"#,
-    ),
+    ("raw-wasi-fs", common::WASI_FS_MINIMAL_COMPONENT_WAT),
     (
       "raw-wasi-net",
       r#"(component (import "wasi:sockets/network@0.2.0" (instance $t (export "network" (type $n (sub resource))))) (alias export $t "network" (type $nt)) (import "wasi:sockets/instance-network@0.2.0" (instance $p (export "network" (type $na (eq $nt))) (export "instance-network" (func (result (own $na)))))))"#,
