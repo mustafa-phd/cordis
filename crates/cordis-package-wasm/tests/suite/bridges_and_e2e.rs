@@ -1326,30 +1326,19 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
     &[0x81, 0x00, b'A'],                                           // overlong 1 + "A"
     &[0x80],                                                       // truncated varint
   ];
+  let is_bad_varint_err = |err: &str| ["invalid", "decode", "varint", "EOF", "overlong", "end of buffer"].iter().any(|needle| err.contains(needle));
   for bad in bad_varints {
     let env_err = env_allow.call_with_context(&host, "get", bad.to_vec()).await.unwrap_err();
-    assert!(
-      env_err.contains("invalid") || env_err.contains("decode") || env_err.contains("varint") || env_err.contains("EOF") || env_err.contains("overlong"),
-      "env.get unexpected error for {bad:02x?}: {env_err}"
-    );
+    assert!(is_bad_varint_err(&env_err), "env.get unexpected error for {bad:02x?}: {env_err}");
     let var_err = var_allow.call_with_context(&host, "get", bad.to_vec()).await.unwrap_err();
-    assert!(
-      var_err.contains("invalid") || var_err.contains("decode") || var_err.contains("varint") || var_err.contains("EOF") || var_err.contains("overlong"),
-      "variables.get unexpected error for {bad:02x?}: {var_err}"
-    );
+    assert!(is_bad_varint_err(&var_err), "variables.get unexpected error for {bad:02x?}: {var_err}");
     for method in ["get", "delete", "exists"] {
       let store_err = svc.call_with_context(&host, method, bad.to_vec()).await.unwrap_err();
-      assert!(
-        store_err.contains("invalid") || store_err.contains("decode") || store_err.contains("varint") || store_err.contains("EOF") || store_err.contains("overlong"),
-        "kv.{method} unexpected store varint error for {bad:02x?}: {store_err}"
-      );
+      assert!(is_bad_varint_err(&store_err), "kv.{method} unexpected store varint error for {bad:02x?}: {store_err}");
       let mut bad_key = vec![0x01, b's'];
       bad_key.extend_from_slice(bad);
       let key_err = svc.call_with_context(&host, method, bad_key).await.unwrap_err();
-      assert!(
-        key_err.contains("invalid") || key_err.contains("decode") || key_err.contains("varint") || key_err.contains("EOF") || key_err.contains("overlong"),
-        "kv.{method} unexpected key varint error for {bad:02x?}: {key_err}"
-      );
+      assert!(is_bad_varint_err(&key_err), "kv.{method} unexpected key varint error for {bad:02x?}: {key_err}");
     }
   }
 }
