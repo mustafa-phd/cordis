@@ -111,13 +111,13 @@ mod native {
   static HITS: AtomicU64 = AtomicU64::new(0);
 
   crate::fwd_methods! {
-    fn cache() -> &'static Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>> { static C: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY))); &C }
-    pub fn validated_tls_cache_builds() -> u64 { BUILDS.load(Ordering::Relaxed) }
-    pub fn validated_tls_cache_hits() -> u64 { HITS.load(Ordering::Relaxed) }
-    pub fn validated_tls_cache_len() -> usize { cache().lock().map_or(0, |g| g.len()) }
-    pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> { cached_http_rustls_client_config_with_digest(tls).map(|(cfg, _)| cfg) }
-    pub fn parse_pem_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, HttpError> { PrivateKeyDer::from_pem_slice(pem).map_err(|e| HttpError::config_error(format!("invalid key PEM: {e}"))) }
-    pub fn parse_pem_certs(mut pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, HttpError> { let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut pem).collect::<Result<_, _>>().map_err(|e| HttpError::config_error(format!("invalid cert PEM: {e}")))?; (!certs.is_empty()).then_some(certs).ok_or_else(|| HttpError::config_error("PEM contained no certificates")) }
+    fn cache() -> &'static Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>> => { static C: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY))); &C };
+    pub fn validated_tls_cache_builds() -> u64 => BUILDS.load(Ordering::Relaxed);
+    pub fn validated_tls_cache_hits() -> u64 => HITS.load(Ordering::Relaxed);
+    pub fn validated_tls_cache_len() -> usize => cache().lock().map_or(0, |g| g.len());
+    pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> => cached_http_rustls_client_config_with_digest(tls).map(|(cfg, _)| cfg);
+    pub fn parse_pem_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, HttpError> => PrivateKeyDer::from_pem_slice(pem).map_err(|e| HttpError::config_error(format!("invalid key PEM: {e}")));
+    pub fn parse_pem_certs(mut pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, HttpError> => { let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut pem).collect::<Result<_, _>>().map_err(|e| HttpError::config_error(format!("invalid cert PEM: {e}")))?; (!certs.is_empty()).then_some(certs).ok_or_else(|| HttpError::config_error("PEM contained no certificates")) };
   }
   fn webpki_roots() -> &'static Arc<RootCertStore> {
     static R: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
@@ -160,8 +160,7 @@ mod native {
   }
   pub fn build_rustls_client_config(tls: &HttpTlsConfig, alpn: Vec<Vec<u8>>) -> Result<Arc<RustlsClientConfig>, HttpError> {
     let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
-    let has_ca = !tls.custom_ca_certs_pem.is_empty() || !tls.custom_ca_certs_der.is_empty();
-    let roots = if tls.use_webpki_roots && !has_ca {
+    let roots = if tls.use_webpki_roots && tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty() {
       Arc::clone(webpki_roots())
     } else {
       let mut r = if tls.use_webpki_roots { (**webpki_roots()).clone() } else { RootCertStore::empty() };
@@ -178,7 +177,14 @@ mod native {
     let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex)).with_safe_default_protocol_versions().map_err(|e| ce("TLS protocol error", &e))?.with_root_certificates(roots);
     let mut cfg = match &tls.client_identity {
       Some(id) => {
-        let (c, k) = parse_id(id)?;
+        let (c, k) = match id {
+          ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => (parse_pem_certs(c)?, parse_pem_private_key(k)?),
+          ClientIdentity::PemBundle(p) => (parse_pem_certs(p)?, parse_pem_private_key(p)?),
+          ClientIdentity::Der { cert_chain_der: cs, private_key_der: k } if !cs.is_empty() => {
+            (cs.iter().cloned().map(CertificateDer::from).collect(), PrivateKeyDer::try_from(k.clone()).map_err(|e| HttpError::config_error(format!("invalid client key DER: {e}")))?)
+          }
+          ClientIdentity::Der { .. } => return Err(HttpError::config_error("client identity DER cert chain is empty")),
+        };
         b.with_client_auth_cert(c, k).map_err(|e| ce("invalid client identity", &e))?
       }
       None => b.with_no_client_auth(),
@@ -186,19 +192,6 @@ mod native {
     cfg.alpn_protocols = alpn;
     cfg.resumption = rustls::client::Resumption::store(Arc::new(ClientSessionMemoryCache::new(tls.session_cache_capacity)));
     Ok(Arc::new(cfg))
-  }
-  fn parse_id(id: &ClientIdentity) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), HttpError> {
-    match id {
-      ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => Ok((parse_pem_certs(c)?, parse_pem_private_key(k)?)),
-      ClientIdentity::PemBundle(p) => Ok((parse_pem_certs(p)?, parse_pem_private_key(p)?)),
-      ClientIdentity::Der { cert_chain_der: cs, private_key_der: k } => {
-        let certs: Vec<_> = cs.iter().cloned().map(CertificateDer::from).collect();
-        if certs.is_empty() {
-          return Err(HttpError::config_error("client identity DER cert chain is empty"));
-        }
-        Ok((certs, PrivateKeyDer::try_from(k.clone()).map_err(|e| HttpError::config_error(format!("invalid client key DER: {e}")))?))
-      }
-    }
   }
 }
 
