@@ -278,11 +278,12 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
   let pdir = TempDir::new("wasi-clamp");
   let hstr = pdir.path().to_string_lossy().into_owned();
   let req = WasmWasiPolicy::new().with_read_write_dir(&hstr, "/data").with_read_write_dir(&hstr, "/unapproved");
+  let clamp_limits = cordis_package_wasm::WasmWasiClampLimits { max_stdio_line_bytes: 1024, max_stdio_buffer_bytes: 4096, ..Default::default() };
   assert_eq!(
-    req.clamp_to(&WasmWasiPolicy::new().with_read_only_dir(&hstr, "/data"), false, false, false, false, false, false, 0, 0, 1024, 4096).preopened_dirs,
+    req.clamp_to(&WasmWasiPolicy::new().with_read_only_dir(&hstr, "/data"), clamp_limits).preopened_dirs,
     vec![WasmWasiPreopenDir { host_path: hstr, guest_path: "/data".into(), mode: WasmWasiPreopenMode::ReadOnly }]
   );
-  assert!(req.clamp_to(&WasmWasiPolicy::default(), false, false, false, false, false, false, 0, 0, 1024, 4096).preopened_dirs.is_empty());
+  assert!(req.clamp_to(&WasmWasiPolicy::default(), clamp_limits).preopened_dirs.is_empty());
 }
 
 // ── 2. Wire direct, hybrid, recursive, and concurrent event routing ─────────

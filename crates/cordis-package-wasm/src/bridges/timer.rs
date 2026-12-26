@@ -327,7 +327,7 @@ impl Drop for TimeoutCleanupGuard {
 }
 
 fn register_timer_cleanup(ctx: Option<&Context>, state: &Arc<Mutex<TimerBridgeState>>, id: u64) -> Result<(), String> {
-  super::register_bridge_cleanup(ctx, state, id, "timer:handle", "timer", |g| &mut g.handles, TimerBridgeState::remove_handle, |e| e.ctrl.handle.dispose())
+  super::register_bridge_cleanup(super::BridgeCleanupTarget { ctx, state, id, label: "timer:handle", kind: "timer" }, |g| &mut g.handles, TimerBridgeState::remove_handle, |e| e.ctrl.handle.dispose())
 }
 
 fn emit_wasm_event(root: &Context, ev: &str, data: &Arc<[u8]>, hops: u8) {
@@ -346,12 +346,20 @@ fn validate_timer_name(name: &str) -> Result<(), String> {
   Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_timer_handle(
-  mut g: std::sync::MutexGuard<'_, TimerBridgeState>, state: &Arc<Mutex<TimerBridgeState>>, caller: &WasmRpcCallerContext, id: u64, event_name: String, kind: WireTimerKind,
-  dedup_key: Option<AnonTimerDedupKey>, named: Option<(String, NamedEntry)>, ctrl: TimerControl, timeout_phase: Option<Arc<AtomicU8>>, old_removed: Option<super::OwnedBridgeEntry<TimerEntry>>,
+struct PendingTimerCommit {
+  id: u64,
+  event_name: String,
+  kind: WireTimerKind,
+  dedup_key: Option<AnonTimerDedupKey>,
+  named: Option<(String, NamedEntry)>,
+  ctrl: TimerControl,
+  timeout_phase: Option<Arc<AtomicU8>>,
+  old_removed: Option<super::OwnedBridgeEntry<TimerEntry>>,
   encoded: Vec<u8>,
-) -> Result<Vec<u8>, String> {
+}
+
+fn commit_timer_handle(mut g: std::sync::MutexGuard<'_, TimerBridgeState>, state: &Arc<Mutex<TimerBridgeState>>, caller: &WasmRpcCallerContext, commit: PendingTimerCommit) -> Result<Vec<u8>, String> {
+  let PendingTimerCommit { id, event_name, kind, dedup_key, named, ctrl, timeout_phase, old_removed, encoded } = commit;
   let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
   if inserted {
     let name = named.as_ref().map(|(n, _)| n.clone());
@@ -403,7 +411,22 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         } else {
           schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data, hops, trigger_hops: Arc::clone(&trigger_hops) }, None)
         };
-        commit_timer_handle(g, &state, caller, id, event_name, kind, Some(dedup_key), None, TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops }, timeout_phase, None, encoded)
+        commit_timer_handle(
+          g,
+          &state,
+          caller,
+          PendingTimerCommit {
+            id,
+            event_name,
+            kind,
+            dedup_key: Some(dedup_key),
+            named: None,
+            ctrl: TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops },
+            timeout_phase,
+            old_removed: None,
+            encoded,
+          },
+        )
       },
       "cancel" (req: CancelTimerRequest) -> {
         let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.ctrl.handle.dispose());
@@ -475,15 +498,17 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
           g,
           &state,
           caller,
-          id,
-          event_name,
-          WireTimerKind::Cron,
-          Some(dedup_key),
-          None,
-          TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops },
-          None,
-          None,
-          encoded,
+          PendingTimerCommit {
+            id,
+            event_name,
+            kind: WireTimerKind::Cron,
+            dedup_key: Some(dedup_key),
+            named: None,
+            ctrl: TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops },
+            timeout_phase: None,
+            old_removed: None,
+            encoded,
+          },
         )
       },
       "schedule_named" (req: ScheduleNamedTimerRequest) => {
@@ -543,7 +568,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
         let ctrl = TimerControl { handle, oneshot_gate, base_hops: hops, trigger_hops };
         let named = Some((name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, ctrl: ctrl.clone() }));
-        commit_timer_handle(g, &state, caller, id, event_name, wire_kind, None, named, ctrl, timeout_phase, old_removed, encoded)
+        commit_timer_handle(g, &state, caller, PendingTimerCommit { id, event_name, kind: wire_kind, dedup_key: None, named, ctrl, timeout_phase, old_removed, encoded })
       },
       "cancel_named" | "pause_named" | "resume_named" | "trigger_named" | "get_named" (req: NamedTimerRequest) => {
         validate_timer_name(&req.name)?;

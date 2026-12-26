@@ -185,7 +185,12 @@ fn commit_http_stream(
 }
 
 fn register_stream_cleanup(ctx: Option<&Context>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) -> Result<(), String> {
-  super::super::register_bridge_cleanup(ctx, registry, id, "http:stream", "HTTP stream", |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel())
+  super::super::register_bridge_cleanup(
+    super::super::BridgeCleanupTarget { ctx, state: registry, id, label: "http:stream", kind: "HTTP stream" },
+    |g| &mut g.streams,
+    |g, id| g.streams.remove(id),
+    |h| h.cancel(),
+  )
 }
 
 fn close_and_remove(registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) {
@@ -300,9 +305,12 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           let StreamState::Download { stream, pending, pending_offset, bytes_read, max_download_bytes } = &mut *state else {
             return Err(format!("HTTP stream {} is not in readable download state", req.stream_id));
           };
-          let outcome = super::read_bounded_stream_chunk(stream, pending, pending_offset, bytes_read, *max_download_bytes, limit, caller_max_bytes, handle.deadline, |cap| {
-            format!("HTTP download stream {} exceeds maximum cumulative download size ({cap} bytes)", req.stream_id)
-          })
+          let outcome = super::read_bounded_stream_chunk(
+            stream,
+            super::StreamReadBuffer { pending, offset: pending_offset, bytes_read },
+            super::StreamReadLimits { max_total_bytes: *max_download_bytes, chunk_limit: limit, max_rpc_bytes: caller_max_bytes, deadline: handle.deadline },
+            |cap| format!("HTTP download stream {} exceeds maximum cumulative download size ({cap} bytes)", req.stream_id),
+          )
           .await;
           match outcome {
             super::StreamReadOutcome::Chunk(out) => Ok(out),

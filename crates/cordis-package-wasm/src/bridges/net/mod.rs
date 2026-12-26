@@ -23,15 +23,26 @@ enum StreamReadOutcome<E> {
   EncodeErr(String),
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn read_bounded_stream_chunk<S, B, E>(
-  stream: &mut S, pending: &mut Vec<u8>, pending_offset: &mut usize, bytes_read: &mut usize, max_total_bytes: usize, limit: usize, max_bytes: usize, deadline: tokio::time::Instant,
-  overflow_msg: impl FnOnce(usize) -> String,
-) -> StreamReadOutcome<E>
+struct StreamReadBuffer<'a> {
+  pending: &'a mut Vec<u8>,
+  offset: &'a mut usize,
+  bytes_read: &'a mut usize,
+}
+
+struct StreamReadLimits {
+  max_total_bytes: usize,
+  chunk_limit: usize,
+  max_rpc_bytes: usize,
+  deadline: tokio::time::Instant,
+}
+
+async fn read_bounded_stream_chunk<S, B, E>(stream: &mut S, buf: StreamReadBuffer<'_>, limits: StreamReadLimits, overflow_msg: impl FnOnce(usize) -> String) -> StreamReadOutcome<E>
 where
   S: futures_util::Stream<Item = Result<B, E>> + Unpin,
   B: AsRef<[u8]>,
 {
+  let StreamReadBuffer { pending, offset: pending_offset, bytes_read } = buf;
+  let StreamReadLimits { max_total_bytes, chunk_limit: limit, max_rpc_bytes: max_bytes, deadline } = limits;
   let take_pending = |pending: &mut Vec<u8>, offset: &mut usize, bytes_read: &mut usize| -> StreamReadOutcome<E> {
     let avail = pending.len().saturating_sub(*offset);
     let take = avail.min(limit);

@@ -454,7 +454,12 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             (id, encoded)
           };
           let (id, encoded) = id;
-          super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:head-hook", "head hook", |g| &mut g.head_hooks, SsrInner::remove_head_hook, |_| {})?;
+          super::register_bridge_cleanup(
+            super::BridgeCleanupTarget { ctx: caller.ctx(), state: &bridge.inner, id, label: "ssr:head-hook", kind: "head hook" },
+            |g| &mut g.head_hooks,
+            SsrInner::remove_head_hook,
+            |_| {},
+          )?;
           Ok(encoded)
         },
         "unregister_head_hook" (req: UnregisterHeadHookRequest) -> {
@@ -487,7 +492,12 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             (id, encoded)
           };
           let (id, encoded) = id;
-          super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:slot-provider", "slot provider", |g| &mut g.slot_providers, SsrInner::remove_slot_provider, |_| {})?;
+          super::register_bridge_cleanup(
+            super::BridgeCleanupTarget { ctx: caller.ctx(), state: &bridge.inner, id, label: "ssr:slot-provider", kind: "slot provider" },
+            |g| &mut g.slot_providers,
+            SsrInner::remove_slot_provider,
+            |_| {},
+          )?;
           Ok(encoded)
         },
         "unregister_slot_provider" (req: UnregisterSlotProviderRequest) -> {

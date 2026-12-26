@@ -932,7 +932,26 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
   assert!(!rw.env.contains_key("FORBIDDEN") && rw.args == vec!["--ok", "--verbose"]);
   let ceil_sub = WasmWasiPolicy::bounded_logger().with_env("delta", "a").with_env("bravo", "a").with_env("echo", "a").with_env("alpha", "a");
   let req_env = WasmWasiPolicy::bounded_logger().with_env("zulu", "z").with_env("charlie", "c").with_env("echo", "e").with_env("alpha", "a").with_env("delta", "d").with_env("bravo", "b");
-  let mut sorted_keys: Vec<_> = req_env.clamp_to(&ceil_sub, true, true, true, true, true, true, 2, 0, 128, 512).env.keys().cloned().collect();
+  let mut sorted_keys: Vec<_> = req_env
+    .clamp_to(
+      &ceil_sub,
+      cordis_package_wasm::WasmWasiClampLimits {
+        allow_stdout: true,
+        allow_stderr: true,
+        allow_env: true,
+        allow_args: true,
+        allow_wall_clock: true,
+        allow_monotonic_clock: true,
+        max_env_entries: 2,
+        max_args: 0,
+        max_stdio_line_bytes: 128,
+        max_stdio_buffer_bytes: 512,
+      },
+    )
+    .env
+    .keys()
+    .cloned()
+    .collect();
   sorted_keys.sort();
   assert_eq!(sorted_keys, vec!["alpha", "bravo"]);
 

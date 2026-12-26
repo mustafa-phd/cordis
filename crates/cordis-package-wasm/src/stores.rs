@@ -572,6 +572,14 @@ macro_rules! kv_limit_setters {
   };
 }
 
+struct KeyScanQuery<'a> {
+  prefix: Option<&'a str>,
+  cursor: Option<&'a str>,
+  limit: Option<u32>,
+  max_bytes: Option<usize>,
+  paginated: bool,
+}
+
 impl KvStore {
   pub fn new() -> Self {
     Self::default()
@@ -785,19 +793,18 @@ impl KvStore {
     };
     let mut now = None;
     let g = self.inner.read_bucket_purged_lazy(&bucket, &mut now);
+    let query = KeyScanQuery { prefix, cursor, limit, max_bytes, paginated };
     if !g.sorted_keys_built {
       drop(g);
       let mut wg = write(&bucket);
       wg.ensure_sorted_keys();
-      return self.scan_sorted_keys(&wg, &mut now, prefix, cursor, limit, max_bytes, paginated);
+      return self.scan_sorted_keys(&wg, &mut now, query);
     }
-    self.scan_sorted_keys(&g, &mut now, prefix, cursor, limit, max_bytes, paginated)
+    self.scan_sorted_keys(&g, &mut now, query)
   }
 
-  #[allow(clippy::too_many_arguments)]
-  fn scan_sorted_keys(
-    &self, g: &StoreBucket, now: &mut Option<Instant>, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>, max_bytes: Option<usize>, paginated: bool,
-  ) -> Result<KvListKeysPageResponse, String> {
+  fn scan_sorted_keys(&self, g: &StoreBucket, now: &mut Option<Instant>, query: KeyScanQuery<'_>) -> Result<KvListKeysPageResponse, String> {
+    let KeyScanQuery { prefix, cursor, limit, max_bytes, paginated } = query;
     let op = if paginated { "list_keys_page" } else { "list_keys" };
     let encoded_size = |count: usize, keys_bytes: usize, cursor_frame: Option<usize>| -> Option<usize> {
       postcard_varint_len(count).checked_add(keys_bytes)?.checked_add(usize::from(paginated))?.checked_add(cursor_frame.unwrap_or(0))

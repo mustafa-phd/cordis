@@ -257,19 +257,18 @@ impl WasmWasiPolicy {
     }
     Ok(())
   }
-  #[allow(clippy::too_many_arguments)]
-  pub fn clamp_to(&self, ceiling: &Self, out_c: bool, err_c: bool, env_c: bool, args_c: bool, wall_c: bool, mono_c: bool, max_env: usize, max_args: usize, line_c: usize, buf_c: usize) -> Self {
+  pub fn clamp_to(&self, ceiling: &Self, limits: WasmWasiClampLimits) -> Self {
     const MAX_ITEM: usize = 4 * 1024;
     const MAX_TOTAL: usize = 64 * 1024;
     let clamp = |opt: Option<usize>, cap: usize| opt.map_or(cap, |v| v.min(cap));
     let is_log = matches!((ceiling.stdio_mode, self.stdio_mode), (WasmWasiStdioMode::BoundedLogger, WasmWasiStdioMode::BoundedLogger));
-    let res_buf = clamp(self.max_stdio_buffer_bytes, clamp(ceiling.max_stdio_buffer_bytes, buf_c));
-    let res_line = clamp(self.max_stdio_line_bytes, clamp(ceiling.max_stdio_line_bytes, line_c).min(res_buf));
+    let res_buf = clamp(self.max_stdio_buffer_bytes, clamp(ceiling.max_stdio_buffer_bytes, limits.max_stdio_buffer_bytes));
+    let res_line = clamp(self.max_stdio_line_bytes, clamp(ceiling.max_stdio_line_bytes, limits.max_stdio_line_bytes).min(res_buf));
     let mut env = BTreeMap::new();
-    if env_c && max_env > 0 && !ceiling.env.is_empty() {
+    if limits.allow_env && limits.max_env_entries > 0 && !ceiling.env.is_empty() {
       let mut tot = 0usize;
       for (k, v) in self.env.iter().filter(|(k, v)| ceiling.env.contains_key(*k) && k.len() + v.len() <= MAX_ITEM) {
-        if env.len() >= max_env {
+        if env.len() >= limits.max_env_entries {
           break;
         }
         let n = k.len().saturating_add(v.len());
@@ -280,11 +279,11 @@ impl WasmWasiPolicy {
       }
     }
     let mut args = Vec::new();
-    if args_c && max_args > 0 && !ceiling.args.is_empty() {
+    if limits.allow_args && limits.max_args > 0 && !ceiling.args.is_empty() {
       let allowed: HashSet<&str> = ceiling.args.iter().map(String::as_str).collect();
       let mut tot = 0usize;
       for a in self.args.iter().filter(|a| allowed.contains(a.as_str()) && a.len() <= MAX_ITEM) {
-        if args.len() >= max_args {
+        if args.len() >= limits.max_args {
           break;
         }
         if tot.saturating_add(a.len()) <= MAX_TOTAL {
@@ -311,17 +310,31 @@ impl WasmWasiPolicy {
     }
     Self {
       stdio_mode: if is_log { WasmWasiStdioMode::BoundedLogger } else { WasmWasiStdioMode::Drop },
-      allow_stdout: is_log && self.allow_stdout && ceiling.allow_stdout && out_c,
-      allow_stderr: is_log && self.allow_stderr && ceiling.allow_stderr && err_c,
+      allow_stdout: is_log && self.allow_stdout && ceiling.allow_stdout && limits.allow_stdout,
+      allow_stderr: is_log && self.allow_stderr && ceiling.allow_stderr && limits.allow_stderr,
       env,
       args,
-      allow_wall_clock: self.allow_wall_clock && ceiling.allow_wall_clock && wall_c,
-      allow_monotonic_clock: self.allow_monotonic_clock && ceiling.allow_monotonic_clock && mono_c,
+      allow_wall_clock: self.allow_wall_clock && ceiling.allow_wall_clock && limits.allow_wall_clock,
+      allow_monotonic_clock: self.allow_monotonic_clock && ceiling.allow_monotonic_clock && limits.allow_monotonic_clock,
       max_stdio_line_bytes: Some(res_line),
       max_stdio_buffer_bytes: Some(res_buf),
       preopened_dirs,
     }
   }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WasmWasiClampLimits {
+  pub allow_stdout: bool,
+  pub allow_stderr: bool,
+  pub allow_env: bool,
+  pub allow_args: bool,
+  pub allow_wall_clock: bool,
+  pub allow_monotonic_clock: bool,
+  pub max_env_entries: usize,
+  pub max_args: usize,
+  pub max_stdio_line_bytes: usize,
+  pub max_stdio_buffer_bytes: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

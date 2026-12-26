@@ -151,16 +151,22 @@ impl<T> OwnedBridgeTable<T> {
   }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn register_bridge_cleanup<S, T, A, R, D>(
-  ctx: Option<&cordis_core::Context>, state: &Arc<std::sync::Mutex<S>>, id: u64, label: &'static str, kind: &'static str, mut access: A, remove_entry: R, on_remove: D,
-) -> Result<(), String>
+pub(super) struct BridgeCleanupTarget<'a, S> {
+  pub(super) ctx: Option<&'a cordis_core::Context>,
+  pub(super) state: &'a Arc<std::sync::Mutex<S>>,
+  pub(super) id: u64,
+  pub(super) label: &'static str,
+  pub(super) kind: &'static str,
+}
+
+pub(super) fn register_bridge_cleanup<S, T, A, R, D>(target: BridgeCleanupTarget<'_, S>, mut access: A, remove_entry: R, on_remove: D) -> Result<(), String>
 where
   S: Send + 'static,
   A: FnMut(&mut S) -> &mut OwnedBridgeTable<T>,
   R: Fn(&mut S, u64) -> Option<OwnedBridgeEntry<T>> + Send + Sync + Clone + 'static,
   D: Fn(T) + Send + Sync + Clone + 'static,
 {
+  let BridgeCleanupTarget { ctx, state, id, label, kind } = target;
   let Some(ctx) = ctx else {
     return Ok(());
   };

@@ -540,9 +540,12 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
             finished,
           });
           reservation.commit(stream_id, Arc::clone(&handle));
-          if let Err(err) =
-            super::register_bridge_cleanup(caller.ctx(), &write_streams, stream_id, "fs:write-stream", "fs write stream", |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel())
-          {
+          if let Err(err) = super::register_bridge_cleanup(
+            super::BridgeCleanupTarget { ctx: caller.ctx(), state: &write_streams, id: stream_id, label: "fs:write-stream", kind: "fs write stream" },
+            |g| &mut g.streams,
+            |g, id| g.streams.remove(id),
+            |h| h.cancel(),
+          ) {
             handle.cancel();
             return Err(err);
           }
