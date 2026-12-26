@@ -453,6 +453,15 @@ pub(crate) mod wasm_helpers {
     );
     build_guest_component_wasm(HostImports::CALL_ONLY, 1, 4096, &body)
   }
+  pub(crate) const WASI_FS_OPEN_AT_IMPORTS_WAT: &str = r#"(import "wasi:filesystem/types@0.2.0" (instance $ft
+    (export "descriptor" (type $descriptor (sub resource))) (type $path-flags' (flags "symlink-follow")) (export "path-flags" (type $path-flags (eq $path-flags')))
+    (type $open-flags' (flags "create" "directory" "exclusive" "truncate")) (export "open-flags" (type $open-flags (eq $open-flags')))
+    (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory")) (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
+    (type $error-code' (enum "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist" "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io" "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device" "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory" "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow" "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
+    (export "error-code" (type $error-code (eq $error-code'))) (type $bdesc (borrow $descriptor)) (type $odesc (own $descriptor))
+    (export "[method]descriptor.open-at" (func (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string) (param "open-flags" $open-flags) (param "flags" $descriptor-flags) (result (result $odesc (error $error-code)))))))
+  (alias export $ft "descriptor" (type $d)) (type $pe (tuple (own $d) string))
+  (import "wasi:filesystem/preopens@0.2.0" (instance $fp (export "get-directories" (func (result (list $pe))))))"#;
   #[cfg(feature = "hmr")]
   pub(crate) fn setup_local_fs() -> Fs {
     let fs = Fs::new();

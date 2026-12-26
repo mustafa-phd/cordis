@@ -527,6 +527,10 @@ pub use common_wat::{WASI_HTTP_TYPES_IMPORT_DECL, WasiHttpWatSpec, build_wasi_ht
 #[cfg(feature = "wasi-cloud")]
 #[allow(unused_imports)]
 pub use common_wat::{WASI_LOGGING_IMPORT_DECL, WasiKvWatSpec, compile_wasi_kv_component};
+/// Minimal `wasi:filesystem/types@0.2.0` + `wasi:filesystem/preopens@0.2.0` component WAT
+/// used to test selective linker rejection of raw WASI filesystem imports.
+#[allow(dead_code)]
+pub const WASI_FS_MINIMAL_COMPONENT_WAT: &str = r#"(component (import "wasi:filesystem/types@0.2.0" (instance $t (export "descriptor" (type $d (sub resource))))) (alias export $t "descriptor" (type $dt)) (import "wasi:filesystem/preopens@0.2.0" (instance $p (export "descriptor" (type $da (eq $dt))) (export "get-directories" (func (result (list (tuple (own $da) string))))))))"#;
 /// Shared `wasi:filesystem/types@0.2.0` + `wasi:filesystem/preopens@0.2.0` component import
 /// boilerplate exporting `$ft` (`open-at` + `read` or `read-via-stream`), `$d` (`descriptor`),
 /// and `$fp` (`get-directories`).

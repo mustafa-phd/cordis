@@ -86,17 +86,18 @@ mod flat_wire {
   }
   #[cold]
   fn map_wire_err(err: WireCursorError) -> GuestError {
+    use cordis_package_wasm::wire::codec::PostcardError;
     match err {
-      WireCursorError::UnexpectedEnd => GuestError::Postcard(postcard::Error::DeserializeUnexpectedEnd),
-      WireCursorError::BadVarint(_) | WireCursorError::LimitExceeded { .. } => GuestError::Postcard(postcard::Error::DeserializeBadVarint),
-      WireCursorError::BadUtf8 => GuestError::Postcard(postcard::Error::DeserializeBadUtf8),
+      WireCursorError::UnexpectedEnd => GuestError::Postcard(PostcardError::DeserializeUnexpectedEnd),
+      WireCursorError::BadVarint(_) | WireCursorError::LimitExceeded { .. } => GuestError::Postcard(PostcardError::DeserializeBadVarint),
+      WireCursorError::BadUtf8 => GuestError::Postcard(PostcardError::DeserializeBadUtf8),
     }
   }
   #[cold]
   fn map_inline_err(err: InlineErr) -> GuestError {
     match err {
       InlineErr::Wire(e) => map_wire_err(e),
-      InlineErr::BadBool => GuestError::Postcard(postcard::Error::DeserializeBadBool),
+      InlineErr::BadBool => GuestError::Postcard(cordis_package_wasm::wire::codec::PostcardError::DeserializeBadBool),
       InlineErr::InvalidTag | InlineErr::Overflow => GuestError::ConfigDecode(String::from("invalid wire config discriminant")),
     }
   }
@@ -238,7 +239,7 @@ mod flat_wire {
         arena.max_seen_depth = arena.max_seen_depth.max(next_cfg);
         let len = cursor.read_varint_usize().map_err(map_wire_err)?;
         if len > cursor.remaining_len() / if is_obj { 2 } else { 1 } {
-          return Err(GuestError::Postcard(postcard::Error::DeserializeUnexpectedEnd));
+          return Err(GuestError::Postcard(cordis_package_wasm::wire::codec::PostcardError::DeserializeUnexpectedEnd));
         }
         if is_obj {
           let start = arena.object_entries.len();

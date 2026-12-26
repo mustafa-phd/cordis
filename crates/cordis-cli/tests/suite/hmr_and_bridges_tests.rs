@@ -2034,3 +2034,103 @@ async fn template_hmr_enforces_custom_max_source_bytes_and_capdir_symlink_confin
   }
   hmr.dispose();
 }
+#[cfg(all(feature = "hmr", feature = "template"))]
+crate::common::mt_test!(template_hmr_live_create_dir_recovers_evicted_templates_under_on_remove_only, async {
+  let dir = TestProject::new("template-hmr-live-createdir");
+  let tpl_root = dir.create_dir("templates");
+  let sub_dir = tpl_root.join("pages/sub");
+  mkd(&sub_dir);
+  wr(sub_dir.join("card.cordis"), "<p>v1</p>");
+  let staging = dir.create_dir("staging_sub");
+  wr(staging.join("card.cordis"), "<p>recovered</p>");
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  svc.register_template("pages/sub/card.cordis", "<p>v1</p>").unwrap();
+  let registry = TemplateServiceRegistry::new();
+  registry.register_with_root(Arc::clone(&svc), Some(tpl_root.clone()));
+  let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(40), max_wait: Duration::from_millis(160), ..Default::default() });
+  hmr.bind_template_registry(&registry);
+  assert!(hmr.reload_template_paths_for_test(&[(sub_dir.join("card.cordis"), cordis_fs::WatchEventKind::Modify)]).await);
+  let (_fs, watcher) = watch_ready(&hmr, &tpl_root).await;
+  let mut rx = hmr.subscribe();
+  std::fs::remove_dir_all(&sub_dir).unwrap();
+  next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert!(svc.get_by_path("pages/sub/card.cordis").is_none(), "template must be evicted after removing its directory");
+  while rx.try_recv().is_ok() {}
+  // Atomically rename a pre-populated directory back into place so only directory events fire.
+  std::fs::rename(&staging, &sub_dir).unwrap();
+  next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert_eq!(tpl_html(&svc, "pages/sub/card.cordis"), "<p>recovered</p>");
+  watcher.dispose();
+  hmr.dispose();
+});
+#[cfg(all(feature = "hmr", feature = "template"))]
+crate::common::mt_test!(template_hmr_enforces_max_source_bytes_and_capdir_confinement, async {
+  let dir = TestProject::new("template-hmr-max-source-capdir");
+  let tpl_root = dir.create_dir("templates");
+  let big_path = tpl_root.join("big.cordis");
+  let small_path = tpl_root.join("small.cordis");
+  let big_pad = "x".repeat(4 * 1024 * 1024 + 1024);
+  let big_tpl = format!("<!-- {big_pad} --><p>big-ok</p>");
+  wr(&big_path, "<p>init-big</p>");
+  wr(&small_path, "<p>ok</p>");
+  let big_limit = 5 * 1024 * 1024;
+  let big_svc = Arc::new(TemplateService::with_config(TemplateConfig { max_source_bytes: big_limit, ..Default::default() }));
+  big_svc.register_template("big.cordis", "<p>init-big</p>").unwrap();
+  big_svc.register_template("small.cordis", "<p>ok</p>").unwrap();
+  let small_svc = Arc::new(TemplateService::with_config(TemplateConfig { max_source_bytes: 32, ..Default::default() }));
+  small_svc.register_template("small.cordis", "<p>ok</p>").unwrap();
+  let registry = TemplateServiceRegistry::new();
+  registry.register_with_root(Arc::clone(&big_svc), Some(tpl_root.clone()));
+  registry.register_with_root(Arc::clone(&small_svc), Some(tpl_root.clone()));
+  let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(40), max_wait: Duration::from_millis(160), ..Default::default() });
+  hmr.bind_template_registry(&registry);
+  // 1. Reload > 4 MiB template succeeds when max_source_bytes > 4 MiB.
+  let before_big = big_svc.get_by_path("big.cordis").unwrap();
+  wr(&big_path, &big_tpl);
+  assert!(hmr.reload_template_paths_for_test(&[(big_path.clone(), cordis_fs::WatchEventKind::Modify)]).await);
+  let after_big = big_svc.get_by_path("big.cordis").unwrap();
+  assert!(!Arc::ptr_eq(&before_big, &after_big), ">4 MiB template must be recompiled and replaced when max_source_bytes > 4 MiB");
+  // 2. Same file exceeds small_svc limit (32 B) but fits big_svc limit; source_cache must not leak between limits.
+  let over_small = "<p>this template definitely exceeds thirty-two bytes</p>";
+  wr(&small_path, over_small);
+  assert!(hmr.reload_template_paths_for_test(&[(small_path.clone(), cordis_fs::WatchEventKind::Modify)]).await);
+  assert_eq!(tpl_html(&big_svc, "small.cordis"), over_small);
+  assert_eq!(tpl_html(&small_svc, "small.cordis"), "<p>ok</p>");
+  // 3. Directory eviction + recovery honors custom max_source_bytes (recovers >4 MiB for big_svc, skips oversized for small_svc).
+  {
+    let _ = cordis_core::lock::write(&big_svc.cache()).remove_path("big.cordis");
+    let _ = cordis_core::lock::write(&small_svc.cache()).remove_path("small.cordis");
+  }
+  assert!(big_svc.get_by_path("big.cordis").is_none() && small_svc.get_by_path("small.cordis").is_none());
+  assert!(hmr.reload_template_paths_for_test(&[(tpl_root.clone(), cordis_fs::WatchEventKind::CreateDir)]).await);
+  assert!(big_svc.get_by_path("big.cordis").is_some(), "big_svc must recover >4 MiB template via CapDir");
+  assert!(small_svc.get_by_path("small.cordis").is_none(), "small_svc must not recover template exceeding its max_source_bytes");
+  // 4. Intermediate directory symlink inside root pointing to a real subdir inside root must be rejected by CapDir nofollow.
+  #[cfg(unix)]
+  {
+    let real_sub = tpl_root.join("real_sub");
+    mkd(&real_sub);
+    wr(real_sub.join("inner.cordis"), "<p>inner</p>");
+    symlink(&real_sub, tpl_root.join("sym_sub")).unwrap();
+    let sym_event_path = tpl_root.join("sym_sub/inner.cordis");
+    let mut rx = hmr.subscribe();
+    let (_fs, watcher) = watch_ready(&hmr, &tpl_root).await;
+    let _ = hmr.reload_template_paths_for_test(&[(sym_event_path, cordis_fs::WatchEventKind::Modify)]).await;
+    assert!(big_svc.get_by_path("sym_sub/inner.cordis").is_none(), "intermediate directory symlink must not be loaded");
+    assert!(big_svc.get_by_path("real_sub/inner.cordis").is_none(), "symlinked path must not populate real_sub entry");
+    while rx.try_recv().is_ok() {}
+    watcher.dispose();
+  }
+  // 5. Unanchored cache without root_dir or watcher must fail closed.
+  let bare_cache = Arc::new(std::sync::RwLock::new(cordis_template::TemplateCache::default()));
+  let (_ctx2, _loader2, hmr2) = crate::common::hmr_unsigned_harness();
+  let bare_reg = TemplateServiceRegistry::new();
+  let bare_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  bare_reg.register_with_root(Arc::clone(&bare_svc), None);
+  hmr2.bind_template_registry(&bare_reg);
+  let _ = bare_cache;
+  assert!(!hmr2.reload_template_paths_for_test(&[(small_path, cordis_fs::WatchEventKind::Modify)]).await);
+  assert!(bare_svc.get_by_path("small.cordis").is_none());
+  hmr2.dispose();
+  hmr.dispose();
+});

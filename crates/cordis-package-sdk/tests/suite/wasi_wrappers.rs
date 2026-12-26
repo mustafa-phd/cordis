@@ -335,3 +335,187 @@ fn wasi_http_headers_inline_indexed_spill_and_postcard_compat() {
   let decoded: HttpHeaders = decode(&encoded_vec).expect("decode HttpHeaders");
   assert_eq!((&decoded, decoded.get("x-multi"), decoded.get("x-key-8")), (&hdrs, Some("only"), Some("v8")));
 }
+#[test]
+fn wasi_http_router_nest_merge_middleware_fallback_and_auto_head() {
+  use cordis_package_sdk::wasi_http::Router;
+  // 1. Sub-router with scoped middleware, fallback, params, wildcards, and GET/HEAD routes
+  let mut users = Router::new();
+  users
+    .middleware(|req, p, next| {
+      if req.header_value("x-block-users").is_some() {
+        return Response::forbidden("users-blocked");
+      }
+      next(req, p).header("x-scope", "users")
+    })
+    .get("/", |_, _| Response::text("users-index").header("x-handler", "get-index"))
+    .get("/:id", |_, p| Response::text(format!("user:{}", p.get("id").unwrap_or(""))).header("x-user", p.get("id").unwrap_or("")))
+    .head("/custom", |_, _| Response::no_content().header("x-explicit-head", "yes"))
+    .get("/custom", |_, _| Response::text("custom-get-body").header("x-explicit-head", "no"))
+    .post("/:id", |_, p| Response::created(format!("created:{}", p.get("id").unwrap_or(""))))
+    .get("/files/*rest", |_, p| Response::text(format!("ufile:{}", p.get("rest").unwrap_or(""))))
+    .fallback(|req, _| Response::not_found(format!("users-404:{}", req.path())));
+
+  // 2. Merged router with its own middleware
+  let mut admin = Router::new();
+  admin.layer(|req, p, next| next(req, p).header("x-admin", "1")).get("/admin/stats", |_, _| Response::text("stats-ok"));
+
+  // 3. Nested router under a parameterized prefix
+  let mut org_items = Router::new();
+  org_items.get("/items/:item_id", |_, p| Response::text(format!("{}:{}", p.get("org").unwrap_or(""), p.get("item_id").unwrap_or(""))));
+
+  // 4. Root router with layered middleware ordering + root fallback
+  let mut app = Router::new();
+  app
+    .middleware(|req, p, next| {
+      if req.header_value("x-auth") == Some("deny") {
+        return Response::unauthorized("denied-outer");
+      }
+      let mut resp = next(req, p);
+      let prev = resp.header_value("x-order").unwrap_or("").to_owned();
+      resp = resp.set_header("x-order", if prev.is_empty() { "outer".to_owned() } else { format!("{prev}->outer") });
+      resp
+    })
+    .layer(|req, p, next| {
+      let mut resp = next(req, p);
+      let prev = resp.header_value("x-order").unwrap_or("").to_owned();
+      resp = resp.set_header("x-order", if prev.is_empty() { "inner".to_owned() } else { format!("{prev}->inner") });
+      resp
+    })
+    .nest("///api/v1/users///", users)
+    .nest("/orgs/:org/", org_items)
+    .merge(admin)
+    .get("/health", |_, _| Response::text("ok").header("x-health", "1"))
+    .post("/submit", |_, _| Response::created("submitted"))
+    .fallback(|req, _| Response::not_found(format!("root-404:{}", req.path())));
+
+  // Nesting with slash normalization, params, wildcards, and scoped middleware
+  let r_idx = app.handle(Request::get("/api/v1/users"));
+  assert_eq!((r_idx.status_code(), r_idx.body_text().unwrap(), r_idx.header_value("x-scope"), r_idx.header_value("x-order")), (200, "users-index", Some("users"), Some("inner->outer")));
+  let r_idx_slash = app.handle(Request::get("/api/v1/users/"));
+  assert_eq!((r_idx_slash.status_code(), r_idx_slash.body_text().unwrap()), (200, "users-index"));
+  let r_user = app.handle(Request::get("/api/v1/users/42"));
+  assert_eq!((r_user.status_code(), r_user.body_text().unwrap(), r_user.header_value("x-scope")), (200, "user:42", Some("users")));
+  let r_wild = app.handle(Request::get("/api/v1/users/files/a/b.txt"));
+  assert_eq!((r_wild.status_code(), r_wild.body_text().unwrap(), r_wild.header_value("x-scope")), (200, "ufile:a/b.txt", Some("users")));
+
+  // Parameterized nest prefix preserves both prefix and nested params
+  let r_org = app.handle(Request::get("/orgs/acme/items/99"));
+  assert_eq!((r_org.status_code(), r_org.body_text().unwrap(), r_org.header_value("x-scope")), (200, "acme:99", None));
+
+  // Merged router preserves routes and its own scoped middleware (not leaking to /health)
+  let r_admin = app.handle(Request::get("/admin/stats"));
+  assert_eq!((r_admin.status_code(), r_admin.body_text().unwrap(), r_admin.header_value("x-admin"), r_admin.header_value("x-scope")), (200, "stats-ok", Some("1"), None));
+  let r_health = app.handle(Request::get("/health"));
+  assert_eq!((r_health.status_code(), r_health.body_text().unwrap(), r_health.header_value("x-admin"), r_health.header_value("x-scope")), (200, "ok", None, None));
+
+  // Middleware short-circuiting (outer and nested)
+  let r_unauth = app.handle(Request::get("/api/v1/users/42").header("x-auth", "deny"));
+  assert_eq!((r_unauth.status_code(), r_unauth.body_text().unwrap(), r_unauth.header_value("x-order")), (401, "denied-outer", None));
+  let r_blocked = app.handle(Request::get("/api/v1/users/42").header("x-block-users", "1"));
+  assert_eq!((r_blocked.status_code(), r_blocked.body_text().unwrap(), r_blocked.header_value("x-order")), (403, "users-blocked", Some("inner->outer")));
+
+  // Scoped fallback vs root fallback
+  let r_sub_fb = app.handle(Request::get("/api/v1/users/unknown/path"));
+  assert_eq!(
+    (r_sub_fb.status_code(), r_sub_fb.body_text().unwrap(), r_sub_fb.header_value("x-scope"), r_sub_fb.header_value("x-order")),
+    (404, "users-404:/api/v1/users/unknown/path", Some("users"), Some("inner->outer"))
+  );
+  let r_root_fb = app.handle(Request::get("/nowhere"));
+  assert_eq!((r_root_fb.status_code(), r_root_fb.body_text().unwrap(), r_root_fb.header_value("x-scope"), r_root_fb.header_value("x-order")), (404, "root-404:/nowhere", None, Some("inner->outer")));
+
+  // Automatic HEAD dispatches to GET and strips body while preserving status & headers
+  let r_head_auto = app.handle(Request::head("/api/v1/users/77"));
+  assert_eq!(
+    (r_head_auto.status_code(), r_head_auto.body_bytes().len(), r_head_auto.header_value("x-user"), r_head_auto.header_value("x-scope"), r_head_auto.header_value("x-order")),
+    (200, 0, Some("77"), Some("users"), Some("inner->outer"))
+  );
+  let r_head_health = app.handle(Request::head("/health"));
+  assert_eq!((r_head_health.status_code(), r_head_health.body_bytes().len(), r_head_health.header_value("x-health")), (200, 0, Some("1")));
+
+  // Explicit HEAD takes precedence over GET
+  let r_head_explicit = app.handle(Request::head("/api/v1/users/custom"));
+  assert_eq!((r_head_explicit.status_code(), r_head_explicit.body_bytes().len(), r_head_explicit.header_value("x-explicit-head")), (204, 0, Some("yes")));
+
+  // 405 Method Not Allowed for non-GET/HEAD methods (never swallowed by fallback)
+  let r_405_put = app.handle(Request::put("/api/v1/users/42"));
+  assert_eq!((r_405_put.status_code(), r_405_put.header_value("allow"), r_405_put.header_value("x-order")), (405, Some("GET, POST"), Some("inner->outer")));
+  let r_405_head_on_post = app.handle(Request::head("/submit"));
+  assert_eq!((r_405_head_on_post.status_code(), r_405_head_on_post.header_value("allow")), (405, Some("POST")));
+}
+#[test]
+fn wasi_http_streaming_router_nest_merge_middleware_fallback_and_auto_head() {
+  use cordis_package_sdk::wasi_http::{HttpHeaders, StreamingRouter};
+  use std::sync::{Arc, Mutex};
+  let trace: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+  let mut sub = StreamingRouter::new();
+  let t_sub = Arc::clone(&trace);
+  sub
+    .middleware(move |req, p, w, next| {
+      t_sub.lock().unwrap().push("sub-mw");
+      if req.header_value("x-short").is_some() {
+        return w.send(Response::forbidden("short-circuit"));
+      }
+      next(req, p, w)
+    })
+    .get("/stream/:id", |_, p, w| {
+      let mut hdrs = HttpHeaders::new();
+      hdrs.append("x-stream-id", p.get("id").unwrap_or(""));
+      let mut out = w.start(200, hdrs)?;
+      out.write_str("chunk-1:")?;
+      out.write_str(p.get("id").unwrap_or(""))?;
+      out.finish()
+    })
+    .head("/explicit", |_, _, w| w.send(Response::no_content().header("x-head", "explicit")))
+    .get("/explicit", |_, _, w| w.send(Response::text("get-body").header("x-head", "get")))
+    .fallback(|req, _, w| w.send(Response::not_found(format!("stream-sub-404:{}", req.path()))));
+
+  let mut merged = StreamingRouter::new();
+  merged.post("/echo", |mut req, _, w| {
+    let body = req.body.read_to_end(1024)?;
+    w.send(Response::ok(body).header("x-echo", "1"))
+  });
+
+  let mut app = StreamingRouter::new();
+  let t_outer = Arc::clone(&trace);
+  app
+    .layer(move |req, p, w, next| {
+      t_outer.lock().unwrap().push("outer-mw");
+      next(req, p, w)
+    })
+    .nest("/v1/", sub)
+    .merge(merged)
+    .fallback(|req, _, w| w.send(Response::not_found(format!("stream-root-404:{}", req.path()))));
+
+  // GET streams chunks normally and runs middleware in outer -> sub order
+  let r_get = app.handle_buffered(Request::get("/v1/stream/7")).expect("stream get");
+  assert_eq!((r_get.status_code(), r_get.body_text().unwrap(), r_get.header_value("x-stream-id")), (200, "chunk-1:7", Some("7")));
+  assert_eq!(*trace.lock().unwrap(), vec!["outer-mw", "sub-mw"]);
+  trace.lock().unwrap().clear();
+
+  // Automatic HEAD on streaming GET preserves status & headers and suppresses all streamed chunks
+  let r_head = app.handle_buffered(Request::head("/v1/stream/7")).expect("stream auto head");
+  assert_eq!((r_head.status_code(), r_head.body_bytes().len(), r_head.header_value("x-stream-id")), (200, 0, Some("7")));
+  assert_eq!(*trace.lock().unwrap(), vec!["outer-mw", "sub-mw"]);
+  trace.lock().unwrap().clear();
+
+  // Explicit HEAD precedence
+  let r_exp = app.handle_buffered(Request::head("/v1/explicit")).expect("stream explicit head");
+  assert_eq!((r_exp.status_code(), r_exp.body_bytes().len(), r_exp.header_value("x-head")), (204, 0, Some("explicit")));
+
+  // Middleware short-circuit
+  let r_sc = app.handle_buffered(Request::get("/v1/stream/7").header("x-short", "1")).expect("short-circuit");
+  assert_eq!((r_sc.status_code(), r_sc.body_text().unwrap()), (403, "short-circuit"));
+
+  // Merged POST route reading incoming body stream
+  let r_echo = app.handle_buffered(Request::post("/echo").body_text("hello-stream")).expect("stream echo");
+  assert_eq!((r_echo.status_code(), r_echo.body_text().unwrap(), r_echo.header_value("x-echo")), (200, "hello-stream", Some("1")));
+
+  // Scoped fallback & root fallback & 405
+  let r_sub_fb = app.handle_buffered(Request::get("/v1/missing")).expect("sub fallback");
+  assert_eq!((r_sub_fb.status_code(), r_sub_fb.body_text().unwrap()), (404, "stream-sub-404:/v1/missing"));
+  let r_root_fb = app.handle_buffered(Request::get("/missing")).expect("root fallback");
+  assert_eq!((r_root_fb.status_code(), r_root_fb.body_text().unwrap()), (404, "stream-root-404:/missing"));
+  let r_405 = app.handle_buffered(Request::delete("/echo")).expect("405");
+  assert_eq!((r_405.status_code(), r_405.header_value("allow")), (405, Some("POST")));
+}

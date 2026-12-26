@@ -290,16 +290,27 @@ struct TrieNode<H> {
   wildcard_child: Option<Box<TrieNode<H>>>,
   exact_handlers: Vec<(Method, RouteEntry<H>)>,
   any_handler: Option<RouteEntry<H>>,
+  fallback: Option<H>,
 }
 impl<H> Default for TrieNode<H> {
   fn default() -> Self {
-    Self { static_children: BTreeMap::new(), param_child: None, wildcard_child: None, exact_handlers: Vec::new(), any_handler: None }
+    Self { static_children: BTreeMap::new(), param_child: None, wildcard_child: None, exact_handlers: Vec::new(), any_handler: None, fallback: None }
   }
 }
 enum MatchResult<'a, H> {
-  Found(&'a RouteEntry<H>),
+  Found { entry: &'a RouteEntry<H>, strip_body: bool },
   MethodNotAllowed(AllowedMethods<'a>),
+  Fallback(&'a H),
   NotFound,
+}
+fn combine_param_names(prefix: &[Box<str>], existing: Option<Arc<[Box<str>]>>) -> Option<Arc<[Box<str>]>> {
+  bail_if!(prefix.is_empty(), existing);
+  let mut names = Vec::with_capacity(prefix.len() + existing.as_deref().map_or(0, |e| e.len()));
+  names.extend(prefix.iter().cloned());
+  if let Some(ex) = existing {
+    names.extend(ex.iter().cloned());
+  }
+  Some(Arc::from(names))
 }
 impl<H> TrieNode<H> {
   fn insert(&mut self, path: &str, method: RouteMethod, handler: H, mut param_names: Vec<Box<str>>) {
@@ -329,29 +340,96 @@ impl<H> TrieNode<H> {
       }
     }
   }
+  fn map_handlers(self, wrap: &impl Fn(H) -> H) -> Self {
+    Self {
+      static_children: self.static_children.into_iter().map(|(k, v)| (k, v.map_handlers(wrap))).collect(),
+      param_child: self.param_child.map(|c| Box::new(c.map_handlers(wrap))),
+      wildcard_child: self.wildcard_child.map(|c| Box::new(c.map_handlers(wrap))),
+      exact_handlers: self.exact_handlers.into_iter().map(|(m, e)| (m, RouteEntry { handler: wrap(e.handler), param_names: e.param_names })).collect(),
+      any_handler: self.any_handler.map(|e| RouteEntry { handler: wrap(e.handler), param_names: e.param_names }),
+      fallback: self.fallback.map(wrap),
+    }
+  }
+  fn merge_from(&mut self, other: Self, prefix_params: &[Box<str>]) {
+    for (m, mut entry) in other.exact_handlers {
+      entry.param_names = combine_param_names(prefix_params, entry.param_names);
+      if let Some((_, existing)) = self.exact_handlers.iter_mut().find(|(em, _)| *em == m) {
+        *existing = entry;
+      } else {
+        self.exact_handlers.push((m, entry));
+      }
+    }
+    if let Some(mut entry) = other.any_handler {
+      entry.param_names = combine_param_names(prefix_params, entry.param_names);
+      self.any_handler = Some(entry);
+    }
+    if let Some(fb) = other.fallback {
+      self.fallback = Some(fb);
+    }
+    for (seg, child) in other.static_children {
+      self.static_children.entry(seg).or_default().merge_from(child, prefix_params);
+    }
+    if let Some(child) = other.param_child {
+      self.param_child.get_or_insert_with(Default::default).merge_from(*child, prefix_params);
+    }
+    if let Some(child) = other.wildcard_child {
+      self.wildcard_child.get_or_insert_with(Default::default).merge_from(*child, prefix_params);
+    }
+  }
+  fn merge_at(&mut self, prefix: &str, other: Self, mut prefix_params: Vec<Box<str>>) {
+    let Some((first, rest)) = next_segment(prefix) else {
+      self.merge_from(other, &prefix_params);
+      return;
+    };
+    match parse_segment(first) {
+      SegmentKind::Static(lit) => self.static_children.entry(String::from(lit)).or_default().merge_at(rest, other, prefix_params),
+      SegmentKind::Param(name) => {
+        prefix_params.push(Box::from(name));
+        self.param_child.get_or_insert_with(Default::default).merge_at(rest, other, prefix_params);
+      }
+      SegmentKind::Wildcard(name) => {
+        prefix_params.push(Box::from(name));
+        self.wildcard_child.get_or_insert_with(Default::default).merge_from(other, &prefix_params);
+      }
+    }
+  }
   #[inline]
-  fn match_leaf<'a>(&'a self, method: &Method, allowed: &mut AllowedMethods<'a>) -> Option<&'a RouteEntry<H>> {
+  fn match_leaf<'a>(&'a self, method: &Method, allowed: &mut AllowedMethods<'a>) -> Option<(&'a RouteEntry<H>, bool)> {
     if let Some((_, entry)) = self.exact_handlers.iter().find(|(m, _)| m == method) {
-      return Some(entry);
+      return Some((entry, false));
+    }
+    if *method == Method::Head
+      && let Some((_, entry)) = self.exact_handlers.iter().find(|(m, _)| *m == Method::Get)
+    {
+      return Some((entry, true));
     }
     if let Some(entry) = self.any_handler.as_ref() {
-      return Some(entry);
+      return Some((entry, false));
     }
     for (m, _) in &self.exact_handlers {
       allowed.add(m);
     }
     None
   }
-  fn probe_child<'a, 'p>(&'a self, rem: &'p str, method: &Method, values: &mut MatchValues<'p>, pushed: Option<&'p str>, allowed: &mut AllowedMethods<'a>) -> Option<&'a RouteEntry<H>> {
+  fn probe_child<'a, 'p>(
+    &'a self, rem: &'p str, method: &Method, values: &mut MatchValues<'p>, pushed: Option<&'p str>, allowed: &mut AllowedMethods<'a>, fallback: &mut Option<&'a H>,
+  ) -> Option<(&'a RouteEntry<H>, bool)> {
     let mark = values.len();
     if let Some(val) = pushed {
       values.push(Cow::Borrowed(val));
     }
     match self.resolve(rem, method, values) {
-      MatchResult::Found(entry) => Some(entry),
+      MatchResult::Found { entry, strip_body } => Some((entry, strip_body)),
       MatchResult::MethodNotAllowed(allow) => {
         values.truncate(mark);
         allowed.merge(allow);
+        None
+      }
+      MatchResult::Fallback(fb) => {
+        values.truncate(mark);
+        if fallback.is_none() {
+          *fallback = Some(fb);
+        }
         None
       }
       MatchResult::NotFound => {
@@ -363,35 +441,48 @@ impl<H> TrieNode<H> {
   fn resolve<'a, 'p>(&'a self, rem: &'p str, method: &Method, values: &mut MatchValues<'p>) -> MatchResult<'a, H> {
     let rem = rem.trim_start_matches('/');
     let mut allowed = AllowedMethods::default();
+    let mut fallback: Option<&'a H> = None;
     let Some((head, tail)) = next_segment(rem) else {
-      if let Some(entry) = self.match_leaf(method, &mut allowed) {
-        return MatchResult::Found(entry);
+      if let Some((entry, strip_body)) = self.match_leaf(method, &mut allowed) {
+        return MatchResult::Found { entry, strip_body };
       }
       if let Some(child) = &self.wildcard_child
-        && let Some(entry) = child.match_leaf(method, &mut allowed)
+        && let Some((entry, strip_body)) = child.match_leaf(method, &mut allowed)
       {
         values.push(Cow::Borrowed(""));
-        return MatchResult::Found(entry);
+        return MatchResult::Found { entry, strip_body };
       }
-      return if allowed.is_empty() { MatchResult::NotFound } else { MatchResult::MethodNotAllowed(allowed) };
+      return if !allowed.is_empty() {
+        MatchResult::MethodNotAllowed(allowed)
+      } else if let Some(fb) = self.fallback.as_ref() {
+        MatchResult::Fallback(fb)
+      } else {
+        MatchResult::NotFound
+      };
     };
     if let Some(child) = self.static_children.get(head)
-      && let Some(entry) = child.probe_child(tail, method, values, None, &mut allowed)
+      && let Some((entry, strip_body)) = child.probe_child(tail, method, values, None, &mut allowed, &mut fallback)
     {
-      return MatchResult::Found(entry);
+      return MatchResult::Found { entry, strip_body };
     }
     if let Some(child) = &self.param_child
-      && let Some(entry) = child.probe_child(tail, method, values, Some(head), &mut allowed)
+      && let Some((entry, strip_body)) = child.probe_child(tail, method, values, Some(head), &mut allowed, &mut fallback)
     {
-      return MatchResult::Found(entry);
+      return MatchResult::Found { entry, strip_body };
     }
     if let Some(child) = &self.wildcard_child
-      && let Some(entry) = child.match_leaf(method, &mut allowed)
+      && let Some((entry, strip_body)) = child.match_leaf(method, &mut allowed)
     {
       values.push(normalize_wildcard(rem));
-      return MatchResult::Found(entry);
+      return MatchResult::Found { entry, strip_body };
     }
-    if allowed.is_empty() { MatchResult::NotFound } else { MatchResult::MethodNotAllowed(allowed) }
+    if !allowed.is_empty() {
+      MatchResult::MethodNotAllowed(allowed)
+    } else if let Some(fb) = fallback.or(self.fallback.as_ref()) {
+      MatchResult::Fallback(fb)
+    } else {
+      MatchResult::NotFound
+    }
   }
 }
 #[inline]
@@ -402,11 +493,38 @@ fn method_not_allowed_response(allowed: &AllowedMethods<'_>) -> Response {
   Response::method_not_allowed("Method Not Allowed").header("allow", allowed.to_allow_header())
 }
 pub type RouteHandler = Box<dyn Fn(Request, RouteParams) -> Response>;
+pub type RouteNext<'a> = &'a dyn Fn(Request, RouteParams) -> Response;
+pub type RouteMiddleware = Arc<dyn Fn(Request, RouteParams, RouteNext<'_>) -> Response>;
 pub type StreamingRouteHandler = Box<dyn Fn(StreamingRequest, RouteParams, ResponseWriter) -> Result<(), HttpError>>;
+pub type StreamingRouteNext<'a> = &'a dyn Fn(StreamingRequest, RouteParams, ResponseWriter) -> Result<(), HttpError>;
+pub type StreamingRouteMiddleware = Arc<dyn Fn(StreamingRequest, RouteParams, ResponseWriter, StreamingRouteNext<'_>) -> Result<(), HttpError>>;
+fn dispatch_middlewares(mws: &[RouteMiddleware], req: Request, params: RouteParams, leaf: RouteNext<'_>) -> Response {
+  match mws {
+    [] => leaf(req, params),
+    [first, rest @ ..] => first(req, params, &|r, p| dispatch_middlewares(rest, r, p, leaf)),
+  }
+}
+fn dispatch_streaming_middlewares(mws: &[StreamingRouteMiddleware], req: StreamingRequest, params: RouteParams, writer: ResponseWriter, leaf: StreamingRouteNext<'_>) -> Result<(), HttpError> {
+  match mws {
+    [] => leaf(req, params, writer),
+    [first, rest @ ..] => first(req, params, writer, &|r, p, w| dispatch_streaming_middlewares(rest, r, p, w, leaf)),
+  }
+}
 macro_rules! define_router {
-  ($name:ident, $handler_ty:ty, $fn_ty:tt, $ret_ty:ty; handle($req:ident: $req_ty:ty $(, $w:ident: $w_ty:ty)?) -> $h_ret:ty { found($e:ident, $p:ident) => $found:expr, err($r:ident) => $err:expr }) => {
+  (
+    $name:ident, $handler_ty:ty, $mw_ty:ty, $next_ty:ty, $fn_ty:tt, $mw_fn_ty:tt, $ret_ty:ty, $dispatch:ident;
+    wrap_handler($mws:ident, $h:ident) => $wrap_expr:expr;
+    handle($self:ident, $req:ident: $req_ty:ty $(, $w:ident: $w_ty:ty)?) -> $h_ret:ty {
+      found($e:ident, $p:ident, $strip:ident) => $found:expr,
+      fallback($fb:ident) => $fb_expr:expr,
+      err($r:ident) => $err:expr
+    }
+  ) => {
     #[derive(Default)]
-    pub struct $name { root: TrieNode<$handler_ty> }
+    pub struct $name {
+      root: TrieNode<$handler_ty>,
+      middlewares: Vec<$mw_ty>,
+    }
     impl $name {
       pub fn new() -> Self { Self::default() }
       pub fn route<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, method: Method, path: &str, handler: F) -> &mut Self {
@@ -417,13 +535,52 @@ macro_rules! define_router {
         self.root.insert(strip_query(path), RouteMethod::Any, Box::new(handler), Vec::new());
         self
       }
+      /// Registers a fallback handler invoked when no route matches (instead of default 404).
+      pub fn fallback<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, handler: F) -> &mut Self {
+        self.root.fallback = Some(Box::new(handler));
+        self
+      }
+      /// Registers a shared middleware wrapping all routes on this router in registration order.
+      pub fn middleware<M: Fn$mw_fn_ty -> $ret_ty + 'static>(&mut self, mw: M) -> &mut Self {
+        self.middlewares.push(Arc::new(mw));
+        self
+      }
+      /// Alias for [`Self::middleware`] matching Axum/Tower `.layer(...)` ergonomics.
+      pub fn layer<M: Fn$mw_fn_ty -> $ret_ty + 'static>(&mut self, mw: M) -> &mut Self {
+        self.middleware(mw)
+      }
+      /// Mounts all routes (and any scoped middleware/fallback) of `sub` under `prefix`.
+      pub fn nest(&mut self, prefix: &str, sub: Self) -> &mut Self {
+        let sub_root = if sub.middlewares.is_empty() {
+          sub.root
+        } else {
+          let $mws: Arc<[$mw_ty]> = Arc::from(sub.middlewares);
+          sub.root.map_handlers(&|$h| $wrap_expr)
+        };
+        self.root.merge_at(strip_query(prefix), sub_root, Vec::new());
+        self
+      }
+      /// Merges all routes (and any scoped middleware/fallback) of `other` at the root.
+      pub fn merge(&mut self, other: Self) -> &mut Self {
+        self.nest("", other)
+      }
       define_router!(@verbs $fn_ty, $ret_ty; get => Get, post => Post, put => Put, patch => Patch, delete => Delete, head => Head, options => Options);
-      pub fn handle(&self, $req: $req_ty $(, $w: $w_ty)?) -> $h_ret {
+      pub fn handle(&$self, $req: $req_ty $(, $w: $w_ty)?) -> $h_ret {
         let mut values = MatchValues::new();
-        match self.root.resolve($req.path(), &$req.method, &mut values) {
-          MatchResult::Found($e) => { let $p = build_route_params(&$e.param_names, values); $found }
-          MatchResult::MethodNotAllowed(a) => { let $r = method_not_allowed_response(&a); $err }
-          MatchResult::NotFound => { let $r = Response::not_found("Not Found"); $err }
+        match $self.root.resolve($req.path(), &$req.method, &mut values) {
+          MatchResult::Found { entry: $e, strip_body: $strip } => {
+            let $p = build_route_params(&$e.param_names, values);
+            $found
+          }
+          MatchResult::MethodNotAllowed(a) => {
+            let $r = method_not_allowed_response(&a);
+            $err
+          }
+          MatchResult::Fallback($fb) => $fb_expr,
+          MatchResult::NotFound => {
+            let $r = Response::not_found("Not Found");
+            $err
+          }
         }
       }
     }
@@ -432,7 +589,74 @@ macro_rules! define_router {
     $(pub fn $verb_fn<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self { self.route(Method::$verb_var, path, handler) })+
   };
 }
-define_router!(Router, RouteHandler, (Request, RouteParams), Response;
-  handle(request: Request) -> Response { found(e, params) => (e.handler)(request, params), err(resp) => resp });
-define_router!(StreamingRouter, StreamingRouteHandler, (StreamingRequest, RouteParams, ResponseWriter), Result<(), HttpError>;
-  handle(request: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> { found(e, params) => (e.handler)(request, params, writer), err(resp) => writer.send(resp) });
+define_router!(
+  Router, RouteHandler, RouteMiddleware, RouteNext<'_>, (Request, RouteParams), (Request, RouteParams, RouteNext<'_>), Response, dispatch_middlewares;
+  wrap_handler(mws, h) => {
+    let mws = Arc::clone(&mws);
+    Box::new(move |req, params| dispatch_middlewares(&mws, req, params, &*h))
+  };
+  handle(self, request: Request) -> Response {
+    found(e, params, strip) => if self.middlewares.is_empty() {
+      let mut resp = (e.handler)(request, params);
+      if strip {
+        resp.body.clear();
+      }
+      resp
+    } else {
+      dispatch_middlewares(&self.middlewares, request, params, &|req, p| {
+        let mut resp = (e.handler)(req, p);
+        if strip {
+          resp.body.clear();
+        }
+        resp
+      })
+    },
+    fallback(fb) => if self.middlewares.is_empty() {
+      fb(request, RouteParams::default())
+    } else {
+      dispatch_middlewares(&self.middlewares, request, RouteParams::default(), &|req, p| fb(req, p))
+    },
+    err(resp) => if self.middlewares.is_empty() {
+      resp
+    } else {
+      dispatch_middlewares(&self.middlewares, request, RouteParams::default(), &|_, _| resp.clone())
+    }
+  }
+);
+define_router!(
+  StreamingRouter, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext<'_>, (StreamingRequest, RouteParams, ResponseWriter), (StreamingRequest, RouteParams, ResponseWriter, StreamingRouteNext<'_>), Result<(), HttpError>, dispatch_streaming_middlewares;
+  wrap_handler(mws, h) => {
+    let mws = Arc::clone(&mws);
+    Box::new(move |req, params, writer| dispatch_streaming_middlewares(&mws, req, params, writer, &*h))
+  };
+  handle(self, request: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> {
+    found(e, params, strip) => {
+      let writer = if strip { writer.suppress_body() } else { writer };
+      if self.middlewares.is_empty() {
+        (e.handler)(request, params, writer)
+      } else {
+        dispatch_streaming_middlewares(&self.middlewares, request, params, writer, &|req, p, w| (e.handler)(req, p, w))
+      }
+    },
+    fallback(fb) => if self.middlewares.is_empty() {
+      fb(request, RouteParams::default(), writer)
+    } else {
+      dispatch_streaming_middlewares(&self.middlewares, request, RouteParams::default(), writer, &|req, p, w| fb(req, p, w))
+    },
+    err(resp) => if self.middlewares.is_empty() {
+      writer.send(resp)
+    } else {
+      dispatch_streaming_middlewares(&self.middlewares, request, RouteParams::default(), writer, &|_, _, w| w.send(resp.clone()))
+    }
+  }
+);
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+impl StreamingRouter {
+  /// Dispatches a buffered [`Request`] through this [`StreamingRouter`] on non-wasm32 targets
+  /// for native unit/integration testing.
+  pub fn handle_buffered(&self, request: Request) -> Result<Response, HttpError> {
+    let (req, writer, slot) = crate::wasi_http::into_in_memory_streaming(request);
+    self.handle(req, writer)?;
+    slot.borrow_mut().take().ok_or_else(|| HttpError::Transport(String::from("streaming HTTP handler returned without starting a response")))
+  }
+}

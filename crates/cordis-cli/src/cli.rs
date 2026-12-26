@@ -43,27 +43,43 @@ fns! {
   fn split_long_opt(tok: &str) -> Option<(&str, Option<&str>)> { tok.strip_prefix("--").map(|rest| rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v)))) }
   pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String { let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") }; if use_color { format!("\x1b[1;31mcordis{p} error:\x1b[0m {msg}\nRun `cordis{p} --help` for usage.") } else { format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.") } }
   impl ColorChoice {
-    pub fn use_color_with_env(self, is_tty: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+    pub fn use_color_with_env(
+      self, is_tty: bool, no_color: Option<&str>, clicolor_force: Option<&str>, force_color: Option<&str>, clicolor: Option<&str>, term: Option<&str>,
+    ) -> bool {
       match self {
         Self::Always => true,
         Self::Never => false,
         Self::Auto => {
-          if env("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+          if no_color.is_some_and(|v| !v.is_empty()) {
             return false;
           }
-          if env("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0") || env("FORCE_COLOR").is_some_and(|v| !v.is_empty() && v != "0") {
+          let is_forced = |v: Option<&str>| v.is_some_and(|s| !s.is_empty() && s != "0");
+          if is_forced(clicolor_force) || is_forced(force_color) {
             return true;
           }
-          if env("CLICOLOR").as_deref() == Some("0") || env("TERM").as_deref() == Some("dumb") {
+          if clicolor == Some("0") || term.is_some_and(|t| t.eq_ignore_ascii_case("dumb")) {
             return false;
           }
           is_tty
         }
       }
     }
-    pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool { self.use_color_with_env(is_tty, |k| (k == "NO_COLOR").then(|| no_color_env.map(str::to_owned)).flatten()) }
-    pub fn should_color_stdout(self) -> bool { self.use_color_with_env(std::io::IsTerminal::is_terminal(&std::io::stdout()), |k| std::env::var(k).ok()) }
-    pub fn should_color_stderr(self) -> bool { self.use_color_with_env(std::io::IsTerminal::is_terminal(&std::io::stderr()), |k| std::env::var(k).ok()) }
+    pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool { self.use_color_with_env(is_tty, no_color_env, None, None, None, None) }
+    fn should_color_with_tty(self, is_tty: bool) -> bool {
+      if !matches!(self, Self::Auto) {
+        return matches!(self, Self::Always);
+      }
+      let (nc, cf, fc, cc, tm) = (
+        std::env::var("NO_COLOR").ok(),
+        std::env::var("CLICOLOR_FORCE").ok(),
+        std::env::var("FORCE_COLOR").ok(),
+        std::env::var("CLICOLOR").ok(),
+        std::env::var("TERM").ok(),
+      );
+      self.use_color_with_env(is_tty, nc.as_deref(), cf.as_deref(), fc.as_deref(), cc.as_deref(), tm.as_deref())
+    }
+    pub fn should_color_stdout(self) -> bool { self.should_color_with_tty(std::io::IsTerminal::is_terminal(&std::io::stdout())) }
+    pub fn should_color_stderr(self) -> bool { self.should_color_with_tty(std::io::IsTerminal::is_terminal(&std::io::stderr())) }
   }
   impl GlobalOptions { pub const fn output_options(&self) -> CliOutputOptions { CliOutputOptions { quiet: self.quiet, verbose: self.verbose, color: self.color } } }
   impl OptSpec { pub(crate) fn all_shorts(&self) -> impl Iterator<Item = char> + '_ { self.short.into_iter().chain(self.short_aliases.iter().copied()) } }

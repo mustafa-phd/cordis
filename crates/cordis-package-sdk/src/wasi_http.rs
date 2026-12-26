@@ -5,9 +5,8 @@
 //! `HttpError`) work in `#![no_std]` + `alloc` environments and on native hosts.
 //! Enable the `wasi-http` feature on `wasm32` targets to bind `wasi:http/proxy@0.2.0`
 //! via `wit-bindgen`.
-pub use crate::wasi_router::{RouteHandler, RouteParams, Router, StreamingRouteHandler, StreamingRouter};
+pub use crate::wasi_router::{RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter};
 use alloc::format;
-#[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -15,7 +14,6 @@ use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
 use cordis_package_wasm::wire::services::http::{HttpHeaderValues, HttpHeadersIter, is_forbidden_http_header};
 use cordis_package_wasm::wire::services::server::POSTCARD_CONTENT_TYPE;
-#[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 use core::cell::RefCell;
 use core::fmt;
 use core::str::Utf8Error;
@@ -499,21 +497,37 @@ pub fn dispatch_handler<H: HttpHandler>(request: Request) -> Response {
   H::handle(request).into_response()
 }
 // --- Streaming HTTP request & response bodies ---
-define_wasi_inner!(IncomingBodyInner {
+#[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+struct IncomingBodyInner {
   body: Option<wit::wasi::http::types::IncomingBody>,
   stream: Option<wit::wasi::io::streams::InputStream>,
-});
+}
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+struct IncomingBodyInner {
+  data: Option<Vec<u8>>,
+  offset: usize,
+}
 /// Incremental incoming HTTP body reader backed by a WASI `input-stream` on `wasm32`.
 pub struct IncomingBodyStream {
   inner: IncomingBodyInner,
 }
 impl IncomingBodyStream {
   pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
-    wasi_http_cfg!(
-      imp::next_incoming_chunk(&mut self.inner.body, &mut self.inner.stream, max_bytes.max(1)),
-      (&self.inner, max_bytes),
-      "wasi:http streaming bodies require wasm32 with the `wasi-http` feature"
-    )
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+    {
+      imp::next_incoming_chunk(&mut self.inner.body, &mut self.inner.stream, max_bytes.max(1))
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+    {
+      let Some(data) = self.inner.data.as_ref() else {
+        return Err(HttpError::Unsupported("wasi:http streaming bodies require wasm32 with the `wasi-http` feature"));
+      };
+      bail_if!(self.inner.offset >= data.len(), Ok(None));
+      let take = (data.len() - self.inner.offset).min(max_bytes.max(1));
+      let chunk = data[self.inner.offset..self.inner.offset + take].to_vec();
+      self.inner.offset += take;
+      Ok(Some(chunk))
+    }
   }
   /// Drains the entire stream into a `Vec<u8>`, returning [`HttpError::BodyTooLarge`] if `max_bytes` is exceeded.
   pub fn read_to_end(&mut self, max_bytes: usize) -> Result<Vec<u8>, HttpError> {
@@ -541,34 +555,56 @@ impl Drop for IncomingBodyStream {
     }
   }
 }
-define_wasi_inner!(OutgoingBodyInner {
+#[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+struct OutgoingBodyInner {
   body: Option<wit::wasi::http::types::OutgoingBody>,
   stream: Option<wit::wasi::io::streams::OutputStream>,
-});
+}
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+struct OutgoingBodyInner {
+  slot: Option<Rc<RefCell<Option<Response>>>>,
+}
 /// Incremental outgoing HTTP body writer that flushes chunks as they are written.
 pub struct OutgoingBodyWriter {
   inner: OutgoingBodyInner,
+  suppress_body: bool,
 }
 impl OutgoingBodyWriter {
   pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
-    bail_if!(chunk.is_empty(), Ok(()));
-    wasi_http_cfg!(imp::write_stream_chunk(self.inner.stream.as_ref(), chunk), &self.inner, "wasi:http streaming bodies require wasm32 with the `wasi-http` feature")
+    bail_if!(chunk.is_empty() || self.suppress_body, Ok(()));
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+    {
+      imp::write_stream_chunk(self.inner.stream.as_ref(), chunk)
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+    {
+      let Some(slot) = self.inner.slot.as_ref() else {
+        return Err(HttpError::Unsupported("wasi:http streaming bodies require wasm32 with the `wasi-http` feature"));
+      };
+      if let Some(resp) = slot.borrow_mut().as_mut() {
+        resp.body.extend_from_slice(chunk);
+        Ok(())
+      } else {
+        Err(HttpError::Transport(String::from("outgoing HTTP body stream already finished")))
+      }
+    }
   }
   pub fn write_str(&mut self, text: &str) -> Result<(), HttpError> {
     self.write_chunk(text.as_bytes())
   }
   pub fn finish(mut self) -> Result<(), HttpError> {
-    wasi_http_cfg!(
-      {
-        let _ = self.inner.stream.take();
-        if let Some(b) = self.inner.body.take() {
-          wit::wasi::http::types::OutgoingBody::finish(b, None).map_err(|e| HttpError::Transport(format!("{e:?}")))?;
-        }
-        Ok(())
-      },
-      &mut self.inner,
-      "wasi:http streaming bodies require wasm32 with the `wasi-http` feature"
-    )
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+    {
+      let _ = self.inner.stream.take();
+      if let Some(b) = self.inner.body.take() {
+        wit::wasi::http::types::OutgoingBody::finish(b, None).map_err(|e| HttpError::Transport(format!("{e:?}")))?;
+      }
+      Ok(())
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+    {
+      if self.inner.slot.take().is_some() { Ok(()) } else { Err(HttpError::Unsupported("wasi:http streaming bodies require wasm32 with the `wasi-http` feature")) }
+    }
   }
 }
 impl Drop for OutgoingBodyWriter {
@@ -597,15 +633,26 @@ impl StreamingRequest {
   impl_http_header_methods!();
   impl_request_meta_accessors!();
 }
-define_wasi_inner!(ResponseWriterInner {
+#[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+struct ResponseWriterInner {
   outparam: Rc<RefCell<Option<wit::wasi::http::types::ResponseOutparam>>>,
   send_fallback_on_drop: bool,
-});
+}
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+struct ResponseWriterInner {
+  slot: Option<Rc<RefCell<Option<Response>>>>,
+}
 /// Commits HTTP response status and headers and yields an [`OutgoingBodyWriter`] for streaming chunks.
 pub struct ResponseWriter {
   inner: ResponseWriterInner,
+  suppress_body: bool,
 }
 impl ResponseWriter {
+  #[inline]
+  pub(crate) fn suppress_body(mut self) -> Self {
+    self.suppress_body = true;
+    self
+  }
   pub fn start(self, status: u16, headers: impl Into<HttpHeaders>) -> Result<OutgoingBodyWriter, HttpError> {
     let headers = headers.into();
     bail_if!(!(100..=599).contains(&status), Err(HttpError::InvalidStatus(status)));
@@ -615,11 +662,25 @@ impl ResponseWriter {
     if let Some((name, _)) = headers.iter().find(|(k, _)| is_forbidden_http_header(k)) {
       return Err(HttpError::InvalidHeader(format!("forbidden HTTP header `{name}`")));
     }
-    wasi_http_cfg!(imp::start_streaming_response(&self.inner.outparam, status, &headers), &self.inner, "wasi:http streaming responses require wasm32 with the `wasi-http` feature")
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+    {
+      imp::start_streaming_response(&self.inner.outparam, status, &headers, self.suppress_body)
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+    {
+      let Some(slot) = self.inner.slot.clone() else {
+        return Err(HttpError::Unsupported("wasi:http streaming responses require wasm32 with the `wasi-http` feature"));
+      };
+      *slot.borrow_mut() = Some(Response { status, headers, body: Vec::new() });
+      Ok(OutgoingBodyWriter { inner: OutgoingBodyInner { slot: Some(slot) }, suppress_body: self.suppress_body })
+    }
   }
   pub fn send(self, response: Response) -> Result<(), HttpError> {
+    let suppress = self.suppress_body;
     let mut writer = self.start(response.status, response.headers)?;
-    writer.write_chunk(&response.body)?;
+    if !suppress {
+      writer.write_chunk(&response.body)?;
+    }
     writer.finish()
   }
 }
@@ -632,6 +693,28 @@ impl Drop for ResponseWriter {
       imp::write_response_out(out, Response::internal_error("streaming HTTP response writer dropped without starting a response"));
     }
   }
+}
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+pub(crate) fn into_in_memory_streaming(request: Request) -> (StreamingRequest, ResponseWriter, Rc<RefCell<Option<Response>>>) {
+  let req = StreamingRequest {
+    method: request.method,
+    path_with_query: request.path_with_query,
+    scheme: request.scheme,
+    authority: request.authority,
+    headers: request.headers,
+    body: IncomingBodyStream { inner: IncomingBodyInner { data: Some(request.body), offset: 0 } },
+  };
+  let slot = Rc::new(RefCell::new(None));
+  let writer = ResponseWriter { inner: ResponseWriterInner { slot: Some(Rc::clone(&slot)) }, suppress_body: false };
+  (req, writer, slot)
+}
+/// Dispatches a buffered [`Request`] through a [`StreamingHttpHandler`] on non-wasm32 targets
+/// for native unit/integration testing.
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+pub fn dispatch_streaming_handler<H: StreamingHttpHandler>(request: Request) -> Result<Response, HttpError> {
+  let (req, writer, slot) = into_in_memory_streaming(request);
+  H::handle(req, writer)?;
+  slot.borrow_mut().take().ok_or_else(|| HttpError::Transport(String::from("streaming HTTP handler returned without starting a response")))
 }
 pub trait StreamingHttpHandler {
   fn handle(request: StreamingRequest, response: ResponseWriter) -> Result<(), HttpError>;
@@ -871,7 +954,7 @@ mod imp {
     }
     st.blocking_flush().map_err(map_write_stream_error)
   }
-  pub(super) fn start_streaming_response(outparam: &Rc<RefCell<Option<types::ResponseOutparam>>>, status: u16, headers: &HttpHeaders) -> Result<OutgoingBodyWriter, HttpError> {
+  pub(super) fn start_streaming_response(outparam: &Rc<RefCell<Option<types::ResponseOutparam>>>, status: u16, headers: &HttpHeaders, suppress_body: bool) -> Result<OutgoingBodyWriter, HttpError> {
     bail_if!(outparam.borrow().is_none(), Err(transport("response-outparam already consumed")));
     let out_resp = types::OutgoingResponse::new(encode_headers(headers)?);
     out_resp.set_status_code(status).map_err(|()| HttpError::InvalidStatus(status))?;
@@ -879,7 +962,7 @@ mod imp {
     let stream = body.write().map_err(|()| transport("failed to open outgoing HTTP response stream"))?;
     let response_out = outparam.borrow_mut().take().ok_or_else(|| transport("response-outparam already consumed"))?;
     types::ResponseOutparam::set(response_out, Ok(out_resp));
-    Ok(OutgoingBodyWriter { inner: OutgoingBodyInner { body: Some(body), stream: Some(stream) } })
+    Ok(OutgoingBodyWriter { inner: OutgoingBodyInner { body: Some(body), stream: Some(stream) }, suppress_body })
   }
   fn read_incoming_body(body: types::IncomingBody, max_bytes: usize) -> Result<Vec<u8>, HttpError> {
     let stream = body.stream().map_err(|()| transport("failed to open incoming HTTP body stream"))?;
@@ -931,7 +1014,7 @@ mod imp {
     };
     let req = StreamingRequest { method, path_with_query, scheme, authority, headers, body: IncomingBodyStream { inner: IncomingBodyInner { body: Some(b), stream: Some(s) } } };
     let slot = Rc::new(RefCell::new(Some(response_out)));
-    let res = H::handle(req, ResponseWriter { inner: ResponseWriterInner { outparam: Rc::clone(&slot), send_fallback_on_drop: false } });
+    let res = H::handle(req, ResponseWriter { inner: ResponseWriterInner { outparam: Rc::clone(&slot), send_fallback_on_drop: false }, suppress_body: false });
     if let Some(out) = slot.borrow_mut().take() {
       write_response_out(out, res.err().map_or_else(|| Response::internal_error("streaming HTTP handler returned without starting a response"), error_to_response));
     }
@@ -1021,7 +1104,10 @@ mod imp {
     let out_body = out_req.body().map_err(|()| transport("failed to acquire outgoing HTTP request body"))?;
     let stream = out_body.write().map_err(|()| transport("failed to open outgoing HTTP request stream"))?;
     let future = outgoing_handler::handle(out_req, wit_opts).map_err(|e| HttpError::Transport(format!("{e:?}")))?;
-    Ok((OutgoingBodyWriter { inner: OutgoingBodyInner { body: Some(out_body), stream: Some(stream) } }, PendingOutgoingResponse { inner: PendingOutgoingResponseInner(Some(future)) }))
+    Ok((
+      OutgoingBodyWriter { inner: OutgoingBodyInner { body: Some(out_body), stream: Some(stream) }, suppress_body: false },
+      PendingOutgoingResponse { inner: PendingOutgoingResponseInner(Some(future)) },
+    ))
   }
   pub(super) fn send_outgoing(request: &Request, options: Option<&RequestOptions>, max_response_bytes: usize) -> Result<Response, HttpError> {
     let mut streaming = send_outgoing_streaming(request, options)?;

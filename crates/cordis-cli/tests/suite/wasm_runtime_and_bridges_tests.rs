@@ -2854,17 +2854,10 @@ async fn wasi_dir_ceiling_enforces_ro_rw_isolation_warnings_and_manifestless_cli
 async fn signed_wasm_plugin_with_wasi_none_cannot_bypass_cli_dir_ceiling() {
   use cordis_package_wasm::{WasmPluginManifest, WasmWasiPolicy, WasmWasiPreopenDir, WasmWasiPreopenMode, sign_wasm_artifact};
   let build_fs_probe_wasm = |label: &str| -> Vec<u8> {
-    let (label_len, mem_mod, guest_lifts) = (label.len(), crate::common::common_wat::mem_mod_wat(2, 8192, ""), crate::common::common_wat::GUEST_LIFTS_AND_EXPORT_WAT);
+    let (label_len, fs_imports, mem_mod, guest_lifts) =
+      (label.len(), crate::common::WASI_FS_OPEN_AT_IMPORTS_WAT, crate::common::common_wat::mem_mod_wat(2, 8192, ""), crate::common::common_wat::GUEST_LIFTS_AND_EXPORT_WAT);
     wat::parse_str(format!(r#"(component
-  (import "wasi:filesystem/types@0.2.0" (instance $ft
-    (export "descriptor" (type $descriptor (sub resource))) (type $path-flags' (flags "symlink-follow")) (export "path-flags" (type $path-flags (eq $path-flags')))
-    (type $open-flags' (flags "create" "directory" "exclusive" "truncate")) (export "open-flags" (type $open-flags (eq $open-flags')))
-    (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory")) (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
-    (type $error-code' (enum "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist" "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io" "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device" "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory" "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow" "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
-    (export "error-code" (type $error-code (eq $error-code'))) (type $bdesc (borrow $descriptor)) (type $odesc (own $descriptor))
-    (export "[method]descriptor.open-at" (func (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string) (param "open-flags" $open-flags) (param "flags" $descriptor-flags) (result (result $odesc (error $error-code)))))))
-  (alias export $ft "descriptor" (type $d)) (type $pe (tuple (own $d) string))
-  (import "wasi:filesystem/preopens@0.2.0" (instance $fp (export "get-directories" (func (result (list $pe))))))
+  {fs_imports}
   (import "wasi:logging/logging@0.1.0-draft" (instance $log (type $lvl' (enum "trace" "debug" "info" "warn" "error" "critical")) (export "level" (type $lvl (eq $lvl'))) (export "log" (func (param "level" $lvl) (param "context" string) (param "message" string)))))
   {mem_mod}
   (alias export $fp "get-directories" (func $get_dirs)) (alias export $ft "[method]descriptor.open-at" (func $open_at)) (alias export $log "log" (func $wasi_log))
