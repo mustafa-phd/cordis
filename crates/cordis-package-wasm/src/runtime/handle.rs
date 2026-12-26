@@ -279,9 +279,22 @@ impl WasmPluginHandle {
     if let Some(e) = ev { ctx.with_event(e) } else { ctx }
   }
   methods! {
-    fn call_err_ctx(&self, stage: WasmLifecycleStage, label: &str) -> WasmErrorContext => WasmErrorContext::new(&*self.plugin_name, stage).with_event(label);
-    fn state_err(&self, stage: WasmLifecycleStage, label: &str, state: &str) -> WasmHostError => WasmHostError::GuestError(format!("plugin \"{}\" has been {state}", self.plugin_name)).with_context(self.call_err_ctx(stage, label));
-    fn timeout_err(&self, stage: WasmLifecycleStage, label: &str, timeout: Duration) -> WasmHostError => WasmHostError::CallTimedOut { timeout }.with_context(self.call_err_ctx(stage, label).with_trap(WasmTrapKind::CallTimedOut { timeout }));
+    fn call_err_ctx(&self, stage: WasmLifecycleStage, label: &str) -> WasmErrorContext => Self::err_ctx_for(&self.plugin_name, stage, label);
+    fn state_err(&self, stage: WasmLifecycleStage, label: &str, state: &str) -> WasmHostError => Self::state_err_for(&self.plugin_name, stage, label, state);
+    fn timeout_err(&self, stage: WasmLifecycleStage, label: &str, timeout: Duration) -> WasmHostError => Self::timeout_err_for(&self.plugin_name, stage, label, timeout);
+  }
+  fn err_ctx_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str) -> WasmErrorContext {
+    WasmErrorContext::new(plugin_name, stage).with_event(label)
+  }
+  fn state_err_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str, state: &str) -> WasmHostError {
+    WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been {state}")).with_context(Self::err_ctx_for(plugin_name, stage, label))
+  }
+  fn timeout_err_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str, timeout: Duration) -> WasmHostError {
+    WasmHostError::CallTimedOut { timeout }.with_context(Self::err_ctx_for(plugin_name, stage, label).with_trap(WasmTrapKind::CallTimedOut { timeout }))
+  }
+  fn map_wasmtime_call_err(host: &PluginInstanceHost, plugin_name: &str, stage: WasmLifecycleStage, label: &str, live: &mut LivePluginInstance, err: wasmtime::Error) -> WasmHostError {
+    let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
+    contextualize_wasmtime_error(plugin_name, stage, Some(label), &host.factory.spec.limits, err, ex)
   }
   fn reentrant_err(&self, stage: WasmLifecycleStage, label: &str, fiber_id: u64, active_depth: usize) -> WasmHostError {
     WasmHostError::GuestError(format!("re-entrant call cycle detected for plugin \"{}\" (fiber #{fiber_id}, active depth {active_depth} >= 1)", self.plugin_name))
@@ -495,9 +508,9 @@ impl WasmPluginHandle {
       }
       Err(err) => {
         Self::record_obs(&self.host, &live, started, initial_fuel, false);
-        let (lbl, ex) = (label(), live.store.data_mut().flush_stdio_and_take_stderr_excerpt());
+        let mapped = Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err);
         drop(live);
-        Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.host.factory.spec.limits, err, ex))
+        Err(mapped)
       }
     }
   }
@@ -660,7 +673,6 @@ impl WasmPluginHandle {
         };
         race_disposed_inner(&host.disposing, &host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, call_fut)).await
       };
-      let err_ctx = || WasmErrorContext::new(&*plugin_name, stage).with_event(label_str);
       if let Some(Ok(Ok(()))) = outcome {
         inv_guard.recorded = true;
         Self::checkin_instance(CheckinContext { host: &host, plugin_name: &plugin_name, live, permit, hops: 0, started, initial_fuel, timeout, deadline: &mut deadline, dispose_rx: &mut dispose_rx })
@@ -668,14 +680,14 @@ impl WasmPluginHandle {
         return Ok(());
       }
       let mapped = match outcome {
-        None => WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(err_ctx()),
-        Some(Err(dur)) => WasmHostError::CallTimedOut { timeout: dur }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout: dur })),
+        None => Self::state_err_for(&plugin_name, stage, label_str, "disposed"),
+        Some(Err(dur)) => Self::timeout_err_for(&plugin_name, stage, label_str, dur),
         Some(Ok(Err(err))) => {
-          let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
           if bg_overflow.load(Ordering::Acquire) {
-            WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx())
+            let _ = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
+            WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(Self::err_ctx_for(&plugin_name, stage, label_str))
           } else {
-            contextualize_wasmtime_error(&plugin_name, stage, Some(label_str), &host.factory.spec.limits, err, ex)
+            Self::map_wasmtime_call_err(&host, &plugin_name, stage, label_str, &mut live, err)
           }
         }
         Some(Ok(Ok(()))) => return Ok(()),

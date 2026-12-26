@@ -48,13 +48,21 @@ fn check_payload_len(state: &WasmStoreState, kind: &str, len: usize) -> Result<(
   if len > max { Err(format!("{kind} ({len} bytes) exceeds maximum allowed ({max} bytes)")) } else { Ok(()) }
 }
 methods! { fn check_kv_len(state: &WasmStoreState, kind: &str, len: usize) -> Result<(), KvErr> => check_payload_len(state, kind, len).map_err(KvErr::Other); }
+fn add_bounded_payload(total: &mut usize, add: usize, max: usize, kind: &str) -> Result<(), String> {
+  let next = total.checked_add(add).ok_or_else(|| format!("{kind} exceeds maximum allowed ({max} bytes)"))?;
+  bail_if!(next > max, Err(format!("{kind} ({next} bytes) exceeds maximum allowed ({max} bytes)")));
+  *total = next;
+  Ok(())
+}
+fn add_bounded_pair_payload(total: &mut usize, a: usize, b: usize, max: usize, kind: &str) -> Result<(), String> {
+  let pair = a.checked_add(b).ok_or_else(|| format!("{kind} exceeds maximum allowed ({max} bytes)"))?;
+  add_bounded_payload(total, pair, max, kind)
+}
 fn check_keys_payload(state: &WasmStoreState, keys: &[String]) -> Result<(), KvErr> {
-  let max = state.caller_context.max_payload_bytes();
-  let mut total = 0usize;
+  let (max, mut total) = (state.caller_context.max_payload_bytes(), 0usize);
   for k in keys {
     check_kv_len(state, "kv key", k.len())?;
-    total = total.checked_add(k.len()).ok_or_else(|| KvErr::Other(format!("kv keys payload exceeds maximum allowed ({max} bytes)")))?;
-    bail_if!(total > max, Err(KvErr::Other(format!("kv keys payload ({total} bytes) exceeds maximum allowed ({max} bytes)"))));
+    add_bounded_payload(&mut total, k.len(), max, "kv keys payload").map_err(KvErr::Other)?;
   }
   Ok(())
 }
@@ -110,11 +118,7 @@ fn lift_bounded_kv_keys(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState
     };
     let k = item?.to_str(&*store)?;
     try_kv!(check_kv_len(store.data(), "kv key", k.len()));
-    let Some(next_total) = total.checked_add(k.len()) else {
-      return Ok(Err(KvErr::Other(format!("kv keys payload exceeds maximum allowed ({max} bytes)"))));
-    };
-    bail_if!(next_total > max, Ok(Err(KvErr::Other(format!("kv keys payload ({next_total} bytes) exceeds maximum allowed ({max} bytes)")))));
-    total = next_total;
+    try_kv!(add_bounded_payload(&mut total, k.len(), max, "kv keys payload").map_err(KvErr::Other));
     out.push(k.into_owned());
   }
   Ok(Ok(out))
@@ -134,11 +138,7 @@ fn lift_bounded_kv_set_many(store: &mut wasmtime::StoreContextMut<'_, WasmStoreS
     let v = v_wasm.as_le_slice(&*store);
     try_kv!(check_kv_len(store.data(), "kv key", k.len()));
     try_kv!(check_kv_len(store.data(), "kv value", v.len()));
-    let Some(next_total) = k.len().checked_add(v.len()).and_then(|n| total.checked_add(n)) else {
-      return Ok(Err(KvErr::Other(format!("kv set-many payload exceeds maximum allowed ({max} bytes)"))));
-    };
-    bail_if!(next_total > max, Ok(Err(KvErr::Other(format!("kv set-many payload ({next_total} bytes) exceeds maximum allowed ({max} bytes)")))));
-    total = next_total;
+    try_kv!(add_bounded_pair_payload(&mut total, k.len(), v.len(), max, "kv set-many payload").map_err(KvErr::Other));
     out.push((k.into_owned(), v.to_vec()));
   }
   Ok(Ok(out))
@@ -157,9 +157,7 @@ fn config_get_all(state: &WasmStoreState) -> Result<Vec<(String, String)>, Strin
   let (mut out, mut total) = (Vec::with_capacity(keys.len()), 0usize);
   for key in keys {
     if let Some(val) = store.get(&state.caller_context, &key) {
-      let next_total = key.len().checked_add(val.len()).and_then(|n| total.checked_add(n)).ok_or_else(|| format!("config get-all payload exceeds maximum allowed ({max} bytes)"))?;
-      bail_if!(next_total > max, Err(format!("config get-all payload ({next_total} bytes) exceeds maximum allowed ({max} bytes)")));
-      total = next_total;
+      add_bounded_pair_payload(&mut total, key.len(), val.len(), max, "config get-all payload")?;
       out.push((key, val));
     }
   }
@@ -242,11 +240,7 @@ fn kv_batch_set_many(state: &WasmStoreState, bucket: &Resource<WasiKvBucket>, ke
   for (k, v) in &key_values {
     try_kv!(check_kv_len(state, "kv key", k.len()));
     try_kv!(check_kv_len(state, "kv value", v.len()));
-    let Some(next_total) = k.len().checked_add(v.len()).and_then(|n| total.checked_add(n)) else {
-      return Ok(Err(KvErr::Other(format!("kv set-many payload exceeds maximum allowed ({max} bytes)"))));
-    };
-    bail_if!(next_total > max, Ok(Err(KvErr::Other(format!("kv set-many payload ({next_total} bytes) exceeds maximum allowed ({max} bytes)")))));
-    total = next_total;
+    try_kv!(add_bounded_pair_payload(&mut total, k.len(), v.len(), max, "kv set-many payload").map_err(KvErr::Other));
   }
   let (store_name, kv) = try_kv!(resolve_kv_bucket(state, bucket)?);
   let entries: Vec<KvSetEntry> = key_values.into_iter().map(|(key, value)| KvSetEntry { key, value, ttl_ms: None }).collect();

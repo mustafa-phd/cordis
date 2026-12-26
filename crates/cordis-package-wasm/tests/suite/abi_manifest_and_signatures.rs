@@ -1307,3 +1307,105 @@ fn iso29119_inline_to_spill_boundary_tests_store_dir_host_rules_cap_set_and_extr
   assert!(ctx_p3.check_outbound_host(&parse("http://multi.example.test:8083/no")).unwrap_err().contains("allowed_outbound_hosts"));
   assert!(ctx_p3.check_outbound_host(&parse("https://multi.example.test:8080/wrong-scheme")).unwrap_err().contains("allowed_outbound_hosts"));
 }
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+#[test]
+fn confined_wasm_bundle_and_verification_enforce_confinement_precedence_and_policy_binding() {
+  use cordis_package_wasm::{
+    decode_and_validate_sidecar, read_confined_wasm_bundle,
+    signature::{encode_wasm_envelope, sign_wasm_artifact, verify_confined_wasm_artifact},
+  };
+  let temp = TempDir::new("confined-bundle-verify");
+  let base = temp.path().join("plugins");
+  let outside = temp.path().join("outside");
+  std::fs::create_dir_all(&base).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let wasm_bytes = build_plugin(91);
+  let wasm_path = base.join("demo.wasm");
+  std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+  let trusted_kp = MlDsa65Keypair::from_seed(&[0x71u8; ML_DSA_65_SEED_LEN]);
+  let untrusted_kp = MlDsa65Keypair::from_seed(&[0x72u8; ML_DSA_65_SEED_LEN]);
+  let mut store = TrustStore::new();
+  store.insert_with_roles(trusted_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let manifest = WasmPluginManifest::new("demo").with_allowed_events(["app:ready"]);
+  let trusted_env = sign_wasm_artifact(trusted_kp.secret_key(), &wasm_bytes, Some("demo".into()), Some(&manifest)).unwrap();
+  let untrusted_env = sign_wasm_artifact(untrusted_kp.secret_key(), &wasm_bytes, Some("demo".into()), Some(&manifest)).unwrap();
+  let manifest_path = base.join("demo.wasm.postcard");
+  let sig_path = base.join("demo.wasm.sig");
+
+  // 1. Happy path: confined read + decode_and_validate_sidecar + verify_confined_wasm_artifact.
+  std::fs::write(&manifest_path, encode_postcard(&manifest).unwrap()).unwrap();
+  std::fs::write(&sig_path, encode_wasm_envelope(&trusted_env).unwrap()).unwrap();
+  let bundle = read_confined_wasm_bundle(&wasm_path, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).unwrap();
+  assert_eq!(bundle.wasm_bytes, wasm_bytes);
+  assert!(bundle.sig_bytes.is_some());
+  let decoded = decode_and_validate_sidecar(bundle.manifest_bytes.as_deref().unwrap(), bundle.manifest_path.as_deref().unwrap()).unwrap();
+  assert_eq!(decoded.name, "demo");
+  let verified = verify_confined_wasm_artifact(&wasm_path, Some(&base), &store, Some("demo"), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).unwrap();
+  assert_eq!(verified.signer_key_id, trusted_kp.public_key().key_id());
+  assert_eq!(verified.manifest_digest, Some(manifest_canonical_digest(&manifest)));
+
+  // 2. Escape rejection: `..` relative path and outside-base absolute path.
+  let outside_wasm = outside.join("escaped.wasm");
+  std::fs::write(&outside_wasm, &wasm_bytes).unwrap();
+  assert!(matches!(read_confined_wasm_bundle(&PathBuf::from("../outside/escaped.wasm"), Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::CapabilityDenied(_))));
+  assert!(matches!(read_confined_wasm_bundle(&outside_wasm, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::CapabilityDenied(_))));
+
+  // 3. Detached .wasm.sig takes precedence over embedded manifest.signature (both directions).
+  let mut manifest_with_untrusted = manifest.clone();
+  manifest_with_untrusted.signature = Some(untrusted_env.clone());
+  std::fs::write(&manifest_path, encode_postcard(&manifest_with_untrusted).unwrap()).unwrap();
+  let verified_detached_wins = verify_confined_wasm_artifact(&wasm_path, Some(&base), &store, Some("demo"), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).unwrap();
+  assert_eq!(verified_detached_wins.signer_key_id, trusted_kp.public_key().key_id());
+
+  let mut manifest_with_trusted = manifest.clone();
+  manifest_with_trusted.signature = Some(trusted_env.clone());
+  std::fs::write(&manifest_path, encode_postcard(&manifest_with_trusted).unwrap()).unwrap();
+  std::fs::write(&sig_path, encode_wasm_envelope(&untrusted_env).unwrap()).unwrap();
+  assert!(matches!(verify_confined_wasm_artifact(&wasm_path, Some(&base), &store, Some("demo"), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::UntrustedKey { .. })));
+
+  // 4. Embedded manifest.signature succeeds when detached .wasm.sig is absent.
+  std::fs::remove_file(&sig_path).unwrap();
+  let verified_embedded = verify_confined_wasm_artifact(&wasm_path, Some(&base), &store, Some("demo"), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).unwrap();
+  assert_eq!(verified_embedded.signer_key_id, trusted_kp.public_key().key_id());
+
+  // 5. Missing both detached and embedded signatures returns MissingSignature.
+  std::fs::write(&manifest_path, encode_postcard(&manifest).unwrap()).unwrap();
+  assert!(matches!(verify_confined_wasm_artifact(&wasm_path, Some(&base), &store, Some("demo"), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::MissingSignature { .. })));
+
+  // 6. Unbound policy-override manifest is rejected with UnsignedPluginRejected.
+  let unbound_env = sign_wasm_artifact(trusted_kp.secret_key(), &wasm_bytes, Some("demo".into()), None).unwrap();
+  std::fs::write(&sig_path, encode_wasm_envelope(&unbound_env).unwrap()).unwrap();
+  assert!(matches!(
+    verify_confined_wasm_artifact(&wasm_path, Some(&base), &store, Some("demo"), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES),
+    Err(WasmHostError::UnsignedPluginRejected { .. })
+  ));
+
+  // 7. Symlink rejection for .wasm.sig, sidecar manifest, and .wasm under confinement.
+  #[cfg(unix)]
+  {
+    let outside_sig = outside.join("real.sig");
+    let outside_manifest = outside.join("real.postcard");
+    std::fs::write(&outside_sig, encode_wasm_envelope(&trusted_env).unwrap()).unwrap();
+    std::fs::write(&outside_manifest, encode_postcard(&manifest).unwrap()).unwrap();
+
+    // Symlinked .wasm.sig
+    let sym_sig_wasm = base.join("sym_sig.wasm");
+    std::fs::write(&sym_sig_wasm, &wasm_bytes).unwrap();
+    symlink(&outside_sig, base.join("sym_sig.wasm.sig")).unwrap();
+    assert!(matches!(read_confined_wasm_bundle(&sym_sig_wasm, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::CapabilityDenied(_))));
+
+    // Symlinked sidecar manifest
+    let sym_man_wasm = base.join("sym_man.wasm");
+    std::fs::write(&sym_man_wasm, &wasm_bytes).unwrap();
+    symlink(&outside_manifest, base.join("sym_man.wasm.postcard")).unwrap();
+    assert!(matches!(read_confined_wasm_bundle(&sym_man_wasm, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::CapabilityDenied(_))));
+
+    // Symlinked .wasm artifact
+    let sym_wasm = base.join("sym_mod.wasm");
+    symlink(&outside_wasm, &sym_wasm).unwrap();
+    assert!(matches!(read_confined_wasm_bundle(&sym_wasm, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::CapabilityDenied(_))));
+  }
+}

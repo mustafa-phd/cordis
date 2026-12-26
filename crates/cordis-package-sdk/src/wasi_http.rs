@@ -240,22 +240,6 @@ macro_rules! impl_http_header_methods {
     }
   };
 }
-macro_rules! impl_http_status_methods {
-  () => {
-    pub const fn status_code(&self) -> u16 {
-      self.status
-    }
-    pub const fn is_success(&self) -> bool {
-      self.status >= 200 && self.status < 300
-    }
-    pub const fn is_client_error(&self) -> bool {
-      self.status >= 400 && self.status < 500
-    }
-    pub const fn is_server_error(&self) -> bool {
-      self.status >= 500 && self.status < 600
-    }
-  };
-}
 macro_rules! define_wasi_inner {
   ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
     #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
@@ -270,47 +254,6 @@ macro_rules! define_wasi_inner {
     struct $name;
   };
 }
-macro_rules! impl_request_meta_accessors {
-  () => {
-    pub fn method(&self) -> &Method {
-      &self.method
-    }
-    pub fn path_with_query(&self) -> &str {
-      &self.path_with_query
-    }
-    pub fn path(&self) -> &str {
-      self.path_with_query.split_once('?').map_or(self.path_with_query.as_str(), |(p, _)| p)
-    }
-    pub fn query(&self) -> Option<&str> {
-      self.path_with_query.split_once('?').map(|(_, q)| q)
-    }
-    #[inline]
-    pub fn query_param(&self, name: &str) -> Option<&str> {
-      let query = self.query()?;
-      let (nb, nlen, qb, mut pos) = (name.as_bytes(), name.len(), query.as_bytes(), 0usize);
-      while pos < qb.len() {
-        let rem = &qb[pos..];
-        let seg_len = rem.iter().position(|&b| b == b'&').unwrap_or(rem.len());
-        if seg_len > 0 && seg_len >= nlen && (nlen == 0 || rem[0] == nb[0]) && rem[..nlen] == *nb {
-          if seg_len == nlen {
-            return Some("");
-          }
-          if rem[nlen] == b'=' {
-            return Some(&query[pos + nlen + 1..pos + seg_len]);
-          }
-        }
-        pos += seg_len + 1;
-      }
-      None
-    }
-    pub fn scheme_ref(&self) -> Option<&Scheme> {
-      self.scheme.as_ref()
-    }
-    pub fn authority_str(&self) -> Option<&str> {
-      self.authority.as_deref()
-    }
-  };
-}
 macro_rules! impl_method_constructors {
   ($($fn:ident => $variant:ident),+ $(,)?) => { $(pub fn $fn(path_with_query: impl Into<String>) -> Self { Self::new(Method::$variant, path_with_query) })+ };
 }
@@ -319,14 +262,16 @@ macro_rules! impl_status_responses {
 }
 /// Ergonomic HTTP request representation for both incoming handlers and outgoing calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Request {
+pub struct Request<B = Vec<u8>> {
   pub method: Method,
   pub path_with_query: String,
   pub scheme: Option<Scheme>,
   pub authority: Option<String>,
   pub headers: HttpHeaders,
-  pub body: Vec<u8>,
+  pub body: B,
 }
+/// Incoming HTTP request with an incremental [`IncomingBodyStream`] body.
+pub type StreamingRequest = Request<IncomingBodyStream>;
 macro_rules! impl_http_body_methods {
   ($text_fn:ident, $postcard_fn:ident) => {
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
@@ -386,12 +331,11 @@ fn parse_request_target(input: String) -> (Option<Scheme>, Option<String>, Strin
   };
   (Some(scheme), Some(authority), path_with_query)
 }
-impl Request {
-  pub fn new(method: Method, path_with_query: impl Into<String>) -> Self {
+impl<B> Request<B> {
+  pub fn with_body(method: Method, path_with_query: impl Into<String>, body: B) -> Self {
     let (scheme, authority, path_with_query) = parse_request_target(path_with_query.into());
-    Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body: Vec::new() }
+    Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body }
   }
-  impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
   pub fn scheme(mut self, scheme: Scheme) -> Self {
     self.scheme = Some(scheme);
     self
@@ -401,7 +345,49 @@ impl Request {
     self
   }
   impl_http_header_methods!();
-  impl_request_meta_accessors!();
+  pub fn method(&self) -> &Method {
+    &self.method
+  }
+  pub fn path_with_query(&self) -> &str {
+    &self.path_with_query
+  }
+  pub fn path(&self) -> &str {
+    self.path_with_query.split_once('?').map_or(self.path_with_query.as_str(), |(p, _)| p)
+  }
+  pub fn query(&self) -> Option<&str> {
+    self.path_with_query.split_once('?').map(|(_, q)| q)
+  }
+  #[inline]
+  pub fn query_param(&self, name: &str) -> Option<&str> {
+    let query = self.query()?;
+    let (nb, nlen, qb, mut pos) = (name.as_bytes(), name.len(), query.as_bytes(), 0usize);
+    while pos < qb.len() {
+      let rem = &qb[pos..];
+      let seg_len = rem.iter().position(|&b| b == b'&').unwrap_or(rem.len());
+      if seg_len > 0 && seg_len >= nlen && (nlen == 0 || rem[0] == nb[0]) && rem[..nlen] == *nb {
+        if seg_len == nlen {
+          return Some("");
+        }
+        if rem[nlen] == b'=' {
+          return Some(&query[pos + nlen + 1..pos + seg_len]);
+        }
+      }
+      pos += seg_len + 1;
+    }
+    None
+  }
+  pub fn scheme_ref(&self) -> Option<&Scheme> {
+    self.scheme.as_ref()
+  }
+  pub fn authority_str(&self) -> Option<&str> {
+    self.authority.as_deref()
+  }
+}
+impl Request {
+  pub fn new(method: Method, path_with_query: impl Into<String>) -> Self {
+    Self::with_body(method, path_with_query, Vec::new())
+  }
+  impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
   impl_http_body_methods!(text, postcard);
   fn body_with_ct(mut self, ct: &'static str, body: Vec<u8>) -> Self {
     if !self.headers.contains_key("content-type") {
@@ -422,10 +408,31 @@ impl Request {
 }
 /// Ergonomic HTTP response representation for incoming handlers and outgoing responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Response {
+pub struct Response<B = Vec<u8>> {
   pub status: u16,
   pub headers: HttpHeaders,
-  pub body: Vec<u8>,
+  pub body: B,
+}
+/// Outgoing HTTP response with an incremental [`IncomingBodyStream`] body.
+pub type StreamingResponse = Response<IncomingBodyStream>;
+impl<B> Response<B> {
+  pub fn status(mut self, status: u16) -> Self {
+    self.status = status;
+    self
+  }
+  impl_http_header_methods!();
+  pub const fn status_code(&self) -> u16 {
+    self.status
+  }
+  pub const fn is_success(&self) -> bool {
+    self.status >= 200 && self.status < 300
+  }
+  pub const fn is_client_error(&self) -> bool {
+    self.status >= 400 && self.status < 500
+  }
+  pub const fn is_server_error(&self) -> bool {
+    self.status >= 500 && self.status < 600
+  }
 }
 impl Response {
   pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
@@ -450,12 +457,6 @@ impl Response {
     Self::new(status, Vec::new()).header("location", location)
   }
   impl_status_responses!(bad_request => 400, unauthorized => 401, forbidden => 403, not_found => 404, method_not_allowed => 405, payload_too_large => 413, internal_error => 500, bad_gateway => 502);
-  pub fn status(mut self, status: u16) -> Self {
-    self.status = status;
-    self
-  }
-  impl_http_header_methods!();
-  impl_http_status_methods!();
   impl_http_body_methods!(body_text, body_postcard);
 }
 macro_rules! impl_response_ct {
@@ -653,23 +654,6 @@ impl Drop for OutgoingBodyWriter {
     }
   }
 }
-/// Incoming HTTP request with an incremental [`IncomingBodyStream`] body.
-pub struct StreamingRequest {
-  pub method: Method,
-  pub path_with_query: String,
-  pub scheme: Option<Scheme>,
-  pub authority: Option<String>,
-  pub headers: HttpHeaders,
-  pub body: IncomingBodyStream,
-}
-impl StreamingRequest {
-  pub fn new(method: Method, path_with_query: impl Into<String>, body: IncomingBodyStream) -> Self {
-    let (scheme, authority, path_with_query) = parse_request_target(path_with_query.into());
-    Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body }
-  }
-  impl_http_header_methods!();
-  impl_request_meta_accessors!();
-}
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 struct ResponseWriterInner {
   outparam: Rc<RefCell<Option<wit::wasi::http::types::ResponseOutparam>>>,
@@ -756,14 +740,7 @@ pub fn dispatch_streaming_handler<H: StreamingHttpHandler>(request: Request) -> 
 pub trait StreamingHttpHandler {
   fn handle(request: StreamingRequest, response: ResponseWriter) -> Result<(), HttpError>;
 }
-pub struct StreamingResponse {
-  pub status: u16,
-  pub headers: HttpHeaders,
-  pub body: IncomingBodyStream,
-}
 impl StreamingResponse {
-  impl_http_header_methods!();
-  impl_http_status_methods!();
   pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
     self.body.next_chunk(max_bytes)
   }

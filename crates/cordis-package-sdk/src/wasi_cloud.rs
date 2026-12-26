@@ -368,33 +368,27 @@ mod imp {
   use alloc::vec::Vec;
   const UNSUPPORTED_KV: &str = "wasi:keyvalue requires wasm32 with the `wasi-cloud` feature";
   const UNSUPPORTED_CFG: &str = "wasi:config requires wasm32 with the `wasi-cloud` feature";
-  macro_rules! unsupported_kv_stubs {
-    ($($fn:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)+) => {
-      $(pub(super) fn $fn($($arg: $ty),*) -> Result<$ret, KvError> { Err(KvError::Other(String::from(UNSUPPORTED_KV))) })+
+  macro_rules! unsupported_stubs {
+    ($($fn:ident($($arg:ident: $ty:ty),* $(,)?) -> Result<$ret:ty, $err_ty:ty> => $err:expr;)+) => {
+      $(pub(super) fn $fn($($arg: $ty),*) -> Result<$ret, $err_ty> { Err($err) })+
     };
   }
-  unsupported_kv_stubs! {
-    kv_open(_name: String) -> Store;
-    kv_get(_store: &Store, _key: &str) -> Option<Vec<u8>>;
-    kv_set(_store: &Store, _key: &str, _value: &[u8]) -> ();
-    kv_delete(_store: &Store, _key: &str) -> ();
-    kv_exists(_store: &Store, _key: &str) -> bool;
-    kv_list_keys(_store: &Store, _cursor: Option<&str>) -> KeyResponse;
-    kv_increment(_store: &Store, _key: &str, _delta: i64) -> i64;
-    kv_cas_new(_store: &Store, _key: String) -> Cas;
-    kv_cas_current(_cas: &Cas) -> Option<Vec<u8>>;
-    kv_get_many(_store: &Store, _keys: &[impl AsRef<str>]) -> Vec<KeyValueEntry>;
-    kv_set_many(_store: &Store, _entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> ();
-    kv_delete_many(_store: &Store, _keys: &[impl AsRef<str>]) -> ();
-  }
-  pub(super) fn kv_cas_swap(_cas: Cas, _value: &[u8]) -> Result<(), CasError> {
-    Err(CasError::StoreError(KvError::Other(String::from(UNSUPPORTED_KV))))
-  }
-  pub(super) fn config_get(_key: &str) -> Result<Option<String>, ConfigError> {
-    Err(ConfigError::Other(String::from(UNSUPPORTED_CFG)))
-  }
-  pub(super) fn config_get_all() -> Result<Vec<(String, String)>, ConfigError> {
-    Err(ConfigError::Other(String::from(UNSUPPORTED_CFG)))
+  unsupported_stubs! {
+    kv_open(_name: String) -> Result<Store, KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_get(_store: &Store, _key: &str) -> Result<Option<Vec<u8>>, KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_set(_store: &Store, _key: &str, _value: &[u8]) -> Result<(), KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_delete(_store: &Store, _key: &str) -> Result<(), KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_exists(_store: &Store, _key: &str) -> Result<bool, KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_list_keys(_store: &Store, _cursor: Option<&str>) -> Result<KeyResponse, KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_increment(_store: &Store, _key: &str, _delta: i64) -> Result<i64, KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_cas_new(_store: &Store, _key: String) -> Result<Cas, KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_cas_current(_cas: &Cas) -> Result<Option<Vec<u8>>, KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_get_many(_store: &Store, _keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_set_many(_store: &Store, _entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_delete_many(_store: &Store, _keys: &[impl AsRef<str>]) -> Result<(), KvError> => KvError::Other(String::from(UNSUPPORTED_KV));
+    kv_cas_swap(_cas: Cas, _value: &[u8]) -> Result<(), CasError> => CasError::StoreError(KvError::Other(String::from(UNSUPPORTED_KV)));
+    config_get(_key: &str) -> Result<Option<String>, ConfigError> => ConfigError::Other(String::from(UNSUPPORTED_CFG));
+    config_get_all() -> Result<Vec<(String, String)>, ConfigError> => ConfigError::Other(String::from(UNSUPPORTED_CFG));
   }
   pub(super) fn logging_log(_level: Level, _context: &str, _message: &str) {}
 }

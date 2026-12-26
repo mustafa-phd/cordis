@@ -32,35 +32,29 @@ impl WasmConfigSchema {
     Ok(())
   }
   pub fn validate_config_value(&self, plugin: &str, config: Option<&ConfigValue>) -> Result<(), WasmHostError> {
-    match config {
-      None | Some(ConfigValue::Null) => {
-        for (f, s) in &self.fields {
-          bail_if!(s.required && !s.has_non_null_default(), Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str()))));
-        }
-        Ok(())
-      }
-      Some(ConfigValue::Object(es)) => {
-        for (f, s) in &self.fields {
-          bail_if!(
-            s.required && !s.has_non_null_default() && matches!(es.get(f), None | Some(ConfigValue::Null)),
-            Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())))
-          );
-        }
-        for (k, v) in es.as_slice() {
-          if let Some(s) = self.fields.get(k) {
-            if matches!(v, ConfigValue::Null) {
-              bail_if!(s.required && !s.has_non_null_default(), Err(inv(format!("wasm plugin `{plugin}`: required config field `{k}` cannot be null"))));
-            } else if !matches_cv(v, s.field_type) {
-              return Err(inv(format!("wasm plugin `{plugin}`: config field `{k}` expected {}, got {}", s.field_type.as_str(), v.kind())));
-            }
-          } else if self.strict {
-            return Err(inv(format!("wasm plugin `{plugin}`: unknown config field `{k}` rejected by strict config_schema")));
-          }
-        }
-        Ok(())
-      }
-      Some(o) => Err(inv(format!("wasm plugin `{plugin}`: config must be an object when `config_schema` is declared, got {}", o.kind()))),
+    let entries = match config {
+      None | Some(ConfigValue::Null) => None,
+      Some(ConfigValue::Object(es)) => Some(es),
+      Some(o) => return Err(inv(format!("wasm plugin `{plugin}`: config must be an object when `config_schema` is declared, got {}", o.kind()))),
+    };
+    for (f, s) in &self.fields {
+      let missing = entries.is_none_or(|es| matches!(es.get(f), None | Some(ConfigValue::Null)));
+      bail_if!(s.required && !s.has_non_null_default() && missing, Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str()))));
     }
+    if let Some(es) = entries {
+      for (k, v) in es.as_slice() {
+        if let Some(s) = self.fields.get(k) {
+          if matches!(v, ConfigValue::Null) {
+            bail_if!(s.required && !s.has_non_null_default(), Err(inv(format!("wasm plugin `{plugin}`: required config field `{k}` cannot be null"))));
+          } else if !matches_cv(v, s.field_type) {
+            return Err(inv(format!("wasm plugin `{plugin}`: config field `{k}` expected {}, got {}", s.field_type.as_str(), v.kind())));
+          }
+        } else if self.strict {
+          return Err(inv(format!("wasm plugin `{plugin}`: unknown config field `{k}` rejected by strict config_schema")));
+        }
+      }
+    }
+    Ok(())
   }
 }
 fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool {
@@ -177,11 +171,11 @@ impl WasmWasiPolicy {
     if !self.preopened_dirs.is_empty() {
       let mut seen_guests = HashSet::with_capacity(self.preopened_dirs.len());
       for dir in &self.preopened_dirs {
-        bail_if!(dir.host_path.trim().is_empty(), Err(inv("wasi.preopened_dirs host_path cannot be empty")));
-        bail_if!(dir.guest_path.trim().is_empty(), Err(inv("wasi.preopened_dirs guest_path cannot be empty")));
-        bail_if!(dir.host_path.contains('\0') || dir.guest_path.contains('\0'), Err(inv("wasi.preopened_dirs path cannot contain NUL")));
-        bail_if!(dir.host_path.split(['/', '\\']).any(|seg| seg == ".."), Err(inv(format!("wasi.preopened_dirs host_path {:?} cannot contain '..' segments", dir.host_path))));
-        bail_if!(dir.guest_path.split(['/', '\\']).any(|seg| seg == ".."), Err(inv(format!("wasi.preopened_dirs guest_path {:?} cannot contain '..' segments", dir.guest_path))));
+        for (label, path) in [("host_path", &dir.host_path), ("guest_path", &dir.guest_path)] {
+          bail_if!(path.trim().is_empty(), Err(inv(format!("wasi.preopened_dirs {label} cannot be empty"))));
+          bail_if!(path.contains('\0'), Err(inv("wasi.preopened_dirs path cannot contain NUL")));
+          bail_if!(path.split(['/', '\\']).any(|seg| seg == ".."), Err(inv(format!("wasi.preopened_dirs {label} {path:?} cannot contain '..' segments"))));
+        }
         let norm_guest = normalize_guest_preopen_path(&dir.guest_path);
         bail_if!(!seen_guests.insert(norm_guest), Err(inv(format!("wasi.preopened_dirs contains duplicate guest_path {:?}", dir.guest_path))));
       }
@@ -431,6 +425,10 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
 }
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_io;
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+pub use sidecar_io::{ConfinedWasmBundle, read_confined_wasm_bundle};
 #[cfg(not(target_arch = "wasm32"))]
-pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
+pub use sidecar_io::{
+  decode_and_validate_sidecar, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io,
+};
 pub mod signature;

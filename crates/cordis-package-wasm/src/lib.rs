@@ -44,12 +44,6 @@ macro_rules! let_or {
   };
 }
 #[allow(unused_macros)]
-macro_rules! getters {
-  ($($(#[$m:meta])* $vis:vis fn $fn:ident(&$self:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty => $body:expr;)*) => {
-    $($(#[$m])* $vis fn $fn(&$self $(, $arg: $aty)*) -> $ret { $body })*
-  };
-}
-#[allow(unused_macros)]
 macro_rules! methods {
   () => {};
   ($(#[$m:meta])* $vis:vis fn $fn:ident(&$self:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {

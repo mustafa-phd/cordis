@@ -367,17 +367,11 @@ impl WasmStoreState {
   pub(super) fn resolve_rpc_service(&mut self, service: &str) -> Result<Arc<WasmRpcService>, String> {
     self.resources.ensure_service_listener(&self.ctx);
     let cacheable = self.sync_service_cache_epoch();
-    if cacheable {
-      if let Some((k, svc)) = &self.last_service
-        && k.as_ref() == service
-      {
-        return Ok(Arc::clone(svc));
-      }
-      if let Some(cached) = self.service_cache.get(service) {
-        let svc = Arc::clone(cached);
+    if cacheable && let Some(svc) = self.lookup_cached_service(service).cloned() {
+      if self.last_service.as_ref().is_none_or(|(k, _)| k.as_ref() != service) {
         self.last_service = Some((Arc::from(service), Arc::clone(&svc)));
-        return Ok(svc);
       }
+      return Ok(svc);
     }
     let resolved = self.ctx.get_named::<WasmRpcService>(service).map(|svc| svc.into_inner()).or_else(|| self.cached_wire_ref().and_then(|wire| wire.get_service(service)));
     if let Some(svc) = resolved {
@@ -385,6 +379,26 @@ impl WasmStoreState {
       return Ok(svc);
     }
     Err(format!("service \"{service}\" is not registered"))
+  }
+  #[inline]
+  fn lookup_cached_service(&self, service: &str) -> Option<&Arc<WasmRpcService>> {
+    if let Some((k, svc)) = &self.last_service
+      && k.as_ref() == service
+    {
+      Some(svc)
+    } else {
+      self.service_cache.get(service)
+    }
+  }
+  #[inline]
+  fn dispatch_rpc_sync_or_future(&self, svc: &WasmRpcService, method: &str, payload: &[u8]) -> WasmRpcOutput {
+    if let Some(res) = svc.dispatch_sync_borrowed(&self.caller_context, method, payload) {
+      return WasmRpcOutput::Ready(res.and_then(|resp| self.check_payload_size(resp.len()).map(|()| resp)));
+    }
+    match svc.dispatch_with_context(&self.caller_context, method, payload.to_vec()) {
+      WasmRpcOutput::Ready(res) => WasmRpcOutput::Ready(res.and_then(|resp| self.check_payload_size(resp.len()).map(|()| resp))),
+      WasmRpcOutput::Future(fut) => WasmRpcOutput::Future(fut),
+    }
   }
   pub(super) fn host_log_str(&self, level: bindings::cordis::plugin::host::Level, message: &str) {
     use bindings::cordis::plugin::host::Level as L;
@@ -551,25 +565,11 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
         Err(err) => ready_ret!(Err(err)),
       };
       let (payload_slice, state) = (payload.as_le_slice(&store), store.data());
-      let cached_ref = if cacheable {
-        if let Some((k, svc)) = &state.last_service
-          && k.as_ref() == svc_str.as_ref()
-        {
-          Some(svc)
-        } else {
-          state.service_cache.get(svc_str.as_ref())
-        }
-      } else {
-        None
-      };
-      if let Some(svc) = cached_ref {
+      if let Some(svc) = cacheable.then(|| state.lookup_cached_service(&svc_str)).flatten() {
         // Services only enter `service_cache` after passing `validate_host_call` (ident len + capability).
         when!(let Err(err) = state.check_ident_len("rpc method name", &meth_str).and_then(|()| state.check_payload_size(payload_slice.len())) => ready_ret!(Ok((Err(err),))));
-        if let Some(res) = svc.dispatch_sync_borrowed(&state.caller_context, &meth_str, payload_slice) {
-          ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),)));
-        }
-        match svc.dispatch_with_context(&state.caller_context, &meth_str, payload_slice.to_vec()) {
-          WasmRpcOutput::Ready(res) => ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),))),
+        match state.dispatch_rpc_sync_or_future(svc, &meth_str, payload_slice) {
+          WasmRpcOutput::Ready(res) => ready_ret!(Ok((res,))),
           WasmRpcOutput::Future(fut) => (Some(fut), svc_str.into_owned(), meth_str.into_owned()),
         }
       } else {
@@ -586,11 +586,8 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
           Err(err) => ready_ret!(Ok((Err(err),))),
         };
         let (payload_slice, state) = (payload.as_le_slice(&store), store.data());
-        if let Some(res) = svc.dispatch_sync_borrowed(&state.caller_context, &method_owned, payload_slice) {
-          ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),)));
-        }
-        match svc.dispatch_with_context(&state.caller_context, &method_owned, payload_slice.to_vec()) {
-          WasmRpcOutput::Ready(res) => ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),))),
+        match state.dispatch_rpc_sync_or_future(&svc, &method_owned, payload_slice) {
+          WasmRpcOutput::Ready(res) => ready_ret!(Ok((res,))),
           WasmRpcOutput::Future(fut) => fut,
         }
       }

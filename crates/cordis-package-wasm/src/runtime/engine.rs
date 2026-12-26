@@ -543,19 +543,16 @@ impl InstanceFactory {
       aborted: Some(Arc::clone(&self.aborted)),
     }
   }
-  methods! { fn build_store_state_inline(&self) -> Result<WasmStoreState, WasmHostError> => WasmStoreState::new(&self.spec, self.store_instance_context()); }
-  fn build_store_state_blocking(&self) -> impl FnOnce() -> Result<WasmStoreState, WasmHostError> + Send + 'static {
-    let (spec, inst) = (Arc::clone(&self.spec), self.store_instance_context());
-    move || WasmStoreState::new(&spec, inst)
-  }
   pub(super) async fn instantiate_and_apply(&self, is_reapply: bool) -> Result<LivePluginInstance, WasmHostError> {
     let spec = &self.spec;
+    let inst = self.store_instance_context();
     let state = if !spec.wasi_policy.preopened_dirs.is_empty() {
-      tokio::task::spawn_blocking(self.build_store_state_blocking())
+      let spec = Arc::clone(spec);
+      tokio::task::spawn_blocking(move || WasmStoreState::new(&spec, inst))
         .await
-        .map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate)))??
+        .map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*self.spec.plugin_name, WasmLifecycleStage::Instantiate)))??
     } else {
-      self.build_store_state_inline()?
+      WasmStoreState::new(spec, inst)?
     };
     let mut store = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits)?;
     let init_started = spec.limits.max_call_duration.map(|_| Instant::now());

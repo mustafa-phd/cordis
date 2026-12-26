@@ -75,7 +75,6 @@ impl PluginResourceRegistry {
     };
     self.service_listener_init.store(true, Ordering::Release);
   }
-  getters! {}
   methods! {
     pub(super) fn fiber_id(&self) -> u64 => self.fiber_id;
     pub(super) fn service_epoch(&self) -> u64 => self.service_epoch.load(Ordering::Acquire);
@@ -228,7 +227,6 @@ impl WasmRpcCallerContext {
     let next = if reapply { cur | 0x0100 } else { cur & !0x0100 };
     when!(next != cur => self.call_flags.store(next, Ordering::Release));
   }
-  getters! {}
   methods! {
     pub fn owner_id(&self) -> Option<u64> => self.owner_id;
     pub fn capability_source(&self) -> CapabilitySource => self.capability_source;

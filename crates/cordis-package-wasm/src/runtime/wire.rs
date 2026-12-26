@@ -202,12 +202,14 @@ impl Wire {
     pub fn publish(&self, root: &Context, topic: &str, payload: Vec<u8>, hops: u8) -> Result<u32, String> => self.publish_shared(root, topic, || Arc::from(payload), hops);
     pub(super) fn publish_slice(&self, root: &Context, topic: &str, payload: &[u8], hops: u8) -> Result<u32, String> => self.publish_shared(root, topic, || Arc::from(payload), hops);
   }
+  fn emit_external(root: &Context, topic: &str, payload: Arc<[u8]>, hops: u8) -> Result<(), String> {
+    let (_hops_guard, env) = (TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, Some(hops)), WasmEventEnvelope { event_name: topic.to_owned(), payload, hops });
+    root.emit::<WasmEvent>(&env).map_err(|e| e.to_string())
+  }
   pub(super) fn publish_shared(&self, root: &Context, topic: &str, into_shared: impl FnOnce() -> Arc<[u8]>, hops: u8) -> Result<u32, String> {
     if self.topic_count.load(Ordering::Acquire) == 0 {
       bail_if!(!root.has_any_hooks() || root.listener_count_of::<WasmEvent>() == 0, Ok(0));
-      let (shared, _hops_guard) = (into_shared(), TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, Some(hops)));
-      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload: shared, hops };
-      root.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
+      Self::emit_external(root, topic, into_shared(), hops)?;
       return Ok(0);
     }
     let (reached, dropped_info, ext_shared) = {
@@ -230,10 +232,7 @@ impl Wire {
         obs.record_dropped_event(&topic_key);
       }
     }
-    if let Some(shared) = ext_shared {
-      let (_hops_guard, env) = (TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, Some(hops)), WasmEventEnvelope { event_name: topic.to_owned(), payload: shared, hops });
-      root.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
-    }
+    when!(let Some(shared) = ext_shared => Self::emit_external(root, topic, shared, hops)?);
     Ok(reached)
   }
   methods! { pub fn service_epoch(&self) -> u64 => self.service_epoch.load(Ordering::Acquire); }
