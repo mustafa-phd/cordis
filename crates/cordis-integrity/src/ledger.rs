@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "pqc")]
 pub use crate::checkpoint::*;
 use crate::codec::{WireReader, encode_postcard_bounded};
-use crate::error::{IntegrityError, check_digest, de_bounded_seq, de_bounded_str, map_encode_bounded_err, ser_err};
+use crate::error::{IntegrityError, check_bounded_str, check_digest, de_bounded_seq, de_bounded_str, map_encode_bounded_err, ser_err};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash_postcard};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use crate::tile::{
@@ -129,13 +129,12 @@ impl LedgerTileStore {
         Ok(())
       }
       Self::External { store, active } => {
-        let mut prepared: Vec<(u8, ActiveTile, bool)> = Vec::new();
+        let mut prepared: Vec<(u8, ActiveTile)> = Vec::new();
         let prep_res: Result<(), IntegrityError> = (|| {
           for level in 0..=MAX_TILE_LEVEL {
             let global_idx = seq >> (8 * u32::from(level));
             let (tile_idx, off, lvl) = (global_idx >> 8, (global_idx & 0xFF) as usize, usize::from(level));
             let taken = active.get_mut(lvl).and_then(|s| s.take_if(|at| at.index == tile_idx && at.hashes.len() == off));
-            let cached = taken.is_some();
             let mut at = match taken {
               Some(at) => at,
               None => {
@@ -155,7 +154,7 @@ impl LedgerTileStore {
             if completed {
               cur = merkle_complete_root(&at.hashes);
             }
-            prepared.push((level, at, cached));
+            prepared.push((level, at));
             if !completed {
               break;
             }
@@ -163,19 +162,18 @@ impl LedgerTileStore {
           Ok(())
         })();
         let res = prep_res.and_then(|()| {
-          let batch: Vec<TileWrite<'_>> = prepared.iter().rev().map(|(l, at, _)| TileWrite { level: *l, index: at.index, hashes: &at.hashes }).collect();
+          let batch: Vec<TileWrite<'_>> = prepared.iter().rev().map(|(l, at)| TileWrite { level: *l, index: at.index, hashes: &at.hashes }).collect();
           store.write_tiles(&batch)
         });
-        for (lvl_u8, mut at, cached) in prepared {
+        for (lvl_u8, at) in prepared {
           let lvl = usize::from(lvl_u8);
           if res.is_ok() {
             if active.len() <= lvl {
               active.resize_with(lvl + 1, || None);
             }
             active[lvl] = (at.hashes.len() != TILE_WIDTH).then_some(at);
-          } else if cached && let Some(slot) = active.get_mut(lvl) {
-            at.hashes.pop();
-            *slot = Some(at);
+          } else if let Some(slot) = active.get_mut(lvl) {
+            *slot = None;
           }
         }
         res
@@ -399,10 +397,7 @@ impl IntegrityLedger {
   }
 
   fn check_kind(&self, kind: &str) -> Result<(), IntegrityError> {
-    if kind.len() > self.limits.max_kind_bytes {
-      return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: kind.len() });
-    }
-    Ok(())
+    check_bounded_str(kind.len(), self.limits.max_kind_bytes, "ledger entry kind bytes", None)
   }
 
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {

@@ -1,10 +1,14 @@
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, encode_postcard_bounded};
 use crate::envelope::{SignedEnvelope, SignedEnvelopeRef, decode_signed_envelope_wire};
-use crate::error::{IntegrityError, check_digest, check_version, de_bounded_str, map_decode_err, ser_err};
+use crate::error::{IntegrityError, check_bounded_str, check_digest, check_version, de_bounded_str, map_decode_err, ser_err};
+use crate::fxhash::FxHashSet;
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::ledger::IntegrityLedger;
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof};
@@ -14,83 +18,78 @@ use crate::trust_store::{KeyRoles, TrustStore};
 pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
 pub const DEFAULT_LEDGER_ORIGIN: &str = "cordis:integrity:ledger";
 pub const MAX_LEDGER_ORIGIN_BYTES: usize = 256;
+pub const MAX_C2SP_WITNESS_COSIGNATURES: usize = 64;
 const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
 const LEDGER_CHECKPOINT_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
+const WITNESS_COSIGNATURE_CONTEXT: &[u8] = b"cordis:integrity:tlog-cosignature:v1";
 const LEDGER_CHECKPOINT_LABEL: &str = "ledger checkpoint";
 const C2SP_SIG_PREFIX: &str = "\u{2014} ";
 const C2SP_EXT_PREFIX: &str = "cordis ";
 const C2SP_KEY_HASH_LEN: usize = 4;
+const WITNESS_TIMESTAMP_LEN: usize = 8;
+const C2SP_COSIG_PAYLOAD_LEN: usize = C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN + ML_DSA_65_SIGNATURE_LEN;
 const MAX_C2SP_CANDIDATE_SIGNATURES: usize = 16;
-const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const B64_DEC: [u8; 256] = {
-  let mut t = [0xFFu8; 256];
-  let mut i = 0u8;
-  while i < 64 {
-    t[B64_ENC[i as usize] as usize] = i;
-    i += 1;
-  }
-  t
-};
+const MAX_C2SP_SIGNATURE_LINES: usize = 64;
 
-fn encode_base64_standard(bytes: &[u8]) -> String {
-  let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-  let (chunks, rem) = bytes.as_chunks::<3>();
-  for &[a, b, c] in chunks {
-    let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
-    out.extend_from_slice(&[B64_ENC[(n >> 18) as usize], B64_ENC[((n >> 12) & 63) as usize], B64_ENC[((n >> 6) & 63) as usize], B64_ENC[(n & 63) as usize]]);
-  }
-  if !rem.is_empty() {
-    let (a, b) = (u32::from(rem[0]), u32::from(*rem.get(1).unwrap_or(&0)));
-    let n = (a << 16) | (b << 8);
-    out.extend_from_slice(&[B64_ENC[(n >> 18) as usize], B64_ENC[((n >> 12) & 63) as usize], if rem.len() == 2 { B64_ENC[((n >> 6) & 63) as usize] } else { b'=' }, b'=']);
-  }
-  String::from_utf8(out).unwrap_or_default()
+/// C2SP `tlog-cosignature` v1 witness cosignature attached to a [`LedgerCheckpoint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessCosignature {
+  pub signer_name: String,
+  pub key_hash: [u8; C2SP_KEY_HASH_LEN],
+  pub timestamp: u64,
+  pub signature: MlDsa65Signature,
 }
 
-fn decode_base64_standard(s: &str) -> Result<Vec<u8>, &'static str> {
-  let b = s.as_bytes();
-  if !b.len().is_multiple_of(4) {
-    return Err("invalid base64 length");
+impl WitnessCosignature {
+  /// Formats the canonical C2SP `tlog-cosignature` v1 message:
+  /// `cosignature/v1\ntime <timestamp>\n<checkpoint_body>`.
+  pub fn signing_message(timestamp: u64, checkpoint_body: &str) -> String {
+    format!("cosignature/v1\ntime {timestamp}\n{checkpoint_body}")
   }
-  let mut out = Vec::with_capacity((b.len() / 4) * 3);
-  let chunks = b.as_chunks::<4>().0;
-  for (idx, &[c0, c1, c2, c3]) in chunks.iter().enumerate() {
-    let is_last = idx + 1 == chunks.len();
-    let (v0, v1) = (B64_DEC[c0 as usize], B64_DEC[c1 as usize]);
-    if (v0 | v1) >= 64 {
-      return Err("invalid base64 byte");
-    }
-    out.push((v0 << 2) | (v1 >> 4));
-    if c2 == b'=' {
-      if !is_last || c3 != b'=' {
-        return Err("invalid base64 padding");
+
+  fn sign_with(sk: &MlDsa65SecretKey, signer_name: impl Into<String>, timestamp: u64, checkpoint: &LedgerCheckpoint, deterministic: bool) -> Result<Self, IntegrityError> {
+    let signer_name = signer_name.into();
+    validate_c2sp_signer_name(&signer_name)?;
+    let body = checkpoint.to_c2sp_body()?;
+    let msg = Self::signing_message(timestamp, &body);
+    let signature = if deterministic {
+      sk.sign_deterministic(msg.as_bytes(), WITNESS_COSIGNATURE_CONTEXT)?
+    } else {
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        sk.sign(msg.as_bytes(), WITNESS_COSIGNATURE_CONTEXT)?
       }
-      if (v1 & 0x0F) != 0 {
-        return Err("non-canonical base64 trailing bits");
+      #[cfg(target_arch = "wasm32")]
+      {
+        sk.sign_deterministic(msg.as_bytes(), WITNESS_COSIGNATURE_CONTEXT)?
       }
-      continue;
-    }
-    let v2 = B64_DEC[c2 as usize];
-    if v2 >= 64 {
-      return Err("invalid base64 byte");
-    }
-    out.push((v1 << 4) | (v2 >> 2));
-    if c3 == b'=' {
-      if !is_last {
-        return Err("invalid base64 padding");
-      }
-      if (v2 & 0x03) != 0 {
-        return Err("non-canonical base64 trailing bits");
-      }
-      continue;
-    }
-    let v3 = B64_DEC[c3 as usize];
-    if v3 >= 64 {
-      return Err("invalid base64 byte");
-    }
-    out.push((v2 << 6) | v3);
+    };
+    let key_id = sk.key_id();
+    let b = key_id.as_bytes();
+    Ok(Self { signer_name, key_hash: [b[0], b[1], b[2], b[3]], timestamp, signature })
   }
-  Ok(out)
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sign(sk: &MlDsa65SecretKey, signer_name: impl Into<String>, timestamp: u64, checkpoint: &LedgerCheckpoint) -> Result<Self, IntegrityError> {
+    Self::sign_with(sk, signer_name, timestamp, checkpoint, false)
+  }
+
+  pub fn sign_deterministic(sk: &MlDsa65SecretKey, signer_name: impl Into<String>, timestamp: u64, checkpoint: &LedgerCheckpoint) -> Result<Self, IntegrityError> {
+    Self::sign_with(sk, signer_name, timestamp, checkpoint, true)
+  }
+
+  fn verify_body(&self, pk: &MlDsa65PublicKey, checkpoint_body: &str) -> Result<(), IntegrityError> {
+    if pk.key_id().as_bytes()[..C2SP_KEY_HASH_LEN] != self.key_hash {
+      return Err(IntegrityError::VerificationFailed);
+    }
+    let msg = Self::signing_message(self.timestamp, checkpoint_body);
+    pk.verify_strict(msg.as_bytes(), &self.signature, WITNESS_COSIGNATURE_CONTEXT)
+  }
+
+  pub fn verify(&self, pk: &MlDsa65PublicKey, checkpoint: &LedgerCheckpoint) -> Result<(), IntegrityError> {
+    let body = checkpoint.to_c2sp_body()?;
+    self.verify_body(pk, &body)
+  }
 }
 
 /// Verification key source for [`VerifyPolicy`].
@@ -106,14 +105,34 @@ pub struct VerifyPolicy<'a> {
   pub origin: &'a str,
   pub key: VerifyKey<'a>,
   pub now_unix_secs: Option<u64>,
+  pub min_witnesses: usize,
+  pub witness_store: Option<&'a TrustStore>,
+  pub max_witness_past_skew_secs: Option<u64>,
+  pub max_witness_future_skew_secs: Option<u64>,
 }
 
 impl<'a> VerifyPolicy<'a> {
   pub const fn with_public_key(pk: &'a MlDsa65PublicKey) -> Self {
-    Self { origin: DEFAULT_LEDGER_ORIGIN, key: VerifyKey::PublicKey(pk), now_unix_secs: None }
+    Self {
+      origin: DEFAULT_LEDGER_ORIGIN,
+      key: VerifyKey::PublicKey(pk),
+      now_unix_secs: None,
+      min_witnesses: 0,
+      witness_store: None,
+      max_witness_past_skew_secs: None,
+      max_witness_future_skew_secs: None,
+    }
   }
   pub const fn with_trust_store(store: &'a TrustStore) -> Self {
-    Self { origin: DEFAULT_LEDGER_ORIGIN, key: VerifyKey::TrustStore(store), now_unix_secs: None }
+    Self {
+      origin: DEFAULT_LEDGER_ORIGIN,
+      key: VerifyKey::TrustStore(store),
+      now_unix_secs: None,
+      min_witnesses: 0,
+      witness_store: None,
+      max_witness_past_skew_secs: None,
+      max_witness_future_skew_secs: None,
+    }
   }
   pub const fn with_origin(mut self, origin: &'a str) -> Self {
     self.origin = origin;
@@ -123,28 +142,49 @@ impl<'a> VerifyPolicy<'a> {
     self.now_unix_secs = Some(now_unix_secs);
     self
   }
+  pub const fn with_min_witnesses(mut self, min_witnesses: usize) -> Self {
+    self.min_witnesses = min_witnesses;
+    self
+  }
+  pub const fn with_witness_store(mut self, store: &'a TrustStore) -> Self {
+    self.witness_store = Some(store);
+    self
+  }
+  pub const fn with_max_witness_past_skew_secs(mut self, secs: u64) -> Self {
+    self.max_witness_past_skew_secs = Some(secs);
+    self
+  }
+  pub const fn with_max_witness_future_skew_secs(mut self, secs: u64) -> Self {
+    self.max_witness_future_skew_secs = Some(secs);
+    self
+  }
+  pub const fn with_max_witness_skew_secs(mut self, secs: u64) -> Self {
+    self.max_witness_past_skew_secs = Some(secs);
+    self.max_witness_future_skew_secs = Some(secs);
+    self
+  }
+  fn resolve_now(&self) -> Result<u64, IntegrityError> {
+    match self.now_unix_secs {
+      Some(ts) => Ok(ts),
+      None => current_unix_secs("VerifyPolicy::at"),
+    }
+  }
   fn resolve_key(&self, key_id: &Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
     match self.key {
       VerifyKey::PublicKey(pk) => (*key_id == pk.key_id()).then_some(pk).ok_or(IntegrityError::VerificationFailed),
-      VerifyKey::TrustStore(store) => {
-        let now = match self.now_unix_secs {
-          Some(ts) => ts,
-          None => current_unix_secs("VerifyPolicy::at")?,
-        };
-        store.resolve_key_for_role_at(key_id, KeyRoles::CHECKPOINT, now)
-      }
+      VerifyKey::TrustStore(store) => store.resolve_key_for_role_at(key_id, KeyRoles::CHECKPOINT, self.resolve_now()?),
     }
+  }
+  fn resolved_witness_store(&self) -> Option<&'a TrustStore> {
+    self.witness_store.or(match self.key {
+      VerifyKey::TrustStore(store) => Some(store),
+      VerifyKey::PublicKey(_) => None,
+    })
   }
 }
 
 fn validate_origin_len(len: usize) -> Result<(), IntegrityError> {
-  if len == 0 {
-    return Err(IntegrityError::Serialization("ledger checkpoint origin cannot be empty".into()));
-  }
-  if len > MAX_LEDGER_ORIGIN_BYTES {
-    return Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: len });
-  }
-  Ok(())
+  check_bounded_str(len, MAX_LEDGER_ORIGIN_BYTES, "ledger checkpoint origin bytes", Some("ledger checkpoint origin cannot be empty"))
 }
 
 fn validate_c2sp_origin(origin: &str) -> Result<(), IntegrityError> {
@@ -156,12 +196,7 @@ fn validate_c2sp_origin(origin: &str) -> Result<(), IntegrityError> {
 }
 
 fn validate_c2sp_signer_name(signer_name: &str) -> Result<(), IntegrityError> {
-  if signer_name.is_empty() {
-    return Err(ser_err("C2SP signer name cannot be empty"));
-  }
-  if signer_name.len() > MAX_LEDGER_ORIGIN_BYTES {
-    return Err(IntegrityError::LimitExceeded { kind: "C2SP signer name bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: signer_name.len() });
-  }
+  check_bounded_str(signer_name.len(), MAX_LEDGER_ORIGIN_BYTES, "C2SP signer name bytes", Some("C2SP signer name cannot be empty"))?;
   if signer_name.chars().any(|c| c.is_whitespace() || c.is_control() || c == '+') {
     return Err(ser_err("C2SP signer name must not contain whitespace, control characters, or '+'"));
   }
@@ -221,9 +256,11 @@ pub struct LedgerCheckpoint {
   pub key_id: Blake3Hash,
   pub signature: MlDsa65Signature,
   candidate_signatures: Vec<MlDsa65Signature>,
+  cosignatures: Vec<WitnessCosignature>,
 }
 impl Serialize for LedgerCheckpoint {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    self.ensure_normalized().map_err(serde::ser::Error::custom)?;
     SignedEnvelopeRef {
       version: self.version,
       key_id: &self.key_id,
@@ -261,7 +298,36 @@ impl LedgerCheckpoint {
       key_id: env.key_id,
       signature: env.signature,
       candidate_signatures: Vec::new(),
+      cosignatures: Vec::new(),
     }
+  }
+  fn ensure_normalized(&self) -> Result<(), IntegrityError> {
+    if !self.candidate_signatures.is_empty() {
+      return Err(ser_err("cannot serialize unnormalized ledger checkpoint with unresolved candidate signatures; call verify_and_normalize first"));
+    }
+    Ok(())
+  }
+  pub fn cosignatures(&self) -> &[WitnessCosignature] {
+    &self.cosignatures
+  }
+  pub fn add_cosignature(&mut self, cosig: WitnessCosignature) -> Result<(), IntegrityError> {
+    validate_c2sp_signer_name(&cosig.signer_name)?;
+    if self.cosignatures.len() >= MAX_C2SP_WITNESS_COSIGNATURES {
+      return Err(IntegrityError::LimitExceeded { kind: "C2SP witness cosignatures", limit: MAX_C2SP_WITNESS_COSIGNATURES, actual: self.cosignatures.len() + 1 });
+    }
+    self.cosignatures.push(cosig);
+    Ok(())
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn cosign(&mut self, sk: &MlDsa65SecretKey, signer_name: impl Into<String>, timestamp: u64) -> Result<&WitnessCosignature, IntegrityError> {
+    let cosig = WitnessCosignature::sign(sk, signer_name, timestamp, self)?;
+    self.add_cosignature(cosig)?;
+    Ok(&self.cosignatures[self.cosignatures.len() - 1])
+  }
+  pub fn cosign_deterministic(&mut self, sk: &MlDsa65SecretKey, signer_name: impl Into<String>, timestamp: u64) -> Result<&WitnessCosignature, IntegrityError> {
+    let cosig = WitnessCosignature::sign_deterministic(sk, signer_name, timestamp, self)?;
+    self.add_cosignature(cosig)?;
+    Ok(&self.cosignatures[self.cosignatures.len() - 1])
   }
   fn check_origin(&self, expected_origin: &str) -> Result<(), IntegrityError> {
     validate_origin_len(expected_origin.len())?;
@@ -271,6 +337,7 @@ impl LedgerCheckpoint {
     Ok(())
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+    self.ensure_normalized()?;
     validate_origin_len(self.origin.len())?;
     encode_postcard_bounded(self, DEFAULT_MAX_POSTCARD_BYTES).map_err(|e| map_decode_err(e, "postcard bytes", LEDGER_CHECKPOINT_LABEL))
   }
@@ -289,17 +356,29 @@ impl LedgerCheckpoint {
   pub fn to_c2sp_body(&self) -> Result<String, IntegrityError> {
     validate_c2sp_origin(&self.origin)?;
     check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    let root_b64 = encode_base64_standard(self.merkle_root.as_bytes());
+    let root_b64 = BASE64_STANDARD.encode(self.merkle_root.as_bytes());
     Ok(format!("{}\n{}\n{}\n{}v={} head={} key={}\n", self.origin, self.entry_count, root_b64, C2SP_EXT_PREFIX, self.version, self.head_hash.to_hex(), self.key_id.to_hex()))
   }
   pub fn to_c2sp_note(&self, signer_name: &str) -> Result<String, IntegrityError> {
+    self.ensure_normalized()?;
     validate_c2sp_signer_name(signer_name)?;
     let body = self.to_c2sp_body()?;
     let mut raw_sig = [0u8; C2SP_KEY_HASH_LEN + ML_DSA_65_SIGNATURE_LEN];
     raw_sig[..C2SP_KEY_HASH_LEN].copy_from_slice(&self.key_id.as_bytes()[..C2SP_KEY_HASH_LEN]);
     raw_sig[C2SP_KEY_HASH_LEN..].copy_from_slice(self.signature.as_slice());
-    let sig_b64 = encode_base64_standard(&raw_sig);
-    let note = format!("{body}\n{C2SP_SIG_PREFIX}{signer_name} {sig_b64}\n");
+    let sig_b64 = BASE64_STANDARD.encode(raw_sig);
+    let mut note = format!("{body}\n{C2SP_SIG_PREFIX}{signer_name} {sig_b64}\n");
+    if !self.cosignatures.is_empty() {
+      let mut raw_cosig = [0u8; C2SP_COSIG_PAYLOAD_LEN];
+      for cosig in &self.cosignatures {
+        validate_c2sp_signer_name(&cosig.signer_name)?;
+        raw_cosig[..C2SP_KEY_HASH_LEN].copy_from_slice(&cosig.key_hash);
+        raw_cosig[C2SP_KEY_HASH_LEN..C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN].copy_from_slice(&cosig.timestamp.to_be_bytes());
+        raw_cosig[C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN..].copy_from_slice(cosig.signature.as_slice());
+        let cosig_b64 = BASE64_STANDARD.encode(raw_cosig);
+        let _ = writeln!(note, "{C2SP_SIG_PREFIX}{} {cosig_b64}", cosig.signer_name);
+      }
+    }
     if note.len() > DEFAULT_MAX_POSTCARD_BYTES {
       return Err(IntegrityError::LimitExceeded { kind: "C2SP signed note bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: note.len() });
     }
@@ -319,7 +398,7 @@ impl LedgerCheckpoint {
     let count_str = lines.next().ok_or_else(|| ser_err("C2SP checkpoint missing tree size line"))?;
     let entry_count = parse_canonical_u64(count_str, "tree size")?;
     let root_b64 = lines.next().ok_or_else(|| ser_err("C2SP checkpoint missing root hash line"))?;
-    let root_bytes = decode_base64_standard(root_b64).map_err(|e| ser_err(format!("invalid C2SP root hash base64: {e}")))?;
+    let root_bytes = BASE64_STANDARD.decode(root_b64).map_err(|e| ser_err(format!("invalid C2SP root hash base64: {e}")))?;
     let merkle_root = Blake3Hash::try_from_slice(&root_bytes)?;
 
     let mut ext: Option<(u16, Blake3Hash, Blake3Hash)> = None;
@@ -344,19 +423,33 @@ impl LedgerCheckpoint {
     }
     let expected_key_hash = &key_id.as_bytes()[..C2SP_KEY_HASH_LEN];
     let mut candidates: Vec<MlDsa65Signature> = Vec::new();
+    let mut cosignatures: Vec<WitnessCosignature> = Vec::new();
     let mut first_len_err: Option<IntegrityError> = None;
+    let mut line_count = 0usize;
     for sig_line in sig_block.split('\n') {
+      line_count += 1;
+      if line_count > MAX_C2SP_SIGNATURE_LINES {
+        return Err(IntegrityError::LimitExceeded { kind: "C2SP signature lines", limit: MAX_C2SP_SIGNATURE_LINES, actual: line_count });
+      }
       let rest = sig_line.strip_prefix(C2SP_SIG_PREFIX).ok_or_else(|| ser_err("C2SP signature line missing em-dash prefix"))?;
       let (signer_name, sig_b64) = rest.split_once(' ').ok_or_else(|| ser_err("C2SP signature line missing space after signer name"))?;
       validate_c2sp_signer_name(signer_name)?;
       if sig_b64.is_empty() {
         return Err(ser_err("C2SP signature line missing base64 payload"));
       }
-      let decoded = decode_base64_standard(sig_b64).map_err(|e| ser_err(format!("invalid C2SP signature base64: {e}")))?;
+      let decoded = BASE64_STANDARD.decode(sig_b64).map_err(|e| ser_err(format!("invalid C2SP signature base64: {e}")))?;
       if decoded.len() < C2SP_KEY_HASH_LEN {
         return Err(ser_err("C2SP signature payload truncated before 4-byte key hash"));
       }
-      if &decoded[..C2SP_KEY_HASH_LEN] == expected_key_hash {
+      if decoded.len() == C2SP_COSIG_PAYLOAD_LEN {
+        if cosignatures.len() >= MAX_C2SP_WITNESS_COSIGNATURES {
+          return Err(IntegrityError::LimitExceeded { kind: "C2SP witness cosignatures", limit: MAX_C2SP_WITNESS_COSIGNATURES, actual: cosignatures.len() + 1 });
+        }
+        let key_hash = [decoded[0], decoded[1], decoded[2], decoded[3]];
+        let timestamp = u64::from_be_bytes([decoded[4], decoded[5], decoded[6], decoded[7], decoded[8], decoded[9], decoded[10], decoded[11]]);
+        let signature = MlDsa65Signature::try_from_slice(&decoded[C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN..])?;
+        cosignatures.push(WitnessCosignature { signer_name: signer_name.to_owned(), key_hash, timestamp, signature });
+      } else if &decoded[..C2SP_KEY_HASH_LEN] == expected_key_hash {
         match MlDsa65Signature::try_from_slice(&decoded[C2SP_KEY_HASH_LEN..]) {
           Ok(sig) => {
             if !candidates.contains(&sig) {
@@ -378,13 +471,21 @@ impl LedgerCheckpoint {
       None => return Err(first_len_err.unwrap_or_else(|| ser_err("C2SP signed note missing signature matching checkpoint key_id"))),
     };
     let candidate_signatures = iter.collect();
-    Ok(Self { version, origin: origin.to_owned(), entry_count, head_hash, merkle_root, key_id, signature, candidate_signatures })
+    Ok(Self { version, origin: origin.to_owned(), entry_count, head_hash, merkle_root, key_id, signature, candidate_signatures, cosignatures })
+  }
+  pub fn verify_and_normalize(&mut self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
+    let pk = self.resolve_verified_key(policy)?;
+    let matched_candidate_idx = self.find_verified_signature_index(pk)?;
+    self.verify_witnesses(policy)?;
+    if let Some(idx) = matched_candidate_idx {
+      self.signature = self.candidate_signatures.swap_remove(idx);
+    }
+    self.candidate_signatures.clear();
+    Ok(())
   }
   pub fn from_c2sp_note_verified(text: &str, policy: &VerifyPolicy<'_>) -> Result<Self, IntegrityError> {
     let mut cp = Self::from_c2sp_note(text)?;
-    let pk = cp.resolve_verified_key(policy)?;
-    cp.signature = cp.find_verified_signature(pk)?.clone();
-    cp.candidate_signatures.clear();
+    cp.verify_and_normalize(policy)?;
     Ok(cp)
   }
   #[inline]
@@ -393,16 +494,58 @@ impl LedgerCheckpoint {
     self.check_origin(policy.origin)?;
     policy.resolve_key(&self.key_id)
   }
-  fn find_verified_signature(&self, pk: &MlDsa65PublicKey) -> Result<&MlDsa65Signature, IntegrityError> {
+  fn find_verified_signature_index(&self, pk: &MlDsa65PublicKey) -> Result<Option<usize>, IntegrityError> {
     validate_origin_len(self.origin.len())?;
     let digest = Self::signing_payload_with_merkle_root(self.version, &self.origin, self.entry_count, &self.head_hash, &self.merkle_root, &self.key_id);
-    core::iter::once(&self.signature)
-      .chain(self.candidate_signatures.iter())
-      .find(|sig| pk.verify_strict(digest.as_bytes(), sig, LEDGER_CHECKPOINT_CONTEXT).is_ok())
-      .ok_or(IntegrityError::VerificationFailed)
+    if pk.verify_strict(digest.as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT).is_ok() {
+      return Ok(None);
+    }
+    self.candidate_signatures.iter().position(|sig| pk.verify_strict(digest.as_bytes(), sig, LEDGER_CHECKPOINT_CONTEXT).is_ok()).map(Some).ok_or(IntegrityError::VerificationFailed)
+  }
+  fn verify_witnesses(&self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
+    if policy.min_witnesses == 0 {
+      return Ok(());
+    }
+    let store = policy.resolved_witness_store().ok_or(IntegrityError::VerificationFailed)?;
+    let now = policy.resolve_now()?;
+    let body = self.to_c2sp_body()?;
+    let mut seen: FxHashSet<Blake3Hash> = FxHashSet::default();
+    let mut first_err: Option<IntegrityError> = None;
+    for cosig in &self.cosignatures {
+      let candidates = store.key_ids_by_prefix(cosig.key_hash);
+      for key_id in candidates {
+        match store.resolve_key_for_role_at(key_id, KeyRoles::WITNESS, now) {
+          Ok(pk) => {
+            if let Some(max_past) = policy.max_witness_past_skew_secs
+              && cosig.timestamp < now.saturating_sub(max_past)
+            {
+              continue;
+            }
+            if let Some(max_future) = policy.max_witness_future_skew_secs
+              && cosig.timestamp > now.saturating_add(max_future)
+            {
+              continue;
+            }
+            if cosig.verify_body(pk, &body).is_ok() {
+              seen.insert(*key_id);
+              break;
+            }
+          }
+          Err(err) => {
+            first_err.get_or_insert(err);
+          }
+        }
+      }
+      if seen.len() >= policy.min_witnesses {
+        return Ok(());
+      }
+    }
+    Err(first_err.unwrap_or(IntegrityError::VerificationFailed))
   }
   pub fn verify(&self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
-    self.find_verified_signature(self.resolve_verified_key(policy)?).map(|_| ())
+    let pk = self.resolve_verified_key(policy)?;
+    self.find_verified_signature_index(pk)?;
+    self.verify_witnesses(policy)
   }
   pub fn verify_inclusion(&self, proof: &MerkleInclusionProof, entry_hash: &Blake3Hash) -> Result<(), IntegrityError> {
     if proof.tree_size != self.entry_count {
@@ -463,7 +606,8 @@ impl IntegrityLedger {
     check_digest("ledger checkpoint merkle root", cp.merkle_root, self.merkle_root())?;
     let pk = policy.resolve_key(&cp.key_id)?;
     self.ensure_verified()?;
-    cp.find_verified_signature(pk).map(|_| ())
+    cp.find_verified_signature_index(pk)?;
+    cp.verify_witnesses(policy)
   }
   fn verify_prefix_with_root(&self, cp: &LedgerCheckpoint) -> Result<(), IntegrityError> {
     self.verify_prefix(cp.entry_count, &cp.head_hash)?;
@@ -473,7 +617,8 @@ impl IntegrityLedger {
   pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     let pk = earlier.resolve_verified_key(policy)?;
     self.verify_prefix_with_root(earlier)?;
-    earlier.find_verified_signature(pk).map(|_| ())
+    earlier.find_verified_signature_index(pk)?;
+    earlier.verify_witnesses(policy)
   }
   pub fn verify_checkpoint_continuity(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     let (earlier_pk, newer_pk) = (earlier.resolve_verified_key(policy)?, newer.resolve_verified_key(policy)?);
@@ -485,7 +630,9 @@ impl IntegrityLedger {
     }
     self.verify_prefix_with_root(earlier)?;
     self.verify_prefix_with_root(newer)?;
-    earlier.find_verified_signature(earlier_pk)?;
-    newer.find_verified_signature(newer_pk).map(|_| ())
+    earlier.find_verified_signature_index(earlier_pk)?;
+    earlier.verify_witnesses(policy)?;
+    newer.find_verified_signature_index(newer_pk)?;
+    newer.verify_witnesses(policy)
   }
 }
