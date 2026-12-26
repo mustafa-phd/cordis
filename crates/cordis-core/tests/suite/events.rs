@@ -6860,26 +6860,27 @@ fn max_listeners_guard_hook_wildcards_and_priority_preservation() {
     assert_eq!(ws[0].fiber_name, "root");
   }
 
-  // Disposing one listener drops count to 2; adding one more brings count back to 3 and warns again.
+  // Disposing one listener drops count to 2; oscillating 2 <-> 3 does not spam duplicate warnings.
   handles.pop().unwrap().dispose_sync().unwrap();
   let d_extra = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
-  assert_eq!(warnings.lock().unwrap().len(), 2);
+  assert_eq!(warnings.lock().unwrap().len(), 1);
   d_extra.dispose_sync().unwrap();
 
   // Wildcard patterns are also guarded per pattern.
   let _w1 = root.on_pattern_default("warn/*", |_| Ok(())).unwrap();
   let _w2 = root.on_pattern_default("warn/*", |_| Ok(())).unwrap();
-  assert_eq!(warnings.lock().unwrap().len(), 2);
+  assert_eq!(warnings.lock().unwrap().len(), 1);
   let _w3 = root.on_pattern_default("warn/*", |_| Ok(())).unwrap();
   {
     let ws = warnings.lock().unwrap();
-    assert_eq!(ws.len(), 3);
-    assert_eq!(ws[2].event, "warn/*");
-    assert_eq!(ws[2].count, 3);
+    assert_eq!(ws.len(), 2);
+    assert_eq!(ws[1].event, "warn/*");
+    assert_eq!(ws[1].count, 3);
   }
 
-  // Panicking diagnostic hook does not break listener registration.
+  // Panicking diagnostic hook does not break listener registration (lowering cap arms a fresh warning).
   root.set_max_listeners_hook(|_| panic!("diagnostic hook boom"));
+  root.set_max_listeners(1);
   let _d_after_panic = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
   assert_eq!(root.listener_count_of::<Ping>(), 3);
 
@@ -7134,12 +7135,22 @@ fn max_listeners_warns_once_per_crossing_and_resets_when_below_limit() {
   assert_eq!(warnings.lock().unwrap().len(), 1);
   assert_eq!(warnings.lock().unwrap()[0].count, 4);
 
-  // Drop back to 3 (<= max), then cross again -> warns once more.
+  // Threshold churn oscillating between max (3) and max+1 (4+) does not spam duplicate warnings.
   for h in handles.drain(3..) {
     h.dispose_sync().unwrap();
   }
   assert_eq!(root.listener_count_of::<FloodEv>(), 3);
   for _ in 0..10 {
+    handles.push(root.on_default::<FloodEv, _>(|_| Ok(())).unwrap());
+  }
+  assert_eq!(warnings.lock().unwrap().len(), 1);
+
+  // Draining the bucket completely to 0 resets warning state so a fresh breach warns once.
+  for h in handles.drain(..) {
+    h.dispose_sync().unwrap();
+  }
+  assert_eq!(root.listener_count_of::<FloodEv>(), 0);
+  for _ in 0..4 {
     handles.push(root.on_default::<FloodEv, _>(|_| Ok(())).unwrap());
   }
   assert_eq!(warnings.lock().unwrap().len(), 2);
@@ -7342,4 +7353,404 @@ fn emit_sync_slow_respects_scoped_single_listener_with_and_without_wildcards() {
 
   sibling_a.emit::<ScopedSyncEv>(&5).unwrap();
   assert_eq!(hits.load(Ordering::SeqCst), 12);
+}
+
+#[test]
+fn p0_scoped_sync_and_mut_isolation_across_repeated_emits_and_wildcards() {
+  cordis_core::event_key!(P0Sync => "p0.iso.sync", u32);
+  cordis_core::event_key!(P0Mut => "p0.iso.mut", MutSyncMode, Vec<u32>);
+
+  let root = Context::new();
+  let child_a = root.with_child_scope();
+  let child_b = root.with_child_scope();
+  let sync_hits = Arc::new(AtomicUsize::new(0));
+  let mut_hits = Arc::new(AtomicUsize::new(0));
+  let wild_hits = Arc::new(AtomicUsize::new(0));
+
+  let sh = Arc::clone(&sync_hits);
+  let _d1 = child_a
+    .on_default::<P0Sync, _>(move |_| {
+      sh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let mh = Arc::clone(&mut_hits);
+  let _d2 = child_a
+    .on_mut_default::<P0Mut, _>(move |p, _| {
+      mh.fetch_add(1, Ordering::SeqCst);
+      p.push(1);
+      Ok(())
+    })
+    .unwrap();
+
+  let mut buf = Vec::new();
+  // 1st, 2nd, ..., 20th emits on root and sibling must never hit child_a's listeners.
+  for i in 0..20_u32 {
+    root.emit::<P0Sync>(&i).unwrap();
+    child_b.emit::<P0Sync>(&i).unwrap();
+    root.emit_mut::<P0Mut>(&mut buf).unwrap();
+    child_b.emit_mut::<P0Mut>(&mut buf).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 0);
+  assert!(buf.is_empty());
+
+  // Emits on child_a itself succeed across repeated calls, and root/sibling still never hit afterward.
+  for i in 0..10_u32 {
+    child_a.emit::<P0Sync>(&i).unwrap();
+    child_a.emit_mut::<P0Mut>(&mut buf).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 10);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 10);
+
+  for i in 0..10_u32 {
+    root.emit::<P0Sync>(&i).unwrap();
+    child_b.emit::<P0Sync>(&i).unwrap();
+    root.emit_mut::<P0Mut>(&mut buf).unwrap();
+    child_b.emit_mut::<P0Mut>(&mut buf).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 10);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 10);
+
+  // Scoped matching wildcard on child_a also stays isolated from root and child_b across repeated emits.
+  let wh = Arc::clone(&wild_hits);
+  let _dw = child_a
+    .on_pattern_default("p0.iso.*", move |_| {
+      wh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  for i in 0..15_u32 {
+    root.emit::<P0Sync>(&i).unwrap();
+    child_b.emit::<P0Sync>(&i).unwrap();
+    root.emit_mut::<P0Mut>(&mut buf).unwrap();
+    child_b.emit_mut::<P0Mut>(&mut buf).unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 10);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 10);
+  assert_eq!(wild_hits.load(Ordering::SeqCst), 0);
+
+  child_a.emit::<P0Sync>(&1).unwrap();
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 11);
+  assert_eq!(wild_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn p1_temp_context_clone_drop_does_not_thrash_tls_and_cross_thread_disposal_releases_closure() {
+  cordis_core::event_key!(P1EvA => "p1.tls.ev_a", u32);
+  cordis_core::event_key!(P1EvB => "p1.tls.ev_b", u32);
+
+  // (a) Dropping temporary Context clones does not clear hot TLS or break delivery;
+  //     disposing listener on thread A after thread B emitted releases the closure cleanly.
+  let root = Context::new();
+  let token = Arc::new(42_u64);
+  let weak_token = Arc::downgrade(&token);
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h = Arc::clone(&hits);
+  let sub = root
+    .on_default::<P1EvA, _>(move |_| {
+      let _keep = &token;
+      h.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _sub_b = root.on_default::<P1EvB, _>(|_| Ok(())).unwrap();
+
+  // Drop many temporary clones between emits.
+  for _ in 0..16 {
+    let tmp = root.clone();
+    tmp.emit::<P1EvA>(&1).unwrap();
+    drop(tmp);
+  }
+  assert_eq!(hits.load(Ordering::SeqCst), 16);
+
+  // Worker thread B warms up TLS for P1EvA, then waits for thread A to dispose `sub`, then emits P1EvA again.
+  let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
+  let (tx_go, rx_go) = std::sync::mpsc::channel::<()>();
+  let worker_ctx = root.clone();
+  let worker = std::thread::spawn(move || {
+    for _ in 0..8 {
+      worker_ctx.emit::<P1EvA>(&1).unwrap();
+    }
+    tx_ready.send(()).unwrap();
+    rx_go.recv().unwrap();
+    // Emit on P1EvA (now empty) — must evict stale TLS slot on this worker thread.
+    worker_ctx.emit::<P1EvA>(&1).unwrap();
+  });
+
+  rx_ready.recv().unwrap();
+  sub.dispose_sync().unwrap();
+  tx_go.send(()).unwrap();
+  worker.join().unwrap();
+
+  assert_eq!(weak_token.strong_count(), 0, "disposed listener closure must not be retained by worker TLS");
+
+  // (b) Dead bus eviction: thread B warms TLS on bus1, bus1 is dropped on thread A,
+  //     thread B emits on bus2 -> bus1's dead TLS slot is evicted and closure is released.
+  let bus1 = Context::new();
+  let dead_tok = Arc::new(99_u64);
+  let weak_dead = Arc::downgrade(&dead_tok);
+  let d_dead = bus1
+    .on_default::<P1EvA, _>(move |_| {
+      let _keep = &dead_tok;
+      Ok(())
+    })
+    .unwrap();
+  drop(d_dead);
+
+  let (tx_r2, rx_r2) = std::sync::mpsc::channel::<()>();
+  let (tx_g2, rx_g2) = std::sync::mpsc::channel::<()>();
+  let bus1_worker = bus1.clone();
+  let bus2 = Context::new();
+  let _d_b2 = bus2.on_default::<P1EvB, _>(|_| Ok(())).unwrap();
+  let bus2_worker = bus2.clone();
+  let worker2 = std::thread::spawn(move || {
+    for _ in 0..8 {
+      bus1_worker.emit::<P1EvA>(&1).unwrap();
+    }
+    drop(bus1_worker);
+    tx_r2.send(()).unwrap();
+    rx_g2.recv().unwrap();
+    for _ in 0..8 {
+      bus2_worker.emit::<P1EvB>(&1).unwrap();
+    }
+  });
+
+  rx_r2.recv().unwrap();
+  drop(bus1);
+  tx_g2.send(()).unwrap();
+  worker2.join().unwrap();
+
+  assert_eq!(weak_dead.strong_count(), 0, "dead bus TLS slot must be evicted when worker emits on another bus");
+}
+
+#[test]
+fn p1_reentrant_disposal_preserves_cross_bus_tls_purge_mask() {
+  cordis_core::event_key!(ReEvA => "p1.reentrant.a", u32);
+  cordis_core::event_key!(ReEvB => "p1.reentrant.b", u32);
+
+  let bus_a = Context::new();
+  let bus_b = Context::new();
+
+  let tok_b = Arc::new(77_u64);
+  let weak_b = Arc::downgrade(&tok_b);
+  let disp_b = bus_b
+    .on_default::<ReEvB, _>(move |_| {
+      let _keep = &tok_b;
+      Ok(())
+    })
+    .unwrap();
+
+  // Warm up Bus B's TLS slot on this thread.
+  for _ in 0..8 {
+    bus_b.emit::<ReEvB>(&1).unwrap();
+  }
+
+  // Register a Bus A listener that disposes Bus B's listener while Bus A's emit holds EVENT_TLS_CACHE borrowed.
+  let disp_slot = Arc::new(Mutex::new(Some(disp_b)));
+  let ds = Arc::clone(&disp_slot);
+  let _disp_a = bus_a
+    .on_default::<ReEvA, _>(move |_| {
+      if let Some(d) = ds.lock().unwrap().take() {
+        d.dispose_sync().unwrap();
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  // Warm up Bus A's TLS slot so Bus A hits the TLS-borrowed fast path, then emit (triggering re-entrant Bus B disposal).
+  for _ in 0..8 {
+    bus_a.emit::<ReEvA>(&1).unwrap();
+  }
+
+  // Bus A's emit must have flushed Bus B's bit from purge_mask on exit, releasing Bus B's cached snapshot & closure.
+  assert_eq!(weak_b.strong_count(), 0, "re-entrant disposal of Bus B during Bus A emit must flush Bus B from TLS");
+}
+
+#[test]
+fn p2_scoped_trace_session_isolation_and_truncation_reporting() {
+  cordis_core::event_key!(TrEvA => "p2.trace.a", u32);
+  cordis_core::event_key!(TrEvB => "p2.trace.b", u32);
+
+  let root = Context::new();
+  let child_a = root.with_child_scope();
+  let child_b = root.with_child_scope();
+
+  let _da = child_a.on_default::<TrEvA, _>(|_| Ok(())).unwrap();
+  let _db = child_b.on_default::<TrEvB, _>(|_| Ok(())).unwrap();
+
+  let sess_a = child_a.trace_events();
+  let sess_root = root.trace_events();
+
+  child_a.emit::<TrEvA>(&1).unwrap();
+  child_b.emit::<TrEvB>(&2).unwrap();
+
+  let rep_a = sess_a.finish();
+  assert_eq!(rep_a.dispatches.len(), 1);
+  assert_eq!(rep_a.dispatches[0].event, TrEvA::NAME);
+  assert!(rep_a.not_called.is_empty(), "sibling child_b listener must not leak into child_a not_called");
+  assert_eq!(rep_a.dropped_dispatches, 0);
+  assert!(!rep_a.is_truncated());
+
+  let rep_root = sess_root.finish();
+  assert_eq!(rep_root.dispatches.len(), 2);
+
+  // Truncation reporting when ring buffer overflows.
+  root.set_event_trace_limit(2);
+  let sess_trunc = root.trace_events();
+  for i in 0..5_u32 {
+    child_a.emit::<TrEvA>(&i).unwrap();
+  }
+  let rep_trunc = sess_trunc.finish();
+  assert_eq!(rep_trunc.dispatches.len(), 2);
+  assert_eq!(rep_trunc.dropped_dispatches, 3);
+  assert!(rep_trunc.is_truncated());
+
+  // Limit == 0 still accurately tracks dropped dispatches.
+  root.set_event_trace_limit(0);
+  let sess_zero = root.trace_events();
+  child_a.emit::<TrEvA>(&1).unwrap();
+  child_a.emit::<TrEvA>(&2).unwrap();
+  let rep_zero = sess_zero.finish();
+  assert!(rep_zero.dispatches.is_empty());
+  assert_eq!(rep_zero.dropped_dispatches, 2);
+  assert!(rep_zero.is_truncated());
+}
+
+#[test]
+fn p2_max_listeners_lowering_cap_warns_and_threshold_churn_no_spam() {
+  cordis_core::event_key!(CapEv => "p2.cap.ev", u32);
+  let root = Context::new();
+  let warnings = Arc::new(Mutex::new(Vec::<cordis_core::MaxListenersWarning>::new()));
+  let w = Arc::clone(&warnings);
+  root.set_max_listeners_hook(move |warn| w.lock().unwrap().push(warn.clone()));
+
+  root.set_max_listeners(5);
+  let mut handles: Vec<Disposable> = (0..5).map(|_| root.on_default::<CapEv, _>(|_| Ok(())).unwrap()).collect();
+  assert!(warnings.lock().unwrap().is_empty());
+
+  // Lower cap from 5 -> 2 while 5 listeners are already registered; next registration warns once.
+  root.set_max_listeners(2);
+  handles.push(root.on_default::<CapEv, _>(|_| Ok(())).unwrap());
+  {
+    let ws = warnings.lock().unwrap();
+    assert_eq!(ws.len(), 1);
+    assert_eq!(ws[0].max, 2);
+    assert_eq!(ws[0].count, 6);
+  }
+
+  // Oscillating around threshold (2 <-> 3) must not spam duplicate warnings.
+  for h in handles.drain(2..) {
+    h.dispose_sync().unwrap();
+  }
+  for _ in 0..5 {
+    let extra = root.on_default::<CapEv, _>(|_| Ok(())).unwrap();
+    extra.dispose_sync().unwrap();
+  }
+  assert_eq!(warnings.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn p2_bail_and_cascade_traced_apis_and_ambient_tracing() {
+  cordis_core::event_key!(BailSyncEv => "p2.bail.sync", SyncMode, u32, Option<u32>);
+  cordis_core::event_key!(BailAsyncEv => "p2.bail.async", AsyncMode, u32, Option<u32>);
+  cordis_core::event_key!(CascEv => "p2.cascade.traced", AsyncCascadeMode, u32, u32);
+
+  let root = Context::new();
+  let _b1 = root.on::<BailSyncEv, _>(|_| Ok(None), EventOptions::priority(1).with_label("s1")).unwrap();
+  let _b2 = root.on::<BailSyncEv, _>(|v| Ok(Some(*v * 2)), EventOptions::priority(2).with_label("s2")).unwrap();
+  let _b3 = root.on::<BailSyncEv, _>(|_| Ok(Some(999)), EventOptions::priority(3).with_label("s3")).unwrap();
+
+  let _ba1 = root.on_async::<BailAsyncEv, _, _>(|v| async move { Ok(Some(*v + 1)) }, EventOptions::priority(1).with_label("a1")).unwrap();
+  let _ba2 = root.on_async::<BailAsyncEv, _, _>(|_| async { Ok(Some(0)) }, EventOptions::priority(2).with_label("a2")).unwrap();
+
+  let _c1 = root.on_cascade_async::<CascEv, _>(|p, next| Box::pin(async move { Ok(*p + next().await?) }), EventOptions::priority(1).with_label("c1")).unwrap();
+  let _c2 = root.on_cascade_async::<CascEv, _>(|p, _next| Box::pin(async move { Ok(*p * 10) }), EventOptions::priority(2).with_label("c2")).unwrap();
+  let _c3 = root.on_cascade_async::<CascEv, _>(|_, next| Box::pin(async move { next().await }), EventOptions::priority(3).with_label("c3")).unwrap();
+
+  let session = root.trace_events();
+
+  let (sync_res, sync_rep) = root.bail_traced::<BailSyncEv, _>(&21);
+  assert_eq!(sync_res.unwrap(), Some(42));
+  assert_eq!(sync_rep.called.len(), 2);
+  assert_eq!(sync_rep.skipped.len(), 1);
+  assert!(sync_rep.is_propagation_stopped());
+
+  let (async_res, async_rep) = root.bail_async_traced::<BailAsyncEv, _>(Arc::new(41)).await;
+  assert_eq!(async_res.unwrap(), Some(42));
+  assert_eq!(async_rep.called.len(), 1);
+  assert_eq!(async_rep.skipped.len(), 1);
+  assert!(async_rep.is_propagation_stopped());
+
+  let (casc_res, casc_rep) = root.cascade_async_traced::<CascEv, _>(Arc::new(5), || Box::pin(async { Ok(999) })).await;
+  assert_eq!(casc_res.unwrap(), 55);
+  assert_eq!(casc_rep.called.len(), 2);
+  assert_eq!(casc_rep.skipped.len(), 1);
+  assert!(casc_rep.is_propagation_stopped());
+
+  let report = session.finish();
+  assert_eq!(report.dispatches.len(), 3);
+}
+
+#[tokio::test]
+async fn p2_execution_ordered_all_listeners_o1_priority_and_readonly_emitter() {
+  cordis_core::event_key!(OrdA => "ord.a", u32);
+  cordis_core::event_key!(OrdB => "ord.b", u32);
+  cordis_core::event_key!(OrdAsync => "ord.async", AsyncMode, u32);
+
+  let root = Context::new();
+  let other_bus = Context::new();
+  let child = root.with_child_scope();
+
+  let d_b10 = root.on::<OrdB, _>(|_| Ok(()), EventOptions::priority(10).with_label("b10")).unwrap();
+  let _d_b_neg = root.on::<OrdB, _>(|_| Ok(()), EventOptions::priority(-5).with_label("b-5")).unwrap();
+  let _d_a2 = root.on::<OrdA, _>(|_| Ok(()), EventOptions::priority(0).with_label("a-append")).unwrap();
+  let _d_a1 = root.on::<OrdA, _>(|_| Ok(()), EventOptions::priority(0).with_prepend(true).with_label("a-prepend")).unwrap();
+  let d_wild = root.on_pattern("ord.*", |_| Ok(()), EventOptions::priority(7).with_label("wild")).unwrap();
+  let _d_child = child.on::<OrdA, _>(|_| Ok(()), EventOptions::priority(5).with_label("child-only")).unwrap();
+  let d_other = other_bus.on::<OrdB, _>(|_| Ok(()), EventOptions::priority(3)).unwrap();
+
+  // Execution-ordered all_listeners(): grouped alphabetically by bucket name, priority + prepend within each bucket.
+  let all = root.all_listeners();
+  let labels: Vec<&str> = all.iter().filter_map(|l| l.label.as_deref()).collect();
+  assert_eq!(labels, vec!["wild", "a-prepend", "a-append", "child-only", "b-5", "b10"]);
+
+  let in_scope = root.all_listeners_in_scope();
+  let scope_labels: Vec<&str> = in_scope.iter().filter_map(|l| l.label.as_deref()).collect();
+  assert_eq!(scope_labels, vec!["wild", "a-prepend", "a-append", "b-5", "b10"]);
+
+  // O(1) listener_priority() across exact, wildcard pattern, wildcard-matching event, disposed, and cross-bus.
+  assert_eq!(root.listener_priority_of::<OrdB>(&d_b10), Some(10));
+  assert_eq!(root.listener_priority_of::<OrdA>(&d_b10), None);
+  assert_eq!(root.listener_priority("ord.*", &d_wild), Some(7));
+  assert_eq!(root.listener_priority("ord.a", &d_wild), Some(7));
+  assert_eq!(root.listener_priority("other.a", &d_wild), None);
+  assert_eq!(root.listener_priority_of::<OrdB>(&d_other), None);
+  d_b10.dispose_sync().unwrap();
+  assert_eq!(root.listener_priority_of::<OrdB>(&d_b10), None);
+
+  // Read-only EventEmitter handle via ctx.emitter().
+  let emitter = root.emitter();
+  assert!(emitter.has_any_hooks());
+  assert!(emitter.has_hooks_of::<OrdA>());
+  assert_eq!(emitter.listener_count("ord.*"), 1);
+  assert_eq!(emitter.all_listeners_in_scope().len(), 4);
+
+  let async_hits = Arc::new(AtomicUsize::new(0));
+  let ah = Arc::clone(&async_hits);
+  let _da = root
+    .on_async_default::<OrdAsync, _, _>(move |_| {
+      let ah = Arc::clone(&ah);
+      async move {
+        ah.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  emitter.emit::<OrdA>(&1).unwrap();
+  emitter.emit_async::<OrdAsync>(Arc::new(1)).await.unwrap();
+  assert_eq!(async_hits.load(Ordering::SeqCst), 1);
+
+  let child_emitter = emitter.with_child_scope();
+  assert!(child_emitter.has_hooks_in_scope_of::<OrdA>());
 }

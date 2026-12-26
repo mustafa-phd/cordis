@@ -13,9 +13,9 @@ mod service;
 pub use component::{Component, Plugin};
 pub use context::Context;
 pub use events::{
-  AsyncCascadeMode, AsyncMode, AsyncNext, AsyncWildcardEvent, DispatchReport, ErrorEvent, EventControl, EventKey, EventListenerKind, EventMode, EventOptions, EventStream, EventStreamOptions,
-  EventSubscriber, EventSubscriptions, EventTraceReport, EventTraceSession, FiberErrorReport, ListenerInfo, ListenerTrace, MaxListenersWarning, MutAsyncMode, MutSyncMode, OverflowPolicy, SkipReason,
-  SkippedListener, SyncMode, WildcardEvent,
+  AsyncCascadeMode, AsyncMode, AsyncNext, AsyncWildcardEvent, DispatchReport, ErrorEvent, EventControl, EventEmitter, EventKey, EventListenerKind, EventMode, EventOptions, EventStream,
+  EventStreamOptions, EventSubscriber, EventSubscriptions, EventTraceReport, EventTraceSession, FiberErrorReport, ListenerInfo, ListenerTrace, MaxListenersWarning, MutAsyncMode, MutSyncMode,
+  OverflowPolicy, SkipReason, SkippedListener, SyncMode, WildcardEvent,
 };
 pub use fiber::{Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState};
 pub use futures_util::future::BoxFuture;
@@ -28,7 +28,7 @@ pub use utils::{
 pub mod prelude {
   pub use crate::{
     AbortController, AbortSignal, AbortSubscription, AggregateError, AsyncCascadeMode, AsyncMode, AsyncNext, AsyncWildcardEvent, BoxFuture, CallableService, Component, Context, CoreError,
-    DispatchReport, Disposable, EffectOutput, ErrorEvent, EventControl, EventKey, EventListenerKind, EventOptions, EventStream, EventStreamOptions, EventSubscriber, EventSubscriptions,
+    DispatchReport, Disposable, EffectOutput, ErrorEvent, EventControl, EventEmitter, EventKey, EventListenerKind, EventOptions, EventStream, EventStreamOptions, EventSubscriber, EventSubscriptions,
     EventTraceReport, EventTraceSession, Fiber, FiberErrorReport, FiberOptions, FiberSnapshot, FiberState, Inject, ListenerInfo, ListenerTrace, MaxListenersWarning, MutAsyncMode, MutSyncMode,
     OverflowPolicy, Plugin, RealmId, Scoped, Service, ServiceChangePayload, ServiceEvent, SkipReason, SkippedListener, SyncMode, WildcardEvent, event_key, impl_service,
   };
