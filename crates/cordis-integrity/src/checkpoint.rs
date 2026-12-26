@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, encode_postcard_bounded};
 use crate::envelope::{SignedEnvelope, SignedEnvelopeRef, decode_signed_envelope_wire};
 use crate::error::{IntegrityError, check_version, map_decode_err, ser_err};
-use crate::hash::{Blake3Hash, Blake3Hasher, blake3_hash};
+use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::ledger::IntegrityLedger;
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof};
 use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
@@ -135,39 +135,14 @@ impl<'de> Deserialize<'de> for LedgerCheckpoint {
 
 impl LedgerCheckpoint {
   pub fn signing_payload_with_merkle_root(v: u16, origin: &str, n: u64, head: &Blake3Hash, merkle_root: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
-    const TINY_MAX: usize = 64;
-    const D_LEN: usize = LEDGER_CHECKPOINT_DOMAIN.len();
-    const OFF_V: usize = D_LEN;
-    const OFF_N: usize = OFF_V + 2;
-    const OFF_HEAD: usize = OFF_N + 8;
-    const OFF_ROOT: usize = OFF_HEAD + 32;
-    const OFF_KID: usize = OFF_ROOT + 32;
-    const OFF_OLEN: usize = OFF_KID + 32;
-    const PREFIX: usize = OFF_OLEN + 8;
-
-    #[inline]
-    fn hash_with_buf<const N: usize>(v: u16, n: u64, head: &Blake3Hash, merkle_root: &Blake3Hash, key_id: &Blake3Hash, ob: &[u8]) -> Blake3Hash {
-      let mut buf = [0u8; N];
-      buf[..D_LEN].copy_from_slice(LEDGER_CHECKPOINT_DOMAIN);
-      buf[OFF_V..OFF_N].copy_from_slice(&v.to_le_bytes());
-      buf[OFF_N..OFF_HEAD].copy_from_slice(&n.to_le_bytes());
-      buf[OFF_HEAD..OFF_ROOT].copy_from_slice(head.as_bytes());
-      buf[OFF_ROOT..OFF_KID].copy_from_slice(merkle_root.as_bytes());
-      buf[OFF_KID..OFF_OLEN].copy_from_slice(key_id.as_bytes());
-      buf[OFF_OLEN..PREFIX].copy_from_slice(&(ob.len() as u64).to_le_bytes());
-      buf[PREFIX..PREFIX + ob.len()].copy_from_slice(ob);
-      blake3_hash(&buf[..PREFIX + ob.len()])
-    }
-
-    let ob = origin.as_bytes();
-    if ob.len() <= TINY_MAX {
-      return hash_with_buf::<{ PREFIX + TINY_MAX }>(v, n, head, merkle_root, key_id, ob);
-    }
-    if ob.len() <= MAX_LEDGER_ORIGIN_BYTES {
-      return hash_with_buf::<{ PREFIX + MAX_LEDGER_ORIGIN_BYTES }>(v, n, head, merkle_root, key_id, ob);
-    }
-    let mut h = Blake3Hasher::new();
-    h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(merkle_root.as_bytes()).update(key_id.as_bytes()).update_len_prefixed(ob);
+    let mut h = StackBlake3Hasher::<448>::new();
+    h.update(LEDGER_CHECKPOINT_DOMAIN);
+    h.update(&v.to_le_bytes());
+    h.update(&n.to_le_bytes());
+    h.update(head.as_bytes());
+    h.update(merkle_root.as_bytes());
+    h.update(key_id.as_bytes());
+    h.update_len_prefixed(origin.as_bytes());
     h.finalize()
   }
   fn as_wire(&self) -> SignedEnvelopeRef<'_, CheckpointBodyWire<'_>> {

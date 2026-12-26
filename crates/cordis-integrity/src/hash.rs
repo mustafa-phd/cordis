@@ -209,7 +209,7 @@ impl<const N: usize> StackBlake3Hasher<N> {
 
   #[cfg(feature = "ledger")]
   #[inline]
-  pub(crate) fn push(&mut self, data: u8) {
+  fn push(&mut self, data: u8) {
     if self.len >= N {
       self.flush_to_hasher();
     }
@@ -232,6 +232,13 @@ impl<const N: usize> StackBlake3Hasher<N> {
         h.update(data);
       }
     }
+  }
+
+  #[cfg(feature = "ledger")]
+  #[inline]
+  pub(crate) fn update_len_prefixed(&mut self, data: &[u8]) {
+    self.update(&(data.len() as u64).to_le_bytes());
+    self.update(data);
   }
 
   #[inline]

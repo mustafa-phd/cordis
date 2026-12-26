@@ -3,38 +3,18 @@
 
 use std::fs;
 use std::hint::black_box;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use cordis_integrity::{
   Blake3Hash, DEFAULT_LEDGER_MAX_ENTRIES, FULL_TILE_BYTES, IntegrityError, IntegrityLedger, LedgerLimits, MAX_TILE_LEVEL, MemoryTileStore, MerkleTileStore, PosixTileStore, TILE_HASH_LEN, TILE_HEIGHT,
-  TILE_WIDTH, TileWrite, blake3_hash, format_tile_index, format_tile_path, verify_consistency, verify_inclusion,
+  TILE_WIDTH, TileWrite, blake3_hash, format_tile_index, format_tile_path, merkle_empty_root, tile_consistency_proof, tile_inclusion_proof, tile_merkle_root, verify_consistency, verify_inclusion,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-  fn new(label: &str) -> Self {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("cordis-tile-test-{label}-{}-{id}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    Self(dir)
-  }
-
-  fn path(&self) -> &Path {
-    &self.0
-  }
-}
-
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = fs::remove_dir_all(&self.0);
-  }
-}
+#[path = "../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
+use common_temp_dir::TempDir;
 
 struct CountingTileStore {
   inner: MemoryTileStore,
@@ -757,4 +737,180 @@ fn posix_tile_store_concurrent_promotion_reads_never_miss() {
 
     assert_eq!(store.read_tile(0, tile_idx, TILE_WIDTH).unwrap().unwrap(), *hashes);
   }
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_prune_failure_does_not_wedge_ledger_appends() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let tmp = TempDir::new("prune-nonfatal");
+  let store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&store) as Arc<dyn MerkleTileStore>);
+  let mut entry_hashes = Vec::new();
+  for i in 0..255u64 {
+    entry_hashes.push(ledger.append("p", blake3_hash(&i.to_le_bytes())).unwrap().entry_hash);
+  }
+
+  // Make tile/0/000.p read-only (0o500) so validation reads succeed and full-tile rename into tile/0/000
+  // commits durably, while post-commit remove_dir_all(tile/0/000.p) fails with PermissionDenied.
+  let pdir = store.tile_path(0, 0, 255).unwrap().parent().unwrap().to_path_buf();
+  fs::set_permissions(&pdir, fs::Permissions::from_mode(0o500)).unwrap();
+
+  let eh_255 = ledger.append("p", blake3_hash(&255u64.to_le_bytes())).unwrap().entry_hash;
+  entry_hashes.push(eh_255);
+  assert_eq!(ledger.total_count(), 256);
+  assert!(store.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
+
+  // Subsequent appends must NOT be wedged by the earlier prune failure.
+  for i in 256..265u64 {
+    entry_hashes.push(ledger.append("p", blake3_hash(&i.to_le_bytes())).unwrap().entry_hash);
+  }
+  assert_eq!(ledger.total_count(), 265);
+  let root = ledger.merkle_root();
+  for seq in [0u64, 255, 256, 264] {
+    verify_inclusion(&ledger.merkle_inclusion_proof(seq).unwrap(), &entry_hashes[seq as usize], &root).unwrap();
+  }
+}
+
+#[test]
+fn posix_tile_store_two_instances_sharing_root_write_concurrently() {
+  let tmp = TempDir::new("two-instances-concurrent");
+  let store_a = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let store_b = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let hashes: Arc<Vec<Blake3Hash>> = Arc::new((0..TILE_WIDTH as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect());
+
+  let threads_per_store = 4usize;
+  let start = Arc::new(std::sync::Barrier::new(threads_per_store * 2));
+  let mut handles = Vec::with_capacity(threads_per_store * 2);
+
+  for tid in 0..threads_per_store {
+    for (instance_idx, store) in [Arc::clone(&store_a), Arc::clone(&store_b)].into_iter().enumerate() {
+      let hashes = Arc::clone(&hashes);
+      let start = Arc::clone(&start);
+      handles.push(std::thread::spawn(move || {
+        start.wait();
+        // Write both disjoint tiles and shared growing tiles concurrently across two distinct PosixTileStore instances.
+        let unique_tile = (instance_idx * threads_per_store + tid) as u64;
+        for w in [1usize, 16, 64, 128, TILE_WIDTH] {
+          store.write_tile(0, unique_tile, &hashes[..w]).unwrap();
+        }
+        let shared_tile = 100 + (tid as u64);
+        for w in (1..=TILE_WIDTH).step_by(17) {
+          store.write_tile(0, shared_tile, &hashes[..w]).unwrap();
+        }
+        store.write_tile(0, shared_tile, &hashes).unwrap();
+      }));
+    }
+  }
+
+  for handle in handles {
+    handle.join().unwrap();
+  }
+
+  for tile_idx in 0..(threads_per_store * 2) as u64 {
+    assert_eq!(store_a.read_tile(0, tile_idx, TILE_WIDTH).unwrap().unwrap(), *hashes);
+    assert_eq!(store_b.read_tile(0, tile_idx, TILE_WIDTH).unwrap().unwrap(), *hashes);
+  }
+  for tile_idx in 100..(100 + threads_per_store as u64) {
+    assert_eq!(store_a.read_tile(0, tile_idx, TILE_WIDTH).unwrap().unwrap(), *hashes);
+    assert_eq!(store_b.read_tile(0, tile_idx, TILE_WIDTH).unwrap().unwrap(), *hashes);
+  }
+}
+
+#[test]
+fn retained_range_proofs_and_historical_roots_use_attached_tile_store_in_ologn() {
+  // All 2,048 entries are retained (evicted_count == 0); proofs and historical roots must use
+  // the attached tile store in O(log_256 N) tile reads rather than linearly hashing all leaves.
+  let total = 2_048u64;
+  let store = Arc::new(CountingTileStore::new());
+  let limits = LedgerLimits { max_entries: 4_096, ..LedgerLimits::default() };
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&store) as Arc<dyn MerkleTileStore>);
+  let mut entry_hashes = Vec::with_capacity(total as usize);
+  let mut roots = Vec::with_capacity(total as usize + 1);
+  roots.push(ledger.merkle_root());
+  for i in 0..total {
+    entry_hashes.push(ledger.append("ret", blake3_hash(&i.to_le_bytes())).unwrap().entry_hash);
+    roots.push(ledger.merkle_root());
+  }
+  assert_eq!(ledger.evicted_count(), 0);
+  let root = ledger.merkle_root();
+
+  // Live ledger hits active partial-tile cache on level 1 (<= 6 reads); cold-reloaded ledger
+  // has an empty active cache and must read retained subtrees from the attached tile store in O(log_256 N).
+  let wire = ledger.to_postcard().unwrap();
+  let reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&store) as Arc<dyn MerkleTileStore>).unwrap();
+  assert_eq!(reloaded.evicted_count(), 0);
+
+  for seq in [0u64, 1, 255, 256, 777, 1_500, total - 1] {
+    store.reset_reads();
+    let proof = reloaded.merkle_inclusion_proof(seq).unwrap();
+    let reads = store.reads();
+    assert!(reads > 0 && reads <= 6, "expected O(log_256 N) tile reads for retained seq {seq}, got {reads}");
+    verify_inclusion(&proof, &entry_hashes[seq as usize], &root).unwrap();
+    assert_eq!(ledger.merkle_inclusion_proof(seq).unwrap(), proof);
+  }
+
+  for old_size in [300u64, 512, 1_000, 1_777] {
+    store.reset_reads();
+    let proof = reloaded.merkle_consistency_proof(old_size).unwrap();
+    let reads = store.reads();
+    assert!(reads > 0 && reads <= 8, "expected O(log_256 N) tile reads for retained consistency {old_size}, got {reads}");
+    verify_consistency(&proof, &roots[old_size as usize], &root).unwrap();
+    assert_eq!(ledger.merkle_consistency_proof(old_size).unwrap(), proof);
+
+    store.reset_reads();
+    assert_eq!(reloaded.merkle_root_at(old_size), Some(roots[old_size as usize]));
+    let root_reads = store.reads();
+    assert!(root_reads > 0 && root_reads <= 6, "expected O(log_256 N) tile reads for retained root {old_size}, got {root_reads}");
+    assert_eq!(ledger.merkle_root_at(old_size), Some(roots[old_size as usize]));
+  }
+}
+
+#[test]
+fn stateless_tile_root_and_proof_functions_match_ledger_and_preserve_io_errors() {
+  let tmp = TempDir::new("stateless-tile-reader");
+  let posix = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&posix) as Arc<dyn MerkleTileStore>);
+  let total = 600u64;
+  let mut entry_hashes = Vec::with_capacity(total as usize);
+  let mut roots = vec![ledger.merkle_root()];
+  for i in 0..total {
+    entry_hashes.push(ledger.append("s", blake3_hash(&i.to_le_bytes())).unwrap().entry_hash);
+    roots.push(ledger.merkle_root());
+  }
+  let full_root = ledger.merkle_root();
+  drop(ledger);
+
+  // Stateless root, inclusion, and consistency directly over PosixTileStore without loading IntegrityLedger.
+  assert_eq!(tile_merkle_root(posix.as_ref(), 0).unwrap(), merkle_empty_root());
+  for size in [1u64, 2, 17, 255, 256, 257, 511, 512, 600] {
+    assert_eq!(tile_merkle_root(posix.as_ref(), size).unwrap(), roots[size as usize]);
+  }
+  for seq in [0u64, 1, 127, 255, 256, 333, 511, 512, 599] {
+    let proof = tile_inclusion_proof(posix.as_ref(), total, seq).unwrap();
+    verify_inclusion(&proof, &entry_hashes[seq as usize], &full_root).unwrap();
+  }
+  for old_size in [0u64, 1, 17, 255, 256, 257, 400, 512, 600] {
+    let proof = tile_consistency_proof(posix.as_ref(), old_size, total).unwrap();
+    verify_consistency(&proof, &roots[old_size as usize], &full_root).unwrap();
+  }
+
+  // Out-of-range and missing-tile errors return SequenceMismatch.
+  assert!(matches!(tile_inclusion_proof(posix.as_ref(), total, total), Err(IntegrityError::SequenceMismatch { .. })));
+  assert!(matches!(tile_inclusion_proof(posix.as_ref(), 0, 0), Err(IntegrityError::SequenceMismatch { .. })));
+  assert!(matches!(tile_consistency_proof(posix.as_ref(), total + 1, total), Err(IntegrityError::SequenceMismatch { .. })));
+  let empty = MemoryTileStore::new();
+  assert!(matches!(tile_merkle_root(&empty, 1), Err(IntegrityError::SequenceMismatch { .. })));
+  assert!(matches!(tile_inclusion_proof(&empty, 1, 0), Err(IntegrityError::SequenceMismatch { .. })));
+  assert!(matches!(tile_consistency_proof(&empty, 1, 2), Err(IntegrityError::SequenceMismatch { .. })));
+
+  // Underlying tile store I/O errors are preserved (NOT converted to SequenceMismatch).
+  let faulty = FaultInjectingTileStore::new(Arc::clone(&posix) as Arc<dyn MerkleTileStore>);
+  faulty.fail_read_level.store(0, Ordering::Relaxed);
+  assert!(matches!(tile_merkle_root(&faulty, total), Err(IntegrityError::Io { .. })));
+  assert!(matches!(tile_inclusion_proof(&faulty, total, 0), Err(IntegrityError::Io { .. })));
+  assert!(matches!(tile_consistency_proof(&faulty, 300, total), Err(IntegrityError::Io { .. })));
 }
