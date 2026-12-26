@@ -123,26 +123,39 @@ pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
   #[cfg(target_os = "macos")]
   return ("open", vec![url.to_owned()]);
   #[cfg(target_os = "windows")]
-  return ("cmd", vec!["/C".into(), "start".into(), String::new(), url.to_owned()]);
+  return ("rundll32.exe", vec!["url.dll,FileProtocolHandler".into(), url.to_owned()]);
   #[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")))]
   ("xdg-open", vec![url.to_owned()])
 }
 pub fn resolve_dev_open_url(base_url: &str, open_path: Option<&str>) -> Result<String, String> {
+  let base = Url::parse(base_url).map_err(|e| format!("invalid dev server URL `{base_url}`: {e}"))?;
+  if !matches!(base.scheme(), "http" | "https") {
+    return Err(format!("invalid dev server URL `{base_url}`: only http and https URLs are supported"));
+  }
   let Some(raw) = open_path else {
-    return Ok(base_url.to_owned());
+    return Ok(base.into());
   };
-  if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+  if raw.chars().any(char::is_control) {
     return Err("invalid `--open` path: control characters and NUL bytes are not allowed".to_owned());
   }
   let trimmed = raw.trim();
   if trimmed.is_empty() {
-    return Ok(base_url.to_owned());
+    return Ok(base.into());
   }
-  if trimmed.contains("://") || trimmed.starts_with("//") {
+  if trimmed.chars().any(char::is_whitespace) {
+    return Err(format!("invalid `--open` path `{raw}`: whitespace is not allowed"));
+  }
+  if trimmed.contains('\\') {
+    return Err(format!("invalid `--open` path `{raw}`: backslashes are not allowed"));
+  }
+  if trimmed.contains("://") || trimmed.starts_with("//") || trimmed.split(['/', '?', '#']).next().is_some_and(|seg| seg.contains(':')) {
     return Err(format!("invalid `--open` path `{raw}`: expected a relative path"));
   }
-  let base = base_url.trim_end_matches('/');
-  if trimmed.starts_with('/') || trimmed.starts_with('?') || trimmed.starts_with('#') { Ok(format!("{base}{trimmed}")) } else { Ok(format!("{base}/{trimmed}")) }
+  let joined = base.join(trimmed).map_err(|e| format!("invalid `--open` path `{raw}`: {e}"))?;
+  if !matches!(joined.scheme(), "http" | "https") || joined.origin() != base.origin() || joined.username() != base.username() || joined.password() != base.password() {
+    return Err(format!("invalid `--open` path `{raw}`: resolved URL must stay on the dev server origin"));
+  }
+  Ok(joined.into())
 }
 fn clear_terminal_screen() {
   let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x1b[2J\x1b[H").and_then(|_| std::io::Write::flush(&mut std::io::stdout()));
