@@ -23,7 +23,7 @@ pub(crate) enum HeadKey {
   MetaHttpEquiv(Cow<'static, str>),
   Stylesheet(Cow<'static, str>),
   ModulePreload(Cow<'static, str>),
-  Preload(Option<Cow<'static, str>>, Cow<'static, str>),
+  Preload(Box<(Option<Cow<'static, str>>, Cow<'static, str>)>),
 }
 
 #[inline]
@@ -63,7 +63,7 @@ fn head_key(node: &Html) -> Option<HeadKey> {
       b"canonical" => Some(HeadKey::Canonical),
       b"stylesheet" => Some(HeadKey::Stylesheet(href()?)),
       b"modulepreload" => Some(HeadKey::ModulePreload(href()?)),
-      b"preload" => Some(HeadKey::Preload(find_attr(attrs, "as").map(|a| cow_lower(a.clone())), href()?)),
+      b"preload" => Some(HeadKey::Preload(Box::new((find_attr(attrs, "as").map(|a| cow_lower(a.clone())), href()?)))),
       _ => None,
     };
   }
@@ -201,17 +201,25 @@ impl HeadCollector {
   }
   pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
     let mut stack: Vec<(usize, Html)> = Vec::new();
-    for root in items {
-      stack.push((0, root));
-      while let Some((depth, mut n)) = stack.pop() {
-        match &mut n {
-          Html::Empty => {}
-          Html::HtmlAttrs(a) => self.html_attrs.extend_attrs(std::mem::take(a)),
-          Html::BodyAttrs(a) => self.body_attrs.extend_attrs(std::mem::take(a)),
-          Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
-          Html::Fragment(_) | Html::Head(_) => {}
-          _ => self.push_leaf(n),
+    for mut root in items {
+      match &mut root {
+        Html::Empty => {}
+        Html::HtmlAttrs(a) => self.html_attrs.extend_attrs(std::mem::take(a)),
+        Html::BodyAttrs(a) => self.body_attrs.extend_attrs(std::mem::take(a)),
+        Html::Fragment(v) | Html::Head(v) => {
+          stack.extend(std::mem::take(v).into_iter().rev().map(|c| (1usize, c)));
+          while let Some((depth, mut n)) = stack.pop() {
+            match &mut n {
+              Html::Empty => {}
+              Html::HtmlAttrs(a) => self.html_attrs.extend_attrs(std::mem::take(a)),
+              Html::BodyAttrs(a) => self.body_attrs.extend_attrs(std::mem::take(a)),
+              Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
+              Html::Fragment(_) | Html::Head(_) => {}
+              _ => self.push_leaf(n),
+            }
+          }
         }
+        _ => self.push_leaf(root),
       }
     }
   }
