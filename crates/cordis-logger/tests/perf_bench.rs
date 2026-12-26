@@ -15,8 +15,8 @@ use std::time::Instant;
 use common_bench::bench_median_auto as bench_median;
 use common_temp_dir::TempDir;
 use cordis_logger::{
-  BackpressureMode, Bindings, ConsoleExporter, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message,
-  OutputFormat, RotationPolicy, TimestampFormat, encode_record_into,
+  BackpressureMode, Bindings, ConsoleExporter, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerService,
+  LoggerType, Message, OutputFormat, RotationPolicy, Span, SpanContext, TimestampFormat, encode_record_into,
 };
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
@@ -118,6 +118,19 @@ fn run_perf_benchmarks() {
   });
   bench("level_filter_miss_32", 200_000, || {
     black_box(filter.effective_level(black_box("svc99:other:handler")));
+  });
+
+  let svc = LoggerService::new();
+  svc.refresh_env_log_filter_from(|_| None);
+  let log = svc.logger("http:router");
+  bench("disabled_level_log_check", 500_000, || {
+    log.debug(black_box(Vec::new()));
+  });
+
+  let span = Span::root();
+  bench("span_enter_exit", 500_000, || {
+    let _g = span.enter();
+    black_box(SpanContext::current());
   });
 
   let dir = TempDir::new("sink");
