@@ -20,8 +20,9 @@ pub fn find_byte3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
   memchr3(a, b, c, hay)
 }
 
+/// Writes a single HTML attribute ` name="escaped_val"` to `o`.
 #[inline]
-pub(crate) fn write_attr(o: &mut String, name: &str, val: &str) {
+pub fn write_attr(o: &mut String, name: &str, val: &str) {
   o.reserve(name.len() + val.len() + 4);
   o.push(' ');
   o.push_str(name);
@@ -32,21 +33,24 @@ pub(crate) fn write_attr(o: &mut String, name: &str, val: &str) {
 
 const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
+/// SWAR helper: sets the high bit (`0x80`) of each zero byte lane in `x`.
 #[inline(always)]
-pub(crate) const fn has_zero_byte(x: u64) -> u64 {
+pub const fn has_zero_byte(x: u64) -> u64 {
   !(((x & MASK_7F) + MASK_7F) | x | MASK_7F)
 }
 
+/// SWAR helper: returns a non-zero lane mask for any `&`, `<`, or `>` byte in `w`.
 #[inline(always)]
-const fn swar_text_mask(w: u64) -> u64 {
+pub const fn swar_text_mask(w: u64) -> u64 {
   // '&' (0x26), '<' (0x3C) and '>' (0x3E) via (b & !2) == 0x3C
   let amp = w ^ 0x2626_2626_2626_2626;
   let lt_gt = (w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C;
   has_zero_byte(amp) | has_zero_byte(lt_gt)
 }
 
+/// SWAR helper: returns a non-zero lane mask for any `&`, `<`, `>`, `"`, or `'` byte in `w`.
 #[inline(always)]
-const fn swar_attr_mask(w: u64) -> u64 {
+pub const fn swar_attr_mask(w: u64) -> u64 {
   // '&' (0x26) and '\'' (0x27) via (b & !1) == 0x26
   // '<' (0x3C) and '>' (0x3E) via (b & !2) == 0x3C
   // '"' (0x22)
@@ -62,8 +66,9 @@ const fn swar_script_json_mask(w: u64) -> u64 {
   swar_text_mask(w) | has_zero_byte(e2)
 }
 
+/// SWAR helper: returns the byte lane offset (`0..8`) of the lowest set lane in a non-zero `mask`.
 #[inline(always)]
-pub(crate) const fn first_mask_offset(mask: u64) -> usize {
+pub const fn first_mask_offset(mask: u64) -> usize {
   (mask.trailing_zeros() >> 3) as usize
 }
 
@@ -217,11 +222,28 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
   }
 }
 
+/// SIMD/SWAR hybrid search for the first HTML text byte requiring escaping (`&`, `<`, `>`).
+#[inline]
+pub fn find_text_escape(b: &[u8]) -> Option<usize> {
+  if b.len() >= 32 { memchr3(b'&', b'<', b'>', b) } else { find_html_swar::<false>(b) }
+}
+
+/// SIMD/SWAR hybrid search for the first HTML attribute byte requiring escaping (`&`, `<`, `>`, `"`, `'`).
+#[inline]
+pub fn find_attr_escape(b: &[u8]) -> Option<usize> {
+  if b.len() >= 32 {
+    let p1 = memchr3(b'&', b'<', b'>', b);
+    let lim = p1.unwrap_or(b.len());
+    let p2 = if lim >= 16 { memchr2(b'"', b'\'', &b[..lim]) } else { b[..lim].iter().position(|&c| c == b'"' || c == b'\'') };
+    p2.or(p1)
+  } else {
+    find_html_swar::<true>(b)
+  }
+}
+
 #[inline]
 pub fn write_escaped_text(s: &str, o: &mut String) {
-  let b = s.as_bytes();
-  let first = if b.len() >= 32 { memchr3(b'&', b'<', b'>', b) } else { find_html_swar::<false>(b) };
-  if let Some(p) = first {
+  if let Some(p) = find_text_escape(s.as_bytes()) {
     write_escaped_html_from::<false>(s, p, o);
   } else {
     o.push_str(s);
@@ -230,12 +252,10 @@ pub fn write_escaped_text(s: &str, o: &mut String) {
 
 #[inline]
 pub fn escape_text(s: &str) -> Cow<'_, str> {
-  let b = s.as_bytes();
-  let first = if b.len() >= 32 { memchr3(b'&', b'<', b'>', b) } else { find_html_swar::<false>(b) };
-  match first {
+  match find_text_escape(s.as_bytes()) {
     None => Cow::Borrowed(s),
     Some(p) => {
-      let mut o = String::with_capacity(b.len().saturating_add((b.len() >> 1).max(32)));
+      let mut o = String::with_capacity(s.len().saturating_add((s.len() >> 1).max(32)));
       write_escaped_html_from::<false>(s, p, &mut o);
       Cow::Owned(o)
     }
@@ -244,19 +264,23 @@ pub fn escape_text(s: &str) -> Cow<'_, str> {
 
 #[inline]
 pub fn write_escaped_attr(s: &str, o: &mut String) {
-  let b = s.as_bytes();
-  let first = if b.len() >= 32 {
-    let p1 = memchr3(b'&', b'<', b'>', b);
-    let lim = p1.unwrap_or(b.len());
-    let p2 = if lim >= 16 { memchr2(b'"', b'\'', &b[..lim]) } else { b[..lim].iter().position(|&c| c == b'"' || c == b'\'') };
-    p2.or(p1)
-  } else {
-    find_html_swar::<true>(b)
-  };
-  if let Some(p) = first {
+  if let Some(p) = find_attr_escape(s.as_bytes()) {
     write_escaped_html_from::<true>(s, p, o);
   } else {
     o.push_str(s);
+  }
+}
+
+/// Escapes an HTML attribute value (`&`, `<`, `>`, `"`, `'`), borrowing `s` when clean.
+#[inline]
+pub fn escape_attr(s: &str) -> Cow<'_, str> {
+  match find_attr_escape(s.as_bytes()) {
+    None => Cow::Borrowed(s),
+    Some(p) => {
+      let mut o = String::with_capacity(s.len().saturating_add((s.len() >> 1).max(32)));
+      write_escaped_html_from::<true>(s, p, &mut o);
+      Cow::Owned(o)
+    }
   }
 }
 
@@ -435,23 +459,20 @@ fn find_template_close(s: &str, mut i: usize) -> Option<usize> {
 }
 
 #[inline]
+fn find_style_close_from(s: &str, first: usize) -> Option<usize> {
+  if s.as_bytes().get(first + 1) == Some(&b'/') { Some(first) } else { find_style_close(s, first + 1) }
+}
+
+#[inline]
 pub fn write_escaped_style(s: &str, o: &mut String) {
-  let b = s.as_bytes();
-  if let Some(first) = memchr(b'<', b) {
-    if b.get(first + 1) == Some(&b'/') {
-      write_rep(s, first, o, find_style_close, |_, _, dst| {
-        dst.push_str("<\\/");
-        2
-      });
-      return;
-    }
-    if let Some(f) = find_style_close(s, first + 1) {
-      write_rep(s, f, o, find_style_close, |_, _, dst| {
-        dst.push_str("<\\/");
-        2
-      });
-      return;
-    }
+  if let Some(first) = memchr(b'<', s.as_bytes())
+    && let Some(f) = find_style_close_from(s, first)
+  {
+    write_rep(s, f, o, find_style_close, |_, _, dst| {
+      dst.push_str("<\\/");
+      2
+    });
+    return;
   }
   o.push_str(s);
 }
@@ -459,9 +480,7 @@ pub fn write_escaped_style(s: &str, o: &mut String) {
 #[cold]
 #[inline(never)]
 fn escape_style_from(s: &str, first: usize) -> Cow<'_, str> {
-  let b = s.as_bytes();
-  let found = if b.get(first + 1) == Some(&b'/') { Some(first) } else { find_style_close(s, first + 1) };
-  match found {
+  match find_style_close_from(s, first) {
     None => Cow::Borrowed(s),
     Some(f) => {
       let mut o = String::with_capacity(s.len() + 8);
