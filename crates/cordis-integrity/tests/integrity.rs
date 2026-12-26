@@ -2076,3 +2076,155 @@ fn ledger_continuity_rejects_tampered_prefix_merkle_root() {
     assert!(matches!(r, Err(IntegrityError::DigestMismatch { .. })));
   }
 }
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_c2sp_signed_note_roundtrip_and_postcard_compatibility() {
+  let k = kp(141);
+  let pol = VerifyPolicy::with_public_key(k.public_key());
+
+  // Empty ledger (entry_count == 0) and populated ledger with custom origin
+  let empty_ledger = IntegrityLedger::new();
+  let empty_cp = empty_ledger.sign_checkpoint_deterministic(k.secret_key()).unwrap();
+  let empty_note = empty_cp.to_c2sp_note("cordis.example/empty").unwrap();
+  let empty_rt = LedgerCheckpoint::from_c2sp_note(&empty_note).unwrap();
+  assert_eq!(empty_rt, empty_cp);
+  assert!(empty_rt.verify(&pol).is_ok());
+
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..5u64 {
+    ledger.append(format!("evt-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let origin = "cordis.example/audit/v1";
+  let cp = ledger.sign_checkpoint_for_origin_deterministic(k.secret_key(), origin).unwrap();
+  let origin_pol = VerifyPolicy::with_public_key(k.public_key()).with_origin(origin);
+
+  // Canonical C2SP tlog-checkpoint body lines
+  let body = cp.to_c2sp_body().unwrap();
+  assert!(body.ends_with('\n') && !body.contains("\n\n") && !body.contains('\r'));
+  let body_lines: Vec<&str> = body.trim_end_matches('\n').split('\n').collect();
+  assert_eq!(body_lines.len(), 4);
+  assert_eq!(body_lines[0], origin);
+  assert_eq!(body_lines[1], "5");
+  assert_eq!(body_lines[2].len(), 44);
+  assert!(body_lines[2].ends_with('='));
+  assert_eq!(body_lines[3], format!("cordis v={} head={} key={}", cp.version, cp.head_hash.to_hex(), cp.key_id.to_hex()));
+
+  // Canonical C2SP signed-note framing
+  let note = cp.to_c2sp_note("cordis.example/signer").unwrap();
+  let (note_body, sig_block) = note.split_once("\n\n").unwrap();
+  assert_eq!(format!("{note_body}\n"), body);
+  assert!(sig_block.starts_with("\u{2014} cordis.example/signer ") && sig_block.ends_with('\n'));
+
+  // Round-trip verification & postcard compatibility
+  let from_note = LedgerCheckpoint::from_c2sp_note(&note).unwrap();
+  let from_wire = LedgerCheckpoint::from_postcard(&cp.to_postcard().unwrap()).unwrap();
+  assert_eq!(from_note, cp);
+  assert_eq!(from_note, from_wire);
+  assert_eq!(from_note.to_postcard().unwrap(), cp.to_postcard().unwrap());
+  assert_eq!(from_wire.to_c2sp_note("cordis.example/signer").unwrap(), note);
+  assert!(from_note.verify(&origin_pol).is_ok());
+  assert!(ledger.verify_checkpoint(&from_note, &origin_pol).is_ok());
+
+  // Tampered body / signature fails cryptographic verification
+  let tampered_count = note.replacen("\n5\n", "\n6\n", 1);
+  let tampered_cp = LedgerCheckpoint::from_c2sp_note(&tampered_count).unwrap();
+  assert_eq!(tampered_cp.verify(&origin_pol), Err(IntegrityError::VerificationFailed));
+
+  // Additional non-empty extension line and witness cosignature line are accepted
+  let with_ext_and_cosig = format!("{note_body}\nextra-witness-ext 123\n\n\u{2014} witness.example/cosig AAAAAAAA\n{sig_block}");
+  assert_eq!(LedgerCheckpoint::from_c2sp_note(&with_ext_and_cosig).unwrap(), cp);
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_c2sp_signed_note_rejects_malformed_and_oversized_inputs() {
+  let k = kp(142);
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("e0", blake3_hash(b"0")).unwrap();
+  let cp = ledger.sign_checkpoint_deterministic(k.secret_key()).unwrap();
+  let valid_note = cp.to_c2sp_note("cordis.example/log").unwrap();
+  let (body_no_nl, sig_block) = valid_note.split_once("\n\n").unwrap();
+
+  // Encoding validation: bad origin, bad version, bad signer names
+  let mut nl_origin = cp.clone();
+  nl_origin.origin = "bad\norigin".into();
+  assert!(matches!(nl_origin.to_c2sp_body(), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(nl_origin.to_c2sp_note("ok"), Err(IntegrityError::Serialization(_))));
+
+  let mut cr_origin = cp.clone();
+  cr_origin.origin = "bad\rorigin".into();
+  assert!(matches!(cr_origin.to_c2sp_body(), Err(IntegrityError::Serialization(_))));
+
+  let mut empty_origin = cp.clone();
+  empty_origin.origin.clear();
+  assert!(matches!(empty_origin.to_c2sp_body(), Err(IntegrityError::Serialization(_))));
+
+  let mut huge_origin = cp.clone();
+  huge_origin.origin = "a".repeat(MAX_LEDGER_ORIGIN_BYTES + 1);
+  assert!(matches!(huge_origin.to_c2sp_body(), Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", .. })));
+
+  let mut bad_ver = cp.clone();
+  bad_ver.version = 2;
+  assert!(matches!(bad_ver.to_c2sp_body(), Err(IntegrityError::Serialization(_))));
+
+  for bad_signer in ["", "has space", "has\ttab", "has\nline", "has\rcr", "has+plus", "has\x00nul"] {
+    assert!(matches!(cp.to_c2sp_note(bad_signer), Err(IntegrityError::Serialization(_))));
+  }
+  assert!(matches!(cp.to_c2sp_note(&"s".repeat(MAX_LEDGER_ORIGIN_BYTES + 1)), Err(IntegrityError::LimitExceeded { kind: "C2SP signer name bytes", .. })));
+
+  // Oversized input bounded by DEFAULT_MAX_POSTCARD_BYTES
+  let oversized = "x".repeat(DEFAULT_MAX_POSTCARD_BYTES + 1);
+  assert!(matches!(LedgerCheckpoint::from_c2sp_note(&oversized), Err(IntegrityError::LimitExceeded { kind: "C2SP signed note bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, .. })));
+
+  // Framing, body, base64, extension, and signature errors
+  let body_lines: Vec<&str> = body_no_nl.split('\n').collect();
+  let bad_notes = [
+    // Missing blank-line separator
+    format!("{body_no_nl}\n{sig_block}"),
+    // CRLF line endings
+    valid_note.replace('\n', "\r\n"),
+    // Empty signature block
+    format!("{body_no_nl}\n\n"),
+    format!("{body_no_nl}\n\n\n"),
+    // Missing trailing newline on signature block
+    valid_note.trim_end_matches('\n').to_owned(),
+    // Missing em-dash prefix
+    format!("{body_no_nl}\n\n- cordis.example/log AAAA\n"),
+    // Whitespace / invalid signer name in signature line
+    format!("{body_no_nl}\n\n\u{2014} bad\tsigner AAAA\n"),
+    format!("{body_no_nl}\n\n\u{2014} bad+signer AAAA\n"),
+    format!("{body_no_nl}\n\n\u{2014}  AAAA\n"),
+    // Invalid base64 in signature line
+    format!("{body_no_nl}\n\n\u{2014} cordis.example/log !!!not-base64!!!\n"),
+    // Truncated signature payload (< 4 bytes)
+    format!("{body_no_nl}\n\n\u{2014} cordis.example/log AAE=\n"),
+    // Mismatched 4-byte key hash prefix
+    format!("{body_no_nl}\n\n\u{2014} cordis.example/log AAAAAAAA\n"),
+    // Non-canonical tree size
+    format!("{}\n+1\n{}\n{}\n\n{sig_block}", body_lines[0], body_lines[2], body_lines[3]),
+    format!("{}\n01\n{}\n{}\n\n{sig_block}", body_lines[0], body_lines[2], body_lines[3]),
+    format!("{}\nabc\n{}\n{}\n\n{sig_block}", body_lines[0], body_lines[2], body_lines[3]),
+    // Invalid root base64 / wrong root length
+    format!("{}\n1\n!!!bad!!!\n{}\n\n{sig_block}", body_lines[0], body_lines[3]),
+    // Missing / duplicate / unsupported version extension
+    format!("{}\n1\n{}\n\n{sig_block}", body_lines[0], body_lines[2]),
+    format!("{body_no_nl}\n{}\n\n{sig_block}", body_lines[3]),
+    format!("{}\n1\n{}\ncordis v=2 head={} key={}\n\n{sig_block}", body_lines[0], body_lines[2], cp.head_hash.to_hex(), cp.key_id.to_hex()),
+    // Empty origin
+    format!("\n1\n{}\n{}\n\n{sig_block}", body_lines[2], body_lines[3]),
+  ];
+  for bad in &bad_notes {
+    assert!(LedgerCheckpoint::from_c2sp_note(bad).is_err(), "expected error for malformed note: {bad:?}");
+  }
+
+  // Wrong-length root hash (valid base64, 4 bytes instead of 32)
+  let short_root_note = format!("{}\n1\nAAAAAA==\n{}\n\n{sig_block}", body_lines[0], body_lines[3]);
+  assert!(matches!(LedgerCheckpoint::from_c2sp_note(&short_root_note), Err(IntegrityError::InvalidLength { expected: BLAKE3_HASH_LEN, actual: 4, .. })));
+
+  // Matching 4-byte key_id prefix but truncated signature payload (5 sig bytes instead of ML_DSA_65_SIGNATURE_LEN)
+  let sig_b64 = sig_block.trim_end_matches('\n').rsplit_once(' ').unwrap().1;
+  // First 12 base64 chars decode to 9 bytes (4-byte key_id prefix + 5 signature bytes, truncated!)
+  let truncated_sig_note = format!("{body_no_nl}\n\n\u{2014} cordis.example/log {}\n", &sig_b64[..12]);
+  assert!(matches!(LedgerCheckpoint::from_c2sp_note(&truncated_sig_note), Err(IntegrityError::InvalidLength { expected: ML_DSA_65_SIGNATURE_LEN, actual: 5, .. })));
+}
