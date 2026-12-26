@@ -53,13 +53,64 @@ macro_rules! impl_rate_limit_lookup {
     })*
   };
 }
+impl<K: Eq + Hash> RateLimitLookup<Option<K>> for Option<K> {
+  type Key = Option<K>;
+  #[inline]
+  fn as_lookup(&self) -> &Self::Key {
+    self
+  }
+  #[inline]
+  fn into_owned_key(self) -> Option<K> {
+    self
+  }
+}
 impl_rate_limit_lookup! {
   &str => Arc<str>, str: |self| self, Arc::from(self);
   &String => Arc<str>, str: |self| self.as_str(), Arc::from(self.as_str());
-  Option<IpAddr> => Option<IpAddr>, Option<IpAddr>: |self| self, self;
   &Option<IpAddr> => Option<IpAddr>, Option<IpAddr>: |self| self, *self;
   IpAddr => IpAddr, IpAddr: |self| self, self;
   &IpAddr => IpAddr, IpAddr: |self| self, *self;
+}
+
+/// Extracts a rate-limiting bucket key from an incoming [`crate::Request`].
+///
+/// Returning `None` maps the request to a shared fallback bucket (`None`).
+pub trait KeyExtractor: Send + Sync + 'static {
+  type Key: Eq + Hash + Clone + Send + Sync + 'static;
+  fn extract(&self, req: &crate::Request) -> Option<Self::Key>;
+}
+
+impl<F, K> KeyExtractor for F
+where
+  F: Fn(&crate::Request) -> Option<K> + Send + Sync + 'static,
+  K: Eq + Hash + Clone + Send + Sync + 'static,
+{
+  type Key = K;
+  #[inline]
+  fn extract(&self, req: &crate::Request) -> Option<Self::Key> {
+    self(req)
+  }
+}
+
+/// Built-in [`KeyExtractor`] that resolves the client IP using a compiled [`TrustProxyConfig`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct ClientIpKeyExtractor {
+  trust_proxy: super::forwarded::TrustProxyMatcher,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl ClientIpKeyExtractor {
+  pub fn new(trust_proxy: &TrustProxyConfig) -> Self {
+    Self { trust_proxy: trust_proxy.compile() }
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl KeyExtractor for ClientIpKeyExtractor {
+  type Key = IpAddr;
+  #[inline]
+  fn extract(&self, req: &crate::Request) -> Option<IpAddr> {
+    req.remote_ip().map(|ip| if self.trust_proxy.needs_xff() { self.trust_proxy.resolve_client_ip(ip, req.headers().get_joined("x-forwarded-for").as_deref()) } else { ip })
+  }
 }
 
 struct Shard<K> {
@@ -428,6 +479,71 @@ pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cord
     let mut err = crate::HttpError::new(429, Some(st.2.error_message.clone())).with_code("RATE_LIMITED");
     if st.2.add_headers {
       err.headers.extend([("x-ratelimit-limit".into(), st.7.clone()), ("x-ratelimit-remaining".into(), "0".into()), ("retry-after".into(), r.reset_secs.to_string())]);
+    }
+    Box::pin(std::future::ready(Ok(Err(err.into()))))
+  })
+  .map_err(Into::into)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CustomRateLimitState<K, E, S> {
+  store: RateLimitStore<Option<K>>,
+  extractor: E,
+  skip: S,
+  cfg: RateLimitConfig,
+  hdr_limit: ntex::http::header::HeaderName,
+  hdr_remaining: ntex::http::header::HeaderName,
+  hdr_reset: ntex::http::header::HeaderName,
+  limit_val: ntex::http::header::HeaderValue,
+  limit_str: String,
+}
+
+/// Registers rate-limiting middleware with a custom [`KeyExtractor`] and an O(1) skip predicate.
+///
+/// Requests for which `skip(&req)` returns `true` bypass shard lookup and counter updates
+/// completely and emit no `x-ratelimit-*` headers. Requests where `extractor.extract(&req)`
+/// returns `None` share a single fallback bucket.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn register_with<E, S>(ctx: &cordis_core::Context, cfg: RateLimitConfig, extractor: E, skip: S) -> Result<cordis_core::Disposable, crate::ServerError>
+where
+  E: KeyExtractor,
+  S: Fn(&crate::Request) -> bool + Send + Sync + 'static,
+{
+  use ntex::http::header::{HeaderName, HeaderValue};
+  let limit_str = cfg.max.to_string();
+  let limit_val = HeaderValue::from_bytes(limit_str.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static("0"));
+  let st = Arc::new(CustomRateLimitState {
+    store: RateLimitStore::<Option<E::Key>>::new(&cfg),
+    extractor,
+    skip,
+    cfg,
+    hdr_limit: HeaderName::from_static("x-ratelimit-limit"),
+    hdr_remaining: HeaderName::from_static("x-ratelimit-remaining"),
+    hdr_reset: HeaderName::from_static("x-ratelimit-reset"),
+    limit_val,
+    limit_str,
+  });
+  on_request!(ctx, move |p, next| {
+    if (st.skip)(&p.req) {
+      return next();
+    }
+    let key = st.extractor.extract(&p.req);
+    let r = st.store.check(key);
+    if r.allowed {
+      if st.cfg.add_headers {
+        let rem_val = u64_header_value(r.remaining);
+        let rst_val = u64_header_value(r.reset_secs);
+        p.res.with_headers(|h| {
+          h.set_ntex_header(st.hdr_limit.clone(), st.limit_val.clone());
+          h.set_ntex_header(st.hdr_remaining.clone(), rem_val);
+          h.set_ntex_header(st.hdr_reset.clone(), rst_val);
+        });
+      }
+      return next();
+    }
+    let mut err = crate::HttpError::new(429, Some(st.cfg.error_message.clone())).with_code("RATE_LIMITED");
+    if st.cfg.add_headers {
+      err.headers.extend([("x-ratelimit-limit".into(), st.limit_str.clone()), ("x-ratelimit-remaining".into(), "0".into()), ("retry-after".into(), r.reset_secs.to_string())]);
     }
     Box::pin(std::future::ready(Ok(Err(err.into()))))
   })

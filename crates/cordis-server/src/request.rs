@@ -792,13 +792,13 @@ impl Request {
       return false;
     }
     if bytes[0] == b'/' && m.as_bytes() != b"CONNECT" {
-      return true;
+      return bytes.get(1) != Some(&b'/');
     }
     if t == "*" {
       return m.as_bytes() == b"OPTIONS";
     }
     if m.as_bytes() == b"CONNECT" {
-      return !t.contains(['/', '?', '@']) && t.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok());
+      return !t.contains(['/', '?', '@']) && t.rsplit_once(':').is_some_and(|(h, p)| cordis_http::parse_port_bytes(p.as_bytes()).is_some_and(|port| port != 0) && url::Host::parse(h).is_ok());
     }
     url::Url::parse(t).is_ok_and(|u| u.has_host() && !u.authority().contains('@'))
   }

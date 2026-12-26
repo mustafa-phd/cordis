@@ -15,7 +15,7 @@ use common_bench::bench;
 use cordis_core::Context;
 use cordis_server::acl::{AclConfig, AllowedHosts};
 use cordis_server::compression::select_compression;
-use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
+use cordis_server::cookie::{CookieKey, CookieKeyRing, CookieOptions, SameSite, format_set_cookie, sign_cookie_value, verify_cookie_value};
 use cordis_server::cors::{CorsConfig, OriginPolicy};
 use cordis_server::forwarded::{TrustProxyConfig, parse_ip};
 use cordis_server::http::accept::negotiate_media_type;
@@ -264,6 +264,15 @@ fn run_perf_benchmarks() {
   let cookie_opts = CookieOptions::new().with_path("/api").with_domain("example.com").with_max_age(3600).with_http_only(true).with_secure(true).with_same_site(SameSite::Lax);
   bench("cookie_format_set_cookie", 200_000, || {
     black_box(format_set_cookie(black_box("session_id"), black_box("tok_0123456789abcdef"), black_box(&cookie_opts)).unwrap());
+  });
+
+  let cookie_ring = CookieKeyRing::new(CookieKey::from_bytes([0x5Au8; 32]));
+  let signed_cookie = sign_cookie_value("session_id", "tok_0123456789abcdef", &cookie_ring);
+  bench("cookie_sign_value", 200_000, || {
+    black_box(sign_cookie_value(black_box("session_id"), black_box("tok_0123456789abcdef"), black_box(&cookie_ring)));
+  });
+  bench("cookie_verify_value", 200_000, || {
+    black_box(verify_cookie_value(black_box("session_id"), black_box(&signed_cookie), black_box(&cookie_ring)));
   });
 }
 

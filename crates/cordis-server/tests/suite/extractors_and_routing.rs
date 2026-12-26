@@ -737,6 +737,53 @@ async fn url_for_security_multi_optional_inline_separators_and_group_naming() {
   assert_invalid(srv.url_for("multi_archive", [("year", "2026"), ("day", "26")]));
   assert_invalid(srv.url_for("multi_archive", [("day", "26")]));
 
+  // 3b. Non-adjacent optional parameters separated by static or inline delimiters render cleanly;
+  // required parameter bridges still reject omitted earlier optional params to prevent shifting.
+  let _h_non_adj_static = srv
+    .on_with_options(&ctx, "GET", "/:lang?/posts/:page?", RouteOptions::new().name("posts_by_lang"), |req, res| async move {
+      res.text(format!("lang={};page={}", req.param("lang").unwrap_or("none"), req.param("page").unwrap_or("none")));
+      Ok(())
+    })
+    .unwrap();
+  let _h_non_adj_inline = srv
+    .on_with_options(&ctx, "GET", "/:lang?/v:ver/:page?", RouteOptions::new().name("ver_by_lang"), |req, res| async move {
+      res.text(format!("lang={};ver={};page={}", req.param("lang").unwrap_or("none"), req.param("ver").unwrap_or("none"), req.param("page").unwrap_or("none")));
+      Ok(())
+    })
+    .unwrap();
+  let _h_non_adj_mixed = srv
+    .on_with_options(&ctx, "GET", "/:a?/:b?/articles/:c?", RouteOptions::new().name("mixed_opt"), |req, res| async move {
+      res.text(format!("a={};b={};c={}", req.param("a").unwrap_or("none"), req.param("b").unwrap_or("none"), req.param("c").unwrap_or("none")));
+      Ok(())
+    })
+    .unwrap();
+  let _h_req_bridge = srv
+    .on_with_options(&ctx, "GET", "/bridge/:a?/:req/:b?", RouteOptions::new().name("req_bridge"), |req, res| async move {
+      res.text(format!("a={};req={};b={}", req.param("a").unwrap_or("none"), req.param("req").unwrap_or("none"), req.param("b").unwrap_or("none")));
+      Ok(())
+    })
+    .unwrap();
+
+  for (route, params, expected_url, expected_body) in [
+    ("posts_by_lang", vec![], "/posts", "lang=none;page=none"),
+    ("posts_by_lang", vec![("page", "2")], "/posts/2", "lang=none;page=2"),
+    ("posts_by_lang", vec![("lang", ""), ("page", "2")], "/posts/2", "lang=none;page=2"),
+    ("posts_by_lang", vec![("lang", "en"), ("page", "2")], "/en/posts/2", "lang=en;page=2"),
+    ("ver_by_lang", vec![("ver", "1"), ("page", "3")], "/v1/3", "lang=none;ver=1;page=3"),
+    ("ver_by_lang", vec![("lang", "fr"), ("ver", "2"), ("page", "9")], "/fr/v2/9", "lang=fr;ver=2;page=9"),
+    ("mixed_opt", vec![("c", "5")], "/articles/5", "a=none;b=none;c=5"),
+    ("mixed_opt", vec![("a", "x"), ("c", "5")], "/x/articles/5", "a=x;b=none;c=5"),
+    ("req_bridge", vec![("req", "mid")], "/bridge/mid", "a=none;req=mid;b=none"),
+    ("req_bridge", vec![("a", "1"), ("req", "mid"), ("b", "2")], "/bridge/1/mid/2", "a=1;req=mid;b=2"),
+  ] {
+    let url = srv.url_for(route, params).unwrap();
+    assert_eq!(url, expected_url);
+    let resp = send(&srv, TestRequest::get(&url)).await;
+    assert_eq!((resp.status, resp.text().as_str()), (200, expected_body));
+  }
+  assert_invalid(srv.url_for("mixed_opt", [("b", "y"), ("c", "5")]));
+  assert_invalid(srv.url_for("req_bridge", [("req", "mid"), ("b", "2")]));
+
   // 4. Inline separator percent-encoding round-trips cleanly through forward routing.
   let _h_coords = srv
     .on_with_options(&ctx, "GET", "/coords/:lat-:lng", RouteOptions::new().name("coords"), |req, res| async move {

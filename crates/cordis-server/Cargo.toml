@@ -33,6 +33,7 @@ serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true }
 url = { workspace = true }
+zeroize = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs", optional = true }

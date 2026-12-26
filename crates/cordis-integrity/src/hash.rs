@@ -107,6 +107,10 @@ impl Blake3Hasher {
     Self::default()
   }
   #[inline]
+  pub fn new_keyed(key: &[u8; BLAKE3_HASH_LEN]) -> Self {
+    Self { inner: blake3::Hasher::new_keyed(key) }
+  }
+  #[inline]
   pub fn update(&mut self, i: &[u8]) -> &mut Self {
     self.inner.update(i);
     self

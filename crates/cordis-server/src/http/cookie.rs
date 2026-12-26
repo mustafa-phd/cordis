@@ -2,6 +2,7 @@ use super::scan_lut_or;
 use crate::Res;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SameSite {
@@ -130,6 +131,18 @@ impl CookieKey {
     Self(*cordis_integrity::blake3_hash(secret).as_bytes())
   }
 }
+impl Zeroize for CookieKey {
+  fn zeroize(&mut self) {
+    self.0.zeroize();
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+  }
+}
+impl ZeroizeOnDrop for CookieKey {}
+impl Drop for CookieKey {
+  fn drop(&mut self) {
+    self.zeroize();
+  }
+}
 
 /// Key ring supporting zero-downtime cookie signing key rotation.
 #[derive(Clone, PartialEq, Eq)]
@@ -173,7 +186,7 @@ pub struct VerifiedCookie<'a> {
   pub rotated: bool,
 }
 
-const SIGNED_COOKIE_DOMAIN: &[u8] = b"cordis-server:signed-cookie:v1\0";
+const SIGNED_COOKIE_DOMAIN: &[u8] = b"cordis-server:signed-cookie:v2\0";
 const COOKIE_VAL_INVALID: [u8; 256] = {
   let mut t = [1u8; 256];
   let mut b = 0usize;
@@ -198,20 +211,9 @@ const COOKIE_ATTR_INVALID: [u8; 256] = {
 };
 
 fn compute_cookie_mac(key: &CookieKey, name: &str, value: &str) -> [u8; 32] {
-  let mut ipad = [0x36u8; 64];
-  let mut opad = [0x5cu8; 64];
-  for i in 0..32 {
-    ipad[i] ^= key.0[i];
-    opad[i] ^= key.0[i];
-  }
-  let mut inner = cordis_integrity::Blake3Hasher::new();
-  let mut outer = cordis_integrity::Blake3Hasher::new();
-  for s in [&ipad[..], SIGNED_COOKIE_DOMAIN, &(name.len() as u64).to_le_bytes(), name.as_bytes(), &(value.len() as u64).to_le_bytes(), value.as_bytes()] {
-    inner.update(s);
-  }
-  outer.update(&opad);
-  outer.update(inner.finalize().as_bytes());
-  *outer.finalize().as_bytes()
+  let mut hasher = cordis_integrity::Blake3Hasher::new_keyed(&key.0);
+  hasher.update(SIGNED_COOKIE_DOMAIN).update_len_prefixed(name.as_bytes()).update_len_prefixed(value.as_bytes());
+  *hasher.finalize().as_bytes()
 }
 
 pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<String> {

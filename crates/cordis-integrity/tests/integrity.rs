@@ -192,6 +192,32 @@ fn blake3_hash_hex_ct_eq_ord_and_postcard() {
 
 #[cfg(feature = "hash")]
 #[test]
+fn blake3_hasher_new_keyed_matches_blake3_and_isolates_keys() {
+  let key_a = [0x42u8; BLAKE3_HASH_LEN];
+  let mut key_b = key_a;
+  key_b[31] ^= 1;
+
+  let mut keyed = Blake3Hasher::new_keyed(&key_a);
+  keyed.update(b"cordis-server:signed-cookie:v2\0").update_len_prefixed(b"sid").update_len_prefixed(b"tok_123");
+  let digest_a = keyed.finalize();
+
+  let mut raw_msg = Vec::new();
+  raw_msg.extend_from_slice(b"cordis-server:signed-cookie:v2\0");
+  raw_msg.extend_from_slice(&(3u64).to_le_bytes());
+  raw_msg.extend_from_slice(b"sid");
+  raw_msg.extend_from_slice(&(7u64).to_le_bytes());
+  raw_msg.extend_from_slice(b"tok_123");
+
+  assert_eq!(digest_a, Blake3Hash::from_bytes(*blake3::keyed_hash(&key_a, &raw_msg).as_bytes()));
+  assert_ne!(digest_a, blake3_hash(&raw_msg));
+
+  let mut keyed_b = Blake3Hasher::new_keyed(&key_b);
+  keyed_b.update(&raw_msg);
+  assert_ne!(digest_a, keyed_b.finalize());
+}
+
+#[cfg(feature = "hash")]
+#[test]
 fn blake3_hasher_update_postcard_and_flavor_match_allocvec() {
   #[derive(serde::Serialize)]
   struct Payload {
