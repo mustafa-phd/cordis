@@ -657,7 +657,7 @@ impl<'a, 'b> WireReader<'a, 'b> {
   }
   #[inline]
   pub(crate) fn read_usize(&mut self) -> Result<usize, crate::error::IntegrityError> {
-    Ok(usize::try_from(self.read_varint_u64()?).unwrap_or(usize::MAX))
+    self.cursor.read_varint_usize().map_err(|e| self.map_err(e))
   }
   #[cfg(feature = "pqc")]
   #[inline]
