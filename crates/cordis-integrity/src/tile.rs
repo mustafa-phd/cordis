@@ -400,23 +400,29 @@ impl PosixTileStore {
   }
 
   fn stage_temp_file(&self, target: &Path, bytes: &[u8]) -> Result<PathBuf, IntegrityError> {
+    const MAX_TEMP_RETRIES: usize = 64;
     let parent = target.parent().unwrap_or(&self.root);
     fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
-    let seq = POSIX_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-      let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-      file.write_all(bytes)?;
-      file.sync_all()?;
-      Ok(())
-    })();
-    if let Err(err) = write_res {
-      if err.kind() != ErrorKind::AlreadyExists {
+    let pid = std::process::id();
+    let mut attempt = 0usize;
+    loop {
+      let seq = POSIX_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+      let tmp = parent.join(format!(".tmp.{pid}.{seq}"));
+      let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists && attempt + 1 < MAX_TEMP_RETRIES => {
+          attempt += 1;
+          continue;
+        }
+        Err(err) => return Err(io_err(&tmp, err)),
+      };
+      if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&tmp);
+        return Err(io_err(&tmp, err));
       }
-      return Err(io_err(&tmp, err));
+      return Ok(tmp);
     }
-    Ok(tmp)
   }
 
   fn validate_write_locked(&self, level: u8, index: u64, width: usize, bytes: &[u8]) -> Result<PosixWriteAction, IntegrityError> {
@@ -497,7 +503,9 @@ impl MerkleTileStore for PosixTileStore {
     let exact_path = if width < TILE_WIDTH { Some(self.tile_path(level, index, width)?) } else { None };
     let pdir = if width < TILE_WIDTH { Some(self.partial_dir(level, index)?) } else { None };
 
-    for attempt in 0..2 {
+    const MAX_READ_ATTEMPTS: usize = 8;
+    let mut retried_empty = false;
+    for _ in 0..MAX_READ_ATTEMPTS {
       match fs::read(&full_path) {
         Ok(bytes) => {
           let mut full = decode_tile_bytes(&bytes, TILE_WIDTH)?;
@@ -536,13 +544,13 @@ impl MerkleTileStore for PosixTileStore {
             hashes.truncate(width);
             return Ok(Some(hashes));
           }
-          Err(e) if e.kind() == ErrorKind::NotFound => {
-            if attempt == 0 {
-              continue;
-            }
-          }
+          Err(e) if e.kind() == ErrorKind::NotFound => continue,
           Err(e) => return Err(io_err(&wider_path, e)),
         }
+      }
+      if !retried_empty {
+        retried_empty = true;
+        continue;
       }
       return Ok(None);
     }
