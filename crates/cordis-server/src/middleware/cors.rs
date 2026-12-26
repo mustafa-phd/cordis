@@ -90,26 +90,24 @@ struct CompiledCors {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl CompiledCors {
-  fn to_hv(s: &str) -> Option<ntex::http::header::HeaderValue> {
-    ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok()
-  }
   fn new(cfg: CorsConfig) -> Self {
+    let to_hv = crate::http::sanitized_header_value;
     let varies = !matches!(cfg.origin, OriginPolicy::Any);
     let origin = match cfg.origin {
       OriginPolicy::Any => CompiledOrigin::Any,
       OriginPolicy::Reflect => CompiledOrigin::Reflect,
       OriginPolicy::Exact(e) => {
-        let hv = Self::to_hv(&e);
+        let hv = to_hv(&e);
         CompiledOrigin::Exact(e.into_boxed_str(), hv)
       }
       OriginPolicy::List(l) if l.len() <= 8 => {
-        let v: Vec<(Box<str>, ntex::http::header::HeaderValue)> = l.into_iter().filter_map(|o| Self::to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect();
+        let v: Vec<(Box<str>, ntex::http::header::HeaderValue)> = l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect();
         CompiledOrigin::SmallList(v.into_boxed_slice())
       }
       OriginPolicy::List(l) => {
         let mut m = std::collections::HashMap::with_capacity_and_hasher(l.len(), cordis_core::FastBuildHasher::default());
         for o in l {
-          if let Some(hv) = Self::to_hv(&o) {
+          if let Some(hv) = to_hv(&o) {
             m.insert(o.into_boxed_str(), hv);
           }
         }
@@ -118,13 +116,13 @@ impl CompiledCors {
     };
     let methods_str = cfg.methods.join(", ");
     let has_allowed_headers = cfg.allowed_headers.is_some();
-    let allowed_headers_val = cfg.allowed_headers.as_ref().and_then(|a| Self::to_hv(&a.join(", ")));
-    let exposed_headers_val = (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| Self::to_hv(&s));
-    let max_age_val = cfg.max_age.and_then(|m| Self::to_hv(&m.to_string()));
+    let allowed_headers_val = cfg.allowed_headers.as_ref().and_then(|a| to_hv(&a.join(", ")));
+    let exposed_headers_val = (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| to_hv(&s));
+    let max_age_val = cfg.max_age.and_then(|m| to_hv(&m.to_string()));
     Self {
       origin,
       varies,
-      methods_val: Self::to_hv(&methods_str),
+      methods_val: to_hv(&methods_str),
       allowed_headers_val,
       has_allowed_headers,
       exposed_headers_val,

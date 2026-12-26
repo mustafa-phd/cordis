@@ -74,6 +74,7 @@ pub use extract::Handler;
 pub use extract::{Extension, Form, FromRequest, FromRequestParts, MatchedPath, Path, Query, State};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
+pub use http::cookie::{CookieKey, CookieKeyRing, VerifiedCookie};
 #[cfg(not(target_arch = "wasm32"))]
 pub use http::sse::Sse;
 pub use http::{accept, cookie, sse};
