@@ -70,8 +70,8 @@ fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> Result<IncomingBody
       std::task::Poll::Ready(Some(Err(e))) => {
         let err = ServerError::internal(format!("payload read: {e}"));
         return Ok(match acc.finish() {
-          Some(c) => IncomingBody::NativeStream(Box::pin(futures_util::stream::iter([Ok(c), Err(err)]))),
-          None => IncomingBody::NativeStream(Box::pin(futures_util::stream::once(async move { Err(err) }))),
+          Some(c) => IncomingBody::native_stream(Box::pin(futures_util::stream::iter([Ok(c), Err(err)]))),
+          None => IncomingBody::native_stream(Box::pin(futures_util::stream::once(async move { Err(err) }))),
         });
       }
       std::task::Poll::Ready(Some(Ok(chunk))) => {
@@ -106,7 +106,7 @@ fn spawn_ntex_body_stream(pre: Option<NativeBytes>, mut payload: ntex::http::Pay
       permit.send(c.map_err(|e| ServerError::internal(format!("payload read: {e}"))));
     }
   });
-  IncomingBody::NativeStream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
+  IncomingBody::native_stream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
 }
 
 async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot>, mut nreq: ntex::http::Request) -> HttpResponse {

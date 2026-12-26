@@ -731,3 +731,116 @@ async fn error_json_wire_format_escapes_special_chars_for_problem_details_and_le
     dispose(&ctx).await;
   }
 }
+
+#[tokio::test]
+async fn request_clone_preserves_state_extensions_and_streaming_body() {
+  use cordis_server::{Extension, Handler, State, async_middleware};
+  use std::sync::Arc;
+
+  struct AppTag(&'static str);
+  struct MwTag(&'static str);
+
+  let (ctx, server) = start_no_comp().await;
+  server.with_state(AppTag("prod-state"));
+
+  let inner_handler = Arc::new(|State(app): State<AppTag>, Extension(tag): Extension<MwTag>, req: Request| async move {
+    let hdr = req.header("x-mw").unwrap_or_default().into_owned();
+    let cookie = req.cookies().get("sid").cloned().unwrap_or_default();
+    let body = req.body_bytes().await?;
+    Ok::<_, cordis_server::ServerError>(format!("state={};ext={};hdr={hdr};cookie={cookie};len={};head={};tail={}", app.0, tag.0, body.len(), body[0] as char, body[body.len() - 1] as char))
+  });
+
+  server
+    .post(
+      &ctx,
+      "/stream",
+      async_middleware(move |req, res, _| {
+        let handler = Arc::clone(&inner_handler);
+        async move {
+          assert_eq!(req.cookies().get("sid").map(String::as_str), Some("old"));
+          req.insert_ext(MwTag("mw-ext"));
+          let req = req.with_header("x-mw", "injected").with_header("cookie", "sid=new");
+          handler.call(req, res).await
+        }
+      }),
+      cordis_server::RouteOptions::new(),
+    )
+    .unwrap();
+
+  // Send a >64 KiB body over live TCP so ntex creates IncomingBody::NativeStream.
+  let mut payload = vec![b'a'; 70 * 1024];
+  payload[0] = b'S';
+  let last = payload.len() - 1;
+  payload[last] = b'E';
+  let resp = send(&server, TestRequest::post("/stream").header("cookie", "sid=old").body(payload)).await;
+  assert_eq!(resp.status, 200, "unexpected error: {}", resp.text());
+  assert_eq!(resp.text(), format!("state=prod-state;ext=mw-ext;hdr=injected;cookie=new;len={};head=S;tail=E", 70 * 1024));
+
+  // Buffered body clones remain independent when mutated via with_body.
+  let orig = Request::post("/buf").with_body(b"original".to_vec());
+  let mutated = orig.clone().with_body(b"changed".to_vec());
+  assert_eq!(orig.body_bytes().await.unwrap().as_ref(), b"original");
+  assert_eq!(mutated.body_bytes().await.unwrap().as_ref(), b"changed");
+
+  // Unique (strong_count == 1) cookie header mutation invalidates cached cookies.
+  let req = Request::get("/c").with_header("cookie", "k=v1");
+  assert_eq!(req.cookies().get("k").map(String::as_str), Some("v1"));
+  let req = req.with_header("cookie", "k=v2");
+  assert_eq!(req.cookies().get("k").map(String::as_str), Some("v2"));
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn route_check_bail_returns_405_and_auto_options() {
+  use cordis_server::{RouteKind, RouteOptions, async_middleware};
+
+  let (ctx, srv) = in_mem(no_comp_cfg());
+  text_route(&srv, &ctx, "GET", "/items", "get-items");
+  text_route(&srv, &ctx, "POST", "/items", "post-items");
+  text_route(&srv, &ctx, "GET", "/dyn/:id", "get-dyn");
+  text_route(&srv, &ctx, "POST", "/dyn/:id", "post-dyn");
+  text_route(&srv, &ctx, "OPTIONS", "/opt", "explicit-opt");
+  text_route(&srv, &ctx, "POST", "/opt", "post-opt");
+  srv.get(&ctx, "/pass", async_middleware(|_, _, _| async { Ok(None) }), RouteOptions::new()).unwrap();
+  text_route(&srv, &ctx, "POST", "/pass", "post-pass");
+
+  let bail_get_and_opt = on_route_check(&ctx, |p| {
+    let RouteKind::Http { ref method } = p.route.kind;
+    let is_pass = matches!(&p.route.pattern, cordis_server::RoutePatternDescriptor::Pattern { full_pattern, .. } if full_pattern == "/pass");
+    if !is_pass && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("OPTIONS")) {
+      return Ok(Some(true));
+    }
+    Ok(None)
+  });
+
+  // Bailing GET /items when POST /items is active returns 405 with Allow: OPTIONS, POST.
+  let r_get = srv.inject(Request::get("/items")).await;
+  assert_eq!((r_get.status, r_get.headers.get("allow")), (405, Some("OPTIONS, POST")));
+
+  // Dynamic route: bailing GET /dyn/:id when POST /dyn/:id is active returns 405.
+  let r_dyn = srv.inject(Request::get("/dyn/42")).await;
+  assert_eq!((r_dyn.status, r_dyn.headers.get("allow")), (405, Some("OPTIONS, POST")));
+
+  // Multi-matched routes (RouteLookup::Matched): all bailed still returns 405.
+  text_route(&srv, &ctx, "GET", "/items", "get-items-2");
+  let r_multi = srv.inject(Request::get("/items")).await;
+  assert_eq!((r_multi.status, r_multi.headers.get("allow")), (405, Some("OPTIONS, POST")));
+
+  // Bailing explicit OPTIONS /opt when POST /opt is active returns auto-OPTIONS 200.
+  let r_opt = srv.inject(Request::options("/opt")).await;
+  assert_eq!((r_opt.status, r_opt.headers.get("allow")), (200, Some("OPTIONS, POST")));
+  assert!(r_opt.bytes().await.unwrap().is_empty());
+
+  // Non-bailed handler returning Ok(None) without finalizing preserves 404 (not 405).
+  let r_pass = srv.inject(Request::get("/pass")).await;
+  assert_eq!(r_pass.status, 404);
+
+  // When all other-method routes are also bailed, fall through to 404.
+  drop(bail_get_and_opt);
+  let _bail_all = on_route_check(&ctx, |_| Ok(Some(true)));
+  let r_none = srv.inject(Request::get("/items")).await;
+  assert_eq!(r_none.status, 404);
+
+  dispose(&ctx).await;
+}

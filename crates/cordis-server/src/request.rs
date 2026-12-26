@@ -40,8 +40,15 @@ pub(crate) enum IncomingBody {
   Empty,
   Buffered(InnerBytes),
   #[cfg(not(target_arch = "wasm32"))]
-  NativeStream(BoxNativeByteStream),
+  NativeStream(Arc<Mutex<Option<BoxNativeByteStream>>>),
   Consumed,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl IncomingBody {
+  #[inline]
+  pub(crate) fn native_stream(s: BoxNativeByteStream) -> Self {
+    Self::NativeStream(Arc::new(Mutex::new(Some(s))))
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -259,10 +266,21 @@ impl Clone for RequestInner {
   #[inline(never)]
   fn clone(&self) -> Self {
     let body = match &*lock(&self.body) {
+      IncomingBody::Empty => IncomingBody::Empty,
       IncomingBody::Buffered(b) => IncomingBody::Buffered(b.clone()),
-      _ => IncomingBody::Empty,
+      #[cfg(not(target_arch = "wasm32"))]
+      IncomingBody::NativeStream(s) => IncomingBody::NativeStream(Arc::clone(s)),
+      IncomingBody::Consumed => IncomingBody::Consumed,
     };
     let cloned = Request::new_inner(self.method.clone(), self.url.clone(), self.path_len, self.headers.clone(), body, self.body_limit.load(Ordering::Acquire), self.remote_ip);
+    if let Some(state) = self.app_state.get() {
+      let _ = cloned.app_state.set(Arc::clone(state));
+    }
+    if let Some(exts) = self.lazy.get().and_then(|l| read(&l.extensions.0).clone()) {
+      let mut lazy = Box::<LazyRequestData>::default();
+      lazy.extensions = Extensions(RwLock::new(Some(exts)));
+      let _ = cloned.lazy.set(lazy);
+    }
     if let Some(route) = self.matched_route.get() {
       let _ = cloned.matched_route.set(Arc::clone(route));
     }
@@ -356,8 +374,17 @@ impl Request {
         Cow::Borrowed(_) => v,
         Cow::Owned(s) => s,
       };
-      let hdrs = &mut self.inner_mut().headers;
-      if append { hdrs.append(k, v) } else { hdrs.set(k, v) }
+      let inner = self.inner_mut();
+      if append {
+        inner.headers.append(k, v)
+      } else {
+        inner.headers.set(k, v)
+      }
+      if k.eq_ignore_ascii_case("cookie")
+        && let Some(l) = inner.lazy.get_mut()
+      {
+        l.cookies = OnceLock::new();
+      }
     }
   }
   #[inline]
@@ -375,7 +402,17 @@ impl Request {
   impl_delegators! {
     pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.apply_header(k.as_ref(), v.into(), false); self };
     pub fn with_append_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.apply_header(k.as_ref(), v.into(), true); self };
-    pub fn with_headers(mut self, headers: Headers) -> Self => { self.inner_mut().headers.extend_from(&headers); self };
+    pub fn with_headers(mut self, headers: Headers) -> Self => {
+      let has_cookie = headers.has("cookie");
+      let inner = self.inner_mut();
+      inner.headers.extend_from(&headers);
+      if has_cookie
+        && let Some(l) = inner.lazy.get_mut()
+      {
+        l.cookies = OnceLock::new();
+      }
+      self
+    };
     pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self => { let b = body.into(); *lock(&self.inner_mut().body) = if b.is_empty() { IncomingBody::Empty } else { IncomingBody::Buffered(b.into()) }; self };
     pub fn with_text(mut self, text: impl Into<String>) -> Self => { if !self.inner.headers.has("content-type") { self.inner_mut().headers.set_sanitized("content-type", "text/plain; charset=utf-8"); } self.with_body(text.into().into_bytes()) };
     #[cfg(feature = "json")]
@@ -617,20 +654,23 @@ impl Request {
       IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
       IncomingBody::Buffered(b) => Ok(Box::pin(stream::once(std::future::ready(Ok(Self::inner_to_bytes(b)))))),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NativeStream(s) => match lim {
-        None => Ok(Box::pin(s.map(|item| item.map(Bytes::from_owner)))),
-        Some(max) => Ok(Box::pin(stream::unfold((Some(s), 0usize), move |(s, mut seen)| async move {
-          let mut s = s?;
-          match s.next().await? {
-            Ok(c) if seen.saturating_add(c.len()) > max => Some((Err(payload_too_large()), (None, seen))),
-            Ok(c) => {
-              seen += c.len();
-              Some((Ok(Bytes::from_owner(c)), (Some(s), seen)))
+      IncomingBody::NativeStream(s) => {
+        let Some(s) = lock(&s).take() else { return Err(ServerError::internal("request body already consumed")) };
+        match lim {
+          None => Ok(Box::pin(s.map(|item| item.map(Bytes::from_owner)))),
+          Some(max) => Ok(Box::pin(stream::unfold((Some(s), 0usize), move |(s, mut seen)| async move {
+            let mut s = s?;
+            match s.next().await? {
+              Ok(c) if seen.saturating_add(c.len()) > max => Some((Err(payload_too_large()), (None, seen))),
+              Ok(c) => {
+                seen += c.len();
+                Some((Ok(Bytes::from_owner(c)), (Some(s), seen)))
+              }
+              Err(e) => Some((Err(e), (None, seen))),
             }
-            Err(e) => Some((Err(e), (None, seen))),
-          }
-        }))),
-      },
+          }))),
+        }
+      }
       IncomingBody::Consumed => Err(ServerError::internal("request body already consumed")),
     }
   }
@@ -641,7 +681,8 @@ impl Request {
       IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
       IncomingBody::Buffered(b) => Ok(Self::inner_to_bytes(b)),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NativeStream(mut s) => {
+      IncomingBody::NativeStream(s) => {
+        let Some(mut s) = lock(&s).take() else { return Err(ServerError::internal("request body already consumed")) };
         let mut acc = NativeChunkAcc::default();
         while let Some(c) = s.next().await {
           let chunk = c?;
