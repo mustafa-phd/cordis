@@ -41,9 +41,13 @@ cargo run -p cordis-cli -- create my-plugin --template wasm-plugin --yes
 cd my-plugin
 cargo test
 cargo build --target wasm32-wasip2 --release
+
+# Scaffold a WASI HTTP (`wasi-http`) or WASI Cloud (`wasi-cloud`) plugin offline
+cargo run -p cordis-cli -- create my-http-plugin --template wasi-http --yes
+cargo run -p cordis-cli -- create my-cloud-plugin --template wasi-cloud --yes
 ```
 
-Run `cargo run -p cordis-cli -- create --help` for all options (`--template <rust-app|wasm-plugin>`, `--yes`, `--force`, `--ignore-existing`, `--git`, `--dry-run`). For polyglot WebAssembly Component Model plugins in C, C++, Go, Python, JavaScript, or TypeScript, see the reference projects under [`examples/`](./examples) (`wasm-plugin-c`, `wasm-plugin-cpp`, `wasm-plugin-go`, `wasm-plugin-python`, `wasm-plugin-js`, `wasm-plugin-ts`) configured with explicit `build: [...]` commands in `cordis.yml` (see [`docs/guide/advanced/rust-wasm-plugins.md`](./docs/guide/advanced/rust-wasm-plugins.md)).
+Run `cargo run -p cordis-cli -- create --help` for all options (`--template <rust-app|wasm-plugin|wasi-http|wasi-cloud>`, `--yes`, `--force`, `--ignore-existing`, `--git`, `--dry-run`). For polyglot WebAssembly Component Model plugins in C, C++, Go, Python, JavaScript, or TypeScript, see the reference projects under [`examples/`](./examples) (`wasm-plugin-c`, `wasm-plugin-cpp`, `wasm-plugin-go`, `wasm-plugin-python`, `wasm-plugin-js`, `wasm-plugin-ts`) configured with explicit `build: [...]` commands in `cordis.yml` (see [`docs/guide/advanced/rust-wasm-plugins.md`](./docs/guide/advanced/rust-wasm-plugins.md)).
 
 ## WASM Plugin Example (`examples/wasm-plugin`)
 
