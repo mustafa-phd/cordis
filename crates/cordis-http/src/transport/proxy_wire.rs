@@ -65,6 +65,11 @@ fn parse_headers_grow<'a, T>(mut run: impl for<'b> FnMut(&'b mut [httparse::Head
   }
 }
 
+fn parse_content_length(value: &[u8]) -> Option<u64> {
+  let s = std::str::from_utf8(value).ok()?.trim();
+  (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u64>().ok()).flatten()
+}
+
 fn parse_proxy_req_head(buf: &[u8]) -> io::Result<Option<(usize, Option<u64>, bool)>> {
   let mut parsed = None;
   let status = parse_headers_grow(|hdrs| {
@@ -75,9 +80,11 @@ fn parse_proxy_req_head(buf: &[u8]) -> io::Result<Option<(usize, Option<u64>, bo
         head_len,
         req.headers.iter().try_fold((None::<u64>, false), |(mut cl, mut chunked), h| {
           if h.name.eq_ignore_ascii_case("content-length") {
-            let n = std::str::from_utf8(h.value).ok().map(str::trim).and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| inv("invalid Content-Length"))?;
+            let n = parse_content_length(h.value).ok_or_else(|| inv("invalid Content-Length"))?;
             ensure!(cl.replace(n).is_none() && !chunked, inv("conflicting Content-Length"));
-          } else if h.name.eq_ignore_ascii_case("transfer-encoding") && std::str::from_utf8(h.value).is_ok_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))) {
+          } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            let v = std::str::from_utf8(h.value).map_err(|_| inv("invalid Transfer-Encoding"))?.trim();
+            ensure!(!chunked && v.eq_ignore_ascii_case("chunked"), inv("unsupported Transfer-Encoding"));
             ensure!(cl.is_none(), inv("conflicting Transfer-Encoding"));
             chunked = true;
           }
@@ -108,12 +115,15 @@ fn parse_connect_resp_head(head_bytes: &[u8]) -> io::Result<(usize, u16, String)
       parsed = Some((|| {
         let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
         let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
+        let is_success = code.is_success();
         let mut saw_cl = false;
         for h in resp.headers.iter() {
           if h.name.eq_ignore_ascii_case("content-length") {
-            let ok = std::str::from_utf8(h.value).ok().map(str::trim).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok());
-            ensure!(!saw_cl && ok, inv("invalid or duplicate Content-Length in proxy CONNECT response"));
+            ensure!(!is_success, inv("forbidden Content-Length in 2xx proxy CONNECT response"));
+            ensure!(!saw_cl && parse_content_length(h.value).is_some(), inv("invalid or duplicate Content-Length in proxy CONNECT response"));
             saw_cl = true;
+          } else if is_success && h.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(inv("forbidden Transfer-Encoding in 2xx proxy CONNECT response"));
           }
         }
         Ok((n, code.as_u16(), reason))

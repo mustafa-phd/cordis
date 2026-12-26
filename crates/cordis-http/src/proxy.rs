@@ -173,7 +173,7 @@ impl IpRange {
   }
 }
 #[inline]
-fn parse_port_bytes(b: &[u8]) -> Option<u16> {
+pub fn parse_port_bytes(b: &[u8]) -> Option<u16> {
   bail_if!(b.is_empty(), None);
   let mut val = 0u32;
   for &c in b {
