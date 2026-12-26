@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use cordis_core::lock;
-use cordis_integrity::Blake3Hash;
+use cordis_integrity::{Blake3Hash, InlineMap};
 use cordis_ssr::{
   ErrorMode, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_reserved_cordis_attr,
   is_srcdoc_attr, is_srcset_attr, is_url_attr, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_url_attr,
@@ -23,59 +23,6 @@ use crate::ir::{
   AsyncSlotProducer, CompiledTemplate, CompiledTemplateOps, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, EscapeContext, ExecOp, ExecProgAccess, ExecProgram, FastPropArg, GuardedTarget,
   HostRegistry, SanitizedAttrKind, VmLimits, WriteCtx,
 };
-
-#[allow(clippy::large_enum_variant)]
-enum InlineMap<'a, V, const N: usize> {
-  Inline { entries: [Option<(&'a str, V)>; N], len: usize },
-  Heap(HashMap<&'a str, V>),
-}
-impl<'a, V, const N: usize> InlineMap<'a, V, N> {
-  const fn new() -> Self {
-    Self::Inline { entries: [const { None }; N], len: 0 }
-  }
-  fn get(&self, key: &str) -> Option<&V> {
-    match self {
-      Self::Inline { entries, len } => entries[..*len].iter().flatten().find_map(|(k, v)| (*k == key).then_some(v)),
-      Self::Heap(m) => m.get(key),
-    }
-  }
-  fn insert(&mut self, key: &'a str, val: V) {
-    match self {
-      Self::Inline { entries, len } => {
-        for (k, v) in entries[..*len].iter_mut().flatten() {
-          if *k == key {
-            *v = val;
-            return;
-          }
-        }
-        if *len < N {
-          entries[*len] = Some((key, val));
-          *len += 1;
-          return;
-        }
-        let mut map = HashMap::with_capacity(N * 2);
-        for slot in entries.iter_mut() {
-          if let Some((k, v)) = slot.take() {
-            map.insert(k, v);
-          }
-        }
-        map.insert(key, val);
-        *self = Self::Heap(map);
-      }
-      Self::Heap(m) => {
-        m.insert(key, val);
-      }
-    }
-  }
-}
-impl<'a> InlineMap<'a, Cow<'a, TemplateValue>, 8> {
-  fn as_props(&self) -> Props<'_> {
-    match self {
-      Self::Inline { entries, len } => Props::Inline(&entries[..*len]),
-      Self::Heap(m) => Props::Map(m),
-    }
-  }
-}
 
 pub(crate) type ResolvedChildSlot = Option<(Option<Arc<Path>>, Arc<CompiledTemplate>)>;
 
@@ -829,9 +776,11 @@ struct EvalFrame<'a> {
   slots: Option<&'a SlotScope<'a>>,
 }
 
+type SlotEntry = (u32, u32, RefCell<SlotState>);
+
 enum SlotEntries<'a> {
   Single(&'a str, u32, u32, RefCell<SlotState>),
-  Many(Box<InlineMap<'a, (u32, u32, RefCell<SlotState>), 4>>),
+  Many(Box<InlineMap<&'a str, SlotEntry, 4>>),
 }
 
 struct SlotScope<'a> {
@@ -1476,13 +1425,13 @@ impl Eval<'_> {
     &mut self, prog: &ExecProgram, props: &[(u32, u32, FastPropArg)], env: &EvalEnv<'_, '_>, slot_slice: &[SlotVal<'_>], child: &CompiledTemplate, child_path: Option<&Path>,
     slot_scope: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>,
   ) -> Result<(), TemplateError> {
-    let mut cp = InlineMap::new();
+    let mut cp: InlineMap<&str, Cow<'_, TemplateValue>> = InlineMap::new();
     for (ko, kl, v) in props {
       let k = prog.pool_str(*ko, *kl);
       let val = self.resolve_fast_prop_arg(prog, v, env, slot_slice)?;
       cp.insert(k, val);
     }
-    self.eval_child(child, child_path, cp.as_props(), slot_scope, out)
+    self.eval_child(child, child_path, Props::Inline(&cp), slot_scope, out)
   }
 }
 
