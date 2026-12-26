@@ -178,6 +178,16 @@ impl Inject {
     inj
   }
   #[inline]
+  fn adjust_required(&mut self, was_req: bool, now_req: bool) {
+    if was_req != now_req {
+      if now_req {
+        self.required_count += 1;
+      } else {
+        self.required_count -= 1;
+      }
+    }
+  }
+  #[inline]
   fn insert(mut self, name: SmallName, required: bool, metadata: Option<AnyArc>) -> Self {
     match &mut self.entries {
       InjectEntries::Inline { len, items } => {
@@ -187,22 +197,14 @@ impl Inject {
           if slot.0.as_str() == key {
             let was_req = slot.1.required;
             slot.1 = InjectEntry { required, metadata };
-            if was_req != required {
-              if required {
-                self.required_count += 1;
-              } else {
-                self.required_count -= 1;
-              }
-            }
+            self.adjust_required(was_req, required);
             return self;
           }
         }
         if n < 4 {
           items[n] = Some((name, InjectEntry { required, metadata }));
           *len += 1;
-          if required {
-            self.required_count += 1;
-          }
+          self.adjust_required(false, required);
           return self;
         }
         let mut v = Vec::with_capacity(8);
@@ -213,28 +215,18 @@ impl Inject {
         }
         v.push((name, InjectEntry { required, metadata }));
         v.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-        if required {
-          self.required_count += 1;
-        }
+        self.adjust_required(false, required);
         self.entries = InjectEntries::Many(v);
       }
       InjectEntries::Many(v) => match v.binary_search_by(|(k, _)| k.as_str().cmp(name.as_str())) {
         Ok(idx) => {
           let was_req = v[idx].1.required;
           v[idx].1 = InjectEntry { required, metadata };
-          if was_req != required {
-            if required {
-              self.required_count += 1;
-            } else {
-              self.required_count -= 1;
-            }
-          }
+          self.adjust_required(was_req, required);
         }
         Err(idx) => {
-          if required {
-            self.required_count += 1;
-          }
           v.insert(idx, (name, InjectEntry { required, metadata }));
+          self.adjust_required(false, required);
         }
       },
     }
@@ -519,12 +511,13 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, q: AdmQuery<'_>) -> AdmR
     let f = cur_ctx.fiber();
     let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(q.name).1) == q.iso_ver;
     let d = read(&f.inner.data);
+    let adm_for = |opt: bool| if f.id() == fiber.id() { AdmResolution::Hit(AdmHit::SelfFiber(opt)) } else { AdmResolution::Ancestor(f.clone(), opt) };
     if d.provisions.contains(q.name, q.realm) {
-      res = if f.id() == fiber.id() { AdmResolution::Hit(AdmHit::SelfFiber(false)) } else { AdmResolution::Ancestor(f.clone(), false) };
+      res = adm_for(false);
       break;
     }
     if check_inject && let Some(req) = d.inject.requirement(q.name).or_else(|| prefix.and_then(|p| d.inject.requirement(p))) {
-      res = if f.id() == fiber.id() { AdmResolution::Hit(AdmHit::SelfFiber(!req)) } else { AdmResolution::Ancestor(f.clone(), !req) };
+      res = adm_for(!req);
       break;
     }
     drop(d);

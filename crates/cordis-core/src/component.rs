@@ -283,14 +283,7 @@ pub(super) struct ComponentRuntime {
 }
 impl ComponentRuntime {
   fn from_component(c: &Component) -> Arc<Self> {
-    Arc::new(Self {
-      id: c.id,
-      name: c.name.clone(),
-      provide_set: if c.provide.is_empty() { FastSet::default() } else { c.provide.iter().cloned().collect() },
-      provide: c.provide.clone(),
-      executor: c.executor.clone(),
-      fibers: RwLock::new(FiberSet::Empty),
-    })
+    Self::from_owned(c.id, c.name.clone(), c.provide.clone(), c.executor.clone())
   }
   fn from_owned(id: u64, name: Option<Arc<str>>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<Self> {
     let provide_set = if provide.is_empty() { FastSet::default() } else { provide.iter().cloned().collect() };
