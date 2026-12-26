@@ -118,6 +118,17 @@ enum SyncMode<'a> {
   Fallback,
 }
 impl EffectEntry {
+  #[inline]
+  pub(super) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
+    if self.disposed.load(Ordering::Acquire) {
+      return None;
+    }
+    let s = lock(&self.state);
+    match &s.disposer {
+      Some(InternalDisposer::EventHook { bus, entry }) => Some(f(bus, entry)),
+      _ => None,
+    }
+  }
   fn detach_from_owner(&self) {
     let (o, k) = {
       let mut s = lock(&self.state);
