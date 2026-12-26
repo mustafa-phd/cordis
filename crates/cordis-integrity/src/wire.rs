@@ -13,23 +13,6 @@ use crate::http::{is_valid_http_header_value, validate_http_headers};
 pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
 pub const DEFAULT_MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
 
-#[inline]
-fn map_encode_err(err: PostcardDecodeError) -> postcard::Error {
-  match err {
-    PostcardDecodeError::Postcard(e) => e,
-    PostcardDecodeError::PayloadTooLarge { .. } => postcard::Error::SerializeBufferFull,
-    _ => postcard::Error::SerdeSerCustom,
-  }
-}
-
-#[inline]
-fn map_decode_err(err: PostcardDecodeError) -> postcard::Error {
-  match err {
-    PostcardDecodeError::Postcard(e) => e,
-    _ => postcard::Error::DeserializeBadEncoding,
-  }
-}
-
 macro_rules! impl_envelope_postcard {
   ($ty:ty) => {
     impl $ty {
@@ -43,10 +26,10 @@ macro_rules! impl_envelope_postcard {
         Ok(value)
       }
       pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        self.to_postcard_bounded().map_err(map_encode_err)
+        self.to_postcard_bounded().map_err(PostcardDecodeError::into_postcard_encode_error)
       }
       pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        Self::from_postcard_bounded(bytes).map_err(map_decode_err)
+        Self::from_postcard_bounded(bytes).map_err(PostcardDecodeError::into_postcard_decode_error)
       }
     }
   };
@@ -144,7 +127,7 @@ impl HttpResponseEnvelope {
     Self::postcard(200, value)
   }
   pub fn postcard<T: Serialize + ?Sized>(status: u16, value: &T) -> Result<Self, postcard::Error> {
-    Ok(Self::new(status, encode_postcard_bounded(value, DEFAULT_MAX_ENVELOPE_BYTES).map_err(map_encode_err)?))
+    Ok(Self::new(status, encode_postcard_bounded(value, DEFAULT_MAX_ENVELOPE_BYTES).map_err(PostcardDecodeError::into_postcard_encode_error)?))
   }
   pub fn text(body: impl Into<String>) -> Self {
     Self { status: 200, status_text: String::new(), headers: vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }
