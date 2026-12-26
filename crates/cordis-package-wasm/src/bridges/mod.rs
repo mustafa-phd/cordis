@@ -83,7 +83,7 @@ pub fn decode_rpc_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8], max_byte
 }
 
 #[inline]
-pub(crate) fn decode_rpc_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes: usize) -> Result<T, String> {
+fn decode_rpc_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes: usize) -> Result<T, String> {
   crate::wire::codec::decode_bounded_borrowed(bytes, max_bytes).map_err(|e| e.to_string())
 }
 

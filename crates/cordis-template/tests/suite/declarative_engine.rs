@@ -1628,3 +1628,59 @@ async fn iso29119_inline_map_and_slot_spill_boundary_values() {
     assert_eq!(render_all_modes(&tpl, &HashMap::new(), &base_ctx).await, n.to_string(), "expr stack spill boundary N={n}");
   }
 }
+
+#[test]
+fn render_to_string_async_single_slot_timeout_outside_tokio_runtime_does_not_panic() {
+  struct YieldOnce(bool);
+  impl std::future::Future for YieldOnce {
+    type Output = Result<String, TemplateError>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      if !self.0 {
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      } else {
+        Poll::Ready(Ok("<span>resolved</span>".to_owned()))
+      }
+    }
+  }
+
+  assert!(tokio::runtime::Handle::try_current().is_err(), "test must execute outside a Tokio runtime");
+  let opts =
+    cordis_ssr::RenderOptions { boundary_timeout: Some(std::time::Duration::from_millis(50)), render_timeout: Some(std::time::Duration::from_millis(100)), ..cordis_ssr::RenderOptions::default() };
+  let ctx = RenderContext::new().with_options(opts).with_async_slot("s", || YieldOnce(false));
+  let tpl = compile("<div><slot name=\"s\" /></div>");
+  let empty_props = HashMap::new();
+
+  let mut fut = std::pin::pin!(render_to_string_async(&tpl, &empty_props, &ctx));
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut result = None;
+  for _ in 0..16 {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      result = Some(out);
+      break;
+    }
+  }
+  assert_eq!(result.expect("future should complete without a Tokio runtime").unwrap(), "<div><span>resolved</span></div>");
+}
+
+#[tokio::test(start_paused = true)]
+async fn render_to_string_async_single_slot_failure_and_timeout_emit_default_fallback() {
+  let no_fb_tpl = compile("<main><slot name=\"s\" /></main>");
+  let empty_fb_tpl = compile("<main><slot name=\"s\"></slot></main>");
+  let inline_fb_tpl = compile("<main><slot name=\"s\"><em>local</em></slot></main>");
+  let expected_default = format!("<main>{}</main>", cordis_ssr::FALLBACK);
+
+  // 1. Single-slot error without inline fallback emits cordis_ssr::FALLBACK
+  let fail_ctx = RenderContext::new().with_async_slot("s", || async { Err(TemplateError::Render("slot failed".into())) });
+  assert_eq!(render_to_string_async(&no_fb_tpl, &HashMap::new(), &fail_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&empty_fb_tpl, &HashMap::new(), &fail_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&inline_fb_tpl, &HashMap::new(), &fail_ctx).await.unwrap(), "<main><em>local</em></main>");
+
+  // 2. Single-slot timeout without inline fallback emits cordis_ssr::FALLBACK
+  let timeout_opts = cordis_ssr::RenderOptions { boundary_timeout: Some(std::time::Duration::from_millis(50)), ..cordis_ssr::RenderOptions::default() };
+  let timeout_ctx = RenderContext::new().with_options(timeout_opts).with_async_slot("s", std::future::pending::<Result<String, TemplateError>>);
+  assert_eq!(render_to_string_async(&no_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&empty_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&inline_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), "<main><em>local</em></main>");
+}

@@ -350,81 +350,6 @@ pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
 }
 
 #[inline]
-fn parse_u8_2(a: u8, b: u8) -> Option<u8> {
-  let d0 = a.wrapping_sub(b'0');
-  let d1 = b.wrapping_sub(b'0');
-  if d0 <= 9 && d1 <= 9 { Some(d0 * 10 + d1) } else { None }
-}
-
-#[inline]
-fn parse_imf_fixdate_fast(b: &[u8]) -> Option<SystemTime> {
-  // Format: "Wed, 21 Oct 2015 07:28:00 GMT" (exact 29 bytes)
-  if b.len() != 29 || b[3] != b',' || b[4] != b' ' || b[7] != b' ' || b[11] != b' ' || b[16] != b' ' || b[19] != b':' || b[22] != b':' || &b[25..29] != b" GMT" {
-    return None;
-  }
-  let valid_day_name = matches!(&b[0..3], b"Sun" | b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat");
-  if !valid_day_name {
-    return None;
-  }
-  let day = parse_u8_2(b[5], b[6])?;
-  let month: u8 = match &b[8..11] {
-    b"Jan" => 1,
-    b"Feb" => 2,
-    b"Mar" => 3,
-    b"Apr" => 4,
-    b"May" => 5,
-    b"Jun" => 6,
-    b"Jul" => 7,
-    b"Aug" => 8,
-    b"Sep" => 9,
-    b"Oct" => 10,
-    b"Nov" => 11,
-    b"Dec" => 12,
-    _ => return None,
-  };
-  let y_hi = u32::from(parse_u8_2(b[12], b[13])?);
-  let y_lo = u32::from(parse_u8_2(b[14], b[15])?);
-  let year = y_hi * 100 + y_lo;
-  if year < 1970 {
-    return None;
-  }
-  let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-  let max_day = match month {
-    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-    4 | 6 | 9 | 11 => 30,
-    2 => {
-      if leap {
-        29
-      } else {
-        28
-      }
-    }
-    _ => return None,
-  };
-  if day == 0 || day > max_day {
-    return None;
-  }
-  let hour = parse_u8_2(b[17], b[18])?;
-  let min = parse_u8_2(b[20], b[21])?;
-  let sec = parse_u8_2(b[23], b[24])?;
-  if hour >= 24 || min >= 60 || sec >= 60 {
-    return None;
-  }
-  let y = i64::from(year) - i64::from(month <= 2);
-  let era = y.div_euclid(400);
-  let yoe = (y - era * 400) as u64;
-  let m_adj = u64::from(month) + if month > 2 { 0 } else { 12 } - 3;
-  let doy = (153 * m_adj + 2) / 5 + u64::from(day) - 1;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  let days = era * 146_097 + doe as i64 - 719_468;
-  if days < 0 {
-    return None;
-  }
-  let secs = (days as u64) * 86_400 + u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec);
-  std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
-}
-
-#[inline]
 fn parse_retry_after_seconds_trimmed(b: &[u8]) -> Option<Duration> {
   if b.is_empty() || b[0].wrapping_sub(b'0') > 9 {
     return None;
@@ -471,7 +396,7 @@ crate::fwd_methods! {
     if let Some(secs) = parse_retry_after_seconds_trimmed(b) {
       return Some(secs);
     }
-    let target = parse_imf_fixdate_fast(b).or_else(|| httpdate::parse_http_date(trimmed).ok())?;
+    let target = httpdate::parse_http_date(trimmed).ok()?;
     Some(target.duration_since(now).unwrap_or(Duration::ZERO))
   }
   #[inline]

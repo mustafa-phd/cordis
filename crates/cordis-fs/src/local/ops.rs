@@ -127,6 +127,17 @@ pub(super) fn stat_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCac
     && let Some(c) = cache
     && let Ok(vd) = get_or_open_root(Some(c), rp, url, Op::Other)
   {
+    if fl && rel.parent().is_some_and(|p| p.as_os_str().is_empty()) {
+      match vd.dir.symlink_metadata(&*rel) {
+        Ok(m) if !m.file_type().is_symlink() => {
+          let st = cap_to_stats(&m);
+          return ensure_dir_stats(&st, trail, url).map(|()| st);
+        }
+        Ok(_) => {}
+        Err(e) if !is_escape_err(&e) => return Err(err_for(true, e, url, Op::Other)),
+        Err(_) => {}
+      }
+    }
     match cap_meta(&vd.dir, &rel, fl) {
       Ok(m) => {
         let st = cap_to_stats(&m);
@@ -358,13 +369,35 @@ pub(super) fn read_dir_batch(iter: &mut cap_std::fs::ReadDir, is_conf: bool, url
 }
 
 pub(super) fn read_to_eof_std(sf: &mut std::fs::File, size_hint: u64, url: &Url) -> FsResult<Vec<u8>> {
-  let cap = usize::try_from(size_hint).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| fserr(FsErrorCode::Unknown, url, format!("file size {size_hint} exceeds addressable memory")))?;
-  let mut buf = Vec::new();
-  if size_hint > 0 {
+  let mut buf = if size_hint == 0 {
+    let mut stack = [0u8; SMALL_READ_STACK];
+    let filled = read_into_buf(sf, &mut stack, url)?;
+    if filled < SMALL_READ_STACK {
+      return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
+    }
+    stack.to_vec()
+  } else {
+    let cap = usize::try_from(size_hint).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| fserr(FsErrorCode::Unknown, url, format!("file size {size_hint} exceeds addressable memory")))?;
+    let mut buf = Vec::new();
     buf.try_reserve(cap).map_err(|e| fserr(FsErrorCode::Unknown, url, format!("failed to allocate read buffer: {e}")))?;
+    buf.resize(cap, 0);
+    let filled = read_into_buf(sf, &mut buf, url)?;
+    buf.truncate(filled);
+    if filled < cap {
+      return Ok(buf);
+    }
+    buf
+  };
+  loop {
+    let start = buf.len();
+    buf.try_reserve(CHUNK).map_err(|e| fserr(FsErrorCode::Unknown, url, format!("failed to allocate read buffer: {e}")))?;
+    buf.resize(start + CHUNK, 0);
+    let filled = read_into_buf(sf, &mut buf[start..], url)?;
+    buf.truncate(start + filled);
+    if filled < CHUNK {
+      return Ok(buf);
+    }
   }
-  sf.read_to_end(&mut buf).map_err(|e| io_err(e, url, Op::Read))?;
-  Ok(buf)
 }
 
 pub(super) fn initial_read_len(meta_len: u64, start: u64, rem: Option<u64>) -> usize {
@@ -856,8 +889,15 @@ pub(super) fn resolve_and_open_with_root(
       match dir.open_with(name, &SafeOpenOptions::read_only().to_cap_options(!fl)) {
         Ok(f) => read_opened_file(f.into_std(), canonical, inline_limit, true),
         Err(err) => {
-          let m = dir.metadata(name).map_err(|_| err_for(true, err, &canonical, Op::Read))?;
-          Ok(ResolveAndOpenResult { url: canonical, stats: cap_to_stats(&m), body: OpenedBody::None })
+          if !is_escape_err(&err)
+            && let Ok(m) = if fl { dir.metadata(name) } else { dir.symlink_metadata(name) }
+          {
+            let stats = cap_to_stats(&m);
+            if stats.entry_type != EntryType::File {
+              return Ok(ResolveAndOpenResult { url: canonical, stats, body: OpenedBody::None });
+            }
+          }
+          Err(err_for(true, err, &canonical, Op::Read))
         }
       }
     }

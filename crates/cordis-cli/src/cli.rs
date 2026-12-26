@@ -1117,7 +1117,15 @@ fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -> Result<Pa
       i += 1;
     } else {
       let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl.render()))?;
-      if !opt.values.is_empty() && !opt.values.iter().chain(opt.value_aliases.iter()).any(|&allowed| allowed.eq_ignore_ascii_case(v)) {
+      if opt.long == "log-level" {
+        if !v.contains(',') && !v.contains('=') {
+          if !opt.values.iter().chain(opt.value_aliases.iter()).any(|&allowed| allowed.eq_ignore_ascii_case(v)) {
+            return Err(syn(spec.name, format_invalid_opt_value(&lbl.render(), v, opt.values)));
+          }
+        } else {
+          validate_log_level_directive(v).map_err(|e| syn(spec.name, format!("invalid log level `{v}`: {e}")))?;
+        }
+      } else if !opt.values.is_empty() && !opt.values.iter().chain(opt.value_aliases.iter()).any(|&allowed| allowed.eq_ignore_ascii_case(v)) {
         return Err(syn(spec.name, format_invalid_opt_value(&lbl.render(), v, opt.values)));
       }
       p.push_val_idx(oi, matches!(opt.kind, OptKind::Multi(_)), v);
@@ -1174,58 +1182,65 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
   let path = std::path::Path::new(trimmed);
   let text = crate::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES).map_err(|e| CliError::Runtime(format!("read `--variable` file `{trimmed}`: {e}")))?;
   let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-  let push_kv = |out: &mut Vec<(String, String)>, k: &str, val: String| -> Result<(), CliError> {
-    let key = k.trim();
-    ensure(!key.is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
-    out.push((key.to_owned(), val));
+  #[cfg(any(feature = "json", feature = "builder"))]
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum VarScalar {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    #[cfg(feature = "builder")]
+    Datetime(toml::value::Datetime),
+  }
+  #[cfg(any(feature = "json", feature = "builder"))]
+  impl VarScalar {
+    fn into_string(self) -> String {
+      match self {
+        Self::Str(s) => s,
+        Self::Bool(b) => b.to_string(),
+        Self::Int(i) => i.to_string(),
+        Self::Uint(u) => u.to_string(),
+        Self::Float(f) => f.to_string(),
+        #[cfg(feature = "builder")]
+        Self::Datetime(d) => d.to_string(),
+      }
+    }
+  }
+  #[cfg(any(feature = "json", feature = "builder"))]
+  let push_map = |out: &mut Vec<(String, String)>, map: std::collections::BTreeMap<String, VarScalar>| -> Result<(), CliError> {
+    for (k, v) in map {
+      let key = k.trim();
+      ensure(!key.is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
+      out.push((key.to_owned(), v.into_string()));
+    }
     Ok(())
   };
   if ext.eq_ignore_ascii_case("json") {
     #[cfg(feature = "json")]
     {
-      let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?;
-      let obj = val.as_object().ok_or_else(|| syn(cmd, format!("`--variable` JSON file `{trimmed}` must contain a top-level object")))?;
-      for (k, v) in obj {
-        let s = match v {
-          serde_json::Value::String(s) => s.clone(),
-          serde_json::Value::Bool(b) => b.to_string(),
-          serde_json::Value::Number(n) => n.to_string(),
-          _ => return Err(syn(cmd, format!("`--variable` file `{trimmed}` key `{}` must be a string, number, or boolean", k.trim()))),
-        };
-        push_kv(out, k, s)?;
-      }
-      Ok(())
+      let map: std::collections::BTreeMap<String, VarScalar> = serde_json::from_str(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?;
+      push_map(out, map)
     }
     #[cfg(not(feature = "json"))]
     {
-      let _ = (&text, out, push_kv);
+      let _ = (&text, out);
       Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")))
     }
   } else if ext.eq_ignore_ascii_case("toml") {
     #[cfg(feature = "builder")]
     {
-      let val: toml::Value = toml::from_str(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?;
-      let tbl = val.as_table().ok_or_else(|| syn(cmd, format!("`--variable` TOML file `{trimmed}` must contain a top-level table")))?;
-      for (k, v) in tbl {
-        let s = match v {
-          toml::Value::String(s) => s.clone(),
-          toml::Value::Integer(i) => i.to_string(),
-          toml::Value::Float(f) => f.to_string(),
-          toml::Value::Boolean(b) => b.to_string(),
-          toml::Value::Datetime(d) => d.to_string(),
-          _ => return Err(syn(cmd, format!("`--variable` file `{trimmed}` key `{}` must be a scalar value", k.trim()))),
-        };
-        push_kv(out, k, s)?;
-      }
-      Ok(())
+      let map: std::collections::BTreeMap<String, VarScalar> = toml::from_str(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?;
+      push_map(out, map)
     }
     #[cfg(not(feature = "builder"))]
     {
-      let _ = (&text, out, push_kv);
+      let _ = (&text, out);
       Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")))
     }
   } else {
-    let _ = (&text, out, push_kv);
+    let _ = (&text, out);
     Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`")))
   }
 }
@@ -1297,6 +1312,13 @@ fn parse_wasi_dir_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>,
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+fn validate_log_level_directive(raw: &str) -> Result<String, String> {
+  let trimmed = raw.trim();
+  cordis_logger::LogLevelFilter::parse_strict(trimmed)?;
+  Ok(if !trimmed.contains(',') && !trimmed.contains('=') { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() })
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
   if let Some(&path) = p.pos.first().filter(|s| !s.is_empty()) {
     c.path = path.to_owned();
@@ -1306,8 +1328,7 @@ fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<Worker
   c.allow_unsigned_wasm |= p.fl("allow-unsigned-wasm");
   c.allow_loopback_http |= p.fl("allow-loopback-http");
   if let Some(lvl) = p.opt("log-level") {
-    let canon = LL.values.iter().copied().find(|v| v.eq_ignore_ascii_case(lvl)).ok_or_else(|| syn(cmd, format_invalid_choice("invalid log level", lvl, LL.values, "")))?;
-    c.log_level = Some(canon.to_owned());
+    c.log_level = Some(validate_log_level_directive(lvl).map_err(|e| syn(cmd, format!("invalid log level `{lvl}`: {e}")))?);
   }
   if let Some(fmt) = p.opt("log-format") {
     c.log_format = Some(match fmt {

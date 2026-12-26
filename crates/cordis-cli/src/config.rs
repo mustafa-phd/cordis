@@ -32,6 +32,7 @@ pub_structs! {
     log_file: Option<String>, log_rotate: Option<String>, log_max_files: Option<usize>,
     ledger_out: Option<String>, config_overrides: Vec<(String, String)>,
     #[serde(default)] variables: Vec<(String, String)>, #[serde(default)] kv_store: Option<String>,
+    #[serde(default)] color: crate::cli::ColorChoice,
   }
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   pub struct BuiltinServiceFeature { service: &'static str, feature: &'static str, enabled: bool }
@@ -140,6 +141,7 @@ impl Default for WorkerConfig {
       config_overrides: vec![],
       variables: vec![],
       kv_store: None,
+      color: crate::cli::ColorChoice::default(),
     }
   }
 }
@@ -450,8 +452,9 @@ fn bind_prefixed_env_core<'a>(
       None
     };
     let into_cfg = !is_reserved_or_existing_field(decl, segs[1]) && decl.get("config").and_then(ConfigValue::as_object_ref).is_some();
+    let opts = SetNestedOpts { into_config: into_cfg, lowercase_new: true, allow_array_index: false };
     if let Some((sources, root_prefix, env_origins)) = origin_ctx.as_mut() {
-      if let Some(keys) = set_nested_value(decl, &segs[1..], coerce_env_scalar(raw_val), into_cfg, true, false, None) {
+      if let Some(keys) = set_nested_value(decl, &segs[1..], coerce_env_scalar(raw_val), opts, None, None) {
         let mut pos_path = decl_pos.to_path_segments(root_prefix);
         pos_path.reserve(keys.len());
         pos_path.extend(keys.into_iter().map(PathSegment::Key));
@@ -459,7 +462,7 @@ fn bind_prefixed_env_core<'a>(
         env_origins.insert(pos_path, format!("EnvPrefixed({env_var} via {src})"));
       }
     } else if let Some(ref mut canon) = canonical
-      && set_nested_value_fast(decl, &segs[1..], coerce_env_scalar(raw_val), into_cfg, true, canon)
+      && set_nested_value(decl, &segs[1..], coerce_env_scalar(raw_val), opts, None, Some(canon)).is_some()
     {
       applied.push((std::mem::take(canon), env_var.to_owned()));
     }
@@ -741,44 +744,6 @@ fn resolve_items_idx_path_mut<'a>(items: &'a mut [ConfigValue], path: &[usize]) 
   Some(cur)
 }
 
-fn set_nested_value_fast(root: &mut ConfigValue, segments: &[&str], value: ConfigValue, into_config: bool, lowercase_new: bool, canonical: &mut String) -> bool {
-  if segments.is_empty() {
-    return false;
-  }
-  let total_segs = segments.len() + usize::from(into_config);
-  let mut cur = root;
-  for (idx, seg) in into_config.then_some("config").into_iter().chain(segments.iter().copied()).enumerate() {
-    let is_last = idx + 1 == total_segs;
-    let ConfigValue::Object(obj) = cur else { return false };
-    let existing = if obj.contains_key(seg) { Some(std::borrow::Cow::Borrowed(seg)) } else { obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(seg)).map(|(k, _)| std::borrow::Cow::Owned(k.clone())) };
-    if let Some(key) = existing {
-      canonical.push('.');
-      canonical.push_str(&key);
-      let Some(slot) = obj.get_mut(key.as_ref()) else { return false };
-      if is_last {
-        *slot = value;
-        return true;
-      }
-      cur = slot;
-      if cur.as_object_mut().is_none() {
-        return false;
-      }
-      continue;
-    }
-    let key = if lowercase_new { seg.to_ascii_lowercase() } else { seg.to_owned() };
-    canonical.push('.');
-    canonical.push_str(&key);
-    if is_last {
-      obj.insert(key, value);
-      return true;
-    }
-    obj.insert(key.clone(), ConfigValue::Object(ConfigObject::new()));
-    let Some(slot) = obj.get_mut(&key) else { return false };
-    cur = slot;
-  }
-  false
-}
-
 fn resolve_obj_key(obj: &ConfigObject, seg: &str, lowercase_new: bool) -> String {
   if obj.contains_key(seg) {
     seg.to_owned()
@@ -803,20 +768,34 @@ fn apply_origin_leaf(origins: &mut Option<OriginTrack<'_>>, pos_path: &mut Vec<P
   }
 }
 
+#[derive(Clone, Copy)]
+struct SetNestedOpts {
+  into_config: bool,
+  lowercase_new: bool,
+  allow_array_index: bool,
+}
+
 fn set_nested_value(
-  root: &mut ConfigValue, segments: &[&str], value: ConfigValue, into_config: bool, lowercase_new: bool, allow_array_index: bool, mut origins: Option<OriginTrack<'_>>,
+  root: &mut ConfigValue, segments: &[&str], value: ConfigValue, opts: SetNestedOpts, mut origins: Option<OriginTrack<'_>>, mut canonical: Option<&mut String>,
 ) -> Option<Vec<String>> {
+  let SetNestedOpts { into_config, lowercase_new, allow_array_index } = opts;
   if segments.is_empty() {
     return None;
   }
   let total_segs = segments.len() + usize::from(into_config);
-  let (mut resolved_keys, mut pos_path, mut cur) = (Vec::with_capacity(total_segs), origins.as_ref().map_or_else(Vec::new, |o| o.base_pos.to_vec()), root);
+  let (mut resolved_keys, mut pos_path, mut cur) =
+    (if canonical.is_none() { Vec::with_capacity(total_segs) } else { Vec::new() }, origins.as_ref().map_or_else(Vec::new, |o| o.base_pos.to_vec()), root);
   for (idx, seg) in into_config.then_some("config").into_iter().chain(segments.iter().copied()).enumerate() {
     let is_last = idx + 1 == total_segs;
     match cur {
       ConfigValue::Object(obj) => {
         let key = resolve_obj_key(obj, seg, lowercase_new);
-        resolved_keys.push(key.clone());
+        if let Some(canon) = canonical.as_deref_mut() {
+          canon.push('.');
+          canon.push_str(&key);
+        } else {
+          resolved_keys.push(key.clone());
+        }
         if origins.is_some() {
           pos_path.push(PathSegment::Key(key.clone()));
         }
@@ -835,7 +814,12 @@ fn set_nested_value(
       }
       ConfigValue::Array(xs) if allow_array_index => {
         let i = seg.parse::<usize>().ok().filter(|&i| i < xs.len())?;
-        resolved_keys.push(i.to_string());
+        if let Some(canon) = canonical.as_deref_mut() {
+          canon.push('.');
+          push_u64(canon, i as u64);
+        } else {
+          resolved_keys.push(i.to_string());
+        }
         if origins.is_some() {
           pos_path.push(PathSegment::Index(i));
         }
@@ -893,7 +877,8 @@ fn apply_cli_overrides_to_items(
     let base_pos_owned = origins.is_some().then(|| decl_pos.to_path_segments(&[]));
     let track = origins.as_mut().and_then(|(fo, eo)| base_pos_owned.as_deref().map(|bp| OriginTrack { base_pos: bp, source: "cli", file_origins: fo, env_origins: eo }));
     let into_cfg = !is_reserved_or_existing_field(target, segs[1]);
-    if let Some(keys) = set_nested_value(target, &segs[1..], parse_val(raw_val), into_cfg, false, true, track) {
+    let opts = SetNestedOpts { into_config: into_cfg, lowercase_new: false, allow_array_index: true };
+    if let Some(keys) = set_nested_value(target, &segs[1..], parse_val(raw_val), opts, track, None) {
       applied.push((format_canonical_path(&decl_id, &keys), raw_key.clone()));
     }
   }
@@ -1013,7 +998,8 @@ fn apply_cli_overrides_with_origins(value: &mut ConfigValue, overrides: &[(Strin
   for (raw_key, raw_val) in overrides {
     let segs: Vec<&str> = raw_key.split('.').map(str::trim).filter(|s| !s.is_empty()).collect();
     if !segs.is_empty() {
-      let _ = set_nested_value(value, &segs, parse_cli_config_value(raw_val), false, false, true, Some(OriginTrack { base_pos: &[], source: "cli", file_origins, env_origins }));
+      let opts = SetNestedOpts { into_config: false, lowercase_new: false, allow_array_index: true };
+      let _ = set_nested_value(value, &segs, parse_cli_config_value(raw_val), opts, Some(OriginTrack { base_pos: &[], source: "cli", file_origins, env_origins }), None);
     }
   }
 }

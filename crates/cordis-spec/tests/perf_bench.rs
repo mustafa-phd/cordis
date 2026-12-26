@@ -216,13 +216,20 @@ fn run_perf_benchmarks() {
     black_box(tuple_compiled.validate(black_box(&tuple_val))).unwrap();
   });
 
-  // 12: CompiledSchema::validate 64-variant tagged union
+  // 12: CompiledSchema & SchemaType::validate/resolve 64-variant tagged union
   let tagged_variants: Vec<SchemaType> =
     (0..64).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("v{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(1000))).build()).collect();
-  let tagged_compiled = SchemaType::Union { variants: tagged_variants }.compile();
+  let tagged_schema = SchemaType::Union { variants: tagged_variants };
+  let tagged_compiled = tagged_schema.compile();
   let tagged_val = ConfigValue::object(vec![("kind".into(), ConfigValue::String("v57".into())), ("val".into(), ConfigValue::Int(42))]);
   bench("compiled_validate_tagged_union_64", 200_000, || {
     black_box(tagged_compiled.validate(black_box(&tagged_val))).unwrap();
+  });
+  bench("uncompiled_validate_tagged_union_64", 20_000, || {
+    black_box(tagged_schema.validate(black_box(&tagged_val))).unwrap();
+  });
+  bench("uncompiled_resolve_tagged_union_64", 20_000, || {
+    black_box(tagged_schema.resolve(black_box(&tagged_val))).unwrap();
   });
 
   // 13: CompiledSchema::validate untagged 5-variant OneOf
@@ -235,11 +242,18 @@ fn run_perf_benchmarks() {
     black_box(untagged_compiled.validate(black_box(&untagged_val))).unwrap();
   });
 
-  // 14: CompiledSchema::validate 32-value string one_of
-  let enum_compiled = SchemaType::one_of((0..32).map(|i| format!("option_{i:02}"))).compile();
+  // 14: CompiledSchema & SchemaType::validate/resolve 32-value string one_of
+  let enum_schema = SchemaType::one_of((0..32).map(|i| format!("option_{i:02}")));
+  let enum_compiled = enum_schema.compile();
   let enum_val = ConfigValue::String("option_27".into());
   bench("compiled_validate_str_enum_32", 500_000, || {
     black_box(enum_compiled.validate(black_box(&enum_val))).unwrap();
+  });
+  bench("uncompiled_validate_str_enum_32", 200_000, || {
+    black_box(enum_schema.validate(black_box(&enum_val))).unwrap();
+  });
+  bench("uncompiled_resolve_str_enum_32", 200_000, || {
+    black_box(enum_schema.resolve(black_box(&enum_val))).unwrap();
   });
 
   // 15: CompiledSchema::resolve with defaults
@@ -250,9 +264,29 @@ fn run_perf_benchmarks() {
     black_box(def_compiled.resolve(black_box(&def_input))).unwrap();
   });
 
-  // 16: CompiledSchema::resolve with NO defaults (200 objects)
+  // 16: CompiledSchema & SchemaType::resolve with NO defaults (200 objects)
   bench("compiled_resolve_arr_200_no_defs", 2_000, || {
     black_box(arr_obj_compiled.resolve(black_box(&arr_obj_val))).unwrap();
+  });
+  bench("uncompiled_resolve_arr_200_no_defs", 1_000, || {
+    black_box(arr_obj_schema.resolve(black_box(&arr_obj_val))).unwrap();
+  });
+
+  // 16b: Nested array of 200 objects (depth 1, no defaults)
+  let nested_arr_schema = SchemaType::object().required_field("items", arr_obj_schema.clone()).build();
+  let nested_arr_compiled = nested_arr_schema.compile();
+  let nested_arr_val = ConfigValue::object(vec![("items".into(), arr_obj_val.clone())]);
+  bench("compiled_validate_nested_arr_200_objs", 2_000, || {
+    black_box(nested_arr_compiled.validate(black_box(&nested_arr_val))).unwrap();
+  });
+  bench("uncompiled_validate_nested_arr_200_objs", 1_000, || {
+    black_box(nested_arr_schema.validate(black_box(&nested_arr_val))).unwrap();
+  });
+  bench("compiled_resolve_nested_arr_200_no_defs", 2_000, || {
+    black_box(nested_arr_compiled.resolve(black_box(&nested_arr_val))).unwrap();
+  });
+  bench("uncompiled_resolve_nested_arr_200_no_defs", 1_000, || {
+    black_box(nested_arr_schema.resolve(black_box(&nested_arr_val))).unwrap();
   });
 
   // 17-18: Uncompiled SchemaType::validate & resolve
@@ -340,6 +374,52 @@ fn run_perf_benchmarks() {
   });
   bench("uncompiled_resolve_nested_enum_12", 20_000, || {
     black_box(nested_enum_12_schema.resolve(black_box(&nested_enum_12_resolve_val))).unwrap();
+  });
+
+  // 18f-18j: AST engine fast-path workloads (nested arrays, tagged union 64, str enum 256, default-free resolve, small N<16)
+  let union32_variants: Vec<SchemaType> =
+    (0..32).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("u{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(10_000))).build()).collect();
+  let union32 = SchemaType::Union { variants: union32_variants };
+  let nested_arr_union32_schema = SchemaType::object().required_field("items", SchemaType::array(union32.clone()).build()).build();
+  let nested_arr_union32_compiled = nested_arr_union32_schema.compile();
+  let nested_arr_1024_val = ConfigValue::object(vec![(
+    "items".into(),
+    ConfigValue::Array((0..1024).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect()),
+  )]);
+  bench("compiled_validate_nested_arr_u32_1024", 1_000, || {
+    black_box(nested_arr_union32_compiled.validate(black_box(&nested_arr_1024_val))).unwrap();
+  });
+  bench("uncompiled_validate_nested_arr_u32_1024", 200, || {
+    black_box(nested_arr_union32_schema.validate(black_box(&nested_arr_1024_val))).unwrap();
+  });
+
+  let nested_arr_small_8_val = ConfigValue::object(vec![(
+    "items".into(),
+    ConfigValue::Array((0..8).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect()),
+  )]);
+  bench("uncompiled_validate_nested_arr_u32_8", 20_000, || {
+    black_box(nested_arr_union32_schema.validate(black_box(&nested_arr_small_8_val))).unwrap();
+  });
+
+  let enum256_schema = SchemaType::one_of((0..256).map(|i| format!("option_{i:03}")));
+  let enum256_compiled = enum256_schema.compile();
+  let enum256_val = ConfigValue::String("option_241".into());
+  bench("compiled_validate_str_enum_256", 500_000, || {
+    black_box(enum256_compiled.validate(black_box(&enum256_val))).unwrap();
+  });
+  bench("uncompiled_validate_str_enum_256", 100_000, || {
+    black_box(enum256_schema.validate(black_box(&enum256_val))).unwrap();
+  });
+
+  let arr_u32_schema = SchemaType::array(union32).build();
+  let arr_u32_compiled = arr_u32_schema.compile();
+  let arr_u32_256_val =
+    ConfigValue::Array((0..256).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect());
+  bench("compiled_resolve_arr_u32_256_no_defs", 2_000, || {
+    black_box(arr_u32_compiled.resolve(black_box(&arr_u32_256_val))).unwrap();
+  });
+  bench("uncompiled_resolve_arr_u32_256_no_defs", 500, || {
+    black_box(arr_u32_schema.resolve(black_box(&arr_u32_256_val))).unwrap();
   });
 
   // 19-20: JSON Schema import & emission

@@ -178,6 +178,22 @@ mod streaming {
       self.cursor.peek().ok_or(WireDeErr::UnexpectedEnd)
     }
 
+    #[inline(always)]
+    fn with_depth<R>(&mut self, wire_cost: usize, f: impl FnOnce(&mut Self) -> Result<R, WireDeErr>) -> Result<R, WireDeErr> {
+      if self.wire_depth < wire_cost {
+        return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
+      }
+      if self.cfg_depth == 0 {
+        return Err(WireDeErr::DepthExceeded(MAX_CONFIG_DECODE_DEPTH));
+      }
+      self.wire_depth -= wire_cost;
+      self.cfg_depth -= 1;
+      let out = f(self);
+      self.wire_depth += wire_cost;
+      self.cfg_depth += 1;
+      out
+    }
+
     fn skip_value(&mut self) -> Result<(), WireDeErr> {
       if self.wire_depth == 0 {
         return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
@@ -189,41 +205,21 @@ mod streaming {
         2 => self.read_i64().map(|_| ()),
         3 => self.read_f64().map(|_| ()),
         4 => self.read_str().map(|_| ()),
-        5 => {
-          if self.wire_depth < 2 {
-            return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-          }
-          if self.cfg_depth == 0 {
-            return Err(WireDeErr::DepthExceeded(MAX_CONFIG_DECODE_DEPTH));
-          }
-          let len = self.read_len()?;
-          self.wire_depth -= 2;
-          self.cfg_depth -= 1;
+        5 => self.with_depth(2, |de| {
+          let len = de.read_len()?;
           for _ in 0..len {
-            self.skip_value()?;
+            de.skip_value()?;
           }
-          self.wire_depth += 2;
-          self.cfg_depth += 1;
           Ok(())
-        }
-        6 => {
-          if self.wire_depth < 3 {
-            return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-          }
-          if self.cfg_depth == 0 {
-            return Err(WireDeErr::DepthExceeded(MAX_CONFIG_DECODE_DEPTH));
-          }
-          let len = self.read_len()?;
-          self.wire_depth -= 3;
-          self.cfg_depth -= 1;
+        }),
+        6 => self.with_depth(3, |de| {
+          let len = de.read_len()?;
           for _ in 0..len {
-            let _ = self.read_str()?;
-            self.skip_value()?;
+            let _ = de.read_str()?;
+            de.skip_value()?;
           }
-          self.wire_depth += 3;
-          self.cfg_depth += 1;
           Ok(())
-        }
+        }),
         _ => Err(WireDeErr::BadTag),
       }
     }
@@ -345,17 +341,9 @@ mod streaming {
         2 => visitor.visit_i64(self.read_i64()?),
         3 => visitor.visit_f64(self.read_f64()?),
         4 => visitor.visit_borrowed_str(self.read_str()?),
-        5 => {
-          if self.wire_depth < 2 {
-            return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-          }
-          if self.cfg_depth == 0 {
-            return Err(WireDeErr::DepthExceeded(MAX_CONFIG_DECODE_DEPTH));
-          }
-          let remaining = self.read_len()?;
-          self.wire_depth -= 2;
-          self.cfg_depth -= 1;
-          let mut seq = WireSeq { de: self, remaining };
+        5 => self.with_depth(2, |de| {
+          let remaining = de.read_len()?;
+          let mut seq = WireSeq { de, remaining };
           let mut out = visitor.visit_seq(&mut seq);
           if out.is_ok() {
             let rem = seq.remaining;
@@ -366,21 +354,11 @@ mod streaming {
               }
             }
           }
-          self.wire_depth += 2;
-          self.cfg_depth += 1;
           out
-        }
-        6 => {
-          if self.wire_depth < 3 {
-            return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-          }
-          if self.cfg_depth == 0 {
-            return Err(WireDeErr::DepthExceeded(MAX_CONFIG_DECODE_DEPTH));
-          }
-          let remaining = self.read_len()?;
-          self.wire_depth -= 3;
-          self.cfg_depth -= 1;
-          let mut map = WireMap { de: self, remaining };
+        }),
+        6 => self.with_depth(3, |de| {
+          let remaining = de.read_len()?;
+          let mut map = WireMap { de, remaining };
           let mut out = visitor.visit_map(&mut map);
           if out.is_ok() {
             let rem = map.remaining;
@@ -391,10 +369,8 @@ mod streaming {
               }
             }
           }
-          self.wire_depth += 3;
-          self.cfg_depth += 1;
           out
-        }
+        }),
         _ => Err(WireDeErr::BadTag),
       }
     }
@@ -460,25 +436,14 @@ mod streaming {
           let variant = self.read_str()?;
           visitor.visit_enum(WireEnum { de: self, variant, is_unit: true })
         }
-        6 => {
-          if self.wire_depth < 3 {
-            return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-          }
-          if self.cfg_depth == 0 {
-            return Err(WireDeErr::DepthExceeded(MAX_CONFIG_DECODE_DEPTH));
-          }
-          let len = self.read_len()?;
+        6 => self.with_depth(3, |de| {
+          let len = de.read_len()?;
           if len != 1 {
             return Err(WireDeErr::Msg(String::from("expected single-entry map for enum variant")));
           }
-          let variant = self.read_str()?;
-          self.wire_depth -= 3;
-          self.cfg_depth -= 1;
-          let out = visitor.visit_enum(WireEnum { de: self, variant, is_unit: false });
-          self.wire_depth += 3;
-          self.cfg_depth += 1;
-          out
-        }
+          let variant = de.read_str()?;
+          visitor.visit_enum(WireEnum { de, variant, is_unit: false })
+        }),
         _ => Err(WireDeErr::Msg(String::from("expected string or single-entry object for enum"))),
       }
     }

@@ -126,7 +126,27 @@ impl fmt::Debug for RequestBody {
 macro_rules! req_body_from {
   ($($t:ty => $f:ident),*) => { $(impl From<$t> for RequestBody { fn from(v: $t) -> Self { Self::$f(v) } })* };
 }
-req_body_from!(&str => text, String => text, Bytes => bytes, Vec<u8> => bytes);
+req_body_from!(String => text, Bytes => bytes);
+impl From<&str> for RequestBody {
+  fn from(v: &str) -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self::native_bytes_with_content_type(ntex::util::Bytes::copy_from_slice(v.as_bytes()), "text/plain; charset=utf-8")
+    }
+    #[cfg(target_arch = "wasm32")]
+    Self::text(v)
+  }
+}
+impl From<Vec<u8>> for RequestBody {
+  fn from(v: Vec<u8>) -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self::native_bytes(ntex::util::Bytes::from(v))
+    }
+    #[cfg(target_arch = "wasm32")]
+    Self::bytes(v)
+  }
+}
 #[cfg(not(target_arch = "wasm32"))]
 impl From<ntex::util::Bytes> for RequestBody {
   fn from(v: ntex::util::Bytes) -> Self {
@@ -140,7 +160,7 @@ impl RequestBody {
     pub fn native_bytes(data: impl Into<ntex::util::Bytes>) -> Self { Self::NativeBytes { data: data.into(), content_type: None } }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn native_bytes_with_content_type(data: impl Into<ntex::util::Bytes>, ct: impl Into<String>) -> Self { Self::NativeBytes { data: data.into(), content_type: Some(ct.into()) } }
-    pub fn text(s: impl Into<String>) -> Self { Self::bytes_with_content_type(Bytes::from(s.into().into_bytes()), "text/plain; charset=utf-8") }
+    pub fn text(s: impl Into<String>) -> Self { Self::encoded_bytes(s.into().into_bytes(), "text/plain; charset=utf-8") }
     pub fn bytes(data: impl Into<Bytes>) -> Self { Self::Bytes { data: data.into(), content_type: None } }
     pub fn bytes_with_content_type(data: impl Into<Bytes>, ct: impl Into<String>) -> Self { Self::Bytes { data: data.into(), content_type: Some(ct.into()) } }
     #[cfg(feature = "json")]

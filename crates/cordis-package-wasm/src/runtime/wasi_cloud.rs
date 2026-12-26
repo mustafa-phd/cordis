@@ -40,13 +40,7 @@ impl WasiCloudResourceTracker {
     self.live_handles
   }
 
-  fn push_bucket(&mut self, table: &mut ResourceTable, val: WasiKvBucket) -> Result<Resource<WasiKvBucket>, wasmtime_wasi::ResourceTableError> {
-    let res = table.push(val)?;
-    self.live_handles = self.live_handles.saturating_add(1);
-    Ok(res)
-  }
-
-  fn push_cas(&mut self, table: &mut ResourceTable, val: WasiKvCas) -> Result<Resource<WasiKvCas>, wasmtime_wasi::ResourceTableError> {
+  fn push<T: 'static + Send>(&mut self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
     self.live_handles = self.live_handles.saturating_add(1);
     Ok(res)
@@ -152,7 +146,7 @@ fn kv_open(state: &mut WasmStoreState, identifier: String) -> Result<Resource<Wa
   if state.kv_store.is_none() {
     return Err(KvErr::NoSuchStore);
   }
-  state.wasi_cloud_resources.push_bucket(&mut state.wasi_table, WasiKvBucket { store_name: identifier }).map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
+  state.wasi_cloud_resources.push(&mut state.wasi_table, WasiKvBucket { store_name: identifier }).map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
 }
 
 fn kv_bucket_get(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: String) -> wasmtime::Result<Result<Option<Vec<u8>>, KvErr>> {
@@ -256,7 +250,7 @@ fn kv_cas_new(state: &mut WasmStoreState, bucket: &Resource<WasiKvBucket>, key: 
     None => (None, None),
   };
   let cas = WasiKvCas { store_name, key, expected_version, current_value };
-  match state.wasi_cloud_resources.push_cas(&mut state.wasi_table, cas) {
+  match state.wasi_cloud_resources.push(&mut state.wasi_table, cas) {
     Ok(res) => Ok(Ok(res)),
     Err(err) => Ok(Err(KvErr::Other(format!("WASI resource table limit exceeded: {err}")))),
   }
@@ -292,7 +286,7 @@ fn kv_cas_swap(state: &mut WasmStoreState, cas_res: Resource<WasiKvCas>, value: 
         None => (None, None),
       };
       let next_cas = WasiKvCas { store_name: cas.store_name, key: cas.key, expected_version, current_value };
-      match state.wasi_cloud_resources.push_cas(&mut state.wasi_table, next_cas) {
+      match state.wasi_cloud_resources.push(&mut state.wasi_table, next_cas) {
         Ok(res) => Ok(CasOutcome::Failed(res)),
         Err(err) => Ok(CasOutcome::StoreError(KvErr::Other(format!("WASI resource table limit exceeded: {err}")))),
       }
@@ -452,33 +446,26 @@ macro_rules! impl_keyvalue_core {
 impl_keyvalue_core!(keyvalue0_2_0_draft);
 impl_keyvalue_core!(keyvalue0_2_0_draft2);
 
-impl wasi::keyvalue0_2_0_draft::batch::Host for WasmStoreState {
-  fn get_many(&mut self, bucket: Resource<WasiKvBucket>, keys: Vec<String>) -> wasmtime::Result<Result<Vec<Option<(String, Vec<u8>)>>, wasi::keyvalue0_2_0_draft::store::Error>> {
-    Ok(kv_batch_get_many_raw(self, &bucket, keys)?.map(|items| items.into_iter().map(|(k, v)| v.map(|b| (k, b.to_vec()))).collect()).map_err(Into::into))
-  }
+macro_rules! impl_keyvalue_batch {
+  ($pkg:ident, $get_many_ty:ty, |$k:ident, $v:ident| $map_item:expr) => {
+    impl wasi::$pkg::batch::Host for WasmStoreState {
+      fn get_many(&mut self, bucket: Resource<WasiKvBucket>, keys: Vec<String>) -> wasmtime::Result<Result<Vec<$get_many_ty>, wasi::$pkg::store::Error>> {
+        Ok(kv_batch_get_many_raw(self, &bucket, keys)?.map(|items| items.into_iter().map(|($k, $v)| $map_item).collect()).map_err(Into::into))
+      }
 
-  fn set_many(&mut self, bucket: Resource<WasiKvBucket>, key_values: Vec<(String, Vec<u8>)>) -> wasmtime::Result<Result<(), wasi::keyvalue0_2_0_draft::store::Error>> {
-    Ok(kv_batch_set_many(self, &bucket, key_values)?.map_err(Into::into))
-  }
+      fn set_many(&mut self, bucket: Resource<WasiKvBucket>, key_values: Vec<(String, Vec<u8>)>) -> wasmtime::Result<Result<(), wasi::$pkg::store::Error>> {
+        Ok(kv_batch_set_many(self, &bucket, key_values)?.map_err(Into::into))
+      }
 
-  fn delete_many(&mut self, bucket: Resource<WasiKvBucket>, keys: Vec<String>) -> wasmtime::Result<Result<(), wasi::keyvalue0_2_0_draft::store::Error>> {
-    Ok(kv_batch_delete_many(self, &bucket, keys)?.map_err(Into::into))
-  }
+      fn delete_many(&mut self, bucket: Resource<WasiKvBucket>, keys: Vec<String>) -> wasmtime::Result<Result<(), wasi::$pkg::store::Error>> {
+        Ok(kv_batch_delete_many(self, &bucket, keys)?.map_err(Into::into))
+      }
+    }
+  };
 }
 
-impl wasi::keyvalue0_2_0_draft2::batch::Host for WasmStoreState {
-  fn get_many(&mut self, bucket: Resource<WasiKvBucket>, keys: Vec<String>) -> wasmtime::Result<Result<Vec<(String, Option<Vec<u8>>)>, wasi::keyvalue0_2_0_draft2::store::Error>> {
-    Ok(kv_batch_get_many_raw(self, &bucket, keys)?.map(|items| items.into_iter().map(|(k, v)| (k, v.map(|b| b.to_vec()))).collect()).map_err(Into::into))
-  }
-
-  fn set_many(&mut self, bucket: Resource<WasiKvBucket>, key_values: Vec<(String, Vec<u8>)>) -> wasmtime::Result<Result<(), wasi::keyvalue0_2_0_draft2::store::Error>> {
-    Ok(kv_batch_set_many(self, &bucket, key_values)?.map_err(Into::into))
-  }
-
-  fn delete_many(&mut self, bucket: Resource<WasiKvBucket>, keys: Vec<String>) -> wasmtime::Result<Result<(), wasi::keyvalue0_2_0_draft2::store::Error>> {
-    Ok(kv_batch_delete_many(self, &bucket, keys)?.map_err(Into::into))
-  }
-}
+impl_keyvalue_batch!(keyvalue0_2_0_draft, Option<(String, Vec<u8>)>, |k, v| v.map(|b| (k, b.to_vec())));
+impl_keyvalue_batch!(keyvalue0_2_0_draft2, (String, Option<Vec<u8>>), |k, v| (k, v.map(|b| b.to_vec())));
 
 impl wasi::logging::logging::Host for WasmStoreState {
   fn log(&mut self, level: wasi::logging::logging::Level, context: String, message: String) -> wasmtime::Result<()> {

@@ -147,17 +147,19 @@ pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckRep
   CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags }
 }
 #[inline]
-fn push_dot_escaped(out: &mut String, s: &str) {
-  let b = s.as_bytes();
-  let mut lit = 0;
+fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
+  let (b, mut lit) = (s.as_bytes(), 0);
   for (i, &c) in b.iter().enumerate() {
-    if c == b'"' {
-      if lit < i {
-        out.push_str(&s[lit..i]);
-      }
-      out.push_str("\\\"");
-      lit = i + 1;
+    let esc = match c {
+      b'"' => "\\\"",
+      b'\\' if escape_backslash => "\\\\",
+      _ => continue,
+    };
+    if lit < i {
+      out.push_str(&s[lit..i]);
     }
+    out.push_str(esc);
+    lit = i + 1;
   }
   if lit < b.len() {
     out.push_str(&s[lit..]);
@@ -171,23 +173,7 @@ fn push_mermaid_node(out: &mut String, id: &str) {
     return;
   }
   out.push('"');
-  let b = id.as_bytes();
-  let mut lit = 0;
-  for (i, &c) in b.iter().enumerate() {
-    let esc = match c {
-      b'\\' => "\\\\",
-      b'"' => "\\\"",
-      _ => continue,
-    };
-    if lit < i {
-      out.push_str(&id[lit..i]);
-    }
-    out.push_str(esc);
-    lit = i + 1;
-  }
-  if lit < b.len() {
-    out.push_str(&id[lit..]);
-  }
+  push_quoted_escaped(out, id, true);
   out.push('"');
 }
 
@@ -200,14 +186,14 @@ pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) ->
     o.push_str("digraph cordis {\n");
     for n in &s.nodes {
       o.push_str("  \"");
-      push_dot_escaped(&mut o, n);
+      push_quoted_escaped(&mut o, n, false);
       o.push_str("\";\n");
     }
     for (a, b) in &s.edges {
       o.push_str("  \"");
-      push_dot_escaped(&mut o, a);
+      push_quoted_escaped(&mut o, a, false);
       o.push_str("\" -> \"");
-      push_dot_escaped(&mut o, b);
+      push_quoted_escaped(&mut o, b, false);
       o.push_str("\";\n");
     }
     o.push_str("}\n");
@@ -240,66 +226,34 @@ pub fn format_check_report(r: &CheckReport) -> String {
     return format!("OK: {} (mode: {})", r.config_path, r.mode);
   }
   let mut o = String::with_capacity(64 + r.config_path.len() + r.mode.len() + r.diagnostics.len() * 64);
-  o.push_str("Check report for ");
-  o.push_str(&r.config_path);
-  o.push_str(" (mode: ");
-  o.push_str(&r.mode);
-  o.push_str(")\n");
+  let _ = writeln!(o, "Check report for {} (mode: {})", r.config_path, r.mode);
   for d in &r.diagnostics {
-    o.push_str("  ");
-    o.push_str(d.severity.tag());
-    if let Some(p) = d.path.as_deref() {
-      o.push_str(" [");
-      o.push_str(p);
-      o.push(']');
+    match d.path.as_deref() {
+      Some(p) => _ = writeln!(o, "  {} [{p}]: {}", d.severity.tag(), d.message),
+      None => _ = writeln!(o, "  {}: {}", d.severity.tag(), d.message),
     }
-    o.push_str(": ");
-    o.push_str(&d.message);
-    o.push('\n');
   }
   o
 }
 pub fn format_doctor_report(r: &DoctorReport) -> String {
   let mut o = String::with_capacity(96 + r.config_path.len() + r.checks.len() * 96 + r.fixes.len() * 80);
-  o.push_str("Cordis Doctor (");
-  o.push_str(&r.config_path);
-  o.push_str(")\n");
+  let _ = writeln!(o, "Cordis Doctor ({})", r.config_path);
   for c in &r.checks {
-    o.push_str("  [");
-    o.push_str(c.status.tag());
-    o.push_str("] ");
-    o.push_str(&c.name);
-    o.push_str(": ");
-    o.push_str(&c.message);
-    o.push('\n');
+    let _ = writeln!(o, "  [{}] {}: {}", c.status.tag(), c.name, c.message);
     if c.status != CheckStatus::Pass {
       if let Some(ref hint) = c.fix_hint {
-        o.push_str("    hint: ");
-        o.push_str(hint);
-        o.push('\n');
+        let _ = writeln!(o, "    hint: {hint}");
       }
       if let Some(ref cmd) = c.fix_command {
-        o.push_str("    fix : ");
-        o.push_str(cmd);
-        if c.fixable {
-          o.push_str(" (auto-fixable with --fix)");
-        }
-        o.push('\n');
+        let suffix = if c.fixable { " (auto-fixable with --fix)" } else { "" };
+        let _ = writeln!(o, "    fix : {cmd}{suffix}");
       }
     }
   }
   if !r.fixes.is_empty() {
     o.push_str(if r.fixes.iter().all(|f| f.status == DoctorFixStatus::Planned) { "Planned fixes (dry-run):\n" } else { "Fixes:\n" });
     for f in &r.fixes {
-      o.push_str("  [");
-      o.push_str(f.status.tag());
-      o.push_str("] ");
-      o.push_str(&f.check);
-      o.push_str(": ");
-      o.push_str(&f.message);
-      o.push_str(" (`");
-      o.push_str(&f.command);
-      o.push_str("`)\n");
+      let _ = writeln!(o, "  [{}] {}: {} (`{}`)", f.status.tag(), f.check, f.message, f.command);
     }
   }
   let (p, w, f) = r.counts();
