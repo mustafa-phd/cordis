@@ -953,7 +953,8 @@ where
         *slot = eval_bin_slow(op, l, r, budget, sp)?;
       }
       ExprInstr::BinIntImm(op, imm) => {
-        let (slot, b) = (stack_top_mut(stack, top, sp)?, i64::from(imm));
+        let slot = stack_top_mut(stack, top, sp)?;
+        let b = i64::from(imm);
         if let FastVal::Int(a) = *slot {
           *slot = eval_int_binop(op, a, b, sp)?;
         } else {

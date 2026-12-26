@@ -396,10 +396,22 @@ enum FieldValues {
   Multi(Vec<Vec<u8>>),
 }
 impl FieldValues {
-  methods! {
-    #[inline] fn len(&self) -> usize => match self { Self::Single(_) => 1, Self::Multi(v) => v.len() };
-    #[inline] fn as_slice(&self) -> &[Vec<u8>] => match self { Self::Single(v) => std::slice::from_ref(v), Self::Multi(v) => v.as_slice() };
-    fn from_vec(v: Vec<Vec<u8>>) -> Self => { let mut v = v; if v.len() == 1 { Self::Single(v.swap_remove(0)) } else { Self::Multi(v) } };
+  #[inline]
+  fn len(&self) -> usize {
+    match self {
+      Self::Single(_) => 1,
+      Self::Multi(v) => v.len(),
+    }
+  }
+  #[inline]
+  fn as_slice(&self) -> &[Vec<u8>] {
+    match self {
+      Self::Single(v) => std::slice::from_ref(v),
+      Self::Multi(v) => v.as_slice(),
+    }
+  }
+  fn from_vec(mut v: Vec<Vec<u8>>) -> Self {
+    if v.len() == 1 { Self::Single(v.swap_remove(0)) } else { Self::Multi(v) }
   }
   #[inline]
   fn push(&mut self, val: Vec<u8>) {
@@ -420,12 +432,33 @@ enum FieldsTable {
   Map(FxHashMap<String, FieldBucket>),
 }
 impl FieldsTable {
-  methods! {
-    #[inline] fn with_capacity(cap: usize) -> Self => if cap <= SMALL_FIELDS_THRESHOLD { Self::Small(Vec::with_capacity(cap)) } else { Self::Map(FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::new())) };
-    #[inline] fn len(&self) -> usize => match self { Self::Small(v) => v.len(), Self::Map(m) => m.len() };
-    #[inline] fn get(&self, lower: &str) -> Option<&FieldBucket> => match self { Self::Small(v) => v.iter().find(|(k, _)| k == lower).map(|(_, b)| b), Self::Map(m) => m.get(lower) };
-    #[inline] fn contains_key(&self, lower: &str) -> bool => self.get(lower).is_some();
-    fn remove(&mut self, lower: &str) -> Option<FieldBucket> => match self { Self::Small(v) => v.iter().position(|(k, _)| k == lower).map(|idx| v.swap_remove(idx).1), Self::Map(m) => m.remove(lower) };
+  #[inline]
+  fn with_capacity(cap: usize) -> Self {
+    if cap <= SMALL_FIELDS_THRESHOLD { Self::Small(Vec::with_capacity(cap)) } else { Self::Map(FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::new())) }
+  }
+  #[inline]
+  fn len(&self) -> usize {
+    match self {
+      Self::Small(v) => v.len(),
+      Self::Map(m) => m.len(),
+    }
+  }
+  #[inline]
+  fn get(&self, lower: &str) -> Option<&FieldBucket> {
+    match self {
+      Self::Small(v) => v.iter().find(|(k, _)| k == lower).map(|(_, b)| b),
+      Self::Map(m) => m.get(lower),
+    }
+  }
+  #[inline]
+  fn contains_key(&self, lower: &str) -> bool {
+    self.get(lower).is_some()
+  }
+  fn remove(&mut self, lower: &str) -> Option<FieldBucket> {
+    match self {
+      Self::Small(v) => v.iter().position(|(k, _)| k == lower).map(|idx| v.swap_remove(idx).1),
+      Self::Map(m) => m.remove(lower),
+    }
   }
   fn promote_to_map(&mut self) {
     if let Self::Small(v) = self {

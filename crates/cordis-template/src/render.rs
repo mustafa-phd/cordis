@@ -1531,12 +1531,14 @@ impl<'a> Eval<'_, 'a> {
         dst[..n].copy_from_slice(&src[..n]);
         n
       };
-      let (mut pbuf, mut sbuf) = ([0u16; 8], [0u16; 8]);
+      let mut pbuf = [0u16; 8];
+      let mut sbuf = [0u16; 8];
       let plen = copy_map(comp.props.len() > 1, &hit.prop_map, hit.prop_map_len, &mut pbuf);
       let slen = copy_map(!comp.slots.is_empty(), &hit.slot_map, hit.slot_map_len, &mut sbuf);
       return self.dispatch_component_call(eval_ctx, frame, comp, target, (plen > 0).then_some(&pbuf[..plen]), (slen > 0).then_some(&sbuf[..slen]), out);
     }
-    let (mut inline_prop_buf, mut inline_slot_buf) = ([u16::MAX; 8], [u16::MAX; 8]);
+    let mut inline_prop_buf = [u16::MAX; 8];
+    let mut inline_slot_buf = [u16::MAX; 8];
     let (target, plen, slen) = self.resolve_component_miss(prog, idx, cache_slot, scope, allow_flat, comp, &mut inline_prop_buf, &mut inline_slot_buf)?;
     self.dispatch_component_call(eval_ctx, frame, comp, target, (plen > 0).then_some(&inline_prop_buf[..plen as usize]), (slen > 0).then_some(&inline_slot_buf[..slen as usize]), out)
   }
@@ -1983,7 +1985,9 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
     }
     return Ok(seg_buf.buf);
   }
-  let (mut pending_count, mut pending_idx, mut total_static) = (0usize, 0usize, seg_buf.buf.len());
+  let mut pending_count = 0usize;
+  let mut pending_idx = 0usize;
+  let mut total_static = seg_buf.buf.len();
   let mut has_dynamic_fb = false;
   for (i, seg) in seg_buf.segs.iter().enumerate() {
     if let Some(s) = seg.as_str() {
@@ -1992,7 +1996,8 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
       if matches!(seg, Seg::Pending(Some(SlotFallback::Dynamic(_)), _)) {
         has_dynamic_fb = true;
       }
-      (pending_count, pending_idx) = (pending_count + 1, i);
+      pending_count += 1;
+      pending_idx = i;
     }
   }
   if pending_count == 1 && !has_dynamic_fb && ctx.options.error_fallback.is_none() && ctx.options.max_suspense_boundaries.is_none_or(|m| m >= 1) {

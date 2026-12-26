@@ -70,13 +70,14 @@ fns! {
   fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> { if b.len() == ML_DSA_65_SECRET_KEY_LEN { return MlDsa65SecretKey::try_from_slice(b).map_err(|e| format!("invalid raw secret key: {e}")); } let env: SecretKeyFileEnvelope = decode_postcard(b).map_err(|e| format!("invalid secret key envelope: {e}"))?; ensure(env.version == SECRET_KEY_FILE_VERSION, || format!("unsupported secret key version {} in {}", env.version, p.display()))?; MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| format!("invalid secret key: {e}")) }
 }
 impl_disp! { PluginToolchain => |self, f| f.write_str(self.as_str()); }
-pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
-  let (t, perr) = (path.trim(), |r: String| PluginPolicyError { path: path.into(), reason: r });
-  ensure(!t.is_empty(), || perr("plugin path cannot be empty".into()))?;
-  if let Some(ext) = find_forbidden_native_extension(t) {
-    return Err(perr(format!("native plugin/addon ({ext}) is forbidden; only .wasm plugins are allowed")));
-  }
-  ensure(is_wasm_path(t), || perr("only .wasm plugin modules are supported".into()))
+fns! {
+  pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> { let (t, perr) = (path.trim(), |r: String| PluginPolicyError { path: path.into(), reason: r }); ensure(!t.is_empty(), || perr("plugin path cannot be empty".into()))?; if let Some(ext) = find_forbidden_native_extension(t) { return Err(perr(format!("native plugin/addon ({ext}) is forbidden; only .wasm plugins are allowed"))); } ensure(is_wasm_path(t), || perr("only .wasm plugin modules are supported".into())) }
+  fn read_verified_ledger(path: &Path) -> Result<IntegrityLedger, String> { IntegrityLedger::from_postcard_verified(&read_bounded_bytes(path, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?).map_err(|e| format!("invalid ledger: {e}")) }
+  fn read_secret_key_bytes_safe(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> { use std::io::Read as _; let mut buf = Zeroizing::new(Vec::new()); open_secret_key_checked(path)?.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {}: {e}", path.display()))?; ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)", path.display()))?; Ok(buf) }
+  fn default_trust_store_path(pk_path: &Path) -> PathBuf { let raw = pk_path.as_os_str().to_string_lossy(); let lower = raw.to_ascii_lowercase(); if lower.ends_with(".trust.postcard") { return pk_path.to_path_buf(); } let trim = if lower.ends_with(".pk") { 3 } else if lower.ends_with(".pub") { 4 } else { 0 }; PathBuf::from(format!("{}.trust.postcard", &raw[..raw.len() - trim])) }
+  pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> { run_sign_ledger_at(Path::new(&o.ledger_path), Path::new(&o.secret_key_path), o.out_path.as_deref().map(Path::new)) }
+  pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> { run_verify_ledger_at(Path::new(&o.ledger_path), o.sig_path.as_deref().map(Path::new), &o.trust_keys) }
+  fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> { cordis_fs::write_file_atomic_nofollow(p, b, mode, lbl, force) }
 }
 impl PluginBuildConfig {
   pub fn validate(&self) -> Result<(), PluginPolicyError> {
@@ -101,13 +102,6 @@ fn open_secret_key_checked(path: &Path) -> Result<std::fs::File, String> {
   }
   Ok(file)
 }
-fn read_secret_key_bytes_safe(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-  use std::io::Read as _;
-  let mut buf = Zeroizing::new(Vec::new());
-  open_secret_key_checked(path)?.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {}: {e}", path.display()))?;
-  ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)", path.display()))?;
-  Ok(buf)
-}
 pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<cordis_package_wasm::TrustStore, String> {
   let mut store = cordis_package_wasm::TrustStore::new();
   for raw in paths {
@@ -120,21 +114,6 @@ pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base:
     store.try_extend_from(cordis_package_wasm::load_trust_store_from_path(&res).map_err(|e| format!("load trust key: {e}"))?).map_err(|e| format!("merge trust store: {e}"))?;
   }
   Ok(store)
-}
-fn default_trust_store_path(pk_path: &Path) -> PathBuf {
-  let raw = pk_path.as_os_str().to_string_lossy();
-  let lower = raw.to_ascii_lowercase();
-  if lower.ends_with(".trust.postcard") {
-    return pk_path.to_path_buf();
-  }
-  let trim = if lower.ends_with(".pk") {
-    3
-  } else if lower.ends_with(".pub") {
-    4
-  } else {
-    0
-  };
-  PathBuf::from(format!("{}.trust.postcard", &raw[..raw.len() - trim]))
 }
 pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
   let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
@@ -185,19 +164,14 @@ pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
 }
 pub fn run_sign_ledger_at(ledger_path: &Path, secret_key_path: &Path, out_path: Option<&Path>) -> Result<SignLedgerOutput, String> {
   validate_secret_key_permissions(secret_key_path)?;
-  let raw = read_bounded_bytes(ledger_path, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
-  let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
+  let ledger = read_verified_ledger(ledger_path)?;
   let cp = ledger.sign_checkpoint(&load_secret_key(secret_key_path)?).map_err(|e| format!("sign checkpoint: {e}"))?;
   let sp = out_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
   write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
   Ok(SignLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: sp, entry_count: cp.entry_count, head_hash: cp.head_hash, signer_key_id: cp.key_id })
 }
-pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
-  run_sign_ledger_at(Path::new(&o.ledger_path), Path::new(&o.secret_key_path), o.out_path.as_deref().map(Path::new))
-}
 pub fn run_verify_ledger_at(ledger_path: &Path, sig_path: Option<&Path>, trust_keys: &[String]) -> Result<VerifyLedgerOutput, String> {
-  let raw = read_bounded_bytes(ledger_path, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
-  let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
+  let ledger = read_verified_ledger(ledger_path)?;
   let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
   if sig_path.is_none() && trust_keys.is_empty() {
     return Ok(VerifyLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: None, entry_count, head_hash, signer_key_id: None });
@@ -213,9 +187,6 @@ pub fn run_verify_ledger_at(ledger_path: &Path, sig_path: Option<&Path>, trust_k
     other => format!("verify checkpoint failed: {other}"),
   })?;
   Ok(VerifyLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
-}
-pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
-  run_verify_ledger_at(Path::new(&o.ledger_path), o.sig_path.as_deref().map(Path::new), &o.trust_keys)
 }
 pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
   ensure(!(o.trust_keys.is_empty()), || "missing required `--trust-key <path>` to verify WASM signature".to_owned())?;
@@ -252,7 +223,4 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
   let check_manifest = env.body.manifest_digest.is_some().then_some(manifest.as_ref()).flatten();
   verify_wasm_envelope(&store, &bytes, &env, expected_name.as_deref(), check_manifest).map_err(|e| format!("verify failed: {e}"))?;
   Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
-}
-fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
-  cordis_fs::write_file_atomic_nofollow(p, b, mode, lbl, force)
 }

@@ -6,35 +6,76 @@ pub mod sse;
 
 use crate::Headers;
 
-cordis_http::fwd_methods! {
-  #[inline] pub(crate) fn has_zero_byte(v: u64) -> u64 => v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
-  #[inline] pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 => {
-    let (mut acc, (chunks, rem)) = (0u8, bytes.as_chunks::<4>());
-    for c in chunks { acc |= lut[c[0] as usize] | lut[c[1] as usize] | lut[c[2] as usize] | lut[c[3] as usize]; }
-    for &b in rem { acc |= lut[b as usize]; }
-    acc
-  };
-  #[inline] pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> Option<usize> => {
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for (ci, chunk) in chunks.iter().enumerate() {
-      if word_hit(u64::from_ne_bytes(*chunk)) != 0 { return chunk.iter().position(|&c| byte_hit(c)).map(|j| ci * 8 + j); }
+#[inline]
+pub(crate) fn has_zero_byte(v: u64) -> u64 {
+  v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
+}
+
+#[inline]
+pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 {
+  let mut acc = 0u8;
+  let (chunks, rem) = bytes.as_chunks::<4>();
+  for c in chunks {
+    acc |= lut[c[0] as usize] | lut[c[1] as usize] | lut[c[2] as usize] | lut[c[3] as usize];
+  }
+  for &b in rem {
+    acc |= lut[b as usize];
+  }
+  acc
+}
+
+#[inline]
+pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> Option<usize> {
+  let (chunks, rem) = bytes.as_chunks::<8>();
+  for (ci, chunk) in chunks.iter().enumerate() {
+    if word_hit(u64::from_ne_bytes(*chunk)) != 0 {
+      return chunk.iter().position(|&c| byte_hit(c)).map(|j| ci * 8 + j);
     }
-    rem.iter().position(|&c| byte_hit(c)).map(|j| chunks.len() * 8 + j)
-  };
-  #[inline] pub(crate) fn trim_http_ows(s: &str) -> &str => {
-    let bytes = s.as_bytes();
-    let (mut start, mut end) = (0, bytes.len());
-    if end > 0 && !matches!(bytes[0], b' ' | b'\t') && !matches!(bytes[end - 1], b' ' | b'\t') { return s; }
-    while start < end && matches!(bytes[start], b' ' | b'\t') { start += 1; }
-    while end > start && matches!(bytes[end - 1], b' ' | b'\t') { end -= 1; }
-    &s[start..end]
-  };
-  #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
-  pub(crate) fn append_vary_accept_encoding(h: &mut Headers) => if !h.get_all_iter("vary").any(|v| v.split(',').any(|p| { let p = trim_http_ows(p); p == "*" || p.eq_ignore_ascii_case("accept-encoding") })) { h.append_sanitized("vary", "Accept-Encoding"); };
-  #[cfg(not(target_arch = "wasm32"))]
-  #[inline] pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::HeaderValue> => ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok();
-  pub fn format_http_date(s: u64) -> Option<String> => (s <= 253_402_300_799).then(|| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)).map(httpdate::fmt_http_date)).flatten();
-  fn mtime_to_system_time(mtime_ms: Option<i64>) -> Option<std::time::SystemTime> => mtime_ms.filter(|&m| m >= 0).and_then(|m| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64)));
+  }
+  rem.iter().position(|&c| byte_hit(c)).map(|j| chunks.len() * 8 + j)
+}
+
+#[inline]
+pub(crate) fn trim_http_ows(s: &str) -> &str {
+  let bytes = s.as_bytes();
+  let mut start = 0;
+  let mut end = bytes.len();
+  if end > 0 && !matches!(bytes[0], b' ' | b'\t') && !matches!(bytes[end - 1], b' ' | b'\t') {
+    return s;
+  }
+  while start < end && matches!(bytes[start], b' ' | b'\t') {
+    start += 1;
+  }
+  while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+    end -= 1;
+  }
+  &s[start..end]
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
+pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
+  if !h.get_all_iter("vary").any(|v| {
+    v.split(',').any(|p| {
+      let p = trim_http_ows(p);
+      p == "*" || p.eq_ignore_ascii_case("accept-encoding")
+    })
+  }) {
+    h.append_sanitized("vary", "Accept-Encoding");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::HeaderValue> {
+  ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok()
+}
+
+pub fn format_http_date(s: u64) -> Option<String> {
+  (s <= 253_402_300_799).then(|| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)).map(httpdate::fmt_http_date)).flatten()
+}
+
+fn mtime_to_system_time(mtime_ms: Option<i64>) -> Option<std::time::SystemTime> {
+  mtime_ms.filter(|&m| m >= 0).and_then(|m| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64)))
 }
 
 pub use cordis_http::decode_percent_lenient;

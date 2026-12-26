@@ -11,8 +11,9 @@ use super::{
 use crate::{
   FsError, FsErrorCode, FsResult, Stats,
   error::{ensure, fserr},
-  path::{FastHashMap, MAX_LINKS, next_temp_name, retry_temp_alloc},
 };
+use cordis_core::FastMap as FastHashMap;
+const MAX_LINKS: usize = 40;
 use cap_std::{
   ambient_authority,
   fs::{Metadata as CapMetadata, Permissions as CapPermissions},
@@ -241,18 +242,6 @@ pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Resul
   })
 }
 pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &str, force: bool) -> Result<(), String> {
-  struct TempGuard<'a> {
-    parent: &'a CapDir,
-    name: String,
-    committed: bool,
-  }
-  impl Drop for TempGuard<'_> {
-    fn drop(&mut self) {
-      if !self.committed {
-        let _ = self.parent.remove_file(&self.name);
-      }
-    }
-  }
   let leaf = path.file_name().ok_or_else(|| format!("create {label}: path {} has no file name", path.display()))?;
   let parent_dir = create_dir_all_leaf_nofollow(parent_dir_or_dot(path), None).map_err(|e| format!("create parent dir for {label}: {e}"))?;
   let check_target = |dir: &CapDir| -> Result<(), String> {
@@ -266,35 +255,19 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &
     }
   };
   check_target(&parent_dir)?;
-  let opts = SafeOpenOptions::write_create_new().with_mode(mode);
-  let (tmp_name, mut f) = retry_temp_alloc(|| {
-    let name = next_temp_name(&leaf.to_string_lossy());
-    open_file_nofollow_in_dir(&parent_dir, Path::new(&name), opts).map(|f| (name, f)).map_err(|e| {
-      let retry = e.kind() == ErrorKind::AlreadyExists;
-      (format!("create temp {label}: {e}"), retry)
-    })
-  })?;
-  let mut guard = TempGuard { parent: &parent_dir, name: tmp_name, committed: false };
-  #[cfg(unix)]
-  f.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777)).map_err(|e| format!("set permissions for {label}: {e}"))?;
-  super::atomic::flush_file(&mut f, bytes, true).map_err(|e| format!("write {label}: {e}"))?;
-  drop(f);
+  let (mut gf, guard) = super::atomic::alloc_temp_file(CapHandle::Owned(parent_dir), leaf, Some(mode), true).map_err(|e| format!("create temp {label}: {e}"))?;
+  super::atomic::flush_file(&mut gf.file, bytes, true).map_err(|e| format!("write {label}: {e}"))?;
+  drop(gf);
   if !force {
-    match parent_dir.hard_link(&guard.name, &parent_dir, leaf) {
-      Ok(()) => {
-        let _ = parent_dir.remove_file(&guard.name);
-        guard.committed = true;
-        return Ok(());
-      }
+    match guard.commit_hard_link(leaf) {
+      Ok(()) => return Ok(()),
       Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(format!("refusing to overwrite existing {label} {} without --force", path.display())),
       Err(e) if e.kind() != ErrorKind::Unsupported => return Err(format!("replace {label}: {e}")),
       Err(_) => {}
     }
   }
-  check_target(&parent_dir)?;
-  parent_dir.rename(&guard.name, &parent_dir, leaf).map_err(|e| format!("replace {label}: {e}"))?;
-  guard.committed = true;
-  Ok(())
+  check_target(guard.parent())?;
+  guard.commit_rename(leaf).map_err(|e| format!("replace {label}: {e}"))
 }
 
 // ---------------------------------------------------------------------------

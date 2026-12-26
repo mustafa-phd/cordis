@@ -1623,7 +1623,11 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
     let _rp = resolver.map(|m| ctx.provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(TemplateSlotResolverService::new(Arc::new(TestSlotResolver(m))))).unwrap());
     let _hp = head.map(|h| ctx.provide_named("std:ssr", Arc::new(h)).unwrap());
     svc.bind_context(&ctx);
-    if stream { mount_template_stream_route(&ctx, "/p", "page.cordis", |_| HashMap::new()) } else { mount_template_route(&ctx, "/p", "page.cordis", |_| HashMap::new()) }.unwrap();
+    if stream {
+      mount_template_stream_route(&ctx, "/p", "page.cordis", |_| HashMap::new()).unwrap();
+    } else {
+      mount_template_route(&ctx, "/p", "page.cordis", |_| HashMap::new()).unwrap();
+    }
     let resp = server.inject(get_req("/p")).await;
     let body = match resp.body {
       cordis_server::FinalizedBody::Empty | cordis_server::FinalizedBody::Head { .. } => String::new(),
@@ -1640,7 +1644,8 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
   let (st_fb, body_fb) = run_case(fb_cfg.clone(), Some(ResolverMode::Slow), None, false).await;
   assert_eq!((st_fb, body_fb.as_str()), (200, "<div>FALLBACK_VAL</div>"));
   let (st_fb_s, body_fb_s) = run_case(fb_cfg, Some(ResolverMode::Slow), None, true).await;
-  assert!(st_fb_s == 200 && body_fb_s.contains("FALLBACK_VAL"), "streaming fallback: {body_fb_s}");
+  assert_eq!(st_fb_s, 200);
+  assert!(body_fb_s.contains("FALLBACK_VAL"), "streaming fallback: {body_fb_s}");
   let strict_cfg = cfg_opts(RenderOptions::default().with_boundary_timeout(to).with_error_mode(ErrorMode::Strict));
   assert_eq!(run_case(strict_cfg.clone(), Some(ResolverMode::Slow), None, false).await.0, 500);
 
@@ -1661,7 +1666,8 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
   assert_eq!(run_case(cap_cfg, None, Some(big_head), false).await.0, 500);
 
   // 5. Dropping an in-flight request cancels the slot resolver future immediately (CancelOnDrop).
-  let (dropped, entered) = (Arc::new(AtomicBool::new(false)), Arc::new(tokio::sync::Notify::new()));
+  let dropped = Arc::new(AtomicBool::new(false));
+  let entered = Arc::new(tokio::sync::Notify::new());
   let ctx = cordis_core::Context::new();
   let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
   let svc = Arc::new(TemplateService::new());

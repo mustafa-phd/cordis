@@ -474,6 +474,7 @@ dependencies = [
  "libc",
  "notify",
  "percent-encoding",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
@@ -512,7 +513,9 @@ dependencies = [
 name = "cordis-integrity"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
+ "cap-std",
  "fips203",
  "fips204",
  "postcard",

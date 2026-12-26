@@ -1,8 +1,10 @@
 #![allow(unused_imports)]
 use crate::common;
+use crate::common::{
+  TestProject, assert_err_contains, base_worker_config, boot_runtime_with_env as boot_rt, build_static_plugin_wasm, cfg_val, keygen, no_env_opts, ps, rd, subscribe_service_notify, wait_notified, wr,
+};
 #[cfg(feature = "builder")]
-use crate::common::dev_opts;
-use crate::common::{TestProject, assert_err_contains, base_worker_config, build_static_plugin_wasm, cfg_val, no_env_opts, subscribe_service_notify, wait_notified};
+use crate::common::{dev_opts, spawn_dev_ready};
 #[cfg(feature = "json")]
 use cordis_cli::export_config_json_schema;
 use cordis_cli::{
@@ -44,18 +46,6 @@ use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot};
-fn ps(p: &Path) -> String {
-  p.to_string_lossy().into_owned()
-}
-fn wr(p: &Path, d: impl AsRef<[u8]>) {
-  std::fs::write(p, d).unwrap();
-}
-fn rd(p: &Path) -> String {
-  std::fs::read_to_string(p).unwrap()
-}
-fn keygen(sk: &Path, pk: &Path, force: bool) -> Result<cordis_cli::KeygenOutput, String> {
-  run_keygen(&KeygenOptions { out_secret: ps(sk), out_public: ps(pk), role: Default::default(), out_trust_store: None, force })
-}
 fn tmp_leftovers(dir: &Path) -> Vec<std::fs::DirEntry> {
   std::fs::read_dir(dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().contains(".tmp.")).collect()
 }
@@ -66,27 +56,6 @@ fn try_std_env(rt: &NativeRuntime) -> Option<cordis_core::Scoped<LoadedEnv>> {
 #[cfg(feature = "builder")]
 fn tree_str(rt: &NativeRuntime) -> String {
   rt.include().effective_tree().iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join("\n")
-}
-#[cfg(feature = "builder")]
-async fn boot_rt(cfg: &WorkerConfig, penv: &BTreeMap<String, String>) -> NativeRuntime {
-  let svc = build_logger(cfg).unwrap();
-  NativeRuntime::boot(cfg, &svc.logger("cordis"), BootOptions { base_process_env: Some(penv), ..Default::default() }).await.expect("boot runtime")
-}
-#[cfg(feature = "builder")]
-async fn spawn_dev_ready(opts: DevOptions, penv: BTreeMap<String, String>, secs: u64) -> (oneshot::Sender<()>, tokio::task::JoinHandle<Result<i32, cordis_cli::BuildError>>) {
-  let (rtx, rrx) = oneshot::channel::<()>();
-  let (stx, srx) = oneshot::channel::<()>();
-  let h = tokio::spawn(async move {
-    run_dev(opts, DevExec { process_env: Some(&penv), ..Default::default() }, async move {
-      let _ = rtx.send(());
-      let _ = srx.await;
-    })
-    .await
-  });
-  if tokio::time::timeout(Duration::from_secs(secs), rrx).await.expect("dev startup timed out").is_err() {
-    panic!("dev exited early: {:?}", h.await);
-  }
-  (stx, h)
 }
 #[cfg(feature = "builder")]
 fn watch_suffix(dir: &Path, suffix: &'static str, debounce_ms: u64) -> (Arc<Notify>, impl FnOnce()) {
@@ -250,7 +219,7 @@ crate::common::mt_test!(native_runtime_wires_cli_wasm_plugins_manifests_and_inje
   assert!(loaded.len() == 1 && loaded[0].manifest.name == "cli-plug-from-manifest" && loaded[0].manifest.inject.contains("std:logger") && loaded[0].manifest.allowed_events.contains("demo:ping"));
   rt.shutdown().await;
   let mut bad = base_worker_config(cfg_path);
-  (bad.allow_unsigned_wasm, bad.wasm_plugins) = (true, vec![ps(&dir.join("bad.so"))]);
+  (bad.allow_unsigned_wasm, bad.wasm_plugins) = (true, vec![ps(dir.join("bad.so"))]);
   let svc = build_logger(&bad).unwrap();
   assert_err_contains(NativeRuntime::boot(&bad, &svc.logger("cordis"), BootOptions { base_process_env: Some(&penv), ..Default::default() }).await, ".wasm");
 });
@@ -537,8 +506,8 @@ crate::common::mt_test!(run_dev_wires_css_prebuilt_wasm_template_reload_and_broa
     }
   };
   let _ = wait_sse("event: connected").await;
-  wr(&target_dir.join("ignored.css"), "body { color: red; }\n");
-  wr(&git_dir.join("ignored.css"), "body { color: blue; }\n");
+  wr(target_dir.join("ignored.css"), "body { color: red; }\n");
+  wr(git_dir.join("ignored.css"), "body { color: blue; }\n");
   wr(&css_file, "body { color: green; }\n");
   assert!(!wait_sse("event: css-update").await.contains("ignored.css"));
   wr(&prebuilt_wasm, &wasm_v2);
@@ -756,7 +725,7 @@ crate::common::mt_test!(run_dev_supports_plugin_filter_rejects_unknown_ids_and_s
   skip_wcfg.allow_unsigned_wasm = true;
   let (stx2, h2) = spawn_dev_ready(DevOptions { config: skip_wcfg, skip_build: true, env: no_env_opts(), debounce_ms: 40, no_hmr: true, ..Default::default() }, penv, 5).await;
   assert!(!skip_log.exists());
-  wr(&src_a.join("main.rs"), "// trigger watch rebuild\n");
+  wr(src_a.join("main.rs"), "// trigger watch rebuild\n");
   let _ = wait_for_file_contains(&skip_log, "rebuilt", Duration::from_secs(5)).await;
   let _ = stx2.send(());
   assert_eq!(h2.await.unwrap().unwrap(), 0);
@@ -822,7 +791,7 @@ crate::common::mt_test!(run_dev_guards_ephemeral_keygen_and_rejects_unsigned_uns
   assert!(msg.contains("beta") && msg.contains("--allow-unsigned-wasm") && msg.contains("--trust-key"));
   let kp = MlDsa65Keypair::generate().unwrap();
   let pk_path = dir.write_file("beta.ml-dsa-65.pk", kp.public_key().to_bytes());
-  wr(&wasm_signature_sidecar_path(&out_b), encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("beta".into()), None).unwrap()).unwrap());
+  wr(wasm_signature_sidecar_path(&out_b), encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("beta".into()), None).unwrap()).unwrap());
   let mut tcfg = base_worker_config(cfg_path.clone());
   (tcfg.base_url, tcfg.allow_unsigned_wasm, tcfg.trust_keys) = (Some(ps(dir.path())), false, vec![ps(&pk_path)]);
   let (stx, h) = spawn_dev_ready(dev_opts(tcfg, vec!["alpha".into()]), penv.clone(), 5).await;
@@ -855,7 +824,7 @@ crate::common::mt_test!(run_dev_rejects_oversized_unselected_wasm_signature_side
   let pk_path = proj.write_file("beta.ml-dsa-65.pk", kp.public_key().to_bytes());
   let sig_bytes = encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("x".repeat(MAX_SIG_BYTES + 1024)), None).unwrap()).unwrap();
   assert!(sig_bytes.len() > MAX_SIG_BYTES && sig_bytes.len() < MAX_MANIFEST_BYTES && decode_wasm_envelope(&sig_bytes).is_ok());
-  wr(&wasm_signature_sidecar_path(&out_b), &sig_bytes);
+  wr(wasm_signature_sidecar_path(&out_b), &sig_bytes);
   let mut cfg = proj.worker_config();
   (cfg.allow_unsigned_wasm, cfg.trust_keys) = (false, vec![ps(&pk_path)]);
   let msg = run_dev(proj.dev_opts(cfg, vec!["alpha".into()]), DevExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending::<()>()).await.unwrap_err().to_string();
@@ -1188,7 +1157,7 @@ async fn supervisor_signal_driver_helper() {
     }
     "backoff" => {
       let mut spec = worker_launch_spec(&work_dir, "crash_once_for_backoff");
-      spec.extra_env.push(("CORDIS_TEST_BACKOFF_PID_FILE".into(), ps(&work_dir.join("worker.pid"))));
+      spec.extra_env.push(("CORDIS_TEST_BACKOFF_PID_FILE".into(), ps(work_dir.join("worker.pid"))));
       (
         WorkerConfig {
           daemon: DaemonConfig { enabled: true, auto_restart: true, max_restarts: 3, restart_delay_ms: 5_000, max_restart_delay_ms: 5_000, ..DaemonConfig::default() },
@@ -1729,7 +1698,7 @@ fn rust_app_template_has_no_inline_cfg_test_and_scaffolds_tests_file() {
   let dir = TestProject::new("scaffold-rust-app");
   assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { template: Some("rust-app".into()), project: Some("my-demo-app".into()), yes: true, ..Default::default() }, dir.path()), 0);
   let proj = dir.join("my-demo-app");
-  let (dm, dl, dt) = (rd(&proj.join("src/main.rs")), rd(&proj.join("src/lib.rs")), rd(&proj.join("tests/health_tests.rs")));
+  let (dm, dl, dt) = (rd(proj.join("src/main.rs")), rd(proj.join("src/lib.rs")), rd(proj.join("tests/health_tests.rs")));
   assert!(!dm.contains("#[cfg(test)]") && dm.contains("my_demo_app::mount_routes") && !dl.contains("#[cfg(test)]") && dl.contains("my-demo-app"));
   assert!(dt.contains("use my_demo_app::{") && dt.contains("\"my-demo-app\"") && !dt.contains("{{crate_name}}") && !dt.contains("{{project_name}}"));
 }

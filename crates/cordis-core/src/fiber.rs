@@ -270,13 +270,15 @@ impl Disposable {
     if p.children.is_empty()
       && let Some(InternalDisposer::Provider { svcs, binding }) = p.disposer
     {
-      let same_owner = p.owner_fiber.as_ref().and_then(Weak::upgrade).is_some_and(|o| Arc::ptr_eq(&o, &binding.ctx.fiber().inner));
+      let same_owner = p.owner_fiber.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.ctx.fiber().inner)));
       let inline_detach = same_owner.then(|| p.owner_key.map(|k| (k, self.entry.id))).flatten();
       let (removed, had_deps) = svcs.unregister_binding_with_detach(&binding, binding.ctx.fiber().is_ready(), inline_detach);
       if removed {
-        let _wake = DropGuard(Some(|| svcs.wake_contenders(&binding.name, binding.realm)));
         if had_deps {
+          let _wake = DropGuard(Some(|| svcs.wake_contenders(&binding.name, binding.realm)));
           binding.wait_dependents_empty().await;
+        } else {
+          svcs.wake_contenders(&binding.name, binding.realm);
         }
       }
       if inline_detach.is_none() {

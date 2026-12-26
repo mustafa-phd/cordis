@@ -47,7 +47,7 @@ impl RootState {
     ((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)
   }
   getters! { |s|
-    pub(super) fn adm_epochs(&self, h: u64) -> (u64, u64) => (s.adm_struct_epoch.load(Ordering::Acquire), s.adm_stripes[Self::adm_stripe_idx_hashed(h)].load(Ordering::Acquire));
+    #[inline(always)] pub(super) fn adm_epochs(&self, h: u64) -> (u64, u64) => (s.adm_struct_epoch.load(Ordering::Acquire), s.adm_stripes[Self::adm_stripe_idx_hashed(h)].load(Ordering::Acquire));
     pub(super) fn bump_adm_service_hashed(&self, h: u64) -> () => { s.adm_stripes[Self::adm_stripe_idx_hashed(h)].fetch_add(1, Ordering::Release); };
     pub(super) fn bump_adm_structural(&self) -> () => { s.adm_struct_epoch.fetch_add(1, Ordering::Release); };
   }

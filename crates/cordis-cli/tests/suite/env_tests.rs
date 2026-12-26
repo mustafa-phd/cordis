@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 #[cfg(feature = "runtime")]
 use crate::common::{TestProject, assert_err_contains, cfg_val};
+use crate::common::{bmap, hmap, md, ps, rd, wr};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::ServerRouteRegistry;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
@@ -34,22 +35,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-#[cfg(feature = "runtime")]
-fn ps(p: &Path) -> String {
-  p.to_string_lossy().into_owned()
-}
-#[cfg(feature = "runtime")]
-fn wr(p: impl AsRef<Path>, s: impl AsRef<[u8]>) {
-  std::fs::write(p, s).unwrap();
-}
-#[cfg(feature = "builder")]
-fn md(p: impl AsRef<Path>) {
-  std::fs::create_dir_all(p).unwrap();
-}
-#[cfg(feature = "builder")]
-fn rd(p: impl AsRef<Path>) -> String {
-  std::fs::read_to_string(p).unwrap()
-}
 #[derive(Default)]
 struct MemReader(BTreeMap<String, String>);
 impl MemReader {
@@ -70,13 +55,6 @@ impl FileReader for MemReader {
   fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
     self.0.get(path.strip_prefix("./").unwrap_or(path)).cloned().ok_or_else(|| EnvError::NotFound(path.to_string()))
   }
-}
-fn bmap(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-  pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
-}
-#[cfg(feature = "runtime")]
-fn hmap(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-  pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
 }
 fn load_default(reader: &dyn FileReader, process_env: &BTreeMap<String, String>) -> Result<LoadedEnv, EnvError> {
   load_env_with_config(reader, process_env, &EnvConfig::default())
@@ -625,7 +603,7 @@ fn cli_loader_enforces_no_env_nul_oversized_and_symlink_confinement() {
   let dir = TestProject::new("cli-loader-sec").with_file("base/.env", "APP_MODE=safe\nCORDIS_OVERRIDE=from_file\n").with_file("outside/secret.env", "OUTSIDE_SECRET=leaked\n");
   let (base, outside_secret) = (dir.join("base"), dir.join("outside/secret.env"));
   wr(base.join("oversized.env"), vec![b'X'; DEFAULT_MAX_ENV_FILE_BYTES + 1]);
-  let (cfg_str, penv) = (ps(&base.join("cordis.toml")), bmap(&[("CORDIS_OVERRIDE", "from_proc")]));
+  let (cfg_str, penv) = (ps(base.join("cordis.toml")), bmap(&[("CORDIS_OVERRIDE", "from_proc")]));
   let ok_res = load_cli_env_for_config(&cfg_str, &EnvLoadOptions::default(), Some(&penv)).unwrap();
   assert!(!ok_res.disabled && ok_res.loaded.env.get("APP_MODE") == Some("safe") && ok_res.loaded.env.get("CORDIS_OVERRIDE") == Some("from_proc"));
   let disabled = load_cli_env_for_config(&cfg_str, &crate::common::no_env_opts(), Some(&penv)).unwrap();
@@ -638,7 +616,7 @@ fn cli_loader_enforces_no_env_nul_oversized_and_symlink_confinement() {
     use std::os::unix::fs::symlink;
     let cascade_dir = dir.create_dir("cascade");
     symlink(&outside_secret, cascade_dir.join(".env")).unwrap();
-    assert!(matches!(load_cli_env_for_config(&ps(&cascade_dir.join("cordis.toml")), &EnvLoadOptions::default(), Some(&BTreeMap::new())), Err(EnvError::PermissionDenied(_))));
+    assert!(matches!(load_cli_env_for_config(&ps(cascade_dir.join("cordis.toml")), &EnvLoadOptions::default(), Some(&BTreeMap::new())), Err(EnvError::PermissionDenied(_))));
     symlink(&outside_secret, base.join("escape_leaf.env")).unwrap();
     let sym_res = load_cli_env_for_config(&cfg_str, &EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() }, Some(&BTreeMap::new()));
     assert!(matches!(sym_res, Err(EnvError::PermissionDenied(_))) || matches!(sym_res, Err(EnvError::Io(ref m)) if m.contains("symbolic link") || m.contains("symlink")));
