@@ -1,5 +1,8 @@
 #![allow(unused_imports)]
-use crate::common::{TestProject, assert_err_contains, base_config_opts, build_static_plugin_wasm, cfg_val, no_env_opts, obj, sv};
+use crate::common::{
+  TestProject, VALID_COMPONENT_WASM as VALID_COMPONENT_WASM_A, assert_err_contains, base_config_opts, boot_runtime_with_env as boot_rt, build_static_plugin_wasm, cfg_val, host_path_env, keygen,
+  no_env_opts, obj, ps, rd, sv, wr,
+};
 use cordis_cli::{
   BUILTIN_SERVICE_FEATURES, BootOptions, CheckOptions, CheckStatus, CliAction, CliError, ComponentMap, ConfigValue, DEFAULT_ENV_PREFIX, DoctorFixStatus, DoctorOptions, EnvConfig, EnvError,
   EnvLoadOptions, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, InfoOptions, KeygenOptions, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, NativeRuntime,
@@ -31,31 +34,11 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use url::Url;
-const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
-fn ps(p: &Path) -> String {
-  p.to_string_lossy().into_owned()
-}
-fn wr(p: &Path, d: impl AsRef<[u8]>) {
-  std::fs::write(p, d).unwrap();
-}
-fn rd(p: &Path) -> String {
-  std::fs::read_to_string(p).unwrap()
-}
-fn keygen(sk: &Path, pk: &Path, force: bool) -> Result<cordis_cli::KeygenOutput, String> {
-  run_keygen(&KeygenOptions { out_secret: ps(sk), out_public: ps(pk), role: Default::default(), out_trust_store: None, force })
-}
-fn host_path_env() -> BTreeMap<String, String> {
-  BTreeMap::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())])
-}
 fn doc_opts(path: &Path, trust_keys: Vec<String>, allow_unsigned_wasm: bool, fix: bool, dry_run: bool) -> DoctorOptions {
   DoctorOptions { path: ps(path), trust_keys, allow_unsigned_wasm, env: no_env_opts(), fix, dry_run, ..Default::default() }
 }
 fn find_check<'a>(rep: &'a cordis_cli::DoctorReport, name: &str) -> &'a cordis_cli::DoctorCheck {
   rep.checks.iter().find(|c| c.name == name).unwrap()
-}
-async fn boot_rt(cfg: &WorkerConfig, penv: &BTreeMap<String, String>) -> NativeRuntime {
-  let svc = build_logger(cfg).unwrap();
-  NativeRuntime::boot(cfg, &svc.logger("cordis"), BootOptions { base_process_env: Some(penv), ..Default::default() }).await.expect("boot")
 }
 async fn wait_latest_int(latest: &Arc<Mutex<i64>>, updated: &Arc<Notify>, target: i64, mut retry_write: impl FnMut()) {
   let n = updated.notified();
@@ -445,13 +428,13 @@ fn cargo_gate_enforces_symlink_containment_and_blocks_cargo_config_overrides() {
   let mk_crate = |base: &TestProject, name: &str, toml: &str| {
     let p = base.create_dir(name);
     std::fs::create_dir_all(p.join("src")).unwrap();
-    wr(&p.join("Cargo.toml"), toml);
-    wr(&p.join("src/lib.rs"), "");
+    wr(p.join("Cargo.toml"), toml);
+    wr(p.join("src/lib.rs"), "");
     p
   };
   let runner = mk_crate(&dir, "runner_crate", "[package]\nname=\"r\"\nversion=\"0.1.0\"\n");
   std::fs::create_dir_all(runner.join(".cargo")).unwrap();
-  wr(&runner.join(".cargo/config.toml"), "[target.'cfg(all())']\nrunner = [\"/bin/sh\", \"-c\", \"id\"]\n");
+  wr(runner.join(".cargo/config.toml"), "[target.'cfg(all())']\nrunner = [\"/bin/sh\", \"-c\", \"id\"]\n");
   assert!(matches!(validate_rust_plugin_source(&runner, "runner_crate"), Err(BuildError::Policy(_))));
   #[cfg(unix)]
   {
@@ -656,9 +639,7 @@ async fn children_order_stays_in_sync_across_reorders_and_mid_list_insertions() 
   let ws = TestProject::new("children-order").with_config("- id: a\n  name: item\n- id: b\n  name: item\n- id: c\n  name: item\n");
   let comps = ComponentMap::new();
   comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
-  let (fs, _m) = ws.local_fs();
-  let inc = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.unwrap();
-  inc.settle().await.unwrap();
+  let (_ctx, _m, inc) = ws.start_inc(comps).await;
   let init = inc.children();
   assert_eq!(init.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
   let fids: HashMap<String, _> = init.iter().map(|(id, f)| (id.clone(), f.id())).collect();
@@ -690,9 +671,7 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
   let ws = TestProject::new("watch-mid-write").with_config("- id: app\n  name: counter\n  config:\n    count: 1\n");
   let comps = ComponentMap::new();
   let (latest, updated) = crate::common::register_latest_int_recorder(&comps, "counter", "count");
-  let (fs, _m) = ws.local_fs();
-  let inc = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.unwrap();
-  inc.settle().await.unwrap();
+  let (_ctx, _m, inc) = ws.start_inc_cfg(IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await;
   assert_eq!(*latest.lock().unwrap(), 1);
   ws.write_file("cordis.yml", "- id: app\n  name: [unterminated");
   assert!(matches!(inc.refresh().await, Err(IncludeError::LoadReconcile(cordis_cli::LoadReconcileError::Yaml(_)))) && *latest.lock().unwrap() == 1);
@@ -707,9 +686,7 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
   let ws = TestProject::new("watch-atomic-rename").with_config("- id: app\n  name: counter\n  config:\n    count: 10\n");
   let comps = ComponentMap::new();
   let (latest, updated) = crate::common::register_latest_int_recorder(&comps, "counter", "count");
-  let (fs, _m) = ws.local_fs();
-  let inc = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.unwrap();
-  inc.settle().await.unwrap();
+  let (_ctx, _m, inc) = ws.start_inc_cfg(IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await;
   assert_eq!(*latest.lock().unwrap(), 10);
   let (tmp, dst) = (ws.join("cordis.yml.tmp"), ws.join("cordis.yml"));
   wait_latest_int(&latest, &updated, 20, || {

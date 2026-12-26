@@ -304,7 +304,25 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
       continue;
     }
     let (ci, body) = (active_cmd_idx.unwrap_or(0), &tok[1..]);
-    let (spec, idx, mut kept, mut cwd_next, mut sub_next) = (&CMD_SPECS[ci], opt_index_for_idx(ci), String::new(), false, false);
+    let (spec, idx) = (&CMD_SPECS[ci], opt_index_for_idx(ci));
+    if !body.as_bytes().iter().any(|&b| b == b'C' || b == b'q') {
+      let mut sub_next = false;
+      for (byte_pos, ch) in body.char_indices() {
+        if idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool)) {
+          sub_next = byte_pos + ch.len_utf8() == body.len() && args.get(i + 1).is_some();
+          break;
+        }
+      }
+      out.push(tok.clone());
+      if sub_next && let Some(next) = args.get(i + 1) {
+        out.push(next.clone());
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    let (mut kept, mut cwd_next, mut sub_next) = (String::new(), false, false);
     for (byte_pos, ch) in body.char_indices() {
       let rem = &body[byte_pos + ch.len_utf8()..];
       if ch == 'C' {
@@ -341,7 +359,17 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
-fn levenshtein_bounded<T: Eq>(a: &[T], b: &[T], max_d: usize) -> usize {
+fn levenshtein_bounded<T: Eq>(mut a: &[T], mut b: &[T], max_d: usize) -> usize {
+  if !a.is_empty() && !b.is_empty() {
+    if a[0] == b[0] {
+      let p = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+      (a, b) = (&a[p..], &b[p..]);
+    }
+    if !a.is_empty() && !b.is_empty() && a[a.len() - 1] == b[b.len() - 1] {
+      let s = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+      (a, b) = (&a[..a.len() - s], &b[..b.len() - s]);
+    }
+  }
   if a.is_empty() || b.is_empty() {
     return a.len().max(b.len());
   }
@@ -349,28 +377,35 @@ fn levenshtein_bounded<T: Eq>(a: &[T], b: &[T], max_d: usize) -> usize {
     return max_d + 1;
   }
   let m = b.len();
-  let mut stack = [0usize; 128];
+  let inf = (max_d + 1) as u8;
+  let mut stack = [inf; 128];
   let mut heap = Vec::new();
-  let (mut prev, mut curr) = if m < 64 {
+  let (mut prev, mut curr) = if m < 63 {
     stack.split_at_mut(64)
   } else {
-    heap.resize((m + 1) * 2, 0);
-    heap.split_at_mut(m + 1)
+    heap.resize((m + 2) * 2, inf);
+    heap.split_at_mut(m + 2)
   };
-  prev.iter_mut().enumerate().take(m + 1).for_each(|(j, s)| *s = j);
+  for (j, slot) in prev.iter_mut().enumerate().take((max_d + 1).min(m + 1)) {
+    *slot = j as u8;
+  }
   for (i, ca) in a.iter().enumerate() {
-    curr[0] = i + 1;
-    let mut row_min = curr[0];
-    for (j, cb) in b.iter().enumerate() {
-      let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
-      (curr[j + 1], row_min) = (v, row_min.min(v));
+    let lo = i.saturating_sub(max_d);
+    let hi = (i + max_d + 1).min(m);
+    curr[lo] = if lo == 0 { (i + 1) as u8 } else { inf };
+    prev[hi + 1] = inf;
+    let mut row_min = curr[lo];
+    for j in lo..hi {
+      let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + u8::from(ca != &b[j]));
+      curr[j + 1] = v;
+      row_min = row_min.min(v);
     }
-    if row_min > max_d {
+    if row_min > max_d as u8 {
       return max_d + 1;
     }
     std::mem::swap(&mut prev, &mut curr);
   }
-  prev[m]
+  usize::from(prev[m])
 }
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
   let (mut cap, ascii, mut best) = ((input.len() / 2).clamp(1, 3), input.is_ascii(), None::<(usize, &'a str)>);
@@ -472,20 +507,20 @@ pub fn show_command_help(name: &str) -> Option<String> {
 mod rt {
   use super::*;
   const MAX_CMD_OPTS: usize = 40;
-  priv_structs! { struct Parsed<'a> { idx: &'static CmdOptIndex, pos: Vec<&'a str>, flags: u64, last: [Option<&'a str>; MAX_CMD_OPTS], multi: Vec<(u8, &'a str)> } }
+  priv_structs! { struct Parsed<'a> { idx: &'static CmdOptIndex, pos: Vec<&'a str>, flags: u64, set_vals: u64, last: [Option<&'a str>; MAX_CMD_OPTS], multi: Vec<(u8, &'a str)> } }
   fns! {
     impl<'a> Parsed<'a> {
-      fn new(idx: &'static CmdOptIndex) -> Self { Self { idx, pos: Vec::new(), flags: 0, last: [None; MAX_CMD_OPTS], multi: Vec::new() } }
+      fn new(idx: &'static CmdOptIndex) -> Self { Self { idx, pos: Vec::new(), flags: 0, set_vals: 0, last: [None; MAX_CMD_OPTS], multi: Vec::new() } }
       #[inline] fn set_flag_idx(&mut self, oi: usize, v: bool) { if oi < 64 { if v { self.flags |= 1u64 << oi } else { self.flags &= !(1u64 << oi) } } }
-      #[inline] fn push_val_idx(&mut self, oi: usize, is_multi: bool, v: &'a str) { if oi < MAX_CMD_OPTS { self.last[oi] = Some(v); }; if is_multi { self.multi.push((oi as u8, v)); } }
-      #[inline] fn fl(&self, k: &str) -> bool { self.idx.by_long.get(k).is_some_and(|&oi| (self.flags & (1u64 << oi)) != 0) }
-      #[inline] fn opt(&self, k: &str) -> Option<&'a str> { self.idx.by_long.get(k).and_then(|&oi| self.last.get(usize::from(oi)).copied().flatten()) }
+      #[inline] fn push_val_idx(&mut self, oi: usize, is_multi: bool, v: &'a str) { if oi < MAX_CMD_OPTS { self.last[oi] = Some(v); self.set_vals |= 1u64 << oi; }; if is_multi { self.multi.push((oi as u8, v)); } }
+      #[inline] fn fl(&self, k: &str) -> bool { self.flags != 0 && self.idx.by_long.get(k).is_some_and(|&oi| (self.flags & (1u64 << oi)) != 0) }
+      #[inline] fn opt(&self, k: &str) -> Option<&'a str> { (self.set_vals != 0).then(|| self.idx.by_long.get(k).and_then(|&oi| self.last.get(usize::from(oi)).copied().flatten())).flatten() }
       #[inline] fn sopt(&self, k: &str) -> Option<String> { self.opt(k).map(str::to_owned) }
-      fn vals_iter<'b>(&'b self, k: &str) -> impl Iterator<Item = &'a str> + 'b { let t = self.idx.by_long.get(k).copied(); self.multi.iter().filter_map(move |&(oi, v)| (t == Some(oi)).then_some(v)) }
-      fn list(&self, k: &str) -> Vec<String> { self.vals_iter(k).map(str::to_owned).collect() }
+      fn vals_iter<'b>(&'b self, k: &str) -> impl Iterator<Item = &'a str> + 'b { let t = (!self.multi.is_empty()).then(|| self.idx.by_long.get(k).copied()).flatten(); self.multi.iter().filter_map(move |&(oi, v)| (t == Some(oi)).then_some(v)) }
+      fn list(&self, k: &str) -> Vec<String> { if self.multi.is_empty() { Vec::new() } else { self.vals_iter(k).map(str::to_owned).collect() } }
       fn req(&self, c: &str, i: usize, m: &str) -> Result<String, CliError> { self.pos.get(i).copied().map(str::to_owned).ok_or_else(|| syn(c, m)) }
-      fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> { self.vals_iter("wasm").try_for_each(|w| validate_wasm_plugin_path(w).map(|_| base.push(w.to_owned())).map_err(|e| syn(c, e.to_string())))?; Ok(base) }
-      fn trust_keys(&self, mut base: Vec<String>) -> Vec<String> { base.extend(self.vals_iter("trust-key").chain(self.vals_iter("trust-store")).map(str::to_owned)); base }
+      fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> { if !self.multi.is_empty() { self.vals_iter("wasm").try_for_each(|w| validate_wasm_plugin_path(w).map(|_| base.push(w.to_owned())).map_err(|e| syn(c, e.to_string())))?; } Ok(base) }
+      fn trust_keys(&self, mut base: Vec<String>) -> Vec<String> { if !self.multi.is_empty() { base.extend(self.vals_iter("trust-key").chain(self.vals_iter("trust-store")).map(str::to_owned)); } base }
     }
   }
   impl<'a> Parsed<'a> {
@@ -694,33 +729,14 @@ mod rt {
       _ => Ok(CliAction::None),
     }
   }
-  fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
-    let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|s| s.name).collect();
-    syn(ctx, format_invalid_choice("unknown command", cmd, &ns, ""))
-  }
-  fn format_invalid_choice(subject: &str, input: &str, valid: &[&str], prefix: &str) -> String {
-    format!("{subject} `{input}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(input, valid, prefix))
-  }
-  fn posint(cmd: &str, flag: &str, raw: &str) -> Result<usize, CliError> {
-    match raw.parse::<usize>() {
-      Ok(v) if v > 0 => Ok(v),
-      Ok(_) => Err(syn(cmd, format!("`--{flag}` must be greater than zero"))),
-      Err(_) => Err(syn(cmd, format!("invalid positive integer `{raw}` for `--{flag}`"))),
-    }
-  }
-  fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String {
-    let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect();
-    if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) }
+  fns! {
+    fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError { let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|s| s.name).collect(); syn(ctx, format_invalid_choice("unknown command", cmd, &ns, "")) }
+    fn format_invalid_choice(subject: &str, input: &str, valid: &[&str], prefix: &str) -> String { format!("{subject} `{input}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(input, valid, prefix)) }
+    fn posint(cmd: &str, flag: &str, raw: &str) -> Result<usize, CliError> { match raw.parse::<usize>() { Ok(v) if v > 0 => Ok(v), Ok(_) => Err(syn(cmd, format!("`--{flag}` must be greater than zero"))), Err(_) => Err(syn(cmd, format!("invalid positive integer `{raw}` for `--{flag}`"))) } }
+    fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String { let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect(); if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) } }
+    impl OptLabel<'_> { fn render(self) -> String { match self { Self::Long(n) => format!("--{n}"), Self::Short(c) => format!("-{c}") } } }
   }
   priv_enums! { #[derive(Clone, Copy)] enum OptLabel<'a> { Long(&'a str), Short(char) } }
-  impl OptLabel<'_> {
-    fn render(self) -> String {
-      match self {
-        Self::Long(n) => format!("--{n}"),
-        Self::Short(c) => format!("-{c}"),
-      }
-    }
-  }
   fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -> Result<Parsed<'a>, CliError> {
     let (spec, idx) = (&CMD_SPECS[cmd_idx], opt_index_for_idx(cmd_idx));
     let (mut p, mut i, mut end) = (Parsed::new(idx), 0, false);
@@ -779,35 +795,27 @@ mod rt {
     }
     Ok(p)
   }
-  fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
-    let t = raw.trim();
-    let (host, port_str) = if let Some(rest) = t.strip_prefix('[') {
-      rest.split_once("]:").ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `[host]:port`")))?
-    } else {
-      let (h, p) = t.rsplit_once(':').ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `host:port`")))?;
-      ensure(!h.contains(':'), || syn(cmd, format!("invalid `--listen` address `{raw}`: wrap IPv6 addresses in brackets like `[::1]:8080`")))?;
-      (h, p)
-    };
-    let host = host.trim();
-    ensure(!host.is_empty(), || syn(cmd, format!("invalid `--listen` address `{raw}`: host cannot be empty")))?;
-    let port = port_str.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--listen` port `{port_str}` in `{raw}`")))?;
-    Ok((host.to_owned(), port))
-  }
-  fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
-    if let Some(raw) = p.opt("listen") {
-      let (host, port) = parse_listen_addr(cmd, raw)?;
-      overrides.extend([("server.host".to_owned(), host), ("server.port".to_owned(), port.to_string())]);
+  fns! {
+    fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
+      let t = raw.trim();
+      let (host, port_str) = if let Some(rest) = t.strip_prefix('[') {
+        rest.split_once("]:").ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `[host]:port`")))?
+      } else {
+        let (h, p) = t.rsplit_once(':').ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `host:port`")))?;
+        ensure(!h.contains(':'), || syn(cmd, format!("invalid `--listen` address `{raw}`: wrap IPv6 addresses in brackets like `[::1]:8080`")))?;
+        (h, p)
+      };
+      let host = host.trim();
+      ensure(!host.is_empty(), || syn(cmd, format!("invalid `--listen` address `{raw}`: host cannot be empty")))?;
+      let port = port_str.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--listen` port `{port_str}` in `{raw}`")))?;
+      Ok((host.to_owned(), port))
     }
-    if let Some(raw) = p.opt("host") {
-      let host = raw.trim();
-      ensure(!host.is_empty(), || syn(cmd, "`--host` cannot be empty"))?;
-      overrides.push(("server.host".to_owned(), host.to_owned()));
+    fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
+      if let Some(raw) = p.opt("listen") { let (host, port) = parse_listen_addr(cmd, raw)?; overrides.extend([("server.host".to_owned(), host), ("server.port".to_owned(), port.to_string())]); }
+      if let Some(raw) = p.opt("host") { let host = raw.trim(); ensure(!host.is_empty(), || syn(cmd, "`--host` cannot be empty"))?; overrides.push(("server.host".to_owned(), host.to_owned())); }
+      if let Some(raw) = p.opt("port") { let port = raw.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--port` `{raw}`: expected 0..=65535")))?; overrides.push(("server.port".to_owned(), port.to_string())); }
+      Ok(())
     }
-    if let Some(raw) = p.opt("port") {
-      let port = raw.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--port` `{raw}`: expected 0..=65535")))?;
-      overrides.push(("server.port".to_owned(), port.to_string()));
-    }
-    Ok(())
   }
   fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
     let trimmed = path_raw.trim();
@@ -876,8 +884,8 @@ mod rt {
   }
   fns! {
     pub(crate) fn normalize_wasi_guest_path(path: &str) -> String { let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect(); if parts.is_empty() { "/".to_owned() } else { parts.join("/") } }
-    fn validate_log_level_directive(raw: &str) -> Result<String, String> { let trimmed = raw.trim(); cordis_logger::LogLevelFilter::parse_strict(trimmed)?; Ok(if !trimmed.contains(',') && !trimmed.contains('=') { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() }) }
-    fn parse_wasi_dir_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> { let mut seen: std::collections::HashSet<String> = out.iter().map(|d| normalize_wasi_guest_path(&d.guest_path)).collect(); for raw in raw_specs { let dir = parse_wasi_dir_spec(raw).map_err(|e| syn(cmd, e))?; ensure(seen.insert(normalize_wasi_guest_path(&dir.guest_path)), || syn(cmd, format!("duplicate `--dir` guest path `{}`", dir.guest_path)))?; out.push(dir); } Ok(()) }
+    fn validate_log_level_directive(raw: &str) -> Result<String, String> { let trimmed = raw.trim(); if matches!(trimmed, "trace" | "debug" | "info" | "warn" | "error" | "silent") { return Ok(trimmed.to_owned()); } cordis_logger::LogLevelFilter::parse_strict(trimmed)?; Ok(if !trimmed.contains(',') && !trimmed.contains('=') { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() }) }
+    fn parse_wasi_dir_specs<'a>(cmd: &str, mut raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> { let Some(first) = raw_specs.next() else { return Ok(()) }; let mut seen: cordis_integrity::FxHashSet<String> = out.iter().map(|d| normalize_wasi_guest_path(&d.guest_path)).collect(); for raw in std::iter::once(first).chain(raw_specs) { let dir = parse_wasi_dir_spec(raw).map_err(|e| syn(cmd, e))?; ensure(seen.insert(normalize_wasi_guest_path(&dir.guest_path)), || syn(cmd, format!("duplicate `--dir` guest path `{}`", dir.guest_path)))?; out.push(dir); } Ok(()) }
   }
   pub fn parse_wasi_dir_spec(raw: &str) -> Result<WasmWasiPreopenDir, String> {
     ensure(!raw.trim().is_empty(), || "`--dir` cannot be empty".to_owned())?;
@@ -911,10 +919,14 @@ mod rt {
       Ok(p.opt(flag).map(|v| f(cmd, v)).transpose()?.or(cur))
     }
     c.log_level = map_opt(p, cmd, "log-level", c.log_level, |cmd, l| validate_log_level_directive(l).map_err(|e| syn(cmd, format!("invalid log level `{l}`: {e}"))))?;
-    c.log_format = map_opt(p, cmd, "log-format", c.log_format, |cmd, f| match f.to_ascii_lowercase().as_str() {
-      "pretty" | "text" => Ok(OutputFormat::Pretty),
-      "json" => Ok(OutputFormat::Json),
-      _ => Err(syn(cmd, format_invalid_choice("invalid log format", f, LF.values, ""))),
+    c.log_format = map_opt(p, cmd, "log-format", c.log_format, |cmd, f| {
+      if f.eq_ignore_ascii_case("pretty") || f.eq_ignore_ascii_case("text") {
+        Ok(OutputFormat::Pretty)
+      } else if f.eq_ignore_ascii_case("json") {
+        Ok(OutputFormat::Json)
+      } else {
+        Err(syn(cmd, format_invalid_choice("invalid log format", f, LF.values, "")))
+      }
     })?;
     c.log_file = p.sopt("log-file").or(c.log_file);
     c.log_rotate = map_opt(p, cmd, "log-rotate", c.log_rotate, |cmd, r| validate_log_rotate_spec(r).map_err(|e| syn(cmd, e)))?;
@@ -924,11 +936,16 @@ mod rt {
     })?;
     let trim_opt = |flag: &str, msg: &str| p.opt(flag).map(|raw| Some(raw.trim()).filter(|t| !t.is_empty()).map(str::to_owned).ok_or_else(|| syn(cmd, msg))).transpose();
     c.ledger_out = trim_opt("ledger-out", "`--ledger-out` requires a non-empty file path")?.or(c.ledger_out);
-    c.wasm_profile = map_opt(p, cmd, "wasm-profile", c.wasm_profile, |cmd, pr| match pr.to_ascii_lowercase().as_str() {
-      "minimal" | "strict" => Ok(WasmResourceProfile::Minimal),
-      "standard" | "balanced" => Ok(WasmResourceProfile::Standard),
-      "polyglot" | "permissive" => Ok(WasmResourceProfile::Polyglot),
-      _ => Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, ""))),
+    c.wasm_profile = map_opt(p, cmd, "wasm-profile", c.wasm_profile, |cmd, pr| {
+      if pr.eq_ignore_ascii_case("minimal") || pr.eq_ignore_ascii_case("strict") {
+        Ok(WasmResourceProfile::Minimal)
+      } else if pr.eq_ignore_ascii_case("standard") || pr.eq_ignore_ascii_case("balanced") {
+        Ok(WasmResourceProfile::Standard)
+      } else if pr.eq_ignore_ascii_case("polyglot") || pr.eq_ignore_ascii_case("permissive") {
+        Ok(WasmResourceProfile::Polyglot)
+      } else {
+        Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, "")))
+      }
     })?;
     c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
     c.wasm_manifests.extend(p.vals_iter("wasm-manifest").map(str::to_owned));

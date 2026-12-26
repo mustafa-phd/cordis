@@ -6,7 +6,7 @@ use crate::common::{
   HmrTestClient, PluginVersion, SseBodyStream, allow_unsigned_wasm_loader as test_loader, build_trapping_init_plugin_wasm, extract_body_bytes, next_hmr_event, next_sse_chunk, setup_local_fs,
   strict_wasm_loader, wait_watcher_ready, write_signed_wasm,
 };
-use crate::common::{TestProject, assert_err_contains, build_static_plugin_wasm, cfg_val, doctor_opts, no_env_opts};
+use crate::common::{TestProject, assert_err_contains, build_static_plugin_wasm, cfg_val, doctor_opts, md as mkd, no_env_opts, ps, wr};
 #[cfg(all(feature = "hmr", feature = "builder"))]
 use cordis_cli::sync_hmr_wasm_plugins;
 #[cfg(feature = "server")]
@@ -54,15 +54,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use url::Url;
-fn ps(p: &Path) -> String {
-  p.to_string_lossy().into_owned()
-}
-fn wr(p: impl AsRef<Path>, d: impl AsRef<[u8]>) {
-  std::fs::write(p, d).unwrap();
-}
-fn mkd(p: impl AsRef<Path>) {
-  std::fs::create_dir_all(p).unwrap();
-}
 fn chk_opts(path: &Path, extra: Vec<String>) -> CheckOptions {
   CheckOptions { path: ps(path), extra_plugins: extra, env: no_env_opts(), config_overrides: Vec::new(), json: false, graph: None }
 }
@@ -1163,7 +1154,7 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
     "builds.yml",
     "builds:\n  - id: auto-rust\n    source: rust_plug\n    output: dist/rust.wasm\n  - id: explicit-rust\n    source: explicit_rust_plug\n    toolchain: rust\n    output: dist/explicit-rust.wasm\n  - id: custom-mod\n    source: custom_plug\n    build: [my-custom-compiler, --emit-wasm]\n    output: dist/custom.wasm\n",
   );
-  let empty_path_env = BTreeMap::from([("PATH".to_owned(), ps(&dir.path().join("empty_bin")))]);
+  let empty_path_env = BTreeMap::from([("PATH".to_owned(), ps(dir.path().join("empty_bin")))]);
   let fail_rep = doc(&cfg_builds, None, &empty_path_env);
   assert!(fail_rep.has_failures());
   for (id, needle) in [("toolchain:auto-rust", "cargo"), ("toolchain:explicit-rust", "cargo"), ("toolchain:custom-mod", "my-custom-compiler")] {
@@ -1277,7 +1268,7 @@ crate::common::mt_test!(cli_wasm_manifest_name_first_partial_duplicate_unmatched
   ] {
     let mp = dir.write_file(file, json);
     let mans = if expected == "duplicate" { vec![ps(&man_a), ps(&mp)] } else { vec![ps(&mp)] };
-    let err = crate::common::try_boot_runtime_with_env(&mk_cfg(plugins.into_iter().map(|p| ps(p)).collect(), mans), Some(&penv)).await.err().unwrap();
+    let err = crate::common::try_boot_runtime_with_env(&mk_cfg(plugins.into_iter().map(ps).collect(), mans), Some(&penv)).await.err().unwrap();
     assert!(err.to_string().contains(expected), "got: {err}");
   }
   let wasm_a2 = dir.write_file("sub/alpha.wasm", &wasm_bytes);
