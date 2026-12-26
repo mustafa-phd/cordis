@@ -79,24 +79,34 @@ impl<B: Serialize> SignedEnvelope<B> {
   }
 }
 
+#[inline]
+pub(crate) fn decode_signed_envelope_wire<'a, B>(
+  bytes: &'a [u8], max_bytes: usize, expected_version: u16, label: &str, decode_body: impl FnOnce(&mut WireReader<'a, '_>) -> Result<B, IntegrityError>,
+) -> Result<SignedEnvelope<B>, IntegrityError> {
+  if bytes.len() > max_bytes {
+    return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: max_bytes, actual: bytes.len() });
+  }
+  let mut r = WireReader::new(bytes, label);
+  let version = r.read_u16()?;
+  if version != expected_version {
+    return Err(version_err(version, expected_version, label));
+  }
+  let key_id = r.read_hash()?;
+  let body = decode_body(&mut r)?;
+  let sig_bytes = r.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?;
+  r.finish()?;
+  Ok(SignedEnvelope { version, key_id, body, signature: MlDsa65Signature::try_from_slice(sig_bytes)? })
+}
+
 impl<B: DeserializeOwned> SignedEnvelope<B> {
   pub fn from_postcard(bytes: &[u8], expected_version: u16, label: &str) -> Result<Self, IntegrityError> {
     Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES, expected_version, label)
   }
   pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize, expected_version: u16, label: &str) -> Result<Self, IntegrityError> {
-    if bytes.len() > max_bytes {
-      return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: max_bytes, actual: bytes.len() });
-    }
-    let mut r = WireReader::new(bytes, label);
-    let version = r.read_u16()?;
-    if version != expected_version {
-      return Err(version_err(version, expected_version, label));
-    }
-    let key_id = r.read_hash()?;
-    let (body, rem) = decode_postcard_prefix_with_limits::<B>(r.remaining(), DEFAULT_MAX_POSTCARD_DEPTH.saturating_sub(1)).map_err(|e| map_decode_err(e, "postcard bytes", label))?;
-    let mut tail = WireReader::new(rem, label);
-    let sig_bytes = tail.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?;
-    tail.finish()?;
-    Ok(Self { version, key_id, body, signature: MlDsa65Signature::try_from_slice(sig_bytes)? })
+    decode_signed_envelope_wire(bytes, max_bytes, expected_version, label, |r| {
+      let (body, rem) = decode_postcard_prefix_with_limits::<B>(r.remaining(), DEFAULT_MAX_POSTCARD_DEPTH.saturating_sub(1)).map_err(|e| map_decode_err(e, "postcard bytes", label))?;
+      r.set_remaining(rem);
+      Ok(body)
+    })
   }
 }

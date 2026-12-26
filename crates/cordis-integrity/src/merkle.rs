@@ -88,7 +88,11 @@ impl MerkleFrontier {
 
   /// Appends `entry_hash` as the next leaf in amortized O(1) time and O(log N) space.
   pub fn push(&mut self, entry_hash: &Blake3Hash) {
-    let mut cur = merkle_leaf_hash(entry_hash);
+    self.push_leaf_hash(merkle_leaf_hash(entry_hash));
+  }
+
+  #[inline]
+  pub(crate) fn push_leaf_hash(&mut self, mut cur: Blake3Hash) {
     let mut s = self.size;
     while (s & 1) == 1 {
       if let Some(left) = self.peaks.pop() {

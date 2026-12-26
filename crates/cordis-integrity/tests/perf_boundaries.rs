@@ -152,6 +152,11 @@ fn assert_update_postcard_matches_reference<T: serde::Serialize + ?Sized>(value:
 }
 
 #[cfg(feature = "hash")]
+fn repeating_alpha(len: usize, base: u8) -> String {
+  (0..len).map(|i| (base + (i % 26) as u8) as char).collect()
+}
+
+#[cfg(feature = "hash")]
 struct TupleBytes<const N: usize>([u8; N]);
 
 #[cfg(feature = "hash")]
@@ -189,16 +194,16 @@ fn buffered_blake3_flavor_boundary_lengths_63_64_65() {
   //    - 63B str => 64B wire (fills 64B buffer to exact capacity)
   //    - 64B str => 65B wire (flushes 1B prefix, then hashes 64B slice directly via inner.update)
   for str_len in [62usize, 63, 64] {
-    let s: String = (0..str_len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let s = repeating_alpha(str_len, b'a');
     assert_update_postcard_matches_reference(s.as_str(), str_len + 1);
   }
 
   // 3. Mixed prefix + try_extend crossing the 64B buffer where data.len() < 64
   //    (hits flush() followed by re-buffering data into self.buf[..data.len()]).
   let prefix40 = TupleBytes::<40>(std::array::from_fn(|i| (i as u8).wrapping_add(0x20)));
-  let tail22: String = (0..22).map(|i| (b'A' + (i % 26) as u8) as char).collect();
-  let tail23: String = (0..23).map(|i| (b'A' + (i % 26) as u8) as char).collect();
-  let tail24: String = (0..24).map(|i| (b'A' + (i % 26) as u8) as char).collect();
+  let tail22 = repeating_alpha(22, b'A');
+  let tail23 = repeating_alpha(23, b'A');
+  let tail24 = repeating_alpha(24, b'A');
   // Wire lengths: 40 + 1 (varint) + 22/23/24 = 63 / 64 / 65 bytes.
   assert_update_postcard_matches_reference(&(&prefix40, tail22.as_str()), 63);
   assert_update_postcard_matches_reference(&(&prefix40, tail23.as_str()), 64);
@@ -265,16 +270,16 @@ fn stack_postcard_hash_flavor_spill_boundaries_255_256_257() {
   //    255B str -> 257B wire (spills 2B prefix to boxed blake3::Hasher, re-buffers 255B < 256B)
   //    256B str -> 258B wire (spills 2B prefix, hashes 256B >= 256B directly into boxed hasher)
   for str_len in [253usize, 254, 255, 256] {
-    let s: String = (0..str_len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let s = repeating_alpha(str_len, b'a');
     assert_append_postcard_matches_ref(&mut ledger, &format!("str-{str_len}"), s.as_str(), str_len + 2);
   }
 
   // 3. Mixed try_push prefix + try_extend crossing 256B (both data.len() < 256 re-buffer and data.len() >= 256 direct-hash).
   let prefix200 = TupleBytes::<200>(std::array::from_fn(|i| (i as u8).wrapping_add(0x10)));
-  let tail54: String = (0..54).map(|i| (b'A' + (i % 26) as u8) as char).collect(); // 1B varint + 54B => 255B
-  let tail55: String = (0..55).map(|i| (b'A' + (i % 26) as u8) as char).collect(); // 1B varint + 55B => 256B
-  let tail56: String = (0..56).map(|i| (b'A' + (i % 26) as u8) as char).collect(); // 1B varint + 56B => 257B
-  let tail260: String = (0..260).map(|i| (b'A' + (i % 26) as u8) as char).collect(); // 2B varint + 260B => 462B (direct-hash)
+  let tail54 = repeating_alpha(54, b'A'); // 1B varint + 54B => 255B
+  let tail55 = repeating_alpha(55, b'A'); // 1B varint + 55B => 256B
+  let tail56 = repeating_alpha(56, b'A'); // 1B varint + 56B => 257B
+  let tail260 = repeating_alpha(260, b'A'); // 2B varint + 260B => 462B (direct-hash)
   assert_append_postcard_matches_ref(&mut ledger, "mix-255", &(&prefix200, tail54.as_str()), 255);
   assert_append_postcard_matches_ref(&mut ledger, "mix-256", &(&prefix200, tail55.as_str()), 256);
   assert_append_postcard_matches_ref(&mut ledger, "mix-257", &(&prefix200, tail56.as_str()), 257);
@@ -347,26 +352,22 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
   max_evicted_empty.push(0x00); // count = 0
   assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&max_evicted_empty, limits), Err(IntegrityError::SequenceMismatch { index: 0, expected: u64::MAX, actual: 0 }));
 
+  let ledger_wire_zero_evicted = |tail: &[&[u8]]| -> Vec<u8> {
+    let mut w = vec![0x00];
+    w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+    w.push(0x00); // evicted_peaks len = 0
+    for part in tail {
+      w.extend_from_slice(part);
+    }
+    w
+  };
+
   // 2b. u64::MAX as entry_count with no entry payload -> fails cleanly without panicking or allocating.
-  let mut max_entry_count = Vec::new();
-  max_entry_count.push(0x00); // evicted_count = 0
-  max_entry_count.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-  max_entry_count.push(0x00); // evicted_peaks len = 0
-  max_entry_count.extend_from_slice(&U64_MAX_VARINT);
+  let max_entry_count = ledger_wire_zero_evicted(&[&U64_MAX_VARINT]);
   assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&max_entry_count, limits), Err(IntegrityError::LimitExceeded { .. } | IntegrityError::Serialization(_))));
 
   // 2c. u64::MAX as entry.seq -> SequenceMismatch { index: 0, expected: 0, actual: u64::MAX }.
-  let mut max_entry_seq = Vec::new();
-  max_entry_seq.push(0x00); // evicted_count = 0
-  max_entry_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-  max_entry_seq.push(0x00); // evicted_peaks len = 0
-  max_entry_seq.push(0x01); // count = 1
-  max_entry_seq.extend_from_slice(&U64_MAX_VARINT); // seq = u64::MAX
-  max_entry_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-  max_entry_seq.extend_from_slice(payload_hash.as_bytes());
-  max_entry_seq.push(0x01);
-  max_entry_seq.push(b'k');
-  max_entry_seq.extend_from_slice(entry_hash.as_bytes());
+  let max_entry_seq = ledger_wire_zero_evicted(&[&[0x01], &U64_MAX_VARINT, Blake3Hash::ZERO.as_bytes(), payload_hash.as_bytes(), &[0x01, b'k'], entry_hash.as_bytes()]);
   assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&max_entry_seq, limits), Err(IntegrityError::SequenceMismatch { index: 0, expected: 0, actual: u64::MAX }));
 
   // 3. Invalid 10-byte overflow (65th bit set) and invalid 11-byte varints must all fail cleanly
@@ -380,102 +381,40 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
     let mut w_evicted = Vec::new();
     w_evicted.extend_from_slice(bad);
     w_evicted.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-    w_evicted.push(0x00);
-    w_evicted.push(0x00);
+    w_evicted.extend_from_slice(&[0x00, 0x00]);
     assert!(
       matches!(IntegrityLedger::from_postcard_verified_with_limits(&w_evicted, limits), Err(IntegrityError::Serialization(_))),
       "bad varint {bad:02x?} in evicted_count must fail with Serialization"
     );
 
     // 3b. In entry_count position.
-    let mut w_count = Vec::new();
-    w_count.push(0x00);
-    w_count.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-    w_count.push(0x00); // evicted_peaks len = 0
-    w_count.extend_from_slice(bad);
-    w_count.extend_from_slice(&[0u8; 32]);
+    let w_count = ledger_wire_zero_evicted(&[bad, &[0u8; 32]]);
     assert!(
       matches!(IntegrityLedger::from_postcard_verified_with_limits(&w_count, limits), Err(IntegrityError::Serialization(_))),
       "bad varint {bad:02x?} in entry_count must fail with Serialization"
     );
 
     // 3c. In entry.seq position.
-    let mut w_seq = Vec::new();
-    w_seq.push(0x00);
-    w_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-    w_seq.push(0x00); // evicted_peaks len = 0
-    w_seq.push(0x01); // count = 1
-    w_seq.extend_from_slice(bad);
-    w_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-    w_seq.extend_from_slice(payload_hash.as_bytes());
-    w_seq.push(0x01);
-    w_seq.push(b'k');
-    w_seq.extend_from_slice(seq0_k_hash.as_bytes());
+    let w_seq = ledger_wire_zero_evicted(&[&[0x01], bad, Blake3Hash::ZERO.as_bytes(), payload_hash.as_bytes(), &[0x01, b'k'], seq0_k_hash.as_bytes()]);
     assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&w_seq, limits), Err(IntegrityError::Serialization(_))), "bad varint {bad:02x?} in entry.seq must fail with Serialization");
 
     // 3d. In entry.kind length position.
-    let mut w_klen = Vec::new();
-    w_klen.push(0x00);
-    w_klen.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-    w_klen.push(0x00); // evicted_peaks len = 0
-    w_klen.push(0x01); // count = 1
-    w_klen.push(0x00); // seq = 0
-    w_klen.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-    w_klen.extend_from_slice(payload_hash.as_bytes());
-    w_klen.extend_from_slice(bad);
-    w_klen.extend_from_slice(b"kind-bytes");
-    w_klen.extend_from_slice(seq0_k_hash.as_bytes());
+    let w_klen = ledger_wire_zero_evicted(&[&[0x01, 0x00], Blake3Hash::ZERO.as_bytes(), payload_hash.as_bytes(), bad, b"kind-bytes", seq0_k_hash.as_bytes()]);
     assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&w_klen, limits), Err(IntegrityError::Serialization(_))), "bad varint {bad:02x?} in kind length must fail with Serialization");
   }
 
   // 4. Non-canonical 10-byte encoding of 0 ([0x80; 9, 0x00]) on otherwise cryptographically valid
   //    ledgers is rejected as non-canonical varint encoding across every varint position.
   let seq0_empty_hash = reference_entry_hash(0, &Blake3Hash::ZERO, &payload_hash, "");
+  let mut nc_evicted = Vec::new();
+  nc_evicted.extend_from_slice(&NON_CANONICAL_10B_ZERO);
+  nc_evicted.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  nc_evicted.extend_from_slice(&[0x00, 0x00]);
   let non_canonical_wires = [
-    // evicted_count = 0 (10-byte non-canonical)
-    {
-      let mut w = Vec::new();
-      w.extend_from_slice(&NON_CANONICAL_10B_ZERO);
-      w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-      w.push(0x00);
-      w.push(0x00);
-      w
-    },
-    // entry_count = 0 (10-byte non-canonical)
-    {
-      let mut w = vec![0x00];
-      w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-      w.push(0x00);
-      w.extend_from_slice(&NON_CANONICAL_10B_ZERO);
-      w
-    },
-    // entry.seq = 0 (10-byte non-canonical)
-    {
-      let mut w = vec![0x00];
-      w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-      w.push(0x00);
-      w.push(0x01);
-      w.extend_from_slice(&NON_CANONICAL_10B_ZERO);
-      w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-      w.extend_from_slice(payload_hash.as_bytes());
-      w.push(0x01);
-      w.push(b'k');
-      w.extend_from_slice(seq0_k_hash.as_bytes());
-      w
-    },
-    // entry.kind len = 0 (10-byte non-canonical)
-    {
-      let mut w = vec![0x00];
-      w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-      w.push(0x00);
-      w.push(0x01);
-      w.push(0x00);
-      w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-      w.extend_from_slice(payload_hash.as_bytes());
-      w.extend_from_slice(&NON_CANONICAL_10B_ZERO);
-      w.extend_from_slice(seq0_empty_hash.as_bytes());
-      w
-    },
+    nc_evicted,
+    ledger_wire_zero_evicted(&[&NON_CANONICAL_10B_ZERO]),
+    ledger_wire_zero_evicted(&[&[0x01], &NON_CANONICAL_10B_ZERO, Blake3Hash::ZERO.as_bytes(), payload_hash.as_bytes(), &[0x01, b'k'], seq0_k_hash.as_bytes()]),
+    ledger_wire_zero_evicted(&[&[0x01, 0x00], Blake3Hash::ZERO.as_bytes(), payload_hash.as_bytes(), &NON_CANONICAL_10B_ZERO, seq0_empty_hash.as_bytes()]),
   ];
   for wire in &non_canonical_wires {
     assert!(
