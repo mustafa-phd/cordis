@@ -52,6 +52,8 @@ pub mod tile;
 #[cfg(feature = "pqc")]
 mod trust_store;
 pub mod wire;
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+pub mod witness;
 
 pub use codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthState, DepthWrap, PostcardCodec, PostcardDecodeError, StackOrVecBuf, StackOrVecFlavor, VarintError, WireCursor, WireCursorError,
