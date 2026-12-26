@@ -300,3 +300,49 @@ async fn concurrent_named_schedule_vs_prune_if_idle_no_deadlock() {
   dispose_all(ctxs).await;
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_shard_jobs_in_and_single_sub_cross_shard_fiber_disposal() {
+  let (root, timer) = (Context::new(), TimerService);
+  let ctxs = make_children(&root, 12).await;
+  let shared = make_child_context(&root).await;
+  let barrier = Arc::new(Barrier::new(4));
+  let mut shared_ids = Vec::new();
+  let joins: Vec<_> = (0..4)
+    .map(|worker| {
+      let (b, shared, slice) = (Arc::clone(&barrier), shared.clone(), ctxs[worker * 3..(worker + 1) * 3].to_vec());
+      tokio::spawn(async move {
+        b.wait().await;
+        let mut s_ids = Vec::new();
+        for _ in 0..25 {
+          s_ids.push(timer.after_in(&shared, Duration::from_secs(120), async {}).id());
+        }
+        let mut own = Vec::new();
+        for c in &slice {
+          let mut ids = Vec::new();
+          for _ in 0..10 {
+            ids.push(timer.after_in(c, Duration::from_secs(120), async {}).id());
+          }
+          own.push((c.clone(), ids));
+        }
+        (s_ids, own)
+      })
+    })
+    .collect();
+  for j in joins {
+    let (s_ids, own) = j.await.unwrap();
+    shared_ids.extend(s_ids);
+    for (c, mut expected) in own {
+      expected.sort_unstable();
+      assert_eq!(ids_of(timer.jobs_in(&c)), expected);
+    }
+  }
+  shared_ids.sort_unstable();
+  assert_eq!(ids_of(timer.jobs_in(&shared)), shared_ids);
+  shared.fiber().dispose().await.unwrap();
+  assert!(timer.jobs_in(&shared).is_empty(), "disposing a fiber active across multiple shards must evict all its jobs");
+  assert_eq!(timer.active_count(), 12 * 10);
+  dispose_all(ctxs).await;
+  assert!(timer.jobs().is_empty());
+  root.fiber().dispose().await.unwrap();
+}
