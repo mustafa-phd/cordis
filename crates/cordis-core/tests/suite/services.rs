@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
-use cordis_core::{CallableService, Component, Context, CoreError, EffectOutput, Fiber, Inject, RealmId, Service};
+use cordis_core::{CallableService, Component, Context, CoreError, EffectOutput, Fiber, FiberSnapshot, FiberState, Inject, RealmId, Service};
 
 struct Db {
   url: String,
@@ -915,5 +915,282 @@ async fn lazy_service_set_replacement_check_gating_realm_and_inject_resolution()
   consumer.await_active().await?;
   assert_eq!((computed.load(Ordering::SeqCst), dep_calls.load(Ordering::SeqCst)), (30, 1));
   consumer.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_eager_typed_and_named_resolution_and_disposal_leaves_target_intact() -> Result<(), CoreError> {
+  let root = Context::new();
+  let primary = Arc::new(Db { url: "pg://primary".into() });
+  let d_target = root.provide_named("postgres.db", Arc::clone(&primary))?;
+
+  let d_typed = root.provide_alias::<Db>("postgres.db")?;
+  let d_named = root.provide_named_alias("primary.db", "postgres.db")?;
+
+  let by_typed = root.service::<Db>()?;
+  let by_get = root.get_service::<Db>().expect("mirrored typed alias");
+  let by_named = root.service_named::<Db>("primary.db")?;
+  assert!(Arc::ptr_eq(by_typed.inner(), &primary));
+  assert!(Arc::ptr_eq(by_get.inner(), &primary));
+  assert!(Arc::ptr_eq(by_named.inner(), &primary));
+  assert_eq!(root.with_service::<Db, _>(|db| db.url.clone())?, "pg://primary");
+  assert_eq!(root.with_service_named::<Db, _>("primary.db", |db| db.url.clone())?, "pg://primary");
+
+  let _d_wrong_target = root.provide_named("wrong.target", Arc::new(123_u32))?;
+  let d_wrong_alias = root.provide_alias::<Calc>("wrong.target")?;
+  assert!(matches!(root.service::<Calc>(), Err(CoreError::TypeMismatch { ref service, .. }) if service == "calc"));
+  d_wrong_alias.dispose().await?;
+
+  let events = Arc::new(Mutex::new(Vec::<String>::new()));
+  let ev = Arc::clone(&events);
+  let _d_on = root.on_service(move |p| {
+    ev.lock().unwrap().push(p.name.clone());
+    Ok(())
+  })?;
+
+  d_typed.dispose().await?;
+  d_named.dispose().await?;
+  assert!(root.get_service::<Db>().is_none());
+  assert!(root.get_named::<Db>("primary.db").is_none());
+  assert_eq!(root.service::<Db>().unwrap_err(), CoreError::NotProvided("db".into()));
+  assert!(Arc::ptr_eq(root.service_named::<Db>("postgres.db")?.inner(), &primary));
+
+  events.lock().unwrap().clear();
+  root.set_named("postgres.db", Arc::new(Db { url: "pg://after-alias-dispose".into() }))?;
+  assert_eq!(root.service_named::<Db>("postgres.db")?.url, "pg://after-alias-dispose");
+  assert_eq!(events.lock().unwrap().as_slice(), &["postgres.db".to_owned()]);
+
+  d_target.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_preserves_lazy_factory_and_promotes_on_first_lookup() -> Result<(), CoreError> {
+  let root = Context::new();
+  let heavy_calls = Arc::new(AtomicUsize::new(0));
+  let hc = Arc::clone(&heavy_calls);
+  let d_heavy = root.provide_named_lazy::<Db, _>("heavy.db", move |_| {
+    let n = hc.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Arc::new(Db { url: format!("pg://lazy-{n}") }))
+  })?;
+
+  let calc_calls = Arc::new(AtomicUsize::new(0));
+  let cc = Arc::clone(&calc_calls);
+  let d_calc = root.provide_lazy::<Calc, _>(move |_| {
+    let n = cc.fetch_add(1, Ordering::SeqCst) as i32 + 4;
+    Ok(Arc::new(Calc { factor: n }))
+  })?;
+
+  let d_db_alias = root.provide_alias::<Db>("heavy.db")?;
+  let d_named_alias = root.provide_named_alias("heavy.alias", "heavy.db")?;
+  let d_calc_alias = root.provide_named_alias("calc.alias", Calc::NAME)?;
+  assert_eq!((heavy_calls.load(Ordering::SeqCst), calc_calls.load(Ordering::SeqCst)), (0, 0));
+
+  let promo_events = Arc::new(Mutex::new(Vec::<String>::new()));
+  let pe = Arc::clone(&promo_events);
+  let _d_ev = root.on_service(move |p| {
+    pe.lock().unwrap().push(p.name.clone());
+    Ok(())
+  })?;
+
+  let first = root.service::<Db>()?;
+  assert_eq!((first.url.as_str(), heavy_calls.load(Ordering::SeqCst)), ("pg://lazy-1", 1));
+  assert!(Arc::ptr_eq(first.inner(), root.get_service::<Db>().expect("promoted typed mirror").inner()));
+  assert!(Arc::ptr_eq(first.inner(), root.service_named::<Db>("heavy.alias")?.inner()));
+  assert!(Arc::ptr_eq(first.inner(), root.service_named::<Db>("heavy.db")?.inner()));
+  assert_eq!(heavy_calls.load(Ordering::SeqCst), 1);
+  {
+    let seen = promo_events.lock().unwrap();
+    assert!(seen.iter().any(|n| n == "db") && seen.iter().any(|n| n == "heavy.alias"));
+  }
+
+  let calc_via_alias = root.service_named::<Calc>("calc.alias")?;
+  assert_eq!((calc_via_alias.factor, calc_calls.load(Ordering::SeqCst)), (4, 1));
+  assert!(Arc::ptr_eq(calc_via_alias.inner(), root.get_service::<Calc>().expect("promoted calc").inner()));
+
+  for d in [d_calc_alias, d_named_alias, d_db_alias, d_calc, d_heavy] {
+    d.dispose().await?;
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_forward_registration_chained_hops_and_snapshot_missing() -> Result<(), CoreError> {
+  let root = Context::new();
+  let d_db = root.provide_alias::<Db>("postgres.db")?;
+  let d_legacy = root.provide_named_alias("legacy.db", "db")?;
+
+  let seen_typed = Arc::new(Mutex::new(String::new()));
+  let st = Arc::clone(&seen_typed);
+  let f_typed = root.inject(Inject::of::<Db>(), move |ctx| {
+    *st.lock().unwrap() = ctx.service::<Db>()?.url.clone();
+    Ok(EffectOutput::None)
+  })?;
+
+  let seen_legacy = Arc::new(Mutex::new(String::new()));
+  let sl = Arc::clone(&seen_legacy);
+  let f_legacy = root.inject(Inject::empty().with_name("legacy.db"), move |ctx| {
+    *sl.lock().unwrap() = ctx.service_named::<Db>("legacy.db")?.url.clone();
+    Ok(EffectOutput::None)
+  })?;
+
+  root.flush().await;
+  assert_eq!(f_typed.snapshot(), FiberSnapshot::Pending { missing: vec!["db".to_owned()] });
+  assert_eq!(f_legacy.snapshot(), FiberSnapshot::Pending { missing: vec!["legacy.db".to_owned()] });
+
+  let provider = root.use_component(Component::new(|ctx| {
+    ctx.provide_named("postgres.db", Arc::new(Db { url: "pg://delayed".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  provider.await_active().await?;
+  f_typed.await_active().await?;
+  f_legacy.await_active().await?;
+  assert_eq!((seen_typed.lock().unwrap().as_str(), seen_legacy.lock().unwrap().as_str()), ("pg://delayed", "pg://delayed"));
+
+  // Exactly 8 alias hops succeed; 9 hops fail with CircularDependency without hanging.
+  let mut chain_disps = Vec::new();
+  chain_disps.push(root.provide_named("hop.target", Arc::new(777_u64))?);
+  for i in (0..8).rev() {
+    let next = if i == 7 { "hop.target".to_owned() } else { format!("hop.{}", i + 1) };
+    chain_disps.push(root.provide_named_alias(format!("hop.{i}"), next)?);
+  }
+  assert_eq!(*root.service_named::<u64>("hop.0")?, 777);
+  assert_eq!(*root.get_named::<u64>("hop.0").expect("8-hop alias"), 777);
+
+  let d_over = root.provide_named_alias("hop.over", "hop.0")?;
+  assert!(matches!(root.service_named::<u64>("hop.over"), Err(CoreError::CircularDependency { .. })));
+  assert!(root.get_named::<u64>("hop.over").is_none());
+
+  d_over.dispose().await?;
+  for d in chain_disps {
+    d.dispose().await?;
+  }
+  for f in [f_legacy, f_typed, provider] {
+    f.dispose().await?;
+  }
+  d_legacy.dispose().await?;
+  d_db.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_hot_swap_event_propagation_and_target_disposal_reactivation() -> Result<(), CoreError> {
+  let root = Context::new();
+  let d_pg = root.provide_named("postgres.db", Arc::new(Db { url: "pg://v1".into() }))?;
+  let d_db = root.provide_alias::<Db>("postgres.db")?;
+  let d_v1 = root.provide_named_alias("db.v1", "db")?;
+
+  let d_calc = root.provide(Arc::new(Calc { factor: 2 }))?;
+  let d_calc_alias = root.provide_named_alias("calc.alias", Calc::NAME)?;
+
+  // Warm up typed fast path & TLS cache before hot-swap.
+  assert_eq!(root.service::<Db>()?.url, "pg://v1");
+  assert_eq!(root.with_service::<Db, _>(|d| d.url.clone())?, "pg://v1");
+
+  let events = Arc::new(Mutex::new(Vec::<String>::new()));
+  let ev = Arc::clone(&events);
+  let _d_ev = root.on_service(move |p| {
+    ev.lock().unwrap().push(p.name.clone());
+    Ok(())
+  })?;
+
+  let runs = Arc::new(AtomicUsize::new(0));
+  let unloads = Arc::new(AtomicUsize::new(0));
+  let last_url = Arc::new(Mutex::new(String::new()));
+  let (r, u, lu) = (Arc::clone(&runs), Arc::clone(&unloads), Arc::clone(&last_url));
+  let consumer = root.inject(Inject::of::<Db>(), move |ctx| {
+    *lu.lock().unwrap() = ctx.service::<Db>()?.url.clone();
+    r.fetch_add(1, Ordering::SeqCst);
+    let u2 = Arc::clone(&u);
+    Ok(EffectOutput::sync(move || {
+      u2.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    }))
+  })?;
+  consumer.await_active().await?;
+  assert_eq!((runs.load(Ordering::SeqCst), last_url.lock().unwrap().as_str()), (1, "pg://v1"));
+
+  events.lock().unwrap().clear();
+  root.set_named("postgres.db", Arc::new(Db { url: "pg://v2".into() }))?;
+  assert_eq!(root.service::<Db>()?.url, "pg://v2");
+  assert_eq!(root.with_service::<Db, _>(|d| d.url.clone())?, "pg://v2");
+  assert_eq!(root.get_service::<Db>().expect("updated mirror").url, "pg://v2");
+  assert_eq!(root.service_named::<Db>("db.v1")?.url, "pg://v2");
+  {
+    let seen = events.lock().unwrap();
+    assert!(seen.iter().any(|n| n == "postgres.db") && seen.iter().any(|n| n == "db") && seen.iter().any(|n| n == "db.v1"), "events={seen:?}");
+  }
+
+  events.lock().unwrap().clear();
+  root.set_service(Arc::new(Calc { factor: 9 }))?;
+  assert_eq!(root.service_named::<Calc>("calc.alias")?.factor, 9);
+  {
+    let seen = events.lock().unwrap();
+    assert!(seen.iter().any(|n| n == "calc") && seen.iter().any(|n| n == "calc.alias"), "events={seen:?}");
+  }
+
+  // Disposing target transitions dependent fiber to Pending and clears mirrored by_type.
+  d_pg.dispose().await?;
+  root.flush().await;
+  assert_eq!(consumer.state(), FiberState::Pending);
+  assert_eq!(consumer.snapshot(), FiberSnapshot::Pending { missing: vec!["db".to_owned()] });
+  assert_eq!(unloads.load(Ordering::SeqCst), 1);
+  assert!(root.get_service::<Db>().is_none());
+
+  // Re-providing target reactivates dependent fiber with the new instance.
+  let d_pg2 = root.provide_named("postgres.db", Arc::new(Db { url: "pg://v3".into() }))?;
+  consumer.await_active().await?;
+  assert_eq!((runs.load(Ordering::SeqCst), last_url.lock().unwrap().as_str()), (2, "pg://v3"));
+  assert_eq!(root.service::<Db>()?.url, "pg://v3");
+
+  consumer.dispose().await?;
+  for d in [d_calc_alias, d_calc, d_v1, d_db, d_pg2] {
+    d.dispose().await?;
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_self_cycle_multi_hop_cycle_and_check_gating() -> Result<(), CoreError> {
+  struct GatedAliasSvc {
+    allow: Arc<AtomicBool>,
+    val: u32,
+  }
+  impl Service for GatedAliasSvc {
+    const NAME: &'static str = "gated.alias.svc";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _: &Context) -> bool {
+      self.allow.load(Ordering::SeqCst)
+    }
+  }
+
+  let root = Context::new();
+  assert!(matches!(root.provide_named_alias("self.svc", "self.svc"), Err(CoreError::CircularDependency { .. })));
+  assert!(matches!(root.provide_alias::<Db>("db"), Err(CoreError::CircularDependency { .. })));
+
+  let d_ab = root.provide_named_alias("cyc.a", "cyc.b")?;
+  assert!(matches!(root.provide_named_alias("cyc.b", "cyc.a"), Err(CoreError::CircularDependency { .. })));
+
+  let d_c1 = root.provide_named_alias("cyc.1", "cyc.2")?;
+  let d_c2 = root.provide_named_alias("cyc.2", "cyc.3")?;
+  assert!(matches!(root.provide_named_alias("cyc.3", "cyc.1"), Err(CoreError::CircularDependency { .. })));
+
+  // Rejected cycle registration left cyc.3 clean so it can now be provided normally.
+  let d_c3 = root.provide_named("cyc.3", Arc::new(42_u32))?;
+  assert_eq!(*root.service_named::<u32>("cyc.1")?, 42);
+
+  let allow = Arc::new(AtomicBool::new(true));
+  let d_gated_target = root.provide_named("gated.raw", Arc::new(GatedAliasSvc { allow: Arc::clone(&allow), val: 88 }))?;
+  let d_gated_alias = root.provide_alias::<GatedAliasSvc>("gated.raw")?;
+  assert_eq!(root.service::<GatedAliasSvc>()?.val, 88);
+  allow.store(false, Ordering::SeqCst);
+  assert_eq!(root.service::<GatedAliasSvc>().unwrap_err(), CoreError::NotProvided("gated.alias.svc".into()));
+  allow.store(true, Ordering::SeqCst);
+  assert_eq!(root.with_service::<GatedAliasSvc, _>(|s| s.val)?, 88);
+
+  for d in [d_gated_alias, d_gated_target, d_c3, d_c2, d_c1, d_ab] {
+    d.dispose().await?;
+  }
   Ok(())
 }
