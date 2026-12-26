@@ -174,22 +174,42 @@ impl_err!(EnvError, |s, f| {
 priv_structs! { #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct EnvMap { values: BTreeMap<String, String> } }
 pub fn is_sensitive_key(key: &str) -> bool {
   #[inline]
-  fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
+  fn rest_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
   }
   let b = key.as_bytes();
-  (0..b.len().saturating_sub(3)).any(|i| {
-    let rem = &b[i..];
-    match b[i] | 0x20 {
-      b'a' => starts_ci(rem, b"auth") || starts_ci(rem, b"api_key") || starts_ci(rem, b"access_key"),
-      b'c' => starts_ci(rem, b"credential"),
-      b'e' => starts_ci(rem, b"encryption_key"),
-      b'p' => starts_ci(rem, b"passwd") || starts_ci(rem, b"private") || starts_ci(rem, b"password"),
-      b's' => starts_ci(rem, b"secret") || starts_ci(rem, b"signing_key"),
-      b't' => starts_ci(rem, b"token"),
+  if b.len() < 4 {
+    return false;
+  }
+  for i in 0..=b.len() - 4 {
+    let rest = &b[i + 1..];
+    let matched = match b[i] | 0x20 {
+      b'a' => match rest[0] | 0x20 {
+        b'u' => rest_ci(&rest[1..], b"th"),
+        b'p' => rest_ci(&rest[1..], b"i_key"),
+        b'c' => rest_ci(&rest[1..], b"cess_key"),
+        _ => false,
+      },
+      b'c' => rest_ci(rest, b"redential"),
+      b'e' => rest_ci(rest, b"ncryption_key"),
+      b'p' => match rest[0] | 0x20 {
+        b'a' => rest_ci(&rest[1..], b"sswd") || rest_ci(&rest[1..], b"ssword"),
+        b'r' => rest_ci(&rest[1..], b"ivate"),
+        _ => false,
+      },
+      b's' => match rest[0] | 0x20 {
+        b'e' => rest_ci(&rest[1..], b"cret"),
+        b'i' => rest_ci(&rest[1..], b"gning_key"),
+        _ => false,
+      },
+      b't' => rest_ci(rest, b"oken"),
       _ => false,
+    };
+    if matched {
+      return true;
     }
-  })
+  }
+  false
 }
 pub(crate) fn validate_rel_path(raw: &str, field: &str) -> Result<(), EnvError> {
   let b = raw.as_bytes();
@@ -412,8 +432,8 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
   }
   ParsedDotenv { entries, diagnostics }
 }
-fns! {
-  pub fn parse_dotenv(src: &str) -> Vec<(String, String)> { parse_dotenv_with_diagnostics(src, None).entries.into_iter().map(|e| (e.key, e.value)).collect() }
+pub fn parse_dotenv(src: &str) -> Vec<(String, String)> {
+  parse_dotenv_with_diagnostics(src, None).entries.into_iter().map(|e| (e.key, e.value)).collect()
 }
 priv_structs! {
   struct EnvExpander<'a> {
@@ -422,10 +442,27 @@ priv_structs! {
   }
 }
 impl<'a> EnvExpander<'a> {
-  fns! {
-    fn value_cap(&self) -> usize { MAX_EXPANDED_VALUE_BYTES.min(MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes)) }
-    fn cap_and_account(&mut self, mut val: String) -> String { let rem = MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes); if val.len() > rem { val.truncate(val.floor_char_boundary(rem)); } self.total_bytes = self.total_bytes.saturating_add(val.len()).min(MAX_TOTAL_EXPANDED_BYTES); val }
-    fn memoize(&mut self, key: &'a str, val: String) -> Result<usize, String> { let val = self.cap_and_account(val); if self.memo_vals.len() < MAX_EXPANDED_ENTRIES { let idx = self.memo_vals.len(); self.memo_vals.push((key, val)); self.memo_idx.insert(key, idx); Ok(idx) } else { Err(val) } }
+  fn value_cap(&self) -> usize {
+    MAX_EXPANDED_VALUE_BYTES.min(MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes))
+  }
+  fn cap_and_account(&mut self, mut val: String) -> String {
+    let rem = MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes);
+    if val.len() > rem {
+      val.truncate(val.floor_char_boundary(rem));
+    }
+    self.total_bytes = self.total_bytes.saturating_add(val.len()).min(MAX_TOTAL_EXPANDED_BYTES);
+    val
+  }
+  fn memoize(&mut self, key: &'a str, val: String) -> Result<usize, String> {
+    let val = self.cap_and_account(val);
+    if self.memo_vals.len() < MAX_EXPANDED_ENTRIES {
+      let idx = self.memo_vals.len();
+      self.memo_vals.push((key, val));
+      self.memo_idx.insert(key, idx);
+      Ok(idx)
+    } else {
+      Err(val)
+    }
   }
   fn eval(&mut self, key: &'a str, raw: &'a str, depth: usize, cap: usize) -> (String, bool) {
     if !raw.as_bytes().contains(&b'$') {
@@ -590,22 +627,13 @@ mod rt_fs {
     pub fn resolve_base_process_env(process_env: Option<&BTreeMap<String, String>>, cli_env: Option<&CliEnvResult>) -> BTreeMap<String, String> { process_env.cloned().or_else(|| cli_env.map(|e| extract_process_env(&e.loaded))).unwrap_or_else(|| std::env::vars().collect()) }
     fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig { EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() } }
     impl FileReader for ExplicitCliEnvReader { fn read_to_string(&self, path: &str) -> Result<String, EnvError> { ensure(!path.as_bytes().contains(&0), || EnvError::Config(format!("{path}: path contains NUL byte")))?; let full = cordis_fs::resolve_relative_path(&self.0, path); read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES) } }
-    fn map_env_io(e: std::io::Error, p: &std::path::Path) -> EnvError { let d = p.display(); match e.kind() { std::io::ErrorKind::NotFound => EnvError::NotFound(d.to_string()), std::io::ErrorKind::PermissionDenied => EnvError::PermissionDenied(format!("{d}: {e}")), _ => EnvError::Io(if e.to_string().starts_with(&format!("{d}: ")) { e.to_string() } else { format!("{d}: {e}") }) } }
-    pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
-      if opts.env_files.is_empty() { return try_resolve_env_files(&build_env_config(opts), penv); }
-      opts.env_files.iter().map(|raw| if raw.as_bytes().contains(&0) { Err(EnvError::Config("env_file_path must not contain NUL bytes".into())) } else if raw.trim().is_empty() { Err(EnvError::Config("env_file_path must not contain empty file paths".into())) } else { Ok(raw.trim().to_string()) }).collect()
-    }
-    pub fn load_cli_env_with_reader(reader: &dyn FileReader, penv: &BTreeMap<String, String>, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
-      let mode = resolve_effective_mode(opts, penv);
-      if opts.no_env { return Ok(CliEnvResult { loaded: LoadedEnv { env: EnvMap::new(penv.clone()), file_keys: Vec::new(), diagnostics: Vec::new(), sources: penv.keys().map(|k| (k.clone(), EnvValueSource::ProcessEnv)).collect() }, disabled: true, mode }); }
-      let cfg = build_env_config(opts);
-      let files = if opts.env_files.is_empty() { try_resolve_env_files(&cfg, penv)? } else { resolve_cli_env_files(opts, penv)? };
-      Ok(CliEnvResult { loaded: load_env_from_files(reader, penv, &files, !opts.env_files.is_empty(), &cfg)?, disabled: false, mode })
-    }
-    pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>) -> Result<CliEnvResult, EnvError> {
-      let env = penv.map_or_else(|| Cow::Owned(std::env::vars().collect()), Cow::Borrowed);
-      let base_dir = cordis_fs::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf);
-      if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), &env, opts) } else { load_cli_env_with_reader(&FsFileReader::new(base_dir), &env, opts) }
+  }
+  fn map_env_io(e: std::io::Error, p: &std::path::Path) -> EnvError {
+    let d = p.display();
+    match e.kind() {
+      std::io::ErrorKind::NotFound => EnvError::NotFound(d.to_string()),
+      std::io::ErrorKind::PermissionDenied => EnvError::PermissionDenied(format!("{d}: {e}")),
+      _ => EnvError::Io(if e.to_string().starts_with(&format!("{d}: ")) { e.to_string() } else { format!("{d}: {e}") }),
     }
   }
   impl FileReader for FsFileReader {
@@ -626,7 +654,42 @@ mod rt_fs {
         .map_err(|e| if is_symlink_io_error(&e, anchor, rel) { EnvError::PermissionDenied(format!("{}: symlink rejected", full.display())) } else { map_env_io(e, &full) })
     }
   }
+  pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
+    if opts.env_files.is_empty() {
+      return try_resolve_env_files(&build_env_config(opts), penv);
+    }
+    opts
+      .env_files
+      .iter()
+      .map(|raw| {
+        if raw.as_bytes().contains(&0) {
+          Err(EnvError::Config("env_file_path must not contain NUL bytes".into()))
+        } else if raw.trim().is_empty() {
+          Err(EnvError::Config("env_file_path must not contain empty file paths".into()))
+        } else {
+          Ok(raw.trim().to_string())
+        }
+      })
+      .collect()
+  }
+  pub fn load_cli_env_with_reader(reader: &dyn FileReader, penv: &BTreeMap<String, String>, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
+    let mode = resolve_effective_mode(opts, penv);
+    if opts.no_env {
+      let sources = penv.keys().map(|k| (k.clone(), EnvValueSource::ProcessEnv)).collect();
+      return Ok(CliEnvResult { loaded: LoadedEnv { env: EnvMap::new(penv.clone()), file_keys: Vec::new(), diagnostics: Vec::new(), sources }, disabled: true, mode });
+    }
+    let cfg = build_env_config(opts);
+    let files = if opts.env_files.is_empty() { try_resolve_env_files(&cfg, penv)? } else { resolve_cli_env_files(opts, penv)? };
+    let loaded = load_env_from_files(reader, penv, &files, !opts.env_files.is_empty(), &cfg)?;
+    Ok(CliEnvResult { loaded, disabled: false, mode })
+  }
   struct ExplicitCliEnvReader(std::path::PathBuf);
+  pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>) -> Result<CliEnvResult, EnvError> {
+    let env = penv.map_or_else(|| Cow::Owned(std::env::vars().collect()), Cow::Borrowed);
+    let base_dir =
+      cordis_fs::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf);
+    if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), &env, opts) } else { load_cli_env_with_reader(&FsFileReader::new(base_dir), &env, opts) }
+  }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use rt_fs::*;

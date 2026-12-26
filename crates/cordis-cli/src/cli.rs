@@ -729,14 +729,33 @@ mod rt {
       _ => Ok(CliAction::None),
     }
   }
-  fns! {
-    fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError { let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|s| s.name).collect(); syn(ctx, format_invalid_choice("unknown command", cmd, &ns, "")) }
-    fn format_invalid_choice(subject: &str, input: &str, valid: &[&str], prefix: &str) -> String { format!("{subject} `{input}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(input, valid, prefix)) }
-    fn posint(cmd: &str, flag: &str, raw: &str) -> Result<usize, CliError> { match raw.parse::<usize>() { Ok(v) if v > 0 => Ok(v), Ok(_) => Err(syn(cmd, format!("`--{flag}` must be greater than zero"))), Err(_) => Err(syn(cmd, format!("invalid positive integer `{raw}` for `--{flag}`"))) } }
-    fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String { let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect(); if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) } }
-    impl OptLabel<'_> { fn render(self) -> String { match self { Self::Long(n) => format!("--{n}"), Self::Short(c) => format!("-{c}") } } }
+  fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
+    let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|s| s.name).collect();
+    syn(ctx, format_invalid_choice("unknown command", cmd, &ns, ""))
+  }
+  fn format_invalid_choice(subject: &str, input: &str, valid: &[&str], prefix: &str) -> String {
+    format!("{subject} `{input}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(input, valid, prefix))
+  }
+  fn posint(cmd: &str, flag: &str, raw: &str) -> Result<usize, CliError> {
+    match raw.parse::<usize>() {
+      Ok(v) if v > 0 => Ok(v),
+      Ok(_) => Err(syn(cmd, format!("`--{flag}` must be greater than zero"))),
+      Err(_) => Err(syn(cmd, format!("invalid positive integer `{raw}` for `--{flag}`"))),
+    }
+  }
+  fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String {
+    let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect();
+    if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) }
   }
   priv_enums! { #[derive(Clone, Copy)] enum OptLabel<'a> { Long(&'a str), Short(char) } }
+  impl OptLabel<'_> {
+    fn render(self) -> String {
+      match self {
+        Self::Long(n) => format!("--{n}"),
+        Self::Short(c) => format!("-{c}"),
+      }
+    }
+  }
   fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -> Result<Parsed<'a>, CliError> {
     let (spec, idx) = (&CMD_SPECS[cmd_idx], opt_index_for_idx(cmd_idx));
     let (mut p, mut i, mut end) = (Parsed::new(idx), 0, false);
@@ -795,27 +814,35 @@ mod rt {
     }
     Ok(p)
   }
-  fns! {
-    fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
-      let t = raw.trim();
-      let (host, port_str) = if let Some(rest) = t.strip_prefix('[') {
-        rest.split_once("]:").ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `[host]:port`")))?
-      } else {
-        let (h, p) = t.rsplit_once(':').ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `host:port`")))?;
-        ensure(!h.contains(':'), || syn(cmd, format!("invalid `--listen` address `{raw}`: wrap IPv6 addresses in brackets like `[::1]:8080`")))?;
-        (h, p)
-      };
-      let host = host.trim();
-      ensure(!host.is_empty(), || syn(cmd, format!("invalid `--listen` address `{raw}`: host cannot be empty")))?;
-      let port = port_str.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--listen` port `{port_str}` in `{raw}`")))?;
-      Ok((host.to_owned(), port))
+  fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
+    let t = raw.trim();
+    let (host, port_str) = if let Some(rest) = t.strip_prefix('[') {
+      rest.split_once("]:").ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `[host]:port`")))?
+    } else {
+      let (h, p) = t.rsplit_once(':').ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `host:port`")))?;
+      ensure(!h.contains(':'), || syn(cmd, format!("invalid `--listen` address `{raw}`: wrap IPv6 addresses in brackets like `[::1]:8080`")))?;
+      (h, p)
+    };
+    let host = host.trim();
+    ensure(!host.is_empty(), || syn(cmd, format!("invalid `--listen` address `{raw}`: host cannot be empty")))?;
+    let port = port_str.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--listen` port `{port_str}` in `{raw}`")))?;
+    Ok((host.to_owned(), port))
+  }
+  fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
+    if let Some(raw) = p.opt("listen") {
+      let (host, port) = parse_listen_addr(cmd, raw)?;
+      overrides.extend([("server.host".to_owned(), host), ("server.port".to_owned(), port.to_string())]);
     }
-    fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
-      if let Some(raw) = p.opt("listen") { let (host, port) = parse_listen_addr(cmd, raw)?; overrides.extend([("server.host".to_owned(), host), ("server.port".to_owned(), port.to_string())]); }
-      if let Some(raw) = p.opt("host") { let host = raw.trim(); ensure(!host.is_empty(), || syn(cmd, "`--host` cannot be empty"))?; overrides.push(("server.host".to_owned(), host.to_owned())); }
-      if let Some(raw) = p.opt("port") { let port = raw.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--port` `{raw}`: expected 0..=65535")))?; overrides.push(("server.port".to_owned(), port.to_string())); }
-      Ok(())
+    if let Some(raw) = p.opt("host") {
+      let host = raw.trim();
+      ensure(!host.is_empty(), || syn(cmd, "`--host` cannot be empty"))?;
+      overrides.push(("server.host".to_owned(), host.to_owned()));
     }
+    if let Some(raw) = p.opt("port") {
+      let port = raw.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--port` `{raw}`: expected 0..=65535")))?;
+      overrides.push(("server.port".to_owned(), port.to_string()));
+    }
+    Ok(())
   }
   fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
     let trimmed = path_raw.trim();

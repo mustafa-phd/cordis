@@ -120,11 +120,24 @@ priv_structs! {
     inner: Mutex<IncludeInner>,
   }
 }
-fns! {
-  impl GroupState {
-    fn rebuild_config_index(&mut self) { self.config_index.clear(); self.config_index.reserve(self.config.len()); self.config.iter().enumerate().filter_map(|(i, d)| decl_id(d).map(|id| (id.to_owned(), i))).for_each(|(id, i)| _ = self.config_index.insert(id, i)); }
-    fn upsert_cfg(&mut self, id: &str, cfg: &ConfigValue) { if let Some(&idx) = self.config_index.get(id) { self.config[idx] = cfg.clone(); } else { self.config_index.insert(id.to_owned(), self.config.len()); self.config.push(cfg.clone()); } }
-    fn compact_removed(&mut self, removed_slots: &HashSet<usize>) { let mut i = 0; self.config.retain(|_| (!removed_slots.contains(&i), i += 1).0); self.rebuild_config_index(); }
+impl GroupState {
+  fn rebuild_config_index(&mut self) {
+    self.config_index.clear();
+    self.config_index.reserve(self.config.len());
+    self.config.iter().enumerate().filter_map(|(i, d)| decl_id(d).map(|id| (id.to_owned(), i))).for_each(|(id, i)| _ = self.config_index.insert(id, i));
+  }
+  fn upsert_cfg(&mut self, id: &str, cfg: &ConfigValue) {
+    if let Some(&idx) = self.config_index.get(id) {
+      self.config[idx] = cfg.clone();
+    } else {
+      self.config_index.insert(id.to_owned(), self.config.len());
+      self.config.push(cfg.clone());
+    }
+  }
+  fn compact_removed(&mut self, removed_slots: &HashSet<usize>) {
+    let mut i = 0;
+    self.config.retain(|_| (!removed_slots.contains(&i), i += 1).0);
+    self.rebuild_config_index();
   }
 }
 impl Group {
@@ -155,17 +168,17 @@ impl Group {
     })
     .with_name("@cordisjs/group")
   }
-  fns! {
-    pub fn reconcile(&self, next: Vec<ConfigValue>) -> Result<Vec<GroupAction>, CoreError> {
-      ensure_valid(&next)?;
-      let actions = { let st = lock(&self.state); if st.disposed || st.config == next { return Ok(Vec::new()); } diff_group(&st.config, &next) };
-      self.apply_actions(&actions, Some(next))?;
-      Ok(actions)
-    }
-    pub async fn dispose(&self) {
-      let fibers: Vec<Fiber> = { let mut st = lock(&self.state); if st.disposed { return; } st.disposed = true; st.config.clear(); st.config_index.clear(); st.children.drain().map(|(_, f)| f).collect() };
-      let _ = join_all(fibers.into_iter().map(|f| async move { _ = f.dispose().await })).await;
-    }
+  pub fn reconcile(&self, next: Vec<ConfigValue>) -> Result<Vec<GroupAction>, CoreError> {
+    ensure_valid(&next)?;
+    let actions = {
+      let st = lock(&self.state);
+      if st.disposed || st.config == next {
+        return Ok(Vec::new());
+      }
+      diff_group(&st.config, &next)
+    };
+    self.apply_actions(&actions, Some(next))?;
+    Ok(actions)
   }
   pub fn apply_actions(&self, actions: &[GroupAction], next_config: Option<Vec<ConfigValue>>) -> Result<(), CoreError> {
     if lock(&self.state).disposed {
@@ -253,6 +266,19 @@ impl Group {
     self.ctx.flush().await;
     if errors.is_empty() { Ok(()) } else { Err(AggregateError::new("group/settle", errors)) }
   }
+  pub async fn dispose(&self) {
+    let fibers: Vec<Fiber> = {
+      let mut st = lock(&self.state);
+      if st.disposed {
+        return;
+      }
+      st.disposed = true;
+      st.config.clear();
+      st.config_index.clear();
+      st.children.drain().map(|(_, f)| f).collect()
+    };
+    let _ = join_all(fibers.into_iter().map(|f| async move { _ = f.dispose().await })).await;
+  }
 }
 type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
 fns! { #[doc(hidden)] pub fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject { if decl.names().is_empty() { comp.clone() } else { comp.names().into_iter().fold(decl, |m, n| if m.contains(&n) { m } else { m.with_name(n) }) } } }
@@ -314,15 +340,21 @@ impl Include {
     let effective_tree = resolve_effective_tree(&base_items, &overlay_layers, &config.patches, env, config.env_prefix.as_deref(), env_separator, &config.cli_overrides)?;
     Ok(PreloadedInclude { digest, effective_tree })
   }
-  fns! {
-    pub(crate) fn clear_verified_boot_cache(&self) { lock(&lock(&self.state.inner).wasm.verified_boot).clear(); }
-    fn resolve_config_urls(fs: &Fs, path: &str, mode: Option<&str>) -> Result<(Url, [Option<Url>; 3]), IncludeError> {
-      let url = fs.resolve(PathInput::from(path))?;
-      let p = url.path();
-      ensure(p.ends_with(".yml") || p.ends_with(".yaml") || p.ends_with(".json"), || IncludeError::UnsupportedExtension(p.to_owned()))?;
-      let overlay_urls = resolve_overlay_paths(p, mode).map_err(|e| IncludeError::InvalidConfig(e.to_string()))?.map(|o| o.map(|ov| { let mut u = url.clone(); u.set_path(&ov); u }));
-      Ok((url, overlay_urls))
-    }
+  pub(crate) fn clear_verified_boot_cache(&self) {
+    lock(&lock(&self.state.inner).wasm.verified_boot).clear();
+  }
+  fn resolve_config_urls(fs: &Fs, path: &str, mode: Option<&str>) -> Result<(Url, [Option<Url>; 3]), IncludeError> {
+    let url = fs.resolve(PathInput::from(path))?;
+    let p = url.path();
+    ensure(p.ends_with(".yml") || p.ends_with(".yaml") || p.ends_with(".json"), || IncludeError::UnsupportedExtension(p.to_owned()))?;
+    let overlay_urls = resolve_overlay_paths(p, mode).map_err(|e| IncludeError::InvalidConfig(e.to_string()))?.map(|o| {
+      o.map(|ov| {
+        let mut u = url.clone();
+        u.set_path(&ov);
+        u
+      })
+    });
+    Ok((url, overlay_urls))
   }
   async fn read_bounded_config_text(fs: &Fs, url: &Url) -> Result<String, IncludeError> {
     use futures_util::StreamExt;
@@ -373,36 +405,28 @@ impl Include {
     let env = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
     let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR.to_owned() } else { config.env_separator };
     let (reload_tx, _) = tokio::sync::watch::channel(0u64);
+    let (group, patches, pfx, ov, ledger) = (Group::new(ctx, spawner), config.patches, config.env_prefix, config.cli_overrides, IntegrityLedger::new());
+    let (et, pd, ed, rev, cd, w, dis) = (vec![], false, false, 0, None, None, false);
     let inner = IncludeInner {
-      group: Group::new(ctx, spawner),
+      group,
       components,
       wasm,
-      effective_tree: vec![],
-      programmatic_patches: config.patches,
-      patches_dirty: false,
+      effective_tree: et,
+      programmatic_patches: patches,
+      patches_dirty: pd,
       env,
-      env_prefix: config.env_prefix,
+      env_prefix: pfx,
       env_separator,
-      cli_overrides: config.cli_overrides,
-      env_dirty: false,
-      revision: 0,
-      cached_digest: None,
-      ledger: IntegrityLedger::new(),
-      watch: None,
-      disposed: false,
+      cli_overrides: ov,
+      env_dirty: ed,
+      revision: rev,
+      cached_digest: cd,
+      ledger,
+      watch: w,
+      disposed: dis,
     };
-    let include = Self {
-      state: Arc::new(IncludeState {
-        fs,
-        url,
-        overlay_urls,
-        dirty_read: AtomicBool::new(false),
-        watch_notify: Arc::new(tokio::sync::Notify::new()),
-        reload_tx,
-        flush_lock: tokio::sync::Mutex::new(()),
-        inner: Mutex::new(inner),
-      }),
-    };
+    let (dr, wn, fl) = (AtomicBool::new(false), Arc::new(tokio::sync::Notify::new()), tokio::sync::Mutex::new(()));
+    let include = Self { state: Arc::new(IncludeState { fs, url, overlay_urls, dirty_read: dr, watch_notify: wn, reload_tx, flush_lock: fl, inner: Mutex::new(inner) }) };
     if config.watch {
       include.setup_watch().await?;
     }
@@ -413,55 +437,41 @@ impl Include {
     }
     Ok(include)
   }
-  async fn finish_reconcile(&self, revision: u64, staged: StagedReconcile, components: ComponentMap, wasm: WasmSpawnerState, digest: Option<Blake3Hash>) -> Result<bool, IncludeError> {
-    let st = &self.state;
-    let prepared = prevalidate_wasm_actions_async(staged.actions.clone(), wasm, components).await?;
-    let mut inner = lock(&st.inner);
-    if inner.disposed {
-      return Ok(true);
-    }
-    if inner.revision != revision {
-      return Ok(false);
-    }
-    let rev = inner.commit_prepared(revision, prepared, staged, st.url.as_str(), digest)?;
-    drop(inner);
-    let _ = st.reload_tx.send(rev);
-    Ok(true)
-  }
   async fn reconcile_items_async(&self, base_items: &[ConfigValue], overlay_layers: &[Vec<ConfigValue>], digest: Option<Blake3Hash>) -> Result<(), IncludeError> {
     const MAX_RECONCILE_RETRIES: usize = 16;
+    let st = &self.state;
     for _ in 0..MAX_RECONCILE_RETRIES {
       let (revision, staged, components, wasm_ctx) = {
-        let i = lock(&self.state.inner);
+        let i = lock(&st.inner);
         if i.disposed {
           return Ok(());
         }
         let next = resolve_effective_tree(base_items, overlay_layers, &i.programmatic_patches, i.env.as_ref(), i.env_prefix.as_deref(), &i.env_separator, &i.cli_overrides)?;
-        (i.revision, validate_and_diff(&i.effective_tree, next, &i.components)?, i.components.clone(), i.wasm.clone())
+        let staged = validate_and_diff(&i.effective_tree, next, &i.components)?;
+        (i.revision, staged, i.components.clone(), i.wasm.clone())
       };
-      if self.finish_reconcile(revision, staged, components, wasm_ctx, digest).await? {
+      let prepared = prevalidate_wasm_actions_async(staged.actions.clone(), wasm_ctx, components).await?;
+      let mut inner = lock(&st.inner);
+      if inner.disposed {
         return Ok(());
       }
+      if inner.revision != revision {
+        continue;
+      }
+      let rev = inner.commit_prepared(revision, prepared, staged, st.url.as_str(), digest)?;
+      drop(inner);
+      let _ = st.reload_tx.send(rev);
+      return Ok(());
     }
     Err(IncludeError::InvalidConfig(format!("reconcile exceeded {MAX_RECONCILE_RETRIES} concurrent revision retries")))
   }
-  fns! {
-    async fn read_or_initial(&self, initial: Option<Vec<ConfigValue>>) -> Result<(), IncludeError> {
-      match self.read_and_reconcile().await {
-        Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => match initial { Some(decls) => self.reconcile_items_async(&decls, &[], None).await, None => Err(IncludeError::NotFound(self.state.url.as_str().to_owned())) },
-        res => res,
-      }
-    }
-    async fn apply_preloaded(&self, pre: PreloadedInclude) -> Result<(), IncludeError> {
-      let (revision, components, wasm) = { let i = lock(&self.state.inner); (i.revision, i.components.clone(), i.wasm.clone()) };
-      self.finish_reconcile(revision, validate_and_diff(&[], pre.effective_tree, &components)?, components, wasm, Some(pre.digest)).await.map(|_| ())
-    }
-    async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
-      let st = &self.state;
-      let (content, ov_texts, digest) = Self::read_config_sources(&st.fs, &st.url, &st.overlay_urls).await?;
-      { let i = lock(&st.inner); if i.disposed || (!i.env_dirty && !i.patches_dirty && i.cached_digest == Some(digest)) { return Ok(()); } }
-      let (base_items, overlay_layers) = Self::parse_config_sources(st.url.as_str(), &content, ov_texts)?;
-      self.reconcile_items_async(&base_items, &overlay_layers, Some(digest)).await
+  async fn read_or_initial(&self, initial: Option<Vec<ConfigValue>>) -> Result<(), IncludeError> {
+    match self.read_and_reconcile().await {
+      Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => match initial {
+        Some(decls) => self.reconcile_items_async(&decls, &[], None).await,
+        None => Err(IncludeError::NotFound(self.state.url.as_str().to_owned())),
+      },
+      res => res,
     }
   }
   async fn setup_watch(&self) -> Result<(), IncludeError> {
@@ -507,6 +517,35 @@ impl Include {
     lock(&st.inner).watch = Some(WatchGuard { watcher, unsub: Some(unsub), task });
     Ok(())
   }
+  async fn apply_preloaded(&self, pre: PreloadedInclude) -> Result<(), IncludeError> {
+    let st = &self.state;
+    let (revision, components, wasm) = {
+      let i = lock(&st.inner);
+      (i.revision, i.components.clone(), i.wasm.clone())
+    };
+    let staged = validate_and_diff(&[], pre.effective_tree, &components)?;
+    let prepared = prevalidate_wasm_actions_async(staged.actions.clone(), wasm, components).await?;
+    let mut inner = lock(&st.inner);
+    if inner.disposed || inner.revision != revision {
+      return Ok(());
+    }
+    let rev = inner.commit_prepared(revision, prepared, staged, st.url.as_str(), Some(pre.digest))?;
+    drop(inner);
+    let _ = st.reload_tx.send(rev);
+    Ok(())
+  }
+  async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
+    let st = &self.state;
+    let (content, ov_texts, digest) = Self::read_config_sources(&st.fs, &st.url, &st.overlay_urls).await?;
+    {
+      let i = lock(&st.inner);
+      if i.disposed || (!i.env_dirty && !i.patches_dirty && i.cached_digest == Some(digest)) {
+        return Ok(());
+      }
+    }
+    let (base_items, overlay_layers) = Self::parse_config_sources(st.url.as_str(), &content, ov_texts)?;
+    self.reconcile_items_async(&base_items, &overlay_layers, Some(digest)).await
+  }
   ref_getters! {
     url -> &Url : |s| &s.state.url;
     watched_urls -> Vec<Url> : |s| std::iter::once(&s.state.url).chain(s.state.overlay_urls.iter().flatten()).cloned().collect();
@@ -544,10 +583,14 @@ impl Include {
     Ok(())
   }
 }
-fns! {
-  fn fmt_path(path: &[PathSegment]) -> String {
-    path.iter().fold(String::from("$"), |mut out, s| { let _ = match s { PathSegment::Key(k) => fmt::Write::write_fmt(&mut out, format_args!(".{k}")), PathSegment::Index(i) => fmt::Write::write_fmt(&mut out, format_args!("[{i}]")) }; out })
-  }
+fn fmt_path(path: &[PathSegment]) -> String {
+  path.iter().fold(String::from("$"), |mut out, s| {
+    let _ = match s {
+      PathSegment::Key(k) => fmt::Write::write_fmt(&mut out, format_args!(".{k}")),
+      PathSegment::Index(i) => fmt::Write::write_fmt(&mut out, format_args!("[{i}]")),
+    };
+    out
+  })
 }
 fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
   if prev.is_empty() {
@@ -832,14 +875,19 @@ fn resolve_effective_tree(
     _ => Vec::new(),
   })
 }
-fns! {
-  fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Blake3Hash {
-    if overlays.iter().all(Option::is_none) { return base; }
-    let mut buf = [0u8; 32 + 3 * 33];
-    buf[..32].copy_from_slice(base.as_bytes());
-    for (i, h) in overlays.iter().enumerate() { if let Some(h) = h { buf[32 + i * 33] = 1; buf[33 + i * 33..65 + i * 33].copy_from_slice(h.as_bytes()); } }
-    blake3_hash(&buf)
+fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Blake3Hash {
+  if overlays.iter().all(Option::is_none) {
+    return base;
   }
+  let mut buf = [0u8; 32 + 3 * 33];
+  buf[..32].copy_from_slice(base.as_bytes());
+  for (i, h) in overlays.iter().enumerate() {
+    if let Some(h) = h {
+      buf[32 + i * 33] = 1;
+      buf[33 + i * 33..65 + i * 33].copy_from_slice(h.as_bytes());
+    }
+  }
+  blake3_hash(&buf)
 }
 priv_structs! {
   struct WasmValidationCtx<'a> {
