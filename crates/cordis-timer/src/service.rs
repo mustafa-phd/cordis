@@ -1407,20 +1407,23 @@ struct Scheduler {
 
 #[inline]
 fn cached_scheduler_for(id: RuntimeId) -> Option<Arc<Scheduler>> {
-  CACHED_SCHED.with(|cell| {
-    let borrow = cell.borrow();
-    let (cached_id, weak) = borrow.as_ref()?;
-    if *cached_id != id {
-      return None;
-    }
-    let sched = weak.upgrade()?;
-    (!sched.removed.load(Ordering::Acquire)).then_some(sched)
-  })
+  CACHED_SCHED
+    .try_with(|cell| {
+      let borrow = cell.borrow();
+      let (cached_id, weak) = borrow.as_ref()?;
+      if *cached_id != id {
+        return None;
+      }
+      let sched = weak.upgrade()?;
+      (!sched.removed.load(Ordering::Acquire)).then_some(sched)
+    })
+    .ok()
+    .flatten()
 }
 
 #[inline]
 fn cache_scheduler(id: RuntimeId, sched: &Arc<Scheduler>) {
-  CACHED_SCHED.with(|cell| {
+  let _ = CACHED_SCHED.try_with(|cell| {
     *cell.borrow_mut() = Some((id, Arc::downgrade(sched)));
   });
 }

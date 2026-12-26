@@ -4585,3 +4585,61 @@ async fn reschedule_while_running_clears_stale_next_run_until_completion() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn timer_ops_in_tls_destructor_do_not_panic() {
+  struct TlsTeardownGuard {
+    handle: tokio::runtime::Handle,
+    ctx: Context,
+    ran: Arc<AtomicBool>,
+  }
+
+  impl Drop for TlsTeardownGuard {
+    fn drop(&mut self) {
+      let _enter = self.handle.enter();
+      let timer = TimerService;
+      assert_eq!(timer.active_count(), 1);
+      assert!(timer.cancel_by_name("tls-teardown-target"));
+      let scheduled = timer.after_in(&self.ctx, Duration::from_secs(60), async {});
+      assert_eq!(timer.active_count(), 1);
+      scheduled.cancel();
+      assert_eq!(timer.active_count(), 0);
+      self.ran.store(true, Ordering::Release);
+    }
+  }
+
+  thread_local! {
+    static TEARDOWN_GUARD: std::cell::RefCell<Option<TlsTeardownGuard>> = const { std::cell::RefCell::new(None) };
+  }
+
+  let root = Context::new();
+  let timer = TimerService;
+  let _target = timer.schedule_in(&root, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name("tls-teardown-target"), || async {}).unwrap();
+  assert_eq!(timer.active_count(), 1);
+
+  let handle = tokio::runtime::Handle::current();
+  let ctx = root.clone();
+  let ran = Arc::new(AtomicBool::new(false));
+  let ran_in_thread = Arc::clone(&ran);
+
+  let join = std::thread::spawn(move || {
+    // 1. Initialize Tokio's runtime-enter TLS first so it is torn down last.
+    {
+      let _enter = handle.enter();
+    }
+    // 2. Register our TLS destructor second so it runs after CACHED_SCHED is destroyed.
+    TEARDOWN_GUARD.with(|slot| {
+      *slot.borrow_mut() = Some(TlsTeardownGuard { handle: handle.clone(), ctx, ran: ran_in_thread });
+    });
+    // 3. Populate cordis-timer's CACHED_SCHED TLS last so LIFO teardown destroys it first.
+    let _enter = handle.enter();
+    assert_eq!(TimerService.active_count(), 1);
+  });
+
+  join.join().expect("thread must exit cleanly when timer ops run in a TLS destructor");
+  assert!(ran.load(Ordering::Acquire), "TLS destructor must have executed");
+  assert_eq!(timer.active_count(), 0);
+
+  root.fiber().dispose().await.unwrap();
+}
