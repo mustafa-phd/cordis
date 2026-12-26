@@ -9,7 +9,7 @@ use cordis_integrity::InlineMap;
 use cordis_ssr::TemplateValue;
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{BinOp, ExecProgram, ExprInstr, HostEntry, HostRegistry, MAX_EXPR_STACK, PropSchema, VmLimits};
+use crate::ir::{BinOp, ExecProgram, ExprInstr, FastPropArg, HostEntry, HostRegistry, MAX_EXPR_STACK, PropSchema, VmLimits};
 
 #[inline]
 pub(crate) fn push_i64_str(out: &mut String, v: i64) {
@@ -268,11 +268,20 @@ fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
   }
 }
 
+pub(crate) struct MappedProps<'a> {
+  pub(crate) prog: &'a ExecProgram,
+  pub(crate) prop_keys: &'a [(u32, u32, FastPropArg)],
+  pub(crate) vals: &'a [Cow<'a, TemplateValue>],
+  pub(crate) map: &'a [u16],
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Props<'a> {
   Root(&'a HashMap<String, TemplateValue>),
   Empty,
   Single(&'a str, &'a TemplateValue),
+  Slice(&'a [(&'a str, Cow<'a, TemplateValue>)]),
+  Mapped(&'a MappedProps<'a>),
   Inline(&'a InlineMap<&'a str, Cow<'a, TemplateValue>>),
 }
 impl<'a> Props<'a> {
@@ -282,6 +291,8 @@ impl<'a> Props<'a> {
       Self::Root(m) => m.get(name),
       Self::Empty => None,
       Self::Single(k, v) => (*k == name).then_some(*v),
+      Self::Slice(s) => s.iter().find(|&&(k, _)| k.len() == name.len() && k == name).map(|(_, v)| v.as_ref()),
+      Self::Mapped(mp) => mp.prop_keys.iter().enumerate().find(|(_, (ko, kl, _))| *kl as usize == name.len() && mp.prog.pool_str(*ko, *kl) == name).and_then(|(i, _)| mp.vals.get(i).map(Cow::as_ref)),
       Self::Inline(m) => m.get(name).map(Cow::as_ref),
     }
   }
@@ -289,6 +300,8 @@ impl<'a> Props<'a> {
     match self {
       Self::Root(m) if m.iter().any(|(k, v)| f(k, v)) => return,
       Self::Single(k, v) if f(k, v) => return,
+      Self::Slice(s) if s.iter().any(|(k, v)| f(k, v.as_ref())) => return,
+      Self::Mapped(mp) if mp.prop_keys.iter().zip(mp.vals).any(|(&(ko, kl, _), v)| f(mp.prog.pool_str(ko, kl), v.as_ref())) => return,
       Self::Inline(m) if m.iter().any(|(k, v)| f(k, v.as_ref())) => return,
       _ => {}
     }
@@ -319,15 +332,41 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
     EvalEnv { props: self.props, prop_schema: self.prop_schema, slots: SlotsView::Table(slots) }
   }
   #[inline]
-  pub(crate) fn single_unschematized_prop(&self) -> Option<(&'a str, &'a TemplateValue)> {
-    match (self.props, self.prop_schema) {
-      (Props::Single(k, v), None) => Some((k, v)),
-      _ => None,
-    }
-  }
-  #[inline]
   pub(crate) fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
     self.props.get(name).or_else(|| self.prop_schema.and_then(|s| s.get(name)?.as_ref()))
+  }
+  #[inline]
+  pub(crate) fn get_prop_by_id(&self, prop_id: u32, prog: &ExecProgram) -> Option<&'a TemplateValue> {
+    if let Props::Mapped(mp) = self.props {
+      if let Some(&src) = mp.map.get(prop_id as usize)
+        && src != u16::MAX
+      {
+        return Some(mp.vals[src as usize].as_ref());
+      }
+      return self.prop_schema.and_then(|s| s.get(prog.prop_name(prop_id))?.as_ref());
+    }
+    self.get_prop(prog.prop_name(prop_id))
+  }
+  #[inline]
+  pub(crate) fn get_prop_field(&self, prop_id: u32, prog: &ExecProgram, check_props_key: bool) -> (Option<&'a TemplateValue>, bool) {
+    if check_props_key {
+      match (self.props, self.prop_schema) {
+        (Props::Mapped(mp), None) => {
+          let v = mp.map.get(prop_id as usize).copied().filter(|&s| s != u16::MAX).map(|s| mp.vals[s as usize].as_ref());
+          return (v, false);
+        }
+        (Props::Single(k, v), None) if k != "props" => {
+          let name = prog.prop_name(prop_id);
+          return ((k == name).then_some(v), false);
+        }
+        _ => {
+          if let Some(pv) = self.get_prop("props") {
+            return (Some(pv), true);
+          }
+        }
+      }
+    }
+    (self.get_prop_by_id(prop_id, prog), false)
   }
   #[inline]
   pub(crate) fn slot_table_slice(&self) -> &'e [SlotVal<'e>] {
@@ -425,19 +464,22 @@ impl<'a, 'e> FastVal<'a, 'e> {
     }
   }
   #[inline]
-  pub(crate) fn into_cow(self) -> Cow<'e, TemplateValue>
+  pub(crate) fn into_cow_budgeted(self, budget: &mut VmBudget, sp: SourceSpan) -> Result<Cow<'e, TemplateValue>, TemplateError>
   where
     'a: 'e,
   {
     match self {
-      Self::Null => Cow::Borrowed(&TemplateValue::Null),
-      Self::Bool(b) => Cow::Owned(TemplateValue::Bool(b)),
-      Self::Int(n) => Cow::Owned(TemplateValue::Int(n)),
-      Self::Float(f) => Cow::Owned(TemplateValue::Float(f)),
-      Self::Str(s) => Cow::Owned(TemplateValue::String(s.to_owned())),
-      Self::Borrowed(v) => Cow::Borrowed(v),
-      Self::Local(v) => Cow::Borrowed(v),
-      Self::Owned(v) => Cow::Owned(v),
+      Self::Null => Ok(Cow::Borrowed(&TemplateValue::Null)),
+      Self::Bool(b) => Ok(Cow::Owned(TemplateValue::Bool(b))),
+      Self::Int(n) => Ok(Cow::Owned(TemplateValue::Int(n))),
+      Self::Float(f) => Ok(Cow::Owned(TemplateValue::Float(f))),
+      Self::Str(s) => {
+        budget.charge_alloc(s.len().max(1), sp)?;
+        Ok(Cow::Owned(TemplateValue::String(s.to_owned())))
+      }
+      Self::Borrowed(v) => Ok(Cow::Borrowed(v)),
+      Self::Local(v) => Ok(Cow::Borrowed(v)),
+      Self::Owned(v) => Ok(Cow::Owned(v)),
     }
   }
   #[inline]
@@ -468,7 +510,10 @@ impl<'a, 'e> FastVal<'a, 'e> {
       Self::Bool(b) => Ok(Cow::Owned(TemplateValue::Bool(b))),
       Self::Int(n) => Ok(Cow::Owned(TemplateValue::Int(n))),
       Self::Float(f) => Ok(Cow::Owned(TemplateValue::Float(f))),
-      Self::Str(s) => Ok(Cow::Owned(TemplateValue::String(s.to_owned()))),
+      Self::Str(s) => {
+        budget.charge_alloc(s.len().max(1), sp)?;
+        Ok(Cow::Owned(TemplateValue::String(s.to_owned())))
+      }
       Self::Borrowed(v) => Ok(Cow::Borrowed(v)),
       Self::Owned(v) => Ok(Cow::Owned(v)),
       Self::Local(v) => {
@@ -647,7 +692,10 @@ where
     budget.check_depth(max_depth as usize, sp)?;
     budget.charge_fuel(u64::from(static_fuel), sp)?;
   }
-  if max_stack <= 32 {
+  if max_stack <= 8 {
+    let mut stack: [FastVal<'a, 'e>; 8] = [const { FastVal::Null }; 8];
+    eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
+  } else if max_stack <= 32 {
     let mut stack: [FastVal<'a, 'e>; 32] = [const { FastVal::Null }; 32];
     eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
   } else {
@@ -714,14 +762,15 @@ where
         };
         stack_push(stack, &mut top, v, sp)?;
       }
-      ExprInstr::LoadPropField { field_off, field_len, check_props_key } => {
-        let field = prog.pool_str(field_off, field_len);
-        let v = if check_props_key && let Some(pv) = env.get_prop("props") {
-          budget.check_depth(1, sp)?;
-          budget.charge_fuel(1, sp)?;
-          fast_field(FastVal::from_borrowed(pv), field, sp)?
-        } else {
-          env.get_prop(field).map_or(FastVal::Null, FastVal::from_borrowed)
+      ExprInstr::LoadPropField { prop_id, check_props_key } => {
+        let v = match env.get_prop_field(prop_id, prog, check_props_key) {
+          (Some(pv), true) => {
+            budget.check_depth(1, sp)?;
+            budget.charge_fuel(1, sp)?;
+            fast_field(FastVal::from_borrowed(pv), prog.prop_name(prop_id), sp)?
+          }
+          (Some(v), false) => FastVal::from_borrowed(v),
+          (None, _) => FastVal::Null,
         };
         stack_push(stack, &mut top, v, sp)?;
       }
@@ -870,7 +919,7 @@ where
           HostEntry::Slice(func) => match n {
             0 => func(&[]),
             1 => {
-              let v = std::mem::replace(&mut args_slice[0], FastVal::Null).into_cow();
+              let v = std::mem::replace(&mut args_slice[0], FastVal::Null).into_cow_budgeted(budget, sp)?;
               func(std::slice::from_ref(v.as_ref()))
             }
             _ => {
@@ -887,7 +936,7 @@ where
             n if n <= 8 => {
               let mut vals: [Cow<'_, TemplateValue>; 8] = [const { Cow::Borrowed(&TemplateValue::Null) }; 8];
               for (dst, item) in vals.iter_mut().zip(args_slice) {
-                *dst = std::mem::replace(item, FastVal::Null).into_cow();
+                *dst = std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)?;
               }
               let mut refs: [&TemplateValue; 8] = [&TemplateValue::Null; 8];
               for (r, v) in refs.iter_mut().zip(&vals[..n]) {
@@ -896,7 +945,11 @@ where
               func(&refs[..n])
             }
             _ => {
-              let vals: Vec<_> = args_slice.iter_mut().map(|item| std::mem::replace(item, FastVal::Null).into_cow()).collect();
+              budget.charge_alloc(n, sp)?;
+              let mut vals = Vec::with_capacity(n);
+              for item in args_slice {
+                vals.push(std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)?);
+              }
               let refs: Vec<&TemplateValue> = vals.iter().map(Cow::as_ref).collect();
               func(&refs)
             }
@@ -913,12 +966,12 @@ where
         let limit = stack.len().min(MAX_EXPR_STACK);
         let base = top.checked_sub(n).ok_or_else(|| stack_bounds_err(limit, sp))?;
         let items_slice = stack.get_mut(base..top).ok_or_else(|| stack_bounds_err(limit, sp))?;
+        budget.charge_alloc(n.max(1), sp)?;
         let mut out = Vec::with_capacity(n);
         for item in items_slice {
           let v = std::mem::replace(item, FastVal::Null);
           out.push(v.into_owned_budgeted(budget, sp)?);
         }
-        budget.charge_alloc(out.len().max(1), sp)?;
         top = base;
         stack_push(stack, &mut top, FastVal::Owned(TemplateValue::List(out)), sp)?;
       }

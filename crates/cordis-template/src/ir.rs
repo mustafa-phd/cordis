@@ -287,7 +287,7 @@ pub(crate) enum ExprInstr {
   PushConst(u32),
   LoadLocal(u32),
   LoadLocalField { slot: u32, field_off: u32, field_len: u32 },
-  LoadPropField { field_off: u32, field_len: u32, check_props_key: bool },
+  LoadPropField { prop_id: u32, check_props_key: bool },
   LoadPropsMap,
   Field { field_off: u32, field_len: u32 },
   Index,
@@ -320,7 +320,7 @@ pub(crate) enum ExecOp {
   StaticHtml { off: u32, len: u32 },
   WriteLocal { slot: u32, ctx: WriteCtx, span: u32 },
   WriteLocalField { slot: u32, field_off: u32, field_len: u32, ctx: WriteCtx, span: u32 },
-  WritePropField { field_off: u32, field_len: u32, ctx: WriteCtx, span: u32, check_props_key: bool },
+  WritePropField { prop_id: u32, ctx: WriteCtx, span: u32, check_props_key: bool },
   WriteLocalAddInt { slot: u32, imm: i32, fallback_prog: u32, ctx: WriteCtx, span: u32 },
   WriteLocalFieldTernary(u32),
   WriteExpr { prog_idx: u32, ctx: WriteCtx, span: u32 },
@@ -397,7 +397,7 @@ struct GuardedExec {
 pub(crate) enum GuardedTarget {
   Local(u32),
   LocalField { slot: u32, field_off: u32, field_len: u32 },
-  PropField { field_off: u32, field_len: u32, check_props_key: bool },
+  PropField { prop_id: u32, check_props_key: bool },
   Expr(u32),
 }
 
@@ -424,8 +424,20 @@ pub(crate) enum FastPropArg {
   Static(TemplateValue),
   Local { slot: u32, span: u32 },
   LocalField { slot: u32, field_off: u32, field_len: u32, span: u32 },
-  PropField { field_off: u32, field_len: u32, check_props_key: bool, span: u32 },
+  PropField { prop_id: u32, check_props_key: bool, span: u32 },
   Expr { prog_idx: u32, span: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComponentSlot {
+  pub(crate) name_off: u32,
+  pub(crate) name_len: u32,
+  pub(crate) start: u32,
+  pub(crate) end: u32,
+  pub(crate) static_fuel: u32,
+  pub(crate) static_bytes: u32,
+  pub(crate) max_depth: u16,
+  pub(crate) straight_line: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -433,12 +445,15 @@ struct ComponentExec {
   name_off: u32,
   name_len: u32,
   props: Vec<(u32, u32, FastPropArg)>,
-  slots: Vec<(u32, u32, u32, u32)>,
+  slots: Vec<ComponentSlot>,
+  has_dup_props: bool,
+  has_props_key: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ExecProgram {
   pool: String,
+  prop_names: Vec<(u32, u32)>,
   consts: Vec<TemplateValue>,
   spans: Vec<SourceSpan>,
   ops: Vec<ExecOp>,
@@ -447,6 +462,10 @@ pub(crate) struct ExecProgram {
   fm_bindings: Vec<(u32, u32, u32)>,
   root_start: u32,
   root_end: u32,
+  root_static_fuel: u32,
+  root_static_bytes: u32,
+  root_max_depth: u16,
+  root_straight_line: bool,
   max_slots: u32,
   ternaries: Vec<TernaryFieldExec>,
   conds: Vec<CondExec>,
@@ -466,6 +485,15 @@ impl ExecProgram {
     &self.pool[start..start + len as usize]
   }
   #[inline]
+  pub(crate) fn prop_name(&self, prop_id: u32) -> &str {
+    let (off, len) = self.prop_names[prop_id as usize];
+    self.pool_str(off, len)
+  }
+  #[inline]
+  pub(crate) fn prop_names(&self) -> &[(u32, u32)] {
+    &self.prop_names
+  }
+  #[inline]
   pub(crate) fn const_val(&self, idx: u32) -> &TemplateValue {
     &self.consts[idx as usize]
   }
@@ -476,6 +504,10 @@ impl ExecProgram {
   #[inline]
   pub(crate) fn root_range(&self) -> (u32, u32) {
     (self.root_start, self.root_end)
+  }
+  #[inline]
+  pub(crate) fn root_batch_info(&self) -> (u32, u32, u16, bool) {
+    (self.root_static_fuel, self.root_static_bytes, self.root_max_depth, self.root_straight_line)
   }
   #[inline]
   pub(crate) fn max_slots(&self) -> u32 {
@@ -550,9 +582,9 @@ impl ExecProgram {
     self.components.len()
   }
   #[inline]
-  pub(crate) fn component(&self, idx: u32) -> (&str, &[(u32, u32, FastPropArg)], &[(u32, u32, u32, u32)]) {
+  pub(crate) fn component(&self, idx: u32) -> (&str, &[(u32, u32, FastPropArg)], &[ComponentSlot], bool, bool) {
     let c = &self.components[idx as usize];
-    (self.pool_str(c.name_off, c.name_len), &c.props, &c.slots)
+    (self.pool_str(c.name_off, c.name_len), &c.props, &c.slots, c.has_dup_props, c.has_props_key)
   }
 }
 
@@ -569,10 +601,23 @@ impl ExecProgram {
         prog.fm_bindings.push((slot, prog_idx, sp_idx));
       }
     }
-    let (root_start, root_end, _) = prog.emit_block(exprs, root_ops, 0)?;
+    let (root_start, root_end, (_, root_static_fuel, root_static_bytes, root_max_depth, root_straight_line)) = prog.emit_block(exprs, root_ops, 0)?;
     prog.root_start = root_start;
     prog.root_end = root_end;
+    prog.root_static_fuel = root_static_fuel;
+    prog.root_static_bytes = root_static_bytes;
+    prog.root_max_depth = root_max_depth;
+    prog.root_straight_line = root_straight_line;
     Ok(prog)
+  }
+  fn intern_prop(&mut self, name: &str) -> Result<u32, TemplateError> {
+    if let Some(idx) = self.prop_names.iter().position(|&(off, len)| len as usize == name.len() && self.pool_str(off, len) == name) {
+      return Ok(idx as u32);
+    }
+    let idx = checked_u32(self.prop_names.len(), "prop name")?;
+    let (off, len) = self.push_pool(name)?;
+    self.prop_names.push((off, len));
+    Ok(idx)
   }
   fn push_pool(&mut self, s: &str) -> Result<(u32, u32), TemplateError> {
     let off = checked_u32(self.pool.len(), "string pool offset")?;
@@ -697,8 +742,8 @@ impl ExecProgram {
           }
           ExprNode::Var(name) => {
             self.push_stack(1);
-            let (field_off, field_len) = self.prog.push_pool(name)?;
-            self.instrs.push(ExprInstr::LoadPropField { field_off, field_len, check_props_key: false });
+            let prop_id = self.prog.intern_prop(name)?;
+            self.instrs.push(ExprInstr::LoadPropField { prop_id, check_props_key: false });
             Ok((1, d))
           }
           ExprNode::PropsMap => {
@@ -708,8 +753,8 @@ impl ExecProgram {
           }
           ExprNode::PropField(field) => {
             self.push_stack(1);
-            let (field_off, field_len) = self.prog.push_pool(field)?;
-            self.instrs.push(ExprInstr::LoadPropField { field_off, field_len, check_props_key: true });
+            let prop_id = self.prog.intern_prop(field)?;
+            self.instrs.push(ExprInstr::LoadPropField { prop_id, check_props_key: true });
             Ok((1, d))
           }
           ExprNode::PropIndex(idx_expr) => {
@@ -856,12 +901,12 @@ impl ExecProgram {
     match exprs.get(expr.0 as usize) {
       Some(ExprNode::Local(slot)) => Ok(ExecOp::WriteLocal { slot: *slot, ctx, span }),
       Some(ExprNode::Var(name)) => {
-        let (field_off, field_len) = self.push_pool(name)?;
-        Ok(ExecOp::WritePropField { field_off, field_len, ctx, span, check_props_key: false })
+        let prop_id = self.intern_prop(name)?;
+        Ok(ExecOp::WritePropField { prop_id, ctx, span, check_props_key: false })
       }
       Some(ExprNode::PropField(field)) => {
-        let (field_off, field_len) = self.push_pool(field)?;
-        Ok(ExecOp::WritePropField { field_off, field_len, ctx, span, check_props_key: true })
+        let prop_id = self.intern_prop(field)?;
+        Ok(ExecOp::WritePropField { prop_id, ctx, span, check_props_key: true })
       }
       Some(ExprNode::Field(base, field)) => {
         if let Some(ExprNode::Local(slot)) = exprs.get(base.0 as usize) {
@@ -974,14 +1019,12 @@ impl ExecProgram {
               Some(ExprNode::Var(name)) => {
                 static_fuel = static_fuel.saturating_add(2);
                 max_depth = max_depth.max(1);
-                let (field_off, field_len) = self.push_pool(name)?;
-                GuardedTarget::PropField { field_off, field_len, check_props_key: false }
+                GuardedTarget::PropField { prop_id: self.intern_prop(name)?, check_props_key: false }
               }
               Some(ExprNode::PropField(field)) => {
                 static_fuel = static_fuel.saturating_add(3);
                 max_depth = max_depth.max(2);
-                let (field_off, field_len) = self.push_pool(field)?;
-                GuardedTarget::PropField { field_off, field_len, check_props_key: true }
+                GuardedTarget::PropField { prop_id: self.intern_prop(field)?, check_props_key: true }
               }
               Some(ExprNode::Field(base, field)) => {
                 if let Some(ExprNode::Local(slot)) = exprs.get(base.0 as usize) {
@@ -1062,7 +1105,7 @@ impl ExecProgram {
           ExecOp::Loop(idx)
         }
         IrOp::SlotOutlet { name, fallback } => {
-          straight_line = false;
+          static_fuel = static_fuel.saturating_add(1);
           let (has_name, name_off, name_len) = match name {
             Some(n) => {
               let (o, l) = self.push_pool(n)?;
@@ -1076,10 +1119,18 @@ impl ExecProgram {
           ExecOp::SlotOutlet(idx)
         }
         IrOp::ComponentCall { name, props, slots } => {
-          straight_line = false;
+          static_fuel = static_fuel.saturating_add(1);
           let (name_off, name_len) = self.push_pool(name)?;
           let mut fast_props = Vec::with_capacity(props.len());
-          for (k, arg) in props {
+          let mut has_dup_props = false;
+          let mut has_props_key = false;
+          for (i, (k, arg)) in props.iter().enumerate() {
+            if k == "props" {
+              has_props_key = true;
+            }
+            if !has_dup_props && props[..i].iter().any(|(prev, _)| prev == k) {
+              has_dup_props = true;
+            }
             let (ko, kl) = self.push_pool(k)?;
             let farg = match arg {
               PropArg::Static(v) => FastPropArg::Static(v.clone()),
@@ -1087,14 +1138,8 @@ impl ExecProgram {
                 let sp = self.push_span(*span)?;
                 match exprs.get(expr.0 as usize) {
                   Some(ExprNode::Local(slot)) => FastPropArg::Local { slot: *slot, span: sp },
-                  Some(ExprNode::Var(vn)) => {
-                    let (fo, fl) = self.push_pool(vn)?;
-                    FastPropArg::PropField { field_off: fo, field_len: fl, check_props_key: false, span: sp }
-                  }
-                  Some(ExprNode::PropField(pf)) => {
-                    let (fo, fl) = self.push_pool(pf)?;
-                    FastPropArg::PropField { field_off: fo, field_len: fl, check_props_key: true, span: sp }
-                  }
+                  Some(ExprNode::Var(vn)) => FastPropArg::PropField { prop_id: self.intern_prop(vn)?, check_props_key: false, span: sp },
+                  Some(ExprNode::PropField(pf)) => FastPropArg::PropField { prop_id: self.intern_prop(pf)?, check_props_key: true, span: sp },
                   Some(ExprNode::Field(base, field)) => {
                     if let Some(ExprNode::Local(slot)) = exprs.get(base.0 as usize) {
                       let (fo, fl) = self.push_pool(field)?;
@@ -1110,13 +1155,16 @@ impl ExecProgram {
             fast_props.push((ko, kl, farg));
           }
           let mut slot_ranges = Vec::with_capacity(slots.len());
+          let mut slot_est = 0u32;
           for (sname, sops) in slots {
             let (so, sl) = self.push_pool(sname)?;
-            let (ss, se, _) = self.emit_block(exprs, sops, depth + 1)?;
-            slot_ranges.push((so, sl, ss, se));
+            let (ss, se, (s_est, s_fuel, s_bytes, s_depth, s_straight)) = self.emit_block(exprs, sops, depth + 1)?;
+            slot_est = slot_est.saturating_add(s_est);
+            slot_ranges.push(ComponentSlot { name_off: so, name_len: sl, start: ss, end: se, static_fuel: s_fuel, static_bytes: s_bytes, max_depth: s_depth, straight_line: s_straight });
           }
+          est_bytes = est_bytes.saturating_add(slot_est.saturating_add(64));
           let idx = checked_u32(self.components.len(), "component call")?;
-          self.components.push(ComponentExec { name_off, name_len, props: fast_props, slots: slot_ranges });
+          self.components.push(ComponentExec { name_off, name_len, props: fast_props, slots: slot_ranges, has_dup_props, has_props_key });
           ExecOp::ComponentCall(idx)
         }
       };

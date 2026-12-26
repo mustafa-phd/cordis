@@ -333,9 +333,8 @@ impl TemplateService {
   }
   fn eval_entry_with_limits(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
     static EMPTY_HOSTS: std::sync::LazyLock<HostRegistry> = std::sync::LazyLock::new(HostRegistry::new);
-    let root_children = (!entry.root_children().is_empty()).then_some(entry.root_children());
     let graph = entry.graph();
-    let scope = EvalScope { scoped_components: Some(graph.scoped()), root_children, cancel };
+    let scope = EvalScope { scoped_components: Some(graph.scoped()), resolved_plan: entry.plan(), max_output_bytes: self.render_options.max_output_bytes, cancel };
     if entry.has_host_call() {
       let hosts = self.hosts.load();
       let ctx = EvalCtx::new(graph.components(), &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, scope);

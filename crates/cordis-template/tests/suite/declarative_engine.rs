@@ -1628,3 +1628,141 @@ async fn iso29119_inline_map_and_slot_spill_boundary_values() {
     assert_eq!(render_all_modes(&tpl, &HashMap::new(), &base_ctx).await, n.to_string(), "expr stack spill boundary N={n}");
   }
 }
+
+#[test]
+fn compile_time_enforces_expr_nodes_stack_and_exec_depth_limits() {
+  use cordis_template::{MAX_EXEC_BUILD_DEPTH, MAX_EXPR_NODES, MAX_EXPR_STACK};
+
+  // 1. Template exceeding MAX_EXPR_NODES (65,536) under 1 MiB source limit is rejected at compile time
+  let many_interps = "{1}".repeat(MAX_EXPR_NODES + 1);
+  let err = TemplateCompiler::new().compile(&many_interps).expect_err("expected MAX_EXPR_NODES compile error");
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error, got {err:?}");
+  assert!(err.to_string().contains("maximum"), "unexpected error message: {err}");
+
+  // Single expression exceeding MAX_EXPR_NODES with shallow depth (4) & low stack (< 130)
+  let leaf = format!("[{}]", (0..32).map(|_| "1").collect::<Vec<_>>().join(","));
+  let mid = format!("[{}]", (0..32).map(|_| leaf.as_str()).collect::<Vec<_>>().join(","));
+  let big_expr = format!("[{}]", (0..65).map(|_| mid.as_str()).collect::<Vec<_>>().join(","));
+  let expr_err = cordis_template::compile_expression(&big_expr, SourceSpan::default(), &VmLimits::default()).expect_err("compile_expression must enforce MAX_EXPR_NODES");
+  assert!(matches!(expr_err, TemplateError::Parse { .. }), "expected Parse error, got {expr_err:?}");
+
+  // 2. Expression exceeding MAX_EXPR_STACK (2,048) with shallow depth (18 < 64) & low node count (~2,200) is rejected at compile time
+  let prefix = format!("[{},", (0..127).map(|_| "1").collect::<Vec<_>>().join(","));
+  let mut deep_stack = String::from("1");
+  for _ in 0..17 {
+    deep_stack = format!("{prefix}{deep_stack}]");
+  }
+  let err = TemplateCompiler::new().compile(&format!("{{{deep_stack}}}")).expect_err("expected MAX_EXPR_STACK compile error");
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error, got {err:?}");
+  assert!(err.to_string().contains(&MAX_EXPR_STACK.to_string()), "unexpected error message: {err}");
+
+  let expr_stack_err = cordis_template::compile_expression(&deep_stack, SourceSpan::default(), &VmLimits::default()).expect_err("compile_expression must enforce MAX_EXPR_STACK");
+  assert!(matches!(expr_stack_err, TemplateError::Parse { .. }), "expected Parse error, got {expr_stack_err:?}");
+
+  // 3. Expression depth exceeding MAX_EXEC_BUILD_DEPTH (64) is rejected even when VmLimits::max_depth is higher
+  let mut high_depth = TemplateCompiler::new();
+  high_depth.limits.max_depth = 500;
+  let deep_parens = format!("{}1{}", "(".repeat(MAX_EXEC_BUILD_DEPTH + 10), ")".repeat(MAX_EXEC_BUILD_DEPTH + 10));
+  let err = high_depth.compile(&format!("{{{deep_parens}}}")).expect_err("expected MAX_EXEC_BUILD_DEPTH compile error");
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit }, .. } if limit == MAX_EXEC_BUILD_DEPTH), "expected DepthExceeded({MAX_EXEC_BUILD_DEPTH}), got {err:?}");
+
+  // 4. Valid template near the limits compiles, round-trips through postcard, and renders cleanly
+  let ok_list = (0..120).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+  let ok_tpl = TemplateCompiler::new().compile(&format!("{{[{ok_list}].length}}")).expect("120-element list should compile");
+  let bytes = ok_tpl.to_postcard().expect("postcard encode");
+  let decoded = CompiledTemplate::from_postcard(&bytes).expect("postcard decode must succeed for any compiled template");
+  assert_eq!(render_to_string(&decoded, &HashMap::new(), &RenderContext::new()).unwrap(), "120");
+}
+
+#[test]
+fn loop_components_multi_slot_nested_recursive_dup_props_and_service_parity() {
+  use cordis_template::TemplateService;
+
+  let items: Vec<TemplateValue> = (0..12)
+    .map(|i| {
+      TemplateValue::Map(map([
+        ("title", TemplateValue::String(format!("T{i}"))),
+        ("tier", TemplateValue::String(if i % 2 == 0 { "pro" } else { "std" }.into())),
+        ("body", TemplateValue::String(format!("B{i}"))),
+      ]))
+    })
+    .collect();
+  let p = props([("items", TemplateValue::List(items))]);
+
+  // 1. 6-slot component (>4 heap spill) + nested child + prop_schema default + duplicate prop + "props"-key shadowing
+  let badge_src = "<em>{props.label}:{props.extra}</em>";
+  let card_src = concat!(
+    "<article data-t={props.tier}><h3>{props.title}</h3>", "<Badge label={props.tier} />", "<i data-s1><slot name=\"s1\" /></i><i data-s2><slot name=\"s2\" /></i>",
+    "<i data-s3><slot name=\"s3\" /></i><i data-s4><slot name=\"s4\" /></i>", "<i data-s5><slot name=\"s5\" /></i><main><slot /></main></article>",
+  );
+  let dup_src = "<span>{props.k}:{props.x}</span>";
+  let shadow_src = "<b>{props.title}</b>";
+  let page_body = concat!(
+    "{#each items as it, idx}", "<Card title={it.title} tier={it.tier}>", "<u slot=\"s1\">1:{idx}</u><u slot=\"s2\">2</u><u slot=\"s3\">3</u><u slot=\"s4\">4</u><u slot=\"s5\">5</u>",
+    "<p>{it.body}</p>", "</Card>", "<Dup k=\"first\" x=\"1\" k=\"last\" />", "<Shadow props={it} />", "{/each}",
+  );
+
+  // Render via RenderContext (comp_cache path)
+  let mut ctx = ctx_with_components([("Card", card_src), ("Dup", dup_src), ("Shadow", shadow_src)]);
+  let mut badge_schema = cordis_template::PropSchema::new();
+  badge_schema.insert("label".into(), Some(TemplateValue::String("def".into())));
+  badge_schema.insert("extra".into(), Some(TemplateValue::String("ok".into())));
+  let badge_tpl = TemplateCompiler::new().compile_with_props(badge_src, badge_schema).unwrap();
+  Arc::make_mut(&mut ctx.components).insert("Badge".into(), Arc::new(badge_tpl));
+  ctx.limits = VmLimits { max_fuel: 500_000, max_depth: 64, max_loop_iterations: 1_000, max_allocations: 2 * 1024 * 1024 };
+  let tpl = compile(page_body);
+  let direct_html = render_to_string(&tpl, &p, &ctx).unwrap();
+  assert!(direct_html.contains("<em>pro:ok</em>"));
+  assert!(direct_html.contains("<span>last:1</span>"));
+  assert!(direct_html.contains("<b>T0</b>"));
+  assert!(direct_html.contains("<i data-s5><u>5</u></i>"));
+
+  // Render via TemplateService (recursive ResolvedPlan path, with explicit extra prop)
+  let svc_badge_src = "---\nconst extra = props.extra || \"ok\";\n---\n<em>{props.label}:{extra}</em>";
+  let cfg = cordis_template::TemplateConfig { limits: ctx.limits, ..Default::default() };
+  let svc = TemplateService::with_config(cfg);
+  svc.register_template("components/badge.cordis", svc_badge_src).unwrap();
+  svc.register_template("components/card.cordis", &format!("---\nimport Badge from \"./badge.cordis\"\n---\n{card_src}")).unwrap();
+  svc.register_template("components/dup.cordis", dup_src).unwrap();
+  svc.register_template("components/shadow.cordis", shadow_src).unwrap();
+  svc
+    .register_template(
+      "pages/index.cordis",
+      &format!("---\nimport Card from \"../components/card.cordis\"\nimport Dup from \"../components/dup.cordis\"\nimport Shadow from \"../components/shadow.cordis\"\n---\n{page_body}"),
+    )
+    .unwrap();
+  let svc_html = svc.render("pages/index.cordis", &p).unwrap().html;
+  assert_eq!(direct_html, svc_html);
+
+  // 2. Recursive component with base case inside loop (plan cycle safety)
+  let rec_src = "{#if props.n > 0}({props.n}<Rec n={props.n - 1} />){:else}0{/if}";
+  let rec_page = "{#each xs as x}<Rec n={x} />{/each}";
+  let rec_props = props([("xs", TemplateValue::List(vec![TemplateValue::Int(2), TemplateValue::Int(1)]))]);
+  let rec_ctx = ctx_with_components([("Rec", rec_src)]);
+  let rec_direct = render_to_string(&compile(rec_page), &rec_props, &rec_ctx).unwrap();
+  assert_eq!(rec_direct, "(2(10))(10)");
+
+  let rec_svc = TemplateService::new();
+  rec_svc.register_template("components/rec.cordis", &format!("---\nimport Rec from \"./rec.cordis\"\n---\n{rec_src}")).unwrap();
+  rec_svc.register_template("pages/rec.cordis", &format!("---\nimport Rec from \"../components/rec.cordis\"\n---\n{rec_page}")).unwrap();
+  assert_eq!(rec_svc.render("pages/rec.cordis", &rec_props).unwrap().html, rec_direct);
+}
+
+#[test]
+fn vm_allocation_budget_enforced_for_fastval_str_and_makelist() {
+  // 1. FastVal::Str materialization in frontmatter charges allocation budget
+  let long_str = "x".repeat(512);
+  let tpl = compile(&format!("---\nconst s = \"{long_str}\";\n---\n{{s}}"));
+  let mut ctx = RenderContext::new();
+  ctx.limits = VmLimits { max_allocations: 128, ..VmLimits::default() };
+  let err = render_to_string(&tpl, &HashMap::new(), &ctx).expect_err("frontmatter string should exceed tight alloc budget");
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. }), "expected AllocationLimitExceeded, got {err:?}");
+
+  // 2. MakeList charges allocation budget before allocating Vec
+  let list_src = format!("{{[{}].length}}", (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+  let list_tpl = compile(&list_src);
+  let mut list_ctx = RenderContext::new();
+  list_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let err = render_to_string(&list_tpl, &HashMap::new(), &list_ctx).expect_err("MakeList should exceed tight alloc budget");
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. }), "expected AllocationLimitExceeded, got {err:?}");
+}
