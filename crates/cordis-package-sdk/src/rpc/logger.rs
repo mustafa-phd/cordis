@@ -19,8 +19,8 @@ const fn level_disc(level: LogLevel) -> u8 {
 
 #[inline]
 fn header_size(target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) -> usize {
-  let b = 1usize.saturating_add(lp_len(target.len())).saturating_add(lp_len(message.len())).saturating_add(varint_u64_len(total_fields as u64));
-  defaults.iter().fold(b, |a, (k, v)| a.saturating_add(lp_len(k.len())).saturating_add(lp_len(v.len())))
+  let base = 1usize.saturating_add(lp_len(target.len())).saturating_add(lp_len(message.len())).saturating_add(varint_u64_len(total_fields as u64));
+  defaults.iter().fold(base, |acc, (k, v)| acc.saturating_add(lp_len(k.len())).saturating_add(lp_len(v.len())))
 }
 
 #[inline]
@@ -129,7 +129,13 @@ macro_rules! logger_level_fns {
     $(pub fn $name(target: impl AsRef<str>, message: impl AsRef<str>) -> Result<(), String> { log_borrowed(LogLevel::$level, target.as_ref(), message.as_ref(), &[]) })*
   };
 }
-logger_level_fns! { error => Error; warn => Warn; info => Info; debug => Debug; trace => Trace; }
+logger_level_fns! {
+  error => Error;
+  warn => Warn;
+  info => Info;
+  debug => Debug;
+  trace => Trace;
+}
 
 macro_rules! logger_methods {
   ($($name:ident / $with_name:ident => $level:ident;)*) => {
@@ -196,5 +202,11 @@ impl Logger {
       }
     }
   }
-  logger_methods! { error / error_with => Error; warn / warn_with => Warn; info / info_with => Info; debug / debug_with => Debug; trace / trace_with => Trace; }
+  logger_methods! {
+    error / error_with => Error;
+    warn / warn_with => Warn;
+    info / info_with => Info;
+    debug / debug_with => Debug;
+    trace / trace_with => Trace;
+  }
 }

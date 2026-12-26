@@ -19,6 +19,24 @@ const FIELD_VAL_LUT: [u8; 256] = byte_lut!(|b| b == b'\t' || (b >= 0x20 && b != 
 const HOST_LUT: [u8; 256] =
   byte_lut!(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'%' | b':' | b'[' | b']'));
 
+#[inline]
+fn is_valid_port(bytes: &[u8]) -> bool {
+  if bytes.is_empty() {
+    return false;
+  }
+  let mut val = 0u32;
+  for &b in bytes {
+    if !b.is_ascii_digit() {
+      return false;
+    }
+    val = val * 10 + u32::from(b - b'0');
+    if val > u32::from(u16::MAX) {
+      return false;
+    }
+  }
+  true
+}
+
 /// Returns `true` if `bytes` is a valid non-empty HTTP `Host` / authority (`host [ ":" port ]`),
 /// rejecting empty values, control bytes, whitespace, non-ASCII bytes, forbidden delimiters
 /// (`/`, `?`, `#`, `@`), and malformed IPv6 brackets or port suffixes.
@@ -28,35 +46,27 @@ pub fn is_valid_http_host_bytes(bytes: &[u8]) -> bool {
   if first == b'[' {
     let mut i = 0;
     while i < tail.len() && tail[i] != b']' {
-      if tail[i] == b'[' || HOST_LUT[tail[i] as usize] == 0 {
-        return false;
-      }
       i += 1;
     }
     if i == 0 || i == tail.len() {
       return false;
     }
+    let inner = &tail[..i];
+    if core::str::from_utf8(inner).ok().and_then(|s| s.parse::<core::net::Ipv6Addr>().ok()).is_none() {
+      return false;
+    }
     let rest = &tail[i + 1..];
-    return rest.is_empty() || (rest[0] == b':' && rest.len() > 1 && rest[1..].iter().all(u8::is_ascii_digit));
+    return rest.is_empty() || (rest[0] == b':' && is_valid_port(&rest[1..]));
   }
-  let mut in_port = false;
-  let mut port_digits = false;
   for (i, &b) in bytes.iter().enumerate() {
-    if in_port {
-      if !b.is_ascii_digit() {
-        return false;
-      }
-      port_digits = true;
-    } else if b == b':' {
-      if i == 0 {
-        return false;
-      }
-      in_port = true;
-    } else if b == b'[' || b == b']' || HOST_LUT[b as usize] == 0 {
+    if b == b':' {
+      return i > 0 && is_valid_port(&bytes[i + 1..]);
+    }
+    if b == b'[' || b == b']' || HOST_LUT[b as usize] == 0 {
       return false;
     }
   }
-  !in_port || port_digits
+  true
 }
 
 /// Returns `true` if `s` is a valid non-empty HTTP `Host` / authority (`host [ ":" port ]`).

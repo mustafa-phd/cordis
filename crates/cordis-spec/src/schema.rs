@@ -27,14 +27,35 @@ macro_rules! string_formats {
   ($($v:ident => $s:literal),+ $(,)?) => {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
-    pub enum StringFormat { $($v,)+ }
+    pub enum StringFormat {
+      $($v,)+
+    }
     impl StringFormat {
-      pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s,)+ } }
-      pub fn from_name(name: &str) -> Option<Self> { match name { $($s => Some(Self::$v),)+ _ => None } }
+      pub const fn as_str(self) -> &'static str {
+        match self {
+          $(Self::$v => $s,)+
+        }
+      }
+      pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+          $($s => Some(Self::$v),)+
+          _ => None,
+        }
+      }
     }
   };
 }
-string_formats!(Email => "email", Uri => "uri", Uuid => "uuid", DateTime => "date-time", Date => "date", Ipv4 => "ipv4", Ipv6 => "ipv6", Hostname => "hostname");
+
+string_formats!(
+  Email => "email",
+  Uri => "uri",
+  Uuid => "uuid",
+  DateTime => "date-time",
+  Date => "date",
+  Ipv4 => "ipv4",
+  Ipv6 => "ipv6",
+  Hostname => "hostname",
+);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TupleRest {
@@ -146,22 +167,18 @@ pub struct Field {
   #[serde(default)]
   pub description: Option<String>,
 }
-macro_rules! opt_setters {
-  ($($m:ident($a:ident: $t:ty) => $f:ident $(.$c:ident())?;)+) => { $(pub fn $m(mut self, $a: $t) -> Self { self.$f = Some($a $(.$c())?); self })+ };
-  (val $($m:ident($a:ident: $t:ty) => $f:ident;)+) => { $(pub fn $m(mut self, $a: $t) -> Self { self.$f = $a; self })+ };
-  (rest $field:ident: $ty:ident; $closed:ident, $open:ident, $schema:ident) => {
-    pub fn $closed(mut self) -> Self { self.$field = $ty::Closed; self }
-    pub fn $open(mut self) -> Self { self.$field = $ty::Open; self }
-    pub fn $schema(mut self, s: SchemaType) -> Self { self.$field = $ty::Schema(Box::new(s)); self }
-  };
-  (last $($m:ident($a:ident: $t:ty) => $f:ident $(.$c:ident())?;)+) => {
-    $(pub fn $m(mut self, $a: $t) -> Self { if let Some(f) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) { f.$f = Some($a $(.$c())?); } self })+
-  };
-  (fns $($f:item)+) => { $($f)+ };
-}
 impl Field {
-  opt_setters!(fns pub fn new(schema: SchemaType, required: bool) -> Self { Self { schema, required, default: None, description: None } });
-  opt_setters! { with_default(default: ConfigValue) => default; with_description(description: impl Into<String>) => description.into(); }
+  pub fn new(schema: SchemaType, required: bool) -> Self {
+    Self { schema, required, default: None, description: None }
+  }
+  pub fn with_default(mut self, default: ConfigValue) -> Self {
+    self.default = Some(default);
+    self
+  }
+  pub fn with_description(mut self, description: impl Into<String>) -> Self {
+    self.description = Some(description.into());
+    self
+  }
 }
 impl Serialize for Field {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -188,9 +205,21 @@ pub struct ArrayBuilder {
   unique_items: bool,
 }
 impl ArrayBuilder {
-  opt_setters!(min_items(min: usize) => min_items; max_items(max: usize) => max_items;);
-  opt_setters!(val unique_items(unique: bool) => unique_items;);
-  opt_setters!(fns pub fn build(self) -> SchemaType { SchemaType::Array { items: Box::new(self.items), max_items: self.max_items, min_items: self.min_items, unique_items: self.unique_items } });
+  pub fn min_items(mut self, min: usize) -> Self {
+    self.min_items = Some(min);
+    self
+  }
+  pub fn max_items(mut self, max: usize) -> Self {
+    self.max_items = Some(max);
+    self
+  }
+  pub fn unique_items(mut self, unique: bool) -> Self {
+    self.unique_items = unique;
+    self
+  }
+  pub fn build(self) -> SchemaType {
+    SchemaType::Array { items: Box::new(self.items), max_items: self.max_items, min_items: self.min_items, unique_items: self.unique_items }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -201,11 +230,35 @@ pub struct TupleBuilder {
   max_items: Option<usize>,
   unique_items: bool,
 }
+
 impl TupleBuilder {
-  opt_setters!(rest rest: TupleRest; closed, open, rest);
-  opt_setters!(min_items(min: usize) => min_items; max_items(max: usize) => max_items;);
-  opt_setters!(val unique_items(unique: bool) => unique_items;);
-  opt_setters!(fns pub fn build(self) -> SchemaType { SchemaType::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items } });
+  pub fn closed(mut self) -> Self {
+    self.rest = TupleRest::Closed;
+    self
+  }
+  pub fn open(mut self) -> Self {
+    self.rest = TupleRest::Open;
+    self
+  }
+  pub fn rest(mut self, schema: SchemaType) -> Self {
+    self.rest = TupleRest::Schema(Box::new(schema));
+    self
+  }
+  pub fn min_items(mut self, min: usize) -> Self {
+    self.min_items = Some(min);
+    self
+  }
+  pub fn max_items(mut self, max: usize) -> Self {
+    self.max_items = Some(max);
+    self
+  }
+  pub fn unique_items(mut self, unique: bool) -> Self {
+    self.unique_items = unique;
+    self
+  }
+  pub fn build(self) -> SchemaType {
+    SchemaType::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -216,86 +269,226 @@ pub struct ObjectBuilder {
   max_properties: Option<usize>,
   last: Option<String>,
 }
+
 impl ObjectBuilder {
   pub fn field(mut self, name: &str, schema: SchemaType, required: bool) -> Self {
     self.fields.insert(name.into(), Field::new(schema, required));
     self.last = Some(name.into());
     self
   }
-  opt_setters!(last with_default(default: ConfigValue) => default; with_description(description: impl Into<String>) => description.into(););
-  opt_setters!(rest additional: ObjectAdditional; strict, lenient, catchall);
-  opt_setters!(min_properties(min: usize) => min_properties; max_properties(max: usize) => max_properties;);
-  opt_setters! { fns
-    pub fn required_field(self, name: &str, schema: SchemaType) -> Self { self.field(name, schema, true) }
-    pub fn optional_field(self, name: &str, schema: SchemaType) -> Self { self.field(name, schema, false) }
-    pub fn field_with_default(self, name: &str, schema: SchemaType, default: ConfigValue) -> Self { self.field(name, schema, false).with_default(default) }
-    pub fn build(self) -> SchemaType { SchemaType::Object { fields: self.fields, additional: self.additional, min_properties: self.min_properties, max_properties: self.max_properties } }
+  pub fn with_default(mut self, default: ConfigValue) -> Self {
+    if let Some(f) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) {
+      f.default = Some(default);
+    }
+    self
+  }
+  pub fn with_description(mut self, description: impl Into<String>) -> Self {
+    if let Some(f) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) {
+      f.description = Some(description.into());
+    }
+    self
+  }
+  pub fn strict(mut self) -> Self {
+    self.additional = ObjectAdditional::Closed;
+    self
+  }
+  pub fn lenient(mut self) -> Self {
+    self.additional = ObjectAdditional::Open;
+    self
+  }
+  pub fn catchall(mut self, schema: SchemaType) -> Self {
+    self.additional = ObjectAdditional::Schema(Box::new(schema));
+    self
+  }
+  pub fn min_properties(mut self, min: usize) -> Self {
+    self.min_properties = Some(min);
+    self
+  }
+  pub fn max_properties(mut self, max: usize) -> Self {
+    self.max_properties = Some(max);
+    self
+  }
+  pub fn required_field(self, name: &str, schema: SchemaType) -> Self {
+    self.field(name, schema, true)
+  }
+  pub fn optional_field(self, name: &str, schema: SchemaType) -> Self {
+    self.field(name, schema, false)
+  }
+  pub fn field_with_default(self, name: &str, schema: SchemaType, default: ConfigValue) -> Self {
+    self.field(name, schema, false).with_default(default)
+  }
+  pub fn build(self) -> SchemaType {
+    SchemaType::Object { fields: self.fields, additional: self.additional, min_properties: self.min_properties, max_properties: self.max_properties }
   }
 }
 
-macro_rules! schema_ctors {
-  ($(const $m:ident($($a:ident: $t:ty),*) -> $r:ty => $e:expr;)+) => { $(pub const fn $m($($a: $t),*) -> $r { $e })+ };
-  ($($m:ident($($a:ident: $t:ty),*) -> $r:ty => $e:expr;)+) => { $(pub fn $m($($a: $t),*) -> $r { $e })+ };
-  (opt $($m:ident($t:ty) => $($v:ident.$f:ident)|+;)+) => { $(pub fn $m(mut self, val: $t) -> Self { match &mut self { $(Self::$v { $f, .. } => *$f = Some(val),)+ _ => {} } self })+ };
-}
 impl SchemaType {
-  schema_ctors! {
-    const boolean() -> Self => Self::Boolean;
-    const string() -> Self => Self::String { min_len: None, max_len: None, one_of: None, format: None };
-    const string_format(format: StringFormat) -> Self => Self::String { min_len: None, max_len: None, one_of: None, format: Some(format) };
-    const number() -> Self => Self::Number { min: None, max: None, integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None };
-    const integer() -> Self => Self::Integer { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: None };
-    const integer_range(min: Option<i64>, max: Option<i64>) -> Self => Self::Integer { min, max, exclusive_min: None, exclusive_max: None, multiple_of: None };
-    const number_range(min: Option<f64>, max: Option<f64>) -> Self => Self::Number { min, max, integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None };
-    const integer_exclusive_range(exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self => Self::Integer { min: None, max: None, exclusive_min, exclusive_max, multiple_of: None };
-    const number_exclusive_range(exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self => Self::Number { min: None, max: None, integer: false, exclusive_min, exclusive_max, multiple_of: None };
+  pub const fn boolean() -> Self {
+    Self::Boolean
   }
-  schema_ctors! {
-    array(items: SchemaType) -> ArrayBuilder => ArrayBuilder { items, max_items: None, min_items: None, unique_items: false };
-    map(values: SchemaType) -> Self => Self::Map { values: Box::new(values), min_properties: None, max_properties: None };
-    object() -> ObjectBuilder => ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, last: None };
-    tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder => TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, min_items: None, max_items: None, unique_items: false };
-    one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self => Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None };
-    literal(value: impl Into<ConfigValue>) -> Self => Self::Const(value.into());
-    enum_values(values: impl IntoIterator<Item = impl Into<ConfigValue>>) -> Self => Self::Enum(values.into_iter().map(Into::into).collect());
-    union(variants: impl Into<Vec<SchemaType>>) -> Self => Self::Union { variants: variants.into() };
-    all_of(variants: impl Into<Vec<SchemaType>>) -> Self => Self::AllOf { variants: variants.into() };
-    optional(self: Self) -> Self => Self::Optional { inner: Box::new(self) };
-    partial(self: Self) -> Self => self.set_required(false);
-    required(self: Self) -> Self => self.set_required(true);
+  pub const fn string() -> Self {
+    Self::String { min_len: None, max_len: None, one_of: None, format: None }
   }
-  schema_ctors! {
-    opt
-    with_format(StringFormat) => String.format;
-    exclusive_min_f64(f64) => Number.exclusive_min;
-    exclusive_max_f64(f64) => Number.exclusive_max;
-    multiple_of_f64(f64) => Number.multiple_of;
-    exclusive_min_i64(i64) => Integer.exclusive_min;
-    exclusive_max_i64(i64) => Integer.exclusive_max;
-    multiple_of_i64(i64) => Integer.multiple_of;
-    min_properties(usize) => Object.min_properties | Map.min_properties;
-    max_properties(usize) => Object.max_properties | Map.max_properties;
+  pub const fn string_format(format: StringFormat) -> Self {
+    Self::String { min_len: None, max_len: None, one_of: None, format: Some(format) }
   }
-  opt_setters! { fns
-    pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self { if let Self::Object { fields, .. } = &mut self { fields.extend(extra.into_iter().map(|(k, f)| (k.into(), f))); } self }
-    pub fn merge(mut self, other: Self) -> Self {
-      if let (Self::Object { fields, additional, min_properties, max_properties }, Self::Object { fields: rhs, additional: ra, min_properties: rmin, max_properties: rmax }) = (&mut self, other) {
-        fields.extend(rhs); (*additional, *min_properties, *max_properties) = (ra, rmin.or(*min_properties), rmax.or(*max_properties));
-      }
-      self
+  pub const fn number() -> Self {
+    Self::Number { min: None, max: None, integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None }
+  }
+  pub const fn integer() -> Self {
+    Self::Integer { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: None }
+  }
+  pub const fn integer_range(min: Option<i64>, max: Option<i64>) -> Self {
+    Self::Integer { min, max, exclusive_min: None, exclusive_max: None, multiple_of: None }
+  }
+  pub const fn number_range(min: Option<f64>, max: Option<f64>) -> Self {
+    Self::Number { min, max, integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None }
+  }
+  pub const fn integer_exclusive_range(exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self {
+    Self::Integer { min: None, max: None, exclusive_min, exclusive_max, multiple_of: None }
+  }
+  pub const fn number_exclusive_range(exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self {
+    Self::Number { min: None, max: None, integer: false, exclusive_min, exclusive_max, multiple_of: None }
+  }
+  pub fn array(items: SchemaType) -> ArrayBuilder {
+    ArrayBuilder { items, max_items: None, min_items: None, unique_items: false }
+  }
+  pub fn map(values: SchemaType) -> Self {
+    Self::Map { values: Box::new(values), min_properties: None, max_properties: None }
+  }
+  pub fn object() -> ObjectBuilder {
+    ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, last: None }
+  }
+  pub fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder {
+    TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, min_items: None, max_items: None, unique_items: false }
+  }
+  pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None }
+  }
+  pub fn literal(value: impl Into<ConfigValue>) -> Self {
+    Self::Const(value.into())
+  }
+  pub fn enum_values(values: impl IntoIterator<Item = impl Into<ConfigValue>>) -> Self {
+    Self::Enum(values.into_iter().map(Into::into).collect())
+  }
+  pub fn union(variants: impl Into<Vec<SchemaType>>) -> Self {
+    Self::Union { variants: variants.into() }
+  }
+  pub fn all_of(variants: impl Into<Vec<SchemaType>>) -> Self {
+    Self::AllOf { variants: variants.into() }
+  }
+  pub fn optional(self) -> Self {
+    Self::Optional { inner: Box::new(self) }
+  }
+  pub fn partial(self) -> Self {
+    self.set_required(false)
+  }
+  pub fn required(self) -> Self {
+    self.set_required(true)
+  }
+  pub fn with_format(mut self, val: StringFormat) -> Self {
+    if let Self::String { format, .. } = &mut self {
+      *format = Some(val);
     }
-    pub fn pick(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-      if let Self::Object { fields, .. } = &mut self { let keep: Vec<_> = keys.into_iter().collect(); let set: HashSet<&str> = keep.iter().map(AsRef::as_ref).collect(); fields.retain(|k, _| set.contains(k.as_str())); }
-      self
+    self
+  }
+  pub fn exclusive_min_f64(mut self, val: f64) -> Self {
+    if let Self::Number { exclusive_min, .. } = &mut self {
+      *exclusive_min = Some(val);
     }
-    pub fn omit(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self { if let Self::Object { fields, .. } = &mut self { keys.into_iter().for_each(|k| _ = fields.remove(k.as_ref())); } self }
-    fn set_required(mut self, req: bool) -> Self { if let Self::Object { fields, .. } = &mut self { fields.values_mut().for_each(|f| f.required = req); } self }
-    pub fn name(&self) -> &'static str {
-      match self {
-        Self::Boolean => "boolean", Self::Number { .. } | Self::Integer { .. } => "number", Self::String { .. } => "string", Self::Array { .. } | Self::Tuple { .. } => "array",
-        Self::Object { .. } => "object", Self::Union { .. } => "union", Self::OneOf { .. } => "oneOf", Self::AllOf { .. } => "allOf",
-        Self::Optional { .. } => "optional", Self::Map { .. } => "map", Self::Const(_) => "const", Self::Enum(_) => "enum",
-      }
+    self
+  }
+  pub fn exclusive_max_f64(mut self, val: f64) -> Self {
+    if let Self::Number { exclusive_max, .. } = &mut self {
+      *exclusive_max = Some(val);
+    }
+    self
+  }
+  pub fn multiple_of_f64(mut self, val: f64) -> Self {
+    if let Self::Number { multiple_of, .. } = &mut self {
+      *multiple_of = Some(val);
+    }
+    self
+  }
+  pub fn exclusive_min_i64(mut self, val: i64) -> Self {
+    if let Self::Integer { exclusive_min, .. } = &mut self {
+      *exclusive_min = Some(val);
+    }
+    self
+  }
+  pub fn exclusive_max_i64(mut self, val: i64) -> Self {
+    if let Self::Integer { exclusive_max, .. } = &mut self {
+      *exclusive_max = Some(val);
+    }
+    self
+  }
+  pub fn multiple_of_i64(mut self, val: i64) -> Self {
+    if let Self::Integer { multiple_of, .. } = &mut self {
+      *multiple_of = Some(val);
+    }
+    self
+  }
+  pub fn min_properties(mut self, val: usize) -> Self {
+    match &mut self {
+      Self::Object { min_properties, .. } | Self::Map { min_properties, .. } => *min_properties = Some(val),
+      _ => {}
+    }
+    self
+  }
+  pub fn max_properties(mut self, val: usize) -> Self {
+    match &mut self {
+      Self::Object { max_properties, .. } | Self::Map { max_properties, .. } => *max_properties = Some(val),
+      _ => {}
+    }
+    self
+  }
+  pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
+    if let Self::Object { fields, .. } = &mut self {
+      fields.extend(extra.into_iter().map(|(k, f)| (k.into(), f)));
+    }
+    self
+  }
+  pub fn merge(mut self, other: Self) -> Self {
+    if let (Self::Object { fields, additional, min_properties, max_properties }, Self::Object { fields: rhs, additional: ra, min_properties: rmin, max_properties: rmax }) = (&mut self, other) {
+      fields.extend(rhs);
+      (*additional, *min_properties, *max_properties) = (ra, rmin.or(*min_properties), rmax.or(*max_properties));
+    }
+    self
+  }
+  pub fn pick(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+    if let Self::Object { fields, .. } = &mut self {
+      let keep: Vec<_> = keys.into_iter().collect();
+      let set: HashSet<&str> = keep.iter().map(AsRef::as_ref).collect();
+      fields.retain(|k, _| set.contains(k.as_str()));
+    }
+    self
+  }
+  pub fn omit(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+    if let Self::Object { fields, .. } = &mut self {
+      keys.into_iter().for_each(|k| _ = fields.remove(k.as_ref()));
+    }
+    self
+  }
+  fn set_required(mut self, req: bool) -> Self {
+    if let Self::Object { fields, .. } = &mut self {
+      fields.values_mut().for_each(|f| f.required = req);
+    }
+    self
+  }
+  pub fn name(&self) -> &'static str {
+    match self {
+      Self::Boolean => "boolean",
+      Self::Number { .. } | Self::Integer { .. } => "number",
+      Self::String { .. } => "string",
+      Self::Array { .. } | Self::Tuple { .. } => "array",
+      Self::Object { .. } => "object",
+      Self::Union { .. } => "union",
+      Self::OneOf { .. } => "oneOf",
+      Self::AllOf { .. } => "allOf",
+      Self::Optional { .. } => "optional",
+      Self::Map { .. } => "map",
+      Self::Const(_) => "const",
+      Self::Enum(_) => "enum",
     }
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
@@ -441,13 +634,24 @@ impl SchemaType {
     }
   }
 }
-opt_setters! { fns
-  fn small_obj<const N: usize>(e: [(&str, ConfigValue); N]) -> ConfigValue { ConfigValue::Object(ConfigObject::from_small_array(e.map(|(k, v)| (k.into(), v)))) }
-  fn build_obj_props(fields: &BTreeMap<String, Field>, depth: usize) -> (ConfigValue, Vec<ConfigValue>) {
-    let mut req = Vec::with_capacity(fields.len());
-    let mut mk = |(n, f): (&String, &Field)| { if f.required { req.push(ConfigValue::String(n.clone())); } (n.clone(), f.schema.build_json_schema_node(depth + 1, f.description.as_ref(), f.default.as_ref())) };
-    let obj = if fields.len() <= 8 { ConfigObject::from_small_iter(fields.iter().map(&mut mk)) } else { ConfigObject::from_unique_entries(fields.iter().map(&mut mk).collect()) };
-    (ConfigValue::Object(obj), req)
+fn small_obj<const N: usize>(e: [(&str, ConfigValue); N]) -> ConfigValue {
+  ConfigValue::Object(ConfigObject::from_small_array(e.map(|(k, v)| (k.into(), v))))
+}
+
+fn build_obj_props(fields: &BTreeMap<String, Field>, depth: usize) -> (ConfigValue, Vec<ConfigValue>) {
+  let mut req = Vec::with_capacity(fields.len());
+  let mut mk = |(n, f): (&String, &Field)| {
+    if f.required {
+      req.push(ConfigValue::String(n.clone()));
+    }
+    (n.clone(), f.schema.build_json_schema_node(depth + 1, f.description.as_ref(), f.default.as_ref()))
+  };
+  let obj = if fields.len() <= 8 { ConfigObject::from_small_iter(fields.iter().map(&mut mk)) } else { ConfigObject::from_unique_entries(fields.iter().map(&mut mk).collect()) };
+  (ConfigValue::Object(obj), req)
+}
+
+fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: Option<ConfigValue>) {
+  if let Some(v) = v {
+    out.push((k.into(), v));
   }
-  fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: Option<ConfigValue>) { if let Some(v) = v { out.push((k.into(), v)); } }
 }

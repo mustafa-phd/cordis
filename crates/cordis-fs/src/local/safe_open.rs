@@ -195,37 +195,44 @@ pub fn open_dir_step(dir: &CapDir, name: &OsStr, for_hop: bool) -> io::Result<Ca
     Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"))
   }
 }
+pub(super) fn step_or_create_dir(cur: &CapDir, comp: &OsStr, create: Option<Option<u32>>) -> io::Result<CapDir> {
+  match open_dir_step(cur, comp, false) {
+    Ok(next) => Ok(next),
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+      let Some(mode_opt) = create else { return Err(e) };
+      #[cfg(unix)]
+      let res = {
+        use cap_std::fs::DirBuilderExt as _;
+        let mut b = cap_std::fs::DirBuilder::new();
+        if let Some(m) = mode_opt {
+          b.mode(m & 0o7777);
+        }
+        cur.create_dir_with(comp, &b)
+      };
+      #[cfg(not(unix))]
+      let res = {
+        let _ = mode_opt;
+        cur.create_dir(comp)
+      };
+      if let Err(ce) = res
+        && ce.kind() != io::ErrorKind::AlreadyExists
+      {
+        return Err(ce);
+      }
+      open_dir_step(cur, comp, false)
+    }
+    Err(e) => Err(e),
+  }
+}
 pub fn walk_dirs_nofollow(mut cur: CapDir, comps: &[&OsStr], create: Option<Option<u32>>) -> io::Result<CapDir> {
   for &comp in comps {
-    cur = match open_dir_step(&cur, comp, false) {
-      Ok(next) => next,
-      Err(e) if e.kind() == io::ErrorKind::NotFound => {
-        let Some(mode_opt) = create else { return Err(e) };
-        #[cfg(unix)]
-        let res = {
-          use cap_std::fs::DirBuilderExt as _;
-          let mut b = cap_std::fs::DirBuilder::new();
-          if let Some(m) = mode_opt {
-            b.mode(m & 0o7777);
-          }
-          cur.create_dir_with(comp, &b)
-        };
-        #[cfg(not(unix))]
-        let res = {
-          let _ = mode_opt;
-          cur.create_dir(comp)
-        };
-        if let Err(ce) = res
-          && ce.kind() != io::ErrorKind::AlreadyExists
-        {
-          return Err(ce);
-        }
-        open_dir_step(&cur, comp, false)?
-      }
-      Err(e) => return Err(e),
-    };
+    cur = step_or_create_dir(&cur, comp, create)?;
   }
   Ok(cur)
+}
+pub(super) fn walk_dirs_nofollow_ref(dir: &CapDir, comps: &[&OsStr], create: Option<Option<u32>>) -> io::Result<Option<CapDir>> {
+  let Some((&first, rest)) = comps.split_first() else { return Ok(None) };
+  walk_dirs_nofollow(step_or_create_dir(dir, first, create)?, rest, create).map(Some)
 }
 pub fn open_leaf_nofollow_in_dir(dir: &CapDir, name: &OsStr, opts: SafeOpenOptions) -> io::Result<File> {
   if !cfg!(any(unix, windows)) {

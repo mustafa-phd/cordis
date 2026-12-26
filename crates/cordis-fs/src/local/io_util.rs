@@ -44,13 +44,8 @@ pub(super) fn classify_io(err: &io::Error, op: Op) -> FsErrorCode {
   }
   match err.kind() {
     K::NotFound => C::NotFound,
-    K::AlreadyExists => {
-      if op == Op::DirMut {
-        C::DirectoryNotEmpty
-      } else {
-        C::AlreadyExists
-      }
-    }
+    K::AlreadyExists if op == Op::DirMut => C::DirectoryNotEmpty,
+    K::AlreadyExists => C::AlreadyExists,
     K::NotADirectory => C::NotADirectory,
     K::IsADirectory => C::IsADirectory,
     K::DirectoryNotEmpty => C::DirectoryNotEmpty,

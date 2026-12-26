@@ -163,9 +163,21 @@ pub fn on_dispose<F: FnOnce() + Send + 'static>(cb: F) {
   with_state(|s| s.disposers.push(Box::new(cb)));
 }
 macro_rules! host_log_fns {
-  ($($name:ident => $level:ident;)*) => { $(pub fn $name(message: &str) { log(HostLogLevel::$level, message); })* };
+  ($($name:ident => $level:ident;)*) => {
+    $(
+      pub fn $name(message: &str) {
+        log(HostLogLevel::$level, message);
+      }
+    )*
+  };
 }
-host_log_fns! { trace => Trace; debug => Debug; info => Info; warn => Warn; error => Error; }
+host_log_fns! {
+  trace => Trace;
+  debug => Debug;
+  info => Info;
+  warn => Warn;
+  error => Error;
+}
 
 pub fn on_raw<F: FnMut(&[u8]) -> Result<(), String> + Send + 'static>(topic: &str, handler: F) -> Result<(), GuestError> {
   host::subscribe(topic).map_err(GuestError::Host)?;

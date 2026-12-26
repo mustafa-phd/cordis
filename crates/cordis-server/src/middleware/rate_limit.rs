@@ -72,228 +72,130 @@ struct Shard<K> {
   head_exp: Option<Instant>,
 }
 impl<K: Eq + Hash + Clone> Shard<K> {
-  fn new(cap: usize) -> Self {
-    Self { cap: cap.min((u32::MAX - 1) as usize), len: 0, table: Vec::new(), slots: Vec::new(), free_head: NONE, lists: [List::EMPTY; 3], head_exp: None }
-  }
-  #[inline]
-  fn entry_mut(&mut self, idx: u32) -> Option<&mut Entry<K>> {
-    match self.slots.get_mut(idx as usize)? {
-      Slot::Occupied(e) => Some(e),
-      Slot::Free { .. } => None,
-    }
-  }
-  #[inline]
-  fn sync_head_exp(&mut self) {
-    let head = self.lists[LIST_EXP].head;
-    self.head_exp = (head != NONE).then(|| if let Some(Slot::Occupied(e)) = self.slots.get(head as usize) { Some(e.exp) } else { None }).flatten();
-  }
-  #[inline]
-  fn table_insert_into(table: &mut [u32], hash: u64, slot_idx: u32) {
-    let mask = table.len() - 1;
-    let mut pos = ((hash >> 4) as usize) & mask;
-    while table[pos] != NONE {
-      pos = (pos + 1) & mask;
-    }
-    table[pos] = slot_idx;
-  }
-  #[inline]
-  fn table_find<Q: Eq + ?Sized>(&self, hash: u64, key: &Q) -> Option<u32>
-  where
-    K: Borrow<Q>,
-  {
-    let tlen = self.table.len();
-    if tlen == 0 {
-      return None;
-    }
-    let (mask, mut pos) = (tlen - 1, ((hash >> 4) as usize) & (tlen - 1));
-    loop {
-      let slot_idx = self.table[pos];
-      if slot_idx == NONE {
-        return None;
-      }
-      if let Some(Slot::Occupied(e)) = self.slots.get(slot_idx as usize)
-        && e.hash == hash
-        && e.key.borrow() == key
-      {
-        return Some(slot_idx);
-      }
-      pos = (pos + 1) & mask;
-    }
-  }
-  fn table_remove(&mut self, hash: u64, slot_idx: u32) {
-    let tlen = self.table.len();
-    if tlen == 0 {
-      return;
-    }
-    let (mask, mut pos) = (tlen - 1, ((hash >> 4) as usize) & (tlen - 1));
-    while self.table[pos] != NONE {
-      if self.table[pos] == slot_idx {
-        let (mut hole, mut cur) = (pos, (pos + 1) & mask);
-        while self.table[cur] != NONE {
-          let cur_slot = self.table[cur];
-          let Some(Slot::Occupied(e)) = self.slots.get(cur_slot as usize) else { break };
-          let home = ((e.hash >> 4) as usize) & mask;
-          if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
-            self.table[hole] = cur_slot;
-            hole = cur;
-          }
-          cur = (cur + 1) & mask;
-        }
-        self.table[hole] = NONE;
-        return;
-      }
-      pos = (pos + 1) & mask;
-    }
-  }
-  fn push_list(&mut self, list_idx: usize, link: usize, idx: u32) {
-    let tail = self.lists[list_idx].tail;
-    if let Some(e) = self.entry_mut(idx) {
-      e.links[link] = (tail, NONE);
-    }
-    if tail != NONE {
-      if let Some(te) = self.entry_mut(tail) {
-        te.links[link].1 = idx;
-      }
-    } else {
-      self.lists[list_idx].head = idx;
-    }
-    self.lists[list_idx].tail = idx;
-  }
-  fn unlink_list(&mut self, list_idx: usize, link: usize, idx: u32) {
-    let Some(e) = self.entry_mut(idx) else { return };
-    let (prev, next) = std::mem::replace(&mut e.links[link], (NONE, NONE));
-    if prev != NONE {
-      if let Some(pe) = self.entry_mut(prev) {
-        pe.links[link].1 = next;
-      }
-    } else {
-      self.lists[list_idx].head = next;
-    }
-    if next != NONE {
-      if let Some(ne) = self.entry_mut(next) {
-        ne.links[link].0 = prev;
-      }
-    } else {
-      self.lists[list_idx].tail = prev;
-    }
-  }
-  fn unlink_both(&mut self, idx: u32) {
-    if let Some(e) = self.entry_mut(idx) {
-      let li = usize::from(e.throttled);
+  cordis_http::fwd_methods! {
+    fn new(cap: usize) -> Self => Self { cap: cap.min((u32::MAX - 1) as usize), len: 0, table: Vec::new(), slots: Vec::new(), free_head: NONE, lists: [List::EMPTY; 3], head_exp: None };
+    #[inline] fn entry_mut(&mut self, idx: u32) -> Option<&mut Entry<K>> => match self.slots.get_mut(idx as usize)? { Slot::Occupied(e) => Some(e), Slot::Free { .. } => None };
+    #[inline] fn sync_head_exp(&mut self) => { let h = self.lists[LIST_EXP].head; self.head_exp = (h != NONE).then(|| if let Some(Slot::Occupied(e)) = self.slots.get(h as usize) { Some(e.exp) } else { None }).flatten(); };
+    #[inline] fn table_insert_into(table: &mut [u32], hash: u64, slot_idx: u32) => { let mask = table.len() - 1; let mut pos = ((hash >> 4) as usize) & mask; while table[pos] != NONE { pos = (pos + 1) & mask; } table[pos] = slot_idx; };
+    fn unlink_both(&mut self, idx: u32) -> Option<u64> => {
+      let (li, hash) = match self.slots.get(idx as usize)? { Slot::Occupied(e) => (usize::from(e.throttled), e.hash), Slot::Free { .. } => return None };
       self.unlink_list(li, LINK_STATE, idx);
-    }
-    let was_head = self.lists[LIST_EXP].head == idx;
-    self.unlink_list(LIST_EXP, LINK_EXP, idx);
-    if was_head {
-      self.sync_head_exp();
-    }
-  }
-  #[inline]
-  fn pop_expired(&mut self, now: Instant, limit: usize) -> usize {
-    if self.head_exp.is_none_or(|e| now < e) {
-      return 0;
-    }
-    let mut popped = 0;
-    while popped < limit {
-      let idx = self.lists[LIST_EXP].head;
-      let Some(Slot::Occupied(e)) = (idx != NONE).then(|| self.slots.get(idx as usize)).flatten() else { break };
-      if now < e.exp {
-        break;
-      }
-      self.unlink_both(idx);
-      if let Slot::Occupied(entry) = std::mem::replace(&mut self.slots[idx as usize], Slot::Free { next: self.free_head }) {
-        self.free_head = idx;
-        self.table_remove(entry.hash, idx);
-        self.len = self.len.saturating_sub(1);
-      }
-      popped += 1;
-    }
-    popped
-  }
-  #[inline]
-  fn finalize_window(&mut self, idx: u32, now: Instant, max: u64, exp: Instant) -> RateLimitResult {
-    let (allowed, cnt) = (max > 0, u64::from(max > 0));
-    if let Some(e) = self.entry_mut(idx) {
-      e.throttled = cnt >= max;
-    }
-    self.push_list(usize::from(cnt >= max), LINK_STATE, idx);
-    let was_empty = self.lists[LIST_EXP].head == NONE;
-    self.push_list(LIST_EXP, LINK_EXP, idx);
-    if was_empty {
-      self.sync_head_exp();
-    }
-    RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
-  }
-  #[inline]
-  fn check<L: RateLimitLookup<K>>(&mut self, hash: u64, lookup: L, now: Instant, max: u64, win: Duration) -> RateLimitResult
-  where
-    K: Borrow<L::Key>,
-  {
-    self.pop_expired(now, MAX_EXPIRED_POPS_PER_CHECK);
-    if let Some(idx) = self.table_find(hash, lookup.as_lookup())
-      && let Some(e) = self.entry_mut(idx)
-    {
-      if now >= e.exp {
-        self.unlink_both(idx);
-        let exp = now + win;
-        if let Some(e) = self.entry_mut(idx) {
-          (e.count, e.exp) = (u64::from(max > 0), exp);
-        }
-        return self.finalize_window(idx, now, max, exp);
-      }
-      let allowed = e.count < max;
-      e.count += u64::from(allowed);
-      let became_throttled = allowed && e.count == max && !e.throttled;
-      let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.count), reset_secs: e.exp.saturating_duration_since(now).as_secs().max(1) };
-      if became_throttled {
-        self.unlink_list(LIST_ACTIVE, LINK_STATE, idx);
-        if let Some(e) = self.entry_mut(idx) {
-          e.throttled = true;
-        }
-        self.push_list(LIST_THROTTLED, LINK_STATE, idx);
-      }
-      return res;
-    }
-    let (exp, cnt) = (now + win, u64::from(max > 0));
-    let entry = Entry { hash, count: cnt, exp, throttled: cnt >= max, links: [(NONE, NONE); 2], key: lookup.into_owned_key() };
-    if self.len >= self.cap && self.pop_expired(now, 1) == 0 {
-      let victim = if self.lists[LIST_ACTIVE].head != NONE { self.lists[LIST_ACTIVE].head } else { self.lists[LIST_THROTTLED].head };
-      if victim != NONE {
-        self.unlink_both(victim);
-        if let Some(Slot::Occupied(e)) = self.slots.get(victim as usize) {
-          let h = e.hash;
-          self.table_remove(h, victim);
-        }
-        self.slots[victim as usize] = Slot::Occupied(entry);
-        Self::table_insert_into(&mut self.table, hash, victim);
-        return self.finalize_window(victim, now, max, exp);
-      }
-    }
-    let idx = if self.free_head != NONE {
-      let idx = self.free_head;
-      if let Slot::Free { next } = self.slots[idx as usize] {
-        self.free_head = next;
-      }
-      self.slots[idx as usize] = Slot::Occupied(entry);
-      idx
-    } else {
-      let idx = self.slots.len() as u32;
-      self.slots.push(Slot::Occupied(entry));
-      idx
+      let was_head = self.lists[LIST_EXP].head == idx;
+      self.unlink_list(LIST_EXP, LINK_EXP, idx);
+      if was_head { self.sync_head_exp(); }
+      Some(hash)
     };
-    if self.table.is_empty() || (self.len + 1) * 10 >= self.table.len() * 7 {
-      let mut new_table = vec![NONE; if self.table.is_empty() { 16 } else { self.table.len() * 2 }];
-      for (i, slot) in self.slots.iter().enumerate() {
-        if let Slot::Occupied(e) = slot {
-          Self::table_insert_into(&mut new_table, e.hash, i as u32);
+    #[inline] fn finalize_window(&mut self, idx: u32, now: Instant, max: u64, exp: Instant, throttled: bool) -> RateLimitResult => {
+      let (allowed, cnt) = (max > 0, u64::from(max > 0));
+      self.push_list(usize::from(throttled), LINK_STATE, idx);
+      let was_empty = self.lists[LIST_EXP].head == NONE;
+      self.push_list(LIST_EXP, LINK_EXP, idx);
+      if was_empty { self.head_exp = Some(exp); }
+      RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
+    };
+    #[inline] fn table_find[Q: Eq + ?Sized](&self, hash: u64, key: &Q) -> Option<u32> where [K: Borrow<Q>] => {
+      let tlen = self.table.len();
+      if tlen == 0 { return None; }
+      let (mask, mut pos) = (tlen - 1, ((hash >> 4) as usize) & (tlen - 1));
+      loop {
+        let slot_idx = self.table[pos];
+        if slot_idx == NONE { return None; }
+        if let Some(Slot::Occupied(e)) = self.slots.get(slot_idx as usize) && e.hash == hash && e.key.borrow() == key { return Some(slot_idx); }
+        pos = (pos + 1) & mask;
+      }
+    };
+    fn table_remove(&mut self, hash: u64, slot_idx: u32) => {
+      let tlen = self.table.len();
+      if tlen == 0 { return; }
+      let (mask, mut pos) = (tlen - 1, ((hash >> 4) as usize) & (tlen - 1));
+      while self.table[pos] != NONE {
+        if self.table[pos] == slot_idx {
+          let (mut hole, mut cur) = (pos, (pos + 1) & mask);
+          while self.table[cur] != NONE {
+            let cur_slot = self.table[cur];
+            let Some(Slot::Occupied(e)) = self.slots.get(cur_slot as usize) else { break };
+            let home = ((e.hash >> 4) as usize) & mask;
+            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) { self.table[hole] = cur_slot; hole = cur; }
+            cur = (cur + 1) & mask;
+          }
+          self.table[hole] = NONE;
+          return;
+        }
+        pos = (pos + 1) & mask;
+      }
+    };
+    fn push_list(&mut self, list_idx: usize, link: usize, idx: u32) => {
+      let tail = self.lists[list_idx].tail;
+      if let Some(e) = self.entry_mut(idx) { e.links[link] = (tail, NONE); }
+      if tail != NONE { if let Some(te) = self.entry_mut(tail) { te.links[link].1 = idx; } } else { self.lists[list_idx].head = idx; }
+      self.lists[list_idx].tail = idx;
+    };
+    fn unlink_list(&mut self, list_idx: usize, link: usize, idx: u32) => {
+      let Some(e) = self.entry_mut(idx) else { return };
+      let (prev, next) = std::mem::replace(&mut e.links[link], (NONE, NONE));
+      if prev != NONE { if let Some(pe) = self.entry_mut(prev) { pe.links[link].1 = next; } } else { self.lists[list_idx].head = next; }
+      if next != NONE { if let Some(ne) = self.entry_mut(next) { ne.links[link].0 = prev; } } else { self.lists[list_idx].tail = prev; }
+    };
+    #[inline] fn pop_expired(&mut self, now: Instant, limit: usize) -> usize => {
+      if self.head_exp.is_none_or(|e| now < e) { return 0; }
+      let mut popped = 0;
+      while popped < limit {
+        let idx = self.lists[LIST_EXP].head;
+        let Some(Slot::Occupied(e)) = (idx != NONE).then(|| self.slots.get(idx as usize)).flatten() else { break };
+        if now < e.exp { break; }
+        self.unlink_both(idx);
+        if let Slot::Occupied(entry) = std::mem::replace(&mut self.slots[idx as usize], Slot::Free { next: self.free_head }) {
+          self.free_head = idx;
+          self.table_remove(entry.hash, idx);
+          self.len = self.len.saturating_sub(1);
+        }
+        popped += 1;
+      }
+      popped
+    };
+    #[inline] fn check[L: RateLimitLookup<K>](&mut self, hash: u64, lookup: L, now: Instant, max: u64, win: Duration) -> RateLimitResult where [K: Borrow<L::Key>] => {
+      if self.head_exp.is_some_and(|e| now >= e) { self.pop_expired(now, MAX_EXPIRED_POPS_PER_CHECK); }
+      if let Some(idx) = self.table_find(hash, lookup.as_lookup()) && let Some(Slot::Occupied(e)) = self.slots.get_mut(idx as usize) {
+        if now < e.exp {
+          let allowed = e.count < max;
+          e.count += u64::from(allowed);
+          let became_throttled = allowed && e.count == max && !e.throttled;
+          let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.count), reset_secs: e.exp.saturating_duration_since(now).as_secs().max(1) };
+          if became_throttled { e.throttled = true; self.unlink_list(LIST_ACTIVE, LINK_STATE, idx); self.push_list(LIST_THROTTLED, LINK_STATE, idx); }
+          return res;
+        }
+        self.unlink_both(idx);
+        let (exp, cnt) = (now + win, u64::from(max > 0));
+        let throttled = cnt >= max;
+        if let Some(Slot::Occupied(e)) = self.slots.get_mut(idx as usize) { (e.count, e.exp, e.throttled) = (cnt, exp, throttled); }
+        return self.finalize_window(idx, now, max, exp, throttled);
+      }
+      let (exp, cnt) = (now + win, u64::from(max > 0));
+      let throttled = cnt >= max;
+      let entry = Entry { hash, count: cnt, exp, throttled, links: [(NONE, NONE); 2], key: lookup.into_owned_key() };
+      if self.len >= self.cap && self.pop_expired(now, 1) == 0 {
+        let victim = if self.lists[LIST_ACTIVE].head != NONE { self.lists[LIST_ACTIVE].head } else { self.lists[LIST_THROTTLED].head };
+        if victim != NONE {
+          if let Some(old_hash) = self.unlink_both(victim) { self.table_remove(old_hash, victim); }
+          self.slots[victim as usize] = Slot::Occupied(entry);
+          Self::table_insert_into(&mut self.table, hash, victim);
+          return self.finalize_window(victim, now, max, exp, throttled);
         }
       }
-      self.table = new_table;
-    } else {
-      Self::table_insert_into(&mut self.table, hash, idx);
-    }
-    self.len += 1;
-    self.finalize_window(idx, now, max, exp)
+      let idx = if self.free_head != NONE {
+        let idx = self.free_head;
+        if let Slot::Free { next } = self.slots[idx as usize] { self.free_head = next; }
+        self.slots[idx as usize] = Slot::Occupied(entry);
+        idx
+      } else { let idx = self.slots.len() as u32; self.slots.push(Slot::Occupied(entry)); idx };
+      if self.table.is_empty() || (self.len + 1) * 10 >= self.table.len() * 7 {
+        let mut new_table = vec![NONE; if self.table.is_empty() { 16 } else { self.table.len() * 2 }];
+        for (i, slot) in self.slots.iter().enumerate() { if let Slot::Occupied(e) = slot { Self::table_insert_into(&mut new_table, e.hash, i as u32); } }
+        self.table = new_table;
+      } else { Self::table_insert_into(&mut self.table, hash, idx); }
+      self.len += 1;
+      self.finalize_window(idx, now, max, exp, throttled)
+    };
   }
 }
 
@@ -328,34 +230,19 @@ pub struct RateLimitStore<K = Arc<str>> {
   shards: [Mutex<Shard<K>>; SHARDS],
 }
 impl<K: Eq + Hash + Clone> RateLimitStore<K> {
-  pub fn new(cfg: &RateLimitConfig) -> Self {
-    let t = cfg.max_keys.max(1);
-    Self {
-      max: cfg.max,
-      window: Duration::from_millis(cfg.window_ms.max(1)),
-      hasher: FastBuildHasher::new(),
-      shards: std::array::from_fn(|i| Mutex::new(Shard::new((t / SHARDS + usize::from(i < t % SHARDS)).max(1)))),
-    }
-  }
-  #[inline]
-  pub fn check_at<L: RateLimitLookup<K>>(&self, key: L, now: Instant) -> RateLimitResult
-  where
-    K: Borrow<L::Key>,
-  {
-    if self.max == 0 {
-      return RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: self.window.as_secs().max(1) };
-    }
-    let mut hash = self.hasher.hash_one(key.as_lookup());
-    hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
-    hash ^= hash >> 33;
-    lock(&self.shards[(hash as usize) & (SHARDS - 1)]).check(hash, key, now, self.max, self.window)
-  }
-  #[inline]
-  pub fn check<L: RateLimitLookup<K>>(&self, key: L) -> RateLimitResult
-  where
-    K: Borrow<L::Key>,
-  {
-    self.check_at(key, Instant::now())
+  cordis_http::fwd_methods! {
+    pub fn new(cfg: &RateLimitConfig) -> Self => {
+      let t = cfg.max_keys.max(1);
+      Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: FastBuildHasher::new(), shards: std::array::from_fn(|i| Mutex::new(Shard::new((t / SHARDS + usize::from(i < t % SHARDS)).max(1)))) }
+    };
+    #[inline] pub fn check_at[L: RateLimitLookup<K>](&self, key: L, now: Instant) -> RateLimitResult where [K: Borrow<L::Key>] => {
+      if self.max == 0 { return RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: self.window.as_secs().max(1) }; }
+      let mut hash = self.hasher.hash_one(key.as_lookup());
+      hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+      hash ^= hash >> 33;
+      lock(&self.shards[(hash as usize) & (SHARDS - 1)]).check(hash, key, now, self.max, self.window)
+    };
+    #[inline] pub fn check[L: RateLimitLookup<K>](&self, key: L) -> RateLimitResult where [K: Borrow<L::Key>] => self.check_at(key, Instant::now());
   }
 }
 
@@ -390,7 +277,7 @@ pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cord
     limit_str,
   ));
   on_request!(ctx, move |p, next| {
-    let key = p.req.remote_ip().map(|ip| st.1.resolve_client_ip(ip, st.1.needs_xff().then(|| p.req.headers().get_joined("x-forwarded-for")).flatten().as_deref()));
+    let key = p.req.remote_ip().map(|ip| if st.1.needs_xff() { st.1.resolve_client_ip(ip, p.req.headers().get_joined("x-forwarded-for").as_deref()) } else { ip });
     let r = st.0.check(key);
     if r.allowed {
       if st.2.add_headers {

@@ -181,9 +181,22 @@ impl RequestOptions {
   }
 }
 macro_rules! impl_timeout_ms {
-  ($($fn:ident => $field:ident;)*) => { impl RequestOptions { $(pub const fn $fn(mut self, ms: u64) -> Self { self.$field = Some(ms.saturating_mul(1_000_000)); self })* } };
+  ($($fn:ident => $field:ident;)*) => {
+    impl RequestOptions {
+      $(
+        pub const fn $fn(mut self, ms: u64) -> Self {
+          self.$field = Some(ms.saturating_mul(1_000_000));
+          self
+        }
+      )*
+    }
+  };
 }
-impl_timeout_ms! { connect_timeout_ms => connect_timeout_ns; first_byte_timeout_ms => first_byte_timeout_ns; between_bytes_timeout_ms => between_bytes_timeout_ns; }
+impl_timeout_ms! {
+  connect_timeout_ms => connect_timeout_ns;
+  first_byte_timeout_ms => first_byte_timeout_ns;
+  between_bytes_timeout_ms => between_bytes_timeout_ns;
+}
 
 macro_rules! impl_http_header_methods {
   () => {
@@ -481,7 +494,17 @@ pub trait IntoErrorResponse {
 }
 
 macro_rules! impl_into_response {
-  ($($ty:ty => |$v:ident| $body:expr;)*) => { $(impl IntoResponse for $ty { #[inline] fn into_response(self) -> Response { let $v = self; $body } })* };
+  ($($ty:ty => |$v:ident| $body:expr;)*) => {
+    $(
+      impl IntoResponse for $ty {
+        #[inline]
+        fn into_response(self) -> Response {
+          let $v = self;
+          $body
+        }
+      }
+    )*
+  };
 }
 impl_into_response! {
   Response => |r| r;
@@ -788,8 +811,8 @@ mod imp {
   }
 
   fn encode_headers(headers: &HttpHeaders) -> Result<types::Fields, HttpError> {
-    let e: Vec<(String, Vec<u8>)> = headers.iter().map(|(k, v)| (String::from(k), v.as_bytes().to_vec())).collect();
-    types::Fields::from_list(&e).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
+    let entries: Vec<(String, Vec<u8>)> = headers.iter().map(|(k, v)| (String::from(k), v.as_bytes().to_vec())).collect();
+    types::Fields::from_list(&entries).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
   }
   fn map_error_code(code: &types::ErrorCode) -> HttpError {
     use types::ErrorCode as E;

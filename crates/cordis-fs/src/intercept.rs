@@ -413,7 +413,7 @@ impl PolicyIndex {
     if entries.len() == 1 {
       let (_, trimmed, e) = entries.remove(0);
       self.fast = PolicyFastPath::Single(Box::new((trimmed, e)));
-    } else if entries.len() <= 8 {
+    } else if !entries.is_empty() && entries.len() <= 8 {
       entries.sort_by_key(|(_, trimmed, _)| trimmed.len());
       let (prefixes, vals) = entries.into_iter().map(|(_, t, e)| (t, e)).unzip();
       self.fast = PolicyFastPath::Flat { prefixes, entries: vals };
@@ -481,20 +481,20 @@ impl PolicyIndex {
       PolicyFastPath::DisjointFixedDepth { common, rem_slashes, entries } => {
         let tail = url.as_str().strip_prefix(common.as_str())?;
         let mut seen = 0usize;
-        let cut = tail.as_bytes().iter().position(|&b| {
-          if b != b'/' {
-            return false;
+        let cand = if *rem_slashes == 0 {
+          tail.as_bytes().iter().position(|&b| b == b'/').map_or(tail, |p| &tail[..p])
+        } else {
+          match tail.as_bytes().iter().position(|&b| {
+            b == b'/' && {
+              let hit = seen == *rem_slashes;
+              seen += 1;
+              hit
+            }
+          }) {
+            Some(p) => &tail[..p],
+            None if seen == *rem_slashes => tail,
+            None => return None,
           }
-          if seen == *rem_slashes {
-            return true;
-          }
-          seen += 1;
-          false
-        });
-        let cand = match cut {
-          Some(p) => &tail[..p],
-          None if seen == *rem_slashes => tail,
-          None => return None,
         };
         return entries.get(cand).filter(|e| e.grants(&mut g, req));
       }

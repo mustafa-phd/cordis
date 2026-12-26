@@ -700,14 +700,18 @@ macro_rules! define_router {
     }
   };
   (@verbs $fn_ty:tt, [$r_gen:ident : $r_bound:path], $ret_ty:ty; $($verb_fn:ident => $verb_var:ident),+) => {
-    $(pub fn $verb_fn<$r_gen: $r_bound + 'static, F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self {
-      self.route(Method::$verb_var, path, handler)
-    })+
+    $(
+      pub fn $verb_fn<$r_gen: $r_bound + 'static, F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self {
+        self.route(Method::$verb_var, path, handler)
+      }
+    )+
   };
   (@verbs $fn_ty:tt, [], $ret_ty:ty; $($verb_fn:ident => $verb_var:ident),+) => {
-    $(pub fn $verb_fn<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self {
-      self.route(Method::$verb_var, path, handler)
-    })+
+    $(
+      pub fn $verb_fn<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self {
+        self.route(Method::$verb_var, path, handler)
+      }
+    )+
   };
 }
 
@@ -715,7 +719,10 @@ define_router!(
   Router, RouteHandler, RouteMiddleware, (Request, RouteParams), (Request, RouteParams, RouteNext<'_>), [R: IntoResponse], R;
   box_handler(handler) => Box::new(move |req, params| handler(req, params).into_response());
   arc_mw(mw) => Arc::new(move |req, params, next| mw(req, params, next).into_response());
-  wrap_handler(mws, h) => { let mws = Arc::clone(&mws); Box::new(move |req, params| dispatch_middlewares(&mws, req, params, &*h)) };
+  wrap_handler(mws, h) => {
+    let mws = Arc::clone(&mws);
+    Box::new(move |req, params| dispatch_middlewares(&mws, req, params, &*h))
+  };
   handle(self, request: Request) -> Response {
     found(e, params, strip) => run_middlewares(&self.middlewares, request, params, |req, p| {
       let mut resp = (e.handler)(req, p);
@@ -732,7 +739,10 @@ define_router!(
   StreamingRouter, StreamingRouteHandler, StreamingRouteMiddleware, (StreamingRequest, RouteParams, ResponseWriter), (StreamingRequest, RouteParams, ResponseWriter, StreamingRouteNext<'_>), [], Result<(), HttpError>;
   box_handler(handler) => Box::new(handler);
   arc_mw(mw) => Arc::new(mw);
-  wrap_handler(mws, h) => { let mws = Arc::clone(&mws); Box::new(move |req, params, writer| dispatch_streaming_middlewares(&mws, req, params, writer, &*h)) };
+  wrap_handler(mws, h) => {
+    let mws = Arc::clone(&mws);
+    Box::new(move |req, params, writer| dispatch_streaming_middlewares(&mws, req, params, writer, &*h))
+  };
   handle(self, request: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> {
     found(e, params, strip) => {
       let writer = if strip { writer.suppress_body() } else { writer };
