@@ -663,3 +663,192 @@ async fn named_routes_url_for_encoding_errors_and_disposal() {
 
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn url_for_security_multi_optional_inline_separators_and_group_naming() {
+  let (ctx, srv) = start_no_comp().await;
+  let no_params: [(&str, &str); 0] = [];
+  let assert_invalid = |res: Result<String, cordis_server::ServerError>| {
+    let err = res.unwrap_err();
+    assert!(matches!(err, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("INVALID_ROUTE_PARAM")), "expected INVALID_ROUTE_PARAM, got {err:?}");
+  };
+
+  // 1. Dot-segment encoding for :param, :opt?, and inline .:id / :id. routes + HTTP round-trip.
+  let _h_item = srv
+    .on_with_options(&ctx, "GET", "/items/:id/detail", RouteOptions::new().name("item_detail"), |req, res| async move {
+      res.text(req.param("id").unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+  let _h_dot_pre = srv
+    .on_with_options(&ctx, "GET", "/hidden/.:name", RouteOptions::new().name("dot_pre"), |req, res| async move {
+      res.text(req.param("name").unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+  let _h_dot_suf = srv
+    .on_with_options(&ctx, "GET", "/suffix/:name.", RouteOptions::new().name("dot_suf"), |req, res| async move {
+      res.text(req.param("name").unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+
+  let dot_url = srv.url_for("item_detail", [("id", ".")]).unwrap();
+  assert_eq!(dot_url, "/items/%2E/detail");
+  let resp = send(&srv, TestRequest::get(&dot_url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, "."));
+
+  let dotdot_url = srv.url_for("item_detail", [("id", "..")]).unwrap();
+  assert_eq!(dotdot_url, "/items/%2E%2E/detail");
+  let resp = send(&srv, TestRequest::get(&dotdot_url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, ".."));
+
+  let dot_pre_url = srv.url_for("dot_pre", [("name", ".")]).unwrap();
+  assert_eq!(dot_pre_url, "/hidden/.%2E");
+  let resp = send(&srv, TestRequest::get(&dot_pre_url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, "."));
+
+  let dot_suf_url = srv.url_for("dot_suf", [("name", ".")]).unwrap();
+  assert_eq!(dot_suf_url, "/suffix/%2E.");
+  let resp = send(&srv, TestRequest::get(&dot_suf_url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, "."));
+
+  // 2. Wildcard validation rejects '.', '..', and empty interior/repeated segments.
+  let _h_wild = srv
+    .on_with_options(&ctx, "GET", "/files/*filepath", RouteOptions::new().name("files"), |req, res| async move {
+      res.text(req.param("filepath").unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+  let _h_raw = srv
+    .on_with_options(&ctx, "GET", "/raw/{*}", RouteOptions::new().name("raw_wild"), |req, res| async move {
+      res.text(req.params().wildcard.as_deref().unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+
+  for bad in [".", "..", "../secret", "docs/../secret", "docs/./secret", "docs/..", "docs/.", "a//b", "//a/b", "a/b/", "//"] {
+    assert_invalid(srv.url_for("files", [("filepath", bad)]));
+    assert_invalid(srv.url_for("raw_wild", [("*", bad)]));
+  }
+  assert_eq!(srv.url_for("files", [("filepath", "")]).unwrap(), "/files");
+  assert_eq!(srv.url_for("files", [("filepath", "/docs/readme.md")]).unwrap(), "/files/docs/readme.md");
+
+  // 3. Multi-optional route parameter binding prevents silent parameter shifting.
+  let _h_multi_opt = srv
+    .on_with_options(&ctx, "GET", "/archive/:year?/:month?/:day?", RouteOptions::new().name("multi_archive"), |req, res| async move {
+      res.text(format!("y={};m={};d={}", req.param("year").unwrap_or("none"), req.param("month").unwrap_or("none"), req.param("day").unwrap_or("none")));
+      Ok(())
+    })
+    .unwrap();
+
+  for (params, expected_url, expected_body) in [
+    (vec![], "/archive", "y=none;m=none;d=none"),
+    (vec![("year", "2026")], "/archive/2026", "y=2026;m=none;d=none"),
+    (vec![("year", "2026"), ("month", "12")], "/archive/2026/12", "y=2026;m=12;d=none"),
+    (vec![("year", "2026"), ("month", "12"), ("day", "26")], "/archive/2026/12/26", "y=2026;m=12;d=26"),
+    (vec![("year", "..")], "/archive/%2E%2E", "y=..;m=none;d=none"),
+  ] {
+    let url = srv.url_for("multi_archive", params).unwrap();
+    assert_eq!(url, expected_url);
+    let resp = send(&srv, TestRequest::get(&url)).await;
+    assert_eq!((resp.status, resp.text().as_str()), (200, expected_body));
+  }
+  assert_invalid(srv.url_for("multi_archive", [("month", "12")]));
+  assert_invalid(srv.url_for("multi_archive", [("year", ""), ("month", "12")]));
+  assert_invalid(srv.url_for("multi_archive", [("year", "2026"), ("day", "26")]));
+  assert_invalid(srv.url_for("multi_archive", [("day", "26")]));
+
+  // 4. Inline separator percent-encoding round-trips cleanly through forward routing.
+  let _h_coords = srv
+    .on_with_options(&ctx, "GET", "/coords/:lat-:lng", RouteOptions::new().name("coords"), |req, res| async move {
+      res.text(format!("{}|{}", req.param("lat").unwrap_or(""), req.param("lng").unwrap_or("")));
+      Ok(())
+    })
+    .unwrap();
+  let _h_doc = srv
+    .on_with_options(&ctx, "GET", "/docs/:name.:ext", RouteOptions::new().name("doc_file"), |req, res| async move {
+      res.text(format!("{}|{}", req.param("name").unwrap_or(""), req.param("ext").unwrap_or("")));
+      Ok(())
+    })
+    .unwrap();
+  let _h_range = srv
+    .on_with_options(&ctx, "GET", "/range/:from--:to", RouteOptions::new().name("range"), |req, res| async move {
+      res.text(format!("{}|{}", req.param("from").unwrap_or(""), req.param("to").unwrap_or("")));
+      Ok(())
+    })
+    .unwrap();
+  let _h_mixed = srv
+    .on_with_options(&ctx, "GET", "/multi/:a-:b.:c", RouteOptions::new().name("mixed"), |req, res| async move {
+      res.text(format!("{}|{}|{}", req.param("a").unwrap_or(""), req.param("b").unwrap_or(""), req.param("c").unwrap_or("")));
+      Ok(())
+    })
+    .unwrap();
+
+  let coords_url = srv.url_for("coords", [("lat", "a-b"), ("lng", "-122.41")]).unwrap();
+  assert_eq!(coords_url, "/coords/a%2Db--122.41");
+  let resp = send(&srv, TestRequest::get(&coords_url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, "a-b|-122.41"));
+
+  let neg_coords_url = srv.url_for("coords", [("lat", "-37.77"), ("lng", "-122.41")]).unwrap();
+  assert_eq!(neg_coords_url, "/coords/%2D37.77--122.41");
+  let resp = send(&srv, TestRequest::get(&neg_coords_url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, "-37.77|-122.41"));
+
+  let doc_url = srv.url_for("doc_file", [("name", "archive.tar"), ("ext", "v1.gz")]).unwrap();
+  assert_eq!(doc_url, "/docs/archive%2Etar.v1.gz");
+  let resp = send(&srv, TestRequest::get(&doc_url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, "archive.tar|v1.gz"));
+
+  let range_url = srv.url_for("range", [("from", "a-"), ("to", "-b")]).unwrap();
+  assert_eq!(range_url, "/range/a%2D---b");
+  let resp = send(&srv, TestRequest::get(&range_url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, "a-|-b"));
+
+  let mixed_url = srv.url_for("mixed", [("a", "1-2"), ("b", "3.4"), ("c", "5-6.7")]).unwrap();
+  assert_eq!(mixed_url, "/multi/1%2D2-3%2E4.5-6.7");
+  let resp = send(&srv, TestRequest::get(&mixed_url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, "1-2|3.4|5-6.7"));
+
+  // 5. RouteGroup does not copy a group-level literal name into child routes.
+  let api = srv.group(&ctx, "/api").with_options(RouteOptions::new().name("api_group").with_timeout_ms(4321).with_meta("scope", "api"));
+  let _h_u = api
+    .on("GET", "/users", |_, res| async move {
+      res.text("users");
+      Ok(())
+    })
+    .unwrap();
+  let _h_p = api
+    .on_with_options("GET", "/posts/:id", RouteOptions::new().name("api_post"), |req, res| async move {
+      res.text(req.param("id").unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+  let nested = api.group("/v2").with_options(RouteOptions::new().name("v2_group").with_meta("ver", "2"));
+  let _h_n = nested
+    .on_with_options("GET", "/items/:id", RouteOptions::new().name("v2_item"), |req, res| async move {
+      res.text(req.param("id").unwrap_or(""));
+      Ok(())
+    })
+    .unwrap();
+
+  let err_grp = srv.url_for("api_group", no_params).unwrap_err();
+  assert!(matches!(err_grp, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
+  let err_v2 = srv.url_for("v2_group", no_params).unwrap_err();
+  assert!(matches!(err_v2, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
+  assert_eq!(srv.url_for("api_post", [("id", "9")]).unwrap(), "/api/posts/9");
+  assert_eq!(srv.url_for("v2_item", [("id", "42")]).unwrap(), "/api/v2/items/42");
+
+  let routes = srv.routes();
+  let users_desc = routes.iter().find(|d| matches!(&d.pattern, cordis_server::RoutePatternDescriptor::Pattern { full_pattern, .. } if full_pattern == "/api/users")).unwrap();
+  assert_eq!(users_desc.name(), None);
+  assert_eq!(users_desc.options.timeout_ms, Some(4321));
+  assert_eq!(users_desc.options.metadata.get("scope"), Some(&cordis_server::RouteOptionValue::String("api".into())));
+
+  let v2_desc = routes.iter().find(|d| d.name() == Some("v2_item")).unwrap();
+  assert_eq!(v2_desc.options.timeout_ms, Some(4321));
+  assert_eq!(v2_desc.options.metadata.get("scope"), Some(&cordis_server::RouteOptionValue::String("api".into())));
+  assert_eq!(v2_desc.options.metadata.get("ver"), Some(&cordis_server::RouteOptionValue::String("2".into())));
+
+  dispose(&ctx).await;
+}

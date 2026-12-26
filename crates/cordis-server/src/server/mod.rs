@@ -666,7 +666,7 @@ impl RouteGroup {
   impl_delegators! {
     pub fn prefix(&self) -> &str => &self.prefix;
     pub fn group(&self, sub: impl Into<String>) -> Self => Self { prefix: join_prefix(&self.prefix, &sub.into()), ..self.clone() };
-    pub fn with_options(mut self, o: RouteOptions) -> Self => { self.options.merge_overrides(&o); self };
+    pub fn with_options(mut self, o: RouteOptions) -> Self => { self.options.merge_overrides(&o); self.options.name = None; self };
     pub fn pre_handler[F, Fut](mut self, h: F) -> Self where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { self.hooks = self.hooks.pre_handler(h); self };
     pub fn middleware(mut self, mw: HttpMiddleware) -> Self => { self.hooks = self.hooks.middleware(mw); self };
     pub fn wrap[F, Fut](mut self, f: F) -> Self where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { self.hooks = self.hooks.wrap(f); self };
@@ -679,6 +679,7 @@ impl RouteGroup {
   pub fn register_http_with_hooks(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions, rh: RouteHooks) -> RouteRes {
     let (mut opts, mut hooks) = (self.options.clone(), self.hooks.clone());
     opts.merge_overrides(&o);
+    opts.name = o.name;
     hooks.extend_from(&rh);
     self.server.register_route(&self.ctx, m, join_prefix(&self.prefix, p.into().as_str()), wrap_with_hooks(cb, hooks), opts)
   }
