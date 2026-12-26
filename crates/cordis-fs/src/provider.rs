@@ -157,6 +157,12 @@ fn unsup_handle(op: &'static str) -> BoxFuture<'static, FsResult<()>> {
 pub trait FileHandle: Send + Sync {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>>;
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>>;
+  fn append_write(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
+    Box::pin(async move {
+      let n = self.write_at(offset, data).await?;
+      Ok((n, offset.saturating_add(n as u64)))
+    })
+  }
   fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>>;
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>>;
   fn sync_data(&self) -> BoxFuture<'_, FsResult<()>>;

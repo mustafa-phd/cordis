@@ -210,3 +210,373 @@ fn fs_error_to_io_error_mapping() {
     assert_eq!(inner, &fs_err);
   }
 }
+
+#[tokio::test]
+async fn opened_file_drains_pending_write_before_flush_close_read_and_seek() {
+  use cordis_fs::{BoxFuture, EntryType, FileHandle, FsProvider, FsResult, OpContext, OpenOptions, Stats, SupportedOps};
+  use futures_util::io::{AsyncRead, AsyncSeek, AsyncWrite};
+  use std::{
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+  };
+  use tokio::sync::Notify;
+  use url::Url;
+
+  struct GatedState {
+    data: Mutex<Vec<u8>>,
+    events: Mutex<Vec<&'static str>>,
+    write_gate: Notify,
+    write_released: std::sync::atomic::AtomicBool,
+  }
+  struct GatedHandle(Arc<GatedState>);
+  impl FileHandle for GatedHandle {
+    fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(async move {
+        st.events.lock().unwrap().push("read");
+        let data = st.data.lock().unwrap();
+        let start = (offset as usize).min(data.len());
+        let end = start.saturating_add(len).min(data.len());
+        Ok(data[start..end].to_vec())
+      })
+    }
+    fn write_at(&self, offset: u64, buf: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(async move {
+        st.events.lock().unwrap().push("write_start");
+        while !st.write_released.load(std::sync::atomic::Ordering::SeqCst) {
+          st.write_gate.notified().await;
+        }
+        let mut data = st.data.lock().unwrap();
+        let end = offset as usize + buf.len();
+        if end > data.len() {
+          data.resize(end, 0);
+        }
+        data[offset as usize..end].copy_from_slice(&buf);
+        st.events.lock().unwrap().push("write_end");
+        Ok(buf.len())
+      })
+    }
+    fn truncate(&self, _len: u64) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(async move {
+        st.events.lock().unwrap().push("stat");
+        Ok(Stats { entry_type: EntryType::File, size: st.data.lock().unwrap().len() as u64, mtime_ms: 0, atime_ms: None, birthtime_ms: None, mode: None, version: None, dev: None, ino: None })
+      })
+    }
+    fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(async move {
+        st.events.lock().unwrap().push("flush");
+        Ok(())
+      })
+    }
+    fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+      self.sync_data()
+    }
+    fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(async move {
+        st.events.lock().unwrap().push("close");
+        Ok(())
+      })
+    }
+  }
+  struct GatedProvider(Arc<GatedState>);
+  impl FsProvider for GatedProvider {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { open: true, ..SupportedOps::default() }
+    }
+    fn open(&self, _url: Url, _o: OpenOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(std::future::ready(Ok(Box::new(GatedHandle(st)) as Box<dyn FileHandle>)))
+    }
+  }
+
+  async fn open_gated() -> (cordis_fs::OpenedFile, Arc<GatedState>) {
+    let st = Arc::new(GatedState { data: Mutex::new(Vec::new()), events: Mutex::new(Vec::new()), write_gate: Notify::new(), write_released: std::sync::atomic::AtomicBool::new(false) });
+    let fs = cordis_fs::Fs::new();
+    let _g = fs.mount("gated:", Arc::new(GatedProvider(Arc::clone(&st)))).unwrap();
+    let file = fs.open("gated:///f", OpenOptions::new().read(true).write(true)).await.unwrap();
+    (file, st)
+  }
+
+  fn poll_once_pending<T>(f: impl FnOnce(&mut Context<'_>) -> Poll<T>) {
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(f(&mut cx), Poll::Pending), "expected Poll::Pending");
+  }
+
+  // 1. Pending write drained before poll_flush.
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"hello"));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_flush(cx));
+    st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
+    st.write_gate.notify_waiters();
+    futures_util::io::AsyncWriteExt::flush(&mut f).await.unwrap();
+    assert_eq!(*st.data.lock().unwrap(), b"hello");
+    assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "flush"]);
+    assert_eq!(futures_util::io::AsyncSeekExt::stream_position(&mut f).await.unwrap(), 5);
+  }
+
+  // 2. Pending write drained before poll_close.
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"world"));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_close(cx));
+    assert!(!f.is_closed());
+    st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
+    st.write_gate.notify_waiters();
+    futures_util::io::AsyncWriteExt::close(&mut f).await.unwrap();
+    assert!(f.is_closed());
+    assert_eq!(*st.data.lock().unwrap(), b"world");
+    assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "close"]);
+  }
+
+  // 3. Pending write drained before poll_read (cursor updates to 5 before read runs).
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"hello"));
+    let mut buf = [0u8; 8];
+    poll_once_pending(|cx| Pin::new(&mut f).poll_read(cx, &mut buf));
+    st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
+    st.write_gate.notify_waiters();
+    let n = futures_util::io::AsyncReadExt::read(&mut f, &mut buf).await.unwrap();
+    assert_eq!(n, 0, "cursor should have advanced to EOF (5) after draining write");
+    assert_eq!(*st.data.lock().unwrap(), b"hello");
+    assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "read"]);
+  }
+
+  // 4. Pending write drained before poll_seek (Current and End).
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"abcde"));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_seek(cx, std::io::SeekFrom::Current(0)));
+    st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
+    st.write_gate.notify_waiters();
+    let pos = futures_util::io::AsyncSeekExt::seek(&mut f, std::io::SeekFrom::Current(0)).await.unwrap();
+    assert_eq!(pos, 5);
+    assert_eq!(*st.data.lock().unwrap(), b"abcde");
+
+    st.write_released.store(false, std::sync::atomic::Ordering::SeqCst);
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"fg"));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_seek(cx, std::io::SeekFrom::End(0)));
+    st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
+    st.write_gate.notify_waiters();
+    let end = futures_util::io::AsyncSeekExt::seek(&mut f, std::io::SeekFrom::End(0)).await.unwrap();
+    assert_eq!(end, 7);
+    assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "write_start", "write_end", "stat"]);
+  }
+}
+
+#[tokio::test]
+async fn opened_file_poll_close_cancellation_keeps_is_closed_false() {
+  use cordis_fs::{BoxFuture, EntryType, FileHandle, FsProvider, FsResult, OpContext, OpenOptions, Stats, SupportedOps};
+  use futures_util::io::AsyncWrite;
+  use std::{
+    pin::Pin,
+    sync::{
+      Arc,
+      atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+  };
+  use tokio::sync::Notify;
+  use url::Url;
+
+  struct CloseGate {
+    notify: Notify,
+    released: AtomicBool,
+  }
+  struct GatedCloseHandle(Arc<CloseGate>);
+  impl FileHandle for GatedCloseHandle {
+    fn read_at(&self, _o: u64, _l: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+    fn write_at(&self, _o: u64, d: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+      Box::pin(std::future::ready(Ok(d.len())))
+    }
+    fn truncate(&self, _l: u64) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+      Box::pin(std::future::ready(Ok(Stats { entry_type: EntryType::File, size: 0, mtime_ms: 0, atime_ms: None, birthtime_ms: None, mode: None, version: None, dev: None, ino: None })))
+    }
+    fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+      let g = Arc::clone(&self.0);
+      Box::pin(async move {
+        while !g.released.load(Ordering::SeqCst) {
+          g.notify.notified().await;
+        }
+        Ok(())
+      })
+    }
+  }
+  struct CloseProv(Arc<CloseGate>);
+  impl FsProvider for CloseProv {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { open: true, ..SupportedOps::default() }
+    }
+    fn open(&self, _u: Url, _o: OpenOptions, _c: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+      let g = Arc::clone(&self.0);
+      Box::pin(std::future::ready(Ok(Box::new(GatedCloseHandle(g)) as Box<dyn FileHandle>)))
+    }
+  }
+
+  let gate = Arc::new(CloseGate { notify: Notify::new(), released: AtomicBool::new(false) });
+  let fs = cordis_fs::Fs::new();
+  let _g = fs.mount("cgate:", Arc::new(CloseProv(Arc::clone(&gate)))).unwrap();
+  let mut f = fs.open("cgate:///f", OpenOptions::new().write(true)).await.unwrap();
+
+  let waker = futures_util::task::noop_waker();
+  let mut cx = Context::from_waker(&waker);
+  assert!(matches!(Pin::new(&mut f).poll_close(&mut cx), Poll::Pending));
+  assert!(!f.is_closed(), "cancelling poll_close mid-flight must keep is_closed() == false");
+
+  gate.released.store(true, Ordering::SeqCst);
+  gate.notify.notify_waiters();
+  futures_util::io::AsyncWriteExt::close(&mut f).await.unwrap();
+  assert!(f.is_closed(), "is_closed() must become true once poll_close completes");
+}
+
+#[tokio::test]
+async fn opened_file_append_mode_makes_zero_stat_calls() {
+  use cordis_fs::{BoxFuture, Capabilities, EntryType, FileHandle, FsProvider, FsResult, OpContext, OpenOptions, Stats, SupportedOps};
+  use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+  };
+  use url::Url;
+
+  struct CountingState {
+    stat_calls: AtomicUsize,
+    write_calls: AtomicUsize,
+    buf: Mutex<Vec<u8>>,
+  }
+  struct CountingHandle(Arc<CountingState>);
+  impl FileHandle for CountingHandle {
+    fn read_at(&self, _o: u64, _l: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+    fn write_at(&self, _o: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+      self.0.write_calls.fetch_add(1, Ordering::SeqCst);
+      let n = data.len();
+      self.0.buf.lock().unwrap().extend_from_slice(&data);
+      Box::pin(std::future::ready(Ok(n)))
+    }
+    fn truncate(&self, _l: u64) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+      self.0.stat_calls.fetch_add(1, Ordering::SeqCst);
+      let sz = self.0.buf.lock().unwrap().len() as u64;
+      Box::pin(std::future::ready(Ok(Stats { entry_type: EntryType::File, size: sz, mtime_ms: 0, atime_ms: None, birthtime_ms: None, mode: None, version: None, dev: None, ino: None })))
+    }
+    fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+  }
+  struct CountingProv(Arc<CountingState>);
+  impl FsProvider for CountingProv {
+    fn capabilities(&self) -> Capabilities {
+      Capabilities { append: true, ..Capabilities::default() }
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { open: true, ..SupportedOps::default() }
+    }
+    fn open(&self, _u: Url, _o: OpenOptions, _c: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(std::future::ready(Ok(Box::new(CountingHandle(st)) as Box<dyn FileHandle>)))
+    }
+  }
+
+  let st = Arc::new(CountingState { stat_calls: AtomicUsize::new(0), write_calls: AtomicUsize::new(0), buf: Mutex::new(Vec::new()) });
+  let fs = cordis_fs::Fs::new();
+  let _g = fs.mount("cnt:", Arc::new(CountingProv(Arc::clone(&st)))).unwrap();
+  let mut f = fs.open("cnt:///log", OpenOptions::new().append(true)).await.unwrap();
+  for chunk in [b"one\n".as_slice(), b"two\n".as_slice(), b"three\n".as_slice()] {
+    futures_util::io::AsyncWriteExt::write_all(&mut f, chunk).await.unwrap();
+  }
+  assert_eq!(st.stat_calls.load(Ordering::SeqCst), 0, "append-mode poll_write must make zero stat() calls");
+  assert_eq!(st.write_calls.load(Ordering::SeqCst), 3);
+  assert_eq!(*st.buf.lock().unwrap(), b"one\ntwo\nthree\n");
+}
+
+#[cfg(any(feature = "memory", feature = "local"))]
+async fn assert_concurrent_append_cursor_accuracy(fs: &Fs, url: &str) {
+  fs.write_file(url, "").await.unwrap();
+  let tasks = 4usize;
+  let writes_per_task = 25usize;
+  let mut handles = Vec::with_capacity(tasks);
+  for tid in 0..tasks {
+    let fs = fs.clone();
+    let url = url.to_owned();
+    handles.push(tokio::spawn(async move {
+      let mut f = fs.open(url.as_str(), OpenOptions::new().read(true).append(true)).await.unwrap();
+      let mut prev_pos = 0u64;
+      for seq in 0..writes_per_task {
+        let rec = format!("T{tid:02}-{seq:03}\n");
+        f.write_all(rec.as_bytes()).await.unwrap();
+        let pos = f.stream_position().await.unwrap();
+        assert!(pos >= prev_pos + rec.len() as u64, "cursor went backwards or under-advanced: prev={prev_pos} pos={pos}");
+        prev_pos = pos;
+      }
+      f.close().await.unwrap();
+    }));
+  }
+  for h in handles {
+    h.await.unwrap();
+  }
+  let text = fs.read_text(url).await.unwrap();
+  let mut lines: Vec<&str> = text.lines().collect();
+  lines.sort_unstable();
+  assert_eq!(lines.len(), tasks * writes_per_task);
+  let mut expected = Vec::with_capacity(tasks * writes_per_task);
+  for tid in 0..tasks {
+    for seq in 0..writes_per_task {
+      expected.push(format!("T{tid:02}-{seq:03}"));
+    }
+  }
+  expected.sort_unstable();
+  assert_eq!(lines, expected);
+
+  // Subsequent append reports exact new end-of-file cursor.
+  let mut tail = fs.open(url, OpenOptions::new().read(true).append(true)).await.unwrap();
+  tail.write_all(b"END\n").await.unwrap();
+  assert_eq!(tail.stream_position().await.unwrap(), (text.len() + 4) as u64);
+  tail.close().await.unwrap();
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn opened_file_concurrent_append_cursor_accuracy_memory() {
+  let fs = Fs::new();
+  let _guard = fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  assert_concurrent_append_cursor_accuracy(&fs, "memory:///conc_append.log").await;
+}
+
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn opened_file_concurrent_append_cursor_accuracy_local() {
+  let dir = crate::common::TestDir::new("conc-append");
+  let fs = crate::common::local_fs();
+  let url = dir.url("conc_append.log");
+  assert_concurrent_append_cursor_accuracy(&fs, url.as_str()).await;
+}

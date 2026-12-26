@@ -2294,6 +2294,59 @@ async fn local_statfs_reports_capacity_and_enforces_confinement() {
     assert_err!(fs.statfs(format!("{file_url}/")).await, NotADirectory);
     assert_err!(fs.statfs(&missing_url).await, NotFound);
     assert_err!(fs.statfs(&outside_url).await, InterceptDenied);
+
+    // Nested dirs/files, internal symlinks, symlink escapes, FIFOs, and single-file confined root.
+    let sub = root.join("sub");
+    let leaf = sub.join("leaf.txt");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(&leaf, b"leaf").unwrap();
+    let outside_file = outside.join("secret.txt");
+    std::fs::write(&outside_file, b"secret").unwrap();
+
+    let sub_url = Url::from_directory_path(&sub).unwrap();
+    let sub_noslash = Url::from_file_path(&sub).unwrap();
+    let leaf_url = Url::from_file_path(&leaf).unwrap();
+    assert_eq!(fs.statfs(&sub_url).await.unwrap().bsize, st.bsize);
+    assert_eq!(fs.statfs(&sub_noslash).await.unwrap().bsize, st.bsize);
+    assert_eq!(fs.statfs(&leaf_url).await.unwrap().bsize, st.bsize);
+    assert_err!(fs.statfs(format!("{leaf_url}/")).await, NotADirectory);
+
+    // Internal symlinks succeed; trailing slash on symlink-to-file fails with NotADirectory.
+    let link_leaf = sub.join("link_leaf");
+    let link_sub = root.join("link_sub");
+    std::os::unix::fs::symlink("leaf.txt", &link_leaf).unwrap();
+    std::os::unix::fs::symlink("sub", &link_sub).unwrap();
+    let link_leaf_url = Url::from_file_path(&link_leaf).unwrap();
+    let link_sub_url = Url::from_directory_path(&link_sub).unwrap();
+    assert_eq!(fs.statfs(&link_leaf_url).await.unwrap().bsize, st.bsize);
+    assert_err!(fs.statfs(format!("{link_leaf_url}/")).await, NotADirectory);
+    assert_eq!(fs.statfs(&link_sub_url).await.unwrap().bsize, st.bsize);
+
+    // Symlink escapes outside confined root are rejected.
+    let esc_dir = root.join("esc_dir");
+    let esc_file = root.join("esc_file");
+    std::os::unix::fs::symlink(&outside, &esc_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_file, &esc_file).unwrap();
+    assert_err!(fs.statfs(Url::from_directory_path(&esc_dir).unwrap()).await, InterceptDenied);
+    assert_err!(fs.statfs(Url::from_file_path(&esc_file).unwrap()).await, InterceptDenied);
+
+    // FIFO inside confined root must not block on O_NONBLOCK; trailing slash returns NotADirectory.
+    let fifo = root.join("pipe");
+    create_fifo(&fifo);
+    let fifo_url = Url::from_file_path(&fifo).unwrap();
+    assert_eq!(fs.statfs(&fifo_url).await.unwrap().bsize, st.bsize);
+    assert_err!(fs.statfs(format!("{fifo_url}/")).await, NotADirectory);
+
+    // Single-file confined root (ConfinedRoot::File) works without trailing slash and rejects trailing slash.
+    let fs_file_root = Fs::new();
+    let _g_file = fs_file_root.mount("file:", Arc::new(LocalFs::confined(&file_path))).unwrap();
+    assert_eq!(fs_file_root.statfs(&file_url).await.unwrap().bsize, st.bsize);
+    assert_err!(fs_file_root.statfs(format!("{file_url}/")).await, NotADirectory);
+
+    // Policy-confined single-file root via FsIntercept also works.
+    let fs_pol_file = confined_local_fs(&file_url, FsPermissionSet::READ);
+    assert_eq!(fs_pol_file.statfs(&file_url).await.unwrap().bsize, st.bsize);
+    assert_err!(fs_pol_file.statfs(format!("{file_url}/")).await, NotADirectory);
   }
   #[cfg(not(unix))]
   {

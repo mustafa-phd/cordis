@@ -892,18 +892,18 @@ impl Fs {
     }
     commit.map_err(redact)
   }
-  fn resolve_watch_for_mount(&self, mount: &Mount, url: &Url) -> FsResult<Url> {
-    mount.require_op(|o| o.watch, "watch", url)?;
-    if let Some(pol) = self.policy.as_deref() {
+  fn resolve_watch_for_mount(mount: &Mount, url: &Url, policy: Option<&FsPolicy>) -> FsResult<Url> {
+    if let Some(pol) = policy {
       ensure(pol.permits(url, FsPermissionSet::WATCH), || denied(url, format!("policy denied watch() for {url}")))?;
     }
-    if (self.policy.is_some() || mount.provider.is_confined()) && mount.provider.supported_ops().realpath {
+    mount.require_op(|o| o.watch, "watch", url)?;
+    if (policy.is_some() || mount.provider.is_confined()) && mount.provider.supported_ops().realpath {
       let r = mount
         .provider
-        .resolve_watch_url_with_policy(url, self.policy.as_deref())
+        .resolve_watch_url_with_policy(url, policy)
         .ok_or_else(|| denied(url, "provider missing resolve_watch_url()"))?
-        .map_err(|e| self.redact_err(e, url, FsPermissionSet::WATCH, "watch"))?;
-      if let Some(pol) = self.policy.as_deref() {
+        .map_err(|e| redact_err_any(policy, e, &[(url, FsPermissionSet::WATCH)], "watch"))?;
+      if let Some(pol) = policy {
         ensure(pol.permits(&r, FsPermissionSet::WATCH), || denied(url, format!("policy denied watch() for {url}")))?;
       }
       return Ok(r);
@@ -929,9 +929,11 @@ impl Fs {
     }
     disp.into_iter().for_each(|d| d());
     for (w, m) in conn.into_iter().filter(|(w, _)| !w.is_closed()) {
-      let res = self.resolve_watch_for_mount(&m, w.url()).and_then(|resolved| {
-        ensure(resolved == *w.url(), || self.redact_err(denied(w.url(), "watch target URL changed on remount"), w.url(), FsPermissionSet::WATCH, "watch"))?;
-        m.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, w.url(), FsPermissionSet::WATCH, "watch"))
+      let pol = w.policy().map(AsRef::as_ref);
+      let redact = |e| redact_err_any(pol, e, &[(w.url(), FsPermissionSet::WATCH)], "watch");
+      let res = Self::resolve_watch_for_mount(&m, w.url(), pol).and_then(|resolved| {
+        ensure(resolved == *w.url(), || redact(denied(w.url(), "watch target URL changed on remount")))?;
+        m.provider.watch(Arc::clone(&w)).map_err(redact)
       });
       match res {
         Ok(d) => w.set_disposer(Some(d)).into_iter().for_each(|old| old()),
@@ -946,7 +948,7 @@ impl Fs {
   }
   fn start_watcher(&self, mount: &Mount, url: Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let req_url = url.clone();
-    let url = self.resolve_watch_for_mount(mount, &url)?;
+    let url = Self::resolve_watch_for_mount(mount, &url, self.policy.as_deref())?;
     let w = Arc::new(Watcher::new(url, opts).with_policy(self.policy.clone()));
     let d = mount.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch"))?;
     if let Some(old) = w.set_disposer(Some(d)) {
