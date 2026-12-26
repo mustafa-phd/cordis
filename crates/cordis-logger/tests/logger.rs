@@ -25,7 +25,7 @@ use cordis_core::Service as _;
 use cordis_logger::{BackpressureMode, ConsoleExporter, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, FileExporter, FileExporterConfig};
 use cordis_logger::{
   Bindings, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message,
-  OutputFormat, PostcardDecodeError, RotationPolicy, encode_record, encode_record_into,
+  OutputFormat, PostcardDecodeError, RotationPolicy, TimestampFormat, encode_record, encode_record_into,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -91,6 +91,66 @@ fn make_msg(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Messa
     LoggerType::Trace => LoggerLevel::Trace.as_u8(),
   };
   Message { sn, ts, name: Arc::from(name), kind, level, args: vec![LogValue::from(text)], bindings: Bindings::default() }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct GatedFailExporter {
+  gate_arg: &'static str,
+  gate_err: &'static str,
+  fresh_err: &'static str,
+  level: LoggerLevel,
+  entered: Mutex<Option<mpsc::Sender<()>>>,
+  release: Mutex<Option<mpsc::Receiver<()>>>,
+  fail: AtomicBool,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl GatedFailExporter {
+  fn new(gate_arg: &'static str, gate_err: &'static str, fresh_err: &'static str, level: LoggerLevel) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (e_tx, e_rx) = mpsc::channel();
+    let (r_tx, r_rx) = mpsc::channel();
+    (Arc::new(Self { gate_arg, gate_err, fresh_err, level, entered: Mutex::new(Some(e_tx)), release: Mutex::new(Some(r_rx)), fail: AtomicBool::new(false) }), e_rx, r_tx)
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Exporter for GatedFailExporter {
+  fn config(&self) -> ExporterConfig {
+    ExporterConfig::new().with_default_level(self.level.as_u8())
+  }
+  fn export(&self, msg: &Message) -> Result<(), String> {
+    if msg.args.first().and_then(LogValue::as_str) == Some(self.gate_arg) {
+      if let Some(tx) = self.entered.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+      if let Some(rx) = self.release.lock().unwrap().take() {
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+      }
+      return Err(self.gate_err.into());
+    }
+    if self.fail.load(Ordering::Acquire) { Err(self.fresh_err.into()) } else { Ok(()) }
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+fn has_worker_thread(pred: impl Fn(&str) -> bool) -> bool {
+  std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| pred(name.trim()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_child_test_with_env(test_name: &str, env_key: &str, extra_env: &[(&str, &std::ffi::OsStr)], timeout: Duration) -> std::process::Output {
+  let exe = std::env::current_exe().unwrap();
+  let mut cmd = Command::new(exe);
+  cmd.args(["--exact", test_name, "--nocapture", "--test-threads=1"]).env(env_key, "1");
+  for &(k, v) in extra_env {
+    cmd.env(k, v);
+  }
+  let output = run_subprocess_with_timeout(&mut cmd, timeout);
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  output
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_child_test(test_name: &str, env_key: &str) -> std::process::Output {
+  run_child_test_with_env(test_name, env_key, &[], Duration::from_secs(15))
 }
 
 #[test]
@@ -353,31 +413,7 @@ fn concurrent_dispatch_dynamic_registry_and_delayed_failure_suppression() {
   assert_eq!(base.len(), 200);
 
   // 2. Out-of-order delayed failure after newer success must NOT suppress a subsequent failure.
-  struct GatedFail {
-    entered: Mutex<Option<mpsc::Sender<()>>>,
-    release: Mutex<Option<mpsc::Receiver<()>>>,
-    fail: AtomicBool,
-  }
-  impl Exporter for GatedFail {
-    fn config(&self) -> ExporterConfig {
-      ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())
-    }
-    fn export(&self, msg: &Message) -> Result<(), String> {
-      if msg.args.first().and_then(LogValue::as_str) == Some("gate") {
-        if let Some(tx) = self.entered.lock().unwrap().take() {
-          let _ = tx.send(());
-        }
-        if let Some(rx) = self.release.lock().unwrap().take() {
-          let _ = rx.recv_timeout(Duration::from_secs(5));
-        }
-        return Err("delayed stale failure".into());
-      }
-      if self.fail.load(Ordering::Acquire) { Err("fresh failure".into()) } else { Ok(()) }
-    }
-  }
-  let (e_tx, e_rx) = mpsc::channel();
-  let (r_tx, r_rx) = mpsc::channel();
-  let gated = Arc::new(GatedFail { entered: Mutex::new(Some(e_tx)), release: Mutex::new(Some(r_rx)), fail: AtomicBool::new(false) });
+  let (gated, e_rx, r_tx) = GatedFailExporter::new("gate", "delayed stale failure", "fresh failure", LoggerLevel::Debug);
   let obs = rec(LoggerLevel::Debug);
   let svc2 = service_clean();
   svc2.register_exporter(gated.clone());
@@ -447,14 +483,14 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
   assert_eq!(exp.last_error(), None);
   let lines: Vec<String> = std::fs::read_to_string(&pretty_path).unwrap().lines().map(str::to_owned).collect();
   assert!(!lines[0].contains('\r') && !lines[0].contains('\x1b') && !lines[0].contains('\u{202E}'));
-  assert!(lines[0].starts_with("22:13:20.042 [W] \"auth role=admin\" "));
+  assert!(lines[0].starts_with("2023-11-14T22:13:20.042Z [W] \"auth role=admin\" "));
   assert!(lines[0].contains("\\r\\n[E] forged\\x1b[31m\\u{0085}\\u{2028}\\u{2029}\\u{202e}rtl"));
   assert!(lines[0].ends_with(" \"\" \"forged=k\"=v1 ok=plain"));
   assert_eq!(
     lines[1],
-    "23:59:59.999 [T] café -9223372036854775808 9223372036854775807 0 0 18446744073709551615 false null 日本語 \"a\tb\" \"a\\\"b\\\\c\\u{0000}\\u{000b}\\u{000c}\\u{007f}\" \"a\u{00A0}b\" \"日本語\\u{202e}x\""
+    "1970-01-01T23:59:59.999Z [T] café -9223372036854775808 9223372036854775807 0 0 18446744073709551615 false null 日本語 \"a\tb\" \"a\\\"b\\\\c\\u{0000}\\u{000b}\\u{000c}\\u{007f}\" \"a\u{00A0}b\" \"日本語\\u{202e}x\""
   );
-  assert_eq!(lines[2], "00:00:00.000 [E] z ok");
+  assert_eq!(lines[2], "1970-01-01T00:00:00.000Z [E] z ok");
   assert!(lines[3].contains(&big) && lines[4].contains("after-shrink"));
 
   // 2. Postcard framing, including >64 KiB shrink boundary.
@@ -1211,9 +1247,7 @@ fn dedicated_console_exporter_drains_and_flushes_on_drop_in_subprocess() {
     std::process::exit(0);
   }
 
-  let exe = std::env::current_exe().unwrap();
-  let output = Command::new(exe).args(["--exact", "dedicated_console_exporter_drains_and_flushes_on_drop_in_subprocess", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let output = run_child_test("dedicated_console_exporter_drains_and_flushes_on_drop_in_subprocess", CHILD_ENV);
 
   let stdout = String::from_utf8(output.stdout).unwrap();
   let stderr = String::from_utf8(output.stderr).unwrap();
@@ -1232,7 +1266,7 @@ fn unused_dedicated_console_exporter_drops_without_spawning_worker() {
 
   if std::env::var_os(CHILD_ENV).is_some() {
     #[cfg(target_os = "linux")]
-    let has_console_worker = || std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| name.trim() == "cordis-console");
+    let has_console_worker = || has_worker_thread(|name| name == "cordis-console");
 
     #[cfg(target_os = "linux")]
     assert!(!has_console_worker(), "unexpected pre-existing cordis-console worker thread");
@@ -1254,9 +1288,7 @@ fn unused_dedicated_console_exporter_drops_without_spawning_worker() {
     std::process::exit(0);
   }
 
-  let exe = std::env::current_exe().unwrap();
-  let output = Command::new(exe).args(["--exact", "unused_dedicated_console_exporter_drops_without_spawning_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let _ = run_child_test("unused_dedicated_console_exporter_drops_without_spawning_worker", CHILD_ENV);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1267,7 +1299,7 @@ fn file_exporter_drop_flushes_and_joins_worker() {
 
   if std::env::var_os(CHILD_ENV).is_some() {
     #[cfg(target_os = "linux")]
-    let has_file_worker = || std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| name.trim() == "cordis-file");
+    let has_file_worker = || has_worker_thread(|name| name == "cordis-file");
 
     let dir = TempDir::new("file-drop-flush");
     let path = dir.path().join("drop.log");
@@ -1292,9 +1324,7 @@ fn file_exporter_drop_flushes_and_joins_worker() {
     std::process::exit(0);
   }
 
-  let exe = std::env::current_exe().unwrap();
-  let output = Command::new(exe).args(["--exact", "file_exporter_drop_flushes_and_joins_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let _ = run_child_test("file_exporter_drop_flushes_and_joins_worker", CHILD_ENV);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1304,7 +1334,7 @@ fn file_exporter_pre_init_shutdown_prevents_writes_and_worker_spawn() {
 
   if std::env::var_os(CHILD_ENV).is_some() {
     #[cfg(target_os = "linux")]
-    let has_file_worker = || std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| name.trim() == "cordis-file");
+    let has_file_worker = || has_worker_thread(|name| name == "cordis-file");
 
     #[cfg(target_os = "linux")]
     assert!(!has_file_worker(), "unexpected pre-existing cordis-file worker thread");
@@ -1376,9 +1406,7 @@ fn file_exporter_pre_init_shutdown_prevents_writes_and_worker_spawn() {
     std::process::exit(0);
   }
 
-  let exe = std::env::current_exe().unwrap();
-  let output = Command::new(exe).args(["--exact", "file_exporter_pre_init_shutdown_prevents_writes_and_worker_spawn", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let _ = run_child_test("file_exporter_pre_init_shutdown_prevents_writes_and_worker_spawn", CHILD_ENV);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1633,32 +1661,7 @@ fn json_synchronous_non_finite_rejection_and_shadowed_parent_acceptance() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn concurrent_sharded_out_of_order_failure_suppression_and_recovery() {
-  struct ShardedGate {
-    entered: Mutex<Option<mpsc::Sender<()>>>,
-    release: Mutex<Option<mpsc::Receiver<()>>>,
-    fail: AtomicBool,
-  }
-  impl Exporter for ShardedGate {
-    fn config(&self) -> ExporterConfig {
-      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
-    }
-    fn export(&self, msg: &Message) -> Result<(), String> {
-      if msg.args.first().and_then(LogValue::as_str) == Some("stale-gate") {
-        if let Some(tx) = self.entered.lock().unwrap().take() {
-          let _ = tx.send(());
-        }
-        if let Some(rx) = self.release.lock().unwrap().take() {
-          let _ = rx.recv_timeout(Duration::from_secs(5));
-        }
-        return Err("stale-err".into());
-      }
-      if self.fail.load(Ordering::Acquire) { Err("fresh-err".into()) } else { Ok(()) }
-    }
-  }
-
-  let (e_tx, e_rx) = mpsc::channel();
-  let (r_tx, r_rx) = mpsc::channel();
-  let gated = Arc::new(ShardedGate { entered: Mutex::new(Some(e_tx)), release: Mutex::new(Some(r_rx)), fail: AtomicBool::new(false) });
+  let (gated, e_rx, r_tx) = GatedFailExporter::new("stale-gate", "stale-err", "fresh-err", LoggerLevel::Trace);
   let obs = rec(LoggerLevel::Trace);
   let svc = service_clean();
   svc.register_exporter(gated.clone());
@@ -1726,9 +1729,9 @@ fn concurrent_sharded_out_of_order_failure_suppression_and_recovery() {
 fn public_format_api_custom_exporter_and_float_guards() {
   // FormatOptions Default, PartialEq, Eq, and from_config.
   let default_opts = FormatOptions::default();
-  assert_eq!(default_opts, FormatOptions { format: OutputFormat::Pretty, timestamps: false, ansi: false });
+  assert_eq!(default_opts, FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false });
   let cfg = ExporterConfig::new().with_format(OutputFormat::Pretty).with_timestamps(true).with_ansi(true);
-  assert_eq!(FormatOptions::from_config(&cfg), FormatOptions { format: OutputFormat::Pretty, timestamps: true, ansi: true });
+  assert_eq!(FormatOptions::from_config(&cfg), FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true });
   assert_ne!(FormatOptions::from_config(&cfg), default_opts);
 
   // Custom Exporter reusing FormatOptions::from_config, EncodeScratch, encode_record_into, and maybe_shrink.
@@ -1797,7 +1800,7 @@ fn public_format_api_custom_exporter_and_float_guards() {
   assert_eq!(frames.len(), 3);
   assert_eq!(frames[0], frames[2]);
   let pretty_line = std::str::from_utf8(&frames[0]).unwrap();
-  assert!(pretty_line.starts_with("\x1b[2m22:13:20.042\x1b[0m \x1b[33m[W]\x1b[0m \"auth role=admin\" "));
+  assert!(pretty_line.starts_with("\x1b[2m2023-11-14T22:13:20.042Z\x1b[0m \x1b[33m[W]\x1b[0m \"auth role=admin\" "));
   assert!(pretty_line.contains("\\r\\nforged\\x1b[31m\\u{202e}rtl"));
   assert!(pretty_line.ends_with(" 1.25 k=v\n"));
   assert_eq!(encode_record(FormatOptions::from_config(&pretty_exp.config()), &sample).unwrap(), frames[0]);
@@ -1823,10 +1826,10 @@ fn public_format_api_custom_exporter_and_float_guards() {
   let decoded = Message::from_postcard(&frame[4..]).unwrap();
   assert_eq!(decoded.name.as_ref(), "ext:pc");
   assert_eq!(decoded.bindings.get("env"), Some(&LogValue::from("prod")));
-  assert_eq!(encode_record(FormatOptions { format: OutputFormat::Postcard, timestamps: false, ansi: false }, &decoded).unwrap(), *frame);
+  assert_eq!(encode_record(FormatOptions { format: OutputFormat::Postcard, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false }, &decoded).unwrap(), *frame);
 
   // 3. JSON format: sanitized NDJSON, non-finite float rejection (both args & untrusted Bindings::from_parent), and missing-feature error.
-  let json_opts = FormatOptions { format: OutputFormat::Json, timestamps: true, ansi: false };
+  let json_opts = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false };
   #[cfg(feature = "json")]
   {
     let json_exp = CustomFormattedExporter::new(ExporterConfig::new().with_format(OutputFormat::Json), 4096);
@@ -2118,9 +2121,7 @@ fn msg_pool_recycles_arc_message_for_async_file_and_console_exporters() {
     verify_with_exporter(fexp, &format!("file-none-{fmt_name}"));
   }
 
-  let exe = std::env::current_exe().unwrap();
-  let output = Command::new(exe).args(["--exact", "msg_pool_recycles_arc_message_for_async_file_and_console_exporters", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
-  assert!(output.status.success(), "console MSG_POOL subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let _ = run_child_test("msg_pool_recycles_arc_message_for_async_file_and_console_exporters", CHILD_ENV);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2160,10 +2161,7 @@ fn shared_console_worker_coalesces_without_crossing_stdout_stderr_or_error_slots
     std::process::exit(0);
   }
 
-  let exe = std::env::current_exe().unwrap();
-  let output =
-    Command::new(exe).args(["--exact", "shared_console_worker_coalesces_without_crossing_stdout_stderr_or_error_slots", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let output = run_child_test("shared_console_worker_coalesces_without_crossing_stdout_stderr_or_error_slots", CHILD_ENV);
 
   let stdout_lines: Vec<&str> = std::str::from_utf8(&output.stdout).unwrap().lines().filter(|l| l.contains(" coal ") || l.contains(" iso ")).collect();
   let stderr_lines: Vec<&str> = std::str::from_utf8(&output.stderr).unwrap().lines().filter(|l| l.contains(" coal ") || l.contains(" iso ")).collect();
@@ -2669,10 +2667,7 @@ fn mixed_small_and_large_records_preserve_file_rotation_and_console_ordering() {
   assert_eq!(d2_lines[1], "[I] day d2-small-1");
 
   // 3. ConsoleExporter stdout/stderr ordering for mixed small and large records (shared + dedicated).
-  let exe = std::env::current_exe().unwrap();
-  let output =
-    Command::new(exe).args(["--exact", "mixed_small_and_large_records_preserve_file_rotation_and_console_ordering", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let output = run_child_test("mixed_small_and_large_records_preserve_file_rotation_and_console_ordering", CHILD_ENV);
 
   let stdout_lines: Vec<&str> = std::str::from_utf8(&output.stdout).unwrap().lines().filter(|l| l.contains(" mix ")).collect();
   let stderr_lines: Vec<&str> = std::str::from_utf8(&output.stderr).unwrap().lines().filter(|l| l.contains(" mix ")).collect();
@@ -2901,11 +2896,7 @@ fn shared_console_exporter_flushes_on_drop_without_explicit_flush_in_subprocess(
     std::process::exit(0);
   }
 
-  let exe = std::env::current_exe().unwrap();
-  let mut cmd = Command::new(exe);
-  cmd.args(["--exact", "shared_console_exporter_flushes_on_drop_without_explicit_flush_in_subprocess", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1");
-  let output = run_subprocess_with_timeout(&mut cmd, Duration::from_secs(15));
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let output = run_child_test("shared_console_exporter_flushes_on_drop_without_explicit_flush_in_subprocess", CHILD_ENV);
 
   let stdout = String::from_utf8(output.stdout).unwrap();
   let stderr = String::from_utf8(output.stderr).unwrap();
@@ -2976,11 +2967,7 @@ fn shared_console_exporter_full_queue_drop_flushes_without_deadlock_in_subproces
 
   let dir = TempDir::new("shared-console-sat");
   let counts_path = dir.path().join("counts.txt");
-  let exe = std::env::current_exe().unwrap();
-  let mut cmd = Command::new(exe);
-  cmd.args(["--exact", "shared_console_exporter_full_queue_drop_flushes_without_deadlock_in_subprocess", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").env(COUNTS_ENV, &counts_path);
-  let output = run_subprocess_with_timeout(&mut cmd, Duration::from_secs(20));
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let output = run_child_test_with_env("shared_console_exporter_full_queue_drop_flushes_without_deadlock_in_subprocess", CHILD_ENV, &[(COUNTS_ENV, counts_path.as_os_str())], Duration::from_secs(20));
 
   let raw_counts = std::fs::read_to_string(&counts_path).unwrap();
   let mut lines = raw_counts.lines();
@@ -3028,11 +3015,7 @@ fn dropping_one_shared_console_exporter_flushes_while_sibling_continues_logging(
     std::process::exit(0);
   }
 
-  let exe = std::env::current_exe().unwrap();
-  let mut cmd = Command::new(exe);
-  cmd.args(["--exact", "dropping_one_shared_console_exporter_flushes_while_sibling_continues_logging", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1");
-  let output = run_subprocess_with_timeout(&mut cmd, Duration::from_secs(15));
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let output = run_child_test("dropping_one_shared_console_exporter_flushes_while_sibling_continues_logging", CHILD_ENV);
 
   let stdout_lines: Vec<&str> = std::str::from_utf8(&output.stdout).unwrap().lines().filter(|l| l.contains(" sib ")).collect();
   let stderr_lines: Vec<&str> = std::str::from_utf8(&output.stderr).unwrap().lines().filter(|l| l.contains(" sib ")).collect();
@@ -3047,12 +3030,7 @@ fn unused_default_console_exporter_drops_without_spawning_shared_worker() {
 
   if std::env::var_os(CHILD_ENV).is_some() {
     #[cfg(target_os = "linux")]
-    let has_shared_console_worker = || {
-      std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| {
-        let name = name.trim();
-        name == "cordis-console-0" || name == "cordis-console-"
-      })
-    };
+    let has_shared_console_worker = || has_worker_thread(|name| name == "cordis-console-0" || name == "cordis-console-");
 
     #[cfg(target_os = "linux")]
     assert!(!has_shared_console_worker(), "unexpected pre-existing cordis-console-0 worker thread");
@@ -3084,9 +3062,110 @@ fn unused_default_console_exporter_drops_without_spawning_shared_worker() {
     std::process::exit(0);
   }
 
-  let exe = std::env::current_exe().unwrap();
-  let mut cmd = Command::new(exe);
-  cmd.args(["--exact", "unused_default_console_exporter_drops_without_spawning_shared_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1");
-  let output = run_subprocess_with_timeout(&mut cmd, Duration::from_secs(15));
-  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+  let _ = run_child_test("unused_default_console_exporter_drops_without_spawning_shared_worker", CHILD_ENV);
+}
+
+#[test]
+fn timestamp_formats_iso8601_time_only_epoch_ms_and_disabled_toggle() {
+  assert_eq!(TimestampFormat::default(), TimestampFormat::Iso8601);
+  assert_eq!(ExporterConfig::default().timestamp_format, TimestampFormat::Iso8601);
+  let cfg_time = ExporterConfig::new().with_timestamp_format(TimestampFormat::TimeOnly);
+  assert_eq!(FormatOptions::from_config(&cfg_time).timestamp_format, TimestampFormat::TimeOnly);
+  let cfg_epoch = ExporterConfig::new().with_timestamp_format(TimestampFormat::EpochMs);
+  assert_eq!(FormatOptions::from_config(&cfg_epoch).timestamp_format, TimestampFormat::EpochMs);
+
+  let msg = |ts: u64| Message { sn: 7, ts, name: Arc::from("ts"), kind: LoggerType::Info, level: LoggerLevel::Info.as_u8(), args: vec![LogValue::from("ok")], bindings: Bindings::default() };
+
+  // 1. Pretty mode (plain and ANSI): Iso8601, TimeOnly, EpochMs, and timestamps: false.
+  let sample_ts = 1_700_000_000_042u64; // 2023-11-14T22:13:20.042Z
+  let encode_str = |opts: FormatOptions, ts: u64| String::from_utf8(encode_record(opts, &msg(ts)).unwrap()).unwrap();
+
+  assert_eq!(encode_str(FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false }, sample_ts), "2023-11-14T22:13:20.042Z [I] ts ok\n");
+  assert_eq!(
+    encode_str(FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true }, sample_ts),
+    "\x1b[2m2023-11-14T22:13:20.042Z\x1b[0m \x1b[32m[I]\x1b[0m ts ok\n"
+  );
+  assert_eq!(encode_str(FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::TimeOnly, ansi: false }, sample_ts), "22:13:20.042 [I] ts ok\n");
+  assert_eq!(
+    encode_str(FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::TimeOnly, ansi: true }, sample_ts),
+    "\x1b[2m22:13:20.042\x1b[0m \x1b[32m[I]\x1b[0m ts ok\n"
+  );
+  assert_eq!(encode_str(FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::EpochMs, ansi: false }, sample_ts), "1700000000042 [I] ts ok\n");
+  assert_eq!(
+    encode_str(FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::EpochMs, ansi: true }, sample_ts),
+    "\x1b[2m1700000000042\x1b[0m \x1b[32m[I]\x1b[0m ts ok\n"
+  );
+  assert_eq!(encode_str(FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false }, sample_ts), "[I] ts ok\n");
+
+  // 2. Unix epoch (ts = 0) and leap day (2024-02-29) and midnight rollover sharing one EncodeScratch.
+  const LEAP_START: u64 = 1_709_164_800_000; // 2024-02-29T00:00:00.000Z
+  const LEAP_END: u64 = 1_709_251_199_999; // 2024-02-29T23:59:59.999Z
+  const MAR1_START: u64 = 1_709_251_200_000; // 2024-03-01T00:00:00.000Z
+  const YEAR_10000: u64 = 253_402_300_800_000; // 10000-01-01T00:00:00.000Z (out of 0..=9999)
+
+  let iso_plain = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false };
+  let iso_ansi = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true };
+  let mut scratch = EncodeScratch::new(128);
+  for (ts, expected) in [
+    (0u64, "1970-01-01T00:00:00.000Z [I] ts ok\n"),
+    (0u64, "1970-01-01T00:00:00.000Z [I] ts ok\n"),          // exact cache hit
+    (456u64, "1970-01-01T00:00:00.456Z [I] ts ok\n"),        // sub-second cache hit
+    (86_399_999u64, "1970-01-01T23:59:59.999Z [I] ts ok\n"), // same-day different second
+    (86_400_000u64, "1970-01-02T00:00:00.000Z [I] ts ok\n"), // forward midnight rollover
+    (86_399_999u64, "1970-01-01T23:59:59.999Z [I] ts ok\n"), // backward midnight rollover
+    (LEAP_START, "2024-02-29T00:00:00.000Z [I] ts ok\n"),
+    (LEAP_END, "2024-02-29T23:59:59.999Z [I] ts ok\n"),
+    (MAR1_START, "2024-03-01T00:00:00.000Z [I] ts ok\n"),
+    (YEAR_10000, "253402300800000 [I] ts ok\n"),                // out-of-range year falls back to epoch ms
+    (u64::MAX, "18446744073709551615 [I] ts ok\n"),             // u64::MAX falls back safely
+    (LEAP_START + 123, "2024-02-29T00:00:00.123Z [I] ts ok\n"), // recovery after out-of-range fallback
+  ] {
+    encode_record_into(iso_plain, &msg(ts), &mut scratch).unwrap();
+    assert_eq!(std::str::from_utf8(scratch.as_bytes()).unwrap(), expected, "pretty plain mismatch for ts={ts}");
+  }
+  encode_record_into(iso_ansi, &msg(YEAR_10000), &mut scratch).unwrap();
+  assert_eq!(std::str::from_utf8(scratch.as_bytes()).unwrap(), "\x1b[2m253402300800000\x1b[0m \x1b[32m[I]\x1b[0m ts ok\n");
+
+  // 3. Postcard binary u64 timestamp is unchanged regardless of timestamps / timestamp_format.
+  let pc_a = encode_record(FormatOptions { format: OutputFormat::Postcard, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false }, &msg(sample_ts)).unwrap();
+  let pc_b = encode_record(FormatOptions { format: OutputFormat::Postcard, timestamps: false, timestamp_format: TimestampFormat::EpochMs, ansi: false }, &msg(sample_ts)).unwrap();
+  assert_eq!(pc_a, pc_b);
+  assert_eq!(Message::from_postcard(&pc_a[4..]).unwrap().ts, sample_ts);
+
+  // 4. JSON mode: Iso8601, TimeOnly, EpochMs, timestamps: false (omits "ts"), midnight rollover, and out-of-range year fallback.
+  #[cfg(feature = "json")]
+  {
+    assert_eq!(serde_json::to_string(&TimestampFormat::Iso8601).unwrap(), "\"iso8601\"");
+    assert_eq!(serde_json::to_string(&TimestampFormat::TimeOnly).unwrap(), "\"time-only\"");
+    assert_eq!(serde_json::to_string(&TimestampFormat::EpochMs).unwrap(), "\"epoch-ms\"");
+    assert_eq!(serde_json::from_str::<TimestampFormat>("\"iso8601\"").unwrap(), TimestampFormat::Iso8601);
+
+    let parse_json = |opts: FormatOptions, ts: u64, sc: &mut EncodeScratch| -> serde_json::Value {
+      encode_record_into(opts, &msg(ts), sc).unwrap();
+      serde_json::from_slice(sc.as_bytes()).expect("must produce valid JSON")
+    };
+
+    let json_iso = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false };
+    let json_time = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::TimeOnly, ansi: false };
+    let json_epoch = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::EpochMs, ansi: false };
+    let json_no_ts = FormatOptions { format: OutputFormat::Json, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false };
+
+    let mut jsc = EncodeScratch::new(256);
+    assert_eq!(parse_json(json_iso, 0, &mut jsc)["ts"], serde_json::json!("1970-01-01T00:00:00.000Z"));
+    assert_eq!(parse_json(json_iso, sample_ts, &mut jsc)["ts"], serde_json::json!("2023-11-14T22:13:20.042Z"));
+    assert_eq!(parse_json(json_iso, LEAP_END, &mut jsc)["ts"], serde_json::json!("2024-02-29T23:59:59.999Z"));
+    assert_eq!(parse_json(json_iso, MAR1_START, &mut jsc)["ts"], serde_json::json!("2024-03-01T00:00:00.000Z"));
+    assert_eq!(parse_json(json_iso, YEAR_10000, &mut jsc)["ts"], serde_json::json!(YEAR_10000));
+    assert_eq!(parse_json(json_iso, u64::MAX, &mut jsc)["ts"], serde_json::json!(u64::MAX));
+    assert_eq!(parse_json(json_iso, LEAP_START, &mut jsc)["ts"], serde_json::json!("2024-02-29T00:00:00.000Z"));
+
+    assert_eq!(parse_json(json_time, sample_ts, &mut jsc)["ts"], serde_json::json!("22:13:20.042"));
+    assert_eq!(parse_json(json_epoch, sample_ts, &mut jsc)["ts"], serde_json::json!(sample_ts));
+
+    let omitted = parse_json(json_no_ts, sample_ts, &mut jsc);
+    assert!(omitted.as_object().unwrap().get("ts").is_none(), "timestamps: false must omit \"ts\" key: {omitted}");
+    assert_eq!(omitted["sn"], serde_json::json!(7));
+    assert_eq!(omitted["name"], serde_json::json!("ts"));
+    assert_eq!(omitted["args"], serde_json::json!(["ok"]));
+  }
 }
