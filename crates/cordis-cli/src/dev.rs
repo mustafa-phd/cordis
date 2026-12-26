@@ -36,15 +36,15 @@ pub struct DevSpecReloadInput<'a> {
 }
 
 priv_structs! {
-  pub(crate) struct DevWatchContext { pub(crate) fs: Fs, _fs_mount: cordis_fs::MountGuard, pub(crate) tx: mpsc::Sender<DevWatchEvent>, pub(crate) rx: mpsc::Receiver<DevWatchEvent>, pub(crate) overflow: Arc<AtomicBool>, pub(crate) fs_debounce_ms: u64, pub(crate) plugin_ws: EnvWatchGuard, pub(crate) config_ws: EnvWatchGuard }
-  pub(crate) struct ReloadedWatchSpecs { pub(crate) env: CliEnvResult, pub(crate) specs: Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)> }
+  struct DevWatchContext { fs: Fs, _fs_mount: cordis_fs::MountGuard, tx: mpsc::Sender<DevWatchEvent>, rx: mpsc::Receiver<DevWatchEvent>, overflow: Arc<AtomicBool>, fs_debounce_ms: u64, plugin_ws: EnvWatchGuard, config_ws: EnvWatchGuard }
+  struct ReloadedWatchSpecs { env: CliEnvResult, specs: Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)> }
   pub(crate) struct WatchReloadSpec {
     pub(crate) config_path: String, pub(crate) build: BuildRunOptions, pub(crate) env: EnvLoadOptions, pub(crate) base_process_env: BTreeMap<String, String>,
     pub(crate) config_overrides: Vec<(String, String)>, pub(crate) plugins: Vec<String>,
   }
-  pub(crate) struct WatchReloadConfig {
-    pub(crate) spec: WatchReloadSpec, pub(crate) fs: Fs, pub(crate) fs_debounce_ms: u64,
-    pub(crate) tx: mpsc::Sender<DevWatchEvent>, pub(crate) overflow: Arc<AtomicBool>, pub(crate) log_prefix: &'static str,
+  struct WatchReloadConfig {
+    spec: WatchReloadSpec, fs: Fs, fs_debounce_ms: u64,
+    tx: mpsc::Sender<DevWatchEvent>, overflow: Arc<AtomicBool>, log_prefix: &'static str,
   }
 }
 
@@ -572,7 +572,7 @@ fn spawn_tty_shortcut_reader() -> mpsc::Receiver<DevShortcut> {
   rx
 }
 
-pub(crate) async fn start_watch_context(specs: &[ResolvedPluginBuild], config_path: &str, debounce_ms: u64) -> crate::builder::BuildResult<DevWatchContext> {
+async fn start_watch_context(specs: &[ResolvedPluginBuild], config_path: &str, debounce_ms: u64) -> crate::builder::BuildResult<DevWatchContext> {
   let fs = Fs::new();
   let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(crate::builder::bmsg)?;
   let (tx, rx) = mpsc::channel::<DevWatchEvent>(specs.len().saturating_mul(4).clamp(64, 1024));
@@ -583,7 +583,42 @@ pub(crate) async fn start_watch_context(specs: &[ResolvedPluginBuild], config_pa
   Ok(DevWatchContext { fs, _fs_mount, tx, rx, overflow, fs_debounce_ms, plugin_ws, config_ws })
 }
 
-pub(crate) fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], overflowed: bool, dirty: &mut Vec<ResolvedPluginBuild>) {
+pub(crate) async fn run_build_watch_loop<F, Fut>(
+  specs: &mut Vec<ResolvedPluginBuild>, current_env: &mut CliEnvResult, spec: WatchReloadSpec, debounce_ms: u64, shutdown: impl std::future::Future<Output = ()>, mut on_dirty: F,
+) -> crate::builder::BuildResult<()>
+where
+  F: FnMut(Vec<ResolvedPluginBuild>, BTreeMap<String, String>) -> Fut,
+  Fut: std::future::Future<Output = crate::builder::BuildResult<()>>,
+{
+  let win = Duration::from_millis(debounce_ms.max(10));
+  let mut wctx = start_watch_context(specs, &spec.config_path, debounce_ms).await?;
+  let reload_cfg = WatchReloadConfig::new(spec, &wctx.fs, wctx.fs_debounce_ms, &wctx.tx, &wctx.overflow, "cordis build --watch");
+  let mut deb = crate::runtime::WatchDebouncer::with_limits(win, win.saturating_mul(4), specs.len().max(1));
+  tokio::pin!(shutdown);
+  loop {
+    let batch = tokio::select! {
+      () = &mut shutdown => break,
+      b = crate::runtime::next_debounced_batch(&mut wctx.rx, &wctx.overflow, &mut deb) => match b { Some(b) => b, None => break }
+    };
+    let overflowed = batch.overflowed || wctx.overflow.swap(false, Ordering::AcqRel);
+    let mut dirty = Vec::new();
+    if let Some(reloaded) = reload_cfg.reload_on_batch(&batch.items, overflowed, specs).await {
+      *current_env = reloaded.env;
+      if let Some((new_specs, new_ws, changed)) = reloaded.specs {
+        (*specs, wctx.plugin_ws) = (new_specs, new_ws);
+        dirty.extend(changed);
+      }
+    }
+    collect_dirty_specs(specs, &batch.items, overflowed, &mut dirty);
+    if !dirty.is_empty() {
+      on_dirty(dirty, current_env.loaded.env.as_map().clone()).await?;
+    }
+  }
+  drop(wctx);
+  Ok(())
+}
+
+fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], overflowed: bool, dirty: &mut Vec<ResolvedPluginBuild>) {
   let mut seen: HashSet<String> = dirty.iter().map(|d| d.id.clone()).collect();
   let mut push_unique = |sp: &ResolvedPluginBuild| {
     if seen.insert(sp.id.clone()) {
@@ -707,10 +742,10 @@ impl WatchReloadSpec {
 }
 
 impl WatchReloadConfig {
-  pub(crate) fn new(spec: WatchReloadSpec, fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str) -> Self {
+  fn new(spec: WatchReloadSpec, fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str) -> Self {
     Self { spec, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix }
   }
-  pub(crate) async fn reload_on_batch(&self, batch_items: &[DevWatchEvent], overflowed: bool, current_specs: &[ResolvedPluginBuild]) -> Option<ReloadedWatchSpecs> {
+  async fn reload_on_batch(&self, batch_items: &[DevWatchEvent], overflowed: bool, current_specs: &[ResolvedPluginBuild]) -> Option<ReloadedWatchSpecs> {
     match reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, self.spec.as_input()).await? {
       Ok((new_specs, env)) => {
         let (changed_any, changed) = diff_plugin_specs(current_specs, &new_specs);

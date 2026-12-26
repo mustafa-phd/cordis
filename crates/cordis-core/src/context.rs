@@ -117,6 +117,12 @@ pub(super) struct ContextInner {
 pub struct Context {
   pub(super) inner: Arc<ContextInner>,
 }
+impl Drop for Context {
+  #[inline]
+  fn drop(&mut self) {
+    self.inner.root.events.clear_thread_cache();
+  }
+}
 impl_default_new!(Context);
 impl_debug! { Context: |s, f| f.debug_struct("Context").field("fiber_id", &s.inner.fiber.id()).field("generation", &s.inner.generation).finish(); }
 

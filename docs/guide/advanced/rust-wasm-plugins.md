@@ -10,20 +10,26 @@ Any language that compiles to the WebAssembly Component Model (WASI Preview 2 / 
 
 ## Runnable Examples & Offline Scaffolder
 
-Scaffold a self-contained offline Rust starter using `cordis new` (alias `create`) or `cordis init` from the native Rust `cordis-cli` crate (no Node.js required for scaffolding). The offline catalog includes four built-in templates — `rust-app`, `wasm-plugin`, `wasi-http`, and `wasi-cloud`:
+Scaffold a self-contained offline Rust WebAssembly plugin starter using `cordis new` (alias `create`) or `cordis init` from the native Rust `cordis-cli` crate (no Node.js required for scaffolding):
 
 ```bash
-# Rust cordis:plugin@1.0.0 WebAssembly plugin
+# Cordis plugin (`cordis:plugin@1.0.0`, `cordis-package-sdk`, binary postcard)
 cargo run -p cordis-cli -- new my-rust-plugin --template wasm-plugin --yes
 
-# Rust WASI HTTP (wasi:http/proxy@0.2.0) component plugin
+# WASI HTTP proxy plugin (`wasi:http/proxy@0.2.0`, declarative HTTP routes)
 cargo run -p cordis-cli -- new my-http-plugin --template wasi-http --yes
 
-# Rust WASI Cloud (cordis:wasi-cloud@0.1.0) component plugin
+# WASI Cloud plugin (`cordis:wasi-cloud@0.1.0`, keyvalue/config/logging)
 cargo run -p cordis-cli -- new my-cloud-plugin --template wasi-cloud --yes
 ```
 
-The built-in `wasm-plugin`, `wasi-http`, and `wasi-cloud` templates embed their canonical WIT contracts directly from `crates/cordis-package-wasm/wit/` at compile time so guest contracts stay in lockstep with the host (while `rust-app` scaffolds a native Rust Cordis server application). For other Component Model languages (C, C++, Go, Python, JavaScript, TypeScript, Zig, etc.), start from the reference projects under `examples/wasm-plugin-*` and configure an explicit `build: [...]` command and `watch_extensions: [...]` in `cordis.yml`.
+Each built-in WASM template embeds its canonical WIT contract from `crates/cordis-package-wasm/wit/` at compile time so the guest contract stays in lockstep with the host:
+
+- `wasm-plugin` — embeds `wit/cordis-plugin.wit` from `crates/cordis-package-wasm/wit/plugin.wit`.
+- `wasi-http` (alias `wasi-http-plugin`) — embeds `wit/proxy.wit`, `wit/deps/clocks/clocks.wit`, and `wit/deps/io/io.wit` from `crates/cordis-package-wasm/wit/wasi-http/`.
+- `wasi-cloud` (alias `wasi-cloud-plugin`) — embeds `wit/world.wit` and `wit/deps/{config-draft,config-rc1,keyvalue-draft,keyvalue-draft2,logging-draft}/*.wit` from `crates/cordis-package-wasm/wit/wasi-cloud/`.
+
+Omitting `--template` defaults to `rust-app` (a native Rust `cordis-server` application). For other Component Model languages (C, C++, Go, Python, JavaScript, TypeScript, Zig, etc.), start from the reference projects under `examples/wasm-plugin-*` and configure an explicit `build: [...]` command and `watch_extensions: [...]` in `cordis.yml`.
 
 Complete standalone examples in this repository:
 
@@ -432,4 +438,4 @@ CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-python/build/cordis_example_wasm_pl
 
 - [`crates/cordis-package-wasm`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm) — Wasmtime Component Model host runtime with `cordis:plugin@1.0.0` WIT interfaces, `WasmWasiPolicy`, `WasmResourceProfile`, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
 - [`crates/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-sdk) — Ergonomic Rust guest SDK (`CordisPlugin` / `export_plugin!`) targeting `wasm32-wasip2`, supporting native Rust unit tests with `encode` and `decode` helpers alongside end-to-end testing with `examples/wasmtime-plugin`.
-- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `info`, `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `sign-ledger`, `verify-ledger`, `verify-wasm`, `wit`, `schema`, `manifest`, `completions`), including offline scaffolding for `rust-app`, `wasm-plugin`, `wasi-http`, and `wasi-cloud` (Rust), built-in `toolchain: rust` / `auto` builds, plus custom `build: [...]` steps for other Component Model languages.
+- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `info`, `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `sign-ledger`, `verify-ledger`, `verify-wasm`, `wit`, `schema`, `manifest`, `completions`), including offline scaffolding for `rust-app`, `wasm-plugin`, `wasi-http`, and `wasi-cloud`, built-in `toolchain: rust` / `auto` builds, plus custom `build: [...]` steps for other Component Model languages.

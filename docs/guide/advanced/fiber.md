@@ -1,30 +1,31 @@
 ---
-description: Control component instantiations through Fiber lifecycle states, dynamic configuration updates, and graceful shutdown in cordis-core.
+description: Control component instantiations through Fiber lifecycle states, dynamic configuration updates, and graceful shutdown with Fiber::task and AbortSignal.
 ---
 
 # Fiber
 
-Every call to `ctx.use_component()`, `ctx.use_component_with()`, `ctx.plugin()`, or `ctx.plugin_with()` returns a `Result<Fiber, CoreError>`, where `Fiber` represents one live instantiation of a component. This page covers `FiberState` transitions, waiting for readiness, dynamic configuration updates, and graceful shutdown.
+Every call to `ctx.use_component(...)`, `ctx.use_component_with(...)`, `ctx.plugin(...)`, or `ctx.inject(...)` returns a `Fiber`, which represents one live instantiation of a component. This page covers fiber lifecycle states, dynamic configuration updates, and graceful shutdown.
 
 ## Lifecycle
 
 A fiber operates as a state machine with seven `FiberState` variants:
 
-| State                   | Settled | Running                          | `is_ready()` | Meaning                                                                           |
-| ----------------------- | ------- | -------------------------------- | ------------ | --------------------------------------------------------------------------------- |
-| `FiberState::Pending`   | Yes     | No                               | No           | Waiting for required services in `Inject` to become ready.                        |
-| `FiberState::Loading`   | No      | Yes<sup>[[1]](#is-running)</sup> | No           | Executing the component and its initialization effect.                            |
-| `FiberState::Active`    | Yes     | Yes<sup>[[1]](#is-running)</sup> | Yes          | Loaded and providing its services.                                                |
-| `FiberState::Updating`  | No      | Yes<sup>[[1]](#is-running)</sup> | Yes          | Applying a configuration update while continuing to provide its services.         |
-| `FiberState::Unloading` | No      | No                               | No           | Waiting for active tasks and dependent fibers, then reverting registered effects. |
-| `FiberState::Failed`    | Yes     | No                               | No           | Loading, updating, or timeout failed (error reported via `ErrorEvent`).           |
-| `FiberState::Disposed`  | Yes     | No                               | No           | Permanently disposed.                                                             |
+| State                   | Settled | Running                              | `is_ready()` | Meaning                                                                                         |
+| ----------------------- | ------- | ------------------------------------ | ------------ | ----------------------------------------------------------------------------------------------- |
+| `FiberState::Pending`   | Yes     | No                                   | No           | Waiting for required services in `Inject` to become ready.                                      |
+| `FiberState::Loading`   | No      | Yes<sup>[[1]](#running-states)</sup> | No           | Executing the component body and its initialization effects.                                    |
+| `FiberState::Active`    | Yes     | Yes<sup>[[1]](#running-states)</sup> | Yes          | Loaded and providing its services.                                                              |
+| `FiberState::Updating`  | No      | Yes<sup>[[1]](#running-states)</sup> | Yes          | Running `on_update` hooks while continuing to provide its services.                             |
+| `FiberState::Unloading` | No      | No                                   | No           | Waiting for active tasks and dependent fibers, then reverting registered effects in LIFO order. |
+| `FiberState::Failed`    | Yes     | No                                   | No           | Loading, updating, or restart cleanup failed.                                                   |
+| `FiberState::Disposed`  | Yes     | No                                   | No           | Permanently disposed.                                                                           |
 
 ::: footnote
-1. <span id="is-running"/>A fiber accepts new effects and tasks in these states only while `fiber.dispose()` has not been called and the context's `generation()` matches `fiber.generation()`.
+
+1. <span id="running-states"/>A fiber is considered running in `Loading`, `Active`, or `Updating` only while `fiber.dispose()` has not been called.
 :::
 
-The diagram below illustrates the transitions between these states, followed by a text list of all transitions. `Disposed` is omitted: calling `fiber.dispose().await` transitions `Pending` and `Failed` directly to `Disposed`, and transitions any active or inertial state to `Disposed` through `Unloading`.
+The diagram below illustrates the transitions between these states, followed by a text list of all transitions. `DISPOSED` is omitted: calling `fiber.dispose().await` transitions `PENDING` and `FAILED` directly to `DISPOSED`, and transitions any other state to `DISPOSED` through `UNLOADING`.
 
 <svg viewBox="0 0 680 220" role="img" aria-label="Fiber lifecycle state transitions" aria-describedby="fiber-lifecycle-transitions" style="width: 100%; max-width: 680px; height: auto; display: block; margin: 1.5rem auto;">
   <defs>
@@ -47,121 +48,130 @@ The diagram below illustrates the transitions between these states, followed by 
   </g>
   <g font-family="var(--vp-font-family-mono)" font-size="12" font-weight="600" text-anchor="middle" dominant-baseline="central">
     <rect x="284" y="18" width="112" height="36" rx="8" fill="var(--vp-c-bg-soft)" stroke="var(--vp-c-border)" stroke-width="1.5" stroke-dasharray="4 3" />
-    <text x="340" y="36" fill="var(--vp-c-text-1)">Loading</text>
+    <text x="340" y="36" fill="var(--vp-c-text-1)">LOADING</text>
     <rect x="20" y="92" width="112" height="36" rx="8" fill="var(--vp-c-bg-soft)" stroke="var(--vp-c-border)" stroke-width="1.5" />
-    <text x="76" y="110" fill="var(--vp-c-text-1)">Pending</text>
+    <text x="76" y="110" fill="var(--vp-c-text-1)">PENDING</text>
     <rect x="168" y="92" width="112" height="36" rx="8" fill="var(--vp-c-bg-soft)" stroke="var(--vp-c-border)" stroke-width="1.5" />
-    <text x="224" y="110" fill="var(--vp-c-text-1)">Failed</text>
+    <text x="224" y="110" fill="var(--vp-c-text-1)">FAILED</text>
     <rect x="400" y="92" width="112" height="36" rx="8" fill="var(--vp-c-bg-soft)" stroke="var(--vp-c-border)" stroke-width="1.5" stroke-dasharray="4 3" />
-    <text x="456" y="110" fill="var(--vp-c-text-1)">Updating</text>
+    <text x="456" y="110" fill="var(--vp-c-text-1)">UPDATING</text>
     <rect x="548" y="92" width="112" height="36" rx="8" fill="var(--vp-c-bg-soft)" stroke="var(--vp-c-border)" stroke-width="1.5" />
-    <text x="604" y="110" fill="var(--vp-c-text-1)">Active</text>
+    <text x="604" y="110" fill="var(--vp-c-text-1)">ACTIVE</text>
     <rect x="284" y="166" width="112" height="36" rx="8" fill="var(--vp-c-bg-soft)" stroke="var(--vp-c-border)" stroke-width="1.5" stroke-dasharray="4 3" />
-    <text x="340" y="184" fill="var(--vp-c-text-1)">Unloading</text>
+    <text x="340" y="184" fill="var(--vp-c-text-1)">UNLOADING</text>
   </g>
 </svg>
 
 <div id="fiber-lifecycle-transitions">
 
-Solid borders mark settled states (`Pending`, `Failed`, `Active`), and dashed borders mark inertial states (`Loading`, `Updating`, `Unloading`). State transitions shown in the diagram:
+Solid borders mark settled states (`PENDING`, `FAILED`, `ACTIVE`), and dashed borders mark inertial states (`LOADING`, `UPDATING`, `UNLOADING`). State transitions shown in the diagram:
 
-- `Pending` to `Loading`
-- `Failed` to `Loading`
-- `Failed` to `Pending`
-- `Loading` to `Active`
-- `Loading` to `Updating`
-- `Loading` to and from `Unloading`
-- `Updating` to and from `Active`
-- `Active` to `Unloading`
-- `Updating` to `Unloading`
-- `Unloading` to `Pending`
-- `Unloading` to `Failed`
+- `PENDING` to `LOADING`
+- `FAILED` to `LOADING`
+- `FAILED` to `PENDING`
+- `LOADING` to `ACTIVE`
+- `LOADING` to `UPDATING`
+- `LOADING` to and from `UNLOADING`
+- `UPDATING` to and from `ACTIVE`
+- `ACTIVE` to `UNLOADING`
+- `UPDATING` to `UNLOADING`
+- `UNLOADING` to `PENDING`
+- `UNLOADING` to `FAILED`
 
 </div>
 
-### Settled and Inertial States
+### Waiting for a Fiber to Settle
 
-States divide into **settled** states (solid borders) and **inertial** states (dashed borders). Once a fiber enters an inertial state (`Loading`, `Updating`, or `Unloading`), the current phase runs to completion (bounded by `FiberOptions::apply_timeout` or `FiberOptions::dispose_timeout`, defaulting to 10 seconds) before the fiber responds to new changes.
-
-Use `fiber.await_active().await` when you require the fiber to reach `FiberState::Active`, or `fiber.settle().await` to inspect the settled `FiberSnapshot` without turning non-active states into errors:
+Use `fiber.await_active().await` when you expect the component to become active and want a `Result<(), CoreError>`, or `fiber.settle().await` when you want to inspect the settled `FiberSnapshot` directly:
 
 ```rust
 use std::sync::Arc;
 use cordis_core::{Component, Context, CoreError, EffectOutput, FiberOptions, FiberSnapshot};
 
 struct ServerConfig {
-    port: u16,
+  port: u16,
 }
 
-async fn mount_service(ctx: &Context) -> Result<(), CoreError> {
-    let comp = Component::with_config::<ServerConfig, _>(|_ctx, cfg| {
-        let _port = cfg.port;
-        Ok(EffectOutput::None)
-    })
-    .with_name("my-service");
+async fn mount_server(ctx: &Context) -> Result<(), CoreError> {
+  let comp = Component::with_config::<ServerConfig, _>(|_ctx, cfg| {
+    let _port = cfg.port;
+    Ok(EffectOutput::None)
+  })
+  .with_name("server");
 
-    let fiber = ctx.use_component_with(comp, Arc::new(ServerConfig { port: 8080 }), FiberOptions::default())?;
+  let fiber = ctx.use_component_with(
+    comp,
+    Arc::new(ServerConfig { port: 8080 }),
+    FiberOptions::default(),
+  )?;
 
-    // Wait for Active (returns Err(CoreError::Pending / Disposed / ...) otherwise)
-    fiber.await_active().await?;
+  // Option A: assert active (returns Err on Pending, Failed, or Disposed)
+  fiber.await_active().await?;
 
-    // Or inspect the settled snapshot directly
-    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-    Ok(())
+  // Option B: inspect the settled FiberSnapshot directly
+  match fiber.settle().await {
+    FiberSnapshot::Active => {}
+    FiberSnapshot::Pending { missing } => eprintln!("waiting on: {missing:?}"),
+    FiberSnapshot::Failed { reason } => eprintln!("failed: {reason}"),
+    FiberSnapshot::Disposed => eprintln!("disposed"),
+    _ => {}
+  }
+
+  Ok(())
 }
 ```
 
-The table below compares `fiber.await_active().await` and `fiber.settle().await` across settled states:
+The table below compares `fiber.await_active().await` and `fiber.settle().await` across the settled states:
 
-| State      | `fiber.await_active().await`       | `fiber.settle().await`               |
-| ---------- | ---------------------------------- | ------------------------------------ |
-| `Active`   | `Ok(())`                           | `FiberSnapshot::Active`              |
-| `Pending`  | `Err(CoreError::Pending(missing))` | `FiberSnapshot::Pending { missing }` |
-| `Failed`   | `Err(original_core_error)`         | `FiberSnapshot::Failed { reason }`   |
-| `Disposed` | `Err(CoreError::Disposed)`         | `FiberSnapshot::Disposed`            |
-
-You can also read the current state synchronously at any time with `fiber.state()` or `fiber.snapshot()`.
+| Settled State          | `fiber.await_active().await`       | `fiber.settle().await`               |
+| ---------------------- | ---------------------------------- | ------------------------------------ |
+| `FiberState::Active`   | `Ok(())`                           | `FiberSnapshot::Active`              |
+| `FiberState::Pending`  | `Err(CoreError::Pending(missing))` | `FiberSnapshot::Pending { missing }` |
+| `FiberState::Failed`   | `Err(original_error)`              | `FiberSnapshot::Failed { reason }`   |
+| `FiberState::Disposed` | `Err(CoreError::Disposed)`         | `FiberSnapshot::Disposed`            |
 
 ### Running and Ready States
 
-- **Running**: A fiber accepts new effects (`ctx.effect`), tasks (`fiber.task`), and child components while in `Loading`, `Active`, or `Updating` and not disposed. Calling these APIs outside a running state returns `Err(CoreError::NotRunning)` or `Err(CoreError::Disposed)`. Each reload increments `fiber.generation()`; using a `Context` from an older generation returns `Err(CoreError::StaleContext { expected, actual })`.
-- **Ready**: `fiber.is_ready()` returns `true` in `FiberState::Active` and `FiberState::Updating`, indicating that services provided by the fiber are visible to consumers via `Inject` and `ctx.service::<S>()`.
+- **Running**: A fiber accepts new effects (`ctx.effect`), tasks (`fiber.task`), and child fibers while in `Loading`, `Active`, or `Updating` and not disposed. Attempting to register an effect or task otherwise returns `Err(CoreError::NotRunning)` or `Err(CoreError::Disposed)`.
+- **Ready (`fiber.is_ready()`)**: Returns `true` in `FiberState::Active` and `FiberState::Updating`, indicating that services provided by the fiber are visible to dependent fibers through `Inject` and `ctx.service::<S>()`.
 
 ## Configuration Updates
 
-A fiber's configuration can be updated dynamically through `fiber.update(Arc::new(next_config)).await`. By default, an update restarts the fiber with the new configuration, while components can opt into in-place reconciliation via `ctx.fiber().on_update(...)`.
+A fiber's configuration can be updated dynamically through `fiber.update(config)`. By default, an update replaces the stored configuration and restarts the fiber; components can opt into in-place reconciliation by registering an update hook with `fiber.on_update(...)`.
 
 ### Triggering an Update
 
-Call `fiber.update(Arc::new(config)).await` to submit a new configuration (`Arc<dyn Any + Send + Sync>`) to an existing fiber:
+Call `fiber.update(Arc::new(next_config)).await` to submit a new configuration:
 
 ```rust
 use std::sync::Arc;
 use cordis_core::{CoreError, Fiber};
 
-struct ProxyConfig {
-    port: u16,
+struct ServerConfig {
+  port: u16,
 }
 
 async fn reconfigure(fiber: &Fiber) -> Result<(), CoreError> {
-    fiber.update(Arc::new(ProxyConfig { port: 9090 })).await?;
-    Ok(())
+  fiber.update(Arc::new(ServerConfig { port: 9090 })).await?;
+  Ok(())
 }
 ```
 
-If another update is submitted before an earlier pending update is accepted, the earlier request is superseded and resolves to `Err(CoreError::Custom("update superseded before it was accepted"))`. Submitting an update to a disposed fiber returns `Err(CoreError::Disposed)`.
+If another `fiber.update(...)` arrives before an earlier pending update is accepted by the fiber driver, the earlier update future resolves with `Err(CoreError::Custom("update superseded before it was accepted"))`. Submitting an update to a disposed fiber resolves with `Err(CoreError::Disposed)`.
 
 How a fiber handles an accepted update depends on its state:
 
-- `Active`: enters `Updating`, runs registered `on_update` hooks (if any), and falls back to a full restart unless a hook handles the update in place.
-- `Pending`: stores the new configuration until required services become ready.
-- `Failed`: clears the stored failure and transitions to `Loading` or `Pending` depending on service availability.
-- `Loading`, `Updating`, or `Unloading`: queues the latest pending update and processes it once the current inertial phase completes.
-- `Disposed`: returns `Err(CoreError::Disposed)`.
+- `Active` with `on_update` hooks: transitions to `Updating` and runs the registered update hook cascade in place, then returns to `Active` without unloading dependent fibers.
+- `Active` without `on_update` hooks (or when a hook invokes `next().await`): stores the new configuration and restarts the fiber (`Unloading` -> `Loading` -> `Active`).
+- `Pending` / `Failed`: clears any previous failure, stores the new configuration, and re-evaluates dependencies (`Loading` or `Pending`).
+- `Disposed`: rejects with `Err(CoreError::Disposed)`.
 
-### Reconciling an Update In Place
+### Reconciling an Update In Place (`Fiber::on_update`)
 
-Components that can apply configuration changes without unloading register an update hook on their fiber with `ctx.fiber().on_update(...)`. The hook receives `(next_config: Arc<dyn Any + Send + Sync>, next: AsyncNext<()>)`:
+Register an update hook on `ctx.fiber().on_update(...)` to handle configuration changes without restarting the fiber. The hook receives `(next_config: Arc<dyn Any + Send + Sync>, next: AsyncNext<()>)`:
+
+- **Return `Ok(())` without calling `next().await`**: applies the update in place while the fiber remains ready (`Updating` -> `Active`), keeping dependent fibers running.
+- **Call `next().await`**: delegates to the next update hook, or falls back to a full fiber restart if no inner hook handles it.
 
 ```rust
 use std::sync::{Arc, RwLock};
@@ -169,101 +179,99 @@ use cordis_core::{Component, CoreError, EffectOutput};
 
 #[derive(Clone)]
 struct ProxyConfig {
-    target: String,
+  target: String,
 }
 
 fn proxy_component() -> Component {
-    Component::with_config::<ProxyConfig, _>(|ctx, config| {
-        let current = Arc::new(RwLock::new(config.target.clone()));
-        let current_update = Arc::clone(&current);
+  Component::with_config::<ProxyConfig, _>(|ctx, cfg| {
+    let current = Arc::new(RwLock::new((*cfg).clone()));
+    let state = Arc::clone(&current);
 
-        ctx.fiber().on_update(move |next_cfg, next| {
-            let current_update = Arc::clone(&current_update);
-            Box::pin(async move {
-                if let Ok(typed) = next_cfg.downcast::<ProxyConfig>() {
-                    if let Ok(mut guard) = current_update.write() {
-                        *guard = typed.target.clone();
-                    }
-                    // Omitting `next().await` applies the update in place.
-                    return Ok(());
-                }
-                // Calling `next().await` opts out and falls back to a full restart.
-                next().await
-            })
-        })?;
+    ctx.fiber().on_update(move |raw_cfg, next| {
+      let state = Arc::clone(&state);
+      Box::pin(async move {
+        if let Some(next_cfg) = raw_cfg.downcast_ref::<ProxyConfig>() {
+          if let Ok(mut guard) = state.write() {
+            *guard = next_cfg.clone();
+          }
+          // Applied in place — omit `next().await` to avoid restarting the fiber.
+          Ok(())
+        } else {
+          // Fall back to a full restart for unrecognized config types.
+          next().await
+        }
+      })
+    })?;
 
-        Ok(EffectOutput::None)
-    })
-    .with_name("server:proxy")
+    Ok(EffectOutput::None)
+  })
+  .with_name("proxy")
 }
 ```
 
-- **Omitting `next().await`**: applies the update in place while the fiber remains ready (`is_ready() == true`), keeping dependent components running.
-- **Calling `next().await`**: passes control to the next update hook or falls back to unloading and reloading the fiber with the new configuration.
-
-You can also trigger an explicit reload with the current configuration at any time via `fiber.restart()?`.
-
 ## Graceful Shutdown
 
-When a fiber unloads, asynchronous work triggered by event listeners, HTTP routes, or background workers may still be in flight. `cordis-core` provides `fiber.task()`, `ctx.spawn()`, and `fiber.signal()` to coordinate draining and cancellation before reverting the fiber's effects.
+When a fiber unloads, asynchronous callbacks (such as event listeners or background workers) may still be in flight. `cordis-core` provides `Fiber::task` to track in-flight work and `Fiber::signal` (`AbortSignal`) to cancel work cooperatively before reverting effects.
 
-### Tracked Tasks (`fiber.task`)
+### Tracked Tasks (`Fiber::task`)
 
-`fiber.task(fut)` wraps a future as a tracked task on a running fiber and returns `Result<BoxFuture<'static, T>, CoreError>`. During unloading, Cordis waits for every active task to finish (up to `FiberOptions::dispose_timeout`) before reverting the fiber's effects:
+`fiber.task(fut)` wraps a future so the fiber increments its active task counter while the future runs. During `Unloading`, the fiber aborts `fiber.signal()` and waits for all tracked tasks to complete (bounded by `FiberOptions::dispose_timeout`, defaulting to `10s`) before unregistering services and running disposers:
 
 ```rust
+use std::sync::Arc;
 use cordis_core::{Context, CoreError, event_key};
 
-event_key!(pub SyncEvent => "archive/sync", String);
-
-async fn sync_archive(_url: &str) -> Result<(), CoreError> {
-    Ok(())
-}
+event_key!(struct SyncRequested => "archive/sync", String);
 
 fn register_sync(ctx: &Context) -> Result<(), CoreError> {
-    let fiber = ctx.fiber().clone();
-    ctx.on_default::<SyncEvent, _>(move |url| {
-        let url = url.clone();
-        if let Ok(task) = fiber.task(async move {
-            let _ = sync_archive(&url).await;
-        }) {
-            tokio::spawn(task);
-        }
-        Ok(())
-    })?;
+  let fiber = ctx.fiber().clone();
+  ctx.on_default::<SyncRequested, _>(move |url| {
+    let url = url.clone();
+    let fiber_for_task = fiber.clone();
+    if let Ok(tracked) = fiber.task(async move {
+      let _ = (fiber_for_task, url);
+      // Perform async work; fiber unload waits for this future to settle.
+    }) {
+      fiber.ctx().spawn(tracked);
+    }
     Ok(())
+  })?;
+  Ok(())
 }
 ```
 
 Caveats:
 
-- Calling `fiber.task(...)` when the fiber is not running returns `Err(CoreError::NotRunning)` or `Err(CoreError::Disposed)`.
-- A task must not await its own fiber's `dispose()` or `settle()` during unloading; otherwise unloading waits until `dispose_timeout` expires.
-- For fire-and-forget background futures tied to the fiber, `ctx.spawn(Box::pin(fut))` registers the task and automatically cancels it if `dispose_timeout` expires during unload.
+- Calling `fiber.task(...)` when the fiber is not running returns `Err(CoreError::NotRunning)` (or `Err(CoreError::Disposed)`).
+- A task must not await its own fiber's disposal or cleanup; doing so will hit `FiberOptions::dispose_timeout`.
 
-### Abort Signal (`fiber.signal`)
+### Cooperative Cancellation (`Fiber::signal`)
 
-`fiber.signal()` returns an `AbortSignal` that triggers as soon as the fiber begins unloading or is disposed. A fresh `AbortSignal` is created on each reload generation.
+`fiber.signal()` returns an `AbortSignal` that aborts as soon as the fiber starts unloading or is disposed. A fresh signal is created lazily for each `Loading` generation.
 
-A tracked task that ignores `fiber.signal()` runs until completion (or `dispose_timeout`). To stop work promptly during unloading, race cancellable operations against `signal.aborted()` or check `signal.is_aborted()` at checkpoints:
+Use `signal.is_aborted()` at checkpoints, register a callback via `signal.on_abort(...)` / `signal.on_abort_scoped(...)`, or race work against `signal.aborted()`:
 
 ```rust
-use cordis_core::{Context, CoreError};
+use cordis_core::{CoreError, Fiber};
 
-async fn run_cancellable_work(ctx: &Context) -> Result<(), CoreError> {
-    let signal = ctx.fiber().signal();
-    let task = ctx.fiber().task(async move {
-        tokio::select! {
-            _ = signal.aborted() => {
-                // Cooperative shutdown requested.
-            }
-            _ = async {
-                // Perform cancellable async work here.
-            } => {}
-        }
-    })?;
-
-    task.await;
-    Ok(())
+async fn cancellable_work(fiber: &Fiber) -> Result<(), CoreError> {
+  let signal = fiber.signal();
+  let task = fiber.task(async move {
+    tokio::select! {
+      _ = signal.aborted() => {
+        // Fiber is unloading — exit promptly.
+      }
+      _ = do_work() => {}
+    }
+  })?;
+  task.await;
+  Ok(())
 }
+
+async fn do_work() {}
 ```
+
+## See Also
+
+- [Effects](../essentials/effects.md) — registering synchronous and asynchronous effects with `Context::effect`.
+- [Fiber Reference](../../reference/cordis/fiber.md) — full API tables for `Fiber`, `FiberState`, `FiberSnapshot`, `FiberOptions`, and `AbortSignal`.
