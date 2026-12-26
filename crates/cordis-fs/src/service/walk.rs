@@ -1,8 +1,7 @@
 use super::{Fs, conf_root, op_ctx};
 use crate::{
   DirEntry, EntryType, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, GlobMatcher, PathInput, WalkEntry, WalkOptions,
-  error::{ensure, inv_path},
-  path::{FastHashSet, ensure_trailing_slash, is_hierarchical, join_child_url},
+  path::{FastHashSet, ensure_trailing_slash, join_child_url},
 };
 use futures_util::stream::{self, BoxStream};
 use std::sync::Arc;
@@ -265,9 +264,7 @@ impl WalkState {
 impl Fs {
   fn walk_stream(&self, root: PathInput, matcher: Option<GlobMatcher>, empty_glob: bool, mut opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
     let build = || -> FsResult<BoxStream<'static, FsResult<WalkEntry>>> {
-      let mut root_url = self.resolve(root)?;
-      ensure(is_hierarchical(&root_url), || inv_path(&root_url, format!("non-hierarchical {root_url}")))?;
-      ensure_trailing_slash(&mut root_url);
+      let root_url = self.resolve_dir(root)?;
       let exclude = (!opts.exclude.is_empty()).then(|| GlobMatcher::try_new(&opts.exclude)).transpose()?;
       if empty_glob {
         self.check_policy(&root_url, FsPermissionSet::READ, "glob")?;

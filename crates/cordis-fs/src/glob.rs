@@ -2,6 +2,7 @@ use super::{
   FsError, FsResult,
   path::{FastHashSet, path_prefix_match},
 };
+
 const MAX_BRACE_DEPTH: usize = 16;
 const MAX_EXPANDED: usize = 4096;
 
@@ -10,241 +11,207 @@ fn has_glob_meta(s: &str) -> bool {
   s.as_bytes().iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\'))
 }
 #[inline]
-fn is_plain_suffix(s: &str) -> bool {
+fn is_plain_segment(s: &str) -> bool {
   !s.is_empty() && !s.contains('/') && !has_glob_meta(s)
 }
-
 #[inline]
-fn has_path_segment(path: &str, seg: &str) -> bool {
-  let (pb, sb) = (path.as_bytes(), seg.as_bytes());
-  let slen = sb.len();
-  if slen == 0 || pb.len() < slen {
-    return false;
-  }
-  let mut seg_start = 0usize;
-  for (i, &b) in pb.iter().enumerate() {
-    if b == b'/' {
-      if i - seg_start == slen && &pb[seg_start..i] == sb {
-        return true;
-      }
-      seg_start = i + 1;
-    }
-  }
-  pb.len() - seg_start == slen && &pb[seg_start..] == sb
+fn is_simple_ext(suf: &str) -> bool {
+  suf.len() >= 2 && suf.as_bytes()[0] == b'.' && !suf.as_bytes()[1..].contains(&b'.') && is_plain_segment(suf)
 }
-
-#[derive(Debug, Clone)]
-pub(super) enum CompiledGlob {
-  /// `**/*<suffix>` where `<suffix>` has no `/` and no glob metacharacters (e.g. `**/*.rs`).
-  AnyDepthSuffix(String),
-  /// `*<suffix>` where `<suffix>` has no `/` and no glob metacharacters (e.g. `*.lock`).
-  RootSuffix(String),
-  /// `<prefix>/**` where `<prefix>` has no glob metacharacters (e.g. `src/components/**`).
-  PrefixTree(String),
-  /// `**/<dir>/**` where `<dir>` has no `/` and no glob metacharacters (e.g. `**/node_modules/**`).
-  AnyDepthDir(String),
-  /// `<prefix>/*<suffix>` or `<prefix>/**/*<suffix>` where `<prefix>` has no glob meta and `<suffix>` is plain.
-  PrefixSuffix { prefix: String, suffix: String, any_depth: bool },
-  /// General `fast_glob` pattern with pre-computed literal prefix/suffix fast rejectors.
-  General { fg: String, pre: Option<usize>, lit_prefix: String, lit_suffix: String },
+#[inline]
+fn lit_prefix_len(fg: &str) -> usize {
+  if fg.as_bytes().contains(&b'{') {
+    return 0;
+  }
+  fg.as_bytes().iter().position(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\')).unwrap_or(fg.len())
 }
-
+#[inline]
+fn lit_suffix_start(fg: &str, pre: Option<usize>) -> usize {
+  if pre.is_some() || fg.as_bytes().contains(&b'}') {
+    return fg.len();
+  }
+  let start = fg.as_bytes().iter().rposition(|&b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'\\')).map_or(0, |p| p + 1);
+  if fg[..start].ends_with("**") && fg.as_bytes().get(start) == Some(&b'/') { start + 1 } else { start }
+}
+#[inline]
+fn static_dir_prefix(fg: &str) -> Option<&str> {
+  let end = fg.as_bytes().iter().position(|&b| matches!(b, b'*' | b'?' | b'[' | b'{' | b'\\')).unwrap_or(fg.len());
+  fg[..end].rfind('/').map(|pos| &fg[..pos]).filter(|p| !p.is_empty())
+}
 fn check_cost(cost: usize, orig: &str) -> FsResult<()> {
   if cost > MAX_EXPANDED { Err(FsError::invalid_path(None, format!("glob {orig:?} exceeds cap {MAX_EXPANDED}"))) } else { Ok(()) }
 }
-fn charge_cost(cost: &mut usize, delta: usize, orig: &str) -> FsResult<()> {
-  *cost = cost.saturating_add(delta);
-  check_cost(*cost, orig)
-}
 
-impl CompiledGlob {
-  fn classify_fast(pat: &str, pre: Option<usize>) -> Option<Self> {
-    if let Some(rest) = pat.strip_prefix("**/*").filter(|r| is_plain_suffix(r)) {
-      return Some(Self::AnyDepthSuffix(rest.to_owned()));
+fn any_ancestor_match(path: &str, min_len: usize, mut f: impl FnMut(&str) -> bool) -> bool {
+  let mut end = path.len();
+  while end >= min_len {
+    if f(path[..end].trim_start_matches('/')) {
+      return true;
     }
-    if let Some(rest) = pat.strip_prefix('*').filter(|r| is_plain_suffix(r)) {
-      return Some(Self::RootSuffix(rest.to_owned()));
-    }
-    if let Some(k) = pre
-      && k > 0
-    {
-      let head = &pat[..k];
-      if !has_glob_meta(head) {
-        return Some(Self::PrefixTree(head.to_owned()));
-      }
-      if let Some(dir) = head.strip_prefix("**/").filter(|d| is_plain_suffix(d)) {
-        return Some(Self::AnyDepthDir(dir.to_owned()));
-      }
-    }
-    None
-  }
-  pub(super) fn compile_validated(fg: String, pre: Option<usize>) -> Option<Self> {
-    if let Some(fast) = Self::classify_fast(&fg, pre) {
-      return Some(fast);
-    }
-    if pre.is_none() {
-      if let Some((p, s)) = fg.split_once("/**/*")
-        && !p.is_empty()
-        && !has_glob_meta(p)
-        && is_plain_suffix(s)
-      {
-        return Some(Self::PrefixSuffix { prefix: p.to_owned(), suffix: s.to_owned(), any_depth: true });
-      }
-      if let Some((p, s)) = fg.split_once("/*")
-        && !p.is_empty()
-        && !has_glob_meta(p)
-        && is_plain_suffix(s)
-      {
-        return Some(Self::PrefixSuffix { prefix: p.to_owned(), suffix: s.to_owned(), any_depth: false });
-      }
-    }
-    if fast_glob::validate(&fg).is_err() {
-      return None;
-    }
-    let lit_prefix = if !fg.as_bytes().contains(&b'{') {
-      let end = fg.as_bytes().iter().position(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\')).unwrap_or(fg.len());
-      fg[..end].to_owned()
-    } else {
-      String::new()
-    };
-    let lit_suffix = if pre.is_none() && !fg.as_bytes().contains(&b'}') {
-      let start = fg.as_bytes().iter().rposition(|&b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'\\')).map_or(0, |p| p + 1);
-      let suf = &fg[start..];
-      if fg[..start].ends_with("**") { suf.strip_prefix('/').unwrap_or(suf) } else { suf }.to_owned()
-    } else {
-      String::new()
-    };
-    Some(Self::General { fg, pre, lit_prefix, lit_suffix })
-  }
-  #[inline]
-  pub(super) fn is_match(&self, p: &str) -> bool {
-    match self {
-      Self::AnyDepthSuffix(suf) => p.ends_with(suf.as_str()),
-      Self::RootSuffix(suf) => !p.as_bytes().contains(&b'/') && p.ends_with(suf.as_str()),
-      Self::PrefixTree(pre) => path_prefix_match(pre, p),
-      Self::AnyDepthDir(dir) => has_path_segment(p, dir),
-      Self::PrefixSuffix { prefix, suffix, any_depth } => {
-        p.len() >= prefix.len() + 1 + suffix.len()
-          && p.starts_with(prefix.as_str())
-          && p.as_bytes()[prefix.len()] == b'/'
-          && (*any_depth || !p.as_bytes()[prefix.len() + 1..].contains(&b'/'))
-          && p.ends_with(suffix.as_str())
-      }
-      Self::General { fg, pre, lit_prefix, lit_suffix } => {
-        if !lit_prefix.is_empty() && !p.starts_with(lit_prefix.as_str()) {
-          return false;
-        }
-        if !lit_suffix.is_empty() && !p.ends_with(lit_suffix.as_str()) {
-          return false;
-        }
-        fast_glob::glob_match(fg, p) || pre.is_some_and(|k| fast_glob::glob_match(&fg[..k], p))
-      }
+    match path[..end].rfind('/') {
+      Some(pos) if pos > 0 && pos >= min_len => end = pos,
+      _ => break,
     }
   }
-}
-
-#[inline]
-fn is_simple_ext(suf: &str) -> bool {
-  suf.len() >= 2 && suf.as_bytes()[0] == b'.' && !suf.as_bytes()[1..].contains(&b'.')
-}
-
-fn try_expand_any_depth_braces(fg: &str) -> Option<Vec<String>> {
-  let rest = fg.strip_prefix("**/*")?;
-  let open = rest.find('{')?;
-  let body = rest[open + 1..].strip_suffix('}')?;
-  let prefix = &rest[..open];
-  if prefix.contains('/') || has_glob_meta(prefix) || body.is_empty() {
-    return None;
-  }
-  let mut out = Vec::new();
-  for alt in body.split(',') {
-    if alt.is_empty() || alt.contains('/') || has_glob_meta(alt) {
-      return None;
-    }
-    let mut s = String::with_capacity(prefix.len() + alt.len());
-    s.push_str(prefix);
-    s.push_str(alt);
-    out.push(s);
-  }
-  Some(out)
+  false
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct GlobPattern {
+  fg: String,
+  pre: Option<usize>,
+  lit_prefix_len: usize,
+  lit_suffix_start: usize,
+  trail: bool,
+}
+impl GlobPattern {
+  pub(super) fn compile(fg: String, pre: Option<usize>, trail: bool) -> Option<Self> {
+    if fg.as_bytes().iter().any(|&b| matches!(b, b'[' | b']' | b'{' | b'}' | b'\\')) {
+      fast_glob::validate(&fg).ok()?;
+    }
+    let lit_prefix_len = lit_prefix_len(&fg).min(pre.unwrap_or(fg.len()));
+    let lit_suffix_start = lit_suffix_start(&fg, pre);
+    Some(Self { fg, pre, lit_prefix_len, lit_suffix_start, trail })
+  }
+  #[inline]
+  pub(super) fn is_match(&self, p: &str) -> bool {
+    if self.lit_prefix_len > 0 && !p.starts_with(&self.fg[..self.lit_prefix_len]) {
+      return false;
+    }
+    if self.lit_suffix_start < self.fg.len() && !p.ends_with(&self.fg[self.lit_suffix_start..]) {
+      return false;
+    }
+    let suf_len = self.fg.len() - self.lit_suffix_start;
+    if self.pre.is_none() && p.len() >= self.lit_prefix_len + suf_len {
+      match &self.fg[self.lit_prefix_len..self.lit_suffix_start] {
+        "**/*" | "**" => return true,
+        "*" => return !p.as_bytes()[self.lit_prefix_len..p.len() - suf_len].contains(&b'/'),
+        _ => {}
+      }
+    }
+    if self.pre.is_none() && self.lit_prefix_len > 0 {
+      return fast_glob::glob_match(&self.fg[self.lit_prefix_len..], &p[self.lit_prefix_len..]);
+    }
+    fast_glob::glob_match(&self.fg, p) || self.pre.is_some_and(|k| fast_glob::glob_match(&self.fg[..k], p))
+  }
+  pub(super) fn matches_upward(&self, path: &str, min_len: usize) -> bool {
+    if self.pre.is_some() { self.is_match(path.trim_start_matches('/')) } else { any_ancestor_match(path, min_len, |s| self.is_match(s)) }
+  }
+}
+
+fn try_expand_any_depth_exts(fg: &str) -> Option<Vec<String>> {
+  let (prefix, rest) = fg.strip_prefix("**/*")?.split_once('{')?;
+  let body = rest.strip_suffix('}')?;
+  if prefix.contains('/') || has_glob_meta(prefix) || body.is_empty() {
+    return None;
+  }
+  body.split(',').map(|alt| Some(format!("{prefix}{alt}")).filter(|s| is_simple_ext(s))).collect()
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct GlobMatcher {
   literals: Option<FastHashSet<String>>,
   dir_literals: Option<FastHashSet<String>>,
-  ext_suffixes: Vec<String>,
   ext_set: Option<FastHashSet<String>>,
   ext_len_mask: u64,
   any_depth_dirs: Option<FastHashSet<String>>,
   any_depth_dir_len_mask: u64,
-  patterns: Vec<(CompiledGlob, bool)>,
-  prune_prefixes: Option<Vec<String>>,
+  patterns: Vec<GlobPattern>,
+  prune_prefixes: Vec<String>,
+  prune_disabled: bool,
   has_trail_patterns: bool,
   unbounded_depth: bool,
   max_pat_depth: usize,
   cost: usize,
 }
-impl Default for GlobMatcher {
-  fn default() -> Self {
-    Self {
-      literals: None,
-      dir_literals: None,
-      ext_suffixes: Vec::new(),
-      ext_set: None,
-      ext_len_mask: 0,
-      any_depth_dirs: None,
-      any_depth_dir_len_mask: 0,
-      patterns: Vec::new(),
-      prune_prefixes: Some(Vec::new()),
-      has_trail_patterns: false,
-      unbounded_depth: false,
-      max_pat_depth: 0,
-      cost: 0,
-    }
-  }
-}
 impl GlobMatcher {
   pub fn try_new<I: IntoIterator<Item = S>, S: AsRef<str>>(raw: I) -> FsResult<Self> {
     let mut m = Self::default();
-    raw.into_iter().try_for_each(|r| m.push_raw(r.as_ref()))?;
+    raw.into_iter().try_for_each(|r| m.push_raw(r.as_ref(), true))?;
     m.finalize();
     Ok(m)
   }
   pub fn new<I: IntoIterator<Item = S>, S: AsRef<str>>(raw: I) -> Self {
     let mut m = Self::default();
-    raw.into_iter().for_each(|r| _ = m.push_raw(r.as_ref()));
+    raw.into_iter().for_each(|r| _ = m.push_raw(r.as_ref(), true));
     m.finalize();
     m
   }
+  pub(super) fn push_watch_pattern(&mut self, raw: &str) -> FsResult<()> {
+    self.cost = 0;
+    self.push_raw(raw, false)
+  }
   fn finalize(&mut self) {
-    if self.ext_suffixes.len() > 1 {
-      self.ext_suffixes.sort_unstable();
-      self.ext_suffixes.dedup();
-    }
-    if self.ext_suffixes.len() > 6 {
-      self.ext_set = Some(self.ext_suffixes.iter().cloned().collect());
-    }
-    if let Some(ref mut prefixes) = self.prune_prefixes
-      && prefixes.len() > 1
-    {
-      prefixes.sort_unstable();
-      prefixes.dedup();
+    if !self.prune_disabled && self.prune_prefixes.len() > 1 {
+      self.prune_prefixes.sort_unstable();
+      self.prune_prefixes.dedup();
     }
   }
   #[inline]
   fn record_prune_prefix(&mut self, prefix: Option<&str>) {
-    if let Some(ref mut prefixes) = self.prune_prefixes {
+    if !self.prune_disabled {
       match prefix {
-        Some(p) if !p.is_empty() => prefixes.push(p.to_owned()),
-        _ => self.prune_prefixes = None,
+        Some(p) if !p.is_empty() => self.prune_prefixes.push(p.to_owned()),
+        _ => {
+          self.prune_disabled = true;
+          self.prune_prefixes.clear();
+        }
       }
     }
   }
   #[inline]
   pub(crate) fn may_match_descendant(&self, dir_rel: &str) -> bool {
-    let Some(ref prefixes) = self.prune_prefixes else { return true };
-    prefixes.iter().any(|pre| path_prefix_match(dir_rel, pre) || path_prefix_match(pre, dir_rel))
+    self.prune_disabled || self.prune_prefixes.iter().any(|pre| path_prefix_match(dir_rel, pre) || path_prefix_match(pre, dir_rel))
+  }
+  #[inline(always)]
+  fn matches_any_depth_dir(&self, n: &str) -> bool {
+    let Some(ref dirs) = self.any_depth_dirs else { return false };
+    let nb = n.as_bytes();
+    let mut seg_start = 0usize;
+    for (i, &b) in nb.iter().enumerate() {
+      if b == b'/' {
+        let seg_len = i - seg_start;
+        if seg_len > 0 && (self.any_depth_dir_len_mask & (1u64 << seg_len.min(63))) != 0 && dirs.contains(&n[seg_start..i]) {
+          return true;
+        }
+        seg_start = i + 1;
+      }
+    }
+    let seg_len = nb.len() - seg_start;
+    seg_len > 0 && (self.any_depth_dir_len_mask & (1u64 << seg_len.min(63))) != 0 && dirs.contains(&n[seg_start..])
+  }
+  #[inline(always)]
+  fn has_ext(&self, ext: &str) -> bool {
+    (self.ext_len_mask & (1u64 << ext.len().min(63))) != 0 && self.ext_set.as_ref().is_some_and(|s| s.contains(ext))
+  }
+  #[inline(always)]
+  fn matches_ext(&self, n: &str) -> bool {
+    let nb = n.as_bytes();
+    let mut i = nb.len();
+    while i > 0 {
+      i -= 1;
+      match nb[i] {
+        b'.' => return self.has_ext(&n[i..]),
+        b'/' => return false,
+        _ => {}
+      }
+    }
+    false
+  }
+  #[inline]
+  fn matches_ext_any_segment(&self, n: &str) -> bool {
+    let mut last_dot = usize::MAX;
+    for (i, &b) in n.as_bytes().iter().enumerate() {
+      if b == b'.' {
+        last_dot = i;
+      } else if b == b'/' && last_dot != usize::MAX {
+        if self.has_ext(&n[last_dot..i]) {
+          return true;
+        }
+        last_dot = usize::MAX;
+      }
+    }
+    last_dot != usize::MAX && self.has_ext(&n[last_dot..])
   }
   fn matches_inner(&self, path: &str, is_dir: bool) -> bool {
     let n = path.trim_start_matches('/');
@@ -254,65 +221,41 @@ impl GlobMatcher {
     if self.literals.as_ref().is_some_and(|l| l.contains(n)) || (is_dir && self.dir_literals.as_ref().is_some_and(|d| d.contains(n))) {
       return true;
     }
-    let nb = n.as_bytes();
-    if self.ext_len_mask != 0 {
-      let mut i = nb.len();
-      while i > 0 {
-        i -= 1;
-        match nb[i] {
-          b'.' => {
-            let ext = &n[i..];
-            let bit = 1u64 << ext.len().min(63);
-            if (self.ext_len_mask & bit) != 0 {
-              let matched = match &self.ext_set {
-                Some(set) => set.contains(ext),
-                None => self.ext_suffixes.iter().any(|e| e.as_str() == ext),
-              };
-              if matched {
-                return true;
-              }
-            }
-            break;
-          }
-          b'/' => break,
-          _ => {}
-        }
-      }
+    if (self.ext_len_mask != 0 && self.matches_ext(n)) || self.matches_any_depth_dir(n) {
+      return true;
     }
-    if let Some(ref dirs) = self.any_depth_dirs {
-      let mut seg_start = 0usize;
-      for (i, &b) in nb.iter().enumerate() {
-        if b == b'/' {
-          let seg_len = i - seg_start;
-          if seg_len > 0 && (self.any_depth_dir_len_mask & (1u64 << seg_len.min(63))) != 0 && dirs.contains(&n[seg_start..i]) {
-            return true;
-          }
-          seg_start = i + 1;
-        }
-      }
-      let seg_len = nb.len() - seg_start;
-      if seg_len > 0 && (self.any_depth_dir_len_mask & (1u64 << seg_len.min(63))) != 0 && dirs.contains(&n[seg_start..]) {
-        return true;
-      }
-    }
-    if self.patterns.iter().any(|(pat, _)| pat.is_match(n)) {
+    if self.patterns.iter().any(|pat| pat.is_match(n)) {
       return true;
     }
     if is_dir && self.has_trail_patterns {
+      let nb = n.as_bytes();
       if nb.len() < 512 {
         let mut buf = [0u8; 512];
         buf[..nb.len()].copy_from_slice(nb);
         buf[nb.len()] = b'/';
         if let Ok(ws) = std::str::from_utf8(&buf[..nb.len() + 1]) {
-          return self.patterns.iter().any(|(pat, trail)| *trail && pat.is_match(ws));
+          return self.patterns.iter().any(|pat| pat.trail && pat.is_match(ws));
         }
       }
       let mut ws = String::with_capacity(n.len() + 1);
       ws.push_str(n);
       ws.push('/');
-      return self.patterns.iter().any(|(pat, trail)| *trail && pat.is_match(&ws));
+      return self.patterns.iter().any(|pat| pat.trail && pat.is_match(&ws));
     }
     false
+  }
+  pub(super) fn matches_upward(&self, path: &str) -> bool {
+    let n = path.trim_start_matches('/');
+    if n.is_empty() {
+      return false;
+    }
+    if self.matches_any_depth_dir(n) || (self.ext_len_mask != 0 && self.matches_ext_any_segment(n)) {
+      return true;
+    }
+    if self.literals.is_none() && self.patterns.is_empty() {
+      return false;
+    }
+    any_ancestor_match(n, 1, |s| self.literals.as_ref().is_some_and(|l| l.contains(s)) || self.patterns.iter().any(|p| p.is_match(s)))
   }
   pub fn is_match(&self, path: &str) -> bool {
     self.matches_inner(path, false)
@@ -324,69 +267,42 @@ impl GlobMatcher {
     if self.unbounded_depth {
       return None;
     }
-    if self.literals.as_ref().is_none_or(FastHashSet::is_empty) && self.ext_suffixes.is_empty() && self.any_depth_dirs.is_none() && self.patterns.is_empty() {
+    if self.literals.as_ref().is_none_or(FastHashSet::is_empty) && self.ext_set.is_none() && self.any_depth_dirs.is_none() && self.patterns.is_empty() {
       return Some(0);
     }
     let lit_max = self.literals.as_ref().and_then(|l| l.iter().map(|s| s.trim_end_matches('/').bytes().filter(|&b| b == b'/').count() + 1).max()).unwrap_or(0);
     Some(lit_max.max(self.max_pat_depth))
   }
-  fn push_any_depth_suffix(&mut self, suf: String) {
-    self.prune_prefixes = None;
-    if is_simple_ext(&suf) {
-      self.ext_len_mask |= 1u64 << suf.len().min(63);
-      self.ext_suffixes.push(suf);
-    } else {
-      self.patterns.push((CompiledGlob::AnyDepthSuffix(suf), false));
-    }
+  fn push_ext(&mut self, suf: String) {
+    self.record_prune_prefix(None);
+    self.ext_len_mask |= 1u64 << suf.len().min(63);
+    self.ext_set.get_or_insert_with(FastHashSet::default).insert(suf);
   }
   fn push_any_depth_dir(&mut self, dir: String) {
-    self.prune_prefixes = None;
+    self.record_prune_prefix(None);
     self.any_depth_dir_len_mask |= 1u64 << dir.len().min(63);
     self.any_depth_dirs.get_or_insert_with(FastHashSet::default).insert(dir);
   }
-  fn push_compiled(&mut self, compiled: CompiledGlob, trail: bool) {
-    match compiled {
-      CompiledGlob::AnyDepthSuffix(suf) if !trail => self.push_any_depth_suffix(suf),
-      CompiledGlob::AnyDepthDir(dir) if !trail => self.push_any_depth_dir(dir),
-      CompiledGlob::PrefixTree(ref p) => {
-        self.record_prune_prefix(Some(p));
-        self.patterns.push((compiled, trail));
-      }
-      CompiledGlob::PrefixSuffix { ref prefix, .. } => {
-        self.record_prune_prefix(Some(prefix));
-        self.patterns.push((compiled, trail));
-      }
-      CompiledGlob::RootSuffix(_) => {
-        self.patterns.push((compiled, trail));
-      }
-      CompiledGlob::General { ref lit_prefix, .. } => {
-        let pre_opt = lit_prefix.rfind('/').map(|pos| &lit_prefix[..pos]).filter(|p| !p.is_empty());
-        self.record_prune_prefix(pre_opt);
-        self.patterns.push((compiled, trail));
-      }
-      compiled => {
-        self.prune_prefixes = None;
-        self.patterns.push((compiled, trail));
-      }
-    }
-  }
-  fn push_raw(&mut self, raw: &str) -> FsResult<()> {
+  fn push_raw(&mut self, raw: &str, braces: bool) -> FsResult<()> {
     let t = raw.trim_start_matches('/');
     if t.is_empty() {
       return Ok(());
     }
-    let pre = t.strip_suffix("/**").filter(|h| !h.is_empty()).map(str::len);
-    if let Some(fast) = CompiledGlob::classify_fast(t, pre) {
-      charge_cost(&mut self.cost, t.len(), raw)?;
-      if matches!(fast, CompiledGlob::RootSuffix(_)) {
-        self.max_pat_depth = self.max_pat_depth.max(1);
-      } else {
-        self.unbounded_depth = true;
-      }
-      self.push_compiled(fast, false);
+    if let Some(suf) = t.strip_prefix("**/*").filter(|r| is_simple_ext(r)) {
+      self.cost = self.cost.saturating_add(t.len());
+      check_cost(self.cost, raw)?;
+      self.unbounded_depth = true;
+      self.push_ext(suf.to_owned());
       return Ok(());
     }
-    match scan_glob(t, raw, true, &mut self.cost)? {
+    if let Some(dir) = t.strip_prefix("**/").and_then(|r| r.strip_suffix("/**")).filter(|d| is_plain_segment(d)) {
+      self.cost = self.cost.saturating_add(t.len());
+      check_cost(self.cost, raw)?;
+      self.unbounded_depth = true;
+      self.push_any_depth_dir(dir.to_owned());
+      return Ok(());
+    }
+    match scan_glob(t, raw, braces, &mut self.cost)? {
       ScannedGlob::Invalid => {}
       ScannedGlob::Literal(lit) => {
         if let Some(slash) = lit.rfind('/') {
@@ -399,28 +315,29 @@ impl GlobMatcher {
       }
       ScannedGlob::Pattern { fg, max_slashes, trail } => {
         let pre = fg_globstar_prefix(&fg);
-        if !trail
+        if braces
+          && !trail
           && pre.is_none()
-          && let Some(expanded) = try_expand_any_depth_braces(&fg)
+          && let Some(expanded) = try_expand_any_depth_exts(&fg)
         {
-          match max_slashes {
-            Some(s) => self.max_pat_depth = self.max_pat_depth.max(s + 1),
-            None => self.unbounded_depth = true,
-          }
+          self.unbounded_depth = true;
           for suf in expanded {
-            self.push_any_depth_suffix(suf);
+            self.push_ext(suf);
           }
           return Ok(());
         }
-        let Some(compiled) = CompiledGlob::compile_validated(fg, pre) else {
+        let Some(pat) = GlobPattern::compile(fg, pre, trail) else {
           return Ok(());
         };
         match max_slashes {
           Some(s) => self.max_pat_depth = self.max_pat_depth.max(s + 1),
           None => self.unbounded_depth = true,
         }
+        if max_slashes != Some(0) {
+          self.record_prune_prefix(static_dir_prefix(&pat.fg));
+        }
         self.has_trail_patterns |= trail;
-        self.push_compiled(compiled, trail);
+        self.patterns.push(pat);
       }
     }
     Ok(())

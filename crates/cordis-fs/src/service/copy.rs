@@ -150,11 +150,7 @@ impl Fs {
       if sm.provider.supported_ops().stat {
         let st = if opts.dereference { self.stat(&from).await? } else { self.lstat(&from).await? };
         if st.entry_type == EntryType::Directory {
-          ensure(!Self::is_same_or_descendant(&from, &to), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
-          if sm.provider.supported_ops().realpath || dm.provider.supported_ops().realpath {
-            let (sc, dc) = (self.resolve_for_containment(&from).await, self.resolve_for_containment(&to).await);
-            ensure(!Self::is_same_or_descendant(&sc, &dc), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
-          }
+          self.check_containment(&from, &to, &sm, &dm, "copy").await?;
         }
       }
       return self.copy_tree_tracked(from, to, opts).await.0;
