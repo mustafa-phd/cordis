@@ -550,7 +550,7 @@ impl Include {
         let staged = validate_and_diff(&i.effective_tree, next, &i.components)?;
         (i.revision, staged, i.components.clone(), i.wasm.clone())
       };
-      prevalidate_wasm_actions_async(staged.actions.clone(), wasm_ctx, components).await?;
+      let prepared = prevalidate_wasm_actions_async(staged.actions.clone(), wasm_ctx, components).await?;
       let mut inner = lock(&st.inner);
       if inner.disposed {
         return Ok(());
@@ -558,9 +558,30 @@ impl Include {
       if inner.revision != revision {
         continue;
       }
-      match digest {
-        Some(d) => inner.finish_commit(staged, st.url.as_str(), d)?,
-        None => inner.commit_staged(staged)?,
+      let target_rev = revision.wrapping_add(1);
+      let prev_active_rev = inner.wasm.active_revision.swap(target_rev, Ordering::AcqRel);
+      let mut inserted_keys = Vec::with_capacity(prepared.len());
+      {
+        let mut pre = lock(&inner.wasm.prevalidated);
+        pre.retain(|_, (rev, _, _)| *rev == target_rev);
+        for (k, (p, m)) in prepared {
+          inserted_keys.push(k.clone());
+          pre.insert(k, (target_rev, p, m));
+        }
+      }
+      let commit_res = match digest {
+        Some(d) => inner.finish_commit(staged, st.url.as_str(), d),
+        None => inner.commit_staged(staged),
+      };
+      if let Err(err) = commit_res {
+        inner.wasm.active_revision.store(prev_active_rev, Ordering::Release);
+        let mut pre = lock(&inner.wasm.prevalidated);
+        for k in inserted_keys {
+          if pre.get(&k).is_some_and(|(rev, _, _)| *rev == target_rev) {
+            pre.remove(&k);
+          }
+        }
+        return Err(err);
       }
       let rev = inner.revision;
       drop(inner);
@@ -624,19 +645,40 @@ impl Include {
   }
   async fn apply_preloaded(&self, pre: PreloadedInclude) -> Result<(), IncludeError> {
     let st = &self.state;
-    let (components, wasm) = {
+    let (revision, components, wasm) = {
       let i = lock(&st.inner);
-      (i.components.clone(), i.wasm.clone())
+      (i.revision, i.components.clone(), i.wasm.clone())
     };
     let staged = validate_and_diff(&[], pre.effective_tree, &components)?;
-    prevalidate_wasm_actions_async(staged.actions.clone(), wasm, components).await?;
+    let prepared = prevalidate_wasm_actions_async(staged.actions.clone(), wasm, components).await?;
     let mut inner = lock(&st.inner);
-    if !inner.disposed {
-      inner.finish_commit(staged, st.url.as_str(), pre.digest)?;
-      let rev = inner.revision;
-      drop(inner);
-      let _ = st.reload_tx.send(rev);
+    if inner.disposed || inner.revision != revision {
+      return Ok(());
     }
+    let target_rev = revision.wrapping_add(1);
+    let prev_active_rev = inner.wasm.active_revision.swap(target_rev, Ordering::AcqRel);
+    let mut inserted_keys = Vec::with_capacity(prepared.len());
+    {
+      let mut pre_map = lock(&inner.wasm.prevalidated);
+      pre_map.retain(|_, (rev, _, _)| *rev == target_rev);
+      for (k, (p, m)) in prepared {
+        inserted_keys.push(k.clone());
+        pre_map.insert(k, (target_rev, p, m));
+      }
+    }
+    if let Err(err) = inner.finish_commit(staged, st.url.as_str(), pre.digest) {
+      inner.wasm.active_revision.store(prev_active_rev, Ordering::Release);
+      let mut pre_map = lock(&inner.wasm.prevalidated);
+      for k in inserted_keys {
+        if pre_map.get(&k).is_some_and(|(rev, _, _)| *rev == target_rev) {
+          pre_map.remove(&k);
+        }
+      }
+      return Err(err);
+    }
+    let rev = inner.revision;
+    drop(inner);
+    let _ = st.reload_tx.send(rev);
     Ok(())
   }
   async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
@@ -660,6 +702,8 @@ impl Include {
     wasm_plugins -> WasmPluginTable : |s| lock(&s.state.inner).wasm.plugins.clone();
     verify_ledger -> Result<(), IntegrityError> : |s| lock(&s.state.inner).ledger.verify();
     ledger_snapshot -> IntegrityLedger : |s| lock(&s.state.inner).ledger.clone();
+    #[doc(hidden)]
+    prevalidated_wasm_len -> usize : |s| lock(&lock(&s.state.inner).wasm.prevalidated).len();
   }
   pub fn subscribe_reload(&self) -> tokio::sync::watch::Receiver<u64> {
     self.state.reload_tx.subscribe()
@@ -706,6 +750,7 @@ impl Include {
         return Ok(());
       }
       i.disposed = true;
+      lock(&i.wasm.prevalidated).clear();
       (i.group.clone(), i.watch.take())
     };
     self.state.watch_notify.notify_one();
@@ -981,7 +1026,7 @@ fn build_spec_spawner_from_env(env: SpecRuntimeEnv) -> SpecSpawner {
   Arc::new(move |parent_ctx, decl| spawn_decl_fiber(parent_ctx, decl, &env))
 }
 
-fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
+async fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
   let name = crate::wasm_host::decl_name(decl);
   let inner_ctx = apply_decl_intercepts(ctx, decl)?;
   let decl_inject = parse_decl_inject(decl)?;
@@ -992,7 +1037,7 @@ fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Resul
     (comp, Arc::new(decl.get("config").cloned().unwrap_or(ConfigValue::Null)))
   } else {
     if is_wasm_path(name) {
-      return crate::wasm_host::spawn_wasm_inner_fiber(&inner_ctx, decl, name, decl_inject, &env.wasm);
+      return crate::wasm_host::spawn_wasm_inner_fiber(&inner_ctx, decl, name, decl_inject, &env.wasm).await;
     }
     return Err(crate::wasm_host::cerr(format!("MODULE_NOT_FOUND: component `{name}` not registered")));
   };
@@ -1004,7 +1049,7 @@ async fn start_inner(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
   if is_decl_disabled(decl) {
     return Ok(None);
   }
-  let f = spawn_inner(iso, decl, env)?;
+  let f = spawn_inner(iso, decl, env).await?;
   f.await_active().await?;
   Ok(Some(f))
 }
@@ -1151,18 +1196,17 @@ fn validate_wasm_actions_sync(
   Ok(out)
 }
 
-async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpawnerState, components: ComponentMap) -> Result<(), HostError> {
+#[allow(clippy::type_complexity)]
+async fn prevalidate_wasm_actions_async(
+  actions: Vec<GroupAction>, wasm: WasmSpawnerState, components: ComponentMap,
+) -> Result<HashMap<(Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>, HostError> {
   if !actions_have_wasm(&actions, &components) {
-    return Ok(());
+    return Ok(HashMap::new());
   }
   let loader = wasm.ensure_loader_async().await.map_err(|e| HostError::new("WASM_LOADER_INIT_FAILED", e.to_string()))?;
   let (base_dir, preloaded_manifests, cli_inject) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests), Arc::clone(&wasm.cli_inject));
   let verified_manifests: HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest> = lock(&wasm.verified_boot).iter().map(|(p, (m, _))| (p.clone(), m.clone())).collect();
-  let prepared = tokio::task::spawn_blocking(move || validate_wasm_actions_sync(&actions, base_dir.as_deref(), Some(&loader), &components, &preloaded_manifests, &verified_manifests, &cli_inject))
+  tokio::task::spawn_blocking(move || validate_wasm_actions_sync(&actions, base_dir.as_deref(), Some(&loader), &components, &preloaded_manifests, &verified_manifests, &cli_inject))
     .await
-    .map_err(|e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()))??;
-  if !prepared.is_empty() {
-    lock(&wasm.prevalidated).extend(prepared);
-  }
-  Ok(())
+    .map_err(|e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()))?
 }

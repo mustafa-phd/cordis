@@ -11,9 +11,7 @@ use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, 
 use crate::signing::BuildRunOptions;
 #[cfg(feature = "hmr")]
 use crate::wasm_host::WasmPluginTable;
-#[cfg(feature = "hmr")]
-use cordis_fs::non_empty_parent;
-use cordis_fs::{Fs, LocalFs, WatchFilter, WatchOptions, parent_dir_or_dot};
+use cordis_fs::{Fs, LocalFs, WatchFilter, WatchOptions, non_empty_parent, parent_dir_or_dot, resolve_relative_path};
 use cordis_integrity::MlDsa65Keypair;
 #[cfg(feature = "server")]
 use cordis_spec::value::ConfigValue;
@@ -142,6 +140,18 @@ async fn refresh_dev_trust_keys(
     return Ok(Vec::new());
   }
   tokio::task::spawn_blocking(move || crate::builder::collect_build_trust_keys(key.as_deref(), &specs)).await.map_err(|e| crate::builder::bctx("load plugin signing public keys task failed", e))?
+}
+
+async fn refresh_dev_trust_store(
+  trust_keys: &[String], key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, specs: Vec<ResolvedPluginBuild>, base_dir: PathBuf, cfg_dir: PathBuf,
+) -> crate::builder::BuildResult<cordis_integrity::TrustStore> {
+  let extra = refresh_dev_trust_keys(false, key, specs).await?;
+  let trust_keys = trust_keys.to_vec();
+  let store = tokio::task::spawn_blocking(move || crate::runtime::build_runtime_trust_store(&trust_keys, &extra, Some(&base_dir), Some(&cfg_dir)))
+    .await
+    .map_err(|e| crate::builder::bctx("refresh dev trust store task failed", e))?
+    .map_err(crate::builder::bmsg)?;
+  Ok(store.unwrap_or_default())
 }
 
 pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
@@ -311,6 +321,10 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let bg_state = Arc::new(std::sync::Mutex::new((specs, plugin_ws, Arc::new(current_env.loaded.env.as_map().clone()))));
   let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) =
     (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), bg_state.lock().unwrap_or_else(|e| e.into_inner()).0.len().max(1), Arc::clone(&overflow));
+  let (wasm_loader_bg, trust_keys_bg, allow_unsigned_bg) = (rt.wasm_loader().clone(), opts.config.trust_keys.clone(), opts.config.allow_unsigned_wasm);
+  let base_dir_bg = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
+  let cfg_path_bg = resolve_relative_path(&base_dir_bg, &opts.config.path);
+  let cfg_dir_bg = non_empty_parent(&cfg_path_bg).unwrap_or(&base_dir_bg).to_path_buf();
   #[cfg(feature = "hmr")]
   let reload_sync_task = hmr.as_ref().map(|hmr_ref| {
     let (hmr_sub, include_sub, fs_sub) = (hmr_ref.clone(), rt.include().clone(), fs.clone());
@@ -330,6 +344,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     let deb = WatchDebouncer::with_limits(win, max_wait, initial_len);
     run_debounced_channel_loop(rx, ov_task, deb, move |batch| {
       let (bg_state, reload_cfg, kc, live_env) = (Arc::clone(&bg_state), Arc::clone(&reload_cfg), kc.clone(), live_env.clone());
+      let (wasm_loader_bg, trust_keys_bg, base_dir_bg, cfg_dir_bg) = (wasm_loader_bg.clone(), trust_keys_bg.clone(), base_dir_bg.clone(), cfg_dir_bg.clone());
       #[cfg(feature = "hmr")]
       let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
       async move {
@@ -339,11 +354,21 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
         if let Some(reloaded) = reload_cfg.reload_on_batch(&batch.items, overflowed, &cur_specs).await {
           let next_env = Arc::new(reloaded.env.loaded.env.as_map().clone());
           reloaded_env_map = Some(Arc::clone(&next_env));
-          let mut guard = bg_state.lock().unwrap_or_else(|e| e.into_inner());
-          guard.2 = next_env;
-          if let Some((new_specs, new_ws, changed)) = reloaded.specs {
-            (guard.0, guard.1) = (new_specs, new_ws);
-            dirty.extend(changed);
+          let updated_specs = {
+            let mut guard = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.2 = next_env;
+            reloaded.specs.map(|(new_specs, new_ws, changed)| {
+              let for_trust = new_specs.clone();
+              (guard.0, guard.1) = (new_specs, new_ws);
+              dirty.extend(changed);
+              for_trust
+            })
+          };
+          if !allow_unsigned_bg && let Some(new_specs) = updated_specs {
+            match refresh_dev_trust_store(&trust_keys_bg, kc.clone(), new_specs, base_dir_bg, cfg_dir_bg).await {
+              Ok(store) => wasm_loader_bg.replace_trust_store(store),
+              Err(e) => eprintln!("cordis dev: failed to refresh dev trust store after config reload: {e}"),
+            }
           }
         }
         collect_dirty_specs(&bg_state.lock().unwrap_or_else(|e| e.into_inner()).0, &batch.items, overflowed, &mut dirty);

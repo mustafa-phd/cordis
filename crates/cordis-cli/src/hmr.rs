@@ -776,20 +776,15 @@ impl WasmHmr {
   }
   #[cfg(feature = "template")]
   fn resolve_cache_key(
-    cache: &std::sync::RwLock<cordis_template::TemplateCache>, norm_path: &Path, canon_path: Option<&Path>, root_dir: Option<&Path>, watcher_roots: &[(PathBuf, PathBuf)],
+    cache: &std::sync::RwLock<cordis_template::TemplateCache>, norm_path: &Path, canon_path: Option<&Path>, root_dir: Option<(&Path, Option<&Path>)>, watcher_roots: &[(PathBuf, PathBuf)],
   ) -> Option<PathBuf> {
-    let strip_from = |root: &Path| {
-      let nr = Self::normalize_watch_path(root);
-      let cr = std::fs::canonicalize(root).ok().map(|p| Self::normalize_watch_path(&p));
-      canon_path
-        .and_then(|cp| cr.as_deref().and_then(|r| cp.strip_prefix(r).ok()).or_else(|| cp.strip_prefix(&nr).ok()))
-        .or_else(|| cr.as_deref().and_then(|r| norm_path.strip_prefix(r).ok()))
-        .or_else(|| norm_path.strip_prefix(&nr).ok())
+    if let Some((nr, cr)) = root_dir {
+      return canon_path
+        .and_then(|cp| cr.and_then(|r| cp.strip_prefix(r).ok()).or_else(|| cp.strip_prefix(nr).ok()))
+        .or_else(|| cr.and_then(|r| norm_path.strip_prefix(r).ok()))
+        .or_else(|| norm_path.strip_prefix(nr).ok())
         .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-    };
-    if let Some(root) = root_dir {
-      return strip_from(root);
+        .map(Path::to_path_buf);
     }
     {
       let guard = cordis_core::lock::read(cache);
@@ -815,11 +810,9 @@ impl WasmHmr {
       .or_else(|| Some(norm_path.to_path_buf()))
   }
   #[cfg(feature = "template")]
-  fn path_in_root(norm_path: &Path, canon_path: Option<&Path>, root_dir: Option<&Path>) -> bool {
-    let Some(root) = root_dir else { return true };
-    let nr = Self::normalize_watch_path(root);
-    let cr = std::fs::canonicalize(root).ok().map(|p| Self::normalize_watch_path(&p));
-    norm_path.starts_with(&nr) || cr.as_deref().is_some_and(|r| norm_path.starts_with(r)) || canon_path.is_some_and(|cp| cp.starts_with(&nr) || cr.as_deref().is_some_and(|r| cp.starts_with(r)))
+  fn path_in_root(norm_path: &Path, canon_path: Option<&Path>, root_dir: Option<(&Path, Option<&Path>)>) -> bool {
+    let Some((nr, cr)) = root_dir else { return true };
+    norm_path.starts_with(nr) || cr.is_some_and(|r| norm_path.starts_with(r)) || canon_path.is_some_and(|cp| cp.starts_with(nr) || cr.is_some_and(|r| cp.starts_with(r)))
   }
   #[cfg(feature = "template")]
   fn restore_evicted_templates(cache: &std::sync::RwLock<cordis_template::TemplateCache>, scan_roots: &[PathBuf], known: &mut HashSet<PathBuf>) {
@@ -854,18 +847,24 @@ impl WasmHmr {
       for TemplateCacheSnapshot { key: ckey, cache, root_dir, known_paths: mut known } in caches {
         let mut touched = false;
         let mut needs_dir_recovery = false;
+        let root_pair = root_dir.as_deref().map(|r| {
+          let nr = Self::normalize_watch_path(r);
+          let cr = std::fs::canonicalize(r).ok().map(|p| Self::normalize_watch_path(&p));
+          (nr, cr)
+        });
+        let root_ref = root_pair.as_ref().map(|(nr, cr)| (nr.as_path(), cr.as_deref()));
         for (path, kind) in &events_owned {
           let norm_path = Self::normalize_watch_path(path);
           let canon_path = std::fs::canonicalize(path).ok().map(|p| Self::normalize_watch_path(&p));
           let is_dir_or_any = matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any);
-          if is_dir_or_any && Self::path_in_root(&norm_path, canon_path.as_deref(), root_dir.as_deref()) {
+          if is_dir_or_any && Self::path_in_root(&norm_path, canon_path.as_deref(), root_ref) {
             needs_dir_recovery = true;
             touched = true;
             if !cordis_template::is_template_path(path) {
               continue;
             }
           }
-          let Some(key) = Self::resolve_cache_key(&cache, &norm_path, canon_path.as_deref(), root_dir.as_deref(), &roots) else {
+          let Some(key) = Self::resolve_cache_key(&cache, &norm_path, canon_path.as_deref(), root_ref, &roots) else {
             continue;
           };
           touched = true;

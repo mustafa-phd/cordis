@@ -122,7 +122,8 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
 
   let broken = dir.path().join("broken_graph.yml");
   std::fs::write(&broken, "plugins: [broken\n").unwrap();
-  assert!(build_dependency_graph(&broken, &cordis_cli::EnvLoadOptions::default(), None, &[]).is_err());
+  let broken_err = build_dependency_graph(&broken, &cordis_cli::EnvLoadOptions::default(), None, &[]).unwrap_err();
+  assert!(broken_err.contains("YAML") || broken_err.contains("yaml") || broken_err.contains("parse") || broken_err.contains("broken_graph.yml"), "unexpected error: {broken_err}");
   assert!(
     run_verify_wasm(&VerifyWasmOptions { wasm_path: wasm_path.to_string_lossy().into(), sig_path: None, trust_keys: vec![], plugin_name: None, manifest_path: None })
       .unwrap_err()
@@ -140,7 +141,8 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   }
   let mut cfg = mk_build_cfg(Some("zig-plug"), &zig, std::path::Path::new("./build/zig_plug.wasm"), vec![]);
   cfg.watch_extensions = vec!["zig".into(), "wit".into()];
-  assert!(resolve_plugin_builds(tdir.path(), std::slice::from_ref(&cfg), &BuildRunOptions::default()).is_err());
+  let res_err = resolve_plugin_builds(tdir.path(), std::slice::from_ref(&cfg), &BuildRunOptions::default()).unwrap_err().to_string();
+  assert!(res_err.contains("auto-detect") || res_err.contains("toolchain"), "unexpected error: {res_err}");
   cfg.build = vec!["npx".into(), "jco".into(), "componentize".into(), "src/plugin.js".into()];
   let res = resolve_plugin_builds(tdir.path(), &[cfg], &BuildRunOptions::default()).unwrap();
   assert!(res.len() == 1 && !res[0].uses_preset_build && !res[0].uses_default_cargo && res[0].command_steps() == [vec!["npx", "jco", "componentize", "src/plugin.js"]]);
@@ -1799,7 +1801,8 @@ fn wit_world_validation_removes_plugin_with_schema_and_rust_preset_works() {
   assert_eq!(validate_wit_world("plugin"), Ok("plugin"));
   assert_eq!(validate_wit_world("wasi-http"), Ok("wasi-http"));
   assert_eq!(validate_wit_world("wasi-cloud"), Ok("wasi-cloud"));
-  assert!(validate_wit_world("plugin-with-schema").is_err());
+  let world_err = validate_wit_world("plugin-with-schema").unwrap_err();
+  assert!(world_err.contains("unsupported") || world_err.contains("world"), "unexpected error: {world_err}");
 
   let dir = TestProject::new("rust-preset");
   let rust_dir = dir.path().join("rust-plug");
@@ -2291,4 +2294,143 @@ async fn run_build_json_fails_fast_without_json_feature() {
     let err = run_build(&opts, cordis_cli::BuildExec::default(), std::future::ready(())).await.expect_err("build --json must fail fast without json feature").to_string();
     assert!(err.contains("`cordis build --json` requires the `json` feature"), "watch={watch} got: {err}");
   }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_command_bounded_sync_enforces_timeout_and_output_cap() {
+  let mut cap_cmd = std::process::Command::new("/bin/sh");
+  cap_cmd.args(["-c", "printf '0123456789abcdef'"]);
+  let (st, out, _) = cordis_cli::run_command_bounded_sync(&mut cap_cmd, "sh-cap", Duration::from_secs(5), 8).expect("bounded sync command");
+  assert!(st.success());
+  assert_eq!(out, b"01234567");
+
+  let mut timeout_cmd = std::process::Command::new("/bin/sh");
+  timeout_cmd.args(["-c", "exec sleep 10"]);
+  let err = cordis_cli::run_command_bounded_sync(&mut timeout_cmd, "sh-timeout", Duration::from_millis(40), 1024).expect_err("long command must time out").to_string();
+  assert!(err.contains("timed out"), "unexpected timeout error: {err}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn doctor_fix_inside_current_thread_tokio_runtime_reuses_single_runtime() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let dir = TestProject::new("doctor-fix-ct-rt");
+  let wasm_bytes = crate::common::build_static_plugin_wasm(&[], &[]);
+  let src_wasm = dir.path().join("fixture.wasm");
+  std::fs::write(&src_wasm, &wasm_bytes).unwrap();
+  for id in ["p1", "p2"] {
+    let pdir = dir.path().join(id);
+    std::fs::create_dir_all(&pdir).unwrap();
+    let script = pdir.join("build.sh");
+    std::fs::write(&script, format!("#!/bin/sh\nset -e\ncp '{}' '{}'\n", src_wasm.display(), dir.path().join(format!("{id}.wasm")).display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+  }
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    "plugins:\n  - id: p1\n    name: ./p1.wasm\n  - id: p2\n    name: ./p2.wasm\nbuilds:\n  - id: p1\n    source: ./p1\n    output: ./p1.wasm\n    build: [./build.sh]\n  - id: p2\n    source: ./p2\n    output: ./p2.wasm\n    build: [./build.sh]\n",
+  );
+  let opts = cordis_cli::DoctorOptions { path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, env: crate::common::no_env_opts(), fix: true, ..Default::default() };
+  let report = cordis_cli::run_doctor(&opts, Some(&BTreeMap::new()), Some(dir.path()));
+  assert_eq!(report.fixes.len(), 2, "expected 2 BuildPlugin fixes, got: {:?}", report.fixes);
+  assert!(report.fixes.iter().all(|f| f.status == cordis_cli::DoctorFixStatus::Applied), "all fixes must apply: {:?}", report.fixes);
+  assert!(dir.path().join("p1.wasm").is_file() && dir.path().join("p2.wasm").is_file());
+}
+
+#[cfg(all(unix, feature = "hmr"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_config_reload_refreshes_live_wasm_trust_store_on_sign_key_rotation() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let dir = TestProject::new("dev-trust-rotate");
+  let src_dir = dir.path().join("plug-src");
+  std::fs::create_dir_all(&src_dir).unwrap();
+
+  // Generate two distinct ML-DSA-65 keypairs A and B.
+  let (sk_a, pk_a) = (dir.path().join("key_a.sk"), dir.path().join("key_a.pk"));
+  let (sk_b, pk_b) = (dir.path().join("key_b.sk"), dir.path().join("key_b.pk"));
+  for (sk, pk) in [(&sk_a, &pk_a), (&sk_b, &pk_b)] {
+    cordis_cli::run_keygen(&cordis_cli::KeygenOptions {
+      out_secret: sk.to_string_lossy().into_owned(),
+      out_public: pk.to_string_lossy().into_owned(),
+      role: cordis_cli::KeygenRole::WasmPlugin,
+      out_trust_store: None,
+      force: true,
+    })
+    .expect("keygen");
+  }
+
+  let wasm_bytes = crate::common::build_static_plugin_wasm(&[], &[]);
+  let fixture = dir.path().join("fixture.wasm");
+  std::fs::write(&fixture, &wasm_bytes).unwrap();
+  let script = src_dir.join("build.sh");
+  let out_wasm = dir.path().join("plug.wasm");
+  std::fs::write(&script, format!("#!/bin/sh\nset -e\ncp '{}' '{}'\n", fixture.display(), out_wasm.display())).unwrap();
+  std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+  let mk_cfg = |sk_rel: &str| format!("- id: plug\n  name: \"./plug.wasm\"\n  source: \"./plug-src\"\n  sign_key: \"{sk_rel}\"\n  build: [./build.sh]\n");
+  let cfg_path = dir.write_file("cordis.yml", mk_cfg("./key_a.sk"));
+  let env = cordis_cli::load_cli_env_for_config(cfg_path.to_str().unwrap(), &crate::common::no_env_opts(), Some(&BTreeMap::new())).unwrap();
+
+  let dev_opts = DevOptions {
+    config: WorkerConfig {
+      path: cfg_path.to_string_lossy().into_owned(),
+      base_url: Some(dir.path().to_string_lossy().into_owned()),
+      allow_unsigned_wasm: false,
+      env: crate::common::no_env_opts(),
+      ..WorkerConfig::default()
+    },
+    build: BuildRunOptions::default(),
+    plugins: vec![],
+    skip_build: false,
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: false,
+    env: crate::common::no_env_opts(),
+  };
+
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+  let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+  let dev_handle = tokio::spawn(async move {
+    run_dev(dev_opts, DevExec { cli_env: Some(&env), ready: Some(ready_tx), output: cordis_cli::CliOutputOptions { quiet: true, ..Default::default() }, ..Default::default() }, async move {
+      let _ = shut_rx.await;
+    })
+    .await
+  });
+
+  if tokio::time::timeout(Duration::from_secs(15), ready_rx).await.expect("dev ready timeout").is_err() {
+    let res = dev_handle.await.expect("dev task join");
+    panic!("run_dev exited before ready: {res:?}");
+  }
+  let sig_path = dir.path().join("plug.wasm.sig");
+  let initial_sig = std::fs::read(&sig_path).expect("initial signature exists");
+  let initial_env = cordis_package_wasm::decode_wasm_envelope(&initial_sig).expect("decode initial sig");
+  let key_a_id = cordis_cli::load_secret_key(&sk_a).unwrap().public_key().key_id();
+  let key_b_id = cordis_cli::load_secret_key(&sk_b).unwrap().public_key().key_id();
+  assert_eq!(initial_env.key_id, key_a_id, "initial build must be signed by key A");
+
+  // Rotate sign_key in cordis.yml from key A to key B while cordis dev is running.
+  std::fs::write(&cfg_path, mk_cfg("./key_b.sk")).unwrap();
+
+  // Wait deterministically for plug.wasm.sig to be re-signed by key B.
+  let rotated = tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      if let Ok(bytes) = std::fs::read(&sig_path)
+        && let Ok(env) = cordis_package_wasm::decode_wasm_envelope(&bytes)
+        && env.key_id == key_b_id
+      {
+        return true;
+      }
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap_or(false);
+  assert!(rotated, "cordis dev must rebuild and re-sign plug.wasm with rotated key B");
+
+  let _ = shut_tx.send(());
+  let code = tokio::time::timeout(Duration::from_secs(10), dev_handle).await.expect("dev shutdown timeout").expect("dev join").expect("dev ok");
+  assert_eq!(code, 0);
 }

@@ -15,6 +15,7 @@ use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact, validate_was
 use cordis_spec::value::ConfigValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -25,6 +26,57 @@ use tokio::sync::Semaphore;
 
 pub(crate) type BuildResult<T> = std::result::Result<T, BuildError>;
 pub const DEFAULT_BUILD_CMD_TIMEOUT: Duration = Duration::from_secs(600);
+fn read_stream_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+  let mut out = Vec::new();
+  let mut chunk = [0u8; 8192];
+  loop {
+    let n = reader.read(&mut chunk)?;
+    if n == 0 {
+      break;
+    }
+    if out.len() < max_bytes {
+      let take = n.min(max_bytes - out.len());
+      out.extend_from_slice(&chunk[..take]);
+    }
+  }
+  Ok(out)
+}
+#[doc(hidden)]
+pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+  cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+  let mut child = cmd.spawn().map_err(|e| bmsg(format!("spawn `{prog}`: {e}")))?;
+  let stdout = child.stdout.take().ok_or_else(|| bmsg(format!("spawn `{prog}`: missing stdout pipe")))?;
+  let stderr = child.stderr.take().ok_or_else(|| bmsg(format!("spawn `{prog}`: missing stderr pipe")))?;
+  let out_t = std::thread::spawn(move || read_stream_bounded_sync(stdout, max_output_bytes));
+  let err_t = std::thread::spawn(move || read_stream_bounded_sync(stderr, max_output_bytes));
+  let deadline = Instant::now() + timeout;
+  let status = loop {
+    match child.try_wait() {
+      Ok(Some(st)) => break st,
+      Ok(None) => {
+        let now = Instant::now();
+        if now >= deadline {
+          let _ = child.kill();
+          let _ = child.wait();
+          let _ = out_t.join();
+          let _ = err_t.join();
+          return Err(bmsg(format!("command `{prog}` timed out after {}ms", timeout.as_millis())));
+        }
+        std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+      }
+      Err(e) => {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = out_t.join();
+        let _ = err_t.join();
+        return Err(bmsg(format!("run `{prog}`: {e}")));
+      }
+    }
+  };
+  let out_bytes = out_t.join().map_err(|_| bmsg(format!("run `{prog}`: stdout reader panicked")))?.map_err(|e| bmsg(format!("run `{prog}`: {e}")))?;
+  let err_bytes = err_t.join().map_err(|_| bmsg(format!("run `{prog}`: stderr reader panicked")))?.map_err(|e| bmsg(format!("run `{prog}`: {e}")))?;
+  Ok((status, out_bytes, err_bytes))
+}
 pub async fn run_command_bounded(cmd: &mut tokio::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
   cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
   let mut child = cmd.spawn().map_err(|e| bmsg(format!("spawn `{prog}`: {e}")))?;
@@ -436,21 +488,12 @@ pub(crate) fn install_rust_wasm_target(src: &Path, penv: &BTreeMap<String, Strin
   }
 }
 
-fn block_on_isolated<T: Send + 'static>(thread_name: &str, fut: impl std::future::Future<Output = Result<T, String>> + Send + 'static) -> Result<T, String> {
-  let run = move || tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("tokio runtime: {e}"))?.block_on(fut);
-  if tokio::runtime::Handle::try_current().is_ok() {
-    std::thread::Builder::new().name(thread_name.into()).spawn(run).map_err(|e| format!("spawn {thread_name} thread: {e}"))?.join().map_err(|_| format!("{thread_name} thread panicked"))?
-  } else {
-    run()
-  }
-}
-
-pub(crate) fn build_plugin_for_doctor(base: &Path, cfg: &PluginBuildConfig, target: Option<&str>, env_map: &BTreeMap<String, String>) -> Result<String, String> {
+pub(crate) async fn build_plugin_for_doctor_async(base: &Path, cfg: &PluginBuildConfig, target: Option<&str>, env_map: &BTreeMap<String, String>) -> Result<String, String> {
   let opts = BuildRunOptions { target: target.unwrap_or(DEFAULT_WASM_BUILD_TARGET).to_owned(), ..Default::default() };
   let specs = resolve_plugin_builds(base, std::slice::from_ref(cfg), &opts).map_err(|e| e.to_string())?;
   let spec = specs.into_iter().next().ok_or_else(|| "no plugin build spec resolved".to_owned())?;
   let step_env = (!spec.uses_preset_build).then(|| env_map.clone());
-  let ok = block_on_isolated("cordis-doctor-fix-build", async move { build_single_plugin_with_signing_and_env(&spec, None, step_env.as_ref()).await.map_err(|e| e.to_string()) })?;
+  let ok = build_single_plugin_with_signing_and_env(&spec, None, step_env.as_ref()).await.map_err(|e| e.to_string())?;
   Ok(format!("built {} -> {} ({} bytes{})", ok.id, ok.output_path.display(), ok.bytes, if ok.signed { ", signed" } else { "" }))
 }
 
@@ -537,15 +580,12 @@ async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max
 }
 
 fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata, String> {
-  let path = manifest_path.to_path_buf();
-  block_on_isolated("cordis-cargo-meta", async move {
-    let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
-    let mut cmd = tokio::process::Command::new(cargo);
-    cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"]).arg(&path);
-    let (status, out_bytes, err_bytes) = run_command_bounded(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CMD_OUTPUT_BYTES * 4).await.map_err(|e| e.to_string())?;
-    ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
-    serde_json::from_slice(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))
-  })
+  let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
+  let mut cmd = std::process::Command::new(cargo);
+  cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"]).arg(manifest_path);
+  let (status, out_bytes, err_bytes) = run_command_bounded_sync(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CMD_OUTPUT_BYTES * 4).map_err(|e| e.to_string())?;
+  ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
+  serde_json::from_slice(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))
 }
 
 fn wasm_filename_from_pkg(pkg: &CargoMetaPackage) -> Option<String> {

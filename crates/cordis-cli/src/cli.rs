@@ -9,7 +9,7 @@ use crate::{CORDIS_VERSION, ensure};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_logger::OutputFormat;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-use cordis_package_wasm::WasmResourceProfile;
+use cordis_package_wasm::{WasmResourceProfile, WasmWasiPreopenDir, WasmWasiPreopenMode};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
@@ -129,6 +129,7 @@ const HS: OptSpec = opt!(v "host", None, "host", "Override server bind host");
 const LS: OptSpec = opt!(v "listen", None, "addr", "Override server bind host:port");
 const VAR: OptSpec = opt!(m "variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
 const KV: OptSpec = opt!(v "kv-store", None, "path", "WASI Cloud KV store snapshot path");
+const DIR: OptSpec = opt!(m "dir", None, "spec", "Preopen host dir for WASI (HOST_DIR[::GUEST_DIR[:ro|:rw]])");
 pub(crate) const ROOT_O: &[OptSpec] = &[
   opt!(b "version", Some('v'), ['V'], "Show version"),
   opt!(v "cwd", Some('C'), "dir", "Change working directory"),
@@ -153,12 +154,12 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
   "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : &[
     opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"),
     opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"),
-    PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, VAR, KV, TK, TS, UW, LH, H
+    PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H
   ];
   "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : &[
     opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"),
     opt!(b "no-hmr", None, "Disable HMR server"), opt!(b "skip-build", None, "Skip initial plugin builds"),
-    PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, VAR, KV, TK, TS, UW, LH, H
+    PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H
   ];
   "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : &[
     opt!(b "watch", Some('w'), "Watch plugin sources and rebuild on changes"), opt!(b "run", Some('r'), "Run the application after building"),
@@ -1271,6 +1272,48 @@ fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>,
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn normalize_wasi_guest_path(path: &str) -> String {
+  let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
+  if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub fn parse_wasi_dir_spec(raw: &str) -> Result<WasmWasiPreopenDir, String> {
+  ensure(!raw.trim().is_empty(), || "`--dir` cannot be empty".to_owned())?;
+  ensure(!raw.contains('\0'), || "`--dir` cannot contain NUL bytes".to_owned())?;
+  let (host_raw, guest_raw, mode) = match raw.split_once("::") {
+    None => (raw, ".", WasmWasiPreopenMode::ReadOnly),
+    Some((host, rest)) => {
+      ensure(!rest.contains("::"), || format!("invalid `--dir` `{raw}`: unexpected extra `::`"))?;
+      match rest.rsplit_once(':') {
+        Some((guest, m)) if m.eq_ignore_ascii_case("ro") => (host, guest, WasmWasiPreopenMode::ReadOnly),
+        Some((guest, m)) if m.eq_ignore_ascii_case("rw") => (host, guest, WasmWasiPreopenMode::ReadWrite),
+        Some((_, m)) => return Err(format!("invalid `--dir` `{raw}`: unknown mode `{m}` (expected `ro` or `rw`)")),
+        None => (host, rest, WasmWasiPreopenMode::ReadOnly),
+      }
+    }
+  };
+  let (host, guest) = (host_raw.trim(), guest_raw.trim());
+  ensure(!host.is_empty(), || format!("invalid `--dir` `{raw}`: host path cannot be empty"))?;
+  ensure(!guest.is_empty(), || format!("invalid `--dir` `{raw}`: guest path cannot be empty"))?;
+  ensure(!host.split(['/', '\\']).any(|s| s == ".."), || format!("invalid `--dir` `{raw}`: host path cannot contain `..` segments"))?;
+  ensure(!guest.split(['/', '\\']).any(|s| s == ".."), || format!("invalid `--dir` `{raw}`: guest path cannot contain `..` segments"))?;
+  Ok(WasmWasiPreopenDir { host_path: host.to_owned(), guest_path: guest.to_owned(), mode })
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+fn parse_wasi_dir_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> {
+  let mut seen: std::collections::HashSet<String> = out.iter().map(|d| normalize_wasi_guest_path(&d.guest_path)).collect();
+  for raw in raw_specs {
+    let dir = parse_wasi_dir_spec(raw).map_err(|e| syn(cmd, e))?;
+    let norm_guest = normalize_wasi_guest_path(&dir.guest_path);
+    ensure(seen.insert(norm_guest), || syn(cmd, format!("duplicate `--dir` guest path `{}`", dir.guest_path)))?;
+    out.push(dir);
+  }
+  Ok(())
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
   if let Some(&path) = p.pos.first().filter(|s| !s.is_empty()) {
     c.path = path.to_owned();
@@ -1336,6 +1379,7 @@ fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<Worker
   c.wasm_manifests.extend(p.vals_iter("wasm-manifest").map(str::to_owned));
   c.wasm_inject.extend(p.vals_iter("wasm-inject").map(str::to_owned));
   c.env_allow.extend(p.vals_iter("env-allow").map(str::to_owned));
+  parse_wasi_dir_specs(cmd, p.vals_iter("dir"), &mut c.wasm_preopened_dirs)?;
   parse_variable_specs(cmd, p.vals_iter("variable"), &mut c.variables)?;
   if let Some(ks) = p.opt("kv-store") {
     let trimmed = ks.trim();
