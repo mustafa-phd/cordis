@@ -56,9 +56,12 @@ impl AclMatcher {
   }
 }
 impl AclConfig {
-  cordis_http::fwd_methods! {
-    pub fn compile(&self) -> AclMatcher => AclMatcher::new(self);
-    pub fn allows_host(&self, raw: &str) -> bool => self.compile().allows_host(raw);
+  pub fn compile(&self) -> AclMatcher {
+    AclMatcher::new(self)
+  }
+
+  pub fn allows_host(&self, raw: &str) -> bool {
+    self.compile().allows_host(raw)
   }
 }
 #[cfg(not(target_arch = "wasm32"))]

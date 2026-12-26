@@ -92,7 +92,10 @@ pub use wasm::{WasmHttpHandler, WasmPluginHandler};
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::{SchemaType, value::ConfigValue};
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let (s, u0, port, any) = (SchemaType::string, || SchemaType::integer_range(Some(0), None), || SchemaType::integer_range(Some(0), Some(65535)), || SchemaType::object().lenient().build());
+    let s = SchemaType::string;
+    let u0 = || SchemaType::integer_range(Some(0), None);
+    let port = || SchemaType::integer_range(Some(0), Some(65535));
+    let any = || SchemaType::object().lenient().build();
     let body_limit = SchemaType::union([SchemaType::object().required_field("Bytes", u0()).build(), SchemaType::one_of(["Unlimited"])]);
     let mut b = SchemaType::object().field_with_default("host", s(), ConfigValue::String("127.0.0.1".into())).with_description("Bind host address");
     for (k, ty, desc) in [

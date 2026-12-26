@@ -70,7 +70,8 @@ pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64
     return Ok(None);
   }
   let (s, e) = trimmed[6..].split_once('-').filter(|_| total > 0).ok_or("range")?;
-  let (s, e) = (crate::http::trim_http_ows(s), crate::http::trim_http_ows(e));
+  let s = crate::http::trim_http_ows(s);
+  let e = crate::http::trim_http_ows(e);
   let (a, b) = if s.is_empty() {
     (total.saturating_sub(parse_ascii_u64(e).filter(|&n| n > 0).ok_or("range")?), total - 1)
   } else {
@@ -98,49 +99,100 @@ mod native {
   const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
   type FileCandidate = (Url, Url, Option<&'static str>);
 
-  cordis_http::fwd_methods! {
-    fn fs_err(code: FsErrorCode, msg: impl Into<String>) -> FsError => FsError::new(code, None, msg);
-    fn ver_err(msg: &str) -> FsError => fs_err(FsErrorCode::VersionMismatch, msg);
-    fn is_retryable(code: FsErrorCode) -> bool => matches!(code, FsErrorCode::Unknown | FsErrorCode::Busy | FsErrorCode::VersionMismatch);
-    fn is_denied(code: FsErrorCode) -> bool => matches!(code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported);
-    fn decode_rel['a](s: &'a str) -> Option<Cow<'a, str>> => if s.contains('%') { cordis_fs::decode_percent_strict(s).map(Cow::Owned) } else { Some(Cow::Borrowed(s)) };
-    fn check_exact_step(rem: &mut u64, chunk_len: u64) -> Result<(), &'static str> => if chunk_len > *rem { Err("static file grew during read") } else { *rem -= chunk_len; Ok(()) };
-    fn negotiate_precompressed(header: &str) -> ([(&'static str, &'static str); 3], usize) => {
-      let (zstd, br, gz) = crate::http::accept::encoding_q_triple(header, "zstd", "br", "gzip");
-      let mut items = [(zstd, 0u8, ("zstd", ".zst")), (br, 1u8, ("br", ".br")), (gz, 2u8, ("gzip", ".gz"))];
-      items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-      let (mut out, mut len) = ([("", ""); 3], 0usize);
-      for (q, _, pair) in items { if q > 0 { out[len] = pair; len += 1; } }
-      (out, len)
-    };
-    fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> => {
-      let mut u = base.clone();
-      if !segs.is_empty() {
-        let mut ps = u.path_segments_mut().map_err(|()| fs_err(FsErrorCode::InvalidPath, "cannot modify URL path"))?;
-        ps.pop_if_empty();
-        for &seg in segs { if !seg.is_empty() { ps.push(seg); } }
+  fn fs_err(code: FsErrorCode, msg: impl Into<String>) -> FsError {
+    FsError::new(code, None, msg)
+  }
+
+  fn ver_err(msg: &str) -> FsError {
+    fs_err(FsErrorCode::VersionMismatch, msg)
+  }
+
+  fn is_retryable(code: FsErrorCode) -> bool {
+    matches!(code, FsErrorCode::Unknown | FsErrorCode::Busy | FsErrorCode::VersionMismatch)
+  }
+
+  fn is_denied(code: FsErrorCode) -> bool {
+    matches!(code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported)
+  }
+
+  fn decode_rel<'a>(s: &'a str) -> Option<Cow<'a, str>> {
+    if s.contains('%') { cordis_fs::decode_percent_strict(s).map(Cow::Owned) } else { Some(Cow::Borrowed(s)) }
+  }
+
+  fn check_exact_step(rem: &mut u64, chunk_len: u64) -> Result<(), &'static str> {
+    if chunk_len > *rem {
+      Err("static file grew during read")
+    } else {
+      *rem -= chunk_len;
+      Ok(())
+    }
+  }
+
+  fn negotiate_precompressed(header: &str) -> ([(&'static str, &'static str); 3], usize) {
+    let (zstd, br, gz) = crate::http::accept::encoding_q_triple(header, "zstd", "br", "gzip");
+    let mut items = [(zstd, 0u8, ("zstd", ".zst")), (br, 1u8, ("br", ".br")), (gz, 2u8, ("gzip", ".gz"))];
+    items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = [("", ""); 3];
+    let mut len = 0usize;
+    for (q, _, pair) in items {
+      if q > 0 {
+        out[len] = pair;
+        len += 1;
       }
-      Ok(u)
-    };
-    fn append_ext(url: &Url, ext: &str) -> Option<Url> => {
-      let mut u = url.clone();
-      let last = u.path_segments()?.next_back()?.to_owned();
-      if last.is_empty() { return None; }
-      let dec = cordis_fs::decode_percent_strict(&last)?;
-      { let mut ps = u.path_segments_mut().ok()?; ps.pop(); ps.push(&format!("{dec}{ext}")); }
-      Some(u)
-    };
-    fn apply_common_headers(h: &mut crate::Headers, st: &State, etag: Option<&str>, last_mod: Option<&str>, pre: Option<&'static str>) => {
-      for (k, v) in [("etag", etag), ("last-modified", last_mod), ("cache-control", st.cache_control_val.as_deref()), ("content-encoding", pre)] {
-        if let Some(val) = v { h.set_str(k, val); }
+    }
+    (out, len)
+  }
+
+  fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> {
+    let mut u = base.clone();
+    if !segs.is_empty() {
+      let mut ps = u.path_segments_mut().map_err(|()| fs_err(FsErrorCode::InvalidPath, "cannot modify URL path"))?;
+      ps.pop_if_empty();
+      for &seg in segs {
+        if !seg.is_empty() {
+          ps.push(seg);
+        }
       }
-      for (k, v) in &st.cfg.headers { h.set_sanitized(k, v); }
-      if st.cfg.precompressed { crate::http::append_vary_accept_encoding(h); }
-    };
-    fn push_file_variants(out: &mut Vec<FileCandidate>, logical: Url, pre_encs: &[(&'static str, &'static str)]) => {
-      for &(enc, ext) in pre_encs { if let Some(url) = append_ext(&logical, ext) { out.push((url, logical.clone(), Some(enc))); } }
-      out.push((logical.clone(), logical, None));
-    };
+    }
+    Ok(u)
+  }
+
+  fn append_ext(url: &Url, ext: &str) -> Option<Url> {
+    let mut u = url.clone();
+    let last = u.path_segments()?.next_back()?.to_owned();
+    if last.is_empty() {
+      return None;
+    }
+    let dec = cordis_fs::decode_percent_strict(&last)?;
+    {
+      let mut ps = u.path_segments_mut().ok()?;
+      ps.pop();
+      ps.push(&format!("{dec}{ext}"));
+    }
+    Some(u)
+  }
+
+  fn apply_common_headers(h: &mut crate::Headers, st: &State, etag: Option<&str>, last_mod: Option<&str>, pre: Option<&'static str>) {
+    for (k, v) in [("etag", etag), ("last-modified", last_mod), ("cache-control", st.cache_control_val.as_deref()), ("content-encoding", pre)] {
+      if let Some(val) = v {
+        h.set_str(k, val);
+      }
+    }
+    for (k, v) in &st.cfg.headers {
+      h.set_sanitized(k, v);
+    }
+    if st.cfg.precompressed {
+      crate::http::append_vary_accept_encoding(h);
+    }
+  }
+
+  fn push_file_variants(out: &mut Vec<FileCandidate>, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
+    for &(enc, ext) in pre_encs {
+      if let Some(url) = append_ext(&logical, ext) {
+        out.push((url, logical.clone(), Some(enc)));
+      }
+    }
+    out.push((logical.clone(), logical, None));
   }
 
   struct CachedRoot {
@@ -174,152 +226,286 @@ mod native {
     Stream(NativeBytes, cordis_fs::ByteStream),
   }
 
-  cordis_http::fwd_methods! {
-    pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<Arc<HttpRoute>, ServerError> => {
-      let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
-      let fs = ctx.get_named::<Fs>("std:fs").ok_or_else(|| ServerError::internal("std:fs not registered"))?;
-      let fs = fs.with_intercept(fs.resolve_intercept()).map_err(|e| ServerError::internal(e.to_string()))?;
-      let raw = if cfg.root.contains("://") { Url::parse(&cfg.root).map_err(|e| ServerError::internal(e.to_string()))? } else {
-        let p = std::path::PathBuf::from(&cfg.root);
-        Url::from_directory_path(if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) }).map_err(|_| ServerError::internal(format!("invalid root: {}", cfg.root)))?
-      };
-      let root = Url::parse(&format!("{}/", raw.as_str().trim_end_matches('/'))).map_err(|e| ServerError::internal(e.to_string()))?;
-      let (prefix, has_excludes) = (srv.resolve_intercept().path.map(prefix_from_path).unwrap_or_default(), !cfg.exclude.is_empty());
-      let cache_control_val = cfg.cache_control.then(|| format!("public, max-age={}{}", cfg.max_age, if cfg.immutable { ", immutable" } else { "" }));
-      let st = Arc::new(State { fs, root, cached_root: OnceCell::new(), prefix, excludes: GlobMatcher::new(&cfg.exclude), has_excludes, cache_control_val, cfg });
-      srv.all(ctx, "/*path", Arc::new(move |req, res, next| { let st = Arc::clone(&st); Box::pin(async move { serve(&st, req, res, next).await }) }), RouteOptions::new())
+  pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<Arc<HttpRoute>, ServerError> {
+    let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
+    let fs = ctx.get_named::<Fs>("std:fs").ok_or_else(|| ServerError::internal("std:fs not registered"))?;
+    let fs = fs.with_intercept(fs.resolve_intercept()).map_err(|e| ServerError::internal(e.to_string()))?;
+    let raw = if cfg.root.contains("://") {
+      Url::parse(&cfg.root).map_err(|e| ServerError::internal(e.to_string()))?
+    } else {
+      let p = std::path::PathBuf::from(&cfg.root);
+      Url::from_directory_path(if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) }).map_err(|_| ServerError::internal(format!("invalid root: {}", cfg.root)))?
     };
-    async fn cached_root(st: &State) -> Result<&CachedRoot, FsError> => st.cached_root.get_or_try_init(|| async {
-      let pfx = format!("{}/", st.fs.realpath(st.root.clone()).await?.as_str().trim_end_matches('/'));
-      let root = Url::parse(&pfx).map_err(|e| fs_err(FsErrorCode::InvalidPath, e.to_string()))?;
-      Ok(CachedRoot { root, confined_fs: st.fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))? })
-    }).await;
-    async fn map_fs_error(code: FsErrorCode, fallthrough: bool, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> => {
-      let status = match code { FsErrorCode::NotFound if fallthrough => return next().await, FsErrorCode::NotFound => 404, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => 403, FsErrorCode::InvalidPath => 400, _ => 500 };
-      Ok(Some(HttpResponseData::new(status, Bytes::new())))
-    };
-    async fn consume_or_stream_body(mut strm: cordis_fs::ByteStream, expected_len: u64) -> Result<OpenedStatic, FsError> => {
-      async fn assert_drained(mut s: cordis_fs::ByteStream) -> Result<(), FsError> { while let Some(c) = s.next().await.transpose()? { if !c.is_empty() { return Err(ver_err("static file grew during read")); } } Ok(()) }
-      if expected_len == 0 { assert_drained(strm).await?; return Ok(OpenedStatic::Empty); }
-      let mut rem = expected_len;
-      let first = strm.next().await.ok_or_else(|| ver_err("static file truncated during read"))??;
-      check_exact_step(&mut rem, first.len() as u64).map_err(ver_err)?;
-      if rem == 0 { assert_drained(strm).await?; return Ok(OpenedStatic::Inline(NativeBytes::from(first))); }
-      if expected_len > INLINE_STATIC_LIMIT { return Ok(OpenedStatic::Stream(NativeBytes::from(first), strm)); }
-      let mut buf = ntex::util::BytesMut::with_capacity(expected_len as usize);
-      buf.extend_from_slice(&first);
-      while let Some(chunk) = strm.next().await.transpose()? { check_exact_step(&mut rem, chunk.len() as u64).map_err(ver_err)?; buf.extend_from_slice(&chunk); }
-      if rem != 0 { return Err(ver_err("static file shrank during read")); }
-      Ok(OpenedStatic::Inline(buf.freeze()))
-    };
-    async fn finalize_opened_body(fs: &Fs, url: Url, body: OpenedBody, s: &mut Stats, range: Option<(u64, u64)>, is_head: bool) -> Result<OpenedStatic, FsError> => {
-      if is_head { return Ok(OpenedStatic::Empty); }
-      let expected_len = range.map_or(s.size, |(a, b)| b - a + 1);
-      match body {
-        OpenedBody::Inline(buf) => {
-          if buf.len() as u64 != s.size { return Err(ver_err(if buf.len() as u64 > s.size { "static file grew during read" } else { "static file shrank during read" })); }
-          if expected_len == 0 { return Ok(OpenedStatic::Empty); }
-          match range {
-            Some((a, b)) => { let (start, end) = (a as usize, (b as usize).saturating_add(1)); if start <= end && end <= buf.len() { Ok(OpenedStatic::Inline(NativeBytes::from(buf).slice(start..end))) } else { Err(ver_err("static file shrank during read")) } }
-            None => Ok(OpenedStatic::Inline(NativeBytes::from(buf))),
-          }
-        }
-        OpenedBody::Stream(strm) if range.is_none() => consume_or_stream_body(strm, expected_len).await,
-        OpenedBody::Stream(_) | OpenedBody::None => {
-          if expected_len == 0 { return Ok(OpenedStatic::Empty); }
-          let strm = fs.file(url).and_then(|mut f| { if let Some((a, b)) = range { f = f.slice(Some(a as i64), Some((b + 1) as i64)); } f.stream_with(s.version.take()) })?;
-          consume_or_stream_body(strm, expected_len).await
-        }
-      }
-    };
-    fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream => {
-      let rem = expected_len.saturating_sub(first.len() as u64);
-      Box::pin(futures_util::stream::unfold((Some(first), Some(rest), rem), |(first, rest, mut rem)| async move {
-        if let Some(chunk) = first { return Some((Ok(chunk), (None, rest, rem))); }
-        let mut strm = rest?;
-        loop {
-          match strm.next().await {
-            Some(Ok(chunk)) if chunk.is_empty() => continue,
-            Some(Ok(chunk)) => match check_exact_step(&mut rem, chunk.len() as u64) { Ok(()) => return Some((Ok(NativeBytes::from(chunk)), (None, (rem > 0).then_some(strm), rem))), Err(msg) => return Some((Err(ServerError::internal(msg)), (None, None, 0))) },
-            Some(Err(e)) => return Some((Err(ServerError::internal(e.to_string())), (None, None, 0))),
-            None if rem > 0 => return Some((Err(ServerError::internal("static file truncated during transfer")), (None, None, 0))),
-            None => return None,
-          }
-        }
-      }))
-    };
-    async fn serve(st: &State, req: Request, res: Response, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> => {
-      if !matches!(req.method(), "GET" | "HEAD") { return next().await; }
-      let empty = |s| Ok(Some(HttpResponseData::new(s, Bytes::new())));
-      let reject = |s, next: RouteNext| async move { if st.cfg.fallthrough { next().await } else { empty(s) } };
-      let raw_path = req.path();
-      let sub_path = if st.prefix.is_empty() { raw_path } else if raw_path == st.prefix { "" } else if let Some(rest) = raw_path.strip_prefix(&st.prefix) && rest.starts_with('/') { rest } else { return next().await; };
-      let Some(dec) = decode_rel(sub_path) else { return reject(400, next).await; };
-      let rel = dec.trim_start_matches('/');
-      if rel.split('/').any(|s| s == ".." || s.contains('\\') || s.contains('\0')) { return reject(400, next).await; }
-      let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-      if let Err(e) = check_segments_access(&segs, &st.excludes, st.has_excludes, st.cfg.dotfiles) { return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await }; }
-      let Ok(cached) = cached_root(st).await else { return empty(500) };
-      let (pre_buf, pre_len) = if st.cfg.precompressed && let Some(ae) = req.headers().get_joined("accept-encoding") { negotiate_precompressed(&ae) } else { ([("", ""); 3], 0) };
-      let is_head = req.method() == "HEAD";
-      let inline_limit = if is_head || req.headers().get("if-none-match").is_some() || req.headers().get("if-modified-since").is_some() { 0 } else { INLINE_STATIC_LIMIT as usize };
-      let rctx = ResolveCtx { st, cached, pre_encs: &pre_buf[..pre_len], inline_limit };
-      let (mut attempt, mut etag_buf) = (0u8, [0u8; 64]);
-      let (logical, s, pre, etag_len, last_mod, range, opened) = loop {
-        let (logical, url, mut s, body, pre) = match rctx.resolve(&segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await {
-          Ok(ResolveOutcome::RedirectDir) => {
-            let mut loc = format!("/{}/", raw_path.trim_start_matches('/'));
-            if let Some((_, q)) = req.url().split_once('?') { loc.push('?'); loc.push_str(q); }
-            res.finish_empty(301, |h| h.set_sanitized("location", &loc));
-            return Ok(None);
-          }
-          Ok(ResolveOutcome::File(f)) => (f.logical, f.canonical, f.stats, f.body, f.precompressed),
-          Err(e) if is_retryable(e.code) && attempt < 4 => { attempt += 1; continue; }
-          Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
-        };
-        let etag_len = st.cfg.etag.then(|| { let m = s.mtime_ms.max(0) as u64; match pre { Some(enc) => crate::fmt_stack(format_args!("W/\"{:x}-{m:x}-{enc}\"", s.size), &mut etag_buf).len(), None => crate::fmt_stack(format_args!("W/\"{:x}-{m:x}\"", s.size), &mut etag_buf).len() } });
-        let etag = etag_len.and_then(|n| std::str::from_utf8(&etag_buf[..n]).ok());
-        let last_mod = (st.cfg.last_modified && s.mtime_ms >= 0).then(|| format_http_date((s.mtime_ms / 1000) as u64)).flatten();
-        if is_fresh(req.headers(), etag, st.cfg.last_modified.then_some(s.mtime_ms)) { res.finish_empty(304, |h| apply_common_headers(h, st, etag, last_mod.as_deref(), pre)); return Ok(None); }
-        let range = match (st.cfg.accept_ranges, req.headers().get_joined("range")) {
-          (true, Some(rh)) if if_range_matches(req.headers(), etag, last_mod.is_some().then_some(s.mtime_ms)) => match parse_single_byte_range(&rh, s.size) {
-            Ok(r) => r,
-            Err(_) => { let mut cr_buf = [0u8; 32]; res.finish_empty(416, |h| h.set_str("content-range", std::str::from_utf8(crate::fmt_stack(format_args!("bytes */{}", s.size), &mut cr_buf)).unwrap_or("bytes */0"))); return Ok(None); }
-          },
-          _ => None,
-        };
-        match finalize_opened_body(&cached.confined_fs, url, body, &mut s, range, is_head).await {
-          Ok(opened) => break (logical, s, pre, etag_len, last_mod, range, opened),
-          Err(e) if is_retryable(e.code) && attempt < 4 => { attempt += 1; continue; }
-          Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
-        }
-      };
-      let etag = etag_len.and_then(|n| std::str::from_utf8(&etag_buf[..n]).ok());
-      let expected_len = range.map_or(s.size, |(a, b)| b - a + 1);
-      let (mut cl_buf, mut cr_buf) = ([0u8; 20], [0u8; 72]);
-      let cl_str = std::str::from_utf8(crate::fmt_u64(expected_len, &mut cl_buf)).unwrap_or("0");
-      let body = match opened { OpenedStatic::Empty => None, OpenedStatic::Inline(b) if b.is_empty() => None, OpenedStatic::Inline(b) => Some(NativeBody::Bytes(b)), OpenedStatic::Stream(first, rest) => Some(NativeBody::Stream(exact_length_stream(first, rest, expected_len))) };
-      res.finish_native_with(|d| {
-        apply_common_headers(&mut d.headers, st, etag, last_mod.as_deref(), pre);
-        d.headers.set_str("content-type", mime_type_for_path(logical.path()));
-        if st.cfg.accept_ranges { d.headers.set_str("accept-ranges", "bytes"); }
-        if let Some((a, b)) = range { d.set_status(206); if let Ok(cr) = std::str::from_utf8(crate::fmt_stack(format_args!("bytes {a}-{b}/{}", s.size), &mut cr_buf)) { d.headers.set_str("content-range", cr); } }
-        d.headers.set_str("content-length", cl_str);
-      }, body);
-      Ok(None)
-    };
+    let root = Url::parse(&format!("{}/", raw.as_str().trim_end_matches('/'))).map_err(|e| ServerError::internal(e.to_string()))?;
+    let prefix = srv.resolve_intercept().path.map(prefix_from_path).unwrap_or_default();
+    let has_excludes = !cfg.exclude.is_empty();
+    let cache_control_val = cfg.cache_control.then(|| format!("public, max-age={}{}", cfg.max_age, if cfg.immutable { ", immutable" } else { "" }));
+    let st = Arc::new(State { fs, root, cached_root: OnceCell::new(), prefix, excludes: GlobMatcher::new(&cfg.exclude), has_excludes, cache_control_val, cfg });
+    srv.all(
+      ctx,
+      "/*path",
+      Arc::new(move |req, res, next| {
+        let st = Arc::clone(&st);
+        Box::pin(async move { serve(&st, req, res, next).await })
+      }),
+      RouteOptions::new(),
+    )
   }
 
-  cordis_http::fwd_methods! {
-    fn check_segments_access(segs: &[&str], excludes: &GlobMatcher, has_excludes: bool, dotfiles: DotfilesPolicy) -> Result<(), FsError> => {
-      if dotfiles != DotfilesPolicy::Allow && segs.iter().any(|s| s.starts_with('.')) {
-        return Err(fs_err(if dotfiles == DotfilesPolicy::Deny { FsErrorCode::PermissionDenied } else { FsErrorCode::NotFound }, "dotfile"));
-      }
-      if has_excludes && match segs { [] => excludes.is_match(""), [only] => excludes.is_match(only), _ => excludes.is_match(&segs.join("/")) } {
-        return Err(fs_err(FsErrorCode::NotFound, "excluded"));
+  async fn cached_root(st: &State) -> Result<&CachedRoot, FsError> {
+    st.cached_root
+      .get_or_try_init(|| async {
+        let pfx = format!("{}/", st.fs.realpath(st.root.clone()).await?.as_str().trim_end_matches('/'));
+        let root = Url::parse(&pfx).map_err(|e| fs_err(FsErrorCode::InvalidPath, e.to_string()))?;
+        Ok(CachedRoot { root, confined_fs: st.fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))? })
+      })
+      .await
+  }
+
+  async fn map_fs_error(code: FsErrorCode, fallthrough: bool, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
+    let status = match code {
+      FsErrorCode::NotFound if fallthrough => return next().await,
+      FsErrorCode::NotFound => 404,
+      FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => 403,
+      FsErrorCode::InvalidPath => 400,
+      _ => 500,
+    };
+    Ok(Some(HttpResponseData::new(status, Bytes::new())))
+  }
+
+  async fn consume_or_stream_body(mut strm: cordis_fs::ByteStream, expected_len: u64) -> Result<OpenedStatic, FsError> {
+    async fn assert_drained(mut s: cordis_fs::ByteStream) -> Result<(), FsError> {
+      while let Some(c) = s.next().await.transpose()? {
+        if !c.is_empty() {
+          return Err(ver_err("static file grew during read"));
+        }
       }
       Ok(())
+    }
+    if expected_len == 0 {
+      assert_drained(strm).await?;
+      return Ok(OpenedStatic::Empty);
+    }
+    let mut rem = expected_len;
+    let first = strm.next().await.ok_or_else(|| ver_err("static file truncated during read"))??;
+    check_exact_step(&mut rem, first.len() as u64).map_err(ver_err)?;
+    if rem == 0 {
+      assert_drained(strm).await?;
+      return Ok(OpenedStatic::Inline(NativeBytes::from(first)));
+    }
+    if expected_len > INLINE_STATIC_LIMIT {
+      return Ok(OpenedStatic::Stream(NativeBytes::from(first), strm));
+    }
+    let mut buf = ntex::util::BytesMut::with_capacity(expected_len as usize);
+    buf.extend_from_slice(&first);
+    while let Some(chunk) = strm.next().await.transpose()? {
+      check_exact_step(&mut rem, chunk.len() as u64).map_err(ver_err)?;
+      buf.extend_from_slice(&chunk);
+    }
+    if rem != 0 {
+      return Err(ver_err("static file shrank during read"));
+    }
+    Ok(OpenedStatic::Inline(buf.freeze()))
+  }
+
+  async fn finalize_opened_body(fs: &Fs, url: Url, body: OpenedBody, s: &mut Stats, range: Option<(u64, u64)>, is_head: bool) -> Result<OpenedStatic, FsError> {
+    if is_head {
+      return Ok(OpenedStatic::Empty);
+    }
+    let expected_len = range.map_or(s.size, |(a, b)| b - a + 1);
+    match body {
+      OpenedBody::Inline(buf) => {
+        if buf.len() as u64 != s.size {
+          return Err(ver_err(if buf.len() as u64 > s.size { "static file grew during read" } else { "static file shrank during read" }));
+        }
+        if expected_len == 0 {
+          return Ok(OpenedStatic::Empty);
+        }
+        match range {
+          Some((a, b)) => {
+            let start = a as usize;
+            let end = (b as usize).saturating_add(1);
+            if start <= end && end <= buf.len() { Ok(OpenedStatic::Inline(NativeBytes::from(buf).slice(start..end))) } else { Err(ver_err("static file shrank during read")) }
+          }
+          None => Ok(OpenedStatic::Inline(NativeBytes::from(buf))),
+        }
+      }
+      OpenedBody::Stream(strm) if range.is_none() => consume_or_stream_body(strm, expected_len).await,
+      OpenedBody::Stream(_) | OpenedBody::None => {
+        if expected_len == 0 {
+          return Ok(OpenedStatic::Empty);
+        }
+        let strm = fs.file(url).and_then(|mut f| {
+          if let Some((a, b)) = range {
+            f = f.slice(Some(a as i64), Some((b + 1) as i64));
+          }
+          f.stream_with(s.version.take())
+        })?;
+        consume_or_stream_body(strm, expected_len).await
+      }
+    }
+  }
+
+  fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream {
+    let rem = expected_len.saturating_sub(first.len() as u64);
+    Box::pin(futures_util::stream::unfold((Some(first), Some(rest), rem), |(first, rest, mut rem)| async move {
+      if let Some(chunk) = first {
+        return Some((Ok(chunk), (None, rest, rem)));
+      }
+      let mut strm = rest?;
+      loop {
+        match strm.next().await {
+          Some(Ok(chunk)) if chunk.is_empty() => continue,
+          Some(Ok(chunk)) => match check_exact_step(&mut rem, chunk.len() as u64) {
+            Ok(()) => return Some((Ok(NativeBytes::from(chunk)), (None, (rem > 0).then_some(strm), rem))),
+            Err(msg) => return Some((Err(ServerError::internal(msg)), (None, None, 0))),
+          },
+          Some(Err(e)) => return Some((Err(ServerError::internal(e.to_string())), (None, None, 0))),
+          None if rem > 0 => return Some((Err(ServerError::internal("static file truncated during transfer")), (None, None, 0))),
+          None => return None,
+        }
+      }
+    }))
+  }
+
+  async fn serve(st: &State, req: Request, res: Response, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
+    if !matches!(req.method(), "GET" | "HEAD") {
+      return next().await;
+    }
+    let empty = |s| Ok(Some(HttpResponseData::new(s, Bytes::new())));
+    let reject = |s, next: RouteNext| async move { if st.cfg.fallthrough { next().await } else { empty(s) } };
+    let raw_path = req.path();
+    let sub_path = if st.prefix.is_empty() {
+      raw_path
+    } else if raw_path == st.prefix {
+      ""
+    } else if let Some(rest) = raw_path.strip_prefix(&st.prefix)
+      && rest.starts_with('/')
+    {
+      rest
+    } else {
+      return next().await;
     };
+    let Some(dec) = decode_rel(sub_path) else {
+      return reject(400, next).await;
+    };
+    let rel = dec.trim_start_matches('/');
+    if rel.split('/').any(|s| s == ".." || s.contains('\\') || s.contains('\0')) {
+      return reject(400, next).await;
+    }
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if let Err(e) = check_segments_access(&segs, &st.excludes, st.has_excludes, st.cfg.dotfiles) {
+      return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
+    }
+    let Ok(cached) = cached_root(st).await else { return empty(500) };
+    let (pre_buf, pre_len) = if st.cfg.precompressed
+      && let Some(ae) = req.headers().get_joined("accept-encoding")
+    {
+      negotiate_precompressed(&ae)
+    } else {
+      ([("", ""); 3], 0)
+    };
+    let is_head = req.method() == "HEAD";
+    let inline_limit = if is_head || req.headers().get("if-none-match").is_some() || req.headers().get("if-modified-since").is_some() { 0 } else { INLINE_STATIC_LIMIT as usize };
+    let rctx = ResolveCtx { st, cached, pre_encs: &pre_buf[..pre_len], inline_limit };
+    let mut attempt = 0u8;
+    let mut etag_buf = [0u8; 64];
+    let (logical, s, pre, etag_len, last_mod, range, opened) = loop {
+      let (logical, url, mut s, body, pre) = match rctx.resolve(&segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await {
+        Ok(ResolveOutcome::RedirectDir) => {
+          let mut loc = format!("/{}/", raw_path.trim_start_matches('/'));
+          if let Some((_, q)) = req.url().split_once('?') {
+            loc.push('?');
+            loc.push_str(q);
+          }
+          res.finish_empty(301, |h| h.set_sanitized("location", &loc));
+          return Ok(None);
+        }
+        Ok(ResolveOutcome::File(f)) => (f.logical, f.canonical, f.stats, f.body, f.precompressed),
+        Err(e) if is_retryable(e.code) && attempt < 4 => {
+          attempt += 1;
+          continue;
+        }
+        Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
+      };
+      let etag_len = st.cfg.etag.then(|| {
+        let m = s.mtime_ms.max(0) as u64;
+        match pre {
+          Some(enc) => crate::fmt_stack(format_args!("W/\"{:x}-{m:x}-{enc}\"", s.size), &mut etag_buf).len(),
+          None => crate::fmt_stack(format_args!("W/\"{:x}-{m:x}\"", s.size), &mut etag_buf).len(),
+        }
+      });
+      let etag = etag_len.and_then(|n| std::str::from_utf8(&etag_buf[..n]).ok());
+      let last_mod = (st.cfg.last_modified && s.mtime_ms >= 0).then(|| format_http_date((s.mtime_ms / 1000) as u64)).flatten();
+      if is_fresh(req.headers(), etag, st.cfg.last_modified.then_some(s.mtime_ms)) {
+        res.finish_empty(304, |h| apply_common_headers(h, st, etag, last_mod.as_deref(), pre));
+        return Ok(None);
+      }
+      let range = match (st.cfg.accept_ranges, req.headers().get_joined("range")) {
+        (true, Some(rh)) if if_range_matches(req.headers(), etag, last_mod.is_some().then_some(s.mtime_ms)) => match parse_single_byte_range(&rh, s.size) {
+          Ok(r) => r,
+          Err(_) => {
+            let mut cr_buf = [0u8; 32];
+            res.finish_empty(416, |h| h.set_str("content-range", std::str::from_utf8(crate::fmt_stack(format_args!("bytes */{}", s.size), &mut cr_buf)).unwrap_or("bytes */0")));
+            return Ok(None);
+          }
+        },
+        _ => None,
+      };
+      match finalize_opened_body(&cached.confined_fs, url, body, &mut s, range, is_head).await {
+        Ok(opened) => break (logical, s, pre, etag_len, last_mod, range, opened),
+        Err(e) if is_retryable(e.code) && attempt < 4 => {
+          attempt += 1;
+          continue;
+        }
+        Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
+      }
+    };
+    let etag = etag_len.and_then(|n| std::str::from_utf8(&etag_buf[..n]).ok());
+    let expected_len = range.map_or(s.size, |(a, b)| b - a + 1);
+    let mut cl_buf = [0u8; 20];
+    let mut cr_buf = [0u8; 72];
+    let cl_str = std::str::from_utf8(crate::fmt_u64(expected_len, &mut cl_buf)).unwrap_or("0");
+    let body = match opened {
+      OpenedStatic::Empty => None,
+      OpenedStatic::Inline(b) if b.is_empty() => None,
+      OpenedStatic::Inline(b) => Some(NativeBody::Bytes(b)),
+      OpenedStatic::Stream(first, rest) => Some(NativeBody::Stream(exact_length_stream(first, rest, expected_len))),
+    };
+    res.finish_native_with(
+      |d| {
+        apply_common_headers(&mut d.headers, st, etag, last_mod.as_deref(), pre);
+        d.headers.set_str("content-type", mime_type_for_path(logical.path()));
+        if st.cfg.accept_ranges {
+          d.headers.set_str("accept-ranges", "bytes");
+        }
+        if let Some((a, b)) = range {
+          d.set_status(206);
+          if let Ok(cr) = std::str::from_utf8(crate::fmt_stack(format_args!("bytes {a}-{b}/{}", s.size), &mut cr_buf)) {
+            d.headers.set_str("content-range", cr);
+          }
+        }
+        d.headers.set_str("content-length", cl_str);
+      },
+      body,
+    );
+    Ok(None)
+  }
+
+  fn check_segments_access(segs: &[&str], excludes: &GlobMatcher, has_excludes: bool, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
+    if dotfiles != DotfilesPolicy::Allow && segs.iter().any(|s| s.starts_with('.')) {
+      return Err(fs_err(if dotfiles == DotfilesPolicy::Deny { FsErrorCode::PermissionDenied } else { FsErrorCode::NotFound }, "dotfile"));
+    }
+    if has_excludes
+      && match segs {
+        [] => excludes.is_match(""),
+        [only] => excludes.is_match(only),
+        _ => excludes.is_match(&segs.join("/")),
+      }
+    {
+      return Err(fs_err(FsErrorCode::NotFound, "excluded"));
+    }
+    Ok(())
   }
 
   struct ResolveCtx<'a> {
@@ -329,92 +515,122 @@ mod native {
     inline_limit: usize,
   }
   impl ResolveCtx<'_> {
-    cordis_http::fwd_methods! {
-      fn check_url_access(&self, logical: &Url, canonical: &Url) -> Result<(), FsError> => {
-        let (root_str, root_trimmed) = (self.cached.root.as_str(), self.cached.root.as_str().trim_end_matches('/'));
-        for url in std::iter::once(logical).chain((canonical.as_str() != logical.as_str()).then_some(canonical)) {
-          let s = url.as_str();
-          if let Some(enc) = s.strip_prefix(root_str) {
-            let dec = decode_rel(enc).ok_or_else(|| fs_err(FsErrorCode::NotFound, "excluded"))?;
-            if self.st.has_excludes {
-              let segs: Vec<&str> = dec.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-              check_segments_access(&segs, &self.st.excludes, true, self.st.cfg.dotfiles)?;
-            } else if self.st.cfg.dotfiles != DotfilesPolicy::Allow && dec.split('/').any(|seg| seg.len() > 1 && seg.starts_with('.')) {
-              return Err(fs_err(if self.st.cfg.dotfiles == DotfilesPolicy::Deny { FsErrorCode::PermissionDenied } else { FsErrorCode::NotFound }, "dotfile"));
-            }
-          } else if s == root_trimmed { check_segments_access(&[], &self.st.excludes, self.st.has_excludes, self.st.cfg.dotfiles)?; }
-          else { return Err(fs_err(FsErrorCode::NotFound, "excluded")); }
-        }
-        Ok(())
-      };
-      fn eval_candidates(&self, list: Vec<FileCandidate>, results: Vec<Result<ResolveAndOpenResult, FsError>>) -> Result<Option<ResolveOutcome>, FsError> => {
-        for ((_, logical, precompressed), res) in list.into_iter().zip(results) {
-          match res {
-            Ok(r) if r.stats.entry_type == EntryType::File => match self.check_url_access(&logical, &r.url) {
-              Ok(()) => return Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile { logical, canonical: r.url, stats: r.stats, body: r.body, precompressed })))),
-              Err(e) if e.code == FsErrorCode::PermissionDenied => return Err(e),
-              Err(_) => {}
-            },
-            Err(e) if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy) || (precompressed.is_none() && is_denied(e.code)) => return Err(e),
-            _ => {}
+    fn check_url_access(&self, logical: &Url, canonical: &Url) -> Result<(), FsError> {
+      let root_str = self.cached.root.as_str();
+      let root_trimmed = self.cached.root.as_str().trim_end_matches('/');
+      for url in std::iter::once(logical).chain((canonical.as_str() != logical.as_str()).then_some(canonical)) {
+        let s = url.as_str();
+        if let Some(enc) = s.strip_prefix(root_str) {
+          let dec = decode_rel(enc).ok_or_else(|| fs_err(FsErrorCode::NotFound, "excluded"))?;
+          if self.st.has_excludes {
+            let segs: Vec<&str> = dec.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+            check_segments_access(&segs, &self.st.excludes, true, self.st.cfg.dotfiles)?;
+          } else if self.st.cfg.dotfiles != DotfilesPolicy::Allow && dec.split('/').any(|seg| seg.len() > 1 && seg.starts_with('.')) {
+            return Err(fs_err(if self.st.cfg.dotfiles == DotfilesPolicy::Deny { FsErrorCode::PermissionDenied } else { FsErrorCode::NotFound }, "dotfile"));
           }
+        } else if s == root_trimmed {
+          check_segments_access(&[], &self.st.excludes, self.st.has_excludes, self.st.cfg.dotfiles)?;
+        } else {
+          return Err(fs_err(FsErrorCode::NotFound, "excluded"));
         }
-        Ok(None)
-      };
-      async fn probe_urls(&self, urls: impl IntoIterator<Item = Url>) -> Result<Option<ResolveOutcome>, FsError> => {
-        let mut list = Vec::new();
-        for u in urls { push_file_variants(&mut list, u, self.pre_encs); }
-        if list.is_empty() { return Ok(None); }
-        let batch: Vec<Url> = list.iter().map(|c| c.0.clone()).collect();
-        self.eval_candidates(list, self.cached.confined_fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?)
-      };
-      async fn resolve(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool) -> Result<ResolveOutcome, FsError> => match self.resolve_phase(segs, ends_with_slash, allow_redirect, !allow_redirect, true).await {
-        Err(e) if e.code == FsErrorCode::NotFound && let Some(ref fb) = self.st.cfg.spa_fallback => {
+      }
+      Ok(())
+    }
+
+    fn eval_candidates(&self, list: Vec<FileCandidate>, results: Vec<Result<ResolveAndOpenResult, FsError>>) -> Result<Option<ResolveOutcome>, FsError> {
+      for ((_, logical, precompressed), res) in list.into_iter().zip(results) {
+        match res {
+          Ok(r) if r.stats.entry_type == EntryType::File => match self.check_url_access(&logical, &r.url) {
+            Ok(()) => return Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile { logical, canonical: r.url, stats: r.stats, body: r.body, precompressed })))),
+            Err(e) if e.code == FsErrorCode::PermissionDenied => return Err(e),
+            Err(_) => {}
+          },
+          Err(e) if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy) || (precompressed.is_none() && is_denied(e.code)) => return Err(e),
+          _ => {}
+        }
+      }
+      Ok(None)
+    }
+
+    async fn probe_urls(&self, urls: impl IntoIterator<Item = Url>) -> Result<Option<ResolveOutcome>, FsError> {
+      let mut list = Vec::new();
+      for u in urls {
+        push_file_variants(&mut list, u, self.pre_encs);
+      }
+      if list.is_empty() {
+        return Ok(None);
+      }
+      let batch: Vec<Url> = list.iter().map(|c| c.0.clone()).collect();
+      self.eval_candidates(list, self.cached.confined_fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?)
+    }
+
+    async fn resolve(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool) -> Result<ResolveOutcome, FsError> {
+      match self.resolve_phase(segs, ends_with_slash, allow_redirect, !allow_redirect, true).await {
+        Err(e)
+          if e.code == FsErrorCode::NotFound
+            && let Some(ref fb) = self.st.cfg.spa_fallback =>
+        {
           let spa_segs: Vec<&str> = fb.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
           self.resolve_phase(&spa_segs, fb.ends_with('/'), false, true, false).await
         }
         other => other,
+      }
+    }
+
+    async fn resolve_phase(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
+      let fs = &self.cached.confined_fs;
+      let root = &self.cached.root;
+      let cfg = &self.st.cfg;
+      let t = push_segments(root, segs)?;
+      let (cands, results, direct_res) = if !self.pre_encs.is_empty() && !segs.is_empty() && !ends_with_slash {
+        let mut cands = Vec::with_capacity(self.pre_encs.len() + 1);
+        push_file_variants(&mut cands, t.clone(), self.pre_encs);
+        let batch: Vec<Url> = cands.iter().map(|c| c.0.clone()).collect();
+        let mut results = fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?;
+        let direct_res = if results.len() >= cands.len() { results.swap_remove(cands.len() - 1) } else { Err(fs_err(FsErrorCode::NotFound, "not found")) };
+        cands.pop();
+        (cands, results, direct_res)
+      } else {
+        let mut results = fs.resolve_and_open_batch(std::slice::from_ref(&t), StatOptions::default(), self.inline_limit).await?;
+        let direct_res = results.pop().unwrap_or_else(|| Err(fs_err(FsErrorCode::NotFound, "not found")));
+        (Vec::new(), results, direct_res)
       };
-      async fn resolve_phase(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> => {
-        let (fs, root, cfg) = (&self.cached.confined_fs, &self.cached.root, &self.st.cfg);
-        let t = push_segments(root, segs)?;
-        let (cands, results, direct_res) = if !self.pre_encs.is_empty() && !segs.is_empty() && !ends_with_slash {
-          let mut cands = Vec::with_capacity(self.pre_encs.len() + 1);
-          push_file_variants(&mut cands, t.clone(), self.pre_encs);
-          let batch: Vec<Url> = cands.iter().map(|c| c.0.clone()).collect();
-          let mut results = fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?;
-          let direct_res = if results.len() >= cands.len() { results.swap_remove(cands.len() - 1) } else { Err(fs_err(FsErrorCode::NotFound, "not found")) };
-          cands.pop();
-          (cands, results, direct_res)
-        } else {
-          let mut results = fs.resolve_and_open_batch(std::slice::from_ref(&t), StatOptions::default(), self.inline_limit).await?;
-          let direct_res = results.pop().unwrap_or_else(|| Err(fs_err(FsErrorCode::NotFound, "not found")));
-          (Vec::new(), results, direct_res)
-        };
-        match direct_res {
-          Ok(r) if r.stats.entry_type == EntryType::File => {
-            self.check_url_access(&t, &r.url)?;
-            Ok(self.eval_candidates(cands, results)?.unwrap_or_else(|| ResolveOutcome::File(Box::new(ResolvedFile { logical: t, canonical: r.url, stats: r.stats, body: r.body, precompressed: None }))))
-          }
-          Ok(r) if r.stats.entry_type == EntryType::Directory => {
-            self.check_url_access(&t, &r.url)?;
-            if allow_redirect { return Ok(ResolveOutcome::RedirectDir); }
-            if probe_index && let Some(found) = self.probe_urls(cfg.index.iter().filter_map(|i| push_segments(&t, &i.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>()).ok())).await? { return Ok(found); }
-            Err(fs_err(FsErrorCode::NotFound, "index not found"))
-          }
-          Err(e) if is_denied(e.code) => Err(e),
-          Err(e) if e.code == FsErrorCode::NotFound => {
-            if let Some(found) = self.eval_candidates(cands, results)? { return Ok(found); }
-            if probe_extensions && let Some((last, init)) = segs.split_last() {
-              let ext_urls = cfg.extensions.iter().filter_map(|x| { let w = format!("{last}.{}", x.trim_start_matches('.')); let mut v = init.to_vec(); v.push(&w); push_segments(root, &v).ok() });
-              if let Some(found) = self.probe_urls(ext_urls).await? { return Ok(found); }
-            }
-            Err(e)
-          }
-          Err(e) => Err(e),
-          Ok(_) => Err(fs_err(FsErrorCode::NotFound, "not a file")),
+      match direct_res {
+        Ok(r) if r.stats.entry_type == EntryType::File => {
+          self.check_url_access(&t, &r.url)?;
+          Ok(self.eval_candidates(cands, results)?.unwrap_or_else(|| ResolveOutcome::File(Box::new(ResolvedFile { logical: t, canonical: r.url, stats: r.stats, body: r.body, precompressed: None }))))
         }
-      };
+        Ok(r) if r.stats.entry_type == EntryType::Directory => {
+          self.check_url_access(&t, &r.url)?;
+          if allow_redirect {
+            return Ok(ResolveOutcome::RedirectDir);
+          }
+          if probe_index && let Some(found) = self.probe_urls(cfg.index.iter().filter_map(|i| push_segments(&t, &i.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>()).ok())).await? {
+            return Ok(found);
+          }
+          Err(fs_err(FsErrorCode::NotFound, "index not found"))
+        }
+        Err(e) if is_denied(e.code) => Err(e),
+        Err(e) if e.code == FsErrorCode::NotFound => {
+          if let Some(found) = self.eval_candidates(cands, results)? {
+            return Ok(found);
+          }
+          if probe_extensions && let Some((last, init)) = segs.split_last() {
+            let ext_urls = cfg.extensions.iter().filter_map(|x| {
+              let w = format!("{last}.{}", x.trim_start_matches('.'));
+              let mut v = init.to_vec();
+              v.push(&w);
+              push_segments(root, &v).ok()
+            });
+            if let Some(found) = self.probe_urls(ext_urls).await? {
+              return Ok(found);
+            }
+          }
+          Err(e)
+        }
+        Err(e) => Err(e),
+        Ok(_) => Err(fs_err(FsErrorCode::NotFound, "not a file")),
+      }
     }
   }
 }
