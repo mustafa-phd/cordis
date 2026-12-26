@@ -297,13 +297,20 @@ pub(crate) fn descriptor_full_pattern(desc: &RouteDescriptor) -> &str {
   full_pattern.as_str()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum RouteStep {
+  Params(MatchedParams),
+  Step { params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>> },
+}
+
 #[derive(Clone)]
 pub struct Request {
   inner: Arc<RequestInner>,
   #[cfg(not(target_arch = "wasm32"))]
-  params: Option<Arc<MatchedParams>>,
-  matched_route: Option<Arc<RouteDescriptor>>,
+  step: Option<Arc<RouteStep>>,
 }
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = assert!(std::mem::size_of::<Request>() == 2 * std::mem::size_of::<usize>());
 impl Request {
   pub fn new(m: impl Into<String>, u: impl Into<String>, h: Headers, b: Option<Vec<u8>>, lim: BodyLimit) -> Self {
     let inc = b.filter(|x| !x.is_empty()).map_or(IncomingBody::Empty, |x| IncomingBody::Buffered(x.into()));
@@ -360,7 +367,10 @@ impl Request {
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
   fn active_params(&self) -> Option<&MatchedParams> {
-    self.params.as_deref()
+    match self.step.as_deref()? {
+      RouteStep::Params(p) => Some(p),
+      RouteStep::Step { params, .. } => params.as_deref(),
+    }
   }
   impl_delegators! {
     pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.apply_header(k.as_ref(), v.into(), false); self };
@@ -379,7 +389,7 @@ impl Request {
     fn build(method: Cow<'static, str>, url: String, headers: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self => {
       const QMARK: u64 = u64::from_ne_bytes([b'?'; 8]);
       let path_len = http::find_byte_swar(url.as_bytes(), |w| http::has_zero_byte(w ^ QMARK), |b| b == b'?').unwrap_or(url.len());
-      Self { inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, Self::limit_to_usize(lim), remote_ip)), #[cfg(not(target_arch = "wasm32"))] params: None, matched_route: None }
+      Self { inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, Self::limit_to_usize(lim), remote_ip)), #[cfg(not(target_arch = "wasm32"))] step: None }
     };
   }
   #[inline]
@@ -488,14 +498,36 @@ impl Request {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn attach_app_state(&self, state: Arc<AppStateMap>) => { let _ = self.inner.app_state.set(state); };
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-    pub(crate) fn attach_decompression(&self, cfg: Arc<RequestDecompressionConfig>) => { let _ = self.inner.decompression.set(cfg); };
+    #[inline]
+    pub(crate) fn attach_decompression(&self, cfg: &Arc<RequestDecompressionConfig>) => {
+      if self.inner.decompression.get().is_none() {
+        let _ = self.inner.decompression.set(Arc::clone(cfg));
+      }
+    };
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
     #[inline]
-    pub(crate) fn set_request_decompression(&self, enabled: Option<bool>) => { self.inner.decompression_override.store(match enabled { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Release); };
+    pub(crate) fn set_request_decompression(&self, enabled: Option<bool>) => {
+      let v = match enabled { None => 0, Some(false) => 1, Some(true) => 2 };
+      if self.inner.decompression_override.load(Ordering::Relaxed) != v {
+        self.inner.decompression_override.store(v, Ordering::Release);
+      }
+    };
     #[inline]
-    pub fn matched_route(&self) -> Option<&str> => self.matched_route.as_deref().or_else(|| self.inner.matched_route.get().map(Arc::as_ref)).map(descriptor_full_pattern);
+    pub fn matched_route(&self) -> Option<&str> => {
+      #[cfg(not(target_arch = "wasm32"))]
+      if let Some(RouteStep::Step { route: Some(route), .. }) = self.step.as_deref() {
+        return Some(descriptor_full_pattern(route));
+      }
+      self.inner.matched_route.get().map(|r| descriptor_full_pattern(r))
+    };
     #[inline]
-    pub(crate) fn matched_route_descriptor(&self) -> Option<Arc<RouteDescriptor>> => self.matched_route.as_ref().or_else(|| self.inner.matched_route.get()).map(Arc::clone);
+    pub(crate) fn matched_route_descriptor(&self) -> Option<Arc<RouteDescriptor>> => {
+      #[cfg(not(target_arch = "wasm32"))]
+      if let Some(RouteStep::Step { route: Some(route), .. }) = self.step.as_deref() {
+        return Some(Arc::clone(route));
+      }
+      self.inner.matched_route.get().map(Arc::clone)
+    };
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn set_matched_route(&self, route: &Arc<RouteDescriptor>) => {
@@ -505,10 +537,10 @@ impl Request {
     };
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn with_params_arc(&self, params: Arc<MatchedParams>) -> Self => Self { inner: Arc::clone(&self.inner), params: Some(params), matched_route: self.matched_route.clone() };
+    pub(crate) fn with_params(&self, params: MatchedParams) -> Self => Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Params(params))) };
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn with_step_route(mut self, route: Arc<RouteDescriptor>) -> Self => { self.matched_route = Some(route); self };
+    pub(crate) fn with_step(&self, params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>>) -> Self => Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Step { params, route })) };
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn set_body_limit(&self, lim: BodyLimit) => {
