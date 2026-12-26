@@ -1,9 +1,13 @@
 use super::server::POSTCARD_CONTENT_TYPE;
 use crate::wire::codec::GuestError;
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt;
 use core::str::Utf8Error;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::{SeqAccess, Visitor};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
 pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
 
@@ -12,6 +16,312 @@ pub const MAX_HTTP_HEADER_NAME_BYTES: usize = 256;
 pub const MAX_HTTP_HEADER_VALUE_BYTES: usize = 8 * 1024;
 pub const MAX_HTTP_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_METHOD_BYTES: usize = 64;
+
+const INLINE_HEADER_THRESHOLD: usize = 8;
+
+#[inline]
+fn with_ascii_lower<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+  if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+    return f(name);
+  }
+  if name.len() <= MAX_HTTP_HEADER_NAME_BYTES {
+    let mut stack = [0u8; MAX_HTTP_HEADER_NAME_BYTES];
+    for (dst, &src) in stack.iter_mut().zip(name.as_bytes()) {
+      *dst = src.to_ascii_lowercase();
+    }
+    if let Ok(s) = core::str::from_utf8(&stack[..name.len()]) {
+      return f(s);
+    }
+  }
+  let owned = name.to_ascii_lowercase();
+  f(&owned)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HttpHeadersStorage {
+  Inline(Vec<(String, String)>),
+  Indexed(BTreeMap<String, Vec<String>>),
+}
+
+/// `#![no_std]` HTTP header map that stays inline for small header sets (`<= 8`) and promotes to
+/// a case-insensitive `BTreeMap` index for larger sets, while serializing as a `(String, String)`
+/// sequence for full postcard wire compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpHeaders {
+  storage: HttpHeadersStorage,
+  len: usize,
+}
+
+impl Default for HttpHeaders {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl HttpHeaders {
+  pub const fn new() -> Self {
+    Self { storage: HttpHeadersStorage::Inline(Vec::new()), len: 0 }
+  }
+
+  pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+    let mut out = Self::new();
+    for (k, v) in pairs {
+      out.append(k, v);
+    }
+    out
+  }
+
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.len
+  }
+
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  fn promote_if_needed(&mut self) {
+    let HttpHeadersStorage::Inline(entries) = &mut self.storage else {
+      return;
+    };
+    if entries.len() < INLINE_HEADER_THRESHOLD {
+      return;
+    }
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in entries.drain(..) {
+      let lower = if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k };
+      map.entry(lower).or_default().push(v);
+    }
+    self.storage = HttpHeadersStorage::Indexed(map);
+  }
+
+  pub fn append(&mut self, name: impl Into<String>, value: impl Into<String>) {
+    self.promote_if_needed();
+    let name = name.into();
+    let value = value.into();
+    match &mut self.storage {
+      HttpHeadersStorage::Inline(entries) => entries.push((name, value)),
+      HttpHeadersStorage::Indexed(map) => {
+        let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase() } else { name };
+        map.entry(lower).or_default().push(value);
+      }
+    }
+    self.len += 1;
+  }
+
+  pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
+    let name = name.into();
+    let value = value.into();
+    match &mut self.storage {
+      HttpHeadersStorage::Inline(entries) => {
+        let before = entries.len();
+        entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+        let removed = before - entries.len();
+        self.len = self.len.saturating_sub(removed);
+        if entries.len() >= INLINE_HEADER_THRESHOLD {
+          self.promote_if_needed();
+          if let HttpHeadersStorage::Indexed(map) = &mut self.storage {
+            let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase() } else { name };
+            map.insert(lower, alloc::vec![value]);
+            self.len += 1;
+          }
+        } else {
+          entries.push((name, value));
+          self.len += 1;
+        }
+      }
+      HttpHeadersStorage::Indexed(map) => {
+        let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase() } else { name };
+        if let Some(prev) = map.insert(lower, alloc::vec![value]) {
+          self.len = self.len.saturating_sub(prev.len());
+        }
+        self.len += 1;
+      }
+    }
+  }
+
+  pub fn remove(&mut self, name: &str) {
+    match &mut self.storage {
+      HttpHeadersStorage::Inline(entries) => {
+        let before = entries.len();
+        entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        self.len = self.len.saturating_sub(before - entries.len());
+      }
+      HttpHeadersStorage::Indexed(map) => {
+        let removed = with_ascii_lower(name, |lower| map.remove(lower));
+        if let Some(vals) = removed {
+          self.len = self.len.saturating_sub(vals.len());
+        }
+      }
+    }
+  }
+
+  pub fn get(&self, name: &str) -> Option<&str> {
+    match &self.storage {
+      HttpHeadersStorage::Inline(entries) => entries.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()),
+      HttpHeadersStorage::Indexed(map) => with_ascii_lower(name, |lower| map.get(lower).and_then(|vals| vals.first()).map(String::as_str)),
+    }
+  }
+
+  pub fn contains_key(&self, name: &str) -> bool {
+    self.get(name).is_some()
+  }
+
+  pub fn values<'a>(&'a self, name: &'a str) -> HttpHeaderValues<'a> {
+    match &self.storage {
+      HttpHeadersStorage::Inline(entries) => HttpHeaderValues::Inline { iter: entries.iter(), name },
+      HttpHeadersStorage::Indexed(map) => {
+        let slice = with_ascii_lower(name, |lower| map.get(lower).map(Vec::as_slice)).unwrap_or(&[]);
+        HttpHeaderValues::Indexed(slice.iter())
+      }
+    }
+  }
+
+  pub fn iter(&self) -> HttpHeadersIter<'_> {
+    match &self.storage {
+      HttpHeadersStorage::Inline(entries) => HttpHeadersIter::Inline(entries.iter()),
+      HttpHeadersStorage::Indexed(map) => HttpHeadersIter::Indexed { outer: map.iter(), current_key: None, inner: [].iter() },
+    }
+  }
+
+  pub fn to_vec(&self) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(self.len);
+    for (k, v) in self.iter() {
+      out.push((k.to_string(), v.to_string()));
+    }
+    out
+  }
+
+  pub fn into_vec(self) -> Vec<(String, String)> {
+    match self.storage {
+      HttpHeadersStorage::Inline(entries) => entries,
+      HttpHeadersStorage::Indexed(map) => {
+        let mut out = Vec::with_capacity(self.len);
+        for (k, vals) in map {
+          let mut it = vals.into_iter().peekable();
+          let mut key = Some(k);
+          while let Some(v) = it.next() {
+            let k_owned = if it.peek().is_some() { key.clone() } else { key.take() };
+            if let Some(k_owned) = k_owned {
+              out.push((k_owned, v));
+            }
+          }
+        }
+        out
+      }
+    }
+  }
+
+  pub fn validate(&self) -> Result<(), &'static str> {
+    for (k, v) in self.iter() {
+      if !is_valid_http_token(k) {
+        return Err("invalid HTTP header name");
+      }
+      if !is_valid_http_header_value(v) {
+        return Err("invalid HTTP header value");
+      }
+    }
+    Ok(())
+  }
+}
+
+pub enum HttpHeaderValues<'a> {
+  Inline { iter: core::slice::Iter<'a, (String, String)>, name: &'a str },
+  Indexed(core::slice::Iter<'a, String>),
+}
+
+impl<'a> Iterator for HttpHeaderValues<'a> {
+  type Item = &'a str;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      Self::Inline { iter, name } => {
+        for (k, v) in iter.by_ref() {
+          if k.eq_ignore_ascii_case(name) {
+            return Some(v.as_str());
+          }
+        }
+        None
+      }
+      Self::Indexed(iter) => iter.next().map(String::as_str),
+    }
+  }
+}
+
+pub enum HttpHeadersIter<'a> {
+  Inline(core::slice::Iter<'a, (String, String)>),
+  Indexed { outer: alloc::collections::btree_map::Iter<'a, String, Vec<String>>, current_key: Option<&'a str>, inner: core::slice::Iter<'a, String> },
+}
+
+impl<'a> Iterator for HttpHeadersIter<'a> {
+  type Item = (&'a str, &'a str);
+
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      Self::Inline(iter) => iter.next().map(|(k, v)| (k.as_str(), v.as_str())),
+      Self::Indexed { outer, current_key, inner } => loop {
+        if let Some(v) = inner.next()
+          && let Some(k) = *current_key
+        {
+          return Some((k, v.as_str()));
+        }
+        let (k, vals) = outer.next()?;
+        *current_key = Some(k.as_str());
+        *inner = vals.iter();
+      },
+    }
+  }
+}
+
+impl From<Vec<(String, String)>> for HttpHeaders {
+  fn from(pairs: Vec<(String, String)>) -> Self {
+    if pairs.len() <= INLINE_HEADER_THRESHOLD {
+      let len = pairs.len();
+      Self { storage: HttpHeadersStorage::Inline(pairs), len }
+    } else {
+      Self::from_pairs(pairs)
+    }
+  }
+}
+
+impl From<HttpHeaders> for Vec<(String, String)> {
+  fn from(headers: HttpHeaders) -> Self {
+    headers.into_vec()
+  }
+}
+
+impl Serialize for HttpHeaders {
+  fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(Some(self.len))?;
+    for (k, v) in self.iter() {
+      seq.serialize_element(&(k, v))?;
+    }
+    seq.end()
+  }
+}
+
+impl<'de> Deserialize<'de> for HttpHeaders {
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    struct HeadersVisitor;
+    impl<'de> Visitor<'de> for HeadersVisitor {
+      type Value = HttpHeaders;
+
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of HTTP header (name, value) pairs")
+      }
+
+      fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut headers = HttpHeaders::new();
+        while let Some((k, v)) = seq.next_element::<(String, String)>()? {
+          headers.append(k, v);
+        }
+        Ok(headers)
+      }
+    }
+    deserializer.deserialize_seq(HeadersVisitor)
+  }
+}
 
 #[inline]
 pub fn is_forbidden_http_header(name: &str) -> bool {

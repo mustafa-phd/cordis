@@ -180,18 +180,25 @@ fn wasi_http_into_response_handler_trait_and_declarative_macros() {
 
 #[test]
 fn wasi_http_outgoing_native_validation_and_options() {
-  use cordis_package_sdk::wasi_http::{send_streaming, send_streaming_with_options, start_streaming_request};
+  use cordis_package_sdk::wasi_http::{poll_ready, send_streaming, send_streaming_with_options, start_request, start_request_with_options, start_streaming_request, wait_all, wait_any};
 
   // Without wasm32+wasi-http, send and streaming send return Unsupported
   let err = send(&Request::get("/no-handler")).unwrap_err();
   assert!(matches!(err, HttpError::Unsupported(_)));
   assert!(matches!(send_streaming(&Request::get("/no-handler")), Err(HttpError::Unsupported(_))));
+  assert!(matches!(start_request(&Request::get("/no-handler")), Err(HttpError::Unsupported(_))));
   assert!(matches!(start_streaming_request(&Request::post("/upload"), None), Err(HttpError::Unsupported(_))));
+
+  // Empty-slice guards on concurrent polling helpers work without host calls
+  assert_eq!(poll_ready(&[]).expect("empty poll_ready"), Vec::<usize>::new());
+  assert!(wait_any(&mut Vec::new()).expect("empty wait_any").is_none());
+  assert!(wait_all(Vec::new()).is_empty());
 
   // Invalid headers are rejected before invoking transport
   let bad_req = Request::get("/bad").header("bad\r\nheader", "val");
   assert!(matches!(send(&bad_req), Err(HttpError::InvalidHeader(_))));
   assert!(matches!(send_streaming(&bad_req), Err(HttpError::InvalidHeader(_))));
+  assert!(matches!(start_request(&bad_req), Err(HttpError::InvalidHeader(_))));
   assert!(matches!(start_streaming_request(&bad_req, None), Err(HttpError::InvalidHeader(_))));
 
   // Timeout options convert ms -> ns accurately
@@ -201,6 +208,7 @@ fn wasi_http_outgoing_native_validation_and_options() {
   assert_eq!(opts.between_bytes_timeout_ns, Some(250_000_000));
   assert!(matches!(send_with_options(&Request::get("/upstream"), Some(&opts), DEFAULT_MAX_HTTP_BODY_BYTES), Err(HttpError::Unsupported(_))));
   assert!(matches!(send_streaming_with_options(&Request::get("/upstream"), Some(&opts)), Err(HttpError::Unsupported(_))));
+  assert!(matches!(start_request_with_options(&Request::get("/upstream"), Some(&opts)), Err(HttpError::Unsupported(_))));
 }
 
 #[test]
@@ -478,4 +486,48 @@ fn wasi_http_forbidden_headers_shared_predicate() {
   for allowed in ["content-type", "x-custom", "cache-control", "accept"] {
     assert!(!is_forbidden_http_header(allowed), "{allowed} must be allowed");
   }
+}
+
+#[test]
+fn wasi_http_headers_inline_indexed_spill_and_postcard_compat() {
+  use cordis_package_sdk::wasi_http::HttpHeaders;
+  use cordis_package_sdk::{decode, encode};
+
+  // Exact inline boundary (8 entries) -> indexed spill boundary (9 entries).
+  let mut hdrs = HttpHeaders::new();
+  assert!(hdrs.is_empty());
+  for i in 0..8 {
+    hdrs.append(format!("X-Key-{i}"), format!("v{i}"));
+  }
+  assert_eq!(hdrs.len(), 8);
+  assert_eq!(hdrs.get("x-key-0"), Some("v0"));
+  assert_eq!(hdrs.get("X-KEY-7"), Some("v7"));
+  assert_eq!(hdrs.get("x-missing"), None);
+
+  // 9th append triggers spill to indexed mode while preserving order & case-insensitive lookup.
+  hdrs.append("X-Key-8", "v8");
+  assert_eq!(hdrs.len(), 9);
+  for i in 0..9 {
+    assert_eq!(hdrs.get(&format!("x-key-{i}")), Some(format!("v{i}").as_str()));
+  }
+
+  // Multi-value append, set replacement, and remove in indexed mode.
+  hdrs.append("X-Multi", "first");
+  hdrs.append("x-multi", "second");
+  assert_eq!(hdrs.values("X-MULTI").collect::<Vec<_>>(), vec!["first", "second"]);
+  hdrs.set("x-multi", "only");
+  assert_eq!(hdrs.values("x-multi").collect::<Vec<_>>(), vec!["only"]);
+  hdrs.remove("X-KEY-4");
+  assert!(!hdrs.contains_key("x-key-4"));
+  assert_eq!(hdrs.get("x-key-4"), None);
+
+  // Postcard wire format is 100% compatible with Vec<(String, String)> in both directions.
+  let pairs: Vec<(String, String)> = hdrs.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+  let encoded_hdrs = encode(&hdrs).expect("encode HttpHeaders");
+  let encoded_vec = encode(&pairs).expect("encode Vec<(String, String)>");
+  assert_eq!(encoded_hdrs, encoded_vec, "HttpHeaders postcard wire bytes must match Vec<(String, String)>");
+  let decoded: HttpHeaders = decode(&encoded_vec).expect("decode HttpHeaders from Vec bytes");
+  assert_eq!(decoded, hdrs);
+  assert_eq!(decoded.get("x-multi"), Some("only"));
+  assert_eq!(decoded.get("x-key-8"), Some("v8"));
 }
