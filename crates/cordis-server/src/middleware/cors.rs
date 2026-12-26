@@ -48,20 +48,22 @@ fn is_valid_simple_dns_origin(origin: &str) -> bool {
   if hb.is_empty() || hb.len() > 253 || hb[0] == b'.' || hb[hb.len() - 1] == b'.' {
     return false;
   }
-  let (mut label_start, mut last_label_start) = (0usize, 0usize);
+  let mut ls = 0usize;
+  let mut last_ls = 0usize;
   for (i, &b) in hb.iter().enumerate() {
     if b == b'.' {
-      let l = i - label_start;
-      if l == 0 || l > 63 || hb[label_start] == b'-' || hb[i - 1] == b'-' {
+      let l = i - ls;
+      if l == 0 || l > 63 || hb[ls] == b'-' || hb[i - 1] == b'-' {
         return false;
       }
-      (label_start, last_label_start) = (i + 1, i + 1);
+      ls = i + 1;
+      last_ls = i + 1;
     } else if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
       return false;
     }
   }
-  let last_len = hb.len() - last_label_start;
-  last_len > 0 && last_len <= 63 && hb[last_label_start].is_ascii_lowercase() && hb[hb.len() - 1] != b'-'
+  let last_len = hb.len() - last_ls;
+  last_len > 0 && last_len <= 63 && hb[last_ls].is_ascii_lowercase() && hb[hb.len() - 1] != b'-'
 }
 
 #[cfg(not(target_arch = "wasm32"))]

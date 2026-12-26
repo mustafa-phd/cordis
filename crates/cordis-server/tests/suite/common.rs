@@ -96,83 +96,104 @@ impl HookedLocalFs {
       native_open_batch: false,
     }
   }
+
   pub fn with_root_dir(mut self, root: &Path) -> Self {
     self.root_url = Some(Url::from_directory_path(root).expect("valid root directory path").as_str().trim_end_matches('/').to_owned());
     self
   }
+
   pub fn with_target(mut self, target: PathBuf) -> Self {
     self.target = Some(target);
     self
   }
+
   pub fn deny_suffix(mut self, suffix: impl Into<String>) -> Self {
     self.denied_suffix = Some(suffix.into());
     self
   }
+
   pub fn native_open_batch(mut self) -> Self {
     self.native_open_batch = true;
     self
   }
+
   pub fn fail_first_root_realpath(self) -> Self {
     self.fail_first_root_realpath.store(true, Ordering::SeqCst);
     self
   }
+
   pub fn fail_non_root_realpath(mut self) -> Self {
     self.fail_non_root_realpath = true;
     self
   }
+
   pub fn set_script(&self, strip_version: bool, actions: Vec<ReadAction>) {
     self.strip_version.store(strip_version, Ordering::SeqCst);
     self.read_calls.store(0, Ordering::SeqCst);
     *self.actions.lock().unwrap() = actions.into();
   }
+
   pub fn reset_open_counts(&self) {
     for c in [&self.open_batch_calls, &self.stat_batch_calls, &self.read_calls] {
       c.store(0, Ordering::SeqCst);
     }
     self.last_inline_limit.store(usize::MAX, Ordering::SeqCst);
   }
+
   pub fn open_counts(&self) -> (usize, usize, usize) {
     (self.open_batch_calls.load(Ordering::SeqCst), self.stat_batch_calls.load(Ordering::SeqCst), self.read_calls.load(Ordering::SeqCst))
   }
+
   pub fn last_inline_limit(&self) -> usize {
     self.last_inline_limit.load(Ordering::SeqCst)
   }
+
   pub fn set_next_inline_override(&self, bytes: Vec<u8>) {
     *self.next_inline_override.lock().unwrap() = Some(bytes);
   }
+
   pub fn read_calls(&self) -> usize {
     self.read_calls.load(Ordering::SeqCst)
   }
+
   pub fn root_realpath_calls(&self) -> usize {
     self.root_realpath_calls.load(Ordering::Relaxed)
   }
+
   pub fn resolve_and_stat_calls(&self) -> usize {
     self.resolve_and_stat_calls.load(Ordering::Relaxed)
   }
+
   pub fn resolve_batches(&self) -> Vec<Vec<String>> {
     self.resolve_batches.lock().unwrap().clone()
   }
+
   pub fn clear_batches(&self) {
-    self.resolve_batches.lock().unwrap().clear();
+    self.resolve_batches.lock().unwrap().clear()
   }
+
   fn is_root(&self, url: &Url) -> bool {
     self.root_url.as_deref().is_some_and(|root| url.as_str().trim_end_matches('/') == root)
   }
+
   fn is_denied(&self, url: &Url) -> bool {
     self.denied_suffix.as_deref().is_some_and(|s| url.path().ends_with(s))
   }
+
   fn maybe_strip(&self, mut s: Stats) -> Stats {
     if self.strip_version.load(Ordering::SeqCst) {
       s.version = None;
     }
     s
   }
+
   fn map_rs(&self, res: FsResult<ResolveAndStatResult>) -> FsResult<ResolveAndStatResult> {
     res.map(|mut r| {
       r.stats = self.maybe_strip(r.stats);
       r
     })
   }
+
   fn check_err(&self, url: &Url) -> Option<FsError> {
     if self.is_denied(url) {
       Some(FsError::new(FsErrorCode::PermissionDenied, Some(url.clone()), "denied direct target"))
@@ -189,9 +210,11 @@ impl FsProvider for HookedLocalFs {
   fn capabilities(&self) -> Capabilities {
     self.inner.capabilities()
   }
+
   fn supported_ops(&self) -> SupportedOps {
     self.inner.supported_ops()
   }
+
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
     self.read_calls.fetch_add(1, Ordering::SeqCst);
     match self.actions.lock().unwrap().pop_front() {
@@ -206,10 +229,12 @@ impl FsProvider for HookedLocalFs {
       None => self.inner.read(url, opts, ctx),
     }
   }
+
   fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
     let fut = self.inner.stat(url, follow, ctx);
     Box::pin(async move { fut.await.map(|s| self.maybe_strip(s)) })
   }
+
   fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
     if self.is_root(&url) {
       self.root_realpath_calls.fetch_add(1, Ordering::Relaxed);
@@ -223,6 +248,7 @@ impl FsProvider for HookedLocalFs {
     }
     self.inner.realpath(url, ctx)
   }
+
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     self.resolve_and_stat_calls.fetch_add(1, Ordering::Relaxed);
     if let Some(e) = self.check_err(&url) {
@@ -231,11 +257,13 @@ impl FsProvider for HookedLocalFs {
     let fut = self.inner.resolve_and_stat(url, follow, ctx);
     Box::pin(async move { self.map_rs(fut.await) })
   }
+
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
     self.stat_batch_calls.fetch_add(1, Ordering::SeqCst);
     self.resolve_batches.lock().unwrap().push(urls.iter().map(|u| u.as_str().to_owned()).collect());
     if self.fail_non_root_realpath || self.denied_suffix.is_some() {
-      let (owned, ctx) = (urls.to_vec(), ctx.clone());
+      let owned = urls.to_vec();
+      let ctx = ctx.clone();
       return Box::pin(async move {
         let mut out = Vec::with_capacity(owned.len());
         for url in owned {
@@ -250,6 +278,7 @@ impl FsProvider for HookedLocalFs {
     let fut = self.inner.resolve_and_stat_batch(urls, opts, ctx);
     Box::pin(async move { fut.await.into_iter().map(|r| self.map_rs(r)).collect() })
   }
+
   fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndOpenResult>>> {
     if !self.native_open_batch {
       let fut = self.resolve_and_stat_batch(urls, opts, ctx);
@@ -360,22 +389,6 @@ pub use crate::common_temp_dir::TempDir;
 mod common_async;
 pub use common_async::timed;
 
-pub fn assert_internal_err<T>(res: Result<T, ServerError>, needle: &str) {
-  match res {
-    Err(ServerError::Internal(msg)) => assert!(msg.contains(needle), "expected ServerError::Internal containing {needle:?}, got: {msg:?}"),
-    Err(other) => panic!("expected Err(ServerError::Internal(_)) containing {needle:?}, got: Err({other:?})"),
-    Ok(_) => panic!("expected Err(ServerError::Internal(_)) containing {needle:?}, got Ok"),
-  }
-}
-
-pub fn hdrs(pairs: &[(&str, &str)]) -> Headers {
-  let mut h = Headers::new();
-  for &(k, v) in pairs {
-    h.append(k, v);
-  }
-  h
-}
-
 #[derive(Debug, Clone)]
 pub struct TestRequest {
   pub method: String,
@@ -383,17 +396,19 @@ pub struct TestRequest {
   pub headers: Vec<(String, String)>,
   pub body: Option<Vec<u8>>,
 }
-
 macro_rules! req_verbs { ($($f:ident => $m:literal),* $(,)?) => { $(pub fn $f(url: impl Into<String>) -> Self { Self::new($m, url) })* }; }
 impl TestRequest {
+  req_verbs!(get => "GET", head => "HEAD", post => "POST", put => "PUT", delete => "DELETE", options => "OPTIONS");
+
   pub fn new(m: impl Into<String>, url: impl Into<String>) -> Self {
     Self { method: m.into().to_ascii_uppercase(), url: url.into(), headers: Vec::new(), body: None }
   }
-  req_verbs!(get => "GET", head => "HEAD", post => "POST", put => "PUT", delete => "DELETE", options => "OPTIONS");
+
   pub fn header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     self.headers.push((k.as_ref().to_owned(), v.into()));
     self
   }
+
   pub fn body(mut self, b: impl Into<Vec<u8>>) -> Self {
     self.body = Some(b.into());
     self
@@ -411,33 +426,34 @@ impl TestResponse {
   pub fn status(&self) -> u16 {
     self.status
   }
+
   pub fn body(&self) -> &[u8] {
     &self.body
   }
+
   pub fn text(&self) -> String {
     String::from_utf8_lossy(&self.body).into_owned()
   }
+
   pub fn headers(&self) -> &Headers {
     &self.headers
   }
+
   pub fn header(&self, name: &str) -> Option<String> {
     self.headers.get_joined(name).map(std::borrow::Cow::into_owned)
   }
+
   #[cfg(feature = "json")]
   pub fn json<T: serde::de::DeserializeOwned>(&self) -> T {
     serde_json::from_slice(&self.body).expect("valid JSON response body")
   }
+
   pub fn assert_headers(&self, expected: &[(&str, Option<&str>)]) {
-    assert_hdrs(&self.headers, expected);
+    assert_hdrs(&self.headers, expected)
   }
+
   pub fn has_vary(&self, token: &str) -> bool {
     self.headers.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case(token))
-  }
-}
-
-pub fn assert_hdrs(headers: &Headers, expected: &[(&str, Option<&str>)]) {
-  for &(name, val) in expected {
-    assert_eq!(headers.get_joined(name).as_deref(), val, "header {name}");
   }
 }
 
@@ -445,6 +461,134 @@ pub struct FailingSerialize(pub &'static str);
 impl serde::Serialize for FailingSerialize {
   fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
     Err(serde::ser::Error::custom(self.0))
+  }
+}
+
+#[cfg(feature = "static-files")]
+pub struct StaticApp {
+  pub dir: TempDir,
+  pub ctx: Context,
+  pub server: Server,
+  _mount: cordis_fs::MountGuard,
+}
+#[cfg(feature = "static-files")]
+impl StaticApp {
+  pub async fn new(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
+    Self::with_opts(prefix, files, Arc::new(LocalFs::new()), ServerConfig::default(), cfg_fn).await
+  }
+
+  pub async fn no_comp(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
+    Self::with_opts(prefix, files, Arc::new(LocalFs::new()), no_comp_cfg(), cfg_fn).await
+  }
+
+  pub async fn with_opts(prefix: &str, files: &[(&str, &[u8])], provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
+    let dir = TempDir::new(prefix);
+    write_files(dir.path(), files);
+    let (ctx, server, _mount) = mount_static(dir.path(), provider, srv_cfg, cfg_fn).await;
+    Self { dir, ctx, server, _mount }
+  }
+
+  pub async fn dispose(self) {
+    self.ctx.fiber().dispose().await.unwrap()
+  }
+}
+
+#[cfg(feature = "tls")]
+pub struct CertBundle {
+  pub cert_pem: Vec<u8>,
+  pub cert_der: Vec<u8>,
+  pub key_pem: Vec<u8>,
+  pub key_der: Vec<u8>,
+}
+
+#[cfg(feature = "tls")]
+pub fn generate_ca(cn: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
+  let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+  params.distinguished_name.push(DnType::CommonName, cn);
+  let key = KeyPair::generate().unwrap();
+  let cert = params.self_signed(&key).unwrap();
+  (CertBundle { cert_pem: cert.pem().into_bytes(), cert_der: cert.der().to_vec(), key_pem: key.serialize_pem().into_bytes(), key_der: key.serialize_der() }, Issuer::new(params, key))
+}
+
+#[cfg(feature = "tls")]
+pub fn generate_leaf(sans: Vec<String>, cn: &str, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'static, KeyPair>) -> CertBundle {
+  let mut params = CertificateParams::new(sans).unwrap();
+  params.distinguished_name.push(DnType::CommonName, cn);
+  params.extended_key_usages = vec![eku];
+  let key = KeyPair::generate().unwrap();
+  let cert = params.signed_by(&key, issuer).unwrap();
+  CertBundle { cert_pem: cert.pem().into_bytes(), cert_der: cert.der().to_vec(), key_pem: key.serialize_pem().into_bytes(), key_der: key.serialize_der() }
+}
+
+#[cfg(feature = "tls")]
+pub async fn run_tls_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(
+  tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>, name: &'static str, f: F,
+) -> Result<T, String> {
+  let rustls_cfg = build_rustls_client_config(&tls_cfg, alpn).map_err(|e| e.to_string())?;
+  tokio::task::spawn_blocking(move || {
+    ntex::rt::System::new(name, ntex::rt::DefaultRuntime).block_on(async move { f(Client::builder().tls_connector(TlsConnector::from(rustls_cfg)).build(SharedCfg::new(name))).await })
+  })
+  .await
+  .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "tls")]
+pub async fn start_h2_server(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server, Vec<u8>) {
+  let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+  let cert_pem = cert.pem().into_bytes();
+  let mut cfg = ServerConfig::new(0).with_tls(ServerTlsConfig::from_pem(cert_pem.clone(), signing_key.serialize_pem().into_bytes()));
+  cfg_fn(&mut cfg);
+  let ctx = Context::new();
+  let srv = start_server(&ctx, cfg).await;
+  (ctx, srv, cert_pem)
+}
+
+#[cfg(feature = "tls")]
+pub async fn run_h2_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(cert_pem: Vec<u8>, f: F) -> T {
+  run_tls_client(HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()], "h2-test-client", f).await.unwrap()
+}
+
+#[derive(Clone, Default)]
+pub struct TraceLog(Arc<Mutex<Vec<String>>>);
+impl TraceLog {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn push(&self, entry: impl Into<String>) {
+    self.0.lock().unwrap().push(entry.into())
+  }
+
+  pub fn clear(&self) {
+    self.0.lock().unwrap().clear()
+  }
+
+  pub fn snapshot(&self) -> Vec<String> {
+    self.0.lock().unwrap().clone()
+  }
+}
+
+pub fn assert_internal_err<T>(res: Result<T, ServerError>, needle: &str) {
+  match res {
+    Err(ServerError::Internal(msg)) => assert!(msg.contains(needle), "expected ServerError::Internal containing {needle:?}, got: {msg:?}"),
+    Err(other) => panic!("expected Err(ServerError::Internal(_)) containing {needle:?}, got: Err({other:?})"),
+    Ok(_) => panic!("expected Err(ServerError::Internal(_)) containing {needle:?}, got Ok"),
+  }
+}
+
+pub fn hdrs(pairs: &[(&str, &str)]) -> Headers {
+  let mut h = Headers::new();
+  for &(k, v) in pairs {
+    h.append(k, v);
+  }
+  h
+}
+
+pub fn assert_hdrs(headers: &Headers, expected: &[(&str, Option<&str>)]) {
+  for &(name, val) in expected {
+    assert_eq!(headers.get_joined(name).as_deref(), val, "header {name}");
   }
 }
 
@@ -460,6 +604,7 @@ pub async fn inject_req(server: &Server, method: &str, url: &str, headers: &[(&s
   let res = server.inject(Request::new(method, url, hdrs(headers), (!body.is_empty()).then(|| body.to_vec()), BodyLimit::default())).await;
   (res.status, res.headers, body_bytes(res.body).await)
 }
+
 pub async fn inject_get(server: &Server, url: &str) -> (u16, Headers, Vec<u8>) {
   inject_req(server, "GET", url, &[], b"").await
 }
@@ -532,16 +677,9 @@ pub fn write_files(root: &Path, files: &[(&str, &[u8])]) {
 }
 
 #[cfg(feature = "static-files")]
-pub struct StaticApp {
-  pub dir: TempDir,
-  pub ctx: Context,
-  pub server: Server,
-  _mount: cordis_fs::MountGuard,
-}
-
-#[cfg(feature = "static-files")]
 pub async fn mount_static(root: &Path, provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> (Context, Server, cordis_fs::MountGuard) {
-  let (ctx, fs) = (Context::new(), Fs::new());
+  let ctx = Context::new();
+  let fs = Fs::new();
   let mount = fs.mount("file:///", provider).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
   let server = start_server(&ctx, srv_cfg).await;
@@ -556,86 +694,6 @@ pub async fn mount_static_no_comp(root: &Path, provider: Arc<dyn FsProvider>, cf
   mount_static(root, provider, no_comp_cfg(), cfg_fn).await
 }
 
-#[cfg(feature = "static-files")]
-impl StaticApp {
-  pub async fn new(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
-    Self::with_opts(prefix, files, Arc::new(LocalFs::new()), ServerConfig::default(), cfg_fn).await
-  }
-  pub async fn no_comp(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
-    Self::with_opts(prefix, files, Arc::new(LocalFs::new()), no_comp_cfg(), cfg_fn).await
-  }
-  pub async fn with_opts(prefix: &str, files: &[(&str, &[u8])], provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
-    let dir = TempDir::new(prefix);
-    write_files(dir.path(), files);
-    let (ctx, server, _mount) = mount_static(dir.path(), provider, srv_cfg, cfg_fn).await;
-    Self { dir, ctx, server, _mount }
-  }
-  pub async fn dispose(self) {
-    self.ctx.fiber().dispose().await.unwrap();
-  }
-}
-
-#[cfg(feature = "tls")]
-pub struct CertBundle {
-  pub cert_pem: Vec<u8>,
-  pub cert_der: Vec<u8>,
-  pub key_pem: Vec<u8>,
-  pub key_der: Vec<u8>,
-}
-
-#[cfg(feature = "tls")]
-pub fn generate_ca(cn: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
-  let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-  params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-  params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-  params.distinguished_name.push(DnType::CommonName, cn);
-  let key = KeyPair::generate().unwrap();
-  let cert = params.self_signed(&key).unwrap();
-  let bundle = CertBundle { cert_pem: cert.pem().into_bytes(), cert_der: cert.der().to_vec(), key_pem: key.serialize_pem().into_bytes(), key_der: key.serialize_der() };
-  (bundle, Issuer::new(params, key))
-}
-
-#[cfg(feature = "tls")]
-pub fn generate_leaf(sans: Vec<String>, cn: &str, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'static, KeyPair>) -> CertBundle {
-  let mut params = CertificateParams::new(sans).unwrap();
-  params.distinguished_name.push(DnType::CommonName, cn);
-  params.extended_key_usages = vec![eku];
-  let key = KeyPair::generate().unwrap();
-  let cert = params.signed_by(&key, issuer).unwrap();
-  CertBundle { cert_pem: cert.pem().into_bytes(), cert_der: cert.der().to_vec(), key_pem: key.serialize_pem().into_bytes(), key_der: key.serialize_der() }
-}
-
-#[cfg(feature = "tls")]
-pub async fn run_tls_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(
-  tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>, name: &'static str, f: F,
-) -> Result<T, String> {
-  let rustls_cfg = build_rustls_client_config(&tls_cfg, alpn).map_err(|e| e.to_string())?;
-  tokio::task::spawn_blocking(move || {
-    ntex::rt::System::new(name, ntex::rt::DefaultRuntime).block_on(async move {
-      let client = Client::builder().tls_connector(TlsConnector::from(rustls_cfg)).build(SharedCfg::new(name));
-      f(client).await
-    })
-  })
-  .await
-  .map_err(|e| e.to_string())
-}
-
-#[cfg(feature = "tls")]
-pub async fn start_h2_server(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server, Vec<u8>) {
-  let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
-  let cert_pem = cert.pem().into_bytes();
-  let mut cfg = ServerConfig::new(0).with_tls(ServerTlsConfig::from_pem(cert_pem.clone(), signing_key.serialize_pem().into_bytes()));
-  cfg_fn(&mut cfg);
-  let ctx = Context::new();
-  let srv = start_server(&ctx, cfg).await;
-  (ctx, srv, cert_pem)
-}
-
-#[cfg(feature = "tls")]
-pub async fn run_h2_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(cert_pem: Vec<u8>, f: F) -> T {
-  run_tls_client(HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()], "h2-test-client", f).await.unwrap()
-}
-
 pub fn no_comp_cfg() -> ServerConfig {
   ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }
 }
@@ -648,7 +706,8 @@ pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
 }
 
 pub async fn start_with(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server) {
-  let (ctx, mut cfg) = (Context::new(), ServerConfig::default());
+  let ctx = Context::new();
+  let mut cfg = ServerConfig::default();
   cfg_fn(&mut cfg);
   let srv = start_server(&ctx, cfg).await;
   (ctx, srv)
@@ -657,12 +716,15 @@ pub async fn start_with(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Ser
 pub async fn start_default() -> (Context, Server) {
   start_with(|_| {}).await
 }
+
 pub async fn start_no_comp() -> (Context, Server) {
   start_with(|c| c.compression = CompressionConfig::disabled()).await
 }
+
 pub async fn dispose(ctx: &Context) {
-  ctx.fiber().dispose().await.unwrap();
+  ctx.fiber().dispose().await.unwrap()
 }
+
 pub fn in_mem(cfg: ServerConfig) -> (Context, Server) {
   let ctx = Context::new();
   let srv = Server::new_in_memory(&ctx, cfg).unwrap();
@@ -678,15 +740,26 @@ pub fn on_sync(server: &Server, ctx: &Context, method: &str, path: impl Into<Rou
     })
     .unwrap()
 }
+
 pub fn get_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
   on_sync(s, c, "GET", p, f)
 }
+
+pub fn get_text(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request) -> String + Send + Sync + 'static) -> Arc<HttpRoute> {
+  get_sync(s, c, p, move |req, res| {
+    res.text(f(req));
+    Ok(())
+  })
+}
+
 pub fn post_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
   on_sync(s, c, "POST", p, f)
 }
+
 pub fn head_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
   on_sync(s, c, "HEAD", p, f)
 }
+
 pub fn all_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
   on_sync(s, c, "ALL", p, f)
 }
@@ -713,8 +786,9 @@ pub fn text_route(server: &Server, ctx: &Context, method: &str, path: &str, body
     Ok(())
   });
 }
+
 pub fn ok_route(server: &Server, ctx: &Context, path: &str) {
-  text_route(server, ctx, "GET", path, "ok");
+  text_route(server, ctx, "GET", path, "ok")
 }
 
 pub fn typed_get<F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: std::future::Future<Output = R> + Send + 'static, R: IntoResponse + 'static>(
@@ -726,6 +800,7 @@ pub fn typed_get<F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: std::future
 pub fn prefix_text_fallback(server: &Server, ctx: &Context, prefix: impl Into<String>, status: u16, body: &'static str) -> Arc<FallbackHandle> {
   server.prefix_fallback(ctx, prefix.into(), Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) })), RouteOptions::new()).unwrap()
 }
+
 pub fn root_text_fallback(server: &Server, ctx: &Context, status: u16, body: &'static str) -> Arc<FallbackHandle> {
   server.fallback(ctx, Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) }))).unwrap()
 }
@@ -788,41 +863,30 @@ pub fn on_route_check(ctx: &Context, f: impl Fn(&ServerRouteCheckPayload) -> Res
   ctx.on::<ServerRouteCheckEvent, _>(f, Default::default()).unwrap()
 }
 
-#[derive(Clone, Default)]
-pub struct TraceLog(Arc<Mutex<Vec<String>>>);
-impl TraceLog {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn push(&self, entry: impl Into<String>) {
-    self.0.lock().unwrap().push(entry.into());
-  }
-  pub fn clear(&self) {
-    self.0.lock().unwrap().clear();
-  }
-  pub fn snapshot(&self) -> Vec<String> {
-    self.0.lock().unwrap().clone()
-  }
-}
-
 pub async fn inject_raw(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> HttpResponseData {
   server.inject(Request::new(method, path, hdrs(headers), None, BodyLimit::default())).await
 }
+
 pub async fn inject_get_raw(server: &Server, path: &str) -> HttpResponseData {
   inject_raw(server, "GET", path, &[]).await
 }
+
 pub async fn send_get_hdr(server: &Server, url: &str, k: &str, v: &str) -> TestResponse {
   send(server, TestRequest::get(url).header(k, v)).await
 }
+
 pub async fn send_post(server: &Server, url: &str, body: impl Into<Vec<u8>>) -> TestResponse {
   send(server, TestRequest::post(url).body(body.into())).await
 }
+
 pub async fn send_post_ct(server: &Server, url: &str, ct: &str, body: impl Into<Vec<u8>>) -> TestResponse {
   send(server, TestRequest::post(url).header("content-type", ct).body(body.into())).await
 }
+
 pub async fn send_ae(server: &Server, url: &str, ae: &str) -> TestResponse {
   send_get_hdr(server, url, "accept-encoding", ae).await
 }
+
 pub async fn connect_loopback(port: u16) -> TcpStream {
   TcpStream::connect(("127.0.0.1", port)).await.expect("connect to loopback server")
 }
@@ -833,12 +897,15 @@ pub async fn open_raw(server: &Server, wire: &[u8]) -> TcpStream {
   stream.flush().await.expect("flush raw request");
   stream
 }
+
 pub async fn open_raw_get(server: &Server, path: &str) -> TcpStream {
   open_raw(server, format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port()).as_bytes()).await
 }
 
 pub async fn read_stream_until_eof_paced(server: &Server, path: &str, mut on_chunk: impl FnMut(&str)) -> String {
-  let (mut stream, mut raw, mut buf) = (open_raw_get(server, path).await, Vec::new(), [0u8; 2048]);
+  let mut stream = open_raw_get(server, path).await;
+  let mut raw = Vec::new();
+  let mut buf = [0u8; 2048];
   tokio::time::timeout(Duration::from_secs(5), async {
     while let Ok(n) = stream.read(&mut buf).await {
       if n == 0 {
@@ -854,7 +921,8 @@ pub async fn read_stream_until_eof_paced(server: &Server, path: &str, mut on_chu
 }
 
 pub async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Vec<u8>) {
-  let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+  let mut raw = Vec::new();
+  let mut buf = [0u8; 4096];
   let head_end = tokio::time::timeout(Duration::from_secs(3), async {
     loop {
       let n = stream.read(&mut buf).await.expect("read keep-alive head");
@@ -884,7 +952,8 @@ pub async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Vec<u8>) 
 }
 
 pub async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
-  let (mut stream, mut raw) = (open_raw(server, wire).await, Vec::new());
+  let mut stream = open_raw(server, wire).await;
+  let mut raw = Vec::new();
   stream.read_to_end(&mut raw).await.unwrap_or_else(|e| panic!("send_raw read failed after {} bytes: {e}", raw.len()));
   raw
 }
@@ -928,6 +997,7 @@ pub async fn send(server: &Server, req: TestRequest) -> TestResponse {
   }
   parse_http_response(&send_raw(server, &wire).await, req.method.eq_ignore_ascii_case("HEAD"))
 }
+
 pub async fn send_get(server: &Server, url: &str) -> TestResponse {
   send(server, TestRequest::get(url)).await
 }
@@ -936,10 +1006,14 @@ fn parse_http_response(raw: &[u8], is_head: bool) -> TestResponse {
   let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("malformed HTTP response: {:?}", String::from_utf8_lossy(raw)));
   let mut lines = std::str::from_utf8(&raw[..head_end]).expect("UTF-8 response head").split("\r\n");
   let mut sp = lines.next().expect("status line").splitn(3, ' ');
-  let (_, status, status_text) = (sp.next(), sp.next().expect("status code").parse::<u16>().expect("u16 status"), sp.next().unwrap_or("").to_owned());
-  let (mut headers, mut chunked) = (Headers::new(), false);
+  let _ = sp.next();
+  let status = sp.next().expect("status code").parse::<u16>().expect("u16 status");
+  let status_text = sp.next().unwrap_or("").to_owned();
+  let mut headers = Headers::new();
+  let mut chunked = false;
   for (k, v) in lines.filter_map(|l| l.split_once(':')) {
-    let (k, v) = (k.trim(), v.trim());
+    let k = k.trim();
+    let v = v.trim();
     if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
       chunked = true;
     }

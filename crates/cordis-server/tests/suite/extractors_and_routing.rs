@@ -13,7 +13,7 @@ use cordis_server::{
 use cordis_server::{Json, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use crate::common::{TestRequest, assert_internal_err, check_405, check_gets, check_inject, dispose, get_sync, in_mem, send, send_get, send_post, start_no_comp};
+use crate::common::{TestRequest, assert_internal_err, check_405, check_gets, check_inject, dispose, get_sync, get_text, in_mem, send, send_get, send_post, start_no_comp};
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct UserPath {
@@ -218,39 +218,17 @@ async fn optional_and_inline_path_params_disposal_and_405_allow() {
     res.text(format!("id={}", req.param("id").unwrap_or("none")));
     Ok(())
   });
-  let r_archive = get_sync(&srv, &ctx, "/archive/:year?/:month?", |req, res| {
-    res.text(format!("y={};m={}", req.param("year").unwrap_or("none"), req.param("month").unwrap_or("none")));
-    Ok(())
+  let r_archive = get_text(&srv, &ctx, "/archive/:year?/:month?", |req| format!("y={};m={}", req.param("year").unwrap_or("none"), req.param("month").unwrap_or("none")));
+  get_text(&srv, &ctx, "/orgs/:org?/items/:item?", |req| format!("org={};item={}", req.param("org").unwrap_or("none"), req.param("item").unwrap_or("none")));
+  get_text(&srv, &ctx, "/cap/:a?/:b?/:c?/:d?/:e?", |req| {
+    format!("{},{},{},{},{}", req.param("a").unwrap_or("-"), req.param("b").unwrap_or("-"), req.param("c").unwrap_or("-"), req.param("d").unwrap_or("-"), req.param("e").unwrap_or("-"))
   });
-  get_sync(&srv, &ctx, "/orgs/:org?/items/:item?", |req, res| {
-    res.text(format!("org={};item={}", req.param("org").unwrap_or("none"), req.param("item").unwrap_or("none")));
-    Ok(())
-  });
-  get_sync(&srv, &ctx, "/cap/:a?/:b?/:c?/:d?/:e?", |req, res| {
-    res.text(format!("{},{},{},{},{}", req.param("a").unwrap_or("-"), req.param("b").unwrap_or("-"), req.param("c").unwrap_or("-"), req.param("d").unwrap_or("-"), req.param("e").unwrap_or("-")));
-    Ok(())
-  });
-  let r_files = get_sync(&srv, &ctx, "/files/:name.:ext", |req, res| {
-    res.text(format!("name={};ext={}", req.param("name").unwrap_or("none"), req.param("ext").unwrap_or("none")));
-    Ok(())
-  });
+  let r_files = get_text(&srv, &ctx, "/files/:name.:ext", |req| format!("name={};ext={}", req.param("name").unwrap_or("none"), req.param("ext").unwrap_or("none")));
   srv.handle(&ctx, "PUT", "/files/:name.:ext", |req: Request| async move { format!("put:{}.{}", req.param("name").unwrap_or(""), req.param("ext").unwrap_or("")) }).unwrap();
-  get_sync(&srv, &ctx, "/coords/:lat-:lng", |req, res| {
-    res.text(format!("lat={};lng={}", req.param("lat").unwrap_or("none"), req.param("lng").unwrap_or("none")));
-    Ok(())
-  });
-  get_sync(&srv, &ctx, "/file-:id", |req, res| {
-    res.text(format!("file={}", req.param("id").unwrap_or("none")));
-    Ok(())
-  });
-  get_sync(&srv, &ctx, "/v:major.:minor/info", |req, res| {
-    res.text(format!("v={}.{}", req.param("major").unwrap_or("none"), req.param("minor").unwrap_or("none")));
-    Ok(())
-  });
-  get_sync(&srv, &ctx, "/items/:id.json", |req, res| {
-    res.text(format!("json_id={}", req.param("id").unwrap_or("none")));
-    Ok(())
-  });
+  get_text(&srv, &ctx, "/coords/:lat-:lng", |req| format!("lat={};lng={}", req.param("lat").unwrap_or("none"), req.param("lng").unwrap_or("none")));
+  get_text(&srv, &ctx, "/file-:id", |req| format!("file={}", req.param("id").unwrap_or("none")));
+  get_text(&srv, &ctx, "/v:major.:minor/info", |req| format!("v={}.{}", req.param("major").unwrap_or("none"), req.param("minor").unwrap_or("none")));
+  get_text(&srv, &ctx, "/items/:id.json", |req| format!("json_id={}", req.param("id").unwrap_or("none")));
   assert_eq!(srv.routes().len(), 10);
 
   check_gets(

@@ -131,8 +131,7 @@ const STATIC_ERRS: [&str; 4] = ["console exporter queue full; record dropped", "
 
 #[derive(Default)]
 pub(crate) struct ErrorSlot {
-  // High 32 bits: epoch (Even = no error; Odd = error active).
-  // Low 8 bits: static_kind (0 = dynamic; 1..=4 = STATIC_ERRS[kind - 1]).
+  // High 32 bits: epoch (Even = no error; Odd = error active). Low 8 bits: static_kind (0 = dynamic; 1..=4 = STATIC_ERRS[kind - 1]).
   state: CachePadded<AtomicU64>,
   err: Mutex<Option<String>>,
 }
@@ -146,35 +145,31 @@ impl ErrorSlot {
     ((state >> 32) as u32, state as u8)
   }
   #[inline]
-  const fn next_odd_epoch(cur: u32) -> u32 {
-    cur.wrapping_add(1 + (cur & 1))
+  fn static_msg(kind: u8) -> Option<String> {
+    (kind as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)).map(|s| (*s).to_owned())
+  }
+  #[inline]
+  fn bump_odd(&self, kind: u8) {
+    let _ = self.state.0.try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
+      let cur = (st >> 32) as u32;
+      Some(Self::pack(cur.wrapping_add(1 + (cur & 1)), kind))
+    });
+  }
+  #[inline]
+  fn load_active(&self) -> Option<Option<String>> {
+    let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
+    ((epoch & 1) != 0).then(|| Self::static_msg(kind))
   }
   pub(crate) fn get(&self) -> Option<String> {
-    let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
-    if (epoch & 1) == 0 {
-      return None;
-    }
-    if let Some(msg) = (kind as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)) {
-      return Some((*msg).to_owned());
-    }
-    let g = lock(&self.err);
-    let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
-    if (epoch & 1) == 0 {
-      return None;
-    }
-    if let Some(msg) = (kind as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)) {
-      return Some((*msg).to_owned());
-    }
-    g.clone()
+    self.load_active()?.or_else(|| {
+      let g = lock(&self.err);
+      self.load_active()?.or_else(|| g.clone())
+    })
   }
   #[cold]
   fn set_err(&self, err: String) {
-    let mut g = lock(&self.err);
-    *g = Some(err);
-    let _ = self.state.0.try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
-      let (cur, _) = Self::unpack(st);
-      Some(Self::pack(Self::next_odd_epoch(cur), 0))
-    });
+    *lock(&self.err) = Some(err);
+    self.bump_odd(0);
   }
   #[inline]
   #[cfg(not(target_arch = "wasm32"))]
@@ -184,10 +179,7 @@ impl ErrorSlot {
   #[cold]
   #[cfg(not(target_arch = "wasm32"))]
   fn set_static_err(&self, kind: u8) {
-    let _ = self.state.0.try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
-      let (cur, _) = Self::unpack(st);
-      Some(Self::pack(Self::next_odd_epoch(cur), kind))
-    });
+    self.bump_odd(kind);
   }
   #[inline]
   #[cfg(not(target_arch = "wasm32"))]
@@ -220,7 +212,7 @@ impl ErrorSlot {
       None if ((self.state.0.load(Ordering::Relaxed) >> 32) as u32 & 1) != 0 => {
         let mut g = lock(&self.err);
         let cur_st = self.state.0.load(Ordering::Acquire);
-        let (cur, _) = Self::unpack(cur_st);
+        let cur = (cur_st >> 32) as u32;
         if (cur & 1) != 0 && self.state.0.compare_exchange(cur_st, Self::pack(cur.wrapping_add(1), 0), Ordering::AcqRel, Ordering::Relaxed).is_ok() {
           *g = None;
         }
@@ -467,17 +459,11 @@ mod backend {
     }
     #[cold]
     fn reclaim_shard_budgets(&self, skip_shard: Option<usize>, idle_only: bool) -> bool {
-      let mut mask = self.budget_mask.0.load(Ordering::Acquire);
+      let mut mask = self.budget_mask.0.load(Ordering::Acquire) & !skip_shard.map_or(0, |s| 1u64 << s);
       if idle_only {
         mask &= !self.non_empty_mask.0.load(Ordering::Acquire);
       }
-      if let Some(skip) = skip_shard {
-        mask &= !(1u64 << skip);
-      }
-      if mask == 0 {
-        return false;
-      }
-      if idle_only && self.reclaiming.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+      if mask == 0 || (idle_only && self.reclaiming.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err()) {
         return false;
       }
       let (mut rel_items, mut rel_bytes) = (0usize, 0usize);
@@ -485,16 +471,14 @@ mod backend {
         let idx = mask.trailing_zeros() as usize;
         mask &= mask - 1;
         let mut s = if idle_only {
-          match self.shards[idx].0.try_lock() {
-            Ok(g) => g,
-            Err(_) => continue,
+          let Ok(g) = self.shards[idx].0.try_lock() else { continue };
+          if !g.queue.is_empty() {
+            continue;
           }
+          g
         } else {
           lock(&self.shards[idx].0)
         };
-        if idle_only && !s.queue.is_empty() {
-          continue;
-        }
         rel_items += std::mem::take(&mut s.avail_items);
         rel_bytes += std::mem::take(&mut s.avail_bytes);
         self.budget_mask.0.fetch_and(!(1u64 << idx), Ordering::Release);
@@ -502,12 +486,7 @@ mod backend {
       if idle_only {
         self.reclaiming.0.store(false, Ordering::Release);
       }
-      if rel_items > 0 || rel_bytes > 0 {
-        self.release_budget(rel_items, rel_bytes);
-        true
-      } else {
-        false
-      }
+      (rel_items > 0 || rel_bytes > 0).then(|| self.release_budget(rel_items, rel_bytes)).is_some()
     }
     #[inline]
     fn ensure_budget_locked(&self, shard_idx: usize, s: &mut ShardState<P>, payload_bytes: usize) -> bool {
@@ -973,18 +952,22 @@ mod backend {
     }
   }
 
+  type StdioPair = (BufWriter<io::Stdout>, BufWriter<io::Stderr>);
+  fn stdio_writers() -> StdioPair {
+    (BufWriter::with_capacity(64 * 1024, io::stdout()), BufWriter::with_capacity(64 * 1024, io::stderr()))
+  }
+
   pub(super) struct ConsoleSink {
-    out: BufWriter<io::Stdout>,
-    err: BufWriter<io::Stderr>,
+    io: StdioPair,
     cur_slot: Option<Arc<ErrorSlot>>,
     pending: [Vec<Arc<ErrorSlot>>; 2],
   }
   impl ConsoleSink {
     fn stdio() -> Self {
-      Self { out: BufWriter::with_capacity(64 * 1024, io::stdout()), err: BufWriter::with_capacity(64 * 1024, io::stderr()), cur_slot: None, pending: [Vec::new(), Vec::new()] }
+      Self { io: stdio_writers(), cur_slot: None, pending: [Vec::new(), Vec::new()] }
     }
     fn write_raw(&mut self, buf: &[u8], stderr: bool, slot: Option<Arc<ErrorSlot>>, err_gen: u32) {
-      let res = if stderr { self.err.write_all(buf) } else { self.out.write_all(buf) };
+      let res = if stderr { self.io.1.write_all(buf) } else { self.io.0.write_all(buf) };
       if let Some(s) = slot {
         self.cur_slot = Some(s);
       }
@@ -1004,17 +987,17 @@ mod backend {
     fn flush_stream<W: Write>(writer: &mut BufWriter<W>, pending: &mut Vec<Arc<ErrorSlot>>) {
       if !pending.is_empty() {
         let err = writer.flush().err().map(|e| e.to_string());
-        for slot in pending.drain(..) {
+        pending.drain(..).for_each(|slot| {
           if let Some(ref msg) = err {
             slot.set_err(msg.clone());
           }
-        }
+        });
       }
     }
     fn flush_dirty(&mut self, explicit: bool) {
       let [out_p, err_p] = &mut self.pending;
-      Self::flush_stream(&mut self.out, out_p);
-      Self::flush_stream(&mut self.err, err_p);
+      Self::flush_stream(&mut self.io.0, out_p);
+      Self::flush_stream(&mut self.io.1, err_p);
       if explicit {
         self.cur_slot = None;
       }
@@ -1136,14 +1119,14 @@ mod backend {
 
   pub(super) enum ConsoleBackend {
     Shared { state: AtomicU8, dropped: CachePadded<AtomicU64> },
-    Dedicated(Box<LazyWorker<ConsoleSink>>),
+    Dedicated(Box<LazyWorker<StdioPair>>),
   }
   impl ConsoleBackend {
     pub(super) fn stdio(cap: usize, max_bytes: usize, bp: BackpressureMode) -> Self {
       if cap == DEFAULT_QUEUE_CAPACITY && max_bytes == DEFAULT_QUEUE_MAX_BYTES {
         Self::Shared { state: AtomicU8::new(0), dropped: CachePadded::default() }
       } else {
-        Self::Dedicated(Box::new(LazyWorker::new("cordis-console", 0, cap, max_bytes, bp, ConsoleSink::stdio())))
+        Self::Dedicated(Box::new(LazyWorker::new("cordis-console", 0, cap, max_bytes, bp, stdio_writers())))
       }
     }
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, stream: ConsoleStream, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
@@ -1178,8 +1161,8 @@ mod backend {
           is_stderr,
           last_error,
           |_, _, _| (0, u64::MAX),
-          |sink, dirty, _, is_stderr, bytes| (if is_stderr { sink.err.write_all(bytes) } else { sink.out.write_all(bytes) }).map(|()| *dirty = true).map_err(|e| e.to_string()),
-          |sink| sink.out.flush().and(sink.err.flush()),
+          |io, dirty, _, is_stderr, bytes| (if is_stderr { io.1.write_all(bytes) } else { io.0.write_all(bytes) }).map(|()| *dirty = true).map_err(|e| e.to_string()),
+          |io| io.0.flush().and(io.1.flush()),
         ),
       }
     }
@@ -1189,29 +1172,29 @@ mod backend {
         Self::Dedicated(worker) => worker.dropped_count(),
       }
     }
+    fn sync_shared(state: &AtomicU8, close: bool) {
+      let prev = if close { state.fetch_or(STATE_CLOSED, Ordering::SeqCst) } else { state.load(Ordering::Acquire) };
+      let wrote = (prev & STATE_WROTE) != 0;
+      if (close || wrote)
+        && let Some(w) = stdio_worker_if_started()
+      {
+        if close {
+          w.wake_full_waiters();
+        }
+        if wrote {
+          w.flush_blocking();
+        }
+      }
+    }
     pub(super) fn flush(&self) {
       match self {
-        Self::Shared { state, .. } => {
-          if (state.load(Ordering::Acquire) & STATE_WROTE) != 0
-            && let Some(w) = stdio_worker_if_started()
-          {
-            w.flush_blocking();
-          }
-        }
+        Self::Shared { state, .. } => Self::sync_shared(state, false),
         Self::Dedicated(worker) => worker.flush(),
       }
     }
     pub(super) fn shutdown(&self) {
       match self {
-        Self::Shared { state, .. } => {
-          let prev = state.fetch_or(STATE_CLOSED, Ordering::SeqCst);
-          if let Some(w) = stdio_worker_if_started() {
-            w.wake_full_waiters();
-            if (prev & STATE_WROTE) != 0 {
-              w.flush_blocking();
-            }
-          }
-        }
+        Self::Shared { state, .. } => Self::sync_shared(state, true),
         Self::Dedicated(worker) => worker.shutdown(),
       }
     }

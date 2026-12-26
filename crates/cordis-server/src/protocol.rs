@@ -148,9 +148,13 @@ impl Default for ServerConfig {
   }
 }
 impl ServerConfig {
-  cordis_http::fwd_methods! {
-    pub fn new(port: u16) -> Self => Self { port, ..Self::default() };
-    pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self => { self.tls = Some(tls); self };
+  pub fn new(port: u16) -> Self {
+    Self { port, ..Self::default() }
+  }
+
+  pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
+    self.tls = Some(tls);
+    self
   }
 }
 
@@ -181,19 +185,45 @@ pub struct RouteOptions {
   pub name: Option<String>,
 }
 impl RouteOptions {
-  cordis_http::fwd_methods! {
-    pub fn new() -> Self => Self::default();
-    pub fn name(mut self, name: impl Into<String>) -> Self => { let n = name.into(); if !n.is_empty() { self.name = Some(n); } self };
-    pub fn with_body_limit(mut self, l: BodyLimit) -> Self => { self.body_limit = Some(l); self };
-    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self => { self.timeout_ms = Some(timeout_ms); self };
-    pub fn with_request_decompression(mut self, enabled: bool) -> Self => { self.request_decompression = Some(enabled); self };
-    pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self => { self.metadata.insert(k.into(), v.into()); self };
-    pub fn merge_overrides(&mut self, o: &Self) => {
-      self.body_limit = o.body_limit.or(self.body_limit);
-      self.timeout_ms = o.timeout_ms.or(self.timeout_ms);
-      self.request_decompression = o.request_decompression.or(self.request_decompression);
-      for (k, v) in &o.metadata { self.metadata.insert(k.clone(), v.clone()); }
-    };
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn name(mut self, name: impl Into<String>) -> Self {
+    let n = name.into();
+    if !n.is_empty() {
+      self.name = Some(n);
+    }
+    self
+  }
+
+  pub fn with_body_limit(mut self, l: BodyLimit) -> Self {
+    self.body_limit = Some(l);
+    self
+  }
+
+  pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+    self.timeout_ms = Some(timeout_ms);
+    self
+  }
+
+  pub fn with_request_decompression(mut self, enabled: bool) -> Self {
+    self.request_decompression = Some(enabled);
+    self
+  }
+
+  pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self {
+    self.metadata.insert(k.into(), v.into());
+    self
+  }
+
+  pub fn merge_overrides(&mut self, o: &Self) {
+    self.body_limit = o.body_limit.or(self.body_limit);
+    self.timeout_ms = o.timeout_ms.or(self.timeout_ms);
+    self.request_decompression = o.request_decompression.or(self.request_decompression);
+    for (k, v) in &o.metadata {
+      self.metadata.insert(k.clone(), v.clone());
+    }
   }
 }
 
@@ -217,7 +247,7 @@ pub struct RouteDescriptor {
   pub options: RouteOptions,
 }
 impl RouteDescriptor {
-  cordis_http::fwd_methods! {
-    pub fn name(&self) -> Option<&str> => self.options.name.as_deref();
+  pub fn name(&self) -> Option<&str> {
+    self.options.name.as_deref()
   }
 }

@@ -3,7 +3,7 @@ pub(super) use crate::error::{denied, inv_path as inv};
 use crate::{
   EntryType, FsError, FsErrorCode, FsResult, Stats,
   error::{ensure, fserr},
-  path::{HEX_LOWER, clone_url_with_path, ensure_trailing_slash},
+  path::ensure_trailing_slash,
 };
 #[cfg(unix)]
 use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -44,13 +44,8 @@ pub(super) fn classify_io(err: &io::Error, op: Op) -> FsErrorCode {
   }
   match err.kind() {
     K::NotFound => C::NotFound,
-    K::AlreadyExists => {
-      if op == Op::DirMut {
-        C::DirectoryNotEmpty
-      } else {
-        C::AlreadyExists
-      }
-    }
+    K::AlreadyExists if op == Op::DirMut => C::DirectoryNotEmpty,
+    K::AlreadyExists => C::AlreadyExists,
     K::NotADirectory => C::NotADirectory,
     K::IsADirectory => C::IsADirectory,
     K::DirectoryNotEmpty => C::DirectoryNotEmpty,
@@ -152,7 +147,17 @@ pub(super) fn join_rel_to_url(base_url: Option<&Url>, canon_root: &Path, rel: &P
     if let Some(rs) = rel.to_str()
       && rs.as_bytes().iter().all(|&b| b > 0x20 && !matches!(b, b'%' | b'?' | b'#' | b'\\') && b < 0x80)
     {
-      return Ok(clone_url_with_path(base, &[base.path().trim_end_matches('/'), "/", rs, if dir { "/" } else { "" }]));
+      let bp = base.path().trim_end_matches('/');
+      let mut p = String::with_capacity(bp.len() + 1 + rs.len() + usize::from(dir));
+      p.push_str(bp);
+      p.push('/');
+      p.push_str(rs);
+      if dir {
+        p.push('/');
+      }
+      let mut out = base.clone();
+      out.set_path(&p);
+      return Ok(out);
     }
   }
   #[cfg(not(unix))]
@@ -168,6 +173,7 @@ pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
   }
 }
 fn push_hex_sep(buf: &mut [u8], pos: &mut usize, v: u128, sep: bool) {
+  const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
   let start = *pos;
   let mut x = v;
   loop {

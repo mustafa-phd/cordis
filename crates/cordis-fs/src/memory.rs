@@ -1,17 +1,25 @@
 //! Pure-Rust in-memory virtual filesystem provider for Cordis.
 
 use crate::{
-  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsProvider,
-  FsResult, MAX_READ_AT_LEN, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteOptions,
-  WriteResult, bytes_stream,
+  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy,
+  FsProvider, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WalkEntry, WalkOptions, WatchDisposer,
+  WatchEvent, WatchEventKind, Watcher, WriteOptions, WriteResult, bytes_stream,
   entry::{clamp_range, validate_open_opts},
   error::{ensure, fserr, inv_path},
   now_millis,
-  path::{FastHashMap, MAX_LINKS, ensure_trailing_slash, push_encoded_path},
+  path::{ensure_trailing_slash, push_encoded_path},
   percent_decode_segment, resolve_path,
+  service::{WalkBackend, WalkDriver},
 };
-use cordis_core::lock::{lock, read, write};
-use futures_util::{StreamExt, stream};
+use cordis_core::{
+  FastMap as FastHashMap,
+  lock::{lock, read, write},
+};
+const MAX_LINKS: usize = 40;
+use futures_util::{
+  StreamExt,
+  stream::{self, BoxStream},
+};
 use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
@@ -64,12 +72,6 @@ fn map_not_found_im(e: FsError, has_im: bool, u: &Url) -> FsError {
 fn size_limit_err(len: u64, max: u64, u: &Url) -> FsError {
   fserr(FsErrorCode::PermissionDenied, u, format!("file size {len} exceeds limit of {max} bytes"))
 }
-fn total_size_limit_err(total: u64, max: u64, u: &Url) -> FsError {
-  fserr(FsErrorCode::PermissionDenied, u, format!("memory fs total size {total} exceeds limit of {max} bytes"))
-}
-fn entry_limit_err(count: usize, max: usize, u: &Url) -> FsError {
-  fserr(FsErrorCode::PermissionDenied, u, format!("memory fs entry count {count} exceeds limit of {max} entries"))
-}
 
 struct MemoryQuota {
   max_total_bytes: AtomicU64,
@@ -81,31 +83,16 @@ impl MemoryQuota {
   fn new(max_total_bytes: u64, max_entries: usize) -> Self {
     Self { max_total_bytes: AtomicU64::new(max_total_bytes), max_entries: AtomicUsize::new(max_entries), total_bytes: AtomicU64::new(0), total_entries: AtomicUsize::new(0) }
   }
-  fn max_total_bytes(&self) -> u64 {
-    self.max_total_bytes.load(Ordering::Acquire)
-  }
-  fn max_entries(&self) -> usize {
-    self.max_entries.load(Ordering::Acquire)
-  }
-  fn total_bytes(&self) -> u64 {
-    self.total_bytes.load(Ordering::Acquire)
-  }
-  fn total_entries(&self) -> usize {
-    self.total_entries.load(Ordering::Acquire)
-  }
   fn try_reserve_bytes(&self, add: u64, url: &Url) -> FsResult<()> {
     if add == 0 {
       return Ok(());
     }
-    let max = self.max_total_bytes();
+    let max = self.max_total_bytes.load(Ordering::Acquire);
     self
       .total_bytes
-      .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        let next = cur.checked_add(add)?;
-        (next <= max).then_some(next)
-      })
+      .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(add).filter(|&n| n <= max))
       .map(|_| ())
-      .map_err(|cur| total_size_limit_err(cur.saturating_add(add), max, url))
+      .map_err(|cur| fserr(FsErrorCode::PermissionDenied, url, format!("memory fs total size {} exceeds limit of {max} bytes", cur.saturating_add(add))))
   }
   fn release_bytes(&self, sub: u64) {
     if sub > 0 {
@@ -124,15 +111,12 @@ impl MemoryQuota {
     if add == 0 {
       return Ok(());
     }
-    let max = self.max_entries();
+    let max = self.max_entries.load(Ordering::Acquire);
     self
       .total_entries
-      .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        let next = cur.checked_add(add)?;
-        (next <= max).then_some(next)
-      })
+      .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(add).filter(|&n| n <= max))
       .map(|_| ())
-      .map_err(|cur| entry_limit_err(cur.saturating_add(add), max, url))
+      .map_err(|cur| fserr(FsErrorCode::PermissionDenied, url, format!("memory fs entry count {} exceeds limit of {max} entries", cur.saturating_add(add))))
   }
   fn release_entries(&self, sub: usize) {
     if sub > 0 {
@@ -160,6 +144,18 @@ fn reserve_file_replace(old_entry: Option<&Entry>, new_len: u64, quota: &MemoryQ
     return Ok(());
   }
   quota.try_reserve_bytes(new_len, url)
+}
+fn reserve_file_entry(quota: &MemoryQuota, prev: Option<&Entry>, new_len: u64, url: &Url) -> FsResult<()> {
+  if prev.is_none() {
+    quota.try_reserve_entries(1, url)?;
+  }
+  if let Err(e) = reserve_file_replace(prev, new_len, quota, url) {
+    if prev.is_none() {
+      quota.release_entries(1);
+    }
+    return Err(e);
+  }
+  Ok(())
 }
 async fn collect_stream_bounded(mut s: ByteStream, max_bytes: u64, url: &Url) -> FsResult<Vec<u8>> {
   let (mut out, mut total): (Option<Vec<u8>>, u64) = (None, 0);
@@ -475,6 +471,12 @@ impl RootStore {
     }
     prev
   }
+  fn insert_dir(&mut self, quota: &MemoryQuota, key: String, now: i64, url: &Url) -> FsResult<()> {
+    quota.try_reserve_entries(1, url)?;
+    self.touch_parent(&key, now);
+    self.insert(key, Entry::dir(now));
+    Ok(())
+  }
   fn remove(&mut self, key: &str) -> Option<Entry> {
     let prev = self.entries.remove(key)?;
     if prev.entry_type() == EntryType::Symlink {
@@ -691,36 +693,29 @@ impl MemoryFileHandle {
   }
   fn try_acquire_locked(&self, lk: &mut InodeLock, exclusive: bool) -> (bool, Vec<Waker>) {
     let cur = self.held_lock.load(Ordering::Relaxed);
-    if exclusive {
-      if cur == LOCK_EXCLUSIVE {
-        return (true, Vec::new());
+    match (exclusive, cur) {
+      (true, LOCK_EXCLUSIVE) | (false, LOCK_SHARED) => (true, Vec::new()),
+      (true, _) if lk.exclusive.is_some() || lk.shared.saturating_sub(usize::from(cur == LOCK_SHARED)) > 0 => (false, Vec::new()),
+      (true, _) => {
+        if cur == LOCK_SHARED {
+          lk.shared -= 1;
+        }
+        lk.exclusive = Some(self.handle_id);
+        self.held_lock.store(LOCK_EXCLUSIVE, Ordering::Relaxed);
+        (true, Vec::new())
       }
-      let others_shared = lk.shared.saturating_sub(usize::from(cur == LOCK_SHARED));
-      if lk.exclusive.is_some() || others_shared > 0 {
-        return (false, Vec::new());
-      }
-      if cur == LOCK_SHARED {
-        lk.shared -= 1;
-      }
-      lk.exclusive = Some(self.handle_id);
-      self.held_lock.store(LOCK_EXCLUSIVE, Ordering::Relaxed);
-      (true, Vec::new())
-    } else {
-      if cur == LOCK_SHARED {
-        return (true, Vec::new());
-      }
-      if cur == LOCK_EXCLUSIVE {
+      (false, LOCK_EXCLUSIVE) => {
         lk.exclusive = None;
         lk.shared += 1;
         self.held_lock.store(LOCK_SHARED, Ordering::Relaxed);
-        return (true, lk.take_wakers());
+        (true, lk.take_wakers())
       }
-      if lk.exclusive.is_some() {
-        return (false, Vec::new());
+      (false, _) if lk.exclusive.is_some() => (false, Vec::new()),
+      (false, _) => {
+        lk.shared += 1;
+        self.held_lock.store(LOCK_SHARED, Ordering::Relaxed);
+        (true, Vec::new())
       }
-      lk.shared += 1;
-      self.held_lock.store(LOCK_SHARED, Ordering::Relaxed);
-      (true, Vec::new())
     }
   }
   fn try_lock_impl(&self, exclusive: bool) -> FsResult<()> {
@@ -731,21 +726,15 @@ impl MemoryFileHandle {
       self.check_open()?;
       self.try_acquire_locked(&mut lk, exclusive)
     };
-    for w in wakers {
-      w.wake();
-    }
+    wakers.into_iter().for_each(Waker::wake);
     ensure(ok, || fserr(FsErrorCode::Busy, &self.url, "file is locked"))
   }
   fn release_lock(&self, wake_even_if_unlocked: bool) {
     let wakers = {
       let node = read(&self.node);
       let mut lk = lock(&node.lock);
-      let cur = self.held_lock.swap(LOCK_NONE, Ordering::Relaxed);
-      let released = match cur {
-        LOCK_SHARED => {
-          lk.shared = lk.shared.saturating_sub(1);
-          true
-        }
+      let released = match self.held_lock.swap(LOCK_NONE, Ordering::Relaxed) {
+        LOCK_SHARED => (lk.shared = lk.shared.saturating_sub(1), true).1,
         LOCK_EXCLUSIVE => {
           if lk.exclusive == Some(self.handle_id) {
             lk.exclusive = None;
@@ -756,9 +745,7 @@ impl MemoryFileHandle {
       };
       if released || wake_even_if_unlocked { lk.take_wakers() } else { Vec::new() }
     };
-    for w in wakers {
-      w.wake();
-    }
+    wakers.into_iter().for_each(Waker::wake);
   }
   fn mutate_node<T>(&self, f: impl FnOnce(&mut FileNode) -> FsResult<T>) -> FsResult<T> {
     self.check_access(self.can_write, "writing")?;
@@ -875,9 +862,7 @@ impl Future for MemoryLockFuture<'_> {
       }
       (ok, wakers)
     };
-    for w in wakers {
-      w.wake();
-    }
+    wakers.into_iter().for_each(Waker::wake);
     if acquired { Poll::Ready(Ok(())) } else { Poll::Pending }
   }
 }
@@ -934,16 +919,16 @@ impl MemoryFs {
     self.max_file_bytes
   }
   pub fn max_total_bytes(&self) -> u64 {
-    self.quota.max_total_bytes()
+    self.quota.max_total_bytes.load(Ordering::Acquire)
   }
   pub fn max_entries(&self) -> usize {
-    self.quota.max_entries()
+    self.quota.max_entries.load(Ordering::Acquire)
   }
   pub fn total_bytes(&self) -> u64 {
-    self.quota.total_bytes()
+    self.quota.total_bytes.load(Ordering::Acquire)
   }
   pub fn entry_count(&self) -> usize {
-    self.quota.total_entries()
+    self.quota.total_entries.load(Ordering::Acquire)
   }
   pub fn populate(&self, mount_prefix: &str, tree: &BTreeMap<String, MemoryTree>) -> FsResult<()> {
     let base = if mount_prefix.is_empty() {
@@ -978,27 +963,15 @@ impl MemoryFs {
           match store.entries.get(&cur) {
             Some(e) if e.is_dir() => {}
             Some(_) => return Err(err(FsErrorCode::NotADirectory, &loc.url)),
-            None => {
-              quota.try_reserve_entries(1, &loc.url)?;
-              store.touch_parent(&cur, now);
-              store.insert(cur.clone(), Entry::dir(now));
-            }
+            None => store.insert_dir(quota, cur.clone(), now, &loc.url)?,
           }
         }
         match v {
           MemoryTree::File(data) => {
             push_seg(&mut cur, &loc.segs[dir_depth]);
-            ensure(!store.entries.get(&cur).is_some_and(Entry::is_dir), || err(FsErrorCode::IsADirectory, &loc.url))?;
-            let is_new = !store.entries.contains_key(&cur);
-            if is_new {
-              quota.try_reserve_entries(1, &loc.url)?;
-            }
-            if let Err(e) = reserve_file_replace(store.entries.get(&cur), data.len() as u64, quota, &loc.url) {
-              if is_new {
-                quota.release_entries(1);
-              }
-              return Err(e);
-            }
+            let prev = store.entries.get(&cur);
+            ensure(!prev.is_some_and(Entry::is_dir), || err(FsErrorCode::IsADirectory, &loc.url))?;
+            reserve_file_entry(quota, prev, data.len() as u64, &loc.url)?;
             let ver = st.next_version();
             let store = st.root_mut(&loc.root, now);
             store.touch_parent(&cur, now);
@@ -1120,25 +1093,22 @@ impl MemoryFs {
         ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(g.version, exp)), || ver_mismatch(url))?;
         ensure(!opts.exclusive, || err(FsErrorCode::AlreadyExists, url))?;
         let inc_len = incoming.as_deref().map_or(0, <[u8]>::len) as u64;
+        let new_len = if opts.append { (g.data.len() as u64).saturating_add(inc_len) } else { inc_len };
+        ensure(!opts.append || new_len <= max_bytes, || size_limit_err(new_len, max_bytes, url))?;
+        quota.try_adjust_bytes(g.tracked_bytes, new_len, url)?;
+        let inc = incoming.take().unwrap_or_default();
         if opts.append {
-          let new_len = (g.data.len() as u64).saturating_add(inc_len);
-          ensure(new_len <= max_bytes, || size_limit_err(new_len, max_bytes, url))?;
-          quota.try_adjust_bytes(g.tracked_bytes, new_len, url)?;
-          let inc = incoming.take().unwrap_or_default();
           Arc::make_mut(&mut g.data).extend_from_slice(&inc);
-          g.tracked_bytes = new_len;
+        } else if let Some(vec) = Arc::get_mut(&mut g.data) {
+          *vec = inc;
         } else {
-          quota.try_adjust_bytes(g.tracked_bytes, inc_len, url)?;
-          let inc = incoming.take().unwrap_or_default();
           g.data = Arc::new(inc);
-          g.tracked_bytes = inc_len;
         }
         let ver = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
-        g.mtime = now;
+        (g.tracked_bytes, g.mtime, g.version) = (new_len, now, ver);
         if let Some(m) = opts.mode {
           g.mode = m & 0o7777;
         }
-        g.version = ver;
         ver
       };
       store.touch_parent(key, now);
@@ -1146,11 +1116,7 @@ impl MemoryFs {
     } else {
       ensure(opts.if_match.is_none(), || ver_mismatch(url))?;
       let inc_len = incoming.as_deref().map_or(0, <[u8]>::len) as u64;
-      quota.try_reserve_entries(1, url)?;
-      if let Err(e) = quota.try_reserve_bytes(inc_len, url) {
-        quota.release_entries(1);
-        return Err(e);
-      }
+      reserve_file_entry(quota, None, inc_len, url)?;
       let ver = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
       store.touch_parent(key, now);
       store.insert(key.to_owned(), Entry::file(incoming.take().unwrap_or_default(), Arc::clone(quota), now, opts.mode.unwrap_or(0o644) & 0o7777, ver));
@@ -1199,36 +1165,28 @@ impl MemoryFs {
       Self::write_in_store(store, &st.next_ver, &self.quota, (&loc.root, &key, &loc.url), &mut incoming, &opts, (max_bytes, now, hw))
     })
   }
+  fn fast_stat_in(store: Option<&RootStore>, key: &str, trail: bool, url: &Url) -> Option<FsResult<crate::ResolveAndStatResult>> {
+    match store {
+      None if key.is_empty() => Some(Ok(crate::ResolveAndStatResult { url: url.clone(), stats: virtual_root_stats() })),
+      Some(s) if s.symlink_count == 0 => s.entries.get(key).map(|entry| {
+        ensure(!(trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, url))?;
+        Ok(crate::ResolveAndStatResult { url: url.clone(), stats: entry.stats() })
+      }),
+      _ => None,
+    }
+  }
   fn resolve_and_stat_one(st: &State, url: &Url, follow: bool) -> FsResult<crate::ResolveAndStatResult> {
     let fl = follow || crate::path::is_trailing_dir(url);
-    if let Some((key, trail)) = fast_key(url) {
-      let root = fast_root(url);
-      match st.roots.get(root.as_ref()) {
-        None if key.is_empty() => return Ok(crate::ResolveAndStatResult { url: url.clone(), stats: virtual_root_stats() }),
-        Some(store) if store.symlink_count == 0 => {
-          if let Some(entry) = store.entries.get(key) {
-            ensure(!(trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, url))?;
-            return Ok(crate::ResolveAndStatResult { url: url.clone(), stats: entry.stats() });
-          }
-        }
-        _ => {}
-      }
+    if let Some((key, trail)) = fast_key(url)
+      && let Some(res) = Self::fast_stat_in(st.roots.get(fast_root(url).as_ref()), key, trail, url)
+    {
+      return res;
     }
     let loc = locate(url.clone())?;
     if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
       return Ok(crate::ResolveAndStatResult { url: key_to_url(&loc.root, "", loc.trail)?, stats: virtual_root_stats() });
     }
-    let (key, exists) = if fl {
-      st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)?
-    } else if let Some((leaf, par)) = loc.segs.split_last() {
-      let (pkey, pok) = st.resolve(&loc.root, par, &loc.url, FOLLOW)?;
-      ensure(pok, || err(FsErrorCode::NotFound, &loc.url))?;
-      let full = join_key(&pkey, leaf);
-      let ex = st.entry(&loc.root, &full).is_some();
-      (full, ex)
-    } else {
-      st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW)?
-    };
+    let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, if fl { FOLLOW } else { NO_FOLLOW })?;
     let entry = st.require_entry(&loc.root, &key, exists, &loc.url)?;
     ensure(!(loc.trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, &loc.url))?;
     Ok(crate::ResolveAndStatResult { url: key_to_url(&loc.root, &key, loc.trail)?, stats: entry.stats() })
@@ -1303,7 +1261,7 @@ impl FsProvider for MemoryFs {
     })())
   }
   fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
-    let stream_cap = self.max_file_bytes.min(self.quota.max_total_bytes());
+    let stream_cap = self.max_file_bytes.min(self.max_total_bytes());
     Box::pin(async move {
       let incoming = collect_stream_bounded(body, stream_cap, &url).await?;
       self.apply_write(url, incoming, opts)
@@ -1339,15 +1297,7 @@ impl FsProvider for MemoryFs {
         return Ok((len, None));
       }
       let created = prev.is_none();
-      if created {
-        self.quota.try_reserve_entries(1, &dl.url)?;
-      }
-      if let Err(e) = reserve_file_replace(prev, len, &self.quota, &dl.url) {
-        if created {
-          self.quota.release_entries(1);
-        }
-        return Err(e);
-      }
+      reserve_file_entry(&self.quota, prev, len, &dl.url)?;
       let (ver, store) = (st.next_version(), st.root_mut(&dl.root, now));
       store.touch_parent(&d_key, now);
       let (dst_mtime, dst_atime) = if opts.preserve_timestamps { (src_mtime, src_atime) } else { (now, now) };
@@ -1414,7 +1364,7 @@ impl FsProvider for MemoryFs {
       let (s_key, s_ok) = st.resolve(&sl.root, &sl.segs, &sl.url, NO_FOLLOW)?;
       let (d_key, d_ok) = st.resolve(&dl.root, &dl.segs, &dl.url, NO_FOLLOW_MISS)?;
       ensure(!s_key.is_empty() && !d_key.is_empty(), || fserr(FsErrorCode::PermissionDenied, &sl.url, "cannot rename root"))?;
-      let store = st.roots.get(&sl.root).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))?;
+      let store = st.roots.get_mut(&sl.root).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))?;
       let src_dir = s_ok.then(|| store.entries.get(&s_key)).flatten().ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))?.is_dir();
       ensure(!((sl.trail || dl.trail) && !src_dir), || err(FsErrorCode::NotADirectory, if sl.trail { &sl.url } else { &dl.url }))?;
       if s_key == d_key {
@@ -1426,7 +1376,6 @@ impl FsProvider for MemoryFs {
         ensure(!(dn.is_dir() && store.has_children(&d_key)), || fserr(FsErrorCode::DirectoryNotEmpty, &dl.url, "dir not empty"))?;
       }
       let now = now_millis();
-      let store = st.roots.get_mut(&sl.root).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))?;
       if store.remove(&d_key).is_some() {
         self.quota.release_entries(1);
       }
@@ -1488,18 +1437,15 @@ impl FsProvider for MemoryFs {
         let node = Arc::clone(entry.file_node().ok_or_else(|| fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, &loc.url, "is a directory"))?);
         let mut g = write(&node);
         ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(g.version, exp)), || ver_mismatch(&loc.url))?;
-        let pending = opts
-          .truncate
-          .then(|| {
-            let old_len = g.tracked_bytes;
-            Arc::make_mut(&mut g.data).clear();
-            g.tracked_bytes = 0;
-            g.quota.release_bytes(old_len);
-            g.mtime = now;
-            g.version = st.next_version();
-            pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify)
-          })
-          .flatten();
+        let pending = if opts.truncate {
+          let old_len = g.tracked_bytes;
+          Arc::make_mut(&mut g.data).clear();
+          (g.tracked_bytes, g.mtime, g.version) = (0, now, st.next_version());
+          g.quota.release_bytes(old_len);
+          pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify)
+        } else {
+          None
+        };
         drop(g);
         (node, pending)
       } else {
@@ -1556,11 +1502,10 @@ impl FsProvider for MemoryFs {
       ensure(!loc.segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW)?;
       ensure(!key.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
-      let store = st.roots.get(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+      let store = st.roots.get_mut(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
       let dir = exists.then(|| store.entries.get(&key)).flatten().ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?.is_dir();
       ensure(!(loc.trail && !dir), || err(FsErrorCode::NotADirectory, &loc.url))?;
       ensure(!(dir && !recursive && store.has_children(&key)), || fserr(FsErrorCode::DirectoryNotEmpty, &loc.url, "dir not empty"))?;
-      let store = st.roots.get_mut(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
       let mut keys: Vec<String> = if dir && recursive { store.collect_subtree_keys(&key) } else { vec![key.clone()] };
       keys.reverse();
       let mut events = if hw { Vec::with_capacity(keys.len()) } else { Vec::new() };
@@ -1583,13 +1528,58 @@ impl FsProvider for MemoryFs {
       Ok(entry.stats())
     }))
   }
+  fn statfs(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<crate::StatFs>> {
+    const BSIZE: u64 = 4096;
+    ready_fut(
+      self
+        .read_lookup(url, true, false, false, Some(|| ()), |_, _, entry, trail, u| {
+          ensure(!(trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, u))?;
+          Ok(())
+        })
+        .map(|()| {
+          let max_bytes = self.max_total_bytes();
+          let free_bytes = max_bytes.saturating_sub(self.total_bytes());
+          let bfree = free_bytes / BSIZE;
+          let max_entries = self.max_entries() as u64;
+          let ffree = max_entries.saturating_sub(self.entry_count() as u64);
+          crate::StatFs { fs_type: 0, bsize: BSIZE, blocks: max_bytes / BSIZE, bfree, bavail: bfree, files: max_entries, ffree }
+        }),
+    )
+  }
   fn resolve_and_stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<crate::ResolveAndStatResult>> {
     ready_fut(Self::resolve_and_stat_one(&read(&self.state), &url, follow))
   }
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: crate::StatOptions, _ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<crate::ResolveAndStatResult>>> {
     let st = read(&self.state);
-    let out = urls.iter().map(|u| Self::resolve_and_stat_one(&st, u, opts.follow)).collect();
+    let mut last_root: Option<(String, &RootStore)> = None;
+    let out = urls
+      .iter()
+      .map(|u| {
+        if let Some((key, trail)) = fast_key(u) {
+          let root = fast_root(u);
+          let store = match &last_root {
+            Some((lr, ls)) if lr.as_str() == root.as_ref() => Some(*ls),
+            _ => {
+              let found = st.roots.get(root.as_ref());
+              if let Some(s) = found {
+                last_root = Some((root.into_owned(), s));
+              }
+              found
+            }
+          };
+          if let Some(res) = Self::fast_stat_in(store, key, trail, u) {
+            return res;
+          }
+        }
+        Self::resolve_and_stat_one(&st, u, opts.follow)
+      })
+      .collect();
     Box::pin(std::future::ready(out))
+  }
+  fn walk(
+    &self, root: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>, _ctx: &OpContext,
+  ) -> Option<BoxStream<'static, FsResult<WalkEntry>>> {
+    Some(Box::pin(MemoryWalkState { state: Arc::clone(&self.state), root_key: None, base_url: None, driver: WalkDriver::new(root, opts, exclude, matcher, policy), batch: VecDeque::new() }))
   }
   fn readdir(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
     ready_fut(self.read_lookup(url, true, false, false, Some(|| Box::pin(stream::empty()) as DirEntryStream), |store, key, entry, _, u| {
@@ -1630,10 +1620,7 @@ impl FsProvider for MemoryFs {
       let created_key = if !recursive {
         let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW_MISS)?;
         ensure(!exists && !key.is_empty(), || err(FsErrorCode::AlreadyExists, &loc.url))?;
-        self.quota.try_reserve_entries(1, &loc.url)?;
-        let store = st.root_mut(&loc.root, now);
-        store.touch_parent(&key, now);
-        store.insert(key.clone(), Entry::dir(now));
+        st.root_mut(&loc.root, now).insert_dir(&self.quota, key.clone(), now, &loc.url)?;
         key
       } else {
         let (mut cur, mut any_new) = (String::with_capacity(loc.segs.iter().map(|s| s.len() + 1).sum()), false);
@@ -1655,10 +1642,7 @@ impl FsProvider for MemoryFs {
             Some(EntryType::Directory) => {}
             Some(_) => return Err(err(if is_last { FsErrorCode::AlreadyExists } else { FsErrorCode::NotADirectory }, &loc.url)),
             None => {
-              self.quota.try_reserve_entries(1, &loc.url)?;
-              let store = st.root_mut(&loc.root, now);
-              store.touch_parent(&cur, now);
-              store.insert(cur.clone(), Entry::dir(now));
+              st.root_mut(&loc.root, now).insert_dir(&self.quota, cur.clone(), now, &loc.url)?;
               any_new = true;
             }
           }
@@ -1670,5 +1654,105 @@ impl FsProvider for MemoryFs {
       };
       Ok(((), pending_one(hw, &loc.root, &created_key, true, WatchEventKind::CreateDir)))
     })
+  }
+}
+
+struct MemoryWalkState {
+  state: Arc<RwLock<State>>,
+  root_key: Option<String>,
+  base_url: Option<Url>,
+  driver: WalkDriver<String>,
+  batch: VecDeque<FsResult<WalkEntry>>,
+}
+impl futures_util::Stream for MemoryWalkState {
+  type Item = FsResult<WalkEntry>;
+  fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    if let Some(item) = this.batch.pop_front() {
+      return Poll::Ready(Some(item));
+    }
+    if this.driver.is_done() {
+      return Poll::Ready(None);
+    }
+    let state = Arc::clone(&this.state);
+    if let Err(e) = this.fill_batch(&read(&state)) {
+      this.driver.mark_done();
+      this.batch.push_back(Err(e));
+    }
+    Poll::Ready(this.batch.pop_front())
+  }
+}
+struct MemWalkBackend<'a> {
+  st: &'a State,
+  root_key: &'a mut Option<String>,
+  store: Option<&'a RootStore>,
+  base_url: &'a mut Option<Url>,
+}
+impl WalkBackend for MemWalkBackend<'_> {
+  type Path = String;
+  fn join_path(parent: &String, name: &str) -> String {
+    join_key(parent, name)
+  }
+  fn init(&mut self, root_url: &Url, follow_symlinks: bool, _same_fs: bool) -> impl std::future::Future<Output = FsResult<Option<(String, Option<u64>, Option<Url>)>>> {
+    std::future::ready((|| {
+      let (root, start_key, exists) = if let Some((k, _)) = fast_key(root_url)
+        && let r = fast_root(root_url)
+        && self.st.roots.get(r.as_ref()).is_none_or(|s| s.symlink_count == 0)
+      {
+        let ex = self.st.roots.get(r.as_ref()).is_some_and(|s| s.entries.contains_key(k));
+        (r.into_owned(), k.to_owned(), ex)
+      } else {
+        let loc = locate(root_url.clone())?;
+        let (sk, ex) = if loc.segs.is_empty() && !self.st.roots.contains_key(&loc.root) { (String::new(), false) } else { self.st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)? };
+        (loc.root, sk, ex)
+      };
+      let canon = if follow_symlinks {
+        let base_url = self.base_url.insert(Url::parse(&root).map_err(|e| FsError::invalid_path(None, e.to_string()))?);
+        Some(key_to_url_from_base(base_url, &start_key, true))
+      } else {
+        None
+      };
+      ensure(exists || (start_key.is_empty() && !self.st.roots.contains_key(&root)), || err(FsErrorCode::NotFound, root_url))?;
+      ensure(!exists || self.st.entry(&root, &start_key).is_some_and(Entry::is_dir), || err(FsErrorCode::NotADirectory, root_url))?;
+      self.store = self.st.roots.get(&root);
+      *self.root_key = Some(root);
+      Ok(Some((start_key, None, canon)))
+    })())
+  }
+  fn read_dir(&mut self, dir: &String, _dir_url: &Url) -> impl std::future::Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+    std::future::ready(Ok(Some(self.store.map_or_else(Vec::new, |s| s.direct_children(dir)))))
+  }
+  fn stat_opt(&self, path: &String, _url: &Url) -> impl std::future::Future<Output = FsResult<Option<Stats>>> {
+    std::future::ready(Ok(self.store.and_then(|s| s.entries.get(path)).map(Entry::stats)))
+  }
+  fn resolve_symlink(&mut self, path: &String, sym_url: &Url) -> impl std::future::Future<Output = FsResult<Option<(Url, EntryType, String, Option<Stats>)>>> {
+    std::future::ready((|| {
+      let Some(root_key) = self.root_key.as_deref() else { return Ok(None) };
+      let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+      let (target_key, exists) = self.st.resolve(root_key, &segs, sym_url, FOLLOW)?;
+      let Some(target_entry) = exists.then(|| self.store.and_then(|s| s.entries.get(&target_key))).flatten() else {
+        return Err(err(FsErrorCode::NotFound, sym_url));
+      };
+      let et = target_entry.entry_type();
+      let base_url = match self.base_url.as_ref() {
+        Some(u) => u,
+        None => self.base_url.insert(Url::parse(root_key).map_err(|e| FsError::invalid_path(None, e.to_string()))?),
+      };
+      Ok(Some((key_to_url_from_base(base_url, &target_key, et == EntryType::Directory), et, target_key, Some(target_entry.stats()))))
+    })())
+  }
+}
+
+impl MemoryWalkState {
+  fn fill_batch(&mut self, st: &State) -> FsResult<()> {
+    let store = self.root_key.as_deref().and_then(|k| st.roots.get(k));
+    let mut backend = MemWalkBackend { st, root_key: &mut self.root_key, store, base_url: &mut self.base_url };
+    while self.batch.len() < 512 && !self.driver.is_done() {
+      match self.driver.next_entry_sync(&mut backend)? {
+        Some(entry) => self.batch.push_back(Ok(entry)),
+        None => break,
+      }
+    }
+    Ok(())
   }
 }

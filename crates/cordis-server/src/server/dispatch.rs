@@ -25,6 +25,24 @@ use tokio::sync::Notify;
 
 type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<MatchedParams>>)>, RequestDeadline, AtomicBool)>;
 
+struct RequestOverrideGuard<'a> {
+  req: &'a Request,
+  prev_body_limit: Option<usize>,
+  #[cfg(feature = "compression")]
+  prev_decompression: Option<u8>,
+}
+impl Drop for RequestOverrideGuard<'_> {
+  fn drop(&mut self) {
+    if let Some(prev) = self.prev_body_limit {
+      self.req.restore_body_limit_raw(prev);
+    }
+    #[cfg(feature = "compression")]
+    if let Some(prev) = self.prev_decompression {
+      self.req.restore_request_decompression_raw(prev);
+    }
+  }
+}
+
 pub(super) fn early_response_native(status: u16, body: &'static [u8], close_hdr: bool) -> (HttpResponseData, Option<NativeBody>) {
   let mut r = HttpResponseData::new(status, Bytes::new());
   if close_hdr {
@@ -45,34 +63,84 @@ fn format_req_id(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
   buf
 }
 
-struct RequestOverrideGuard<'a> {
-  req: &'a Request,
-  prev_body_limit: usize,
-  #[cfg(feature = "compression")]
-  prev_decompression: u8,
+pub(super) fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData {
+  let (mut r, native) = early_response_native(status, body, close_hdr);
+  if let Some(nb) = native {
+    r.body = nb.into_finalized(None);
+  }
+  r
 }
-impl Drop for RequestOverrideGuard<'_> {
-  fn drop(&mut self) {
-    self.req.restore_body_limit_raw(self.prev_body_limit);
-    #[cfg(feature = "compression")]
-    self.req.restore_request_decompression_raw(self.prev_decompression);
+
+pub(super) fn check_early_reject_native(state: &ServerState, hbytes: usize) -> Option<(HttpResponseData, Option<NativeBody>)> {
+  if state.flags.closing.load(Ordering::Acquire) && state.config.return_503_on_closing {
+    Some(early_response_native(503, b"Service Unavailable", true))
+  } else if state.config.max_header_bytes > 0 && hbytes > state.config.max_header_bytes {
+    Some(early_response_native(431, b"Request Header Fields Too Large", true))
+  } else {
+    None
   }
 }
 
-cordis_http::fwd_methods! {
-  pub(super) fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData => { let (mut r, native) = early_response_native(status, body, close_hdr); if let Some(nb) = native { r.body = nb.into_finalized(None); } r };
-  pub(super) fn check_early_reject_native(state: &ServerState, hbytes: usize) -> Option<(HttpResponseData, Option<NativeBody>)> => if state.flags.closing.load(Ordering::Acquire) && state.config.return_503_on_closing { Some(early_response_native(503, b"Service Unavailable", true)) } else if state.config.max_header_bytes > 0 && hbytes > state.config.max_header_bytes { Some(early_response_native(431, b"Request Header Fields Too Large", true)) } else { None };
-  pub(super) fn single_content_length(headers: &Headers) -> Option<u64> => { let mut it = headers.get_all_iter("content-length"); it.next().filter(|_| it.next().is_none())?.parse::<u64>().ok() };
-  fn apply_route_request_overrides['a](req: &'a Request, state: &ServerState, options: &RouteOptions) -> RequestOverrideGuard<'a> => RequestOverrideGuard {
+pub(super) fn single_content_length(headers: &Headers) -> Option<u64> {
+  let mut it = headers.get_all_iter("content-length");
+  it.next().filter(|_| it.next().is_none())?.parse::<u64>().ok()
+}
+
+#[inline]
+fn apply_route_request_overrides<'a>(req: &'a Request, state: &ServerState, options: &RouteOptions) -> RequestOverrideGuard<'a> {
+  RequestOverrideGuard {
     req,
     prev_body_limit: req.swap_body_limit_raw(options.body_limit.unwrap_or(state.config.body_limit)),
     #[cfg(feature = "compression")]
     prev_decompression: req.swap_request_decompression_raw(options.request_decompression),
-  };
-  fn req_timeout_err() -> ServerError => HttpError::new(408, Some("Request Timeout")).into();
-  fn noop_next() -> RouteNext => { static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) }))); Arc::clone(&NOOP) };
-  fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool => state.ctx.bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true));
-  fn respond_allow(res: &Response, is_options: bool, allow_hdr: String) -> Res<bool> => if is_options { res.finish_empty(200, |h| h.set_str("allow", &allow_hdr)); Ok(true) } else { Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into()) };
+  }
+}
+
+fn req_timeout_err() -> ServerError {
+  HttpError::new(408, Some("Request Timeout")).into()
+}
+
+#[inline]
+fn noop_next() -> RouteNext {
+  static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) })));
+  Arc::clone(&NOOP)
+}
+
+fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool {
+  state.ctx.bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true))
+}
+
+fn respond_allow(res: &Response, is_options: bool, allow_hdr: String) -> Res<bool> {
+  if is_options {
+    res.finish_empty(200, |h| h.set_str("allow", &allow_hdr));
+    Ok(true)
+  } else {
+    Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into())
+  }
+}
+
+#[inline]
+async fn with_deadline<T>(deadline: Option<tokio::time::Instant>, fut: impl Future<Output = Res<T>>) -> Res<T> {
+  match deadline {
+    Some(dl) => with_lazy_sleep(fut, || tokio::time::sleep_until(dl)).await,
+    None => fut.await,
+  }
+}
+
+#[inline]
+async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
+  if ms == 0 { fut.await } else { with_lazy_sleep(fut, || tokio::time::sleep(Duration::from_millis(ms))).await }
+}
+
+#[inline]
+async fn with_dl<T>(dl: &mut RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
+  if dl.timeout_ms == 0 {
+    fut.await
+  } else if dl.state.is_none() {
+    with_lazy_sleep(fut, || tokio::time::sleep_until(*dl.base.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(dl.timeout_ms)))).await
+  } else {
+    with_deadline(dl.effective(), fut).await
+  }
 }
 
 pub(super) async fn execute_http_pipeline(state: &Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
@@ -96,20 +164,23 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
   if let Some(named) = snap.routes.named_index() {
     req.attach_named_routes(Arc::clone(named));
   }
+  let has_headers = !req.headers().is_empty();
   #[cfg(feature = "compression")]
-  req.attach_decompression(&state.request_decompression);
+  if has_headers && let Some(ref decomp) = state.request_decompression {
+    req.attach_decompression(decomp);
+  }
   let req_id_val = state.request_id_header.as_ref().and_then(|h| {
-    if !req.headers().is_empty()
-      && let Some(existing) = req.headers().get_ntex_joined(h)
-    {
+    if has_headers && let Some(existing) = req.headers().get_ntex_joined(h) {
       crate::http::sanitized_header_value(&existing)
     } else {
       HeaderValue::from_bytes(format_req_id(state.ids.req.fetch_add(1, Ordering::Relaxed), &mut [0u8; 20])).ok()
     }
   });
   #[cfg(feature = "compression")]
-  let ae = (state.config.compression.enabled && !req.headers().is_empty()).then(|| req.headers().get_ntex_joined(&header::ACCEPT_ENCODING)).flatten();
-  let (is_head, res, mut on_send_ran) = (req.method().as_bytes() == b"HEAD", Response::new(), false);
+  let ae = (state.config.compression.enabled && has_headers).then(|| req.headers().get_ntex_joined(&header::ACCEPT_ENCODING)).flatten();
+  let is_head = req.method().as_bytes() == b"HEAD";
+  let res = Response::new();
+  let mut on_send_ran = false;
   let err = match AssertUnwindSafe(dispatch_http_request(state, snap, &req, &res, &mut on_send_ran)).catch_unwind().await {
     Ok(Ok(())) => None,
     Ok(Err(e)) => Some(e),
@@ -159,64 +230,58 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
 
 #[cfg(feature = "compression")]
 async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, data: &mut HttpResponseData, native: &mut Option<NativeBody>) {
-  let hdr_cl = single_content_length(&data.headers);
   if !comp.enabled || ae.is_none() {
     if native.is_none()
       && let FinalizedBody::Stream { content_length, .. } = &mut data.body
       && content_length.is_none()
     {
-      *content_length = hdr_cl;
+      *content_length = single_content_length(&data.headers);
     }
     return;
   }
-  let pick = |data: &mut HttpResponseData, len: Option<u64>| -> Option<CompressionEncoding> {
-    let e = select_compression(comp, data.status, ae, &data.headers, len)?;
-    apply_compression_headers(&mut data.headers, e);
-    Some(e)
-  };
-  match native.take() {
-    Some(NativeBody::Bytes(nb)) => {
-      let out = match select_compression(comp, data.status, ae, &data.headers, Some(nb.len() as u64)) {
-        Some(e) => match compress_bytes_inner_native(e, nb.clone()).await {
-          Ok(c) => {
-            apply_compression_headers(&mut data.headers, e);
-            c
-          }
-          Err(_) => nb,
-        },
-        None => nb,
-      };
-      *native = (!out.is_empty()).then_some(NativeBody::Bytes(out));
-      return;
-    }
+  let body_bytes = match native.take() {
+    Some(NativeBody::Bytes(nb)) => Some(nb),
     Some(NativeBody::Stream(ns)) => {
-      *native = Some(NativeBody::Stream(match pick(data, hdr_cl) {
-        Some(e) => compress_stream_inner_native(e, ns),
+      *native = Some(NativeBody::Stream(match select_compression(comp, data.status, ae, &data.headers, single_content_length(&data.headers)) {
+        Some(e) => {
+          apply_compression_headers(&mut data.headers, e);
+          compress_stream_inner_native(e, ns)
+        }
         None => ns,
       }));
       return;
     }
-    None => {}
-  }
-  match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
-    FinalizedBody::Bytes(b) => match select_compression(comp, data.status, ae, &data.headers, Some(b.len() as u64)) {
-      Some(e) => match compress_bytes_inner_native(e, b.clone()).await {
+    None => match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
+      FinalizedBody::Bytes(b) => Some(cordis_http::bytes_to_native(b)),
+      FinalizedBody::Stream { stream, content_length } => {
+        let len = content_length.or_else(|| single_content_length(&data.headers));
+        match select_compression(comp, data.status, ae, &data.headers, len) {
+          Some(e) => {
+            apply_compression_headers(&mut data.headers, e);
+            *native = Some(NativeBody::Stream(compress_stream_inner_native(e, into_inner(stream))));
+          }
+          None => data.body = FinalizedBody::Stream { stream, content_length: len },
+        }
+        return;
+      }
+      other => {
+        data.body = other;
+        return;
+      }
+    },
+  };
+  if let Some(nb) = body_bytes {
+    let out = match select_compression(comp, data.status, ae, &data.headers, Some(nb.len() as u64)) {
+      Some(e) => match compress_bytes_inner_native(e, nb.clone()).await {
         Ok(c) => {
           apply_compression_headers(&mut data.headers, e);
-          *native = (!c.is_empty()).then_some(NativeBody::Bytes(c));
+          c
         }
-        Err(_) => data.body = FinalizedBody::Bytes(b),
+        Err(_) => nb,
       },
-      None => data.body = FinalizedBody::Bytes(b),
-    },
-    FinalizedBody::Stream { stream, content_length } => {
-      let len = content_length.or(hdr_cl);
-      match pick(data, len) {
-        Some(e) => *native = Some(NativeBody::Stream(compress_stream_inner_native(e, into_inner(stream)))),
-        None => data.body = FinalizedBody::Stream { stream, content_length: len },
-      }
-    }
-    other => data.body = other,
+      None => nb,
+    };
+    *native = (!out.is_empty()).then_some(NativeBody::Bytes(out));
   }
 }
 
@@ -233,15 +298,36 @@ struct RequestDeadline {
   state: Option<Arc<DeadlineState>>,
 }
 impl RequestDeadline {
-  cordis_http::fwd_methods! {
-    fn lazy(ms: u64) -> Self => Self { timeout_ms: ms, base: None, state: None };
-    fn from_ms(ms: u64, pausable: bool) -> Self => if ms == 0 { Self::default() } else { Self { timeout_ms: ms, base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), state: pausable.then(|| Arc::new(DeadlineState::default())) } };
-    fn to_pausable(&self) -> Self => if self.timeout_ms > 0 && self.state.is_none() { Self { timeout_ms: self.timeout_ms, base: self.base.or_else(|| Some(tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms))), state: Some(Arc::new(DeadlineState::default())) } } else { self.clone() };
-    fn effective(&self) -> Option<tokio::time::Instant> => { let base = self.base.or_else(|| (self.timeout_ms > 0).then(|| tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms)))?; let extra = self.state.as_ref().map_or(0, |s| s.extra_ns.load(Ordering::Acquire)); Some(if extra == 0 { base } else { base + Duration::from_nanos(extra) }) };
-    fn is_paused(&self) -> bool => self.state.as_ref().is_some_and(|s| s.depth.load(Ordering::Acquire) > 0);
+  fn lazy(ms: u64) -> Self {
+    Self { timeout_ms: ms, base: None, state: None }
+  }
+
+  fn from_ms(ms: u64, pausable: bool) -> Self {
+    if ms == 0 { Self::default() } else { Self { timeout_ms: ms, base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), state: pausable.then(|| Arc::new(DeadlineState::default())) } }
+  }
+
+  fn to_pausable(&self) -> Self {
+    if self.timeout_ms > 0 && self.state.is_none() {
+      Self { timeout_ms: self.timeout_ms, base: self.base.or_else(|| Some(tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms))), state: Some(Arc::new(DeadlineState::default())) }
+    } else {
+      self.clone()
+    }
+  }
+
+  fn effective(&self) -> Option<tokio::time::Instant> {
+    let base = self.base.or_else(|| (self.timeout_ms > 0).then(|| tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms)))?;
+    let extra = self.state.as_ref().map_or(0, |s| s.extra_ns.load(Ordering::Acquire));
+    Some(if extra == 0 { base } else { base + Duration::from_nanos(extra) })
+  }
+
+  fn is_paused(&self) -> bool {
+    self.state.as_ref().is_some_and(|s| s.depth.load(Ordering::Acquire) > 0)
   }
 }
 
+type RouteCandidate<'a> = (u64, &'a Arc<RouteEntry>, Option<Arc<MatchedParams>>);
+
+#[inline]
 async fn with_lazy_sleep<T>(fut: impl Future<Output = Res<T>>, mut make_sleep: impl FnMut() -> tokio::time::Sleep) -> Res<T> {
   futures_util::pin_mut!(fut);
   let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -256,24 +342,7 @@ async fn with_lazy_sleep<T>(fut: impl Future<Output = Res<T>>, mut make_sleep: i
   })
   .await
 }
-async fn with_deadline<T>(deadline: Option<tokio::time::Instant>, fut: impl Future<Output = Res<T>>) -> Res<T> {
-  match deadline {
-    Some(dl) => with_lazy_sleep(fut, || tokio::time::sleep_until(dl)).await,
-    None => fut.await,
-  }
-}
-async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
-  if ms == 0 { fut.await } else { with_lazy_sleep(fut, || tokio::time::sleep(Duration::from_millis(ms))).await }
-}
-async fn with_dl<T>(dl: &mut RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
-  if dl.timeout_ms == 0 {
-    fut.await
-  } else if dl.state.is_none() {
-    with_lazy_sleep(fut, || tokio::time::sleep_until(*dl.base.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(dl.timeout_ms)))).await
-  } else {
-    with_deadline(dl.effective(), fut).await
-  }
-}
+
 async fn with_route_timeout<T>(override_ms: Option<u64>, dl: &RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
   let Some(ms) = override_ms else {
     if dl.state.is_none() {
@@ -306,6 +375,7 @@ async fn with_route_timeout<T>(override_ms: Option<u64>, dl: &RequestDeadline, f
   }));
   with_timeout(ms, fut).await
 }
+
 async fn with_pausable_deadline<T>(dl: &RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
   let Some(st) = dl.state.as_deref() else { return with_deadline(dl.effective(), fut).await };
   let timer = async {
@@ -354,19 +424,20 @@ async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &
   Ok(false)
 }
 
+#[inline]
 async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
   if !state.ctx.has_hooks_of::<ServerRouteRequestEvent>() {
     return with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req, res.clone(), next)).await;
   }
   with_route_timeout(entry.0.options.timeout_ms, dl, async {
-    let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
+    let h = Arc::clone(&entry.1);
+    let rc = req.clone();
+    let rsc = res.clone();
     let p = Arc::new(ServerRouteRequestPayload { req, res: res.clone(), route: Arc::clone(&entry.0) });
     state.ctx.cascade_async::<ServerRouteRequestEvent, _>(p, move || Box::pin(async move { Ok(h(rc, rsc, next).await) }) as BoxFuture<'static, _>).await.map_err(ServerError::from)?
   })
   .await
 }
-
-type RouteCandidate<'a> = (u64, &'a Arc<RouteEntry>, Option<Arc<MatchedParams>>);
 
 fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_options: bool, has_route_check: bool, other_methods: Vec<RouteCandidate<'_>>) -> Res<bool> {
   let mut allowed = BTreeSet::new();
@@ -389,22 +460,23 @@ fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_
 }
 
 async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
-  let is_options = req.method().eq_ignore_ascii_case("OPTIONS");
+  let is_options = req.method().as_bytes() == b"OPTIONS";
   if is_options && req.path() == "*" {
     res.finish_empty(200, |h| h.set_str("allow", &snap.routes.server_allow_header()));
     return Ok(None);
   }
-  let (has_route_check, mut all_bailed) = (state.ctx.has_hooks_of::<ServerRouteCheckEvent>(), false);
+  let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
+  let mut all_bailed = false;
   let out = match snap.routes.lookup(req.method(), req.path(), has_route_check) {
     RouteLookup::Single(entry, params) => {
-      let req = params.map_or_else(|| req.clone(), |p| req.with_params(p));
-      if has_route_check && route_bailed(state, req.clone(), &entry.0) {
+      let req_for_route = params.map_or_else(|| req.clone(), |p| req.with_params(p));
+      if has_route_check && route_bailed(state, req_for_route.clone(), &entry.0) {
         all_bailed = true;
         None
       } else {
-        let _override_guard = apply_route_request_overrides(&req, state, &entry.0.options);
+        let _g = apply_route_request_overrides(req, state, &entry.0.options);
         req.set_matched_route(&entry.0);
-        invoke_route_entry(state, entry, req.clone(), res, noop_next(), dl).await?
+        invoke_route_entry(state, entry, req_for_route, res, noop_next(), dl).await?
       }
     }
     RouteLookup::Matched(matched) => {
@@ -498,14 +570,17 @@ impl super::MwChainCtx for GlobalMwCtx {
   fn middlewares(&self) -> &[super::HttpMiddleware] {
     &self.snap.global_hooks.middlewares
   }
+
   #[inline]
   fn req(&self) -> &Request {
     &self.req
   }
+
   #[inline]
   fn res(&self) -> &Response {
     &self.res
   }
+
   #[inline]
   fn finish(self: Arc<Self>) -> RouteOut {
     Box::pin(async move { dispatch_route_and_fallbacks(&self.state, &self.snap, &self.req, &self.res, &self.dl).await })
@@ -515,7 +590,9 @@ impl super::MwChainCtx for GlobalMwCtx {
 fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   Box::pin(async move {
     let Some((_, entry, params)) = ctx.3.get(idx) else { return Ok(None) };
-    let (state, res, dl) = (&ctx.0, &ctx.2, &ctx.4);
+    let state = &ctx.0;
+    let res = &ctx.2;
+    let dl = &ctx.4;
     if state.ctx.has_hooks_of::<ServerRouteCheckEvent>() && route_bailed(state, params.as_ref().map_or_else(|| ctx.1.clone(), |p| ctx.1.with_step(Some(Arc::clone(p)), None)), &entry.0) {
       return run_chain(ctx, idx + 1).await;
     }
@@ -535,31 +612,55 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   })
 }
 
-fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&str>) -> (NativeBytes, HeaderValue) {
-  #[derive(serde::Serialize)]
-  struct Problem<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    title: &'static str,
-    status: u16,
-    detail: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<&'a str>,
+fn push_json_str(buf: &mut ntex::util::BytesMut, s: &str) {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+    buf.extend_from_slice(s.as_bytes());
+    return;
   }
-  #[derive(serde::Serialize)]
-  struct Legacy<'a> {
-    status: u16,
-    message: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<&'a str>,
-  }
-  let (buf, ct) = match format {
-    ErrorFormat::ProblemDetails => {
-      (serde_json::to_vec(&Problem { kind: "about:blank", title: default_status_message(status), status, detail: msg, code }).unwrap_or_default(), HeaderValue::from_static("application/problem+json"))
+  for &b in s.as_bytes() {
+    match b {
+      b'"' => buf.extend_from_slice(b"\\\""),
+      b'\\' => buf.extend_from_slice(b"\\\\"),
+      b'\x08' => buf.extend_from_slice(b"\\b"),
+      b'\x0c' => buf.extend_from_slice(b"\\f"),
+      b'\n' => buf.extend_from_slice(b"\\n"),
+      b'\r' => buf.extend_from_slice(b"\\r"),
+      b'\t' => buf.extend_from_slice(b"\\t"),
+      0..=0x1f => buf.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]),
+      _ => buf.extend_from_slice(&[b]),
     }
-    ErrorFormat::Legacy => (serde_json::to_vec(&Legacy { status, message: msg, code }).unwrap_or_default(), HeaderValue::from_static("application/json")),
+  }
+}
+
+fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&str>) -> (NativeBytes, HeaderValue) {
+  let mut num = [0u8; 20];
+  let st = cordis_integrity::ascii::fmt_u64(u64::from(status), &mut num);
+  let mut buf = ntex::util::BytesMut::with_capacity(96 + msg.len() + code.map_or(0, str::len));
+  let ct = match format {
+    ErrorFormat::Legacy => {
+      buf.extend_from_slice(b"{\"status\":");
+      buf.extend_from_slice(st);
+      buf.extend_from_slice(b",\"message\":\"");
+      push_json_str(&mut buf, msg);
+      HeaderValue::from_static("application/json")
+    }
+    ErrorFormat::ProblemDetails => {
+      buf.extend_from_slice(b"{\"type\":\"about:blank\",\"title\":\"");
+      buf.extend_from_slice(default_status_message(status).as_bytes());
+      buf.extend_from_slice(b"\",\"status\":");
+      buf.extend_from_slice(st);
+      buf.extend_from_slice(b",\"detail\":\"");
+      push_json_str(&mut buf, msg);
+      HeaderValue::from_static("application/problem+json")
+    }
   };
-  (NativeBytes::from(buf), ct)
+  if let Some(c) = code {
+    buf.extend_from_slice(b"\",\"code\":\"");
+    push_json_str(&mut buf, c);
+  }
+  buf.extend_from_slice(b"\"}");
+  (buf.freeze(), ct)
 }
 
 async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, mut err: ServerError, deadline: Option<tokio::time::Instant>) {

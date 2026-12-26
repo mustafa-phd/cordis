@@ -74,8 +74,8 @@ pub(crate) struct ResolvedPlan {
 }
 impl ResolvedPlan {
   #[inline]
-  pub fn root_prog(&self, tpl: &CompiledTemplate) -> Option<&ExecProgram> {
-    self.nodes.first().filter(|root| std::ptr::eq(Arc::as_ptr(&root.tpl), tpl)).map(|root| root.prog.as_ref())
+  pub fn root_prog(&self, tpl: &CompiledTemplate) -> Option<(&ExecProgram, Option<&Path>)> {
+    self.nodes.first().filter(|root| std::ptr::eq(Arc::as_ptr(&root.tpl), tpl)).map(|root| (root.prog.as_ref(), root.path.as_deref()))
   }
   #[inline]
   #[allow(clippy::type_complexity)]
@@ -92,14 +92,14 @@ pub(crate) fn fill_prop_map(caller: &ExecProgram, comp_props: &[(StrSpan, FastPr
     for (src_idx, &(k, _)) in comp_props.iter().enumerate() {
       caller_idx.entry(caller.pool_str(k)).or_insert(src_idx as u16);
     }
-    for (cid, &n) in callee.prop_names().iter().enumerate() {
+    for (cid, &n) in callee.prop_names.iter().enumerate() {
       if let Some(&src_idx) = caller_idx.get(callee.pool_str(n)) {
         dst[cid] = src_idx;
       }
     }
     return;
   }
-  for (cid, &n) in callee.prop_names().iter().enumerate() {
+  for (cid, &n) in callee.prop_names.iter().enumerate() {
     let cname = callee.pool_str(n);
     if let Some(src_idx) = comp_props.iter().position(|&(k, _)| k.1 == n.1 && caller.pool_str(k) == cname) {
       dst[cid] = src_idx as u16;
@@ -111,25 +111,22 @@ fn build_prop_map(caller: &ExecProgram, comp_props: &[(StrSpan, FastPropArg)], c
   if has_dup_props || has_props_key || comp_props.len() <= 1 || comp_props.len() > u16::MAX as usize {
     return None;
   }
-  let mut map = vec![u16::MAX; callee.prop_names().len()];
+  let mut map = vec![u16::MAX; callee.prop_names.len()];
   fill_prop_map(caller, comp_props, callee, &mut map);
   Some(map.into_boxed_slice())
 }
 
 pub(crate) fn fill_slot_map(caller: &ExecProgram, comp_slots: &[ComponentSlot], callee: &ExecProgram, dst: &mut [u16]) {
-  for (oi, slot_dst) in dst.iter_mut().enumerate().take(callee.slot_count()) {
-    let key = callee.slot(oi as u32).0.map_or(DEFAULT_SLOT, |n| callee.pool_str(n));
-    if let Some(ci) = comp_slots.iter().position(|cs| {
-      let name = cs.parts().0;
-      name.1 as usize == key.len() && caller.pool_str(name) == key
-    }) {
+  for (oi, slot_dst) in dst.iter_mut().enumerate().take(callee.slots.len()) {
+    let key = callee.slots[oi].name_span().map_or(DEFAULT_SLOT, |n| callee.pool_str(n));
+    if let Some(ci) = comp_slots.iter().position(|cs| cs.name.1 as usize == key.len() && caller.pool_str(cs.name) == key) {
       *slot_dst = ci as u16;
     }
   }
 }
 
 fn build_slot_map(caller: &ExecProgram, comp_slots: &[ComponentSlot], callee: &ExecProgram) -> Option<Box<[u16]>> {
-  let slot_count = callee.slot_count();
+  let slot_count = callee.slots.len();
   if comp_slots.is_empty() || slot_count == 0 || comp_slots.len() >= u16::MAX as usize {
     return None;
   }
@@ -304,23 +301,22 @@ fn build_resolved_plan(tpl: &Arc<CompiledTemplate>, root_path: Option<Arc<Path>>
   let mut cur = 0usize;
   while cur < nodes.len() {
     let (cur_tpl, cur_prog, cur_path) = (Arc::clone(&nodes[cur].tpl), Arc::clone(&nodes[cur].prog), nodes[cur].path.clone());
-    if cur_tpl.summary_flags().2 && !cur_prog.components().is_empty() {
+    if cur_tpl.summary_flags().2 && !cur_prog.components.is_empty() {
       let prog = cur_prog.as_ref();
       let scope_map = (!cur_tpl.imports.is_empty()).then(|| cur_path.as_deref().and_then(|p| graph.scoped.scope_map(p))).flatten();
       let allow_flat = !(cur_path.is_some() && root_path.as_deref() != cur_path.as_deref());
       nodes[cur].children = prog
-        .components()
+        .components
         .iter()
         .map(|comp| {
-          let (cname, cprops, cslots, has_dup_props, has_props_key) = comp.parts();
-          let name = prog.pool_str(cname);
+          let name = prog.pool_str(comp.name);
           let (child_path, child_tpl) = scope_map
             .and_then(|m| m.get(name))
             .map(|(dp, dt)| (Some(Arc::clone(dp)), Arc::clone(dt)))
             .or_else(|| allow_flat.then(|| graph.components.get(name).map(|dt| (graph.scoped.resolve_fallback(name, &dt.hash).cloned(), Arc::clone(dt)))).flatten())?;
           let child_prog = child_tpl.exec_program_arc().ok()?;
-          let prop_map = (!has_dup_props && !has_props_key && cprops.len() > 1).then(|| build_prop_map(prog, cprops, &child_prog, has_dup_props, has_props_key)).flatten();
-          let slot_map = build_slot_map(prog, cslots, &child_prog);
+          let prop_map = build_prop_map(prog, &comp.props, &child_prog, comp.has_dup_props, comp.has_props_key);
+          let slot_map = build_slot_map(prog, &comp.slots, &child_prog);
           let ptr = Arc::as_ptr(&child_tpl);
           let node_idx = if let Some(idx_map) = node_index.as_mut() {
             *idx_map.entry((ptr, child_path.clone())).or_insert_with(|| {
@@ -981,7 +977,8 @@ impl TemplateCache {
         e.rdeps.insert(parent);
       }
     }
-    let mut stack: Vec<_> = old_deps.into_iter().filter(|d| !deps.contains(d)).map(|d| (parent, d)).collect();
+    let has_removed = !old_deps.is_empty();
+    let mut stack = if has_removed { old_deps.into_iter().filter(|d| !deps.contains(d)).map(|d| (parent, d)).collect::<Vec<_>>() } else { Vec::new() };
     if let Some(e) = self.entries.get_mut(&parent) {
       e.deps = deps;
     }
@@ -1024,9 +1021,18 @@ impl TemplateCache {
         self.set_dependencies_inner(id, HashSet::new());
       }
     } else {
-      let (mut deps, mut dep_paths) = (HashSet::with_capacity(tpl.imports.len()), Vec::with_capacity(tpl.imports.len()));
+      let (mut deps, mut dep_paths) = (HashSet::with_capacity(tpl.imports.len()), Vec::new());
+      let mut stack = [0u8; 256];
       for imp in &tpl.imports {
-        if let Some(p) = resolve_rel(path, &imp.path) {
+        if !imp.path.starts_with("./") && !imp.path.starts_with("../") {
+          continue;
+        }
+        let fast_id = resolve_rel_fast_str(path, &imp.path, &mut stack).filter(|s| !s.is_empty()).and_then(|s| self.path_to_id.get(Path::new(s)).copied());
+        if let Some(dep_id) = fast_id {
+          if dep_id != id {
+            deps.insert(dep_id);
+          }
+        } else if let Some(p) = resolve_rel(path, &imp.path) {
           let dep_id = self.intern_path_inner(p.clone(), true);
           if dep_id != id {
             deps.insert(dep_id);
@@ -1034,10 +1040,12 @@ impl TemplateCache {
           }
         }
       }
-      let wait_cap = self.max_artifacts.saturating_mul(2);
-      for (dep_id, dep_pb) in dep_paths {
-        if !self.entries.contains_key(&dep_id) {
-          self.waiting_deps.add(id, Arc::from(dep_pb), wait_cap);
+      if !dep_paths.is_empty() {
+        let wait_cap = self.max_artifacts.saturating_mul(2);
+        for (dep_id, dep_pb) in dep_paths {
+          if !self.entries.contains_key(&dep_id) {
+            self.waiting_deps.add(id, Arc::from(dep_pb), wait_cap);
+          }
         }
       }
       self.set_dependencies_inner(id, deps);
@@ -1298,33 +1306,26 @@ impl TemplateCache {
     self.waiting_deps.ensure_dir_index();
   }
   #[cfg(not(target_arch = "wasm32"))]
-  fn any_dir_prefix(&self, prefixes: &[Option<&Path>], strict: bool) -> bool {
-    let check = |idx_has: Option<bool>, has_any: bool, mut scan: Box<dyn FnMut(&Path) -> bool + '_>| {
-      idx_has.unwrap_or_else(|| {
-        prefixes.iter().flatten().any(|p| {
-          let norm = normalize_path_cow(p);
-          if norm.as_os_str().is_empty() { !strict && has_any } else { scan(norm.as_ref()) }
-        })
-      })
-    };
-    let match_path = |candidate: &Path, norm: &Path| candidate.starts_with(norm) && (!strict || candidate != norm);
-    check(
-      self.dir_index.as_ref().map(|di| if strict { di.has_strict_prefix(prefixes) } else { di.has_prefix(prefixes, !self.entries.is_empty(), |p| self.path_to_id.contains_key(p)) }),
-      !self.entries.is_empty(),
-      Box::new(|norm| self.entries.values().any(|e| match_path(e.path.as_ref(), norm))),
-    ) || check(
-      self
-        .waiting_deps
-        .dir_index
-        .as_ref()
-        .map(|di| if strict { di.has_strict_prefix(prefixes) } else { di.has_prefix(prefixes, !self.waiting_deps.by_path.is_empty(), |p| self.waiting_deps.by_path.contains_key(p)) }),
-      !self.waiting_deps.by_path.is_empty(),
-      Box::new(|norm| self.waiting_deps.by_path.keys().any(|k| match_path(k.as_ref(), norm))),
-    )
-  }
-  #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn has_dir_prefixes(&self, prefixes: &[Option<&Path>], strict: bool) -> bool {
-    self.any_dir_prefix(prefixes, strict)
+    fn check<K: Eq + Hash + Clone>(idx: Option<&DirIndex<K>>, prefixes: &[Option<&Path>], strict: bool, has_any: bool, has_exact: impl Fn(&Path) -> bool, scan: impl Fn(&Path) -> bool) -> bool {
+      if let Some(di) = idx {
+        return if strict { di.has_strict_prefix(prefixes) } else { di.has_prefix(prefixes, has_any, has_exact) };
+      }
+      prefixes.iter().flatten().any(|p| {
+        let norm = normalize_path_cow(p);
+        if norm.as_os_str().is_empty() { !strict && has_any } else { scan(norm.as_ref()) }
+      })
+    }
+    let m = |cand: &Path, norm: &Path| cand.starts_with(norm) && (!strict || cand != norm);
+    check(self.dir_index.as_ref(), prefixes, strict, !self.entries.is_empty(), |p| self.path_to_id.contains_key(p), |n| self.entries.values().any(|e| m(&e.path, n)))
+      || check(
+        self.waiting_deps.dir_index.as_ref(),
+        prefixes,
+        strict,
+        !self.waiting_deps.by_path.is_empty(),
+        |p| self.waiting_deps.by_path.contains_key(p),
+        |n| self.waiting_deps.by_path.keys().any(|k| m(k, n)),
+      )
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {

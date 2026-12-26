@@ -110,6 +110,17 @@ pub struct ResolveAndStatResult {
   pub url: Url,
   pub stats: Stats,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatFs {
+  #[serde(rename = "type")]
+  pub fs_type: u64,
+  pub bsize: u64,
+  pub blocks: u64,
+  pub bfree: u64,
+  pub bavail: u64,
+  pub files: u64,
+  pub ffree: u64,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReaddirEntry {
   pub(super) name: String,
