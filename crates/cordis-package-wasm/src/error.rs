@@ -116,6 +116,13 @@ impl WasmHostError {
       _ => false,
     }
   }
+  pub fn is_payload_too_large(&self) -> bool {
+    match self {
+      Self::PayloadTooLarge { .. } => true,
+      Self::Plugin { source, .. } => source.is_payload_too_large(),
+      _ => false,
+    }
+  }
 }
 impl std::error::Error for WasmHostError {
   fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
