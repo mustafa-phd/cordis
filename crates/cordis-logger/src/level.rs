@@ -53,7 +53,6 @@ struct FlatEntry {
   off: u32,
   len: u32,
   level: u8,
-  ends_colon: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -84,8 +83,6 @@ fn skip_colons_back(nb: &[u8], mut p: usize) -> usize {
 }
 
 impl PrefixMap {
-  const LINEAR_THRESHOLD: usize = 16;
-
   #[inline]
   fn cmp_desc_len(a: &str, b: &str) -> std::cmp::Ordering {
     b.len().cmp(&a.len()).then_with(|| a.cmp(b))
@@ -118,25 +115,25 @@ impl PrefixMap {
       }
       let off = arena.len() as u32;
       arena.extend_from_slice(kb);
-      flat.push(FlatEntry { off, len: len as u32, level: *level, ends_colon: kb.last() == Some(&b':') });
+      flat.push(FlatEntry { off, len: len as u32, level: *level });
     }
     self.arena = arena.into_boxed_slice();
     self.flat = flat.into_boxed_slice();
-    if self.entries.len() > Self::LINEAR_THRESHOLD {
-      let cap = (self.entries.len() * 2).next_power_of_two();
-      let mask = cap - 1;
-      let mut table = vec![u32::MAX; cap];
-      for (idx, e) in self.flat.iter().enumerate() {
-        let mut slot = (fx_hash_bytes(&self.arena[e.off as usize..(e.off + e.len) as usize]) as usize) & mask;
-        while table[slot] != u32::MAX {
-          slot = (slot + 1) & mask;
-        }
-        table[slot] = idx as u32;
-      }
-      self.table = table.into_boxed_slice();
-    } else {
+    if self.entries.is_empty() {
       self.table = Box::new([]);
+      return;
     }
+    let cap = (self.entries.len() * 2).next_power_of_two();
+    let mask = cap - 1;
+    let mut table = vec![u32::MAX; cap];
+    for (idx, e) in self.flat.iter().enumerate() {
+      let mut slot = (fx_hash_bytes(&self.arena[e.off as usize..(e.off + e.len) as usize]) as usize) & mask;
+      while table[slot] != u32::MAX {
+        slot = (slot + 1) & mask;
+      }
+      table[slot] = idx as u32;
+    }
+    self.table = table.into_boxed_slice();
   }
 
   fn insert(&mut self, key: String, level: u8) {
@@ -178,16 +175,8 @@ impl PrefixMap {
   pub(crate) fn lookup_prefix(&self, name: &str) -> Option<u8> {
     let nb = name.as_bytes();
     let nlen = nb.len();
-    if self.flat.is_empty() || nlen < self.min_len || (nlen > 0 && !if nb[0] < 128 { (self.first_mask & (1u128 << nb[0])) != 0 } else { self.has_non_ascii }) {
+    if self.table.is_empty() || nlen < self.min_len || (nlen > 0 && !if nb[0] < 128 { (self.first_mask & (1u128 << nb[0])) != 0 } else { self.has_non_ascii }) {
       return None;
-    }
-    if self.table.is_empty() {
-      let arena = self.arena.as_ref();
-      return self.flat.iter().find_map(|e| {
-        let kl = e.len as usize;
-        let matches = kl == nlen && &arena[e.off as usize..e.off as usize + kl] == nb || kl < nlen && nb[kl] == b':' && !e.ends_colon && arena[e.off as usize..e.off as usize + kl] == nb[..kl];
-        matches.then_some(e.level)
-      });
     }
     let mut end = if nlen <= self.max_len {
       nlen
