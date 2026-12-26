@@ -2094,30 +2094,58 @@ impl EventBus {
       self.delta_wild_count(&self.wildcards.async_count, &self.wildcards.async_lock, ASYNC_WILD_ACTIVE_BIT, add);
     }
   }
-  pub(super) fn dispose_hook(&self, entry: &HookEntry) {
-    if entry.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD {
-      let exact_hash = if let Some(HookSlot::Exact(name_hash, ..)) = entry.slot.get() {
-        self.shard_hashed(*name_hash).dispose_epoch.fetch_add(1, Ordering::SeqCst);
-        if self.wildcards.has_any() {
-          self.dispose_epoch.0.fetch_add(1, Ordering::SeqCst);
-        }
-        Some(*name_hash)
-      } else {
+  pub(super) fn dispose_hook(&self, entry: &HookEntry) -> bool {
+    if entry.state.swap(STATE_DEAD, Ordering::SeqCst) == STATE_DEAD {
+      return false;
+    }
+    let exact_hash = if let Some(HookSlot::Exact(name_hash, ..)) = entry.slot.get() {
+      self.shard_hashed(*name_hash).dispose_epoch.fetch_add(1, Ordering::SeqCst);
+      if self.wildcards.has_any() {
         self.dispose_epoch.0.fetch_add(1, Ordering::SeqCst);
-        None
-      };
-      entry.clear_abort_sub();
-      entry.handler.clear_wildcard();
-      self.delta_live(entry.wildcard_kind(), false);
-      self.remove_entry(entry);
-      if self.tls_populated.load(Ordering::Acquire) {
-        if let Some(name_hash) = exact_hash {
-          clear_event_tls_slot(self.id, name_hash);
-        } else if entry.is_sync_wildcard() {
-          clear_event_tls_bus(self.id);
+      }
+      Some(*name_hash)
+    } else {
+      self.dispose_epoch.0.fetch_add(1, Ordering::SeqCst);
+      None
+    };
+    entry.clear_abort_sub();
+    entry.handler.clear_wildcard();
+    self.delta_live(entry.wildcard_kind(), false);
+    self.remove_entry(entry);
+    if self.tls_populated.load(Ordering::Acquire) {
+      if let Some(name_hash) = exact_hash {
+        clear_event_tls_slot(self.id, name_hash);
+      } else if entry.is_sync_wildcard() {
+        clear_event_tls_bus(self.id);
+      }
+    }
+    true
+  }
+  fn remove_all_listeners(&self, name: Option<&str>, scope: &Scope, only_matching: bool) -> usize {
+    let mut entries = Vec::new();
+    let mut push = |slice: &[Arc<HookEntry>]| entries.extend(slice.iter().filter(|h| h.is_alive() && (!only_matching || h.matches(scope))).cloned());
+    match name {
+      None => self.for_each_bucket(|_, slice| push(slice)),
+      Some(name) => {
+        if let Some(wk) = Self::parse_wild_name(name) {
+          if self.wildcards.has_any() {
+            push(self.wildcards.load_index().bucket(&wk));
+          }
+        } else {
+          self.with_snap(name, (), |snap| push(&snap.entries));
         }
       }
     }
+    let mut removed = 0;
+    for h in entries {
+      if self.dispose_hook(&h) {
+        removed += 1;
+        if let Some(d) = h.disposable.get().and_then(Weak::upgrade) {
+          let _ = d.dispose_sync_only();
+        }
+      }
+    }
+    removed
   }
   fn merged_entries_hashed(&self, name_hash: u64, name: &str) -> Option<MergedEntries> {
     if let Some(s) = self.shard_hashed(name_hash).load_snap().get(name).cloned() {
@@ -2867,6 +2895,10 @@ impl Context {
     pub fn listeners_in_scope(&self, name: &str) -> Vec<ListenerInfo> => s.inner.root.events.listeners(name, &s.inner.scope, true);
     pub fn all_listeners(&self) -> Vec<ListenerInfo> => s.inner.root.events.all_live_listeners(None, &s.inner.scope, false, true);
     pub fn all_listeners_in_scope(&self) -> Vec<ListenerInfo> => s.inner.root.events.all_live_listeners(None, &s.inner.scope, true, true);
+    pub fn remove_all_listeners(&self, name: Option<&str>) -> usize => s.inner.root.events.remove_all_listeners(name, &s.inner.scope, false);
+    pub fn remove_all_listeners_in_scope(&self, name: Option<&str>) -> usize => s.inner.root.events.remove_all_listeners(name, &s.inner.scope, true);
+    pub fn remove_all_listeners_of[E: EventKey](&self) -> usize => s.remove_all_listeners(Some(E::NAME));
+    pub fn remove_all_listeners_in_scope_of[E: EventKey](&self) -> usize => s.remove_all_listeners_in_scope(Some(E::NAME));
     pub fn emitter(&self) -> EventEmitter => EventEmitter { ctx: s.clone() };
     pub fn is_event_tracing_enabled(&self) -> bool => s.inner.root.events.is_tracing();
     pub fn event_trace_limit(&self) -> usize => s.inner.root.events.trace_limit();
