@@ -1,33 +1,10 @@
 use cordis_core::CoreError;
 use cordis_integrity::{Blake3Hash, KeyRoles};
-use std::fmt;
-use std::path::PathBuf;
-use std::time::Duration;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WasmLifecycleStage {
-  Compile,
-  Instantiate,
-  Init,
-  Event,
-  Call,
-  Dispose,
-  Decode,
-}
+use std::{fmt, path::PathBuf, time::Duration};
+def_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum WasmLifecycleStage { Compile, Instantiate, Init, Event, Call, Dispose, Decode, } }
 impl fmt::Display for WasmLifecycleStage {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(match self {
-      Self::Compile => "compile",
-      Self::Instantiate => "instantiate",
-      Self::Init => "apply",
-      Self::Event => "on-event",
-      Self::Call => "on-call",
-      Self::Dispose => "dispose",
-      Self::Decode => "decode",
-    })
-  }
+  methods! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.write_str(match self { Self::Compile => "compile", Self::Instantiate => "instantiate", Self::Init => "apply", Self::Event => "on-event", Self::Call => "on-call", Self::Dispose => "dispose", Self::Decode => "decode" }); }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasmTrapKind {
   OutOfFuel { budget: Option<u64> },
@@ -51,14 +28,10 @@ impl fmt::Display for WasmTrapKind {
     }
   }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WasmErrorContext {
-  pub plugin_name: String,
-  pub stage: WasmLifecycleStage,
-  pub event_name: Option<String>,
-  pub trap: Option<WasmTrapKind>,
-  pub stderr_excerpt: Option<String>,
+def_struct! {
+  #[derive(Debug, Clone, PartialEq, Eq)] pub struct WasmErrorContext {
+    pub plugin_name: String, pub stage: WasmLifecycleStage, pub event_name: Option<String>, pub trap: Option<WasmTrapKind>, pub stderr_excerpt: Option<String>,
+  }
 }
 impl WasmErrorContext {
   pub fn new(plugin_name: impl Into<String>, stage: WasmLifecycleStage) -> Self {
@@ -70,7 +43,6 @@ impl WasmErrorContext {
     with_stderr_excerpt(s: impl Into<String>) => stderr_excerpt = Some(s.into());
   }
 }
-
 macro_rules! define_wasm_host_error {
   (|$f:ident| $($(#[$meta:meta])* $variant:ident $fields:tt => $pat:pat => $fmt:expr;)+) => {
     #[derive(Debug)]
@@ -84,7 +56,6 @@ macro_rules! define_wasm_host_error {
     }
   };
 }
-
 define_wasm_host_error! {
   |f|
   NativeAddonForbidden { path: PathBuf } => Self::NativeAddonForbidden { path } => write!(f, "native addon plugin loading is forbidden (use sandboxed .wasm components): {}", path.display());
@@ -128,28 +99,14 @@ define_wasm_host_error! {
     Ok(())
   };
 }
-
 impl WasmHostError {
-  pub fn with_context(self, context: WasmErrorContext) -> Self {
-    Self::Plugin { context, source: Box::new(self) }
-  }
-  pub fn context(&self) -> Option<&WasmErrorContext> {
-    match self {
-      Self::Plugin { context, .. } => Some(context),
-      _ => None,
-    }
-  }
-  pub fn plugin_name(&self) -> Option<&str> {
-    self.context().map(|c| c.plugin_name.as_str())
-  }
-  pub fn stage(&self) -> Option<WasmLifecycleStage> {
-    self.context().map(|c| c.stage)
-  }
-  pub fn trap_kind(&self) -> Option<&WasmTrapKind> {
-    self.context().and_then(|c| c.trap.as_ref())
-  }
-  pub fn stderr_excerpt(&self) -> Option<&str> {
-    self.context().and_then(|c| c.stderr_excerpt.as_deref())
+  methods! {
+    pub fn with_context(self, context: WasmErrorContext) -> Self => Self::Plugin { context, source: Box::new(self) };
+    pub fn context(&self) -> Option<&WasmErrorContext> => match self { Self::Plugin { context, .. } => Some(context), _ => None };
+    pub fn plugin_name(&self) -> Option<&str> => self.context().map(|c| c.plugin_name.as_str());
+    pub fn stage(&self) -> Option<WasmLifecycleStage> => self.context().map(|c| c.stage);
+    pub fn trap_kind(&self) -> Option<&WasmTrapKind> => self.context().and_then(|c| c.trap.as_ref());
+    pub fn stderr_excerpt(&self) -> Option<&str> => self.context().and_then(|c| c.stderr_excerpt.as_deref());
   }
   pub fn is_wasmtime(&self) -> bool {
     match self {
@@ -160,7 +117,6 @@ impl WasmHostError {
     }
   }
 }
-
 impl std::error::Error for WasmHostError {
   fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
     match self {
@@ -174,15 +130,12 @@ impl std::error::Error for WasmHostError {
     }
   }
 }
-
 macro_rules! impl_host_err_from {
   ($($(#[$meta:meta])* $src:ty => |$e:ident| $body:expr;)+) => {
     $(
       $(#[$meta])*
       impl From<$src> for WasmHostError {
-        fn from($e: $src) -> Self {
-          $body
-        }
+        methods! { fn from($e: $src) -> Self => $body; }
       }
     )+
   };
@@ -202,10 +155,5 @@ impl_host_err_from! {
   CoreError => |e| Self::Core(e);
 }
 impl From<WasmHostError> for CoreError {
-  fn from(e: WasmHostError) -> Self {
-    match e {
-      WasmHostError::Core(c) => c,
-      o => CoreError::custom(o.to_string()),
-    }
-  }
+  methods! { fn from(e: WasmHostError) -> Self => match e { WasmHostError::Core(c) => c, o => CoreError::custom(o.to_string()) }; }
 }

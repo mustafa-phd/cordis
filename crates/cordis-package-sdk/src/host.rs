@@ -3,7 +3,6 @@ mod imp {
   use crate::HostLogLevel;
   use crate::wit::cordis::plugin::host as wit_host;
   pub(crate) use crate::wit::cordis::plugin::host::{call, emit, provide, subscribe};
-
   pub(crate) fn log(level: HostLogLevel, message: &str) {
     wit_host::log(
       match level {
@@ -17,22 +16,17 @@ mod imp {
     );
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
+  use crate::{HostLogLevel, String, Vec};
   use std::boxed::Box;
   use std::cell::RefCell;
-
-  use crate::{HostLogLevel, String, Vec};
-
   const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
   fn unsupported<T>() -> Result<T, String> {
     Err(String::from(UNSUPPORTED_HOST_MSG))
   }
-
   #[doc(hidden)]
   pub type NativeCallHandler = Box<dyn FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
-
   #[doc(hidden)]
   #[derive(Default)]
   pub struct NativeHostOverride {
@@ -40,11 +34,9 @@ mod imp {
     pub allow_provide: bool,
     pub on_call: Option<NativeCallHandler>,
   }
-
   std::thread_local! {
     static OVERRIDE: RefCell<Option<NativeHostOverride>> = const { RefCell::new(None) };
   }
-
   #[doc(hidden)]
   pub fn with_native_host<R>(ov: NativeHostOverride, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<NativeHostOverride>);
@@ -57,7 +49,6 @@ mod imp {
     let _reset = Reset(prev);
     f()
   }
-
   pub(crate) fn log(_level: HostLogLevel, _message: &str) {}
   pub(crate) fn subscribe(_topic: &str) -> Result<(), String> {
     OVERRIDE.with(|slot| if slot.borrow().as_ref().is_some_and(|o| o.allow_subscribe) { Ok(()) } else { unsupported() })
@@ -82,7 +73,6 @@ mod imp {
     result
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use imp::{NativeHostOverride, with_native_host};

@@ -1,5 +1,4 @@
 #![cfg(feature = "host")]
-
 use cordis_integrity::{KeyRoles, ML_DSA_65_SEED_LEN, MlDsa65Keypair, MlDsa65Signature, TrustStore, blake3_hash};
 use cordis_package_wasm::abi::{decode_postcard, encode_postcard};
 use cordis_package_wasm::error::WasmHostError;
@@ -9,16 +8,13 @@ use cordis_package_wasm::signature::{
   verify_wasm_envelope_with_digest_at, wasm_envelope_signing_payload,
 };
 use cordis_package_wasm::wasm_policy::{FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extension, is_forbidden_native_extension, is_wasm_path};
-
 fn corrupt_sig(env: &WasmSignedEnvelope) -> WasmSignedEnvelope {
   let mut b = *env.signature.as_bytes();
   b[0] ^= 0xff;
   WasmSignedEnvelope { signature: MlDsa65Signature::from_bytes(b), ..env.clone() }
 }
-
 #[test]
 fn abi_codec_paths_and_wire_types_contract() {
-  // Postcard exact/unit/trailing
   let encoded = encode_postcard(&42u32).unwrap();
   assert_eq!(decode_postcard::<u32>(&encoded).unwrap(), 42);
   let mut trailing = encoded;
@@ -28,8 +24,6 @@ fn abi_codec_paths_and_wire_types_contract() {
   assert!(unit.is_empty());
   decode_postcard::<()>(&unit).unwrap();
   assert!(matches!(decode_postcard::<()>(&[0x01]), Err(WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding))));
-
-  // Forbidden native extensions & wasm path validation
   assert_eq!(cordis_package_wasm::FORBIDDEN_NATIVE_EXTENSIONS, FORBIDDEN_NATIVE_EXTENSIONS);
   for ext in FORBIDDEN_NATIVE_EXTENSIONS {
     assert!(ext.starts_with('.'));
@@ -42,12 +36,8 @@ fn abi_codec_paths_and_wire_types_contract() {
   for (p, ok) in [("/plugins/echo.wasm", true), ("/plugins/ECHO.WASM?v=2#main", true), ("/plugins/readme.txt", false), ("", false), (".was", false)] {
     assert_eq!(is_wasm_path(p), ok, "is_wasm_path({p:?})");
   }
-
-  // Signature envelope version precheck before deserializing body/signature
   let ver_err = decode_wasm_envelope(&[99u8]).unwrap_err();
   assert!(matches!(ver_err, WasmHostError::InvalidSignatureEnvelope { ref reason } if reason.contains("unsupported") && reason.contains("99")));
-
-  // TrustStore postcard roundtrip (bundle + single public key)
   let kp1 = MlDsa65Keypair::from_seed(&[0x01u8; ML_DSA_65_SEED_LEN]);
   let kp2 = MlDsa65Keypair::from_seed(&[0x02u8; ML_DSA_65_SEED_LEN]);
   let store = TrustStore::new().with_key(kp1.public_key().clone()).with_key(kp2.public_key().clone());
@@ -58,16 +48,11 @@ fn abi_codec_paths_and_wire_types_contract() {
   assert_eq!(single.len(), 1);
   assert!(single.contains(&kp1.public_key().key_id()));
 }
-
 #[test]
 fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   let kp = MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]);
   let wasm = b"\0asm\x01\x00\x00\x00test-module";
-  let digest = blake3_hash(wasm);
-  let store = TrustStore::new().with_key(kp.public_key().clone());
-  let empty_store = TrustStore::new();
-
-  // Basic envelope roundtrip, name binding, tamper, untrusted, trailing bytes
+  let (digest, store, empty_store) = (blake3_hash(wasm), TrustStore::new().with_key(kp.public_key().clone()), TrustStore::new());
   let env = sign_wasm_artifact(kp.secret_key(), wasm, Some("demo-plugin".into()), None).unwrap();
   let wire = encode_wasm_envelope(&env).unwrap();
   let decoded = decode_wasm_envelope(&wire).unwrap();
@@ -86,8 +71,6 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   let mut with_trailing = wire;
   with_trailing.push(0x42);
   assert!(matches!(decode_wasm_envelope(&with_trailing), Err(WasmHostError::InvalidSignatureEnvelope { .. })));
-
-  // Canonical manifest digest is insertion-order independent and binds every policy field
   let base_manifest = |inj: [&str; 2], evs: [&str; 2]| {
     WasmPluginManifest::new("alpha-plugin")
       .with_inject(inj)
@@ -99,17 +82,14 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
       .with_fs_root("data")
       .with_limits(WasmManifestLimits { max_memory_bytes: Some(4 * 1024 * 1024), initial_fuel: Some(500_000), ..Default::default() })
   };
-  let m1 = base_manifest(["kv", "logger"], ["evt.b", "evt.a"]);
-  let m2 = base_manifest(["logger", "kv"], ["evt.a", "evt.b"]);
+  let (m1, m2) = (base_manifest(["kv", "logger"], ["evt.b", "evt.a"]), base_manifest(["logger", "kv"], ["evt.a", "evt.b"]));
   assert_eq!(manifest_canonical_digest(&m1), manifest_canonical_digest(&m2));
-
   let m_env = sign_wasm_artifact(kp.secret_key(), wasm, Some(m1.name.clone()), Some(&m1)).unwrap();
   assert!(verify_wasm_envelope(&store, wasm, &m_env, Some(&m1.name), Some(&m1)).is_ok());
   assert!(verify_wasm_envelope(&store, wasm, &m_env, Some(&m2.name), Some(&m2)).is_ok());
   assert_eq!(verify_wasm_envelope_with_digest_at(&store, digest, &m_env, Some(&m1.name), Some(&m1), 1_000).unwrap().signer_key_id, Some(kp.public_key().key_id()));
   assert!(matches!(verify_wasm_envelope_with_digest_at(&store, blake3_hash(b"tampered"), &m_env, Some(&m1.name), Some(&m1), 1_000), Err(WasmHostError::DigestMismatch { .. })));
   assert!(matches!(verify_wasm_envelope_with_digest_at(&empty_store, digest, &m_env, Some(&m1.name), Some(&m1), 1_000), Err(WasmHostError::UntrustedKey { .. })));
-
   let mutations: Vec<fn(&mut WasmPluginManifest)> = vec![
     |m| m.name = "beta-plugin".into(),
     |m| _ = m.inject.insert("http".into()),
@@ -130,13 +110,9 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
       "unexpected verify error: {err:?}"
     );
   }
-
-  // Wrong domain context fails verification
   let wrong_ctx = cordis_integrity::SignedEnvelope::sign_deterministic(kp.secret_key(), m_env.version, m_env.body.clone(), |v, k, b| blake3_hash(&encode_postcard(&(v, k, b)).unwrap()), b"").unwrap();
   assert!(matches!(verify_wasm_envelope(&store, wasm, &wrong_ctx, Some(&m1.name), Some(&m1)), Err(WasmHostError::InvalidSignature { .. })));
   assert!(!WASM_SIGNATURE_CONTEXT.is_empty());
-
-  // ConfigSchema v2 binding: key-order & -0.0/0.0 normalization, tamper & strip rejection
   let sa = WasmConfigSchema::new().with_strict(true).with_field("zeta", WasmConfigFieldType::Int, false).with_field("alpha", WasmConfigFieldType::String, true);
   let sb = WasmConfigSchema::new().with_strict(true).with_field("alpha", WasmConfigFieldType::String, true).with_field("zeta", WasmConfigFieldType::Int, false);
   let ma = WasmPluginManifest::new("schema-signed").with_allowed_events(["evt.a"]).with_config_schema(sa);
@@ -144,7 +120,6 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   assert_eq!(manifest_canonical_digest(&ma), manifest_canonical_digest(&mb));
   let s_env = sign_wasm_artifact(kp.secret_key(), wasm, Some(ma.name.clone()), Some(&ma)).unwrap();
   verify_wasm_envelope(&store, wasm, &s_env, Some(&mb.name), Some(&mb)).unwrap();
-
   let schema_mutations: Vec<fn(&mut WasmPluginManifest)> = vec![
     |m| m.config_schema.as_mut().unwrap().strict = false,
     |m| m.config_schema.as_mut().unwrap().fields.get_mut("alpha").unwrap().field_type = WasmConfigFieldType::Any,
@@ -159,7 +134,6 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
     mutate(&mut bad);
     assert!(matches!(verify_wasm_envelope(&store, wasm, &s_env, Some(&bad.name), Some(&bad)), Err(WasmHostError::IntegrityMismatch { .. })));
   }
-
   let mk_nested = |flip_float: f64, reverse: bool, int_val: i64| {
     let mut pairs = vec![
       ("b".to_owned(), cordis_spec::ConfigValue::Float(flip_float)),
@@ -172,15 +146,13 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
     s.fields.insert("nested".into(), cordis_package_wasm::WasmConfigFieldSchema::required(WasmConfigFieldType::Object).with_secret(true).with_default(cordis_spec::ConfigValue::object(pairs)));
     WasmPluginManifest::new("nested-default").with_config_schema(s)
   };
-  let mn1 = mk_nested(-0.0, false, 1);
-  let mn2 = mk_nested(0.0, true, 1);
+  let (mn1, mn2) = (mk_nested(-0.0, false, 1), mk_nested(0.0, true, 1));
   assert_eq!(manifest_canonical_digest(&mn1), manifest_canonical_digest(&mn2));
   let n_sig = sign_wasm_artifact(kp.secret_key(), wasm, Some(mn1.name.clone()), Some(&mn1)).unwrap();
   verify_wasm_envelope(&store, wasm, &n_sig, Some(&mn2.name), Some(&mn2)).unwrap();
   let mn_bad = mk_nested(0.0, false, 2);
   assert!(matches!(verify_wasm_envelope(&store, wasm, &n_sig, Some(&mn_bad.name), Some(&mn_bad)), Err(WasmHostError::IntegrityMismatch { .. })));
 }
-
 #[test]
 fn wasm_envelope_enforces_wasm_plugin_key_role() {
   let wasm_kp = MlDsa65Keypair::from_seed(&[0x51u8; ML_DSA_65_SEED_LEN]);
@@ -188,31 +160,24 @@ fn wasm_envelope_enforces_wasm_plugin_key_role() {
   let root_kp = MlDsa65Keypair::from_seed(&[0x53u8; ML_DSA_65_SEED_LEN]);
   let cp_kp = MlDsa65Keypair::from_seed(&[0x54u8; ML_DSA_65_SEED_LEN]);
   let none_kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
-
   let wasm = b"\0asm\x01\x00\x00\x00role-test-module";
   let digest = blake3_hash(wasm);
-
   let mut store = TrustStore::new();
   store.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
   store.insert(op_kp.public_key().clone()).unwrap(); // OPERATIONAL includes WASM_PLUGIN
   store.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
   store.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
   assert!(matches!(store.insert_with_roles(none_kp.public_key().clone(), KeyRoles::NONE), Err(cordis_integrity::IntegrityError::InvalidKey(_))));
-
   let sign_for = |kp: &MlDsa65Keypair| {
     let body =
       cordis_package_wasm::signature::WasmArtifactSignatureBody { artifact_digest: digest, plugin_name: Some("role-plugin".into()), manifest_digest: None, not_before: None, expires_at: None };
     cordis_integrity::SignedEnvelope::sign_deterministic(kp.secret_key(), WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT).unwrap()
   };
-
-  // WASM_PLUGIN and OPERATIONAL keys are accepted.
   for kp in [&wasm_kp, &op_kp] {
     let env = sign_for(kp);
     let verified = verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("role-plugin"), None, 1_000).unwrap();
     assert_eq!(verified.signer_key_id, Some(kp.public_key().key_id()));
   }
-
-  // ROOT-only and CHECKPOINT-only keys are rejected with UnauthorizedKeyRole.
   for (kp, expected_actual) in [(&root_kp, KeyRoles::ROOT), (&cp_kp, KeyRoles::CHECKPOINT)] {
     let env = sign_for(kp);
     let err = verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("role-plugin"), None, 1_000).unwrap_err();
@@ -223,7 +188,6 @@ fn wasm_envelope_enforces_wasm_plugin_key_role() {
     ));
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 use crate::common::{
   self, RevTag, TempDir, build_plugin, cfg_val, comp_opts_manifest, compile_bytes, compile_file, default_loader, mount_active, mount_with_manifest, opts_envelope, opts_manifest, permissive_loader,
@@ -249,54 +213,19 @@ use std::path::PathBuf;
 use std::str::FromStr;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
-
 #[cfg(not(target_arch = "wasm32"))]
 fn v1_byte_bus_wat(host_import: &str) -> String {
   let lifts = common::GUEST_LIFTS_AND_EXPORT_WAT;
   format!(
-    r#"(component
-  (import "{host_import}" (instance $host
-    (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
-    (export "subscribe" (func (param "topic" string) (result (result (error string)))))
-  ))
-  (core module $mem_mod (memory (export "memory") 1) (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096)))
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (core module $impl_mod
-    (import "env" "memory" (memory 1))
-    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory))))))
-  {lifts}
-)"#
+    r#"(component (import "{host_import}" (instance $host (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string))))) (export "subscribe" (func (param "topic" string) (result (result (error string))))) )) (core module $mem_mod (memory (export "memory") 1) (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))) (core instance $mem_inst (instantiate $mem_mod)) (alias core export $mem_inst "memory" (core memory $memory)) (alias core export $mem_inst "realloc" (core func $realloc)) (core module $impl_mod (import "env" "memory" (memory 1)) (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)) (func (export "dispose")) ) (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)))))) {lifts} )"#
   )
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 fn legacy_lifecycle_wat(version: &str) -> String {
   format!(
-    r#"(component
-  (core module $impl_mod
-    (memory (export "memory") 1)
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
-    (func (export "init") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
-    (func (export "dispose") (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-  )
-  (core instance $impl_inst (instantiate $impl_mod))
-  (alias core export $impl_inst "memory" (core memory $memory))
-  (alias core export $impl_inst "realloc" (core func $realloc))
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc)))
-  (func $lifted_dispose (result (result (error string))) (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc)))
-  (instance $lifecycle_inst (export "init" (func $lifted_init)) (export "dispose" (func $lifted_dispose)))
-  (export "cordis:plugin/lifecycle@{version}" (instance $lifecycle_inst))
-)"#
+    r#"(component (core module $impl_mod (memory (export "memory") 1) (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096)) (func (export "init") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)) (func (export "dispose") (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) ) (core instance $impl_inst (instantiate $impl_mod)) (alias core export $impl_inst "memory" (core memory $memory)) (alias core export $impl_inst "realloc" (core func $realloc)) (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))) (func $lifted_dispose (result (result (error string))) (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))) (instance $lifecycle_inst (export "init" (func $lifted_init)) (export "dispose" (func $lifted_dispose))) (export "cordis:plugin/lifecycle@{version}" (instance $lifecycle_inst)) )"#
   )
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn loader_accepts_v1_byte_bus_and_rejects_legacy_or_mismatched_abis() {
@@ -311,36 +240,24 @@ async fn loader_accepts_v1_byte_bus_and_rejects_legacy_or_mismatched_abis() {
   let msg = err.to_string();
   assert!(msg.contains("cordis:plugin/events@0.2.0") || msg.contains("import") || msg.contains("ABI"), "unexpected error: {msg}");
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn strict_trust_policy_sidecar_inline_replay_and_e2e_v1_verification() {
-  let dir = TempDir::new("strict-trust");
-  let wasm = build_plugin(1);
-  let digest = blake3_hash(&wasm);
-  let wasm_path = dir.path().join("signed.wasm");
+  let (dir, wasm) = (TempDir::new("strict-trust"), build_plugin(1));
+  let (digest, wasm_path) = (blake3_hash(&wasm), dir.path().join("signed.wasm"));
   let sig_path = wasm_signature_sidecar_path(&wasm_path);
   std::fs::write(&wasm_path, &wasm).unwrap();
-
-  let trusted_kp = MlDsa65Keypair::generate().unwrap();
-  let untrusted_kp = MlDsa65Keypair::generate().unwrap();
-  let trusted_id = trusted_kp.public_key().key_id();
-  let loader = trusted_loader(&trusted_kp);
+  let (trusted_kp, untrusted_kp) = (MlDsa65Keypair::generate().unwrap(), MlDsa65Keypair::generate().unwrap());
+  let (trusted_id, loader) = (trusted_kp.public_key().key_id(), trusted_loader(&trusted_kp));
   assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
-
-  // Missing sidecar & unsigned in-memory rejected + ledger recorded
   assert!(matches!(compile_file(&loader, &wasm_path, CompileOptions::default()).await, Err(WasmHostError::MissingSignature { .. })));
   assert_eq!(loader.ledger_snapshot().iter().next().unwrap().kind, "wasm.rejected");
   assert!(matches!(compile_bytes(&loader, "inline-unsigned", wasm.clone(), CompileOptions::default()).await, Err(WasmHostError::UnsignedPluginRejected { .. })));
-
-  // Valid sidecar succeeds + BLAKE3 cache hit
   let env = sign_bytes(&trusted_kp, &wasm, Some("signed"));
   write_sidecar_sig(&wasm_path, &env);
   let c1 = compile_file(&loader, &wasm_path, CompileOptions::default()).await.unwrap();
   let c2 = compile_file(&loader, &wasm_path, CompileOptions::default()).await.unwrap();
   assert_eq!((c1.digest(), c1.signer_key_id(), c2.digest(), loader.cached_component_count()), (digest, Some(trusted_id), digest, 1));
-
-  // Untrusted key, tampered wasm, corrupt envelope, tampered signature
   write_sidecar_sig(&wasm_path, &sign_bytes(&untrusted_kp, &wasm, Some("signed")));
   assert!(matches!(compile_file(&loader, &wasm_path, CompileOptions::default()).await, Err(WasmHostError::UntrustedKey { .. })));
   write_sidecar_sig(&wasm_path, &env);
@@ -354,8 +271,6 @@ async fn strict_trust_policy_sidecar_inline_replay_and_e2e_v1_verification() {
   write_sidecar_sig(&wasm_path, &corrupt_sig(&env));
   assert!(matches!(compile_file(&loader, &wasm_path, CompileOptions::default()).await, Err(WasmHostError::InvalidSignature { .. })));
   assert!(loader.verify_ledger().is_ok() && loader.ledger_len() >= 6);
-
-  // Name binding on signed bytes + ledger rejections
   let env_a = sign_bytes(&trusted_kp, &wasm, Some("plugin-a"));
   assert!(compile_bytes(&loader, "plugin-a", wasm.clone(), opts_envelope(env_a.clone())).await.is_ok());
   let before = loader.ledger_len();
@@ -365,21 +280,15 @@ async fn strict_trust_policy_sidecar_inline_replay_and_e2e_v1_verification() {
   let unnamed = sign_bytes(&trusted_kp, &wasm, None);
   assert!(matches!(compile_bytes(&loader, "plugin-a", wasm.clone(), opts_envelope(unnamed)).await, Err(WasmHostError::PluginNameMismatch { ref expected, actual: None }) if expected == "plugin-a"));
   assert_eq!(loader.ledger_len(), before + 2);
-
-  // AllowUnsigned opt-out, BLAKE3 pin, ledger lifecycle, and inline signature still requiring trust
-  let dev_loader = default_loader();
-  let pin = WasmPluginManifest::new("pinned").with_expected_blake3(digest.to_hex());
+  let (dev_loader, pin) = (default_loader(), WasmPluginManifest::new("pinned").with_expected_blake3(digest.to_hex()));
   let compiled_v1 = compile_bytes(&dev_loader, "pinned", wasm.clone(), opts_manifest(pin.clone())).await.unwrap();
   assert!(matches!(compile_bytes(&dev_loader, "pinned", build_plugin(2), opts_manifest(pin)).await, Err(WasmHostError::DigestMismatch { .. })));
-  let ctx = Context::new();
-  let comp = dev_loader.into_component(compiled_v1, ComponentOptions::default()).unwrap();
+  let (ctx, comp) = (Context::new(), dev_loader.into_component(compiled_v1, ComponentOptions::default()).unwrap());
   let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let _ = fiber.dispose().await;
   let kinds: HashSet<String> = dev_loader.ledger_snapshot().iter().map(|e| e.kind.clone()).collect();
   assert!(kinds.contains("wasm.load.unsigned") && kinds.contains("wasm.rejected") && kinds.contains("wasm.unload"));
-
-  // Inline manifest signature requires trusted key even under AllowUnsigned & rejects cross-manifest replay
   let base_m = WasmPluginManifest::new("least-priv").with_inject(["logger"]).with_allowed_events(["status.ping"]).with_fs_root("sandbox");
   let signed_m = with_inline_sig(&trusted_kp, &wasm, base_m);
   assert!(matches!(compile_bytes(&dev_loader, &signed_m.name, wasm.clone(), opts_manifest(signed_m.clone())).await, Err(WasmHostError::UntrustedKey { .. })));
@@ -394,11 +303,8 @@ async fn strict_trust_policy_sidecar_inline_replay_and_e2e_v1_verification() {
   escalated.allowed_env.insert("AWS_SECRET_ACCESS_KEY".into());
   assert!(matches!(compile_bytes(&loader, &escalated.name, wasm.clone(), opts_manifest(escalated.clone())).await, Err(WasmHostError::IntegrityMismatch { .. })));
   assert!(matches!(compile_file(&loader, &wasm_path, opts_manifest(escalated)).await, Err(WasmHostError::IntegrityMismatch { .. })));
-
-  // Real compiled e2e_guest wasm32-wasip2 artifact under Strict ML-DSA-65 + BLAKE3 pin
   let e2e_bytes = std::fs::read(common::compiled_e2e_guest_wasm()).unwrap();
-  let e2e_digest = blake3_hash(&e2e_bytes);
-  let e2e_path = dir.path().join("e2e_v1.wasm");
+  let (e2e_digest, e2e_path) = (blake3_hash(&e2e_bytes), dir.path().join("e2e_v1.wasm"));
   std::fs::write(&e2e_path, &e2e_bytes).unwrap();
   assert!(matches!(compile_file(&loader, &e2e_path, CompileOptions::default()).await, Err(WasmHostError::MissingSignature { .. })));
   write_sidecar_sig(&e2e_path, &sign_bytes(&trusted_kp, &e2e_bytes, Some("e2e_v1")));
@@ -407,27 +313,16 @@ async fn strict_trust_policy_sidecar_inline_replay_and_e2e_v1_verification() {
   assert_eq!((c_e2e.abi_version(), c_e2e.digest(), c_e2e.signer_key_id()), (WasmPluginAbiVersion::V1_0_0, e2e_digest, Some(trusted_id)));
   assert!(matches!(compile_file(&loader, &e2e_path, opts_manifest(WasmPluginManifest::new("e2e_v1").with_expected_blake3("0".repeat(64)))).await, Err(WasmHostError::DigestMismatch { .. })));
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn manifest_compile_name_fallback_skip_if_digest_and_into_component_trust() {
-  let dir = TempDir::new("manifest-file-strict");
-  let wasm = build_plugin(10);
-  let digest = blake3_hash(&wasm);
-  let wasm_path = dir.path().join("stem-fallback.wasm");
+  let (dir, wasm) = (TempDir::new("manifest-file-strict"), build_plugin(10));
+  let (digest, wasm_path) = (blake3_hash(&wasm), dir.path().join("stem-fallback.wasm"));
   let sig_path = wasm_signature_sidecar_path(&wasm_path);
   std::fs::write(&wasm_path, &wasm).unwrap();
-
-  let kp = MlDsa65Keypair::generate().unwrap();
-  let other_kp = MlDsa65Keypair::generate().unwrap();
-  let key_id = kp.public_key().key_id();
-  let loader = trusted_loader(&kp).with_module_root(dir.path());
-  let dev_loader = default_loader();
-
-  // Invalid file extensions, native addons, bad magic, wrong pin, missing/corrupt sidecar
-  let blank_m = WasmPluginManifest::new("   ").with_expected_blake3(digest.to_hex());
-  let txt_path = dir.path().join("not-wasm.txt");
-  let native_path = dir.path().join("addon.node");
+  let (kp, other_kp) = (MlDsa65Keypair::generate().unwrap(), MlDsa65Keypair::generate().unwrap());
+  let (key_id, loader, dev_loader) = (kp.public_key().key_id(), trusted_loader(&kp).with_module_root(dir.path()), default_loader());
+  let (blank_m, txt_path, native_path) = (WasmPluginManifest::new("   ").with_expected_blake3(digest.to_hex()), dir.path().join("not-wasm.txt"), dir.path().join("addon.node"));
   let bad_magic = dir.path().join("bad-magic.wasm");
   std::fs::write(&txt_path, &wasm).unwrap();
   std::fs::write(&native_path, b"fake-native").unwrap();
@@ -442,8 +337,6 @@ async fn manifest_compile_name_fallback_skip_if_digest_and_into_component_trust(
   assert!(matches!(compile_file(&loader, &wasm_path, opts_manifest(blank_m.clone())).await, Err(WasmHostError::MissingSignature { .. })));
   std::fs::write(&sig_path, b"corrupt-postcard").unwrap();
   assert!(matches!(compile_file(&loader, &wasm_path, opts_manifest(blank_m.clone())).await, Err(WasmHostError::InvalidSignatureEnvelope { .. })));
-
-  // Unbound sidecar fails name binding; bound sidecar succeeds with stem fallback & skip_if_digest
   write_sidecar_sig(&wasm_path, &sign_bytes(&kp, &wasm, None));
   assert!(
     matches!(compile_file(&loader, &wasm_path, opts_manifest(WasmPluginManifest::new("my-plugin"))).await, Err(WasmHostError::PluginNameMismatch { ref expected, actual: None }) if expected == "my-plugin")
@@ -453,8 +346,6 @@ async fn manifest_compile_name_fallback_skip_if_digest_and_into_component_trust(
   let c_file = compile_file(&loader, &wasm_path, opts_manifest(blank_m.clone())).await.unwrap();
   assert_eq!((c_file.name(), c_file.digest(), c_file.signer_key_id()), ("stem-fallback", digest, Some(key_id)));
   assert!(loader.compile(WasmSource::File(wasm_path.clone()), CompileOptions { manifest: Some(blank_m.clone()), skip_if_digest: Some(digest), ..Default::default() }).await.unwrap().is_none());
-
-  // Revoked/tampered sidecar rejected even on skip_if_digest
   let untrusted_loader = trusted_loader(&other_kp).with_module_root(dir.path());
   assert!(matches!(
     untrusted_loader.compile(WasmSource::File(wasm_path.clone()), CompileOptions { manifest: Some(blank_m.clone()), skip_if_digest: Some(digest), ..Default::default() }).await,
@@ -465,8 +356,6 @@ async fn manifest_compile_name_fallback_skip_if_digest_and_into_component_trust(
     loader.compile(WasmSource::File(wasm_path.clone()), CompileOptions { manifest: Some(blank_m.clone()), skip_if_digest: Some(digest), ..Default::default() }).await,
     Err(WasmHostError::InvalidSignature { .. })
   ));
-
-  // Inline signed blank manifest -> file uses stem, bytes uses "wasm-plugin"
   std::fs::remove_file(&sig_path).unwrap();
   assert!(
     matches!(compile_bytes(&loader, &blank_m.name, wasm.clone(), opts_manifest(blank_m.clone())).await, Err(WasmHostError::UnsignedPluginRejected { ref plugin_name }) if plugin_name == "wasm-plugin")
@@ -477,8 +366,6 @@ async fn manifest_compile_name_fallback_skip_if_digest_and_into_component_trust(
   assert_eq!((c_bytes.name(), c_bytes.signer_key_id()), ("wasm-plugin", Some(key_id)));
   let c_dev = compile_bytes(&dev_loader, blank_m.name.clone(), wasm.clone(), opts_manifest(blank_m)).await.unwrap();
   assert_eq!((c_dev.name(), c_dev.signer_key_id()), ("wasm-plugin", None));
-
-  // into_component trust, expected_blake3 pinning, policy override enforcement & cross-loader trust isolation
   let d2 = blake3_hash(&build_plugin(82));
   let bad_pin = with_inline_sig(&kp, &wasm, WasmPluginManifest::new("pin-test").with_expected_blake3(d2.to_hex()));
   assert!(matches!(loader.into_component(c_file.clone(), comp_opts_manifest(bad_pin, None)), Err(WasmHostError::DigestMismatch { expected, actual }) if expected == d2 && actual == digest));
@@ -486,7 +373,6 @@ async fn manifest_compile_name_fallback_skip_if_digest_and_into_component_trust(
     dev_loader.into_component(c_dev.clone(), comp_opts_manifest(WasmPluginManifest::new("pin-dev").with_expected_blake3(d2.to_hex()), None)),
     Err(WasmHostError::DigestMismatch { .. })
   ));
-
   let ov = WasmPluginManifest::new("trust-test").with_inject(["kv"]).with_allowed_events(["evt.a"]);
   assert!(matches!(loader.into_component(c_file.clone(), comp_opts_manifest(ov.clone(), None)), Err(WasmHostError::UnsignedPluginRejected { ref plugin_name }) if plugin_name == "trust-test"));
   assert!(matches!(loader.into_component(c_dev.clone(), comp_opts_manifest(WasmPluginManifest::new(""), None)), Err(WasmHostError::UnsignedPluginRejected { .. })));
@@ -498,7 +384,6 @@ async fn manifest_compile_name_fallback_skip_if_digest_and_into_component_trust(
     loader.into_component(c_file.clone(), comp_opts_manifest(with_inline_sig(&other_kp, &wasm, ov.clone()), None)),
     Err(WasmHostError::UntrustedKey { .. } | WasmHostError::IntegrityMismatch { .. })
   ));
-
   let plain_pin = WasmPluginManifest::new("stem-fallback").with_expected_blake3(digest.to_hex());
   assert!(loader.into_component(c_file.clone(), comp_opts_manifest(plain_pin, None)).is_ok());
   let valid_ov = with_inline_sig(&kp, &wasm, ov);
@@ -507,7 +392,6 @@ async fn manifest_compile_name_fallback_skip_if_digest_and_into_component_trust(
   assert!(matches!(untrusted_loader.into_component(c_file, comp_opts_manifest(valid_ov, None)), Err(WasmHostError::UntrustedKey { .. })));
   assert!(loader.verify_ledger().is_ok());
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 fn sign_with_window(
   sk: &cordis_integrity::MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>,
@@ -515,15 +399,12 @@ fn sign_with_window(
   let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before, expires_at };
   cordis_integrity::SignedEnvelope::sign_deterministic(sk, WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT).unwrap()
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn signature_validity_windows_and_trust_gated_passthrough_fallback() {
   let kp = MlDsa65Keypair::from_seed(&[0x77u8; ML_DSA_65_SEED_LEN]);
   let wasm = common::build_static_plugin_wasm(b"win-plugin", b"ok");
-  let digest = blake3_hash(&wasm);
-  let store = TrustStore::new().with_key(kp.public_key().clone());
-
+  let (digest, store) = (blake3_hash(&wasm), TrustStore::new().with_key(kp.public_key().clone()));
   let env = sign_with_window(kp.secret_key(), &wasm, Some("win-plugin".into()), None, Some(1_000), Some(2_000));
   assert_eq!(decode_wasm_envelope(&encode_wasm_envelope(&env).unwrap()).unwrap(), env);
   for t in [1_000, 1_500, 2_000] {
@@ -531,13 +412,11 @@ async fn signature_validity_windows_and_trust_gated_passthrough_fallback() {
   }
   assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-plugin"), None, 999), Err(WasmHostError::SignatureNotYetValid { not_before: 1_000, now: 999, .. })));
   assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-plugin"), None, 2_001), Err(WasmHostError::SignatureExpired { expires_at: 2_000, now: 2_001, .. })));
-
   let mut w_store = TrustStore::new();
   w_store.insert_with_window(kp.public_key().clone(), Some(1_200), Some(1_800)).unwrap();
   verify_wasm_envelope_with_digest_at(&w_store, digest, &env, Some("win-plugin"), None, 1_500).unwrap();
   assert!(matches!(verify_wasm_envelope_with_digest_at(&w_store, digest, &env, Some("win-plugin"), None, 1_199), Err(WasmHostError::SignatureNotYetValid { not_before: 1_200, .. })));
   assert!(matches!(verify_wasm_envelope_with_digest_at(&w_store, digest, &env, Some("win-plugin"), None, 1_801), Err(WasmHostError::SignatureExpired { expires_at: 1_800, .. })));
-
   let mut t_exp = env.clone();
   t_exp.body.expires_at = Some(9_999);
   assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &t_exp, Some("win-plugin"), None, 1_500), Err(WasmHostError::InvalidSignature { .. })));
@@ -549,18 +428,13 @@ async fn signature_validity_windows_and_trust_gated_passthrough_fallback() {
   t_inv.body.expires_at = Some(2_000);
   assert!(matches!(decode_wasm_envelope(&encode_wasm_envelope(&t_inv).unwrap()), Err(WasmHostError::InvalidSignatureEnvelope { ref reason }) if reason.contains("inverted")));
   assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &t_inv, Some("win-plugin"), None, 2_500), Err(WasmHostError::InvalidSignatureEnvelope { .. })));
-
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
-  let future_ts = u64::MAX - 10;
+  let (loader, future_ts) = (WasmPluginLoader::with_defaults().unwrap().with_trust_store(store), u64::MAX - 10);
   let exp_env = sign_with_window(kp.secret_key(), &wasm, Some("exp".into()), None, Some(1), Some(2));
   let fut_env = sign_with_window(kp.secret_key(), &wasm, Some("fut".into()), None, Some(future_ts), None);
   assert!(matches!(compile_bytes(&loader, "exp", wasm.clone(), opts_envelope(exp_env)).await, Err(WasmHostError::SignatureExpired { expires_at: 2, .. })));
   assert!(matches!(compile_bytes(&loader, "fut", wasm.clone(), opts_envelope(fut_env)).await, Err(WasmHostError::SignatureNotYetValid { not_before, .. }) if not_before == future_ts));
   assert!(loader.ledger_len() >= 2);
-
-  // TrustGatedPassthrough fallback for expired/future signature & key windows
-  let fallback = WasmCapabilitySet::deny_all().with_allowed_inject(["safe"]);
-  let base_m = WasmPluginManifest::new("windowed-pt").with_inject(["safe", "privileged"]);
+  let (fallback, base_m) = (WasmCapabilitySet::deny_all().with_allowed_inject(["safe"]), WasmPluginManifest::new("windowed-pt").with_inject(["safe", "privileged"]));
   let pt_loader = |ts: TrustStore| default_loader().with_trust_store(ts).with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback: fallback.clone() });
   let active_pt = pt_loader(TrustStore::new().with_key(kp.public_key().clone()));
   for (nb, exp, is_exp) in [(Some(1), Some(2), true), (Some(future_ts), None, false)] {
@@ -589,14 +463,12 @@ async fn signature_validity_windows_and_trust_gated_passthrough_fallback() {
     });
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn trust_store_dir_loading_and_wire_sdk_types() {
   use cordis_package_sdk::services::http::{HttpStreamReadRequest, HttpStreamWriteResponse};
   use cordis_package_sdk::services::logger::{LogEntry, LogLevel};
   use cordis_package_sdk::services::server::HttpStreamChunkRequest;
-
   let temp = TempDir::new("trust-dir-ext");
   let dir = temp.path();
   let (kp1, kp2, kp3) = (MlDsa65Keypair::from_seed(&[0x11u8; ML_DSA_65_SEED_LEN]), MlDsa65Keypair::from_seed(&[0x22u8; ML_DSA_65_SEED_LEN]), MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]));
@@ -613,15 +485,12 @@ fn trust_store_dir_loading_and_wire_sdk_types() {
   std::fs::write(&custom, kp2.public_key().to_bytes()).unwrap();
   assert_eq!(cordis_package_wasm::load_trust_store_from_path(&custom).unwrap().len(), 1);
   assert_eq!(cordis_package_wasm::load_trust_store_from_path(&dir.join("release.trust.postcard")).unwrap().len(), 1);
-
-  // Empty config, deny-by-default WASI defaults, HTTP u32 wire framing, LogLevel discriminants & LogEntry builders
   let cfg = WasmPluginConfig::empty();
   assert!(cfg.as_bytes().is_empty());
   for profile in [WasmResourceProfile::Minimal, WasmResourceProfile::Standard, WasmResourceProfile::Polyglot] {
     let lim = WasmResourceLimits::from_profile(profile);
     assert!(!lim.wasi_allow_stdout && !lim.wasi_allow_stderr && !lim.wasi_allow_env && !lim.wasi_allow_args && !lim.wasi_allow_wall_clock && !lim.wasi_allow_monotonic_clock);
   }
-
   for max_bytes in [None, Some(0), Some(64), Some(65_536), Some(u32::MAX)] {
     let req = HttpStreamReadRequest { stream_id: 42, max_bytes };
     let bytes = encode_postcard(&req).unwrap();
@@ -646,7 +515,6 @@ fn trust_store_dir_loading_and_wire_sdk_types() {
     assert_eq!(decode_postcard::<LogEntry>(&encode_postcard(&entry).unwrap()).unwrap(), entry);
   }
 }
-
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[test]
 fn safe_open_confinement_symlinks_fifo_and_modes() {
@@ -657,13 +525,10 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
   use std::os::unix::fs::PermissionsExt;
   use std::path::Path;
   use std::process::Command;
-
   let dir = TempDir::new("safe-open-unit");
   let nested = dir.path().join("a/b/c");
-  let nested_dir = create_dir_all_nofollow(&nested, Some(0o700)).unwrap();
-  let file_path = nested.join("payload.bin");
+  let (nested_dir, file_path) = (create_dir_all_nofollow(&nested, Some(0o700)).unwrap(), nested.join("payload.bin"));
   open_file_nofollow(&file_path, SafeOpenOptions::write_create_new()).unwrap().write_all(b"hello-safe-open").unwrap();
-
   for mut f in [
     open_file_nofollow_in_dir(&nested_dir, Path::new("payload.bin"), SafeOpenOptions::read_only()).unwrap(),
     open_file_nofollow_in(&nested, Path::new("payload.bin"), SafeOpenOptions::read_only()).unwrap(),
@@ -674,9 +539,7 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
   }
   let reopened = open_dir_nofollow(&nested).unwrap();
   assert_eq!(open_file_nofollow_in_dir(&reopened, Path::new("../c/payload.bin"), SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-
-  let link_path = nested.join("link.bin");
-  let dir_link = dir.path().join("link-dir");
+  let (link_path, dir_link) = (nested.join("link.bin"), dir.path().join("link-dir"));
   symlink(&file_path, &link_path).unwrap();
   symlink(&nested, &dir_link).unwrap();
   let assert_nofollow_err = |err: io::Error| {
@@ -686,7 +549,6 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
   assert_nofollow_err(open_file_nofollow_in_dir(&reopened, Path::new("link.bin"), SafeOpenOptions::read_only()).unwrap_err());
   assert_nofollow_err(open_dir_nofollow(&dir_link).unwrap_err());
   assert_nofollow_err(open_file_nofollow(&dir_link.join("payload.bin"), SafeOpenOptions::read_only()).unwrap_err());
-
   for abs in [Path::new("/etc/passwd"), file_path.as_path()] {
     assert_eq!(open_file_nofollow_in(&nested, abs, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert_eq!(open_file_nofollow_in_dir(&reopened, abs, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
@@ -697,8 +559,6 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
     assert_eq!(open_file_nofollow_in_dir(&reopened, bad, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert_eq!(open_file_leaf_nofollow(&nested.join(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
   }
-
-  // FIFO & directory rejected across all file open helpers
   let fifo = nested.join("pipe.fifo");
   assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
   let sub_dir = nested.join("subdir");
@@ -709,7 +569,6 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
     assert_eq!(open_file_nofollow_in_dir(&reopened, rel, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert_eq!(open_file_leaf_nofollow(p, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
   }
-
   let real_target = dir.path().join("real-target");
   std::fs::create_dir(&real_target).unwrap();
   std::fs::write(real_target.join("secret.txt"), b"secret").unwrap();
@@ -718,21 +577,16 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
   assert_nofollow_err(open_file_nofollow(&nested_dir_link.join("secret.txt"), SafeOpenOptions::read_only()).unwrap_err());
   assert_nofollow_err(open_file_nofollow_in(&nested, Path::new("sub-link/secret.txt"), SafeOpenOptions::read_only()).unwrap_err());
   assert_nofollow_err(open_file_nofollow_in_dir(&reopened, Path::new("sub-link/secret.txt"), SafeOpenOptions::read_only()).unwrap_err());
-
-  // append_create + with_mode
   let log_path = nested.join("append.log");
   open_file_nofollow(&log_path, SafeOpenOptions::append_create().with_mode(0o600)).unwrap().write_all(b"line1\n").unwrap();
   assert_eq!(std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777, 0o600);
   open_file_nofollow(&log_path, SafeOpenOptions::append_create()).unwrap().write_all(b"line2\n").unwrap();
   assert_eq!(std::fs::read(&log_path).unwrap(), b"line1\nline2\n");
-
-  // leaf_nofollow allows ancestor symlink, rejects leaf symlink; create_dir_all_leaf_nofollow checks
   let mut via_anc = Vec::new();
   open_file_leaf_nofollow(&dir_link.join("payload.bin"), SafeOpenOptions::read_only()).unwrap().read_to_end(&mut via_anc).unwrap();
   assert_eq!(via_anc, b"hello-safe-open");
   assert_nofollow_err(open_file_leaf_nofollow(&link_path, SafeOpenOptions::read_only()).unwrap_err());
   assert_nofollow_err(open_file_leaf_nofollow(&dir_link.join("link.bin"), SafeOpenOptions::read_only()).unwrap_err());
-
   let _cap = create_dir_all_leaf_nofollow(&dir_link.join("new-sub/deep"), Some(0o700)).unwrap();
   assert!(nested.join("new-sub/deep").is_dir());
   assert_nofollow_err(create_dir_all_leaf_nofollow(&dir_link, None).unwrap_err());
@@ -744,13 +598,10 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
   assert_eq!(create_dir_all_leaf_nofollow(&nested.join("missing/../escape"), None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
   assert!(matches!(create_dir_all_leaf_nofollow(&file_path, None).unwrap_err().kind(), io::ErrorKind::NotADirectory | io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidInput));
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
-  // 1. Profile presets, parsing, display, serde, and loader initialization
-  let minimal = WasmResourceLimits::from_profile(WasmResourceProfile::Minimal);
-  let standard = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  let (minimal, standard) = (WasmResourceLimits::from_profile(WasmResourceProfile::Minimal), WasmResourceLimits::from_profile(WasmResourceProfile::Standard));
   let polyglot = WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot);
   assert_eq!(minimal, WasmResourceLimits::default());
   assert_eq!((minimal.max_memory_bytes, minimal.max_wasm_module_bytes, minimal.init_fuel, minimal.initial_fuel), (16 << 20, 32 << 20, Some(10_000_000), Some(10_000_000)));
@@ -773,8 +624,6 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
       (None, DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, DEFAULT_MAX_OPEN_HTTP_STREAMS)
     );
   }
-
-  // 2. Manifest limits tightening, clamping, zero rejection, prewarm/min_idle & init_fuel fallback
   let ceiling = WasmResourceLimits {
     max_memory_bytes: 16 << 20,
     max_table_elements: 2_000,
@@ -827,8 +676,6 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
   ] {
     assert!(matches!(ceiling.apply_manifest_limits(&bad), Err(WasmHostError::InvalidManifest(_))));
   }
-
-  // Effective init_fuel clamping & manifest canonical digest sensitivity
   let host_fb = WasmResourceLimits { init_fuel: None, initial_fuel: Some(5_000_000), ..Default::default() };
   let fb_loader = WasmPluginLoader::new(host_fb.clone()).unwrap();
   let poly_m = WasmPluginManifest::new("p").with_profile(WasmResourceProfile::Polyglot).with_limits(WasmManifestLimits { init_fuel: Some(900_000_000), ..Default::default() });
@@ -845,8 +692,6 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
   let mut mut_f = poly_m.clone();
   mut_f.limits.as_mut().unwrap().init_fuel = Some(123_456);
   assert_ne!(d_poly, manifest_canonical_digest(&mut_f));
-
-  // HTTP timeout/stream quotas & caller context propagation
   let kept = WasmResourceLimits { max_outbound_http_timeout_ms: 5_000, max_open_http_streams: 2, ..Default::default() }.clamp_to(&ceiling);
   let p_ctx = WasmRpcCallerContext::for_plugin(42, Arc::new(HashSet::new()), &kept);
   assert_eq!((p_ctx.max_outbound_http_timeout_ms(), p_ctx.max_open_http_streams()), (5_000, 2));
@@ -854,8 +699,6 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
     (WasmRpcCallerContext::host().max_outbound_http_timeout_ms(), WasmRpcCallerContext::host().max_open_http_streams()),
     (DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, DEFAULT_MAX_OPEN_HTTP_STREAMS)
   );
-
-  // 3. Manifest postcard roundtrip, reserved provides, WASI policy validation & clamping
   let m = WasmPluginManifest::new("roundtrip")
     .with_inject(["logger"])
     .with_allowed_events(["app:ready"])
@@ -881,7 +724,6 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
   ] {
     assert!(matches!(WasmPluginManifest::new("bad").with_allowed_provides([reserved]).validate(), Err(WasmHostError::InvalidManifest(_))));
   }
-
   for bad_wasi in [
     WasmWasiPolicy::bounded_logger().with_max_stdio_line_bytes(0),
     WasmWasiPolicy::bounded_logger().with_max_stdio_buffer_bytes(0),
@@ -954,15 +796,12 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
     .collect();
   sorted_keys.sort();
   assert_eq!(sorted_keys, vec!["alpha", "bravo"]);
-
-  // 4. Deny unknown fields on WasmPluginManifest & WasmArtifactSignatureBody
   use serde::Deserialize;
   use serde::de::value::{Error as ValueDeError, MapDeserializer};
   assert_eq!(WasmPluginManifest::deserialize(MapDeserializer::<_, ValueDeError>::new([("name", "strict-ok")].into_iter())).unwrap().name, "strict-ok");
   assert!(WasmPluginManifest::deserialize(MapDeserializer::<_, ValueDeError>::new([("name", "bad"), ("unknown_capability", "all")].into_iter())).unwrap_err().to_string().contains("unknown field"));
   assert!(WasmArtifactSignatureBody::deserialize(MapDeserializer::<_, ValueDeError>::new([("unexpected_sig_field", "x")].into_iter())).unwrap_err().to_string().contains("unknown field"));
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn config_entry_validation_and_sidecar_confinement() {
@@ -985,7 +824,6 @@ fn config_entry_validation_and_sidecar_confinement() {
       })),
     )
     .unwrap();
-
   let strict = WasmConfigSchema::new().with_strict(true).with_field("api_key", WasmConfigFieldType::String, true).with_field("retries", WasmConfigFieldType::Int, false).with_field(
     "nested",
     WasmConfigFieldType::Object,
@@ -995,8 +833,6 @@ fn config_entry_validation_and_sidecar_confinement() {
   for bad in [cfg_val!({}), cfg_val!({ "api_key" => null }), cfg_val!({ "api_key" => "ok", "unknown" => true }), cfg_val!({ "api_key" => "s", "retries" => "nope" }), cfg_val!("not-an-object")] {
     assert!(matches!(strict.validate_config_value("p", Some(&bad)), Err(WasmHostError::InvalidManifest(_))));
   }
-
-  // Sidecar discovery precedence, confined loading, oversized & non-regular rejection
   let temp = TempDir::new("sidecar-all");
   let base = temp.path().join("workspace");
   let nested = base.join("plugins");
@@ -1008,7 +844,6 @@ fn config_entry_validation_and_sidecar_confinement() {
       && load_wasm_sidecar_manifest(&wasm).unwrap().is_none()
       && load_wasm_sidecar_manifest_confined(&wasm, Some(&base), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).unwrap().is_none()
   );
-
   let alt = nested.join("demo.manifest.postcard");
   std::fs::write(&alt, encode_postcard(&WasmPluginManifest::new("from-alt")).unwrap()).unwrap();
   assert_eq!(load_wasm_sidecar_manifest_confined(&wasm, Some(&base), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).unwrap().unwrap().1.name, "from-alt");
@@ -1016,7 +851,6 @@ fn config_entry_validation_and_sidecar_confinement() {
   std::fs::write(&direct, encode_postcard(&WasmPluginManifest::new("from-direct")).unwrap()).unwrap();
   assert_eq!(find_wasm_sidecar_manifest(&wasm), Some(direct.clone()));
   assert_eq!(load_wasm_sidecar_manifest_confined(&PathBuf::from("plugins/demo.wasm"), Some(&base), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).unwrap().unwrap().1.name, "from-direct");
-
   std::fs::write(&direct, vec![0xAA; 65]).unwrap();
   assert!(matches!(load_wasm_sidecar_manifest_confined(&wasm, Some(&base), 64), Err(WasmHostError::FileTooLarge { actual_bytes: 65, max_bytes: 64, .. })));
   std::fs::write(&direct, vec![0xBB; DEFAULT_MAX_SIDECAR_MANIFEST_BYTES + 1]).unwrap();
@@ -1024,13 +858,11 @@ fn config_entry_validation_and_sidecar_confinement() {
   assert!(matches!(load_wasm_sidecar_manifest(&wasm), Err(WasmHostError::FileTooLarge { .. })));
   std::fs::write(&direct, b"bad-postcard").unwrap();
   assert!(matches!(load_wasm_sidecar_manifest(&wasm), Err(WasmHostError::InvalidManifest(_))));
-
   let dir_wasm = base.join("dir.wasm");
   std::fs::write(&dir_wasm, b"\0asm\x0d\x00\x01\x00").unwrap();
   std::fs::create_dir_all(base.join("dir.wasm.postcard")).unwrap();
   assert!(matches!(load_wasm_sidecar_manifest_confined(&dir_wasm, Some(&base), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::InvalidManifest(ref m)) if m.contains("regular file")));
   assert!(matches!(load_wasm_sidecar_manifest(&dir_wasm), Err(WasmHostError::InvalidManifest(ref m)) if m.contains("regular file")));
-
   #[cfg(unix)]
   {
     use cordis_package_wasm::manifest::read_regular_file_bounded_io;
@@ -1054,13 +886,10 @@ fn config_entry_validation_and_sidecar_confinement() {
     assert!(matches!(read_regular_file_bounded_io(&base.join("sym.wasm.postcard"), 1024), Err(WasmHostError::Io { .. })));
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn runtime_enforces_sibling_isolation_config_schema_init_fuel_table_and_instances() {
-  // 1. Sibling plugin capability & payload isolation
-  let loader = default_loader().with_allowed_inject(["svc_a", "svc_b"]).with_allowed_events(["a:ping"]);
-  let ctx = Context::new();
+  let (loader, ctx) = (default_loader().with_allowed_inject(["svc_a", "svc_b"]).with_allowed_events(["a:ping"]), Context::new());
   for svc in ["svc_a", "svc_b"] {
     ctx.provide_named(svc, Arc::new(WasmRpcService::new_sync(svc, |_, p| Ok(p)))).unwrap();
   }
@@ -1080,8 +909,6 @@ async fn runtime_enforces_sibling_isolation_config_schema_init_fuel_table_and_in
     assert_eq!(f.state(), expected);
     let _ = f.dispose().await;
   }
-
-  // 2. Direct embedder config schema enforcement (ConfigValue + Vec<WasmConfigEntry>)
   let wasm = common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev: 42 }).unwrap(), b"ok");
   let compiled = compile_bytes(&loader, "direct-schema", wasm, CompileOptions::default()).await.unwrap();
   let schema_m = WasmPluginManifest::new("direct-schema").with_config_schema(WasmConfigSchema::new().with_strict(true).with_field("token", WasmConfigFieldType::String, true).with_field(
@@ -1108,8 +935,6 @@ async fn runtime_enforces_sibling_isolation_config_schema_init_fuel_table_and_in
     assert_eq!(obs.latest_handle().unwrap().call_service_bytes("s", "m", &[]).await.unwrap(), b"ok");
     let _ = f.dispose().await;
   }
-
-  // 3. Separate init_fuel vs initial_fuel & host fallback clamping
   let heavy_wasm = common::compile_plugin(
     "heavy init",
     common::PluginSpec {
@@ -1123,7 +948,6 @@ async fn runtime_enforces_sibling_isolation_config_schema_init_fuel_table_and_in
   let ev_err = h.call_event_bytes("ping", &[]).await.unwrap_err();
   assert_eq!(ev_err.trap_kind(), Some(&WasmTrapKind::OutOfFuel { budget: Some(5_000) }));
   f.dispose().await.unwrap();
-
   let fb_loader = permissive_loader(WasmResourceLimits { init_fuel: None, initial_fuel: Some(5_000), epoch_deadline: None, epoch_tick_interval: None, ..Default::default() });
   let c_fb = compile_bytes(&fb_loader, "heavy-fb", heavy_wasm, CompileOptions::default()).await.unwrap();
   for m in [
@@ -1133,8 +957,6 @@ async fn runtime_enforces_sibling_isolation_config_schema_init_fuel_table_and_in
     let (_, snap) = mount_with_manifest(&ctx, &fb_loader, c_fb.clone(), m, WasmPluginConfig::empty(), None).await;
     assert!(matches!(snap, FiberSnapshot::Failed { ref reason } if reason.contains("out of fuel") && reason.contains("5000")), "got: {snap:?}");
   }
-
-  // 4. Wasmtime runtime max_table_elements & max_instances enforcement (pooling & on-demand)
   let tbl_wasm = common::compile_plugin(
     "table grow",
     common::PluginSpec {
@@ -1144,29 +966,16 @@ async fn runtime_enforces_sibling_isolation_config_schema_init_fuel_table_and_in
     },
   );
   let multi_wat = format!(
-    r#"(component
-  (core module $h (func (export "p") (result i32) (i32.const 7)))
-  (core module $m (memory (export "memory") 1) (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
-    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
-    (func (export "dispose")))
-  (core instance $h1 (instantiate $h)) (core instance $h2 (instantiate $h)) (core instance $h3 (instantiate $h))
-  (core instance $impl_inst (instantiate $m))
-  (alias core export $impl_inst "memory" (core memory $memory)) (alias core export $impl_inst "realloc" (core func $realloc))
-  {}
-)"#,
+    r#"(component (core module $h (func (export "p") (result i32) (i32.const 7))) (core module $m (memory (export "memory") 1) (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096)) (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)) (func (export "dispose"))) (core instance $h1 (instantiate $h)) (core instance $h2 (instantiate $h)) (core instance $h3 (instantiate $h)) (core instance $impl_inst (instantiate $m)) (alias core export $impl_inst "memory" (core memory $memory)) (alias core export $impl_inst "realloc" (core func $realloc)) {} )"#,
     common::GUEST_LIFTS_AND_EXPORT_WAT
   );
   let multi_wasm = wat::parse_str(&multi_wat).unwrap();
-
   for pooling in [true, false] {
     let tl = permissive_loader(WasmResourceLimits { max_table_elements: 16, enable_pooling_allocator: pooling, ..Default::default() });
     let (f, h, _) = mount_active(&ctx, &tl, "tbl", tbl_wasm.clone(), Inject::empty(), None, None).await;
     assert_eq!(i32::from_le_bytes(h.call_service_bytes("t", "g", &4u32.to_le_bytes()).await.unwrap().as_slice().try_into().unwrap()), 1);
     assert!(h.call_service_bytes("t", "g", &32u32.to_le_bytes()).await.unwrap_err().is_wasmtime());
     f.dispose().await.unwrap();
-
     let tight = permissive_loader(WasmResourceLimits { max_instances: 2, enable_pooling_allocator: pooling, ..Default::default() });
     match compile_bytes(&tight, "mi-tight", multi_wasm.clone(), CompileOptions::default()).await {
       Err(e) => assert!(pooling && e.is_wasmtime() && e.to_string().contains("instance")),
@@ -1181,7 +990,6 @@ async fn runtime_enforces_sibling_isolation_config_schema_init_fuel_table_and_in
     f_w.dispose().await.unwrap();
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn loader_enforces_wasm_plugin_key_role_end_to_end() {
@@ -1189,17 +997,12 @@ async fn loader_enforces_wasm_plugin_key_role_end_to_end() {
   let wasm_kp = MlDsa65Keypair::from_seed(&[0x61u8; ML_DSA_65_SEED_LEN]);
   let root_kp = MlDsa65Keypair::from_seed(&[0x62u8; ML_DSA_65_SEED_LEN]);
   let cp_kp = MlDsa65Keypair::from_seed(&[0x63u8; ML_DSA_65_SEED_LEN]);
-
   let mut store = TrustStore::new();
   store.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
   store.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
   store.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
-
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
-
-  let wasm_env = sign_bytes(&wasm_kp, &wasm, Some("role-e2e"));
+  let (loader, wasm_env) = (WasmPluginLoader::with_defaults().unwrap().with_trust_store(store), sign_bytes(&wasm_kp, &wasm, Some("role-e2e")));
   assert!(compile_bytes(&loader, "role-e2e", wasm.clone(), opts_envelope(wasm_env)).await.is_ok());
-
   for (kp, expected_actual) in [(&root_kp, KeyRoles::ROOT), (&cp_kp, KeyRoles::CHECKPOINT)] {
     let env = sign_bytes(kp, &wasm, Some("role-e2e"));
     let err = compile_bytes(&loader, "role-e2e", wasm.clone(), opts_envelope(env)).await.err().unwrap();
@@ -1210,7 +1013,6 @@ async fn loader_enforces_wasm_plugin_key_role_end_to_end() {
     ));
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn manifest_bound_signature_fails_closed_when_manifest_missing() {
@@ -1219,12 +1021,9 @@ async fn manifest_bound_signature_fails_closed_when_manifest_missing() {
   let kp = MlDsa65Keypair::from_seed(&[0x71u8; ML_DSA_65_SEED_LEN]);
   let mut store = TrustStore::new();
   store.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
-
   let manifest = WasmPluginManifest::new("bound-plugin").with_allowed_events(["evt.safe"]);
   let bound_env = sign_wasm_artifact(kp.secret_key(), &wasm, Some(manifest.name.clone()), Some(&manifest)).unwrap();
   assert!(bound_env.body.manifest_digest.is_some());
-
-  // 1. Direct verification fails closed when expected_manifest is None.
   assert!(matches!(
     verify_wasm_envelope(&store, &wasm, &bound_env, Some(&manifest.name), None),
     Err(WasmHostError::IntegrityMismatch { ref reason, .. }) if reason.contains("manifest_digest") && reason.contains("no manifest was provided")
@@ -1233,50 +1032,34 @@ async fn manifest_bound_signature_fails_closed_when_manifest_missing() {
     verify_wasm_envelope_with_digest_at(&store, digest, &bound_env, Some(&manifest.name), None, 1_000),
     Err(WasmHostError::IntegrityMismatch { ref reason, .. }) if reason.contains("manifest_digest")
   ));
-  // Providing the matching manifest succeeds.
   assert!(verify_wasm_envelope(&store, &wasm, &bound_env, Some(&manifest.name), Some(&manifest)).is_ok());
-
-  // 2. Loader compile() fails closed when envelope binds a manifest but CompileOptions.manifest is None.
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
   let err = compile_bytes(&loader, "bound-plugin", wasm.clone(), CompileOptions { envelope: Some(bound_env.clone()), manifest: None, ..Default::default() }).await.err().unwrap();
   assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("manifest_digest")), "unexpected err: {err:?}");
-
-  // 3. File-based load with a manifest-bound .wasm.sig sidecar and missing manifest sidecar fails closed.
   let temp = TempDir::new("bound-sig-no-manifest");
-  let wasm_path = temp.path().join("bound-plugin.wasm");
-  let sig_path = temp.path().join("bound-plugin.wasm.sig");
+  let (wasm_path, sig_path) = (temp.path().join("bound-plugin.wasm"), temp.path().join("bound-plugin.wasm.sig"));
   std::fs::write(&wasm_path, &wasm).unwrap();
   std::fs::write(&sig_path, encode_wasm_envelope(&bound_env).unwrap()).unwrap();
   let file_err = loader.compile(WasmSource::File(wasm_path.clone()), CompileOptions::default()).await.err().unwrap();
   assert!(matches!(file_err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("manifest_digest")), "unexpected file err: {file_err:?}");
-
-  // Passing the matching manifest in CompileOptions allows compilation to succeed.
   let compiled = loader.compile(WasmSource::File(wasm_path), CompileOptions { manifest: Some(manifest), ..Default::default() }).await.unwrap().unwrap();
   assert_eq!(compiled.name(), "bound-plugin");
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn per_plugin_ceiling_spoofing_signed_rename_trust_store_rotation_and_wasi_none() {
   use std::collections::HashMap;
-
   let wasm = build_plugin(91);
   let kp_old = MlDsa65Keypair::from_seed(&[0x51u8; ML_DSA_65_SEED_LEN]);
   let kp_new = MlDsa65Keypair::from_seed(&[0x52u8; ML_DSA_65_SEED_LEN]);
-
-  // 1. One-step load_bytes unsigned manifest name spoofing must NOT escalate to another plugin's PerPlugin ceiling.
   let mut ceilings = HashMap::new();
   ceilings.insert("privileged".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["secret_svc"]));
   ceilings.insert("restricted".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["safe_svc"]));
   let policy = WasmCapabilityCeilingPolicy::PerPlugin { ceilings: Arc::new(ceilings), default: WasmCapabilitySet::deny_all() };
-
   let unsigned_loader = default_loader().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_capability_ceiling(policy.clone());
   let spoof_manifest = WasmPluginManifest::new("privileged").with_inject(["secret_svc"]);
   let spoof_comp = unsigned_loader.load_bytes("untrusted", wasm.clone(), ComponentOptions::new().with_manifest(spoof_manifest)).await.expect("load unsigned");
   assert!(!spoof_comp.inject_deps().contains("secret_svc"), "unsigned manifest must not inherit privileged PerPlugin ceiling");
-
-  // 2. Strict two-step signed rename must clamp capabilities to the verified renamed plugin's PerPlugin ceiling,
-  //    NOT the original source name's higher ceiling.
   let strict_loader = default_loader().with_trust_store(TrustStore::new().with_key(kp_old.public_key().clone())).with_trust_policy(WasmTrustPolicy::Strict).with_capability_ceiling(policy.clone());
   let mut rename_manifest = WasmPluginManifest::new("restricted").with_inject(["secret_svc", "safe_svc"]);
   let rename_env = sign_wasm_artifact(kp_old.secret_key(), &wasm, Some("restricted".into()), Some(&rename_manifest)).unwrap();
@@ -1286,37 +1069,27 @@ async fn per_plugin_ceiling_spoofing_signed_rename_trust_store_rotation_and_wasi
   let renamed_comp = strict_loader.into_component(compiled_renamed.clone(), ComponentOptions::new().with_manifest(rename_manifest.clone())).expect("into_component signed rename");
   assert!(renamed_comp.inject_deps().contains("safe_svc"), "renamed plugin should receive its own PerPlugin ceiling");
   assert!(!renamed_comp.inject_deps().contains("secret_svc"), "renamed plugin must not inherit source plugin's privileged ceiling");
-
-  // 3. Whitespace-trimmed name consistency & invalid inline signature fallback in resolve_manifest_inject.
   let padded_manifest = WasmPluginManifest::new("  privileged  ").with_inject(["secret_svc"]);
   assert!(strict_loader.resolve_manifest_inject(&padded_manifest).contains("secret_svc"));
   let bad_sig_env = sign_wasm_artifact(kp_new.secret_key(), &wasm, Some("privileged".into()), Some(&padded_manifest)).unwrap();
   let bad_sig_manifest = padded_manifest.with_signature(bad_sig_env);
   assert!(!strict_loader.resolve_manifest_inject(&bad_sig_manifest).contains("secret_svc"), "invalid inline signature must fall back to default ceiling");
-
-  // 4. Atomic trust store rotation via replace_trust_store invalidates compiled proof from previous epoch.
   strict_loader.replace_trust_store(TrustStore::new().with_key(kp_new.public_key().clone()));
   let rotated_err = strict_loader.into_component(compiled_renamed, ComponentOptions::new().with_manifest(rename_manifest)).err().expect("old key must be rejected");
   assert!(matches!(rotated_err, WasmHostError::UntrustedKey { .. }), "old key proof must be invalidated after replace_trust_store: {rotated_err:?}");
-
-  // New key is immediately accepted by the same loader without rebuilding it.
   let mut new_manifest = WasmPluginManifest::new("restricted").with_inject(["safe_svc"]);
   new_manifest.signature = Some(sign_wasm_artifact(kp_new.secret_key(), &wasm, Some("restricted".into()), Some(&new_manifest)).unwrap());
   let new_comp = strict_loader.load_bytes("restricted", wasm.clone(), ComponentOptions::new().with_manifest(new_manifest)).await.expect("new key accepted after rotation");
   assert!(new_comp.inject_deps().contains("safe_svc"));
-
-  // 5. Manifest-less load (`manifest: None`) with configured preopened_dirs clamps cleanly.
   let tmp = TempDir::new("wasi-none-preopen");
   let preopen_policy = WasmWasiPolicy::default().with_read_only_dir(tmp.path().to_string_lossy().into_owned(), "/data");
   let wasi_loader = default_loader().with_wasi_policy(preopen_policy);
   let _no_manifest_comp = wasi_loader.load_bytes("no-manifest", wasm, ComponentOptions::new()).await.expect("wasi: None with preopened_dir");
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn decl_wasm_manifest_schema_matches_runtime_signed_manifest_and_rejects_legacy_fields() {
   use cordis_package_wasm::{WasmManifestLimits, decl_wasm_manifest_schema};
-
   let wasm = build_plugin(92);
   let kp = MlDsa65Keypair::from_seed(&[0x63u8; ML_DSA_65_SEED_LEN]);
   let mut manifest = WasmPluginManifest::new("schema-rt-plugin").with_inject(["logger"]).with_allowed_events(["evt.ok"]);
@@ -1329,7 +1102,6 @@ fn decl_wasm_manifest_schema_matches_runtime_signed_manifest_and_rejects_legacy_
   });
   manifest.wasi = Some(WasmWasiPolicy::default().with_read_only_dir("/tmp", "/mnt"));
   manifest.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm, Some("schema-rt-plugin".into()), Some(&manifest)).unwrap());
-
   fn json_to_config_value(v: serde_json::Value) -> cordis_spec::ConfigValue {
     match v {
       serde_json::Value::Null => cordis_spec::ConfigValue::Null,
@@ -1348,21 +1120,15 @@ fn decl_wasm_manifest_schema_matches_runtime_signed_manifest_and_rejects_legacy_
       serde_json::Value::Object(map) => cordis_spec::ConfigValue::object(map.into_iter().map(|(k, val)| (k, json_to_config_value(val))).collect::<Vec<_>>()),
     }
   }
-
-  let schema = decl_wasm_manifest_schema();
-  let json_val = serde_json::to_value(&manifest).expect("serialize manifest to json");
+  let (schema, json_val) = (decl_wasm_manifest_schema(), serde_json::to_value(&manifest).expect("serialize manifest to json"));
   let cfg_val = json_to_config_value(json_val);
   schema.validate(&cfg_val).expect("runtime-valid signed manifest must pass decl_wasm_manifest_schema");
-
-  // Nonexistent limits.max_concurrent_instances must be rejected.
   let bad_limits = json_to_config_value(serde_json::json!({
     "name": "bad-limits",
     "limits": { "max_concurrent_instances": 4 }
   }));
   let bad_limits_err = schema.validate(&bad_limits).unwrap_err().to_string();
   assert!(bad_limits_err.contains("max_concurrent_instances"), "nonexistent max_concurrent_instances must be rejected, got: {bad_limits_err}");
-
-  // Legacy signature.algorithm field must be rejected.
   let bad_sig = json_to_config_value(serde_json::json!({
     "name": "bad-sig",
     "signature": { "algorithm": "ml-dsa-65", "key_id": "abc", "signature": "def" }
@@ -1370,93 +1136,69 @@ fn decl_wasm_manifest_schema_matches_runtime_signed_manifest_and_rejects_legacy_
   let bad_sig_err = schema.validate(&bad_sig).unwrap_err().to_string();
   assert!(bad_sig_err.contains("algorithm") || bad_sig_err.contains("signature"), "legacy signature schema must be rejected, got: {bad_sig_err}");
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn wasm_loader_live_trust_revalidation_revocation_expiry_allow_unsigned_and_wasi_none_preopens() {
   use cordis_integrity::KeyRoles;
-
   let wasm = build_plugin(93);
   let kp_a = MlDsa65Keypair::from_seed(&[0x71u8; ML_DSA_65_SEED_LEN]);
   let kp_b = MlDsa65Keypair::from_seed(&[0x72u8; ML_DSA_65_SEED_LEN]);
-
   let loader_a = WasmPluginLoader::with_defaults().unwrap().with_trust_store(TrustStore::new().with_key(kp_a.public_key().clone())).with_trust_policy(WasmTrustPolicy::Strict);
   let loader_b = WasmPluginLoader::with_defaults().unwrap().with_trust_store(TrustStore::new().with_key(kp_b.public_key().clone())).with_trust_policy(WasmTrustPolicy::Strict);
-
-  // 1. Cross-loader compiled artifact reuse must be rejected under Strict for both detached & signed manifest artifacts.
   let detached_env = sign_wasm_artifact(kp_a.secret_key(), &wasm, Some("cross-plugin".into()), None).unwrap();
   let compiled_detached = compile_bytes(&loader_a, "cross-plugin", wasm.clone(), opts_envelope(detached_env)).await.expect("compile detached on A");
   let cross_detached_err = loader_b.into_component(compiled_detached.clone(), ComponentOptions::new()).err().expect("B must reject A's detached artifact");
   assert!(matches!(cross_detached_err, WasmHostError::UntrustedKey { .. }), "expected UntrustedKey, got {cross_detached_err:?}");
-
   let mut signed_manifest = WasmPluginManifest::new("cross-manifest").with_inject(["secret_svc"]);
   signed_manifest.signature = Some(sign_wasm_artifact(kp_a.secret_key(), &wasm, Some("cross-manifest".into()), Some(&signed_manifest)).unwrap());
   let compiled_manifest = compile_bytes(&loader_a, "cross-manifest", wasm.clone(), opts_manifest(signed_manifest.clone())).await.expect("compile signed manifest on A");
   let cross_manifest_err =
     loader_b.into_component(compiled_manifest.clone(), ComponentOptions::new().with_manifest(signed_manifest.clone())).err().expect("B must reject A's signed manifest artifact");
   assert!(matches!(cross_manifest_err, WasmHostError::UntrustedKey { .. }), "expected UntrustedKey, got {cross_manifest_err:?}");
-
-  // 2. Live revocation via replace_trust_store rejects cached plugins for manifest: None, unsigned manifest, and signed manifest.
   let mut revoked_store = TrustStore::new().with_key(kp_a.public_key().clone());
   revoked_store.revoke(kp_a.public_key().key_id());
   loader_a.replace_trust_store(revoked_store);
   let ledger_before = loader_a.ledger_len();
-
   let err_no_manifest = loader_a.into_component(compiled_detached.clone(), ComponentOptions::new()).err().expect("revoked key must reject manifest: None");
   assert!(matches!(err_no_manifest, WasmHostError::RevokedKey { .. }), "expected RevokedKey, got {err_no_manifest:?}");
-
   let unsigned_manifest = WasmPluginManifest::new("cross-plugin");
   let err_unsigned_manifest = loader_a.into_component(compiled_detached.clone(), ComponentOptions::new().with_manifest(unsigned_manifest)).err().expect("revoked key must reject unsigned manifest");
   assert!(matches!(err_unsigned_manifest, WasmHostError::RevokedKey { .. }), "expected RevokedKey, got {err_unsigned_manifest:?}");
-
   let err_signed_manifest = loader_a.into_component(compiled_manifest.clone(), ComponentOptions::new().with_manifest(signed_manifest.clone())).err().expect("revoked key must reject signed manifest");
   assert!(matches!(err_signed_manifest, WasmHostError::RevokedKey { .. }), "expected RevokedKey, got {err_signed_manifest:?}");
   assert_eq!(loader_a.ledger_len(), ledger_before + 3, "each revoked rejection must log a wasm.rejected ledger event");
-
-  // 3. Expired key window and unauthorized key role reject cached plugins with SignatureExpired / UnauthorizedKeyRole.
   let mut expired_store = TrustStore::new();
   expired_store.insert_with_window(kp_a.public_key().clone(), Some(1), Some(2)).unwrap();
   loader_a.replace_trust_store(expired_store);
   let err_expired = loader_a.into_component(compiled_detached.clone(), ComponentOptions::new()).err().expect("expired key must reject cached plugin");
   assert!(matches!(err_expired, WasmHostError::SignatureExpired { expires_at: 2, .. }), "expected SignatureExpired, got {err_expired:?}");
-
   let mut wrong_role_store = TrustStore::new();
   wrong_role_store.insert_with_roles(kp_a.public_key().clone(), KeyRoles::ROOT).unwrap();
   loader_a.replace_trust_store(wrong_role_store);
   let err_role = loader_a.into_component(compiled_detached.clone(), ComponentOptions::new()).err().expect("wrong role must reject cached plugin");
   assert!(matches!(err_role, WasmHostError::UnauthorizedKeyRole { .. }), "expected UnauthorizedKeyRole, got {err_role:?}");
-
-  // 4. AllowUnsigned clears signer_key_id & verified_manifest_digest on revalidation failure so TrustGatedPassthrough is NOT unlocked.
   let passthrough_loader = WasmPluginLoader::with_defaults()
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
     .with_trust_store(TrustStore::new().with_key(kp_a.public_key().clone()))
     .with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback: WasmCapabilitySet::deny_all() });
-
   let unsigned_req = WasmPluginManifest::new("cross-plugin").with_inject(["secret_svc"]);
   let detached_for_passthrough = sign_wasm_artifact(kp_a.secret_key(), &wasm, Some("cross-plugin".into()), Some(&unsigned_req)).unwrap();
   let compiled_pt = compile_bytes(&passthrough_loader, "cross-plugin", wasm.clone(), CompileOptions::new().with_envelope(detached_for_passthrough).with_manifest(unsigned_req.clone()))
     .await
     .expect("compile under AllowUnsigned");
-
-  // While trusted, passthrough grants `secret_svc`.
   let trusted_comp = passthrough_loader.into_component(compiled_pt.clone(), ComponentOptions::new().with_manifest(unsigned_req.clone())).expect("trusted passthrough");
   assert!(trusted_comp.inject_deps().contains("secret_svc"));
-
-  // After revoking kp_a, AllowUnsigned clears cached trust metadata so passthrough falls back to deny_all.
   let mut pt_revoked = TrustStore::new().with_key(kp_a.public_key().clone());
   pt_revoked.revoke(kp_a.public_key().key_id());
   passthrough_loader.replace_trust_store(pt_revoked);
   let downgraded_comp = passthrough_loader.into_component(compiled_pt, ComponentOptions::new().with_manifest(unsigned_req)).expect("AllowUnsigned downgrades revoked plugin");
   assert!(!downgraded_comp.inject_deps().contains("secret_svc"), "revoked cached plugin under AllowUnsigned must not unlock TrustGatedPassthrough");
-
-  // 5. Manifest with `wasi: None` must return empty preopened_dirs while preserving non-FS WASI defaults.
   let tmp = TempDir::new("wasi-none-ceiling");
   let host_dir = tmp.path().to_string_lossy().into_owned();
   let loader_wasi = WasmWasiPolicy::bounded_logger().with_env("APP_ENV", "prod").with_arg("--flag").with_monotonic_clock(true).with_read_only_dir(&host_dir, "/data");
   let limits = WasmResourceLimits { wasi_allow_env: true, wasi_allow_args: true, wasi_allow_monotonic_clock: true, ..Default::default() };
   let wasi_loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_wasi_policy(loader_wasi);
-
   let manifest_wasi_none = WasmPluginManifest::new("no-wasi-section");
   assert!(manifest_wasi_none.wasi.is_none());
   let resolved = wasi_loader.resolve_manifest_wasi_policy(&manifest_wasi_none).expect("resolve wasi: None");
@@ -1464,33 +1206,26 @@ async fn wasm_loader_live_trust_revalidation_revocation_expiry_allow_unsigned_an
   assert_eq!(resolved.env.get("APP_ENV").map(String::as_str), Some("prod"));
   assert_eq!(resolved.args, vec!["--flag"]);
   assert!(resolved.allow_monotonic_clock);
-
-  // Explicit manifest wasi.preopened_dirs still clamps against the loader ceiling, and manifest-less loads still work.
   let mut manifest_with_dir = WasmPluginManifest::new("with-wasi-dir");
   manifest_with_dir.wasi = Some(WasmWasiPolicy::bounded_logger().with_read_only_dir(&host_dir, "/data"));
   let resolved_with_dir = wasi_loader.resolve_manifest_wasi_policy(&manifest_with_dir).expect("resolve explicit dir");
   assert_eq!(resolved_with_dir.preopened_dirs.len(), 1);
   let _no_manifest_comp = wasi_loader.load_bytes("manifest-less", wasm, ComponentOptions::new()).await.expect("manifest-less load preserves loader policy");
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wasm_loader_concurrent_replace_trust_store_and_compile_atomic_generation() {
   let wasm = build_plugin(94);
   let kp_a = MlDsa65Keypair::from_seed(&[0x81u8; ML_DSA_65_SEED_LEN]);
   let kp_b = MlDsa65Keypair::from_seed(&[0x82u8; ML_DSA_65_SEED_LEN]);
-  let env_a = sign_wasm_artifact(kp_a.secret_key(), &wasm, Some("race-plugin".into()), None).unwrap();
-
-  let store_a = TrustStore::new().with_key(kp_a.public_key().clone());
+  let (env_a, store_a) = (sign_wasm_artifact(kp_a.secret_key(), &wasm, Some("race-plugin".into()), None).unwrap(), TrustStore::new().with_key(kp_a.public_key().clone()));
   let store_b = TrustStore::new().with_key(kp_b.public_key().clone());
   let loader = Arc::new(WasmPluginLoader::with_defaults().unwrap().with_trust_store(store_a.clone()).with_trust_policy(WasmTrustPolicy::Strict));
-
   let mut tasks = Vec::new();
   for i in 0..8usize {
     let l = Arc::clone(&loader);
     let (sa, sb) = (store_a.clone(), store_b.clone());
-    let w = wasm.clone();
-    let ea = env_a.clone();
+    let (w, ea) = (wasm.clone(), env_a.clone());
     tasks.push(tokio::spawn(async move {
       for round in 0..8usize {
         if (i + round) % 2 == 0 {
@@ -1505,21 +1240,16 @@ async fn wasm_loader_concurrent_replace_trust_store_and_compile_atomic_generatio
   for t in tasks {
     t.await.expect("concurrent task join");
   }
-
-  // Final state: only kp_b is trusted, so any artifact compiled with kp_a must be rejected on into_component.
   loader.replace_trust_store(store_a);
   let compiled_a = compile_bytes(&loader, "race-plugin", wasm, opts_envelope(env_a)).await.expect("compile with kp_a");
   loader.replace_trust_store(store_b);
   let err = loader.into_component(compiled_a, ComponentOptions::new()).err().expect("kp_a must be rejected after final rotation to kp_b");
   assert!(matches!(err, WasmHostError::UntrustedKey { .. }), "expected UntrustedKey, got {err:?}");
 }
-
 #[test]
 fn iso29119_inline_to_spill_boundary_tests_store_dir_host_rules_cap_set_and_extra_ports() {
   use cordis_package_wasm::{KvStore, OutboundHostMatcher, WasmResourceLimits, WasmRpcCallerContext};
   use std::collections::HashSet;
-
-  // 1. StoreDir boundary: 16 (Small) vs 17 (Large HashMap spill).
   let kv = KvStore::new();
   for i in 0..16usize {
     kv.set(format!("store-{i:02}"), "k".into(), format!("v{i}").into_bytes(), None).expect("set within 16 inline stores");
@@ -1528,18 +1258,12 @@ fn iso29119_inline_to_spill_boundary_tests_store_dir_host_rules_cap_set_and_extr
     assert_eq!(kv.get(&format!("store-{i:02}"), "k"), Some(format!("v{i}").into_bytes()));
   }
   assert_eq!(kv.get("store-16", "k"), None);
-  // 17th store triggers spill from Small to Large.
   kv.set("store-16".into(), "k".into(), b"v16".to_vec(), None).expect("set 17th store triggers spill");
   for i in 0..17usize {
     assert_eq!(kv.get(&format!("store-{i:02}"), "k"), Some(format!("v{i}").into_bytes()));
   }
   assert_eq!(kv.get("store-17", "k"), None);
-
-  let limits = WasmResourceLimits::default();
-  let empty = Arc::new(HashSet::new());
-  let parse = |s: &str| url::Url::parse(s).expect("valid test url");
-
-  // 2. HostRuleTable boundary: 16 (inline) vs 17 (HashMap spill).
+  let (limits, empty, parse) = (WasmResourceLimits::default(), Arc::new(HashSet::new()), |s: &str| url::Url::parse(s).expect("valid test url"));
   let hosts_16: Vec<String> = (0..16).map(|i| format!("https://h{i:02}.example.test")).collect();
   let m16 = Arc::new(OutboundHostMatcher::compile(hosts_16.iter().map(String::as_str)).expect("compile 16 hosts"));
   let ctx_16 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&empty), &limits).with_allowed_outbound_hosts(m16);
@@ -1547,7 +1271,6 @@ fn iso29119_inline_to_spill_boundary_tests_store_dir_host_rules_cap_set_and_extr
     assert!(ctx_16.check_outbound_host(&parse(&format!("https://h{i:02}.example.test/ok"))).is_ok());
   }
   assert!(ctx_16.check_outbound_host(&parse("https://h16.example.test/no")).unwrap_err().contains("allowed_outbound_hosts"));
-
   let hosts_17: Vec<String> = (0..17).map(|i| format!("https://h{i:02}.example.test")).collect();
   let m17 = Arc::new(OutboundHostMatcher::compile(hosts_17.iter().map(String::as_str)).expect("compile 17 hosts"));
   let ctx_17 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&empty), &limits).with_allowed_outbound_hosts(m17);
@@ -1555,8 +1278,6 @@ fn iso29119_inline_to_spill_boundary_tests_store_dir_host_rules_cap_set_and_extr
     assert!(ctx_17.check_outbound_host(&parse(&format!("https://h{i:02}.example.test/ok"))).is_ok());
   }
   assert!(ctx_17.check_outbound_host(&parse("https://h17.example.test/no")).unwrap_err().contains("allowed_outbound_hosts"));
-
-  // 3. CapStringSet boundary: 12 (inline) vs 13 (HashSet spill) via allowed_kv_stores & allowed_events.
   let caps_12: Arc<HashSet<String>> = Arc::new((0..12).map(|i| format!("cap-{i:02}")).collect());
   let ctx_cap_12 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&caps_12), &limits).with_allowed_kv_stores(Arc::clone(&caps_12));
   for i in 0..12 {
@@ -1565,7 +1286,6 @@ fn iso29119_inline_to_spill_boundary_tests_store_dir_host_rules_cap_set_and_extr
   }
   assert!(ctx_cap_12.check_kv_store("cap-12").unwrap_err().contains("capability denied"));
   assert!(ctx_cap_12.check_event_capability("cap-12").unwrap_err().contains("capability denied"));
-
   let caps_13: Arc<HashSet<String>> = Arc::new((0..13).map(|i| format!("cap-{i:02}")).collect());
   let ctx_cap_13 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&caps_13), &limits).with_allowed_kv_stores(Arc::clone(&caps_13));
   for i in 0..13 {
@@ -1574,14 +1294,11 @@ fn iso29119_inline_to_spill_boundary_tests_store_dir_host_rules_cap_set_and_extr
   }
   assert!(ctx_cap_13.check_kv_store("cap-13").unwrap_err().contains("capability denied"));
   assert!(ctx_cap_13.check_event_capability("cap-13").unwrap_err().contains("capability denied"));
-
-  // 4. SchemePortRules::extra_ports boundary: 2 vs 3 non-default ports on the same host (inline_port + extra_ports).
   let ports_2 = Arc::new(OutboundHostMatcher::compile(["http://multi.example.test:8080", "http://multi.example.test:8081"]).expect("compile 2 ports"));
   let ctx_p2 = WasmRpcCallerContext::for_plugin(1, Arc::clone(&empty), &limits).with_allowed_outbound_hosts(ports_2);
   assert!(ctx_p2.check_outbound_host(&parse("http://multi.example.test:8080/a")).is_ok());
   assert!(ctx_p2.check_outbound_host(&parse("http://multi.example.test:8081/b")).is_ok());
   assert!(ctx_p2.check_outbound_host(&parse("http://multi.example.test:8082/c")).unwrap_err().contains("allowed_outbound_hosts"));
-
   let ports_3 = Arc::new(OutboundHostMatcher::compile(["http://multi.example.test:8080", "http://multi.example.test:8081", "http://multi.example.test:8082"]).expect("compile 3 ports"));
   let ctx_p3 = WasmRpcCallerContext::for_plugin(1, empty, &limits).with_allowed_outbound_hosts(ports_3);
   for port in [8080, 8081, 8082] {

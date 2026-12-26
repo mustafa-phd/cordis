@@ -1,14 +1,11 @@
 //! Isolated key-value storage RPC client (`service = "kv"`).
-
 use super::*;
 use crate::services::SERVICE_KV;
 use crate::services::kv::{
   KvCasResult, KvCompareAndSwapResponse, KvDeleteManyResponse, KvDeleteResponse, KvExistsResponse, KvGetManyResponse, KvGetResponse, KvGetVersionedResponse, KvIncrementResponse,
   KvListKeysPageResponse, KvListKeysResponse, KvSetEntry, KvVersionedValue,
 };
-
 struct BorrowedStrSlice<'a, K: AsRef<str>>(&'a [K]);
-
 impl<K: AsRef<str>> Serialize for BorrowedStrSlice<'_, K> {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq;
@@ -19,7 +16,6 @@ impl<K: AsRef<str>> Serialize for BorrowedStrSlice<'_, K> {
     seq.end()
   }
 }
-
 rpc_fns! { SERVICE_KV;
   get(store: impl AsRef<str>, key: impl AsRef<str>) => "get", &(store.as_ref(), key.as_ref()) => KvGetResponse : value -> Option<Vec<u8>>;
   set(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>) => "set", &(store.as_ref(), key.as_ref(), BorrowedBytes(value.as_ref())) => ();
@@ -36,19 +32,16 @@ rpc_fns! { SERVICE_KV;
   set_many(store: impl AsRef<str>, entries: &[KvSetEntry]) => "set_many", &(store.as_ref(), entries) => ();
   delete_many(store: impl AsRef<str>, keys: &[impl AsRef<str>]) => "delete_many", &(store.as_ref(), BorrowedStrSlice(keys)) => KvDeleteManyResponse : deleted -> u32;
 }
-
 macro_rules! kv_forward {
   ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
     $(pub fn $name(&self, $($arg: $ty),*) -> Result<$ret, String> { $name(&self.store, $($arg),*) })*
   };
 }
-
 /// Scoped handle for an isolated Cordis key-value store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvStore {
   store: String,
 }
-
 impl KvStore {
   pub fn open(store: impl Into<String>) -> Self {
     Self { store: store.into() }
@@ -88,13 +81,13 @@ impl KvStore {
     self.get_versioned(key)?.map(|e| decode_str(&e.value).map(|v| (v, e.version))).transpose()
   }
   pub fn set_postcard<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T) -> Result<(), String> {
-    with_encoded_str(value, |bytes| self.set(key, bytes))
+    with_encoded_str(value, |b| self.set(key, b))
   }
   pub fn set_postcard_with_ttl<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T, ttl_ms: u64) -> Result<(), String> {
-    with_encoded_str(value, |bytes| self.set_with_ttl(key, bytes, ttl_ms))
+    with_encoded_str(value, |b| self.set_with_ttl(key, b, ttl_ms))
   }
   pub fn compare_and_swap_postcard<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, expected_version: Option<u64>, value: &T, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
-    with_encoded_str(value, |bytes| self.compare_and_swap(key, expected_version, bytes, ttl_ms))
+    with_encoded_str(value, |b| self.compare_and_swap(key, expected_version, b, ttl_ms))
   }
   pub fn get_str(&self, key: impl AsRef<str>) -> Result<Option<String>, String> {
     self.get(key)?.map(|b| String::from_utf8(b).map_err(|e| e.to_string())).transpose()

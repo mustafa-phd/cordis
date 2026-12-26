@@ -1,11 +1,11 @@
-use std::collections::HashSet;
-#[cfg(unix)]
-use std::os::unix::fs::symlink;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
+#[cfg(any(feature = "bridges", feature = "bridge-ssr"))]
+use crate::common::rpc_call;
+use crate::common::{
+  self, GUEST_LIFTS_AND_EXPORT_WAT, PluginSpec, TempDir, build_event_emit_plugin_wasm_with_payload, build_event_forwarding_plugin_wasm, build_event_pubsub_plugin_wasm, build_gated_loop_plugin_wasm,
+  build_prewarm_and_fault_probe_plugin_wasm, build_service_calling_plugin_wasm, build_service_calling_plugin_wasm_with_payload, build_service_dispatch_plugin_wasm, build_static_plugin_wasm,
+  compile_bytes, compile_file, compile_plugin, default_loader, escape_wat_bytes, mem_mod_wat, mount_active, opts_manifest, permissive_loader, poll_until, rpc_dec, rpc_ok, sign_bytes, trusted_loader,
+  wait_until, with_inline_sig, write_sidecar_sig,
+};
 use cordis_core::{Context, ErrorEvent, EventKey, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject};
 #[cfg(feature = "bridges")]
 use cordis_fs::{Fs, MemoryFs};
@@ -34,79 +34,48 @@ use cordis_package_wasm::{
   WasmWasiPreopenDir, WasmWasiPreopenMode, decode_postcard, encode_postcard,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{Barrier, Notify, mpsc};
 use url::Url;
-
-#[cfg(any(feature = "bridges", feature = "bridge-ssr"))]
-use crate::common::rpc_call;
-use crate::common::{
-  self, GUEST_LIFTS_AND_EXPORT_WAT, PluginSpec, TempDir, build_event_emit_plugin_wasm_with_payload, build_event_forwarding_plugin_wasm, build_event_pubsub_plugin_wasm, build_gated_loop_plugin_wasm,
-  build_prewarm_and_fault_probe_plugin_wasm, build_service_calling_plugin_wasm, build_service_calling_plugin_wasm_with_payload, build_service_dispatch_plugin_wasm, build_static_plugin_wasm,
-  compile_bytes, compile_file, compile_plugin, default_loader, escape_wat_bytes, mem_mod_wat, mount_active, opts_manifest, permissive_loader, poll_until, rpc_dec, rpc_ok, sign_bytes, trusted_loader,
-  wait_until, with_inline_sig, write_sidecar_sig,
-};
-
-// ── Shared helpers ──────────────────────────────────────────────────────────
-
 fn minimal_bytes(tag: u8) -> Vec<u8> {
   build_static_plugin_wasm(&[tag], &[tag])
 }
-
 type CapturedLogs = Arc<Mutex<Vec<(String, WasmLogLevel, String)>>>;
-
 fn capture_sink() -> (WasmLogSink, CapturedLogs) {
   let entries = Arc::new(Mutex::new(Vec::new()));
   let ec = Arc::clone(&entries);
   (Arc::new(move |p: &str, l: WasmLogLevel, m: &str| ec.lock().unwrap().push((p.to_owned(), l, m.to_owned()))), entries)
 }
-
 fn build_pool_probe_plugin_wasm() -> Vec<u8> {
   let defs = r#"(data (i32.const 64) "pool_probe") (data (i32.const 128) "init") (data (i32.const 144) "work") (data (i32.const 160) "dispose")"#;
-  let apply = r#"(local $res_ptr i32)
-    (call $host_call (i32.const 64) (i32.const 10) (i32.const 128) (i32.const 4) (local.get $cfg_ptr) (local.get $cfg_len) (i32.const 256))
-    (if (i32.eqz (i32.load (i32.const 256))) (then (local.set $res_ptr (i32.load (i32.const 260))) (i64.store (i32.const 1024) (i64.load (local.get $res_ptr)))))
-    (i32.const 256)"#;
-  let on_call = r#"(if (i32.and (i32.gt_u (local.get $meth_len) (i32.const 0)) (i32.eq (i32.load8_u (local.get $meth_ptr)) (i32.const 0x77)))
-    (then (call $host_call (i32.const 64) (i32.const 10) (i32.const 144) (i32.const 4) (i32.const 1024) (i32.const 8) (i32.const 256))))
-    (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1024)) (i32.store (i32.const 264) (i32.const 8)) (i32.const 256)"#;
-  let dispose = r#"(call $host_call (i32.const 64) (i32.const 10) (i32.const 160) (i32.const 7) (i32.const 1024) (i32.const 8) (i32.const 256))
-    (if (i32.load (i32.const 256)) (then (unreachable)))"#;
+  let apply = r#"(local $res_ptr i32) (call $host_call (i32.const 64) (i32.const 10) (i32.const 128) (i32.const 4) (local.get $cfg_ptr) (local.get $cfg_len) (i32.const 256)) (if (i32.eqz (i32.load (i32.const 256))) (then (local.set $res_ptr (i32.load (i32.const 260))) (i64.store (i32.const 1024) (i64.load (local.get $res_ptr))))) (i32.const 256)"#;
+  let on_call = r#"(if (i32.and (i32.gt_u (local.get $meth_len) (i32.const 0)) (i32.eq (i32.load8_u (local.get $meth_ptr)) (i32.const 0x77))) (then (call $host_call (i32.const 64) (i32.const 10) (i32.const 144) (i32.const 4) (i32.const 1024) (i32.const 8) (i32.const 256)))) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1024)) (i32.store (i32.const 264) (i32.const 8)) (i32.const 256)"#;
+  let dispose = r#"(call $host_call (i32.const 64) (i32.const 10) (i32.const 160) (i32.const 7) (i32.const 1024) (i32.const 8) (i32.const 256)) (if (i32.load (i32.const 256)) (then (unreachable)))"#;
   compile_plugin("pool-probe", PluginSpec { pages: 2, host_call: true, defs, apply, on_call, dispose, ..Default::default() })
 }
-
 fn build_echo_provide_plugin_wasm(svc_name: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 1024) "{}")"#, escape_wat_bytes(svc_name.as_bytes()));
   let apply = format!("(call $host_provide (i32.const 1024) (i32.const {}) (i32.const 256)) (i32.const 256)", svc_name.len());
   let on_call = "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (local.get $payload_ptr)) (i32.store (i32.const 264) (local.get $payload_len)) (i32.const 256)";
   compile_plugin("echo-provide", PluginSpec { pages: 2, host_provide: true, defs: &defs, apply: &apply, on_call, ..Default::default() })
 }
-
 fn build_stateful_affinity_plugin_wasm(gate_service: &str) -> Vec<u8> {
   let defs =
     format!(r#"(global $state (mut i32) (i32.const 0)) (global $calls (mut i32) (i32.const 0)) (data (i32.const 64) "{}") (data (i32.const 128) "wait")"#, escape_wat_bytes(gate_service.as_bytes()));
   let on_call = format!(
-    r#"(local $m0 i32)
-      (if (i32.gt_u (local.get $meth_len) (i32.const 0)) (then
-        (local.set $m0 (i32.load8_u (local.get $meth_ptr)))
-        (if (i32.eq (local.get $m0) (i32.const 116)) (then (unreachable)))
-        (if (i32.eq (local.get $m0) (i32.const 120)) (then (call $host_call (i32.const 64) (i32.const {len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320)) (unreachable)))
-        (if (i32.eq (local.get $m0) (i32.const 104)) (then (call $host_call (i32.const 64) (i32.const {len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320))
-          (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then (global.set $state (i32.load8_u (local.get $payload_ptr)))))))
-        (if (i32.eq (local.get $m0) (i32.const 115)) (then (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then (global.set $state (i32.load8_u (local.get $payload_ptr)))))))
-      ))
-      (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
-      (i32.store8 (i32.const 512) (global.get $state)) (i32.store8 (i32.const 513) (global.get $calls))
-      (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 512)) (i32.store (i32.const 264) (i32.const 2)) (i32.const 256)"#,
+    r#"(local $m0 i32) (if (i32.gt_u (local.get $meth_len) (i32.const 0)) (then (local.set $m0 (i32.load8_u (local.get $meth_ptr))) (if (i32.eq (local.get $m0) (i32.const 116)) (then (unreachable))) (if (i32.eq (local.get $m0) (i32.const 120)) (then (call $host_call (i32.const 64) (i32.const {len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320)) (unreachable))) (if (i32.eq (local.get $m0) (i32.const 104)) (then (call $host_call (i32.const 64) (i32.const {len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320)) (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then (global.set $state (i32.load8_u (local.get $payload_ptr))))))) (if (i32.eq (local.get $m0) (i32.const 115)) (then (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then (global.set $state (i32.load8_u (local.get $payload_ptr))))))) )) (global.set $calls (i32.add (global.get $calls) (i32.const 1))) (i32.store8 (i32.const 512) (global.get $state)) (i32.store8 (i32.const 513) (global.get $calls)) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 512)) (i32.store (i32.const 264) (i32.const 2)) (i32.const 256)"#,
     len = gate_service.len(),
   );
   compile_plugin("stateful-affinity", PluginSpec { pages: 2, host_call: true, defs: &defs, on_call: &on_call, ..Default::default() })
 }
-
-// ── 1. Sync unit tests: matchers, caps, wire, limits, recycling, WASI preopen, disk cache config ──
-
 #[test]
 fn host_matchers_capabilities_limits_wire_and_config_units() {
-  // OutboundHostMatcher: exact, wildcard, scheme, port, IPv6, trailing dot/slash, userinfo smuggling, malformed patterns.
   let m = OutboundHostMatcher::compile([
     "api.example.com", "https://secure.example.org:8443", "*.cdn.example.net", "192.0.2.10:8080", "[::1]", "https://[2001:DB8::1]:8443", "[2001:db8::2]:8080", "https://*.s.example.net:8443",
     "*.alt.example.net:9443", "https://*.tls.example.net", "port80.example.com:80", "port443.example.com:443", "http://plain.example.com/", "https://tls.example.com/", "allowed.com",
@@ -137,21 +106,16 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
   ] {
     assert!(matches!(OutboundHostMatcher::compile([bad]), Err(WasmHostError::InvalidManifest(_))), "expected InvalidManifest for bad pattern: {bad:?}");
   }
-
-  // Wire O(1) service registration, owner-checked unserve, and epoch monotonicity.
   let ctx = Context::new();
   let wire = Wire::for_context(&ctx).unwrap();
   assert_eq!((wire.service_count(), wire.get_service("demo").is_none()), (0, true));
-  let e0 = wire.service_epoch();
-  let svc = Arc::new(WasmRpcService::new_sync("demo", |_, p| Ok(p)));
+  let (e0, svc) = (wire.service_epoch(), Arc::new(WasmRpcService::new_sync("demo", |_, p| Ok(p))));
   wire.try_serve(1, "demo", Arc::clone(&svc)).unwrap();
   assert_eq!((wire.service_count(), wire.service_epoch()), (1, e0 + 1));
   assert!(wire.try_serve(2, "demo", Arc::new(WasmRpcService::new_sync("demo", |_, _| Ok(vec![])))).unwrap_err().contains("already registered"));
   assert!(!wire.unserve_owned(2, "demo") && wire.service_epoch() == e0 + 1);
   assert!(wire.unserve_owned(1, "demo") && wire.service_count() == 0 && wire.service_epoch() == e0 + 2);
   assert!(!wire.unserve_owned(1, "demo") && wire.service_epoch() == e0 + 2);
-
-  // Wire publish to WasmEvent listeners (empty skip + 64 KiB payload).
   assert_eq!(wire.publish(&ctx, "empty:topic", b"noop".to_vec(), 0).unwrap(), 0);
   let seen = Arc::new(Mutex::new(Vec::new()));
   let sc = Arc::clone(&seen);
@@ -171,10 +135,7 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
   assert_eq!(*seen.lock().unwrap(), vec![("wasm-only:topic".to_owned(), 64 * 1024, 0x11, 0x99, 3)]);
   disp.dispose_sync().unwrap();
   assert_eq!(ctx.listener_count_of::<WasmEvent>(), 0);
-
-  // Capabilities, caller context defaults, and source-aware denial hints.
-  let url = Url::parse("https://api.example.com/v1").unwrap();
-  let host = WasmRpcCallerContext::host();
+  let (url, host) = (Url::parse("https://api.example.com/v1").unwrap(), WasmRpcCallerContext::host());
   assert!(
     host.check_event_capability("e").is_ok() && host.check_outbound_host(&url).is_ok() && host.check_env_key("K").is_ok() && host.check_kv_store("s").is_ok() && host.check_variable("v").is_ok()
   );
@@ -213,8 +174,6 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
       && caps.allowed_provides().contains("p")
       && caps.allowed_outbound_hosts().is_allowed(&url)
   );
-
-  // Limits: max_call_duration clamp, zero epoch_tick_interval, recycling limits & clamping.
   let ceil = WasmResourceLimits { max_call_duration: Some(Duration::from_secs(5)), ..Default::default() };
   assert_eq!(WasmResourceLimits { max_call_duration: Some(Duration::from_secs(30)), ..Default::default() }.clamp_to(&ceil).max_call_duration, Some(Duration::from_secs(5)));
   assert_eq!(WasmResourceLimits { max_call_duration: Some(Duration::from_secs(2)), ..Default::default() }.clamp_to(&ceil).max_call_duration, Some(Duration::from_secs(2)));
@@ -244,8 +203,6 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
   let rtight =
     rhost.apply_manifest_limits(&WasmManifestLimits { max_invocations_per_instance: Some(3), max_idle_memory_bytes: Some(2 * 1024 * 1024), idle_ttl_ms: Some(5_000), ..Default::default() }).unwrap();
   assert_eq!((rtight.max_invocations_per_instance, rtight.max_idle_memory_bytes, rtight.idle_ttl), (Some(3), Some(2 * 1024 * 1024), Some(Duration::from_secs(5))));
-
-  // Wire format parity: WasmEventEnvelope & WasmConfigSchema.
   #[derive(Serialize, Deserialize)]
   struct LegacyEnv {
     event_name: String,
@@ -261,8 +218,6 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
   let mut hs = cordis_package_wasm::WasmConfigSchema::new().with_strict(true);
   hs.fields.insert("token".into(), cordis_package_wasm::WasmConfigFieldSchema::required(cordis_package_wasm::WasmConfigFieldType::String).with_secret(true));
   assert_eq!(encode_postcard(&ws).unwrap(), encode_postcard(&hs).unwrap());
-
-  // WASI preopen validation & clamping.
   assert!(WasmWasiPolicy::default().preopened_dirs.is_empty());
   for bad in [
     WasmWasiPolicy::new().with_read_only_dir("", "/data"),
@@ -285,9 +240,6 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
   );
   assert!(req.clamp_to(&WasmWasiPolicy::default(), clamp_limits).preopened_dirs.is_empty());
 }
-
-// ── 2. Wire direct, hybrid, recursive, and concurrent event routing ─────────
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   let ctx = Context::new();
@@ -310,7 +262,6 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   let (fa, _, _) = mount_active(&ctx, &loader, "da", build_event_pubsub_plugin_wasm("t:direct", "ra"), Inject::from_names(["ra"]), None, None).await;
   let (fb, _, _) = mount_active(&ctx, &loader, "db", build_event_pubsub_plugin_wasm("t:direct", "rb"), Inject::from_names(["rb"]), None, None).await;
   assert_eq!((ctx.listener_count_of::<WasmEvent>(), wire.topic_count(), wire.publish(&ctx, "unsub", vec![0xBB; 16], 0).unwrap()), (1, 1, 0));
-
   for size in [64usize, 4 * 1024, 16 * 1024] {
     let mut payload = vec![0x21u8; size];
     payload[0] = 0x5A;
@@ -321,8 +272,6 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   }
   tokio::task::yield_now().await;
   assert!(rx_a.try_recv().is_err() && rx_b.try_recv().is_err());
-
-  // Hybrid: multiple external WasmEvent listeners share one Arc<[u8]>, zero WASM duplicates, plus recursive inner publish.
   let (tx_in, mut rx_in) = mpsc::unbounded_channel::<Vec<u8>>();
   ctx
     .provide_named(
@@ -367,7 +316,6 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_in.recv()).await.unwrap().unwrap(), b"inner");
   tokio::task::yield_now().await;
   assert!(rx_a.try_recv().is_err());
-  // Direct host emit::<WasmEvent> still reaches WASM subscribers.
   ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:inner".into(), payload: Arc::from(b"host".as_slice()), hops: 0 }).unwrap();
   assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_in.recv()).await.unwrap().unwrap(), b"host");
   d1.dispose_sync().unwrap();
@@ -376,8 +324,6 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   fb.dispose().await.unwrap();
   fin.dispose().await.unwrap();
   assert_eq!((wire.topic_count(), ctx.listener_count_of::<WasmEvent>()), (0, 0));
-
-  // Concurrent subscribe/unsubscribe/publish race with external listener + surviving subscriber probe.
   let (rtx, mut rrx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
   ctx
     .provide_named(
@@ -427,9 +373,7 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   let mut active_t = "r:a";
   for iter in 0..12u32 {
     let (nc, nt) = if active_t == "r:a" { (&cb, "r:b") } else { (&ca, "r:a") };
-    let comp = rloader.into_component(nc.clone(), ComponentOptions { inject: inj.clone(), ..Default::default() }).unwrap();
-    let old = active_f;
-    let cm = ctx.clone();
+    let (comp, old, cm) = (rloader.into_component(nc.clone(), ComponentOptions { inject: inj.clone(), ..Default::default() }).unwrap(), active_f, ctx.clone());
     let (dr, mr) = tokio::join!(
       tokio::spawn(async move { old.dispose().await.unwrap() }),
       tokio::spawn(async move {
@@ -465,9 +409,6 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   ext_d.dispose_sync().unwrap();
   assert_eq!((wire.topic_count(), ctx.listener_count_of::<WasmEvent>()), (0, 0));
 }
-
-// ── 3. Plugin RPC, events, capability scoping, bidirectional bridge, inline FIFO ──
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PluginCfg {
   greeting: String,
@@ -478,11 +419,9 @@ struct EchoResp {
   reply: String,
   count: u32,
 }
-
 #[tokio::test]
 async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
-  let ctx = Context::new();
-  let seen = Arc::new(Mutex::new(Vec::<EchoResp>::new()));
+  let (ctx, seen) = (Context::new(), Arc::new(Mutex::new(Vec::<EchoResp>::new())));
   let sc = Arc::clone(&seen);
   ctx
     .provide_named(
@@ -496,13 +435,10 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
       })),
     )
     .unwrap();
-
-  let init_p = encode_postcard(&PluginCfg { greeting: "cordis".into(), repeat: 21 }).unwrap();
-  let call_r = encode_postcard(&EchoResp { reply: "hello cordis".into(), count: 42 }).unwrap();
+  let (init_p, call_r) = (encode_postcard(&PluginCfg { greeting: "cordis".into(), repeat: 21 }).unwrap(), encode_postcard(&EchoResp { reply: "hello cordis".into(), count: 42 }).unwrap());
   let tmp = TempDir::new("rpc-int");
   let wpath = tmp.join("echo.wasm");
   std::fs::write(&wpath, build_service_calling_plugin_wasm_with_payload("echo", "greet", &init_p, Some(&call_r))).unwrap();
-
   let loader = default_loader();
   let compiled = compile_file(&loader, &wpath, CompileOptions::default()).await.unwrap();
   let obs = WasmPluginObserver::new();
@@ -514,8 +450,6 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   assert_eq!(handle.call_service_typed::<(), EchoResp>("echo", "greet", &()).await.unwrap(), EchoResp { reply: "hello cordis".into(), count: 42 });
   assert_eq!(handle.name().as_ptr(), handle.clone().name().as_ptr());
   fiber.dispose().await.unwrap();
-
-  // Inject capability denial + native addon rejection.
   ctx.provide_named("secret", Arc::new(WasmRpcService::new_sync("secret", |_, _| Ok(vec![])))).unwrap();
   let unauth = compile_bytes(&loader, "unauth", build_service_calling_plugin_wasm("secret", "steal", None), CompileOptions::default()).await.unwrap();
   let uf = ctx.use_component_with(loader.into_component(unauth, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
@@ -523,8 +457,6 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   for ext in ["node", "so", "dylib", "dll"] {
     assert!(matches!(compile_file(&loader, format!("/tmp/forbidden.{ext}"), CompileOptions::default()).await.err().unwrap(), WasmHostError::NativeAddonForbidden { .. }));
   }
-
-  // Event pubsub round-trip, self-emit, shared listener cleanup, call_event_bytes, and inline FIFO when concurrency==1.
   let (tx, mut rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
   ctx
     .provide_named(
@@ -540,7 +472,6 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   let (f1, h1, _) = mount_active(&ctx, &ev_l, "sub1", build_event_pubsub_plugin_wasm("t:alpha", "rec"), Inject::from(["rec"]), None, None).await;
   let (f2, _, _) = mount_active(&ctx, &ev_l, "sub2", build_event_pubsub_plugin_wasm("t:beta", "rec"), Inject::from(["rec"]), None, None).await;
   assert_eq!(ctx.listener_count(WasmEvent::NAME), 1);
-
   ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:other".into(), payload: Arc::from(b"x".as_slice()), hops: 0 }).unwrap();
   for seq in 0u8..4 {
     ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:alpha".into(), payload: Arc::from([seq]), hops: 0 }).unwrap();
@@ -559,8 +490,6 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   f1.dispose().await.unwrap();
   f2.dispose().await.unwrap();
   assert_eq!(ctx.listener_count(WasmEvent::NAME), 0);
-
-  // Bidirectional native <-> WASM bridge + unauthorized emitter blocked.
   let native_seen = Arc::new(Mutex::new(Vec::<EchoResp>::new()));
   let ns = Arc::clone(&native_seen);
   let _nd = ctx
@@ -574,8 +503,7 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
       EventOptions::default(),
     )
     .unwrap();
-  let bl = default_loader().with_allowed_inject(["rec"]).with_allowed_events(["b:to-native"]);
-  let msg = EchoResp { reply: "hi".into(), count: 7 };
+  let (bl, msg) = (default_loader().with_allowed_inject(["rec"]).with_allowed_events(["b:to-native"]), EchoResp { reply: "hi".into(), count: 7 });
   let ew = build_event_emit_plugin_wasm_with_payload("b:to-native", &encode_postcard(&msg).unwrap());
   let (fe, _, _) = mount_active(&ctx, &bl, "em-ok", ew.clone(), Inject::default(), Some(WasmPluginManifest::new("em-ok").with_allowed_events(["b:to-native"])), None).await;
   assert_eq!(*native_seen.lock().unwrap(), vec![msg]);
@@ -584,12 +512,8 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   fe.dispose().await.unwrap();
   fd.dispose().await.unwrap();
 }
-
-// ── 4. Subscribed event delivery: concurrency, serialization, errors, panics, in-flight dispose ──
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics() {
-  // Genuine concurrent dispatch across 4 pooled instances synchronized by a 4-party Barrier.
   let ctx = Context::new();
   let (active, peak, done_cnt) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
   let barrier = Arc::new(tokio::sync::Barrier::new(4));
@@ -623,8 +547,6 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   }
   assert_eq!((peak.load(Ordering::Acquire), done_cnt.load(Ordering::Acquire)), (4, 4));
   f_par.dispose().await.unwrap();
-
-  // Strictly serial when max_instances=1.
   let (s_act, s_peak, s_ord, s_done) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
   let (sa, sp, so, sd) = (Arc::clone(&s_act), Arc::clone(&s_peak), Arc::clone(&s_ord), Arc::clone(&s_done));
   ctx
@@ -658,8 +580,6 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   tokio::time::timeout(Duration::from_secs(5), s_done.notified()).await.unwrap();
   assert_eq!((s_peak.load(Ordering::Acquire), s_ord.lock().unwrap().clone()), (1, vec![0, 1, 2, 3]));
   f_ser.dispose().await.unwrap();
-
-  // Error observation + in-flight dispose + JoinError panic reporting.
   ctx.provide_named("fail_svc", Arc::new(WasmRpcService::new("fail_svc", |_, _| Box::pin(async { Err("boom".into()) })))).unwrap();
   let (err_n, err_c) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
   let (en, ec) = (Arc::clone(&err_n), Arc::clone(&err_c));
@@ -683,7 +603,6 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   tokio::time::timeout(Duration::from_secs(5), err_n.notified()).await.unwrap();
   assert_eq!(err_obs.error_count(), 4);
   f_err.dispose().await.unwrap();
-
   let (inf, all_in) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
   let (ic, ai) = (Arc::clone(&inf), Arc::clone(&all_in));
   ctx
@@ -706,8 +625,6 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   }
   tokio::time::timeout(Duration::from_secs(5), all_in.notified()).await.unwrap();
   tokio::time::timeout(Duration::from_secs(5), f_hang.dispose()).await.unwrap().unwrap();
-
-  // Task join panic reported to observer and ErrorEvent.
   let pctx = Context::new();
   pctx.provide_named("panic_rpc", Arc::new(WasmRpcService::new_sync("panic_rpc", |_, _| -> Result<Vec<u8>, String> { panic!("host panic") }))).unwrap();
   let (ctx_errs, obs_errs, pn) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
@@ -744,14 +661,9 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   assert!(ctx_errs.lock().unwrap().iter().any(|m| m.contains("task join error") && m.contains("panic-p")));
   pf.dispose().await.unwrap();
 }
-
-// ── 5. Pool parallelism, LIFO reuse, concurrent join_all disposal, observer & pool metrics ──
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
-  // Parallel bounded pool (8 concurrent calls through 8-way barrier).
-  let ctx = Context::new();
-  let done8 = Arc::new(AtomicUsize::new(0));
+  let (ctx, done8) = (Context::new(), Arc::new(AtomicUsize::new(0)));
   let d8 = Arc::clone(&done8);
   ctx
     .provide_named(
@@ -780,8 +692,6 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
   }
   assert_eq!(done8.load(Ordering::SeqCst), 16);
   f8.dispose().await.unwrap();
-
-  // Single-store warm reuse + disposal (normal & error-on-dispose).
   for fail_dispose in [false, true] {
     let pctx = Context::new();
     let (next_id, disp_ids) = (Arc::new(AtomicU64::new(1)), Arc::new(Mutex::new(Vec::<u64>::new())));
@@ -849,8 +759,6 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
       assert!(pl.verify_ledger().is_ok());
     }
   }
-
-  // Observer snapshot, reset, health transitions (Healthy -> Aborted -> Disposed), and live pool metrics.
   let (ent, rel) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
   let (en, rn) = (Arc::clone(&ent), Arc::clone(&rel));
   ctx
@@ -882,20 +790,14 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
   fm.dispose().await.unwrap();
   assert_eq!(hm.health(), WasmPluginHealth::Disposed);
 }
-
-// ── 6. Fuel, host-call caps, emit payload bounds, timeouts, partial drain & dispose deadlines ──
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
-  // Profile defaults & clamp_to.
   let (min_l, std_l, poly_l) =
     (WasmResourceLimits::from_profile(WasmResourceProfile::Minimal), WasmResourceLimits::from_profile(WasmResourceProfile::Standard), WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot));
   assert!(min_l.max_host_calls.unwrap() < std_l.max_host_calls.unwrap() && std_l.max_host_calls.unwrap() < poly_l.max_host_calls.unwrap() && min_l.host_call_fuel_cost.unwrap() > 0);
   assert_eq!(poly_l.clamp_to(&min_l).max_host_calls, min_l.max_host_calls);
   let unl = WasmResourceLimits { max_host_calls: None, host_call_fuel_cost: None, ..Default::default() };
   assert_eq!((unl.clamp_to(&unl).max_host_calls, unl.clamp_to(&unl).host_call_fuel_cost), (None, None));
-
-  // Oversized host.emit payload rejected with error + Warn log.
   let ctx = Context::new();
   let (sink, logs) = capture_sink();
   let emit_w = compile_plugin(
@@ -913,8 +815,6 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   assert!(matches!(ef.settle().await, FiberSnapshot::Failed { reason } if reason.contains("16") && reason.contains("8") && reason.contains("payload")));
   assert!(logs.lock().unwrap().iter().any(|(_, l, m)| *l == WasmLogLevel::Warn && m.contains("payload")));
   ef.dispose().await.unwrap();
-
-  // Host-call cap + fuel charging + reset across pooled calls.
   let rpc_cnt = Arc::new(AtomicUsize::new(0));
   let rc = Arc::clone(&rpc_cnt);
   ctx
@@ -933,10 +833,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
       host_emit: true,
       host_call: true,
       defs: r#"(data (i32.const 512) "msg") (data (i32.const 520) "ev:cap") (data (i32.const 536) "echo") (data (i32.const 544) "ping")"#,
-      on_call: r#"(local $t i32) (local $i i32) (local.set $t (i32.load8_u (local.get $meth_ptr)))
-      (if (i32.eq (local.get $t) (i32.const 108)) (then (loop $l (call $host_log (i32.const 2) (i32.const 512) (i32.const 3)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.lt_u (local.get $i) (i32.const 5)))) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (return (i32.const 256))))
-      (if (i32.eq (local.get $t) (i32.const 101)) (then (loop $e (call $host_emit (i32.const 520) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 256)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $e (i32.lt_u (local.get $i) (i32.const 3)))) (return (i32.const 256))))
-      (loop $c (call $host_call (i32.const 536) (i32.const 4) (i32.const 544) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $c (i32.lt_u (local.get $i) (i32.const 3)))) (i32.const 256)"#,
+      on_call: r#"(local $t i32) (local $i i32) (local.set $t (i32.load8_u (local.get $meth_ptr))) (if (i32.eq (local.get $t) (i32.const 108)) (then (loop $l (call $host_log (i32.const 2) (i32.const 512) (i32.const 3)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.lt_u (local.get $i) (i32.const 5)))) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (return (i32.const 256)))) (if (i32.eq (local.get $t) (i32.const 101)) (then (loop $e (call $host_emit (i32.const 520) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 256)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $e (i32.lt_u (local.get $i) (i32.const 3)))) (return (i32.const 256)))) (loop $c (call $host_call (i32.const 536) (i32.const 4) (i32.const 544) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $c (i32.lt_u (local.get $i) (i32.const 3)))) (i32.const 256)"#,
       ..Default::default()
     },
   );
@@ -952,8 +849,6 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   assert!(hc.call_service("s", "call3", vec![]).await.unwrap_err().to_string().contains("host call limit exceeded"));
   assert_eq!(rpc_cnt.load(Ordering::SeqCst), 2);
   fc.dispose().await.unwrap();
-
-  // Unified fuel metering (60%+60% -> OutOfFuel, underflow -> OutOfFuel, unbounded -> ok, timeout records consumed fuel).
   let fuel_w = compile_plugin(
     "ufuel",
     PluginSpec {
@@ -961,14 +856,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
       host_log: true,
       host_call: true,
       defs: r#"(data (i32.const 512) "msg") (data (i32.const 520) "slow") (data (i32.const 528) "hang")"#,
-      on_call: r#"(local $t i32) (local $i i32) (local.set $t (i32.load8_u (local.get $meth_ptr)))
-      (if (i32.eq (local.get $t) (i32.const 98)) (then
-        (loop $b (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $b (i32.lt_u (local.get $i) (i32.const 7500))))
-        (local.set $i (i32.const 0)) (loop $lg (call $host_log (i32.const 2) (i32.const 512) (i32.const 3)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $lg (i32.lt_u (local.get $i) (i32.const 3))))
-        (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (return (i32.const 256))))
-      (if (i32.eq (local.get $t) (i32.const 111)) (then (call $host_log (i32.const 2) (i32.const 512) (i32.const 3)) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (return (i32.const 256))))
-      (loop $bs (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $bs (i32.lt_u (local.get $i) (i32.const 1000))))
-      (call $host_call (i32.const 520) (i32.const 4) (i32.const 528) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256)) (i32.const 256)"#,
+      on_call: r#"(local $t i32) (local $i i32) (local.set $t (i32.load8_u (local.get $meth_ptr))) (if (i32.eq (local.get $t) (i32.const 98)) (then (loop $b (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $b (i32.lt_u (local.get $i) (i32.const 7500)))) (local.set $i (i32.const 0)) (loop $lg (call $host_log (i32.const 2) (i32.const 512) (i32.const 3)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $lg (i32.lt_u (local.get $i) (i32.const 3)))) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (return (i32.const 256)))) (if (i32.eq (local.get $t) (i32.const 111)) (then (call $host_log (i32.const 2) (i32.const 512) (i32.const 3)) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (return (i32.const 256)))) (loop $bs (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $bs (i32.lt_u (local.get $i) (i32.const 1000)))) (call $host_call (i32.const 520) (i32.const 4) (i32.const 528) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256)) (i32.const 256)"#,
       ..Default::default()
     },
   );
@@ -1015,8 +903,6 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   assert!(matches!(ht.call_service("s", "slow", vec![]).await.unwrap_err().trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })));
   assert!(ot.last_fuel_consumed() >= 25_000);
   ft.dispose().await.unwrap();
-
-  // Blocking (start) timeout + remaining budget handoff into call_apply + zero-remaining abort.
   let spin_start = compile_plugin("spin-start", PluginSpec { defs: "(func $s (loop $l (br $l))) (start $s)", ..Default::default() });
   let sl = permissive_loader(WasmResourceLimits {
     init_fuel: None,
@@ -1027,11 +913,9 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     ..Default::default()
   });
   let sc = compile_bytes(&sl, "spin-start", spin_start, CompileOptions::default()).await.unwrap();
-  let t0 = Instant::now();
-  let sf = ctx.use_component_with(sl.into_component(sc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let (t0, sf) = (Instant::now(), ctx.use_component_with(sl.into_component(sc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap());
   assert!(matches!(sf.settle().await, FiberSnapshot::Failed { reason } if reason.contains("instantiate") && reason.contains("wall-clock call timeout exceeded")));
   assert!(t0.elapsed() < Duration::from_secs(2));
-
   let app_ent = Arc::new(AtomicUsize::new(0));
   let aec = Arc::clone(&app_ent);
   ctx
@@ -1066,7 +950,6 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     .unwrap();
   assert!(matches!(hf2.settle().await, FiberSnapshot::Failed { reason } if reason.contains("apply") && reason.contains("wall-clock call timeout exceeded")));
   assert_eq!(app_ent.load(Ordering::SeqCst), 1);
-
   let burn_start = compile_plugin(
     "burn-start",
     PluginSpec {
@@ -1105,8 +988,6 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     .unwrap();
   assert!(matches!(zf.settle().await, FiberSnapshot::Failed { reason } if (reason.contains("apply") || reason.contains("instantiate")) && reason.contains("wall-clock call timeout exceeded")));
   assert_eq!(never_c.load(Ordering::SeqCst), 0);
-
-  // Sticky abort after drain timeout + partial drain runs idle dispose while hung call stays aborted.
   let (etx, erx) = std::sync::mpsc::sync_channel::<()>(1);
   let (rtx, rrx) = std::sync::mpsc::sync_channel::<()>(1);
   let (etx_m, rrx_m, dfin) = (Arc::new(Mutex::new(Some(etx))), Arc::new(Mutex::new(rrx)), Arc::new(AtomicUsize::new(0)));
@@ -1117,8 +998,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     max_call_duration: Some(Duration::from_millis(80)),
     ..Default::default()
   });
-  let pd_cb = pd_l.clone();
-  let dfc = Arc::clone(&dfin);
+  let (pd_cb, dfc) = (pd_l.clone(), Arc::clone(&dfin));
   ctx
     .provide_named(
       "pd_gate",
@@ -1171,8 +1051,6 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   let _ = rtx.send(());
   let hung_err = hung.await.unwrap().unwrap_err();
   assert!(matches!(hung_err, WasmHostError::Plugin { .. }) || hung_err.to_string().contains("disposed"), "unexpected hung error: {hung_err}");
-
-  // Idle dispose still enforces dispose_fuel and epoch_deadline.
   let inf_d = compile_plugin("inf-disp", PluginSpec { dispose: "(loop $s (br $s))", ..Default::default() });
   for (lim, expect) in [
     (WasmResourceLimits { dispose_fuel: Some(5_000), epoch_deadline: Some(1_000), max_call_duration: Some(Duration::from_secs(2)), ..Default::default() }, "out of fuel"),
@@ -1181,8 +1059,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
       "epoch interrupted",
     ),
   ] {
-    let dctx = Context::new();
-    let errs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (dctx, errs) = (Context::new(), Arc::new(Mutex::new(Vec::<String>::new())));
     let ec = Arc::clone(&errs);
     let _el = dctx
       .on::<ErrorEvent, _>(
@@ -1199,12 +1076,8 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     assert!(errs.lock().unwrap().iter().any(|m| m.contains(expect)), "expected {expect}, got {:?}", errs.lock().unwrap());
   }
 }
-
-// ── 7. Prewarm, secondary apply, replenishment, and re-entrancy stack propagation ──
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
-  // ACTIVE_PLUGIN_STACK propagation across spawned delivery + JoinSet AND into schedule_replenishment apply().
   let ctx = Context::new();
   let wire = Wire::for_context(&ctx).unwrap();
   let (obs_j, j_err, j_done) = (WasmPluginObserver::new(), Arc::new(Mutex::new(None::<String>)), Arc::new(Notify::new()));
@@ -1241,8 +1114,6 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   tokio::time::timeout(Duration::from_secs(2), j_done.notified()).await.unwrap();
   assert!(j_err.lock().unwrap().as_ref().unwrap().contains("re-entrant call cycle detected"));
   fj.dispose().await.unwrap();
-
-  // Failed primary apply does not poison retry; trap respawns a fresh instance on next call.
   let (applies, fail_once) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
   let (ac, fo) = (Arc::clone(&applies), Arc::clone(&fail_once));
   ctx
@@ -1283,17 +1154,13 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   assert_eq!(applies.load(Ordering::SeqCst), 1);
   assert_eq!(ho.call_service("s", "ok", b"hi".to_vec()).await.unwrap(), b"hi");
   assert!(matches!(ho.call_service("s", "trap", b"T".to_vec()).await.unwrap_err().trap_kind(), Some(WasmTrapKind::Unreachable)));
-  // Next call lazily instantiates a fresh store after trap.
   assert_eq!(ho.call_service("s", "ok", b"after".to_vec()).await.unwrap(), b"after");
   assert_eq!(applies.load(Ordering::SeqCst), 2);
   f_ok.dispose().await.unwrap();
-
-  // Service-providing plugin succeeds across repeated runs & rejects second fiber.
   let lp = permissive_loader(WasmResourceLimits::default()).with_allowed_provides(["pw_svc"]);
   let cp = compile_bytes(&lp, "pw", build_echo_provide_plugin_wasm("pw_svc"), CompileOptions::default()).await.unwrap();
   for run in 0..3 {
-    let pctx = Context::new();
-    let po = WasmPluginObserver::new();
+    let (pctx, po) = (Context::new(), WasmPluginObserver::new());
     let fp = pctx
       .use_component_with(lp.into_component(cp.clone(), ComponentOptions { observer: Some(po.clone()), ..Default::default() }).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
       .unwrap();
@@ -1305,8 +1172,6 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
     }
     fp.dispose().await.unwrap();
   }
-
-  // Timeout traps slow call and disposal transitions health cleanly.
   ctx.provide_named("bw_app", Arc::new(WasmRpcService::new_sync("bw_app", |_, _| Ok(vec![])))).unwrap();
   ctx
     .provide_named(
@@ -1327,13 +1192,9 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   fbw.dispose().await.unwrap();
   assert_eq!(hbw.health(), WasmPluginHealth::Disposed);
 }
-
-// ── 8. Pooled calls: fast path, contention, disposal, reentrancy, affinity & recycling ──
-
 #[tokio::test]
 async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   let ctx = Context::new();
-  // Fast path with/without timeout and observer.
   for timeout in [Some(Duration::from_secs(30)), None] {
     let l = permissive_loader(WasmResourceLimits { max_call_duration: timeout, ..Default::default() });
     let (f, h, o) = mount_active(&ctx, &l, "fp", build_static_plugin_wasm(b"fp", b"pong"), Inject::default(), None, None).await;
@@ -1342,8 +1203,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
     }
     assert_eq!(o.invocation_count(), 3);
     let mid_health = Arc::new(Mutex::new(None));
-    let mh = Arc::clone(&mid_health);
-    let hp = h.clone();
+    let (mh, hp) = (Arc::clone(&mid_health), h.clone());
     let _ef = f
       .effect(
         move || {
@@ -1358,8 +1218,6 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
     f.dispose().await.unwrap();
     assert_eq!((*mid_health.lock().unwrap(), h.health()), (Some(WasmPluginHealth::Aborted), WasmPluginHealth::Disposed));
   }
-
-  // Contended permit wait + disposal cancels contended wait & in-flight call.
   let (ent, rel, cnt) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
   let (en, rn, cc) = (Arc::clone(&ent), Arc::clone(&rel), Arc::clone(&cnt));
   ctx
@@ -1388,7 +1246,6 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   rel.notify_one();
   let (r1, r2) = tokio::join!(t1, t2);
   assert_eq!((r1.unwrap().unwrap(), r2.unwrap(), o1.invocation_count()), (b"done".to_vec(), b"done".to_vec(), 2));
-  // Now dispose while contended.
   let (hc, hd) = (h1.clone(), h1.clone());
   let inf = tokio::spawn(async move { hc.call_service_bytes("s", "i", b"").await });
   tokio::time::timeout(Duration::from_secs(5), ent.notified()).await.expect("in-flight holder entered");
@@ -1399,13 +1256,10 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   assert!(wait.await.unwrap_err().to_string().contains("disposed"));
   assert!(h1.call_service_bytes("s", "a", b"").await.unwrap_err().to_string().contains("disposed"));
   rel.notify_waiters();
-
-  // Single-store re-entrant call cycle detection.
   {
     let (svc_n, ok_d, fail_d) = ("re1", 0u8, 1u8);
     let obs = WasmPluginObserver::new();
-    let oc = obs.clone();
-    let sn = svc_n.to_owned();
+    let (oc, sn) = (obs.clone(), svc_n.to_owned());
     ctx
       .provide_named(
         svc_n,
@@ -1434,17 +1288,13 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
     assert_eq!(hr.call_service(svc_n, "step", vec![0]).await.unwrap(), vec![0]);
     fr.dispose().await.unwrap();
   }
-
-  // Instance recycling after max_invocations_per_instance and max_idle_memory_bytes resets store state.
   ctx.provide_named("af_g", Arc::new(WasmRpcService::new_sync("af_g", |_, _| Ok(vec![])))).unwrap();
   let li = permissive_loader(WasmResourceLimits { max_invocations_per_instance: Some(2), ..Default::default() });
   let (fi, hi, _) = mount_active(&ctx, &li, "rinv", build_stateful_affinity_plugin_wasm("af_g"), Inject::from_names(["af_g"]), None, None).await;
   assert_eq!(hi.call_service_typed::<u8, (u8, u8)>("s", "set", &77u8).await.unwrap(), (77, 1));
   assert_eq!(hi.call_service_typed::<u8, (u8, u8)>("s", "get", &0u8).await.unwrap(), (77, 2));
-  // 2 invocations reached -> recycled -> fresh store has counter reset to 1.
   assert_eq!(hi.call_service_typed::<u8, (u8, u8)>("s", "get", &0u8).await.unwrap(), (0, 1));
   fi.dispose().await.unwrap();
-
   let mem_grow_wasm = compile_plugin(
     "rmem",
     PluginSpec {
@@ -1456,21 +1306,15 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   let parse_pages = |b: Vec<u8>| -> (u32, u32) { (u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap())) };
   let lm = permissive_loader(WasmResourceLimits { max_idle_memory_bytes: Some(128 * 1024), ..Default::default() });
   let (fm, hm, _) = mount_active(&ctx, &lm, "rmem", mem_grow_wasm.clone(), Inject::default(), None, None).await;
-  // Call 1 grows linear memory from 1 page (64 KiB) to 5 pages (320 KiB > 128 KiB cap) -> recycled on check-in.
   assert_eq!(parse_pages(hm.call_service_bytes("s", "g", b"").await.unwrap()), (1, 5));
-  // Call 2 MUST observe a fresh 1-page linear memory (reset by pooling/instance recycle), not 5 pages.
   assert_eq!(parse_pages(hm.call_service_bytes("s", "g", b"").await.unwrap()), (1, 5));
   fm.dispose().await.unwrap();
-  // Control check without max_idle_memory_bytes: same store retains grown pages across invocations.
   let lm_norec = permissive_loader(WasmResourceLimits { max_idle_memory_bytes: None, ..Default::default() });
   let (fm2, hm2, _) = mount_active(&ctx, &lm_norec, "rmem-norec", mem_grow_wasm, Inject::default(), None, None).await;
   assert_eq!(parse_pages(hm2.call_service_bytes("s", "g", b"").await.unwrap()), (1, 5));
   assert_eq!(parse_pages(hm2.call_service_bytes("s", "g", b"").await.unwrap()), (5, 9));
   fm2.dispose().await.unwrap();
 }
-
-// ── 9. Paused-time tests: shared acquire+exec deadline & idle_ttl eviction ──
-
 #[tokio::test(start_paused = true)]
 async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
   let ctx = Context::new();
@@ -1499,11 +1343,9 @@ async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
     )
     .unwrap();
   ctx.provide_named("td", Arc::new(WasmRpcService::new_sync("td", |_, _| Ok(vec![])))).unwrap();
-
   let timeout = Duration::from_millis(100);
   let l = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_call_duration: Some(timeout), epoch_tick_interval: None, ..Default::default() });
   let (f, h, obs) = mount_active(&ctx, &l, "ts", build_gated_loop_plugin_wasm("tg", "td", 1, b"ok"), Inject::from_names(["tg", "td"]), None, None).await;
-  // Timeout during permit wait.
   let (h1, h2) = (h.clone(), h.clone());
   let holder = tokio::spawn(async move { h1.call_service_bytes("s", "h", b"").await });
   tokio::time::timeout(Duration::from_secs(5), ef.notified()).await.expect("holder entered tg");
@@ -1512,8 +1354,6 @@ async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
   tokio::time::advance(Duration::from_millis(101)).await;
   assert!(matches!(waiter.await.unwrap_err().trap_kind(), Some(WasmTrapKind::CallTimedOut { timeout: t }) if *t == timeout));
   let _ = holder.await.unwrap();
-
-  // Shared deadline across acquire (60ms) + execution (remaining 40ms).
   gc.store(0, Ordering::Release);
   let (ha, hb) = (h.clone(), h.clone());
   let ca = tokio::spawn(async move { ha.call_service_bytes("s", "a", b"").await });
@@ -1532,8 +1372,6 @@ async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
   assert_eq!(obs.invocation_count(), inv_before + 1);
   rs.notify_one();
   f.dispose().await.unwrap();
-
-  // idle_ttl evicts expired store on next call and resets guest state.
   ctx.provide_named("ttl_g", Arc::new(WasmRpcService::new_sync("ttl_g", |_, _| Ok(vec![])))).unwrap();
   let lt = permissive_loader(WasmResourceLimits { idle_ttl: Some(Duration::from_secs(10)), ..Default::default() });
   let (ft, ht, _) = mount_active(&ctx, &lt, "ttl", build_stateful_affinity_plugin_wasm("ttl_g"), Inject::from_names(["ttl_g"]), None, None).await;
@@ -1544,23 +1382,17 @@ async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
   assert_eq!(ht.call_service_typed::<u8, (u8, u8)>("s", "get", &0u8).await.unwrap(), (0, 1));
   ft.dispose().await.unwrap();
 }
-
-// ── 10. Loader: LRU cache, singleflight, signatures, BLAKE3, core reject, module_root, metrics ──
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
-  // LRU cache: cap 0, 1, 2, 3, touch/evict/clear.
   let (a, b, c, d) = (minimal_bytes(1), minimal_bytes(2), minimal_bytes(3), minimal_bytes(4));
   let cap0 = permissive_loader(WasmResourceLimits { max_cached_components: 0, ..Default::default() });
   compile_bytes(&cap0, "a0", a.clone(), CompileOptions::default()).await.unwrap();
   assert!((cap0.cached_component_count(), cap0.evict_cached_component(&a)) == (0, false));
-
   let cap1 = permissive_loader(WasmResourceLimits { max_cached_components: 1, ..Default::default() });
   let c1 = compile_bytes(&cap1, "a1", a.clone(), CompileOptions::default()).await.unwrap();
   assert!(c1.same_pre(&compile_bytes(&cap1, "a1-h", a.clone(), CompileOptions::default()).await.unwrap()) && cap1.compile_count() == 1);
   compile_bytes(&cap1, "b1", b.clone(), CompileOptions::default()).await.unwrap();
   assert!(!cap1.evict_cached_component(&a) && cap1.evict_cached_component(&b) && cap1.cached_component_count() == 0);
-
   let cap2 = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
   compile_bytes(&cap2, "a", a.clone(), CompileOptions::default()).await.unwrap();
   compile_bytes(&cap2, "b", b.clone(), CompileOptions::default()).await.unwrap();
@@ -1569,17 +1401,12 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   assert!(!cap2.evict_cached_component(&b) && cap2.evict_cached_component(&a) && cap2.cached_component_count() == 1);
   cap2.clear_component_cache();
   assert_eq!(cap2.cached_component_count(), 0);
-
   let cap3 = permissive_loader(WasmResourceLimits { max_cached_components: 3, ..Default::default() });
   for (n, bs) in [("a", &a), ("b", &b), ("c", &c), ("a1", &a), ("a2", &a), ("d", &d)] {
     compile_bytes(&cap3, n, bs.clone(), CompileOptions::default()).await.unwrap();
   }
   assert!(!cap3.evict_cached_component(&b) && cap3.evict_cached_component(&c) && cap3.cached_component_count() == 2);
-
-  // Concurrent singleflight deduplication + failure cleanup.
-  let sf_l = default_loader();
-  let sf_b = minimal_bytes(42);
-  let bar = Arc::new(Barrier::new(4));
+  let (sf_l, sf_b, bar) = (default_loader(), minimal_bytes(42), Arc::new(Barrier::new(4)));
   let mut js = tokio::task::JoinSet::new();
   for i in 0..4 {
     let (l, bs, br) = (sf_l.clone(), sf_b.clone(), Arc::clone(&bar));
@@ -1600,14 +1427,9 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
     assert!(matches!(&err, WasmHostError::Plugin { source, .. } if matches!(source.as_ref(), WasmHostError::Wasmtime(_) | WasmHostError::InvalidArtifact { .. })), "unexpected compile error: {err:?}");
   }
   assert_eq!(sf_l.in_flight_len(), 0);
-
-  // Inline ML-DSA-65 manifest verification, tamper/replay/escalation/untrusted rejection, and BLAKE3 pinning.
-  let kp = MlDsa65Keypair::generate().unwrap();
-  let wb = minimal_bytes(77);
-  let dig = blake3_hash(&wb);
-  let base_m = WasmPluginManifest::new("signed-p").with_inject(["logger"]).with_allowed_events(["ping"]);
-  let signed_m = with_inline_sig(&kp, &wb, base_m);
-  let sig_l = trusted_loader(&kp);
+  let (kp, wb) = (MlDsa65Keypair::generate().unwrap(), minimal_bytes(77));
+  let (dig, base_m) = (blake3_hash(&wb), WasmPluginManifest::new("signed-p").with_inject(["logger"]).with_allowed_events(["ping"]));
+  let (signed_m, sig_l) = (with_inline_sig(&kp, &wb, base_m), trusted_loader(&kp));
   let c_sig = compile_bytes(&sig_l, &signed_m.name, wb.clone(), opts_manifest(signed_m.clone())).await.unwrap();
   assert_eq!((c_sig.digest(), c_sig.signer_key_id()), (dig, Some(kp.public_key().key_id())));
   let tmp = TempDir::new("loader-suite");
@@ -1626,7 +1448,6 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   assert!(matches!(compile_bytes(&unt, &signed_m.name.clone(), wb.clone(), opts_manifest(signed_m)).await.err().unwrap(), WasmHostError::UntrustedKey { .. }));
   assert_eq!(unt.ledger_len(), 1);
   assert!(unt.verify_ledger().is_ok());
-
   let b3_m = WasmPluginManifest::new("b3").with_expected_blake3(dig.to_hex());
   let c_b3 = compile_bytes(&sf_l, "b3", wb.clone(), opts_manifest(b3_m.clone())).await.unwrap();
   assert_eq!(c_b3.digest(), dig);
@@ -1635,8 +1456,6 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
     compile_bytes(&sf_l, "b3-bad", wb.clone(), opts_manifest(WasmPluginManifest::new("b3-bad").with_expected_blake3("0".repeat(64)))).await.err().unwrap(),
     WasmHostError::DigestMismatch { .. }
   ));
-
-  // Core 1.0 module & truncated/unknown header rejection across file, bytes, manifest, and signed entrypoints.
   let core = b"\0asm\x01\x00\x00\x00".to_vec();
   let cpath = tmp.join("core.wasm");
   std::fs::write(&cpath, &core).unwrap();
@@ -1655,11 +1474,8 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   let bad_ext = tmp.join("x.bin");
   std::fs::write(&bad_ext, b"\0asm").unwrap();
   assert!(matches!(compile_file(&sf_l, &bad_ext, CompileOptions::default()).await.err().unwrap(), WasmHostError::InvalidArtifact { .. }));
-
-  // module_root containment, sidecar confinement, and lazy root cache across clones.
   let root = tmp.join("ws");
-  let nested = root.join("sub");
-  let outside = tmp.join("out");
+  let (nested, outside) = (root.join("sub"), tmp.join("out"));
   std::fs::create_dir_all(&nested).unwrap();
   std::fs::create_dir_all(&outside).unwrap();
   let (in_p, out_p) = (nested.join("ok.wasm"), outside.join("esc.wasm"));
@@ -1672,20 +1488,15 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   for bad_p in [PathBuf::from("../out/esc.wasm"), out_p.clone()] {
     assert!(matches!(compile_file(&ml, bad_p, CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
   }
-  // Lazy missing root does not cache negative result; creating it later succeeds.
   let delayed = tmp.join("delayed");
   let dl = default_loader().with_module_root(&delayed);
-  let dl2 = dl.clone();
-  let dp = delayed.join("d.wasm");
+  let (dl2, dp) = (dl.clone(), delayed.join("d.wasm"));
   assert!(matches!(compile_file(&dl, &dp, CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
   std::fs::create_dir_all(&delayed).unwrap();
   std::fs::write(&dp, &wb).unwrap();
   compile_file(&dl, &dp, CompileOptions::default()).await.unwrap();
   compile_file(&dl2, &dp, CompileOptions::default()).await.unwrap();
-
-  // Sidecar .wasm.sig confinement & MissingSignature preservation.
-  let sml = trusted_loader(&kp).with_module_root(&root);
-  let miss_w = root.join("miss.wasm");
+  let (sml, miss_w) = (trusted_loader(&kp).with_module_root(&root), root.join("miss.wasm"));
   std::fs::write(&miss_w, &wb).unwrap();
   assert!(matches!(compile_file(&sml, &miss_w, CompileOptions::default()).await.err().unwrap(), WasmHostError::MissingSignature { .. }));
   let val_w = root.join("val.wasm");
@@ -1709,19 +1520,13 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
     symlink(&out_s, cordis_package_wasm::wasm_signature_sidecar_path(&es_w)).unwrap();
     assert!(matches!(compile_file(&sml, &es_w, CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
   }
-
-  // Loader compile & cache count tracking.
   let m_l = default_loader();
   assert_eq!(m_l.compile_count(), 0);
   compile_bytes(&m_l, "m1", minimal_bytes(91), CompileOptions::default()).await.unwrap();
   assert_eq!((m_l.cached_component_count(), m_l.compile_count()), (1, 1));
 }
-
-// ── 11. Current-thread JIT offload, shared epoch ticker, and WASI filesystem preopen ──
-
 #[tokio::test(flavor = "current_thread")]
 async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
-  // Heavy compile_file_async offloads JIT off the current_thread executor without blocking sibling tasks.
   let tmp = TempDir::new("jit-offload");
   let hpath = tmp.join("heavy.wasm");
   std::fs::write(&hpath, common::build_heavy_compile_plugin_wasm(400)).unwrap();
@@ -1736,8 +1541,6 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
   assert_eq!(sib_rx.await.unwrap(), 42, "sibling task on current_thread must make progress while compilation runs off-thread");
   sibling.await.unwrap();
   assert_eq!(compile_fut.await.unwrap().name(), "heavy");
-
-  // Shared epoch ticker advances 16 loaders, prunes dropped engines, and clamps 1ns -> 1ms.
   let loaders: Vec<_> =
     (0..16).map(|i| WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_millis(if i % 2 == 0 { 5 } else { 8 })), ..Default::default() }).unwrap()).collect();
   let weaks: Vec<_> = loaders.iter().map(WasmPluginLoader::tick_epoch_weak).collect();
@@ -1745,67 +1548,12 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
   assert!(weaks.iter().all(|w| w.strong_count() >= 2));
   drop(loaders);
   assert!(poll_until(Duration::from_secs(3), Duration::from_millis(5), || weaks.iter().all(|w| w.upgrade().is_none())).await);
-
   let clamped = WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_nanos(1)), ..Default::default() }).unwrap();
   assert_eq!(clamped.effective_epoch_tick_interval(), Some(Duration::from_millis(1)));
   assert!(poll_until(Duration::from_secs(2), Duration::from_millis(2), || clamped.tick_epoch() >= 1).await);
-
-  // WASI filesystem component exercises get-directories, open-at, and read under ReadOnly preopen:
-  // permits in-sandbox reads, blocks writes, blocks symlink escapes outside the preopened dir, and fails on missing host dir.
-  let mem_mod = mem_mod_wat(2, 4096, "");
-  let wasi_fs_imports = common::wasi_fs_imports_wat(false);
+  let (mem_mod, wasi_fs_imports) = (mem_mod_wat(2, 4096, ""), common::wasi_fs_imports_wat(false));
   let wasi_fs_w = wat::parse_str(format!(
-    r#"(component
-{wasi_fs_imports}
-{mem_mod}
-    (alias export $fp "get-directories" (func $get_dirs))
-    (alias export $ft "[method]descriptor.open-at" (func $open_at))
-    (alias export $ft "[method]descriptor.read" (func $read_desc))
-    (core func $c_get_dirs (canon lower (func $get_dirs) (memory $memory) (realloc $realloc)))
-    (core func $c_open_at (canon lower (func $open_at) (memory $memory) (realloc $realloc)))
-    (core func $c_read (canon lower (func $read_desc) (memory $memory) (realloc $realloc)))
-    (core module $m
-      (import "env" "memory" (memory 2))
-      (import "env" "get_dirs" (func $get_dirs (param i32)))
-      (import "env" "open_at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32)))
-      (import "env" "read" (func $read (param i32 i64 i64 i32)))
-      (data (i32.const 1024) "no-preopen")
-      (data (i32.const 1040) "open-denied")
-      (data (i32.const 1056) "read-failed")
-      (data (i32.const 1072) "opened-rw")
-      (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-      (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-      (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
-        (local $dir i32) (local $fd i32) (local $is_write i32)
-        (call $get_dirs (i32.const 512))
-        (if (i32.eqz (i32.load (i32.const 516))) (then
-          (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1024)) (i32.store (i32.const 264) (i32.const 10))
-          (return (i32.const 256))))
-        (local.set $dir (i32.load (i32.load (i32.const 512))))
-        (local.set $is_write (i32.and (i32.gt_u (local.get $ml) (i32.const 0)) (i32.eq (i32.load8_u (local.get $mp)) (i32.const 119))))
-        (if (local.get $is_write)
-          (then (call $open_at (local.get $dir) (i32.const 0) (local.get $pp) (local.get $pl) (i32.const 1) (i32.const 2) (i32.const 544)))
-          (else (call $open_at (local.get $dir) (i32.const 1) (local.get $pp) (local.get $pl) (i32.const 0) (i32.const 1) (i32.const 544))))
-        (if (i32.load8_u (i32.const 544)) (then
-          (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1040)) (i32.store (i32.const 264) (i32.const 11))
-          (return (i32.const 256))))
-        (if (local.get $is_write) (then
-          (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1072)) (i32.store (i32.const 264) (i32.const 9))
-          (return (i32.const 256))))
-        (local.set $fd (i32.load (i32.const 548)))
-        (call $read (local.get $fd) (i64.const 64) (i64.const 0) (i32.const 576))
-        (if (i32.load8_u (i32.const 576)) (then
-          (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1056)) (i32.store (i32.const 264) (i32.const 11))
-          (return (i32.const 256))))
-        (i32.store (i32.const 256) (i32.const 0))
-        (i32.store (i32.const 260) (i32.load (i32.const 580)))
-        (i32.store (i32.const 264) (i32.load (i32.const 584)))
-        (i32.const 256))
-      (func (export "dispose")))
-    (core instance $impl_inst (instantiate $m (with "env" (instance
-      (export "memory" (memory $memory)) (export "get_dirs" (func $c_get_dirs))
-      (export "open_at" (func $c_open_at)) (export "read" (func $c_read))))))
-{GUEST_LIFTS_AND_EXPORT_WAT})"#,
+r#"(component {wasi_fs_imports} {mem_mod} (alias export $fp "get-directories" (func $get_dirs)) (alias export $ft "[method]descriptor.open-at" (func $open_at)) (alias export $ft "[method]descriptor.read" (func $read_desc)) (core func $c_get_dirs (canon lower (func $get_dirs) (memory $memory) (realloc $realloc))) (core func $c_open_at (canon lower (func $open_at) (memory $memory) (realloc $realloc))) (core func $c_read (canon lower (func $read_desc) (memory $memory) (realloc $realloc))) (core module $m (import "env" "memory" (memory 2)) (import "env" "get_dirs" (func $get_dirs (param i32))) (import "env" "open_at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32))) (import "env" "read" (func $read (param i32 i64 i64 i32))) (data (i32.const 1024) "no-preopen") (data (i32.const 1040) "open-denied") (data (i32.const 1056) "read-failed") (data (i32.const 1072) "opened-rw") (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32) (local $dir i32) (local $fd i32) (local $is_write i32) (call $get_dirs (i32.const 512)) (if (i32.eqz (i32.load (i32.const 516))) (then (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1024)) (i32.store (i32.const 264) (i32.const 10)) (return (i32.const 256)))) (local.set $dir (i32.load (i32.load (i32.const 512)))) (local.set $is_write (i32.and (i32.gt_u (local.get $ml) (i32.const 0)) (i32.eq (i32.load8_u (local.get $mp)) (i32.const 119)))) (if (local.get $is_write) (then (call $open_at (local.get $dir) (i32.const 0) (local.get $pp) (local.get $pl) (i32.const 1) (i32.const 2) (i32.const 544))) (else (call $open_at (local.get $dir) (i32.const 1) (local.get $pp) (local.get $pl) (i32.const 0) (i32.const 1) (i32.const 544)))) (if (i32.load8_u (i32.const 544)) (then (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1040)) (i32.store (i32.const 264) (i32.const 11)) (return (i32.const 256)))) (if (local.get $is_write) (then (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1072)) (i32.store (i32.const 264) (i32.const 9)) (return (i32.const 256)))) (local.set $fd (i32.load (i32.const 548))) (call $read (local.get $fd) (i64.const 64) (i64.const 0) (i32.const 576)) (if (i32.load8_u (i32.const 576)) (then (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1056)) (i32.store (i32.const 264) (i32.const 11)) (return (i32.const 256)))) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.load (i32.const 580))) (i32.store (i32.const 264) (i32.load (i32.const 584))) (i32.const 256)) (func (export "dispose"))) (core instance $impl_inst (instantiate $m (with "env" (instance (export "memory" (memory $memory)) (export "get_dirs" (func $c_get_dirs)) (export "open_at" (func $c_open_at)) (export "read" (func $c_read)))))) {GUEST_LIFTS_AND_EXPORT_WAT})"#,
   ))
   .unwrap();
   let preopen_dir = tmp.path().join("preopen");
@@ -1815,40 +1563,29 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
   std::fs::write(&outside_secret, b"top-secret-outside").unwrap();
   #[cfg(unix)]
   std::os::unix::fs::symlink(&outside_secret, preopen_dir.join("escape-link")).unwrap();
-
-  let ctx = Context::new();
-  let wl = default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(preopen_dir.to_string_lossy().into_owned(), "/data"));
+  let (ctx, wl) = (Context::new(), default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(preopen_dir.to_string_lossy().into_owned(), "/data")));
   let (fw, hw, _) = mount_active(&ctx, &wl, "wasi-fs", wasi_fs_w.clone(), Inject::default(), None, None).await;
-  // Read inside ReadOnly preopen succeeds and returns exact file bytes.
   assert_eq!(hw.call_service_bytes("fs", "read", b"hello.txt").await.unwrap(), b"wasi-readonly-ok");
-  // Write/create inside ReadOnly preopen is blocked and does not create or modify files.
   assert!(hw.call_service_bytes("fs", "write", b"evil.txt").await.unwrap_err().to_string().contains("open-denied"));
   assert!(!preopen_dir.join("evil.txt").exists());
   assert!(hw.call_service_bytes("fs", "write", b"hello.txt").await.unwrap_err().to_string().contains("open-denied"));
-  // Path traversal and symlink escapes outside the preopened directory are blocked.
   assert!(hw.call_service_bytes("fs", "read", b"../outside-secret.txt").await.unwrap_err().to_string().contains("open-denied"));
   #[cfg(unix)]
   assert!(hw.call_service_bytes("fs", "read", b"escape-link").await.unwrap_err().to_string().contains("open-denied"));
   fw.dispose().await.unwrap();
-
   let bl = default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(tmp.path().join("nope").to_string_lossy().into_owned(), "/data"));
   let bc = compile_bytes(&bl, "wasi-fs-bad", wasi_fs_w, CompileOptions::default()).await.unwrap();
   let bf = ctx.use_component_with(bl.into_component(bc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_ne!(bf.settle().await, FiberSnapshot::Active);
   let _ = bf.dispose().await;
 }
-
-// ── 13. Feature-gated FS streaming & SSR fan-out tests ──────────────────────
-
 #[cfg(feature = "bridges")]
 #[tokio::test]
 async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   let fs = Fs::new();
   let _m = fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
   fs.mkdir_all(Url::parse("mem:///sandbox/").unwrap()).await.unwrap();
-  let svc = fs_rpc_service(WasmFsScope::new(fs.clone(), Url::parse("mem:///sandbox/").unwrap()).unwrap());
-  let caller = WasmRpcCallerContext::host();
-
+  let (svc, caller) = (fs_rpc_service(WasmFsScope::new(fs.clone(), Url::parse("mem:///sandbox/").unwrap()).unwrap()), WasmRpcCallerContext::host());
   let expected: Vec<u8> = (0..(4 * 1024 * 1024usize)).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
   let open: WriteStreamOpenResponse = rpc_call(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "large.bin".into() }).await.unwrap();
   for chunk in expected.chunks(256 * 1024) {
@@ -1856,7 +1593,6 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
     assert_eq!(r.written as usize, chunk.len());
   }
   svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open.stream_id }).unwrap()).await.unwrap();
-
   let (mut actual, mut offset) = (Vec::with_capacity(expected.len()), 0u64);
   loop {
     let r: ReadFileRangeResponse = rpc_call(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "large.bin".into(), offset, length: 256 * 1024 }).await.unwrap();
@@ -1867,8 +1603,6 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
     }
   }
   assert_eq!(actual, expected);
-
-  // Abort leaves no partial file; traversal & oversized range rejected; concurrent stream cap (16) enforced.
   let ab: WriteStreamOpenResponse = rpc_call(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "ab.bin".into() }).await.unwrap();
   let _: WriteStreamChunkResponse = rpc_call(&svc, &caller, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: ab.stream_id, chunk: vec![0xAA; 1024] }).await.unwrap();
   assert!(rpc_call::<_, WriteStreamAbortResponse>(&svc, &caller, "write_stream_abort", &WriteStreamAbortRequest { stream_id: ab.stream_id }).await.unwrap().aborted);
@@ -1886,7 +1620,6 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
     .unwrap_err()
     .contains("exceeds")
   );
-
   let mut opened = Vec::new();
   for i in 0..16 {
     opened.push(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: format!("s{i}.bin") }).await.unwrap().stream_id);
@@ -1896,23 +1629,17 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   for id in opened {
     let _ = rpc_call::<_, WriteStreamAbortResponse>(&svc, &caller, "write_stream_abort", &WriteStreamAbortRequest { stream_id: id }).await;
   }
-
-  // Per-plugin quota enforcement before disk write (must not create or truncate existing file) & cross-plugin stream ownership isolation.
   let limits_one = WasmResourceLimits { max_open_http_streams: 1, ..WasmResourceLimits::default() };
   let plugin_a = WasmRpcCallerContext::for_plugin(101, Arc::new(HashSet::new()), &limits_one).with_fs_root(Some("plugin_a".into()));
   let plugin_b = WasmRpcCallerContext::for_plugin(202, Arc::new(HashSet::new()), &limits_one).with_fs_root(Some("plugin_b".into()));
   fs.mkdir_all(Url::parse("mem:///sandbox/plugin_a/").unwrap()).await.unwrap();
   fs.mkdir_all(Url::parse("mem:///sandbox/plugin_b/").unwrap()).await.unwrap();
   fs.write_file(Url::parse("mem:///sandbox/plugin_a/existing.bin").unwrap(), cordis_fs::WriteSource::Bytes(b"keep-me".to_vec())).await.unwrap();
-
   let a_open: WriteStreamOpenResponse = rpc_call(&svc, &plugin_a, "write_stream_open", &WriteStreamOpenRequest { path: "owned.bin".into() }).await.unwrap();
-  // Plugin A is at quota (1): second open must fail without touching existing.bin or creating blocked.bin.
   assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &plugin_a, "write_stream_open", &WriteStreamOpenRequest { path: "existing.bin".into() }).await.unwrap_err().contains("limit exceeded"));
   assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &plugin_a, "write_stream_open", &WriteStreamOpenRequest { path: "blocked.bin".into() }).await.unwrap_err().contains("limit exceeded"));
   assert_eq!(fs.read_bytes(Url::parse("mem:///sandbox/plugin_a/existing.bin").unwrap()).await.unwrap(), b"keep-me");
   assert!(fs.stat(Url::parse("mem:///sandbox/plugin_a/blocked.bin").unwrap()).await.is_err());
-
-  // Cross-plugin ownership rejection: Plugin B cannot write, finish, or abort Plugin A's stream.
   assert!(
     rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_b, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"evil".to_vec() })
       .await
@@ -1922,22 +1649,16 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   assert!(svc.call_with_context(&plugin_b, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: a_open.stream_id }).unwrap()).await.unwrap_err().contains("not found"));
   let b_abort: WriteStreamAbortResponse = rpc_call(&svc, &plugin_b, "write_stream_abort", &WriteStreamAbortRequest { stream_id: a_open.stream_id }).await.unwrap();
   assert!(!b_abort.aborted, "cross-plugin abort must not abort another plugin's stream");
-
-  // Plugin A's stream remains intact and completes cleanly.
   let _: WriteStreamChunkResponse = rpc_call(&svc, &plugin_a, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"ok-from-a".to_vec() }).await.unwrap();
   svc.call_with_context(&plugin_a, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: a_open.stream_id }).unwrap()).await.unwrap();
   assert_eq!(fs.read_bytes(Url::parse("mem:///sandbox/plugin_a/owned.bin").unwrap()).await.unwrap(), b"ok-from-a");
-
-  // Plugin-scoped per-chunk cap (max_payload_bytes), cumulative cap (64 * max_payload_bytes), and fiber-disposal cleanup.
   let limits_small = WasmResourceLimits { max_payload_bytes: 256, max_open_http_streams: 1, ..WasmResourceLimits::default() };
   fs.mkdir_all(Url::parse("mem:///sandbox/plugin_cap/").unwrap()).await.unwrap();
   let plugin_cap = WasmRpcCallerContext::for_plugin(303, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_cap".into()));
   let cap_open: WriteStreamOpenResponse = rpc_call(&svc, &plugin_cap, "write_stream_open", &WriteStreamOpenRequest { path: "capped.bin".into() }).await.unwrap();
-  // Per-chunk payload exceeding max_payload_bytes (256) is rejected while keeping the stream usable.
   let chunk_err =
     rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_cap, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xBB; 257] }).await.unwrap_err();
   assert!(chunk_err.contains("exceeds"), "unexpected per-chunk cap error: {chunk_err}");
-  // Cumulative write-stream cap (256 * 64 = 16_384 bytes): 81 * 200 = 16_200 succeeds; next 200 (16_400) exceeds cap & cleans up.
   for _ in 0..81 {
     let _: WriteStreamChunkResponse = rpc_call(&svc, &plugin_cap, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xCC; 200] }).await.unwrap();
   }
@@ -1949,11 +1670,8 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   );
   assert!(svc.call_with_context(&plugin_cap, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: cap_open.stream_id }).unwrap()).await.unwrap_err().contains("not found"));
   assert!(fs.stat(Url::parse("mem:///sandbox/plugin_cap/capped.bin").unwrap()).await.is_err());
-
-  // Fiber-disposal cleanup: disposing the owning plugin fiber aborts in-flight write streams, frees quota, and leaves no partial file.
   fs.mkdir_all(Url::parse("mem:///sandbox/plugin_disp/").unwrap()).await.unwrap();
-  let disp_ctx = Context::new();
-  let captured_ctx = Arc::new(Mutex::new(None::<Context>));
+  let (disp_ctx, captured_ctx) = (Context::new(), Arc::new(Mutex::new(None::<Context>)));
   let cap_slot = Arc::clone(&captured_ctx);
   let fiber = disp_ctx
     .inject(Inject::default(), move |c: Context| {
@@ -1975,12 +1693,10 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   );
   assert!(svc.call_with_context(&plugin_disp, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: disp_open.stream_id }).unwrap()).await.unwrap_err().contains("not found"));
   assert!(fs.stat(Url::parse("mem:///sandbox/plugin_disp/abandoned.bin").unwrap()).await.is_err());
-  // Quota slot was released by fiber disposal so a fresh caller for the same owner can open a new stream.
   let plugin_disp_fresh = WasmRpcCallerContext::for_plugin(404, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_disp".into()));
   let reopened: WriteStreamOpenResponse = rpc_call(&svc, &plugin_disp_fresh, "write_stream_open", &WriteStreamOpenRequest { path: "after_dispose.bin".into() }).await.unwrap();
   let _: WriteStreamAbortResponse = rpc_call(&svc, &plugin_disp_fresh, "write_stream_abort", &WriteStreamAbortRequest { stream_id: reopened.stream_id }).await.unwrap();
 }
-
 #[cfg(feature = "bridge-ssr")]
 #[tokio::test]
 async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_render_fragment() {
@@ -2002,9 +1718,7 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
     );
     compile_plugin(label, PluginSpec { host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() })
   };
-
-  let ctx = Context::new();
-  let bridge = SsrBridge::new().with_head_hook_concurrency(4);
+  let (ctx, bridge) = (Context::new(), SsrBridge::new().with_head_hook_concurrency(4));
   ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(bridge.clone()))).unwrap();
   let (bar4, calls) = (Arc::new(Barrier::new(4)), Arc::new(AtomicUsize::new(0)));
   let (b4, cc) = (Arc::clone(&bar4), Arc::clone(&calls));
@@ -2051,9 +1765,7 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
   for f in fibers {
     f.dispose().await.unwrap();
   }
-
-  let ctx2 = Context::new();
-  let ssr_svc = Arc::new(ssr_rpc_service(SsrBridge::new()));
+  let (ctx2, ssr_svc) = (Context::new(), Arc::new(ssr_rpc_service(SsrBridge::new())));
   ctx2.provide_named(SERVICE_SSR, Arc::clone(&ssr_svc)).unwrap();
   let bar2 = Arc::new(Barrier::new(2));
   ctx2
@@ -2097,17 +1809,13 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
   fs.dispose().await.unwrap();
   fh.dispose().await.unwrap();
 }
-
 #[tokio::test]
 async fn loader_load_bytes_and_load_file_helpers() {
-  // WasmPluginLoader::load_bytes and load_file one-step DX helpers (with and without manifest).
   let wasm = compile_plugin(
     "dx-echo",
     PluginSpec { on_call: r#"(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (local.get 4)) (i32.store (i32.const 264) (local.get 5)) (i32.const 256)"#, ..Default::default() },
   );
-  let loader = default_loader();
-  let ctx = Context::new();
-  let obs1 = WasmPluginObserver::new();
+  let (loader, ctx, obs1) = (default_loader(), Context::new(), WasmPluginObserver::new());
   let comp1 = loader.load_bytes("dx-bytes", wasm.clone(), ComponentOptions::new().with_observer(obs1.clone())).await.unwrap();
   let f1 = ctx.use_component_with(comp1, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(f1.settle().await, FiberSnapshot::Active);
@@ -2115,7 +1823,6 @@ async fn loader_load_bytes_and_load_file_helpers() {
   assert_eq!(h1.call_service_bytes("svc", "echo", b"from-bytes").await.unwrap(), b"from-bytes");
   assert_eq!(obs1.invocation_count(), 1);
   assert_eq!(obs1.error_count(), 0);
-
   let dir = TempDir::new("dx-load-file");
   let wasm_path = dir.path().join("plugin.wasm");
   std::fs::write(&wasm_path, &wasm).unwrap();
@@ -2128,7 +1835,6 @@ async fn loader_load_bytes_and_load_file_helpers() {
   f1.dispose().await.unwrap();
   f2.dispose().await.unwrap();
 }
-
 #[cfg(feature = "bridges")]
 #[tokio::test]
 async fn fs_read_file_range_at_exact_max_payload_bytes_budget() {
@@ -2137,11 +1843,8 @@ async fn fs_read_file_range_at_exact_max_payload_bytes_budget() {
   fs.mkdir_all(Url::parse("mem:///sandbox/sub/").unwrap()).await.unwrap();
   let expected: Vec<u8> = (0..10_000usize).map(|i| (i % 251) as u8).collect();
   fs.write_file(Url::parse("mem:///sandbox/sub/exact.bin").unwrap(), expected.clone()).await.unwrap();
-  let svc = fs_rpc_service(WasmFsScope::new(fs, Url::parse("mem:///sandbox/").unwrap()).unwrap());
-  let limits = WasmResourceLimits { max_payload_bytes: 4096, ..Default::default() };
+  let (svc, limits) = (fs_rpc_service(WasmFsScope::new(fs, Url::parse("mem:///sandbox/").unwrap()).unwrap()), WasmResourceLimits { max_payload_bytes: 4096, ..Default::default() });
   let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_fs_root(Some("sub".into()));
-
-  // Requesting length == max_payload_bytes must succeed without failing response framing budget.
   let mut actual = Vec::new();
   let mut offset = 0u64;
   loop {
@@ -2156,19 +1859,14 @@ async fn fs_read_file_range_at_exact_max_payload_bytes_budget() {
     }
   }
   assert_eq!(actual, expected);
-
-  // Requesting length == max_payload_bytes + 1 must still be rejected.
   assert!(
     svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "exact.bin".into(), offset: 0, length: 4097 }).unwrap()).await.unwrap_err().contains("exceeds")
   );
 }
-
 #[tokio::test(start_paused = true)]
 async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
   async fn mount_probe(limits: WasmResourceLimits) -> (Context, cordis_core::Fiber, WasmPluginHandle, Arc<Mutex<Vec<u64>>>) {
-    let ctx = Context::new();
-    let next_id = Arc::new(AtomicU64::new(1));
-    let disp_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let (ctx, next_id, disp_ids) = (Context::new(), Arc::new(AtomicU64::new(1)), Arc::new(Mutex::new(Vec::<u64>::new())));
     let (ni, di) = (Arc::clone(&next_id), Arc::clone(&disp_ids));
     ctx
       .provide_named(
@@ -2194,8 +1892,6 @@ async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
     let (fiber, handle, _) = mount_active(&ctx, &loader, "probe-dispose", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
     (ctx, fiber, handle, disp_ids)
   }
-
-  // 1. Check-in invocation recycling (max_invocations_per_instance = 1) runs call_dispose immediately.
   {
     let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: Some(1), max_invocations_per_instance: Some(1), ..Default::default() }).await;
     handle.call_service_bytes("s", "work", b"a").await.unwrap();
@@ -2204,8 +1900,6 @@ async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
     assert_eq!(*disp_ids.lock().unwrap(), vec![1, 2], "recycled instance #2 must run guest dispose on check-in");
     fiber.dispose().await.unwrap();
   }
-
-  // 2. Idle TTL expiry runs call_dispose on the expired idle instance before instantiating a replacement.
   {
     let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: Some(1), idle_ttl: Some(Duration::from_secs(5)), ..Default::default() }).await;
     handle.call_service_bytes("s", "work", b"a").await.unwrap();
@@ -2216,8 +1910,6 @@ async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
     fiber.dispose().await.unwrap();
     assert_eq!(*disp_ids.lock().unwrap(), vec![1, 2], "replacement instance #2 must run guest dispose on fiber disposal");
   }
-
-  // 3. Check-in idle memory recycling (max_idle_memory_bytes = 1) runs call_dispose immediately.
   {
     let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: Some(1), max_idle_memory_bytes: Some(1), ..Default::default() }).await;
     handle.call_service_bytes("s", "work", b"a").await.unwrap();
@@ -2225,16 +1917,10 @@ async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
     fiber.dispose().await.unwrap();
   }
 }
-
 #[tokio::test(start_paused = true)]
 async fn on_demand_instantiation_enforces_caller_deadline() {
-  let ctx = Context::new();
-  let init_count = Arc::new(AtomicU64::new(0));
-  let work1_entered = Arc::new(Notify::new());
-  let work1_release = Arc::new(Notify::new());
-  let init2_entered = Arc::new(Notify::new());
+  let (ctx, init_count, work1_entered, work1_release, init2_entered) = (Context::new(), Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
   let init2_release = Arc::new(Notify::new());
-
   let (ic, w1e, w1r, i2e, i2r) = (Arc::clone(&init_count), Arc::clone(&work1_entered), Arc::clone(&work1_release), Arc::clone(&init2_entered), Arc::clone(&init2_release));
   ctx
     .provide_named(
@@ -2246,7 +1932,6 @@ async fn on_demand_instantiation_enforces_caller_deadline() {
             "init" => {
               let id = ic.fetch_add(1, Ordering::SeqCst) + 1;
               if id >= 2 {
-                // Stall on-demand instantiation until released (or cancelled by caller deadline).
                 i2e.notify_one();
                 tokio::time::timeout(Duration::from_secs(5), i2r.notified()).await.expect("release init2 gate");
               }
@@ -2264,56 +1949,31 @@ async fn on_demand_instantiation_enforces_caller_deadline() {
       })),
     )
     .unwrap();
-
-  // Single permit + recycle-after-1-call so call #2 waits 300ms for the permit, then must
-  // instantiate on demand with only 200ms of its 500ms caller deadline remaining.
   let limits = WasmResourceLimits { max_concurrent_instances: Some(1), max_invocations_per_instance: Some(1), max_call_duration: Some(Duration::from_millis(500)), ..Default::default() };
   let loader = permissive_loader(limits);
   let (fiber, handle, _) = mount_active(&ctx, &loader, "ondemand-deadline", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
-
-  // Call #1 occupies the sole warm instance.
   let h1 = handle.clone();
   let call1 = tokio::spawn(async move { h1.call_service_bytes("s", "work", b"one").await });
   tokio::time::timeout(Duration::from_secs(5), work1_entered.notified()).await.expect("call1 entered work");
-
-  // Call #2 starts at t=0 (caller deadline = t+500ms) and blocks waiting for the permit.
   let h2 = handle.clone();
   let mut call2_fut = Box::pin(async move { h2.call_service_bytes("s", "work", b"two").await });
   assert!(common::poll_once(&mut call2_fut).await.is_none(), "call2 must park on permit before clock advance");
   let call2 = tokio::spawn(call2_fut);
-
-  // Spend 300ms waiting for the permit, then release call #1 so it recycles its instance.
   tokio::time::advance(Duration::from_millis(300)).await;
   work1_release.notify_one();
   assert_eq!(call1.await.unwrap().unwrap(), 1u64.to_le_bytes());
-
-  // Call #2 now acquires the permit at t=300ms, sees an empty idle pool, and enters
-  // on-demand instantiate_and_apply() with only 200ms left on its caller deadline.
   tokio::time::timeout(Duration::from_secs(5), init2_entered.notified()).await.expect("call2 entered on-demand init");
-
-  // Advancing 250ms (t=550ms) exceeds call #2's 500ms caller deadline while staying well
-  // below instantiate_and_apply's own 500ms budget (which would not fire until t=800ms).
   tokio::time::advance(Duration::from_millis(250)).await;
   let err = call2.await.unwrap().expect_err("on-demand instantiation must honor caller deadline");
   assert!(matches!(err.trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })), "expected CallTimedOut, got {err:?}");
-
   init2_release.notify_waiters();
   fiber.dispose().await.unwrap();
 }
-
 #[tokio::test(start_paused = true)]
 async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose() {
-  // 1. Multiple idle-expired instances share a single max_call_duration deadline.
   {
-    let ctx = Context::new();
-    let init_count = Arc::new(AtomicU64::new(0));
-    let work_barrier = Arc::new(Barrier::new(2));
-    let disp_count = Arc::new(AtomicUsize::new(0));
-    let disp1_entered = Arc::new(Notify::new());
-    let disp1_release = Arc::new(Notify::new());
-    let disp2_entered = Arc::new(Notify::new());
-    let disp2_release = Arc::new(Notify::new());
-
+    let (ctx, init_count, work_barrier, disp_count) = (Context::new(), Arc::new(AtomicU64::new(0)), Arc::new(Barrier::new(2)), Arc::new(AtomicUsize::new(0)));
+    let (disp1_entered, disp1_release, disp2_entered, disp2_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
     let (ic, wb, dc, d1e, d1r, d2e, d2r) =
       (Arc::clone(&init_count), Arc::clone(&work_barrier), Arc::clone(&disp_count), Arc::clone(&disp1_entered), Arc::clone(&disp1_release), Arc::clone(&disp2_entered), Arc::clone(&disp2_release));
     ctx
@@ -2345,43 +2005,28 @@ async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose()
         })),
       )
       .unwrap();
-
     let limits = WasmResourceLimits { max_concurrent_instances: Some(2), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: Some(Duration::from_millis(500)), ..Default::default() };
     let loader = permissive_loader(limits);
     let (fiber, handle, _) = mount_active(&ctx, &loader, "idle-disp-deadline", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
-
-    // Warm 2 concurrent instances into the idle pool.
     let (h1, h2) = (handle.clone(), handle.clone());
     let (r1, r2) = tokio::join!(h1.call_service_bytes("s", "work", b"1"), h2.call_service_bytes("s", "work", b"2"));
     r1.unwrap();
     r2.unwrap();
-
-    // Expire both idle instances.
     tokio::time::advance(Duration::from_secs(6)).await;
-
-    // Call #3 must share a single 500ms deadline across both idle disposals.
     let h3 = handle.clone();
     let call3 = tokio::spawn(async move { h3.call_service_bytes("s", "work", b"3").await });
     tokio::time::timeout(Duration::from_secs(5), disp1_entered.notified()).await.expect("disp1 entered");
     tokio::time::advance(Duration::from_millis(300)).await;
     disp1_release.notify_one();
-
-    // Second disposal starts at +300ms with only 200ms remaining on call #3's deadline.
     tokio::time::timeout(Duration::from_secs(5), disp2_entered.notified()).await.expect("disp2 entered");
     tokio::time::advance(Duration::from_millis(250)).await;
     let err = call3.await.unwrap().expect_err("multiple idle disposals must share one max_call_duration deadline");
     assert!(matches!(err.trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })), "expected CallTimedOut, got {err:?}");
-
     disp2_release.notify_waiters();
     fiber.dispose().await.unwrap();
   }
-
-  // 2. Host disposal aborts an in-flight idle disposal loop even when max_call_duration is None.
   {
-    let ctx = Context::new();
-    let init_count = Arc::new(AtomicU64::new(0));
-    let disp_entered = Arc::new(Notify::new());
-    let disp_release = Arc::new(Notify::new());
+    let (ctx, init_count, disp_entered, disp_release) = (Context::new(), Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()), Arc::new(Notify::new()));
     let (ic, de, dr) = (Arc::clone(&init_count), Arc::clone(&disp_entered), Arc::clone(&disp_release));
     ctx
       .provide_named(
@@ -2403,34 +2048,26 @@ async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose()
         })),
       )
       .unwrap();
-
     let limits = WasmResourceLimits { max_concurrent_instances: Some(1), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: None, ..Default::default() };
     let loader = permissive_loader(limits);
     let (fiber, handle, _) = mount_active(&ctx, &loader, "idle-disp-abort", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
-
     handle.call_service_bytes("s", "work", b"1").await.unwrap();
     tokio::time::advance(Duration::from_secs(6)).await;
-
     let h2 = handle.clone();
     let call2 = tokio::spawn(async move { h2.call_service_bytes("s", "work", b"2").await });
     tokio::time::timeout(Duration::from_secs(5), disp_entered.notified()).await.expect("idle dispose entered");
-
-    // Host disposal must abort call2 immediately without waiting for disp_release.
     let dispose_task = tokio::spawn(async move { fiber.dispose().await });
     let err = call2.await.unwrap().expect_err("host disposal must abort idle disposal loop");
     assert!(err.to_string().contains("disposed"), "expected disposed error, got: {err}");
-
     disp_release.notify_waiters();
     dispose_task.await.unwrap().unwrap();
   }
 }
-
 #[tokio::test(start_paused = true)]
 async fn reentrant_call_during_dispose_fails_fast_without_deadlock() {
   let ctx = Context::new();
   let handle_slot: Arc<Mutex<Option<WasmPluginHandle>>> = Arc::new(Mutex::new(None));
   let reentrant_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
   let (hs, re) = (Arc::clone(&handle_slot), Arc::clone(&reentrant_err));
   ctx
     .provide_named(
@@ -2453,32 +2090,22 @@ async fn reentrant_call_during_dispose_fails_fast_without_deadlock() {
       })),
     )
     .unwrap();
-
-  // Concurrency 1 + idle_ttl triggers LivePluginInstance::dispose while run_call holds _permit.
   let limits = WasmResourceLimits { max_concurrent_instances: Some(1), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: Some(Duration::from_secs(30)), ..Default::default() };
   let loader = permissive_loader(limits);
   let (fiber, handle, _) = mount_active(&ctx, &loader, "dispose-reentrancy", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
   *handle_slot.lock().unwrap() = Some(handle.clone());
-
   handle.call_service_bytes("s", "work", b"first").await.unwrap();
   tokio::time::advance(Duration::from_secs(6)).await;
   handle.call_service_bytes("s", "work", b"second").await.unwrap();
-
   let recorded = reentrant_err.lock().unwrap().clone().expect("dispose hook must have attempted re-entrant call");
   assert!(recorded.contains("re-entrant call cycle detected"), "expected re-entrant cycle error instead of deadlock/timeout, got: {recorded}");
-
-  // Clear handle slot before fiber disposal so final unload dispose sees the host-disposed path cleanly.
   *handle_slot.lock().unwrap() = Some(handle);
   fiber.dispose().await.unwrap();
 }
-
 #[tokio::test(start_paused = true)]
 async fn lifo_idle_pool_evicts_expired_cold_instances_while_reusing_hot_instance() {
-  let ctx = Context::new();
-  let inits = Arc::new(AtomicUsize::new(0));
-  let disposes = Arc::new(AtomicUsize::new(0));
+  let (ctx, inits, disposes) = (Context::new(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
   let gate: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>> = Arc::new(Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2)))));
-
   let (in_c, di_c, g_c) = (Arc::clone(&inits), Arc::clone(&disposes), Arc::clone(&gate));
   ctx
     .provide_named(
@@ -2508,44 +2135,26 @@ async fn lifo_idle_pool_evicts_expired_cold_instances_while_reusing_hot_instance
       })),
     )
     .unwrap();
-
   let limits = WasmResourceLimits { max_concurrent_instances: Some(2), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: None, ..Default::default() };
   let loader = permissive_loader(limits);
   let (fiber, handle, _) = mount_active(&ctx, &loader, "lifo-idle-evict", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None, None).await;
-
-  // 1. Scale up to 2 concurrent instances so both enter the idle pool at t=0s.
   let (r1, r2) = tokio::join!(handle.call_service_bytes("s", "work", b"concurrent"), handle.call_service_bytes("s", "work", b"concurrent"));
   r1.unwrap();
   r2.unwrap();
   *gate.lock().unwrap() = None;
   assert_eq!((inits.load(Ordering::SeqCst), disposes.load(Ordering::SeqCst)), (2, 0));
-
-  // 2. At t=3s (< 5s TTL), reuse the hot (back) instance once, refreshing its idle_since to t=3s
-  //    while the cold (front) instance remains at idle_since=0s.
   tokio::time::advance(Duration::from_secs(3)).await;
   handle.call_service_bytes("s", "work", b"hot").await.unwrap();
   assert_eq!((inits.load(Ordering::SeqCst), disposes.load(Ordering::SeqCst)), (2, 0));
-
-  // 3. At t=6s, the cold (front) instance is expired (6s > 5s) while the hot (back) instance is still fresh (3s < 5s).
-  //    Checkout must evict the expired front instance and reuse the fresh back instance without re-instantiating.
   tokio::time::advance(Duration::from_secs(3)).await;
   handle.call_service_bytes("s", "work", b"hot-again").await.unwrap();
   assert_eq!((inits.load(Ordering::SeqCst), disposes.load(Ordering::SeqCst)), (2, 1));
-
   fiber.dispose().await.unwrap();
   assert_eq!(disposes.load(Ordering::SeqCst), 2);
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose() {
-  // 1. Plugin with max_invocations_per_instance = 1, max_concurrent_instances = 1,
-  //    max_call_duration = None, dispose_fuel = None, epoch_tick_interval = 5ms.
-  //    First invocation's checkin dispose blocks on a host-call gate; verify that
-  //    `_permit` is already released so a second invocation runs concurrently while
-  //    checkin disposal is still blocked, and `fiber.dispose()` interrupts checkin
-  //    disposal promptly via `dispose_rx` + `aborted`.
-  let ctx = Context::new();
-  let disp_entered = Arc::new(Notify::new());
+  let (ctx, disp_entered) = (Context::new(), Arc::new(Notify::new()));
   let (disp_release_tx, disp_release_rx) = tokio::sync::watch::channel(false);
   let de = Arc::clone(&disp_entered);
   ctx
@@ -2562,7 +2171,6 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
       })),
     )
     .unwrap();
-
   let gated_disp_wasm = compile_plugin(
     "chk-disp-gated",
     PluginSpec {
@@ -2574,7 +2182,6 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
       ..Default::default()
     },
   );
-
   let limits = WasmResourceLimits {
     max_concurrent_instances: Some(1),
     max_invocations_per_instance: Some(1),
@@ -2586,25 +2193,16 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
   };
   let loader = permissive_loader(limits);
   let (fiber, handle, _) = mount_active(&ctx, &loader, "chk-disp-gated", gated_disp_wasm, Inject::from_names(["chk_disp_gate"]), None, None).await;
-
   let h1 = handle.clone();
   let t1 = tokio::spawn(async move { h1.call_service_bytes("s", "one", b"").await });
   tokio::time::timeout(Duration::from_secs(3), disp_entered.notified()).await.expect("first call must enter checkin dispose");
-
-  // Permit must already be dropped before inline checkin dispose runs, so a second caller
-  // can acquire the single permit and enter its own call/dispose without stalling on t1.
   let h2 = handle.clone();
   let t2 = tokio::spawn(async move { h2.call_service_bytes("s", "two", b"").await });
   tokio::time::timeout(Duration::from_secs(3), disp_entered.notified()).await.expect("second call must run while first is in checkin dispose");
-
-  // Unblock both gated disposes and confirm both calls return cleanly.
   let _ = disp_release_tx.send(true);
   assert_eq!(tokio::time::timeout(Duration::from_secs(3), t1).await.unwrap().unwrap().unwrap(), b"ok");
   assert_eq!(tokio::time::timeout(Duration::from_secs(3), t2).await.unwrap().unwrap().unwrap(), b"ok");
   fiber.dispose().await.unwrap();
-
-  // 2. Infinite-loop guest `dispose()` with max_call_duration = None and dispose_fuel = None:
-  //    `fiber.dispose()` must interrupt checkin disposal promptly instead of hanging.
   let spin_entered = Arc::new(Notify::new());
   let se = Arc::clone(&spin_entered);
   ctx
@@ -2639,13 +2237,9 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
   let (fiber_inf, handle_inf, _) = mount_active(&ctx, &inf_loader, "chk-disp-inf", inf_disp_wasm.clone(), Inject::from_names(["chk_spin_ready"]), None, None).await;
   let h_inf = handle_inf.clone();
   let call_task = tokio::spawn(async move { h_inf.call_service_bytes("s", "spin", b"").await });
-  // Wait deterministically until the call has entered its infinite checkin dispose, then dispose the fiber.
   tokio::time::timeout(Duration::from_secs(3), spin_entered.notified()).await.expect("call must enter infinite checkin dispose");
   tokio::time::timeout(Duration::from_secs(3), fiber_inf.dispose()).await.expect("fiber.dispose() must not hang on infinite checkin dispose").unwrap();
-  // The call itself succeeded before checkin dispose was interrupted.
   assert_eq!(tokio::time::timeout(Duration::from_secs(3), call_task).await.expect("call must return after checkin dispose abort").unwrap().unwrap(), b"ok");
-
-  // 3. With max_call_duration = Some(80ms), infinite checkin dispose is bounded by the caller's deadline.
   let bounded_loader = permissive_loader(WasmResourceLimits {
     max_concurrent_instances: Some(1),
     max_invocations_per_instance: Some(1),
@@ -2660,54 +2254,35 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
   assert_eq!(res, b"ok");
   fiber_b.dispose().await.unwrap();
 }
-
 #[tokio::test]
 async fn wasmtime_disk_compilation_cache_persists_across_loader_restarts() {
-  let cache_dir = TempDir::new("wasmtime-disk-cache");
-  let wasm = build_static_plugin_wasm(&[], &[]);
-
-  // First loader with a fresh disk cache directory: compiles from scratch (cache miss).
+  let (cache_dir, wasm) = (TempDir::new("wasmtime-disk-cache"), build_static_plugin_wasm(&[], &[]));
   let limits1 = WasmResourceLimits { enable_compilation_cache: true, compilation_cache_dir: Some(cache_dir.path().to_path_buf()), ..Default::default() };
   let loader1 = permissive_loader(limits1);
   assert_eq!(loader1.compilation_cache_dir(), Some(cache_dir.path()));
   let _compiled1 = compile_bytes(&loader1, "disk-cache-probe", wasm.clone(), CompileOptions::default()).await.expect("first compile");
   assert!(loader1.compilation_cache_misses() >= 1, "first compile should populate the disk cache");
   drop(loader1);
-
-  // Second loader simulating a process restart pointing at the same cache directory: hits disk cache.
   let limits2 = WasmResourceLimits { enable_compilation_cache: true, compilation_cache_dir: Some(cache_dir.path().to_path_buf()), ..Default::default() };
   let loader2 = permissive_loader(limits2);
   let _compiled2 = compile_bytes(&loader2, "disk-cache-probe", wasm, CompileOptions::default()).await.expect("second compile");
   assert!(loader2.compilation_cache_hits() >= 1, "restarted loader must reuse cached compiled artifact from disk (hits={})", loader2.compilation_cache_hits());
 }
-
 #[tokio::test]
 async fn strict_trust_rejects_stripped_or_missing_manifest_after_signed_compile() {
-  let kp = MlDsa65Keypair::generate().unwrap();
-  let wasm = minimal_bytes(11);
+  let (kp, wasm) = (MlDsa65Keypair::generate().unwrap(), minimal_bytes(11));
   let signed_manifest = WasmPluginManifest::new("strict-signed-manifest").with_inject(["kv"]).with_wasi(WasmWasiPolicy::new().with_stdout(true));
-  let env = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), &wasm, Some("strict-signed-manifest".into()), Some(&signed_manifest)).unwrap();
-  let loader = trusted_loader(&kp);
-
-  // 1. Detached signature envelope with manifest digest:
+  let (env, loader) = (cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), &wasm, Some("strict-signed-manifest".into()), Some(&signed_manifest)).unwrap(), trusted_loader(&kp));
   let compiled_detached = compile_bytes(&loader, "strict-signed-manifest", wasm.clone(), CompileOptions::default().with_envelope(env.clone()).with_manifest(signed_manifest.clone()))
     .await
     .expect("compile with valid signed envelope");
   assert!(compiled_detached.verified_manifest_digest().is_some());
-
-  // Passing manifest = None must be rejected under Strict trust.
   let err_missing = loader.into_component(compiled_detached.clone(), ComponentOptions::default()).err().expect("missing manifest must fail under Strict");
   assert!(matches!(err_missing, WasmHostError::UnsignedPluginRejected { .. }), "expected UnsignedPluginRejected, got {err_missing:?}");
-
-  // Passing a stripped manifest with empty policy fields must be rejected under Strict trust.
   let stripped = WasmPluginManifest::new("strict-signed-manifest");
   let err_stripped = loader.into_component(compiled_detached.clone(), ComponentOptions::new().with_manifest(stripped.clone())).err().expect("stripped manifest must fail under Strict");
   assert!(matches!(err_stripped, WasmHostError::DigestMismatch { .. } | WasmHostError::UnsignedPluginRejected { .. }), "expected DigestMismatch or UnsignedPluginRejected, got {err_stripped:?}");
-
-  // Passing the original signed manifest succeeds.
   loader.into_component(compiled_detached, ComponentOptions::new().with_manifest(signed_manifest.clone())).expect("original signed manifest must succeed");
-
-  // 2. Inline signature on manifest:
   let signed_inline_manifest = with_inline_sig(&kp, &wasm, signed_manifest);
   let compiled_re = compile_bytes(&loader, "strict-signed-manifest", wasm, CompileOptions::default().with_envelope(env).with_manifest(signed_inline_manifest.clone())).await.expect("recompile");
   assert!(matches!(loader.into_component(compiled_re.clone(), ComponentOptions::default()), Err(WasmHostError::UnsignedPluginRejected { .. })));
@@ -2717,58 +2292,39 @@ async fn strict_trust_rejects_stripped_or_missing_manifest_after_signed_compile(
   ));
   loader.into_component(compiled_re, ComponentOptions::new().with_manifest(signed_inline_manifest)).expect("original signed manifest with inline sig must succeed");
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation() {
-  let wasm_a = minimal_bytes(101);
-  let wasm_b = minimal_bytes(102);
-  let wasm_c = minimal_bytes(103);
-
-  // 1. max_cached_components == 0 must never cache in component_cache or last_compiled.
+  let (wasm_a, wasm_b, wasm_c) = (minimal_bytes(101), minimal_bytes(102), minimal_bytes(103));
   let loader_zero = permissive_loader(WasmResourceLimits { max_cached_components: 0, ..Default::default() });
   let z1 = compile_bytes(&loader_zero, "z-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_zero.compile_count(), 1);
   let z2 = compile_bytes(&loader_zero, "z-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_zero.compile_count(), 2, "max_cached_components=0 must recompile on repeat call");
   assert!(!z1.same_pre(&z2), "max_cached_components=0 must not return cached PluginPre via last_compiled");
-
-  // 2. LRU eviction order under repeated hits with max_cached_components == 2.
   let loader_lru = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
   let a1 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   let b1 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 2);
-
-  // Hit A (promotes A to MRU in component_cache and updates last_compiled = A), then hit A again via last_compiled.
   let a2 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   let a3 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 2);
   assert!(a1.same_pre(&a2) && a1.same_pre(&a3));
-
-  // Inserting C must evict B (LRU), keeping A cached.
   let _c1 = compile_bytes(&loader_lru, "lru-c", wasm_c.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 3);
   let a4 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 3, "A must still be cached after C evicted B");
   assert!(a1.same_pre(&a4));
-
-  // B was evicted so compiling B must increment compile_count and produce a new PluginPre.
   let b2 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 4, "B must have been evicted as LRU");
   assert!(!b1.same_pre(&b2));
-
-  // Evicting the MRU/last_compiled entry (B) must force recompilation on next compile.
   assert!(loader_lru.evict_cached_component(&wasm_b));
   let b3 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 5);
   assert!(!b2.same_pre(&b3));
-
-  // 3. Concurrent compile + clear_component_cache + evict_cached_component completes cleanly without deadlock or stale last_compiled.
   let loader_race = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
   let mut tasks = Vec::new();
   for i in 0..8usize {
-    let l = loader_race.clone();
-    let wa = wasm_a.clone();
-    let wb = wasm_b.clone();
+    let (l, wa, wb) = (loader_race.clone(), wasm_a.clone(), wasm_b.clone());
     tasks.push(tokio::spawn(async move {
       for round in 0..8usize {
         let bytes = if (i + round) % 2 == 0 { wa.clone() } else { wb.clone() };

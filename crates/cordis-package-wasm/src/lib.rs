@@ -1,18 +1,128 @@
 //! Minimal Wasmtime Component Model byte-bus host runtime for Cordis (`cordis:plugin@1.0.0`).
-
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
 #![cfg_attr(not(any(feature = "std", feature = "host", all(feature = "safe-open", not(target_arch = "wasm32")))), no_std)]
-
 extern crate alloc;
-
 #[cfg(feature = "host")]
 macro_rules! opt_builders {
-  ($($fn:ident($arg:ident: $ty:ty) => $f:ident = $v:expr;)*) => {
-    $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$f = $v; self })*
+  ($($(#[$m:meta])* $fn:ident($arg:ident: $ty:ty) => $f:ident = $v:expr;)*) => {
+    $($(#[$m])* pub fn $fn(mut self, $arg: $ty) -> Self { self.$f = $v; self })*
   };
 }
-
+#[allow(unused_macros)]
+macro_rules! bail_if {
+  ($cond:expr) => {
+    if $cond {
+      return;
+    }
+  };
+  ($cond:expr, $ret:expr) => {
+    if $cond {
+      return $ret;
+    }
+  };
+}
+#[allow(unused_macros)]
+macro_rules! when {
+  ($cond:expr => $body:expr) => {
+    if $cond {
+      $body;
+    }
+  };
+  (let $pat:pat = $expr:expr => $body:expr) => {
+    if let $pat = $expr {
+      $body;
+    }
+  };
+}
+#[allow(unused_macros)]
+macro_rules! let_or {
+  ($pat:pat = $expr:expr => $else:expr) => {
+    let $pat = $expr else {
+      $else;
+    };
+  };
+}
+#[allow(unused_macros)]
+macro_rules! getters {
+  ($($(#[$m:meta])* $vis:vis fn $fn:ident(&$self:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty => $body:expr;)*) => {
+    $($(#[$m])* $vis fn $fn(&$self $(, $arg: $aty)*) -> $ret { $body })*
+  };
+}
+#[allow(unused_macros)]
+macro_rules! methods {
+  () => {};
+  ($(#[$m:meta])* $vis:vis fn $fn:ident(&$self:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+    $(#[$m])* $vis fn $fn(&$self $(, $arg: $aty)*) $(-> $ret)? { $body }
+    methods!($($rest)*);
+  };
+  ($(#[$m:meta])* $vis:vis const fn $fn:ident(&$self:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+    $(#[$m])* $vis const fn $fn(&$self $(, $arg: $aty)*) $(-> $ret)? { $body }
+    methods!($($rest)*);
+  };
+  ($(#[$m:meta])* $vis:vis const fn $fn:ident($self:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+    $(#[$m])* $vis const fn $fn($self $(, $arg: $aty)*) $(-> $ret)? { $body }
+    methods!($($rest)*);
+  };
+  ($(#[$m:meta])* $vis:vis const fn $fn:ident(mut $self:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+    $(#[$m])* $vis const fn $fn(mut $self $(, $arg: $aty)*) $(-> $ret)? { $body }
+    methods!($($rest)*);
+  };
+  ($(#[$m:meta])* $vis:vis fn $fn:ident(&mut $self:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+    $(#[$m])* $vis fn $fn(&mut $self $(, $arg: $aty)*) $(-> $ret)? { $body }
+    methods!($($rest)*);
+  };
+  ($(#[$m:meta])* $vis:vis fn $fn:ident($self:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+    $(#[$m])* $vis fn $fn($self $(, $arg: $aty)*) $(-> $ret)? { $body }
+    methods!($($rest)*);
+  };
+  ($(#[$m:meta])* $vis:vis fn $fn:ident(mut $self:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+    $(#[$m])* $vis fn $fn(mut $self $(, $arg: $aty)*) $(-> $ret)? { $body }
+    methods!($($rest)*);
+  };
+  ($(#[$m:meta])* $vis:vis fn $fn:ident($($arg:ident: $aty:ty),* $(,)?) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+    $(#[$m])* $vis fn $fn($($arg: $aty),*) $(-> $ret)? { $body }
+    methods!($($rest)*);
+  };
+  ($(#[$m:meta])* $vis:vis const fn $fn:ident($($arg:ident: $aty:ty),* $(,)?) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+    $(#[$m])* $vis const fn $fn($($arg: $aty),*) $(-> $ret)? { $body }
+    methods!($($rest)*);
+  };
+}
+#[allow(unused_macros)]
+macro_rules! def_enum {
+  ($(#[$m:meta])* $vis:vis enum $name:ident { $($body:tt)* }) => {
+    $(#[$m])* $vis enum $name { $($body)* }
+  };
+}
+#[allow(unused_macros)]
+macro_rules! consts {
+  ($($(#[$m:meta])* $vis:vis const $name:ident : $ty:ty = $val:expr;)*) => {
+    $($(#[$m])* $vis const $name: $ty = $val;)*
+  };
+}
+#[allow(unused_macros)]
+macro_rules! impl_default {
+  ($ty:ty => $body:expr $(;)?) => {
+    impl Default for $ty {
+      fn default() -> Self {
+        $body
+      }
+    }
+  };
+}
+#[allow(unused_macros)]
+macro_rules! def_struct {
+  ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $fvis:vis $f:ident : $ty:ty),* $(,)? }) => {
+    $(#[$m])* $vis struct $name { $($(#[$fm])* $fvis $f : $ty,)* }
+  };
+  ($(#[$m:meta])* $vis:vis struct $name:ident <$lt:lifetime> { $($(#[$fm:meta])* $fvis:vis $f:ident : $ty:ty),* $(,)? }) => {
+    $(#[$m])* $vis struct $name <$lt> { $($(#[$fm])* $fvis $f : $ty,)* }
+  };
+  ($(#[$m:meta])* $vis:vis struct $name:ident <$t:ident> { $($(#[$fm:meta])* $fvis:vis $f:ident : $ty:ty),* $(,)? }) => {
+    $(#[$m])* $vis struct $name <$t> { $($(#[$fm])* $fvis $f : $ty,)* }
+  };
+}
 #[cfg(feature = "host")]
 pub mod abi;
 #[cfg(all(feature = "bridges", not(target_arch = "wasm32")))]
@@ -30,15 +140,12 @@ mod stores;
 #[cfg(feature = "host")]
 pub mod wasm_policy;
 pub mod wire;
-
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+pub use cordis_fs::safe_open;
 #[cfg(not(feature = "host"))]
 pub use wire::HostLogLevel;
 pub use wire::config::WireConfigValue;
 pub use wire::services::server::{HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpRequestBodyReadResponse, HttpStreamingRequestEnvelope};
-
-#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-pub use cordis_fs::safe_open;
-
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub(crate) fn normalize_confined_rel(raw_rel: &std::path::Path, path: &std::path::Path, root: &std::path::Path, kind: &str, root_label: &str) -> Result<std::path::PathBuf, WasmHostError> {
   let rel = cordis_fs::normalize_confined_rel_path(raw_rel).ok_or_else(|| WasmHostError::CapabilityDenied(format!("wasm {kind} path {} escapes {root_label} {}", path.display(), root.display())))?;
@@ -47,7 +154,6 @@ pub(crate) fn normalize_confined_rel(raw_rel: &std::path::Path, path: &std::path
   }
   Ok(rel)
 }
-
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod host {
   pub use crate::runtime::{
@@ -67,9 +173,6 @@ pub mod loader {
   pub use crate::stores::{KvStore, VariablesStore};
 }
 #[cfg(feature = "host")]
-pub use manifest::signature;
-
-#[cfg(feature = "host")]
 pub use abi::*;
 #[cfg(feature = "host")]
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
@@ -81,6 +184,8 @@ pub use limits::WasmResourceProfile;
 pub use limits::*;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub use loader::*;
+#[cfg(feature = "host")]
+pub use manifest::signature;
 #[cfg(feature = "host")]
 pub use manifest::*;
 #[cfg(feature = "host")]

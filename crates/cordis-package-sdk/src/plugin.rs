@@ -2,7 +2,6 @@ use crate::codec::GuestError;
 use crate::config::{self, WireConfigValue};
 use crate::{String, Vec, format, runtime};
 use cordis_integrity::codec::PostcardDecodeError;
-
 /// Trait implemented by `cordis:plugin@1.0.0` guest plugins.
 pub trait CordisPlugin {
   type Config: serde::de::DeserializeOwned;
@@ -17,7 +16,6 @@ pub trait CordisPlugin {
     runtime::run_disposers();
   }
 }
-
 /// Decodes `apply` bytes into `P::Config` and calls `P::apply`.
 ///
 /// Accepts raw `postcard`-encoded `P::Config`, structured [`WireConfigValue`]
@@ -50,7 +48,6 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
     Err(_) => Err(fmt_err(GuestError::from(raw_err))),
   }
 }
-
 /// Exports a [`CordisPlugin`] trait implementation for `cordis:plugin@1.0.0`.
 #[macro_export]
 macro_rules! export_plugin {
@@ -71,7 +68,6 @@ macro_rules! export_plugin {
     }
   };
 }
-
 /// Exports a function-based Cordis WASM plugin for `cordis:plugin@1.0.0`.
 ///
 /// Supports three concise forms:

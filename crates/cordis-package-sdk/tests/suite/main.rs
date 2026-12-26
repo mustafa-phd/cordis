@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-
 pub(crate) trait IntoWireVal {
   fn into_wire_val(self) -> cordis_package_sdk::WireConfigValue;
 }
@@ -18,7 +17,6 @@ impl_wire_val!(
   &str => |s: &str| cordis_package_sdk::WireConfigValue::String(String::from(s)),
   String => cordis_package_sdk::WireConfigValue::String,
 );
-
 macro_rules! cfg_val {
   (null) => {
     cordis_package_sdk::WireConfigValue::Null
@@ -32,7 +30,6 @@ macro_rules! cfg_val {
   ($val:expr) => {
     $crate::IntoWireVal::into_wire_val($val)
   };
-
   (@arr [$($acc:expr,)*]) => { vec![$($acc),*] };
   (@arr [$($acc:expr,)*] null $(, $($rest:tt)*)?) => {
     cfg_val!(@arr [$($acc,)* cfg_val!(null),] $($($rest)*)?)
@@ -46,7 +43,6 @@ macro_rules! cfg_val {
   (@arr [$($acc:expr,)*] $e:expr $(, $($rest:tt)*)?) => {
     cfg_val!(@arr [$($acc,)* cfg_val!($e),] $($($rest)*)?)
   };
-
   (@obj [$($acc:expr,)*]) => { vec![$($acc),*] };
   (@obj [$($acc:expr,)*] $k:expr => null $(, $($rest:tt)*)?) => {
     cfg_val!(@obj [$($acc,)* (String::from($k), cfg_val!(null)),] $($($rest)*)?)
@@ -61,21 +57,16 @@ macro_rules! cfg_val {
     cfg_val!(@obj [$($acc,)* (String::from($k), cfg_val!($v)),] $($($rest)*)?)
   };
 }
-
 #[cfg(all(feature = "runtime", feature = "std"))]
 pub(crate) mod common {
-  use std::collections::BTreeMap;
-  use std::sync::{Mutex, MutexGuard};
-
   use cordis_package_sdk::prelude::*;
   use cordis_package_sdk::runtime::{self, dispatch_call};
   use cordis_package_sdk::services::server::{HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse};
   use serde::de::DeserializeOwned;
-
+  use std::collections::BTreeMap;
+  use std::sync::{Mutex, MutexGuard};
   pub(crate) const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
-
   static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
-
   pub(crate) struct ResetGuard {
     _lock: MutexGuard<'static, ()>,
   }
@@ -91,37 +82,29 @@ pub(crate) mod common {
       runtime::run_disposers();
     }
   }
-
   pub(crate) fn make_http_request(method: &str, path: &str) -> HttpRequestEnvelope {
     HttpRequestEnvelope { method: String::from(method), url: String::from(path), path: String::from(path), query: Vec::new(), headers: Vec::new(), params: BTreeMap::new(), body: Vec::new() }
   }
-
   pub(crate) fn dispatch_typed<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, String> {
     let bytes = dispatch_call(service, method, &encode(req).unwrap())?;
     decode(&bytes).map_err(|e| e.to_string())
   }
-
   pub(crate) fn dispatch_http(key: &str, req: &HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> {
     dispatch_typed(SERVICE_SERVER, key, req)
   }
-
   pub(crate) fn open_stream(key: &str, req: &HttpRequestEnvelope) -> HttpStreamRouteResponse {
     dispatch_typed(SERVICE_SERVER, key, req).expect("open stream route")
   }
-
   pub(crate) fn pull_chunk(stream_id: u64, max_bytes: Option<u32>) -> Result<HttpStreamChunkResponse, String> {
     dispatch_typed(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &HttpStreamChunkRequest { stream_id, max_bytes })
   }
-
   pub(crate) fn close_stream(stream_id: u64) -> Result<HttpStreamRouteCloseResponse, String> {
     dispatch_typed(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &HttpStreamRouteCloseRequest { stream_id })
   }
-
   pub(crate) fn assert_unsupported<T: std::fmt::Debug, E: std::fmt::Display>(res: Result<T, E>) {
     assert_eq!(res.unwrap_err().to_string(), UNSUPPORTED_HOST_MSG);
   }
 }
-
 #[cfg(all(feature = "runtime", feature = "std"))]
 mod runtime_and_rpc;
 mod wasi_wrappers;

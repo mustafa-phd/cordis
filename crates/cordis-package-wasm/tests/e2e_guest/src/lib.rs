@@ -1,59 +1,46 @@
 #![forbid(unsafe_code)]
-
 //! End-to-end `cordis:plugin@1.0.0` Component Model guest fixture exercising
 //! `apply`, `on-event`, `on-call`, `dispose`, and the 5 host imports
 //! (`log`, `subscribe`, `emit`, `provide`, `call`) over binary `postcard`.
-
 use std::cell::RefCell;
-
 use cordis_package_sdk::{CordisPlugin, HostLogLevel, call, call_raw, decode, emit, emit_raw, encode, export_plugin, log, on, on_dispose, on_raw, provide, rpc};
 use serde::{Deserialize, Serialize};
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct E2eConfig {
   pub service_name: String,
   pub subscribe_topic: String,
   pub greeting: String,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EchoRequest {
   pub text: String,
   pub count: u32,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EchoResponse {
   pub message: String,
   pub count: u32,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyCallRequest {
   pub service: String,
   pub method: String,
   pub payload: Vec<u8>,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmitRequest {
   pub topic: String,
   pub payload: Vec<u8>,
 }
-
 thread_local! {
   static RECEIVED_EVENTS: RefCell<Vec<(String, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
   static REAPPLY_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
-
 pub struct E2eGuestPlugin;
-
 impl CordisPlugin for E2eGuestPlugin {
   type Config = E2eConfig;
-
   fn apply(config: Self::Config) -> Result<(), String> {
     log(HostLogLevel::Info, &format!("e2e apply: {}", config.service_name));
-
     if !config.subscribe_topic.is_empty() {
       let topic = config.subscribe_topic.clone();
       let topic_rec = topic.clone();
@@ -62,16 +49,12 @@ impl CordisPlugin for E2eGuestPlugin {
         Ok(())
       })?;
     }
-
     let svc_name = if config.service_name.is_empty() { "e2e".to_owned() } else { config.service_name };
     let greeting = if config.greeting.is_empty() { "hello".to_owned() } else { config.greeting };
-
     if greeting == "reapply_stateful_bridges" {
       use cordis_package_sdk::ssr::SlotProviderSource;
       use cordis_package_sdk::timer::{ConflictPolicy, NamedTimerKind, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest};
-
-      let route_id = rpc::server::register_route("GET", "/reapply-probe", "ev.reapply.route")?;
-      let head_id = rpc::ssr::register_head_hook("ev.reapply.head", 10)?;
+      let (route_id, head_id) = (rpc::server::register_route("GET", "/reapply-probe", "ev.reapply.route")?, rpc::ssr::register_head_hook("ev.reapply.head", 10)?);
       let slot_id = rpc::ssr::register_slot_provider("reapply-slot", SlotProviderSource::Text("ok".into()), 10)?;
       let anon_id = rpc::timer::schedule(&ScheduleTimerRequest { delay_ms: 60_000, event_name: "reapply:anon".into(), payload: b"a".to_vec(), repeat: true })?;
       let cron_id = rpc::timer::schedule_cron(&ScheduleCronRequest { expression: "0 * * * *".into(), utc_offset_secs: 0, event_name: "reapply:cron".into(), payload: b"c".to_vec() })?;
@@ -84,7 +67,6 @@ impl CordisPlugin for E2eGuestPlugin {
       })?;
       REAPPLY_IDS.with(|slot| *slot.borrow_mut() = vec![route_id, head_id, slot_id, anon_id, cron_id, named_id]);
     }
-
     provide(&svc_name, move |method, payload| match method {
       "echo" => {
         let req: EchoRequest = decode(payload).map_err(|e| e.to_string())?;
@@ -121,7 +103,6 @@ impl CordisPlugin for E2eGuestPlugin {
       }
       "render_fragment" => {
         use cordis_package_sdk::ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
-
         let req: FragmentRequest = decode(payload).map_err(|e| e.to_string())?;
         let resp = FragmentResponse {
           slot_id: req.slot_id,
@@ -160,15 +141,12 @@ impl CordisPlugin for E2eGuestPlugin {
         use cordis_package_sdk::services::server::{HttpResponseEnvelope, HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse};
         use std::collections::HashMap;
         use std::sync::atomic::{AtomicU64, Ordering};
-
         thread_local! {
           static DUPLEX_STREAMS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
         }
         static NEXT_DUPLEX_STREAM_ID: AtomicU64 = AtomicU64::new(1);
-
         let upload_id = cordis_package_sdk::rpc::server::register_inbound_streaming_route_handler("POST", "/stream-upload", "e2e_stream_upload", |req| {
-          let sid = req.body_stream_id;
-          let header = |name: &str| cordis_package_sdk::services::http::find_http_header(&req.headers, name);
+          let (sid, header) = (req.body_stream_id, |name: &str| cordis_package_sdk::services::http::find_http_header(&req.headers, name));
           if header("x-reject") == Some("1") {
             let _ = cordis_package_sdk::rpc::server::request_body_close(sid);
             return Ok(HttpResponseEnvelope::text("unauthorized").status(401));
@@ -192,8 +170,7 @@ impl CordisPlugin for E2eGuestPlugin {
             };
             if !chunk.chunk.is_empty() {
               chunks = chunks.saturating_add(1);
-              let first = u64::from(chunk.chunk[0]);
-              let last = u64::from(chunk.chunk[chunk.chunk.len() - 1]);
+              let (first, last) = (u64::from(chunk.chunk[0]), u64::from(chunk.chunk[chunk.chunk.len() - 1]));
               sig = sig.wrapping_mul(31).wrapping_add(first).wrapping_mul(31).wrapping_add(last);
             }
             total = total.saturating_add(chunk.chunk.len() as u64);
@@ -203,7 +180,6 @@ impl CordisPlugin for E2eGuestPlugin {
           }
           Ok(HttpResponseEnvelope::text(format!("{total}:{chunks}:{sig}")))
         })?;
-
         cordis_package_sdk::rpc::server::on_stream_chunk(|req| {
           let body_sid = DUPLEX_STREAMS.with(|m| m.borrow().get(&req.stream_id).copied()).ok_or_else(|| format!("unknown stream {}", req.stream_id))?;
           let limit = req.max_bytes.unwrap_or(16 * 1024).min(16 * 1024);
@@ -228,7 +204,6 @@ impl CordisPlugin for E2eGuestPlugin {
           }
           Ok(HttpStreamRouteCloseResponse { closed: removed.is_some() })
         });
-
         let duplex_id = cordis_package_sdk::rpc::server::register_duplex_streaming_route_handler("POST", "/duplex-echo", "e2e_duplex_echo", |req| {
           let stream_id = NEXT_DUPLEX_STREAM_ID.fetch_add(1, Ordering::Relaxed);
           DUPLEX_STREAMS.with(|m| m.borrow_mut().insert(stream_id, req.body_stream_id));
@@ -241,8 +216,7 @@ impl CordisPlugin for E2eGuestPlugin {
         encode(&ids).map_err(|e| e.to_string())
       }
       "reapply_hold_and_ids" => {
-        let _ = call_raw("reapply_gate", "hold", &[])?;
-        let ids = REAPPLY_IDS.with(|slot| slot.borrow().clone());
+        let (_, ids) = (call_raw("reapply_gate", "hold", &[])?, REAPPLY_IDS.with(|slot| slot.borrow().clone()));
         encode(&ids).map_err(|e| e.to_string())
       }
       "trap_now" => {
@@ -261,28 +235,22 @@ impl CordisPlugin for E2eGuestPlugin {
       }
       other => Err(format!("unknown method: {other}")),
     })?;
-
     on_dispose(|| {
       let _ = emit("e2e:disposed", &"ok");
     });
     Ok(())
   }
 }
-
 fn ensure(cond: bool, msg: &str) -> Result<(), String> {
   if cond { Ok(()) } else { Err(msg.to_owned()) }
 }
-
 fn exercise_all_sdk_rpc() -> Result<u32, String> {
   use cordis_package_sdk::fs::EntryType;
   use cordis_package_sdk::http::{HttpRequest, HttpStreamOpenRequest, HttpStreamRequestOpenRequest};
   use cordis_package_sdk::logger::LogEntry;
   use cordis_package_sdk::ssr::{FragmentBody, HeadElement, RenderFragmentRequest, RenderTemplateRequest, SlotProviderSource};
   use cordis_package_sdk::timer::{ConflictPolicy, NamedTimerKind, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest};
-
   let mut calls = 0u32;
-
-  // 1. fs (7)
   rpc::fs::mkdir("/data/sub", true)?;
   calls += 1;
   rpc::fs::write_file("/data/sub/a.txt", b"hello-fs")?;
@@ -300,8 +268,6 @@ fn exercise_all_sdk_rpc() -> Result<u32, String> {
   calls += 1;
   rpc::fs::remove("/data/sub/b.txt", false, true)?;
   calls += 1;
-
-  // 2. http (7 core + 3 shortcuts)
   let http_resp = rpc::http::request(&HttpRequest::get("https://api.example.test/ping").header("x-sdk", "1"))?;
   ensure(http_resp.status == 200 && http_resp.body == b"pong", "http.request mismatch")?;
   calls += 1;
@@ -328,8 +294,6 @@ fn exercise_all_sdk_rpc() -> Result<u32, String> {
   let fin = rpc::http::stream_finish(req_sid)?;
   ensure(fin.stream_id == 202 && fin.status == 201, "http.stream_finish mismatch")?;
   calls += 1;
-
-  // 3. timer (9)
   let tid = rpc::timer::schedule(&ScheduleTimerRequest { delay_ms: 50, event_name: "t:one".into(), payload: b"p".to_vec(), repeat: false })?;
   ensure(tid == 1, "timer.schedule mismatch")?;
   calls += 1;
@@ -359,20 +323,14 @@ fn exercise_all_sdk_rpc() -> Result<u32, String> {
   calls += 1;
   ensure(rpc::timer::cancel_named("nightly")?, "timer.cancel_named mismatch")?;
   calls += 1;
-
-  // 4. logger (2)
   rpc::logger::log(&LogEntry::info("e2e", "sdk-rpc").field("k", "v"))?;
   calls += 1;
   rpc::logger::log(&LogEntry::trace("e2e", "sdk-rpc-trace").field("k1", "v1").fields([("k2", "v2")]))?;
   calls += 1;
-
-  // 5. env (2)
   ensure(rpc::env::get("APP_ENV")?.as_deref() == Some("test"), "env.get mismatch")?;
   calls += 1;
   ensure(rpc::env::list()? == vec!["APP_ENV".to_owned()], "env.list mismatch")?;
   calls += 1;
-
-  // 6. kv (8)
   rpc::kv::set("s1", "a", b"va")?;
   calls += 1;
   rpc::kv::set_with_ttl("s1", "p:b", b"vb", 5_000)?;
@@ -389,14 +347,10 @@ fn exercise_all_sdk_rpc() -> Result<u32, String> {
   calls += 1;
   ensure(rpc::kv::delete("s1", "a")?, "kv.delete mismatch")?;
   calls += 1;
-
-  // 7. variables (2)
   ensure(rpc::variables::get("REGION")?.as_deref() == Some("us-west"), "variables.get mismatch")?;
   calls += 1;
   ensure(rpc::variables::list()? == vec!["REGION".to_owned()], "variables.list mismatch")?;
   calls += 1;
-
-  // 8. server (3)
   let r1 = rpc::server::register_route("GET", "/hello", "ev.hello")?;
   ensure(r1 == 11, "server.register_route mismatch")?;
   calls += 1;
@@ -405,8 +359,6 @@ fn exercise_all_sdk_rpc() -> Result<u32, String> {
   calls += 1;
   ensure(rpc::server::unregister_route(r1)?, "server.unregister_route mismatch")?;
   calls += 1;
-
-  // 9. ssr (6)
   let hid = rpc::ssr::register_head_hook("head.ev", 10)?;
   ensure(hid == 21, "ssr.register_head_hook mismatch")?;
   calls += 1;
@@ -425,8 +377,6 @@ fn exercise_all_sdk_rpc() -> Result<u32, String> {
   let tpl = rpc::ssr::render_template(&RenderTemplateRequest { template_id: "welcome".into(), props: b"tp".to_vec() })?;
   ensure(tpl.html == "<h1>welcome</h1>", "ssr.render_template mismatch")?;
   calls += 1;
-
   Ok(calls)
 }
-
 export_plugin!(E2eGuestPlugin);

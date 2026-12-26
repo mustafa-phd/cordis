@@ -1,91 +1,83 @@
-use super::bindings;
-use super::capability::{CapabilitySource, MAX_HOST_IDENT_BYTES};
-use super::handle::{WasmPluginHandleSlot, WasmPluginObserver, active_plugin_fiber_depth, with_active_plugin_fiber};
-use super::rpc::{PluginResourceRegistry, UNCACHED_SERVICE_EPOCH, WasmRpcCallerContext, WasmRpcOutput, WasmRpcService};
 #[cfg(feature = "wasi-cloud")]
 use super::wasi_cloud;
 #[cfg(feature = "wasi-http")]
 use super::wasi_http;
 use super::wire::Wire;
-use crate::abi::{WasmLogLevel, WasmLogSink};
-use crate::error::WasmHostError;
-use crate::manifest::WasmWasiPreopenMode;
-use cordis_core::lock::lock;
-use cordis_core::{Context, Inject};
-use std::collections::HashMap;
-use std::io;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use super::{
+  bindings,
+  capability::{CapabilitySource, MAX_HOST_IDENT_BYTES},
+  handle::{WasmPluginHandleSlot, WasmPluginObserver, active_plugin_fiber_depth, with_active_plugin_fiber},
+  rpc::{PluginResourceRegistry, UNCACHED_SERVICE_EPOCH, WasmRpcCallerContext, WasmRpcOutput, WasmRpcService},
+};
+use crate::{
+  abi::{WasmLogLevel, WasmLogSink},
+  error::WasmHostError,
+  manifest::WasmWasiPreopenMode,
+};
+use cordis_core::{
+  lock::lock,
+  {Context, Inject},
+};
+use std::{
+  collections::HashMap,
+  io,
+  pin::Pin,
+  sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
+  sync::{Arc, Mutex},
+  task::{Context as TaskContext, Poll},
+  time::Duration,
+};
 use tokio::io::AsyncWrite;
-use wasmtime::component::{Linker, WasmList, WasmStr};
-use wasmtime::{ResourceLimiter, StoreContextMut, StoreLimits, Trap};
-use wasmtime_wasi::FsPerms;
-use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
-use wasmtime_wasi::clocks::{HostMonotonicClock, HostWallClock};
-use wasmtime_wasi::p2::OutputStream;
-use wasmtime_wasi::p2::pipe::{AsyncWriteStream, SinkOutputStream};
-
+use wasmtime::{
+  component::{Linker, WasmList, WasmStr},
+  {ResourceLimiter, StoreContextMut, StoreLimits, Trap},
+};
+use wasmtime_wasi::{
+  FsPerms,
+  cli::{IsTerminal, StdoutStream},
+  clocks::{HostMonotonicClock, HostWallClock},
+  p2::OutputStream,
+  p2::pipe::{AsyncWriteStream, SinkOutputStream},
+};
 pub(super) const STDIO_WRITE_BUDGET: usize = 64 * 1024;
-
 pub(super) struct DeniedWallClock;
 impl HostWallClock for DeniedWallClock {
-  fn resolution(&self) -> Duration {
-    Duration::from_secs(1)
-  }
-  fn now(&self) -> Duration {
-    Duration::ZERO
+  methods! {
+    fn resolution(&self) -> Duration => Duration::from_secs(1);
+    fn now(&self) -> Duration => Duration::ZERO;
   }
 }
-
 pub(super) struct DeniedMonotonicClock;
 impl HostMonotonicClock for DeniedMonotonicClock {
-  fn resolution(&self) -> u64 {
-    1_000_000_000
-  }
-  fn now(&self) -> u64 {
-    0
+  methods! {
+    fn resolution(&self) -> u64 => 1_000_000_000;
+    fn now(&self) -> u64 => 0;
   }
 }
-
 #[derive(Default)]
 pub(super) struct BoundedStdioBuffer {
   pub(super) bytes: Vec<u8>,
   pub(super) current_line_len: usize,
 }
-
-#[derive(Clone)]
-pub(super) struct BoundedStdioStream {
-  pub(super) buffer: Option<Arc<Mutex<BoundedStdioBuffer>>>,
-  pub(super) max_line_bytes: usize,
-  pub(super) max_buffer_bytes: usize,
-  pub(super) non_empty: Option<Arc<AtomicBool>>,
+def_struct! {
+  #[derive(Clone)] pub(super) struct BoundedStdioStream {
+    pub(super) buffer: Option<Arc<Mutex<BoundedStdioBuffer>>>, pub(super) max_line_bytes: usize, pub(super) max_buffer_bytes: usize, pub(super) non_empty: Option<Arc<AtomicBool>>,
+  }
 }
-
 impl BoundedStdioStream {
   pub(super) fn new(max_line_bytes: usize, max_buffer_bytes: usize) -> Self {
     let max_line_bytes = max_line_bytes.min(max_buffer_bytes);
-    if max_buffer_bytes == 0 || max_line_bytes == 0 {
-      return Self::disabled();
-    }
+    bail_if!(max_buffer_bytes == 0 || max_line_bytes == 0, Self::disabled());
     Self { buffer: Some(Arc::new(Mutex::new(BoundedStdioBuffer::default()))), max_line_bytes, max_buffer_bytes, non_empty: Some(Arc::new(AtomicBool::new(false))) }
   }
-  pub(super) fn disabled() -> Self {
-    Self { buffer: None, max_line_bytes: 0, max_buffer_bytes: 0, non_empty: None }
-  }
+  methods! { pub(super) fn disabled() -> Self => Self { buffer: None, max_line_bytes: 0, max_buffer_bytes: 0, non_empty: None }; }
   #[inline]
   pub(super) fn is_non_empty(&self) -> bool {
     self.non_empty.as_ref().is_some_and(|b| b.load(Ordering::Acquire))
   }
   pub(super) fn write_bytes(&self, bytes: &[u8]) {
-    let (Some(buffer), Some(non_empty)) = (&self.buffer, &self.non_empty) else {
-      return;
-    };
-    if bytes.is_empty() {
-      return;
-    }
+    let_or!((Some(buffer), Some(non_empty)) = (&self.buffer, &self.non_empty) => return);
+    bail_if!(bytes.is_empty());
     let mut g = lock(buffer);
     let mut cursor = bytes;
     while !cursor.is_empty() && g.bytes.len() < self.max_buffer_bytes {
@@ -95,42 +87,27 @@ impl BoundedStdioStream {
       };
       if !seg.is_empty() {
         let take = seg.len().min(self.max_line_bytes.saturating_sub(g.current_line_len)).min(self.max_buffer_bytes.saturating_sub(g.bytes.len()));
-        if take > 0 {
-          g.bytes.extend_from_slice(&seg[..take]);
-          g.current_line_len = g.current_line_len.saturating_add(take);
-          non_empty.store(true, Ordering::Release);
-        }
+        when!(take > 0 => { g.bytes.extend_from_slice(&seg[..take]); g.current_line_len = g.current_line_len.saturating_add(take); non_empty.store(true, Ordering::Release); });
       }
       if nl {
-        if g.bytes.len() < self.max_buffer_bytes {
-          g.bytes.push(b'\n');
-          non_empty.store(true, Ordering::Release);
-        }
+        when!(g.bytes.len() < self.max_buffer_bytes => { g.bytes.push(b'\n'); non_empty.store(true, Ordering::Release); });
         g.current_line_len = 0;
       }
       cursor = rest;
     }
   }
   pub(super) fn drain_bytes(&self) -> Vec<u8> {
-    let (Some(buffer), Some(non_empty)) = (&self.buffer, &self.non_empty) else {
-      return Vec::new();
-    };
-    if !non_empty.load(Ordering::Acquire) {
-      return Vec::new();
-    }
+    let_or!((Some(buffer), Some(non_empty)) = (&self.buffer, &self.non_empty) => return Vec::new());
+    bail_if!(!non_empty.load(Ordering::Acquire), Vec::new());
     let mut g = lock(buffer);
     non_empty.store(false, Ordering::Release);
     g.current_line_len = 0;
     std::mem::take(&mut g.bytes)
   }
 }
-
 impl IsTerminal for BoundedStdioStream {
-  fn is_terminal(&self) -> bool {
-    false
-  }
+  methods! { fn is_terminal(&self) -> bool => false; }
 }
-
 impl AsyncWrite for BoundedStdioStream {
   fn poll_write(self: Pin<&mut Self>, _: &mut TaskContext<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
     self.write_bytes(buf);
@@ -143,139 +120,71 @@ impl AsyncWrite for BoundedStdioStream {
     Poll::Ready(Ok(()))
   }
 }
-
 impl StdoutStream for BoundedStdioStream {
-  fn async_stream(&self) -> Box<dyn AsyncWrite + Send + Sync> {
-    Box::new(self.clone())
-  }
-  fn p2_stream(&self) -> Box<dyn OutputStream> {
-    if self.max_buffer_bytes == 0 || self.max_line_bytes == 0 { Box::new(SinkOutputStream) } else { Box::new(AsyncWriteStream::new(STDIO_WRITE_BUDGET, Pin::from(self.async_stream()))) }
+  methods! {
+    fn async_stream(&self) -> Box<dyn AsyncWrite + Send + Sync> => Box::new(self.clone());
+    fn p2_stream(&self) -> Box<dyn OutputStream> => if self.max_buffer_bytes == 0 || self.max_line_bytes == 0 { Box::new(SinkOutputStream) } else { Box::new(AsyncWriteStream::new(STDIO_WRITE_BUDGET, Pin::from(self.async_stream()))) };
   }
 }
-
 pub(super) struct TrackingStoreLimits {
   pub(super) inner: StoreLimits,
   pub(super) current_memory_bytes: usize,
 }
-
 impl TrackingStoreLimits {
-  pub(super) const fn new(inner: StoreLimits) -> Self {
-    Self { inner, current_memory_bytes: 0 }
-  }
+  methods! { pub(super) const fn new(inner: StoreLimits) -> Self => Self { inner, current_memory_bytes: 0 }; }
 }
-
+macro_rules! fwd_limiter {
+  (mut: $($fn:ident($($a:ident: $t:ty),*) -> $r:ty),+ $(,)?; ref: $($rfn:ident() -> $rr:ty),+ $(,)?) => {
+    $(fn $fn(&mut self $(, $a: $t)*) -> $r { self.inner.$fn($($a),*) })+
+    $(fn $rfn(&self) -> $rr { self.inner.$rfn() })+
+  };
+}
 impl ResourceLimiter for TrackingStoreLimits {
   fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
     let allowed = self.inner.memory_growing(current, desired, maximum)?;
-    if allowed {
-      self.current_memory_bytes = self.current_memory_bytes.saturating_sub(current).saturating_add(desired);
-    }
+    when!(allowed => self.current_memory_bytes = self.current_memory_bytes.saturating_sub(current).saturating_add(desired));
     Ok(allowed)
   }
-
-  fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
-    self.inner.table_growing(current, desired, maximum)
-  }
-
-  fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
-    self.inner.memory_grow_failed(error)
-  }
-
-  fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
-    self.inner.table_grow_failed(error)
-  }
-
-  fn instances(&self) -> usize {
-    self.inner.instances()
-  }
-
-  fn tables(&self) -> usize {
-    self.inner.tables()
-  }
-
-  fn memories(&self) -> usize {
-    self.inner.memories()
+  fwd_limiter!(
+    mut: table_growing(current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool>,
+         memory_grow_failed(error: wasmtime::Error) -> wasmtime::Result<()>,
+         table_grow_failed(error: wasmtime::Error) -> wasmtime::Result<()>;
+    ref: instances() -> usize, tables() -> usize, memories() -> usize
+  );
+}
+def_struct! {
+  pub struct WasmStoreState {
+    pub(super) limits: TrackingStoreLimits, pub(super) wasi_ctx: wasmtime_wasi::WasiCtx, pub(super) wasi_table: wasmtime_wasi::ResourceTable,
+    #[cfg(feature = "wasi-http")] pub(super) wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-http")] pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker, #[cfg(feature = "wasi-cloud")] pub(super) wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker, #[cfg(feature = "wasi-cloud")] pub(super) kv_store: Option<crate::stores::KvStore>, #[cfg(feature = "wasi-cloud")] pub(super) variables_store: Option<crate::stores::VariablesStore>, pub(super) stdout_stream: BoundedStdioStream, pub(super) stderr_stream: BoundedStdioStream, pub(super) stdio_enabled: bool, pub(super) max_stdio_line_bytes: usize, pub(super) max_stdio_buffer_bytes: usize,
+    pub(super) max_payload_bytes: usize, pub(super) max_host_calls: Option<u32>, pub(super) host_call_fuel_cost: u64, pub(super) log_sink: Option<WasmLogSink>, pub(super) ctx: Context,
+    pub(super) root_ctx: Context, pub(super) wire: Option<Arc<Wire>>, pub(super) inject: Inject, pub(super) caller_context: Arc<WasmRpcCallerContext>,
+    pub(super) event_delivery: Arc<super::engine::LazyEventDelivery>, pub(super) observer: Option<WasmPluginObserver>, pub(super) slot_id: u64,
+    pub(super) resources: Arc<PluginResourceRegistry>, pub(super) last_service: Option<(Arc<str>, Arc<WasmRpcService>)>, pub(super) service_cache: HashMap<String, Arc<WasmRpcService>>,
+    pub(super) service_cache_epoch: (u64, u64), pub(super) host_calls_used: Arc<AtomicU32>, pub(super) invocation_fuel_budget: Option<u64>, pub(super) tick_epoch: Arc<AtomicU64>,
+    pub(super) deadline_tick: u64, pub(super) aborted: Option<Arc<AtomicBool>>, pub(super) ignore_abort: bool,
   }
 }
-
-pub struct WasmStoreState {
-  pub(super) limits: TrackingStoreLimits,
-  pub(super) wasi_ctx: wasmtime_wasi::WasiCtx,
-  pub(super) wasi_table: wasmtime_wasi::ResourceTable,
-  #[cfg(feature = "wasi-http")]
-  pub(super) wasi_http: wasi_http::WasiHttpHostState,
-  #[cfg(feature = "wasi-http")]
-  pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker,
-  #[cfg(feature = "wasi-cloud")]
-  pub(super) wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker,
-  #[cfg(feature = "wasi-cloud")]
-  pub(super) kv_store: Option<crate::stores::KvStore>,
-  #[cfg(feature = "wasi-cloud")]
-  pub(super) variables_store: Option<crate::stores::VariablesStore>,
-  pub(super) stdout_stream: BoundedStdioStream,
-  pub(super) stderr_stream: BoundedStdioStream,
-  pub(super) stdio_enabled: bool,
-  pub(super) max_stdio_line_bytes: usize,
-  pub(super) max_stdio_buffer_bytes: usize,
-  pub(super) max_payload_bytes: usize,
-  pub(super) max_host_calls: Option<u32>,
-  pub(super) host_call_fuel_cost: u64,
-  pub(super) log_sink: Option<WasmLogSink>,
-  pub(super) ctx: Context,
-  pub(super) root_ctx: Context,
-  pub(super) wire: Option<Arc<Wire>>,
-  pub(super) inject: Inject,
-  pub(super) caller_context: Arc<WasmRpcCallerContext>,
-  pub(super) event_delivery: Arc<super::engine::LazyEventDelivery>,
-  pub(super) observer: Option<WasmPluginObserver>,
-  pub(super) slot_id: u64,
-  pub(super) resources: Arc<PluginResourceRegistry>,
-  pub(super) last_service: Option<(Arc<str>, Arc<WasmRpcService>)>,
-  pub(super) service_cache: HashMap<String, Arc<WasmRpcService>>,
-  pub(super) service_cache_epoch: (u64, u64),
-  pub(super) host_calls_used: Arc<AtomicU32>,
-  pub(super) invocation_fuel_budget: Option<u64>,
-  pub(super) tick_epoch: Arc<AtomicU64>,
-  pub(super) deadline_tick: u64,
-  pub(super) aborted: Option<Arc<AtomicBool>>,
-  pub(super) ignore_abort: bool,
-}
-
 impl wasmtime_wasi::WasiView for WasmStoreState {
-  fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
-    wasmtime_wasi::WasiCtxView { ctx: &mut self.wasi_ctx, table: &mut self.wasi_table }
-  }
+  methods! { fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> => wasmtime_wasi::WasiCtxView { ctx: &mut self.wasi_ctx, table: &mut self.wasi_table }; }
 }
-
 impl Drop for WasmStoreState {
   fn drop(&mut self) {
     self.flush_stdio();
   }
 }
-
-pub(super) struct StoreInstanceContext {
-  pub(super) ctx: Context,
-  pub(super) root_ctx: Context,
-  pub(super) wire: Option<Arc<Wire>>,
-  pub(super) event_delivery: Arc<super::engine::LazyEventDelivery>,
-  pub(super) handle_slot: Option<WasmPluginHandleSlot>,
-  pub(super) resources: Arc<PluginResourceRegistry>,
-  pub(super) aborted: Option<Arc<AtomicBool>>,
-}
-
-impl WasmStoreState {
-  pub(super) fn current_memory_bytes(&self) -> usize {
-    self.limits.current_memory_bytes
+def_struct! {
+  pub(super) struct StoreInstanceContext {
+    pub(super) ctx: Context, pub(super) root_ctx: Context, pub(super) wire: Option<Arc<Wire>>, pub(super) event_delivery: Arc<super::engine::LazyEventDelivery>,
+    pub(super) handle_slot: Option<WasmPluginHandleSlot>, pub(super) resources: Arc<PluginResourceRegistry>, pub(super) aborted: Option<Arc<AtomicBool>>,
   }
-
+}
+impl WasmStoreState {
+  methods! { pub(super) fn current_memory_bytes(&self) -> usize => self.limits.current_memory_bytes; }
   pub(super) fn new(spec: &super::engine::ComponentSpec, inst: StoreInstanceContext) -> Result<Self, WasmHostError> {
-    let wp = &spec.wasi_policy;
-    let limits = &spec.limits;
-    let slot_id = inst.resources.alloc_slot_id();
+    let (wp, limits, slot_id) = (&spec.wasi_policy, &spec.limits, inst.resources.alloc_slot_id());
     let max_buf = wp.max_stdio_buffer_bytes.unwrap_or(limits.effective_max_stdio_buffer_bytes()).min(limits.effective_max_stdio_buffer_bytes());
     let max_line = wp.max_stdio_line_bytes.unwrap_or(limits.effective_max_stdio_line_bytes()).min(limits.effective_max_stdio_line_bytes()).min(max_buf);
-    let allow_out = wp.effective_allow_stdout() && max_buf > 0 && max_line > 0;
-    let allow_err = wp.effective_allow_stderr() && max_buf > 0 && max_line > 0;
+    let (allow_out, allow_err) = (wp.effective_allow_stdout() && max_buf > 0 && max_line > 0, wp.effective_allow_stderr() && max_buf > 0 && max_line > 0);
     let stdio_enabled = allow_out || allow_err;
     let mut wb = wasmtime_wasi::WasiCtxBuilder::new();
     let mut make_stdio = |allow: bool, attach: fn(&mut wasmtime_wasi::WasiCtxBuilder, BoundedStdioStream) -> &mut wasmtime_wasi::WasiCtxBuilder| {
@@ -287,27 +196,18 @@ impl WasmStoreState {
         BoundedStdioStream::disabled()
       }
     };
-    let stdout_stream = make_stdio(allow_out, |b, s| b.stdout(s));
-    let stderr_stream = make_stdio(allow_err, |b, s| b.stderr(s));
-    if !wp.args.is_empty() {
-      wb.args(&wp.args);
-    }
+    let (stdout_stream, stderr_stream) = (make_stdio(allow_out, |b, s| b.stdout(s)), make_stdio(allow_err, |b, s| b.stderr(s)));
+    when!(!wp.args.is_empty() => wb.args(&wp.args));
     if !wp.env.is_empty() {
       let env: Vec<(&str, &str)> = wp.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
       wb.envs(&env);
     }
-    if !wp.allow_wall_clock {
-      wb.wall_clock(DeniedWallClock);
-    }
-    if !wp.allow_monotonic_clock {
-      wb.monotonic_clock(DeniedMonotonicClock);
-    }
+    when!(!wp.allow_wall_clock => wb.wall_clock(DeniedWallClock));
+    when!(!wp.allow_monotonic_clock => wb.monotonic_clock(DeniedMonotonicClock));
     for mount in &wp.preopened_dirs {
       let canon_host =
         std::fs::canonicalize(&mount.host_path).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize WASI preopened host directory {:?}: {e}", mount.host_path)))?;
-      if !canon_host.is_dir() {
-        return Err(WasmHostError::CapabilityDenied(format!("WASI preopened host path {:?} is not a directory", mount.host_path)));
-      }
+      bail_if!(!canon_host.is_dir(), Err(WasmHostError::CapabilityDenied(format!("WASI preopened host path {:?} is not a directory", mount.host_path))));
       let perms = match mount.mode {
         WasmWasiPreopenMode::ReadOnly => FsPerms::ReadOnly,
         WasmWasiPreopenMode::ReadWrite => FsPerms::ReadWrite,
@@ -315,12 +215,8 @@ impl WasmStoreState {
       wb.preopened_dir(&canon_host, &mount.guest_path, perms)
         .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to configure WASI preopened directory {:?} -> {:?}: {e}", mount.host_path, mount.guest_path)))?;
     }
-    let store_limits = TrackingStoreLimits::new(limits.build_store_limits());
-    let invocation_fuel_budget = limits.effective_init_fuel();
-    let max_wasi_resources = limits.max_wasi_resources.max(1);
-    let max_payload_bytes = limits.max_payload_bytes;
-    let max_host_calls = limits.max_host_calls;
-    let host_call_fuel_cost = limits.host_call_fuel_cost.unwrap_or(0);
+    let (store_limits, invocation_fuel_budget, max_wasi_resources) = (TrackingStoreLimits::new(limits.build_store_limits()), limits.effective_init_fuel(), limits.max_wasi_resources.max(1));
+    let (max_payload_bytes, max_host_calls, host_call_fuel_cost) = (limits.max_payload_bytes, limits.max_host_calls, limits.host_call_fuel_cost.unwrap_or(0));
     let mut wasi_table = wasmtime_wasi::ResourceTable::new();
     wasi_table.set_max_capacity(max_wasi_resources);
     let caller_context = Arc::new(WasmRpcCallerContext {
@@ -379,55 +275,31 @@ impl WasmStoreState {
       ignore_abort: false,
     })
   }
-
-  pub(super) fn plugin_name(&self) -> &str {
-    self.caller_context.plugin_name().unwrap_or("")
-  }
-
+  methods! { pub(super) fn plugin_name(&self) -> &str => self.caller_context.plugin_name().unwrap_or(""); }
   pub(super) fn set_active_event_hops(&mut self, h: u8) {
     self.caller_context.set_active_event_hops(h);
   }
-
   pub(super) fn set_reapply(&mut self, reapply: bool) {
     self.caller_context.set_reapply(reapply);
   }
-
-  pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) {
-    self.host_calls_used.store(0, Ordering::Relaxed);
-    self.invocation_fuel_budget = fuel_budget;
-  }
-
+  methods! { pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) => { self.host_calls_used.store(0, Ordering::Relaxed); self.invocation_fuel_budget = fuel_budget; }; }
   #[cfg(feature = "wasi-http")]
   #[inline]
   pub(super) fn reset_wasi_http_state(&mut self) {
-    if self.wasi_http_tasks.is_active() {
-      self.wasi_http_tasks.reset(&mut self.wasi_table);
-    }
+    when!(self.wasi_http_tasks.is_active() => self.wasi_http_tasks.reset(&mut self.wasi_table));
   }
-
   #[cfg(feature = "wasi-cloud")]
   #[inline]
   pub(super) fn live_wasi_cloud_handles(&self) -> usize {
     self.wasi_cloud_resources.live_handles()
   }
-
-  pub(super) fn reset_transient_wasi_state(&mut self) {
-    #[cfg(feature = "wasi-http")]
-    self.reset_wasi_http_state();
+  methods! { pub(super) fn reset_transient_wasi_state(&mut self) => { #[cfg(feature = "wasi-http")] self.reset_wasi_http_state(); }; }
+  methods! {
+    pub fn ctx(&self) -> &Context => &self.ctx;
+    pub fn inject(&self) -> &Inject => &self.inject;
   }
-
-  pub fn ctx(&self) -> &Context {
-    &self.ctx
-  }
-
-  pub fn inject(&self) -> &Inject {
-    &self.inject
-  }
-
   pub(super) fn emit_stdio_lines(sink: &WasmLogSink, plugin: &str, level: WasmLogLevel, bytes: &[u8], max_line: usize) {
-    if bytes.is_empty() || max_line == 0 {
-      return;
-    }
+    bail_if!(bytes.is_empty() || max_line == 0);
     let mut start = 0usize;
     while start < bytes.len() {
       let (end, next) = match bytes[start..].iter().position(|&b| b == b'\n') {
@@ -440,12 +312,9 @@ impl WasmStoreState {
       start = next;
     }
   }
-
   #[inline]
   pub(super) fn flush_stdio_inner(&mut self, take_excerpt: bool) -> Option<String> {
-    if !self.stdio_enabled || (!self.stdout_stream.is_non_empty() && !self.stderr_stream.is_non_empty()) {
-      return None;
-    }
+    bail_if!(!self.stdio_enabled || (!self.stdout_stream.is_non_empty() && !self.stderr_stream.is_non_empty()), None);
     let (out, err) = (self.stdout_stream.drain_bytes(), self.stderr_stream.drain_bytes());
     let excerpt = (take_excerpt && !err.is_empty() && self.max_stdio_buffer_bytes > 0)
       .then(|| {
@@ -462,65 +331,39 @@ impl WasmStoreState {
     }
     excerpt
   }
-
   pub(super) fn flush_stdio(&mut self) {
     let _ = self.flush_stdio_inner(false);
   }
-
-  pub(super) fn flush_stdio_and_take_stderr_excerpt(&mut self) -> Option<String> {
-    self.flush_stdio_inner(true)
-  }
-
+  methods! { pub(super) fn flush_stdio_and_take_stderr_excerpt(&mut self) -> Option<String> => self.flush_stdio_inner(true); }
   #[inline]
   pub(super) fn check_payload_size(&self, len: usize) -> Result<(), String> {
     let max = self.max_payload_bytes;
     (len <= max).then_some(()).ok_or_else(|| format!("payload size {len} exceeds maximum allowed {max} bytes"))
   }
-
   #[inline]
   pub(super) fn check_ident_len(&self, kind: &str, value: &str) -> Result<(), String> {
     let max = MAX_HOST_IDENT_BYTES.min(self.max_payload_bytes);
     (value.len() <= max).then_some(()).ok_or_else(|| format!("{kind} length {} exceeds maximum allowed {max} bytes", value.len()))
   }
-
   pub(super) fn check_service_capability(&self, service: &str) -> Result<(), String> {
-    if !self.inject.contains(service) {
-      return Err(self.caller_context.deny("service", service, "inject"));
-    }
-    if self.caller_context.capability_source() == CapabilitySource::Manifest {
-      self.caller_context.check_set("service", service, "inject", |c| &c.allowed_inject)?;
-    }
+    bail_if!(!self.inject.contains(service), Err(self.caller_context.deny("service", service, "inject")));
+    when!(self.caller_context.capability_source() == CapabilitySource::Manifest => self.caller_context.check_set("service", service, "inject", |c| &c.allowed_inject)?);
     Ok(())
   }
-
-  pub(super) fn cached_wire_ref(&mut self) -> Option<&Wire> {
-    if self.wire.is_none() {
-      self.wire = Wire::for_context(&self.root_ctx).ok();
-    }
-    self.wire.as_deref()
-  }
-
+  methods! { pub(super) fn cached_wire_ref(&mut self) -> Option<&Wire> => { when!(self.wire.is_none() => self.wire = Wire::for_context(&self.root_ctx).ok()); self.wire.as_deref() }; }
   #[inline]
   pub(super) fn sync_service_cache_epoch(&mut self) -> bool {
     let ctx_epoch = self.resources.service_epoch();
     if ctx_epoch == UNCACHED_SERVICE_EPOCH {
-      if self.last_service.is_some() || !self.service_cache.is_empty() {
-        self.last_service = None;
-        self.service_cache.clear();
-      }
+      when!(self.last_service.is_some() || !self.service_cache.is_empty() => { self.last_service = None; self.service_cache.clear(); });
       self.service_cache_epoch = (ctx_epoch, 0);
       return false;
     }
     let wire_epoch = self.cached_wire_ref().map_or(0, |w| w.service_epoch());
     let cur = (ctx_epoch, wire_epoch);
-    if self.service_cache_epoch != cur {
-      self.last_service = None;
-      self.service_cache.clear();
-      self.service_cache_epoch = cur;
-    }
+    when!(self.service_cache_epoch != cur => { self.last_service = None; self.service_cache.clear(); self.service_cache_epoch = cur; });
     true
   }
-
   pub(super) fn resolve_rpc_service(&mut self, service: &str) -> Result<Arc<WasmRpcService>, String> {
     self.resources.ensure_service_listener(&self.ctx);
     let cacheable = self.sync_service_cache_epoch();
@@ -538,10 +381,7 @@ impl WasmStoreState {
     }
     let resolved = self.ctx.get_named::<WasmRpcService>(service).map(|svc| svc.into_inner()).or_else(|| self.cached_wire_ref().and_then(|wire| wire.get_service(service)));
     if let Some(svc) = resolved {
-      if cacheable {
-        self.last_service = Some((Arc::from(service), Arc::clone(&svc)));
-        self.service_cache.insert(service.to_owned(), Arc::clone(&svc));
-      }
+      when!(cacheable => { self.last_service = Some((Arc::from(service), Arc::clone(&svc))); self.service_cache.insert(service.to_owned(), Arc::clone(&svc)); });
       return Ok(svc);
     }
     Err(format!("service \"{service}\" is not registered"))
@@ -561,90 +401,58 @@ impl WasmStoreState {
       sink(self.plugin_name(), mapped, bounded);
     }
   }
-
-  pub(super) fn validate_host_subscribe(&self, topic: &str) -> Result<(), String> {
-    self.check_ident_len("event topic", topic)?;
-    self.caller_context.check_event_capability(topic)
+  pub(super) fn warn_sink(&self, msg: &str) {
+    when!(let Some(sink) = &self.log_sink => sink(self.plugin_name(), WasmLogLevel::Warn, msg));
   }
-
+  methods! { pub(super) fn validate_host_subscribe(&self, topic: &str) -> Result<(), String> => { self.check_ident_len("event topic", topic)?; self.caller_context.check_event_capability(topic) }; }
   pub(super) fn host_subscribe_validated(&mut self, topic: String) -> Result<(), String> {
     let event_tx = self.event_delivery.ensure_started()?;
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, event_tx, self.observer.clone())
   }
-
   pub(super) fn validate_host_emit(&self, topic: &str, payload_len: usize) -> Result<u8, String> {
-    let check = self
+    self
       .check_ident_len("event topic", topic)
       .and_then(|()| self.caller_context.check_event_capability(topic))
       .and_then(|()| self.check_payload_size(payload_len))
-      .and_then(|()| self.caller_context.next_event_hops(topic));
-    if let Err(ref err) = check
-      && let Some(sink) = &self.log_sink
-    {
-      sink(self.plugin_name(), WasmLogLevel::Warn, err);
-    }
-    check
+      .and_then(|()| self.caller_context.next_event_hops(topic))
+      .inspect_err(|err| self.warn_sink(err))
   }
-
   pub(super) fn ensure_wire_init(&mut self) {
-    if self.wire.is_none() {
-      self.wire = Wire::for_context(&self.root_ctx).ok();
-    }
+    when!(self.wire.is_none() => self.wire = Wire::for_context(&self.root_ctx).ok());
   }
-
   pub(super) fn host_emit_slice(&self, wire: Option<&Wire>, topic: &str, payload: &[u8], next_hops: u8) -> Result<u32, String> {
     let Some(wire) = wire else {
       let err = "event wire is unavailable for this plugin context".to_owned();
-      if let Some(sink) = &self.log_sink {
-        sink(self.plugin_name(), WasmLogLevel::Warn, &err);
-      }
+      self.warn_sink(&err);
       return Err(err);
     };
-    wire.publish_slice(&self.root_ctx, topic, payload, next_hops).inspect_err(|err| {
-      if let Some(sink) = &self.log_sink {
-        sink(self.plugin_name(), WasmLogLevel::Warn, err);
-      }
-    })
+    wire.publish_slice(&self.root_ctx, topic, payload, next_hops).inspect_err(|err| self.warn_sink(err))
   }
-
   pub(super) fn validate_host_provide(&self, service: &str) -> Result<(), String> {
     self.check_ident_len("service name", service)?;
-    if service.trim().is_empty() {
-      return Err("service name cannot be empty".into());
-    }
+    bail_if!(service.trim().is_empty(), Err("service name cannot be empty".into()));
     self.caller_context.check_provide_capability(service)?;
-    if self.caller_context.plugin_handle().is_none() {
-      return Err("cannot provide a service outside a running plugin fiber".into());
-    }
+    bail_if!(self.caller_context.plugin_handle().is_none(), Err("cannot provide a service outside a running plugin fiber".into()));
     Ok(())
   }
-
   pub(super) fn host_provide_validated(&mut self, service: String) -> Result<(), String> {
-    let Some(handle_slot) = self.caller_context.plugin_handle().cloned() else {
-      return Err("cannot provide a service outside a running plugin fiber".into());
-    };
+    let_or!(Some(handle_slot) = self.caller_context.plugin_handle().cloned() => return Err("cannot provide a service outside a running plugin fiber".into()));
     let service_name: Arc<str> = Arc::from(service.as_str());
     let rpc = Arc::new(WasmRpcService::new(service.clone(), move |method, payload| {
-      let slot = handle_slot.clone();
-      let svc = Arc::clone(&service_name);
-      let m = method.to_owned();
+      let (slot, svc, m) = (handle_slot.clone(), Arc::clone(&service_name), method.to_owned());
       Box::pin(async move {
-        let Some(handle) = slot.get() else {
-          return Err(format!("plugin providing service \"{svc}\" is not ready or has been disposed"));
-        };
+        let_or!(Some(handle) = slot.get() => return Err(format!("plugin providing service \"{svc}\" is not ready or has been disposed")));
         handle.call_service(&svc, &m, payload).await.map_err(|e| e.to_string())
       })
     }));
     self.resources.provide(&self.ctx, service, rpc)
   }
-
   pub(super) fn validate_host_call(&self, service: &str, method: &str, payload_len: usize) -> Result<(), String> {
     self.check_ident_len("service name", service)?;
     self.check_ident_len("rpc method name", method)?;
     self.check_service_capability(service)?;
     self.check_payload_size(payload_len)
   }
-
   pub(super) async fn host_call_future(&mut self, fut: futures_util::future::BoxFuture<'static, Result<Vec<u8>, String>>, service: &str, method: &str) -> Result<Vec<u8>, String> {
     let fiber_id = self.resources.fiber_id();
     let in_active_call = active_plugin_fiber_depth(fiber_id) > 0;
@@ -660,7 +468,6 @@ impl WasmStoreState {
     Ok(response)
   }
 }
-
 #[inline]
 pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<Result<(), String>> {
   let state = store.data();
@@ -688,7 +495,6 @@ pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, 
   store.data().host_calls_used.store(next_calls, Ordering::Relaxed);
   Ok(Ok(()))
 }
-
 pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   let mut inst = linker.instance("cordis:plugin/host@1.0.0")?;
   inst.func_wrap("log", |mut store, (level, message): (bindings::cordis::plugin::host::Level, WasmStr)| {
@@ -698,44 +504,25 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
     }
     Ok(())
   })?;
-  inst.func_wrap("subscribe", |mut store, (topic,): (WasmStr,)| {
-    if let Err(err) = charge_host_call(&mut store, "subscribe")? {
-      return Ok((Err(err),));
-    }
-    let topic_owned = {
-      let topic_str = topic.to_str(&store)?;
-      if let Err(err) = store.data().validate_host_subscribe(&topic_str) {
-        return Ok((Err(err),));
-      }
-      topic_str.into_owned()
+  macro_rules! wrap_str_op {
+    ($name:literal, $validate:ident, $exec:ident) => {
+      inst.func_wrap($name, |mut store, (arg,): (WasmStr,)| {
+        when!(let Err(err) = charge_host_call(&mut store, $name)? => return Ok((Err(err),)));
+        let owned = {
+          let s = arg.to_str(&store)?;
+          when!(let Err(err) = store.data().$validate(&s) => return Ok((Err(err),)));
+          s.into_owned()
+        };
+        Ok((store.data_mut().$exec(owned),))
+      })?;
     };
-    Ok((store.data_mut().host_subscribe_validated(topic_owned),))
-  })?;
-  inst.func_wrap("provide", |mut store, (service,): (WasmStr,)| {
-    if let Err(err) = charge_host_call(&mut store, "provide")? {
-      return Ok((Err(err),));
-    }
-    let service_owned = {
-      let service_str = service.to_str(&store)?;
-      if let Err(err) = store.data().validate_host_provide(&service_str) {
-        return Ok((Err(err),));
-      }
-      service_str.into_owned()
-    };
-    Ok((store.data_mut().host_provide_validated(service_owned),))
-  })?;
+  }
+  wrap_str_op!("subscribe", validate_host_subscribe, host_subscribe_validated);
+  wrap_str_op!("provide", validate_host_provide, host_provide_validated);
   inst.func_wrap("emit", |mut store, (topic, payload): (WasmStr, WasmList<u8>)| {
-    if let Err(err) = charge_host_call(&mut store, "emit")? {
-      let state = store.data();
-      if let Some(sink) = &state.log_sink {
-        sink(state.plugin_name(), WasmLogLevel::Warn, &err);
-      }
-      return Ok((Err(err),));
-    }
+    when!(let Err(err) = charge_host_call(&mut store, "emit")? => { store.data().warn_sink(&err); return Ok((Err(err),)); });
     store.data_mut().ensure_wire_init();
-    let topic_str = topic.to_str(&store)?;
-    let payload_slice = payload.as_le_slice(&store);
-    let state = store.data();
+    let (topic_str, payload_slice, state) = (topic.to_str(&store)?, payload.as_le_slice(&store), store.data());
     let next_hops = match state.validate_host_emit(&topic_str, payload_slice.len()) {
       Ok(h) => h,
       Err(err) => return Ok((Err(err),)),
@@ -763,8 +550,7 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
         Ok(s) => s,
         Err(err) => ready_ret!(Err(err)),
       };
-      let payload_slice = payload.as_le_slice(&store);
-      let state = store.data();
+      let (payload_slice, state) = (payload.as_le_slice(&store), store.data());
       let cached_ref = if cacheable {
         if let Some((k, svc)) = &state.last_service
           && k.as_ref() == svc_str.as_ref()
@@ -778,9 +564,7 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
       };
       if let Some(svc) = cached_ref {
         // Services only enter `service_cache` after passing `validate_host_call` (ident len + capability).
-        if let Err(err) = state.check_ident_len("rpc method name", &meth_str).and_then(|()| state.check_payload_size(payload_slice.len())) {
-          ready_ret!(Ok((Err(err),)));
-        }
+        when!(let Err(err) = state.check_ident_len("rpc method name", &meth_str).and_then(|()| state.check_payload_size(payload_slice.len())) => ready_ret!(Ok((Err(err),))));
         if let Some(res) = svc.dispatch_sync_borrowed(&state.caller_context, &meth_str, payload_slice) {
           ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),)));
         }
@@ -789,9 +573,7 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
           WasmRpcOutput::Future(fut) => (Some(fut), svc_str.into_owned(), meth_str.into_owned()),
         }
       } else {
-        if let Err(err) = state.validate_host_call(&svc_str, &meth_str, payload_slice.len()) {
-          ready_ret!(Ok((Err(err),)));
-        }
+        when!(let Err(err) = state.validate_host_call(&svc_str, &meth_str, payload_slice.len()) => ready_ret!(Ok((Err(err),))));
         (None, svc_str.into_owned(), meth_str.into_owned())
       }
     };
@@ -803,8 +585,7 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
           Ok(svc) => svc,
           Err(err) => ready_ret!(Ok((Err(err),))),
         };
-        let payload_slice = payload.as_le_slice(&store);
-        let state = store.data();
+        let (payload_slice, state) = (payload.as_le_slice(&store), store.data());
         if let Some(res) = svc.dispatch_sync_borrowed(&state.caller_context, &method_owned, payload_slice) {
           ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),)));
         }

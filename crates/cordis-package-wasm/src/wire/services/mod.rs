@@ -1,26 +1,17 @@
 //! Shared `postcard` wire DTOs and `SERVICE_*` constants for built-in Cordis host services.
-
-pub const SERVICE_FS: &str = "fs";
-pub const SERVICE_HTTP: &str = "http";
-pub const SERVICE_TIMER: &str = "timer";
-pub const SERVICE_LOGGER: &str = "logger";
-pub const SERVICE_ENV: &str = "env";
-pub const SERVICE_SERVER: &str = "server";
-pub const SERVICE_SSR: &str = "ssr";
-pub const SERVICE_KV: &str = "kv";
-pub const SERVICE_VARIABLES: &str = "variables";
-
+consts! {
+  pub const SERVICE_FS: &str = "fs"; pub const SERVICE_HTTP: &str = "http"; pub const SERVICE_TIMER: &str = "timer"; pub const SERVICE_LOGGER: &str = "logger";
+  pub const SERVICE_ENV: &str = "env"; pub const SERVICE_SERVER: &str = "server"; pub const SERVICE_SSR: &str = "ssr"; pub const SERVICE_KV: &str = "kv";
+  pub const SERVICE_VARIABLES: &str = "variables";
+}
 pub mod http;
 pub mod server;
-
 #[cfg(feature = "ssr")]
 pub mod ssr {
   use alloc::string::String;
   use alloc::vec::Vec;
-  use serde::{Deserialize, Serialize};
-
   pub use cordis_ssr::{DEFAULT_MAX_JSON_DEPTH, FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode, TemplateValue};
-
+  use serde::{Deserialize, Serialize};
   wire_dto! {
     RenderFragmentRequest { fragment: String, path: String, props: Vec<u8> };
     RenderFragmentResponse { head: Vec<HeadElement>, body: FragmentBody };
@@ -31,51 +22,42 @@ pub mod ssr {
     copy RegisterHeadHookResponse { hook_id: u64 };
     copy RegisterSlotProviderResponse { slot_id: u64 };
   }
-
   pub type UnregisterHeadHookRequest = RegisterHeadHookResponse;
   pub type UnregisterHeadHookResponse = super::server::UnregisterRouteResponse;
-
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub enum SlotProviderSource {
     Text(String),
     Event(String),
   }
-
   wire_dto! {
     RenderTemplateRequest { template_id: String, props: Vec<u8> };
     RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 };
   }
-
   pub type UnregisterSlotProviderRequest = RegisterSlotProviderResponse;
   pub type UnregisterSlotProviderResponse = super::server::UnregisterRouteResponse;
 }
-
 pub mod timer {
   use alloc::string::String;
   use alloc::vec::Vec;
   use serde::{Deserialize, Serialize};
-
   #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
   pub enum ConflictPolicy {
     #[default]
     Reject,
     Replace,
   }
-
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub enum NamedTimerKind {
     Timeout { delay_ms: u64 },
     Interval { delay_ms: u64 },
     Cron { expression: String, utc_offset_secs: i32 },
   }
-
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub enum WireTimerKind {
     After,
     Every,
     Cron,
   }
-
   wire_dto! {
     copy ScheduleTimerResponse { timer_id: u64 };
     copy CancelTimerResponse { cancelled: bool };
@@ -98,36 +80,30 @@ pub mod timer {
     ScheduleCronRequest { expression: String, utc_offset_secs: i32, event_name: String, payload: Vec<u8> };
     ScheduleNamedTimerRequest { name: String, kind: NamedTimerKind, policy: ConflictPolicy, event_name: String, payload: Vec<u8> };
   }
-
   pub type CancelTimerRequest = ScheduleTimerResponse;
   pub type TimerIdRequest = ScheduleTimerResponse;
   pub type PauseTimerResponse = PauseNamedTimerResponse;
   pub type ResumeTimerResponse = ResumeNamedTimerResponse;
 }
-
 pub mod env {
   use alloc::string::String;
   use alloc::vec::Vec;
   use serde::{Deserialize, Serialize};
-
   wire_dto! {
     EnvGetRequest { key: String };
     EnvGetResponse { value: Option<String> };
     EnvListResponse { keys: Vec<String> };
   }
 }
-
 pub mod kv {
   use alloc::string::String;
   use alloc::vec::Vec;
   use serde::{Deserialize, Serialize};
-
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub enum KvCasResult {
     Swapped { version: u64 },
     Conflict { current_version: Option<u64> },
   }
-
   wire_dto! {
     KvGetRequest { store: String, key: String };
     KvSetRequest { store: String, key: String, value: Vec<u8> };
@@ -154,20 +130,16 @@ pub mod kv {
     copy KvCompareAndSwapResponse { result: KvCasResult };
     copy KvDeleteManyResponse { deleted: u32 };
   }
-
   pub type KvDeleteRequest = KvGetRequest;
   pub type KvExistsRequest = KvGetRequest;
   pub type KvGetVersionedRequest = KvGetRequest;
   pub type KvListKeysResponse = super::env::EnvListResponse;
 }
-
 pub mod logger {
   pub use crate::wire::HostLogLevel;
-
   use alloc::string::String;
   use alloc::vec::Vec;
   use serde::{Deserialize, Serialize};
-
   #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
   #[repr(u8)]
   pub enum LogLevel {
@@ -177,17 +149,14 @@ pub mod logger {
     Debug = 3,
     Trace = 4,
   }
-
   wire_dto! {
     LogEntry { level: LogLevel, target: String, message: String, fields: Vec<(String, String)> };
   }
-
   macro_rules! log_entry_levels {
     ($($fn_name:ident => $lvl:ident),+ $(,)?) => {
       $(pub fn $fn_name(target: impl Into<String>, message: impl Into<String>) -> Self { Self::new(LogLevel::$lvl, target, message) })+
     };
   }
-
   impl LogEntry {
     pub fn new(level: LogLevel, target: impl Into<String>, message: impl Into<String>) -> Self {
       Self { level, target: target.into(), message: message.into(), fields: Vec::new() }
@@ -208,7 +177,6 @@ pub mod logger {
     }
   }
 }
-
 pub mod variables {
   pub type VariableGetRequest = super::env::EnvGetRequest;
   pub type VariableGetResponse = super::env::EnvGetResponse;

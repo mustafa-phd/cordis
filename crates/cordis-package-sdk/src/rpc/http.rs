@@ -1,7 +1,4 @@
 //! Outbound HTTP RPC client (`service = "http"`).
-
-use alloc::format;
-
 use super::*;
 use crate::services::SERVICE_HTTP;
 use crate::services::http::{
@@ -9,7 +6,7 @@ use crate::services::http::{
   HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteResponse,
 };
 use crate::services::server::POSTCARD_CONTENT_TYPE;
-
+use alloc::format;
 rpc_fns! { SERVICE_HTTP;
   request(req: &HttpRequest) => "request", req => HttpResponse;
   stream_open(req: &HttpStreamOpenRequest) => "stream_open", req => HttpStreamOpenResponse;
@@ -19,42 +16,33 @@ rpc_fns! { SERVICE_HTTP;
   stream_write(stream_id: u64, chunk: impl AsRef<[u8]>) => "stream_write", &(stream_id, BorrowedBytes(chunk.as_ref())) => HttpStreamWriteResponse : written -> u32;
   stream_finish(stream_id: u64) => "stream_finish", &HttpStreamFinishRequest { stream_id } => HttpStreamOpenResponse;
 }
-
 fn send_request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<HttpResponse, String> {
   rpc(SERVICE_HTTP, "request", &(method, url, headers, BorrowedBytes(body), None::<u64>))
 }
-
 pub fn get(url: impl AsRef<str>) -> Result<HttpResponse, String> {
   send_request("GET", url.as_ref(), &[], &[])
 }
-
 pub fn get_text(url: impl AsRef<str>) -> Result<String, String> {
   let resp = get(url)?;
   String::from_utf8(resp.body).map_err(|e| e.to_string())
 }
-
 pub fn get_postcard<T: DeserializeOwned>(url: impl AsRef<str>) -> Result<T, String> {
   let resp = get(url)?;
   decode_str(&resp.body)
 }
-
 pub fn delete(url: impl AsRef<str>) -> Result<HttpResponse, String> {
   send_request("DELETE", url.as_ref(), &[], &[])
 }
-
 pub fn post_bytes(url: impl AsRef<str>, body: impl AsRef<[u8]>) -> Result<HttpResponse, String> {
   send_request("POST", url.as_ref(), &[], body.as_ref())
 }
-
 pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
   with_encoded_str(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body))
 }
-
 #[inline]
 fn starts_ci(tail: &[u8], needle: &[u8]) -> bool {
   tail.get(..needle.len()).is_some_and(|w| w.eq_ignore_ascii_case(needle))
 }
-
 fn is_host_closed_stream_error(err: &str) -> bool {
   let bytes = err.as_bytes();
   for i in 0..bytes.len() {
@@ -68,13 +56,11 @@ fn is_host_closed_stream_error(err: &str) -> bool {
   }
   false
 }
-
 #[derive(Debug)]
 struct StreamHandle {
   stream_id: u64,
   closed: bool,
 }
-
 impl StreamHandle {
   const fn new(stream_id: u64) -> Self {
     Self { stream_id, closed: false }
@@ -88,20 +74,16 @@ impl StreamHandle {
     Ok(id)
   }
   fn close(&mut self) -> Result<bool, String> {
-    if self.closed {
-      return Ok(false);
-    }
+    bail_if!(self.closed, Ok(false));
     self.closed = true;
     stream_close(self.stream_id)
   }
 }
-
 impl Drop for StreamHandle {
   fn drop(&mut self) {
     let _ = self.close();
   }
 }
-
 macro_rules! delegate_stream_handle {
   () => {
     pub const fn stream_id(&self) -> u64 {
@@ -115,11 +97,9 @@ macro_rules! delegate_stream_handle {
     }
   };
 }
-
 macro_rules! status_checks {
   ($($name:ident => $lo:literal..$hi:literal;)*) => { $(pub const fn $name(&self) -> bool { self.status >= $lo && self.status < $hi })* };
 }
-
 /// RAII guard for an outbound HTTP response stream that closes the stream on drop.
 #[derive(Debug)]
 pub struct HttpResponseStream {
@@ -127,7 +107,6 @@ pub struct HttpResponseStream {
   status: u16,
   headers: Vec<(String, String)>,
 }
-
 impl HttpResponseStream {
   pub fn open(req: &HttpStreamOpenRequest) -> Result<Self, String> {
     stream_open(req).map(Self::from_open_response)
@@ -171,25 +150,20 @@ impl HttpResponseStream {
       } else {
         out.extend_from_slice(&resp.chunk);
       }
-      if resp.eof {
-        return Ok(out);
-      }
+      bail_if!(resp.eof, Ok(out));
     }
   }
 }
-
 impl From<HttpStreamOpenResponse> for HttpResponseStream {
   fn from(resp: HttpStreamOpenResponse) -> Self {
     Self::from_open_response(resp)
   }
 }
-
 /// RAII guard for a streaming outbound HTTP request that closes the stream on drop.
 #[derive(Debug)]
 pub struct HttpRequestStream {
   handle: StreamHandle,
 }
-
 impl HttpRequestStream {
   pub fn open(req: &HttpStreamRequestOpenRequest) -> Result<Self, String> {
     stream_request_open(req).map(Self::from_stream_id)

@@ -1,14 +1,14 @@
-use crate::WasmRpcService;
-use crate::bridges::{decode_postcard_single_str_bounded, decode_postcard_str_pair_bounded, encode_rpc_bounded, encode_rpc_opt_bytes_bounded};
-use crate::stores::check_kv_val_len;
+pub use crate::stores::{DEFAULT_MAX_BATCH_ITEMS, DEFAULT_MAX_BYTES_PER_STORE, DEFAULT_MAX_KEYS_PER_STORE, DEFAULT_MAX_TOTAL_BYTES, DEFAULT_MAX_TOTAL_KEYS, KvStore};
 use crate::wire::services::SERVICE_KV;
 use crate::wire::services::kv::{
   KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvDeleteResponse, KvExistsResponse, KvGetManyRequest, KvIncrementRequest, KvIncrementResponse,
   KvListKeysPageRequest, KvListKeysResponse, KvSetManyRequest, KvSetRequest, KvSetWithTtlRequest,
 };
-
-pub use crate::stores::{DEFAULT_MAX_BATCH_ITEMS, DEFAULT_MAX_BYTES_PER_STORE, DEFAULT_MAX_KEYS_PER_STORE, DEFAULT_MAX_TOTAL_BYTES, DEFAULT_MAX_TOTAL_KEYS, KvStore};
-
+use crate::{
+  WasmRpcService,
+  bridges::{decode_postcard_single_str_bounded, decode_postcard_str_pair_bounded, encode_rpc_bounded, encode_rpc_opt_bytes_bounded},
+  stores::check_kv_val_len,
+};
 macro_rules! kv_rpc_dispatch {
   ($caller:expr, $method:expr, $payload:expr, $max_bytes:expr; $( $name:literal ($req:ident : $req_ty:ty) $arrow:tt $body:expr ),+ $(,)?) => {
     rpc_dispatch! {
@@ -17,7 +17,6 @@ macro_rules! kv_rpc_dispatch {
     }
   };
 }
-
 pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
   WasmRpcService::new_sync_borrowed_with_context(SERVICE_KV, move |caller, method, payload| {
     let max_bytes = caller.max_payload_bytes();
@@ -80,7 +79,7 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
           encode_rpc_bounded(&(SharedSliceList(&shared),), max_bytes)
         },
         "set_many" (req: KvSetManyRequest) -> store.set_many(req.store, req.entries, Some(max_bytes)),
-        "delete_many" (req: KvDeleteManyRequest) -> Ok::<_, String>(KvDeleteManyResponse { deleted: store.delete_many(&req.store, &req.keys)? }),
+        "delete_many" (req: KvDeleteManyRequest) -> Ok::<_, String>(KvDeleteManyResponse { deleted: store.delete_many(&req.store, &req.keys)? })
       },
     }
   })

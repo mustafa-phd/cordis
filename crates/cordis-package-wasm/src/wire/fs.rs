@@ -1,8 +1,6 @@
-use alloc::string::String;
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 pub use cordis_integrity::{DirEntry, EntryType, Stats};
 use serde::{Deserialize, Serialize};
-
 wire_dto! {
   MkdirRequest { path: String, recursive: bool };
   RemoveRequest { path: String, recursive: bool, force: bool };
@@ -23,6 +21,5 @@ wire_dto! {
   copy WriteStreamAbortRequest { stream_id: u64 };
   copy WriteStreamAbortResponse { aborted: bool };
 }
-
 pub type StatRequest = ReadFileRequest;
 pub type ReadDirRequest = ReadFileRequest;

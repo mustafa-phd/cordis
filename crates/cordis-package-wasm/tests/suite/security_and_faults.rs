@@ -1,5 +1,4 @@
 //! Consolidated security hardening, capability confinement, WASI sandbox, and fault-isolation tests.
-
 use crate::common::{
   self, GUEST_LIFTS_AND_EXPORT_WAT, PluginSpec, TempDir, build_plugin, cfg_val, compile_bytes, compile_file, compile_plugin, default_loader, escape_wat_bytes, mem_mod_wat, mount_active, mount_settle,
   opts_envelope, opts_manifest, permissive_loader, sign_bytes, trusted_loader, with_inline_sig, write_sidecar_sig,
@@ -38,16 +37,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use url::Url;
-
 const MAX_WASI_ENV_ENTRY_BYTES: usize = 4096;
 const MAX_WASI_TOTAL_ENV_BYTES: usize = 65536;
 const MAX_WASI_ARG_BYTES: usize = 4096;
 const MAX_WASI_TOTAL_ARGS_BYTES: usize = 65536;
-
-// ---------------------------------------------------------------------------
-// Shared test helpers & WAT builders
-// ---------------------------------------------------------------------------
-
 fn assert_failed_contains(snap: FiberSnapshot, expected: &[&str]) {
   match snap {
     FiberSnapshot::Failed { reason } => {
@@ -58,19 +51,16 @@ fn assert_failed_contains(snap: FiberSnapshot, expected: &[&str]) {
     other => panic!("expected Failed snapshot, got {other:?}"),
   }
 }
-
 fn build_provide_plugin_wasm(service: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 1024) "{}")"#, escape_wat_bytes(service.as_bytes()));
   let apply = format!("(call $host_provide (i32.const 1024) (i32.const {}) (i32.const 256)) (i32.const 256)", service.len());
   compile_plugin("provide plugin", PluginSpec { pages: 2, bump_start: (2048 + service.len() + 64).max(4096), host_provide: true, defs: &defs, apply: &apply, ..Default::default() })
 }
-
 fn build_log_plugin_wasm(message: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 1024) "{}")"#, escape_wat_bytes(message.as_bytes()));
   let apply = format!("(call $host_log (i32.const 2) (i32.const 1024) (i32.const {})) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)", message.len());
   compile_plugin("log plugin", PluginSpec { pages: 2, bump_start: (2048 + message.len() + 64).max(4096), host_log: true, defs: &defs, apply: &apply, ..Default::default() })
 }
-
 fn build_subscribe_in_dispose_plugin_wasm(init_topic: &str, dispose_topic: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}")"#, escape_wat_bytes(init_topic.as_bytes()), escape_wat_bytes(dispose_topic.as_bytes()));
   let apply = format!(
@@ -80,7 +70,6 @@ fn build_subscribe_in_dispose_plugin_wasm(init_topic: &str, dispose_topic: &str)
   let dispose = format!("(call $host_sub (i32.const 128) (i32.const {}) (i32.const 256)) (if (i32.eq (i32.load8_u (i32.const 256)) (i32.const 0)) (then (unreachable)))", dispose_topic.len());
   compile_plugin("subscribe-in-dispose", PluginSpec { host_sub: true, defs: &defs, apply: &apply, dispose: &dispose, ..Default::default() })
 }
-
 fn build_oversized_return_plugin_wasm(return_err: bool, byte_len: usize) -> Vec<u8> {
   let pages = ((4096 + byte_len) / 65536) + 2;
   let (tag, fill_byte) = if return_err { (1, b'e') } else { (0, b'a') };
@@ -89,7 +78,6 @@ fn build_oversized_return_plugin_wasm(return_err: bool, byte_len: usize) -> Vec<
   );
   compile_plugin("oversized return plugin", PluginSpec { pages, on_call: &on_call, ..Default::default() })
 }
-
 async fn yield_to_run_queue() {
   let mut yielded = false;
   std::future::poll_fn(|cx| {
@@ -103,17 +91,14 @@ async fn yield_to_run_queue() {
   })
   .await;
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LogRecord {
   plugin: String,
   level: WasmLogLevel,
   message: String,
 }
-
 #[derive(Clone, Default)]
 struct TestLogSink(Arc<Mutex<Vec<LogRecord>>>);
-
 impl TestLogSink {
   fn sink(&self) -> WasmLogSink {
     let records = Arc::clone(&self.0);
@@ -125,48 +110,13 @@ impl TestLogSink {
     self.0.lock().unwrap().clone()
   }
 }
-
 fn build_wasi_stdio_component((mem_pages, bump_start): (usize, usize), data_segments: &str, extra_funcs: &str, apply: &str, on_event: &str, on_call: &str, dispose: &str) -> Vec<u8> {
   let mem_mod = mem_mod_wat(mem_pages, bump_start, "");
   let wat = format!(
-    r#"(component
-  (import "wasi:io/error@0.2.0" (instance $io_err (export "error" (type $error (sub resource)))))
-  (alias export $io_err "error" (type $error_t))
-  (import "wasi:io/streams@0.2.0" (instance $streams
-    (export "error" (type $err_alias (eq $error_t)))
-    (type $stream_error (variant (case "last-operation-failed" (own $err_alias)) (case "closed")))
-    (export "stream-error" (type $stream_error_t (eq $stream_error)))
-    (export "output-stream" (type $output_stream (sub resource)))
-    (export "[method]output-stream.blocking-write-and-flush"
-      (func (param "self" (borrow $output_stream)) (param "contents" (list u8)) (result (result (error $stream_error_t)))))
-  ))
-  (alias export $streams "output-stream" (type $out_stream_t))
-  (import "wasi:cli/stdout@0.2.0" (instance $cli_stdout (export "output-stream" (type $stdout_stream (eq $out_stream_t))) (export "get-stdout" (func (result (own $stdout_stream))))))
-  (import "wasi:cli/stderr@0.2.0" (instance $cli_stderr (export "output-stream" (type $stderr_stream (eq $out_stream_t))) (export "get-stderr" (func (result (own $stderr_stream))))))
-{mem_mod}
-  (alias export $cli_stdout "get-stdout" (func $get_stdout))
-  (alias export $cli_stderr "get-stderr" (func $get_stderr))
-  (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $blocking_write))
-  (core func $core_get_stdout (canon lower (func $get_stdout)))
-  (core func $core_get_stderr (canon lower (func $get_stderr)))
-  (core func $core_blocking_write (canon lower (func $blocking_write) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory {mem_pages}))
-    (import "env" "get_stdout" (func $get_stdout (result i32)))
-    (import "env" "get_stderr" (func $get_stderr (result i32)))
-    (import "env" "blocking_write" (func $blocking_write (param i32 i32 i32 i32)))
-{data_segments}
-{extra_funcs}
-    (func (export "apply") (param $cfg_ptr i32) (param $cfg_len i32) (result i32) {apply} (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_event} (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_call})
-    (func (export "dispose") {dispose}))
-  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)) (export "get_stdout" (func $core_get_stdout)) (export "get_stderr" (func $core_get_stderr)) (export "blocking_write" (func $core_blocking_write))))))
-  {GUEST_LIFTS_AND_EXPORT_WAT})"#
+    r#"(component (import "wasi:io/error@0.2.0" (instance $io_err (export "error" (type $error (sub resource))))) (alias export $io_err "error" (type $error_t)) (import "wasi:io/streams@0.2.0" (instance $streams (export "error" (type $err_alias (eq $error_t))) (type $stream_error (variant (case "last-operation-failed" (own $err_alias)) (case "closed"))) (export "stream-error" (type $stream_error_t (eq $stream_error))) (export "output-stream" (type $output_stream (sub resource))) (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $output_stream)) (param "contents" (list u8)) (result (result (error $stream_error_t))))) )) (alias export $streams "output-stream" (type $out_stream_t)) (import "wasi:cli/stdout@0.2.0" (instance $cli_stdout (export "output-stream" (type $stdout_stream (eq $out_stream_t))) (export "get-stdout" (func (result (own $stdout_stream)))))) (import "wasi:cli/stderr@0.2.0" (instance $cli_stderr (export "output-stream" (type $stderr_stream (eq $out_stream_t))) (export "get-stderr" (func (result (own $stderr_stream)))))) {mem_mod} (alias export $cli_stdout "get-stdout" (func $get_stdout)) (alias export $cli_stderr "get-stderr" (func $get_stderr)) (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $blocking_write)) (core func $core_get_stdout (canon lower (func $get_stdout))) (core func $core_get_stderr (canon lower (func $get_stderr))) (core func $core_blocking_write (canon lower (func $blocking_write) (memory $memory) (realloc $realloc))) (core module $impl_mod (import "env" "memory" (memory {mem_pages})) (import "env" "get_stdout" (func $get_stdout (result i32))) (import "env" "get_stderr" (func $get_stderr (result i32))) (import "env" "blocking_write" (func $blocking_write (param i32 i32 i32 i32))) {data_segments} {extra_funcs} (func (export "apply") (param $cfg_ptr i32) (param $cfg_len i32) (result i32) {apply} (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_event} (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_call}) (func (export "dispose") {dispose})) (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)) (export "get_stdout" (func $core_get_stdout)) (export "get_stderr" (func $core_get_stderr)) (export "blocking_write" (func $core_blocking_write)))))) {GUEST_LIFTS_AND_EXPORT_WAT})"#
   );
   wat::parse_str(&wat).expect("valid WASI stdio WAT component")
 }
-
 #[allow(clippy::too_many_arguments)]
 fn build_wasi_stdio_plugin(
   init_out: &[u8], init_err: &[u8], trap_init: bool, ev_out: &[u8], ev_err: &[u8], trap_ev: bool, call_err: &[u8], trap_call: bool, disp_err: &[u8], trap_disp: bool,
@@ -182,9 +132,7 @@ fn build_wasi_stdio_plugin(
   };
   let wc = |f: &str, (p, l): (usize, usize)| if l == 0 { String::new() } else { format!("(call ${f} (i32.const {p}) (i32.const {l})) ") };
   let (io, ie, eo, ee, ce, de) = (place(init_out), place(init_err), place(ev_out), place(ev_err), place(call_err), place(disp_err));
-  let funcs = r#"
-    (func $write_stdout (param $p i32) (param $l i32) (call $blocking_write (call $get_stdout) (local.get $p) (local.get $l) (i32.const 128)))
-    (func $write_stderr (param $p i32) (param $l i32) (call $blocking_write (call $get_stderr) (local.get $p) (local.get $l) (i32.const 128)))"#;
+  let funcs = r#"(func $write_stdout (param $p i32) (param $l i32) (call $blocking_write (call $get_stdout) (local.get $p) (local.get $l) (i32.const 128))) (func $write_stderr (param $p i32) (param $l i32) (call $blocking_write (call $get_stderr) (local.get $p) (local.get $l) (i32.const 128)))"#;
   let apply = format!("{}{}{}", wc("write_stdout", io), wc("write_stderr", ie), if trap_init { "(unreachable)" } else { "" });
   let on_event = format!("{}{}{}", wc("write_stdout", eo), wc("write_stderr", ee), if trap_ev { "(unreachable)" } else { "" });
   let on_call = format!(
@@ -195,7 +143,6 @@ fn build_wasi_stdio_plugin(
   let dispose = format!("{}{}", wc("write_stderr", de), if trap_disp { "(unreachable)" } else { "" });
   build_wasi_stdio_component((4, 65536), &segs, funcs, &apply, &on_event, &on_call, &dispose)
 }
-
 fn build_checked_stdio_pooled_plugin(out_chunk: &[u8], err_chunk: &[u8], trap_err: &[u8]) -> Vec<u8> {
   let (mut segs, mut off) = (String::new(), 1024usize);
   let mut place = |b: &[u8]| -> (usize, usize) {
@@ -207,47 +154,20 @@ fn build_checked_stdio_pooled_plugin(out_chunk: &[u8], err_chunk: &[u8], trap_er
     (p, b.len())
   };
   let ((op, ol), (ep, el), (tp, tl)) = (place(out_chunk), place(err_chunk), place(trap_err));
-  let funcs = r#"
-    (func $wo (param $p i32) (param $l i32) (call $blocking_write (call $get_stdout) (local.get $p) (local.get $l) (i32.const 128)) (if (i32.load8_u (i32.const 128)) (then (unreachable))))
-    (func $we (param $p i32) (param $l i32) (call $blocking_write (call $get_stderr) (local.get $p) (local.get $l) (i32.const 128)) (if (i32.load8_u (i32.const 128)) (then (unreachable))))"#;
+  let funcs = r#"(func $wo (param $p i32) (param $l i32) (call $blocking_write (call $get_stdout) (local.get $p) (local.get $l) (i32.const 128)) (if (i32.load8_u (i32.const 128)) (then (unreachable)))) (func $we (param $p i32) (param $l i32) (call $blocking_write (call $get_stderr) (local.get $p) (local.get $l) (i32.const 128)) (if (i32.load8_u (i32.const 128)) (then (unreachable))))"#;
   let on_event = format!(
     "(if (i32.and (i32.gt_u (local.get $ev_len) (i32.const 0)) (i32.eq (i32.load8_u (local.get $ev_ptr)) (i32.const 116))) (then (call $we (i32.const {tp}) (i32.const {tl})) (unreachable)) (else (call $wo (i32.const {op}) (i32.const {ol})) (call $we (i32.const {ep}) (i32.const {el}))))"
   );
   let on_call = "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)";
   build_wasi_stdio_component((((off + 65536) / 65536) + 2, off.div_ceil(4096) * 4096), &segs, funcs, "", &on_event, on_call, "")
 }
-
 fn build_wasi_env_args_clocks_probe_plugin() -> Vec<u8> {
   let mem_mod = mem_mod_wat(4, 65536, "");
   let wat = format!(
-    r#"(component
-  (import "wasi:cli/environment@0.2.0" (instance $cli_env (export "get-environment" (func (result (list (tuple string string))))) (export "get-arguments" (func (result (list string))))))
-  (import "wasi:clocks/wall-clock@0.2.0" (instance $wall_clock (type $dt (record (field "seconds" u64) (field "nanoseconds" u32))) (export "datetime" (type $dt_t (eq $dt))) (export "now" (func (result $dt_t)))))
-  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mono_clock (export "now" (func (result u64)))))
-{mem_mod}
-  (alias export $cli_env "get-environment" (func $get_env)) (alias export $cli_env "get-arguments" (func $get_args))
-  (alias export $wall_clock "now" (func $wall_now)) (alias export $mono_clock "now" (func $mono_now))
-  (core func $c_env (canon lower (func $get_env) (memory $memory) (realloc $realloc)))
-  (core func $c_args (canon lower (func $get_args) (memory $memory) (realloc $realloc)))
-  (core func $c_wall (canon lower (func $wall_now) (memory $memory)))
-  (core func $c_mono (canon lower (func $mono_now)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 4)) (import "env" "get_env" (func $get_env (param i32))) (import "env" "get_args" (func $get_args (param i32)))
-    (import "env" "wall_now" (func $wall_now (param i32))) (import "env" "mono_now" (func $mono_now (result i64)))
-    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (call $get_env (i32.const 1024)) (call $get_args (i32.const 1040)) (call $wall_now (i32.const 1056))
-      (i32.store (i32.const 2048) (i32.load (i32.const 1028))) (i32.store (i32.const 2052) (i32.load (i32.const 1044)))
-      (i64.store (i32.const 2056) (i64.load (i32.const 1056))) (i64.store (i32.const 2064) (call $mono_now))
-      (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 2048)) (i32.store (i32.const 264) (i32.const 24)) (i32.const 256))
-    (func (export "dispose")))
-  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)) (export "get_env" (func $c_env)) (export "get_args" (func $c_args)) (export "wall_now" (func $c_wall)) (export "mono_now" (func $c_mono))))))
-  {GUEST_LIFTS_AND_EXPORT_WAT})"#
+    r#"(component (import "wasi:cli/environment@0.2.0" (instance $cli_env (export "get-environment" (func (result (list (tuple string string))))) (export "get-arguments" (func (result (list string)))))) (import "wasi:clocks/wall-clock@0.2.0" (instance $wall_clock (type $dt (record (field "seconds" u64) (field "nanoseconds" u32))) (export "datetime" (type $dt_t (eq $dt))) (export "now" (func (result $dt_t))))) (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mono_clock (export "now" (func (result u64))))) {mem_mod} (alias export $cli_env "get-environment" (func $get_env)) (alias export $cli_env "get-arguments" (func $get_args)) (alias export $wall_clock "now" (func $wall_now)) (alias export $mono_clock "now" (func $mono_now)) (core func $c_env (canon lower (func $get_env) (memory $memory) (realloc $realloc))) (core func $c_args (canon lower (func $get_args) (memory $memory) (realloc $realloc))) (core func $c_wall (canon lower (func $wall_now) (memory $memory))) (core func $c_mono (canon lower (func $mono_now))) (core module $impl_mod (import "env" "memory" (memory 4)) (import "env" "get_env" (func $get_env (param i32))) (import "env" "get_args" (func $get_args (param i32))) (import "env" "wall_now" (func $wall_now (param i32))) (import "env" "mono_now" (func $mono_now (result i64))) (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (call $get_env (i32.const 1024)) (call $get_args (i32.const 1040)) (call $wall_now (i32.const 1056)) (i32.store (i32.const 2048) (i32.load (i32.const 1028))) (i32.store (i32.const 2052) (i32.load (i32.const 1044))) (i64.store (i32.const 2056) (i64.load (i32.const 1056))) (i64.store (i32.const 2064) (call $mono_now)) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 2048)) (i32.store (i32.const 264) (i32.const 24)) (i32.const 256)) (func (export "dispose"))) (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)) (export "get_env" (func $c_env)) (export "get_args" (func $c_args)) (export "wall_now" (func $c_wall)) (export "mono_now" (func $c_mono)))))) {GUEST_LIFTS_AND_EXPORT_WAT})"#
   );
   wat::parse_str(&wat).unwrap()
 }
-
 fn decode_probe_output(b: &[u8]) -> (u32, u32, u64, u64) {
   assert_eq!(b.len(), 24);
   (
@@ -257,15 +177,9 @@ fn decode_probe_output(b: &[u8]) -> (u32, u32, u64, u64) {
     u64::from_le_bytes(b[16..24].try_into().unwrap()),
   )
 }
-
-// ---------------------------------------------------------------------------
-// 1. Fault isolation: traps, fuel, memory, stack, epoch, cooperative yields
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn isolates_traps_fuel_memory_stack_and_epoch_timeouts_while_sibling_runs() {
-  let ctx = Context::new();
-  let error_events = Arc::new(AtomicUsize::new(0));
+  let (ctx, error_events) = (Context::new(), Arc::new(AtomicUsize::new(0)));
   let ee = Arc::clone(&error_events);
   let _sub = ctx
     .on_error(move |_| {
@@ -273,32 +187,23 @@ async fn isolates_traps_fuel_memory_stack_and_epoch_timeouts_while_sibling_runs(
       Ok(())
     })
     .unwrap();
-
   let loader = permissive_loader(WasmResourceLimits { init_fuel: Some(50_000), initial_fuel: Some(50_000), max_memory_bytes: 512 * 1024, ..Default::default() });
   let ok_bytes = encode_postcard(&"healthy-sibling").unwrap();
   let (sibling_fiber, sibling_handle, _) = mount_active(&ctx, &loader, "healthy-sibling", common::build_static_plugin_wasm(&ok_bytes, &ok_bytes), Inject::empty(), None, None).await;
-
-  // Unreachable, OutOfFuel, and MemoryLimitExceeded (64 pages = 4 MiB > 512 KiB).
   let (f_trap, s_trap) = mount_settle(&ctx, &loader, "trapping-plugin", common::build_trapping_plugin_wasm(), Inject::empty(), None, WasmPluginConfig::empty()).await;
   assert_eq!(f_trap.state(), FiberState::Failed);
   assert_failed_contains(s_trap, &["trapping-plugin", "apply", "unreachable"]);
-
   let (f_loop, s_loop) = mount_settle(&ctx, &loader, "infinite-loop-plugin", common::build_infinite_loop_plugin_wasm(), Inject::empty(), None, WasmPluginConfig::empty()).await;
   assert_eq!(f_loop.state(), FiberState::Failed);
   assert_failed_contains(s_loop, &["infinite-loop-plugin", "apply", "out of fuel", "50000"]);
-
   let (f_mem, s_mem) = mount_settle(&ctx, &loader, "memory-bomb-plugin", common::build_memory_bomb_plugin_wasm(64), Inject::empty(), None, WasmPluginConfig::empty()).await;
   assert_eq!(f_mem.state(), FiberState::Failed);
   assert_failed_contains(s_mem, &["memory-bomb-plugin", "memory limit exceeded", "524288"]);
   assert!(error_events.load(Ordering::SeqCst) >= 3);
-
-  // Stack overflow limit.
   let stack_loader = permissive_loader(WasmResourceLimits { max_wasm_stack_bytes: 64 * 1024, initial_fuel: None, ..Default::default() });
   let (f_stack, s_stack) = mount_settle(&ctx, &stack_loader, "stack-overflow", common::build_stack_overflow_plugin_wasm(), Inject::empty(), None, WasmPluginConfig::empty()).await;
   assert_eq!(f_stack.state(), FiberState::Failed);
   assert!(matches!(s_stack, FiberSnapshot::Failed { reason } if reason.contains("stack") || reason.contains("wasmtime")));
-
-  // Explicit epoch_tick_interval timeout without fuel limit.
   let epoch_loader = permissive_loader(WasmResourceLimits { init_fuel: None, initial_fuel: None, epoch_deadline: Some(3), epoch_tick_interval: Some(Duration::from_millis(10)), ..Default::default() });
   let loop_comp = epoch_loader
     .into_component(compile_bytes(&epoch_loader, "epoch-timeout-loop", common::build_infinite_loop_plugin_wasm(), CompileOptions::default()).await.unwrap(), ComponentOptions::default())
@@ -306,8 +211,6 @@ async fn isolates_traps_fuel_memory_stack_and_epoch_timeouts_while_sibling_runs(
   let ep_fiber = ctx.use_component_with(loop_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   let ep_snap = tokio::time::timeout(Duration::from_secs(5), ep_fiber.settle()).await.expect("epoch ticker timeout");
   assert_failed_contains(ep_snap, &["epoch-timeout-loop", "apply", "epoch interrupted", "3 ticks"]);
-
-  // Default epoch ticker interrupts runaway plugin without manual configuration.
   let def = WasmResourceLimits::default();
   assert_eq!((def.epoch_tick_interval, def.epoch_deadline), (Some(DEFAULT_EPOCH_TICK_INTERVAL), Some(DEFAULT_EPOCH_DEADLINE)));
   let def_epoch_loader = permissive_loader(WasmResourceLimits { init_fuel: None, initial_fuel: None, epoch_deadline: Some(4), ..Default::default() });
@@ -316,13 +219,10 @@ async fn isolates_traps_fuel_memory_stack_and_epoch_timeouts_while_sibling_runs(
     .unwrap();
   let def_fiber = ctx.use_component_with(def_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_failed_contains(tokio::time::timeout(Duration::from_secs(3), def_fiber.settle()).await.unwrap(), &["epoch"]);
-
-  // Healthy sibling stayed Active and responsive throughout all faults.
   assert_eq!(sibling_fiber.state(), FiberState::Active);
   assert_eq!(sibling_handle.call_service_typed::<_, String>("ping", "ping", &"still-alive").await.unwrap(), "healthy-sibling");
   sibling_fiber.dispose().await.unwrap();
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
   let ctx = Context::new();
@@ -361,7 +261,6 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
       })),
     )
     .unwrap();
-
   let loader = permissive_loader(WasmResourceLimits { initial_fuel: None, epoch_deadline: Some(1), epoch_tick_interval: None, ..Default::default() });
   let (spin_fiber, spin_handle, _) =
     mount_active(&ctx, &loader, "spinner", common::build_spin_and_dispose_tracker_plugin_wasm("ready", "dispose_tracker"), Inject::from(["ready", "dispose_tracker"]), None, None).await;
@@ -375,7 +274,6 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
     None,
   )
   .await;
-
   let sib_task = tokio::spawn(async move { sib_handle.call_service("work", "work", Vec::new()).await });
   tokio::time::timeout(Duration::from_secs(2), sibling_entered.notified()).await.unwrap();
   let spin_slot = Arc::new(AsyncMutex::new(None));
@@ -384,19 +282,16 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
     *sc.lock().await = Some(spin_handle.call_event_bytes("spin", &[]).await);
   });
   tokio::time::timeout(Duration::from_secs(2), spinner_ready.notified()).await.unwrap();
-
   tokio::time::timeout(Duration::from_secs(3), spin_fiber.dispose()).await.unwrap().unwrap();
   tokio::time::timeout(Duration::from_secs(2), spin_task).await.unwrap().unwrap();
   let spin_err = spin_slot.lock().await.take().unwrap().unwrap_err();
   assert!(matches!(spin_err, WasmHostError::Plugin { .. }) || spin_err.to_string().contains("epoch") || spin_err.to_string().contains("disposed"), "unexpected spin error: {spin_err}");
-
   sibling_release.notify_one();
   let decoded: String = decode_postcard(&tokio::time::timeout(Duration::from_secs(2), sib_task).await.unwrap().unwrap().unwrap()).unwrap();
   assert_eq!((decoded.as_str(), sib_fiber.state()), ("sibling-survived", FiberState::Active));
   sib_fiber.dispose().await.unwrap();
   assert!(dispose_ran.load(Ordering::SeqCst));
 }
-
 #[tokio::test(flavor = "current_thread")]
 async fn cooperative_yields_allow_sibling_progress_in_epoch_and_fuel_modes() {
   let configs = [
@@ -408,8 +303,7 @@ async fn cooperative_yields_allow_sibling_progress_in_epoch_and_fuel_modes() {
     ("fuel-zero", WasmResourceLimits { init_fuel: Some(200), initial_fuel: Some(200), epoch_deadline: None, epoch_tick_interval: None, fuel_async_yield_interval: Some(0), ..Default::default() }),
   ];
   for (name, limits) in configs {
-    let ctx = Context::new();
-    let loader = permissive_loader(limits);
+    let (ctx, loader) = (Context::new(), permissive_loader(limits));
     let comp = loader.into_component(compile_bytes(&loader, name, common::build_infinite_loop_plugin_wasm(), CompileOptions::default()).await.unwrap(), ComponentOptions::default()).unwrap();
     let (done, ticks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
     let (d, t) = (Arc::clone(&done), Arc::clone(&ticks));
@@ -427,10 +321,8 @@ async fn cooperative_yields_allow_sibling_progress_in_epoch_and_fuel_modes() {
     assert!(ticks.load(Ordering::Relaxed) >= 5, "{name}: expected >= 5 sibling ticks, got {}", ticks.load(Ordering::Relaxed));
   }
 }
-
 #[tokio::test]
 async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_resilience() {
-  // 1. Event hop limit (max_event_hops = 3 -> 4 deliveries).
   let ctx = Context::new();
   let (bounces, bounce_n) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
   let (bc, bn) = (Arc::clone(&bounces), Arc::clone(&bounce_n));
@@ -461,8 +353,6 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   tokio::time::timeout(Duration::from_secs(2), hop_warned).await.expect("hop limit warning after 4th bounce");
   assert_eq!(bounces.load(Ordering::SeqCst), 4);
   f_hop.dispose().await.unwrap();
-
-  // 2. Payload size limits (64 ok / 65 fail) + deny-by-default event gating + subscription cap (3).
   ctx.provide_named("echo", Arc::new(WasmRpcService::new_sync("echo", |_, p| Ok(p)))).unwrap();
   let warn_sink = TestLogSink::default();
   let pay_loader = permissive_loader(WasmResourceLimits { max_payload_bytes: 64, ..Default::default() }).with_allowed_events(["topic:payload"]).with_log_sink(warn_sink.sink());
@@ -478,7 +368,6 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   let (f_ebad, _, _) = mount_active(&ctx, &pay_loader, "emit-bad", common::build_event_emit_plugin_wasm_with_payload("topic:payload", &[b'b'; 65]), Inject::empty(), None, None).await;
   assert!(warn_sink.snapshot().iter().any(|r| r.level == WasmLogLevel::Warn && r.message.contains("payload size 65 exceeds maximum allowed 64 bytes")));
   f_ebad.dispose().await.unwrap();
-
   let deny_sink = TestLogSink::default();
   let deny_loader = default_loader().with_log_sink(deny_sink.sink());
   let (_, s_dsub) = mount_settle(&ctx, &deny_loader, "denied-sub", common::build_event_multi_subscribe_plugin_wasm("topic:secret", 1), Inject::empty(), None, WasmPluginConfig::empty()).await;
@@ -486,14 +375,11 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   let (f_demit, _, _) = mount_active(&ctx, &deny_loader, "denied-emit", common::build_event_emit_plugin_wasm("topic:secret"), Inject::empty(), None, None).await;
   assert!(deny_sink.snapshot().iter().any(|r| r.level == WasmLogLevel::Warn && r.message.contains("capability denied") && r.message.contains("topic:secret")));
   f_demit.dispose().await.unwrap();
-
   let cap_loader = permissive_loader(WasmResourceLimits { max_subscriptions: 3, ..Default::default() }).with_allowed_events(["topic:capped:0", "topic:capped:1", "topic:capped:2", "topic:capped:3"]);
   let (f_sub3, _, _) = mount_active(&ctx, &cap_loader, "sub-3", common::build_event_multi_subscribe_plugin_wasm("topic:capped", 3), Inject::empty(), None, None).await;
   f_sub3.dispose().await.unwrap();
   let (_, s_sub4) = mount_settle(&ctx, &cap_loader, "sub-4", common::build_event_multi_subscribe_plugin_wasm("topic:capped", 4), Inject::empty(), None, WasmPluginConfig::empty()).await;
   assert_failed_contains(s_sub4, &["subscription limit exceeded", "max 3"]);
-
-  // 3. Wasmtime Error::source() chain & structured event trap context.
   let compile_err = compile_bytes(&deny_loader, "bad-compile", b"\0asm\x0d\x00\x01\x00invalid".to_vec(), CompileOptions::default()).await.err().unwrap();
   assert_eq!((compile_err.plugin_name(), compile_err.stage(), compile_err.is_wasmtime()), (Some("bad-compile"), Some(WasmLifecycleStage::Compile), true));
   assert!(StdError::source(&compile_err).unwrap().source().is_some());
@@ -505,8 +391,6 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   );
   assert!(StdError::source(&ev_err).unwrap().source().is_some());
   f_etrap.dispose().await.unwrap();
-
-  // 4. Event queue overflow drops tracked via observer counter & callback.
   let (entered, (rel_tx, rel_rx)) = (Arc::new(Notify::new()), tokio::sync::watch::channel(false));
   let ent = Arc::clone(&entered);
   ctx
@@ -535,8 +419,6 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   assert!(q_obs.dropped_event_count() >= 6 && dropped.lock().unwrap().len() as u64 == q_obs.dropped_event_count());
   let _ = rel_tx.send(true);
   f_q.dispose().await.unwrap();
-
-  // 5. Async delivery traps (GuestError, Unreachable, OutOfFuel) keep plugin responsive + pooled slot trap resilience.
   let (ok_del, del_n, obs_errs, host_errs) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
   let (od, dn1, dn2, oe, he) = (Arc::clone(&ok_del), Arc::clone(&del_n), Arc::clone(&del_n), Arc::clone(&obs_errs), Arc::clone(&host_errs));
   ctx
@@ -578,8 +460,6 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   );
   assert!(host_errs.lock().unwrap().len() >= 3);
   f_del.dispose().await.unwrap();
-
-  // 6. Plugin subscriptions survive trap and deliver events cleanly.
   let (rec_v, rec_n) = (Arc::new(Mutex::new(Vec::<Vec<u8>>::new())), Arc::new(Notify::new()));
   let (rv, rn) = (Arc::clone(&rec_v), Arc::clone(&rec_n));
   ctx
@@ -613,14 +493,9 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   f_pool.dispose().await.unwrap();
   assert_eq!(ctx.listener_count(<WasmEvent as EventKey>::NAME), 0);
 }
-
 #[tokio::test]
 async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_isolation() {
-  let ctx = Context::new();
-
-  // 1. Stdout/stderr forwarding without re-emitting on store reuse (requires explicit WASI opt-in).
-  let sink = TestLogSink::default();
-  let stdio_limits = WasmResourceLimits { wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() };
+  let (ctx, sink, stdio_limits) = (Context::new(), TestLogSink::default(), WasmResourceLimits { wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() });
   let loader = permissive_loader(stdio_limits.clone()).with_log_sink(sink.sink());
   let wasm = build_wasi_stdio_plugin(b"init-out-1\ninit-out-2\n", b"init-err-1\n", false, b"event-out\n", b"event-err\n", false, b"", false, b"dispose-err\n", false);
   let (f, h, _) = mount_active(&ctx, &loader, "stdio-plugin", wasm, Inject::empty(), None, None).await;
@@ -632,8 +507,6 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   f.dispose().await.unwrap();
   let final_recs = sink.snapshot();
   assert_eq!((final_recs.len(), final_recs[7].level, final_recs[7].message.as_str()), (8, WasmLogLevel::Error, "dispose-err"));
-
-  // 2. Trap stderr excerpts across apply, on-event, on-call, and dispose.
   let (_, s_init) = mount_settle(
     &ctx,
     &loader,
@@ -653,7 +526,6 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
     mount_active(&ctx, &loader, "call-trapper", build_wasi_stdio_plugin(b"", b"", false, b"", b"", false, b"panicked at on-call: boom-call\n", true, b"", false), Inject::empty(), None, None).await;
   assert_eq!(h_call.call_service("svc", "boom", Vec::new()).await.unwrap_err().stderr_excerpt(), Some("panicked at on-call: boom-call"));
   f_call.dispose().await.unwrap();
-
   let disp_errs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
   let de = Arc::clone(&disp_errs);
   let _unsub = ctx
@@ -670,8 +542,6 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
       .await;
   f_dt.dispose().await.unwrap();
   assert!(disp_errs.lock().unwrap().iter().any(|m| m.contains("panicked at dispose: boom-dispose")));
-
-  // 3. UTF-8 safe truncation under log floods (max_stdio_bytes = 32), pooled cumulative stdio (16 KiB), and zero cap.
   let flood_sink = TestLogSink::default();
   let flood_loader = permissive_loader(WasmResourceLimits { max_stdio_bytes: 32, wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() }).with_log_sink(flood_sink.sink());
   let (f_fl, h_fl, _) =
@@ -681,7 +551,6 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   let ex = fl_err.stderr_excerpt().unwrap();
   assert!(ex.len() <= 32 && ex.starts_with("err:🔥") && !flood_sink.snapshot().is_empty());
   f_fl.dispose().await.unwrap();
-
   let pool_sink = TestLogSink::default();
   let pool_loader = permissive_loader(WasmResourceLimits { max_stdio_bytes: 16 * 1024, max_concurrent_instances: Some(1), wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() })
     .with_log_sink(pool_sink.sink());
@@ -701,7 +570,6 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   }
   assert_eq!(h_ps.call_event_bytes("trap", &[]).await.unwrap_err().stderr_excerpt(), Some("panicked after 40KiB"));
   f_ps.dispose().await.unwrap();
-
   let zero_sink = TestLogSink::default();
   let zero_loader = permissive_loader(WasmResourceLimits { max_stdio_bytes: 0, max_concurrent_instances: Some(1), wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() })
     .with_log_sink(zero_sink.sink());
@@ -712,8 +580,6 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   assert_eq!(h_zs.call_event_bytes("trap", &[]).await.unwrap_err().stderr_excerpt(), None);
   assert!(zero_sink.snapshot().is_empty());
   f_zs.dispose().await.unwrap();
-
-  // 4. Manifest WASI per-line truncation, partial trailing line, and Drop mode.
   let line_sink = TestLogSink::default();
   let line_loader = permissive_loader(stdio_limits).with_log_sink(line_sink.sink());
   let line_wasm = build_wasi_stdio_plugin(format!("{}\nsecond-line\ntrailing-partial", "A".repeat(120)).as_bytes(), b"stderr-partial-no-newline", false, b"", b"", false, b"", false, b"", false);
@@ -725,7 +591,6 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
     (4, "A".repeat(16).as_str(), "second-line", "trailing-partial", "stderr-partial-n")
   );
   f_lt.dispose().await.unwrap();
-
   let drop_sink = TestLogSink::default();
   let drop_loader = default_loader().with_log_sink(drop_sink.sink());
   let (f_dr, _, _) = mount_active(
@@ -740,13 +605,10 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   .await;
   assert!(drop_sink.snapshot().is_empty());
   f_dr.dispose().await.unwrap();
-
-  // 5. WASI env/args isolation & clock ceiling enforcement.
   let probe_wasm = build_wasi_env_args_clocks_probe_plugin();
   let (f1, h1, _) = mount_active(&ctx, &loader, "isolated", probe_wasm.clone(), Inject::default(), Some(WasmPluginManifest::new("isolated")), None).await;
   assert_eq!(decode_probe_output(&h1.call_service("p", "r", Vec::new()).await.unwrap()), (0, 0, 0, 0));
   f1.dispose().await.unwrap();
-
   let clock_loader = permissive_loader(WasmResourceLimits { wasi_allow_env: true, wasi_allow_args: true, wasi_allow_wall_clock: true, wasi_allow_monotonic_clock: true, ..Default::default() })
     .with_wasi_policy(WasmWasiPolicy::bounded_logger().with_env("APP_MODE", "allowed").with_args(["--mode", "fast"]).with_wall_clock(true).with_monotonic_clock(true));
   let exp_m =
@@ -755,12 +617,9 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   let (ec, ac, ws, mn) = decode_probe_output(&h2.call_service("p", "r", Vec::new()).await.unwrap());
   assert!(ec == 1 && ac == 2 && ws > 0 && mn > 0);
   f2.dispose().await.unwrap();
-
   let (f3, h3, _) = mount_active(&ctx, &loader, "explicit-wasi", probe_wasm, Inject::default(), Some(exp_m), None).await;
   assert_eq!(decode_probe_output(&h3.call_service("p", "r", Vec::new()).await.unwrap()), (0, 0, 0, 0));
   f3.dispose().await.unwrap();
-
-  // 6. Selective WASI linker rejects wasi:filesystem/* and wasi:sockets/*.
   for (name, wat) in [
     (
       "raw-wasi-fs",
@@ -778,27 +637,17 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
     );
   }
 }
-
-// ---------------------------------------------------------------------------
-// 2. Security hardening: strict trust, revocation, blake3, confinement, caps
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() {
   let dir = TempDir::new("sec-a1");
   let wasm_path = dir.join("plugin.wasm");
-  let sig_path = wasm_signature_sidecar_path(&wasm_path);
-  let wasm = common::build_static_plugin_wasm(b"ok", b"pong");
+  let (sig_path, wasm) = (wasm_signature_sidecar_path(&wasm_path), common::build_static_plugin_wasm(b"ok", b"pong"));
   let digest = blake3_hash(&wasm);
   std::fs::write(&wasm_path, &wasm).unwrap();
-
   let kp = MlDsa65Keypair::generate().unwrap();
   let mut trust_store = TrustStore::new();
-  let key_id = trust_store.insert(kp.public_key().clone()).unwrap();
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(trust_store);
+  let (key_id, loader) = (trust_store.insert(kp.public_key().clone()).unwrap(), WasmPluginLoader::with_defaults().unwrap().with_trust_store(trust_store));
   assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
-
-  // has_policy_overrides covers all 12 policy fields.
   let default_m = WasmPluginManifest::new("plugin");
   assert!(!default_m.has_policy_overrides());
   for m in [
@@ -817,24 +666,19 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
   ] {
     assert!(m.has_policy_overrides());
   }
-
   let policy_m = WasmPluginManifest::new("plugin").with_allowed_events(["evt:a"]);
   assert!(matches!(compile_bytes(&loader, "plugin", wasm.clone(), opts_manifest(default_m.clone())).await.err().unwrap(), WasmHostError::UnsignedPluginRejected { .. }));
   assert!(matches!(compile_file(&loader, wasm_path.clone(), opts_manifest(default_m.clone())).await.err().unwrap(), WasmHostError::MissingSignature { .. }));
-
   let detached = sign_bytes(&kp, &wasm, Some("plugin"));
   write_sidecar_sig(&wasm_path, &detached);
   let c_side = compile_file(&loader, wasm_path.clone(), opts_manifest(default_m)).await.unwrap();
   assert_eq!((c_side.digest(), c_side.signer_key_id()), (digest, Some(key_id)));
   assert!(matches!(compile_file(&loader, wasm_path.clone(), opts_manifest(policy_m.clone())).await.err().unwrap(), WasmHostError::UnsignedPluginRejected { .. }));
-
   std::fs::remove_file(&sig_path).unwrap();
   let signed_m = with_inline_sig(&kp, &wasm, policy_m.clone());
   let c_signed = compile_file(&loader, wasm_path.clone(), opts_manifest(signed_m.clone())).await.unwrap();
   assert_eq!((c_signed.digest(), c_signed.signer_key_id()), (digest, Some(key_id)));
   assert!(matches!(compile_file(&loader, wasm_path, opts_manifest(signed_m.clone().with_allowed_events(["evt:a", "evt:esc"]))).await.err().unwrap(), WasmHostError::IntegrityMismatch { .. }));
-
-  // Strict rejects renamed unsigned manifest, allows same/empty name, and logs "wasm.load" for signed manifest.
   let c_orig = compile_bytes(&loader, "plugin", wasm.clone(), opts_envelope(detached)).await.unwrap();
   let before = loader.ledger_len();
   assert!(
@@ -843,16 +687,13 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
   assert_eq!(loader.ledger_snapshot().iter().nth(before).unwrap().kind, "wasm.rejected");
   assert!(loader.into_component(c_orig.clone(), ComponentOptions { manifest: Some(WasmPluginManifest::new("plugin")), ..Default::default() }).is_ok());
   assert!(loader.into_component(c_orig.clone(), ComponentOptions { manifest: Some(WasmPluginManifest::new("")), ..Default::default() }).is_ok());
-  let ctx = Context::new();
-  let before = loader.ledger_len();
+  let (ctx, before) = (Context::new(), loader.ledger_len());
   let f = ctx
     .use_component_with(loader.into_component(c_orig, ComponentOptions { manifest: Some(signed_m), ..Default::default() }).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
     .unwrap();
   assert_eq!(f.settle().await, FiberSnapshot::Active);
   assert_eq!(loader.ledger_snapshot().iter().nth(before).unwrap().kind, "wasm.load");
   f.dispose().await.unwrap();
-
-  // Revoked ML-DSA-65 key returns RevokedKey (distinct from UntrustedKey) across envelope, manifest, and loader.
   let mut rev_store = TrustStore::new().with_key(kp.public_key().clone());
   rev_store.revoke(key_id);
   let rev_env = sign_bytes(&kp, &wasm, Some("rev"));
@@ -866,8 +707,6 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
   assert!(matches!(verify_wasm_envelope_with_digest_at(&rev_store, digest, &rev_m_sig, Some("rev"), Some(&rev_m), 1_000), Err(WasmHostError::RevokedKey { key_id: g }) if g == key_id));
   let rev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(rev_store);
   assert!(matches!(compile_bytes(&rev_loader, "rev", wasm.clone(), opts_manifest(rev_m)).await.err().unwrap(), WasmHostError::RevokedKey { key_id: g } if g == key_id));
-
-  // C2: into_component enforces expected_blake3 on both fresh and LRU-cached plugins.
   let allow_loader = default_loader();
   let c_fresh = compile_bytes(&allow_loader, "blake3-plugin", wasm.clone(), CompileOptions::default()).await.unwrap();
   let c_cached = compile_bytes(&allow_loader, "blake3-plugin", wasm.clone(), CompileOptions::default()).await.unwrap();
@@ -892,8 +731,6 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
       f.dispose().await.unwrap();
     }
   }
-
-  // Oversized in-memory bytes rejected before hashing or compiling.
   let max_b = 64usize;
   let big = vec![0xAAu8; max_b + 17];
   let tiny_loader = WasmPluginLoader::new(WasmResourceLimits { max_wasm_module_bytes: max_b, ..Default::default() }).unwrap().with_trust_policy(WasmTrustPolicy::Strict);
@@ -907,46 +744,36 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
   let fit_loader = permissive_loader(WasmResourceLimits { max_wasm_module_bytes: wasm.len(), ..Default::default() });
   assert!(compile_bytes(&fit_loader, "exact-fit", wasm, CompileOptions::default()).await.is_ok());
 }
-
 #[tokio::test]
 async fn confinement_symlinks_trust_store_and_fs_root_validation() {
-  let dir = TempDir::new("sec-confinement");
-  let wasm = common::build_static_plugin_wasm(b"ok", b"ok");
+  let (dir, wasm) = (TempDir::new("sec-confinement"), common::build_static_plugin_wasm(b"ok", b"ok"));
   let real_wasm = dir.join("real.wasm");
   std::fs::write(&real_wasm, &wasm).unwrap();
   let dir_fake = dir.join("dir_fake.wasm");
   std::fs::create_dir_all(&dir_fake).unwrap();
-
   let loader = default_loader().with_module_root(&dir);
   compile_file(&loader, real_wasm.clone(), CompileOptions::default()).await.unwrap();
   assert!(matches!(compile_file(&loader, dir_fake, CompileOptions::default()).await, Err(WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_))));
-
-  // TrustStore::load_from_path bounds & read_regular_file_bounded_io.
-  let oversized_len = TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES + 1;
-  let over_pk = dir.join("oversized.pk");
+  let (oversized_len, over_pk) = (TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES + 1, dir.join("oversized.pk"));
   std::fs::write(&over_pk, vec![0x55u8; oversized_len]).unwrap();
   assert!(
     matches!(cordis_package_wasm::load_trust_store_from_path(&over_pk), Err(IntegrityError::LimitExceeded { limit, actual, .. }) if limit == TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES && actual == oversized_len)
   );
-
   let dir_over = dir.join("dir-over");
   std::fs::create_dir_all(&dir_over).unwrap();
   std::fs::write(dir_over.join("bad.pub"), vec![0x77u8; oversized_len]).unwrap();
   assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&dir_over), Err(IntegrityError::LimitExceeded { .. })));
-
   let dir_many = dir.join("dir-many");
   std::fs::create_dir_all(&dir_many).unwrap();
   for i in 0..=TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
     std::fs::write(dir_many.join(format!("e-{i:04}.txt")), b"x").unwrap();
   }
   assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&dir_many), Err(IntegrityError::LimitExceeded { limit, .. }) if limit == TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES));
-
   let small = dir.join("small.bin");
   std::fs::write(&small, b"hello-bounded").unwrap();
   assert_eq!(read_regular_file_bounded_io(&small, 64).unwrap(), b"hello-bounded");
   assert!(matches!(read_regular_file_bounded_io(&small, 4), Err(WasmHostError::FileTooLarge { actual_bytes: 13, max_bytes: 4, .. })));
   assert!(matches!(read_regular_file_bounded_io(&dir, 64), Err(WasmHostError::Io { .. })));
-
   #[cfg(unix)]
   {
     let sym_wasm = dir.join("symlink.wasm");
@@ -955,8 +782,6 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     let sym_small = dir.join("small.link");
     symlink(&small, &sym_small).unwrap();
     assert!(matches!(read_regular_file_bounded_io(&sym_small, 64), Err(WasmHostError::Io { .. })));
-
-    // Confined module_root allows ancestor symlinks, rejects in-root .wasm / .wasm.sig / subdir symlinks.
     let base = TempDir::new("sec-sym-tree");
     let real_parent = base.join("real-parent");
     let real_root = real_parent.join("workspace");
@@ -965,21 +790,17 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     let sym_parent = base.join("sym-parent");
     symlink(&real_parent, &sym_parent).unwrap();
     let sym_root = sym_parent.join("workspace");
-
     let kp = MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]);
     let good_wasm = real_sub.join("good.wasm");
     std::fs::write(&good_wasm, &wasm).unwrap();
     write_sidecar_sig(&good_wasm, &sign_bytes(&kp, &wasm, Some("good")));
-
     let conf = trusted_loader(&kp).with_module_root(&sym_root);
     compile_file(&conf, sym_root.join("plugins/good.wasm"), CompileOptions::default()).await.unwrap();
     compile_file(&conf, std::path::PathBuf::from("plugins/good.wasm"), CompileOptions::default()).await.unwrap();
-
     let in_link = real_sub.join("link.wasm");
     symlink(&good_wasm, &in_link).unwrap();
     write_sidecar_sig(&in_link, &sign_bytes(&kp, &wasm, Some("link")));
     assert!(matches!(compile_file(&conf, sym_root.join("plugins/link.wasm"), CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
-
     let siglink_wasm = real_sub.join("siglink.wasm");
     std::fs::write(&siglink_wasm, &wasm).unwrap();
     let other_sig = real_sub.join("real-target.wasm.sig");
@@ -988,18 +809,13 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     assert!(matches!(compile_file(&conf, sym_root.join("plugins/siglink.wasm"), CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
     let unconf_signed = trusted_loader(&kp);
     assert!(matches!(compile_file(&unconf_signed, siglink_wasm, CompileOptions::default()).await, Err(WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_))));
-
     let sym_sub = real_root.join("sym-plugins");
     symlink(&real_sub, &sym_sub).unwrap();
     assert!(matches!(compile_file(&conf, sym_root.join("sym-plugins/good.wasm"), CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
     assert!(matches!(compile_file(&conf, std::path::PathBuf::from("sym-plugins/good.wasm"), CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
-
-    // Unconfined loader + sidecar manifest allow ancestor symlinks & `..`, reject leaf symlinks.
-    let unconf = default_loader();
-    let sidecar_path = real_sub.join("good.wasm.postcard");
+    let (unconf, sidecar_path) = (default_loader(), real_sub.join("good.wasm.postcard"));
     std::fs::write(&sidecar_path, encode_postcard(&WasmPluginManifest::new("sidecar-plugin")).unwrap()).unwrap();
-    let via_sym = sym_root.join("plugins/good.wasm");
-    let via_dotdot = sym_root.join("plugins").join("..").join("plugins/good.wasm");
+    let (via_sym, via_dotdot) = (sym_root.join("plugins/good.wasm"), sym_root.join("plugins").join("..").join("plugins/good.wasm"));
     compile_file(&unconf, via_sym.clone(), CompileOptions::default()).await.unwrap();
     compile_file(&unconf, via_dotdot.clone(), CompileOptions::default()).await.unwrap();
     assert_eq!(load_wasm_sidecar_manifest(&via_sym).unwrap().unwrap().1.name, "sidecar-plugin");
@@ -1009,10 +825,7 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     std::fs::write(&sym_sc_wasm, &wasm).unwrap();
     symlink(&sidecar_path, real_sub.join("sym-sc.wasm.postcard")).unwrap();
     assert!(matches!(load_wasm_sidecar_manifest(&sym_sc_wasm), Err(WasmHostError::InvalidManifest(_))));
-
-    // TrustStore rejects symlinked ancestors, symlinked dirs (with/without trailing slash), and symlinked keys.
-    let key_bytes = TrustStore::new().with_key(kp.public_key().clone()).to_postcard().unwrap();
-    let keys_dir = real_parent.join("keys");
+    let (key_bytes, keys_dir) = (TrustStore::new().with_key(kp.public_key().clone()).to_postcard().unwrap(), real_parent.join("keys"));
     std::fs::create_dir_all(&keys_dir).unwrap();
     let single_key = real_parent.join("trusted.trust.postcard");
     std::fs::write(&single_key, &key_bytes).unwrap();
@@ -1028,8 +841,6 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     symlink(&single_key, keys_dir.join("evil.trust.postcard")).unwrap();
     assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&keys_dir), Err(IntegrityError::Io { .. })));
   }
-
-  // validate_fs_root negative cases & manifest fs_root intersection.
   for empty in ["", "   ", "\t\n"] {
     assert!(matches!(validate_fs_root(empty), Err(WasmHostError::InvalidManifest(_))));
   }
@@ -1040,7 +851,6 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     assert!(matches!(validate_fs_root(bad), Err(WasmHostError::CapabilityDenied(_))), "bad={bad:?}");
   }
   assert_eq!(validate_fs_root("  data/plugin-a  ").unwrap(), "data/plugin-a");
-
   let no_root = default_loader().with_allowed_inject(["fs_probe"]);
   assert_eq!(no_root.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data/sub")).unwrap(), None);
   assert!(matches!(no_root.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("../escape")), Err(WasmHostError::CapabilityDenied(_))));
@@ -1053,10 +863,8 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
   assert_eq!(sub_l.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data")).unwrap().as_deref(), Some("data/sub"));
   assert_eq!(sub_l.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data/other")).unwrap(), None);
   assert!(matches!(WasmPluginLoader::with_defaults().unwrap().with_fs_root("."), Err(WasmHostError::CapabilityDenied(_))));
-
   let observed = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-  let obs_cb = Arc::clone(&observed);
-  let ctx = Context::new();
+  let (obs_cb, ctx) = (Arc::clone(&observed), Context::new());
   ctx
     .provide_named(
       "fs_probe",
@@ -1078,10 +886,8 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
   }
   assert_eq!(*observed.lock().unwrap(), vec![Some("data/sub".to_owned()), None, None, None]);
 }
-
 #[tokio::test]
 async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
-  // 1. OutboundHostMatcher exact/wildcard clamping, commutativity, scheme restriction, WHATWG normalization.
   let probe_urls: Vec<Url> = [
     "http://api.example.com/", "https://api.example.com/", "https://api.example.com:8443/", "http://api.example.com:443/", "https://sub.example.com/", "https://deep.sub.example.com/",
     "https://deep.sub.example.com:8443/", "http://deep.sub.example.com:443/", "https://example.com/", "https://denied.example.com/", "https://extra.trusted.org/", "http://extra.trusted.org/",
@@ -1119,14 +925,10 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   for no in ["https://example.com/", "http://example.com:8080/", "http://api.example.com/"] {
     assert!(!whatwg.is_allowed(&Url::parse(no).unwrap()), "expected denied: {no}");
   }
-
-  // Invalid loader WASI policy rejected in into_component (manifest & manifest-less).
   let bad_wasi_l = default_loader().with_wasi_policy(WasmWasiPolicy::default().with_env("", "bad"));
   let c_bad_wasi = compile_bytes(&bad_wasi_l, "wasi-bad", build_plugin(1), CompileOptions::default()).await.unwrap();
   assert!(matches!(bad_wasi_l.into_component(c_bad_wasi.clone(), ComponentOptions::default()), Err(WasmHostError::InvalidManifest(_))));
   assert!(matches!(bad_wasi_l.into_component(c_bad_wasi, ComponentOptions { manifest: Some(WasmPluginManifest::new("wasi-bad")), ..Default::default() }), Err(WasmHostError::InvalidManifest(_))));
-
-  // 2. All 7 capability dimensions clamped under Allowlist, untrusted/trusted TrustGatedPassthrough, & runtime enforcement.
   let full_m = WasmPluginManifest::new("all-seven")
     .with_inject(["cap_probe", "svc_denied"])
     .with_allowed_events(["evt:shared", "evt:escalated"])
@@ -1159,9 +961,7 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
     assert!(cl.allowed_provides().contains("svc_shared") && !cl.allowed_provides().contains("svc_esc"));
   }
   assert!(from_m.clamp_to_policy(&WasmCapabilityCeilingPolicy::trust_gated_passthrough(), true).allowed_provides().contains("svc_esc"));
-
-  let ctx = Context::new();
-  let probed = Arc::new(AtomicBool::new(false));
+  let (ctx, probed) = (Context::new(), Arc::new(AtomicBool::new(false)));
   let pcb = Arc::clone(&probed);
   ctx
     .provide_named(
@@ -1188,7 +988,6 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
       })),
     )
     .unwrap();
-
   let cap_loader = default_loader().with_capabilities(ceiling);
   let (f, _, _) = mount_active(&ctx, &cap_loader, "all-seven", common::build_service_calling_plugin_wasm("cap_probe", "check", None), Inject::default(), Some(full_m.clone()), None).await;
   assert!(probed.load(Ordering::SeqCst));
@@ -1202,8 +1001,6 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   f_pok.dispose().await.unwrap();
   let (_, s_pbad) = mount_settle(&ctx, &cap_loader, "all-seven", build_provide_plugin_wasm("svc_esc"), Inject::default(), Some(full_m.clone()), WasmPluginConfig::empty()).await;
   assert_failed_contains(s_pbad, &["capability denied"]);
-
-  // 3. TrustGatedPassthrough resolve_manifest_inject & forged/untrusted/revoked signature rejection.
   let wasm = common::build_static_plugin_wasm(b"ok", b"pong");
   let (tkp, ukp, rkp) = (MlDsa65Keypair::generate().unwrap(), MlDsa65Keypair::generate().unwrap(), MlDsa65Keypair::generate().unwrap());
   let mut ts = TrustStore::new().with_key(tkp.public_key().clone()).with_key(rkp.public_key().clone());
@@ -1219,9 +1016,7 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   let mut fb = *forged_sig.signature.as_bytes();
   fb[0] ^= 0xFF;
   forged_sig.signature = MlDsa65Signature::from_bytes(fb);
-  let forged_m = pinned_base.with_signature(forged_sig);
-  let untrusted_m = with_inline_sig(&ukp, &wasm, full_m.clone());
-  let revoked_m = with_inline_sig(&rkp, &wasm, full_m.clone());
+  let (forged_m, untrusted_m, revoked_m) = (pinned_base.with_signature(forged_sig), with_inline_sig(&ukp, &wasm, full_m.clone()), with_inline_sig(&rkp, &wasm, full_m.clone()));
   assert!(!pass_l.resolve_manifest_inject(&forged_m).contains("svc_denied"));
   assert!(!pass_l.resolve_manifest_inject(&untrusted_m).contains("svc_denied"));
   assert!(!pass_l.resolve_manifest_inject(&revoked_m).contains("svc_denied"));
@@ -1234,8 +1029,6 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   assert!(matches!(pass_l.into_component(c_uns.clone(), ComponentOptions { manifest: Some(revoked_m), ..Default::default() }), Err(WasmHostError::RevokedKey { .. })));
   let c_tr = compile_bytes(&pass_l, &trusted_m.name, wasm, opts_manifest(trusted_m.clone())).await.unwrap();
   assert!(pass_l.into_component(c_tr, ComponentOptions { manifest: Some(trusted_m), ..Default::default() }).is_ok());
-
-  // 4. PerPlugin capability ceiling + anti-spoofing + direct Inject without manifest.
   let (ha, hb) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
   let (hac, hbc) = (Arc::clone(&ha), Arc::clone(&hb));
   ctx
@@ -1258,10 +1051,8 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
     .unwrap();
   let ceilings =
     HashMap::from([("plugin-a".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a"])), ("plugin-b".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_b"]))]);
-  let pp_loader = default_loader().with_per_plugin_capabilities(ceilings);
-  let wa = common::build_service_calling_plugin_wasm("svc_a", "ping", None);
-  let wb = common::build_service_calling_plugin_wasm("svc_b", "ping", None);
-  let ma = WasmPluginManifest::new("plugin-a").with_inject(["svc_a", "svc_b"]);
+  let (pp_loader, wa) = (default_loader().with_per_plugin_capabilities(ceilings), common::build_service_calling_plugin_wasm("svc_a", "ping", None));
+  let (wb, ma) = (common::build_service_calling_plugin_wasm("svc_b", "ping", None), WasmPluginManifest::new("plugin-a").with_inject(["svc_a", "svc_b"]));
   let mb = WasmPluginManifest::new("plugin-b").with_inject(["svc_a", "svc_b"]);
   assert!(pp_loader.resolve_manifest_inject(&ma).contains("svc_a") && !pp_loader.resolve_manifest_inject(&ma).contains("svc_b"));
   assert!(pp_loader.resolve_manifest_inject(&mb).contains("svc_b") && !pp_loader.resolve_manifest_inject(&mb).contains("svc_a"));
@@ -1271,8 +1062,6 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   assert_failed_contains(sa_bad, &["capability denied"]);
   let (fb_ok, _, _) = mount_active(&ctx, &pp_loader, "plugin-b", wb, Inject::default(), Some(mb), None).await;
   fb_ok.dispose().await.unwrap();
-  // Anti-spoofing: attacker-plugin with manifest naming "plugin-a" must NOT inherit plugin-a's ceiling,
-  // and its runtime component name must remain "attacker-plugin" in both compile+into_component and load_bytes.
   let spoof_manifest = WasmPluginManifest::new("plugin-a").with_inject(["svc_a"]);
   assert!(!pp_loader.resolve_manifest_inject_for_plugin(&spoof_manifest, Some("attacker-plugin")).contains("svc_a"), "unsigned mismatched manifest must resolve against host label");
   let c_att = compile_bytes(&pp_loader, "attacker-plugin", wa.clone(), CompileOptions::default()).await.unwrap();
@@ -1280,14 +1069,10 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   assert!(!spoof_comp.inject_deps().contains("svc_a"));
   let f_spoof = ctx.use_component_with(spoof_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_failed_contains(f_spoof.settle().await, &["capability denied", "attacker-plugin"]);
-
   let spoof_load_comp = pp_loader.load_bytes("attacker-plugin", wa.clone(), ComponentOptions { manifest: Some(spoof_manifest), ..Default::default() }).await.unwrap();
   assert!(!spoof_load_comp.inject_deps().contains("svc_a"));
   let f_spoof_load = ctx.use_component_with(spoof_load_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_failed_contains(f_spoof_load.settle().await, &["capability denied", "attacker-plugin"]);
-
-  // Signed plugin compiled under a versioned filename/label adopts its verified signed manifest.name
-  // for both PerPlugin capability clamping and component naming, matching resolve_manifest_inject_for_plugin.
   let signed_kp = MlDsa65Keypair::generate().unwrap();
   let signed_pp_loader = trusted_loader(&signed_kp).with_per_plugin_capabilities(HashMap::from([
     ("plugin-a".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a"])),
@@ -1304,8 +1089,6 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   assert_eq!(f_signed.settle().await, FiberSnapshot::Active);
   assert_eq!(signed_obs.latest_handle().expect("mounted handle").name(), "plugin-a");
   f_signed.dispose().await.unwrap();
-
-  // Empty manifest name resolves via compiled plugin ID ("plugin-a") in both resolve_manifest_inject_for_plugin and into_component.
   let empty_m = WasmPluginManifest::new("").with_inject(["svc_a"]);
   assert!(pp_loader.resolve_manifest_inject_for_plugin(&empty_m, Some("plugin-a")).contains("svc_a"));
   let c_id = compile_bytes(&pp_loader, "plugin-a", wa.clone(), CompileOptions::default()).await.unwrap();
@@ -1316,10 +1099,8 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   f_id.dispose().await.unwrap();
   assert_eq!((ha.load(Ordering::SeqCst), hb.load(Ordering::SeqCst)), (3, 1));
 }
-
 #[tokio::test]
 async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
-  // A2: WasmWasiPolicy::clamp_to fail-closed empty ceilings & byte caps.
   let allow_caps = |max_env_entries, max_args| cordis_package_wasm::WasmWasiClampLimits {
     allow_stdout: true,
     allow_stderr: true,
@@ -1347,17 +1128,12 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   av.extend((0..30).map(|_| "b".repeat(3000)));
   let ca = WasmWasiPolicy::bounded_logger().with_args(av.clone()).clamp_to(&WasmWasiPolicy::bounded_logger().with_args(av), allow_caps(100, 100));
   assert!(ca.args.iter().all(|a| a.len() <= MAX_WASI_ARG_BYTES) && ca.args.iter().map(String::len).sum::<usize>() <= MAX_WASI_TOTAL_ARGS_BYTES && !ca.args.is_empty());
-
-  let ctx = Context::new();
-
-  // B1 + oversized guest error truncation (4096B) & pre-copy trap (256 KiB).
-  let lim64 = permissive_loader(WasmResourceLimits { max_payload_bytes: 64, ..Default::default() });
+  let (ctx, lim64) = (Context::new(), permissive_loader(WasmResourceLimits { max_payload_bytes: 64, ..Default::default() }));
   let (f_b1, h_b1, _) = mount_active(&ctx, &lim64, "big-ret", common::build_static_plugin_wasm(b"init", &[0x42u8; 128]), Inject::default(), None, None).await;
   assert!(
     matches!(h_b1.call_service_bytes("s", "m", &[]).await.unwrap_err(), WasmHostError::Plugin { source, .. } if matches!(*source, WasmHostError::PayloadTooLarge { actual_bytes: 128, max_bytes: 64 }))
   );
   f_b1.dispose().await.unwrap();
-
   let lim1k = permissive_loader(WasmResourceLimits { max_payload_bytes: 1024, ..Default::default() });
   let (f_ge, h_ge, _) = mount_active(&ctx, &lim1k, "big-err", build_oversized_return_plugin_wasm(true, 5000), Inject::empty(), None, None).await;
   assert!(matches!(h_ge.call_service_bytes("s", "m", &[]).await.unwrap_err(), WasmHostError::Plugin { source, .. } if matches!(*source, WasmHostError::GuestError(ref s) if s.len() == 4096)));
@@ -1367,16 +1143,12 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
     matches!(h_bo.call_service_bytes("s", "m", &[]).await.unwrap_err(), WasmHostError::Plugin { source, .. } if matches!(*source, WasmHostError::Wasmtime(_) | WasmHostError::PayloadTooLarge { .. }))
   );
   f_bo.dispose().await.unwrap();
-
-  // B2: dispose closes Wire subscriptions before guest.dispose() and rejects subscribe-during-dispose.
   let sub_loader = default_loader().with_allowed_events(["topic:init", "topic:dispose-leak"]);
   let (f_b2, _, _) = mount_active(&ctx, &sub_loader, "dispose-sub", build_subscribe_in_dispose_plugin_wasm("topic:init", "topic:dispose-leak"), Inject::default(), None, None).await;
   let wire = cordis_package_wasm::host::Wire::for_context(&ctx).unwrap();
   assert_eq!(wire.topic_count(), 1);
   f_b2.dispose().await.unwrap();
   assert_eq!(wire.topic_count(), 0);
-
-  // P1-4: health() reports Healthy -> Aborted during async guest.dispose() -> Disposed after.
   let (ent, rel) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
   let (ec_n, rc_n) = (Arc::clone(&ent), Arc::clone(&rel));
   ctx
@@ -1411,8 +1183,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   rel.notify_one();
   dt.await.unwrap().unwrap();
   assert_eq!((h_h.health(), h_h.is_alive().await), (WasmPluginHealth::Disposed, false));
-
-  // C1: config_schema validation (malformed, valid ConfigValue/entries/empty, strict rejections, single-shot activation + pool scale-out, diamond DAG O(N)).
   let schema_m = WasmPluginManifest::new("schema-test").with_config_schema(WasmConfigSchema::new().with_strict(true).with_field("token", WasmConfigFieldType::String, false).with_field(
     "retries",
     WasmConfigFieldType::Int,
@@ -1459,8 +1229,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
       .unwrap();
     assert_ne!(f.settle().await, FiberSnapshot::Active);
   }
-
-  // Single-shot config validation before instantiation.
   let applies = Arc::new(AtomicUsize::new(0));
   let ac_p = Arc::clone(&applies);
   ctx
@@ -1509,8 +1277,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   let (r1, r2) = tokio::join!(hp.call_service_bytes("s", "work", &[]), hp.call_service_bytes("s", "work", &[]));
   assert_eq!((r1.unwrap(), r2.unwrap(), applies.load(Ordering::SeqCst)), (b"ok".to_vec(), b"ok".to_vec(), 1));
   f_pp.dispose().await.unwrap();
-
-  // Host import string length bounds (>256B, capped by max_payload_bytes) & UTF-8 log truncation.
   ctx.provide_named("probe", Arc::new(WasmRpcService::new("probe", |_, _| Box::pin(async { Ok(b"ok".to_vec()) })))).unwrap();
   let long_id = "z".repeat(300);
   for (name, wasm) in [
@@ -1525,7 +1291,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   let cap32 = permissive_loader(WasmResourceLimits { max_payload_bytes: 32, ..Default::default() });
   let (_, s32) = mount_settle(&ctx, &cap32, "cap32", common::build_service_calling_plugin_wasm("probe", &"x".repeat(40), None), Inject::from_names(["probe"]), None, WasmPluginConfig::empty()).await;
   assert_failed_contains(s32, &["exceeds maximum allowed 32 bytes"]);
-
   let log_sink = TestLogSink::default();
   let log_l = permissive_loader(WasmResourceLimits { max_stdio_line_bytes: 16, max_stdio_buffer_bytes: 1024, max_payload_bytes: 1024, ..Default::default() }).with_log_sink(log_sink.sink());
   let (fl, _, _) = mount_active(&ctx, &log_l, "utf8-log", build_log_plugin_wasm("aaaaaaaaaaaaaa🦀tail"), Inject::default(), None, None).await;
@@ -1535,8 +1300,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   let cap_logs = log_sink.snapshot();
   assert!(cap_logs.iter().any(|r| r.level == WasmLogLevel::Info && r.message == "aaaaaaaaaaaaaa"));
   assert!(cap_logs.iter().any(|r| r.level == WasmLogLevel::Warn && r.message.contains("exceeds maximum allowed 256 bytes") && !r.message.contains(&long_id)));
-
-  // TemplateValue JSON depth cap, alloc_weight_capped, & bounded ABI postcard codec.
   assert_eq!(
     (TemplateValue::Null.to_json_string().as_str(), TemplateValue::Float(f64::NAN).to_json_string().as_str(), TemplateValue::String("a\"b\\c\n\x00".into()).to_json_string().as_str()),
     ("null", "null", r#""a\"b\\c\n\u0000""#)
@@ -1554,18 +1317,14 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   trailing.push(0xFF);
   assert!(matches!(decode_postcard::<u32>(&trailing), Err(WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding))));
 }
-
 #[cfg(feature = "bridge-template")]
 #[tokio::test]
 async fn template_bridge_enforces_inject_ceiling_and_scoped_render() {
-  let ctx = Context::new();
-  let tpl_svc = Arc::new(TemplateService::new());
+  let (ctx, tpl_svc) = (Context::new(), Arc::new(TemplateService::new()));
   tpl_svc.register_template("tenant_a/page.html", "<div>Hello A</div>").unwrap();
   tpl_svc.register_template("tenant_b/secret.html", "<div>Secret B</div>").unwrap();
   ctx.provide(tpl_svc).unwrap();
-
-  let rpc = ssr_rpc_service(SsrBridge::new());
-  let limits = WasmResourceLimits::default();
+  let (rpc, limits) = (ssr_rpc_service(SsrBridge::new()), WasmResourceLimits::default());
   let req_a = encode_postcard(&RenderTemplateRequest { template_id: "tenant_a/page.html".into(), props: vec![] }).unwrap();
   let denied = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_context(ctx.clone());
   assert!(rpc.call_with_context(&denied, "render_template", req_a.clone()).await.unwrap_err().contains("capability denied"));
@@ -1575,7 +1334,6 @@ async fn template_bridge_enforces_inject_ceiling_and_scoped_render() {
   let unscoped = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits).with_allowed_inject(Arc::new(HashSet::from(["std:template".into()]))).with_context(ctx);
   assert_eq!(rpc.call_with_context(&unscoped, "render_template", req_a).await.unwrap_err(), "TEMPLATE_NOT_FOUND");
 }
-
 #[cfg(feature = "bridge-ssr")]
 #[tokio::test]
 async fn ssr_bridge_collect_head_elements_enforces_trust_tier_filtering() {
@@ -1593,15 +1351,11 @@ async fn ssr_bridge_collect_head_elements_enforces_trust_tier_filtering() {
     SsrHeadElement::Preload { href: "https://evil.example/x.js".into(), as_type: "script".into(), crossorigin: Some("anonymous".into()) },
     SsrHeadElement::Preload { href: "/assets/hero.png".into(), as_type: "image".into(), crossorigin: None },
   ];
-  let ctx = Context::new();
-  let loader = default_loader();
+  let (ctx, loader) = (Context::new(), default_loader());
   let (fiber, handle, _) =
     mount_active(&ctx, &loader, "head-trust-test", common::build_static_plugin_wasm(b"", &encode_postcard(&mixed).unwrap()), Inject::default(), Some(WasmPluginManifest::new("head-trust-test")), None)
       .await;
-  let limits = WasmResourceLimits::default();
-
-  let u_bridge = SsrBridge::new();
-  let slot_u = WasmPluginHandleSlot::new();
+  let (limits, u_bridge, slot_u) = (WasmResourceLimits::default(), SsrBridge::new(), WasmPluginHandleSlot::new());
   slot_u.set(handle.clone());
   let u_caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_plugin_handle(slot_u);
   assert!(!u_caller.is_trusted());
@@ -1615,9 +1369,7 @@ async fn ssr_bridge_collect_head_elements_enforces_trust_tier_filtering() {
       SsrHeadElement::Preload { href: "/assets/hero.png".into(), as_type: "image".into(), crossorigin: None },
     ]
   );
-
-  let t_bridge = SsrBridge::new();
-  let slot_t = WasmPluginHandleSlot::new();
+  let (t_bridge, slot_t) = (SsrBridge::new(), WasmPluginHandleSlot::new());
   slot_t.set(handle);
   let t_caller = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits).with_trusted(true).with_plugin_handle(slot_t);
   assert!(t_caller.is_trusted());
