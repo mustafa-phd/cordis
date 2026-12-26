@@ -41,7 +41,7 @@ impl Default for CorsConfig {
 fn is_valid_simple_dns_origin(origin: &str) -> bool {
   let Some(auth) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else { return false };
   let (host, port) = auth.split_once(':').map_or((auth, None), |(h, p)| (h, Some(p)));
-  if port.is_some_and(|p| super::parse_port_bytes(p.as_bytes()).is_none()) {
+  if port.is_some_and(|p| cordis_http::parse_port_bytes(p.as_bytes()).is_none()) {
     return false;
   }
   let hb = host.as_bytes();

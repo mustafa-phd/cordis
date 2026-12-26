@@ -1,4 +1,4 @@
-use crate::{BoxByteStream, Headers, Res, ServerError, http};
+use crate::{BodyLimit, BoxByteStream, Headers, Res, ServerError, http};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{BoxNativeByteStream, NativeBytes};
 use bytes::Bytes;
@@ -77,14 +77,39 @@ impl FinalizedBody {
   }
 
   pub async fn into_bytes(self) -> Res<Bytes> {
+    self.into_bytes_with_limit(BodyLimit::default()).await
+  }
+
+  pub async fn into_bytes_with_limit(self, limit: BodyLimit) -> Res<Bytes> {
+    let too_large = |max: usize| ServerError::payload_too_large(format!("response body exceeds limit of {max} bytes")).with_code("PAYLOAD_TOO_LARGE");
     match self {
       Self::Empty | Self::Head { .. } => Ok(Bytes::new()),
-      Self::Bytes(b) => Ok(b),
-      Self::Stream { stream, .. } => {
+      Self::Bytes(b) => {
+        if let BodyLimit::Bytes(max) = limit
+          && b.len() > max
+        {
+          return Err(too_large(max));
+        }
+        Ok(b)
+      }
+      Self::Stream { stream, content_length } => {
+        if let BodyLimit::Bytes(max) = limit
+          && content_length.is_some_and(|cl| cl > max as u64)
+        {
+          return Err(too_large(max));
+        }
         let mut s = cordis_core::lock::into_inner(stream);
         let mut out = bytes::BytesMut::new();
+        let mut total = 0usize;
         while let Some(c) = s.next().await {
-          out.extend_from_slice(&c?);
+          let chunk = c?;
+          total = total.checked_add(chunk.len()).ok_or_else(|| ServerError::payload_too_large("response body size overflow").with_code("PAYLOAD_TOO_LARGE"))?;
+          if let BodyLimit::Bytes(max) = limit
+            && total > max
+          {
+            return Err(too_large(max));
+          }
+          out.extend_from_slice(&chunk);
         }
         Ok(out.freeze())
       }
@@ -92,12 +117,21 @@ impl FinalizedBody {
   }
 
   pub async fn into_text(self) -> Res<String> {
-    String::from_utf8(self.into_bytes().await?.to_vec()).map_err(|e| ServerError::internal(format!("invalid UTF-8 response body: {e}")))
+    self.into_text_with_limit(BodyLimit::default()).await
+  }
+
+  pub async fn into_text_with_limit(self, limit: BodyLimit) -> Res<String> {
+    String::from_utf8(self.into_bytes_with_limit(limit).await?.to_vec()).map_err(|e| ServerError::internal(format!("invalid UTF-8 response body: {e}")))
   }
 
   #[cfg(feature = "json")]
   pub async fn into_json<T: DeserializeOwned>(self) -> Res<T> {
-    serde_json::from_slice(&self.into_bytes().await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")))
+    self.into_json_with_limit(BodyLimit::default()).await
+  }
+
+  #[cfg(feature = "json")]
+  pub async fn into_json_with_limit<T: DeserializeOwned>(self, limit: BodyLimit) -> Res<T> {
+    serde_json::from_slice(&self.into_bytes_with_limit(limit).await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")))
   }
 }
 
@@ -151,13 +185,26 @@ impl HttpResponseData {
     self.body.into_bytes().await
   }
 
+  pub async fn bytes_with_limit(self, limit: BodyLimit) -> Res<Bytes> {
+    self.body.into_bytes_with_limit(limit).await
+  }
+
   pub async fn into_text(self) -> Res<String> {
     self.body.into_text().await
+  }
+
+  pub async fn into_text_with_limit(self, limit: BodyLimit) -> Res<String> {
+    self.body.into_text_with_limit(limit).await
   }
 
   #[cfg(feature = "json")]
   pub async fn into_json<T: DeserializeOwned>(self) -> Res<T> {
     self.body.into_json().await
+  }
+
+  #[cfg(feature = "json")]
+  pub async fn into_json_with_limit<T: DeserializeOwned>(self, limit: BodyLimit) -> Res<T> {
+    self.body.into_json_with_limit(limit).await
   }
 }
 

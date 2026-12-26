@@ -649,13 +649,25 @@ async fn request_target_validation_and_live_payload_fast_path() {
     ("GET", "http://user@example.com/"),
     ("GET", "example.com:443"),
     ("GET", "no-leading-slash"),
+    ("GET", "//evil.com/path"),
+    ("GET", "//"),
     ("POST", "/a\\b"),
+    ("CONNECT", "example.com:0"),
+    ("CONNECT", "example.com:+443"),
+    ("CONNECT", "example.com:65536"),
+    ("CONNECT", "[::1:443"),
+    ("CONNECT", "::1:443"),
+    ("CONNECT", ":443"),
   ] {
     let req = Request::new(method, target, Headers::new(), None, BodyLimit::default());
     assert!(!req.has_valid_target() && server.inject(req).await.status == 400, "{method} {target:?}");
-    if !target.is_empty() {
+    if !target.is_empty() && method != "CONNECT" && !target.starts_with("//") {
       assert_eq!(send(&server, TestRequest::new(method, target)).await.status(), 400, "TCP {method} {target:?}");
     }
+  }
+  for connect_target in ["example.com:443", "127.0.0.1:8443", "[::1]:443"] {
+    let req = Request::new("CONNECT", connect_target, Headers::new(), None, BodyLimit::default());
+    assert!(req.has_valid_target(), "CONNECT {connect_target:?}");
   }
   for (target, expected_path) in [("/%41/../b?x=%7e", "/%41/../b"), ("/ok/path?foo=bar", "/ok/path")] {
     let req = Request::new("GET", target, Headers::new(), None, BodyLimit::default());
@@ -671,6 +683,30 @@ async fn request_target_validation_and_live_payload_fast_path() {
   assert_eq!(send_post(&server, "/echo", b"hello-fast-path").await.body(), b"hello-fast-path");
   assert_eq!(send_post(&server, "/limited", b"123456789").await.status, 413);
   assert_eq!(send_get(&server, "/users/alice%20smith/files/a//b%20c/d.txt").await.body(), b"alice smith|a/b c/d.txt");
+
+  // Bounded response buffering: content_length pre-check, runaway chunk streams, and custom limits.
+  let mk_stream = |chunks: Vec<&'static [u8]>, content_length: Option<u64>| {
+    let s = futures_util::stream::iter(chunks.into_iter().map(|c| Ok(bytes::Bytes::from_static(c))));
+    cordis_server::FinalizedBody::Stream { stream: std::sync::Mutex::new(Box::pin(s)), content_length }
+  };
+  let assert_413 = |err: ServerError| {
+    assert!(matches!(err, ServerError::Http(ref h) if h.status == 413 && h.code.as_deref() == Some("PAYLOAD_TOO_LARGE")), "unexpected err: {err:?}");
+  };
+  assert_413(mk_stream(vec![b"tiny"], Some(2 * 1024 * 1024)).into_bytes().await.unwrap_err());
+  assert_413(mk_stream(vec![b"12345", b"67890"], None).into_bytes_with_limit(BodyLimit::Bytes(8)).await.unwrap_err());
+  assert_413(mk_stream(vec![b"hello ", b"world"], None).into_text_with_limit(BodyLimit::Bytes(5)).await.unwrap_err());
+
+  let ok_bytes = mk_stream(vec![b"1234", b"5678"], Some(8)).into_bytes_with_limit(BodyLimit::Bytes(8)).await.unwrap();
+  assert_eq!(ok_bytes.as_ref(), b"12345678");
+
+  let unlimited = mk_stream(vec![b"abcdefghij"], Some(10)).into_bytes_with_limit(BodyLimit::Unlimited).await.unwrap();
+  assert_eq!(unlimited.as_ref(), b"abcdefghij");
+
+  let mut big_resp = cordis_server::HttpResponseData::new(200, bytes::Bytes::from_static(b"0123456789"));
+  big_resp.body = mk_stream(vec![b"{\"k\":\"value\"}"], None);
+  let resp_text = big_resp.into_text_with_limit(BodyLimit::Bytes(32)).await.unwrap();
+  assert_eq!(resp_text, "{\"k\":\"value\"}");
+
   dispose(&ctx).await;
 }
 
@@ -2507,6 +2543,53 @@ async fn rate_limit_zero_max_is_consistently_fail_closed() {
   let resp = send_get(&server2, "/zero-no-hdr").await;
   assert_eq!(resp.status, 429);
   assert!(!resp.headers().has("x-ratelimit-limit") && !resp.headers().has("retry-after"));
+  dispose(&ctx2).await;
+}
+
+#[cfg(feature = "rate-limit")]
+#[tokio::test]
+async fn rate_limit_custom_key_extractor_and_skip_predicate() {
+  let (ctx, server) = start_default().await;
+  let cfg = RateLimitConfig { max: 2, window_ms: 60_000, add_headers: true, ..RateLimitConfig::default() };
+  rate_limit::register_with(&ctx, cfg, |req: &Request| req.header("x-api-key").map(|v| v.into_owned()), |req: &Request| req.path() == "/health").unwrap();
+  ok_route(&server, &ctx, "/api");
+  ok_route(&server, &ctx, "/health");
+
+  // Health probe is skipped in O(1) with zero rate-limit headers and no quota consumption.
+  for _ in 0..5 {
+    let h = send(&server, TestRequest::get("/health").header("x-api-key", "tenant-a")).await;
+    assert_eq!(h.status, 200);
+    assert!(!h.headers().has("x-ratelimit-limit") && !h.headers().has("x-ratelimit-remaining") && !h.headers().has("x-ratelimit-reset"));
+  }
+
+  // Tenant A gets its own quota of 2, then 429; Tenant B is isolated and unaffected.
+  assert_eq!(send(&server, TestRequest::get("/api").header("x-api-key", "tenant-a")).await.status, 200);
+  let a2 = send(&server, TestRequest::get("/api").header("x-api-key", "tenant-a")).await;
+  assert_eq!((a2.status, a2.header("x-ratelimit-remaining").as_deref()), (200, Some("0")));
+  assert_eq!(send(&server, TestRequest::get("/api").header("x-api-key", "tenant-a")).await.status, 429);
+
+  assert_eq!(send(&server, TestRequest::get("/api").header("x-api-key", "tenant-b")).await.status, 200);
+  assert_eq!(send(&server, TestRequest::get("/api").header("x-api-key", "tenant-b")).await.status, 200);
+  assert_eq!(send(&server, TestRequest::get("/api").header("x-api-key", "tenant-b")).await.status, 429);
+
+  // Missing key falls back to shared None bucket without panicking.
+  assert_eq!(send_get(&server, "/api").await.status, 200);
+  assert_eq!(send_get(&server, "/api").await.status, 200);
+  assert_eq!(send_get(&server, "/api").await.status, 429);
+  dispose(&ctx).await;
+
+  // Built-in ClientIpKeyExtractor works with register_with and respects skip predicate.
+  let (ctx2, server2) = start_default().await;
+  let cfg2 = RateLimitConfig { max: 1, window_ms: 60_000, add_headers: true, ..RateLimitConfig::default() };
+  let ip_extractor = rate_limit::ClientIpKeyExtractor::new(&cfg2.trust_proxy);
+  rate_limit::register_with(&ctx2, cfg2, ip_extractor, |req: &Request| req.path() == "/ready").unwrap();
+  ok_route(&server2, &ctx2, "/work");
+  ok_route(&server2, &ctx2, "/ready");
+  assert_eq!(send_get(&server2, "/work").await.status, 200);
+  assert_eq!(send_get(&server2, "/work").await.status, 429);
+  let ready = send_get(&server2, "/ready").await;
+  assert_eq!(ready.status, 200);
+  assert!(!ready.headers().has("x-ratelimit-limit"));
   dispose(&ctx2).await;
 }
 

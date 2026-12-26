@@ -3,7 +3,7 @@ use std::path::Path;
 #[cfg(feature = "compression")]
 use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(any(feature = "tls", feature = "static-files"))]
+#[cfg(feature = "tls")]
 use std::sync::atomic::AtomicUsize;
 #[cfg(any(feature = "compression", feature = "tls", feature = "ssr", feature = "static-files"))]
 use std::sync::atomic::{AtomicBool, Ordering};

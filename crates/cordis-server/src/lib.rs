@@ -72,8 +72,10 @@ pub use middleware::acl;
 pub use middleware::cors;
 #[cfg(feature = "forwarded")]
 pub use middleware::forwarded;
+#[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
+pub use middleware::rate_limit::ClientIpKeyExtractor;
 #[cfg(feature = "rate-limit")]
-pub use middleware::rate_limit;
+pub use middleware::rate_limit::{self, KeyExtractor};
 #[cfg(feature = "static-files")]
 pub use middleware::static_files;
 #[cfg(not(target_arch = "wasm32"))]
