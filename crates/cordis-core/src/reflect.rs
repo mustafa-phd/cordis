@@ -480,6 +480,15 @@ impl AdmResolution {
   }
 }
 
+#[derive(Clone, Copy)]
+struct AdmQuery<'a> {
+  name: &'a str,
+  packed: Option<(u8, [u64; 3])>,
+  realm: RealmId,
+  iso_ver: u64,
+  struct_ep: u64,
+  svc_ep: u64,
+}
 #[inline]
 pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64, packed: Option<(u8, [u64; 3])>, realm: RealmId, iso_ver: u64) -> AdmResolution {
   if ctx.is_root() {
@@ -492,30 +501,29 @@ pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64
   {
     return AdmResolution::Hit(hit);
   }
-  resolve_admission_slow(ctx, fiber, name, packed, realm, iso_ver, struct_ep, svc_ep)
+  resolve_admission_slow(ctx, fiber, AdmQuery { name, packed, realm, iso_ver, struct_ep, svc_ep })
 }
 #[cold]
-#[allow(clippy::too_many_arguments)]
-fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, packed: Option<(u8, [u64; 3])>, realm: RealmId, iso_ver: u64, struct_ep: u64, svc_ep: u64) -> AdmResolution {
-  if let Some(hit) = fiber.inner.adm_cache.load().as_ref().and_then(|c| c.get(struct_ep, svc_ep, name, realm, iso_ver)).and_then(AdmCached::to_resolution) {
-    if let (Some(packed), AdmResolution::Hit(fast)) = (packed, &hit) {
-      fiber.inner.fast_adm.store(struct_ep, svc_ep, packed, realm, iso_ver, *fast);
+fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, q: AdmQuery<'_>) -> AdmResolution {
+  if let Some(hit) = fiber.inner.adm_cache.load().as_ref().and_then(|c| c.get(q.struct_ep, q.svc_ep, q.name, q.realm, q.iso_ver)).and_then(AdmCached::to_resolution) {
+    if let (Some(packed), AdmResolution::Hit(fast)) = (q.packed, &hit) {
+      fiber.inner.fast_adm.store(q.struct_ep, q.svc_ep, packed, q.realm, q.iso_ver, *fast);
     }
     return hit;
   }
-  let (prefix, mut cur, mut res) = (name.split_once('.').map(|(p, _)| p), Some(ctx), AdmResolution::Hit(AdmHit::Denied));
+  let (prefix, mut cur, mut res) = (q.name.split_once('.').map(|(p, _)| p), Some(ctx), AdmResolution::Hit(AdmHit::Denied));
   while let Some(cur_ctx) = cur {
-    if cur_ctx.realm_and_version(name).1 != iso_ver {
+    if cur_ctx.realm_and_version(q.name).1 != q.iso_ver {
       break;
     }
     let f = cur_ctx.fiber();
-    let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
+    let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(q.name).1) == q.iso_ver;
     let d = read(&f.inner.data);
-    if d.provisions.contains(name, realm) {
+    if d.provisions.contains(q.name, q.realm) {
       res = if f.id() == fiber.id() { AdmResolution::Hit(AdmHit::SelfFiber(false)) } else { AdmResolution::Ancestor(f.clone(), false) };
       break;
     }
-    if check_inject && let Some(req) = d.inject.requirement(name).or_else(|| prefix.and_then(|p| d.inject.requirement(p))) {
+    if check_inject && let Some(req) = d.inject.requirement(q.name).or_else(|| prefix.and_then(|p| d.inject.requirement(p))) {
       res = if f.id() == fiber.id() { AdmResolution::Hit(AdmHit::SelfFiber(!req)) } else { AdmResolution::Ancestor(f.clone(), !req) };
       break;
     }
@@ -524,8 +532,8 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, packed: Opti
   }
   let stored = match &res {
     AdmResolution::Hit(h) => {
-      if let Some(packed) = packed {
-        fiber.inner.fast_adm.store(struct_ep, svc_ep, packed, realm, iso_ver, *h);
+      if let Some(packed) = q.packed {
+        fiber.inner.fast_adm.store(q.struct_ep, q.svc_ep, packed, q.realm, q.iso_ver, *h);
       }
       AdmCached::Hit(*h)
     }
@@ -533,10 +541,10 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, packed: Opti
   };
   fiber.inner.adm_cache.rcu(|cur| {
     let mut next = match cur.as_deref() {
-      Some(c) if c.struct_epoch == struct_ep && c.len() < ADM_CACHE_CAP => c.clone(),
-      _ => FiberAdmCache::new(struct_ep),
+      Some(c) if c.struct_epoch == q.struct_ep && c.len() < ADM_CACHE_CAP => c.clone(),
+      _ => FiberAdmCache::new(q.struct_ep),
     };
-    next.insert(name, realm, iso_ver, svc_ep, stored.clone());
+    next.insert(q.name, q.realm, q.iso_ver, q.svc_ep, stored.clone());
     Some(Arc::new(next))
   });
   res

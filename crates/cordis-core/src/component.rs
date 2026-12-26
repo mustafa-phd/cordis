@@ -64,48 +64,58 @@ impl ProviderIndex {
   }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cycle_dfs(
-  reg: &ComponentRegistryInner, cur_id: u64, start_id: u64, overrides: &HashMap<u64, OverrideSpec<'_>>, overlay: &HashMap<String, Vec<u64>>, live: &mut HashMap<u64, Fiber>, path: &mut Vec<u64>,
-  visited: &mut HashSet<u64>,
-) -> Option<Vec<String>> {
-  let (ctx, req_deps): (Context, Vec<String>) = if let Some(ov) = overrides.get(&cur_id) {
-    (ov.ctx.clone(), ov.inject.required_names().map(str::to_owned).collect())
-  } else {
-    let f = live.get(&cur_id)?;
-    (f.ctx(), read(&f.inner.data).inject.required_names().map(str::to_owned).collect())
-  };
-  for dep in req_deps.iter() {
-    let realm = ctx.realm_id(dep);
-    let mut next_ids: Vec<u64> = overlay.get(dep).into_iter().flatten().copied().filter(|oid| overrides[oid].provide.iter().any(|(p, r)| p == dep && *r == realm)).collect();
-    {
-      let idx = read(&reg.providers);
-      for fid in idx.by_service.get(dep).into_iter().flat_map(|b| b.keys()).filter(|fid| !overrides.contains_key(fid)) {
-        if let Some(inner) = idx.fibers.get(fid).and_then(Weak::upgrade) {
-          let fiber = Fiber { inner };
-          if fiber.provides_in_realm(dep, realm) {
-            live.entry(*fid).or_insert(fiber);
-            next_ids.push(*fid);
+struct CycleDfs<'a, 'b> {
+  reg: &'a ComponentRegistryInner,
+  start_id: u64,
+  overrides: &'a HashMap<u64, OverrideSpec<'b>>,
+  overlay: &'a HashMap<String, Vec<u64>>,
+  live: HashMap<u64, Fiber>,
+  path: Vec<u64>,
+  visited: HashSet<u64>,
+}
+impl<'a, 'b> CycleDfs<'a, 'b> {
+  fn new(reg: &'a ComponentRegistryInner, start_id: u64, overrides: &'a HashMap<u64, OverrideSpec<'b>>, overlay: &'a HashMap<String, Vec<u64>>) -> Self {
+    Self { reg, start_id, overrides, overlay, live: HashMap::new(), path: vec![start_id], visited: HashSet::from([start_id]) }
+  }
+  fn visit(&mut self, cur_id: u64) -> Option<Vec<String>> {
+    let (ctx, req_deps): (Context, Vec<String>) = if let Some(ov) = self.overrides.get(&cur_id) {
+      (ov.ctx.clone(), ov.inject.required_names().map(str::to_owned).collect())
+    } else {
+      let f = self.live.get(&cur_id)?;
+      (f.ctx(), read(&f.inner.data).inject.required_names().map(str::to_owned).collect())
+    };
+    for dep in req_deps.iter() {
+      let realm = ctx.realm_id(dep);
+      let mut next_ids: Vec<u64> = self.overlay.get(dep).into_iter().flatten().copied().filter(|oid| self.overrides[oid].provide.iter().any(|(p, r)| p == dep && *r == realm)).collect();
+      {
+        let idx = read(&self.reg.providers);
+        for fid in idx.by_service.get(dep).into_iter().flat_map(|b| b.keys()).filter(|fid| !self.overrides.contains_key(fid)) {
+          if let Some(inner) = idx.fibers.get(fid).and_then(Weak::upgrade) {
+            let fiber = Fiber { inner };
+            if fiber.provides_in_realm(dep, realm) {
+              self.live.entry(*fid).or_insert(fiber);
+              next_ids.push(*fid);
+            }
           }
         }
       }
-    }
-    next_ids.sort_unstable();
-    next_ids.dedup();
-    for next_id in next_ids {
-      if next_id == start_id {
-        return Some(path.iter().copied().chain([start_id]).map(|fid| overrides.get(&fid).map_or_else(|| live[&fid].name(), |o| o.name.clone())).collect());
-      }
-      if visited.insert(next_id) {
-        path.push(next_id);
-        if let Some(c) = cycle_dfs(reg, next_id, start_id, overrides, overlay, live, path, visited) {
-          return Some(c);
+      next_ids.sort_unstable();
+      next_ids.dedup();
+      for next_id in next_ids {
+        if next_id == self.start_id {
+          return Some(self.path.iter().copied().chain([self.start_id]).map(|fid| self.overrides.get(&fid).map_or_else(|| self.live[&fid].name(), |o| o.name.clone())).collect());
         }
-        path.pop();
+        if self.visited.insert(next_id) {
+          self.path.push(next_id);
+          if let Some(c) = self.visit(next_id) {
+            return Some(c);
+          }
+          self.path.pop();
+        }
       }
     }
+    None
   }
-  None
 }
 
 pub trait Plugin: Send + Sync + 'static {
@@ -365,7 +375,7 @@ impl ComponentRegistryInner {
       let spec = &overrides[&start_id];
       if spec.inject.has_required()
         && !spec.provide.is_empty()
-        && let Some(cycle) = cycle_dfs(self, start_id, start_id, overrides, overlay, &mut HashMap::new(), &mut vec![start_id], &mut HashSet::from([start_id]))
+        && let Some(cycle) = CycleDfs::new(self, start_id, overrides, overlay).visit(start_id)
       {
         return Err(CoreError::CircularDependency { component: Some(spec.name.clone()), cycle });
       }
