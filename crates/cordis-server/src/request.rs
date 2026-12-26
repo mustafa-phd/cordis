@@ -644,10 +644,11 @@ impl Request {
       IncomingBody::NativeStream(mut s) => {
         let mut acc = NativeChunkAcc::default();
         while let Some(c) = s.next().await {
-          acc.push(c?);
-          if lim.is_some_and(|max| acc.total > max) {
+          let chunk = c?;
+          if lim.is_some_and(|max| acc.total.saturating_add(chunk.len()) > max) {
             return Err(payload_too_large());
           }
+          acc.push(chunk);
         }
         Ok(acc.finish().map_or_else(Bytes::new, Bytes::from_owner))
       }

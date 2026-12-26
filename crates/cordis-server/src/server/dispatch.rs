@@ -549,74 +549,33 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   })
 }
 
-fn push_json_str(out: &mut ntex::util::BytesMut, s: &str) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  out.extend_from_slice(b"\"");
-  let bytes = s.as_bytes();
-  let mut start = 0usize;
-  for (i, &b) in bytes.iter().enumerate() {
-    let esc: Option<&[u8]> = match b {
-      b'"' => Some(b"\\\""),
-      b'\\' => Some(b"\\\\"),
-      0x08 => Some(b"\\b"),
-      0x0C => Some(b"\\f"),
-      b'\n' => Some(b"\\n"),
-      b'\r' => Some(b"\\r"),
-      b'\t' => Some(b"\\t"),
-      0x00..=0x1F => None,
-      _ => continue,
-    };
-    if start < i {
-      out.extend_from_slice(&bytes[start..i]);
-    }
-    if let Some(e) = esc {
-      out.extend_from_slice(e);
-    } else {
-      out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]);
-    }
-    start = i + 1;
-  }
-  if start < bytes.len() {
-    out.extend_from_slice(&bytes[start..]);
-  }
-  out.extend_from_slice(b"\"");
+#[derive(serde::Serialize)]
+struct ProblemDetailsBody<'a> {
+  #[serde(rename = "type")]
+  kind: &'static str,
+  title: &'static str,
+  status: u16,
+  detail: &'a str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  code: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct LegacyErrorBody<'a> {
+  status: u16,
+  message: &'a str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  code: Option<&'a str>,
 }
 
 fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&str>) -> (NativeBytes, ntex::http::header::HeaderValue) {
   const CT_PROBLEM: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("application/problem+json");
   const CT_JSON: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("application/json");
-  let mut out = ntex::util::BytesMut::with_capacity(96 + msg.len());
-  let mut status_buf = [0u8; 20];
-  let status_bytes = cordis_integrity::ascii::fmt_u64(u64::from(status), &mut status_buf);
-  let ct = match format {
-    ErrorFormat::ProblemDetails => {
-      out.extend_from_slice(b"{\"type\":\"about:blank\",\"title\":");
-      push_json_str(&mut out, default_status_message(status));
-      out.extend_from_slice(b",\"status\":");
-      out.extend_from_slice(status_bytes);
-      out.extend_from_slice(b",\"detail\":");
-      push_json_str(&mut out, msg);
-      if let Some(c) = code {
-        out.extend_from_slice(b",\"code\":");
-        push_json_str(&mut out, c);
-      }
-      out.extend_from_slice(b"}");
-      CT_PROBLEM
-    }
-    ErrorFormat::Legacy => {
-      out.extend_from_slice(b"{\"status\":");
-      out.extend_from_slice(status_bytes);
-      out.extend_from_slice(b",\"message\":");
-      push_json_str(&mut out, msg);
-      if let Some(c) = code {
-        out.extend_from_slice(b",\"code\":");
-        push_json_str(&mut out, c);
-      }
-      out.extend_from_slice(b"}");
-      CT_JSON
-    }
+  let (bytes, ct) = match format {
+    ErrorFormat::ProblemDetails => (serde_json::to_vec(&ProblemDetailsBody { kind: "about:blank", title: default_status_message(status), status, detail: msg, code }).unwrap_or_default(), CT_PROBLEM),
+    ErrorFormat::Legacy => (serde_json::to_vec(&LegacyErrorBody { status, message: msg, code }).unwrap_or_default(), CT_JSON),
   };
-  (out.freeze(), ct)
+  (NativeBytes::from(bytes), ct)
 }
 
 async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, mut err: ServerError, deadline: Option<tokio::time::Instant>) {
