@@ -1,12 +1,9 @@
 //! `#![no_std]` + `alloc` binary `postcard` framing, depth-bounded codec helpers,
 //! and core config value wire encoding shared by `cordis-package-wasm` and `cordis-package-sdk`.
-
 /// Structured log severity level for `cordis:plugin/host@1.0.0`.
 pub use services::logger::LogLevel as HostLogLevel;
-
 pub mod codec;
 pub mod config;
-
 macro_rules! wire_dto {
   ($(copy $name:ident { $($field:ident: $ty:ty),+ $(,)? };)+) => {
     $(#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub struct $name { $(pub $field: $ty,)+ })+
@@ -18,7 +15,6 @@ macro_rules! wire_dto {
     $(#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct $name { $(pub $field: $ty,)+ })+
   };
 }
-
 fn map_encode_err(err: codec::GuestError) -> postcard::Error {
   match err {
     codec::GuestError::Postcard(e) => e,
@@ -26,24 +22,20 @@ fn map_encode_err(err: codec::GuestError) -> postcard::Error {
     _ => postcard::Error::SerdeSerCustom,
   }
 }
-
 fn map_decode_err(err: codec::GuestError) -> postcard::Error {
   match err {
     codec::GuestError::Postcard(e) => e,
     _ => postcard::Error::DeserializeBadEncoding,
   }
 }
-
 fn encode_validated<T: serde::Serialize + ?Sized>(value: &T, valid: Result<(), &'static str>) -> Result<alloc::vec::Vec<u8>, codec::GuestError> {
   valid.map_err(|_| codec::GuestError::Postcard(postcard::Error::SerdeSerCustom))?;
   codec::encode(value)
 }
-
 fn decode_validated<T: serde::de::DeserializeOwned>(bytes: &[u8], validate: impl FnOnce(&T) -> Result<(), &'static str>) -> Result<T, codec::GuestError> {
   let value: T = codec::decode(bytes)?;
   validate(&value).map_err(|_| codec::GuestError::Postcard(postcard::Error::DeserializeBadEncoding))?;
   Ok(value)
 }
-
 pub mod fs;
 pub mod services;

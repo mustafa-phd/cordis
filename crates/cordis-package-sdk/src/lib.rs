@@ -6,6 +6,20 @@
 
 extern crate alloc;
 
+#[allow(unused_macros)]
+macro_rules! bail_if {
+  ($cond:expr) => {
+    if $cond {
+      return;
+    }
+  };
+  ($cond:expr, $ret:expr) => {
+    if $cond {
+      return $ret;
+    }
+  };
+}
+
 pub mod config;
 #[cfg(feature = "runtime")]
 mod host;
@@ -18,8 +32,6 @@ pub mod runtime;
 pub mod wasi_cloud;
 pub mod wasi_http;
 mod wasi_router;
-#[cfg(feature = "runtime")]
-mod wire;
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]

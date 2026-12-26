@@ -1,25 +1,13 @@
 use super::rpc::WasmRpcCallerContext;
 use cordis_http::{HttpError, RedirectAction, RedirectMode, RequestConfig, is_blocked_hostname_for_policy, is_blocked_ip_for_policy};
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 use url::Url;
-
-#[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "bridge-http"), allow(dead_code))]
-pub struct WasmHttpPolicy {
-  pub block_private_ips: bool,
-  pub allow_loopback: bool,
-  pub max_redirects: usize,
-  pub default_timeout_ms: u64,
-  pub max_timeout_ms: u64,
-}
-
-impl Default for WasmHttpPolicy {
-  fn default() -> Self {
-    Self { block_private_ips: true, allow_loopback: false, max_redirects: 5, default_timeout_ms: 10_000, max_timeout_ms: 60_000 }
+def_struct! {
+  #[derive(Debug, Clone)] #[cfg_attr(not(feature = "bridge-http"), allow(dead_code))] pub struct WasmHttpPolicy {
+    pub block_private_ips: bool, pub allow_loopback: bool, pub max_redirects: usize, pub default_timeout_ms: u64, pub max_timeout_ms: u64,
   }
 }
-
+impl_default!(WasmHttpPolicy => Self { block_private_ips: true, allow_loopback: false, max_redirects: 5, default_timeout_ms: 10_000, max_timeout_ms: 60_000 });
 #[cfg_attr(not(feature = "bridge-http"), allow(dead_code))]
 impl WasmHttpPolicy {
   opt_builders! {
@@ -29,7 +17,6 @@ impl WasmHttpPolicy {
     with_max_timeout_ms(ms: u64) => max_timeout_ms = ms;
   }
 }
-
 #[derive(Debug, Clone)]
 pub(crate) enum UrlPolicyError {
   InvalidScheme { kind: &'static str, scheme: String },
@@ -38,7 +25,6 @@ pub(crate) enum UrlPolicyError {
   HostDenied(String),
   BlockedAddress { kind: &'static str },
 }
-
 impl UrlPolicyError {
   pub(crate) fn into_message(self) -> String {
     match self {
@@ -50,40 +36,26 @@ impl UrlPolicyError {
     }
   }
 }
-
 fn is_blocked_host_for_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
   let trimmed = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
-  if trimmed.is_empty() {
-    return true;
-  }
-  if let Ok(ip) = trimmed.parse::<IpAddr>() {
-    return is_blocked_ip_for_policy(ip, allow_loopback, block_private_ips);
-  }
+  bail_if!(trimmed.is_empty(), true);
+  when!(let Ok(ip) = trimmed.parse::<IpAddr>() => return is_blocked_ip_for_policy(ip, allow_loopback, block_private_ips));
   is_blocked_hostname_for_policy(trimmed, allow_loopback, block_private_ips)
 }
-
 pub(crate) fn check_target_url_policy(url: &Url, caller: &WasmRpcCallerContext, policy: &WasmHttpPolicy, kind: &'static str) -> Result<(), UrlPolicyError> {
-  if url.scheme() != "http" && url.scheme() != "https" {
-    return Err(UrlPolicyError::InvalidScheme { kind, scheme: url.scheme().to_owned() });
-  }
-  if !url.username().is_empty() || url.password().is_some() {
-    return Err(UrlPolicyError::UserinfoNotAllowed { kind });
-  }
+  bail_if!(url.scheme() != "http" && url.scheme() != "https", Err(UrlPolicyError::InvalidScheme { kind, scheme: url.scheme().to_owned() }));
+  bail_if!(!url.username().is_empty() || url.password().is_some(), Err(UrlPolicyError::UserinfoNotAllowed { kind }));
   caller.check_outbound_host(url).map_err(UrlPolicyError::HostDenied)?;
   let host = url.host_str().ok_or(UrlPolicyError::MissingHost { kind })?;
-  if is_blocked_host_for_policy(host, policy.allow_loopback, policy.block_private_ips) {
-    return Err(UrlPolicyError::BlockedAddress { kind });
-  }
+  bail_if!(is_blocked_host_for_policy(host, policy.allow_loopback, policy.block_private_ips), Err(UrlPolicyError::BlockedAddress { kind }));
   Ok(())
 }
-
 #[cfg(feature = "bridge-http")]
 pub(crate) fn resolve_timeout_ms(policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext, requested: Option<u64>) -> u64 {
   let host_cap = policy.max_timeout_ms.min(caller.max_outbound_http_timeout_ms()).max(1);
   let default_ms = policy.default_timeout_ms.clamp(1, host_cap);
   requested.unwrap_or(default_ms).clamp(1, host_cap)
 }
-
 pub(crate) fn build_outbound_request_config(method: String, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>, timeout_ms: u64) -> RequestConfig {
   let mut cfg = RequestConfig::new()
     .method(method)
@@ -91,16 +63,11 @@ pub(crate) fn build_outbound_request_config(method: String, policy: &WasmHttpPol
     .block_private_ips(policy.block_private_ips)
     .allow_loopback(policy.allow_loopback)
     .timeout(timeout_ms);
-
-  let redirect_caller = Arc::clone(caller);
-  let redirect_policy = policy.clone();
+  let (redirect_caller, redirect_policy) = (Arc::clone(caller), policy.clone());
   cfg.on_redirect = Some(Arc::new(move |hop| {
-    let rc = Arc::clone(&redirect_caller);
-    let rp = redirect_policy.clone();
+    let (rc, rp) = (Arc::clone(&redirect_caller), redirect_policy.clone());
     Box::pin(async move {
-      if hop.hop > rp.max_redirects {
-        return Err(HttpError::config_error(format!("redirect limit exceeded ({})", rp.max_redirects)));
-      }
+      bail_if!(hop.hop > rp.max_redirects, Err(HttpError::config_error(format!("redirect limit exceeded ({})", rp.max_redirects))));
       check_target_url_policy(&hop.to, &rc, &rp, "redirect").map_err(|err| HttpError::config_error(err.into_message()))?;
       Ok(RedirectAction::default())
     })

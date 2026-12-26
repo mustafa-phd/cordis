@@ -1,21 +1,16 @@
 //! Structured logger RPC client (`service = "logger"`).
-
-use core::cell::Cell;
-
 use super::*;
 use crate::codec::DEFAULT_MAX_WIRE_PAYLOAD_BYTES;
 use crate::services::SERVICE_LOGGER;
 use crate::services::logger::{LogEntry, LogLevel};
-
+use core::cell::Cell;
 rpc_fns! { SERVICE_LOGGER; log(entry: &LogEntry) => "log", entry => (); }
-
 struct FieldsSeq<'a, I> {
   defaults: &'a [(String, String)],
   extra: Cell<Option<I>>,
   extra_len: usize,
   mismatch: &'a Cell<Option<&'static str>>,
 }
-
 impl<I, K, V> Serialize for FieldsSeq<'_, I>
 where
   I: Iterator<Item = (K, V)>,
@@ -48,15 +43,12 @@ where
     seq.end()
   }
 }
-
 fn payload_too_large(size: usize) -> String {
   crate::GuestError::PayloadTooLarge { size, limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }.to_string()
 }
-
 fn log_borrowed(level: LogLevel, target: &str, message: &str, defaults: &[(String, String)]) -> Result<(), String> {
   rpc_raw(SERVICE_LOGGER, "log", &(level, target, message, defaults)).map(|_| ())
 }
-
 fn log_with_extra<I, K, V>(level: LogLevel, target: &str, message: &str, defaults: &[(String, String)], extra_len: usize, iter: I) -> Result<(), String>
 where
   I: Iterator<Item = (K, V)>,
@@ -66,9 +58,7 @@ where
   let Some(total) = defaults.len().checked_add(extra_len) else {
     return Err(payload_too_large(usize::MAX));
   };
-  if total >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 {
-    return Err(payload_too_large(total.saturating_mul(2)));
-  }
+  bail_if!(total >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2, Err(payload_too_large(total.saturating_mul(2))));
   let mismatch = Cell::new(None);
   let fields = FieldsSeq { defaults, extra: Cell::new(Some(iter)), extra_len, mismatch: &mismatch };
   let res = rpc_raw(SERVICE_LOGGER, "log", &(level, target, message, fields)).map(|_| ());
@@ -77,14 +67,12 @@ where
   }
   res
 }
-
 macro_rules! logger_level_fns {
   ($($name:ident => $level:ident;)*) => {
     $(pub fn $name(target: impl AsRef<str>, message: impl AsRef<str>) -> Result<(), String> { log_borrowed(LogLevel::$level, target.as_ref(), message.as_ref(), &[]) })*
   };
 }
 logger_level_fns! { error => Error; warn => Warn; info => Info; debug => Debug; trace => Trace; }
-
 macro_rules! logger_methods {
   ($($name:ident / $with_name:ident => $level:ident;)*) => {
     $(
@@ -95,14 +83,12 @@ macro_rules! logger_methods {
     )*
   };
 }
-
 /// Scoped handle for the Cordis structured `logger` service with a bound target and default fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Logger {
   target: String,
   fields: Vec<(String, String)>,
 }
-
 impl Logger {
   pub fn new(target: impl Into<String>) -> Self {
     Self { target: target.into(), fields: Vec::new() }
@@ -139,9 +125,7 @@ impl Logger {
         let max_extra = (DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2).saturating_sub(self.fields.len());
         let mut extra = Vec::new();
         for item in iter {
-          if extra.len() >= max_extra {
-            return Err(payload_too_large(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1));
-          }
+          bail_if!(extra.len() >= max_extra, Err(payload_too_large(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1)));
           extra.push(item);
         }
         let extra_len = extra.len();

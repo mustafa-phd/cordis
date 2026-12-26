@@ -1,13 +1,12 @@
 use super::{decode_postcard_single_str_bounded, decode_rpc_borrowed, encode_rpc_bounded, encode_rpc_opt_bytes_bounded};
 use crate::WasmRpcService;
-use crate::wire::services::logger::LogEntry as LogRpcRequest;
-use crate::wire::services::variables::VariableListKeysResponse;
-use crate::wire::services::{SERVICE_ENV, SERVICE_LOGGER, SERVICE_VARIABLES};
-use std::collections::HashSet;
-use std::sync::Arc;
-
 pub use crate::stores::VariablesStore;
-
+use crate::{
+  wire::services::logger::LogEntry as LogRpcRequest,
+  wire::services::variables::VariableListKeysResponse,
+  wire::services::{SERVICE_ENV, SERVICE_LOGGER, SERVICE_VARIABLES},
+};
+use std::{collections::HashSet, sync::Arc};
 pub fn logger_rpc_service_with_sink<F>(sink: F) -> WasmRpcService
 where
   F: Fn(LogRpcRequest) + Send + Sync + 'static,
@@ -20,11 +19,10 @@ where
       "log" (entry: LogRpcRequest) -> {
         sink(entry);
         Ok::<_, String>(())
-      },
+      }
     }
   })
 }
-
 pub fn env_rpc_service_with_keys<F>(allow: HashSet<String>, reader: F) -> WasmRpcService
 where
   F: Fn(&str) -> Option<String> + Send + Sync + 'static,
@@ -36,9 +34,7 @@ where
   let mut sorted: Vec<String> = allow.iter().cloned().collect();
   sorted.sort();
   let sorted_keys: Arc<[String]> = sorted.into();
-  let use_linear = sorted_keys.len() <= 16;
-  let allow = Arc::new(allow);
-  let reader = Arc::new(reader);
+  let (use_linear, allow, reader) = (sorted_keys.len() <= 16, Arc::new(allow), Arc::new(reader));
   WasmRpcService::new_sync_borrowed_with_context(SERVICE_ENV, move |caller, method, payload| {
     let max_bytes = caller.max_payload_bytes();
     match method {
@@ -46,9 +42,7 @@ where
         let key = decode_postcard_single_str_bounded(payload, max_bytes)?;
         caller.check_env_key(key)?;
         let allowed = if use_linear { sorted_keys.iter().any(|k| k.len() == key.len() && k == key) } else { allow.contains(key) };
-        if !allowed {
-          return Err(format!("env key {key:?} is not in host allowlist"));
-        }
+        bail_if!(!allowed, Err(format!("env key {key:?} is not in host allowlist")));
         let value = reader(key);
         encode_rpc_opt_bytes_bounded(value.as_deref().map(str::as_bytes), max_bytes)
       }
@@ -61,7 +55,6 @@ where
     }
   })
 }
-
 pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
   WasmRpcService::new_sync_borrowed_with_context(SERVICE_VARIABLES, move |caller, method, payload| {
     let max_bytes = caller.max_payload_bytes();

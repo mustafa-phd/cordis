@@ -3,66 +3,39 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-
 #[path = "../../../../tests/common_temp_dir.rs"]
 mod common_temp_dir;
 pub use common_temp_dir::TempDir;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevTag {
   pub rev: u32,
 }
-
 pub fn build_plugin(rev: u32) -> Vec<u8> {
   build_static_plugin_wasm(&encode_postcard(&RevTag { rev }).unwrap(), &[])
 }
-
 #[path = "../../../../tests/common_wat.rs"]
 mod common_wat;
-
 #[allow(unused_imports)]
 pub use common_wat::{GUEST_LIFTS_AND_EXPORT_WAT, OK_EMPTY_BYTES_WAT, OK_UNIT_WAT, PluginSpec, REALLOC_WAT, build_static_plugin_wasm, compile_plugin, escape_wat_bytes, mem_mod_wat};
-
-// ---------------------------------------------------------------------------
-// Core plugins
-// ---------------------------------------------------------------------------
-
 pub fn build_service_calling_plugin_wasm(service_name: &str, method_name: &str, static_call_response: Option<&[u8]>) -> Vec<u8> {
   build_service_calling_plugin_wasm_with_payload(service_name, method_name, &[], static_call_response)
 }
-
 /// Builds a `cordis:plugin@1.0.0` component that calls `apply_service::apply` during `apply()`,
 /// traps with `unreachable` in `on-call` when payload starts with `b'T'`, and otherwise forwards
 /// `on-call` to `work_service`.
 pub fn build_prewarm_and_fault_probe_plugin_wasm(apply_service: &str, work_service: &str) -> Vec<u8> {
-  let defs = format!(
-    r#"(data (i32.const 64) "{}")
-    (data (i32.const 128) "apply")
-    (data (i32.const 192) "{}")"#,
-    escape_wat_bytes(apply_service.as_bytes()),
-    escape_wat_bytes(work_service.as_bytes()),
-  );
+  let defs =
+    format!(r#"(data (i32.const 64) "{}") (data (i32.const 128) "apply") (data (i32.const 192) "{}")"#, escape_wat_bytes(apply_service.as_bytes()), escape_wat_bytes(work_service.as_bytes()),);
   let apply = format!("(call $host_call (i32.const 64) (i32.const {}) (i32.const 128) (i32.const 5) (i32.const 2048) (i32.const 0) (i32.const 256)) (i32.const 256)", apply_service.len());
   let on_call = format!(
-    r#"(if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then
-        (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 84)) (then
-          (unreachable)
-        ))
-      ))
-      (call $host_call (i32.const 192) (i32.const {}) (local.get $meth_ptr) (local.get $meth_len) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256))
-      (i32.const 256)"#,
+    r#"(if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 84)) (then (unreachable) )) )) (call $host_call (i32.const 192) (i32.const {}) (local.get $meth_ptr) (local.get $meth_len) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256)) (i32.const 256)"#,
     work_service.len()
   );
   compile_plugin("build_prewarm_and_fault_probe_plugin_wasm", PluginSpec { pages: 2, host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() })
 }
-
 pub fn build_service_calling_plugin_wasm_with_payload(service_name: &str, method_name: &str, init_payload: &[u8], static_call_response: Option<&[u8]>) -> Vec<u8> {
-  let svc_hex = escape_wat_bytes(service_name.as_bytes());
-  let meth_hex = escape_wat_bytes(method_name.as_bytes());
-  let payload_hex = escape_wat_bytes(init_payload);
-  let pages = ((init_payload.len() + 4096) / 65536) + 2;
-  let bump_start = (2048 + init_payload.len() + 64).max(4096);
-
+  let (svc_hex, meth_hex, payload_hex) = (escape_wat_bytes(service_name.as_bytes()), escape_wat_bytes(method_name.as_bytes()), escape_wat_bytes(init_payload));
+  let (pages, bump_start) = (((init_payload.len() + 4096) / 65536) + 2, (2048 + init_payload.len() + 64).max(4096));
   let (call_data, call_body) = match static_call_response {
     Some(bytes) => (
       format!(r#"(data (i32.const 512) "{}")"#, escape_wat_bytes(bytes)),
@@ -72,13 +45,7 @@ pub fn build_service_calling_plugin_wasm_with_payload(service_name: &str, method
       (String::new(), "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (local.get $payload_ptr)) (i32.store (i32.const 264) (local.get $payload_len)) (i32.const 256)".to_owned())
     }
   };
-
-  let defs = format!(
-    r#"(data (i32.const 64) "{svc_hex}")
-    (data (i32.const 192) "{meth_hex}")
-    (data (i32.const 2048) "{payload_hex}")
-    {call_data}"#
-  );
+  let defs = format!(r#"(data (i32.const 64) "{svc_hex}") (data (i32.const 192) "{meth_hex}") (data (i32.const 2048) "{payload_hex}") {call_data}"#);
   let apply = format!(
     "(call $host_call (i32.const 64) (i32.const {}) (i32.const 192) (i32.const {}) (i32.const 2048) (i32.const {}) (i32.const 256)) (i32.const 256)",
     service_name.len(),
@@ -87,15 +54,9 @@ pub fn build_service_calling_plugin_wasm_with_payload(service_name: &str, method
   );
   compile_plugin("build_service_calling_plugin_wasm", PluginSpec { pages, bump_start, host_call: true, defs: &defs, apply: &apply, on_call: &call_body, ..Default::default() })
 }
-
-// ---------------------------------------------------------------------------
-// Event plugins
-// ---------------------------------------------------------------------------
-
 pub fn build_service_dispatch_plugin_wasm(service_name: &str) -> Vec<u8> {
   build_event_forwarding_plugin_wasm(service_name)
 }
-
 pub fn build_event_forwarding_plugin_wasm(service_name: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 64) "{}")"#, escape_wat_bytes(service_name.as_bytes()));
   let on_event = format!(
@@ -108,38 +69,25 @@ pub fn build_event_forwarding_plugin_wasm(service_name: &str) -> Vec<u8> {
   );
   compile_plugin("build_event_forwarding_plugin_wasm", PluginSpec { pages: 2, host_call: true, defs: &defs, on_event: &on_event, on_call: &on_call, ..Default::default() })
 }
-
 pub fn build_event_pubsub_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(recorder_service.as_bytes()));
   let apply = format!("(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) (i32.const 256)", topic.len());
   let on_event = format!(
-    r#"(if (i32.gt_u (local.get $ev_len) (i32.const 0)) (then
-        (if (i32.eq (i32.load8_u (local.get $ev_ptr)) (i32.const 33)) (then
-          (call $host_emit (i32.const 64) (i32.const {}) (local.get $payload_ptr) (local.get $payload_len) (i32.const 384))
-          (i32.store (i32.const 256) (i32.const 0))
-          (return (i32.const 256))
-        ))
-      ))
-      (call $host_call (i32.const 128) (i32.const {}) (local.get $ev_ptr) (local.get $ev_len) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256))
-      (i32.const 256)"#,
+    r#"(if (i32.gt_u (local.get $ev_len) (i32.const 0)) (then (if (i32.eq (i32.load8_u (local.get $ev_ptr)) (i32.const 33)) (then (call $host_emit (i32.const 64) (i32.const {}) (local.get $payload_ptr) (local.get $payload_len) (i32.const 384)) (i32.store (i32.const 256) (i32.const 0)) (return (i32.const 256)) )) )) (call $host_call (i32.const 128) (i32.const {}) (local.get $ev_ptr) (local.get $ev_len) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256)) (i32.const 256)"#,
     topic.len(),
     recorder_service.len()
   );
   compile_plugin("build_event_pubsub_plugin_wasm", PluginSpec { pages: 2, host_call: true, host_emit: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
 }
-
 pub fn build_event_emit_plugin_wasm(topic: &str) -> Vec<u8> {
   build_event_emit_plugin_wasm_with_payload(topic, &[])
 }
-
 pub fn build_event_emit_plugin_wasm_with_payload(topic: &str, payload: &[u8]) -> Vec<u8> {
-  let pages = ((payload.len() + 4096) / 65536) + 4;
-  let bump_start = (2048 + payload.len() + 64).max(4096);
+  let (pages, bump_start) = (((payload.len() + 4096) / 65536) + 4, (2048 + payload.len() + 64).max(4096));
   let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 2048) "{}")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(payload));
   let apply = format!("(call $host_emit (i32.const 64) (i32.const {}) (i32.const 2048) (i32.const {}) (i32.const 384)) {OK_UNIT_WAT}", topic.len(), payload.len());
   compile_plugin("build_event_emit_plugin_wasm_with_payload", PluginSpec { pages, bump_start, host_emit: true, defs: &defs, apply: &apply, ..Default::default() })
 }
-
 pub fn build_event_multi_subscribe_plugin_wasm(topic_prefix: &str, count: u32) -> Vec<u8> {
   let mut defs = String::new();
   let mut apply = String::new();
@@ -152,11 +100,9 @@ pub fn build_event_multi_subscribe_plugin_wasm(topic_prefix: &str, count: u32) -
     offset += t.len() + 4;
   }
   apply.push_str(OK_UNIT_WAT);
-  let pages = ((offset + 4096) / 65536) + 2;
-  let bump_start = (offset + 64).max(4096);
+  let (pages, bump_start) = (((offset + 4096) / 65536) + 2, (offset + 64).max(4096));
   compile_plugin("build_event_multi_subscribe_plugin_wasm", PluginSpec { pages, bump_start, host_sub: true, defs: &defs, apply: &apply, ..Default::default() })
 }
-
 pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}") (data (i32.const 192) "bounce")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(recorder_service.as_bytes()));
   let apply = format!("(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) (i32.const 256)", topic.len());
@@ -168,7 +114,6 @@ pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Ve
   );
   compile_plugin("build_event_bounce_plugin_wasm", PluginSpec { pages: 2, host_call: true, host_emit: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
 }
-
 #[cfg(feature = "bridge-timer")]
 pub fn build_timer_loop_plugin_wasm(topic: &str, recorder_service: &str, schedule_payload: &[u8]) -> Vec<u8> {
   let defs = format!(
@@ -194,40 +139,26 @@ pub fn build_timer_loop_plugin_wasm(topic: &str, recorder_service: &str, schedul
   );
   compile_plugin("build_timer_loop_plugin_wasm", PluginSpec { pages: 2, host_log: true, host_call: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
 }
-
 pub fn build_subscribed_conditional_trap_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 192) "{}") (data (i32.const 320) "record")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(recorder_service.as_bytes()));
   let apply = format!("(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) (i32.const 256)", topic.len());
   let on_event = format!(
-    r#"(if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then
-        (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 1)) (then (unreachable)))
-        (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 2)) (then (loop $spin (br $spin))))
-      ))
-      (call $host_call (i32.const 192) (i32.const {}) (i32.const 320) (i32.const 6) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256))
-      (i32.const 256)"#,
+    r#"(if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 1)) (then (unreachable))) (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 2)) (then (loop $spin (br $spin)))) )) (call $host_call (i32.const 192) (i32.const {}) (i32.const 320) (i32.const 6) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256)) (i32.const 256)"#,
     recorder_service.len()
   );
   compile_plugin("build_subscribed_conditional_trap_plugin_wasm", PluginSpec { pages: 2, host_call: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
 }
-
-// ---------------------------------------------------------------------------
-// Fault plugins
-// ---------------------------------------------------------------------------
-
 pub fn build_trapping_plugin_wasm() -> Vec<u8> {
   compile_plugin("build_trapping_plugin_wasm", PluginSpec { apply: "(unreachable)", on_event: "(unreachable)", on_call: "(unreachable)", ..Default::default() })
 }
-
 pub fn build_infinite_loop_plugin_wasm() -> Vec<u8> {
   let spin = "(loop $spin (br $spin)) (i32.const 256)";
   compile_plugin("build_infinite_loop_plugin_wasm", PluginSpec { apply: spin, on_event: spin, on_call: spin, ..Default::default() })
 }
-
 pub fn build_memory_bomb_plugin_wasm(pages_to_grow: u32) -> Vec<u8> {
   let apply = format!("(drop (memory.grow (i32.const {pages_to_grow}))) {OK_UNIT_WAT}");
   compile_plugin("build_memory_bomb_plugin_wasm", PluginSpec { apply: &apply, ..Default::default() })
 }
-
 pub fn build_spin_and_dispose_tracker_plugin_wasm(ready_service: &str, dispose_service: &str) -> Vec<u8> {
   let defs = format!(
     r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}") (data (i32.const 192) "ready") (data (i32.const 208) "disposed")"#,
@@ -239,7 +170,6 @@ pub fn build_spin_and_dispose_tracker_plugin_wasm(ready_service: &str, dispose_s
   let dispose = format!("(call $host_call (i32.const 128) (i32.const {}) (i32.const 208) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 320))", dispose_service.len());
   compile_plugin("build_spin_and_dispose_tracker_plugin_wasm", PluginSpec { pages: 2, host_call: true, defs: &defs, on_event: &on_event, dispose: &dispose, ..Default::default() })
 }
-
 pub fn build_gated_loop_plugin_wasm(gate_service: &str, dispose_service: &str, loop_iters: u32, reply_bytes: &[u8]) -> Vec<u8> {
   let defs = format!(
     r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}") (data (i32.const 192) "wait") (data (i32.const 208) "disposed") (data (i32.const 512) "{}")"#,
@@ -258,19 +188,15 @@ pub fn build_gated_loop_plugin_wasm(gate_service: &str, dispose_service: &str, l
   let dispose = format!("(call $host_call (i32.const 128) (i32.const {}) (i32.const 208) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 320))", dispose_service.len());
   compile_plugin("build_gated_loop_plugin_wasm", PluginSpec { pages: 2, host_call: true, defs: &defs, on_event: &on_event, on_call: &on_call, dispose: &dispose, ..Default::default() })
 }
-
 pub fn build_stack_overflow_plugin_wasm() -> Vec<u8> {
   let defs = "(func $recurse (param $n i32) (result i32) (i32.add (local.get $n) (call $recurse (i32.add (local.get $n) (i32.const 1)))))";
   let apply = format!("(drop (call $recurse (i32.const 1))) {OK_UNIT_WAT}");
   compile_plugin("build_stack_overflow_plugin_wasm", PluginSpec { defs, apply: &apply, ..Default::default() })
 }
-
 pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
   let mut defs = String::with_capacity(fn_count * 180);
   for i in 0..fn_count {
-    let next = (i + 1) % fn_count;
-    let mul = (i as u32).wrapping_mul(31).wrapping_add(7);
-    let add = (i as u32).wrapping_mul(17).wrapping_add(13);
+    let (next, mul, add) = ((i + 1) % fn_count, (i as u32).wrapping_mul(31).wrapping_add(7), (i as u32).wrapping_mul(17).wrapping_add(13));
     defs.push_str(&format!(
       "(func $f_{i} (param $x i32) (result i32) (local $acc i32) \
        (local.set $acc (i32.xor (i32.mul (local.get $x) (i32.const {mul})) (i32.const {add}))) \
@@ -281,20 +207,13 @@ pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
   let apply = format!("(drop (call $f_0 (local.get $cfg_len))) {OK_UNIT_WAT}");
   compile_plugin("build_heavy_compile_plugin_wasm", PluginSpec { defs: &defs, apply: &apply, ..Default::default() })
 }
-
 pub fn build_trapping_event_plugin_wasm() -> Vec<u8> {
   compile_plugin("build_trapping_event_plugin_wasm", PluginSpec { on_event: "(unreachable)", on_call: "(unreachable)", ..Default::default() })
 }
-
-// ---------------------------------------------------------------------------
-// E2E guest wasm32-wasip2 builder
-// ---------------------------------------------------------------------------
-
 static E2E_BUILD_LOCK: Mutex<()> = Mutex::new(());
 static HAS_WASM32_WASIP2: OnceLock<bool> = OnceLock::new();
 static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
 static E2E_WASM_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-
 pub fn has_wasm32_wasip2_target() -> bool {
   *HAS_WASM32_WASIP2.get_or_init(|| {
     if let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output()
@@ -313,7 +232,6 @@ pub fn has_wasm32_wasip2_target() -> bool {
     false
   })
 }
-
 pub fn compiled_e2e_guest_wasm() -> PathBuf {
   assert!(has_wasm32_wasip2_target(), "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. Install it with: `rustup target add wasm32-wasip2`");
   if let Some(path) = E2E_WASM_PATH.get() {
@@ -323,7 +241,6 @@ pub fn compiled_e2e_guest_wasm() -> PathBuf {
   if let Some(path) = E2E_WASM_PATH.get() {
     return path.clone();
   }
-
   let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("e2e_guest");
   let target_dir = guest_dir.join("target");
   let status = Command::new("cargo")
@@ -335,23 +252,15 @@ pub fn compiled_e2e_guest_wasm() -> PathBuf {
     .status()
     .expect("spawn cargo build for e2e_guest");
   assert!(status.success(), "failed to build e2e_guest for wasm32-wasip2: {status}");
-
   let wasm_path = target_dir.join("wasm32-wasip2").join("release").join("cordis_wasm_e2e_guest.wasm");
   assert!(wasm_path.exists(), "expected compiled e2e_guest wasm at {}", wasm_path.display());
-
   let _ = E2E_WASM_PATH.set(wasm_path.clone());
   wasm_path
 }
-
 #[allow(dead_code)]
 pub fn e2e_guest_wasm_bytes() -> &'static [u8] {
   E2E_WASM_BYTES.get_or_init(|| std::fs::read(compiled_e2e_guest_wasm()).expect("read compiled e2e_guest wasm"))
 }
-
-// ---------------------------------------------------------------------------
-// Shared TCP mock HTTP server helpers
-// ---------------------------------------------------------------------------
-
 #[allow(dead_code)]
 pub async fn spawn_tcp_server<F, Fut>(max_conns: usize, mut handler: F) -> (String, tokio::task::JoinHandle<()>)
 where
@@ -368,7 +277,6 @@ where
   });
   (authority, task)
 }
-
 #[allow(dead_code)]
 pub async fn spawn_tcp_server_concurrent<F, Fut>(max_conns: usize, mut handler: F) -> (String, tokio::task::JoinHandle<()>)
 where
@@ -389,7 +297,6 @@ where
   });
   (authority, task)
 }
-
 #[allow(dead_code)]
 pub async fn spawn_holding_tcp_server<F, Fut>(max_conns: Option<usize>, mut handler: F) -> (String, tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)
 where
@@ -419,7 +326,6 @@ where
   });
   (authority, rel_tx, task)
 }
-
 #[allow(dead_code)]
 pub async fn spawn_static_http_server(max_conns: usize, response: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -431,7 +337,6 @@ pub async fn spawn_static_http_server(max_conns: usize, response: &'static [u8])
   })
   .await
 }
-
 #[allow(dead_code)]
 pub async fn read_http_headers(sock: &mut tokio::net::TcpStream) -> (Vec<u8>, usize) {
   use tokio::io::AsyncReadExt;
@@ -447,7 +352,6 @@ pub async fn read_http_headers(sock: &mut tokio::net::TcpStream) -> (Vec<u8>, us
   };
   (raw, header_end)
 }
-
 /// Deterministically polls `fut` once on the current task, returning `Some(output)` if ready
 /// or `None` if `Poll::Pending` (with wakers/deadlines already registered).
 pub async fn poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F::Output> {
@@ -457,12 +361,9 @@ pub async fn poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F:
   })
   .await
 }
-
 #[path = "../../../../tests/common_async.rs"]
 mod common_async;
-
 pub use common_async::poll_until;
-
 /// Deterministically waits until `pred()` returns `true` by pinning `notify.notified()` and
 /// registering the waiter via `enable()` before checking the predicate, preventing lost wakeups.
 pub async fn wait_until<F>(notify: &tokio::sync::Notify, timeout: std::time::Duration, msg: &str, pred: F)
@@ -471,48 +372,38 @@ where
 {
   common_async::wait_notified_or_panic(notify, timeout, pred, msg).await;
 }
-
 pub async fn compile_bytes(
   loader: &cordis_package_wasm::WasmPluginLoader, name: impl Into<String>, bytes: Vec<u8>, opts: cordis_package_wasm::CompileOptions,
 ) -> Result<cordis_package_wasm::CompiledWasmPlugin, cordis_package_wasm::WasmHostError> {
   loader.compile(cordis_package_wasm::WasmSource::Bytes { name: name.into(), bytes }, opts).await.map(|o| o.expect("compile_bytes without skip_if_digest returns Some"))
 }
-
 pub async fn compile_file(
   loader: &cordis_package_wasm::WasmPluginLoader, path: impl Into<PathBuf>, opts: cordis_package_wasm::CompileOptions,
 ) -> Result<cordis_package_wasm::CompiledWasmPlugin, cordis_package_wasm::WasmHostError> {
   loader.compile(cordis_package_wasm::WasmSource::File(path.into()), opts).await.map(|o| o.expect("compile_file without skip_if_digest returns Some"))
 }
-
 pub fn opts_manifest(manifest: cordis_package_wasm::WasmPluginManifest) -> cordis_package_wasm::CompileOptions {
   cordis_package_wasm::CompileOptions { manifest: Some(manifest), ..cordis_package_wasm::CompileOptions::default() }
 }
-
 pub fn opts_envelope(envelope: cordis_package_wasm::WasmSignedEnvelope) -> cordis_package_wasm::CompileOptions {
   cordis_package_wasm::CompileOptions { envelope: Some(envelope), ..cordis_package_wasm::CompileOptions::default() }
 }
-
 pub fn comp_opts_manifest(manifest: cordis_package_wasm::WasmPluginManifest, observer: Option<cordis_package_wasm::WasmPluginObserver>) -> cordis_package_wasm::ComponentOptions {
   cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest), observer }
 }
-
 pub fn sign_manifest_inline(kp: &cordis_integrity::MlDsa65Keypair, wasm_bytes: &[u8], manifest: &cordis_package_wasm::WasmPluginManifest) -> cordis_package_wasm::WasmSignedEnvelope {
   cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), wasm_bytes, Some(manifest.name.clone()), Some(manifest)).unwrap()
 }
-
 pub fn default_loader() -> cordis_package_wasm::WasmPluginLoader {
   cordis_package_wasm::WasmPluginLoader::with_defaults().unwrap().with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
 }
-
 pub fn permissive_loader(limits: cordis_package_wasm::WasmResourceLimits) -> cordis_package_wasm::WasmPluginLoader {
   cordis_package_wasm::WasmPluginLoader::new(limits).unwrap().with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
 }
-
 pub fn with_inline_sig(kp: &cordis_integrity::MlDsa65Keypair, wasm: &[u8], manifest: cordis_package_wasm::WasmPluginManifest) -> cordis_package_wasm::WasmPluginManifest {
   let sig = sign_manifest_inline(kp, wasm, &manifest);
   manifest.with_signature(sig)
 }
-
 pub async fn mount_compiled(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, compiled: cordis_package_wasm::CompiledWasmPlugin, inject: cordis_core::Inject,
   manifest: Option<cordis_package_wasm::WasmPluginManifest>, cfg: cordis_package_wasm::WasmPluginConfig, observer: Option<cordis_package_wasm::WasmPluginObserver>,
@@ -524,7 +415,6 @@ pub async fn mount_compiled(
   let handle = obs.latest_handle().expect("handle recorded");
   (fiber, handle, obs)
 }
-
 #[cfg(any(feature = "bridges", feature = "bridge-server", feature = "bridge-http", feature = "bridge-ssr", feature = "bridge-timer"))]
 pub async fn rpc_call<Req: Serialize, Res: for<'de> Deserialize<'de>>(
   svc: &cordis_package_wasm::WasmRpcService, caller: &cordis_package_wasm::WasmRpcCallerContext, method: &str, req: &Req,
@@ -532,7 +422,6 @@ pub async fn rpc_call<Req: Serialize, Res: for<'de> Deserialize<'de>>(
   let bytes = svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await?;
   cordis_package_wasm::decode_postcard(&bytes).map_err(|e| e.to_string())
 }
-
 pub async fn mount_with_manifest(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, compiled: cordis_package_wasm::CompiledWasmPlugin, manifest: cordis_package_wasm::WasmPluginManifest,
   cfg: cordis_package_wasm::WasmPluginConfig, observer: Option<cordis_package_wasm::WasmPluginObserver>,
@@ -542,27 +431,22 @@ pub async fn mount_with_manifest(
   let snap = fiber.settle().await;
   (fiber, snap)
 }
-
 #[allow(dead_code)]
 pub fn trusted_loader(kp: &cordis_integrity::MlDsa65Keypair) -> cordis_package_wasm::WasmPluginLoader {
   cordis_package_wasm::WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone())
 }
-
 #[allow(dead_code)]
 pub fn standard_loader() -> cordis_package_wasm::WasmPluginLoader {
   cordis_package_wasm::WasmPluginLoader::with_profile(cordis_package_wasm::WasmResourceProfile::Standard).unwrap().with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
 }
-
 #[allow(dead_code)]
 pub fn sign_bytes(kp: &cordis_integrity::MlDsa65Keypair, wasm: &[u8], name: Option<&str>) -> cordis_package_wasm::WasmSignedEnvelope {
   cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), wasm, name.map(str::to_owned), None).unwrap()
 }
-
 #[allow(dead_code)]
 pub fn write_sidecar_sig(wasm_path: &Path, env: &cordis_package_wasm::WasmSignedEnvelope) {
   std::fs::write(cordis_package_wasm::wasm_signature_sidecar_path(wasm_path), cordis_package_wasm::encode_wasm_envelope(env).unwrap()).unwrap();
 }
-
 #[allow(dead_code)]
 pub async fn mount_active(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: cordis_core::Inject, manifest: Option<cordis_package_wasm::WasmPluginManifest>,
@@ -572,7 +456,6 @@ pub async fn mount_active(
   let compiled = compile_bytes(loader, name, wasm, c_opts).await.unwrap();
   mount_compiled(ctx, loader, compiled, inject, manifest, cordis_package_wasm::WasmPluginConfig::empty(), observer).await
 }
-
 #[allow(dead_code)]
 pub async fn mount_settle(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: cordis_core::Inject, manifest: Option<cordis_package_wasm::WasmPluginManifest>,
@@ -585,7 +468,6 @@ pub async fn mount_settle(
   let snap = fiber.settle().await;
   (fiber, snap)
 }
-
 #[allow(dead_code)]
 pub async fn mount_loaded(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, wasm: Vec<u8>,
@@ -597,29 +479,20 @@ pub async fn mount_loaded(
   let handle = obs.latest_handle().expect("WasmPluginHandle registered");
   Ok((fiber, handle))
 }
-
 #[allow(dead_code)]
 pub fn rpc_dec<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
   cordis_package_wasm::decode_postcard(bytes).map_err(|e| e.to_string())
 }
-
 #[allow(dead_code)]
 pub fn rpc_ok<T: Serialize>(val: &T) -> Result<Vec<u8>, String> {
   encode_postcard(val).map_err(|e| e.to_string())
 }
-
 pub(crate) use crate::common_cfg_val::cfg_val;
-
-// ---------------------------------------------------------------------------
-// Parameterized WASI HTTP 0.2.0 component WAT builder
-// ---------------------------------------------------------------------------
-
 #[cfg(feature = "wasi-http")]
 #[allow(dead_code)]
 pub fn outbound_loader(limits: cordis_package_wasm::WasmResourceLimits, allowed_hosts: impl IntoIterator<Item = impl AsRef<str>>) -> cordis_package_wasm::WasmPluginLoader {
   permissive_loader(limits).with_allowed_outbound_hosts(allowed_hosts).expect("allow host").with_allow_loopback_http(true)
 }
-
 #[cfg(feature = "wasi-http")]
 #[allow(dead_code)]
 pub fn wasi_get_request(authority: &str, path: &str) -> cordis_package_wasm::WasiHttpIncomingRequestData {
@@ -632,7 +505,6 @@ pub fn wasi_get_request(authority: &str, path: &str) -> cordis_package_wasm::Was
     body: Vec::new(),
   }
 }
-
 #[cfg(feature = "wasi-http")]
 #[allow(dead_code)]
 pub fn wasi_streaming_request(
@@ -649,15 +521,12 @@ pub fn wasi_streaming_request(
     between_bytes_timeout,
   }
 }
-
 #[cfg(feature = "wasi-http")]
 #[allow(unused_imports)]
 pub use common_wat::{WASI_HTTP_TYPES_IMPORT_DECL, WasiHttpWatSpec, build_wasi_http_responder_wasm, compile_wasi_http_component};
-
 #[cfg(feature = "wasi-cloud")]
 #[allow(unused_imports)]
 pub use common_wat::{WASI_LOGGING_IMPORT_DECL, WasiKvWatSpec, compile_wasi_kv_component};
-
 /// Shared `wasi:filesystem/types@0.2.0` + `wasi:filesystem/preopens@0.2.0` component import
 /// boilerplate exporting `$ft` (`open-at` + `read` or `read-via-stream`), `$d` (`descriptor`),
 /// and `$fp` (`get-directories`).
@@ -665,37 +534,13 @@ pub use common_wat::{WASI_LOGGING_IMPORT_DECL, WasiKvWatSpec, compile_wasi_kv_co
 pub fn wasi_fs_imports_wat(with_read_stream: bool) -> String {
   let (stream_alias, read_method) = if with_read_stream {
     (
-      r#"(alias outer 1 $input-stream (type $is-outer))
-    (export "input-stream" (type $is (eq $is-outer)))"#,
+      r#"(alias outer 1 $input-stream (type $is-outer)) (export "input-stream" (type $is (eq $is-outer)))"#,
       r#"(export "[method]descriptor.read-via-stream" (func (param "self" $bdesc) (param "offset" $filesize) (result (result (own $is) (error $error-code)))))"#,
     )
   } else {
     ("", r#"(export "[method]descriptor.read" (func (param "self" $bdesc) (param "length" $filesize) (param "offset" $filesize) (result (result (tuple (list u8) bool) (error $error-code)))))"#)
   };
   format!(
-    r#"
-  (import "wasi:filesystem/types@0.2.0" (instance $ft
-    {stream_alias}
-    (export "descriptor" (type $descriptor (sub resource)))
-    (type $filesize' u64) (export "filesize" (type $filesize (eq $filesize')))
-    (type $path-flags' (flags "symlink-follow")) (export "path-flags" (type $path-flags (eq $path-flags')))
-    (type $open-flags' (flags "create" "directory" "exclusive" "truncate")) (export "open-flags" (type $open-flags (eq $open-flags')))
-    (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
-    (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
-    (type $error-code' (enum
-      "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
-      "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
-      "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
-      "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
-      "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
-      "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
-    (export "error-code" (type $error-code (eq $error-code')))
-    (type $bdesc (borrow $descriptor)) (type $odesc (own $descriptor))
-    (export "[method]descriptor.open-at" (func (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string) (param "open-flags" $open-flags) (param "flags" $descriptor-flags) (result (result $odesc (error $error-code)))))
-    {read_method}
-  ))
-  (alias export $ft "descriptor" (type $d))
-  (type $od (own $d)) (type $pe (tuple $od string))
-  (import "wasi:filesystem/preopens@0.2.0" (instance $fp (export "get-directories" (func (result (list $pe))))))"#
+    r#"(import "wasi:filesystem/types@0.2.0" (instance $ft {stream_alias} (export "descriptor" (type $descriptor (sub resource))) (type $filesize' u64) (export "filesize" (type $filesize (eq $filesize'))) (type $path-flags' (flags "symlink-follow")) (export "path-flags" (type $path-flags (eq $path-flags'))) (type $open-flags' (flags "create" "directory" "exclusive" "truncate")) (export "open-flags" (type $open-flags (eq $open-flags'))) (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory")) (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags'))) (type $error-code' (enum "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist" "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io" "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device" "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory" "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow" "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device")) (export "error-code" (type $error-code (eq $error-code'))) (type $bdesc (borrow $descriptor)) (type $odesc (own $descriptor)) (export "[method]descriptor.open-at" (func (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string) (param "open-flags" $open-flags) (param "flags" $descriptor-flags) (result (result $odesc (error $error-code))))) {read_method} )) (alias export $ft "descriptor" (type $d)) (type $od (own $d)) (type $pe (tuple $od string)) (import "wasi:filesystem/preopens@0.2.0" (instance $fp (export "get-directories" (func (result (list $pe))))))"#
   )
 }

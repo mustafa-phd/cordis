@@ -1,20 +1,17 @@
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
-
-#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
-#[path = "../../../tests/common_cfg_val.rs"]
-pub(crate) mod common_cfg_val;
-
-#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
-#[path = "suite/common.rs"]
-mod common;
-
 #[cfg(feature = "host")]
 #[path = "suite/abi_manifest_and_signatures.rs"]
 mod abi_manifest_and_signatures;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/bridges_and_e2e.rs"]
 mod bridges_and_e2e;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "suite/common.rs"]
+mod common;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "../../../tests/common_cfg_val.rs"]
+pub(crate) mod common_cfg_val;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/runtime_and_loader.rs"]
 mod runtime_and_loader;
@@ -27,26 +24,21 @@ mod wasi_cloud;
 #[cfg(all(feature = "host", feature = "wasi-http", not(target_arch = "wasm32")))]
 #[path = "suite/wasi_http_proxy.rs"]
 mod wasi_http_proxy;
-
 mod wire_roundtrips {
   use cordis_package_wasm::wire::HostLogLevel;
   use cordis_package_wasm::wire::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, decode_bounded, decode_bounded_with_depth, encode, encode_bounded};
   use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, WireConfigValue};
-
   #[test]
   fn wire_codec_enforces_bounds_and_rejects_trailing_bytes() {
     let payload = vec![0xABu8; 32];
     let bytes = encode_bounded(&payload, 64).unwrap();
     assert_eq!(decode_bounded::<Vec<u8>>(&bytes, 64).unwrap(), payload);
-
     assert!(matches!(encode_bounded(&payload, 8), Err(GuestError::PayloadTooLarge { limit: 8, .. })));
     assert!(matches!(decode_bounded::<Vec<u8>>(&bytes, 8), Err(GuestError::PayloadTooLarge { limit: 8, .. })));
-
     let mut with_trailing = bytes;
     with_trailing.push(0x00);
     assert_eq!(decode::<Vec<u8>>(&with_trailing), Err(GuestError::TrailingBytes { remaining: 1 }));
   }
-
   #[test]
   fn wire_config_schema_and_values_round_trip() {
     assert_eq!(ConfigFieldType::parse("str"), Some(ConfigFieldType::String));
@@ -59,7 +51,6 @@ mod wire_roundtrips {
     assert_eq!(ConfigFieldType::parse("any"), Some(ConfigFieldType::Any));
     assert_eq!(ConfigFieldType::parse("unknown"), None);
     assert_eq!(ConfigFieldType::Number.as_str(), "number");
-
     let mut schema = ConfigSchema::new().with_strict(true).with_field("endpoint", ConfigFieldType::String, true);
     schema.fields.insert("api_key".to_owned(), ConfigFieldSchema::required(ConfigFieldType::String).with_secret(true).with_default(WireConfigValue::String("dev-key".to_owned())));
     schema.fields.insert(
@@ -70,13 +61,11 @@ mod wire_roundtrips {
         ("tags".to_owned(), WireConfigValue::Array(vec![WireConfigValue::Bool(true), WireConfigValue::Null])),
       ])),
     );
-
     let encoded = encode(&schema).unwrap();
     let decoded: ConfigSchema = decode(&encoded).unwrap();
     assert_eq!(decoded, schema);
     assert!(decoded.fields["api_key"].secret);
     assert_eq!(decoded.fields["api_key"].default, Some(WireConfigValue::String("dev-key".to_owned())));
-
     for lvl in [HostLogLevel::Trace, HostLogLevel::Debug, HostLogLevel::Info, HostLogLevel::Warn, HostLogLevel::Error] {
       assert_eq!(decode::<HostLogLevel>(&encode(&lvl).unwrap()).unwrap(), lvl);
     }
@@ -86,7 +75,6 @@ mod wire_roundtrips {
       assert_eq!(host_lvl, HostLogLevel::Info);
     }
   }
-
   #[test]
   fn wire_codec_decode_bounded_enforces_depth_size_and_trailing_limits() {
     fn nested_wire_value(depth: usize) -> WireConfigValue {
@@ -96,34 +84,26 @@ mod wire_roundtrips {
       }
       val
     }
-
     let shallow = nested_wire_value(2);
     let shallow_bytes = encode_bounded(&shallow, 256).unwrap();
     assert_eq!(decode_bounded_with_depth::<WireConfigValue>(&shallow_bytes, 256, 16).unwrap(), shallow);
-
     let too_deep = nested_wire_value(8);
     let too_deep_bytes = encode_bounded(&too_deep, 1024).unwrap();
     assert_eq!(decode_bounded_with_depth::<WireConfigValue>(&too_deep_bytes, 1024, 4), Err(GuestError::DepthExceeded { max: 4 }));
-
     let default_overflow = nested_wire_value(DEFAULT_MAX_WIRE_DEPTH + 4);
     let default_overflow_bytes = encode(&default_overflow).unwrap();
     assert_eq!(decode_bounded::<WireConfigValue>(&default_overflow_bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES), Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH }));
-
     assert_eq!(decode_bounded::<WireConfigValue>(&shallow_bytes, 2), Err(GuestError::PayloadTooLarge { size: shallow_bytes.len(), limit: 2 }));
-
     let mut with_trailing = shallow_bytes;
     with_trailing.extend_from_slice(&[0xDE, 0xAD]);
     assert_eq!(decode_bounded::<WireConfigValue>(&with_trailing, 256), Err(GuestError::TrailingBytes { remaining: 2 }));
   }
-
   #[cfg(feature = "host")]
   #[test]
   fn abi_decode_postcard_enforces_size_and_depth_bounds() {
     use cordis_package_wasm::{WasmHostError, decode_postcard};
-
     let oversized = vec![0u8; 4 * 1024 * 1024 + 1];
     assert!(matches!(decode_postcard::<Vec<u8>>(&oversized), Err(WasmHostError::PayloadTooLarge { .. })));
-
     let mut deep = WireConfigValue::Null;
     for _ in 0..140 {
       deep = WireConfigValue::Array(vec![deep]);
@@ -132,24 +112,19 @@ mod wire_roundtrips {
     assert!(matches!(decode_postcard::<WireConfigValue>(&deep_bytes), Err(WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding))));
   }
 }
-
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 mod doc_sync {
+  use cordis_package_wasm::{WasmPluginLoader, WasmWasiPolicy, WasmWasiStdioMode};
   use std::fs;
   use std::path::Path;
-
-  use cordis_package_wasm::{WasmPluginLoader, WasmWasiPolicy, WasmWasiStdioMode};
-
   fn normalize_wit_lines(src: &str) -> Vec<&str> {
     src.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("//")).collect()
   }
-
   fn extract_wit_block(markdown: &str) -> String {
     let mut lines = markdown.lines();
     assert!(lines.any(|line| line.trim() == "```wit"), "missing ```wit code block in guide");
     lines.take_while(|line| line.trim() != "```").collect::<Vec<_>>().join("\n")
   }
-
   fn parse_cargo_features(cargo_toml: &str) -> (String, Vec<String>) {
     let mut in_features = false;
     let mut default_line = String::new();
@@ -174,25 +149,15 @@ mod doc_sync {
     }
     (default_line, features)
   }
-
   #[test]
   fn wasm_docs_stay_synced_with_live_wit_policy_and_features() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = crate_dir.join("../..");
-
-    let wit = fs::read_to_string(crate_dir.join("wit/plugin.wit")).expect("read wit/plugin.wit");
-    let cargo_toml = fs::read_to_string(crate_dir.join("Cargo.toml")).expect("read Cargo.toml");
-    let readme = fs::read_to_string(crate_dir.join("README.md")).expect("read crate README.md");
+    let (workspace_root, wit) = (crate_dir.join("../.."), fs::read_to_string(crate_dir.join("wit/plugin.wit")).expect("read wit/plugin.wit"));
+    let (cargo_toml, readme) = (fs::read_to_string(crate_dir.join("Cargo.toml")).expect("read Cargo.toml"), fs::read_to_string(crate_dir.join("README.md")).expect("read crate README.md"));
     let guide = fs::read_to_string(workspace_root.join("docs/guide/advanced/rust-wasm-plugins.md")).expect("read rust-wasm-plugins.md");
-
-    // 1. WIT code block in the guide matches canonical wit/plugin.wit signatures.
     let guide_wit = extract_wit_block(&guide);
     assert_eq!(normalize_wit_lines(&guide_wit), normalize_wit_lines(&wit), "WIT code block in docs/guide/advanced/rust-wasm-plugins.md drifted from wit/plugin.wit");
-
-    // 2. WasmPluginLoader defaults to WasmWasiPolicy::bounded_logger(), with new() for dropping stdio.
-    let loader = WasmPluginLoader::with_defaults().expect("create default WasmPluginLoader");
-    let bounded = WasmWasiPolicy::bounded_logger();
-    let drop_stdio = WasmWasiPolicy::new();
+    let (loader, bounded, drop_stdio) = (WasmPluginLoader::with_defaults().expect("create default WasmPluginLoader"), WasmWasiPolicy::bounded_logger(), WasmWasiPolicy::new());
     let active = loader.wasi_policy();
     assert_eq!(active.stdio_mode, bounded.stdio_mode);
     assert_eq!(bounded.stdio_mode, WasmWasiStdioMode::BoundedLogger);
@@ -203,26 +168,19 @@ mod doc_sync {
     assert!(!drop_stdio.effective_allow_stdout() && !drop_stdio.effective_allow_stderr());
     assert!(guide.contains("WasmWasiPolicy::bounded_logger()"), "guide must document WasmWasiPolicy::bounded_logger()");
     assert!(guide.contains("WasmWasiPolicy::new()"), "guide must document WasmWasiPolicy::new()");
-
-    // 3. Crate README matches live WIT package version, interfaces, and Cargo.toml features.
     let wit_pkg = wit.lines().map(str::trim).find_map(|line| line.strip_prefix("package ").and_then(|rest| rest.strip_suffix(';'))).expect("package header in wit/plugin.wit");
     assert!(readme.contains(wit_pkg), "README.md must reference live WIT package {wit_pkg}");
     assert!(readme.contains("`host`") && readme.contains("`guest`"), "README.md must document host and guest interfaces");
-
     let (default_feature_line, features) = parse_cargo_features(&cargo_toml);
     assert!(!features.is_empty(), "expected at least one Cargo feature in Cargo.toml");
     assert!(readme.contains(&default_feature_line), "README.md must document live default feature set `{default_feature_line}`");
     for feature in &features {
       assert!(readme.contains(&format!("`{feature}`")), "README.md must document Cargo feature `{feature}`");
     }
-
-    // 4. Removed / nonexistent symbols must not reappear in docs.
     for forbidden in ["WasmWasiPolicy::Minimal", "TestHarness", "cordis:plugin@0.1.0", "feature = \"ntex\""] {
       assert!(!guide.contains(forbidden), "docs/guide/advanced/rust-wasm-plugins.md contains removed token `{forbidden}`");
       assert!(!readme.contains(forbidden), "crates/cordis-package-wasm/README.md contains removed token `{forbidden}`");
     }
-
-    // 5. wit/wire-format.md documents all chunked fs RPCs and inbound/duplex server streaming RPCs.
     let wire_format = fs::read_to_string(crate_dir.join("wit/wire-format.md")).expect("read wit/wire-format.md");
     for rpc in [
       "read_file_range", "write_stream_open", "write_stream_chunk", "write_stream_finish", "write_stream_abort", "register_inbound_streaming_route", "register_duplex_streaming_route",

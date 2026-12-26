@@ -1,5 +1,4 @@
 //! Consolidated host bridge, AOT/trust-ceiling, and `cordis:plugin@1.0.0` byte-bus E2E tests.
-
 #[cfg(any(feature = "bridges", feature = "bridge-server", feature = "bridge-http", feature = "bridge-ssr", feature = "bridge-timer"))]
 use crate::common::rpc_call;
 use crate::common::{
@@ -41,54 +40,45 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct E2eConfig {
   service_name: String,
   subscribe_topic: String,
   greeting: String,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct EchoRequest {
   text: String,
   count: u32,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct EchoResponse {
   message: String,
   count: u32,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProxyCallRequest {
   service: String,
   method: String,
   payload: Vec<u8>,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EmitRequest {
   topic: String,
   payload: Vec<u8>,
 }
-
 fn guest_wasm_bytes() -> &'static [u8] {
   common::e2e_guest_wasm_bytes()
 }
-
 async fn mount_plugin(ctx: &Context, loader: &WasmPluginLoader, compiled: CompiledWasmPlugin, manifest: Option<WasmPluginManifest>, inject: Inject) -> (Fiber, WasmPluginHandle, WasmPluginObserver) {
   common::mount_compiled(ctx, loader, compiled, inject, manifest, WasmPluginConfig::empty(), None).await
 }
-
 async fn mount_e2e(
   ctx: &Context, loader: &WasmPluginLoader, name: &str, compile_opts: CompileOptions, inject: Inject, manifest: Option<WasmPluginManifest>, cfg: E2eConfig,
 ) -> (Fiber, WasmPluginHandle, WasmPluginObserver) {
   let compiled = compile_bytes(loader, name, guest_wasm_bytes().to_vec(), compile_opts).await.unwrap();
   common::mount_compiled(ctx, loader, compiled, inject, manifest, WasmPluginConfig::from_value(&cfg).unwrap(), None).await
 }
-
 fn build_rpc_caller_plugin_wasm(service: &str, method: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 192) "{}")"#, escape_wat_bytes(service.as_bytes()), escape_wat_bytes(method.as_bytes()));
   let on_call = format!(
@@ -98,22 +88,15 @@ fn build_rpc_caller_plugin_wasm(service: &str, method: &str) -> Vec<u8> {
   );
   compile_plugin("rpc caller", PluginSpec { host_call: true, defs: &defs, on_call: &on_call, ..Default::default() })
 }
-
 fn build_event_emitter_plugin_wasm(topic: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 64) "{}")"#, escape_wat_bytes(topic.as_bytes()));
   let on_call = format!(
-    r#"(call $host_emit (i32.const 64) (i32.const {len}) (i32.const 0) (i32.const 0) (i32.const 512))
-      (if (i32.eq (i32.load8_u (i32.const 512)) (i32.const 0)) (then
-        (i32.store (i32.const 600) (i32.const 0)) (i32.store (i32.const 604) (i32.const 0)) (i32.store (i32.const 608) (i32.const 0)) (return (i32.const 600))
-      ))
-      (i32.const 512)"#,
+    r#"(call $host_emit (i32.const 64) (i32.const {len}) (i32.const 0) (i32.const 0) (i32.const 512)) (if (i32.eq (i32.load8_u (i32.const 512)) (i32.const 0)) (then (i32.store (i32.const 600) (i32.const 0)) (i32.store (i32.const 604) (i32.const 0)) (i32.store (i32.const 608) (i32.const 0)) (return (i32.const 600)) )) (i32.const 512)"#,
     len = topic.len(),
   );
   compile_plugin("event emitter", PluginSpec { host_emit: true, defs: &defs, on_call: &on_call, ..Default::default() })
 }
-
 type KvStoreMap = BTreeMap<(String, String), Vec<u8>>;
-
 fn build_kv_rpc_service(store: Arc<Mutex<KvStoreMap>>, call_counter: Option<Arc<AtomicUsize>>) -> Arc<WasmRpcService> {
   Arc::new(WasmRpcService::new_sync_with_context(SERVICE_KV, move |_caller, method, payload| {
     if let Some(counter) = &call_counter {
@@ -164,29 +147,19 @@ fn build_kv_rpc_service(store: Arc<Mutex<KvStoreMap>>, call_counter: Option<Arc<
     }
   }))
 }
-
 async fn guest_kv_call<Req: Serialize, Res: for<'de> Deserialize<'de>>(handle: &WasmPluginHandle, svc_name: &str, method: &str, req: &Req) -> Res {
   let proxy_req = ProxyCallRequest { service: SERVICE_KV.into(), method: method.into(), payload: encode_postcard(req).unwrap() };
   let raw = handle.call_service_bytes(svc_name, "proxy_call", &encode_postcard(&proxy_req).unwrap()).await.unwrap();
   decode_postcard(&raw).unwrap()
 }
-
-// ---------------------------------------------------------------------------
-// 1. Trust ceilings, manifestless strict enforcement, wire types, affinity
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn trust_ceilings_and_manifestless_strict_enforcement() {
-  // Detached & sidecar signed manifests preserve TrustGatedPassthrough capabilities.
   let kp = MlDsa65Keypair::generate().unwrap();
   let mut trust = TrustStore::new();
-  let key_id = trust.insert(kp.public_key().clone()).unwrap();
-  let svc_name = "trusted_backend";
-  let wasm = build_rpc_caller_plugin_wasm(svc_name, "ping");
-  let manifest = WasmPluginManifest::new("signed-plugin").with_inject([svc_name]).with_allowed_events(["evt:ok"]);
+  let (key_id, svc_name) = (trust.insert(kp.public_key().clone()).unwrap(), "trusted_backend");
+  let (wasm, manifest) = (build_rpc_caller_plugin_wasm(svc_name, "ping"), WasmPluginManifest::new("signed-plugin").with_inject([svc_name]).with_allowed_events(["evt:ok"]));
   let bound_env = sign_wasm_artifact(kp.secret_key(), &wasm, Some(manifest.name.clone()), Some(&manifest)).unwrap();
   assert!(bound_env.body.manifest_digest.is_some());
-
   let loader = WasmPluginLoader::with_defaults()
     .unwrap()
     .with_trust_store(trust)
@@ -194,14 +167,12 @@ async fn trust_ceilings_and_manifestless_strict_enforcement() {
     .with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback: WasmCapabilitySet::default() });
   let ctx = Context::new();
   let _disp = ctx.provide_named(svc_name, Arc::new(WasmRpcService::new(svc_name, |_m, _p| Box::pin(async { Ok(b"pong".to_vec()) })))).unwrap();
-
   let compiled_detached =
     compile_bytes(&loader, &manifest.name, wasm.clone(), CompileOptions { envelope: Some(bound_env.clone()), manifest: Some(manifest.clone()), skip_if_digest: None }).await.unwrap();
   assert_eq!(compiled_detached.signer_key_id(), Some(key_id));
   let (f_det, h_det, _) = mount_plugin(&ctx, &loader, compiled_detached, Some(manifest.clone()), Inject::from_names([svc_name])).await;
   assert_eq!(h_det.call_service("self", "run", Vec::new()).await.unwrap(), b"pong");
   f_det.dispose().await.unwrap();
-
   let dir = TempDir::new("sidecar-trust-gated");
   let wasm_path = dir.join("signed-plugin.wasm");
   std::fs::write(&wasm_path, &wasm).unwrap();
@@ -211,24 +182,18 @@ async fn trust_ceilings_and_manifestless_strict_enforcement() {
   let (f_side, h_side, _) = mount_plugin(&ctx, &loader, compiled_sidecar, Some(manifest), Inject::from_names([svc_name])).await;
   assert_eq!(h_side.call_service("self", "run", Vec::new()).await.unwrap(), b"pong");
   f_side.dispose().await.unwrap();
-
-  // Manifest-less plugin receives PerPlugin capability ceiling (listed allowed, unlisted denied).
   let topic = "evt:per_plugin_ok";
-  let emit_wasm = build_event_emitter_plugin_wasm(topic);
-  let ceilings = HashMap::from([("allowed-plugin".to_owned(), WasmCapabilitySet::default().with_allowed_events([topic]))]);
+  let (emit_wasm, ceilings) = (build_event_emitter_plugin_wasm(topic), HashMap::from([("allowed-plugin".to_owned(), WasmCapabilitySet::default().with_allowed_events([topic]))]));
   let per_plugin_loader = default_loader().with_capability_ceiling(WasmCapabilityCeilingPolicy::PerPlugin { default: WasmCapabilitySet::default(), ceilings: Arc::new(ceilings) });
   let c_ok = compile_bytes(&per_plugin_loader, "allowed-plugin", emit_wasm.clone(), CompileOptions::default()).await.unwrap();
   let (fa, ha, _) = mount_plugin(&ctx, &per_plugin_loader, c_ok, None, Inject::default()).await;
   assert!(ha.call_service("self", "emit", Vec::new()).await.unwrap().is_empty());
   fa.dispose().await.unwrap();
-
   let c_deny = compile_bytes(&per_plugin_loader, "other-plugin", emit_wasm, CompileOptions::default()).await.unwrap();
   let (fb, hb, _) = mount_plugin(&ctx, &per_plugin_loader, c_deny, None, Inject::default()).await;
   let err_b = hb.call_service("self", "emit", Vec::new()).await.unwrap_err();
   assert!(err_b.to_string().contains("not permitted") || err_b.to_string().contains("denied"), "unexpected error: {err_b}");
   fb.dispose().await.unwrap();
-
-  // Manifest-less into_component under Strict rejects unsigned CompiledWasmPlugin and logs to ledger.
   let allow_loader = default_loader();
   let unsigned = compile_bytes(&allow_loader, "unsigned-plugin", build_plugin(1), CompileOptions::default()).await.unwrap();
   assert_eq!(unsigned.signer_key_id(), None);
@@ -238,7 +203,6 @@ async fn trust_ceilings_and_manifestless_strict_enforcement() {
   assert!(matches!(err, WasmHostError::UnsignedPluginRejected { .. }));
   assert_eq!(strict_loader.ledger_len(), 1);
 }
-
 #[test]
 fn wire_template_value_ssr_head_elements_and_deep_html_drop() {
   let val = TemplateValue::Map(BTreeMap::from([
@@ -255,7 +219,6 @@ fn wire_template_value_ssr_head_elements_and_deep_html_drop() {
     (&parsed["int"], &parsed["float"], &parsed["nan"], &parsed["flag"], &parsed["arr"]),
     (&serde_json::json!(-42), &serde_json::json!(1.5), &serde_json::Value::Null, &serde_json::json!(true), &serde_json::json!([null, 7]))
   );
-
   let elements = [
     (0u8, HeadElement::Meta { name: "description".into(), content: "cordis".into() }, 17usize),
     (1u8, HeadElement::Link { rel: "stylesheet".into(), href: "/app.css".into() }, 18usize),
@@ -274,33 +237,26 @@ fn wire_template_value_ssr_head_elements_and_deep_html_drop() {
     assert_eq!(decode_postcard::<HeadElement>(&encoded).unwrap(), el);
   }
   assert_eq!(total_budget, 101);
-
   let mut tree = HtmlNode::text("deep-leaf");
   for _ in 0..50_000 {
     tree = HtmlNode::element("span").child(tree);
   }
   drop(tree);
 }
-
 #[tokio::test]
 async fn multi_instance_affinity_reentrancy_rejects_without_deadlock() {
   let svc_name = "reenter_pinned";
-  let wasm = build_rpc_caller_plugin_wasm(svc_name, "loop");
-  let limits = WasmResourceLimits { max_instances: 2, ..WasmResourceLimits::default() };
+  let (wasm, limits) = (build_rpc_caller_plugin_wasm(svc_name, "loop"), WasmResourceLimits { max_instances: 2, ..WasmResourceLimits::default() });
   let loader = permissive_loader(limits).with_capability_ceiling(WasmCapabilityCeilingPolicy::Allowlist(WasmCapabilitySet::default().with_allowed_inject([svc_name])));
   let compiled = compile_bytes(&loader, "reenter-plugin", wasm, CompileOptions::default()).await.unwrap();
-
-  let ctx = Context::new();
-  let handle_slot = WasmPluginHandleSlot::new();
-  let slot_for_svc = handle_slot.clone();
-  let trigger_reenter = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let (ctx, handle_slot) = (Context::new(), WasmPluginHandleSlot::new());
+  let (slot_for_svc, trigger_reenter) = (handle_slot.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
   let reenter_for_svc = Arc::clone(&trigger_reenter);
   let _disp = ctx
     .provide_named(
       svc_name,
       Arc::new(WasmRpcService::new(svc_name, move |_m, p| {
-        let slot = slot_for_svc.clone();
-        let should_reenter = reenter_for_svc.load(Ordering::Acquire);
+        let (slot, should_reenter) = (slot_for_svc.clone(), reenter_for_svc.load(Ordering::Acquire));
         Box::pin(async move {
           if !should_reenter {
             return Ok(p);
@@ -311,14 +267,11 @@ async fn multi_instance_affinity_reentrancy_rejects_without_deadlock() {
       })),
     )
     .unwrap();
-
   let (fiber, handle, _) = mount_plugin(&ctx, &loader, compiled, None, Inject::from_names([svc_name])).await;
   handle_slot.set(handle.clone());
-
   let echoed: Vec<u8> = handle.call_service_typed("self", "run", &b"probe".to_vec()).await.unwrap();
   assert_eq!(echoed, b"probe");
   trigger_reenter.store(true, Ordering::Release);
-
   let err = tokio::time::timeout(Duration::from_secs(5), handle.call_service_typed::<Vec<u8>, Vec<u8>>("self", "run", &b"outer".to_vec()))
     .await
     .expect("must not deadlock")
@@ -326,11 +279,6 @@ async fn multi_instance_affinity_reentrancy_rejects_without_deadlock() {
   assert!(err.to_string().contains("re-entrant"), "expected re-entrant error, got: {err}");
   fiber.dispose().await.unwrap();
 }
-
-// ---------------------------------------------------------------------------
-// 2. Byte-bus E2E (real wasm32-wasip2 Component Model guest)
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
   let ctx = Context::new();
@@ -348,17 +296,10 @@ async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
       })),
     )
     .unwrap();
-
-  let kp = MlDsa65Keypair::generate().unwrap();
-  let wasm = guest_wasm_bytes();
-  let sig_a = sign_bytes(&kp, wasm, Some("plugin-a"));
-  let sig_b = sign_bytes(&kp, wasm, Some("plugin-b"));
-
-  // Strict loader without trusted key rejects signed bytes.
-  let strict = WasmPluginLoader::with_defaults().unwrap();
+  let (kp, wasm) = (MlDsa65Keypair::generate().unwrap(), guest_wasm_bytes());
+  let (sig_a, sig_b, strict) = (sign_bytes(&kp, wasm, Some("plugin-a")), sign_bytes(&kp, wasm, Some("plugin-b")), WasmPluginLoader::with_defaults().unwrap());
   assert_eq!(strict.trust_policy(), WasmTrustPolicy::Strict);
   assert!(matches!(compile_bytes(&strict, "denied", wasm.to_vec(), opts_envelope(sig_a.clone())).await.err().unwrap(), WasmHostError::UntrustedKey { .. }));
-
   let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard)
     .unwrap()
     .with_trusted_key(kp.public_key().clone())
@@ -368,7 +309,6 @@ async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
     .with_log_sink(Arc::new(move |plugin, level, msg| {
       logs_sink.lock().unwrap().push((plugin.to_owned(), level, msg.to_owned()));
     }));
-
   let man_a = with_inline_sig(&kp, wasm, WasmPluginManifest::new("plugin-a").with_allowed_events(["bus:ping", "e2e:disposed"]).with_allowed_provides(["svc_a"]).with_inject(["host_echo"]));
   let (fiber_a, handle_a, _) = mount_e2e(
     &ctx,
@@ -380,16 +320,12 @@ async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
     E2eConfig { service_name: "svc_a".into(), subscribe_topic: "bus:ping".into(), greeting: "from-a".into() },
   )
   .await;
-
   let man_b = with_inline_sig(&kp, wasm, WasmPluginManifest::new("plugin-b").with_allowed_events(["bus:ping", "e2e:disposed"]).with_allowed_provides(["svc_b"]).with_inject(["svc_a"]));
   let (fiber_b, handle_b, _) =
     mount_e2e(&ctx, &loader, "plugin-b", opts_envelope(sig_b), Inject::default(), Some(man_b), E2eConfig { service_name: "svc_b".into(), subscribe_topic: String::new(), greeting: "from-b".into() })
       .await;
-
-  // 1. Direct host -> guest on-call & typed HtmlNode SSR fragment.
   let r1: EchoResponse = handle_a.call_service_typed("svc_a", "echo", &EchoRequest { text: "world".into(), count: 1 }).await.unwrap();
   assert_eq!(r1, EchoResponse { message: "from-a:world".into(), count: 2 });
-
   let frag_resp: cordis_package_sdk::services::ssr::FragmentResponse = handle_a
     .call_service_typed(
       "svc_a",
@@ -408,16 +344,11 @@ async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
       ]),
     }
   );
-
-  // 2. Guest A -> Host RPC & Guest B -> Guest A RPC via Wire byte-bus.
   let r2: EchoResponse = handle_a.call_service_typed("svc_a", "typed_host_call", &EchoRequest { text: "ping".into(), count: 5 }).await.unwrap();
   assert_eq!(r2, EchoResponse { message: "host:ping".into(), count: 15 });
-
   let proxy_req = ProxyCallRequest { service: "svc_a".into(), method: "echo".into(), payload: encode_postcard(&EchoRequest { text: "g2g".into(), count: 41 }).unwrap() };
   let g2g_resp: EchoResponse = decode_postcard(&handle_b.call_service_bytes("svc_b", "proxy_call", &encode_postcard(&proxy_req).unwrap()).await.unwrap()).unwrap();
   assert_eq!(g2g_resp, EchoResponse { message: "from-a:g2g".into(), count: 42 });
-
-  // 3. Guest B emits bus:ping -> delivered asynchronously to Guest A; log sink captured apply.
   let delivered: u32 = handle_b.call_service_typed("svc_b", "emit_topic", &EmitRequest { topic: "bus:ping".into(), payload: encode_postcard(&b"hello-bus".to_vec()).unwrap() }).await.unwrap();
   assert_eq!(delivered, 1);
   let received: Vec<(String, Vec<u8>)> = tokio::time::timeout(Duration::from_secs(5), async {
@@ -435,8 +366,6 @@ async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
   assert!(logs.lock().unwrap().iter().any(|(p, lvl, msg)| p == "plugin-a" && *lvl == WasmLogLevel::Info && msg.contains("e2e apply: svc_a")));
   fiber_b.dispose().await.unwrap();
   fiber_a.dispose().await.unwrap();
-
-  // 4. Empty Inject denies guest host.call; tight fuel & 8 MiB cap trap on OutOfFuel and MemoryLimitExceeded.
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Minimal);
   limits.max_memory_bytes = 8 * 1024 * 1024;
   limits.initial_fuel = Some(50_000);
@@ -453,16 +382,13 @@ async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
   assert!(matches!(mem_err.trap_kind(), Some(WasmTrapKind::MemoryLimitExceeded { max_memory_bytes }) if *max_memory_bytes == 8 * 1024 * 1024), "got: {mem_err:?}");
   f_trap.dispose().await.unwrap();
 }
-
 #[tokio::test]
 async fn byte_bus_kv_rpc_concurrent_pool_and_payload_overflow() {
   let ctx = Context::new();
   let kv_store: Arc<Mutex<KvStoreMap>> = Arc::new(Mutex::new(BTreeMap::new()));
   let kv_calls = Arc::new(AtomicUsize::new(0));
   ctx.provide_named(SERVICE_KV, build_kv_rpc_service(Arc::clone(&kv_store), Some(Arc::clone(&kv_calls)))).unwrap();
-
-  let kp = MlDsa65Keypair::generate().unwrap();
-  let wasm = guest_wasm_bytes();
+  let (kp, wasm) = (MlDsa65Keypair::generate().unwrap(), guest_wasm_bytes());
   let sig = sign_bytes(&kp, wasm, Some("kv-guest"));
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.max_concurrent_instances = Some(4);
@@ -471,8 +397,6 @@ async fn byte_bus_kv_rpc_concurrent_pool_and_payload_overflow() {
   let (fiber, handle, _) =
     mount_e2e(&ctx, &loader, "kv-guest", opts_envelope(sig), Inject::default(), Some(manifest), E2eConfig { service_name: "kv_client".into(), subscribe_topic: String::new(), greeting: "kv".into() })
       .await;
-
-  // 1. Canonical set/get/exists/increment/list/delete roundtrip.
   for (key, val) in [("item:01", b"v1".as_slice()), ("item:02", b"v2".as_slice()), ("item:03", b"v3".as_slice()), ("other:01", b"o1".as_slice())] {
     let (): () = guest_kv_call(&handle, "kv_client", "set", &KvSetRequest { store: "default".into(), key: key.into(), value: val.to_vec() }).await;
   }
@@ -493,14 +417,11 @@ async fn byte_bus_kv_rpc_concurrent_pool_and_payload_overflow() {
   let del_ok: KvDeleteResponse = guest_kv_call(&handle, "kv_client", "delete", &KvDeleteRequest { store: "default".into(), key: "item:02".into() }).await;
   let del_miss: KvDeleteResponse = guest_kv_call(&handle, "kv_client", "delete", &KvDeleteRequest { store: "default".into(), key: "nonexistent".into() }).await;
   assert_eq!((del_ok.deleted, del_miss.deleted), (true, false));
-
-  // 2. Concurrent pooled KV RPC calls across 8 workers.
   let mut tasks = Vec::new();
   for worker in 0..8usize {
     let h = handle.clone();
     tasks.push(tokio::spawn(async move {
-      let ws = format!("worker-{worker:02}");
-      let prefix = format!("w{worker:02}:");
+      let (ws, prefix) = (format!("worker-{worker:02}"), format!("w{worker:02}:"));
       let entries: Vec<(String, Vec<u8>)> = (0..4).map(|i| (format!("{prefix}{i:02}"), format!("val-{worker}-{i}").into_bytes())).collect();
       for (k, v) in &entries {
         let (): () = guest_kv_call(&h, "kv_client", "set", &KvSetRequest { store: ws.clone(), key: k.clone(), value: v.clone() }).await;
@@ -519,8 +440,6 @@ async fn byte_bus_kv_rpc_concurrent_pool_and_payload_overflow() {
     t.await.unwrap();
   }
   fiber.dispose().await.unwrap();
-
-  // 3. Payload overflow on inbound call/event, host::call response, and guest on-call return.
   kv_calls.store(0, Ordering::Release);
   let max_payload = 512usize;
   kv_store.lock().unwrap().insert(("default".into(), "oversized".into()), vec![0xABu8; max_payload + 1]);
@@ -537,7 +456,6 @@ async fn byte_bus_kv_rpc_concurrent_pool_and_payload_overflow() {
     E2eConfig { service_name: "overflow".into(), subscribe_topic: "bound:ev".into(), greeting: "ovf".into() },
   )
   .await;
-
   let oversized_req = ProxyCallRequest { service: SERVICE_KV.into(), method: "set".into(), payload: vec![0xCCu8; max_payload + 1] };
   let req_err = h_ovf.call_service_bytes("overflow", "proxy_call", &encode_postcard(&oversized_req).unwrap()).await.unwrap_err();
   assert!(
@@ -547,28 +465,21 @@ async fn byte_bus_kv_rpc_concurrent_pool_and_payload_overflow() {
   assert!(matches!(ev_err, WasmHostError::Plugin { ref source, .. } if matches!(**source, WasmHostError::PayloadTooLarge { max_bytes, .. } if max_bytes == max_payload)));
   assert_eq!(obs_ovf.invocation_count(), 0, "oversized inbound calls/events must not enter guest");
   assert_eq!(kv_calls.load(Ordering::Acquire), 0);
-
   let oversized_resp_req = ProxyCallRequest { service: SERVICE_KV.into(), method: "get".into(), payload: encode_postcard(&KvGetRequest { store: "default".into(), key: "oversized".into() }).unwrap() };
   let resp_err = h_ovf.call_service_bytes("overflow", "proxy_call", &encode_postcard(&oversized_resp_req).unwrap()).await.unwrap_err();
   assert!(resp_err.to_string().contains("payload size") && resp_err.to_string().contains("exceeds maximum"));
   assert_eq!(kv_calls.load(Ordering::Acquire), 1);
-
   let return_err = h_ovf.call_service_bytes("overflow", "echo", &encode_postcard(&EchoRequest { text: "x".repeat(max_payload), count: 1 }).unwrap()).await.unwrap_err();
   assert!(
     matches!(return_err, WasmHostError::Plugin { ref source, .. } if matches!(**source, WasmHostError::PayloadTooLarge { actual_bytes, max_bytes } if actual_bytes > max_payload && max_bytes == max_payload))
   );
   f_ovf.dispose().await.unwrap();
 }
-
 #[tokio::test]
 async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
   use cordis_package_wasm::host::Wire;
-
-  let ctx = Context::new();
-  let wasm = guest_wasm_bytes();
+  let (ctx, wasm) = (Context::new(), guest_wasm_bytes());
   ctx.provide_named(SERVICE_KV, Arc::new(WasmRpcService::new_sync(SERVICE_KV, |_, _| Ok(b"HOST_KV_OK".to_vec())))).unwrap();
-
-  // 1. Unprivileged plugin cannot hijack host "kv"; reserved names rejected in manifest and runtime.
   let attacker_loader = standard_loader();
   for reserved in [SERVICE_KV, "__cordis_internal"] {
     let m = WasmPluginManifest::new("reserved-test").with_allowed_provides([reserved]);
@@ -582,7 +493,6 @@ async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
     FiberSnapshot::Failed { reason } => assert!(reason.contains("capability denied") && reason.contains("allowed_provides"), "got: {reason}"),
     other => panic!("expected attacker failure, got: {other:?}"),
   }
-
   let mut cap_limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   cap_limits.max_provided_services = 2;
   let active_loader = permissive_loader(cap_limits).with_allowed_provides(["probe_svc", "svc_2", "svc_3", SERVICE_KV, "__cordis_internal"]);
@@ -600,17 +510,13 @@ async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
     let err = h_probe.call_service_bytes("probe_svc", "provide_service", &encode_postcard(reserved).unwrap()).await.unwrap_err();
     assert!(err.to_string().contains("reserved host service"), "got: {err}");
   }
-  // max_provided_services = 2 cap: second succeeds, third rejected.
   h_probe.call_service_bytes("probe_svc", "provide_service", &encode_postcard("svc_2").unwrap()).await.unwrap();
   let cap_err = h_probe.call_service_bytes("probe_svc", "provide_service", &encode_postcard("svc_3").unwrap()).await.unwrap_err();
   assert!(cap_err.to_string().contains("provided service limit exceeded"), "got: {cap_err}");
-  // Host kv service untouched.
   let kv_reply =
     h_probe.call_service_bytes("probe_svc", "proxy_call", &encode_postcard(&ProxyCallRequest { service: SERVICE_KV.into(), method: "get".into(), payload: b"probe".to_vec() }).unwrap()).await.unwrap();
   assert_eq!(kv_reply, b"HOST_KV_OK");
   f_probe.dispose().await.unwrap();
-
-  // 2. Exclusive ownership + dispose isolation.
   let l1 = standard_loader().with_allowed_provides(["shared_svc"]);
   let (f1, _, _) =
     mount_e2e(&ctx, &l1, "owner-1", CompileOptions::default(), Inject::empty(), None, E2eConfig { service_name: "shared_svc".into(), subscribe_topic: String::new(), greeting: "owner1".into() }).await;
@@ -628,8 +534,6 @@ async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
   let dup_err = h2.call_service_bytes("plugin2_svc", "provide_service", &encode_postcard("shared_svc").unwrap()).await.unwrap_err();
   assert!(dup_err.to_string().contains("already registered"), "got: {dup_err}");
   f2.dispose().await.unwrap();
-
-  // 3. Caller 3 still reaches owner 1's shared_svc, and Wire direct mutation invalidates store service_cache.
   let wire = Wire::for_context(&ctx).unwrap();
   wire.try_serve(777, "wire_dyn", Arc::new(WasmRpcService::new_sync("wire_dyn", |_, _| rpc_ok(&EchoResponse { message: "v1".into(), count: 1 })))).unwrap();
   let l3 = standard_loader().with_allowed_provides(["caller3"]);
@@ -646,7 +550,6 @@ async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
   let req = ProxyCallRequest { service: "shared_svc".into(), method: "echo".into(), payload: encode_postcard(&EchoRequest { text: "still-alive".into(), count: 1 }).unwrap() };
   let resp: EchoResponse = decode_postcard(&h3.call_service_bytes("caller3", "proxy_call", &encode_postcard(&req).unwrap()).await.unwrap()).unwrap();
   assert_eq!(resp, EchoResponse { message: "owner1:still-alive".into(), count: 2 });
-
   let dyn_req = ProxyCallRequest { service: "wire_dyn".into(), method: "echo".into(), payload: Vec::new() };
   let r1: EchoResponse = decode_postcard(&h3.call_service_bytes("caller3", "proxy_call", &encode_postcard(&dyn_req).unwrap()).await.unwrap()).unwrap();
   assert_eq!(r1.message, "v1");
@@ -660,19 +563,15 @@ async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
   f3.dispose().await.unwrap();
   f1.dispose().await.unwrap();
 }
-
 #[tokio::test]
 async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
-  let ctx = Context::new();
-  // 1. Self & mutual re-entrant RPC cycles fail fast and recover cleanly.
-  let obs_a = WasmPluginObserver::new();
+  let (ctx, obs_a) = (Context::new(), WasmPluginObserver::new());
   let obs_a_cb = obs_a.clone();
   let _bridge_disp = ctx
     .provide_named(
       "bridge_a",
       Arc::new(WasmRpcService::new("bridge_a", move |method, payload| {
-        let obs = obs_a_cb.clone();
-        let method = method.to_owned();
+        let (obs, method) = (obs_a_cb.clone(), method.to_owned());
         Box::pin(async move { obs.latest_handle().ok_or_else(|| "missing".to_owned())?.call_service("cycle_a", &method, payload).await.map_err(|e| e.to_string()) })
       })),
     )
@@ -704,7 +603,6 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
     .unwrap();
   assert_eq!(fa.settle().await, FiberSnapshot::Active);
   let ha = obs_a.latest_handle().unwrap();
-
   let self_req = ProxyCallRequest { service: "bridge_a".into(), method: "echo".into(), payload: encode_postcard(&EchoRequest { text: "self".into(), count: 1 }).unwrap() };
   let self_err = tokio::time::timeout(Duration::from_secs(2), ha.call_service_bytes("cycle_a", "proxy_call", &encode_postcard(&self_req).unwrap())).await.unwrap().unwrap_err();
   assert!(self_err.to_string().contains("re-entrant call cycle"));
@@ -714,8 +612,6 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
   assert_eq!(ha.call_service_typed::<_, EchoResponse>("cycle_a", "echo", &EchoRequest { text: "ok".into(), count: 9 }).await.unwrap(), EchoResponse { message: "a:ok".into(), count: 10 });
   tokio::time::timeout(Duration::from_secs(2), fa.dispose()).await.unwrap().unwrap();
   tokio::time::timeout(Duration::from_secs(2), fb.dispose()).await.unwrap().unwrap();
-
-  // 2. fiber.dispose() cancels in-flight blocking host RPC without hanging at acquire_many.
   let rpc_entered = Arc::new(Notify::new());
   let entered_cb = Arc::clone(&rpc_entered);
   let _blk_disp = ctx
@@ -749,8 +645,6 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
   tokio::time::timeout(Duration::from_secs(2), rpc_entered.notified()).await.expect("entered host RPC");
   tokio::time::timeout(Duration::from_secs(2), f_disp.dispose()).await.expect("dispose must not hang").unwrap();
   assert!(tokio::time::timeout(Duration::from_secs(2), in_flight).await.unwrap().unwrap().unwrap_err().to_string().contains("disposed"));
-
-  // 3. host::emit fails closed for capability denial & hop limit, returns Ok(0) for zero subscribers.
   let logs = Arc::new(Mutex::new(Vec::<(WasmLogLevel, String)>::new()));
   let logs_cb = Arc::clone(&logs);
   let l_emit =
@@ -764,7 +658,6 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
   assert!(denied_err.to_string().contains("forbidden:topic"));
   assert!(logs.lock().unwrap().iter().any(|(lvl, msg)| *lvl == WasmLogLevel::Warn && msg.contains("forbidden:topic")));
   f_emit.dispose().await.unwrap();
-
   let hop_logs = Arc::new(Mutex::new(Vec::<(WasmLogLevel, String)>::new()));
   let hop_cb = Arc::clone(&hop_logs);
   let mut hop_lim = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
@@ -778,7 +671,6 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
   assert!(hop_logs.lock().unwrap().iter().any(|(lvl, msg)| *lvl == WasmLogLevel::Warn && msg.contains("hop limit")));
   f_hop.dispose().await.unwrap();
 }
-
 #[tokio::test(start_paused = true)]
 async fn wall_clock_call_timeout_drops_stalled_instance_releases_permit_and_recovers() {
   let ctx = Context::new();
@@ -805,7 +697,6 @@ async fn wall_clock_call_timeout_drops_stalled_instance_releases_permit_and_reco
   );
   fiber.dispose().await.unwrap();
 }
-
 #[tokio::test]
 async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   use cordis_package_sdk::fs::{
@@ -829,12 +720,9 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   };
   use cordis_package_sdk::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
   use cordis_package_sdk::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
-
   let ctx = Context::new();
   let calls_log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
   let rec = |svc: &'static str, m: &str, log: &Arc<Mutex<Vec<(String, String)>>>| log.lock().unwrap().push((svc.to_owned(), m.to_owned()));
-
-  // 1. fs
   let fs_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
   let l = Arc::clone(&calls_log);
   ctx
@@ -894,8 +782,6 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       })),
     )
     .unwrap();
-
-  // 2. http
   let l = Arc::clone(&calls_log);
   ctx
     .provide_named(
@@ -931,8 +817,6 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       })),
     )
     .unwrap();
-
-  // 3. timer
   let timer_named: Arc<Mutex<BTreeMap<String, NamedTimerInfo>>> = Arc::new(Mutex::new(BTreeMap::new()));
   let l = Arc::clone(&calls_log);
   ctx
@@ -992,11 +876,8 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       })),
     )
     .unwrap();
-
-  // 4. logger, 5. env, 6. kv, 7. variables
   let logger_entries: Arc<Mutex<Vec<LogEntry>>> = Arc::new(Mutex::new(Vec::new()));
-  let le = Arc::clone(&logger_entries);
-  let l = Arc::clone(&calls_log);
+  let (le, l) = (Arc::clone(&logger_entries), Arc::clone(&calls_log));
   ctx
     .provide_named(
       SERVICE_LOGGER,
@@ -1008,7 +889,6 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       })),
     )
     .unwrap();
-
   let l = Arc::clone(&calls_log);
   ctx
     .provide_named(
@@ -1026,22 +906,18 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       })),
     )
     .unwrap();
-
   let kv_map: Arc<Mutex<KvStoreMap>> = Arc::new(Mutex::new(BTreeMap::new()));
-  let kv_inner = build_kv_rpc_service(kv_map, None);
-  let l = Arc::clone(&calls_log);
+  let (kv_inner, l) = (build_kv_rpc_service(kv_map, None), Arc::clone(&calls_log));
   ctx
     .provide_named(
       SERVICE_KV,
       Arc::new(WasmRpcService::new(SERVICE_KV, move |m, p| {
         rec(SERVICE_KV, m, &l);
-        let svc = Arc::clone(&kv_inner);
-        let m = m.to_owned();
+        let (svc, m) = (Arc::clone(&kv_inner), m.to_owned());
         Box::pin(async move { svc.call(&m, p).await })
       })),
     )
     .unwrap();
-
   let l = Arc::clone(&calls_log);
   ctx
     .provide_named(
@@ -1059,8 +935,6 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       })),
     )
     .unwrap();
-
-  // 8. server, 9. ssr
   let l = Arc::clone(&calls_log);
   ctx
     .provide_named(
@@ -1084,7 +958,6 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       })),
     )
     .unwrap();
-
   let l = Arc::clone(&calls_log);
   ctx
     .provide_named(
@@ -1118,7 +991,6 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       })),
     )
     .unwrap();
-
   let disposed_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
   let disp_sink = Arc::clone(&disposed_events);
   let _ev_disp = ctx
@@ -1132,12 +1004,10 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       EventOptions::default(),
     )
     .unwrap();
-
   let loader = standard_loader().with_allowed_provides(["sdk_rpc"]).with_allowed_events(["raw:topic", "e2e:disposed"]);
   let inject = Inject::from_names([SERVICE_FS, SERVICE_HTTP, SERVICE_TIMER, SERVICE_LOGGER, SERVICE_ENV, SERVICE_KV, SERVICE_VARIABLES, SERVICE_SERVER, SERVICE_SSR]);
   let (fiber, handle, _) =
     mount_e2e(&ctx, &loader, "sdk-rpc-e2e", CompileOptions::default(), inject, None, E2eConfig { service_name: "sdk_rpc".into(), subscribe_topic: String::new(), greeting: "sdk".into() }).await;
-
   let verified_count: u32 = handle.call_service_typed("sdk_rpc", "exercise_all_sdk_rpc", &()).await.unwrap();
   assert_eq!(verified_count, 46);
   assert_eq!(*logger_entries.lock().unwrap(), vec![LogEntry::info("e2e", "sdk-rpc").field("k", "v"), LogEntry::trace("e2e", "sdk-rpc-trace").field("k1", "v1").fields([("k2", "v2")])]);
@@ -1157,7 +1027,6 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       assert!(recorded.iter().any(|(s, rm)| s == svc && rm == m), "missing host RPC call ({svc}, {m})");
     }
   }
-
   handle.call_service_bytes("sdk_rpc", "subscribe_raw", &encode_postcard("raw:topic").unwrap()).await.unwrap();
   assert_eq!(handle.call_service_typed::<_, u32>("sdk_rpc", "emit_typed", &EmitRequest { topic: "raw:topic".into(), payload: b"raw-hello".to_vec() }).await.unwrap(), 1);
   let received: Vec<(String, Vec<u8>)> = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1174,15 +1043,9 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   assert_eq!(received.len(), 1);
   assert_eq!(received[0].0, "raw:topic");
   assert_eq!(decode_postcard::<Vec<u8>>(&received[0].1).unwrap(), b"raw-hello");
-
   fiber.dispose().await.unwrap();
   assert_eq!(*disposed_events.lock().unwrap(), vec!["ok".to_owned()]);
 }
-
-// ---------------------------------------------------------------------------
-// 3. Feature-gated bridge suites (`bridges`, `bridge-ssr`, `bridge-timer`, `bridge-http`, `bridge-server`)
-// ---------------------------------------------------------------------------
-
 #[cfg(feature = "bridges")]
 #[tokio::test]
 async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
@@ -1193,13 +1056,10 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
     KvGetManyResponse, KvGetRequest, KvGetResponse, KvGetVersionedRequest, KvGetVersionedResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPageRequest, KvListKeysPageResponse,
     KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetEntry, KvSetManyRequest, KvSetRequest, KvSetWithTtlRequest,
   };
-
-  // 1. Zero-copy get_shared + raised max_payload_bytes (> 1 MiB).
   let shared = KvStore::new().with_max_total_bytes(8 * 1024 * 1024);
   shared.set("cache".into(), "k1".into(), b"large-shared-value".to_vec(), None).unwrap();
   let (a, b) = (shared.get_shared("cache", "k1").unwrap(), shared.get_shared("cache", "k1").unwrap());
   assert!(Arc::ptr_eq(&a, &b) && &*a == b"large-shared-value");
-
   let max_pb = 2 * 1024 * 1024;
   let big_val = vec![0xABu8; 1_500_000];
   let big_svc = kv_rpc_service(shared);
@@ -1209,8 +1069,6 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   let big_resp: KvGetResponse =
     decode_bounded(&big_svc.call_with_context(&big_caller, "get", encode_bounded(&KvGetRequest { store: "big".into(), key: "blob".into() }, max_pb).unwrap()).await.unwrap(), max_pb).unwrap();
   assert_eq!(big_resp.value.as_deref(), Some(big_val.as_slice()));
-
-  // 2. list_keys_page edge cases, empty key, multi-page cap, expiry purging, capability check.
   let pg = KvStore::new();
   assert_eq!(pg.list_keys_page("absent", None, None, Some(10), 1024).unwrap(), KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
   assert_eq!(pg.list_keys_page("s", None, None, Some(0), 1024).unwrap(), KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
@@ -1224,7 +1082,6 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   let p1 = pg.list_keys_page("empty", None, None, Some(1), 1024).unwrap();
   assert_eq!(p1, KvListKeysPageResponse { keys: vec![String::new()], next_cursor: Some(String::new()) });
   assert_eq!(pg.list_keys_page("empty", None, p1.next_cursor.as_deref(), Some(2), 1024).unwrap(), KvListKeysPageResponse { keys: vec!["a".into(), "b".into()], next_cursor: None });
-
   let expected: Vec<String> = (0..40u32).map(|i| format!("item:{i:02}")).collect();
   for k in &expected {
     pg.set("paged".into(), k.clone(), b"v".to_vec(), None).unwrap();
@@ -1254,7 +1111,6 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   pg.set("big".into(), "z".into(), b"v".to_vec(), None).unwrap();
   let big_err2 = pg.list_keys_page("big", None, None, Some(1), 50).unwrap_err();
   assert!(big_err2.contains("exceeds") || big_err2.contains("limit") || big_err2.contains("maximum"), "unexpected page budget error: {big_err2}");
-
   let purge_store = KvStore::new();
   for i in 0..64 {
     purge_store.set("cache".into(), format!("k:{i:02}"), b"val".to_vec(), Some(1_000)).unwrap();
@@ -1262,22 +1118,16 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   purge_store.advance_clock(Duration::from_millis(2_000));
   assert!(purge_store.list_keys_page("cache", Some("k:"), None, Some(10), 64 * 1024).unwrap().keys.is_empty());
   assert_eq!((purge_store.total_keys(), purge_store.store_bytes("cache")), (0, 0));
-
-  let host = WasmRpcCallerContext::host();
-  let denied = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default());
-  let pg_svc = kv_rpc_service(pg);
+  let (host, denied, pg_svc) = (WasmRpcCallerContext::host(), WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()), kv_rpc_service(pg));
   let pg_req = KvListKeysPageRequest { store: "paged".into(), prefix: Some("item:".into()), cursor: None, limit: Some(3) };
   let pg_denied = rpc_call::<_, KvListKeysPageResponse>(&pg_svc, &denied, "list_keys_page", &pg_req).await.unwrap_err();
   assert!(pg_denied.contains("not allowed") || pg_denied.contains("denied"), "unexpected store auth error: {pg_denied}");
   assert_eq!(rpc_call::<_, KvListKeysPageResponse>(&pg_svc, &host, "list_keys_page", &pg_req).await.unwrap().keys, vec!["item:00", "item:01", "item:02"]);
-
-  // 3. Versioned CAS, concurrent 16-worker contention, zero-TTL phantom-bucket guard, TTL overflow.
   let cas = KvStore::new();
   assert!(cas.get_versioned("cas", "k").is_none());
   assert!(matches!(cas.compare_and_swap("ghost".into(), "k".into(), None, b"v".to_vec(), Some(0)).unwrap(), KvCasResult::Swapped { version } if version >= 1));
   assert_eq!(cas.compare_and_swap("ghost".into(), "k".into(), Some(1), b"v".to_vec(), Some(10_000)).unwrap(), KvCasResult::Conflict { current_version: None });
   assert_eq!((cas.total_keys(), cas.store_bytes("ghost")), (0, 0));
-
   let KvCasResult::Swapped { version: v1 } = cas.compare_and_swap("cas".into(), "k".into(), None, b"v1".to_vec(), Some(500)).unwrap() else { panic!("expected Swapped") };
   assert_eq!(cas.compare_and_swap("cas".into(), "k".into(), None, b"dup".to_vec(), None).unwrap(), KvCasResult::Conflict { current_version: Some(v1) });
   let KvCasResult::Swapped { version: v2 } = cas.compare_and_swap("cas".into(), "k".into(), Some(v1), b"v2".to_vec(), Some(500)).unwrap() else { panic!("expected Swapped") };
@@ -1312,8 +1162,6 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   }
   assert!(matches!(cas.compare_and_swap("cas".into(), "k".into(), Some(cur_ver), Vec::new(), Some(0)).unwrap(), KvCasResult::Swapped { .. }));
   assert!(cas.get_versioned("cas", "k").is_none());
-
-  // TTL overflow rejected across all write methods (including with clock_offset_ms).
   const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
   for bad_ttl in [MAX_TTL_MS + 1, u64::MAX - 500, u64::MAX] {
     for err in [
@@ -1325,7 +1173,6 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
       assert!(err.contains("TTL") || err.contains("ttl") || err.contains("maximum"), "unexpected TTL overflow error for {bad_ttl}: {err}");
     }
   }
-
   let cas_svc = kv_rpc_service(cas);
   let tiny_allowed = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::from(["cas".into()])), &WasmResourceLimits { max_payload_bytes: 24, ..Default::default() });
   let err = rpc_call::<_, KvGetVersionedResponse>(&cas_svc, &denied, "get_versioned", &KvGetVersionedRequest { store: "cas".into(), key: "rpc".into() }).await.unwrap_err();
@@ -1381,8 +1228,6 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
     .result,
     KvCasResult::Swapped { version } if version >= 1
   ));
-
-  // 4. Batch get/set/delete atomicity, rollback, quotas, and global-quota expiry retry.
   let bs = KvStore::new().with_max_keys_per_store(3).with_max_total_keys(4).with_max_bytes_per_store(32).with_max_total_bytes(48).with_max_batch_items(4);
   bs.set_many(
     "b".into(),
@@ -1420,7 +1265,6 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   assert!(bs.get_many_bounded("b", &keys, 6).unwrap_err().contains("exceeds maximum allowed"));
   assert_eq!(bs.delete_many("b", &keys).unwrap(), 1);
   assert_eq!((bs.total_keys(), bs.store_bytes("b")), (1, 0));
-
   let retry_store = KvStore::new().with_max_keys_per_store(4).with_max_total_keys(2).with_max_bytes_per_store(64).with_max_total_bytes(32);
   retry_store.set("stale".into(), "s1".into(), vec![b'a'; 12], Some(50)).unwrap();
   retry_store.set("stale".into(), "s2".into(), vec![b'b'; 12], Some(50)).unwrap();
@@ -1429,8 +1273,6 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
     .set_many("fresh".into(), vec![KvSetEntry { key: "f1".into(), value: vec![b'c'; 10], ttl_ms: None }, KvSetEntry { key: "f2".into(), value: vec![b'd'; 10], ttl_ms: None }], Some(1024))
     .unwrap();
   assert_eq!((retry_store.total_keys(), retry_store.store_bytes("stale"), retry_store.store_bytes("fresh")), (2, 0, 24));
-
-  // 5. kv_rpc_service coverage across all 14 methods.
   let svc = kv_rpc_service(KvStore::new());
   svc.call_with_context(&host, "set", encode_postcard(&KvSetRequest { store: "s".into(), key: "a".into(), value: b"v1".to_vec() }).unwrap()).await.unwrap();
   svc.call_with_context(&host, "set_with_ttl", encode_postcard(&KvSetWithTtlRequest { store: "s".into(), key: "p:b".into(), value: b"v2".to_vec(), ttl_ms: 60_000 }).unwrap()).await.unwrap();
@@ -1464,18 +1306,13 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   assert_eq!(gm.values, vec![Some(b"1".to_vec()), Some(b"2".to_vec()), None]);
   assert_eq!(rpc_call::<_, KvDeleteManyResponse>(&svc, &host, "delete_many", &KvDeleteManyRequest { store: "s".into(), keys: vec!["m1".into(), "missing".into()] }).await.unwrap().deleted, 1);
   assert!(rpc_call::<_, KvDeleteResponse>(&svc, &host, "delete", &KvDeleteRequest { store: "s".into(), key: "a".into() }).await.unwrap().deleted);
-
-  // 6. Zero-arg host bridges reject trailing bytes.
   let env_svc = env_rpc_service_with_keys(HashSet::new(), |_| None);
   assert!(env_svc.call_with_context(&denied, "list_keys", Vec::new()).await.is_ok());
   assert!(env_svc.call_with_context(&denied, "list_keys", vec![0x01]).await.unwrap_err().contains("trailing"));
   let var_svc = variables_rpc_service(VariablesStore::new());
   assert!(var_svc.call_with_context(&denied, "list_keys", Vec::new()).await.is_ok());
   assert!(var_svc.call_with_context(&denied, "list_keys", vec![0x01]).await.unwrap_err().contains("trailing"));
-
-  // 7. Single-key and KV-key RPC fast-path decoders reject overflowing, overlong, and truncated varints.
-  let env_allow = env_rpc_service_with_keys(["A".to_owned(), "".to_owned()].into_iter().collect(), |_| Some("v".to_owned()));
-  let var_store = VariablesStore::new();
+  let (env_allow, var_store) = (env_rpc_service_with_keys(["A".to_owned(), "".to_owned()].into_iter().collect(), |_| Some("v".to_owned())), VariablesStore::new());
   var_store.set("A", "v");
   var_store.set("", "v");
   let var_allow = variables_rpc_service(var_store);
@@ -1489,16 +1326,13 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
     assert!(env_allow.call_with_context(&host, "get", bad.to_vec()).await.is_err(), "env.get must reject {bad:02x?}");
     assert!(var_allow.call_with_context(&host, "get", bad.to_vec()).await.is_err(), "variables.get must reject {bad:02x?}");
     for method in ["get", "delete", "exists"] {
-      // Malformed varint in `store` field
       assert!(svc.call_with_context(&host, method, bad.to_vec()).await.is_err(), "kv.{method} must reject bad store varint {bad:02x?}");
-      // Valid `store = "s"` followed by malformed varint in `key` field
       let mut bad_key = vec![0x01, b's'];
       bad_key.extend_from_slice(bad);
       assert!(svc.call_with_context(&host, method, bad_key).await.is_err(), "kv.{method} must reject bad key varint {bad:02x?}");
     }
   }
 }
-
 #[cfg(feature = "bridges")]
 #[tokio::test]
 async fn byte_bus_kv_pagination_cas_and_batch_e2e() {
@@ -1506,11 +1340,9 @@ async fn byte_bus_kv_pagination_cas_and_batch_e2e() {
     KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvGetManyRequest, KvGetManyResponse, KvGetVersionedRequest, KvGetVersionedResponse,
     KvListKeysPageRequest, KvListKeysPageResponse, KvSetEntry, KvSetManyRequest,
   };
-
   let ctx = Context::new();
   ctx.provide_named(SERVICE_KV, Arc::new(kv_rpc_service(KvStore::new()))).unwrap();
-  let kp = MlDsa65Keypair::generate().unwrap();
-  let wasm = guest_wasm_bytes();
+  let (kp, wasm) = (MlDsa65Keypair::generate().unwrap(), guest_wasm_bytes());
   let sig = sign_bytes(&kp, wasm, Some("kv-e2e"));
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.max_concurrent_instances = Some(4);
@@ -1518,7 +1350,6 @@ async fn byte_bus_kv_pagination_cas_and_batch_e2e() {
   let manifest = with_inline_sig(&kp, wasm, WasmPluginManifest::new("kv-e2e").with_inject([SERVICE_KV]).with_allowed_provides(["kv_e2e"]).with_allowed_kv_stores(["app"]));
   let (fiber, handle, _) =
     mount_e2e(&ctx, &loader, "kv-e2e", opts_envelope(sig), Inject::default(), Some(manifest), E2eConfig { service_name: "kv_e2e".into(), subscribe_topic: String::new(), greeting: "kv".into() }).await;
-
   let (): () = guest_kv_call(
     &handle,
     "kv_e2e",
@@ -1538,13 +1369,11 @@ async fn byte_bus_kv_pagination_cas_and_batch_e2e() {
     guest_kv_call::<_, KvGetManyResponse>(&handle, "kv_e2e", "get_many", &KvGetManyRequest { store: "app".into(), keys: vec!["u:02".into(), "missing".into(), "u:01".into()] }).await.values,
     vec![Some(b"bob".to_vec()), None, Some(b"alice".to_vec())]
   );
-
   let p1: KvListKeysPageResponse = guest_kv_call(&handle, "kv_e2e", "list_keys_page", &KvListKeysPageRequest { store: "app".into(), prefix: Some("u:".into()), cursor: None, limit: Some(2) }).await;
   assert_eq!((p1.keys, p1.next_cursor.as_deref()), (vec!["u:01".into(), "u:02".into()], Some("u:02")));
   let p2: KvListKeysPageResponse =
     guest_kv_call(&handle, "kv_e2e", "list_keys_page", &KvListKeysPageRequest { store: "app".into(), prefix: Some("u:".into()), cursor: p1.next_cursor, limit: Some(2) }).await;
   assert_eq!((p2.keys, p2.next_cursor), (vec!["u:03".into()], None));
-
   let initial_ver = guest_kv_call::<_, KvGetVersionedResponse>(&handle, "kv_e2e", "get_versioned", &KvGetVersionedRequest { store: "app".into(), key: "cfg".into() }).await.entry.unwrap().version;
   let mut tasks = Vec::new();
   for i in 0..4usize {
@@ -1576,15 +1405,12 @@ async fn byte_bus_kv_pagination_cas_and_batch_e2e() {
   );
   fiber.dispose().await.unwrap();
 }
-
 #[cfg(feature = "bridge-ssr")]
 #[tokio::test]
 async fn ssr_bridge_lazy_snapshot_bulk_register_and_remove() {
   use cordis_package_wasm::wire::services::ssr::{RegisterSlotProviderRequest, RegisterSlotProviderResponse, SlotProviderSource, UnregisterSlotProviderRequest};
-
   let bridge = SsrBridge::new();
-  let svc = ssr_rpc_service(bridge.clone());
-  let caller = WasmRpcCallerContext::host();
+  let (svc, caller) = (ssr_rpc_service(bridge.clone()), WasmRpcCallerContext::host());
   let mut ids = Vec::new();
   for i in 0..60i32 {
     let resp: RegisterSlotProviderResponse =
@@ -1602,14 +1428,11 @@ async fn ssr_bridge_lazy_snapshot_bulk_register_and_remove() {
     svc.call_with_context(&caller, "unregister_slot_provider", encode_postcard(&UnregisterSlotProviderRequest { slot_id: *id }).unwrap()).await.unwrap();
   }
   assert_eq!((bridge.slot_provider_count(), bridge.render_slot("footer", b"").await), (0, None));
-
-  // Oversized text slot payloads are rejected both at default MAX_RENDERED_SLOT_BYTES and custom cap.
   let oversized_default =
     RegisterSlotProviderRequest { slot_name: "hero".into(), source: SlotProviderSource::Text("x".repeat(cordis_package_wasm::bridges::ssr::MAX_RENDERED_SLOT_BYTES + 1)), priority: 0 };
   let err = svc.call_with_context(&caller, "register_slot_provider", encode_postcard(&oversized_default).unwrap()).await.unwrap_err();
   assert!(err.contains("exceeds maximum allowed"), "unexpected error: {err}");
   assert_eq!(bridge.slot_provider_count(), 0);
-
   let capped = SsrBridge::new().with_max_rendered_slot_bytes(64);
   let capped_svc = ssr_rpc_service(capped.clone());
   let ok_at_cap: RegisterSlotProviderResponse =
@@ -1620,20 +1443,16 @@ async fn ssr_bridge_lazy_snapshot_bulk_register_and_remove() {
   assert!(err.contains("exceeds maximum allowed"), "unexpected error: {err}");
   assert_eq!(capped.slot_provider_count(), 1);
 }
-
 #[cfg(feature = "bridge-timer")]
 #[tokio::test]
 async fn timer_bridge_rejects_trailing_bytes_and_oversized_named_timer_name() {
   use cordis_package_wasm::wire::services::timer::{ConflictPolicy, NamedTimerKind, ScheduleNamedTimerRequest};
-
-  let svc = timer_rpc_service(Context::new());
-  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::from(["tick".into()])), &WasmResourceLimits::default());
+  let (svc, caller) = (timer_rpc_service(Context::new()), WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::from(["tick".into()])), &WasmResourceLimits::default()));
   assert!(svc.call_with_context(&caller, "list_named", Vec::new()).await.is_ok());
   assert!(svc.call_with_context(&caller, "list_named", vec![0x01]).await.unwrap_err().contains("trailing"));
   let oversized = ScheduleNamedTimerRequest { name: "a".repeat(257), kind: NamedTimerKind::Timeout { delay_ms: 100 }, event_name: "tick".into(), payload: Vec::new(), policy: ConflictPolicy::Replace };
   assert!(svc.call_with_context(&caller, "schedule_named", encode_postcard(&oversized).unwrap()).await.unwrap_err().contains("exceeds maximum allowed"));
 }
-
 #[cfg(feature = "bridge-timer")]
 #[tokio::test(start_paused = true)]
 async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
@@ -1642,11 +1461,8 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
     NextRunsRequest, NextRunsResponse, PauseNamedTimerResponse, PauseTimerResponse, ResumeNamedTimerResponse, ResumeTimerResponse, ScheduleCronRequest, ScheduleNamedTimerRequest,
     ScheduleTimerRequest, ScheduleTimerResponse, TimerIdRequest, TriggerTimerResponse, WireTimerKind,
   };
-
   let root = Context::new();
-  let svc = timer_rpc_service(root.clone());
-  let events = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
-  let ev_notify = Arc::new(Notify::new());
+  let (svc, events, ev_notify) = (timer_rpc_service(root.clone()), Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new())), Arc::new(Notify::new()));
   let (ev_c, en_c) = (Arc::clone(&events), Arc::clone(&ev_notify));
   let _sub = root
     .on::<WasmEvent, _>(
@@ -1658,14 +1474,9 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
       EventOptions::default(),
     )
     .unwrap();
-
-  let allowed = Arc::new(HashSet::from(["tick".to_owned(), "cron".to_owned(), "once".to_owned()]));
-  let limits = WasmResourceLimits::default();
+  let (allowed, limits) = (Arc::new(HashSet::from(["tick".to_owned(), "cron".to_owned(), "once".to_owned()])), WasmResourceLimits::default());
   let plugin_a = WasmRpcCallerContext::for_plugin(1, Arc::clone(&allowed), &limits).with_context(root.clone());
-  let plugin_b = WasmRpcCallerContext::for_plugin(2, Arc::clone(&allowed), &limits).with_context(root.clone());
-  let host = WasmRpcCallerContext::host().with_context(root.clone());
-
-  // 1. Named Interval timer: native pause stops scheduled ticks; trigger fires while paused without unpausing; resume restarts schedule.
+  let (plugin_b, host) = (WasmRpcCallerContext::for_plugin(2, Arc::clone(&allowed), &limits).with_context(root.clone()), WasmRpcCallerContext::host().with_context(root.clone()));
   let iv_resp: ScheduleTimerResponse = rpc_call(
     &svc,
     &plugin_a,
@@ -1675,17 +1486,13 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
   .await
   .unwrap();
   assert!(iv_resp.timer_id > 0);
-
   let info_initial: GetNamedTimerResponse = rpc_call(&svc, &plugin_a, "get_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
   let info_initial = info_initial.info.expect("heartbeat info");
   assert_eq!((info_initial.timer_id, info_initial.paused, info_initial.run_count, info_initial.skipped_count), (iv_resp.timer_id, false, 0, 0));
   assert!(info_initial.next_run_utc_ms.is_some());
-
   let next3: NextRunsResponse = rpc_call(&svc, &plugin_a, "next_runs", &NextRunsRequest { timer_id: iv_resp.timer_id, count: 3 }).await.unwrap();
   assert_eq!(next3.timestamps_utc_ms.len(), 3);
   assert!(next3.timestamps_utc_ms[0] < next3.timestamps_utc_ms[1] && next3.timestamps_utc_ms[1] < next3.timestamps_utc_ms[2]);
-
-  // Pause via native cordis-timer handle: advancing 500ms must emit 0 events, next_run becomes None.
   let paused: PauseNamedTimerResponse = rpc_call(&svc, &plugin_a, "pause_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
   assert!(paused.paused);
   assert!(!rpc_call::<_, PauseNamedTimerResponse>(&svc, &plugin_a, "pause_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap().paused);
@@ -1693,27 +1500,19 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
   let info_paused = info_paused.info.expect("timer info while paused");
   assert_eq!((info_paused.kind, info_paused.active, info_paused.paused, info_paused.next_run_utc_ms, info_paused.runs), (WireTimerKind::Every, true, true, None, 0));
   assert!(rpc_call::<_, NextRunsResponse>(&svc, &plugin_a, "next_runs", &NextRunsRequest { timer_id: iv_resp.timer_id, count: 3 }).await.unwrap().timestamps_utc_ms.is_empty());
-
   tokio::time::advance(Duration::from_millis(500)).await;
   assert!(events.lock().unwrap().is_empty(), "paused interval must not fire on schedule");
-
-  // On-demand trigger_named fires immediately even while paused, without unpausing regular schedule.
   let trig: TriggerTimerResponse = rpc_call(&svc, &plugin_a, "trigger_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
   assert!(trig.triggered);
   common::wait_until(&ev_notify, Duration::from_secs(2), "triggered named interval event", || events.lock().unwrap().len() == 1).await;
   assert_eq!(events.lock().unwrap()[0], ("tick".to_owned(), b"iv".to_vec()));
-
   let info_after_trig: GetNamedTimerResponse = rpc_call(&svc, &plugin_a, "get_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
   let info_after_trig = info_after_trig.info.expect("info after trigger");
   assert_eq!((info_after_trig.paused, info_after_trig.run_count, info_after_trig.skipped_count), (true, 1, 0));
   assert!(info_after_trig.last_run_utc_ms.is_some());
   assert!(info_after_trig.next_run_utc_ms.is_none());
-
-  // Advancing another 300ms while still paused must NOT fire again.
   tokio::time::advance(Duration::from_millis(300)).await;
   assert_eq!(events.lock().unwrap().len(), 1);
-
-  // Resume via native handle -> next scheduled tick fires after 100ms.
   let resumed: ResumeNamedTimerResponse = rpc_call(&svc, &plugin_a, "resume_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
   assert!(resumed.resumed);
   assert!(!rpc_call::<_, ResumeNamedTimerResponse>(&svc, &plugin_a, "resume_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap().resumed);
@@ -1721,19 +1520,14 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
   common::wait_until(&ev_notify, Duration::from_secs(2), "resumed interval tick", || events.lock().unwrap().len() == 2).await;
   let info_resumed: GetNamedTimerResponse = rpc_call(&svc, &plugin_a, "get_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
   assert_eq!(info_resumed.info.expect("resumed info").run_count, 2);
-
-  // 2. Anonymous one-shot (After) + Cron timers: by-ID pause/resume/trigger/get/list/active_count/next_runs + ownership isolation.
   let after_resp: ScheduleTimerResponse =
     rpc_call(&svc, &plugin_a, "schedule", &ScheduleTimerRequest { delay_ms: 200, event_name: "once".into(), payload: b"a1".to_vec(), repeat: false }).await.unwrap();
   let cron_resp: ScheduleTimerResponse =
     rpc_call(&svc, &plugin_a, "schedule_cron", &ScheduleCronRequest { expression: "0 * * * * *".into(), utc_offset_secs: 0, event_name: "cron".into(), payload: b"cr".to_vec() }).await.unwrap();
-
-  // Plugin A sees 3 active timers; Plugin B sees 0 and cannot pause/resume/trigger/get/next_runs Plugin A's timers; Host sees all 3.
   let count_a: ActiveTimerCountResponse = rpc_call(&svc, &plugin_a, "active_count", &()).await.unwrap();
   let count_b: ActiveTimerCountResponse = rpc_call(&svc, &plugin_b, "active_count", &()).await.unwrap();
   let count_host: ActiveTimerCountResponse = rpc_call(&svc, &host, "active_count", &()).await.unwrap();
   assert_eq!((count_a.count, count_b.count, count_host.count), (3, 0, 3));
-
   let list_a: ListTimersResponse = rpc_call(&svc, &plugin_a, "list", &()).await.unwrap();
   assert_eq!(list_a.timers.len(), 3);
   assert_eq!(
@@ -1746,24 +1540,18 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
   assert!(!rpc_call::<_, TriggerTimerResponse>(&svc, &plugin_b, "trigger", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().triggered);
   assert!(!rpc_call::<_, TriggerTimerResponse>(&svc, &plugin_b, "trigger_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap().triggered);
   assert!(rpc_call::<_, NextRunsResponse>(&svc, &plugin_b, "next_runs", &NextRunsRequest { timer_id: cron_resp.timer_id, count: 3 }).await.unwrap().timestamps_utc_ms.is_empty());
-
-  // Cron next_runs returns 3 ascending timestamps; by-ID pause + trigger fires immediately while paused.
   let cron_next: NextRunsResponse = rpc_call(&svc, &plugin_a, "next_runs", &NextRunsRequest { timer_id: cron_resp.timer_id, count: 3 }).await.unwrap();
   assert_eq!(cron_next.timestamps_utc_ms.len(), 3);
   assert!(cron_next.timestamps_utc_ms[0] < cron_next.timestamps_utc_ms[1] && cron_next.timestamps_utc_ms[1] < cron_next.timestamps_utc_ms[2]);
   assert!(rpc_call::<_, PauseTimerResponse>(&svc, &plugin_a, "pause", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().paused);
   assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &plugin_a, "trigger", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().triggered);
   common::wait_until(&ev_notify, Duration::from_secs(2), "triggered cron event", || events.lock().unwrap().iter().any(|(e, p)| e == "cron" && p == b"cr")).await;
-
-  // Anonymous After timer paused via native handle does NOT expire while paused, then fires after resume + remaining delay.
   assert!(rpc_call::<_, PauseTimerResponse>(&svc, &plugin_a, "pause", &TimerIdRequest { timer_id: after_resp.timer_id }).await.unwrap().paused);
   tokio::time::advance(Duration::from_millis(500)).await;
   assert!(!events.lock().unwrap().iter().any(|(e, _)| e == "once"), "paused anonymous After timer must not fire");
   assert!(rpc_call::<_, ResumeTimerResponse>(&svc, &plugin_a, "resume", &TimerIdRequest { timer_id: after_resp.timer_id }).await.unwrap().resumed);
   tokio::time::advance(Duration::from_millis(200)).await;
   common::wait_until(&ev_notify, Duration::from_secs(2), "resumed anonymous After event", || events.lock().unwrap().iter().any(|(e, p)| e == "once" && p == b"a1")).await;
-
-  // 3. Paused named Timeout triggered on demand emits immediately and cleans up its entry.
   let _named_to: ScheduleTimerResponse = rpc_call(
     &svc,
     &plugin_a,
@@ -1775,8 +1563,6 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
   assert!(rpc_call::<_, PauseNamedTimerResponse>(&svc, &plugin_a, "pause_named", &NamedTimerRequest { name: "oneshot-trig".into() }).await.unwrap().paused);
   assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &plugin_a, "trigger_named", &NamedTimerRequest { name: "oneshot-trig".into() }).await.unwrap().triggered);
   common::wait_until(&ev_notify, Duration::from_secs(2), "triggered paused named timeout", || events.lock().unwrap().iter().any(|(e, p)| e == "once" && p == b"nt")).await;
-
-  // Cleanup remaining timers and verify active_count drops to 0.
   assert!(rpc_call::<_, CancelTimerResponse>(&svc, &plugin_a, "cancel_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap().cancelled);
   assert!(rpc_call::<_, CancelTimerResponse>(&svc, &plugin_a, "cancel", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().cancelled);
   let named_left: ListNamedTimersResponse = rpc_call(&svc, &plugin_a, "list_named", &()).await.unwrap();
@@ -1784,7 +1570,6 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
   assert_eq!(rpc_call::<_, ActiveTimerCountResponse>(&svc, &plugin_a, "active_count", &()).await.unwrap().count, 0);
   root.fiber().dispose().await.unwrap();
 }
-
 #[cfg(feature = "bridge-timer")]
 #[tokio::test(start_paused = true)]
 async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
@@ -1792,12 +1577,8 @@ async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
   use cordis_package_wasm::wire::services::timer::{
     ConflictPolicy, NamedTimerKind, NamedTimerRequest, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, TimerIdRequest, TriggerTimerResponse,
   };
-
   let root = Context::new();
-  let svc = timer_rpc_service(root.clone());
-  let allowed = Arc::new(HashSet::from(["tick".to_owned(), "cron".to_owned()]));
-
-  // 1. 6-field second-level cron schedules violating min_timer_interval_ms are rejected.
+  let (svc, allowed) = (timer_rpc_service(root.clone()), Arc::new(HashSet::from(["tick".to_owned(), "cron".to_owned()])));
   let cron_limits = WasmResourceLimits { min_timer_interval_ms: 5_000, ..Default::default() };
   let cron_caller = WasmRpcCallerContext::for_plugin(10, Arc::clone(&allowed), &cron_limits).with_context(root.clone());
   for bad_expr in ["* * * * * *", "0,1 * * * * *", "*/2 * * * * *"] {
@@ -1826,7 +1607,6 @@ async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
   .await
   .unwrap_err();
   assert!(named_bad.contains("below minimum allowed"), "expected named cron min-interval rejection, got: {named_bad}");
-  // 5-second 6-field cron and 5-field (60s) cron both satisfy min_timer_interval_ms = 5_000.
   assert!(
     rpc_call::<_, ScheduleTimerResponse>(
       &svc,
@@ -1847,8 +1627,6 @@ async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
     .await
     .is_ok()
   );
-
-  // 2. Manual trigger & trigger_named are throttled by min_timer_interval_ms.
   let throttle_limits = WasmResourceLimits { min_timer_interval_ms: 500, ..Default::default() };
   let throttle_caller = WasmRpcCallerContext::for_plugin(11, Arc::clone(&allowed), &throttle_limits).with_context(root.clone());
   let anon: ScheduleTimerResponse =
@@ -1861,7 +1639,6 @@ async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
   )
   .await
   .unwrap();
-
   assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger", &TimerIdRequest { timer_id: anon.timer_id }).await.unwrap().triggered);
   let err_imm = rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger", &TimerIdRequest { timer_id: anon.timer_id }).await.unwrap_err();
   assert!(err_imm.contains("throttled"), "expected immediate trigger throttle, got: {err_imm}");
@@ -1870,8 +1647,6 @@ async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
   assert!(err_early.contains("throttled"), "expected early trigger throttle, got: {err_early}");
   tokio::time::advance(Duration::from_millis(1)).await;
   assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger", &TimerIdRequest { timer_id: anon.timer_id }).await.unwrap().triggered);
-
-  // trigger_named and by-ID trigger share the same per-timer throttle window.
   assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger_named", &NamedTimerRequest { name: "manual-job".into() }).await.unwrap().triggered);
   let err_named = rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger_named", &NamedTimerRequest { name: "manual-job".into() }).await.unwrap_err();
   assert!(err_named.contains("throttled"), "expected trigger_named throttle, got: {err_named}");
@@ -1879,21 +1654,15 @@ async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
   assert!(err_cross.contains("throttled"), "expected cross trigger throttle, got: {err_cross}");
   tokio::time::advance(Duration::from_millis(500)).await;
   assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger_named", &NamedTimerRequest { name: "manual-job".into() }).await.unwrap().triggered);
-
-  // 3. Direct max_event_hops = 0 rejects timer scheduling immediately.
   let zero_hop_limits = WasmResourceLimits { max_event_hops: 0, ..Default::default() };
   let zero_hop_caller = WasmRpcCallerContext::for_plugin(12, Arc::clone(&allowed), &zero_hop_limits).with_context(root.clone());
   let err_zero =
     rpc_call::<_, ScheduleTimerResponse>(&svc, &zero_hop_caller, "schedule", &ScheduleTimerRequest { delay_ms: 50, event_name: "tick".into(), payload: Vec::new(), repeat: false }).await.unwrap_err();
   assert!(err_zero.contains("event hop limit exceeded"), "expected hop limit error, got: {err_zero}");
-
-  // 4. End-to-end WASM plugin timer-to-event-to-timer loop is halted by max_event_hops = 2.
   let loop_ctx = Context::new();
   loop_ctx.provide_named(SERVICE_TIMER, Arc::new(timer_rpc_service(loop_ctx.clone()))).unwrap();
-  let deliveries = Arc::new(AtomicUsize::new(0));
-  let hop_rejected = Arc::new(Notify::new());
-  let del_c = Arc::clone(&deliveries);
-  let del_notify = Arc::new(Notify::new());
+  let (deliveries, hop_rejected) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+  let (del_c, del_notify) = (Arc::clone(&deliveries), Arc::new(Notify::new()));
   let del_n = Arc::clone(&del_notify);
   loop_ctx
     .provide_named(
@@ -1918,28 +1687,21 @@ async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
   let comp = loop_loader.load_bytes("timer-loop", loop_wasm, ComponentOptions::new().with_inject(Inject::from([SERVICE_TIMER, "recorder"]))).await.unwrap();
   let fiber = loop_ctx.use_component(comp).unwrap();
   fiber.await_active().await.unwrap();
-
   let rejected_fut = hop_rejected.notified();
   tokio::pin!(rejected_fut);
   rejected_fut.as_mut().enable();
-
-  // Hop 1 fires at +20ms -> schedules Hop 2; Hop 2 fires at +40ms -> attempts Hop 3 -> rejected!
   tokio::time::advance(Duration::from_millis(20)).await;
   common::wait_until(&del_notify, Duration::from_secs(2), "hop 1 delivery", || deliveries.load(Ordering::SeqCst) >= 1).await;
   tokio::time::advance(Duration::from_millis(20)).await;
   common::wait_until(&del_notify, Duration::from_secs(2), "hop 2 delivery", || deliveries.load(Ordering::SeqCst) >= 2).await;
   tokio::time::timeout(Duration::from_secs(2), rejected_fut).await.expect("timer hop limit warning on hop 3 attempt");
-
-  // Advancing further must NOT produce any additional deliveries.
   tokio::time::advance(Duration::from_millis(200)).await;
   tokio::task::yield_now().await;
   assert_eq!(deliveries.load(Ordering::SeqCst), 2);
-
   fiber.dispose().await.unwrap();
   loop_ctx.fiber().dispose().await.unwrap();
   root.fiber().dispose().await.unwrap();
 }
-
 #[cfg(feature = "bridge-http")]
 #[tokio::test]
 async fn outbound_http_stream_download_cap_and_close_race() {
@@ -1950,8 +1712,6 @@ async fn outbound_http_stream_download_cap_and_close_race() {
     HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest,
   };
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-  // 1. Cumulative download byte cap (700B ok, 3000B > 1500B rejected and stream closed).
   let (addr, server_task) = common::spawn_tcp_server_concurrent(2, |_, mut s| async move {
     let mut buf = [0u8; 1024];
     let n = s.read(&mut buf).await.unwrap_or(0);
@@ -1962,11 +1722,8 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   })
   .await;
   let ctx = Context::new();
-  let http = Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap());
-  let policy = WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false);
-  let svc = http_client_rpc_service_with_limits(Arc::clone(&http), policy.clone(), 1024, 1500);
-  let host = WasmRpcCallerContext::host();
-
+  let (http, policy) = (Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap()), WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false));
+  let (svc, host) = (http_client_rpc_service_with_limits(Arc::clone(&http), policy.clone(), 1024, 1500), WasmRpcCallerContext::host());
   let opened: HttpStreamOpenResponse =
     rpc_call(&svc, &host, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/small"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) })
       .await
@@ -1980,7 +1737,6 @@ async fn outbound_http_stream_download_cap_and_close_race() {
     }
   }
   assert!(received.len() == 700 && received.iter().all(|&b| b == b's'));
-
   let large: HttpStreamOpenResponse =
     rpc_call(&svc, &host, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/large"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) })
       .await
@@ -2004,8 +1760,6 @@ async fn outbound_http_stream_download_cap_and_close_race() {
       .contains("not found or already closed")
   );
   server_task.abort();
-
-  // 2. stream_finish racing with stream_close must not leak a download handle.
   let (req_rx, rel_tx) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
   let (rn, rln) = (Arc::clone(&req_rx), Arc::clone(&rel_tx));
   let (addr2, t2) = common::spawn_tcp_server(1, move |_, mut s| {
@@ -2037,14 +1791,11 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   assert!(read_err.contains("not found") || read_err.contains("closed"), "unexpected stream_read error after close: {read_err}");
   let _ = t2.await;
 }
-
 #[cfg(feature = "bridge-server")]
 #[tokio::test]
 async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
   use cordis_package_wasm::wire::services::SERVICE_SERVER;
   use cordis_package_wasm::wire::services::server::{HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, RegisterRouteResponse};
-
-  // 1. Reserved prefix bypass attempts blocked; safe paths allowed.
   let val_svc = server_rpc_service(ServerRouteRegistry::new().with_reserved_route_prefixes(["/hmr", "/admin/internal"]));
   let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default());
   for bad in [
@@ -2062,70 +1813,15 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
       rpc_call::<_, RegisterRouteResponse>(&val_svc, &caller, "register_route", &RegisterRouteRequest { method: "GET".into(), path: ok.into(), event_name: "h".into() }).await.unwrap().route_id > 0
     );
   }
-
-  // 2. Pooled streaming route preserves instance affinity across concurrent requests & early drop.
   let open1 = encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers: vec![], stream_id: 1, initial_chunk: b"init1-".to_vec(), eof: false }).unwrap();
   let open2 = encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers: vec![], stream_id: 2, initial_chunk: b"init2-".to_vec(), eof: false }).unwrap();
   let chunk1 = encode_postcard(&HttpStreamChunkResponse { chunk: b"mid1-".to_vec(), eof: false }).unwrap();
   let chunk2 = encode_postcard(&HttpStreamChunkResponse { chunk: b"mid2-".to_vec(), eof: false }).unwrap();
   let eof1 = encode_postcard(&HttpStreamChunkResponse { chunk: b"end1".to_vec(), eof: true }).unwrap();
-  let eof2 = encode_postcard(&HttpStreamChunkResponse { chunk: b"end2".to_vec(), eof: true }).unwrap();
-  let close_b = encode_postcard(&HttpStreamRouteCloseResponse { closed: true }).unwrap();
-  let reg_req = encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/stream".into(), event_name: "open_stream".into() }).unwrap();
-
-  let mem = common::mem_mod_wat(2, 8192, "");
+  let (eof2, close_b) = (encode_postcard(&HttpStreamChunkResponse { chunk: b"end2".to_vec(), eof: true }).unwrap(), encode_postcard(&HttpStreamRouteCloseResponse { closed: true }).unwrap());
+  let (reg_req, mem) = (encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/stream".into(), event_name: "open_stream".into() }).unwrap(), common::mem_mod_wat(2, 8192, ""));
   let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-  {mem}
-  (alias export $host "call" (func $host_call))
-  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
-    (global $active_stream (mut i32) (i32.const 0))
-    (global $stage (mut i32) (i32.const 0))
-    (data (i32.const 64) "server") (data (i32.const 80) "register_streaming_route")
-    (data (i32.const 128) "stream_gate") (data (i32.const 160) "open") (data (i32.const 176) "close") (data (i32.const 200) "wrong instance affinity")
-    (data (i32.const 1024) "{reg_req_b}") (data (i32.const 1280) "{open1_b}") (data (i32.const 1536) "{open2_b}")
-    (data (i32.const 1792) "{chunk1_b}") (data (i32.const 2048) "{chunk2_b}") (data (i32.const 2304) "{eof1_b}") (data (i32.const 2560) "{eof2_b}") (data (i32.const 2816) "{close_b}")
-    (func (export "apply") (param i32 i32) (result i32)
-      (call $host_call (i32.const 64) (i32.const 6) (i32.const 80) (i32.const 24) (i32.const 1024) (i32.const {reg_req_len}) (i32.const 320))
-      (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-      (local $m0 i32) (local $id i32) (local $ret_ptr i32) (local $ret_len i32)
-      (local.set $m0 (i32.load8_u (local.get $meth_ptr)))
-      (if (i32.eq (local.get $m0) (i32.const 111)) (then
-        (call $host_call (i32.const 128) (i32.const 11) (i32.const 160) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 384))
-        (local.set $id (i32.load8_u (i32.load (i32.const 388))))
-        (global.set $active_stream (local.get $id)) (global.set $stage (i32.const 0))
-        (if (i32.eq (local.get $id) (i32.const 1)) (then (local.set $ret_ptr (i32.const 1280)) (local.set $ret_len (i32.const {open1_len}))) (else (local.set $ret_ptr (i32.const 1536)) (local.set $ret_len (i32.const {open2_len}))))
-        (i32.store (i32.const 512) (i32.const 0)) (i32.store (i32.const 516) (local.get $ret_ptr)) (i32.store (i32.const 520) (local.get $ret_len)) (return (i32.const 512))
-      ))
-      (local.set $id (i32.load8_u (local.get $payload_ptr)))
-      (if (i32.ne (local.get $id) (global.get $active_stream)) (then
-        (i32.store (i32.const 512) (i32.const 1)) (i32.store (i32.const 516) (i32.const 200)) (i32.store (i32.const 520) (i32.const 23)) (return (i32.const 512))
-      ))
-      (if (i32.eq (i32.load8_u (i32.add (local.get $meth_ptr) (i32.const 8))) (i32.const 104)) (then
-        (if (i32.eq (global.get $stage) (i32.const 0)) (then
-          (global.set $stage (i32.const 1))
-          (if (i32.eq (local.get $id) (i32.const 1)) (then (local.set $ret_ptr (i32.const 1792)) (local.set $ret_len (i32.const {chunk1_len}))) (else (local.set $ret_ptr (i32.const 2048)) (local.set $ret_len (i32.const {chunk2_len}))))
-        ) (else
-          (if (i32.eq (local.get $id) (i32.const 1)) (then (local.set $ret_ptr (i32.const 2304)) (local.set $ret_len (i32.const {eof1_len}))) (else (local.set $ret_ptr (i32.const 2560)) (local.set $ret_len (i32.const {eof2_len}))))
-        ))
-        (i32.store (i32.const 512) (i32.const 0)) (i32.store (i32.const 516) (local.get $ret_ptr)) (i32.store (i32.const 520) (local.get $ret_len)) (return (i32.const 512))
-      ))
-      (i32.store8 (i32.const 448) (local.get $id))
-      (call $host_call (i32.const 128) (i32.const 11) (i32.const 176) (i32.const 5) (i32.const 448) (i32.const 1) (i32.const 384))
-      (i32.store (i32.const 512) (i32.const 0)) (i32.store (i32.const 516) (i32.const 2816)) (i32.store (i32.const 520) (i32.const {close_len})) (i32.const 512))
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)) (export "host_call" (func $core_host_call))))))
-  {}
-)"#,
+    r#"(component (import "cordis:plugin/host@1.0.0" (instance $host (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))))) )) {mem} (alias export $host "call" (func $host_call)) (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc))) (core module $impl_mod (import "env" "memory" (memory 2)) (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32))) (global $active_stream (mut i32) (i32.const 0)) (global $stage (mut i32) (i32.const 0)) (data (i32.const 64) "server") (data (i32.const 80) "register_streaming_route") (data (i32.const 128) "stream_gate") (data (i32.const 160) "open") (data (i32.const 176) "close") (data (i32.const 200) "wrong instance affinity") (data (i32.const 1024) "{reg_req_b}") (data (i32.const 1280) "{open1_b}") (data (i32.const 1536) "{open2_b}") (data (i32.const 1792) "{chunk1_b}") (data (i32.const 2048) "{chunk2_b}") (data (i32.const 2304) "{eof1_b}") (data (i32.const 2560) "{eof2_b}") (data (i32.const 2816) "{close_b}") (func (export "apply") (param i32 i32) (result i32) (call $host_call (i32.const 64) (i32.const 6) (i32.const 80) (i32.const 24) (i32.const 1024) (i32.const {reg_req_len}) (i32.const 320)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) (local $m0 i32) (local $id i32) (local $ret_ptr i32) (local $ret_len i32) (local.set $m0 (i32.load8_u (local.get $meth_ptr))) (if (i32.eq (local.get $m0) (i32.const 111)) (then (call $host_call (i32.const 128) (i32.const 11) (i32.const 160) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 384)) (local.set $id (i32.load8_u (i32.load (i32.const 388)))) (global.set $active_stream (local.get $id)) (global.set $stage (i32.const 0)) (if (i32.eq (local.get $id) (i32.const 1)) (then (local.set $ret_ptr (i32.const 1280)) (local.set $ret_len (i32.const {open1_len}))) (else (local.set $ret_ptr (i32.const 1536)) (local.set $ret_len (i32.const {open2_len})))) (i32.store (i32.const 512) (i32.const 0)) (i32.store (i32.const 516) (local.get $ret_ptr)) (i32.store (i32.const 520) (local.get $ret_len)) (return (i32.const 512)) )) (local.set $id (i32.load8_u (local.get $payload_ptr))) (if (i32.ne (local.get $id) (global.get $active_stream)) (then (i32.store (i32.const 512) (i32.const 1)) (i32.store (i32.const 516) (i32.const 200)) (i32.store (i32.const 520) (i32.const 23)) (return (i32.const 512)) )) (if (i32.eq (i32.load8_u (i32.add (local.get $meth_ptr) (i32.const 8))) (i32.const 104)) (then (if (i32.eq (global.get $stage) (i32.const 0)) (then (global.set $stage (i32.const 1)) (if (i32.eq (local.get $id) (i32.const 1)) (then (local.set $ret_ptr (i32.const 1792)) (local.set $ret_len (i32.const {chunk1_len}))) (else (local.set $ret_ptr (i32.const 2048)) (local.set $ret_len (i32.const {chunk2_len})))) ) (else (if (i32.eq (local.get $id) (i32.const 1)) (then (local.set $ret_ptr (i32.const 2304)) (local.set $ret_len (i32.const {eof1_len}))) (else (local.set $ret_ptr (i32.const 2560)) (local.set $ret_len (i32.const {eof2_len})))) )) (i32.store (i32.const 512) (i32.const 0)) (i32.store (i32.const 516) (local.get $ret_ptr)) (i32.store (i32.const 520) (local.get $ret_len)) (return (i32.const 512)) )) (i32.store8 (i32.const 448) (local.get $id)) (call $host_call (i32.const 128) (i32.const 11) (i32.const 176) (i32.const 5) (i32.const 448) (i32.const 1) (i32.const 384)) (i32.store (i32.const 512) (i32.const 0)) (i32.store (i32.const 516) (i32.const 2816)) (i32.store (i32.const 520) (i32.const {close_len})) (i32.const 512)) (func (export "dispose")) ) (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)) (export "host_call" (func $core_host_call)))))) {} )"#,
     common::GUEST_LIFTS_AND_EXPORT_WAT,
     reg_req_b = escape_wat_bytes(&reg_req),
     reg_req_len = reg_req.len(),
@@ -2145,11 +1841,9 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
     close_len = close_b.len(),
   );
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
-  let registry = ServerRouteRegistry::new();
+  let (server, registry) = (Server::new_in_memory(&ctx, ServerConfig::default()).unwrap(), ServerRouteRegistry::new());
   registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).unwrap();
   let _srv_disp = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry))).unwrap();
-
   let (open_counter, closed_ids, close_notify) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::<u8>::new())), Arc::new(Notify::new()));
   let (oc, ci, cn) = (Arc::clone(&open_counter), Arc::clone(&closed_ids), Arc::clone(&close_notify));
   let _gate_disp = ctx
@@ -2174,12 +1868,10 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
       })),
     )
     .unwrap();
-
   let limits = WasmResourceLimits { max_call_duration: Some(Duration::from_secs(5)), ..Default::default() };
   let loader = permissive_loader(limits).with_capability_ceiling(WasmCapabilityCeilingPolicy::Allowlist(WasmCapabilitySet::default().with_allowed_inject([SERVICE_SERVER, "stream_gate"])));
   let compiled = compile_bytes(&loader, "stream-pool", wat::parse_str(&wat).unwrap(), CompileOptions::default()).await.unwrap();
   let (fiber, _, _) = mount_plugin(&ctx, &loader, compiled, None, Inject::from_names([SERVICE_SERVER, "stream_gate"])).await;
-
   let mut collected = Vec::new();
   for _ in 0..2 {
     let res = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
@@ -2191,7 +1883,6 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
     collected.push(String::from_utf8(buf).unwrap());
   }
   assert_eq!(collected, ["init1-mid1-end1", "init2-mid2-end2"]);
-
   let res3 = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
   let FinalizedBody::Stream { stream: st3, .. } = res3.body else { panic!() };
   let mut stream3 = st3.into_inner().unwrap();
@@ -2201,24 +1892,19 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
   assert_eq!(*closed_ids.lock().unwrap(), vec![1u8]);
   fiber.dispose().await.unwrap();
 }
-
 #[cfg(feature = "bridge-server")]
 #[tokio::test]
 async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
   use cordis_package_sdk::services::SERVICE_SERVER;
   use cordis_package_wasm::wire::services::server::{HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest};
   use tokio::sync::oneshot;
-
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
-  let registry = ServerRouteRegistry::new();
+  let (server, registry) = (Server::new_in_memory(&ctx, ServerConfig::default()).unwrap(), ServerRouteRegistry::new());
   registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).unwrap();
   let srv_svc = Arc::new(server_rpc_service(registry.clone()));
   let _srv_disp = ctx.provide_named(SERVICE_SERVER, Arc::clone(&srv_svc)).unwrap();
-
   let (tx_sid, rx_sid) = oneshot::channel::<u64>();
-  let tx_sid = Arc::new(Mutex::new(Some(tx_sid)));
-  let release_gate = Arc::new(Notify::new());
+  let (tx_sid, release_gate) = (Arc::new(Mutex::new(Some(tx_sid))), Arc::new(Notify::new()));
   let release_cb = Arc::clone(&release_gate);
   let _gate_disp = ctx
     .provide_named(
@@ -2236,7 +1922,6 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
       })),
     )
     .unwrap();
-
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.initial_fuel = None;
   let loader = permissive_loader(limits).with_allowed_provides(["stream_e2e", SERVICE_SERVER]).with_allowed_events(["e2e:disposed"]);
@@ -2251,8 +1936,6 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
   )
   .await;
   assert_eq!(handle.call_service_typed::<_, Vec<u64>>("stream_e2e", "register_inbound_streaming_routes", &()).await.unwrap().len(), 2);
-
-  // 1. 1.5 MiB inbound streaming upload across 24 x 64 KiB pulls.
   let payload_len = 1_536 * 1024usize;
   let big_payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
   let (mut chunks, mut sig) = (0u64, 0u64);
@@ -2265,14 +1948,10 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
   let resp = server.inject(Request::new("POST", "/stream-upload", headers, Some(big_payload), BodyLimit::from_bytes(usize::MAX))).await;
   let FinalizedBody::Bytes(body_bytes) = resp.body else { panic!() };
   assert_eq!((resp.status, String::from_utf8(body_bytes.to_vec()).unwrap(), registry.active_inbound_stream_count()), (200, format!("{payload_len}:{chunks}:{sig}"), 0));
-
-  // 2. Early rejection returns 401 and releases slot.
   let mut reject_h = Headers::new();
   reject_h.append("x-reject", "1");
   assert_eq!(server.inject(Request::new("POST", "/stream-upload", reject_h, Some(vec![0xAB; 256 * 1024]), BodyLimit::from_bytes(usize::MAX))).await.status, 401);
   assert_eq!(registry.active_inbound_stream_count(), 0);
-
-  // 3. Cross-plugin ownership rejection while stream is active.
   let mut gate_h = Headers::new();
   gate_h.append("x-gate", "1");
   let server_bg = server.clone();
@@ -2291,8 +1970,6 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
   assert_eq!(registry.active_inbound_stream_count(), 1);
   release_gate.notify_one();
   assert_eq!((gated_req.await.unwrap().status, registry.active_inbound_stream_count()), (200, 0));
-
-  // 4. Full-duplex streaming route: 96 KiB lowercase in -> uppercase out.
   let duplex_in: Vec<u8> = (0..(96 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
   let duplex_expected: Vec<u8> = duplex_in.iter().map(u8::to_ascii_uppercase).collect();
   let duplex_resp = server.inject(Request::new("POST", "/duplex-echo", Headers::new(), Some(duplex_in), BodyLimit::from_bytes(usize::MAX))).await;
@@ -2305,11 +1982,8 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
   drop(stream);
   assert_eq!((collected, registry.active_inbound_stream_count()), (duplex_expected, 0));
   fiber.dispose().await.unwrap();
-
-  // 5. Cumulative byte limit (64 KiB) returns 413 and releases slot.
   let ctx2 = Context::new();
-  let server2 = Server::new_in_memory(&ctx2, ServerConfig::default()).unwrap();
-  let reg2 = ServerRouteRegistry::new().with_max_inbound_stream_bytes(64 * 1024);
+  let (server2, reg2) = (Server::new_in_memory(&ctx2, ServerConfig::default()).unwrap(), ServerRouteRegistry::new().with_max_inbound_stream_bytes(64 * 1024));
   reg2.attach_http_bridge(WasmHttpBridge::new(server2.clone())).unwrap();
   let _d2 = ctx2.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(reg2.clone()))).unwrap();
   let mut lim2 = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
@@ -2330,22 +2004,16 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
   assert_eq!(reg2.active_inbound_stream_count(), 0);
   f2.dispose().await.unwrap();
 }
-
 #[cfg(all(feature = "bridge-ssr", feature = "bridge-template", feature = "bridge-server"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() {
   use cordis_package_wasm::wire::services::ssr::{RenderTemplateRequest, RenderTemplateResponse};
   use cordis_template::{TemplateConfig, TemplateService, TemplateValue as CTemplateValue, mount_template_route, template_component_with_config};
-
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
-  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
+  let (server, cfg) = (Server::new_in_memory(&ctx, ServerConfig::default()).unwrap(), TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() });
   let tpl_fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
   tpl_fiber.await_active().await.unwrap();
-  let templates = ctx.get_service::<TemplateService>().unwrap();
-
-  let entered = Arc::new(tokio::sync::Notify::new());
-  let release = Arc::new(std::sync::Barrier::new(2));
+  let (templates, entered, release) = (ctx.get_service::<TemplateService>().unwrap(), Arc::new(tokio::sync::Notify::new()), Arc::new(std::sync::Barrier::new(2)));
   let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
   templates.register_host_fn("hold", move |_| {
     e_cl.notify_one();
@@ -2353,13 +2021,8 @@ async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() 
     Ok(CTemplateValue::String("done".into()))
   });
   templates.register_template("hold.cordis", "<p>{hold()}</p>").unwrap();
-  let _route = mount_template_route(&ctx, "/hold", "hold.cordis", |_| HashMap::new()).unwrap();
-
-  let ssr_svc = Arc::new(ssr_rpc_service(SsrBridge::new()));
-  let caller = WasmRpcCallerContext::host().with_context(ctx.clone());
-  let req_bytes = encode_postcard(&RenderTemplateRequest { template_id: "hold.cordis".into(), props: Vec::new() }).unwrap();
-
-  // 1. HTTP template render holds the sole permit -> WASM ssr_rpc_service fails with TEMPLATE_OVERLOADED.
+  let (_route, ssr_svc) = (mount_template_route(&ctx, "/hold", "hold.cordis", |_| HashMap::new()).unwrap(), Arc::new(ssr_rpc_service(SsrBridge::new())));
+  let (caller, req_bytes) = (WasmRpcCallerContext::host().with_context(ctx.clone()), encode_postcard(&RenderTemplateRequest { template_id: "hold.cordis".into(), props: Vec::new() }).unwrap());
   let http_in_flight = tokio::spawn({
     let srv = server.clone();
     async move { srv.inject(Request::new("GET", "/hold", Headers::new(), None, BodyLimit::default())).await }
@@ -2371,12 +2034,8 @@ async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() 
   assert_eq!(http_resp.status, 200);
   let FinalizedBody::Bytes(http_body) = http_resp.body else { panic!("expected bytes body") };
   assert_eq!(std::str::from_utf8(&http_body).unwrap(), "<p>done</p>");
-
-  // 2. WASM ssr_rpc_service render holds the sole permit -> HTTP template route fails with 503.
   let wasm_in_flight = tokio::spawn({
-    let svc = Arc::clone(&ssr_svc);
-    let c = caller.clone();
-    let payload = req_bytes;
+    let (svc, c, payload) = (Arc::clone(&ssr_svc), caller.clone(), req_bytes);
     async move { svc.call_with_context(&c, "render_template", payload).await }
   });
   tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("wasm template render entered hold host fn");
@@ -2386,26 +2045,18 @@ async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() 
   let wasm_resp_bytes = wasm_in_flight.await.unwrap().unwrap();
   let wasm_resp: RenderTemplateResponse = decode_postcard(&wasm_resp_bytes).unwrap();
   assert_eq!(wasm_resp.html, "<p>done</p>");
-
   tpl_fiber.dispose().await.unwrap();
 }
-
 #[cfg(all(feature = "bridge-server", feature = "bridge-ssr", feature = "bridge-timer"))]
 #[tokio::test(start_paused = true)]
 async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
   use cordis_package_wasm::wire::services::timer::ActiveTimerCountResponse;
   use cordis_package_wasm::wire::services::{SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER};
-
   async fn mount_stateful_plugin(ctx: &Context, limits: WasmResourceLimits) -> (cordis_core::Fiber, WasmPluginHandle, ServerRouteRegistry, SsrBridge, Arc<WasmRpcService>) {
-    let server = Server::new_in_memory(ctx, ServerConfig::default()).unwrap();
-    let reg = ServerRouteRegistry::new();
+    let (server, reg) = (Server::new_in_memory(ctx, ServerConfig::default()).unwrap(), ServerRouteRegistry::new());
     reg.attach_http_bridge(WasmHttpBridge::new(server)).unwrap();
-    let ssr = SsrBridge::new();
-    let timer_svc = Arc::new(timer_rpc_service(ctx.clone()));
-    let _ds = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(reg.clone()))).unwrap();
-    let _dr = ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(ssr.clone()))).unwrap();
-    let _dt = ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc)).unwrap();
-
+    let (ssr, timer_svc, _ds) = (SsrBridge::new(), Arc::new(timer_rpc_service(ctx.clone())), ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(reg.clone()))).unwrap());
+    let (_dr, _dt) = (ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(ssr.clone()))).unwrap(), ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc)).unwrap());
     let loader = permissive_loader(limits).with_allowed_provides(["reapply_e2e", SERVICE_SERVER, SERVICE_SSR]).with_allowed_events(["e2e:disposed", "reapply:anon", "reapply:cron", "reapply:named"]);
     let (fiber, handle, _) = mount_e2e(
       ctx,
@@ -2419,7 +2070,6 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
     .await;
     (fiber, handle, reg, ssr, timer_svc)
   }
-
   async fn assert_counts(reg: &ServerRouteRegistry, ssr: &SsrBridge, timer_svc: &Arc<WasmRpcService>, label: &str) {
     assert_eq!(reg.route_count(), 1, "{label}: route count must stay 1");
     assert_eq!(ssr.head_hook_count(), 1, "{label}: SSR head hook count must stay 1");
@@ -2428,12 +2078,8 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
     let active: ActiveTimerCountResponse = rpc_call(timer_svc, &host, "active_count", &()).await.unwrap();
     assert_eq!(active.count, 3, "{label}: active timer count (1 anon + 1 cron + 1 named) must stay 3");
   }
-
-  // 1. Pool scale-up (concurrent calls with max_concurrent_instances = 2) + trap recovery + ConflictPolicy::Reject outside re-apply.
   {
-    let ctx = Context::new();
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let (ctx, entered, release) = (Context::new(), Arc::new(Notify::new()), Arc::new(Notify::new()));
     let (en, rel) = (Arc::clone(&entered), Arc::clone(&release));
     let _dg = ctx
       .provide_named(
@@ -2448,19 +2094,15 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
         })),
       )
       .unwrap();
-
     let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
     limits.max_concurrent_instances = Some(2);
     limits.max_routes_per_plugin = 1;
     limits.max_head_hooks_per_plugin = 1;
     limits.max_active_timers = 3;
-
     let (fiber, handle, reg, ssr, timer_svc) = mount_stateful_plugin(&ctx, limits).await;
     let initial_ids: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
     assert_eq!(initial_ids.len(), 6);
     assert_counts(&reg, &ssr, &timer_svc, "initial apply").await;
-
-    // Trigger pool scale-up: hold instance 1 in reapply_gate while a second concurrent call instantiates instance 2.
     let h1 = handle.clone();
     let first_call = tokio::spawn(async move { h1.call_service_typed::<(), Vec<u64>>("reapply_e2e", "reapply_hold_and_ids", &()).await });
     tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("first call entered gate");
@@ -2470,26 +2112,19 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
     assert_eq!(scaleup_ids, initial_ids, "scale-up re-apply must return original bridge IDs");
     assert_eq!(held_ids, initial_ids);
     assert_counts(&reg, &ssr, &timer_svc, "after pool scale-up").await;
-
-    // Trigger trap recovery: trap both pooled instances, then call again to force re-instantiation.
     assert!(handle.call_service_typed::<(), Vec<u8>>("reapply_e2e", "trap_now", &()).await.unwrap_err().trap_kind().is_some());
     assert!(handle.call_service_typed::<(), Vec<u8>>("reapply_e2e", "trap_now", &()).await.unwrap_err().trap_kind().is_some());
     let recovered_ids: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
     assert_eq!(recovered_ids, initial_ids, "trap recovery re-apply must return original bridge IDs");
     assert_counts(&reg, &ssr, &timer_svc, "after trap recovery").await;
-
-    // Outside re-apply, schedule_named with ConflictPolicy::Reject must still fail.
     let err = handle.call_service_typed::<(), u64>("reapply_e2e", "schedule_named_reject", &()).await.unwrap_err().to_string();
     assert!(err.contains("already exists"), "expected ConflictPolicy::Reject error outside re-apply, got: {err}");
     assert_counts(&reg, &ssr, &timer_svc, "after runtime reject").await;
-
     fiber.dispose().await.unwrap();
     assert_eq!(reg.route_count(), 0);
     assert_eq!(ssr.head_hook_count(), 0);
     assert_eq!(ssr.slot_provider_count(), 0);
   }
-
-  // 2. Instance recycling via max_invocations_per_instance = 1.
   {
     let ctx = Context::new();
     let _dg = ctx.provide_named("reapply_gate", Arc::new(WasmRpcService::new_sync("reapply_gate", |_, _| Ok(Vec::new())))).unwrap();
@@ -2499,7 +2134,6 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
     limits.max_routes_per_plugin = 1;
     limits.max_head_hooks_per_plugin = 1;
     limits.max_active_timers = 3;
-
     let (fiber, handle, reg, ssr, timer_svc) = mount_stateful_plugin(&ctx, limits).await;
     let id1: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
     let id2: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
@@ -2509,8 +2143,6 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
     assert_counts(&reg, &ssr, &timer_svc, "after max_invocations_per_instance recycle").await;
     fiber.dispose().await.unwrap();
   }
-
-  // 3. Idle expiry via idle_ttl (using paused tokio clock, zero wall-clock sleep).
   {
     let ctx = Context::new();
     let _dg = ctx.provide_named("reapply_gate", Arc::new(WasmRpcService::new_sync("reapply_gate", |_, _| Ok(Vec::new())))).unwrap();
@@ -2520,7 +2152,6 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
     limits.max_routes_per_plugin = 1;
     limits.max_head_hooks_per_plugin = 1;
     limits.max_active_timers = 3;
-
     let (fiber, handle, reg, ssr, timer_svc) = mount_stateful_plugin(&ctx, limits).await;
     let id1: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
     tokio::time::advance(Duration::from_secs(11)).await;
@@ -2530,7 +2161,6 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
     fiber.dispose().await.unwrap();
   }
 }
-
 #[cfg(feature = "bridge-http")]
 #[tokio::test]
 async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quota() {
@@ -2538,7 +2168,6 @@ async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quot
   use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
   use cordis_package_wasm::wire::services::http::{HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
   let (addr, server_task) = common::spawn_tcp_server_concurrent(2, |_, mut s| async move {
     let mut buf = [0u8; 1024];
     let n = s.read(&mut buf).await.unwrap_or(0);
@@ -2553,18 +2182,12 @@ async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quot
     let _ = s.shutdown().await;
   })
   .await;
-
   let ctx = Context::new();
-  let http = Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap());
-  let policy = WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false);
-  let svc = http_client_rpc_service_with_policy(http, policy);
-
-  let limits = WasmResourceLimits { max_payload_bytes: 512, max_open_http_streams: 1, ..Default::default() };
+  let (http, policy) = (Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap()), WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false));
+  let (svc, limits) = (http_client_rpc_service_with_policy(http, policy), WasmResourceLimits { max_payload_bytes: 512, max_open_http_streams: 1, ..Default::default() });
   let origin = format!("http://{addr}");
   let outbound = Arc::new(cordis_package_wasm::OutboundHostMatcher::compile([origin.as_str()]).unwrap());
   let caller = WasmRpcCallerContext::for_plugin(42, Arc::new(HashSet::new()), &limits).with_context(ctx.clone()).with_allowed_outbound_hosts(outbound);
-
-  // 1. Oversized upstream headers exceed caller_max_bytes (512) -> must return an error.
   let err = rpc_call::<_, HttpStreamOpenResponse>(
     &svc,
     &caller,
@@ -2574,12 +2197,8 @@ async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quot
   .await
   .unwrap_err();
   assert!(err.contains("exceeds maximum") || err.contains("too large") || err.contains("512"), "expected bounded encode error, got: {err}");
-
-  // 2. Active open stream count must be 0: stream_id 1 must not be registered.
   let close_res: HttpStreamCloseResponse = rpc_call(&svc, &caller, "stream_close", &HttpStreamCloseRequest { stream_id: 1 }).await.unwrap();
   assert!(!close_res.closed, "failed stream_open must not leave stream_id 1 in HttpStreamRegistry");
-
-  // 3. Subsequent valid stream_open must succeed under max_open_http_streams = 1 (proving zero leaked quota slots).
   let ok_open: HttpStreamOpenResponse =
     rpc_call(&svc, &caller, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/ok"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) })
       .await
@@ -2591,54 +2210,42 @@ async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quot
   assert!(eof.eof);
   server_task.abort();
 }
-
 #[cfg(feature = "bridges")]
 #[test]
 fn kv_increment_zero_ttl_applies_purged_counters_before_early_errors_and_without_double_subtract() {
-  // 1. Parse error on non-integer key after expired keys are purged must not leak total_keys/total_bytes.
   let kv_parse = KvStore::new().with_max_total_keys(2).with_max_total_bytes(32);
   kv_parse.set("s".into(), "exp".into(), b"12345678".to_vec(), Some(50)).unwrap();
   kv_parse.set("s".into(), "bad".into(), b"not-an-int".to_vec(), None).unwrap();
   let bad_bytes = "bad".len() + b"not-an-int".len();
   kv_parse.advance_clock(Duration::from_millis(100));
-
   let err = kv_parse.increment("s".into(), "bad".into(), 1, Some(0)).unwrap_err();
   assert!(err.contains("valid i64"), "expected parse error, got: {err}");
   assert_eq!(kv_parse.total_keys(), 1, "expired key must be subtracted from total_keys on parse error");
   assert_eq!(kv_parse.total_bytes(), bad_bytes, "expired key bytes must be subtracted from total_bytes on parse error");
-  // Tight global cap (max_total_keys=2, max_total_bytes=32) must accept a new key in another store.
   kv_parse.set("other".into(), "ok".into(), b"12345678".to_vec(), None).unwrap();
   assert_eq!(kv_parse.total_keys(), 2);
-
-  // 2. Overflow error on i64::MAX key after expired keys are purged must not leak total_keys/total_bytes.
-  let kv_overflow = KvStore::new().with_max_total_keys(2).with_max_total_bytes(64);
-  let max_val = i64::MAX.to_string().into_bytes();
+  let (kv_overflow, max_val) = (KvStore::new().with_max_total_keys(2).with_max_total_bytes(64), i64::MAX.to_string().into_bytes());
   let max_bytes = "max".len() + max_val.len();
   kv_overflow.set("s".into(), "exp".into(), b"abcdef".to_vec(), Some(50)).unwrap();
   kv_overflow.set("s".into(), "max".into(), max_val, None).unwrap();
   kv_overflow.advance_clock(Duration::from_millis(100));
-
   let err = kv_overflow.increment("s".into(), "max".into(), 1, Some(0)).unwrap_err();
   assert!(err.contains("overflow"), "expected overflow error, got: {err}");
   assert_eq!(kv_overflow.total_keys(), 1, "expired key must be subtracted from total_keys on overflow error");
   assert_eq!(kv_overflow.total_bytes(), max_bytes, "expired key bytes must be subtracted from total_bytes on overflow error");
   kv_overflow.set("other".into(), "ok".into(), b"123456".to_vec(), None).unwrap();
   assert_eq!(kv_overflow.total_keys(), 2);
-
-  // 3. Success path with both expired siblings and live target key must subtract each exactly once (no double-subtract).
   let kv_ok = KvStore::new().with_max_total_keys(3).with_max_total_bytes(64);
   kv_ok.set("other".into(), "keep".into(), b"stay".to_vec(), None).unwrap();
   let keep_bytes = "keep".len() + b"stay".len();
   kv_ok.set("s".into(), "exp".into(), b"gone".to_vec(), Some(50)).unwrap();
   kv_ok.set("s".into(), "ctr".into(), b"41".to_vec(), None).unwrap();
   kv_ok.advance_clock(Duration::from_millis(100));
-
   assert_eq!(kv_ok.increment("s".into(), "ctr".into(), 1, Some(0)).unwrap(), 42);
   assert_eq!(kv_ok.get("s", "ctr"), None);
   assert_eq!(kv_ok.total_keys(), 1, "only other:keep must remain in total_keys");
   assert_eq!(kv_ok.total_bytes(), keep_bytes, "only other:keep bytes must remain in total_bytes");
 }
-
 #[cfg(feature = "bridges")]
 #[test]
 fn kv_compare_and_swap_zero_ttl_on_absent_key_swaps_without_conflict() {
@@ -2652,27 +2259,18 @@ fn kv_compare_and_swap_zero_ttl_on_absent_key_swaps_without_conflict() {
   assert_eq!(kv.get("s", "absent"), None, "zero-TTL entry must expire immediately");
   assert_eq!((kv.total_keys(), kv.total_bytes()), (0, 0));
 }
-
 #[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssr_render_template_owned_permit_contention_and_custom_render_timeout() {
   use cordis_package_wasm::wire::services::ssr::{RenderTemplateRequest, RenderTemplateResponse};
   use cordis_template::{TemplateConfig, TemplateService, TemplateValue as CTemplateValue, template_component_with_config};
-
-  // 1. Owned permit handoff under semaphore contention (max_concurrent_renders = 1):
-  //    two concurrent WASM renders serialize cleanly without exceeding max_in_flight = 1.
-  let ctx = Context::new();
-  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::from_secs(5), ..Default::default() };
+  let (ctx, cfg) = (Context::new(), TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::from_secs(5), ..Default::default() });
   let tpl_fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
   tpl_fiber.await_active().await.unwrap();
-  let templates = ctx.get_service::<TemplateService>().unwrap();
-
-  let in_flight = Arc::new(AtomicUsize::new(0));
-  let max_in_flight = Arc::new(AtomicUsize::new(0));
+  let (templates, in_flight, max_in_flight) = (ctx.get_service::<TemplateService>().unwrap(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
   let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
   let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-  let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
-  let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+  let (entered_slot, release_slot) = (Arc::new(Mutex::new(Some(entered_tx))), Arc::new(Mutex::new(Some(release_rx))));
   let (if_c, mif_c, es_c, rs_c) = (Arc::clone(&in_flight), Arc::clone(&max_in_flight), Arc::clone(&entered_slot), Arc::clone(&release_slot));
   templates.register_host_fn("contend", move |_| {
     let cur = if_c.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2687,11 +2285,8 @@ async fn ssr_render_template_owned_permit_contention_and_custom_render_timeout()
     Ok(CTemplateValue::String("ok".into()))
   });
   templates.register_template("contend.cordis", "<div>{contend()}</div>").unwrap();
-
-  let ssr_svc = Arc::new(ssr_rpc_service(SsrBridge::new()));
-  let caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let (ssr_svc, caller) = (Arc::new(ssr_rpc_service(SsrBridge::new())), WasmRpcCallerContext::host().with_context(ctx.clone()));
   let req_bytes = encode_postcard(&RenderTemplateRequest { template_id: "contend.cordis".into(), props: Vec::new() }).unwrap();
-
   let t1 = tokio::spawn({
     let (svc, c, p) = (Arc::clone(&ssr_svc), caller.clone(), req_bytes.clone());
     async move { svc.call_with_context(&c, "render_template", p).await }
@@ -2711,8 +2306,6 @@ async fn ssr_render_template_owned_permit_contention_and_custom_render_timeout()
   let r2: RenderTemplateResponse = decode_postcard(&r2_raw).unwrap();
   assert_eq!((r1.html.as_str(), r2.html.as_str(), max_in_flight.load(Ordering::SeqCst)), ("<div>ok</div>", "<div>ok</div>", 1));
   tpl_fiber.dispose().await.unwrap();
-
-  // 2. Custom TemplateService::render_timeout() is honored by ssr_rpc_service.
   let ctx2 = Context::new();
   let mut cfg2 = TemplateConfig::default();
   cfg2.render_options.render_timeout = Some(Duration::from_millis(40));
@@ -2729,9 +2322,7 @@ async fn ssr_render_template_owned_permit_contention_and_custom_render_timeout()
     Ok(CTemplateValue::String("late".into()))
   });
   templates2.register_template("stall.cordis", "<p>{stall()}</p>").unwrap();
-
-  let ssr_svc2 = ssr_rpc_service(SsrBridge::new());
-  let caller2 = WasmRpcCallerContext::host().with_context(ctx2.clone());
+  let (ssr_svc2, caller2) = (ssr_rpc_service(SsrBridge::new()), WasmRpcCallerContext::host().with_context(ctx2.clone()));
   let stall_req = encode_postcard(&RenderTemplateRequest { template_id: "stall.cordis".into(), props: Vec::new() }).unwrap();
   let err =
     tokio::time::timeout(Duration::from_secs(2), ssr_svc2.call_with_context(&caller2, "render_template", stall_req)).await.expect("custom 40ms render_timeout must fire well within 2s").unwrap_err();
@@ -2742,7 +2333,6 @@ async fn ssr_render_template_owned_permit_contention_and_custom_render_timeout()
   let _ = unblock_tx.send(());
   tpl_fiber2.dispose().await.unwrap();
 }
-
 #[cfg(all(feature = "bridges", feature = "bridge-server", feature = "bridge-timer", feature = "bridge-ssr"))]
 #[tokio::test(start_paused = true)]
 async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
@@ -2753,42 +2343,28 @@ async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
   use cordis_package_wasm::wire::services::timer::{
     ActiveTimerCountResponse, ConflictPolicy, NamedTimerKind, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
   };
-
-  let zero_limits = WasmResourceLimits { max_payload_bytes: 0, max_active_timers: 1, ..Default::default() };
-  let ok_limits = WasmResourceLimits { max_active_timers: 1, ..Default::default() };
-  let root = Context::new();
-  let allowed_events = Arc::new(HashSet::from(["tick".to_owned()]));
-
+  let (zero_limits, ok_limits) = (WasmResourceLimits { max_payload_bytes: 0, max_active_timers: 1, ..Default::default() }, WasmResourceLimits { max_active_timers: 1, ..Default::default() });
+  let (root, allowed_events) = (Context::new(), Arc::new(HashSet::from(["tick".to_owned()])));
   let assert_payload_limit = |err: String, ctx: &str| {
     assert!(err.contains("exceeds") || err.contains("maximum") || err.contains("payload"), "{ctx}: expected payload limit error, got: {err}");
   };
-
-  // 1. FS bridge: write_stream_open encode failure must not leak stream table entry or quota slot.
   let fs = cordis_fs::Fs::new();
   let _m = fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
   fs.mkdir_all(url::Url::parse("mem:///sandbox/sub/").unwrap()).await.unwrap();
   let fs_svc = fs_rpc_service(WasmFsScope::new(fs, url::Url::parse("mem:///sandbox/").unwrap()).unwrap());
   let fs_caller_fail = WasmRpcCallerContext::for_plugin(101, Arc::new(HashSet::new()), &zero_limits).with_fs_root(Some("sub".into()));
-  let fs_caller_ok = WasmRpcCallerContext::for_plugin(101, Arc::new(HashSet::new()), &ok_limits).with_fs_root(Some("sub".into()));
-  let fs_req = WriteStreamOpenRequest { path: "a.txt".into() };
+  let (fs_caller_ok, fs_req) = (WasmRpcCallerContext::for_plugin(101, Arc::new(HashSet::new()), &ok_limits).with_fs_root(Some("sub".into())), WriteStreamOpenRequest { path: "a.txt".into() });
   assert_payload_limit(rpc_call::<_, WriteStreamOpenResponse>(&fs_svc, &fs_caller_fail, "write_stream_open", &fs_req).await.unwrap_err(), "fs write_stream_open");
   let opened: WriteStreamOpenResponse = rpc_call(&fs_svc, &fs_caller_ok, "write_stream_open", &fs_req).await.expect("quota slot must not be leaked by encode failure");
   assert!(opened.stream_id > 0);
-
-  // 2. Server bridge: register_route encode failure must not insert route into registry or mount on server.
-  let server = Server::new_in_memory(&root, ServerConfig::default()).unwrap();
-  let reg = ServerRouteRegistry::new();
+  let (server, reg) = (Server::new_in_memory(&root, ServerConfig::default()).unwrap(), ServerRouteRegistry::new());
   reg.attach_http_bridge(WasmHttpBridge::new(server.clone())).unwrap();
-  let srv_svc = server_rpc_service(reg.clone());
-  let srv_caller_fail = WasmRpcCallerContext::for_plugin(102, Arc::new(HashSet::new()), &zero_limits).with_context(root.clone());
+  let (srv_svc, srv_caller_fail) = (server_rpc_service(reg.clone()), WasmRpcCallerContext::for_plugin(102, Arc::new(HashSet::new()), &zero_limits).with_context(root.clone()));
   let route_req = RegisterRouteRequest { method: "GET".into(), path: "/encode-fail".into(), event_name: "handle".into() };
   assert_payload_limit(rpc_call::<_, RegisterRouteResponse>(&srv_svc, &srv_caller_fail, "register_route", &route_req).await.unwrap_err(), "server register_route");
   assert_eq!(reg.route_count(), 0, "failed register_route must not leak route entry");
   assert_eq!(server.inject(Request::new("GET", "/encode-fail", Headers::new(), None, BodyLimit::default())).await.status, 404, "failed register_route must not mount route");
-
-  // 3. Timer bridge: schedule / schedule_cron / schedule_named encode failure must not spawn timers or consume quota.
-  let timer_svc = timer_rpc_service(root.clone());
-  let t_caller_fail = WasmRpcCallerContext::for_plugin(103, Arc::clone(&allowed_events), &zero_limits).with_context(root.clone());
+  let (timer_svc, t_caller_fail) = (timer_rpc_service(root.clone()), WasmRpcCallerContext::for_plugin(103, Arc::clone(&allowed_events), &zero_limits).with_context(root.clone()));
   let t_caller_ok = WasmRpcCallerContext::for_plugin(103, Arc::clone(&allowed_events), &ok_limits).with_context(root.clone());
   assert_payload_limit(
     rpc_call::<_, ScheduleTimerResponse>(&timer_svc, &t_caller_fail, "schedule", &ScheduleTimerRequest { delay_ms: 100, event_name: "tick".into(), payload: Vec::new(), repeat: false })
@@ -2824,11 +2400,8 @@ async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
     .await
     .expect("max_active_timers=1 quota must not be leaked by encode failures");
   assert!(ok_timer.timer_id > 0);
-
-  // 4. SSR bridge: register_head_hook & register_slot_provider encode failure must not insert entries.
   let ssr = SsrBridge::new();
-  let ssr_svc = ssr_rpc_service(ssr.clone());
-  let ssr_caller_fail = WasmRpcCallerContext::for_plugin(104, Arc::new(HashSet::new()), &zero_limits).with_context(root.clone());
+  let (ssr_svc, ssr_caller_fail) = (ssr_rpc_service(ssr.clone()), WasmRpcCallerContext::for_plugin(104, Arc::new(HashSet::new()), &zero_limits).with_context(root.clone()));
   assert_payload_limit(
     rpc_call::<_, RegisterHeadHookResponse>(&ssr_svc, &ssr_caller_fail, "register_head_hook", &RegisterHeadHookRequest { event_name: "head_hook".into(), priority: 0 }).await.unwrap_err(),
     "ssr register_head_hook",
@@ -2845,27 +2418,20 @@ async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
     "ssr register_slot_provider",
   );
   assert_eq!((ssr.head_hook_count(), ssr.slot_provider_count()), (0, 0), "failed SSR registrations must not leak hooks or slot providers");
-
   root.fiber().dispose().await.unwrap();
 }
-
 #[cfg(all(feature = "bridge-http", feature = "bridge-server"))]
 #[tokio::test]
 async fn rpc_http_and_server_bridges_enforce_method_status_forbidden_and_bounded_headers() {
   use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
   use cordis_package_wasm::wire::codec::encode_bounded;
   use cordis_package_wasm::wire::services::http::{HttpRequest, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS};
-
   let root = Context::new();
-  let http = Arc::new(cordis_http::Http::register(&root, cordis_http::HttpConfig::default()).expect("register http"));
-  let limits = WasmResourceLimits::default();
+  let (http, limits) = (Arc::new(cordis_http::Http::register(&root, cordis_http::HttpConfig::default()).expect("register http")), WasmResourceLimits::default());
   let caller = WasmRpcCallerContext::for_plugin(201, Arc::new(HashSet::new()), &limits);
-
-  // 1. Outbound HTTP bridge rejects CONNECT, TRACE, content-length, >MAX_HTTP_HEADERS, and oversized header values.
   let http_svc = Arc::new(http_client_rpc_service_with_policy(http, WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false)));
   let invoke_http = |req: HttpRequest| {
-    let svc = Arc::clone(&http_svc);
-    let c = caller.clone();
+    let (svc, c) = (Arc::clone(&http_svc), caller.clone());
     async move {
       let bytes = encode_bounded(&req, 2 * 1024 * 1024).unwrap();
       svc.call_with_context(&c, "request", bytes).await
@@ -2877,63 +2443,41 @@ async fn rpc_http_and_server_bridges_enforce_method_status_forbidden_and_bounded
   }
   let cl_err = invoke_http(HttpRequest::post("http://127.0.0.1:9/").body(b"hi".to_vec()).header("Content-Length", "999")).await.unwrap_err();
   assert!(cl_err.contains("forbidden"), "expected forbidden content-length error, got: {cl_err}");
-
   let mut too_many = HttpRequest::get("http://127.0.0.1:9/");
   for i in 0..=MAX_HTTP_HEADERS {
     too_many.headers.push((format!("x-h-{i}"), "v".to_owned()));
   }
   let many_err = invoke_http(too_many).await.unwrap_err();
   assert!(many_err.contains("limit"), "expected max headers error, got: {many_err}");
-
   let big_val = HttpRequest::get("http://127.0.0.1:9/").header("x-big", "a".repeat(MAX_HTTP_HEADER_VALUE_BYTES + 1));
   let big_err = invoke_http(big_val).await.unwrap_err();
   assert!(big_err.contains("limit") || big_err.contains("invalid"), "expected max header value error, got: {big_err}");
-
   root.fiber().dispose().await.unwrap();
 }
-
 #[cfg(feature = "bridges")]
 #[tokio::test]
 async fn kv_env_and_variables_bridges_reject_overflowing_and_overlong_varints() {
   use cordis_package_wasm::bridges::{VariablesStore, env_rpc_service_with_keys, kv_rpc_service, variables_rpc_service};
-
   let limits = WasmResourceLimits::default();
-  let caller = WasmRpcCallerContext::for_plugin(303, Arc::new(HashSet::new()), &limits);
-
-  let kv = KvStore::new();
+  let (caller, kv) = (WasmRpcCallerContext::for_plugin(303, Arc::new(HashSet::new()), &limits), KvStore::new());
   kv.set("s".into(), "key".into(), b"secret".to_vec(), None).unwrap();
   let kv_svc = kv_rpc_service(kv);
-
   let allow_env: HashSet<String> = ["key".to_owned(), "a".to_owned()].into_iter().collect();
-  let env_svc = env_rpc_service_with_keys(allow_env, |k| Some(format!("val-{k}")));
-
-  let vars = VariablesStore::new();
+  let (env_svc, vars) = (env_rpc_service_with_keys(allow_env, |k| Some(format!("val-{k}"))), VariablesStore::new());
   vars.set("key", "secret");
   vars.set("a", "secret-a");
-  let vars_svc = variables_rpc_service(vars);
-
-  // Overlong zero-padded varint encoding length 3 (`0x83 0x00`) for `"key"`.
-  let overlong_single = vec![0x83, 0x00, b'k', b'e', b'y'];
-  // Overflowing 10th-byte varint (`b = 0x02` at shift 63, which wraps to 0 if shifted unchecked) followed by `"key"`.
-  let overflow_10th_single = vec![0x83, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, b'k', b'e', b'y'];
-
-  // KV pair payloads: valid first string `"s"` (`[0x01, b's']`) + malformed second string, and malformed first string + valid second string.
-  let overlong_kv_first = vec![0x81, 0x00, b's', 0x03, b'k', b'e', b'y'];
-  let overlong_kv_second = vec![0x01, b's', 0x83, 0x00, b'k', b'e', b'y'];
-  let overflow_kv_first = vec![0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, b's', 0x03, b'k', b'e', b'y'];
+  let (vars_svc, overlong_single) = (variables_rpc_service(vars), vec![0x83, 0x00, b'k', b'e', b'y']);
+  let (overflow_10th_single, overlong_kv_first) = (vec![0x83, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, b'k', b'e', b'y'], vec![0x81, 0x00, b's', 0x03, b'k', b'e', b'y']);
+  let (overlong_kv_second, overflow_kv_first) = (vec![0x01, b's', 0x83, 0x00, b'k', b'e', b'y'], vec![0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, b's', 0x03, b'k', b'e', b'y']);
   let overflow_kv_second = vec![0x01, b's', 0x83, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, b'k', b'e', b'y'];
-
   for (label, payload) in [("overlong_single", &overlong_single), ("overflow_10th_single", &overflow_10th_single)] {
     let env_err = env_svc.call_with_context(&caller, "get", payload.clone()).await.unwrap_err();
     assert!(env_err.contains("postcard codec error"), "env.get must reject {label} with codec error, got: {env_err}");
-
     let var_err = vars_svc.call_with_context(&caller, "get", payload.clone()).await.unwrap_err();
     assert!(var_err.contains("postcard codec error"), "variables.get must reject {label} with codec error, got: {var_err}");
-
     let kv_list_err = kv_svc.call_with_context(&caller, "list_keys", payload.clone()).await.unwrap_err();
     assert!(kv_list_err.contains("postcard codec error"), "kv.list_keys must reject {label} with codec error, got: {kv_list_err}");
   }
-
   for method in ["get", "exists", "delete", "get_versioned", "list_keys_prefix"] {
     for (label, payload) in
       [("overlong_kv_first", &overlong_kv_first), ("overlong_kv_second", &overlong_kv_second), ("overflow_kv_first", &overflow_kv_first), ("overflow_kv_second", &overflow_kv_second)]

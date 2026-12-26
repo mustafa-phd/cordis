@@ -1,41 +1,28 @@
-use crate::abi::is_reserved_service_name;
-use crate::error::WasmHostError;
-use crate::limits::WasmResourceProfile;
+use crate::{abi::is_reserved_service_name, error::WasmHostError, limits::WasmResourceProfile};
+pub use cordis_integrity::constant_time_eq_32;
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-
-pub use cordis_integrity::constant_time_eq_32;
-
 pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 pub const DEFAULT_MAX_SIDECAR_MANIFEST_BYTES: usize = 64 * 1024;
-
 macro_rules! set_builders {
   ($($fn:ident => $f:ident),+ $(,)?) => {
     $(pub fn $fn(mut self, items: impl IntoIterator<Item = impl Into<String>>) -> Self { self.$f.extend(items.into_iter().map(Into::into)); self })+
   };
 }
-
 fn inv(msg: impl Into<String>) -> WasmHostError {
   WasmHostError::InvalidManifest(msg.into())
 }
-
 pub use crate::wire::config::ConfigFieldType as WasmConfigFieldType;
 pub type WasmConfigFieldSchema = crate::wire::config::ConfigFieldSchema<ConfigValue>;
 pub type WasmConfigSchema = crate::wire::config::ConfigSchema<ConfigValue>;
-
 impl WasmConfigFieldSchema {
-  fn has_non_null_default(&self) -> bool {
-    self.default.as_ref().is_some_and(|v| !matches!(v, ConfigValue::Null))
-  }
+  methods! { fn has_non_null_default(&self) -> bool => self.default.as_ref().is_some_and(|v| !matches!(v, ConfigValue::Null)); }
 }
-
 impl WasmConfigSchema {
   pub fn validate(&self) -> Result<(), WasmHostError> {
     for (field, spec) in &self.fields {
-      if field.trim().is_empty() {
-        return Err(inv("config_schema field name cannot be empty"));
-      }
+      bail_if!(field.trim().is_empty(), Err(inv("config_schema field name cannot be empty")));
       if let Some(ref d) = spec.default
         && !matches_cv(d, spec.field_type)
       {
@@ -48,24 +35,21 @@ impl WasmConfigSchema {
     match config {
       None | Some(ConfigValue::Null) => {
         for (f, s) in &self.fields {
-          if s.required && !s.has_non_null_default() {
-            return Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())));
-          }
+          bail_if!(s.required && !s.has_non_null_default(), Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str()))));
         }
         Ok(())
       }
       Some(ConfigValue::Object(es)) => {
         for (f, s) in &self.fields {
-          if s.required && !s.has_non_null_default() && matches!(es.get(f), None | Some(ConfigValue::Null)) {
-            return Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())));
-          }
+          bail_if!(
+            s.required && !s.has_non_null_default() && matches!(es.get(f), None | Some(ConfigValue::Null)),
+            Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())))
+          );
         }
         for (k, v) in es.as_slice() {
           if let Some(s) = self.fields.get(k) {
             if matches!(v, ConfigValue::Null) {
-              if s.required && !s.has_non_null_default() {
-                return Err(inv(format!("wasm plugin `{plugin}`: required config field `{k}` cannot be null")));
-              }
+              bail_if!(s.required && !s.has_non_null_default(), Err(inv(format!("wasm plugin `{plugin}`: required config field `{k}` cannot be null"))));
             } else if !matches_cv(v, s.field_type) {
               return Err(inv(format!("wasm plugin `{plugin}`: config field `{k}` expected {}, got {}", s.field_type.as_str(), v.kind())));
             }
@@ -90,7 +74,6 @@ fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool {
     WasmConfigFieldType::Any => true,
   }
 }
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WasmWasiStdioMode {
@@ -98,7 +81,6 @@ pub enum WasmWasiStdioMode {
   Drop,
   BoundedLogger,
 }
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WasmWasiPreopenMode {
@@ -106,16 +88,11 @@ pub enum WasmWasiPreopenMode {
   ReadOnly,
   ReadWrite,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WasmWasiPreopenDir {
-  pub host_path: String,
-  pub guest_path: String,
-  #[serde(default)]
-  pub mode: WasmWasiPreopenMode,
+def_struct! {
+  #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(deny_unknown_fields)] pub struct WasmWasiPreopenDir {
+    pub host_path: String, pub guest_path: String, #[serde(default)] pub mode: WasmWasiPreopenMode,
+  }
 }
-
 impl WasmWasiPreopenDir {
   pub fn read_only(host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
     Self { host_path: host_path.into(), guest_path: guest_path.into(), mode: WasmWasiPreopenMode::ReadOnly }
@@ -124,18 +101,14 @@ impl WasmWasiPreopenDir {
     Self { host_path: host_path.into(), guest_path: guest_path.into(), mode: WasmWasiPreopenMode::ReadWrite }
   }
 }
-
 fn normalize_guest_preopen_path(path: &str) -> String {
   let mut parts = Vec::new();
   for seg in path.split(['/', '\\']) {
-    if seg.is_empty() || seg == "." {
-      continue;
-    }
+    when!(seg.is_empty() || seg == "." => continue);
     parts.push(seg);
   }
   if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
 }
-
 fn preopen_host_paths_match(a: &str, b: &str) -> bool {
   #[cfg(not(target_arch = "wasm32"))]
   {
@@ -146,28 +119,15 @@ fn preopen_host_paths_match(a: &str, b: &str) -> bool {
     a == b
   }
 }
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WasmWasiPolicy {
-  pub stdio_mode: WasmWasiStdioMode,
-  pub allow_stdout: bool,
-  pub allow_stderr: bool,
-  pub env: BTreeMap<String, String>,
-  pub args: Vec<String>,
-  pub allow_wall_clock: bool,
-  pub allow_monotonic_clock: bool,
-  pub max_stdio_line_bytes: Option<usize>,
-  pub max_stdio_buffer_bytes: Option<usize>,
-  pub preopened_dirs: Vec<WasmWasiPreopenDir>,
+def_struct! {
+  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default, deny_unknown_fields)] pub struct WasmWasiPolicy {
+    pub stdio_mode: WasmWasiStdioMode, pub allow_stdout: bool, pub allow_stderr: bool, pub env: BTreeMap<String, String>, pub args: Vec<String>, pub allow_wall_clock: bool,
+    pub allow_monotonic_clock: bool, pub max_stdio_line_bytes: Option<usize>, pub max_stdio_buffer_bytes: Option<usize>, pub preopened_dirs: Vec<WasmWasiPreopenDir>,
+  }
 }
 impl WasmWasiPolicy {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn bounded_logger() -> Self {
-    Self { stdio_mode: WasmWasiStdioMode::BoundedLogger, allow_stdout: true, allow_stderr: true, ..Self::default() }
-  }
+  methods! { pub fn new() -> Self => Self::default(); }
+  methods! { pub fn bounded_logger() -> Self => Self { stdio_mode: WasmWasiStdioMode::BoundedLogger, allow_stdout: true, allow_stderr: true, ..Self::default() }; }
   opt_builders! {
     with_stdio_mode(m: WasmWasiStdioMode) => stdio_mode = m;
     with_stdout(a: bool) => allow_stdout = a;
@@ -189,70 +149,41 @@ impl WasmWasiPolicy {
     self.args.extend(a.into_iter().map(Into::into));
     self
   }
-  pub fn with_preopened_dir(mut self, dir: WasmWasiPreopenDir) -> Self {
-    self.preopened_dirs.push(dir);
-    self
-  }
+  methods! { pub fn with_preopened_dir(mut self, dir: WasmWasiPreopenDir) -> Self => { self.preopened_dirs.push(dir); self }; }
   pub fn with_read_only_dir(self, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
     self.with_preopened_dir(WasmWasiPreopenDir::read_only(host_path, guest_path))
   }
   pub fn with_read_write_dir(self, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
     self.with_preopened_dir(WasmWasiPreopenDir::read_write(host_path, guest_path))
   }
-  pub const fn effective_allow_stdout(&self) -> bool {
-    matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stdout
-  }
-  pub const fn effective_allow_stderr(&self) -> bool {
-    matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stderr
+  methods! {
+    pub const fn effective_allow_stdout(&self) -> bool => matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stdout;
+    pub const fn effective_allow_stderr(&self) -> bool => matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stderr;
   }
   pub fn validate(&self) -> Result<(), WasmHostError> {
-    if self.max_stdio_line_bytes == Some(0) {
-      return Err(inv("wasi.max_stdio_line_bytes must be greater than 0"));
-    }
-    if self.max_stdio_buffer_bytes == Some(0) {
-      return Err(inv("wasi.max_stdio_buffer_bytes must be greater than 0"));
-    }
+    bail_if!(self.max_stdio_line_bytes == Some(0), Err(inv("wasi.max_stdio_line_bytes must be greater than 0")));
+    bail_if!(self.max_stdio_buffer_bytes == Some(0), Err(inv("wasi.max_stdio_buffer_bytes must be greater than 0")));
     if let (Some(l), Some(b)) = (self.max_stdio_line_bytes, self.max_stdio_buffer_bytes)
       && l > b
     {
       return Err(inv("wasi.max_stdio_line_bytes cannot exceed wasi.max_stdio_buffer_bytes"));
     }
     for (k, v) in &self.env {
-      if k.trim().is_empty() {
-        return Err(inv("wasi.env key cannot be empty"));
-      }
-      if k.as_bytes().iter().any(|&b| b == b'=' || b == 0) {
-        return Err(inv(format!("wasi.env key {k:?} cannot contain '=' or NUL")));
-      }
-      if v.as_bytes().contains(&0) {
-        return Err(inv(format!("wasi.env value for key {k:?} cannot contain NUL")));
-      }
+      bail_if!(k.trim().is_empty(), Err(inv("wasi.env key cannot be empty")));
+      bail_if!(k.as_bytes().iter().any(|&b| b == b'=' || b == 0), Err(inv(format!("wasi.env key {k:?} cannot contain '=' or NUL"))));
+      bail_if!(v.as_bytes().contains(&0), Err(inv(format!("wasi.env value for key {k:?} cannot contain NUL"))));
     }
-    if self.args.iter().any(|a| a.as_bytes().contains(&0)) {
-      return Err(inv("wasi.args entry cannot contain NUL"));
-    }
+    bail_if!(self.args.iter().any(|a| a.as_bytes().contains(&0)), Err(inv("wasi.args entry cannot contain NUL")));
     if !self.preopened_dirs.is_empty() {
       let mut seen_guests = HashSet::with_capacity(self.preopened_dirs.len());
       for dir in &self.preopened_dirs {
-        if dir.host_path.trim().is_empty() {
-          return Err(inv("wasi.preopened_dirs host_path cannot be empty"));
-        }
-        if dir.guest_path.trim().is_empty() {
-          return Err(inv("wasi.preopened_dirs guest_path cannot be empty"));
-        }
-        if dir.host_path.contains('\0') || dir.guest_path.contains('\0') {
-          return Err(inv("wasi.preopened_dirs path cannot contain NUL"));
-        }
-        if dir.host_path.split(['/', '\\']).any(|seg| seg == "..") {
-          return Err(inv(format!("wasi.preopened_dirs host_path {:?} cannot contain '..' segments", dir.host_path)));
-        }
-        if dir.guest_path.split(['/', '\\']).any(|seg| seg == "..") {
-          return Err(inv(format!("wasi.preopened_dirs guest_path {:?} cannot contain '..' segments", dir.guest_path)));
-        }
+        bail_if!(dir.host_path.trim().is_empty(), Err(inv("wasi.preopened_dirs host_path cannot be empty")));
+        bail_if!(dir.guest_path.trim().is_empty(), Err(inv("wasi.preopened_dirs guest_path cannot be empty")));
+        bail_if!(dir.host_path.contains('\0') || dir.guest_path.contains('\0'), Err(inv("wasi.preopened_dirs path cannot contain NUL")));
+        bail_if!(dir.host_path.split(['/', '\\']).any(|seg| seg == ".."), Err(inv(format!("wasi.preopened_dirs host_path {:?} cannot contain '..' segments", dir.host_path))));
+        bail_if!(dir.guest_path.split(['/', '\\']).any(|seg| seg == ".."), Err(inv(format!("wasi.preopened_dirs guest_path {:?} cannot contain '..' segments", dir.guest_path))));
         let norm_guest = normalize_guest_preopen_path(&dir.guest_path);
-        if !seen_guests.insert(norm_guest) {
-          return Err(inv(format!("wasi.preopened_dirs contains duplicate guest_path {:?}", dir.guest_path)));
-        }
+        bail_if!(!seen_guests.insert(norm_guest), Err(inv(format!("wasi.preopened_dirs contains duplicate guest_path {:?}", dir.guest_path))));
       }
     }
     Ok(())
@@ -268,14 +199,9 @@ impl WasmWasiPolicy {
     if limits.allow_env && limits.max_env_entries > 0 && !ceiling.env.is_empty() {
       let mut tot = 0usize;
       for (k, v) in self.env.iter().filter(|(k, v)| ceiling.env.contains_key(*k) && k.len() + v.len() <= MAX_ITEM) {
-        if env.len() >= limits.max_env_entries {
-          break;
-        }
+        when!(env.len() >= limits.max_env_entries => break);
         let n = k.len().saturating_add(v.len());
-        if tot.saturating_add(n) <= MAX_TOTAL {
-          tot += n;
-          env.insert(k.clone(), v.clone());
-        }
+        when!(tot.saturating_add(n) <= MAX_TOTAL => { tot += n; env.insert(k.clone(), v.clone()); });
       }
     }
     let mut args = Vec::new();
@@ -283,13 +209,8 @@ impl WasmWasiPolicy {
       let allowed: HashSet<&str> = ceiling.args.iter().map(String::as_str).collect();
       let mut tot = 0usize;
       for a in self.args.iter().filter(|a| allowed.contains(a.as_str()) && a.len() <= MAX_ITEM) {
-        if args.len() >= limits.max_args {
-          break;
-        }
-        if tot.saturating_add(a.len()) <= MAX_TOTAL {
-          tot += a.len();
-          args.push(a.clone());
-        }
+        when!(args.len() >= limits.max_args => break);
+        when!(tot.saturating_add(a.len()) <= MAX_TOTAL => { tot += a.len(); args.push(a.clone()); });
       }
     }
     let mut preopened_dirs = Vec::new();
@@ -322,47 +243,21 @@ impl WasmWasiPolicy {
     }
   }
 }
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct WasmWasiClampLimits {
-  pub allow_stdout: bool,
-  pub allow_stderr: bool,
-  pub allow_env: bool,
-  pub allow_args: bool,
-  pub allow_wall_clock: bool,
-  pub allow_monotonic_clock: bool,
-  pub max_env_entries: usize,
-  pub max_args: usize,
-  pub max_stdio_line_bytes: usize,
-  pub max_stdio_buffer_bytes: usize,
+def_struct! {
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct WasmWasiClampLimits {
+    pub allow_stdout: bool, pub allow_stderr: bool, pub allow_env: bool, pub allow_args: bool, pub allow_wall_clock: bool, pub allow_monotonic_clock: bool, pub max_env_entries: usize,
+    pub max_args: usize, pub max_stdio_line_bytes: usize, pub max_stdio_buffer_bytes: usize,
+  }
 }
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WasmManifestLimits {
-  pub max_memory_bytes: Option<usize>,
-  pub max_payload_bytes: Option<usize>,
-  pub max_stdio_line_bytes: Option<usize>,
-  pub max_stdio_buffer_bytes: Option<usize>,
-  pub max_subscriptions: Option<usize>,
-  pub max_provided_services: Option<usize>,
-  pub max_event_hops: Option<u8>,
-  pub max_routes_per_plugin: Option<usize>,
-  pub max_head_hooks_per_plugin: Option<usize>,
-  pub max_active_timers: Option<usize>,
-  pub min_timer_interval_ms: Option<u64>,
-  pub event_queue_capacity: Option<usize>,
-  pub max_table_elements: Option<u32>,
-  pub max_instances: Option<usize>,
-  pub max_tables: Option<usize>,
-  pub max_memories: Option<usize>,
-  pub init_fuel: Option<u64>,
-  pub initial_fuel: Option<u64>,
-  pub dispose_fuel: Option<u64>,
-  pub epoch_deadline: Option<u64>,
-  pub max_invocations_per_instance: Option<u64>,
-  pub max_idle_memory_bytes: Option<usize>,
-  pub idle_ttl_ms: Option<u64>,
+def_struct! {
+  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default, deny_unknown_fields)] pub struct WasmManifestLimits {
+    pub max_memory_bytes: Option<usize>, pub max_payload_bytes: Option<usize>, pub max_stdio_line_bytes: Option<usize>, pub max_stdio_buffer_bytes: Option<usize>,
+    pub max_subscriptions: Option<usize>, pub max_provided_services: Option<usize>, pub max_event_hops: Option<u8>, pub max_routes_per_plugin: Option<usize>,
+    pub max_head_hooks_per_plugin: Option<usize>, pub max_active_timers: Option<usize>, pub min_timer_interval_ms: Option<u64>, pub event_queue_capacity: Option<usize>,
+    pub max_table_elements: Option<u32>, pub max_instances: Option<usize>, pub max_tables: Option<usize>, pub max_memories: Option<usize>, pub init_fuel: Option<u64>,
+    pub initial_fuel: Option<u64>, pub dispose_fuel: Option<u64>, pub epoch_deadline: Option<u64>, pub max_invocations_per_instance: Option<u64>, pub max_idle_memory_bytes: Option<usize>,
+    pub idle_ttl_ms: Option<u64>,
+  }
 }
 impl WasmManifestLimits {
   pub fn validate(&self) -> Result<(), WasmHostError> {
@@ -381,25 +276,13 @@ impl WasmManifestLimits {
     Ok(())
   }
 }
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WasmPluginManifest {
-  pub name: String,
-  pub inject: HashSet<String>,
-  pub allowed_events: HashSet<String>,
-  pub allowed_outbound_hosts: HashSet<String>,
-  pub allowed_env: HashSet<String>,
-  pub allowed_kv_stores: HashSet<String>,
-  pub allowed_variables: HashSet<String>,
-  pub allowed_provides: HashSet<String>,
-  pub fs_root: Option<String>,
-  pub profile: Option<WasmResourceProfile>,
-  pub limits: Option<WasmManifestLimits>,
-  pub wasi: Option<WasmWasiPolicy>,
-  pub config_schema: Option<WasmConfigSchema>,
-  pub expected_blake3: Option<String>,
-  pub signature: Option<signature::WasmSignedEnvelope>,
+def_struct! {
+  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default, deny_unknown_fields)] pub struct WasmPluginManifest {
+    pub name: String, pub inject: HashSet<String>, pub allowed_events: HashSet<String>, pub allowed_outbound_hosts: HashSet<String>, pub allowed_env: HashSet<String>,
+    pub allowed_kv_stores: HashSet<String>, pub allowed_variables: HashSet<String>, pub allowed_provides: HashSet<String>, pub fs_root: Option<String>,
+    pub profile: Option<WasmResourceProfile>, pub limits: Option<WasmManifestLimits>, pub wasi: Option<WasmWasiPolicy>, pub config_schema: Option<WasmConfigSchema>,
+    pub expected_blake3: Option<String>, pub signature: Option<signature::WasmSignedEnvelope>,
+  }
 }
 impl WasmPluginManifest {
   pub fn new(name: impl Into<String>) -> Self {
@@ -447,30 +330,16 @@ impl WasmPluginManifest {
       (&self.allowed_variables, "manifest allowed_variables key cannot be empty"),
       (&self.allowed_provides, "manifest allowed_provides service name cannot be empty"),
     ] {
-      if set.iter().any(|s| s.trim().is_empty()) {
-        return Err(inv(msg));
-      }
+      bail_if!(set.iter().any(|s| s.trim().is_empty()), Err(inv(msg)));
     }
     for svc in &self.allowed_provides {
-      if is_reserved_service_name(svc) {
-        return Err(inv(format!("manifest allowed_provides cannot include reserved host service {svc:?}")));
-      }
+      bail_if!(is_reserved_service_name(svc), Err(inv(format!("manifest allowed_provides cannot include reserved host service {svc:?}"))));
     }
-    if self.fs_root.as_deref().is_some_and(|r| r.trim().is_empty()) {
-      return Err(inv("manifest fs_root cannot be empty"));
-    }
-    if let Some(ref l) = self.limits {
-      l.validate()?;
-    }
-    if let Some(ref w) = self.wasi {
-      w.validate()?;
-    }
-    if let Some(ref s) = self.config_schema {
-      s.validate()?;
-    }
-    if let Some(ref h) = self.expected_blake3 {
-      parse_blake3_hex(h)?;
-    }
+    bail_if!(self.fs_root.as_deref().is_some_and(|r| r.trim().is_empty()), Err(inv("manifest fs_root cannot be empty")));
+    when!(let Some(ref l) = self.limits => l.validate()?);
+    when!(let Some(ref w) = self.wasi => w.validate()?);
+    when!(let Some(ref s) = self.config_schema => s.validate()?);
+    when!(let Some(ref h) = self.expected_blake3 => parse_blake3_hex(h)?);
     if let Some(ref s) = self.signature
       && s.version != signature::WASM_SIGNATURE_ENVELOPE_VERSION
     {
@@ -479,12 +348,10 @@ impl WasmPluginManifest {
     Ok(())
   }
 }
-
 pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmHostError> {
   let t = hex.trim();
   cordis_integrity::Blake3Hash::from_hex(t.strip_prefix("blake3:").unwrap_or(t)).map_err(|e| inv(format!("invalid expected_blake3: {e}")))
 }
-
 /// Static, target-independent [`cordis_spec::SchemaType`] for declarative `.wasm` manifest fields.
 pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::{ObjectBuilder, SchemaType};
@@ -562,10 +429,8 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
   });
   &SCHEMA
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_io;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
-
 pub mod signature;

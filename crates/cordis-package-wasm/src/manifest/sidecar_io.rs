@@ -1,10 +1,13 @@
 use super::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, inv};
-use crate::abi::decode_postcard;
-use crate::error::WasmHostError;
-use crate::safe_open::{CapDir, SafeOpenOptions, is_symlink_io_error, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow_in_dir};
-use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
-
+use crate::{
+  abi::decode_postcard,
+  error::WasmHostError,
+  safe_open::{CapDir, SafeOpenOptions, is_symlink_io_error, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow_in_dir},
+};
+use std::{
+  io::{self, Read as _},
+  path::{Path, PathBuf},
+};
 fn sidecar_candidates(p: &Path) -> (PathBuf, Option<PathBuf>) {
   let mut os = p.as_os_str().to_os_string();
   os.push(".");
@@ -20,18 +23,12 @@ pub fn find_wasm_sidecar_manifest(p: &Path) -> Option<PathBuf> {
 fn read_open_regular_file_bounded(file: std::fs::File, path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
   let io_err = |source| WasmHostError::Io { path: path.to_path_buf(), source };
   let meta = file.metadata().map_err(io_err)?;
-  if !meta.is_file() {
-    return Err(io_err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display()))));
-  }
+  bail_if!(!meta.is_file(), Err(io_err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display())))));
   let len = meta.len();
-  if len > max_bytes as u64 {
-    return Err(WasmHostError::FileTooLarge { path: path.to_path_buf(), actual_bytes: len, max_bytes });
-  }
+  bail_if!(len > max_bytes as u64, Err(WasmHostError::FileTooLarge { path: path.to_path_buf(), actual_bytes: len, max_bytes }));
   let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(max_bytes).min(max_bytes));
   file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf).map_err(io_err)?;
-  if buf.len() > max_bytes {
-    return Err(WasmHostError::FileTooLarge { path: path.to_path_buf(), actual_bytes: buf.len() as u64, max_bytes });
-  }
+  bail_if!(buf.len() > max_bytes, Err(WasmHostError::FileTooLarge { path: path.to_path_buf(), actual_bytes: buf.len() as u64, max_bytes }));
   Ok(buf)
 }
 pub fn read_regular_file_relative_bounded_io(anchor: &CapDir, rel: &Path, display_path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
@@ -59,7 +56,6 @@ where
   }
   Ok(None)
 }
-
 pub fn load_wasm_sidecar_manifest_confined(wasm_path: &Path, base_dir: Option<&Path>, max_bytes: usize) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
   if let Some(base) = base_dir {
     let anchor = open_dir_nofollow(base).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm sidecar base directory {}: {e}", base.display())))?;
