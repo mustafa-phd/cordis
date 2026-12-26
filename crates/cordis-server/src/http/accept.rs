@@ -29,7 +29,7 @@ struct MediaRange<'a> {
   q: u16,
 }
 
-impl_delegators! {
+cordis_http::fwd_methods! {
   #[inline]
   fn validate_token_and_wc(s: &str) -> Option<bool> => (!s.is_empty()).then(|| { let acc = scan_lut_or(s.as_bytes(), &TCHAR_WC_LUT); ((acc & 2) == 0).then_some((acc & 1) != 0) }).flatten();
   #[inline]

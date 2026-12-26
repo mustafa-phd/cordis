@@ -7,7 +7,7 @@ macro_rules! on_request {
   };
 }
 
-#[cfg(any(feature = "forwarded", all(not(target_arch = "wasm32"), feature = "cors")))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cors"))]
 #[inline]
 pub(super) fn parse_port_bytes(bytes: &[u8]) -> Option<u16> {
   if bytes.is_empty() || bytes.len() > 5 {

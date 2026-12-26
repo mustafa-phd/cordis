@@ -28,6 +28,7 @@ cordis-spec = { path = "../cordis-spec" }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }
 httpdate = { workspace = true }
+percent-encoding = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true }
@@ -36,6 +37,7 @@ url = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs", optional = true }
 ntex = { workspace = true, features = ["tokio"] }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

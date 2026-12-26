@@ -324,71 +324,15 @@ impl HeaderPatchInner {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
-struct SinglePatch {
-  entry: (String, HeaderPatchOp),
-  compiled: OnceLock<(Option<CompiledPatchOp>, Option<&'static str>, bool)>,
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl Clone for SinglePatch {
-  fn clone(&self) -> Self {
-    Self::new(self.entry.0.clone(), self.entry.1.clone())
-  }
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl SinglePatch {
-  fwd_methods! {
-    fn new(k: String, op: HeaderPatchOp) -> Self => Self { entry: (k, op), compiled: OnceLock::new() };
-    #[inline]
-    fn compiled(&self) -> &(Option<CompiledPatchOp>, Option<&'static str>, bool) => self.compiled.get_or_init(|| compile_single_op(&self.entry.0, &self.entry.1));
-  }
-}
-
-#[derive(Debug, Clone, Default)]
-enum PatchRepr {
-  #[default]
-  Empty,
-  #[cfg(not(target_arch = "wasm32"))]
-  One(SinglePatch),
-  #[cfg(target_arch = "wasm32")]
-  One((String, HeaderPatchOp)),
-  Many(Arc<HeaderPatchInner>),
-}
-impl PatchRepr {
-  fwd_methods! {
-    #[cfg(not(target_arch = "wasm32"))] fn one(k: String, op: HeaderPatchOp) -> Self => Self::One(SinglePatch::new(k, op));
-    #[cfg(target_arch = "wasm32")] fn one(k: String, op: HeaderPatchOp) -> Self => Self::One((k, op));
-  }
-  fn ensure_many_mut(&mut self, extra_len: usize) -> &mut Vec<(String, HeaderPatchOp)> {
-    if matches!(self, Self::One(_))
-      && let Self::One(first) = std::mem::replace(self, Self::Empty)
-    {
-      #[cfg(not(target_arch = "wasm32"))]
-      let first = first.entry;
-      let mut ops = Vec::with_capacity((1 + extra_len).max(4));
-      ops.push(first);
-      *self = Self::Many(Arc::new(HeaderPatchInner::new(ops)));
-    }
-    let Self::Many(arc) = self else { unreachable!() };
-    let inner = Arc::make_mut(arc);
-    #[cfg(not(target_arch = "wasm32"))]
-    if inner.compiled.get().is_some() {
-      inner.compiled = OnceLock::new();
-    }
-    &mut inner.ops
-  }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct HeaderPatch {
-  repr: PatchRepr,
+  inner: Option<Arc<HeaderPatchInner>>,
 }
 impl PartialEq for HeaderPatch {
   fn eq(&self, other: &Self) -> bool {
-    match (&self.repr, &other.repr) {
-      (PatchRepr::Empty, PatchRepr::Empty) => true,
-      (PatchRepr::Many(a), PatchRepr::Many(b)) if Arc::ptr_eq(a, b) => true,
+    match (&self.inner, &other.inner) {
+      (None, None) => true,
+      (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
       _ => self.entries() == other.entries(),
     }
   }
@@ -415,20 +359,26 @@ impl<'de> Deserialize<'de> for HeaderPatch {
         k.make_ascii_lowercase();
       }
     });
-    let repr = match w.ops.len() {
-      0 => PatchRepr::Empty,
-      1 => {
-        let (k, op) = w.ops.pop().unwrap_or_else(|| (String::new(), HeaderPatchOp::Omit));
-        PatchRepr::one(k, op)
-      }
-      _ => PatchRepr::Many(Arc::new(HeaderPatchInner::new(w.ops))),
-    };
-    Ok(Self { repr })
+    Ok(Self { inner: (!w.ops.is_empty()).then(|| Arc::new(HeaderPatchInner::new(w.ops))) })
   }
 }
 impl HeaderPatch {
+  fn ops_mut(&mut self, extra_len: usize) -> &mut Vec<(String, HeaderPatchOp)> {
+    let arc = self.inner.get_or_insert_with(|| Arc::new(HeaderPatchInner::new(Vec::with_capacity(extra_len.max(1)))));
+    if Arc::strong_count(arc) > 1 {
+      let mut ops = Vec::with_capacity((arc.ops.len() + extra_len).max(4));
+      ops.extend_from_slice(&arc.ops);
+      *arc = Arc::new(HeaderPatchInner::new(ops));
+    }
+    let inner = Arc::make_mut(arc);
+    #[cfg(not(target_arch = "wasm32"))]
+    if inner.compiled.get().is_some() {
+      inner.compiled = OnceLock::new();
+    }
+    &mut inner.ops
+  }
   fwd_methods! {
-    fn push_op(&mut self, k: String, op: HeaderPatchOp) => if matches!(self.repr, PatchRepr::Empty) { self.repr = PatchRepr::one(k, op); } else { self.repr.ensure_many_mut(1).push((k, op)); };
+    fn push_op(&mut self, k: String, op: HeaderPatchOp) => self.ops_mut(1).push((k, op));
     #[inline]
     fn validate_ops(ops: &[(String, HeaderPatchOp)]) -> Result<bool, (String, &'static str)> => {
       let mut touches = false;
@@ -451,22 +401,17 @@ impl HeaderPatch {
     };
     pub fn extend_from(&mut self, other: &Self) => {
       bail_if!(other.is_empty());
-      if self.is_empty() { return self.repr = other.repr.clone(); }
+      if self.is_empty() { return self.inner = other.inner.clone(); }
       let extra = other.entries();
-      self.repr.ensure_many_mut(extra.len()).extend_from_slice(extra);
+      self.ops_mut(extra.len()).extend_from_slice(extra);
     };
   }
   #[inline]
   pub(crate) fn validate_for_overlay(&self) -> Result<bool, (String, &'static str)> {
     #[cfg(not(target_arch = "wasm32"))]
-    match &self.repr {
-      PatchRepr::Empty => Ok(false),
-      PatchRepr::One(s) => match s.compiled.get() {
-        Some((_, Some(msg), _)) => Err((s.entry.0.clone(), *msg)),
-        Some((_, None, touches)) => Ok(*touches),
-        None => Self::validate_ops(std::slice::from_ref(&s.entry)),
-      },
-      PatchRepr::Many(inner) => match inner.compiled.get() {
+    match &self.inner {
+      None => Ok(false),
+      Some(inner) => match inner.compiled.get() {
         Some(c) => c.validation_err.as_ref().map_or(Ok(c.touches_ae_or_range), |(k, msg)| Err((k.clone(), *msg))),
         None => Self::validate_ops(&inner.ops),
       },
@@ -476,22 +421,19 @@ impl HeaderPatch {
   }
   pub(crate) fn apply_one_shot_to(&self, target: &mut HttpHeaders) {
     #[cfg(not(target_arch = "wasm32"))]
-    match &self.repr {
-      PatchRepr::Empty => {}
-      PatchRepr::One(s) if s.compiled.get().is_some() => self.apply_to(target),
-      PatchRepr::One(s) => {
-        let (k, op) = &s.entry;
+    if let Some(inner) = &self.inner {
+      if inner.compiled.get().is_some() || Arc::strong_count(inner) > 1 {
+        return self.apply_to(target);
+      }
+      if let [(k, op)] = inner.ops.as_slice() {
         if !(matches!(op, HeaderPatchOp::Omit) && !target.map.contains_key(k.as_str())) {
           Self::apply_op(Arc::make_mut(&mut target.map), k, op);
         }
-      }
-      PatchRepr::Many(inner) if inner.compiled.get().is_some() || Arc::strong_count(inner) > 1 => self.apply_to(target),
-      PatchRepr::Many(inner) if !inner.ops.is_empty() => {
+      } else if !inner.ops.is_empty() {
         let map = Arc::make_mut(&mut target.map);
         map.reserve(inner.ops.len());
         inner.ops.iter().for_each(|(k, op)| Self::apply_op(map, k, op));
       }
-      PatchRepr::Many(_) => {}
     }
     #[cfg(target_arch = "wasm32")]
     self.apply_to(target);
@@ -499,16 +441,9 @@ impl HeaderPatch {
   fwd_methods! {
     pub fn new() -> Self => Self::default();
     #[inline]
-    pub fn is_empty(&self) -> bool => matches!(self.repr, PatchRepr::Empty);
+    pub fn is_empty(&self) -> bool => self.inner.is_none();
     #[inline]
-    pub fn entries(&self) -> &[(String, HeaderPatchOp)] => match &self.repr {
-      PatchRepr::Empty => &[],
-      #[cfg(not(target_arch = "wasm32"))]
-      PatchRepr::One(e) => std::slice::from_ref(&e.entry),
-      #[cfg(target_arch = "wasm32")]
-      PatchRepr::One(e) => std::slice::from_ref(e),
-      PatchRepr::Many(i) => i.ops.as_slice(),
-    };
+    pub fn entries(&self) -> &[(String, HeaderPatchOp)] => self.inner.as_deref().map_or(&[], |i| i.ops.as_slice());
     pub fn push_set(&mut self, k: impl Into<String>, v: impl Into<String>) => self.push_op(into_lower(k.into()), HeaderPatchOp::Set(v.into()));
     pub fn push_append(&mut self, k: impl Into<String>, v: impl Into<String>) => self.push_op(into_lower(k.into()), HeaderPatchOp::Append(v.into()));
     pub fn push_omit(&mut self, k: impl Into<String>) => self.push_op(into_lower(k.into()), HeaderPatchOp::Omit);
@@ -518,38 +453,29 @@ impl HeaderPatch {
   }
   pub fn apply_to(&self, target: &mut HttpHeaders) {
     #[cfg(not(target_arch = "wasm32"))]
-    match &self.repr {
-      PatchRepr::Empty => {}
-      PatchRepr::One(single) => {
-        if let Some(op) = &single.compiled().0 {
-          bail_if!(matches!(op, CompiledPatchOp::Omit(n) if !target.map.contains_key(n)));
-          apply_compiled_op(Arc::make_mut(&mut target.map), op);
+    if let Some(inner) = &self.inner {
+      let compiled = inner.compiled_patch();
+      bail_if!(compiled.ops.is_empty());
+      if let Some(pre) = &compiled.prebaked {
+        if target.map.is_empty() {
+          return target.map = Arc::clone(pre);
         }
-      }
-      PatchRepr::Many(inner) => {
-        let compiled = inner.compiled_patch();
-        bail_if!(compiled.ops.is_empty());
-        if let Some(pre) = &compiled.prebaked {
-          if target.map.is_empty() {
-            return target.map = Arc::clone(pre);
-          }
-          if target.map.len() < pre.len() {
-            let mut out = (**pre).clone();
-            for (k, v) in target.map.iter() {
-              if !pre.contains_key(k) && !compiled.omitted_keys.iter().any(|o| o == k) {
-                out.append(k.clone(), v.clone());
-              }
+        if target.map.len() < pre.len() {
+          let mut out = (**pre).clone();
+          for (k, v) in target.map.iter() {
+            if !pre.contains_key(k) && !compiled.omitted_keys.iter().any(|o| o == k) {
+              out.append(k.clone(), v.clone());
             }
-            return target.map = Arc::new(out);
           }
+          return target.map = Arc::new(out);
         }
-        bail_if!(compiled.write_count == 0 && !compiled.ops.iter().any(|op| matches!(op, CompiledPatchOp::Omit(n) if target.map.contains_key(n))));
-        let map = Arc::make_mut(&mut target.map);
-        if compiled.write_count > 0 {
-          map.reserve(compiled.write_count);
-        }
-        compiled.ops.iter().for_each(|op| apply_compiled_op(map, op));
       }
+      bail_if!(compiled.write_count == 0 && !compiled.ops.iter().any(|op| matches!(op, CompiledPatchOp::Omit(n) if target.map.contains_key(n))));
+      let map = Arc::make_mut(&mut target.map);
+      if compiled.write_count > 1 {
+        map.reserve(compiled.write_count);
+      }
+      compiled.ops.iter().for_each(|op| apply_compiled_op(map, op));
     }
     #[cfg(target_arch = "wasm32")]
     for (k, op) in self.entries() {

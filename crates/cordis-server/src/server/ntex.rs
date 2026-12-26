@@ -1,6 +1,6 @@
 use super::dispatch::{check_early_reject_native, early_response_native, execute_http_pipeline_native, single_content_length};
 use super::{DispatchSnapshot, Res, ServerState};
-use crate::request::{IncomingBody, NativeChunkAcc, Request};
+use crate::request::{IncomingBody, Request};
 use crate::response::{FinalizedBody, HttpResponseData, NativeBody};
 use crate::{Headers, NativeBytes, ServerError};
 use cordis_core::lock::into_inner;
@@ -66,24 +66,24 @@ fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> Result<IncomingBody
   if matches!(payload, ntex::http::Payload::None) {
     return Ok(IncomingBody::Empty);
   }
-  let (mut cx, mut acc) = (std::task::Context::from_waker(std::task::Waker::noop()), NativeChunkAcc::default());
+  let (mut cx, mut acc) = (std::task::Context::from_waker(std::task::Waker::noop()), cordis_http::ChunkBatch::<NativeBytes>::default());
   loop {
     match std::pin::Pin::new(&mut payload).poll_next(&mut cx) {
-      std::task::Poll::Ready(None) => return Ok(acc.finish().map_or(IncomingBody::Empty, IncomingBody::Buffered)),
+      std::task::Poll::Ready(None) => return Ok(acc.into_option().map_or(IncomingBody::Empty, IncomingBody::Buffered)),
       std::task::Poll::Ready(Some(Err(e))) => {
         let err = ServerError::internal(format!("payload read: {e}"));
-        return Ok(match acc.finish() {
+        return Ok(match acc.into_option() {
           Some(c) => IncomingBody::native_stream(Box::pin(futures_util::stream::iter([Ok(c), Err(err)]))),
           None => IncomingBody::native_stream(Box::pin(futures_util::stream::once(async move { Err(err) }))),
         });
       }
       std::task::Poll::Ready(Some(Ok(chunk))) => {
         acc.push(chunk);
-        if acc.total >= EAGER_BODY_CAP {
-          return Err((acc.finish(), payload));
+        if acc.len() >= EAGER_BODY_CAP {
+          return Err((acc.into_option(), payload));
         }
       }
-      std::task::Poll::Pending => return Err((acc.finish(), payload)),
+      std::task::Poll::Pending => return Err((acc.into_option(), payload)),
     }
   }
 }

@@ -268,7 +268,8 @@ impl HostPatternSet {
     pub fn from_ip_ranges(ranges: impl IntoIterator<Item = IpRange>) -> Self => { let mut out = Self::default(); out.compile_cidrs(ranges); out };
     pub fn is_empty(&self) -> bool => !self.wildcard && self.ips.is_empty() && self.exact.is_empty() && self.suffixes.is_empty() && !self.any_v4 && !self.any_v6 && self.v4_cidrs.is_empty() && self.v6_cidrs.is_empty();
     #[inline] fn matches_cidr(&self, ip: IpAddr) -> bool => match ip { IpAddr::V4(a) => search_cidr_ranges(self.any_v4, &self.v4_cidrs, u32::from(a)), IpAddr::V6(a) => search_cidr_ranges(self.any_v6, &self.v6_cidrs, u128::from(a)) };
-    #[inline] fn matches_ip(&self, ip: IpAddr, port: Option<u16>) -> bool => { let ip = normalize_ip(ip); (!self.ips.is_empty() && self.ips.get(&ip).is_some_and(|pm| pm.matches(port))) || self.matches_cidr(ip) };
+    #[inline] pub fn matches_cidr_ip(&self, ip: IpAddr) -> bool => self.matches_cidr(if ip.is_ipv6() { normalize_ip(ip) } else { ip });
+    #[inline] fn matches_ip(&self, ip: IpAddr, port: Option<u16>) -> bool => { let ip = if ip.is_ipv6() { normalize_ip(ip) } else { ip }; (!self.ips.is_empty() && self.ips.get(&ip).is_some_and(|pm| pm.matches(port))) || self.matches_cidr(ip) };
     #[inline] pub fn matches_ip_addr(&self, ip: IpAddr) -> bool => self.wildcard || self.matches_ip(ip, None);
     pub fn from_acl_patterns(patterns: &[String]) -> Self => { let (mut out, mut cidrs) = (Self::default(), Vec::new()); for raw in patterns { let _ = out.insert_entry(raw.trim(), false, &mut cidrs); } out };
   }
@@ -325,7 +326,32 @@ impl HostPatternSet {
     }
     Ok(())
   }
+  #[inline]
+  fn is_simple_lower_hostname(s: &str) -> bool {
+    let b = s.as_bytes();
+    bail_if!(b.is_empty() || b[0] == b'.' || b[b.len() - 1] == b'.', false);
+    let mut has_alpha = false;
+    for &c in b {
+      if c.is_ascii_lowercase() {
+        has_alpha = true;
+      } else if !(c.is_ascii_digit() || c == b'.' || c == b'-') {
+        return false;
+      }
+    }
+    has_alpha
+  }
+  #[inline]
+  pub fn allows_host(allow: &Self, deny: Option<&Self>, raw: &str) -> bool {
+    if Self::is_simple_lower_hostname(raw) {
+      return (allow.wildcard || allow.matches_domain(raw, None)) && deny.is_none_or(|d| !d.wildcard && !d.matches_domain(raw, None));
+    }
+    allow.matches_host(raw) && deny.is_none_or(|d| !d.matches_host(raw))
+  }
+  #[inline]
   pub fn matches_host(&self, raw: &str) -> bool {
+    if Self::is_simple_lower_hostname(raw) {
+      return self.wildcard || self.matches_domain(raw, None);
+    }
     let Some(tok) = Self::parse_host_token(raw) else { return false };
     self.wildcard
       || match tok {

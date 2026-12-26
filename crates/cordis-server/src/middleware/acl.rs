@@ -15,72 +15,27 @@ pub struct AclConfig {
   pub deny_hosts: Vec<String>,
 }
 
-#[inline]
-fn is_simple_lower_hostname(s: &str) -> bool {
-  let b = s.as_bytes();
-  if b.is_empty() || b[0] == b'.' || b[b.len() - 1] == b'.' {
-    return false;
-  }
-  let mut has_alpha = false;
-  for &c in b {
-    if c.is_ascii_lowercase() {
-      has_alpha = true;
-    } else if !(c.is_ascii_digit() || c == b'.' || c == b'-') {
-      return false;
-    }
-  }
-  has_alpha
-}
-
 #[derive(Debug, Clone)]
 pub struct AclMatcher {
   allow: HostPatternSet,
   deny: HostPatternSet,
-  allow_any: bool,
   has_deny: bool,
-  allow_exact: Box<[Box<str>]>,
-  deny_exact: Box<[Box<str>]>,
-  deny_exact_only: bool,
 }
 impl AclMatcher {
   pub fn new(cfg: &AclConfig) -> Self {
-    let allow_any = matches!(&cfg.allowed_hosts, None | Some(AllowedHosts::Any));
-    let (allow, allow_exact) = match &cfg.allowed_hosts {
-      None | Some(AllowedHosts::Any) => (HostPatternSet::from_acl_patterns(&["*".into()]), Vec::new()),
-      Some(AllowedHosts::List(l)) => (
-        HostPatternSet::from_acl_patterns(l),
-        if l.len() <= 16 { l.iter().map(|p| p.trim().to_ascii_lowercase()).filter(|t| is_simple_lower_hostname(t)).map(String::into_boxed_str).collect() } else { Vec::new() },
-      ),
+    let allow = match &cfg.allowed_hosts {
+      None | Some(AllowedHosts::Any) => HostPatternSet::from_acl_patterns(&["*".into()]),
+      Some(AllowedHosts::List(l)) => HostPatternSet::from_acl_patterns(l),
     };
-    let mut deny_exact = Vec::new();
-    let deny_exact_only = cfg.deny_hosts.len() <= 16
-      && cfg.deny_hosts.iter().all(|p| {
-        let t = p.trim().to_ascii_lowercase();
-        is_simple_lower_hostname(&t).then(|| deny_exact.push(t.into_boxed_str())).is_some()
-      });
-    if !deny_exact_only {
-      deny_exact.clear();
-    }
-    Self {
-      allow,
-      deny: HostPatternSet::from_acl_patterns(&cfg.deny_hosts),
-      allow_any,
-      has_deny: !cfg.deny_hosts.is_empty(),
-      allow_exact: allow_exact.into_boxed_slice(),
-      deny_exact: deny_exact.into_boxed_slice(),
-      deny_exact_only,
-    }
+    Self { allow, deny: HostPatternSet::from_acl_patterns(&cfg.deny_hosts), has_deny: !cfg.deny_hosts.is_empty() }
   }
   #[inline]
   pub fn allows_host(&self, raw: &str) -> bool {
-    if (self.allow_any || !self.allow_exact.is_empty()) && self.deny_exact_only && is_simple_lower_hostname(raw) && (self.allow_any || self.allow_exact.iter().any(|h| h.as_ref() == raw)) {
-      return !self.has_deny || !self.deny_exact.iter().any(|h| h.as_ref() == raw);
-    }
-    self.allow.matches_host(raw) && (!self.has_deny || !self.deny.matches_host(raw))
+    HostPatternSet::allows_host(&self.allow, self.has_deny.then_some(&self.deny), raw)
   }
 }
 impl AclConfig {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn compile(&self) -> AclMatcher => AclMatcher::new(self);
     pub fn allows_host(&self, raw: &str) -> bool => self.compile().allows_host(raw);
   }

@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust HTTP and SSE client service (`std:http`) built on `ntex`.
 
+#[macro_export]
+#[doc(hidden)]
 macro_rules! fwd_methods {
   ($($(#[$m:meta])* $vis:vis $(const $(@$c:tt)?)? $(async $(@$a:tt)?)? fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? $(where [$($w:tt)*])? => $body:expr;)*) => {
     $($(#[$m])* $vis $(const $($c)?)? $(async $($a)?)? fn $name $(<$($g)*>)? ($($args)*) $(-> $ret)? $(where $($w)*)? { $body })*
   };
   ($($sig:item)*) => { $($sig)* };
 }
-pub(crate) use fwd_methods;
 macro_rules! ensure {
   ($cond:expr, $err:expr) => {
     if !($cond) {
@@ -121,7 +122,7 @@ pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
 pub use security as ssrf;
 pub use security::*;
 
-pub use body::{BoxByteStream, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody};
+pub use body::{BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody, iter_content_encoding_tokens};
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BoxNativeByteStream, NativeBytesWriter, bytes_to_native, native_to_bytes};
 pub use client::{Http, HttpFetchEvent, HttpFetchPayload, RequestBuilder};

@@ -382,6 +382,35 @@ impl HttpResponse {
   status_preds!(is_informational => 100..200, is_success => 200..300, is_redirection => 300..400, is_client_error => 400..500, is_server_error => 500..600);
 }
 
+#[derive(Default)]
+pub enum ChunkBatch<B> {
+  #[default]
+  Empty,
+  Single(B),
+  Multi(Vec<u8>),
+}
+impl<B: AsRef<[u8]>> ChunkBatch<B> {
+  fwd_methods! {
+    #[inline] pub fn len(&self) -> usize => match self { Self::Empty => 0, Self::Single(b) => b.as_ref().len(), Self::Multi(v) => v.len() };
+    #[inline] pub fn is_empty(&self) -> bool => self.len() == 0;
+    #[inline] pub fn as_slice(&self) -> &[u8] => match self { Self::Empty => &[], Self::Single(b) => b.as_ref(), Self::Multi(v) => v.as_slice() };
+    #[inline] pub fn push(&mut self, chunk: B) => {
+      bail_if!(chunk.as_ref().is_empty());
+      match self {
+        Self::Empty => *self = Self::Single(chunk),
+        Self::Single(first) => { let (f, c) = (first.as_ref(), chunk.as_ref()); let mut v = Vec::with_capacity(f.len().saturating_add(c.len())); v.extend_from_slice(f); v.extend_from_slice(c); *self = Self::Multi(v); }
+        Self::Multi(v) => v.extend_from_slice(chunk.as_ref()),
+      }
+    };
+    #[inline] pub fn into_option(self) -> Option<B> where [B: From<Vec<u8>>] => match self { Self::Empty => None, Self::Single(b) => Some(b), Self::Multi(v) => Some(B::from(v)) };
+  }
+}
+
+#[inline]
+pub fn iter_content_encoding_tokens<'a>(values: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+  values.flat_map(|v| v.split(',')).map(|s| s.trim_matches([' ', '\t'])).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("identity"))
+}
+
 pub(crate) fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
   #[cfg(target_arch = "wasm32")]
   {
@@ -393,28 +422,31 @@ pub(crate) fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usi
     bail_if!(resp.headers.is_empty() || matches!(resp.status, 100..=199 | 204 | 304) || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD")), Ok(resp));
     let Some(ce) = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING) else { return Ok(resp) };
     bail_if!(resp.headers.get_ntex_first(&ntex::http::header::CONTENT_LENGTH).is_some_and(|v| v.trim() == "0") && !resp.headers.contains_ntex(&ntex::http::header::TRANSFER_ENCODING), Ok(resp));
-    let (mut encs, mut enc_len) = ([CompressionEncoding::Gzip; 4], 0usize);
-    for tok in ce.split(',').map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity")) {
-      let Some(enc) = CompressionEncoding::parse(tok) else { return Ok(resp) };
+    let (mut encs, mut enc_len, mut unknown) = ([CompressionEncoding::Gzip; 4], 0usize, false);
+    for tok in iter_content_encoding_tokens(std::iter::once(ce.as_ref())) {
+      let Some(enc) = CompressionEncoding::parse(tok) else {
+        unknown = true;
+        break;
+      };
       if enc_len < encs.len() {
         encs[enc_len] = enc;
       }
       enc_len += 1;
     }
-    bail_if!(enc_len == 0, Ok(resp));
+    drop(ce);
+    bail_if!(unknown || enc_len == 0, Ok(resp));
     if enc_len > encs.len() {
       return (resp.cancel(), Err(HttpError::decode_error("too many stacked content-encoding layers"))).1;
     }
     #[cfg(not(feature = "compression"))]
     {
       let _ = (max_body, max_ratio);
-      let ce_owned = ce.into_owned();
+      let ce_owned = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING).map_or_else(String::new, std::borrow::Cow::into_owned);
       resp.cancel();
       Err(HttpError::decode_error(format!("compressed response ('{ce_owned}') requires the `compression` feature")))
     }
     #[cfg(feature = "compression")]
     {
-      drop(ce);
       crate::codec::wrap_response(resp, &encs[..enc_len], max_body, max_ratio)
     }
   }

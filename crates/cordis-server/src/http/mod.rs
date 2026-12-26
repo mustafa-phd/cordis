@@ -64,17 +64,7 @@ pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::Head
   ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok()
 }
 
-pub fn decode_percent_lenient(input: &str) -> std::borrow::Cow<'_, str> {
-  let (b, mut i) = (input.as_bytes(), 0);
-  while let Some(rel) = b[i..].iter().position(|&c| c == b'%') {
-    let p = i + rel;
-    if p + 2 < b.len() && b[p + 1].is_ascii_hexdigit() && b[p + 2].is_ascii_hexdigit() {
-      return cordis_http::decode_percent_lenient(input);
-    }
-    i = p + 1;
-  }
-  std::borrow::Cow::Borrowed(input)
-}
+pub use cordis_http::decode_percent_lenient;
 
 pub fn format_http_date(s: u64) -> Option<String> {
   (s <= 253_402_300_799).then(|| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)).map(httpdate::fmt_http_date)).flatten()

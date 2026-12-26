@@ -56,7 +56,7 @@ pub enum FinalizedBody {
   Stream { stream: Mutex<BoxByteStream>, content_length: Option<u64> },
 }
 impl FinalizedBody {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     fn from_bytes(b: Bytes) -> Self => if b.is_empty() { Self::Empty } else { Self::Bytes(b) };
     pub fn as_bytes(&self) -> Option<&[u8]> => match self { Self::Empty | Self::Head { .. } => Some(&[]), Self::Bytes(b) => Some(b.as_ref()), Self::Stream { .. } => None };
   }
@@ -73,10 +73,10 @@ impl FinalizedBody {
       }
     }
   }
-  impl_async_delegators! {
-    pub fn into_text(self) -> Res<String> => String::from_utf8(self.into_bytes().await?.to_vec()).map_err(|e| ServerError::internal(format!("invalid UTF-8 response body: {e}")));
+  cordis_http::fwd_methods! {
+    pub async fn into_text(self) -> Res<String> => String::from_utf8(self.into_bytes().await?.to_vec()).map_err(|e| ServerError::internal(format!("invalid UTF-8 response body: {e}")));
     #[cfg(feature = "json")]
-    pub fn into_json[T: DeserializeOwned](self) -> Res<T> => serde_json::from_slice(&self.into_bytes().await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")));
+    pub async fn into_json[T: DeserializeOwned](self) -> Res<T> => serde_json::from_slice(&self.into_bytes().await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")));
   }
 }
 
@@ -88,7 +88,7 @@ pub struct HttpResponseData {
   pub force_close: bool,
 }
 impl HttpResponseData {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn new(status: u16, body: impl Into<Bytes>) -> Self => Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false };
     pub fn text(status: u16, text: impl Into<String>) -> Self => { let mut r = Self::new(status, text.into().into_bytes()); set_static_ct(&mut r.headers, CT_TEXT_PLAIN, true); r };
     #[cfg(feature = "json")]
@@ -98,12 +98,10 @@ impl HttpResponseData {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn status_code(&self) -> ntex::http::StatusCode => ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR);
     pub(crate) fn set_status(&mut self, status: u16) => { if self.status != status { self.status_text = None; } self.status = status; };
-  }
-  impl_async_delegators! {
-    pub fn bytes(self) -> Res<Bytes> => self.body.into_bytes().await;
-    pub fn into_text(self) -> Res<String> => self.body.into_text().await;
+    pub async fn bytes(self) -> Res<Bytes> => self.body.into_bytes().await;
+    pub async fn into_text(self) -> Res<String> => self.body.into_text().await;
     #[cfg(feature = "json")]
-    pub fn into_json[T: DeserializeOwned](self) -> Res<T> => self.body.into_json().await;
+    pub async fn into_json[T: DeserializeOwned](self) -> Res<T> => self.body.into_json().await;
   }
 }
 
@@ -172,7 +170,7 @@ impl Default for Response {
   }
 }
 impl Response {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn new() -> Self => Self { inner: Arc::new(Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()), finalized: false, #[cfg(not(target_arch = "wasm32"))] native: None })) };
     pub fn status(&self, s: u16) -> &Self => { lock(&self.inner).data.set_status(s); self };
     pub fn status_code(&self) -> u16 => lock(&self.inner).data.status;
@@ -372,7 +370,7 @@ pub struct Redirect {
   location: String,
 }
 impl Redirect {
-  impl_delegators! {
+  cordis_http::fwd_methods! {
     pub fn to(location: impl Into<String>) -> Self => Self { status: 303, location: location.into() };
     pub fn temporary(location: impl Into<String>) -> Self => Self { status: 307, location: location.into() };
     pub fn permanent(location: impl Into<String>) -> Self => Self { status: 308, location: location.into() };
