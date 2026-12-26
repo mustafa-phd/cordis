@@ -11,18 +11,18 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cordis_core::{Context, EventOptions};
-#[cfg(feature = "compression")]
-use cordis_http::DEFAULT_MAX_DECOMPRESSION_RATIO;
 use cordis_http::{
-  AbortController, ConnectDeadlines, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, FetchFuture, FetchInit, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta,
-  HttpFetchEvent, HttpHeaders, HttpResponse, HttpTransport, HttpVersion, IpClass, NtexHttpTransport, NtexTransportConfig, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResolvedProxy,
-  RetryBudgetConfig, RetryConfig, RetryDecision, classify_ip, decode_percent_strict, from_postcard_bytes, to_postcard_bytes, validate_http_config,
+  AbortController, ConnectDeadlines, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, FetchInit, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent,
+  HttpResponse, HttpTransport, HttpVersion, IpClass, NtexHttpTransport, NtexTransportConfig, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResolvedProxy, RetryBudgetConfig, RetryConfig,
+  RetryDecision, classify_ip, decode_percent_strict, from_postcard_bytes, to_postcard_bytes, validate_http_config,
 };
 #[cfg(feature = "tls")]
 use cordis_http::{
   ClientIdentity, DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, HttpTlsConfig, build_rustls_client_config, cached_http_rustls_client_config, pq_crypto_provider, validated_tls_cache_builds,
   validated_tls_cache_hits, validated_tls_cache_len,
 };
+#[cfg(feature = "compression")]
+use cordis_http::{DEFAULT_MAX_DECOMPRESSION_RATIO, FetchFuture, HttpHeaders};
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt, stream};
 #[cfg(feature = "tls")]
