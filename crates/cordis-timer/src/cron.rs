@@ -1069,26 +1069,16 @@ impl CronSchedule {
     let (y0, mon, dom) = civil_from_days(days);
     let month_start_days = days - i64::from(dom - 1);
     if (self.month & (1 << mon)) != 0 {
-      if (self.flags & FLAG_DOM_SIMPLE) != 0 {
-        if (self.dom[0] & (1 << dom)) != 0
-          && let Some(delta) = self.next_sod_delta(sod)
-        {
-          return local_secs.checked_add(i64::from(delta));
-        }
-        let dm = self.dom[0] & valid_days(days_in_month(y0, mon));
-        if let Some(d) = next_bit(u64::from(dm), dom + 1) {
-          return compose_secs_sod(month_start_days + i64::from(d - 1), self.first_sod);
-        }
-      } else {
-        let dm = self.day_mask_with_start(y0, mon, month_start_days);
-        if (dm & (1 << dom)) != 0
-          && let Some(delta) = self.next_sod_delta(sod)
-        {
-          return local_secs.checked_add(i64::from(delta));
-        }
-        if let Some(d) = next_bit(u64::from(dm), dom + 1) {
-          return compose_secs_sod(month_start_days + i64::from(d - 1), self.first_sod);
-        }
+      let simple = (self.flags & FLAG_DOM_SIMPLE) != 0;
+      let dm = if simple { self.dom[0] } else { self.day_mask_with_start(y0, mon, month_start_days) };
+      if (dm & (1 << dom)) != 0
+        && let Some(delta) = self.next_sod_delta(sod)
+      {
+        return local_secs.checked_add(i64::from(delta));
+      }
+      let dm = if simple { dm & valid_days(days_in_month(y0, mon)) } else { dm };
+      if let Some(d) = next_bit(u64::from(dm), dom + 1) {
+        return compose_secs_sod(month_start_days + i64::from(d - 1), self.first_sod);
       }
     }
     let leap0 = is_leap_year(y0);

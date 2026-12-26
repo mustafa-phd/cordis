@@ -91,7 +91,26 @@ pub enum MisfirePolicy {
   FireOnceNow,
 }
 
-/// Configuration options for scheduling a timer job with [`TimerService::schedule_in`].
+/// Policy controlling how repeating timers respond to callback errors, panics, or timeouts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FailurePolicy {
+  /// Continue scheduling on the normal cadence after a failure (default).
+  #[default]
+  Continue,
+  /// Stop and evict the repeating job after the first failure.
+  StopOnError,
+  /// Retry after a bounded exponential backoff (`initial_delay * multiplier^(consecutive_failures - 1)`, clamped to `max_delay`).
+  Backoff {
+    /// Initial retry delay after the first consecutive failure (must be non-zero).
+    initial_delay: Duration,
+    /// Maximum retry delay cap (must be `>= initial_delay`).
+    max_delay: Duration,
+    /// Exponential backoff multiplier per consecutive failure (must be `>= 1`).
+    multiplier: u32,
+  },
+}
+
+/// Configuration options for scheduling a timer job with [`TimerService::schedule_in`] or [`TimerService::try_schedule_in`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct JobOptions {
   /// Optional unique name for O(1) lookup, cancellation, and rescheduling.
@@ -112,6 +131,10 @@ pub struct JobOptions {
   pub timezone: Option<CronTimeZone>,
   /// Optional DST transition policy override applied to [`TimerSchedule::Cron`] jobs.
   pub dst_policy: Option<DstPolicy>,
+  /// Optional failure policy applied when a repeating job returns an error, panics, or times out.
+  pub failure_policy: Option<FailurePolicy>,
+  /// Optional consecutive failure limit after which a repeating job stops and is evicted automatically.
+  pub max_consecutive_failures: Option<u64>,
 }
 impl JobOptions {
   /// Creates empty default [`JobOptions`].
@@ -163,6 +186,16 @@ impl JobOptions {
     self.dst_policy = Some(dst_policy);
     self
   }
+  /// Sets the failure policy for repeating jobs.
+  pub fn with_failure_policy(mut self, failure_policy: FailurePolicy) -> Self {
+    self.failure_policy = Some(failure_policy);
+    self
+  }
+  /// Sets the consecutive failure circuit-breaker limit (must be non-zero).
+  pub fn with_max_consecutive_failures(mut self, max_consecutive_failures: u64) -> Self {
+    self.max_consecutive_failures = Some(max_consecutive_failures);
+    self
+  }
 }
 
 /// Schedule specification for [`TimerService::schedule_in`], [`TimerHandle::reschedule`], and [`TimerService::reschedule_by_name`].
@@ -193,6 +226,8 @@ pub enum ScheduleError {
   UnsupportedReschedule,
   /// The configured timezone in [`JobOptions`] is invalid.
   InvalidTimezone,
+  /// The configured failure policy or `max_consecutive_failures` in [`JobOptions`] is invalid.
+  InvalidFailurePolicy,
 }
 impl fmt::Display for ScheduleError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -204,6 +239,7 @@ impl fmt::Display for ScheduleError {
       Self::RuntimeUnavailable => f.write_str("no active Tokio runtime is available"),
       Self::UnsupportedReschedule => f.write_str("timer job cannot be rescheduled with the requested schedule"),
       Self::InvalidTimezone => f.write_str("invalid timer timezone configuration"),
+      Self::InvalidFailurePolicy => f.write_str("invalid timer failure policy configuration"),
     }
   }
 }
@@ -236,6 +272,8 @@ struct JobExtra {
   jitter: Option<Duration>,
   timezone: Option<CronTimeZone>,
   dst_policy: Option<DstPolicy>,
+  failure_policy: Option<FailurePolicy>,
+  max_consecutive_failures: Option<u64>,
 }
 impl JobExtra {
   fn from_options(opts: JobOptions) -> Option<Box<Self>> {
@@ -248,6 +286,8 @@ impl JobExtra {
       && opts.jitter.is_none()
       && opts.timezone.is_none()
       && opts.dst_policy.is_none()
+      && opts.failure_policy.is_none()
+      && opts.max_consecutive_failures.is_none()
     {
       return None;
     }
@@ -261,6 +301,8 @@ impl JobExtra {
       jitter: opts.jitter,
       timezone: opts.timezone,
       dst_policy: opts.dst_policy,
+      failure_policy: opts.failure_policy,
+      max_consecutive_failures: opts.max_consecutive_failures,
     }))
   }
 }
@@ -274,6 +316,10 @@ struct JobState {
   next_run_ms: AtomicI64,
   previous_run_ms: AtomicI64,
   runs: AtomicU64,
+  error_count: AtomicU64,
+  consecutive_failures: AtomicU64,
+  last_error_at_ms: AtomicI64,
+  last_run_duration_ms: AtomicI64,
   notify: Notify,
   signal: AbortSignal,
   scheduler: Weak<Scheduler>,
@@ -289,6 +335,10 @@ impl fmt::Debug for JobState {
       .field("running", &self.is_running())
       .field("finished", &(self.flags.load(Ordering::Acquire) & FLAG_FINISHED != 0))
       .field("runs", &self.runs())
+      .field("error_count", &self.error_count())
+      .field("consecutive_failures", &self.consecutive_failures())
+      .field("last_error_at_ms", &self.last_error_at_ms())
+      .field("last_run_duration", &self.last_run_duration())
       .field("max_runs", &self.max_runs())
       .field("start_at_ms", &self.start_at_ms())
       .field("end_at_ms", &self.end_at_ms())
@@ -297,6 +347,8 @@ impl fmt::Debug for JobState {
       .field("jitter", &self.jitter())
       .field("timezone", &self.timezone())
       .field("dst_policy", &self.dst_policy())
+      .field("failure_policy", &self.failure_policy())
+      .field("max_consecutive_failures", &self.max_consecutive_failures())
       .finish()
   }
 }
@@ -312,6 +364,10 @@ impl JobState {
       next_run_ms: AtomicI64::new(NONE_TS),
       previous_run_ms: AtomicI64::new(NONE_TS),
       runs: AtomicU64::new(0),
+      error_count: AtomicU64::new(0),
+      consecutive_failures: AtomicU64::new(0),
+      last_error_at_ms: AtomicI64::new(NONE_TS),
+      last_run_duration_ms: AtomicI64::new(NONE_TS),
       notify: Notify::new(),
       signal,
       scheduler: Arc::downgrade(scheduler),
@@ -352,6 +408,14 @@ impl JobState {
   #[inline]
   fn dst_policy(&self) -> Option<DstPolicy> {
     self.extra.as_deref().and_then(|e| e.dst_policy)
+  }
+  #[inline]
+  fn failure_policy(&self) -> Option<FailurePolicy> {
+    self.extra.as_deref().and_then(|e| e.failure_policy)
+  }
+  #[inline]
+  fn max_consecutive_failures(&self) -> Option<u64> {
+    self.extra.as_deref().and_then(|e| e.max_consecutive_failures)
   }
   #[inline]
   fn kind(&self) -> TimerKind {
@@ -488,6 +552,43 @@ impl JobState {
   fn runs(&self) -> u64 {
     self.runs.load(Ordering::Acquire)
   }
+  #[inline]
+  fn record_success(&self, duration: Duration) {
+    if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
+      self.consecutive_failures.store(0, Ordering::Release);
+    }
+    let ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+    self.last_run_duration_ms.store(ms, Ordering::Release);
+  }
+  #[inline]
+  fn record_failure(&self, err_ts_ms: i64, duration: Duration) -> u64 {
+    let errors = self.error_count.load(Ordering::Relaxed).wrapping_add(1);
+    self.error_count.store(errors, Ordering::Release);
+    let streak = self.consecutive_failures.load(Ordering::Relaxed).wrapping_add(1);
+    self.consecutive_failures.store(streak, Ordering::Release);
+    self.last_error_at_ms.store(err_ts_ms, Ordering::Release);
+    let ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+    self.last_run_duration_ms.store(ms, Ordering::Release);
+    streak
+  }
+  #[inline]
+  fn error_count(&self) -> u64 {
+    self.error_count.load(Ordering::Acquire)
+  }
+  #[inline]
+  fn consecutive_failures(&self) -> u64 {
+    self.consecutive_failures.load(Ordering::Acquire)
+  }
+  #[inline]
+  fn last_error_at_ms(&self) -> Option<i64> {
+    let ts = self.last_error_at_ms.load(Ordering::Acquire);
+    (ts != NONE_TS).then_some(ts)
+  }
+  #[inline]
+  fn last_run_duration(&self) -> Option<Duration> {
+    let ms = self.last_run_duration_ms.load(Ordering::Acquire);
+    (ms != NONE_TS).then(|| Duration::from_millis(ms as u64))
+  }
 }
 
 /// Cancellable, controllable handle returned by timer scheduling methods.
@@ -536,6 +637,14 @@ impl TimerHandle {
   /// Returns the optional DST transition policy override configured for this timer job.
   pub fn dst_policy(&self) -> Option<DstPolicy> {
     self.0.as_ref().and_then(|s| s.dst_policy())
+  }
+  /// Returns the optional failure policy configured for this timer job.
+  pub fn failure_policy(&self) -> Option<FailurePolicy> {
+    self.0.as_ref().and_then(|s| s.failure_policy())
+  }
+  /// Returns the optional consecutive failure limit configured for this timer job.
+  pub fn max_consecutive_failures(&self) -> Option<u64> {
+    self.0.as_ref().and_then(|s| s.max_consecutive_failures())
   }
   /// Returns the kind of timer represented by this handle, or `None` if inactive at creation.
   pub fn kind(&self) -> Option<TimerKind> {
@@ -650,6 +759,22 @@ impl TimerHandle {
   pub fn runs(&self) -> u64 {
     self.0.as_ref().map_or(0, |s| s.runs())
   }
+  /// Returns the total number of failed executions (errors, panics, or timeouts) in O(1) time.
+  pub fn error_count(&self) -> u64 {
+    self.0.as_ref().map_or(0, |s| s.error_count())
+  }
+  /// Returns the current consecutive failure streak (reset to `0` on success) in O(1) time.
+  pub fn consecutive_failures(&self) -> u64 {
+    self.0.as_ref().map_or(0, |s| s.consecutive_failures())
+  }
+  /// Returns the UTC millisecond timestamp of the most recent failure, or `None` if no failure has occurred.
+  pub fn last_error_at(&self) -> Option<i64> {
+    self.0.as_ref().and_then(|s| s.last_error_at_ms())
+  }
+  /// Returns the duration of the most recently completed (or failed) execution, or `None` if no run has finished yet.
+  pub fn last_run_duration(&self) -> Option<Duration> {
+    self.0.as_ref().and_then(|s| s.last_run_duration())
+  }
 }
 
 #[derive(Default)]
@@ -674,7 +799,27 @@ impl TimerHeap {
   }
 }
 
-type RepeatCallback = Box<dyn FnMut() -> BoxFuture<'static, ()> + Send>;
+enum TaskFuture {
+  Infallible(BoxFuture<'static, ()>),
+  Fallible(BoxFuture<'static, Result<(), CoreError>>),
+}
+impl TaskFuture {
+  #[inline]
+  fn poll_outcome(&mut self, cx: &mut std::task::Context<'_>) -> Poll<RunOutcome> {
+    match self {
+      Self::Infallible(f) => f.as_mut().poll(cx).map(|()| RunOutcome::Completed),
+      Self::Fallible(f) => f.as_mut().poll(cx).map(|res| match res {
+        Ok(()) => RunOutcome::Completed,
+        Err(err) => RunOutcome::Failed(err),
+      }),
+    }
+  }
+}
+
+enum RepeatCallback {
+  Infallible(Box<dyn FnMut() -> BoxFuture<'static, ()> + Send>),
+  Fallible(Box<dyn FnMut() -> BoxFuture<'static, Result<(), CoreError>> + Send>),
+}
 type EvictedJob = (JobRecord, Option<AbortSubscription>);
 
 struct CronJobState {
@@ -683,7 +828,7 @@ struct CronJobState {
 }
 
 enum JobBody {
-  After(Option<BoxFuture<'static, ()>>),
+  After(Option<TaskFuture>),
   Every { period: Duration, callback: Option<RepeatCallback> },
   Cron { state: Box<CronJobState>, callback: Option<RepeatCallback> },
 }
@@ -904,32 +1049,7 @@ impl SchedulerInner {
             self.heap_sift_up(idx, deadline, slot as u32);
           }
         } else if deadline > old {
-          let first = (idx << 2) + 1;
-          if first >= len {
-            self.heap.deadlines[idx] = deadline;
-          } else {
-            let end = (first + 4).min(len);
-            let mut min_i = first;
-            let mut min_d = self.heap.deadlines[first];
-            let mut c = first + 1;
-            while c < end {
-              let d = self.heap.deadlines[c];
-              if d < min_d {
-                min_d = d;
-                min_i = c;
-              }
-              c += 1;
-            }
-            if deadline <= min_d {
-              self.heap.deadlines[idx] = deadline;
-            } else {
-              let ms = self.heap.slots[min_i];
-              self.heap.deadlines[idx] = min_d;
-              self.heap.slots[idx] = ms;
-              Self::set_slot_heap_idx(&mut self.slots, ms, idx as u32);
-              self.heap_sift_down(min_i, deadline, slot as u32);
-            }
-          }
+          self.heap_sift_down(idx, deadline, slot as u32);
         }
         return;
       }
@@ -1417,7 +1537,7 @@ struct Dispatch {
 }
 
 enum DispatchAction {
-  After(BoxFuture<'static, ()>),
+  After(TaskFuture),
   Repeat { label: &'static str, callback: RepeatCallback, cron_target_ms: Option<i64> },
 }
 
@@ -1582,6 +1702,14 @@ fn validate_options(mut options: JobOptions) -> Result<Option<Box<JobExtra>>, Sc
   }
   if options.run_timeout.is_some_and(|d| d.is_zero()) {
     return Err(ScheduleError::InvalidTimeout);
+  }
+  if options.max_consecutive_failures == Some(0) {
+    return Err(ScheduleError::InvalidFailurePolicy);
+  }
+  if let Some(FailurePolicy::Backoff { initial_delay, max_delay, multiplier }) = options.failure_policy
+    && (initial_delay.is_zero() || max_delay < initial_delay || multiplier == 0)
+  {
+    return Err(ScheduleError::InvalidFailurePolicy);
   }
   if let Some(tz) = options.timezone {
     options.timezone = Some(tz.validate().map_err(|_| ScheduleError::InvalidTimezone)?);
@@ -1919,35 +2047,6 @@ impl Scheduler {
       job.reschedule_gen = job.reschedule_gen.wrapping_add(1);
       return Ok((None, false));
     }
-    // Ultra-fast in-place path for simple Delay reschedules without JobExtra options.
-    if let NextSchedule::Delay { delay: d, logical: None } = next_sched
-      && job.state.extra.is_none()
-    {
-      let target_ms = delay_to_ms(d).and_then(|ms| now_ms.checked_add(ms));
-      job.state.set_next_run_ms(target_ms);
-      job.reschedule_gen = job.reschedule_gen.wrapping_add(1);
-      let (deadline_opt, extra_rem) = if d <= MAX_SLEEP_CHUNK {
-        let dl = now.checked_add(d);
-        job.logical_deadline = dl;
-        (dl, Duration::ZERO)
-      } else {
-        job.logical_deadline = now.checked_add(d);
-        if let Some(dl) = now.checked_add(MAX_SLEEP_CHUNK) { (Some(dl), d.saturating_sub(MAX_SLEEP_CHUNK)) } else { (None, Duration::ZERO) }
-      };
-      job.remaining = extra_rem;
-      job.has_paused_rem = false;
-      let h_idx = job.heap_idx;
-      let prev_top = inner.heap.peek_deadline();
-      if let Some(deadline) = deadline_opt {
-        inner.heap_upsert_at(slot, h_idx, deadline);
-      } else if h_idx != NONE_SLOT {
-        let _ = inner.heap_remove_slot(slot);
-      }
-      let driver_gen = Self::ensure_driver(inner);
-      let needs_wake = driver_gen.is_none() && (prev_top.is_none() || deadline_opt.is_some_and(|dl| prev_top.is_some_and(|top| dl < top)));
-      let should_notify = needs_wake && inner.take_notify_token();
-      return Ok((driver_gen, should_notify));
-    }
     job.logical_deadline = None;
     job.remaining = Duration::ZERO;
     job.has_paused_rem = false;
@@ -1956,7 +2055,10 @@ impl Scheduler {
     Ok((driver_gen, should_notify))
   }
 
-  fn reschedule_job(self: &Arc<Self>, job_id: u64, schedule: TimerSchedule) -> Result<(), ScheduleError> {
+  #[inline]
+  fn reschedule_with<T>(
+    self: &Arc<Self>, schedule: TimerSchedule, resolve: impl FnOnce(&SchedulerInner) -> Result<Option<usize>, ScheduleError>, map_ok: impl FnOnce(bool) -> T,
+  ) -> Result<T, ScheduleError> {
     let _enter = self.runtime.enter();
     let now = Instant::now();
     let now_ms = self.clock.now_ms_at(now);
@@ -1966,15 +2068,14 @@ impl Scheduler {
       let mut inner = lock(&self.inner);
       pending_evicted = self.drain_pending_evictions(&mut inner);
       let drained_empty = !pending_evicted.is_empty() && inner.is_empty();
-      let outcome = if let Some(slot) = inner.slot_for_id(job_id)
-        && matches!(inner.slots.get(slot), Some(Slot::Occupied(j)) if j.state.id == job_id)
-      {
-        self.reschedule_slot_locked(&mut inner, slot, schedule, now, now_ms, &mut evicted)
-      } else {
-        Err(ScheduleError::UnsupportedReschedule)
+      let outcome = match resolve(&inner) {
+        Ok(Some(slot)) => self.reschedule_slot_locked(&mut inner, slot, schedule, now, now_ms, &mut evicted).map(Some),
+        Ok(None) => Ok(None),
+        Err(err) => Err(err),
       };
       match outcome {
-        Ok((spawn_driver, should_notify)) => (Ok(()), spawn_driver, should_notify || (drained_empty && inner.take_notify_token())),
+        Ok(Some((spawn_driver, should_notify))) => (Ok(map_ok(true)), spawn_driver, should_notify || (drained_empty && inner.take_notify_token())),
+        Ok(None) => (Ok(map_ok(false)), None, drained_empty && inner.take_notify_token()),
         Err(err) => (Err(err), None, drained_empty && inner.take_notify_token()),
       }
     };
@@ -1986,36 +2087,16 @@ impl Scheduler {
     res
   }
 
+  fn reschedule_job(self: &Arc<Self>, job_id: u64, schedule: TimerSchedule) -> Result<(), ScheduleError> {
+    self.reschedule_with(
+      schedule,
+      |inner| inner.slot_for_id(job_id).filter(|&slot| matches!(inner.slots.get(slot), Some(Slot::Occupied(j)) if j.state.id == job_id)).map(Some).ok_or(ScheduleError::UnsupportedReschedule),
+      |_| (),
+    )
+  }
+
   fn reschedule_by_name(self: &Arc<Self>, name: &str, schedule: TimerSchedule) -> Result<bool, ScheduleError> {
-    let _enter = self.runtime.enter();
-    let now = Instant::now();
-    let now_ms = self.clock.now_ms_at(now);
-    let mut evicted = None;
-    let pending_evicted;
-    let (res, spawn_driver, should_notify) = {
-      let mut inner = lock(&self.inner);
-      pending_evicted = self.drain_pending_evictions(&mut inner);
-      let drained_empty = !pending_evicted.is_empty() && inner.is_empty();
-      let outcome = if let Some(&job_id) = inner.by_name.get(name)
-        && let Some((slot, job)) = inner.get_by_id(job_id)
-        && job.state.is_active()
-      {
-        self.reschedule_slot_locked(&mut inner, slot, schedule, now, now_ms, &mut evicted).map(Some)
-      } else {
-        Ok(None)
-      };
-      match outcome {
-        Ok(Some((spawn_driver, should_notify))) => (Ok(true), spawn_driver, should_notify || (drained_empty && inner.take_notify_token())),
-        Ok(None) => (Ok(false), None, drained_empty && inner.take_notify_token()),
-        Err(err) => (Err(err), None, drained_empty && inner.take_notify_token()),
-      }
-    };
-    drop(pending_evicted);
-    drop(evicted);
-    if spawn_driver.is_some() || should_notify {
-      self.wake_or_spawn(spawn_driver);
-    }
-    res
+    self.reschedule_with(schedule, |inner| Ok(inner.by_name.get(name).and_then(|&id| inner.get_by_id(id)).filter(|(_, j)| j.state.is_active()).map(|(slot, _)| slot)), |found| found)
   }
 
   fn trigger_job(self: &Arc<Self>, job_id: u64) -> bool {
@@ -2043,7 +2124,10 @@ impl Scheduler {
     true
   }
 
-  fn complete_repeat_job(self: &Arc<Self>, exit_guard: &mut CallbackExitGuard, job_id: u64, dispatch_gen: u32, callback: RepeatCallback, due_deadline: Option<Instant>, cron_target_ms: Option<i64>) {
+  fn complete_repeat_job(
+    self: &Arc<Self>, exit_guard: &mut CallbackExitGuard, dispatch_gen: u32, callback: RepeatCallback, due_deadline: Option<Instant>, cron_target_ms: Option<i64>, disposition: RepeatDisposition,
+  ) {
+    let job_id = exit_guard.state.id;
     let now = Instant::now();
     let now_ms = self.clock.now_ms_at(now);
     let (spawn_driver, notify_driver, evicted, pending_evicted) = {
@@ -2062,18 +2146,26 @@ impl Scheduler {
             JobBody::After(_) => {}
           }
           exit_guard.clear_running();
-          if job.state.has_reached_max_runs() || job.state.end_at_ms().is_some_and(|end| now_ms > end) {
+          if matches!(disposition, RepeatDisposition::StopFinished) || job.state.has_reached_max_runs() || job.state.end_at_ms().is_some_and(|end| now_ms > end) {
             let _ = job.state.mark_finished_with(Some(self));
             let evicted = inner.evict_slot(slot, &self.active_count).map(|(ev, _)| ev);
             let notify = inner.active_driver.is_some() && inner.is_empty() && inner.take_notify_token();
             (None, notify, evicted)
           } else if job.state.is_paused() {
-            if let JobBody::Every { period, .. } = job.body {
+            if let RepeatDisposition::Backoff(delay) = disposition {
+              job.remaining = delay;
+              job.has_paused_rem = true;
+            } else if let JobBody::Every { period, .. } = job.body {
               job.remaining = period;
               job.has_paused_rem = true;
             }
             job.state.set_next_run_ms(None);
             (None, false, None)
+          } else if let RepeatDisposition::Backoff(delay) = disposition {
+            if let JobBody::Cron { state, .. } = &mut job.body {
+              state.next_target_ms = NONE_TS;
+            }
+            inner.schedule_or_evict(self, slot, now, now_ms, NextSchedule::Delay { delay, logical: now.checked_add(delay) })
           } else {
             let was_rescheduled = job.reschedule_gen != dispatch_gen;
             let misfire = job.state.misfire();
@@ -2297,18 +2389,40 @@ fn prepare_dispatch_slot(
 
 enum RunOutcome {
   Completed,
+  Failed(CoreError),
   Cancelled,
   Panicked(Box<dyn std::any::Any + Send>),
   TimedOut(Duration),
 }
 
-async fn run_guarded_fut(st: &JobState, task_ctx: &Context, fut: impl Future<Output = ()>) -> RunOutcome {
+enum RepeatDisposition {
+  Continue,
+  Backoff(Duration),
+  StopFinished,
+}
+
+#[inline]
+fn compute_backoff_delay(initial_delay: Duration, max_delay: Duration, multiplier: u32, consecutive_failures: u64) -> Duration {
+  let exp = consecutive_failures.saturating_sub(1);
+  let mut delay = initial_delay.min(max_delay);
+  if multiplier <= 1 || exp == 0 || delay >= max_delay {
+    return delay;
+  }
+  for _ in 0..exp {
+    delay = delay.saturating_mul(multiplier).min(max_delay);
+    if delay >= max_delay {
+      break;
+    }
+  }
+  delay
+}
+
+async fn run_guarded_fut(st: &JobState, task_ctx: &Context, mut fut: TaskFuture) -> RunOutcome {
   if st.is_cancelled() || !is_context_live(task_ctx) {
     return RunOutcome::Cancelled;
   }
-  let mut fut = pin!(fut);
-  match std::future::poll_fn(|cx| Poll::Ready(std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))))).await {
-    Ok(Poll::Ready(())) => return RunOutcome::Completed,
+  match std::future::poll_fn(|cx| Poll::Ready(std::panic::catch_unwind(AssertUnwindSafe(|| fut.poll_outcome(cx))))).await {
+    Ok(Poll::Ready(out)) => return out,
     Err(payload) => return RunOutcome::Panicked(payload),
     Ok(Poll::Pending) => {}
   }
@@ -2339,8 +2453,8 @@ async fn run_guarded_fut(st: &JobState, task_ctx: &Context, fut: impl Future<Out
       register_only = false;
       return Poll::Pending;
     }
-    match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
-      Ok(Poll::Ready(())) => Poll::Ready(RunOutcome::Completed),
+    match std::panic::catch_unwind(AssertUnwindSafe(|| fut.poll_outcome(cx))) {
+      Ok(Poll::Ready(out)) => Poll::Ready(out),
       Ok(Poll::Pending) => Poll::Pending,
       Err(payload) => Poll::Ready(RunOutcome::Panicked(payload)),
     }
@@ -2352,6 +2466,17 @@ fn report_timeout(ctx: &Context, state: &JobState, label: &str, timeout: Duratio
   ctx.report_error(CoreError::Timeout { component: state.name().map(str::to_owned), phase: label.to_owned(), timeout_ms: Some(timeout.as_millis().min(u128::from(u64::MAX)) as u64) });
 }
 
+fn report_and_record_failure(sched: &Scheduler, task_ctx: &Context, state: &JobState, label: &str, started_at: Instant, outcome: RunOutcome) -> u64 {
+  match outcome {
+    RunOutcome::Failed(err) => task_ctx.report_error(err),
+    RunOutcome::Panicked(payload) => task_ctx.report_error(CoreError::from_panic(payload, label)),
+    RunOutcome::TimedOut(d) => report_timeout(task_ctx, state, label, d),
+    RunOutcome::Completed | RunOutcome::Cancelled => return 0,
+  }
+  let now = Instant::now();
+  state.record_failure(sched.clock.now_ms_at(now), now.saturating_duration_since(started_at))
+}
+
 fn spawn_dispatch(sched: &Arc<Scheduler>, dispatch: Dispatch) {
   let Dispatch { job_id, state, ctx, dispatch_gen, due_deadline, action } = dispatch;
   let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), ctx.clone(), Arc::clone(&state));
@@ -2359,39 +2484,59 @@ fn spawn_dispatch(sched: &Arc<Scheduler>, dispatch: Dispatch) {
   let tracked = match action {
     DispatchAction::After(fut) => ctx.fiber().task(async move {
       let mut exit_guard = CallbackExitGuard { sched: sched_clone, state: guard_state, completed_normally: false, is_oneshot: true, running_cleared: false };
-      match run_guarded_fut(&exit_guard.state, &task_ctx, fut).await {
-        RunOutcome::Completed => exit_guard.completed_normally = !exit_guard.state.is_cancelled(),
-        RunOutcome::Panicked(payload) => task_ctx.report_error(CoreError::from_panic(payload, "timer after")),
-        RunOutcome::TimedOut(d) => report_timeout(&task_ctx, &exit_guard.state, "timer after", d),
+      let started_at = Instant::now();
+      let outcome = run_guarded_fut(&exit_guard.state, &task_ctx, fut).await;
+      match outcome {
+        RunOutcome::Completed => {
+          exit_guard.state.record_success(started_at.elapsed());
+          exit_guard.completed_normally = !exit_guard.state.is_cancelled();
+        }
+        RunOutcome::Failed(_) | RunOutcome::Panicked(_) | RunOutcome::TimedOut(_) => {
+          let _ = report_and_record_failure(&exit_guard.sched, &task_ctx, &exit_guard.state, "timer after", started_at, outcome);
+        }
         RunOutcome::Cancelled => {}
       }
     }),
     DispatchAction::Repeat { label, mut callback, cron_target_ms } => ctx.fiber().task(async move {
       let mut exit_guard = CallbackExitGuard { sched: sched_clone, state: guard_state, completed_normally: false, is_oneshot: false, running_cleared: false };
+      let started_at = Instant::now();
       let outcome = if exit_guard.state.is_cancelled() || !is_context_live(&task_ctx) {
         RunOutcome::Cancelled
       } else {
-        match std::panic::catch_unwind(AssertUnwindSafe(&mut callback)) {
+        let fut_res = match &mut callback {
+          RepeatCallback::Infallible(cb) => std::panic::catch_unwind(AssertUnwindSafe(cb)).map(TaskFuture::Infallible),
+          RepeatCallback::Fallible(cb) => std::panic::catch_unwind(AssertUnwindSafe(cb)).map(TaskFuture::Fallible),
+        };
+        match fut_res {
           Ok(fut) => run_guarded_fut(&exit_guard.state, &task_ctx, fut).await,
           Err(payload) => RunOutcome::Panicked(payload),
         }
       };
-      let continue_job = match outcome {
-        RunOutcome::Completed => !exit_guard.state.is_cancelled(),
-        RunOutcome::Panicked(payload) => {
-          task_ctx.report_error(CoreError::from_panic(payload, label));
-          !exit_guard.state.is_cancelled()
+      let disposition = match outcome {
+        RunOutcome::Completed => {
+          exit_guard.state.record_success(started_at.elapsed());
+          (!exit_guard.state.is_cancelled()).then_some(RepeatDisposition::Continue)
         }
-        RunOutcome::TimedOut(d) => {
-          report_timeout(&task_ctx, &exit_guard.state, label, d);
-          !exit_guard.state.is_cancelled()
+        RunOutcome::Failed(_) | RunOutcome::Panicked(_) | RunOutcome::TimedOut(_) => {
+          let streak = report_and_record_failure(&exit_guard.sched, &task_ctx, &exit_guard.state, label, started_at, outcome);
+          if exit_guard.state.is_cancelled() {
+            None
+          } else if exit_guard.state.max_consecutive_failures().is_some_and(|max| streak >= max) {
+            Some(RepeatDisposition::StopFinished)
+          } else {
+            match exit_guard.state.failure_policy().unwrap_or(FailurePolicy::Continue) {
+              FailurePolicy::Continue => Some(RepeatDisposition::Continue),
+              FailurePolicy::StopOnError => Some(RepeatDisposition::StopFinished),
+              FailurePolicy::Backoff { initial_delay, max_delay, multiplier } => Some(RepeatDisposition::Backoff(compute_backoff_delay(initial_delay, max_delay, multiplier, streak))),
+            }
+          }
         }
-        RunOutcome::Cancelled => false,
+        RunOutcome::Cancelled => None,
       };
-      exit_guard.completed_normally = continue_job;
+      exit_guard.completed_normally = disposition.is_some();
       let sched = Arc::clone(&exit_guard.sched);
-      if continue_job {
-        sched.complete_repeat_job(&mut exit_guard, job_id, dispatch_gen, callback, due_deadline, cron_target_ms);
+      if let Some(disposition) = disposition {
+        sched.complete_repeat_job(&mut exit_guard, dispatch_gen, callback, due_deadline, cron_target_ms, disposition);
       } else {
         exit_guard.running_cleared = true;
         sched.cancel_running_job(&exit_guard.state, job_id);
@@ -2499,25 +2644,61 @@ fn active_handle(j: &JobRecord) -> Option<TimerHandle> {
   j.state.is_active().then(|| TimerHandle(Some(Arc::clone(&j.state))))
 }
 
+#[inline]
+fn collect_active_list(slots: &[Slot], mut cur: u32, cap: usize, next_of: impl Fn(&JobRecord) -> u32) -> Vec<TimerHandle> {
+  let mut out = Vec::with_capacity(cap);
+  while cur != NONE_SLOT {
+    let Some(Slot::Occupied(j)) = slots.get(cur as usize) else {
+      break;
+    };
+    if let Some(h) = active_handle(j) {
+      out.push(h);
+    }
+    cur = next_of(j);
+  }
+  out
+}
+
+#[inline]
+fn finalize_job_list(mut out: Vec<TimerHandle>) -> Vec<TimerHandle> {
+  out.reverse();
+  if !out.is_sorted_by_key(TimerHandle::id) {
+    out.sort_unstable_by_key(TimerHandle::id);
+  }
+  out
+}
+
+fn apply_cron_options(mut cron: CronSchedule, extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> {
+  if let Some(ex) = extra {
+    if let Some(tz) = ex.timezone {
+      cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?;
+    }
+    if let Some(policy) = ex.dst_policy {
+      cron = cron.with_dst_policy(policy);
+    }
+  }
+  Ok(cron)
+}
+
 /// Stateless `"std:timer"` service delegating to a centralized per-runtime Tokio timer driver.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TimerService;
 impl TimerService {
   /// Runs `task` once after `delay` scoped to `ctx`, cancelling automatically if `ctx`'s fiber disposes first.
   pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
-    schedule_job(ctx, JobBody::After(Some(Box::pin(task))), Some(delay), false, None).unwrap_or(TimerHandle(None))
+    schedule_job(ctx, JobBody::After(Some(TaskFuture::Infallible(Box::pin(task)))), Some(delay), false, None).unwrap_or(TimerHandle(None))
   }
 
   /// Runs `task` repeatedly every `period` scoped to `ctx` with non-overlapping `MissedTickBehavior::Delay`.
   pub fn every_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, period: Duration, mut task: F) -> TimerHandle {
     let period = period.max(MIN_INTERVAL);
-    let callback: RepeatCallback = Box::new(move || Box::pin(task()));
+    let callback = RepeatCallback::Infallible(Box::new(move || Box::pin(task())));
     schedule_job(ctx, JobBody::Every { period, callback: Some(callback) }, Some(period), false, None).unwrap_or(TimerHandle(None))
   }
 
   /// Runs `task` on every firing instant matching `schedule` scoped to `ctx`, cancelling on fiber disposal.
   pub fn cron_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, schedule: CronSchedule, mut task: F) -> TimerHandle {
-    let callback: RepeatCallback = Box::new(move || Box::pin(task()));
+    let callback = RepeatCallback::Infallible(Box::new(move || Box::pin(task())));
     schedule_job(ctx, JobBody::Cron { state: Box::new(CronJobState { schedule, next_target_ms: NONE_TS }), callback: Some(callback) }, None, true, None).unwrap_or(TimerHandle(None))
   }
 
@@ -2527,22 +2708,44 @@ impl TimerService {
   ) -> Result<TimerHandle, ScheduleError> {
     let extra = validate_options(options)?;
     match schedule {
-      TimerSchedule::After(delay) => schedule_job(ctx, JobBody::After(Some(Box::pin(async move { task().await }))), Some(delay), false, extra),
+      TimerSchedule::After(delay) => schedule_job(ctx, JobBody::After(Some(TaskFuture::Infallible(Box::pin(async move { task().await })))), Some(delay), false, extra),
       TimerSchedule::Every(period) => {
         let period = period.max(MIN_INTERVAL);
-        let callback: RepeatCallback = Box::new(move || Box::pin(task()));
+        let callback = RepeatCallback::Infallible(Box::new(move || Box::pin(task())));
         schedule_job(ctx, JobBody::Every { period, callback: Some(callback) }, Some(period), false, extra)
       }
-      TimerSchedule::Cron(mut cron) => {
-        if let Some(ref ex) = extra {
-          if let Some(tz) = ex.timezone {
-            cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?;
-          }
-          if let Some(policy) = ex.dst_policy {
-            cron = cron.with_dst_policy(policy);
-          }
-        }
-        let callback: RepeatCallback = Box::new(move || Box::pin(task()));
+      TimerSchedule::Cron(cron) => {
+        let cron = apply_cron_options(cron, extra.as_deref())?;
+        let callback = RepeatCallback::Infallible(Box::new(move || Box::pin(task())));
+        schedule_job(ctx, JobBody::Cron { state: Box::new(CronJobState { schedule: cron, next_target_ms: NONE_TS }), callback: Some(callback) }, None, true, extra)
+      }
+    }
+  }
+
+  /// Schedules a fallible timer job returning `Result<(), E>` with explicit [`TimerSchedule`] and [`JobOptions`].
+  pub fn try_schedule_in<F, Fut, E>(&self, ctx: &Context, schedule: TimerSchedule, options: JobOptions, mut task: F) -> Result<TimerHandle, ScheduleError>
+  where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), E>> + Send + 'static,
+    E: Into<CoreError>,
+  {
+    let extra = validate_options(options)?;
+    match schedule {
+      TimerSchedule::After(delay) => schedule_job(ctx, JobBody::After(Some(TaskFuture::Fallible(Box::pin(async move { task().await.map_err(Into::into) })))), Some(delay), false, extra),
+      TimerSchedule::Every(period) => {
+        let period = period.max(MIN_INTERVAL);
+        let callback = RepeatCallback::Fallible(Box::new(move || {
+          let fut = task();
+          Box::pin(async move { fut.await.map_err(Into::into) })
+        }));
+        schedule_job(ctx, JobBody::Every { period, callback: Some(callback) }, Some(period), false, extra)
+      }
+      TimerSchedule::Cron(cron) => {
+        let cron = apply_cron_options(cron, extra.as_deref())?;
+        let callback = RepeatCallback::Fallible(Box::new(move || {
+          let fut = task();
+          Box::pin(async move { fut.await.map_err(Into::into) })
+        }));
         schedule_job(ctx, JobBody::Cron { state: Box::new(CronJobState { schedule: cron, next_target_ms: NONE_TS }), callback: Some(callback) }, None, true, extra)
       }
     }
@@ -2586,20 +2789,10 @@ impl TimerService {
   /// Lists all active timer jobs on the current Tokio runtime, sorted by job ID.
   pub fn jobs(&self) -> Vec<TimerHandle> {
     let Some(s) = current_scheduler() else { return Vec::new() };
-    let (mut out, pending_evicted, should_notify) = {
+    let (out, pending_evicted, should_notify) = {
       let mut inner = lock(&s.inner);
       let pending_evicted = s.drain_pending_evictions(&mut inner);
-      let mut out = Vec::with_capacity(inner.active_len);
-      let mut cur = inner.active_head;
-      while cur != NONE_SLOT {
-        let Some(Slot::Occupied(j)) = inner.slots.get(cur as usize) else {
-          break;
-        };
-        if let Some(h) = active_handle(j) {
-          out.push(h);
-        }
-        cur = j.active_next;
-      }
+      let out = collect_active_list(&inner.slots, inner.active_head, inner.active_len, |j| j.active_next);
       let should_notify = !pending_evicted.is_empty() && inner.is_empty() && inner.take_notify_token();
       (out, pending_evicted, should_notify)
     };
@@ -2607,11 +2800,7 @@ impl TimerService {
     if should_notify {
       s.notify.notify_one();
     }
-    out.reverse();
-    if !out.is_sorted_by_key(TimerHandle::id) {
-      out.sort_unstable_by_key(TimerHandle::id);
-    }
-    out
+    finalize_job_list(out)
   }
 
   /// Lists all active timer jobs scoped to `ctx`'s fiber on the current Tokio runtime, sorted by job ID.
@@ -2621,23 +2810,9 @@ impl TimerService {
     let Some(entry) = inner.fibers.get(&fiber_key(ctx)) else {
       return Vec::new();
     };
-    let mut out = Vec::new();
-    let mut cur = entry.head;
-    while cur != NONE_SLOT {
-      let Some(Slot::Occupied(j)) = inner.slots.get(cur as usize) else {
-        break;
-      };
-      if let Some(h) = active_handle(j) {
-        out.push(h);
-      }
-      cur = j.fiber_next;
-    }
+    let out = collect_active_list(&inner.slots, entry.head, 0, |j| j.fiber_next);
     drop(inner);
-    out.reverse();
-    if !out.is_sorted_by_key(TimerHandle::id) {
-      out.sort_unstable_by_key(TimerHandle::id);
-    }
-    out
+    finalize_job_list(out)
   }
 
   /// Returns the number of currently active timer jobs on the current Tokio runtime.

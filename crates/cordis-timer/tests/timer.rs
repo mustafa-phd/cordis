@@ -14,7 +14,7 @@ use cordis_timer::{
   MIN_UTC_OFFSET_SECS,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_timer::{JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
+use cordis_timer::{FailurePolicy, JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::{mpsc, oneshot};
 
@@ -3947,6 +3947,417 @@ async fn batched_oneshot_burst_evicts_and_prunes_idle_scheduler_cleanly() {
   assert_eq!(recv_oneshot(after_rx, "post-prune fresh oneshot").await.unwrap(), 42);
   yield_until(|| timer.active_count() == 0, "post-prune fresh oneshot active_count drain").await;
   assert!(timer.jobs().is_empty());
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CustomTimerErr(&'static str);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<CustomTimerErr> for CoreError {
+  fn from(err: CustomTimerErr) -> Self {
+    Self::custom(err.0)
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn failure_policy_validation_and_inactive_handle_telemetry() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // Reject zero max_consecutive_failures.
+  let err = timer.schedule_in(&root, TimerSchedule::Every(Duration::from_secs(1)), JobOptions::new().with_max_consecutive_failures(0), || async {}).unwrap_err();
+  assert_eq!(err, ScheduleError::InvalidFailurePolicy);
+  assert!(!err.to_string().is_empty());
+
+  // Reject zero initial_delay.
+  let err = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_secs(1)),
+      JobOptions::new().with_failure_policy(FailurePolicy::Backoff { initial_delay: Duration::ZERO, max_delay: Duration::from_secs(1), multiplier: 2 }),
+      || async {},
+    )
+    .unwrap_err();
+  assert_eq!(err, ScheduleError::InvalidFailurePolicy);
+
+  // Reject max_delay < initial_delay.
+  let err = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_secs(1)),
+      JobOptions::new().with_failure_policy(FailurePolicy::Backoff { initial_delay: Duration::from_secs(5), max_delay: Duration::from_secs(1), multiplier: 2 }),
+      || async {},
+    )
+    .unwrap_err();
+  assert_eq!(err, ScheduleError::InvalidFailurePolicy);
+
+  // Reject multiplier == 0.
+  let err = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_secs(1)),
+      JobOptions::new().with_failure_policy(FailurePolicy::Backoff { initial_delay: Duration::from_secs(1), max_delay: Duration::from_secs(5), multiplier: 0 }),
+      || async {},
+    )
+    .unwrap_err();
+  assert_eq!(err, ScheduleError::InvalidFailurePolicy);
+
+  // Valid constant backoff (multiplier == 1, max_delay == initial_delay) is accepted.
+  let policy = FailurePolicy::Backoff { initial_delay: Duration::from_millis(50), max_delay: Duration::from_millis(50), multiplier: 1 };
+  let h = timer
+    .try_schedule_in(&root, TimerSchedule::Every(Duration::from_secs(1)), JobOptions::new().with_failure_policy(policy).with_max_consecutive_failures(2), || async { Ok::<(), CustomTimerErr>(()) })
+    .unwrap();
+  assert_eq!(h.failure_policy(), Some(policy));
+  assert_eq!(h.max_consecutive_failures(), Some(2));
+  assert_eq!(h.error_count(), 0);
+  assert_eq!(h.consecutive_failures(), 0);
+  assert_eq!(h.last_error_at(), None);
+  assert_eq!(h.last_run_duration(), None);
+  h.cancel();
+
+  // Inactive handle telemetry defaults.
+  let (child, child_ctx) = spawn_child_ctx(&root).await;
+  child.dispose().await.unwrap();
+  let inactive = timer.after_in(&child_ctx, Duration::from_secs(1), async {});
+  assert_eq!(inactive.error_count(), 0);
+  assert_eq!(inactive.consecutive_failures(), 0);
+  assert_eq!(inactive.last_error_at(), None);
+  assert_eq!(inactive.last_run_duration(), None);
+  assert_eq!(inactive.failure_policy(), None);
+  assert_eq!(inactive.max_consecutive_failures(), None);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn failure_policy_stop_on_error_halts_on_err_panic_and_timeout() {
+  let root = Context::new();
+  let timer = TimerService;
+  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+  let err_log = Arc::clone(&errors);
+  let _err_sub = root.on_default::<ErrorEvent, _>(move |ev| {
+    err_log.lock().unwrap().push(ev.error.to_string());
+    Ok(())
+  });
+
+  // 1. StopOnError on fallible Err return.
+  let (tx1, mut rx1) = mpsc::unbounded_channel();
+  let h_err = timer
+    .try_schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_name("stop-err").with_failure_policy(FailurePolicy::StopOnError), move || {
+      let tx = tx1.clone();
+      async move {
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        let _ = tx.send(());
+        Err(CustomTimerErr("boom-err"))
+      }
+    })
+    .unwrap();
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  tokio::time::advance(Duration::from_millis(12)).await;
+  recv_tick(&mut rx1, "stop-err run").await;
+  yield_until(|| !h_err.is_active(), "stop-err eviction").await;
+  assert!(!h_err.is_active());
+  assert!(!h_err.is_cancelled());
+  assert_eq!(h_err.runs(), 1);
+  assert_eq!(h_err.error_count(), 1);
+  assert_eq!(h_err.consecutive_failures(), 1);
+  assert!(h_err.last_error_at().is_some());
+  assert_eq!(h_err.last_run_duration(), Some(Duration::from_millis(12)));
+  assert!(!timer.has_job("stop-err"));
+
+  // Advancing further must not re-fire.
+  tokio::time::advance(Duration::from_millis(200)).await;
+  tokio::task::yield_now().await;
+  assert_eq!(h_err.runs(), 1);
+
+  // 2. StopOnError on panic.
+  let (tx2, mut rx2) = mpsc::unbounded_channel();
+  let h_panic = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_name("stop-panic").with_failure_policy(FailurePolicy::StopOnError), move || {
+      let tx = tx2.clone();
+      async move {
+        let _ = tx.send(());
+        panic!("boom-panic");
+      }
+    })
+    .unwrap();
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  recv_tick(&mut rx2, "stop-panic run").await;
+  yield_until(|| !h_panic.is_active(), "stop-panic eviction").await;
+  assert!(!h_panic.is_active());
+  assert!(!h_panic.is_cancelled());
+  assert_eq!(h_panic.runs(), 1);
+  assert_eq!(h_panic.error_count(), 1);
+  assert_eq!(h_panic.consecutive_failures(), 1);
+  assert!(h_panic.last_error_at().is_some());
+  assert_eq!(h_panic.last_run_duration(), Some(Duration::ZERO));
+  assert!(!timer.has_job("stop-panic"));
+
+  // 3. StopOnError on timeout.
+  let h_timeout = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_millis(50)),
+      JobOptions::new().with_name("stop-timeout").with_run_timeout(Duration::from_millis(20)).with_failure_policy(FailurePolicy::StopOnError),
+      || async {
+        std::future::pending::<()>().await;
+      },
+    )
+    .unwrap();
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  tokio::time::advance(Duration::from_millis(20)).await;
+  yield_until(|| !h_timeout.is_active(), "stop-timeout eviction").await;
+  assert!(!h_timeout.is_active());
+  assert!(!h_timeout.is_cancelled());
+  assert_eq!(h_timeout.runs(), 1);
+  assert_eq!(h_timeout.error_count(), 1);
+  assert_eq!(h_timeout.consecutive_failures(), 1);
+  assert!(h_timeout.last_error_at().is_some());
+  assert_eq!(h_timeout.last_run_duration(), Some(Duration::from_millis(20)));
+  assert!(!timer.has_job("stop-timeout"));
+  assert_eq!(timer.active_count(), 0);
+
+  {
+    let recorded = errors.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0].contains("boom-err"));
+    assert!(recorded[1].contains("boom-panic"));
+    assert!(recorded[2].contains("timed out") || recorded[2].contains("timeout") || recorded[2].contains("Timeout"));
+  }
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn failure_policy_backoff_progression_cap_recovery_and_circuit_breaker() {
+  let root = Context::new();
+  let timer = TimerService;
+  let _err_sub = root.on_default::<ErrorEvent, _>(|_| Ok(()));
+
+  // 1. Exponential backoff progression, cap, and cadence recovery on Every.
+  let (tx, mut rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+  let attempt = Arc::new(AtomicUsize::new(0));
+  let attempt_cl = Arc::clone(&attempt);
+  let h = timer
+    .try_schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_millis(1_000)),
+      JobOptions::new().with_failure_policy(FailurePolicy::Backoff { initial_delay: Duration::from_millis(100), max_delay: Duration::from_millis(350), multiplier: 2 }),
+      move || {
+        let n = attempt_cl.fetch_add(1, Ordering::SeqCst) + 1;
+        let tx = tx.clone();
+        async move {
+          let _ = tx.send((n, tokio::time::Instant::now()));
+          if n <= 4 { Err(CustomTimerErr("transient")) } else { Ok(()) }
+        }
+      },
+    )
+    .unwrap();
+
+  let t0 = tokio::time::Instant::now();
+  // Run 1 at +1000ms -> fails (streak=1, next backoff=100ms).
+  tokio::time::advance(Duration::from_millis(1_000)).await;
+  let (n1, at1) = recv_tick(&mut rx, "run 1").await;
+  assert_eq!(n1, 1);
+  assert_eq!(at1.duration_since(t0), Duration::from_millis(1_000));
+  yield_until(|| h.consecutive_failures() == 1 && !h.is_running(), "run 1 complete").await;
+
+  // Run 2 at +100ms -> fails (streak=2, next backoff=200ms).
+  tokio::time::advance(Duration::from_millis(99)).await;
+  tokio::task::yield_now().await;
+  assert!(rx.try_recv().is_err(), "backoff 1 must not fire early");
+  tokio::time::advance(Duration::from_millis(1)).await;
+  let (n2, at2) = recv_tick(&mut rx, "run 2").await;
+  assert_eq!(n2, 2);
+  assert_eq!(at2.duration_since(at1), Duration::from_millis(100));
+  yield_until(|| h.consecutive_failures() == 2 && !h.is_running(), "run 2 complete").await;
+
+  // Run 3 at +200ms -> fails (streak=3, next backoff=min(400, 350)=350ms).
+  tokio::time::advance(Duration::from_millis(199)).await;
+  tokio::task::yield_now().await;
+  assert!(rx.try_recv().is_err(), "backoff 2 must not fire early");
+  tokio::time::advance(Duration::from_millis(1)).await;
+  let (n3, at3) = recv_tick(&mut rx, "run 3").await;
+  assert_eq!(n3, 3);
+  assert_eq!(at3.duration_since(at2), Duration::from_millis(200));
+  yield_until(|| h.consecutive_failures() == 3 && !h.is_running(), "run 3 complete").await;
+
+  // Run 4 at +350ms (capped) -> fails (streak=4, next backoff=350ms).
+  tokio::time::advance(Duration::from_millis(349)).await;
+  tokio::task::yield_now().await;
+  assert!(rx.try_recv().is_err(), "backoff 3 must not fire early");
+  tokio::time::advance(Duration::from_millis(1)).await;
+  let (n4, at4) = recv_tick(&mut rx, "run 4").await;
+  assert_eq!(n4, 4);
+  assert_eq!(at4.duration_since(at3), Duration::from_millis(350));
+  yield_until(|| h.consecutive_failures() == 4 && !h.is_running(), "run 4 complete").await;
+
+  // Run 5 at +350ms (still capped) -> succeeds! Consecutive failures reset to 0, normal 1000ms cadence resumes.
+  tokio::time::advance(Duration::from_millis(350)).await;
+  let (n5, at5) = recv_tick(&mut rx, "run 5").await;
+  assert_eq!(n5, 5);
+  assert_eq!(at5.duration_since(at4), Duration::from_millis(350));
+  yield_until(|| h.consecutive_failures() == 0 && !h.is_running(), "run 5 recovery").await;
+  assert_eq!(h.error_count(), 4);
+  assert_eq!(h.consecutive_failures(), 0);
+  assert!(h.last_error_at().is_some());
+
+  // Run 6 resumes normal 1000ms cadence (not 350ms).
+  tokio::time::advance(Duration::from_millis(500)).await;
+  tokio::task::yield_now().await;
+  assert!(rx.try_recv().is_err(), "normal cadence must not fire at backoff interval");
+  tokio::time::advance(Duration::from_millis(500)).await;
+  let (n6, at6) = recv_tick(&mut rx, "run 6").await;
+  assert_eq!(n6, 6);
+  assert_eq!(at6.duration_since(at5), Duration::from_millis(1_000));
+  h.cancel();
+
+  // 2. max_consecutive_failures circuit breaker with mid-streak recovery.
+  let (tx_cb, mut rx_cb) = mpsc::unbounded_channel::<usize>();
+  let cb_n = Arc::new(AtomicUsize::new(0));
+  let cb_n_cl = Arc::clone(&cb_n);
+  let h_cb = timer
+    .try_schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_millis(50)),
+      JobOptions::new()
+        .with_name("circuit-breaker")
+        .with_failure_policy(FailurePolicy::Backoff { initial_delay: Duration::from_millis(40), max_delay: Duration::from_millis(200), multiplier: 2 })
+        .with_max_consecutive_failures(3),
+      move || {
+        let n = cb_n_cl.fetch_add(1, Ordering::SeqCst) + 1;
+        let tx = tx_cb.clone();
+        async move {
+          let _ = tx.send(n);
+          // Fail on 1, 2; succeed on 3 (resets streak); fail on 4, 5, 6 (trips circuit breaker on 6).
+          if n == 3 { Ok(()) } else { Err(CustomTimerErr("down")) }
+        }
+      },
+    )
+    .unwrap();
+
+  // Run 1 (+50ms, fail streak 1), Run 2 (+40ms, fail streak 2), Run 3 (+80ms, ok -> streak 0).
+  tokio::time::advance(Duration::from_millis(50)).await;
+  assert_eq!(recv_tick(&mut rx_cb, "cb 1").await, 1);
+  tokio::time::advance(Duration::from_millis(40)).await;
+  assert_eq!(recv_tick(&mut rx_cb, "cb 2").await, 2);
+  tokio::time::advance(Duration::from_millis(80)).await;
+  assert_eq!(recv_tick(&mut rx_cb, "cb 3").await, 3);
+  yield_until(|| h_cb.consecutive_failures() == 0 && h_cb.runs() == 3 && !h_cb.is_running(), "cb 3 reset").await;
+  assert!(h_cb.is_active());
+  assert_eq!(h_cb.error_count(), 2);
+
+  // Run 4 (+50ms, fail streak 1), Run 5 (+40ms, fail streak 2), Run 6 (+80ms, fail streak 3 -> evict).
+  tokio::time::advance(Duration::from_millis(50)).await;
+  assert_eq!(recv_tick(&mut rx_cb, "cb 4").await, 4);
+  tokio::time::advance(Duration::from_millis(40)).await;
+  assert_eq!(recv_tick(&mut rx_cb, "cb 5").await, 5);
+  tokio::time::advance(Duration::from_millis(80)).await;
+  assert_eq!(recv_tick(&mut rx_cb, "cb 6").await, 6);
+  yield_until(|| !h_cb.is_active(), "cb eviction").await;
+
+  assert!(!h_cb.is_active());
+  assert!(!h_cb.is_cancelled());
+  assert_eq!(h_cb.runs(), 6);
+  assert_eq!(h_cb.error_count(), 5);
+  assert_eq!(h_cb.consecutive_failures(), 3);
+  assert!(!timer.has_job("circuit-breaker"));
+  assert_eq!(timer.active_count(), 0);
+
+  tokio::time::advance(Duration::from_secs(5)).await;
+  tokio::task::yield_now().await;
+  assert_eq!(h_cb.runs(), 6);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn try_schedule_in_after_cron_backoff_and_end_at_bounds() {
+  let root = Context::new();
+  let timer = TimerService;
+  let _err_sub = root.on_default::<ErrorEvent, _>(|_| Ok(()));
+
+  // 1. Fallible one-shot After records error telemetry and evicts.
+  let h_after = timer
+    .try_schedule_in(&root, TimerSchedule::After(Duration::from_millis(25)), JobOptions::new(), || async {
+      tokio::time::sleep(Duration::from_millis(5)).await;
+      Err(CustomTimerErr("oneshot-fail"))
+    })
+    .unwrap();
+  tokio::time::advance(Duration::from_millis(25)).await;
+  tokio::time::advance(Duration::from_millis(5)).await;
+  yield_until(|| !h_after.is_active() && timer.active_count() == 0, "after fail evict").await;
+  assert_eq!(h_after.runs(), 1);
+  assert_eq!(h_after.error_count(), 1);
+  assert_eq!(h_after.consecutive_failures(), 1);
+  assert!(h_after.last_error_at().is_some());
+  assert_eq!(h_after.last_run_duration(), Some(Duration::from_millis(5)));
+
+  // 2. Cron job with Backoff retries on backoff delay and resumes normal cron cadence after recovery.
+  let cron = CronSchedule::parse("* * * * * *").unwrap();
+  let (tx, mut rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+  let n_cron = Arc::new(AtomicUsize::new(0));
+  let n_cron_cl = Arc::clone(&n_cron);
+  let h_cron = timer
+    .try_schedule_in(
+      &root,
+      TimerSchedule::Cron(cron),
+      JobOptions::new().with_failure_policy(FailurePolicy::Backoff { initial_delay: Duration::from_millis(120), max_delay: Duration::from_millis(500), multiplier: 2 }),
+      move || {
+        let n = n_cron_cl.fetch_add(1, Ordering::SeqCst) + 1;
+        let tx = tx.clone();
+        async move {
+          let _ = tx.send((n, tokio::time::Instant::now()));
+          if n == 1 { Err(CustomTimerErr("cron-err")) } else { Ok(()) }
+        }
+      },
+    )
+    .unwrap();
+
+  tokio::time::advance(Duration::from_secs(2)).await;
+  let (c1, t1) = recv_tick(&mut rx, "cron run 1").await;
+  assert_eq!(c1, 1);
+  yield_until(|| h_cron.consecutive_failures() == 1 && !h_cron.is_running(), "cron run 1 failed").await;
+
+  // Backoff fires 120ms after run 1 and succeeds.
+  tokio::time::advance(Duration::from_millis(120)).await;
+  let (c2, t2) = recv_tick(&mut rx, "cron run 2 backoff").await;
+  assert_eq!(c2, 2);
+  assert_eq!(t2.duration_since(t1), Duration::from_millis(120));
+  yield_until(|| h_cron.consecutive_failures() == 0 && !h_cron.is_running(), "cron run 2 recovered").await;
+  assert_eq!(h_cron.error_count(), 1);
+
+  // Next run resumes normal 1s cron cadence.
+  tokio::time::advance(Duration::from_secs(2)).await;
+  let (c3, _) = recv_tick(&mut rx, "cron run 3 normal").await;
+  assert_eq!(c3, 3);
+  h_cron.cancel();
+
+  // 3. Backoff respects end_at_ms and evicts when backoff exceeds end_at_ms.
+  let now_ms = clock_now_ms(&root, &timer);
+  let h_end = timer
+    .try_schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_millis(50)),
+      JobOptions::new().with_end_at_ms(now_ms + 100).with_failure_policy(FailurePolicy::Backoff { initial_delay: Duration::from_millis(200), max_delay: Duration::from_millis(500), multiplier: 2 }),
+      || async { Err(CustomTimerErr("end-at-fail")) },
+    )
+    .unwrap();
+  tokio::time::advance(Duration::from_millis(50)).await;
+  yield_until(|| !h_end.is_active(), "end_at backoff eviction").await;
+  assert!(!h_end.is_active());
+  assert_eq!(h_end.runs(), 1);
+  assert_eq!(h_end.error_count(), 1);
+  assert_eq!(timer.active_count(), 0);
 
   root.fiber().dispose().await.unwrap();
 }
