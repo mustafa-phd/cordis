@@ -1,4 +1,4 @@
-use super::store::{WasmStoreState, charge_host_call};
+use super::store::{HostHeapReservation, WasmStoreState, charge_host_call};
 use crate::{
   abi::WasmLogLevel,
   stores::KvStore,
@@ -20,8 +20,9 @@ wasmtime::component::bindgen!({
 });
 pub struct WasiKvBucket {
   store_name: String,
+  _reservation: HostHeapReservation,
 }
-def_struct! { pub struct WasiKvCas { store_name: String, key: String, expected_version: Option<u64>, current_value: Option<Arc<[u8]>>, } }
+def_struct! { pub struct WasiKvCas { store_name: String, key: String, expected_version: Option<u64>, current_value: Option<Arc<[u8]>>, _reservation: HostHeapReservation, } }
 #[derive(Default)]
 pub(super) struct WasiCloudResourceTracker {
   live_handles: usize,
@@ -75,9 +76,13 @@ fn push_cas_resource(state: &mut WasmStoreState, store_name: String, key: String
   let entry = kv.get_versioned_shared(&store_name, &key);
   when!(let Some((ref value, _)) = entry => check_kv_len(state, "kv value", value.len())?);
   let (current_value, expected_version) = entry.map_or((None, None), |(v, ver)| (Some(v), Some(ver)));
+  let bytes = store_name.len().saturating_add(key.len()).saturating_add(current_value.as_ref().map_or(0, |v| v.len()));
+  let Some(reservation) = state.host_heap_budget.try_reserve(bytes) else {
+    return Err(KvErr::Other("WASI host heap budget exceeded".to_owned()));
+  };
   state
     .wasi_cloud_resources
-    .push(&mut state.wasi_table, WasiKvCas { store_name, key, expected_version, current_value })
+    .push(&mut state.wasi_table, WasiKvCas { store_name, key, expected_version, current_value, _reservation: reservation })
     .map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
 }
 fn resolve_kv_bucket_ref<'a>(state: &'a WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(&'a str, &'a KvStore), KvErr>> {
@@ -154,7 +159,13 @@ fn config_get_all(state: &WasmStoreState) -> Result<Vec<(String, String)>, Strin
 fn kv_open(state: &mut WasmStoreState, identifier: String) -> Result<Resource<WasiKvBucket>, KvErr> {
   bail_if!(state.caller_context.check_kv_store(&identifier).is_err(), Err(KvErr::AccessDenied));
   bail_if!(state.kv_store.is_none(), Err(KvErr::NoSuchStore));
-  state.wasi_cloud_resources.push(&mut state.wasi_table, WasiKvBucket { store_name: identifier }).map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
+  let Some(reservation) = state.host_heap_budget.try_reserve(identifier.len()) else {
+    return Err(KvErr::Other("WASI host heap budget exceeded".to_owned()));
+  };
+  state
+    .wasi_cloud_resources
+    .push(&mut state.wasi_table, WasiKvBucket { store_name: identifier, _reservation: reservation })
+    .map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
 }
 fn kv_bucket_get_str(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str) -> wasmtime::Result<Result<Option<Vec<u8>>, KvErr>> {
   try_kv!(check_kv_len(state, "kv key", key.len()));
@@ -184,13 +195,14 @@ fn kv_bucket_list_keys(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, c
   Ok(kv.list_keys_page(store_name, None, cursor.as_deref(), None, state.caller_context.max_payload_bytes()).map(|p| (p.keys, p.next_cursor)).map_err(KvErr::Other))
 }
 fn kv_cas_swap(state: &mut WasmStoreState, cas_res: Resource<WasiKvCas>, value: Vec<u8>) -> wasmtime::Result<CasOutcome> {
-  let cas = state.wasi_table.delete(cas_res)?;
+  let WasiKvCas { store_name, key, expected_version, current_value: _, _reservation } = state.wasi_table.delete(cas_res)?;
+  drop(_reservation);
   state.wasi_cloud_resources.dec();
-  bail_if!(state.caller_context.check_kv_store(&cas.store_name).is_err(), Ok(CasOutcome::StoreError(KvErr::AccessDenied)));
+  bail_if!(state.caller_context.check_kv_store(&store_name).is_err(), Ok(CasOutcome::StoreError(KvErr::AccessDenied)));
   let_or!(Some(kv) = state.kv_store.clone() => return Ok(CasOutcome::StoreError(KvErr::NoSuchStore)));
-  match kv.compare_and_swap(cas.store_name.clone(), cas.key.clone(), cas.expected_version, value, None) {
+  match kv.compare_and_swap(store_name.clone(), key.clone(), expected_version, value, None) {
     Ok(KvCasResult::Swapped { .. }) => Ok(CasOutcome::Swapped),
-    Ok(KvCasResult::Conflict { .. }) => Ok(match push_cas_resource(state, cas.store_name, cas.key, &kv) {
+    Ok(KvCasResult::Conflict { .. }) => Ok(match push_cas_resource(state, store_name, key, &kv) {
       Ok(res) => CasOutcome::Failed(res),
       Err(err) => CasOutcome::StoreError(err),
     }),

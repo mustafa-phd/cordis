@@ -2534,3 +2534,94 @@ async fn ssr_render_template_enforces_5s_fallback_timeout_when_render_timeout_di
   let _ = unblock_tx.send(());
   tpl_fiber.dispose().await.unwrap();
 }
+#[cfg(feature = "bridge-server")]
+#[tokio::test]
+async fn server_bridge_reserved_prefix_shadow_bypass_regression() {
+  use cordis_package_wasm::bridges::{ServerRouteRegistry, server_rpc_service};
+  use cordis_package_wasm::wire::services::server::{RegisterRouteRequest, RegisterRouteResponse};
+  let ctx = Context::new();
+  let registry = ServerRouteRegistry::new().with_reserved_route_prefixes(["/hmr", "/admin/internal"]);
+  let svc = server_rpc_service(registry);
+  let caller = WasmRpcCallerContext::for_plugin(77, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_context(ctx.clone());
+
+  for bad_path in ["/{*rest}", "/{*}", "/{seg}", "/h:rest", "/H:rest", "/admin/{*rest}", "/h{rest}"] {
+    let err = svc
+      .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: bad_path.into(), event_name: "ev".into() }).unwrap())
+      .await
+      .expect_err(&format!("route {bad_path:?} must be rejected as shadowing a reserved prefix"));
+    assert!(err.contains("access denied") && err.contains("reserved"), "expected reserved prefix denial for {bad_path:?}, got: {err}");
+  }
+  for invalid_opt in ["/:seg?", "/:opt?/hmr", "/{seg?}", "/{opt?}/admin/internal", "/:a?/:b?/:c?/:d?/:e?/safe"] {
+    let err = svc
+      .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: invalid_opt.into(), event_name: "ev".into() }).unwrap())
+      .await
+      .expect_err(&format!("route {invalid_opt:?} must be rejected"));
+    assert!(err.contains("access denied"), "expected access denied for {invalid_opt:?}, got: {err}");
+  }
+
+  for ok_path in ["/api/{id}", "/api/{*rest}", "/hmr-status", "/admin/public"] {
+    let raw = svc
+      .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: ok_path.into(), event_name: "ev".into() }).unwrap())
+      .await
+      .unwrap_or_else(|e| panic!("legitimate route {ok_path:?} must be allowed, got: {e}"));
+    let resp: RegisterRouteResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    assert!(resp.route_id > 0);
+  }
+}
+#[cfg(feature = "bridge-http")]
+#[tokio::test]
+async fn http_bridge_quota_releases_owner_entries_across_reloads() {
+  use cordis_http::{Http, HttpConfig};
+  use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+  use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse, HttpStreamCloseRequest, HttpStreamOpenRequest, HttpStreamOpenResponse};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server_task = tokio::spawn(async move {
+    for _ in 0..42 {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+      });
+    }
+  });
+
+  let ctx = Context::new();
+  let http = Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap());
+  let svc = http_client_rpc_service_with_policy(http, WasmHttpPolicy::default().with_allow_loopback(true));
+  let url = format!("http://{addr}/ping");
+  let allow_origin = format!("http://{addr}");
+  let matcher = Arc::new(cordis_package_wasm::OutboundHostMatcher::compile([allow_origin.as_str()]).unwrap());
+  let limits = WasmResourceLimits { max_open_http_streams: 1, ..Default::default() };
+
+  for owner_id in 100u64..120u64 {
+    let caller = WasmRpcCallerContext::for_plugin(owner_id, Arc::new(HashSet::new()), &limits).with_allowed_outbound_hosts(Arc::clone(&matcher));
+    let raw = svc
+      .call_with_context(&caller, "request", encode_postcard(&HttpRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap())
+      .await
+      .expect("buffered request must succeed");
+    let resp: HttpResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    assert_eq!((resp.status, resp.body.as_slice()), (200, b"ok".as_slice()));
+
+    let open_raw = svc
+      .call_with_context(
+        &caller,
+        "stream_open",
+        encode_postcard(&HttpStreamOpenRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap(),
+      )
+      .await
+      .expect("stream_open must succeed after buffered quota released");
+    let open_resp: HttpStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).unwrap();
+    // While stream is open, a second concurrent buffered request for the same owner must hit max_open_http_streams = 1.
+    let quota_err = svc
+      .call_with_context(&caller, "request", encode_postcard(&HttpRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap())
+      .await
+      .expect_err("second concurrent HTTP op must hit open HTTP stream limit");
+    assert!(quota_err.contains("open HTTP stream limit exceeded"), "unexpected quota error: {quota_err}");
+    svc.call_with_context(&caller, "stream_close", encode_postcard(&HttpStreamCloseRequest { stream_id: open_resp.stream_id }).unwrap()).await.expect("stream_close");
+  }
+  server_task.abort();
+}

@@ -23,15 +23,104 @@ fn segments_match_prefix(path_segs: &[&str], prefix_segs: &[&str], case_insensit
   bail_if!(path_segs.len() < prefix_segs.len(), false);
   path_segs.iter().zip(prefix_segs).all(|(a, b)| if case_insensitive { a.eq_ignore_ascii_case(b) } else { a == b })
 }
+const MAX_OPTIONAL_ROUTE_PARAMS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteSegKind<'a> {
+  Wildcard,
+  OptionalParam,
+  RequiredParam,
+  InlineDynamic(&'a str),
+  Literal(&'a str),
+}
+
+fn classify_route_segment(seg: &str) -> RouteSegKind<'_> {
+  if seg.starts_with('*') || seg == "{*}" || (seg.starts_with("{*") && seg.ends_with('}')) {
+    return RouteSegKind::Wildcard;
+  }
+  if seg.starts_with(':') {
+    return if seg.ends_with('?') { RouteSegKind::OptionalParam } else { RouteSegKind::RequiredParam };
+  }
+  if seg.starts_with('{') && seg.ends_with('}') && !seg[1..seg.len() - 1].contains(['{', '}']) {
+    return if seg.ends_with("?}") { RouteSegKind::OptionalParam } else { RouteSegKind::RequiredParam };
+  }
+  if seg.contains(':') || seg.contains('{') {
+    return RouteSegKind::InlineDynamic(seg);
+  }
+  RouteSegKind::Literal(seg)
+}
+
+fn inline_dynamic_matches_ascii_ci(pattern: &str, target: &str) -> bool {
+  let bytes = pattern.as_bytes();
+  let mut parts: Vec<Option<&[u8]>> = Vec::new();
+  let mut i = 0usize;
+  let mut lit_start = 0usize;
+  while i < bytes.len() {
+    if bytes[i] == b':' {
+      if i > lit_start {
+        parts.push(Some(&bytes[lit_start..i]));
+      }
+      parts.push(None);
+      // In cordis-server, `:param` consumes the remainder of the segment.
+      lit_start = bytes.len();
+      break;
+    }
+    if bytes[i] == b'{' {
+      if i > lit_start {
+        parts.push(Some(&bytes[lit_start..i]));
+      }
+      parts.push(None);
+      if let Some(close_rel) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+        i = i + 1 + close_rel + 1;
+        lit_start = i;
+        continue;
+      }
+      lit_start = bytes.len();
+      break;
+    }
+    i += 1;
+  }
+  if lit_start < bytes.len() {
+    parts.push(Some(&bytes[lit_start..]));
+  }
+  fn match_parts(parts: &[Option<&[u8]>], target: &[u8]) -> bool {
+    let Some((first, rest)) = parts.split_first() else {
+      return target.is_empty();
+    };
+    match first {
+      Some(lit) => target.len() >= lit.len() && target[..lit.len()].eq_ignore_ascii_case(lit) && match_parts(rest, &target[lit.len()..]),
+      None => {
+        if rest.is_empty() {
+          return true;
+        }
+        for skip in 0..=target.len() {
+          if match_parts(rest, &target[skip..]) {
+            return true;
+          }
+        }
+        false
+      }
+    }
+  }
+  match_parts(&parts, target.as_bytes())
+}
+
 fn route_can_shadow_reserved_prefix(path_segs: &[&str], reserved_segs: &[&str]) -> bool {
   bail_if!(reserved_segs.is_empty(), true);
-  for (i, &res) in reserved_segs.iter().enumerate() {
-    let_or!(Some(&seg) = path_segs.get(i) => return false);
-    bail_if!(seg.starts_with('*'), true);
-    when!(seg.starts_with(':') => continue);
-    bail_if!(!seg.eq_ignore_ascii_case(res), false);
+  let optional_count = path_segs.iter().filter(|&&seg| matches!(classify_route_segment(seg), RouteSegKind::OptionalParam)).count();
+  bail_if!(optional_count > MAX_OPTIONAL_ROUTE_PARAMS, true);
+  fn matches_from(path_segs: &[&str], reserved_segs: &[&str], p_idx: usize, r_idx: usize) -> bool {
+    bail_if!(r_idx >= reserved_segs.len(), true);
+    let_or!(Some(&seg) = path_segs.get(p_idx) => return false);
+    match classify_route_segment(seg) {
+      RouteSegKind::Wildcard => true,
+      RouteSegKind::OptionalParam => matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1) || matches_from(path_segs, reserved_segs, p_idx + 1, r_idx),
+      RouteSegKind::RequiredParam => matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1),
+      RouteSegKind::InlineDynamic(pat) => inline_dynamic_matches_ascii_ci(pat, reserved_segs[r_idx]) && matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1),
+      RouteSegKind::Literal(lit) => lit.eq_ignore_ascii_case(reserved_segs[r_idx]) && matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1),
+    }
   }
-  true
+  matches_from(path_segs, reserved_segs, 0, 0)
 }
 fn matches_any_prefix(prefixes: &[String], norm_segs: &[&str], matcher: impl Fn(&[&str], &[&str]) -> bool) -> bool {
   let mut pfx_buf = Vec::new();

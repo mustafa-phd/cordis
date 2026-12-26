@@ -770,7 +770,7 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
   );
   let rw = wasi_loader.resolve_manifest_wasi_policy(&esc_m).unwrap();
   assert_eq!((rw.stdio_mode, rw.allow_wall_clock, rw.allow_monotonic_clock, rw.max_stdio_line_bytes, rw.max_stdio_buffer_bytes), (WasmWasiStdioMode::BoundedLogger, true, false, Some(128), Some(512)));
-  assert_eq!(rw.env.get("ALLOWED_A").map(String::as_str), Some("plugin-a"));
+  assert_eq!(rw.env.get("ALLOWED_A").map(String::as_str), Some("host-a"));
   assert!(!rw.env.contains_key("FORBIDDEN") && rw.args == vec!["--ok", "--verbose"]);
   let ceil_sub = WasmWasiPolicy::bounded_logger().with_env("delta", "a").with_env("bravo", "a").with_env("echo", "a").with_env("alpha", "a");
   let req_env = WasmWasiPolicy::bounded_logger().with_env("zulu", "z").with_env("charlie", "c").with_env("echo", "e").with_env("alpha", "a").with_env("delta", "d").with_env("bravo", "b");
@@ -1248,21 +1248,25 @@ async fn wasm_loader_concurrent_replace_trust_store_and_compile_atomic_generatio
 }
 #[test]
 fn iso29119_inline_to_spill_boundary_tests_store_dir_host_rules_cap_set_and_extra_ports() {
-  use cordis_package_wasm::{KvStore, OutboundHostMatcher, WasmResourceLimits, WasmRpcCallerContext};
+  use cordis_package_wasm::{OutboundHostMatcher, WasmResourceLimits, WasmRpcCallerContext};
   use std::collections::HashSet;
-  let kv = KvStore::new();
-  for i in 0..16usize {
-    kv.set(format!("store-{i:02}"), "k".into(), format!("v{i}").into_bytes(), None).expect("set within 16 inline stores");
+  #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+  {
+    use cordis_package_wasm::KvStore;
+    let kv = KvStore::new();
+    for i in 0..16usize {
+      kv.set(format!("store-{i:02}"), "k".into(), format!("v{i}").into_bytes(), None).expect("set within 16 inline stores");
+    }
+    for i in 0..16usize {
+      assert_eq!(kv.get(&format!("store-{i:02}"), "k"), Some(format!("v{i}").into_bytes()));
+    }
+    assert_eq!(kv.get("store-16", "k"), None);
+    kv.set("store-16".into(), "k".into(), b"v16".to_vec(), None).expect("set 17th store triggers spill");
+    for i in 0..17usize {
+      assert_eq!(kv.get(&format!("store-{i:02}"), "k"), Some(format!("v{i}").into_bytes()));
+    }
+    assert_eq!(kv.get("store-17", "k"), None);
   }
-  for i in 0..16usize {
-    assert_eq!(kv.get(&format!("store-{i:02}"), "k"), Some(format!("v{i}").into_bytes()));
-  }
-  assert_eq!(kv.get("store-16", "k"), None);
-  kv.set("store-16".into(), "k".into(), b"v16".to_vec(), None).expect("set 17th store triggers spill");
-  for i in 0..17usize {
-    assert_eq!(kv.get(&format!("store-{i:02}"), "k"), Some(format!("v{i}").into_bytes()));
-  }
-  assert_eq!(kv.get("store-17", "k"), None);
   let (limits, empty, parse) = (WasmResourceLimits::default(), Arc::new(HashSet::new()), |s: &str| url::Url::parse(s).expect("valid test url"));
   let hosts_16: Vec<String> = (0..16).map(|i| format!("https://h{i:02}.example.test")).collect();
   let m16 = Arc::new(OutboundHostMatcher::compile(hosts_16.iter().map(String::as_str)).expect("compile 16 hosts"));

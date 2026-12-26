@@ -10,6 +10,7 @@ mod store;
 mod wasi_cloud;
 #[cfg(feature = "wasi-http")]
 mod wasi_http;
+mod wasi_meter;
 mod wire;
 mod bindings {
   wasmtime::component::bindgen!({
@@ -32,5 +33,8 @@ pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource}
 pub use rpc::{WasmRpcCallerContext, WasmRpcService};
 pub use store::WasmStoreState;
 #[cfg(feature = "wasi-http")]
-pub use wasi_http::{WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse};
+pub use wasi_http::{
+  DEFAULT_MAX_HTTP_CHAIN_DEPTH, ErrorCode as WasiHttpErrorCode, LOCAL_HTTP_SERVICE_DOMAIN, WasiHttpIncomingRequestData, WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest,
+  WasiHttpOutboundHookResponse, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse,
+};
 pub use wire::{WasmEvent, Wire};

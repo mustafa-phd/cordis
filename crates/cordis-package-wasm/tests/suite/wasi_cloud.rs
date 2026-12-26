@@ -895,3 +895,136 @@ async fn wasi_cloud_aliased_batch_set_many_and_get_many_reject_without_oom() {
   assert_eq!(kv.total_keys(), 0, "rejected aliased batches must not mutate KV store");
   fiber.dispose().await.expect("dispose");
 }
+#[tokio::test]
+async fn wasi_kv_cas_set_cas_delete_exhausts_shared_host_heap_budget_on_minimal() {
+  // Guest opens bucket "app", then loops up to 16 times:
+  //   set("k", 512 KiB) -> cas.new("k") (kept alive) -> delete("k")
+  // Under Minimal profile (4 MiB host heap budget), cas.new must fail closed with KvErr::Other
+  // once accumulated WasiKvCas current_value reservations reach 4 MiB, and succeed again after drop.
+  let wat = format!(
+    r#"(component
+      (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv
+        (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+        (export "error" (type $err (eq $err-def)))
+        (export "bucket" (type $bucket (sub resource)))
+        (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
+        (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $err)))))
+        (export "[method]bucket.delete" (func (param "self" (borrow $bucket)) (param "key" string) (result (result (error $err)))))
+      ))
+      (alias export $kv "error" (type $err-ty))
+      (alias export $kv "bucket" (type $bucket-ty))
+      (import "wasi:keyvalue/atomics@0.2.0-draft2" (instance $atom
+        (export "error" (type $aerr (eq $err-ty)))
+        (export "bucket" (type $abucket (eq $bucket-ty)))
+        (export "cas" (type $cas (sub resource)))
+        (export "[static]cas.new" (func (param "bucket" (borrow $abucket)) (param "key" string) (result (result (own $cas) (error $aerr)))))
+      ))
+      (alias export $kv "open" (func $f-open))
+      (alias export $kv "[method]bucket.set" (func $f-set))
+      (alias export $kv "[method]bucket.delete" (func $f-del))
+      (alias export $atom "[static]cas.new" (func $f-cas-new))
+      (alias export $atom "cas" (type $cas-ty))
+      {mem}
+      (core func $c-open (canon lower (func $f-open) (memory $memory) (realloc $realloc)))
+      (core func $c-set (canon lower (func $f-set) (memory $memory) (realloc $realloc)))
+      (core func $c-del (canon lower (func $f-del) (memory $memory) (realloc $realloc)))
+      (core func $c-bdrop (canon resource.drop $bucket-ty))
+      (core func $c-cas-new (canon lower (func $f-cas-new) (memory $memory) (realloc $realloc)))
+      (core func $c-cdrop (canon resource.drop $cas-ty))
+      (core module $impl
+        (import "env" "memory" (memory 12))
+        (import "env" "open" (func $open (param i32 i32 i32)))
+        (import "env" "set" (func $set (param i32 i32 i32 i32 i32 i32)))
+        (import "env" "del" (func $del (param i32 i32 i32 i32)))
+        (import "env" "bdrop" (func $bdrop (param i32)))
+        (import "env" "cas-new" (func $cas-new (param i32 i32 i32 i32)))
+        (import "env" "cdrop" (func $cdrop (param i32)))
+        (func $ret (param $p i32) (param $l i32) (result i32)
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (local.get $p))
+          (i32.store (i32.const 264) (local.get $l))
+          (i32.const 256)
+        )
+        (func (export "apply") (param i32 i32) (result i32) {ok_unit})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {ok_unit})
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $b i32) (local $i i32) (local $kept i32) (local $err_tag i32) (local $after_drop i32)
+          ;; Fill 512 KiB value at offset 65536
+          (memory.fill (i32.const 65536) (i32.const 65) (i32.const 524288))
+          (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
+          (local.set $b (i32.load (i32.const 516)))
+          (local.set $i (i32.const 0))
+          (local.set $kept (i32.const 0))
+          (local.set $err_tag (i32.const 0))
+          (block $done
+            (loop $lp
+              (br_if $done (i32.ge_u (local.get $i) (i32.const 16)))
+              (call $set (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 65536) (i32.const 524288) (i32.const 512))
+              (call $cas-new (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 512))
+              (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0))
+                (then
+                  (local.set $err_tag (i32.add (i32.load8_u (i32.const 516)) (i32.const 1)))
+                  (call $del (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 512))
+                  (br $done)
+                )
+              )
+              ;; Save cas handle at 4096 + kept*4
+              (i32.store (i32.add (i32.const 4096) (i32.mul (local.get $kept) (i32.const 4))) (i32.load (i32.const 516)))
+              (local.set $kept (i32.add (local.get $kept) (i32.const 1)))
+              (call $del (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 512))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $lp)
+            )
+          )
+          ;; Drop all kept cas handles to verify RAII budget reclamation
+          (local.set $i (i32.const 0))
+          (block $ddone
+            (loop $dlp
+              (br_if $ddone (i32.ge_u (local.get $i) (local.get $kept)))
+              (call $cdrop (i32.load (i32.add (i32.const 4096) (i32.mul (local.get $i) (i32.const 4)))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $dlp)
+            )
+          )
+          ;; Now set and cas.new once more: must succeed after reclamation
+          (call $set (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 65536) (i32.const 524288) (i32.const 512))
+          (call $cas-new (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 512))
+          (local.set $after_drop (i32.load8_u (i32.const 512)))
+          (if (i32.eqz (local.get $after_drop)) (then (call $cdrop (i32.load (i32.const 516)))))
+          (call $del (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 512))
+          (call $bdrop (local.get $b))
+          (i32.store8 (i32.const 2048) (local.get $kept))
+          (i32.store8 (i32.const 2049) (local.get $err_tag))
+          (i32.store8 (i32.const 2050) (local.get $after_drop))
+          (call $ret (i32.const 2048) (i32.const 3))
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "open" (func $c-open))
+        (export "set" (func $c-set))
+        (export "del" (func $c-del))
+        (export "bdrop" (func $c-bdrop))
+        (export "cas-new" (func $c-cas-new))
+        (export "cdrop" (func $c-cdrop))
+      ))))
+      {lifts}
+    )"#,
+    mem = mem_mod_wat(12, 655360, r#"(data (i32.const 1024) "app") (data (i32.const 1032) "k")"#),
+    ok_unit = OK_UNIT_WAT,
+    lifts = GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  let wasm = wat::parse_str(&wat).expect("parse wasi:kv cas heap budget WAT");
+  let ctx = Context::new();
+  let kv = KvStore::new();
+  let limits = WasmResourceLimits::from_profile(cordis_package_wasm::WasmResourceProfile::Minimal);
+  let loader = permissive_loader(limits).with_kv_store(kv).with_allowed_kv_stores(["app"]);
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "kv-cas-budget", wasm).await.expect("mount");
+  let out = handle.call_service("kv", "cas", Vec::new()).await.expect("call_service");
+  assert_eq!(out.len(), 3);
+  assert!(out[0] > 0 && out[0] <= 8, "Minimal 4 MiB host heap budget must cap 512 KiB WasiKvCas handles at <= 8, got {}", out[0]);
+  assert_eq!(out[1], 3, "expected KvErr::Other (tag 2 + 1 = 3) on host heap budget exhaustion, got {}", out[1]);
+  assert_eq!(out[2], 0, "fresh cas.new must succeed after dropping previous WasiKvCas handles");
+  fiber.dispose().await.expect("dispose");
+}

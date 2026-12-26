@@ -2710,3 +2710,265 @@ async fn wasi_http_captured_response_headers_and_trailers_stay_budgeted_until_fi
   }
   fiber.dispose().await.expect("dispose");
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_response_headers_fail_closed_on_count_and_size_limits() {
+  use cordis_package_wasm::{WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpOutboundHookResponse};
+  // 1. Real TCP upstream sending >64 KiB total response headers (20 x 3500B = 70 KiB) followed by a normal 200.
+  let (auth, server_task) = spawn_tcp_server(2, move |idx, mut sock| async move {
+    let _ = read_http_headers(&mut sock).await;
+    if idx == 0 {
+      let mut resp = String::from("HTTP/1.1 200 OK\r\n");
+      let val = "v".repeat(3500);
+      for i in 0..20 {
+        resp.push_str(&format!("X-Big-{i:02}: {val}\r\n"));
+      }
+      resp.push_str("Content-Length: 2\r\nConnection: close\r\n\r\nok");
+      let _ = sock.write_all(resp.as_bytes()).await;
+    } else {
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    }
+  })
+  .await;
+
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { max_open_http_streams: 1, ..Default::default() };
+  let loader = outbound_loader(limits.clone(), [format!("http://{auth}")]);
+  let (f1, h1) = mount_loaded(&ctx, &loader, "hdr-size-client", build_wasi_http_outbound_client_wasm(&auth, "/check")).await.expect("mount");
+  let err = h1.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("response >64 KiB headers must fail closed");
+  assert!(err.to_string().contains("HttpResponseHeaderSectionSize"), "expected HttpResponseHeaderSectionSize, got: {err}");
+  // Permit must be released so the next normal request succeeds with concurrency = 1.
+  let ok = h1.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("subsequent normal response must succeed");
+  assert_eq!((ok.status, ok.body.as_slice()), (200, b"ok".as_slice()));
+  f1.dispose().await.expect("dispose");
+  server_task.await.expect("tcp server join");
+
+  // 2. Hook returning >128 headers (count overflow) and >8 KiB single header (per-header overflow).
+  let hook: WasiHttpOutboundHook = Arc::new(|req: WasiHttpOutboundHookRequest| {
+    Box::pin(async move {
+      match req.path_with_query.as_deref() {
+        Some("/too-many") => {
+          let headers = (0..257).map(|i| (format!("x-h-{i}"), b"v".to_vec())).collect();
+          WasiHttpOutboundHookOutcome::Handled(Ok(WasiHttpOutboundHookResponse::buffered(200, headers, b"no".to_vec())))
+        }
+        Some("/huge-val") => {
+          let headers = vec![("x-huge".into(), vec![b'a'; 9000])];
+          WasiHttpOutboundHookOutcome::Handled(Ok(WasiHttpOutboundHookResponse::buffered(200, headers, b"no".to_vec())))
+        }
+        Some("/too-large-section") => {
+          let headers = (0..10).map(|i| (format!("x-sec-{i}"), vec![b'b'; 7000])).collect();
+          WasiHttpOutboundHookOutcome::Handled(Ok(WasiHttpOutboundHookResponse::buffered(200, headers, b"no".to_vec())))
+        }
+        _ => WasiHttpOutboundHookOutcome::Handled(Ok(WasiHttpOutboundHookResponse::buffered(200, vec![("x-ok".into(), b"1".to_vec())], b"ok".to_vec()))),
+      }
+    })
+  });
+  let hook_loader = permissive_loader(limits).with_allowed_outbound_hosts(["http://hook.example"]).unwrap().with_outbound_http_hook(hook);
+  let (f_many, h_many) = mount_loaded(&ctx, &hook_loader, "hdr-many", build_wasi_http_outbound_client_wasm("hook.example", "/too-many")).await.expect("mount many");
+  let many_err = h_many.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err(">128 headers must fail closed");
+  assert!(many_err.to_string().contains("HttpResponseHeaderSectionSize"), "expected HttpResponseHeaderSectionSize, got: {many_err}");
+  f_many.dispose().await.expect("dispose many");
+
+  let (f_huge, h_huge) = mount_loaded(&ctx, &hook_loader, "hdr-huge", build_wasi_http_outbound_client_wasm("hook.example", "/huge-val")).await.expect("mount huge");
+  let huge_err = h_huge.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err(">8 KiB header value must fail closed");
+  assert!(huge_err.to_string().contains("HttpResponseHeaderSize"), "expected HttpResponseHeaderSize, got: {huge_err}");
+  f_huge.dispose().await.expect("dispose huge");
+
+  let (f_sec, h_sec) = mount_loaded(&ctx, &hook_loader, "hdr-sec", build_wasi_http_outbound_client_wasm("hook.example", "/too-large-section")).await.expect("mount sec");
+  let sec_err = h_sec.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err(">64 KiB header section must fail closed");
+  assert!(sec_err.to_string().contains("HttpResponseHeaderSectionSize"), "expected HttpResponseHeaderSectionSize, got: {sec_err}");
+  f_sec.dispose().await.expect("dispose sec");
+
+  let (f_ok, h_ok) = mount_loaded(&ctx, &hook_loader, "hdr-ok", build_wasi_http_outbound_client_wasm("hook.example", "/ok")).await.expect("mount ok");
+  let ok_resp = h_ok.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("normal hook response must succeed");
+  assert_eq!((ok_resp.status, ok_resp.body.as_slice()), (200, b"ok".as_slice()));
+  f_ok.dispose().await.expect("dispose ok");
+}
+#[tokio::test]
+async fn wasi_http_set_method_and_set_scheme_zero_copy_boundaries_and_host_calls() {
+  let boundary_wasm = compile_wasi_http_component(
+    "method-scheme-zero-copy",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 16384,
+      data: r#"(data (i32.const 1024) "BAD METHOD") (data (i32.const 1056) "1http")"#,
+      imports: &["fields-new", "out-req-new", "out-req-set-method", "out-req-set-scheme", "resp-new", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop"],
+      body: r#"(local $oreq i32) (local $ok i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+        (memory.fill (i32.const 4096) (i32.const 65) (i32.const 64))
+        (memory.fill (i32.const 4200) (i32.const 97) (i32.const 64))
+        (local.set $oreq (call $out-req-new (call $fields-new)))
+        (local.set $ok (i32.const 1))
+        ;; Standard method GET (tag 0) -> Ok (0)
+        (if (i32.ne (call $out-req-set-method (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 0)) (i32.const 0)) (then (local.set $ok (i32.const 0))))
+        ;; Method::Other len 32 -> Ok (0)
+        (if (i32.ne (call $out-req-set-method (local.get $oreq) (i32.const 9) (i32.const 4096) (i32.const 32)) (i32.const 0)) (then (local.set $ok (i32.const 0))))
+        ;; Method::Other len 33 -> Err (1)
+        (if (i32.ne (call $out-req-set-method (local.get $oreq) (i32.const 9) (i32.const 4096) (i32.const 33)) (i32.const 1)) (then (local.set $ok (i32.const 0))))
+        ;; Method::Other empty -> Err (1)
+        (if (i32.ne (call $out-req-set-method (local.get $oreq) (i32.const 9) (i32.const 4096) (i32.const 0)) (i32.const 1)) (then (local.set $ok (i32.const 0))))
+        ;; Method::Other with space -> Err (1)
+        (if (i32.ne (call $out-req-set-method (local.get $oreq) (i32.const 9) (i32.const 1024) (i32.const 10)) (i32.const 1)) (then (local.set $ok (i32.const 0))))
+        ;; Scheme::Http (tag 0) and Scheme::Https (tag 1) -> Ok (0)
+        (if (i32.ne (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)) (i32.const 0)) (then (local.set $ok (i32.const 0))))
+        (if (i32.ne (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 1) (i32.const 0) (i32.const 0)) (i32.const 0)) (then (local.set $ok (i32.const 0))))
+        ;; Scheme::Other len 16 -> Ok (0)
+        (if (i32.ne (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 2) (i32.const 4200) (i32.const 16)) (i32.const 0)) (then (local.set $ok (i32.const 0))))
+        ;; Scheme::Other len 17 -> Err (1)
+        (if (i32.ne (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 2) (i32.const 4200) (i32.const 17)) (i32.const 1)) (then (local.set $ok (i32.const 0))))
+        ;; Scheme::Other starting with digit -> Err (1)
+        (if (i32.ne (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 2) (i32.const 1056) (i32.const 5)) (i32.const 1)) (then (local.set $ok (i32.const 0))))
+        (i32.store8 (i32.const 3000) (i32.add (i32.const 48) (local.get $ok)))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2400))
+        (local.set $obody (i32.load (i32.const 2404)))
+        (call $body-write (local.get $obody) (i32.const 2400))
+        (local.set $ostream (i32.load (i32.const 2404)))
+        (call $stream-write (local.get $ostream) (i32.const 3000) (i32.const 1) (i32.const 2400))
+        (call $stream-drop (local.get $ostream))
+        (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2400))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+  let ctx = Context::new();
+  let ok_loader = permissive_loader(WasmResourceLimits::default()).with_allowed_outbound_hosts(["http://example.com"]).unwrap();
+  let (f1, h1) = mount_loaded(&ctx, &ok_loader, "method-scheme-ok", boundary_wasm.clone()).await.expect("mount");
+  let resp = h1.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("boundary checks ok");
+  assert_eq!(resp.body.as_slice(), b"1", "all set-method and set-scheme boundary checks must pass");
+  f1.dispose().await.expect("dispose");
+
+  let tight_loader = permissive_loader(WasmResourceLimits { max_host_calls: Some(5), ..Default::default() }).with_allowed_outbound_hosts(["http://example.com"]).unwrap();
+  let (f2, h2) = mount_loaded(&ctx, &tight_loader, "method-scheme-limit", boundary_wasm).await.expect("mount tight");
+  let err = h2.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("must hit max_host_calls");
+  assert!(err.to_string().contains("host call limit exceeded"), "expected host call limit exceeded, got: {err}");
+  f2.dispose().await.expect("dispose tight");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_input_stream_read_enforces_max_host_calls_buffered_and_streaming() {
+  use cordis_http::{Bytes, HttpError};
+  use futures_util::stream;
+  let reader_wasm = compile_wasi_http_component(
+    "input-stream-1b-reader",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      imports: &["fields-new", "req-consume", "in-body-stream", "in-stream-read", "in-stream-drop", "resp-new", "outparam-set"],
+      body: r#"(local $ibody i32) (local $istream i32) (local $resp i32)
+        (call $req-consume (local.get $req) (i32.const 2048))
+        (local.set $ibody (i32.load (i32.const 2052)))
+        (call $in-body-stream (local.get $ibody) (i32.const 2048))
+        (local.set $istream (i32.load (i32.const 2052)))
+        (block $done
+          (loop $drain
+            (call $in-stream-read (local.get $istream) (i64.const 1) (i32.const 2048))
+            (br_if $done (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0)))
+            (br $drain)))
+        (call $in-stream-drop (local.get $istream))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+  let ctx = Context::new();
+  let loader = permissive_loader(WasmResourceLimits { max_host_calls: Some(40), ..Default::default() });
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "in-stream-meter", reader_wasm).await.expect("mount");
+
+  // Buffered request body: 200 x 1-byte reads exceed max_host_calls = 40.
+  let mut big_buf = wasi_get_request("localhost", "/big");
+  big_buf.method = "POST".into();
+  big_buf.body = vec![b'x'; 200];
+  let buf_err = handle.handle_wasi_http_request(big_buf).await.expect_err("buffered 1-byte read loop must hit max_host_calls");
+  assert!(buf_err.to_string().contains("WASM host call limit exceeded"), "buffered read: expected host call limit exceeded, got: {buf_err}");
+
+  // Streaming request body: 200 x 1-byte reads exceed max_host_calls = 40.
+  let stream_req = wasi_streaming_request("POST", "/big-stream", Box::pin(stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from(vec![b'y'; 200]))])), 1024, None);
+  let stream_res = handle.handle_wasi_http_request_streaming(stream_req).await;
+  let stream_err = match stream_res {
+    Err(e) => e.to_string(),
+    Ok(resp) => {
+      let mut err_msg = String::new();
+      let mut body = resp.body;
+      while let Some(chunk) = futures_util::StreamExt::next(&mut body).await {
+        if let Err(e) = chunk {
+          err_msg = e.to_string();
+          break;
+        }
+      }
+      err_msg
+    }
+  };
+  assert!(stream_err.contains("WASM host call limit exceeded"), "streaming read: expected host call limit exceeded, got: {stream_err}");
+
+  // Small 5-byte body succeeds within budget.
+  let mut small_buf = wasi_get_request("localhost", "/small");
+  small_buf.method = "POST".into();
+  small_buf.body = b"hello".to_vec();
+  let ok = handle.handle_wasi_http_request(small_buf).await.expect("small body within max_host_calls must succeed");
+  assert_eq!(ok.status, 200);
+  fiber.dispose().await.expect("dispose");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_local_service_chaining_depth_guard_and_outbound_hook() {
+  use cordis_package_wasm::{WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpOutboundHookResponse};
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { max_concurrent_instances: Some(8), max_open_http_streams: 8, ..Default::default() };
+
+  // 1. In-process chaining svc-a -> svc-b.cordis.internal with allow_loopback = false.
+  let loader = permissive_loader(limits.clone()).with_allowed_outbound_hosts(["http://svc-b.cordis.internal", "http://loop.cordis.internal"]).unwrap().with_max_http_chain_depth(3);
+  let (fb, hb) = mount_loaded(&ctx, &loader, "svc-b", build_wasi_http_responder_wasm(200, "from-svc-b")).await.expect("mount svc-b");
+  loader.register_local_http_service("svc-b", hb.clone()).expect("register svc-b");
+
+  let (fa, ha) = mount_loaded(&ctx, &loader, "svc-a", build_wasi_http_outbound_client_wasm("svc-b.cordis.internal", "/hello")).await.expect("mount svc-a");
+  let buf_resp = ha.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("buffered local chain ok");
+  assert_eq!((buf_resp.status, buf_resp.body.as_slice()), (200, b"from-svc-b".as_slice()));
+
+  let stream_resp = ha.handle_wasi_http_request_streaming(wasi_empty_streaming_get("/", 4096)).await.expect("streaming local chain ok");
+  assert_eq!(stream_resp.status, 200);
+  assert_eq!(collect_stream_body(stream_resp.body).await, b"from-svc-b");
+
+  // 2. Capability enforcement: without svc-b.cordis.internal in allowed_outbound_hosts, chaining is denied.
+  let denied_loader = permissive_loader(limits.clone());
+  denied_loader.register_local_http_service("svc-b", hb.clone()).expect("register on denied loader");
+  let (fd, hd) = mount_loaded(&ctx, &denied_loader, "svc-denied", build_wasi_http_outbound_client_wasm("svc-b.cordis.internal", "/hello")).await.expect("mount denied");
+  let deny_err = hd.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("unallowed local service must be denied");
+  assert!(deny_err.to_string().contains("HttpRequestDenied"), "expected HttpRequestDenied, got: {deny_err}");
+  fd.dispose().await.expect("dispose denied");
+
+  // 3. Recursion depth guard: self-chaining service fails closed with LoopDetected and releases permits.
+  let (fl, hl) = mount_loaded(&ctx, &loader, "svc-loop", build_wasi_http_outbound_client_wasm("loop.cordis.internal", "/hop")).await.expect("mount loop");
+  loader.register_local_http_service("loop", hl.clone()).expect("register loop");
+  let loop_err = hl.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("self-chaining must hit depth limit");
+  assert!(loop_err.to_string().contains("LoopDetected"), "expected LoopDetected, got: {loop_err}");
+  // Normal chaining still succeeds after depth-guard rejection.
+  let after_loop = ha.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("chain after loop must succeed");
+  assert_eq!((after_loop.status, after_loop.body.as_slice()), (200, b"from-svc-b".as_slice()));
+  assert!(loader.unregister_local_http_service("loop"));
+  fl.dispose().await.expect("dispose loop");
+
+  // 4. Custom outbound hook: intercepts /hooked, falls through via Passthrough to local svc-b on /hello.
+  let hook_calls = Arc::new(AtomicUsize::new(0));
+  let hc = Arc::clone(&hook_calls);
+  let hook: WasiHttpOutboundHook = Arc::new(move |req: WasiHttpOutboundHookRequest| {
+    let hc = Arc::clone(&hc);
+    Box::pin(async move {
+      hc.fetch_add(1, Ordering::SeqCst);
+      if req.path_with_query.as_deref() == Some("/hooked") {
+        WasiHttpOutboundHookOutcome::Handled(Ok(WasiHttpOutboundHookResponse::buffered(201, vec![("x-hook".into(), b"yes".to_vec())], b"from-hook".to_vec())))
+      } else {
+        WasiHttpOutboundHookOutcome::Passthrough(req)
+      }
+    })
+  });
+  loader.set_outbound_http_hook(Some(hook));
+  let (fh, hh) = mount_loaded(&ctx, &loader, "svc-hooked", build_wasi_http_outbound_client_wasm("svc-b.cordis.internal", "/hooked")).await.expect("mount hooked");
+  let hooked_resp = hh.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("hooked response");
+  assert_eq!((hooked_resp.status, hooked_resp.body.as_slice()), (201, b"from-hook".as_slice()));
+  let passthrough_resp = ha.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("passthrough to local svc-b");
+  assert_eq!((passthrough_resp.status, passthrough_resp.body.as_slice()), (200, b"from-svc-b".as_slice()));
+  assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+  loader.set_outbound_http_hook(None);
+  assert!(loader.unregister_local_http_service("svc-b"));
+
+  fh.dispose().await.expect("dispose hooked");
+  fa.dispose().await.expect("dispose svc-a");
+  fb.dispose().await.expect("dispose svc-b");
+}
