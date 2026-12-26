@@ -1029,3 +1029,199 @@ fn stateless_tile_root_and_proof_functions_match_ledger_and_preserve_io_errors()
   assert!(matches!(tile_inclusion_proof(&faulty, total, 0), Err(IntegrityError::Io { .. })));
   assert!(matches!(tile_consistency_proof(&faulty, 300, total), Err(IntegrityError::Io { .. })));
 }
+
+#[test]
+fn retained_boundary_equivalence_across_untiled_memory_and_external_stores() {
+  // Verify bit-for-bit cryptographic equivalence of merkle_root_at, inclusion proofs, and
+  // consistency proofs across boundary sizes: 0, 1, 2, 255, 256, 257, and 65,536 (or 1,024 in debug).
+  let max_size: u64 = if cfg!(debug_assertions) { 1_024 } else { DEFAULT_LEDGER_MAX_ENTRIES as u64 };
+  let boundaries: &[u64] = if cfg!(debug_assertions) { &[0, 1, 2, 255, 256, 257, 1_024] } else { &[0, 1, 2, 255, 256, 257, 65_536] };
+
+  let limits = LedgerLimits::default();
+  let ext_store = Arc::new(MemoryTileStore::new());
+  let mut untiled = IntegrityLedger::with_limits(limits);
+  let mut mem_tiled = IntegrityLedger::with_memory_tile_store(limits);
+  let mut ext_tiled = IntegrityLedger::with_tile_store(limits, Arc::clone(&ext_store) as Arc<dyn MerkleTileStore>);
+
+  let mut entry_hashes = Vec::with_capacity(max_size as usize);
+  let mut roots = Vec::with_capacity(max_size as usize + 1);
+  roots.push(untiled.merkle_root());
+  assert_eq!(mem_tiled.merkle_root(), roots[0]);
+  assert_eq!(ext_tiled.merkle_root(), roots[0]);
+
+  for i in 0..max_size {
+    let payload = blake3_hash(&i.to_le_bytes());
+    let e0 = untiled.append("eq", payload).unwrap().entry_hash;
+    let e1 = mem_tiled.append("eq", payload).unwrap().entry_hash;
+    let e2 = ext_tiled.append("eq", payload).unwrap().entry_hash;
+    assert_eq!(e0, e1);
+    assert_eq!(e0, e2);
+    entry_hashes.push(e0);
+    let r = untiled.merkle_root();
+    assert_eq!(mem_tiled.merkle_root(), r);
+    assert_eq!(ext_tiled.merkle_root(), r);
+    roots.push(r);
+
+    let size = i + 1;
+    if size <= 257 && boundaries.contains(&size) {
+      for &b in boundaries {
+        if b <= size {
+          assert_eq!(mem_tiled.merkle_root_at(b), Some(roots[b as usize]));
+          assert_eq!(ext_tiled.merkle_root_at(b), Some(roots[b as usize]));
+          assert_eq!(untiled.merkle_root_at(b), Some(roots[b as usize]));
+          let c_u = untiled.merkle_consistency_proof(b).unwrap();
+          let c_m = mem_tiled.merkle_consistency_proof(b).unwrap();
+          let c_e = ext_tiled.merkle_consistency_proof(b).unwrap();
+          assert_eq!(c_m, c_u);
+          assert_eq!(c_e, c_u);
+          verify_consistency(&c_m, &roots[b as usize], &r).unwrap();
+        }
+      }
+      for seq in [0, size / 2, size - 1] {
+        let p_u = untiled.merkle_inclusion_proof(seq).unwrap();
+        let p_m = mem_tiled.merkle_inclusion_proof(seq).unwrap();
+        let p_e = ext_tiled.merkle_inclusion_proof(seq).unwrap();
+        assert_eq!(p_m, p_u);
+        assert_eq!(p_e, p_u);
+        verify_inclusion(&p_m, &entry_hashes[seq as usize], &r).unwrap();
+      }
+    }
+  }
+
+  let wire = ext_tiled.to_postcard().unwrap();
+  let ext_reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&ext_store) as Arc<dyn MerkleTileStore>).unwrap();
+  let final_root = roots[max_size as usize];
+
+  for &b in boundaries {
+    let expected = Some(roots[b as usize]);
+    assert_eq!(mem_tiled.merkle_root_at(b), expected);
+    assert_eq!(ext_tiled.merkle_root_at(b), expected);
+    assert_eq!(ext_reloaded.merkle_root_at(b), expected);
+    let c_u = untiled.merkle_consistency_proof(b).unwrap();
+    let c_m = mem_tiled.merkle_consistency_proof(b).unwrap();
+    let c_e = ext_tiled.merkle_consistency_proof(b).unwrap();
+    let c_r = ext_reloaded.merkle_consistency_proof(b).unwrap();
+    assert_eq!(c_m, c_u);
+    assert_eq!(c_e, c_u);
+    assert_eq!(c_r, c_u);
+    verify_consistency(&c_m, &roots[b as usize], &final_root).unwrap();
+  }
+
+  for seq in [0u64, 1, 2, 255, 256, 257, max_size / 2, max_size - 1] {
+    let p_u = untiled.merkle_inclusion_proof(seq).unwrap();
+    let p_m = mem_tiled.merkle_inclusion_proof(seq).unwrap();
+    let p_e = ext_tiled.merkle_inclusion_proof(seq).unwrap();
+    let p_r = ext_reloaded.merkle_inclusion_proof(seq).unwrap();
+    assert_eq!(p_m, p_u);
+    assert_eq!(p_e, p_u);
+    assert_eq!(p_r, p_u);
+    verify_inclusion(&p_m, &entry_hashes[seq as usize], &final_root).unwrap();
+  }
+}
+
+#[test]
+fn retained_ledger_tile_proof_benchmark() {
+  let n: u64 = if cfg!(debug_assertions) { 1_024 } else { DEFAULT_LEDGER_MAX_ENTRIES as u64 };
+  let iters: u64 = if cfg!(debug_assertions) { 16 } else { 200 };
+  let limits = LedgerLimits::default();
+
+  let mut mem_ledger = IntegrityLedger::with_memory_tile_store(limits);
+  let ext_store = Arc::new(MemoryTileStore::new());
+  let mut ext_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&ext_store) as Arc<dyn MerkleTileStore>);
+  for i in 0..n {
+    let payload = blake3_hash(&i.to_le_bytes());
+    mem_ledger.append("ret", payload).unwrap();
+    ext_ledger.append("ret", payload).unwrap();
+  }
+  assert_eq!(mem_ledger.evicted_count(), 0);
+  assert_eq!(ext_ledger.evicted_count(), 0);
+
+  let wire = ext_ledger.to_postcard().unwrap();
+  let ext_reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&ext_store) as Arc<dyn MerkleTileStore>).unwrap();
+
+  for (label, ledger) in [("memory", &mem_ledger), ("external-reloaded", &ext_reloaded)] {
+    let t0 = Instant::now();
+    for i in 0..iters {
+      let sz = (i * 3_137 + 257) % n + 1;
+      black_box(ledger.merkle_root_at(sz).unwrap());
+    }
+    let root_us = t0.elapsed().as_nanos() as f64 / iters as f64 / 1000.0;
+
+    let t1 = Instant::now();
+    for i in 0..iters {
+      let seq = (i * 3_137 + 123) % n;
+      black_box(ledger.merkle_inclusion_proof(seq).unwrap());
+    }
+    let inc_us = t1.elapsed().as_nanos() as f64 / iters as f64 / 1000.0;
+
+    let t2 = Instant::now();
+    for i in 0..iters {
+      let old_size = (i * 3_137 + 257) % n + 1;
+      black_box(ledger.merkle_consistency_proof(old_size).unwrap());
+    }
+    let con_us = t2.elapsed().as_nanos() as f64 / iters as f64 / 1000.0;
+
+    println!("RETAINED ({label}) N={n}: root_at={root_us:.2} us/op, inclusion={inc_us:.2} us/op, consistency={con_us:.2} us/op");
+    if !cfg!(debug_assertions) {
+      assert!(root_us < 500.0, "{label} root_at too slow: {root_us:.2} us/op");
+      assert!(inc_us < 500.0, "{label} inclusion too slow: {inc_us:.2} us/op");
+      assert!(con_us < 500.0, "{label} consistency too slow: {con_us:.2} us/op");
+    }
+  }
+}
+
+#[test]
+fn posix_tile_store_multi_instance_concurrent_promotion_reads_never_miss() {
+  let tmp = TempDir::new("multi-instance-promotion");
+  let writer_store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let reader_store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let hashes: Arc<Vec<Blake3Hash>> = Arc::new((0..TILE_WIDTH as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect());
+
+  for tile_idx in 0..8u64 {
+    writer_store.write_tile(0, tile_idx, &hashes[..1]).unwrap();
+    let committed_width = Arc::new(AtomicUsize::new(1));
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(std::sync::Barrier::new(3));
+
+    let ws = Arc::clone(&writer_store);
+    let wh = Arc::clone(&hashes);
+    let wc = Arc::clone(&committed_width);
+    let wd = Arc::clone(&writer_done);
+    let wb = Arc::clone(&start);
+    let writer = std::thread::spawn(move || {
+      wb.wait();
+      for w in [2usize, 8, 32, 128, TILE_WIDTH] {
+        ws.write_tile(0, tile_idx, &wh[..w]).unwrap();
+        wc.store(w, Ordering::Release);
+      }
+      wd.store(true, Ordering::Release);
+    });
+
+    let mut readers = Vec::new();
+    for rid in 0..2usize {
+      let rs = Arc::clone(&reader_store);
+      let rh = Arc::clone(&hashes);
+      let rc = Arc::clone(&committed_width);
+      let rd = Arc::clone(&writer_done);
+      let rb = Arc::clone(&start);
+      readers.push(std::thread::spawn(move || {
+        rb.wait();
+        let mut iter = 0usize;
+        loop {
+          let w = if (iter + rid).is_multiple_of(2) { 1 } else { rc.load(Ordering::Acquire) };
+          let got = rs.read_tile(0, tile_idx, w).unwrap().unwrap_or_else(|| panic!("multi-instance read_tile(0, {tile_idx}, {w}) returned None during promotion"));
+          assert_eq!(got, rh[..w]);
+          iter += 1;
+          if rd.load(Ordering::Acquire) && iter >= 32 {
+            break;
+          }
+        }
+      }));
+    }
+
+    writer.join().unwrap();
+    for r in readers {
+      r.join().unwrap();
+    }
+  }
+}

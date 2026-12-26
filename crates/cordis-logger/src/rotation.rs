@@ -388,7 +388,7 @@ mod file {
         config: config.exporter,
         rotation: config.rotation,
         max_files: config.max_files,
-        worker: LazyWorker::new("cordis-file", "file exporter", queue_capacity, queue_max_bytes, backpressure, config.rotation == RotationPolicy::None, state),
+        worker: LazyWorker::new("cordis-file", "file exporter", queue_capacity, queue_max_bytes, backpressure, state),
         last_error: Arc::default(),
       })
     }
@@ -408,6 +408,20 @@ mod file {
         opts,
         false,
         &self.last_error,
+        move |state, first_ts, first_len| {
+          let (bucket_ms, max_bytes) = match rotation {
+            RotationPolicy::None => return (0, u64::MAX),
+            RotationPolicy::Daily | RotationPolicy::Hourly | RotationPolicy::Minutely => return (state.cadence.bucket_ms(), u64::MAX),
+            RotationPolicy::Size(l) => (0, l),
+            RotationPolicy::DailyOrSize(l) | RotationPolicy::HourlyOrSize(l) | RotationPolicy::MinutelyOrSize(l) => (state.cadence.bucket_ms(), l),
+          };
+          let cur_size = state.size;
+          let first_len = first_len as u64;
+          let bucket_crossed = first_ts.checked_div(bucket_ms).is_some_and(|b| state.bucket.is_some_and(|cur| b > cur && cur_size > 0));
+          let first_rotates = bucket_crossed || (cur_size > 0 && cur_size.saturating_add(first_len) > max_bytes);
+          let projected = if first_rotates { first_len } else { cur_size.saturating_add(first_len) };
+          (bucket_ms, max_bytes.saturating_sub(projected))
+        },
         move |state, dirty, ts, _is_stderr, bytes| {
           (|| -> io::Result<()> {
             let (rec_len, cur_size) = (bytes.len() as u64, state.size);

@@ -983,14 +983,17 @@ impl ExecProgram {
           ExecOp::StaticHtml { off, len }
         }
         IrOp::TextExpr { expr, span, context } => {
-          est_bytes = est_bytes.saturating_add(8);
+          est_bytes = est_bytes.saturating_add(match context {
+            EscapeContext::UrlAttr | EscapeContext::SrcsetAttr => 32,
+            _ => 16,
+          });
           let sp = self.push_span(*span)?;
           let e = self.lower_write(exprs, *expr, (*context).into(), sp)?;
           self.account_straight_line_op(&e, &mut static_fuel, &mut max_depth, &mut straight_line);
           e
         }
         IrOp::RawExpr { expr, span } => {
-          est_bytes = est_bytes.saturating_add(8);
+          est_bytes = est_bytes.saturating_add(16);
           let sp = self.push_span(*span)?;
           let e = self.lower_write(exprs, *expr, WriteCtx::Raw, sp)?;
           self.account_straight_line_op(&e, &mut static_fuel, &mut max_depth, &mut straight_line);

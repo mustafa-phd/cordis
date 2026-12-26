@@ -2,7 +2,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, WireReader, decode_postcard_prefix_with_limits, encode_postcard_bounded};
-use crate::error::{IntegrityError, check_version, map_decode_err, version_err};
+use crate::error::{IntegrityError, check_version, map_decode_err};
 use crate::hash::Blake3Hash;
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_digest};
 use crate::trust_store::{KeyRoles, TrustStore};
@@ -88,9 +88,7 @@ pub(crate) fn decode_signed_envelope_wire<'a, B>(
   }
   let mut r = WireReader::new(bytes, label);
   let version = r.read_u16()?;
-  if version != expected_version {
-    return Err(version_err(version, expected_version, label));
-  }
+  check_version(version, expected_version, label)?;
   let key_id = r.read_hash()?;
   let body = decode_body(&mut r)?;
   let sig_bytes = r.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?;

@@ -208,10 +208,15 @@ fn perf_bench_round3() {
       let s = rt.block_on(confined.stat(f0)).expect("stat");
       black_box(s);
     });
+    let local_unconf_read_ns = bench("local_unconfined_read_bytes_4k", 5_000, || {
+      let b = rt.block_on(base_fs.read_bytes(f0)).expect("unconf read");
+      black_box(b);
+    });
     let local_read_ns = bench("local_confined_read_bytes_4k", 5_000, || {
       let b = rt.block_on(confined.read_bytes(f0)).expect("read");
       black_box(b);
     });
+    let _ = local_unconf_read_ns;
     let local_write_ns = bench("local_confined_write_bytes_4k", 2_000, || {
       let r = rt.block_on(confined.write_file(f0, data_4k.clone())).expect("write");
       black_box(r);
@@ -231,6 +236,34 @@ fn perf_bench_round3() {
     bench("local_confined_resolve_and_stat_batch_32", 1_000, || {
       let res = rt.block_on(confined.resolve_and_stat_batch(&local_urls, StatOptions::default())).expect("batch");
       black_box(res);
+    });
+
+    // Multi-threaded concurrent confined root lookups across 8 roots.
+    let mut root_cases = Vec::with_capacity(8);
+    for i in 0..8 {
+      let sub = format!("r{i}");
+      let fp = tmp.write_file(format!("{sub}/file.bin"), &data_4k);
+      let r_url = Url::from_directory_path(tmp.path().join(&sub)).expect("sub root url");
+      let f_url = Url::from_file_path(&fp).expect("sub file url");
+      let cfs = base_fs.with_intercept(FsIntercept::allow(r_url.as_str(), FsPermissionSet::READ)).expect("sub intercept");
+      // Warm cache.
+      let _ = rt.block_on(cfs.read_bytes(&f_url)).expect("warm");
+      root_cases.push((cfs, f_url));
+    }
+    bench("local_confined_mt_8roots_x200", 20, || {
+      std::thread::scope(|s| {
+        for (cfs, f_url) in &root_cases {
+          s.spawn(move || {
+            let trt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("trt");
+            trt.block_on(async {
+              for _ in 0..200 {
+                let b = cfs.read_bytes(f_url).await.expect("mt read");
+                black_box(b);
+              }
+            });
+          });
+        }
+      });
     });
   }
 }

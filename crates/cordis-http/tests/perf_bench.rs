@@ -309,3 +309,58 @@ fn perf_bench_all() {
   });
   let _ = SystemTime::now();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_bytes_bridge() {
+  use bytes::Bytes;
+  use cordis_http::{RequestBody, bytes_to_native, native_to_bytes};
+
+  println!("=== cordis-http Bytes Bridge Benchmarks (64 KiB / 1 MiB / 4 MiB) ===");
+  let sizes: &[(&str, usize, u32)] = &[("64kib", 64 * 1024, 20_000), ("1mib", 1024 * 1024, 2_000), ("4mib", 4 * 1024 * 1024, 500)];
+
+  for &(label, size, iters) in sizes {
+    let src_bytes = Bytes::from(vec![b'a'; size]);
+    let src_native = bytes_to_native(src_bytes.clone());
+    let src_str = "a".repeat(size);
+    let replay_text = RequestBody::text(src_str.clone());
+    let replay_vec = RequestBody::from(vec![b'b'; size]);
+
+    bench(&format!("bytes_to_native_{label}"), iters, || {
+      let nb = bytes_to_native(black_box(src_bytes.clone()));
+      black_box(nb);
+    });
+    bench(&format!("native_to_bytes_{label}"), iters * 50, || {
+      let b = native_to_bytes(black_box(src_native.clone()));
+      black_box(b);
+    });
+    bench(&format!("req_body_from_str_handoff_{label}"), iters, || {
+      let body = RequestBody::from(black_box(src_str.as_str()));
+      let nb = match body {
+        RequestBody::Bytes { data, .. } => bytes_to_native(data),
+        RequestBody::NativeBytes { data, .. } => data,
+        _ => unreachable!(),
+      };
+      black_box(nb);
+    });
+    bench(&format!("req_body_text_replay_handoff_{label}"), iters, || {
+      let body = black_box(&replay_text).clone();
+      let nb = match body {
+        RequestBody::Bytes { data, .. } => bytes_to_native(data),
+        RequestBody::NativeBytes { data, .. } => data,
+        _ => unreachable!(),
+      };
+      black_box(nb);
+    });
+    bench(&format!("req_body_vec_replay_handoff_{label}"), iters, || {
+      let body = black_box(&replay_vec).clone();
+      let nb = match body {
+        RequestBody::Bytes { data, .. } => bytes_to_native(data),
+        RequestBody::NativeBytes { data, .. } => data,
+        _ => unreachable!(),
+      };
+      black_box(nb);
+    });
+  }
+}

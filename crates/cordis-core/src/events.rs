@@ -306,6 +306,17 @@ macro_rules! event_key {
   };
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaxListenersWarning {
+  pub event: String,
+  pub count: usize,
+  pub max: usize,
+  pub fiber_id: u64,
+  pub fiber_name: String,
+}
+
+struct MaxListenersHook(Box<dyn Fn(&MaxListenersWarning) + Send + Sync>);
+
 #[derive(Clone)]
 pub struct FiberErrorReport {
   pub fiber: Fiber,
@@ -1336,6 +1347,14 @@ impl TopicBuckets {
   fn is_empty(&self) -> bool {
     matches!(self, Self::Empty)
   }
+  fn len(&self) -> usize {
+    match self {
+      Self::Empty => 0,
+      Self::Single(..) => 1,
+      Self::OnePrio(_, c) => c.len(),
+      Self::Multi(m) => m.values().map(Chain::len).sum(),
+    }
+  }
   #[inline]
   fn push_chain(c: &mut Chain<Arc<HookEntry>>, entry: Arc<HookEntry>, prepend: bool) {
     let k = if prepend { c.push_front(Arc::clone(&entry)) } else { c.push_back(Arc::clone(&entry)) };
@@ -1689,14 +1708,19 @@ impl<K: Eq + Hash + Clone, S> BucketStore<K, S> {
     };
     drop(old);
   }
-  fn insert_with(&self, make_key: impl FnOnce(&SingleOrMap<K, TopicBuckets>) -> K, priority: i32, entry: Arc<HookEntry>, prepend: bool, mk_slot: impl FnOnce(&K) -> HookSlot) {
+  fn insert_with(
+    &self, make_key: impl FnOnce(&SingleOrMap<K, TopicBuckets>) -> K, priority: i32, entry: Arc<HookEntry>, prepend: bool, count_needed: bool, mk_slot: impl FnOnce(&K) -> HookSlot,
+  ) -> usize {
     let mut st = lock(&self.state);
     let key = make_key(&st.buckets);
-    st.buckets.entry_or_default(key.clone()).insert(priority, Arc::clone(&entry), prepend);
+    let bucket = st.buckets.entry_or_default(key.clone());
+    bucket.insert(priority, Arc::clone(&entry), prepend);
+    let count = if count_needed { bucket.len() } else { 0 };
     let _ = entry.slot.set(mk_slot(&key));
     st.mark_dirty(key);
     self.dirty.store(true, Ordering::Release);
     self.mark_dirty_version();
+    count
   }
   fn invalidate_after_remove(&self, st: &mut DirtyBuckets<K>, prune: impl FnOnce(&S) -> Option<Arc<S>>) -> Option<Arc<S>> {
     if st.buckets.is_empty() {
@@ -1797,8 +1821,8 @@ impl EventShard {
       Some(if next.is_empty() { Arc::clone(&EMPTY_SHARD_SNAP) } else { Arc::new(next) })
     })
   }
-  fn insert(&self, name_hash: u64, name: &'static str, priority: i32, entry: Arc<HookEntry>, prepend: bool) {
-    self.store.insert_with(|_| name, priority, entry, prepend, |&k| HookSlot::Exact(name_hash, k, priority));
+  fn insert(&self, name_hash: u64, name: &'static str, priority: i32, entry: Arc<HookEntry>, prepend: bool, count_needed: bool) -> usize {
+    self.store.insert_with(|_| name, priority, entry, prepend, count_needed, |&k| HookSlot::Exact(name_hash, k, priority))
   }
 }
 
@@ -2448,10 +2472,11 @@ impl WildcardRegistry {
     }
     self.epoch.fetch_add(1, Ordering::Release);
   }
-  fn insert(&self, wk: WildcardKey, priority: i32, entry: Arc<HookEntry>, prepend: bool) {
+  fn insert(&self, wk: WildcardKey, priority: i32, entry: Arc<HookEntry>, prepend: bool, count_needed: bool) -> usize {
     let is_sync = entry.is_sync_wildcard();
-    self.store.insert_with(|_| wk, priority, entry, prepend, |wk| HookSlot::Wildcard(wk.clone(), priority));
+    let count = self.store.insert_with(|_| wk, priority, entry, prepend, count_needed, |wk| HookSlot::Wildcard(wk.clone(), priority));
     self.bump_epochs(is_sync);
+    count
   }
   fn remove(&self, wk: &WildcardKey, priority: i32, entry: &HookEntry) -> bool {
     self.store.remove(wk, priority, entry, |_| None) && {
@@ -2675,6 +2700,8 @@ pub(super) struct EventBus {
   dispose_epoch: CachePadded<AtomicU64>,
   wildcards: WildcardRegistry,
   live_hooks: CachePadded<AtomicUsize>,
+  max_listeners: AtomicUsize,
+  max_listeners_hook: ArcSwapOption<MaxListenersHook>,
   tracer: EventTracer,
   shards: [EventShard; EVENT_SHARDS],
 }
@@ -2687,6 +2714,8 @@ impl Default for EventBus {
       dispose_epoch: CachePadded(AtomicU64::new(0)),
       wildcards: WildcardRegistry::default(),
       live_hooks: CachePadded(AtomicUsize::new(0)),
+      max_listeners: AtomicUsize::new(0),
+      max_listeners_hook: ArcSwapOption::empty(),
       tracer: EventTracer::default(),
       shards: std::array::from_fn(|_| EventShard::new()),
     }
@@ -2701,6 +2730,16 @@ impl EventBus {
   #[inline]
   pub(super) fn clear_thread_cache(&self) {
     clear_event_tls_bus(self.id);
+  }
+  #[cold]
+  #[inline(never)]
+  fn warn_max_listeners(&self, event: &str, count: usize, max: usize, fiber: &Fiber) {
+    let warning = MaxListenersWarning { event: event.to_owned(), count, max, fiber_id: fiber.id(), fiber_name: fiber.name() };
+    if let Some(hook) = self.max_listeners_hook.load().as_deref() {
+      let _ = std::panic::catch_unwind(AssertUnwindSafe(|| (hook.0)(&warning)));
+    } else {
+      eprintln!("[cordis] max listeners ({max}) exceeded for event \"{}\" ({count} listeners, fiber #{} <{}>)", warning.event, warning.fiber_id, warning.fiber_name);
+    }
   }
   #[inline]
   fn is_tracing(&self) -> bool {
@@ -3956,6 +3995,12 @@ impl Context {
     pub fn set_event_trace_limit(&self, limit: usize) -> () => s.inner.root.events.set_trace_limit(limit);
     pub fn event_trace_report(&self) -> EventTraceReport => s.inner.root.events.build_trace_report(None, &s.inner.scope);
     pub fn clear_event_trace(&self) -> () => s.inner.root.events.clear_manual_trace();
+    pub fn max_listeners(&self) -> usize => s.inner.root.events.max_listeners.load(Ordering::Relaxed);
+    pub fn set_max_listeners(&self, max: usize) -> () => s.inner.root.events.max_listeners.store(max, Ordering::Relaxed);
+    pub fn clear_max_listeners_hook(&self) -> () => s.inner.root.events.max_listeners_hook.store(None);
+  }
+  pub fn set_max_listeners_hook<F: Fn(&MaxListenersWarning) + Send + Sync + 'static>(&self, hook: F) {
+    self.inner.root.events.max_listeners_hook.store(Some(Arc::new(MaxListenersHook(Box::new(hook)))));
   }
   pub fn on_error<F: Fn(&FiberErrorReport) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
     self.on_default::<ErrorEvent, _>(l)
@@ -4641,9 +4686,23 @@ impl Context {
       }
     }
     if entry.is_alive() {
+      let max = bus.max_listeners.load(Ordering::Relaxed);
       match spec.target {
-        HookTarget::Exact(name_hash, name) => bus.shard_hashed(name_hash).insert(name_hash, name, priority, Arc::clone(&entry), options.prepend),
-        HookTarget::Wild(wk) => bus.wildcards.insert(wk, priority, Arc::clone(&entry), options.prepend),
+        HookTarget::Exact(name_hash, name) => {
+          let count = bus.shard_hashed(name_hash).insert(name_hash, name, priority, Arc::clone(&entry), options.prepend, max != 0);
+          if max != 0 && count > max {
+            bus.warn_max_listeners(name, count, max, fiber);
+          }
+        }
+        HookTarget::Wild(wk) => {
+          let pattern = (max != 0).then(|| wk.pattern().to_owned());
+          let count = bus.wildcards.insert(wk, priority, Arc::clone(&entry), options.prepend, max != 0);
+          if let Some(p) = pattern
+            && count > max
+          {
+            bus.warn_max_listeners(&p, count, max, fiber);
+          }
+        }
       }
       std::sync::atomic::fence(Ordering::SeqCst);
       if !entry.is_alive() {

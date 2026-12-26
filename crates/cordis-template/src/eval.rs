@@ -5,7 +5,6 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use cordis_integrity::InlineMap;
 use cordis_ssr::TemplateValue;
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
@@ -122,11 +121,40 @@ impl VmBudget {
     self.charge_fuel(len.div_ceil(STR_CMP_CHUNK) as u64, sp)
   }
   #[inline]
+  pub(crate) fn charge_loop_batch(&mut self, max_count: usize, fuel: u64, alloc: usize, max_depth: usize, sp: SourceSpan) -> Result<usize, TemplateError> {
+    if max_count == 0 || self.depth.saturating_add(max_depth) > self.limits.max_depth || self.cancel_floor == u64::MAX {
+      return Ok(0);
+    }
+    let avail_iters = self.limits.max_loop_iterations.saturating_sub(self.loop_iterations);
+    if avail_iters == 0 {
+      return Ok(0);
+    }
+    let mut k = max_count.min(avail_iters);
+    if self.cancel.is_some() {
+      self.check_cancelled(sp)?;
+      k = k.min(16);
+    }
+    let avail_fuel = self.fuel_remaining.saturating_sub(self.cancel_floor);
+    if let Some(cap) = avail_fuel.checked_div(fuel) {
+      k = k.min(usize::try_from(cap).unwrap_or(usize::MAX));
+    }
+    let avail_alloc = self.limits.max_allocations.saturating_sub(self.allocations);
+    if let Some(cap) = avail_alloc.checked_div(alloc) {
+      k = k.min(cap);
+    }
+    if k > 0 {
+      self.loop_iterations += k;
+      self.fuel_remaining -= fuel.saturating_mul(k as u64);
+      self.allocations += alloc.saturating_mul(k);
+    }
+    Ok(k)
+  }
+  #[inline]
   pub(crate) fn has_batch_headroom(&self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
-    self.depth.saturating_add(max_depth) <= self.limits.max_depth
-      && self.allocations.saturating_add(alloc) <= self.limits.max_allocations
-      && self.cancel_floor != u64::MAX
-      && self.fuel_remaining.checked_sub(fuel).is_some_and(|next| next >= self.cancel_floor)
+    self.cancel_floor != u64::MAX
+      && self.depth.saturating_add(max_depth) <= self.limits.max_depth
+      && self.fuel_remaining.saturating_sub(self.cancel_floor) >= fuel
+      && self.limits.max_allocations.saturating_sub(self.allocations) >= alloc
   }
   #[inline]
   pub(crate) fn commit_batch_unchecked(&mut self, fuel: u64, alloc: usize) {
@@ -142,13 +170,14 @@ pub(crate) enum LocalSlots<'a> {
   Heap(Vec<Option<Cow<'a, TemplateValue>>>),
 }
 impl<'a> LocalSlots<'a> {
-  fn with_len(len: usize) -> Self {
+  fn with_len_budgeted(len: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
     if len == 0 {
-      Self::Empty
+      Ok(Self::Empty)
     } else if len <= 4 {
-      Self::Inline { slots: [const { None }; 4], len }
+      Ok(Self::Inline { slots: [const { None }; 4], len })
     } else {
-      Self::Heap(vec![None; len])
+      budget.charge_alloc(len.saturating_mul(std::mem::size_of::<usize>()), sp)?;
+      Ok(Self::Heap(vec![None; len]))
     }
   }
   #[inline]
@@ -282,7 +311,6 @@ pub(crate) enum Props<'a> {
   Single(&'a str, &'a TemplateValue),
   Slice(&'a [(&'a str, Cow<'a, TemplateValue>)]),
   Mapped(&'a MappedProps<'a>),
-  Inline(&'a InlineMap<&'a str, Cow<'a, TemplateValue>>),
 }
 impl<'a> Props<'a> {
   #[inline]
@@ -293,7 +321,6 @@ impl<'a> Props<'a> {
       Self::Single(k, v) => (*k == name).then_some(*v),
       Self::Slice(s) => s.iter().find(|&&(k, _)| k.len() == name.len() && k == name).map(|(_, v)| v.as_ref()),
       Self::Mapped(mp) => mp.prop_keys.iter().enumerate().find(|(_, (ko, kl, _))| *kl as usize == name.len() && mp.prog.pool_str(*ko, *kl) == name).and_then(|(i, _)| mp.vals.get(i).map(Cow::as_ref)),
-      Self::Inline(m) => m.get(name).map(Cow::as_ref),
     }
   }
   fn for_each_merged(&self, schema: Option<&'a PropSchema>, mut f: impl FnMut(&str, &TemplateValue) -> bool) {
@@ -302,7 +329,6 @@ impl<'a> Props<'a> {
       Self::Single(k, v) if f(k, v) => return,
       Self::Slice(s) if s.iter().any(|(k, v)| f(k, v.as_ref())) => return,
       Self::Mapped(mp) if mp.prop_keys.iter().zip(mp.vals).any(|(&(ko, kl, _), v)| f(mp.prog.pool_str(ko, kl), v.as_ref())) => return,
-      Self::Inline(m) if m.iter().any(|(k, v)| f(k, v.as_ref())) => return,
       _ => {}
     }
     if let Some(s) = schema {
@@ -390,7 +416,7 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
 pub(crate) fn run_frontmatter<'a>(
   prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget,
 ) -> Result<LocalSlots<'a>, TemplateError> {
-  let mut slots = LocalSlots::with_len(fm_slots as usize);
+  let mut slots = LocalSlots::with_len_budgeted(fm_slots as usize, budget, SourceSpan::default())?;
   for &(slot, prog_idx, sp_idx) in prog.fm_bindings() {
     let sp = prog.span(sp_idx);
     let env = EvalEnv { props, prop_schema, slots: SlotsView::Locals(slots.as_slice()) };
@@ -692,8 +718,14 @@ where
     budget.check_depth(max_depth as usize, sp)?;
     budget.charge_fuel(u64::from(static_fuel), sp)?;
   }
-  if max_stack <= 8 {
+  if max_stack <= 4 {
+    let mut stack: [FastVal<'a, 'e>; 4] = [const { FastVal::Null }; 4];
+    eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
+  } else if max_stack <= 8 {
     let mut stack: [FastVal<'a, 'e>; 8] = [const { FastVal::Null }; 8];
+    eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
+  } else if max_stack <= 16 {
+    let mut stack: [FastVal<'a, 'e>; 16] = [const { FastVal::Null }; 16];
     eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
   } else if max_stack <= 32 {
     let mut stack: [FastVal<'a, 'e>; 32] = [const { FastVal::Null }; 32];
@@ -812,6 +844,38 @@ where
         };
       }
       ExprInstr::Bin(op) => {
+        if top >= 2
+          && let (FastVal::Int(a), FastVal::Int(b)) = (&stack[top - 2], &stack[top - 1])
+        {
+          let (a, b) = (*a, *b);
+          stack[top - 2] = match op {
+            BinOp::Add => FastVal::Int(a.checked_add(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer addition overflow".into()), sp))?),
+            BinOp::Sub => FastVal::Int(a.checked_sub(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer subtraction overflow".into()), sp))?),
+            BinOp::Mul => FastVal::Int(a.checked_mul(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer multiplication overflow".into()), sp))?),
+            BinOp::Div => {
+              if b == 0 {
+                return Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp));
+              }
+              FastVal::Int(a.checked_div(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer division overflow".into()), sp))?)
+            }
+            BinOp::Mod => {
+              if b == 0 {
+                return Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp));
+              }
+              FastVal::Int(a.checked_rem(b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer modulo overflow".into()), sp))?)
+            }
+            BinOp::Lt => FastVal::Bool(a < b),
+            BinOp::Le => FastVal::Bool(a <= b),
+            BinOp::Gt => FastVal::Bool(a > b),
+            BinOp::Ge => FastVal::Bool(a >= b),
+            BinOp::Eq => FastVal::Bool(a == b),
+            BinOp::Ne => FastVal::Bool(a != b),
+            BinOp::Or | BinOp::And => unreachable!(),
+          };
+          top -= 1;
+          pc += 1;
+          continue;
+        }
         let r = stack_pop(stack, &mut top, sp)?;
         let slot = stack_top_mut(stack, top, sp)?;
         let l = std::mem::replace(slot, FastVal::Null);
@@ -923,6 +987,7 @@ where
               func(std::slice::from_ref(v.as_ref()))
             }
             _ => {
+              budget.charge_alloc(n, sp)?;
               let mut evaluated = Vec::with_capacity(n);
               for item in args_slice {
                 let v = std::mem::replace(item, FastVal::Null);

@@ -2029,3 +2029,63 @@ fn html5_unquoted_attr_quotes_preserve_trailing_attrs_and_foreign_breakouts() {
   let math_head_close = math_ann_out.find("</head>").expect("head close");
   assert!(robots_pos < math_head_close, "hoisted head must splice before </head> inside <annotation-xml data-x=a'b encoding=text/html>: {math_ann_out}");
 }
+
+#[test]
+fn escape_non_empty_buffers_multibyte_utf8_and_dense_dirty_payloads() {
+  // 1. Non-empty pre-populated buffers of varying sizes (small, <=192, >192)
+  for prefix in ["<p>", "x".repeat(64).as_str(), "y".repeat(256).as_str()] {
+    let dirty_text = "é<&>日本語&<🚀>—&";
+    let mut buf = String::from(prefix);
+    write_escaped_text(dirty_text, &mut buf);
+    assert_eq!(buf, format!("{prefix}é&lt;&amp;&gt;日本語&amp;&lt;🚀&gt;—&amp;"));
+
+    let dirty_attr = "café\"'&<>🚀\"'&";
+    let mut abuf = String::from(prefix);
+    write_escaped_attr(dirty_attr, &mut abuf);
+    assert_eq!(abuf, format!("{prefix}café&quot;&#39;&amp;&lt;&gt;🚀&quot;&#39;&amp;"));
+  }
+
+  // 2. Dense dirty inputs that expand 5x-6x beyond input length
+  let dense_text = "&<>".repeat(80);
+  let esc_t = escape_text(&dense_text);
+  assert_eq!(esc_t.as_ref(), "&amp;&lt;&gt;".repeat(80));
+  let mut tbuf = String::from("pre:");
+  write_escaped_text(&dense_text, &mut tbuf);
+  assert_eq!(tbuf, format!("pre:{}", "&amp;&lt;&gt;".repeat(80)));
+
+  let dense_attr = "\"'&<>".repeat(64);
+  let esc_a = escape_attr(&dense_attr);
+  assert_eq!(esc_a.as_ref(), "&quot;&#39;&amp;&lt;&gt;".repeat(64));
+  let mut abuf = String::from("pre:");
+  write_escaped_attr(&dense_attr, &mut abuf);
+  assert_eq!(abuf, format!("pre:{}", "&quot;&#39;&amp;&lt;&gt;".repeat(64)));
+
+  let dense_json = "<>&\u{2028}\u{2029}é🚀—".repeat(40);
+  let esc_j = escape_script_json(&dense_json);
+  assert_eq!(esc_j.as_ref(), r"\u003c\u003e\u0026\u2028\u2029é🚀—".repeat(40));
+}
+
+#[test]
+fn write_escaped_nonempty_large_utf8_and_root_attr_entity_preservation() {
+  use cordis_ssr::{body_attrs, html_attrs, write_escaped_attr, write_escaped_text};
+
+  // 1. Non-empty buffers and >192-byte UTF-8 payloads match escape_text / escape_attr exactly.
+  let long_utf8 = "Café — 日本語 & <tag attr=\"val\" 'single'> ".repeat(12);
+  assert!(long_utf8.len() > 192);
+  let mut text_buf = String::from("<p>prefix:");
+  write_escaped_text(&long_utf8, &mut text_buf);
+  assert_eq!(text_buf, format!("<p>prefix:{}", escape_text(&long_utf8)));
+
+  let mut attr_buf = String::from("<div data-x=\"prefix:");
+  write_escaped_attr(&long_utf8, &mut attr_buf);
+  assert_eq!(attr_buf, format!("<div data-x=\"prefix:{}", escape_attr(&long_utf8)));
+
+  // 2. Root tag attribute splicing preserves valid HTML named/numeric entities without double-escaping,
+  //    while still escaping raw '&' / quotes and blocking unsafe style/event/id attributes.
+  let raw_doc = raw(
+    r#"<!doctype html><html lang="en" data-copy="&copy; 2026 &mdash; A & B &nbsp; &#169; &#x2014; &amp;copy;" onclick="alert(1)" style="background:url(javascript:alert(1))"><head><title>E</title></head><body class="a&nbsp;b" title="Tom &amp; Jerry &copy;" id="cordis-s-0" style="color: red"><p>ok</p></body></html>"#,
+  );
+  let out = render_sync(fragment([raw_doc, html_attrs().attr("dir", "ltr"), body_attrs().attr("class", "extra").attr("data-ok", "1")]));
+  assert!(out.contains(r#"<html lang="en" data-copy="&copy; 2026 &mdash; A &amp; B &nbsp; &#169; &#x2014; &amp;copy;" dir="ltr">"#), "html entities/sanitization mismatch: {out}");
+  assert!(out.contains(r#"<body class="a&nbsp;b extra" title="Tom &amp; Jerry &copy;" style="color: red" data-ok="1">"#), "body entities/sanitization mismatch: {out}");
+}

@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 
 use cordis_core::lock;
-use cordis_integrity::{Blake3Hash, InlineMap};
+use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
   ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, find_byte, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr,
   is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, visit_sanitized_srcset_attr,
@@ -61,9 +61,6 @@ type ScopedByPath = HashMap<Arc<Path>, ScopeMap>;
 type FlatPaths = HashMap<Arc<str>, (Blake3Hash, Arc<Path>)>;
 type HashPathTable = HashMap<Blake3Hash, Option<Arc<Path>>>;
 type HashPathDelta = HashMap<Blake3Hash, Option<Option<Arc<Path>>>>;
-
-static EMPTY_BY_PATH: LazyLock<Arc<ScopedByPath>> = LazyLock::new(|| Arc::new(HashMap::new()));
-static EMPTY_FLAT_PATHS: LazyLock<Arc<FlatPaths>> = LazyLock::new(|| Arc::new(HashMap::new()));
 
 const HASH_PATH_DELTA_LIMIT: usize = 64;
 
@@ -121,6 +118,10 @@ impl HashPathMap {
   }
 }
 
+static EMPTY_BY_PATH: LazyLock<Arc<ScopedByPath>> = LazyLock::new(|| Arc::new(HashMap::new()));
+static EMPTY_HASH_PATH: LazyLock<Arc<HashPathTable>> = LazyLock::new(|| Arc::new(HashMap::new()));
+static EMPTY_FLAT_PATHS: LazyLock<Arc<FlatPaths>> = LazyLock::new(|| Arc::new(HashMap::new()));
+
 #[derive(Clone, Default)]
 pub(crate) struct ScopedComponents {
   root: Option<Arc<Path>>,
@@ -130,7 +131,7 @@ pub(crate) struct ScopedComponents {
 }
 impl ScopedComponents {
   pub(crate) fn with_root(root: Option<Arc<Path>>) -> Self {
-    Self { root, ..Default::default() }
+    Self { root, by_path: Arc::clone(&EMPTY_BY_PATH), hash_to_path: HashPathMap { base: Arc::clone(&EMPTY_HASH_PATH), delta: None }, flat_paths: Arc::clone(&EMPTY_FLAT_PATHS) }
   }
   pub(crate) fn from_parts(root: Option<Arc<Path>>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
     Self {
@@ -582,11 +583,81 @@ pub(crate) fn write_sanitized_attr_value(val: &str, kind: SanitizedAttrKind, out
   });
 }
 
+#[inline]
+fn try_write_fast_http_srcset(s: &str, buf: &mut String) -> bool {
+  let b = s.as_bytes();
+  let mut i = 0usize;
+  let mut needs_escape = false;
+  while i < b.len() {
+    while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+      i += 1;
+    }
+    if i >= b.len() {
+      break;
+    }
+    let tail = &b[i..];
+    if tail.starts_with(b"https://") {
+      i += 8;
+    } else if tail.starts_with(b"http://") {
+      i += 7;
+    } else {
+      return false;
+    }
+    while i < b.len() && !b[i].is_ascii_whitespace() {
+      let c = b[i];
+      if c <= 0x20 {
+        return false;
+      }
+      needs_escape |= matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'');
+      i += 1;
+    }
+    while i < b.len() && b[i] != b',' {
+      let c = b[i];
+      if c == b'(' {
+        return false;
+      }
+      needs_escape |= matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'');
+      i += 1;
+    }
+    if i < b.len() && b[i] == b',' {
+      i += 1;
+    }
+  }
+  if needs_escape {
+    write_escaped_attr(s, buf);
+  } else {
+    buf.push_str(s);
+  }
+  true
+}
+
 fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
   if s.is_empty() {
     return Ok(());
   }
   budget.charge_str_fuel(s.len(), sp)?;
+  if kind == SanitizedAttrKind::Url {
+    let b = s.as_bytes();
+    if (b.starts_with(b"https://") || b.starts_with(b"http://")) && !b.last().is_some_and(u8::is_ascii_whitespace) {
+      return write_charged(s.len(), precharged, false, budget, sp, out, |buf| write_escaped_attr(s, buf));
+    }
+  } else if kind == SanitizedAttrKind::Srcset {
+    let b = s.as_bytes();
+    if b.starts_with(b"https://") || b.starts_with(b"http://") {
+      if s.len() > precharged && s.len() - precharged > budget.remaining_alloc() {
+        return budget.charge_alloc(s.len() - precharged, sp);
+      }
+      let buf = &mut out.buf;
+      let before = buf.len();
+      if try_write_fast_http_srcset(s, buf) {
+        if let Err(e) = budget.charge_extra(buf.len() - before, precharged, sp) {
+          buf.truncate(before);
+          return Err(e);
+        }
+        return Ok(());
+      }
+    }
+  }
   let buf = &mut out.buf;
   let (before, mut credit) = (buf.len(), precharged);
   let res = visit_sanitized(kind, s, &mut |seg| {
@@ -727,6 +798,27 @@ fn write_guarded_i64(prefix_quote: &str, quote: char, n: i64, budget: &mut VmBud
 #[inline]
 fn write_guarded_str(prefix_quote: &str, quote: char, s: &str, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
   budget.charge_str_fuel(s.len(), sp)?;
+  let b = s.as_bytes();
+  if let (Some(&first), Some(&last)) = (b.first(), b.last())
+    && (0x21..=0x7E).contains(&first)
+    && (0x21..=0x7E).contains(&last)
+    && !matches!(first, b'c' | b'C' | b'$')
+  {
+    let mut has_non_alpha_us = false;
+    let mut needs_escape = false;
+    for &c in b {
+      has_non_alpha_us |= !c.is_ascii_alphabetic() && c != b'_';
+      needs_escape |= matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'');
+    }
+    if has_non_alpha_us && !needs_escape {
+      let total = prefix_quote.len().saturating_add(s.len()).saturating_add(quote.len_utf8());
+      budget.charge_alloc(total, sp)?;
+      out.buf.push_str(prefix_quote);
+      out.buf.push_str(s);
+      out.buf.push(quote);
+      return Ok(());
+    }
+  }
   if !is_blocked_fragment_id(s) {
     let min_len = prefix_quote.len().saturating_add(s.len()).saturating_add(quote.len_utf8());
     write_charged(min_len, 0, false, budget, sp, out, |buf| {
@@ -935,7 +1027,9 @@ fn promote_in_main(src: Option<&SegBuf>, start: SegPos, end: SegPos, dst: &mut S
       }
     };
   }
-  let mut buf = Vec::with_capacity(last - first + 1);
+  let count = last - first + 1;
+  budget.charge_alloc(count.saturating_mul(std::mem::size_of::<Seg>()), SourceSpan::default())?;
+  let mut buf = Vec::with_capacity(count);
   for idx in first..=last {
     if let Some(seg) = take_seg_item(src.unwrap_or(dst), idx, start, end, budget, allow_async)? {
       buf.push(seg);
@@ -1018,11 +1112,28 @@ impl<'a> SlotScope<'a> {
   }
 }
 
+#[inline(never)]
+fn append_self_range(buf: &mut String, start: usize, end: usize) {
+  let len = end - start;
+  buf.reserve(len);
+  let mut pos = start;
+  let mut chunk_buf = [0u8; 4096];
+  while pos < end {
+    let avail = (end - pos).min(chunk_buf.len());
+    let cut = if pos + avail < end { buf.floor_char_boundary(pos + avail) - pos } else { avail };
+    let cut = if cut == 0 { buf[pos..].chars().next().map_or(0, char::len_utf8) } else { cut };
+    chunk_buf[..cut].copy_from_slice(&buf.as_bytes()[pos..pos + cut]);
+    if let Ok(s) = std::str::from_utf8(&chunk_buf[..cut]) {
+      buf.push_str(s);
+    }
+    pos += cut;
+  }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct EvalScope<'a> {
   pub(crate) scoped_components: Option<&'a ScopedComponents>,
   pub(crate) resolved_plan: Option<&'a ResolvedPlan>,
-  pub(crate) max_output_bytes: Option<usize>,
   pub(crate) cancel: Option<&'a Arc<AtomicBool>>,
 }
 
@@ -1032,25 +1143,15 @@ pub(crate) struct EvalCtx<'a> {
   hosts: &'a HostRegistry,
   limits: VmLimits,
   max_component_depth: usize,
+  max_output_bytes: Option<usize>,
   async_slots: Option<&'a HashMap<String, AsyncSlotProducer>>,
   scoped_components: Option<&'a ScopedComponents>,
   resolved_plan: Option<&'a ResolvedPlan>,
-  max_output_bytes: Option<usize>,
   cancel: Option<&'a Arc<AtomicBool>>,
 }
 impl<'a> EvalCtx<'a> {
-  pub(crate) fn new(components: &'a ComponentLibrary, hosts: &'a HostRegistry, limits: VmLimits, max_component_depth: usize, scope: EvalScope<'a>) -> Self {
-    Self {
-      components,
-      hosts,
-      limits,
-      max_component_depth,
-      async_slots: None,
-      scoped_components: scope.scoped_components,
-      resolved_plan: scope.resolved_plan,
-      max_output_bytes: scope.max_output_bytes,
-      cancel: scope.cancel,
-    }
+  pub(crate) fn new(components: &'a ComponentLibrary, hosts: &'a HostRegistry, limits: VmLimits, max_component_depth: usize, max_output_bytes: Option<usize>, scope: EvalScope<'a>) -> Self {
+    Self { components, hosts, limits, max_component_depth, max_output_bytes, async_slots: None, scoped_components: scope.scoped_components, resolved_plan: scope.resolved_plan, cancel: scope.cancel }
   }
   fn from_render_context(ctx: &'a RenderContext) -> Self {
     Self {
@@ -1058,10 +1159,10 @@ impl<'a> EvalCtx<'a> {
       hosts: &ctx.hosts,
       limits: ctx.limits,
       max_component_depth: ctx.max_component_depth,
+      max_output_bytes: ctx.options.max_output_bytes,
       async_slots: Some(&ctx.async_slots),
       scoped_components: ctx.scoped_components.as_deref(),
       resolved_plan: None,
-      max_output_bytes: ctx.options.max_output_bytes,
       cancel: ctx.cancel.as_ref(),
     }
   }
@@ -1215,7 +1316,28 @@ impl<'a> Eval<'a> {
     let batch_bytes = body_static_bytes as usize;
     let batch_depth = usize::from(body_max_depth);
     self.with_op_depth(sp, |e| {
-      for (i, elem) in slice.iter().enumerate() {
+      let mut i = 0usize;
+      while i < slice.len() {
+        if can_batch {
+          let chunk = e.budget.charge_loop_batch((slice.len() - i).min(64), batch_fuel, batch_bytes, batch_depth, sp)?;
+          if chunk > 0 {
+            for elem in &slice[i..i + chunk] {
+              let s = table.as_mut_slice();
+              if let Some(idx_slot) = index_slot
+                && let Some(c) = s.get_mut(idx_slot as usize)
+              {
+                *c = SlotVal::Int(i as i64);
+              }
+              if let Some(c) = s.get_mut(item_idx) {
+                *c = SlotVal::Ref(elem);
+              }
+              let iter_env = frame.env.rebind_table(table.as_slice());
+              e.exec_range::<true>(body_start, body_end, EvalFrame { env: &iter_env, ..frame }, out)?;
+              i += 1;
+            }
+            continue;
+          }
+        }
         e.budget.charge_loop_iteration(sp)?;
         let s = table.as_mut_slice();
         if let Some(idx_slot) = index_slot
@@ -1224,15 +1346,11 @@ impl<'a> Eval<'a> {
           *c = SlotVal::Int(i as i64);
         }
         if let Some(c) = s.get_mut(item_idx) {
-          *c = SlotVal::Ref(elem);
+          *c = SlotVal::Ref(&slice[i]);
         }
         let iter_env = frame.env.rebind_table(table.as_slice());
-        if can_batch && e.budget.has_batch_headroom(batch_fuel, batch_bytes, batch_depth) {
-          e.budget.commit_batch_unchecked(batch_fuel, batch_bytes);
-          e.exec_range::<true>(body_start, body_end, EvalFrame { env: &iter_env, ..frame }, out)?;
-        } else {
-          e.exec_range::<false>(body_start, body_end, EvalFrame { env: &iter_env, ..frame }, out)?;
-        }
+        e.exec_range::<false>(body_start, body_end, EvalFrame { env: &iter_env, ..frame }, out)?;
+        i += 1;
       }
       Ok(())
     })
@@ -1547,9 +1665,7 @@ impl<'a> Eval<'a> {
                   let len = end.1 - start.1;
                   if len > 0 {
                     self.budget.charge_alloc(len, SourceSpan::default())?;
-                    self.scratch.buf.clear();
-                    self.scratch.buf.push_str(&out.out.buf[start.1..end.1]);
-                    out.out.buf.push_str(&self.scratch.buf);
+                    append_self_range(&mut out.out.buf, start.1, end.1);
                   }
                 } else {
                   let next = promote_in_main(out.main_ref, start, end, out.out, self.budget, self.allow_async)?;
@@ -1785,7 +1901,7 @@ impl<'a> Eval<'a> {
           return self.eval_child(target, Props::Mapped(&mp), slot_scope, out);
         }
         _ => {
-          self.budget.charge_alloc(props.len(), SourceSpan::default())?;
+          self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<Cow<'_, TemplateValue>>()), SourceSpan::default())?;
           let mut vals = Vec::with_capacity(props.len());
           for (_, _, v) in props {
             vals.push(self.resolve_fast_prop_arg(eval_ctx.prog, v, eval_ctx.env, eval_ctx.slot_slice)?);
@@ -1822,7 +1938,7 @@ impl<'a> Eval<'a> {
           return self.eval_child(target, Props::Slice(&entries[..props.len()]), slot_scope, out);
         }
         _ => {
-          self.budget.charge_alloc(props.len(), SourceSpan::default())?;
+          self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<(&str, Cow<'_, TemplateValue>)>()), SourceSpan::default())?;
           let mut entries = Vec::with_capacity(props.len());
           for (ko, kl, v) in props {
             let k = eval_ctx.prog.pool_str(*ko, *kl);
@@ -1833,13 +1949,34 @@ impl<'a> Eval<'a> {
         }
       }
     }
-    let mut cp: InlineMap<&str, Cow<'_, TemplateValue>> = InlineMap::new();
-    for (ko, kl, v) in props {
-      let k = eval_ctx.prog.pool_str(*ko, *kl);
-      let val = self.resolve_fast_prop_arg(eval_ctx.prog, v, eval_ctx.env, eval_ctx.slot_slice)?;
-      cp.insert(k, val);
+    if props.len() <= 8 {
+      let mut pairs: [(&str, Cow<'_, TemplateValue>); 8] = [const { ("", Cow::Borrowed(&TemplateValue::Null)) }; 8];
+      let mut len = 0usize;
+      for (ko, kl, v) in props {
+        let k = eval_ctx.prog.pool_str(*ko, *kl);
+        let val = self.resolve_fast_prop_arg(eval_ctx.prog, v, eval_ctx.env, eval_ctx.slot_slice)?;
+        if let Some((_, slot)) = pairs[..len].iter_mut().find(|(ek, _)| *ek == k) {
+          *slot = val;
+        } else {
+          pairs[len] = (k, val);
+          len += 1;
+        }
+      }
+      self.eval_child(target, Props::Slice(&pairs[..len]), slot_scope, out)
+    } else {
+      self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<(&str, Cow<'_, TemplateValue>)>()), SourceSpan::default())?;
+      let mut pairs: Vec<(&str, Cow<'_, TemplateValue>)> = Vec::with_capacity(props.len());
+      for (ko, kl, v) in props {
+        let k = eval_ctx.prog.pool_str(*ko, *kl);
+        let val = self.resolve_fast_prop_arg(eval_ctx.prog, v, eval_ctx.env, eval_ctx.slot_slice)?;
+        if let Some((_, slot)) = pairs.iter_mut().find(|(ek, _)| *ek == k) {
+          *slot = val;
+        } else {
+          pairs.push((k, val));
+        }
+      }
+      self.eval_child(target, Props::Slice(&pairs), slot_scope, out)
     }
-    self.eval_child(target, Props::Inline(&cp), slot_scope, out)
   }
 }
 
@@ -1980,7 +2117,12 @@ impl Stream for TemplateStream {
           this.finish();
           Poll::Ready(Some(Err(err)))
         }
-        Ok(Poll::Ready(Some(r))) => Poll::Ready(Some(r.map_err(|e| map_ssr_err_with_slot(e, this.slot_errors.as_ref())))),
+        Ok(Poll::Ready(Some(Ok(chunk)))) => Poll::Ready(Some(Ok(chunk))),
+        Ok(Poll::Ready(Some(Err(e)))) => {
+          let err = map_ssr_err_with_slot(e, this.slot_errors.as_ref());
+          this.finish();
+          Poll::Ready(Some(Err(err)))
+        }
         Ok(Poll::Ready(None)) => {
           this.finish();
           Poll::Ready(None)
@@ -2000,8 +2142,7 @@ fn map_ssr_err_with_slot(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> T
 }
 
 fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
-  let cap = tpl.estimated_size.min(ctx.limits.max_allocations);
-  let cap = ctx.max_output_bytes.map_or(cap, |m| cap.min(m));
+  let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
   let (mut seg_buf, mut budget) = (SegBuf::with_capacity(cap), VmBudget::new(ctx.limits).with_cancel_flag(ctx.cancel.map(Arc::clone)));
   let root_path = ctx.scoped_components.and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get_path(&tpl.hash)));
   let root_plan = ctx.resolved_plan.filter(|p| !p.nodes.is_empty()).map(|_| 0u32);
@@ -2057,6 +2198,9 @@ async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, S
 async fn poll_single_async_slot(prod: AsyncSlotProducer, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions) -> Result<String, TemplateError> {
   if is_cancelled(cancel) {
     return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
+  }
+  if opts.render_timeout.is_some_and(|d| d.is_zero()) {
+    return Err(TemplateError::Render("suspense boundary timed out".into()));
   }
   let mut fut = prod();
   let first = std::future::poll_fn(|cx| match poll_cancellable(cancel, None, || fut.as_mut().poll(cx)) {
@@ -2117,6 +2261,11 @@ pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<Stri
         Seg::Shared(s) => total_static = total_static.saturating_add(s.len()),
         Seg::Pending(..) => pending_idx = i,
       }
+    }
+    if let Some(max) = ctx.options.max_output_bytes
+      && total_static > max
+    {
+      return Err(TemplateError::Render(SsrError::Limit(format!("output exceeded max_output_bytes ({max})")).to_string()));
     }
     let mut segs = segs;
     let slot_html = if let Seg::Pending(fb, prod) = std::mem::replace(&mut segs[pending_idx], Seg::Ready(String::new())) {

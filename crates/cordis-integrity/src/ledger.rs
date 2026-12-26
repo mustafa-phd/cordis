@@ -16,7 +16,7 @@ use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash_postcard};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use crate::tile::{
   MAX_TILE_LEVEL, MemoryLevels, MerkleTileStore, ProofTileCache, TILE_WIDTH, TileWrite, build_consistency_subproof_with, build_inclusion_path_with, format_tile_path, merkle_complete_root,
-  tile_complete_subtree_hash, tile_merkle_root, tile_subtree_hash_with,
+  tile_complete_subtree_hash, tile_coords, tile_merkle_root, tile_subtree_hash_with,
 };
 
 pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
@@ -254,28 +254,12 @@ impl LedgerTileStore {
   }
 
   fn complete_subtree_hash(&self, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
-    let level = (height / 8) as u8;
-    if level > MAX_TILE_LEVEL {
+    let Some((level, tile_idx, off, count, width)) = tile_coords(tree_size, lo, height) else {
       return Ok(None);
-    }
-    let rem_h = height % 8;
-    let count = 1usize << rem_h;
-    let shift = 8 * u32::from(level);
-    let global_idx = lo >> shift;
-    let tile_idx = global_idx >> 8;
-    let off = (global_idx & 0xFF) as usize;
-    let level_total = tree_size >> shift;
-    let tile_start = tile_idx << 8;
-    if tile_start >= level_total {
-      return Ok(None);
-    }
-    let width = (level_total - tile_start).min(TILE_WIDTH as u64) as usize;
-    if off + count > width {
-      return Ok(None);
-    }
+    };
     match self {
       Self::None => Ok(None),
-      Self::Memory(levels) => Ok(levels.read_slice(level, tile_idx, width).map(|slice| merkle_complete_root(&slice[off..off + count]))),
+      Self::Memory(levels) => Ok(levels.complete_subtree_hash(level, tile_idx, off, height % 8, width)),
       Self::External { store, active } => {
         if let Some(Some(at)) = active.get(usize::from(level))
           && at.index == tile_idx
@@ -358,7 +342,7 @@ impl IntegrityLedger {
   pub fn with_max_entries(max_entries: usize) -> Self {
     Self::with_limits(LedgerLimits { max_entries: max_entries.clamp(1, DEFAULT_LEDGER_MAX_ENTRIES), ..LedgerLimits::default() })
   }
-  pub fn with_limits(limits: LedgerLimits) -> Self {
+  fn with_limits_and_tiles(limits: LedgerLimits, tiles: LedgerTileStore) -> Self {
     Self {
       entries: VecDeque::new(),
       limits: limits.normalized(),
@@ -366,35 +350,20 @@ impl IntegrityLedger {
       anchor_prev_hash: Blake3Hash::ZERO,
       frontier: MerkleFrontier::new(),
       evicted_frontier: MerkleFrontier::new(),
-      tiles: LedgerTileStore::None,
+      tiles,
       verified: AtomicBool::new(true),
     }
+  }
+  pub fn with_limits(limits: LedgerLimits) -> Self {
+    Self::with_limits_and_tiles(limits, LedgerTileStore::None)
   }
   /// Creates an empty ledger with an explicit opt-in in-memory Merkle tile store for historical proofs.
   pub fn with_memory_tile_store(limits: LedgerLimits) -> Self {
-    Self {
-      entries: VecDeque::new(),
-      limits: limits.normalized(),
-      evicted_count: 0,
-      anchor_prev_hash: Blake3Hash::ZERO,
-      frontier: MerkleFrontier::new(),
-      evicted_frontier: MerkleFrontier::new(),
-      tiles: LedgerTileStore::Memory(Box::default()),
-      verified: AtomicBool::new(true),
-    }
+    Self::with_limits_and_tiles(limits, LedgerTileStore::Memory(Box::default()))
   }
   /// Creates an empty ledger backed by a pluggable [`MerkleTileStore`] (such as `PosixTileStore`).
   pub fn with_tile_store(limits: LedgerLimits, store: Arc<dyn MerkleTileStore>) -> Self {
-    Self {
-      entries: VecDeque::new(),
-      limits: limits.normalized(),
-      evicted_count: 0,
-      anchor_prev_hash: Blake3Hash::ZERO,
-      frontier: MerkleFrontier::new(),
-      evicted_frontier: MerkleFrontier::new(),
-      tiles: LedgerTileStore::External { store, active: Vec::new() },
-      verified: AtomicBool::new(true),
-    }
+    Self::with_limits_and_tiles(limits, LedgerTileStore::External { store, active: Vec::new() })
   }
   /// Attaches an existing [`MerkleTileStore`] (e.g. a persisted `PosixTileStore`) after deserialization,
   /// verifying that the store's Merkle root at `self.total_count()` matches `self.merkle_root()`.

@@ -1766,3 +1766,150 @@ fn vm_allocation_budget_enforced_for_fastval_str_and_makelist() {
   let err = render_to_string(&list_tpl, &HashMap::new(), &list_ctx).expect_err("MakeList should exceed tight alloc budget");
   assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. }), "expected AllocationLimitExceeded, got {err:?}");
 }
+
+#[test]
+fn vm_value_conversions_and_preallocations_enforce_allocation_budget() {
+  // 1. Frontmatter string literal conversion (FastVal::Str -> into_long_cow) charges allocation budget
+  let big_lit = "x".repeat(256);
+  let fm_tpl = compile(&format!("---\nconst s = \"{big_lit}\";\n---\n{{s}}"));
+  let mut tight = RenderContext::new();
+  tight.limits = VmLimits { max_allocations: 100, ..VmLimits::default() };
+  let err = render_to_string(&fm_tpl, &HashMap::new(), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 100 }, .. }), "frontmatter str literal must charge budget, got {err:?}");
+
+  // 2. Component prop string literal conversion (into_cow_budgeted) charges allocation budget
+  let mut comp_ctx = ctx_with_components([("Echo", "{props.msg}")]);
+  comp_ctx.limits = VmLimits { max_allocations: 100, ..VmLimits::default() };
+  let prop_tpl = compile(&format!(r#"<Echo msg={{true ? "{big_lit}" : ""}} />"#));
+  let err = render_to_string(&prop_tpl, &HashMap::new(), &comp_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 100 }, .. }), "component prop str conversion must charge budget, got {err:?}");
+
+  // 3. MakeList pre-allocation budget check before Vec::with_capacity
+  let list_items = (0..64).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+  let list_tpl = compile(&format!("{{[{list_items}].length}}"));
+  let mut list_ctx = RenderContext::new();
+  list_ctx.limits = VmLimits { max_allocations: 32, ..VmLimits::default() };
+  let err = render_to_string(&list_tpl, &HashMap::new(), &list_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 32 }, .. }), "MakeList must charge pre-allocation budget, got {err:?}");
+
+  // 4. Host call Slice/Ref multi-arg pre-allocation check
+  let mut hosts = HostRegistry::new();
+  hosts.insert("cnt_slice".into(), HostEntry::Slice(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64)))));
+  hosts.insert("cnt_ref".into(), HostEntry::Ref(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64)))));
+  let mut host_ctx = RenderContext::new();
+  host_ctx.hosts = Arc::new(hosts);
+  host_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let args_20 = (0..20).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+  for fn_name in ["cnt_slice", "cnt_ref"] {
+    let tpl = compile(&format!("{{{fn_name}({args_20})}}"));
+    let err = render_to_string(&tpl, &HashMap::new(), &host_ctx).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }), "{fn_name} must charge arg buffer budget, got {err:?}");
+  }
+
+  // 5. Multi-slot SlotScope heap allocation charges budget
+  let mut slot_ctx = ctx_with_components([("Box", r#"<slot name="a"/><slot name="b"/>"#)]);
+  slot_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let slot_tpl = compile(r#"<Box><span slot="a">1</span><span slot="b">2</span></Box>"#);
+  let err = render_to_string(&slot_tpl, &HashMap::new(), &slot_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }), "multi-slot SlotScope must charge budget, got {err:?}");
+}
+
+#[test]
+fn compiler_enforces_expr_node_and_stack_limits_and_linear_scopes() {
+  use std::fmt::Write as _;
+  let compiler = TemplateCompiler::new();
+
+  // 1. MAX_EXPR_STACK (2,048) rejected at compile time on small (< 1 MiB) input
+  let wide_list = format!("{{[{}]}}", (0..2050).map(|_| "0").collect::<Vec<_>>().join(","));
+  assert!(wide_list.len() < 16 * 1024);
+  let err = compiler.compile(&wide_list).unwrap_err();
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected parse error for > MAX_EXPR_STACK list, got {err:?}");
+
+  // 2. MAX_EXPR_NODES (65,536) rejected at compile time on < 1 MiB input
+  let mut many_exprs = String::with_capacity(200_000);
+  for _ in 0..65_540 {
+    many_exprs.push_str("{0}");
+  }
+  assert!(many_exprs.len() < 512 * 1024);
+  let err = compiler.compile(&many_exprs).unwrap_err();
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected parse error for > MAX_EXPR_NODES template, got {err:?}");
+
+  // 3. Large frontmatter scope (500 bindings) compiles in O(N), round-trips postcard, and evaluates accurately
+  let mut fm = String::from("---\nconst v0 = 1;\n");
+  for i in 1..500 {
+    let _ = writeln!(fm, "const v{i} = v{} + 1;", i - 1);
+  }
+  fm.push_str("---\n{v499}");
+  let tpl = compiler.compile(&fm).unwrap();
+  let decoded = CompiledTemplate::from_postcard(&tpl.to_postcard().unwrap()).unwrap();
+  assert_eq!(render_to_string(&decoded, &HashMap::new(), &RenderContext::new()).unwrap(), "500");
+}
+
+#[test]
+fn buffered_render_to_string_enforces_max_output_bytes() {
+  let tpl = compile("<p>{msg}</p>");
+  let mut ctx = RenderContext::new();
+  ctx.options.max_output_bytes = Some(16);
+
+  let ok = render_to_string(&tpl, &props([("msg", "hello".into())]), &ctx).unwrap();
+  assert_eq!(ok, "<p>hello</p>");
+
+  let err = render_to_string(&tpl, &props([("msg", "0123456789abcdef".into())]), &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected max_output_bytes error, got {err:?}");
+}
+
+#[test]
+fn render_to_string_async_single_slot_timeout_outside_tokio_runtime_does_not_panic() {
+  struct YieldOnce(bool);
+  impl std::future::Future for YieldOnce {
+    type Output = Result<String, TemplateError>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      if !self.0 {
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      } else {
+        Poll::Ready(Ok("<span>resolved</span>".to_owned()))
+      }
+    }
+  }
+
+  assert!(tokio::runtime::Handle::try_current().is_err(), "test must execute outside a Tokio runtime");
+  let opts =
+    cordis_ssr::RenderOptions { boundary_timeout: Some(std::time::Duration::from_millis(50)), render_timeout: Some(std::time::Duration::from_millis(100)), ..cordis_ssr::RenderOptions::default() };
+  let ctx = RenderContext::new().with_options(opts).with_async_slot("s", || YieldOnce(false));
+  let tpl = compile("<div><slot name=\"s\" /></div>");
+  let empty_props = HashMap::new();
+
+  let mut fut = std::pin::pin!(render_to_string_async(&tpl, &empty_props, &ctx));
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut result = None;
+  for _ in 0..16 {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      result = Some(out);
+      break;
+    }
+  }
+  assert_eq!(result.expect("future should complete without a Tokio runtime").unwrap(), "<div><span>resolved</span></div>");
+}
+
+#[tokio::test(start_paused = true)]
+async fn render_to_string_async_single_slot_failure_and_timeout_emit_default_fallback() {
+  let no_fb_tpl = compile("<main><slot name=\"s\" /></main>");
+  let empty_fb_tpl = compile("<main><slot name=\"s\"></slot></main>");
+  let inline_fb_tpl = compile("<main><slot name=\"s\"><em>local</em></slot></main>");
+  let expected_default = format!("<main>{}</main>", cordis_ssr::FALLBACK);
+
+  // 1. Single-slot error without inline fallback emits cordis_ssr::FALLBACK
+  let fail_ctx = RenderContext::new().with_async_slot("s", || async { Err(TemplateError::Render("slot failed".into())) });
+  assert_eq!(render_to_string_async(&no_fb_tpl, &HashMap::new(), &fail_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&empty_fb_tpl, &HashMap::new(), &fail_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&inline_fb_tpl, &HashMap::new(), &fail_ctx).await.unwrap(), "<main><em>local</em></main>");
+
+  // 2. Single-slot timeout without inline fallback emits cordis_ssr::FALLBACK
+  let timeout_opts = cordis_ssr::RenderOptions { boundary_timeout: Some(std::time::Duration::from_millis(50)), ..cordis_ssr::RenderOptions::default() };
+  let timeout_ctx = RenderContext::new().with_options(timeout_opts).with_async_slot("s", std::future::pending::<Result<String, TemplateError>>);
+  assert_eq!(render_to_string_async(&no_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&empty_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&inline_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), "<main><em>local</em></main>");
+}

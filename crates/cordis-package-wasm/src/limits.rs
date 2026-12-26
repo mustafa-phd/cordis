@@ -81,6 +81,9 @@ mod native {
   pub const DEFAULT_EPOCH_DEADLINE: u64 = 100;
   pub const DEFAULT_MAX_CALL_DURATION: Duration = Duration::from_secs(30);
   pub const DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000;
+  pub const DEFAULT_MINIMAL_MAX_WASI_HTTP_HOST_BYTES: usize = 4 * 1024 * 1024;
+  pub const DEFAULT_STANDARD_MAX_WASI_HTTP_HOST_BYTES: usize = 16 * 1024 * 1024;
+  pub const DEFAULT_POLYGLOT_MAX_WASI_HTTP_HOST_BYTES: usize = 32 * 1024 * 1024;
   pub const DEFAULT_MINIMAL_MAX_HOST_CALLS: u32 = 256;
   pub const DEFAULT_STANDARD_MAX_HOST_CALLS: u32 = 1_024;
   pub const DEFAULT_POLYGLOT_MAX_HOST_CALLS: u32 = 4_096;
@@ -114,6 +117,7 @@ mod native {
     pub max_outbound_http_timeout_ms: u64,
     pub max_open_http_streams: usize,
     pub max_inbound_stream_bytes: usize,
+    pub max_wasi_http_host_bytes: usize,
     pub max_wasi_resources: usize,
     pub event_queue_capacity: usize,
     pub max_cached_components: usize,
@@ -148,12 +152,36 @@ mod native {
   }
   impl WasmResourceLimits {
     pub fn from_profile(profile: WasmResourceProfile) -> Self {
-      let (mem, stack, module, elems, inst, tbls, mems, init_f, run_f, host_calls) = match profile {
-        WasmResourceProfile::Minimal => {
-          (16 << 20, DEFAULT_MAX_WASM_STACK_BYTES, DEFAULT_MAX_WASM_MODULE_BYTES, 10_000, 10, 10, 2, Some(10_000_000), Some(10_000_000), Some(DEFAULT_MINIMAL_MAX_HOST_CALLS))
+      let (mem, stack, module, elems, inst, tbls, mems, init_f, run_f, host_calls, wasi_http_host_bytes) = match profile {
+        WasmResourceProfile::Minimal => (
+          16 << 20,
+          DEFAULT_MAX_WASM_STACK_BYTES,
+          DEFAULT_MAX_WASM_MODULE_BYTES,
+          10_000,
+          10,
+          10,
+          2,
+          Some(10_000_000),
+          Some(10_000_000),
+          Some(DEFAULT_MINIMAL_MAX_HOST_CALLS),
+          DEFAULT_MINIMAL_MAX_WASI_HTTP_HOST_BYTES,
+        ),
+        WasmResourceProfile::Standard => {
+          (64 << 20, 1 << 20, DEFAULT_MAX_WASM_MODULE_BYTES, 50_000, 32, 32, 4, Some(100_000_000), Some(10_000_000), Some(DEFAULT_STANDARD_MAX_HOST_CALLS), DEFAULT_STANDARD_MAX_WASI_HTTP_HOST_BYTES)
         }
-        WasmResourceProfile::Standard => (64 << 20, 1 << 20, DEFAULT_MAX_WASM_MODULE_BYTES, 50_000, 32, 32, 4, Some(100_000_000), Some(10_000_000), Some(DEFAULT_STANDARD_MAX_HOST_CALLS)),
-        WasmResourceProfile::Polyglot => (256 << 20, 2 << 20, POLYGLOT_MAX_WASM_MODULE_BYTES, 200_000, 64, 64, 8, Some(500_000_000), Some(25_000_000), Some(DEFAULT_POLYGLOT_MAX_HOST_CALLS)),
+        WasmResourceProfile::Polyglot => (
+          256 << 20,
+          2 << 20,
+          POLYGLOT_MAX_WASM_MODULE_BYTES,
+          200_000,
+          64,
+          64,
+          8,
+          Some(500_000_000),
+          Some(25_000_000),
+          Some(DEFAULT_POLYGLOT_MAX_HOST_CALLS),
+          DEFAULT_POLYGLOT_MAX_WASI_HTTP_HOST_BYTES,
+        ),
       };
       Self {
         max_memory_bytes: mem,
@@ -182,6 +210,7 @@ mod native {
         max_outbound_http_timeout_ms: DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS,
         max_open_http_streams: DEFAULT_MAX_OPEN_HTTP_STREAMS,
         max_inbound_stream_bytes: DEFAULT_MAX_INBOUND_STREAM_BYTES,
+        max_wasi_http_host_bytes: wasi_http_host_bytes,
         max_wasi_resources: DEFAULT_MAX_WASI_RESOURCES,
         event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
         max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
@@ -223,6 +252,7 @@ mod native {
         (self.max_invocations_per_instance == Some(0), "max_invocations_per_instance"),
         (self.max_idle_memory_bytes == Some(0), "max_idle_memory_bytes"),
         (self.idle_ttl == Some(Duration::ZERO), "idle_ttl"),
+        (self.max_wasi_http_host_bytes == 0, "max_wasi_http_host_bytes"),
       ] {
         if bad {
           return Err(WasmHostError::InvalidManifest(format!("{name} must be greater than zero")));
@@ -256,7 +286,8 @@ mod native {
       cf!(
         min
         max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_provided_services,
-        max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, max_inbound_stream_bytes, max_wasi_resources,
+        max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, max_inbound_stream_bytes, max_wasi_http_host_bytes,
+        max_wasi_resources,
         event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories,
       );
       cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock, enable_compilation_cache);

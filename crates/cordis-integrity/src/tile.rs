@@ -1,6 +1,5 @@
 //! C2SP `tlog-tiles` height-8 Merkle tile storage (`MemoryTileStore` and `PosixTileStore`).
 
-use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashSet;
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,6 +16,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::IntegrityError;
+use crate::fxhash::FxHashMap;
 use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash};
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_node_hash};
 
@@ -95,6 +95,9 @@ pub(crate) fn merkle_complete_root(hashes: &[Blake3Hash]) -> Blake3Hash {
   if hashes.len() == 1 {
     return hashes[0];
   }
+  if hashes.len() == 2 {
+    return merkle_node_hash(&hashes[0], &hashes[1]);
+  }
   let mut buf = [Blake3Hash::ZERO; TILE_WIDTH / 2];
   let mut n = hashes.len() / 2;
   for (dst, pair) in buf[..n].iter_mut().zip(hashes.as_chunks::<2>().0) {
@@ -161,7 +164,21 @@ fn coalesce_tile_batch<'a>(batch: &[TileWrite<'a>]) -> Result<Vec<TileWrite<'a>>
     return Ok(vec![batch[0]]);
   }
   let mut coalesced: Vec<TileWrite<'a>> = Vec::with_capacity(batch.len());
-  let mut seen: HashMap<(u8, u64), usize> = HashMap::with_capacity(batch.len());
+  if batch.len() <= 16 {
+    for &tile in batch {
+      validate_tile_coords(tile.level, tile.hashes.len())?;
+      if let Some(existing) = coalesced.iter_mut().find(|e| e.level == tile.level && e.index == tile.index) {
+        check_tile_prefix_compatible(tile.level, tile.index, existing.hashes, tile.hashes)?;
+        if tile.hashes.len() > existing.hashes.len() {
+          *existing = tile;
+        }
+      } else {
+        coalesced.push(tile);
+      }
+    }
+    return Ok(coalesced);
+  }
+  let mut seen: FxHashMap<(u8, u64), usize> = FxHashMap::with_capacity_and_hasher(batch.len(), Default::default());
   for &tile in batch {
     validate_tile_coords(tile.level, tile.hashes.len())?;
     if let Some(&pos) = seen.get(&(tile.level, tile.index)) {
@@ -178,9 +195,35 @@ fn coalesce_tile_batch<'a>(batch: &[TileWrite<'a>]) -> Result<Vec<TileWrite<'a>>
   Ok(coalesced)
 }
 
+/// Builds the 1-indexed complete binary tree of interior nodes for a full 256-hash tile.
+/// `tree[1]` is the tile root, and `tree[(TILE_WIDTH >> h) + (off >> h)]` is the root of
+/// `leaves[off..off + (1 << h)]` for `h in 1..=TILE_HEIGHT`.
+fn build_complete_tile_tree(leaves: &[Blake3Hash]) -> Vec<Blake3Hash> {
+  let mut tree = vec![Blake3Hash::ZERO; TILE_WIDTH];
+  for (dst, pair) in tree[TILE_WIDTH / 2..].iter_mut().zip(leaves.as_chunks::<2>().0) {
+    *dst = merkle_node_hash(&pair[0], &pair[1]);
+  }
+  for i in (1..TILE_WIDTH / 2).rev() {
+    tree[i] = merkle_node_hash(&tree[2 * i], &tree[2 * i + 1]);
+  }
+  tree
+}
+
+#[derive(Debug, Clone)]
+struct MemoryTile {
+  hashes: Vec<Blake3Hash>,
+  internal: Vec<Blake3Hash>,
+}
+
+impl MemoryTile {
+  fn with_capacity(cap: usize) -> Self {
+    Self { hashes: Vec::with_capacity(cap), internal: Vec::new() }
+  }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemoryLevels {
-  levels: [HashMap<u64, Vec<Blake3Hash>>; TILE_LEVEL_COUNT],
+  levels: [FxHashMap<u64, MemoryTile>; TILE_LEVEL_COUNT],
   seq_counts: [u64; TILE_LEVEL_COUNT],
 }
 
@@ -190,11 +233,12 @@ impl MemoryLevels {
     for level in 0..TILE_LEVEL_COUNT {
       let pos = self.seq_counts[level];
       let tile_idx = pos >> 8;
-      let tile = self.levels[level].entry(tile_idx).or_insert_with(|| Vec::with_capacity(TILE_WIDTH));
-      tile.push(cur);
+      let tile = self.levels[level].entry(tile_idx).or_insert_with(|| MemoryTile::with_capacity(TILE_WIDTH));
+      tile.hashes.push(cur);
       self.seq_counts[level] = pos + 1;
-      if tile.len() == TILE_WIDTH {
-        cur = merkle_complete_root(tile);
+      if tile.hashes.len() == TILE_WIDTH {
+        tile.internal = build_complete_tile_tree(&tile.hashes);
+        cur = tile.internal[1];
       } else {
         break;
       }
@@ -204,7 +248,23 @@ impl MemoryLevels {
   #[inline]
   pub(crate) fn read_slice(&self, level: u8, index: u64, width: usize) -> Option<&[Blake3Hash]> {
     let tile = self.levels.get(usize::from(level))?.get(&index)?;
-    tile.get(..width)
+    tile.hashes.get(..width)
+  }
+
+  #[inline]
+  pub(crate) fn complete_subtree_hash(&self, level: u8, tile_idx: u64, off: usize, rem_h: u32, width: usize) -> Option<Blake3Hash> {
+    let tile = self.levels.get(usize::from(level))?.get(&tile_idx)?;
+    if tile.hashes.len() < width {
+      return None;
+    }
+    if rem_h == 0 {
+      return tile.hashes.get(off).copied();
+    }
+    if !tile.internal.is_empty() {
+      return tile.internal.get((TILE_WIDTH >> rem_h) + (off >> rem_h)).copied();
+    }
+    let count = 1usize << rem_h;
+    tile.hashes.get(off..off + count).map(merkle_complete_root)
   }
 
   fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
@@ -216,18 +276,18 @@ impl MemoryLevels {
     let coalesced = coalesce_tile_batch(batch)?;
     for tile in &coalesced {
       if let Some(existing) = self.levels[usize::from(tile.level)].get(&tile.index) {
-        check_tile_prefix_compatible(tile.level, tile.index, existing, tile.hashes)?;
+        check_tile_prefix_compatible(tile.level, tile.index, &existing.hashes, tile.hashes)?;
       }
     }
     for tile in coalesced {
       let map = &mut self.levels[usize::from(tile.level)];
       match map.get_mut(&tile.index) {
-        Some(existing) if tile.hashes.len() <= existing.len() => {}
+        Some(existing) if tile.hashes.len() <= existing.hashes.len() => {}
         Some(existing) => {
-          existing.extend_from_slice(&tile.hashes[existing.len()..]);
+          existing.hashes.extend_from_slice(&tile.hashes[existing.hashes.len()..]);
         }
         None => {
-          map.insert(tile.index, tile.hashes.to_vec());
+          map.insert(tile.index, MemoryTile { hashes: tile.hashes.to_vec(), internal: Vec::new() });
         }
       }
     }
@@ -554,7 +614,17 @@ impl MerkleTileStore for PosixTileStore {
       }
       return Ok(None);
     }
-    Ok(None)
+    match fs::read(&full_path) {
+      Ok(bytes) => {
+        let mut full = decode_tile_bytes(&bytes, TILE_WIDTH)?;
+        if width < TILE_WIDTH {
+          full.truncate(width);
+        }
+        Ok(Some(full))
+      }
+      Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+      Err(e) => Err(io_err(&full_path, e)),
+    }
   }
 
   fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
@@ -621,24 +691,24 @@ impl MerkleTileStore for PosixTileStore {
 }
 
 pub(crate) struct ProofTileCache {
-  pub(crate) last: Option<(u8, u64, Vec<Blake3Hash>)>,
+  levels: [Option<(u64, Vec<Blake3Hash>)>; TILE_LEVEL_COUNT],
 }
 
 impl ProofTileCache {
   #[inline]
   pub(crate) const fn new() -> Self {
-    Self { last: None }
+    Self { levels: [const { None }; TILE_LEVEL_COUNT] }
   }
 }
 
+/// Resolves `(level, tile_idx, off, count, width)` for a complete power-of-two subtree at `(lo, height)`.
 #[inline]
-pub(crate) fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
+pub(crate) fn tile_coords(tree_size: u64, lo: u64, height: u32) -> Option<(u8, u64, usize, usize, usize)> {
   let level = (height / 8) as u8;
   if level > MAX_TILE_LEVEL {
-    return Ok(None);
+    return None;
   }
-  let rem_h = height % 8;
-  let count = 1usize << rem_h;
+  let count = 1usize << (height % 8);
   let shift = 8 * u32::from(level);
   let global_idx = lo >> shift;
   let tile_idx = global_idx >> 8;
@@ -646,14 +716,19 @@ pub(crate) fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S,
   let level_total = tree_size >> shift;
   let tile_start = tile_idx << 8;
   if tile_start >= level_total {
-    return Ok(None);
+    return None;
   }
   let width = (level_total - tile_start).min(TILE_WIDTH as u64) as usize;
-  if off + count > width {
+  (off + count <= width).then_some((level, tile_idx, off, count, width))
+}
+
+#[inline]
+pub(crate) fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
+  let Some((level, tile_idx, off, count, width)) = tile_coords(tree_size, lo, height) else {
     return Ok(None);
-  }
-  if let Some((cl, cidx, ref chashes)) = cache.last
-    && cl == level
+  };
+  let slot = &mut cache.levels[usize::from(level)];
+  if let Some((cidx, ref chashes)) = *slot
     && cidx == tile_idx
     && chashes.len() >= off + count
   {
@@ -666,7 +741,7 @@ pub(crate) fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S,
     return Ok(None);
   };
   let root = merkle_complete_root(slice);
-  cache.last = Some((level, tile_idx, hashes));
+  *slot = Some((tile_idx, hashes));
   Ok(Some(root))
 }
 

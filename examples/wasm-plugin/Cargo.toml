@@ -15,8 +15,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 cordis-package-sdk = { path = "../../crates/cordis-package-sdk" }
-postcard = { version = "1.2.0", features = ["alloc"] }
-serde = { version = "1.0.230", features = ["derive"] }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 
 [lints.rust]
 unsafe_code = "forbid"

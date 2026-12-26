@@ -16,8 +16,6 @@ use crate::ir::DEFAULT_MAX_COMPONENT_DEPTH;
 use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash};
 use crate::render::{ResolvedCall, ResolvedNodePlan, ResolvedPlan, ScopedComponents, build_prop_map};
 
-static EMPTY_COMPONENTS: LazyLock<Arc<ComponentLibrary>> = LazyLock::new(|| Arc::new(ComponentLibrary::new()));
-
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
 pub const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
 const MAX_CLOCK_SECOND_CHANCES: usize = 8;
@@ -41,6 +39,8 @@ pub struct CacheUpdateOutcome {
   pub hash: Blake3Hash,
   pub template: Arc<CompiledTemplate>,
 }
+
+static EMPTY_COMPONENTS: LazyLock<Arc<ComponentLibrary>> = LazyLock::new(|| Arc::new(ComponentLibrary::new()));
 
 #[derive(Default)]
 pub(crate) struct ResolvedGraph {
@@ -319,6 +319,18 @@ impl ResolvedCache {
     }
   }
   #[inline]
+  pub(crate) fn with_last_hit<R>(&self, raw_path: &Path, f: impl FnOnce(&ResolvedEntry) -> R) -> Option<R> {
+    let ver = self.version.load(AtomicOrdering::Acquire);
+    let guard = self.last.load();
+    if let Some(last) = guard.as_deref()
+      && last.0 == ver
+      && last.1.as_os_str() == raw_path.as_os_str()
+    {
+      return Some(f(&last.2));
+    }
+    None
+  }
+  #[inline]
   pub(crate) fn with_cached<R>(&self, norm_path: &Path, namespace: Option<&Path>, f: impl FnOnce(&ResolvedEntry) -> R) -> Option<R> {
     if namespace.is_none() {
       let ver = self.version.load(AtomicOrdering::Acquire);
@@ -401,7 +413,6 @@ impl ResolvedCache {
   }
   fn patch_all(&self, patch_fn: impl FnOnce(&ResolvedGraph) -> Option<ResolvedGraph>) {
     let _g = lock::lock(&self.all_write_lock);
-    self.version.fetch_add(1, AtomicOrdering::AcqRel);
     self.all.store(self.all.load_full().and_then(|prev| patch_fn(&prev)).map(Arc::new));
   }
 }
@@ -1073,9 +1084,7 @@ impl TemplateCache {
   fn resolve_graph_locked(&self, root: Option<ResolvedNode>, namespace: Option<&Path>) -> Result<ResolvedGraph, TemplateError> {
     if let Some((rid, rpath, rtpl)) = root {
       if rtpl.imports.is_empty() {
-        let mut hash_to_path = HashMap::with_capacity(1);
-        hash_to_path.insert(rtpl.hash, Some(Arc::clone(&rpath)));
-        return Ok(ResolvedGraph { components: Arc::clone(&EMPTY_COMPONENTS), scoped: Arc::new(ScopedComponents::from_parts(Some(rpath), HashMap::new(), hash_to_path, HashMap::new())) });
+        return Ok(ResolvedGraph { components: Arc::clone(&EMPTY_COMPONENTS), scoped: Arc::new(ScopedComponents::with_root(Some(rpath))) });
       }
       let n = rtpl.imports.len();
       let mut by_path = HashMap::with_capacity(1);

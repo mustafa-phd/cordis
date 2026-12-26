@@ -694,7 +694,8 @@ fn round3_flat_pair_table_remove_collision_chains() {
     if i % 3 == 0 {
       assert_eq!(dispatch_call(&svc, &m, b"").unwrap(), i.to_le_bytes().to_vec());
     } else {
-      assert!(dispatch_call(&svc, &m, b"").is_err());
+      let err = dispatch_call(&svc, &m, b"").unwrap_err();
+      assert!(err.contains("no handler registered"), "unexpected error for removed ({svc}, {m}): {err}");
     }
   }
   // Re-insert removed keys and verify they work cleanly after backward-shift.
@@ -875,4 +876,40 @@ fn round3_http_response_stream_read_all_max_bytes_and_host_closed() {
     },
   );
   assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn rpc_postcard_128b_inline_vs_129b_spill_boundary() {
+  use cordis_package_sdk::runtime::{NativeHostOverride, with_native_host};
+
+  // Postcard encodes Vec<u8> of length 127 with a 1-byte varint => 128 bytes (exact stack buffer cap),
+  // and (u8, Vec<u8>) with length 127 => 129 bytes (exact heap spill boundary).
+  let exact_128_payload = vec![0xABu8; 127]; // 1-byte len varint + 127 bytes = 128 bytes encoded
+  assert_eq!(encode(&exact_128_payload).unwrap().len(), 128);
+
+  let spill_129_payload = (0xCDu8, vec![0xEFu8; 127]); // 1 byte + 1-byte len varint + 127 bytes = 129 bytes encoded
+  assert_eq!(encode(&spill_129_payload).unwrap().len(), 129);
+
+  let seen_lens = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+  let seen = Arc::clone(&seen_lens);
+  with_native_host(
+    NativeHostOverride {
+      allow_subscribe: false,
+      allow_provide: false,
+      on_call: Some(Box::new(move |svc, method, payload| {
+        assert_eq!(svc, "echo");
+        assert_eq!(method, "roundtrip");
+        seen.lock().unwrap().push(payload.len());
+        Ok(payload.to_vec())
+      })),
+    },
+    || {
+      let r128: Vec<u8> = cordis_package_sdk::call("echo", "roundtrip", &exact_128_payload).expect("128B inline call");
+      assert_eq!(r128, exact_128_payload);
+
+      let r129: (u8, Vec<u8>) = cordis_package_sdk::call("echo", "roundtrip", &spill_129_payload).expect("129B spill call");
+      assert_eq!(r129, spill_129_payload);
+    },
+  );
+  assert_eq!(*seen_lens.lock().unwrap(), vec![128, 129]);
 }
