@@ -5937,3 +5937,488 @@ async fn emitter_trace_events_and_listener_observer_parity_ordering_panic_safety
   root.emit::<ObsSyncEv>(&45).unwrap();
   assert!(log_take(&log).is_empty(), "zero-hook fallback must not invoke cleared observer");
 }
+
+#[tokio::test(start_paused = true)]
+async fn observer_raii_exit_guard_async_cancellation_all_dispatchers_lifo_and_panic_safety() {
+  use cordis_core::{EventListenerObserver, ListenerEvent};
+
+  cordis_core::event_key!(CancelAsyncEv => "cancel/async", AsyncMode, u32);
+  cordis_core::event_key!(CancelMutAsyncEv => "cancel/mut-async", MutAsyncMode, u32);
+  cordis_core::event_key!(CancelBailAsyncEv => "cancel/bail-async", AsyncMode, u32, Option<u32>);
+  cordis_core::event_key!(CancelCascadeEv => "cancel/cascade", AsyncCascadeMode, u32, u32);
+
+  struct LogObserver(Arc<Mutex<Vec<String>>>);
+  impl EventListenerObserver for LogObserver {
+    fn on_enter(&self, ev: &ListenerEvent<'_>) {
+      self.0.lock().unwrap().push(format!("enter:{}:{}", ev.event, ev.label.unwrap_or("")));
+    }
+    fn on_exit(&self, ev: &ListenerEvent<'_>, _: std::time::Duration, stopped: bool, err: Option<&str>) {
+      self.0.lock().unwrap().push(format!("exit:{}:{}:stop={stopped}:err={}", ev.event, ev.label.unwrap_or(""), err.unwrap_or("")));
+    }
+  }
+  let take_log = |log: &Arc<Mutex<Vec<String>>>| std::mem::take(&mut *log.lock().unwrap());
+
+  let root = Context::new();
+  let log = Arc::new(Mutex::new(Vec::new()));
+  root.set_event_listener_observer(LogObserver(Arc::clone(&log)));
+
+  // 1. Sequential emit_async cancelled via tokio::time::timeout (paused clock)
+  let (e_tx, e_rx) = tokio::sync::oneshot::channel::<()>();
+  let e_tx = Arc::new(Mutex::new(Some(e_tx)));
+  let _d_seq = root
+    .on_async::<CancelAsyncEv, _, _>(
+      move |_| {
+        let tx = e_tx.lock().unwrap().take();
+        async move {
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          std::future::pending::<Result<(), CoreError>>().await
+        }
+      },
+      opt_l("seq1"),
+    )
+    .unwrap();
+  let res = tokio::time::timeout(std::time::Duration::from_millis(5), async {
+    let mut fut = Box::pin(root.emit_async::<CancelAsyncEv>(Arc::new(1)));
+    tokio::select! {
+      _ = &mut fut => {}
+      _ = e_rx => {
+        // Stay pending until timeout cancels us.
+        std::future::pending::<()>().await;
+      }
+    }
+  })
+  .await;
+  assert!(res.is_err(), "timeout should cancel sequential emit_async");
+  assert_eq!(take_log(&log), vec!["enter:cancel/async:seq1", "exit:cancel/async:seq1:stop=false:err=cancelled"]);
+  _d_seq.dispose_sync().unwrap();
+
+  // 2. Parallel emit_async_parallel (concurrency > 1) cancelled via explicit drop(fut)
+  let (p1_tx, p1_rx) = tokio::sync::oneshot::channel::<()>();
+  let (p2_tx, p2_rx) = tokio::sync::oneshot::channel::<()>();
+  let (p1_tx, p2_tx) = (Arc::new(Mutex::new(Some(p1_tx))), Arc::new(Mutex::new(Some(p2_tx))));
+  let _d_par1 = root
+    .on_async::<CancelAsyncEv, _, _>(
+      move |_| {
+        let tx = p1_tx.lock().unwrap().take();
+        async move {
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          std::future::pending::<Result<(), CoreError>>().await
+        }
+      },
+      opt_pl(1, "par1"),
+    )
+    .unwrap();
+  let _d_par2 = root
+    .on_async::<CancelAsyncEv, _, _>(
+      move |_| {
+        let tx = p2_tx.lock().unwrap().take();
+        async move {
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          std::future::pending::<Result<(), CoreError>>().await
+        }
+      },
+      opt_pl(2, "par2"),
+    )
+    .unwrap();
+  {
+    let mut fut = Box::pin(root.emit_async_parallel::<CancelAsyncEv>(Arc::new(2), 4));
+    tokio::select! {
+      _ = &mut fut => panic!("parallel emit should remain pending"),
+      _ = async { let _ = tokio::join!(p1_rx, p2_rx); } => {}
+    }
+    drop(fut);
+  }
+  let par_events = take_log(&log);
+  assert_eq!(par_events.iter().filter(|s| s.starts_with("enter:cancel/async:")).count(), 2);
+  assert_eq!(par_events.iter().filter(|s| s.starts_with("exit:cancel/async:") && s.ends_with(":err=cancelled")).count(), 2);
+  _d_par1.dispose_sync().unwrap();
+  _d_par2.dispose_sync().unwrap();
+
+  // 3. emit_mut_async cancelled via explicit drop(fut)
+  let (m_tx, m_rx) = tokio::sync::oneshot::channel::<()>();
+  let m_tx = Arc::new(Mutex::new(Some(m_tx)));
+  let _d_mut = root
+    .on_mut_async::<CancelMutAsyncEv, _, _>(
+      move |v, c| {
+        let tx = m_tx.lock().unwrap().take();
+        async move {
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          std::future::pending::<Result<(u32, EventControl), CoreError>>().await.map(|_| (v, c))
+        }
+      },
+      opt_l("mut1"),
+    )
+    .unwrap();
+  {
+    let mut fut = Box::pin(root.emit_mut_async::<CancelMutAsyncEv>(7));
+    tokio::select! { _ = &mut fut => panic!("emit_mut_async should stay pending"), _ = m_rx => {} }
+    drop(fut);
+  }
+  assert_eq!(take_log(&log), vec!["enter:cancel/mut-async:mut1", "exit:cancel/mut-async:mut1:stop=false:err=cancelled"]);
+  _d_mut.dispose_sync().unwrap();
+
+  // 4. bail_async cancelled via explicit drop(fut)
+  let (b_tx, b_rx) = tokio::sync::oneshot::channel::<()>();
+  let b_tx = Arc::new(Mutex::new(Some(b_tx)));
+  let _d_bail = root
+    .on_async::<CancelBailAsyncEv, _, _>(
+      move |_| {
+        let tx = b_tx.lock().unwrap().take();
+        async move {
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          std::future::pending::<Result<Option<u32>, CoreError>>().await
+        }
+      },
+      opt_l("bail1"),
+    )
+    .unwrap();
+  {
+    let mut fut = Box::pin(root.bail_async::<CancelBailAsyncEv, _>(Arc::new(3)));
+    tokio::select! { _ = &mut fut => panic!("bail_async should stay pending"), _ = b_rx => {} }
+    drop(fut);
+  }
+  assert_eq!(take_log(&log), vec!["enter:cancel/bail-async:bail1", "exit:cancel/bail-async:bail1:stop=false:err=cancelled"]);
+  _d_bail.dispose_sync().unwrap();
+
+  // 5. Multi-layer cascade_async cancellation exits in strict LIFO order
+  let (c_tx, c_rx) = tokio::sync::oneshot::channel::<()>();
+  let c_tx = Arc::new(Mutex::new(Some(c_tx)));
+  let _dc1 = root.on_cascade_async::<CancelCascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(1, "outer")).unwrap();
+  let _dc2 = root
+    .on_cascade_async::<CancelCascadeEv, _>(
+      move |_, _| {
+        let tx = c_tx.lock().unwrap().take();
+        Box::pin(async move {
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          std::future::pending::<Result<u32, CoreError>>().await
+        })
+      },
+      opt_pl(2, "inner"),
+    )
+    .unwrap();
+  {
+    let mut fut = Box::pin(root.cascade_async::<CancelCascadeEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(0)))));
+    tokio::select! { _ = &mut fut => panic!("cascade_async should stay pending"), _ = c_rx => {} }
+    drop(fut);
+  }
+  assert_eq!(
+    take_log(&log),
+    vec!["enter:cancel/cascade:outer", "enter:cancel/cascade:inner", "exit:cancel/cascade:inner:stop=false:err=cancelled", "exit:cancel/cascade:outer:stop=false:err=cancelled",]
+  );
+  _dc1.dispose_sync().unwrap();
+  _dc2.dispose_sync().unwrap();
+
+  // 6. Panicking cascade_async listener invokes on_exit exactly once per entered layer (no double-exit)
+  let _dp1 = root.on_cascade_async::<CancelCascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(1, "p_outer")).unwrap();
+  let _dp2 = root.on_cascade_async::<CancelCascadeEv, _>(|_, _| Box::pin(async move { panic!("cascade-layer-boom") }), opt_pl(2, "p_inner")).unwrap();
+  assert!(root.cascade_async::<CancelCascadeEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(0)))).await.is_err());
+  let panic_log = take_log(&log);
+  assert_eq!(panic_log.iter().filter(|s| s.starts_with("enter:cancel/cascade:")).count(), 2);
+  assert_eq!(panic_log.iter().filter(|s| s.starts_with("exit:cancel/cascade:")).count(), 2, "must not double-exit on panic: {panic_log:?}");
+  _dp1.dispose_sync().unwrap();
+  _dp2.dispose_sync().unwrap();
+
+  // 7. Panicking on_exit during cancellation does not abort and still runs OnceGuard cleanup
+  struct PanicOnExitObserver;
+  impl EventListenerObserver for PanicOnExitObserver {
+    fn on_exit(&self, _: &ListenerEvent<'_>, _: std::time::Duration, _: bool, _: Option<&str>) {
+      panic!("observer-exit-panic-on-cancel");
+    }
+  }
+  root.set_event_listener_observer(PanicOnExitObserver);
+  let (o_tx, o_rx) = tokio::sync::oneshot::channel::<()>();
+  let o_tx = Arc::new(Mutex::new(Some(o_tx)));
+  let _d_once = root
+    .once_async::<CancelAsyncEv, _, _>(
+      move |_| {
+        let tx = o_tx.lock().unwrap().take();
+        async move {
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          std::future::pending::<Result<(), CoreError>>().await
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  {
+    let mut fut = Box::pin(root.emit_async::<CancelAsyncEv>(Arc::new(9)));
+    tokio::select! { _ = &mut fut => panic!("once_async should stay pending"), _ = o_rx => {} }
+    drop(fut);
+  }
+  assert_eq!(root.listener_count_of::<CancelAsyncEv>(), 0, "OnceGuard must still clean up once listener even if observer on_exit panics");
+}
+
+#[tokio::test]
+async fn fast_paths_par_pending_cascade_bail_and_single_disposal_wildcard_churn() {
+  cordis_core::event_key!(FastParEv => "fast/par", AsyncMode, u32);
+  cordis_core::event_key!(FastBailSyncEv => "fast/bail-sync", SyncMode, u32, Option<u32>);
+  cordis_core::event_key!(FastBailAsyncEv => "fast/bail-async", AsyncMode, u32, Option<u32>);
+  cordis_core::event_key!(FastCasc2Ev => "fast/casc2", AsyncCascadeMode, u32, u32);
+
+  let root = Context::new();
+  // 1. emit_async_parallel with mixed immediately-ready and pending futures (lazy FuturesUnordered)
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let rx = Arc::new(Mutex::new(Some(rx)));
+  let hits = cnt_new();
+  let (h1, h2, h3) = (Arc::clone(&hits), Arc::clone(&hits), Arc::clone(&hits));
+  let _d1 = root
+    .on_async_default::<FastParEv, _, _>(move |v| {
+      let h = Arc::clone(&h1);
+      async move {
+        h.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let _d2 = root
+    .on_async_default::<FastParEv, _, _>(move |v| {
+      let (rx, h) = (rx.lock().unwrap().take(), Arc::clone(&h2));
+      async move {
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+        h.fetch_add(*v as usize * 10, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let _d3 = root
+    .on_async_default::<FastParEv, _, _>(move |v| {
+      let h = Arc::clone(&h3);
+      async move {
+        h.fetch_add(*v as usize * 100, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let mut par_fut = Box::pin(root.emit_async_parallel::<FastParEv>(Arc::new(2), 4));
+  tokio::select! {
+    res = &mut par_fut => panic!("parallel emit finished before oneshot release: {res:?}"),
+    _ = tokio::task::yield_now() => {
+      let _ = tx.send(());
+    }
+  }
+  par_fut.await.unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 222);
+
+  // 2. FastBail & FastBailAsync across 1, 2, and Many (4) listeners + scope filtering + panic isolation
+  let child = root.with_child_scope();
+  let b1 = root.on::<FastBailSyncEv, _>(|v| Ok((*v == 1).then_some(10)), EventOptions::priority(1)).unwrap();
+  assert_eq!(root.bail::<FastBailSyncEv, _>(&1).unwrap(), Some(10));
+  assert_eq!(root.bail::<FastBailSyncEv, _>(&2).unwrap(), None);
+  let b2 = child.on::<FastBailSyncEv, _>(|v| Ok((*v == 2).then_some(20)), EventOptions::priority(2)).unwrap();
+  assert_eq!(root.bail::<FastBailSyncEv, _>(&2).unwrap(), None);
+  assert_eq!(child.bail::<FastBailSyncEv, _>(&2).unwrap(), Some(20));
+  let b3 = root.on::<FastBailSyncEv, _>(|v| Ok((*v == 3).then_some(30)), EventOptions::priority(3)).unwrap();
+  let b4 = root
+    .on::<FastBailSyncEv, _>(
+      |v| {
+        if *v == 99 {
+          panic!("bail-boom");
+        }
+        Ok((*v == 4).then_some(40))
+      },
+      EventOptions::priority(4),
+    )
+    .unwrap();
+  assert_eq!(child.bail::<FastBailSyncEv, _>(&4).unwrap(), Some(40));
+  assert!(root.bail::<FastBailSyncEv, _>(&99).is_err());
+  for d in [b1, b2, b3, b4] {
+    d.dispose_sync().unwrap();
+  }
+  assert_eq!(root.bail::<FastBailSyncEv, _>(&1).unwrap(), None);
+
+  let ba1 = root.on_async::<FastBailAsyncEv, _, _>(|v| async move { Ok((*v == 1).then_some(100)) }, EventOptions::priority(1)).unwrap();
+  assert_eq!(root.bail_async::<FastBailAsyncEv, _>(Arc::new(1)).await.unwrap(), Some(100));
+  let ba2 = child.on_async::<FastBailAsyncEv, _, _>(|v| async move { Ok((*v == 2).then_some(200)) }, EventOptions::priority(2)).unwrap();
+  let ba3 = root.on_async::<FastBailAsyncEv, _, _>(|v| async move { Ok((*v == 3).then_some(300)) }, EventOptions::priority(3)).unwrap();
+  assert_eq!(root.bail_async::<FastBailAsyncEv, _>(Arc::new(2)).await.unwrap(), None);
+  assert_eq!(child.bail_async::<FastBailAsyncEv, _>(Arc::new(2)).await.unwrap(), Some(200));
+  assert_eq!(root.bail_async::<FastBailAsyncEv, _>(Arc::new(3)).await.unwrap(), Some(300));
+  for d in [ba1, ba2, ba3] {
+    d.dispose_sync().unwrap();
+  }
+
+  // 3. FastCascade double-next and panic recovery
+  let c1 = root.on_cascade_async::<FastCasc2Ev, _>(|v, next| Box::pin(async move { Ok(next().await? + *v) }), EventOptions::priority(1)).unwrap();
+  let c2 = root.on_cascade_async::<FastCasc2Ev, _>(|v, next| Box::pin(async move { Ok(next().await? * *v) }), EventOptions::priority(2)).unwrap();
+  assert_eq!(root.cascade_async::<FastCasc2Ev, _>(Arc::new(3), || Box::pin(std::future::ready(Ok(5)))).await.unwrap(), 18);
+  c1.dispose_sync().unwrap();
+  assert_eq!(root.cascade_async::<FastCasc2Ev, _>(Arc::new(3), || Box::pin(std::future::ready(Ok(5)))).await.unwrap(), 15);
+  c2.dispose_sync().unwrap();
+
+  // 4. Single-pattern wildcard churn (TrieSlot::Single <-> Trie <-> Empty)
+  let wc = cnt_new();
+  let wc_a = Arc::clone(&wc);
+  let w1 = root
+    .on_pattern_default("churn.*", move |_| {
+      wc_a.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  cordis_core::event_key!(ChurnPing => "churn.ping", u32);
+  root.emit::<ChurnPing>(&1).unwrap();
+  assert_eq!(wc.load(Ordering::SeqCst), 1);
+  let wc_b = Arc::clone(&wc);
+  let w2 = root
+    .on_pattern_default("**.ping", move |_| {
+      wc_b.fetch_add(10, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<ChurnPing>(&1).unwrap();
+  assert_eq!(wc.load(Ordering::SeqCst), 12);
+  w1.dispose_sync().unwrap();
+  root.emit::<ChurnPing>(&1).unwrap();
+  assert_eq!(wc.load(Ordering::SeqCst), 22);
+  w2.dispose_sync().unwrap();
+  root.emit::<ChurnPing>(&1).unwrap();
+  assert_eq!(wc.load(Ordering::SeqCst), 22);
+}
+
+#[tokio::test]
+async fn introspection_parity_wildcard_postcard_mismatch_observer_and_ergonomics() {
+  use cordis_core::{EventListenerObserver, EventStreamOptions, ListenerEvent, ListenerInfo};
+
+  cordis_core::event_key!(ParSyncEv => "parity/sync", u32);
+  cordis_core::event_key!(ParSyncMismatch => "parity/sync", String);
+  cordis_core::event_key!(ParMutEv => "scoped/mut", MutSyncMode, u32);
+  cordis_core::event_key!(ParAsyncEv => "scoped/async", AsyncMode, u32);
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let sibling = root.with_child_scope();
+
+  // 1. ListenerInfo.wildcard + postcard round-trip + serde_json default backward compat
+  let _d_exact = root.on::<ParSyncEv, _>(|_| Ok(()), EventOptions::label("exact-lbl")).unwrap();
+  let _d_wild = root.on_pattern("parity/*", |_| Ok(()), EventOptions::label("wild-lbl")).unwrap();
+  let infos = root.listeners_of::<ParSyncEv>();
+  assert_eq!(infos.len(), 2);
+  assert!(infos.iter().any(|i| i.label.as_deref() == Some("exact-lbl") && !i.wildcard));
+  assert!(infos.iter().any(|i| i.label.as_deref() == Some("wild-lbl") && i.wildcard));
+  let bytes = postcard::to_allocvec(&infos).expect("postcard serialize ListenerInfo");
+  let decoded: Vec<ListenerInfo> = postcard::from_bytes(&bytes).expect("postcard deserialize ListenerInfo");
+  assert_eq!(decoded, infos);
+
+  // 2. Scoped counts & event_names on Context and EventEmitter + EventEmitter::report_error
+  let _d_child = child
+    .on_mut_default::<ParMutEv, _>(|v, c| {
+      *v += 1;
+      c.stop_propagation();
+      Ok(())
+    })
+    .unwrap();
+  assert_eq!(root.listener_count_in_scope("scoped/mut"), 0);
+  assert_eq!(child.listener_count_in_scope("scoped/mut"), 1);
+  assert_eq!(sibling.listener_count_in_scope("scoped/mut"), 0);
+  assert_eq!(child.listener_count_in_scope_of::<ParMutEv>(), 1);
+  assert_eq!(sibling.listener_count_in_scope_of::<ParMutEv>(), 0);
+  assert!(child.event_names_in_scope().contains(&"scoped/mut".to_owned()));
+  assert!(!sibling.event_names_in_scope().contains(&"scoped/mut".to_owned()));
+
+  let child_em = child.emitter();
+  let sib_em = sibling.emitter();
+  assert_eq!(child_em.listener_count_in_scope("scoped/mut"), 1);
+  assert_eq!(child_em.listener_count_in_scope_of::<ParMutEv>(), 1);
+  assert_eq!(sib_em.listener_count_in_scope_of::<ParMutEv>(), 0);
+  assert!(child_em.event_names_in_scope().contains(&"scoped/mut".to_owned()));
+  assert!(!sib_em.event_names_in_scope().contains(&"scoped/mut".to_owned()));
+
+  let err_seen = Arc::new(Mutex::new(Vec::new()));
+  let es = Arc::clone(&err_seen);
+  let _d_err = root
+    .on_error(move |rep| {
+      es.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+  child_em.report_error(CoreError::custom("emitter-reported"));
+  assert!(err_seen.lock().unwrap().iter().any(|m| m.contains("emitter-reported")));
+
+  // 3. Observer enter/exit fired on mismatch (TraceAcc::record_mismatch)
+  struct MismatchObs(Arc<Mutex<Vec<String>>>);
+  impl EventListenerObserver for MismatchObs {
+    fn on_enter(&self, ev: &ListenerEvent<'_>) {
+      self.0.lock().unwrap().push(format!("enter:{}", ev.label.unwrap_or("")));
+    }
+    fn on_exit(&self, ev: &ListenerEvent<'_>, _: std::time::Duration, _: bool, err: Option<&str>) {
+      self.0.lock().unwrap().push(format!("exit:{}:has_err={}", ev.label.unwrap_or(""), err.is_some()));
+    }
+  }
+  let mlog = Arc::new(Mutex::new(Vec::new()));
+  root.set_event_listener_observer(MismatchObs(Arc::clone(&mlog)));
+  let _ = root.emit::<ParSyncMismatch>(&"wrong-type".to_owned());
+  let entries = std::mem::take(&mut *mlog.lock().unwrap());
+  assert!(entries.contains(&"enter:exact-lbl".to_owned()), "mismatch must call observer on_enter: {entries:?}");
+  assert!(entries.contains(&"exit:exact-lbl:has_err=true".to_owned()), "mismatch must call observer on_exit with error: {entries:?}");
+  root.clear_event_listener_observer();
+
+  // 4. dispose_epoch check in exact_count_hashed / has_hooks_hashed
+  let d_tmp = root.on_async_default::<ParAsyncEv, _, _>(|_| async { Ok(()) }).unwrap();
+  assert!(root.has_hooks_of::<ParAsyncEv>());
+  assert_eq!(root.listener_count_of::<ParAsyncEv>(), 1);
+  d_tmp.dispose_sync().unwrap();
+  assert!(!root.has_hooks_of::<ParAsyncEv>());
+  assert_eq!(root.listener_count_of::<ParAsyncEv>(), 0);
+
+  // 5. Ergonomics: closure EventSubscriber, EventSubscriptions::{with_defaults, ctx, on_error}, EventControl::stop,
+  //    wait_for_default, wait_for_async_default, EventStream::is_closed
+  let ctrl = EventControl::default().stop();
+  assert!(ctrl.is_propagation_stopped());
+
+  let sub_err = cnt_new();
+  let se = Arc::clone(&sub_err);
+  let root_id = root.fiber().id();
+  let sub_disp = root
+    .subscribe(move |subs: &mut cordis_core::EventSubscriptions<'_>| {
+      assert_eq!(subs.ctx().fiber().id(), root_id);
+      subs.with_defaults(EventOptions::priority(50).with_label("def-lbl"));
+      subs.on::<ParSyncEv, _>(|_| Ok(()), EventOptions::default())?;
+      // Explicit per-call overrides must be preserved over defaults.
+      subs.on::<ParSyncEv, _>(|_| Ok(()), EventOptions::priority(7).with_label("explicit-lbl"))?;
+      subs.on_error(move |_| {
+        se.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })?;
+      Ok(())
+    })
+    .unwrap();
+  let after_sub = root.listeners_of::<ParSyncEv>();
+  assert!(after_sub.iter().any(|i| i.label.as_deref() == Some("def-lbl") && i.priority == 50));
+  assert!(after_sub.iter().any(|i| i.label.as_deref() == Some("explicit-lbl") && i.priority == 7));
+  root.report_error(CoreError::custom("sub-err"));
+  assert_eq!(sub_err.load(Ordering::SeqCst), 1);
+  sub_disp.dispose_sync().unwrap();
+
+  let w_sync = root.wait_for_default::<ParSyncEv>();
+  root.emit::<ParSyncEv>(&77).unwrap();
+  assert_eq!(w_sync.await.unwrap(), 77);
+
+  let w_async = root.wait_for_async_default::<ParAsyncEv>();
+  root.emit_async::<ParAsyncEv>(Arc::new(88)).await.unwrap();
+  assert_eq!(*w_async.await.unwrap(), 88);
+
+  let mut stream1 = root.stream::<ParSyncEv>(EventStreamOptions::default()).unwrap();
+  assert!(!stream1.is_closed());
+  stream1.close();
+  assert!(stream1.is_closed());
+
+  let stream2 = child.stream_default::<ParSyncEv>().unwrap();
+  assert!(!stream2.is_closed());
+  child.remove_all_listeners_in_scope_of::<ParSyncEv>();
+  assert!(stream2.is_closed());
+}
