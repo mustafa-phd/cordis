@@ -1779,8 +1779,11 @@ fn template_schema_composes_cordis_template_config_schema_with_full_parity() {
   let ro_field = cli_fields.get("render_options").unwrap();
   assert_eq!(Some(ro_field), crate_fields.get("render_options"));
   let SchemaType::Object { fields: ro_fields, additional: ro_add, .. } = &ro_field.schema else { panic!() };
-  assert_eq!((ro_add, ro_fields.len()), (&ObjectAdditional::Closed, 8));
-  for k in ["nonce_policy", "error_mode", "streaming_mode", "boundary_timeout_ms", "render_timeout_ms", "max_output_bytes", "max_suspense_boundaries", "emit_link_headers"] {
+  assert_eq!((ro_add, ro_fields.len()), (&ObjectAdditional::Closed, 10));
+  for k in [
+    "nonce_policy", "error_mode", "streaming_mode", "boundary_timeout_ms", "render_timeout_ms", "max_output_bytes", "max_suspense_boundaries", "emit_link_headers", "bootstrap_scripts",
+    "bootstrap_modules",
+  ] {
     assert!(ro_fields.contains_key(k));
   }
   let full_valid = cfg_val!({

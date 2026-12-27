@@ -730,6 +730,9 @@ macro_rules! impl_logger_levels {
   };
 }
 impl Logger {
+  pub fn service(&self) -> &LoggerService {
+    &self.service
+  }
   pub fn bindings(&self) -> &BTreeMap<String, LogValue> {
     &self.bindings
   }

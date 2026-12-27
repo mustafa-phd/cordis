@@ -1808,3 +1808,168 @@ fn build_logger_wires_color_choice_keeps_file_logs_plain_and_filters_per_target(
   let c = rd(&log_path);
   assert!(!c.contains("\x1b[") && !c.contains("dropped-info") && c.contains("kept-http-debug") && c.contains("kept-other-warn"));
 }
+#[tokio::test]
+async fn native_runtime_attaches_logger_service_for_error_events_and_builtin_logger_component() {
+  use cordis_core::{CoreError, FiberOptions};
+  let dir = TestProject::new("native-runtime-logger-attach");
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let wcfg = WorkerConfig { path: ps(&cfg_path), base_url: Some(ps(dir.path())), ..WorkerConfig::default() };
+  let svc = build_logger(&wcfg).unwrap();
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
+  }
+  let rt = NativeRuntime::boot(&wcfg, &svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.unwrap();
+  assert!(rt.ctx().service::<cordis_logger::LoggerService>().is_ok());
+
+  let failing = Component::new(|c: Context| -> Result<EffectOutput, CoreError> {
+    c.on_dispose(|| Err(CoreError::custom("runtime-boom")))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("workerNode");
+  let f = rt.ctx().use_component(failing).unwrap();
+  rt.ctx().flush().await;
+  let _ = f.dispose().await;
+
+  let errs: Vec<_> = svc.history().into_iter().filter(|m| m.kind == cordis_logger::LoggerType::Error).collect();
+  assert_eq!(errs.len(), 1);
+  assert_eq!(errs[0].name.as_ref(), "worker-node");
+  assert!(errs[0].args[0].to_string().contains("runtime-boom"));
+
+  let isolated = rt.ctx().isolate::<cordis_logger::LoggerService>(None);
+  let iso_failing = Component::new(|c: Context| -> Result<EffectOutput, CoreError> {
+    c.on_dispose(|| Err(CoreError::custom("isolated-boom")))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("isoWorker");
+  let iso_f = isolated.use_component(iso_failing).unwrap();
+  isolated.flush().await;
+  let _ = iso_f.dispose().await;
+  assert_eq!(svc.history().into_iter().filter(|m| m.kind == cordis_logger::LoggerType::Error).count(), 1);
+  rt.shutdown().await;
+
+  let (ctx, map, builtin_svc) = (Context::new(), ComponentMap::new(), cordis_logger::LoggerService::new());
+  if let Some(id) = builtin_svc.console_exporter_id() {
+    builtin_svc.remove_exporter(id);
+  }
+  cordis_cli::register_builtin_components_with_wasm_loader(
+    &map,
+    cordis_cli::BuiltinComponentDeps {
+      fs: Fs::new(),
+      logger: builtin_svc.logger("builtin"),
+      base_dir: None,
+      env_map: None,
+      route_registry: cordis_cli::wasm_bridges::ServerRouteRegistry::new(),
+      allow_loopback_http: false,
+      wasm_loader: None,
+      env_reload: None,
+      #[cfg(feature = "template")]
+      template_registry: None,
+    },
+  );
+  let logger_fiber = ctx.use_component_with(map.get("@cordisjs/logger").unwrap(), Arc::new(cfg_val!(null)), FiberOptions::default()).unwrap();
+  logger_fiber.await_active().await.unwrap();
+  assert!(ctx.service::<cordis_logger::LoggerService>().is_ok());
+
+  let boom = Component::new(|c: Context| -> Result<EffectOutput, CoreError> {
+    c.on_dispose(|| Err(CoreError::custom("builtin-boom")))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("builtinChild");
+  let bf = ctx.use_component(boom).unwrap();
+  ctx.flush().await;
+  let _ = bf.dispose().await;
+  assert!(builtin_svc.history().iter().any(|m| m.name.as_ref() == "builtin-child" && m.args[0].to_string().contains("builtin-boom")));
+
+  logger_fiber.dispose().await.unwrap();
+  let after = Component::new(|c: Context| -> Result<EffectOutput, CoreError> {
+    c.on_dispose(|| Err(CoreError::custom("after-dispose-boom")))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("afterDispose");
+  let af = ctx.use_component(after).unwrap();
+  ctx.flush().await;
+  let _ = af.dispose().await;
+  assert!(!builtin_svc.history().iter().any(|m| m.args[0].to_string().contains("after-dispose-boom")));
+}
+#[tokio::test]
+async fn parse_logger_intercept_and_declarative_inject_intercept_application() {
+  use cordis_logger::{LoggerIntercept, LoggerLevel, LoggerService};
+  let obj = |entries: Vec<(&str, ConfigValue)>| ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
+
+  assert_eq!(cordis_cli::parse_logger_intercept(&cfg_val!("svc:api")).unwrap(), LoggerIntercept { name: Some("svc:api".into()), level: None });
+  assert_eq!(cordis_cli::parse_logger_intercept(&cfg_val!("  svc:api  ")).unwrap(), LoggerIntercept { name: Some("svc:api".into()), level: None });
+  assert_eq!(cordis_cli::parse_logger_intercept(&obj(vec![("name", cfg_val!("worker")), ("level", cfg_val!(3))])).unwrap(), LoggerIntercept { name: Some("worker".into()), level: Some(3) });
+  assert_eq!(
+    cordis_cli::parse_logger_intercept(&obj(vec![("name", cfg_val!("http")), ("level", cfg_val!("DEBUG"))])).unwrap(),
+    LoggerIntercept { name: Some("http".into()), level: Some(LoggerLevel::Debug.as_u8()) }
+  );
+  assert_eq!(cordis_cli::parse_logger_intercept(&obj(vec![("level", cfg_val!("silent"))])).unwrap(), LoggerIntercept { name: None, level: Some(LoggerLevel::Off.as_u8()) });
+  assert_eq!(cordis_cli::parse_logger_intercept(&obj(vec![("level", cfg_val!("4"))])).unwrap(), LoggerIntercept { name: None, level: Some(LoggerLevel::Trace.as_u8()) });
+  assert_eq!(cordis_cli::parse_logger_intercept(&obj(vec![("required", cfg_val!(true))])).unwrap(), LoggerIntercept::default());
+  assert_eq!(cordis_cli::parse_logger_intercept(&obj(vec![])).unwrap(), LoggerIntercept::default());
+
+  for bad in [
+    ConfigValue::String(String::new()),
+    cfg_val!("   "),
+    obj(vec![("name", cfg_val!(""))]),
+    obj(vec![("name", cfg_val!("  "))]),
+    obj(vec![("level", cfg_val!("verbose"))]),
+    obj(vec![("level", cfg_val!(-1))]),
+    obj(vec![("level", cfg_val!(256))]),
+    obj(vec![("level", cfg_val!(true))]),
+    obj(vec![("typo", cfg_val!(1))]),
+    cfg_val!(null),
+    cfg_val!(true),
+    cfg_val!(7),
+    cfg_val!(["api"]),
+  ] {
+    assert!(cordis_cli::parse_logger_intercept(&bad).is_err(), "must reject: {bad:?}");
+  }
+
+  let dir = TestProject::new("decl-logger-intercept");
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    concat!(
+      "- id: p1\n  name: probe\n  inject: [std:logger]\n  intercept:\n    std:logger:\n      name: outer-log\n      level: debug\n",
+      "- id: p2\n  name: probe\n  inject: [std:logger]\n  intercept:\n    logger:\n      name: alias-log\n      level: 4\n",
+      "- id: p3\n  name: probe\n  inject:\n    std:logger:\n      name: inject-log\n      level: warn\n",
+      "- id: p4\n  name: probe\n  inject:\n    logger:\n      name: inject-alias\n      level: 1\n",
+    ),
+  );
+  let (ctx, fs, comps) = (Context::new(), Fs::new(), ComponentMap::new());
+  let _mount = fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).unwrap();
+  let svc = Arc::new(LoggerService::with_buffer_capacity(0));
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
+  }
+  let _prov = ctx.provide(svc).unwrap();
+  let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<u8>)>::new()));
+  let seen_c = Arc::clone(&seen);
+  comps.register(
+    "probe",
+    Component::with_config::<ConfigValue, _>(move |c: Context, _| {
+      let logger = c.service::<LoggerService>()?.call(None);
+      seen_c.lock().unwrap().push((logger.name, logger.level));
+      Ok(EffectOutput::None)
+    })
+    .with_name("probe"),
+  );
+  let inc = Include::start(ctx.clone(), fs.clone(), IncludeConfig { path: url::Url::from_file_path(&cfg_path).unwrap().to_string(), ..Default::default() }, comps.clone()).await.unwrap();
+  inc.settle().await.unwrap();
+  let mut got = seen.lock().unwrap().clone();
+  got.sort();
+  assert_eq!(
+    got,
+    vec![
+      ("alias-log".to_owned(), Some(4)),
+      ("inject-alias".to_owned(), Some(1)),
+      ("inject-log".to_owned(), Some(LoggerLevel::Warn.as_u8())),
+      ("outer-log".to_owned(), Some(LoggerLevel::Debug.as_u8())),
+    ]
+  );
+  inc.dispose().await.unwrap();
+
+  let bad_cfg = dir.write_file("bad.yml", "- id: b1\n  name: probe\n  intercept:\n    std:logger:\n      level: bogus\n");
+  let err = Include::start(ctx, fs, IncludeConfig { path: url::Url::from_file_path(&bad_cfg).unwrap().to_string(), ..Default::default() }, comps).await;
+  assert_err_contains(err, "invalid intercept.logger");
+}

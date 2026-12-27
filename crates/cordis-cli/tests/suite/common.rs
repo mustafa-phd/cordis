@@ -328,9 +328,9 @@ pub(crate) async fn send_raw_http_request(port: u16, raw_req: &str) -> String {
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect loopback HTTP");
   stream.write_all(raw_req.as_bytes()).await.expect("write raw HTTP request");
-  let mut resp = String::new();
-  stream.read_to_string(&mut resp).await.expect("read raw HTTP response");
-  resp
+  let mut resp = Vec::new();
+  stream.read_to_end(&mut resp).await.expect("read raw HTTP response");
+  String::from_utf8_lossy(&resp).into_owned()
 }
 #[cfg(all(any(feature = "server", feature = "hmr"), not(target_arch = "wasm32")))]
 pub(crate) async fn send_raw_http_get(port: u16, path: &str) -> String {
