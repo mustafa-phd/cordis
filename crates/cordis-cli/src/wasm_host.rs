@@ -4,6 +4,7 @@ use crate::{MAX_EVAL_DEPTH, MAX_MANIFEST_FILE_BYTES, ensure, include::merge_comp
 use cordis_core::{Component as CoreComponent, CoreError, Inject, lock::lock};
 use cordis_fs::{ConfineError, FsIntercept, FsPermissionSet, PathInput, canonicalize_confined, has_traversal_or_abs, parent_dir_or_dot, resolve_path};
 use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
+use cordis_logger::{LoggerIntercept, LoggerLevel};
 use cordis_package_wasm::{
   VerifiedWasmBundle, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmHostError, WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceProfile,
   WasmSignedEnvelope, WasmWasiPolicy, WireConfigValue, decode_and_validate_sidecar, decode_wasm_envelope, is_wasm_path, load_wasm_sidecar_manifest_confined, parse_blake3_hex,
@@ -549,6 +550,48 @@ pub fn parse_template_intercept(spec: &ConfigValue) -> Result<TemplateInterceptM
   validate_rel_path(ns, "namespace").map_err(|e| tplerr(&e))?;
   ensure(Path::new(ns).components().any(|c| matches!(c, Component::Normal(_))), || tplerr(&"invalid namespace path"))?;
   Ok(TemplateInterceptMeta { namespace: Some(ns.to_owned()) })
+}
+pub fn parse_logger_intercept(spec: &ConfigValue) -> Result<LoggerIntercept, CoreError> {
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum LevelSpec {
+    Num(u8),
+    Name(String),
+  }
+  #[derive(Deserialize)]
+  #[serde(deny_unknown_fields)]
+  struct LoggerObj {
+    name: Option<String>,
+    level: Option<LevelSpec>,
+    required: Option<bool>,
+  }
+  let logerr = |m: &dyn std::fmt::Display| CoreError::custom(format!("invalid intercept.logger: {m}"));
+  match spec {
+    ConfigValue::String(name) => {
+      let trimmed = name.trim();
+      ensure(!trimmed.is_empty(), || logerr(&"name must not be empty"))?;
+      Ok(LoggerIntercept { name: Some(trimmed.to_owned()), level: None })
+    }
+    ConfigValue::Object(_) => {
+      let o: LoggerObj = crate::config::deserialize_config_value(spec, false, false).map_err(|e| logerr(&e))?;
+      let _ = o.required;
+      let name = match o.name {
+        Some(n) => {
+          let trimmed = n.trim();
+          ensure(!trimmed.is_empty(), || logerr(&"name must not be empty"))?;
+          Some(trimmed.to_owned())
+        }
+        None => None,
+      };
+      let level = match o.level {
+        Some(LevelSpec::Num(n)) => Some(n),
+        Some(LevelSpec::Name(s)) => Some(LoggerLevel::parse(&s).ok_or_else(|| logerr(&format!("unknown log level `{s}`")))?.as_u8()),
+        None => None,
+      };
+      Ok(LoggerIntercept { name, level })
+    }
+    _ => Err(logerr(&format!("expected string or object, got {}", spec.kind()))),
+  }
 }
 pub fn load_wasm_manifest_file(path: &Path) -> Result<WasmPluginManifest, String> {
   let b = cordis_fs::read_bounded_bytes(path, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read manifest {}: {e}", path.display()))?;

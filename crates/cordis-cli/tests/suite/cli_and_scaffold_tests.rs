@@ -1210,16 +1210,21 @@ fn logger_json_output_format_returns_feature_error_without_json_feature() {
   };
   assert!(cordis_logger::encode_record(cordis_logger::FormatOptions { format: OutputFormat::Json, ..Default::default() }, &msg).unwrap_err().contains("json"));
 }
-#[cfg(all(feature = "builder", not(feature = "json")))]
+#[cfg(feature = "builder")]
 #[test]
-fn cli_json_flags_fail_fast_without_json_feature() {
-  let dir = TestProject::new("cli-json-disabled");
+fn cli_builder_enables_json_flags_without_feature_error() {
+  let dir = TestProject::new("cli-json-enabled");
   let cfg_path = dir.write_file("cordis.yml", "[]\n");
   let c = cfg_path.to_str().unwrap();
-  for args in [&["info", "--json", c][..], &["check", "--json", c], &["--quiet", "check", "--json", c], &["doctor", "--json", c], &["--quiet", "doctor", "--json", c], &["build", "--json", c]] {
+  for args in [&["info", "--json", c][..], &["check", "--json", c], &["doctor", "--json", c]] {
     let out = run_bin(args, &[]);
-    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("requires the `json` feature") && out.stdout.is_empty(), "for {args:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !stderr.contains("requires the `json` feature"), "for {args:?}: stderr={stderr}");
+    assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok(), "invalid JSON stdout for {args:?}");
   }
+  let build_out = run_bin(&["build", "--json", c], &[]);
+  let build_stderr = String::from_utf8_lossy(&build_out.stderr);
+  assert!(!build_stderr.contains("requires the `json` feature"), "build --json must not reject json feature: stderr={build_stderr}");
 }
 #[cfg(feature = "builder")]
 #[test]

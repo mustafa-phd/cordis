@@ -8,8 +8,8 @@ use cordis_cli::{
   EnvLoadOptions, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, InfoOptions, KeygenOptions, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, NativeRuntime,
   PatchOptions, PathSegment, SignLedgerOptions, VerifyLedgerOptions, WorkerConfig, apply_patches, build_logger, build_spec_spawner, builtin_service_feature, check_yaml_content, compiled_features,
   format_doctor_report, format_info, interpolate_env_with, load_secret_key, load_secret_key_async, load_trust_store_from_paths, overlay_layers_to_patches, parse_args, parse_cli_config_value,
-  parse_fs_intercept, parse_overlay_yaml, parse_yaml, resolve_cli_env_files, resolve_config_sync, resolve_core_scalar, resolve_overlay_paths, run_doctor, run_keygen, run_sign_ledger,
-  run_verify_ledger, try_collect_info, try_resolve_env_files, validate_builtin_service_config, validate_mode_name, validate_secret_key_permissions,
+  parse_fs_intercept, parse_logger_intercept, parse_overlay_yaml, parse_yaml, resolve_cli_env_files, resolve_config_sync, resolve_core_scalar, resolve_overlay_paths, run_doctor, run_keygen,
+  run_sign_ledger, run_verify_ledger, try_collect_info, try_resolve_env_files, validate_builtin_service_config, validate_mode_name, validate_secret_key_permissions,
 };
 #[cfg(feature = "builder")]
 use cordis_cli::{BuildError, run_dev, validate_rust_plugin_source};
@@ -21,8 +21,8 @@ use cordis_cli::{
 };
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot};
 use cordis_fs::{Fs, FsProvider, LocalFs, PathInput};
-use cordis_integrity::{IntegrityLedger, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, TrustStore};
-use cordis_logger::{Exporter, Message};
+use cordis_integrity::{IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65Signature, TrustStore};
+use cordis_logger::{Exporter, LoggerIntercept, LoggerLevel, LoggerService, Message};
 use cordis_package_wasm::wasm_policy::is_forbidden_native_extension;
 use cordis_spec::SchemaType;
 use cordis_spec::schema::MAX_SCHEMA_DEPTH;
@@ -1626,9 +1626,11 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
   let (other_sk, other_pk) = (dir.join("other.sk"), dir.join("other.pk"));
   keygen(&other_sk, &other_pk, true).unwrap();
   assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![ps(&other_pk)] }).unwrap_err().contains("untrusted"));
-  let mut bad_sig = std::fs::read(&signed.signature_path).unwrap();
-  *bad_sig.last_mut().unwrap() ^= 0x01;
-  let bad_sig_p = dir.write_file("tampered.sig", &bad_sig);
+  let mut cp = LedgerCheckpoint::from_postcard(&std::fs::read(&signed.signature_path).unwrap()).unwrap();
+  let mut sig_bytes = *cp.signature.as_bytes();
+  sig_bytes[0] ^= 0x01;
+  cp.signature = MlDsa65Signature::from_bytes(sig_bytes);
+  let bad_sig_p = dir.write_file("tampered.sig", cp.to_postcard().unwrap());
   assert_err_contains(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(ps(&bad_sig_p)), trust_keys: vec![ps(&pk_path)] }), "signature");
   let mut bad_ledger = raw.clone();
   let mid = bad_ledger.len() / 2;
@@ -2161,4 +2163,60 @@ fn check_and_doctor_unify_wasm_specifiers_matched_build_abs_sidecars_and_travers
   let doc_rel = run_doctor(&rel_opts, Some(&BTreeMap::new()), Some(dir.path()));
   let rel_check = find_check(&doc_rel, &format!("plugin:{rel_esc}"));
   assert_eq!(rel_check.status, CheckStatus::Fail, "relative traversal must fail doctor confinement: {rel_check:?}");
+}
+
+#[tokio::test]
+async fn logger_intercept_parsing_and_native_runtime_error_event_attachment() {
+  // 1. Validate parse_logger_intercept for string, object (numeric & named levels), optional required, and error cases.
+  assert_eq!(parse_logger_intercept(&cfg_val!("custom:svc")).unwrap(), LoggerIntercept { name: Some("custom:svc".into()), level: None });
+  assert_eq!(parse_logger_intercept(&obj([("name", cfg_val!("auth")), ("level", cfg_val!("debug"))])).unwrap(), LoggerIntercept { name: Some("auth".into()), level: Some(LoggerLevel::Debug.as_u8()) });
+  assert_eq!(parse_logger_intercept(&obj([("level", ConfigValue::Int(1)), ("required", ConfigValue::Bool(false))])).unwrap(), LoggerIntercept { name: None, level: Some(LoggerLevel::Warn.as_u8()) });
+  assert_err_contains(parse_logger_intercept(&cfg_val!("   ")), "empty");
+  assert_err_contains(parse_logger_intercept(&obj([("level", cfg_val!("bogus"))])), "unknown log level");
+  assert_err_contains(parse_logger_intercept(&obj([("unknown", ConfigValue::Bool(true))])), "invalid intercept.logger");
+
+  // 2. NativeRuntime::boot provides LoggerService on `std:logger` and attaches realm-filtered ErrorEvent logging.
+  let dir = TestProject::new("logger-rt-attach");
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let svc = LoggerService::with_history_capacity(64);
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.set_level_filter(None);
+  let rt =
+    NativeRuntime::boot(&WorkerConfig { path: ps(&cfg_path), base_url: Some(ps(dir.path())), env: no_env_opts(), ..Default::default() }, &svc.logger("cli"), BootOptions::default()).await.unwrap();
+  let scoped = rt.ctx().get_service::<LoggerService>().expect("NativeRuntime must provide LoggerService on std:logger");
+  let root_log = scoped.call(None);
+  assert_eq!(root_log.name, "root");
+
+  // Spawn a child fiber that fails synchronously inside the same realm -> ErrorEvent logged to LoggerService history.
+  let failing = Component::new(|_ctx| Err(CoreError::custom("boom-in-runtime"))).with_name("FailingPlugin");
+  let child = rt.ctx().use_component(failing).unwrap();
+  assert!(child.await_active().await.is_err());
+  let history = svc.history();
+  assert!(
+    history.iter().any(|m| m.name.as_ref() == "failing-plugin" && m.args.iter().any(|a| matches!(a, cordis_logger::LogValue::String(s) if s.contains("boom-in-runtime")))),
+    "expected failing-plugin error in history, got: {history:?}"
+  );
+
+  // 3. Declarative `intercept` for `std:logger` via Include passes LoggerIntercept to plugins.
+  let observed = Arc::new(Mutex::new(None::<(String, Option<u8>)>));
+  let obs_c = Arc::clone(&observed);
+  let comps = ComponentMap::new();
+  comps.register(
+    "probe",
+    Component::new(move |ctx| {
+      let log = ctx.service::<LoggerService>()?.call(None);
+      *obs_c.lock().unwrap() = Some((log.name, log.level));
+      Ok(EffectOutput::None)
+    }),
+  );
+  let spawner = build_spec_spawner(comps);
+  let decl_ctx = Context::new();
+  decl_ctx.provide(Arc::new(svc.clone())).unwrap();
+  let decl = obj([("id", cfg_val!("p1")), ("name", cfg_val!("probe")), ("intercept", obj([("std:logger", obj([("name", cfg_val!("intercepted:probe")), ("level", cfg_val!("trace"))]))]))]);
+  let f = spawner(&decl_ctx, decl).unwrap();
+  f.await_active().await.unwrap();
+  assert_eq!(observed.lock().unwrap().as_ref(), Some(&("intercepted:probe".to_owned(), Some(LoggerLevel::Trace.as_u8()))));
+  rt.shutdown().await;
 }

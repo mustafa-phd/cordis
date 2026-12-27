@@ -16,7 +16,7 @@ pub use message::{Bindings, BindingsIter, LogValue, MAX_TLS_POOL_BINDING_BYTES, 
 pub use rotation::RotationPolicy;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rotation::{FileExporter, FileExporterConfig};
-pub use service::{Logger, LoggerService};
+pub use service::{DEFAULT_HISTORY_CAPACITY, Logger, LoggerIntercept, LoggerService, logger_component};
 pub use sink::{BackpressureMode, ConsoleExporter, ConsoleStream, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, Exporter, ExporterConfig};
 pub use trace::{
   Instrument, Instrumented, MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS, MAX_SPAN_KEY_BYTES, MAX_SPAN_NAME_BYTES, MAX_SPAN_VALUE_DEPTH, Span, SpanContext, SpanFields, SpanFieldsIter, SpanGuard,
