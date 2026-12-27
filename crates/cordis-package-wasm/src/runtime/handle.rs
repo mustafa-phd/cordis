@@ -27,23 +27,45 @@ pub(super) type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 pub(super) type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 pub(super) const MAX_GUEST_ERROR_BYTES: usize = 4 * 1024;
 const FALLBACK_CHECKIN_DISPOSE_TIMEOUT: Duration = Duration::from_secs(5);
-methods! { pub(super) fn truncate_guest_error(msg: String) -> String => { let mut msg = msg; when!(msg.len() > MAX_GUEST_ERROR_BYTES => msg.truncate(msg.floor_char_boundary(MAX_GUEST_ERROR_BYTES))); msg }; }
-def_struct! {
-  struct CheckedOutInstance<P> { live: LivePluginInstance, permit: P, next_stack: ActivePluginStack, deadline: Option<Option<tokio::time::Instant>>, dispose_rx: Option<watch::Receiver<bool>>, }
-  #[derive(Clone)] pub(super) struct CachedCompiledPlugin { pub(super) plugin_pre: Arc<PluginPre>, }
+pub(super) fn truncate_guest_error(msg: String) -> String {
+  let mut msg = msg;
+  if msg.len() > MAX_GUEST_ERROR_BYTES {
+    msg.truncate(msg.floor_char_boundary(MAX_GUEST_ERROR_BYTES));
+  }
+  msg
+}
+struct CheckedOutInstance<P> {
+  live: LivePluginInstance,
+  permit: P,
+  next_stack: ActivePluginStack,
+  deadline: Option<Option<tokio::time::Instant>>,
+  dispose_rx: Option<watch::Receiver<bool>>,
+}
+#[derive(Clone)]
+pub(super) struct CachedCompiledPlugin {
+  pub(super) plugin_pre: Arc<PluginPre>,
 }
 pub(super) enum PluginPre {
   CordisPlugin(bindings::PluginPre<WasmStoreState>),
   #[cfg(feature = "wasi-http")]
   WasiHttpProxy(wasi_http::WasiHttpProxyPre),
+  WasiCliCommand(wasmtime_wasi::p2::bindings::CommandPre<WasmStoreState>),
 }
 impl PluginPre {
-  methods! { pub(super) fn world(&self) -> WasmComponentWorld => match self { Self::CordisPlugin(_) => WasmComponentWorld::CordisPlugin, #[cfg(feature = "wasi-http")] Self::WasiHttpProxy(_) => WasmComponentWorld::WasiHttpProxy }; }
+  pub(super) fn world(&self) -> WasmComponentWorld {
+    match self {
+      Self::CordisPlugin(_) => WasmComponentWorld::CordisPlugin,
+      #[cfg(feature = "wasi-http")]
+      Self::WasiHttpProxy(_) => WasmComponentWorld::WasiHttpProxy,
+      Self::WasiCliCommand(_) => WasmComponentWorld::WasiCliCommand,
+    }
+  }
   pub(super) async fn instantiate_async(&self, store: &mut Store<WasmStoreState>) -> wasmtime::Result<LiveBindings> {
     match self {
       Self::CordisPlugin(pre) => Ok(LiveBindings::CordisPlugin(pre.instantiate_async(store).await?)),
       #[cfg(feature = "wasi-http")]
       Self::WasiHttpProxy(pre) => Ok(LiveBindings::WasiHttpProxy(pre.instantiate_async(store).await?)),
+      Self::WasiCliCommand(pre) => Ok(LiveBindings::WasiCliCommand(pre.instantiate_async(store).await?)),
     }
   }
 }
@@ -51,47 +73,106 @@ pub(super) enum LiveBindings {
   CordisPlugin(bindings::Plugin),
   #[cfg(feature = "wasi-http")]
   WasiHttpProxy(wasi_http::WasiHttpProxy),
+  WasiCliCommand(wasmtime_wasi::p2::bindings::Command),
+}
+/// Captured result of executing a `wasi:cli/command` component via [`WasmPluginHandle::run_wasi_command`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasiCommandOutput {
+  pub exit_code: i32,
+  pub stdout: Vec<u8>,
+  pub stderr: Vec<u8>,
 }
 pub(super) type InFlightCompileOutcome = Option<Result<CachedCompiledPlugin, String>>;
 pub(super) type InFlightCompileSender = watch::Sender<InFlightCompileOutcome>;
 pub(super) type InFlightCompileMap = Arc<Mutex<HashMap<Blake3Hash, InFlightCompileSender>>>;
-def_struct! {
-  #[derive(Clone)] pub struct CompiledWasmPlugin {
-    pub(super) name: String, pub(super) digest: Blake3Hash, pub(super) signer_key_id: Option<Blake3Hash>, pub(super) verified_manifest_digest: Option<Blake3Hash>,
-    pub(super) verified_manifest_envelope: Option<Arc<crate::signature::WasmSignedEnvelope>>, pub(super) trust_store_gen: u64, pub(super) verified_validity_window: (Option<u64>, Option<u64>),
-    pub(super) plugin_pre: Arc<PluginPre>,
-  }
+#[derive(Clone)]
+pub struct CompiledWasmPlugin {
+  pub(super) name: String,
+  pub(super) digest: Blake3Hash,
+  pub(super) signer_key_id: Option<Blake3Hash>,
+  pub(super) verified_manifest_digest: Option<Blake3Hash>,
+  pub(super) verified_manifest_envelope: Option<Arc<crate::signature::WasmSignedEnvelope>>,
+  pub(super) trust_store_gen: u64,
+  pub(super) verified_validity_window: (Option<u64>, Option<u64>),
+  pub(super) plugin_pre: Arc<PluginPre>,
 }
 impl CompiledWasmPlugin {
-  methods! {
-    pub fn name(&self) -> &str => &self.name;
-    #[inline] pub fn abi_version(&self) -> WasmPluginAbiVersion => WasmPluginAbiVersion::V1_0_0;
-    #[inline] pub fn world(&self) -> WasmComponentWorld => self.plugin_pre.world();
-    pub fn digest(&self) -> Blake3Hash => self.digest;
-    pub fn signer_key_id(&self) -> Option<Blake3Hash> => self.signer_key_id;
-    pub fn verified_manifest_digest(&self) -> Option<Blake3Hash> => self.verified_manifest_digest;
-    #[doc(hidden)] pub fn same_pre(&self, other: &Self) -> bool => Arc::ptr_eq(&self.plugin_pre, &other.plugin_pre);
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+  #[inline]
+  pub fn abi_version(&self) -> WasmPluginAbiVersion {
+    WasmPluginAbiVersion::V1_0_0
+  }
+  #[inline]
+  pub fn world(&self) -> WasmComponentWorld {
+    self.plugin_pre.world()
+  }
+  pub fn digest(&self) -> Blake3Hash {
+    self.digest
+  }
+  pub fn signer_key_id(&self) -> Option<Blake3Hash> {
+    self.signer_key_id
+  }
+  pub fn verified_manifest_digest(&self) -> Option<Blake3Hash> {
+    self.verified_manifest_digest
+  }
+  #[doc(hidden)]
+  pub fn same_pre(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.plugin_pre, &other.plugin_pre)
   }
 }
-def_enum! { #[derive(Clone)] pub(super) enum ActivePluginStack { Inline { ids: [u64; 2], len: u8 }, Heap(Vec<u64>), } }
+#[derive(Clone)]
+pub(super) enum ActivePluginStack {
+  Inline { ids: [u64; 2], len: u8 },
+  Heap(Vec<u64>),
+}
 impl ActivePluginStack {
-  methods! {
-    #[inline] pub(super) fn single(fiber_id: u64) -> Self => Self::Inline { ids: [fiber_id, 0], len: 1 };
-    #[inline] pub(super) fn push_cloned(&self, fiber_id: u64) -> Self => {
-      let slice = match self { Self::Inline { ids, len } if (*len as usize) < ids.len() => { let mut next = *ids; next[*len as usize] = fiber_id; return Self::Inline { ids: next, len: *len + 1 }; } Self::Inline { ids, .. } => ids.as_slice(), Self::Heap(v) => v.as_slice() };
-      let mut next = Vec::with_capacity(slice.len() + 1);
-      next.extend_from_slice(slice);
-      next.push(fiber_id);
-      Self::Heap(next)
+  #[inline]
+  pub(super) fn single(fiber_id: u64) -> Self {
+    Self::Inline { ids: [fiber_id, 0], len: 1 }
+  }
+  #[inline]
+  pub(super) fn push_cloned(&self, fiber_id: u64) -> Self {
+    let slice = match self {
+      Self::Inline { ids, len } if (*len as usize) < ids.len() => {
+        let mut next = *ids;
+        next[*len as usize] = fiber_id;
+        return Self::Inline { ids: next, len: *len + 1 };
+      }
+      Self::Inline { ids, .. } => ids.as_slice(),
+      Self::Heap(v) => v.as_slice(),
     };
-    #[inline] pub(super) fn count(&self, fiber_id: u64) -> usize => match self { Self::Inline { ids, len } => &ids[..*len as usize], Self::Heap(v) => v.as_slice() }.iter().filter(|&&id| id == fiber_id).count();
+    let mut next = Vec::with_capacity(slice.len() + 1);
+    next.extend_from_slice(slice);
+    next.push(fiber_id);
+    Self::Heap(next)
+  }
+  #[inline]
+  pub(super) fn count(&self, fiber_id: u64) -> usize {
+    match self {
+      Self::Inline { ids, len } => &ids[..*len as usize],
+      Self::Heap(v) => v.as_slice(),
+    }
+    .iter()
+    .filter(|&&id| id == fiber_id)
+    .count()
   }
 }
 tokio::task_local! { static ACTIVE_PLUGIN_STACK: ActivePluginStack; }
-methods! {
-  pub(super) fn active_plugin_fiber_depth(fiber_id: u64) -> usize => ACTIVE_PLUGIN_STACK.try_with(|s| s.count(fiber_id)).unwrap_or(0);
-  pub(super) fn try_push_active_plugin_fiber(fiber_id: u64) -> Result<ActivePluginStack, usize> => ACTIVE_PLUGIN_STACK.try_with(|s| { let d = s.count(fiber_id); if d >= 1 { Err(d) } else { Ok(s.push_cloned(fiber_id)) } }).unwrap_or_else(|_| Ok(ActivePluginStack::single(fiber_id)));
-  pub(super) fn current_active_plugin_stack() -> Option<ActivePluginStack> => ACTIVE_PLUGIN_STACK.try_with(Clone::clone).ok();
+pub(super) fn active_plugin_fiber_depth(fiber_id: u64) -> usize {
+  ACTIVE_PLUGIN_STACK.try_with(|s| s.count(fiber_id)).unwrap_or(0)
+}
+pub(super) fn try_push_active_plugin_fiber(fiber_id: u64) -> Result<ActivePluginStack, usize> {
+  ACTIVE_PLUGIN_STACK
+    .try_with(|s| {
+      let d = s.count(fiber_id);
+      if d >= 1 { Err(d) } else { Ok(s.push_cloned(fiber_id)) }
+    })
+    .unwrap_or_else(|_| Ok(ActivePluginStack::single(fiber_id)))
+}
+pub(super) fn current_active_plugin_stack() -> Option<ActivePluginStack> {
+  ACTIVE_PLUGIN_STACK.try_with(Clone::clone).ok()
 }
 pub(super) async fn with_active_plugin_fiber<F: Future<Output = T>, T>(fiber_id: u64, fut: F) -> T {
   let next = ACTIVE_PLUGIN_STACK.try_with(|s| s.push_cloned(fiber_id)).unwrap_or_else(|_| ActivePluginStack::single(fiber_id));
@@ -113,7 +194,9 @@ async fn poll_once_ready<T, F: Future<Output = T>>(fut: &mut std::pin::Pin<&mut 
 }
 #[inline]
 pub(super) async fn run_with_timeout<T, F: Future<Output = T>>(timeout: Option<Duration>, fut: F) -> Result<T, Duration> {
-  let_or!(Some(dur) = timeout => return Ok(fut.await));
+  let Some(dur) = timeout else {
+    return Ok(fut.await);
+  };
   let mut fut = pin!(fut);
   if let Some(val) = poll_once_ready(&mut fut).await {
     return Ok(val);
@@ -126,7 +209,9 @@ async fn race_disposed_slow<T, F: Future<Output = T>>(
   fut: std::pin::Pin<&mut F>,
 ) -> Option<Result<T, Duration>> {
   let rx = dispose_rx.get_or_insert_with(|| dispose_tx.subscribe());
-  bail_if!(*rx.borrow() || disposed.load(Ordering::Acquire), None);
+  if *rx.borrow() || disposed.load(Ordering::Acquire) {
+    return None;
+  }
   if let Some((dur, deadline)) = timeout
     && let Some(instant) = *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur))
   {
@@ -144,7 +229,9 @@ async fn race_disposed_slow<T, F: Future<Output = T>>(
 pub(super) async fn race_disposed_inner<T, F: Future<Output = T>>(
   disposed: &AtomicBool, dispose_tx: &watch::Sender<bool>, dispose_rx: &mut Option<watch::Receiver<bool>>, timeout: Option<(Duration, &mut Option<Option<tokio::time::Instant>>)>, fut: F,
 ) -> Option<Result<T, Duration>> {
-  bail_if!(disposed.load(Ordering::Acquire), None);
+  if disposed.load(Ordering::Acquire) {
+    return None;
+  }
   if let Some((dur, ref deadline)) = timeout
     && let Some(Some(dl)) = **deadline
     && tokio::time::Instant::now() >= dl
@@ -157,34 +244,65 @@ pub(super) async fn race_disposed_inner<T, F: Future<Output = T>>(
   }
   race_disposed_slow(disposed, dispose_tx, dispose_rx, timeout, fut).await
 }
-def_struct! { pub(super) struct InFlightCompileGuard { pub(super) map: InFlightCompileMap, pub(super) digest: Blake3Hash, pub(super) tx: InFlightCompileSender, } }
-impl Drop for InFlightCompileGuard {
-  methods! { fn drop(&mut self) => { let mut map = lock(&self.map); when!(map.get(&self.digest).is_some_and(|e| e.same_channel(&self.tx)) => map.remove(&self.digest)); }; }
+pub(super) struct InFlightCompileGuard {
+  pub(super) map: InFlightCompileMap,
+  pub(super) digest: Blake3Hash,
+  pub(super) tx: InFlightCompileSender,
 }
-def_struct! { struct CallRaceState { timeout: Option<Duration>, deadline: Option<Option<tokio::time::Instant>>, dispose_rx: Option<watch::Receiver<bool>>, } }
+impl Drop for InFlightCompileGuard {
+  fn drop(&mut self) {
+    let mut map = lock(&self.map);
+    if map.get(&self.digest).is_some_and(|e| e.same_channel(&self.tx)) {
+      map.remove(&self.digest);
+    }
+  }
+}
+struct CallRaceState {
+  timeout: Option<Duration>,
+  deadline: Option<Option<tokio::time::Instant>>,
+  dispose_rx: Option<watch::Receiver<bool>>,
+}
 #[derive(Clone)]
 pub struct WasmPluginHandle {
   pub(super) plugin_name: Arc<str>,
   pub(super) host: Arc<PluginInstanceHost>,
 }
 impl WasmPluginHandle {
-  methods! {
-    pub fn name(&self) -> &str => &self.plugin_name;
-    #[inline] pub fn abi_version(&self) -> WasmPluginAbiVersion => WasmPluginAbiVersion::V1_0_0;
-    #[inline] pub fn world(&self) -> WasmComponentWorld => self.host.factory.spec.plugin_pre.world();
+  pub fn name(&self) -> &str {
+    &self.plugin_name
+  }
+  #[inline]
+  pub fn abi_version(&self) -> WasmPluginAbiVersion {
+    WasmPluginAbiVersion::V1_0_0
+  }
+  #[inline]
+  pub fn world(&self) -> WasmComponentWorld {
+    self.host.factory.spec.plugin_pre.world()
   }
   pub(super) fn decode_ctx(&self, ev: Option<&str>) -> WasmErrorContext {
     let ctx = WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Decode);
     if let Some(e) = ev { ctx.with_event(e) } else { ctx }
   }
-  methods! {
-    fn err_ctx_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str) -> WasmErrorContext => WasmErrorContext::new(plugin_name, stage).with_event(label);
-    fn state_err_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str, state: &str) -> WasmHostError => WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been {state}")).with_context(Self::err_ctx_for(plugin_name, stage, label));
-    fn timeout_err_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str, timeout: Duration) -> WasmHostError => WasmHostError::CallTimedOut { timeout }.with_context(Self::err_ctx_for(plugin_name, stage, label).with_trap(WasmTrapKind::CallTimedOut { timeout }));
-    fn call_err_ctx(&self, stage: WasmLifecycleStage, label: &str) -> WasmErrorContext => Self::err_ctx_for(&self.plugin_name, stage, label);
-    fn state_err(&self, stage: WasmLifecycleStage, label: &str, state: &str) -> WasmHostError => Self::state_err_for(&self.plugin_name, stage, label, state);
-    fn timeout_err(&self, stage: WasmLifecycleStage, label: &str, timeout: Duration) -> WasmHostError => Self::timeout_err_for(&self.plugin_name, stage, label, timeout);
-    fn reentrant_err(&self, stage: WasmLifecycleStage, label: &str, fiber_id: u64, active_depth: usize) -> WasmHostError => WasmHostError::ReentrantCall { plugin_name: self.plugin_name.to_string(), fiber_id, active_depth }.with_context(self.call_err_ctx(stage, label));
+  fn err_ctx_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str) -> WasmErrorContext {
+    WasmErrorContext::new(plugin_name, stage).with_event(label)
+  }
+  fn state_err_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str, state: &str) -> WasmHostError {
+    WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been {state}")).with_context(Self::err_ctx_for(plugin_name, stage, label))
+  }
+  fn timeout_err_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str, timeout: Duration) -> WasmHostError {
+    WasmHostError::CallTimedOut { timeout }.with_context(Self::err_ctx_for(plugin_name, stage, label).with_trap(WasmTrapKind::CallTimedOut { timeout }))
+  }
+  fn call_err_ctx(&self, stage: WasmLifecycleStage, label: &str) -> WasmErrorContext {
+    Self::err_ctx_for(&self.plugin_name, stage, label)
+  }
+  fn state_err(&self, stage: WasmLifecycleStage, label: &str, state: &str) -> WasmHostError {
+    Self::state_err_for(&self.plugin_name, stage, label, state)
+  }
+  fn timeout_err(&self, stage: WasmLifecycleStage, label: &str, timeout: Duration) -> WasmHostError {
+    Self::timeout_err_for(&self.plugin_name, stage, label, timeout)
+  }
+  fn reentrant_err(&self, stage: WasmLifecycleStage, label: &str, fiber_id: u64, active_depth: usize) -> WasmHostError {
+    WasmHostError::ReentrantCall { plugin_name: self.plugin_name.to_string(), fiber_id, active_depth }.with_context(self.call_err_ctx(stage, label))
   }
   fn map_race_err<'a, T, L>(&self, stage: WasmLifecycleStage, label: &L, outcome: Option<Result<T, Duration>>) -> Result<T, WasmHostError>
   where
@@ -205,7 +323,9 @@ impl WasmPluginHandle {
   where
     L: Fn() -> Cow<'a, str>,
   {
-    bail_if!(self.host.factory.spec.limits.idle_ttl.is_some(), Ok(None));
+    if self.host.factory.spec.limits.idle_ttl.is_some() {
+      return Ok(None);
+    }
     let fiber_id = self.host.resources.fiber_id();
     let next_stack = try_push_active_plugin_fiber(fiber_id).map_err(|d| self.reentrant_err(stage, label().as_ref(), fiber_id, d))?;
     let permit = match self.host.permits.try_acquire() {
@@ -213,8 +333,12 @@ impl WasmPluginHandle {
       Err(tokio::sync::TryAcquireError::Closed) => return Err(self.state_err(stage, label().as_ref(), "disposed")),
       Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(None),
     };
-    bail_if!(self.host.disposing.load(Ordering::Acquire), Err(self.state_err(stage, label().as_ref(), "disposed")));
-    bail_if!(self.host.factory.aborted.load(Ordering::Acquire), Err(self.state_err(stage, label().as_ref(), "aborted")));
+    if self.host.disposing.load(Ordering::Acquire) {
+      return Err(self.state_err(stage, label().as_ref(), "disposed"));
+    }
+    if self.host.factory.aborted.load(Ordering::Acquire) {
+      return Err(self.state_err(stage, label().as_ref(), "aborted"));
+    }
     let Some(live) = lock(&self.host.idle).pop_back() else { return Ok(None) };
     Ok(Some(CheckedOutInstance { live, permit, next_stack, deadline: None, dispose_rx: None }))
   }
@@ -226,7 +350,9 @@ impl WasmPluginHandle {
     L: Fn() -> Cow<'a, str>,
   {
     let disposed = || self.state_err(stage, label().as_ref(), "disposed");
-    bail_if!(self.host.disposing.load(Ordering::Acquire), Err(disposed()));
+    if self.host.disposing.load(Ordering::Acquire) {
+      return Err(disposed());
+    }
     let fiber_id = self.host.resources.fiber_id();
     let (next_stack, timeout) = (try_push_active_plugin_fiber(fiber_id).map_err(|d| self.reentrant_err(stage, label().as_ref(), fiber_id, d))?, self.host.factory.spec.limits.max_call_duration);
     let (mut deadline, mut dispose_rx) = (None, None);
@@ -257,7 +383,9 @@ impl WasmPluginHandle {
   fn drain_expired_idle(idle: &mut std::collections::VecDeque<LivePluginInstance>, now: tokio::time::Instant) -> Vec<LivePluginInstance> {
     let mut expired = Vec::new();
     while idle.front().is_some_and(|inst| inst.is_idle_expired(now)) {
-      when!(let Some(inst) = idle.pop_front() => expired.push(inst));
+      if let Some(inst) = idle.pop_front() {
+        expired.push(inst);
+      }
     }
     expired
   }
@@ -267,8 +395,12 @@ impl WasmPluginHandle {
   {
     let CallRaceState { timeout, mut deadline, mut dispose_rx } = race;
     let disposed = || self.state_err(stage, label().as_ref(), "disposed");
-    bail_if!(self.host.disposing.load(Ordering::Acquire), Err(disposed()));
-    bail_if!(self.host.factory.aborted.load(Ordering::Acquire), Err(self.state_err(stage, label().as_ref(), "aborted")));
+    if self.host.disposing.load(Ordering::Acquire) {
+      return Err(disposed());
+    }
+    if self.host.factory.aborted.load(Ordering::Acquire) {
+      return Err(self.state_err(stage, label().as_ref(), "aborted"));
+    }
     let (popped, expired) = if self.host.factory.spec.limits.idle_ttl.is_some() {
       let mut idle = lock(&self.host.idle);
       let expired = Self::drain_expired_idle(&mut idle, tokio::time::Instant::now());
@@ -280,7 +412,10 @@ impl WasmPluginHandle {
       let dispose_dl = timeout.and_then(|dur| (*deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur))).map(|dl| (dur, dl)));
       let dispose_fut = async {
         for mut inst in expired {
-          when!(self.host.disposing.load(Ordering::Acquire) || self.host.factory.aborted.load(Ordering::Acquire) => { drop(inst); break; });
+          if self.host.disposing.load(Ordering::Acquire) || self.host.factory.aborted.load(Ordering::Acquire) {
+            drop(inst);
+            break;
+          }
           let _ = inst.dispose(&self.plugin_name, false, dispose_dl).await;
         }
       };
@@ -290,7 +425,9 @@ impl WasmPluginHandle {
     let live = match popped {
       Some(l) => l,
       None => {
-        when!(let Some(dur) = timeout => deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur)));
+        if let Some(dur) = timeout {
+          deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
+        }
         let inst_fut = ACTIVE_PLUGIN_STACK.scope(next_stack.clone(), self.host.factory.instantiate_and_apply(true));
         self.map_race_err(stage, label, race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), inst_fut).await)??
       }
@@ -298,7 +435,9 @@ impl WasmPluginHandle {
     Ok(CheckedOutInstance { live, permit, next_stack, deadline, dispose_rx })
   }
   fn record_obs(host: &PluginInstanceHost, live: &LivePluginInstance, started: Option<Instant>, initial_fuel: u64, on_timeout: bool) {
-    let_or!((Some(obs), Some(started)) = (&host.factory.spec.observer, started) => return);
+    let (Some(obs), Some(started)) = (&host.factory.spec.observer, started) else {
+      return;
+    };
     let pending = live.store.data().pending_wasi_fuel.load(Ordering::Relaxed);
     let consumed = live.store.get_fuel().map_or_else(|_| if on_timeout { live.limits.initial_fuel.unwrap_or(0) } else { pending }, |rem| initial_fuel.saturating_sub(rem).saturating_add(pending));
     obs.record_invocation(consumed, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -311,17 +450,23 @@ impl WasmPluginHandle {
     {
       let data = live.store.data_mut();
       data.flush_stdio();
-      when!(hops != 0 => data.set_active_event_hops(0));
+      if hops != 0 {
+        data.set_active_event_hops(0);
+      }
       #[cfg(feature = "wasi-http")]
       {
         let peak = data.wasi_http_tasks.peak_tracked();
-        when!(peak > 0 && peak > host.wasi_http_peak_tracked.load(Ordering::Relaxed) => host.wasi_http_peak_tracked.fetch_max(peak, Ordering::Relaxed));
+        if peak > 0 && peak > host.wasi_http_peak_tracked.load(Ordering::Relaxed) {
+          host.wasi_http_peak_tracked.fetch_max(peak, Ordering::Relaxed);
+        }
       }
       data.reset_transient_wasi_state();
     }
     live.invocations = live.invocations.saturating_add(1);
     let now = live.limits.idle_ttl.map(|_| tokio::time::Instant::now());
-    when!(now.is_some() => live.last_used_at = now);
+    if now.is_some() {
+      live.last_used_at = now;
+    }
     let keep_alive = !live.should_recycle_on_checkin() && !host.disposing.load(Ordering::Acquire) && !host.factory.aborted.load(Ordering::Acquire);
     let (discarded, expired_on_checkin) = if keep_alive {
       let mut idle = lock(&host.idle);
@@ -346,7 +491,9 @@ impl WasmPluginHandle {
   ) {
     let (hops, started, initial_fuel, timeout) = meta;
     let (expired, discarded) = Self::checkin_sync(host, live, permit, hops, started, initial_fuel);
-    when!(!expired.is_empty() || discarded.is_some() => Self::dispose_checked_in(host, plugin_name, expired, discarded, timeout, deadline, dispose_rx).await);
+    if !expired.is_empty() || discarded.is_some() {
+      Self::dispose_checked_in(host, plugin_name, expired, discarded, timeout, deadline, dispose_rx).await;
+    }
   }
   pub(super) async fn run_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
   where
@@ -388,7 +535,11 @@ impl WasmPluginHandle {
     host: &PluginInstanceHost, plugin_name: &str, expired_on_checkin: Vec<LivePluginInstance>, discarded: Option<LivePluginInstance>, timeout: Option<Duration>,
     deadline: &mut Option<Option<tokio::time::Instant>>, dispose_rx: &mut Option<watch::Receiver<bool>>,
   ) {
-    when!(host.disposing.load(Ordering::Acquire) || host.factory.aborted.load(Ordering::Acquire) => { drop(expired_on_checkin); drop(discarded); return; });
+    if host.disposing.load(Ordering::Acquire) || host.factory.aborted.load(Ordering::Acquire) {
+      drop(expired_on_checkin);
+      drop(discarded);
+      return;
+    }
     let mut fallback_deadline: Option<Option<tokio::time::Instant>>;
     let (dispose_timeout, effective_dl) = match timeout {
       Some(dur) => {
@@ -403,7 +554,10 @@ impl WasmPluginHandle {
     };
     let dispose_fut = async {
       for mut inst in expired_on_checkin.into_iter().chain(discarded) {
-        when!(host.disposing.load(Ordering::Acquire) || host.factory.aborted.load(Ordering::Acquire) => { drop(inst); break; });
+        if host.disposing.load(Ordering::Acquire) || host.factory.aborted.load(Ordering::Acquire) {
+          drop(inst);
+          break;
+        }
         let _ = inst.dispose(plugin_name, false, effective_dl).await;
       }
     };
@@ -413,7 +567,9 @@ impl WasmPluginHandle {
   where
     L: FnOnce() -> Cow<'a, str>,
   {
-    bail_if!(actual > max, Err(WasmHostError::PayloadTooLarge { actual_bytes: actual, max_bytes: max }.with_context(self.call_err_ctx(stage, label().as_ref()))));
+    if actual > max {
+      return Err(WasmHostError::PayloadTooLarge { actual_bytes: actual, max_bytes: max }.with_context(self.call_err_ctx(stage, label().as_ref())));
+    }
     Ok(())
   }
   pub(super) fn check_return_size<'a, L>(&self, label: L, actual: usize, max: usize) -> Result<(), WasmHostError>
@@ -439,6 +595,7 @@ impl WasmPluginHandle {
           LiveBindings::CordisPlugin(b) => b.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await,
           #[cfg(feature = "wasi-http")]
           LiveBindings::WasiHttpProxy(_) => Ok(Err("component exports wasi:http/incoming-handler@0.2.0, not cordis:plugin/guest@1.0.0".to_owned())),
+          LiveBindings::WasiCliCommand(_) => Ok(Err("component exports wasi:cli/run@0.2.x, not cordis:plugin/guest@1.0.0".to_owned())),
         },
       )
       .await
@@ -454,10 +611,71 @@ impl WasmPluginHandle {
         LiveBindings::CordisPlugin(b) => b.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await,
         #[cfg(feature = "wasi-http")]
         LiveBindings::WasiHttpProxy(_) => Ok(Err("component exports wasi:http/incoming-handler@0.2.0, not cordis:plugin/guest@1.0.0".to_owned())),
+        LiveBindings::WasiCliCommand(_) => Ok(Err("component exports wasi:cli/run@0.2.x, not cordis:plugin/guest@1.0.0".to_owned())),
       })
       .await?;
     self.check_return_size(label, bytes.len(), max)?;
     Ok(bytes)
+  }
+  pub async fn run_wasi_command(&self) -> Result<WasiCommandOutput, WasmHostError> {
+    let (stage, label) = (WasmLifecycleStage::Call, || Cow::Borrowed("wasi:cli/run.run"));
+    let timeout = self.host.factory.spec.limits.max_call_duration;
+    let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = match self.try_checkout_fast(stage, &label)? {
+      Some(checked_out) => checked_out,
+      None => self.checkout_instance_slow(stage, &label).await?,
+    };
+    if !matches!(live.bindings, LiveBindings::WasiCliCommand(_)) {
+      let mut idle = lock(&self.host.idle);
+      if idle.len() < self.host.max_concurrent {
+        idle.push_back(live);
+      }
+      return Err(WasmHostError::GuestError("component does not export wasi:cli/run@0.2.x".to_owned()).with_context(self.call_err_ctx(stage, "wasi:cli/run.run")));
+    }
+    let initial_fuel =
+      live.arm_invocation(live.limits.initial_fuel, 0).map_err(|err| contextualize_wasmtime_error(&self.plugin_name, stage, Some("wasi:cli/run.run"), &self.host.factory.spec.limits, err, None))?;
+    let started = self.host.factory.spec.observer.as_ref().map(|_| Instant::now());
+    let call_outcome = race_disposed_inner(
+      &self.host.disposing,
+      &self.host.dispose_tx,
+      &mut dispose_rx,
+      timeout.map(|dur| (dur, &mut deadline)),
+      ACTIVE_PLUGIN_STACK.scope(next_stack, async {
+        let LiveBindings::WasiCliCommand(cmd) = &live.bindings else {
+          return Ok(Err(()));
+        };
+        cmd.wasi_cli_run().call_run(&mut live.store).await
+      }),
+    )
+    .await;
+    let raw_result = match call_outcome {
+      None => return Err(self.state_err(stage, "wasi:cli/run.run", "disposed")),
+      Some(Ok(res)) => res,
+      Some(Err(dur)) => {
+        let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
+        Self::record_obs(&self.host, &live, started, initial_fuel, true);
+        return Err(self.timeout_err(stage, "wasi:cli/run.run", dur));
+      }
+    };
+    let exit_result: Result<i32, wasmtime::Error> = match raw_result {
+      Ok(Ok(())) => Ok(0),
+      Ok(Err(())) => Ok(1),
+      Err(err) => match err.downcast_ref::<wasmtime_wasi::I32Exit>() {
+        Some(exit) => Ok(exit.0),
+        None => Err(err),
+      },
+    };
+    let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
+    match exit_result.and_then(|code| fuel_res.map(|()| code)) {
+      Ok(exit_code) => {
+        let (stdout, stderr) = live.store.data_mut().take_stdio_and_emit();
+        Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, (0, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
+        Ok(WasiCommandOutput { exit_code, stdout, stderr })
+      }
+      Err(err) => {
+        Self::record_obs(&self.host, &live, started, initial_fuel, false);
+        Err(Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, "wasi:cli/run.run", &mut live, err))
+      }
+    }
   }
   #[cfg(feature = "wasi-http")]
   pub async fn handle_wasi_http_request(&self, req: WasiHttpIncomingRequestData) -> Result<WasiHttpOutgoingResponseData, WasmHostError> {
@@ -465,7 +683,9 @@ impl WasmPluginHandle {
     self.check_payload_size(WasmLifecycleStage::Call, label, req.body.len(), max)?;
     let resp = self
       .run_call(WasmLifecycleStage::Call, label, 0, async |live| {
-        let_or!(LiveBindings::WasiHttpProxy(proxy) = &live.bindings => return Ok(Err("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned())));
+        let LiveBindings::WasiHttpProxy(proxy) = &live.bindings else {
+          return Ok(Err("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned()));
+        };
         let (req_res, out_res) = wasi_http::push_incoming_request_and_outparam(live.store.data_mut(), req)?;
         proxy.call_handle(&mut live.store, req_res, out_res).await?;
         match live.store.data_mut().wasi_http_tasks.take_buffered_response() {
@@ -485,7 +705,9 @@ impl WasmPluginHandle {
     let CheckedOutInstance { mut live, permit, next_stack, deadline, dispose_rx } = self.checkout_instance_owned(stage, &|| Cow::Borrowed(label_str)).await?;
     if !matches!(live.bindings, LiveBindings::WasiHttpProxy(_)) {
       let mut idle = lock(&self.host.idle);
-      when!(idle.len() < self.host.max_concurrent => idle.push_back(live));
+      if idle.len() < self.host.max_concurrent {
+        idle.push_back(live);
+      }
       return Err(WasmHostError::GuestError("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned()).with_context(err_ctx()));
     }
     let (initial_fuel, req_res, out_res, outparam_slot, effective_max_body, inbound_overflowed) = {
@@ -507,7 +729,11 @@ impl WasmPluginHandle {
     let started = host.factory.spec.observer.as_ref().map(|_| Instant::now());
     type StreamingCallFut = std::pin::Pin<Box<dyn Future<Output = Result<(), WasmHostError>> + Send + 'static>>;
     let mut call_fut: Option<StreamingCallFut> = Some(Box::pin(async move {
-      def_struct! { struct StreamingInvocationGuard { observer: Option<WasmPluginObserver>, started: Option<Instant>, recorded: bool } }
+      struct StreamingInvocationGuard {
+        observer: Option<WasmPluginObserver>,
+        started: Option<Instant>,
+        recorded: bool,
+      }
       impl Drop for StreamingInvocationGuard {
         fn drop(&mut self) {
           if !self.recorded
@@ -521,12 +747,16 @@ impl WasmPluginHandle {
       let record_err = |guard: &mut StreamingInvocationGuard, live: &LivePluginInstance, err: &WasmHostError| {
         guard.recorded = true;
         Self::record_obs(&host, live, started, initial_fuel, false);
-        when!(let Some(obs) = &guard.observer => obs.record_error(err));
+        if let Some(obs) = &guard.observer {
+          obs.record_error(err);
+        }
       };
       let (mut deadline, mut dispose_rx) = (deadline, dispose_rx);
       let outcome = {
         let call_fut = async {
-          let_or!(LiveBindings::WasiHttpProxy(proxy) = &live.bindings => return Ok(()));
+          let LiveBindings::WasiHttpProxy(proxy) = &live.bindings else {
+            return Ok(());
+          };
           proxy.call_handle(&mut live.store, req_res, out_res).await
         };
         race_disposed_inner(&host.disposing, &host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, call_fut)).await
@@ -563,7 +793,9 @@ impl WasmPluginHandle {
       StreamingReady(Result<wasi_http::CapturedOutgoingResponse, wasi_http::CapturedResponseError>),
     }
     let outcome = std::future::poll_fn(|cx| {
-      let_or!(Some(fut) = call_fut.as_mut() => return std::task::Poll::Ready(PollOutcome::Finished(Ok(()))));
+      let Some(fut) = call_fut.as_mut() else {
+        return std::task::Poll::Ready(PollOutcome::Finished(Ok(())));
+      };
       match fut.as_mut().poll(cx) {
         std::task::Poll::Ready(res) => {
           call_fut = None;
@@ -574,10 +806,9 @@ impl WasmPluginHandle {
     })
     .await;
     let map_missing_or_code = |err: Option<wasi_http::CapturedResponseError>| -> WasmHostError {
-      bail_if!(
-        inbound_overflowed.load(Ordering::Acquire),
-        WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx())
-      );
+      if inbound_overflowed.load(Ordering::Acquire) {
+        return WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx());
+      }
       match err {
         Some(e) => WasmHostError::GuestError(e.into_message()).with_context(err_ctx()),
         None => WasmHostError::GuestError("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned()).with_context(err_ctx()),
@@ -596,7 +827,9 @@ impl WasmPluginHandle {
           let guard = wasi_http::ClientCancelGuard::new(client_drop_tx);
           tokio::spawn(async move {
             let client_cancelled = async {
-              when!(client_drop_rx.await.is_err() => std::future::pending::<()>().await);
+              if client_drop_rx.await.is_err() {
+                std::future::pending::<()>().await;
+              }
             };
             let _ = select(pin!(client_cancelled), fut).await;
           });
@@ -621,53 +854,142 @@ impl WasmPluginHandle {
     let bytes = self.call_service_bytes(service, method, &payload).await?;
     decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))
   }
-  methods! {
-    #[cfg(feature = "wasi-http")] #[doc(hidden)] pub fn wasi_http_peak_tracked_resources(&self) -> usize => self.host.wasi_http_peak_tracked.load(Ordering::Relaxed);
-    pub fn health(&self) -> WasmPluginHealth => if self.host.disposed.load(Ordering::Acquire) { WasmPluginHealth::Disposed } else if self.host.disposing.load(Ordering::Acquire) || self.host.factory.aborted.load(Ordering::Acquire) { WasmPluginHealth::Aborted } else { WasmPluginHealth::Healthy };
+  #[cfg(feature = "wasi-http")]
+  #[doc(hidden)]
+  pub fn wasi_http_peak_tracked_resources(&self) -> usize {
+    self.host.wasi_http_peak_tracked.load(Ordering::Relaxed)
+  }
+  pub fn health(&self) -> WasmPluginHealth {
+    if self.host.disposed.load(Ordering::Acquire) {
+      WasmPluginHealth::Disposed
+    } else if self.host.disposing.load(Ordering::Acquire) || self.host.factory.aborted.load(Ordering::Acquire) {
+      WasmPluginHealth::Aborted
+    } else {
+      WasmPluginHealth::Healthy
+    }
   }
   pub async fn is_alive(&self) -> bool {
     !self.host.disposing.load(Ordering::Acquire) && !self.host.disposed.load(Ordering::Acquire)
   }
 }
-def_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum WasmPluginHealth { Healthy, Aborted, Disposed, } }
-def_struct! {
-  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct WasmPluginMetricsSnapshot {
-    pub dropped_events: u64, pub error_count: u64, pub invocation_count: u64, pub total_fuel_consumed: u64, pub last_fuel_consumed: u64, pub total_latency_us: u64, pub max_latency_us: u64,
-    pub avg_latency_us: u64,
-  }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WasmPluginHealth {
+  Healthy,
+  Aborted,
+  Disposed,
 }
-def_struct! {
-  #[derive(Clone, Default)] pub struct WasmPluginHandleSlot { pub(super) inner: Arc<RwLock<Option<WasmPluginHandle>>>, }
-  #[derive(Default)] pub(super) struct ObserverInner {
-    // Type-erased `WasmPluginHandle` to break auto-trait (`Send`/`Sync`) recursion
-    // through `WasmPluginObserver -> WasmPluginHandle -> InstancePool -> Context`.
-    pub(super) latest_handle: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
-    pub(super) dropped_events: AtomicU64, pub(super) error_count: AtomicU64, pub(super) invocation_count: AtomicU64, pub(super) total_fuel_consumed: AtomicU64,
-    pub(super) last_fuel_consumed: AtomicU64, pub(super) total_latency_us: AtomicU64, pub(super) max_latency_us: AtomicU64,
-    pub(super) has_drop_hook: AtomicBool, pub(super) has_error_hook: AtomicBool, pub(super) on_event_dropped: Mutex<Option<WasmEventDropHook>>, pub(super) on_error: Mutex<Option<WasmPluginErrorHook>>,
-  }
-  #[derive(Clone, Default)] pub struct WasmPluginObserver { pub(super) inner: Arc<ObserverInner>, }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmPluginMetricsSnapshot {
+  pub dropped_events: u64,
+  pub error_count: u64,
+  pub invocation_count: u64,
+  pub total_fuel_consumed: u64,
+  pub last_fuel_consumed: u64,
+  pub total_latency_us: u64,
+  pub max_latency_us: u64,
+  pub avg_latency_us: u64,
+}
+#[derive(Clone, Default)]
+pub struct WasmPluginHandleSlot {
+  pub(super) inner: Arc<RwLock<Option<WasmPluginHandle>>>,
+}
+#[derive(Default)]
+pub(super) struct ObserverInner {
+  // Type-erased `WasmPluginHandle` to break auto-trait (`Send`/`Sync`) recursion
+  // through `WasmPluginObserver -> WasmPluginHandle -> InstancePool -> Context`.
+  pub(super) latest_handle: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
+  pub(super) dropped_events: AtomicU64,
+  pub(super) error_count: AtomicU64,
+  pub(super) invocation_count: AtomicU64,
+  pub(super) total_fuel_consumed: AtomicU64,
+  pub(super) last_fuel_consumed: AtomicU64,
+  pub(super) total_latency_us: AtomicU64,
+  pub(super) max_latency_us: AtomicU64,
+  pub(super) has_drop_hook: AtomicBool,
+  pub(super) has_error_hook: AtomicBool,
+  pub(super) on_event_dropped: Mutex<Option<WasmEventDropHook>>,
+  pub(super) on_error: Mutex<Option<WasmPluginErrorHook>>,
+}
+#[derive(Clone, Default)]
+pub struct WasmPluginObserver {
+  pub(super) inner: Arc<ObserverInner>,
 }
 impl WasmPluginHandleSlot {
-  methods! {
-    pub fn new() -> Self => Self::default();
-    pub fn set(&self, h: WasmPluginHandle) => { *write(&self.inner) = Some(h); };
-    pub fn get(&self) -> Option<WasmPluginHandle> => read(&self.inner).clone();
-    pub fn clear(&self) => { *write(&self.inner) = None; };
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn set(&self, h: WasmPluginHandle) {
+    *write(&self.inner) = Some(h);
+  }
+  pub fn get(&self) -> Option<WasmPluginHandle> {
+    read(&self.inner).clone()
+  }
+  pub fn clear(&self) {
+    *write(&self.inner) = None;
   }
 }
 macro_rules! observer_atomic_getters { ($($fn:ident => $field:ident),+ $(,)?) => { impl WasmPluginObserver { $(pub fn $fn(&self) -> u64 { self.inner.$field.load(Ordering::Acquire) })+ } }; }
 observer_atomic_getters!(dropped_event_count => dropped_events, error_count => error_count, invocation_count => invocation_count, total_fuel_consumed => total_fuel_consumed, last_fuel_consumed => last_fuel_consumed, total_latency_us => total_latency_us, max_latency_us => max_latency_us);
 impl WasmPluginObserver {
-  methods! {
-    pub fn new() -> Self => Self::default();
-    pub fn latest_handle(&self) -> Option<WasmPluginHandle> => lock(&self.inner.latest_handle).as_ref().and_then(|h| h.downcast_ref::<WasmPluginHandle>()).cloned();
-    pub(super) fn record_handle(&self, h: WasmPluginHandle) => { *lock(&self.inner.latest_handle) = Some(Box::new(h)); };
-    pub fn snapshot(&self) -> WasmPluginMetricsSnapshot => { let (invocation_count, total_latency_us) = (self.invocation_count(), self.total_latency_us()); WasmPluginMetricsSnapshot { dropped_events: self.dropped_event_count(), error_count: self.error_count(), invocation_count, total_fuel_consumed: self.total_fuel_consumed(), last_fuel_consumed: self.last_fuel_consumed(), total_latency_us, max_latency_us: self.max_latency_us(), avg_latency_us: total_latency_us.checked_div(invocation_count).unwrap_or(0) } };
-    pub fn reset_metrics(&self) => for c in [&self.inner.dropped_events, &self.inner.error_count, &self.inner.invocation_count, &self.inner.total_fuel_consumed, &self.inner.last_fuel_consumed, &self.inner.total_latency_us, &self.inner.max_latency_us] { c.swap(0, Ordering::AcqRel); };
-    pub(super) fn record_dropped_event(&self, topic: &str) => { self.inner.dropped_events.fetch_add(1, Ordering::Release); when!(self.inner.has_drop_hook.load(Ordering::Acquire) => when!(let Some(h) = lock(&self.inner.on_event_dropped).clone() => h(topic))); };
-    pub(super) fn record_error(&self, err: &WasmHostError) => { self.inner.error_count.fetch_add(1, Ordering::Release); when!(self.inner.has_error_hook.load(Ordering::Acquire) => when!(let Some(h) = lock(&self.inner.on_error).clone() => h(err))); };
-    #[inline] pub(super) fn record_invocation(&self, fuel: u64, us: u64) => { self.inner.invocation_count.fetch_add(1, Ordering::Relaxed); when!(fuel != 0 => self.inner.total_fuel_consumed.fetch_add(fuel, Ordering::Relaxed)); self.inner.last_fuel_consumed.store(fuel, Ordering::Relaxed); when!(us != 0 => { self.inner.total_latency_us.fetch_add(us, Ordering::Relaxed); when!(us > self.inner.max_latency_us.load(Ordering::Relaxed) => self.inner.max_latency_us.fetch_max(us, Ordering::Relaxed)); }); };
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn latest_handle(&self) -> Option<WasmPluginHandle> {
+    lock(&self.inner.latest_handle).as_ref().and_then(|h| h.downcast_ref::<WasmPluginHandle>()).cloned()
+  }
+  pub(super) fn record_handle(&self, h: WasmPluginHandle) {
+    *lock(&self.inner.latest_handle) = Some(Box::new(h));
+  }
+  pub fn snapshot(&self) -> WasmPluginMetricsSnapshot {
+    let (invocation_count, total_latency_us) = (self.invocation_count(), self.total_latency_us());
+    WasmPluginMetricsSnapshot {
+      dropped_events: self.dropped_event_count(),
+      error_count: self.error_count(),
+      invocation_count,
+      total_fuel_consumed: self.total_fuel_consumed(),
+      last_fuel_consumed: self.last_fuel_consumed(),
+      total_latency_us,
+      max_latency_us: self.max_latency_us(),
+      avg_latency_us: total_latency_us.checked_div(invocation_count).unwrap_or(0),
+    }
+  }
+  pub fn reset_metrics(&self) {
+    for c in [
+      &self.inner.dropped_events, &self.inner.error_count, &self.inner.invocation_count, &self.inner.total_fuel_consumed, &self.inner.last_fuel_consumed, &self.inner.total_latency_us,
+      &self.inner.max_latency_us,
+    ] {
+      c.swap(0, Ordering::AcqRel);
+    }
+  }
+  pub(super) fn record_dropped_event(&self, topic: &str) {
+    self.inner.dropped_events.fetch_add(1, Ordering::Release);
+    if self.inner.has_drop_hook.load(Ordering::Acquire)
+      && let Some(h) = lock(&self.inner.on_event_dropped).clone()
+    {
+      h(topic);
+    }
+  }
+  pub(super) fn record_error(&self, err: &WasmHostError) {
+    self.inner.error_count.fetch_add(1, Ordering::Release);
+    if self.inner.has_error_hook.load(Ordering::Acquire)
+      && let Some(h) = lock(&self.inner.on_error).clone()
+    {
+      h(err);
+    }
+  }
+  #[inline]
+  pub(super) fn record_invocation(&self, fuel: u64, us: u64) {
+    self.inner.invocation_count.fetch_add(1, Ordering::Relaxed);
+    if fuel != 0 {
+      self.inner.total_fuel_consumed.fetch_add(fuel, Ordering::Relaxed);
+    }
+    self.inner.last_fuel_consumed.store(fuel, Ordering::Relaxed);
+    if us != 0 {
+      self.inner.total_latency_us.fetch_add(us, Ordering::Relaxed);
+      if us > self.inner.max_latency_us.load(Ordering::Relaxed) {
+        self.inner.max_latency_us.fetch_max(us, Ordering::Relaxed);
+      }
+    }
   }
   pub fn with_on_event_dropped<F: Fn(&str) + Send + Sync + 'static>(self, h: F) -> Self {
     *lock(&self.inner.on_event_dropped) = Some(Arc::new(h));

@@ -18,6 +18,9 @@ mod runtime_and_loader;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/security_and_faults.rs"]
 mod security_and_faults;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "suite/wasi_cli_command.rs"]
+mod wasi_cli_command;
 #[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
 #[path = "suite/wasi_cloud.rs"]
 mod wasi_cloud;

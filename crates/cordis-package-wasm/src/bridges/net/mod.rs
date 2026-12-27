@@ -18,8 +18,17 @@ enum StreamReadOutcome<E> {
   StreamErr(E),
   EncodeErr(String),
 }
-def_struct! { struct StreamReadBuffer<'a> { pending: &'a mut Vec<u8>, offset: &'a mut usize, bytes_read: &'a mut usize, } }
-def_struct! { struct StreamReadLimits { max_total_bytes: usize, chunk_limit: usize, max_rpc_bytes: usize, deadline: tokio::time::Instant, } }
+struct StreamReadBuffer<'a> {
+  pending: &'a mut Vec<u8>,
+  offset: &'a mut usize,
+  bytes_read: &'a mut usize,
+}
+struct StreamReadLimits {
+  max_total_bytes: usize,
+  chunk_limit: usize,
+  max_rpc_bytes: usize,
+  deadline: tokio::time::Instant,
+}
 async fn read_bounded_stream_chunk<S, B, E>(stream: &mut S, buf: StreamReadBuffer<'_>, limits: StreamReadLimits, overflow_msg: impl FnOnce(usize) -> String) -> StreamReadOutcome<E>
 where
   S: futures_util::Stream<Item = Result<B, E>> + Unpin,
@@ -30,19 +39,26 @@ where
   let take_pending = |pending: &mut Vec<u8>, offset: &mut usize, bytes_read: &mut usize| -> StreamReadOutcome<E> {
     let avail = pending.len().saturating_sub(*offset);
     let take = avail.min(limit);
-    let_or!(Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= max_total_bytes) => return StreamReadOutcome::Overflow(overflow_msg(max_total_bytes)));
+    let Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= max_total_bytes) else {
+      return StreamReadOutcome::Overflow(overflow_msg(max_total_bytes));
+    };
     *bytes_read = next_total;
     let start = *offset;
     let end = start + take;
     let encoded = crate::bridges::encode_rpc_bounded(&BorrowedHttpStreamReadResponse { chunk: &pending[start..end], eof: false }, max_bytes);
     *offset = end;
-    when!(*offset >= pending.len() => { pending.clear(); *offset = 0; });
+    if *offset >= pending.len() {
+      pending.clear();
+      *offset = 0;
+    }
     match encoded {
       Ok(out) => StreamReadOutcome::Chunk(out),
       Err(err) => StreamReadOutcome::EncodeErr(err),
     }
   };
-  bail_if!(*pending_offset < pending.len(), take_pending(pending, pending_offset, bytes_read));
+  if *pending_offset < pending.len() {
+    return take_pending(pending, pending_offset, bytes_read);
+  }
   loop {
     match tokio::time::timeout_at(deadline, futures_util::StreamExt::next(stream)).await {
       Err(_) => return StreamReadOutcome::Timeout,

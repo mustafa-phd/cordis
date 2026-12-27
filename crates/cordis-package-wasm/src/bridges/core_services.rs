@@ -42,7 +42,9 @@ where
         let key = decode_postcard_single_str_bounded(payload, max_bytes)?;
         caller.check_env_key(key)?;
         let allowed = if use_linear { sorted_keys.iter().any(|k| k.len() == key.len() && k == key) } else { allow.contains(key) };
-        bail_if!(!allowed, Err(format!("env key {key:?} is not in host allowlist")));
+        if !allowed {
+          return Err(format!("env key {key:?} is not in host allowlist"));
+        }
         let value = reader(key);
         encode_rpc_opt_bytes_bounded(value.as_deref().map(str::as_bytes), max_bytes)
       }

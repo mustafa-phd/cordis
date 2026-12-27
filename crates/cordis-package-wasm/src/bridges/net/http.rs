@@ -22,69 +22,139 @@ use tokio::{
   time::Instant,
 };
 use url::Url;
-consts! {
-  const UPLOAD_CHANNEL_CAPACITY: usize = 4; pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024; pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
-  const MAX_UPLOAD_PAYLOAD_MULTIPLIER: usize = 64; const MAX_DOWNLOAD_PAYLOAD_MULTIPLIER: usize = 64;
+const UPLOAD_CHANNEL_CAPACITY: usize = 4;
+pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UPLOAD_PAYLOAD_MULTIPLIER: usize = 64;
+const MAX_DOWNLOAD_PAYLOAD_MULTIPLIER: usize = 64;
+enum CancelHandle {
+  Download(ResponseBody),
+  Upload(tokio::task::AbortHandle),
 }
-def_enum! {
-  enum CancelHandle { Download(ResponseBody), Upload(tokio::task::AbortHandle), }
-  enum StreamState {
-    Download { stream: BoxByteStream, pending: Vec<u8>, pending_offset: usize, bytes_read: usize, max_download_bytes: usize },
-    Upload { tx: Option<mpsc::Sender<Result<Bytes, HttpError>>>, response_task: Option<tokio::task::JoinHandle<Result<cordis_http::HttpResponse, String>>>, bytes_written: usize, max_upload_bytes: usize },
-    Closed,
-  }
+enum StreamState {
+  Download {
+    stream: BoxByteStream,
+    pending: Vec<u8>,
+    pending_offset: usize,
+    bytes_read: usize,
+    max_download_bytes: usize,
+  },
+  Upload {
+    tx: Option<mpsc::Sender<Result<Bytes, HttpError>>>,
+    response_task: Option<tokio::task::JoinHandle<Result<cordis_http::HttpResponse, String>>>,
+    bytes_written: usize,
+    max_upload_bytes: usize,
+  },
+  Closed,
 }
 impl CancelHandle {
-  methods! { fn cancel(self) => match self { Self::Download(body) => body.cancel(), Self::Upload(abort) => abort.abort() }; }
+  fn cancel(self) {
+    match self {
+      Self::Download(body) => body.cancel(),
+      Self::Upload(abort) => abort.abort(),
+    }
+  }
 }
-def_struct! {
-  struct HttpStreamHandle { timeout_ms: u64, deadline: Instant, cancel: Mutex<Option<CancelHandle>>, state: AsyncMutex<StreamState>, }
-  #[derive(Default)] struct HttpStreamRegistry { streams: super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>, }
+struct HttpStreamHandle {
+  timeout_ms: u64,
+  deadline: Instant,
+  cancel: Mutex<Option<CancelHandle>>,
+  state: AsyncMutex<StreamState>,
+}
+#[derive(Default)]
+struct HttpStreamRegistry {
+  streams: super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>,
 }
 impl HttpStreamHandle {
-  methods! { fn cancel(&self) => { let c = lock(&self.cancel).take(); when!(let Some(c) = c => c.cancel()); }; }
+  fn cancel(&self) {
+    let c = lock(&self.cancel).take();
+    if let Some(c) = c {
+      c.cancel();
+    }
+  }
 }
 impl Drop for HttpStreamHandle {
-  methods! { fn drop(&mut self) => self.cancel(); }
+  fn drop(&mut self) {
+    self.cancel()
+  }
 }
 impl HttpStreamRegistry {
-  methods! { fn get_owned(&self, id: u64, caller: &WasmRpcCallerContext) -> Result<Arc<HttpStreamHandle>, String> => self.streams.get_owned(id, caller, "HTTP stream"); }
+  fn get_owned(&self, id: u64, caller: &WasmRpcCallerContext) -> Result<Arc<HttpStreamHandle>, String> {
+    self.streams.get_owned(id, caller, "HTTP stream")
+  }
 }
 type HttpQuotaReservation = super::super::BridgeQuotaReservation<HttpStreamRegistry, Arc<HttpStreamHandle>, fn(&mut HttpStreamRegistry) -> &mut super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>>;
-methods! {
-  fn build_request_config(url: &str, method: String, headers: Vec<(String, String)>, timeout_ms: u64, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>) -> Result<RequestConfig, String> => {
-    crate::wire::services::http::validate_outbound_http_method(&method)?;
-    crate::wire::services::http::validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))?;
-    let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url:?}: {e}"))?;
-    check_target_url_policy(&parsed, caller, policy, "HTTP").map_err(UrlPolicyError::into_message)?;
-    let mut cfg = build_outbound_request_config(method, policy, caller, timeout_ms);
-    for (k, v) in headers { cfg.config.headers.push_append(k, v); }
-    Ok(cfg)
-  };
-  fn http_streams_mut(g: &mut HttpStreamRegistry) -> &mut super::super::OwnedBridgeTable<Arc<HttpStreamHandle>> => &mut g.streams;
-  fn acquire_http_quota(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<u64>, max_streams: usize) -> Result<HttpQuotaReservation, String> => {
-    bail_if!(max_streams == 0, Err("open HTTP stream limit exceeded (max 0 open streams per plugin)".to_owned()));
-    super::super::BridgeQuotaReservation::acquire(registry, owner, max_streams, http_streams_mut as fn(&mut HttpStreamRegistry) -> &mut super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>, || format!("open HTTP stream limit exceeded (max {max_streams} open streams per plugin)"))
-  };
-  fn commit_http_stream(reservation: HttpQuotaReservation, stream_id: u64, caller: &WasmRpcCallerContext, timeout_ms: u64, deadline: Instant, cancel: CancelHandle, state: StreamState) -> Result<(), String> => {
-    let registry = Arc::clone(reservation.registry());
-    reservation.commit(stream_id, Arc::new(HttpStreamHandle { timeout_ms, deadline, cancel: Mutex::new(Some(cancel)), state: AsyncMutex::new(state) }));
-    register_stream_cleanup(caller.ctx(), &registry, stream_id)
-  };
-  fn register_stream_cleanup(ctx: Option<&Context>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) -> Result<(), String> => super::super::register_bridge_cleanup(super::super::BridgeCleanupTarget { ctx, state: registry, id, label: "http:stream", kind: "HTTP stream" }, |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel());
-  fn close_and_remove(registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) => { let entry = lock(registry).streams.remove(id); when!(let Some(entry) = entry => entry.into_value_and_detach().cancel()); };
-  fn close_stream_state(state: tokio::sync::MutexGuard<'_, StreamState>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) => { let mut state = state; *state = StreamState::Closed; drop(state); close_and_remove(registry, id); };
-  fn extract_response_headers(resp: &cordis_http::HttpResponse) -> Vec<(String, String)> => resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-  fn prepare_buffered_request(url: &str, method: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64>, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>) -> Result<(RequestConfig, u64, usize), String> => {
-    let max_bytes = caller.max_payload_bytes();
-    bail_if!(body.len() > max_bytes, Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", body.len())));
-    let timeout_ms = resolve_timeout_ms(policy, caller, timeout_ms);
-    let mut cfg = build_request_config(url, method, headers, timeout_ms, policy, caller)?;
-    when!(!body.is_empty() => cfg.body = RequestBody::from(body));
-    Ok((cfg, timeout_ms, max_bytes))
-  };
-  pub fn http_client_rpc_service_with_policy(http: Arc<Http>, policy: WasmHttpPolicy) -> WasmRpcService => http_client_rpc_service_with_limits(http, policy, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES);
-  pub fn http_client_rpc_service_with_upload_limit(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize) -> WasmRpcService => http_client_rpc_service_with_limits(http, policy, max_upload_bytes_cap, DEFAULT_MAX_DOWNLOAD_BYTES);
+fn build_request_config(url: &str, method: String, headers: Vec<(String, String)>, timeout_ms: u64, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>) -> Result<RequestConfig, String> {
+  crate::wire::services::http::validate_outbound_http_method(&method)?;
+  crate::wire::services::http::validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))?;
+  let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url:?}: {e}"))?;
+  check_target_url_policy(&parsed, caller, policy, "HTTP").map_err(UrlPolicyError::into_message)?;
+  let mut cfg = build_outbound_request_config(method, policy, caller, timeout_ms);
+  for (k, v) in headers {
+    cfg.config.headers.push_append(k, v);
+  }
+  Ok(cfg)
+}
+fn http_streams_mut(g: &mut HttpStreamRegistry) -> &mut super::super::OwnedBridgeTable<Arc<HttpStreamHandle>> {
+  &mut g.streams
+}
+fn acquire_http_quota(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<u64>, max_streams: usize) -> Result<HttpQuotaReservation, String> {
+  if max_streams == 0 {
+    return Err("open HTTP stream limit exceeded (max 0 open streams per plugin)".to_owned());
+  }
+  super::super::BridgeQuotaReservation::acquire(registry, owner, max_streams, http_streams_mut as fn(&mut HttpStreamRegistry) -> &mut super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>, || {
+    format!("open HTTP stream limit exceeded (max {max_streams} open streams per plugin)")
+  })
+}
+fn commit_http_stream(
+  reservation: HttpQuotaReservation, stream_id: u64, caller: &WasmRpcCallerContext, timeout_ms: u64, deadline: Instant, cancel: CancelHandle, state: StreamState,
+) -> Result<(), String> {
+  let registry = Arc::clone(reservation.registry());
+  reservation.commit(stream_id, Arc::new(HttpStreamHandle { timeout_ms, deadline, cancel: Mutex::new(Some(cancel)), state: AsyncMutex::new(state) }));
+  register_stream_cleanup(caller.ctx(), &registry, stream_id)
+}
+fn register_stream_cleanup(ctx: Option<&Context>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) -> Result<(), String> {
+  super::super::register_bridge_cleanup(
+    super::super::BridgeCleanupTarget { ctx, state: registry, id, label: "http:stream", kind: "HTTP stream" },
+    |g| &mut g.streams,
+    |g, id| g.streams.remove(id),
+    |h| h.cancel(),
+  )
+}
+fn close_and_remove(registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) {
+  let entry = lock(registry).streams.remove(id);
+  if let Some(entry) = entry {
+    entry.into_value_and_detach().cancel();
+  }
+}
+fn close_stream_state(state: tokio::sync::MutexGuard<'_, StreamState>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) {
+  let mut state = state;
+  *state = StreamState::Closed;
+  drop(state);
+  close_and_remove(registry, id);
+}
+fn extract_response_headers(resp: &cordis_http::HttpResponse) -> Vec<(String, String)> {
+  resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+}
+fn prepare_buffered_request(
+  url: &str, method: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64>, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>,
+) -> Result<(RequestConfig, u64, usize), String> {
+  let max_bytes = caller.max_payload_bytes();
+  if body.len() > max_bytes {
+    return Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", body.len()));
+  }
+  let timeout_ms = resolve_timeout_ms(policy, caller, timeout_ms);
+  let mut cfg = build_request_config(url, method, headers, timeout_ms, policy, caller)?;
+  if !body.is_empty() {
+    cfg.body = RequestBody::from(body);
+  }
+  Ok((cfg, timeout_ms, max_bytes))
+}
+pub fn http_client_rpc_service_with_policy(http: Arc<Http>, policy: WasmHttpPolicy) -> WasmRpcService {
+  http_client_rpc_service_with_limits(http, policy, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES)
+}
+pub fn http_client_rpc_service_with_upload_limit(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize) -> WasmRpcService {
+  http_client_rpc_service_with_limits(http, policy, max_upload_bytes_cap, DEFAULT_MAX_DOWNLOAD_BYTES)
 }
 fn fail_stream<T>(state: tokio::sync::MutexGuard<'_, StreamState>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64, msg: String) -> Result<T, String> {
   close_stream_state(state, registry, id);
@@ -107,7 +177,7 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
             let resp = http.request(&req.url, cfg).await.map_err(map_http_err)?;
             Ok::<_, String>((resp.status, extract_response_headers(&resp), resp.bytes().await.map_err(map_http_err)?.to_vec()))
           }).await.map_err(|_| format!("HTTP request timed out after {timeout_ms}ms"))??;
-          bail_if!(body.len() > max_bytes, Err(format!("HTTP response body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", body.len())));
+          if body.len() > max_bytes { return Err(format!("HTTP response body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", body.len())); }
           encode_rpc_bounded(&HttpRpcResponse { status, headers, body }, caller_max_bytes)
         },
         "stream_open" (req: HttpStreamOpenRequest) => {
@@ -124,7 +194,7 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
           let limit = super::compute_stream_chunk_limit(caller_max_bytes, req.max_bytes);
           let mut state = handle.state.lock().await;
-          let_or!(StreamState::Download { stream, pending, pending_offset, bytes_read, max_download_bytes } = &mut *state => return Err(format!("HTTP stream {} is not in readable download state", req.stream_id)));
+          let StreamState::Download { stream, pending, pending_offset, bytes_read, max_download_bytes } = &mut *state else { return Err(format!("HTTP stream {} is not in readable download state", req.stream_id)); };
           match super::read_bounded_stream_chunk(stream, super::StreamReadBuffer { pending, offset: pending_offset, bytes_read }, super::StreamReadLimits { max_total_bytes: *max_download_bytes, chunk_limit: limit, max_rpc_bytes: caller_max_bytes, deadline: handle.deadline }, |cap| format!("HTTP download stream {} exceeds maximum cumulative download size ({cap} bytes)", req.stream_id)).await {
             super::StreamReadOutcome::Chunk(out) => Ok(out),
             super::StreamReadOutcome::Eof => { close_stream_state(state, &registry, req.stream_id); encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, caller_max_bytes) }
@@ -149,10 +219,10 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           Ok(encoded)
         },
         "stream_write" (req: HttpStreamWriteRequest) => {
-          bail_if!(req.chunk.len() > caller_max_bytes, Err(format!("HTTP upload chunk ({} bytes) exceeds maximum allowed ({caller_max_bytes} bytes)", req.chunk.len())));
+          if req.chunk.len() > caller_max_bytes { return Err(format!("HTTP upload chunk ({} bytes) exceeds maximum allowed ({caller_max_bytes} bytes)", req.chunk.len())); }
           let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
           let mut state = handle.state.lock().await;
-          let_or!(StreamState::Upload { tx: Some(tx), bytes_written, max_upload_bytes, .. } = &mut *state => return Err(format!("HTTP stream {} is not in writable upload state", req.stream_id)));
+          let StreamState::Upload { tx: Some(tx), bytes_written, max_upload_bytes, .. } = &mut *state else { return Err(format!("HTTP stream {} is not in writable upload state", req.stream_id)); };
           let (len, limit) = (req.chunk.len(), *max_upload_bytes);
           match super::super::send_bounded_stream_chunk(tx, bytes_written, limit, handle.deadline, len, || Bytes::from(req.chunk), "HTTP upload chunk").await? {
             super::super::StreamWriteOutcome::Written(written) => encode_rpc_bounded(&HttpStreamWriteResponse { written }, caller_max_bytes),
@@ -178,7 +248,7 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           let (status, headers, mut cancel_body, stream) = (resp.status, extract_response_headers(&resp), Some(resp.body.clone()), resp.stream());
           let max_download_bytes = caller_max_bytes.saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
           let still_registered = lock(&registry).streams.get_entry(req.stream_id).is_some_and(|e| Arc::ptr_eq(&e.value, &handle)) && { *lock(&handle.cancel) = cancel_body.take().map(CancelHandle::Download); true };
-          when!(!still_registered => { when!(let Some(body) = cancel_body => body.cancel()); drop(stream); *state = StreamState::Closed; finish_guard.disarm(); return Err(format!("HTTP stream {} was closed while finishing", req.stream_id)); });
+          if !still_registered { if let Some(body) = cancel_body { body.cancel(); } drop(stream); *state = StreamState::Closed; finish_guard.disarm(); return Err(format!("HTTP stream {} was closed while finishing", req.stream_id)); }
           *state = StreamState::Download { stream, pending: Vec::new(), pending_offset: 0, bytes_read: 0, max_download_bytes };
           let encoded = encode_rpc_bounded(&HttpStreamOpenResponse { stream_id: req.stream_id, status, headers }, caller_max_bytes)?;
           finish_guard.disarm();

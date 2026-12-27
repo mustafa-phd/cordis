@@ -3,16 +3,23 @@ use cordis_integrity::codec::PostcardDecodeError;
 use core::fmt;
 pub use postcard::Error as PostcardError;
 use serde::{Serialize, de::DeserializeOwned};
-consts! { pub const DEFAULT_MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024; pub const DEFAULT_MAX_WIRE_DEPTH: usize = 128; #[doc(hidden)] pub const INITIAL_ENCODE_CAPACITY: usize = 64; }
-def_enum! {
-  #[derive(Debug, Clone, PartialEq, Eq)] pub enum GuestError {
-    Postcard(postcard::Error), TrailingBytes { remaining: usize }, PayloadTooLarge { size: usize, limit: usize }, DepthExceeded { max: usize },
-    Host(String), HandlerNotFound(String), ConfigDecode(String),
-  }
+pub const DEFAULT_MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_WIRE_DEPTH: usize = 128;
+#[doc(hidden)]
+pub const INITIAL_ENCODE_CAPACITY: usize = 64;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestError {
+  Postcard(postcard::Error),
+  TrailingBytes { remaining: usize },
+  PayloadTooLarge { size: usize, limit: usize },
+  DepthExceeded { max: usize },
+  Host(String),
+  HandlerNotFound(String),
+  ConfigDecode(String),
 }
 impl fmt::Display for GuestError {
-  methods! {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => match self {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
       Self::Postcard(err) => write!(f, "postcard codec error: {err}"),
       Self::TrailingBytes { remaining } => write!(f, "postcard trailing bytes rejected ({remaining} unread)"),
       Self::PayloadTooLarge { size, limit } => write!(f, "wire payload size {size} bytes exceeds limit of {limit} bytes"),
@@ -20,7 +27,7 @@ impl fmt::Display for GuestError {
       Self::Host(msg) => f.write_str(msg),
       Self::HandlerNotFound(event) => write!(f, "no handler registered for event \"{event}\""),
       Self::ConfigDecode(msg) => write!(f, "config decode error: {msg}"),
-    };
+    }
   }
 }
 impl core::error::Error for GuestError {}
@@ -30,31 +37,60 @@ impl serde::de::Error for GuestError {
   }
 }
 impl From<postcard::Error> for GuestError {
-  methods! { fn from(err: postcard::Error) -> Self => Self::Postcard(err); }
+  fn from(err: postcard::Error) -> Self {
+    Self::Postcard(err)
+  }
 }
 impl From<PostcardDecodeError> for GuestError {
-  methods! {
-    fn from(err: PostcardDecodeError) -> Self => match err {
+  fn from(err: PostcardDecodeError) -> Self {
+    match err {
       PostcardDecodeError::PayloadTooLarge { actual, max } => Self::PayloadTooLarge { size: actual, limit: max },
       PostcardDecodeError::DepthExceeded { max } => Self::DepthExceeded { max },
       PostcardDecodeError::TrailingBytes { count } => Self::TrailingBytes { remaining: count },
       PostcardDecodeError::Postcard(err) => Self::Postcard(err),
-    };
+    }
   }
 }
 impl From<GuestError> for String {
-  methods! { fn from(err: GuestError) -> Self => format!("{err}"); }
+  fn from(err: GuestError) -> Self {
+    format!("{err}")
+  }
 }
-def_struct! { struct BoundedMutVec<'a> { buf: &'a mut Vec<u8>, limit: usize, overflow_size: &'a mut Option<usize>, } }
+struct BoundedMutVec<'a> {
+  buf: &'a mut Vec<u8>,
+  limit: usize,
+  overflow_size: &'a mut Option<usize>,
+}
 impl BoundedMutVec<'_> {
-  methods! { #[cold] fn overflow(&mut self, actual: usize) -> Result<(), postcard::Error> => { *self.overflow_size = Some(actual); Err(postcard::Error::SerializeBufferFull) }; }
+  #[cold]
+  fn overflow(&mut self, actual: usize) -> Result<(), postcard::Error> {
+    *self.overflow_size = Some(actual);
+    Err(postcard::Error::SerializeBufferFull)
+  }
 }
 impl postcard::ser_flavors::Flavor for BoundedMutVec<'_> {
   type Output = ();
-  methods! {
-    #[inline(always)] fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> => { let len = self.buf.len(); bail_if!(len >= self.limit, self.overflow(len.saturating_add(1))); self.buf.push(data); Ok(()) };
-    #[inline] fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> => { let next = self.buf.len().saturating_add(data.len()); bail_if!(next > self.limit, self.overflow(next)); self.buf.extend_from_slice(data); Ok(()) };
-    #[inline] fn finalize(self) -> Result<(), postcard::Error> => Ok(());
+  #[inline(always)]
+  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
+    let len = self.buf.len();
+    if len >= self.limit {
+      return self.overflow(len.saturating_add(1));
+    }
+    self.buf.push(data);
+    Ok(())
+  }
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+    let next = self.buf.len().saturating_add(data.len());
+    if next > self.limit {
+      return self.overflow(next);
+    }
+    self.buf.extend_from_slice(data);
+    Ok(())
+  }
+  #[inline]
+  fn finalize(self) -> Result<(), postcard::Error> {
+    Ok(())
   }
 }
 #[doc(hidden)]
@@ -63,7 +99,9 @@ pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, 
   buf.clear();
   if buf.capacity() == 0 {
     let initial = INITIAL_ENCODE_CAPACITY.min(max_bytes);
-    when!(initial > 0 => buf.reserve_exact(initial));
+    if initial > 0 {
+      buf.reserve_exact(initial);
+    }
   }
   let mut overflow_size = None;
   let mut ser = postcard::Serializer { output: BoundedMutVec { buf, limit: max_bytes, overflow_size: &mut overflow_size } };

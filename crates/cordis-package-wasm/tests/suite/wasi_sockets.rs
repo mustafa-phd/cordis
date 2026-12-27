@@ -2203,3 +2203,134 @@ async fn wasi_dns_denies_mixed_case_internal_hostnames_even_when_allowlisted() {
   }
   f2.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wasi_transient_descriptor_reclamation_preserves_preopens_and_high_count_untrack() {
+  let ctx = Context::new();
+  let dir = common::TempDir::new("wasi-desc-reclaim");
+  std::fs::write(dir.path().join("hello.txt"), b"hello").expect("write hello.txt");
+
+  let desc_wat = r#"
+    (component
+      (import "wasi:filesystem/types@0.2.0" (instance $fs
+        (type $oflags_def (flags "create" "directory" "exclusive" "truncate"))
+        (export "open-flags" (type $open-flags (eq $oflags_def)))
+        (type $dflags_def (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
+        (export "descriptor-flags" (type $desc-flags (eq $dflags_def)))
+        (type $pflags_def (flags "symlink-follow"))
+        (export "path-flags" (type $path-flags (eq $pflags_def)))
+        (type $err_def (enum
+          "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
+          "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
+          "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
+          "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
+          "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
+          "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
+        (export "error-code" (type $err-code (eq $err_def)))
+        (export "descriptor" (type $descriptor (sub resource)))
+        (export "[method]descriptor.open-at" (func
+          (param "self" (borrow $descriptor))
+          (param "path-flags" $path-flags)
+          (param "path" string)
+          (param "open-flags" $open-flags)
+          (param "flags" $desc-flags)
+          (result (result (own $descriptor) (error $err-code)))))
+      ))
+      (alias export $fs "descriptor" (type $desc))
+      (import "wasi:filesystem/preopens@0.2.0" (instance $preopens
+        (alias outer 1 $desc (type $pd))
+        (export "get-directories" (func (result (list (tuple (own $pd) string)))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (data (i32.const 1024) "hello.txt")
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $preopens "get-directories" (func $get_dirs_fn))
+      (alias export $fs "[method]descriptor.open-at" (func $open_at_fn))
+      (core func $f_get_dirs (canon lower (func $get_dirs_fn) (memory $mem) (realloc $realloc)))
+      (core func $f_open_at (canon lower (func $open_at_fn) (memory $mem)))
+      (core func $f_desc_drop (canon resource.drop $desc))
+      (core module $m
+        (import "w" "memory" (memory 1))
+        (import "w" "get-dirs" (func $get_dirs (param i32)))
+        (import "w" "open-at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "w" "desc-drop" (func $desc_drop (param i32)))
+        (global $preopen (mut i32) (i32.const -1))
+        (func (export "apply") (param i32 i32) (result i32)
+          (local $ptr i32)
+          (call $get_dirs (i32.const 2048))
+          ;; list<(own<descriptor>, string)>: (ptr, len) at 2048; first element's descriptor handle at *ptr
+          (local.set $ptr (i32.load (i32.const 2048)))
+          (global.set $preopen (i32.load (local.get $ptr)))
+          (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param $topic_ptr i32) (param $topic_len i32) (param i32 i32) (result i32)
+          (local $i i32)
+          ;; If topic starts with 'c' ("churn"), open and drop 64 times in one call.
+          (if (i32.eq (i32.load8_u (local.get $topic_ptr)) (i32.const 99))
+            (then
+              (loop $churn
+                (call $open_at (global.get $preopen) (i32.const 0) (i32.const 1024) (i32.const 9) (i32.const 0) (i32.const 1) (i32.const 2560))
+                (if (i32.ne (i32.load8_u (i32.const 2560)) (i32.const 0))
+                  (then (unreachable)))
+                (call $desc_drop (i32.load (i32.const 2564)))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $churn (i32.lt_u (local.get $i) (i32.const 64)))
+              )
+            )
+            (else
+              ;; Otherwise ("leak"): open-at and intentionally leak the returned descriptor handle.
+              (call $open_at (global.get $preopen) (i32.const 0) (i32.const 1024) (i32.const 9) (i32.const 0) (i32.const 1) (i32.const 2560))
+              (if (i32.ne (i32.load8_u (i32.const 2560)) (i32.const 0))
+                (then (unreachable)))
+            )
+          )
+          (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m
+        (with "w" (instance
+          (export "memory" (memory $mem))
+          (export "get-dirs" (func $f_get_dirs))
+          (export "open-at" (func $f_open_at))
+          (export "desc-drop" (func $f_desc_drop))
+        ))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest
+        (export "apply" (func $apply))
+        (export "dispose" (func $dispose))
+        (export "on-event" (func $on_event))
+        (export "on-call" (func $on_call))
+      )
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#;
+  let wasm = wat::parse_str(desc_wat).expect("parse desc_wat");
+  let policy = WasmWasiPolicy::new().with_preopened_dir(cordis_package_wasm::WasmWasiPreopenDir::read_only(dir.path().to_string_lossy().into_owned(), "/work"));
+  let limits = WasmResourceLimits { max_wasi_resources: 16, max_concurrent_instances: Some(1), ..Default::default() };
+  let loader = permissive_loader(limits).with_wasi_policy(policy.clone());
+  let manifest = WasmPluginManifest::new("desc-reclaim").with_wasi(policy);
+  let compiled = compile_bytes(&loader, "desc-reclaim", wasm, CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), WasmPluginConfig::default(), None).await;
+
+  // 24 leaked open-at descriptors > max_wasi_resources (16): per-call reset must reclaim leaked
+  // open-at descriptors while keeping the cached preopened directory handle valid across all calls.
+  for i in 0..24 {
+    handle.call_event("leak", vec![]).await.unwrap_or_else(|e| panic!("leaked open-at call {i} failed: {e}"));
+  }
+  // 64 create+drop cycles within one invocation must succeed with max_wasi_resources=16.
+  handle.call_event("churn", vec![]).await.expect("high-count open-at + drop churn must succeed");
+  fiber.dispose().await.unwrap();
+}

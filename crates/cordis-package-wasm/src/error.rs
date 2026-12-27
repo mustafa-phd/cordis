@@ -1,18 +1,41 @@
 use cordis_core::CoreError;
 use cordis_integrity::{Blake3Hash, KeyRoles};
 use std::{fmt, path::PathBuf, time::Duration};
-def_enum! {
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum WasmLifecycleStage { Compile, Instantiate, Init, Event, Call, Dispose, Decode, }
-  #[derive(Debug, Clone, PartialEq, Eq)] pub enum WasmTrapKind {
-    OutOfFuel { budget: Option<u64> }, EpochInterrupted { deadline_ticks: Option<u64> }, CallTimedOut { timeout: Duration }, MemoryLimitExceeded { max_memory_bytes: usize }, Unreachable, Other { detail: String },
-  }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WasmLifecycleStage {
+  Compile,
+  Instantiate,
+  Init,
+  Event,
+  Call,
+  Dispose,
+  Decode,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WasmTrapKind {
+  OutOfFuel { budget: Option<u64> },
+  EpochInterrupted { deadline_ticks: Option<u64> },
+  CallTimedOut { timeout: Duration },
+  MemoryLimitExceeded { max_memory_bytes: usize },
+  Unreachable,
+  Other { detail: String },
 }
 impl fmt::Display for WasmLifecycleStage {
-  methods! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.write_str(match self { Self::Compile => "compile", Self::Instantiate => "instantiate", Self::Init => "apply", Self::Event => "on-event", Self::Call => "on-call", Self::Dispose => "dispose", Self::Decode => "decode" }); }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Self::Compile => "compile",
+      Self::Instantiate => "instantiate",
+      Self::Init => "apply",
+      Self::Event => "on-event",
+      Self::Call => "on-call",
+      Self::Dispose => "dispose",
+      Self::Decode => "decode",
+    })
+  }
 }
 impl fmt::Display for WasmTrapKind {
-  methods! {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => match self {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
       Self::OutOfFuel { budget: Some(n) } => write!(f, "out of fuel (fuel budget: {n})"),
       Self::OutOfFuel { budget: None } => f.write_str("out of fuel"),
       Self::EpochInterrupted { deadline_ticks: Some(t) } => write!(f, "epoch interrupted (epoch deadline: {t} ticks)"),
@@ -21,16 +44,21 @@ impl fmt::Display for WasmTrapKind {
       Self::MemoryLimitExceeded { max_memory_bytes: m } => write!(f, "memory limit exceeded (max_memory_bytes: {m} bytes)"),
       Self::Unreachable => f.write_str("unreachable instruction executed"),
       Self::Other { detail } => f.write_str(detail),
-    };
+    }
   }
 }
-def_struct! {
-  #[derive(Debug, Clone, PartialEq, Eq)] pub struct WasmErrorContext {
-    pub plugin_name: String, pub stage: WasmLifecycleStage, pub event_name: Option<String>, pub trap: Option<WasmTrapKind>, pub stderr_excerpt: Option<String>,
-  }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmErrorContext {
+  pub plugin_name: String,
+  pub stage: WasmLifecycleStage,
+  pub event_name: Option<String>,
+  pub trap: Option<WasmTrapKind>,
+  pub stderr_excerpt: Option<String>,
 }
 impl WasmErrorContext {
-  methods! { pub fn new(plugin_name: impl Into<String>, stage: WasmLifecycleStage) -> Self => Self { plugin_name: plugin_name.into(), stage, event_name: None, trap: None, stderr_excerpt: None }; }
+  pub fn new(plugin_name: impl Into<String>, stage: WasmLifecycleStage) -> Self {
+    Self { plugin_name: plugin_name.into(), stage, event_name: None, trap: None, stderr_excerpt: None }
+  }
   opt_builders! {
     with_event(e: impl Into<String>) => event_name = Some(e.into());
     with_trap(t: WasmTrapKind) => trap = Some(t);
@@ -95,15 +123,40 @@ define_wasm_host_error! {
   };
 }
 impl WasmHostError {
-  methods! {
-    pub fn with_context(self, context: WasmErrorContext) -> Self => Self::Plugin { context, source: Box::new(self) };
-    pub fn context(&self) -> Option<&WasmErrorContext> => match self { Self::Plugin { context, .. } => Some(context), _ => None };
-    pub fn plugin_name(&self) -> Option<&str> => self.context().map(|c| c.plugin_name.as_str());
-    pub fn stage(&self) -> Option<WasmLifecycleStage> => self.context().map(|c| c.stage);
-    pub fn trap_kind(&self) -> Option<&WasmTrapKind> => self.context().and_then(|c| c.trap.as_ref());
-    pub fn stderr_excerpt(&self) -> Option<&str> => self.context().and_then(|c| c.stderr_excerpt.as_deref());
-    pub fn is_payload_too_large(&self) -> bool => match self { Self::PayloadTooLarge { .. } => true, Self::Plugin { source, .. } => source.is_payload_too_large(), _ => false };
-    pub fn is_reentrant(&self) -> bool => match self { Self::ReentrantCall { .. } => true, Self::Plugin { source, .. } => source.is_reentrant(), _ => false };
+  pub fn with_context(self, context: WasmErrorContext) -> Self {
+    Self::Plugin { context, source: Box::new(self) }
+  }
+  pub fn context(&self) -> Option<&WasmErrorContext> {
+    match self {
+      Self::Plugin { context, .. } => Some(context),
+      _ => None,
+    }
+  }
+  pub fn plugin_name(&self) -> Option<&str> {
+    self.context().map(|c| c.plugin_name.as_str())
+  }
+  pub fn stage(&self) -> Option<WasmLifecycleStage> {
+    self.context().map(|c| c.stage)
+  }
+  pub fn trap_kind(&self) -> Option<&WasmTrapKind> {
+    self.context().and_then(|c| c.trap.as_ref())
+  }
+  pub fn stderr_excerpt(&self) -> Option<&str> {
+    self.context().and_then(|c| c.stderr_excerpt.as_deref())
+  }
+  pub fn is_payload_too_large(&self) -> bool {
+    match self {
+      Self::PayloadTooLarge { .. } => true,
+      Self::Plugin { source, .. } => source.is_payload_too_large(),
+      _ => false,
+    }
+  }
+  pub fn is_reentrant(&self) -> bool {
+    match self {
+      Self::ReentrantCall { .. } => true,
+      Self::Plugin { source, .. } => source.is_reentrant(),
+      _ => false,
+    }
   }
   pub fn is_wasmtime(&self) -> bool {
     match self {
@@ -132,7 +185,7 @@ macro_rules! impl_host_err_from {
     $(
       $(#[$meta])*
       impl From<$src> for WasmHostError {
-        methods! { fn from($e: $src) -> Self => $body; }
+        fn from($e: $src) -> Self { $body }
       }
     )+
   };
@@ -152,5 +205,10 @@ impl_host_err_from! {
   CoreError => |e| Self::Core(e);
 }
 impl From<WasmHostError> for CoreError {
-  methods! { fn from(e: WasmHostError) -> Self => match e { WasmHostError::Core(c) => c, o => CoreError::custom(o.to_string()) }; }
+  fn from(e: WasmHostError) -> Self {
+    match e {
+      WasmHostError::Core(c) => c,
+      o => CoreError::custom(o.to_string()),
+    }
+  }
 }

@@ -2,10 +2,21 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
 /// Maximum nesting depth permitted when deserializing [`WireConfigValue`] trees.
 pub const MAX_CONFIG_DECODE_DEPTH: usize = 32;
-def_enum! { #[doc = "`#![no_std]` + `alloc` configuration value wire-compatible with `cordis_spec::ConfigValue`."] #[derive(Debug, Clone, Default, Serialize, Deserialize)] pub enum WireConfigValue { #[default] Null, Bool(bool), Int(i64), Float(f64), String(String), Array(Vec<WireConfigValue>), Object(Vec<(String, WireConfigValue)>), } }
+#[doc = "`#![no_std]` + `alloc` configuration value wire-compatible with `cordis_spec::ConfigValue`."]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum WireConfigValue {
+  #[default]
+  Null,
+  Bool(bool),
+  Int(i64),
+  Float(f64),
+  String(String),
+  Array(Vec<WireConfigValue>),
+  Object(Vec<(String, WireConfigValue)>),
+}
 impl PartialEq for WireConfigValue {
-  methods! {
-    fn eq(&self, other: &Self) -> bool => match (self, other) {
+  fn eq(&self, other: &Self) -> bool {
+    match (self, other) {
       (Self::Null, Self::Null) => true,
       (Self::Bool(a), Self::Bool(b)) => a == b,
       (Self::Int(a), Self::Int(b)) => a == b,
@@ -14,7 +25,7 @@ impl PartialEq for WireConfigValue {
       (Self::Array(a), Self::Array(b)) => a == b,
       (Self::Object(a), Self::Object(b)) => a == b,
       _ => false,
-    };
+    }
   }
 }
 impl Eq for WireConfigValue {}
@@ -33,11 +44,11 @@ macro_rules! define_config_field_type {
       pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         $(
-          bail_if!(trimmed.eq_ignore_ascii_case($canon) $(|| trimmed.eq_ignore_ascii_case($alias))*, Some(Self::$variant));
+          if trimmed.eq_ignore_ascii_case($canon) $(|| trimmed.eq_ignore_ascii_case($alias))* { return Some(Self::$variant); }
         )+
         None
       }
-      methods! { pub const fn as_str(self) -> &'static str => match self { $(Self::$variant => $canon,)+ }; }
+      pub const fn as_str(self) -> &'static str { match self { $(Self::$variant => $canon,)+ } }
     }
   };
 }
@@ -66,10 +77,20 @@ pub struct ConfigFieldSchema<V = WireConfigValue> {
 }
 impl<V: PartialEq> Eq for ConfigFieldSchema<V> {}
 impl<V> ConfigFieldSchema<V> {
-  methods! { pub const fn optional(field_type: ConfigFieldType) -> Self => Self { field_type, required: false, secret: false, default: None }; }
-  methods! { pub const fn required(field_type: ConfigFieldType) -> Self => Self { field_type, required: true, secret: false, default: None }; }
-  methods! { pub const fn with_secret(mut self, secret: bool) -> Self => { self.secret = secret; self }; }
-  methods! { pub fn with_default(mut self, default: V) -> Self => { self.default = Some(default); self }; }
+  pub const fn optional(field_type: ConfigFieldType) -> Self {
+    Self { field_type, required: false, secret: false, default: None }
+  }
+  pub const fn required(field_type: ConfigFieldType) -> Self {
+    Self { field_type, required: true, secret: false, default: None }
+  }
+  pub const fn with_secret(mut self, secret: bool) -> Self {
+    self.secret = secret;
+    self
+  }
+  pub fn with_default(mut self, default: V) -> Self {
+    self.default = Some(default);
+    self
+  }
 }
 /// Declarative typed configuration schema shared across host manifests and `#![no_std]` guest SDK.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,13 +103,20 @@ pub struct ConfigSchema<V = WireConfigValue> {
 }
 impl<V: PartialEq> Eq for ConfigSchema<V> {}
 impl<V> Default for ConfigSchema<V> {
-  methods! { fn default() -> Self => Self { fields: BTreeMap::new(), strict: false }; }
+  fn default() -> Self {
+    Self { fields: BTreeMap::new(), strict: false }
+  }
 }
 impl<V> ConfigSchema<V> {
-  methods! { pub fn new() -> Self => Self::default(); }
+  pub fn new() -> Self {
+    Self::default()
+  }
   pub fn with_field(mut self, name: impl Into<String>, field_type: ConfigFieldType, required: bool) -> Self {
     self.fields.insert(name.into(), ConfigFieldSchema { field_type, required, secret: false, default: None });
     self
   }
-  methods! { pub fn with_strict(mut self, strict: bool) -> Self => { self.strict = strict; self }; }
+  pub fn with_strict(mut self, strict: bool) -> Self {
+    self.strict = strict;
+    self
+  }
 }

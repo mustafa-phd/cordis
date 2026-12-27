@@ -17,28 +17,66 @@ use wasmtime_wasi::{
   sockets::WasiSocketsView,
 };
 
-consts! {
-  const MAX_WASI_BLOCKING_WRITE_BYTES: usize = 4096; const MAX_WASI_FS_PATH_BYTES: usize = 4096;
-  const MAX_UDP_DATAGRAMS: usize = 16; const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
-}
+const MAX_WASI_BLOCKING_WRITE_BYTES: usize = 4096;
+const MAX_WASI_FS_PATH_BYTES: usize = 4096;
+const MAX_UDP_DATAGRAMS: usize = 16;
+const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
 struct MeteredWasi<'a>(&'a mut WasmStoreState);
 struct MeteredWasiData;
 impl HasData for MeteredWasiData {
   type Data<'a> = MeteredWasi<'a>;
 }
 impl MeteredWasi<'_> {
-  methods! {
-    #[inline] fn charge(&self, import_name: &str) -> wasmtime::Result<()> => self.0.charge_wasi_host_call(import_name);
-    #[inline] fn charge_socket(&self, import_name: &str) -> SocketResult<()> => self.0.charge_wasi_host_call(import_name).map_err(SocketError::trap);
-    #[inline] fn check_random_len(&self, len: u64, import_name: &str) -> wasmtime::Result<()> => { let max = self.0.max_payload_bytes as u64; bail_if!(len > max, Err(wasmtime::Error::msg(format!("{import_name} requested {len} bytes, exceeding max_payload_bytes ({max})")))); Ok(()) };
-    #[inline] fn track_pollable(&mut self, label: &str, f: impl FnOnce(&mut WasmStoreState) -> wasmtime::Result<Resource<io::poll::Pollable>>) -> wasmtime::Result<Resource<io::poll::Pollable>> => { self.charge(label)?; let res = f(self.0)?; self.0.wasi_transient_resources.track(TransientKind::Pollable, res.rep()); Ok(res) };
+  #[inline]
+  fn charge(&self, import_name: &str) -> wasmtime::Result<()> {
+    self.0.charge_wasi_host_call(import_name)
+  }
+  #[inline]
+  fn charge_socket(&self, import_name: &str) -> SocketResult<()> {
+    self.0.charge_wasi_host_call(import_name).map_err(SocketError::trap)
+  }
+  #[inline]
+  fn check_random_len(&self, len: u64, import_name: &str) -> wasmtime::Result<()> {
+    let max = self.0.max_payload_bytes as u64;
+    if len > max {
+      return Err(wasmtime::Error::msg(format!("{import_name} requested {len} bytes, exceeding max_payload_bytes ({max})")));
+    }
+    Ok(())
+  }
+  #[inline]
+  fn track_pollable(&mut self, label: &str, f: impl FnOnce(&mut WasmStoreState) -> wasmtime::Result<Resource<io::poll::Pollable>>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge(label)?;
+    let res = f(self.0)?;
+    self.0.wasi_transient_resources.track(TransientKind::Pollable, res.rep());
+    Ok(res)
   }
 }
-methods! {
-  #[inline] fn charge_wasi_store(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<()> => { store.data().charge_wasi_host_call(import_name)?; reconcile_wasi_fuel(store) };
-  #[inline] fn wasi_ip_to_std(ip: sockets::network::IpAddress) -> IpAddr => match ip { sockets::network::IpAddress::Ipv4((a, b, c, d)) => IpAddr::V4(Ipv4Addr::new(a, b, c, d)), sockets::network::IpAddress::Ipv6((a, b, c, d, e, f, g, h)) => IpAddr::V6(Ipv6Addr::new(a, b, c, d, e, f, g, h)) };
-  #[inline] fn is_implicit_ephemeral_bind(addr: sockets::network::IpSocketAddress) -> bool => match addr { sockets::network::IpSocketAddress::Ipv4(a) => a.port == 0 && a.address == (0, 0, 0, 0), sockets::network::IpSocketAddress::Ipv6(a) => a.port == 0 && a.address == (0, 0, 0, 0, 0, 0, 0, 0) };
-  #[inline] fn lift_fs_path(store: &StoreContextMut<'_, WasmStoreState>, path: WasmStr) -> wasmtime::Result<Result<String, filesystem::types::ErrorCode>> => { let s = path.to_str(store)?; bail_if!(s.len() > MAX_WASI_FS_PATH_BYTES.min(store.data().max_payload_bytes), Ok(Err(filesystem::types::ErrorCode::NameTooLong))); Ok(Ok(s.into_owned())) };
+#[inline]
+fn charge_wasi_store(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<()> {
+  store.data().charge_wasi_host_call(import_name)?;
+  reconcile_wasi_fuel(store)
+}
+#[inline]
+fn wasi_ip_to_std(ip: sockets::network::IpAddress) -> IpAddr {
+  match ip {
+    sockets::network::IpAddress::Ipv4((a, b, c, d)) => IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
+    sockets::network::IpAddress::Ipv6((a, b, c, d, e, f, g, h)) => IpAddr::V6(Ipv6Addr::new(a, b, c, d, e, f, g, h)),
+  }
+}
+#[inline]
+fn is_implicit_ephemeral_bind(addr: sockets::network::IpSocketAddress) -> bool {
+  match addr {
+    sockets::network::IpSocketAddress::Ipv4(a) => a.port == 0 && a.address == (0, 0, 0, 0),
+    sockets::network::IpSocketAddress::Ipv6(a) => a.port == 0 && a.address == (0, 0, 0, 0, 0, 0, 0, 0),
+  }
+}
+#[inline]
+fn lift_fs_path(store: &StoreContextMut<'_, WasmStoreState>, path: WasmStr) -> wasmtime::Result<Result<String, filesystem::types::ErrorCode>> {
+  let s = path.to_str(store)?;
+  if s.len() > MAX_WASI_FS_PATH_BYTES.min(store.data().max_payload_bytes) {
+    return Ok(Err(filesystem::types::ErrorCode::NameTooLong));
+  }
+  Ok(Ok(s.into_owned()))
 }
 #[inline]
 fn map_wasi_err<T, E, O>(res: Result<T, E>, conv: impl FnOnce(E) -> wasmtime::Result<O>) -> wasmtime::Result<(Result<T, O>,)> {
@@ -59,12 +97,18 @@ fn map_socket_result<T>(state: &mut WasmStoreState, res: SocketResult<T>) -> was
 fn map_stream_result<T>(state: &mut WasmStoreState, res: StreamResult<T>) -> wasmtime::Result<(Result<T, io::streams::StreamError>,)> {
   map_wasi_err(res, |e| {
     let se = io::streams::Host::convert_stream_error(&mut state.wasi_table, e)?;
-    when!(let io::streams::StreamError::LastOperationFailed(ref err_res) = se => state.wasi_transient_resources.track(TransientKind::IoError, err_res.rep()));
+    if let io::streams::StreamError::LastOperationFailed(ref err_res) = se {
+      state.wasi_transient_resources.track(TransientKind::IoError, err_res.rep());
+    }
     Ok(se)
   })
 }
-def_struct! {
-  #[derive(ComponentType, Lift)] #[component(record)] struct BorrowedOutgoingDatagram { data: WasmList<u8>, #[component(name = "remote-address")] remote_address: Option<sockets::network::IpSocketAddress>, }
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct BorrowedOutgoingDatagram {
+  data: WasmList<u8>,
+  #[component(name = "remote-address")]
+  remote_address: Option<sockets::network::IpSocketAddress>,
 }
 macro_rules! ready_ret {
   ($val:expr) => {
@@ -105,10 +149,10 @@ macro_rules! meter_methods {
 }
 macro_rules! wrap_wasi {
   (sync $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*); $map(store.data_mut(), res) })?;)+ };
-  (async $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { when!(let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) => ready_ret!(Err(err))); Box::new(async move { let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await; $map(store.data_mut(), res) }) })?;)+ };
+  (async $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); } Box::new(async move { let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await; $map(store.data_mut(), res) }) })?;)+ };
   (subscribe $inst:expr, $view:ident, $pfx:literal; $($op:literal, $res_ty:ty, $($tr:ident)::+;)+) => { $($inst.func_wrap(concat!("[method]", $op), |mut store, (this,): (Resource<$res_ty>,)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; let res = $($tr)::+::subscribe(wasi_view!(store.data_mut(), $view), this)?; store.data_mut().wasi_transient_resources.track(TransientKind::Pollable, res.rep()); Ok((res,)) })?;)+ };
   (raw_sync $inst:expr, $view:ident, $pfx:literal; $($wit:literal, $op:literal, $($func:ident)::+ ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap($wit, |mut store, ($($a,)*): ($($t,)*)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*)?,)) })?;)+ };
-  (raw_async $inst:expr, $view:ident, $pfx:literal; $($wit:literal, $op:literal, $($func:ident)::+ ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap_async($wit, |mut store, ($($a,)*): ($($t,)*)| { when!(let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) => ready_ret!(Err(err))); Box::new(async move { Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*).await?,)) }) })?;)+ };
+  (raw_async $inst:expr, $view:ident, $pfx:literal; $($wit:literal, $op:literal, $($func:ident)::+ ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap_async($wit, |mut store, ($($a,)*): ($($t,)*)| { if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); } Box::new(async move { Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*).await?,)) }) })?;)+ };
   (drop_sync $inst:expr, $view:ident, $wit:literal, $res_ty:ty, $kind:ident, $($tr:ident)::+) => { $inst.resource($wit, ResourceType::host::<$res_ty>(), |mut store, rep| { store.data_mut().wasi_transient_resources.untrack(TransientKind::$kind, rep); $($tr)::+::drop(wasi_view!(store.data_mut(), $view), Resource::new_own(rep)) })?; };
   (drop_async $inst:expr, $view:ident, $wit:literal, $res_ty:ty, $kind:ident, $($tr:ident)::+) => { $inst.resource_async($wit, ResourceType::host::<$res_ty>(), |mut store, rep| Box::new(async move { store.data_mut().wasi_transient_resources.untrack(TransientKind::$kind, rep); $($tr)::+::drop(wasi_view!(store.data_mut(), $view), Resource::new_own(rep)).await }))?; };
 }
@@ -165,7 +209,7 @@ meter_methods!(sockets::network::Host, sockets;
   (raw_sync fn convert_error_code(err: SocketError) -> wasmtime::Result<sockets::network::ErrorCode>)
   (sync charge "wasi:sockets/network.network-error-code" fn network_error_code(err: Resource<io::error::Error>) -> wasmtime::Result<Option<sockets::network::ErrorCode>>)
 );
-meter_methods!(sockets::network::HostNetwork, sockets; (raw_sync fn drop(this: Resource<sockets::network::Network>) -> wasmtime::Result<()>));
+meter_methods!(sockets::network::HostNetwork, sockets; (raw_sync fn drop(rep: Resource<sockets::network::Network>) -> wasmtime::Result<()>));
 meter_methods!(sockets::instance_network::Host, sockets;
   (sync charge "wasi:sockets/instance-network.instance-network" fn instance_network() -> wasmtime::Result<Resource<sockets::network::Network>>)
 );
@@ -182,7 +226,9 @@ impl sockets::tcp::HostTcpSocket for MeteredWasi<'_> {
   async fn start_bind(&mut self, this: Resource<sockets::tcp::TcpSocket>, network: Resource<sockets::network::Network>, local_address: sockets::network::IpSocketAddress) -> SocketResult<()> {
     self.charge_socket("wasi:sockets/tcp.tcp-socket.start-bind")?;
     let implicit_outbound_bind = self.0.allow_outbound_tcp && is_implicit_ephemeral_bind(local_address);
-    bail_if!(!self.0.has_bind_addrs && !implicit_outbound_bind, Err(sockets::network::ErrorCode::AccessDenied.into()));
+    if !self.0.has_bind_addrs && !implicit_outbound_bind {
+      return Err(sockets::network::ErrorCode::AccessDenied.into());
+    }
     sockets::tcp::HostTcpSocket::start_bind(&mut self.0.sockets(), this, network, local_address).await
   }
   fn finish_connect(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<(Resource<io::streams::InputStream>, Resource<io::streams::OutputStream>)> {
@@ -243,16 +289,24 @@ fn add_borrowed_io_poll(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result
   wrap_wasi!(drop_sync inst, table, "pollable", io::poll::Pollable, Pollable, io::poll::HostPollable);
   wrap_wasi!(raw_async inst, table, "wasi:io/poll"; "[method]pollable.ready", "pollable.ready", io::poll::HostPollable::ready(pollable: Resource<io::poll::Pollable>););
   inst.func_wrap_async("[method]pollable.block", |mut store, (pollable,): (Resource<io::poll::Pollable>,)| {
-    when!(let Err(err) = charge_wasi_store(&mut store, "wasi:io/poll.pollable.block") => ready_ret!(Err(err)));
+    if let Err(err) = charge_wasi_store(&mut store, "wasi:io/poll.pollable.block") {
+      ready_ret!(Err(err));
+    }
     Box::new(async move { io::poll::HostPollable::block(&mut store.data_mut().wasi_table, pollable).await })
   })?;
   inst.func_wrap_async("poll", |mut store, (pollables,): (WasmList<Resource<io::poll::Pollable>>,)| {
-    when!(let Err(err) = charge_wasi_store(&mut store, "wasi:io/poll.poll") => ready_ret!(Err(err)));
+    if let Err(err) = charge_wasi_store(&mut store, "wasi:io/poll.poll") {
+      ready_ret!(Err(err));
+    }
     let max_res = store.data().wasi_table.max_capacity();
-    when!(pollables.len() > max_res => ready_ret!(Err(wasmtime::Error::msg(format!("wasi:io/poll.poll handle count {} exceeds max_wasi_resources ({max_res})", pollables.len())))));
+    if pollables.len() > max_res {
+      ready_ret!(Err(wasmtime::Error::msg(format!("wasi:io/poll.poll handle count {} exceeds max_wasi_resources ({max_res})", pollables.len()))));
+    }
     let mut lifted = Vec::with_capacity(pollables.len());
     for i in 0..pollables.len() {
-      let_or!(Some(item) = pollables.get(&mut store, i) => break);
+      let Some(item) = pollables.get(&mut store, i) else {
+        break;
+      };
       match item {
         Ok(p) => lifted.push(p),
         Err(err) => ready_ret!(Err(err)),
@@ -290,19 +344,27 @@ fn add_borrowed_io_streams(linker: &mut Linker<WasmStoreState>) -> wasmtime::Res
   inst.func_wrap("[method]output-stream.write", |mut store, (stream, contents): (Resource<OutputStream>, WasmList<u8>)| {
     charge_wasi_store(&mut store, "wasi:io/streams.output-stream.write")?;
     let (len, max) = (contents.len(), store.data().max_payload_bytes.max(super::store::STDIO_WRITE_BUDGET));
-    bail_if!(len > max, Err(wasmtime::Error::msg(format!("wasi:io/streams.output-stream.write payload size {len} exceeds max_payload_bytes ({max})"))));
+    if len > max {
+      return Err(wasmtime::Error::msg(format!("wasi:io/streams.output-stream.write payload size {len} exceeds max_payload_bytes ({max})")));
+    }
     let permit = match store.data_mut().wasi_table.get_mut(&stream)?.check_write() {
       Ok(p) => p,
       Err(err) => return map_stream_result(store.data_mut(), Err(err)),
     };
-    bail_if!(len > permit, Err(wasmtime::Error::msg(format!("wasi:io/streams.output-stream.write size {len} exceeds per-chunk limit ({permit})"))));
+    if len > permit {
+      return Err(wasmtime::Error::msg(format!("wasi:io/streams.output-stream.write size {len} exceeds per-chunk limit ({permit})")));
+    }
     let bytes = contents.as_le_slice(&store).to_vec();
     let res = HostOutputStream::write(&mut store.data_mut().wasi_table, stream, bytes);
     map_stream_result(store.data_mut(), res)
   })?;
   inst.func_wrap_async("[method]output-stream.blocking-write-and-flush", |mut store, (stream, contents): (Resource<OutputStream>, WasmList<u8>)| {
-    when!(let Err(err) = charge_wasi_store(&mut store, "wasi:io/streams.output-stream.blocking-write-and-flush") => ready_ret!(Err(err)));
-    when!(contents.len() > MAX_WASI_BLOCKING_WRITE_BYTES => ready_ret!(Err(wasmtime::Error::msg("Buffer too large for blocking-write-and-flush (expected at most 4096)"))));
+    if let Err(err) = charge_wasi_store(&mut store, "wasi:io/streams.output-stream.blocking-write-and-flush") {
+      ready_ret!(Err(err));
+    }
+    if contents.len() > MAX_WASI_BLOCKING_WRITE_BYTES {
+      ready_ret!(Err(wasmtime::Error::msg("Buffer too large for blocking-write-and-flush (expected at most 4096)")));
+    }
     let bytes = contents.as_le_slice(&store).to_vec();
     Box::new(async move {
       let res = HostOutputStream::blocking_write_and_flush(&mut store.data_mut().wasi_table, stream, bytes).await;
@@ -315,7 +377,10 @@ fn add_borrowed_io_streams(linker: &mut Linker<WasmStoreState>) -> wasmtime::Res
 fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   use filesystem::types::{Advice, Descriptor, DescriptorFlags, DirectoryEntryStream, Filesize, HostDescriptor, HostDirectoryEntryStream, NewTimestamp, OpenFlags, PathFlags};
   let mut inst = linker.instance("wasi:filesystem/types@0.2.12")?;
-  inst.resource("descriptor", ResourceType::host::<Descriptor>(), |mut store, rep| HostDescriptor::drop(&mut store.data_mut().filesystem(), Resource::new_own(rep)))?;
+  inst.resource("descriptor", ResourceType::host::<Descriptor>(), |mut store, rep| {
+    store.data_mut().wasi_transient_resources.untrack(TransientKind::Descriptor, rep);
+    HostDescriptor::drop(&mut store.data_mut().filesystem(), Resource::new_own(rep))
+  })?;
   wrap_wasi!(drop_sync inst, fs, "directory-entry-stream", DirectoryEntryStream, DirStream, HostDirectoryEntryStream);
   wrap_wasi!(raw_sync inst, fs, "wasi:filesystem/types"; "filesystem-error-code", "filesystem-error-code", filesystem::types::Host::filesystem_error_code(err: Resource<io::error::Error>););
   wrap_wasi!(raw_async inst, fs, "wasi:filesystem/types"; "[method]descriptor.is-same-object", "descriptor.is-same-object", HostDescriptor::is_same_object(fd: Resource<Descriptor>, other: Resource<Descriptor>););
@@ -333,9 +398,13 @@ fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtim
     "directory-entry-stream.read-directory-entry", HostDirectoryEntryStream::read_directory_entry(stream: Resource<DirectoryEntryStream>);
   );
   inst.func_wrap_async("[method]descriptor.write", |mut store, (fd, buf, offset): (Resource<Descriptor>, WasmList<u8>, Filesize)| {
-    when!(let Err(err) = charge_wasi_store(&mut store, "wasi:filesystem/types.descriptor.write") => ready_ret!(Err(err)));
+    if let Err(err) = charge_wasi_store(&mut store, "wasi:filesystem/types.descriptor.write") {
+      ready_ret!(Err(err));
+    }
     let (len, max) = (buf.len(), store.data().max_payload_bytes);
-    when!(len > max => ready_ret!(Err(wasmtime::Error::msg(format!("wasi:filesystem/types.descriptor.write payload size {len} exceeds max_payload_bytes ({max})")))));
+    if len > max {
+      ready_ret!(Err(wasmtime::Error::msg(format!("wasi:filesystem/types.descriptor.write payload size {len} exceeds max_payload_bytes ({max})"))));
+    }
     let bytes = buf.as_le_slice(&store).to_vec();
     Box::new(async move {
       let res = HostDescriptor::write(&mut store.data_mut().filesystem(), fd, bytes, offset).await;
@@ -343,10 +412,14 @@ fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtim
     })
   })?;
   inst.func_wrap_async("[method]descriptor.read-directory", |mut store, (fd,): (Resource<Descriptor>,)| {
-    when!(let Err(err) = charge_wasi_store(&mut store, "wasi:filesystem/types.descriptor.read-directory") => ready_ret!(Err(err)));
+    if let Err(err) = charge_wasi_store(&mut store, "wasi:filesystem/types.descriptor.read-directory") {
+      ready_ret!(Err(err));
+    }
     Box::new(async move {
       let res = HostDescriptor::read_directory(&mut store.data_mut().filesystem(), fd).await;
-      when!(let Ok(ref s) = res => store.data_mut().wasi_transient_resources.track(TransientKind::DirStream, s.rep()));
+      if let Ok(ref s) = res {
+        store.data_mut().wasi_transient_resources.track(TransientKind::DirStream, s.rep());
+      }
       map_fs_result(store.data_mut(), res)
     })
   })?;
@@ -355,7 +428,7 @@ fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtim
       $(inst.func_wrap(concat!("[method]descriptor.", $op), |mut store, ($($a,)*): ($($t,)*)| {
         charge_wasi_store(&mut store, concat!("wasi:filesystem/types.descriptor.", $op))?;
         let res = HostDescriptor::$meth(&mut store.data_mut().filesystem(), $($a),*);
-        when!(let Ok(ref s) = res => store.data_mut().wasi_transient_resources.track(TransientKind::$kind, s.rep()));
+        if let Ok(ref s) = res { store.data_mut().wasi_transient_resources.track(TransientKind::$kind, s.rep()); }
         map_fs_result(store.data_mut(), res)
       })?;)+
     };
@@ -377,7 +450,7 @@ fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtim
   macro_rules! wrap_fs_paths {
     ($($op:literal, $meth:ident ($($a:ident : $t:ty),*) lift [$($p:ident),+];)+) => {
       $(inst.func_wrap_async(concat!("[method]descriptor.", $op), |mut store, ($($a,)*): ($($t,)*)| {
-        when!(let Err(err) = charge_wasi_store(&mut store, concat!("wasi:filesystem/types.descriptor.", $op)) => ready_ret!(Err(err)));
+        if let Err(err) = charge_wasi_store(&mut store, concat!("wasi:filesystem/types.descriptor.", $op)) { ready_ret!(Err(err)); }
         $(let $p = lift_path_or_ret!(store, $p);)+
         Box::new(async move {
           let res = HostDescriptor::$meth(&mut store.data_mut().filesystem(), $($a),*).await;
@@ -386,6 +459,19 @@ fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtim
       })?;)+
     };
   }
+  inst.func_wrap_async("[method]descriptor.open-at", |mut store, (fd, path_flags, path, oflags, flags): (Resource<Descriptor>, PathFlags, WasmStr, OpenFlags, DescriptorFlags)| {
+    if let Err(err) = charge_wasi_store(&mut store, "wasi:filesystem/types.descriptor.open-at") {
+      ready_ret!(Err(err));
+    }
+    let path = lift_path_or_ret!(store, path);
+    Box::new(async move {
+      let res = HostDescriptor::open_at(&mut store.data_mut().filesystem(), fd, path_flags, path, oflags, flags).await;
+      if let Ok(ref desc) = res {
+        store.data_mut().wasi_transient_resources.track(TransientKind::Descriptor, desc.rep());
+      }
+      map_fs_result(store.data_mut(), res)
+    })
+  })?;
   wrap_fs_paths!(
     "create-directory-at", create_directory_at(fd: Resource<Descriptor>, path: WasmStr) lift [path];
     "readlink-at", readlink_at(fd: Resource<Descriptor>, path: WasmStr) lift [path];
@@ -394,7 +480,6 @@ fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtim
     "stat-at", stat_at(fd: Resource<Descriptor>, path_flags: PathFlags, path: WasmStr) lift [path];
     "set-times-at", set_times_at(fd: Resource<Descriptor>, path_flags: PathFlags, path: WasmStr, atim: NewTimestamp, mtim: NewTimestamp) lift [path];
     "link-at", link_at(fd: Resource<Descriptor>, old_flags: PathFlags, old_path: WasmStr, new_fd: Resource<Descriptor>, new_path: WasmStr) lift [old_path, new_path];
-    "open-at", open_at(fd: Resource<Descriptor>, path_flags: PathFlags, path: WasmStr, oflags: OpenFlags, flags: DescriptorFlags) lift [path];
     "rename-at", rename_at(fd: Resource<Descriptor>, old_path: WasmStr, new_fd: Resource<Descriptor>, new_path: WasmStr) lift [old_path, new_path];
     "symlink-at", symlink_at(fd: Resource<Descriptor>, src_path: WasmStr, dest_path: WasmStr) lift [src_path, dest_path];
     "metadata-hash-at", metadata_hash_at(fd: Resource<Descriptor>, path_flags: PathFlags, path: WasmStr) lift [path];
@@ -413,12 +498,18 @@ fn add_borrowed_ip_name_lookup(linker: &mut Linker<WasmStoreState>) -> wasmtime:
     charge_wasi_store(&mut store, "wasi:sockets/ip-name-lookup.resolve-addresses")?;
     let owned = {
       let host = name.to_str(&store)?;
-      bail_if!(host.len() > MAX_HOST_IDENT_BYTES, Ok((Err(network::ErrorCode::InvalidArgument),)));
-      bail_if!(!store.data().wasi_dns_policy.is_host_allowed(&host), Ok((Err(network::ErrorCode::AccessDenied),)));
+      if host.len() > MAX_HOST_IDENT_BYTES {
+        return Ok((Err(network::ErrorCode::InvalidArgument),));
+      }
+      if !store.data().wasi_dns_policy.is_host_allowed(&host) {
+        return Ok((Err(network::ErrorCode::AccessDenied),));
+      }
       host.into_owned()
     };
     let res = sockets::ip_name_lookup::Host::resolve_addresses(&mut store.data_mut().sockets(), net, owned);
-    when!(let Ok(ref s) = res => store.data_mut().wasi_transient_resources.track(TransientKind::Dns, s.rep()));
+    if let Ok(ref s) = res {
+      store.data_mut().wasi_transient_resources.track(TransientKind::Dns, s.rep());
+    }
     map_socket_result(store.data_mut(), res)
   })?;
   inst.func_wrap("[method]resolve-address-stream.resolve-next-address", |mut store, (this,): (Resource<ResolveAddressStream>,)| {
@@ -447,16 +538,22 @@ fn add_borrowed_udp(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()>
   wrap_wasi!(drop_async inst, sockets, "incoming-datagram-stream", IncomingDatagramStream, UdpIn, HostIncomingDatagramStream);
   wrap_wasi!(drop_async inst, sockets, "outgoing-datagram-stream", OutgoingDatagramStream, UdpOut, HostOutgoingDatagramStream);
   inst.func_wrap_async("[method]udp-socket.start-bind", |mut store, (this, net, local_address): (Resource<UdpSocket>, Resource<network::Network>, network::IpSocketAddress)| {
-    when!(let Err(err) = charge_wasi_store(&mut store, "wasi:sockets/udp.udp-socket.start-bind") => ready_ret!(Err(err)));
+    if let Err(err) = charge_wasi_store(&mut store, "wasi:sockets/udp.udp-socket.start-bind") {
+      ready_ret!(Err(err));
+    }
     let implicit_outbound_bind = store.data().allow_outbound_udp && is_implicit_ephemeral_bind(local_address);
-    when!(!store.data().has_bind_addrs && !implicit_outbound_bind => ready_ret!(Ok((Err(network::ErrorCode::AccessDenied),))));
+    if !store.data().has_bind_addrs && !implicit_outbound_bind {
+      ready_ret!(Ok((Err(network::ErrorCode::AccessDenied),)));
+    }
     Box::new(async move {
       let res = HostUdpSocket::start_bind(&mut store.data_mut().sockets(), this, net, local_address).await;
       map_socket_result(store.data_mut(), res)
     })
   })?;
   inst.func_wrap_async("[method]udp-socket.stream", |mut store, (this, remote_address): (Resource<UdpSocket>, Option<network::IpSocketAddress>)| {
-    when!(let Err(err) = charge_wasi_store(&mut store, "wasi:sockets/udp.udp-socket.stream") => ready_ret!(Err(err)));
+    if let Err(err) = charge_wasi_store(&mut store, "wasi:sockets/udp.udp-socket.stream") {
+      ready_ret!(Err(err));
+    }
     Box::new(async move {
       let res = HostUdpSocket::stream(&mut store.data_mut().sockets(), this, remote_address).await;
       if let Ok((ref rx, ref tx)) = res {
@@ -489,17 +586,27 @@ fn add_borrowed_udp(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()>
   inst.func_wrap("[method]outgoing-datagram-stream.send", |mut store, (this, datagrams): (Resource<OutgoingDatagramStream>, WasmList<BorrowedOutgoingDatagram>)| {
     charge_wasi_store(&mut store, "wasi:sockets/udp.outgoing-datagram-stream.send")?;
     let count = datagrams.len();
-    bail_if!(count > MAX_UDP_DATAGRAMS, Err(wasmtime::Error::msg("unpermitted: argument exceeds permitted size")));
+    if count > MAX_UDP_DATAGRAMS {
+      return Err(wasmtime::Error::msg("unpermitted: argument exceeds permitted size"));
+    }
     let max_total = store.data().max_payload_bytes;
     let max_single = MAX_UDP_DATAGRAM_BYTES.min(max_total);
     let (mut lifted, mut total_bytes) = (Vec::with_capacity(count), 0usize);
     for i in 0..count {
-      let_or!(Some(item) = datagrams.get(&mut store, i) => break);
+      let Some(item) = datagrams.get(&mut store, i) else {
+        break;
+      };
       let d = item?;
       let dlen = d.data.len();
-      bail_if!(dlen > max_single, Ok((Err(network::ErrorCode::DatagramTooLarge),)));
-      let_or!(Some(next_total) = total_bytes.checked_add(dlen) => return Ok((Err(network::ErrorCode::DatagramTooLarge),)));
-      bail_if!(next_total > max_total, Ok((Err(network::ErrorCode::DatagramTooLarge),)));
+      if dlen > max_single {
+        return Ok((Err(network::ErrorCode::DatagramTooLarge),));
+      }
+      let Some(next_total) = total_bytes.checked_add(dlen) else {
+        return Ok((Err(network::ErrorCode::DatagramTooLarge),));
+      };
+      if next_total > max_total {
+        return Ok((Err(network::ErrorCode::DatagramTooLarge),));
+      }
       total_bytes = next_total;
       lifted.push(OutgoingDatagram { data: d.data.as_le_slice(&store).to_vec(), remote_address: d.remote_address });
     }
