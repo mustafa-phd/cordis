@@ -93,9 +93,7 @@ pub mod kv {
     list_keys(&self, cursor: Option<&str>) -> Result<KeyResponse, KvError> { self.bucket.list_keys(cursor).map(|r| KeyResponse { keys: r.keys, cursor: r.cursor }).map_err(map_err) }
     increment(&self, key: &str, delta: i64) -> Result<i64, KvError> { wit_atomics::increment(&self.bucket, key, delta).map_err(map_err) }
     get_many(&self, keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> { wit_batch::get_many(&self.bucket, &collect_keys(keys)).map_err(map_err) }
-    set_many(&self, entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> {
-      wit_batch::set_many(&self.bucket, &entries.iter().map(|(k, v)| (String::from(k.as_ref()), v.as_ref().to_vec())).collect::<Vec<_>>()).map_err(map_err)
-    }
+    set_many(&self, entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> { wit_batch::set_many(&self.bucket, &entries.iter().map(|(k, v)| (String::from(k.as_ref()), v.as_ref().to_vec())).collect::<Vec<_>>()).map_err(map_err) }
     delete_many(&self, keys: &[impl AsRef<str>]) -> Result<(), KvError> { wit_batch::delete_many(&self.bucket, &collect_keys(keys)).map_err(map_err) }
   }
   macro_rules! kv_typed_ops {

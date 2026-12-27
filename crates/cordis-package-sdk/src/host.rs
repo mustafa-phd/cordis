@@ -62,7 +62,7 @@ mod imp {
     let res = h(service, method, payload);
     OVERRIDE.with(|s| {
       if let Some(o) = s.borrow_mut().as_mut() {
-        o.on_call = Some(h);
+        o.on_call = Some(h)
       }
     });
     res

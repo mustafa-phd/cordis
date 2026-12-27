@@ -1,6 +1,6 @@
 //! Guest byte-bus runtime, local callback dispatch, and declarative RPC router.
 use crate::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError};
-use crate::{HostLogLevel, String, Vec, decode_str, encode_str, format, host, vec};
+use crate::{HostLogLevel, String, Vec, decode_str, encode_str, host, vec};
 use alloc::{boxed::Box, rc::Rc};
 use cordis_integrity::{HeapTable, codec::PostcardDecodeError, fxhash::fx_hash_str, fxhash::fx_hash_str_pair};
 use core::cell::{Cell, RefCell};
@@ -11,23 +11,19 @@ type RpcHandler = dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send;
 type CallbackHandler = dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send;
 type DisposeCallback = Box<dyn FnOnce() + Send>;
 
-struct PairKey {
-  key: Box<str>,
-  a_len: usize,
-}
+struct PairKey(Box<str>, usize);
 impl PairKey {
   #[inline(always)]
   fn matches(&self, (a, b): (&str, &str)) -> bool {
-    let kb = self.key.as_bytes();
-    let (al, bl) = (a.len(), b.len());
-    self.a_len == al && kb.len() == al + bl && &kb[al..] == b.as_bytes() && &kb[..al] == a.as_bytes()
+    let (kb, al, bl) = (self.0.as_bytes(), a.len(), b.len());
+    self.1 == al && kb.len() == al + bl && &kb[al..] == b.as_bytes() && &kb[..al] == a.as_bytes()
   }
   #[inline]
   fn from_pair((a, b): (&str, &str)) -> Self {
     let mut s = String::with_capacity(a.len() + b.len());
     s.push_str(a);
     s.push_str(b);
-    Self { key: s.into_boxed_str(), a_len: a.len() }
+    Self(s.into_boxed_str(), a.len())
   }
 }
 
@@ -38,10 +34,6 @@ impl<V> Default for StrTable<V> {
   }
 }
 impl<V> StrTable<V> {
-  #[inline]
-  fn is_empty(&self) -> bool {
-    self.0.is_empty()
-  }
   #[inline(always)]
   fn get(&self, key: &str) -> Option<&V> {
     self.0.get_by_hash(fx_hash_str(key), |k| &**k == key)
@@ -134,11 +126,7 @@ pub fn on_raw<F: FnMut(&[u8]) -> Result<(), String> + Send + 'static>(topic: &st
   host::subscribe(topic).map_err(GuestError::Host)?;
   with_state(|state| {
     let cb: Rc<RefCell<EventHandler>> = Rc::new(RefCell::new(handler));
-    if let Some(list) = state.event_handlers.get_mut(topic) {
-      list.push(cb);
-    } else {
-      state.event_handlers.upsert(topic, vec![cb]);
-    }
+    if let Some(list) = state.event_handlers.get_mut(topic) { list.push(cb) } else { state.event_handlers.upsert(topic, vec![cb]) }
   });
   HAS_EVENTS.with(|f| f.set(true));
   Ok(())
@@ -150,35 +138,49 @@ fn typed_callback<Req: DeserializeOwned + 'static, Res: Serialize + 'static, F: 
   move |payload| encode_str(&handler(decode_str(payload)?)?)
 }
 
+#[cold]
+fn quoted_err(prefix: &str, val: &str) -> String {
+  let mut s = String::with_capacity(prefix.len() + val.len() + 1);
+  s.push_str(prefix);
+  s.push_str(val);
+  s.push('"');
+  s
+}
+
 enum EventBatch {
   Empty,
   One(Rc<RefCell<EventHandler>>),
   Many(Vec<Rc<RefCell<EventHandler>>>),
 }
-#[inline]
-pub fn dispatch_event(topic: &str, payload: &[u8]) -> Result<(), String> {
-  if !HAS_EVENTS.with(Cell::get) {
-    return Ok(());
-  }
+fn dispatch_event_inner(topic: &str, payload: &[u8]) -> Result<(), String> {
   let batch = RUNTIME.with(|c| match c.borrow().event_handlers.get(topic).map(Vec::as_slice) {
     None | Some([]) => EventBatch::Empty,
     Some([single]) => EventBatch::One(Rc::clone(single)),
     Some(many) => EventBatch::Many(many.to_vec()),
   });
-  let invoke = |h: &Rc<RefCell<EventHandler>>| h.try_borrow_mut().map_err(|_| format!("reentrant event dispatch for topic \"{topic}\""))?(payload);
+  let invoke = |h: &Rc<RefCell<EventHandler>>| h.try_borrow_mut().map_err(|_| quoted_err("reentrant event dispatch for topic \"", topic))?(payload);
   match batch {
     EventBatch::Empty => Ok(()),
     EventBatch::One(h) => invoke(&h),
     EventBatch::Many(handlers) => handlers.iter().try_for_each(invoke),
   }
 }
+#[inline]
+pub fn dispatch_event(topic: &str, payload: &[u8]) -> Result<(), String> {
+  if !HAS_EVENTS.with(Cell::get) {
+    return Ok(());
+  }
+  dispatch_event_inner(topic, payload)
+}
 
 #[cold]
 fn svc_method_err(prefix: &str, service: &str, method: &str) -> String {
   let mut s = String::with_capacity(prefix.len() + service.len() + method.len() + 11);
-  for part in [prefix, service, "\" method \"", method, "\""] {
-    s.push_str(part);
-  }
+  s.push_str(prefix);
+  s.push_str(service);
+  s.push_str("\" method \"");
+  s.push_str(method);
+  s.push('"');
   s
 }
 
@@ -193,12 +195,11 @@ pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<
     if let Some(cb) = s.callback_handlers.get_by_hash(fx_hash_str_pair(service, method), |k| k.matches((service, method))) {
       return Some(DispatchTarget::Callback(Rc::clone(cb)));
     }
-    (!s.service_handlers.is_empty()).then(|| s.service_handlers.get(service).map(|h| DispatchTarget::Service(Rc::clone(h)))).flatten()
+    (!s.service_handlers.0.is_empty()).then(|| s.service_handlers.get(service).map(|h| DispatchTarget::Service(Rc::clone(h)))).flatten()
   });
-  let reent = || svc_method_err("reentrant call to service \"", service, method);
   match target {
-    Some(DispatchTarget::Callback(cb)) => cb.try_borrow_mut().map_err(|_| reent())?(payload),
-    Some(DispatchTarget::Service(h)) => h.try_borrow_mut().map_err(|_| reent())?(method, payload),
+    Some(DispatchTarget::Callback(cb)) => cb.try_borrow_mut().map_err(|_| svc_method_err("reentrant call to service \"", service, method))?(payload),
+    Some(DispatchTarget::Service(h)) => h.try_borrow_mut().map_err(|_| svc_method_err("reentrant call to service \"", service, method))?(method, payload),
     None => Err(svc_method_err("no handler registered for service \"", service, method)),
   }
 }
@@ -226,7 +227,7 @@ impl ServiceRouter {
   }
   #[inline]
   pub fn dispatch(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    self.handlers.get_mut(method).map_or_else(|| Err(format!("unknown method \"{method}\"")), |h| h(payload))
+    self.handlers.get_mut(method).map_or_else(|| Err(quoted_err("unknown method \"", method)), |h| h(payload))
   }
   pub fn register(mut self, service: &str) -> Result<(), GuestError> {
     provide(service, move |method, payload| self.dispatch(method, payload))

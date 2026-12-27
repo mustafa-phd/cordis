@@ -26,14 +26,19 @@ pub mod wit {
 }
 
 #[cfg(feature = "runtime")]
+#[cold]
+fn guest_err_str(e: GuestError) -> String {
+  e.to_string()
+}
+#[cfg(feature = "runtime")]
 #[inline]
 pub(crate) fn decode_str<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-  runtime::decode_fast(bytes).map_err(|e| e.to_string())
+  runtime::decode_fast(bytes).map_err(guest_err_str)
 }
 #[cfg(feature = "runtime")]
 #[inline]
 pub(crate) fn encode_str<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
-  runtime::with_encoded(value, <[u8]>::to_vec).map_err(|e| e.to_string())
+  cordis_integrity::codec::encode_postcard_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).map_err(|e| guest_err_str(GuestError::from(e)))
 }
 
 pub use alloc::{collections::BTreeMap, format, string::String, string::ToString, vec, vec::Vec};
