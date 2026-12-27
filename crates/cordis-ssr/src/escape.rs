@@ -1,48 +1,34 @@
-use crate::sanitize::is_tag_match;
+use crate::sanitize::has_ascii_prefix;
 use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
 
-#[inline]
-pub fn find_byte(needle: u8, hay: &[u8]) -> Option<usize> {
-  memchr(needle, hay)
+macro_rules! pub_inline {
+  ($($(#[$m:meta])* fn $name:ident($($a:ident: $t:ty),*) -> $ret:ty = $body:expr;)*) => {
+    $($(#[$m])* #[inline] pub fn $name($($a: $t),*) -> $ret { $body })*
+  };
 }
-#[inline]
-pub fn find_byte2(a: u8, b: u8, hay: &[u8]) -> Option<usize> {
-  memchr2(a, b, hay)
-}
-#[inline]
-pub fn find_byte3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
-  memchr3(a, b, c, hay)
-}
-/// Writes a single HTML attribute ` name="escaped_val"` to `o`.
-#[inline]
-pub fn write_attr(o: &mut String, name: &str, val: &str) {
-  o.reserve(name.len() + val.len() + 4);
-  o.push(' ');
-  o.push_str(name);
-  o.push_str("=\"");
-  write_escaped_attr(val, o);
-  o.push('"');
+pub_inline! {
+  fn find_byte(needle: u8, hay: &[u8]) -> Option<usize> = memchr(needle, hay);
+  fn find_byte2(a: u8, b: u8, hay: &[u8]) -> Option<usize> = memchr2(a, b, hay);
+  fn find_byte3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> = memchr3(a, b, c, hay);
+  /// Writes a single HTML attribute ` name="escaped_val"` to `o`.
+  fn write_attr(o: &mut String, name: &str, val: &str) -> () = { o.reserve(name.len() + val.len() + 4); o.push(' '); o.push_str(name); o.push_str("=\""); write_escaped_attr(val, o); o.push('"'); };
 }
 pub use cordis_integrity::ascii::has_zero_byte;
-/// SWAR helper: returns a non-zero lane mask for any `&`, `<`, or `>` byte in `w`.
-#[inline(always)]
-pub const fn swar_text_mask(w: u64) -> u64 {
-  has_zero_byte(w ^ 0x2626_2626_2626_2626) | has_zero_byte((w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C)
+macro_rules! const_inline {
+  ($($(#[$m:meta])* $v:vis fn $n:ident $(<const $c:ident: bool>)? ($($a:ident: $t:ty),*) -> $r:ty = $b:expr;)*) => {
+    $($(#[$m])* #[inline(always)] $v const fn $n $(<const $c: bool>)? ($($a: $t),*) -> $r { $b })*
+  };
 }
-/// SWAR helper: returns a non-zero lane mask for any `&`, `<`, `>`, `"`, or `'` byte in `w`.
-#[inline(always)]
-pub const fn swar_attr_mask(w: u64) -> u64 {
-  has_zero_byte((w & 0xFEFE_FEFE_FEFE_FEFE) ^ 0x2626_2626_2626_2626) | has_zero_byte((w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C) | has_zero_byte(w ^ 0x2222_2222_2222_2222)
-}
-/// SWAR helper: returns the byte lane offset (`0..8`) of the lowest set lane in a non-zero `mask`.
-#[inline(always)]
-pub const fn first_mask_offset(mask: u64) -> usize {
-  (mask.trailing_zeros() >> 3) as usize
-}
-#[inline(always)]
-const fn swar_html_mask<const ATTR: bool>(w: u64) -> u64 {
-  if ATTR { swar_attr_mask(w) } else { swar_text_mask(w) }
+const_inline! {
+  /// SWAR helper: returns a non-zero lane mask for any `&`, `<`, or `>` byte in `w`.
+  pub fn swar_text_mask(w: u64) -> u64 = has_zero_byte(w ^ 0x2626_2626_2626_2626) | has_zero_byte((w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C);
+  /// SWAR helper: returns a non-zero lane mask for any `&`, `<`, `>`, `"`, or `'` byte in `w`.
+  pub fn swar_attr_mask(w: u64) -> u64 = has_zero_byte((w & 0xFEFE_FEFE_FEFE_FEFE) ^ 0x2626_2626_2626_2626) | has_zero_byte((w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C) | has_zero_byte(w ^ 0x2222_2222_2222_2222);
+  /// SWAR helper: returns the byte lane offset (`0..8`) of the lowest set lane in a non-zero `mask`.
+  pub fn first_mask_offset(mask: u64) -> usize = (mask.trailing_zeros() >> 3) as usize;
+  fn swar_html_mask<const ATTR: bool>(w: u64) -> u64 = if ATTR { swar_attr_mask(w) } else { swar_text_mask(w) };
+  fn is_esc_byte<const ATTR: bool>(c: u8) -> bool = { let v = ESC_LUT[c as usize]; v != 0 && (ATTR || v <= 3) };
 }
 #[inline(always)]
 fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
@@ -63,19 +49,12 @@ fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
   }
 }
 const ESC_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  t[b'&' as usize] = 1;
-  t[b'<' as usize] = 2;
-  t[b'>' as usize] = 3;
-  t[b'"' as usize] = 4;
-  t[b'\'' as usize] = 5;
+  let (mut t, b, mut i) = ([0u8; 256], *b"&<>\"'", 0);
+  while i < 5 {
+    (t[b[i] as usize], i) = (i as u8 + 1, i + 1);
+  }
   t
 };
-#[inline(always)]
-const fn is_esc_byte<const ATTR: bool>(c: u8) -> bool {
-  let v = ESC_LUT[c as usize];
-  v != 0 && (ATTR || v <= 3)
-}
 #[inline(always)]
 fn find_html_swar<const ATTR: bool>(b: &[u8]) -> Option<usize> {
   let (chunks, rem) = b.as_chunks::<8>();
@@ -152,10 +131,7 @@ fn html_char_ref_len(b: &[u8]) -> Option<usize> {
 #[inline]
 pub(crate) fn write_escaped_attr_preserving_entities(s: &str, o: &mut String) {
   let b = s.as_bytes();
-  let Some(mut i) = find_attr_escape(b) else {
-    o.push_str(s);
-    return;
-  };
+  let Some(mut i) = find_attr_escape(b) else { return o.push_str(s) };
   o.reserve(b.len().saturating_add(16));
   let mut last = 0usize;
   loop {
@@ -164,22 +140,18 @@ pub(crate) fn write_escaped_attr_preserving_entities(s: &str, o: &mut String) {
       && let Some(len) = html_char_ref_len(&b[i..])
     {
       i += len;
-    } else if ESC_LUT[c as usize] != 0 {
-      if last < i {
-        o.push_str(&s[last..i]);
-      }
-      push_esc_html_byte::<true>(c, o);
-      i += 1;
-      last = i;
     } else {
+      if ESC_LUT[c as usize] != 0 {
+        o.push_str(&s[last..i]);
+        push_esc_html_byte::<true>(c, o);
+        last = i + 1;
+      }
       i += 1;
     }
     let Some(rel) = find_attr_escape(&b[i..]) else { break };
     i += rel;
   }
-  if last < b.len() {
-    o.push_str(&s[last..]);
-  }
+  o.push_str(&s[last..]);
 }
 #[inline(always)]
 fn simd_acc_16<const ATTR: bool>(slice: &[u8], acc: &mut [u8; 16]) {
@@ -200,33 +172,22 @@ fn find_html_escape_simd<const ATTR: bool>(b: &[u8]) -> Option<usize> {
   }
   (acc != [0u8; 16]).then(|| find_html_swar::<ATTR>(b)).flatten()
 }
-/// SIMD/SWAR hybrid search for the first HTML text byte requiring escaping (`&`, `<`, `>`).
-#[inline]
-pub fn find_text_escape(b: &[u8]) -> Option<usize> {
-  if b.len() >= 128 {
-    memchr3(b'&', b'<', b'>', b)
-  } else if b.len() >= 16 {
-    find_html_escape_simd::<false>(b)
-  } else {
-    find_html_swar::<false>(b)
-  }
+pub_inline! {
+  /// SIMD/SWAR hybrid search for the first HTML text byte requiring escaping (`&`, `<`, `>`).
+  fn find_text_escape(b: &[u8]) -> Option<usize> = if b.len() >= 128 { memchr3(b'&', b'<', b'>', b) } else if b.len() >= 16 { find_html_escape_simd::<false>(b) } else { find_html_swar::<false>(b) };
+  /// SIMD/SWAR hybrid search for the first HTML attribute byte requiring escaping (`&`, `<`, `>`, `"`, `'`).
+  fn find_attr_escape(b: &[u8]) -> Option<usize> = if b.len() < 16 { find_html_swar::<true>(b) } else if b.len() < 128 { find_html_escape_simd::<true>(b) } else { find_attr_escape_long(b) };
+  fn write_escaped_text(s: &str, o: &mut String) -> () = if let Some(p) = find_text_escape(s.as_bytes()) { write_escaped_html_from::<false>(s, p, o) } else { o.push_str(s) };
+  fn escape_text(s: &str) -> Cow<'_, str> = escape_html::<false>(s);
+  fn write_escaped_attr(s: &str, o: &mut String) -> () = if let Some(p) = find_attr_escape(s.as_bytes()) { write_escaped_html_from::<true>(s, p, o) } else { o.push_str(s) };
+  /// Escapes an HTML attribute value (`&`, `<`, `>`, `"`, `'`), borrowing `s` when clean.
+  fn escape_attr(s: &str) -> Cow<'_, str> = escape_html::<true>(s);
 }
 #[inline(never)]
 fn find_attr_escape_long(b: &[u8]) -> Option<usize> {
   match memchr3(b'&', b'<', b'>', b) {
     None => memchr2(b'"', b'\'', b),
     Some(p1) => Some(if p1 >= 16 { memchr2(b'"', b'\'', &b[..p1]) } else { b[..p1].iter().position(|&c| c == b'"' || c == b'\'') }.unwrap_or(p1)),
-  }
-}
-/// SIMD/SWAR hybrid search for the first HTML attribute byte requiring escaping (`&`, `<`, `>`, `"`, `'`).
-#[inline]
-pub fn find_attr_escape(b: &[u8]) -> Option<usize> {
-  if b.len() < 16 {
-    find_html_swar::<true>(b)
-  } else if b.len() < 128 {
-    find_html_escape_simd::<true>(b)
-  } else {
-    find_attr_escape_long(b)
   }
 }
 #[inline(always)]
@@ -239,23 +200,6 @@ fn escape_html<const ATTR: bool>(s: &str) -> Cow<'_, str> {
       Cow::Owned(o)
     }
   }
-}
-#[inline]
-pub fn write_escaped_text(s: &str, o: &mut String) {
-  if let Some(p) = find_text_escape(s.as_bytes()) { write_escaped_html_from::<false>(s, p, o) } else { o.push_str(s) }
-}
-#[inline]
-pub fn escape_text(s: &str) -> Cow<'_, str> {
-  escape_html::<false>(s)
-}
-#[inline]
-pub fn write_escaped_attr(s: &str, o: &mut String) {
-  if let Some(p) = find_attr_escape(s.as_bytes()) { write_escaped_html_from::<true>(s, p, o) } else { o.push_str(s) }
-}
-/// Escapes an HTML attribute value (`&`, `<`, `>`, `"`, `'`), borrowing `s` when clean.
-#[inline]
-pub fn escape_attr(s: &str) -> Cow<'_, str> {
-  escape_html::<true>(s)
 }
 #[inline(always)]
 fn is_ls_or_ps(b: &[u8], pos: usize) -> bool {
@@ -339,13 +283,11 @@ fn escape_rep<'a>(s: &'a str, first: Option<usize>, find: fn(&str, usize) -> Opt
   })
 }
 fn find_lt_matching(s: &str, mut i: usize, pred: impl Fn(&str, usize) -> bool) -> Option<usize> {
-  let b = s.as_bytes();
-  while let Some(r) = memchr(b'<', &b[i..]) {
-    let pos = i + r;
-    if pred(s, pos) {
-      return Some(pos);
+  while let Some(r) = memchr(b'<', &s.as_bytes()[i..]) {
+    if pred(s, i + r) {
+      return Some(i + r);
     }
-    i = pos + 1;
+    i += r + 1;
   }
   None
 }
@@ -353,26 +295,18 @@ fn find_style_close(s: &str, i: usize) -> Option<usize> {
   find_lt_matching(s, i, |s, pos| s.as_bytes().get(pos + 1) == Some(&b'/'))
 }
 fn find_template_close(s: &str, i: usize) -> Option<usize> {
-  find_lt_matching(s, i, |s, pos| is_tag_match(&s[pos..], "</", b"template", true))
-}
-#[inline]
-pub fn write_escaped_style(s: &str, o: &mut String) {
-  if let Some(f) = find_style_close(s, 0) { write_rep(s, f, o, find_style_close, "<\\/", 2) } else { o.push_str(s) }
+  find_lt_matching(s, i, |s, pos| {
+    s[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"template") && a.as_bytes().get(8).is_none_or(|&c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>')))
+  })
 }
 #[cold]
 #[inline(never)]
 fn escape_style_from(s: &str, first: usize) -> Cow<'_, str> {
   escape_rep(s, if s.as_bytes().get(first + 1) == Some(&b'/') { Some(first) } else { find_style_close(s, first + 1) }, find_style_close, "<\\/", 2)
 }
-#[inline]
-pub fn escape_style(s: &str) -> Cow<'_, str> {
-  memchr(b'<', s.as_bytes()).map_or(Cow::Borrowed(s), |first| escape_style_from(s, first))
-}
-#[inline]
-pub fn write_escaped_template(s: &str, o: &mut String) {
-  if let Some(f) = find_template_close(s, 0) { write_rep(s, f, o, find_template_close, "&lt;", 1) } else { o.push_str(s) }
-}
-#[inline]
-pub fn escape_template(s: &str) -> Cow<'_, str> {
-  escape_rep(s, find_template_close(s, 0), find_template_close, "&lt;", 1)
+pub_inline! {
+  fn write_escaped_style(s: &str, o: &mut String) -> () = if let Some(f) = find_style_close(s, 0) { write_rep(s, f, o, find_style_close, "<\\/", 2) } else { o.push_str(s) };
+  fn escape_style(s: &str) -> Cow<'_, str> = memchr(b'<', s.as_bytes()).map_or(Cow::Borrowed(s), |first| escape_style_from(s, first));
+  fn write_escaped_template(s: &str, o: &mut String) -> () = if let Some(f) = find_template_close(s, 0) { write_rep(s, f, o, find_template_close, "&lt;", 1) } else { o.push_str(s) };
+  fn escape_template(s: &str) -> Cow<'_, str> = escape_rep(s, find_template_close(s, 0), find_template_close, "&lt;", 1);
 }

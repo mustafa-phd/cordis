@@ -39,9 +39,6 @@ pub enum HtmlNode {
 impl Drop for HtmlNode {
   fn drop(&mut self) {
     let Self::Element { children, .. } = self else { return };
-    if children.is_empty() {
-      return;
-    }
     let mut stack = core::mem::take(children);
     while let Some(mut node) = stack.pop() {
       if let Self::Element { children, .. } = &mut node {
@@ -50,27 +47,14 @@ impl Drop for HtmlNode {
     }
   }
 }
+macro_rules! node_fns { ($($n:ident($($p:tt)*) -> Self = $b:expr;)*) => { $(pub fn $n($($p)*) -> Self { $b })* }; }
 impl HtmlNode {
-  pub fn text(s: impl Into<String>) -> Self {
-    Self::Text(s.into())
-  }
-  pub fn element(tag: impl Into<String>) -> Self {
-    Self::Element { tag: tag.into(), attrs: Vec::new(), children: Vec::new() }
-  }
-  pub fn attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-    if let Self::Element { attrs, .. } = &mut self {
-      attrs.push((name.into(), value.into()));
-    }
-    self
-  }
-  pub fn child(self, child: impl Into<Self>) -> Self {
-    self.children([child])
-  }
-  pub fn children(mut self, items: impl IntoIterator<Item = impl Into<Self>>) -> Self {
-    if let Self::Element { children, .. } = &mut self {
-      children.extend(items.into_iter().map(Into::into));
-    }
-    self
+  node_fns! {
+    text(s: impl Into<String>) -> Self = Self::Text(s.into());
+    element(tag: impl Into<String>) -> Self = Self::Element { tag: tag.into(), attrs: Vec::new(), children: Vec::new() };
+    attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self = { if let Self::Element { attrs, .. } = &mut self { attrs.push((name.into(), value.into())); } self };
+    child(self, child: impl Into<Self>) -> Self = self.children([child]);
+    children(mut self, items: impl IntoIterator<Item = impl Into<Self>>) -> Self = { if let Self::Element { children, .. } = &mut self { children.extend(items.into_iter().map(Into::into)); } self };
   }
 }
 impl From<String> for HtmlNode {
@@ -110,7 +94,7 @@ mod runtime {
     error::SsrError,
     escape::{write_attr, write_escaped_style},
     html::{Attrs, Html, IntoHtml, fragment, style},
-    sanitize::{allowlisted_fragment_attr_key, allowlisted_fragment_tag, is_void_tag, visit_safe_head_element},
+    sanitize::{is_void_tag, sanitize_fragment_element, visit_safe_head_element},
   };
   use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
   use serde::de::DeserializeOwned;
@@ -137,42 +121,30 @@ mod runtime {
       out
     }
   }
-  fn clean_fragment_attrs(attrs: Vec<(String, String)>) -> Attrs {
-    attrs
-      .into_iter()
-      .filter_map(|(k, v)| {
-        allowlisted_fragment_attr_key(&k, &v).map(|c| (c.map_or_else(|| Cow::Owned(if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k }), Cow::Borrowed), Cow::Owned(v)))
-      })
-      .collect()
-  }
   fn lower_html_node_step(mut node: HtmlNode) -> Result<Html, (&'static str, Attrs, Vec<HtmlNode>)> {
     match &mut node {
       HtmlNode::Text(s) => Ok(Html::Text(std::mem::take(s).into())),
-      HtmlNode::Element { tag, attrs, children } => {
-        let Some(canonical_tag) = allowlisted_fragment_tag(tag) else { return Ok(Html::Empty) };
-        let clean = clean_fragment_attrs(std::mem::take(attrs));
-        if is_void_tag(canonical_tag) { Ok(Html::Element(canonical_tag, clean, Vec::new())) } else { Err((canonical_tag, clean, std::mem::take(children))) }
-      }
+      HtmlNode::Element { tag, attrs, children } => match sanitize_fragment_element(tag, std::mem::take(attrs)) {
+        None => Ok(Html::Empty),
+        Some((ctag, clean)) if is_void_tag(ctag) => Ok(Html::Element(ctag, clean, Vec::new())),
+        Some((ctag, clean)) => Err((ctag, clean, std::mem::take(children))),
+      },
     }
   }
   #[cold]
   #[inline(never)]
   fn html_node_into_html_iter(root: HtmlNode) -> Html {
-    enum Frame {
-      Enter(HtmlNode),
-      Finish(&'static str, Attrs, usize),
-    }
-    let (mut stack, mut out) = (vec![Frame::Enter(root)], Vec::new());
+    let (mut stack, mut out) = (vec![Ok(root)], Vec::new());
     while let Some(frame) = stack.pop() {
       match frame {
-        Frame::Enter(node) => match lower_html_node_step(node) {
+        Ok(node) => match lower_html_node_step(node) {
           Ok(html) => out.push(html),
           Err((tag, clean, children)) => {
-            stack.push(Frame::Finish(tag, clean, out.len()));
-            stack.extend(children.into_iter().rev().map(Frame::Enter));
+            stack.push(Err((tag, clean, out.len())));
+            stack.extend(children.into_iter().rev().map(Ok));
           }
         },
-        Frame::Finish(tag, attrs, start) => {
+        Err((tag, attrs, start)) => {
           let built = out.split_off(start);
           out.push(Html::Element(tag, attrs, built));
         }
@@ -214,11 +186,8 @@ mod runtime {
         el,
         &mut out,
         |dst, tag, attrs| {
-          dst.push('<');
-          dst.push_str(tag);
-          for &(k, v) in attrs {
-            write_attr(dst, k, v);
-          }
+          dst.extend(["<", tag]);
+          attrs.iter().for_each(|&(k, v)| write_attr(dst, k, v));
           dst.push('>');
         },
         |dst, css| {
