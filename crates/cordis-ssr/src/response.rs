@@ -2,6 +2,7 @@ use crate::{
   error::SsrError,
   http::{is_html_limited_bot, is_valid_http_field_value, is_valid_http_token},
 };
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cordis_integrity::InlineMap;
 use std::{
@@ -503,32 +504,22 @@ pub enum NoncePolicy {
 }
 
 /// Attempts to generate a fresh 128-bit cryptographic CSP nonce encoded as URL-safe base64 without padding.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
   let mut bytes = [0u8; 16];
   getrandom::fill(&mut bytes).map_err(|e| SsrError::Deferred(format!("OS CSPRNG failed: {e}")))?;
   Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// Generates a fresh 128-bit per-request CSP nonce on `wasm32` targets encoded as URL-safe base64 without padding.
+/// Fails closed on non-WASI `wasm32` targets where no OS CSPRNG is available.
 ///
-/// Uses `std::collections::hash_map::RandomState` (which draws from WASI randomness on `wasm32-wasip2`/`wasm32-wasip1`)
-/// combined with a monotonic counter so sequential requests never collide. Callers needing a custom host CSPRNG
-/// can override this via [`RenderOptions::with_nonce_generator`].
-#[cfg(target_arch = "wasm32")]
+/// Callers must supply a host CSPRNG via [`RenderOptions::with_nonce_generator`] or
+/// [`RenderOptions::try_for_request_with`], or opt out with [`NoncePolicy::Disabled`].
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
-  use std::collections::hash_map::RandomState;
-  use std::hash::BuildHasher;
-  use std::sync::atomic::AtomicU64;
-
-  static COUNTER: AtomicU64 = AtomicU64::new(1);
-  let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-  let mut bytes = [0u8; 16];
-  let hi = RandomState::new().hash_one((seq, 0u8));
-  let lo = RandomState::new().hash_one((seq, 1u8));
-  bytes[..8].copy_from_slice(&hi.to_le_bytes());
-  bytes[8..].copy_from_slice(&lo.to_le_bytes());
-  Ok(URL_SAFE_NO_PAD.encode(bytes))
+  Err(SsrError::Deferred(
+    "non-WASI wasm32 has no OS CSPRNG; supply a nonce generator via RenderOptions::with_nonce_generator or RenderOptions::try_for_request_with, or set NoncePolicy::Disabled".into(),
+  ))
 }
 
 #[inline]
