@@ -4,7 +4,7 @@ use crate::{
   fiber::{Disposable, EffectOutput, Fiber, FiberInner, RuntimeTracker},
   reflect::{InterceptLink, NEXT_ISOLATE_VER, RealmId},
   service::{Service, ServiceRegistryInner},
-  utils::{AnyArc, CachePadded, CoreError, InlineStr, SmallArcMap},
+  utils::{AnyArc, CachePadded, CoreError, SmallArcMap},
 };
 use futures_util::future::BoxFuture;
 use std::{
@@ -30,28 +30,17 @@ pub(super) struct RootState {
 }
 impl Default for RootState {
   fn default() -> Self {
-    Self {
-      runtime: Arc::default(),
-      services: Arc::default(),
-      components: Arc::default(),
-      events: Arc::default(),
-      adm_stripes: std::array::from_fn(|_| CachePadded(AtomicU64::new(0))),
-      adm_struct_epoch: CachePadded(AtomicU64::new(0)),
-      root_fiber: OnceLock::new(),
-    }
+    let (runtime, services, components, events) = (Arc::default(), Arc::default(), Arc::default(), Arc::default());
+    Self { runtime, services, components, events, adm_stripes: std::array::from_fn(|_| CachePadded(AtomicU64::new(0))), adm_struct_epoch: CachePadded(AtomicU64::new(0)), root_fiber: OnceLock::new() }
   }
 }
 impl RootState {
-  #[inline]
-  const fn adm_stripe_idx_hashed(h: u64) -> usize {
-    ((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)
-  }
   #[inline(always)]
   pub(super) fn adm_epochs(&self, h: u64) -> (u64, u64) {
-    (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_stripes[Self::adm_stripe_idx_hashed(h)].load(Ordering::Acquire))
+    (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_stripes[((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)].load(Ordering::Acquire))
   }
   pub(super) fn bump_adm_service_hashed(&self, h: u64) {
-    self.adm_stripes[Self::adm_stripe_idx_hashed(h)].fetch_add(1, Ordering::Release);
+    self.adm_stripes[((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)].fetch_add(1, Ordering::Release);
   }
   pub(super) fn bump_adm_structural(&self) {
     self.adm_struct_epoch.fetch_add(1, Ordering::Release);
@@ -66,10 +55,10 @@ pub(super) struct ContextInner {
   pub(super) is_root: bool,
   pub(super) generation: u64,
   pub(super) scope: Scope,
-  isolate_id: u64,
+  pub(super) isolate_id: u64,
   isolate_named: SmallArcMap<Cow<'static, str>, (RealmId, u64)>,
   intercepts: SmallArcMap<Cow<'static, str>, Arc<InterceptLink>>,
-  meta: SmallArcMap<InlineStr, AnyArc>,
+  meta: SmallArcMap<Cow<'static, str>, AnyArc>,
 }
 impl ContextInner {
   fn push_isolate(&mut self, name: Cow<'static, str>, realm: Option<RealmId>) {
@@ -100,26 +89,18 @@ impl Context {
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
     let is_root = fiber.is_root();
     let root_fiber = (!is_root).then(|| root.root_fiber.get().and_then(Weak::upgrade).map_or_else(|| fiber.clone(), |inner| Fiber { inner }));
-    Self {
-      inner: Arc::new(ContextInner {
-        root,
-        root_fiber,
-        fiber,
-        is_root,
-        generation: 1,
-        scope: Scope::root(),
-        isolate_id: 0,
-        isolate_named: SmallArcMap::Empty,
-        intercepts: SmallArcMap::Empty,
-        meta: SmallArcMap::Empty,
-      }),
-    }
+    let (generation, scope, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
+    Self { inner: Arc::new(ContextInner { root, root_fiber, fiber, is_root, generation, scope, isolate_id, isolate_named, intercepts, meta }) }
   }
   #[inline]
   pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
     let mut i = (*self.inner).clone();
     f(&mut i);
     Self { inner: Arc::new(i) }
+  }
+  fn batch_map<T>(&self, entries: impl IntoIterator<Item = T>, mut f: impl FnMut(&mut ContextInner, T)) -> Self {
+    let mut it = entries.into_iter().peekable();
+    if it.peek().is_none() { self.clone() } else { self.map_inner(|i| it.for_each(|e| f(i, e))) }
   }
   #[inline]
   pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {
@@ -128,28 +109,23 @@ impl Context {
       (i.fiber, i.generation, i.is_root) = (fiber, generation, false);
     })
   }
-  fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context {
-    self.map_inner(|i| i.push_isolate(name, realm))
-  }
-  pub(super) fn is_root(&self) -> bool {
-    self.inner.is_root
-  }
-  pub(super) fn isolate_id(&self) -> u64 {
-    self.inner.isolate_id
-  }
+  #[inline(always)]
   pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) {
     self.inner.isolate_named.get(name).copied().unwrap_or((RealmId::SHARED, 0))
   }
+  #[inline(always)]
   pub fn realm_id(&self, name: &str) -> RealmId {
     self.realm_and_version(name).0
   }
   pub fn root(&self) -> Context {
-    let rf = self.inner.root.root_fiber.get().and_then(Weak::upgrade).map(|inner| Fiber { inner }).unwrap_or_else(|| self.inner.root_fiber.clone().unwrap_or_else(|| self.inner.fiber.clone()));
+    let rf = self.inner.root.root_fiber.get().and_then(Weak::upgrade).map(|inner| Fiber { inner }).or_else(|| self.inner.root_fiber.clone()).unwrap_or_else(|| self.inner.fiber.clone());
     Self::root_with_fiber(Arc::clone(&self.inner.root), rf)
   }
+  #[inline(always)]
   pub fn fiber(&self) -> &Fiber {
     &self.inner.fiber
   }
+  #[inline(always)]
   pub fn generation(&self) -> u64 {
     self.inner.generation
   }
@@ -166,13 +142,13 @@ impl Context {
     self.map_inner(|_| {})
   }
   pub fn extend_with<T: Any + Send + Sync + 'static>(&self, key: impl AsRef<str>, value: T) -> Context {
-    self.map_inner(|i| _ = i.meta.insert(InlineStr::from_str(key.as_ref()), Arc::new(value)))
+    self.map_inner(|i| _ = i.meta.insert(Cow::Owned(key.as_ref().to_owned()), Arc::new(value)))
   }
   pub fn isolate<S: Service>(&self, realm: Option<RealmId>) -> Context {
-    self.isolate_cow(Cow::Borrowed(S::NAME), realm)
+    self.map_inner(|i| i.push_isolate(Cow::Borrowed(S::NAME), realm))
   }
   pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context {
-    self.isolate_cow(Cow::Owned(name.into()), realm)
+    self.map_inner(|i| i.push_isolate(Cow::Owned(name.into()), realm))
   }
   pub fn intercept<S: Service>(&self, metadata: S::Metadata) -> Context {
     self.map_inner(|i| i.push_intercept(Cow::Borrowed(S::NAME), Arc::new(metadata)))
@@ -195,15 +171,12 @@ impl Context {
   }
   #[inline]
   pub(super) fn with_intercepts<M: Clone + Send + Sync + 'static, R>(&self, name: &str, leading: Option<M>, f: impl FnOnce(&[M]) -> R) -> R {
-    let Some(head) = self.inner.intercepts.get(name) else {
-      return f(leading.as_slice());
-    };
+    let Some(head) = self.inner.intercepts.get(name) else { return f(leading.as_slice()) };
     if head.parent.is_none() {
       return match (leading, head.value.downcast_ref::<M>()) {
         (None, Some(m)) => f(std::slice::from_ref(m)),
         (Some(lead), Some(m)) => f(&[lead, m.clone()]),
-        (Some(lead), None) => f(&[lead]),
-        (None, None) => f(&[]),
+        (lead, None) => f(lead.as_slice()),
       };
     }
     let (mut vals, mut cur) = (Vec::with_capacity(head.depth + usize::from(leading.is_some())), Some(head.as_ref()));
@@ -215,19 +188,10 @@ impl Context {
     vals.reverse();
     f(&vals)
   }
-  fn map_batch<I: IntoIterator>(&self, entries: I, f: impl FnOnce(&mut ContextInner, std::iter::Peekable<I::IntoIter>)) -> Context {
-    let mut it = entries.into_iter().peekable();
-    if it.peek().is_none() { self.clone() } else { self.map_inner(|i| f(i, it)) }
-  }
   pub fn isolate_named_batch<I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>>(&self, entries: I) -> Context {
-    self.map_batch(entries, |i, it| {
-      it.for_each(|(n, r)| {
-        i.isolate_id = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
-        i.isolate_named.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), i.isolate_id));
-      })
-    })
+    self.batch_map(entries, |i, (n, r)| i.push_isolate(Cow::Owned(n.into()), r))
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {
-    self.map_batch(entries, |i, it| it.for_each(|(n, value)| i.push_intercept(Cow::Owned(n.into()), value)))
+    self.batch_map(entries, |i, (n, v)| i.push_intercept(Cow::Owned(n.into()), v))
   }
 }
