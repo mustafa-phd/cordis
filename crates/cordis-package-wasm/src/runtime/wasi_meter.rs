@@ -251,7 +251,8 @@ impl sockets::tcp::Host for MeteredWasi<'_> {}
 impl sockets::tcp::HostTcpSocket for MeteredWasi<'_> {
   async fn start_bind(&mut self, this: Resource<sockets::tcp::TcpSocket>, network: Resource<sockets::network::Network>, local_address: sockets::network::IpSocketAddress) -> SocketResult<()> {
     self.charge_socket("wasi:sockets/tcp.tcp-socket.start-bind")?;
-    bail_if!(!self.0.has_bind_addrs, Err(sockets::network::ErrorCode::AccessDenied.into()));
+    let implicit_outbound_bind = self.0.allow_outbound_tcp && is_implicit_ephemeral_bind(local_address);
+    bail_if!(!self.0.has_bind_addrs && !implicit_outbound_bind, Err(sockets::network::ErrorCode::AccessDenied.into()));
     sockets::tcp::HostTcpSocket::start_bind(&mut self.0.sockets(), this, network, local_address).await
   }
   meter_methods!(@all [sockets::tcp::HostTcpSocket] sockets;
