@@ -1406,19 +1406,7 @@ impl CompiledSchema {
     }
     if rest != NO_UNIQUE && arr.len() > prefix_slice.len() {
       let rest_slice = &arr[prefix_slice.len()..];
-      if let CompiledNode::Integer32 { min, max } = self.nodes[rest as usize] {
-        let (lo, hi) = (i64::from(min), i64::from(max));
-        let ok = lo <= hi
-          && if rest_slice.len() < 8 {
-            let (base, span) = (lo as u64, (hi as u64).wrapping_sub(lo as u64));
-            rest_slice.iter().all(|v| matches!(*v, ConfigValue::Int(n) if (n as u64).wrapping_sub(base) <= span))
-          } else {
-            all_ints_in_range(rest_slice, lo, hi)
-          };
-        if !ok {
-          validate_int_slice_slow::<M>(rest_slice, lo, hi, prefix_slice.len())?;
-        }
-      } else if let Some((lo, hi)) = self.int_range_node(rest) {
+      if let Some((lo, hi)) = self.int_range_node(rest) {
         validate_int_slice::<M>(rest_slice, lo, hi, prefix_slice.len())?;
       } else {
         rest_slice.iter().enumerate().try_for_each(|(i, item)| self.eval_node::<M, Validate>(rest, item, child_depth, steps).map_err(|e| M::push_seg(e, Seg::Index(prefix_slice.len() + i))))?;
