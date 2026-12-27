@@ -3624,6 +3624,81 @@ async fn called_flags_heap_over_64_cascade_layers_and_double_next_rejection() {
   drop(disps);
 }
 
+#[tokio::test]
+async fn cascade_double_next_after_downstream_short_circuit_is_rejected() {
+  let (root, log, inner_called) = (Context::new(), log_new::<&'static str>(), Arc::new(AtomicUsize::new(0)));
+  let log0 = Arc::clone(&log);
+  let _d0 = root
+    .on_cascade_async::<CascadeEv, _>(
+      move |_, next| {
+        let log0 = Arc::clone(&log0);
+        Box::pin(async move {
+          log0.lock().unwrap().push("layer0:start");
+          let first = next().await?;
+          assert_eq!(first, "short-circuit");
+          let err = next().await.expect_err("second next() after downstream short-circuit must fail");
+          assert!(matches!(&err, CoreError::Custom(m) if m.contains("next() called multiple times")), "unexpected error: {err:?}");
+          log0.lock().unwrap().push("layer0:done");
+          Ok(first)
+        })
+      },
+      opt_p(0),
+    )
+    .unwrap();
+
+  let log1 = Arc::clone(&log);
+  let _d1 = root
+    .on_cascade_async::<CascadeEv, _>(
+      move |_, _next| {
+        let log1 = Arc::clone(&log1);
+        Box::pin(async move {
+          log1.lock().unwrap().push("layer1:short-circuit");
+          Ok("short-circuit".into())
+        })
+      },
+      opt_p(1),
+    )
+    .unwrap();
+
+  let log2 = Arc::clone(&log);
+  let _d2 = root
+    .on_cascade_async::<CascadeEv, _>(
+      move |_, next| {
+        let log2 = Arc::clone(&log2);
+        Box::pin(async move {
+          log2.lock().unwrap().push("layer2:unexpected");
+          next().await
+        })
+      },
+      opt_p(2),
+    )
+    .unwrap();
+
+  let ic = Arc::clone(&inner_called);
+  let out = root
+    .cascade_async::<CascadeEv, _>(Arc::new("go".into()), move || {
+      ic.fetch_add(1, Ordering::SeqCst);
+      Box::pin(async { Ok("inner".into()) })
+    })
+    .await
+    .unwrap();
+  assert_eq!(out, "short-circuit");
+  assert_eq!(inner_called.load(Ordering::SeqCst), 0, "inner must not be called when layer 1 short-circuits");
+  assert_eq!(log_take(&log), vec!["layer0:start", "layer1:short-circuit", "layer0:done"]);
+
+  // Also verify traced path behaves identically.
+  let ic = Arc::clone(&inner_called);
+  let (out_traced, _report) = root
+    .cascade_async_traced::<CascadeEv, _>(Arc::new("go".into()), move || {
+      ic.fetch_add(1, Ordering::SeqCst);
+      Box::pin(async { Ok("inner".into()) })
+    })
+    .await;
+  assert_eq!(out_traced.unwrap(), "short-circuit");
+  assert_eq!(inner_called.load(Ordering::SeqCst), 0, "inner must not be called on traced path either");
+  assert_eq!(log_take(&log), vec!["layer0:start", "layer1:short-circuit", "layer0:done"]);
+}
+
 #[test]
 fn id_path_deep_over_4_nested_scopes_preserves_ancestry_and_sibling_isolation() {
   let root = Context::new();

@@ -956,6 +956,14 @@ fn merge_by_priority_filtered(exact: &[Arc<HookEntry>], wild: &[Arc<HookEntry>],
   merged.extend(exact[i..].iter().cloned());
   Some(Arc::from(merged))
 }
+enum CalledFlags {
+  Inline(AtomicU64),
+  Heap(Box<[AtomicBool]>),
+}
+impl CalledFlags {
+  fns! { fn new(n: usize) -> Self => if n <= 64 { Self::Inline(AtomicU64::new(0)) } else { Self::Heap((0..n).map(|_| AtomicBool::new(false)).collect()) }; }
+  getters! { |s| #[inline] fn test_and_set(&self, idx: usize) -> bool => match s { Self::Inline(b) => { let m = 1u64 << idx; (b.fetch_or(m, Ordering::AcqRel) & m) != 0 } Self::Heap(a) => a[idx].swap(true, Ordering::AcqRel) }; }
+}
 trait CascadeRunner<L, O>: Send + Sync + 'static {
   fn run(&self, layer: &L, make_next: impl Fn() -> AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>>;
 }
@@ -978,47 +986,45 @@ impl<P: Send + Sync + 'static, O: Send + 'static> CascadeRunner<(Arc<HookEntry>,
     (self.bus.shards[self.shard_idx].dispose_epoch.load(Ordering::Acquire) == self.snap_ep || EventBus::check_entry_alive_cold(e)).then(|| f(Arc::clone(&self.payload), make_next()))
   }
 }
-type AsyncNextFn<O> = dyn Fn() -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync;
 struct CascadeState<L, O, R, F> {
   layers: Arc<[L]>,
   name: &'static str,
   run: R,
   inner: Mutex<Option<F>>,
-  cursor: AtomicUsize,
-  next: OnceLock<Weak<AsyncNextFn<O>>>,
+  called: CalledFlags,
   _marker: std::marker::PhantomData<fn() -> O>,
 }
 fn cascade_step<L: Send + Sync + 'static, O: Send + 'static, R: CascadeRunner<L, O>, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
-  state: &Arc<CascadeState<L, O, R, F>>,
+  state: Arc<CascadeState<L, O, R, F>>, idx: usize,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
-  loop {
-    let idx = state.cursor.fetch_add(1, Ordering::AcqRel);
-    if let Some(layer) = state.layers.get(idx) {
-      let make_next = || state.next.get().and_then(Weak::upgrade).expect("cascade next alive");
-      if let Some(fut) = state.run.run(layer, make_next) {
-        return fut;
-      }
-      continue;
+  if idx > 0 && state.called.test_and_set(idx - 1) {
+    return Box::pin(ready(Err(CoreError::custom(format!("{} next() called multiple times", state.name)))));
+  }
+  for (off, layer) in state.layers[idx..].iter().enumerate() {
+    let next_idx = idx + off + 1;
+    let make_next = || -> AsyncNext<O> {
+      let st = Arc::clone(&state);
+      Arc::new(move || cascade_step(Arc::clone(&st), next_idx))
+    };
+    if let Some(fut) = state.run.run(layer, make_next) {
+      return fut;
     }
-    let name = state.name;
-    if idx == state.layers.len()
-      && let Some(f) = state.inner.lock().unwrap_or_else(|e| e.into_inner()).take()
-    {
-      return catch_sync(name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e))));
-    }
-    return Box::pin(ready(Err(CoreError::custom(format!("{name} next() called multiple times")))));
+  }
+  let name = state.name;
+  let inner_fn = match Arc::try_unwrap(state) {
+    Ok(owned) => owned.inner.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner),
+    Err(shared) => lock(&shared.inner).take(),
+  };
+  match inner_fn {
+    Some(f) => catch_sync(name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e)))),
+    None => Box::pin(ready(Err(CoreError::custom(format!("{name} inner already consumed"))))),
   }
 }
 fn run_cascade_with<L: Send + Sync + 'static, O: Send + 'static, R: CascadeRunner<L, O>, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
   layers: Arc<[L]>, name: &'static str, run: R, inner: F,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
-  let state = Arc::new(CascadeState { layers, name, run, inner: Mutex::new(Some(inner)), cursor: AtomicUsize::new(0), next: OnceLock::new(), _marker: std::marker::PhantomData });
-  let next: AsyncNext<O> = {
-    let st = Arc::clone(&state);
-    Arc::new(move || cascade_step(&st))
-  };
-  let _ = state.next.set(Arc::downgrade(&next));
-  cascade_step(&state)
+  let called = CalledFlags::new(layers.len());
+  cascade_step(Arc::new(CascadeState { layers, name, run, inner: Mutex::new(Some(inner)), called, _marker: std::marker::PhantomData }), 0)
 }
 pub(super) fn run_cascade<
   L: Send + Sync + 'static,
