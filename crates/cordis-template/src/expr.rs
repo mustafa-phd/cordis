@@ -1,44 +1,36 @@
-use std::collections::HashMap;
-
-use cordis_ssr::{TemplateValue, find_byte, find_byte2, scan_unquoted_bytes};
-
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, TemplateImport, VmLimits};
-
+use cordis_ssr::{TemplateValue, find_byte, find_byte2, scan_unquoted_bytes};
+use std::collections::HashMap;
 const SCOPE_MAP_THRESHOLD: usize = 16;
-
 pub(crate) struct ScopeTable<'a> {
   small: Vec<(&'a str, u32)>,
   map: Option<HashMap<&'a str, u32>>,
 }
 impl<'a> ScopeTable<'a> {
-  pub(crate) const fn new() -> Self {
+  pub const fn new() -> Self {
     Self { small: Vec::new(), map: None }
   }
-  pub(crate) fn get(&self, name: &str) -> Option<u32> {
+  pub fn get(&self, name: &str) -> Option<u32> {
     self.map.as_ref().map_or_else(|| self.small.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)), |m| m.get(name).copied())
   }
   fn get_or_insert_frontmatter(&mut self, name: &'a str, next_slot: &mut u32) -> u32 {
     if let Some(existing) = self.get(name) {
       return existing;
     }
-    let s = *next_slot;
-    *next_slot += 1;
+    let s = (*next_slot, *next_slot += 1).0;
     if let Some(m) = &mut self.map {
       m.insert(name, s);
     } else {
       self.small.push((name, s));
-      if self.small.len() >= SCOPE_MAP_THRESHOLD {
-        self.map = Some(self.small.drain(..).collect());
-      }
+      (self.small.len() >= SCOPE_MAP_THRESHOLD).then(|| self.map = Some(self.small.drain(..).collect()));
     }
     s
   }
-  pub(crate) fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
-    let prev = self.map.as_mut().map_or_else(|| (self.small.push((name, slot)), None).1, |m| m.insert(name, slot));
-    (name, prev)
+  pub fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
+    (name, self.map.as_mut().map_or_else(|| (self.small.push((name, slot)), None).1, |m| m.insert(name, slot)))
   }
-  pub(crate) fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
+  pub fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
     match (&mut self.map, prev) {
       (Some(m), Some(old)) => _ = m.insert(name, old),
       (Some(m), None) => _ = m.remove(name),
@@ -46,7 +38,6 @@ impl<'a> ScopeTable<'a> {
     }
   }
 }
-
 pub(crate) fn compile_expr_into<F: Fn(&str) -> Option<u32>>(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &F) -> Result<ExprId, TemplateError> {
   let max_depth = limits.max_depth.min(MAX_EXEC_BUILD_DEPTH);
   (max_depth > 0).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::DepthExceeded { limit: 0 }, base))?;
@@ -57,18 +48,14 @@ pub(crate) fn compile_expr_into<F: Fn(&str) -> Option<u32>>(src: &str, base: Sou
   p.ws();
   (p.i >= p.s.len()).then_some(expr).ok_or_else(|| TemplateError::parse(format!("unexpected trailing token `{}`", &p.s[p.i..]), p.span()))
 }
-
 pub fn compile_expression(src: &str, base: SourceSpan, limits: &VmLimits) -> Result<(Vec<ExprNode>, ExprId), TemplateError> {
   let mut arena = Vec::new();
-  let root = compile_expr_into(src, base, limits, &mut arena, &|_| None)?;
-  Ok((arena, root))
+  compile_expr_into(src, base, limits, &mut arena, &|_| None).map(|root| (arena, root))
 }
-
 pub(crate) fn trim_with_lead(s: &str) -> (&str, usize) {
   let lead = s.len() - s.trim_start().len();
   (s[lead..].trim_end(), lead)
 }
-
 pub(crate) fn compile_frontmatter_into<'a>(
   src: &'a str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, scopes: &mut ScopeTable<'a>, next_slot: &mut u32,
 ) -> Result<Frontmatter, TemplateError> {
@@ -83,20 +70,16 @@ pub(crate) fn compile_frontmatter_into<'a>(
     if trimmed.is_empty() {
       continue;
     }
-    let sp = SourceSpan::new(cur_line, col_base + lead_ws, line_off + lead_ws);
-    let stmt = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
+    let (sp, stmt) = (SourceSpan::new(cur_line, col_base + lead_ws, line_off + lead_ws), trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end());
     let mut p = ExprParser { s: stmt, i: 0, base: sp, depth: 1, max_depth, arena, lookup_slot: &|_| None };
     if p.eat_kw("import") {
-      let name = p.take_ident().filter(|_| p.eat_kw("from")).ok_or_else(|| TemplateError::parse("expected `import Name from \"./path\"`", sp))?.to_owned();
-      let path = p.parse_string()?;
+      let (name, path) = (p.take_ident().filter(|_| p.eat_kw("from")).ok_or_else(|| TemplateError::parse("expected `import Name from \"./path\"`", sp))?.to_owned(), p.parse_string()?);
       p.ws();
       (p.i >= p.s.len()).then_some(()).ok_or_else(|| TemplateError::parse("unexpected trailing token in import", p.span()))?;
       imports.push(TemplateImport { name, path, span: sp });
     } else if p.eat_kw("const") || p.eat_kw("let") {
       let name = p.take_ident().ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?;
-      if matches!(name, "true" | "false" | "null") {
-        return Err(TemplateError::parse(format!("cannot bind reserved literal `{name}` in frontmatter"), sp));
-      }
+      (!matches!(name, "true" | "false" | "null")).then_some(()).ok_or_else(|| TemplateError::parse(format!("cannot bind reserved literal `{name}` in frontmatter"), sp))?;
       p.eat_byte(b'=').then_some(()).ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?;
       p.ws();
       let (expr_src, esp) = (&p.s[p.i..], p.span());
@@ -108,7 +91,6 @@ pub(crate) fn compile_frontmatter_into<'a>(
   }
   Ok(Frontmatter { imports, bindings })
 }
-
 fn peek_bin_op(b: &[u8], min_prec: u8) -> Option<(usize, BinOp, u8)> {
   let (len, op, prec) = match (*b.first()?, b.get(1).copied(), b.get(2).copied()) {
     (b'|', Some(b'|'), _) => (2, BinOp::Or, 1),
@@ -128,7 +110,6 @@ fn peek_bin_op(b: &[u8], min_prec: u8) -> Option<(usize, BinOp, u8)> {
   };
   (prec >= min_prec).then_some((len, op, prec))
 }
-
 struct ExprParser<'a, 's, F: Fn(&str) -> Option<u32>> {
   s: &'a str,
   i: usize,
@@ -142,8 +123,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
   fn push(&mut self, node: ExprNode) -> Result<ExprId, TemplateError> {
     (self.arena.len() < MAX_EXPR_NODES).then_some(()).ok_or_else(|| TemplateError::parse(format!("expression arena exceeds maximum of {MAX_EXPR_NODES} nodes"), self.span()))?;
     let id = ExprId(self.arena.len() as u32);
-    self.arena.push(node);
-    Ok(id)
+    (self.arena.push(node), Ok(id)).1
   }
   fn check_peak(&self, peak: usize) -> Result<u16, TemplateError> {
     (peak <= MAX_EXPR_STACK).then_some(peak as u16).ok_or_else(|| TemplateError::parse(format!("expression stack depth {peak} exceeds maximum of {MAX_EXPR_STACK}"), self.span()))
@@ -160,8 +140,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
   fn eat_byte(&mut self, ch: u8) -> bool {
     self.ws();
     let hit = self.s.as_bytes().get(self.i) == Some(&ch);
-    self.i += usize::from(hit);
-    hit
+    (self.i += usize::from(hit), hit).1
   }
   fn expect(&mut self, ch: u8, msg: &str) -> Result<(), TemplateError> {
     self.eat_byte(ch).then_some(()).ok_or_else(|| TemplateError::parse(msg, self.span()))
@@ -169,20 +148,14 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
   fn eat_kw(&mut self, kw: &str) -> bool {
     self.ws();
     let hit = self.s[self.i..].strip_prefix(kw).is_some_and(|a| a.as_bytes().first().is_some_and(u8::is_ascii_whitespace));
-    if hit {
-      self.i += kw.len();
-      self.ws();
-    }
-    hit
+    hit.then(|| (self.i += kw.len(), self.ws())).is_some()
   }
   fn bump_depth(&mut self) -> Result<(), TemplateError> {
     (self.depth < self.max_depth).then(|| self.depth += 1).ok_or_else(|| TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.max_depth }, self.span()))
   }
   fn scoped_depth<T>(&mut self, bump: bool, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
     let saved = self.depth;
-    if bump {
-      self.bump_depth()?;
-    }
+    bump.then(|| self.bump_depth()).transpose()?;
     let r = f(self);
     self.depth = saved;
     r
@@ -241,9 +214,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
             p.bump_depth()?;
             p.ws();
             let field = p.take_ident().ok_or_else(|| TemplateError::parse("expected property name after `.`", p.span()))?.to_owned();
-            if is_props && expr.0 as usize + 1 == p.arena.len() {
-              p.arena.pop();
-            }
+            (is_props && expr.0 as usize + 1 == p.arena.len()).then(|| p.arena.pop());
             (expr, peak) = (p.push(if is_props { ExprNode::PropField(field) } else { ExprNode::Field(expr, field) })?, peak.max(1));
           }
           Some(&b'[') => {
@@ -285,8 +256,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
       b'(' => {
         self.i += 1;
         let inner = self.scoped_depth(true, Self::parse_ternary)?;
-        self.expect(b')', "expected `)`")?;
-        Ok(inner)
+        (self.expect(b')', "expected `)`")?, Ok(inner)).1
       }
       b'[' => {
         self.i += 1;
@@ -301,9 +271,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
         let mut p = start + usize::from(b == b'-');
         p += bytes[p..].iter().take_while(|c| c.is_ascii_digit()).count();
         let is_float = bytes.get(p) == Some(&b'.') && bytes.get(p + 1).is_some_and(u8::is_ascii_digit);
-        if is_float {
-          p += 1 + bytes[p + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
-        }
+        is_float.then(|| p += 1 + bytes[p + 1..].iter().take_while(|c| c.is_ascii_digit()).count());
         self.i = p;
         let lit = if is_float {
           TemplateValue::Float(self.s[start..p].parse().map_err(|_| TemplateError::parse("invalid float", sp0()))?)
@@ -316,10 +284,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
         Some("true") => Ok((self.push(ExprNode::Literal(TemplateValue::Bool(true)))?, 1)),
         Some("false") => Ok((self.push(ExprNode::Literal(TemplateValue::Bool(false)))?, 1)),
         Some("null") => Ok((self.push(ExprNode::Literal(TemplateValue::Null))?, 1)),
-        Some(name) if self.eat_byte(b'(') => {
-          let (args, peak) = self.parse_list(b')')?;
-          Ok((self.push(ExprNode::Call { name: name.to_owned(), args })?, peak))
-        }
+        Some(name) if self.eat_byte(b'(') => self.parse_list(b')').and_then(|(args, peak)| Ok((self.push(ExprNode::Call { name: name.to_owned(), args })?, peak))),
         Some(name) => Ok((self.push((self.lookup_slot)(name).map_or_else(|| if name == "props" { ExprNode::PropsMap } else { ExprNode::Var(name.to_owned()) }, ExprNode::Local))?, 1)),
         None => Err(TemplateError::parse(format!("unexpected token at `{}`", &self.s[self.i..]), sp0())),
       },
@@ -328,9 +293,8 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
   fn take_ident(&mut self) -> Option<&'a str> {
     let (bytes, start) = (self.s.as_bytes(), self.i);
     bytes.get(start).filter(|b| b.is_ascii_alphabetic() || **b == b'_')?;
-    let p = start + 1 + bytes[start + 1..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
-    self.i = p;
-    Some(&self.s[start..p])
+    self.i = start + 1 + bytes[start + 1..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+    Some(&self.s[start..self.i])
   }
   fn parse_string(&mut self) -> Result<String, TemplateError> {
     let (start, s, base) = (self.i, self.s, self.base);
@@ -339,16 +303,14 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
     let mut cur = start + 1;
     let mut rel = find_byte2(q, b'\\', &bytes[cur..]).ok_or_else(|| TemplateError::parse("unterminated string literal", sp0()))?;
     if bytes[cur + rel] == q {
-      self.i = cur + rel + 1;
-      return Ok(s[cur..cur + rel].to_owned());
+      return (self.i = cur + rel + 1, Ok(s[cur..cur + rel].to_owned())).1;
     }
     let mut out = String::with_capacity(rel + 16);
     loop {
       let pos = cur + rel;
       out.push_str(&s[cur..pos]);
       if bytes[pos] == q {
-        self.i = pos + 1;
-        return Ok(out);
+        return (self.i = pos + 1, Ok(out)).1;
       }
       let e = s[pos + 1..].chars().next().ok_or_else(|| TemplateError::parse("unterminated escape", sp0()))?;
       out.push(match e {

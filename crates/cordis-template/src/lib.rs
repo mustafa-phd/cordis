@@ -1,7 +1,5 @@
 //! Astro-style declarative template plugin crate (`std:template`) for Cordis.
-
 #![forbid(unsafe_code)]
-
 mod cache;
 mod compiler;
 mod error;
@@ -14,11 +12,9 @@ mod server;
 mod service;
 #[cfg(not(target_arch = "wasm32"))]
 mod watcher;
-
-pub use cordis_ssr::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
-
 pub use cache::{CacheStatus, CacheUpdateOutcome, DEFAULT_MAX_ARTIFACTS, DEFAULT_MAX_SCOPED_PER_SHARD, TemplateCache, TemplateId};
 pub use compiler::TemplateCompiler;
+pub use cordis_ssr::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
 pub use error::{SourceSpan, TemplateError, VmErrorKind};
 pub use eval::VmBudget;
 pub use expr::compile_expression;

@@ -1,10 +1,8 @@
-use std::fmt;
-
 use cordis_integrity::IntegrityError;
 use cordis_integrity::codec::PostcardDecodeError;
 use cordis_ssr::find_byte;
 use serde::{Deserialize, Serialize};
-
+use std::fmt;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SourceSpan {
   pub line: usize,
@@ -16,11 +14,9 @@ impl SourceSpan {
     Self { line, column, offset }
   }
   pub(crate) fn advance(self, src: &str, off: usize) -> Self {
-    let bytes = &src.as_bytes()[..off.min(src.len())];
-    let (mut nl, mut last, mut pos) = (0usize, None, 0usize);
+    let (bytes, mut nl, mut last, mut pos) = (&src.as_bytes()[..off.min(src.len())], 0usize, None, 0usize);
     while let Some(rel) = find_byte(b'\n', &bytes[pos..]) {
-      let idx = pos + rel;
-      (nl, last, pos) = (nl + 1, Some(idx), idx + 1);
+      (nl, last, pos) = (nl + 1, Some(pos + rel), pos + rel + 1);
     }
     let (line, column) = last.map_or((self.line, self.column + bytes.len()), |i| (self.line + nl, bytes.len() - i));
     Self { line, column, offset: self.offset + bytes.len() }
@@ -34,7 +30,6 @@ impl fmt::Display for SourceSpan {
     write!(f, "{}:{}", self.line, self.column)
   }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VmErrorKind {
   FuelExhausted { limit: u64 },
@@ -77,7 +72,6 @@ impl fmt::Display for VmErrorKind {
     }
   }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateError {
   Parse { message: String, span: SourceSpan },
