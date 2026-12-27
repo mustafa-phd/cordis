@@ -3,55 +3,45 @@ use crate::CronSchedule;
 use crate::{CronTimeZone, DstPolicy};
 use cordis_core::lock::lock;
 use cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError, FastMap, FastSet, FiberState, Service};
-use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::collections::hash_map::Entry;
-use std::fmt;
-use std::future::Future;
-use std::panic::AssertUnwindSafe;
-use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
-use std::task::Poll;
-use std::time::Duration;
-use tokio::runtime::{Handle as RuntimeHandle, Id as RuntimeId};
-use tokio::sync::Notify;
-use tokio::time::Instant;
+use std::{
+  cell::{Cell, RefCell},
+  collections::{VecDeque, hash_map::Entry},
+  fmt,
+  future::Future,
+  panic::AssertUnwindSafe,
+  pin::{Pin, pin},
+  sync::{
+    Arc, LazyLock, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+  },
+  task::Poll,
+  time::Duration,
+};
+use tokio::{
+  runtime::{Handle as RuntimeHandle, Id as RuntimeId},
+  sync::Notify,
+  time::Instant,
+};
 type FiberKey = (u64, u64);
 type FiberSubCell = Arc<OnceLock<AbortSubscription>>;
-struct FiberMeta {
-  shard_mask: AtomicU32,
-  sub: FiberSubCell,
-}
+struct FiberMeta(AtomicU32, FiberSubCell);
 type EvictedJob = (JobRecord, Option<Arc<FiberMeta>>);
-const LIST_ACTIVE: usize = 0;
-const LIST_FIBER: usize = 1;
-const LIST_GROUP: usize = 2;
-const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
-const WALL_CLOCK_MAX_SLEEP_CHUNK: Duration = Duration::from_secs(60);
-const CLOCK_RESYNC_THROTTLE_MS: u64 = 1_000;
-const CLOCK_DRIFT_DEADBAND_MS: i64 = 50;
-const MIN_INTERVAL: Duration = Duration::from_millis(1);
-const FLAG_CANCELLED: u8 = 1;
-const FLAG_FINISHED: u8 = 2;
-const FLAG_PAUSED: u8 = 4;
-const FLAG_RUNNING: u8 = 8;
-const FLAG_COUNTED: u8 = 16;
-const FLAG_EVICTED: u8 = 32;
-const FLAG_STOPPED: u8 = 64;
-const FLAG_REMOVAL_EMITTED: u8 = 128;
-const NONE_TS: i64 = i64::MIN;
-const NONE_DEADLINE_NS: u64 = u64::MAX;
-const SLOT_BITS: u32 = 24;
-const SLOT_MASK: u64 = (1u64 << SLOT_BITS) - 1;
-const SHARD_BITS: u32 = 5;
-const SHARD_COUNT: usize = 1 << SHARD_BITS;
-const SHARD_MASK: usize = SHARD_COUNT - 1;
-const SHARD_MASK_U64: u64 = SHARD_MASK as u64;
-const SEQ_SHIFT: u32 = SLOT_BITS + SHARD_BITS;
-const SEQ_BATCH_SIZE: u64 = 256;
-const NONE_SLOT: u32 = u32::MAX;
-const PENDING_EVICT_WAKE_THRESHOLD: usize = 256;
+macro_rules! def_consts { ($($n:ident : $t:ty = $e:expr;)*) => { $(const $n: $t = $e;)* }; }
+macro_rules! def_fns {
+  ($( $(#[$m:meta])* $v:vis fn $n:ident $(< $($g:ident),* >)? ( $($p:tt)* ) $(-> $r:ty)? => $b:expr ; )*) => { $( $(#[$m])* $v fn $n $(< $($g),* >)? ($($p)*) $(-> $r)? { $b } )* };
+  (const $( $(#[$m:meta])* $v:vis fn $n:ident ( $($p:tt)* ) $(-> $r:ty)? => $b:expr ; )*) => { $( $(#[$m])* $v const fn $n($($p)*) $(-> $r)? { $b } )* };
+}
+def_consts!(
+  LIST_ACTIVE: usize = 0; LIST_FIBER: usize = 1; LIST_GROUP: usize = 2;
+  MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400); WALL_CLOCK_MAX_SLEEP_CHUNK: Duration = Duration::from_secs(60);
+  CLOCK_RESYNC_THROTTLE_MS: u64 = 1_000; CLOCK_DRIFT_DEADBAND_MS: i64 = 50; MIN_INTERVAL: Duration = Duration::from_millis(1);
+  FLAG_CANCELLED: u8 = 1; FLAG_FINISHED: u8 = 2; FLAG_PAUSED: u8 = 4; FLAG_RUNNING: u8 = 8;
+  FLAG_COUNTED: u8 = 16; FLAG_EVICTED: u8 = 32; FLAG_STOPPED: u8 = 64; FLAG_REMOVAL_EMITTED: u8 = 128;
+  NONE_TS: i64 = i64::MIN; NONE_DEADLINE_NS: u64 = u64::MAX; NONE_SLOT: u32 = u32::MAX;
+  SLOT_BITS: u32 = 24; SLOT_MASK: u64 = (1u64 << SLOT_BITS) - 1; SHARD_BITS: u32 = 5;
+  SHARD_COUNT: usize = 1 << SHARD_BITS; SHARD_MASK: usize = SHARD_COUNT - 1; SHARD_MASK_U64: u64 = SHARD_MASK as u64;
+  SEQ_SHIFT: u32 = SLOT_BITS + SHARD_BITS; SEQ_BATCH_SIZE: u64 = 256; PENDING_EVICT_WAKE_THRESHOLD: usize = 256;
+);
 static NEXT_SHARD_IDX: AtomicUsize = AtomicUsize::new(0);
 #[repr(align(64))]
 struct AlignedSeq(AtomicU64);
@@ -61,26 +51,14 @@ thread_local! {
   static THREAD_SHARD_IDX: Cell<usize> = Cell::new(NEXT_SHARD_IDX.fetch_add(1, Ordering::Relaxed) & SHARD_MASK);
   static CACHED_SCHED: RefCell<Option<(RuntimeId, Arc<Scheduler>)>> = const { RefCell::new(None) };
 }
-fn fiber_key_of(fiber: &cordis_core::Fiber, ctx: &Context) -> FiberKey {
-  (fiber.id(), if fiber.is_root() { 0 } else { ctx.generation() })
-}
-fn is_fiber_live(fiber: &cordis_core::Fiber, ctx: &Context) -> bool {
-  matches!(fiber.state(), FiberState::Loading | FiberState::Active | FiberState::Updating) && (fiber.is_root() || ctx.generation() == fiber.generation())
-}
-#[inline]
-fn is_context_live(ctx: &Context) -> bool {
-  is_fiber_live(ctx.fiber(), ctx)
-}
-#[inline]
-fn load_ts(atom: &AtomicI64) -> Option<i64> {
-  Some(atom.load(Ordering::Acquire)).filter(|&ts| ts != NONE_TS)
-}
-fn delay_to_ms(d: Duration) -> Option<i64> {
-  d.as_secs().checked_mul(1_000).and_then(|ms| ms.checked_add(if d.subsec_nanos() == 0 { 0 } else { u64::from(d.subsec_millis()) })).and_then(|ms| i64::try_from(ms).ok())
-}
-const fn shard_index_from_id(id: u64) -> usize {
-  ((id >> SLOT_BITS) & SHARD_MASK_U64) as usize
-}
+def_fns!(
+  fn fiber_key_of(fiber: &cordis_core::Fiber, ctx: &Context) -> FiberKey => (fiber.id(), if fiber.is_root() { 0 } else { ctx.generation() });
+  fn is_fiber_live(fiber: &cordis_core::Fiber, ctx: &Context) -> bool => matches!(fiber.state(), FiberState::Loading | FiberState::Active | FiberState::Updating) && (fiber.is_root() || ctx.generation() == fiber.generation());
+  #[inline] fn is_context_live(ctx: &Context) -> bool => is_fiber_live(ctx.fiber(), ctx);
+  #[inline] fn load_ts(atom: &AtomicI64) -> Option<i64> => Some(atom.load(Ordering::Acquire)).filter(|&ts| ts != NONE_TS);
+  fn delay_to_ms(d: Duration) -> Option<i64> => d.as_secs().checked_mul(1_000).and_then(|ms| ms.checked_add(if d.subsec_nanos() == 0 { 0 } else { u64::from(d.subsec_millis()) })).and_then(|ms| i64::try_from(ms).ok());
+);
+def_fns!(const fn shard_index_from_id(id: u64) -> usize => ((id >> SLOT_BITS) & SHARD_MASK_U64) as usize;);
 /// Kind of scheduled timer job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -90,9 +68,7 @@ pub enum TimerKind {
   Cron = 2,
 }
 impl TimerKind {
-  const fn from_u8(v: u8) -> Self {
-    [Self::After, Self::Every, Self::Cron][if v <= 2 { v as usize } else { 0 }]
-  }
+  def_fns!(const fn from_u8(v: u8) -> Self => [Self::After, Self::Every, Self::Cron][if v <= 2 { v as usize } else { 0 }];);
 }
 /// Policy controlling how repeating timers handle overdue ticks after a slow run or runtime pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,18 +133,7 @@ impl JobOptions {
     Self::default()
   }
   job_option_setters!(into with_name => name: String, with_group => group: String);
-  job_option_setters!(
-    with_max_runs => max_runs: u64,
-    with_start_at_ms => start_at_ms: i64,
-    with_end_at_ms => end_at_ms: i64,
-    with_misfire => misfire: MisfirePolicy,
-    with_run_timeout => run_timeout: Duration,
-    with_jitter => jitter: Duration,
-    with_failure_policy => failure_policy: FailurePolicy,
-    with_max_consecutive_failures => max_consecutive_failures: u64,
-    with_overlap => overlap: OverlapPolicy,
-    with_cancel_grace_period => cancel_grace_period: Duration,
-  );
+  job_option_setters!(with_max_runs => max_runs: u64, with_start_at_ms => start_at_ms: i64, with_end_at_ms => end_at_ms: i64, with_misfire => misfire: MisfirePolicy, with_run_timeout => run_timeout: Duration, with_jitter => jitter: Duration, with_failure_policy => failure_policy: FailurePolicy, with_max_consecutive_failures => max_consecutive_failures: u64, with_overlap => overlap: OverlapPolicy, with_cancel_grace_period => cancel_grace_period: Duration);
   #[cfg(feature = "cron-tz")]
   job_option_setters!(with_timezone => timezone: CronTimeZone, with_dst_policy => dst_policy: DstPolicy);
 }
@@ -217,9 +182,7 @@ pub enum DrainOutcome {
   TimedOut { remaining: usize },
 }
 impl DrainOutcome {
-  pub const fn is_idle(self) -> bool {
-    matches!(self, Self::Idle)
-  }
+  def_fns!(const pub fn is_idle(self) -> bool => matches!(self, Self::Idle););
 }
 /// Reason a timer job run failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,9 +204,7 @@ pub enum TimerRemovalReason {
 }
 impl TimerRemovalReason {
   const ALL: [Self; 6] = [Self::Completed, Self::Cancelled, Self::FiberDisposed, Self::MaxRuns, Self::FailureStopped, Self::Drained];
-  const fn from_u8(v: u8) -> Option<Self> {
-    if v >= 1 && v <= 6 { Some(Self::ALL[(v - 1) as usize]) } else { None }
-  }
+  def_fns!(const fn from_u8(v: u8) -> Option<Self> => if v >= 1 && v <= 6 { Some(Self::ALL[(v - 1) as usize]) } else { None };);
 }
 macro_rules! timer_payload {
   ($(#[$m:meta])* $name:ident { $($field:ident : $ty:ty),* $(,)? }) => {
@@ -290,12 +251,16 @@ cordis_core::event_key!(
   pub TimerRemovedEvent => "timer/removed", TimerRemovedPayload
 );
 fn emit_removed(sched_opt: Option<&Scheduler>, shard_opt: Option<&Shard>, ctx: &Context, state: &JobState) {
+  ret_if!(state.flags.load(Ordering::Relaxed) & FLAG_REMOVAL_EMITTED != 0);
   ret_if!(state.flags.fetch_or(FLAG_REMOVAL_EMITTED, Ordering::AcqRel) & FLAG_REMOVAL_EMITTED != 0);
-  let reason = TimerRemovalReason::from_u8(state.removal_reason.load(Ordering::Acquire)).unwrap_or_else(|| match () {
-    _ if state.signal.is_aborted() => TimerRemovalReason::FiberDisposed,
-    _ if state.has_flag(FLAG_CANCELLED) => TimerRemovalReason::Cancelled,
-    _ if state.has_reached_max_runs() => TimerRemovalReason::MaxRuns,
-    _ => TimerRemovalReason::Completed,
+  let reason = TimerRemovalReason::from_u8(state.removal_reason.load(Ordering::Acquire)).unwrap_or(if state.signal.is_aborted() {
+    TimerRemovalReason::FiberDisposed
+  } else if state.has_flag(FLAG_CANCELLED) {
+    TimerRemovalReason::Cancelled
+  } else if state.has_reached_max_runs() {
+    TimerRemovalReason::MaxRuns
+  } else {
+    TimerRemovalReason::Completed
   });
   let _ = ctx.emit_with::<TimerRemovedEvent>(|| {
     let ts =
@@ -304,13 +269,10 @@ fn emit_removed(sched_opt: Option<&Scheduler>, shard_opt: Option<&Shard>, ctx: &
   });
 }
 macro_rules! ctx_getters {
-  ($( $(#[$m:meta])* $fn_name:ident => $field:ident : $ty:ty ),* $(,)?) => {
-    $( $(#[$m])* pub fn $fn_name(&self) -> $ty { self.inner.$field } )*
-  };
-  (expr $( $(#[$m:meta])* $fn_name:ident(&$self:ident) -> $ty:ty => $body:expr ),* $(,)?) => {
-    $( $(#[$m])* pub fn $fn_name(&$self) -> $ty { $body } )*
-  };
+  ($( $fn_name:ident => $field:ident : $ty:ty ),* $(,)?) => { $( pub fn $fn_name(&self) -> $ty { self.0.$field } )* };
+  (expr $( $fn_name:ident(&$self:ident) -> $ty:ty => $body:expr ),* $(,)?) => { $( pub fn $fn_name(&$self) -> $ty { $body } )* };
 }
+#[derive(Debug)]
 struct JobContextInner {
   job_id: u64,
   name: Option<Arc<str>>,
@@ -323,73 +285,25 @@ struct JobContextInner {
   notify: Notify,
 }
 /// Execution context passed to context-aware scheduled timer jobs.
-#[derive(Clone)]
-pub struct JobContext {
-  inner: Arc<JobContextInner>,
-}
-impl fmt::Debug for JobContext {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let i = &self.inner;
-    f.debug_struct("JobContext")
-      .field("job_id", &i.job_id)
-      .field("name", &self.name())
-      .field("run_number", &i.run_number)
-      .field("scheduled_fire_time_ms", &i.scheduled_fire_time_ms)
-      .field("fire_time_ms", &i.fire_time_ms)
-      .field("is_manual_trigger", &i.is_manual_trigger)
-      .field("deadline", &i.deadline)
-      .field("cancelled", &self.is_cancelled())
-      .finish()
+#[derive(Debug, Clone)]
+pub struct JobContext(Arc<JobContextInner>);
+async fn wait_until(notify: &Notify, mut cond: impl FnMut() -> bool) {
+  while !cond() {
+    let mut notified = pin!(notify.notified());
+    notified.as_mut().enable();
+    ret_if!(cond());
+    notified.await;
   }
 }
 impl JobContext {
-  fn new(s: &JobState, run_number: u64, scheduled_fire_time_ms: i64, fire_time_ms: i64, is_manual_trigger: bool, deadline: Option<Instant>) -> Self {
-    Self {
-      inner: Arc::new(JobContextInner {
-        job_id: s.id,
-        name: s.name_arc(),
-        run_number,
-        scheduled_fire_time_ms,
-        fire_time_ms,
-        is_manual_trigger,
-        deadline,
-        cancelled: AtomicBool::new(false),
-        notify: Notify::new(),
-      }),
-    }
-  }
-  fn cancel(&self) {
-    (!self.inner.cancelled.swap(true, Ordering::AcqRel)).then(|| self.inner.notify.notify_waiters());
-  }
-  ctx_getters!(
-    /// Returns the unique timer job ID.
-    job_id => job_id: u64,
-    /// Returns the 1-based execution number for this run.
-    run_number => run_number: u64,
-    /// Returns the scheduled wall-clock fire timestamp in Unix milliseconds.
-    scheduled_fire_time_ms => scheduled_fire_time_ms: i64,
-    /// Returns the actual wall-clock fire timestamp in Unix milliseconds.
-    fire_time_ms => fire_time_ms: i64,
-    /// Returns `true` when this run was initiated by [`TimerHandle::trigger`].
-    is_manual_trigger => is_manual_trigger: bool,
-    /// Returns the monotonic timeout deadline for this run, if `run_timeout` is configured.
-    deadline => deadline: Option<Instant>,
+  def_fns!(
+    fn new(s: &JobState, run_number: u64, scheduled_fire_time_ms: i64, fire_time_ms: i64, is_manual_trigger: bool, deadline: Option<Instant>) -> Self => Self(Arc::new(JobContextInner { job_id: s.id, name: s.name_arc(), run_number, scheduled_fire_time_ms, fire_time_ms, is_manual_trigger, deadline, cancelled: AtomicBool::new(false), notify: Notify::new() }));
+    fn cancel(&self) => { (!self.0.cancelled.swap(true, Ordering::AcqRel)).then(|| self.0.notify.notify_waiters()); };
   );
-  ctx_getters!(
-    expr
-    /// Returns the optional name assigned to this timer job.
-    name(&self) -> Option<&str> => self.inner.name.as_deref(),
-    /// Returns `true` once cooperative cancellation has been requested for this run.
-    is_cancelled(&self) -> bool => self.inner.cancelled.load(Ordering::Acquire),
-  );
-  /// Resolves immediately once this run has been cooperatively cancelled by cancel, timeout, preemption, disposal, or drain.
+  ctx_getters!(job_id => job_id: u64, run_number => run_number: u64, scheduled_fire_time_ms => scheduled_fire_time_ms: i64, fire_time_ms => fire_time_ms: i64, is_manual_trigger => is_manual_trigger: bool, deadline => deadline: Option<Instant>);
+  ctx_getters!(expr name(&self) -> Option<&str> => self.0.name.as_deref(), is_cancelled(&self) -> bool => self.0.cancelled.load(Ordering::Acquire));
   pub async fn cancelled(&self) {
-    while !self.is_cancelled() {
-      let mut notified = pin!(self.inner.notify.notified());
-      notified.as_mut().enable();
-      ret_if!(self.is_cancelled());
-      notified.await;
-    }
+    wait_until(&self.0.notify, || self.is_cancelled()).await;
   }
 }
 struct VirtualClock {
@@ -401,23 +315,19 @@ struct VirtualClock {
   test_wall_offset_ms: AtomicI64,
 }
 impl VirtualClock {
-  fn new() -> Self {
-    Self {
-      tokio_start: Instant::now(),
-      std_start: std::time::Instant::now(),
-      epoch_start_ms: cordis_core::now_epoch_ms() as i64,
-      drift_ms: AtomicI64::new(0),
-      last_sync_tokio_ms: AtomicU64::new(0),
-      test_wall_offset_ms: AtomicI64::new(0),
-    }
-  }
+  def_fns!(
+    fn new() -> Self => Self { tokio_start: Instant::now(), std_start: std::time::Instant::now(), epoch_start_ms: cordis_core::now_epoch_ms() as i64, drift_ms: AtomicI64::new(0), last_sync_tokio_ms: AtomicU64::new(0), test_wall_offset_ms: AtomicI64::new(0) };
+    #[inline] fn now_ms_at(&self, now: Instant) -> i64 => self.now_ms_impl(now, false).0;
+    #[inline] fn resync_now_ms_at(&self, now: Instant) -> (i64, i64) => self.now_ms_impl(now, true);
+  );
   fn now_ms_impl(&self, now: Instant, force: bool) -> (i64, i64) {
     let d = now.saturating_duration_since(self.tokio_start);
     let tokio_ms = d.as_secs().saturating_mul(1_000).saturating_add(u64::from(d.subsec_nanos().div_ceil(1_000_000)));
-    let drift = if force || {
+    let should_sync = force || {
       let last = self.last_sync_tokio_ms.load(Ordering::Relaxed);
       tokio_ms.saturating_sub(last) >= CLOCK_RESYNC_THROTTLE_MS && self.last_sync_tokio_ms.compare_exchange(last, tokio_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    } {
+    };
+    let drift = if should_sync {
       force.then(|| self.last_sync_tokio_ms.store(tokio_ms, Ordering::Relaxed));
       let sys_ms = (cordis_core::now_epoch_ms() as i64).saturating_add(self.test_wall_offset_ms.load(Ordering::Acquire));
       let measured = sys_ms.saturating_sub(self.epoch_start_ms).saturating_sub(i64::try_from(self.std_start.elapsed().as_millis()).unwrap_or(i64::MAX));
@@ -433,38 +343,16 @@ impl VirtualClock {
     };
     (self.epoch_start_ms.saturating_add(i64::try_from(tokio_ms).unwrap_or(i64::MAX)).saturating_add(drift), drift)
   }
-  fn now_ms_at(&self, now: Instant) -> i64 {
-    self.now_ms_impl(now, false).0
-  }
-  fn resync_now_ms_at(&self, now: Instant) -> (i64, i64) {
-    self.now_ms_impl(now, true)
-  }
 }
 #[derive(Debug)]
-struct JobExtra {
-  name: Option<Arc<str>>,
-  group: Option<Arc<str>>,
-  opts: JobOptions,
-}
-struct RepeatControl {
-  notify: Notify,
-  epoch: AtomicU64,
-  deadline_ns: AtomicU64,
-  in_flight: AtomicUsize,
-}
+struct JobExtra(Option<Arc<str>>, Option<Arc<str>>, JobOptions);
+struct RepeatControl(Notify, AtomicU64, AtomicU64, AtomicUsize);
 impl RepeatControl {
-  fn signal_change(&self) {
-    self.epoch.fetch_add(1, Ordering::AcqRel);
-    self.notify.notify_one();
-  }
-  fn set_deadline(&self, clock: &VirtualClock, deadline: Option<Instant>) {
-    let enc = deadline.and_then(|d| u64::try_from(d.saturating_duration_since(clock.tokio_start).as_nanos()).ok()).filter(|&v| v != NONE_DEADLINE_NS).unwrap_or(NONE_DEADLINE_NS);
-    self.deadline_ns.store(enc, Ordering::Release);
-  }
-  fn load_deadline(&self, clock: &VirtualClock) -> Option<Instant> {
-    let enc = self.deadline_ns.load(Ordering::Acquire);
-    (enc != NONE_DEADLINE_NS).then(|| clock.tokio_start.checked_add(Duration::from_nanos(enc))).flatten()
-  }
+  def_fns!(
+    fn signal_change(&self) => { self.1.fetch_add(1, Ordering::AcqRel); self.0.notify_one(); };
+    fn set_deadline(&self, clock: &VirtualClock, deadline: Option<Instant>) => self.2.store(deadline.and_then(|d| u64::try_from(d.saturating_duration_since(clock.tokio_start).as_nanos()).ok()).filter(|&v| v != NONE_DEADLINE_NS).unwrap_or(NONE_DEADLINE_NS), Ordering::Release);
+    fn load_deadline(&self, clock: &VirtualClock) -> Option<Instant> => { let enc = self.2.load(Ordering::Acquire); (enc != NONE_DEADLINE_NS).then(|| clock.tokio_start.checked_add(Duration::from_nanos(enc))).flatten() };
+  );
 }
 #[derive(Debug)]
 struct JobState {
@@ -491,32 +379,18 @@ macro_rules! state_getters {
   };
 }
 impl JobState {
-  fn new(id: u64, fiber_key: FiberKey, kind: TimerKind, extra: Option<Box<JobExtra>>, signal: AbortSignal, shard: &Arc<Shard>) -> Self {
-    Self {
-      id,
-      fiber_key,
-      extra,
-      kind: AtomicU8::new(kind as u8),
-      flags: AtomicU8::new(FLAG_COUNTED),
-      removal_reason: AtomicU8::new(0),
-      next_run_ms: AtomicI64::new(NONE_TS),
-      previous_run_ms: AtomicI64::new(NONE_TS),
-      runs: AtomicU64::new(0),
-      error_count: AtomicU64::new(0),
-      consecutive_failures: AtomicU64::new(0),
-      last_error_at_ms: AtomicI64::new(NONE_TS),
-      last_run_duration_ms: AtomicI64::new(NONE_TS),
-      notify: OnceLock::new(),
-      signal,
-      shard: Arc::downgrade(shard),
-    }
-  }
+  def_fns!(
+    fn new(id: u64, fiber_key: FiberKey, kind: TimerKind, extra: Option<Box<JobExtra>>, signal: AbortSignal, shard: &Arc<Shard>) -> Self => Self { id, fiber_key, extra, kind: AtomicU8::new(kind as u8), flags: AtomicU8::new(FLAG_COUNTED), removal_reason: AtomicU8::new(0), next_run_ms: AtomicI64::new(NONE_TS), previous_run_ms: AtomicI64::new(NONE_TS), runs: AtomicU64::new(0), error_count: AtomicU64::new(0), consecutive_failures: AtomicU64::new(0), last_error_at_ms: AtomicI64::new(NONE_TS), last_run_duration_ms: AtomicI64::new(NONE_TS), notify: OnceLock::new(), signal, shard: Arc::downgrade(shard) };
+    fn wake_cancel_waiters(&self, prev: u8) => if prev & FLAG_RUNNING != 0 { fence(Ordering::SeqCst); self.notify.get().inspect(|n| n.notify_waiters()); };
+    fn uncount_if_needed(&self, prev: u8, shard: Option<&Shard>) => { ret_if!(prev & FLAG_COUNTED == 0); let _ = shard.map(|s| s.active_count.fetch_sub(1, Ordering::AcqRel)).or_else(|| self.shard.upgrade().map(|s| s.active_count.fetch_sub(1, Ordering::AcqRel))); };
+    fn transition_flags(&self, set_mask: u8, clear_mask: u8) -> u8 => self.flags.try_update(Ordering::AcqRel, Ordering::Acquire, |c| { let n = (c | set_mask) & !clear_mask; (n != c).then_some(n) }).unwrap_or_else(|c| c);
+  );
   state_getters!(
-    name(&self) -> Option<&str> => self.extra.as_deref().and_then(|e| e.name.as_deref()),
-    group(&self) -> Option<&str> => self.extra.as_deref().and_then(|e| e.group.as_deref()),
-    name_arc(&self) -> Option<Arc<str>> => self.extra.as_deref().and_then(|e| e.name.clone()),
-    group_arc(&self) -> Option<Arc<str>> => self.extra.as_deref().and_then(|e| e.group.clone()),
-    opts(&self) -> Option<&JobOptions> => self.extra.as_deref().map(|e| &e.opts),
+    name(&self) -> Option<&str> => self.extra.as_deref().and_then(|e| e.0.as_deref()),
+    group(&self) -> Option<&str> => self.extra.as_deref().and_then(|e| e.1.as_deref()),
+    name_arc(&self) -> Option<Arc<str>> => self.extra.as_deref().and_then(|e| e.0.clone()),
+    group_arc(&self) -> Option<Arc<str>> => self.extra.as_deref().and_then(|e| e.1.clone()),
+    opts(&self) -> Option<&JobOptions> => self.extra.as_deref().map(|e| &e.2),
     overlap_policy(&self) -> OverlapPolicy => self.opts().and_then(|o| o.overlap).unwrap_or_default(),
     kind(&self) -> TimerKind => TimerKind::from_u8(self.kind.load(Ordering::Acquire)),
     has_reached_max_runs(&self) -> bool => self.opts().and_then(|o| o.max_runs).is_some_and(|max| self.runs() >= max),
@@ -534,34 +408,11 @@ impl JobState {
     next_run_ms(&self) -> Option<i64> => (self.is_active() && !self.is_paused() && !self.has_flag(FLAG_STOPPED) && !self.has_reached_max_runs()).then(|| self.next_run_ms.load(Ordering::Acquire)).filter(|&ts| ts != NONE_TS && self.is_within_end_at(ts)),
     record_run(&self, ts_ms: i64) -> u64 => { self.previous_run_ms.store(ts_ms, Ordering::Release); let next = self.runs.load(Ordering::Relaxed).wrapping_add(1); self.runs.store(next, Ordering::Release); next },
   );
-  fn wake_cancel_waiters(&self, prev: u8) {
-    if prev & FLAG_RUNNING != 0 {
-      fence(Ordering::SeqCst);
-      self.notify.get().inspect(|n| n.notify_waiters());
-    }
-  }
-  fn uncount_if_needed(&self, prev: u8, shard: Option<&Shard>) {
-    ret_if!(prev & FLAG_COUNTED == 0);
-    let _ = shard.map(|s| s.active_count.fetch_sub(1, Ordering::AcqRel)).or_else(|| self.shard.upgrade().map(|s| s.active_count.fetch_sub(1, Ordering::AcqRel)));
-  }
-  fn transition_flags(&self, set_mask: u8, clear_mask: u8) -> u8 {
-    self
-      .flags
-      .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        let next = (cur | set_mask) & !clear_mask;
-        (next != cur).then_some(next)
-      })
-      .unwrap_or_else(|cur| cur)
-  }
   fn finish_oneshot(&self, completed_normally: bool, shard: &Shard, sched: &Scheduler) -> bool {
     let prev = self.transition_flags(if completed_normally { FLAG_FINISHED } else { FLAG_FINISHED | FLAG_CANCELLED }, FLAG_RUNNING | FLAG_COUNTED);
     self.uncount_if_needed(prev, Some(shard));
-    if prev & FLAG_RUNNING != 0 && sched.running_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-      sched.idle_notify.notify_waiters();
-    }
-    if !completed_normally && prev & FLAG_CANCELLED == 0 {
-      self.wake_cancel_waiters(prev);
-    }
+    (prev & FLAG_RUNNING != 0 && sched.running_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| sched.idle_notify.notify_waiters());
+    (!completed_normally && prev & FLAG_CANCELLED == 0).then(|| self.wake_cancel_waiters(prev));
     prev & FLAG_EVICTED != 0
   }
   fn mark_terminal(&self, set_mask: u8, shard: Option<&Shard>) -> (bool, bool) {
@@ -588,19 +439,7 @@ macro_rules! handle_getters {
 #[derive(Debug, Clone)]
 pub struct TimerHandle(Option<Arc<JobState>>);
 impl TimerHandle {
-  handle_getters!(
-    opt
-    max_runs => max_runs: u64,
-    start_at => start_at_ms: i64,
-    end_at => end_at_ms: i64,
-    misfire => misfire: MisfirePolicy,
-    run_timeout => run_timeout: Duration,
-    jitter => jitter: Duration,
-    failure_policy => failure_policy: FailurePolicy,
-    max_consecutive_failures => max_consecutive_failures: u64,
-    overlap => overlap: OverlapPolicy,
-    cancel_grace_period => cancel_grace_period: Duration,
-  );
+  handle_getters!(opt max_runs => max_runs: u64, start_at => start_at_ms: i64, end_at => end_at_ms: i64, misfire => misfire: MisfirePolicy, run_timeout => run_timeout: Duration, jitter => jitter: Duration, failure_policy => failure_policy: FailurePolicy, max_consecutive_failures => max_consecutive_failures: u64, overlap => overlap: OverlapPolicy, cancel_grace_period => cancel_grace_period: Duration);
   #[cfg(feature = "cron-tz")]
   handle_getters!(opt timezone => timezone: CronTimeZone, dst_policy => dst_policy: DstPolicy);
   handle_getters!(
@@ -622,30 +461,20 @@ impl TimerHandle {
     last_run_duration -> Option<Duration>: |s| s.and_then(|s| load_ts(&s.last_run_duration_ms)).map(|ms| Duration::from_millis(ms as u64)),
   );
   handle_getters!(shard pause => Shard::pause_job, resume => Shard::resume_job, trigger => Shard::trigger_job);
-  pub fn dispose(&self) {
-    self.cancel();
-  }
-  /// Updates this active timer's schedule in place while preserving its ID, name, and run counter.
-  #[inline]
-  pub fn reschedule(&self, schedule: TimerSchedule) -> Result<(), ScheduleError> {
-    let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?;
-    s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.reschedule_job(None, s.id, schedule, false).map(|_| ())
-  }
-  /// Cancels the scheduled timer immediately.
+  def_fns!(
+    pub fn dispose(&self) => self.cancel();
+    #[inline] pub fn reschedule(&self, schedule: TimerSchedule) -> Result<(), ScheduleError> => { let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?; s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.reschedule_job(None, s.id, schedule, false).map(|_| ()) };
+  );
   pub fn cancel(&self) {
     let Some(s) = self.0.as_deref() else { return };
     s.set_removal_reason(TimerRemovalReason::Cancelled);
-    if s.has_flag(FLAG_EVICTED) {
+    ret_if!(s.has_flag(FLAG_EVICTED), {
       let _ = s.mark_terminal(FLAG_CANCELLED, None);
-      return;
-    }
+    });
     let shard = s.shard.upgrade();
     let (changed, evicted) = s.mark_terminal(FLAG_CANCELLED, shard.as_deref());
-    if !evicted && let Some(shard) = shard {
-      shard.remove_job_fast(s.id, changed);
-    }
+    (!evicted).then(|| shard.inspect(|sh| sh.remove_job_fast(s.id, changed)));
   }
-  /// Returns up to `count` upcoming scheduled run timestamps in UTC milliseconds.
   pub fn next_runs(&self, count: usize) -> Vec<i64> {
     let Some(s) = self.0.as_deref().filter(|_| count > 0) else { return Vec::new() };
     let limit = s.opts().and_then(|o| o.max_runs).map_or(count, |max| usize::try_from(max.saturating_sub(s.runs())).map_or(count, |r| count.min(r)));
@@ -671,22 +500,12 @@ impl TimerHandle {
     out
   }
 }
-#[derive(Default)]
-struct TimerHeap {
-  deadlines: Vec<Instant>,
-  slots: Vec<u32>,
-}
 enum TaskFuture {
   Infallible(BoxFuture<'static, ()>),
   Fallible(BoxFuture<'static, Result<(), CoreError>>),
 }
 impl TaskFuture {
-  fn poll_outcome(&mut self, cx: &mut std::task::Context<'_>) -> Poll<RunOutcome> {
-    match self {
-      Self::Infallible(f) => f.as_mut().poll(cx).map(|()| RunOutcome::Completed),
-      Self::Fallible(f) => f.as_mut().poll(cx).map(|r| r.map_or_else(RunOutcome::Failed, |()| RunOutcome::Completed)),
-    }
-  }
+  def_fns!(fn poll_outcome(&mut self, cx: &mut std::task::Context<'_>) -> Poll<RunOutcome> => match self { Self::Infallible(f) => f.as_mut().poll(cx).map(|()| RunOutcome::Completed), Self::Fallible(f) => f.as_mut().poll(cx).map(|r| r.map_or_else(RunOutcome::Failed, |()| RunOutcome::Completed)) };);
 }
 enum AfterTask {
   ZeroArg(TaskFuture),
@@ -699,29 +518,21 @@ trait RepeatTask<Fut>: Send + 'static {
 struct ZeroArgTask<F>(F);
 impl<F: FnMut() -> Fut + Send + 'static, Fut> RepeatTask<Fut> for ZeroArgTask<F> {
   const NEEDS_CTX: bool = false;
-  fn call(&mut self, _make_ctx: impl FnOnce() -> JobContext) -> Fut {
-    (self.0)()
-  }
+  def_fns!(fn call(&mut self, _make_ctx: impl FnOnce() -> JobContext) -> Fut => (self.0)(););
 }
 struct CtxTask<F>(F);
 impl<F: FnMut(JobContext) -> Fut + Send + 'static, Fut> RepeatTask<Fut> for CtxTask<F> {
   const NEEDS_CTX: bool = true;
-  fn call(&mut self, make_ctx: impl FnOnce() -> JobContext) -> Fut {
-    (self.0)(make_ctx())
-  }
+  def_fns!(fn call(&mut self, make_ctx: impl FnOnce() -> JobContext) -> Fut => (self.0)(make_ctx()););
 }
 trait IntoRunOutcome {
   fn into_run_outcome(self) -> RunOutcome;
 }
 impl IntoRunOutcome for () {
-  fn into_run_outcome(self) -> RunOutcome {
-    RunOutcome::Completed
-  }
+  def_fns!(fn into_run_outcome(self) -> RunOutcome => RunOutcome::Completed;);
 }
 impl<E: Into<CoreError>> IntoRunOutcome for Result<(), E> {
-  fn into_run_outcome(self) -> RunOutcome {
-    self.map_or_else(|e| RunOutcome::Failed(e.into()), |()| RunOutcome::Completed)
-  }
+  def_fns!(fn into_run_outcome(self) -> RunOutcome => self.map_or_else(|e| RunOutcome::Failed(e.into()), |()| RunOutcome::Completed););
 }
 #[derive(Clone)]
 enum RepeatSpec {
@@ -729,23 +540,12 @@ enum RepeatSpec {
   Cron(Box<(CronSchedule, i64)>),
 }
 impl RepeatSpec {
-  fn label(&self) -> &'static str {
-    if matches!(self, Self::Cron(_)) { "timer cron" } else { "timer every" }
-  }
-  fn is_wall_clock(&self, opts: Option<&JobOptions>) -> bool {
-    matches!(self, Self::Cron(_)) || opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some())
-  }
-  fn clear_cron_target(&mut self) {
-    if let Self::Cron(cs) = self {
-      cs.1 = NONE_TS;
-    }
-  }
-  fn initial_next(&self, now: Instant, now_ms: i64, saved_rem: Option<Duration>) -> NextSchedule {
-    match self {
-      Self::Every { period } => NextSchedule::Delay { delay: saved_rem.unwrap_or(*period), logical: None },
-      Self::Cron(_) => saved_rem.map_or(NextSchedule::Cron(now_ms), |delay| NextSchedule::Delay { delay, logical: now.checked_add(delay) }),
-    }
-  }
+  def_fns!(
+    fn label(&self) -> &'static str => if matches!(self, Self::Cron(_)) { "timer cron" } else { "timer every" };
+    fn is_wall_clock(&self, opts: Option<&JobOptions>) -> bool => matches!(self, Self::Cron(_)) || opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some());
+    fn clear_cron_target(&mut self) => if let Self::Cron(cs) = self { cs.1 = NONE_TS; };
+    fn initial_next(&self, now: Instant, now_ms: i64, saved_rem: Option<Duration>) -> NextSchedule => match self { Self::Every { period } => NextSchedule::Delay { delay: saved_rem.unwrap_or(*period), logical: None }, Self::Cron(_) => saved_rem.map_or(NextSchedule::Cron(now_ms), |delay| NextSchedule::Delay { delay, logical: now.checked_add(delay) }) };
+  );
   fn plan(&mut self, state: &JobState, now: Instant, now_ms: i64, next: NextSchedule) -> Option<RepeatPlan> {
     match next {
       NextSchedule::Delay { delay, logical } => compute_delay_plan(state, now, now_ms, delay, logical),
@@ -772,60 +572,29 @@ struct RepeatBody {
   spec: RepeatSpec,
   ctrl: Arc<RepeatControl>,
   logical_deadline: Option<Instant>,
-  repeat_deadline: Option<Instant>,
   backoff_override: Option<(Option<Instant>, Option<i64>)>,
   schedule_epoch: u64,
 }
 impl RepeatBody {
-  fn signal_schedule_change(&mut self) {
-    self.schedule_epoch = self.schedule_epoch.wrapping_add(1);
-    self.ctrl.signal_change();
-  }
-  fn clear_deadline_and_signal(&mut self, clock: &VirtualClock) {
-    (self.repeat_deadline, self.backoff_override) = (None, None);
-    self.ctrl.set_deadline(clock, None);
-    self.signal_schedule_change();
-  }
+  def_fns!(
+    fn signal_schedule_change(&mut self) => { self.schedule_epoch = self.schedule_epoch.wrapping_add(1); self.ctrl.signal_change(); };
+    fn clear_deadline_and_signal(&mut self, clock: &VirtualClock) => { self.backoff_override = None; self.ctrl.set_deadline(clock, None); self.signal_schedule_change(); };
+  );
 }
 enum JobBody {
   After(Option<AfterTask>),
   Repeat(Box<RepeatBody>),
 }
 impl JobBody {
-  fn repeat_ctrl(&self) -> Option<&Arc<RepeatControl>> {
-    if let Self::Repeat(rb) = self { Some(&rb.ctrl) } else { None }
-  }
-  fn wall_clock_kind(&self, opts: Option<&JobOptions>) -> Option<bool> {
-    match self {
-      Self::After(_) => opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some()).then_some(false),
-      Self::Repeat(rb) => rb.spec.is_wall_clock(opts).then_some(true),
-    }
-  }
+  def_fns!(
+    fn repeat_ctrl(&self) -> Option<&Arc<RepeatControl>> => if let Self::Repeat(rb) = self { Some(&rb.ctrl) } else { None };
+    fn wall_clock_kind(&self, opts: Option<&JobOptions>) -> Option<bool> => match self { Self::After(_) => opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some()).then_some(false), Self::Repeat(rb) => rb.spec.is_wall_clock(opts).then_some(true) };
+  );
 }
-fn list_link_head(slots: &mut [Slot], head: &mut u32, slot: u32, list: usize) -> u32 {
-  let old = std::mem::replace(head, slot);
-  if old != NONE_SLOT
-    && let Some(Slot::Occupied(h)) = slots.get_mut(old as usize)
-  {
-    h.links[list].0 = slot;
-  }
-  old
-}
-fn list_unlink(slots: &mut [Slot], slot: u32, (prev, next): (u32, u32), head: &mut u32, list: usize) -> bool {
-  if prev != NONE_SLOT {
-    if let Some(Slot::Occupied(p)) = slots.get_mut(prev as usize) {
-      p.links[list].1 = next;
-    }
-  } else if *head == slot {
-    *head = next;
-  }
-  if next != NONE_SLOT
-    && let Some(Slot::Occupied(n)) = slots.get_mut(next as usize)
-  {
-    n.links[list].0 = prev;
-  }
-  prev == NONE_SLOT && next == NONE_SLOT
-}
+def_fns!(
+  fn list_link_head(slots: &mut [Slot], head: &mut u32, slot: u32, list: usize) -> u32 => { let old = std::mem::replace(head, slot); if let Some(Slot::Occupied(h)) = slots.get_mut(old as usize) { h.links[list].0 = slot; } old };
+  fn list_unlink(slots: &mut [Slot], slot: u32, (prev, next): (u32, u32), head: &mut u32, list: usize) -> bool => { if prev != NONE_SLOT { if let Some(Slot::Occupied(p)) = slots.get_mut(prev as usize) { p.links[list].1 = next; } } else if *head == slot { *head = next; } let _ = slots.get_mut(next as usize).map(|s| if let Slot::Occupied(n) = s { n.links[list].0 = prev; }); prev == NONE_SLOT && next == NONE_SLOT };
+);
 struct JobRecord {
   state: Arc<JobState>,
   ctx: Context,
@@ -842,18 +611,9 @@ impl JobRecord {
     let plan = rb.spec.plan(&self.state, now, now_ms, next)?;
     (self.remaining, self.has_paused_rem) = (plan.rem, false);
     self.state.set_next_run_ms(plan.target_ms);
-    (rb.repeat_deadline, rb.logical_deadline, rb.backoff_override) = (plan.chunk, plan.logical, None);
+    (rb.logical_deadline, rb.backoff_override) = (plan.logical, None);
     rb.ctrl.set_deadline(clock, plan.chunk);
     signal_ctrl.then(|| rb.signal_schedule_change());
-    Some(plan)
-  }
-  fn plan_and_sync_spec(&mut self, clock: &VirtualClock, now: Instant, now_ms: i64, next: NextSchedule, spec: &mut RepeatSpec) -> Option<RepeatPlan> {
-    let plan = self.plan_repeat_body(clock, now, now_ms, next, false)?;
-    if let JobBody::Repeat(rb) = &self.body
-      && matches!(rb.spec, RepeatSpec::Cron(_))
-    {
-      *spec = rb.spec.clone();
-    }
     Some(plan)
   }
 }
@@ -883,7 +643,8 @@ struct ShardInner {
   fibers: FastMap<FiberKey, (u32, usize, Arc<FiberMeta>)>,
   cached_fiber: Option<(FiberKey, Arc<FiberMeta>)>,
   groups: FastMap<Arc<str>, (u32, usize)>,
-  heap: TimerHeap,
+  heap_deadlines: Vec<Instant>,
+  heap_slots: Vec<u32>,
   immediate_triggers: VecDeque<u64>,
   active_driver: Option<u64>,
   next_driver_gen: u64,
@@ -909,89 +670,41 @@ struct Shard {
   inner: Mutex<ShardInner>,
 }
 impl Shard {
-  fn new(index: usize, runtime_id: RuntimeId, clock: Arc<VirtualClock>, used_shards: Arc<AtomicU32>) -> Arc<Self> {
-    Arc::new(Self {
-      index,
-      runtime_id,
-      notify: Notify::new(),
-      clock,
-      used_shards,
-      sched: OnceLock::new(),
-      active_count: AtomicUsize::new(0),
-      live_slots: AtomicUsize::new(0),
-      group_count: AtomicUsize::new(0),
-      draining: AtomicBool::new(false),
-      has_driver: AtomicBool::new(false),
-      has_pending_evictions: AtomicBool::new(false),
-      pending_evictions: Mutex::new(Vec::new()),
-      inner: Mutex::new(ShardInner { free_head: NONE_SLOT, active_head: NONE_SLOT, ..ShardInner::default() }),
-    })
-  }
-  #[inline]
-  fn sched(&self) -> Option<Arc<Scheduler>> {
-    self.sched.get().and_then(Weak::upgrade)
-  }
-  #[inline]
-  fn now_on_runtime(&self) -> Option<Instant> {
-    if RuntimeHandle::try_current().is_ok_and(|h| h.id() == self.runtime_id) { Some(Instant::now()) } else { self.sched().map(|s| s.now_on_runtime()) }
-  }
-  #[inline]
-  fn now_and_ms_on_runtime(&self) -> Option<(Instant, i64)> {
-    let now = self.now_on_runtime()?;
-    Some((now, self.clock.now_ms_at(now)))
-  }
-  #[inline]
-  fn maybe_wake(&self, sched_opt: Option<&Arc<Scheduler>>, driver_gen: Option<u64>, should_notify: bool) {
-    if let Some(dg) = driver_gen {
-      sched_opt.cloned().or_else(|| self.sched()).inspect(|s| {
-        s.active_tasks.fetch_add(1, Ordering::AcqRel);
-        s.runtime.spawn(driver_loop(DriverDropGuard { sched: Arc::clone(s), shard_idx: self.index, driver_gen: dg, disarmed: false }));
-      });
-    } else if should_notify {
-      self.notify.notify_one();
-    }
-  }
-  #[inline]
-  fn has_pending_evictions(&self) -> bool {
-    self.has_pending_evictions.load(Ordering::Acquire)
-  }
-  #[inline]
-  fn take_pending_evictions_into(&self, buf: &mut Vec<u64>) {
-    ret_if!(!self.has_pending_evictions());
-    let mut pending = lock(&self.pending_evictions);
-    self.has_pending_evictions.store(false, Ordering::Release);
-    std::mem::swap(&mut *pending, buf);
-  }
-  #[inline]
-  fn take_pending_evictions(&self) -> Vec<u64> {
-    let mut buf = Vec::new();
-    self.take_pending_evictions_into(&mut buf);
-    buf
-  }
+  def_fns!(
+    fn new(index: usize, runtime_id: RuntimeId, clock: Arc<VirtualClock>, used_shards: Arc<AtomicU32>) -> Arc<Self> => Arc::new(Self { index, runtime_id, notify: Notify::new(), clock, used_shards, sched: OnceLock::new(), active_count: AtomicUsize::new(0), live_slots: AtomicUsize::new(0), group_count: AtomicUsize::new(0), draining: AtomicBool::new(false), has_driver: AtomicBool::new(false), has_pending_evictions: AtomicBool::new(false), pending_evictions: Mutex::new(Vec::new()), inner: Mutex::new(ShardInner { free_head: NONE_SLOT, active_head: NONE_SLOT, ..ShardInner::default() }) });
+    #[inline] fn sched(&self) -> Option<Arc<Scheduler>> => self.sched.get().and_then(Weak::upgrade);
+    #[inline] fn now_on_runtime(&self) -> Option<Instant> => if RuntimeHandle::try_current().is_ok_and(|h| h.id() == self.runtime_id) { Some(Instant::now()) } else { self.sched().map(|s| s.now_on_runtime()) };
+    #[inline] fn now_and_ms_on_runtime(&self) -> Option<(Instant, i64)> => self.now_on_runtime().map(|now| (now, self.clock.now_ms_at(now)));
+    #[inline] fn has_pending_evictions(&self) -> bool => self.has_pending_evictions.load(Ordering::Acquire);
+    #[inline] fn take_pending_evictions_into(&self, buf: &mut Vec<u64>) => { ret_if!(!self.has_pending_evictions()); let mut p = lock(&self.pending_evictions); self.has_pending_evictions.store(false, Ordering::Release); std::mem::swap(&mut *p, buf); };
+    #[inline] fn take_pending_evictions(&self) -> Vec<u64> => { let mut buf = Vec::new(); self.take_pending_evictions_into(&mut buf); buf };
+    #[inline] fn maybe_wake(&self, sched_opt: Option<&Arc<Scheduler>>, driver_gen: Option<u64>, should_notify: bool) => if let Some(dg) = driver_gen { sched_opt.cloned().or_else(|| self.sched()).inspect(|s| { s.active_tasks.fetch_add(1, Ordering::AcqRel); s.runtime.spawn(driver_loop(DriverDropGuard(Arc::clone(s), self.index, dg, false))); }); } else if should_notify { self.notify.notify_one(); };
+    #[inline] fn pause_job(self: &Arc<Self>, job_id: u64) -> bool => { let Some(now) = self.now_on_runtime() else { return false }; let (p, n) = { let mut inner = lock(&self.inner); let Some((slot, _)) = inner.get_by_id(job_id) else { return false }; let (p, top) = self.pause_slot_locked(&mut inner, slot, now); (p, p && top && inner.take_notify_token()) }; n.then(|| self.notify.notify_one()); p };
+    fn resume_job(self: &Arc<Self>, job_id: u64) -> bool => { let Some((now, now_ms)) = self.now_and_ms_on_runtime() else { return false }; self.run_drained(None, |shard, inner| inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| shard.resume_slot_locked(inner, s, now, now_ms)).map_or((false, None, None, false), |(dg, n, ev)| (true, ev, dg, n))) };
+    #[inline] fn reschedule_job(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, schedule: TimerSchedule, require_active: bool) -> Result<bool, ScheduleError> => { let (now, now_ms) = self.now_and_ms_on_runtime().ok_or(ScheduleError::UnsupportedReschedule)?; self.run_drained(sched_opt, |shard, inner| match inner.get_by_id(job_id).filter(|(_, j)| !require_active || j.state.is_active()) { Some((slot, _)) => match shard.reschedule_slot_locked(inner, slot, schedule, now, now_ms) { Ok((dg, n, ev)) => (Ok(true), ev, dg, n), Err(e) => (Err(e), None, None, false) }, None => (if require_active { Ok(false) } else { Err(ScheduleError::UnsupportedReschedule) }, None, None, false) }) };
+    fn remove_job_fast(self: &Arc<Self>, job_id: u64, notify_driver: bool) => { let empty = self.run_drained(None, |shard, inner| { let (ev, was_top) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| inner.evict_slot(s, shard, true)).map_or((None, false), |(ev, top)| (Some(ev), top)); (inner.active_len == 0 && inner.active_driver.is_none(), ev, None, notify_driver && (was_top || !inner.needs_driver()) && inner.take_notify_token()) }); empty.then(|| self.sched().inspect(|s| s.prune_if_idle())); };
+  );
   fn run_drained<R>(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, f: impl FnOnce(&Arc<Self>, &mut ShardInner) -> (R, Option<EvictedJob>, Option<u64>, bool)) -> R {
+    if !self.has_pending_evictions() {
+      let (res, ev, dg, notify) = f(self, &mut lock(&self.inner));
+      if let Some(ev) = ev {
+        drop_evicted(sched_opt.map(Arc::as_ref), Some(self), [ev]);
+      }
+      self.maybe_wake(sched_opt, dg, notify);
+      return res;
+    }
     let pending_ids = self.take_pending_evictions();
-    let (res, evicted, spawn_driver, should_notify) = {
-      let mut inner = lock(&self.inner);
-      let mut evicted = Vec::new();
+    let (res, evicted, dg, notify) = {
+      let (mut inner, mut evicted) = (lock(&self.inner), Vec::with_capacity(pending_ids.len() + 1));
       inner.evict_ids(&pending_ids, self, &mut evicted);
       let drained_empty = !evicted.is_empty() && !inner.needs_driver();
-      let (res, ev, spawn_driver, notify) = f(self, &mut inner);
+      let (res, ev, dg, notify) = f(self, &mut inner);
       evicted.extend(ev);
-      (res, evicted, spawn_driver, notify || (drained_empty && inner.take_notify_token()))
+      (res, evicted, dg, notify || (drained_empty && inner.take_notify_token()))
     };
     drop_evicted(sched_opt.map(Arc::as_ref), Some(self), evicted);
-    self.maybe_wake(sched_opt, spawn_driver, should_notify);
+    self.maybe_wake(sched_opt, dg, notify);
     res
-  }
-  fn remove_job_fast(self: &Arc<Self>, job_id: u64, notify_driver: bool) {
-    let became_empty = self.run_drained(None, |shard, inner| {
-      let (ev, was_top) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| inner.evict_slot(s, shard, true)).map_or((None, false), |(ev, top)| (Some(ev), top));
-      let notify = notify_driver && (was_top || !inner.needs_driver()) && inner.take_notify_token();
-      (inner.active_len == 0 && inner.active_driver.is_none(), ev, None, notify)
-    });
-    if became_empty && let Some(sched) = self.sched() {
-      sched.prune_if_idle();
-    }
   }
   #[inline]
   fn pause_slot_locked(&self, inner: &mut ShardInner, slot: usize, now: Instant) -> (bool, bool) {
@@ -1003,32 +716,18 @@ impl Shard {
       JobBody::After(_) => {
         let h_idx = std::mem::replace(&mut job.heap_idx, NONE_SLOT);
         (job.remaining, job.has_paused_rem) = (!defers)
-          .then(|| (if h_idx != NONE_SLOT { inner.heap.deadlines[h_idx as usize].saturating_duration_since(now) } else { Duration::ZERO }).saturating_add(job.remaining))
+          .then(|| (if h_idx != NONE_SLOT { inner.heap_deadlines[h_idx as usize].saturating_duration_since(now) } else { Duration::ZERO }).saturating_add(job.remaining))
           .map_or((Duration::ZERO, false), |r| (r, true));
         (true, h_idx != NONE_SLOT && inner.heap_remove_at(h_idx as usize))
       }
       JobBody::Repeat(rb) => {
         let keep_rem = matches!(&rb.spec, RepeatSpec::Every { .. }) || matches!(&rb.spec, RepeatSpec::Cron(s) if s.1 == NONE_TS);
-        (job.remaining, job.has_paused_rem) = (!defers && keep_rem)
-          .then(|| rb.ctrl.load_deadline(&self.clock).or(rb.repeat_deadline))
-          .flatten()
-          .map_or((Duration::ZERO, false), |dl| (dl.saturating_duration_since(now).saturating_add(job.remaining), true));
+        (job.remaining, job.has_paused_rem) =
+          (!defers && keep_rem).then(|| rb.ctrl.load_deadline(&self.clock)).flatten().map_or((Duration::ZERO, false), |dl| (dl.saturating_duration_since(now).saturating_add(job.remaining), true));
         rb.clear_deadline_and_signal(&self.clock);
         (true, false)
       }
     }
-  }
-  #[inline]
-  fn pause_job(self: &Arc<Self>, job_id: u64) -> bool {
-    let Some(now) = self.now_on_runtime() else { return false };
-    let (paused, should_notify) = {
-      let mut inner = lock(&self.inner);
-      let Some((slot, _)) = inner.get_by_id(job_id) else { return false };
-      let (paused, was_top) = self.pause_slot_locked(&mut inner, slot, now);
-      (paused, paused && was_top && inner.take_notify_token())
-    };
-    should_notify.then(|| self.notify.notify_one());
-    paused
   }
   fn resume_slot_locked(&self, inner: &mut ShardInner, slot: usize, now: Instant, now_ms: i64) -> Option<(Option<u64>, bool, Option<EvictedJob>)> {
     let job = inner.get_slot_mut(slot).filter(|j| j.state.is_active() && j.state.is_paused())?;
@@ -1040,19 +739,12 @@ impl Shard {
       return Some((None, false, None));
     }
     let saved_rem = std::mem::take(&mut job.has_paused_rem).then_some(std::mem::take(&mut job.remaining));
-    match &job.body {
-      JobBody::After(_) => Some(inner.schedule_after_or_evict(self, slot, now, now_ms, saved_rem.unwrap_or(Duration::ZERO))),
+    Some(match &job.body {
+      JobBody::After(_) => inner.schedule_after_or_evict(self, slot, now, now_ms, saved_rem.unwrap_or(Duration::ZERO)),
       JobBody::Repeat(rb) => {
         let next = rb.spec.initial_next(now, now_ms, saved_rem);
-        Some((None, false, inner.plan_repeat_or_evict(slot, self, (now, now_ms), next, true).1))
+        (None, false, inner.plan_repeat_or_evict(slot, self, (now, now_ms), next, true).1)
       }
-    }
-  }
-  fn resume_job(self: &Arc<Self>, job_id: u64) -> bool {
-    let Some((now, now_ms)) = self.now_and_ms_on_runtime() else { return false };
-    self.run_drained(None, |shard, inner| match inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| shard.resume_slot_locked(inner, s, now, now_ms)) {
-      Some((dg, notify, ev)) => (true, ev, dg, notify),
-      None => (false, None, None, false),
     })
   }
   #[inline]
@@ -1108,26 +800,12 @@ impl Shard {
     })
   }
   #[inline]
-  fn reschedule_job(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, schedule: TimerSchedule, require_active: bool) -> Result<bool, ScheduleError> {
-    let (now, now_ms) = self.now_and_ms_on_runtime().ok_or(ScheduleError::UnsupportedReschedule)?;
-    self.run_drained(sched_opt, |shard, inner| match inner.get_by_id(job_id).filter(|(_, j)| !require_active || j.state.is_active()).map(|(s, _)| s) {
-      Some(slot) => match shard.reschedule_slot_locked(inner, slot, schedule, now, now_ms) {
-        Ok((dg, notify, ev)) => (Ok(true), ev, dg, notify),
-        Err(err) => (Err(err), None, None, false),
-      },
-      None if require_active => (Ok(false), None, None, false),
-      None => (Err(ScheduleError::UnsupportedReschedule), None, None, false),
-    })
-  }
-  #[inline]
   fn trigger_job(self: &Arc<Self>, job_id: u64) -> bool {
     ret_if!(self.draining.load(Ordering::Acquire), false);
     let (spawn_driver, should_notify) = {
       let mut inner = lock(&self.inner);
       ret_if!(self.draining.load(Ordering::Acquire), false);
-      let Some((_, job)) = inner.get_mut_by_id(job_id).filter(|(_, j)| j.state.is_active() && !j.state.has_flag(FLAG_STOPPED) && !j.state.has_reached_max_runs()) else {
-        return false;
-      };
+      let Some((_, job)) = inner.get_mut_by_id(job_id).filter(|(_, j)| j.state.is_active() && !j.state.has_flag(FLAG_STOPPED) && !j.state.has_reached_max_runs()) else { return false };
       let is_running = job.state.has_flag(FLAG_RUNNING);
       match &job.body {
         JobBody::After(f) => {
@@ -1138,11 +816,12 @@ impl Shard {
           (dg, dg.is_none() && inner.take_notify_token())
         }
         JobBody::Repeat(rb) => {
-          match job.state.overlap_policy() {
-            OverlapPolicy::Skip => ret_if!(is_running || job.trigger_pending != 0, false),
-            OverlapPolicy::BufferOne | OverlapPolicy::CancelOther => ret_if!(job.trigger_pending != 0, false),
-            OverlapPolicy::AllowAll => ret_if!(job.state.opts().and_then(|o| o.max_runs).is_some_and(|max| job.state.runs().saturating_add(u64::from(job.trigger_pending)) >= max), false),
-          }
+          let ok = match job.state.overlap_policy() {
+            OverlapPolicy::Skip => !is_running && job.trigger_pending == 0,
+            OverlapPolicy::BufferOne | OverlapPolicy::CancelOther => job.trigger_pending == 0,
+            OverlapPolicy::AllowAll => !job.state.opts().and_then(|o| o.max_runs).is_some_and(|max| job.state.runs().saturating_add(u64::from(job.trigger_pending)) >= max),
+          };
+          ret_if!(!ok, false);
           job.trigger_pending = job.trigger_pending.saturating_add(1);
           rb.ctrl.signal_change();
           (None, false)
@@ -1154,98 +833,46 @@ impl Shard {
   }
 }
 impl ShardInner {
-  fn needs_driver(&self) -> bool {
-    !self.heap.deadlines.is_empty() || !self.immediate_triggers.is_empty()
-  }
-  #[inline]
-  fn slot_for_id(&self, id: u64) -> Option<usize> {
-    ret_if!(id == 0, None);
-    let low = (id & SLOT_MASK) as usize;
-    if low < SLOT_MASK as usize { Some(low) } else { self.overflow_slots.get(&id).copied() }
-  }
-  #[inline]
-  fn get_by_id(&self, id: u64) -> Option<(usize, &JobRecord)> {
-    let slot = self.slot_for_id(id)?;
-    if let Slot::Occupied(rec) = self.slots.get(slot)?
-      && rec.state.id == id
-    {
-      Some((slot, rec))
-    } else {
-      None
-    }
-  }
-  fn take_notify_token(&mut self) -> bool {
-    !std::mem::replace(&mut self.driver_notified, true)
-  }
-  #[inline]
-  fn get_mut_by_id(&mut self, id: u64) -> Option<(usize, &mut JobRecord)> {
-    let slot = self.slot_for_id(id)?;
-    if let Slot::Occupied(rec) = self.slots.get_mut(slot)?
-      && rec.state.id == id
-    {
-      Some((slot, rec))
-    } else {
-      None
-    }
-  }
-  #[inline]
-  fn get_slot_mut(&mut self, slot: usize) -> Option<&mut JobRecord> {
-    if let Slot::Occupied(rec) = self.slots.get_mut(slot)? { Some(rec) } else { None }
-  }
-  #[inline]
-  fn heap_remove_slot(&mut self, slot: usize) -> bool {
-    let Some(Slot::Occupied(rec)) = self.slots.get_mut(slot) else { return false };
-    let idx = std::mem::replace(&mut rec.heap_idx, NONE_SLOT);
-    idx != NONE_SLOT && self.heap_remove_at(idx as usize)
-  }
-  #[inline]
-  fn heap_pop(&mut self) {
-    if let Some(&top_s) = self.heap.slots.first() {
-      Self::set_slot_heap_idx(&mut self.slots, top_s, NONE_SLOT);
-      let _ = self.heap_remove_at(0);
-    }
-  }
-  #[inline]
-  fn set_slot_heap_idx(slots: &mut [Slot], slot: u32, idx: u32) {
-    if let Some(Slot::Occupied(rec)) = slots.get_mut(slot as usize) {
-      rec.heap_idx = idx;
-    }
-  }
-  #[inline(always)]
-  fn heap_write(&mut self, idx: usize, deadline: Instant, slot: u32) {
-    (self.heap.deadlines[idx], self.heap.slots[idx]) = (deadline, slot);
-    Self::set_slot_heap_idx(&mut self.slots, slot, idx as u32);
-  }
-  #[inline]
-  fn heap_sift_up(&mut self, mut idx: usize, deadline: Instant, slot: u32) {
-    while idx > 0 && self.heap.deadlines[(idx - 1) >> 2] > deadline {
-      let p = (idx - 1) >> 2;
-      self.heap_write(idx, self.heap.deadlines[p], self.heap.slots[p]);
-      idx = p;
-    }
-    self.heap_write(idx, deadline, slot);
-  }
+  def_fns!(
+    fn needs_driver(&self) -> bool => !self.heap_deadlines.is_empty() || !self.immediate_triggers.is_empty();
+    #[inline] fn slot_for_id(&self, id: u64) -> Option<usize> => { ret_if!(id == 0, None); let low = (id & SLOT_MASK) as usize; if low < SLOT_MASK as usize { Some(low) } else { self.overflow_slots.get(&id).copied() } };
+    #[inline] fn get_by_id(&self, id: u64) -> Option<(usize, &JobRecord)> => { let slot = self.slot_for_id(id)?; match self.slots.get(slot)? { Slot::Occupied(r) if r.state.id == id => Some((slot, r)), _ => None } };
+    fn take_notify_token(&mut self) -> bool => !std::mem::replace(&mut self.driver_notified, true);
+    #[inline] fn get_mut_by_id(&mut self, id: u64) -> Option<(usize, &mut JobRecord)> => { let slot = self.slot_for_id(id)?; match self.slots.get_mut(slot)? { Slot::Occupied(r) if r.state.id == id => Some((slot, r)), _ => None } };
+    #[inline] fn get_slot_mut(&mut self, slot: usize) -> Option<&mut JobRecord> => if let Slot::Occupied(rec) = self.slots.get_mut(slot)? { Some(rec) } else { None };
+    #[inline] fn heap_remove_slot(&mut self, slot: usize) -> bool => { let Some(Slot::Occupied(rec)) = self.slots.get_mut(slot) else { return false }; let idx = std::mem::replace(&mut rec.heap_idx, NONE_SLOT); idx != NONE_SLOT && self.heap_remove_at(idx as usize) };
+    #[inline] fn heap_pop(&mut self) => if let Some(&top_s) = self.heap_slots.first() { if let Some(Slot::Occupied(r)) = self.slots.get_mut(top_s as usize) { r.heap_idx = NONE_SLOT; } let _ = self.heap_remove_at(0); };
+    #[inline(always)] fn heap_write(&mut self, idx: usize, deadline: Instant, slot: u32) => { (self.heap_deadlines[idx], self.heap_slots[idx]) = (deadline, slot); if let Some(Slot::Occupied(r)) = self.slots.get_mut(slot as usize) { r.heap_idx = idx as u32; } };
+    #[inline] fn adjust_wall_clock(&mut self, body: &JobBody, opts: Option<&JobOptions>, add: bool) => if let Some(is_repeat) = body.wall_clock_kind(opts) { let c = &mut self.wall_clock_jobs[usize::from(is_repeat)]; *c = if add { *c + 1 } else { *c - 1 }; };
+    fn terminal_evict_slot(&mut self, slot: usize, shard: &Shard, mask: u8) -> Option<EvictedJob> => { let _ = self.get_slot_mut(slot).map(|j| j.state.mark_terminal(mask, Some(shard))); self.evict_slot(slot, shard, true).map(|(ev, _)| ev) };
+    fn plan_repeat_or_evict(&mut self, slot: usize, shard: &Shard, (now, now_ms): (Instant, i64), next: NextSchedule, signal: bool) -> (Option<RepeatPlan>, Option<EvictedJob>) => match self.get_slot_mut(slot).and_then(|j| j.plan_repeat_body(&shard.clock, now, now_ms, next, signal)) { Some(plan) => (Some(plan), None), None => (None, self.terminal_evict_slot(slot, shard, FLAG_FINISHED)) };
+    fn apply_chunk_to_heap(&mut self, slot: usize, h_idx: u32, deadline_opt: Option<Instant>) -> Option<Instant> => { if let Some(dl) = deadline_opt { self.heap_upsert_at(slot, h_idx, dl); } else if h_idx != NONE_SLOT { let _ = self.heap_remove_slot(slot); } deadline_opt };
+    fn ensure_driver_gen(&mut self, shard: &Shard) -> Option<u64> => self.active_driver.is_none().then(|| { self.next_driver_gen = self.next_driver_gen.wrapping_add(1); (self.active_driver, self.driver_notified) = (Some(self.next_driver_gen), true); shard.has_driver.store(true, Ordering::Release); self.next_driver_gen });
+    #[inline] fn heap_sift_up(&mut self, mut idx: usize, deadline: Instant, slot: u32) => { while idx > 0 && self.heap_deadlines[(idx - 1) >> 2] > deadline { let p = (idx - 1) >> 2; self.heap_write(idx, self.heap_deadlines[p], self.heap_slots[p]); idx = p; } self.heap_write(idx, deadline, slot); };
+    #[inline] fn heap_remove_at(&mut self, idx: usize) -> bool => { let (Some(last_d), Some(last_s)) = (self.heap_deadlines.pop(), self.heap_slots.pop()) else { return false }; if idx < self.heap_deadlines.len() { if idx > 0 && last_d < self.heap_deadlines[(idx - 1) >> 2] { self.heap_sift_up(idx, last_d, last_s); } else { self.heap_sift_down(idx, last_d, last_s); } } idx == 0 };
+    fn evict_ids(&mut self, ids: &[u64], shard: &Shard, out: &mut Vec<EvictedJob>) => { ret_if!(ids.is_empty()); let before = self.active_len; for &job_id in ids { out.extend(self.get_by_id(job_id).map(|(s, _)| s).and_then(|s| self.evict_slot(s, shard, false)).map(|(ev, _)| ev)); } (self.active_len != before).then(|| shard.live_slots.store(self.active_len, Ordering::Release)); };
+  );
   #[inline]
   fn heap_sift_down(&mut self, mut idx: usize, deadline: Instant, slot: u32) {
-    let len = self.heap.deadlines.len();
+    let len = self.heap_deadlines.len();
     while (idx << 2) + 1 < len {
       let first = (idx << 2) + 1;
-      let (mut min_i, mut min_d) = (first, self.heap.deadlines[first]);
-      for (off, &d) in self.heap.deadlines[(first + 1)..(first + 4).min(len)].iter().enumerate() {
+      let (mut min_i, mut min_d) = (first, self.heap_deadlines[first]);
+      for (off, &d) in self.heap_deadlines[(first + 1)..(first + 4).min(len)].iter().enumerate() {
         (d < min_d).then(|| (min_i, min_d) = (first + 1 + off, d));
       }
       if deadline <= min_d {
         break;
       }
-      self.heap_write(idx, min_d, self.heap.slots[min_i]);
+      self.heap_write(idx, min_d, self.heap_slots[min_i]);
       idx = min_i;
     }
     self.heap_write(idx, deadline, slot);
   }
   #[inline]
   fn heap_upsert_at(&mut self, slot: usize, existing_idx: u32, deadline: Instant) {
-    if existing_idx != NONE_SLOT && (existing_idx as usize) < self.heap.deadlines.len() {
-      let (idx, old) = (existing_idx as usize, self.heap.deadlines[existing_idx as usize]);
+    if (existing_idx as usize) < self.heap_deadlines.len() {
+      let (idx, old) = (existing_idx as usize, self.heap_deadlines[existing_idx as usize]);
       if deadline < old {
         self.heap_sift_up(idx, deadline, slot as u32);
       } else if deadline > old {
@@ -1253,64 +880,34 @@ impl ShardInner {
       }
       return;
     }
-    let idx = self.heap.deadlines.len();
-    self.heap.deadlines.push(deadline);
-    self.heap.slots.push(slot as u32);
-    self.heap_sift_up(idx, deadline, slot as u32);
-  }
-  #[inline]
-  fn heap_remove_at(&mut self, idx: usize) -> bool {
-    let (Some(last_d), Some(last_s)) = (self.heap.deadlines.pop(), self.heap.slots.pop()) else { return false };
-    if idx < self.heap.deadlines.len() {
-      if idx > 0 && last_d < self.heap.deadlines[(idx - 1) >> 2] {
-        self.heap_sift_up(idx, last_d, last_s);
-      } else {
-        self.heap_sift_down(idx, last_d, last_s);
-      }
+    let idx = self.heap_deadlines.len();
+    self.heap_deadlines.push(deadline);
+    self.heap_slots.push(slot as u32);
+    if idx > 0 && self.heap_deadlines[(idx - 1) >> 2] > deadline {
+      self.heap_sift_up(idx, deadline, slot as u32);
+    } else if let Some(Slot::Occupied(r)) = self.slots.get_mut(slot) {
+      r.heap_idx = idx as u32;
     }
-    idx == 0
   }
   fn heap_compact_marked(&mut self) {
     let mut write = 0usize;
-    for read in 0..self.heap.slots.len() {
-      let s = self.heap.slots[read];
+    for read in 0..self.heap_slots.len() {
+      let s = self.heap_slots[read];
       if s != NONE_SLOT {
-        (self.heap.deadlines[write], self.heap.slots[write]) = (self.heap.deadlines[read], s);
-        Self::set_slot_heap_idx(&mut self.slots, s, write as u32);
+        self.heap_write(write, self.heap_deadlines[read], s);
         write += 1;
       }
     }
-    self.heap.deadlines.truncate(write);
-    self.heap.slots.truncate(write);
+    self.heap_deadlines.truncate(write);
+    self.heap_slots.truncate(write);
     for i in (0..if write > 1 { ((write - 2) >> 2) + 1 } else { 0 }).rev() {
-      self.heap_sift_down(i, self.heap.deadlines[i], self.heap.slots[i]);
-    }
-  }
-  fn evict_ids(&mut self, ids: &[u64], shard: &Shard, out: &mut Vec<EvictedJob>) {
-    ret_if!(ids.is_empty());
-    let before = self.active_len;
-    for &job_id in ids {
-      if let Some((s, _)) = self.get_by_id(job_id)
-        && let Some((ev, _)) = self.evict_slot(s, shard, false)
-      {
-        out.push(ev);
-      }
-    }
-    (self.active_len != before).then(|| shard.live_slots.store(self.active_len, Ordering::Release));
-  }
-  #[inline]
-  fn adjust_wall_clock(&mut self, body: &JobBody, opts: Option<&JobOptions>, add: bool) {
-    if let Some(is_repeat) = body.wall_clock_kind(opts) {
-      let c = &mut self.wall_clock_jobs[usize::from(is_repeat)];
-      *c = if add { *c + 1 } else { *c - 1 };
+      self.heap_sift_down(i, self.heap_deadlines[i], self.heap_slots[i]);
     }
   }
   fn insert_job(
     &mut self, shard: &Arc<Shard>, ctx: Context, (fiber_key, meta_opt): (FiberKey, Option<Arc<FiberMeta>>), body: JobBody, extra: Option<Box<JobExtra>>, signal: AbortSignal,
   ) -> (usize, Arc<JobState>) {
-    let slot = if self.free_head != NONE_SLOT
-      && let Some(&Slot::Vacant { next_free }) = self.slots.get(self.free_head as usize)
-    {
+    let slot = if let Some(&Slot::Vacant { next_free }) = self.slots.get(self.free_head as usize) {
       std::mem::replace(&mut self.free_head, next_free) as usize
     } else {
       self.slots.push(Slot::Vacant { next_free: NONE_SLOT });
@@ -1322,8 +919,7 @@ impl ShardInner {
     }
     let seq = self.seq_next;
     self.seq_next = seq.wrapping_add(1);
-    let low_slot = (slot as u64).min(SLOT_MASK);
-    let id = (seq << SEQ_SHIFT) | (((shard.index as u64) & SHARD_MASK_U64) << SLOT_BITS) | low_slot;
+    let id = (seq << SEQ_SHIFT) | (((shard.index as u64) & SHARD_MASK_U64) << SLOT_BITS) | (slot as u64).min(SLOT_MASK);
     (slot >= SLOT_MASK as usize).then(|| self.overflow_slots.insert(id, slot));
     let kind = match &body {
       JobBody::After(_) => TimerKind::After,
@@ -1340,14 +936,13 @@ impl ShardInner {
         list_link_head(&mut self.slots, &mut e.get_mut().0, slot as u32, LIST_FIBER)
       }
       Entry::Vacant(e) => {
-        let meta =
-          self.cached_fiber.take_if(|(k, _)| *k == fiber_key).map(|(_, m)| m).or(meta_opt).unwrap_or_else(|| Arc::new(FiberMeta { shard_mask: AtomicU32::new(0), sub: Arc::new(OnceLock::new()) }));
-        (meta.shard_mask.load(Ordering::Relaxed) & bit == 0).then(|| meta.shard_mask.fetch_or(bit, Ordering::SeqCst));
+        let meta = self.cached_fiber.take_if(|(k, _)| *k == fiber_key).map(|(_, m)| m).or(meta_opt).unwrap_or_else(|| Arc::new(FiberMeta(AtomicU32::new(0), Arc::new(OnceLock::new()))));
+        (meta.0.load(Ordering::Relaxed) & bit == 0).then(|| meta.0.fetch_or(bit, Ordering::SeqCst));
         e.insert((slot as u32, 1, meta));
         NONE_SLOT
       }
     };
-    let old_group = state.extra.as_deref().and_then(|ex| ex.group.as_ref()).map_or(NONE_SLOT, |g| match self.groups.entry(Arc::clone(g)) {
+    let old_group = state.extra.as_deref().and_then(|ex| ex.1.as_ref()).map_or(NONE_SLOT, |g| match self.groups.entry(Arc::clone(g)) {
       Entry::Occupied(mut e) => {
         e.get_mut().1 += 1;
         list_link_head(&mut self.slots, &mut e.get_mut().0, slot as u32, LIST_GROUP)
@@ -1360,8 +955,16 @@ impl ShardInner {
     });
     let old_active = list_link_head(&mut self.slots, &mut self.active_head, slot as u32, LIST_ACTIVE);
     self.adjust_wall_clock(&body, state.opts(), true);
-    let links = [(NONE_SLOT, old_active), (NONE_SLOT, old_fiber), (NONE_SLOT, old_group)];
-    self.slots[slot] = Slot::Occupied(JobRecord { state: Arc::clone(&state), ctx, body, heap_idx: NONE_SLOT, links, remaining: Duration::ZERO, has_paused_rem: false, trigger_pending: 0 });
+    self.slots[slot] = Slot::Occupied(JobRecord {
+      state: Arc::clone(&state),
+      ctx,
+      body,
+      heap_idx: NONE_SLOT,
+      links: [(NONE_SLOT, old_active), (NONE_SLOT, old_fiber), (NONE_SLOT, old_group)],
+      remaining: Duration::ZERO,
+      has_paused_rem: false,
+      trigger_pending: 0,
+    });
     self.active_len += 1;
     shard.live_slots.store(self.active_len, Ordering::Release);
     (slot, state)
@@ -1373,9 +976,9 @@ impl ShardInner {
       *len = len.saturating_sub(1);
       list_unlink(&mut self.slots, slot as u32, record.links[LIST_FIBER], head, LIST_FIBER)
     });
-    empty.then(|| self.fibers.remove(&fk)).flatten().and_then(|(_, _, meta)| self.cached_fiber.replace((fk, meta))).map(|(_, old_meta)| {
-      old_meta.shard_mask.fetch_and(!(1u32 << shard.index), Ordering::AcqRel);
-      old_meta
+    empty.then(|| self.fibers.remove(&fk)).flatten().and_then(|(_, _, meta)| self.cached_fiber.replace((fk, meta))).map(|(_, m)| {
+      m.0.fetch_and(!(1u32 << shard.index), Ordering::AcqRel);
+      m
     })
   }
   #[inline]
@@ -1402,7 +1005,12 @@ impl ShardInner {
     let record = self.slots.get_mut(slot)?.take_occupied(prev_free)?;
     let was_top = record.heap_idx != NONE_SLOT && self.heap_remove_at(record.heap_idx as usize);
     self.cleanup_evicted_maps(slot, &record, shard, true, store_live);
-    (record.state.transition_flags(FLAG_EVICTED, FLAG_COUNTED) & FLAG_COUNTED != 0).then(|| shard.active_count.fetch_sub(1, Ordering::AcqRel));
+    let prev = if record.state.flags.load(Ordering::Acquire) & FLAG_COUNTED == 0 {
+      record.state.flags.fetch_or(FLAG_EVICTED, Ordering::AcqRel)
+    } else {
+      record.state.transition_flags(FLAG_EVICTED, FLAG_COUNTED)
+    };
+    (prev & FLAG_COUNTED != 0).then(|| shard.active_count.fetch_sub(1, Ordering::AcqRel));
     record.body.repeat_ctrl().inspect(|c| c.signal_change());
     let sub = self.unlink_fiber_slot(slot, &record, shard);
     Some(((record, sub), was_top))
@@ -1410,14 +1018,13 @@ impl ShardInner {
   fn realign_wall_clock_jobs(&mut self, clock: &VirtualClock, now: Instant, now_ms: i64) {
     ret_if!(self.wall_clock_jobs == [0, 0]);
     let mut cur = self.active_head;
-    while cur != NONE_SLOT {
+    while let Some(Slot::Occupied(j)) = self.slots.get_mut(cur as usize) {
       let slot = cur as usize;
-      let Some(Slot::Occupied(j)) = self.slots.get_mut(slot) else { break };
       cur = j.links[LIST_ACTIVE].1;
       if j.state.is_active() && !j.state.is_paused() && !j.state.has_flag(FLAG_RUNNING) {
         match &j.body {
           JobBody::After(_) => {
-            let rem = j.remaining.saturating_add(if j.heap_idx != NONE_SLOT { self.heap.deadlines[j.heap_idx as usize].saturating_duration_since(now) } else { Duration::ZERO });
+            let rem = j.remaining.saturating_add(if j.heap_idx != NONE_SLOT { self.heap_deadlines[j.heap_idx as usize].saturating_duration_since(now) } else { Duration::ZERO });
             if let Some(delay) = realign_window(&j.state, now_ms, || rem) {
               let (h_idx, dl) = set_job_chunk(j, now, delay);
               let _ = self.apply_chunk_to_heap(slot, h_idx, dl);
@@ -1427,34 +1034,23 @@ impl ShardInner {
             if matches!(rb.spec, RepeatSpec::Every { .. }) {
               let _ = realign_window(&j.state, now_ms, || rb.ctrl.load_deadline(clock).map_or(Duration::ZERO, |dl| dl.saturating_duration_since(now)).saturating_add(j.remaining));
             }
-            rb.ctrl.notify.notify_one();
+            rb.ctrl.0.notify_one();
           }
           _ => {}
         }
       }
     }
   }
-  fn terminal_evict_slot(&mut self, slot: usize, shard: &Shard, mask: u8) -> Option<EvictedJob> {
-    let _ = self.get_slot_mut(slot).map(|j| j.state.mark_terminal(mask, Some(shard)));
-    self.evict_slot(slot, shard, true).map(|(ev, _)| ev)
-  }
-  fn plan_repeat_or_evict(&mut self, slot: usize, shard: &Shard, (now, now_ms): (Instant, i64), next: NextSchedule, signal: bool) -> (Option<RepeatPlan>, Option<EvictedJob>) {
-    match self.get_slot_mut(slot).and_then(|j| j.plan_repeat_body(&shard.clock, now, now_ms, next, signal)) {
-      Some(plan) => (Some(plan), None),
-      None => (None, self.terminal_evict_slot(slot, shard, FLAG_FINISHED)),
-    }
-  }
   fn evict_list_batch(&mut self, shard: &Shard, mut cur: u32, list: usize, unlink_group: bool, unlink_fiber: bool, out: &mut Vec<EvictedJob>) -> usize {
     let (mut uncount_total, mut marked, mut first_heap) = (0usize, 0usize, NONE_SLOT);
-    while cur != NONE_SLOT {
-      let (idx, prev_free) = (cur as usize, self.free_head);
-      let Some(record) = self.slots.get_mut(idx).and_then(|s| s.take_occupied(prev_free)) else { break };
+    while let Some(record) = self.slots.get_mut(cur as usize).and_then(|s| s.take_occupied(self.free_head)) {
+      let idx = cur as usize;
       cur = record.links[list].1;
       if record.heap_idx != NONE_SLOT {
         match marked {
           0 => first_heap = record.heap_idx,
-          1 => (self.heap.slots[first_heap as usize], self.heap.slots[record.heap_idx as usize]) = (NONE_SLOT, NONE_SLOT),
-          _ => self.heap.slots[record.heap_idx as usize] = NONE_SLOT,
+          1 => (self.heap_slots[first_heap as usize], self.heap_slots[record.heap_idx as usize]) = (NONE_SLOT, NONE_SLOT),
+          _ => self.heap_slots[record.heap_idx as usize] = NONE_SLOT,
         }
         marked += 1;
       }
@@ -1469,8 +1065,8 @@ impl ShardInner {
     }
     shard.live_slots.store(self.active_len, Ordering::Release);
     if self.active_len == 0 {
-      self.heap.deadlines.clear();
-      self.heap.slots.clear();
+      self.heap_deadlines.clear();
+      self.heap_slots.clear();
     } else if marked == 1 {
       let _ = self.heap_remove_at(first_heap as usize);
     } else if marked > 1 {
@@ -1479,26 +1075,9 @@ impl ShardInner {
     (uncount_total > 0).then(|| shard.active_count.fetch_sub(uncount_total, Ordering::AcqRel));
     uncount_total
   }
-  fn apply_chunk_to_heap(&mut self, slot: usize, h_idx: u32, deadline_opt: Option<Instant>) -> Option<Instant> {
-    if let Some(deadline) = deadline_opt {
-      self.heap_upsert_at(slot, h_idx, deadline);
-    } else if h_idx != NONE_SLOT {
-      let _ = self.heap_remove_slot(slot);
-    }
-    deadline_opt
-  }
-  fn ensure_driver_gen(&mut self, shard: &Shard) -> Option<u64> {
-    self.active_driver.is_none().then(|| {
-      self.next_driver_gen = self.next_driver_gen.wrapping_add(1);
-      self.active_driver = Some(self.next_driver_gen);
-      self.driver_notified = true;
-      shard.has_driver.store(true, Ordering::Release);
-      self.next_driver_gen
-    })
-  }
   #[inline]
   fn schedule_after_or_evict(&mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, delay: Duration) -> (Option<u64>, bool, Option<EvictedJob>) {
-    let prev_top = self.heap.deadlines.first().copied();
+    let prev_top = self.heap_deadlines.first().copied();
     let step = self.get_slot_mut(slot).and_then(|j| {
       let plan = compute_delay_plan(&j.state, now, now_ms, delay, None)?;
       (j.remaining, j.has_paused_rem) = (plan.rem, false);
@@ -1515,21 +1094,9 @@ impl ShardInner {
     (driver_gen, needs_wake && self.take_notify_token(), None)
   }
 }
-fn realign_window(state: &JobState, now_ms: i64, rem_dl: impl FnOnce() -> Duration) -> Option<Duration> {
-  let opts = state.opts()?;
-  let has_end = opts.end_at_ms.is_some();
-  ret_if!(has_end && !state.is_within_end_at(now_ms), Some(Duration::ZERO));
-  if let Some(start) = opts.start_at_ms
-    && let Some(target) = load_ts(&state.next_run_ms)
-    && (now_ms < start || target == start)
-  {
-    return Some(Duration::from_millis(target.max(start).saturating_sub(now_ms).max(0) as u64));
-  }
-  if has_end {
-    state.set_next_run_ms(delay_to_ms(rem_dl()).and_then(|ms| now_ms.checked_add(ms)));
-  }
-  None
-}
+def_fns!(
+  fn realign_window(state: &JobState, now_ms: i64, rem_dl: impl FnOnce() -> Duration) -> Option<Duration> => { let opts = state.opts()?; let has_end = opts.end_at_ms.is_some(); ret_if!(has_end && !state.is_within_end_at(now_ms), Some(Duration::ZERO)); if let Some(start) = opts.start_at_ms && let Some(target) = load_ts(&state.next_run_ms) && (now_ms < start || target == start) { return Some(Duration::from_millis(target.max(start).saturating_sub(now_ms).max(0) as u64)); } has_end.then(|| state.set_next_run_ms(delay_to_ms(rem_dl()).and_then(|ms| now_ms.checked_add(ms)))); None };
+);
 struct RepeatPlan {
   chunk: Option<Instant>,
   rem: Duration,
@@ -1537,35 +1104,13 @@ struct RepeatPlan {
   target_ms: Option<i64>,
 }
 impl RepeatPlan {
-  fn clear(&mut self) {
-    (self.chunk, self.rem, self.logical, self.target_ms) = (None, Duration::ZERO, None, None);
-  }
-  fn set_chunk(&mut self, now: Instant, delay: Duration, clock: &VirtualClock, ctrl: &RepeatControl, update_ctrl: bool) -> Option<Instant> {
-    (self.chunk, self.rem) = split_sleep_chunk(now, delay);
-    update_ctrl.then(|| ctrl.set_deadline(clock, self.chunk));
-    self.chunk
-  }
-  fn plan_next(&mut self, spec: &mut RepeatSpec, state: &JobState, (now, now_ms): (Instant, i64), resched: bool, (due, cron_t): (Option<Instant>, Option<i64>)) -> Option<Option<i64>> {
-    let next = compute_next_repeat_schedule(spec, state, now, now_ms, resched, due, cron_t);
-    *self = spec.plan(state, now, now_ms, next)?;
-    Some(self.target_ms)
-  }
-  fn advance_and_publish(&mut self, spec: &mut RepeatSpec, (state, clock, ctrl): (&JobState, &VirtualClock, &RepeatControl), at: (Instant, i64), prev: (Option<Instant>, Option<i64>)) -> bool {
-    let Some(target_ms) = self.plan_next(spec, state, at, false, prev) else { return false };
-    state.set_next_run_ms(target_ms);
-    ctrl.set_deadline(clock, self.chunk);
-    true
-  }
-  fn plan_active_next(
-    &mut self, spec: &mut RepeatSpec, (state, shard, ctrl): (&JobState, &Shard, &RepeatControl), local_epoch: u64, at: (Instant, i64), resched: bool, prev: (Option<Instant>, Option<i64>),
-  ) {
-    let can_plan = !state.is_paused() && !state.has_flag(FLAG_STOPPED) && !shard.draining.load(Ordering::Acquire) && !state.has_reached_max_runs();
-    let ts = can_plan.then(|| self.plan_next(spec, state, at, resched, prev)).flatten().unwrap_or_else(|| {
-      self.clear();
-      None
-    });
-    (ctrl.epoch.load(Ordering::Acquire) == local_epoch && (ts.is_none() || (!state.is_paused() && !state.is_cancelled()))).then(|| state.set_next_run_ms(ts));
-  }
+  def_fns!(
+    fn clear(&mut self) => (self.chunk, self.rem, self.logical, self.target_ms) = (None, Duration::ZERO, None, None);
+    fn set_chunk(&mut self, now: Instant, delay: Duration, clock: &VirtualClock, ctrl: &RepeatControl, update_ctrl: bool) -> Option<Instant> => { (self.chunk, self.rem) = split_sleep_chunk(now, delay); update_ctrl.then(|| ctrl.set_deadline(clock, self.chunk)); self.chunk };
+    fn plan_next(&mut self, spec: &mut RepeatSpec, state: &JobState, (now, now_ms): (Instant, i64), resched: bool, (due, cron_t): (Option<Instant>, Option<i64>)) -> Option<Option<i64>> => { let next = compute_next_repeat_schedule(spec, state, now, now_ms, resched, due, cron_t); *self = spec.plan(state, now, now_ms, next)?; Some(self.target_ms) };
+    fn advance_and_publish(&mut self, spec: &mut RepeatSpec, (state, clock, ctrl): (&JobState, &VirtualClock, &RepeatControl), at: (Instant, i64), prev: (Option<Instant>, Option<i64>)) -> bool => { let Some(ts) = self.plan_next(spec, state, at, false, prev) else { return false }; state.set_next_run_ms(ts); ctrl.set_deadline(clock, self.chunk); true };
+    fn plan_active_next(&mut self, spec: &mut RepeatSpec, (state, shard, ctrl): (&JobState, &Shard, &RepeatControl), local_epoch: u64, at: (Instant, i64), resched: bool, prev: (Option<Instant>, Option<i64>)) => { let ok = !state.is_paused() && !state.has_flag(FLAG_STOPPED) && !shard.draining.load(Ordering::Acquire) && !state.has_reached_max_runs(); let ts = ok.then(|| self.plan_next(spec, state, at, resched, prev)).flatten().unwrap_or_else(|| { self.clear(); None }); (ctrl.1.load(Ordering::Acquire) == local_epoch && (ts.is_none() || (!state.is_paused() && !state.is_cancelled()))).then(|| state.set_next_run_ms(ts)); };
+  );
   fn realign_drift(&mut self, spec: &RepeatSpec, state: &JobState, clock: &VirtualClock, ctrl: &RepeatControl, (now, now_ms): (Instant, i64), update_ctrl: bool) {
     match spec {
       RepeatSpec::Cron(cs) if cs.1 != NONE_TS => {
@@ -1582,13 +1127,18 @@ impl RepeatPlan {
     }
   }
 }
-fn split_sleep_chunk(now: Instant, delay: Duration) -> (Option<Instant>, Duration) {
-  if delay <= MAX_SLEEP_CHUNK {
-    (now.checked_add(delay), Duration::ZERO)
-  } else {
-    now.checked_add(MAX_SLEEP_CHUNK).map_or((None, Duration::ZERO), |dl| (Some(dl), delay.saturating_sub(MAX_SLEEP_CHUNK)))
-  }
-}
+def_fns!(
+  fn split_sleep_chunk(now: Instant, delay: Duration) -> (Option<Instant>, Duration) => if delay <= MAX_SLEEP_CHUNK { (now.checked_add(delay), Duration::ZERO) } else { now.checked_add(MAX_SLEEP_CHUNK).map_or((None, Duration::ZERO), |dl| (Some(dl), delay.saturating_sub(MAX_SLEEP_CHUNK))) };
+  fn cache_sched(id: RuntimeId, sched: &Arc<Scheduler>) => { let _ = CACHED_SCHED.try_with(|cell| *cell.borrow_mut() = Some((id, Arc::clone(sched)))); };
+  fn current_scheduler() -> Option<Arc<Scheduler>> => { let id = RuntimeHandle::try_current().ok()?.id(); with_cached_sched(id, Arc::clone).or_else(|| lock(&SCHEDULERS).get(&id).cloned().inspect(|s| cache_sched(id, s))) };
+  fn set_job_chunk(job: &mut JobRecord, now: Instant, delay: Duration) -> (u32, Option<Instant>) => { let (dl, rem) = split_sleep_chunk(now, delay); (job.remaining, job.has_paused_rem) = (rem, false); (job.heap_idx, dl) };
+  fn remove_name_if_matches(by_name: &mut FastMap<Arc<str>, u64>, state: &JobState) => if let Some(name) = state.name().filter(|&n| by_name.get(n) == Some(&state.id)) { by_name.remove(name); };
+  fn note_fiber_disposed(state: &JobState, ctx: &Context) => { (!is_context_live(ctx) || state.signal.is_aborted()).then(|| state.set_removal_reason(TimerRemovalReason::FiberDisposed)); };
+  fn check_cancelled_or_disposed(state: &JobState, ctx: &Context) -> bool => { ret_if!(!state.is_cancelled() && is_context_live(ctx), false); note_fiber_disposed(state, ctx); true };
+  fn schedule_after_job(ctx: &Context, task: AfterTask, delay: Duration, extra: Option<Box<JobExtra>>) -> Result<TimerHandle, ScheduleError> => register_job(ctx, RegisterKind::After(task, delay), extra).map(|(state, _)| TimerHandle(Some(state)));
+  fn eval_oneshot_outcome(clock: &VirtualClock, ctx: &Context, state: &JobState, run_number: u64, started_at: Instant, ended_at: Instant, outcome: RunOutcome) -> bool => { let Some(err) = record_run_outcome(ctx, state, "timer after", run_number, (started_at, ended_at), || clock.now_ms_at(ended_at), outcome) else { return false }; state.set_removal_reason(if err.is_none() { TimerRemovalReason::Completed } else { TimerRemovalReason::FailureStopped }); err.is_none() };
+  fn cap_wall_clock_deadline(now: Instant, dl: Instant, is_wall_clock: bool) -> Instant => if is_wall_clock { now.checked_add(WALL_CLOCK_MAX_SLEEP_CHUNK).map_or(dl, |cap| dl.min(cap)) } else { dl };
+);
 fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, delay: Duration, logical: Option<Instant>) -> Option<RepeatPlan> {
   let mut target_ms = delay_to_ms(delay).and_then(|ms| now_ms.checked_add(ms));
   let Some(opts) = state.opts() else {
@@ -1633,16 +1183,12 @@ struct Scheduler {
   fiber_meta: Mutex<FastMap<FiberKey, Arc<FiberMeta>>>,
   shards: [Arc<Shard>; SHARD_COUNT],
 }
-fn cache_sched(id: RuntimeId, sched: &Arc<Scheduler>) {
-  let _ = CACHED_SCHED.try_with(|cell| *cell.borrow_mut() = Some((id, Arc::clone(sched))));
-}
-fn with_cached_sched<T>(id: RuntimeId, f: impl FnOnce(&Arc<Scheduler>) -> T) -> Option<T> {
-  CACHED_SCHED.try_with(|cell| cell.borrow().as_ref().filter(|(cid, s)| *cid == id && !s.removed.load(Ordering::Acquire)).map(|(_, s)| f(s))).ok().flatten()
-}
-fn current_scheduler() -> Option<Arc<Scheduler>> {
-  let id = RuntimeHandle::try_current().ok()?.id();
-  with_cached_sched(id, Arc::clone).or_else(|| lock(&SCHEDULERS).get(&id).cloned().inspect(|s| cache_sched(id, s)))
-}
+def_fns!(
+  fn with_cached_sched<T>(id: RuntimeId, f: impl FnOnce(&Arc<Scheduler>) -> T) -> Option<T> => CACHED_SCHED.try_with(|cell| cell.borrow().as_ref().filter(|(cid, s)| *cid == id && !s.removed.load(Ordering::Acquire)).map(|(_, s)| f(s))).ok().flatten();
+  fn splitmix64(mut x: u64) -> u64 => { x = x.wrapping_add(0x9E37_79B9_7F4A_7C15); x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9); x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB); x ^ (x >> 31) };
+  fn start_and_invoke<T>(ctx: &Context, state: &JobState, run_number: u64, fire_time_ms: i64, is_manual_trigger: bool, invoke: impl FnOnce() -> T) -> StartInvoke<T> => { ret_if!(check_cancelled_or_disposed(state, ctx), StartInvoke::Cancelled); let _ = ctx.emit_with::<TimerStartedEvent>(|| TimerStartedPayload::new(state, fire_time_ms, run_number, is_manual_trigger)); ret_if!(check_cancelled_or_disposed(state, ctx), StartInvoke::Cancelled); std::panic::catch_unwind(AssertUnwindSafe(invoke)).map_or_else(StartInvoke::Panicked, StartInvoke::Ready) };
+  fn should_stop_repeat(state: &JobState, shard: &Shard, now_ms: Option<i64>, check_stopped: bool) -> bool => { if shard.draining.load(Ordering::Acquire) { state.set_removal_reason(TimerRemovalReason::Drained); return true; } ret_if!(check_stopped && state.has_flag(FLAG_STOPPED), true); let Some(ms) = now_ms else { return false }; if state.has_reached_max_runs() { state.set_removal_reason(TimerRemovalReason::MaxRuns); return true; } !state.is_within_end_at(ms) };
+);
 fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
   let id = handle.id();
   with_cached_sched(id, Arc::clone).unwrap_or_else(|| {
@@ -1651,7 +1197,7 @@ fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
       .or_insert_with(|| {
         let (clock, used_shards) = (Arc::new(VirtualClock::new()), Arc::new(AtomicU32::new(0)));
         let shards = std::array::from_fn(|i| Shard::new(i, id, Arc::clone(&clock), Arc::clone(&used_shards)));
-        let sched = Arc::new(Scheduler {
+        let s = Arc::new(Scheduler {
           runtime_id: id,
           runtime: handle.clone(),
           idle_notify: Notify::new(),
@@ -1666,19 +1212,13 @@ fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
           fiber_meta: Mutex::new(FastMap::default()),
           shards,
         });
-        sched.shards.iter().for_each(|s| drop(s.sched.set(Arc::downgrade(&sched))));
-        sched
+        s.shards.iter().for_each(|sh| drop(sh.sched.set(Arc::downgrade(&s))));
+        s
       })
       .clone();
     cache_sched(id, &sched);
     sched
   })
-}
-fn splitmix64(mut x: u64) -> u64 {
-  x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-  x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-  x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-  x ^ (x >> 31)
 }
 fn compute_bounded_jitter(state: &JobState, clock_ms: i64, target_ms: Option<i64>) -> Duration {
   let Some(opts) = state.opts() else { return Duration::ZERO };
@@ -1696,50 +1236,27 @@ fn compute_bounded_jitter(state: &JobState, clock_ms: i64, target_ms: Option<i64
   };
   Duration::new((offset_ns / 1_000_000_000) as u64, (offset_ns % 1_000_000_000) as u32)
 }
-fn set_job_chunk(job: &mut JobRecord, now: Instant, delay: Duration) -> (u32, Option<Instant>) {
-  let (deadline_opt, extra_rem) = split_sleep_chunk(now, delay);
-  (job.remaining, job.has_paused_rem) = (extra_rem, false);
-  (job.heap_idx, deadline_opt)
-}
-struct OneshotDispatch {
-  state: Arc<JobState>,
-  ctx: Context,
-  run_number: u64,
-  fire_time_ms: i64,
-  is_manual_trigger: bool,
-  task: AfterTask,
-  job_ctx: Option<JobContext>,
-}
-struct CallbackExitGuard {
-  sched: Arc<Scheduler>,
-  state: Arc<JobState>,
-  ctx: Context,
-  completed_normally: bool,
-}
+type OneshotDispatch = (Arc<JobState>, Context, u64, i64, bool, AfterTask, Option<JobContext>);
+struct CallbackExitGuard(Arc<Scheduler>, Arc<JobState>, Context, bool);
 impl Drop for CallbackExitGuard {
   fn drop(&mut self) {
-    let shard = self.sched.shard_for_id(self.state.id);
-    ret_if!(self.state.finish_oneshot(self.completed_normally, shard, &self.sched));
-    if self.sched.draining.load(Ordering::Acquire) || shard.active_count.load(Ordering::Acquire) == 0 || !shard.has_driver.load(Ordering::Acquire) || self.state.name().is_some() {
-      return shard.remove_job_fast(self.state.id, false);
+    let shard = self.0.shard_for_id(self.1.id);
+    ret_if!(self.1.finish_oneshot(self.3, shard, &self.0));
+    if self.0.draining.load(Ordering::Acquire) || shard.active_count.load(Ordering::Acquire) == 0 || !shard.has_driver.load(Ordering::Acquire) || self.1.name().is_some() {
+      return shard.remove_job_fast(self.1.id, false);
     }
     let hit_threshold = {
       let mut pending = lock(&shard.pending_evictions);
-      pending.push(self.state.id);
+      pending.push(self.1.id);
       shard.has_pending_evictions.store(true, Ordering::SeqCst);
       pending.len() >= PENDING_EVICT_WAKE_THRESHOLD
     };
     if !shard.has_driver.load(Ordering::SeqCst) {
-      shard.remove_job_fast(self.state.id, false);
+      shard.remove_job_fast(self.1.id, false);
     } else if hit_threshold || shard.active_count.load(Ordering::Acquire) == 0 {
       shard.notify.notify_one();
     }
-    emit_removed(Some(&self.sched), Some(shard), &self.ctx, &self.state);
-  }
-}
-fn remove_name_if_matches(by_name: &mut FastMap<Arc<str>, u64>, state: &JobState) {
-  if let Some(name) = state.name().filter(|&n| by_name.get(n) == Some(&state.id)) {
-    by_name.remove(name);
+    emit_removed(Some(&self.0), Some(shard), &self.2, &self.1);
   }
 }
 fn drop_evicted<I: AsRef<[EvictedJob]> + IntoIterator<Item = EvictedJob>>(sched: Option<&Scheduler>, shard: Option<&Shard>, items: I) {
@@ -1756,37 +1273,10 @@ fn drop_evicted<I: AsRef<[EvictedJob]> + IntoIterator<Item = EvictedJob>>(sched:
     emit_removed(sched, shard, &ctx, &state);
   });
 }
-fn note_fiber_disposed(state: &JobState, ctx: &Context) {
-  (!is_context_live(ctx) || state.signal.is_aborted()).then(|| state.set_removal_reason(TimerRemovalReason::FiberDisposed));
-}
-fn check_cancelled_or_disposed(state: &JobState, ctx: &Context) -> bool {
-  ret_if!(!state.is_cancelled() && is_context_live(ctx), false);
-  note_fiber_disposed(state, ctx);
-  true
-}
-fn should_stop_repeat(state: &JobState, shard: &Shard, now_ms: Option<i64>, check_stopped: bool) -> bool {
-  if shard.draining.load(Ordering::Acquire) {
-    state.set_removal_reason(TimerRemovalReason::Drained);
-    return true;
-  }
-  ret_if!(check_stopped && state.has_flag(FLAG_STOPPED), true);
-  let Some(ms) = now_ms else { return false };
-  if state.has_reached_max_runs() {
-    state.set_removal_reason(TimerRemovalReason::MaxRuns);
-    return true;
-  }
-  !state.is_within_end_at(ms)
-}
 enum StartInvoke<T> {
   Cancelled,
   Panicked(Box<dyn std::any::Any + Send>),
   Ready(T),
-}
-fn start_and_invoke<T>(ctx: &Context, state: &JobState, run_number: u64, fire_time_ms: i64, is_manual_trigger: bool, invoke: impl FnOnce() -> T) -> StartInvoke<T> {
-  ret_if!(check_cancelled_or_disposed(state, ctx), StartInvoke::Cancelled);
-  let _ = ctx.emit_with::<TimerStartedEvent>(|| TimerStartedPayload::new(state, fire_time_ms, run_number, is_manual_trigger));
-  ret_if!(check_cancelled_or_disposed(state, ctx), StartInvoke::Cancelled);
-  std::panic::catch_unwind(AssertUnwindSafe(invoke)).map_or_else(StartInvoke::Panicked, StartInvoke::Ready)
 }
 fn get_or_init_fiber_meta(sched: &Arc<Scheduler>, fk: FiberKey, signal: &AbortSignal, fiber: &cordis_core::Fiber, ctx: &Context) -> Result<Option<Arc<FiberMeta>>, ScheduleError> {
   let (meta, needs_sub) = {
@@ -1795,17 +1285,15 @@ fn get_or_init_fiber_meta(sched: &Arc<Scheduler>, fk: FiberKey, signal: &AbortSi
     match fm.entry(fk) {
       Entry::Occupied(e) => (Arc::clone(e.get()), false),
       Entry::Vacant(e) => {
-        let m = Arc::new(FiberMeta { shard_mask: AtomicU32::new(0), sub: Arc::new(OnceLock::new()) });
+        let m = Arc::new(FiberMeta(AtomicU32::new(0), Arc::new(OnceLock::new())));
         (Arc::clone(e.insert(m)), true)
       }
     }
   };
   if needs_sub {
     let weak = Arc::downgrade(sched);
-    let _ = meta.sub.set(signal.on_abort_scoped(move || {
-      if let Some(s) = weak.upgrade() {
-        s.cancel_fiber(fk);
-      }
+    let _ = meta.1.set(signal.on_abort_scoped(move || {
+      weak.upgrade().inspect(|s| s.cancel_fiber(fk));
     }));
     if signal.is_aborted() || !is_fiber_live(fiber, ctx) {
       sched.cancel_fiber(fk);
@@ -1848,7 +1336,7 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
   let (fk, shard_idx, is_repeat) = (fiber_key_of(fiber, ctx), THREAD_SHARD_IDX.try_with(Cell::get).unwrap_or(0), matches!(kind, RegisterKind::Repeat(_, _)));
   let (mut kind_opt, mut extra_opt, mut signal_opt, mut fiber_meta_opt) = (Some(kind), extra, Some(signal), None::<(Arc<Scheduler>, Arc<FiberMeta>)>);
   loop {
-    let has_name = extra_opt.as_deref().and_then(|e| e.name.as_ref()).is_some();
+    let has_name = extra_opt.as_deref().and_then(|e| e.0.as_ref()).is_some();
     fiber_meta_opt.take_if(|(s, _)| s.removed.load(Ordering::Acquire));
     let (sched_opt, shard) = if let Some((ms, _)) = &fiber_meta_opt {
       (Some(Arc::clone(ms)), Arc::clone(&ms.shards[shard_idx]))
@@ -1863,7 +1351,7 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
     let now_ms = shard.clock.now_ms_at(now);
     let locked_res = 'locked: {
       let mut by_name_guard = has_name.then(|| sched_opt.as_ref().map(|s| lock(&s.by_name))).flatten();
-      let name_arc = by_name_guard.as_ref().and_then(|_| extra_opt.as_deref().and_then(|e| e.name.clone()));
+      let name_arc = by_name_guard.as_ref().and_then(|_| extra_opt.as_deref().and_then(|e| e.0.clone()));
       if let (Some(bn), Some(sched), Some(k)) = (&mut by_name_guard, &sched_opt, name_arc.as_deref())
         && bn.contains_key(k)
         && let Err(err) = check_and_evict_stale_name(sched, bn, k, &mut pending_evicted)
@@ -1888,9 +1376,7 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
       }
       let (body, after_delay) = match kind_opt.take() {
         Some(RegisterKind::After(task, delay)) => (JobBody::After(Some(task)), Some(delay)),
-        Some(RegisterKind::Repeat(spec, ctrl)) => {
-          (JobBody::Repeat(Box::new(RepeatBody { spec, ctrl, logical_deadline: None, repeat_deadline: None, backoff_override: None, schedule_epoch: 0 })), None)
-        }
+        Some(RegisterKind::Repeat(spec, ctrl)) => (JobBody::Repeat(Box::new(RepeatBody { spec, ctrl, logical_deadline: None, backoff_override: None, schedule_epoch: 0 })), None),
         None => return Err(ScheduleError::RuntimeUnavailable),
       };
       let (slot, state) = inner.insert_job(&shard, ctx.clone(), (fk, fiber_meta_opt.take().map(|(_, m)| m)), body, extra_opt.take(), signal_opt.take().unwrap_or_else(|| fiber.signal()));
@@ -1944,18 +1430,16 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
     return Ok((state, is_repeat.then(|| Ok((sched_opt.ok_or(ScheduleError::RuntimeUnavailable)?, repeat_plan))).transpose()?));
   }
 }
-fn schedule_after_job(ctx: &Context, task: AfterTask, delay: Duration, extra: Option<Box<JobExtra>>) -> Result<TimerHandle, ScheduleError> {
-  register_job(ctx, RegisterKind::After(task, delay), extra).map(|(state, _)| TimerHandle(Some(state)))
-}
 fn schedule_repeat_job<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
   ctx: &Context, spec: RepeatSpec, extra: Option<Box<JobExtra>>, task: T,
 ) -> Result<TimerHandle, ScheduleError> {
-  let ctrl = Arc::new(RepeatControl { notify: Notify::new(), epoch: AtomicU64::new(0), deadline_ns: AtomicU64::new(NONE_DEADLINE_NS), in_flight: AtomicUsize::new(0) });
+  let ctrl = Arc::new(RepeatControl(Notify::new(), AtomicU64::new(0), AtomicU64::new(NONE_DEADLINE_NS), AtomicUsize::new(0)));
   let (state, reg) = register_job(ctx, RegisterKind::Repeat(spec, Arc::clone(&ctrl)), extra)?;
-  if let Some((sched, Some((plan, initial_spec, init_drift)))) = reg {
+  if let Some((sched, Some((cur, spec, local_drift_ms)))) = reg {
     sched.active_tasks.fetch_add(1, Ordering::AcqRel);
-    let guard = RepeatLoopGuard { sched: Arc::clone(&sched), state: Arc::clone(&state), running_cleared: true, cancelled: false };
-    match ctx.fiber().task(repeat_loop(guard, ctx.clone(), (ctrl, initial_spec, plan, init_drift), task)) {
+    let overlap = state.overlap_policy();
+    let guard = RepeatLoopGuard(Arc::clone(&sched), Arc::clone(&state), true, false);
+    match ctx.fiber().task(RepeatRunner { ctx: ctx.clone(), ctrl, guard, spec, cur, local_epoch: 0, sched_epoch: 0, local_drift_ms, overlap, active_run: None, task }.run()) {
       Ok(tracked) => drop(sched.runtime.spawn(tracked)),
       Err(_) => {
         state.suppress_removal_event();
@@ -1981,45 +1465,21 @@ fn validate_options(mut options: JobOptions) -> Result<Option<Box<JobExtra>>, Sc
   }
   Ok((options != JobOptions::default()).then(|| {
     let (name, group) = (options.name.take().map(Arc::from), options.group.take().map(Arc::from));
-    Box::new(JobExtra { name, group, opts: options })
+    Box::new(JobExtra(name, group, options))
   }))
 }
 impl Scheduler {
-  fn shard_for_id(&self, id: u64) -> &Arc<Shard> {
-    &self.shards[shard_index_from_id(id)]
-  }
-  fn job_by_id(&self, id: u64) -> Option<TimerHandle> {
-    lock(&self.shard_for_id(id).inner).get_by_id(id).and_then(|(_, j)| j.state.is_active().then(|| TimerHandle(Some(Arc::clone(&j.state)))))
-  }
-  fn sum_shards(&self, f: impl Fn(&Shard) -> usize) -> usize {
-    let mut sum = 0usize;
-    self.for_each_shard_in_mask(self.used_shards.load(Ordering::Acquire), |_, shard| sum += f(shard));
-    sum
-  }
-  fn now_on_runtime(&self) -> Instant {
-    let _enter = (!RuntimeHandle::try_current().is_ok_and(|h| h.id() == self.runtime_id)).then(|| self.runtime.enter());
-    Instant::now()
-  }
-  fn mark_running(&self, state: &JobState) {
-    (state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0).then(|| self.running_count.fetch_add(1, Ordering::AcqRel));
-  }
-  fn clear_running(&self, state: &JobState) -> u8 {
-    let prev = state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
-    (prev & FLAG_RUNNING != 0 && self.running_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.idle_notify.notify_waiters());
-    prev
-  }
-  fn for_each_shard_in_mask(&self, mut mask: u32, mut f: impl FnMut(usize, &Arc<Shard>)) {
-    while mask != 0 {
-      let idx = mask.trailing_zeros() as usize;
-      mask &= mask - 1;
-      f(idx, &self.shards[idx]);
-    }
-  }
-  fn for_each_group_shard(&self, mut f: impl FnMut(usize, &Arc<Shard>)) {
-    self.for_each_shard_in_mask(self.used_shards.load(Ordering::Acquire), |idx, shard| {
-      (shard.group_count.load(Ordering::Acquire) != 0).then(|| f(idx, shard));
-    });
-  }
+  def_fns!(
+    fn shard_for_id(&self, id: u64) -> &Arc<Shard> => &self.shards[shard_index_from_id(id)];
+    fn job_by_id(&self, id: u64) -> Option<TimerHandle> => lock(&self.shard_for_id(id).inner).get_by_id(id).and_then(|(_, j)| j.state.is_active().then(|| TimerHandle(Some(Arc::clone(&j.state)))));
+    fn sum_shards(&self, f: impl Fn(&Shard) -> usize) -> usize => { let mut sum = 0usize; self.for_each_shard_in_mask(self.used_shards.load(Ordering::Acquire), |_, shard| sum += f(shard)); sum };
+    fn now_on_runtime(&self) -> Instant => { let _enter = (!RuntimeHandle::try_current().is_ok_and(|h| h.id() == self.runtime_id)).then(|| self.runtime.enter()); Instant::now() };
+    fn mark_running(&self, state: &JobState) => { (state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0).then(|| self.running_count.fetch_add(1, Ordering::AcqRel)); };
+    fn clear_running(&self, state: &JobState) -> u8 => { let prev = state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel); (prev & FLAG_RUNNING != 0 && self.running_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.idle_notify.notify_waiters()); prev };
+    fn for_each_shard_in_mask(&self, mut mask: u32, mut f: impl FnMut(usize, &Arc<Shard>)) => while mask != 0 { let idx = mask.trailing_zeros() as usize; mask &= mask - 1; f(idx, &self.shards[idx]); };
+    fn for_each_group_shard(&self, mut f: impl FnMut(usize, &Arc<Shard>)) => self.for_each_shard_in_mask(self.used_shards.load(Ordering::Acquire), |idx, shard| { (shard.group_count.load(Ordering::Acquire) != 0).then(|| f(idx, shard)); });
+    fn cancel_running_job(self: &Arc<Self>, state: &JobState, job_id: u64) => { let shard = self.shard_for_id(job_id); let (_, evicted) = state.mark_terminal(FLAG_CANCELLED | FLAG_FINISHED, Some(shard)); let _ = self.clear_running(state); (!evicted).then(|| shard.remove_job_fast(job_id, true)); };
+  );
   /// Strict lock order: `by_name` -> `shard.inner` (single lock acquisition of `by_name`).
   fn cancel_by_name(self: &Arc<Self>, name: &str) -> bool {
     let (changed, shard, pending_evicted, should_notify) = {
@@ -2057,7 +1517,7 @@ impl Scheduler {
   }
   fn cancel_fiber(self: &Arc<Self>, fiber_key: FiberKey) {
     let meta = lock(&self.fiber_meta).remove(&fiber_key);
-    let mask = meta.as_ref().map_or_else(|| self.used_shards.load(Ordering::Acquire), |m| m.shard_mask.load(Ordering::Acquire));
+    let mask = meta.as_ref().map_or_else(|| self.used_shards.load(Ordering::Acquire), |m| m.0.load(Ordering::Acquire));
     self.for_each_shard_in_mask(mask, |_, shard| {
       let (mut evicted, mut drop_metas) = (Vec::new(), [None, None]);
       shard.run_drained(Some(self), |shard, inner| {
@@ -2113,22 +1573,8 @@ impl Scheduler {
     drop_evicted(Some(self), None, all_evicted);
     total
   }
-  fn cancel_running_job(self: &Arc<Self>, state: &JobState, job_id: u64) {
-    let shard = self.shard_for_id(job_id);
-    let (_, evicted) = state.mark_terminal(FLAG_CANCELLED | FLAG_FINISHED, Some(shard));
-    let _ = self.clear_running(state);
-    (!evicted).then(|| shard.remove_job_fast(job_id, true));
-  }
   async fn wait_idle_inner(&self, timeout: Option<Duration>) -> bool {
-    ret_if!(self.running_count.load(Ordering::Acquire) == 0, true);
-    let wait_fut = async {
-      loop {
-        let mut notified = pin!(self.idle_notify.notified());
-        notified.as_mut().enable();
-        ret_if!(self.running_count.load(Ordering::Acquire) == 0);
-        notified.await;
-      }
-    };
+    let wait_fut = wait_until(&self.idle_notify, || self.running_count.load(Ordering::Acquire) == 0);
     if let Some(dur) = timeout {
       tokio::time::timeout(dur, wait_fut).await.is_ok()
     } else {
@@ -2181,8 +1627,8 @@ impl Scheduler {
     ret_if!(self.active_tasks.load(Ordering::Acquire) != 0);
     let mut dropped_metas: Vec<_> = fiber_meta.drain().map(|(_, m)| m).collect();
     for inner in &mut guards {
-      inner.heap.deadlines.clear();
-      inner.heap.slots.clear();
+      inner.heap_deadlines.clear();
+      inner.heap_slots.clear();
       inner.immediate_triggers.clear();
       inner.groups.clear();
       inner.removed = true;
@@ -2196,50 +1642,27 @@ impl Scheduler {
     drop((guards, fiber_meta, by_name, map, dropped_metas));
   }
 }
-struct DriverDropGuard {
-  sched: Arc<Scheduler>,
-  shard_idx: usize,
-  driver_gen: u64,
-  disarmed: bool,
-}
+struct DriverDropGuard(Arc<Scheduler>, usize, u64, bool);
 impl DriverDropGuard {
-  fn release_locked(sched: &Arc<Scheduler>, shard: &Shard, inner: &mut ShardInner, driver_gen: u64) {
-    if inner.active_driver == Some(driver_gen) {
-      inner.active_driver = None;
-      shard.has_driver.store(false, Ordering::SeqCst);
-      sched.active_tasks.fetch_sub(1, Ordering::AcqRel);
-    }
-  }
+  def_fns!(fn release_locked(sched: &Arc<Scheduler>, shard: &Shard, inner: &mut ShardInner, dg: u64) => if inner.active_driver == Some(dg) { inner.active_driver = None; shard.has_driver.store(false, Ordering::SeqCst); sched.active_tasks.fetch_sub(1, Ordering::AcqRel); };);
 }
 impl Drop for DriverDropGuard {
-  fn drop(&mut self) {
-    ret_if!(self.disarmed);
-    let shard = &self.sched.shards[self.shard_idx];
-    Self::release_locked(&self.sched, shard, &mut lock(&shard.inner), self.driver_gen);
-    self.sched.prune_if_idle();
-  }
+  def_fns!(fn drop(&mut self) => { ret_if!(self.3); let shard = &self.0.shards[self.1]; Self::release_locked(&self.0, shard, &mut lock(&shard.inner), self.2); self.0.prune_if_idle(); };);
 }
-struct RepeatLoopGuard {
-  sched: Arc<Scheduler>,
-  state: Arc<JobState>,
-  running_cleared: bool,
-  cancelled: bool,
-}
+struct RepeatLoopGuard(Arc<Scheduler>, Arc<JobState>, bool, bool);
 impl RepeatLoopGuard {
-  fn clear_running(&mut self) -> u8 {
-    if !std::mem::replace(&mut self.running_cleared, true) { self.sched.clear_running(&self.state) } else { self.state.flags.load(Ordering::Acquire) }
-  }
+  def_fns!(fn clear_running(&mut self) -> u8 => if !std::mem::replace(&mut self.2, true) { self.0.clear_running(&self.1) } else { self.1.flags.load(Ordering::Acquire) };);
 }
 impl Drop for RepeatLoopGuard {
   fn drop(&mut self) {
     let _ = self.clear_running();
-    if !self.state.has_flag(FLAG_EVICTED) {
-      let shard = self.sched.shard_for_id(self.state.id);
-      let _ = self.state.mark_terminal(if self.cancelled || self.state.is_cancelled() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED }, Some(shard));
-      shard.remove_job_fast(self.state.id, false);
+    if !self.1.has_flag(FLAG_EVICTED) {
+      let shard = self.0.shard_for_id(self.1.id);
+      let _ = self.1.mark_terminal(if self.3 || self.1.is_cancelled() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED }, Some(shard));
+      shard.remove_job_fast(self.1.id, false);
     }
-    self.sched.active_tasks.fetch_sub(1, Ordering::AcqRel);
-    self.sched.prune_if_idle();
+    self.0.active_tasks.fetch_sub(1, Ordering::AcqRel);
+    self.0.prune_if_idle();
   }
 }
 fn compute_next_repeat_schedule(spec: &mut RepeatSpec, state: &JobState, now: Instant, now_ms: i64, was_rescheduled: bool, due_deadline: Option<Instant>, cron_target_ms: Option<i64>) -> NextSchedule {
@@ -2319,7 +1742,7 @@ fn prepare_after_dispatch_slot(inner: &mut ShardInner, shard: &Shard, slot: usiz
   is_manual_trigger.then(|| inner.heap_remove_slot(slot));
   let job_ctx = matches!(task, AfterTask::WithContext(_))
     .then(|| JobContext::new(&state, run_number, scheduled_ms, now_ms, is_manual_trigger, state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d))));
-  (Some(OneshotDispatch { state, ctx, run_number, fire_time_ms: now_ms, is_manual_trigger, task, job_ctx }), newly_running, None)
+  (Some((state, ctx, run_number, now_ms, is_manual_trigger, task, job_ctx)), newly_running, None)
 }
 enum RunOutcome {
   Completed,
@@ -2333,9 +1756,7 @@ enum RepeatDisposition {
   Backoff(Duration, u64),
   StopFinished,
 }
-fn poll_once_caught(cx: &mut std::task::Context<'_>, poll_once: &mut impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>) -> Poll<RunOutcome> {
-  std::panic::catch_unwind(AssertUnwindSafe(|| poll_once(cx))).unwrap_or_else(|p| Poll::Ready(RunOutcome::Panicked(p)))
-}
+def_fns!(fn poll_once_caught(cx: &mut std::task::Context<'_>, poll_once: &mut impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>) -> Poll<RunOutcome> => std::panic::catch_unwind(AssertUnwindSafe(|| poll_once(cx))).unwrap_or_else(|p| Poll::Ready(RunOutcome::Panicked(p))););
 enum GuardedPoll<I> {
   Outcome(RunOutcome),
   Interrupt(I),
@@ -2406,14 +1827,16 @@ async fn run_guarded_poll(
   let GuardedPoll::Outcome(out) = run_guarded_poll_with_interrupt(sched, st, task_ctx, timeout_at, job_ctx, poll_once, |_| Poll::<std::convert::Infallible>::Pending).await;
   out
 }
-fn record_run_outcome(clock: &VirtualClock, ctx: &Context, state: &JobState, label: &str, run_number: u64, (started_at, ended_at): (Instant, Instant), outcome: RunOutcome) -> Option<Option<u64>> {
+fn record_run_outcome(
+  ctx: &Context, state: &JobState, label: &str, run_number: u64, (started_at, ended_at): (Instant, Instant), get_ts: impl FnOnce() -> i64, outcome: RunOutcome,
+) -> Option<Option<u64>> {
   ret_if!(matches!(outcome, RunOutcome::Cancelled), None);
-  let (duration, ts_ms) = (ended_at.saturating_duration_since(started_at), clock.now_ms_at(ended_at));
+  let duration = ended_at.saturating_duration_since(started_at);
   state.last_run_duration_ms.store(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX), Ordering::Release);
   let reason = match outcome {
     RunOutcome::Completed => {
       (state.consecutive_failures.load(Ordering::Relaxed) != 0).then(|| state.consecutive_failures.store(0, Ordering::Release));
-      let _ = ctx.emit_with::<TimerCompletedEvent>(|| TimerCompletedPayload::new(state, ts_ms, run_number, duration));
+      let _ = ctx.emit_with::<TimerCompletedEvent>(|| TimerCompletedPayload::new(state, get_ts(), run_number, duration));
       return (!state.is_cancelled()).then_some(None);
     }
     RunOutcome::Failed(err) => {
@@ -2431,48 +1854,17 @@ fn record_run_outcome(clock: &VirtualClock, ctx: &Context, state: &JobState, lab
     }
     RunOutcome::Cancelled => unreachable!(),
   };
+  let ts_ms = get_ts();
   state.error_count.fetch_add(1, Ordering::AcqRel);
   let streak = state.consecutive_failures.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
   state.last_error_at_ms.store(ts_ms, Ordering::Release);
   let _ = ctx.emit_with::<TimerFailedEvent>(|| TimerFailedPayload::new(state, ts_ms, run_number, duration, streak, reason));
   (!state.is_cancelled()).then_some(Some(streak))
 }
-fn eval_oneshot_outcome(clock: &VirtualClock, ctx: &Context, state: &JobState, run_number: u64, started_at: Instant, ended_at: Instant, outcome: RunOutcome) -> bool {
-  let Some(err) = record_run_outcome(clock, ctx, state, "timer after", run_number, (started_at, ended_at), outcome) else { return false };
-  state.set_removal_reason(if err.is_none() { TimerRemovalReason::Completed } else { TimerRemovalReason::FailureStopped });
-  err.is_none()
-}
-fn spawn_pending_oneshot(
-  sched: &Arc<Scheduler>, state: Arc<JobState>, ctx: Context, run_number: u64, timing: (Instant, Option<(Duration, Instant)>), job_ctx: Option<JobContext>, mut fut: TaskFuture,
-) {
-  let (started_at, timeout_at) = timing;
-  let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), ctx.clone(), Arc::clone(&state));
-  match ctx.fiber().task(async move {
-    let mut g = CallbackExitGuard { sched: sched_clone, state: guard_state, ctx: task_ctx, completed_normally: false };
-    let outcome = run_guarded_poll(&g.sched, &g.state, &g.ctx, timeout_at, job_ctx.as_ref(), |cx| fut.poll_outcome(cx)).await;
-    g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, Instant::now(), outcome);
-  }) {
-    Ok(tracked) => drop(sched.runtime.spawn(tracked)),
-    Err(_) => sched.cancel_running_job(&state, state.id),
-  }
-}
-fn eval_repeat_disposition(clock: &VirtualClock, ctx: &Context, state: &JobState, label: &str, run_number: u64, times: (Instant, Instant), outcome: RunOutcome) -> Option<RepeatDisposition> {
-  let Some(streak) = record_run_outcome(clock, ctx, state, label, run_number, times, outcome)? else { return Some(RepeatDisposition::Continue) };
-  let opts = state.opts();
-  let policy = opts.and_then(|o| o.failure_policy).unwrap_or(FailurePolicy::Continue);
-  if matches!(policy, FailurePolicy::StopOnError) || opts.and_then(|o| o.max_consecutive_failures).is_some_and(|max| streak >= max) {
-    state.set_removal_reason(TimerRemovalReason::FailureStopped);
-    return Some(RepeatDisposition::StopFinished);
-  }
-  Some(match policy {
-    FailurePolicy::Backoff { initial_delay, max_delay, multiplier } => {
-      let base = initial_delay.min(max_delay);
-      let delay = if multiplier <= 1 || base.is_zero() { base } else { (0..streak.saturating_sub(1).min(128)).fold(base, |d, _| d.saturating_mul(multiplier).min(max_delay)) };
-      RepeatDisposition::Backoff(delay, streak)
-    }
-    _ => RepeatDisposition::Continue,
-  })
-}
+def_fns!(
+  fn spawn_pending_oneshot(sched: &Arc<Scheduler>, state: Arc<JobState>, ctx: Context, run_number: u64, (started_at, timeout_at): (Instant, Option<(Duration, Instant)>), job_ctx: Option<JobContext>, mut fut: TaskFuture) => { let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), ctx.clone(), Arc::clone(&state)); match ctx.fiber().task(async move { let mut g = CallbackExitGuard(sched_clone, guard_state, task_ctx, false); let outcome = run_guarded_poll(&g.0, &g.1, &g.2, timeout_at, job_ctx.as_ref(), |cx| fut.poll_outcome(cx)).await; g.3 = eval_oneshot_outcome(&g.0.clock, &g.2, &g.1, run_number, started_at, Instant::now(), outcome); }) { Ok(tracked) => drop(sched.runtime.spawn(tracked)), Err(_) => sched.cancel_running_job(&state, state.id) } };
+  fn eval_repeat_disposition(ctx: &Context, state: &JobState, label: &str, run_number: u64, times: (Instant, Instant), get_ts: impl FnOnce() -> i64, outcome: RunOutcome) -> Option<RepeatDisposition> => { let Some(streak) = record_run_outcome(ctx, state, label, run_number, times, get_ts, outcome)? else { return Some(RepeatDisposition::Continue) }; let opts = state.opts(); let policy = opts.and_then(|o| o.failure_policy).unwrap_or(FailurePolicy::Continue); if matches!(policy, FailurePolicy::StopOnError) || opts.and_then(|o| o.max_consecutive_failures).is_some_and(|max| streak >= max) { state.set_removal_reason(TimerRemovalReason::FailureStopped); return Some(RepeatDisposition::StopFinished); } Some(match policy { FailurePolicy::Backoff { initial_delay, max_delay, multiplier } => { let base = initial_delay.min(max_delay); let delay = if multiplier <= 1 || base.is_zero() { base } else { (0..streak.saturating_sub(1).min(128)).fold(base, |d, _| d.saturating_mul(multiplier).min(max_delay)) }; RepeatDisposition::Backoff(delay, streak) } _ => RepeatDisposition::Continue }) };
+);
 enum RepeatWait {
   Ctrl,
   Abort,
@@ -2493,7 +1885,7 @@ async fn wait_repeat<'a, Fut: Future<Output = Out> + Send + 'static, Out: IntoRu
       .map_or(Poll::Pending, Poll::Ready)
   };
   let res = if let Some(r) = active_run {
-    match run_guarded_poll_with_interrupt(sched, state, ctx, r.timeout_at, r.job_ctx.as_ref(), |cx| r.fut.as_mut().poll(cx).map(IntoRunOutcome::into_run_outcome), poll_ctrl_sleep).await {
+    match run_guarded_poll_with_interrupt(sched, state, ctx, r.4, r.1.as_ref(), |cx| r.0.as_mut().poll(cx).map(IntoRunOutcome::into_run_outcome), poll_ctrl_sleep).await {
       GuardedPoll::Outcome(out) => return RepeatWait::Finished(out),
       GuardedPoll::Interrupt(w) => w,
     }
@@ -2505,29 +1897,25 @@ async fn wait_repeat<'a, Fut: Future<Output = Out> + Send + 'static, Out: IntoRu
     .await
   };
   if matches!(res, RepeatWait::Ctrl) {
-    ctrl_notified.set(ctrl.notify.notified());
+    ctrl_notified.set(ctrl.0.notified());
     ctrl_notified.as_mut().enable();
   }
   res
 }
-struct AllowAllRunGuard {
-  sched: Arc<Scheduler>,
-  state: Arc<JobState>,
-  ctrl: Arc<RepeatControl>,
-}
+struct AllowAllRunGuard(Arc<Scheduler>, Arc<JobState>, Arc<RepeatControl>);
 impl Drop for AllowAllRunGuard {
   fn drop(&mut self) {
-    if self.ctrl.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
-      self.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
-      if self.ctrl.in_flight.load(Ordering::SeqCst) > 0 {
-        self.state.flags.fetch_or(FLAG_RUNNING, Ordering::Release);
-      } else if self.state.flags.load(Ordering::SeqCst) & FLAG_STOPPED != 0 {
-        self.ctrl.notify.notify_one();
+    if self.2.3.fetch_sub(1, Ordering::SeqCst) == 1 {
+      self.1.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
+      if self.2.3.load(Ordering::SeqCst) > 0 {
+        self.1.flags.fetch_or(FLAG_RUNNING, Ordering::Release);
+      } else if self.1.flags.load(Ordering::SeqCst) & FLAG_STOPPED != 0 {
+        self.2.0.notify_one();
       }
     }
-    (self.sched.running_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.sched.idle_notify.notify_waiters());
-    self.sched.active_tasks.fetch_sub(1, Ordering::AcqRel);
-    self.sched.prune_if_idle();
+    (self.0.running_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.0.idle_notify.notify_waiters());
+    self.0.active_tasks.fetch_sub(1, Ordering::AcqRel);
+    self.0.prune_if_idle();
   }
 }
 fn apply_allow_all_backoff(sched: &Scheduler, state: &JobState, delay: Duration, streak: u64) {
@@ -2566,21 +1954,22 @@ fn spawn_allow_all_run<Fut: Future<Output = Out> + Send + 'static, Out: IntoRunO
 ) -> bool {
   sched.active_tasks.fetch_add(1, Ordering::AcqRel);
   sched.running_count.fetch_add(1, Ordering::AcqRel);
-  ctrl.in_flight.fetch_add(1, Ordering::AcqRel);
+  ctrl.3.fetch_add(1, Ordering::AcqRel);
   state.flags.fetch_or(FLAG_RUNNING, Ordering::Release);
-  let (guard, task_ctx) = (AllowAllRunGuard { sched: Arc::clone(sched), state: Arc::clone(state), ctrl: Arc::clone(ctrl) }, ctx.clone());
+  let (guard, task_ctx) = (AllowAllRunGuard(Arc::clone(sched), Arc::clone(state), Arc::clone(ctrl)), ctx.clone());
   ctx
     .fiber()
     .task(async move {
       let (g, mut fut) = (guard, pin!(fut));
-      let out = run_guarded_poll(&g.sched, &g.state, &task_ctx, timeout_at, job_ctx.as_ref(), |cx| fut.as_mut().poll(cx).map(IntoRunOutcome::into_run_outcome)).await;
-      match eval_repeat_disposition(&g.sched.clock, &task_ctx, &g.state, label, run_number, (started_at, Instant::now()), out) {
+      let out = run_guarded_poll(&g.0, &g.1, &task_ctx, timeout_at, job_ctx.as_ref(), |cx| fut.as_mut().poll(cx).map(IntoRunOutcome::into_run_outcome)).await;
+      let now = Instant::now();
+      match eval_repeat_disposition(&task_ctx, &g.1, label, run_number, (started_at, now), || g.0.clock.now_ms_at(now), out) {
         Some(RepeatDisposition::StopFinished) => {
-          g.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
-          g.state.set_next_run_ms(None);
-          g.ctrl.signal_change();
+          g.1.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
+          g.1.set_next_run_ms(None);
+          g.2.signal_change();
         }
-        Some(RepeatDisposition::Backoff(delay, streak)) => apply_allow_all_backoff(&g.sched, &g.state, delay, streak),
+        Some(RepeatDisposition::Backoff(delay, streak)) => apply_allow_all_backoff(&g.0, &g.1, delay, streak),
         Some(RepeatDisposition::Continue) | None => {}
       }
     })
@@ -2589,406 +1978,406 @@ fn spawn_allow_all_run<Fut: Future<Output = Out> + Send + 'static, Out: IntoRunO
       true
     })
 }
-fn cap_wall_clock_deadline(now: Instant, dl: Instant, is_wall_clock: bool) -> Instant {
-  if is_wall_clock { now.checked_add(WALL_CLOCK_MAX_SLEEP_CHUNK).map_or(dl, |cap| dl.min(cap)) } else { dl }
-}
-struct ActiveCancelOther<Fut> {
-  fut: Pin<Box<Fut>>,
-  job_ctx: Option<JobContext>,
-  run_number: u64,
-  started_at: Instant,
-  timeout_at: Option<(Duration, Instant)>,
-  due_deadline: Option<Instant>,
-  cron_target_ms: Option<i64>,
-  was_cron_backoff: bool,
-}
-async fn cancel_active_run<Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(active_run: &mut Option<ActiveCancelOther<Fut>>, grace: Option<Duration>) -> bool {
-  let Some(mut run) = active_run.take() else { return false };
-  finish_cooperative_cancel(run.job_ctx.as_ref(), grace, &mut |cx| run.fut.as_mut().poll(cx).map(IntoRunOutcome::into_run_outcome)).await;
-  true
-}
-async fn abort_if_cancelled<Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
-  state: &JobState, ctx: &Context, active_run: &mut Option<ActiveCancelOther<Fut>>, guard: &mut RepeatLoopGuard,
-) -> bool {
-  ret_if!(!check_cancelled_or_disposed(state, ctx), false);
-  let _ = cancel_active_run(active_run, state.cancel_grace_period()).await;
-  guard.cancelled = true;
-  true
-}
+struct ActiveCancelOther<Fut>(Pin<Box<Fut>>, Option<JobContext>, u64, Instant, Option<(Duration, Instant)>, Option<Instant>, Option<i64>, bool);
 #[derive(Default)]
-struct RepeatSync {
-  exit: bool,
-  stop_allow_all: bool,
-  schedule_changed: bool,
-  ctrl_anchor: Option<Instant>,
-  manual_trigger: Option<(u64, i64)>,
+struct RepeatSync(bool, bool, bool, Option<Instant>, Option<(u64, i64)>);
+struct RepeatRunner<T, Fut> {
+  ctx: Context,
+  ctrl: Arc<RepeatControl>,
+  guard: RepeatLoopGuard,
+  spec: RepeatSpec,
+  cur: RepeatPlan,
+  local_epoch: u64,
+  sched_epoch: u64,
+  local_drift_ms: i64,
+  overlap: OverlapPolicy,
+  active_run: Option<ActiveCancelOther<Fut>>,
+  task: T,
 }
-fn sync_repeat_control(
-  (sched, shard, state, ctrl): (&Scheduler, &Shard, &JobState, &RepeatControl), guard: &mut RepeatLoopGuard, spec: &mut RepeatSpec, cur: &mut RepeatPlan, epochs: (&mut u64, &mut u64),
-  overlap: OverlapPolicy, has_active: bool,
-) -> RepeatSync {
-  let (local_epoch, local_schedule_epoch) = epochs;
-  let (mut ev_opt, mut res) = (None, RepeatSync::default());
-  {
-    let mut inner = lock(&shard.inner);
-    let Some((slot, job)) = inner.get_mut_by_id(state.id) else {
-      return RepeatSync { exit: true, ..res };
-    };
-    let epoch_now = ctrl.epoch.load(Ordering::Acquire);
-    if check_cancelled_or_disposed(&job.state, &job.ctx) {
-      (guard.cancelled, res.exit) = (true, true);
-      ev_opt = inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED);
-    } else if !has_active && should_stop_repeat(&job.state, shard, None, true) {
-      if overlap == OverlapPolicy::AllowAll {
-        res.stop_allow_all = true;
+impl<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static> RepeatRunner<T, Fut> {
+  def_fns!(
+    #[inline] fn sched(&self) -> &Arc<Scheduler> => &self.guard.0;
+    #[inline] fn state(&self) -> &Arc<JobState> => &self.guard.1;
+    #[inline] fn shard(&self) -> &Shard => &self.guard.0.shards[shard_index_from_id(self.guard.1.id)];
+    fn stop_or_clear(&mut self, now_ms: Option<i64>, check_stopped: bool) -> Option<bool> => should_stop_repeat(self.state(), self.shard(), now_ms, check_stopped).then(|| { let has_active = self.active_run.is_some(); if has_active { self.cur.clear(); self.state().set_next_run_ms(None); } !has_active });
+    fn plan_and_sync_job(job: &mut JobRecord, clock: &VirtualClock, now: Instant, now_ms: i64, next: NextSchedule, spec: &mut RepeatSpec) -> Option<RepeatPlan> => { let plan = job.plan_repeat_body(clock, now, now_ms, next, false)?; if let JobBody::Repeat(rb) = &job.body && matches!(rb.spec, RepeatSpec::Cron(_)) { *spec = rb.spec.clone(); } Some(plan) };
+  );
+  async fn cancel_active(&mut self) -> bool {
+    let Some(mut run) = self.active_run.take() else { return false };
+    finish_cooperative_cancel(run.1.as_ref(), self.state().cancel_grace_period(), &mut |cx| run.0.as_mut().poll(cx).map(IntoRunOutcome::into_run_outcome)).await;
+    true
+  }
+  async fn abort_if_cancelled(&mut self) -> bool {
+    ret_if!(!check_cancelled_or_disposed(self.state(), &self.ctx), false);
+    let _ = self.cancel_active().await;
+    self.guard.3 = true;
+    true
+  }
+  fn sync_control(&mut self) -> RepeatSync {
+    let (shard, has_active, id) = (&self.guard.0.shards[shard_index_from_id(self.guard.1.id)], self.active_run.is_some(), self.guard.1.id);
+    let (mut ev_opt, mut res) = (None, RepeatSync::default());
+    {
+      let mut inner = lock(&shard.inner);
+      let Some((slot, job)) = inner.get_mut_by_id(id) else { return RepeatSync(true, false, false, None, None) };
+      let epoch_now = self.ctrl.1.load(Ordering::Acquire);
+      if check_cancelled_or_disposed(&job.state, &job.ctx) {
+        (self.guard.3, res.0, ev_opt) = (true, true, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED));
+      } else if !has_active && should_stop_repeat(&job.state, shard, None, true) {
+        if self.overlap == OverlapPolicy::AllowAll {
+          res.1 = true;
+        } else {
+          (self.guard.3, res.0, ev_opt) = (false, true, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED));
+        }
       } else {
-        (guard.cancelled, res.exit) = (false, true);
-        ev_opt = inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED);
-      }
-    } else {
-      if let JobBody::Repeat(rb) = &mut job.body
-        && rb.schedule_epoch != *local_schedule_epoch
-      {
-        (res.schedule_changed, *local_schedule_epoch, *spec) = (true, rb.schedule_epoch, rb.spec.clone());
-        if has_active {
-          res.ctrl_anchor = rb.logical_deadline.take();
-        } else {
-          if let Some((dl, target_ms)) = rb.backoff_override.take() {
-            (cur.chunk, cur.target_ms) = (dl, target_ms);
-            rb.ctrl.set_deadline(&sched.clock, dl);
-            job.state.set_next_run_ms(target_ms);
-          } else {
-            (cur.chunk, cur.target_ms) = (rb.ctrl.load_deadline(&sched.clock), load_ts(&job.state.next_run_ms));
-          }
-          (cur.logical, cur.rem) = (rb.logical_deadline, job.remaining);
-        }
-      }
-      if job.trigger_pending > 0 && !job.state.has_reached_max_runs() {
-        job.trigger_pending -= 1;
-        if overlap != OverlapPolicy::AllowAll && !has_active {
-          sched.mark_running(&job.state);
-          guard.running_cleared = false;
-        }
-        let now_ms = sched.clock.now_ms_at(Instant::now());
-        res.manual_trigger = Some((job.state.record_run(now_ms), now_ms));
-      }
-      *local_epoch = epoch_now.wrapping_sub(u64::from(job.trigger_pending > 0));
-    }
-  }
-  if let Some(e) = ev_opt {
-    drop_evicted(Some(sched), None, [e])
-  }
-  res
-}
-fn finish_repeat_run_locked(
-  (sched, shard, state, ctrl): (&Scheduler, &Shard, &JobState, &RepeatControl), (guard, spec, cur): (&mut RepeatLoopGuard, &mut RepeatSpec, &mut RepeatPlan),
-  (local_epoch, local_schedule_epoch): (&mut u64, &mut u64), (now, now_ms): (Instant, i64), (due_deadline, cron_target_ms): (Option<Instant>, Option<i64>), disposition: RepeatDisposition,
-) -> bool {
-  let mut ev_opt = None;
-  let should_exit = 'done: {
-    let mut inner = lock(&shard.inner);
-    let _ = guard.clear_running();
-    let Some((slot, job)) = inner.get_mut_by_id(state.id) else { break 'done true };
-    let draining = shard.draining.load(Ordering::Acquire);
-    if draining || check_cancelled_or_disposed(&job.state, &job.ctx) {
-      draining.then(|| job.state.set_removal_reason(TimerRemovalReason::Drained));
-      guard.cancelled = !draining;
-      ev_opt = inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED);
-      break 'done true;
-    }
-    let mut was_rescheduled = false;
-    if let JobBody::Repeat(rb) = &mut job.body {
-      if rb.schedule_epoch != *local_schedule_epoch {
-        (was_rescheduled, *spec, *local_schedule_epoch) = (true, rb.spec.clone(), rb.schedule_epoch);
-      }
-      if matches!(disposition, RepeatDisposition::Backoff(_, _)) {
-        spec.clear_cron_target();
-        rb.spec.clear_cron_target();
-      }
-    }
-    let has_pending = job.trigger_pending > 0;
-    if job.state.is_paused() {
-      if let JobBody::Repeat(rb) = &mut job.body {
-        match (disposition, &rb.spec) {
-          (RepeatDisposition::Backoff(d, _), _) => (job.remaining, job.has_paused_rem) = (d, true),
-          (_, RepeatSpec::Every { period }) => (job.remaining, job.has_paused_rem) = (*period, true),
-          _ => {}
-        }
-        rb.repeat_deadline = None;
-      }
-      job.state.set_next_run_ms(None);
-      ctrl.set_deadline(&sched.clock, None);
-      (cur.chunk, cur.rem) = (None, Duration::ZERO);
-    } else {
-      let next_sched = match disposition {
-        RepeatDisposition::Backoff(delay, _) => NextSchedule::Delay { delay, logical: now.checked_add(delay) },
-        _ => compute_next_repeat_schedule(spec, &job.state, now, now_ms, was_rescheduled, due_deadline, cron_target_ms),
-      };
-      let Some(plan) = job.plan_and_sync_spec(&sched.clock, now, now_ms, next_sched, spec) else {
-        ev_opt = inner.terminal_evict_slot(slot, shard, FLAG_FINISHED);
-        break 'done true;
-      };
-      *cur = plan;
-    }
-    *local_epoch = ctrl.epoch.load(Ordering::Acquire).wrapping_sub(u64::from(has_pending));
-    false
-  };
-  if let Some(e) = ev_opt {
-    drop_evicted(Some(sched), None, [e])
-  }
-  should_exit
-}
-fn handle_allow_all_invoke<Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
-  (sched, shard, state, ctx, ctrl): (&Arc<Scheduler>, &Shard, &Arc<JobState>, &Context, &Arc<RepeatControl>), (spec, cur): (&mut RepeatSpec, &mut RepeatPlan),
-  (local_epoch, run_number, is_manual, started_at, timeout_at): (u64, u64, bool, Instant, Option<(Duration, Instant)>), (due_deadline, cron_target_ms): (Option<Instant>, Option<i64>),
-  (job_ctx, invoked): (Option<JobContext>, StartInvoke<Fut>),
-) -> Option<bool> {
-  let (stop_after, sync_backoff) = match invoked {
-    StartInvoke::Cancelled => return None,
-    StartInvoke::Ready(fut) => {
-      ret_if!(!spawn_allow_all_run((sched, state, ctx, ctrl), spec.label(), run_number, (started_at, timeout_at), job_ctx, fut), None);
-      (false, None)
-    }
-    StartInvoke::Panicked(p) => match eval_repeat_disposition(&sched.clock, ctx, state, spec.label(), run_number, (started_at, Instant::now()), RunOutcome::Panicked(p))? {
-      RepeatDisposition::StopFinished => (true, None),
-      RepeatDisposition::Backoff(d, s) => (false, Some((d, s))),
-      RepeatDisposition::Continue => (false, None),
-    },
-  };
-  let now = Instant::now();
-  let now_ms = sched.clock.now_ms_at(now);
-  ret_if!(should_stop_repeat(state, shard, Some(now_ms), true) || stop_after, Some(true));
-  if let Some((delay, streak)) = sync_backoff {
-    apply_allow_all_backoff(sched, state, delay, streak);
-    return Some(false);
-  }
-  ret_if!(is_manual || state.is_paused() || state.is_cancelled() || state.has_flag(FLAG_STOPPED) || ctrl.epoch.load(Ordering::Acquire) != local_epoch, Some(false));
-  if matches!(spec, RepeatSpec::Cron(cs) if cs.1 == NONE_TS) {
-    let mut inner = lock(&shard.inner);
-    let (_, job) = inner.get_mut_by_id(state.id)?;
-    if !job.state.is_paused() && !job.state.is_cancelled() && !job.state.has_flag(FLAG_STOPPED) && ctrl.epoch.load(Ordering::Acquire) == local_epoch {
-      let next_sched = compute_next_repeat_schedule(spec, &job.state, now, now_ms, false, due_deadline, cron_target_ms);
-      let Some(p) = job.plan_and_sync_spec(&sched.clock, now, now_ms, next_sched, spec) else { return Some(true) };
-      *cur = p;
-    }
-  } else if !cur.advance_and_publish(spec, (state, &sched.clock, ctrl), (now, now_ms), (due_deadline, cron_target_ms)) {
-    return Some(true);
-  }
-  Some(false)
-}
-async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
-  mut guard: RepeatLoopGuard, ctx: Context, (ctrl, mut spec, mut cur, mut local_drift_ms): (Arc<RepeatControl>, RepeatSpec, RepeatPlan, i64), mut task: T,
-) {
-  let (sched, state) = (Arc::clone(&guard.sched), Arc::clone(&guard.state));
-  let (shard, overlap) = (&sched.shards[shard_index_from_id(state.id)], state.overlap_policy());
-  let (mut local_epoch, mut sched_epoch, mut carried_now) = (0u64, 0u64, None::<(Instant, i64)>);
-  let (mut sleep, mut ctrl_notified, mut aborted) = (pin!(tokio::time::sleep_until(Instant::now())), pin!(ctrl.notify.notified()), pin!(state.signal.aborted()));
-  ctrl_notified.as_mut().enable();
-  let mut active_run: Option<ActiveCancelOther<Fut>> = None;
-  let stop_or_clear = |cur: &mut RepeatPlan, has_active: bool, now_ms: Option<i64>, check_stopped: bool| -> Option<bool> {
-    should_stop_repeat(&state, shard, now_ms, check_stopped).then(|| {
-      if has_active {
-        cur.clear();
-        state.set_next_run_ms(None);
-      }
-      !has_active
-    })
-  };
-  loop {
-    ret_if!(abort_if_cancelled(&state, &ctx, &mut active_run, &mut guard).await);
-    match stop_or_clear(&mut cur, active_run.is_some(), None, true) {
-      Some(true) => break,
-      Some(false) => local_epoch = ctrl.epoch.load(Ordering::Acquire),
-      None => {}
-    }
-    let (mut is_manual_trigger, mut due_deadline, mut cron_target_ms, mut started_at_opt) = (false, None, None, None);
-    let (mut run_number, mut scheduled_ms, mut fire_time_ms, mut finished_run) = (0u64, 0i64, 0i64, None);
-    if ctrl.epoch.load(Ordering::Acquire) != local_epoch {
-      carried_now = None;
-      let sync = sync_repeat_control((&sched, shard, &state, &ctrl), &mut guard, &mut spec, &mut cur, (&mut local_epoch, &mut sched_epoch), overlap, active_run.is_some());
-      if sync.stop_allow_all {
-        break;
-      }
-      if sync.exit {
-        let _ = cancel_active_run(&mut active_run, state.cancel_grace_period()).await;
-        return;
-      }
-      if let Some((rn, now_ms)) = sync.manual_trigger {
-        (is_manual_trigger, run_number, scheduled_ms, fire_time_ms) = (true, rn, now_ms, now_ms);
-      }
-      if let Some(run) = active_run.as_mut() {
-        if is_manual_trigger {
-          sync.schedule_changed.then(|| cur.clear());
-          let _ = cancel_active_run(&mut active_run, state.cancel_grace_period()).await;
-        } else {
-          (run.due_deadline, run.cron_target_ms) = (None, None);
-          let anchor = sync.ctrl_anchor.unwrap_or_else(Instant::now);
-          cur.plan_active_next(&mut spec, (&state, shard, &ctrl), local_epoch, (anchor, sched.clock.now_ms_at(anchor)), true, (None, None));
-        }
-      }
-    }
-    if !is_manual_trigger {
-      let (has_active, paused) = (active_run.is_some(), state.is_paused());
-      let is_wall_clock = !paused && spec.is_wall_clock(state.opts());
-      let (mut now, mut now_ms) = carried_now.take().filter(|_| !paused && !is_wall_clock).unwrap_or_else(|| {
-        let n = Instant::now();
-        if paused {
-          (n, 0)
-        } else if !is_wall_clock {
-          (n, sched.clock.now_ms_at(n))
-        } else {
-          let (nms, drift) = sched.clock.resync_now_ms_at(n);
-          if drift != local_drift_ms {
-            local_drift_ms = drift;
-            cur.realign_drift(&spec, &state, &sched.clock, &ctrl, (n, nms), !has_active);
-          }
-          (n, nms)
-        }
-      });
-      let wait_dl = (!paused).then_some(cur.chunk).flatten();
-      let should_wait = wait_dl.map_or_else(|| paused || has_active || ctrl.epoch.load(Ordering::Acquire) == local_epoch, |dl| has_active || dl > now);
-      if !should_wait && wait_dl.is_none() {
-        continue;
-      }
-      if should_wait {
-        let sleep_opt = wait_dl.map(|dl| {
-          sleep.as_mut().reset(cap_wall_clock_deadline(now, dl, is_wall_clock));
-          &mut sleep
-        });
-        match wait_repeat((&sched, &state, &ctx), &ctrl, &mut ctrl_notified, &mut aborted, sleep_opt, active_run.as_mut()).await {
-          RepeatWait::Finished(out) => finished_run = active_run.take().map(|r| (r, out)),
-          RepeatWait::Abort => {
-            state.set_removal_reason(TimerRemovalReason::FiberDisposed);
-            let _ = cancel_active_run(&mut active_run, state.cancel_grace_period()).await;
-            guard.cancelled = true;
-            return;
-          }
-          RepeatWait::Ctrl => continue,
-          RepeatWait::Sleep => {
-            now = Instant::now();
-            let Some(dl) = wait_dl else { continue };
-            if (is_wall_clock && !has_active) || dl > now || state.is_paused() || ctrl.epoch.load(Ordering::Acquire) != local_epoch {
-              continue;
-            }
-            now_ms = if is_wall_clock { sched.clock.resync_now_ms_at(now).0 } else { sched.clock.now_ms_at(now) };
-          }
-        }
-      }
-      if finished_run.is_none() {
-        ret_if!(abort_if_cancelled(&state, &ctx, &mut active_run, &mut guard).await);
-        match stop_or_clear(&mut cur, active_run.is_some(), None, true) {
-          Some(true) => break,
-          Some(false) => continue,
-          None => {}
-        }
-        if ctrl.epoch.load(Ordering::Acquire) != local_epoch {
-          continue;
-        }
-        let next_chunk = (!cur.rem.is_zero()).then_some(cur.rem).or_else(|| state.opts().and_then(|o| o.start_at_ms).filter(|&s| now_ms < s).map(|s| Duration::from_millis((s - now_ms) as u64)));
-        if let Some(d) = next_chunk {
-          cur.set_chunk(now, d, &sched.clock, &ctrl, !has_active);
-          continue;
-        }
-        match stop_or_clear(&mut cur, active_run.is_some(), Some(now_ms), false) {
-          Some(true) => break,
-          Some(false) => continue,
-          None => {}
-        }
-        if let RepeatSpec::Cron(cs) = &spec
-          && cs.1 != NONE_TS
+        if let JobBody::Repeat(rb) = &mut job.body
+          && rb.schedule_epoch != self.sched_epoch
         {
-          let rem_ms = cs.1.saturating_sub(now_ms);
-          if rem_ms > 0 {
-            cur.set_chunk(now, Duration::from_millis(rem_ms as u64), &sched.clock, &ctrl, !has_active);
+          (res.2, self.sched_epoch, self.spec) = (true, rb.schedule_epoch, rb.spec.clone());
+          if has_active {
+            res.3 = rb.logical_deadline.take();
+          } else {
+            if let Some((dl, target_ms)) = rb.backoff_override.take() {
+              (self.cur.chunk, self.cur.target_ms) = (dl, target_ms);
+              rb.ctrl.set_deadline(&self.guard.0.clock, dl);
+              job.state.set_next_run_ms(target_ms);
+            } else {
+              (self.cur.chunk, self.cur.target_ms) = (rb.ctrl.load_deadline(&self.guard.0.clock), load_ts(&job.state.next_run_ms));
+            }
+            (self.cur.logical, self.cur.rem) = (rb.logical_deadline, job.remaining);
+          }
+        }
+        if job.trigger_pending > 0 && !job.state.has_reached_max_runs() {
+          job.trigger_pending -= 1;
+          if self.overlap != OverlapPolicy::AllowAll && !has_active {
+            self.guard.0.mark_running(&job.state);
+            self.guard.2 = false;
+          }
+          let now_ms = self.guard.0.clock.now_ms_at(Instant::now());
+          res.4 = Some((job.state.record_run(now_ms), now_ms));
+        }
+        self.local_epoch = epoch_now.wrapping_sub(u64::from(job.trigger_pending > 0));
+      }
+    }
+    if let Some(e) = ev_opt {
+      drop_evicted(Some(self.sched()), None, [e]);
+    }
+    res
+  }
+  fn finish_run_locked(&mut self, (now, now_ms): (Instant, i64), (due_deadline, cron_target_ms): (Option<Instant>, Option<i64>), disposition: RepeatDisposition) -> bool {
+    let id = self.guard.1.id;
+    let shard = Arc::clone(&self.guard.0.shards[shard_index_from_id(id)]);
+    let mut ev_opt = None;
+    let should_exit = 'done: {
+      let mut inner = lock(&shard.inner);
+      let _ = self.guard.clear_running();
+      let Some((slot, job)) = inner.get_mut_by_id(id) else { break 'done true };
+      let draining = shard.draining.load(Ordering::Acquire);
+      if draining || check_cancelled_or_disposed(&job.state, &job.ctx) {
+        draining.then(|| job.state.set_removal_reason(TimerRemovalReason::Drained));
+        (self.guard.3, ev_opt) = (!draining, inner.terminal_evict_slot(slot, &shard, FLAG_CANCELLED | FLAG_FINISHED));
+        break 'done true;
+      }
+      let mut was_rescheduled = false;
+      if let JobBody::Repeat(rb) = &mut job.body {
+        if rb.schedule_epoch != self.sched_epoch {
+          (was_rescheduled, self.spec, self.sched_epoch) = (true, rb.spec.clone(), rb.schedule_epoch);
+        }
+        if matches!(disposition, RepeatDisposition::Backoff(_, _)) {
+          self.spec.clear_cron_target();
+          rb.spec.clear_cron_target();
+        }
+      }
+      let has_pending = job.trigger_pending > 0;
+      if job.state.is_paused() {
+        if let JobBody::Repeat(rb) = &job.body {
+          match (disposition, &rb.spec) {
+            (RepeatDisposition::Backoff(d, _), _) => (job.remaining, job.has_paused_rem) = (d, true),
+            (_, RepeatSpec::Every { period }) => (job.remaining, job.has_paused_rem) = (*period, true),
+            _ => {}
+          }
+        }
+        job.state.set_next_run_ms(None);
+        self.ctrl.set_deadline(&self.guard.0.clock, None);
+        (self.cur.chunk, self.cur.rem) = (None, Duration::ZERO);
+      } else {
+        let next_sched = match disposition {
+          RepeatDisposition::Backoff(delay, _) => NextSchedule::Delay { delay, logical: now.checked_add(delay) },
+          _ => compute_next_repeat_schedule(&mut self.spec, &job.state, now, now_ms, was_rescheduled, due_deadline, cron_target_ms),
+        };
+        let Some(plan) = Self::plan_and_sync_job(job, &self.guard.0.clock, now, now_ms, next_sched, &mut self.spec) else {
+          ev_opt = inner.terminal_evict_slot(slot, &shard, FLAG_FINISHED);
+          break 'done true;
+        };
+        self.cur = plan;
+      }
+      self.local_epoch = self.ctrl.1.load(Ordering::Acquire).wrapping_sub(u64::from(has_pending));
+      false
+    };
+    if let Some(e) = ev_opt {
+      drop_evicted(Some(self.sched()), None, [e]);
+    }
+    should_exit
+  }
+  fn handle_allow_all(
+    &mut self, (run_number, is_manual, started_at, timeout_at): (u64, bool, Instant, Option<(Duration, Instant)>), (due_deadline, cron_target_ms): (Option<Instant>, Option<i64>),
+    job_ctx: Option<JobContext>, invoked: StartInvoke<Fut>,
+  ) -> Option<bool> {
+    let (stop_after, sync_backoff) = match invoked {
+      StartInvoke::Cancelled => return None,
+      StartInvoke::Ready(fut) => {
+        ret_if!(!spawn_allow_all_run((self.sched(), self.state(), &self.ctx, &self.ctrl), self.spec.label(), run_number, (started_at, timeout_at), job_ctx, fut), None);
+        (false, None)
+      }
+      StartInvoke::Panicked(p) => {
+        let end = Instant::now();
+        match eval_repeat_disposition(&self.ctx, self.state(), self.spec.label(), run_number, (started_at, end), || self.sched().clock.now_ms_at(end), RunOutcome::Panicked(p))? {
+          RepeatDisposition::StopFinished => (true, None),
+          RepeatDisposition::Backoff(d, s) => (false, Some((d, s))),
+          RepeatDisposition::Continue => (false, None),
+        }
+      }
+    };
+    let (now, shard) = (Instant::now(), &self.guard.0.shards[shard_index_from_id(self.guard.1.id)]);
+    let now_ms = self.guard.0.clock.now_ms_at(now);
+    ret_if!(should_stop_repeat(&self.guard.1, shard, Some(now_ms), true) || stop_after, Some(true));
+    if let Some((delay, streak)) = sync_backoff {
+      apply_allow_all_backoff(&self.guard.0, &self.guard.1, delay, streak);
+      return Some(false);
+    }
+    ret_if!(is_manual || self.guard.1.is_paused() || self.guard.1.is_cancelled() || self.guard.1.has_flag(FLAG_STOPPED) || self.ctrl.1.load(Ordering::Acquire) != self.local_epoch, Some(false));
+    if matches!(&self.spec, RepeatSpec::Cron(cs) if cs.1 == NONE_TS) {
+      let mut inner = lock(&shard.inner);
+      let (_, job) = inner.get_mut_by_id(self.guard.1.id)?;
+      if !job.state.is_paused() && !job.state.is_cancelled() && !job.state.has_flag(FLAG_STOPPED) && self.ctrl.1.load(Ordering::Acquire) == self.local_epoch {
+        let next_sched = compute_next_repeat_schedule(&mut self.spec, &job.state, now, now_ms, false, due_deadline, cron_target_ms);
+        let Some(p) = Self::plan_and_sync_job(job, &self.guard.0.clock, now, now_ms, next_sched, &mut self.spec) else { return Some(true) };
+        self.cur = p;
+      }
+    } else if !self.cur.advance_and_publish(&mut self.spec, (&self.guard.1, &self.guard.0.clock, &self.ctrl), (now, now_ms), (due_deadline, cron_target_ms)) {
+      return Some(true);
+    }
+    Some(false)
+  }
+  async fn run(mut self) {
+    let mut carried_now = None::<(Instant, i64)>;
+    let (ctrl, signal) = (Arc::clone(&self.ctrl), self.state().signal.clone());
+    let (mut sleep, mut ctrl_notified, mut aborted) = (pin!(tokio::time::sleep_until(Instant::now())), pin!(ctrl.0.notified()), pin!(signal.aborted()));
+    ctrl_notified.as_mut().enable();
+    loop {
+      ret_if!(self.abort_if_cancelled().await);
+      match self.stop_or_clear(None, true) {
+        Some(true) => break,
+        Some(false) => self.local_epoch = self.ctrl.1.load(Ordering::Acquire),
+        None => {}
+      }
+      let (mut is_manual_trigger, mut due_deadline, mut cron_target_ms, mut started_at_opt) = (false, None, None, None);
+      let (mut run_number, mut scheduled_ms, mut fire_time_ms, mut finished_run) = (0u64, 0i64, 0i64, None);
+      if self.ctrl.1.load(Ordering::Acquire) != self.local_epoch {
+        carried_now = None;
+        let sync = self.sync_control();
+        if sync.1 {
+          break;
+        }
+        if sync.0 {
+          let _ = self.cancel_active().await;
+          return;
+        }
+        if let Some((rn, now_ms)) = sync.4 {
+          (is_manual_trigger, run_number, scheduled_ms, fire_time_ms) = (true, rn, now_ms, now_ms);
+        }
+        if let Some(run) = self.active_run.as_mut() {
+          if is_manual_trigger {
+            sync.2.then(|| self.cur.clear());
+            let _ = self.cancel_active().await;
+          } else {
+            (run.5, run.6) = (None, None);
+            let anchor = sync.3.unwrap_or_else(Instant::now);
+            let shard = &self.guard.0.shards[shard_index_from_id(self.guard.1.id)];
+            self.cur.plan_active_next(&mut self.spec, (&self.guard.1, shard, &self.ctrl), self.local_epoch, (anchor, self.guard.0.clock.now_ms_at(anchor)), true, (None, None));
+          }
+        }
+      }
+      if !is_manual_trigger {
+        let (has_active, paused) = (self.active_run.is_some(), self.state().is_paused());
+        let is_wall_clock = !paused && self.spec.is_wall_clock(self.state().opts());
+        let (mut now, mut now_ms) = carried_now.take().filter(|_| !paused && !is_wall_clock).unwrap_or_else(|| {
+          let n = Instant::now();
+          if paused {
+            (n, 0)
+          } else if !is_wall_clock {
+            (n, self.guard.0.clock.now_ms_at(n))
+          } else {
+            let (nms, drift) = self.guard.0.clock.resync_now_ms_at(n);
+            if drift != self.local_drift_ms {
+              self.local_drift_ms = drift;
+              self.cur.realign_drift(&self.spec, &self.guard.1, &self.guard.0.clock, &self.ctrl, (n, nms), !has_active);
+            }
+            (n, nms)
+          }
+        });
+        let wait_dl = (!paused).then_some(self.cur.chunk).flatten();
+        let should_wait = wait_dl.map_or_else(|| paused || has_active || self.ctrl.1.load(Ordering::Acquire) == self.local_epoch, |dl| has_active || dl > now);
+        if !should_wait && wait_dl.is_none() {
+          continue;
+        }
+        if should_wait {
+          let sleep_opt = wait_dl.map(|dl| {
+            sleep.as_mut().reset(cap_wall_clock_deadline(now, dl, is_wall_clock));
+            &mut sleep
+          });
+          match wait_repeat((&self.guard.0, &self.guard.1, &self.ctx), &ctrl, &mut ctrl_notified, &mut aborted, sleep_opt, self.active_run.as_mut()).await {
+            RepeatWait::Finished(out) => finished_run = self.active_run.take().map(|r| (r, out)),
+            RepeatWait::Abort => {
+              self.state().set_removal_reason(TimerRemovalReason::FiberDisposed);
+              let _ = self.cancel_active().await;
+              self.guard.3 = true;
+              return;
+            }
+            RepeatWait::Ctrl => continue,
+            RepeatWait::Sleep => {
+              now = Instant::now();
+              let Some(dl) = wait_dl else { continue };
+              if (is_wall_clock && !has_active) || dl > now || self.state().is_paused() || self.ctrl.1.load(Ordering::Acquire) != self.local_epoch {
+                continue;
+              }
+              now_ms = if is_wall_clock { self.guard.0.clock.resync_now_ms_at(now).0 } else { self.guard.0.clock.now_ms_at(now) };
+            }
+          }
+        }
+        if finished_run.is_none() {
+          ret_if!(self.abort_if_cancelled().await);
+          match self.stop_or_clear(None, true) {
+            Some(true) => break,
+            Some(false) => continue,
+            None => {}
+          }
+          if self.ctrl.1.load(Ordering::Acquire) != self.local_epoch {
             continue;
           }
-          cron_target_ms = Some(cs.1);
+          let next_chunk =
+            (!self.cur.rem.is_zero()).then_some(self.cur.rem).or_else(|| self.state().opts().and_then(|o| o.start_at_ms).filter(|&s| now_ms < s).map(|s| Duration::from_millis((s - now_ms) as u64)));
+          if let Some(d) = next_chunk {
+            self.cur.set_chunk(now, d, &self.guard.0.clock, &self.ctrl, !has_active);
+            continue;
+          }
+          match self.stop_or_clear(Some(now_ms), false) {
+            Some(true) => break,
+            Some(false) => continue,
+            None => {}
+          }
+          if let RepeatSpec::Cron(cs) = &self.spec
+            && cs.1 != NONE_TS
+          {
+            let rem_ms = cs.1.saturating_sub(now_ms);
+            if rem_ms > 0 {
+              self.cur.set_chunk(now, Duration::from_millis(rem_ms as u64), &self.guard.0.clock, &self.ctrl, !has_active);
+              continue;
+            }
+            cron_target_ms = Some(cs.1);
+          }
+          (due_deadline, scheduled_ms, fire_time_ms) = (self.cur.logical.take().or(self.cur.chunk), cron_target_ms.or(self.cur.target_ms).unwrap_or(now_ms), now_ms);
+          let had_active = self.active_run.is_some() && self.cancel_active().await;
+          if !had_active && self.overlap != OverlapPolicy::AllowAll {
+            self.guard.0.mark_running(&self.guard.1);
+            self.guard.2 = false;
+          }
+          (run_number, started_at_opt) = (self.state().record_run(now_ms), Some(now));
         }
-        (due_deadline, scheduled_ms, fire_time_ms) = (cur.logical.take().or(cur.chunk), cron_target_ms.or(cur.target_ms).unwrap_or(now_ms), now_ms);
-        let had_active = active_run.is_some() && cancel_active_run(&mut active_run, state.cancel_grace_period()).await;
-        if !had_active && overlap != OverlapPolicy::AllowAll {
-          sched.mark_running(&state);
-          guard.running_cleared = false;
-        }
-        (run_number, started_at_opt) = (state.record_run(now_ms), Some(now));
       }
-    }
-    let (run_number, started_at, outcome, was_cron_backoff) = if let Some((r, out)) = finished_run {
-      (due_deadline, cron_target_ms) = (r.due_deadline, r.cron_target_ms);
-      (r.run_number, r.started_at, out, r.was_cron_backoff)
-    } else {
-      let started_at = started_at_opt.unwrap_or_else(Instant::now);
-      let timeout_at = state.opts().and_then(|o| o.run_timeout).and_then(|d| started_at.checked_add(d).map(|dl| (d, dl)));
-      let job_ctx = T::NEEDS_CTX.then(|| JobContext::new(&state, run_number, scheduled_ms, fire_time_ms, is_manual_trigger, timeout_at.map(|(_, dl)| dl)));
-      let invoked = start_and_invoke(&ctx, &state, run_number, fire_time_ms, is_manual_trigger, || task.call(|| job_ctx.clone().expect("job_ctx")));
-      if overlap == OverlapPolicy::AllowAll {
-        let meta = (local_epoch, run_number, is_manual_trigger, started_at, timeout_at);
-        match handle_allow_all_invoke((&sched, shard, &state, &ctx, &ctrl), (&mut spec, &mut cur), meta, (due_deadline, cron_target_ms), (job_ctx, invoked)) {
-          Some(false) => continue,
-          Some(true) => break,
-          None => {
-            guard.cancelled = true;
-            return;
+      let (run_number, started_at, outcome, was_cron_backoff) = if let Some((r, out)) = finished_run {
+        (due_deadline, cron_target_ms) = (r.5, r.6);
+        (r.2, r.3, out, r.7)
+      } else {
+        let started_at = started_at_opt.unwrap_or_else(Instant::now);
+        let timeout_at = self.state().opts().and_then(|o| o.run_timeout).and_then(|d| started_at.checked_add(d).map(|dl| (d, dl)));
+        let job_ctx = T::NEEDS_CTX.then(|| JobContext::new(self.state(), run_number, scheduled_ms, fire_time_ms, is_manual_trigger, timeout_at.map(|(_, dl)| dl)));
+        let invoked = start_and_invoke(&self.ctx, &self.guard.1, run_number, fire_time_ms, is_manual_trigger, || self.task.call(|| job_ctx.clone().expect("job_ctx")));
+        if self.overlap == OverlapPolicy::AllowAll {
+          match self.handle_allow_all((run_number, is_manual_trigger, started_at, timeout_at), (due_deadline, cron_target_ms), job_ctx, invoked) {
+            Some(false) => continue,
+            Some(true) => break,
+            None => {
+              self.guard.3 = true;
+              return;
+            }
           }
         }
-      }
-      let out = match invoked {
-        StartInvoke::Cancelled => RunOutcome::Cancelled,
-        StartInvoke::Panicked(payload) => RunOutcome::Panicked(payload),
-        StartInvoke::Ready(fut) if overlap == OverlapPolicy::CancelOther => {
-          let was_cron_backoff = matches!(&spec, RepeatSpec::Cron(cs) if cs.1 == NONE_TS);
-          active_run = Some(ActiveCancelOther { fut: Box::pin(fut), job_ctx, run_number, started_at, timeout_at, due_deadline, cron_target_ms, was_cron_backoff });
-          if !(is_manual_trigger && cur.chunk.is_some() && !state.is_paused() && !state.has_flag(FLAG_STOPPED) && !shard.draining.load(Ordering::Acquire) && !state.has_reached_max_runs()) {
-            cur.plan_active_next(&mut spec, (&state, shard, &ctrl), local_epoch, (started_at, sched.clock.now_ms_at(started_at)), false, (due_deadline, cron_target_ms));
+        let out = match invoked {
+          StartInvoke::Cancelled => RunOutcome::Cancelled,
+          StartInvoke::Panicked(payload) => RunOutcome::Panicked(payload),
+          StartInvoke::Ready(fut) if self.overlap == OverlapPolicy::CancelOther => {
+            let was_cron_backoff = matches!(&self.spec, RepeatSpec::Cron(cs) if cs.1 == NONE_TS);
+            self.active_run = Some(ActiveCancelOther(Box::pin(fut), job_ctx, run_number, started_at, timeout_at, due_deadline, cron_target_ms, was_cron_backoff));
+            let shard = &self.guard.0.shards[shard_index_from_id(self.guard.1.id)];
+            if !(is_manual_trigger
+              && self.cur.chunk.is_some()
+              && !self.guard.1.is_paused()
+              && !self.guard.1.has_flag(FLAG_STOPPED)
+              && !shard.draining.load(Ordering::Acquire)
+              && !self.guard.1.has_reached_max_runs())
+            {
+              self.cur.plan_active_next(
+                &mut self.spec,
+                (&self.guard.1, shard, &self.ctrl),
+                self.local_epoch,
+                (started_at, self.guard.0.clock.now_ms_at(started_at)),
+                false,
+                (due_deadline, cron_target_ms),
+              );
+            }
+            continue;
           }
+          StartInvoke::Ready(fut) => {
+            let mut fut = pin!(fut);
+            run_guarded_poll(&self.guard.0, &self.guard.1, &self.ctx, timeout_at, job_ctx.as_ref(), |cx| fut.as_mut().poll(cx).map(IntoRunOutcome::into_run_outcome)).await
+          }
+        };
+        (run_number, started_at, out, false)
+      };
+      let now = Instant::now();
+      let now_ms = self.guard.0.clock.now_ms_at(now);
+      let disposition = eval_repeat_disposition(&self.ctx, &self.guard.1, self.spec.label(), run_number, (started_at, now), || now_ms, outcome);
+      if disposition.is_none() || should_stop_repeat(&self.guard.1, self.shard(), Some(now_ms), false) || matches!(disposition, Some(RepeatDisposition::StopFinished)) {
+        self.guard.3 |= disposition.is_none();
+        let _ = (self.guard.1.mark_terminal(if disposition.is_none() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED }, Some(self.shard())), self.guard.clear_running());
+        return;
+      }
+      let disposition = disposition.expect("disposition");
+      let recovering_cron_backoff = was_cron_backoff || matches!(&self.spec, RepeatSpec::Cron(cs) if cs.1 == NONE_TS);
+      if matches!(disposition, RepeatDisposition::Continue)
+        && !recovering_cron_backoff
+        && self.ctrl.1.load(Ordering::Acquire) == self.local_epoch
+        && !self.guard.1.is_paused()
+        && !self.guard.1.is_cancelled()
+      {
+        if !self.cur.advance_and_publish(&mut self.spec, (&self.guard.1, &self.guard.0.clock, &self.ctrl), (now, now_ms), (due_deadline, cron_target_ms)) {
+          let _ = (self.guard.1.mark_terminal(FLAG_FINISHED, Some(self.shard())), self.guard.clear_running());
+          return;
+        }
+        if self.ctrl.1.load(Ordering::Acquire) == self.local_epoch && self.guard.clear_running() & (FLAG_PAUSED | FLAG_CANCELLED) == 0 && self.ctrl.1.load(Ordering::Acquire) == self.local_epoch {
+          carried_now = Some((now, now_ms));
           continue;
         }
-        StartInvoke::Ready(fut) => {
-          let mut fut = pin!(fut);
-          run_guarded_poll(&sched, &state, &ctx, timeout_at, job_ctx.as_ref(), |cx| fut.as_mut().poll(cx).map(IntoRunOutcome::into_run_outcome)).await
+      }
+      ret_if!(self.finish_run_locked((now, now_ms), (due_deadline, cron_target_ms), disposition));
+    }
+    if self.overlap == OverlapPolicy::AllowAll {
+      self.guard.1.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
+      self.guard.1.set_next_run_ms(None);
+      self.ctrl.set_deadline(&self.guard.0.clock, None);
+      while self.ctrl.3.load(Ordering::SeqCst) > 0 && !self.guard.1.is_cancelled() && is_context_live(&self.ctx) {
+        if matches!(wait_repeat::<std::future::Pending<()>, ()>((&self.guard.0, &self.guard.1, &self.ctx), &ctrl, &mut ctrl_notified, &mut aborted, None, None).await, RepeatWait::Abort) {
+          self.guard.3 = true;
+          return;
         }
-      };
-      (run_number, started_at, out, false)
-    };
-    let now = Instant::now();
-    let disposition = eval_repeat_disposition(&sched.clock, &ctx, &state, spec.label(), run_number, (started_at, now), outcome);
-    let now_ms = sched.clock.now_ms_at(now);
-    if disposition.is_none() || should_stop_repeat(&state, shard, Some(now_ms), false) || matches!(disposition, Some(RepeatDisposition::StopFinished)) {
-      guard.cancelled |= disposition.is_none();
-      let _ = (state.mark_terminal(if disposition.is_none() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED }, Some(shard)), guard.clear_running());
-      return;
-    }
-    let disposition = disposition.expect("disposition");
-    let recovering_cron_backoff = was_cron_backoff || matches!(&spec, RepeatSpec::Cron(cs) if cs.1 == NONE_TS);
-    if matches!(disposition, RepeatDisposition::Continue) && !recovering_cron_backoff && ctrl.epoch.load(Ordering::Acquire) == local_epoch && !state.is_paused() && !state.is_cancelled() {
-      if !cur.advance_and_publish(&mut spec, (&state, &sched.clock, &ctrl), (now, now_ms), (due_deadline, cron_target_ms)) {
-        let _ = (state.mark_terminal(FLAG_FINISHED, Some(shard)), guard.clear_running());
-        return;
       }
-      if ctrl.epoch.load(Ordering::Acquire) == local_epoch && guard.clear_running() & (FLAG_PAUSED | FLAG_CANCELLED) == 0 && ctrl.epoch.load(Ordering::Acquire) == local_epoch {
-        carried_now = Some((now, now_ms));
-        continue;
-      }
+      self.guard.3 |= self.guard.1.is_cancelled() || !is_context_live(&self.ctx);
     }
-    let ep = (&mut local_epoch, &mut sched_epoch);
-    ret_if!(finish_repeat_run_locked((&sched, shard, &state, &ctrl), (&mut guard, &mut spec, &mut cur), ep, (now, now_ms), (due_deadline, cron_target_ms), disposition));
-  }
-  if overlap == OverlapPolicy::AllowAll {
-    state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
-    state.set_next_run_ms(None);
-    ctrl.set_deadline(&sched.clock, None);
-    while ctrl.in_flight.load(Ordering::SeqCst) > 0 && !state.is_cancelled() && is_context_live(&ctx) {
-      if matches!(wait_repeat::<std::future::Pending<()>, ()>((&sched, &state, &ctx), &ctrl, &mut ctrl_notified, &mut aborted, None, None).await, RepeatWait::Abort) {
-        guard.cancelled = true;
-        return;
-      }
-    }
-    guard.cancelled |= state.is_cancelled() || !is_context_live(&ctx);
   }
 }
 async fn driver_loop(mut guard: DriverDropGuard) {
-  let sched = Arc::clone(&guard.sched);
-  let shard = &sched.shards[guard.shard_idx];
+  let sched = Arc::clone(&guard.0);
+  let shard = &sched.shards[guard.1];
   let mut sleep = pin!(tokio::time::sleep_until(Instant::now()));
   let (mut dispatches, mut evicted_batch, mut pending_ids, mut inline_completed_ids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
   loop {
@@ -3030,7 +2419,7 @@ async fn driver_loop(mut guard: DriverDropGuard) {
             push_dispatch(&mut inner, &mut evicted_batch, slot, true);
           }
         }
-        while let Some((top_deadline, top_slot)) = inner.heap.deadlines.first().copied().zip(inner.heap.slots.first().copied()) {
+        while let Some((top_deadline, top_slot)) = inner.heap_deadlines.first().copied().zip(inner.heap_slots.first().copied()) {
           let slot = top_slot as usize;
           let Some(Slot::Occupied(job)) = inner.slots.get(slot) else {
             inner.heap_pop();
@@ -3057,17 +2446,25 @@ async fn driver_loop(mut guard: DriverDropGuard) {
     };
     drop_evicted(Some(&sched), None, std::mem::take(&mut evicted_batch));
     let mut started_at = (!dispatches.is_empty()).then(Instant::now);
-    for OneshotDispatch { state, ctx, run_number, fire_time_ms, is_manual_trigger, task, job_ctx } in dispatches.drain(..) {
+    for (state, ctx, run_number, fire_time_ms, is_manual_trigger, task, job_ctx) in dispatches.drain(..) {
       let mut fut_opt = None;
       let start = *started_at.get_or_insert_with(Instant::now);
-      let ready_outcome = match start_and_invoke(&ctx, &state, run_number, fire_time_ms, is_manual_trigger, || match task {
-        AfterTask::ZeroArg(fut) => (None, None, fut),
-        AfterTask::WithContext(factory) => {
+      let invoked = match task {
+        AfterTask::ZeroArg(fut) => {
+          if check_cancelled_or_disposed(&state, &ctx) {
+            StartInvoke::Cancelled
+          } else {
+            let _ = ctx.emit_with::<TimerStartedEvent>(|| TimerStartedPayload::new(&state, fire_time_ms, run_number, is_manual_trigger));
+            if check_cancelled_or_disposed(&state, &ctx) { StartInvoke::Cancelled } else { StartInvoke::Ready((None, None, fut)) }
+          }
+        }
+        AfterTask::WithContext(factory) => start_and_invoke(&ctx, &state, run_number, fire_time_ms, is_manual_trigger, || {
           let jctx = job_ctx.expect("job_ctx");
           sched.draining.load(Ordering::Acquire).then(|| jctx.cancel());
           (state.opts().and_then(|o| o.run_timeout).and_then(|d| jctx.deadline().map(|dl| (d, dl))), Some(jctx.clone()), factory(jctx))
-        }
-      }) {
+        }),
+      };
+      let ready_outcome = match invoked {
         StartInvoke::Cancelled => RunOutcome::Cancelled,
         StartInvoke::Panicked(payload) => RunOutcome::Panicked(payload),
         StartInvoke::Ready((timeout_at, job_ctx, mut fut)) => match std::future::poll_fn(|cx| Poll::Ready(poll_once_caught(cx, &mut |cx| fut.poll_outcome(cx)))).await {
@@ -3104,8 +2501,8 @@ async fn driver_loop(mut guard: DriverDropGuard) {
     } else if !shard.has_pending_evictions() && inline_completed_ids.is_empty() {
       let mut inner = lock(&shard.inner);
       if !inner.needs_driver() && !shard.has_pending_evictions() {
-        DriverDropGuard::release_locked(&sched, shard, &mut inner, guard.driver_gen);
-        guard.disarmed = true;
+        DriverDropGuard::release_locked(&sched, shard, &mut inner, guard.2);
+        guard.3 = true;
         drop(inner);
         if shard.has_pending_evictions.load(Ordering::SeqCst) {
           pending_ids.clear();
@@ -3120,145 +2517,87 @@ async fn driver_loop(mut guard: DriverDropGuard) {
     }
   }
 }
-fn collect_active_list_into(out: &mut Vec<TimerHandle>, slots: &[Slot], mut cur: u32, list: usize, single_fiber: bool) {
-  if single_fiber {
-    let Some(Slot::Occupied(first)) = slots.get(cur as usize) else { return };
-    ret_if!(first.state.signal.is_aborted());
-  }
-  while cur != NONE_SLOT {
-    let Some(Slot::Occupied(j)) = slots.get(cur as usize) else { break };
-    if if single_fiber { !j.state.has_flag(FLAG_CANCELLED | FLAG_FINISHED) } else { j.state.is_active() } {
-      out.push(TimerHandle(Some(Arc::clone(&j.state))));
-    }
-    cur = j.links[list].1;
-  }
-}
+def_fns!(fn collect_active_list_into(out: &mut Vec<TimerHandle>, slots: &[Slot], mut cur: u32, list: usize, single_fiber: bool) => { if single_fiber { let Some(Slot::Occupied(first)) = slots.get(cur as usize) else { return }; ret_if!(first.state.signal.is_aborted()); } while cur != NONE_SLOT { let Some(Slot::Occupied(j)) = slots.get(cur as usize) else { break }; if if single_fiber { !j.state.has_flag(FLAG_CANCELLED | FLAG_FINISHED) } else { j.state.is_active() } { out.push(TimerHandle(Some(Arc::clone(&j.state)))); } cur = j.links[list].1; } };);
 #[cfg(feature = "cron-tz")]
-fn apply_cron_options(mut cron: CronSchedule, extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> {
-  if let Some(ex) = extra {
-    if let Some(tz) = ex.opts.timezone {
-      cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?;
-    }
-    if let Some(policy) = ex.opts.dst_policy {
-      cron = cron.with_dst_policy(policy);
-    }
-  }
-  Ok(cron)
-}
+def_fns!(fn apply_cron_options(mut cron: CronSchedule, extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> => { if let Some(ex) = extra { if let Some(tz) = ex.2.timezone { cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?; } cron = match ex.2.dst_policy { Some(p) => cron.with_dst_policy(p), None => cron }; } Ok(cron) };);
 #[cfg(not(feature = "cron-tz"))]
-fn apply_cron_options(cron: CronSchedule, _extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> {
-  Ok(cron)
-}
+def_fns!(fn apply_cron_options(cron: CronSchedule, _extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> => Ok(cron););
 #[derive(Clone, Copy)]
 enum ScheduleMode {
   Debounce,
   Throttle { trailing: bool },
 }
-struct ScheduledState<T> {
-  disposed: bool,
-  pending_arg: Option<T>,
-  pending_timer: Option<TimerHandle>,
-  timer_gen: u64,
-  last_run: Option<Instant>,
-  abort_sub: Option<AbortSubscription>,
-}
-struct ScheduledInner<T> {
-  ctx: Context,
-  signal: AbortSignal,
-  delay: Duration,
-  mode: ScheduleMode,
-  disposed: AtomicBool,
-  callback: Arc<dyn Fn(T) + Send + Sync>,
-  state: Mutex<ScheduledState<T>>,
-}
+struct ScheduledState<T>(bool, Option<T>, Option<TimerHandle>, u64, Option<Instant>, Option<AbortSubscription>);
+struct ScheduledInner<T>(Context, AbortSignal, Duration, ScheduleMode, AtomicBool, Arc<dyn Fn(T) + Send + Sync>, Mutex<ScheduledState<T>>);
 impl<T: Send + 'static> ScheduledInner<T> {
   fn new(ctx: &Context, delay: Duration, mode: ScheduleMode, callback: Arc<dyn Fn(T) + Send + Sync>) -> Arc<Self> {
     let signal = ctx.fiber().signal();
     let live = !signal.is_aborted() && is_context_live(ctx);
-    let inner = Arc::new(Self {
-      ctx: ctx.clone(),
-      signal: signal.clone(),
-      delay,
-      mode,
-      disposed: AtomicBool::new(!live),
-      callback,
-      state: Mutex::new(ScheduledState { disposed: !live, pending_arg: None, pending_timer: None, timer_gen: 0, last_run: None, abort_sub: None }),
-    });
+    let inner = Arc::new(Self(ctx.clone(), signal.clone(), delay, mode, AtomicBool::new(!live), callback, Mutex::new(ScheduledState(!live, None, None, 0, None, None))));
     if live {
       let weak = Arc::downgrade(&inner);
       let sub = signal.on_abort_scoped(move || {
-        if let Some(i) = weak.upgrade() {
-          i.dispose_inner();
-        }
+        weak.upgrade().inspect(|i| i.dispose_inner());
       });
-      let mut st = lock(&inner.state);
-      (!st.disposed).then(|| st.abort_sub = Some(sub));
+      let mut st = lock(&inner.6);
+      (!st.0).then(|| st.5 = Some(sub));
       drop(st);
       (!inner.is_live()).then(|| inner.dispose_inner());
     }
     inner
   }
-  fn is_live(&self) -> bool {
-    !self.signal.is_aborted() && is_context_live(&self.ctx)
-  }
-  fn dispose_locked(&self, st: &mut ScheduledState<T>) -> (Option<TimerHandle>, Option<T>, Option<AbortSubscription>) {
-    self.disposed.store(true, Ordering::Release);
-    (st.disposed, st.timer_gen) = (true, st.timer_gen.wrapping_add(1));
-    (st.pending_timer.take(), st.pending_arg.take(), st.abort_sub.take())
-  }
-  fn dispose_inner(&self) {
-    Self::finish_drop(self.dispose_locked(&mut lock(&self.state)));
-  }
-  fn finish_drop((old_timer, old_arg, old_sub): (Option<TimerHandle>, Option<T>, Option<AbortSubscription>)) {
-    old_timer.inspect(TimerHandle::cancel);
-    drop((old_arg, old_sub));
-  }
+  def_fns!(
+    fn is_live(&self) -> bool => !self.1.is_aborted() && is_context_live(&self.0);
+    fn dispose_locked(&self, st: &mut ScheduledState<T>) -> (Option<TimerHandle>, Option<T>, Option<AbortSubscription>) => { self.4.store(true, Ordering::Release); (st.0, st.3) = (true, st.3.wrapping_add(1)); (st.2.take(), st.1.take(), st.5.take()) };
+    fn dispose_inner(&self) => Self::finish_drop(self.dispose_locked(&mut lock(&self.6)));
+    fn finish_drop((old_timer, old_arg, old_sub): (Option<TimerHandle>, Option<T>, Option<AbortSubscription>)) => { old_timer.inspect(TimerHandle::cancel); drop((old_arg, old_sub)); };
+  );
   fn arm_timer(self: &Arc<Self>, st: &mut ScheduledState<T>, delay: Duration, reschedule: bool) {
-    ret_if!(st.pending_timer.as_ref().is_some_and(|h| if reschedule { h.reschedule(TimerSchedule::After(delay)).is_ok() } else { h.is_active() }));
-    (st.pending_timer, st.timer_gen) = (None, st.timer_gen.wrapping_add(1));
-    let (timer_gen, inner) = (st.timer_gen, Arc::clone(self));
-    let handle = TimerService.after_in(&self.ctx, delay, async move {
+    ret_if!(st.2.as_ref().is_some_and(|h| if reschedule { h.reschedule(TimerSchedule::After(delay)).is_ok() } else { h.is_active() }));
+    (st.2, st.3) = (None, st.3.wrapping_add(1));
+    let (timer_gen, inner) = (st.3, Arc::clone(self));
+    let handle = TimerService.after_in(&self.0, delay, async move {
       let arg = {
-        let mut st = lock(&inner.state);
-        (!st.disposed && st.timer_gen == timer_gen)
+        let mut st = lock(&inner.6);
+        (!st.0 && st.3 == timer_gen)
           .then(|| {
-            st.pending_timer = None;
-            matches!(inner.mode, ScheduleMode::Throttle { .. }).then(|| st.last_run = Some(Instant::now()));
-            st.pending_arg.take()
+            st.2 = None;
+            matches!(inner.3, ScheduleMode::Throttle { .. }).then(|| st.4 = Some(Instant::now()));
+            st.1.take()
           })
           .flatten()
       };
       if let Some(a) = arg {
-        (inner.callback)(a)
+        (inner.5)(a);
       }
     });
-    st.pending_timer = handle.is_active().then_some(handle);
+    st.2 = handle.is_active().then_some(handle);
   }
   fn call(self: &Arc<Self>, arg: T) {
-    ret_if!(self.disposed.load(Ordering::Acquire));
+    ret_if!(self.4.load(Ordering::Acquire));
     let to_drop = {
-      let mut st = lock(&self.state);
-      if st.disposed || !self.is_live() {
+      let mut st = lock(&self.6);
+      if st.0 || !self.is_live() {
         self.dispose_locked(&mut st)
       } else {
-        let arm = match self.mode {
-          ScheduleMode::Debounce => Some((self.delay, true)),
+        let arm = match self.3 {
+          ScheduleMode::Debounce => Some((self.2, true)),
           ScheduleMode::Throttle { trailing } => {
             let now = Instant::now();
-            let rem = st.last_run.map_or(Duration::ZERO, |last| self.delay.saturating_sub(now.saturating_duration_since(last)));
+            let rem = st.4.map_or(Duration::ZERO, |last| self.2.saturating_sub(now.saturating_duration_since(last)));
             if rem.is_zero() {
-              (st.last_run, st.timer_gen) = (Some(now), st.timer_gen.wrapping_add(1));
-              let drop_items = (st.pending_timer.take(), st.pending_arg.take(), None);
+              (st.4, st.3) = (Some(now), st.3.wrapping_add(1));
+              let drop_items = (st.2.take(), st.1.take(), None);
               drop(st);
               Self::finish_drop(drop_items);
-              (self.callback)(arg);
+              (self.5)(arg);
               return;
             }
             trailing.then_some((rem, false))
           }
         };
         if let Some((delay, resched)) = arm {
-          let prev = st.pending_arg.replace(arg);
+          let prev = st.1.replace(arg);
           self.arm_timer(&mut st, delay, resched);
           (None, prev, None)
         } else {
@@ -3270,41 +2609,24 @@ impl<T: Send + 'static> ScheduledInner<T> {
   }
 }
 /// Cloneable, fiber-scoped handle returned by [`TimerService::debounce_in`] and [`TimerService::throttle_in`].
-pub struct ScheduledHandle<T> {
-  inner: Arc<ScheduledInner<T>>,
-}
+pub struct ScheduledHandle<T>(Arc<ScheduledInner<T>>);
 impl<T> Clone for ScheduledHandle<T> {
-  #[inline]
-  fn clone(&self) -> Self {
-    Self { inner: Arc::clone(&self.inner) }
-  }
+  def_fns!(#[inline] fn clone(&self) -> Self => Self(Arc::clone(&self.0)););
 }
 impl<T: Send + 'static> fmt::Debug for ScheduledHandle<T> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("ScheduledHandle").field("delay", &self.inner.delay).field("disposed", &self.is_disposed()).finish()
-  }
+  def_fns!(fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.debug_struct("ScheduledHandle").field("delay", &self.0.2).field("disposed", &self.is_disposed()).finish(););
 }
 impl<T: Send + 'static> ScheduledHandle<T> {
-  /// Triggers the debounced or throttled callback with `arg`. No-op once disposed.
-  #[inline]
-  pub fn call(&self, arg: T) {
-    self.inner.call(arg);
-  }
-  /// Cancels any pending timer, drops buffered arguments, and marks this handle disposed.
-  #[inline]
-  pub fn cancel(&self) {
-    self.inner.dispose_inner();
-  }
-  /// Alias for [`Self::cancel`].
-  #[inline]
-  pub fn dispose(&self) {
-    self.cancel();
-  }
-  /// Returns `true` if this handle or its owning fiber has been disposed.
-  #[inline]
-  pub fn is_disposed(&self) -> bool {
-    self.inner.disposed.load(Ordering::Acquire) || !self.inner.is_live()
-  }
+  def_fns!(
+    /// Triggers the debounced or throttled callback with `arg`. No-op once disposed.
+    #[inline] pub fn call(&self, arg: T) => self.0.call(arg);
+    /// Cancels any pending timer, drops buffered arguments, and marks this handle disposed.
+    #[inline] pub fn cancel(&self) => self.0.dispose_inner();
+    /// Alias for [`Self::cancel`].
+    #[inline] pub fn dispose(&self) => self.cancel();
+    /// Returns `true` if this handle or its owning fiber has been disposed.
+    #[inline] pub fn is_disposed(&self) -> bool => self.0.4.load(Ordering::Acquire) || !self.0.is_live();
+  );
 }
 macro_rules! timer_schedule_fns {
   (repeat $( $(#[$m:meta])* $name:ident ( $arg:ident : $aty:ty, [ $($fn_ty:tt)+ ], $wrap:ident ) => $spec:expr ),* $(,)?) => {
@@ -3334,11 +2656,11 @@ pub struct TimerService;
 impl TimerService {
   /// Creates a fiber-scoped debounced handle that invokes `callback` with the latest argument after `delay` of inactivity.
   pub fn debounce_in<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(&self, ctx: &Context, delay: Duration, callback: F) -> ScheduledHandle<T> {
-    ScheduledHandle { inner: ScheduledInner::new(ctx, delay, ScheduleMode::Debounce, Arc::new(callback)) }
+    ScheduledHandle(ScheduledInner::new(ctx, delay, ScheduleMode::Debounce, Arc::new(callback)))
   }
   /// Creates a fiber-scoped throttled handle that executes immediately on the leading edge and optionally runs one trailing call per `delay` window.
   pub fn throttle_in<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(&self, ctx: &Context, delay: Duration, trailing: bool, callback: F) -> ScheduledHandle<T> {
-    ScheduledHandle { inner: ScheduledInner::new(ctx, delay, ScheduleMode::Throttle { trailing }, Arc::new(callback)) }
+    ScheduledHandle(ScheduledInner::new(ctx, delay, ScheduleMode::Throttle { trailing }, Arc::new(callback)))
   }
   pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
     schedule_after_job(ctx, AfterTask::ZeroArg(TaskFuture::Infallible(Box::pin(task))), delay, None).unwrap_or(TimerHandle(None))
@@ -3389,11 +2711,16 @@ impl TimerService {
     active_count() -> usize: 0 => |s| s.sum_shards(|sh| sh.active_count.load(Ordering::Acquire)),
     jobs() -> Vec<TimerHandle>: Vec::new() => |s| Self::collect_jobs(&s, s.used_shards.load(Ordering::Acquire), s.sum_shards(|sh| sh.active_count.load(Ordering::Acquire)), |shard, out| {
       ret_if!(shard.live_slots.load(Ordering::Acquire) == 0 && !shard.has_pending_evictions());
-      shard.run_drained(Some(&s), |_, inner| { collect_active_list_into(out, &inner.slots, inner.active_head, LIST_ACTIVE, false); ((), None, None, false) });
+      if shard.has_pending_evictions() {
+        shard.run_drained(Some(&s), |_, inner| { collect_active_list_into(out, &inner.slots, inner.active_head, LIST_ACTIVE, false); ((), None, None, false) });
+      } else {
+        let inner = lock(&shard.inner);
+        collect_active_list_into(out, &inner.slots, inner.active_head, LIST_ACTIVE, false);
+      }
     }),
     jobs_in(ctx: &Context) -> Vec<TimerHandle>: Vec::new() => |s| {
       let (used, fk) = (s.used_shards.load(Ordering::Acquire), fiber_key_of(ctx.fiber(), ctx));
-      let mask = if used.is_power_of_two() { used } else { lock(&s.fiber_meta).get(&fk).map_or(0, |m| m.shard_mask.load(Ordering::Acquire)) & used };
+      let mask = if used.is_power_of_two() { used } else { lock(&s.fiber_meta).get(&fk).map_or(0, |m| m.0.load(Ordering::Acquire)) & used };
       Self::collect_jobs(&s, mask, 0, |shard, out| {
         ret_if!(shard.live_slots.load(Ordering::Acquire) == 0);
         let inner = lock(&shard.inner);
