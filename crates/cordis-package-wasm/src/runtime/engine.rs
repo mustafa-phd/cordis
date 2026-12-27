@@ -315,17 +315,13 @@ impl LivePluginInstance {
       let heap_high_water = (self.limits.max_wasi_http_host_bytes / 2).max(1);
       bail_if!(self.store.data().host_heap_used_bytes() >= heap_high_water, true);
     }
-    #[cfg(feature = "wasi-cloud")]
-    {
-      let live = self.store.data().live_wasi_cloud_handles();
-      if live > 0 {
-        #[cfg(feature = "wasi-http")]
-        bail_if!(matches!(self.bindings, LiveBindings::WasiHttpProxy(_)), true);
-        let high_water = (self.limits.max_wasi_resources / 2).max(1);
-        return live >= high_water;
-      }
+    let live_wasi = self.store.data().live_wasi_handles();
+    let high_water = (self.limits.max_wasi_resources / 2).max(1);
+    #[cfg(all(feature = "wasi-http", feature = "wasi-cloud"))]
+    if matches!(self.bindings, LiveBindings::WasiHttpProxy(_)) && self.store.data().live_wasi_cloud_handles() > 0 {
+      return true;
     }
-    false
+    live_wasi >= high_water
   }
   pub(super) fn is_idle_expired(&self, now: tokio::time::Instant) -> bool {
     self.limits.idle_ttl.is_some_and(|ttl| self.last_used_at.is_some_and(|t| now.saturating_duration_since(t) >= ttl))
@@ -377,7 +373,8 @@ impl LivePluginInstance {
 pub(super) fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits) -> Result<Store<WasmStoreState>, WasmHostError> {
   let mut store = Store::new(engine, state);
   store.limiter(|s| &mut s.limits);
-  store.call_hook(|store, _hook| {
+  #[inline]
+  fn check_pending_wasi_fuel(store: &wasmtime::StoreHookState<'_, WasmStoreState>) -> wasmtime::Result<()> {
     use wasmtime::AsContext;
     let data = store.data();
     let pending = data.pending_wasi_fuel.load(Ordering::Relaxed);
@@ -389,7 +386,8 @@ pub(super) fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &s
       return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
     }
     Ok(())
-  });
+  }
+  store.call_hook(|store, _hook| check_pending_wasi_fuel(&store));
   let hostcall_fuel_cap = limits.max_payload_bytes.saturating_add(2 * MAX_HOST_IDENT_BYTES).saturating_add(MAX_GUEST_ERROR_BYTES);
   store.set_hostcall_fuel(hostcall_fuel_cap);
   let map_inst = |e| contextualize_wasmtime_error(plugin, WasmLifecycleStage::Instantiate, None, limits, e, None);
@@ -402,6 +400,7 @@ pub(super) fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &s
   };
   store.fuel_async_yield_interval(yield_iv).map_err(map_inst)?;
   store.epoch_deadline_callback(|s| {
+    check_pending_wasi_fuel(&s)?;
     let data = s.data();
     bail_if!(!data.ignore_abort && data.aborted.as_ref().is_some_and(|a| a.load(Ordering::Acquire)), Ok(UpdateDeadline::Interrupt));
     let d = data.deadline_tick;
@@ -622,6 +621,18 @@ impl InstanceFactory {
                 );
               }
             }
+            {
+              let (live, high_water) = (store.data().live_wasi_handles(), (spec.limits.max_wasi_resources / 2).max(1));
+              if live >= high_water {
+                return Err(
+                  WasmHostError::GuestError(format!(
+                    "plugin apply() retained {live} live WASI handles, reaching high-water mark ({high_water} of {} max_wasi_resources)",
+                    spec.limits.max_wasi_resources
+                  ))
+                  .with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)),
+                );
+              }
+            }
           }
           Ok(Ok(Err(msg))) => {
             store.data_mut().flush_stdio();
@@ -643,6 +654,16 @@ impl InstanceFactory {
       LiveBindings::WasiHttpProxy(_) => {
         store.data_mut().flush_stdio();
         store.data_mut().reset_transient_wasi_state();
+        let (live, high_water) = (store.data().live_wasi_handles(), (spec.limits.max_wasi_resources / 2).max(1));
+        if live >= high_water {
+          return Err(
+            WasmHostError::GuestError(format!(
+              "WASI HTTP proxy instantiation retained {live} live WASI handles, reaching high-water mark ({high_water} of {} max_wasi_resources)",
+              spec.limits.max_wasi_resources
+            ))
+            .with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate)),
+          );
+        }
       }
     }
     Ok(LivePluginInstance {

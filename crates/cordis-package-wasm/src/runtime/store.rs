@@ -312,10 +312,12 @@ impl WasiDnsPolicy {
   }
 }
 #[derive(Default)]
-pub(super) struct WasiSocketResourceTracker {
+pub(super) struct WasiTransientResourceTracker {
   pollables: HashSet<u32>,
-  tcp_in_streams: HashSet<u32>,
-  tcp_out_streams: HashSet<u32>,
+  io_errors: HashSet<u32>,
+  dir_streams: HashSet<u32>,
+  input_streams: HashSet<u32>,
+  output_streams: HashSet<u32>,
   udp_in_streams: HashSet<u32>,
   udp_out_streams: HashSet<u32>,
   dns_streams: HashSet<u32>,
@@ -323,7 +325,7 @@ pub(super) struct WasiSocketResourceTracker {
   udp_sockets: HashSet<u32>,
   active: bool,
 }
-impl WasiSocketResourceTracker {
+impl WasiTransientResourceTracker {
   #[inline]
   pub(super) fn is_active(&self) -> bool {
     self.active
@@ -338,35 +340,55 @@ impl WasiSocketResourceTracker {
     when!(!self.pollables.is_empty() => { self.pollables.remove(&rep); });
   }
   #[inline]
+  pub(super) fn track_io_error(&mut self, rep: u32) {
+    self.io_errors.insert(rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn untrack_io_error(&mut self, rep: u32) {
+    when!(!self.io_errors.is_empty() => { self.io_errors.remove(&rep); });
+  }
+  #[inline]
+  pub(super) fn track_dir_stream(&mut self, rep: u32) {
+    self.dir_streams.insert(rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn untrack_dir_stream(&mut self, rep: u32) {
+    when!(!self.dir_streams.is_empty() => { self.dir_streams.remove(&rep); });
+  }
+  #[inline]
+  pub(super) fn track_input_stream(&mut self, rep: u32) {
+    self.input_streams.insert(rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn untrack_input_stream(&mut self, rep: u32) {
+    when!(!self.input_streams.is_empty() => { self.input_streams.remove(&rep); });
+  }
+  #[inline]
+  pub(super) fn track_output_stream(&mut self, rep: u32) {
+    self.output_streams.insert(rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn untrack_output_stream(&mut self, rep: u32) {
+    when!(!self.output_streams.is_empty() => { self.output_streams.remove(&rep); });
+  }
+  #[inline]
   pub(super) fn track_tcp(&mut self, rep: u32) {
     self.tcp_sockets.insert(rep);
     self.active = true;
   }
   #[inline]
   pub(super) fn untrack_tcp(&mut self, rep: u32) {
-    self.tcp_sockets.remove(&rep);
+    when!(!self.tcp_sockets.is_empty() => { self.tcp_sockets.remove(&rep); });
   }
   #[inline]
   pub(super) fn track_tcp_streams(&mut self, in_rep: u32, out_rep: u32) {
-    self.tcp_in_streams.insert(in_rep);
-    self.tcp_out_streams.insert(out_rep);
+    self.input_streams.insert(in_rep);
+    self.output_streams.insert(out_rep);
     self.active = true;
-  }
-  #[inline]
-  pub(super) fn is_tcp_input_stream(&self, rep: u32) -> bool {
-    !self.tcp_in_streams.is_empty() && self.tcp_in_streams.contains(&rep)
-  }
-  #[inline]
-  pub(super) fn is_tcp_output_stream(&self, rep: u32) -> bool {
-    !self.tcp_out_streams.is_empty() && self.tcp_out_streams.contains(&rep)
-  }
-  #[inline]
-  pub(super) fn untrack_tcp_in(&mut self, rep: u32) {
-    when!(!self.tcp_in_streams.is_empty() => { self.tcp_in_streams.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn untrack_tcp_out(&mut self, rep: u32) {
-    when!(!self.tcp_out_streams.is_empty() => { self.tcp_out_streams.remove(&rep); });
   }
   #[inline]
   pub(super) fn track_udp(&mut self, rep: u32) {
@@ -375,7 +397,7 @@ impl WasiSocketResourceTracker {
   }
   #[inline]
   pub(super) fn untrack_udp(&mut self, rep: u32) {
-    self.udp_sockets.remove(&rep);
+    when!(!self.udp_sockets.is_empty() => { self.udp_sockets.remove(&rep); });
   }
   #[inline]
   pub(super) fn track_udp_streams(&mut self, in_rep: u32, out_rep: u32) {
@@ -385,11 +407,11 @@ impl WasiSocketResourceTracker {
   }
   #[inline]
   pub(super) fn untrack_udp_in(&mut self, rep: u32) {
-    self.udp_in_streams.remove(&rep);
+    when!(!self.udp_in_streams.is_empty() => { self.udp_in_streams.remove(&rep); });
   }
   #[inline]
   pub(super) fn untrack_udp_out(&mut self, rep: u32) {
-    self.udp_out_streams.remove(&rep);
+    when!(!self.udp_out_streams.is_empty() => { self.udp_out_streams.remove(&rep); });
   }
   #[inline]
   pub(super) fn track_dns(&mut self, rep: u32) {
@@ -398,30 +420,40 @@ impl WasiSocketResourceTracker {
   }
   #[inline]
   pub(super) fn untrack_dns(&mut self, rep: u32) {
-    self.dns_streams.remove(&rep);
+    when!(!self.dns_streams.is_empty() => { self.dns_streams.remove(&rep); });
   }
-  pub(super) fn reset(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
+  pub(super) fn reset_pollables(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
     use wasmtime::component::Resource;
-    use wasmtime_wasi::p2::bindings::{io, sockets};
+    use wasmtime_wasi::p2::bindings::io;
+    for rep in self.pollables.drain() {
+      let res = table.delete(Resource::<io::poll::Pollable>::new_own(rep));
+      debug_assert!(!matches!(res, Err(wasmtime_wasi::ResourceTableError::HasChildren)), "WASI pollable {rep} still had active children during reset");
+    }
+  }
+  pub(super) fn reset_remaining(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
+    use wasmtime::component::Resource;
+    use wasmtime_wasi::p2::bindings::{filesystem, io, sockets};
     macro_rules! drain_delete {
       ($set:expr, $ty:ty) => {
         for rep in $set.drain() {
           let res = table.delete(Resource::<$ty>::new_own(rep));
-          debug_assert!(!matches!(res, Err(wasmtime_wasi::ResourceTableError::HasChildren)), "WASI socket resource {rep} still had active children during reset");
+          debug_assert!(!matches!(res, Err(wasmtime_wasi::ResourceTableError::HasChildren)), "WASI transient resource {rep} still had active children during reset");
         }
       };
     }
-    // Tear down in strict child-before-parent topological order:
-    // 1. Pollables subscribed to streams, sockets, or DNS resolve streams.
-    drain_delete!(self.pollables, io::poll::Pollable);
-    // 2. Child streams derived from TCP/UDP sockets and DNS lookups.
-    drain_delete!(self.tcp_in_streams, io::streams::InputStream);
-    drain_delete!(self.tcp_out_streams, io::streams::OutputStream);
+    // Tear down remaining transient handles in strict child-before-parent topological order
+    // (pollables were already deleted in `reset_pollables` before WASI HTTP reset):
+    // 1. Leaf errors and directory entry streams.
+    drain_delete!(self.io_errors, io::error::Error);
+    drain_delete!(self.dir_streams, filesystem::types::DirectoryEntryStream);
+    // 2. Child streams derived from filesystem descriptors, TCP/UDP sockets, and DNS lookups.
+    drain_delete!(self.input_streams, io::streams::InputStream);
+    drain_delete!(self.output_streams, io::streams::OutputStream);
     drain_delete!(self.udp_in_streams, sockets::udp::IncomingDatagramStream);
     drain_delete!(self.udp_out_streams, sockets::udp::OutgoingDatagramStream);
     drain_delete!(self.dns_streams, sockets::ip_name_lookup::ResolveAddressStream);
-    // 3. Parent sockets. (`Network` handles from `instance-network` are intentionally preserved because
-    //    guests such as Rust `std` on `wasm32-wasip2` cache the singleton handle across pooled invocations.)
+    // 3. Parent sockets. (Cacheable `Network`, stdio, terminal, and `Descriptor` handles are
+    //    intentionally preserved across pooled invocations and bounded by the high-water mark.)
     drain_delete!(self.tcp_sockets, sockets::tcp::TcpSocket);
     drain_delete!(self.udp_sockets, sockets::udp::UdpSocket);
     self.active = false;
@@ -430,7 +462,7 @@ impl WasiSocketResourceTracker {
 def_struct! {
   pub struct WasmStoreState {
     pub(super) limits: TrackingStoreLimits, pub(super) wasi_ctx: wasmtime_wasi::WasiCtx, pub(super) wasi_table: wasmtime_wasi::ResourceTable,
-    pub(super) wasi_dns_policy: WasiDnsPolicy, pub(super) has_bind_addrs: bool, pub(super) allow_outbound_udp: bool, pub(super) wasi_socket_resources: WasiSocketResourceTracker,
+    pub(super) wasi_dns_policy: WasiDnsPolicy, pub(super) has_bind_addrs: bool, pub(super) allow_outbound_udp: bool, pub(super) wasi_transient_resources: WasiTransientResourceTracker,
     #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))] pub(super) host_heap_budget: HostHeapBudget,
     #[cfg(feature = "wasi-http")] pub(super) wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-http")] pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker, #[cfg(feature = "wasi-cloud")] pub(super) wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker, #[cfg(feature = "wasi-cloud")] pub(super) kv_store: Option<crate::stores::KvStore>, #[cfg(feature = "wasi-cloud")] pub(super) variables_store: Option<crate::stores::VariablesStore>, pub(super) stdout_stream: BoundedStdioStream, pub(super) stderr_stream: BoundedStdioStream, pub(super) stdio_enabled: bool, pub(super) max_stdio_line_bytes: usize, pub(super) max_stdio_buffer_bytes: usize,
     pub(super) max_payload_bytes: usize, pub(super) max_host_calls: Option<u32>, pub(super) host_call_fuel_cost: u64, pub(super) log_sink: Option<WasmLogSink>, pub(super) ctx: Context,
@@ -556,7 +588,7 @@ impl WasmStoreState {
       wasi_dns_policy,
       has_bind_addrs,
       allow_outbound_udp,
-      wasi_socket_resources: WasiSocketResourceTracker::default(),
+      wasi_transient_resources: WasiTransientResourceTracker::default(),
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),
       #[cfg(feature = "wasi-http")]
@@ -638,10 +670,16 @@ impl WasmStoreState {
   pub(super) fn live_wasi_cloud_handles(&self) -> usize {
     self.wasi_cloud_resources.live_handles()
   }
+  #[inline]
+  pub(super) fn live_wasi_handles(&self) -> usize {
+    self.wasi_table.len()
+  }
   pub(super) fn reset_transient_wasi_state(&mut self) {
+    let transient_active = self.wasi_transient_resources.is_active();
+    when!(transient_active => self.wasi_transient_resources.reset_pollables(&mut self.wasi_table));
     #[cfg(feature = "wasi-http")]
     self.reset_wasi_http_state();
-    when!(self.wasi_socket_resources.is_active() => self.wasi_socket_resources.reset(&mut self.wasi_table));
+    when!(transient_active => self.wasi_transient_resources.reset_remaining(&mut self.wasi_table));
   }
   methods! {
     pub fn ctx(&self) -> &Context => &self.ctx;
@@ -833,6 +871,7 @@ impl WasmStoreState {
 }
 #[inline]
 pub(super) fn reconcile_wasi_fuel(store: &mut StoreContextMut<'_, WasmStoreState>) -> wasmtime::Result<()> {
+  bail_if!(store.data().pending_wasi_fuel.load(Ordering::Relaxed) == 0, Ok(()));
   let pending = store.data().pending_wasi_fuel.swap(0, Ordering::Relaxed);
   bail_if!(pending == 0, Ok(()));
   let has_budget = store.data().invocation_fuel_budget.is_some();

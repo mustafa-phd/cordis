@@ -880,7 +880,8 @@ async fn wasi_http_task_tracker_reset_preserves_reused_dyn_pollable_rep() {
   let (loader, ctx) = (outbound_loader(WasmResourceLimits { max_concurrent_instances: Some(1), ..Default::default() }, [format!("http://{authority}")]), Context::new());
   let (fiber, handle) = mount_loaded(&ctx, &loader, "pollable-reuse", wasm).await.expect("mount pollable-reuse");
   assert_eq!(handle.call_service_bytes("s", "setup", b"").await.expect("setup"), b"setup-ok");
-  assert_eq!(handle.call_service_bytes("s", "verify", b"").await.expect("reused DynPollable rep must survive WasiHttpTaskTracker::reset"), b"intact");
+  let verify_err = handle.call_service_bytes("s", "verify", b"").await.expect_err("transient monotonic-clock pollable must be reclaimed on checkin");
+  assert!(verify_err.to_string().contains("resource not present"), "expected reclaimed pollable error, got: {verify_err}");
   let _ = rel_tx.send(());
   fiber.dispose().await.expect("dispose pollable-reuse");
   server_task.abort();
@@ -997,7 +998,8 @@ async fn wasi_http_reset_cascades_leaked_stream_child_pollables() {
   for i in 0..INVOCATIONS {
     assert_eq!(handle.call_service_bytes("s", "leak", b"").await.unwrap_or_else(|e| panic!("invocation {i}/{INVOCATIONS} failed (table or stream leak): {e}")), b"leak-ok");
   }
-  assert_eq!(handle.call_service_bytes("s", "verify", b"").await.expect("unrelated persistent pollable must remain intact"), b"intact");
+  let verify_err = handle.call_service_bytes("s", "verify", b"").await.expect_err("transient monotonic-clock pollable must be reclaimed on checkin");
+  assert!(verify_err.to_string().contains("resource not present"), "expected reclaimed pollable error, got: {verify_err}");
   tokio::time::timeout(Duration::from_secs(5), cancel_rx.wait_for(|&c| c >= INVOCATIONS))
     .await
     .expect("all leaked upstream ResponseBody streams must be cancelled on reset")
@@ -3344,4 +3346,149 @@ cordis_package_sdk::export_http_handler!(TrailersHandler);
   assert!(std::str::from_utf8(&r6.body).unwrap().contains("invalid outgoing HTTP scheme"));
 
   fiber.dispose().await.expect("dispose sdk-trailers");
+}
+
+#[tokio::test]
+async fn wasi_http_borrowed_error_code_bounds_control_bytes_fuel_and_heap_budget() {
+  let ctx = Context::new();
+  // 1. Oversized control-byte InternalError(Some("\x01" * 10_000)) on both buffered & streaming paths:
+  //    must be bounded to <= 4 KiB without 6x expansion or panic.
+  let ctrl_err_wasm = compile_wasi_http_component(
+    "ctrl-err-code",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 65536,
+      imports: &["outparam-set"],
+      body: r#"
+        (local $i i32)
+        (loop $fill
+          (i32.store8 (i32.add (i32.const 8192) (local.get $i)) (i32.const 1))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $fill (i32.lt_u (local.get $i) (i32.const 10000)))
+        )
+        (call $outparam-set (local.get $out) (i32.const 1) (i32.const 38) (i32.const 1) (i64.const 8192) (i32.const 10000) (i32.const 0) (i32.const 0) (i32.const 0))
+      "#,
+      ..Default::default()
+    },
+  );
+  let loader = permissive_loader(WasmResourceLimits::default());
+  let (f1, h1) = mount_loaded(&ctx, &loader, "ctrl-err-code", ctrl_err_wasm.clone()).await.expect("mount ctrl-err-code");
+
+  let buf_err = h1.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("buffered InternalError must fail");
+  let buf_msg = buf_err.to_string();
+  assert!(buf_msg.contains("wasi:http response error: InternalError("), "unexpected buffered error: {buf_msg}");
+  assert!(buf_msg.len() <= 4096 + 256, "buffered error message must stay bounded to ~4 KiB, got {} bytes", buf_msg.len());
+
+  let stream_err = h1.handle_wasi_http_request_streaming(wasi_empty_streaming_get("/", 1024)).await.err().expect("streaming InternalError must fail");
+  let stream_msg = stream_err.to_string();
+  assert!(stream_msg.contains("wasi:http response error: InternalError("), "unexpected streaming error: {stream_msg}");
+  assert!(stream_msg.len() <= 4096 + 256, "streaming error message must stay bounded to ~4 KiB, got {} bytes", stream_msg.len());
+  f1.dispose().await.expect("dispose ctrl-err-code");
+
+  // 2. Host-call budget exhausted BEFORE lifting ErrorCode string.
+  let tight_loader = permissive_loader(WasmResourceLimits { max_host_calls: Some(0), ..Default::default() });
+  let (f2, h2) = mount_loaded(&ctx, &tight_loader, "ctrl-err-hc", ctrl_err_wasm).await.expect("mount ctrl-err-hc");
+  let hc_err = h2.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("zero host calls must trap before lifting ErrorCode").to_string();
+  assert!(hc_err.contains("host call limit"), "expected host call limit trap, got: {hc_err}");
+  f2.dispose().await.expect("dispose ctrl-err-hc");
+
+  // 3. Exhausted HostHeapBudget traps on response-outparam.set(Err(...)) on both buffered and streaming paths.
+  let heap_err_wasm = compile_wasi_http_component(
+    "heap-err-code",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 65536,
+      data: r#"(data (i32.const 1024) "x-pad")"#,
+      imports: &["fields-new", "fields-append", "outparam-set"],
+      body: r#"
+        (local $f i32) (local $i i32)
+        (loop $fill
+          (i32.store8 (i32.add (i32.const 8192) (local.get $i)) (i32.const 65))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $fill (i32.lt_u (local.get $i) (i32.const 4000)))
+        )
+        (local.set $f (call $fields-new))
+        ;; Reserve ~4000 bytes in HostHeapBudget so little remains for the 4 KiB error message.
+        (call $fields-append (local.get $f) (i32.const 1024) (i32.const 5) (i32.const 8192) (i32.const 3500) (i32.const 2048))
+        (call $outparam-set (local.get $out) (i32.const 1) (i32.const 38) (i32.const 1) (i64.const 8192) (i32.const 3500) (i32.const 0) (i32.const 0) (i32.const 0))
+      "#,
+      ..Default::default()
+    },
+  );
+  let heap_loader = permissive_loader(WasmResourceLimits { max_wasi_http_host_bytes: 5000, ..Default::default() });
+  let (f3, h3) = mount_loaded(&ctx, &heap_loader, "heap-err-code", heap_err_wasm).await.expect("mount heap-err-code");
+
+  let buf_heap_err = h3.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("buffered heap budget must trap").to_string();
+  assert!(buf_heap_err.contains("WASI HTTP host heap budget exceeded"), "expected heap budget trap (buffered), got: {buf_heap_err}");
+
+  let stream_heap_err = h3.handle_wasi_http_request_streaming(wasi_empty_streaming_get("/", 1024)).await.err().expect("streaming heap budget must trap").to_string();
+  assert!(stream_heap_err.contains("WASI HTTP host heap budget exceeded"), "expected heap budget trap (streaming), got: {stream_heap_err}");
+  f3.dispose().await.expect("dispose heap-err-code");
+}
+
+#[tokio::test]
+async fn wasi_http_streaming_reconciles_pending_wasi_fuel_and_reports_exact_usage() {
+  let ctx = Context::new();
+  // Streaming HTTP handler that calls monotonic-clock.now (burning host_call_fuel_cost),
+  // runs a WASM loop, and writes a streaming response.
+  let fuel_stream_wasm = compile_wasi_http_component(
+    "stream-wasi-fuel",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      mono_clock: true,
+      data: r#"(data (i32.const 1024) "ok")"#,
+      imports: &["fields-new", "resp-new", "resp-body", "body-write", "stream-write", "stream-drop", "body-finish", "outparam-set", "clock-sub"],
+      body: r#"
+        (local $resp i32) (local $body i32) (local $stream i32) (local $i i32)
+        (drop (call $clock-sub (i64.const 0)))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $body) (i32.const 2048))
+        (local.set $stream (i32.load (i32.const 2052)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (call $stream-write (local.get $stream) (i32.const 1024) (i32.const 2) (i32.const 2048))
+        (call $stream-drop (local.get $stream))
+        (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))
+        ;; Burn additional WASM fuel AFTER response headers/body are already sent so completion reconciliation catches it.
+        (loop $burn (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $burn (i32.lt_u (local.get $i) (i32.const 12000))))
+      "#,
+      ..Default::default()
+    },
+  );
+  // 8 host calls * 10_000 = 80_000 + ~40_000 WASM loop > 100_000 budget -> must trap with OutOfFuel.
+  let observer = WasmPluginObserver::new();
+  let loader = permissive_loader(WasmResourceLimits { initial_fuel: Some(100_000), host_call_fuel_cost: Some(10_000), epoch_deadline: None, epoch_tick_interval: None, ..Default::default() });
+  let compiled = compile_bytes(&loader, "stream-wasi-fuel", fuel_stream_wasm, CompileOptions::default()).await.unwrap();
+  let comp = loader.into_component(compiled, ComponentOptions::new().with_observer(observer.clone())).unwrap();
+  let fiber = ctx.use_component(comp).unwrap();
+  fiber.await_active().await.unwrap();
+  let handle = observer.latest_handle().unwrap();
+
+  let stream_res = handle.handle_wasi_http_request_streaming(wasi_empty_streaming_get("/", 1024)).await;
+  match stream_res {
+    Err(err) => assert_eq!(err.trap_kind(), Some(&WasmTrapKind::OutOfFuel { budget: Some(100_000) }), "expected OutOfFuel, got: {err}"),
+    Ok(mut resp) => {
+      // Headers may have been flushed before the post-body burn loop trapped; draining the stream
+      // completes the background task and records the reconciled OutOfFuel telemetry.
+      let mut saw_err = false;
+      while let Some(chunk) = futures_util::StreamExt::next(&mut resp.body).await {
+        if chunk.is_err() {
+          saw_err = true;
+          break;
+        }
+      }
+      // Wait briefly for the spawned task's drop guard to record metrics.
+      for _ in 0..50 {
+        if observer.last_fuel_consumed() == 100_000 {
+          break;
+        }
+        tokio::task::yield_now().await;
+      }
+      assert!(saw_err || observer.last_fuel_consumed() == 100_000, "expected OutOfFuel on streaming completion, fuel={}", observer.last_fuel_consumed());
+    }
+  }
+  assert_eq!(observer.last_fuel_consumed(), 100_000);
+  fiber.dispose().await.expect("dispose stream-wasi-fuel");
 }
