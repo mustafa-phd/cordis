@@ -1,9 +1,9 @@
 use std::sync::{Arc, Weak};
 
 use cordis_core::Context;
-use cordis_server::{HttpError, RouteOptions, Server, ServerConfig, ServerError, ServerErrorEvent, ServerIntercept};
+use cordis_server::{ErrorFormat, HttpError, RouteOptions, Server, ServerConfig, ServerError, ServerErrorEvent, ServerIntercept};
 
-use crate::common::{TraceLog, dispose, get_sync, in_mem, inject_get, inject_req, on_cascade};
+use crate::common::{TraceLog, decode_error_fields, dispose, expected_error_ct, get_sync, in_mem, inject_get, inject_req, on_cascade};
 
 fn err_status(err: &ServerError) -> u16 {
   match err {
@@ -96,7 +96,7 @@ async fn scoped_error_hooks_isolate_sibling_groups_across_errors_panics_timeouts
   // Segment-boundary isolation: /apiv2 and /app-extra must not match /api or /app
   for path in ["/apiv2/missing", "/app-extra/missing", "/other"] {
     let (st, hdrs, _) = inject_get(&server, path).await;
-    assert_eq!((st, hdrs.get("x-err-scope"), hdrs.get("content-type")), (404, None, Some("application/json")), "{path}");
+    assert_eq!((st, hdrs.get("x-err-scope"), hdrs.get("content-type")), (404, None, Some(expected_error_ct(ErrorFormat::Legacy))), "{path}");
   }
 
   dispose(&ctx).await;
@@ -183,12 +183,12 @@ async fn scoped_error_hooks_cascade_longest_prefix_first_bubble_transform_and_ov
     }
   });
 
-  // 1. Bubbling + error transformation from /api/v2 -> /api -> root-scoped -> global -> event -> default JSON
+  // 1. Bubbling + error transformation from /api/v2 -> /api -> root-scoped -> global -> event -> default error
   trace.clear();
   let (st, hdrs, body) = inject_get(&server, "/api/v2/bubble").await;
-  let body_str = String::from_utf8(body).unwrap();
-  assert_eq!((st, hdrs.get("content-type")), (502, Some("application/json")));
-  assert!(body_str.contains("api-escalated") && body_str.contains("API_ESC"), "body={body_str}");
+  let (err_st, err_msg, err_code) = decode_error_fields(ErrorFormat::Legacy, &body);
+  assert_eq!((st, hdrs.get("content-type")), (502, Some(expected_error_ct(ErrorFormat::Legacy))));
+  assert_eq!((err_st, err_msg.as_str(), err_code.as_deref()), (502, "api-escalated", Some("API_ESC")));
   assert_eq!(trace.snapshot(), vec!["v2:400:V2_RAW", "api:422:V2_MAPPED", "root-scoped:502:API_ESC", "global:502:API_ESC", "event:502:API_ESC"]);
 
   // 2. Override / recovery short-circuits parent scoped, root scoped, global, and event
@@ -232,13 +232,13 @@ async fn scoped_error_hooks_compose_server_intercept_and_clean_up_on_disposal() 
   // Non-intercepted /api/err must NOT match /tenant/api scoped hook
   get_sync(&server, &ctx, "/api/err", |_, _| Err(ServerError::bad_request("plain-api-fail")));
   let (st, hdrs, _) = inject_get(&server, "/api/err").await;
-  assert_eq!((st, hdrs.get("content-type")), (400, Some("application/json")));
+  assert_eq!((st, hdrs.get("content-type")), (400, Some(expected_error_ct(ErrorFormat::Legacy))));
 
   // Explicit handle disposal removes the hook and drops captured state with no leaks
   handle.dispose();
   assert!(weak_handle.upgrade().is_none(), "disposed scoped error hook closure must be dropped immediately");
   let (st, hdrs, _) = inject_get(&server, "/tenant/api/err").await;
-  assert_eq!((st, hdrs.get("content-type")), (400, Some("application/json")));
+  assert_eq!((st, hdrs.get("content-type")), (400, Some(expected_error_ct(ErrorFormat::Legacy))));
 
   // Context disposal cleanup + interaction with global error hook flag
   let global_handle = server
@@ -273,7 +273,7 @@ async fn scoped_error_hooks_compose_server_intercept_and_clean_up_on_disposal() 
   dispose(&plugin_ctx).await;
   assert!(weak_plugin.upgrade().is_none(), "context-disposed scoped error hook closure must be dropped");
   let (st, hdrs, _) = inject_get(&server, "/plugin/missing").await;
-  assert_eq!((st, hdrs.get("content-type")), (404, Some("application/json")));
+  assert_eq!((st, hdrs.get("content-type")), (404, Some(expected_error_ct(ErrorFormat::Legacy))));
 
   // Server::close clears remaining scoped error hooks without leaking
   let tok_close = Arc::new(());

@@ -106,13 +106,13 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   assert_internal_err(SseEvent::new().event("bad\nname"), "SSE");
 
   let pan = send_get(&server, "/panic").await;
-  let pan_body = pan.text();
+  let (_, pan_msg, pan_code) = crate::common::decode_error_fields(ErrorFormat::ProblemDetails, pan.body());
   assert!(
     pan.status == 500
-      && pan.header("content-type").as_deref() == Some("application/problem+json")
-      && pan_body.contains("Internal Server Error")
-      && pan_body.contains("INTERNAL_ERROR")
-      && !pan_body.contains("boom")
+      && pan.header("content-type").as_deref() == Some(crate::common::expected_error_ct(ErrorFormat::ProblemDetails))
+      && pan_msg.contains("Internal Server Error")
+      && pan_code.as_deref() == Some("INTERNAL_ERROR")
+      && !pan_msg.contains("boom")
   );
   assert!(is_fresh(&hdrs(&[("if-none-match", "W/\"abc\"")]), Some("\"abc\""), None));
   assert_eq!(format_http_date(0).as_deref(), Some("Thu, 01 Jan 1970 00:00:00 GMT"));
@@ -2891,5 +2891,181 @@ async fn live_http11_normal_stream_without_trailers_remains_unaffected() {
   assert!(body.ends_with(b"0\r\n\r\n"), "expected standard chunked terminator: {:?}", String::from_utf8_lossy(&body));
   let wire_str = String::from_utf8_lossy(&body);
   assert!(wire_str.contains("part1-") && wire_str.contains("part2"), "missing body chunks: {wire_str:?}");
+  dispose(&ctx).await;
+}
+
+fn attach_stale_trailers(res: &cordis_server::Response) {
+  let slot = cordis_server::ResponseTrailers::new();
+  let mut h = Headers::new();
+  h.append("x-stale-trailer", "should-not-appear");
+  slot.set(h);
+  let body = Box::pin(stream::iter([Ok::<_, ServerError>(Bytes::from_static(b"stale-stream"))]));
+  res.status(200).stream_with_trailers(body, slot);
+}
+
+fn register_trailer_edge_routes(server: &Server, ctx: &Context) {
+  get_sync(server, ctx, "/trailers-head", |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let mut h = Headers::new();
+    h.append("x-checksum", "sha256=head");
+    slot.set(h);
+    let body = Box::pin(stream::iter([Ok::<_, ServerError>(Bytes::from_static(b"head-body"))]));
+    res.status(200).set_header("x-route", "trailers-head").stream_with_trailers(body, slot);
+    Ok(())
+  });
+  get_sync(server, ctx, "/trailers-204", |_, res| {
+    attach_stale_trailers(&res);
+    res.status(204);
+    Ok(())
+  });
+  get_sync(server, ctx, "/trailers-304", |_, res| {
+    attach_stale_trailers(&res);
+    res.status(304).set_header("etag", "\"v1\"");
+    Ok(())
+  });
+  get_sync(server, ctx, "/override-text", |_, res| {
+    attach_stale_trailers(&res);
+    res.text("replaced-text");
+    Ok(())
+  });
+  get_sync(server, ctx, "/override-bytes", |_, res| {
+    attach_stale_trailers(&res);
+    res.bytes(Bytes::from_static(b"replaced-bytes"));
+    Ok(())
+  });
+  get_sync(server, ctx, "/override-native-bytes", |_, res| {
+    attach_stale_trailers(&res);
+    res.native_bytes(NativeBytes::from_static(b"replaced-native"));
+    Ok(())
+  });
+  #[cfg(feature = "json")]
+  get_sync(server, ctx, "/override-json", |_, res| {
+    attach_stale_trailers(&res);
+    res.json(&serde_json::json!({ "ok": true }))?;
+    Ok(())
+  });
+  get_sync(server, ctx, "/override-stream", |_, res| {
+    attach_stale_trailers(&res);
+    res.stream(Box::pin(stream::iter([Ok::<_, ServerError>(Bytes::from_static(b"replaced-stream"))])));
+    Ok(())
+  });
+  get_sync(server, ctx, "/override-no-content", |_, res| {
+    attach_stale_trailers(&res);
+    res.no_content();
+    Ok(())
+  });
+  get_sync(server, ctx, "/override-redirect", |_, res| {
+    attach_stale_trailers(&res);
+    res.redirect("/target")?;
+    Ok(())
+  });
+}
+
+#[tokio::test]
+async fn trailers_head_bodyless_and_body_replacement_work_across_inject_http10_and_http11() {
+  let (ctx, server) = start_no_comp().await;
+  register_trailer_edge_routes(&server, &ctx);
+
+  // 1. Server::inject assertions: HEAD clears trailers & body, body replacements clear stale trailers.
+  let head_inj = inject_raw(&server, "HEAD", "/trailers-head", &[]).await;
+  assert_eq!((head_inj.status, head_inj.headers.get("x-route")), (200, Some("trailers-head")));
+  assert!(head_inj.trailers.is_none(), "HEAD must clear ResponseTrailers");
+  assert!(matches!(head_inj.body, FinalizedBody::Head { .. }));
+  assert!(head_inj.body.into_bytes().await.unwrap().is_empty());
+
+  let override_cases: &[(&str, u16, &[u8])] = &[
+    ("/override-text", 200, b"replaced-text"),
+    ("/override-bytes", 200, b"replaced-bytes"),
+    ("/override-native-bytes", 200, b"replaced-native"),
+    #[cfg(feature = "json")]
+    ("/override-json", 200, br#"{"ok":true}"#),
+    ("/override-stream", 200, b"replaced-stream"),
+    ("/override-no-content", 204, b""),
+    ("/override-redirect", 303, b""),
+  ];
+  for &(path, exp_status, exp_body) in override_cases {
+    let inj = inject_raw(&server, "GET", path, &[]).await;
+    assert_eq!(inj.status, exp_status, "inject status for {path}");
+    assert!(inj.trailers.is_none(), "stale trailers not cleared for {path}");
+    assert_eq!(inj.body.into_bytes().await.unwrap().as_ref(), exp_body, "inject body for {path}");
+  }
+
+  // 2. Live HTTP/1.0 and HTTP/1.1 assertions: HEAD, 204, 304, and body replacements never return 501 or emit stale trailers.
+  for proto in ["HTTP/1.0", "HTTP/1.1"] {
+    let close_hdr = if proto == "HTTP/1.1" { "Connection: close\r\n" } else { "" };
+
+    let req_head = format!("HEAD /trailers-head {proto}\r\nHost: 127.0.0.1:{}\r\n{close_hdr}\r\n", server.port());
+    let (head, body) = read_raw_response_eof(&server, req_head.as_bytes()).await;
+    assert!(head.contains(" 200 OK\r\n"), "{proto} HEAD expected 200: {head:?}");
+    assert!(body.is_empty(), "{proto} HEAD expected empty body, got: {body:?}");
+
+    for (path, status_line) in [("/trailers-204", " 204 No Content\r\n"), ("/trailers-304", " 304 Not Modified\r\n")] {
+      let req = format!("GET {path} {proto}\r\nHost: 127.0.0.1:{}\r\n{close_hdr}\r\n", server.port());
+      let (head, body) = read_raw_response_eof(&server, req.as_bytes()).await;
+      assert!(head.contains(status_line), "{proto} {path} expected {status_line:?}: {head:?}");
+      assert!(!head.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{proto} {path} must not be chunked: {head:?}");
+      assert!(body.is_empty(), "{proto} {path} expected empty body, got: {body:?}");
+    }
+
+    for &(path, exp_status, exp_body) in override_cases {
+      let req = format!("GET {path} {proto}\r\nHost: 127.0.0.1:{}\r\n{close_hdr}\r\n", server.port());
+      let (head, body) = read_raw_response_eof(&server, req.as_bytes()).await;
+      assert!(head.contains(&format!(" {exp_status} ")), "{proto} {path} expected {exp_status}: {head:?}");
+      let wire = String::from_utf8_lossy(&body);
+      assert!(!wire.contains("x-stale-trailer"), "{proto} {path} leaked stale trailer: {wire:?}");
+      if path != "/override-stream" {
+        assert!(!head.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{proto} {path} should not use chunked trailer framing: {head:?}");
+        assert_eq!(body.as_slice(), exp_body, "{proto} {path} body mismatch");
+      } else if proto == "HTTP/1.0" {
+        assert_eq!(body.as_slice(), exp_body, "HTTP/1.0 stream body mismatch");
+      } else {
+        assert!(wire.contains("replaced-stream") && body.ends_with(b"0\r\n\r\n"), "HTTP/1.1 stream body mismatch: {wire:?}");
+      }
+    }
+  }
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn live_http2_trailers_head_bodyless_and_body_replacement_succeed_without_501() {
+  let (ctx, server, cert_pem) = start_h2_server(|cfg| cfg.compression = CompressionConfig::disabled()).await;
+  register_trailer_edge_routes(&server, &ctx);
+
+  let port = server.port();
+  let cases: Vec<(&'static str, &'static str, u16, &'static [u8])> = vec![
+    ("HEAD", "/trailers-head", 200, b""),
+    ("GET", "/trailers-204", 204, b""),
+    ("GET", "/trailers-304", 304, b""),
+    ("GET", "/override-text", 200, b"replaced-text"),
+    ("GET", "/override-bytes", 200, b"replaced-bytes"),
+    ("GET", "/override-native-bytes", 200, b"replaced-native"),
+    #[cfg(feature = "json")]
+    ("GET", "/override-json", 200, br#"{"ok":true}"#),
+    ("GET", "/override-stream", 200, b"replaced-stream"),
+    ("GET", "/override-no-content", 204, b""),
+    ("GET", "/override-redirect", 303, b""),
+  ];
+
+  let results = run_h2_client(cert_pem, move |client| async move {
+    let mut out = Vec::with_capacity(cases.len());
+    for (method, path, exp_status, exp_body) in cases {
+      let url = format!("https://127.0.0.1:{port}{path}");
+      let resp = match method {
+        "HEAD" => client.head(&url).send().await.expect("send h2 HEAD"),
+        _ => client.get(&url).send().await.expect("send h2 GET"),
+      };
+      let status = resp.status().as_u16();
+      let body = resp.body().await.expect("read h2 body").to_vec();
+      out.push((method, path, exp_status, exp_body, status, body));
+    }
+    out
+  })
+  .await;
+
+  for (method, path, exp_status, exp_body, got_status, got_body) in results {
+    assert_eq!(got_status, exp_status, "HTTP/2 {method} {path} unexpected status");
+    assert_eq!(got_body.as_slice(), exp_body, "HTTP/2 {method} {path} unexpected body");
+  }
   dispose(&ctx).await;
 }
