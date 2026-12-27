@@ -21,8 +21,10 @@ postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, default-features = false, features = ["alloc"] }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
 getrandom = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
