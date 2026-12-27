@@ -1808,3 +1808,171 @@ fn build_logger_wires_color_choice_keeps_file_logs_plain_and_filters_per_target(
   let c = rd(&log_path);
   assert!(!c.contains("\x1b[") && !c.contains("dropped-info") && c.contains("kept-http-debug") && c.contains("kept-other-warn"));
 }
+#[tokio::test]
+async fn group_rename_provider_waits_for_disposing_owner_with_async_consumer() {
+  use cordis_cli::{Group, GroupAction, build_spec_spawner};
+  let (ctx, map) = (Context::new(), ComponentMap::new());
+  let (teardown_entered, teardown_release, consumer_starts) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+  map.register(
+    "demo-provider",
+    Component::with_config::<ConfigValue, _>(|ctx, cfg| {
+      let val = cfg.get("val").and_then(ConfigValue::as_str).unwrap_or("none").to_owned();
+      let _ = ctx.provide_named("demo:svc", Arc::new(val))?;
+      Ok(EffectOutput::None)
+    })
+    .with_provide(["demo:svc"]),
+  );
+  let (te, tr, cs) = (Arc::clone(&teardown_entered), Arc::clone(&teardown_release), Arc::clone(&consumer_starts));
+  map.register(
+    "demo-consumer",
+    Component::new(move |_| {
+      let run = cs.fetch_add(1, Ordering::SeqCst);
+      let (te, tr) = (Arc::clone(&te), Arc::clone(&tr));
+      Ok(EffectOutput::async_disposer(move || {
+        Box::pin(async move {
+          if run == 0 {
+            te.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), tr.notified()).await.expect("teardown release");
+          }
+          Ok(())
+        })
+      }))
+    })
+    .with_inject(["demo:svc"]),
+  );
+  let group = Group::new(ctx.clone(), build_spec_spawner(map));
+  let prov = |id: &str, val: &str| cfg_val!({ "id": ConfigValue::String(id.into()), "name": "demo-provider", "config": { "val": ConfigValue::String(val.into()) } });
+  let consumer = cfg_val!({ "id": "consumer", "name": "demo-consumer" });
+  group.reconcile(vec![prov("prov-old", "v1"), consumer.clone()]).unwrap();
+  group.settle().await.unwrap();
+  assert_eq!(ctx.get_named::<String>("demo:svc").as_deref().map(String::as_str), Some("v1"));
+  assert_eq!(consumer_starts.load(Ordering::SeqCst), 1);
+
+  let actions = group.reconcile(vec![prov("prov-new", "v2"), consumer]).unwrap();
+  let remove_idx = actions.iter().position(|a| matches!(a, GroupAction::Remove { id } if id == "prov-old")).expect("remove action");
+  let create_idx = actions.iter().position(|a| matches!(a, GroupAction::Create { id, .. } if id == "prov-new")).expect("create action");
+  assert!(remove_idx < create_idx, "expected Remove before Create, got: {actions:?}");
+
+  let settle_group = group.clone();
+  let settle_task = tokio::spawn(async move { settle_group.settle().await });
+  tokio::time::timeout(Duration::from_secs(5), teardown_entered.notified()).await.expect("consumer teardown entered");
+  teardown_release.notify_one();
+  tokio::time::timeout(Duration::from_secs(5), settle_task).await.expect("settle timeout").unwrap().unwrap();
+  assert_eq!(ctx.get_named::<String>("demo:svc").as_deref().map(String::as_str), Some("v2"));
+  assert_eq!(consumer_starts.load(Ordering::SeqCst), 2);
+  group.dispose().await;
+}
+#[tokio::test]
+async fn group_move_provider_across_groups_waits_for_async_consumer_teardown() {
+  use cordis_cli::{GROUP_NAME, Group, build_spec_spawner};
+  let (ctx, map) = (Context::new(), ComponentMap::new());
+  let (teardown_entered, teardown_release, consumer_starts) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+  map.register(
+    "moved-provider",
+    Component::with_config::<ConfigValue, _>(|ctx, cfg| {
+      let val = cfg.get("val").and_then(ConfigValue::as_str).unwrap_or("none").to_owned();
+      let _ = ctx.provide_named("demo:moved", Arc::new(val))?;
+      Ok(EffectOutput::None)
+    }),
+  );
+  let (te, tr, cs) = (Arc::clone(&teardown_entered), Arc::clone(&teardown_release), Arc::clone(&consumer_starts));
+  map.register(
+    "moved-consumer",
+    Component::new(move |_| {
+      let run = cs.fetch_add(1, Ordering::SeqCst);
+      let (te, tr) = (Arc::clone(&te), Arc::clone(&tr));
+      Ok(EffectOutput::async_disposer(move || {
+        Box::pin(async move {
+          if run == 0 {
+            te.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), tr.notified()).await.expect("teardown release");
+          }
+          Ok(())
+        })
+      }))
+    })
+    .with_inject(["demo:moved"]),
+  );
+  let parent = Group::new(ctx.clone(), build_spec_spawner(map));
+  let group_decl = |gid: &str, pid: &str, val: &str| {
+    cfg_val!({
+      "id": ConfigValue::String(gid.into()),
+      "name": ConfigValue::String(GROUP_NAME.into()),
+      "config": [{
+        "id": ConfigValue::String(pid.into()),
+        "name": "moved-provider",
+        "provide": ["demo:moved"],
+        "config": { "val": ConfigValue::String(val.into()) }
+      }]
+    })
+  };
+  let consumer = cfg_val!({ "id": "consumer", "name": "moved-consumer" });
+  parent.reconcile(vec![group_decl("group-a", "prov-a", "from-a"), consumer.clone()]).unwrap();
+  parent.settle().await.unwrap();
+  assert_eq!(ctx.get_named::<String>("demo:moved").as_deref().map(String::as_str), Some("from-a"));
+  assert_eq!(consumer_starts.load(Ordering::SeqCst), 1);
+
+  parent.reconcile(vec![group_decl("group-b", "prov-b", "from-b"), consumer]).unwrap();
+  let settle_parent = parent.clone();
+  let settle_task = tokio::spawn(async move { settle_parent.settle().await });
+  tokio::time::timeout(Duration::from_secs(5), teardown_entered.notified()).await.expect("consumer teardown entered");
+  teardown_release.notify_one();
+  tokio::time::timeout(Duration::from_secs(5), settle_task).await.expect("settle timeout").unwrap().unwrap();
+  assert_eq!(ctx.get_named::<String>("demo:moved").as_deref().map(String::as_str), Some("from-b"));
+  assert_eq!(consumer_starts.load(Ordering::SeqCst), 2);
+  parent.dispose().await;
+}
+#[tokio::test]
+async fn group_duplicate_provider_against_active_or_restarting_owner_fails_immediately() {
+  use cordis_cli::{Group, build_spec_spawner};
+  let (ctx, map) = (Context::new(), ComponentMap::new());
+  let (restart_entered, restart_release, runs) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+  map.register(
+    "dup-provider",
+    Component::with_config::<ConfigValue, _>(|ctx, _| {
+      let _ = ctx.provide_named("demo:dup", Arc::new(1u32))?;
+      Ok(EffectOutput::None)
+    })
+    .with_provide(["demo:dup"]),
+  );
+  let (re, rr, rc) = (Arc::clone(&restart_entered), Arc::clone(&restart_release), Arc::clone(&runs));
+  map.register(
+    "restarting-provider",
+    Component::with_config_async::<ConfigValue, _>(move |ctx, _| {
+      let (re, rr, run) = (Arc::clone(&re), Arc::clone(&rr), rc.fetch_add(1, Ordering::SeqCst));
+      Box::pin(async move {
+        let _ = ctx.provide_named("demo:restarting", Arc::new(run))?;
+        if run == 1 {
+          re.notify_one();
+          tokio::time::timeout(Duration::from_secs(5), rr.notified()).await.expect("restart release");
+        }
+        Ok(EffectOutput::None)
+      })
+    })
+    .with_provide(["demo:restarting"]),
+  );
+  let group = Group::new(ctx.clone(), build_spec_spawner(map));
+  let dup_decl = |id: &str| cfg_val!({ "id": ConfigValue::String(id.into()), "name": "dup-provider" });
+  group.reconcile(vec![dup_decl("p1")]).unwrap();
+  group.settle().await.unwrap();
+  group.reconcile(vec![dup_decl("p1"), dup_decl("p2")]).unwrap();
+  let active_err = tokio::time::timeout(Duration::from_secs(5), group.settle()).await.expect("active dup must not block").unwrap_err().to_string();
+  assert!(active_err.contains("has been registered at"), "expected AlreadyRegistered error, got: {active_err}");
+
+  let restart_decl = |id: &str| cfg_val!({ "id": ConfigValue::String(id.into()), "name": "restarting-provider" });
+  group.reconcile(vec![restart_decl("r1")]).unwrap();
+  group.settle().await.unwrap();
+  let owner = ctx.service_provider("demo:restarting").expect("restarting provider registered");
+  let _ = owner.restart();
+  tokio::time::timeout(Duration::from_secs(5), restart_entered.notified()).await.expect("restarting apply entered");
+  assert!(!owner.is_disposed());
+
+  group.reconcile(vec![restart_decl("r1"), restart_decl("r2")]).unwrap();
+  let r2 = group.child("r2").expect("r2 spawned");
+  let restart_err = tokio::time::timeout(Duration::from_secs(5), r2.await_active()).await.expect("restarting dup must not block").unwrap_err().to_string();
+  assert!(restart_err.contains("has been registered at"), "expected AlreadyRegistered error, got: {restart_err}");
+  restart_release.notify_one();
+  let settle_err = tokio::time::timeout(Duration::from_secs(5), group.settle()).await.expect("settle after release").unwrap_err().to_string();
+  assert!(settle_err.contains("has been registered at"), "expected AlreadyRegistered error, got: {settle_err}");
+  group.dispose().await;
+}
