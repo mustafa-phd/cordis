@@ -471,7 +471,6 @@ dependencies = [
  "cordis-integrity",
  "fast-glob",
  "futures-util",
- "libc",
  "notify",
  "percent-encoding",
  "rustix",

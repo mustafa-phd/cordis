@@ -6,6 +6,8 @@ pub use cap_std::fs::MetadataExt as CapMetadataExt;
 #[cfg(any(unix, windows))]
 use cap_std::fs::OpenOptionsExt as _;
 use cap_std::{ambient_authority, fs::OpenOptions as CapOpenOptions};
+#[cfg(unix)]
+use rustix::{fs::OFlags, io::Errno};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -64,7 +66,7 @@ impl SafeOpenOptions {
     o.read(self.read).write(self.write).append(self.append).create(!self.create_new && self.create).create_new(self.create_new).truncate(self.truncate);
     #[cfg(unix)]
     {
-      o.custom_flags(if nofollow { libc::O_NOFOLLOW | libc::O_NONBLOCK } else { libc::O_NONBLOCK });
+      o.custom_flags((if nofollow { OFlags::NOFOLLOW | OFlags::NONBLOCK } else { OFlags::NONBLOCK }).bits() as i32);
       if let Some(m) = self.mode {
         o.mode(m & 0o7777);
       }
@@ -94,7 +96,7 @@ fn symlink_err(name: &OsStr) -> io::Error {
 pub(super) fn is_eloop(e: &io::Error) -> bool {
   #[cfg(unix)]
   {
-    e.raw_os_error() == Some(libc::ELOOP)
+    e.raw_os_error() == Some(Errno::LOOP.raw_os_error())
   }
   #[cfg(not(unix))]
   {
@@ -164,13 +166,15 @@ pub fn open_dir_step(dir: &CapDir, name: &OsStr, for_hop: bool) -> io::Result<Ca
   {
     let mut opts = CapOpenOptions::new();
     #[cfg(target_os = "linux")]
-    let flags = if for_hop { libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY } else { libc::O_NOFOLLOW | libc::O_DIRECTORY };
+    let flags = if for_hop { OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY } else { OFlags::NOFOLLOW | OFlags::DIRECTORY };
     #[cfg(not(target_os = "linux"))]
-    let flags = libc::O_NOFOLLOW | libc::O_DIRECTORY;
-    opts.read(true).custom_flags(flags);
+    let flags = OFlags::NOFOLLOW | OFlags::DIRECTORY;
+    opts.read(true).custom_flags(flags.bits() as i32);
     match dir.open_with(name, &opts) {
       Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
-      Err(e) if !for_hop && e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) => Err(io::Error::from_raw_os_error(libc::ELOOP)),
+      Err(e) if !for_hop && e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) => {
+        Err(io::Error::from_raw_os_error(Errno::LOOP.raw_os_error()))
+      }
       Err(e) => Err(e),
     }
   }

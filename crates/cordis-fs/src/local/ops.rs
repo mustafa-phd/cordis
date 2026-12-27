@@ -20,6 +20,8 @@ use cordis_core::{
 };
 use futures_util::{StreamExt, future, pin_mut, stream};
 #[cfg(unix)]
+use rustix::{fs::OFlags, io::Errno};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
   collections::VecDeque,
@@ -69,14 +71,14 @@ pub(super) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCa
   if root.is_none() {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut o = std::fs::OpenOptions::new();
-    o.read(s.read).write(s.write).append(s.append).create(!s.create_new && s.create).create_new(s.create_new).truncate(s.truncate).custom_flags(libc::O_NONBLOCK);
+    o.read(s.read).write(s.write).append(s.append).create(!s.create_new && s.create).create_new(s.create_new).truncate(s.truncate).custom_flags(OFlags::NONBLOCK.bits() as i32);
     if let Some(m) = s.mode {
       o.mode(m & 0o7777);
     }
     return match o.open(path) {
       Ok(f) => verify_opened_file(f, url, op, im),
       Err(e) => {
-        if e.raw_os_error() == Some(libc::ENXIO)
+        if e.raw_os_error() == Some(Errno::NXIO.raw_os_error())
           && let Ok(m) = std::fs::metadata(path)
         {
           check_preopen_type(m.is_file(), m.is_dir(), url, im)?;
@@ -94,7 +96,9 @@ pub(super) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCa
   {
     match vd.dir.open_with(&*rel, &s.to_cap_options(false)) {
       Ok(f) => return verify_opened_file(f.into_std(), url, op, im),
-      Err(e) if !is_escape_err(&e) && e.raw_os_error() != Some(libc::ENXIO) && !(s.create_new && e.kind() == ErrorKind::AlreadyExists) => return Err(map_open_err(e, url, op, im, true)),
+      Err(e) if !is_escape_err(&e) && e.raw_os_error() != Some(Errno::NXIO.raw_os_error()) && !(s.create_new && e.kind() == ErrorKind::AlreadyExists) => {
+        return Err(map_open_err(e, url, op, im, true));
+      }
       Err(_) => {}
     }
   }
@@ -118,7 +122,7 @@ pub(super) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCa
     Ok(f) => f,
     Err(e) => {
       #[cfg(unix)]
-      if e.raw_os_error() == Some(libc::ENXIO)
+      if e.raw_os_error() == Some(Errno::NXIO.raw_os_error())
         && let Ok(st) = target.stat_raw(true)
       {
         check_preopen_type(st.entry_type == EntryType::File, st.entry_type == EntryType::Directory, url, im)?;
@@ -189,7 +193,7 @@ pub(super) fn statfs_sync(path: &Path, root: Option<&Path>, cache: Option<&RootC
         return rustix::fs::fstatvfs(dir.as_fd()).map_err(io::Error::from);
       }
       let mut opts = CapOpenOptions::new();
-      opts.read(true).custom_flags(libc::O_NONBLOCK);
+      opts.read(true).custom_flags(OFlags::NONBLOCK.bits() as i32);
       match t.handle.open_with(&t.rel, &opts) {
         Ok(file) => rustix::fs::fstatvfs(file.as_fd()).map_err(io::Error::from),
         Err(e) if e.kind() == ErrorKind::IsADirectory => {

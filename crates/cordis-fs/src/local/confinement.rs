@@ -1,7 +1,7 @@
 #[cfg(unix)]
 pub use super::safe_open_prim::CapMetadataExt;
 use super::safe_open_prim::{
-  BoundedReadError, open_ambient_dir, open_ambient_nofollow, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow, walk_dirs_nofollow_ref,
+  BoundedReadError, is_eloop, open_ambient_dir, open_ambient_nofollow, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow, walk_dirs_nofollow_ref,
 };
 pub use super::safe_open_prim::{CapDir, SafeOpenOptions};
 use super::{
@@ -234,8 +234,7 @@ pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Resul
   };
   missing.reverse();
   walk_dirs_nofollow(dir, &missing, Some(mode)).map_err(|e| {
-    #[cfg(unix)]
-    if e.raw_os_error() == Some(libc::ELOOP) {
+    if is_eloop(&e) {
       return inv_io(format!("symlink directory rejected: {}", path.display()));
     }
     e
