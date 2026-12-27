@@ -83,6 +83,12 @@ impl ContextInner {
 pub struct Context {
   pub(super) inner: Arc<ContextInner>,
 }
+impl Drop for Context {
+  #[inline]
+  fn drop(&mut self) {
+    crate::events::purge_bus_tls_fast(self.inner.root.events.id());
+  }
+}
 impl_default_new!(Context);
 impl_debug! { Context: |s, f| f.debug_struct("Context").field("fiber_id", &s.inner.fiber.id()).field("generation", &s.inner.generation).finish(); }
 

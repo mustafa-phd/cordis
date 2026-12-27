@@ -1,17 +1,9 @@
 //! Tamper-evident BLAKE3 hash-chained audit ledger with ML-DSA-65 checkpoints.
 
-use std::collections::VecDeque;
-use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use serde::de;
-use serde::{Deserialize, Serialize};
-
 #[cfg(feature = "pqc")]
 pub use crate::checkpoint::*;
 use crate::codec::{WireReader, encode_postcard_bounded};
-use crate::error::{IntegrityError, check_bounded_str, check_digest, de_bounded_seq, de_bounded_str, map_encode_bounded_err, ser_err};
+use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, de_bounded_seq, de_bounded_str, map_encode_bounded_err, ser_err};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash_postcard};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use crate::tile::{
@@ -20,13 +12,18 @@ use crate::tile::{
 };
 #[cfg(feature = "c2sp")]
 pub use crate::witness::*;
+use serde::de;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_LEDGER_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_LEDGER_MAX_KIND_BYTES: usize = 1024;
 const LEDGER_DOMAIN: &[u8] = b"cordis:integrity:ledger:v1\0";
 const MIN_ENTRY_WIRE_BYTES: usize = 98;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LedgerLimits {
   pub max_entries: usize,
@@ -43,7 +40,6 @@ impl LedgerLimits {
     Self { max_entries: self.max_entries.max(1), ..self }
   }
 }
-
 fn de_bounded_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
   de_bounded_str(d, DEFAULT_LEDGER_MAX_KIND_BYTES, "ledger entry kind bytes", None)
 }
@@ -53,37 +49,18 @@ fn de_bounded_peaks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Blake3
 fn de_bounded_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<VecDeque<LedgerEntry>, D::Error> {
   de_bounded_seq(d, DEFAULT_LEDGER_MAX_ENTRIES, "ledger entries").map(VecDeque::from)
 }
-
-#[inline]
 fn check_anchor(evicted_count: u64, anchor: Blake3Hash, count: usize) -> Result<(), IntegrityError> {
-  if evicted_count == 0 && anchor != Blake3Hash::ZERO {
-    return Err(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor });
-  }
-  if evicted_count > 0 && count == 0 {
-    return Err(IntegrityError::SequenceMismatch { index: 0, expected: evicted_count, actual: 0 });
-  }
-  if evicted_count.checked_add(count as u64).is_none() {
-    return Err(IntegrityError::SequenceMismatch { index: count, expected: u64::MAX, actual: evicted_count.saturating_add(count as u64) });
-  }
-  Ok(())
+  (evicted_count != 0 || anchor == Blake3Hash::ZERO).then_some(()).ok_or(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor })?;
+  (evicted_count == 0 || count > 0).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: evicted_count, actual: 0 })?;
+  evicted_count.checked_add(count as u64).map(|_| ()).ok_or(IntegrityError::SequenceMismatch { index: count, expected: u64::MAX, actual: evicted_count.saturating_add(count as u64) })
 }
-
 #[inline]
-fn check_entry(expected: (usize, u64, Blake3Hash), seq: u64, prev: Blake3Hash, payload: Blake3Hash, kind: &str, entry_hash: Blake3Hash) -> Result<(), IntegrityError> {
-  let (index, expected_seq, expected_prev) = expected;
-  if seq != expected_seq {
-    return Err(IntegrityError::SequenceMismatch { index, expected: expected_seq, actual: seq });
-  }
-  if prev != expected_prev {
-    return Err(IntegrityError::BrokenLink { index, expected: expected_prev, actual: prev });
-  }
+fn check_entry((index, expected_seq, expected_prev): (usize, u64, Blake3Hash), seq: u64, prev: Blake3Hash, payload: Blake3Hash, kind: &str, entry_hash: Blake3Hash) -> Result<(), IntegrityError> {
+  (seq == expected_seq).then_some(()).ok_or(IntegrityError::SequenceMismatch { index, expected: expected_seq, actual: seq })?;
+  (prev == expected_prev).then_some(()).ok_or(IntegrityError::BrokenLink { index, expected: expected_prev, actual: prev })?;
   let hash = LedgerEntry::compute_entry_hash(seq, &prev, &payload, kind);
-  if entry_hash != hash {
-    return Err(IntegrityError::EntryHashMismatch { index, expected: hash, actual: entry_hash });
-  }
-  Ok(())
+  (entry_hash == hash).then_some(()).ok_or(IntegrityError::EntryHashMismatch { index, expected: hash, actual: entry_hash })
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerEntry {
   pub seq: u64,
@@ -93,7 +70,6 @@ pub struct LedgerEntry {
   pub kind: String,
   pub entry_hash: Blake3Hash,
 }
-
 impl LedgerEntry {
   fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash {
     let mut h = StackBlake3Hasher::<384>::new();
@@ -105,23 +81,19 @@ impl LedgerEntry {
     h.finalize()
   }
 }
-
 #[derive(Deserialize)]
 struct LedgerWire(u64, Blake3Hash, #[serde(deserialize_with = "de_bounded_peaks")] Vec<Blake3Hash>, #[serde(deserialize_with = "de_bounded_entries")] VecDeque<LedgerEntry>);
-
 #[derive(Clone)]
 struct ActiveTile {
   index: u64,
   hashes: Vec<Blake3Hash>,
 }
-
 #[derive(Clone)]
 enum LedgerTileStore {
   None,
   Memory(Box<MemoryLevels>),
   External { store: Arc<dyn MerkleTileStore>, active: Vec<Option<ActiveTile>> },
 }
-
 impl LedgerTileStore {
   fn append_leaf(&mut self, seq: u64, mut cur: Blake3Hash) -> Result<(), IntegrityError> {
     match self {
@@ -136,8 +108,7 @@ impl LedgerTileStore {
           for level in 0..=MAX_TILE_LEVEL {
             let global_idx = seq >> (8 * u32::from(level));
             let (tile_idx, off, lvl) = (global_idx >> 8, (global_idx & 0xFF) as usize, usize::from(level));
-            let taken = active.get_mut(lvl).and_then(|s| s.take_if(|at| at.index == tile_idx && at.hashes.len() == off));
-            let mut at = match taken {
+            let mut at = match active.get_mut(lvl).and_then(|s| s.take_if(|at| at.index == tile_idx && at.hashes.len() == off)) {
               Some(at) => at,
               None => {
                 let mut hashes = if off == 0 {
@@ -163,10 +134,7 @@ impl LedgerTileStore {
           }
           Ok(())
         })();
-        let res = prep_res.and_then(|()| {
-          let batch: Vec<TileWrite<'_>> = prepared.iter().rev().map(|(l, at)| TileWrite { level: *l, index: at.index, hashes: &at.hashes }).collect();
-          store.write_tiles(&batch)
-        });
+        let res = prep_res.and_then(|()| store.write_tiles(&prepared.iter().rev().map(|(l, at)| TileWrite { level: *l, index: at.index, hashes: &at.hashes }).collect::<Vec<_>>()));
         for (lvl_u8, at) in prepared {
           let lvl = usize::from(lvl_u8);
           if res.is_ok() {
@@ -174,43 +142,24 @@ impl LedgerTileStore {
               active.resize_with(lvl + 1, || None);
             }
             active[lvl] = (at.hashes.len() != TILE_WIDTH).then_some(at);
-          } else if let Some(slot) = active.get_mut(lvl) {
-            *slot = None;
+          } else {
+            active.get_mut(lvl).into_iter().for_each(|s| *s = None);
           }
         }
         res
       }
     }
   }
-
   fn has_leaf(&self, tree_size: u64, seq: u64) -> Result<bool, IntegrityError> {
-    let (tile_idx, tile_start) = (seq >> 8, (seq >> 8) << 8);
-    if tile_start >= tree_size {
-      return Ok(false);
-    }
-    let (width, needed) = ((tree_size - tile_start).min(TILE_WIDTH as u64) as usize, ((seq & 0xFF) as usize) + 1);
-    if needed > width {
-      return Ok(false);
-    }
+    let Some((_, tile_idx, off, _, width)) = tile_coords(tree_size, seq, 0) else { return Ok(false) };
     match self {
       Self::None => Ok(false),
       Self::Memory(levels) => Ok(levels.read_slice(0, tile_idx, width).is_some()),
-      Self::External { store, active } => {
-        if let Some(Some(at)) = active.first()
-          && at.index == tile_idx
-          && at.hashes.len() >= needed
-        {
-          return Ok(true);
-        }
-        Ok(store.read_tile(0, tile_idx, width)?.is_some())
-      }
+      Self::External { store, active } => Ok(active.first().and_then(Option::as_ref).is_some_and(|at| at.index == tile_idx && at.hashes.len() > off) || store.read_tile(0, tile_idx, width)?.is_some()),
     }
   }
-
   fn complete_subtree_hash(&self, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
-    let Some((level, tile_idx, off, count, width)) = tile_coords(tree_size, lo, height) else {
-      return Ok(None);
-    };
+    let Some((level, tile_idx, off, count, width)) = tile_coords(tree_size, lo, height) else { return Ok(None) };
     match self {
       Self::None => Ok(None),
       Self::Memory(levels) => Ok(levels.complete_subtree_hash(level, tile_idx, off, height % 8, width)),
@@ -225,12 +174,10 @@ impl LedgerTileStore {
       }
     }
   }
-
   fn subtree_hash(&self, tree_size: u64, pos: u64, hi: u64, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
     tile_subtree_hash_with(pos, hi, |lo, h| self.complete_subtree_hash(tree_size, lo, h, cache))
   }
 }
-
 pub struct IntegrityLedger {
   entries: VecDeque<LedgerEntry>,
   limits: LedgerLimits,
@@ -241,7 +188,6 @@ pub struct IntegrityLedger {
   tiles: LedgerTileStore,
   verified: AtomicBool,
 }
-
 impl Default for IntegrityLedger {
   fn default() -> Self {
     Self::with_limits(LedgerLimits::default())
@@ -249,16 +195,9 @@ impl Default for IntegrityLedger {
 }
 impl Clone for IntegrityLedger {
   fn clone(&self) -> Self {
-    Self {
-      entries: self.entries.clone(),
-      limits: self.limits,
-      evicted_count: self.evicted_count,
-      anchor_prev_hash: self.anchor_prev_hash,
-      frontier: self.frontier.clone(),
-      evicted_frontier: self.evicted_frontier.clone(),
-      tiles: self.tiles.clone(),
-      verified: AtomicBool::new(self.verified.load(Ordering::Acquire)),
-    }
+    let (entries, frontier, evicted_frontier, tiles, verified) =
+      (self.entries.clone(), self.frontier.clone(), self.evicted_frontier.clone(), self.tiles.clone(), AtomicBool::new(self.verified.load(Ordering::Acquire)));
+    Self { entries, limits: self.limits, evicted_count: self.evicted_count, anchor_prev_hash: self.anchor_prev_hash, frontier, evicted_frontier, tiles, verified }
   }
 }
 impl PartialEq for IntegrityLedger {
@@ -288,7 +227,6 @@ impl<'de> Deserialize<'de> for IntegrityLedger {
     Self::from_wire(evicted, anchor, evicted_peaks, entries, LedgerLimits::default()).map_err(de::Error::custom)
   }
 }
-
 impl IntegrityLedger {
   pub fn new() -> Self {
     Self::default()
@@ -297,16 +235,8 @@ impl IntegrityLedger {
     Self::with_limits(LedgerLimits { max_entries: max_entries.clamp(1, DEFAULT_LEDGER_MAX_ENTRIES), ..LedgerLimits::default() })
   }
   fn with_limits_and_tiles(limits: LedgerLimits, tiles: LedgerTileStore) -> Self {
-    Self {
-      entries: VecDeque::new(),
-      limits: limits.normalized(),
-      evicted_count: 0,
-      anchor_prev_hash: Blake3Hash::ZERO,
-      frontier: MerkleFrontier::new(),
-      evicted_frontier: MerkleFrontier::new(),
-      tiles,
-      verified: AtomicBool::new(true),
-    }
+    let (entries, limits, frontier, evicted_frontier, verified) = (VecDeque::new(), limits.normalized(), MerkleFrontier::new(), MerkleFrontier::new(), AtomicBool::new(true));
+    Self { entries, limits, evicted_count: 0, anchor_prev_hash: Blake3Hash::ZERO, frontier, evicted_frontier, tiles, verified }
   }
   pub fn with_limits(limits: LedgerLimits) -> Self {
     Self::with_limits_and_tiles(limits, LedgerTileStore::None)
@@ -319,9 +249,7 @@ impl IntegrityLedger {
   }
   pub fn attach_tile_store(&mut self, store: Arc<dyn MerkleTileStore>) -> Result<(), IntegrityError> {
     let total = self.total_count();
-    if total > 0 {
-      check_digest("attached tile store merkle root", self.merkle_root(), tile_merkle_root(store.as_ref(), total)?)?;
-    }
+    (total > 0).then(|| tile_merkle_root(store.as_ref(), total)).transpose()?.map_or(Ok(()), |r| check_digest("attached tile store merkle root", self.merkle_root(), r))?;
     self.tiles = LedgerTileStore::External { store, active: Vec::new() };
     Ok(())
   }
@@ -336,9 +264,7 @@ impl IntegrityLedger {
     let evicted_frontier = MerkleFrontier::from_parts(evicted_count, evicted_peaks)?;
     let mut frontier = evicted_frontier.clone();
     if evicted_count.checked_add(entries.len() as u64).is_some() {
-      for e in &entries {
-        frontier.push_leaf_hash(merkle_leaf_hash(&e.entry_hash));
-      }
+      entries.iter().for_each(|e| frontier.push_leaf_hash(merkle_leaf_hash(&e.entry_hash)));
     }
     Ok(Self { entries, limits: limits.normalized(), evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::None, verified: AtomicBool::new(false) })
   }
@@ -364,23 +290,17 @@ impl IntegrityLedger {
     self.frontier.root()
   }
   pub fn try_merkle_root_at(&self, entry_count: u64) -> Result<Option<Blake3Hash>, IntegrityError> {
-    if entry_count == 0 {
-      return Ok(Some(merkle_empty_root()));
+    match entry_count {
+      0 => Ok(Some(merkle_empty_root())),
+      n if n == self.total_count() => Ok(Some(self.merkle_root())),
+      n => self.subtree_hash(0, n, &mut ProofTileCache::new()),
     }
-    if entry_count == self.total_count() {
-      return Ok(Some(self.merkle_root()));
-    }
-    let mut cache = ProofTileCache::new();
-    self.subtree_hash(0, entry_count, &mut cache)
   }
   pub fn merkle_root_at(&self, entry_count: u64) -> Option<Blake3Hash> {
     self.try_merkle_root_at(entry_count).ok().flatten()
   }
-  pub fn head_at(&self, entry_count: u64) -> Option<Blake3Hash> {
-    if entry_count < self.evicted_count || entry_count > self.total_count() {
-      return None;
-    }
-    if entry_count == self.evicted_count { Some(self.anchor_prev_hash) } else { self.get(entry_count - 1).map(|e| e.entry_hash) }
+  pub fn head_at(&self, n: u64) -> Option<Blake3Hash> {
+    (n >= self.evicted_count && n <= self.total_count()).then(|| if n == self.evicted_count { Some(self.anchor_prev_hash) } else { self.get(n - 1).map(|e| e.entry_hash) }).flatten()
   }
   pub fn get(&self, seq: u64) -> Option<&LedgerEntry> {
     seq.checked_sub(self.evicted_count).and_then(|off| usize::try_from(off).ok()).and_then(|i| self.entries.get(i))
@@ -400,101 +320,69 @@ impl IntegrityLedger {
   pub fn is_verified(&self) -> bool {
     self.verified.load(Ordering::Acquire)
   }
-
   fn check_kind(&self, kind: &str) -> Result<(), IntegrityError> {
     check_bounded_str(kind.len(), self.limits.max_kind_bytes, "ledger entry kind bytes", None)
   }
-
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
-    if self.entries.len() > self.limits.max_entries {
-      return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: self.limits.max_entries, actual: self.entries.len() });
-    }
+    check_limit(self.entries.len(), self.limits.max_entries, "ledger entries")?;
     let (s1, s2) = self.entries.as_slices();
-    for entry in s1.iter().chain(s2.iter()) {
-      self.check_kind(&entry.kind)?;
-    }
+    s1.iter().chain(s2.iter()).try_for_each(|e| self.check_kind(&e.kind))?;
     encode_postcard_bounded(self, self.limits.max_bytes).map_err(|err| map_encode_bounded_err(self, err, "ledger bytes"))
   }
-
   pub fn append_postcard<T: Serialize>(&mut self, kind: impl Into<String>, payload: &T) -> Result<&LedgerEntry, IntegrityError> {
     let kind = kind.into();
     self.check_kind(&kind)?;
     let payload_hash = blake3_hash_postcard(payload).map_err(ser_err)?;
     self.try_push_entry(kind, payload_hash)
   }
-
   pub fn from_postcard_verified(bytes: &[u8]) -> Result<Self, IntegrityError> {
     Self::from_postcard_verified_with_limits(bytes, LedgerLimits::default())
   }
-
   pub fn from_postcard_verified_with_limits(bytes: &[u8], limits: LedgerLimits) -> Result<Self, IntegrityError> {
     let limits = limits.normalized();
-    if bytes.len() > limits.max_bytes {
-      return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: limits.max_bytes, actual: bytes.len() });
-    }
+    check_limit(bytes.len(), limits.max_bytes, "ledger bytes")?;
     let mut r = WireReader::new(bytes, "ledger");
-    let evicted_count = r.read_varint_u64()?;
-    let anchor_prev_hash = r.read_hash()?;
-    if evicted_count == 0 && anchor_prev_hash != Blake3Hash::ZERO {
-      return Err(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor_prev_hash });
-    }
+    let (evicted_count, anchor_prev_hash) = (r.read_varint_u64()?, r.read_hash()?);
+    (evicted_count != 0 || anchor_prev_hash == Blake3Hash::ZERO).then_some(()).ok_or(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor_prev_hash })?;
     let peaks_len = r.read_bounded_len(MAX_MERKLE_PROOF_LEN, "ledger evicted frontier peaks")?;
     let expected_peaks = evicted_count.count_ones() as usize;
-    if peaks_len != expected_peaks {
-      return Err(IntegrityError::Serialization(format!("merkle frontier peak count mismatch: expected {expected_peaks} for size {evicted_count}, got {peaks_len}")));
-    }
-    let mut evicted_peaks = Vec::with_capacity(peaks_len);
-    for _ in 0..peaks_len {
-      evicted_peaks.push(r.read_hash()?);
-    }
-    let evicted_frontier = MerkleFrontier::from_parts(evicted_count, evicted_peaks)?;
+    (peaks_len == expected_peaks).then_some(()).ok_or_else(|| ser_err(format!("merkle frontier peak count mismatch: expected {expected_peaks} for size {evicted_count}, got {peaks_len}")))?;
+    let evicted_frontier = MerkleFrontier::from_parts(evicted_count, (0..peaks_len).map(|_| r.read_hash()).collect::<Result<Vec<_>, _>>()?)?;
     let count = r.read_bounded_len(limits.max_entries, "ledger entries")?;
     check_anchor(evicted_count, anchor_prev_hash, count)?;
     let max_possible = r.remaining().len() / MIN_ENTRY_WIRE_BYTES;
     let (mut entries, mut frontier, mut prev) = (VecDeque::new(), evicted_frontier.clone(), anchor_prev_hash);
     for index in 0..count {
-      let (seq, prev_hash, payload_hash, kind_len) = (r.read_varint_u64()?, r.read_hash()?, r.read_hash()?, r.read_bounded_len(limits.max_kind_bytes, "ledger entry kind bytes")?);
-      let kind_str = core::str::from_utf8(r.read_bytes(kind_len)?).map_err(|e| ser_err(format!("failed to decode ledger: invalid UTF-8: {e}")))?;
+      let (seq, prev_hash, payload_hash) = (r.read_varint_u64()?, r.read_hash()?, r.read_hash()?);
+      let kind_str = r.read_bounded_str(limits.max_kind_bytes, "ledger entry kind bytes", None)?;
       let entry_hash = r.read_hash()?;
       let expected_seq = evicted_count.checked_add(index as u64).ok_or(IntegrityError::SequenceMismatch { index, expected: u64::MAX, actual: evicted_count.saturating_add(index as u64) })?;
       check_entry((index, expected_seq, prev), seq, prev_hash, payload_hash, kind_str, entry_hash)?;
       prev = entry_hash;
       frontier.push_leaf_hash(merkle_leaf_hash(&entry_hash));
-      if index == 0 && count > 1 {
-        entries.reserve(count.min(max_possible));
-      }
+      (index == 0 && count > 1).then(|| entries.reserve(count.min(max_possible)));
       entries.push_back(LedgerEntry { seq, prev_hash, payload_hash, kind: kind_str.to_owned(), entry_hash });
     }
     r.finish()?;
     Ok(Self { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::None, verified: AtomicBool::new(true) })
   }
-
   pub fn try_append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
     let kind = kind.into();
     self.check_kind(&kind)?;
     self.try_push_entry(kind, payload_hash)
   }
-
   pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
     self.try_append(kind, payload_hash)
   }
-
   fn try_push_entry(&mut self, kind: String, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
-    let seq = self.evicted_count.checked_add(self.entries.len() as u64).filter(|&n| n < u64::MAX).ok_or(IntegrityError::SequenceMismatch {
-      index: self.entries.len(),
-      expected: u64::MAX,
-      actual: self.total_count(),
-    })?;
-    let prev_hash = self.head();
+    let seq_err = || IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() };
+    let seq = self.evicted_count.checked_add(self.entries.len() as u64).filter(|&n| n < u64::MAX).ok_or_else(seq_err)?;
+    let (prev_hash, evicting) = (self.head(), self.entries.len() >= self.limits.max_entries);
     let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind);
     let leaf_hash = merkle_leaf_hash(&entry_hash);
-    if self.entries.len() >= self.limits.max_entries && self.evicted_count.checked_add(1).is_none() {
-      return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() });
-    }
+    (!evicting || self.evicted_count.checked_add(1).is_some()).then_some(()).ok_or_else(seq_err)?;
     self.tiles.append_leaf(seq, leaf_hash)?;
-    if self.entries.len() >= self.limits.max_entries
-      && let Some(evicted) = self.entries.pop_front()
-    {
+    if evicting && let Some(evicted) = self.entries.pop_front() {
       if self.evicted_frontier.len() == self.evicted_count {
         self.evicted_frontier.push(&evicted.entry_hash);
       }
@@ -506,7 +394,6 @@ impl IntegrityLedger {
     self.frontier.push_leaf_hash(leaf_hash);
     Ok(&self.entries[idx])
   }
-
   pub fn verify(&self) -> Result<(), IntegrityError> {
     check_anchor(self.evicted_count, self.anchor_prev_hash, self.entries.len())?;
     let (mut prev, mut index) = (self.anchor_prev_hash, 0usize);
@@ -514,41 +401,30 @@ impl IntegrityLedger {
     for e in s1.iter().chain(s2.iter()) {
       let expected_seq = self.evicted_count.checked_add(index as u64).ok_or(IntegrityError::SequenceMismatch { index, expected: u64::MAX, actual: self.evicted_count.saturating_add(index as u64) })?;
       check_entry((index, expected_seq, prev), e.seq, e.prev_hash, e.payload_hash, &e.kind, e.entry_hash)?;
-      prev = e.entry_hash;
-      index += 1;
+      (prev, index) = (e.entry_hash, index + 1);
     }
     self.verified.store(true, Ordering::Release);
     Ok(())
   }
-
   pub(crate) fn ensure_verified(&self) -> Result<(), IntegrityError> {
     if self.verified.load(Ordering::Acquire) { Ok(()) } else { self.verify() }
   }
-
   pub fn verify_prefix(&self, entry_count: u64, head_hash: &Blake3Hash) -> Result<(), IntegrityError> {
     self.ensure_verified()?;
     let total = self.total_count();
-    if total < entry_count {
-      return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: entry_count, actual: total });
-    }
+    (total >= entry_count).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: entry_count, actual: total })?;
     let actual = self.head_at(entry_count).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: entry_count, actual: self.evicted_count })?;
     check_digest("ledger checkpoint continuity", *head_hash, actual)
   }
-
   fn subtree_hash(&self, lo: u64, hi: u64, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
     if lo >= hi || hi > self.total_count() {
       return Ok(None);
     }
-    if self.frontier.len() == self.total_count()
-      && let Some(h) = self.frontier.subtree_hash(lo, hi)
-    {
+    if let Some(h) = (self.frontier.len() == self.total_count()).then(|| self.frontier.subtree_hash(lo, hi)).flatten() {
       return Ok(Some(h));
     }
     if hi <= self.evicted_count {
-      if let Some(h) = self.evicted_frontier.subtree_hash(lo, hi) {
-        return Ok(Some(h));
-      }
-      if let Some(h) = self.tiles.subtree_hash(self.total_count(), lo, hi, cache)? {
+      if let Some(h) = self.evicted_frontier.subtree_hash(lo, hi).map_or_else(|| self.tiles.subtree_hash(self.total_count(), lo, hi, cache), |h| Ok(Some(h)))? {
         return Ok(Some(h));
       }
       if hi - lo <= 1 {
@@ -561,65 +437,43 @@ impl IntegrityLedger {
       {
         return Ok(Some(h));
       }
-      let (Some(start), Some(end)) = (usize::try_from(lo - self.evicted_count).ok(), usize::try_from(hi - self.evicted_count).ok()) else {
-        return Ok(None);
-      };
-      let (s1, s2) = self.entries.as_slices();
-      let (mut stack, mut depth) = ([Blake3Hash::ZERO; 64], 0usize);
+      let (Some(start), Some(end)) = (usize::try_from(lo - self.evicted_count).ok(), usize::try_from(hi - self.evicted_count).ok()) else { return Ok(None) };
+      let ((s1, s2), mut stack, mut depth) = (self.entries.as_slices(), [Blake3Hash::ZERO; 64], 0usize);
       for (offset, e) in s1[start.min(s1.len())..end.min(s1.len())].iter().chain(&s2[start.saturating_sub(s1.len())..end.saturating_sub(s1.len())]).enumerate() {
         let (mut cur, mut s) = (merkle_leaf_hash(&e.entry_hash), offset as u64);
         while (s & 1) == 1 {
           depth -= 1;
-          cur = merkle_node_hash(&stack[depth], &cur);
-          s >>= 1;
+          (cur, s) = (merkle_node_hash(&stack[depth], &cur), s >> 1);
         }
-        stack[depth] = cur;
-        depth += 1;
+        (stack[depth], depth) = (cur, depth + 1);
       }
-      let mut acc = stack[depth - 1];
-      while depth > 1 {
-        depth -= 1;
-        acc = merkle_node_hash(&stack[depth - 1], &acc);
-      }
-      return Ok(Some(acc));
+      return Ok(Some(stack[..depth - 1].iter().rev().fold(stack[depth - 1], |acc, p| merkle_node_hash(p, &acc))));
     }
     let mid = lo + largest_power_of_two_less_than(hi - lo);
-    let (Some(left), Some(right)) = (self.subtree_hash(lo, mid, cache)?, self.subtree_hash(mid, hi, cache)?) else {
-      return Ok(None);
-    };
+    let (Some(left), Some(right)) = (self.subtree_hash(lo, mid, cache)?, self.subtree_hash(mid, hi, cache)?) else { return Ok(None) };
     Ok(Some(merkle_node_hash(&left, &right)))
   }
-
   pub fn merkle_inclusion_proof(&self, seq: u64) -> Result<MerkleInclusionProof, IntegrityError> {
     self.ensure_verified()?;
     let tree_size = self.total_count();
-    if seq >= tree_size {
-      return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: tree_size, actual: seq });
-    }
-    if self.evicted_frontier.len() != self.evicted_count || (seq < self.evicted_count && !self.tiles.has_leaf(tree_size, seq)?) {
-      return Err(IntegrityError::SequenceMismatch { index: 0, expected: seq, actual: self.evicted_count });
-    }
+    (seq < tree_size).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: tree_size, actual: seq })?;
+    let evicted_err = || IntegrityError::SequenceMismatch { index: 0, expected: seq, actual: self.evicted_count };
+    (self.evicted_frontier.len() == self.evicted_count && (seq >= self.evicted_count || self.tiles.has_leaf(tree_size, seq)?)).then_some(()).ok_or_else(evicted_err)?;
     let (mut hashes, mut cache) = (Vec::new(), ProofTileCache::new());
-    let mut subtree = |lo: u64, hi: u64| self.subtree_hash(lo, hi, &mut cache);
-    build_inclusion_path_with(seq, 0, tree_size, &mut hashes, &mut subtree)?.ok_or(IntegrityError::SequenceMismatch { index: 0, expected: seq, actual: self.evicted_count })?;
+    build_inclusion_path_with(seq, 0, tree_size, &mut hashes, &mut |lo, hi| self.subtree_hash(lo, hi, &mut cache))?.ok_or_else(evicted_err)?;
     Ok(MerkleInclusionProof { leaf_index: seq, tree_size, hashes })
   }
-
   pub fn merkle_consistency_proof(&self, old_size: u64) -> Result<MerkleConsistencyProof, IntegrityError> {
     self.ensure_verified()?;
     let new_size = self.total_count();
-    if old_size > new_size {
-      return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: old_size, actual: new_size });
-    }
+    (old_size <= new_size).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: old_size, actual: new_size })?;
     if old_size == 0 || old_size == new_size {
       return Ok(MerkleConsistencyProof { old_size, new_size, hashes: Vec::new() });
     }
-    if self.evicted_frontier.len() != self.evicted_count {
-      return Err(IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: self.evicted_count });
-    }
+    let evicted_err = || IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: self.evicted_count };
+    (self.evicted_frontier.len() == self.evicted_count).then_some(()).ok_or_else(evicted_err)?;
     let (mut hashes, mut cache) = (Vec::new(), ProofTileCache::new());
-    let mut subtree = |lo: u64, hi: u64| self.subtree_hash(lo, hi, &mut cache);
-    build_consistency_subproof_with(old_size, 0, new_size, true, &mut hashes, &mut subtree)?.ok_or(IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: self.evicted_count })?;
+    build_consistency_subproof_with(old_size, 0, new_size, true, &mut hashes, &mut |lo, hi| self.subtree_hash(lo, hi, &mut cache))?.ok_or_else(evicted_err)?;
     Ok(MerkleConsistencyProof { old_size, new_size, hashes })
   }
 }

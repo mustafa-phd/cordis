@@ -10,11 +10,9 @@ use std::{
   pin::Pin,
   sync::Arc,
 };
-
 macro_rules! impl_from {
   ($($src:ty => $dst:ty : |$v:ident| $body:expr);* $(;)?) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })* };
 }
-
 mod error;
 pub mod events;
 pub mod extract;
@@ -30,7 +28,6 @@ pub mod server;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 pub mod tls;
 pub mod wasm;
-
 type Res<T> = Result<T, ServerError>;
 pub type Headers = HttpHeaders;
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
@@ -38,16 +35,13 @@ pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
 pub use ntex::util::Bytes as NativeBytes;
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<NativeBytes>> + Send>>;
-
 pub(crate) fn downcast_arc<T: Send + Sync + 'static>(map: &HashMap<TypeId, Arc<dyn Any + Send + Sync>>) -> Option<Arc<T>> {
   map.get(&TypeId::of::<T>()).and_then(|v| Arc::clone(v).downcast::<T>().ok())
 }
-
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "rate-limit", feature = "static-files")))]
 pub(crate) use cordis_integrity::ascii::fmt_u64;
 pub(crate) use cordis_integrity::ascii::{fmt_i64, fmt_u128};
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [u8; N]) -> &[u8] {
   use std::io::Write;
   let mut cur = std::io::Cursor::new(&mut buf[..]);
@@ -55,7 +49,6 @@ pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [
   let n = cur.position() as usize;
   &buf[..n]
 }
-
 pub use events::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use extract::Handler;

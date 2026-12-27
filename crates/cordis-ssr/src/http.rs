@@ -1,11 +1,9 @@
 use alloc::string::String;
 pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_token};
-
 #[inline]
 pub(crate) fn lookup_sorted(s: &str, allowed: &[&'static str]) -> Option<&'static str> {
   allowed.binary_search_by(|cand| cand.as_bytes().iter().copied().cmp(s.as_bytes().iter().map(u8::to_ascii_lowercase))).ok().map(|i| allowed[i])
 }
-
 #[inline]
 pub(crate) fn is_protocol_relative(s: &str) -> bool {
   let b = s.as_bytes();
@@ -15,18 +13,13 @@ pub(crate) fn is_protocol_relative(s: &str) -> bool {
   let mut it = b.iter().copied().filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'));
   matches!((it.next(), it.next()), (Some(b'/' | b'\\'), Some(b'/' | b'\\')))
 }
-
 #[inline]
 pub(crate) fn is_same_origin_path(s: &str) -> bool {
   s.starts_with('/') && !s.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') && !is_protocol_relative(s)
 }
-
-#[inline]
 pub(crate) fn allowlisted_preload_as(s: &str) -> Option<&'static str> {
   lookup_sorted(s, &["audio", "fetch", "font", "image", "script", "style", "track", "video"])
 }
-
-#[inline]
 pub(crate) fn allowlisted_crossorigin(s: &str) -> Option<&'static str> {
   lookup_sorted(s, &["", "anonymous", "use-credentials"])
 }
@@ -66,7 +59,6 @@ pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossori
   }
   Some(out)
 }
-
 /// Returns `true` if `user_agent` identifies an HTML-limited search crawler or social/link-preview bot
 /// that should receive in-order SSR HTML rather than JS-driven out-of-order streaming chunks.
 ///

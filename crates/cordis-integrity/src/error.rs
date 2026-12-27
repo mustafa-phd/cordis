@@ -1,12 +1,10 @@
+use crate::hash::Blake3Hash;
 use alloc::string::String;
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 use alloc::string::ToString;
 use core::fmt;
 
-use crate::hash::Blake3Hash;
-
 pub(crate) const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegrityError {
   InvalidLength {
@@ -85,7 +83,6 @@ pub enum IntegrityError {
     message: String,
   },
 }
-
 impl_display_error!(IntegrityError, |s, f| match s {
   Self::InvalidLength { kind, expected, actual } => write!(f, "invalid {kind} length: expected {expected} bytes, got {actual}"),
   Self::InvalidHex(m) => write!(f, "invalid hex digest: {m}"),
@@ -112,92 +109,75 @@ impl_display_error!(IntegrityError, |s, f| match s {
   Self::LimitExceeded { kind, limit, actual } => write!(f, "{kind} limit exceeded: max {limit}, got {actual}"),
   Self::Io { path, message } => write!(f, "I/O error for {path}: {message}"),
 });
-
 pub(crate) fn to_arr<const N: usize>(slice: &[u8], kind: &'static str) -> Result<[u8; N], IntegrityError> {
   slice.try_into().map_err(|_| IntegrityError::InvalidLength { kind, expected: N, actual: slice.len() })
 }
-
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[inline]
+pub(crate) fn check_limit(actual: usize, limit: usize, kind: &'static str) -> Result<(), IntegrityError> {
+  (actual <= limit).then_some(()).ok_or(IntegrityError::LimitExceeded { kind, limit, actual })
+}
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) fn ser_err(e: impl fmt::Display) -> IntegrityError {
   IntegrityError::Serialization(e.to_string())
 }
-
 #[cfg(feature = "pqc")]
 pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(), IntegrityError> {
   (actual == expected).then_some(()).ok_or_else(|| IntegrityError::Serialization(alloc::format!("unsupported {label} version {actual} (expected {expected})")))
 }
-
 #[inline]
 pub(crate) fn check_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash) -> Result<(), IntegrityError> {
   (expected == actual).then_some(()).ok_or_else(|| IntegrityError::DigestMismatch { label: label.into(), expected, actual })
 }
-
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 #[inline]
 pub(crate) fn check_bounded_str(len: usize, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<(), IntegrityError> {
-  if len == 0
-    && let Some(msg) = empty_err
-  {
+  if let Some(msg) = empty_err.filter(|_| len == 0) {
     return Err(IntegrityError::Serialization(msg.into()));
   }
-  if len > max {
-    return Err(IntegrityError::LimitExceeded { kind, limit: max, actual: len });
-  }
-  Ok(())
+  check_limit(len, max, kind)
 }
-
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
-  struct BoundedStrVisitor(usize, &'static str, Option<&'static str>);
-  impl BoundedStrVisitor {
-    fn check<E: serde::de::Error>(&self, v: &str) -> Result<(), E> {
-      check_bounded_str(v.len(), self.0, self.1, self.2).map_err(E::custom)
-    }
-  }
-  impl serde::de::Visitor<'_> for BoundedStrVisitor {
+  struct V(usize, &'static str, Option<&'static str>);
+  impl serde::de::Visitor<'_> for V {
     type Value = String;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       write!(f, "{}{} (max {} bytes)", if self.2.is_some() { "non-empty " } else { "" }, self.1, self.0)
     }
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
-      self.check(v)?;
-      Ok(alloc::borrow::ToOwned::to_owned(v))
+      self.visit_string(alloc::borrow::ToOwned::to_owned(v))
     }
     fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
-      self.check(&v)?;
+      check_bounded_str(v.len(), self.0, self.1, self.2).map_err(E::custom)?;
       Ok(v)
     }
   }
-  d.deserialize_str(BoundedStrVisitor(max, kind, empty_err))
+  d.deserialize_str(V(max, kind, empty_err))
 }
-
 pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<alloc::vec::Vec<T>, D::Error> {
-  struct SeqVisitor<T>(usize, &'static str, core::marker::PhantomData<T>);
-  impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for SeqVisitor<T> {
+  struct V<T>(usize, &'static str, core::marker::PhantomData<T>);
+  impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
     type Value = alloc::vec::Vec<T>;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       write!(f, "a sequence of at most {} {}", self.0, self.1)
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      if let Some(hint) = seq.size_hint()
-        && hint > self.0
-      {
-        return Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual: hint }));
+      if let Some(actual) = seq.size_hint().filter(|&h| h > self.0) {
+        return Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual }));
       }
       let mut out = alloc::vec::Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(self.0).min(1024)));
       while let Some(item) = seq.next_element()? {
         if out.len() >= self.0 {
-          let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
-          return Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual }));
+          return Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual: out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0)) }));
         }
         out.push(item);
       }
       Ok(out)
     }
   }
-  d.deserialize_seq(SeqVisitor(max, kind, core::marker::PhantomData))
+  d.deserialize_seq(V(max, kind, core::marker::PhantomData))
 }
-
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 #[inline]
 pub(crate) fn map_encode_bounded_err<T: serde::Serialize + ?Sized>(value: &T, err: crate::codec::PostcardDecodeError, kind: &'static str) -> IntegrityError {
@@ -206,7 +186,6 @@ pub(crate) fn map_encode_bounded_err<T: serde::Serialize + ?Sized>(value: &T, er
     other => ser_err(other),
   }
 }
-
 #[cfg(feature = "pqc")]
 pub(crate) fn map_decode_err(err: crate::codec::PostcardDecodeError, bytes_kind: &'static str, label: &str) -> IntegrityError {
   use crate::codec::PostcardDecodeError as E;

@@ -90,21 +90,19 @@ pub(super) fn has_trailing_sep(s: &str) -> bool {
 pub(super) fn to_path(url: &Url) -> FsResult<(PathBuf, bool)> {
   ensure(url.scheme() == "file", || inv(url, "expected file URL"))?;
   let p = url.to_file_path().map_err(|()| inv(url, "invalid file URL"))?;
-  let trail = has_trailing_separator(&p) && p.parent().is_some();
-  Ok((p, trail))
+  Ok((p.clone(), has_trailing_separator(&p) && p.parent().is_some()))
 }
 pub(super) fn to_path_cow(url: &Url) -> FsResult<(Cow<'_, Path>, bool)> {
   ensure(url.scheme() == "file", || inv(url, "expected file URL"))?;
   #[cfg(unix)]
+  if let s = url.path()
+    && s.starts_with('/')
+    && url.host_str().is_none_or(|h| h.is_empty() || h == "localhost")
+    && !s.as_bytes().contains(&b'%')
   {
-    let path_str = url.path();
-    if path_str.starts_with('/') && url.host_str().is_none_or(|h| h.is_empty() || h == "localhost") && !path_str.as_bytes().contains(&b'%') {
-      let trail = path_str.len() > 1 && path_str.as_bytes()[path_str.len() - 1] == b'/';
-      return Ok((Cow::Borrowed(Path::new(path_str)), trail));
-    }
+    return Ok((Cow::Borrowed(Path::new(s)), s.len() > 1 && s.as_bytes()[s.len() - 1] == b'/'));
   }
-  let (p, trail) = to_path(url)?;
-  Ok((Cow::Owned(p), trail))
+  to_path(url).map(|(p, t)| (Cow::Owned(p), t))
 }
 pub(super) fn to_entry(p: &Path) -> Cow<'_, Path> {
   if !has_trailing_separator(p) {
@@ -147,6 +145,9 @@ pub(super) fn join_rel_to_url(base_url: Option<&Url>, canon_root: &Path, rel: &P
     if let Some(rs) = rel.to_str()
       && rs.as_bytes().iter().all(|&b| b > 0x20 && !matches!(b, b'%' | b'?' | b'#' | b'\\') && b < 0x80)
     {
+      if !dir && orig.as_str().strip_prefix(base.as_str()) == Some(rs) {
+        return Ok(orig.clone());
+      }
       let bp = base.path().trim_end_matches('/');
       let mut p = String::with_capacity(bp.len() + 1 + rs.len() + usize::from(dir));
       p.push_str(bp);
@@ -298,6 +299,20 @@ pub(super) fn cap_meta(dir: &CapDir, rel: &Path, follow: bool) -> io::Result<Cap
   } else {
     dir.symlink_metadata(rel)
   }
+}
+#[cfg(target_os = "linux")]
+pub(super) fn statx_nofollow(dir: &CapDir, rel: &Path) -> io::Result<Option<Stats>> {
+  use rustix::fs::{AtFlags, FileType, StatxFlags, makedev, statx};
+  use std::os::fd::AsFd as _;
+  let st = statx(dir.as_fd(), rel, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BASIC_STATS | StatxFlags::BTIME).map_err(io::Error::from)?;
+  let ft = FileType::from_raw_mode(st.stx_mode.into());
+  if ft == FileType::Symlink {
+    return Ok(None);
+  }
+  let et = entry_type_of(ft == FileType::RegularFile, ft == FileType::Directory, false);
+  let bt = (st.stx_mask & StatxFlags::BTIME.bits() != 0).then(|| unix_ts_to_ms(st.stx_btime.tv_sec, st.stx_btime.tv_nsec.into()));
+  let dev = makedev(st.stx_dev_major, st.stx_dev_minor);
+  Ok(Some(build_stats(et, st.stx_size, bt, st.stx_mode.into(), (dev, st.stx_ino), (st.stx_mtime.tv_sec, st.stx_mtime.tv_nsec.into()), (st.stx_atime.tv_sec, st.stx_atime.tv_nsec.into()))))
 }
 
 pub(super) fn ms_to_system_time(ms: i64, url: &Url) -> FsResult<SystemTime> {

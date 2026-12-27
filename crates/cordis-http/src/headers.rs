@@ -9,25 +9,16 @@ use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 use std::sync::{Arc, LazyLock};
-const VALID_FIELD_BYTE: [bool; 256] = {
-  let (mut t, mut i) = ([true; 256], 0usize);
-  while i < 256 {
-    let b = i as u8;
-    t[i] = !(b <= 0x08 || (b >= 0x0A && b <= 0x1F) || b == 0x7F);
-    i += 1;
-  }
-  t
-};
 #[inline]
 pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
   let bytes = v.as_bytes();
-  let Some(first_bad) = bytes.iter().position(|&b| !VALID_FIELD_BYTE[b as usize]) else { return Cow::Borrowed(v) };
+  let Some(first_bad) = bytes.iter().position(|&b| cordis_integrity::HTTP_FIELD_VAL_LUT[b as usize] == 0) else { return Cow::Borrowed(v) };
   let (mut out, mut seg) = (String::with_capacity(bytes.len() - 1), first_bad + 1);
   if first_bad > 0 {
     out.push_str(&v[..first_bad]);
   }
   for i in (first_bad + 1)..bytes.len() {
-    if !VALID_FIELD_BYTE[bytes[i] as usize] {
+    if cordis_integrity::HTTP_FIELD_VAL_LUT[bytes[i] as usize] == 0 {
       if seg < i {
         out.push_str(&v[seg..i]);
       }

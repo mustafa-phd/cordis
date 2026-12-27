@@ -19,20 +19,6 @@ macro_rules! byte_table {
 const SAFE_URL_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !matches!(b, b'\\' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}'));
 const LOWER_HOST_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'));
 const SIMPLE_PATH_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !matches!(b, b'?' | b'#' | b'\\' | b'%' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}'));
-const HEX_NIBBLE: [u8; 256] = {
-  let (mut t, mut i) = ([0xFFu8; 256], 0usize);
-  while i < 256 {
-    t[i] = match i as u8 {
-      b'0'..=b'9' => (i as u8) - b'0',
-      b'a'..=b'f' => (i as u8) - b'a' + 10,
-      b'A'..=b'F' => (i as u8) - b'A' + 10,
-      _ => 0xFF,
-    };
-    i += 1;
-  }
-  t
-};
-
 #[inline]
 pub fn mime_type_for_path(path: &str) -> &'static str {
   let (b, len) = (path.as_bytes(), path.len());
@@ -83,7 +69,7 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
 #[inline(always)]
 fn hex_byte(b: &[u8], pos: usize) -> Option<u8> {
   bail_if!(pos + 2 >= b.len(), None);
-  let (hi, lo) = (HEX_NIBBLE[b[pos + 1] as usize], HEX_NIBBLE[b[pos + 2] as usize]);
+  let (hi, lo) = (cordis_integrity::HEX_NIBBLE_LUT[b[pos + 1] as usize], cordis_integrity::HEX_NIBBLE_LUT[b[pos + 2] as usize]);
   ((hi | lo) < 16).then_some((hi << 4) | lo)
 }
 #[inline]
