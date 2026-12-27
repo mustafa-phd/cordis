@@ -766,7 +766,7 @@ fn wasi_http_incoming_and_outgoing_trailers() {
   assert_eq!(second, first);
 
   // 2. StreamingResponse::trailers forwarding
-  let mut streaming_resp = StreamingResponse { status: 200, headers: HttpHeaders::new(), body: IncomingBodyStream::from_response_bytes(b"payload").with_trailers(expected.clone()) };
+  let mut streaming_resp = StreamingResponse { status: 200, headers: HttpHeaders::new(), body: IncomingBodyStream::from_response_bytes(b"payload").with_trailers(expected.clone()), trailers: None };
   assert!(matches!(streaming_resp.trailers(), Err(HttpError::Transport(_))));
   assert_eq!(streaming_resp.read_body_to_end(64).expect("read body"), b"payload");
   assert_eq!(streaming_resp.trailers().expect("response trailers"), Some(expected.clone()));
@@ -811,15 +811,36 @@ fn wasi_http_incoming_and_outgoing_trailers() {
 
   let ok = router.handle_buffered(Request::get("/with-trailers")).expect("valid outgoing trailers");
   assert_eq!((ok.status_code(), ok.body_text().unwrap()), (200, "streamed-body"));
+  assert_eq!(ok.trailers().and_then(|t| t.get("x-digest")), Some("deadbeef"));
 
   let empty = router.handle_buffered(Request::get("/empty-trailers")).expect("empty outgoing trailers");
   assert_eq!((empty.status_code(), empty.body_text().unwrap()), (200, "no-trailers"));
+  assert!(empty.trailers().is_none());
 
   let head = router.handle_buffered(Request::head("/with-trailers")).expect("HEAD suppresses body and trailers");
   assert_eq!((head.status_code(), head.body_text().unwrap()), (200, ""));
+  assert!(head.trailers().is_none());
 
   for req in [Request::get("/forbidden-trailer"), Request::head("/forbidden-trailer"), Request::get("/invalid-trailer")] {
     let err = router.handle_buffered(req).expect_err("forbidden or invalid trailer must fail");
     assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
+  }
+
+  // RFC 9110 Section 6.5.1 forbidden trailer fields must all be rejected.
+  for forbidden in [
+    "set-cookie", "authorization", "host", "transfer-encoding", "content-length", "content-type", "content-encoding", "content-range", "cache-control", "age", "date", "location", "www-authenticate",
+    "cookie", "trailer", "te", "upgrade", "connection",
+  ] {
+    let mut r = StreamingRouter::new();
+    let name = forbidden.to_owned();
+    r.get("/t", move |_, _, w| {
+      let mut out = w.start(200, HttpHeaders::new())?;
+      out.write_str("x")?;
+      let mut trailers = HttpHeaders::new();
+      trailers.append(name.clone(), "val");
+      out.finish_with_trailers(trailers)
+    });
+    let err = r.handle_buffered(Request::get("/t")).expect_err(&format!("forbidden trailer {forbidden} must fail"));
+    assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error for {forbidden}: {err:?}");
   }
 }

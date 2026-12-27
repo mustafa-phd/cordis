@@ -2667,3 +2667,45 @@ async fn ssr_bridge_has_slot_provider_tracks_per_slot_registration() {
   assert!(unreg.removed);
   assert!(!bridge.has_slot_provider("header"));
 }
+
+#[cfg(feature = "bridge-server")]
+#[tokio::test]
+async fn server_bridge_rejects_unicode_whitespace_control_chars_and_canonicalizes_routes() {
+  use cordis_package_wasm::bridges::{ServerRouteRegistry, server_rpc_service};
+  use cordis_package_wasm::wire::services::server::{RegisterRouteRequest, RegisterRouteResponse};
+
+  let ctx = Context::new();
+  let registry = ServerRouteRegistry::new().with_reserved_route_prefixes(["/hmr", "/admin/internal"]);
+  let svc = server_rpc_service(registry.clone());
+  let caller = WasmRpcCallerContext::for_plugin(88, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_context(ctx.clone());
+
+  // Unicode whitespace (NBSP, em-space, ideographic space) and control chars must be rejected.
+  for bad_path in ["\u{00A0}/hmr", "/\u{2003}hmr", "/\u{3000}admin/internal", "/api/\u{00A0}x", "/api/\u{0000}x", "/api/\u{007f}x", "/\t/hmr", "/\r/hmr", "/\n/hmr"] {
+    let err = svc
+      .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: bad_path.into(), event_name: "ev".into() }).unwrap())
+      .await
+      .expect_err(&format!("route {bad_path:?} must be rejected"));
+    assert!(err.contains("access denied") || err.contains("whitespace") || err.contains("control"), "unexpected error for {bad_path:?}: {err}");
+  }
+
+  // Canonicalization prevents double-slash / trailing-slash bypasses and deduplicates identical canonical routes.
+  for bypass in ["//hmr", "/hmr/", "//admin//internal/"] {
+    let err = svc
+      .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: bypass.into(), event_name: "ev".into() }).unwrap())
+      .await
+      .expect_err(&format!("bypass {bypass:?} must be rejected"));
+    assert!(err.contains("reserved"), "expected reserved prefix denial for {bypass:?}, got: {err}");
+  }
+
+  // Registering /api//items/ canonicalizes to /api/items when stored and mounted.
+  let server = cordis_server::Server::new_in_memory(&ctx, cordis_server::ServerConfig::default()).unwrap();
+  let bridge = cordis_package_wasm::bridges::WasmHttpBridge::new(server.clone());
+  let _ = registry.attach_http_bridge(bridge);
+  let r1_raw = svc
+    .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/api//items/".into(), event_name: "ev".into() }).unwrap())
+    .await
+    .expect("canonicalizable route must succeed");
+  let r1: RegisterRouteResponse = cordis_package_wasm::decode_postcard(&r1_raw).unwrap();
+  assert!(r1.route_id > 0);
+  assert_eq!(registry.route_count(), 1);
+}

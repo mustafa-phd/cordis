@@ -164,7 +164,7 @@ pub mod loader {
   #[cfg(feature = "wasi-http")]
   pub use crate::runtime::{
     DEFAULT_MAX_HTTP_CHAIN_DEPTH, LOCAL_HTTP_SERVICE_DOMAIN, WasiHttpErrorCode, WasiHttpIncomingRequestData, WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest,
-    WasiHttpOutboundHookResponse, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse,
+    WasiHttpOutboundHookResponse, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse, WasiHttpTrailersReceiver, ready_wasi_http_trailers_receiver,
   };
   #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
   pub use crate::stores::{KvStore, VariablesStore};

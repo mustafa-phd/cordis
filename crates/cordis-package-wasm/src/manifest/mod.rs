@@ -119,11 +119,68 @@ fn preopen_host_paths_match(a: &str, b: &str) -> bool {
   }
 }
 def_struct! {
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default, deny_unknown_fields)] pub struct WasmWasiPolicy {
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(default, deny_unknown_fields)] pub struct WasmWasiPolicy {
     pub stdio_mode: WasmWasiStdioMode, pub allow_stdout: bool, pub allow_stderr: bool, pub env: BTreeMap<String, String>, pub args: Vec<String>, pub allow_wall_clock: bool,
     pub allow_monotonic_clock: bool, pub max_stdio_line_bytes: Option<usize>, pub max_stdio_buffer_bytes: Option<usize>, pub preopened_dirs: Vec<WasmWasiPreopenDir>,
-    pub allow_tcp: bool, pub allow_udp: bool, pub allow_ip_name_lookup: bool, pub allowed_socket_addrs: BTreeSet<String>,
+    pub allow_tcp: bool, pub allow_udp: bool, pub allow_ip_name_lookup: bool, pub allowed_socket_addrs: BTreeSet<String>, pub allowed_bind_addrs: BTreeSet<String>,
+    pub allowed_dns_hosts: BTreeSet<String>, pub block_private_ips: bool, pub allow_loopback: bool,
   }
+}
+impl Default for WasmWasiPolicy {
+  fn default() -> Self {
+    Self {
+      stdio_mode: WasmWasiStdioMode::default(),
+      allow_stdout: false,
+      allow_stderr: false,
+      env: BTreeMap::new(),
+      args: Vec::new(),
+      allow_wall_clock: false,
+      allow_monotonic_clock: false,
+      max_stdio_line_bytes: None,
+      max_stdio_buffer_bytes: None,
+      preopened_dirs: Vec::new(),
+      allow_tcp: false,
+      allow_udp: false,
+      allow_ip_name_lookup: false,
+      allowed_socket_addrs: BTreeSet::new(),
+      allowed_bind_addrs: BTreeSet::new(),
+      allowed_dns_hosts: BTreeSet::new(),
+      block_private_ips: true,
+      allow_loopback: false,
+    }
+  }
+}
+fn validate_socket_addr_set(addrs: &BTreeSet<String>, field: &str) -> Result<(), WasmHostError> {
+  for addr in addrs {
+    bail_if!(addr.trim().is_empty(), Err(inv(format!("wasi.{field} entry cannot be empty"))));
+    bail_if!(addr.as_bytes().contains(&0), Err(inv(format!("wasi.{field} entry cannot contain NUL"))));
+    bail_if!(addr.trim() != addr || addr.parse::<std::net::SocketAddr>().is_err(), Err(inv(format!("wasi.{field} entry {addr:?} is not a valid IP:port socket address"))));
+  }
+  Ok(())
+}
+fn normalize_dns_host_entry(host: &str) -> Option<String> {
+  let trimmed = host.trim_end_matches('.');
+  bail_if!(
+    trimmed.is_empty() || host.trim() != host || host.as_bytes().contains(&0) || host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\' | '@' | ':')),
+    None
+  );
+  bail_if!(trimmed.split('.').any(str::is_empty), None);
+  Some(trimmed.to_ascii_lowercase())
+}
+fn clamp_socket_addr_set(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usize) -> BTreeSet<String> {
+  let mut out = BTreeSet::new();
+  bail_if!(max == 0 || req.is_empty() || ceiling.is_empty(), out);
+  let ceiling_addrs: HashSet<std::net::SocketAddr> = ceiling.iter().filter_map(|s| s.parse::<std::net::SocketAddr>().ok()).collect();
+  for addr in req {
+    when!(out.len() >= max => break);
+    if addr.trim() == addr
+      && let Ok(parsed) = addr.parse::<std::net::SocketAddr>()
+      && ceiling_addrs.contains(&parsed)
+    {
+      out.insert(addr.clone());
+    }
+  }
+  out
 }
 impl WasmWasiPolicy {
   methods! { pub fn new() -> Self => Self::default(); }
@@ -137,6 +194,8 @@ impl WasmWasiPolicy {
     with_tcp(a: bool) => allow_tcp = a;
     with_udp(a: bool) => allow_udp = a;
     with_ip_name_lookup(a: bool) => allow_ip_name_lookup = a;
+    with_block_private_ips(b: bool) => block_private_ips = b;
+    with_allow_loopback(a: bool) => allow_loopback = a;
     with_max_stdio_line_bytes(b: usize) => max_stdio_line_bytes = Some(b);
     with_max_stdio_buffer_bytes(b: usize) => max_stdio_buffer_bytes = Some(b);
   }
@@ -146,6 +205,22 @@ impl WasmWasiPolicy {
   }
   pub fn with_allowed_socket_addrs(mut self, addrs: impl IntoIterator<Item = impl Into<String>>) -> Self {
     self.allowed_socket_addrs.extend(addrs.into_iter().map(Into::into));
+    self
+  }
+  pub fn with_allowed_bind_addr(mut self, addr: impl Into<String>) -> Self {
+    self.allowed_bind_addrs.insert(addr.into());
+    self
+  }
+  pub fn with_allowed_bind_addrs(mut self, addrs: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.allowed_bind_addrs.extend(addrs.into_iter().map(Into::into));
+    self
+  }
+  pub fn with_allowed_dns_host(mut self, host: impl Into<String>) -> Self {
+    self.allowed_dns_hosts.insert(host.into());
+    self
+  }
+  pub fn with_allowed_dns_hosts(mut self, hosts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.allowed_dns_hosts.extend(hosts.into_iter().map(Into::into));
     self
   }
   pub fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
@@ -197,10 +272,10 @@ impl WasmWasiPolicy {
         bail_if!(!seen_guests.insert(norm_guest), Err(inv(format!("wasi.preopened_dirs contains duplicate guest_path {:?}", dir.guest_path))));
       }
     }
-    for addr in &self.allowed_socket_addrs {
-      bail_if!(addr.trim().is_empty(), Err(inv("wasi.allowed_socket_addrs entry cannot be empty")));
-      bail_if!(addr.as_bytes().contains(&0), Err(inv("wasi.allowed_socket_addrs entry cannot contain NUL")));
-      bail_if!(addr.trim() != addr || addr.parse::<std::net::SocketAddr>().is_err(), Err(inv(format!("wasi.allowed_socket_addrs entry {addr:?} is not a valid IP:port socket address"))));
+    validate_socket_addr_set(&self.allowed_socket_addrs, "allowed_socket_addrs")?;
+    validate_socket_addr_set(&self.allowed_bind_addrs, "allowed_bind_addrs")?;
+    for host in &self.allowed_dns_hosts {
+      bail_if!(normalize_dns_host_entry(host).is_none(), Err(inv(format!("wasi.allowed_dns_hosts entry {host:?} is not a valid DNS hostname"))));
     }
     Ok(())
   }
@@ -252,16 +327,17 @@ impl WasmWasiPolicy {
     let allow_tcp = self.allow_tcp && ceiling.allow_tcp && limits.allow_tcp;
     let allow_udp = self.allow_udp && ceiling.allow_udp && limits.allow_udp;
     let allow_ip_name_lookup = self.allow_ip_name_lookup && ceiling.allow_ip_name_lookup && limits.allow_ip_name_lookup;
-    let mut allowed_socket_addrs = BTreeSet::new();
-    if (allow_tcp || allow_udp) && limits.max_socket_addrs > 0 && !self.allowed_socket_addrs.is_empty() && !ceiling.allowed_socket_addrs.is_empty() {
-      let ceiling_addrs: HashSet<std::net::SocketAddr> = ceiling.allowed_socket_addrs.iter().filter_map(|s| s.parse::<std::net::SocketAddr>().ok()).collect();
-      for addr in &self.allowed_socket_addrs {
-        when!(allowed_socket_addrs.len() >= limits.max_socket_addrs => break);
-        if addr.trim() == addr
-          && let Ok(parsed) = addr.parse::<std::net::SocketAddr>()
-          && ceiling_addrs.contains(&parsed)
+    let allowed_socket_addrs = if allow_tcp || allow_udp { clamp_socket_addr_set(&self.allowed_socket_addrs, &ceiling.allowed_socket_addrs, limits.max_socket_addrs) } else { BTreeSet::new() };
+    let allowed_bind_addrs = if allow_tcp || allow_udp { clamp_socket_addr_set(&self.allowed_bind_addrs, &ceiling.allowed_bind_addrs, limits.max_socket_addrs) } else { BTreeSet::new() };
+    let mut allowed_dns_hosts = BTreeSet::new();
+    if allow_ip_name_lookup && limits.max_socket_addrs > 0 && !self.allowed_dns_hosts.is_empty() && !ceiling.allowed_dns_hosts.is_empty() {
+      let ceiling_hosts: HashSet<String> = ceiling.allowed_dns_hosts.iter().filter_map(|h| normalize_dns_host_entry(h)).collect();
+      for host in &self.allowed_dns_hosts {
+        when!(allowed_dns_hosts.len() >= limits.max_socket_addrs => break);
+        if let Some(norm) = normalize_dns_host_entry(host)
+          && ceiling_hosts.contains(&norm)
         {
-          allowed_socket_addrs.insert(addr.clone());
+          allowed_dns_hosts.insert(norm);
         }
       }
     }
@@ -280,6 +356,10 @@ impl WasmWasiPolicy {
       allow_udp,
       allow_ip_name_lookup,
       allowed_socket_addrs,
+      allowed_bind_addrs,
+      allowed_dns_hosts,
+      block_private_ips: self.block_private_ips || ceiling.block_private_ips,
+      allow_loopback: self.allow_loopback && ceiling.allow_loopback,
     }
   }
 }
@@ -433,8 +513,10 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
           .field("env", opt(SchemaType::Map { values: Box::new(s()), min_properties: None, max_properties: None }), false)
           .field("args", opt(sa()), false)
           .field("preopened_dirs", opt(SchemaType::Array { items: Box::new(preopen_dir), max_items: None, min_items: None, unique_items: false }), false)
-          .field("allowed_socket_addrs", opt(sa()), false),
-        "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock allow_tcp allow_udp allow_ip_name_lookup",
+          .field("allowed_socket_addrs", opt(sa()), false)
+          .field("allowed_bind_addrs", opt(sa()), false)
+          .field("allowed_dns_hosts", opt(sa()), false),
+        "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock allow_tcp allow_udp allow_ip_name_lookup block_private_ips allow_loopback",
         &|| SchemaType::Boolean,
       ),
       "max_stdio_line_bytes max_stdio_buffer_bytes",

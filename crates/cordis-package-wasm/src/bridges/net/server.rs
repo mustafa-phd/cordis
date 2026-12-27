@@ -132,11 +132,8 @@ fn matches_any_prefix(prefixes: &[String], norm_segs: &[&str], matcher: impl Fn(
     matcher(norm_segs, &pfx_buf)
   })
 }
-fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_prefixes: &[String]) -> Result<(), String> {
-  bail_if!(
-    !path.starts_with('/') || path.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'\0' | b'\r' | b'\n' | b'\\' | b'?' | b'#')),
-    Err(format!("access denied: invalid plugin route path {path:?}"))
-  );
+fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_prefixes: &[String]) -> Result<String, String> {
+  bail_if!(!path.starts_with('/') || path.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#')), Err(format!("access denied: invalid plugin route path {path:?}")));
   if path
     .as_bytes()
     .windows(3)
@@ -144,8 +141,12 @@ fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_
   {
     return Err(format!("access denied: route path {path:?} cannot contain percent-encoded traversal or control bytes"));
   }
-  let mut norm_segs = Vec::new();
   for seg in path.split('/') {
+    bail_if!(seg == "." || seg == "..", Err(format!("access denied: route path {path:?} cannot contain path traversal segments")));
+  }
+  let canonical = cordis_server::RoutePath::new(path).as_str().to_owned();
+  let mut norm_segs = Vec::new();
+  for seg in canonical.split('/') {
     bail_if!(seg == "." || seg == "..", Err(format!("access denied: route path {path:?} cannot contain path traversal segments")));
     when!(!seg.is_empty() => norm_segs.push(seg));
   }
@@ -154,7 +155,7 @@ fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_
     !allowed_prefixes.is_empty() && !matches_any_prefix(allowed_prefixes, &norm_segs, |n, p| segments_match_prefix(n, p, false)),
     Err(format!("access denied: route path {path:?} is outside allowed route prefixes"))
   );
-  Ok(())
+  Ok(canonical)
 }
 #[derive(Clone)]
 pub struct WasmHttpBridge {
@@ -227,6 +228,7 @@ async fn handle_wasi_http_server_request_inner(
     path_with_query: Some(req.url().to_owned()),
     headers,
     body,
+    trailers: None,
     max_body_bytes,
     between_bytes_timeout: Some(Duration::from_millis(DEFAULT_INBOUND_STREAM_TIMEOUT_MS)),
   };
@@ -237,6 +239,7 @@ async fn handle_wasi_http_server_request_inner(
     }
     Err(_) => return Err(HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into()),
   };
+  let mut trailers_rx = resp.take_trailers_receiver();
   res.status(resp.status);
   for (k, v) in resp.headers {
     if crate::wire::services::http::is_forbidden_http_header(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) {
@@ -244,7 +247,50 @@ async fn handle_wasi_http_server_request_inner(
     }
     when!(let Ok(v_str) = String::from_utf8(v) => res.append_header(k, v_str));
   }
-  res.stream(Box::pin(resp.body.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))));
+  match trailers_rx.try_recv() {
+    Ok(Ok(None)) => {
+      res.stream(Box::pin(resp.body.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))));
+    }
+    Ok(Ok(Some(entries))) => {
+      let trailers_slot = cordis_server::ResponseTrailers::new();
+      let mut hdrs = cordis_server::Headers::new();
+      for (k, v) in entries {
+        if crate::wire::services::http::is_forbidden_http_trailer(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) {
+          continue;
+        }
+        when!(let Ok(v_str) = String::from_utf8(v) => hdrs.append(k, v_str));
+      }
+      trailers_slot.set(hdrs);
+      res.stream_with_trailers(Box::pin(resp.body.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))), trailers_slot);
+    }
+    Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+      res.stream(Box::pin(resp.body.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))));
+    }
+    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+      let trailers_slot = cordis_server::ResponseTrailers::new();
+      let slot_for_stream = trailers_slot.clone();
+      let wrapped = Box::pin(stream::unfold((resp.body, Some(trailers_rx), slot_for_stream), |(mut body, mut rx, slot)| async move {
+        if let Some(item) = body.next().await {
+          return Some((item.map_err(|e| ServerError::internal(e.to_string())), (body, rx, slot)));
+        }
+        if let Some(rx) = rx.take()
+          && let Ok(Ok(Some(entries))) = rx.await
+        {
+          let mut hdrs = cordis_server::Headers::new();
+          for (k, v) in entries {
+            if crate::wire::services::http::is_forbidden_http_trailer(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v)
+            {
+              continue;
+            }
+            when!(let Ok(v_str) = String::from_utf8(v) => hdrs.append(k, v_str));
+          }
+          slot.set(hdrs);
+        }
+        None
+      }));
+      res.stream_with_trailers(wrapped, trailers_slot);
+    }
+  }
   Ok(())
 }
 def_enum! { #[derive(Clone, Copy, PartialEq, Eq, Hash)] enum RouteMode { Buffered, ResponseStreaming, InboundStreaming, DuplexStreaming, } }
@@ -608,9 +654,13 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
           };
           let (id, encoded, active_bridge, mount_spec) = {
             let mut g = lock(&registry.inner);
-            when!(!caller.is_host() => validate_plugin_route_path(&req.path, &g.reserved_prefixes, &g.allowed_prefixes)?);
+            let canonical_path = if !caller.is_host() {
+              validate_plugin_route_path(&req.path, &g.reserved_prefixes, &g.allowed_prefixes)?
+            } else {
+              cordis_server::RoutePath::new(&req.path).as_str().to_owned()
+            };
             if caller.is_reapply() {
-              let key = RouteDedupKey { owner_id: caller.owner_id(), method: req.method.clone(), path: req.path.clone(), event_name: req.event_name.clone(), mode };
+              let key = RouteDedupKey { owner_id: caller.owner_id(), method: req.method.clone(), path: canonical_path.clone(), event_name: req.event_name.clone(), mode };
               when!(let Some(&existing_id) = g.route_dedup.get(&key) => { drop(g); return encode_rpc_bounded(&RegisterRouteResponse { route_id: existing_id }, max_bytes); });
             }
             bail_if!(g.routes.len() >= g.max_global_routes, Err(format!("global route limit exceeded (max {} routes)", g.max_global_routes)));
@@ -620,7 +670,7 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             let rec = RouteRecord {
               spec: RouteMountSpec {
                 method: req.method,
-                path: req.path,
+                path: canonical_path,
                 event_name: req.event_name,
                 mode,
                 owner_id: caller.owner_id(),

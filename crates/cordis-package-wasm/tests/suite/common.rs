@@ -517,6 +517,7 @@ pub fn wasi_streaming_request(
     path_with_query: Some(path.to_owned()),
     headers: Vec::new(),
     body,
+    trailers: None,
     max_body_bytes,
     between_bytes_timeout,
   }

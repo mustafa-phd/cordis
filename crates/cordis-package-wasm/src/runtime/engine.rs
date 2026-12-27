@@ -309,8 +309,14 @@ impl LivePluginInstance {
   pub(super) fn should_recycle_on_checkin(&self) -> bool {
     let basic =
       self.limits.max_invocations_per_instance.is_some_and(|max| self.invocations >= max) || self.limits.max_idle_memory_bytes.is_some_and(|max| self.store.data().current_memory_bytes() > max);
+    bail_if!(basic, true);
+    #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+    {
+      let heap_high_water = (self.limits.max_wasi_http_host_bytes / 2).max(1);
+      bail_if!(self.store.data().host_heap_used_bytes() >= heap_high_water, true);
+    }
     #[cfg(feature = "wasi-cloud")]
-    if !basic {
+    {
       let live = self.store.data().live_wasi_cloud_handles();
       if live > 0 {
         #[cfg(feature = "wasi-http")]
@@ -319,7 +325,7 @@ impl LivePluginInstance {
         return live >= high_water;
       }
     }
-    basic
+    false
   }
   pub(super) fn is_idle_expired(&self, now: tokio::time::Instant) -> bool {
     self.limits.idle_ttl.is_some_and(|ttl| self.last_used_at.is_some_and(|t| now.saturating_duration_since(t) >= ttl))
@@ -371,6 +377,19 @@ impl LivePluginInstance {
 pub(super) fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits) -> Result<Store<WasmStoreState>, WasmHostError> {
   let mut store = Store::new(engine, state);
   store.limiter(|s| &mut s.limits);
+  store.call_hook(|store, _hook| {
+    use wasmtime::AsContext;
+    let data = store.data();
+    let pending = data.pending_wasi_fuel.load(Ordering::Relaxed);
+    if pending > 0
+      && data.invocation_fuel_budget.is_some()
+      && let Ok(remaining) = store.as_context().get_fuel()
+      && remaining < pending
+    {
+      return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
+    }
+    Ok(())
+  });
   let hostcall_fuel_cap = limits.max_payload_bytes.saturating_add(2 * MAX_HOST_IDENT_BYTES).saturating_add(MAX_GUEST_ERROR_BYTES);
   store.set_hostcall_fuel(hostcall_fuel_cap);
   let map_inst = |e| contextualize_wasmtime_error(plugin, WasmLifecycleStage::Instantiate, None, limits, e, None);
@@ -577,6 +596,19 @@ impl InstanceFactory {
             store.data_mut().set_reapply(false);
             store.data_mut().flush_stdio();
             store.data_mut().reset_transient_wasi_state();
+            #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+            {
+              let (heap_used, heap_high_water) = (store.data().host_heap_used_bytes(), (spec.limits.max_wasi_http_host_bytes / 2).max(1));
+              if heap_used >= heap_high_water {
+                return Err(
+                  WasmHostError::GuestError(format!(
+                    "plugin apply() retained {heap_used} bytes of host heap, reaching high-water mark ({heap_high_water} of {} max_wasi_http_host_bytes)",
+                    spec.limits.max_wasi_http_host_bytes
+                  ))
+                  .with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)),
+                );
+              }
+            }
             #[cfg(feature = "wasi-cloud")]
             {
               let (live, high_water) = (store.data().live_wasi_cloud_handles(), (spec.limits.max_wasi_resources / 2).max(1));

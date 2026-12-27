@@ -135,16 +135,40 @@ impl FinalizedBody {
   }
 }
 
+/// Shared slot for streaming response trailers populated when a response body stream finishes.
+#[derive(Clone, Default)]
+pub struct ResponseTrailers {
+  inner: Arc<Mutex<Option<Headers>>>,
+}
+impl ResponseTrailers {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn set(&self, trailers: Headers) {
+    *lock(&self.inner) = (!trailers.is_empty()).then_some(trailers);
+  }
+
+  pub fn get(&self) -> Option<Headers> {
+    lock(&self.inner).clone()
+  }
+}
+
 pub struct HttpResponseData {
   pub status: u16,
   pub status_text: Option<String>,
   pub headers: Headers,
   pub body: FinalizedBody,
   pub force_close: bool,
+  pub trailers: Option<ResponseTrailers>,
 }
 impl HttpResponseData {
   pub fn new(status: u16, body: impl Into<Bytes>) -> Self {
-    Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false }
+    Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false, trailers: None }
+  }
+
+  pub fn trailers(&self) -> Option<Headers> {
+    self.trailers.as_ref().and_then(ResponseTrailers::get)
   }
 
   pub fn text(status: u16, text: impl Into<String>) -> Self {
@@ -453,6 +477,14 @@ impl Response {
     self.finish(FinalizedBody::Stream { stream: Mutex::new(s), content_length: None })
   }
 
+  pub fn stream_with_trailers(&self, s: BoxByteStream, trailers: ResponseTrailers) -> &Self {
+    self.with_data(|d, fin| {
+      d.body = FinalizedBody::Stream { stream: Mutex::new(s), content_length: None };
+      d.trailers = Some(trailers);
+      *fin = true;
+    })
+  }
+
   pub fn send(&self, value: impl IntoResponse) -> Res<&Self> {
     value.into_response(self)?;
     Ok(self)
@@ -469,6 +501,7 @@ impl Response {
       d.status = 200;
       d.status_text = None;
       d.body = FinalizedBody::Empty;
+      d.trailers = None;
       if !d.headers.is_empty() {
         d.headers.retain_keys(|k| KEEP.contains(&k));
       }
@@ -565,6 +598,7 @@ impl Response {
       dst.headers.extend_from(&d.headers);
       dst.force_close |= d.force_close;
       dst.body = d.body;
+      dst.trailers = d.trailers;
       *fin = true;
     });
   }

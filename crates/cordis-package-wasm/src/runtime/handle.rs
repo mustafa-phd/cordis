@@ -295,8 +295,7 @@ impl WasmPluginHandle {
     contextualize_wasmtime_error(plugin_name, stage, Some(label), &host.factory.spec.limits, err, ex)
   }
   fn reentrant_err(&self, stage: WasmLifecycleStage, label: &str, fiber_id: u64, active_depth: usize) -> WasmHostError {
-    WasmHostError::GuestError(format!("re-entrant call cycle detected for plugin \"{}\" (fiber #{fiber_id}, active depth {active_depth} >= 1)", self.plugin_name))
-      .with_context(self.call_err_ctx(stage, label))
+    WasmHostError::ReentrantCall { plugin_name: self.plugin_name.to_string(), fiber_id, active_depth }.with_context(self.call_err_ctx(stage, label))
   }
   #[inline]
   fn try_checkout_fast<'a, 'b, L>(&'b self, stage: WasmLifecycleStage, label: &L) -> Result<Option<CheckedOutInstance<tokio::sync::SemaphorePermit<'b>>>, WasmHostError>
@@ -402,13 +401,14 @@ impl WasmPluginHandle {
   }
   fn record_obs(host: &PluginInstanceHost, live: &LivePluginInstance, started: Option<Instant>, initial_fuel: u64, on_timeout: bool) {
     if let (Some(obs), Some(started)) = (&host.factory.spec.observer, started) {
+      let pending = live.store.data().pending_wasi_fuel.load(Ordering::Relaxed);
       let consumed = match live.store.get_fuel() {
-        Ok(rem) => initial_fuel.saturating_sub(rem),
+        Ok(rem) => initial_fuel.saturating_sub(rem).saturating_add(pending).min(initial_fuel),
         Err(_) => {
           if on_timeout {
             live.limits.initial_fuel.unwrap_or(0)
           } else {
-            0
+            pending
           }
         }
       };
@@ -648,7 +648,9 @@ impl WasmPluginHandle {
           bail_if!(self.recorded);
           self.recorded = true;
           if let (Some(obs), Some(started)) = (&self.observer, self.started) {
-            obs.record_invocation(initial_fuel.saturating_sub(live.store.get_fuel().unwrap_or(initial_fuel)), u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            let pending = live.store.data().pending_wasi_fuel.load(Ordering::Relaxed);
+            let consumed = initial_fuel.saturating_sub(live.store.get_fuel().unwrap_or(initial_fuel)).saturating_add(pending).min(initial_fuel);
+            obs.record_invocation(consumed, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
             when!(let Some(e) = err => obs.record_error(e));
           }
         }

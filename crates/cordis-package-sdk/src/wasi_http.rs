@@ -8,7 +8,7 @@ use alloc::{
 };
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
-use cordis_package_wasm::wire::services::http::{HttpHeaderValues, HttpHeadersIter, is_forbidden_http_header};
+use cordis_package_wasm::wire::services::http::{HttpHeaderValues, HttpHeadersIter, is_forbidden_http_header, is_forbidden_http_trailer};
 use cordis_package_wasm::wire::services::server::POSTCARD_CONTENT_TYPE;
 use core::{cell::RefCell, fmt, str::Utf8Error};
 use serde::{Serialize, de::DeserializeOwned};
@@ -411,6 +411,7 @@ pub struct Response<B = Vec<u8>> {
   pub status: u16,
   pub headers: HttpHeaders,
   pub body: B,
+  pub trailers: Option<HttpHeaders>,
 }
 pub type StreamingResponse = Response<IncomingBodyStream>;
 impl<B> Response<B> {
@@ -450,7 +451,17 @@ macro_rules! impl_response_ct {
 }
 impl Response {
   pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
-    Self { status, headers: HttpHeaders::new(), body: body.into() }
+    Self { status, headers: HttpHeaders::new(), body: body.into(), trailers: None }
+  }
+
+  pub fn with_trailers(mut self, trailers: impl Into<HttpHeaders>) -> Self {
+    let trailers = trailers.into();
+    self.trailers = (!trailers.is_empty()).then_some(trailers);
+    self
+  }
+
+  pub fn trailers(&self) -> Option<&HttpHeaders> {
+    self.trailers.as_ref()
   }
 
   pub fn ok(body: impl Into<Vec<u8>>) -> Self {
@@ -623,6 +634,14 @@ fn validate_outgoing_headers(headers: &HttpHeaders) -> Result<(), HttpError> {
   Ok(())
 }
 
+fn validate_outgoing_trailers(trailers: &HttpHeaders) -> Result<(), HttpError> {
+  validate_outgoing_headers(trailers)?;
+  if let Some((name, _)) = trailers.iter().find(|(k, _)| is_forbidden_http_trailer(k)) {
+    return Err(HttpError::InvalidHeader(format!("forbidden HTTP trailer `{name}`")));
+  }
+  Ok(())
+}
+
 pub struct OutgoingBodyWriter {
   inner: imp::OutgoingBodyInner,
   suppress_body: bool,
@@ -645,7 +664,7 @@ impl OutgoingBodyWriter {
 
   pub fn finish_with_trailers(mut self, trailers: impl Into<HttpHeaders>) -> Result<(), HttpError> {
     let trailers = trailers.into();
-    validate_outgoing_headers(&trailers)?;
+    validate_outgoing_trailers(&trailers)?;
     let trailers = (!self.suppress_body && !trailers.is_empty()).then_some(trailers);
     self.inner.finish_with_trailers(trailers)
   }
@@ -675,7 +694,10 @@ impl ResponseWriter {
     if !suppress {
       writer.write_chunk(&response.body)?;
     }
-    writer.finish()
+    match response.trailers {
+      Some(trailers) if !trailers.is_empty() => writer.finish_with_trailers(trailers),
+      _ => writer.finish(),
+    }
   }
 }
 
@@ -864,7 +886,7 @@ mod imp {
     body: Option<types::IncomingBody>,
     stream: Option<InputStream>,
     future_trailers: Option<types::FutureTrailers>,
-    trailers: Option<HttpHeaders>,
+    trailers: Option<Result<Option<HttpHeaders>, HttpError>>,
   }
   impl IncomingBodyInner {
     fn new(body: types::IncomingBody, stream: InputStream) -> Self {
@@ -894,24 +916,28 @@ mod imp {
       if self.stream.is_some() || self.body.is_some() {
         return Err(transport("cannot read HTTP trailers before body stream reaches EOF"));
       }
-      if let Some(fut) = self.future_trailers.take() {
+      if let Some(cached) = &self.trailers {
+        return cached.clone();
+      }
+      if let Some(fut) = self.future_trailers.as_ref() {
         let pollable = fut.subscribe();
         pollable.block();
         drop(pollable);
-        match fut.get() {
+        let outcome = match fut.get() {
           None => return Err(transport("incoming HTTP trailers not ready after block")),
-          Some(Err(())) => return Err(transport("incoming HTTP trailers already consumed")),
-          Some(Ok(Err(err))) => return Err(map_error_code(&err)),
-          Some(Ok(Ok(None))) => {}
+          Some(Err(())) => Err(transport("incoming HTTP trailers already consumed")),
+          Some(Ok(Err(err))) => Err(map_error_code(&err)),
+          Some(Ok(Ok(None))) => Ok(None),
           Some(Ok(Ok(Some(fields)))) => {
             let decoded = decode_headers(&fields);
-            if !decoded.is_empty() {
-              self.trailers = Some(decoded);
-            }
+            Ok((!decoded.is_empty()).then_some(decoded))
           }
-        }
+        };
+        let _ = self.future_trailers.take();
+        self.trailers = Some(outcome.clone());
+        return outcome;
       }
-      Ok(self.trailers.clone())
+      Ok(None)
     }
   }
   impl Drop for IncomingBodyInner {
@@ -1100,7 +1126,7 @@ mod imp {
     let (status, headers) = (resp.status(), decode_headers(&resp.headers()));
     let b = wit_ok(resp.consume(), "failed to consume incoming HTTP response body")?;
     let s = wit_ok(b.stream(), "failed to open incoming HTTP response body stream")?;
-    Ok(StreamingResponse { status, headers, body: IncomingBodyStream { inner: IncomingBodyInner::new(b, s), kind: IncomingBodyKind::Response } })
+    Ok(StreamingResponse { status, headers, body: IncomingBodyStream { inner: IncomingBodyInner::new(b, s), kind: IncomingBodyKind::Response }, trailers: None })
   }
   pub(super) struct PendingOutgoingResponseInner(Option<types::FutureIncomingResponse>);
   impl PendingOutgoingResponseInner {
@@ -1150,7 +1176,8 @@ mod imp {
   pub(super) fn send_outgoing(request: &Request, options: Option<&RequestOptions>, max_response_bytes: usize) -> Result<Response, HttpError> {
     let mut s = send_outgoing_streaming(request, options)?;
     let body = s.read_body_to_end(max_response_bytes)?;
-    Ok(Response { status: s.status, headers: s.headers, body })
+    let trailers = s.trailers().ok().flatten();
+    Ok(Response { status: s.status, headers: s.headers, body, trailers })
   }
   pub(super) fn start_outgoing_streaming(request: &Request, options: Option<&RequestOptions>) -> Result<(OutgoingBodyWriter, PendingOutgoingResponse), HttpError> {
     let (out_req, wit_opts) = build_outgoing_request(request, options)?;
@@ -1227,8 +1254,14 @@ mod imp {
       if self.slot.take().is_some() { Ok(()) } else { Err(HttpError::Unsupported(UNSUPPORTED_STREAM)) }
     }
 
-    pub(super) fn finish_with_trailers(&mut self, _trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
-      self.finish()
+    pub(super) fn finish_with_trailers(&mut self, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
+      let Some(slot) = self.slot.take() else {
+        return Err(HttpError::Unsupported(UNSUPPORTED_STREAM));
+      };
+      if let Some(resp) = slot.borrow_mut().as_mut() {
+        resp.trailers = trailers.filter(|t| !t.is_empty());
+      }
+      Ok(())
     }
   }
   pub(super) struct ResponseWriterInner {
@@ -1239,7 +1272,7 @@ mod imp {
       let Some(slot) = self.slot else {
         return Err(HttpError::Unsupported("wasi:http streaming responses require wasm32 with the `wasi-http` feature"));
       };
-      *slot.borrow_mut() = Some(Response { status, headers, body: Vec::new() });
+      *slot.borrow_mut() = Some(Response { status, headers, body: Vec::new(), trailers: None });
       Ok(OutgoingBodyWriter { inner: OutgoingBodyInner { slot: Some(slot) }, suppress_body })
     }
   }

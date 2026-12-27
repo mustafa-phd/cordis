@@ -35,6 +35,6 @@ pub use store::WasmStoreState;
 #[cfg(feature = "wasi-http")]
 pub use wasi_http::{
   DEFAULT_MAX_HTTP_CHAIN_DEPTH, ErrorCode as WasiHttpErrorCode, LOCAL_HTTP_SERVICE_DOMAIN, WasiHttpIncomingRequestData, WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest,
-  WasiHttpOutboundHookResponse, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse,
+  WasiHttpOutboundHookResponse, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse, WasiHttpTrailersReceiver, ready_wasi_http_trailers_receiver,
 };
 pub use wire::{WasmEvent, Wire};
