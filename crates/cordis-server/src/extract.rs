@@ -16,14 +16,12 @@ use std::{
   ops::{Deref, DerefMut},
   sync::Arc,
 };
-
 pub trait FromRequestParts: Sized {
   fn from_request_parts(req: &Request) -> Res<Self>;
 }
 pub trait FromRequest: Sized {
   fn from_request(req: Request) -> impl Future<Output = Res<Self>> + Send;
 }
-
 macro_rules! def_wrappers {
   (val: $($ty:ident),*) => {
     $(
@@ -44,7 +42,6 @@ macro_rules! def_wrappers {
 }
 def_wrappers!(val: Path, Query, Form);
 def_wrappers!(arc: State, Extension);
-
 #[derive(Clone)]
 pub struct MatchedPath(Arc<RouteDescriptor>);
 impl MatchedPath {
@@ -55,13 +52,11 @@ impl MatchedPath {
 }
 impl Deref for MatchedPath {
   type Target = str;
-  #[inline]
   fn deref(&self) -> &str {
     self.as_str()
   }
 }
 impl AsRef<str> for MatchedPath {
-  #[inline]
   fn as_ref(&self) -> &str {
     self.as_str()
   }
@@ -77,13 +72,11 @@ impl fmt::Display for MatchedPath {
   }
 }
 impl PartialEq for MatchedPath {
-  #[inline]
   fn eq(&self, other: &Self) -> bool {
     self.as_str() == other.as_str()
   }
 }
 impl Eq for MatchedPath {}
-
 macro_rules! impl_extract {
   (parts: $($(#[$m:meta])* impl[$($g:tt)*] $ty:ty => |$req:ident| $body:expr;)*) => {
     $($(#[$m])* impl<$($g)*> FromRequestParts for $ty { #[inline] fn from_request_parts($req: &Request) -> Res<Self> { $body } })*
@@ -104,13 +97,11 @@ impl_extract! {
   impl[T: FromRequestParts] Result<T, ServerError> => |req| Ok(T::from_request_parts(req));
 }
 impl<T: FromRequestParts + Send> FromRequest for T {
-  #[inline]
   fn from_request(req: Request) -> impl Future<Output = Res<Self>> + Send {
     std::future::ready(T::from_request_parts(&req))
   }
 }
 impl FromRequest for Request {
-  #[inline]
   fn from_request(req: Request) -> impl Future<Output = Res<Self>> + Send {
     std::future::ready(Ok(req))
   }
@@ -124,7 +115,6 @@ impl_extract! {
   #[cfg(feature = "json")]
   impl[T: DeserializeOwned + Send] Json<T> => |req| req.json().await.map(Self);
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 pub trait Handler<T>: Send + Sync + 'static {
   fn call(self: Arc<Self>, req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>>;

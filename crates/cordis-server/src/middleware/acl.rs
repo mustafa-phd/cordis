@@ -7,19 +7,15 @@ pub enum AllowedHosts {
   Any,
   List(Vec<String>),
 }
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AclConfig {
   pub allowed_hosts: Option<AllowedHosts>,
   pub deny_hosts: Vec<String>,
 }
-
-#[inline]
 fn is_simple_lower_dns_host(b: &[u8]) -> bool {
   !b.is_empty() && b[0] != b'.' && b[b.len() - 1] != b'.' && b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.')
 }
-
 #[derive(Debug, Clone)]
 pub struct AclMatcher {
   allow: HostPatternSet,
@@ -36,8 +32,7 @@ impl AclMatcher {
       None | Some(AllowedHosts::Any) => HostPatternSet::from_acl_patterns(&["*".into()]),
       Some(AllowedHosts::List(l)) => HostPatternSet::from_acl_patterns(l),
     };
-    let mut deny_exact_mask = 0u64;
-    let mut deny_exact = Vec::new();
+    let (mut deny_exact_mask, mut deny_exact) = (0u64, Vec::new());
     if allow_any && !cfg.deny_hosts.is_empty() && cfg.deny_hosts.iter().all(|h| is_simple_lower_dns_host(h.as_bytes())) {
       for h in &cfg.deny_hosts {
         deny_exact_mask |= 1u64 << h.len().min(63);
@@ -59,7 +54,6 @@ impl AclConfig {
   pub fn compile(&self) -> AclMatcher {
     AclMatcher::new(self)
   }
-
   pub fn allows_host(&self, raw: &str) -> bool {
     self.compile().allows_host(raw)
   }

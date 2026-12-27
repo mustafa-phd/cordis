@@ -8,7 +8,6 @@ pub enum OriginPolicy {
   Exact(String),
   List(Vec<String>),
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CorsConfig {
@@ -35,37 +34,23 @@ impl Default for CorsConfig {
     }
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
-#[inline]
 fn is_valid_simple_dns_origin(origin: &str) -> bool {
   let Some(auth) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else { return false };
   let (host, port) = auth.split_once(':').map_or((auth, None), |(h, p)| (h, Some(p)));
-  if port.is_some_and(|p| cordis_http::parse_port_bytes(p.as_bytes()).is_none()) {
+  if port.is_some_and(|p| cordis_http::parse_port_bytes(p.as_bytes()).is_none()) || host.is_empty() || host.len() > 253 {
     return false;
   }
-  let hb = host.as_bytes();
-  if hb.is_empty() || hb.len() > 253 || hb[0] == b'.' || hb[hb.len() - 1] == b'.' {
-    return false;
-  }
-  let mut ls = 0usize;
-  let mut last_ls = 0usize;
-  for (i, &b) in hb.iter().enumerate() {
-    if b == b'.' {
-      let l = i - ls;
-      if l == 0 || l > 63 || hb[ls] == b'-' || hb[i - 1] == b'-' {
-        return false;
-      }
-      ls = i + 1;
-      last_ls = i + 1;
-    } else if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+  let mut last_label = "";
+  for label in host.split('.') {
+    let b = label.as_bytes();
+    if b.is_empty() || b.len() > 63 || b[0] == b'-' || b[b.len() - 1] == b'-' || !b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
       return false;
     }
+    last_label = label;
   }
-  let last_len = hb.len() - last_ls;
-  last_len > 0 && last_len <= 63 && hb[last_ls].is_ascii_lowercase() && hb[hb.len() - 1] != b'-'
+  last_label.as_bytes()[0].is_ascii_lowercase()
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 enum CompiledOrigin {
   Any,
@@ -74,7 +59,6 @@ enum CompiledOrigin {
   SmallList(Box<[(Box<str>, ntex::http::header::HeaderValue)]>),
   MapList(std::collections::HashMap<Box<str>, ntex::http::header::HeaderValue, cordis_core::FastBuildHasher>),
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 struct CompiledCors {
   origin: CompiledOrigin,
@@ -88,7 +72,6 @@ struct CompiledCors {
   preflight_continue: bool,
   options_success_status: u16,
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 impl CompiledCors {
   fn new(cfg: CorsConfig) -> Self {
@@ -97,20 +80,9 @@ impl CompiledCors {
     let origin = match cfg.origin {
       OriginPolicy::Any => CompiledOrigin::Any,
       OriginPolicy::Reflect => CompiledOrigin::Reflect,
-      OriginPolicy::Exact(e) => {
-        let hv = to_hv(&e);
-        CompiledOrigin::Exact(e.into_boxed_str(), hv)
-      }
+      OriginPolicy::Exact(e) => CompiledOrigin::Exact(e.clone().into_boxed_str(), to_hv(&e)),
       OriginPolicy::List(l) if l.len() <= 8 => CompiledOrigin::SmallList(l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect()),
-      OriginPolicy::List(l) => {
-        let mut m = std::collections::HashMap::with_capacity_and_hasher(l.len(), cordis_core::FastBuildHasher::default());
-        for o in l {
-          if let Some(hv) = to_hv(&o) {
-            m.insert(o.into_boxed_str(), hv);
-          }
-        }
-        CompiledOrigin::MapList(m)
-      }
+      OriginPolicy::List(l) => CompiledOrigin::MapList(l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect()),
     };
     Self {
       origin,
@@ -125,7 +97,6 @@ impl CompiledCors {
       options_success_status: cfg.options_success_status,
     }
   }
-  #[inline]
   fn match_origin_hv(&self, origin: &str) -> Option<ntex::http::header::HeaderValue> {
     match &self.origin {
       CompiledOrigin::Any => Some(ntex::http::header::HeaderValue::from_static("*")),
@@ -145,7 +116,6 @@ impl CompiledCors {
     }
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
   use ntex::http::header::*;
@@ -184,21 +154,16 @@ pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_co
           h.set_ntex_header(ACCESS_CONTROL_EXPOSE_HEADERS, exposed.clone());
         }
         if is_preflight {
-          if let Some(ref m) = cfg.methods_val {
-            h.set_ntex_header(ACCESS_CONTROL_ALLOW_METHODS, m.clone());
-          }
-          if let Some(ref ah) = cfg.allowed_headers_val {
-            h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, ah.clone());
-          } else if !cfg.has_allowed_headers {
-            h.append_ntex_header(VARY, HV_VARY_ACRH);
-            if let Some(ref h_val) = req_hdrs
-              && let Ok(hv) = HeaderValue::from_bytes(h_val.as_bytes())
-            {
-              h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
+          for (name, val) in [(ACCESS_CONTROL_ALLOW_METHODS, &cfg.methods_val), (ACCESS_CONTROL_ALLOW_HEADERS, &cfg.allowed_headers_val), (ACCESS_CONTROL_MAX_AGE, &cfg.max_age_val)] {
+            if let Some(v) = val {
+              h.set_ntex_header(name, v.clone());
             }
           }
-          if let Some(ref ma) = cfg.max_age_val {
-            h.set_ntex_header(ACCESS_CONTROL_MAX_AGE, ma.clone());
+          if !cfg.has_allowed_headers {
+            h.append_ntex_header(VARY, HV_VARY_ACRH);
+            if let Some(hv) = req_hdrs.as_deref().and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
+              h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
+            }
           }
         }
       };

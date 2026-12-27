@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 macro_rules! cfg_disabled { ($($t:ty),*) => { $(impl $t { pub fn disabled() -> Self { Self { enabled: false, ..Self::default() } } })* }; }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompressionConfig {
   pub enabled: bool,
@@ -21,7 +20,6 @@ impl Default for CompressionConfig {
     Self { enabled: true, threshold: 1024, encodings: vec![Zstd, Br, Gzip, Deflate], mime_types: None }
   }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RequestDecompressionConfig {
@@ -36,7 +34,6 @@ impl Default for RequestDecompressionConfig {
     Self { enabled: true, encodings: vec![Gzip, Deflate, Br, Zstd], max_decompression_ratio: 100, max_layers: 4 }
   }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BodyLimit {
   Bytes(usize),
@@ -51,15 +48,19 @@ impl BodyLimit {
   pub const fn from_bytes(b: usize) -> Self {
     if b == 0 { Self::Unlimited } else { Self::Bytes(b) }
   }
+  pub(crate) const fn as_option(self) -> Option<usize> {
+    match self {
+      Self::Bytes(n) => Some(n),
+      Self::Unlimited => None,
+    }
+  }
 }
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForceCloseConnections {
   #[default]
   Idle,
   Force,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityHeadersConfig {
@@ -75,7 +76,6 @@ impl Default for SecurityHeadersConfig {
   }
 }
 cfg_disabled!(CompressionConfig, RequestDecompressionConfig, SecurityHeadersConfig);
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerTlsConfig {
@@ -94,7 +94,6 @@ impl ServerTlsConfig {
     Self { cert_chain_pem: Some(c.into()), private_key_pem: Some(k.into()), ..Self::default() }
   }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
@@ -151,20 +150,17 @@ impl ServerConfig {
   pub fn new(port: u16) -> Self {
     Self { port, ..Self::default() }
   }
-
   pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
     self.tls = Some(tls);
     self
   }
 }
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ErrorFormat {
   #[default]
   Legacy,
   ProblemDetails,
 }
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RouteOptionValue {
   Bool(bool),
@@ -172,7 +168,6 @@ pub enum RouteOptionValue {
   String(String),
 }
 impl_from!(&str => RouteOptionValue : |s| Self::String(s.to_owned()));
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouteOptions {
   pub body_limit: Option<BodyLimit>,
@@ -188,45 +183,31 @@ impl RouteOptions {
   pub fn new() -> Self {
     Self::default()
   }
-
   pub fn name(mut self, name: impl Into<String>) -> Self {
-    let n = name.into();
-    if !n.is_empty() {
-      self.name = Some(n);
-    }
+    self.name = Some(name.into()).filter(|n| !n.is_empty()).or(self.name);
     self
   }
-
   pub fn with_body_limit(mut self, l: BodyLimit) -> Self {
     self.body_limit = Some(l);
     self
   }
-
   pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
     self.timeout_ms = Some(timeout_ms);
     self
   }
-
   pub fn with_request_decompression(mut self, enabled: bool) -> Self {
     self.request_decompression = Some(enabled);
     self
   }
-
   pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self {
     self.metadata.insert(k.into(), v.into());
     self
   }
-
   pub fn merge_overrides(&mut self, o: &Self) {
-    self.body_limit = o.body_limit.or(self.body_limit);
-    self.timeout_ms = o.timeout_ms.or(self.timeout_ms);
-    self.request_decompression = o.request_decompression.or(self.request_decompression);
-    for (k, v) in &o.metadata {
-      self.metadata.insert(k.clone(), v.clone());
-    }
+    (self.body_limit, self.timeout_ms, self.request_decompression) = (o.body_limit.or(self.body_limit), o.timeout_ms.or(self.timeout_ms), o.request_decompression.or(self.request_decompression));
+    self.metadata.extend(o.metadata.iter().map(|(k, v)| (k.clone(), v.clone())));
   }
 }
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServerIntercept {
   pub path: Option<String>,
