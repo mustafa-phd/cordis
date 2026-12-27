@@ -36,7 +36,15 @@ impl<'a> ScopeTable<'a> {
     s
   }
   pub(crate) fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
-    (name, if let Some(m) = &mut self.map { m.insert(name, slot) } else { self.small.push((name, slot)); None })
+    (
+      name,
+      if let Some(m) = &mut self.map {
+        m.insert(name, slot)
+      } else {
+        self.small.push((name, slot));
+        None
+      },
+    )
   }
   pub(crate) fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
     if let Some(m) = &mut self.map {

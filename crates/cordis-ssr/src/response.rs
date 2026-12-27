@@ -643,12 +643,7 @@ impl RenderOptions {
     with_on_shell_error(on_shell_error: impl Fn(&SsrError) + Send + Sync + 'static => Some(Arc::new(on_shell_error))),
     with_on_all_ready(on_all_ready: impl Fn() + Send + Sync + 'static => Some(Arc::new(on_all_ready))),
   );
-  opt_notifiers!(
-    notify_error(on_error, err: &SsrError),
-    notify_shell_ready(on_shell_ready),
-    notify_shell_error(on_shell_error, err: &SsrError),
-    notify_all_ready(on_all_ready),
-  );
+  opt_notifiers!(notify_error(on_error, err: &SsrError), notify_shell_ready(on_shell_ready), notify_shell_error(on_shell_error, err: &SsrError), notify_all_ready(on_all_ready),);
   /// Awaits a single boundary future honoring `boundary_timeout`, `render_timeout`, and `abort_signal`.
   pub async fn await_boundary<T, F: Future<Output = Result<T, SsrError>>>(&self, fut: F) -> Result<T, SsrError> {
     await_timeout(fut, self.boundary_timeout, self.render_timeout, "boundary", 0, self.abort_signal.clone()).await

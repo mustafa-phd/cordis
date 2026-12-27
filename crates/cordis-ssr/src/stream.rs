@@ -638,7 +638,9 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   #[inline]
   fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>> {
     if self.blocking.is_some() {
-      if self.direct_head() && let Some(hs) = self.head.as_deref_mut() {
+      if self.direct_head()
+        && let Some(hs) = self.head.as_deref_mut()
+      {
         hs.hoisted.extend(v);
       } else {
         self.push_part(out, budget, Seg::Head(v));
@@ -657,7 +659,9 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   }
   #[inline]
   fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget) {
-    if self.direct_head() && let Some(hs) = self.head.as_deref_mut() {
+    if self.direct_head()
+      && let Some(hs) = self.head.as_deref_mut()
+    {
       hs.extend_root_attrs(is_body, attrs);
     } else if self.blocking.is_some() {
       self.push_part(out, budget, Seg::RootAttrs(is_body, attrs));
@@ -665,13 +669,17 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   }
   #[inline]
   fn on_root_open(&mut self, is_body: bool, attr_start: usize, attr_end: usize) {
-    if self.direct_head() && let Some(hs) = self.head.as_deref_mut() {
+    if self.direct_head()
+      && let Some(hs) = self.head.as_deref_mut()
+    {
       hs.record_root_open(is_body, attr_start, attr_end);
     }
   }
   #[inline]
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
-    if self.direct_head() && let Some(hs) = self.head.as_deref_mut() {
+    if self.direct_head()
+      && let Some(hs) = self.head.as_deref_mut()
+    {
       hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), false);
       return true;
     }

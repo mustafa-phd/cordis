@@ -65,9 +65,7 @@ async fn run_blocking_until<T: Send + 'static>(deadline: Instant, cancel: &Arc<A
   run_until_deadline(deadline, cancel, async { tokio::task::spawn_blocking(f).await.map_err(|_| TemplateError::Render("template render task failed".into()))? }).await
 }
 
-async fn collect_head_nodes(
-  head: &RenderHead, page: &PageInfo, opts: &mut RenderOptions, deadline: Instant, cancel: &Arc<AtomicBool>, slot_errors: &SlotErrorStore,
-) -> Result<Vec<Html>, ServerError> {
+async fn collect_head_nodes(head: &RenderHead, page: &PageInfo, opts: &mut RenderOptions, deadline: Instant, cancel: &Arc<AtomicBool>, slot_errors: &SlotErrorStore) -> Result<Vec<Html>, ServerError> {
   opts.render_timeout = Some(remaining_budget(deadline));
   run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(head.collect_async_with_options(page, opts), Some(cancel), slot_errors)).await
 }
