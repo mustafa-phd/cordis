@@ -447,42 +447,8 @@ fn u64_header_value(n: u64) -> ntex::http::header::HeaderValue {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-  use ntex::http::header::{HeaderName, HeaderValue};
-  let trust_proxy = cfg.trust_proxy.compile();
-  let limit_str = cfg.max.to_string();
-  let limit_val = HeaderValue::from_bytes(limit_str.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static("0"));
-  let st = Arc::new((
-    RateLimitStore::<Option<IpAddr>>::new(&cfg),
-    trust_proxy,
-    cfg,
-    HeaderName::from_static("x-ratelimit-limit"),
-    HeaderName::from_static("x-ratelimit-remaining"),
-    HeaderName::from_static("x-ratelimit-reset"),
-    limit_val,
-    limit_str,
-  ));
-  on_request!(ctx, move |p, next| {
-    let key = p.req.remote_ip().map(|ip| if st.1.needs_xff() { st.1.resolve_client_ip(ip, p.req.headers().get_joined("x-forwarded-for").as_deref()) } else { ip });
-    let r = st.0.check(key);
-    if r.allowed {
-      if st.2.add_headers {
-        let rem_val = u64_header_value(r.remaining);
-        let rst_val = u64_header_value(r.reset_secs);
-        p.res.with_headers(|h| {
-          h.set_ntex_header(st.3.clone(), st.6.clone());
-          h.set_ntex_header(st.4.clone(), rem_val);
-          h.set_ntex_header(st.5.clone(), rst_val);
-        });
-      }
-      return next();
-    }
-    let mut err = crate::HttpError::new(429, Some(st.2.error_message.clone())).with_code("RATE_LIMITED");
-    if st.2.add_headers {
-      err.headers.extend([("x-ratelimit-limit".into(), st.7.clone()), ("x-ratelimit-remaining".into(), "0".into()), ("retry-after".into(), r.reset_secs.to_string())]);
-    }
-    Box::pin(std::future::ready(Ok(Err(err.into()))))
-  })
-  .map_err(Into::into)
+  let extractor = ClientIpKeyExtractor::new(&cfg.trust_proxy);
+  register_with(ctx, cfg, extractor, |_| false)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
