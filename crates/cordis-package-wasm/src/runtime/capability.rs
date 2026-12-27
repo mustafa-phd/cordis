@@ -476,37 +476,23 @@ impl OutboundHostMatcher {
     self.matches_with_bit(scheme_bit, trimmed, port)
   }
 }
-const SMALL_CAP_SET_MAX: usize = 12;
 #[derive(Debug, Clone, Default)]
 pub(super) struct CapStringSet {
   set: Arc<HashSet<String>>,
-  small: Option<Arc<[Box<str>]>>,
 }
 impl CapStringSet {
-  fn build_small(set: &HashSet<String>) -> Option<Arc<[Box<str>]>> {
-    bail_if!(set.is_empty() || set.len() > SMALL_CAP_SET_MAX, None);
-    let items: Vec<Box<str>> = set.iter().map(|s| s.as_str().into()).collect();
-    Some(Arc::from(items))
-  }
-  methods! { pub(super) fn from_hash_set(set: HashSet<String>) -> Self => { let small = Self::build_small(&set); Self { set: Arc::new(set), small } }; }
-  methods! { pub(super) fn from_arc(set: Arc<HashSet<String>>) -> Self => { let small = Self::build_small(&set); Self { set, small } }; }
+  methods! { pub(super) fn from_hash_set(set: HashSet<String>) -> Self => Self { set: Arc::new(set) }; }
+  methods! { pub(super) fn from_arc(set: Arc<HashSet<String>>) -> Self => Self { set }; }
   methods! {
     #[inline] pub(super) fn as_hash_set(&self) -> &HashSet<String> => &self.set;
     #[inline] pub(super) fn is_empty(&self) -> bool => self.set.is_empty();
   }
   #[inline]
   pub(super) fn contains(&self, target: &str) -> bool {
-    bail_if!(self.set.is_empty(), false);
-    if let Some(small) = &self.small {
-      let tlen = target.len();
-      return small.iter().any(|s| s.len() == tlen && s.as_ref() == target);
-    }
-    self.set.contains(target)
+    !self.set.is_empty() && self.set.contains(target)
   }
   fn extend<I: IntoIterator<Item = String>>(&mut self, items: I) {
-    let set = Arc::make_mut(&mut self.set);
-    set.extend(items);
-    self.small = Self::build_small(set);
+    Arc::make_mut(&mut self.set).extend(items);
   }
   fn union(a: &Self, b: &Self) -> Self {
     bail_if!(a.is_empty(), b.clone());
