@@ -702,36 +702,40 @@ impl NativeRuntime {
     let (mode, watch, ov, wi) = (config.mode.clone(), config.watch, config.config_overrides.clone(), config.wasm_inject.clone());
     let icfg = IncludeConfig { path: cfg_str.clone(), mode, patches, watch, env: icfg_env, env_prefix: icfg_pfx, cli_overrides: ov, wasm_manifests, wasm_inject: wi, ..Default::default() };
     let preloaded = Include::preload_config(&fs, &icfg).await.map_err(StartupError::boot)?;
-    let (trust_store, verified_sidecars) = {
-      let (trust_keys_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_plugins_b, wasm_manifests_b, tree_b) =
-        (config.trust_keys.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), config.wasm_plugins.clone(), icfg.wasm_manifests.clone(), preloaded.effective_tree.clone());
+    let (trust_store, crate::wasm_host::BootWasmPolicy { effective_profile, capabilities, sidecar_manifests, verified_boot }) = {
+      let (trust_keys_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_plugins_b, wasm_manifests_b, wasm_inject_b, env_allow_b, explicit_profile, tree_b) = (
+        config.trust_keys.clone(),
+        opts.extra_trust_keys.to_vec(),
+        base_dir.clone(),
+        cfg_dir.clone(),
+        config.wasm_plugins.clone(),
+        icfg.wasm_manifests.clone(),
+        config.wasm_inject.clone(),
+        config.env_allow.clone(),
+        config.wasm_profile,
+        preloaded.effective_tree.clone(),
+      );
       crate::blocking(
         move || {
           let trust_store = build_runtime_trust_store(&trust_keys_b, &extra_keys_b, Some(&base_dir_b), Some(&cfg_dir_b)).map_err(StartupError::boot)?;
-          let verified_sidecars =
-            crate::wasm_host::collect_verified_sidecars(&wasm_plugins_b, &wasm_manifests_b, &cfg_dir_b, &tree_b, trust_store.as_ref(), MAX_WASM_FILE_BYTES).map_err(StartupError::boot)?;
-          Ok((trust_store, verified_sidecars))
+          let policy = crate::wasm_host::prepare_boot_wasm_policy(crate::wasm_host::BootWasmPolicyRequest {
+            wasm_plugins: &wasm_plugins_b,
+            wasm_manifests: &wasm_manifests_b,
+            wasm_inject: &wasm_inject_b,
+            env_allow: &env_allow_b,
+            explicit_profile,
+            cfg_dir: &cfg_dir_b,
+            effective_tree: &tree_b,
+            trust_store: trust_store.as_ref(),
+            max_wasm_bytes: MAX_WASM_FILE_BYTES,
+          })
+          .map_err(StartupError::boot)?;
+          Ok((trust_store, policy))
         },
         |e| StartupError::boot(format!("trust verification task failed: {e}")),
       )
       .await?
     };
-    let sidecar_manifests: Vec<_> = verified_sidecars.iter().filter_map(|(k, b)| b.manifest.clone().map(|m| (k.clone(), m))).collect();
-    let signed_no_sidecar_keys: HashSet<String> = verified_sidecars
-      .iter()
-      .filter(|(_, b)| b.manifest.is_none())
-      .flat_map(|(k, b)| [k.as_deref(), b.envelope.body.plugin_name.as_deref()])
-      .flatten()
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .map(str::to_owned)
-      .collect();
-    let effective_profile = crate::wasm_host::resolve_worker_wasm_profile(config.wasm_profile, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
-    let capabilities = crate::wasm_host::resolve_worker_wasm_capabilities_with_signed(
-      &config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests, &signed_no_sidecar_keys,
-    )
-    .map_err(StartupError::boot)?;
-    let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|(_, b)| (b.wasm_path.clone(), b)).collect();
     let has_http_decl = preloaded
       .effective_tree
       .iter()

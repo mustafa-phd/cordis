@@ -224,7 +224,7 @@ pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String>
   crate::blocking(move || load_secret_key(&owned), |e| format!("read secret key task failed: {e}")).await
 }
 pub fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> std::result::Result<(), String> {
-  write_file_atomic_with_mode(p, b, 0o644, lbl, true)
+  cordis_fs::write_file_atomic_nofollow(p, b, 0o644, lbl, true)
 }
 pub fn load_trust_store_from_paths(paths: &[String], base: Option<&Path>) -> Result<cordis_package_wasm::TrustStore, String> {
   load_trust_store_from_paths_with_fallback(paths, base, None)
@@ -308,9 +308,6 @@ pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String
 pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
   run_verify_ledger_at(Path::new(&o.ledger_path), o.sig_path.as_deref().map(Path::new), &o.trust_keys)
 }
-fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
-  cordis_fs::write_file_atomic_nofollow(p, b, mode, lbl, force)
-}
 impl PluginBuildConfig {
   pub fn validate(&self) -> Result<(), PluginPolicyError> {
     let perr = |r: &str| PluginPolicyError { path: self.output.clone(), reason: r.into() };
@@ -365,7 +362,7 @@ pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
     .transpose()?;
   let mut written: Vec<PathBuf> = Vec::with_capacity(3);
   let mut write_checked = |p: &'static str, path: &Path, bytes: &[u8], mode: u32| -> Result<(), String> {
-    if let Err(err) = write_file_atomic_with_mode(path, bytes, mode, p, o.force) {
+    if let Err(err) = cordis_fs::write_file_atomic_nofollow(path, bytes, mode, p, o.force) {
       (!o.force).then(|| written.iter().for_each(|w| _ = std::fs::remove_file(w)));
       return Err(err);
     }

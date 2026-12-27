@@ -332,11 +332,17 @@ pub fn matches_source_watch_path_with_filters(rel_path: &str, _tc: PluginToolcha
     .and_then(|e| e.to_str())
     .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "rs" | "toml" | "wit") || extra_ext.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext)))
 }
+fn map_confine(e: ConfineError, lbl: &str, scope: &str, pol: &impl Fn(String) -> BuildError) -> BuildError {
+  match e {
+    ConfineError::Escapes => pol(format!("{lbl} escapes {scope}")),
+    ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("{lbl} unreadable: {err}")),
+  }
+}
 pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<String>]) -> BuildResult<()> {
   let pol = |r: String| BuildError::Policy(PluginPolicyError { path: format!("{} ({})", spec.id, spec.source_dir.display()), reason: r });
   for step in steps {
     let Some(prog) = step.first() else { return Err(pol("preset build step cannot be empty".into())) };
-    ensure(!(prog.contains('/') || prog.contains('\\') || !is_allowed_preset_compiler(prog)), || {
+    ensure(!(prog.contains(['/', '\\']) || !is_allowed_preset_compiler(prog)), || {
       pol(format!("preset build command {prog:?} is not an allowed bare host compiler binary; set an explicit `build: [...]` in cordis.yml for custom tools"))
     })?;
   }
@@ -345,10 +351,7 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
   for rel in ["wit", "wit/world.wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"] {
     let cand = spec.source_dir.join(rel);
     if std::fs::symlink_metadata(&cand).is_ok() {
-      canonicalize_under_canon_root(&root, &cand, true).map_err(|e| match e {
-        ConfineError::Escapes => pol(format!("WIT path `{rel}` escapes plugin source directory")),
-        ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("WIT path `{rel}` unreadable: {err}")),
-      })?;
+      canonicalize_under_canon_root(&root, &cand, true).map_err(|e| map_confine(e, &format!("WIT path `{rel}`"), "plugin source directory", &pol))?;
     }
   }
   Ok(())
@@ -486,14 +489,7 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
   if !opts.watch {
     return Ok(i32::from(!sum.all_succeeded()));
   }
-  let spec = crate::dev::WatchReloadSpec {
-    config_path: opts.path.clone(),
-    build: opts.build.clone(),
-    env: opts.env.clone(),
-    base_process_env,
-    config_overrides: config_overrides.to_vec(),
-    plugins: opts.plugins.clone(),
-  };
+  let spec = crate::dev::WatchReloadSpec::new(opts.path.clone(), opts.build.clone(), opts.env.clone(), base_process_env, config_overrides.to_vec(), opts.plugins.clone());
   crate::dev::run_build_watch_loop(&mut specs, &mut current_env, spec, DEFAULT_DEV_DEBOUNCE_MS, shutdown, |dirty, env_map| {
     let (key, jobs) = (key.clone(), opts.build.jobs);
     async move { emit(&build_all_plugins_with_signing_and_env(&dirty, jobs, key, Some(&env_map)).await) }
@@ -504,31 +500,30 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
 pub(crate) fn check_plugin_build_toolchains(
   cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>, checks: &mut Vec<DoctorCheck>, missing_targets: &mut Vec<(String, PathBuf, String)>,
 ) {
+  use crate::commands::{dcheck, dcheck_with_fix};
   use CheckStatus::*;
   let builds = match extract_plugin_builds(cfg_val) {
     Ok(b) => b,
-    Err(e) => return checks.push(crate::commands::dcheck("builds", Fail, e.to_string())),
+    Err(e) => return checks.push(dcheck("builds", Fail, e.to_string())),
   };
   let target_triple = match target.map(validate_wasm_build_target).transpose() {
     Ok(t) => t.unwrap_or(DEFAULT_WASM_BUILD_TARGET),
-    Err(e) => return checks.push(crate::commands::dcheck("target", Fail, e)),
+    Err(e) => return checks.push(dcheck("target", Fail, e)),
   };
   for (i, build) in builds.iter().enumerate() {
     let (name, src) = (format!("toolchain:{}", build.id.as_deref().unwrap_or(&format!("plugin-{i}"))), resolve_rel(base, &build.source));
     if let Some(prog) = build.build.first() {
-      let check = if find_executable(prog, &src, penv).is_some() {
-        crate::commands::dcheck(&name, Pass, format!("custom build command ready ({prog})"))
+      checks.push(if find_executable(prog, &src, penv).is_some() {
+        dcheck(&name, Pass, format!("custom build command ready ({prog})"))
       } else {
-        let hint = Some(format!("Install `{prog}` or update the `build` command in cordis.yml"));
-        crate::commands::dcheck_with_fix(&name, Fail, format!("missing custom build binary `{prog}` in PATH"), hint, None, false)
-      };
-      checks.push(check);
+        dcheck_with_fix(&name, Fail, format!("missing custom build binary `{prog}` in PATH"), Some(format!("Install `{prog}` or update the `build` command in cordis.yml")), None, false)
+      });
       continue;
     }
     let tc = match resolve_plugin_toolchain(build.toolchain, &src) {
       Ok(tc) => tc,
       Err(e) => {
-        checks.push(crate::commands::dcheck(&name, Fail, e.to_string()));
+        checks.push(dcheck(&name, Fail, e.to_string()));
         continue;
       }
     };
@@ -536,21 +531,27 @@ pub(crate) fn check_plugin_build_toolchains(
     let missing: Vec<&str> = req.iter().filter(|p| find_executable(p, &src, penv).is_none()).map(String::as_str).collect();
     if !missing.is_empty() {
       let m = missing.join(", ");
-      let hint = Some(format!("Install the missing build tool(s) ({m}) and ensure they are on PATH"));
-      checks.push(crate::commands::dcheck_with_fix(&name, Fail, format!("toolchain={tc} missing required tool(s): {m}"), hint, None, false));
+      checks.push(dcheck_with_fix(
+        &name,
+        Fail,
+        format!("toolchain={tc} missing required tool(s): {m}"),
+        Some(format!("Install the missing build tool(s) ({m}) and ensure they are on PATH")),
+        None,
+        false,
+      ));
     } else if tc == PluginToolchain::Rust {
       match check_rust_wasm_target(&src, penv, target_triple) {
-        Ok(_) => checks.push(crate::commands::dcheck(&name, Pass, format!("toolchain={tc} ready ({}, target={target_triple})", req.join(", ")))),
+        Ok(_) => checks.push(dcheck(&name, Pass, format!("toolchain={tc} ready ({}, target={target_triple})", req.join(", ")))),
         Err((missing_target, msg)) => {
           if missing_target {
             missing_targets.push((name.clone(), src, target_triple.to_owned()));
           }
           let hint = if missing_target { format!("Install Rust target `{target_triple}` via rustup") } else { format!("Ensure `rustc` is installed and target `{target_triple}` is available") };
-          checks.push(crate::commands::dcheck_with_fix(&name, Fail, format!("toolchain={tc} {msg}"), Some(hint), Some(format!("rustup target add {target_triple}")), missing_target));
+          checks.push(dcheck_with_fix(&name, Fail, format!("toolchain={tc} {msg}"), Some(hint), Some(format!("rustup target add {target_triple}")), missing_target));
         }
       }
     } else {
-      checks.push(crate::commands::dcheck(&name, Pass, format!("toolchain={tc} ready ({})", req.join(", "))));
+      checks.push(dcheck(&name, Pass, format!("toolchain={tc} ready ({})", req.join(", "))));
     }
   }
 }
@@ -661,18 +662,10 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResul
   ensure(root.is_dir(), || pol("source path is not a directory".into()))?;
   let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
   check_no_cargo_config(&root, &format!("crate `{}`", root.display()), &pol)?;
-  for anc in root.ancestors().skip(1) {
-    if home.as_deref() == Some(anc) {
-      break;
-    }
+  for anc in root.ancestors().skip(1).take_while(|a| home.as_deref() != Some(*a)) {
     check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
   }
-  let inside = |base: &Path, t: &Path, lbl: &str, root_lbl: &str| -> BuildResult<PathBuf> {
-    canonicalize_under_canon_root(base, t, true).map_err(|e| match e {
-      ConfineError::Escapes => pol(format!("{lbl} escapes {root_lbl}")),
-      ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("{lbl} unreadable: {err}")),
-    })
-  };
+  let inside = |base: &Path, t: &Path, lbl: &str, scope: &str| canonicalize_under_canon_root(base, t, true).map_err(|e| map_confine(e, lbl, scope, &pol));
   let root_manifest = inside(&root, &root.join("Cargo.toml"), &format!("crate `{}` Cargo.toml", root.display()), "crate root")?;
   let root_toml = cordis_fs::read_bounded_string_nofollow(&root_manifest, MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?;
   let meta = run_cargo_metadata(&root_manifest).map_err(pol)?;
@@ -680,11 +673,11 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResul
   let (enclosing_ws, mut pkg_by_dir) = (ws_root != root, HashMap::<PathBuf, CargoMetaPackage>::with_capacity(meta.packages.len()));
   let (confinement_root, scope_label) = if enclosing_ws { (ws_root.as_path(), "workspace root") } else { (root.as_path(), "plugin root") };
   let index_pkgs = |pkgs: Vec<CargoMetaPackage>, map: &mut HashMap<PathBuf, CargoMetaPackage>| {
-    pkgs.into_iter().for_each(|pkg| {
+    for pkg in pkgs {
       if let Some(p) = pkg.manifest_path.parent() {
         map.entry(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())).or_insert(pkg);
       }
-    });
+    }
   };
   index_pkgs(meta.packages, &mut pkg_by_dir);
   let (mut visited, mut queue, mut allowed_sdk_ws) = (HashSet::new(), VecDeque::from([root.clone()]), None::<PathBuf>);
@@ -741,8 +734,7 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResul
           allowed_sdk_ws = Some(sdk_ws);
           sdk_dir
         }
-        Err(ConfineError::Escapes) => return Err(pol(format!("{dlbl} escapes {scope_label}"))),
-        Err(ConfineError::BaseIo(err) | ConfineError::TargetIo(err)) => return Err(pol(format!("{dlbl} unreadable: {err}"))),
+        Err(e) => return Err(map_confine(e, &dlbl, scope_label, &pol)),
       };
       if !visited.contains(&c) {
         queue.push_back(c);
@@ -920,7 +912,7 @@ pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[Res
   }
   Ok(keys)
 }
-pub(crate) async fn prepare_filtered_builds_async(
+async fn prepare_filtered_builds_async(
   path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)], plugins: &[String],
 ) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
   let (mut specs, key) = prepare_builds_async(path, build_opts, env, env_prefix, config_overrides).await?;

@@ -193,6 +193,25 @@ impl CmdOptIndex {
   }
 }
 
+macro_rules! impl_cli_enum {
+  ($ty:ident, $err:expr, [$(($var:ident, $canon:expr, [$($alias:expr),+])),+ $(,)?]) => {
+    impl $ty {
+      const NAMES: &'static [&'static str] = &[$($canon),+];
+      pub fn parse(raw: &str) -> Result<Self, String> {
+        crate::parse_enum(raw, &[$( (Self::$var, &[$($alias),+]) ),+], $err)
+      }
+      pub const fn as_str(self) -> &'static str {
+        Self::NAMES[self as usize]
+      }
+    }
+    impl fmt::Display for $ty {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+      }
+    }
+  };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Shell {
@@ -201,20 +220,8 @@ pub enum Shell {
   Fish,
   PowerShell,
 }
-impl Shell {
-  const NAMES: [&str; 4] = ["bash", "zsh", "fish", "powershell"];
-  pub fn parse(raw: &str) -> Result<Self, String> {
-    crate::parse_enum(raw, &[(Self::Bash, &["bash"]), (Self::Zsh, &["zsh"]), (Self::Fish, &["fish"]), (Self::PowerShell, &["powershell", "pwsh", "ps1"])], "unsupported shell")
-  }
-  pub const fn as_str(self) -> &'static str {
-    Self::NAMES[self as usize]
-  }
-}
-impl fmt::Display for Shell {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
+impl_cli_enum!(Shell, "unsupported shell", [(Bash, "bash", ["bash"]), (Zsh, "zsh", ["zsh"]), (Fish, "fish", ["fish"]), (PowerShell, "powershell", ["powershell", "pwsh", "ps1"])]);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorChoice {
@@ -223,20 +230,7 @@ pub enum ColorChoice {
   Always,
   Never,
 }
-impl ColorChoice {
-  const NAMES: [&str; 3] = ["auto", "always", "never"];
-  pub fn parse(raw: &str) -> Result<Self, String> {
-    crate::parse_enum(raw, &[(Self::Auto, &["auto"]), (Self::Always, &["always"]), (Self::Never, &["never"])], "invalid color mode")
-  }
-  pub const fn as_str(self) -> &'static str {
-    Self::NAMES[self as usize]
-  }
-}
-impl fmt::Display for ColorChoice {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
+impl_cli_enum!(ColorChoice, "invalid color mode", [(Auto, "auto", ["auto"]), (Always, "always", ["always"]), (Never, "never", ["never"])]);
 impl OptSpec {
   const fn fl(long: &'static str, short: Option<char>, desc: &'static str) -> Self {
     Self { long, short, short_aliases: &[], kind: OptKind::Bool, desc, values: &[], value_aliases: &[] }
@@ -477,7 +471,7 @@ fn take_opt_val<'a, S: AsRef<str>>(args: &'a [S], i: &mut usize, inline: Option<
 pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
   const COLOR_VALUES: &[&str] = &["auto", "always", "never"];
   let (mut globals, mut out, mut i) = (GlobalOptions::default(), Vec::with_capacity(args.len()), 0);
-  let (mut active_cmd_idx, mut seen_cmd) = (None::<usize>, false);
+  let (mut active_cmd_idx, mut active_opt_idx, mut seen_cmd) = (None::<usize>, None::<&'static CmdOptIndex>, false);
   while i < args.len() {
     let tok = &args[i];
     if tok == "--" {
@@ -486,7 +480,9 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
     }
     if !tok.starts_with('-') || tok == "-" {
       if !seen_cmd {
-        (seen_cmd, active_cmd_idx) = (true, cmd_index(tok));
+        seen_cmd = true;
+        active_cmd_idx = cmd_index(tok);
+        active_opt_idx = active_cmd_idx.map(opt_index_for_idx);
       }
       out.push(tok.clone());
       i += 1;
@@ -505,7 +501,8 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
           out.push(tok.clone());
           let takes_val = inl.is_none()
             && active_cmd_idx
-              .and_then(|ci| opt_index_for_idx(ci).by_long.get(name).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)]))
+              .zip(active_opt_idx)
+              .and_then(|(ci, idx)| idx.by_long.get(name).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)]))
               .is_some_and(|o| !matches!(o.kind, OptKind::Bool | OptKind::OptionalValue(_)));
           if takes_val && let Some(next) = args.get(i + 1) {
             out.push(next.clone());
@@ -518,7 +515,7 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
       continue;
     }
     let (ci, body) = (active_cmd_idx.unwrap_or(0), &tok[1..]);
-    let (spec, idx) = (&CMD_SPECS[ci], opt_index_for_idx(ci));
+    let (spec, idx) = (&CMD_SPECS[ci], active_opt_idx.unwrap_or_else(|| opt_index_for_idx(0)));
     if !body.as_bytes().iter().any(|&b| b == b'C' || b == b'q') {
       let mut sub_next = false;
       for (byte_pos, ch) in body.char_indices() {
@@ -573,10 +570,17 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
-fn levenshtein_bounded<T: PartialEq>(a: &[T], b: &[T], cap: usize) -> usize {
-  let m = b.len();
-  if a.len().abs_diff(m) > cap {
+fn levenshtein_bounded<T: PartialEq>(mut a: &[T], mut b: &[T], cap: usize) -> usize {
+  let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+  (a, b) = (&a[prefix..], &b[prefix..]);
+  let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+  (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+  let (n, m) = (a.len(), b.len());
+  if n.abs_diff(m) > cap {
     return cap + 1;
+  }
+  if n == 0 || m == 0 {
+    return n + m;
   }
   let mut stack_buf = [0usize; 64];
   let mut heap_buf = Vec::new();
@@ -809,20 +813,8 @@ mod rt {
     Mermaid,
     Postcard,
   }
-  impl GraphFormat {
-    const NAMES: [&str; 3] = ["dot", "mermaid", "postcard"];
-    pub fn parse(raw: &str) -> Result<Self, String> {
-      crate::parse_enum(raw, &[(Self::Dot, &["dot", "graphviz"]), (Self::Mermaid, &["mermaid", "mmd"]), (Self::Postcard, &["postcard"])], "unsupported graph format")
-    }
-    pub const fn as_str(self) -> &'static str {
-      Self::NAMES[self as usize]
-    }
-  }
-  impl fmt::Display for GraphFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str(self.as_str())
-    }
-  }
+  impl_cli_enum!(GraphFormat, "unsupported graph format", [(Dot, "dot", ["dot", "graphviz"]), (Mermaid, "mermaid", ["mermaid", "mmd"]), (Postcard, "postcard", ["postcard"])]);
+
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
   pub enum ConfigFormat {
     #[default]
@@ -830,20 +822,8 @@ mod rt {
     Json,
     Postcard,
   }
-  impl ConfigFormat {
-    const NAMES: [&str; 3] = ["yaml", "json", "postcard"];
-    pub fn parse(raw: &str) -> Result<Self, String> {
-      crate::parse_enum(raw, &[(Self::Yaml, &["yaml", "yml"]), (Self::Json, &["json"]), (Self::Postcard, &["postcard"])], "unsupported config format")
-    }
-    pub const fn as_str(self) -> &'static str {
-      Self::NAMES[self as usize]
-    }
-  }
-  impl fmt::Display for ConfigFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str(self.as_str())
-    }
-  }
+  impl_cli_enum!(ConfigFormat, "unsupported config format", [(Yaml, "yaml", ["yaml", "yml"]), (Json, "json", ["json"]), (Postcard, "postcard", ["postcard"])]);
+
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
   #[serde(rename_all = "kebab-case")]
   pub enum KeygenRole {
@@ -853,20 +833,11 @@ mod rt {
     Checkpoint,
     Root,
   }
-  impl KeygenRole {
-    const NAMES: [&str; 4] = ["operational", "wasm-plugin", "checkpoint", "root"];
-    pub fn parse(raw: &str) -> Result<Self, String> {
-      crate::parse_enum(raw, &[(Self::Operational, &["operational"]), (Self::WasmPlugin, &["wasm-plugin"]), (Self::Checkpoint, &["checkpoint"]), (Self::Root, &["root"])], "unsupported key role")
-    }
-    pub const fn as_str(self) -> &'static str {
-      Self::NAMES[self as usize]
-    }
-  }
-  impl fmt::Display for KeygenRole {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str(self.as_str())
-    }
-  }
+  impl_cli_enum!(
+    KeygenRole,
+    "unsupported key role",
+    [(Operational, "operational", ["operational"]), (WasmPlugin, "wasm-plugin", ["wasm-plugin"]), (Checkpoint, "checkpoint", ["checkpoint"]), (Root, "root", ["root"])]
+  );
   #[derive(Debug, Clone, PartialEq)]
   pub struct RunOptions {
     pub config: WorkerConfig,
@@ -981,8 +952,8 @@ mod rt {
   impl Default for DevOptions {
     fn default() -> Self {
       Self {
-        config: WorkerConfig::default(),
-        build: BuildRunOptions::default(),
+        config: Default::default(),
+        build: Default::default(),
         plugins: vec![],
         skip_build: false,
         debounce_ms: DEFAULT_DEV_DEBOUNCE_MS,
@@ -991,7 +962,7 @@ mod rt {
         no_hmr: false,
         open: None,
         clear_screen: true,
-        env: EnvLoadOptions::default(),
+        env: Default::default(),
       }
     }
   }
@@ -999,8 +970,8 @@ mod rt {
     fn default() -> Self {
       Self {
         path: crate::DEFAULT_CONFIG_PATH.into(),
-        build: BuildRunOptions::default(),
-        env: EnvLoadOptions::default(),
+        build: Default::default(),
+        env: Default::default(),
         config_overrides: vec![],
         plugins: vec![],
         trust_keys: vec![],
@@ -1019,7 +990,7 @@ mod rt {
         extra_plugins: vec![],
         trust_keys: vec![],
         allow_unsigned_wasm: false,
-        env: EnvLoadOptions::default(),
+        env: Default::default(),
         config_overrides: vec![],
         json: false,
         fix: false,
@@ -1080,7 +1051,8 @@ mod rt {
       let sub_help = p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name)));
       return Ok(CliAction::Output(sub_help.or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
     }
-    let (c, path, env) = (spec.name, p.pos.first().copied().unwrap_or(&base.path).to_owned(), p.env(spec.name)?);
+    let c = spec.name;
+    let path = || p.pos.first().copied().unwrap_or(&base.path).to_owned();
     let graph = || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(c, e))).transpose();
     let req_key = || p.sopt("key").ok_or_else(|| syn(c, "missing required `--key <path>`"));
     let max_p = match c {
@@ -1113,11 +1085,13 @@ mod rt {
         Ok(if c == "init" { CliAction::Init(o) } else { CliAction::New(o) })
       }
       "run" => {
+        let env = p.env(c)?;
         let mut config = apply_worker(c, &p, base)?;
         config.env = env.clone();
         Ok(CliAction::Run(RunOptions { config, in_process: p.fl("in-process"), env }))
       }
       "dev" => {
+        let env = p.env(c)?;
         let mut config = apply_worker(c, &p, base)?;
         (config.watch, config.env) = (true, env.clone());
         let debounce_ms = p.opt("debounce").map_or(Ok(DEFAULT_DEV_DEBOUNCE_MS), |v| v.parse().map_err(|_| syn(c, format!("invalid debounce `{v}`"))))?;
@@ -1142,19 +1116,20 @@ mod rt {
       "build" => {
         let (json, watch, run) = (p.fl("json"), p.fl("watch"), p.fl("run"));
         ensure(!(json && watch && run), || syn(c, "cannot use `--json` with `--watch` and `--run` together"))?;
-        let (build, config_overrides, plugins, trust_keys) = (p.build_opts(c)?, p.merge_overrides(base.config_overrides, c)?, p.list("plugin"), p.trust_keys(base.trust_keys));
+        let (path, env, build, config_overrides, plugins, trust_keys) =
+          (path(), p.env(c)?, p.build_opts(c)?, p.merge_overrides(base.config_overrides, c)?, p.list("plugin"), p.trust_keys(base.trust_keys));
         Ok(CliAction::Build(BuildOptions { path, build, env, config_overrides, plugins, trust_keys, allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"), json, watch, run }))
       }
       "info" => {
-        let (log_level, config_overrides, graph) = (p.sopt("log-level").or(base.log_level), p.merge_overrides(base.config_overrides, c)?, graph()?);
-        Ok(CliAction::Info(InfoOptions { config_path: path, log_level, env, config_overrides, json: p.fl("json"), graph }))
+        let (config_path, env, log_level, config_overrides, graph) = (path(), p.env(c)?, p.sopt("log-level").or(base.log_level), p.merge_overrides(base.config_overrides, c)?, graph()?);
+        Ok(CliAction::Info(InfoOptions { config_path, log_level, env, config_overrides, json: p.fl("json"), graph }))
       }
       "check" => {
-        let (extra_plugins, config_overrides, graph) = (p.wasm(c, base.wasm_plugins)?, p.merge_overrides(base.config_overrides, c)?, graph()?);
+        let (path, env, extra_plugins, config_overrides, graph) = (path(), p.env(c)?, p.wasm(c, base.wasm_plugins)?, p.merge_overrides(base.config_overrides, c)?, graph()?);
         Ok(CliAction::Check(CheckOptions { path, extra_plugins, env, config_overrides, json: p.fl("json"), graph }))
       }
       "config" => {
-        let config_overrides = p.merge_overrides(base.config_overrides, c)?;
+        let (path, env, config_overrides) = (path(), p.env(c)?, p.merge_overrides(base.config_overrides, c)?);
         let format = p.opt("format").map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default();
         Ok(CliAction::Config(ConfigOptions { path, env, config_overrides, format, key: p.sopt("key"), origins: p.fl("origins"), diff: p.sopt("diff"), reveal: p.fl("reveal") }))
       }
@@ -1162,7 +1137,7 @@ mod rt {
         let (fix, dry_run, json, allow_unsigned_wasm) = (p.fl("fix"), p.fl("dry-run"), p.fl("json"), base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"));
         ensure(!dry_run || fix, || syn(c, "`--dry-run` requires `--fix`"))?;
         let target = p.opt("target").map(|t| validate_wasm_build_target(t).map(str::to_owned).map_err(|e| syn(c, e))).transpose()?;
-        let (extra_plugins, trust_keys, config_overrides) = (p.wasm(c, base.wasm_plugins)?, p.trust_keys(base.trust_keys), p.merge_overrides(base.config_overrides, c)?);
+        let (path, env, extra_plugins, trust_keys, config_overrides) = (path(), p.env(c)?, p.wasm(c, base.wasm_plugins)?, p.trust_keys(base.trust_keys), p.merge_overrides(base.config_overrides, c)?);
         Ok(CliAction::Doctor(DoctorOptions { path, target, extra_plugins, trust_keys, allow_unsigned_wasm, env, config_overrides, json, fix, dry_run }))
       }
       "keygen" => {

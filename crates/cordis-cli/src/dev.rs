@@ -78,17 +78,14 @@ struct DevWatchContext {
   plugin_ws: EnvWatchGuard,
   config_ws: EnvWatchGuard,
 }
-struct ReloadedWatchSpecs {
-  env: CliEnvResult,
-  specs: Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)>,
-}
+type ReloadedWatchSpecs = (CliEnvResult, Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)>);
 pub(crate) struct WatchReloadSpec {
-  pub(crate) config_path: String,
-  pub(crate) build: BuildRunOptions,
-  pub(crate) env: EnvLoadOptions,
-  pub(crate) base_process_env: BTreeMap<String, String>,
-  pub(crate) config_overrides: Vec<(String, String)>,
-  pub(crate) plugins: Vec<String>,
+  config_path: String,
+  build: BuildRunOptions,
+  env: EnvLoadOptions,
+  base_process_env: BTreeMap<String, String>,
+  config_overrides: Vec<(String, String)>,
+  plugins: Vec<String>,
 }
 struct WatchReloadConfig {
   spec: WatchReloadSpec,
@@ -166,17 +163,6 @@ async fn refresh_dev_trust_keys(
   }
   crate::blocking(move || crate::builder::collect_build_trust_keys(key.as_deref(), &specs), |e| crate::builder::bctx("load plugin signing public keys task failed", e)).await
 }
-async fn refresh_dev_trust_store(
-  trust_keys: &[String], key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, specs: Vec<ResolvedPluginBuild>, base_dir: PathBuf, cfg_dir: PathBuf,
-) -> crate::builder::BuildResult<cordis_integrity::TrustStore> {
-  let (extra, trust_keys) = (refresh_dev_trust_keys(false, key, specs).await?, trust_keys.to_vec());
-  let store = crate::blocking(
-    move || crate::runtime::build_runtime_trust_store(&trust_keys, &extra, Some(&base_dir), Some(&cfg_dir)).map_err(crate::builder::bmsg),
-    |e| crate::builder::bctx("refresh dev trust store task failed", e),
-  )
-  .await?;
-  Ok(store.unwrap_or_default())
-}
 pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
   #[cfg(target_os = "macos")]
   return ("open", vec![url.to_owned()]);
@@ -187,32 +173,22 @@ pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
 }
 pub fn resolve_dev_open_url(base_url: &str, open_path: Option<&str>) -> Result<String, String> {
   let base = Url::parse(base_url).map_err(|e| format!("invalid dev server URL `{base_url}`: {e}"))?;
-  if !matches!(base.scheme(), "http" | "https") {
-    return Err(format!("invalid dev server URL `{base_url}`: only http and https URLs are supported"));
-  }
-  let Some(raw) = open_path else {
-    return Ok(base.into());
-  };
-  if raw.chars().any(char::is_control) {
-    return Err("invalid `--open` path: control characters and NUL bytes are not allowed".to_owned());
-  }
+  crate::ensure(matches!(base.scheme(), "http" | "https"), || format!("invalid dev server URL `{base_url}`: only http and https URLs are supported"))?;
+  let Some(raw) = open_path else { return Ok(base.into()) };
+  crate::ensure(!raw.chars().any(char::is_control), || "invalid `--open` path: control characters and NUL bytes are not allowed".to_owned())?;
   let trimmed = raw.trim();
   if trimmed.is_empty() {
     return Ok(base.into());
   }
-  if trimmed.chars().any(char::is_whitespace) {
-    return Err(format!("invalid `--open` path `{raw}`: whitespace is not allowed"));
-  }
-  if trimmed.contains('\\') {
-    return Err(format!("invalid `--open` path `{raw}`: backslashes are not allowed"));
-  }
-  if trimmed.contains("://") || trimmed.starts_with("//") || trimmed.split(['/', '?', '#']).next().is_some_and(|seg| seg.contains(':')) {
-    return Err(format!("invalid `--open` path `{raw}`: expected a relative path"));
-  }
+  crate::ensure(!trimmed.chars().any(char::is_whitespace), || format!("invalid `--open` path `{raw}`: whitespace is not allowed"))?;
+  crate::ensure(!trimmed.contains('\\'), || format!("invalid `--open` path `{raw}`: backslashes are not allowed"))?;
+  crate::ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || trimmed.split(['/', '?', '#']).next().is_some_and(|seg| seg.contains(':'))), || {
+    format!("invalid `--open` path `{raw}`: expected a relative path")
+  })?;
   let joined = base.join(trimmed).map_err(|e| format!("invalid `--open` path `{raw}`: {e}"))?;
-  if !matches!(joined.scheme(), "http" | "https") || joined.origin() != base.origin() || joined.username() != base.username() || joined.password() != base.password() {
-    return Err(format!("invalid `--open` path `{raw}`: resolved URL must stay on the dev server origin"));
-  }
+  crate::ensure(matches!(joined.scheme(), "http" | "https") && (joined.origin(), joined.username(), joined.password()) == (base.origin(), base.username(), base.password()), || {
+    format!("invalid `--open` path `{raw}`: resolved URL must stay on the dev server origin")
+  })?;
   Ok(joined.into())
 }
 fn clear_terminal_screen() {
@@ -224,17 +200,17 @@ fn maybe_clear_dev_screen(clear_screen: bool, output: CliOutputOptions) {
   }
 }
 fn open_dev_browser(base_url: Option<&str>, open_path: Option<&str>) {
-  match base_url {
-    Some(base) => match resolve_dev_open_url(base, open_path) {
-      Ok(url) => {
-        let (prog, args) = browser_open_command(&url);
-        if let Err(e) = tokio::process::Command::new(prog).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-          eprintln!("cordis dev: failed to open `{url}` with `{prog}`: {e}");
-        }
+  let Some(base) = base_url else {
+    return println!("cordis dev: no active server or HMR URL to open");
+  };
+  match resolve_dev_open_url(base, open_path) {
+    Ok(url) => {
+      let (prog, args) = browser_open_command(&url);
+      if let Err(e) = tokio::process::Command::new(prog).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        eprintln!("cordis dev: failed to open `{url}` with `{prog}`: {e}");
       }
-      Err(e) => eprintln!("cordis dev: {e}"),
-    },
-    None => println!("cordis dev: no active server or HMR URL to open"),
+    }
+    Err(e) => eprintln!("cordis dev: {e}"),
   }
 }
 pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
@@ -291,10 +267,10 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
         let Some(batch) = (tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut rx, &overflow, &mut deb) => b }) else { return Ok(1) };
         let overflowed = batch.overflowed || overflow.swap(false, Ordering::AcqRel);
         let mut reloaded_cfg = false;
-        if let Some(reloaded) = reload_cfg.reload_on_batch(&batch.items, overflowed, &specs).await {
-          let env_changed = reloaded.env.loaded.env != current_env.loaded.env;
-          current_env = reloaded.env;
-          if let Some((new_specs, new_ws, _)) = reloaded.specs {
+        if let Some((env, updated)) = reload_cfg.reload_on_batch(&batch.items, overflowed, &specs).await {
+          let env_changed = env.loaded.env != current_env.loaded.env;
+          current_env = env;
+          if let Some((new_specs, new_ws, _)) = updated {
             (specs, plugin_ws, reloaded_cfg) = (new_specs, new_ws, true);
             match refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone()).await {
               Ok(refreshed) => extra_trust_keys = refreshed,
@@ -387,7 +363,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let active_mode = opts.config.mode.as_deref().unwrap_or(&current_env.mode);
   maybe_clear_dev_screen(opts.clear_screen, output);
   if !output.quiet {
-    println!("{}", format_dev_readiness_banner_with_color(active_mode, &opts.config.path, hmr_status, specs.len(), output.color.should_color_stdout()));
+    let banner = format_dev_readiness_banner(active_mode, &opts.config.path, hmr_status, specs.len());
+    println!("{}", if output.color.should_color_stdout() { banner.replacen("cordis dev ready", "\x1b[32mcordis dev ready\x1b[0m", 1) } else { banner });
     if shortcut_rx.is_some() {
       println!("press h + enter to show help");
     }
@@ -429,13 +406,13 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
         let (mut dirty, mut reloaded_env_map) = (Vec::new(), None);
         let overflowed = batch.overflowed || reload_cfg.overflow.swap(false, Ordering::AcqRel);
         let cur_specs = lock(&bg_state).0.clone();
-        if let Some(reloaded) = reload_cfg.reload_on_batch(&batch.items, overflowed, &cur_specs).await {
-          let next_env = Arc::new(reloaded.env.loaded.env.as_map().clone());
+        if let Some((env, updated)) = reload_cfg.reload_on_batch(&batch.items, overflowed, &cur_specs).await {
+          let next_env = Arc::new(env.loaded.env.as_map().clone());
           reloaded_env_map = Some(Arc::clone(&next_env));
           let updated_specs = {
             let mut guard = lock(&bg_state);
             guard.2 = next_env;
-            reloaded.specs.map(|(new_specs, new_ws, changed)| {
+            updated.map(|(new_specs, new_ws, changed)| {
               let for_trust = new_specs.clone();
               (guard.0, guard.1) = (new_specs, new_ws);
               dirty.extend(changed);
@@ -443,8 +420,18 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
             })
           };
           if !allow_unsigned_bg && let Some(new_specs) = updated_specs {
-            match refresh_dev_trust_store(&trust_keys_bg, kc.clone(), new_specs, base_dir_bg, cfg_dir_bg).await {
-              Ok(store) => wasm_loader_bg.replace_trust_store(store),
+            let res: crate::builder::BuildResult<_> = async {
+              let extra = refresh_dev_trust_keys(false, kc.clone(), new_specs).await?;
+              let (tk, bd, cd) = (trust_keys_bg.clone(), base_dir_bg.clone(), cfg_dir_bg.clone());
+              crate::blocking(
+                move || crate::runtime::build_runtime_trust_store(&tk, &extra, Some(&bd), Some(&cd)).map_err(crate::builder::bmsg),
+                |e| crate::builder::bctx("refresh dev trust store task failed", e),
+              )
+              .await
+            }
+            .await;
+            match res {
+              Ok(store) => wasm_loader_bg.replace_trust_store(store.unwrap_or_default()),
               Err(e) => eprintln!("cordis dev: failed to refresh dev trust store after config reload: {e}"),
             }
           }
@@ -653,9 +640,9 @@ where
     };
     let overflowed = batch.overflowed || wctx.overflow.swap(false, Ordering::AcqRel);
     let mut dirty = Vec::new();
-    if let Some(reloaded) = reload_cfg.reload_on_batch(&batch.items, overflowed, specs).await {
-      *current_env = reloaded.env;
-      if let Some((new_specs, new_ws, changed)) = reloaded.specs {
+    if let Some((env, updated)) = reload_cfg.reload_on_batch(&batch.items, overflowed, specs).await {
+      *current_env = env;
+      if let Some((new_specs, new_ws, changed)) = updated {
         (*specs, wctx.plugin_ws) = (new_specs, new_ws);
         dirty.extend(changed);
       }
@@ -698,22 +685,21 @@ fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool {
     && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release)
       == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
 }
-fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize, use_color: bool) -> String {
-  if use_color {
-    format!("\x1b[32mcordis dev ready\x1b[0m (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
-  } else {
-    format_dev_readiness_banner(mode, config_path, hmr_status, watched_plugins)
-  }
-}
-fn is_matching_config_file(rel: &str, file_name: &str, stem: &str) -> bool {
-  let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
-  base == file_name || (!stem.is_empty() && base.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml") || rest.ends_with(".json"))))
-}
 impl WatchReloadSpec {
+  pub(crate) fn new(
+    config_path: String, build: BuildRunOptions, env: EnvLoadOptions, base_process_env: BTreeMap<String, String>, config_overrides: Vec<(String, String)>, plugins: Vec<String>,
+  ) -> Self {
+    Self { config_path, build, env, base_process_env, config_overrides, plugins }
+  }
   fn as_input(&self) -> DevSpecReloadInput<'_> {
-    let (config_path, build_opts, env_opts, base_process_env, config_overrides, plugins_filter) =
-      (&self.config_path, &self.build, &self.env, &self.base_process_env, self.config_overrides.as_slice(), self.plugins.as_slice());
-    DevSpecReloadInput { config_path, build_opts, env_opts, base_process_env, config_overrides, plugins_filter }
+    DevSpecReloadInput {
+      config_path: &self.config_path,
+      build_opts: &self.build,
+      env_opts: &self.env,
+      base_process_env: &self.base_process_env,
+      config_overrides: &self.config_overrides,
+      plugins_filter: &self.plugins,
+    }
   }
 }
 
@@ -737,21 +723,16 @@ async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, t
   let stem = cfg.file_stem().and_then(|s| s.to_str()).unwrap_or("cordis").to_owned();
   let parent = parent_dir_or_dot(cfg).to_path_buf();
   if let Some(canon_dir) = tokio::task::spawn_blocking(move || std::fs::canonicalize(&parent).ok()).await.ok().flatten() {
-    let filter = WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| !is_dir && is_matching_config_file(rel, &file_name, &stem)));
+    let filter = WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| {
+      if is_dir {
+        return false;
+      }
+      let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+      base == file_name || (!stem.is_empty() && base.strip_prefix(&stem).is_some_and(|r| r.starts_with('.') && (r.ends_with(".yml") || r.ends_with(".yaml") || r.ends_with(".json"))))
+    }));
     push_dir_watcher(&mut ws, fs, &canon_dir, fs_debounce_ms, filter, (tx, overflow), DevWatchEvent::ConfigReload).await;
   }
   ws
-}
-fn reload_dev_specs(
-  config_path: &str, build_opts: &BuildRunOptions, env_opts: &EnvLoadOptions, base_process_env: &BTreeMap<String, String>, config_overrides: &[(String, String)], plugins_filter: &[String],
-) -> crate::builder::BuildResult<(Vec<ResolvedPluginBuild>, CliEnvResult)> {
-  let env_res = load_cli_env_for_config(config_path, env_opts, Some(base_process_env)).map_err(|e| crate::builder::bctx("failed to load .env files", e))?;
-  let (mut specs, _) = crate::builder::prepare_builds(config_path, build_opts, &env_res, env_opts.env_prefix.as_deref(), config_overrides)?;
-  if !plugins_filter.is_empty() {
-    let selected = crate::builder::select_plugin_ids(&specs, plugins_filter, config_path)?;
-    specs.retain(|s| selected.contains(s.id.as_str()));
-  }
-  Ok((specs, env_res))
 }
 async fn reload_dev_specs_with_env_on_watch_batch(
   batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>,
@@ -761,7 +742,21 @@ async fn reload_dev_specs_with_env_on_watch_batch(
   }
   let (cp, bo, eo, pe, ov, pl) =
     (input.config_path.to_owned(), input.build_opts.clone(), input.env_opts.clone(), input.base_process_env.clone(), input.config_overrides.to_vec(), input.plugins_filter.to_vec());
-  Some(crate::blocking(move || reload_dev_specs(&cp, &bo, &eo, &pe, &ov, &pl), |e| crate::builder::bctx("reload dev specs task failed", e)).await)
+  Some(
+    crate::blocking(
+      move || {
+        let env_res = load_cli_env_for_config(&cp, &eo, Some(&pe)).map_err(|e| crate::builder::bctx("failed to load .env files", e))?;
+        let (mut specs, _) = crate::builder::prepare_builds(&cp, &bo, &env_res, eo.env_prefix.as_deref(), &ov)?;
+        if !pl.is_empty() {
+          let selected = crate::builder::select_plugin_ids(&specs, &pl, &cp)?;
+          specs.retain(|s| selected.contains(s.id.as_str()));
+        }
+        Ok((specs, env_res))
+      },
+      |e| crate::builder::bctx("reload dev specs task failed", e),
+    )
+    .await,
+  )
 }
 async fn spawn_plugin_watchers(
   fs: &Fs, specs: &[ResolvedPluginBuild], fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>,
@@ -788,13 +783,13 @@ impl WatchReloadConfig {
       Ok((new_specs, env)) => {
         let (changed_any, changed) = diff_plugin_specs(current_specs, &new_specs);
         if !changed_any {
-          return Some(ReloadedWatchSpecs { env, specs: None });
+          return Some((env, None));
         }
         match spawn_plugin_watchers(&self.fs, &new_specs, self.fs_debounce_ms, &self.tx, &self.overflow).await {
-          Ok(new_ws) => Some(ReloadedWatchSpecs { env, specs: Some((new_specs, new_ws, changed)) }),
+          Ok(new_ws) => Some((env, Some((new_specs, new_ws, changed)))),
           Err(e) => {
             eprintln!("{}: failed to update plugin watchers after config reload: {e}", self.log_prefix);
-            Some(ReloadedWatchSpecs { env, specs: None })
+            Some((env, None))
           }
         }
       }
