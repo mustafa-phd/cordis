@@ -2345,3 +2345,99 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
   let _ = compile_bytes(&loader_race, "after-clear", wasm_a, CompileOptions::default()).await.unwrap();
   assert_eq!(loader_race.compile_count(), before + 1, "clear_component_cache must leave last_compiled empty");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_fuel_reconciliation_combined_budget_and_unclamped_observer_metrics() {
+  let ctx = Context::new();
+  let wat = r#"
+    (component
+      (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mc (export "now" (func (result u64)))))
+      (alias export $mc "now" (func $f_now))
+      (core module $mem_m
+        (memory (export "mem") 1)
+        (global $hp (mut i32) (i32.const 4096))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local.set $p (global.get $hp))
+          (global.set $hp (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+      )
+      (core instance $mi (instantiate $mem_m))
+      (alias core export $mi "mem" (core memory $mem))
+      (alias core export $mi "realloc" (core func $realloc))
+      (core func $c_now (canon lower (func $f_now)))
+      (core module $m
+        (import "env" "memory" (memory 1))
+        (import "w" "now" (func $now (result i64)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param $tp i32) (param i32) (param i32) (param i32) (result i32)
+          (local $i i32) (local $cmd i32)
+          (local.set $cmd (i32.load8_u (local.get $tp)))
+          ;; 'a': WASM loop (~20k fuel) THEN 2 WASI calls (2 * 50k = 100k) -> total ~120k > 110k
+          (if (i32.eq (local.get $cmd) (i32.const 97))
+            (then
+              (loop $l1
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $l1 (i32.lt_u (local.get $i) (i32.const 4000)))
+              )
+              (drop (call $now))
+              (drop (call $now))
+              (return (i32.const 0))
+            )
+          )
+          ;; 'b': 2 WASI calls (100k) THEN WASM loop (~20k) -> total ~120k > 110k
+          (if (i32.eq (local.get $cmd) (i32.const 98))
+            (then
+              (drop (call $now))
+              (drop (call $now))
+              (loop $l2
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $l2 (i32.lt_u (local.get $i) (i32.const 4000)))
+              )
+              (return (i32.const 0))
+            )
+          )
+          ;; 'c': 2 WASI calls only (100k)
+          (drop (call $now))
+          (drop (call $now))
+          (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "w" (instance (export "now" (func $c_now))))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest (export "apply" (func $apply)) (export "dispose" (func $dispose)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)))
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#;
+  let wasm = wat::parse_str(wat).expect("parse wasi fuel wat");
+  let policy = WasmWasiPolicy::new().with_monotonic_clock(true);
+
+  // 1. Combined WASM+WASI fuel budget (110_000) traps in BOTH directions ('a': WASM-then-WASI, 'b': WASI-then-WASM),
+  //    while 'c' (100_000 WASI + tiny WASM) succeeds and reports exact fuel > 100_000.
+  let loader_b = permissive_loader(WasmResourceLimits { initial_fuel: Some(110_000), host_call_fuel_cost: Some(50_000), ..Default::default() }).with_wasi_policy(policy.clone());
+  let manifest_b = WasmPluginManifest::new("wasi-fuel-budgeted").with_wasi(policy.clone());
+  let compiled_b = compile_bytes(&loader_b, "wasi-fuel-budgeted", wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (fb, hb, ob) = common::mount_compiled(&ctx, &loader_b, compiled_b, Inject::default(), Some(manifest_b), WasmPluginConfig::default(), None).await;
+  let err_a = hb.call_event("a", Vec::new()).await.unwrap_err();
+  assert!(matches!(err_a.trap_kind(), Some(WasmTrapKind::OutOfFuel { .. })), "WASM-then-WASI must trap OutOfFuel, got: {err_a:?}");
+  let err_b = hb.call_event("b", Vec::new()).await.unwrap_err();
+  assert!(matches!(err_b.trap_kind(), Some(WasmTrapKind::OutOfFuel { .. })), "WASI-then-WASM must trap OutOfFuel, got: {err_b:?}");
+  hb.call_event("c", Vec::new()).await.expect("within budget must succeed");
+  assert!(ob.last_fuel_consumed() >= 100_000, "observer must include reconciled WASI fuel, got {}", ob.last_fuel_consumed());
+  fb.dispose().await.unwrap();
+
+  // 2. Unbounded (initial_fuel = None): observer still reports exact reconciled WASI + WASM fuel without clamping.
+  let loader_u = permissive_loader(WasmResourceLimits { initial_fuel: None, host_call_fuel_cost: Some(50_000), ..Default::default() }).with_wasi_policy(policy.clone());
+  let manifest_u = WasmPluginManifest::new("wasi-fuel-unbounded").with_wasi(policy);
+  let compiled_u = compile_bytes(&loader_u, "wasi-fuel-unbounded", wasm, CompileOptions::default()).await.unwrap();
+  let (fu, hu, ou) = common::mount_compiled(&ctx, &loader_u, compiled_u, Inject::default(), Some(manifest_u), WasmPluginConfig::default(), None).await;
+  hu.call_event("a", Vec::new()).await.expect("unbounded call must succeed");
+  assert!(ou.last_fuel_consumed() > 110_000, "unbounded observer must report exact WASM+WASI fuel > 110_000, got {}", ou.last_fuel_consumed());
+  fu.dispose().await.unwrap();
+}

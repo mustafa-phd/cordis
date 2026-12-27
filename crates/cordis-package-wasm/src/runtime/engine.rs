@@ -322,8 +322,13 @@ impl LivePluginInstance {
         #[cfg(feature = "wasi-http")]
         bail_if!(matches!(self.bindings, LiveBindings::WasiHttpProxy(_)), true);
         let high_water = (self.limits.max_wasi_resources / 2).max(1);
-        return live >= high_water;
+        bail_if!(live >= high_water, true);
       }
+    }
+    let retained = self.store.data().total_retained_wasi_handles();
+    if retained > 0 {
+      let high_water = (self.limits.max_wasi_resources / 2).max(1);
+      return retained >= high_water;
     }
     false
   }
@@ -616,6 +621,18 @@ impl InstanceFactory {
                 return Err(
                   WasmHostError::GuestError(format!(
                     "plugin apply() retained {live} live WASI Cloud handles, reaching high-water mark ({high_water} of {} max_wasi_resources)",
+                    spec.limits.max_wasi_resources
+                  ))
+                  .with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)),
+                );
+              }
+            }
+            {
+              let (live, high_water) = (store.data().total_retained_wasi_handles(), (spec.limits.max_wasi_resources / 2).max(1));
+              if live >= high_water {
+                return Err(
+                  WasmHostError::GuestError(format!(
+                    "plugin apply() retained {live} live WASI handles, reaching high-water mark ({high_water} of {} max_wasi_resources)",
                     spec.limits.max_wasi_resources
                   ))
                   .with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)),
