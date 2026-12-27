@@ -1,6 +1,6 @@
 use super::{
   atomic::{commit_atomic_temp, flush_file, open_atomic_temp},
-  confinement::{ConfinedRoot, RootCache, Target, clean_rel_cow, get_or_open_root, resolve_realpath_sync},
+  confinement::{ConfinedRoot, RootCache, Target, fast_confined_root, resolve_realpath_sync},
   io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, ms_to_system_time, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
   ops::{
     LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, mkdir_sync, open_for_write, open_local, read_chunk_std,
@@ -36,9 +36,7 @@ impl std::fmt::Debug for LocalFs {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     let mut ds = f.debug_struct("LocalFs");
     ds.field("cached_roots", &self.roots.len());
-    if let Some(ref root) = self.confined_root {
-      ds.field("confined_root", root);
-    }
+    self.confined_root.as_ref().map(|r| ds.field("confined_root", r));
     ds.finish()
   }
 }
@@ -82,9 +80,7 @@ impl LocalFs {
     let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move {
       let (p, t) = to_path(&url)?;
-      if file_only {
-        assert_file(t, &url)?;
-      }
+      file_only.then(|| assert_file(t, &url)).transpose()?;
       spawn_fs(move || f(to_entry_owned(p), t, ctx, roots, url)).await
     })
   }
@@ -94,10 +90,7 @@ impl LocalFs {
     let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move {
       let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
-      if file_only {
-        assert_file(ft, &src)?;
-        assert_file(tt, &dest)?;
-      }
+      file_only.then(|| assert_file(ft, &src).and_then(|()| assert_file(tt, &dest))).transpose()?;
       spawn_fs(move || f(to_entry_owned(fp), to_entry_owned(tp), ft || tt, ctx, roots, src, dest)).await
     })
   }
@@ -178,9 +171,7 @@ impl FsProvider for LocalFs {
         if rem == Some(0) {
           return Ok((ver, Vec::new(), None, url));
         }
-        if start > 0 {
-          sf.seek(SeekFrom::Start(start)).map_err(|e| io_err(e, &url, Op::Read))?;
-        }
+        (start > 0).then(|| sf.seek(SeekFrom::Start(start))).transpose().map_err(|e| io_err(e, &url, Op::Read))?;
         let to_read = initial_read_len(meta.len(), start, rem);
         let buf = read_chunk_std(&mut sf, to_read, &url)?;
         let (n, rem_after) = (buf.len(), rem.map(|r| r.saturating_sub(buf.len() as u64)));
@@ -207,15 +198,9 @@ impl FsProvider for LocalFs {
       }
       let (mut file, created, orig_len) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
       let res = (|| -> std::io::Result<()> {
-        if !data.is_empty() {
-          file.write_all(&data)?;
-        }
-        if !opts.append && (data.len() as u64) < orig_len {
-          file.set_len(data.len() as u64)?;
-        }
-        if opts.sync {
-          file.sync_all()?;
-        }
+        (!data.is_empty()).then(|| file.write_all(&data)).transpose()?;
+        (!opts.append && (data.len() as u64) < orig_len).then(|| file.set_len(data.len() as u64)).transpose()?;
+        opts.sync.then(|| file.sync_all()).transpose()?;
         Ok(())
       })()
       .map_err(|e| io_err(e, &url, Op::Mut));
@@ -234,16 +219,13 @@ impl FsProvider for LocalFs {
     Box::pin(async move {
       let (p, t) = to_path(&url)?;
       assert_file(t, &url)?;
-      if opts.atomic {
-        validate_write_opts(&opts, &url)?;
-      }
+      opts.atomic.then(|| validate_write_opts(&opts, &url)).transpose()?;
       let u_arc = Arc::new(url);
       if opts.atomic {
         let (op_u, o_opts) = (Arc::clone(&u_arc), opts.clone());
         let (gf, target) = spawn_fs(move || open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &op_u, &o_opts)).await?;
         let (gf, pending) = stream_write_chunks(gf, body, &u_arc, target.is_conf(), false, |f, b| f.file.write_all(b)).await?;
-        spawn_fs(move || commit_atomic_temp(gf, &pending, target, &u_arc, &opts)).await?;
-        return Ok(WriteResult::default());
+        return spawn_fs(move || commit_atomic_temp(gf, &pending, target, &u_arc, &opts)).await.map(|()| WriteResult::default());
       }
       let (op_p, op_u, o_ctx, o_rs, o_opts) = (p.clone(), Arc::clone(&u_arc), ctx.clone(), Arc::clone(&roots), opts.clone());
       let (sf, created, _) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts, true)).await?;
@@ -286,11 +268,12 @@ impl FsProvider for LocalFs {
       }
       let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::Mut, false, false)?;
       let spec = if cfg!(windows) { SafeOpenOptions::for_set_times() } else { SafeOpenOptions::read_only() };
-      let file = target.run_io(true, t, &u, Op::Mut, false, |tg| tg.open_file(spec))?;
-      let meta = file.metadata().map_err(|er| target.map_err(er, &u, Op::Mut))?;
+      let file = target.run_io(true, t, &u, Op::Mut, false, |tg| tg.handle.open_with(&tg.rel, &spec.to_cap_options(false)).map(cap_std::fs::File::into_std))?;
+      let me = |er| err_for(target.confined, er, &u, Op::Mut);
+      let meta = file.metadata().map_err(me)?;
       ensure(!(t && !meta.is_dir()), || not_dir(&u))?;
       ensure(meta.is_file() || meta.is_dir(), || fserr(FsErrorCode::NotSupported, &u, "non-regular file"))?;
-      file.set_times(st).map_err(|er| target.map_err(er, &u, Op::Mut))
+      file.set_times(st).map_err(me)
     })
   }
   fn copy(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
@@ -316,11 +299,8 @@ impl FsProvider for LocalFs {
       let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::DirMut, true, false)?;
       let st = target.run_io(false, false, &u, Op::DirMut, false, |tg| tg.stat_raw(false))?;
       ensure_dir_stats(&st, t, &u)?;
-      let is_dir = st.entry_type == EntryType::Directory;
-      target.run_io(false, false, &u, Op::DirMut, false, |tg| tg.remove(is_dir, recursive))?;
-      if let Some(rp) = ctx.primary_root()
-        && e == rp
-      {
+      target.run_io(false, false, &u, Op::DirMut, false, |tg| tg.remove(st.entry_type == EntryType::Directory, recursive))?;
+      if let Some(rp) = ctx.primary_root().filter(|&rp| e == rp) {
         r.remove(rp);
       }
       Ok(())
@@ -341,10 +321,7 @@ impl FsProvider for LocalFs {
       let (first, cont, url) = spawn_fs(move || {
         let (p, _) = to_path_cow(&url)?;
         let entry = to_entry(&p);
-        if let Some(rp) = ctx.primary_root()
-          && let Ok(rel) = clean_rel_cow(rp, &entry, &url)
-          && let Ok(vd) = get_or_open_root(Some(&roots), rp, &url, Op::Other)
-        {
+        if let Some((vd, rel)) = fast_confined_root(ctx.primary_root(), &entry, Some(&roots), &url, Op::Other, true) {
           match if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(&*rel) } {
             Ok(mut iter) => {
               let (first, done) = read_dir_batch(&mut iter, true, &url, READDIR_BATCH);
@@ -403,9 +380,7 @@ impl FsProvider for LocalFs {
         ..Default::default()
       };
       let (file, meta) = open_local(&e, ctx.primary_root(), Some(&roots), &url, op, spec, opts.if_match.as_deref())?;
-      if !no_im && opts.truncate {
-        file.set_len(0).map_err(|er| io_err(er, &url, Op::Mut))?;
-      }
+      (!no_im && opts.truncate).then(|| file.set_len(0)).transpose().map_err(|er| io_err(er, &url, Op::Mut))?;
       Ok(Box::new(LocalFileHandle::new(file, &meta, url, opts.read, opts.write || opts.append, opts.append)) as Box<dyn FileHandle>)
     })
   }

@@ -126,9 +126,7 @@ pub(super) fn decode_os(s: &OsStr, u: &Url) -> FsResult<String> {
 }
 pub(super) fn path_to_url(p: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
   let mut u = (if dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }).map_err(|()| inv(orig, "invalid path"))?;
-  if dir {
-    ensure_trailing_slash(&mut u);
-  }
+  dir.then(|| ensure_trailing_slash(&mut u));
   Ok(u)
 }
 pub(super) fn join_rel_to_url(base_url: Option<&Url>, canon_root: &Path, rel: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
@@ -153,9 +151,7 @@ pub(super) fn join_rel_to_url(base_url: Option<&Url>, canon_root: &Path, rel: &P
       p.push_str(bp);
       p.push('/');
       p.push_str(rs);
-      if dir {
-        p.push('/');
-      }
+      dir.then(|| p.push('/'));
       let mut out = base.clone();
       out.set_path(&p);
       return Ok(out);
@@ -173,32 +169,30 @@ pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
     _ => EntryType::Other,
   }
 }
-fn push_hex_sep(buf: &mut [u8], pos: &mut usize, v: u128, sep: bool) {
-  let start = *pos;
-  let mut x = v;
-  loop {
-    buf[*pos] = cordis_integrity::HEX_LOWER[(x & 0xf) as usize];
-    *pos += 1;
-    x >>= 4;
-    if x == 0 {
-      break;
-    }
-  }
-  buf[start..*pos].reverse();
-  if sep {
-    buf[*pos] = b':';
-    *pos += 1;
-  }
-}
 fn version_str_nanos(len: u64, mt: u128, di: Option<(u64, u64)>) -> String {
-  let mut buf = [0u8; 96];
-  let mut pos = 0usize;
+  let (mut buf, mut pos) = ([0u8; 96], 0usize);
+  let mut push_hex = |mut x: u128, sep: bool| {
+    let start = pos;
+    loop {
+      buf[pos] = cordis_integrity::HEX_LOWER[(x & 0xf) as usize];
+      pos += 1;
+      x >>= 4;
+      if x == 0 {
+        break;
+      }
+    }
+    buf[start..pos].reverse();
+    if sep {
+      buf[pos] = b':';
+      pos += 1;
+    }
+  };
   if let Some((d, i)) = di {
-    push_hex_sep(&mut buf, &mut pos, d as u128, true);
-    push_hex_sep(&mut buf, &mut pos, i as u128, true);
+    push_hex(d as u128, true);
+    push_hex(i as u128, true);
   }
-  push_hex_sep(&mut buf, &mut pos, len as u128, true);
-  push_hex_sep(&mut buf, &mut pos, mt, false);
+  push_hex(len as u128, true);
+  push_hex(mt, false);
   std::str::from_utf8(&buf[..pos]).map_or_else(|_| format!("{len:x}:{mt:x}"), str::to_owned)
 }
 #[cfg(not(unix))]
@@ -300,18 +294,19 @@ pub(super) fn cap_meta(dir: &CapDir, rel: &Path, follow: bool) -> io::Result<Cap
   }
 }
 #[cfg(target_os = "linux")]
-pub(super) fn statx_nofollow(dir: &CapDir, rel: &Path) -> io::Result<Option<Stats>> {
+pub(super) fn statx_lstat(dir: &CapDir, rel: &Path) -> io::Result<Stats> {
   use rustix::fs::{AtFlags, FileType, StatxFlags, makedev, statx};
   use std::os::fd::AsFd as _;
   let st = statx(dir.as_fd(), rel, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BASIC_STATS | StatxFlags::BTIME).map_err(io::Error::from)?;
   let ft = FileType::from_raw_mode(st.stx_mode.into());
-  if ft == FileType::Symlink {
-    return Ok(None);
-  }
-  let et = entry_type_of(ft == FileType::RegularFile, ft == FileType::Directory, false);
+  let et = entry_type_of(ft == FileType::RegularFile, ft == FileType::Directory, ft == FileType::Symlink);
   let bt = (st.stx_mask & StatxFlags::BTIME.bits() != 0).then(|| unix_ts_to_ms(st.stx_btime.tv_sec, st.stx_btime.tv_nsec.into()));
   let dev = makedev(st.stx_dev_major, st.stx_dev_minor);
-  Ok(Some(build_stats(et, st.stx_size, bt, st.stx_mode.into(), (dev, st.stx_ino), (st.stx_mtime.tv_sec, st.stx_mtime.tv_nsec.into()), (st.stx_atime.tv_sec, st.stx_atime.tv_nsec.into()))))
+  Ok(build_stats(et, st.stx_size, bt, st.stx_mode.into(), (dev, st.stx_ino), (st.stx_mtime.tv_sec, st.stx_mtime.tv_nsec.into()), (st.stx_atime.tv_sec, st.stx_atime.tv_nsec.into())))
+}
+#[cfg(target_os = "linux")]
+pub(super) fn statx_nofollow(dir: &CapDir, rel: &Path) -> io::Result<Option<Stats>> {
+  statx_lstat(dir, rel).map(|st| (st.entry_type != EntryType::Symlink).then_some(st))
 }
 
 pub(super) fn ms_to_system_time(ms: i64, url: &Url) -> FsResult<SystemTime> {
@@ -326,7 +321,6 @@ pub(super) fn dev_ino_of(meta: &Metadata) -> (u64, u64) {
   }
   #[cfg(not(unix))]
   {
-    let _ = meta;
-    (0, 0)
+    (meta, (0, 0)).1
   }
 }

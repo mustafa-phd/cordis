@@ -22,70 +22,33 @@ macro_rules! impl_from {
   };
 }
 
-fn with_stack_str<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R {
-  let total: usize = parts.iter().map(|p| p.len()).sum();
-  if total <= 512 {
-    let mut buf = [0u8; 512];
-    let mut pos = 0;
-    for p in parts {
-      buf[pos..pos + p.len()].copy_from_slice(p.as_bytes());
-      pos += p.len();
-    }
-    if let Ok(s) = std::str::from_utf8(&buf[..total]) {
-      return f(s);
-    }
-  }
-  let mut s = String::with_capacity(total);
-  for p in parts {
-    s.push_str(p);
-  }
-  f(&s)
-}
-fn clone_url_with_path(base: &Url, parts: &[&str]) -> Url {
-  let mut out = base.clone();
-  with_stack_str(parts, |p| out.set_path(p));
-  out
-}
 pub(crate) fn ensure_trailing_slash(url: &mut Url) {
   if !url.path().ends_with('/') {
     if let Ok(mut segs) = url.path_segments_mut() {
       segs.push("");
     } else {
-      *url = clone_url_with_path(url, &[url.path(), "/"]);
+      url.set_path(&format!("{}/", url.path()));
     }
   }
-}
-fn strip_to_dir(url: &mut Url) {
-  url.set_query(None);
-  url.set_fragment(None);
-  ensure_trailing_slash(url);
 }
 static TEMP_SEED: LazyLock<u64> = LazyLock::new(|| {
   let mut h = RandomState::new().build_hasher();
   h.write_u64(0x9e3779b97f4a7c15);
   h.finish()
 });
-
-fn next_temp_id() -> u64 {
-  let seed = *TEMP_SEED;
-  let mut z = seed.wrapping_add(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e3779b97f4a7c15));
-  z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-  z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-  (z ^ (z >> 31)) & ((1u64 << 48) - 1)
-}
 pub(crate) fn next_temp_name(avoid_leaf: &str) -> String {
   let avoid = avoid_leaf.trim_end_matches(['.', ' ']);
-  let check_avoid = avoid.len() == 24;
-  let mut id = next_temp_id();
-  let mut buf = *b".cordis-000000000000.tmp";
+  let mut z = TEMP_SEED.wrapping_add(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e3779b97f4a7c15));
+  z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+  z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+  let (mut id, mut buf) = ((z ^ (z >> 31)) & ((1u64 << 48) - 1), *b".cordis-000000000000.tmp");
   loop {
     let mut v = id;
     for slot in buf[8..20].iter_mut().rev() {
-      *slot = HEX_LOWER[(v & 0xf) as usize];
-      v >>= 4;
+      (*slot, v) = (HEX_LOWER[(v & 0xf) as usize], v >> 4);
     }
     if let Ok(name) = std::str::from_utf8(&buf)
-      && (!check_avoid || !name.eq_ignore_ascii_case(avoid))
+      && (avoid.len() != 24 || !name.eq_ignore_ascii_case(avoid))
     {
       return name.to_owned();
     }
@@ -122,30 +85,24 @@ impl<const N: usize> From<[&str; N]> for PathInput {
     Self::Segments(s.into_iter().map(str::to_owned).collect())
   }
 }
-fn valid_scheme(b: &[u8]) -> bool {
-  !b.is_empty() && b[0].is_ascii_alphabetic() && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
-}
 #[inline]
 pub fn is_url(p: &str) -> bool {
   let b = p.as_bytes();
   if b.len() < 3 || !b[0].is_ascii_alphabetic() {
     return false;
   }
-  let mut i = 1;
-  while i < b.len() {
-    let c = b[i];
+  for (i, &c) in b.iter().enumerate().skip(1) {
     if c == b':' {
       return i >= 2;
     }
     if !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-')) {
       return false;
     }
-    i += 1;
   }
   false
 }
 pub fn is_scheme_only(s: &str) -> bool {
-  s.strip_suffix(':').is_some_and(|st| valid_scheme(st.as_bytes()))
+  s.strip_suffix(':').map(str::as_bytes).is_some_and(|b| !b.is_empty() && b[0].is_ascii_alphabetic() && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-')))
 }
 pub fn is_hierarchical(url: &Url) -> bool {
   !url.cannot_be_a_base()
@@ -242,53 +199,33 @@ pub fn decode_percent_strict(input: &str) -> Option<String> {
 fn write_segments<'a>(names: impl IntoIterator<Item = &'a str>, base: &Url, out: &mut String) -> bool {
   let (mut count, mut last_was_dotdot) = (0usize, false);
   for n in names.into_iter().filter(|&n| !n.is_empty() && n != ".") {
-    if count > 0 {
-      out.push('/');
-    }
+    (count > 0).then(|| out.push('/'));
     let b = n.as_bytes();
-    if base.scheme() == "file" && is_windows_drive_pipe(b) && (count == 0 || last_was_dotdot) {
-      let mut probe = String::with_capacity(out.len() + 2);
-      probe.push_str(out);
-      probe.push_str(n);
-      if base.join(&probe).is_ok_and(|u| u.path().len() == 3 && u.path().as_bytes()[0] == b'/' && u.path().as_bytes()[1] == b[0] && u.path().as_bytes()[2] == b':') {
-        out.push(b[0] as char);
-        out.push_str("%7C");
-        last_was_dotdot = false;
-        count += 1;
-        continue;
-      }
+    if base.scheme() == "file" && is_windows_drive_pipe(b) && (count == 0 || last_was_dotdot) && base.join(&format!("{out}{n}")).is_ok_and(|u| u.path().as_bytes() == [b'/', b[0], b':']) {
+      out.push(b[0] as char);
+      out.push_str("%7C");
+      (last_was_dotdot, count) = (false, count + 1);
+      continue;
     }
-    for chunk in utf8_percent_encode(n, NAME_ENCODE_SET) {
-      out.push_str(chunk);
-    }
-    last_was_dotdot = n == "..";
-    count += 1;
+    utf8_percent_encode(n, NAME_ENCODE_SET).for_each(|c| out.push_str(c));
+    (last_was_dotdot, count) = (n == "..", count + 1);
   }
   count > 0
 }
 #[inline]
 fn is_simple_rel_path(s: &str, base: &Url) -> bool {
   let b = s.as_bytes();
-  if b.is_empty() || b[0] == b'/' || b[0] == b'\\' {
+  if b.is_empty() || matches!(b[0], b'/' | b'\\') || base.query().is_some() || base.fragment().is_some() {
     return false;
   }
-  if base.query().is_some() || base.fragment().is_some() {
-    return false;
-  }
-  let is_file = base.scheme() == "file";
-  let mut seg_start = 0usize;
-  let mut prev_slash = false;
+  let (is_file, mut seg_start, mut prev_slash) = (base.scheme() == "file", 0usize, false);
   for (i, &c) in b.iter().enumerate() {
     if c == b'/' {
-      if prev_slash {
-        return false;
-      }
       let seg = &b[seg_start..i];
-      if seg == b"." || seg == b".." || (is_file && seg_start == 0 && is_windows_drive_pipe(seg)) {
+      if prev_slash || seg == b"." || seg == b".." || (is_file && seg_start == 0 && is_windows_drive_pipe(seg)) {
         return false;
       }
-      seg_start = i + 1;
-      prev_slash = true;
+      (seg_start, prev_slash) = (i + 1, true);
     } else if c <= 0x20 || matches!(c, b'\\' | b'%' | b'?' | b'#' | b':') || c >= 0x80 {
       return false;
     } else {
@@ -324,7 +261,9 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
         }
       }
       let mut dir = base.clone();
-      strip_to_dir(&mut dir);
+      dir.set_query(None);
+      dir.set_fragment(None);
+      ensure_trailing_slash(&mut dir);
       let mut reference = String::new();
       match &input {
         PathInput::Path(s) => {
@@ -338,16 +277,12 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
             reference.push('/');
           } else if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
             reference.push_str(if dir.scheme() == "file" { "///" } else { "/" });
-          } else if p.starts_with(['/', '\\']) {
-            reference.push('/');
           } else {
-            reference.push_str("./");
+            reference.push_str(if p.starts_with(['/', '\\']) { "/" } else { "./" });
           }
           let mut last = "";
           let has_segs = write_segments(p.split(['/', '\\']).inspect(|seg| last = seg), &dir, &mut reference);
-          if has_segs && matches!(last, "" | "." | "..") {
-            reference.push('/');
-          }
+          (has_segs && matches!(last, "" | "." | "..")).then(|| reference.push('/'));
         }
         PathInput::Segments(ns) => {
           reference.reserve(2 + ns.iter().map(|s| s.len() + 1).sum::<usize>());
@@ -360,19 +295,6 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
     }
   }
 }
-fn validate_decoded_segment(decoded: &[u8], hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
-  ensure(!(hierarchical && decoded.contains(&b'/')), || inv_path(url, format!("encoded '/' disallowed: {href}")))?;
-  ensure(decoded != b"." && decoded != b"..", || inv_path(url, format!("encoded dot segment disallowed: {href}")))
-}
-fn check_percent_segment(seg: &str, hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
-  if seg.len() <= 256 {
-    let mut buf = [0u8; 256];
-    let len = cordis_integrity::http::decode_percent_strict_into(seg, &mut buf).map_err(|_| inv_path(url, format!("invalid percent-encoding in {url}")))?;
-    return validate_decoded_segment(&buf[..len], hierarchical, url, href);
-  }
-  let decoded = decode_percent_strict(seg).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
-  validate_decoded_segment(decoded.as_bytes(), hierarchical, url, href)
-}
 #[cold]
 #[inline(never)]
 fn err_loc(url: &Url, kind: &str, href: &str) -> FsError {
@@ -382,11 +304,19 @@ fn err_loc(url: &Url, kind: &str, href: &str) -> FsError {
 #[inline(never)]
 fn assert_location_percent(path: &str, hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
   for seg in path.split('/') {
-    if matches!(seg, "." | "..") {
-      return Err(err_loc(url, "dot segment", href));
-    }
+    ensure(!matches!(seg, "." | ".."), || err_loc(url, "dot segment", href))?;
     if seg.as_bytes().contains(&b'%') {
-      check_percent_segment(seg, hierarchical, url, href)?;
+      let mut buf = [0u8; 256];
+      let owned;
+      let dec = if seg.len() <= 256 {
+        let len = cordis_integrity::http::decode_percent_strict_into(seg, &mut buf).map_err(|_| inv_path(url, format!("invalid percent-encoding in {url}")))?;
+        &buf[..len]
+      } else {
+        owned = decode_percent_strict(seg).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
+        owned.as_bytes()
+      };
+      ensure(!(hierarchical && dec.contains(&b'/')), || err_loc(url, "encoded '/'", href))?;
+      ensure(dec != b"." && dec != b"..", || err_loc(url, "encoded dot segment", href))?;
     }
   }
   Ok(())

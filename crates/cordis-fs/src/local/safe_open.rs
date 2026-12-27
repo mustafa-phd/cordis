@@ -67,19 +67,13 @@ impl SafeOpenOptions {
     #[cfg(unix)]
     {
       o.custom_flags((if nofollow { OFlags::NOFOLLOW | OFlags::NONBLOCK } else { OFlags::NONBLOCK }).bits() as i32);
-      if let Some(m) = self.mode {
-        o.mode(m & 0o7777);
-      }
+      self.mode.map(|m| o.mode(m & 0o7777));
     }
     #[cfg(windows)]
     {
       let (access, flags) = self.windows_open_flags(nofollow);
-      if let Some(mode) = access {
-        o.access_mode(mode);
-      }
-      if flags != 0 {
-        o.custom_flags(flags);
-      }
+      access.map(|m| o.access_mode(m));
+      (flags != 0).then(|| o.custom_flags(flags));
     }
     #[cfg(not(any(unix, windows)))]
     let _ = nofollow;
@@ -156,9 +150,7 @@ pub fn split_anchor_comps<'a>(path: &'a Path, allow_temp_prefix: bool, empty_msg
       Component::ParentDir => return Err(invalid(format!("parent traversal ('..') disallowed: {}", path.display()))),
     }
   }
-  if base.as_os_str().is_empty() {
-    base.push(".");
-  }
+  base.as_os_str().is_empty().then(|| base.push("."));
   Ok((base, comps))
 }
 pub fn open_dir_step(dir: &CapDir, name: &OsStr, for_hop: bool) -> io::Result<CapDir> {
@@ -208,9 +200,7 @@ pub(super) fn step_or_create_dir(cur: &CapDir, comp: &OsStr, create: Option<Opti
       let res = {
         use cap_std::fs::DirBuilderExt as _;
         let mut b = cap_std::fs::DirBuilder::new();
-        if let Some(m) = mode_opt {
-          b.mode(m & 0o7777);
-        }
+        mode_opt.map(|m| b.mode(m & 0o7777));
         cur.create_dir_with(comp, &b)
       };
       #[cfg(not(unix))]
@@ -293,9 +283,7 @@ pub fn read_bounded_file_into(file: File, max_bytes: usize, buf: &mut Vec<u8>) -
   }
   buf.clear();
   let want = usize::try_from(len).unwrap_or(max_bytes).min(max_bytes);
-  if buf.capacity() < want {
-    buf.reserve(want - buf.len());
-  }
+  (buf.capacity() < want).then(|| buf.reserve(want - buf.len()));
   file.take((max_bytes as u64).saturating_add(1)).read_to_end(buf).map_err(BoundedReadError::Io)?;
   if buf.len() > max_bytes { Err(BoundedReadError::TooLarge(buf.len())) } else { Ok(()) }
 }

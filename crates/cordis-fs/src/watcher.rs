@@ -140,9 +140,7 @@ impl Watcher {
       s.next_id += 1;
       let (id, affects) = (s.next_id, matches!(hook, Hook::Event(_) | Hook::Change(_)));
       s.hooks.push((id, hook));
-      if affects {
-        s.rebuild_snapshot();
-      }
+      affects.then(|| s.rebuild_snapshot());
       (id, s.ready)
     };
     let weak = Arc::downgrade(self);
@@ -192,13 +190,7 @@ impl Watcher {
         return;
       }
       s.ready = true;
-      s.hooks
-        .iter()
-        .filter_map(|(_, h)| match h {
-          Hook::Ready(f) => Some(Arc::clone(f)),
-          _ => None,
-        })
-        .collect()
+      s.hooks.iter().filter_map(|(_, h)| if let Hook::Ready(f) = h { Some(Arc::clone(f)) } else { None }).collect()
     };
     ls.into_iter().for_each(|l| l());
   }
@@ -208,13 +200,7 @@ impl Watcher {
       if s.closed {
         return;
       }
-      s.hooks
-        .iter()
-        .filter_map(|(_, h)| match h {
-          Hook::Error(f) => Some(Arc::clone(f)),
-          _ => None,
-        })
-        .collect()
+      s.hooks.iter().filter_map(|(_, h)| if let Hook::Error(f) = h { Some(Arc::clone(f)) } else { None }).collect()
     };
     Self::dispatch(&ls, err);
   }

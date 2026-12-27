@@ -39,14 +39,9 @@ fn retry_sync<T, E>(attempts: usize, mut f: impl FnMut() -> Result<T, (E, bool)>
 }
 
 pub(super) fn flush_file(f: &mut std::fs::File, data: &[u8], sync: bool) -> io::Result<()> {
-  if !data.is_empty() {
-    f.write_all(data)?;
-  }
+  (!data.is_empty()).then(|| f.write_all(data)).transpose()?;
   f.flush()?;
-  if sync {
-    f.sync_all()?;
-  }
-  Ok(())
+  sync.then(|| f.sync_all()).transpose().map(|_| ())
 }
 
 pub(super) struct TempFileGuard {
@@ -61,20 +56,16 @@ impl TempFileGuard {
   pub(super) fn commit_hard_link(&self, leaf: &OsStr) -> io::Result<()> {
     self.parent.hard_link(&self.temp_name, &self.parent, leaf)?;
     let _ = self.parent.remove_file(&self.temp_name);
-    self.committed.store(true, Ordering::Release);
-    Ok(())
+    (self.committed.store(true, Ordering::Release), Ok(())).1
   }
   pub(super) fn commit_rename(&self, leaf: &OsStr) -> io::Result<()> {
     self.parent.rename(&self.temp_name, &self.parent, leaf)?;
-    self.committed.store(true, Ordering::Release);
-    Ok(())
+    (self.committed.store(true, Ordering::Release), Ok(())).1
   }
 }
 impl Drop for TempFileGuard {
   fn drop(&mut self) {
-    if !self.committed.load(Ordering::Acquire) {
-      let _ = self.parent.remove_file(&self.temp_name);
-    }
+    (!self.committed.load(Ordering::Acquire)).then(|| _ = self.parent.remove_file(&self.temp_name));
   }
 }
 pub(super) struct GuardedFile {
@@ -89,19 +80,14 @@ pub(super) fn alloc_temp_file(parent: CapHandle, leaf: &OsStr, mode: Option<u32>
     || {
       let name = next_temp_name(&leaf.to_string_lossy());
       let opened = if nofollow { open_file_nofollow_in_dir(&parent, Path::new(&name), opts) } else { parent.open_with(&name, &cap_o).map(|f| f.into_std()) };
-      opened.map(|f| (name, f)).map_err(|e| {
-        let retry = e.kind() == ErrorKind::AlreadyExists;
-        (e, retry)
-      })
+      opened.map(|f| (name, f)).map_err(|e| (e.kind() == ErrorKind::AlreadyExists, e)).map_err(|(r, e)| (e, r))
     },
     |_| {},
   )?;
   let guard = Arc::new(TempFileGuard { parent, temp_name, committed: AtomicBool::new(false) });
   let gf = GuardedFile { file, _guard: Arc::clone(&guard) };
   #[cfg(unix)]
-  if let Some(m) = mode {
-    gf.file.set_permissions(std::fs::Permissions::from_mode(m & 0o7777))?;
-  }
+  mode.map(|m| gf.file.set_permissions(std::fs::Permissions::from_mode(m & 0o7777))).transpose()?;
   Ok((gf, guard))
 }
 enum AtomicRoot {
@@ -166,12 +152,9 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
     Some(e) => e,
     None => stat_leaf_opt(&parent_handle, &leaf, is_conf, url)?,
   };
-  if let Some(ref exp) = opts.if_match {
-    match_version(url, existing.as_ref(), exp, "local")?;
-  }
+  opts.if_match.as_deref().map(|exp| match_version(url, existing.as_ref(), exp, "local")).transpose()?;
   validate_atomic_target(existing.as_ref(), url, url, opts.exclusive)?;
-  let target_mode = opts.mode.or_else(|| existing.as_ref().and_then(|s| s.mode));
-  let (gf, guard) = alloc_temp_file(parent_handle, &leaf, target_mode, false).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
+  let (gf, guard) = alloc_temp_file(parent_handle, &leaf, opts.mode.or_else(|| existing.as_ref().and_then(|s| s.mode)), false).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
   Ok((gf, AtomicTempTarget { guard, leaf, conf_root }))
 }
 pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: AtomicTempTarget, url: &Url, opts: &WriteOptions) -> FsResult<()> {
@@ -186,25 +169,16 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
     };
     ensure(valid, || denied(url, "confinement root changed"))?;
     #[cfg(unix)]
-    if !matches!(target.guard.parent, CapHandle::Cached(_)) {
-      ensure(pdir.dir_metadata().is_ok_and(|m| m.nlink() > 0), || denied(url, "confinement root unlinked"))?;
-    }
+    ensure(matches!(target.guard.parent, CapHandle::Cached(_)) || pdir.dir_metadata().is_ok_and(|m| m.nlink() > 0), || denied(url, "confinement root unlinked"))?;
     ensure(!pdir.symlink_metadata(&target.leaf).is_ok_and(|m| m.file_type().is_symlink()), || denied(url, "leaf symlink rejected"))?;
   }
-  if let Some(ref exp) = opts.if_match {
-    match_version(url, stat_leaf_opt(pdir, &target.leaf, is_conf, url)?.as_ref(), exp, "local")?;
-  }
+  opts.if_match.as_deref().map(|exp| match_version(url, stat_leaf_opt(pdir, &target.leaf, is_conf, url)?.as_ref(), exp, "local")).transpose()?;
   if opts.exclusive {
     return target.guard.commit_hard_link(&target.leaf).map_err(|e| err_for(is_conf, e, url, Op::Mut));
   }
   retry_sync(
     ATOMIC_RENAME_RETRIES + 1,
-    || {
-      target.guard.commit_rename(&target.leaf).map_err(|e| {
-        let retry = classify_io(&e, Op::DirMut) == FsErrorCode::Busy;
-        (err_for(is_conf, e, url, Op::DirMut), retry)
-      })
-    },
+    || target.guard.commit_rename(&target.leaf).map_err(|e| (classify_io(&e, Op::DirMut) == FsErrorCode::Busy, e)).map_err(|(r, e)| (err_for(is_conf, e, url, Op::DirMut), r)),
     |r| std::thread::sleep(std::time::Duration::from_millis(busy_retry_backoff_ms(r))),
   )
 }

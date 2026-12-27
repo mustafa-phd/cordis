@@ -30,11 +30,9 @@ impl Fs {
   pub(super) async fn clear_dir_children(&self, dir: &Url) {
     let mut d = dir.clone();
     ensure_trailing_slash(&mut d);
-    if let Ok(entries) = self.readdir(&d).await {
-      for ent in entries {
-        if let Ok(child) = join_child_url(&d, &ent.name()) {
-          let _ = self.remove_with(&child, RemoveOptions { recursive: ent.entry_type() == EntryType::Directory, force: true }).await;
-        }
+    for ent in self.readdir(&d).await.unwrap_or_default() {
+      if let Ok(child) = join_child_url(&d, &ent.name()) {
+        let _ = self.remove_with(&child, RemoveOptions { recursive: ent.entry_type() == EntryType::Directory, force: true }).await;
       }
     }
   }
@@ -105,12 +103,7 @@ impl Fs {
     let cleanup = !opts.force && !dm.provider.capabilities().local_confinement && !dm.provider.capabilities().atomic && self.target_is_absent(dm, to, "copy").await;
     let total = Arc::new(AtomicU64::new(0));
     let cnt = Arc::clone(&total);
-    let counted: ByteStream = Box::pin(rd.stream.map(move |item| {
-      if let Ok(ref c) = item {
-        cnt.fetch_add(c.len() as u64, Ordering::Relaxed);
-      }
-      item
-    }));
+    let counted: ByteStream = Box::pin(rd.stream.map(move |item| (item.as_ref().ok().map(|c| cnt.fetch_add(c.len() as u64, Ordering::Relaxed)), item).1));
     if let Err(err) = self.write_source(to.clone(), WriteSource::Stream(counted), WriteOptions { exclusive: use_exclusive, ..Default::default() }).await {
       if !opts.force && err.code == FsErrorCode::AlreadyExists {
         return Ok(self.check_dest_not_dir(dm, to, Some(err), opts.error_on_exist).await?.unwrap_or(0));
@@ -163,9 +156,7 @@ impl Fs {
     while let Some(task) = stack.pop() {
       let (src, dst, dst_canon, rel, depth) = match task {
         CopyTask::LeaveDir { canon, dst_times } => {
-          if let Some(c) = canon {
-            ancestors.remove(&c);
-          }
+          canon.map(|c| ancestors.remove(&c));
           if let Some((dir_dst, times)) = dst_times {
             self.set_times(&dir_dst, times).await?;
           }
@@ -214,7 +205,7 @@ impl Fs {
           let (mut sd, mut dd, mut dc) = (src, dst, dst_canon);
           ensure_trailing_slash(&mut sd);
           ensure_trailing_slash(&mut dd);
-          if let Some(ref mut d) = dc {
+          if let Some(d) = &mut dc {
             ensure_trailing_slash(d);
           }
           let mut entries = self.readdir_stream(&sd).await?;
@@ -224,15 +215,12 @@ impl Fs {
               &ent.name
             } else {
               rel_buf.clear();
-              rel_buf.reserve(rel.len() + 1 + ent.name.len());
               rel_buf.push_str(&rel);
               rel_buf.push('/');
               rel_buf.push_str(&ent.name);
               &rel_buf
             };
-            if let Some(ref ex) = exclude
-              && if ent.entry_type == EntryType::Directory { ex.is_match_dir(child_rel) } else { ex.is_match(child_rel) }
-            {
+            if exclude.as_ref().is_some_and(|ex| if ent.entry_type == EntryType::Directory { ex.is_match_dir(child_rel) } else { ex.is_match(child_rel) }) {
               continue;
             }
             children.push(CopyTask::Visit {
@@ -243,9 +231,7 @@ impl Fs {
               depth: depth + 1,
             });
           }
-          if canon.is_some() || dst_times.is_some() {
-            stack.push(CopyTask::LeaveDir { canon, dst_times });
-          }
+          (canon.is_some() || dst_times.is_some()).then(|| stack.push(CopyTask::LeaveDir { canon, dst_times }));
           stack.extend(children.into_iter().rev());
         }
         EntryType::Symlink if sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink => {

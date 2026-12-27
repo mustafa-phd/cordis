@@ -81,9 +81,7 @@ impl CompiledWatchFilter {
         } else {
           break;
         };
-        if !base.is_empty() {
-          base.push('/');
-        }
+        (!base.is_empty()).then(|| base.push('/'));
         base.push_str(&lit);
         base_len += 1;
       }
@@ -92,14 +90,13 @@ impl CompiledWatchFilter {
         cost = cost.saturating_add(entry.len().saturating_sub(joined.len()));
         check_cost(cost, entry)?;
         if base.is_empty() {
-          if let Some(FilterRule::RootGroup { neg: pn, matcher }) = rules.last_mut()
-            && *pn == neg
-          {
-            matcher.push_watch_pattern(&joined, &mut cost)?;
-          } else {
-            let mut matcher = GlobMatcher::default();
-            matcher.push_watch_pattern(&joined, &mut cost)?;
-            rules.push(FilterRule::RootGroup { neg, matcher });
+          match rules.last_mut() {
+            Some(FilterRule::RootGroup { neg: pn, matcher }) if *pn == neg => matcher.push_watch_pattern(&joined, &mut cost)?,
+            _ => {
+              let mut matcher = GlobMatcher::default();
+              matcher.push_watch_pattern(&joined, &mut cost)?;
+              rules.push(FilterRule::RootGroup { neg, matcher });
+            }
           }
           continue;
         }
