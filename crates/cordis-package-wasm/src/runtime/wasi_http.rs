@@ -442,7 +442,6 @@ impl Drop for WasiHttpTaskTracker {
     self.abort_all();
   }
 }
-const SMALL_FIELDS_THRESHOLD: usize = 16;
 #[derive(Clone)]
 enum FieldValues {
   Single(Vec<u8>),
@@ -479,116 +478,56 @@ struct FieldBucket {
   values: FieldValues,
   bytes: usize,
 }
-#[derive(Clone)]
-enum FieldsTable {
-  Small(Vec<(String, FieldBucket)>),
-  Map(FxHashMap<String, FieldBucket>),
-}
+#[derive(Clone, Default)]
+struct FieldsTable(FxHashMap<String, FieldBucket>);
 impl FieldsTable {
   #[inline]
+  fn new() -> Self {
+    Self(FxHashMap::default())
+  }
+  #[inline]
   fn with_capacity(cap: usize) -> Self {
-    if cap <= SMALL_FIELDS_THRESHOLD { Self::Small(Vec::with_capacity(cap)) } else { Self::Map(FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::new())) }
+    Self(FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::new()))
   }
   #[inline]
   fn len(&self) -> usize {
-    match self {
-      Self::Small(v) => v.len(),
-      Self::Map(m) => m.len(),
-    }
+    self.0.len()
   }
   #[inline]
   fn get(&self, lower: &str) -> Option<&FieldBucket> {
-    match self {
-      Self::Small(v) => v.iter().find(|(k, _)| k == lower).map(|(_, b)| b),
-      Self::Map(m) => m.get(lower),
-    }
+    self.0.get(lower)
   }
   #[inline]
   fn contains_key(&self, lower: &str) -> bool {
-    self.get(lower).is_some()
+    self.0.contains_key(lower)
   }
   fn remove(&mut self, lower: &str) -> Option<FieldBucket> {
-    match self {
-      Self::Small(v) => v.iter().position(|(k, _)| k == lower).map(|idx| v.swap_remove(idx).1),
-      Self::Map(m) => m.remove(lower),
-    }
-  }
-  fn promote_to_map(&mut self) {
-    if let Self::Small(v) = self {
-      let mut map = FxHashMap::with_capacity_and_hasher(v.len().saturating_mul(2).max(SMALL_FIELDS_THRESHOLD + 4), FxBuildHasher::new());
-      map.extend(v.drain(..));
-      *self = Self::Map(map);
-    }
+    self.0.remove(lower)
   }
   fn push_value(&mut self, key: String, val: Vec<u8>, add: usize) {
-    match self {
-      Self::Small(v) => {
-        if let Some((_, bucket)) = v.iter_mut().find(|(k, _)| k == &key) {
-          bucket.values.push(val);
-          bucket.bytes = bucket.bytes.saturating_add(add);
-        } else if v.len() < SMALL_FIELDS_THRESHOLD {
-          v.push((key, FieldBucket { values: FieldValues::Single(val), bytes: add }));
-        } else {
-          self.promote_to_map();
-          self.push_value(key, val, add);
-        }
+    match self.0.entry(key) {
+      std::collections::hash_map::Entry::Occupied(mut occ) => {
+        let b = occ.get_mut();
+        b.values.push(val);
+        b.bytes = b.bytes.saturating_add(add);
       }
-      Self::Map(m) => match m.entry(key) {
-        std::collections::hash_map::Entry::Occupied(mut occ) => {
-          let b = occ.get_mut();
-          b.values.push(val);
-          b.bytes = b.bytes.saturating_add(add);
-        }
-        std::collections::hash_map::Entry::Vacant(vac) => {
-          vac.insert(FieldBucket { values: FieldValues::Single(val), bytes: add });
-        }
-      },
+      std::collections::hash_map::Entry::Vacant(vac) => {
+        vac.insert(FieldBucket { values: FieldValues::Single(val), bytes: add });
+      }
     }
   }
   fn set_bucket(&mut self, key: String, bucket: FieldBucket) {
-    match self {
-      Self::Small(v) => {
-        if let Some((_, existing)) = v.iter_mut().find(|(k, _)| k == &key) {
-          *existing = bucket;
-        } else if v.len() < SMALL_FIELDS_THRESHOLD {
-          v.push((key, bucket));
-        } else {
-          self.promote_to_map();
-          self.set_bucket(key, bucket);
-        }
-      }
-      Self::Map(m) => {
-        m.insert(key, bucket);
-      }
-    }
+    self.0.insert(key, bucket);
   }
   fn try_for_each_ref<'a, E>(&'a self, mut f: impl FnMut(&'a str, &'a FieldBucket) -> Result<bool, E>) -> Result<(), E> {
-    match self {
-      Self::Small(v) => {
-        for (k, b) in v {
-          when!(!f(k, b)? => break);
-        }
-      }
-      Self::Map(m) => {
-        for (k, b) in m {
-          when!(!f(k, b)? => break);
-        }
-      }
+    for (k, b) in &self.0 {
+      when!(!f(k, b)? => break);
     }
     Ok(())
   }
   fn try_for_each_owned<E>(self, mut f: impl FnMut(String, FieldBucket) -> Result<(), E>) -> Result<(), E> {
-    match self {
-      Self::Small(v) => {
-        for (k, b) in v {
-          f(k, b)?;
-        }
-      }
-      Self::Map(m) => {
-        for (k, b) in m {
-          f(k, b)?;
-        }
-      }
+    for (k, b) in self.0 {
+      f(k, b)?;
     }
     Ok(())
   }
@@ -627,7 +566,7 @@ fn is_valid_authority(a: &str) -> bool {
   !a.is_empty() && a.len() <= MAX_WASI_HTTP_AUTHORITY_BYTES && !a.contains('@') && !a.bytes().any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'?' | b'#' | b'\\'))
 }
 impl FieldsInner {
-  methods! { fn new(budget: &HostHeapBudget) -> Self => Self { buckets: FieldsTable::Small(Vec::new()), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }; }
+  methods! { fn new(budget: &HostHeapBudget) -> Self => Self { buckets: FieldsTable::new(), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }; }
   fn with_capacity(cap: usize, budget: &HostHeapBudget) -> Self {
     Self { buckets: FieldsTable::with_capacity(cap), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }
   }
