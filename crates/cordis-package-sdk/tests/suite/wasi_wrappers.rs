@@ -965,3 +965,309 @@ fn wasi_http_router_head_fallback_strips_body_and_trailers() {
   assert_eq!((head_resp.header_value("content-type"), head_resp.header_value("x-report")), (Some(TEXT_CONTENT_TYPE), Some("v1")));
   assert!(head_resp.trailers().is_none());
 }
+
+#[test]
+fn wasi_http_streaming_head_suppresses_body_and_trailers_across_all_paths() {
+  use cordis_package_sdk::wasi_http::{HttpHeaders, ResponseWriter, StreamingHttpHandler, StreamingRequest, StreamingRouter, dispatch_streaming_handler};
+
+  fn mk_trailers(k: &str, v: &str) -> HttpHeaders {
+    let mut t = HttpHeaders::new();
+    t.append(k, v);
+    t
+  }
+
+  struct DirectStreamingHandler;
+  impl StreamingHttpHandler for DirectStreamingHandler {
+    fn handle(request: StreamingRequest, response: ResponseWriter) -> Result<(), HttpError> {
+      match request.path() {
+        "/stream" => {
+          let mut hdrs = HttpHeaders::new();
+          hdrs.append("content-type", TEXT_CONTENT_TYPE);
+          hdrs.append("etag", "\"v1\"");
+          hdrs.append("x-content-length", "12");
+          let mut out = response.start(200, hdrs)?;
+          out.write_str("hello ")?;
+          out.write_str("world!")?;
+          out.finish_with_trailers(mk_trailers("x-digest", "sha256:aaa"))
+        }
+        "/send" => response.send(Response::text("sent-payload").header("etag", "\"v2\"").header("x-content-length", "12").with_trailers(mk_trailers("x-digest", "sha256:bbb"))),
+        "/bad-trailer" => response.send(Response::text("bad").with_trailers(mk_trailers("content-length", "3"))),
+        _ => response.send(Response::not_found("missing")),
+      }
+    }
+  }
+
+  // 1. dispatch_streaming_handler: GET keeps body+trailers; HEAD suppresses both while preserving headers
+  let get_stream = dispatch_streaming_handler::<DirectStreamingHandler>(Request::get("/stream")).expect("GET /stream");
+  assert_eq!((get_stream.status_code(), get_stream.body_text().unwrap()), (200, "hello world!"));
+  assert_eq!((get_stream.header_value("etag"), get_stream.header_value("x-content-length")), (Some("\"v1\""), Some("12")));
+  assert_eq!(get_stream.trailers().and_then(|t| t.get("x-digest")), Some("sha256:aaa"));
+
+  for (path, etag) in [("/stream", "\"v1\""), ("/send", "\"v2\"")] {
+    let head = dispatch_streaming_handler::<DirectStreamingHandler>(Request::head(path)).expect("HEAD direct streaming handler");
+    assert_eq!((head.status_code(), head.body_text().unwrap()), (200, ""), "path {path}");
+    assert_eq!((head.header_value("content-type"), head.header_value("etag"), head.header_value("x-content-length")), (Some(TEXT_CONTENT_TYPE), Some(etag), Some("12")), "path {path}");
+    assert!(head.trailers().is_none(), "path {path} must suppress trailers");
+  }
+  assert!(matches!(dispatch_streaming_handler::<DirectStreamingHandler>(Request::head("/bad-trailer")), Err(HttpError::InvalidHeader(_))));
+
+  // 2. StreamingRouter::handle_buffered across direct .head(), .any(), .fallback(), HEAD-to-GET, 405, and middleware short-circuit
+  let mut router = StreamingRouter::new();
+  router
+    .middleware(|req, p, w, next| {
+      if req.header_value("x-deny").is_some() {
+        return w.send(Response::forbidden("denied-body").header("x-mw", "blocked").with_trailers(mk_trailers("x-mw-trailer", "1")));
+      }
+      next(req, p, w)
+    })
+    .head("/direct-head", |_, _, w| {
+      let mut hdrs = HttpHeaders::new();
+      hdrs.append("content-type", TEXT_CONTENT_TYPE);
+      hdrs.append("etag", "\"direct\"");
+      hdrs.append("x-content-length", "99");
+      let mut out = w.start(200, hdrs)?;
+      out.write_str("must-not-appear")?;
+      out.finish_with_trailers(mk_trailers("x-digest", "drop-me"))
+    })
+    .head("/direct-head-send", |_, _, w| w.send(Response::text("must-not-appear").header("etag", "\"direct-send\"").with_trailers(mk_trailers("x-digest", "drop-me"))))
+    .get("/get-only", |_, _, w| w.send(Response::text("get-payload").header("etag", "\"get\"").header("x-content-length", "11").with_trailers(mk_trailers("x-digest", "sha256:get"))))
+    .any("/any-route", |req, _, w| w.send(Response::text(format!("any:{}", req.method())).header("etag", "\"any\"").with_trailers(mk_trailers("x-digest", "sha256:any"))))
+    .post("/post-only", |_, _, w| w.send(Response::created("created")))
+    .fallback(|req, _, w| w.send(Response::not_found(format!("fb:{}", req.path())).header("x-fallback", "1").with_trailers(mk_trailers("x-fb-trailer", "drop"))));
+
+  // Non-HEAD sanity checks
+  let get_any = router.handle_buffered(Request::get("/any-route")).expect("GET /any-route");
+  assert_eq!((get_any.status_code(), get_any.body_text().unwrap(), get_any.trailers().and_then(|t| t.get("x-digest"))), (200, "any:GET", Some("sha256:any")));
+  let get_fb = router.handle_buffered(Request::get("/missing")).expect("GET /missing fallback");
+  assert_eq!((get_fb.status_code(), get_fb.body_text().unwrap(), get_fb.trailers().and_then(|t| t.get("x-fb-trailer"))), (404, "fb:/missing", Some("drop")));
+
+  // All HEAD paths must produce empty body and no trailers while preserving status and explicit headers
+  for (req, status, hdr_k, hdr_v) in [
+    (Request::head("/direct-head"), 200u16, "x-content-length", "99"),
+    (Request::head("/direct-head-send"), 200, "etag", "\"direct-send\""),
+    (Request::head("/get-only"), 200, "x-content-length", "11"),
+    (Request::head("/any-route"), 200, "etag", "\"any\""),
+    (Request::head("/missing"), 404, "x-fallback", "1"),
+    (Request::head("/post-only"), 405, "allow", "POST"),
+    (Request::head("/get-only").header("x-deny", "1"), 403, "x-mw", "blocked"),
+  ] {
+    let resp = router.handle_buffered(req).expect("HEAD streaming router dispatch");
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (status, ""), "expected empty body for status {status}");
+    assert!(resp.trailers().is_none(), "expected no trailers for status {status}");
+    assert_eq!(resp.header_value(hdr_k), Some(hdr_v), "expected header {hdr_k}={hdr_v}");
+  }
+
+  // Default 404 (no fallback registered) also suppresses body on HEAD while keeping GET body
+  let bare = StreamingRouter::new();
+  let bare_get = bare.handle_buffered(Request::get("/nope")).expect("GET 404");
+  assert_eq!((bare_get.status_code(), bare_get.body_text().unwrap()), (404, "Not Found"));
+  let bare_head = bare.handle_buffered(Request::head("/nope")).expect("HEAD 404");
+  assert_eq!((bare_head.status_code(), bare_head.body_text().unwrap(), bare_head.header_value("content-type")), (404, "", Some(TEXT_CONTENT_TYPE)));
+  assert!(bare_head.trailers().is_none());
+}
+
+#[test]
+fn wasi_http_request_extensions_and_middleware_context() {
+  use cordis_package_sdk::wasi_http::{Extensions, Router, StreamingRouter};
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct TenantId(String);
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct TraceId(u64);
+
+  // 1. Standalone Extensions container operations
+  let mut ext = Extensions::new();
+  assert_eq!((ext.is_empty(), ext.len(), ext.contains::<TraceId>()), (true, 0, false));
+  assert_eq!(ext.insert(TraceId(10)), None);
+  assert_eq!(ext.insert(TraceId(20)), Some(TraceId(10)));
+  assert_eq!((ext.len(), ext.is_empty(), ext.contains::<TraceId>()), (1, false, true));
+  assert_eq!(ext.get::<TraceId>(), Some(&TraceId(20)));
+  if let Some(t) = ext.get_mut::<TraceId>() {
+    t.0 += 5;
+  }
+  assert_eq!(ext.get::<TraceId>(), Some(&TraceId(25)));
+  assert_eq!(ext.remove::<TraceId>(), Some(TraceId(25)));
+  assert!(ext.is_empty() && ext.remove::<TraceId>().is_none());
+  ext.insert(TenantId("acme".into()));
+  ext.clear();
+  assert!(ext.is_empty());
+
+  // 2. Request<B> extension ergonomics, Clone independence, PartialEq semantics, and map_body preservation
+  let mut req = Request::get("/items").with_extension(TenantId("acme".into()));
+  assert_eq!(req.insert_extension(TraceId(7)), None);
+  assert_eq!(req.extension::<TenantId>(), Some(&TenantId("acme".into())));
+  assert_eq!(req.extensions().len(), 2);
+
+  let mut cloned = req.clone();
+  assert_eq!(cloned, req);
+  if let Some(t) = cloned.extension_mut::<TraceId>() {
+    t.0 = 99;
+  }
+  assert_eq!(req.extension::<TraceId>(), Some(&TraceId(7)));
+  assert_eq!(cloned.extension::<TraceId>(), Some(&TraceId(99)));
+  // PartialEq compares HTTP request fields, ignoring type-erased extensions (matching http::Request)
+  assert_eq!(cloned, Request::get("/items"));
+  assert!(format!("{req:?}").contains("Extensions"));
+
+  let mapped = req.map_body(|b| b.len());
+  assert_eq!(mapped.body, 0);
+  assert_eq!(mapped.extension::<TenantId>(), Some(&TenantId("acme".into())));
+  assert_eq!(mapped.extension::<TraceId>(), Some(&TraceId(7)));
+
+  // 3. Middleware-to-handler typed context passing in Router
+  let mut router = Router::new();
+  router
+    .middleware(|mut req, p, next| {
+      if let Some(tenant) = req.header_value("x-tenant").map(str::to_owned) {
+        req.insert_extension(TenantId(tenant));
+      }
+      req.insert_extension(TraceId(100));
+      next(req, p)
+    })
+    .layer(|mut req, p, next| {
+      if let Some(trace) = req.extension_mut::<TraceId>() {
+        trace.0 += 1;
+      }
+      next(req, p)
+    })
+    .get("/whoami", |mut req, _| {
+      let tenant = req.remove_extension::<TenantId>().map_or_else(|| "anon".to_owned(), |t| t.0);
+      let trace = req.extension::<TraceId>().map_or(0, |t| t.0);
+      assert!(req.extension::<TenantId>().is_none());
+      Response::text(format!("{tenant}:{trace}"))
+    });
+
+  assert_eq!(router.handle(Request::get("/whoami").header("x-tenant", "cordis")).body_text().unwrap(), "cordis:101");
+  assert_eq!(router.handle(Request::get("/whoami")).body_text().unwrap(), "anon:101");
+
+  // 4. Pre-populated extensions and middleware-to-handler context passing in StreamingRouter
+  let mut srouter = StreamingRouter::new();
+  srouter
+    .middleware(|mut req, p, w, next| {
+      req.insert_extension(TraceId(555));
+      next(req, p, w)
+    })
+    .get("/stream-ctx", |req, _, w| {
+      let tenant = req.extension::<TenantId>().map_or("none", |t| t.0.as_str());
+      let trace = req.extension::<TraceId>().map_or(0, |t| t.0);
+      w.send(Response::text(format!("{tenant}:{trace}")))
+    });
+
+  let sreq = Request::get("/stream-ctx").with_extension(TenantId("edge".into()));
+  let sresp = srouter.handle_buffered(sreq).expect("streaming ctx");
+  assert_eq!((sresp.status_code(), sresp.body_text().unwrap()), (200, "edge:555"));
+}
+
+#[test]
+fn wasi_http_stateful_router_and_streaming_router() {
+  use cordis_package_sdk::wasi_http::{Router, StreamingRouter};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct AppState {
+    service: String,
+    hits: AtomicUsize,
+  }
+  struct AdminState {
+    realm: String,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct ServiceTag(String);
+
+  // 1. Stateful Router::with_state with stateful + stateless routes, middleware, nesting, and fallback
+  let mut shared_sub = Router::with_state(AppState { service: "unused-parent-wins".into(), hits: AtomicUsize::new(0) });
+  shared_sub
+    .middleware_with_state(|req, p, state, next| next(req, p, state).header("x-sub-svc", state.service.as_str()))
+    .get_with_state("/items/:id", |_, p, state| {
+      let n = state.hits.fetch_add(1, Ordering::Relaxed) + 1;
+      Response::text(format!("{}:{}:{}", state.service, p.get("id").unwrap_or(""), n))
+    })
+    .fallback_with_state(|req, _, state| Response::not_found(format!("sub-404:{}:{}", state.service, req.path())));
+
+  let mut admin_sub = Router::with_state(AdminState { realm: "ops".into() });
+  admin_sub
+    .middleware_with_state(|req, p, state, next| next(req, p, state).header("x-realm", state.realm.as_str()))
+    .get_with_state("/status", |_, _, state| Response::text(format!("admin:{}", state.realm)))
+    .fallback_with_state(|req, _, state| Response::not_found(format!("admin-404:{}:{}", state.realm, req.path())));
+
+  let mut health_stateless = Router::new();
+  health_stateless.get("/ping", |_, _| Response::text("pong"));
+
+  let mut app = Router::with_state(AppState { service: "gateway".into(), hits: AtomicUsize::new(0) });
+  app.state_mut().service = "gateway-v2".into();
+  assert_eq!(app.state().service, "gateway-v2");
+
+  app
+    .middleware_with_state(|mut req, p, state, next| {
+      req.insert_extension(ServiceTag(state.service.clone()));
+      next(req, p, state).header("x-outer-svc", state.service.as_str())
+    })
+    // Stateless middleware must still forward &AppState to downstream stateful handlers
+    .layer(|req, p, next| next(req, p).header("x-stateless-mw", "1"))
+    .get("/stateless", |req, _| Response::text(req.extension::<ServiceTag>().map_or("none", |t| t.0.as_str())))
+    .post_with_state("/submit", |_, _, state| Response::created(format!("submitted:{}", state.service)))
+    .nest("/api", shared_sub)
+    .nest_with_state("/admin", admin_sub)
+    .merge_with_state(health_stateless)
+    .fallback_with_state(|req, _, state| Response::not_found(format!("root-404:{}:{}", state.service, req.path())));
+
+  for (req, status, body, hdrs) in [
+    (Request::get("/api/items/42"), 200u16, "gateway-v2:42:1", &[("x-outer-svc", "gateway-v2"), ("x-sub-svc", "gateway-v2"), ("x-stateless-mw", "1")][..]),
+    (Request::get("/api/items/43"), 200, "gateway-v2:43:2", &[("x-outer-svc", "gateway-v2")]),
+    (Request::get("/api/missing"), 404, "sub-404:gateway-v2:/api/missing", &[("x-sub-svc", "gateway-v2")]),
+    (Request::get("/admin/status"), 200, "admin:ops", &[("x-outer-svc", "gateway-v2"), ("x-realm", "ops")]),
+    (Request::get("/admin/nope"), 404, "admin-404:ops:/admin/nope", &[("x-realm", "ops")]),
+    (Request::get("/ping"), 200, "pong", &[("x-outer-svc", "gateway-v2")]),
+    (Request::get("/stateless"), 200, "gateway-v2", &[("x-stateless-mw", "1")]),
+    (Request::post("/submit"), 201, "submitted:gateway-v2", &[("x-outer-svc", "gateway-v2")]),
+    (Request::get("/nowhere"), 404, "root-404:gateway-v2:/nowhere", &[("x-outer-svc", "gateway-v2")]),
+  ] {
+    let r = app.handle(req);
+    assert_eq!((r.status_code(), r.body_text().unwrap()), (status, body));
+    for &(k, v) in hdrs {
+      assert_eq!(r.header_value(k), Some(v));
+    }
+  }
+  assert_eq!(app.state().hits.load(Ordering::Relaxed), 2);
+
+  // into_stateless converts Router<AppState> into Router<()> while preserving state in routes, middleware, and 405
+  let stateless_app: Router = app.into_stateless();
+  let r_ok = stateless_app.handle(Request::get("/api/items/99"));
+  assert_eq!((r_ok.status_code(), r_ok.body_text().unwrap(), r_ok.header_value("x-outer-svc")), (200, "gateway-v2:99:3", Some("gateway-v2")));
+  let r_405 = stateless_app.handle(Request::delete("/submit"));
+  assert_eq!((r_405.status_code(), r_405.header_value("allow"), r_405.header_value("x-outer-svc")), (405, Some("POST"), Some("gateway-v2")));
+
+  // 2. Stateful StreamingRouter::with_state with middleware, nesting, fallback, HEAD suppression, and into_stateless
+  let mut stream_admin = StreamingRouter::with_state(AdminState { realm: "stream-ops".into() });
+  stream_admin.get_with_state("/info", |_, _, w, state| w.send(Response::text(format!("s-admin:{}", state.realm))));
+
+  let mut sapp = StreamingRouter::with_state(AppState { service: "stream-gw".into(), hits: AtomicUsize::new(0) });
+  sapp
+    .middleware_with_state(|mut req, p, w, state, next| {
+      req.insert_extension(ServiceTag(state.service.clone()));
+      next(req, p, w, state)
+    })
+    .layer(|req, p, w, next| next(req, p, w))
+    .get_with_state("/count/:id", |req, p, w, state| {
+      let n = state.hits.fetch_add(1, Ordering::Relaxed) + 1;
+      let tag = req.extension::<ServiceTag>().map_or("none", |t| t.0.as_str());
+      w.send(Response::text(format!("{tag}:{}:{n}", p.get("id").unwrap_or(""))).header("x-svc", state.service.as_str()))
+    })
+    .nest_with_state("/admin", stream_admin)
+    .fallback_with_state(|req, _, w, state| w.send(Response::not_found(format!("s-404:{}:{}", state.service, req.path()))));
+
+  let s1 = sapp.handle_buffered(Request::get("/count/7")).expect("stream stateful GET");
+  assert_eq!((s1.status_code(), s1.body_text().unwrap(), s1.header_value("x-svc")), (200, "stream-gw:7:1", Some("stream-gw")));
+
+  let s_head = sapp.handle_buffered(Request::head("/count/7")).expect("stream stateful HEAD");
+  assert_eq!((s_head.status_code(), s_head.body_text().unwrap(), s_head.header_value("x-svc")), (200, "", Some("stream-gw")));
+
+  let s_admin = sapp.handle_buffered(Request::get("/admin/info")).expect("stream nested stateful GET");
+  assert_eq!((s_admin.status_code(), s_admin.body_text().unwrap()), (200, "s-admin:stream-ops"));
+
+  let s_fb = sapp.handle_buffered(Request::get("/unknown")).expect("stream stateful fallback");
+  assert_eq!((s_fb.status_code(), s_fb.body_text().unwrap()), (404, "s-404:stream-gw:/unknown"));
+
+  let stateless_stream: StreamingRouter = sapp.into_stateless();
+  let s_after = stateless_stream.handle_buffered(Request::get("/count/8")).expect("stream into_stateless");
+  assert_eq!((s_after.status_code(), s_after.body_text().unwrap()), (200, "stream-gw:8:3"));
+}

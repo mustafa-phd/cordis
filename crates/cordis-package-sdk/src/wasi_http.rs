@@ -1,14 +1,22 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
 #[path = "wasi_router.rs"]
 mod wasi_router;
-use alloc::{format, rc::Rc, string::String, string::ToString, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, format, rc::Rc, string::String, string::ToString, vec::Vec};
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
 use cordis_package_wasm::wire::services::http::{HttpHeaderValues, HttpHeadersIter, is_forbidden_http_header, is_forbidden_http_trailer};
 use cordis_package_wasm::wire::services::server::POSTCARD_CONTENT_TYPE;
-use core::{cell::RefCell, fmt, str::Utf8Error};
+use core::{
+  any::{Any, TypeId},
+  cell::RefCell,
+  fmt,
+  str::Utf8Error,
+};
 use serde::{Serialize, de::DeserializeOwned};
-pub use wasi_router::{RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter};
+pub use wasi_router::{
+  RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StatefulRouteHandler, StatefulRouteMiddleware, StatefulRouteNext, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware,
+  StatefulStreamingRouteNext, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter,
+};
 pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
@@ -149,7 +157,79 @@ macro_rules! impl_http_body_methods {
     }
   };
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+trait AnyClone: Any + Send + Sync {
+  fn clone_box(&self) -> Box<dyn AnyClone>;
+  fn as_any(&self) -> &dyn Any;
+  fn as_any_mut(&mut self) -> &mut dyn Any;
+  fn into_any(self: Box<Self>) -> Box<dyn Any>;
+}
+impl<T: Clone + Send + Sync + 'static> AnyClone for T {
+  fn clone_box(&self) -> Box<dyn AnyClone> {
+    Box::new(self.clone())
+  }
+  fn as_any(&self) -> &dyn Any {
+    self
+  }
+  fn as_any_mut(&mut self) -> &mut dyn Any {
+    self
+  }
+  fn into_any(self: Box<Self>) -> Box<dyn Any> {
+    self
+  }
+}
+/// Type-erased per-request extensions map keyed by [`TypeId`].
+///
+/// Allocates lazily on first insertion so empty requests incur zero heap overhead.
+#[derive(Default)]
+pub struct Extensions {
+  map: BTreeMap<TypeId, Box<dyn AnyClone>>,
+}
+impl Extensions {
+  #[inline]
+  pub const fn new() -> Self {
+    Self { map: BTreeMap::new() }
+  }
+  pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+    self.map.insert(TypeId::of::<T>(), Box::new(val)).and_then(|prev| prev.into_any().downcast::<T>().ok().map(|b| *b))
+  }
+  #[inline]
+  pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    self.map.get(&TypeId::of::<T>())?.as_ref().as_any().downcast_ref::<T>()
+  }
+  #[inline]
+  pub fn get_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
+    self.map.get_mut(&TypeId::of::<T>())?.as_mut().as_any_mut().downcast_mut::<T>()
+  }
+  pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<T> {
+    self.map.remove(&TypeId::of::<T>()).and_then(|v| v.into_any().downcast::<T>().ok().map(|b| *b))
+  }
+  #[inline]
+  pub fn contains<T: Send + Sync + 'static>(&self) -> bool {
+    self.map.contains_key(&TypeId::of::<T>())
+  }
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.map.len()
+  }
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.map.is_empty()
+  }
+  pub fn clear(&mut self) {
+    self.map.clear();
+  }
+}
+impl Clone for Extensions {
+  fn clone(&self) -> Self {
+    Self { map: self.map.iter().map(|(&id, v)| (id, v.as_ref().clone_box())).collect() }
+  }
+}
+impl fmt::Debug for Extensions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Extensions").field("len", &self.len()).finish()
+  }
+}
+#[derive(Debug, Clone)]
 pub struct Request<B = Vec<u8>> {
   pub method: Method,
   pub path_with_query: String,
@@ -157,7 +237,19 @@ pub struct Request<B = Vec<u8>> {
   pub authority: Option<String>,
   pub headers: HttpHeaders,
   pub body: B,
+  pub extensions: Extensions,
 }
+impl<B: PartialEq> PartialEq for Request<B> {
+  fn eq(&self, other: &Self) -> bool {
+    self.method == other.method
+      && self.path_with_query == other.path_with_query
+      && self.scheme == other.scheme
+      && self.authority == other.authority
+      && self.headers == other.headers
+      && self.body == other.body
+  }
+}
+impl<B: Eq> Eq for Request<B> {}
 pub type StreamingRequest = Request<IncomingBodyStream>;
 #[cold]
 fn parse_request_target_slow(input: String) -> (Option<Scheme>, Option<String>, String) {
@@ -184,10 +276,36 @@ impl<B> Request<B> {
   pub fn with_body(method: Method, path_with_query: impl Into<String>, body: B) -> Self {
     let input = path_with_query.into();
     let (scheme, authority, path_with_query) = if input.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { parse_request_target_slow(input) } else { (None, None, input) };
-    Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body }
+    Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body, extensions: Extensions::new() }
   }
-  fn map_body<B2>(self, f: impl FnOnce(B) -> B2) -> Request<B2> {
-    Request { method: self.method, path_with_query: self.path_with_query, scheme: self.scheme, authority: self.authority, headers: self.headers, body: f(self.body) }
+  pub fn map_body<B2>(self, f: impl FnOnce(B) -> B2) -> Request<B2> {
+    Request { method: self.method, path_with_query: self.path_with_query, scheme: self.scheme, authority: self.authority, headers: self.headers, body: f(self.body), extensions: self.extensions }
+  }
+  #[inline]
+  pub fn extensions(&self) -> &Extensions {
+    &self.extensions
+  }
+  #[inline]
+  pub fn extensions_mut(&mut self) -> &mut Extensions {
+    &mut self.extensions
+  }
+  pub fn insert_extension<T: Clone + Send + Sync + 'static>(&mut self, value: T) -> Option<T> {
+    self.extensions.insert(value)
+  }
+  pub fn with_extension<T: Clone + Send + Sync + 'static>(mut self, value: T) -> Self {
+    self.extensions.insert(value);
+    self
+  }
+  #[inline]
+  pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    self.extensions.get::<T>()
+  }
+  #[inline]
+  pub fn extension_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
+    self.extensions.get_mut::<T>()
+  }
+  pub fn remove_extension<T: Send + Sync + 'static>(&mut self) -> Option<T> {
+    self.extensions.remove::<T>()
   }
   pub fn scheme(mut self, scheme: Scheme) -> Self {
     self.scheme = Some(scheme);
@@ -640,7 +758,7 @@ mod imp {
       (from_wit_method(r.method()), r.path_with_query().unwrap_or_else(|| String::from("/")), r.scheme().map(from_wit_scheme), r.authority(), decode_headers(&r.headers()));
     let is_head = method == Method::Head;
     match wit_ok(r.consume(), "failed to consume incoming HTTP request body").and_then(|b| IncomingBodyStream::from_wit(true, b, "failed to open incoming HTTP body stream")) {
-      Ok(body) => run(StreamingRequest { method, path_with_query, scheme, authority, headers, body }, response_out, is_head),
+      Ok(body) => run(StreamingRequest { method, path_with_query, scheme, authority, headers, body, extensions: Extensions::new() }, response_out, is_head),
       Err(err) => write_response_out(response_out, Response::internal_error(err.to_string()), is_head),
     }
   }
@@ -652,7 +770,7 @@ mod imp {
   }
   pub fn handle_streaming_incoming<H: StreamingHttpHandler>(request: types::IncomingRequest, response_out: types::ResponseOutparam) {
     dispatch_incoming(request, response_out, |req, out, is_head| {
-      let (slot, writer) = ResponseWriter::from_out(out, false);
+      let (slot, writer) = ResponseWriter::from_out(out, is_head);
       let res = H::handle(req, writer);
       if let Some(out) = slot.borrow_mut().take() {
         write_response_out(out, res.err().map_or_else(|| Response::internal_error(NO_RESPONSE_ERR), |e| e.to_response()), is_head);
@@ -774,8 +892,9 @@ mod imp {
     pub(super) fn start_streaming_impl(_r: &Request, _o: Option<&RequestOptions>) -> (OutgoingBodyWriter, PendingOutgoingResponse);
   }
   pub(super) fn run_in_memory_streaming(r: Request, run: impl FnOnce(StreamingRequest, ResponseWriter) -> Result<(), HttpError>) -> Result<Response, HttpError> {
+    let is_head = r.method == Method::Head;
     let slot = Rc::new(RefCell::new(None));
-    run(r.map_body(IncomingBodyStream::from_request_bytes), ResponseWriter { suppress_body: false, slot: Rc::clone(&slot) })?;
+    run(r.map_body(IncomingBodyStream::from_request_bytes), ResponseWriter { suppress_body: is_head, slot: Rc::clone(&slot) })?;
     slot.borrow_mut().take().ok_or_else(|| transport_err(NO_RESPONSE_ERR))
   }
   pub fn dispatch_streaming_handler<H: StreamingHttpHandler>(request: Request) -> Result<Response, HttpError> {
