@@ -297,44 +297,6 @@ pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
   }
 }
 
-#[inline]
-fn parse_imf_fixdate_fast(b: &[u8]) -> Option<SystemTime> {
-  bail_if!(b.len() != 29 || b[3] != b',' || b[4] != b' ' || b[7] != b' ' || b[11] != b' ' || b[16] != b' ' || b[19] != b':' || b[22] != b':' || &b[25..29] != b" GMT", None);
-  let d2 = |i: usize| {
-    let (a, c) = (b[i].wrapping_sub(b'0'), b[i + 1].wrapping_sub(b'0'));
-    (a <= 9 && c <= 9).then(|| u32::from(a) * 10 + u32::from(c))
-  };
-  let (day, yr_hi, yr_lo, hour, min, sec) = (d2(5)?, d2(12)?, d2(14)?, d2(17)?, d2(20)?, d2(23)?);
-  let year = i64::from(yr_hi * 100 + yr_lo);
-  bail_if!(year < 1970 || hour > 23 || min > 59 || sec > 59 || day == 0, None);
-  let month: u32 = match [b[8], b[9], b[10]] {
-    [b'J', b'a', b'n'] => 1,
-    [b'F', b'e', b'b'] => 2,
-    [b'M', b'a', b'r'] => 3,
-    [b'A', b'p', b'r'] => 4,
-    [b'M', b'a', b'y'] => 5,
-    [b'J', b'u', b'n'] => 6,
-    [b'J', b'u', b'l'] => 7,
-    [b'A', b'u', b'g'] => 8,
-    [b'S', b'e', b'p'] => 9,
-    [b'O', b'c', b't'] => 10,
-    [b'N', b'o', b'v'] => 11,
-    [b'D', b'e', b'c'] => 12,
-    _ => return None,
-  };
-  let max_day = match month {
-    2 => 28 + u32::from((year % 4 == 0 && year % 100 != 0) || year % 400 == 0),
-    4 | 6 | 9 | 11 => 30,
-    _ => 31,
-  };
-  bail_if!(day > max_day, None);
-  let y = year - i64::from(month <= 2);
-  let (era, doy) = (y.div_euclid(400), (153 * u64::from(if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + u64::from(day) - 1);
-  let yoe = (y - era * 400) as u64;
-  let days = (era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468) as u64;
-  Some(std::time::UNIX_EPOCH + Duration::from_secs(days * 86_400 + u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec)))
-}
-
 impl ResolvedRetryPolicy {
   #[inline]
   pub fn allows_method(&self, m: &str) -> bool {
@@ -398,7 +360,7 @@ pub fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> {
   if let Some(secs) = parse_retry_after_seconds_trimmed(trimmed.as_bytes()) {
     return Some(secs);
   }
-  let dt = parse_imf_fixdate_fast(trimmed.as_bytes()).or_else(|| httpdate::parse_http_date(trimmed).ok())?;
+  let dt = httpdate::parse_http_date(trimmed).ok()?;
   Some(dt.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
