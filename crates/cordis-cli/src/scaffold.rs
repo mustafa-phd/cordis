@@ -1,14 +1,8 @@
-use crate::{
-  CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_HTTP_WIT_FILES, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, SUPPORTED_TEMPLATE_NAMES,
-  cli::{CliOutputOptions, find_closest_match},
-  ensure,
-};
+use crate::cli::{CliOutputOptions, find_closest_match};
+use crate::{CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_HTTP_WIT_FILES, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, SUPPORTED_TEMPLATE_NAMES, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-  io::{BufRead, Write as _},
-  path::{Component, Path, PathBuf},
-};
-
+use std::io::{BufRead, Write as _};
+use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TemplateFile {
   pub path: &'static str,
@@ -32,7 +26,6 @@ pub struct ScaffoldOptions {
   #[serde(skip)]
   pub output: CliOutputOptions,
 }
-
 const fn tf(path: &'static str, contents: &'static str) -> TemplateFile {
   TemplateFile { path, contents }
 }
@@ -44,59 +37,46 @@ pub enum BuiltinTemplate {
   WasiCloud,
 }
 pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[BuiltinTemplate::RustApp, BuiltinTemplate::WasmPlugin, BuiltinTemplate::WasiHttp, BuiltinTemplate::WasiCloud];
+macro_rules! common_tpl_files {
+  ($dir:literal, $($extra:expr),* $(,)?) => {
+    &[
+      tf("rust-toolchain.toml", include_str!(concat!("../templates/", $dir, "/rust-toolchain.toml"))),
+      tf("Cargo.toml", include_str!(concat!("../templates/", $dir, "/Cargo.toml.tmpl"))),
+      tf("cordis.yml", include_str!(concat!("../templates/", $dir, "/cordis.yml"))),
+      tf("src/lib.rs", include_str!(concat!("../templates/", $dir, "/src/lib.rs"))),
+      $($extra,)*
+      tf(".gitignore", include_str!(concat!("../templates/", $dir, "/gitignore.tmpl"))),
+      tf("README.md", include_str!(concat!("../templates/", $dir, "/README.md"))),
+    ]
+  };
+}
 const META: &[(&str, &str, &[TemplateFile])] = &[
   (
     "rust-app",
     "Cordis Rust app (cordis-core, cordis-server, ntex, tokio, serde, futures-util, postcard)",
-    &[
-      tf("rust-toolchain.toml", include_str!("../templates/rust-app/rust-toolchain.toml")),
-      tf("Cargo.toml", include_str!("../templates/rust-app/Cargo.toml.tmpl")),
-      tf("src/lib.rs", include_str!("../templates/rust-app/src/lib.rs")),
-      tf("src/main.rs", include_str!("../templates/rust-app/src/main.rs")),
-      tf("tests/health_tests.rs", include_str!("../templates/rust-app/tests/health_tests.rs")),
-      tf("cordis.yml", include_str!("../templates/rust-app/cordis.yml")),
-      tf(".gitignore", include_str!("../templates/rust-app/gitignore.tmpl")),
-      tf("README.md", include_str!("../templates/rust-app/README.md")),
-    ],
+    common_tpl_files!("rust-app", tf("src/main.rs", include_str!("../templates/rust-app/src/main.rs")), tf("tests/health_tests.rs", include_str!("../templates/rust-app/tests/health_tests.rs")),),
   ),
   (
     "wasm-plugin",
     "Cordis Rust WASM Component Model plugin (cordis:plugin@1.0.0, cordis-package-sdk, wasm32-wasip2, postcard)",
-    &[
-      tf("rust-toolchain.toml", include_str!("../templates/wasm-plugin/rust-toolchain.toml")),
-      tf("Cargo.toml", include_str!("../templates/wasm-plugin/Cargo.toml.tmpl")),
-      tf("cordis.yml", include_str!("../templates/wasm-plugin/cordis.yml")),
-      tf("src/lib.rs", include_str!("../templates/wasm-plugin/src/lib.rs")),
-      tf("tests/plugin_tests.rs", include_str!("../templates/wasm-plugin/tests/plugin_tests.rs")),
-      tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
-      tf(".gitignore", include_str!("../templates/wasm-plugin/gitignore.tmpl")),
-      tf("README.md", include_str!("../templates/wasm-plugin/README.md")),
-    ],
+    common_tpl_files!("wasm-plugin", tf("tests/plugin_tests.rs", include_str!("../templates/wasm-plugin/tests/plugin_tests.rs")), tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),),
   ),
   (
     "wasi-http",
     "Cordis Rust WASI HTTP proxy plugin (wasi:http/proxy, wasm32-wasip2, declarative HTTP routes)",
-    &[
-      tf("rust-toolchain.toml", include_str!("../templates/wasi-http/rust-toolchain.toml")),
-      tf("Cargo.toml", include_str!("../templates/wasi-http/Cargo.toml.tmpl")),
-      tf("cordis.yml", include_str!("../templates/wasi-http/cordis.yml")),
-      tf("src/lib.rs", include_str!("../templates/wasi-http/src/lib.rs")),
+    common_tpl_files!(
+      "wasi-http",
       tf("tests/http_tests.rs", include_str!("../templates/wasi-http/tests/http_tests.rs")),
       tf("wit/proxy.wit", CANONICAL_WASI_HTTP_WIT_FILES[0].1),
       tf("wit/deps/clocks/clocks.wit", CANONICAL_WASI_HTTP_WIT_FILES[1].1),
       tf("wit/deps/io/io.wit", CANONICAL_WASI_HTTP_WIT_FILES[2].1),
-      tf(".gitignore", include_str!("../templates/wasi-http/gitignore.tmpl")),
-      tf("README.md", include_str!("../templates/wasi-http/README.md")),
-    ],
+    ),
   ),
   (
     "wasi-cloud",
     "Cordis Rust WASI Cloud plugin (cordis:wasi-cloud, wasm32-wasip2, keyvalue/config/logging)",
-    &[
-      tf("rust-toolchain.toml", include_str!("../templates/wasi-cloud/rust-toolchain.toml")),
-      tf("Cargo.toml", include_str!("../templates/wasi-cloud/Cargo.toml.tmpl")),
-      tf("cordis.yml", include_str!("../templates/wasi-cloud/cordis.yml")),
-      tf("src/lib.rs", include_str!("../templates/wasi-cloud/src/lib.rs")),
+    common_tpl_files!(
+      "wasi-cloud",
       tf("tests/cloud_tests.rs", include_str!("../templates/wasi-cloud/tests/cloud_tests.rs")),
       tf("wit/world.wit", CANONICAL_WASI_CLOUD_WIT_FILES[0].1),
       tf("wit/deps/config-draft/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[1].1),
@@ -104,9 +84,7 @@ const META: &[(&str, &str, &[TemplateFile])] = &[
       tf("wit/deps/keyvalue-draft/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[3].1),
       tf("wit/deps/keyvalue-draft2/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[4].1),
       tf("wit/deps/logging-draft/logging.wit", CANONICAL_WASI_CLOUD_WIT_FILES[5].1),
-      tf(".gitignore", include_str!("../templates/wasi-cloud/gitignore.tmpl")),
-      tf("README.md", include_str!("../templates/wasi-cloud/README.md")),
-    ],
+    ),
   ),
 ];
 impl BuiltinTemplate {
@@ -131,13 +109,11 @@ impl BuiltinTemplate {
 }
 pub fn to_valid_cargo_name(name: &str) -> String {
   let mut out = String::with_capacity(name.len());
-  for b in name.trim().bytes().map(|b| b.to_ascii_lowercase()) {
-    if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' {
-      out.push(b as char);
-    } else if !out.is_empty() && !out.ends_with('-') {
-      out.push('-');
-    }
-  }
+  name
+    .trim()
+    .bytes()
+    .map(|b| b.to_ascii_lowercase())
+    .for_each(|b| if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' { out.push(b as char) } else { _ = (!out.is_empty() && !out.ends_with('-')).then(|| out.push('-')) });
   match out.trim_matches(['-', '_']) {
     "" => "cordis-app".into(),
     t if t.as_bytes()[0].is_ascii_digit() => format!("cordis-{t}"),
@@ -145,8 +121,7 @@ pub fn to_valid_cargo_name(name: &str) -> String {
   }
 }
 pub fn validate_template_rel_path(p: &str) -> Result<PathBuf, String> {
-  let err = || format!("unsafe template path \"{p}\"");
-  let path = Path::new(p);
+  let (err, path) = (|| format!("unsafe template path \"{p}\""), Path::new(p));
   ensure(!(p.is_empty() || p.bytes().any(|b| matches!(b, 0 | b'\\')) || cordis_fs::has_traversal_or_abs(path)), err)?;
   let mut clean = PathBuf::new();
   for c in path.components() {
@@ -176,23 +151,14 @@ pub enum TargetState {
   NonEmptyDir,
   File,
 }
-
 pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 {
-  let c = o.output.color.should_color_stderr();
-  scaffold_status(scaffold_run_inner(o, a, cwd, &mut std::io::stdin().lock()), c)
+  run_scaffold_with_args_reader(o, a, cwd, &mut std::io::stdin().lock())
 }
 #[doc(hidden)]
 pub fn run_scaffold_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> i32 {
   let c = o.output.color.should_color_stderr();
-  scaffold_status(scaffold_run_inner(o, a, cwd, r), c)
+  scaffold_run_inner(o, a, cwd, r).err().map_or(0, |e| (eprintln!("{} {e}", if c { "\x1b[1;31merror\x1b[0m" } else { "error" }), 1).1)
 }
-fn scaffold_status(res: ScaffoldRes, color_err: bool) -> i32 {
-  res.err().map_or(0, |e| {
-    eprintln!("{} {e}", if color_err { "\x1b[1;31merror\x1b[0m" } else { "error" });
-    1
-  })
-}
-
 #[doc(hidden)]
 pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> Result<(), String> {
   match cordis_fs::canonicalize_confined(root, cwd, true) {
@@ -206,10 +172,7 @@ pub fn prepare_dir(r: &Path, cwd: &Path, p: &str, st: &TargetState, ign: bool) -
   (|| -> ScaffoldRes {
     match st {
       TargetState::NotFound => std::fs::create_dir_all(r)?,
-      TargetState::File => {
-        std::fs::remove_file(r)?;
-        std::fs::create_dir_all(r)?;
-      }
+      TargetState::File => _ = (std::fs::remove_file(r)?, std::fs::create_dir_all(r)?),
       TargetState::NonEmptyDir if !ign => {
         ensure_safe_overwrite_target(r, cwd, p)?;
         for e in std::fs::read_dir(r)? {
@@ -229,8 +192,7 @@ pub fn prepare_dir(r: &Path, cwd: &Path, p: &str, st: &TargetState, ign: bool) -
 pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: bool) -> Result<(), String> {
   let mut log = Vec::new();
   let res = (|| -> ScaffoldRes {
-    let canon_root = std::fs::canonicalize(root)?;
-    let cargo = to_valid_cargo_name(proj);
+    let (canon_root, cargo) = (std::fs::canonicalize(root)?, to_valid_cargo_name(proj));
     let id = cargo.replace('-', "_");
     for f in tpl.files() {
       let rel = validate_template_rel_path(f.path)?;
@@ -241,27 +203,17 @@ pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: 
           Ok(m) if m.is_symlink() => return Err("refusing symlinked directory".into()),
           Ok(m) if !m.is_dir() => return Err("expected directory".into()),
           Ok(_) => {}
-          Err(_) => {
-            std::fs::create_dir(&cur)?;
-            log.push((cur.clone(), true));
-          }
+          Err(_) => _ = (std::fs::create_dir(&cur)?, log.push((cur.clone(), true))),
         }
       }
-      let rendered = f.contents.replace("{{project_name}}", &cargo).replace("{{crate_name}}", &id);
-      let target = canon_root.join(&rel);
+      let (rendered, target) = (f.contents.replace("{{project_name}}", &cargo).replace("{{crate_name}}", &id), canon_root.join(&rel));
       match cordis_fs::open_file_nofollow_in(&canon_root, &rel, cordis_fs::SafeOpenOptions::write_create_new()) {
-        Ok(mut file) => {
-          file.write_all(rendered.as_bytes())?;
-          log.push((target, false));
-        }
+        Ok(mut file) => _ = (file.write_all(rendered.as_bytes())?, log.push((target, false))),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::symlink_metadata(&target) {
           Ok(m) if m.is_symlink() => return Err("refusing symlink".into()),
           Ok(m) if ign && m.is_file() => continue,
           Ok(_) if ign => return Err("expected file".into()),
-          Ok(_) => {
-            crate::signing::write_file_atomic(&target, rendered.as_bytes(), "template file")?;
-            log.push((target, false));
-          }
+          Ok(_) => _ = (crate::signing::write_file_atomic(&target, rendered.as_bytes(), "template file")?, log.push((target, false))),
           Err(err) => return Err(err.into()),
         },
         Err(e) => return Err(e.into()),
@@ -269,14 +221,11 @@ pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: 
     }
     Ok(())
   })();
-  if res.is_err() {
-    log.iter().rev().for_each(|(p, dir)| _ = if *dir { std::fs::remove_dir(p) } else { std::fs::remove_file(p) });
-  }
+  res.is_err().then(|| log.iter().rev().for_each(|(p, dir)| _ = if *dir { std::fs::remove_dir(p) } else { std::fs::remove_file(p) }));
   res.map_err(|e| e.to_string())
 }
 fn scaffold_prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> ScaffoldRes<String> {
-  print!("{msg}");
-  let _ = std::io::stdout().flush();
+  (print!("{msg}"), _ = std::io::stdout().flush());
   let mut s = String::new();
   (r.read_line(&mut s)? > 0).then_some(s).ok_or_else(|| eof.into())
 }
@@ -290,15 +239,11 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
   let name = match a.project.as_deref() {
     Some(p) => p.to_owned(),
     None if a.yes => def,
-    None => {
-      let l = scaffold_prompt(&format!("Project name ({def}): "), "pass name or --yes", r)?;
-      Some(l.trim()).filter(|s| !s.is_empty()).map_or(def, str::to_owned)
-    }
+    None => Some(scaffold_prompt(&format!("Project name ({def}): "), "pass name or --yes", r)?.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or(def),
   };
   ensure(!(name.is_empty() || name.bytes().any(|b| b == 0)), || "invalid project name")?;
   let root = if name == "." { cwd.into() } else { cwd.join(&name) };
-  let proj = root.file_name().and_then(|s| s.to_str()).unwrap_or(&name);
-  let tpl = pick_tpl(&a, &o, r)?;
+  let (proj, tpl) = (root.file_name().and_then(|s| s.to_str()).unwrap_or(&name), pick_tpl(&a, &o, r)?);
   let st = match std::fs::symlink_metadata(&root) {
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => NotFound,
     Err(e) => return Err(e.into()),
@@ -315,10 +260,7 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
   let ign = match st {
     File if a.ignore_existing => return Err("not a directory; --ignore-existing".into()),
     File if a.yes && !a.forced && !a.dry_run => return Err("not a directory; pass --force".into()),
-    NonEmptyDir if a.forced => {
-      ensure_safe_overwrite_target(&root, cwd, proj)?;
-      false
-    }
+    NonEmptyDir if a.forced => (ensure_safe_overwrite_target(&root, cwd, proj)?, false).1,
     NonEmptyDir if a.ignore_existing => true,
     NonEmptyDir if a.yes => return Err("is not empty; --force or --ignore-existing".into()),
     NotFound | EmptyDir => false,
@@ -332,10 +274,7 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
       loop {
         match scaffold_prompt("Select an action [1-3] (1): ", "pass --force or --ignore-existing", r)?.trim().to_ascii_lowercase().as_str() {
           "" | "1" | "cancel" | "c" | "n" | "no" => return Ok(()),
-          "2" | "remove" | "overwrite" | "y" | "yes" => {
-            ensure_safe_overwrite_target(&root, cwd, proj)?;
-            break false;
-          }
+          "2" | "remove" | "overwrite" | "y" | "yes" => break (ensure_safe_overwrite_target(&root, cwd, proj)?, false).1,
           "3" | "ignore" | "ignore-existing" | "i" => break true,
           _ => eprintln!("Invalid selection."),
         }
@@ -352,19 +291,12 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
     };
     println!("  Dry run (no files will be modified)\n  Target action: {act} \"{proj}\"\n  Template: {} (built-in offline)\n  Planned files:", tpl.name());
     let (pre, sep) = if name == "." { ("", "") } else { (proj, "/") };
-    for f in tpl.files() {
-      validate_template_rel_path(f.path)?;
-      println!("    - {pre}{sep}{}", f.path);
-    }
-    if a.git {
-      println!("  Planned git: {}", if git_ok { "git init" } else { "unavailable\n" });
-    }
+    tpl.files().iter().try_for_each(|f| validate_template_rel_path(f.path).map(|_| println!("    - {pre}{sep}{}", f.path)))?;
+    a.git.then(|| println!("  Planned git: {}", if git_ok { "git init" } else { "unavailable\n" }));
     return ensure(git_ok, || NO_GIT.into());
   }
   ensure(git_ok, || NO_GIT)?;
-  prepare_dir(&root, cwd, proj, &st, ign)?;
-  say(&format!("  Scaffolding {} project in {proj} ...", tpl.name()));
-  write_template_files(&root, proj, tpl, ign)?;
+  _ = (prepare_dir(&root, cwd, proj, &st, ign)?, say(&format!("  Scaffolding {} project in {proj} ...", tpl.name())), write_template_files(&root, proj, tpl, ign)?);
   let done_label = if c_out { "\x1b[32mDone.\x1b[0m" } else { "Done." };
   say(&format!("  {done_label}\n"));
   if a.git {
@@ -373,20 +305,19 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
     ensure(out.status.success(), || String::from_utf8_lossy(&out.stderr).trim().to_owned())?;
     say(&format!("  {done_label}\n"));
   }
-  if quiet {
-    return Ok(());
-  }
+  let false = quiet else { return Ok(()) };
   let cd = root.strip_prefix(cwd).ok().filter(|p| !p.as_os_str().is_empty()).map_or(String::new(), |p| format!("  cd {}\n", p.display()));
   let (id, sk, pk) = (to_valid_cargo_name(proj).replace('-', "_"), DEFAULT_SECRET_KEY_PATH, DEFAULT_PUBLIC_KEY_PATH);
   match tpl {
     RustApp => print!("  You can build and run it with:\n\n{cd}  cargo check\n  cargo test\n  cargo run\n  cordis check\n  cordis doctor\n  cordis run\n\n"),
-    WasmPlugin => print!(
-      "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis keygen\n  cordis build --release --sign-key {sk}\n  cordis run --trust-key {pk}\n  cordis run --wasm ./target/wasm32-wasip2/release/{id}.wasm --trust-key {pk}\n\n"
-    ),
-    WasiHttp | WasiCloud => {
-      let w = tpl.name();
+    _ => {
+      let (w, extra) = match tpl {
+        WasmPlugin => ("", format!("  cordis run --wasm ./target/wasm32-wasip2/release/{id}.wasm --trust-key {pk}\n")),
+        _ => (tpl.name(), String::new()),
+      };
+      let (wit_line, world_arg) = if w.is_empty() { (String::new(), String::new()) } else { (format!("  cordis wit export --world {w} --out ./wit\n"), format!(" --world {w}")) };
       print!(
-        "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis wit export --world {w} --out ./wit\n  cordis keygen\n  cordis build --release --world {w} --sign-key {sk}\n  cordis run --trust-key {pk}\n\n"
+        "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n{wit_line}  cordis keygen\n  cordis build --release{world_arg} --sign-key {sk}\n  cordis run --trust-key {pk}\n{extra}\n"
       );
     }
   }
@@ -394,23 +325,15 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
 }
 fn pick_tpl<R: BufRead>(a: &CreateArgs, o: &ScaffoldOptions, r: &mut R) -> ScaffoldRes<BuiltinTemplate> {
   let t = a.template.as_deref().unwrap_or("").trim();
-  if !t.is_empty() {
-    return BuiltinTemplate::from_name(t).ok_or_else(|| format_unknown_template_error(t).into());
-  }
-  if a.yes {
-    return Ok(BuiltinTemplate::from_name(&o.template).unwrap_or(BuiltinTemplate::RustApp));
-  }
+  let true = t.is_empty() else { return BuiltinTemplate::from_name(t).ok_or_else(|| format_unknown_template_error(t).into()) };
+  let false = a.yes else { return Ok(BuiltinTemplate::from_name(&o.template).unwrap_or(BuiltinTemplate::RustApp)) };
   println!("Select a template:");
-  for (i, &t) in BUILTIN_TEMPLATES.iter().enumerate() {
-    println!("  {}) {:<18} - {}", i + 1, t.name(), t.description());
-  }
+  BUILTIN_TEMPLATES.iter().enumerate().for_each(|(i, &t)| println!("  {}) {:<18} - {}", i + 1, t.name(), t.description()));
   let (eof, msg) = (format!("pass --template <{SUPPORTED_TEMPLATE_NAMES}> or --yes"), format!("Template [1-{} or name] (rust-app): ", BUILTIN_TEMPLATES.len()));
   loop {
     let raw = scaffold_prompt(&msg, &eof, r)?;
     let t = raw.trim();
-    if t.is_empty() {
-      return Ok(BuiltinTemplate::RustApp);
-    }
+    let false = t.is_empty() else { return Ok(BuiltinTemplate::RustApp) };
     if let Some(tpl) = BUILTIN_TEMPLATES.get(t.parse::<usize>().unwrap_or(0).wrapping_sub(1)).copied().or_else(|| BuiltinTemplate::from_name(t)) {
       return Ok(tpl);
     }

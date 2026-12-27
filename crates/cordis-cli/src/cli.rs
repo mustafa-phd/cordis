@@ -11,12 +11,9 @@ use cordis_logger::OutputFormat;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_package_wasm::{WasmResourceProfile, WasmWasiPreopenDir, WasmWasiPreopenMode};
 use serde::{Deserialize, Serialize};
-use std::{
-  fmt::{self, Write as _},
-  path::PathBuf,
-  sync::LazyLock,
-};
-
+use std::fmt::{self, Write as _};
+use std::path::PathBuf;
+use std::sync::LazyLock;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliSyntaxError {
   pub command: String,
@@ -54,14 +51,12 @@ pub struct CmdSpec {
   pub desc: &'static str,
   pub options: &'static [OptSpec],
 }
-
 impl fmt::Display for CliSyntaxError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     if self.command.is_empty() { f.write_str(&self.message) } else { write!(f, "{}: {}", self.command, self.message) }
   }
 }
 impl std::error::Error for CliSyntaxError {}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
   Syntax(CliSyntaxError),
@@ -74,7 +69,6 @@ pub enum OptKind {
   OptionalValue(&'static str),
   Multi(&'static str),
 }
-
 impl fmt::Display for CliError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
@@ -89,7 +83,6 @@ impl From<CliSyntaxError> for CliError {
     Self::Syntax(err)
   }
 }
-
 fn syn(cmd: &str, msg: impl Into<String>) -> CliError {
   CliError::Syntax(CliSyntaxError { command: cmd.into(), message: msg.into() })
 }
@@ -140,32 +133,16 @@ pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String 
 }
 impl ColorChoice {
   pub fn use_color_with_env(self, is_tty: bool, no_color: Option<&str>, clicolor_force: Option<&str>, force_color: Option<&str>, clicolor: Option<&str>, term: Option<&str>) -> bool {
-    match self {
-      Self::Always => true,
-      Self::Never => false,
-      Self::Auto => {
-        if no_color.is_some_and(|v| !v.is_empty()) {
-          return false;
-        }
-        let is_forced = |v: Option<&str>| v.is_some_and(|s| !s.is_empty() && s != "0");
-        if is_forced(clicolor_force) || is_forced(force_color) {
-          return true;
-        }
-        if clicolor == Some("0") || term.is_some_and(|t| t.eq_ignore_ascii_case("dumb")) {
-          return false;
-        }
-        is_tty
-      }
-    }
+    let Self::Auto = self else { return matches!(self, Self::Always) };
+    !no_color.is_some_and(|v| !v.is_empty())
+      && ([clicolor_force, force_color].into_iter().any(|v| v.is_some_and(|s| !s.is_empty() && s != "0")) || (clicolor != Some("0") && !term.is_some_and(|t| t.eq_ignore_ascii_case("dumb")) && is_tty))
   }
   pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool {
     self.use_color_with_env(is_tty, no_color_env, None, None, None, None)
   }
   fn should_color_with_tty(self, is_tty: bool) -> bool {
-    if !matches!(self, Self::Auto) {
-      return matches!(self, Self::Always);
-    }
-    let (nc, cf, fc, cc, tm) = (std::env::var("NO_COLOR").ok(), std::env::var("CLICOLOR_FORCE").ok(), std::env::var("FORCE_COLOR").ok(), std::env::var("CLICOLOR").ok(), std::env::var("TERM").ok());
+    let Self::Auto = self else { return matches!(self, Self::Always) };
+    let [nc, cf, fc, cc, tm] = ["NO_COLOR", "CLICOLOR_FORCE", "FORCE_COLOR", "CLICOLOR", "TERM"].map(|k| std::env::var(k).ok());
     self.use_color_with_env(is_tty, nc.as_deref(), cf.as_deref(), fc.as_deref(), cc.as_deref(), tm.as_deref())
   }
   pub fn should_color_stdout(self) -> bool {
@@ -180,11 +157,6 @@ impl GlobalOptions {
     CliOutputOptions { quiet: self.quiet, verbose: self.verbose, color: self.color }
   }
 }
-impl OptSpec {
-  pub(crate) fn all_shorts(&self) -> impl Iterator<Item = char> + '_ {
-    self.short.into_iter().chain(self.short_aliases.iter().copied())
-  }
-}
 impl CmdOptIndex {
   #[inline]
   fn get_short(&self, ch: char) -> Option<usize> {
@@ -192,26 +164,22 @@ impl CmdOptIndex {
     (b < 128).then(|| self.by_short[b as usize]).filter(|&i| i != u8::MAX).map(usize::from)
   }
 }
-
+fn parse_enum<T: Copy>(raw: &str, cases: &[(T, &[&str])], err_prefix: &str) -> Result<T, String> {
+  let trimmed = raw.trim();
+  cases.iter().find_map(|(v, al)| al.iter().any(|a| trimmed.eq_ignore_ascii_case(a)).then_some(*v)).ok_or_else(|| format!("{err_prefix}: {raw:?}"))
+}
 macro_rules! impl_cli_enum {
   ($ty:ident, $err:expr, [$(($var:ident, $canon:expr, [$($alias:expr),+])),+ $(,)?]) => {
     impl $ty {
       const NAMES: &'static [&'static str] = &[$($canon),+];
-      pub fn parse(raw: &str) -> Result<Self, String> {
-        crate::parse_enum(raw, &[$( (Self::$var, &[$($alias),+]) ),+], $err)
-      }
-      pub const fn as_str(self) -> &'static str {
-        Self::NAMES[self as usize]
-      }
+      pub fn parse(raw: &str) -> Result<Self, String> { parse_enum(raw, &[$( (Self::$var, &[$($alias),+]) ),+], $err) }
+      pub const fn as_str(self) -> &'static str { Self::NAMES[self as usize] }
     }
     impl fmt::Display for $ty {
-      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-      }
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
     }
   };
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Shell {
@@ -221,7 +189,6 @@ pub enum Shell {
   PowerShell,
 }
 impl_cli_enum!(Shell, "unsupported shell", [(Bash, "bash", ["bash"]), (Zsh, "zsh", ["zsh"]), (Fish, "fish", ["fish"]), (PowerShell, "powershell", ["powershell", "pwsh", "ps1"])]);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorChoice {
@@ -232,21 +199,20 @@ pub enum ColorChoice {
 }
 impl_cli_enum!(ColorChoice, "invalid color mode", [(Auto, "auto", ["auto"]), (Always, "always", ["always"]), (Never, "never", ["never"])]);
 impl OptSpec {
+  pub(crate) fn all_shorts(&self) -> impl Iterator<Item = char> + '_ {
+    self.short.into_iter().chain(self.short_aliases.iter().copied())
+  }
+  const fn new(long: &'static str, short: Option<char>, kind: OptKind, desc: &'static str) -> Self {
+    Self { long, short, short_aliases: &[], kind, desc, values: &[], value_aliases: &[] }
+  }
   const fn fl(long: &'static str, short: Option<char>, desc: &'static str) -> Self {
-    Self { long, short, short_aliases: &[], kind: OptKind::Bool, desc, values: &[], value_aliases: &[] }
+    Self::new(long, short, OptKind::Bool, desc)
   }
   const fn vl(long: &'static str, short: Option<char>, meta: &'static str, desc: &'static str) -> Self {
-    Self { long, short, short_aliases: &[], kind: OptKind::Value(meta), desc, values: &[], value_aliases: &[] }
-  }
-  const fn ov(long: &'static str, short: Option<char>, meta: &'static str, desc: &'static str) -> Self {
-    Self { long, short, short_aliases: &[], kind: OptKind::OptionalValue(meta), desc, values: &[], value_aliases: &[] }
+    Self::new(long, short, OptKind::Value(meta), desc)
   }
   const fn ml(long: &'static str, short: Option<char>, meta: &'static str, desc: &'static str) -> Self {
-    Self { long, short, short_aliases: &[], kind: OptKind::Multi(meta), desc, values: &[], value_aliases: &[] }
-  }
-  const fn shorts(mut self, short_aliases: &'static [char]) -> Self {
-    self.short_aliases = short_aliases;
-    self
+    Self::new(long, short, OptKind::Multi(meta), desc)
   }
   const fn vals(mut self, values: &'static [&'static str]) -> Self {
     self.values = values;
@@ -305,7 +271,7 @@ const DB: OptSpec = OptSpec::vl("debounce", None, "ms", "Watch debounce window")
 const HP: OptSpec = OptSpec::vl("hmr-port", None, "port", "Dev HMR port");
 const NH: OptSpec = OptSpec::fl("no-hmr", None, "Disable HMR server");
 const SB: OptSpec = OptSpec::fl("skip-build", None, "Skip initial plugin builds");
-const OP: OptSpec = OptSpec::ov("open", None, "path", "Open browser on startup (optional relative path via --open=<path>)");
+const OP: OptSpec = OptSpec::new("open", None, OptKind::OptionalValue("path"), "Open browser on startup (optional relative path via --open=<path>)");
 const CS: OptSpec = OptSpec::fl("clear-screen", None, "Clear terminal screen before startup and rebuild output");
 const NCS: OptSpec = OptSpec::fl("no-clear-screen", None, "Do not clear terminal screen before startup and rebuild output");
 const BW: OptSpec = OptSpec::fl("watch", Some('w'), "Watch plugin sources and rebuild on changes");
@@ -321,9 +287,8 @@ const SG: OptSpec = OptSpec::vl("sig", None, "path", "Detached signature path");
 const PNO: OptSpec = OptSpec::vl("plugin-name", None, "name", "Plugin name override");
 const PNE: OptSpec = OptSpec::vl("plugin-name", None, "name", "Expected plugin name");
 const MNF: OptSpec = OptSpec::vl("manifest", None, "path", "Explicit manifest path");
-
 pub(crate) const ROOT_O: &[OptSpec] = &[
-  OptSpec::fl("version", Some('v'), "Show version").shorts(&['V']),
+  OptSpec { short_aliases: &['V'], ..OptSpec::fl("version", Some('v'), "Show version") },
   OptSpec::vl("cwd", Some('C'), "dir", "Change working directory"),
   OptSpec::fl("quiet", Some('q'), "Suppress routine informational output"),
   OptSpec::fl("verbose", None, "Enable verbose diagnostic output"),
@@ -339,72 +304,42 @@ const SCAF_O: &[OptSpec] = &[
   OptSpec::fl("dry-run", None, "Preview without writing"),
   H,
 ];
+const RUN_O: &[OptSpec] = &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
+const DEV_O: &[OptSpec] = &[DB, HP, NH, SB, OP, CS, NCS, PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
+const KEYGEN_O: &[OptSpec] = &[
+  OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
+  OptSpec::vl("out-public", Some('p'), "path", "Public key output"),
+  OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational"]),
+  OptSpec::vl("out-trust-store", None, "path", "Role-scoped postcard trust store output"),
+  OptSpec::fl("force", Some('f'), "Overwrite existing keys"),
+  H,
+];
+const VL_SIG: OptSpec = OptSpec::vl("sig", None, "path", "Detached checkpoint signature path");
+const SCHEMA_O: &[OptSpec] = &[
+  OptSpec::vl("service", None, "name", "Built-in service or wasm-manifest").vals(&["server", "http", "env", "template", "wasm-manifest"]),
+  OptSpec::vl("schema", None, "path", "Custom plugin SchemaType JSON file"),
+  OUT,
+  H,
+];
 pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("", &[], &[], "cordis [-C <dir>] <command> [options]", "Cordis CLI", ROOT_O),
   cmd("help", &["h"], &[], "cordis help [command]", "Display command help", &[H]),
   cmd("init", &[], &[], "cordis init [dir] [options]", "Initialize a Cordis project", SCAF_O),
   cmd("new", &["create"], &[], "cordis new [name] [options]", "Create a new Cordis project", SCAF_O),
-  cmd(
-    "run",
-    &["start"],
-    &[],
-    "cordis run [config] [options]",
-    "Start a Cordis application",
-    &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H],
-  ),
-  cmd(
-    "dev",
-    &[],
-    &[],
-    "cordis dev [config] [options]",
-    "Build, watch, and run in dev mode",
-    &[DB, HP, NH, SB, OP, CS, NCS, PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H],
-  ),
+  cmd("run", &["start"], &[], "cordis run [config] [options]", "Start a Cordis application", RUN_O),
+  cmd("dev", &[], &[], "cordis dev [config] [options]", "Build, watch, and run in dev mode", DEV_O),
   cmd("build", &[], &[], "cordis build [config] [options]", "Build configured WASM plugins", &[BW, BR, PL, TG, WD, RL, JB, SK, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
   cmd("info", &[], &[], "cordis info [config] [options]", "Show runtime and config summary", &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
   cmd("check", &["validate"], &[], "cordis check [config] [options]", "Validate config & policies", &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
   cmd("config", &[], &[], "cordis config [config] [options]", "Inspect resolved configuration", &[FMT, KY, OR, DF, RV, MD, EF, NE, EP, NEP, CF, H]),
   cmd("doctor", &[], &[], "cordis doctor [config] [options]", "Run env & integrity diagnostics", &[FX, DR, TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
-  cmd(
-    "keygen",
-    &[],
-    &[],
-    "cordis keygen [options]",
-    "Generate ML-DSA-65 signing keypair",
-    &[
-      OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
-      OptSpec::vl("out-public", Some('p'), "path", "Public key output"),
-      OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational"]),
-      OptSpec::vl("out-trust-store", None, "path", "Role-scoped postcard trust store output"),
-      OptSpec::fl("force", Some('f'), "Overwrite existing keys"),
-      H,
-    ],
-  ),
+  cmd("keygen", &[], &[], "cordis keygen [options]", "Generate ML-DSA-65 signing keypair", KEYGEN_O),
   cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> --key <sk>", "Sign a WASM component", &[KEY, OUT, PNO, MNF, H]),
   cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> --key <sk>", "Sign an integrity ledger", &[KEY, OUT, H]),
-  cmd(
-    "verify-ledger",
-    &[],
-    &[],
-    "cordis verify-ledger <ledger> [options]",
-    "Verify integrity ledger & checkpoint",
-    &[OptSpec::vl("sig", None, "path", "Detached checkpoint signature path"), TK, TS, H],
-  ),
+  cmd("verify-ledger", &[], &[], "cordis verify-ledger <ledger> [options]", "Verify integrity ledger & checkpoint", &[VL_SIG, TK, TS, H]),
   cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, H]),
   cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),
-  cmd(
-    "schema",
-    &[],
-    &[],
-    "cordis schema [options]",
-    "Export config JSON Schema",
-    &[
-      OptSpec::vl("service", None, "name", "Built-in service or wasm-manifest").vals(&["server", "http", "env", "template", "wasm-manifest"]),
-      OptSpec::vl("schema", None, "path", "Custom plugin SchemaType JSON file"),
-      OUT,
-      H,
-    ],
-  ),
+  cmd("schema", &[], &[], "cordis schema [options]", "Export config JSON Schema", SCHEMA_O),
   cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),
   cmd("completions", &["completion"], &["bash", "zsh", "fish", "powershell"], "cordis completions <shell>", "Generate shell completions", &[H]),
 ];
@@ -442,13 +377,9 @@ fn opt_index_for_idx(cmd_idx: usize) -> &'static CmdOptIndex {
   &OPT_INDICES[cmd_idx]
 }
 fn parse_bool_val(cmd: &str, lbl: &str, raw: &str) -> Result<bool, CliError> {
-  if raw.eq_ignore_ascii_case("true") || raw == "1" || raw.eq_ignore_ascii_case("yes") {
-    Ok(true)
-  } else if raw.eq_ignore_ascii_case("false") || raw == "0" || raw.eq_ignore_ascii_case("no") {
-    Ok(false)
-  } else {
-    Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)")))
-  }
+  let false = ["true", "1", "yes"].iter().any(|s| raw.eq_ignore_ascii_case(s)) else { return Ok(true) };
+  let false = ["false", "0", "no"].iter().any(|s| raw.eq_ignore_ascii_case(s)) else { return Ok(false) };
+  Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)")))
 }
 fn apply_cwd(cwd: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
   ensure(!raw.is_empty(), || syn("", "global option `-C`/`--cwd` requires a non-empty directory path"))?;
@@ -457,37 +388,33 @@ fn apply_cwd(cwd: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
   Ok(())
 }
 fn take_opt_val<'a, S: AsRef<str>>(args: &'a [S], i: &mut usize, inline: Option<&'a str>, cmd: &str, err: impl FnOnce() -> String) -> Result<&'a str, CliError> {
-  if let Some(v) = inline {
-    *i += 1;
-    Ok(v)
-  } else {
-    let v = args.get(*i + 1).ok_or_else(|| syn(cmd, err()))?;
-    *i += 2;
-    Ok(v.as_ref())
-  }
+  let (v, step) = if let Some(v) = inline { (v, 1) } else { (args.get(*i + 1).ok_or_else(|| syn(cmd, err()))?.as_ref(), 2) };
+  *i += step;
+  Ok(v)
 }
 /// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>`, `-q` / `--quiet`,
 /// `--verbose`, and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
 pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
-  const COLOR_VALUES: &[&str] = &["auto", "always", "never"];
   let (mut globals, mut out, mut i) = (GlobalOptions::default(), Vec::with_capacity(args.len()), 0);
   let (mut active_cmd_idx, mut active_opt_idx, mut seen_cmd) = (None::<usize>, None::<&'static CmdOptIndex>, false);
   while i < args.len() {
     let tok = &args[i];
-    if tok == "--" {
+    let false = tok == "--" else {
       out.extend_from_slice(&args[i..]);
       break;
-    }
+    };
     if !tok.starts_with('-') || tok == "-" {
-      if !seen_cmd {
-        seen_cmd = true;
-        active_cmd_idx = cmd_index(tok);
-        active_opt_idx = active_cmd_idx.map(opt_index_for_idx);
-      }
-      out.push(tok.clone());
-      i += 1;
+      (!seen_cmd).then(|| {
+        let ci = cmd_index(tok);
+        (seen_cmd, active_cmd_idx, active_opt_idx) = (true, ci, ci.map(opt_index_for_idx));
+      });
+      _ = (out.push(tok.clone()), i += 1);
       continue;
     }
+    let mut pass = |take_next: bool, i: &mut usize| {
+      out.push(tok.clone());
+      *i += if take_next && let Some(next) = args.get(*i + 1) { (out.push(next.clone()), 2).1 } else { 1 };
+    };
     if let Some((name, inl)) = split_long_opt(tok) {
       match name {
         "cwd" => apply_cwd(&mut globals.cwd, take_opt_val(args, &mut i, inl, "", || "global option `-C`/`--cwd` requires a directory argument".into())?)?,
@@ -495,101 +422,65 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
         "verbose" => (globals.verbose = inl.map_or(Ok(true), |v| parse_bool_val("", "--verbose", v))?, i += 1).0,
         "color" => {
           let v = take_opt_val(args, &mut i, inl, "", || "global option `--color` requires a value (expected one of: auto, always, never)".into())?;
-          globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, COLOR_VALUES)))?;
+          globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, &["auto", "always", "never"])))?;
         }
         _ => {
-          out.push(tok.clone());
           let takes_val = inl.is_none()
             && active_cmd_idx
               .zip(active_opt_idx)
               .and_then(|(ci, idx)| idx.by_long.get(name).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)]))
               .is_some_and(|o| !matches!(o.kind, OptKind::Bool | OptKind::OptionalValue(_)));
-          if takes_val && let Some(next) = args.get(i + 1) {
-            out.push(next.clone());
-            i += 2;
+          pass(takes_val, &mut i);
+        }
+      }
+      continue;
+    }
+    let (spec, idx, body) = (&CMD_SPECS[active_cmd_idx.unwrap_or(0)], active_opt_idx.unwrap_or_else(|| opt_index_for_idx(0)), &tok[1..]);
+    let takes = |ch| idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool | OptKind::OptionalValue(_)));
+    if !body.as_bytes().iter().any(|&b| b == b'C' || b == b'q') {
+      pass(body.char_indices().find(|&(_, ch)| takes(ch)).is_some_and(|(bp, ch)| bp + ch.len_utf8() == body.len()), &mut i);
+      continue;
+    }
+    let (mut kept, mut take_next, mut consumed_next) = (String::new(), false, false);
+    for (byte_pos, ch) in body.char_indices() {
+      let rem = &body[byte_pos + ch.len_utf8()..];
+      match ch {
+        'C' => {
+          let raw = if rem.is_empty() {
+            (consumed_next = true, args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?.as_str()).1
           } else {
-            i += 1;
+            rem.strip_prefix('=').unwrap_or(rem)
+          };
+          apply_cwd(&mut globals.cwd, raw)?;
+          break;
+        }
+        'q' => globals.quiet = true,
+        _ => {
+          _ = (kept.is_empty().then(|| kept.push('-')), kept.push(ch));
+          if takes(ch) {
+            _ = (kept.push_str(rem), take_next = rem.is_empty() && args.get(i + 1).is_some());
+            break;
           }
         }
       }
-      continue;
     }
-    let (ci, body) = (active_cmd_idx.unwrap_or(0), &tok[1..]);
-    let (spec, idx) = (&CMD_SPECS[ci], active_opt_idx.unwrap_or_else(|| opt_index_for_idx(0)));
-    if !body.as_bytes().iter().any(|&b| b == b'C' || b == b'q') {
-      let mut sub_next = false;
-      for (byte_pos, ch) in body.char_indices() {
-        if idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool | OptKind::OptionalValue(_))) {
-          sub_next = byte_pos + ch.len_utf8() == body.len() && args.get(i + 1).is_some();
-          break;
-        }
-      }
-      out.push(tok.clone());
-      if sub_next && let Some(next) = args.get(i + 1) {
-        out.push(next.clone());
-        i += 2;
-      } else {
-        i += 1;
-      }
-      continue;
-    }
-    let (mut kept, mut cwd_next, mut sub_next) = (String::new(), false, false);
-    for (byte_pos, ch) in body.char_indices() {
-      let rem = &body[byte_pos + ch.len_utf8()..];
-      if ch == 'C' {
-        let raw = if rem.is_empty() {
-          cwd_next = true;
-          args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?.as_str()
-        } else {
-          rem.strip_prefix('=').unwrap_or(rem)
-        };
-        apply_cwd(&mut globals.cwd, raw)?;
-        break;
-      }
-      if ch == 'q' {
-        globals.quiet = true;
-        continue;
-      }
-      if kept.is_empty() {
-        kept.push('-');
-      }
-      kept.push(ch);
-      if idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool | OptKind::OptionalValue(_))) {
-        kept.push_str(rem);
-        sub_next = rem.is_empty() && args.get(i + 1).is_some();
-        break;
-      }
-    }
-    if !kept.is_empty() {
-      out.push(kept);
-      if sub_next && let Some(next) = args.get(i + 1) {
-        out.push(next.clone());
-      }
-    }
-    i += usize::from(cwd_next || sub_next) + 1;
+    (!kept.is_empty()).then(|| _ = (out.push(kept), take_next.then(|| args.get(i + 1).into_iter().for_each(|n| out.push(n.clone())))));
+    i += usize::from(take_next || consumed_next) + 1;
   }
   Ok((globals, out))
 }
+#[inline]
 fn levenshtein_bounded<T: PartialEq>(mut a: &[T], mut b: &[T], cap: usize) -> usize {
   let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
   (a, b) = (&a[prefix..], &b[prefix..]);
   let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
   (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
   let (n, m) = (a.len(), b.len());
-  if n.abs_diff(m) > cap {
-    return cap + 1;
-  }
-  if n == 0 || m == 0 {
-    return n + m;
-  }
+  let true = n.abs_diff(m) <= cap else { return cap + 1 };
+  let false = (n == 0 || m == 0) else { return n + m };
   let mut stack_buf = [0usize; 64];
   let mut heap_buf = Vec::new();
-  let row: &mut [usize] = if m < stack_buf.len() {
-    &mut stack_buf[..=m]
-  } else {
-    heap_buf.resize(m + 1, 0);
-    &mut heap_buf
-  };
+  let row: &mut [usize] = if m < stack_buf.len() { &mut stack_buf[..=m] } else { (heap_buf.resize(m + 1, 0), &mut heap_buf).1 };
   for (j, slot) in row.iter_mut().enumerate() {
     *slot = j;
   }
@@ -611,26 +502,17 @@ fn levenshtein_bounded<T: PartialEq>(mut a: &[T], mut b: &[T], cap: usize) -> us
   row[m]
 }
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
-  let (mut cap, mut best) = ((input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>);
-  let input_ascii = input.is_ascii();
-  let mut a_chars = Vec::new();
-  let mut b_chars = Vec::new();
+  let (mut cap, mut best, input_ascii, mut a_chars, mut b_chars) = ((input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>, input.is_ascii(), Vec::new(), Vec::new());
   for &c in cands {
     let d = if input_ascii && c.is_ascii() {
       levenshtein_bounded(input.as_bytes(), c.as_bytes(), cap)
     } else {
-      if a_chars.is_empty() && !input.is_empty() {
-        a_chars.extend(input.chars());
-      }
-      b_chars.clear();
-      b_chars.extend(c.chars());
+      _ = ((a_chars.is_empty() && !input.is_empty()).then(|| a_chars.extend(input.chars())), b_chars.clear(), b_chars.extend(c.chars()));
       levenshtein_bounded(&a_chars, &b_chars, cap)
     };
     if d <= cap && best.is_none_or(|(bd, _)| d < bd) {
       best = Some((d, c));
-      if d == 0 {
-        break;
-      }
+      let false = d == 0 else { break };
       cap = d - 1;
     }
   }
@@ -639,27 +521,18 @@ pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str>
 fn fmt_opt_into(buf: &mut String, o: &OptSpec) {
   buf.push_str("  ");
   let col_start = buf.len();
-  if let Some(c) = o.short {
-    let _ = write!(buf, "-{c}, ");
-    o.short_aliases.iter().for_each(|a| _ = write!(buf, "-{a}, "));
-  } else {
-    buf.push_str("    ");
+  match o.short {
+    Some(c) => _ = (write!(buf, "-{c}, "), o.short_aliases.iter().for_each(|a| _ = write!(buf, "-{a}, "))),
+    None => buf.push_str("    "),
   }
   let _ = write!(buf, "--{}", o.long);
   match o.kind {
-    OptKind::Value(m) | OptKind::Multi(m) => {
-      let _ = write!(buf, " <{m}>");
-    }
-    OptKind::OptionalValue(m) => {
-      let _ = write!(buf, "[=<{m}>]");
-    }
+    OptKind::Value(m) | OptKind::Multi(m) => _ = write!(buf, " <{m}>"),
+    OptKind::OptionalValue(m) => _ = write!(buf, "[=<{m}>]"),
     OptKind::Bool => {}
   }
-  let pad = 28usize.saturating_sub(buf.len() - col_start);
-  let _ = write!(buf, "{:pad$} {}", "", o.desc);
-  if !o.values.is_empty() {
-    let _ = write!(buf, " [possible values: {}]", o.values.join(", "));
-  }
+  let _ = write!(buf, "{:pad$} {}", "", o.desc, pad = 28usize.saturating_sub(buf.len() - col_start));
+  (!o.values.is_empty()).then(|| _ = write!(buf, " [possible values: {}]", o.values.join(", ")));
   buf.push('\n');
 }
 pub fn show_command_list() -> String {
@@ -687,17 +560,9 @@ fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, S
 fn render_help_body(desc: &str, usage: &str, aliases: &[&str], subcommands: &[&str], options: &[OptSpec]) -> String {
   let mut out = String::with_capacity(256 + options.len() * 64);
   let _ = write!(out, "{desc}\n\nUsage:\n  {usage}\n");
-  if !aliases.is_empty() {
-    let _ = writeln!(out, "\nAliases: {}", aliases.join(", "));
-  }
-  if !subcommands.is_empty() {
-    out.push_str("\nSubcommands:\n");
-    subcommands.iter().for_each(|sc| _ = writeln!(out, "  {sc}"));
-  }
-  if !options.is_empty() {
-    out.push_str("\nOptions:\n");
-    options.iter().for_each(|o| fmt_opt_into(&mut out, o));
-  }
+  (!aliases.is_empty()).then(|| _ = writeln!(out, "\nAliases: {}", aliases.join(", ")));
+  (!subcommands.is_empty()).then(|| _ = (out.push_str("\nSubcommands:\n"), subcommands.iter().for_each(|sc| _ = writeln!(out, "  {sc}"))));
+  (!options.is_empty()).then(|| _ = (out.push_str("\nOptions:\n"), options.iter().for_each(|o| fmt_opt_into(&mut out, o))));
   out.push_str("\nGlobal options:\n");
   SUBCMD_GLOBAL_O.iter().for_each(|o| fmt_opt_into(&mut out, o));
   out
@@ -707,9 +572,7 @@ pub fn show_command_help(name: &str) -> Option<String> {
   let mut parts = name.split_whitespace();
   let Some(cmd) = parts.next() else { return Some(show_command_list()) };
   let (ci, sub) = (cmd_index(cmd)?, parts.next());
-  if parts.next().is_some() {
-    return None;
-  }
+  let None = parts.next() else { return None };
   let Some(sub) = sub else { return Some(HELP_CACHE[ci].clone()) };
   let s = &CMD_SPECS[ci];
   let (d, u) = resolve_subcommand_help(s, sub)?;
@@ -727,26 +590,17 @@ mod rt {
     last: [Option<&'a str>; MAX_CMD_OPTS],
     multi: Vec<(u8, &'a str)>,
   }
-
   impl<'a> Parsed<'a> {
     fn new(idx: &'static CmdOptIndex) -> Self {
       Self { idx, pos: Vec::new(), flags: 0, set_vals: 0, last: [None; MAX_CMD_OPTS], multi: Vec::new() }
     }
     #[inline]
     fn set_flag_idx(&mut self, oi: usize, v: bool) {
-      if oi < 64 {
-        if v { self.flags |= 1u64 << oi } else { self.flags &= !(1u64 << oi) }
-      }
+      (oi < 64).then(|| if v { self.flags |= 1u64 << oi } else { self.flags &= !(1u64 << oi) });
     }
     #[inline]
     fn push_val_idx(&mut self, oi: usize, is_multi: bool, v: &'a str) {
-      if oi < MAX_CMD_OPTS {
-        self.last[oi] = Some(v);
-        self.set_vals |= 1u64 << oi;
-      };
-      if is_multi {
-        self.multi.push((oi as u8, v));
-      }
+      _ = ((oi < MAX_CMD_OPTS).then(|| (self.last[oi] = Some(v), self.set_vals |= 1u64 << oi)), is_multi.then(|| self.multi.push((oi as u8, v))));
     }
     #[inline]
     fn fl(&self, k: &str) -> bool {
@@ -771,20 +625,13 @@ mod rt {
       self.pos.get(i).copied().map(str::to_owned).ok_or_else(|| syn(c, m))
     }
     fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> {
-      if !self.multi.is_empty() {
-        self.vals_iter("wasm").try_for_each(|w| validate_wasm_plugin_path(w).map(|_| base.push(w.to_owned())).map_err(|e| syn(c, e.to_string())))?;
-      }
+      self.vals_iter("wasm").try_for_each(|w| validate_wasm_plugin_path(w).map(|_| base.push(w.to_owned())).map_err(|e| syn(c, e.to_string())))?;
       Ok(base)
     }
     fn trust_keys(&self, mut base: Vec<String>) -> Vec<String> {
-      if !self.multi.is_empty() {
-        base.extend(self.vals_iter("trust-key").chain(self.vals_iter("trust-store")).map(str::to_owned));
-      }
+      base.extend(self.vals_iter("trust-key").chain(self.vals_iter("trust-store")).map(str::to_owned));
       base
     }
-  }
-
-  impl<'a> Parsed<'a> {
     fn env(&self, c: &str) -> Result<EnvLoadOptions, CliError> {
       let (no_prefix, raw_prefix) = (self.fl("no-env-prefix"), self.opt("env-prefix").map(str::trim));
       ensure(!(no_prefix && raw_prefix.is_some_and(|s| !s.is_empty())), || syn(c, "cannot use `--env-prefix` and `--no-env-prefix` together"))?;
@@ -814,7 +661,6 @@ mod rt {
     Postcard,
   }
   impl_cli_enum!(GraphFormat, "unsupported graph format", [(Dot, "dot", ["dot", "graphviz"]), (Mermaid, "mermaid", ["mermaid", "mmd"]), (Postcard, "postcard", ["postcard"])]);
-
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
   pub enum ConfigFormat {
     #[default]
@@ -823,7 +669,6 @@ mod rt {
     Postcard,
   }
   impl_cli_enum!(ConfigFormat, "unsupported config format", [(Yaml, "yaml", ["yaml", "yml"]), (Json, "json", ["json"]), (Postcard, "postcard", ["postcard"])]);
-
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
   #[serde(rename_all = "kebab-case")]
   pub enum KeygenRole {
@@ -998,7 +843,6 @@ mod rt {
       }
     }
   }
-
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum ManifestAction {
     Compile { input_path: String, out_path: Option<String> },
@@ -1029,7 +873,6 @@ mod rt {
     Manifest(ManifestAction),
     Completions(Shell),
   }
-
   pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliError> {
     parse_args_impl(args, base)
   }
@@ -1037,42 +880,36 @@ mod rt {
     let Some(first) = args.first().map(AsRef::as_ref) else { return Ok(CliAction::Output(show_command_list())) };
     if first.starts_with('-') {
       let p = parse_for_spec(0, args)?;
-      if p.fl("help") {
-        return Ok(CliAction::Output(show_command_list()));
-      }
-      if p.fl("version") {
-        return Ok(CliAction::Output(format!("cordis {CORDIS_VERSION}")));
-      }
+      let false = p.fl("help") else { return Ok(CliAction::Output(show_command_list())) };
+      let false = p.fl("version") else { return Ok(CliAction::Output(format!("cordis {CORDIS_VERSION}"))) };
       return if p.pos.is_empty() { Ok(CliAction::None) } else { parse_args_impl(&p.pos, base) };
     }
     let ci = cmd_index(first).ok_or_else(|| unknown_cmd_err("", first))?;
     let (spec, p) = (&CMD_SPECS[ci], parse_for_spec(ci, &args[1..])?);
-    if p.fl("help") {
-      let sub_help = p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name)));
-      return Ok(CliAction::Output(sub_help.or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
-    }
-    let c = spec.name;
-    let path = || p.pos.first().copied().unwrap_or(&base.path).to_owned();
-    let graph = || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(c, e))).transpose();
-    let req_key = || p.sopt("key").ok_or_else(|| syn(c, "missing required `--key <path>`"));
-    let max_p = match c {
-      "keygen" | "schema" => 0,
-      "manifest" | "help" => 2,
-      _ => 1,
+    let false = p.fl("help") else {
+      return Ok(CliAction::Output(p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name))).or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
     };
+    let (c, path, graph, req_key) = (
+      spec.name,
+      || p.pos.first().copied().unwrap_or(&base.path).to_owned(),
+      || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(spec.name, e))).transpose(),
+      || p.sopt("key").ok_or_else(|| syn(spec.name, "missing required `--key <path>`")),
+    );
+    let max_p = if matches!(c, "keygen" | "schema") { 0 } else { 1 + usize::from(matches!(c, "manifest" | "help")) };
     ensure(p.pos.len() <= max_p, || syn(c, format!("unexpected argument `{}`", p.pos[max_p])))?;
     match c {
       "help" => match p.pos.as_slice() {
         [] => Ok(CliAction::Output(show_command_list())),
         [cmd] => show_command_help(cmd).map(CliAction::Output).ok_or_else(|| unknown_cmd_err(c, cmd)),
         [cmd, sub] => {
-          let target = find_command(cmd).ok_or_else(|| unknown_cmd_err(c, cmd))?;
+          let t = find_command(cmd).ok_or_else(|| unknown_cmd_err(c, cmd))?;
           show_command_help(&format!("{cmd} {sub}")).map(CliAction::Output).ok_or_else(|| {
-            if target.subcommands.is_empty() {
-              syn(c, format!("command `{}` has no subcommands (unexpected argument `{sub}`)", target.name))
+            let msg = if t.subcommands.is_empty() {
+              format!("command `{}` has no subcommands (unexpected argument `{sub}`)", t.name)
             } else {
-              syn(c, format_invalid_choice(&format!("unknown {} subcommand", target.name), sub, target.subcommands, ""))
-            }
+              format_invalid_choice(&format!("unknown {} subcommand", t.name), sub, t.subcommands, "")
+            };
+            syn(c, msg)
           })
         }
         _ => Err(syn(c, format!("unexpected argument `{}`", p.pos[2]))),
@@ -1091,27 +928,26 @@ mod rt {
         Ok(CliAction::Run(RunOptions { config, in_process: p.fl("in-process"), env }))
       }
       "dev" => {
-        let env = p.env(c)?;
-        let mut config = apply_worker(c, &p, base)?;
+        let (env, mut config) = (p.env(c)?, apply_worker(c, &p, base)?);
         (config.watch, config.env) = (true, env.clone());
         let debounce_ms = p.opt("debounce").map_or(Ok(DEFAULT_DEV_DEBOUNCE_MS), |v| v.parse().map_err(|_| syn(c, format!("invalid debounce `{v}`"))))?;
         let hmr_opt = p.opt("hmr-port");
         let hmr_port = hmr_opt.map_or(Ok(DEFAULT_DEV_HMR_PORT), |v| v.parse().map_err(|_| syn(c, format!("invalid hmr-port `{v}`"))))?;
-        let (clear_flag, no_clear_flag) = (p.fl("clear-screen"), p.fl("no-clear-screen"));
-        ensure(!(clear_flag && no_clear_flag), || syn(c, "cannot use `--clear-screen` and `--no-clear-screen` together"))?;
-        let clear_screen = !no_clear_flag;
-        let open = if p.fl("open") {
-          let raw = p.opt("open").unwrap_or("");
-          ensure(!raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f), || syn(c, "invalid `--open` path: control characters and NUL bytes are not allowed"))?;
-          let trimmed = raw.trim();
-          let has_scheme = trimmed.split_once(':').is_some_and(|(prefix, _)| !prefix.is_empty() && !prefix.contains(['/', '?', '#']));
-          ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || has_scheme), || syn(c, format!("invalid `--open` path `{raw}`: expected a relative path")))?;
-          Some(trimmed.to_owned())
-        } else {
-          None
-        };
+        let no_clear = p.fl("no-clear-screen");
+        ensure(!(p.fl("clear-screen") && no_clear), || syn(c, "cannot use `--clear-screen` and `--no-clear-screen` together"))?;
+        let open = p
+          .fl("open")
+          .then(|| {
+            let raw = p.opt("open").unwrap_or("");
+            ensure(!raw.bytes().any(|b| b < 0x20 || b == 0x7f), || syn(c, "invalid `--open` path: control characters and NUL bytes are not allowed"))?;
+            let trimmed = raw.trim();
+            let has_scheme = trimmed.split_once(':').is_some_and(|(prefix, _)| !prefix.is_empty() && !prefix.contains(['/', '?', '#']));
+            ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || has_scheme), || syn(c, format!("invalid `--open` path `{raw}`: expected a relative path")))?;
+            Ok::<_, CliError>(trimmed.to_owned())
+          })
+          .transpose()?;
         let (build, plugins, skip_build, no_hmr) = (p.build_opts(c)?, p.list("plugin"), p.fl("skip-build"), p.fl("no-hmr"));
-        Ok(CliAction::Dev(Box::new(DevOptions { config, build, plugins, skip_build, debounce_ms, hmr_port, hmr_port_explicit: hmr_opt.is_some(), no_hmr, open, clear_screen, env })))
+        Ok(CliAction::Dev(Box::new(DevOptions { config, build, plugins, skip_build, debounce_ms, hmr_port, hmr_port_explicit: hmr_opt.is_some(), no_hmr, open, clear_screen: !no_clear, env })))
       }
       "build" => {
         let (json, watch, run) = (p.fl("json"), p.fl("watch"), p.fl("run"));
@@ -1190,8 +1026,7 @@ mod rt {
     }
   }
   fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
-    let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|s| s.name).collect();
-    syn(ctx, format_invalid_choice("unknown command", cmd, &ns, ""))
+    syn(ctx, format_invalid_choice("unknown command", cmd, &CMD_SPECS[1..].iter().map(|s| s.name).collect::<Vec<_>>(), ""))
   }
   fn format_invalid_choice(subject: &str, input: &str, valid: &[&str], prefix: &str) -> String {
     format!("{subject} `{input}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(input, valid, prefix))
@@ -1203,56 +1038,41 @@ mod rt {
       Err(_) => Err(syn(cmd, format!("invalid positive integer `{raw}` for `--{flag}`"))),
     }
   }
-  fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String {
-    let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect();
-    if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) }
-  }
-  #[derive(Clone, Copy)]
-  enum OptLabel<'a> {
-    Long(&'a str),
-    Short(char),
-  }
-  impl OptLabel<'_> {
-    fn render(self) -> String {
-      match self {
-        Self::Long(n) => format!("--{n}"),
-        Self::Short(c) => format!("-{c}"),
-      }
-    }
-  }
   fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -> Result<Parsed<'a>, CliError> {
     let (spec, idx) = (&CMD_SPECS[cmd_idx], opt_index_for_idx(cmd_idx));
     let (mut p, mut i, mut end) = (Parsed::new(idx), 0, false);
     while i < args.len() {
       let tok = args[i].as_ref();
       if end || !tok.starts_with('-') || tok == "-" {
-        p.pos.push(tok);
-        i += 1;
+        _ = (p.pos.push(tok), i += 1);
         continue;
       }
       if tok == "--" {
         (end, i) = (true, i + 1);
         continue;
       }
-      let (oi, opt, inline, lbl) = if let Some((name, inl)) = split_long_opt(tok) {
+      let (oi, opt, inline, short_ch) = if let Some((name, inl)) = split_long_opt(tok) {
         let Some(&oi) = idx.by_long.get(name) else {
           let ns: Vec<&str> = spec.options.iter().map(|o| o.long).collect();
           let h = find_closest_match(name, &ns).map_or_else(String::new, |m| format!(" (did you mean `--{m}`?)"));
           let valid: Vec<String> = ns.iter().map(|n| format!("--{n}")).collect();
           return Err(syn(spec.name, format!("unknown option `--{name}`{h} (valid options: {})", valid.join(", "))));
         };
-        let oi = usize::from(oi);
-        (oi, &spec.options[oi], inl, OptLabel::Long(name))
+        (usize::from(oi), &spec.options[usize::from(oi)], inl, None)
       } else {
         let (body, mut found_val) = (&tok[1..], None);
         for (byte_pos, ch) in body.char_indices() {
-          let oi = idx.get_short(ch).ok_or_else(|| syn(spec.name, unknown_short_opt_msg(spec, ch)))?;
+          let Some(oi) = idx.get_short(ch) else {
+            let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect();
+            let msg = if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) };
+            return Err(syn(spec.name, msg));
+          };
           let o = &spec.options[oi];
           if matches!(o.kind, OptKind::Bool | OptKind::OptionalValue(_)) {
             p.set_flag_idx(oi, true);
           } else {
             let rem = &body[byte_pos + ch.len_utf8()..];
-            found_val = Some((oi, o, rem.strip_prefix('=').or_else(|| (!rem.is_empty()).then_some(rem)), OptLabel::Short(ch)));
+            found_val = Some((oi, o, rem.strip_prefix('=').or_else(|| (!rem.is_empty()).then_some(rem)), Some(ch)));
             break;
           }
         }
@@ -1262,25 +1082,16 @@ mod rt {
         };
         val_opt
       };
+      let lbl = || short_ch.map_or_else(|| format!("--{}", opt.long), |c| format!("-{c}"));
       match opt.kind {
-        OptKind::Bool => {
-          p.set_flag_idx(oi, inline.map_or(Ok(true), |raw| parse_bool_val(spec.name, &lbl.render(), raw))?);
-          i += 1;
-        }
-        OptKind::OptionalValue(_) => {
-          p.set_flag_idx(oi, true);
-          if let Some(v) = inline {
-            p.push_val_idx(oi, false, v);
-          }
-          i += 1;
-        }
+        OptKind::Bool => _ = (p.set_flag_idx(oi, inline.map_or(Ok(true), |raw| parse_bool_val(spec.name, &lbl(), raw))?), i += 1),
+        OptKind::OptionalValue(_) => _ = (p.set_flag_idx(oi, true), inline.into_iter().for_each(|v| p.push_val_idx(oi, false, v)), i += 1),
         OptKind::Value(_) | OptKind::Multi(_) => {
-          let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl.render()))?;
-          let matches_allowed = || opt.values.iter().chain(opt.value_aliases.iter()).any(|&a| a.eq_ignore_ascii_case(v));
+          let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl()))?;
           if opt.long == "log-level" && (v.contains(',') || v.contains('=')) {
             validate_log_level_directive(v).map_err(|e| syn(spec.name, format!("invalid log level `{v}`: {e}")))?;
           } else {
-            ensure(opt.values.is_empty() || matches_allowed(), || syn(spec.name, format_invalid_opt_value(&lbl.render(), v, opt.values)))?;
+            ensure(opt.values.is_empty() || opt.values.iter().chain(opt.value_aliases.iter()).any(|&a| a.eq_ignore_ascii_case(v)), || syn(spec.name, format_invalid_opt_value(&lbl(), v, opt.values)))?;
           }
           p.push_val_idx(oi, matches!(opt.kind, OptKind::Multi(_)), v);
         }
@@ -1303,18 +1114,15 @@ mod rt {
     Ok((host.to_owned(), port))
   }
   fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
-    if let Some(raw) = p.opt("listen") {
-      let (host, port) = parse_listen_addr(cmd, raw)?;
+    if let Some((host, port)) = p.opt("listen").map(|raw| parse_listen_addr(cmd, raw)).transpose()? {
       overrides.extend([("server.host".to_owned(), host), ("server.port".to_owned(), port.to_string())]);
     }
     if let Some(raw) = p.opt("host") {
-      let host = raw.trim();
-      ensure(!host.is_empty(), || syn(cmd, "`--host` cannot be empty"))?;
-      overrides.push(("server.host".to_owned(), host.to_owned()));
+      ensure(!raw.trim().is_empty(), || syn(cmd, "`--host` cannot be empty"))?;
+      overrides.push(("server.host".to_owned(), raw.trim().to_owned()));
     }
     if let Some(raw) = p.opt("port") {
-      let port = raw.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--port` `{raw}`: expected 0..=65535")))?;
-      overrides.push(("server.port".to_owned(), port.to_string()));
+      overrides.push(("server.port".to_owned(), raw.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--port` `{raw}`: expected 0..=65535")))?.to_string()));
     }
     Ok(())
   }
@@ -1325,47 +1133,30 @@ mod rt {
     let text = crate::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES).map_err(|e| CliError::Runtime(format!("read `--variable` file `{trimmed}`: {e}")))?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     #[cfg(any(feature = "json", feature = "builder"))]
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum VarScalar {
-      Str(String),
-      Bool(bool),
-      Int(i64),
-      Uint(u64),
-      Float(f64),
-      #[cfg(feature = "builder")]
-      Datetime(toml::value::Datetime),
-    }
-    #[cfg(any(feature = "json", feature = "builder"))]
-    let push_map = |out: &mut Vec<(String, String)>, map: std::collections::BTreeMap<String, VarScalar>| -> Result<(), CliError> {
-      use VarScalar::*;
-      for (k, v) in map {
-        let key = k.trim();
-        ensure(!key.is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
-        let s = match v {
-          Str(s) => s,
-          Bool(b) => b.to_string(),
-          Int(i) => i.to_string(),
-          Uint(u) => u.to_string(),
-          Float(f) => f.to_string(),
-          #[cfg(feature = "builder")]
-          Datetime(d) => d.to_string(),
-        };
-        out.push((key.to_owned(), s));
-      }
-      Ok(())
+    let mut push_kv = |k: String, v: Option<String>, fmt: &str| -> Result<(), CliError> {
+      let s = v.ok_or_else(|| syn(cmd, format!("invalid {fmt} in `--variable` file `{trimmed}`: expected scalar value for `{k}`")))?;
+      ensure(!k.trim().is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
+      (out.push((k.trim().to_owned(), s)), Ok(())).1
     };
     #[cfg(not(all(feature = "json", feature = "builder")))]
     let _ = (&text, &out);
     if ext.eq_ignore_ascii_case("json") {
       #[cfg(feature = "json")]
-      return push_map(out, serde_json::from_str(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?);
+      return serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(
+        |(k, v)| {
+          let s = (!matches!(v, serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_))).then(|| if let serde_json::Value::String(s) = v { s } else { v.to_string() });
+          push_kv(k, s, "JSON")
+        },
+      );
       #[cfg(not(feature = "json"))]
       return Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")));
     }
     if ext.eq_ignore_ascii_case("toml") {
       #[cfg(feature = "builder")]
-      return push_map(out, toml::from_str(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?);
+      return toml::from_str::<toml::Table>(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(|(k, v)| {
+        let s = (!matches!(v, toml::Value::Array(_) | toml::Value::Table(_))).then(|| if let toml::Value::String(s) = v { s } else { v.to_string() });
+        push_kv(k, s, "TOML")
+      });
       #[cfg(not(feature = "builder"))]
       return Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")));
     }
@@ -1393,16 +1184,13 @@ mod rt {
     }
     Ok(())
   }
-
   pub(crate) fn normalize_wasi_guest_path(path: &str) -> String {
     let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
     if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
   }
   fn validate_log_level_directive(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if matches!(trimmed, "trace" | "debug" | "info" | "warn" | "error" | "silent") {
-      return Ok(trimmed.to_owned());
-    }
+    let false = matches!(trimmed, "trace" | "debug" | "info" | "warn" | "error" | "silent") else { return Ok(trimmed.to_owned()) };
     cordis_logger::LogLevelFilter::parse_strict(trimmed)?;
     Ok(if !trimmed.contains(',') && !trimmed.contains('=') { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() })
   }
@@ -1416,7 +1204,6 @@ mod rt {
     }
     Ok(())
   }
-
   pub fn parse_wasi_dir_spec(raw: &str) -> Result<WasmWasiPreopenDir, String> {
     ensure(!raw.trim().is_empty(), || "`--dir` cannot be empty".to_owned())?;
     ensure(!raw.contains('\0'), || "`--dir` cannot contain NUL bytes".to_owned())?;
@@ -1433,16 +1220,14 @@ mod rt {
       }
     };
     let (host, guest) = (host_raw.trim(), guest_raw.trim());
-    ensure(!host.is_empty(), || format!("invalid `--dir` `{raw}`: host path cannot be empty"))?;
-    ensure(!guest.is_empty(), || format!("invalid `--dir` `{raw}`: guest path cannot be empty"))?;
-    ensure(!host.split(['/', '\\']).any(|s| s == ".."), || format!("invalid `--dir` `{raw}`: host path cannot contain `..` segments"))?;
-    ensure(!guest.split(['/', '\\']).any(|s| s == ".."), || format!("invalid `--dir` `{raw}`: guest path cannot contain `..` segments"))?;
+    for (lbl, val) in [("host", host), ("guest", guest)] {
+      ensure(!val.is_empty(), || format!("invalid `--dir` `{raw}`: {lbl} path cannot be empty"))?;
+      ensure(!val.split(['/', '\\']).any(|s| s == ".."), || format!("invalid `--dir` `{raw}`: {lbl} path cannot contain `..` segments"))?;
+    }
     Ok(WasmWasiPreopenDir { host_path: host.to_owned(), guest_path: guest.to_owned(), mode })
   }
   fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
-    if let Some(&path) = p.pos.first().filter(|s| !s.is_empty()) {
-      c.path = path.to_owned();
-    }
+    p.pos.first().filter(|s| !s.is_empty()).into_iter().for_each(|&path| c.path = path.to_owned());
     (c.daemon.enabled, c.watch, c.allow_unsigned_wasm, c.allow_loopback_http) =
       (c.daemon.enabled | p.fl("daemon"), c.watch | p.fl("watch"), c.allow_unsigned_wasm | p.fl("allow-unsigned-wasm"), c.allow_loopback_http | p.fl("allow-loopback-http"));
     fn map_opt<T>(p: &Parsed<'_>, cmd: &str, flag: &str, cur: Option<T>, f: impl FnOnce(&str, &str) -> Result<T, CliError>) -> Result<Option<T>, CliError> {
@@ -1450,7 +1235,7 @@ mod rt {
     }
     c.log_level = map_opt(p, cmd, "log-level", c.log_level, |cmd, l| validate_log_level_directive(l).map_err(|e| syn(cmd, format!("invalid log level `{l}`: {e}"))))?;
     c.log_format = map_opt(p, cmd, "log-format", c.log_format, |cmd, f| {
-      crate::parse_enum(f, &[(OutputFormat::Pretty, &["pretty", "text"]), (OutputFormat::Json, &["json"])], "").map_err(|_| syn(cmd, format_invalid_choice("invalid log format", f, LF.values, "")))
+      parse_enum(f, &[(OutputFormat::Pretty, &["pretty", "text"]), (OutputFormat::Json, &["json"])], "").map_err(|_| syn(cmd, format_invalid_choice("invalid log format", f, LF.values, "")))
     })?;
     c.log_file = p.sopt("log-file").or(c.log_file);
     c.log_rotate = map_opt(p, cmd, "log-rotate", c.log_rotate, |cmd, r| validate_log_rotate_spec(r).map_err(|e| syn(cmd, e)))?;
@@ -1461,12 +1246,9 @@ mod rt {
     let trim_opt = |flag: &str, msg: &str| p.opt(flag).map(|raw| Some(raw.trim()).filter(|t| !t.is_empty()).map(str::to_owned).ok_or_else(|| syn(cmd, msg))).transpose();
     c.ledger_out = trim_opt("ledger-out", "`--ledger-out` requires a non-empty file path")?.or(c.ledger_out);
     c.wasm_profile = map_opt(p, cmd, "wasm-profile", c.wasm_profile, |cmd, pr| {
-      crate::parse_enum(
-        pr,
-        &[(WasmResourceProfile::Minimal, &["minimal", "strict"]), (WasmResourceProfile::Standard, &["standard", "balanced"]), (WasmResourceProfile::Polyglot, &["polyglot", "permissive"])],
-        "",
-      )
-      .map_err(|_| syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, "")))
+      const PROFS: &[(WasmResourceProfile, &[&str])] =
+        &[(WasmResourceProfile::Minimal, &["minimal", "strict"]), (WasmResourceProfile::Standard, &["standard", "balanced"]), (WasmResourceProfile::Polyglot, &["polyglot", "permissive"])];
+      parse_enum(pr, PROFS, "").map_err(|_| syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, "")))
     })?;
     c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
     c.wasm_manifests.extend(p.vals_iter("wasm-manifest").map(str::to_owned));

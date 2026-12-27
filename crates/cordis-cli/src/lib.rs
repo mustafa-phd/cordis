@@ -91,7 +91,6 @@ pub const MAX_HMR_RELOAD_PATHS: usize = 256;
 pub const MAX_HMR_RELOAD_PATH_LEN: usize = 4096;
 pub const MAX_HMR_SSE_SUBSCRIBERS: usize = 64;
 pub const MAX_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
-
 pub use cli::*;
 pub use completions::*;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -115,13 +114,8 @@ pub use {
   cordis_package_wasm::{is_forbidden_native_extension, is_wasm_path, wire::services::server::POSTCARD_CONTENT_TYPE},
   cordis_server::sse::SSE_CONTENT_TYPE,
 };
-
 pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
   ok.then_some(()).ok_or_else(err)
-}
-pub(crate) fn parse_enum<T: Copy>(raw: &str, table: &[(T, &[&str])], err_prefix: &str) -> Result<T, String> {
-  let t = raw.trim();
-  table.iter().find_map(|&(val, names)| names.iter().any(|n| t.eq_ignore_ascii_case(n)).then_some(val)).ok_or_else(|| format!("{err_prefix} \"{}\"", t.to_ascii_lowercase()))
 }
 #[cfg(all(any(feature = "runtime", feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
 pub(crate) async fn blocking<T: Send + 'static, E: Send + 'static>(f: impl FnOnce() -> Result<T, E> + Send + 'static, on_join: impl FnOnce(tokio::task::JoinError) -> E) -> Result<T, E> {
@@ -131,22 +125,5 @@ pub(crate) async fn blocking<T: Send + 'static, E: Send + 'static>(f: impl FnOnc
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn push_u64(out: &mut String, n: u64) {
   let mut buf = [0u8; 20];
-  if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_u64(n, &mut buf)) {
-    out.push_str(s);
-  }
-}
-#[inline]
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn push_i64(out: &mut String, n: i64) {
-  let mut buf = [0u8; 21];
-  if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut buf)) {
-    out.push_str(s);
-  }
-}
-#[inline]
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn push_all(out: &mut String, parts: &[&str]) {
-  for s in parts {
-    out.push_str(s);
-  }
+  std::str::from_utf8(cordis_integrity::ascii::fmt_u64(n, &mut buf)).into_iter().for_each(|s| out.push_str(s));
 }
