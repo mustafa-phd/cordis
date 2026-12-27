@@ -47,7 +47,7 @@ impl ProviderIndex {
     self.fibers.entry(fiber.id()).or_insert_with(|| Arc::downgrade(&fiber.inner));
   }
   pub(super) fn remove(&mut self, fiber_id: u64, service: &str) {
-    if self.by_service.get_mut(service).is_some_and(|b| {
+    let empty = self.by_service.get_mut(service).is_some_and(|b| {
       if b.get_mut(&fiber_id).is_some_and(|c| {
         *c -= 1;
         *c == 0
@@ -55,7 +55,8 @@ impl ProviderIndex {
         b.remove(&fiber_id);
       }
       b.is_empty()
-    }) {
+    });
+    if empty {
       self.by_service.remove(service);
     }
   }

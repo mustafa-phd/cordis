@@ -101,8 +101,7 @@ impl Inject {
     let (entry, mut was_req) = (InjectEntry { required, metadata }, false);
     match self.entries.binary_search_by(|(k, _)| k.as_str().cmp(name.as_str())) {
       Ok(idx) => {
-        was_req = self.entries[idx].1.required;
-        self.entries[idx].1 = entry;
+        was_req = std::mem::replace(&mut self.entries[idx].1, entry).required;
       }
       Err(idx) => self.entries.insert(idx, (name, entry)),
     }
@@ -131,11 +130,14 @@ impl Inject {
   pub(super) fn keys(&self) -> impl Iterator<Item = &str> {
     self.entries.iter().map(|(k, _)| k.as_str())
   }
+  fn names_by(&self, req: bool) -> impl Iterator<Item = &str> {
+    self.entries.iter().filter(move |(_, e)| e.required == req).map(|(k, _)| k.as_str())
+  }
   pub(super) fn required_names(&self) -> impl Iterator<Item = &str> {
-    self.entries.iter().filter(|(_, e)| e.required).map(|(k, _)| k.as_str())
+    self.names_by(true)
   }
   pub(super) fn optional_names(&self) -> impl Iterator<Item = &str> {
-    self.entries.iter().filter(|(_, e)| !e.required).map(|(k, _)| k.as_str())
+    self.names_by(false)
   }
   pub(super) fn get_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Option<M> {
     self.find(name)?.metadata.as_ref()?.downcast_ref::<M>().cloned()
@@ -145,23 +147,40 @@ impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |
 
 const ADM_CACHE_CAP: usize = 512;
 
-#[derive(Clone, Copy)]
-pub(super) enum AdmHit {
+#[derive(Clone)]
+pub(super) enum AdmResult<F> {
   Denied,
   None(bool),
   SelfFiber(bool),
+  Ancestor(F, bool),
 }
+type AdmCached = AdmResult<Weak<FiberInner>>;
+pub(super) type AdmResolution = AdmResult<Fiber>;
 
-#[derive(Clone)]
-enum AdmCached {
-  Hit(AdmHit),
-  Ancestor(Weak<FiberInner>, bool),
-}
 impl AdmCached {
   fn to_resolution(&self) -> Option<AdmResolution> {
+    Some(match self {
+      Self::Denied => AdmResolution::Denied,
+      Self::None(opt) => AdmResolution::None(*opt),
+      Self::SelfFiber(opt) => AdmResolution::SelfFiber(*opt),
+      Self::Ancestor(w, opt) => AdmResolution::Ancestor(Fiber { inner: w.upgrade()? }, *opt),
+    })
+  }
+}
+impl AdmResolution {
+  pub(super) fn as_ref<'a>(&'a self, self_fiber: &'a Fiber) -> Option<(Option<&'a Fiber>, bool)> {
     match self {
-      Self::Hit(h) => Some(AdmResolution::Hit(*h)),
-      Self::Ancestor(w, opt) => w.upgrade().map(|inner| AdmResolution::Ancestor(Fiber { inner }, *opt)),
+      Self::Denied => None,
+      Self::None(opt) => Some((None, *opt)),
+      Self::SelfFiber(opt) => Some((Some(self_fiber), *opt)),
+      Self::Ancestor(f, opt) => Some((Some(f), *opt)),
+    }
+  }
+  pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool) {
+    match self {
+      Self::None(_) => (fiber_id, struct_ep, svc_ep, false),
+      Self::SelfFiber(opt) => (fiber_id, struct_ep, svc_ep, !*opt),
+      _ => (u64::MAX, 0, 0, false),
     }
   }
 }
@@ -192,32 +211,10 @@ pub(super) fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(Str
   provide.iter().map(|n| (n.clone(), ctx.realm_id(n))).collect()
 }
 
-pub(super) enum AdmResolution {
-  Hit(AdmHit),
-  Ancestor(Fiber, bool),
-}
-impl AdmResolution {
-  pub(super) fn as_ref<'a>(&'a self, self_fiber: &'a Fiber) -> Option<(Option<&'a Fiber>, bool)> {
-    match self {
-      Self::Hit(AdmHit::Denied) => None,
-      Self::Hit(AdmHit::None(opt)) => Some((None, *opt)),
-      Self::Hit(AdmHit::SelfFiber(opt)) => Some((Some(self_fiber), *opt)),
-      Self::Ancestor(f, opt) => Some((Some(f), *opt)),
-    }
-  }
-  pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool) {
-    match self {
-      Self::Hit(AdmHit::None(_)) => (fiber_id, struct_ep, svc_ep, false),
-      Self::Hit(AdmHit::SelfFiber(opt)) => (fiber_id, struct_ep, svc_ep, !*opt),
-      _ => (u64::MAX, 0, 0, false),
-    }
-  }
-}
-
 #[inline]
 pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64, realm: RealmId, iso_ver: u64) -> AdmResolution {
   if ctx.is_root() {
-    return AdmResolution::Hit(AdmHit::None(false));
+    return AdmResolution::None(false);
   }
   let (fiber, (struct_ep, svc_ep)) = (ctx.fiber(), ctx.inner.root.adm_epochs(name_hash));
   if let Some(hit) = fiber.inner.adm_cache.load().as_ref().and_then(|c| c.get(struct_ep, svc_ep, name, realm, iso_ver)).and_then(AdmCached::to_resolution) {
@@ -227,12 +224,12 @@ pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64
 }
 #[cold]
 fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, realm: RealmId, iso_ver: u64, struct_ep: u64, svc_ep: u64) -> AdmResolution {
-  let (prefix, mut cur, mut res) = (name.split_once('.').map(|(p, _)| p), Some(ctx), AdmResolution::Hit(AdmHit::Denied));
+  let (prefix, mut cur, mut res) = (name.split_once('.').map(|(p, _)| p), Some(ctx), AdmResolution::Denied);
   while let Some(cur_ctx) = cur.filter(|c| c.realm_and_version(name).1 == iso_ver) {
     let f = cur_ctx.fiber();
     let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
     let d = read(&f.inner.data);
-    let adm_for = |opt: bool| if f.id() == fiber.id() { AdmResolution::Hit(AdmHit::SelfFiber(opt)) } else { AdmResolution::Ancestor(f.clone(), opt) };
+    let adm_for = |opt: bool| if f.id() == fiber.id() { AdmResolution::SelfFiber(opt) } else { AdmResolution::Ancestor(f.clone(), opt) };
     if d.provisions.contains(name, realm) {
       res = adm_for(false);
       break;
@@ -245,8 +242,10 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, realm: Realm
     cur = (!f.is_root() && check_inject).then(|| f.inner.parent.as_ref()).flatten();
   }
   let stored = match &res {
-    AdmResolution::Hit(h) => AdmCached::Hit(*h),
-    AdmResolution::Ancestor(af, opt) => AdmCached::Ancestor(Arc::downgrade(&af.inner), *opt),
+    AdmResolution::Denied => AdmCached::Denied,
+    AdmResolution::None(o) => AdmCached::None(*o),
+    AdmResolution::SelfFiber(o) => AdmCached::SelfFiber(*o),
+    AdmResolution::Ancestor(af, o) => AdmCached::Ancestor(Arc::downgrade(&af.inner), *o),
   };
   fiber.inner.adm_cache.rcu(|cur| {
     let mut next = match cur.as_deref() {
