@@ -10,42 +10,38 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::{collections::HashMap, fmt, hash::Hash};
 use url::Url;
 
+#[inline]
+fn encode_basic_auth_bytes(raw: &[u8]) -> String {
+  let mut out = String::with_capacity(6 + raw.len().div_ceil(3) * 4);
+  out.push_str("Basic ");
+  BASE64_STANDARD.encode_string(raw, &mut out);
+  out
+}
 pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
   let raw_len = user.len() + 1 + pass.len();
-  let mut out = String::with_capacity(6 + raw_len.div_ceil(3) * 4);
-  out.push_str("Basic ");
   if raw_len <= 256 {
     let mut stack = [0u8; 256];
     stack[..user.len()].copy_from_slice(user.as_bytes());
     stack[user.len()] = b':';
     stack[user.len() + 1..raw_len].copy_from_slice(pass.as_bytes());
-    BASE64_STANDARD.encode_string(&stack[..raw_len], &mut out);
+    encode_basic_auth_bytes(&stack[..raw_len])
   } else {
-    BASE64_STANDARD.encode_string(format!("{user}:{pass}").as_bytes(), &mut out);
+    encode_basic_auth_bytes(format!("{user}:{pass}").as_bytes())
   }
-  out
 }
 #[inline]
-fn decode_proxy_auth(raw_u: &str, raw_p: Option<&str>) -> Result<(String, [u8; 32]), HttpError> {
+fn decode_proxy_auth(raw_u: &str, raw_p: Option<&str>) -> Result<String, HttpError> {
   let err = |w, e| HttpError::config_error(format!("invalid proxy {w} encoding: {e}"));
-  let p_str = raw_p.unwrap_or("");
-  let auth = if raw_u.len() + 1 + p_str.len() <= 256 {
+  if raw_u.len() + 1 + raw_p.map_or(0, str::len) <= 256 {
     let mut stack = [0u8; 256];
     let u_len = decode_percent_strict_into(raw_u, &mut stack).map_err(|e| err("username", e))?;
     stack[u_len] = b':';
-    let p_len = if p_str.is_empty() { 0 } else { decode_percent_strict_into(p_str, &mut stack[u_len + 1..]).map_err(|e| err("password", e))? };
-    let total = u_len + 1 + p_len;
-    let mut out = String::with_capacity(6 + total.div_ceil(3) * 4);
-    out.push_str("Basic ");
-    BASE64_STANDARD.encode_string(&stack[..total], &mut out);
-    out
-  } else {
-    let user = decode_percent_strict_cow(raw_u).map_err(|e| err("username", e))?;
-    let pass = raw_p.map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| err("password", e)))?;
-    encode_basic_auth(&user, &pass)
-  };
-  let dig = *cordis_integrity::blake3_hash(auth.as_bytes()).as_bytes();
-  Ok((auth, dig))
+    let p_len = raw_p.filter(|p| !p.is_empty()).map_or(Ok(0), |p| decode_percent_strict_into(p, &mut stack[u_len + 1..]).map_err(|e| err("password", e)))?;
+    return Ok(encode_basic_auth_bytes(&stack[..u_len + 1 + p_len]));
+  }
+  let user = decode_percent_strict_cow(raw_u).map_err(|e| err("username", e))?;
+  let pass = raw_p.map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| err("password", e)))?;
+  Ok(encode_basic_auth(&user, &pass))
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProxy {
@@ -54,7 +50,6 @@ pub struct ResolvedProxy {
   pub port: u16,
   pub authorization: Option<String>,
   pub sanitized_url: String,
-  auth_digest: Option<[u8; 32]>,
 }
 impl fmt::Debug for ResolvedProxy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -87,22 +82,22 @@ impl ResolvedProxy {
     };
     let hb = host.as_bytes();
     bail_if!(hb.is_empty() || hb[0].is_ascii_digit() || hb[0] == b'.' || hb[hb.len() - 1] == b'.' || !hb.iter().all(|&b| LOWER_HOST_BYTE[b as usize]), None);
-    let (authorization, auth_digest) = match userinfo.filter(|ui| !ui.is_empty()) {
+    let authorization = match userinfo.filter(|ui| !ui.is_empty()) {
       Some(ui) => {
         let (raw_u, raw_p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
         match decode_proxy_auth(raw_u, raw_p) {
-          Ok((a, d)) => (Some(a), Some(d)),
+          Ok(a) => Some(a),
           Err(e) => return Some(Err(e)),
         }
       }
-      None => (None, None),
+      None => None,
     };
     let eff_port = port.unwrap_or(default_port);
     let mut sanitized_url = String::with_capacity(prefix_len + hostport.len() + 1);
     sanitized_url.push_str(&raw[..prefix_len]);
     sanitized_url.push_str(if eff_port == default_port { host } else { hostport });
     sanitized_url.push('/');
-    Some(Ok(Self { is_https, host: host.to_owned(), port: eff_port, authorization, sanitized_url, auth_digest }))
+    Some(Ok(Self { is_https, host: host.to_owned(), port: eff_port, authorization, sanitized_url }))
   }
   pub fn from_url(raw: &str) -> Result<Self, HttpError> {
     let trimmed = crate::trim_ascii_fast(raw);
@@ -116,13 +111,12 @@ impl ResolvedProxy {
       s => return Err(HttpError::config_error(format!("unsupported proxy scheme '{s}' (only http and https are supported)"))),
     };
     let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
-    let (authorization, auth_digest) =
-      if !parsed.username().is_empty() || parsed.password().is_some() { decode_proxy_auth(parsed.username(), parsed.password()).map(|(a, d)| (Some(a), Some(d)))? } else { (None, None) };
+    let authorization = if !parsed.username().is_empty() || parsed.password().is_some() { Some(decode_proxy_auth(parsed.username(), parsed.password())?) } else { None };
     let (host, port, sanitized_url) = (normalize_hostname(raw_host), parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }), sanitize_parsed_url(&parsed));
-    Ok(Self { is_https, host, port, authorization, sanitized_url, auth_digest })
+    Ok(Self { is_https, host, port, authorization, sanitized_url })
   }
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
-    self.auth_digest
+    self.authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes())
   }
 }
 
