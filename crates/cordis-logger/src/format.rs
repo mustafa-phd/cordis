@@ -224,11 +224,16 @@ fn write_val<const JSON: bool>(out: &mut Vec<u8>, v: &LogValue) -> Result<(), St
           return Ok(());
         }
       }
-      #[cfg(feature = "json")]
-      if f.is_finite() && (JSON || (1e-4..1e15).contains(&abs)) {
-        return serde::Serializer::serialize_f64(&mut serde_json::Serializer::new(&mut *out), *f).map_err(|e| e.to_string());
-      }
-      let _ = std::io::Write::write_fmt(out, format_args!("{f}"));
+      let _ = if f.is_finite() && !(1e-4..1e15).contains(&abs) {
+        std::io::Write::write_fmt(out, format_args!("{f:e}"))
+      } else {
+        let start = out.len();
+        let res = std::io::Write::write_fmt(out, format_args!("{f}"));
+        if JSON && f.is_finite() && !out[start..].contains(&b'.') {
+          out.extend_from_slice(b".0");
+        }
+        res
+      };
     }
     LogValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
     LogValue::Null => out.extend_from_slice(b"null"),

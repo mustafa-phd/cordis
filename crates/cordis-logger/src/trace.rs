@@ -12,6 +12,8 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 
+use cordis_integrity::HEX_LOWER;
+
 use crate::message::{LogValue, MergedLayersIter, approx_entries_bytes};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::message::{MAX_TLS_POOL_BINDING_BYTES, MAX_TLS_POOL_BINDING_ENTRIES};
@@ -37,13 +39,29 @@ fn next_nonzero_u64() -> u64 {
   x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
   (x ^ (x >> 31)).max(1)
 }
-macro_rules! impl_accessors {
-  (const fn => $($m:ident($($p:ident: $pt:ty),*) -> $t:ty: $e:expr);+ $(;)?) => { $(pub const fn $m($($p: $pt),*) -> $t { $e })+ };
-  (fn => $($m:ident($($p:ident: $pt:ty),*) -> $t:ty: $e:expr);+ $(;)?) => { $(pub fn $m($($p: $pt),*) -> $t { $e })+ };
-  (fields $f:ident => $($m:ident($($p:ident: $pt:ty),*): $e:expr);+ $(;)?) => { $(pub fn $m<K: Into<String>>($($p: $pt,)* $f: impl IntoIterator<Item = (K, LogValue)>) -> Self { $e })+ };
-  (const $self:ident => $($m:ident -> $t:ty: $e:expr);+ $(;)?) => { $(pub const fn $m(&$self) -> $t { $e })+ };
-  ($self:ident => $($m:ident($($p:ident: $pt:ty),*) -> $t:ty: $e:expr);+ $(;)?) => { $(pub fn $m(&$self, $($p: $pt),*) -> $t { $e })+ };
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+  match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    _ => None,
+  }
 }
+
+const fn decode_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+  match (decode_hex_nibble(hi), decode_hex_nibble(lo)) {
+    (Some(h), Some(l)) => Some((h << 4) | l),
+    _ => None,
+  }
+}
+
+fn decode_hex_bytes<const N: usize>(src: &[u8]) -> Option<[u8; N]> {
+  let mut out = [0u8; N];
+  for (i, slot) in out.iter_mut().enumerate() {
+    *slot = decode_hex_byte(src[i * 2], src[i * 2 + 1])?;
+  }
+  Some(out)
+}
+
 /// Compact W3C / OpenTelemetry trace context carried on log records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SpanContext {
@@ -53,11 +71,63 @@ pub struct SpanContext {
 }
 impl SpanContext {
   const EMPTY: Self = Self { trace_id: [0; 16], span_id: [0; 8], trace_flags: 0 };
-  impl_accessors!(const fn => new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self: Self { trace_id, span_id, trace_flags });
-  impl_accessors!(fn =>
-    generate() -> Self: Self { trace_id: ((u128::from(next_nonzero_u64()) << 64) | u128::from(next_nonzero_u64())).to_be_bytes(), span_id: next_nonzero_u64().to_be_bytes(), trace_flags: TRACE_FLAG_SAMPLED };
-    current() -> Option<Self>: CURRENT_SPAN.try_with(|s| (s.state.get() != 0).then(|| s.ctx.get())).ok().flatten();
-  );
+
+  pub const fn new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self {
+    Self { trace_id, span_id, trace_flags }
+  }
+
+  pub fn generate() -> Self {
+    Self { trace_id: ((u128::from(next_nonzero_u64()) << 64) | u128::from(next_nonzero_u64())).to_be_bytes(), span_id: next_nonzero_u64().to_be_bytes(), trace_flags: TRACE_FLAG_SAMPLED }
+  }
+
+  pub fn current() -> Option<Self> {
+    CURRENT_SPAN.try_with(|s| (s.state.get() != 0).then(|| s.ctx.get())).ok().flatten()
+  }
+
+  pub fn from_traceparent(header: &str) -> Option<Self> {
+    let bytes = header.trim_matches([' ', '\t']).as_bytes();
+    if bytes.len() < 55 || bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' {
+      return None;
+    }
+    let version = decode_hex_byte(bytes[0], bytes[1])?;
+    if version == 0xff {
+      return None;
+    }
+    if version == 0x00 {
+      if bytes.len() != 55 {
+        return None;
+      }
+    } else if bytes.len() != 55 && (bytes.len() <= 56 || bytes[55] != b'-') {
+      return None;
+    }
+    let trace_id = decode_hex_bytes::<16>(&bytes[3..35])?;
+    let span_id = decode_hex_bytes::<8>(&bytes[36..52])?;
+    let trace_flags = decode_hex_byte(bytes[53], bytes[54])?;
+    let ctx = Self { trace_id, span_id, trace_flags };
+    ctx.is_valid().then_some(ctx)
+  }
+
+  pub fn to_traceparent(&self) -> Option<String> {
+    if !self.is_valid() {
+      return None;
+    }
+    let mut out = String::with_capacity(55);
+    out.push_str("00-");
+    for &b in &self.trace_id {
+      out.push(HEX_LOWER[(b >> 4) as usize] as char);
+      out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+    }
+    out.push('-');
+    for &b in &self.span_id {
+      out.push(HEX_LOWER[(b >> 4) as usize] as char);
+      out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+    }
+    out.push('-');
+    out.push(HEX_LOWER[(self.trace_flags >> 4) as usize] as char);
+    out.push(HEX_LOWER[(self.trace_flags & 0x0f) as usize] as char);
+    Some(out)
+  }
+
   pub fn child(&self) -> Self {
     if !self.is_valid() {
       return Self::generate();
@@ -65,13 +135,26 @@ impl SpanContext {
     let sid = next_nonzero_u64().to_be_bytes();
     Self { trace_id: self.trace_id, span_id: if sid == self.span_id { next_nonzero_u64().to_be_bytes() } else { sid }, trace_flags: self.trace_flags }
   }
-  impl_accessors!(const self =>
-    trace_id -> [u8; 16]: self.trace_id;
-    span_id -> [u8; 8]: self.span_id;
-    trace_flags -> u8: self.trace_flags;
-    is_valid -> bool: u128::from_ne_bytes(self.trace_id) != 0 && u64::from_ne_bytes(self.span_id) != 0;
-    is_sampled -> bool: (self.trace_flags & TRACE_FLAG_SAMPLED) != 0;
-  );
+
+  pub const fn trace_id(&self) -> [u8; 16] {
+    self.trace_id
+  }
+
+  pub const fn span_id(&self) -> [u8; 8] {
+    self.span_id
+  }
+
+  pub const fn trace_flags(&self) -> u8 {
+    self.trace_flags
+  }
+
+  pub const fn is_valid(&self) -> bool {
+    u128::from_ne_bytes(self.trace_id) != 0 && u64::from_ne_bytes(self.span_id) != 0
+  }
+
+  pub const fn is_sampled(&self) -> bool {
+    (self.trace_flags & TRACE_FLAG_SAMPLED) != 0
+  }
 }
 pub(crate) type SpanFieldsArc = Arc<SpanFieldNode>;
 #[derive(Debug)]
@@ -116,22 +199,43 @@ pub struct SpanFields<'a> {
   node: Option<&'a SpanFieldNode>,
 }
 impl<'a> SpanFields<'a> {
-  impl_accessors!(self =>
-    is_empty() -> bool: self.node.is_none();
-    len() -> usize: self.node.map_or(0, |n| n.single_entries().map_or_else(|| n.iter().count(), |e| e.len()));
-    iter() -> SpanFieldsIter<'a>: self.node.map_or(SpanFieldsIter::from_layers([&[]; MAX_SPAN_CHAIN_DEPTH], 0), SpanFieldNode::iter);
-    get(key: &str) -> Option<&'a LogValue>: self.node.and_then(|n| n.get(key));
-  );
+  pub fn is_empty(&self) -> bool {
+    self.node.is_none()
+  }
+
+  pub fn len(&self) -> usize {
+    self.node.map_or(0, |n| n.single_entries().map_or_else(|| n.iter().count(), |e| e.len()))
+  }
+
+  pub fn iter(&self) -> SpanFieldsIter<'a> {
+    self.node.map_or(SpanFieldsIter::from_layers([&[]; MAX_SPAN_CHAIN_DEPTH], 0), SpanFieldNode::iter)
+  }
+
+  pub fn get(&self, key: &str) -> Option<&'a LogValue> {
+    self.node.and_then(|n| n.get(key))
+  }
 }
 impl fmt::Debug for SpanFields<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_map().entries(self.iter()).finish()
   }
 }
-macro_rules! impl_span_fields_into_iter {
-  ($($t:ty),+) => { $(impl<'a> IntoIterator for $t { type Item = (&'a str, &'a LogValue); type IntoIter = SpanFieldsIter<'a>; fn into_iter(self) -> Self::IntoIter { self.iter() } })+ };
+impl<'a> IntoIterator for SpanFields<'a> {
+  type Item = (&'a str, &'a LogValue);
+  type IntoIter = SpanFieldsIter<'a>;
+
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
 }
-impl_span_fields_into_iter!(SpanFields<'a>, &SpanFields<'a>);
+impl<'a> IntoIterator for &SpanFields<'a> {
+  type Item = (&'a str, &'a LogValue);
+  type IntoIter = SpanFieldsIter<'a>;
+
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
 pub type SpanFieldsIter<'a> = MergedLayersIter<'a, MAX_SPAN_CHAIN_DEPTH>;
 #[derive(Debug, PartialEq)]
 pub(crate) struct SpanMeta {
@@ -240,40 +344,104 @@ impl Span {
   fn meta_fields(&self) -> Option<&SpanFieldsArc> {
     self.meta.as_deref().and_then(|m| m.fields.as_ref())
   }
-  impl_accessors!(const fn =>
-    from_context(context: SpanContext) -> Self: Self { context, meta: None };
-    new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self: Self::from_context(SpanContext::new(trace_id, span_id, trace_flags));
-  );
-  impl_accessors!(fn =>
-    root() -> Self: Self::from_context(SpanContext::generate());
-    named(name: impl Into<Arc<str>>) -> Self: Self::with_meta(SpanContext::generate(), name, None);
-    current_or_root() -> Self: Self::current().map_or_else(Self::root, |s| s.child());
-    current_or_root_named(name: impl Into<Arc<str>>) -> Self: if let Some(s) = Self::current() { s.child_named(name) } else { Self::named(name) };
-    current() -> Option<Self>: CURRENT_SPAN.try_with(|s| (s.state.get(), s.ctx.get())).ok().and_then(|(st, context)| (st != 0).then(|| Self { context, meta: (st == 2).then(|| CURRENT_SPAN_META.try_with(|m| m.take().inspect(|c| m.set(Some(Arc::clone(c))))).ok().flatten()).flatten() }));
-  );
-  impl_accessors!(fields fields =>
-    named_with_fields(name: impl Into<Arc<str>>): Self::with_meta(SpanContext::generate(), name, build_span_fields(None, fields));
-    from_context_named(context: SpanContext, name: impl Into<Arc<str>>): Self::with_meta(context, name, build_span_fields(None, fields));
-    current_or_root_named_with_fields(name: impl Into<Arc<str>>): if let Some(s) = Self::current() { s.child_named_with_fields(name, fields) } else { Self::named_with_fields(name, fields) };
-  );
+  pub const fn from_context(context: SpanContext) -> Self {
+    Self { context, meta: None }
+  }
+
+  pub const fn new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self {
+    Self::from_context(SpanContext::new(trace_id, span_id, trace_flags))
+  }
+
+  pub fn from_traceparent(header: &str) -> Option<Self> {
+    Some(Self::from_context(SpanContext::from_traceparent(header)?.child()))
+  }
+
+  pub fn to_traceparent(&self) -> Option<String> {
+    self.context.to_traceparent()
+  }
+
+  pub fn root() -> Self {
+    Self::from_context(SpanContext::generate())
+  }
+
+  pub fn named(name: impl Into<Arc<str>>) -> Self {
+    Self::with_meta(SpanContext::generate(), name, None)
+  }
+
+  pub fn current_or_root() -> Self {
+    Self::current().map_or_else(Self::root, |s| s.child())
+  }
+
+  pub fn current_or_root_named(name: impl Into<Arc<str>>) -> Self {
+    if let Some(s) = Self::current() { s.child_named(name) } else { Self::named(name) }
+  }
+
+  pub fn current() -> Option<Self> {
+    CURRENT_SPAN
+      .try_with(|s| (s.state.get(), s.ctx.get()))
+      .ok()
+      .and_then(|(st, context)| (st != 0).then(|| Self { context, meta: (st == 2).then(|| CURRENT_SPAN_META.try_with(|m| m.take().inspect(|c| m.set(Some(Arc::clone(c))))).ok().flatten()).flatten() }))
+  }
+
+  pub fn named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
+    Self::with_meta(SpanContext::generate(), name, build_span_fields(None, fields))
+  }
+
+  pub fn from_context_named<K: Into<String>>(context: SpanContext, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
+    Self::with_meta(context, name, build_span_fields(None, fields))
+  }
+
+  pub fn current_or_root_named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
+    if let Some(s) = Self::current() { s.child_named_with_fields(name, fields) } else { Self::named_with_fields(name, fields) }
+  }
+
   pub fn child_named_with_fields<K: Into<String>>(&self, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     Self::with_meta(self.context.child(), name, build_span_fields(self.context.is_valid().then(|| self.meta_fields()).flatten(), fields))
   }
-  impl_accessors!(const self =>
-    context -> SpanContext: self.context;
-    trace_id -> [u8; 16]: self.context.trace_id;
-    span_id -> [u8; 8]: self.context.span_id;
-    trace_flags -> u8: self.context.trace_flags;
-  );
-  impl_accessors!(self =>
-    child() -> Self: Self { context: self.context.child(), meta: self.context.is_valid().then(|| self.meta.clone()).flatten() };
-    child_named(name: impl Into<Arc<str>>) -> Self: Self::with_meta(self.context.child(), name, self.context.is_valid().then(|| self.meta_fields().cloned()).flatten());
-    name() -> Option<&str>: self.meta.as_deref().map(|m| m.name.as_ref());
-    fields() -> SpanFields<'_>: SpanFields { node: self.meta_fields().map(Arc::as_ref) };
-    field(key: &str) -> Option<&LogValue>: self.meta_fields().and_then(|n| n.get(key));
-    fields_strong_count() -> usize: self.meta_fields().map_or(0, Arc::strong_count);
-    fields_chain_depth() -> usize: self.meta_fields().map_or(0, |n| usize::from(n.depth));
-  );
+
+  pub const fn context(&self) -> SpanContext {
+    self.context
+  }
+
+  pub const fn trace_id(&self) -> [u8; 16] {
+    self.context.trace_id
+  }
+
+  pub const fn span_id(&self) -> [u8; 8] {
+    self.context.span_id
+  }
+
+  pub const fn trace_flags(&self) -> u8 {
+    self.context.trace_flags
+  }
+
+  pub fn child(&self) -> Self {
+    Self { context: self.context.child(), meta: self.context.is_valid().then(|| self.meta.clone()).flatten() }
+  }
+
+  pub fn child_named(&self, name: impl Into<Arc<str>>) -> Self {
+    Self::with_meta(self.context.child(), name, self.context.is_valid().then(|| self.meta_fields().cloned()).flatten())
+  }
+
+  pub fn name(&self) -> Option<&str> {
+    self.meta.as_deref().map(|m| m.name.as_ref())
+  }
+
+  pub fn fields(&self) -> SpanFields<'_> {
+    SpanFields { node: self.meta_fields().map(Arc::as_ref) }
+  }
+
+  pub fn field(&self, key: &str) -> Option<&LogValue> {
+    self.meta_fields().and_then(|n| n.get(key))
+  }
+
+  pub fn fields_strong_count(&self) -> usize {
+    self.meta_fields().map_or(0, Arc::strong_count)
+  }
+
+  pub fn fields_chain_depth(&self) -> usize {
+    self.meta_fields().map_or(0, |n| usize::from(n.depth))
+  }
   #[inline(always)]
   pub fn enter(&self) -> SpanGuard {
     if !self.context.is_valid() {
@@ -295,7 +463,14 @@ pub struct Instrumented<F> {
   span: Span,
 }
 impl<F> Instrumented<F> {
-  impl_accessors!(self => span() -> Span: self.span.clone(); inner() -> &F: &self.inner);
+  pub fn span(&self) -> Span {
+    self.span.clone()
+  }
+
+  pub fn inner(&self) -> &F {
+    &self.inner
+  }
+
   pub fn into_inner(self) -> Pin<Box<F>> {
     self.inner
   }

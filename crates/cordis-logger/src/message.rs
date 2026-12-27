@@ -20,11 +20,18 @@ pub enum LogValue {
   Object(BTreeMap<String, LogValue>),
 }
 const _: () = assert!(std::mem::size_of::<LogValue>() <= 32);
-macro_rules! impl_val_as {
-  ($($m:ident -> $r:ty: $v:ident),+ $(,)?) => { $(pub fn $m(&self) -> Option<$r> { if let Self::$v(x) = self { Some(x) } else { None } })+ };
-}
 impl LogValue {
-  impl_val_as!(as_str -> &str: String, as_array -> &[LogValue]: Array, as_object -> &BTreeMap<String, LogValue>: Object);
+  pub fn as_str(&self) -> Option<&str> {
+    if let Self::String(x) = self { Some(x) } else { None }
+  }
+
+  pub fn as_array(&self) -> Option<&[LogValue]> {
+    if let Self::Array(x) = self { Some(x) } else { None }
+  }
+
+  pub fn as_object(&self) -> Option<&BTreeMap<String, LogValue>> {
+    if let Self::Object(x) = self { Some(x) } else { None }
+  }
   fn fmt_bounded(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
     match self {
       Self::String(s) => f.write_str(s),
@@ -54,8 +61,24 @@ impl fmt::Display for LogValue {
   }
 }
 macro_rules! impl_log_value_from {
-  ($v:ident: $($t:ty),+) => { $(impl From<$t> for LogValue { fn from(x: $t) -> Self { Self::$v(x.into()) } })+ };
-  ($v:ident as $to:ty: $($t:ty),+) => { $(impl From<$t> for LogValue { fn from(x: $t) -> Self { Self::$v(x as $to) } })+ };
+  ($v:ident: $($t:ty),+) => {
+    $(
+      impl From<$t> for LogValue {
+        fn from(x: $t) -> Self {
+          Self::$v(x.into())
+        }
+      }
+    )+
+  };
+  ($v:ident as $to:ty: $($t:ty),+) => {
+    $(
+      impl From<$t> for LogValue {
+        fn from(x: $t) -> Self {
+          Self::$v(x as $to)
+        }
+      }
+    )+
+  };
 }
 impl_log_value_from!(String: String, &str);
 impl_log_value_from!(Int: i8, i16, i32, i64);
@@ -64,14 +87,24 @@ impl_log_value_from!(Uint: u8, u16, u32, u64);
 impl_log_value_from!(Uint as u64: usize);
 impl_log_value_from!(Float: f32, f64);
 impl_log_value_from!(Bool: bool);
-macro_rules! impl_generic_from {
-  ($($t:ty => |$x:ident| $body:expr);+ $(;)?) => { $(impl<T: Into<LogValue>> From<$t> for LogValue { fn from($x: $t) -> Self { $body } })+ };
+
+impl<T: Into<LogValue>> From<Option<T>> for LogValue {
+  fn from(v: Option<T>) -> Self {
+    v.map_or(Self::Null, Into::into)
+  }
 }
-impl_generic_from!(
-  Option<T> => |v| v.map_or(Self::Null, Into::into);
-  Vec<T> => |v| Self::Array(v.into_iter().map(Into::into).collect());
-  BTreeMap<String, T> => |m| Self::Object(m.into_iter().map(|(k, v)| (k, v.into())).collect());
-);
+
+impl<T: Into<LogValue>> From<Vec<T>> for LogValue {
+  fn from(v: Vec<T>) -> Self {
+    Self::Array(v.into_iter().map(Into::into).collect())
+  }
+}
+
+impl<T: Into<LogValue>> From<BTreeMap<String, T>> for LogValue {
+  fn from(m: BTreeMap<String, T>) -> Self {
+    Self::Object(m.into_iter().map(|(k, v)| (k, v.into())).collect())
+  }
+}
 pub const MAX_TLS_POOL_BINDING_ENTRIES: usize = 16;
 pub const MAX_TLS_POOL_BINDING_BYTES: usize = 4096;
 fn approx_log_value_bytes(v: &LogValue, depth: usize) -> usize {
@@ -203,21 +236,65 @@ impl<'a, const N: usize> Iterator for MergedLayersIter<'a, N> {
   }
 }
 pub type BindingsIter<'a> = MergedLayersIter<'a, MAX_ITER_LAYERS>;
-macro_rules! impl_bindings_traits {
-  ($($item:item)+) => { $($item)+ };
+impl<'a> IntoIterator for &'a Bindings {
+  type Item = (&'a str, &'a LogValue);
+  type IntoIter = BindingsIter<'a>;
+
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
 }
-impl_bindings_traits!(
-  impl<'a> IntoIterator for &'a Bindings { type Item = (&'a str, &'a LogValue); type IntoIter = BindingsIter<'a>; fn into_iter(self) -> Self::IntoIter { self.iter() } }
-  impl PartialEq for Bindings { fn eq(&self, other: &Self) -> bool { (self.is_empty() && other.is_empty()) || (self.len() == other.len() && match (self.single_slice(), other.single_slice()) { (Some(a), Some(b)) => std::ptr::eq(a, b) || a == b, _ => self.iter().eq(other.iter()) }) } }
-  impl From<BTreeMap<String, LogValue>> for Bindings { fn from(map: BTreeMap<String, LogValue>) -> Self { Self::from_flat(map.into_iter().collect()) } }
-  impl From<Arc<BTreeMap<String, LogValue>>> for Bindings { fn from(parent: Arc<BTreeMap<String, LogValue>>) -> Self { Self::from_parent(parent) } }
-  impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings { fn from_iter<T: IntoIterator<Item = (K, LogValue)>>(iter: T) -> Self { Self::from(iter.into_iter().map(|(k, v)| (k.into(), v)).collect::<BTreeMap<_, _>>()) } }
-  impl<'de> Deserialize<'de> for Bindings { fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { BTreeMap::<String, LogValue>::deserialize(d).map(Self::from) } }
-  fn ser_arc_str<S: serde::Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::Error> { ser.serialize_str(s) }
-  fn de_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Arc<str>, D::Error> { String::deserialize(de).map(Arc::from) }
-  fn ser_opt_arc_str<S: serde::Serializer>(s: &Option<Arc<str>>, ser: S) -> Result<S::Ok, S::Error> { s.as_deref().serialize(ser) }
-  fn de_opt_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Arc<str>>, D::Error> { Option::<String>::deserialize(de).map(|opt| opt.map(Arc::from)) }
-);
+
+impl PartialEq for Bindings {
+  fn eq(&self, other: &Self) -> bool {
+    (self.is_empty() && other.is_empty())
+      || (self.len() == other.len()
+        && match (self.single_slice(), other.single_slice()) {
+          (Some(a), Some(b)) => std::ptr::eq(a, b) || a == b,
+          _ => self.iter().eq(other.iter()),
+        })
+  }
+}
+
+impl From<BTreeMap<String, LogValue>> for Bindings {
+  fn from(map: BTreeMap<String, LogValue>) -> Self {
+    Self::from_flat(map.into_iter().collect())
+  }
+}
+
+impl From<Arc<BTreeMap<String, LogValue>>> for Bindings {
+  fn from(parent: Arc<BTreeMap<String, LogValue>>) -> Self {
+    Self::from_parent(parent)
+  }
+}
+
+impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings {
+  fn from_iter<T: IntoIterator<Item = (K, LogValue)>>(iter: T) -> Self {
+    Self::from(iter.into_iter().map(|(k, v)| (k.into(), v)).collect::<BTreeMap<_, _>>())
+  }
+}
+
+impl<'de> Deserialize<'de> for Bindings {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    BTreeMap::<String, LogValue>::deserialize(d).map(Self::from)
+  }
+}
+
+fn ser_arc_str<S: serde::Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::Error> {
+  ser.serialize_str(s)
+}
+
+fn de_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Arc<str>, D::Error> {
+  String::deserialize(de).map(Arc::from)
+}
+
+fn ser_opt_arc_str<S: serde::Serializer>(s: &Option<Arc<str>>, ser: S) -> Result<S::Ok, S::Error> {
+  s.as_deref().serialize(ser)
+}
+
+fn de_opt_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Arc<str>>, D::Error> {
+  Option::<String>::deserialize(de).map(|opt| opt.map(Arc::from))
+}
 impl Serialize for Bindings {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

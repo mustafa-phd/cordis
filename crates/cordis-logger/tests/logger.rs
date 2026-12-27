@@ -4694,3 +4694,116 @@ fn dispatch_single_exporter_with_zero_buffer_capacity() {
   assert_eq!(msg_texts(&target_exp.snapshot()), vec!["dbg-t1", "other-err-t1", "dbg-t2", "other-err-t2", "exp-only-dbg", "kept-err"]);
   assert!(svc.history().is_empty());
 }
+
+#[test]
+fn traceparent_parse_format_and_span_propagation() {
+  let valid_v00 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  let parsed = SpanContext::from_traceparent(valid_v00).expect("valid v00 traceparent");
+  assert_eq!(parsed.trace_id(), [0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36]);
+  assert_eq!(parsed.span_id(), [0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7]);
+  assert_eq!(parsed.trace_flags(), 0x01);
+  assert!(parsed.is_valid());
+  assert!(parsed.is_sampled());
+  assert_eq!(parsed.to_traceparent().as_deref(), Some(valid_v00));
+
+  // ASCII space and tab trimming, plus unsampled / high trace_flags round-trip.
+  let unsampled = SpanContext::from_traceparent(" \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\t ").expect("trimmed traceparent");
+  assert!(!unsampled.is_sampled());
+  assert_eq!(unsampled.to_traceparent().as_deref(), Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"));
+  let custom_flags = SpanContext::from_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-fe").expect("custom flags");
+  assert_eq!(custom_flags.trace_flags(), 0xfe);
+  assert_eq!(custom_flags.to_traceparent().as_deref(), Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-fe"));
+
+  // Future versions 01..=fe: exact 55 bytes and non-empty `-<ext>` tail both accepted; emitted as v00.
+  for hdr in
+    ["01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext", "fe-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra-fields"]
+  {
+    let ctx = SpanContext::from_traceparent(hdr).expect("valid future version");
+    assert_eq!(ctx, parsed);
+    assert_eq!(ctx.to_traceparent().as_deref(), Some(valid_v00));
+  }
+
+  // Invalid inputs rejected per W3C Trace Context Level 1.
+  for bad in [
+    "", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext",
+    "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",
+    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01extra", "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F",
+    "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7_01", "\n00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
+  ] {
+    assert_eq!(SpanContext::from_traceparent(bad), None, "expected rejection for {bad:?}");
+    assert!(Span::from_traceparent(bad).is_none(), "expected Span rejection for {bad:?}");
+  }
+
+  // Invalid SpanContext / Span formatting returns None.
+  assert_eq!(SpanContext::new([0; 16], [1; 8], 1).to_traceparent(), None);
+  assert_eq!(SpanContext::new([1; 16], [0; 8], 1).to_traceparent(), None);
+  assert_eq!(Span::new([0; 16], [0; 8], 0).to_traceparent(), None);
+
+  // Span::from_traceparent derives a child span preserving trace_id & trace_flags with a fresh non-zero span_id.
+  let child = Span::from_traceparent(valid_v00).expect("child span from traceparent");
+  assert_eq!(child.trace_id(), parsed.trace_id());
+  assert_eq!(child.trace_flags(), parsed.trace_flags());
+  assert_ne!(child.span_id(), parsed.span_id());
+  assert_ne!(child.span_id(), [0; 8]);
+  let child_hdr = child.to_traceparent().expect("child traceparent");
+  assert_eq!(child_hdr.len(), 55);
+  assert_eq!(SpanContext::from_traceparent(&child_hdr), Some(child.context()));
+}
+
+#[test]
+fn float_formatting_edge_cases_without_serde_json() {
+  let pretty_opts = fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false);
+  let finite_cases: &[(f64, &str)] = &[
+    (0.0, "0"),
+    (-0.0, "-0"),
+    (1.25, "1.25"),
+    (-42.5, "-42.5"),
+    (42.0, "42"),
+    (1.23456789, "1.23456789"),
+    (0.00025, "0.00025"),
+    (1e12, "1000000000000"),
+    (1e20, "1e20"),
+    (1e-5, "1e-5"),
+    (-1.5e-10, "-1.5e-10"),
+  ];
+  for &(val, expected_pretty) in finite_cases {
+    let m = msg_full(1, 0, "flt", LoggerType::Info, vec![LogValue::Float(val)], Bindings::default());
+    let pretty = String::from_utf8(encode_record(pretty_opts, &m).unwrap()).unwrap();
+    assert_eq!(pretty, format!("[I] flt {expected_pretty}\n"), "pretty mismatch for {val:?}");
+  }
+
+  // Pretty mode renders non-finite floats cleanly without panicking.
+  for (val, expected) in [(f64::NAN, "NaN"), (f64::INFINITY, "inf"), (f64::NEG_INFINITY, "-inf")] {
+    let m = msg_full(2, 0, "flt", LoggerType::Info, vec![LogValue::Float(val)], Bindings::default());
+    let pretty = String::from_utf8(encode_record(pretty_opts, &m).unwrap()).unwrap();
+    assert_eq!(pretty, format!("[I] flt {expected}\n"));
+  }
+
+  #[cfg(feature = "json")]
+  {
+    let json_opts = fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false);
+    for &(val, _) in finite_cases {
+      let m = msg_full(1, 0, "flt", LoggerType::Info, vec![LogValue::Float(val)], Bindings::default());
+      let raw = encode_record(json_opts, &m).expect("finite float must encode to valid JSON");
+      let parsed: serde_json::Value = serde_json::from_slice(&raw).expect("JSON output must parse cleanly");
+      let got = parsed["args"][0].as_f64().expect("float argument must decode as f64");
+      assert_eq!(got, val, "JSON float mismatch for {val:?} (raw={})", String::from_utf8_lossy(&raw));
+      if val == 0.0 {
+        assert_eq!(got.is_sign_negative(), val.is_sign_negative(), "sign of zero must be preserved");
+      }
+    }
+    for extreme in [f64::MAX, f64::MIN_POSITIVE, -f64::MAX] {
+      let m = msg_full(3, 0, "flt", LoggerType::Info, vec![LogValue::Float(extreme)], Bindings::default());
+      let raw = encode_record(json_opts, &m).expect("extreme finite float must encode to valid JSON");
+      let parsed: serde_json::Value = serde_json::from_slice(&raw).expect("extreme float JSON must parse");
+      assert_eq!(parsed["args"][0].as_f64(), Some(extreme));
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+      let m = msg_full(4, 0, "flt", LoggerType::Info, vec![LogValue::Float(bad)], Bindings::default());
+      assert!(encode_record(json_opts, &m).unwrap_err().contains("non-finite"));
+    }
+  }
+}

@@ -230,12 +230,10 @@ impl Default for LoggerService {
     Self::new()
   }
 }
-macro_rules! impl_pub_fns {
-  (fn => $($m:ident($($p:ident: $pt:ty),*) -> $t:ty: $e:expr);+ $(;)?) => { $(pub fn $m($($p: $pt),*) -> $t { $e })+ };
-  ($self:ident => $($m:ident($($p:ident: $pt:ty),*) -> $t:ty: $e:expr);+ $(;)?) => { $(pub fn $m(&$self, $($p: $pt),*) -> $t { $e })+ };
-}
 impl LoggerService {
-  impl_pub_fns!(fn => new() -> Self: Self::with_buffer_capacity(DEFAULT_BUFFER_CAPACITY));
+  pub fn new() -> Self {
+    Self::with_buffer_capacity(DEFAULT_BUFFER_CAPACITY)
+  }
   pub fn with_buffer_capacity(capacity: usize) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let (env_filter, service_id) = (env_filter(|k| std::env::var(k).ok()), {
@@ -312,17 +310,41 @@ impl LoggerService {
     let ceiling_p1 = self.inner.gate.0.0.load(Ordering::Relaxed);
     level < ceiling_p1 || ov.is_some_and(|v| ceiling_p1 != 0 && level_allows(v, level))
   }
-  impl_pub_fns!(self =>
-    console_exporter_id() -> Option<u64>: lock(&self.inner.reg).1;
-    buffer_capacity() -> usize: lock(&self.inner.ring).0;
-    history() -> Vec<Arc<Message>>: lock(&self.inner.ring).1.iter().cloned().collect();
-    clear_history() -> (): lock(&self.inner.ring).1.clear();
-    level_filter() -> Option<LogLevelFilter>: self.inner.snapshot.0.load().env_filter.clone();
-    flush() -> (): self.inner.snapshot.0.load_full().exporters.iter().for_each(|e| e.1.flush());
-    logger(name: impl Into<String>) -> Logger: self.make_logger(name.into(), None);
-    refresh_env_log_filter_from(get_var: impl Fn(&str) -> Option<String>) -> (): self.set_level_filter(env_filter(get_var));
-    is_enabled(level: u8, name: &str, ov: Option<u8>) -> bool: self.maybe_enabled(level, ov) && level < self.inner.snapshot.0.load().effective_max_p1(name, ov);
-  );
+  pub fn console_exporter_id(&self) -> Option<u64> {
+    lock(&self.inner.reg).1
+  }
+
+  pub fn buffer_capacity(&self) -> usize {
+    lock(&self.inner.ring).0
+  }
+
+  pub fn history(&self) -> Vec<Arc<Message>> {
+    lock(&self.inner.ring).1.iter().cloned().collect()
+  }
+
+  pub fn clear_history(&self) {
+    lock(&self.inner.ring).1.clear();
+  }
+
+  pub fn level_filter(&self) -> Option<LogLevelFilter> {
+    self.inner.snapshot.0.load().env_filter.clone()
+  }
+
+  pub fn flush(&self) {
+    self.inner.snapshot.0.load_full().exporters.iter().for_each(|e| e.1.flush());
+  }
+
+  pub fn logger(&self, name: impl Into<String>) -> Logger {
+    self.make_logger(name.into(), None)
+  }
+
+  pub fn refresh_env_log_filter_from(&self, get_var: impl Fn(&str) -> Option<String>) {
+    self.set_level_filter(env_filter(get_var));
+  }
+
+  pub fn is_enabled(&self, level: u8, name: &str, ov: Option<u8>) -> bool {
+    self.maybe_enabled(level, ov) && level < self.inner.snapshot.0.load().effective_max_p1(name, ov)
+  }
   pub fn register_exporter(&self, exp: Arc<dyn Exporter>) -> u64 {
     let cfg = exp.config();
     self
@@ -502,24 +524,34 @@ pub struct Logger {
   target: Arc<TargetCache>,
   service: LoggerService,
 }
-macro_rules! impl_logger_levels {
-  ($($m:ident, $mf:ident => $kind:ident, $lvl:expr);+ $(;)?) => {
-    $(
-      #[inline(always)]
-      pub fn $m(&self, args: Vec<LogValue>) { self.log(LoggerType::$kind, $lvl, args); }
-      #[inline(always)]
-      pub fn $mf<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) { self.log_with_fields(LoggerType::$kind, $lvl, args, fields); }
-    )+
-  };
-}
 impl Logger {
-  impl_pub_fns!(self =>
-    service() -> &LoggerService: &self.service;
-    bindings() -> &BTreeMap<String, LogValue>: &self.bindings;
-    flush() -> (): self.service.flush();
-    flat_bindings_strong_count() -> usize: self.flat_bindings.as_ref().map_or(0, Arc::strong_count);
-    is_enabled(level: u8) -> bool: self.service.maybe_enabled(level, self.level) && { let g = self.service.inner.gate.0.1.load(Ordering::Relaxed); if (g & GATE_HAS_TARGETS) != 0 { self.check_enabled_with_gate(g, level).is_some() } else { ((g & GATE_SINGLE_STATIC) != 0 && level < (g as u8)) || self.service.is_enabled(level, &self.name, self.level) } };
-  );
+  pub fn service(&self) -> &LoggerService {
+    &self.service
+  }
+
+  pub fn bindings(&self) -> &BTreeMap<String, LogValue> {
+    &self.bindings
+  }
+
+  pub fn flush(&self) {
+    self.service.flush();
+  }
+
+  pub fn flat_bindings_strong_count(&self) -> usize {
+    self.flat_bindings.as_ref().map_or(0, Arc::strong_count)
+  }
+
+  pub fn is_enabled(&self, level: u8) -> bool {
+    if !self.service.maybe_enabled(level, self.level) {
+      return false;
+    }
+    let g = self.service.inner.gate.0.1.load(Ordering::Relaxed);
+    if (g & GATE_HAS_TARGETS) != 0 {
+      self.check_enabled_with_gate(g, level).is_some()
+    } else {
+      ((g & GATE_SINGLE_STATIC) != 0 && level < (g as u8)) || self.service.is_enabled(level, &self.name, self.level)
+    }
+  }
   pub fn child<K: Into<String>>(&self, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let mut iter = extra.into_iter().peekable();
     let bindings =
@@ -563,5 +595,53 @@ impl Logger {
       self.service.dispatch_checked((kind, level, false, known_epoch), &self.name, &self.target.0, self.level, args, fill);
     }
   }
-  impl_logger_levels!(error, error_fields => Error, 0; warn, warn_fields => Warn, 1; info, info_fields => Info, 2; debug, debug_fields => Debug, 3; trace, trace_fields => Trace, 4);
+  #[inline(always)]
+  pub fn error(&self, args: Vec<LogValue>) {
+    self.log(LoggerType::Error, 0, args);
+  }
+
+  #[inline(always)]
+  pub fn error_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Error, 0, args, fields);
+  }
+
+  #[inline(always)]
+  pub fn warn(&self, args: Vec<LogValue>) {
+    self.log(LoggerType::Warn, 1, args);
+  }
+
+  #[inline(always)]
+  pub fn warn_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Warn, 1, args, fields);
+  }
+
+  #[inline(always)]
+  pub fn info(&self, args: Vec<LogValue>) {
+    self.log(LoggerType::Info, 2, args);
+  }
+
+  #[inline(always)]
+  pub fn info_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Info, 2, args, fields);
+  }
+
+  #[inline(always)]
+  pub fn debug(&self, args: Vec<LogValue>) {
+    self.log(LoggerType::Debug, 3, args);
+  }
+
+  #[inline(always)]
+  pub fn debug_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Debug, 3, args, fields);
+  }
+
+  #[inline(always)]
+  pub fn trace(&self, args: Vec<LogValue>) {
+    self.log(LoggerType::Trace, 4, args);
+  }
+
+  #[inline(always)]
+  pub fn trace_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Trace, 4, args, fields);
+  }
 }
