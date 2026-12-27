@@ -19,13 +19,15 @@ futures-util = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, default-features = false, features = ["alloc"] }
 
 [target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
 getrandom = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }

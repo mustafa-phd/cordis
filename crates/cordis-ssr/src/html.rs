@@ -71,8 +71,26 @@ impl Drop for Html {
     }
   }
 }
-macro_rules! impl_from_html { ($($t:ty => |$v:ident| $e:expr);* $(;)?) => {$(impl From<$t> for Html { fn from($v: $t) -> Self { $e } })*}; }
-impl_from_html!(&'static str => |s| Html::Text(Cow::Borrowed(s)); String => |s| Html::Text(Cow::Owned(s)); Cow<'static, str> => |s| Html::Text(s); Option<Html> => |o| o.unwrap_or(Html::Empty););
+impl From<&'static str> for Html {
+  fn from(s: &'static str) -> Self {
+    Html::Text(Cow::Borrowed(s))
+  }
+}
+impl From<String> for Html {
+  fn from(s: String) -> Self {
+    Html::Text(Cow::Owned(s))
+  }
+}
+impl From<Cow<'static, str>> for Html {
+  fn from(s: Cow<'static, str>) -> Self {
+    Html::Text(s)
+  }
+}
+impl From<Option<Html>> for Html {
+  fn from(o: Option<Html>) -> Self {
+    o.unwrap_or(Html::Empty)
+  }
+}
 impl<T: Into<Html>> From<Vec<T>> for Html {
   fn from(v: Vec<T>) -> Self {
     fragment(v)

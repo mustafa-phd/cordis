@@ -189,6 +189,21 @@ if (!customElements.get('cordis-island')) {
           enq(n, e)
           const u = e.getAttribute('data-cordis-url')
           if (u && e._l !== u) {
+            const lo = typeof location === 'object' && location && location.origin
+            let ok = false
+            if (lo && lo !== 'null' && u.indexOf('\\') < 0) {
+              try {
+                ok = new URL(u, lo).origin === lo
+              } catch (_) {}
+            }
+            if (!ok) {
+              deq(e)
+              ev(e, 'cordis:hydrate-error', {
+                name: n,
+                error: new Error('Blocked island module URL: ' + u),
+              })
+              return
+            }
             e._l = u
             let pr = im[u]
             if (!pr) {

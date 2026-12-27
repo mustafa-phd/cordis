@@ -260,6 +260,49 @@ fn http_validators_json_depth_and_template_value_bounds() {
     assert!(j128.contains("42") && !j128.contains("null"), "{label} depth 128: {j128}");
     assert!(j129.contains("null") && !j129.contains("42"), "{label} depth 129: {j129}");
   }
+
+  // Exhaustive RFC 8259 control-byte escaping (0x00..=0x1F), quotes, backslashes, UTF-8, floats, and serde_json parity
+  let mut all_ctrl = String::new();
+  for b in 0u8..=0x1F {
+    all_ctrl.push(b as char);
+  }
+  all_ctrl.push_str("\"\\café 日本語 🚀");
+  let ctrl_json = TemplateValue::String(all_ctrl.clone()).to_json_string();
+  let expected_ctrl = serde_json::to_string(&all_ctrl).expect("serde_json ctrl");
+  assert_eq!(ctrl_json, expected_ctrl, "RFC 8259 control-byte escaping must match serde_json");
+  assert_eq!(serde_json::from_str::<String>(&ctrl_json).expect("round-trip ctrl"), all_ctrl);
+
+  let parity_val = TemplateValue::Map(BTreeMap::from([
+    ("null".into(), TemplateValue::Null),
+    ("t".into(), TemplateValue::Bool(true)),
+    ("f".into(), TemplateValue::Bool(false)),
+    ("int_min".into(), TemplateValue::Int(i64::MIN)),
+    ("int_max".into(), TemplateValue::Int(i64::MAX)),
+    ("zero_f".into(), TemplateValue::Float(0.0)),
+    ("neg_zero_f".into(), TemplateValue::Float(-0.0)),
+    ("whole_f".into(), TemplateValue::Float(42.0)),
+    ("frac_f".into(), TemplateValue::Float(-12.5)),
+    ("nan".into(), TemplateValue::Float(f64::NAN)),
+    ("inf".into(), TemplateValue::Float(f64::INFINITY)),
+    ("ninf".into(), TemplateValue::Float(f64::NEG_INFINITY)),
+    ("esc\"key\\k\n\t\x08\x0c\r\x01".into(), TemplateValue::String(all_ctrl)),
+    ("nested".into(), TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Map(BTreeMap::from([("k".into(), TemplateValue::from("v"))]))])),
+  ]));
+  let parity_json = parity_val.to_json_string();
+  let parsed: serde_json::Value = serde_json::from_str(&parity_json).expect("valid RFC 8259 JSON");
+  assert_eq!(parsed["null"], serde_json::Value::Null);
+  assert_eq!(parsed["t"], serde_json::json!(true));
+  assert_eq!(parsed["f"], serde_json::json!(false));
+  assert_eq!(parsed["int_min"], serde_json::json!(i64::MIN));
+  assert_eq!(parsed["int_max"], serde_json::json!(i64::MAX));
+  assert_eq!(parsed["zero_f"].as_f64(), Some(0.0));
+  assert_eq!(parsed["whole_f"].as_f64(), Some(42.0));
+  assert_eq!(parsed["frac_f"].as_f64(), Some(-12.5));
+  assert_eq!(parsed["nan"], serde_json::Value::Null);
+  assert_eq!(parsed["inf"], serde_json::Value::Null);
+  assert_eq!(parsed["ninf"], serde_json::Value::Null);
+  assert_eq!(parsed["nested"][1]["k"], serde_json::json!("v"));
+  assert_eq!(format!("{parity_val}"), parity_json);
 }
 
 #[cfg(feature = "runtime")]
@@ -480,7 +523,7 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
 class CustomEvent { constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; this.detail = init.detail; } }
 const makeRegistry = () => { const m = new Map(); return { map: m, api: { get: (n) => m.get(n), define: (n, c) => m.set(n, c) } }; };
 const strictAtob = (s) => { if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4 !== 0) throw new Error('Invalid base64'); return Buffer.from(s, 'base64').toString('binary'); };
-function createIslandEnv({ preIslands, readyState = 'loading', moduleLoader } = {}) {
+function createIslandEnv({ preIslands, readyState = 'loading', moduleLoader, origin = 'https://cordis.example' } = {}) {
   const runtimeSrc = process.env.CORDIS_RUNTIME_JS;
   assert.ok(runtimeSrc && runtimeSrc.startsWith("if (!customElements.get('cordis-island'))"));
   const { map: defs, api: customElements } = makeRegistry();
@@ -498,7 +541,7 @@ function createIslandEnv({ preIslands, readyState = 'loading', moduleLoader } = 
     trigger(isIntersecting) { this.cb([{ isIntersecting }]); }
   }
   const sandbox = {
-    HTMLElement: FakeHTMLElement, CustomEvent, Uint8Array, Set, Proxy, Object, atob: strictAtob, customElements, IntersectionObserver: FakeIntersectionObserver,
+    HTMLElement: FakeHTMLElement, CustomEvent, Uint8Array, Set, Proxy, Object, URL, location: { origin }, atob: strictAtob, customElements, IntersectionObserver: FakeIntersectionObserver,
     document: {
       readyState, currentScript: { removed: false, remove() { this.removed = true; } },
       addEventListener(ev, fn, opts) { (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push({ fn, once: !!(opts && opts.once) }); },

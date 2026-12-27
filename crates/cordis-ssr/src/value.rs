@@ -46,7 +46,9 @@ impl TemplateValue {
     decode_postcard_bounded(bytes)
   }
   pub fn to_json_string(&self) -> String {
-    serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))
+    let mut out = String::new();
+    write_json_value(self, 0, &mut out);
+    out
   }
   pub fn is_truthy(&self) -> bool {
     match self {
@@ -137,26 +139,121 @@ impl fmt::Display for TemplateValue {
     }
   }
 }
-macro_rules! impl_from_template_value {
-  ($($src:ty => |$v:ident| $body:expr),* $(,)?) => { $(impl From<$src> for TemplateValue { fn from($v: $src) -> Self { $body } })* };
+impl From<bool> for TemplateValue {
+  fn from(v: bool) -> Self {
+    Self::Bool(v)
+  }
 }
-impl_from_template_value!(
-  bool => |v| Self::Bool(v), i64 => |v| Self::Int(v), i32 => |v| Self::Int(i64::from(v)), f64 => |v| Self::Float(v),
-  String => |v| Self::String(v), &str => |v| Self::String(v.to_owned()), Vec<TemplateValue> => |v| Self::List(v), BTreeMap<String, TemplateValue> => |v| Self::Map(v),
-);
-struct JsonTemplateValue<'a>(&'a TemplateValue, usize);
-impl Serialize for JsonTemplateValue<'_> {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    match self.0 {
-      TemplateValue::Null => s.serialize_unit(),
-      TemplateValue::Bool(b) => s.serialize_bool(*b),
-      TemplateValue::Int(n) => s.serialize_i64(*n),
-      TemplateValue::Float(f) if f.is_finite() => s.serialize_f64(*f),
-      TemplateValue::Float(_) => s.serialize_unit(),
-      TemplateValue::String(v) => s.serialize_str(v),
-      TemplateValue::List(_) | TemplateValue::Map(_) if self.1 >= DEFAULT_MAX_JSON_DEPTH => s.serialize_unit(),
-      TemplateValue::List(xs) => s.collect_seq(xs.iter().map(|x| JsonTemplateValue(x, self.1 + 1))),
-      TemplateValue::Map(m) => s.collect_map(m.iter().map(|(k, v)| (k, JsonTemplateValue(v, self.1 + 1)))),
+impl From<i64> for TemplateValue {
+  fn from(v: i64) -> Self {
+    Self::Int(v)
+  }
+}
+impl From<i32> for TemplateValue {
+  fn from(v: i32) -> Self {
+    Self::Int(i64::from(v))
+  }
+}
+impl From<f64> for TemplateValue {
+  fn from(v: f64) -> Self {
+    Self::Float(v)
+  }
+}
+impl From<String> for TemplateValue {
+  fn from(v: String) -> Self {
+    Self::String(v)
+  }
+}
+impl From<&str> for TemplateValue {
+  fn from(v: &str) -> Self {
+    Self::String(v.to_owned())
+  }
+}
+impl From<Vec<TemplateValue>> for TemplateValue {
+  fn from(v: Vec<TemplateValue>) -> Self {
+    Self::List(v)
+  }
+}
+impl From<BTreeMap<String, TemplateValue>> for TemplateValue {
+  fn from(v: BTreeMap<String, TemplateValue>) -> Self {
+    Self::Map(v)
+  }
+}
+fn write_json_str(s: &str, out: &mut String) {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  out.push('"');
+  let mut last = 0;
+  for (i, &b) in s.as_bytes().iter().enumerate() {
+    let esc = match b {
+      b'"' => "\\\"",
+      b'\\' => "\\\\",
+      0x08 => "\\b",
+      0x0C => "\\f",
+      b'\n' => "\\n",
+      b'\r' => "\\r",
+      b'\t' => "\\t",
+      0x00..=0x1F => {
+        if last < i {
+          out.push_str(&s[last..i]);
+        }
+        let buf = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0F) as usize]];
+        if let Ok(hex) = core::str::from_utf8(&buf) {
+          out.push_str(hex);
+        }
+        last = i + 1;
+        continue;
+      }
+      _ => continue,
+    };
+    if last < i {
+      out.push_str(&s[last..i]);
+    }
+    out.push_str(esc);
+    last = i + 1;
+  }
+  if last < s.len() {
+    out.push_str(&s[last..]);
+  }
+  out.push('"');
+}
+fn write_json_value(v: &TemplateValue, depth: usize, out: &mut String) {
+  match v {
+    TemplateValue::Null => out.push_str("null"),
+    TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+    TemplateValue::Int(n) => {
+      let _ = fmt::Write::write_fmt(out, format_args!("{n}"));
+    }
+    TemplateValue::Float(f) if f.is_finite() => {
+      let start = out.len();
+      let _ = fmt::Write::write_fmt(out, format_args!("{f}"));
+      if !out.as_bytes()[start..].contains(&b'.') {
+        out.push_str(".0");
+      }
+    }
+    TemplateValue::Float(_) => out.push_str("null"),
+    TemplateValue::String(s) => write_json_str(s, out),
+    TemplateValue::List(_) | TemplateValue::Map(_) if depth >= DEFAULT_MAX_JSON_DEPTH => out.push_str("null"),
+    TemplateValue::List(xs) => {
+      out.push('[');
+      for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+          out.push(',');
+        }
+        write_json_value(x, depth + 1, out);
+      }
+      out.push(']');
+    }
+    TemplateValue::Map(m) => {
+      out.push('{');
+      for (i, (k, val)) in m.iter().enumerate() {
+        if i > 0 {
+          out.push(',');
+        }
+        write_json_str(k, out);
+        out.push(':');
+        write_json_value(val, depth + 1, out);
+      }
+      out.push('}');
     }
   }
 }
