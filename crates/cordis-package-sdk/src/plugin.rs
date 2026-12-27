@@ -10,11 +10,9 @@ pub trait CordisPlugin {
   fn on_event(topic: &str, payload: &[u8]) -> Result<(), String> {
     runtime::dispatch_event(topic, payload)
   }
-
   fn on_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
     runtime::dispatch_call(service, method, payload)
   }
-
   fn dispose() {
     runtime::run_disposers();
   }
@@ -24,7 +22,6 @@ pub trait CordisPlugin {
 fn fmt_cfg_err(e: GuestError) -> String {
   format!("config decode failed: {e}")
 }
-
 #[inline]
 fn apply_empty_config<P: CordisPlugin>() -> Result<(), String> {
   const EMPTY_ARR: WireConfigValue = WireConfigValue::Array(Vec::new());
@@ -40,7 +37,6 @@ fn apply_empty_config<P: CordisPlugin>() -> Result<(), String> {
     .map_err(fmt_cfg_err)?;
   P::apply(cfg)
 }
-
 #[inline]
 fn apply_wire_fallback<P: CordisPlugin>(config_bytes: &[u8], raw_err: PostcardDecodeError) -> Result<(), String> {
   if matches!(raw_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
@@ -53,7 +49,6 @@ fn apply_wire_fallback<P: CordisPlugin>(config_bytes: &[u8], raw_err: PostcardDe
     Err(_) => Err(fmt_cfg_err(GuestError::from(raw_err))),
   }
 }
-
 #[doc(hidden)]
 #[inline]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
@@ -76,37 +71,22 @@ macro_rules! export_plugin {
       impl $crate::wit::exports::cordis::plugin::guest::Guest for __CordisGuest {
         fn apply(config: $crate::Vec<u8>) -> Result<(), $crate::String> { $crate::__apply_trait_plugin::<$plugin>(&config) }
         fn on_event(topic: $crate::String, payload: $crate::Vec<u8>) -> Result<(), $crate::String> { <$plugin as $crate::CordisPlugin>::on_event(&topic, &payload) }
-        fn on_call(service: $crate::String, method: $crate::String, payload: $crate::Vec<u8>) -> Result<$crate::Vec<u8>, $crate::String> {
-          <$plugin as $crate::CordisPlugin>::on_call(&service, &method, &payload)
-        }
+        fn on_call(service: $crate::String, method: $crate::String, payload: $crate::Vec<u8>) -> Result<$crate::Vec<u8>, $crate::String> { <$plugin as $crate::CordisPlugin>::on_call(&service, &method, &payload) }
         fn dispose() { <$plugin as $crate::CordisPlugin>::dispose(); }
       }
       $crate::wit::export_wit_plugin!(__CordisGuest with_types_in $crate::wit);
     }
   };
 }
-
 #[macro_export]
 macro_rules! plugin {
-  ($apply:expr) => {
-    $crate::plugin!((), |()| {
-      let f: fn() -> Result<(), $crate::String> = $apply;
-      f()
-    });
-  };
+  ($apply:expr) => { $crate::plugin!((), |()| { let f: fn() -> Result<(), $crate::String> = $apply; f() }); };
   ($config:ty, $apply:expr $(, $dispose:expr)? $(,)?) => {
     struct __CordisFnPlugin;
     impl $crate::CordisPlugin for __CordisFnPlugin {
       type Config = $config;
-      fn apply(config: Self::Config) -> Result<(), $crate::String> {
-        let f: fn($config) -> Result<(), $crate::String> = $apply;
-        f(config)
-      }
-      $(fn dispose() {
-        let d: fn() = $dispose;
-        d();
-        $crate::runtime::run_disposers();
-      })?
+      fn apply(config: Self::Config) -> Result<(), $crate::String> { let f: fn($config) -> Result<(), $crate::String> = $apply; f(config) }
+      $(fn dispose() { let d: fn() = $dispose; d(); $crate::runtime::run_disposers(); })?
     }
     $crate::export_plugin!(__CordisFnPlugin);
   };
