@@ -19,36 +19,30 @@ pub enum TemplateValue {
 impl Drop for TemplateValue {
   #[inline]
   fn drop(&mut self) {
-    match self {
-      Self::List(v) if !v.is_empty() => self.drop_iterative(),
-      Self::Map(m) if !m.is_empty() => self.drop_iterative(),
-      _ => {}
+    if matches!(self, Self::List(v) if !v.is_empty()) || matches!(self, Self::Map(m) if !m.is_empty()) {
+      self.drop_iterative();
     }
   }
 }
+macro_rules! tv_fns { ($($(#[$m:meta])* fn $n:ident($($p:tt)*) -> $r:ty = $b:expr;)*) => { $($(#[$m])* pub fn $n($($p)*) -> $r { $b })* }; }
 impl TemplateValue {
   #[cold]
   fn drop_iterative(&mut self) {
-    let mut stack = Vec::new();
-    let push = |v: &mut Self, st: &mut Vec<Self>| match v {
-      Self::List(xs) => st.extend(core::mem::take(xs)),
-      Self::Map(m) => st.extend(core::mem::take(m).into_values()),
-      _ => {}
-    };
-    push(self, &mut stack);
+    let mut stack = vec![core::mem::take(self)];
     while let Some(mut node) = stack.pop() {
-      push(&mut node, &mut stack);
+      match &mut node {
+        Self::List(xs) => stack.extend(core::mem::take(xs)),
+        Self::Map(m) => stack.extend(core::mem::take(m).into_values()),
+        _ => {}
+      }
     }
   }
-  pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-    encode_postcard(self)
-  }
-  pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
-    decode_postcard_bounded(bytes)
-  }
-  #[cfg(feature = "runtime")]
-  pub fn from_postcard_map(bytes: &[u8]) -> Result<std::collections::HashMap<String, Self>, PostcardDecodeError> {
-    decode_postcard_bounded(bytes)
+  tv_fns! {
+    fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> = encode_postcard(self);
+    fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> = decode_postcard_bounded(bytes);
+    #[cfg(feature = "runtime")]
+    fn from_postcard_map(bytes: &[u8]) -> Result<std::collections::HashMap<String, Self>, PostcardDecodeError> = decode_postcard_bounded(bytes);
+    fn to_json_string(&self) -> String = serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"));
   }
   pub fn is_truthy(&self) -> bool {
     match self {
@@ -60,9 +54,6 @@ impl TemplateValue {
       Self::List(v) => !v.is_empty(),
       Self::Map(m) => !m.is_empty(),
     }
-  }
-  pub fn to_json_string(&self) -> String {
-    serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))
   }
   #[inline]
   pub fn alloc_weight_capped(&self, limit: usize) -> usize {
@@ -78,36 +69,47 @@ impl TemplateValue {
   fn alloc_weight_capped_nested(&self, limit: usize) -> usize {
     let (mut total, mut st) = (0usize, vec![self]);
     while let Some(node) = st.pop() {
-      match node {
-        Self::Int(n) => total = total.saturating_add(int_weight(*n)),
-        Self::String(s) => total = total.saturating_add(str_weight(s)),
+      let bound = match node {
+        Self::Int(n) => {
+          total = total.saturating_add(int_weight(*n));
+          total
+        }
+        Self::String(s) => {
+          total = total.saturating_add(str_weight(s));
+          total
+        }
         Self::List(v) => {
           total = total.saturating_add(1);
-          let lower = total.saturating_add(st.len()).saturating_add(v.len());
-          if lower > limit {
-            return lower;
+          let b = total.saturating_add(st.len()).saturating_add(v.len());
+          if b > limit {
+            return b;
           }
           st.extend(v);
+          total
         }
         Self::Map(m) => {
           total = total.saturating_add(1);
-          let lower = total.saturating_add(st.len()).saturating_add(m.len().saturating_mul(2));
-          if lower > limit {
-            return lower;
+          let b = total.saturating_add(st.len()).saturating_add(m.len().saturating_mul(2));
+          if b > limit {
+            return b;
           }
           for (k, v) in m {
             total = total.saturating_add(str_weight(k));
-            let bound = total.saturating_add(st.len()).saturating_add(1);
-            if bound > limit {
-              return bound;
+            let kb = total.saturating_add(st.len()).saturating_add(1);
+            if kb > limit {
+              return kb;
             }
             st.push(v);
           }
+          total
         }
-        _ => total = total.saturating_add(1),
-      }
-      if total > limit {
-        return total;
+        _ => {
+          total = total.saturating_add(1);
+          total
+        }
+      };
+      if bound > limit {
+        return bound;
       }
     }
     total

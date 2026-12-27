@@ -33,77 +33,69 @@ fn find_attr<'a>(attrs: &'a Attrs, target: &str) -> Option<&'a Cow<'static, str>
 }
 fn head_key(node: &Html) -> Option<HeadKey> {
   let Html::Element(tag, attrs, _) = node else { return None };
-  if tag.eq_ignore_ascii_case("title") {
-    return Some(HeadKey::Title);
-  }
-  if tag.eq_ignore_ascii_case("meta") {
-    let (mut name, mut prop, mut http_equiv) = (None, None, None);
-    for (k, v) in attrs {
-      match k.len() {
-        7 if k.eq_ignore_ascii_case("charset") => return Some(HeadKey::Charset),
-        4 if name.is_none() && k.eq_ignore_ascii_case("name") => name = Some(v),
-        8 if prop.is_none() && k.eq_ignore_ascii_case("property") => prop = Some(v),
-        10 if http_equiv.is_none() && k.eq_ignore_ascii_case("http-equiv") => http_equiv = Some(v),
-        _ => {}
-      }
-    }
-    return name
-      .map(|n| HeadKey::MetaName(cow_lower(n.clone())))
-      .or_else(|| prop.map(|p| HeadKey::MetaProp(cow_lower(p.clone()))))
-      .or_else(|| http_equiv.map(|h| HeadKey::MetaHttpEquiv(cow_lower(h.clone()))));
-  }
-  if tag.eq_ignore_ascii_case("link") {
-    let rel = find_attr(attrs, "rel")?;
-    let href = || find_attr(attrs, "href").cloned();
-    return match rel.len() {
-      7 if rel.eq_ignore_ascii_case("preload") => Some(HeadKey::Preload(Box::new((find_attr(attrs, "as").map(|a| cow_lower(a.clone())), href()?)))),
-      9 if rel.eq_ignore_ascii_case("canonical") => Some(HeadKey::Canonical),
-      10 if rel.eq_ignore_ascii_case("stylesheet") => Some(HeadKey::Stylesheet(href()?)),
-      13 if rel.eq_ignore_ascii_case("modulepreload") => Some(HeadKey::ModulePreload(href()?)),
-      _ => None,
-    };
-  }
-  None
-}
-pub(crate) struct InlineSet<K>(Option<Box<InlineMap<K, ()>>>);
-impl<K> Default for InlineSet<K> {
-  fn default() -> Self {
-    Self(None)
-  }
-}
-impl<K: Eq + Hash> InlineSet<K> {
-  #[inline]
-  pub(crate) fn insert(&mut self, k: K) -> bool {
-    self.0.get_or_insert_with(Default::default).insert_if_absent(k, ())
-  }
-}
-pub(crate) type SmallStringSet = InlineSet<String>;
-#[derive(Default)]
-pub(crate) struct HeadKeySet(InlineSet<HeadKey>);
-pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut SmallStringSet, mut on_header: impl FnMut(String)) {
-  let mut emit = |node: &Html| {
-    if let Html::Element(tag, attrs, _) = node
-      && tag.eq_ignore_ascii_case("link")
-      && let (Some(href), Some(rel)) = (find_attr(attrs, "href"), find_attr(attrs, "rel"))
-      && let Some(hdr) = format_link_header(href, rel, find_attr(attrs, "as").map(Cow::as_ref), find_attr(attrs, "crossorigin").map(Cow::as_ref))
-      && seen.insert(hdr.clone())
-    {
-      on_header(hdr);
-    }
-  };
-  let mut stack: Vec<(usize, &Html)> = Vec::new();
-  for root in nodes {
-    match root {
-      Html::Fragment(v) | Html::Head(v) => {
-        stack.extend(v.iter().rev().map(|c| (1usize, c)));
-        while let Some((depth, node)) = stack.pop() {
-          match node {
-            Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.iter().rev().map(|c| (depth + 1, c))),
-            _ => emit(node),
-          }
+  match tag.len() {
+    5 if tag.eq_ignore_ascii_case("title") => Some(HeadKey::Title),
+    4 if tag.eq_ignore_ascii_case("meta") => {
+      let (mut name, mut prop, mut he) = (None, None, None);
+      for (k, v) in attrs {
+        match k.len() {
+          7 if k.eq_ignore_ascii_case("charset") => return Some(HeadKey::Charset),
+          4 if name.is_none() && k.eq_ignore_ascii_case("name") => name = Some(v),
+          8 if prop.is_none() && k.eq_ignore_ascii_case("property") => prop = Some(v),
+          10 if he.is_none() && k.eq_ignore_ascii_case("http-equiv") => he = Some(v),
+          _ => {}
         }
       }
-      _ => emit(root),
+      name.map(|n| HeadKey::MetaName(cow_lower(n.clone()))).or_else(|| prop.map(|p| HeadKey::MetaProp(cow_lower(p.clone())))).or_else(|| he.map(|h| HeadKey::MetaHttpEquiv(cow_lower(h.clone()))))
+    }
+    4 if tag.eq_ignore_ascii_case("link") => {
+      let rel = find_attr(attrs, "rel")?;
+      let href = || find_attr(attrs, "href").cloned();
+      match rel.len() {
+        7 if rel.eq_ignore_ascii_case("preload") => Some(HeadKey::Preload(Box::new((find_attr(attrs, "as").map(|a| cow_lower(a.clone())), href()?)))),
+        9 if rel.eq_ignore_ascii_case("canonical") => Some(HeadKey::Canonical),
+        10 if rel.eq_ignore_ascii_case("stylesheet") => Some(HeadKey::Stylesheet(href()?)),
+        13 if rel.eq_ignore_ascii_case("modulepreload") => Some(HeadKey::ModulePreload(href()?)),
+        _ => None,
+      }
+    }
+    _ => None,
+  }
+}
+type InlineSet<K> = Option<Box<InlineMap<K, ()>>>;
+#[inline]
+fn set_insert<K: Eq + Hash>(s: &mut InlineSet<K>, k: K) -> bool {
+  s.get_or_insert_with(Default::default).insert_if_absent(k, ())
+}
+#[derive(Default)]
+pub(crate) struct HeadKeySet(InlineSet<HeadKey>);
+#[derive(Default)]
+pub(crate) struct LinkHeaderSet(InlineSet<String>);
+impl LinkHeaderSet {
+  pub(crate) fn collect(&mut self, nodes: Option<&[Html]>, scripts: &[String], modules: &[String], mut on_header: impl FnMut(String)) {
+    let mut push = |hdr: String| {
+      if set_insert(&mut self.0, hdr.clone()) {
+        on_header(hdr)
+      }
+    };
+    if let Some(nodes) = nodes {
+      let mut stack: Vec<_> = nodes.iter().rev().map(|n| (0usize, n)).collect();
+      while let Some((depth, node)) = stack.pop() {
+        match node {
+          Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.iter().rev().map(|c| (depth + 1, c))),
+          Html::Element(tag, attrs, _) if tag.eq_ignore_ascii_case("link") => {
+            if let (Some(href), Some(rel)) = (find_attr(attrs, "href"), find_attr(attrs, "rel"))
+              && let Some(hdr) = format_link_header(href, rel, find_attr(attrs, "as").map(Cow::as_ref), find_attr(attrs, "crossorigin").map(Cow::as_ref))
+            {
+              push(hdr);
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    for (list, rel, as_val) in [(scripts, "preload", Some("script")), (modules, "modulepreload", None)] {
+      list.iter().filter_map(|src| format_link_header(src, rel, as_val, None)).for_each(&mut push);
     }
   }
 }
@@ -121,58 +113,39 @@ impl AttrCollector {
     }
     if name.len() <= 64 {
       let mut buf = [0u8; 64];
-      buf.iter_mut().zip(name.as_bytes()).for_each(|(dst, &b)| *dst = b.to_ascii_lowercase());
+      buf.iter_mut().zip(name.as_bytes()).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
       if let Ok(low) = std::str::from_utf8(&buf[..name.len()]) {
         return map.get(low).copied();
       }
     }
     map.get(name.to_ascii_lowercase().as_str()).copied()
   }
-  pub(crate) fn push_capped(&mut self, k: Cow<'static, str>, v: Cow<'static, str>, max_len: usize) {
-    let key = cow_lower(k);
-    if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {
-      if key.as_ref() != "class" {
-        self.entries[idx].1 = v;
-      } else if !v.is_empty() {
-        let cur = &mut self.entries[idx].1;
-        if cur.is_empty() { *cur = v } else { cur.to_mut().extend([" ", &*v]) }
+  pub(crate) fn extend_capped(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>, max_len: usize) {
+    for (k, v) in attrs {
+      let key = cow_lower(k);
+      if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {
+        if key.as_ref() != "class" {
+          self.entries[idx].1 = v;
+        } else if !v.is_empty() {
+          let cur = &mut self.entries[idx].1;
+          if cur.is_empty() { *cur = v } else { cur.to_mut().extend([" ", &*v]) }
+        }
+      } else if self.entries.len() < max_len {
+        let idx = self.entries.len();
+        self.index.get_or_insert_with(Default::default).insert_if_absent(key.clone(), idx);
+        self.entries.push((key, v));
       }
-      return;
     }
-    if self.entries.len() < max_len {
-      let idx = self.entries.len();
-      self.index.get_or_insert_with(Default::default).insert_if_absent(key.clone(), idx);
-      self.entries.push((key, v));
-    }
-  }
-  pub(crate) fn extend_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
-    attrs.into_iter().for_each(|(k, v)| self.push_capped(k, v, DEFAULT_MAX_HEAD_ELEMENTS));
   }
 }
 #[derive(Default)]
 pub(crate) struct HeadCollector {
-  pub(crate) nodes: Vec<Html>,
+  nodes: Vec<Html>,
   keys: Option<Box<InlineMap<HeadKey, usize>>>,
   root_attrs: [AttrCollector; 2],
 }
-impl HeadCollector {
-  pub(crate) fn extend_root_attrs(&mut self, is_body: bool, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
-    self.root_attrs[usize::from(is_body)].extend_attrs(attrs);
-  }
-  fn push_or_descend(&mut self, mut n: Html, depth: usize, stack: &mut Vec<(usize, Html)>) {
-    match &mut n {
-      Html::Empty => {}
-      Html::HtmlAttrs(a) => self.root_attrs[0].extend_attrs(std::mem::take(a)),
-      Html::BodyAttrs(a) => self.root_attrs[1].extend_attrs(std::mem::take(a)),
-      Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
-      Html::Fragment(_) | Html::Head(_) => {}
-      other if self.nodes.len() < DEFAULT_MAX_HEAD_ELEMENTS && head_key(other).is_none_or(|k| self.keys.get_or_insert_with(Default::default).insert_if_absent(k, self.nodes.len())) => {
-        self.nodes.push(n);
-      }
-      _ => {}
-    }
-  }
-  pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
+impl Extend<Html> for HeadCollector {
+  fn extend<I: IntoIterator<Item = Html>>(&mut self, items: I) {
     let mut stack = Vec::new();
     for root in items {
       self.push_or_descend(root, 0, &mut stack);
@@ -181,23 +154,41 @@ impl HeadCollector {
       }
     }
   }
-  pub(crate) fn take_root_attrs(&mut self) -> [AttrCollector; 2] {
-    std::mem::take(&mut self.root_attrs)
+}
+impl HeadCollector {
+  pub(crate) fn nodes(&self) -> &[Html] {
+    &self.nodes
   }
-  pub(crate) fn drain_keys(mut self, seen: &mut HeadKeySet) -> Vec<Html> {
-    if let Some(map) = self.keys {
+  fn push_or_descend(&mut self, mut n: Html, depth: usize, stack: &mut Vec<(usize, Html)>) {
+    match &mut n {
+      Html::Empty => {}
+      Html::HtmlAttrs(a) => self.root_attrs[0].extend_capped(std::mem::take(a), DEFAULT_MAX_HEAD_ELEMENTS),
+      Html::BodyAttrs(a) => self.root_attrs[1].extend_capped(std::mem::take(a), DEFAULT_MAX_HEAD_ELEMENTS),
+      Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
+      Html::Fragment(_) | Html::Head(_) => {}
+      other if self.nodes.len() < DEFAULT_MAX_HEAD_ELEMENTS && head_key(other).is_none_or(|k| self.keys.get_or_insert_with(Default::default).insert_if_absent(k, self.nodes.len())) => {
+        self.nodes.push(n);
+      }
+      _ => {}
+    }
+  }
+  pub(crate) fn finish(&mut self, seen: Option<&mut HeadKeySet>) -> (Vec<Html>, [AttrCollector; 2]) {
+    let mut nodes = std::mem::take(&mut self.nodes);
+    if let Some(seen) = seen
+      && let Some(map) = self.keys.take()
+    {
       let mut drop_idx: Option<Vec<bool>> = None;
       map.for_each(|k, i| {
-        if !seen.0.insert(k) && i < self.nodes.len() {
-          drop_idx.get_or_insert_with(|| vec![false; self.nodes.len()])[i] = true;
+        if !set_insert(&mut seen.0, k) && i < nodes.len() {
+          drop_idx.get_or_insert_with(|| vec![false; nodes.len()])[i] = true;
         }
       });
       if let Some(drop_idx) = drop_idx {
         let mut it = drop_idx.into_iter();
-        self.nodes.retain(|_| !it.next().unwrap_or(false));
+        nodes.retain(|_| !it.next().unwrap_or(false));
       }
     }
-    self.nodes
+    (nodes, std::mem::take(&mut self.root_attrs))
   }
   fn push_root_attrs(dst: &mut Vec<Html>, [ha, ba]: [AttrCollector; 2]) {
     dst.extend((!ha.entries.is_empty()).then_some(Html::HtmlAttrs(ha.entries)));
@@ -206,8 +197,7 @@ impl HeadCollector {
   pub(crate) fn filter_resolved(node: Html, seen: &mut HeadKeySet) -> Html {
     let mut hc = Self::default();
     hc.extend([node]);
-    let attrs = hc.take_root_attrs();
-    let mut kept = hc.drain_keys(seen);
+    let (mut kept, attrs) = hc.finish(Some(seen));
     Self::push_root_attrs(&mut kept, attrs);
     match kept.len() {
       0 => Html::Empty,
@@ -242,17 +232,25 @@ enum HeadHook {
 }
 type ActivePred = Option<Arc<dyn Fn() -> bool + Send + Sync>>;
 
+macro_rules! head_fns {
+  ($($(#[$m:meta])* fn $n:ident($($p:tt)*) -> $r:ty = $b:expr;)*) => { $($(#[$m])* pub fn $n($($p)*) -> $r { $b })* };
+  (async $($n:ident($($p:tt)*) -> $r:ty = $b:expr;)*) => { $(pub async fn $n($($p)*) -> $r { $b })* };
+}
 #[derive(Default)]
 pub struct RenderHead(Vec<(HeadHook, ActivePred)>);
 impl RenderHead {
-  pub fn new() -> Self {
-    Self::default()
+  head_fns! {
+    fn new() -> Self = Self::default();
+    fn is_empty(&self) -> bool = self.0.is_empty();
+    fn has_active_hooks(&self) -> bool = self.0.iter().any(|(_, a)| a.as_ref().is_none_or(|p| p()));
+    fn document(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html = Self::wrap(lang, info, self.collect(info), body);
+    /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from synchronous head hooks.
+    fn collect_link_headers(&self, info: &PageInfo) -> Vec<String> = { let (mut s, mut o) = (LinkHeaderSet::default(), Vec::new()); s.collect(Some(&self.collect(info)), &[], &[], |h| o.push(h)); o };
   }
-  pub fn is_empty(&self) -> bool {
-    self.0.is_empty()
-  }
-  pub fn has_active_hooks(&self) -> bool {
-    self.0.iter().any(|(_, a)| a.as_ref().is_none_or(|p| p()))
+  head_fns! { async
+    collect_async(&self, info: &PageInfo) -> Vec<Html> = self.collect_async_with_options(info, &RenderOptions::default()).await.unwrap_or_default();
+    document_async_with_options(&self, lang: &'static str, info: &PageInfo, body: Html, opts: &RenderOptions) -> Result<Html, SsrError> = Ok(Self::wrap(lang, info, self.collect_async_with_options(info, opts).await?, body));
+    document_async(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html = Self::wrap(lang, info, self.collect_async(info).await, body);
   }
   pub fn register_fn(&mut self, f: impl Fn(&PageInfo) -> Vec<Html> + Send + Sync + 'static) -> &mut Self {
     self.0.push((HeadHook::Sync(Box::new(f)), None));
@@ -277,15 +275,15 @@ impl RenderHead {
       return document(lang, h("head").children(c.nodes), body);
     }
     let mut html_merged = AttrCollector::default();
-    html_merged.extend_attrs([(Cow::Borrowed("lang"), Cow::Borrowed(lang))].into_iter().chain(ha.entries));
+    html_merged.extend_capped([(Cow::Borrowed("lang"), Cow::Borrowed(lang))].into_iter().chain(ha.entries), DEFAULT_MAX_HEAD_ELEMENTS);
     let body_node = if ba.entries.is_empty() {
       body
     } else if let Html::Element(tag, ref mut attrs, _) = body
       && tag.eq_ignore_ascii_case("body")
     {
-      let mut merged = AttrCollector::default();
-      merged.extend_attrs(std::mem::take(attrs).into_iter().chain(ba.entries));
-      *attrs = merged.entries;
+      let mut m = AttrCollector::default();
+      m.extend_capped(std::mem::take(attrs).into_iter().chain(ba.entries), DEFAULT_MAX_HEAD_ELEMENTS);
+      *attrs = m.entries;
       body
     } else {
       Html::Fragment(vec![Html::BodyAttrs(ba.entries), body])
@@ -295,20 +293,14 @@ impl RenderHead {
   pub fn collect(&self, info: &PageInfo) -> Vec<Html> {
     let mut c = HeadCollector::default();
     for (hook, active) in &self.0 {
-      if active.as_ref().is_none_or(|p| p())
-        && let HeadHook::Sync(f) = hook
+      if let HeadHook::Sync(f) = hook
+        && active.as_ref().is_none_or(|p| p())
       {
         c.extend(f(info));
       }
     }
     HeadCollector::push_root_attrs(&mut c.nodes, c.root_attrs);
     c.nodes
-  }
-  /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from synchronous head hooks.
-  pub fn collect_link_headers(&self, info: &PageInfo) -> Vec<String> {
-    let (mut seen, mut out) = (SmallStringSet::default(), Vec::new());
-    collect_link_headers_from_nodes(&self.collect(info), &mut seen, |hdr| out.push(hdr));
-    out
   }
   pub async fn collect_async_with_options(&self, info: &PageInfo, opts: &RenderOptions) -> Result<Vec<Html>, SsrError> {
     let fail_abort = || {
@@ -318,11 +310,11 @@ impl RenderHead {
     if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
       return fail_abort();
     }
-    let active_mask: Vec<bool> = self.0.iter().map(|(_, a)| a.as_ref().is_none_or(|p| p())).collect();
+    let active: Vec<bool> = self.0.iter().map(|(_, a)| a.as_ref().is_none_or(|p| p())).collect();
     let futs: Vec<_> = self
       .0
       .iter()
-      .zip(&active_mask)
+      .zip(&active)
       .enumerate()
       .filter_map(|(i, ((hook, _), &a))| match (hook, a) {
         (HeadHook::Async(h), true) => {
@@ -337,7 +329,7 @@ impl RenderHead {
       return fail_abort();
     }
     let (mut resolved, mut c) = (results.into_iter(), HeadCollector::default());
-    for ((hook, _), _) in self.0.iter().zip(&active_mask).filter(|(_, a)| **a) {
+    for ((hook, _), _) in self.0.iter().zip(&active).filter(|(_, a)| **a) {
       match hook {
         HeadHook::Sync(f) => c.extend(f(info)),
         HeadHook::Async(_) => match resolved.next() {
@@ -354,17 +346,5 @@ impl RenderHead {
     }
     HeadCollector::push_root_attrs(&mut c.nodes, c.root_attrs);
     Ok(c.nodes)
-  }
-  pub async fn collect_async(&self, info: &PageInfo) -> Vec<Html> {
-    self.collect_async_with_options(info, &RenderOptions::default()).await.unwrap_or_default()
-  }
-  pub fn document(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
-    Self::wrap(lang, info, self.collect(info), body)
-  }
-  pub async fn document_async_with_options(&self, lang: &'static str, info: &PageInfo, body: Html, opts: &RenderOptions) -> Result<Html, SsrError> {
-    Ok(Self::wrap(lang, info, self.collect_async_with_options(info, opts).await?, body))
-  }
-  pub async fn document_async(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
-    Self::wrap(lang, info, self.collect_async(info).await, body)
   }
 }

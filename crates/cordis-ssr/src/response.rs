@@ -38,38 +38,33 @@ struct WakerSlab {
 }
 impl WakerSlab {
   fn register(&mut self, slot: &mut Option<usize>, waker: &Waker) {
-    if let Some(id) = *slot
-      && let Some(entry) = self.entries.get_mut(id)
-    {
-      match entry {
-        Some(e) if !e.will_wake(waker) => e.clone_from(waker),
+    if let Some(e) = (*slot).and_then(|id| self.entries.get_mut(id)) {
+      match e {
+        Some(w) if !w.will_wake(waker) => w.clone_from(waker),
         Some(_) => {}
-        None => (*entry, self.active) = (Some(waker.clone()), self.active + 1),
+        None => (*e, self.active) = (Some(waker.clone()), self.active + 1),
       }
       return;
     }
-    let id = if let Some(id) = self.free.pop() {
-      self.entries[id] = Some(waker.clone());
-      id
-    } else {
+    let id = self.free.pop().inspect(|&id| self.entries[id] = Some(waker.clone())).unwrap_or_else(|| {
       self.entries.push(Some(waker.clone()));
       self.entries.len() - 1
-    };
+    });
     (self.active, *slot) = (self.active + 1, Some(id));
   }
   fn deregister_id(&mut self, id: usize) {
-    if self.entries.get_mut(id).and_then(Option::take).is_some() {
-      self.active -= 1;
-      if self.active == 0 {
-        self.entries.clear();
-        self.free.clear();
-        if self.entries.capacity() > 64 {
-          self.entries.shrink_to(64);
-          self.free.shrink_to(64);
-        }
-      } else {
-        self.free.push(id);
-      }
+    if self.entries.get_mut(id).and_then(Option::take).is_none() {
+      return;
+    }
+    self.active -= 1;
+    if self.active > 0 {
+      return self.free.push(id);
+    }
+    self.entries.clear();
+    self.free.clear();
+    if self.entries.capacity() > 64 {
+      self.entries.shrink_to(64);
+      self.free.shrink_to(64);
     }
   }
 }
@@ -84,35 +79,26 @@ pub struct AbortController(Arc<AbortState>);
 /// Cancellation handle paired with an [`AbortController`] and attached to [`RenderOptions`].
 #[derive(Clone)]
 pub struct AbortSignal(Arc<AbortState>);
-impl fmt::Debug for AbortController {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("AbortController").field("aborted", &self.is_aborted()).finish()
-  }
+macro_rules! impl_abort_debug {
+  ($($t:ident),*) => {
+    $(impl fmt::Debug for $t {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(stringify!($t)).field("aborted", &self.is_aborted()).finish()
+      }
+    })*
+  };
 }
-impl fmt::Debug for AbortSignal {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("AbortSignal").field("aborted", &self.is_aborted()).finish()
-  }
-}
+impl_abort_debug!(AbortController, AbortSignal);
+macro_rules! pub_fns { ($($(#[$m:meta])* fn $n:ident($($p:tt)*) -> $r:ty = $b:expr;)*) => { $($(#[$m])* pub fn $n($($p)*) -> $r { $b })* }; }
 impl AbortController {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn signal(&self) -> AbortSignal {
-    AbortSignal(Arc::clone(&self.0))
-  }
-  pub fn is_aborted(&self) -> bool {
-    self.0.aborted.load(Ordering::Acquire)
+  pub_fns! {
+    fn new() -> Self = Self::default();
+    fn signal(&self) -> AbortSignal = AbortSignal(Arc::clone(&self.0));
+    fn is_aborted(&self) -> bool = self.0.aborted.load(Ordering::Acquire);
   }
   pub fn abort(&self) {
     if !self.0.aborted.swap(true, Ordering::AcqRel) {
-      let all = {
-        let mut g = lock(&self.0.wakers);
-        g.active = 0;
-        g.free.clear();
-        std::mem::take(&mut g.entries)
-      };
-      all.into_iter().flatten().for_each(Waker::wake);
+      std::mem::take(&mut *lock(&self.0.wakers)).entries.into_iter().flatten().for_each(Waker::wake);
     }
   }
 }
@@ -122,50 +108,40 @@ impl AbortSignal {
     self.0.aborted.load(Ordering::Acquire)
   }
   pub async fn cancelled(&self) {
-    let mut reg = AbortRegistration::new(self.clone());
-    std::future::poll_fn(move |cx| if reg.poll_aborted(cx) { Poll::Ready(()) } else { Poll::Pending }).await
+    let mut reg = AbortRegistration::from(self.clone());
+    std::future::poll_fn(move |cx| if reg.poll_aborted(Some(cx)) { Poll::Ready(()) } else { Poll::Pending }).await
   }
 }
 pub(crate) struct AbortRegistration {
-  pub(crate) signal: AbortSignal,
+  signal: AbortSignal,
   slot: Option<usize>,
 }
-impl AbortRegistration {
-  pub(crate) fn new(signal: AbortSignal) -> Self {
+impl From<AbortSignal> for AbortRegistration {
+  fn from(signal: AbortSignal) -> Self {
     Self { signal, slot: None }
   }
-  pub(crate) fn poll_aborted(&mut self, cx: &mut Context<'_>) -> bool {
-    if self.signal.is_aborted() {
-      return true;
-    }
-    let mut wakers = lock(&self.signal.0.wakers);
-    self.signal.is_aborted() || {
-      wakers.register(&mut self.slot, cx.waker());
-      false
-    }
-  }
-  pub(crate) fn deregister(&mut self) {
-    if let Some(id) = self.slot.take()
-      && !self.signal.is_aborted()
-    {
-      lock(&self.signal.0.wakers).deregister_id(id);
-    }
+}
+impl AbortRegistration {
+  pub(crate) fn poll_aborted(&mut self, cx: Option<&mut Context<'_>>) -> bool {
+    self.signal.is_aborted()
+      || cx.is_some_and(|cx| {
+        let mut wakers = lock(&self.signal.0.wakers);
+        self.signal.is_aborted() || {
+          wakers.register(&mut self.slot, cx.waker());
+          false
+        }
+      })
   }
 }
 impl Drop for AbortRegistration {
   fn drop(&mut self) {
-    self.deregister();
+    if let Some(id) = self.slot.take().filter(|_| !self.signal.is_aborted()) {
+      lock(&self.signal.0.wakers).deregister_id(id);
+    }
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-struct TimerState {
-  dur: Option<Duration>,
-  deadline: Option<tokio::time::Instant>,
-  expired_zero: bool,
-  sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-  label: &'static str,
-  id: u64,
-}
+type TimerState = (Option<Duration>, Option<tokio::time::Instant>, bool, Option<Pin<Box<tokio::time::Sleep>>>, &'static str, u64);
 pub(crate) struct TimeoutFuture<F> {
   fut: F,
   abort: Option<AbortRegistration>,
@@ -175,12 +151,11 @@ pub(crate) struct TimeoutFuture<F> {
 impl<F: Unpin> Unpin for TimeoutFuture<F> {}
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
   pub(crate) fn new_checked(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64, has_rt: bool, abort: Option<AbortSignal>) -> Self {
-    let abort = abort.map(AbortRegistration::new);
+    let abort = abort.map(AbortRegistration::from);
     #[cfg(not(target_arch = "wasm32"))]
     {
       let dur = if has_rt { boundary.into_iter().chain(rem).min() } else { None };
-      let deadline = dur.and_then(|d| tokio::time::Instant::now().checked_add(d));
-      Self { fut, abort, timer: TimerState { dur, deadline, expired_zero: dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO), sleep: None, label, id } }
+      Self { fut, abort, timer: (dur, dur.and_then(|d| tokio::time::Instant::now().checked_add(d)), dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO), None, label, id) }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -191,31 +166,31 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
   #[cfg(not(target_arch = "wasm32"))]
   #[cold]
   fn timeout_err(&mut self) -> Poll<Result<T, SsrError>> {
-    self.abort.as_mut().map(AbortRegistration::deregister);
-    Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, self.timer.dur.unwrap_or(Duration::ZERO).as_millis()))))
+    self.abort = None;
+    Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.4, self.timer.5, self.timer.0.unwrap_or(Duration::ZERO).as_millis()))))
   }
 }
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFuture<F> {
   type Output = Result<T, SsrError>;
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    if self.abort.as_ref().is_some_and(|r| r.signal.is_aborted()) {
+    if self.abort.as_mut().is_some_and(|r| r.poll_aborted(None)) {
       return Poll::Ready(Err(SsrError::Aborted));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if self.timer.expired_zero {
+    if self.timer.2 {
       return self.timeout_err();
     }
     if let Poll::Ready(v) = Pin::new(&mut self.fut).poll(cx) {
-      self.abort.as_mut().map(AbortRegistration::deregister);
+      self.abort = None;
       return Poll::Ready(v);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(deadline) = self.timer.deadline
-      && self.timer.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline))).as_mut().poll(cx).is_ready()
+    if let Some(deadline) = self.timer.1
+      && self.timer.3.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline))).as_mut().poll(cx).is_ready()
     {
       return self.timeout_err();
     }
-    if self.abort.as_mut().is_some_and(|reg| reg.poll_aborted(cx)) { Poll::Ready(Err(SsrError::Aborted)) } else { Poll::Pending }
+    if self.abort.as_mut().is_some_and(|reg| reg.poll_aborted(Some(cx))) { Poll::Ready(Err(SsrError::Aborted)) } else { Poll::Pending }
   }
 }
 pub(crate) async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(
@@ -267,7 +242,7 @@ impl ResponseMetaState {
   fn sorted_entries(&self) -> Vec<&HeaderEntry> {
     let mut flat = Vec::with_capacity(self.count);
     if let Some(map) = self.headers.as_deref() {
-      map.values().for_each(|(_, entries)| flat.extend(entries.iter()));
+      map.values().for_each(|(_, es)| flat.extend(es));
     }
     flat.sort_unstable_by_key(|e| e.0);
     flat
@@ -290,31 +265,28 @@ impl fmt::Debug for ResponseMeta {
 }
 impl PartialEq for ResponseMeta {
   fn eq(&self, other: &Self) -> bool {
-    if Arc::ptr_eq(&self.0, &other.0) {
-      return true;
+    Arc::ptr_eq(&self.0, &other.0) || {
+      let (a, b) = if (Arc::as_ptr(&self.0) as usize) < (Arc::as_ptr(&other.0) as usize) { (&self.0, &other.0) } else { (&other.0, &self.0) };
+      *lock(a) == *lock(b)
     }
-    let (a, b) = if (Arc::as_ptr(&self.0) as usize) < (Arc::as_ptr(&other.0) as usize) { (&self.0, &other.0) } else { (&other.0, &self.0) };
-    *lock(a) == *lock(b)
   }
 }
 impl Eq for ResponseMeta {}
 impl ResponseMeta {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn with_limits(max_headers: usize, max_header_bytes: usize) -> Self {
-    Self(Arc::new(Mutex::new(ResponseMetaState { max_headers, max_header_bytes, ..ResponseMetaState::default() })))
+  pub_fns! {
+    fn new() -> Self = Self::default();
+    fn with_limits(max_headers: usize, max_header_bytes: usize) -> Self = Self(Arc::new(Mutex::new(ResponseMetaState { max_headers, max_header_bytes, ..ResponseMetaState::default() })));
+    fn set_status(&self, status: u16) -> bool = (100..=599).contains(&status) && self.try_mutate(|g| { g.status = Some(status); true });
+    fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool = self.push_header(name.into(), value.into(), true);
+    fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool = self.push_header(name.into(), value.into(), false);
+    fn seal(&self) -> () = lock(&self.0).sealed = true;
+    fn is_sealed(&self) -> bool = lock(&self.0).sealed;
+    fn status(&self) -> Option<u16> = lock(&self.0).status;
+    fn headers(&self) -> Vec<(String, String)> = lock(&self.0).sorted_entries().into_iter().map(|(_, _, k, v)| (k.clone(), v.clone())).collect();
   }
   fn try_mutate(&self, f: impl FnOnce(&mut ResponseMetaState) -> bool) -> bool {
     let mut g = lock(&self.0);
     !g.sealed && f(&mut g)
-  }
-  pub fn set_status(&self, status: u16) -> bool {
-    (100..=599).contains(&status)
-      && self.try_mutate(|g| {
-        g.status = Some(status);
-        true
-      })
   }
   fn try_set_header_locked(g: &mut ResponseMetaState, name: String, value: String, replace: bool) -> bool {
     if name.len() > DEFAULT_MAX_HEADER_NAME_BYTES {
@@ -332,14 +304,14 @@ impl ResponseMeta {
     let entry = (g.next_seq, replace, name, value);
     g.next_seq = g.next_seq.wrapping_add(1);
     let map = g.headers.get_or_insert_with(Default::default);
-    if let Some((bts, entries)) = map.get_mut(low_key) {
+    if let Some((bts, es)) = map.get_mut(low_key) {
       if replace {
-        entries.clear();
+        es.clear();
         *bts = entry_bytes;
       } else {
         *bts = bts.saturating_add(entry_bytes);
       }
-      entries.push(entry);
+      es.push(entry);
     } else {
       map.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
     }
@@ -356,12 +328,6 @@ impl ResponseMeta {
   pub(crate) fn append_validated_link_header(&self, value: String) -> bool {
     value.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && self.try_mutate(|g| Self::try_set_header_locked(g, "link".into(), value, false))
   }
-  pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
-    self.push_header(name.into(), value.into(), true)
-  }
-  pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
-    self.push_header(name.into(), value.into(), false)
-  }
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
     let loc = location.into();
     (300..=399).contains(&status)
@@ -373,18 +339,6 @@ impl ResponseMeta {
           true
         }
       })
-  }
-  pub fn seal(&self) {
-    lock(&self.0).sealed = true;
-  }
-  pub fn is_sealed(&self) -> bool {
-    lock(&self.0).sealed
-  }
-  pub fn status(&self) -> Option<u16> {
-    lock(&self.0).status
-  }
-  pub fn headers(&self) -> Vec<(String, String)> {
-    lock(&self.0).sorted_entries().into_iter().map(|(_, _, k, v)| (k.clone(), v.clone())).collect()
   }
   pub fn apply_headers(&self, mut set: impl FnMut(&str, &str), mut append: impl FnMut(&str, &str)) {
     let ops: Vec<_> = lock(&self.0).sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.clone(), v.clone())).collect();
@@ -410,7 +364,7 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
     "non-WASI wasm32 has no OS CSPRNG; supply a nonce generator via RenderOptions::with_nonce_generator or RenderOptions::try_for_request_with, or set NoncePolicy::Disabled".into(),
   ))
 }
-pub(crate) fn is_valid_csp_nonce(nonce: &str) -> bool {
+fn is_valid_csp_nonce(nonce: &str) -> bool {
   let b = nonce.as_bytes();
   let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
   pad <= 2 && pad < b.len() && b[..b.len() - pad].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_'))
@@ -424,7 +378,7 @@ pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> 
   }
 }
 type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
-pub(crate) type ErrorObserver = Arc<dyn Fn(&SsrError) + Send + Sync>;
+type ErrorObserver = Arc<dyn Fn(&SsrError) + Send + Sync>;
 type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
 type NonceGenerator = Arc<dyn Fn() -> Result<String, SsrError> + Send + Sync>;
 #[derive(Clone)]
@@ -452,34 +406,15 @@ pub struct RenderOptions {
 }
 impl fmt::Debug for RenderOptions {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let (mut d, fn_opt) = (f.debug_struct("RenderOptions"), |b: bool| b.then_some("<fn>"));
-    [
-      ("nonce", &self.nonce as &dyn fmt::Debug),
-      ("nonce_policy", &self.nonce_policy),
-      ("nonce_generator", &fn_opt(self.nonce_generator.is_some())),
-      ("error_mode", &self.error_mode),
-      ("streaming_mode", &self.streaming_mode),
-      ("boundary_timeout", &self.boundary_timeout),
-      ("shell_timeout", &self.shell_timeout),
-      ("render_timeout", &self.render_timeout),
-      ("max_output_bytes", &self.max_output_bytes),
-      ("max_suspense_boundaries", &self.max_suspense_boundaries),
-      ("error_fallback", &fn_opt(self.error_fallback.is_some())),
-      ("on_error", &fn_opt(self.on_error.is_some())),
-      ("on_shell_ready", &fn_opt(self.on_shell_ready.is_some())),
-      ("on_shell_error", &fn_opt(self.on_shell_error.is_some())),
-      ("on_all_ready", &fn_opt(self.on_all_ready.is_some())),
-      ("abort_signal", &self.abort_signal),
-      ("response", &self.response),
-      ("emit_link_headers", &self.emit_link_headers),
-      ("bootstrap_scripts", &self.bootstrap_scripts),
-      ("bootstrap_modules", &self.bootstrap_modules),
-    ]
-    .into_iter()
-    .for_each(|(k, v)| {
-      d.field(k, v);
-    });
-    d.finish()
+    let (mut s, fn_opt) = (f.debug_struct("RenderOptions"), |b: bool| b.then_some("<fn>"));
+    macro_rules! df { ($($k:ident),*) => { $(s.field(stringify!($k), &self.$k);)* }; }
+    macro_rules! ff { ($($k:ident),*) => { $(s.field(stringify!($k), &fn_opt(self.$k.is_some()));)* }; }
+    df!(
+      nonce, nonce_policy, error_mode, streaming_mode, boundary_timeout, shell_timeout, render_timeout, max_output_bytes, max_suspense_boundaries, abort_signal, response, emit_link_headers,
+      bootstrap_scripts, bootstrap_modules
+    );
+    ff!(nonce_generator, error_fallback, on_error, on_shell_ready, on_shell_error, on_all_ready);
+    s.finish()
   }
 }
 impl Default for RenderOptions {
@@ -540,13 +475,12 @@ impl RenderOptions {
   pub async fn await_boundary<T, F: Future<Output = Result<T, SsrError>>>(&self, fut: F) -> Result<T, SsrError> {
     await_timeout(fut, self.boundary_timeout, self.render_timeout, "boundary", 0, self.abort_signal.clone()).await
   }
-  pub fn with_user_agent(mut self, user_agent: Option<&str>) -> Self {
-    self.streaming_mode = self.resolve_streaming_mode(user_agent);
-    self
-  }
-  #[inline]
-  pub fn resolve_streaming_mode(&self, user_agent: Option<&str>) -> StreamingMode {
-    if user_agent.is_some_and(is_html_limited_bot) { StreamingMode::InOrder } else { self.streaming_mode }
+  pub_fns! {
+    fn with_user_agent(mut self, user_agent: Option<&str>) -> Self = { self.streaming_mode = self.resolve_streaming_mode(user_agent); self };
+    #[inline]
+    fn resolve_streaming_mode(&self, user_agent: Option<&str>) -> StreamingMode = if user_agent.is_some_and(is_html_limited_bot) { StreamingMode::InOrder } else { self.streaming_mode };
+    fn try_for_request(&self) -> Result<Self, SsrError> = if let Some(g) = &self.nonce_generator { self.try_for_request_with(|| g()) } else { self.try_for_request_with(try_generate_csp_nonce) };
+    fn for_request(&self) -> Self = self.try_for_request().unwrap_or_else(|_| Self { response: ResponseMeta::new(), nonce: None, ..self.clone() });
   }
   pub fn apply_response_headers(&self, mut set_status: impl FnMut(u16), mut has_header: impl FnMut(&str) -> bool, mut set_header: impl FnMut(&str, &str), mut append_header: impl FnMut(&str, &str)) {
     if let Some(status) = self.response.status() {
@@ -568,23 +502,15 @@ impl RenderOptions {
     }
   }
   pub fn try_for_request_with<F: FnOnce() -> Result<String, SsrError>>(&self, gen_nonce: F) -> Result<Self, SsrError> {
-    let mut copy = self.clone();
-    copy.response = ResponseMeta::new();
-    copy.nonce = if self.nonce_policy == NoncePolicy::PerRequest {
-      let nonce = gen_nonce()?;
-      if !is_valid_csp_nonce(&nonce) {
-        return Err(SsrError::Deferred(if nonce.is_empty() { "CSP nonce generator returned empty nonce" } else { "CSP nonce generator returned invalid nonce" }.into()));
+    let nonce = if self.nonce_policy == NoncePolicy::PerRequest {
+      let n = gen_nonce()?;
+      if !is_valid_csp_nonce(&n) {
+        return Err(SsrError::Deferred(if n.is_empty() { "CSP nonce generator returned empty nonce" } else { "CSP nonce generator returned invalid nonce" }.into()));
       }
-      Some(nonce)
+      Some(n)
     } else {
       None
     };
-    Ok(copy)
-  }
-  pub fn try_for_request(&self) -> Result<Self, SsrError> {
-    if let Some(g) = &self.nonce_generator { self.try_for_request_with(|| g()) } else { self.try_for_request_with(try_generate_csp_nonce) }
-  }
-  pub fn for_request(&self) -> Self {
-    self.try_for_request().unwrap_or_else(|_| Self { response: ResponseMeta::new(), nonce: None, ..self.clone() })
+    Ok(Self { response: ResponseMeta::new(), nonce, ..self.clone() })
   }
 }
