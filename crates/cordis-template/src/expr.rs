@@ -12,10 +12,9 @@ pub(crate) struct ScopeTable<'a> {
   map: Option<HashMap<&'a str, u32>>,
 }
 impl<'a> ScopeTable<'a> {
-  pub(crate) fn new() -> Self {
-    Self { small: Vec::with_capacity(8), map: None }
+  pub(crate) const fn new() -> Self {
+    Self { small: Vec::new(), map: None }
   }
-  #[inline]
   pub(crate) fn get(&self, name: &str) -> Option<u32> {
     self.map.as_ref().map_or_else(|| self.small.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)), |m| m.get(name).copied())
   }
@@ -38,23 +37,20 @@ impl<'a> ScopeTable<'a> {
   pub(crate) fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
     (
       name,
-      if let Some(m) = &mut self.map {
-        m.insert(name, slot)
-      } else {
-        self.small.push((name, slot));
-        None
-      },
+      self.map.as_mut().map_or_else(
+        || {
+          self.small.push((name, slot));
+          None
+        },
+        |m| m.insert(name, slot),
+      ),
     )
   }
   pub(crate) fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
-    if let Some(m) = &mut self.map {
-      if let Some(old) = prev {
-        m.insert(name, old);
-      } else {
-        m.remove(name);
-      }
-    } else {
-      self.small.pop();
+    match (&mut self.map, prev) {
+      (Some(m), Some(old)) => _ = m.insert(name, old),
+      (Some(m), None) => _ = m.remove(name),
+      (None, _) => _ = self.small.pop(),
     }
   }
 }
@@ -89,6 +85,7 @@ pub(crate) fn compile_frontmatter_into<'a>(
   src: &'a str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, scopes: &mut ScopeTable<'a>, next_slot: &mut u32,
 ) -> Result<Frontmatter, TemplateError> {
   let (mut imports, mut bindings, mut off, mut line_num) = (Vec::new(), Vec::new(), base.offset, base.line);
+  let max_depth = limits.max_depth.min(MAX_EXEC_BUILD_DEPTH);
   for line in src.split_inclusive('\n') {
     let (line_off, cur_line, col_base) = (off, line_num, if line_num == base.line { base.column } else { 1 });
     (off, line_num) = (off + line.len(), line_num + 1);
@@ -100,7 +97,7 @@ pub(crate) fn compile_frontmatter_into<'a>(
     }
     let sp = SourceSpan::new(cur_line, col_base + lead_ws, line_off + lead_ws);
     let stmt = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
-    let mut p = ExprParser { s: stmt, i: 0, base: sp, depth: 1, max_depth: limits.max_depth.min(MAX_EXEC_BUILD_DEPTH), arena, lookup_slot: &|_| None };
+    let mut p = ExprParser { s: stmt, i: 0, base: sp, depth: 1, max_depth, arena, lookup_slot: &|_| None };
     if p.eat_kw("import") {
       let name = p.take_ident().filter(|_| p.eat_kw("from")).ok_or_else(|| TemplateError::parse("expected `import Name from \"./path\"`", sp))?.to_owned();
       let path = p.parse_string()?;
@@ -150,7 +147,6 @@ struct ExprParser<'a, 's, F: Fn(&str) -> Option<u32>> {
   lookup_slot: &'s F,
 }
 impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
-  #[inline]
   fn push(&mut self, node: ExprNode) -> Result<ExprId, TemplateError> {
     if self.arena.len() >= MAX_EXPR_NODES {
       return Err(TemplateError::parse(format!("expression arena exceeds maximum of {MAX_EXPR_NODES} nodes"), self.span()));
@@ -159,21 +155,18 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
     self.arena.push(node);
     Ok(id)
   }
-  #[inline]
   fn check_peak(&self, peak: usize) -> Result<u16, TemplateError> {
     (peak <= MAX_EXPR_STACK).then_some(peak as u16).ok_or_else(|| TemplateError::parse(format!("expression stack depth {peak} exceeds maximum of {MAX_EXPR_STACK}"), self.span()))
   }
   fn span(&self) -> SourceSpan {
     self.base.advance(self.s, self.i)
   }
-  #[inline]
   fn ws(&mut self) {
     let bytes = self.s.as_bytes();
     while self.i < bytes.len() && bytes[self.i].is_ascii_whitespace() {
       self.i += 1;
     }
   }
-  #[inline]
   fn eat_byte(&mut self, ch: u8) -> bool {
     self.ws();
     let hit = self.s.as_bytes().get(self.i) == Some(&ch);
@@ -235,15 +228,13 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
     })
   }
   fn parse_unary(&mut self) -> Result<(ExprId, u16), TemplateError> {
-    if self.eat_byte(b'!') {
-      let (inner, peak) = self.scoped_depth(true, Self::parse_unary)?;
-      return Ok((self.push(ExprNode::Not(inner))?, peak.max(1)));
-    }
     self.ws();
-    if self.s.as_bytes().get(self.i) == Some(&b'-') && !self.s.as_bytes().get(self.i + 1).is_some_and(u8::is_ascii_digit) {
+    let b = self.s.as_bytes();
+    if b.get(self.i) == Some(&b'!') || (b.get(self.i) == Some(&b'-') && !b.get(self.i + 1).is_some_and(u8::is_ascii_digit)) {
+      let is_not = b[self.i] == b'!';
       self.i += 1;
       let (inner, peak) = self.scoped_depth(true, Self::parse_unary)?;
-      return Ok((self.push(ExprNode::Neg(inner))?, peak.max(1)));
+      return Ok((self.push(if is_not { ExprNode::Not(inner) } else { ExprNode::Neg(inner) })?, peak.max(1)));
     }
     let (mut expr, mut peak) = self.parse_primary()?;
     self.ws();
@@ -253,33 +244,28 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
     self.scoped_depth(false, |p| {
       loop {
         p.ws();
+        let is_props = matches!(p.arena.get(expr.0 as usize), Some(ExprNode::PropsMap));
         match p.s.as_bytes().get(p.i) {
           Some(&b'.') => {
             p.i += 1;
             p.bump_depth()?;
             p.ws();
             let field = p.take_ident().ok_or_else(|| TemplateError::parse("expected property name after `.`", p.span()))?.to_owned();
-            expr = if matches!(p.arena.get(expr.0 as usize), Some(ExprNode::PropsMap)) {
-              if expr.0 as usize + 1 == p.arena.len() {
-                p.arena.pop();
-              }
-              p.push(ExprNode::PropField(field))?
-            } else {
-              p.push(ExprNode::Field(expr, field))?
-            };
-            peak = peak.max(1);
+            if is_props && expr.0 as usize + 1 == p.arena.len() {
+              p.arena.pop();
+            }
+            (expr, peak) = (p.push(if is_props { ExprNode::PropField(field) } else { ExprNode::Field(expr, field) })?, peak.max(1));
           }
           Some(&b'[') => {
             p.i += 1;
             p.bump_depth()?;
             let (idx, idx_peak) = p.parse_ternary()?;
             p.expect(b']', "expected `]`")?;
-            if matches!(p.arena.get(expr.0 as usize), Some(ExprNode::PropsMap)) {
-              (expr, peak) = (p.push(ExprNode::PropIndex(idx))?, idx_peak.max(1));
+            (expr, peak) = if is_props {
+              (p.push(ExprNode::PropIndex(idx))?, idx_peak.max(1))
             } else {
-              peak = p.check_peak(usize::from(peak).max(usize::from(idx_peak).saturating_add(1)).max(1))?;
-              expr = p.push(ExprNode::Index(expr, idx))?;
-            }
+              (p.push(ExprNode::Index(expr, idx))?, p.check_peak(usize::from(peak).max(usize::from(idx_peak).saturating_add(1)).max(1))?)
+            };
           }
           _ => return Ok((expr, peak)),
         }
@@ -320,26 +306,21 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
         Ok((self.push(ExprNode::List(items))?, peak))
       }
       b'"' | b'\'' => {
-        let st = self.parse_string()?;
-        Ok((self.push(ExprNode::Literal(TemplateValue::String(st)))?, 1))
+        let s = self.parse_string()?;
+        Ok((self.push(ExprNode::Literal(TemplateValue::String(s)))?, 1))
       }
       _ if b.is_ascii_digit() || (b == b'-' && bytes.get(start + 1).is_some_and(u8::is_ascii_digit)) => {
         let mut p = start + usize::from(b == b'-');
-        while bytes.get(p).is_some_and(u8::is_ascii_digit) {
-          p += 1;
-        }
+        p += bytes[p..].iter().take_while(|c| c.is_ascii_digit()).count();
         let is_float = bytes.get(p) == Some(&b'.') && bytes.get(p + 1).is_some_and(u8::is_ascii_digit);
         if is_float {
-          p += 1;
-          while bytes.get(p).is_some_and(u8::is_ascii_digit) {
-            p += 1;
-          }
+          p += 1 + bytes[p + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
         }
         self.i = p;
         let lit = if is_float {
-          TemplateValue::Float(self.s[start..p].parse::<f64>().map_err(|_| TemplateError::parse("invalid float", sp0()))?)
+          TemplateValue::Float(self.s[start..p].parse().map_err(|_| TemplateError::parse("invalid float", sp0()))?)
         } else {
-          TemplateValue::Int(self.s[start..p].parse::<i64>().map_err(|_| TemplateError::parse("invalid int", sp0()))?)
+          TemplateValue::Int(self.s[start..p].parse().map_err(|_| TemplateError::parse("invalid int", sp0()))?)
         };
         Ok((self.push(ExprNode::Literal(lit))?, 1))
       }
@@ -351,29 +332,15 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
           let (args, peak) = self.parse_list(b')')?;
           Ok((self.push(ExprNode::Call { name: name.to_owned(), args })?, peak))
         }
-        Some(name) => {
-          let node = match (self.lookup_slot)(name) {
-            Some(slot) => ExprNode::Local(slot),
-            None if name == "props" => ExprNode::PropsMap,
-            None => ExprNode::Var(name.to_owned()),
-          };
-          Ok((self.push(node)?, 1))
-        }
+        Some(name) => Ok((self.push((self.lookup_slot)(name).map_or_else(|| if name == "props" { ExprNode::PropsMap } else { ExprNode::Var(name.to_owned()) }, ExprNode::Local))?, 1)),
         None => Err(TemplateError::parse(format!("unexpected token at `{}`", &self.s[self.i..]), sp0())),
       },
     }
   }
-  #[inline]
   fn take_ident(&mut self) -> Option<&'a str> {
-    let bytes = self.s.as_bytes();
-    let start = self.i;
-    if !bytes.get(start).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
-      return None;
-    }
-    let mut p = start + 1;
-    while bytes.get(p).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
-      p += 1;
-    }
+    let (bytes, start) = (self.s.as_bytes(), self.i);
+    bytes.get(start).filter(|b| b.is_ascii_alphabetic() || **b == b'_')?;
+    let p = start + 1 + bytes[start + 1..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
     self.i = p;
     Some(&self.s[start..p])
   }
@@ -382,12 +349,12 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
     let (bytes, sp0) = (s.as_bytes(), || base.advance(s, start));
     let q = bytes.get(start).copied().filter(|&c| matches!(c, b'"' | b'\'')).ok_or_else(|| TemplateError::parse("expected quoted string", sp0()))?;
     let mut cur = start + 1;
-    let first = find_byte2(q, b'\\', &bytes[cur..]).ok_or_else(|| TemplateError::parse("unterminated string literal", sp0()))?;
-    if bytes[cur + first] == q {
-      self.i = cur + first + 1;
-      return Ok(s[cur..cur + first].to_owned());
+    let mut rel = find_byte2(q, b'\\', &bytes[cur..]).ok_or_else(|| TemplateError::parse("unterminated string literal", sp0()))?;
+    if bytes[cur + rel] == q {
+      self.i = cur + rel + 1;
+      return Ok(s[cur..cur + rel].to_owned());
     }
-    let (mut out, mut rel) = (String::with_capacity(first + 16), first);
+    let mut out = String::with_capacity(rel + 16);
     loop {
       let pos = cur + rel;
       out.push_str(&s[cur..pos]);
