@@ -1,13 +1,9 @@
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-
+use crate::cache::{TemplateCache, TemplateId, normalize_path};
 use cordis_core::lock;
 use cordis_fs::{Fs, FsResult, PathInput, WatchEvent, WatchEventKind, WatchOptions, Watcher};
-
-use crate::cache::{TemplateCache, TemplateId, normalize_path};
-
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 const DEFAULT_TEMPLATE_DEBOUNCE_MS: u64 = 50;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateWatchInvalidation {
   pub path: PathBuf,
@@ -15,14 +11,12 @@ pub struct TemplateWatchInvalidation {
   pub invalidated: Vec<TemplateId>,
 }
 pub type InvalidationListener = Arc<dyn Fn(TemplateWatchInvalidation) + Send + Sync>;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TemplateWatchEviction {
   #[default]
   Immediate,
   OnRemoveOnly,
 }
-
 #[derive(Debug, Clone, Default)]
 pub struct TemplateWatchOptions {
   pub root_dir: Option<PathBuf>,
@@ -34,19 +28,15 @@ impl TemplateWatchOptions {
     Self::default()
   }
   pub fn with_root_dir(mut self, root_dir: impl Into<PathBuf>) -> Self {
-    self.root_dir = Some(root_dir.into());
-    self
+    (self.root_dir = Some(root_dir.into()), self).1
   }
   pub fn with_eviction(mut self, eviction: TemplateWatchEviction) -> Self {
-    self.eviction = eviction;
-    self
+    (self.eviction = eviction, self).1
   }
   pub fn with_debounce_ms(mut self, debounce_ms: u64) -> Self {
-    self.debounce_ms = Some(debounce_ms);
-    self
+    (self.debounce_ms = Some(debounce_ms), self).1
   }
 }
-
 pub struct TemplateWatcher {
   watcher: Arc<Watcher>,
   unsub: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -102,9 +92,7 @@ impl TemplateWatcher {
           || (!path.starts_with(&raw_root) && cur.as_deref().is_none_or(|c| !path.starts_with(c)))
         {
           let fresh = canonicalize_distinct(&raw_root);
-          if fresh != *cur {
-            (*prev, *cur) = (cur.take(), fresh);
-          }
+          (fresh != *cur).then(|| (*prev, *cur) = (cur.take(), fresh));
         }
         (cur.clone(), prev.clone())
       } else {
@@ -136,9 +124,7 @@ impl TemplateWatcher {
         WatchEventKind::Any if is_tpl => Some(if evict_on_modify {
           let mut c = lock::write(&cache);
           let mut evicted = c.evict_paths(&keys);
-          if c.has_dir_prefixes(&keys, true) {
-            evicted.extend(c.evict_dir_prefixes(&keys, false));
-          }
+          c.has_dir_prefixes(&keys, true).then(|| evicted.extend(c.evict_dir_prefixes(&keys, false)));
           evicted
         } else {
           Vec::new()
@@ -155,19 +141,13 @@ impl TemplateWatcher {
         }
         _ => None,
       };
-      if let (Some(invalidated), Some(l)) = (inv, on_inv.as_ref()) {
-        l(TemplateWatchInvalidation { path, kind: ev.kind, invalidated });
-      }
+      inv.zip(on_inv.as_ref()).into_iter().for_each(|(invalidated, l)| l(TemplateWatchInvalidation { path: path.clone(), kind: ev.kind, invalidated }));
     });
     Self { watcher, unsub: Mutex::new(Some(unsub)), owns_watcher }
   }
   pub fn dispose(&self) {
-    if let Some(u) = lock::lock(&self.unsub).take() {
-      u();
-    }
-    if self.owns_watcher {
-      self.watcher.dispose();
-    }
+    lock::lock(&self.unsub).take().into_iter().for_each(|u| u());
+    self.owns_watcher.then(|| self.watcher.dispose());
   }
 }
 impl Drop for TemplateWatcher {
@@ -175,15 +155,12 @@ impl Drop for TemplateWatcher {
     self.dispose();
   }
 }
-
 fn canonicalize_distinct(root: &Path) -> Option<PathBuf> {
   std::fs::canonicalize(root).ok().map(|c| normalize_path(&c)).filter(|c| c != root)
 }
-
 fn url_to_normalized_path(file_path: Result<PathBuf, ()>, raw_path: &str) -> PathBuf {
   normalize_path(&file_path.unwrap_or_else(|()| PathBuf::from(cordis_fs::decode_percent_strict(raw_path).unwrap_or_else(|| raw_path.to_owned()))))
 }
-
 pub fn is_template_path(path: &Path) -> bool {
   path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cordis") || e.eq_ignore_ascii_case("astro"))
 }

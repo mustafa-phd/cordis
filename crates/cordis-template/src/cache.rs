@@ -1,3 +1,14 @@
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+use crate::ir::DEFAULT_MAX_COMPONENT_DEPTH;
+use crate::{
+  compiler::TemplateCompiler,
+  error::TemplateError,
+  ir::{CompiledTemplate, ComponentLibrary, ExecProgram, PropSchema, compute_template_hash},
+};
+use arc_swap::ArcSwapOption;
+use cordis_core::lock;
+use cordis_integrity::{Blake3Hash, IntegrityLedger};
+use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
   collections::{HashMap, HashSet, VecDeque},
@@ -7,36 +18,20 @@ use std::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
   },
 };
-
-use arc_swap::ArcSwapOption;
-use cordis_core::lock;
-use cordis_integrity::{Blake3Hash, IntegrityLedger};
-use serde::{Deserialize, Serialize};
-
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-use crate::ir::DEFAULT_MAX_COMPONENT_DEPTH;
-use crate::{
-  compiler::TemplateCompiler,
-  error::TemplateError,
-  ir::{CompiledTemplate, ComponentLibrary, ComponentSlot, DEFAULT_SLOT, ExecProgram, FastPropArg, PropSchema, StrSpan, compute_template_hash},
-};
-
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
 pub const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
 const MAX_CLOCK_SECOND_CHANCES: usize = 8;
 const RESOLVED_SHARDS: usize = 64;
-
+const HASH_PATH_DELTA_LIMIT: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct TemplateId(pub u64);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheStatus {
   Compiled,
   Deduplicated,
   Unchanged,
 }
-
 #[derive(Debug, Clone)]
 pub struct CacheUpdateOutcome {
   pub status: CacheStatus,
@@ -44,23 +39,17 @@ pub struct CacheUpdateOutcome {
   pub hash: Blake3Hash,
   pub template: Arc<CompiledTemplate>,
 }
-
 static EMPTY_COMPONENTS: LazyLock<Arc<ComponentLibrary>> = LazyLock::new(|| Arc::new(ComponentLibrary::new()));
 static EMPTY_BY_PATH: LazyLock<Arc<ScopedByPath>> = LazyLock::new(|| Arc::new(HashMap::new()));
 static EMPTY_HASH_PATH: LazyLock<Arc<HashPathTable>> = LazyLock::new(|| Arc::new(HashMap::new()));
 static EMPTY_FLAT_PATHS: LazyLock<Arc<FlatPaths>> = LazyLock::new(|| Arc::new(HashMap::new()));
-
 pub(crate) type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
 type ScopedByPath = HashMap<Arc<Path>, ScopeMap>;
 type FlatPaths = HashMap<Arc<str>, (Blake3Hash, Arc<Path>)>;
 type HashPathTable = HashMap<Blake3Hash, Option<Arc<Path>>>;
 type HashPathDelta = HashMap<Blake3Hash, Option<Option<Arc<Path>>>>;
-
-const HASH_PATH_DELTA_LIMIT: usize = 64;
-
-type PlanCallEntry = (u32, Option<Box<[u16]>>, Option<Box<[u16]>>);
+type PlanCallEntry = (u32, Option<Box<[u8]>>, Option<Box<[u8]>>);
 type PlanNode = (Arc<CompiledTemplate>, Arc<ExecProgram>, Option<Arc<Path>>, Vec<Option<PlanCallEntry>>);
-
 #[derive(Default)]
 pub(crate) struct ResolvedPlan {
   nodes: Vec<PlanNode>,
@@ -72,7 +61,7 @@ impl ResolvedPlan {
   }
   #[inline]
   #[allow(clippy::type_complexity)]
-  pub fn call(&self, node_idx: u32, call_idx: u32) -> Option<(&CompiledTemplate, &ExecProgram, Option<&Path>, u32, Option<&[u16]>, Option<&[u16]>)> {
+  pub fn call(&self, node_idx: u32, call_idx: u32) -> Option<(&CompiledTemplate, &ExecProgram, Option<&Path>, u32, Option<&[u8]>, Option<&[u8]>)> {
     let (child_idx, pm, sm) = self.nodes[node_idx as usize].3.get(call_idx as usize)?.as_ref()?;
     let c = &self.nodes[*child_idx as usize];
     Some((c.0.as_ref(), c.1.as_ref(), c.2.as_deref(), *child_idx, pm.as_deref(), sm.as_deref()))
@@ -92,44 +81,17 @@ impl ResolvedPlan {
         .map(|comp| {
           let (cp, ct) = graph.scoped.resolve_in_scope(&graph.components, scope_map, allow_flat, prog.pool_str(comp.name))?;
           let (cp, ct, cprog) = (cp.cloned(), Arc::clone(ct), ct.exec_program_arc().ok()?);
-          let mk = |ok: bool, len: usize, f: &dyn Fn(&mut [u16])| {
-            ok.then(|| {
-              let mut m = vec![u16::MAX; len];
-              f(&mut m);
-              m.into_boxed_slice()
-            })
-          };
-          let pm = mk(!comp.has_dup_props && !comp.has_props_key && (2..=u16::MAX as usize).contains(&comp.props.len()), cprog.prop_names.len(), &|m| fill_prop_map(prog, &comp.props, &cprog, m));
-          let sm = mk(!comp.slots.is_empty() && !cprog.slots.is_empty() && comp.slots.len() < u16::MAX as usize, cprog.slots.len(), &|m| fill_slot_map(prog, &comp.slots, &cprog, m));
-          let idx = nodes.iter().position(|n| Arc::as_ptr(&n.0) == Arc::as_ptr(&ct) && n.2.as_deref() == cp.as_deref()).unwrap_or_else(|| {
-            nodes.push((ct, cprog, cp, Vec::new()));
-            nodes.len() - 1
-          }) as u32;
-          Some((idx, pm, sm))
+          let (mut pm, mut sm) = (vec![u8::MAX; cprog.prop_names.len()], vec![u8::MAX; cprog.slots.len()]);
+          let (plen, slen) = prog.fill_call_maps(comp, &cprog, &mut pm, &mut sm);
+          let idx =
+            nodes.iter().position(|n| Arc::as_ptr(&n.0) == Arc::as_ptr(&ct) && n.2.as_deref() == cp.as_deref()).unwrap_or_else(|| (nodes.push((ct, cprog, cp, Vec::new())), nodes.len() - 1).1) as u32;
+          Some((idx, (plen > 0).then(|| pm.into_boxed_slice()), (slen > 0).then(|| sm.into_boxed_slice())))
         })
         .collect();
     }
     Some(Arc::new(Self { nodes }))
   }
 }
-
-pub(crate) fn fill_prop_map(caller: &ExecProgram, comp_props: &[(StrSpan, FastPropArg)], callee: &ExecProgram, dst: &mut [u16]) {
-  for (cid, &n) in callee.prop_names.iter().enumerate() {
-    if let Some(i) = comp_props.iter().position(|&(k, _)| k.1 == n.1 && caller.pool_str(k) == callee.pool_str(n)) {
-      dst[cid] = i as u16;
-    }
-  }
-}
-
-pub(crate) fn fill_slot_map(caller: &ExecProgram, comp_slots: &[ComponentSlot], callee: &ExecProgram, dst: &mut [u16]) {
-  for (oi, slot_dst) in dst.iter_mut().enumerate().take(callee.slots.len()) {
-    let key = callee.slots[oi].0.map_or(DEFAULT_SLOT, |n| callee.pool_str(n));
-    if let Some(ci) = comp_slots.iter().position(|cs| cs.0.1 as usize == key.len() && caller.pool_str(cs.0) == key) {
-      *slot_dst = ci as u16;
-    }
-  }
-}
-
 #[derive(Clone, Default)]
 struct HashPathMap {
   base: Arc<HashPathTable>,
@@ -141,22 +103,16 @@ impl HashPathMap {
   }
   fn with_patched(&self, updates: impl IntoIterator<Item = (Blake3Hash, Option<Option<Arc<Path>>>)>) -> Self {
     let mut delta = self.delta.as_deref().cloned().unwrap_or_default();
-    for (hash, val) in updates {
-      if val.is_none() && !self.base.contains_key(&hash) {
-        delta.remove(&hash);
-      } else {
-        delta.insert(hash, val);
-      }
-    }
+    updates.into_iter().for_each(|(h, v)| _ = if v.is_none() && !self.base.contains_key(&h) { delta.remove(&h) } else { delta.insert(h, v) });
     if delta.len() > HASH_PATH_DELTA_LIMIT {
       let mut base = (*self.base).clone();
       delta.into_iter().for_each(|(h, v)| _ = if let Some(p) = v { base.insert(h, p) } else { base.remove(&h) });
-      return Self { base: Arc::new(base), delta: None };
+      Self { base: Arc::new(base), delta: None }
+    } else {
+      Self { base: Arc::clone(&self.base), delta: (!delta.is_empty()).then(|| Arc::new(delta)) }
     }
-    Self { base: Arc::clone(&self.base), delta: (!delta.is_empty()).then(|| Arc::new(delta)) }
   }
 }
-
 #[derive(Clone, Default)]
 pub(crate) struct ScopedComponents {
   root: Option<Arc<Path>>,
@@ -168,15 +124,13 @@ pub(crate) struct ScopedComponents {
 fn arc_or_empty<K, V>(map: HashMap<K, V>, empty: &LazyLock<Arc<HashMap<K, V>>>) -> Arc<HashMap<K, V>> {
   if map.is_empty() { Arc::clone(empty) } else { Arc::new(map) }
 }
-
 impl ScopedComponents {
   pub fn with_root(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>) -> Self {
     Self::from_parts(root, root_hash, HashMap::new(), HashMap::new(), HashMap::new())
   }
   fn from_parts(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
-    let (by_path, hash_to_path, flat_paths) =
-      (arc_or_empty(by_path, &EMPTY_BY_PATH), HashPathMap { base: arc_or_empty(hash_to_path, &EMPTY_HASH_PATH), delta: None }, arc_or_empty(flat_paths, &EMPTY_FLAT_PATHS));
-    Self { root, root_hash, by_path, hash_to_path, flat_paths }
+    let (by_path, base, flat_paths) = (arc_or_empty(by_path, &EMPTY_BY_PATH), arc_or_empty(hash_to_path, &EMPTY_HASH_PATH), arc_or_empty(flat_paths, &EMPTY_FLAT_PATHS));
+    Self { root, root_hash, by_path, hash_to_path: HashPathMap { base, delta: None }, flat_paths }
   }
   pub fn root_path_for(&self, tpl: &CompiledTemplate) -> Option<&Path> {
     self.root.as_deref().filter(|_| self.root_hash.is_none_or(|h| h == tpl.hash)).or_else(|| self.hash_to_path.get_entry(&tpl.hash).map(Arc::as_ref))
@@ -197,15 +151,14 @@ impl ScopedComponents {
     scope_map.and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp), dt)).or_else(|| allow_flat.then(|| components.get(name).map(|dt| (self.resolve_fallback(name, &dt.hash), dt))).flatten())
   }
 }
-
 #[derive(Default)]
 pub(crate) struct ResolvedGraph {
-  pub(crate) components: Arc<ComponentLibrary>,
-  pub(crate) scoped: Arc<ScopedComponents>,
+  pub components: Arc<ComponentLibrary>,
+  pub scoped: Arc<ScopedComponents>,
   ctx_components: OnceLock<Arc<ComponentLibrary>>,
 }
 impl ResolvedGraph {
-  pub(crate) fn components_for_context(&self) -> Arc<ComponentLibrary> {
+  pub fn components_for_context(&self) -> Arc<ComponentLibrary> {
     if !self.components.is_empty() {
       return Arc::clone(&self.components);
     }
@@ -219,14 +172,13 @@ impl ResolvedGraph {
     }))
   }
 }
-
 pub(crate) struct ResolvedEntry {
-  pub(crate) tpl: Arc<CompiledTemplate>,
+  pub tpl: Arc<CompiledTemplate>,
   root_path: Arc<Path>,
-  pub(crate) graph: ResolvedGraph,
+  pub graph: ResolvedGraph,
   plan: OnceLock<Option<Arc<ResolvedPlan>>>,
   warm: AtomicBool,
-  pub(crate) has_host_call: bool,
+  pub has_host_call: bool,
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   inline_safe: OnceLock<bool>,
 }
@@ -246,20 +198,14 @@ impl ResolvedEntry {
     *self.inline_safe.get_or_init(|| is_inline_safe(&self.tpl, &self.graph))
   }
 }
-
 fn push_inline_unique<T: Eq + std::hash::Hash + Clone>(item: T, out: &mut Vec<T>, seen: &mut Option<HashSet<T>>) {
   if let Some(set) = seen.as_mut() {
-    if set.insert(item.clone()) {
-      out.push(item);
-    }
+    set.insert(item.clone()).then(|| out.push(item));
   } else if !out.contains(&item) {
     out.push(item);
-    if out.len() > 8 {
-      *seen = Some(out.iter().cloned().collect());
-    }
+    (out.len() > 8).then(|| *seen = Some(out.iter().cloned().collect()));
   }
 }
-
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
   use crate::ir::IrOp;
@@ -288,8 +234,7 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
           .resolve_in_scope(&g.components, p.and_then(|cp| g.scoped.scope_map(cp)), p.is_none() || g.scoped.root.as_deref() == p, name)
           .is_some_and(|(cp, ct)| visit(g, cp.map(Arc::as_ref), ct.as_ref(), act, seen, st))
       });
-    act.pop();
-    ok
+    (act.pop(), ok).1
   }
   let (mut act, mut seen, mut st) = (Vec::new(), HashSet::new(), (0, 0));
   let ok_u = |c: &CompiledTemplate, seen: &mut HashSet<*const CompiledTemplate>| !seen.insert(std::ptr::from_ref(c)) || matches!(c.summary_flags(), (false, false, _, _));
@@ -297,23 +242,14 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
     && g.components.values().all(|c| ok_u(c.as_ref(), &mut seen))
     && g.scoped.by_path.values().flat_map(|m| m.values().map(|(_, c)| c)).all(|c| ok_u(c, &mut seen))
 }
-
 #[inline]
 fn path_shard_idx(path: &Path) -> usize {
   let h = path.as_os_str().as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
   ((h ^ (h >> 32)) as usize) & (RESOLVED_SHARDS - 1)
 }
-
-fn map_remove_if_empty<K, Q, V>(map: &mut HashMap<K, V>, key: &Q, mut pred: impl FnMut(&mut V) -> bool)
-where
-  K: Eq + std::hash::Hash + std::borrow::Borrow<Q>,
-  Q: std::hash::Hash + Eq + ?Sized,
-{
-  if map.get_mut(key).is_some_and(&mut pred) {
-    map.remove(key);
-  }
+fn map_remove_if_empty<K: Eq + std::hash::Hash + std::borrow::Borrow<Q>, Q: std::hash::Hash + Eq + ?Sized, V>(map: &mut HashMap<K, V>, key: &Q, mut pred: impl FnMut(&mut V) -> bool) {
+  map.get_mut(key).is_some_and(&mut pred).then(|| map.remove(key));
 }
-
 struct FifoMap<K1, K2, V> {
   map: HashMap<K1, HashMap<K2, (u64, V)>>,
   order: VecDeque<(u64, K1, K2)>,
@@ -327,13 +263,9 @@ impl<K1, K2, V> Default for FifoMap<K1, K2, V> {
 }
 impl<K1: Eq + std::hash::Hash + Clone, K2: Eq + std::hash::Hash + Clone, V> FifoMap<K1, K2, V> {
   fn insert(&mut self, k1: K1, k2: K2, val: V, cap: usize, mut on_evict: impl FnMut(&K1, &K2)) -> bool {
-    let seq = self.seq;
-    self.seq = seq.wrapping_add(1);
+    let seq = (self.seq, self.seq = self.seq.wrapping_add(1)).0;
     let inserted = self.map.entry(k1.clone()).or_default().insert(k2.clone(), (seq, val)).is_none();
-    self.len += usize::from(inserted);
-    self.order.push_back((seq, k1, k2));
-    self.evict_to(cap, &mut on_evict);
-    inserted
+    (self.len += usize::from(inserted), self.order.push_back((seq, k1, k2)), self.evict_to(cap, &mut on_evict), inserted).3
   }
   fn evict_to(&mut self, cap: usize, mut on_evict: impl FnMut(&K1, &K2)) {
     while self.len > cap
@@ -346,7 +278,7 @@ impl<K1: Eq + std::hash::Hash + Clone, K2: Eq + std::hash::Hash + Clone, V> Fifo
       }
     }
     if self.len == 0 {
-      self.order.clear();
+      self.order.clear()
     } else if self.order.len() > cap.saturating_mul(4).max(32) {
       self.order.retain(|(seq, k1, k2)| self.map.get(k1).and_then(|m| m.get(k2)).is_some_and(|(s, _)| *s == *seq));
     }
@@ -357,27 +289,15 @@ impl<K1: Eq + std::hash::Hash + Clone, K2: Eq + std::hash::Hash + Clone, V> Fifo
   {
     let removed = self.map.remove(k1)?;
     self.len -= removed.len();
-    if self.len == 0 {
-      self.order.clear();
-    }
-    Some(removed)
+    ((self.len == 0).then(|| self.order.clear()), Some(removed)).1
   }
 }
-
 #[derive(Default)]
 struct ResolvedShard {
   unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
   scoped: FifoMap<Arc<Path>, Arc<Path>, Arc<ResolvedEntry>>,
 }
-impl ResolvedShard {
-  fn remove_path(&mut self, path: &Path) {
-    self.unscoped.remove(path);
-    self.scoped.remove_k1(path);
-  }
-}
-
 type ShardSlot = (RwLock<ResolvedShard>, Mutex<()>);
-
 pub(crate) struct ResolvedCache {
   last: ArcSwapOption<(u64, Arc<Path>, Arc<ResolvedEntry>)>,
   shards: Box<[ShardSlot; RESOLVED_SHARDS]>,
@@ -389,17 +309,11 @@ pub(crate) struct ResolvedCache {
 }
 impl Default for ResolvedCache {
   fn default() -> Self {
-    let (last, shards, all) = (ArcSwapOption::empty(), Box::new(std::array::from_fn(|_| ShardSlot::default())), ArcSwapOption::empty());
-    let (all_resolve_lock, all_write_lock, version, max_scoped) = (Mutex::new(()), Mutex::new(()), AtomicU64::new(0), AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD));
-    Self { last, shards, all, all_resolve_lock, all_write_lock, version, max_scoped }
+    let (last, all, shards) = (ArcSwapOption::empty(), ArcSwapOption::empty(), Box::new(std::array::from_fn(|_| ShardSlot::default())));
+    Self { last, shards, all, all_resolve_lock: Mutex::new(()), all_write_lock: Mutex::new(()), version: AtomicU64::new(0), max_scoped: AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD) }
   }
 }
 impl ResolvedCache {
-  fn set_max_scoped(&self, cap: usize) {
-    let cap = cap.max(1);
-    self.max_scoped.store(cap, AtomicOrdering::Release);
-    self.shards.iter().for_each(|slot| lock::write(&slot.0).scoped.evict_to(cap, |_, _| {}));
-  }
   #[inline(always)]
   fn with_last_hit<R>(&self, raw_path: &Path, f: impl FnOnce(&Arc<ResolvedEntry>) -> R) -> Option<R> {
     let ver = self.version.load(AtomicOrdering::Acquire);
@@ -435,19 +349,19 @@ impl ResolvedCache {
       return false;
     }
     self.version.fetch_add(1, AtomicOrdering::AcqRel);
-    iter.for_each(|p| lock::write(&self.shards[path_shard_idx(p)].0).remove_path(p));
-    if clear_all {
+    iter.for_each(|p| {
+      _ = {
+        let mut s = lock::write(&self.shards[path_shard_idx(p)].0);
+        (s.unscoped.remove(p), s.scoped.remove_k1(p))
+      }
+    });
+    clear_all.then(|| {
       let _g = lock::lock(&self.all_write_lock);
       self.all.store(None);
-    }
+    });
     true
   }
-  fn patch_all(&self, patch_fn: impl FnOnce(&ResolvedGraph) -> Option<ResolvedGraph>) {
-    let _g = lock::lock(&self.all_write_lock);
-    self.all.store(self.all.load_full().and_then(|prev| patch_fn(&prev)).map(Arc::new));
-  }
 }
-
 #[derive(Default)]
 struct WaitingDeps {
   by_path: HashMap<Arc<Path>, HashSet<TemplateId>>,
@@ -459,29 +373,20 @@ impl WaitingDeps {
       self.by_path.entry(dep_path).or_default().insert(parent);
     }
   }
-  fn prune_to(&mut self, cap: usize) {
-    self.by_parent.evict_to(cap, |&p, dp| map_remove_if_empty(&mut self.by_path, dp, |s| s.remove(&p) && s.is_empty()));
-  }
   fn take_for_path(&mut self, path: &Path) -> Vec<TemplateId> {
     let Some(parents) = self.by_path.remove(path) else { return Vec::new() };
     let out = parents.into_iter().inspect(|&p| map_remove_if_empty(&mut self.by_parent.map, &p, |m| m.remove(path).inspect(|_| self.by_parent.len -= 1).is_some() && m.is_empty())).collect();
-    if self.by_parent.len == 0 {
-      self.by_parent.order.clear();
-    }
-    out
+    ((self.by_parent.len == 0).then(|| self.by_parent.order.clear()), out).1
   }
   fn remove_parent(&mut self, parent: TemplateId) {
     self.by_parent.remove_k1(&parent).into_iter().flat_map(HashMap::into_keys).for_each(|p| map_remove_if_empty(&mut self.by_path, &p, |s| s.remove(&parent) && s.is_empty()));
   }
 }
-
 #[derive(Default)]
 struct IdSet(Option<TemplateId>, Vec<TemplateId>);
 impl IdSet {
   fn insert(&mut self, id: TemplateId) {
-    if self.0.get_or_insert(id) != &id && !self.1.contains(&id) {
-      self.1.push(id);
-    }
+    (self.0.get_or_insert(id) != &id && !self.1.contains(&id)).then(|| self.1.push(id));
   }
   fn remove_and_empty(&mut self, id: TemplateId) -> bool {
     if self.0 == Some(id) {
@@ -495,12 +400,10 @@ impl IdSet {
     self.1.is_empty().then_some(self.0).flatten()
   }
 }
-
 struct Artifact {
   tpl: Arc<CompiledTemplate>,
   ids: IdSet,
 }
-
 struct Entry {
   path: Arc<Path>,
   hash: Option<Blake3Hash>,
@@ -508,9 +411,7 @@ struct Entry {
   deps: HashSet<TemplateId>,
   rdeps: HashSet<TemplateId>,
 }
-
 type ResolvedNode = (TemplateId, Arc<Path>, Arc<CompiledTemplate>);
-
 pub struct TemplateCache {
   artifacts: HashMap<Blake3Hash, Artifact>,
   entries: HashMap<TemplateId, Entry>,
@@ -534,20 +435,28 @@ impl Default for TemplateCache {
 }
 impl TemplateCache {
   pub fn new() -> Self {
-    let (artifacts, entries, path_to_id, evict_order, unbound_order) = (HashMap::new(), HashMap::new(), HashMap::new(), VecDeque::new(), VecDeque::new());
-    let (waiting_deps, bound_paths, max_artifacts, resolved) = (WaitingDeps::default(), 0, DEFAULT_MAX_ARTIFACTS, Arc::new(ResolvedCache::default()));
-    let (ledger, compiler, next_seq, compile_count, skip_count) = (IntegrityLedger::new(), TemplateCompiler::new(), 1, 0, AtomicU64::new(0));
+    let (artifacts, entries, path_to_id, evict_order, unbound_order, waiting_deps, bound_paths, compile_count, skip_count) = Default::default();
+    let (max_artifacts, resolved, ledger, compiler, next_seq) = (DEFAULT_MAX_ARTIFACTS, Arc::new(ResolvedCache::default()), IntegrityLedger::new(), TemplateCompiler::new(), 1);
     Self { artifacts, entries, path_to_id, evict_order, unbound_order, waiting_deps, bound_paths, max_artifacts, resolved, ledger, compiler, next_seq, compile_count, skip_count }
+  }
+  pub(crate) fn configured(max_artifacts: usize, max_scoped: usize, compiler: TemplateCompiler) -> (Self, Arc<ResolvedCache>) {
+    let mut cache = Self { compiler, ..Self::new() };
+    cache.set_max_artifacts(max_artifacts);
+    cache.set_max_scoped(max_scoped);
+    let resolved = Arc::clone(&cache.resolved);
+    (cache, resolved)
   }
   pub fn set_max_artifacts(&mut self, cap: usize) {
     self.max_artifacts = cap.max(1);
     self.evict_paths_to(self.max_artifacts);
     let lim = self.max_artifacts.saturating_mul(2);
     self.prune_unbound_to(lim);
-    self.waiting_deps.prune_to(lim);
+    self.waiting_deps.by_parent.evict_to(lim, |&p, dp| map_remove_if_empty(&mut self.waiting_deps.by_path, dp, |s| s.remove(&p) && s.is_empty()));
   }
   pub fn set_max_scoped(&mut self, cap: usize) {
-    self.resolved.set_max_scoped(cap);
+    let cap = cap.max(1);
+    self.resolved.max_scoped.store(cap, AtomicOrdering::Release);
+    self.resolved.shards.iter().for_each(|slot| lock::write(&slot.0).scoped.evict_to(cap, |_, _| {}));
   }
   pub fn max_artifacts(&self) -> usize {
     self.max_artifacts
@@ -576,63 +485,56 @@ impl TemplateCache {
   fn get_entry_tpl(&self, id: TemplateId) -> Option<(&Entry, &Arc<CompiledTemplate>)> {
     let e = self.entries.get(&id)?;
     let a = self.artifacts.get(&e.hash?)?;
-    e.referenced.store(true, AtomicOrdering::Release);
-    Some((e, &a.tpl))
+    (e.referenced.store(true, AtomicOrdering::Release), Some((e, &a.tpl))).1
   }
   pub fn get_by_path(&self, p: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> {
     self.get_by_id(*self.path_to_id.get(normalize_path_cow(p.as_ref()).as_ref())?)
   }
+  fn compile_and_commit<S>(
+    compiler: TemplateCompiler, state: &mut S, path: &Path, source: &str, lookup: impl FnOnce(&S, &Path, Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome>,
+    commit: impl FnOnce(&mut S, &Path, Blake3Hash, Arc<CompiledTemplate>) -> CacheUpdateOutcome,
+  ) -> Result<CacheUpdateOutcome, TemplateError> {
+    compiler.check_source_size(source)?;
+    let (norm, hash) = (normalize_path_cow(path), compute_template_hash(source, &PropSchema::new()));
+    let tpl = match lookup(state, &norm, hash) {
+      Err(unchanged) => return Ok(unchanged),
+      Ok(Some(t)) => t,
+      Ok(None) => Arc::new(compiler.compile_with_props_and_hash(source, PropSchema::new(), hash)?),
+    };
+    Ok(commit(state, &norm, hash, tpl))
+  }
   pub fn compile_and_insert(&mut self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
-    let compiler = self.compiler;
-    Self::compile_and_commit_with(self, &compiler, path.as_ref(), source, |s, n, h| s.lookup_for_compile(n, h), |s, n, h, t| s.commit_compiled(n, h, t))
+    Self::compile_and_commit(self.compiler, self, path.as_ref(), source, Self::lookup_for_compile, Self::commit_compiled)
   }
   fn remove_entry(&mut self, id: TemplateId) -> Option<Entry> {
     let e = self.entries.remove(&id)?;
     self.waiting_deps.remove_parent(id);
-    self.path_to_id.remove(&e.path);
-    Some(e)
+    (self.path_to_id.remove(&e.path), Some(e)).1
   }
   fn remove_if_orphan(&mut self, id: TemplateId) -> bool {
-    let orphan = self.entries.get(&id).is_some_and(|e| e.rdeps.is_empty() && e.hash.is_none());
-    orphan.then(|| self.remove_entry(id)).is_some()
+    self.entries.get(&id).is_some_and(|e| e.rdeps.is_empty() && e.hash.is_none()).then(|| self.remove_entry(id)).is_some()
   }
   fn prune_unbound_to(&mut self, target: usize) {
     let wait_cap = self.max_artifacts.saturating_mul(2);
     while self.entries.len().saturating_sub(self.bound_paths) > target {
       let Some(tid) = self.unbound_order.pop_front() else { break };
       let Some((dep_path, rdeps)) = self.entries.get_mut(&tid).filter(|e| e.hash.is_none()).map(|e| (Arc::clone(&e.path), std::mem::take(&mut e.rdeps))) else { continue };
-      if !rdeps.is_empty() {
-        self.invalidate_resolved_patched(&self.reverse_dependents_many(rdeps.iter().copied()), &[]);
-      }
+      (!rdeps.is_empty()).then(|| self.invalidate_resolved_patched(&self.reverse_dependents_many(rdeps.iter().copied()), &[]));
       for parent in rdeps {
-        if let Some(p) = self.entries.get_mut(&parent)
-          && (p.deps.remove(&tid), p.hash.is_some()).1
-        {
-          self.waiting_deps.add(parent, Arc::clone(&dep_path), wait_cap);
-        }
+        self.entries.get_mut(&parent).is_some_and(|p| (p.deps.remove(&tid), p.hash.is_some()).1).then(|| self.waiting_deps.add(parent, Arc::clone(&dep_path), wait_cap));
       }
       self.set_dependencies_inner(tid, HashSet::new());
       self.remove_if_orphan(tid);
     }
   }
   fn finish_unbound_many(&mut self, ids: impl IntoIterator<Item = TemplateId>) {
-    let mut queued = false;
-    for id in ids {
-      if !self.remove_if_orphan(id) && self.entries.contains_key(&id) {
-        self.unbound_order.push_back(id);
-        queued = true;
-      }
-    }
-    if queued {
-      self.prune_unbound_to(self.max_artifacts.saturating_mul(2));
-    }
+    let queued = ids.into_iter().fold(false, |q, id| if !self.remove_if_orphan(id) && self.entries.contains_key(&id) { (self.unbound_order.push_back(id), true).1 } else { q });
+    queued.then(|| self.prune_unbound_to(self.max_artifacts.saturating_mul(2)));
   }
   fn detach_and_release(&mut self, id: TemplateId, skip_if_hash: Option<Blake3Hash>, clear_waiters: bool) -> Option<Blake3Hash> {
     let h = self.entries.get_mut(&id).and_then(|e| (e.hash != skip_if_hash).then(|| e.hash.take()).flatten())?;
     self.bound_paths -= 1;
-    if clear_waiters {
-      self.waiting_deps.remove_parent(id);
-    }
+    clear_waiters.then(|| self.waiting_deps.remove_parent(id));
     map_remove_if_empty(&mut self.artifacts, &h, |a| a.ids.remove_and_empty(id));
     Some(h)
   }
@@ -648,11 +550,7 @@ impl TemplateCache {
       }
       let path = Arc::clone(&entry.path);
       skips = 0;
-      if self.detach_and_release(tid, None, true).is_some() {
-        self.set_dependencies_inner(tid, HashSet::new());
-        detached.push(tid);
-        detached_paths.push(path);
-      }
+      (self.detach_and_release(tid, None, true).is_some()).then(|| _ = (self.set_dependencies_inner(tid, HashSet::new()), detached.push(tid), detached_paths.push(path)));
     }
     if !detached.is_empty() {
       let affected = self.reverse_dependents_many(detached.iter().copied());
@@ -664,28 +562,19 @@ impl TemplateCache {
     if let Some(&id) = self.path_to_id.get(pb.as_path()) {
       return id;
     }
-    if bounded {
-      self.prune_unbound_to(self.max_artifacts.saturating_mul(2).saturating_sub(1));
-    }
+    bounded.then(|| self.prune_unbound_to(self.max_artifacts.saturating_mul(2).saturating_sub(1)));
     let (id, path): (TemplateId, Arc<Path>) = (TemplateId(self.next_seq), Arc::from(pb));
     self.next_seq += 1;
     self.path_to_id.insert(Arc::clone(&path), id);
     self.entries.insert(id, Entry { path, hash: None, referenced: AtomicBool::new(false), deps: HashSet::new(), rdeps: HashSet::new() });
-    if bounded {
-      self.unbound_order.push_back(id);
-    }
-    id
+    (bounded.then(|| self.unbound_order.push_back(id)), id).1
   }
   pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
     self.intern_path_inner(normalize_path(path.as_ref()), true)
   }
   fn add_dep_edge(&mut self, parent: TemplateId, dep: TemplateId) {
-    if let Some(p) = self.entries.get_mut(&parent) {
-      p.deps.insert(dep);
-    }
-    if let Some(d) = self.entries.get_mut(&dep) {
-      d.rdeps.insert(parent);
-    }
+    self.entries.get_mut(&parent).into_iter().for_each(|p| _ = p.deps.insert(dep));
+    self.entries.get_mut(&dep).into_iter().for_each(|d| _ = d.rdeps.insert(parent));
   }
   pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {
     if parent != dep && self.entries.contains_key(&parent) && self.entries.contains_key(&dep) {
@@ -726,13 +615,9 @@ impl TemplateCache {
       (prev, has_deps) = (e.hash.replace(hash).filter(|&h| h != hash), !e.deps.is_empty());
       self.evict_order.push_back(id);
     }
-    if let Some(p) = prev {
-      map_remove_if_empty(&mut self.artifacts, &p, |a| a.ids.remove_and_empty(id));
-    }
+    prev.into_iter().for_each(|p| map_remove_if_empty(&mut self.artifacts, &p, |a| a.ids.remove_and_empty(id)));
     self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: IdSet::default() }).ids.insert(id);
-    if self.waiting_deps.by_parent.len > 0 {
-      self.waiting_deps.remove_parent(id);
-    }
+    (self.waiting_deps.by_parent.len > 0).then(|| self.waiting_deps.remove_parent(id));
     if !tpl.imports.is_empty() {
       let (mut deps, mut dep_paths, mut rbuf) = (HashSet::with_capacity(tpl.imports.len()), Vec::new(), [0u8; 256]);
       for imp in &tpl.imports {
@@ -743,9 +628,7 @@ impl TemplateCache {
           dep_paths.extend((did != id).then_some((did, pb)));
           did
         });
-        if did != id {
-          deps.insert(did);
-        }
+        (did != id).then(|| deps.insert(did));
       }
       let wait_cap = self.max_artifacts.saturating_mul(2);
       dep_paths.into_iter().filter(|(d, _)| !self.entries.contains_key(d)).for_each(|(_, pb)| self.waiting_deps.add(id, Arc::from(pb), wait_cap));
@@ -754,11 +637,7 @@ impl TemplateCache {
       self.set_dependencies_inner(id, HashSet::new());
     }
     if self.waiting_deps.by_parent.len > 0 {
-      for pid in self.waiting_deps.take_for_path(path) {
-        if pid != id && self.entries.get(&pid).is_some_and(|e| e.hash.is_some()) {
-          self.add_dep_edge(pid, id);
-        }
-      }
+      (self.waiting_deps.take_for_path(path)).into_iter().for_each(|pid| _ = (pid != id && self.entries.get(&pid).is_some_and(|e| e.hash.is_some())).then(|| self.add_dep_edge(pid, id)));
     }
     let old_hashes = [detached_prev_hash, prev];
     if self.entries.get(&id).is_some_and(|e| !e.rdeps.is_empty()) {
@@ -771,25 +650,27 @@ impl TemplateCache {
     if !self.resolved.invalidate_paths(ids.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref())), false) || self.resolved.all.load().is_none() {
       return;
     }
-    self.resolved.patch_all(|prev| {
+    let _g = lock::lock(&self.resolved.all_write_lock);
+    let next = self.resolved.all.load_full().and_then(|prev| {
       let ok = ids.len() <= 16
         && ids
           .iter()
           .all(|id| self.entries.get(id).is_some_and(|e| !prev.scoped.by_path.contains_key(&e.path) && e.hash.and_then(|h| self.artifacts.get(&h)).is_none_or(|a| a.tpl.imports.is_empty())));
       ok.then(|| {
         let updates = old_hashes.iter().copied().flatten().chain(ids.iter().filter_map(|id| self.entries.get(id)?.hash)).map(|h| {
-          let val = match self.artifacts.get(&h) {
+          let v = match self.artifacts.get(&h) {
             Some(a) if let Some(only) = a.ids.only() => self.entries.get(&only).map(|e| Some(Arc::clone(&e.path))),
             Some(a) if a.ids.0.is_some() => Some(None),
             _ => None,
           };
-          (h, val)
+          (h, v)
         });
         let (by_path, hash_to_path, flat_paths) = (Arc::clone(&prev.scoped.by_path), prev.scoped.hash_to_path.with_patched(updates), Arc::clone(&prev.scoped.flat_paths));
         let scoped = Arc::new(ScopedComponents { root: None, root_hash: None, by_path, hash_to_path, flat_paths });
-        ResolvedGraph { components: Arc::clone(&prev.components), scoped, ctx_components: OnceLock::new() }
+        Arc::new(ResolvedGraph { components: Arc::clone(&prev.components), scoped, ctx_components: OnceLock::new() })
       })
     });
+    self.resolved.all.store(next);
   }
   fn reverse_dependents_many(&self, roots: impl IntoIterator<Item = TemplateId>) -> Vec<TemplateId> {
     let (mut out, mut seen, mut head) = (Vec::with_capacity(4), None::<HashSet<TemplateId>>, 0usize);
@@ -813,10 +694,7 @@ impl TemplateCache {
       })
       .map(Some)
       .collect();
-    self.invalidate_resolved_patched(&affected, &old_hashes);
-    targets.iter().for_each(|&id| self.set_dependencies_inner(id, HashSet::new()));
-    self.finish_unbound_many(targets);
-    affected
+    (self.invalidate_resolved_patched(&affected, &old_hashes), targets.iter().for_each(|&id| self.set_dependencies_inner(id, HashSet::new())), self.finish_unbound_many(targets), affected).3
   }
   pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> {
     self.evict_targets(vec![root], Vec::new())
@@ -838,12 +716,10 @@ impl TemplateCache {
     let (template, dedup) = self.artifacts.get(&hash).map_or((compiled, false), |a| (Arc::clone(&a.tpl), true));
     let prev_hash = existing_id.and_then(|eid| self.detach_and_release(eid, Some(hash), false));
     self.compile_count += u64::from(!dedup);
-    if self.bound_paths >= self.max_artifacts {
-      self.evict_paths_to(self.max_artifacts.saturating_sub(1));
-    }
+    (self.bound_paths >= self.max_artifacts).then(|| self.evict_paths_to(self.max_artifacts.saturating_sub(1)));
     let id = existing_id.filter(|eid| self.entries.contains_key(eid)).unwrap_or_else(|| self.intern_path_inner(norm.to_path_buf(), false));
     self.bind(id, norm, hash, &template, prev_hash);
-    let _ = self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
+    _ = self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
     CacheUpdateOutcome { status: if dedup { CacheStatus::Deduplicated } else { CacheStatus::Compiled }, id, hash, template }
   }
   pub fn reload_source(&mut self, path: impl AsRef<Path>, new_source: &str) -> Result<(CacheUpdateOutcome, Vec<TemplateId>), TemplateError> {
@@ -852,8 +728,7 @@ impl TemplateCache {
       return Ok((outcome, Vec::new()));
     }
     let affected = self.reverse_dependents_many([outcome.id]);
-    let _ = self.ledger.append("template.reload", outcome.hash);
-    Ok((outcome, affected))
+    (_ = self.ledger.append("template.reload", outcome.hash), Ok((outcome, affected))).1
   }
   fn lookup_node(&self, path: &Path) -> Option<ResolvedNode> {
     let id = *self.path_to_id.get(path)?;
@@ -864,7 +739,7 @@ impl TemplateCache {
     if let Some((_, ref rpath, ref rtpl)) = root
       && rtpl.imports.is_empty()
     {
-      let scoped = Arc::new(ScopedComponents::with_root(Some(Arc::clone(rpath)), Some(rtpl.hash)));
+      let scoped = Arc::new(ScopedComponents::from_parts(Some(Arc::clone(rpath)), Some(rtpl.hash), HashMap::new(), HashMap::new(), HashMap::new()));
       return Ok((ResolvedGraph { components: Arc::clone(&EMPTY_COMPONENTS), scoped, ctx_components: OnceLock::new() }, rtpl.summary_flags().0));
     }
     let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.summary_flags().0), HashSet::new(), VecDeque::new());
@@ -878,9 +753,7 @@ impl TemplateCache {
       for (&id, e) in &self.entries {
         if let Some(tpl) = e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl)) {
           record_hash_path(&mut hash_to_path, tpl.hash, &e.path);
-          if !tpl.imports.is_empty() && seen.insert(id) {
-            queue.push_back((Arc::clone(&e.path), tpl));
-          }
+          (!tpl.imports.is_empty() && seen.insert(id)).then(|| queue.push_back((Arc::clone(&e.path), tpl)));
         }
       }
       (None, None, None, None)
@@ -898,43 +771,19 @@ impl TemplateCache {
         };
         has_host |= skip_id.is_some() && dep_tpl.summary_flags().0;
         let imp_name: Arc<str> = Arc::from(imp.name.as_str());
-        if skip_id.is_none() {
-          flat.insert(imp.name.clone(), Arc::clone(&dep_tpl));
-          flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(&dep_path)));
-        }
+        skip_id.is_none().then(|| (flat.insert(imp.name.clone(), Arc::clone(&dep_tpl)), flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(&dep_path)))));
         local.insert(imp_name, (Arc::clone(&dep_path), Arc::clone(&dep_tpl)));
         record_hash_path(&mut hash_to_path, dep_tpl.hash, &dep_path);
-        if !dep_tpl.imports.is_empty() && skip_id != Some(dep_id) && seen.insert(dep_id) {
-          queue.push_back((dep_path, dep_tpl));
-        }
+        (!dep_tpl.imports.is_empty() && skip_id != Some(dep_id) && seen.insert(dep_id)).then(|| queue.push_back((dep_path, dep_tpl)));
       }
-      if !local.is_empty() {
-        by_path.insert(cur_path, local);
-      }
+      (!local.is_empty()).then(|| by_path.insert(cur_path, local));
     }
     let components = if flat.is_empty() { Arc::clone(&EMPTY_COMPONENTS) } else { Arc::new(flat) };
     Ok((ResolvedGraph { components, scoped: Arc::new(ScopedComponents::from_parts(root_path, root_hash, by_path, hash_to_path, flat_paths)), ctx_components: OnceLock::new() }, has_host))
   }
-  pub(crate) fn resolved_cache(&self) -> Arc<ResolvedCache> {
-    Arc::clone(&self.resolved)
-  }
-  pub(crate) fn set_compiler(&mut self, compiler: TemplateCompiler) {
-    self.compiler = compiler;
-  }
   pub(crate) fn update_locked(cache: &RwLock<Self>, compiler: &TemplateCompiler, path: &Path, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
-    Self::compile_and_commit_with(&mut (), compiler, path, source, |_, n, h| lock::read(cache).lookup_for_compile(n, h), |_, n, h, t| lock::write(cache).commit_compiled(n, h, t))
-  }
-  fn compile_and_commit_with<Ctx>(
-    ctx: &mut Ctx, compiler: &TemplateCompiler, path: &Path, source: &str, lookup: impl FnOnce(&mut Ctx, &Path, Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome>,
-    commit: impl FnOnce(&mut Ctx, &Path, Blake3Hash, Arc<CompiledTemplate>) -> CacheUpdateOutcome,
-  ) -> Result<CacheUpdateOutcome, TemplateError> {
-    compiler.check_source_size(source)?;
-    let (norm, hash) = (normalize_path_cow(path), compute_template_hash(source, &PropSchema::new()));
-    match lookup(ctx, &norm, hash) {
-      Err(unchanged) => Ok(unchanged),
-      Ok(Some(t)) => Ok(commit(ctx, &norm, hash, t)),
-      Ok(None) => Ok(commit(ctx, &norm, hash, Arc::new(compiler.compile_with_props_and_hash(source, PropSchema::new(), hash)?))),
-    }
+    let mut c = cache;
+    Self::compile_and_commit(*compiler, &mut c, path, source, |c, n, h| lock::read(c).lookup_for_compile(n, h), |c, n, h, t| lock::write(c).commit_compiled(n, h, t))
   }
   fn lookup_for_compile(&self, norm: &Path, hash: Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome> {
     self.path_to_id.get(norm).and_then(|&id| self.lookup_unchanged_by_id(id, hash)).map_or_else(|| Ok(self.artifacts.get(&hash).map(|a| Arc::clone(&a.tpl))), Err)
@@ -943,9 +792,7 @@ impl TemplateCache {
     let (mut targets, mut waiting) = (Vec::new(), Vec::new());
     for p in paths.iter().flatten() {
       let norm = normalize_path_cow(p);
-      if let Some(id) = self.path_to_id.get(norm.as_ref()).copied().filter(|id| !targets.contains(id)) {
-        targets.push(id);
-      }
+      targets.extend(self.path_to_id.get(norm.as_ref()).copied().filter(|id| !targets.contains(id)));
       waiting.extend(self.waiting_deps.take_for_path(norm.as_ref()));
     }
     self.evict_targets(targets, waiting)
@@ -976,27 +823,24 @@ impl TemplateCache {
   }
   pub(crate) fn resolve_for_render_cached(cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     let norm = normalize_path_cow(path);
-    resolved.get(&norm, namespace).map_or_else(|| Self::resolve_for_render_miss(cache, resolved, &norm, namespace), Ok)
-  }
-  fn resolve_for_render_miss(cache: &RwLock<Self>, resolved: &ResolvedCache, norm: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
-    let _rl = lock::lock(&resolved.shards[path_shard_idx(norm)].1);
-    if let Some(hit) = resolved.get_shard(norm, namespace) {
+    if let Some(hit) = resolved.get(&norm, namespace) {
+      return Ok(hit);
+    }
+    let _rl = lock::lock(&resolved.shards[path_shard_idx(&norm)].1);
+    if let Some(hit) = resolved.get_shard(&norm, namespace) {
       return Ok(hit);
     }
     let (ver, entry_path, entry) = {
-      let guard = lock::read(cache);
-      let ver = resolved.version.load(AtomicOrdering::Acquire);
-      let (id, entry_path, tpl) = guard.lookup_node(norm).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", norm.display())))?;
+      let (guard, ver) = (lock::read(cache), resolved.version.load(AtomicOrdering::Acquire));
+      let (id, entry_path, tpl) = guard.lookup_node(&norm).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", norm.display())))?;
       let (graph, has_host_call) = guard.resolve_graph_locked(Some((id, Arc::clone(&entry_path), Arc::clone(&tpl))), namespace)?;
-      let (root_path, plan, warm) = (Arc::clone(&entry_path), OnceLock::new(), AtomicBool::new(false));
       #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-      let entry = ResolvedEntry { tpl, root_path, graph, plan, warm, has_host_call, inline_safe: OnceLock::new() };
+      let entry = Arc::new(ResolvedEntry { tpl, root_path: Arc::clone(&entry_path), graph, plan: OnceLock::new(), warm: AtomicBool::new(false), has_host_call, inline_safe: OnceLock::new() });
       #[cfg(not(all(feature = "server", not(target_arch = "wasm32"))))]
-      let entry = ResolvedEntry { tpl, root_path, graph, plan, warm, has_host_call };
-      (ver, entry_path, Arc::new(entry))
+      let entry = Arc::new(ResolvedEntry { tpl, root_path: Arc::clone(&entry_path), graph, plan: OnceLock::new(), warm: AtomicBool::new(false), has_host_call });
+      (ver, entry_path, entry)
     };
-    resolved.insert_if_version(entry_path, namespace, Arc::clone(&entry), ver);
-    Ok(entry)
+    (resolved.insert_if_version(entry_path, namespace, Arc::clone(&entry), ver), Ok(entry)).1
   }
   pub(crate) fn resolve_all_components_cached(cache: &RwLock<Self>, resolved: &ResolvedCache) -> Arc<ResolvedGraph> {
     if let Some(hit) = resolved.all.load_full() {
@@ -1008,22 +852,16 @@ impl TemplateCache {
     }
     let (ver, graph) = (resolved.version.load(AtomicOrdering::Acquire), Arc::new(lock::read(cache).resolve_graph_locked(None, None).map(|(g, _)| g).unwrap_or_default()));
     let _wl = lock::lock(&resolved.all_write_lock);
-    if resolved.version.load(AtomicOrdering::Acquire) == ver {
-      resolved.all.store(Some(Arc::clone(&graph)));
-    }
-    graph
+    ((resolved.version.load(AtomicOrdering::Acquire) == ver).then(|| resolved.all.store(Some(Arc::clone(&graph)))), graph).1
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 fn matches_dir_prefixes(cand: &Path, norms: &[Cow<'_, Path>], strict: bool, include_relative: bool) -> bool {
   (include_relative && cand.is_relative()) || norms.iter().any(|n| if n.as_os_str().is_empty() { !strict } else { cand.starts_with(n.as_ref()) && (!strict || cand != n.as_ref()) })
 }
-
 fn record_hash_path(map: &mut HashMap<Blake3Hash, Option<Arc<Path>>>, hash: Blake3Hash, path: &Arc<Path>) {
   map.entry(hash).and_modify(|s| *s = s.take().filter(|p| p.as_ref() == path.as_ref())).or_insert_with(|| Some(Arc::clone(path)));
 }
-
 #[inline]
 pub(crate) fn normalize_path_cow(path: &Path) -> Cow<'_, Path> {
   let b = path.as_os_str().as_encoded_bytes();
@@ -1031,24 +869,19 @@ pub(crate) fn normalize_path_cow(path: &Path) -> Cow<'_, Path> {
     && (b == b"." || (b.len() > 1 && b[b.len() - 1] == b'/') || b.starts_with(b"./") || b.windows(2).any(|w| w[0] == b'/' && (w[1] == b'/' || w[1] == b'.')) || (cfg!(windows) && b.contains(&b'\\')));
   if needs_norm { Cow::Owned(normalize_path(path)) } else { Cow::Borrowed(path) }
 }
-
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
   let mut out = PathBuf::new();
-  for c in path.components() {
-    match c {
-      PathComp::CurDir => {}
-      PathComp::ParentDir if matches!(out.components().next_back(), Some(PathComp::Normal(_))) => _ = out.pop(),
-      PathComp::ParentDir if out.is_absolute() => {}
-      other => out.push(other.as_os_str()),
-    }
-  }
+  path.components().for_each(|c| match c {
+    PathComp::CurDir => {}
+    PathComp::ParentDir if matches!(out.components().next_back(), Some(PathComp::Normal(_))) => _ = out.pop(),
+    PathComp::ParentDir if out.is_absolute() => {}
+    other => out.push(other.as_os_str()),
+  });
   out
 }
-
 pub(crate) fn check_confined_rel<'a>(raw: &'a str, ns: &Path, label: &str) -> Result<&'a str, TemplateError> {
   (!raw.starts_with(['/', '\\']) && !raw.contains(['\\', '\0'])).then_some(raw).ok_or_else(|| TemplateError::Cache(format!("{label} `{raw}` is not allowed within namespace `{}`", ns.display())))
 }
-
 fn resolve_rel_fast_str<'a>(cur_path: &Path, spec: &str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
   if cfg!(windows) || !(spec.starts_with("./") || spec.starts_with("../")) || spec.contains('\\') {
     return None;
@@ -1075,11 +908,9 @@ fn resolve_rel_fast_str<'a>(cur_path: &Path, spec: &str, buf: &'a mut [u8; 256])
   }
   (len > 0).then(|| std::str::from_utf8(&buf[..len]).ok()).flatten()
 }
-
 fn resolve_rel_path(cur_path: &Path, spec: &str) -> Option<PathBuf> {
   (spec.starts_with("./") || spec.starts_with("../")).then(|| normalize_path(&cur_path.parent().unwrap_or(Path::new("")).join(spec))).filter(|p| !p.as_os_str().is_empty())
 }
-
 fn resolve_import_path(cur_path: &Path, spec: &str, namespace: Option<&Path>) -> Result<Option<PathBuf>, TemplateError> {
   let Some(ns) = namespace else { return Ok(resolve_rel_path(cur_path, spec)) };
   check_confined_rel(spec, ns, "template import")?;
