@@ -2,11 +2,12 @@ use crate::{
   context::Context,
   fiber::{Fiber, FiberInner},
   service::Service,
-  utils::{AnyArc, CoreError, InlineStr, SingleOrMap, lock::read},
+  utils::{AnyArc, CoreError, SingleOrMap, lock::read},
 };
 use serde::{Deserialize, Serialize};
 use std::{
   any::{Any, type_name},
+  borrow::Cow,
   sync::{
     Arc, LazyLock, Weak,
     atomic::{AtomicU64, Ordering},
@@ -51,14 +52,9 @@ impl Drop for InterceptLink {
   }
 }
 
-#[derive(Clone)]
-struct InjectEntry {
-  required: bool,
-  metadata: Option<AnyArc>,
-}
 #[derive(Clone, Default)]
 pub struct Inject {
-  entries: Vec<(InlineStr, InjectEntry)>,
+  entries: Vec<(Cow<'static, str>, bool, Option<AnyArc>)>,
   required_count: usize,
 }
 impl<const N: usize> From<[&str; N]> for Inject {
@@ -69,42 +65,41 @@ impl<const N: usize> From<[&str; N]> for Inject {
 macro_rules! inject_builders {
   ($($svc:ident, $meta:ident, $name:ident, $nmeta:ident => $req:expr;)+) => {
     $(
-      #[inline] pub fn $svc<S: Service>(self) -> Self { self.insert(InlineStr::Borrowed(S::NAME), $req, None) }
-      #[inline] pub fn $meta<S: Service>(self, metadata: S::Metadata) -> Self { self.insert(InlineStr::Borrowed(S::NAME), $req, Some(Arc::new(metadata))) }
-      #[inline] pub fn $name(self, name: impl AsRef<str>) -> Self { self.insert(InlineStr::from_str(name.as_ref()), $req, None) }
-      #[inline] pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self { self.insert(InlineStr::from_str(name.as_ref()), $req, Some(Arc::new(metadata))) }
+      #[inline] pub fn $svc<S: Service>(self) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, None) }
+      #[inline] pub fn $meta<S: Service>(self, metadata: S::Metadata) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, Some(Arc::new(metadata))) }
+      #[inline] pub fn $name(self, name: impl AsRef<str>) -> Self { self.insert(Cow::Owned(name.as_ref().to_owned()), $req, None) }
+      #[inline] pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self { self.insert(Cow::Owned(name.as_ref().to_owned()), $req, Some(Arc::new(metadata))) }
     )+
   };
 }
 impl Inject {
-  #[inline]
   pub fn empty() -> Self {
     Self::default()
   }
-  #[inline]
   pub fn of<S: Service>() -> Self {
     Self::empty().require::<S>()
   }
   pub fn from_names<I: IntoIterator<Item = S>, S: Into<String>>(names: I) -> Self {
-    names.into_iter().fold(Self::empty(), |inj, n| inj.insert(InlineStr::from_str(&n.into()), true, None))
+    names.into_iter().fold(Self::empty(), |inj, n| inj.insert(Cow::Owned(n.into()), true, None))
   }
-  #[inline]
-  fn find(&self, name: &str) -> Option<&InjectEntry> {
+  fn find(&self, name: &str) -> Option<(bool, &Option<AnyArc>)> {
     if self.entries.len() <= 8 {
-      self.entries.iter().find(|(k, _)| k.as_str() == name).map(|(_, e)| e)
+      self.entries.iter().find(|(k, _, _)| k.as_ref() == name).map(|(_, r, m)| (*r, m))
     } else {
-      self.entries.binary_search_by(|(k, _)| k.as_str().cmp(name)).ok().map(|i| &self.entries[i].1)
+      self.entries.binary_search_by(|(k, _, _)| k.as_ref().cmp(name)).ok().map(|i| (self.entries[i].1, &self.entries[i].2))
     }
   }
-  #[inline]
-  fn insert(mut self, name: InlineStr, required: bool, metadata: Option<AnyArc>) -> Self {
-    let (entry, mut was_req) = (InjectEntry { required, metadata }, false);
-    match self.entries.binary_search_by(|(k, _)| k.as_str().cmp(name.as_str())) {
-      Ok(idx) => {
-        was_req = std::mem::replace(&mut self.entries[idx].1, entry).required;
+  fn insert(mut self, name: Cow<'static, str>, required: bool, metadata: Option<AnyArc>) -> Self {
+    let was_req = match self.entries.binary_search_by(|(k, _, _)| k.as_ref().cmp(name.as_ref())) {
+      Ok(i) => {
+        self.entries[i].2 = metadata;
+        std::mem::replace(&mut self.entries[i].1, required)
       }
-      Err(idx) => self.entries.insert(idx, (name, entry)),
-    }
+      Err(i) => {
+        self.entries.insert(i, (name, required, metadata));
+        false
+      }
+    };
     self.required_count = self.required_count + usize::from(required) - usize::from(was_req);
     self
   }
@@ -125,22 +120,16 @@ impl Inject {
     self.required_count > 0
   }
   pub(super) fn requirement(&self, name: &str) -> Option<bool> {
-    self.find(name).map(|e| e.required)
+    self.find(name).map(|(r, _)| r)
   }
   pub(super) fn keys(&self) -> impl Iterator<Item = &str> {
-    self.entries.iter().map(|(k, _)| k.as_str())
+    self.entries.iter().map(|(k, _, _)| k.as_ref())
   }
-  fn names_by(&self, req: bool) -> impl Iterator<Item = &str> {
-    self.entries.iter().filter(move |(_, e)| e.required == req).map(|(k, _)| k.as_str())
-  }
-  pub(super) fn required_names(&self) -> impl Iterator<Item = &str> {
-    self.names_by(true)
-  }
-  pub(super) fn optional_names(&self) -> impl Iterator<Item = &str> {
-    self.names_by(false)
+  pub(super) fn names_by(&self, required: bool) -> impl Iterator<Item = &str> {
+    self.entries.iter().filter(move |(_, r, _)| *r == required).map(|(k, _, _)| k.as_ref())
   }
   pub(super) fn get_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Option<M> {
-    self.find(name)?.metadata.as_ref()?.downcast_ref::<M>().cloned()
+    self.find(name)?.1.as_ref()?.downcast_ref::<M>().cloned()
   }
 }
 impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |n| Self::empty().with_name(n); Vec<String> => Inject: |n| Self::from_names(n); Vec<&str> => Inject: |n| Self::from_names(n); &[&str] => Inject: |n| Self::from_names(n.iter().copied()); }
@@ -157,13 +146,13 @@ pub(super) enum AdmResult<F> {
 type AdmCached = AdmResult<Weak<FiberInner>>;
 pub(super) type AdmResolution = AdmResult<Fiber>;
 
-impl AdmCached {
-  fn to_resolution(&self) -> Option<AdmResolution> {
+impl<F> AdmResult<F> {
+  fn try_map_fiber<G>(&self, f: impl FnOnce(&F) -> Option<G>) -> Option<AdmResult<G>> {
     Some(match self {
-      Self::Denied => AdmResolution::Denied,
-      Self::None(opt) => AdmResolution::None(*opt),
-      Self::SelfFiber(opt) => AdmResolution::SelfFiber(*opt),
-      Self::Ancestor(w, opt) => AdmResolution::Ancestor(Fiber { inner: w.upgrade()? }, *opt),
+      Self::Denied => AdmResult::Denied,
+      Self::None(o) => AdmResult::None(*o),
+      Self::SelfFiber(o) => AdmResult::SelfFiber(*o),
+      Self::Ancestor(x, o) => AdmResult::Ancestor(f(x)?, *o),
     })
   }
 }
@@ -171,9 +160,9 @@ impl AdmResolution {
   pub(super) fn as_ref<'a>(&'a self, self_fiber: &'a Fiber) -> Option<(Option<&'a Fiber>, bool)> {
     match self {
       Self::Denied => None,
-      Self::None(opt) => Some((None, *opt)),
-      Self::SelfFiber(opt) => Some((Some(self_fiber), *opt)),
-      Self::Ancestor(f, opt) => Some((Some(f), *opt)),
+      Self::None(o) => Some((None, *o)),
+      Self::SelfFiber(o) => Some((Some(self_fiber), *o)),
+      Self::Ancestor(f, o) => Some((Some(f), *o)),
     }
   }
   pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool) {
@@ -193,16 +182,6 @@ pub(super) struct FiberAdmCache {
   entries: SingleOrMap<Arc<str>, AdmRealmEntries>,
   len: usize,
 }
-impl FiberAdmCache {
-  #[inline]
-  fn get(&self, struct_ep: u64, svc_ep: u64, name: &str, realm: RealmId, iso_ver: u64) -> Option<&AdmCached> {
-    (self.struct_epoch == struct_ep).then(|| self.entries.get(name)?.get(&(realm, iso_ver)).and_then(|(ep, v)| (*ep == svc_ep).then_some(v))).flatten()
-  }
-  fn insert(&mut self, name: &str, realm: RealmId, iso_ver: u64, svc_epoch: u64, val: AdmCached) {
-    let inner = if let Some(inner) = self.entries.get_mut(name) { inner } else { self.entries.entry_or_default(Arc::from(name)) };
-    self.len += usize::from(inner.insert((realm, iso_ver), (svc_epoch, val)).is_none());
-  }
-}
 
 pub(super) fn downcast_cfg<C: Any + Send + Sync + 'static>(name: &str, cfg: AnyArc) -> Result<Arc<C>, CoreError> {
   cfg.downcast::<C>().map_err(|_| CoreError::custom(format!("component `{name}` config type mismatch, expected `{}`", type_name::<C>())))
@@ -213,11 +192,20 @@ pub(super) fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(Str
 
 #[inline]
 pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64, realm: RealmId, iso_ver: u64) -> AdmResolution {
-  if ctx.is_root() {
+  if ctx.inner.is_root {
     return AdmResolution::None(false);
   }
   let (fiber, (struct_ep, svc_ep)) = (ctx.fiber(), ctx.inner.root.adm_epochs(name_hash));
-  if let Some(hit) = fiber.inner.adm_cache.load().as_ref().and_then(|c| c.get(struct_ep, svc_ep, name, realm, iso_ver)).and_then(AdmCached::to_resolution) {
+  if let Some(hit) = fiber
+    .inner
+    .adm_cache
+    .load()
+    .as_ref()
+    .filter(|c| c.struct_epoch == struct_ep)
+    .and_then(|c| c.entries.get(name)?.get(&(realm, iso_ver)))
+    .filter(|(ep, _)| *ep == svc_ep)
+    .and_then(|(_, v)| v.try_map_fiber(|w| w.upgrade().map(|inner| Fiber { inner })))
+  {
     return hit;
   }
   resolve_admission_slow(ctx, fiber, name, realm, iso_ver, struct_ep, svc_ep)
@@ -229,30 +217,28 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, realm: Realm
     let f = cur_ctx.fiber();
     let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
     let d = read(&f.inner.data);
-    let adm_for = |opt: bool| if f.id() == fiber.id() { AdmResolution::SelfFiber(opt) } else { AdmResolution::Ancestor(f.clone(), opt) };
-    if d.provisions.contains(name, realm) {
-      res = adm_for(false);
-      break;
-    }
-    if check_inject && let Some(req) = d.inject.requirement(name).or_else(|| prefix.and_then(|p| d.inject.requirement(p))) {
-      res = adm_for(!req);
-      break;
-    }
+    let adm = if d.provisions.contains(name, realm) {
+      Some(false)
+    } else if check_inject {
+      d.inject.as_deref().and_then(|i| i.requirement(name).or_else(|| prefix.and_then(|p| i.requirement(p)))).map(|req| !req)
+    } else {
+      None
+    };
     drop(d);
+    if let Some(opt) = adm {
+      res = if f.id() == fiber.id() { AdmResolution::SelfFiber(opt) } else { AdmResolution::Ancestor(f.clone(), opt) };
+      break;
+    }
     cur = (!f.is_root() && check_inject).then(|| f.inner.parent.as_ref()).flatten();
   }
-  let stored = match &res {
-    AdmResolution::Denied => AdmCached::Denied,
-    AdmResolution::None(o) => AdmCached::None(*o),
-    AdmResolution::SelfFiber(o) => AdmCached::SelfFiber(*o),
-    AdmResolution::Ancestor(af, o) => AdmCached::Ancestor(Arc::downgrade(&af.inner), *o),
-  };
+  let stored = res.try_map_fiber(|af| Some(Arc::downgrade(&af.inner))).unwrap_or(AdmCached::Denied);
   fiber.inner.adm_cache.rcu(|cur| {
     let mut next = match cur.as_deref() {
       Some(c) if c.struct_epoch == struct_ep && c.len < ADM_CACHE_CAP => c.clone(),
       _ => FiberAdmCache { struct_epoch: struct_ep, entries: SingleOrMap::Empty, len: 0 },
     };
-    next.insert(name, realm, iso_ver, svc_ep, stored.clone());
+    let inner = if let Some(inner) = next.entries.get_mut(name) { inner } else { next.entries.entry_or_default(Arc::from(name)) };
+    next.len += usize::from(inner.insert((realm, iso_ver), (svc_ep, stored.clone())).is_none());
     Some(Arc::new(next))
   });
   res
