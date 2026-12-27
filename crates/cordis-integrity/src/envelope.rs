@@ -1,11 +1,10 @@
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, WireReader, decode_postcard_prefix_with_limits, encode_postcard_bounded};
 use crate::error::{IntegrityError, check_version, map_decode_err};
 use crate::hash::Blake3Hash;
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_digest};
 use crate::trust_store::{KeyRoles, TrustStore};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 /// Generic versioned ML-DSA-65 signed envelope with pre-allocation version validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,7 +14,6 @@ pub struct SignedEnvelope<B> {
   pub body: B,
   pub signature: MlDsa65Signature,
 }
-
 impl<B> SignedEnvelope<B> {
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign(sk: &MlDsa65SecretKey, version: u16, body: B, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8]) -> Result<Self, IntegrityError> {
@@ -34,9 +32,7 @@ impl<B> SignedEnvelope<B> {
   }
   pub fn verify_signature(&self, expected_version: u16, pk: &MlDsa65PublicKey, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str) -> Result<(), IntegrityError> {
     check_version(self.version, expected_version, label)?;
-    if self.key_id != pk.key_id() {
-      return Err(IntegrityError::VerificationFailed);
-    }
+    (self.key_id == pk.key_id()).then_some(()).ok_or(IntegrityError::VerificationFailed)?;
     self.verify_resolved(pk, payload_digest, ctx)
   }
   pub fn verify_with_trust_store_for_role(
@@ -53,7 +49,6 @@ impl<B> SignedEnvelope<B> {
     Ok(self.key_id)
   }
 }
-
 impl<B: Serialize> SignedEnvelope<B> {
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
     self.to_postcard_with_max_bytes(DEFAULT_MAX_POSTCARD_BYTES)
@@ -62,23 +57,19 @@ impl<B: Serialize> SignedEnvelope<B> {
     encode_postcard_bounded(self, max_bytes).map_err(|e| map_decode_err(e, "postcard bytes", "signed envelope"))
   }
 }
-
 #[inline]
 pub(crate) fn decode_signed_envelope_wire_prefix<'a, 'b, B>(
   bytes: &'a [u8], max_bytes: usize, expected_version: u16, label: &'b str, decode_body: impl FnOnce(&mut WireReader<'a, 'b>) -> Result<B, IntegrityError>,
 ) -> Result<(SignedEnvelope<B>, WireReader<'a, 'b>), IntegrityError> {
-  if bytes.len() > max_bytes {
-    return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: max_bytes, actual: bytes.len() });
-  }
+  crate::error::check_limit(bytes.len(), max_bytes, "postcard bytes")?;
   let mut r = WireReader::new(bytes, label);
   let version = r.read_u16()?;
   check_version(version, expected_version, label)?;
   let key_id = r.read_hash()?;
   let body = decode_body(&mut r)?;
-  let sig_bytes = r.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?;
-  Ok((SignedEnvelope { version, key_id, body, signature: MlDsa65Signature::try_from_slice(sig_bytes)? }, r))
+  let signature = MlDsa65Signature::try_from_slice(r.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?)?;
+  Ok((SignedEnvelope { version, key_id, body, signature }, r))
 }
-
 #[inline]
 pub(crate) fn decode_signed_envelope_wire<'a, B>(
   bytes: &'a [u8], max_bytes: usize, expected_version: u16, label: &str, decode_body: impl FnOnce(&mut WireReader<'a, '_>) -> Result<B, IntegrityError>,
@@ -87,7 +78,6 @@ pub(crate) fn decode_signed_envelope_wire<'a, B>(
   r.finish()?;
   Ok(env)
 }
-
 impl<B: DeserializeOwned> SignedEnvelope<B> {
   pub fn from_postcard(bytes: &[u8], expected_version: u16, label: &str) -> Result<Self, IntegrityError> {
     Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES, expected_version, label)

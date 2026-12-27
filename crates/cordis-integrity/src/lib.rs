@@ -10,9 +10,7 @@
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
-
 extern crate alloc;
-
 macro_rules! impl_display_error {
   ($ty:ty, |$s:ident, $f:ident| $body:expr) => {
     impl core::fmt::Display for $ty {
@@ -24,7 +22,6 @@ macro_rules! impl_display_error {
     impl core::error::Error for $ty {}
   };
 }
-
 pub mod ascii;
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 mod checkpoint;
@@ -56,7 +53,6 @@ mod trust_store;
 pub mod wire;
 #[cfg(feature = "c2sp")]
 pub mod witness;
-
 pub use codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthState, DepthWrap, PostcardCodec, PostcardDecodeError, StackOrVecBuf, StackOrVecFlavor, VarintError, WireCursor, WireCursorError,
   decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_borrowed_with_limits, decode_postcard_bounded, decode_postcard_prefix_with_limits, decode_postcard_with_limits,
@@ -86,7 +82,6 @@ pub use pqc::*;
 #[cfg(feature = "ledger")]
 pub use tile::*;
 pub use wire::{DEFAULT_MAX_ENVELOPE_BYTES, DirEntry, EntryType, HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, Stats};
-
 #[cfg(feature = "std")]
 pub fn sidecar_path_for(path: &std::path::Path, ext: &str) -> std::path::PathBuf {
   let mut os = path.as_os_str().to_os_string();
