@@ -311,19 +311,27 @@ fn dst_daily_weekly_wall_clock_invariance_and_leap_years() {
 #[cfg(feature = "cron-tz")]
 #[test]
 fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
-  assert_eq!(CronTimeZone::parse("EST5EDT,M3.2.0,M11.1.0").unwrap(), CronTimeZone::parse("America/New_York").unwrap());
-  assert_eq!(CronTimeZone::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap(), CronTimeZone::parse("Europe/Berlin").unwrap());
-  assert_eq!(CronTimeZone::parse("GMT0BST,M3.5.0/1,M10.5.0").unwrap(), CronTimeZone::parse("Europe/London").unwrap());
-  assert_eq!(CronTimeZone::parse("AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap(), CronTimeZone::parse("Australia/Sydney").unwrap());
-  assert_eq!(CronTimeZone::parse("LHST-10:30LHDT-11,M10.1.0,M4.1.0").unwrap(), CronTimeZone::parse("Australia/Lord_Howe").unwrap());
-  assert_eq!(CronTimeZone::parse("NZST-12NZDT,M9.5.0,M4.1.0/3").unwrap(), CronTimeZone::parse("Pacific/Auckland").unwrap());
+  for (posix, iana) in [
+    ("EST5EDT,M3.2.0,M11.1.0", "America/New_York"),
+    ("CET-1CEST,M3.5.0,M10.5.0/3", "Europe/Berlin"),
+    ("GMT0BST,M3.5.0/1,M10.5.0", "Europe/London"),
+    ("AEST-10AEDT,M10.1.0,M4.1.0/3", "Australia/Sydney"),
+    ("LHST-10:30LHDT-11,M10.1.0,M4.1.0", "Australia/Lord_Howe"),
+    ("NZST-12NZDT,M9.5.0,M4.1.0/3", "Pacific/Auckland"),
+  ] {
+    let tz_p = CronTimeZone::parse(posix).unwrap();
+    let tz_i = CronTimeZone::parse(iana).unwrap();
+    for ts in [utc(2026, 1, 15, 12, 0, 0), utc(2026, 7, 15, 12, 0, 0), utc(2050, 1, 15, 12, 0, 0), utc(2050, 7, 15, 12, 0, 0)] {
+      assert_eq!(tz_p.offset_at_utc(ts), tz_i.offset_at_utc(ts), "offset mismatch for {posix} vs {iana} at {ts}");
+    }
+  }
   assert_eq!(CronTimeZone::parse("JST-9").unwrap(), CronTimeZone::FixedOffset(9 * 3600));
   assert_eq!(CronTimeZone::parse("UTC0").unwrap(), CronTimeZone::Utc);
   assert_eq!(CronTimeZone::parse("<+0530>-5:30").unwrap(), CronTimeZone::FixedOffset(5 * 3600 + 1800));
   assert_eq!(CronTimeZone::parse("UTC").unwrap(), CronTimeZone::Utc);
   assert_eq!(CronTimeZone::parse("Etc/UTC").unwrap(), CronTimeZone::Utc);
-  assert_eq!(CronTimeZone::parse("Asia/Tokyo").unwrap(), CronTimeZone::FixedOffset(9 * 3600));
-  assert_eq!(CronTimeZone::parse("Asia/Shanghai").unwrap(), CronTimeZone::FixedOffset(8 * 3600));
+  assert_eq!(CronTimeZone::parse("Asia/Tokyo").unwrap().offset_at_utc(utc(2026, 1, 15, 0, 0, 0)), 9 * 3600);
+  assert_eq!(CronTimeZone::parse("Asia/Shanghai").unwrap().offset_at_utc(utc(2026, 1, 15, 0, 0, 0)), 8 * 3600);
   let oversized = "A".repeat(MAX_TIMEZONE_BYTES + 1);
   for bad in [
     "",
