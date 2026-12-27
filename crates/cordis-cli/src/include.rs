@@ -188,46 +188,23 @@ impl std::fmt::Display for IncludeError {
   }
 }
 impl std::error::Error for IncludeError {}
-impl From<Vec<YamlError>> for LoadReconcileError {
-  fn from(err: Vec<YamlError>) -> Self {
-    Self::Yaml(err)
-  }
+macro_rules! impl_from {
+  ($($src:ty => $dst:ident::$var:ident),+ $(,)?) => {
+    $(impl From<$src> for $dst {
+      fn from(err: $src) -> Self { Self::$var(err) }
+    })+
+  };
 }
-impl From<HostError> for LoadReconcileError {
-  fn from(err: HostError) -> Self {
-    Self::Host(err)
-  }
-}
-impl From<FsError> for IncludeError {
-  fn from(err: FsError) -> Self {
-    Self::Fs(err)
-  }
-}
-impl From<LoadReconcileError> for IncludeError {
-  fn from(err: LoadReconcileError) -> Self {
-    Self::LoadReconcile(err)
-  }
-}
-impl From<HostError> for IncludeError {
-  fn from(err: HostError) -> Self {
-    Self::Host(err)
-  }
-}
-impl From<CoreError> for IncludeError {
-  fn from(err: CoreError) -> Self {
-    Self::Core(err)
-  }
-}
-impl From<AggregateError> for IncludeError {
-  fn from(err: AggregateError) -> Self {
-    Self::Aggregate(err)
-  }
-}
-impl From<IntegrityError> for IncludeError {
-  fn from(err: IntegrityError) -> Self {
-    Self::Integrity(err)
-  }
-}
+impl_from!(
+  Vec<YamlError> => LoadReconcileError::Yaml,
+  HostError => LoadReconcileError::Host,
+  FsError => IncludeError::Fs,
+  LoadReconcileError => IncludeError::LoadReconcile,
+  HostError => IncludeError::Host,
+  CoreError => IncludeError::Core,
+  AggregateError => IncludeError::Aggregate,
+  IntegrityError => IncludeError::Integrity,
+);
 const GROUP_META_KEY: &str = "cordis.group";
 pub type SpecSpawner = Arc<dyn Fn(&Context, ConfigValue) -> Result<Fiber, CoreError> + Send + Sync + 'static>;
 
@@ -1271,6 +1248,7 @@ fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Bla
 
 struct WasmValidationCtx<'a> {
   base_dir: Option<&'a std::path::Path>,
+  canon_base: Option<&'a std::path::Path>,
   loader: Option<&'a cordis_package_wasm::WasmPluginLoader>,
   preloaded_manifests: &'a HashMap<String, cordis_package_wasm::WasmPluginManifest>,
   verified_manifests: &'a HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>,
@@ -1288,7 +1266,7 @@ fn validate_wasm_actions_sync(actions: &[GroupAction], components: &ComponentMap
       extract_group_items_slice(decl).iter().try_for_each(|item| walk_scoped(item, components, ctx, group_path, out))?;
       group_path.pop();
     } else if !components.contains(name) && is_wasm_path(name) {
-      let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, ctx.base_dir, ctx.loader, ctx.preloaded_manifests, ctx.verified_manifests, ctx.cli_inject)
+      let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, (ctx.base_dir, ctx.canon_base), ctx.loader, ctx.preloaded_manifests, ctx.verified_manifests, ctx.cli_inject)
         .map_err(|(c, m)| HostError::new(c, m))?;
       out.insert((group_path.clone(), decl.spec_id().map(str::to_owned), name.to_owned()), prepared);
     }
@@ -1311,10 +1289,18 @@ async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpa
     lock(&wasm.verified_boot).iter().filter_map(|(p, b)| b.manifest.as_ref().map(|m| (p.clone(), m.clone()))).collect();
   crate::blocking(
     move || {
+      let canon_base = base_dir.as_deref().and_then(|b| std::fs::canonicalize(b).ok());
       validate_wasm_actions_sync(
         &actions,
         &components,
-        &WasmValidationCtx { base_dir: base_dir.as_deref(), loader: Some(&loader), preloaded_manifests: &preloaded_manifests, verified_manifests: &verified_manifests, cli_inject: &cli_inject },
+        &WasmValidationCtx {
+          base_dir: base_dir.as_deref(),
+          canon_base: canon_base.as_deref(),
+          loader: Some(&loader),
+          preloaded_manifests: &preloaded_manifests,
+          verified_manifests: &verified_manifests,
+          cli_inject: &cli_inject,
+        },
       )
     },
     |e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()),

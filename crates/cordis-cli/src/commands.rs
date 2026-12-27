@@ -456,13 +456,9 @@ pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> C
     }
   }
   for ep in &o.extra_plugins {
-    match validate_wasm_plugin_path(ep) {
-      Err(e) => diags.push(fdiag("plugin_policy", ep, e.to_string())),
-      Ok(()) => {
-        if let Err((kind, msg)) = crate::wasm_host::check_confined_wasm_file(base, ep) {
-          diags.push(fdiag(kind, ep, msg));
-        }
-      }
+    let check = validate_wasm_plugin_path(ep).map_err(|e| ("plugin_policy", e.to_string())).and_then(|()| crate::wasm_host::check_confined_wasm_file(base, ep));
+    if let Err((kind, msg)) = check {
+      diags.push(fdiag(kind, ep, msg));
     }
   }
   CheckReport { config_path: ps, mode, diagnostics: diags }
@@ -657,6 +653,7 @@ fn run_doctor_pass(
   let store = (!keys.is_empty())
     .then(|| load_trust_store_from_paths_with_fallback(keys, primary_trust_base, Some(base_dir(cfg_path))))
     .and_then(|r| r.map_err(|e| checks.push(dcheck("trust-store", Fail, e))).ok());
+  let canon_base = (!wasm_paths.is_empty()).then(|| std::fs::canonicalize(base).ok()).flatten();
   for (decl_id, raw) in wasm_paths {
     use cordis_package_wasm::WasmHostError;
     let lbl = format!("plugin:{raw}");
@@ -664,7 +661,7 @@ fn run_doctor_pass(
       checks.push(dcheck(&lbl, Fail, e.to_string()));
       continue;
     }
-    let (clean, rel) = match crate::wasm_host::validate_confined_wasm_specifier(base, &raw) {
+    let (clean, rel) = match crate::wasm_host::validate_confined_wasm_specifier_with_canon(base, canon_base.as_deref(), &raw) {
       Ok(pair) => pair,
       Err(e) => {
         checks.push(dcheck(&lbl, Fail, e));
@@ -673,7 +670,7 @@ fn run_doctor_pass(
     };
     let matched_build =
       plugin_builds.iter().enumerate().find(|(_, b)| cordis_fs::normalize_confined_rel_path(Path::new(crate::wasm_host::normalize_wasm_specifier(&b.output))).as_deref() == Some(rel.as_path()));
-    let bundle = match crate::wasm_host::read_confined_wasm_bundle_at(&rel, Some(base), false, MAX_WASM_FILE_BYTES) {
+    let bundle = match crate::wasm_host::read_confined_wasm_bundle_with_canon(&rel, Some(base), canon_base.as_deref(), false, MAX_WASM_FILE_BYTES) {
       Ok(b) => b,
       Err(WasmHostError::Io { path, source }) if source.kind() == std::io::ErrorKind::NotFound => {
         let msg = format!("missing file {}", path.display());

@@ -727,15 +727,6 @@ fn apply_origin_leaf(origins: &mut Option<OriginTrack<'_>>, pos_path: &mut Vec<P
     record_leaf_origins(value, pos_path, o.source, o.file_origins);
   }
 }
-fn format_canonical_path(decl_id: &str, keys: &[String]) -> String {
-  let mut out = String::with_capacity(decl_id.len() + keys.iter().map(|k| k.len() + 1).sum::<usize>());
-  out.push_str(decl_id);
-  for k in keys {
-    out.push('.');
-    out.push_str(k);
-  }
-  out
-}
 fn is_numeric_index_collision(id: &str, idx: usize, len: usize) -> bool {
   let b = id.as_bytes();
   if b.is_empty() || (b.len() > 1 && b[0] == b'0') || !b.iter().all(u8::is_ascii_digit) {
@@ -926,13 +917,14 @@ fn apply_cli_overrides_to_items(
       continue;
     };
     let Some(target) = entry_by_path_mut(items, decl_pos.as_slice()) else { continue };
-    let decl_id = target.spec_id().unwrap_or(segs[0]).to_owned();
+    let mut canon = String::with_capacity(target.spec_id().unwrap_or(segs[0]).len() + raw_key.len() + 8);
+    canon.push_str(target.spec_id().unwrap_or(segs[0]));
     let base_pos_owned = origins.is_some().then(|| decl_pos_to_path_segments(decl_pos, &[]));
     let track = origins.as_mut().and_then(|(fo, eo)| base_pos_owned.as_deref().map(|bp| OriginTrack { base_pos: bp, source: "cli", file_origins: fo, env_origins: eo }));
     let into_cfg = !is_reserved_or_existing_field(target, segs[1]);
     let opts = SetNestedOpts { into_config: into_cfg, lowercase_new: false, allow_array_index: true };
-    if let Some(keys) = set_nested_value(target, &segs[1..], parse_val(raw_val), opts, track, None) {
-      applied.push((format_canonical_path(&decl_id, &keys), raw_key.clone()));
+    if set_nested_value(target, &segs[1..], parse_val(raw_val), opts, track, Some(&mut canon)).is_some() {
+      applied.push((canon, raw_key.clone()));
     }
   }
   applied

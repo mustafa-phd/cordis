@@ -3139,3 +3139,34 @@ async fn ssr_template_routes_wire_real_wasm_head_hooks_slot_providers_and_restor
 
   rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn signed_cli_wasm_boot_dedupes_verification_and_preserves_profile_and_ceiling() {
+  let dir = TestProject::new("signed-cli-wasm-dedupe-boot");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm_bytes = build_static_plugin_wasm(&[], &[]);
+  dir.write_file("cli_plug.wasm", &wasm_bytes);
+  let mut manifest = WasmPluginManifest::new("cli-plug").with_profile(WasmResourceProfile::Standard);
+  let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("cli-plug".into()), Some(&manifest)).unwrap();
+  manifest = manifest.with_signature(env);
+  dir.write_file("cli_plug.wasm.postcard", encode_postcard(&manifest).unwrap());
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into(),
+    base_url: Some(dir.path().to_string_lossy().into()),
+    wasm_plugins: vec!["./cli_plug.wasm".into()],
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let log_svc = build_logger(&cfg).unwrap();
+  let rt =
+    NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+      .await
+      .unwrap();
+  let active = rt.include().wasm_plugins().all();
+  assert_eq!(active.len(), 1);
+  assert_eq!(active[0].manifest.name, "cli-plug");
+  assert_eq!(active[0].signer_key_id, Some(kp.public_key().key_id()));
+  assert_eq!(rt.wasm_loader().limits(), &WasmResourceLimits::from_profile(WasmResourceProfile::Standard));
+  rt.shutdown().await;
+}
