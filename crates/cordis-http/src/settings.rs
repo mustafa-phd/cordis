@@ -1,27 +1,19 @@
+use crate::body::RequestBody;
+use crate::error::{ConfigValidationError, HttpError};
+use crate::headers::{HeaderPatch, HttpHeaders};
+use crate::proxy::{CompiledProxy, ProxyConfig, encode_basic_auth};
+use crate::retry::{RetryConfig, validate_retry_config};
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::security::cached_http_rustls_client_config;
-use crate::{
-  body::RequestBody,
-  error::{ConfigValidationError, HttpError},
-  headers::{HeaderPatch, HttpHeaders},
-  proxy::{CompiledProxy, ProxyConfig, ResolvedProxy, encode_basic_auth, parse_no_proxy_matcher},
-  retry::{RetryConfig, validate_retry_config},
-  security::{ClientIdentity, HttpTlsConfig},
-};
+use crate::security::{ClientIdentity, HttpTlsConfig};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use url::Url;
-
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
 pub const DEFAULT_POOL_IDLE_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 8;
-pub(crate) const DEFAULT_MAX_REDIRECTS: usize = 20;
-#[cfg(feature = "compression")]
-pub(crate) const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
-#[cfg(not(feature = "compression"))]
-pub(crate) const AUTO_ACCEPT_ENCODING: &str = "identity";
 pub(crate) fn duration_to_ms(d: Duration) -> u64 {
   d.as_millis().min(u64::MAX as u128) as u64
 }
@@ -59,7 +51,6 @@ impl RedirectAction {
   }
 }
 pub type RedirectHook = Arc<dyn Fn(RedirectHop) -> Pin<Box<dyn Future<Output = Result<RedirectAction, HttpError>> + Send>> + Send + Sync>;
-
 macro_rules! header_patch_builders {
   ($($path:tt)+) => {
     pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.$($path)+.push_set(k, v); self }
@@ -76,7 +67,6 @@ macro_rules! header_patch_builders {
     pub fn pool_idle_timeout_duration(self, d: Duration) -> Self { self.pool_idle_timeout(duration_to_ms(d)) }
   };
 }
-
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HttpConfig {
   pub base_url: Option<String>,
@@ -123,7 +113,7 @@ macro_rules! effective_getters {
   };
 }
 impl HttpConfig {
-  crate::option_setters!(
+  option_setters!(
     timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, redirect: RedirectMode,
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
     keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig, proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool,
@@ -174,27 +164,19 @@ impl HttpConfig {
       macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { acc.$f = Some(v); })* }; }
       for_copy_cfg_fields!(ov_copy);
       (last_base, last_tls, last_proxy) = (ov.base_url.as_ref().or(last_base), ov.tls.as_ref().or(last_tls), ov.proxy.as_ref().or(last_proxy));
-      if !ov.headers.is_empty() {
-        (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1);
-      }
-      if let Some(ref o) = ov.retry {
-        retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o)));
-      }
+      (!ov.headers.is_empty()).then(|| (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1));
+      ov.retry.as_ref().into_iter().for_each(|o| retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o))));
       ov.resolve_overrides.iter().for_each(|(h, a)| drop(acc.resolve_overrides.insert(h.to_ascii_lowercase(), a.clone())));
     }
     (acc.base_url, acc.tls, acc.proxy, acc.retry) = (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), retry);
     acc.headers = match hdr_srcs {
       0 => HeaderPatch::new(),
       1 => all().find(|c| !c.headers.is_empty()).map_or_else(HeaderPatch::new, |c| c.headers.clone()),
-      _ => {
-        let mut ops = Vec::with_capacity(hdr_ops);
-        (all().for_each(|c| ops.extend_from_slice(c.headers.entries())), HeaderPatch::from_ops(ops)).1
-      }
+      _ => HeaderPatch::from_ops(all().fold(Vec::with_capacity(hdr_ops), |mut ops, c| (ops.extend_from_slice(c.headers.entries()), ops).1)),
     };
     acc
   }
 }
-
 #[derive(Default)]
 pub struct RequestConfig {
   pub method: Option<String>,
@@ -242,19 +224,10 @@ impl RequestConfig {
     (self.body = b.into(), self).1
   }
   pub fn try_clone(&self) -> Option<Self> {
-    Some(Self {
-      method: self.method.clone(),
-      body: self.body.try_clone_replayable()?,
-      redirect: self.redirect,
-      block_private_ips: self.block_private_ips,
-      allow_loopback: self.allow_loopback,
-      https_only: self.https_only,
-      config: self.config.clone(),
-      params: self.params.clone(),
-      signal: self.signal.clone(),
-      pinned_addrs: self.pinned_addrs.clone(),
-      on_redirect: self.on_redirect.clone(),
-    })
+    let (body, method, config, params, signal, pinned_addrs, on_redirect) =
+      (self.body.try_clone_replayable()?, self.method.clone(), self.config.clone(), self.params.clone(), self.signal.clone(), self.pinned_addrs.clone(), self.on_redirect.clone());
+    let (redirect, block_private_ips, allow_loopback, https_only) = (self.redirect, self.block_private_ips, self.allow_loopback, self.https_only);
+    Some(Self { method, body, redirect, block_private_ips, allow_loopback, https_only, config, params, signal, pinned_addrs, on_redirect })
   }
   pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self {
     (self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into()))), self).1
@@ -267,44 +240,32 @@ impl RequestConfig {
     (self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned()))), Ok(self)).1
   }
 }
-pub(crate) fn validate_tls(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
-  tls.validate_version_bounds().map_err(|m| ConfigValidationError { path: "tls".into(), message: m.into() })?;
-  let empty = tls.client_identity().is_some_and(|id| match id {
-    ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => c.is_empty() || k.is_empty(),
-    ClientIdentity::PemBundle(b) => b.is_empty(),
-    ClientIdentity::Der { cert_chain_der: c, private_key_der: k } => c.is_empty() || c.iter().any(Vec::is_empty) || k.is_empty(),
-  });
-  ensure!(!empty, ConfigValidationError { path: "tls.clientIdentity".into(), message: "client identity buffers must not be empty".into() });
-  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-  return cached_http_rustls_client_config(tls).map(|_| ()).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() });
-  #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
-  return Err(ConfigValidationError { path: "tls".into(), message: "TLS configuration requires the `tls` feature".into() });
-  #[cfg(target_arch = "wasm32")]
-  Ok(())
-}
-
-pub(crate) fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(Option<Url>, Option<Arc<CompiledProxy>>), ConfigValidationError> {
+pub(crate) fn validate_http_config_full(config: &HttpConfig) -> Result<(Option<Url>, Option<Arc<CompiledProxy>>), ConfigValidationError> {
   let ve = |path: String, message: &str| ConfigValidationError { path, message: message.into() };
   let parsed_base_url =
     config.base_url.as_deref().map(|b| Url::parse(b).ok().filter(|u| matches!(u.scheme(), "http" | "https")).ok_or_else(|| ve("base_url".into(), "must be a valid http/https URL"))).transpose()?;
   config.headers.validate_for_overlay().map_err(|(name, msg)| ve(format!("headers.{name}"), msg))?;
   config.retry.as_ref().map_or(Ok(()), validate_retry_config)?;
-  for (host, addrs) in &config.resolve_overrides {
+  config.resolve_overrides.iter().try_for_each(|(host, addrs)| {
     ensure!(!host.trim().is_empty(), ve("resolve_overrides".into(), "resolve override hostname must not be empty"));
-    ensure!(!addrs.is_empty(), ve(format!("resolve_overrides.{host}"), "resolve override address list must not be empty"));
+    (ensure!(!addrs.is_empty(), ve(format!("resolve_overrides.{host}"), "resolve override address list must not be empty")), Ok(())).1
+  })?;
+  let compiled_proxy = config.proxy.as_ref().map(CompiledProxy::compile).transpose()?;
+  if let Some(tls) = &config.tls {
+    tls.validate_version_bounds().map_err(|m| ve("tls".into(), m))?;
+    let empty = tls.client_identity().is_some_and(|id| match id {
+      ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => c.is_empty() || k.is_empty(),
+      ClientIdentity::PemBundle(b) => b.is_empty(),
+      ClientIdentity::Der { cert_chain_der: c, private_key_der: k } => c.is_empty() || c.iter().any(Vec::is_empty) || k.is_empty(),
+    });
+    ensure!(!empty, ve("tls.clientIdentity".into(), "client identity buffers must not be empty"));
+    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+    cached_http_rustls_client_config(tls).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?;
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
+    return Err(ve("tls".into(), "TLS configuration requires the `tls` feature"));
   }
-  let compiled_proxy = if let Some(p) = &config.proxy {
-    let parse_p = |path: &str, raw: &Option<String>| raw.as_deref().map(|s| ResolvedProxy::from_url(s).map_err(|e| ve(path.into(), e.message()))).transpose();
-    let (http_p, https_p, all_p) = (parse_p("proxy.http_proxy", &p.http_proxy)?, parse_p("proxy.https_proxy", &p.https_proxy)?, parse_p("proxy.all_proxy", &p.all_proxy)?);
-    let no_proxy = p.no_proxy.as_deref().map(|np| parse_no_proxy_matcher(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })).transpose()?.flatten();
-    Some(Arc::new(CompiledProxy { http: http_p.or_else(|| all_p.clone()), https: https_p.or(all_p), no_proxy }))
-  } else {
-    None
-  };
   Ok((parsed_base_url, compiled_proxy))
 }
-
 pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
-  validate_http_config_non_tls(config)?;
-  config.tls.as_ref().map_or(Ok(()), validate_tls)
+  validate_http_config_full(config).map(|_| ())
 }

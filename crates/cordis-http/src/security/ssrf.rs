@@ -1,6 +1,5 @@
-use std::borrow::Cow;
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{borrow::Cow, fmt};
 pub const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsrfError {
@@ -30,7 +29,6 @@ impl SsrfError {
     }
   }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IpClass {
   Public,
@@ -55,18 +53,15 @@ impl IpClass {
     REASONS[self as usize]
   }
 }
-
 const IPV4_FIRST_OCTET: [u8; 256] = {
   let (mut t, mut i) = ([0u8; 256], 224usize);
-  (t[0], t[10], t[127]) = (1, 2, 3);
+  (t[0], t[10], t[127], t[100], t[169], t[172], t[192], t[198], t[203], t[255]) = (1, 2, 3, 6, 7, 8, 9, 10, 11, 12);
   while i <= 254 {
     t[i] = if i <= 239 { 4 } else { 5 };
     i += 1;
   }
-  (t[100], t[169], t[172], t[192], t[198], t[203], t[255]) = (6, 7, 8, 9, 10, 11, 12);
   t
 };
-
 #[inline]
 pub const fn normalize_ip(ip: IpAddr) -> IpAddr {
   match ip {
@@ -77,7 +72,6 @@ pub const fn normalize_ip(ip: IpAddr) -> IpAddr {
     v4 => v4,
   }
 }
-
 #[inline]
 pub const fn classify_ipv4(ip: Ipv4Addr) -> IpClass {
   let o = ip.octets();
@@ -153,7 +147,6 @@ pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
     _ => IpClass::Public,
   }
 }
-
 #[inline]
 const fn blocked_for_class(c: IpClass, allow_loopback: bool, block_private_ips: bool, embedded_loopback: bool) -> bool {
   match c {
@@ -163,7 +156,6 @@ const fn blocked_for_class(c: IpClass, allow_loopback: bool, block_private_ips: 
     _ => block_private_ips,
   }
 }
-
 #[inline]
 pub const fn classify_ip(ip: IpAddr) -> IpClass {
   match ip {
@@ -200,18 +192,17 @@ pub fn is_blocked_hostname(domain: &str) -> bool {
 pub(super) fn is_blocked_hostname_norm(h: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
   h.is_empty() || is_blocked_hostname_ascii_trimmed(h, allow_loopback, block_private_ips)
 }
-
 #[inline]
 pub fn is_blocked_hostname_for_policy(domain: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
   let bytes = domain.as_bytes();
   bail_if!(bytes.is_empty(), true);
   let (b0, last) = (bytes[0], bytes[bytes.len() - 1]);
-  if (0x21..0x7F).contains(&b0) && (0x21..0x7F).contains(&last) && !matches!(b0, b'[' | b']') && !matches!(last, b'[' | b']' | b'.') {
-    return is_blocked_hostname_ascii_trimmed(domain, allow_loopback, block_private_ips);
-  }
+  bail_if!(
+    (0x21..0x7F).contains(&b0) && (0x21..0x7F).contains(&last) && !matches!(b0, b'[' | b']') && !matches!(last, b'[' | b']' | b'.'),
+    is_blocked_hostname_ascii_trimmed(domain, allow_loopback, block_private_ips)
+  );
   is_blocked_hostname_norm(&normalize_hostname_cow(domain), allow_loopback, block_private_ips)
 }
-
 #[inline]
 pub const fn is_blocked_ip_for_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
   match ip {
@@ -220,9 +211,7 @@ pub const fn is_blocked_ip_for_policy(ip: IpAddr, allow_loopback: bool, block_pr
       let o = v6.octets();
       let s0 = u16::from_be_bytes([o[0], o[1]]);
       bail_if!(s0 >= 0x2003 && s0 < 0xfc00, false);
-      if s0 >= 0xfc00 {
-        return block_private_ips && ((s0 & 0xff00) == 0xff00 || (s0 & 0xffc0) == 0xfe80 || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfec0);
-      }
+      bail_if!(s0 >= 0xfc00, block_private_ips && ((s0 & 0xff00) == 0xff00 || (s0 & 0xffc0) == 0xfe80 || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfec0));
       let bits = v6.to_bits();
       bail_if!(bits == 1, !allow_loopback);
       bail_if!((bits >> 32) == 0xffff, blocked_for_class(classify_ipv4(Ipv4Addr::from_bits(bits as u32)), allow_loopback, block_private_ips, false));
@@ -230,7 +219,6 @@ pub const fn is_blocked_ip_for_policy(ip: IpAddr, allow_loopback: bool, block_pr
     }
   }
 }
-
 #[inline]
 fn parse_ipv4_fast(b: &[u8]) -> Option<Ipv4Addr> {
   bail_if!(b.len() < 7 || b.len() > 15, None);
@@ -238,26 +226,17 @@ fn parse_ipv4_fast(b: &[u8]) -> Option<Ipv4Addr> {
   for (idx, slot) in octs.iter_mut().enumerate() {
     let first = b.get(pos)?.wrapping_sub(b'0');
     bail_if!(first > 9, None);
-    let mut val = u16::from(first);
-    pos += 1;
-    for _ in 0..2 {
-      if pos >= b.len() || b[pos] == b'.' {
-        break;
-      }
-      let d = b[pos].wrapping_sub(b'0');
-      bail_if!(first == 0 || d > 9, None);
-      (val, pos) = (val * 10 + u16::from(d), pos + 1);
+    let (mut val, mut p) = (u16::from(first), pos + 1);
+    while p < b.len() && b[p] != b'.' {
+      let d = b[p].wrapping_sub(b'0');
+      bail_if!(first == 0 || d > 9 || val > 25, None);
+      (val, p) = (val * 10 + u16::from(d), p + 1);
     }
-    bail_if!(val > 255, None);
-    *slot = val as u8;
-    if idx < 3 {
-      bail_if!(b.get(pos) != Some(&b'.'), None);
-      pos += 1;
-    }
+    bail_if!(val > 255 || (idx < 3 && b.get(p) != Some(&b'.')), None);
+    (*slot, pos) = (val as u8, p + usize::from(idx < 3));
   }
   (pos == b.len()).then_some(Ipv4Addr::from(octs))
 }
-
 #[inline]
 fn is_blocked_hostname_ascii_trimmed(h: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
   let (bytes, len) = (h.as_bytes(), h.len());
@@ -281,7 +260,6 @@ fn is_blocked_hostname_ascii_trimmed(h: &str, allow_loopback: bool, block_privat
     _ => false,
   }
 }
-
 #[inline]
 pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
   let b = host.as_bytes();

@@ -4,12 +4,9 @@ use crate::url::{from_postcard_bytes, to_postcard_bytes};
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::fmt;
-use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
+use std::{fmt, net::SocketAddr, pin::Pin};
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
   if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::copy_from_slice(&data) }
@@ -24,8 +21,7 @@ pub struct NativeBytesWriter(pub ntex::util::BytesMut);
 #[cfg(not(target_arch = "wasm32"))]
 impl std::io::Write for NativeBytesWriter {
   fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-    self.0.extend_from_slice(buf);
-    Ok(buf.len())
+    (self.0.extend_from_slice(buf), Ok(buf.len())).1
   }
   fn flush(&mut self) -> std::io::Result<()> {
     Ok(())
@@ -67,7 +63,6 @@ pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Result<ntex::util::Byte
 fn decode_json_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
   serde_json::from_slice(b).map_err(|e| HttpError::decode_error(format!("JSON decode: {e}")))
 }
-
 #[derive(Clone, Default)]
 pub enum RequestBody {
   #[default]
@@ -154,7 +149,15 @@ impl RequestBody {
     self.is_replayable().then(|| self.clone())
   }
   pub fn content_length(&self) -> Option<u64> {
-    self.as_bytes().map(|b| b.len() as u64).or_else(|| self.stream_content_length())
+    match self {
+      Self::Empty => Some(0),
+      Self::Bytes { data, .. } => Some(data.len() as u64),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { data, .. } => Some(data.len() as u64),
+      Self::Stream { content_length, .. } => *content_length,
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { content_length, .. } => *content_length,
+    }
   }
   pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
     Ok(Self::encoded_bytes(to_postcard_bytes(v).map_err(|e| HttpError::config_error(e.message()))?, "application/x-postcard"))
@@ -185,18 +188,8 @@ impl RequestBody {
       Self::NativeBytes { content_type, .. } | Self::NativeStream { content_type, .. } => content_type.as_deref(),
     }
   }
-  pub(crate) fn stream_content_length(&self) -> Option<u64> {
-    match self {
-      Self::Stream { content_length, .. } => *content_length,
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeStream { content_length, .. } => *content_length,
-      _ => None,
-    }
-  }
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(pairs: I) -> Self {
-    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    ser.extend_pairs(pairs);
-    Self::encoded_bytes(ser.finish().into_bytes(), "application/x-www-form-urlencoded")
+    Self::encoded_bytes(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish().into_bytes(), "application/x-www-form-urlencoded")
   }
   #[cfg(feature = "json")]
   pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
@@ -210,13 +203,11 @@ impl RequestBody {
     Ok(Self::bytes_with_content_type(serde_json::to_vec(v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?, "application/json"))
   }
 }
-
 #[derive(Debug, Clone, Default)]
 pub struct HttpRequestMeta {
   pub method: String,
   pub url: String,
 }
-
 enum BodyInner {
   Empty,
   Buffered(Bytes),
@@ -227,7 +218,6 @@ struct ResponseBodyState {
   slot: Mutex<Option<BodyInner>>,
   cancelled: AtomicBool,
 }
-
 #[derive(Clone)]
 pub struct ResponseBody {
   state: Arc<ResponseBodyState>,
@@ -253,10 +243,6 @@ macro_rules! body_field_accessors {
 }
 impl ResponseBody {
   body_field_accessors!(content_length, set_declared_content_length => declared_len: Option<u64>, max_body_bytes, set_max_body_bytes => max_body_bytes: Option<usize>);
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn is_streaming(&self) -> bool {
-    self.is_streaming
-  }
   pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S) -> Self {
     Self::wrap(BodyInner::Stream(Box::pin(s)))
   }
@@ -273,31 +259,23 @@ impl ResponseBody {
   fn is_cancelled(&self) -> bool {
     self.state.cancelled.load(Ordering::Acquire)
   }
-  fn take_slot(&self) -> Option<BodyInner> {
-    self.state.slot.lock().ok().and_then(|mut s| s.take())
-  }
   pub fn cancel(&self) {
     self.state.cancelled.store(true, Ordering::Release);
-    drop(self.take_slot());
+    drop(self.state.slot.lock().ok().and_then(|mut s| s.take()));
   }
   fn check_declared_len(&self) -> Result<(), HttpError> {
-    if let (Some(max), Some(decl)) = (self.max_body_bytes, self.declared_len)
-      && decl > max as u64
-    {
-      return (self.cancel(), Err(HttpError::decode_error(format!("response Content-Length ({decl}) exceeds max_body_bytes ({max})")))).1;
-    }
-    Ok(())
+    self
+      .max_body_bytes
+      .zip(self.declared_len)
+      .filter(|&(m, d)| d > m as u64)
+      .map_or(Ok(()), |(m, d)| (self.cancel(), Err(HttpError::decode_error(format!("response Content-Length ({d}) exceeds max_body_bytes ({m})")))).1)
   }
   fn wrap(inner: BodyInner) -> Self {
+    let state = Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), cancelled: AtomicBool::new(false) });
     #[cfg(not(target_arch = "wasm32"))]
-    let is_streaming = matches!(inner, BodyInner::Stream(_) | BodyInner::ReadyStream(_));
-    Self {
-      state: Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), cancelled: AtomicBool::new(false) }),
-      max_body_bytes: None,
-      declared_len: None,
-      #[cfg(not(target_arch = "wasm32"))]
-      is_streaming,
-    }
+    return Self { is_streaming: state.slot.lock().ok().is_some_and(|g| matches!(&*g, Some(BodyInner::Stream(_) | BodyInner::ReadyStream(_)))), state, max_body_bytes: None, declared_len: None };
+    #[cfg(target_arch = "wasm32")]
+    Self { state, max_body_bytes: None, declared_len: None }
   }
   #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
   pub(crate) fn take_buffered(&self) -> Option<Bytes> {
@@ -317,7 +295,7 @@ impl ResponseBody {
     let (max, state) = (self.max_body_bytes, Arc::clone(&self.state));
     let cancel_err = |st: &ResponseBodyState, e: HttpError| (st.cancelled.store(true, Ordering::Release), Err(e)).1;
     let limit_err = || HttpError::decode_error("response body exceeded max_body_bytes");
-    match self.take_slot() {
+    match self.state.slot.lock().ok().and_then(|mut s| s.take()) {
       None | Some(BodyInner::Empty) => Box::pin(stream::empty()),
       Some(BodyInner::ReadyStream(s)) => s,
       Some(BodyInner::Buffered(c)) => Box::pin(stream::once(async move { if max.is_some_and(|m| c.len() > m) { cancel_err(&state, limit_err()) } else { Ok(c) } })),
@@ -339,33 +317,27 @@ impl ResponseBody {
     bail_if!(self.is_cancelled(), Ok(None));
     let mut stream = self.into_stream();
     let res = stream.next().await.transpose()?;
-    if res.is_some()
-      && !self.is_cancelled()
-      && let Ok(mut s) = self.state.slot.lock()
-      && !self.is_cancelled()
-    {
-      *s = Some(BodyInner::ReadyStream(stream));
-    }
+    (res.is_some() && !self.is_cancelled()).then(|| self.state.slot.lock().ok().filter(|_| !self.is_cancelled()).map(|mut s| *s = Some(BodyInner::ReadyStream(stream))));
     Ok(res)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn wrap_deadline(&self, dl: tokio::time::Instant, ms: u64, method: String, url: String) {
-    if let Ok(mut slot) = self.state.slot.lock() {
-      let (s, ready) = match slot.take() {
-        Some(BodyInner::Stream(s)) => (s, false),
-        Some(BodyInner::ReadyStream(s)) => (s, true),
-        other => return *slot = other,
-      };
-      let timed: BoxByteStream = Box::pin(stream::unfold(Some((s, Box::pin(tokio::time::sleep_until(dl)), method, url)), move |state| async move {
-        let (mut s, mut sleep, m, u) = state?;
-        match crate::select_either(s.next(), sleep.as_mut()).await {
-          futures_util::future::Either::Left(Some(item)) => Some((item, Some((s, sleep, m, u)))),
-          futures_util::future::Either::Left(None) => None,
-          futures_util::future::Either::Right(_) => Some((Err(HttpError::timeout(&m, &u, ms)), None)),
-        }
-      }));
-      *slot = Some(if ready { BodyInner::ReadyStream(timed) } else { BodyInner::Stream(timed) });
-    }
+    bail_if!(!self.is_streaming);
+    let Ok(mut slot) = self.state.slot.lock() else { return };
+    let (s, ready) = match slot.take() {
+      Some(BodyInner::Stream(s)) => (s, false),
+      Some(BodyInner::ReadyStream(s)) => (s, true),
+      other => return *slot = other,
+    };
+    let timed: BoxByteStream = Box::pin(stream::unfold(Some((s, Box::pin(tokio::time::sleep_until(dl)), method, url)), move |state| async move {
+      let (mut s, mut sleep, m, u) = state?;
+      match crate::select_either(s.next(), sleep.as_mut()).await {
+        Ok(Some(item)) => Some((item, Some((s, sleep, m, u)))),
+        Ok(None) => None,
+        Err(_) => Some((Err(HttpError::timeout(&m, &u, ms)), None)),
+      }
+    }));
+    *slot = Some(if ready { BodyInner::ReadyStream(timed) } else { BodyInner::Stream(timed) });
   }
   pub async fn bytes(&self) -> Result<Bytes, HttpError> {
     self.check_declared_len()?;
@@ -380,17 +352,15 @@ impl ResponseBody {
     let Some(first) = s.next().await.transpose()? else { return Ok(Bytes::new()) };
     let Some(second) = s.next().await.transpose()? else { return Ok(first) };
     let cap =
-      self.declared_len.and_then(|d| usize::try_from(d).ok()).map(|d| d.min(self.max_body_bytes.unwrap_or(usize::MAX)).min(4 * 1024 * 1024)).unwrap_or(0).max(first.len().saturating_add(second.len()));
+      self.declared_len.and_then(|d| usize::try_from(d).ok()).map_or(0, |d| d.min(self.max_body_bytes.unwrap_or(usize::MAX)).min(4 * 1024 * 1024)).max(first.len().saturating_add(second.len()));
     let mut buf = bytes::BytesMut::with_capacity(cap);
-    buf.extend_from_slice(&first);
-    buf.extend_from_slice(&second);
+    [&first, &second].into_iter().for_each(|b| buf.extend_from_slice(b));
     while let Some(c) = s.next().await {
       buf.extend_from_slice(&c?);
     }
     Ok(buf.freeze())
   }
 }
-
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
   pub status: u16,
@@ -465,11 +435,9 @@ impl HttpResponse {
   #[cfg(feature = "json")]
   pub async fn json_bytes(&self) -> Result<Bytes, HttpError> {
     let b = self.bytes().await?;
-    let _: serde::de::IgnoredAny = decode_json_bytes(&b)?;
-    Ok(b)
+    decode_json_bytes::<serde::de::IgnoredAny>(&b).map(|_| b)
   }
 }
-
 #[derive(Default)]
 pub enum ChunkBatch<B> {
   #[default]
@@ -497,10 +465,9 @@ impl<B: AsRef<[u8]>> ChunkBatch<B> {
     match self {
       Self::Empty => *self = Self::Single(chunk),
       Self::Single(first) => {
-        let (f, c) = (first.as_ref(), chunk.as_ref());
-        let mut v = Vec::with_capacity(f.len().saturating_add(c.len()));
-        v.extend_from_slice(f);
-        v.extend_from_slice(c);
+        let mut v = Vec::with_capacity(first.as_ref().len().saturating_add(chunk.as_ref().len()));
+        v.extend_from_slice(first.as_ref());
+        v.extend_from_slice(chunk.as_ref());
         *self = Self::Multi(v);
       }
       Self::Multi(v) => v.extend_from_slice(chunk.as_ref()),
@@ -528,22 +495,22 @@ pub(crate) fn maybe_decompress_response(resp: HttpResponse, _: Option<usize>, _:
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
-  bail_if!(resp.headers.is_empty() || matches!(resp.status, 100..=199 | 204 | 304) || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD")), Ok(resp));
-  let Some(ce) = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING) else { return Ok(resp) };
-  bail_if!(resp.headers.get_ntex_first(&ntex::http::header::CONTENT_LENGTH).is_some_and(|v| v.trim() == "0") && !resp.headers.contains_ntex(&ntex::http::header::TRANSFER_ENCODING), Ok(resp));
-  let (mut encs, mut enc_len, mut unknown) = ([CompressionEncoding::Gzip; 4], 0usize, false);
-  for tok in iter_content_encoding_tokens(std::iter::once(ce.as_ref())) {
-    let Some(enc) = CompressionEncoding::parse(tok) else {
-      unknown = true;
-      break;
-    };
-    if enc_len < encs.len() {
-      encs[enc_len] = enc;
-    }
-    enc_len += 1;
-  }
-  drop(ce);
-  bail_if!(unknown || enc_len == 0, Ok(resp));
+  bail_if!(
+    resp.headers.is_empty()
+      || matches!(resp.status, 100..=199 | 204 | 304)
+      || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD"))
+      || (resp.headers.get_ntex_first(&ntex::http::header::CONTENT_LENGTH).is_some_and(|v| v.trim() == "0") && !resp.headers.contains_ntex(&ntex::http::header::TRANSFER_ENCODING)),
+    Ok(resp)
+  );
+  let Some((encs, enc_len)) = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING).and_then(|ce| {
+    iter_content_encoding_tokens(std::iter::once(ce.as_ref())).try_fold(([CompressionEncoding::Gzip; 4], 0usize), |(mut encs, n), tok| {
+      let enc = CompressionEncoding::parse(tok)?;
+      ((n < encs.len()).then(|| encs[n] = enc), Some((encs, n + 1))).1
+    })
+  }) else {
+    return Ok(resp);
+  };
+  bail_if!(enc_len == 0, Ok(resp));
   bail_if!(enc_len > encs.len(), (resp.cancel(), Err(HttpError::decode_error("too many stacked content-encoding layers"))).1);
   #[cfg(not(feature = "compression"))]
   {

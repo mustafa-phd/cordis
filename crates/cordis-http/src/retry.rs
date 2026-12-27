@@ -2,12 +2,9 @@ use crate::body::HttpResponse;
 use crate::error::{ConfigValidationError, HttpError};
 use crate::settings::duration_to_ms;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime};
-
+use std::sync::{Arc, LazyLock, Mutex};
+use std::{collections::HashSet, fmt, time::Duration, time::SystemTime};
 const BUDGET_SCALE: u64 = 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RetryBudgetConfig {
@@ -21,7 +18,7 @@ impl Default for RetryBudgetConfig {
   }
 }
 impl RetryBudgetConfig {
-  crate::value_setters!(ttl_ms: u64, min_retries_per_sec: u32, retry_ratio: f64);
+  value_setters!(ttl_ms: u64, min_retries_per_sec: u32, retry_ratio: f64);
   pub fn new() -> Self {
     Self::default()
   }
@@ -29,37 +26,53 @@ impl RetryBudgetConfig {
     self.ttl_ms(duration_to_ms(d))
   }
 }
-pub(crate) struct RetryBudget {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BudgetKeyRef<'a>(crate::AsciiStr<'a>, Option<u16>);
+#[derive(Debug, Clone)]
+struct BudgetKey(String, Option<u16>);
+impl BudgetKey {
+  fn as_ref(&self) -> BudgetKeyRef<'_> {
+    BudgetKeyRef(crate::AsciiStr(&self.0), self.1)
+  }
+}
+impl_key_lookup!(BudgetLookup, as_budget_ref, BudgetKey, BudgetKeyRef<'_>);
+pub(crate) struct RetryBudgetMap(Mutex<cordis_core::LruCache<BudgetKey, RetryBudget>>);
+impl Default for RetryBudgetMap {
+  fn default() -> Self {
+    Self(Mutex::new(cordis_core::LruCache::with_capacity(256)))
+  }
+}
+impl RetryBudgetMap {
+  pub(crate) fn record(&self, host: &str, port: Option<u16>, cfg: RetryBudgetConfig, withdraw: bool) -> bool {
+    let key_ref = BudgetKeyRef(crate::AsciiStr(host), port);
+    let Ok(mut guard) = self.0.lock() else { return true };
+    let apply = |b: &mut RetryBudget| if withdraw { b.withdraw() } else { (b.advance(), b.cur.0 = b.cur.0.saturating_add(b.deposit_tokens), true).2 };
+    if let Some(b) = guard.get_mut(&key_ref as &dyn BudgetLookup).filter(|b| b.config == cfg) {
+      return apply(b);
+    }
+    let mut b = RetryBudget::new(cfg);
+    let out = apply(&mut b);
+    guard.insert(BudgetKey(host.to_ascii_lowercase(), port), b);
+    out
+  }
+}
+struct RetryBudget {
   config: RetryBudgetConfig,
   deposit_tokens: u64,
   reserve_tokens: u64,
-  prev_deposits: u64,
-  prev_withdrawals: u64,
-  cur_deposits: u64,
-  cur_withdrawals: u64,
+  prev: (u64, u64),
+  cur: (u64, u64),
   #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
   window_start: std::time::Instant,
 }
 impl RetryBudget {
-  pub(crate) fn new(config: RetryBudgetConfig) -> Self {
-    Self {
-      config,
-      deposit_tokens: (config.retry_ratio * BUDGET_SCALE as f64).round().clamp(0.0, BUDGET_SCALE as f64) as u64,
-      reserve_tokens: (u128::from(config.min_retries_per_sec) * u128::from(config.ttl_ms)).min(u128::from(u64::MAX)) as u64,
-      prev_deposits: 0,
-      prev_withdrawals: 0,
-      cur_deposits: 0,
-      cur_withdrawals: 0,
-      #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-      window_start: std::time::Instant::now(),
-    }
-  }
-  pub(crate) fn config(&self) -> RetryBudgetConfig {
-    self.config
-  }
-  pub(crate) fn deposit(&mut self) {
-    let _ = self.advance();
-    self.cur_deposits = self.cur_deposits.saturating_add(self.deposit_tokens);
+  fn new(config: RetryBudgetConfig) -> Self {
+    let deposit_tokens = (config.retry_ratio * BUDGET_SCALE as f64).round().clamp(0.0, BUDGET_SCALE as f64) as u64;
+    let reserve_tokens = (u128::from(config.min_retries_per_sec) * u128::from(config.ttl_ms)).min(u128::from(u64::MAX)) as u64;
+    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+    return Self { config, deposit_tokens, reserve_tokens, prev: (0, 0), cur: (0, 0), window_start: std::time::Instant::now() };
+    #[cfg(not(any(not(target_arch = "wasm32"), target_os = "wasi")))]
+    Self { config, deposit_tokens, reserve_tokens, prev: (0, 0), cur: (0, 0) }
   }
   fn advance(&mut self) -> u64 {
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
@@ -67,14 +80,9 @@ impl RetryBudget {
       let (ttl_ms, now) = (self.config.ttl_ms.max(1), std::time::Instant::now());
       let el = now.saturating_duration_since(self.window_start).as_millis().min(u128::from(u64::MAX)) as u64;
       if el >= ttl_ms.saturating_mul(2) {
-        ((self.prev_deposits, self.prev_withdrawals, self.cur_deposits, self.cur_withdrawals, self.window_start) = (0, 0, 0, 0, now), 0).1
+        ((self.prev, self.cur, self.window_start) = ((0, 0), (0, 0), now), 0).1
       } else if el >= ttl_ms {
-        (
-          (self.prev_deposits, self.prev_withdrawals, self.cur_deposits, self.cur_withdrawals) = (self.cur_deposits, self.cur_withdrawals, 0, 0),
-          self.window_start += Duration::from_millis(ttl_ms),
-          el - ttl_ms,
-        )
-          .2
+        ((self.prev, self.cur) = (self.cur, (0, 0)), self.window_start += Duration::from_millis(ttl_ms), el - ttl_ms).2
       } else {
         el
       }
@@ -82,12 +90,12 @@ impl RetryBudget {
     #[cfg(not(any(not(target_arch = "wasm32"), target_os = "wasi")))]
     0
   }
-  pub(crate) fn withdraw(&mut self) -> bool {
+  fn withdraw(&mut self) -> bool {
     let ttl_ms = self.config.ttl_ms.max(1);
     let rem_weight = u128::from(ttl_ms.saturating_sub(self.advance()));
     let eff = |cur: u64, prev: u64| cur.saturating_add(((u128::from(prev) * rem_weight) / u128::from(ttl_ms)) as u64);
-    let allowed = self.reserve_tokens.saturating_add(eff(self.cur_deposits, self.prev_deposits)) >= eff(self.cur_withdrawals, self.prev_withdrawals).saturating_add(BUDGET_SCALE);
-    allowed.then(|| self.cur_withdrawals = self.cur_withdrawals.saturating_add(BUDGET_SCALE));
+    let allowed = self.reserve_tokens.saturating_add(eff(self.cur.0, self.prev.0)) >= eff(self.cur.1, self.prev.1).saturating_add(BUDGET_SCALE);
+    allowed.then(|| self.cur.1 = self.cur.1.saturating_add(BUDGET_SCALE));
     allowed
   }
 }
@@ -118,7 +126,6 @@ impl PartialEq for RetryClassifier {
     Arc::ptr_eq(&self.0, &other.0)
   }
 }
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RetryConfig {
   pub max_retries: Option<u32>,
@@ -134,7 +141,7 @@ pub struct RetryConfig {
   pub classifier: Option<RetryClassifier>,
 }
 impl RetryConfig {
-  crate::option_setters!(max_retries: u32, delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool, budget: RetryBudgetConfig);
+  option_setters!(max_retries: u32, delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool, budget: RetryBudgetConfig);
   pub fn new() -> Self {
     Self::default()
   }
@@ -158,7 +165,6 @@ impl RetryConfig {
     ov!(copy: [max_retries, delay, max_delay, backoff_factor, jitter, budget]; clone: [methods, status_codes, classifier])
   }
 }
-
 #[derive(Debug, Clone)]
 pub struct ResolvedRetryPolicy {
   pub max_retries: u32,
@@ -179,7 +185,6 @@ static DEFAULT_RETRY_METHODS: LazyLock<HashSet<String>> = LazyLock::new(|| ["GET
 static DEFAULT_RETRY_STATUSES: LazyLock<HashSet<u16>> = LazyLock::new(|| [408, 429, 500, 502, 503, 504].into_iter().collect());
 const DEFAULT_METHOD_MASK: u8 = 0b0001_1111;
 const DEFAULT_STATUS_BITS: [u64; 10] = [0, 0, 0, 0, 0, 0, (1 << 24) | (1 << 45), (1 << 52) | (1 << 54) | (1 << 55) | (1 << 56), 0, 0];
-
 #[inline]
 fn known_method_bit(m: &str) -> Option<u8> {
   match m.len() {
@@ -194,7 +199,6 @@ fn known_method_bit(m: &str) -> Option<u8> {
     _ => None,
   }
 }
-
 pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
   let (methods, method_mask, has_custom_methods) = cfg.methods.as_ref().map_or_else(
     || (DEFAULT_RETRY_METHODS.clone(), DEFAULT_METHOD_MASK, false),
@@ -205,8 +209,7 @@ pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
         } else {
           custom = true
         }
-        set.insert(if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase() } else { s.clone() });
-        (set, mask, custom)
+        (set.insert(if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase() } else { s.clone() }), (set, mask, custom)).1
       })
     },
   );
@@ -223,23 +226,10 @@ pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
       })
     },
   );
-  ResolvedRetryPolicy {
-    max_retries: cfg.max_retries.unwrap_or(0),
-    delay: Duration::from_millis(cfg.delay.unwrap_or(500)),
-    max_delay: Duration::from_millis(cfg.max_delay.unwrap_or(30_000)),
-    backoff_factor: cfg.backoff_factor.unwrap_or(2.0).max(1.0),
-    jitter: cfg.jitter.unwrap_or(true),
-    methods,
-    status_codes,
-    budget: cfg.budget,
-    classifier: cfg.classifier.clone(),
-    method_mask,
-    has_custom_methods,
-    status_bits,
-    has_high_status,
-  }
+  let (max_retries, delay, max_delay) = (cfg.max_retries.unwrap_or(0), Duration::from_millis(cfg.delay.unwrap_or(500)), Duration::from_millis(cfg.max_delay.unwrap_or(30_000)));
+  let (backoff_factor, jitter, budget, classifier) = (cfg.backoff_factor.unwrap_or(2.0).max(1.0), cfg.jitter.unwrap_or(true), cfg.budget, cfg.classifier.clone());
+  ResolvedRetryPolicy { max_retries, delay, max_delay, backoff_factor, jitter, methods, status_codes, budget, classifier, method_mask, has_custom_methods, status_bits, has_high_status }
 }
-
 impl ResolvedRetryPolicy {
   #[inline]
   pub fn allows_method(&self, m: &str) -> bool {
@@ -274,25 +264,23 @@ impl ResolvedRetryPolicy {
     }
   }
 }
-
 #[inline]
 pub fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> {
   let trimmed = crate::trim_ascii_fast(value);
   bail_if!(trimmed.is_empty(), None);
-  crate::parse_ascii_u64(trimmed.as_bytes()).map(Duration::from_secs).or_else(|| Some(httpdate::parse_http_date(trimmed).ok()?.duration_since(now).unwrap_or(Duration::ZERO)))
+  cordis_integrity::parse_ascii_u64(trimmed.as_bytes()).map(Duration::from_secs).or_else(|| Some(httpdate::parse_http_date(trimmed).ok()?.duration_since(now).unwrap_or(Duration::ZERO)))
 }
 #[inline]
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
   #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
   return parse_retry_after_at(value, SystemTime::now());
   #[cfg(not(any(not(target_arch = "wasm32"), target_os = "wasi")))]
-  crate::parse_ascii_u64(crate::trim_ascii_fast(value).as_bytes()).map(Duration::from_secs)
+  cordis_integrity::parse_ascii_u64(crate::trim_ascii_fast(value).as_bytes()).map(Duration::from_secs)
 }
 #[inline]
 fn raw_pow2_ms(p: &ResolvedRetryPolicy, attempt: u32) -> u128 {
   p.delay.as_millis().saturating_mul(1u128 << attempt.min(30)).min(p.max_delay.as_millis()).min(u128::from(u64::MAX))
 }
-
 #[inline]
 pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration {
   let factor = if p.jitter { 0.5 + 0.5 * rand.clamp(0.0, 1.0) } else { 1.0 };
@@ -303,7 +291,6 @@ pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, 
   let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64);
   Duration::from_millis((raw * factor).max(0.0) as u64)
 }
-
 #[inline]
 pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
   const INV_2_53: f64 = 1.0 / ((1u64 << 53) as f64);
@@ -317,10 +304,20 @@ pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration 
     compute_backoff_delay_with_random(p, attempt, (next_jitter_u64() >> 11) as f64 * INV_2_53)
   }
 }
-
 #[inline]
 fn next_jitter_u64() -> u64 {
-  thread_local! { static RNG: std::cell::Cell<u64> = std::cell::Cell::new(seed_entropy_u64()); }
+  thread_local! {
+    static RNG: std::cell::Cell<u64> = std::cell::Cell::new({
+      static SEQ: AtomicU64 = AtomicU64::new(1);
+      let mut h = cordis_integrity::Blake3Hasher::new();
+      h.update(b"cordis-http:entropy:v1").update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+      #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+      std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).ok().map(|d| h.update(&d.as_nanos().to_le_bytes()));
+      #[cfg(not(target_arch = "wasm32"))]
+      h.update(&std::process::id().to_le_bytes());
+      u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or([0; 8]))
+    });
+  }
   RNG.with(|cell| {
     let mut z = cell.get().wrapping_add(0x9e3779b97f4a7c15);
     cell.set(z);
@@ -329,27 +326,11 @@ fn next_jitter_u64() -> u64 {
     z ^ (z >> 31)
   })
 }
-
-fn seed_entropy_u64() -> u64 {
-  static SEQ: AtomicU64 = AtomicU64::new(1);
-  let mut h = cordis_integrity::Blake3Hasher::new();
-  h.update(b"cordis-http:entropy:v1").update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-  #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-  if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH) {
-    h.update(&d.as_nanos().to_le_bytes());
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  h.update(&std::process::id().to_le_bytes());
-  u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or([0; 8]))
-}
-
 pub(crate) fn validate_retry_config(r: &RetryConfig) -> Result<(), ConfigValidationError> {
   let err = |path: &str, message: &str| ConfigValidationError { path: path.into(), message: message.into() };
   ensure!(!r.backoff_factor.is_some_and(|f| !f.is_finite() || f < 1.0), err("retry.backoff_factor", "must be finite and >= 1.0"));
   ensure!(!matches!((r.delay, r.max_delay), (Some(d), Some(m)) if m < d), err("retry.max_delay", "must be >= retry.delay"));
-  if let Some(b) = r.budget {
-    ensure!(b.ttl_ms > 0, err("retry.budget.ttl_ms", "must be > 0"));
-    ensure!(b.retry_ratio.is_finite() && (0.0..=1.0).contains(&b.retry_ratio), err("retry.budget.retry_ratio", "must be finite and in 0.0..=1.0"));
-  }
+  ensure!(!r.budget.is_some_and(|b| b.ttl_ms == 0), err("retry.budget.ttl_ms", "must be > 0"));
+  ensure!(!r.budget.is_some_and(|b| !b.retry_ratio.is_finite() || !(0.0..=1.0).contains(&b.retry_ratio)), err("retry.budget.retry_ratio", "must be finite and in 0.0..=1.0"));
   Ok(())
 }

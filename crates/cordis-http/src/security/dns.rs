@@ -4,12 +4,8 @@ use std::collections::{HashMap, hash_map::RandomState};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::{
-  hash::BuildHasher,
-  time::{Duration, Instant},
-};
+use std::{hash::BuildHasher, time::Duration, time::Instant};
 use tokio::sync::{Semaphore, watch};
-
 pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
 pub const DEFAULT_DNS_CACHE_TTL_MS: u64 = 30_000;
 pub const DEFAULT_DNS_LOOKUP_TIMEOUT_MS: u64 = 5_000;
@@ -91,9 +87,6 @@ impl SsrfDnsCache {
   pub fn is_empty(&self) -> bool {
     self.shards.iter().all(|s| s.lock().is_ok_and(|g| g.cache.is_empty()))
   }
-  fn now(&self) -> Instant {
-    self.clock.as_ref().map_or_else(Instant::now, |c| c())
-  }
   #[doc(hidden)]
   pub fn shard_index_for(&self, host: &str) -> usize {
     (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1)
@@ -111,7 +104,6 @@ impl SsrfDnsCache {
   pub async fn resolve_host_port_with_loopback(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
     self.resolve_and_validate(host, port, lb).await
   }
-
   pub async fn resolve_and_validate(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
     let norm = normalize_hostname_cow(host);
     let dns_err = |r: String| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: r };
@@ -132,15 +124,14 @@ impl SsrfDnsCache {
     let sidx = self.shard_index_for(norm.as_ref());
     let (mut rx, lead) = {
       let mut g = self.shards[sidx].lock().map_err(|_| dns_err("DNS cache lock poisoned".into()))?;
-      if let Some((addrs, _)) = g.cache.get(norm.as_ref()).filter(|(_, exp)| *exp > self.now()) {
+      if let Some((addrs, _)) = g.cache.get(norm.as_ref()).filter(|(_, exp)| *exp > self.clock.as_ref().map_or_else(Instant::now, |c| c())) {
         return check(&Arc::clone(addrs));
       }
       if let Some(rx) = g.in_flight.get(norm.as_ref()) {
         (rx.clone(), None)
       } else {
         let (key, (tx, rx)) = (Arc::<str>::from(norm.as_ref()), watch::channel(None));
-        g.in_flight.insert(Arc::clone(&key), rx.clone());
-        (rx, Some((key, tx)))
+        (g.in_flight.insert(Arc::clone(&key), rx.clone()), (rx, Some((key, tx)))).1
       }
     };
     if let Some((key, tx)) = lead {
@@ -155,10 +146,7 @@ impl SsrfDnsCache {
         let key_bg = Arc::clone(&key);
         let blocking = tokio::task::spawn_blocking(move || {
           let _permit = permit;
-          let raw = match custom {
-            Some(res) => res(&key_bg, port),
-            None => (key_bg.as_ref(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string()),
-          };
+          let raw = custom.map_or_else(|| (key_bg.as_ref(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string()), |res| res(&key_bg, port));
           raw.and_then(|ips| if ips.is_empty() { Err("no addresses returned".into()) } else { Ok(Arc::<[IpAddr]>::from(ips)) })
         });
         let result: DnsResult = match tokio::time::timeout_at(deadline, blocking).await {
@@ -169,9 +157,11 @@ impl SsrfDnsCache {
         if let Ok(mut g) = shards[sidx].lock() {
           g.in_flight.remove(key.as_ref());
           guard.3 = false;
-          if let Some(addrs) = result.as_ref().ok().filter(|a| !a.iter().any(|&ip| is_blocked_ip(ip, lb))) {
-            g.cache.insert(Arc::clone(&key), (Arc::clone(addrs), clock.as_ref().map_or_else(Instant::now, |c| c()) + ttl));
-          }
+          result
+            .as_ref()
+            .ok()
+            .filter(|a| !a.iter().any(|&ip| is_blocked_ip(ip, lb)))
+            .map(|a| g.cache.insert(Arc::clone(&key), (Arc::clone(a), clock.as_ref().map_or_else(Instant::now, |c| c()) + ttl)));
         }
         let _ = tx.send(Some(result));
       }));
