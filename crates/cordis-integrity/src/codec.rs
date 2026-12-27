@@ -20,18 +20,6 @@ const HEX_PAIR_LUT: [[u8; 2]; 256] = {
   }
   t
 };
-const HEX_LUT: [u8; 256] = {
-  let mut t = [0xFFu8; 256];
-  let mut i = 0u8;
-  while i < 16 {
-    t[HEX_LOWER[i as usize] as usize] = i;
-    if i >= 10 {
-      t[(b'A' + i - 10) as usize] = i;
-    }
-    i += 1;
-  }
-  t
-};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostcardDecodeError {
@@ -72,8 +60,12 @@ impl PostcardDecodeError {
 
 #[inline]
 pub fn hex_nibble(b: u8) -> Option<u8> {
-  let v = HEX_LUT[b as usize];
-  (v != 0xFF).then_some(v)
+  match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    b'A'..=b'F' => Some(b - b'A' + 10),
+    _ => None,
+  }
 }
 
 #[inline]
@@ -676,18 +668,10 @@ impl<'a, 'b> WireReader<'a, 'b> {
 }
 
 fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
-  let mut err = 0u8;
-  for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
-    let (hi, lo) = (HEX_LUT[hi_b as usize], HEX_LUT[lo_b as usize]);
-    err |= hi | lo;
+  for (i, (dst, &[hi_b, lo_b])) in out.iter_mut().zip(bytes.as_chunks::<2>().0).enumerate() {
+    let hi = hex_nibble(hi_b).ok_or_else(|| alloc::format!("invalid hex byte at offset {}", i * 2))?;
+    let lo = hex_nibble(lo_b).ok_or_else(|| alloc::format!("invalid hex byte at offset {}", i * 2 + 1))?;
     *dst = (hi << 4) | lo;
-  }
-  if err >= 0x80 {
-    for (i, &b) in bytes.iter().enumerate() {
-      if HEX_LUT[b as usize] == 0xFF {
-        return Err(alloc::format!("invalid hex byte at offset {i}"));
-      }
-    }
   }
   Ok(())
 }
