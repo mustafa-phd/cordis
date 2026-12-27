@@ -1119,20 +1119,6 @@ impl CompiledSchema {
   }
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn eval_object<'v, M: EvalMode<'v>, K: EvalKind>(&self, obj: &CompiledObject, entries: &'v ConfigObject, d: usize, steps: &mut usize) -> Result<K::Out, M::Err> {
-    if !K::RESOLVE {
-      let (fields, slice, bytes) = (self.obj_fields(obj), entries.as_slice(), self.strings.as_bytes());
-      if slice.len() == fields.len() && d + 1 < MAX_SCHEMA_DEPTH && obj.dep_req == NO_UNIQUE {
-        check_len::<M>(slice.len(), obj.min_properties, obj.max_properties, "properties")?;
-        for (i, ((k, v), &cf)) in slice.iter().zip(fields).enumerate() {
-          if !eq_span(bytes, cf.0, k.as_bytes()) {
-            return self.eval_object_fallback::<M, K>(obj, entries, d, i, steps);
-          }
-          let res = self.validate_leaf::<M>(cf.1, v).unwrap_or_else(|| self.eval_node::<M, Validate>(cf.1, v, d + 1, steps));
-          res.map_err(|e| M::push_seg(e, Seg::Field(k.as_str())))?;
-        }
-        return Ok(K::Out::default());
-      }
-    }
     self.eval_object_fallback::<M, K>(obj, entries, d, 0, steps)
   }
   #[inline(never)]
