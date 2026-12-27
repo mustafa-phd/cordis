@@ -1,9 +1,8 @@
 use crate::schema::{MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES};
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, cmp::Ordering, fmt, ops::Deref, slice, sync::Arc};
+use std::{cell::Cell, cmp::Ordering, ops::Deref, slice, sync::Arc};
 
 const OBJECT_INDEX_THRESHOLD: usize = 8;
-const MAX_PREALLOC_CAPACITY: usize = 256;
 const EMPTY_SLOT: u32 = u32::MAX;
 const SLOT_IDX_MASK: u32 = 0x00FF_FFFF;
 const SLOT_TAG_MASK: u32 = 0x7F00_0000;
@@ -18,10 +17,6 @@ pub(super) fn wymix(a: u64, b: u64) -> u64 {
   let r = u128::from(a).wrapping_mul(u128::from(b));
   (r as u64) ^ ((r >> 64) as u64)
 }
-#[inline(always)]
-pub(super) fn hash_str(s: &str) -> u64 {
-  hash_str_with_seed(s, hash_seed())
-}
 #[cfg(feature = "std")]
 static HASH_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "std")]
@@ -30,7 +25,7 @@ static HASH_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 fn init_hash_seed() -> u64 {
   use std::{hash::BuildHasher, sync::atomic::Ordering::Relaxed};
   let s = std::hash::RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64) | 1;
-  HASH_SEED.compare_exchange(0, s, Relaxed, Relaxed).map_or_else(|e| e, |_| s)
+  HASH_SEED.compare_exchange(0, s, Relaxed, Relaxed).unwrap_or_else(|e| e)
 }
 #[inline(always)]
 pub(super) fn hash_seed() -> u64 {
@@ -46,13 +41,9 @@ pub(super) fn hash_seed() -> u64 {
 #[inline(never)]
 fn hash_str_long(b: &[u8], seed: u64) -> u64 {
   const P1: u64 = 0xe703_7ed1_a0b4_28db;
-  let pair = |c: &[u8; 16]| (u64::from_ne_bytes(*c.first_chunk::<8>().unwrap_or(&[0; 8])), u64::from_ne_bytes(*c.last_chunk::<8>().unwrap_or(&[0; 8])));
-  let h = b[..b.len() - 1].as_chunks::<16>().0.iter().fold(seed ^ 0xa076_1d64_78bd_642f, |h, c| {
-    let (a, d) = pair(c);
-    wymix(a ^ P1, d ^ h)
-  });
-  let (a, d) = b.last_chunk::<16>().map_or((0, 0), pair);
-  wymix(a ^ P1, d ^ h ^ (b.len() as u64))
+  let mix16 = |c: &[u8; 16], h: u64| wymix(u64::from_ne_bytes(*c.first_chunk::<8>().unwrap_or(&[0; 8])) ^ P1, u64::from_ne_bytes(*c.last_chunk::<8>().unwrap_or(&[0; 8])) ^ h);
+  let h = b[..b.len() - 1].as_chunks::<16>().0.iter().fold(seed ^ 0xa076_1d64_78bd_642f, |h, c| mix16(c, h));
+  b.last_chunk::<16>().map_or(h, |c| mix16(c, h ^ (b.len() as u64)))
 }
 #[inline(always)]
 pub(super) fn hash_str_with_seed(s: &str, seed: u64) -> u64 {
@@ -72,7 +63,7 @@ pub(super) fn hash_str_with_seed(s: &str, seed: u64) -> u64 {
   wymix(a ^ 0xe703_7ed1_a0b4_28db, c ^ seed ^ 0x8ebc_6af0_9c88_c6e3 ^ (len as u64))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct SlotTable(Box<[u32]>);
 impl SlotTable {
   pub(super) fn with_capacity(entries: usize) -> Self {
@@ -88,272 +79,185 @@ impl SlotTable {
   }
   pub(super) fn build(len: usize, mut hash_at: impl FnMut(usize) -> u64) -> Self {
     let mut t = Self::with_capacity(len);
-    let (mask, slots) = (t.0.len() - 1, &mut *t.0);
-    for i in 0..len {
+    (0..len).for_each(|i| {
       let h = hash_at(i);
-      let mut pos = (h as usize) & mask;
-      while slots[pos] != EMPTY_SLOT {
-        pos = (pos + 1) & mask;
-      }
-      slots[pos] = (((h >> 57) as u32) << 24) | (i as u32 & SLOT_IDX_MASK);
-    }
+      _ = t.lookup_or_empty(h, |_| false).map_err(|p| t.set_slot(p, h, i));
+    });
     t
   }
   #[inline(always)]
   pub(super) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
-    let (slots, tag) = (&*self.0, ((hash >> 57) as u32) << 24);
-    let Some(mask) = slots.len().checked_sub(1) else { return Err(0) };
+    let (slots, tag, Some(mask)) = (&*self.0, ((hash >> 57) as u32) << 24, self.0.len().checked_sub(1)) else { return Err(0) };
     let mut pos = (hash as usize) & mask;
     loop {
-      let slot = slots[pos];
-      if slot == EMPTY_SLOT {
-        return Err(pos);
+      match slots[pos] {
+        EMPTY_SLOT => return Err(pos),
+        s if (s & SLOT_TAG_MASK) == tag && eq((s & SLOT_IDX_MASK) as usize) => return Ok((s & SLOT_IDX_MASK) as usize),
+        _ => pos = (pos + 1) & mask,
       }
-      let i = (slot & SLOT_IDX_MASK) as usize;
-      if (slot & SLOT_TAG_MASK) == tag && eq(i) {
-        return Ok(i);
-      }
-      pos = (pos + 1) & mask;
     }
   }
 }
 
-thread_local! {
-  static SERDE_DEPTH: Cell<usize> = const { Cell::new(0) };
-  static SCHEMA_SERDE_NODES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-}
+thread_local! { static SERDE_STATE: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) }; }
 pub(super) struct SerdeGuard(u8);
 impl Drop for SerdeGuard {
   fn drop(&mut self) {
-    _ = match self.0 {
-      1 => SERDE_DEPTH.try_with(|c| c.set(c.get().saturating_sub(1))).ok(),
-      2 => SCHEMA_SERDE_NODES.try_with(|c| c.set((c.get().0.saturating_sub(1), if c.get().0 <= 1 { 0 } else { c.get().1 }))).ok(),
-      _ => None,
-    };
+    _ = SERDE_STATE.try_with(|c| {
+      let (d, a, n) = c.get();
+      c.set(if self.0 == 1 {
+        (d.saturating_sub(1), a, n)
+      } else if self.0 == 2 {
+        (d, a.saturating_sub(1), if a <= 1 { 0 } else { n })
+      } else {
+        (d, a, n)
+      });
+    });
   }
 }
 impl SerdeGuard {
   #[inline(always)]
-  fn enter_depth<E>(kind: &str, err: impl FnOnce(String) -> E) -> Result<Self, E> {
-    SERDE_DEPTH
-      .try_with(|c| (c.get() < MAX_SCHEMA_DEPTH).then(|| c.set(c.get() + 1)).is_some())
-      .map_or(Ok(Self(0)), |ok| ok.then_some(Self(1)).ok_or_else(|| err(format!("{kind} nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"))))
-  }
-  pub(super) fn enter_node<E>(err: impl FnOnce(String) -> E) -> Result<Self, E> {
-    SCHEMA_SERDE_NODES
-      .try_with(|c| (c.get().1 < MAX_SCHEMA_NODES).then(|| c.set((c.get().0 + 1, c.get().1 + 1))).is_some())
-      .map_or(Ok(Self(0)), |ok| ok.then_some(Self(2)).ok_or_else(|| err(format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})"))))
-  }
-}
-pub(super) fn ser_guarded<T: Serialize + ?Sized, S: serde::Serializer>(kind: &str, v: &T, s: S) -> Result<S::Ok, S::Error> {
-  let _g = SerdeGuard::enter_depth(kind, serde::ser::Error::custom)?;
-  v.serialize(s)
-}
-pub(super) fn de_guarded<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(kind: &str, d: D) -> Result<T, D::Error> {
-  let _g = SerdeGuard::enter_depth(kind, serde::de::Error::custom)?;
-  T::deserialize(d)
-}
-pub(super) fn de_guarded_seq<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(kind: &str, d: D) -> Result<Vec<T>, D::Error> {
-  struct V<T>(std::marker::PhantomData<T>);
-  impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
-    type Value = Vec<T>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str("sequence")
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
-      let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PREALLOC_CAPACITY));
-      while let Some(v) = seq.next_element()? {
-        out.push(v);
-      }
-      Ok(out)
+  pub(super) fn enter<E>(node: bool, err: impl FnOnce(String) -> E) -> Result<Self, E> {
+    match SERDE_STATE.try_with(|c| {
+      let (d, a, n) = c.get();
+      if node { (n < MAX_SCHEMA_NODES).then(|| c.set((d, a + 1, n + 1))).is_some() } else { (d < MAX_SCHEMA_DEPTH).then(|| c.set((d + 1, a, n))).is_some() }
+    }) {
+      Ok(true) => Ok(Self(1 + u8::from(node))),
+      Err(_) => Ok(Self(0)),
+      Ok(false) => Err(err(if node { format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})") } else { format!("nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})") })),
     }
   }
-  let _g = SerdeGuard::enter_depth(kind, serde::de::Error::custom)?;
-  d.deserialize_seq(V(std::marker::PhantomData))
 }
-pub(super) mod guarded_val_seq {
+pub(super) mod guarded {
   use super::*;
-  pub fn serialize<S: serde::Serializer>(v: &[ConfigValue], s: S) -> Result<S::Ok, S::Error> {
-    ser_guarded("config value", v, s)
+  pub fn serialize<T: Serialize + ?Sized, S: serde::Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+    let _g = SerdeGuard::enter(false, serde::ser::Error::custom)?;
+    v.serialize(s)
   }
-  pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ConfigValue>, D::Error> {
-    de_guarded_seq("config value", d)
+  pub fn deserialize<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+    let _g = SerdeGuard::enter(false, serde::de::Error::custom)?;
+    T::deserialize(d)
   }
 }
 
 #[derive(Debug, Clone)]
-struct IndexedObject {
+struct ObjectData {
   entries: Vec<(String, ConfigValue)>,
   index: SlotTable,
 }
-impl IndexedObject {
-  #[inline(always)]
-  fn pos_hashed(&self, key: &str, hash: u64) -> Option<usize> {
-    self.index.get_hashed(hash, |i| self.entries[i].0.as_bytes() == key.as_bytes())
-  }
-  #[cold]
-  fn rebuild_index(entries: &[(String, ConfigValue)]) -> SlotTable {
-    let seed = hash_seed();
-    SlotTable::build(entries.len(), |i| hash_str_with_seed(&entries[i].0, seed))
-  }
+#[cold]
+fn rebuild_index(entries: &[(String, ConfigValue)]) -> SlotTable {
+  let seed = hash_seed();
+  SlotTable::build(entries.len(), |i| hash_str_with_seed(&entries[i].0, seed))
 }
 
 #[derive(Debug, Clone, Default)]
-enum ObjectRepr {
-  #[default]
-  Empty,
-  Small(Arc<[(String, ConfigValue)]>),
-  Indexed(Arc<IndexedObject>),
-}
-fn make_small_mut(arc: &mut Arc<[(String, ConfigValue)]>) -> &mut [(String, ConfigValue)] {
-  (_ = Arc::get_mut(arc).is_none().then(|| *arc = Arc::from(arc.to_vec())), Arc::get_mut(arc).unwrap()).1
-}
-fn take_small(arc: &mut Arc<[(String, ConfigValue)]>, extra: usize) -> Vec<(String, ConfigValue)> {
-  let mut e = Vec::with_capacity(arc.len() + extra);
-  match Arc::get_mut(arc) {
-    Some(s) => e.extend(s.iter_mut().map(|(k, v)| (std::mem::take(k), std::mem::replace(v, ConfigValue::Null)))),
-    None => e.extend_from_slice(arc),
-  }
-  e
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ConfigObject(ObjectRepr);
+pub struct ConfigObject(Option<Arc<ObjectData>>);
 impl ConfigObject {
   pub fn new() -> Self {
-    Self(ObjectRepr::Empty)
+    Self(None)
   }
   pub fn with_capacity(cap: usize) -> Self {
-    if cap > OBJECT_INDEX_THRESHOLD { Self(ObjectRepr::Indexed(Arc::new(IndexedObject { entries: Vec::with_capacity(cap), index: SlotTable::with_capacity(cap) }))) } else { Self::new() }
+    Self((cap > 0).then(|| Arc::new(ObjectData { entries: Vec::with_capacity(cap), index: if cap > OBJECT_INDEX_THRESHOLD { SlotTable::with_capacity(cap) } else { SlotTable::default() } })))
   }
   #[inline(always)]
   pub fn as_slice(&self) -> &[(String, ConfigValue)] {
-    match &self.0 {
-      ObjectRepr::Empty => &[],
-      ObjectRepr::Small(s) => s,
-      ObjectRepr::Indexed(i) => &i.entries,
+    self.0.as_deref().map_or(&[], |d| &d.entries)
+  }
+  #[inline(always)]
+  fn pos_in(d: &ObjectData, key: &str, hash: Option<u64>) -> Option<usize> {
+    if d.index.0.is_empty() {
+      d.entries.iter().position(|(k, _)| k.as_bytes() == key.as_bytes())
+    } else {
+      d.index.get_hashed(hash.unwrap_or_else(|| hash_str_with_seed(key, hash_seed())), |i| d.entries[i].0.as_bytes() == key.as_bytes())
     }
   }
   #[inline(always)]
-  fn pos_with(&self, key: &str, hash: impl FnOnce() -> u64) -> Option<usize> {
-    match &self.0 {
-      ObjectRepr::Empty => None,
-      ObjectRepr::Small(s) => s.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()),
-      ObjectRepr::Indexed(i) => i.pos_hashed(key, hash()),
-    }
-  }
-  #[inline(always)]
-  pub(super) fn pos(&self, key: &str) -> Option<usize> {
-    self.pos_with(key, || hash_str(key))
-  }
-  #[inline(always)]
-  pub(super) fn pos_hashed(&self, key: &str, hash: u64) -> Option<usize> {
-    self.pos_with(key, || hash)
+  pub(super) fn pos(&self, key: &str, hash: Option<u64>) -> Option<usize> {
+    Self::pos_in(self.0.as_deref()?, key, hash)
   }
   #[inline(always)]
   pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-    match &self.0 {
-      ObjectRepr::Empty => None,
-      ObjectRepr::Small(s) => s.iter().find_map(|(k, v)| (k.as_bytes() == key.as_bytes()).then_some(v)),
-      ObjectRepr::Indexed(i) => i.pos_hashed(key, hash_str(key)).map(|idx| &i.entries[idx].1),
-    }
+    let d = self.0.as_deref()?;
+    Self::pos_in(d, key, None).map(|i| &d.entries[i].1)
   }
   #[inline(always)]
   pub fn contains_key(&self, key: &str) -> bool {
-    self.pos(key).is_some()
-  }
-  #[inline(always)]
-  pub(super) fn from_small_array<const N: usize>(entries: [(String, ConfigValue); N]) -> Self {
-    if N == 0 { Self::new() } else { Self(ObjectRepr::Small(Arc::from(entries))) }
+    self.pos(key, None).is_some()
   }
   #[inline(always)]
   fn ptr_eq(&self, other: &Self) -> bool {
-    matches!((&self.0, &other.0), (ObjectRepr::Empty, ObjectRepr::Empty))
-      || matches!((&self.0, &other.0), (ObjectRepr::Small(a), ObjectRepr::Small(b)) if Arc::ptr_eq(a, b))
-      || matches!((&self.0, &other.0), (ObjectRepr::Indexed(a), ObjectRepr::Indexed(b)) if Arc::ptr_eq(a, b))
+    matches!((&self.0, &other.0), (None, None)) || self.0.as_ref().zip(other.0.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+  }
+  fn data_mut(&mut self) -> &mut ObjectData {
+    Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(ObjectData { entries: Vec::with_capacity(4), index: SlotTable::default() })))
+  }
+  #[inline]
+  pub(super) fn from_deduped(entries: Vec<(String, ConfigValue)>, index: Option<SlotTable>) -> Self {
+    if entries.is_empty() {
+      return Self(None);
+    }
+    Self(Some(Arc::new(ObjectData { index: index.unwrap_or_else(|| if entries.len() > OBJECT_INDEX_THRESHOLD { rebuild_index(&entries) } else { SlotTable::default() }), entries })))
   }
   pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
-    let idx = self.pos(key)?;
-    match &mut self.0 {
-      ObjectRepr::Empty => None,
-      ObjectRepr::Small(arc) => Some(&mut make_small_mut(arc)[idx].1),
-      ObjectRepr::Indexed(arc) => Some(&mut Arc::make_mut(arc).entries[idx].1),
-    }
-  }
-  pub(super) fn from_unique_entries(entries: Vec<(String, ConfigValue)>) -> Self {
-    match entries.len() {
-      0 => Self::new(),
-      1..=OBJECT_INDEX_THRESHOLD => Self(ObjectRepr::Small(Arc::from(entries))),
-      _ => Self(ObjectRepr::Indexed(Arc::new(IndexedObject { index: IndexedObject::rebuild_index(&entries), entries }))),
-    }
+    let idx = self.pos(key, None)?;
+    Some(&mut self.data_mut().entries[idx].1)
   }
   pub fn from_entries(mut entries: Vec<(String, ConfigValue)>) -> Self {
-    let (mut write, mut table) = (0usize, (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| (hash_seed(), SlotTable::with_capacity(entries.len()))));
-    for read in 0..entries.len() {
-      let kb = entries[read].0.as_bytes();
-      let found = match &mut table {
-        None => entries[..write].iter().position(|(k, _)| k.as_bytes() == kb).ok_or((0, 0)),
-        Some((seed, t)) => {
-          let h = hash_str_with_seed(&entries[read].0, *seed);
-          t.lookup_or_empty(h, |i| entries[i].0.as_bytes() == kb).map_err(|p| (p, h))
+    let (mut write, mut idx) = (0usize, None);
+    if entries.len() <= OBJECT_INDEX_THRESHOLD {
+      for read in 0..entries.len() {
+        let kb = entries[read].0.as_bytes();
+        match entries[..write].iter().position(|(k, _)| k.as_bytes() == kb) {
+          Some(pos) => entries[pos].1 = std::mem::replace(&mut entries[read].1, ConfigValue::Null),
+          None => (entries.swap(write, read), write += 1).0,
         }
-      };
-      match found {
-        Ok(pos) => entries[pos].1 = std::mem::replace(&mut entries[read].1, ConfigValue::Null),
-        Err((slot_pos, h)) => (entries.swap(write, read), _ = table.as_mut().map(|(_, t)| t.set_slot(slot_pos, h, write)), write += 1).0,
       }
+    } else {
+      let (seed, mut t) = (hash_seed(), SlotTable::with_capacity(entries.len()));
+      for read in 0..entries.len() {
+        let (kb, h) = (entries[read].0.as_bytes(), hash_str_with_seed(&entries[read].0, seed));
+        match t.lookup_or_empty(h, |i| entries[i].0.as_bytes() == kb) {
+          Ok(pos) => entries[pos].1 = std::mem::replace(&mut entries[read].1, ConfigValue::Null),
+          Err(sp) => (entries.swap(write, read), t.set_slot(sp, h, write), write += 1).0,
+        }
+      }
+      idx = Some(if write > OBJECT_INDEX_THRESHOLD { t } else { SlotTable::default() });
     }
     entries.truncate(write);
-    match (write, table) {
-      (0, _) => Self::new(),
-      (_, Some((_, index))) if write > OBJECT_INDEX_THRESHOLD => Self(ObjectRepr::Indexed(Arc::new(IndexedObject { entries, index }))),
-      _ => Self(ObjectRepr::Small(Arc::from(entries))),
-    }
+    Self::from_deduped(entries, idx)
   }
   pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
-    let key = key.into();
-    match &mut self.0 {
-      ObjectRepr::Empty => self.0 = ObjectRepr::Small(Arc::from([(key, value)])),
-      ObjectRepr::Small(arc) => match arc.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()) {
-        Some(pos) => make_small_mut(arc)[pos].1 = value,
-        None => {
-          let mut e = take_small(arc, 1);
-          e.push((key, value));
-          self.0 = Self::from_unique_entries(e).0;
-        }
-      },
-      ObjectRepr::Indexed(arc) => {
-        let (inner, h) = (Arc::make_mut(arc), hash_str(&key));
-        match inner.index.lookup_or_empty(h, |i| inner.entries[i].0.as_bytes() == key.as_bytes()) {
-          Ok(pos) => inner.entries[pos].1 = value,
-          Err(slot_pos) => {
-            inner.entries.push((key, value));
-            if inner.entries.len() * 10 > inner.index.0.len() * 7 { inner.index = IndexedObject::rebuild_index(&inner.entries) } else { inner.index.set_slot(slot_pos, h, inner.entries.len() - 1) }
-          }
+    let (key, inner) = (key.into(), self.data_mut());
+    let (h, found) = if inner.index.0.is_empty() {
+      (0, inner.entries.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()).ok_or(0))
+    } else {
+      let h = hash_str_with_seed(&key, hash_seed());
+      (h, inner.index.lookup_or_empty(h, |i| inner.entries[i].0.as_bytes() == key.as_bytes()))
+    };
+    match found {
+      Ok(pos) => inner.entries[pos].1 = value,
+      Err(sp) => {
+        inner.entries.push((key, value));
+        let (len, cap) = (inner.entries.len(), inner.index.0.len());
+        if (cap == 0 && len > OBJECT_INDEX_THRESHOLD) || (cap > 0 && len * 10 > cap * 7) {
+          inner.index = rebuild_index(&inner.entries)
+        } else if cap > 0 {
+          inner.index.set_slot(sp, h, len - 1)
         }
       }
     }
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
-    let idx = self.pos(key)?;
-    match &mut self.0 {
-      ObjectRepr::Empty => None,
-      ObjectRepr::Small(arc) => {
-        let mut e = take_small(arc, 0);
-        let r = e.remove(idx).1;
-        (self.0 = Self::from_unique_entries(e).0, Some(r)).1
-      }
-      ObjectRepr::Indexed(arc) => {
-        let inner = Arc::make_mut(arc);
-        let r = inner.entries.swap_remove(idx).1;
-        if inner.entries.len() <= OBJECT_INDEX_THRESHOLD {
-          self.0 = Self::from_unique_entries(std::mem::take(&mut inner.entries)).0
-        } else {
-          inner.index = IndexedObject::rebuild_index(&inner.entries)
-        }
-        Some(r)
-      }
+    let (idx, inner) = (self.pos(key, None)?, self.data_mut());
+    let removed = if inner.index.0.is_empty() { inner.entries.remove(idx).1 } else { inner.entries.swap_remove(idx).1 };
+    let len = inner.entries.len();
+    if len == 0 {
+      self.0 = None
+    } else {
+      inner.index = if len > OBJECT_INDEX_THRESHOLD { rebuild_index(&inner.entries) } else { SlotTable::default() }
     }
+    Some(removed)
   }
 }
 impl Deref for ConfigObject {
@@ -377,17 +281,17 @@ impl<'a> IntoIterator for &'a ConfigObject {
 }
 impl Serialize for ConfigObject {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    ser_guarded("config value", self.as_slice(), s)
+    guarded::serialize(self.as_slice(), s)
   }
 }
 impl<'de> Deserialize<'de> for ConfigObject {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    de_guarded_seq("config value", d).map(Self::from_entries)
+    guarded::deserialize(d).map(Self::from_entries)
   }
 }
 impl PartialEq for ConfigObject {
   fn eq(&self, other: &Self) -> bool {
-    self.ptr_eq(other) || (self.len() == other.len() && eq_objs_top(self, other))
+    self.ptr_eq(other) || (self.len() == other.len() && eq_with_stack(|st| eq_objects(self, other, st)))
   }
 }
 impl PartialEq for ConfigValue {
@@ -408,7 +312,7 @@ pub enum ConfigValue {
   Int(i64),
   Float(f64),
   String(String),
-  Array(#[serde(with = "guarded_val_seq")] Vec<ConfigValue>),
+  Array(#[serde(with = "guarded")] Vec<ConfigValue>),
   Object(ConfigObject),
 }
 impl ConfigValue {
@@ -430,25 +334,24 @@ impl ConfigValue {
   pub fn as_f64(&self) -> Option<f64> {
     if let Self::Float(v) = *self { Some(v) } else { self.as_i64().map(|v| v as f64) }
   }
-  pub fn kind(&self) -> &'static str {
+  #[inline]
+  pub(super) fn kind_idx(&self) -> usize {
     match self {
-      Self::Null => "null",
-      Self::Bool(_) => "boolean",
-      Self::Int(_) | Self::Float(_) => "number",
-      Self::String(_) => "string",
-      Self::Array(_) => "array",
-      Self::Object(_) => "object",
+      Self::Null => 0,
+      Self::Bool(_) => 1,
+      Self::Int(_) | Self::Float(_) => 2,
+      Self::String(_) => 3,
+      Self::Array(_) => 4,
+      Self::Object(_) => 5,
     }
   }
+  pub fn kind(&self) -> &'static str {
+    ["null", "boolean", "number", "string", "array", "object"][self.kind_idx()]
+  }
   pub fn get_path(&self, path: &[PathSegment]) -> Option<&ConfigValue> {
-    path.iter().try_fold(self, |cur, seg| {
-      if let PathSegment::Key(k) = seg {
-        cur.get(k)
-      } else if let PathSegment::Index(i) = seg {
-        cur.as_array()?.get(*i)
-      } else {
-        None
-      }
+    path.iter().try_fold(self, |cur, seg| match seg {
+      PathSegment::Key(k) => cur.get(k),
+      PathSegment::Index(i) => cur.as_array()?.get(*i),
     })
   }
   pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
@@ -491,15 +394,16 @@ pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
     f if f.is_nan() => None,
     f if f < I64_MIN_F64 => Some(Ordering::Greater),
     f if f >= -I64_MIN_F64 => Some(Ordering::Less),
-    f => match i.cmp(&(f as i64)) {
-      Ordering::Equal => 0.0_f64.partial_cmp(&(f - (f as i64) as f64)),
-      ord => Some(ord),
-    },
+    f => Some(i.cmp(&(f as i64))).filter(|&o| o != Ordering::Equal).or_else(|| 0.0_f64.partial_cmp(&(f - (f as i64) as f64))),
   }
 }
 
 pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
-  eq_flat(a, b).unwrap_or_else(|| eq_deep(a, b))
+  eq_flat(a, b).unwrap_or_else(|| eq_with_stack(|st| (st.push((a, b)), true).1))
+}
+#[inline(always)]
+fn eq_or_push<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
+  eq_flat(a, b).unwrap_or_else(|| (st.push((a, b)), true).1)
 }
 #[inline(always)]
 fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
@@ -519,63 +423,48 @@ fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
 #[inline]
 fn eq_objects<'a>(x: &'a ConfigObject, y: &'a ConfigObject, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
   let (xs, ys, mut i) = (x.as_slice(), y.as_slice(), 0);
-  let mut chk = |v: &'a ConfigValue, ov: &'a ConfigValue| eq_flat(v, ov).unwrap_or_else(|| (st.push((v, ov)), true).1);
-  while i < xs.len() && ys[i].0.as_bytes() == xs[i].0.as_bytes() && chk(&xs[i].1, &ys[i].1) {
+  while i < xs.len() && ys[i].0.as_bytes() == xs[i].0.as_bytes() && eq_or_push(&xs[i].1, &ys[i].1, st) {
     i += 1;
   }
-  i == xs.len()
-    || match &y.0 {
-      ObjectRepr::Indexed(yi) => {
-        let seed = hash_seed();
-        xs[i..].iter().all(|(k, v)| yi.pos_hashed(k, hash_str_with_seed(k, seed)).is_some_and(|idx| chk(v, &yi.entries[idx].1)))
-      }
-      _ => xs[i..].iter().all(|(k, v)| y.get(k).is_some_and(|ov| chk(v, ov))),
+  match y.0.as_deref() {
+    _ if i == xs.len() => true,
+    Some(yd) if !yd.index.0.is_empty() => {
+      let seed = hash_seed();
+      xs[i..].iter().all(|(k, v)| yd.index.get_hashed(hash_str_with_seed(k, seed), |j| yd.entries[j].0.as_bytes() == k.as_bytes()).is_some_and(|j| eq_or_push(v, &yd.entries[j].1, st)))
     }
-}
-#[inline(always)]
-fn eq_container<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
-  match (a, b) {
-    (ConfigValue::Array(x), ConfigValue::Array(y)) => x.iter().zip(y).all(|(a, b)| eq_flat(a, b).unwrap_or_else(|| (st.push((a, b)), true).1)),
-    (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects(x, y, st),
-    _ => false,
+    _ => xs[i..].iter().all(|(k, v)| ys.iter().position(|(yk, _)| yk.as_bytes() == k.as_bytes()).is_some_and(|j| eq_or_push(v, &ys[j].1, st))),
   }
 }
-#[cold]
 #[inline(never)]
-fn eq_stack<'a>(mut st: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
-  while let Some((a, b)) = st.pop() {
-    if !eq_container(a, b, &mut st) {
-      return false;
-    }
+fn eq_with_stack<'a>(first: impl FnOnce(&mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool) -> bool {
+  let mut st = Vec::new();
+  let mut ok = first(&mut st);
+  while ok && let Some((a, b)) = st.pop() {
+    ok = match (a, b) {
+      (ConfigValue::Array(x), ConfigValue::Array(y)) => x.iter().zip(y).all(|(a, b)| eq_or_push(a, b, &mut st)),
+      (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects(x, y, &mut st),
+      _ => false,
+    };
   }
-  true
-}
-#[inline(never)]
-fn eq_objs_top(x: &ConfigObject, y: &ConfigObject) -> bool {
-  let mut st = Vec::new();
-  eq_objects(x, y, &mut st) && (st.is_empty() || eq_stack(st))
-}
-#[inline(never)]
-fn eq_deep(a: &ConfigValue, b: &ConfigValue) -> bool {
-  let mut st = Vec::new();
-  eq_container(a, b, &mut st) && (st.is_empty() || eq_stack(st))
+  ok
 }
 
 pub(super) fn hash_config_value(v: &ConfigValue) -> u64 {
-  hash_val_depth(v, 0)
+  hash_val_depth(v, 0, hash_seed())
 }
-fn hash_val_depth(v: &ConfigValue, depth: usize) -> u64 {
-  let hi = |i: i64| wymix(0x3002 ^ hash_seed(), i as u64);
+fn hash_val_depth(v: &ConfigValue, depth: usize, seed: u64) -> u64 {
+  let hi = |i: i64| wymix(0x3002 ^ seed, i as u64);
   match v {
     _ if depth >= MAX_SCHEMA_DEPTH => 0x7001,
     ConfigValue::Null => 0x1001,
     ConfigValue::Bool(b) => 0x2000 | u64::from(*b),
     ConfigValue::Int(i) => hi(*i),
     ConfigValue::Float(f) if f.is_nan() => 0x3001,
-    ConfigValue::Float(f) if *f == 0.0 => hi(0),
-    ConfigValue::Float(f) => f64_as_exact_i64(*f).map_or_else(|| wymix(0x3003 ^ hash_seed(), f.to_bits()), hi),
-    ConfigValue::String(s) => wymix(0x4001, hash_str(s)),
-    ConfigValue::Array(items) => items.iter().fold(wymix(0x5001, items.len() as u64), |h, it| wymix(h ^ 0x9e37_79b9_7f4a_7c15, hash_val_depth(it, depth + 1))),
-    ConfigValue::Object(obj) => wymix(0x6002 ^ (obj.len() as u64), obj.as_slice().iter().fold(0u64, |acc, (k, val)| acc.wrapping_add(wymix(hash_str(k) ^ 0x6001, hash_val_depth(val, depth + 1))))),
+    ConfigValue::Float(f) => f64_as_exact_i64(*f).map_or_else(|| wymix(0x3003 ^ seed, f.to_bits()), hi),
+    ConfigValue::String(s) => wymix(0x4001, hash_str_with_seed(s, seed)),
+    ConfigValue::Array(items) => items.iter().fold(wymix(0x5001, items.len() as u64), |h, it| wymix(h ^ 0x9e37_79b9_7f4a_7c15, hash_val_depth(it, depth + 1, seed))),
+    ConfigValue::Object(o) => {
+      wymix(0x6002 ^ (o.len() as u64), o.as_slice().iter().fold(0u64, |a, (k, v)| a.wrapping_add(wymix(hash_str_with_seed(k, seed) ^ 0x6001, hash_val_depth(v, depth + 1, seed)))))
+    }
   }
 }
