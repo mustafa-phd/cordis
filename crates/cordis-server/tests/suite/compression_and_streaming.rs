@@ -12,7 +12,6 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-#[cfg(feature = "static-files")]
 use cordis_core::Context;
 #[cfg(feature = "static-files")]
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet, FsProvider, LocalFs};
@@ -20,8 +19,8 @@ use cordis_fs::{Fs, FsIntercept, FsPermissionSet, FsProvider, LocalFs};
 use cordis_server::BodyLimit;
 #[cfg(any(feature = "compression", feature = "tls"))]
 use cordis_server::RouteOptions;
-#[cfg(any(feature = "compression", feature = "static-files"))]
-use cordis_server::Server;
+#[cfg(feature = "static-files")]
+use cordis_server::ServerIntercept;
 #[cfg(feature = "json")]
 use cordis_server::Sse;
 #[cfg(feature = "compression")]
@@ -34,11 +33,9 @@ use cordis_server::sse::SSE_CONTENT_TYPE;
 use cordis_server::sse::{SseEvent, SseKeepAlive};
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::{self, DotfilesPolicy, StaticConfig, parse_single_byte_range};
-use cordis_server::{BoxNativeByteStream, CompressionConfig, ErrorFormat, FinalizedBody, NativeBytes, ServerError};
+use cordis_server::{BoxNativeByteStream, CompressionConfig, ErrorFormat, FinalizedBody, Headers, NativeBytes, Server, ServerConfig, ServerError};
 #[cfg(feature = "compression")]
 use cordis_server::{CompressionEncoding, HttpResponseData};
-#[cfg(feature = "static-files")]
-use cordis_server::{Headers, ServerConfig, ServerIntercept};
 #[cfg(feature = "ssr")]
 use cordis_ssr::{
   ErrorMode, Html, NoncePolicy, PageInfo, RenderHead, RenderOptions, ResponseMeta, SsrError, blocking, document, fragment, h, prepare_stream_with_options, suspense, try_blocking, try_suspense,
