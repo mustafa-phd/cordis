@@ -807,3 +807,285 @@ fn injected_fiber_update_and_dispose_initiated_outside_tokio_settle_cleanly() {
   });
   assert!(!seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn try_replace_prunes_empty_runtime_without_deadlock_deterministic_and_concurrent() {
+  let root = Context::new();
+  let c1 = Component::new(|_| Ok(EffectOutput::None)).with_name("c1");
+  let c2 = Component::new(|_| Ok(EffectOutput::None)).with_name("c2");
+  let c3 = Component::new(|_| Ok(EffectOutput::None)).with_name("c3");
+
+  // Deterministic case: begin_dispose marks fiber disposed while still in runtime.fibers,
+  // triggering prune_runtime_if_empty inside try_replace.
+  let f1 = root.use_component(c1.clone()).unwrap();
+  f1.await_active().await.unwrap();
+  f1.begin_dispose();
+  let replaced = tokio::time::timeout(Duration::from_secs(5), async { root.try_replace(&c1, c2.clone()) }).await.expect("try_replace must not self-deadlock when pruning empty runtime").unwrap();
+  assert_eq!(replaced.len(), 1);
+  f1.dispose().await.unwrap();
+
+  // Subsequent mount and try_replace on the root must succeed cleanly.
+  let f2 = root.use_component(c2.clone()).unwrap();
+  f2.await_active().await.unwrap();
+  let replaced2 = tokio::time::timeout(Duration::from_secs(5), async { root.try_replace(&c2, c3.clone()) }).await.expect("subsequent try_replace must not deadlock").unwrap();
+  assert_eq!(replaced2.len(), 1);
+  f2.dispose().await.unwrap();
+
+  // Concurrent race between fiber disposal and try_replace.
+  for _ in 0..20 {
+    let ca = Component::new(|_| Ok(EffectOutput::None)).with_name("race-a");
+    let cb = Component::new(|_| Ok(EffectOutput::None)).with_name("race-b");
+    let fa = root.use_component(ca.clone()).unwrap();
+    fa.await_active().await.unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (b1, b2) = (Arc::clone(&barrier), Arc::clone(&barrier));
+    let (fa_disp, root_rep, ca_rep, cb_rep) = (fa.clone(), root.clone(), ca.clone(), cb.clone());
+
+    let t1 = tokio::spawn(async move {
+      b1.wait().await;
+      fa_disp.dispose().await
+    });
+    let t2 = tokio::spawn(async move {
+      b2.wait().await;
+      root_rep.try_replace(&ca_rep, cb_rep)
+    });
+
+    let (r1, r2) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t1, t2) }).await.expect("concurrent dispose + try_replace must not deadlock");
+    r1.unwrap().unwrap();
+    r2.unwrap().unwrap();
+  }
+}
+
+#[tokio::test]
+async fn fiber_spawn_rejects_non_running_states_pending_unloading_and_failed() {
+  let root = Context::new();
+
+  // 1. Pending state (waiting on missing required service)
+  let pending_fiber = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("pending-spawn").require::<SvcA>()).unwrap();
+  assert_eq!(pending_fiber.state(), FiberState::Pending);
+  let (ran_pending, dropped_pending) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  {
+    let (r, d) = (Arc::clone(&ran_pending), Arc::clone(&dropped_pending));
+    let guard = OnDrop(Some(Box::new(move || {
+      d.fetch_add(1, Ordering::SeqCst);
+    })));
+    pending_fiber.ctx().spawn(Box::pin(async move {
+      let _g = guard;
+      r.fetch_add(1, Ordering::SeqCst);
+    }));
+  }
+  assert_eq!((ran_pending.load(Ordering::SeqCst), dropped_pending.load(Ordering::SeqCst)), (0, 1));
+  pending_fiber.dispose().await.unwrap();
+  assert_eq!(pending_fiber.state(), FiberState::Disposed);
+
+  // 2. Unloading state (during async teardown)
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let started_slot = Arc::new(Mutex::new(Some(started_tx)));
+  let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+  let unloading_fiber = root
+    .use_component(
+      Component::new(move |_| {
+        let (st, rl) = (Arc::clone(&started_slot), Arc::clone(&release_slot));
+        Ok(EffectOutput::async_fn(move || async move {
+          let tx = st.lock().unwrap().take();
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          let rx = rl.lock().unwrap().take();
+          if let Some(rx) = rx {
+            let _ = rx.await;
+          }
+          Ok(())
+        }))
+      })
+      .with_name("unloading-spawn"),
+    )
+    .unwrap();
+  unloading_fiber.await_active().await.unwrap();
+
+  let disp_handle = tokio::spawn({
+    let f = unloading_fiber.clone();
+    async move { f.dispose().await }
+  });
+  started_rx.await.unwrap();
+  assert_eq!(unloading_fiber.state(), FiberState::Unloading);
+
+  let (ran_unloading, dropped_unloading) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  {
+    let (r, d) = (Arc::clone(&ran_unloading), Arc::clone(&dropped_unloading));
+    let guard = OnDrop(Some(Box::new(move || {
+      d.fetch_add(1, Ordering::SeqCst);
+    })));
+    unloading_fiber.ctx().spawn(Box::pin(async move {
+      let _g = guard;
+      r.fetch_add(1, Ordering::SeqCst);
+    }));
+  }
+  assert_eq!((ran_unloading.load(Ordering::SeqCst), dropped_unloading.load(Ordering::SeqCst)), (0, 1));
+  let _ = release_tx.send(());
+  disp_handle.await.unwrap().unwrap();
+  assert_eq!(unloading_fiber.state(), FiberState::Disposed);
+
+  // 3. Failed state
+  let failed_fiber = root.use_component(Component::new(|_| Err(CoreError::custom("apply failed"))).with_name("failed-spawn")).unwrap();
+  assert_eq!(failed_fiber.state(), FiberState::Failed);
+  let (ran_failed, dropped_failed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  {
+    let (r, d) = (Arc::clone(&ran_failed), Arc::clone(&dropped_failed));
+    let guard = OnDrop(Some(Box::new(move || {
+      d.fetch_add(1, Ordering::SeqCst);
+    })));
+    failed_fiber.ctx().spawn(Box::pin(async move {
+      let _g = guard;
+      r.fetch_add(1, Ordering::SeqCst);
+    }));
+  }
+  assert_eq!((ran_failed.load(Ordering::SeqCst), dropped_failed.load(Ordering::SeqCst)), (0, 1));
+  failed_fiber.dispose().await.unwrap();
+  assert_eq!(failed_fiber.state(), FiberState::Disposed);
+}
+
+#[tokio::test]
+async fn disposable_async_dispose_concurrent_callers_and_fiber_dispose_wait_for_completion() {
+  let root = Context::new();
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let finished = Arc::new(AtomicUsize::new(0));
+  let disp_slot = Arc::new(Mutex::new(None));
+
+  let (st, rl, fin, ds) = (Arc::new(Mutex::new(Some(started_tx))), Arc::new(Mutex::new(Some(release_rx))), Arc::clone(&finished), Arc::clone(&disp_slot));
+  let fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        let (st, rl, fin) = (Arc::clone(&st), Arc::clone(&rl), Arc::clone(&fin));
+        let d = ctx.effect(
+          move || {
+            Ok(EffectOutput::async_fn(move || async move {
+              let tx = st.lock().unwrap().take();
+              if let Some(tx) = tx {
+                let _ = tx.send(());
+              }
+              let rx = rl.lock().unwrap().take();
+              if let Some(rx) = rx {
+                let _ = rx.await;
+              }
+              fin.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }))
+          },
+          Some("gated-async-effect"),
+        )?;
+        *ds.lock().unwrap() = Some(d);
+        Ok(EffectOutput::None)
+      })
+      .with_name("concurrent-disposable-owner"),
+    )
+    .unwrap();
+  fiber.await_active().await.unwrap();
+
+  let d1 = disp_slot.lock().unwrap().take().unwrap();
+  let d2 = d1.clone();
+
+  let h1 = tokio::spawn(async move { d1.dispose().await });
+  started_rx.await.unwrap();
+
+  // Start second Disposable::dispose and Fiber::dispose while the async disposer is still in flight.
+  let h2 = tokio::spawn(async move { d2.dispose().await });
+  let hf = tokio::spawn({
+    let f = fiber.clone();
+    async move { f.dispose().await }
+  });
+  tokio::task::yield_now().await;
+  assert_eq!(finished.load(Ordering::SeqCst), 0);
+  assert!(!h1.is_finished() && !h2.is_finished() && !hf.is_finished());
+
+  let _ = release_tx.send(());
+  h1.await.unwrap().unwrap();
+  h2.await.unwrap().unwrap();
+  hf.await.unwrap().unwrap();
+  assert_eq!(finished.load(Ordering::SeqCst), 1);
+  assert_eq!(fiber.state(), FiberState::Disposed);
+}
+
+#[tokio::test]
+async fn disposable_async_dispose_is_cancellation_safe_when_caller_dropped_mid_await() {
+  let root = Context::new();
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+  let finished = Arc::new(AtomicUsize::new(0));
+
+  let (st, rl, dn, fin) = (Arc::new(Mutex::new(Some(started_tx))), Arc::new(Mutex::new(Some(release_rx))), Arc::new(Mutex::new(Some(done_tx))), Arc::clone(&finished));
+  let d1 = root
+    .effect(
+      move || {
+        Ok(EffectOutput::async_fn(move || async move {
+          let tx = st.lock().unwrap().take();
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          let rx = rl.lock().unwrap().take();
+          if let Some(rx) = rx {
+            let _ = rx.await;
+          }
+          fin.fetch_add(1, Ordering::SeqCst);
+          let tx = dn.lock().unwrap().take();
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          Ok(())
+        }))
+      },
+      Some("cancel-safe-effect"),
+    )
+    .unwrap();
+  let d2 = d1.clone();
+
+  // Drop caller future mid-await as soon as the disposer has started.
+  tokio::select! {
+    _ = d1.dispose() => panic!("dispose should still be waiting on release_rx"),
+    _ = started_rx => {}
+  }
+  assert_eq!(finished.load(Ordering::SeqCst), 0);
+
+  // Release the underlying spawned disposer; it must complete despite caller drop.
+  let _ = release_tx.send(());
+  done_rx.await.unwrap();
+  assert_eq!(finished.load(Ordering::SeqCst), 1);
+  d2.dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn disposable_async_dispose_enforces_owner_timeout_and_unblocks_waiters() {
+  let root = Context::new();
+  let disp_slot = Arc::new(Mutex::new(None));
+  let ds = Arc::clone(&disp_slot);
+  let fiber = root
+    .use_component_with(
+      Component::new(move |ctx| {
+        let d = ctx.effect(|| Ok(EffectOutput::async_fn(|| async { std::future::pending::<Result<(), CoreError>>().await })), Some("hung-disposer"))?;
+        *ds.lock().unwrap() = Some(d);
+        Ok(EffectOutput::None)
+      })
+      .with_name("timeout-owner"),
+      Arc::new(()),
+      FiberOptions { dispose_timeout: Some(Duration::from_millis(50)), ..Default::default() },
+    )
+    .unwrap();
+  fiber.await_active().await.unwrap();
+
+  let d1 = disp_slot.lock().unwrap().take().unwrap();
+  let d2 = d1.clone();
+
+  let h1 = tokio::spawn(async move { d1.dispose().await });
+  let h2 = tokio::spawn(async move { d2.dispose().await });
+
+  tokio::time::advance(Duration::from_millis(60)).await;
+  let r1 = h1.await.unwrap();
+  let r2 = h2.await.unwrap();
+  assert!(matches!(r1, Err(CoreError::Timeout { .. })) || matches!(r2, Err(CoreError::Timeout { .. })), "expected one caller to observe CoreError::Timeout, got r1={r1:?}, r2={r2:?}");
+  fiber.dispose().await.unwrap();
+  assert_eq!(fiber.state(), FiberState::Disposed);
+}

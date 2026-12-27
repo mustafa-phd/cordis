@@ -62,19 +62,6 @@ impl<const N: usize> From<[&str; N]> for Inject {
     Self::from_names(n)
   }
 }
-macro_rules! inject_builders {
-  ($($svc:ident, $meta:ident, $name:ident, $nmeta:ident => $req:expr;)+) => {
-    $(
-      #[inline] pub fn $svc<S: Service>(self) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, None) }
-      #[inline] pub fn $meta<S: Service>(self, metadata: S::Metadata) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, Some(Arc::new(metadata))) }
-      #[inline] pub fn $name(self, name: impl AsRef<str>) -> Self { self.insert(Cow::Owned(name.as_ref().to_owned()), $req, None) }
-      #[inline] pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self { self.insert(Cow::Owned(name.as_ref().to_owned()), $req, Some(Arc::new(metadata))) }
-    )+
-  };
-  (get $($vis:vis $m:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
-    $($vis fn $m$(<$($g)*>)?(&self $(, $a: $t)*) -> $ret { let $s = self; $body })+
-  };
-}
 impl Inject {
   pub fn empty() -> Self {
     Self::default()
@@ -91,27 +78,82 @@ impl Inject {
   }
   fn insert(mut self, name: Cow<'static, str>, required: bool, metadata: Option<AnyArc>) -> Self {
     let was_req = match self.entries.binary_search_by(|(k, _, _)| k.as_ref().cmp(name.as_ref())) {
-      Ok(i) => (self.entries[i].2 = metadata, std::mem::replace(&mut self.entries[i].1, required)).1,
-      Err(i) => (self.entries.insert(i, (name, required, metadata)), false).1,
+      Ok(i) => {
+        self.entries[i].2 = metadata;
+        std::mem::replace(&mut self.entries[i].1, required)
+      }
+      Err(i) => {
+        self.entries.insert(i, (name, required, metadata));
+        false
+      }
     };
-    (self.required_count = self.required_count + usize::from(required) - usize::from(was_req), self).1
+    self.required_count = self.required_count + usize::from(required) - usize::from(was_req);
+    self
   }
-  inject_builders! {
-    require, require_meta, with_name, with_named_meta => true;
-    optional, optional_meta, optional_name, optional_named_meta => false;
+  #[inline]
+  pub fn require<S: Service>(self) -> Self {
+    self.insert(Cow::Borrowed(S::NAME), true, None)
   }
-  inject_builders! { get
-    pub contains(name: &str) -> bool => |s| s.find(name).is_some();
-    pub names() -> Vec<String> => |s| s.keys().map(str::to_owned).collect();
-    pub(super) is_empty() -> bool => |s| s.entries.is_empty();
-    pub(super) has_required() -> bool => |s| s.required_count > 0;
-    pub(super) requirement(name: &str) -> Option<bool> => |s| s.find(name).map(|(r, _)| r);
-    pub(super) keys() -> impl Iterator<Item = &str> => |s| s.entries.iter().map(|(k, _, _)| k.as_ref());
-    pub(super) names_by(required: bool) -> impl Iterator<Item = &str> => |s| s.entries.iter().filter(move |(_, r, _)| *r == required).map(|(k, _, _)| k.as_ref());
-    pub(super) get_metadata[M: Clone + Send + Sync + 'static](name: &str) -> Option<M> => |s| s.find(name)?.1.as_ref()?.downcast_ref::<M>().cloned();
+  #[inline]
+  pub fn require_meta<S: Service>(self, metadata: S::Metadata) -> Self {
+    self.insert(Cow::Borrowed(S::NAME), true, Some(Arc::new(metadata)))
+  }
+  #[inline]
+  pub fn with_name(self, name: impl AsRef<str>) -> Self {
+    self.insert(Cow::Owned(name.as_ref().to_owned()), true, None)
+  }
+  #[inline]
+  pub fn with_named_meta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self {
+    self.insert(Cow::Owned(name.as_ref().to_owned()), true, Some(Arc::new(metadata)))
+  }
+  #[inline]
+  pub fn optional<S: Service>(self) -> Self {
+    self.insert(Cow::Borrowed(S::NAME), false, None)
+  }
+  #[inline]
+  pub fn optional_meta<S: Service>(self, metadata: S::Metadata) -> Self {
+    self.insert(Cow::Borrowed(S::NAME), false, Some(Arc::new(metadata)))
+  }
+  #[inline]
+  pub fn optional_name(self, name: impl AsRef<str>) -> Self {
+    self.insert(Cow::Owned(name.as_ref().to_owned()), false, None)
+  }
+  #[inline]
+  pub fn optional_named_meta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self {
+    self.insert(Cow::Owned(name.as_ref().to_owned()), false, Some(Arc::new(metadata)))
+  }
+  pub fn contains(&self, name: &str) -> bool {
+    self.find(name).is_some()
+  }
+  pub fn names(&self) -> Vec<String> {
+    self.keys().map(str::to_owned).collect()
+  }
+  pub(super) fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+  pub(super) fn has_required(&self) -> bool {
+    self.required_count > 0
+  }
+  pub(super) fn requirement(&self, name: &str) -> Option<bool> {
+    self.find(name).map(|(r, _)| r)
+  }
+  pub(super) fn keys(&self) -> impl Iterator<Item = &str> {
+    self.entries.iter().map(|(k, _, _)| k.as_ref())
+  }
+  pub(super) fn names_by(&self, required: bool) -> impl Iterator<Item = &str> {
+    self.entries.iter().filter(move |(_, r, _)| *r == required).map(|(k, _, _)| k.as_ref())
+  }
+  pub(super) fn get_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Option<M> {
+    self.find(name)?.1.as_ref()?.downcast_ref::<M>().cloned()
   }
 }
-impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |n| Self::empty().with_name(n); Vec<String> => Inject: |n| Self::from_names(n); Vec<&str> => Inject: |n| Self::from_names(n); &[&str] => Inject: |n| Self::from_names(n.iter().copied()); }
+impl_from! {
+  &str => Inject: |n| Self::empty().with_name(n);
+  String => Inject: |n| Self::empty().with_name(n);
+  Vec<String> => Inject: |n| Self::from_names(n);
+  Vec<&str> => Inject: |n| Self::from_names(n);
+  &[&str] => Inject: |n| Self::from_names(n.iter().copied());
+}
 
 const ADM_CACHE_CAP: usize = 512;
 
@@ -144,8 +186,12 @@ impl AdmResolution {
       Self::Ancestor(f, o) => Some((Some(f), *o)),
     }
   }
-  inject_builders! { get
-    pub(super) tls_cache_meta(fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool) => |s| match s { Self::None(_) => (fiber_id, struct_ep, svc_ep, false), Self::SelfFiber(opt) => (fiber_id, struct_ep, svc_ep, !*opt), _ => (u64::MAX, 0, 0, false) };
+  pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool) {
+    match self {
+      Self::None(_) => (fiber_id, struct_ep, svc_ep, false),
+      Self::SelfFiber(opt) => (fiber_id, struct_ep, svc_ep, !*opt),
+      _ => (u64::MAX, 0, 0, false),
+    }
   }
 }
 
