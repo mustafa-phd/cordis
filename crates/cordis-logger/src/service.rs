@@ -32,14 +32,6 @@ thread_local! {
   static LOCAL: LocalPool = const { LocalPool { msg: Cell::new(None), shard: Cell::new(usize::MAX), seq: Cell::new((0, 0, 0, 0)) } };
 }
 
-#[inline]
-fn now_epoch_ms() -> u64 {
-  #[cfg(not(target_arch = "wasm32"))]
-  return std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs().saturating_mul(1000).saturating_add(u64::from(d.subsec_millis())));
-  #[cfg(target_arch = "wasm32")]
-  cordis_core::now_epoch_ms()
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 #[cold]
 fn init_shard(cell: &Cell<usize>) -> usize {
@@ -447,9 +439,9 @@ impl LoggerService {
     };
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
     let msg = if is_report {
-      alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, None, pooled, fill_bindings)
+      alloc_message((sn, cordis_core::now_epoch_ms(), kind, level), name, shared_name, args, None, pooled, fill_bindings)
     } else {
-      with_current_span(|span| alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, span, pooled, fill_bindings))
+      with_current_span(|span| alloc_message((sn, cordis_core::now_epoch_ms(), kind, level), name, shared_name, args, span, pooled, fill_bindings))
     };
     let mut failures = Vec::new();
     if let [entry] = exporters {

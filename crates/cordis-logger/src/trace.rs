@@ -143,7 +143,7 @@ impl SpanFieldNode {
   }
 
   #[inline]
-  pub(crate) fn iter(&self) -> SpanFieldsIter<'_> {
+  fn iter(&self) -> SpanFieldsIter<'_> {
     let mut layers: [&[(String, LogValue)]; MAX_SPAN_CHAIN_DEPTH] = [&[]; MAX_SPAN_CHAIN_DEPTH];
     let count = self.collect_layers(&mut layers) as u8;
     SpanFieldsIter { layers, count }
@@ -326,7 +326,7 @@ thread_local! {
 }
 
 #[inline]
-pub(crate) fn current_span_context() -> Option<SpanContext> {
+fn current_span_context() -> Option<SpanContext> {
   CURRENT_SPAN.try_with(|slot| slot.active.get().then(|| slot.ctx.get())).ok().flatten()
 }
 
