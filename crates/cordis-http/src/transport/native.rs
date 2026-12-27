@@ -96,9 +96,7 @@ impl Default for NtexTransportConfig {
   }
 }
 impl NtexTransportConfig {
-  pub fn new() -> Self {
-    Self::default()
-  }
+  default_new!();
   value_setters!(workers: usize, pool_limit: usize, pool_idle_timeout: Duration, pool_max_idle_per_host: usize, pin_ttl: Duration);
   option_setters!(tls: HttpTlsConfig, dns_cache: SsrfDnsCache);
 }
@@ -179,8 +177,14 @@ impl NtexHttpTransport {
         .name(format!("cordis-http-{i}"))
         .spawn(move || {
           ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
-            let (pool, authority_targets) = (Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), Rc::new(RefCell::new(AuthorityTargets::default())));
-            let env = WorkerEnv { pool, authority_targets, dns, pin_ttl, pool_idle_timeout, pool_max_idle_per_host };
+            let env = WorkerEnv {
+              pool: Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))),
+              authority_targets: Rc::new(RefCell::new(AuthorityTargets::default())),
+              dns,
+              pin_ttl,
+              pool_idle_timeout,
+              pool_max_idle_per_host,
+            };
             while let Some(cmd) = rx.recv().await {
               match cmd {
                 WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => drop(ntex::rt::spawn(execute_fetch(env.clone(), url, *init, tls, tls_digest, reply))),
@@ -190,9 +194,7 @@ impl NtexHttpTransport {
           });
         })
         .map_err(|e| {
-          senders.iter().for_each(|s: &mpsc::UnboundedSender<WorkerCmd>| drop(s.send(WorkerCmd::Shutdown)));
-          join_handles(std::mem::take(&mut *handles));
-          format!("spawn worker: {e}")
+          (senders.iter().for_each(|s: &mpsc::UnboundedSender<WorkerCmd>| drop(s.send(WorkerCmd::Shutdown))), join_handles(std::mem::take(&mut *handles)), format!("spawn worker: {e}")).2
         })?;
       handles.push(h);
       senders.push(tx);
@@ -245,9 +247,14 @@ impl HttpTransport for NtexHttpTransport {
       self.next_worker.fetch_add(1, Ordering::Relaxed) % n
     } else {
       let mut h = self.worker_hasher.build_hasher();
-      init.proxy.as_ref().into_iter().for_each(|p| ((p.is_https, p.port).hash(&mut h), crate::hash_ascii_lower(&p.host, &mut h)).1);
+      if let Some(p) = &init.proxy {
+        (p.is_https, p.port).hash(&mut h);
+        crate::hash_ascii_lower(&p.host, &mut h);
+      }
       crate::hash_ascii_lower(url.scheme(), &mut h);
-      url.host_str().into_iter().for_each(|host| crate::hash_ascii_lower(host, &mut h));
+      if let Some(host) = url.host_str() {
+        crate::hash_ascii_lower(host, &mut h)
+      }
       url.port_or_known_default().unwrap_or(0).hash(&mut h);
       (h.finish() as usize) % n
     };
@@ -357,13 +364,13 @@ fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<
     let lt = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
     let cfg = |a, b| {
       let ka = if no_ka { 0 } else { lt.map_or(idle_secs, |l| idle_secs.min(l)) };
-      let c = ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(Seconds(ka)).set_h2_keepalive(Seconds(ka));
-      let c = if no_ka {
-        c
-      } else {
-        let c = c.set_h1_connection_limit(max_idle_per_host).set_h2_connection_limit(max_idle_per_host);
-        if let Some(l) = lt { c.set_h1_lifetime(Seconds(l)).set_h2_lifetime(Seconds(l)) } else { c }
-      };
+      let mut c = ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(Seconds(ka)).set_h2_keepalive(Seconds(ka));
+      if !no_ka {
+        c = c.set_h1_connection_limit(max_idle_per_host).set_h2_connection_limit(max_idle_per_host);
+        if let Some(l) = lt {
+          c = c.set_h1_lifetime(Seconds(l)).set_h2_lifetime(Seconds(l))
+        }
+      }
       SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
     };
     let client = match (key.1, &init.proxy) {
@@ -497,12 +504,12 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     }
     let mut resp = last_res.ok_or_else(|| net_err(&init.method, &url_str, "no target addresses attempted"))??.map_err(|e| match &*e {
       ClientError::Timeout => HttpError::timeout(&init.method, &url_str, req_timeout.unwrap_or(0)),
-      ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e)) | ntex::client::error::ConnectError::Resolver(io_e)) if io_e.kind() == io::ErrorKind::TimedOut => {
-        HttpError::timeout(&init.method, &url_str, connect_timeout.unwrap_or(0))
-      }
-      ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e)) | ntex::client::error::ConnectError::Resolver(io_e)) => match io_e.to_string() {
-        s if s.starts_with(SSRF_BLOCKED_PREFIX) => HttpError::config_error(s),
-        s => net_err(&init.method, &url_str, s),
+      ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e)) | ntex::client::error::ConnectError::Resolver(io_e)) => match io_e.kind() {
+        io::ErrorKind::TimedOut => HttpError::timeout(&init.method, &url_str, connect_timeout.unwrap_or(0)),
+        _ => match io_e.to_string() {
+          s if s.starts_with(SSRF_BLOCKED_PREFIX) => HttpError::config_error(s),
+          s => net_err(&init.method, &url_str, s),
+        },
       },
       other if format!("{other:?}").contains("TimedOut") => HttpError::timeout(&init.method, &url_str, connect_timeout.unwrap_or(0)),
       other => net_err(&init.method, &url_str, other.to_string()),
@@ -515,13 +522,10 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let http_version = [(V::HTTP_09, HttpVersion::Http09), (V::HTTP_10, HttpVersion::Http10), (V::HTTP_11, HttpVersion::Http11), (V::HTTP_2, HttpVersion::Http2), (V::HTTP_3, HttpVersion::Http3)]
       .into_iter()
       .find_map(|(v, h)| (v == resp.version()).then_some(h));
-    let remote_addr = winning_addr.or(resolved_proxy_addr).or_else(|| init.proxy.as_ref().and_then(|p| p.host.parse().ok().map(|ip| SocketAddr::new(ip, p.port)))).or_else(|| {
-      match url.host() {
-        Some(url::Host::Ipv4(ip)) => Some(ip.into()),
-        Some(url::Host::Ipv6(ip)) => Some(ip.into()),
-        _ => None,
-      }
-      .map(|ip| SocketAddr::new(ip, target_port))
+    let remote_addr = winning_addr.or(resolved_proxy_addr).or_else(|| init.proxy.as_ref().and_then(|p| p.host.parse().ok().map(|ip| SocketAddr::new(ip, p.port)))).or_else(|| match url.host() {
+      Some(url::Host::Ipv4(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
+      Some(url::Host::Ipv6(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
+      _ => None,
     });
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
     let resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));

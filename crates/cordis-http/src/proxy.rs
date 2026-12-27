@@ -47,49 +47,58 @@ pub struct ResolvedProxy {
 }
 impl fmt::Debug for ResolvedProxy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mut s = f.debug_struct("ResolvedProxy");
-    s.field("is_https", &self.is_https).field("host", &self.host).field("port", &self.port);
-    s.field("authorization", &self.authorization.as_ref().map(|_| "[REDACTED]")).field("sanitized_url", &self.sanitized_url).finish()
+    f.debug_struct("ResolvedProxy")
+      .field("is_https", &self.is_https)
+      .field("host", &self.host)
+      .field("port", &self.port)
+      .field("authorization", &self.authorization.as_ref().map(|_| "[REDACTED]"))
+      .field("sanitized_url", &self.sanitized_url)
+      .finish()
   }
 }
 impl ResolvedProxy {
   pub fn from_url(raw: &str) -> Result<Self, HttpError> {
     let trimmed = crate::trim_ascii_fast(raw);
-    if let Some((is_https, prefix_len, default_port)) = if trimmed.starts_with("http://") {
-      Some((false, 7usize, 80u16))
+    Self::from_url_fast(trimmed).unwrap_or_else(|| Self::from_url_slow(raw, trimmed))
+  }
+  #[inline]
+  fn from_url_fast(trimmed: &str) -> Option<Result<Self, HttpError>> {
+    let (is_https, prefix_len, default_port) = if trimmed.starts_with("http://") {
+      (false, 7usize, 80u16)
     } else if trimmed.starts_with("https://") {
-      Some((true, 8usize, 443u16))
+      (true, 8, 443)
     } else {
-      None
-    } {
-      let rest = trimmed[prefix_len..].strip_suffix('/').unwrap_or(&trimmed[prefix_len..]);
-      let rb = rest.as_bytes();
-      if !rb.is_empty() && memchr::memchr3(b'/', b'?', b'#', rb).is_none() {
-        let (userinfo, hostport) = memchr::memrchr(b'@', rb).map_or((None, rest), |at| (Some(&rest[..at]), &rest[at + 1..]));
-        let parsed_hp = match memchr::memchr(b':', hostport.as_bytes()) {
-          Some(c) => parse_port_bytes(&hostport.as_bytes()[c + 1..]).filter(|&p| p != 0).map(|p| (&hostport[..c], Some(p))),
-          None => Some((hostport, None)),
-        };
-        if let Some((host, port)) = parsed_hp {
-          let hb = host.as_bytes();
-          if !hb.is_empty() && !hb[0].is_ascii_digit() && hb[0] != b'.' && hb[hb.len() - 1] != b'.' && hb.iter().all(|&b| LOWER_HOST_BYTE[b as usize]) {
-            let authorization = userinfo
-              .filter(|ui| !ui.is_empty())
-              .map(|ui| {
-                let (u, p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
-                decode_proxy_auth(u, p)
-              })
-              .transpose()?;
-            let eff_port = port.unwrap_or(default_port);
-            let mut sanitized_url = String::with_capacity(prefix_len + hostport.len() + 1);
-            sanitized_url.push_str(&trimmed[..prefix_len]);
-            sanitized_url.push_str(if eff_port == default_port { host } else { hostport });
-            sanitized_url.push('/');
-            return Ok(Self { is_https, host: host.to_owned(), port: eff_port, authorization, sanitized_url });
-          }
+      return None;
+    };
+    let rest = trimmed[prefix_len..].strip_suffix('/').unwrap_or(&trimmed[prefix_len..]);
+    let rb = rest.as_bytes();
+    bail_if!(rb.is_empty() || memchr::memchr3(b'/', b'?', b'#', rb).is_some(), None);
+    let (userinfo, hostport) = memchr::memrchr(b'@', rb).map_or((None, rest), |at| (Some(&rest[..at]), &rest[at + 1..]));
+    let (host, port) = match memchr::memchr(b':', hostport.as_bytes()) {
+      Some(c) => (&hostport[..c], Some(parse_port_bytes(&hostport.as_bytes()[c + 1..]).filter(|&p| p != 0)?)),
+      None => (hostport, None),
+    };
+    let hb = host.as_bytes();
+    bail_if!(hb.is_empty() || hb[0].is_ascii_digit() || hb[0] == b'.' || hb[hb.len() - 1] == b'.' || !hb.iter().all(|&b| LOWER_HOST_BYTE[b as usize]), None);
+    let authorization = match userinfo.filter(|ui| !ui.is_empty()) {
+      Some(ui) => {
+        let (u, p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
+        match decode_proxy_auth(u, p) {
+          Ok(a) => Some(a),
+          Err(e) => return Some(Err(e)),
         }
       }
-    }
+      None => None,
+    };
+    let eff_port = port.unwrap_or(default_port);
+    let mut sanitized_url = String::with_capacity(prefix_len + hostport.len() + 1);
+    sanitized_url.push_str(&trimmed[..prefix_len]);
+    sanitized_url.push_str(if eff_port == default_port { host } else { hostport });
+    sanitized_url.push('/');
+    Some(Ok(Self { is_https, host: host.to_owned(), port: eff_port, authorization, sanitized_url }))
+  }
+  #[cold]
+  fn from_url_slow(raw: &str, trimmed: &str) -> Result<Self, HttpError> {
     let parsed = Url::parse(trimmed).map_err(|_| HttpError::config_error(format!("invalid proxy URL '{}'", sanitize_url(raw))))?;
     let is_https = match parsed.scheme() {
       s if s.eq_ignore_ascii_case("http") => false,
@@ -134,7 +143,14 @@ impl IpRange {
 #[inline(always)]
 pub fn parse_port_bytes(b: &[u8]) -> Option<u16> {
   bail_if!(b.is_empty(), None);
-  b.iter().try_fold(0u32, |v, &c| (c.wrapping_sub(b'0') <= 9).then(|| v * 10 + u32::from(c - b'0')).filter(|&n| n <= u32::from(u16::MAX))).map(|v| v as u16)
+  let mut val = 0u32;
+  for &c in b {
+    let d = c.wrapping_sub(b'0');
+    bail_if!(d > 9, None);
+    val = val * 10 + u32::from(d);
+    bail_if!(val > u32::from(u16::MAX), None);
+  }
+  Some(val as u16)
 }
 pub fn parse_bracketed_ipv6(s: &str) -> Option<(Ipv6Addr, Option<u16>)> {
   let rest = s.strip_prefix('[')?;
@@ -178,15 +194,19 @@ enum PortMatcher {
   Many(Vec<u16>),
 }
 impl PortMatcher {
+  #[inline(always)]
   fn matches(&self, port: Option<u16>) -> bool {
-    matches!(self, Self::Any) || matches!(self, Self::Single(p) if port == Some(*p)) || matches!(self, Self::Many(ps) if port.is_some_and(|p| ps.contains(&p)))
+    match self {
+      Self::Any => true,
+      Self::Single(p) => port == Some(*p),
+      Self::Many(ps) => port.is_some_and(|p| ps.contains(&p)),
+    }
   }
   fn add(&mut self, port: Option<u16>) {
-    let Some(p) = port else { return *self = Self::Any };
-    match self {
-      Self::Any => {}
-      Self::Single(e) if *e != p => *self = Self::Many(vec![*e, p]),
-      Self::Many(ps) if !ps.contains(&p) => ps.push(p),
+    match (&mut *self, port) {
+      (_, None) => *self = Self::Any,
+      (Self::Single(e), Some(p)) if *e != p => *self = Self::Many(vec![*e, p]),
+      (Self::Many(ps), Some(p)) if !ps.contains(&p) => ps.push(p),
       _ => {}
     }
   }
@@ -212,8 +232,12 @@ impl<K: Eq + Hash + Ord> PortTable<K> {
       Self::Large(map) => map.get(key),
     }
   }
+  #[inline(always)]
   fn is_empty(&self) -> bool {
-    matches!(self, Self::Small(v) if v.is_empty()) || matches!(self, Self::Large(m) if m.is_empty())
+    match self {
+      Self::Small(v) => v.is_empty(),
+      Self::Large(m) => m.is_empty(),
+    }
   }
   fn insert_port(&mut self, key: K, port: Option<u16>) {
     let new_pm = || port.map_or(PortMatcher::Any, PortMatcher::Single);
@@ -336,8 +360,8 @@ impl HostPatternSet {
     let (bytes, len) = (norm.as_bytes(), norm.len());
     bail_if!(len == 0, false);
     let last_bit = 1u128 << (bytes[len - 1] & 127);
-    bail_if!(!self.exact.table.is_empty() && self.exact.matches_len(len) && (self.exact.last_mask & last_bit) != 0 && self.exact.table.get(norm).is_some_and(|pm| pm.matches(port)), true);
-    bail_if!(self.suffixes.table.is_empty() || len <= self.suffixes.min_len || (self.suffixes.last_mask & last_bit) == 0, false);
+    bail_if!((self.exact.last_mask & last_bit) != 0 && self.exact.matches_len(len) && self.exact.table.get(norm).is_some_and(|pm| pm.matches(port)), true);
+    bail_if!((self.suffixes.last_mask & last_bit) == 0 || len <= self.suffixes.min_len, false);
     let mut rest = norm;
     while let Some(dot) = memchr::memchr(b'.', rest.as_bytes()) {
       let suffix = &rest[dot + 1..];
@@ -363,13 +387,11 @@ impl HostPatternSet {
         self.exact.insert(domain.to_owned(), port);
         self.suffixes.insert(domain.to_owned(), port);
       }
-      ParsedHost::Domain(host, _) => {
-        if let Some(suf) = host.strip_prefix("*.").filter(|s| !s.is_empty() && !s.contains('*')) {
-          self.suffixes.insert(suf.to_owned(), None)
-        } else if !host.contains('*') {
-          self.exact.insert(host.into_owned(), None)
-        }
-      }
+      ParsedHost::Domain(host, _) => match host.strip_prefix("*.").filter(|s| !s.is_empty() && !s.contains('*')) {
+        Some(suf) => self.suffixes.insert(suf.to_owned(), None),
+        None if !host.contains('*') => self.exact.insert(host.into_owned(), None),
+        None => {}
+      },
     }
     Ok(())
   }
@@ -421,7 +443,9 @@ fn with_no_proxy_cached<R>(rules: &str, f: impl FnOnce(&Arc<HostPatternSet>) -> 
         trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()).try_for_each(|e| set.insert_entry(e, true, &mut cidrs))?;
         set.compile_cidrs(cidrs);
         let arc = Arc::new(set);
-        NO_PROXY_GLOBAL_CACHE.lock().ok().map(|mut g| g.insert(trimmed.to_owned(), Arc::clone(&arc)));
+        if let Ok(mut g) = NO_PROXY_GLOBAL_CACHE.lock() {
+          g.insert(trimmed.to_owned(), Arc::clone(&arc));
+        }
         Ok(arc)
       },
       |a| Ok((!a.is_empty()).then(|| f(a))),
@@ -460,9 +484,12 @@ pub struct ProxyConfig {
 }
 impl fmt::Debug for ProxyConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mut s = f.debug_struct("ProxyConfig");
-    s.field("http_proxy", &self.http_proxy.as_deref().map(sanitize_url)).field("https_proxy", &self.https_proxy.as_deref().map(sanitize_url));
-    s.field("all_proxy", &self.all_proxy.as_deref().map(sanitize_url)).field("no_proxy", &self.no_proxy).finish()
+    f.debug_struct("ProxyConfig")
+      .field("http_proxy", &self.http_proxy.as_deref().map(sanitize_url))
+      .field("https_proxy", &self.https_proxy.as_deref().map(sanitize_url))
+      .field("all_proxy", &self.all_proxy.as_deref().map(sanitize_url))
+      .field("no_proxy", &self.no_proxy)
+      .finish()
   }
 }
 macro_rules! proxy_builders {
@@ -472,10 +499,8 @@ macro_rules! proxy_builders {
   };
 }
 impl ProxyConfig {
+  default_new!();
   proxy_builders!(ctor: [http => http_proxy, https => https_proxy, all => all_proxy]; with: [with_https_proxy => https_proxy, with_no_proxy => no_proxy]);
-  pub fn new() -> Self {
-    Self::default()
-  }
   pub fn from_env_with(lookup: impl Fn(&str) -> Option<String>) -> Self {
     let pick = |u: &str, l: &str| lookup(u).or_else(|| lookup(l)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy"), no_proxy: pick("NO_PROXY", "no_proxy") }

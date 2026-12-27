@@ -101,6 +101,7 @@ impl<'a> HopCtx<'a> {
   fn max_body(&self) -> Option<usize> {
     self.eff(|c| c.max_body_bytes).map_or(Some(DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n))
   }
+  #[inline]
   fn build_init(&self, method: String, headers: HttpHeaders, body: RequestBody, signal: Option<AbortSignal>, pinned_addrs: Option<Vec<SocketAddr>>) -> FetchInit {
     let (to, redirect, max_redirects) = (self.eff(|c| c.timeout), self.eff(|c| c.redirect).unwrap_or(RedirectMode::Follow), Some(self.eff(|c| c.max_redirects).unwrap_or(DEFAULT_MAX_REDIRECTS)));
     let mut init = FetchInit { method, headers, body, signal, pinned_addrs, tls: self.base.tls.clone(), redirect, max_redirects, ..FetchInit::default() };
@@ -111,6 +112,7 @@ impl<'a> HopCtx<'a> {
     (init.block_private_ips, init.allow_loopback) = (self.eff(|c| c.block_private_ips).unwrap_or(false), self.eff(|c| c.allow_loopback).unwrap_or(false));
     init
   }
+  #[inline]
   fn apply_hop_routing(&self, cur_url: &Url, init: &mut FetchInit, custom_proxy: Option<&crate::proxy::ResolvedProxy>) {
     init.proxy = custom_proxy.cloned().or_else(|| self.base.proxy.as_deref().and_then(|pr| pr.resolve_for(cur_url)));
     if init.pinned_addrs.is_none()
@@ -121,11 +123,13 @@ impl<'a> HopCtx<'a> {
       init.pinned_addrs = Some(addrs.iter().map(|&sa| if sa.port() == 0 { SocketAddr::new(sa.ip(), dp) } else { sa }).collect());
     }
   }
+  #[inline]
   fn check_scheme(&self, cur_url: &Url, block_private_ips: bool) -> Result<(), HttpError> {
     let s = cur_url.scheme();
     ensure!(matches!(s, "http" | "https"), HttpError::config_error(if block_private_ips { format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{s}'") } else { format!("unsupported URL scheme '{s}'") }));
     (ensure!(!self.eff(|c| c.https_only).unwrap_or(false) || s.eq_ignore_ascii_case("https"), HttpError::config_error(format!("HTTPS required by https_only policy (got scheme '{s}')"))), Ok(())).1
   }
+  #[inline]
   fn finalize(self, resp: HttpResponse, method: String, url: Cow<'_, Url>, max_body: Option<usize>) -> Result<HttpResponse, HttpError> {
     let url = match url {
       Cow::Borrowed(u) => sanitize_parsed_url(u),
@@ -137,27 +141,19 @@ impl<'a> HopCtx<'a> {
   }
 }
 macro_rules! http_verbs {
-  ($($f:ident => $m:literal),*) => { $(pub fn $f(&self, url: impl Into<String>) -> RequestBuilder<'_> { RequestBuilder { http: self, method: Cow::Borrowed($m), url: url.into(), req: RequestConfig::default(), build_err: None } })* };
+  ($($f:ident => $m:literal),*) => {
+    $(pub fn $f(&self, url: impl Into<String>) -> RequestBuilder<'_> { RequestBuilder { http: self, method: Cow::Borrowed($m), url: url.into(), req: RequestConfig::default(), build_err: None } })*
+    pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> { Self::register_with_transport(ctx, config, default_transport()) }
+    pub fn config(&self) -> &HttpConfig { &self.config }
+    pub fn for_context(&self, ctx: &Context) -> Self { Self::compile_with(ctx.clone(), self.config.clone(), Arc::clone(&self.shared)) }
+    pub fn extend(&self, overrides: HttpConfig) -> Self { Self::compile_with(self.ctx.clone(), self.config.merge(&overrides), Arc::clone(&self.shared)) }
+    pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> { RequestBuilder { http: self, method: Cow::Owned(normalize_method(method.into())), url: url.into(), req: RequestConfig::default(), build_err: None } }
+  };
 }
 impl Http {
-  pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> {
-    Self::register_with_transport(ctx, config, default_transport())
-  }
-  pub fn config(&self) -> &HttpConfig {
-    &self.config
-  }
-  pub fn for_context(&self, ctx: &Context) -> Self {
-    Self::compile_with(ctx.clone(), self.config.clone(), Arc::clone(&self.shared))
-  }
-  pub fn extend(&self, overrides: HttpConfig) -> Self {
-    Self::compile_with(self.ctx.clone(), self.config.merge(&overrides), Arc::clone(&self.shared))
-  }
   pub fn resolve_config(&self, ov: Option<&HttpConfig>) -> HttpConfig {
     let m = cordis_core::Service::resolve_intercept(self, &self.ctx);
     ov.map_or(m.clone(), |o| m.merge(o))
-  }
-  pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> {
-    RequestBuilder { http: self, method: Cow::Owned(normalize_method(method.into())), url: url.into(), req: RequestConfig::default(), build_err: None }
   }
   pub fn register_with_transport(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
     let svc = Self::compile_with(ctx.clone(), config, Arc::new(HttpShared { transport: Arc::clone(&transport), retry_budgets: RetryBudgetMap::default() }));
@@ -167,8 +163,10 @@ impl Http {
       move || {
         let t = Arc::clone(&transport);
         Ok(EffectOutput::async_disposer(move || {
-          let t = Arc::clone(&t);
-          Box::pin(async move { (t.close_async().await, Ok(())).1 })
+          Box::pin({
+            let t = Arc::clone(&t);
+            async move { (t.close_async().await, Ok(())).1 }
+          })
         }))
       },
       Some("ctx.std.http.transport"),
@@ -190,9 +188,7 @@ impl Http {
     (req_cfg.redirect != RedirectMode::Follow).then(|| c.redirect.get_or_insert(req_cfg.redirect));
     req_cfg.block_private_ips.then(|| c.block_private_ips.get_or_insert(true));
     req_cfg.allow_loopback.then(|| c.allow_loopback.get_or_insert(true));
-    req_cfg.https_only.into_iter().for_each(|v| {
-      c.https_only.get_or_insert(v);
-    });
+    req_cfg.https_only.map(|v| c.https_only.get_or_insert(v));
     let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
     let fast_res = match (!has_fetch_hooks).then_some(self.compiled.as_ref().ok()).flatten() {
       Some(base) if c.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec)),
@@ -229,15 +225,14 @@ impl Http {
     let base_compiled = owned_compiled.as_deref().map_or_else(|| self.compiled.as_deref().map_err(|e| HttpError::config_error(e.to_string())), Ok)?;
     let target = resolve_url_with_base(url, base_compiled.parsed_base_url.as_ref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref())?;
-    body.default_content_type().into_iter().for_each(|ct| base_headers.set_if_absent("content-type", ct));
-    body
-      .as_bytes()
-      .is_none()
-      .then(|| body.content_length())
-      .flatten()
-      .filter(|_| !base_headers.contains("transfer-encoding"))
-      .into_iter()
-      .for_each(|l| base_headers.set_if_absent("content-length", &l.to_string()));
+    if let Some(ct) = body.default_content_type() {
+      base_headers.set_if_absent("content-type", ct);
+    }
+    if body.as_bytes().is_none()
+      && let Some(l) = body.content_length().filter(|_| !base_headers.contains("transfer-encoding"))
+    {
+      base_headers.set_if_absent("content-length", &l.to_string());
+    }
     let hop_ctx = HopCtx { base: base_compiled, ov: ov_cfg.as_ref(), on_redirect: req_cfg.on_redirect.as_ref(), auto_dec };
     let max_retries = base_compiled.retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let (active_sig, mut pinned_addrs) = (req_cfg.signal.as_ref(), req_cfg.pinned_addrs.take());
@@ -306,12 +301,12 @@ impl Http {
     &self, cur_url: Cow<'_, Url>, method: Cow<'static, str>, (headers, body): (HttpHeaders, RequestBody), sig: Option<&AbortSignal>, pinned_addrs: Option<Vec<SocketAddr>>, hop_ctx: HopCtx<'_>,
   ) -> Result<HttpResponse, HttpError> {
     check_abort(sig)?;
-    hop_ctx.check_scheme(cur_url.as_ref(), hop_ctx.eff(|c| c.block_private_ips).unwrap_or(false))?;
-    let (rm, mr) = (hop_ctx.eff(|c| c.redirect).unwrap_or(RedirectMode::Follow), hop_ctx.eff(|c| c.max_redirects).unwrap_or(DEFAULT_MAX_REDIRECTS));
+    let mut hop_init = hop_ctx.build_init(method.as_ref().to_owned(), headers, body, sig.cloned(), pinned_addrs);
+    let (rm, mr, max_body) = (hop_init.redirect, hop_init.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS), hop_init.max_body_bytes);
+    hop_ctx.check_scheme(cur_url.as_ref(), hop_init.block_private_ips)?;
     let can_follow = rm == RedirectMode::Follow && mr > 0;
     let (body_backup, headers_backup, pinned_backup) =
-      (can_follow.then(|| body.try_clone_replayable()).flatten(), can_follow.then(|| headers.clone()), can_follow.then(|| pinned_addrs.clone()).flatten());
-    let mut hop_init = hop_ctx.build_init(method.as_ref().to_owned(), headers, body, sig.cloned(), pinned_addrs);
+      (can_follow.then(|| hop_init.body.try_clone_replayable()).flatten(), can_follow.then(|| hop_init.headers.clone()), can_follow.then(|| hop_init.pinned_addrs.clone()).flatten());
     hop_ctx.apply_hop_routing(cur_url.as_ref(), &mut hop_init, None);
     let resp = self.shared.transport.fetch(cur_url.as_ref().clone(), hop_init).await?;
     if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
@@ -319,10 +314,10 @@ impl Http {
       let mut previous = Vec::new();
       return match Box::pin(resolve_redirect_hop(cur_url.as_ref(), &mut init, (rm, mr, 0), body_backup, resp, hop_ctx, &mut previous)).await? {
         RedirectStep::Follow(next_url, _) => Box::pin(self.run_fetch_hops(Cow::Owned(next_url), init, hop_ctx, 1, previous)).await,
-        RedirectStep::Return(resp) => hop_ctx.finalize(resp, init.method, cur_url, hop_ctx.max_body()),
+        RedirectStep::Return(resp) => hop_ctx.finalize(resp, init.method, cur_url, max_body),
       };
     }
-    hop_ctx.finalize(resp, method.into_owned(), cur_url, hop_ctx.max_body())
+    hop_ctx.finalize(resp, method.into_owned(), cur_url, max_body)
   }
   #[cold]
   async fn run_fetch_hops(&self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: HopCtx<'_>, mut hops: usize, mut previous: Vec<Url>) -> Result<HttpResponse, HttpError> {
@@ -414,6 +409,14 @@ macro_rules! forward_req {
     $(pub fn $f(mut self, v: $t) -> Self { self.req = self.req.$f(v); self })*
     $(pub fn $f2(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.req = self.req.$f2(k, v); self })*
     $($(#[$m])* pub fn $bf<T: Serialize + ?Sized>(mut self, v: &T) -> Self { match RequestBody::$bf(v) { Ok(b) => self.req.body = b, Err(e) => { self.build_err.get_or_insert(e); } } self })*
+    pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self { self.req = self.req.params(pairs); self }
+    pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.req = self.req.form_pairs(p); self }
+    pub fn try_clone(&self) -> Option<Self> { Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() }) }
+    fn with_err(mut self, msg: &str) -> Self { self.build_err.get_or_insert_with(|| HttpError::config_error(msg)); self }
+    pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self { if is_valid_http_field_value(tok.as_ref()) { self.header("authorization", format!("Bearer {}", tok.as_ref())) } else { self.with_err("invalid bearer token") } }
+    pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self { if u.as_ref().contains(':') { self.with_err("basic auth username must not contain ':'") } else { self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref))) } }
+    pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Self { match self.req.query(v) { Ok(r) => { self.req = r; self } Err(e) => { self.req = RequestConfig::default(); self.build_err.get_or_insert(e); self } } }
+    pub async fn send(mut self) -> Result<HttpResponse, HttpError> { self.build_err.take().map_or(Ok(()), Err)?; self.http.request_inner(&self.url, self.method, self.req).await }
   };
 }
 impl RequestBuilder<'_> {
@@ -430,37 +433,4 @@ impl RequestBuilder<'_> {
     two: [header, append_header, param];
     body_res: [#[cfg(feature = "json")] json, postcard, form]
   );
-  pub fn try_clone(&self) -> Option<Self> {
-    Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() })
-  }
-  pub fn bearer_auth(mut self, tok: impl AsRef<str>) -> Self {
-    if is_valid_http_field_value(tok.as_ref()) {
-      self.header("authorization", format!("Bearer {}", tok.as_ref()))
-    } else {
-      (self.build_err = self.build_err.or_else(|| Some(HttpError::config_error("invalid bearer token"))), self).1
-    }
-  }
-  pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self {
-    (self.req = self.req.params(pairs), self).1
-  }
-  pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
-    (self.req = self.req.form_pairs(p), self).1
-  }
-  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(mut self, u: U, p: Option<P>) -> Self {
-    if u.as_ref().contains(':') {
-      (self.build_err = self.build_err.or_else(|| Some(HttpError::config_error("basic auth username must not contain ':'"))), self).1
-    } else {
-      self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)))
-    }
-  }
-  pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Self {
-    match self.req.query(v) {
-      Ok(r) => (self.req = r, self).1,
-      Err(e) => ((self.req, _) = (RequestConfig::default(), self.build_err.get_or_insert(e)), self).1,
-    }
-  }
-  pub async fn send(mut self) -> Result<HttpResponse, HttpError> {
-    self.build_err.take().map_or(Ok(()), Err)?;
-    self.http.request_inner(&self.url, self.method, self.req).await
-  }
 }

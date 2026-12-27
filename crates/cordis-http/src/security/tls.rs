@@ -21,16 +21,13 @@ impl fmt::Debug for ClientIdentity {
     }
   }
 }
+macro_rules! client_id_ctors { ($($f:ident($($a:ident: $t:ty),*) => $b:expr),*) => { $(pub fn $f($($a: $t),*) -> Self { $b })* }; }
 impl ClientIdentity {
-  pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
-    Self::Pem { cert_chain_pem: c.into(), private_key_pem: k.into() }
-  }
-  pub fn from_pem_bundle(p: impl Into<Vec<u8>>) -> Self {
-    Self::PemBundle(p.into())
-  }
-  pub fn from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
-    Self::Der { cert_chain_der: c, private_key_der: k.into() }
-  }
+  client_id_ctors!(
+    from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) => Self::Pem { cert_chain_pem: c.into(), private_key_pem: k.into() },
+    from_pem_bundle(p: impl Into<Vec<u8>>) => Self::PemBundle(p.into()),
+    from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) => Self::Der { cert_chain_der: c, private_key_der: k.into() }
+  );
 }
 #[derive(Debug, Default)]
 struct DigestCache(std::sync::OnceLock<[u8; 32]>);
@@ -71,35 +68,26 @@ impl Default for HttpTlsConfig {
   }
 }
 macro_rules! tls_accessors {
-  (copy: [$($cf:ident: $ct:ty => $cw:ident),*]; opt: [$($of:ident: $ot:ty => $ow:ident),*]; slice: [$($sf:ident => $sw:ident),*]) => {
+  (copy: [$($cf:ident: $ct:ty => $cw:ident),*]; opt: [$($of:ident: $ot:ty => $ow:ident),*]; slice: [$($sf:ident => $sw:ident),*]; id: [$($iw:ident($($ia:ident: $it:ty),*) => $ic:ident),*]) => {
     $(pub fn $cf(&self) -> $ct { self.$cf } pub fn $cw(mut self, v: $ct) -> Self { self.$cf = v; self.cached_digest = DigestCache::default(); self })*
     $(pub fn $of(&self) -> Option<$ot> { self.$of } pub fn $ow(mut self, v: impl Into<Option<$ot>>) -> Self { self.$of = v.into(); self.cached_digest = DigestCache::default(); self })*
     $(pub fn $sf(&self) -> &[Vec<u8>] { &self.$sf } pub fn $sw(mut self, v: impl Into<Vec<u8>>) -> Self { self.$sf.push(v.into()); self.cached_digest = DigestCache::default(); self })*
+    $(pub fn $iw(self, $($ia: $it),*) -> Self { self.with_client_identity(ClientIdentity::$ic($($ia),*)) })*
   };
 }
 impl HttpTlsConfig {
+  default_new!();
   tls_accessors!(
     copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, session_cache_capacity: usize => with_session_cache_capacity];
     opt: [min_tls_version: TlsVersion => with_min_tls_version, max_tls_version: TlsVersion => with_max_tls_version];
-    slice: [custom_ca_certs_pem => with_custom_ca_pem, custom_ca_certs_der => with_custom_ca_der]
+    slice: [custom_ca_certs_pem => with_custom_ca_pem, custom_ca_certs_der => with_custom_ca_der];
+    id: [with_client_identity_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) => from_pem, with_client_identity_pem_bundle(p: impl Into<Vec<u8>>) => from_pem_bundle, with_client_identity_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) => from_der]
   );
-  pub fn new() -> Self {
-    Self::default()
-  }
   pub fn client_identity(&self) -> Option<&ClientIdentity> {
     self.client_identity.as_ref()
   }
   pub fn with_client_identity(mut self, id: ClientIdentity) -> Self {
     ((self.client_identity, self.cached_digest) = (Some(id), DigestCache::default()), self).1
-  }
-  pub fn with_client_identity_pem(self, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
-    self.with_client_identity(ClientIdentity::from_pem(c, k))
-  }
-  pub fn with_client_identity_pem_bundle(self, p: impl Into<Vec<u8>>) -> Self {
-    self.with_client_identity(ClientIdentity::from_pem_bundle(p))
-  }
-  pub fn with_client_identity_der(self, c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
-    self.with_client_identity(ClientIdentity::from_der(c, k))
   }
   pub(crate) fn validate_version_bounds(&self) -> Result<(), &'static str> {
     ensure!(!matches!((self.min_tls_version, self.max_tls_version), (Some(min), Some(max)) if min > max), "min_tls_version must not exceed max_tls_version");
@@ -128,15 +116,12 @@ mod native {
   static BUILDS: AtomicU64 = AtomicU64::new(0);
   static HITS: AtomicU64 = AtomicU64::new(0);
   static CACHE: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
-  pub fn validated_tls_cache_builds() -> u64 {
-    BUILDS.load(Ordering::Relaxed)
-  }
-  pub fn validated_tls_cache_hits() -> u64 {
-    HITS.load(Ordering::Relaxed)
-  }
-  pub fn validated_tls_cache_len() -> usize {
-    CACHE.lock().map_or(0, |g| g.len())
-  }
+  macro_rules! tls_cache_getters { ($($f:ident -> $t:ty : $b:expr),*) => { $(pub fn $f() -> $t { $b })* }; }
+  tls_cache_getters!(
+    validated_tls_cache_builds -> u64 : BUILDS.load(Ordering::Relaxed),
+    validated_tls_cache_hits -> u64 : HITS.load(Ordering::Relaxed),
+    validated_tls_cache_len -> usize : CACHE.lock().map_or(0, |g| g.len())
+  );
   pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> {
     cached_http_rustls_client_config_with_digest(tls).map(|(c, _)| c)
   }
@@ -150,14 +135,11 @@ mod native {
   pub fn pq_crypto_provider(require_pq_kex: bool) -> Arc<CryptoProvider> {
     static DEF: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
       let mut p = rustls::crypto::aws_lc_rs::default_provider();
-      p.kx_groups.sort_by_key(|g| g.name() != NamedGroup::X25519MLKEM768);
-      Arc::new(p)
+      (p.kx_groups.sort_by_key(|g| g.name() != NamedGroup::X25519MLKEM768), Arc::new(p)).1
     });
     static PQ: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
       let mut p = rustls::crypto::aws_lc_rs::default_provider();
-      p.cipher_suites.retain(|cs| matches!(cs, rustls::SupportedCipherSuite::Tls13(_)));
-      p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-      Arc::new(p)
+      (p.cipher_suites.retain(|cs| matches!(cs, rustls::SupportedCipherSuite::Tls13(_))), p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768], Arc::new(p)).2
     });
     Arc::clone(if require_pq_kex { &PQ } else { &DEF })
   }
@@ -178,11 +160,7 @@ mod native {
       (_, _, Some(TlsVersion::Tls12)) => &ALL[1..],
       _ => &ALL,
     };
-    static ROOTS: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
-      let mut r = RootCertStore::empty();
-      r.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-      Arc::new(r)
-    });
+    static ROOTS: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| Arc::new(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }));
     let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
     let roots = if tls.use_webpki_roots && tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty() {
       Arc::clone(&ROOTS)

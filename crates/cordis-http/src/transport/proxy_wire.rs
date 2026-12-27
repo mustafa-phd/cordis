@@ -128,9 +128,7 @@ impl FilterLayer for ProxyOriginPrefix {
             }
             ProxyWritePhase::ChunkSize => match httparse::parse_chunk_size(buf) {
               Ok(httparse::Status::Complete((n, sz))) => {
-                dst.extend_from_slice(&buf[..n]);
-                buf.drain(..n);
-                *phase = if sz == 0 { ProxyWritePhase::ChunkTrailers } else { ProxyWritePhase::Body { rem: sz, chunked: true } };
+                (dst.extend_from_slice(&buf[..n]), buf.drain(..n), *phase = if sz == 0 { ProxyWritePhase::ChunkTrailers } else { ProxyWritePhase::Body { rem: sz, chunked: true } }).0
               }
               Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => break,
               _ => return Err(inv("invalid HTTP chunk size")),
@@ -152,7 +150,9 @@ impl FilterLayer for ProxyOriginPrefix {
               ensure!(lf > 0 && buf[lf - 1] == b'\r', inv("invalid trailer line ending"));
               dst.extend_from_slice(&buf[..=lf]);
               buf.drain(..=lf);
-              (lf == 1).then(|| *phase = ProxyWritePhase::Head);
+              if lf == 1 {
+                *phase = ProxyWritePhase::Head;
+              }
             }
             ProxyWritePhase::Body { .. } => {}
           }

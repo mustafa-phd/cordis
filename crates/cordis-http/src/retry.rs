@@ -18,10 +18,8 @@ impl Default for RetryBudgetConfig {
   }
 }
 impl RetryBudgetConfig {
+  default_new!();
   value_setters!(ttl_ms: u64, min_retries_per_sec: u32, retry_ratio: f64);
-  pub fn new() -> Self {
-    Self::default()
-  }
   pub fn ttl(self, d: Duration) -> Self {
     self.ttl_ms(duration_to_ms(d))
   }
@@ -140,26 +138,29 @@ pub struct RetryConfig {
   #[serde(skip)]
   pub classifier: Option<RetryClassifier>,
 }
+macro_rules! retry_builders {
+  () => {
+    pub fn delay_duration(self, d: Duration) -> Self {
+      self.delay(duration_to_ms(d))
+    }
+    pub fn max_delay_duration(self, d: Duration) -> Self {
+      self.max_delay(duration_to_ms(d))
+    }
+    pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self {
+      (self.methods = Some(v.into_iter().map(Into::into).collect()), self).1
+    }
+    pub fn status_codes(mut self, v: impl IntoIterator<Item = u16>) -> Self {
+      (self.status_codes = Some(v.into_iter().collect()), self).1
+    }
+    pub fn classify(mut self, f: impl Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync + 'static) -> Self {
+      (self.classifier = Some(RetryClassifier::new(f)), self).1
+    }
+  };
+}
 impl RetryConfig {
+  default_new!();
   option_setters!(max_retries: u32, delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool, budget: RetryBudgetConfig);
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn delay_duration(self, d: Duration) -> Self {
-    self.delay(duration_to_ms(d))
-  }
-  pub fn max_delay_duration(self, d: Duration) -> Self {
-    self.max_delay(duration_to_ms(d))
-  }
-  pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    (self.methods = Some(v.into_iter().map(Into::into).collect()), self).1
-  }
-  pub fn status_codes(mut self, v: impl IntoIterator<Item = u16>) -> Self {
-    (self.status_codes = Some(v.into_iter().collect()), self).1
-  }
-  pub fn classify(mut self, f: impl Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync + 'static) -> Self {
-    (self.classifier = Some(RetryClassifier::new(f)), self).1
-  }
+  retry_builders!();
   pub fn merge(&self, ov: &Self) -> Self {
     macro_rules! ov { (copy: [$($f:ident),*]; clone: [$($c:ident),*]) => { Self { $($f: ov.$f.or(self.$f),)* $($c: ov.$c.as_ref().or(self.$c.as_ref()).cloned(),)* } }; }
     ov!(copy: [max_retries, delay, max_delay, backoff_factor, jitter, budget]; clone: [methods, status_codes, classifier])
@@ -312,7 +313,9 @@ fn next_jitter_u64() -> u64 {
       let mut h = cordis_integrity::Blake3Hasher::new();
       h.update(b"cordis-http:entropy:v1").update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
       #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-      std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).ok().map(|d| h.update(&d.as_nanos().to_le_bytes()));
+      if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH) {
+        h.update(&d.as_nanos().to_le_bytes());
+      }
       #[cfg(not(target_arch = "wasm32"))]
       h.update(&std::process::id().to_le_bytes());
       u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or([0; 8]))
