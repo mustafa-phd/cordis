@@ -28,14 +28,8 @@ consts! {
   const MAX_CACHED_SUB_SCOPES: usize = 1_024; pub const DEFAULT_MAX_READ_DIR_ENTRIES: usize = 10_000; const DEFAULT_MAX_OPEN_FS_WRITE_STREAMS: usize = 16;
   const FS_WRITE_CHANNEL_CAPACITY: usize = 4; const MAX_FS_WRITE_STREAM_MULTIPLIER: usize = 64; const DEFAULT_FS_WRITE_STREAM_TIMEOUT_MS: u64 = 30_000;
 }
-fn max_range_data_bytes(max_bytes: usize) -> usize {
-  // FsReadFileRangeResponse encodes as: varint(data.len()) + data + 1-byte eof bool.
-  bail_if!(max_bytes <= 2, 0);
-  let mut cap = max_bytes - 2;
-  while super::postcard_varint_len(cap).saturating_add(cap).saturating_add(1) > max_bytes {
-    cap = cap.saturating_sub(1);
-  }
-  cap
+methods! {
+  fn max_range_data_bytes(max_bytes: usize) -> usize => { bail_if!(max_bytes <= 2, 0); let mut cap = max_bytes - 2; while super::postcard_varint_len(cap).saturating_add(cap).saturating_add(1) > max_bytes { cap = cap.saturating_sub(1); } cap };
 }
 def_struct! {
   struct FsWriteStreamState { tx: Option<mpsc::Sender<FsResult<Vec<u8>>>>, task: Option<tokio::task::JoinHandle<Result<(), String>>>, bytes_written: usize, max_total_bytes: usize, }
@@ -47,12 +41,26 @@ def_struct! {
 }
 impl FsWriteStreamHandle {
   methods! { fn cancel(&self) => { drop(lock(&self.cancel_tx).take()); when!(let Ok(mut guard) = self.state.try_lock() => drop(guard.tx.take())); self.abort_handle.abort(); }; }
-  async fn close_and_take_task(&self, mark_finished: bool) -> Option<tokio::task::JoinHandle<Result<(), String>>> {
-    let mut state = self.state.lock().await;
-    when!(mark_finished => self.finished.store(true, Ordering::Release));
-    drop(lock(&self.cancel_tx).take());
-    drop(state.tx.take());
-    state.task.take()
+  async fn finish_task(&self, mark_finished: bool) -> Option<Result<Result<(), String>, Option<tokio::task::JoinError>>> {
+    let task = {
+      let mut state = self.state.lock().await;
+      when!(mark_finished => self.finished.store(true, Ordering::Release));
+      drop(lock(&self.cancel_tx).take());
+      drop(state.tx.take());
+      state.task.take()?
+    };
+    let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
+    match tokio::time::timeout_at(self.deadline, task).await {
+      Ok(Ok(res)) => {
+        abort_guard.disarm();
+        Some(Ok(res))
+      }
+      Ok(Err(e)) => {
+        abort_guard.disarm();
+        Some(Err(Some(e)))
+      }
+      Err(_) => Some(Err(None)),
+    }
   }
 }
 impl Drop for FsWriteStreamHandle {
@@ -91,16 +99,17 @@ methods! {
     when!(trailing_slash && !out.ends_with('/') => out.push('/'));
     Url::parse(&out).map_err(|e| format!("failed to construct canonical target url: {e}"))
   };
+  fn verify_child_path_confined(canon_parent: &Path, child_path: &Path) -> Result<Option<PathBuf>, ConfineError> => { let (_, missing) = walk_confined_path(canon_parent, child_path)?; if missing.is_empty() { canonicalize_under_canon_root(canon_parent, child_path, true).map(Some) } else { Ok(None) } };
+  fn resolve_write_path_confined(canon_root: &Path, target_path: &Path) -> Result<PathBuf, ConfineError> => { let (deepest, tail) = walk_confined_path(canon_root, target_path)?; let mut canon = canonicalize_under_canon_root(canon_root, &deepest, true)?; canon.extend(tail); Ok(canon) };
 }
 fn fail_write_stream<T>(
   mut state: tokio::sync::MutexGuard<'_, FsWriteStreamState>, registry: &Arc<Mutex<FsWriteStreamRegistry>>, handle: &FsWriteStreamHandle, id: u64, msg: String,
 ) -> Result<T, String> {
   drop(state.tx.take());
   drop(state);
-  if let Some(entry) = lock(registry).streams.remove(id) {
-    entry.into_value_and_detach().cancel();
-  } else {
-    handle.cancel();
+  match lock(registry).streams.remove(id) {
+    Some(entry) => entry.into_value_and_detach().cancel(),
+    None => handle.cancel(),
   }
   Err(msg)
 }
@@ -118,9 +127,7 @@ fn canonicalize_file_root_sync(root_url: &Url) -> Result<(Url, Option<Url>), Was
     let_or!(Some(par) = cur.parent() => break);
     cur = par;
     if let Ok(mut canon) = std::fs::canonicalize(cur) {
-      for seg in missing.into_iter().rev() {
-        canon.push(seg);
-      }
+      canon.extend(missing.into_iter().rev());
       when!(let Ok(url) = Url::from_directory_path(&canon) => return Ok((url, None)));
       break;
     }
@@ -136,10 +143,7 @@ fn walk_confined_path(canon_root: &Path, target_path: &Path) -> Result<(PathBuf,
       std::path::Component::Normal(s) => s,
       _ => return Err(ConfineError::Escapes),
     };
-    if !missing_tail.is_empty() {
-      missing_tail.push(seg.to_os_string());
-      continue;
-    }
+    when!(!missing_tail.is_empty() => { missing_tail.push(seg.to_os_string()); continue; });
     cur.push(seg);
     match std::fs::symlink_metadata(&cur) {
       Ok(meta) => {
@@ -151,18 +155,6 @@ fn walk_confined_path(canon_root: &Path, target_path: &Path) -> Result<(PathBuf,
     }
   }
   Ok((deepest_existing, missing_tail))
-}
-fn verify_child_path_confined(canon_parent: &Path, child_path: &Path) -> Result<Option<PathBuf>, ConfineError> {
-  let (_, missing) = walk_confined_path(canon_parent, child_path)?;
-  if missing.is_empty() { canonicalize_under_canon_root(canon_parent, child_path, true).map(Some) } else { Ok(None) }
-}
-fn resolve_write_path_confined(canon_root: &Path, target_path: &Path) -> Result<PathBuf, ConfineError> {
-  let (deepest_existing, missing_tail) = walk_confined_path(canon_root, target_path)?;
-  let mut canon = canonicalize_under_canon_root(canon_root, &deepest_existing, true)?;
-  for seg in missing_tail {
-    canon.push(seg);
-  }
-  Ok(canon)
 }
 def_struct! { #[derive(Clone)] pub struct WasmFsScope { fs: Fs, root_url: Url, canonical_root: Arc<OnceCell<Url>>, parent_boundary: Option<Arc<Url>>, } }
 impl WasmFsScope {
@@ -463,24 +455,17 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "write_stream_finish" (req: FsWriteStreamFinishRequest) -> {
           let handle = take_write_stream(&write_streams, req.stream_id, &caller).ok_or_else(|| format!("fs write stream {} not found", req.stream_id))?;
-          let task = handle.close_and_take_task(true).await.ok_or_else(|| format!("fs write stream {} already finished", req.stream_id))?;
-          let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
-          let res = tokio::time::timeout_at(handle.deadline, task)
-            .await
-            .map_err(|_| format!("fs write stream {} finish timed out after {}ms", req.stream_id, handle.timeout_ms))?
-            .map_err(|e| format!("fs write stream task failed: {e}"))?;
-          abort_guard.disarm();
-          res
+          match handle.finish_task(true).await {
+            None => Err(format!("fs write stream {} already finished", req.stream_id)),
+            Some(Ok(res)) => res,
+            Some(Err(Some(e))) => Err(format!("fs write stream task failed: {e}")),
+            Some(Err(None)) => Err(format!("fs write stream {} finish timed out after {}ms", req.stream_id, handle.timeout_ms)),
+          }
         },
         "write_stream_abort" (req: FsWriteStreamAbortRequest) -> {
           let handle = take_write_stream(&write_streams, req.stream_id, &caller);
           let aborted = handle.is_some();
-          if let Some(handle) = handle
-            && let Some(task) = handle.close_and_take_task(false).await
-          {
-            let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
-            when!(tokio::time::timeout_at(handle.deadline, task).await.is_ok() => abort_guard.disarm());
-          }
+          when!(let Some(handle) = handle => { let _ = handle.finish_task(false).await; });
           Ok::<_, String>(FsWriteStreamAbortResponse { aborted })
         },
         "stat" (req: FsStatRequest) -> {

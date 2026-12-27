@@ -38,110 +38,47 @@ impl PluginResourceRegistry {
     pub(super) fn alloc_slot_id(&self) -> u64 => self.next_slot_id.fetch_add(1, Ordering::Relaxed);
     pub(super) fn check_capacity(closed: bool, len: usize, max: usize, kind: &str) -> Result<(), String> => if closed { Err("plugin resource registry is closed".into()) } else if len >= max { Err(format!("{kind} limit exceeded: max {max} {kind}s allowed")) } else { Ok(()) };
     pub(super) fn close(&self) => { self.service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release); lock(&self.inner).closed = true; };
-  }
-  #[cold]
-  fn register_service_listener_slow(&self, ctx: &Context) {
-    let mut g = lock(&self.inner);
-    bail_if!(g.closed || self.service_listener_init.load(Ordering::Relaxed));
-    let ep = Arc::clone(&self.service_epoch);
-    let listener = ctx
-      .on_service(move |_| {
-        let _ = ep.try_update(Ordering::Release, Ordering::Acquire, |c| {
-          if c == UNCACHED_SERVICE_EPOCH {
-            None
-          } else if c >= UNCACHED_SERVICE_EPOCH - 1 {
-            Some(UNCACHED_SERVICE_EPOCH)
-          } else {
-            Some(c + 1)
-          }
-        });
-        Ok(())
-      })
-      .ok();
-    if listener.is_none() {
-      self.service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
-    } else {
-      g.service_listener = listener;
-    }
-    self.service_listener_init.store(true, Ordering::Release);
-  }
-  pub(super) fn subscribe(&self, slot_id: u64, root: &Context, topic: String, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
-    {
+    #[cold] fn register_service_listener_slow(&self, ctx: &Context) => {
       let mut g = lock(&self.inner);
-      if !g.closed
-        && let Some(entry) = g.subs_by_topic.get_mut(&topic)
-      {
-        entry.seen_slots.insert(slot_id);
-        return Ok(());
-      }
-      Self::check_capacity(g.closed, g.subs_by_topic.len(), self.max_subscriptions, "subscription")?;
-    }
-    let wire = Wire::for_context(root)?;
-    wire.subscribe(root, self.fiber_id, &topic, event_tx, observer)?;
-    let mut g = lock(&self.inner);
-    if !g.closed
-      && let Some(entry) = g.subs_by_topic.get_mut(&topic)
-    {
-      entry.seen_slots.insert(slot_id);
-      drop(g);
-      wire.unsubscribe(self.fiber_id, &topic);
-      return Ok(());
-    }
-    if let Err(err) = Self::check_capacity(g.closed, g.subs_by_topic.len(), self.max_subscriptions, "subscription") {
-      drop(g);
-      wire.unsubscribe(self.fiber_id, &topic);
-      return Err(err);
-    }
-    g.subs_by_topic.insert(topic.clone(), FiberSubEntry { topic, wire, seen_slots: HashSet::from([slot_id]) });
-    Ok(())
-  }
-  pub(super) fn provide(&self, ctx: &Context, service: String, rpc: Arc<WasmRpcService>) -> Result<(), String> {
-    {
-      let g = lock(&self.inner);
-      bail_if!(g.closed, Err("plugin resource registry is closed".into()));
-      bail_if!(g.provided_services.contains_key(&service), Ok(()));
-    }
-    let _provide_guard = lock(&self.provide_lock);
-    {
-      let g = lock(&self.inner);
-      bail_if!(!g.closed && g.provided_services.contains_key(&service), Ok(()));
-      Self::check_capacity(g.closed, g.provided_services.len(), self.max_provided_services, "provided service")?;
-    }
-    let (wire, ctx_disposable) = (Wire::for_context(ctx)?, ctx.provide_named(&service, Arc::clone(&rpc)).map_err(|e| format!("service \"{service}\" is already registered: {e}"))?);
-    if let Err(err) = wire.try_serve(self.fiber_id, service.clone(), rpc) {
-      let _ = ctx_disposable.dispose_sync();
-      return Err(err);
-    }
-    let mut g = lock(&self.inner);
-    if !g.closed && g.provided_services.contains_key(&service) {
-      drop(g);
-      let _ = ctx_disposable.dispose_sync();
-      return Ok(());
-    }
-    if let Err(err) = Self::check_capacity(g.closed, g.provided_services.len(), self.max_provided_services, "provided service") {
-      drop(g);
-      wire.unserve_owned(self.fiber_id, &service);
-      let _ = ctx_disposable.dispose_sync();
-      return Err(err);
-    }
-    g.provided_services.insert(service.clone(), FiberServiceEntry { name: service, wire, ctx_disposable });
-    Ok(())
-  }
-  pub(super) fn drain_all(&self) {
-    self.service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
-    let (subs, svcs, listener) = {
-      let mut g = lock(&self.inner);
-      g.closed = true;
-      (g.subs_by_topic.drain().map(|(_, v)| v).collect::<Vec<_>>(), g.provided_services.drain().map(|(_, v)| v).collect::<Vec<_>>(), g.service_listener.take())
+      bail_if!(g.closed || self.service_listener_init.load(Ordering::Relaxed));
+      let ep = Arc::clone(&self.service_epoch);
+      let listener = ctx.on_service(move |_| { let _ = ep.try_update(Ordering::Release, Ordering::Acquire, |c| (c != UNCACHED_SERVICE_EPOCH).then(|| if c >= UNCACHED_SERVICE_EPOCH - 1 { UNCACHED_SERVICE_EPOCH } else { c + 1 })); Ok(()) }).ok();
+      if listener.is_none() { self.service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release); } else { g.service_listener = listener; }
+      self.service_listener_init.store(true, Ordering::Release);
     };
-    when!(let Some(l) = listener => drop(l.dispose_sync()));
-    for sub in subs {
-      sub.wire.unsubscribe(self.fiber_id, &sub.topic);
-    }
-    for svc in svcs {
-      svc.wire.unserve_owned(self.fiber_id, &svc.name);
-      let _ = svc.ctx_disposable.dispose_sync();
-    }
+    pub(super) fn subscribe(&self, slot_id: u64, root: &Context, topic: String, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> => {
+      {
+        let mut g = lock(&self.inner);
+        when!(!g.closed => when!(let Some(entry) = g.subs_by_topic.get_mut(&topic) => { entry.seen_slots.insert(slot_id); return Ok(()); }));
+        Self::check_capacity(g.closed, g.subs_by_topic.len(), self.max_subscriptions, "subscription")?;
+      }
+      let wire = Wire::for_context(root)?;
+      wire.subscribe(root, self.fiber_id, &topic, event_tx, observer)?;
+      let mut g = lock(&self.inner);
+      when!(!g.closed => when!(let Some(entry) = g.subs_by_topic.get_mut(&topic) => { entry.seen_slots.insert(slot_id); drop(g); wire.unsubscribe(self.fiber_id, &topic); return Ok(()); }));
+      when!(let Err(err) = Self::check_capacity(g.closed, g.subs_by_topic.len(), self.max_subscriptions, "subscription") => { drop(g); wire.unsubscribe(self.fiber_id, &topic); return Err(err); });
+      g.subs_by_topic.insert(topic.clone(), FiberSubEntry { topic, wire, seen_slots: HashSet::from([slot_id]) });
+      Ok(())
+    };
+    pub(super) fn provide(&self, ctx: &Context, service: String, rpc: Arc<WasmRpcService>) -> Result<(), String> => {
+      { let g = lock(&self.inner); bail_if!(g.closed, Err("plugin resource registry is closed".into())); bail_if!(g.provided_services.contains_key(&service), Ok(())); }
+      let _provide_guard = lock(&self.provide_lock);
+      { let g = lock(&self.inner); bail_if!(!g.closed && g.provided_services.contains_key(&service), Ok(())); Self::check_capacity(g.closed, g.provided_services.len(), self.max_provided_services, "provided service")?; }
+      let (wire, ctx_disposable) = (Wire::for_context(ctx)?, ctx.provide_named(&service, Arc::clone(&rpc)).map_err(|e| format!("service \"{service}\" is already registered: {e}"))?);
+      when!(let Err(err) = wire.try_serve(self.fiber_id, service.clone(), rpc) => { let _ = ctx_disposable.dispose_sync(); return Err(err); });
+      let mut g = lock(&self.inner);
+      when!(!g.closed && g.provided_services.contains_key(&service) => { drop(g); let _ = ctx_disposable.dispose_sync(); return Ok(()); });
+      when!(let Err(err) = Self::check_capacity(g.closed, g.provided_services.len(), self.max_provided_services, "provided service") => { drop(g); wire.unserve_owned(self.fiber_id, &service); let _ = ctx_disposable.dispose_sync(); return Err(err); });
+      g.provided_services.insert(service.clone(), FiberServiceEntry { name: service, wire, ctx_disposable });
+      Ok(())
+    };
+    pub(super) fn drain_all(&self) => {
+      self.service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
+      let (subs, svcs, listener) = { let mut g = lock(&self.inner); g.closed = true; (g.subs_by_topic.drain().map(|(_, v)| v).collect::<Vec<_>>(), g.provided_services.drain().map(|(_, v)| v).collect::<Vec<_>>(), g.service_listener.take()) };
+      when!(let Some(l) = listener => drop(l.dispose_sync()));
+      for sub in subs { sub.wire.unsubscribe(self.fiber_id, &sub.topic); }
+      for svc in svcs { svc.wire.unserve_owned(self.fiber_id, &svc.name); let _ = svc.ctx_disposable.dispose_sync(); }
+    };
   }
 }
 impl Drop for PluginResourceRegistry {
@@ -211,22 +148,10 @@ impl WasmRpcCallerContext {
 }
 macro_rules! caller_cap_setters {
   ($($fn:ident => $field:ident);+ $(;)?) => {
-    impl WasmRpcCallerContext {
-      $(
-        pub fn $fn(mut self, v: Arc<HashSet<String>>) -> Self {
-          Arc::make_mut(self.capabilities.get_or_insert_with(|| Arc::new(WasmCapabilitySet::deny_all()))).$field = CapStringSet::from_arc(v);
-          self
-        }
-      )+
-    }
+    impl WasmRpcCallerContext { $(pub fn $fn(mut self, v: Arc<HashSet<String>>) -> Self { Arc::make_mut(self.capabilities.get_or_insert_with(|| Arc::new(WasmCapabilitySet::deny_all()))).$field = CapStringSet::from_arc(v); self })+ }
   };
 }
-caller_cap_setters! {
-  with_allowed_inject => allowed_inject;
-  with_allowed_env => allowed_env;
-  with_allowed_kv_stores => allowed_kv_stores;
-  with_allowed_variables => allowed_variables;
-}
+caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; }
 macro_rules! caller_limit_getters {
   ($($field:ident: $ty:ty),+ $(,)?) => {
     impl WasmRpcCallerContext { $(pub fn $field(&self) -> $ty { self.limits.$field })+ }

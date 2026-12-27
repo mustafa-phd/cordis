@@ -122,8 +122,7 @@ impl WasmHttpBridge {
         Ok(None)
       })
     });
-    let opts = if max_body_bytes > 0 { RouteOptions::default().with_body_limit(BodyLimit::Bytes(max_body_bytes)) } else { RouteOptions::default() };
-    self.server.register_route(ctx, method, path.into(), middleware, opts)
+    self.server.register_route(ctx, method, path.into(), middleware, route_opts(max_body_bytes))
   }
 }
 #[cfg(feature = "wasi-http")]
@@ -142,12 +141,16 @@ pub async fn handle_wasi_http_server_request(handle: &WasmPluginHandle, req: &co
   handle_wasi_http_server_request_inner(handle, req, res, max_body_bytes, false).await
 }
 #[cfg(feature = "wasi-http")]
+fn for_each_valid_wasi_field(entries: Vec<(String, Vec<u8>)>, is_forbidden: fn(&str) -> bool, mut f: impl FnMut(String, String)) {
+  for (k, v) in entries {
+    when!(is_forbidden(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) => continue);
+    when!(let Ok(v_str) = String::from_utf8(v) => f(k, v_str));
+  }
+}
+#[cfg(feature = "wasi-http")]
 fn build_wasi_trailers(entries: Vec<(String, Vec<u8>)>) -> cordis_server::Headers {
   let mut hdrs = cordis_server::Headers::new();
-  for (k, v) in entries {
-    when!(crate::wire::services::http::is_forbidden_http_trailer(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) => continue);
-    when!(let Ok(v_str) = String::from_utf8(v) => hdrs.append(k, v_str));
-  }
+  for_each_valid_wasi_field(entries, crate::wire::services::http::is_forbidden_http_trailer, |k, v| hdrs.append(k, v));
   hdrs
 }
 #[cfg(feature = "wasi-http")]
@@ -176,15 +179,14 @@ async fn handle_wasi_http_server_request_inner(
   };
   let resp = match handle.handle_wasi_http_request_streaming(incoming).await {
     Ok(resp) => resp,
-    Err(err) if err.is_payload_too_large() || inbound_server_overflow.load(Ordering::Acquire) => return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into()),
+    Err(err) if err.is_payload_too_large() || inbound_server_overflow.load(Ordering::Acquire) => return Err(payload_too_large()),
     Err(_) => return Err(HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into()),
   };
   let mut trailers_rx = resp.take_trailers_receiver();
   res.status(resp.status);
-  for (k, v) in resp.headers {
-    when!(crate::wire::services::http::is_forbidden_http_header(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) => continue);
-    when!(let Ok(v_str) = String::from_utf8(v) => res.append_header(k, v_str));
-  }
+  for_each_valid_wasi_field(resp.headers, crate::wire::services::http::is_forbidden_http_header, |k, v| {
+    res.append_header(k, v);
+  });
   let map_body = |b: cordis_http::BoxByteStream| -> BoxByteStream { Box::pin(b.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))) };
   match trailers_rx.try_recv() {
     Ok(Ok(None)) | Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
@@ -257,6 +259,8 @@ impl Drop for InboundStreamState {
   }
 }
 methods! {
+  fn payload_too_large() -> ServerError => HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into();
+  fn route_opts(body_limit: usize) -> RouteOptions => if body_limit > 0 { RouteOptions::default().with_body_limit(BodyLimit::Bytes(body_limit)) } else { RouteOptions::default() };
   fn is_stale_ctx(ctx: Option<&Context>) -> bool => ctx.is_some_and(|c| matches!(c.fiber().state(), FiberState::Disposed | FiberState::Unloading | FiberState::Failed));
   fn close_inbound_stream(registry: &Arc<Mutex<RegistryInner>>, id: u64) => { let entry = lock(registry).inbound_streams.remove(id); when!(let Some(entry) = entry => drop(entry.into_value_and_detach())); };
   fn close_inbound_state(state: tokio::sync::MutexGuard<'_, InboundRequestStreamState>, registry: &Arc<Mutex<RegistryInner>>, id: u64) => {
@@ -399,18 +403,8 @@ impl ServerRouteRegistry {
           params: &'a std::collections::BTreeMap<String, String>,
           body: B,
         }
-        macro_rules! make_envelope {
-          ($body:expr) => {
-            BorrowedHttpRequestEnvelope {
-              method: req.method(),
-              url: req.url(),
-              path: req.path(),
-              query: req.query(),
-              headers: req.headers().iter().collect(),
-              params: &req.params().named,
-              body: $body,
-            }
-          };
+        fn make_envelope<'a, B>(req: &'a cordis_server::Request, body: B) -> BorrowedHttpRequestEnvelope<'a, B> {
+          BorrowedHttpRequestEnvelope { method: req.method(), url: req.url(), path: req.path(), query: req.query(), headers: req.headers().iter().collect(), params: &req.params().named, body }
         }
         let make_target = |guard| RouteDispatchTarget { handle, res: &res, event_name: &ev, outbound_streaming: mode.is_outbound_streaming(), max_payload_bytes, guard };
         if mode.is_inbound_streaming() {
@@ -435,23 +429,18 @@ impl ServerRouteRegistry {
             g.inbound_streams.insert(id, owner_id, Arc::clone(&stream_handle));
             (id, stream_handle)
           };
-          let (guard, envelope) = (Some(InboundRequestGuard { registry: Arc::clone(&reg), stream_id }), make_envelope!(stream_id));
-          dispatch_route_envelope(make_target(guard), &envelope, |e| {
-            if stream_handle.overflowed.load(Ordering::Acquire) { HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into() } else { ServerError::internal(e.to_string()) }
-          })
-          .await?;
+          let (guard, envelope) = (Some(InboundRequestGuard { registry: Arc::clone(&reg), stream_id }), make_envelope(&req, stream_id));
+          dispatch_route_envelope(make_target(guard), &envelope, |e| if stream_handle.overflowed.load(Ordering::Acquire) { payload_too_large() } else { ServerError::internal(e.to_string()) }).await?;
         } else {
           let body = req.bytes().await?;
-          bail_if!(body.len() > max_payload_bytes, Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into()));
-          let envelope = make_envelope!(body.as_slice());
-          dispatch_route_envelope(make_target(None), &envelope, |e| ServerError::internal(e.to_string())).await?;
+          bail_if!(body.len() > max_payload_bytes, Err(payload_too_large()));
+          dispatch_route_envelope(make_target(None), &make_envelope(&req, body.as_slice()), |e| ServerError::internal(e.to_string())).await?;
         }
         Ok(None)
       })
     });
     let body_limit = if mode.is_inbound_streaming() { max_inbound_bytes } else { max_payload_bytes };
-    let opts = if body_limit > 0 { RouteOptions::default().with_body_limit(BodyLimit::Bytes(body_limit)) } else { RouteOptions::default() };
-    let route = bridge.server().register_route(ctx, &spec.method, spec.path.clone(), middleware, opts).map_err(|e| e.to_string())?;
+    let route = bridge.server().register_route(ctx, &spec.method, spec.path.clone(), middleware, route_opts(body_limit)).map_err(|e| e.to_string())?;
     Ok(Some(route))
   }
   fn install_live_route(&self, bridge_id: u64, route_id: u64, live: Arc<HttpRoute>) {
@@ -605,18 +594,13 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             |cap| format!("HTTP request body stream {} exceeds maximum cumulative inbound size ({cap} bytes)", req.stream_id)
           )
           .await;
-          if let super::StreamReadOutcome::Chunk(out) = outcome {
-            return Ok(out);
-          }
+          when!(let super::StreamReadOutcome::Chunk(out) = outcome => return Ok(out));
           close_inbound_state(state, &registry.inner, req.stream_id);
           match outcome {
-            super::StreamReadOutcome::Chunk(_) => Ok(Vec::new()),
+            super::StreamReadOutcome::Chunk(out) => Ok(out),
             super::StreamReadOutcome::Eof => encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes),
             super::StreamReadOutcome::Timeout => Err(format!("HTTP request body stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
-            super::StreamReadOutcome::Overflow(msg) => {
-              handle.overflowed.store(true, Ordering::Release);
-              Err(msg)
-            }
+            super::StreamReadOutcome::Overflow(msg) => { handle.overflowed.store(true, Ordering::Release); Err(msg) }
             super::StreamReadOutcome::StreamErr(err) => {
               when!(matches!(err, ServerError::Http(ref h) if h.status == 413) => handle.overflowed.store(true, Ordering::Release));
               Err(err.to_string())

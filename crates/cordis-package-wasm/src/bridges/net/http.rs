@@ -102,17 +102,11 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
         "request" (req: HttpRpcRequest) => {
           let (cfg, timeout_ms, max_bytes) = prepare_buffered_request(&req.url, req.method, req.headers, req.body, req.timeout_ms, &policy, &caller)?;
           let (_quota, cfg) = (acquire_http_quota(&registry, caller.owner_id(), caller.max_open_http_streams())?, cfg.max_body_bytes(max_bytes.max(1)));
-          let map_http_err = |e: HttpError| {
-            let msg = e.to_string();
-            if msg.contains("max_body_bytes") { format!("HTTP response body exceeds maximum allowed ({max_bytes} bytes): {msg}") } else { msg }
-          };
+          let map_http_err = |e: HttpError| { let msg = e.to_string(); if msg.contains("max_body_bytes") { format!("HTTP response body exceeds maximum allowed ({max_bytes} bytes): {msg}") } else { msg } };
           let (status, headers, body) = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let resp = http.request(&req.url, cfg).await.map_err(map_http_err)?;
-            let (status, headers, body) = (resp.status, extract_response_headers(&resp), resp.bytes().await.map_err(map_http_err)?.to_vec());
-            Ok::<_, String>((status, headers, body))
-          })
-          .await
-          .map_err(|_| format!("HTTP request timed out after {timeout_ms}ms"))??;
+            Ok::<_, String>((resp.status, extract_response_headers(&resp), resp.bytes().await.map_err(map_http_err)?.to_vec()))
+          }).await.map_err(|_| format!("HTTP request timed out after {timeout_ms}ms"))??;
           bail_if!(body.len() > max_bytes, Err(format!("HTTP response body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", body.len())));
           encode_rpc_bounded(&HttpRpcResponse { status, headers, body }, caller_max_bytes)
         },
@@ -120,58 +114,26 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           let (cfg, timeout_ms, _) = prepare_buffered_request(&req.url, req.method, req.headers, req.body, req.timeout_ms, &policy, &caller)?;
           let (reservation, deadline) = (acquire_http_quota(&registry, caller.owner_id(), caller.max_open_http_streams())?, Instant::now() + Duration::from_millis(timeout_ms));
           let resp = tokio::time::timeout_at(deadline, http.request(&req.url, cfg)).await.map_err(|_| format!("HTTP stream open timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())?;
-          let (status, headers, cancel_body, stream) = (resp.status, extract_response_headers(&resp), resp.body.clone(), resp.stream());
-          let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
-          let encoded = match encode_rpc_bounded(&HttpStreamOpenResponse { stream_id, status, headers }, caller_max_bytes) {
-            Ok(encoded) => encoded,
-            Err(err) => {
-              cancel_body.cancel();
-              drop(stream);
-              drop(reservation);
-              return Err(err);
-            }
-          };
+          let (status, headers, cancel_body, stream, stream_id) = (resp.status, extract_response_headers(&resp), resp.body.clone(), resp.stream(), next_id.fetch_add(1, Ordering::Relaxed));
+          let encoded = encode_rpc_bounded(&HttpStreamOpenResponse { stream_id, status, headers }, caller_max_bytes).inspect_err(|_| { cancel_body.cancel(); })?;
           let max_download_bytes = caller_max_bytes.saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
-          commit_http_stream(
-            reservation,
-            stream_id,
-            &caller,
-            timeout_ms,
-            deadline,
-            CancelHandle::Download(cancel_body),
-            StreamState::Download { stream, pending: Vec::new(), pending_offset: 0, bytes_read: 0, max_download_bytes }
-          )?;
+          commit_http_stream(reservation, stream_id, &caller, timeout_ms, deadline, CancelHandle::Download(cancel_body), StreamState::Download { stream, pending: Vec::new(), pending_offset: 0, bytes_read: 0, max_download_bytes })?;
           Ok(encoded)
         },
         "stream_read" (req: HttpStreamReadRequest) => {
           let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
           let limit = super::compute_stream_chunk_limit(caller_max_bytes, req.max_bytes);
           let mut state = handle.state.lock().await;
-          let StreamState::Download { stream, pending, pending_offset, bytes_read, max_download_bytes } = &mut *state else {
-            return Err(format!("HTTP stream {} is not in readable download state", req.stream_id));
-          };
-          let outcome = super::read_bounded_stream_chunk(
-            stream,
-            super::StreamReadBuffer { pending, offset: pending_offset, bytes_read },
-            super::StreamReadLimits { max_total_bytes: *max_download_bytes, chunk_limit: limit, max_rpc_bytes: caller_max_bytes, deadline: handle.deadline },
-            |cap| format!("HTTP download stream {} exceeds maximum cumulative download size ({cap} bytes)", req.stream_id)
-          )
-          .await;
-          match outcome {
+          let_or!(StreamState::Download { stream, pending, pending_offset, bytes_read, max_download_bytes } = &mut *state => return Err(format!("HTTP stream {} is not in readable download state", req.stream_id)));
+          match super::read_bounded_stream_chunk(stream, super::StreamReadBuffer { pending, offset: pending_offset, bytes_read }, super::StreamReadLimits { max_total_bytes: *max_download_bytes, chunk_limit: limit, max_rpc_bytes: caller_max_bytes, deadline: handle.deadline }, |cap| format!("HTTP download stream {} exceeds maximum cumulative download size ({cap} bytes)", req.stream_id)).await {
             super::StreamReadOutcome::Chunk(out) => Ok(out),
-            super::StreamReadOutcome::Eof => {
-              close_stream_state(state, &registry, req.stream_id);
-              encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, caller_max_bytes)
-            }
+            super::StreamReadOutcome::Eof => { close_stream_state(state, &registry, req.stream_id); encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, caller_max_bytes) }
             super::StreamReadOutcome::Timeout => fail_stream(state, &registry, req.stream_id, format!("HTTP stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
             super::StreamReadOutcome::Overflow(msg) | super::StreamReadOutcome::EncodeErr(msg) => fail_stream(state, &registry, req.stream_id, msg),
             super::StreamReadOutcome::StreamErr(err) => fail_stream(state, &registry, req.stream_id, err.to_string()),
           }
         },
-        "stream_close" (req: HttpStreamCloseRequest) -> {
-          let closed = super::super::remove_owned_entry(&registry, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| h.cancel());
-          Ok::<_, String>(HttpStreamCloseResponse { closed })
-        },
+        "stream_close" (req: HttpStreamCloseRequest) -> Ok::<_, String>(HttpStreamCloseResponse { closed: super::super::remove_owned_entry(&registry, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| h.cancel()) }),
         "stream_request_open" (req: HttpStreamRequestOpenRequest) => {
           let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
           let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?;
@@ -180,29 +142,10 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           let (tx, rx) = mpsc::channel::<Result<Bytes, HttpError>>(UPLOAD_CHANNEL_CAPACITY);
           cfg.body = RequestBody::stream(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }), None);
           let url = req.url;
-          let response_task = tokio::spawn(async move {
-            tokio::time::timeout_at(deadline, http.request(&url, cfg)).await.map_err(|_| format!("HTTP upload stream timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())
-          });
+          let response_task = tokio::spawn(async move { tokio::time::timeout_at(deadline, http.request(&url, cfg)).await.map_err(|_| format!("HTTP upload stream timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string()) });
           let (abort_handle, stream_id) = (response_task.abort_handle(), next_id.fetch_add(1, Ordering::Relaxed));
-          let encoded = match encode_rpc_bounded(&HttpStreamRequestOpenResponse { stream_id }, caller_max_bytes) {
-            Ok(encoded) => encoded,
-            Err(err) => {
-              abort_handle.abort();
-              drop(response_task);
-              drop(tx);
-              drop(reservation);
-              return Err(err);
-            }
-          };
-          commit_http_stream(
-            reservation,
-            stream_id,
-            &caller,
-            timeout_ms,
-            deadline,
-            CancelHandle::Upload(abort_handle),
-            StreamState::Upload { tx: Some(tx), response_task: Some(response_task), bytes_written: 0, max_upload_bytes }
-          )?;
+          let encoded = encode_rpc_bounded(&HttpStreamRequestOpenResponse { stream_id }, caller_max_bytes).inspect_err(|_| { abort_handle.abort(); })?;
+          commit_http_stream(reservation, stream_id, &caller, timeout_ms, deadline, CancelHandle::Upload(abort_handle), StreamState::Upload { tx: Some(tx), response_task: Some(response_task), bytes_written: 0, max_upload_bytes })?;
           Ok(encoded)
         },
         "stream_write" (req: HttpStreamWriteRequest) => {
@@ -222,48 +165,20 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
           let mut state = handle.state.lock().await;
           let task = match &mut *state {
-            StreamState::Upload { tx, response_task, .. } => {
-              tx.take();
-              response_task.take().ok_or_else(|| format!("HTTP upload stream {} already finished", req.stream_id))?
-            }
+            StreamState::Upload { tx, response_task, .. } => { tx.take(); response_task.take().ok_or_else(|| format!("HTTP upload stream {} already finished", req.stream_id))? }
             _ => return Err(format!("HTTP stream {} is not an active upload stream", req.stream_id)),
           };
           let mut finish_guard = super::super::TaskAbortGuard::new(task.abort_handle(), || close_and_remove(&registry, req.stream_id));
           let resp = match tokio::time::timeout_at(handle.deadline, task).await {
             Ok(Ok(Ok(r))) => r,
-            Ok(Ok(Err(err))) => {
-              finish_guard.disarm();
-              return fail_stream(state, &registry, req.stream_id, err);
-            }
-            Ok(Err(join_err)) => {
-              finish_guard.disarm();
-              return fail_stream(state, &registry, req.stream_id, format!("HTTP upload task failed: {join_err}"));
-            }
-            Err(_) => {
-              finish_guard.abort_now();
-              finish_guard.disarm();
-              return fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} timed out after {}ms", req.stream_id, handle.timeout_ms));
-            }
+            Ok(Ok(Err(err))) => { finish_guard.disarm(); return fail_stream(state, &registry, req.stream_id, err); }
+            Ok(Err(join_err)) => { finish_guard.disarm(); return fail_stream(state, &registry, req.stream_id, format!("HTTP upload task failed: {join_err}")); }
+            Err(_) => { finish_guard.abort_now(); finish_guard.disarm(); return fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)); }
           };
-          let (status, headers) = (resp.status, extract_response_headers(&resp));
-          let mut cancel_body = Some(resp.body.clone());
-          let (stream, max_download_bytes) = (resp.stream(), caller_max_bytes.saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap));
-          let still_registered = {
-            let reg = lock(&registry);
-            if reg.streams.get_entry(req.stream_id).is_some_and(|e| Arc::ptr_eq(&e.value, &handle)) {
-              *lock(&handle.cancel) = cancel_body.take().map(CancelHandle::Download);
-              true
-            } else {
-              false
-            }
-          };
-          if !still_registered {
-            when!(let Some(body) = cancel_body => body.cancel());
-            drop(stream);
-            *state = StreamState::Closed;
-            finish_guard.disarm();
-            return Err(format!("HTTP stream {} was closed while finishing", req.stream_id));
-          }
+          let (status, headers, mut cancel_body, stream) = (resp.status, extract_response_headers(&resp), Some(resp.body.clone()), resp.stream());
+          let max_download_bytes = caller_max_bytes.saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
+          let still_registered = lock(&registry).streams.get_entry(req.stream_id).is_some_and(|e| Arc::ptr_eq(&e.value, &handle)) && { *lock(&handle.cancel) = cancel_body.take().map(CancelHandle::Download); true };
+          when!(!still_registered => { when!(let Some(body) = cancel_body => body.cancel()); drop(stream); *state = StreamState::Closed; finish_guard.disarm(); return Err(format!("HTTP stream {} was closed while finishing", req.stream_id)); });
           *state = StreamState::Download { stream, pending: Vec::new(), pending_offset: 0, bytes_read: 0, max_download_bytes };
           let encoded = encode_rpc_bounded(&HttpStreamOpenResponse { stream_id: req.stream_id, status, headers }, caller_max_bytes)?;
           finish_guard.disarm();

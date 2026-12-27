@@ -148,6 +148,34 @@ methods! {
       sink(state.plugin_name(), mapped, &formatted[..formatted.floor_char_boundary(max_bytes)]);
     }
   };
+  fn lift_bounded_kv_keys(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, keys: WasmList<WasmStr>, op: &str) -> wasmtime::Result<Result<Vec<String>, KvErr>> => {
+    let max_batch = max_batch_items(store.data());
+    bail_if!(keys.len() > max_batch, Ok(Err(KvErr::Other(format!("kv {op} batch size ({}) exceeds maximum allowed ({max_batch} items)", keys.len())))));
+    let (max, mut out, mut total) = (store.data().caller_context.max_payload_bytes(), Vec::with_capacity(keys.len()), 0usize);
+    for i in 0..keys.len() {
+      let_or!(Some(item) = keys.get(&mut *store, i) => break);
+      let k = item?.to_str(&*store)?;
+      try_kv!(check_kv_len(store.data(), "kv key", k.len()));
+      try_kv!(add_bounded_payload(&mut total, k.len(), max, "kv keys payload").map_err(KvErr::Other));
+      out.push(k.into_owned());
+    }
+    Ok(Ok(out))
+  };
+  fn lift_bounded_kv_set_many(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, kvs: WasmList<(WasmStr, WasmList<u8>)>) -> wasmtime::Result<Result<Vec<KvSetEntry>, KvErr>> => {
+    let max_batch = max_batch_items(store.data());
+    bail_if!(kvs.len() > max_batch, Ok(Err(KvErr::Other(format!("kv set_many batch size ({}) exceeds maximum allowed ({max_batch} items)", kvs.len())))));
+    let (max, mut out, mut total) = (store.data().caller_context.max_payload_bytes(), Vec::with_capacity(kvs.len()), 0usize);
+    for i in 0..kvs.len() {
+      let_or!(Some(item) = kvs.get(&mut *store, i) => break);
+      let (k_wasm, v_wasm) = item?;
+      let (k, v) = (k_wasm.to_str(&*store)?, v_wasm.as_le_slice(&*store));
+      try_kv!(check_kv_len(store.data(), "kv key", k.len()));
+      try_kv!(check_kv_len(store.data(), "kv value", v.len()));
+      try_kv!(add_bounded_pair_payload(&mut total, k.len(), v.len(), max, "kv set-many payload").map_err(KvErr::Other));
+      out.push(KvSetEntry { key: k.into_owned(), value: v.to_vec(), ttl_ms: None });
+    }
+    Ok(Ok(out))
+  };
 }
 fn resolve_kv_bucket_ref<'a>(state: &'a WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(&'a str, &'a KvStore), KvErr>> {
   let store_name = state.wasi_table.get(bucket)?.store_name.as_str();
@@ -159,51 +187,6 @@ fn kv_with_key_ref<R>(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, ke
   let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
   Ok(f(kv, store_name, key))
 }
-fn lift_bounded_kv_keys(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, keys: WasmList<WasmStr>, op: &str) -> wasmtime::Result<Result<Vec<String>, KvErr>> {
-  let max_batch = max_batch_items(store.data());
-  bail_if!(keys.len() > max_batch, Ok(Err(KvErr::Other(format!("kv {op} batch size ({}) exceeds maximum allowed ({max_batch} items)", keys.len())))));
-  let max = store.data().caller_context.max_payload_bytes();
-  let (mut out, mut total) = (Vec::with_capacity(keys.len()), 0usize);
-  for i in 0..keys.len() {
-    let Some(item) = keys.get(&mut *store, i) else { break };
-    let k = item?.to_str(&*store)?;
-    try_kv!(check_kv_len(store.data(), "kv key", k.len()));
-    try_kv!(add_bounded_payload(&mut total, k.len(), max, "kv keys payload").map_err(KvErr::Other));
-    out.push(k.into_owned());
-  }
-  Ok(Ok(out))
-}
-fn lift_bounded_kv_set_many(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, kvs: WasmList<(WasmStr, WasmList<u8>)>) -> wasmtime::Result<Result<Vec<KvSetEntry>, KvErr>> {
-  let max_batch = max_batch_items(store.data());
-  bail_if!(kvs.len() > max_batch, Ok(Err(KvErr::Other(format!("kv set_many batch size ({}) exceeds maximum allowed ({max_batch} items)", kvs.len())))));
-  let max = store.data().caller_context.max_payload_bytes();
-  let (mut out, mut total) = (Vec::with_capacity(kvs.len()), 0usize);
-  for i in 0..kvs.len() {
-    let Some(item) = kvs.get(&mut *store, i) else { break };
-    let (k_wasm, v_wasm) = item?;
-    let (k, v) = (k_wasm.to_str(&*store)?, v_wasm.as_le_slice(&*store));
-    try_kv!(check_kv_len(store.data(), "kv key", k.len()));
-    try_kv!(check_kv_len(store.data(), "kv value", v.len()));
-    try_kv!(add_bounded_pair_payload(&mut total, k.len(), v.len(), max, "kv set-many payload").map_err(KvErr::Other));
-    out.push(KvSetEntry { key: k.into_owned(), value: v.to_vec(), ttl_ms: None });
-  }
-  Ok(Ok(out))
-}
-macro_rules! link_config_store {
-  ($linker:expr, $iface:literal, $pkg:ident) => {{
-    use wasi::$pkg::store::Error;
-    let mut inst = $linker.instance($iface)?;
-    inst.func_wrap("get", |mut store, (key,): (WasmStr,)| {
-      when!(let Err(err) = charge_host_call(&mut store, concat!($iface, ".get"))? => return Ok((Err(Error::Upstream(err)),)));
-      let k = key.to_str(&store)?;
-      Ok((config_get_str(store.data(), &k).map_err(Error::Upstream),))
-    })?;
-    inst.func_wrap("get-all", |mut store, (): ()| {
-      when!(let Err(err) = charge_host_call(&mut store, concat!($iface, ".get-all"))? => return Ok((Err(Error::Upstream(err)),)));
-      Ok((config_get_all(store.data()).map_err(Error::Upstream),))
-    })?;
-  }};
-}
 macro_rules! try_lift {
   ($expr:expr) => {
     match $expr {
@@ -213,105 +196,43 @@ macro_rules! try_lift {
   };
 }
 macro_rules! impl_kv_err_from {
-  ($($pkg:ident),+ $(,)?) => {
-    $(impl From<KvErr> for wasi::$pkg::store::Error {
-      fn from(err: KvErr) -> Self {
-        match err {
-          KvErr::NoSuchStore => Self::NoSuchStore,
-          KvErr::AccessDenied => Self::AccessDenied,
-          KvErr::Other(msg) => Self::Other(msg),
-        }
-      }
-    })+
-  };
+  ($($pkg:ident),+ $(,)?) => { $(impl From<KvErr> for wasi::$pkg::store::Error { fn from(err: KvErr) -> Self { match err { KvErr::NoSuchStore => Self::NoSuchStore, KvErr::AccessDenied => Self::AccessDenied, KvErr::Other(m) => Self::Other(m) } } })+ };
+}
+macro_rules! link_config_store {
+  ($linker:expr, $iface:literal, $pkg:ident) => {{
+    use wasi::$pkg::store::Error;
+    let mut inst = $linker.instance($iface)?;
+    inst.func_wrap("get", |mut store, (key,): (WasmStr,)| { when!(let Err(err) = charge_host_call(&mut store, concat!($iface, ".get"))? => return Ok((Err(Error::Upstream(err)),))); let k = key.to_str(&store)?; Ok((config_get_str(store.data(), &k).map_err(Error::Upstream),)) })?;
+    inst.func_wrap("get-all", |mut store, (): ()| { when!(let Err(err) = charge_host_call(&mut store, concat!($iface, ".get-all"))? => return Ok((Err(Error::Upstream(err)),))); Ok((config_get_all(store.data()).map_err(Error::Upstream),)) })?;
+  }};
 }
 impl_kv_err_from!(keyvalue0_2_0_draft, keyvalue0_2_0_draft2);
 macro_rules! link_keyvalue_pkg {
   ($linker:expr, $ver:literal, $pkg:ident, |$k:ident, $v:ident| $map_get_many:expr) => {{
-    macro_rules! charge_kv {
-      ($store:expr, $iface:literal, $op:literal) => {
-        if let Err(err) = charge_host_call(&mut $store, concat!("wasi:keyvalue/", $iface, "@", $ver, ".", $op))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-      };
-    }
+    macro_rules! charge_kv { ($store:expr, $iface:literal, $op:literal) => { when!(let Err(err) = charge_host_call(&mut $store, concat!("wasi:keyvalue/", $iface, "@", $ver, ".", $op))? => return Ok((Err(Error::Other(err)),))); }; }
     {
       use wasi::$pkg::store::{Error, KeyResponse};
       let mut inst = $linker.instance(concat!("wasi:keyvalue/store@", $ver))?;
-      inst.resource("bucket", ResourceType::host::<WasiKvBucket>(), |mut store, rep| {
-        let s = store.data_mut();
-        s.wasi_cloud_resources.drop_rep::<WasiKvBucket>(&mut s.wasi_table, rep)
-      })?;
-      inst.func_wrap("open", |mut store, (id,): (WasmStr,)| {
-        charge_kv!(store, "store", "open");
-        let id = try_lift!(lift_bounded_kv_str(&store, id, "kv store identifier")?);
-        Ok((kv_open(store.data_mut(), id).map_err(Error::from),))
-      })?;
-      inst.func_wrap("[method]bucket.get", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
-        charge_kv!(store, "store", "bucket.get");
-        let k = key.to_str(&store)?;
-        Ok((kv_bucket_get_str(store.data(), &b, &k)?.map_err(Error::from),))
-      })?;
-      inst.func_wrap("[method]bucket.set", |mut store, (b, key, val): (Resource<WasiKvBucket>, WasmStr, WasmList<u8>)| {
-        charge_kv!(store, "store", "bucket.set");
-        let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?);
-        let v = try_lift!(lift_bounded_kv_bytes(&store, val, "kv value"));
-        Ok((kv_bucket_set(store.data(), &b, k, v)?.map_err(Error::from),))
-      })?;
-      inst.func_wrap("[method]bucket.delete", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
-        charge_kv!(store, "store", "bucket.delete");
-        let k = key.to_str(&store)?;
-        Ok((kv_with_key_ref(store.data(), &b, &k, |kv, s, k| { let _ = kv.delete(s, k); Ok(()) })?.map_err(Error::from),))
-      })?;
-      inst.func_wrap("[method]bucket.exists", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
-        charge_kv!(store, "store", "bucket.exists");
-        let k = key.to_str(&store)?;
-        Ok((kv_with_key_ref(store.data(), &b, &k, |kv, s, k| Ok(kv.exists(s, k)))?.map_err(Error::from),))
-      })?;
-      inst.func_wrap("[method]bucket.list-keys", |mut store, (b, cursor): (Resource<WasiKvBucket>, Option<WasmStr>)| {
-        charge_kv!(store, "store", "bucket.list-keys");
-        let cursor = match cursor {
-          Some(c) => Some(try_lift!(lift_bounded_kv_str(&store, c, "kv cursor")?)),
-          None => None,
-        };
-        Ok((kv_bucket_list_keys(store.data(), &b, cursor)?.map(|(keys, cursor)| KeyResponse { keys, cursor }).map_err(Error::from),))
-      })?;
+      inst.resource("bucket", ResourceType::host::<WasiKvBucket>(), |mut store, rep| { let s = store.data_mut(); s.wasi_cloud_resources.drop_rep::<WasiKvBucket>(&mut s.wasi_table, rep) })?;
+      inst.func_wrap("open", |mut store, (id,): (WasmStr,)| { charge_kv!(store, "store", "open"); let id = try_lift!(lift_bounded_kv_str(&store, id, "kv store identifier")?); Ok((kv_open(store.data_mut(), id).map_err(Error::from),)) })?;
+      inst.func_wrap("[method]bucket.get", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| { charge_kv!(store, "store", "bucket.get"); let k = key.to_str(&store)?; Ok((kv_bucket_get_str(store.data(), &b, &k)?.map_err(Error::from),)) })?;
+      inst.func_wrap("[method]bucket.set", |mut store, (b, key, val): (Resource<WasiKvBucket>, WasmStr, WasmList<u8>)| { charge_kv!(store, "store", "bucket.set"); let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?); let v = try_lift!(lift_bounded_kv_bytes(&store, val, "kv value")); Ok((kv_bucket_set(store.data(), &b, k, v)?.map_err(Error::from),)) })?;
+      inst.func_wrap("[method]bucket.delete", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| { charge_kv!(store, "store", "bucket.delete"); let k = key.to_str(&store)?; Ok((kv_with_key_ref(store.data(), &b, &k, |kv, s, k| { let _ = kv.delete(s, k); Ok(()) })?.map_err(Error::from),)) })?;
+      inst.func_wrap("[method]bucket.exists", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| { charge_kv!(store, "store", "bucket.exists"); let k = key.to_str(&store)?; Ok((kv_with_key_ref(store.data(), &b, &k, |kv, s, k| Ok(kv.exists(s, k)))?.map_err(Error::from),)) })?;
+      inst.func_wrap("[method]bucket.list-keys", |mut store, (b, cursor): (Resource<WasiKvBucket>, Option<WasmStr>)| { charge_kv!(store, "store", "bucket.list-keys"); let cursor = try_lift!(cursor.map(|c| lift_bounded_kv_str(&store, c, "kv cursor")).transpose()?.transpose()); Ok((kv_bucket_list_keys(store.data(), &b, cursor)?.map(|(keys, cursor)| KeyResponse { keys, cursor }).map_err(Error::from),)) })?;
     }
     {
-      use wasi::$pkg::atomics::CasError;
-      use wasi::$pkg::store::Error;
+      use wasi::$pkg::{atomics::CasError, store::Error};
       let mut inst = $linker.instance(concat!("wasi:keyvalue/atomics@", $ver))?;
-      inst.resource("cas", ResourceType::host::<WasiKvCas>(), |mut store, rep| {
-        let s = store.data_mut();
-        s.wasi_cloud_resources.drop_rep::<WasiKvCas>(&mut s.wasi_table, rep)
-      })?;
-      inst.func_wrap("increment", |mut store, (b, key, delta): (Resource<WasiKvBucket>, WasmStr, i64)| {
-        charge_kv!(store, "atomics", "increment");
-        let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?);
-        let (store_name, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-        Ok((kv.increment(store_name, k, delta, None).map_err(Error::Other),))
-      })?;
-      inst.func_wrap("[static]cas.new", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
-        charge_kv!(store, "atomics", "cas.new");
-        let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?);
-        let (store_name, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-        Ok((push_cas_resource(store.data_mut(), store_name, k, &kv).map_err(Error::from),))
-      })?;
-      inst.func_wrap("[method]cas.current", |mut store, (cas,): (Resource<WasiKvCas>,)| {
-        charge_kv!(store, "atomics", "cas.current");
-        Ok((Ok::<_, Error>(store.data().wasi_table.get(&cas)?.current_value.as_deref().map(<[u8]>::to_vec)),))
-      })?;
+      inst.resource("cas", ResourceType::host::<WasiKvCas>(), |mut store, rep| { let s = store.data_mut(); s.wasi_cloud_resources.drop_rep::<WasiKvCas>(&mut s.wasi_table, rep) })?;
+      inst.func_wrap("increment", |mut store, (b, key, delta): (Resource<WasiKvBucket>, WasmStr, i64)| { charge_kv!(store, "atomics", "increment"); let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?); let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?); Ok((kv.increment(s, k, delta, None).map_err(Error::Other),)) })?;
+      inst.func_wrap("[static]cas.new", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| { charge_kv!(store, "atomics", "cas.new"); let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?); let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?); Ok((push_cas_resource(store.data_mut(), s, k, &kv).map_err(Error::from),)) })?;
+      inst.func_wrap("[method]cas.current", |mut store, (cas,): (Resource<WasiKvCas>,)| { charge_kv!(store, "atomics", "cas.current"); Ok((Ok::<_, Error>(store.data().wasi_table.get(&cas)?.current_value.as_deref().map(<[u8]>::to_vec)),)) })?;
       inst.func_wrap("swap", |mut store, (cas, val): (Resource<WasiKvCas>, WasmList<u8>)| {
         let err_res = match charge_host_call(&mut store, concat!("wasi:keyvalue/atomics@", $ver, ".swap"))? {
           Err(err) => Some(Error::Other(err)),
           Ok(()) => match lift_bounded_kv_bytes(&store, val, "kv value") {
-            Ok(v) => {
-              return Ok((match kv_cas_swap(store.data_mut(), cas, v)? {
-                CasOutcome::Swapped => Ok(()),
-                CasOutcome::Failed(next_cas) => Err(CasError::CasFailed(next_cas)),
-                CasOutcome::StoreError(err) => Err(CasError::StoreError(err.into())),
-              },));
-            }
+            Ok(v) => return Ok((match kv_cas_swap(store.data_mut(), cas, v)? { CasOutcome::Swapped => Ok(()), CasOutcome::Failed(next_cas) => Err(CasError::CasFailed(next_cas)), CasOutcome::StoreError(err) => Err(CasError::StoreError(err.into())) },)),
             Err(err) => Some(err.into()),
           },
         };
@@ -323,25 +244,9 @@ macro_rules! link_keyvalue_pkg {
     {
       use wasi::$pkg::store::Error;
       let mut inst = $linker.instance(concat!("wasi:keyvalue/batch@", $ver))?;
-      inst.func_wrap("get-many", |mut store, (b, keys): (Resource<WasiKvBucket>, WasmList<WasmStr>)| {
-        charge_kv!(store, "batch", "get-many");
-        let keys = try_lift!(lift_bounded_kv_keys(&mut store, keys, "get_many")?);
-        let (store_name, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-        let values = try_lift!(kv.get_many_bounded(&store_name, &keys, store.data().caller_context.max_payload_bytes()).map_err(KvErr::Other));
-        Ok((Ok::<_, Error>(keys.into_iter().zip(values).map(|($k, $v)| $map_get_many).collect::<Vec<_>>()),))
-      })?;
-      inst.func_wrap("set-many", |mut store, (b, kvs): (Resource<WasiKvBucket>, WasmList<(WasmStr, WasmList<u8>)>)| {
-        charge_kv!(store, "batch", "set-many");
-        let entries = try_lift!(lift_bounded_kv_set_many(&mut store, kvs)?);
-        let (store_name, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-        Ok((kv.set_many(store_name, entries, Some(store.data().caller_context.max_payload_bytes())).map_err(Error::Other),))
-      })?;
-      inst.func_wrap("delete-many", |mut store, (b, keys): (Resource<WasiKvBucket>, WasmList<WasmStr>)| {
-        charge_kv!(store, "batch", "delete-many");
-        let keys = try_lift!(lift_bounded_kv_keys(&mut store, keys, "delete_many")?);
-        let (store_name, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-        Ok((kv.delete_many(&store_name, &keys).map(|_| ()).map_err(Error::Other),))
-      })?;
+      inst.func_wrap("get-many", |mut store, (b, keys): (Resource<WasiKvBucket>, WasmList<WasmStr>)| { charge_kv!(store, "batch", "get-many"); let keys = try_lift!(lift_bounded_kv_keys(&mut store, keys, "get_many")?); let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?); let vals = try_lift!(kv.get_many_bounded(&s, &keys, store.data().caller_context.max_payload_bytes()).map_err(KvErr::Other)); Ok((Ok::<_, Error>(keys.into_iter().zip(vals).map(|($k, $v)| $map_get_many).collect::<Vec<_>>()),)) })?;
+      inst.func_wrap("set-many", |mut store, (b, kvs): (Resource<WasiKvBucket>, WasmList<(WasmStr, WasmList<u8>)>)| { charge_kv!(store, "batch", "set-many"); let entries = try_lift!(lift_bounded_kv_set_many(&mut store, kvs)?); let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?); Ok((kv.set_many(s, entries, Some(store.data().caller_context.max_payload_bytes())).map_err(Error::Other),)) })?;
+      inst.func_wrap("delete-many", |mut store, (b, keys): (Resource<WasiKvBucket>, WasmList<WasmStr>)| { charge_kv!(store, "batch", "delete-many"); let keys = try_lift!(lift_bounded_kv_keys(&mut store, keys, "delete_many")?); let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?); Ok((kv.delete_many(&s, &keys).map(|_| ()).map_err(Error::Other),)) })?;
     }
   }};
 }

@@ -82,6 +82,7 @@ methods! {
   pub(super) fn has_wasm_sig_suffix(path: &Path) -> bool => path.file_name().and_then(|n| n.to_str()).is_some_and(|n| { let b = n.as_bytes(); b.len() >= 9 && b[b.len() - 9..].eq_ignore_ascii_case(b".wasm.sig") });
   pub(super) fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &str, plugin: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) => { let mut h = Blake3Hasher::new(); h.update(WASM_LEDGER_PAYLOAD_DOMAIN).update_len_prefixed(kind.as_bytes()).update_len_prefixed(plugin.as_bytes()).update(digest.as_bytes()); if let Some(k) = signer { h.update(&[1u8]).update(k.as_bytes()); } else { h.update(&[0u8]); } let _ = lock(ledger).append(kind, h.finalize()); };
   pub(super) fn report_delivery_error(ctx: &Context, err: &WasmHostError) => { let report = FiberErrorReport { fiber: ctx.fiber().clone(), error: CoreError::custom(err.to_string()) }; if !ctx.has_hooks(ErrorEvent::NAME) { eprintln!("[cordis-package-wasm] unhandled event delivery error on fiber #{}: {err}", ctx.fiber().id()); } else if let Err(le) = ctx.emit::<ErrorEvent>(&report) { eprintln!("[cordis-package-wasm] error listener failed while reporting fiber #{} error ({err}): {le}", ctx.fiber().id()); } };
+  pub(super) fn call_timeout_err(plugin: &str, stage: WasmLifecycleStage, timeout: Duration) -> WasmHostError => WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(plugin, stage).with_trap(WasmTrapKind::CallTimedOut { timeout }));
   pub(super) fn contextualize_wasmtime_error(plugin: &str, stage: WasmLifecycleStage, event: Option<&str>, limits: &WasmResourceLimits, err: wasmtime::Error, stderr: Option<String>) -> WasmHostError => { let mut ctx = WasmErrorContext::new(plugin, stage).with_trap(classify_wasmtime_error(&err, limits, stage)); when!(let Some(ev) = event => ctx = ctx.with_event(ev)); when!(let Some(ex) = stderr => ctx = ctx.with_stderr_excerpt(ex)); WasmHostError::Wasmtime(err).with_context(ctx) };
   pub(super) fn extract_config_bytes(raw: &Arc<dyn Any + Send + Sync>, max_bytes: usize) -> Result<Vec<u8>, CoreError> => { let bytes = if let Some(cfg) = raw.downcast_ref::<WasmPluginConfig>() { cfg.as_bytes().to_vec() } else if let Some(raw_bytes) = raw.downcast_ref::<Vec<u8>>() { raw_bytes.clone() } else if raw.downcast_ref::<()>().is_some() { Vec::new() } else { return Err(CoreError::custom("WASM 1.0.0 plugin config must be WasmPluginConfig, Vec<u8>, or ()")); }; bail_if!(bytes.len() > max_bytes, Err(CoreError::custom(format!("config payload size {} exceeds maximum allowed {max_bytes} bytes", bytes.len())))); Ok(bytes) };
   pub(super) fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_name: &str, config_bytes: &[u8]) -> Result<(), WasmHostError> => if config_bytes.is_empty() { schema.validate_config_value(plugin_name, None) } else if let Ok(val) = decode_postcard::<ConfigValue>(config_bytes) { schema.validate_config_value(plugin_name, Some(&val)) } else { Err(WasmHostError::InvalidManifest(format!("wasm plugin `{plugin_name}`: config payload could not be decoded as WireConfigValue for config_schema validation")).with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Init))) };
@@ -193,66 +194,42 @@ methods! {
     }
     Err(wasmtime::Error::msg("ABI mismatch: component must export `cordis:plugin/guest@1.0.0` or `wasi:http/incoming-handler@0.2.x`"))
   };
-}
-pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<BuiltEngineComponents, WasmHostError> {
-  limits.validate()?;
-  let mut cfg = Config::new();
-  cfg
-    .wasm_component_model(true)
-    .consume_fuel(true)
-    .epoch_interruption(true)
-    .wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Disable)
-    .max_wasm_stack(limits.max_wasm_stack_bytes)
-    .async_stack_size(limits.max_wasm_stack_bytes.saturating_add(1024 * 1024).max(2 * 1024 * 1024));
-  let compilation_cache = configure_compilation_cache(&mut cfg, limits)?;
-  if limits.enable_pooling_allocator {
-    let mut p = PoolingAllocationConfig::default();
-    let (tc, mi) = (limits.pool_total_component_instances.max(1), u32::try_from(limits.max_instances.max(1)).unwrap_or(u32::MAX));
-    let (mm, mt) = (u32::try_from(limits.max_memories.max(1)).unwrap_or(u32::MAX), u32::try_from(limits.max_tables.max(1)).unwrap_or(u32::MAX));
-    p.total_component_instances(tc)
-      .total_core_instances(tc.saturating_mul(mi).max(tc))
-      .total_memories(limits.pool_total_memories.max(1))
-      .total_tables(limits.pool_total_tables.max(1))
-      .max_memories_per_component(mm)
-      .max_memories_per_module(mm)
-      .max_tables_per_component(mt)
-      .max_tables_per_module(mt)
-      .max_core_instances_per_component(mi)
-      .max_memory_size(limits.max_memory_bytes)
-      .table_elements(limits.max_table_elements as usize)
-      .linear_memory_keep_resident(limits.max_memory_bytes.min(256 * 1024))
-      .table_keep_resident(64 * 1024)
-      .async_stack_keep_resident(64 * 1024);
-    cfg.memory_reservation(limits.max_memory_bytes.max(64 * 1024) as u64);
-    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(p));
-  }
-  let engine = Engine::new(&cfg)?;
-  let mut linker = Linker::<WasmStoreState>::new(&engine);
-  add_selective_wasi_to_linker_async(&mut linker)?;
-  add_host_to_linker(&mut linker)?;
-  let tick_epoch = Arc::new(AtomicU64::new(0));
-  let epoch_tick_interval = limits.epoch_tick_interval.map(|interval| register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval));
-  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, epoch_tick_interval, compilation_cache })
+  pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<BuiltEngineComponents, WasmHostError> => {
+    limits.validate()?;
+    let mut cfg = Config::new();
+    cfg.wasm_component_model(true).consume_fuel(true).epoch_interruption(true).wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Disable)
+      .max_wasm_stack(limits.max_wasm_stack_bytes).async_stack_size(limits.max_wasm_stack_bytes.saturating_add(1024 * 1024).max(2 * 1024 * 1024));
+    let compilation_cache = configure_compilation_cache(&mut cfg, limits)?;
+    if limits.enable_pooling_allocator {
+      let mut p = PoolingAllocationConfig::default();
+      let (tc, mi) = (limits.pool_total_component_instances.max(1), u32::try_from(limits.max_instances.max(1)).unwrap_or(u32::MAX));
+      let (mm, mt) = (u32::try_from(limits.max_memories.max(1)).unwrap_or(u32::MAX), u32::try_from(limits.max_tables.max(1)).unwrap_or(u32::MAX));
+      p.total_component_instances(tc).total_core_instances(tc.saturating_mul(mi).max(tc)).total_memories(limits.pool_total_memories.max(1)).total_tables(limits.pool_total_tables.max(1))
+        .max_memories_per_component(mm).max_memories_per_module(mm).max_tables_per_component(mt).max_tables_per_module(mt).max_core_instances_per_component(mi)
+        .max_memory_size(limits.max_memory_bytes).table_elements(limits.max_table_elements as usize).linear_memory_keep_resident(limits.max_memory_bytes.min(256 * 1024))
+        .table_keep_resident(64 * 1024).async_stack_keep_resident(64 * 1024);
+      cfg.memory_reservation(limits.max_memory_bytes.max(64 * 1024) as u64).allocation_strategy(InstanceAllocationStrategy::Pooling(p));
+    }
+    let engine = Engine::new(&cfg)?;
+    let mut linker = Linker::<WasmStoreState>::new(&engine);
+    add_selective_wasi_to_linker_async(&mut linker)?;
+    add_host_to_linker(&mut linker)?;
+    let tick_epoch = Arc::new(AtomicU64::new(0));
+    let epoch_tick_interval = limits.epoch_tick_interval.map(|interval| register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval));
+    Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, epoch_tick_interval, compilation_cache })
+  };
 }
 impl LivePluginInstance {
-  pub(super) fn should_recycle_on_checkin(&self) -> bool {
-    let basic =
-      self.limits.max_invocations_per_instance.is_some_and(|max| self.invocations >= max) || self.limits.max_idle_memory_bytes.is_some_and(|max| self.store.data().current_memory_bytes() > max);
-    bail_if!(basic, true);
-    #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-    {
-      let heap_high_water = (self.limits.max_wasi_http_host_bytes / 2).max(1);
-      bail_if!(self.store.data().host_heap_used_bytes() >= heap_high_water, true);
-    }
-    let live_wasi = self.store.data().live_wasi_handles();
-    let high_water = (self.limits.max_wasi_resources / 2).max(1);
-    #[cfg(all(feature = "wasi-http", feature = "wasi-cloud"))]
-    if matches!(self.bindings, LiveBindings::WasiHttpProxy(_)) && self.store.data().live_wasi_cloud_handles() > 0 {
-      return true;
-    }
-    live_wasi >= high_water
-  }
   methods! {
+    pub(super) fn should_recycle_on_checkin(&self) -> bool => {
+      let d = self.store.data();
+      bail_if!(self.limits.max_invocations_per_instance.is_some_and(|m| self.invocations >= m) || self.limits.max_idle_memory_bytes.is_some_and(|m| d.current_memory_bytes() > m), true);
+      #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+      bail_if!(d.host_heap_used_bytes() >= (self.limits.max_wasi_http_host_bytes / 2).max(1), true);
+      #[cfg(all(feature = "wasi-http", feature = "wasi-cloud"))]
+      bail_if!(matches!(self.bindings, LiveBindings::WasiHttpProxy(_)) && d.live_wasi_cloud_handles() > 0, true);
+      d.live_wasi_handles() >= (self.limits.max_wasi_resources / 2).max(1)
+    };
     pub(super) fn is_idle_expired(&self, now: tokio::time::Instant) -> bool => self.limits.idle_ttl.is_some_and(|ttl| self.last_used_at.is_some_and(|t| now.saturating_duration_since(t) >= ttl));
     #[inline] pub(super) fn arm_invocation(&mut self, fuel_budget: Option<u64>, hops: u8) -> wasmtime::Result<u64> => { let fuel = fuel_budget.unwrap_or(u64::MAX); self.store.set_fuel(fuel)?; let next = self.limits.epoch_deadline.map_or(u64::MAX, |t| self.tick_epoch.load(Ordering::Acquire).saturating_add(t)); self.store.set_epoch_deadline(1); let data = self.store.data_mut(); data.deadline_tick = next; when!(hops != 0 => data.set_active_event_hops(hops)); data.reset_host_call_budget(fuel_budget); Ok(fuel) };
   }
@@ -284,51 +261,38 @@ impl LivePluginInstance {
         let ex = self.store.data_mut().flush_stdio_and_take_stderr_excerpt();
         Err(contextualize_wasmtime_error(plugin_name, WasmLifecycleStage::Dispose, None, &self.limits, e, ex))
       }
-      Err(timeout) => Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Dispose).with_trap(WasmTrapKind::CallTimedOut { timeout }))),
+      Err(timeout) => Err(call_timeout_err(plugin_name, WasmLifecycleStage::Dispose, timeout)),
     }
   }
 }
-pub(super) fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits) -> Result<Store<WasmStoreState>, WasmHostError> {
-  let mut store = Store::new(engine, state);
-  store.limiter(|s| &mut s.limits);
-  #[inline]
-  fn check_pending_wasi_fuel(store: &wasmtime::StoreHookState<'_, WasmStoreState>) -> wasmtime::Result<()> {
-    use wasmtime::AsContext;
-    let data = store.data();
-    let pending = data.pending_wasi_fuel.load(Ordering::Relaxed);
-    if pending > 0
-      && data.invocation_fuel_budget.is_some()
-      && let Ok(remaining) = store.as_context().get_fuel()
-      && remaining < pending
-    {
-      return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
+methods! {
+  pub(super) fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits) -> Result<Store<WasmStoreState>, WasmHostError> => {
+    let mut store = Store::new(engine, state);
+    store.limiter(|s| &mut s.limits);
+    #[inline] fn check_pending_wasi_fuel(store: &wasmtime::StoreHookState<'_, WasmStoreState>) -> wasmtime::Result<()> {
+      use wasmtime::AsContext;
+      let data = store.data();
+      let pending = data.pending_wasi_fuel.load(Ordering::Relaxed);
+      bail_if!(pending > 0 && data.invocation_fuel_budget.is_some() && store.as_context().get_fuel().is_ok_and(|rem| rem < pending), Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel)));
+      Ok(())
     }
-    Ok(())
-  }
-  store.call_hook(|store, _hook| check_pending_wasi_fuel(&store));
-  let hostcall_fuel_cap = limits.max_payload_bytes.saturating_add(2 * MAX_HOST_IDENT_BYTES).saturating_add(MAX_GUEST_ERROR_BYTES);
-  store.set_hostcall_fuel(hostcall_fuel_cap);
-  let map_inst = |e| contextualize_wasmtime_error(plugin, WasmLifecycleStage::Instantiate, None, limits, e, None);
-  store.set_fuel(limits.effective_init_fuel().unwrap_or(u64::MAX)).map_err(map_inst)?;
-  let yield_iv = match limits.fuel_async_yield_interval {
-    Some(0) => Some(1),
-    Some(i) => Some(i),
-    None if limits.epoch_tick_interval.is_none() => Some(DEFAULT_FUEL_ASYNC_YIELD_INTERVAL),
-    None => None,
+    store.call_hook(|store, _| check_pending_wasi_fuel(&store));
+    store.set_hostcall_fuel(limits.max_payload_bytes.saturating_add(2 * MAX_HOST_IDENT_BYTES).saturating_add(MAX_GUEST_ERROR_BYTES));
+    let map_inst = |e| contextualize_wasmtime_error(plugin, WasmLifecycleStage::Instantiate, None, limits, e, None);
+    store.set_fuel(limits.effective_init_fuel().unwrap_or(u64::MAX)).map_err(map_inst)?;
+    let yield_iv = match limits.fuel_async_yield_interval { Some(0) => Some(1), Some(i) => Some(i), None if limits.epoch_tick_interval.is_none() => Some(DEFAULT_FUEL_ASYNC_YIELD_INTERVAL), None => None };
+    store.fuel_async_yield_interval(yield_iv).map_err(map_inst)?;
+    store.epoch_deadline_callback(|s| {
+      check_pending_wasi_fuel(&s)?;
+      let d = s.data();
+      bail_if!(!d.ignore_abort && d.aborted.as_ref().is_some_and(|a| a.load(Ordering::Acquire)), Ok(UpdateDeadline::Interrupt));
+      bail_if!(d.deadline_tick != u64::MAX && d.tick_epoch.load(Ordering::Acquire) >= d.deadline_tick, Ok(UpdateDeadline::Interrupt));
+      Ok(UpdateDeadline::Yield(1))
+    });
+    store.data_mut().deadline_tick = limits.epoch_deadline.map_or(u64::MAX, |t| store.data().tick_epoch.load(Ordering::Acquire).saturating_add(t));
+    store.set_epoch_deadline(1);
+    Ok(store)
   };
-  store.fuel_async_yield_interval(yield_iv).map_err(map_inst)?;
-  store.epoch_deadline_callback(|s| {
-    check_pending_wasi_fuel(&s)?;
-    let data = s.data();
-    bail_if!(!data.ignore_abort && data.aborted.as_ref().is_some_and(|a| a.load(Ordering::Acquire)), Ok(UpdateDeadline::Interrupt));
-    let d = data.deadline_tick;
-    bail_if!(d != u64::MAX && data.tick_epoch.load(Ordering::Acquire) >= d, Ok(UpdateDeadline::Interrupt));
-    Ok(UpdateDeadline::Yield(1))
-  });
-  let next = limits.epoch_deadline.map_or(u64::MAX, |t| store.data().tick_epoch.load(Ordering::Acquire).saturating_add(t));
-  store.data_mut().deadline_tick = next;
-  store.set_epoch_deadline(1);
-  Ok(store)
 }
 def_enum! {
   enum LazyEventDeliveryState {
@@ -361,6 +325,14 @@ impl LazyEventDelivery {
   methods! {
     pub(super) fn new(capacity: usize, ctx: Context, observer: Option<WasmPluginObserver>, handle_slot: WasmPluginHandleSlot, delivery_stack: Option<ActivePluginStack>) -> Arc<Self> => Arc::new(Self { active_or_closed: AtomicBool::new(false), state: Mutex::new(LazyEventDeliveryState::Pending { capacity: capacity.max(1), channel: None, ctx, observer, handle_slot, delivery_stack, ready: false, requested: false }) });
     pub(super) fn mark_ready(&self) => { bail_if!(self.active_or_closed.load(Ordering::Acquire)); let mut g = lock(&self.state); let should_spawn = match &mut *g { LazyEventDeliveryState::Pending { ready, requested, .. } => { *ready = true; *requested } _ => false }; when!(should_spawn => self.spawn_locked(&mut g)); };
+    pub(super) fn ensure_started(&self) -> Result<mpsc::Sender<SharedWasmEvent>, String> => {
+      let mut g = lock(&self.state);
+      match &mut *g {
+        LazyEventDeliveryState::Pending { capacity, channel, ready, requested, .. } => { *requested = true; let tx = channel.get_or_insert_with(|| mpsc::channel(*capacity)).0.clone(); when!(*ready => self.spawn_locked(&mut g)); Ok(tx) }
+        LazyEventDeliveryState::Started(_, tx) => Ok(tx.clone()),
+        LazyEventDeliveryState::Closed => Err("plugin resource registry is closed".into()),
+      }
+    };
   }
   fn spawn_locked(&self, g: &mut LazyEventDeliveryState) {
     let_or!(LazyEventDeliveryState::Pending { capacity, channel, ctx, observer, handle_slot, delivery_stack, .. } = std::mem::replace(g, LazyEventDeliveryState::Closed) => return);
@@ -394,32 +366,10 @@ impl LazyEventDelivery {
     *g = LazyEventDeliveryState::Started(task, event_tx);
     self.active_or_closed.store(true, Ordering::Release);
   }
-  pub(super) fn ensure_started(&self) -> Result<mpsc::Sender<SharedWasmEvent>, String> {
-    let mut g = lock(&self.state);
-    match &mut *g {
-      LazyEventDeliveryState::Pending { capacity, channel, ready, requested, .. } => {
-        *requested = true;
-        let tx = channel.get_or_insert_with(|| mpsc::channel(*capacity)).0.clone();
-        when!(*ready => self.spawn_locked(&mut g));
-        Ok(tx)
-      }
-      LazyEventDeliveryState::Started(_, tx) => Ok(tx.clone()),
-      LazyEventDeliveryState::Closed => Err("plugin resource registry is closed".into()),
-    }
-  }
   pub(super) async fn shutdown(&self) {
     self.active_or_closed.store(true, Ordering::Release);
-    let task = {
-      let mut g = lock(&self.state);
-      match std::mem::replace(&mut *g, LazyEventDeliveryState::Closed) {
-        LazyEventDeliveryState::Started(handle, _) => Some(handle),
-        LazyEventDeliveryState::Pending { .. } | LazyEventDeliveryState::Closed => None,
-      }
-    };
-    if let Some(handle) = task {
-      handle.abort();
-      let _ = handle.await;
-    }
+    let prev = std::mem::replace(&mut *lock(&self.state), LazyEventDeliveryState::Closed);
+    when!(let LazyEventDeliveryState::Started(handle, _) = prev => { handle.abort(); let _ = handle.await; });
   }
 }
 impl InstanceFactory {
@@ -436,7 +386,6 @@ impl InstanceFactory {
       WasmStoreState::new(spec, inst)?
     };
     let (mut store, init_started) = (configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits)?, spec.limits.max_call_duration.map(|_| Instant::now()));
-    let timeout_err = |stage, timeout| WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*spec.plugin_name, stage).with_trap(WasmTrapKind::CallTimedOut { timeout }));
     let check_hw = |stage, what, used: usize, max: usize, limit_name| -> Result<(), WasmHostError> {
       let hw = (max / 2).max(1);
       bail_if!(
@@ -451,10 +400,7 @@ impl InstanceFactory {
         let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
         return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Instantiate, None, &spec.limits, e, ex));
       }
-      Err(timeout) => {
-        drop(store);
-        return Err(timeout_err(WasmLifecycleStage::Instantiate, timeout));
-      }
+      Err(timeout) => return Err(call_timeout_err(&spec.plugin_name, WasmLifecycleStage::Instantiate, timeout)),
     };
     store.data_mut().reset_host_call_budget(spec.limits.effective_init_fuel());
     match bindings {
@@ -470,9 +416,9 @@ impl InstanceFactory {
             _ => run_with_timeout(None, call).await,
           }
         };
+        let d = store.data_mut();
         match apply_outcome {
           Ok(Ok(Ok(()))) => {
-            let d = store.data_mut();
             d.set_reapply(false);
             d.flush_stdio();
             d.reset_transient_wasi_state();
@@ -483,19 +429,16 @@ impl InstanceFactory {
             check_hw(WasmLifecycleStage::Init, "plugin apply()", store.data().live_wasi_handles(), spec.limits.max_wasi_resources, "live WASI handles (max_wasi_resources)")?;
           }
           Ok(Ok(Err(msg))) => {
-            store.data_mut().flush_stdio();
-            store.data_mut().reset_transient_wasi_state();
+            d.flush_stdio();
+            d.reset_transient_wasi_state();
             return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)));
           }
           Ok(Err(e)) => {
-            let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
-            store.data_mut().reset_transient_wasi_state();
+            let ex = d.flush_stdio_and_take_stderr_excerpt();
+            d.reset_transient_wasi_state();
             return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Init, None, &spec.limits, e, ex));
           }
-          Err(timeout) => {
-            drop(store);
-            return Err(timeout_err(WasmLifecycleStage::Init, timeout));
-          }
+          Err(timeout) => return Err(call_timeout_err(&spec.plugin_name, WasmLifecycleStage::Init, timeout)),
         }
       }
       #[cfg(feature = "wasi-http")]

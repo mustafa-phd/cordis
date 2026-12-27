@@ -135,44 +135,31 @@ impl HttpHeaders {
     }
   }
 }
-pub enum HttpHeaderValues<'a> {
-  Inline { iter: core::slice::Iter<'a, (String, String)>, name: &'a str },
-  Indexed(core::slice::Iter<'a, String>),
+def_enum! {
+  pub enum HttpHeaderValues<'a> { Inline { iter: core::slice::Iter<'a, (String, String)>, name: &'a str }, Indexed(core::slice::Iter<'a, String>), }
+  pub enum HttpHeadersIter<'a> { Inline(core::slice::Iter<'a, (String, String)>), Indexed { outer: alloc::collections::btree_map::Iter<'a, String, Vec<String>>, current_key: Option<&'a str>, inner: core::slice::Iter<'a, String> }, }
 }
 impl<'a> Iterator for HttpHeaderValues<'a> {
   type Item = &'a str;
-  fn next(&mut self) -> Option<Self::Item> {
-    match self {
-      Self::Inline { iter, name } => {
-        for (k, v) in iter.by_ref() {
-          bail_if!(k.eq_ignore_ascii_case(name), Some(v.as_str()));
-        }
-        None
-      }
+  methods! {
+    fn next(&mut self) -> Option<Self::Item> => match self {
+      Self::Inline { iter, name } => iter.find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()),
       Self::Indexed(iter) => iter.next().map(String::as_str),
-    }
+    };
   }
-}
-pub enum HttpHeadersIter<'a> {
-  Inline(core::slice::Iter<'a, (String, String)>),
-  Indexed { outer: alloc::collections::btree_map::Iter<'a, String, Vec<String>>, current_key: Option<&'a str>, inner: core::slice::Iter<'a, String> },
 }
 impl<'a> Iterator for HttpHeadersIter<'a> {
   type Item = (&'a str, &'a str);
-  fn next(&mut self) -> Option<Self::Item> {
-    match self {
+  methods! {
+    fn next(&mut self) -> Option<Self::Item> => match self {
       Self::Inline(iter) => iter.next().map(|(k, v)| (k.as_str(), v.as_str())),
       Self::Indexed { outer, current_key, inner } => loop {
-        if let Some(v) = inner.next()
-          && let Some(k) = *current_key
-        {
-          return Some((k, v.as_str()));
-        }
+        when!(let (Some(v), Some(k)) = (inner.next(), *current_key) => return Some((k, v.as_str())));
         let (k, vals) = outer.next()?;
         *current_key = Some(k.as_str());
         *inner = vals.iter();
       },
-    }
+    };
   }
 }
 impl From<Vec<(String, String)>> for HttpHeaders {
@@ -207,42 +194,27 @@ impl<'de> Deserialize<'de> for HttpHeaders {
     deserializer.deserialize_seq(HeadersVisitor)
   }
 }
-#[inline]
-pub fn is_forbidden_http_header(name: &str) -> bool {
-  match name.len() {
-    2 => name.eq_ignore_ascii_case("te"),
-    4 => name.eq_ignore_ascii_case("host"),
-    7 => name.eq_ignore_ascii_case("upgrade") || name.eq_ignore_ascii_case("trailer"),
-    10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
-    14 => name.eq_ignore_ascii_case("content-length"),
-    16 => name.eq_ignore_ascii_case("proxy-connection"),
-    17 => name.eq_ignore_ascii_case("transfer-encoding"),
-    18 => name.eq_ignore_ascii_case("proxy-authenticate"),
-    19 => name.eq_ignore_ascii_case("proxy-authorization"),
-    _ => false,
-  }
-}
-/// Returns `true` if `name` is forbidden in HTTP trailer sections per RFC 9110 §6.5.1
-/// (message framing, routing, authentication, caching, content metadata, and hop-by-hop fields).
-#[inline]
-pub fn is_forbidden_http_trailer(name: &str) -> bool {
-  bail_if!(is_forbidden_http_header(name), true);
-  match name.len() {
-    3 => name.eq_ignore_ascii_case("age"),
-    4 => name.eq_ignore_ascii_case("vary") || name.eq_ignore_ascii_case("date") || name.eq_ignore_ascii_case("etag"),
-    5 => name.eq_ignore_ascii_case("range"),
-    6 => name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("expect") || name.eq_ignore_ascii_case("pragma"),
-    7 => name.eq_ignore_ascii_case("expires") || name.eq_ignore_ascii_case("warning"),
-    8 => name.eq_ignore_ascii_case("location") || name.eq_ignore_ascii_case("if-match") || name.eq_ignore_ascii_case("if-range"),
-    10 => name.eq_ignore_ascii_case("set-cookie"),
-    11 => name.eq_ignore_ascii_case("content-md5") || name.eq_ignore_ascii_case("retry-after"),
-    12 => name.eq_ignore_ascii_case("content-type") || name.eq_ignore_ascii_case("max-forwards"),
-    13 => ["authorization", "cache-control", "content-range", "if-none-match", "last-modified"].iter().any(|h| name.eq_ignore_ascii_case(h)),
-    16 => name.eq_ignore_ascii_case("content-encoding") || name.eq_ignore_ascii_case("content-location") || name.eq_ignore_ascii_case("www-authenticate"),
-    17 => name.eq_ignore_ascii_case("if-modified-since"),
-    19 => name.eq_ignore_ascii_case("if-unmodified-since"),
-    _ => false,
-  }
+methods! {
+  #[inline] pub fn is_forbidden_http_header(name: &str) -> bool => match name.len() {
+    2 => name.eq_ignore_ascii_case("te"), 4 => name.eq_ignore_ascii_case("host"), 7 => name.eq_ignore_ascii_case("upgrade") || name.eq_ignore_ascii_case("trailer"),
+    10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"), 14 => name.eq_ignore_ascii_case("content-length"),
+    16 => name.eq_ignore_ascii_case("proxy-connection"), 17 => name.eq_ignore_ascii_case("transfer-encoding"), 18 => name.eq_ignore_ascii_case("proxy-authenticate"),
+    19 => name.eq_ignore_ascii_case("proxy-authorization"), _ => false,
+  };
+  /// Returns `true` if `name` is forbidden in HTTP trailer sections per RFC 9110 §6.5.1
+  /// (message framing, routing, authentication, caching, content metadata, and hop-by-hop fields).
+  #[inline] pub fn is_forbidden_http_trailer(name: &str) -> bool => {
+    bail_if!(is_forbidden_http_header(name), true);
+    match name.len() {
+      3 => name.eq_ignore_ascii_case("age"), 4 => ["vary", "date", "etag"].iter().any(|h| name.eq_ignore_ascii_case(h)), 5 => name.eq_ignore_ascii_case("range"),
+      6 => ["cookie", "expect", "pragma"].iter().any(|h| name.eq_ignore_ascii_case(h)), 7 => name.eq_ignore_ascii_case("expires") || name.eq_ignore_ascii_case("warning"),
+      8 => ["location", "if-match", "if-range"].iter().any(|h| name.eq_ignore_ascii_case(h)), 10 => name.eq_ignore_ascii_case("set-cookie"),
+      11 => name.eq_ignore_ascii_case("content-md5") || name.eq_ignore_ascii_case("retry-after"), 12 => name.eq_ignore_ascii_case("content-type") || name.eq_ignore_ascii_case("max-forwards"),
+      13 => ["authorization", "cache-control", "content-range", "if-none-match", "last-modified"].iter().any(|h| name.eq_ignore_ascii_case(h)),
+      16 => ["content-encoding", "content-location", "www-authenticate"].iter().any(|h| name.eq_ignore_ascii_case(h)),
+      17 => name.eq_ignore_ascii_case("if-modified-since"), 19 => name.eq_ignore_ascii_case("if-unmodified-since"), _ => false,
+    }
+  };
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "bridge-server"))]
 methods! {
