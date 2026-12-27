@@ -2507,3 +2507,72 @@ fn tls_version_bounds_validation_digest_cache_isolation_and_postcard() {
     assert!(!Arc::ptr_eq(&c_min13, &c_max12) && !Arc::ptr_eq(&c_min13, &c_both) && !Arc::ptr_eq(&c_max12, &c_both));
   }
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+http_test!(decompress_bytes_layers_enforces_ratio_budget_and_error_reasons, {
+  use cordis_http::{CompressionEncoding, codec};
+
+  // Empty raw or empty layers return Ok(raw) immediately
+  assert_eq!(codec::decompress_bytes_layers(Bytes::new(), vec![CompressionEncoding::Gzip], Some(1), Some(0)).await.unwrap(), Bytes::new());
+  assert_eq!(codec::decompress_bytes_layers(Bytes::from_static(b"passthrough"), Vec::new(), Some(1), Some(0)).await.unwrap(), Bytes::from_static(b"passthrough"));
+
+  // raw.len() > max_body returns "compressed body exceeded max_body_bytes"
+  let sample = vec![b'x'; 256];
+  let gz_sample = Bytes::from(codec::compress_bytes(CompressionEncoding::Gzip, &sample).unwrap());
+  assert_err_code_msg(
+    &codec::decompress_bytes_layers(gz_sample.clone(), vec![CompressionEncoding::Gzip], Some(gz_sample.len() - 1), None).await.unwrap_err(),
+    HttpErrorCode::DecodeError,
+    "compressed body exceeded max_body_bytes",
+  );
+  assert_err_code_msg(
+    &codec::decompress_bytes_layers(gz_sample.clone(), vec![CompressionEncoding::Deflate, CompressionEncoding::Gzip], Some(gz_sample.len() - 1), Some(10)).await.unwrap_err(),
+    HttpErrorCode::DecodeError,
+    "compressed body exceeded max_body_bytes",
+  );
+
+  // max_ratio = Some(0) enforces the 64 KiB floor on single-layer and multi-layer inputs
+  let floor_ok = vec![b'A'; 64 * 1024];
+  let floor_over = vec![b'A'; 64 * 1024 + 1];
+  for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br, CompressionEncoding::Zstd] {
+    let ok_raw = Bytes::from(codec::compress_bytes(enc, &floor_ok).unwrap());
+    let over_raw = Bytes::from(codec::compress_bytes(enc, &floor_over).unwrap());
+    assert_eq!(codec::decompress_bytes_layers(ok_raw.clone(), vec![enc], Some(256 * 1024), Some(0)).await.unwrap().as_ref(), floor_ok.as_slice());
+    assert_eq!(codec::decompress_bytes_layers(ok_raw.clone(), vec![enc], None, Some(0)).await.unwrap().as_ref(), floor_ok.as_slice());
+    assert_err_code_msg(
+      &codec::decompress_bytes_layers(over_raw.clone(), vec![enc], Some(256 * 1024), Some(0)).await.unwrap_err(),
+      HttpErrorCode::DecodeError,
+      "decompressed body exceeded safety ratio",
+    );
+    assert_err_code_msg(&codec::decompress_bytes_layers(over_raw, vec![enc], None, Some(0)).await.unwrap_err(), HttpErrorCode::DecodeError, "decompressed body exceeded safety ratio");
+    assert_err_code_msg(&codec::decompress_bytes_layers(ok_raw, vec![enc], Some(32 * 1024), Some(0)).await.unwrap_err(), HttpErrorCode::DecodeError, "decompressed body exceeded max_body_bytes");
+  }
+
+  let multi_ok = Bytes::from(codec::compress_bytes(CompressionEncoding::Zstd, &codec::compress_bytes(CompressionEncoding::Gzip, &floor_ok).unwrap()).unwrap());
+  let multi_over = Bytes::from(codec::compress_bytes(CompressionEncoding::Zstd, &codec::compress_bytes(CompressionEncoding::Gzip, &floor_over).unwrap()).unwrap());
+  assert_eq!(codec::decompress_bytes_layers(multi_ok, vec![CompressionEncoding::Gzip, CompressionEncoding::Zstd], Some(256 * 1024), Some(0)).await.unwrap().as_ref(), floor_ok.as_slice());
+  assert_err_code_msg(
+    &codec::decompress_bytes_layers(multi_over, vec![CompressionEncoding::Gzip, CompressionEncoding::Zstd], Some(256 * 1024), Some(0)).await.unwrap_err(),
+    HttpErrorCode::DecodeError,
+    "decompressed body exceeded safety ratio",
+  );
+
+  // Non-zero max_ratio tighter than max_body on single-layer (both inline <= 64 KiB cap and probed > 64 KiB cap) and multi-layer inputs
+  let big = vec![b'Z'; 192 * 1024];
+  for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br, CompressionEncoding::Zstd] {
+    let raw = Bytes::from(codec::compress_bytes(enc, &big).unwrap());
+    assert!(raw.len() < 8 * 1024);
+    // Ratio cap == 64 KiB floor (inline budget directly, no probe)
+    assert_err_code_msg(&codec::decompress_bytes_layers(raw.clone(), vec![enc], Some(512 * 1024), Some(2)).await.unwrap_err(), HttpErrorCode::DecodeError, "decompressed body exceeded safety ratio");
+    // Ratio cap > 64 KiB and < big.len() (triggers inline probe sentinel -> offload -> exact safety ratio error)
+    let ratio = (96 * 1024) / raw.len().max(1);
+    assert!(raw.len() * ratio > 64 * 1024 && raw.len() * ratio < big.len());
+    assert_err_code_msg(&codec::decompress_bytes_layers(raw, vec![enc], Some(512 * 1024), Some(ratio)).await.unwrap_err(), HttpErrorCode::DecodeError, "decompressed body exceeded safety ratio");
+  }
+
+  let multi_big = Bytes::from(codec::compress_bytes(CompressionEncoding::Deflate, &codec::compress_bytes(CompressionEncoding::Gzip, &big).unwrap()).unwrap());
+  assert_err_code_msg(
+    &codec::decompress_bytes_layers(multi_big, vec![CompressionEncoding::Gzip, CompressionEncoding::Deflate], Some(512 * 1024), Some(10)).await.unwrap_err(),
+    HttpErrorCode::DecodeError,
+    "decompressed body exceeded safety ratio",
+  );
+});

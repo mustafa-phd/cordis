@@ -723,17 +723,19 @@ pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<
 
 pub async fn decompress_bytes_layers(raw: Bytes, layers: Vec<CompressionEncoding>, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<Bytes, HttpError> {
   bail_if!(raw.is_empty() || layers.is_empty(), Ok(raw));
-  let ratio_cap = max_ratio.filter(|&r| r > 0).map(|r| raw.len().max(1).saturating_mul(r).max(INLINE_DECOMPRESS_BUDGET_LIMIT));
-  let effective_max = match (max_body, ratio_cap) {
-    (Some(m), Some(rc)) => Some(m.min(rc)),
-    (a, b) => a.or(b),
-  };
-  let mut offload = layers.len() > 1 || raw.len() >= DECOMPRESS_OFFLOAD_THRESHOLD;
+  ensure!(!max_body.is_some_and(|m| raw.len() > m), HttpError::decode_error("compressed body exceeded max_body_bytes"));
+  let budget = Budget::compute(max_body, max_ratio, raw.len(), 0)?;
+  let mut offload = layers.len() > 1 || raw.len() >= DECOMPRESS_OFFLOAD_THRESHOLD || exceeds_inline_expansion_hint(layers[0], raw.as_ref());
   if !offload {
-    let inline_cap = effective_max.map_or(INLINE_DECOMPRESS_BUDGET_LIMIT, |m| m.min(INLINE_DECOMPRESS_BUDGET_LIMIT));
-    match decompress_bytes(layers[0], raw.as_ref(), Some(inline_cap), None) {
+    let use_probe = !budget.rem.is_some_and(|r| r <= INLINE_DECOMPRESS_BUDGET_LIMIT);
+    let inline_budget = if use_probe {
+      Budget { max_body: Some(INLINE_DECOMPRESS_BUDGET_LIMIT), max_ratio: None, comp_in: raw.len(), dec_out: 0, rem: Some(INLINE_DECOMPRESS_BUDGET_LIMIT), reason: INLINE_OFFLOAD_SENTINEL }
+    } else {
+      budget
+    };
+    match decompress_bytes_with_budget(layers[0], raw.as_ref(), inline_budget) {
       Ok(buf) => return Ok(Bytes::from(buf)),
-      Err(e) if e.message().contains("exceeded max_body_bytes") && effective_max.is_none_or(|m| m > inline_cap) => offload = true,
+      Err(e) if use_probe && e.message() == INLINE_OFFLOAD_SENTINEL => offload = true,
       Err(e) => return Err(e),
     }
   }
@@ -742,7 +744,11 @@ pub async fn decompress_bytes_layers(raw: Bytes, layers: Vec<CompressionEncoding
     for &enc in layers.iter().rev() {
       let input = if first { raw.as_ref() } else { buf.as_slice() };
       first = false;
-      buf = decompress_bytes(enc, input, effective_max, None)?;
+      if input.is_empty() {
+        buf.clear();
+        break;
+      }
+      buf = decompress_bytes_with_budget(enc, input, budget)?;
     }
     Ok(Bytes::from(buf))
   })
