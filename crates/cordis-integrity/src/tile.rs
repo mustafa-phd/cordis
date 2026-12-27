@@ -9,8 +9,6 @@ use std::fmt::Write as _;
 use std::io::ErrorKind;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Component, Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
 use std::sync::{PoisonError, RwLock};
 
 use crate::error::IntegrityError;
@@ -269,13 +267,7 @@ mod posix {
   use crate::fxhash::fx_mix;
   use crate::posix as store_posix;
 
-  const WRITE_LOCK_STRIPES: usize = 64;
   const STORE_KIND: &str = "tile";
-
-  #[inline]
-  fn stripe_for(level: u8, index: u64) -> usize {
-    (fx_mix(u64::from(level), index) as usize) & (WRITE_LOCK_STRIPES - 1)
-  }
 
   fn decode_tile_bytes(bytes: &[u8], expected_hashes: usize) -> Result<Vec<Blake3Hash>, IntegrityError> {
     let expected_bytes = expected_hashes * TILE_HASH_LEN;
@@ -308,7 +300,7 @@ mod posix {
     root: PathBuf,
     root_dir: CapDir,
     prefix: String,
-    stripes: Box<[Mutex<()>; WRITE_LOCK_STRIPES]>,
+    stripes: store_posix::WriteLockStripes,
   }
 
   impl PosixTileStore {
@@ -322,8 +314,7 @@ mod posix {
         return Err(IntegrityError::Serialization(format!("invalid tile path prefix: {prefix:?}")));
       }
       let root_dir = store_posix::open_root_dir(&root)?;
-      let stripes = Box::new(std::array::from_fn(|_| Mutex::new(())));
-      Ok(Self { root, root_dir, prefix: prefix.trim_end_matches('/').to_owned(), stripes })
+      Ok(Self { root, root_dir, prefix: prefix.trim_end_matches('/').to_owned(), stripes: store_posix::new_write_lock_stripes() })
     }
     pub fn root(&self) -> &Path {
       &self.root
@@ -394,9 +385,6 @@ mod posix {
       for target in published.iter().rev() {
         let _ = self.root_dir.remove_file(target);
       }
-    }
-    fn sync_dir(&self, rel_dir: &Path) -> Result<(), IntegrityError> {
-      store_posix::sync_dir(&self.root, &self.root_dir, rel_dir, STORE_KIND)
     }
     fn stage_temp_file(&self, target_rel: &Path, bytes: &[u8]) -> Result<PathBuf, IntegrityError> {
       store_posix::stage_temp_file(&self.root, &self.root_dir, target_rel, bytes, STORE_KIND)
@@ -538,7 +526,7 @@ mod posix {
       }
 
       // Acquire stripe locks in strictly ascending order to prevent deadlocks.
-      let mut stripe_ids: Vec<usize> = prepared.iter().map(|t| stripe_for(t.level, t.index)).collect();
+      let mut stripe_ids: Vec<usize> = prepared.iter().map(|t| store_posix::stripe_index(fx_mix(u64::from(t.level), t.index))).collect();
       stripe_ids.sort_unstable();
       stripe_ids.dedup();
       let _guards: Vec<_> = stripe_ids.iter().map(|&s| self.stripes[s].lock().unwrap_or_else(PoisonError::into_inner)).collect();
@@ -594,7 +582,7 @@ mod posix {
         synced_dirs.insert(target.parent().unwrap_or_else(|| Path::new("")));
       }
       for dir in synced_dirs {
-        if let Err(err) = self.sync_dir(dir) {
+        if let Err(err) = store_posix::sync_dir(&self.root, &self.root_dir, dir, STORE_KIND) {
           self.rollback_published(&published);
           return Err(err);
         }

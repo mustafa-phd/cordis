@@ -181,7 +181,7 @@ impl WitnessStateStore for MemoryWitnessStore {
 #[cfg(not(target_arch = "wasm32"))]
 mod posix {
   use std::path::{Path, PathBuf};
-  use std::sync::{Mutex, PoisonError};
+  use std::sync::PoisonError;
 
   use cap_std::fs::Dir as CapDir;
 
@@ -192,15 +192,9 @@ mod posix {
   use crate::hash::blake3_hash;
   use crate::posix as store_posix;
 
-  const WRITE_LOCK_STRIPES: usize = 64;
   const MAX_WITNESS_STATE_BYTES: usize = 256;
   const WITNESS_STATE_LABEL: &str = "witness origin state";
   const STORE_KIND: &str = "witness";
-
-  #[inline]
-  fn stripe_for(origin: &str) -> usize {
-    (fx_hash_str(origin) as usize) & (WRITE_LOCK_STRIPES - 1)
-  }
 
   fn origin_rel_name(origin: &str) -> PathBuf {
     PathBuf::from(format!("{}.state", blake3_hash(origin.as_bytes()).to_hex()))
@@ -217,15 +211,14 @@ mod posix {
   pub struct PosixWitnessStore {
     root: PathBuf,
     root_dir: CapDir,
-    stripes: Box<[Mutex<()>; WRITE_LOCK_STRIPES]>,
+    stripes: store_posix::WriteLockStripes,
   }
 
   impl PosixWitnessStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, IntegrityError> {
       let root = root.into();
       let root_dir = store_posix::open_root_dir(&root)?;
-      let stripes = Box::new(std::array::from_fn(|_| Mutex::new(())));
-      Ok(Self { root, root_dir, stripes })
+      Ok(Self { root, root_dir, stripes: store_posix::new_write_lock_stripes() })
     }
 
     pub fn root(&self) -> &Path {
@@ -253,7 +246,7 @@ mod posix {
     fn advance_origin(&self, origin: &str, expected: WitnessOriginState, next: WitnessOriginState) -> Result<WitnessAdvanceOutcome, IntegrityError> {
       check_monotonic_advance(expected, next)?;
       let rel = origin_rel_name(origin);
-      let _guard = self.stripes[stripe_for(origin)].lock().unwrap_or_else(PoisonError::into_inner);
+      let _guard = self.stripes[store_posix::stripe_index(fx_hash_str(origin))].lock().unwrap_or_else(PoisonError::into_inner);
       let _file_lock = store_posix::lock_exclusive_nofollow(&self.root, &self.root_dir, &origin_lock_name(origin), STORE_KIND)?;
       let existing = self.read_state_file(&rel)?;
       let current = existing.unwrap_or_else(WitnessOriginState::empty);

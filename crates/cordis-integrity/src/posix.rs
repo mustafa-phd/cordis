@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cap_std::ambient_authority;
@@ -13,6 +14,18 @@ use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::{Dir as CapDir, OpenOptions as CapOpenOptions};
 
 use crate::error::IntegrityError;
+
+pub(crate) const WRITE_LOCK_STRIPES: usize = 64;
+pub(crate) type WriteLockStripes = Box<[Mutex<()>; WRITE_LOCK_STRIPES]>;
+
+pub(crate) fn new_write_lock_stripes() -> WriteLockStripes {
+  Box::new(std::array::from_fn(|_| Mutex::new(())))
+}
+
+#[inline]
+pub(crate) fn stripe_index(hash: u64) -> usize {
+  (hash as usize) & (WRITE_LOCK_STRIPES - 1)
+}
 
 static POSIX_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
