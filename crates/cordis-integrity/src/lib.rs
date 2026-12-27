@@ -27,8 +27,6 @@ pub mod ascii;
 mod checkpoint;
 pub mod codec;
 pub mod config_de;
-#[cfg(feature = "pqc")]
-mod envelope;
 #[cfg(feature = "hash")]
 mod error;
 pub mod fxhash;

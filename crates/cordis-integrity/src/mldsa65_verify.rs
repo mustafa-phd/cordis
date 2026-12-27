@@ -32,19 +32,10 @@ const ZETA_TABLE_MONT: [i32; 256] = {
   }
   result
 };
-const KECCAKF_RC_PAIRS: [(u64, u64); 12] = [
-  (0x0000_0000_0000_0001, 0x0000_0000_0000_8082),
-  (0x8000_0000_0000_808A, 0x8000_0000_8000_8000),
-  (0x0000_0000_0000_808B, 0x0000_0000_8000_0001),
-  (0x8000_0000_8000_8081, 0x8000_0000_0000_8009),
-  (0x0000_0000_0000_008A, 0x0000_0000_0000_0088),
-  (0x0000_0000_8000_8009, 0x0000_0000_8000_000A),
-  (0x0000_0000_8000_808B, 0x8000_0000_0000_008B),
-  (0x8000_0000_0000_8089, 0x8000_0000_0000_8003),
-  (0x8000_0000_0000_8002, 0x8000_0000_0000_0080),
-  (0x0000_0000_0000_800A, 0x8000_0000_8000_000A),
-  (0x8000_0000_8000_8081, 0x8000_0000_0000_8080),
-  (0x0000_0000_8000_0001, 0x8000_0000_8000_8008),
+const KECCAKF_RC: [u64; 24] = [
+  0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808A, 0x8000_0000_8000_8000, 0x0000_0000_0000_808B, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+  0x0000_0000_0000_008A, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000A, 0x0000_0000_8000_808B, 0x8000_0000_0000_008B, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+  0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800A, 0x8000_0000_8000_000A, 0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
 ];
 macro_rules! keccak_lc_row {
   ($src:ident, $dst:ident, $d:ident, $base:expr, ($i0:expr, $r0:expr, $d0:expr), ($i1:expr, $r1:expr, $d1:expr), ($i2:expr, $r2:expr, $d2:expr), ($i3:expr, $r3:expr, $d3:expr), ($i4:expr, $r4:expr, $d4:expr) => |$b0:ident, $b1:ident, $b2:ident, $b3:ident, $b4:ident| [$e0:expr, $e1:expr, $e2:expr, $e3:expr, $e4:expr]) => {{
@@ -73,7 +64,7 @@ fn keccak_f1600(st: &mut [u64; 25]) {
   let toggle = |s: &mut [u64; 25]| [1, 2, 8, 12, 17, 20].into_iter().for_each(|i| s[i] = !s[i]);
   toggle(st);
   let mut tmp = [0u64; 25];
-  for &(rc0, rc1) in &KECCAKF_RC_PAIRS {
+  for &[rc0, rc1] in KECCAKF_RC.as_chunks::<2>().0 {
     keccak_round_lc(st, &mut tmp, rc0);
     keccak_round_lc(&tmp, st, rc1);
   }
@@ -318,12 +309,7 @@ impl ExpandedVerifyKey {
     for k in 0..K {
       let (a_row, t1_row) = (&self.a_hat_mont[k], &self.t1_d2_hat_mont[k]);
       for n in 0..256 {
-        let acc = i64::from(a_row[0][n]) * i64::from(z_hat[0][n])
-          + i64::from(a_row[1][n]) * i64::from(z_hat[1][n])
-          + i64::from(a_row[2][n]) * i64::from(z_hat[2][n])
-          + i64::from(a_row[3][n]) * i64::from(z_hat[3][n])
-          + i64::from(a_row[4][n]) * i64::from(z_hat[4][n])
-          - i64::from(t1_row[n]) * i64::from(c_hat[n]);
+        let acc = (0..5).fold(-i64::from(t1_row[n]) * i64::from(c_hat[n]), |acc, l| acc + i64::from(a_row[l][n]) * i64::from(z_hat[l][n]));
         w[n] = mont_reduce(acc);
       }
       inv_ntt_inplace(&mut w);

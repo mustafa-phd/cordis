@@ -79,14 +79,10 @@ fn needs_normalize_key(k: &str) -> bool {
   k.as_bytes().first().is_some_and(u8::is_ascii_lowercase) && k.bytes().any(|b| b.is_ascii_uppercase())
 }
 pub fn normalize_config_key(k: &str) -> Cow<'_, str> {
-  if !needs_normalize_key(k) {
-    return Cow::Borrowed(k);
-  }
+  let true = needs_normalize_key(k) else { return Cow::Borrowed(k) };
   let mut out = String::with_capacity(k.len() + 4);
   for (i, ch) in k.chars().enumerate() {
-    if ch.is_ascii_uppercase() && i > 0 && !out.ends_with('_') {
-      out.push('_');
-    }
+    (ch.is_ascii_uppercase() && i > 0 && !out.ends_with('_')).then(|| out.push('_'));
     out.push(ch.to_ascii_lowercase());
   }
   Cow::Owned(out)
@@ -99,13 +95,9 @@ fn int_range_err(i: i64, ty: &'static str) -> ConfigDecodeError {
 #[cold]
 #[inline(never)]
 fn prefix_field_error(key: &str, err: ConfigDecodeError) -> ConfigDecodeError {
-  match err {
-    ConfigDecodeError::DepthExceeded { max } => ConfigDecodeError::DepthExceeded { max },
-    ConfigDecodeError::Message(msg) => {
-      let dotted = msg.split_once(": ").is_some_and(|(h, _)| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')));
-      ConfigDecodeError::Message(if dotted { format!("{key}.{msg}") } else { format!("{key}: {msg}") })
-    }
-  }
+  let ConfigDecodeError::Message(msg) = err else { return err };
+  let dotted = msg.split_once(": ").is_some_and(|(h, _)| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')));
+  ConfigDecodeError::Message(if dotted { format!("{key}.{msg}") } else { format!("{key}: {msg}") })
 }
 #[derive(Clone, Copy)]
 pub struct ConfigNodeDeserializer<N> {
@@ -143,20 +135,16 @@ impl<'de, N: ConfigNode<'de>> de::Deserializer<'de> for ConfigNodeDeserializer<N
         visitor.visit_f64(f)
       }
       ConfigNodeKind::String(s) => visitor.visit_borrowed_str(s),
-      ConfigNodeKind::Array(len) => visitor.visit_seq(NodeSeqAccess { node: self.node, index: 0, len, options: self.options, depth: self.depth }),
+      ConfigNodeKind::Array(len) => visitor.visit_seq(NodeSeqAccess { de: self, index: 0, len }),
       ConfigNodeKind::Object(len) => {
-        let needs_norm = self.options.normalize_keys && (0..len).any(|i| self.node.object_get(i).is_some_and(|(k, _)| needs_normalize_key(k)));
-        let source = if !needs_norm {
+        let source = if !(self.options.normalize_keys && (0..len).any(|i| self.node.object_get(i).is_some_and(|(k, _)| needs_normalize_key(k)))) {
           MapSource::Direct { node: self.node, index: 0, len }
         } else {
           let (mut out, mut idx_by_key) = (Vec::<(Cow<'de, str>, N)>::with_capacity(len), InlineMap::<Cow<'de, str>, usize, 16>::new());
-          for i in 0..len {
-            let Some((k, v)) = self.node.object_get(i) else { continue };
+          for (k, v) in (0..len).filter_map(|i| self.node.object_get(i)) {
             let key = normalize_config_key(k);
             if self.options.skip_null_fields && matches!(v.kind(), ConfigNodeKind::Null) {
-              if let Some(pos) = idx_by_key.remove(&key) {
-                out[pos].1 = v;
-              }
+              idx_by_key.remove(&key).into_iter().for_each(|pos| out[pos].1 = v);
             } else if let Some(&pos) = idx_by_key.get(&key) {
               out[pos].1 = v;
             } else {
@@ -164,9 +152,7 @@ impl<'de, N: ConfigNode<'de>> de::Deserializer<'de> for ConfigNodeDeserializer<N
               out.push((key, v));
             }
           }
-          if self.options.skip_null_fields {
-            out.retain(|(_, v)| !matches!(v.kind(), ConfigNodeKind::Null));
-          }
+          self.options.skip_null_fields.then(|| out.retain(|(_, v)| !matches!(v.kind(), ConfigNodeKind::Null)));
           MapSource::Normalized(out.into_iter())
         };
         visitor.visit_map(NodeMapAccess { source, active_key: None, next_val: None, options: self.options, depth: self.depth })
@@ -189,15 +175,13 @@ impl<'de, N: ConfigNode<'de>> de::Deserializer<'de> for ConfigNodeDeserializer<N
       ConfigNodeKind::String(s) => visitor.visit_enum(IntoDeserializer::<ConfigDecodeError>::into_deserializer(s)),
       ConfigNodeKind::Object(1) => {
         let (variant, payload) = self.node.object_get(0).ok_or_else(|| ConfigDecodeError::Message("empty enum object".into()))?;
-        visitor.visit_enum(NodeEnumAccess { variant, payload, options: self.options, depth: self.depth })
+        visitor.visit_enum(NodeEnumAccess { variant, de: ConfigNodeDeserializer { node: payload, ..self } })
       }
       _ => Err(ConfigDecodeError::Message(format!("expected string or single-entry object for enum, got {}", self.node.type_name()))),
     }
   }
   fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    if self.options.check_ignored_depth {
-      check_depth(self.node, self.depth, self.options.max_depth)?;
-    }
+    self.options.check_ignored_depth.then(|| check_depth(self.node, self.depth, self.options.max_depth)).transpose()?;
     visitor.visit_unit()
   }
   serde::forward_to_deserialize_any! {
@@ -205,19 +189,16 @@ impl<'de, N: ConfigNode<'de>> de::Deserializer<'de> for ConfigNodeDeserializer<N
   }
 }
 struct NodeSeqAccess<N> {
-  node: N,
+  de: ConfigNodeDeserializer<N>,
   index: usize,
   len: usize,
-  options: ConfigDecodeOptions,
-  depth: usize,
 }
 impl<'de, N: ConfigNode<'de>> SeqAccess<'de> for NodeSeqAccess<N> {
   type Error = ConfigDecodeError;
   fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
-    let idx = self.index;
-    let Some(child) = (idx < self.len).then(|| self.node.array_get(idx)).flatten() else { return Ok(None) };
-    self.index = idx + 1;
-    seed.deserialize(child_deserializer(child, self.options, self.depth)?).map(Some)
+    let Some(child) = (self.index < self.len).then(|| self.de.node.array_get(self.index)).flatten() else { return Ok(None) };
+    self.index += 1;
+    seed.deserialize(child_deserializer(child, self.de.options, self.de.depth)?).map(Some)
   }
   fn size_hint(&self) -> Option<usize> {
     Some(self.len.saturating_sub(self.index))
@@ -250,45 +231,32 @@ impl<'de, N: ConfigNode<'de>> NodeMapAccess<'de, N> {
     }
   }
 }
-fn deserialize_cow_key<'de, K: DeserializeSeed<'de>>(key: &Cow<'de, str>, seed: K) -> Result<K::Value, ConfigDecodeError> {
-  match key {
-    Cow::Borrowed(s) => seed.deserialize(de::value::BorrowedStrDeserializer::<ConfigDecodeError>::new(s)),
-    Cow::Owned(s) => seed.deserialize(de::value::StrDeserializer::<ConfigDecodeError>::new(s.as_str())),
-  }
-}
 impl<'de, N: ConfigNode<'de>> MapAccess<'de> for NodeMapAccess<'de, N> {
   type Error = ConfigDecodeError;
   fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-    let Some((k, v)) = self.next_pair() else {
-      self.active_key = None;
-      return Ok(None);
-    };
+    let Some((k, v)) = self.next_pair() else { return (self.active_key = None, Ok(None)).1 };
     self.next_val = Some(v);
-    deserialize_cow_key(self.active_key.insert(k), seed).map(Some)
+    match self.active_key.insert(k) {
+      Cow::Borrowed(s) => seed.deserialize(de::value::BorrowedStrDeserializer::<ConfigDecodeError>::new(s)),
+      Cow::Owned(s) => seed.deserialize(de::value::StrDeserializer::<ConfigDecodeError>::new(s.as_str())),
+    }
+    .map(Some)
   }
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
     let key = self.active_key.take();
     let node = self.next_val.take().ok_or_else(|| ConfigDecodeError::Message("missing map value".into()))?;
     child_deserializer(node, self.options, self.depth).and_then(|de| seed.deserialize(de)).map_err(|err| key.map_or(err.clone(), |k| prefix_field_error(&k, err)))
   }
-  fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, kseed: K, vseed: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
-    let Some((k, node)) = self.next_pair() else { return Ok(None) };
-    let key = deserialize_cow_key(&k, kseed)?;
-    let val = child_deserializer(node, self.options, self.depth).and_then(|de| vseed.deserialize(de)).map_err(|err| prefix_field_error(&k, err))?;
-    Ok(Some((key, val)))
-  }
   fn size_hint(&self) -> Option<usize> {
     match &self.source {
-      MapSource::Direct { index, len, .. } => (!self.options.skip_null_fields).then_some(len.saturating_sub(*index)),
       MapSource::Normalized(it) => Some(it.len()),
+      MapSource::Direct { index, len, .. } => (!self.options.skip_null_fields).then_some(len.saturating_sub(*index)),
     }
   }
 }
 struct NodeEnumAccess<'de, N> {
   variant: &'de str,
-  payload: N,
-  options: ConfigDecodeOptions,
-  depth: usize,
+  de: ConfigNodeDeserializer<N>,
 }
 impl<'de, N: ConfigNode<'de>> EnumAccess<'de> for NodeEnumAccess<'de, N> {
   type Error = ConfigDecodeError;
@@ -300,15 +268,15 @@ impl<'de, N: ConfigNode<'de>> EnumAccess<'de> for NodeEnumAccess<'de, N> {
 impl<'de, N: ConfigNode<'de>> VariantAccess<'de> for NodeEnumAccess<'de, N> {
   type Error = ConfigDecodeError;
   fn unit_variant(self) -> Result<(), Self::Error> {
-    if matches!(self.payload.kind(), ConfigNodeKind::Null) { Ok(()) } else { Err(ConfigDecodeError::Message(format!("expected unit variant, got {}", self.payload.type_name()))) }
+    if matches!(self.de.node.kind(), ConfigNodeKind::Null) { Ok(()) } else { Err(ConfigDecodeError::Message(format!("expected unit variant, got {}", self.de.node.type_name()))) }
   }
   fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
-    seed.deserialize(child_deserializer(self.payload, self.options, self.depth)?)
+    seed.deserialize(child_deserializer(self.de.node, self.de.options, self.de.depth)?)
   }
   fn tuple_variant<V: Visitor<'de>>(self, _: usize, visitor: V) -> Result<V::Value, Self::Error> {
-    de::Deserializer::deserialize_seq(child_deserializer(self.payload, self.options, self.depth)?, visitor)
+    de::Deserializer::deserialize_seq(child_deserializer(self.de.node, self.de.options, self.de.depth)?, visitor)
   }
   fn struct_variant<V: Visitor<'de>>(self, _: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-    de::Deserializer::deserialize_map(child_deserializer(self.payload, self.options, self.depth)?, visitor)
+    de::Deserializer::deserialize_map(child_deserializer(self.de.node, self.de.options, self.de.depth)?, visitor)
   }
 }

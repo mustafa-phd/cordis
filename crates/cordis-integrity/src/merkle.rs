@@ -15,7 +15,6 @@ const MERKLE_EMPTY_ROOT: Blake3Hash = Blake3Hash::from_bytes([
   0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
 ]);
 /// RFC 9162 empty tree root (`BLAKE3("")`).
-#[inline]
 pub const fn merkle_empty_root() -> Blake3Hash {
   MERKLE_EMPTY_ROOT
 }
@@ -36,11 +35,9 @@ pub fn merkle_node_hash(left: &Blake3Hash, right: &Blake3Hash) -> Blake3Hash {
 }
 /// Largest power of two strictly less than `n` (requires `n >= 2`).
 #[cfg(feature = "ledger")]
-#[inline]
 pub(crate) const fn largest_power_of_two_less_than(n: u64) -> u64 {
   1u64 << (63 - (n - 1).leading_zeros())
 }
-#[inline]
 fn fold_peaks(peaks: &[Blake3Hash]) -> Option<Blake3Hash> {
   let (&last, init) = peaks.split_last()?;
   Some(init.iter().rev().fold(last, |acc, left| merkle_node_hash(left, &acc)))
@@ -62,28 +59,22 @@ impl MerkleFrontier {
       .then_some(Self { size, peaks })
       .ok_or_else(|| IntegrityError::Serialization(alloc::format!("merkle frontier peak count mismatch: expected {expected} for size {size}, got {actual}")))
   }
-  #[inline]
   pub const fn len(&self) -> u64 {
     self.size
   }
-  #[inline]
   pub const fn is_empty(&self) -> bool {
     self.size == 0
   }
-  #[inline]
   pub fn peaks(&self) -> &[Blake3Hash] {
     &self.peaks
   }
   pub fn push(&mut self, entry_hash: &Blake3Hash) {
     self.push_leaf_hash(merkle_leaf_hash(entry_hash));
   }
-  #[inline]
   pub(crate) fn push_leaf_hash(&mut self, mut cur: Blake3Hash) {
     let mut s = self.size;
     while (s & 1) == 1 {
-      if let Some(left) = self.peaks.pop() {
-        cur = merkle_node_hash(&left, &cur);
-      }
+      self.peaks.pop().into_iter().for_each(|left| cur = merkle_node_hash(&left, &cur));
       s >>= 1;
     }
     self.peaks.push(cur);
@@ -94,15 +85,11 @@ impl MerkleFrontier {
   }
   #[cfg(feature = "ledger")]
   pub(crate) fn subtree_hash(&self, lo: u64, hi: u64) -> Option<Blake3Hash> {
-    if lo >= hi || hi > self.size {
-      return None;
-    }
+    (lo < hi && hi <= self.size).then_some(())?;
     let (mut pos, mut rem, mut idx, mut start_idx, mut end_idx) = (0u64, self.size, 0usize, None, None);
     while rem != 0 {
       let span = 1u64 << (63 - rem.leading_zeros());
-      if pos == lo {
-        start_idx = Some(idx);
-      }
+      (pos == lo).then(|| start_idx = Some(idx));
       (pos, idx, rem) = (pos + span, idx + 1, rem ^ span);
       if pos == hi {
         end_idx = Some(idx);
@@ -125,7 +112,6 @@ impl MerkleInclusionProof {
     verify_inclusion(self, entry_hash, root)
   }
 }
-#[inline]
 fn advance_rfc9162(fn_idx: &mut u64, sn: &mut u64, hashes: &[Blake3Hash], mut step: impl FnMut(&Blake3Hash, bool)) -> Result<(), IntegrityError> {
   for h in hashes {
     (*sn != 0).then_some(()).ok_or(IntegrityError::VerificationFailed)?;
