@@ -1,5 +1,5 @@
 pub use cordis_http::IpRange;
-use cordis_http::normalize_ip;
+use cordis_http::{HostPatternSet, normalize_ip, parse_port_bytes};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -36,22 +36,6 @@ fn trim_ip_token(raw: &str) -> &str {
     e -= 1;
   }
   &raw[s..e]
-}
-
-#[inline]
-fn parse_port_u16(b: &[u8]) -> Option<u16> {
-  if b.is_empty() || b.len() > 5 {
-    return None;
-  }
-  let mut port = 0u32;
-  for &c in b {
-    let d = c.wrapping_sub(b'0');
-    if d > 9 {
-      return None;
-    }
-    port = port * 10 + u32::from(d);
-  }
-  u16::try_from(port).ok()
 }
 
 #[inline]
@@ -103,18 +87,7 @@ fn parse_ipv4_opt_port(b: &[u8]) -> Option<Ipv4Addr> {
   if i == len {
     return Some(Ipv4Addr::from(octets));
   }
-  if b[i] != b':' || i + 1 >= len || len - (i + 1) > 5 {
-    return None;
-  }
-  let mut port = 0u32;
-  for &c in &b[i + 1..] {
-    let d = c.wrapping_sub(b'0');
-    if d > 9 {
-      return None;
-    }
-    port = port * 10 + u32::from(d);
-  }
-  (port <= u32::from(u16::MAX)).then(|| Ipv4Addr::from(octets))
+  (b[i] == b':' && parse_port_bytes(&b[i + 1..]).is_some()).then(|| Ipv4Addr::from(octets))
 }
 
 #[inline]
@@ -204,7 +177,7 @@ pub fn parse_ip(raw: &str) -> Option<IpAddr> {
   if b[0] == b'[' {
     let close = b[1..].iter().position(|&c| c == b']')? + 1;
     let after = &b[close + 1..];
-    if !after.is_empty() && (after[0] != b':' || parse_port_u16(&after[1..]).is_none()) {
+    if !after.is_empty() && (after[0] != b':' || parse_port_bytes(&after[1..]).is_none()) {
       return None;
     }
     let v6 = parse_ipv6_fast(&s[1..close])?;
@@ -229,52 +202,10 @@ pub enum TrustProxyConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FastCidrs {
-  v4: Box<[(u32, u32)]>,
-  v6: Box<[(u128, u128)]>,
-}
-impl FastCidrs {
-  fn from_ranges(ranges: Vec<IpRange>) -> Self {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    for r in ranges {
-      match r.parts() {
-        (IpAddr::V4(ip), pfx) => {
-          let m = if pfx == 0 { 0 } else { !0u32 << (32 - pfx.min(32)) };
-          v4.push((u32::from(ip) & m, m));
-        }
-        (IpAddr::V6(ip), pfx) => {
-          let m = if pfx == 0 { 0 } else { !0u128 << (128 - pfx.min(128)) };
-          v6.push((u128::from(ip) & m, m));
-        }
-      }
-    }
-    v4.sort_unstable();
-    v4.dedup();
-    v6.sort_unstable();
-    v6.dedup();
-    Self { v4: v4.into_boxed_slice(), v6: v6.into_boxed_slice() }
-  }
-  #[inline]
-  fn matches(&self, ip: IpAddr) -> bool {
-    match ip {
-      IpAddr::V4(a) => {
-        let bits = u32::from(a);
-        self.v4.iter().any(|&(net, mask)| (bits & mask) == net)
-      }
-      IpAddr::V6(a) => {
-        let bits = u128::from(a);
-        self.v6.iter().any(|&(net, mask)| (bits & mask) == net)
-      }
-    }
-  }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum CompiledTrustProxy {
   None,
   Hops(usize),
-  Ranges(FastCidrs),
+  Ranges(Box<HostPatternSet>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,7 +233,7 @@ impl TrustProxyMatcher {
             }
           }
         }
-        CompiledTrustProxy::Ranges(FastCidrs::from_ranges(ranges))
+        CompiledTrustProxy::Ranges(Box::new(HostPatternSet::from_ip_ranges(ranges)))
       }
     };
     Self(inner)
@@ -323,11 +254,11 @@ impl TrustProxyMatcher {
           client = ip;
         }
       }
-      CompiledTrustProxy::Ranges(cidrs) if cidrs.matches(client) => {
+      CompiledTrustProxy::Ranges(cidrs) if cidrs.matches_normalized_cidr_ip(client) => {
         for part in xff.rsplit(',') {
           let Some(ip) = parse_ip(part) else { break };
           client = ip;
-          if !cidrs.matches(ip) {
+          if !cidrs.matches_normalized_cidr_ip(ip) {
             break;
           }
         }

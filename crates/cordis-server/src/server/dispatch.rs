@@ -612,55 +612,31 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   })
 }
 
-fn push_json_str(buf: &mut ntex::util::BytesMut, s: &str) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
-    buf.extend_from_slice(s.as_bytes());
-    return;
+fn write_error_json(format: ErrorFormat, status: u16, message: &str, code: Option<&str>) -> (NativeBytes, HeaderValue) {
+  #[derive(serde::Serialize)]
+  struct LegacyError<'a> {
+    status: u16,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
   }
-  for &b in s.as_bytes() {
-    match b {
-      b'"' => buf.extend_from_slice(b"\\\""),
-      b'\\' => buf.extend_from_slice(b"\\\\"),
-      b'\x08' => buf.extend_from_slice(b"\\b"),
-      b'\x0c' => buf.extend_from_slice(b"\\f"),
-      b'\n' => buf.extend_from_slice(b"\\n"),
-      b'\r' => buf.extend_from_slice(b"\\r"),
-      b'\t' => buf.extend_from_slice(b"\\t"),
-      0..=0x1f => buf.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]),
-      _ => buf.extend_from_slice(&[b]),
-    }
+  #[derive(serde::Serialize)]
+  struct ProblemDetailsError<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
   }
-}
-
-fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&str>) -> (NativeBytes, HeaderValue) {
-  let mut num = [0u8; 20];
-  let st = cordis_integrity::ascii::fmt_u64(u64::from(status), &mut num);
-  let mut buf = ntex::util::BytesMut::with_capacity(96 + msg.len() + code.map_or(0, str::len));
-  let ct = match format {
-    ErrorFormat::Legacy => {
-      buf.extend_from_slice(b"{\"status\":");
-      buf.extend_from_slice(st);
-      buf.extend_from_slice(b",\"message\":\"");
-      push_json_str(&mut buf, msg);
-      HeaderValue::from_static("application/json")
-    }
-    ErrorFormat::ProblemDetails => {
-      buf.extend_from_slice(b"{\"type\":\"about:blank\",\"title\":\"");
-      buf.extend_from_slice(default_status_message(status).as_bytes());
-      buf.extend_from_slice(b"\",\"status\":");
-      buf.extend_from_slice(st);
-      buf.extend_from_slice(b",\"detail\":\"");
-      push_json_str(&mut buf, msg);
-      HeaderValue::from_static("application/problem+json")
-    }
-  };
-  if let Some(c) = code {
-    buf.extend_from_slice(b"\",\"code\":\"");
-    push_json_str(&mut buf, c);
+  match format {
+    ErrorFormat::Legacy => (NativeBytes::from(serde_json::to_vec(&LegacyError { status, message, code }).unwrap_or_default()), HeaderValue::from_static("application/json")),
+    ErrorFormat::ProblemDetails => (
+      NativeBytes::from(serde_json::to_vec(&ProblemDetailsError { kind: "about:blank", title: default_status_message(status), status, detail: message, code }).unwrap_or_default()),
+      HeaderValue::from_static("application/problem+json"),
+    ),
   }
-  buf.extend_from_slice(b"\"}");
-  (buf.freeze(), ct)
 }
 
 async fn run_error_hook(h: &OnErrorHook, req: &Request, res: &Response, err: &mut ServerError, deadline: Option<tokio::time::Instant>) -> bool {
