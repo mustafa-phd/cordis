@@ -1,8 +1,6 @@
 //! Escaped-by-default streaming server-side HTML renderer for Cordis.
-
 #![no_std]
 #![forbid(unsafe_code)]
-
 extern crate alloc;
 #[cfg(feature = "runtime")]
 extern crate std;
@@ -26,7 +24,6 @@ mod scan;
 #[cfg(feature = "runtime")]
 mod stream;
 mod value;
-
 #[cfg(feature = "runtime")]
 pub use error::*;
 #[cfg(feature = "runtime")]
