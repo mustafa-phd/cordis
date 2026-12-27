@@ -1,21 +1,17 @@
+use crate::cli::{KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
+use crate::wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file};
 use crate::{
   DEFAULT_WASM_BUILD_TARGET, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, SECRET_KEY_FILE_VERSION, SUPPORTED_WIT_WORLDS,
-  cli::{KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions},
   decode_postcard, encode_postcard, ensure, read_bounded_bytes,
-  wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file},
 };
 use cordis_fs::{SafeOpenOptions, open_file_leaf_nofollow};
 use cordis_integrity::{Blake3Hash, IntegrityLedger, KeyRoles, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, PostcardCodec as _, TrustStore, Zeroizing};
 use cordis_package_wasm::{
-  WasmHostError, WasmPluginManifest, decode_wasm_envelope, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact, validate_wasm_component_header,
-  wasm_signature_sidecar_path,
+  WasmHostError, WasmPluginManifest, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact, validate_wasm_component_header, wasm_signature_sidecar_path,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-  path::{Path, PathBuf},
-  time::{SystemTime, UNIX_EPOCH},
-};
-
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone)]
 pub struct KeygenOutput {
   pub secret_key_path: PathBuf,
@@ -100,73 +96,47 @@ pub struct PluginBuildConfig {
   #[serde(default)]
   pub artifact: Option<String>,
 }
-
+fn fmt_kv(f: &mut std::fmt::Formatter<'_>, title: &str, width: usize, rows: &[(&str, &dyn std::fmt::Display)]) -> std::fmt::Result {
+  f.write_str(title)?;
+  rows.iter().try_for_each(|(k, v)| write!(f, "\n{k:<width$}: {v}"))
+}
 impl std::fmt::Display for KeygenOutput {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    let ts = self.trust_store_path.as_ref().map_or_else(String::new, |p| format!("\nTrust store: {}", p.display()));
-    write!(
-      f,
-      "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}{ts}\nRole       : {}\nKey ID     : {}",
-      self.secret_key_path.display(),
-      self.public_key_path.display(),
-      self.role,
-      self.key_id.to_hex()
-    )
+    let (sk, pk, kid, ts_d) = (self.secret_key_path.display(), self.public_key_path.display(), self.key_id.to_hex(), self.trust_store_path.as_ref().map(|p| p.display()));
+    let mut rows: Vec<(&str, &dyn std::fmt::Display)> = vec![("Secret key", &sk), ("Public key", &pk)];
+    ts_d.as_ref().into_iter().for_each(|ts| rows.push(("Trust store", ts)));
+    rows.extend([("Role", &self.role as &dyn std::fmt::Display), ("Key ID", &kid)]);
+    fmt_kv(f, "Generated ML-DSA-65 keypair", 11, &rows)
   }
 }
 impl std::fmt::Display for SignWasmOutput {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(
-      f,
-      "Signed WASM component\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}",
-      self.wasm_path.display(),
-      self.signature_path.display(),
-      self.plugin_name,
-      self.digest.to_hex(),
-      self.signer_key_id.to_hex()
-    )
+    let (w, s, d, k) = (self.wasm_path.display(), self.signature_path.display(), self.digest.to_hex(), self.signer_key_id.to_hex());
+    fmt_kv(f, "Signed WASM component", 10, &[("WASM", &w), ("Signature", &s), ("Plugin", &self.plugin_name), ("Digest", &d), ("Signer ID", &k)])
   }
 }
 impl std::fmt::Display for SignLedgerOutput {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(
-      f,
-      "Signed integrity ledger\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}",
-      self.ledger_path.display(),
-      self.signature_path.display(),
-      self.entry_count,
-      self.head_hash.to_hex(),
-      self.signer_key_id.to_hex()
-    )
+    let (l, s, h, k) = (self.ledger_path.display(), self.signature_path.display(), self.head_hash.to_hex(), self.signer_key_id.to_hex());
+    fmt_kv(f, "Signed integrity ledger", 10, &[("Ledger", &l), ("Signature", &s), ("Entries", &self.entry_count), ("Head Hash", &h), ("Signer ID", &k)])
   }
 }
 impl std::fmt::Display for VerifyLedgerOutput {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let (l, h) = (self.ledger_path.display(), self.head_hash.to_hex());
     match (&self.signature_path, &self.signer_key_id) {
-      (Some(sig), Some(kid)) => write!(
-        f,
-        "Verified integrity ledger and checkpoint\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}",
-        self.ledger_path.display(),
-        sig.display(),
-        self.entry_count,
-        self.head_hash.to_hex(),
-        kid.to_hex()
-      ),
-      _ => write!(f, "Verified integrity ledger\nLedger    : {}\nEntries   : {}\nHead Hash : {}", self.ledger_path.display(), self.entry_count, self.head_hash.to_hex()),
+      (Some(sig), Some(kid)) => {
+        let (sd, kh) = (sig.display(), kid.to_hex());
+        fmt_kv(f, "Verified integrity ledger and checkpoint", 10, &[("Ledger", &l), ("Signature", &sd), ("Entries", &self.entry_count), ("Head Hash", &h), ("Signer ID", &kh)])
+      }
+      _ => fmt_kv(f, "Verified integrity ledger", 10, &[("Ledger", &l), ("Entries", &self.entry_count), ("Head Hash", &h)]),
     }
   }
 }
 impl std::fmt::Display for VerifyWasmOutput {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(
-      f,
-      "Verified WASM signature\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}",
-      self.wasm_path.display(),
-      self.signature_path.display(),
-      self.plugin_name.as_deref().unwrap_or("<unspecified>"),
-      self.digest.to_hex(),
-      self.signer_key_id.to_hex()
-    )
+    let (w, s, p, d, k) = (self.wasm_path.display(), self.signature_path.display(), self.plugin_name.as_deref().unwrap_or("<unspecified>"), self.digest.to_hex(), self.signer_key_id.to_hex());
+    fmt_kv(f, "Verified WASM signature", 10, &[("WASM", &w), ("Signature", &s), ("Plugin", &p), ("Digest", &d), ("Signer ID", &k)])
   }
 }
 pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
@@ -188,7 +158,6 @@ pub enum PluginToolchain {
   Auto,
   Rust,
 }
-
 impl PluginToolchain {
   pub fn parse(raw: &str) -> Result<Self, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -217,7 +186,14 @@ pub fn validate_secret_key_permissions(path: &Path) -> Result<(), String> {
   open_secret_key_checked(path).map(|_| ())
 }
 pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
-  decode_secret_key(&read_secret_key_bytes_safe(p)?, p)
+  use std::io::Read as _;
+  let mut buf = Zeroizing::new(Vec::new());
+  open_secret_key_checked(p)?.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {}: {e}", p.display()))?;
+  ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)", p.display()))?;
+  let false = buf.len() == ML_DSA_65_SECRET_KEY_LEN else { return MlDsa65SecretKey::try_from_slice(&buf).map_err(|e| format!("invalid raw secret key: {e}")) };
+  let env: SecretKeyFileEnvelope = decode_postcard(&buf).map_err(|e| format!("invalid secret key envelope: {e}"))?;
+  ensure(env.version == SECRET_KEY_FILE_VERSION, || format!("unsupported secret key version {} in {}", env.version, p.display()))?;
+  MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| format!("invalid secret key: {e}"))
 }
 pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String> {
   let owned = p.to_path_buf();
@@ -254,15 +230,6 @@ fn de_str_or_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, 
     OneOrMany::Null => Vec::new(),
   })
 }
-fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> {
-  if b.len() == ML_DSA_65_SECRET_KEY_LEN {
-    return MlDsa65SecretKey::try_from_slice(b).map_err(|e| format!("invalid raw secret key: {e}"));
-  }
-  let env: SecretKeyFileEnvelope = decode_postcard(b).map_err(|e| format!("invalid secret key envelope: {e}"))?;
-  ensure(env.version == SECRET_KEY_FILE_VERSION, || format!("unsupported secret key version {} in {}", env.version, p.display()))?;
-  MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| format!("invalid secret key: {e}"))
-}
-
 impl std::fmt::Display for PluginToolchain {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.write_str(self.as_str())
@@ -271,35 +238,18 @@ impl std::fmt::Display for PluginToolchain {
 pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
   let (t, perr) = (path.trim(), |r: String| PluginPolicyError { path: path.into(), reason: r });
   ensure(!t.is_empty(), || perr("plugin path cannot be empty".into()))?;
-  if let Some(ext) = find_forbidden_native_extension(t) {
-    return Err(perr(format!("native plugin/addon ({ext}) is forbidden; only .wasm plugins are allowed")));
-  }
+  let None = find_forbidden_native_extension(t) else {
+    return Err(perr(format!("native plugin/addon ({}) is forbidden; only .wasm plugins are allowed", find_forbidden_native_extension(t).unwrap_or_default())));
+  };
   ensure(is_wasm_path(t), || perr("only .wasm plugin modules are supported".into()))
 }
 fn read_verified_ledger(path: &Path) -> Result<IntegrityLedger, String> {
-  let raw = read_bounded_bytes(path, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
-  IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))
-}
-fn read_secret_key_bytes_safe(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-  use std::io::Read as _;
-  let mut buf = Zeroizing::new(Vec::new());
-  open_secret_key_checked(path)?.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {}: {e}", path.display()))?;
-  ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)", path.display()))?;
-  Ok(buf)
+  IntegrityLedger::from_postcard_verified(&read_bounded_bytes(path, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?).map_err(|e| format!("invalid ledger: {e}"))
 }
 fn default_trust_store_path(pk_path: &Path) -> PathBuf {
-  let raw = pk_path.as_os_str().to_string_lossy();
-  let lower = raw.to_ascii_lowercase();
-  if lower.ends_with(".trust.postcard") {
-    return pk_path.to_path_buf();
-  }
-  let trim = if lower.ends_with(".pk") {
-    3
-  } else if lower.ends_with(".pub") {
-    4
-  } else {
-    0
-  };
+  let (raw, lower) = (pk_path.as_os_str().to_string_lossy(), pk_path.as_os_str().to_string_lossy().to_ascii_lowercase());
+  let false = lower.ends_with(".trust.postcard") else { return pk_path.to_path_buf() };
+  let trim = if lower.ends_with(".pk") { 3 } else { usize::from(lower.ends_with(".pub")) * 4 };
   PathBuf::from(format!("{}.trust.postcard", &raw[..raw.len() - trim]))
 }
 pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
@@ -348,24 +298,19 @@ pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
   let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
   let ts_p = o.out_trust_store.as_deref().map(PathBuf::from).or_else(|| (o.role != KeygenRole::Operational).then(|| default_trust_store_path(&pk_p)));
   let kp = MlDsa65Keypair::generate().map_err(|e| format!("keygen failed: {e}"))?;
-  let key_id = kp.public_key().key_id();
   let env = SecretKeyFileEnvelope { version: SECRET_KEY_FILE_VERSION, secret_key_bytes: Zeroizing::new(kp.secret_key().try_to_bytes().map_err(|e| format!("encode secret key: {e}"))?.to_vec()) };
-  let sk_b = Zeroizing::new(encode_postcard(&env).map_err(|e| format!("encode secret key: {e}"))?);
-  let pk_b = kp.public_key().to_postcard().map_err(|e| format!("encode public key: {e}"))?;
+  let (sk_b, pk_b) = (Zeroizing::new(encode_postcard(&env).map_err(|e| format!("encode secret key: {e}"))?), kp.public_key().to_postcard().map_err(|e| format!("encode public key: {e}"))?);
   let ts_b = ts_p
     .as_ref()
     .map(|_| {
-      let mut store = TrustStore::new();
-      store.insert_with_roles(kp.public_key().clone(), o.role.to_key_roles()).map_err(|e| format!("build trust store: {e}"))?;
-      store.to_postcard().map_err(|e| format!("encode trust store: {e}"))
+      let mut s = TrustStore::new();
+      s.insert_with_roles(kp.public_key().clone(), o.role.to_key_roles()).map_err(|e| format!("build trust store: {e}"))?;
+      s.to_postcard().map_err(|e| format!("encode trust store: {e}"))
     })
     .transpose()?;
-  let mut written: Vec<PathBuf> = Vec::with_capacity(3);
+  let mut written = Vec::with_capacity(3);
   let mut write_checked = |p: &'static str, path: &Path, bytes: &[u8], mode: u32| -> Result<(), String> {
-    if let Err(err) = cordis_fs::write_file_atomic_nofollow(path, bytes, mode, p, o.force) {
-      (!o.force).then(|| written.iter().for_each(|w| _ = std::fs::remove_file(w)));
-      return Err(err);
-    }
+    cordis_fs::write_file_atomic_nofollow(path, bytes, mode, p, o.force).inspect_err(|_| _ = (!o.force).then(|| written.iter().for_each(|w| _ = std::fs::remove_file(w))))?;
     written.push(path.to_path_buf());
     Ok(())
   };
@@ -374,16 +319,13 @@ pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
     write_checked("trust store", &pk_p, ts_b.as_deref().unwrap_or(&pk_b), 0o644)?;
   } else {
     write_checked("public key", &pk_p, &pk_b, 0o644)?;
-    if let (Some(trust_path), Some(bytes)) = (&ts_p, &ts_b) {
-      write_checked("trust store", trust_path, bytes, 0o644)?;
-    }
+    ts_p.as_deref().zip(ts_b.as_deref()).map_or(Ok(()), |(tp, b)| write_checked("trust store", tp, b, 0o644))?;
   }
-  Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, trust_store_path: ts_p, role: o.role, key_id })
+  Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, trust_store_path: ts_p, role: o.role, key_id: kp.public_key().key_id() })
 }
 pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
-  let (wp, sk_path) = (PathBuf::from(&o.wasm_path), Path::new(&o.secret_key_path));
-  validate_secret_key_permissions(sk_path)?;
-  let (bytes, sk) = (read_valid_wasm(&wp)?, load_secret_key(sk_path)?);
+  let (wp, sk) = (PathBuf::from(&o.wasm_path), load_secret_key(Path::new(&o.secret_key_path))?);
+  let bytes = read_valid_wasm(&wp)?;
   let manifest = load_sign_or_verify_manifest(&wp, o.manifest_path.as_deref())?;
   let pname = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None).ok_or_else(|| "unable to determine plugin name (pass --plugin-name)".to_string())?;
   let env = sign_wasm_artifact(&sk, &bytes, Some(pname.clone()), manifest.as_ref()).map_err(|e| format!("sign failed: {e}"))?;
@@ -392,9 +334,8 @@ pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
   Ok(SignWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: pname })
 }
 pub fn run_sign_ledger_at(ledger_path: &Path, secret_key_path: &Path, out_path: Option<&Path>) -> Result<SignLedgerOutput, String> {
-  validate_secret_key_permissions(secret_key_path)?;
-  let ledger = read_verified_ledger(ledger_path)?;
-  let cp = ledger.sign_checkpoint(&load_secret_key(secret_key_path)?).map_err(|e| format!("sign checkpoint: {e}"))?;
+  let sk = load_secret_key(secret_key_path)?;
+  let cp = read_verified_ledger(ledger_path)?.sign_checkpoint(&sk).map_err(|e| format!("sign checkpoint: {e}"))?;
   let sp = out_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
   write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
   Ok(SignLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: sp, entry_count: cp.entry_count, head_hash: cp.head_hash, signer_key_id: cp.key_id })
@@ -402,46 +343,40 @@ pub fn run_sign_ledger_at(ledger_path: &Path, secret_key_path: &Path, out_path: 
 pub fn run_verify_ledger_at(ledger_path: &Path, sig_path: Option<&Path>, trust_keys: &[String]) -> Result<VerifyLedgerOutput, String> {
   let ledger = read_verified_ledger(ledger_path)?;
   let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
-  if sig_path.is_none() && trust_keys.is_empty() {
+  let false = (sig_path.is_none() && trust_keys.is_empty()) else {
     return Ok(VerifyLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: None, entry_count, head_hash, signer_key_id: None });
-  }
-  ensure(!(trust_keys.is_empty()), || "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned())?;
+  };
+  ensure(!trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned())?;
   let sp = sig_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
   let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
-  let store = load_trust_store_from_paths(trust_keys, None)?;
-  let now_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned())?.as_secs();
-  let policy = cordis_integrity::VerifyPolicy::with_trust_store(&store).at(now_unix_secs);
-  ledger.verify_checkpoint(&cp, &policy).map_err(|e| match e {
+  let (store, now) = (load_trust_store_from_paths(trust_keys, None)?, SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned())?.as_secs());
+  ledger.verify_checkpoint(&cp, &cordis_integrity::VerifyPolicy::with_trust_store(&store).at(now)).map_err(|e| match e {
     cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
     other => format!("verify checkpoint failed: {other}"),
   })?;
   Ok(VerifyLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
 }
 pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
-  ensure(!(o.trust_keys.is_empty()), || "missing required `--trust-key <path>` to verify WASM signature".to_owned())?;
-  let wp = PathBuf::from(&o.wasm_path);
-  let store = load_trust_store_from_paths(&o.trust_keys, None)?;
-  let (bytes, manifest, sp, env) = if o.sig_path.is_none() && o.manifest_path.is_none() {
+  ensure(!o.trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify WASM signature".to_owned())?;
+  let (wp, store) = (PathBuf::from(&o.wasm_path), load_trust_store_from_paths(&o.trust_keys, None)?);
+  let (bytes, manifest, sp, sig_bytes, missing_err) = if o.sig_path.is_none() && o.manifest_path.is_none() {
     let bundle = cordis_package_wasm::read_confined_wasm_bundle(&wp, None, MAX_WASM_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read sig: {e}"))?;
     validate_wasm_component_header(Some(&wp), &bundle.wasm_bytes).map_err(|e| format!("invalid WASM component: {e}"))?;
     let manifest = crate::wasm_host::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()).map_err(|e| format!("verify failed: {e}"))?.map(|(_, m)| m);
     let sp = bundle.sig_path.unwrap_or_else(|| wasm_signature_sidecar_path(&wp));
-    let env = match bundle.sig_bytes {
-      Some(sb) => decode_wasm_envelope(&sb).map_err(|e| format!("invalid sig: {e}"))?,
-      None => manifest.as_ref().and_then(|m| m.signature.clone()).ok_or_else(|| format!("read sig: {}", WasmHostError::MissingSignature { path: sp.clone() }))?,
-    };
-    (bundle.wasm_bytes, manifest, sp, env)
+    let missing_err = format!("read sig: {}", WasmHostError::MissingSignature { path: sp.clone() });
+    (bundle.wasm_bytes, manifest, sp, bundle.sig_bytes, missing_err)
   } else {
-    let bytes = read_valid_wasm(&wp)?;
-    let manifest = load_sign_or_verify_manifest(&wp, o.manifest_path.as_deref())?;
-    let sp = o.sig_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
-    let env = match read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES) {
-      Ok(sb) => decode_wasm_envelope(&sb).map_err(|e| format!("invalid sig: {e}"))?,
-      Err(err) if err.kind() == std::io::ErrorKind::NotFound && o.sig_path.is_none() => manifest.as_ref().and_then(|m| m.signature.clone()).ok_or_else(|| format!("read sig: {err}"))?,
+    let (bytes, manifest, sp) =
+      (read_valid_wasm(&wp)?, load_sign_or_verify_manifest(&wp, o.manifest_path.as_deref())?, o.sig_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from));
+    let (sig_bytes, missing_err) = match read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES) {
+      Ok(sb) => (Some(sb), String::new()),
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound && o.sig_path.is_none() => (None, format!("read sig: {err}")),
       Err(err) => return Err(format!("read sig: {err}")),
     };
-    (bytes, manifest, sp, env)
+    (bytes, manifest, sp, sig_bytes, missing_err)
   };
+  let env = crate::wasm_host::decode_bundle_envelope(sig_bytes.as_deref(), manifest.as_ref()).map_err(|e| format!("invalid sig: {e}"))?.ok_or(missing_err)?;
   let expected_name = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None);
   let mode = if o.manifest_path.is_some() { crate::wasm_host::ManifestCheckMode::Explicit } else { crate::wasm_host::ManifestCheckMode::Strict };
   crate::wasm_host::verify_wasm_bundle_envelope(&store, &wp, &bytes, &env, manifest.as_ref(), expected_name.as_deref(), mode).map_err(|e| format!("verify failed: {e}"))?;

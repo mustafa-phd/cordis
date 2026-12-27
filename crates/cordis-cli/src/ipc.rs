@@ -2,19 +2,15 @@ use crate::{
   DEFAULT_MAX_FRAME_SIZE, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, FRAME_HEADER_LEN, WORKER_IPC_FLAG, config::WorkerConfig, decode_postcard, encode_postcard, ensure, env::is_dangerous_env_key, now_epoch_ms,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-  collections::{BTreeMap, VecDeque},
-  fmt,
-  path::{Path, PathBuf},
-  process::Stdio,
-  time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::UnixListener;
-use tokio::{
-  io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-  process::Command,
-};
+use tokio::process::Command;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum SignalKind {
@@ -44,7 +40,6 @@ impl fmt::Display for SignalKind {
     f.write_str(self.as_str())
   }
 }
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfig {
   pub enabled: bool,
@@ -103,7 +98,6 @@ pub struct SupervisorOutcome {
   pub restarts: usize,
   pub stop_reason: String,
 }
-
 impl Default for DaemonConfig {
   fn default() -> Self {
     Self {
@@ -121,7 +115,6 @@ impl Default for DaemonConfig {
     }
   }
 }
-
 #[derive(Debug, Clone)]
 pub struct SupervisorPolicy {
   config: DaemonConfig,
@@ -142,7 +135,6 @@ pub struct Supervisor {
   startup_timeout: Duration,
   ipc_write_timeout: Duration,
 }
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum IpcMessage {
@@ -167,7 +159,6 @@ pub enum ExitDecision {
   RestartImmediate,
   RestartAfter { delay_ms: u64 },
 }
-
 impl fmt::Display for IpcError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
@@ -193,29 +184,18 @@ fn encode_payload(message: &IpcMessage, max: usize) -> Result<([u8; FRAME_HEADER
   Ok((u32::try_from(len).map_err(|_| IpcError::FrameTooLarge { len, max })?.to_be_bytes(), payload))
 }
 fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
-  match len {
-    0 => Err(IpcError::EmptyFrame),
-    n if n > max => Err(IpcError::FrameTooLarge { len: n, max }),
-    _ => Ok(()),
-  }
+  ensure(len > 0, || IpcError::EmptyFrame)?;
+  ensure(len <= max, || IpcError::FrameTooLarge { len, max })
 }
 pub fn bind_unix_listener(socket_path: &Path) -> std::io::Result<UnixListener> {
-  let _ = std::fs::remove_file(socket_path);
-  let listener = UnixListener::bind(socket_path)?;
+  let (_, listener) = (std::fs::remove_file(socket_path), UnixListener::bind(socket_path)?);
   #[cfg(unix)]
   std::fs::set_permissions(socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
   Ok(listener)
 }
-
 pub fn encode_frame(message: &IpcMessage, max: usize) -> Result<Vec<u8>, IpcError> {
   let (hdr, payload) = encode_payload(message, max)?;
   Ok([hdr.as_slice(), &payload].concat())
-}
-impl WorkerExitStatus {
-  fn resolved_exit_code(&self, ensure_non_zero: bool) -> i32 {
-    let c = self.code.or_else(|| self.signal.map(SignalKind::exit_code)).unwrap_or(1);
-    if ensure_non_zero && c == 0 { 1 } else { c }
-  }
 }
 impl WorkerLaunchSpec {
   pub fn current_exe() -> std::io::Result<Self> {
@@ -223,21 +203,11 @@ impl WorkerLaunchSpec {
   }
 }
 struct SocketDirGuard(Option<PathBuf>);
-impl SocketDirGuard {
-  async fn cleanup_async(mut self) {
-    if let Some(dir) = self.0.take() {
-      _ = tokio::task::spawn_blocking(move || _ = std::fs::remove_dir_all(&dir)).await;
-    }
-  }
-}
 impl Drop for SocketDirGuard {
   fn drop(&mut self) {
-    if let Some(dir) = self.0.take() {
-      _ = std::fs::remove_dir_all(&dir)
-    }
+    self.0.take().map(|dir| std::fs::remove_dir_all(&dir));
   }
 }
-
 pub fn decode_frame(bytes: &[u8], max: usize) -> Result<(IpcMessage, usize), IpcError> {
   ensure(bytes.len() >= FRAME_HEADER_LEN, || IpcError::TruncatedFrame { expected: FRAME_HEADER_LEN, actual: bytes.len() })?;
   let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
@@ -250,23 +220,18 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &IpcMessage, max
   let (hdr, payload) = encode_payload(msg, max)?;
   if payload.len() <= 508 {
     let mut stack = [0u8; 512];
-    stack[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-    stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(&payload);
+    _ = (stack[..FRAME_HEADER_LEN].copy_from_slice(&hdr), stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(&payload));
     w.write_all(&stack[..FRAME_HEADER_LEN + payload.len()]).await?;
   } else {
-    w.write_all(&hdr).await?;
-    w.write_all(&payload).await?;
+    _ = (w.write_all(&hdr).await?, w.write_all(&payload).await?);
   }
-  w.flush().await?;
-  Ok(())
+  Ok(w.flush().await?)
 }
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> Result<Option<IpcMessage>, IpcError> {
   let (mut hdr, mut filled) = ([0u8; FRAME_HEADER_LEN], 0);
   while filled < FRAME_HEADER_LEN {
     let n = r.read(&mut hdr[filled..]).await?;
-    if n == 0 {
-      return if filled == 0 { Ok(None) } else { Err(IpcError::TruncatedFrame { expected: FRAME_HEADER_LEN, actual: filled }) };
-    }
+    let false = n == 0 else { return if filled == 0 { Ok(None) } else { Err(IpcError::TruncatedFrame { expected: FRAME_HEADER_LEN, actual: filled }) } };
     filled += n;
   }
   let len = u32::from_be_bytes(hdr) as usize;
@@ -279,15 +244,15 @@ impl SupervisorPolicy {
   pub fn new(config: DaemonConfig) -> Self {
     Self { config, crash_timestamps: VecDeque::new() }
   }
-  fn set_config(&mut self, config: DaemonConfig) {
-    self.config = config;
-  }
-
   pub fn crash_count(&self) -> usize {
     self.crash_timestamps.len()
   }
   pub fn evaluate_exit(&mut self, s: WorkerExitStatus, now_ms: u64) -> ExitDecision {
     let auto = self.config.enabled && self.config.auto_restart;
+    let code_or = |nz: bool| match s.code.or_else(|| s.signal.map(SignalKind::exit_code)).unwrap_or(1) {
+      0 if nz => 1,
+      c => c,
+    };
     let stop_reason = match () {
       _ if !s.started => Some("worker exited before sending Start".into()),
       _ if s.exiting => Some("worker exited during graceful shutdown".into()),
@@ -297,28 +262,20 @@ impl SupervisorPolicy {
       _ if s.code != Some(EXIT_CODE_RELOAD) && !auto => Some(format!("worker exited with code {}", s.code.unwrap_or(1))),
       _ => None,
     };
-    if let Some(reason) = stop_reason {
-      return ExitDecision::Stop { exit_code: s.resolved_exit_code(false), reason };
-    }
-    if s.uptime_ms.is_some_and(|u| u >= self.config.stability_threshold_ms) {
-      self.crash_timestamps.clear();
-    }
-    if s.code == Some(EXIT_CODE_RELOAD) {
-      return ExitDecision::RestartImmediate;
-    }
+    let None = stop_reason else { return ExitDecision::Stop { exit_code: code_or(false), reason: stop_reason.unwrap_or_default() } };
+    s.uptime_ms.is_some_and(|u| u >= self.config.stability_threshold_ms).then(|| self.crash_timestamps.clear());
+    let false = s.code == Some(EXIT_CODE_RELOAD) else { return ExitDecision::RestartImmediate };
     let win = self.config.crash_window_ms;
     while self.crash_timestamps.front().is_some_and(|&t| now_ms.saturating_sub(t) > win) {
       self.crash_timestamps.pop_front();
     }
     self.crash_timestamps.push_back(now_ms);
     let n = self.crash_timestamps.len();
-    if n > self.config.max_restarts {
-      let reason = format!("daemon: crashed {n} times within {win}ms (limit: {})", self.config.max_restarts);
-      return ExitDecision::Stop { exit_code: s.resolved_exit_code(true), reason };
-    }
+    let false = n > self.config.max_restarts else {
+      return ExitDecision::Stop { exit_code: code_or(true), reason: format!("daemon: crashed {n} times within {win}ms (limit: {})", self.config.max_restarts) };
+    };
     let max_d = self.config.max_restart_delay_ms.max(self.config.restart_delay_ms) as f64;
-    let mult = self.config.backoff_multiplier.max(1.0).powi(n.saturating_sub(1) as i32);
-    let raw = (self.config.restart_delay_ms as f64) * mult;
+    let raw = (self.config.restart_delay_ms as f64) * self.config.backoff_multiplier.max(1.0).powi(n.saturating_sub(1) as i32);
     let delay_ms = if !raw.is_finite() || raw >= max_d { max_d as u64 } else { raw.max(0.0).round() as u64 };
     if delay_ms == 0 { ExitDecision::RestartImmediate } else { ExitDecision::RestartAfter { delay_ms } }
   }
@@ -352,18 +309,15 @@ impl ShutdownSignals {
   }
 }
 pub fn create_private_socket_dir() -> std::io::Result<PathBuf> {
-  const MAX_ATTEMPTS: usize = 16;
-  let base = std::env::temp_dir();
-  let pid = std::process::id();
-  for _ in 0..MAX_ATTEMPTS {
+  let (base, pid) = (std::env::temp_dir(), std::process::id());
+  for _ in 0..16 {
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(format!("getrandom failed: {e}")))?;
-    let hex = cordis_integrity::codec::encode_hex_lower(&rnd);
-    let dir = base.join(format!("cordis-ipc-{pid}-{hex}"));
-    let mut builder = std::fs::DirBuilder::new();
+    let dir = base.join(format!("cordis-ipc-{pid}-{}", cordis_integrity::codec::encode_hex_lower(&rnd)));
+    let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    match builder.create(&dir) {
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    match b.create(&dir) {
       Ok(()) => return Ok(dir),
       Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
       Err(e) => return Err(e),
@@ -376,19 +330,16 @@ impl Supervisor {
     Self { config, launch_spec, max_frame_size: DEFAULT_MAX_FRAME_SIZE, startup_timeout: Duration::from_secs(30), ipc_write_timeout: Duration::from_secs(10) }
   }
   pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
-    self.startup_timeout = timeout.max(Duration::from_millis(1));
-    self
+    (self.startup_timeout = timeout.max(Duration::from_millis(1)), self).1
   }
   pub fn with_ipc_write_timeout(mut self, timeout: Duration) -> Self {
-    self.ipc_write_timeout = timeout.max(Duration::from_millis(1));
-    self
+    (self.ipc_write_timeout = timeout.max(Duration::from_millis(1)), self).1
   }
   async fn write_ipc(&self, stream: &mut tokio::net::UnixStream, msg: &IpcMessage) -> Result<(), IpcError> {
     tokio::time::timeout(self.ipc_write_timeout, write_frame(stream, msg, self.max_frame_size))
       .await
       .map_err(|_| IpcError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out")))?
   }
-
   pub async fn run(self) -> Result<SupervisorOutcome, IpcError> {
     let mut signals = ShutdownSignals::new()?;
     let (sock_dir, expected_uid) = crate::blocking(
@@ -403,13 +354,10 @@ impl Supervisor {
       |e| IpcError::Io(std::io::Error::other(format!("socket dir task failed: {e}"))),
     )
     .await?;
-    let sock_path = sock_dir.join("worker.sock");
-    let sock_dir_guard = SocketDirGuard(Some(sock_dir));
+    let (sock_path, mut sock_dir_guard) = (sock_dir.join("worker.sock"), SocketDirGuard(Some(sock_dir)));
     #[cfg(not(unix))]
     let _ = expected_uid;
-    let mut policy = SupervisorPolicy::new(self.config.daemon.clone());
-    let mut shared = SharedState { start_time_ms: now_epoch_ms(), entries: Default::default() };
-    let mut restarts = 0usize;
+    let (mut policy, mut shared, mut restarts) = (SupervisorPolicy::new(self.config.daemon.clone()), SharedState { start_time_ms: now_epoch_ms(), entries: Default::default() }, 0usize);
     let outcome = loop {
       let rm_path = sock_path.clone();
       _ = tokio::task::spawn_blocking(move || _ = std::fs::remove_file(&rm_path)).await;
@@ -423,30 +371,21 @@ impl Supervisor {
       }
       let mut cmd = Command::new(&self.launch_spec.program);
       cmd.args(&self.launch_spec.pre_args).arg(WORKER_IPC_FLAG).arg(&sock_path).stdin(Stdio::null());
-      self.launch_spec.extra_env.iter().for_each(|(k, v)| {
-        if is_dangerous_env_key(k) {
-          eprintln!("cordis warning: supervisor skipping dangerous env key `{k}`");
-        } else {
-          _ = cmd.env(k, v);
-        }
-      });
+      self.launch_spec.extra_env.iter().for_each(|(k, v)| if is_dangerous_env_key(k) { eprintln!("cordis warning: supervisor skipping dangerous env key `{k}`") } else { _ = cmd.env(k, v) });
       let mut child = cmd.spawn()?;
-      let (mut started, mut started_at, mut exiting) = (false, None::<Instant>, false);
-      let mut exit_timeout_ms = self.config.daemon.exit_timeout_ms;
+      let (mut started, mut started_at, mut exiting, mut exit_timeout_ms) = (false, None::<Instant>, false, self.config.daemon.exit_timeout_ms);
       let initial_hb = self.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
-      let initial_deadline = tokio::time::Instant::now() + initial_hb.map_or(self.startup_timeout, |hb| hb.min(self.startup_timeout));
-      let (mut heartbeat_timeout, mut heartbeat_deadline, mut heartbeat_timed_out) = (initial_hb, Some(initial_deadline), false);
+      let (mut heartbeat_timeout, mut heartbeat_deadline, mut heartbeat_timed_out) =
+        (initial_hb, Some(tokio::time::Instant::now() + initial_hb.map_or(self.startup_timeout, |hb| hb.min(self.startup_timeout))), false);
       let (mut startup_signal, mut ipc_error) = (None::<SignalKind>, false);
       let accepted = tokio::select! {
         res = listener.accept() => Some(res?),
         _ = tokio::time::sleep(self.startup_timeout) => {
           eprintln!("cordis supervisor ipc error: worker did not connect within {}ms", self.startup_timeout.as_millis());
-          ipc_error = true;
-          let _ = child.start_kill();
-          None
+          (ipc_error = true, _ = child.start_kill(), None).2
         }
         _ = child.wait() => None,
-        sig = signals.recv() => { (exiting, startup_signal) = (true, Some(sig)); let _ = child.start_kill(); None }
+        sig = signals.recv() => { (exiting, startup_signal) = (true, Some(sig)); _ = child.start_kill(); None }
       };
       drop(listener);
       if let Some((mut stream, _)) = accepted {
@@ -461,15 +400,13 @@ impl Supervisor {
         };
         #[cfg(not(unix))]
         let peer_err: Option<String> = None;
-        let init_err = peer_err.map_or(Ok(()), Err);
-        let boot_res = match init_err {
-          Err(msg) => Err(msg),
-          Ok(()) => self.write_ipc(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config: self.config.clone(), shared: shared.clone() })).await.map_err(|e| e.to_string()),
+        let boot_res = match peer_err {
+          Some(msg) => Err(msg),
+          None => self.write_ipc(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config: self.config.clone(), shared: shared.clone() })).await.map_err(|e| e.to_string()),
         };
         if let Err(msg) = boot_res {
           eprintln!("cordis supervisor ipc error: {msg}");
-          ipc_error = true;
-          let _ = child.start_kill();
+          _ = (ipc_error = true, _ = child.start_kill());
         } else {
           loop {
             tokio::select! {
@@ -477,8 +414,7 @@ impl Supervisor {
                 Ok(Some(IpcMessage::Start(s))) => {
                   (started, started_at, exit_timeout_ms) = (true, Some(Instant::now()), s.daemon.exit_timeout_ms);
                   heartbeat_timeout = s.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
-                  heartbeat_deadline = heartbeat_timeout.map(|d| tokio::time::Instant::now() + d);
-                  policy.set_config(s.daemon);
+                  (heartbeat_deadline, policy.config) = (heartbeat_timeout.map(|d| tokio::time::Instant::now() + d), s.daemon);
                 }
                 Ok(Some(IpcMessage::Shared(st))) => shared = st,
                 Ok(Some(IpcMessage::Heartbeat(_))) => if let Some(d) = heartbeat_timeout { heartbeat_deadline = Some(tokio::time::Instant::now() + d); },
@@ -487,13 +423,12 @@ impl Supervisor {
                 Err(err) => { eprintln!("cordis supervisor ipc error: {err}"); ipc_error = true; break; }
               },
               _ = async { match heartbeat_deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending::<()>().await } } => {
-                heartbeat_timed_out = true;
-                let _ = child.start_kill();
+                _ = (heartbeat_timed_out = true, _ = child.start_kill());
                 break;
               }
               sig = signals.recv() => {
                 exiting = true;
-                let _ = self.write_ipc(&mut stream, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None })).await;
+                _ = self.write_ipc(&mut stream, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None })).await;
                 break;
               }
             }
@@ -502,27 +437,25 @@ impl Supervisor {
       }
       let mut ipc_killed = false;
       let reap = (exiting && exit_timeout_ms > 0).then(|| (Duration::from_millis(exit_timeout_ms), false)).or_else(|| ipc_error.then_some((Duration::from_millis(250), true)));
-      let status = match reap {
-        Some((dur, mark_ipc)) => match tokio::time::timeout(dur, child.wait()).await {
-          Ok(res) => res?,
-          Err(_) => {
-            ipc_killed |= mark_ipc;
-            let _ = child.start_kill();
-            child.wait().await?
-          }
-        },
-        None => child.wait().await?,
+      let status = if let Some((dur, _)) = reap
+        && let Ok(res) = tokio::time::timeout(dur, child.wait()).await
+      {
+        res?
+      } else {
+        reap.into_iter().for_each(|(_, mark_ipc)| _ = (ipc_killed |= mark_ipc, _ = child.start_kill()));
+        child.wait().await?
       };
       if let Some(sig) = startup_signal {
         break SupervisorOutcome { exit_code: sig.exit_code(), restarts, stop_reason: format!("supervisor received {sig} during startup") };
       }
-      let (code, signal, uptime_ms, hb_to) = (
-        if ipc_error && status.code() == Some(0) { Some(1) } else { status.code() },
-        exit_status_signal(&status),
-        started_at.map(|t| t.elapsed().as_millis() as u64),
-        heartbeat_timed_out || ipc_killed,
-      );
-      let exit_status = WorkerExitStatus { code, signal, started, uptime_ms, exiting, heartbeat_timed_out: hb_to };
+      let exit_status = WorkerExitStatus {
+        code: if ipc_error && status.code() == Some(0) { Some(1) } else { status.code() },
+        signal: exit_status_signal(&status),
+        started,
+        uptime_ms: started_at.map(|t| t.elapsed().as_millis() as u64),
+        exiting,
+        heartbeat_timed_out: heartbeat_timed_out || ipc_killed,
+      };
       match policy.evaluate_exit(exit_status, now_epoch_ms()) {
         ExitDecision::Stop { exit_code, reason } => break SupervisorOutcome { exit_code, restarts, stop_reason: reason },
         ExitDecision::RestartImmediate => restarts += 1,
@@ -536,22 +469,21 @@ impl Supervisor {
         }
       }
     };
-    sock_dir_guard.cleanup_async().await;
+    if let Some(dir) = sock_dir_guard.0.take() {
+      _ = tokio::task::spawn_blocking(move || _ = std::fs::remove_dir_all(&dir)).await;
+    }
     Ok(outcome)
   }
 }
+#[cfg(unix)]
 fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {
-  #[cfg(unix)]
-  {
-    use {SignalKind::*, std::os::unix::process::ExitStatusExt};
-    const IS_BSD: bool = cfg!(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"));
-    const MAP: &[(i32, SignalKind)] =
-      &[(1, SigHup), (2, SigInt), (4, SigIll), (6, SigAbrt), (8, SigFpe), (9, SigKill), (11, SigSegv), (15, SigTerm), (if IS_BSD { 10 } else { 7 }, SigBus), (if IS_BSD { 17 } else { 19 }, SigStop)];
-    status.signal().and_then(|n| MAP.iter().find_map(|&(k, v)| (k == n).then_some(v)))
-  }
-  #[cfg(not(unix))]
-  {
-    let _ = status;
-    None
-  }
+  use {SignalKind::*, std::os::unix::process::ExitStatusExt};
+  const IS_BSD: bool = cfg!(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"));
+  const MAP: &[(i32, SignalKind)] =
+    &[(1, SigHup), (2, SigInt), (4, SigIll), (6, SigAbrt), (8, SigFpe), (9, SigKill), (11, SigSegv), (15, SigTerm), (if IS_BSD { 10 } else { 7 }, SigBus), (if IS_BSD { 17 } else { 19 }, SigStop)];
+  status.signal().and_then(|n| MAP.iter().find_map(|&(k, v)| (k == n).then_some(v)))
+}
+#[cfg(not(unix))]
+fn exit_status_signal(_status: &std::process::ExitStatus) -> Option<SignalKind> {
+  None
 }

@@ -2,19 +2,13 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod app {
   use cordis_cli::*;
-  use std::{
-    io::Write,
-    path::{Path, PathBuf},
-  };
-
+  use std::io::Write;
+  use std::path::{Path, PathBuf};
   fn die(cmd: &str, err: impl std::fmt::Display, use_color: bool) -> ! {
     let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
-    if use_color {
-      eprintln!("\x1b[1;31mcordis{p} error:\x1b[0m {err}")
-    } else {
-      eprintln!("cordis{p} error: {err}")
-    }
-    std::process::exit(1);
+    let (pre, rst) = if use_color { ("\x1b[1;31m", "\x1b[0m") } else { ("", "") };
+    eprintln!("{pre}cordis{p} error:{rst} {err}");
+    std::process::exit(1)
   }
   fn fail_cli(err: CliError, use_color: bool) -> ! {
     match err {
@@ -30,12 +24,13 @@ mod app {
   }
   fn die_startup(cmd: &str, err: &dyn std::fmt::Display, path: Option<&str>, use_color: bool) -> ! {
     let pfx = if cmd.is_empty() { "cordis error".to_owned() } else { format!("cordis {cmd} error") };
-    match (use_color, path) {
-      (true, Some(p)) => eprintln!("\x1b[1;31m{pfx} ({p}):\x1b[0m {err}"),
-      (true, None) => eprintln!("\x1b[1;31m{pfx}:\x1b[0m {err}"),
-      (false, _) => eprintln!("{}", format_startup_error(&pfx, err, path)),
+    if use_color {
+      let loc = path.map_or_else(String::new, |p| format!(" ({p})"));
+      eprintln!("\x1b[1;31m{pfx}{loc}:\x1b[0m {err}");
+    } else {
+      eprintln!("{}", format_startup_error(&pfx, err, path));
     }
-    std::process::exit(1);
+    std::process::exit(1)
   }
   fn run_async<F: std::future::Future>(fut: F, use_color: bool) -> F::Output {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| die("", format!("Tokio init failed: {e}"), use_color)).block_on(fut)
@@ -51,9 +46,7 @@ mod app {
   }
   fn emit_res<T: std::fmt::Display>(cmd: &str, r: Result<T, String>, quiet: bool, use_color: bool) {
     let text = r.unwrap_or_else(|e| die(cmd, e, use_color)).to_string();
-    if !quiet {
-      emit_text(&text);
-    }
+    (!quiet).then(|| emit_text(&text));
   }
   fn emit_cmd_output(cmd: &str, r: Result<CommandOutput, String>, quiet: bool, color_out: bool, color_err: bool) {
     match r.unwrap_or_else(|e| die(cmd, e, color_err)) {
@@ -64,18 +57,13 @@ mod app {
   }
   fn reject_json(cmd: &str, json: bool, color_err: bool) {
     #[cfg(not(feature = "json"))]
-    if json {
-      die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err);
-    }
+    json.then(|| die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err));
     #[cfg(feature = "json")]
     let _ = (cmd, json, color_err);
   }
   fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool, color_out: bool, color_err: bool) {
     #[cfg(feature = "json")]
-    if json {
-      println!("{}", format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err)));
-      return;
-    }
+    let false = json else { return println!("{}", format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err))) };
     reject_json(cmd, json, color_err);
     let text = colorize_report(fmt(v), if to_err { color_err } else { color_out });
     if to_err { eprintln!("{text}") } else { println!("{text}") }
@@ -86,10 +74,7 @@ mod app {
   }
   fn load_env(path: &str, opts: &EnvLoadOptions, quiet: bool, use_color: bool) -> CliEnvResult {
     let r = load_cli_env_for_config(path, opts, None).unwrap_or_else(|e| die("", format!("failed to load .env files: {e}"), use_color));
-    if !quiet {
-      report_env_parse_warnings(&r.loaded.diagnostics);
-    }
-    r
+    ((!quiet).then(|| report_env_parse_warnings(&r.loaded.diagnostics)), r).1
   }
   fn launch_dev(cmd: &str, dev: DevOptions, env: &CliEnvResult, output: CliOutputOptions, c_err: bool) {
     exit_if(run_with_signals(cmd, c_err, |sig| run_dev(dev, DevExec { cli_env: Some(env), output, enable_tty_shortcuts: true, ..Default::default() }, sig)));
@@ -99,23 +84,15 @@ mod app {
     cfg.apply_output_log_level(output);
     exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die_startup(cmd, &e, Some(&cp), c_err)));
   }
-
   fn colorize_report(s: String, use_color: bool) -> String {
-    if !use_color {
-      return s;
-    }
-    const REPL: &[(&str, &str)] = &[
-      ("[PASS]", "\x1b[32m[PASS]\x1b[0m"),
-      ("[WARN]", "\x1b[33m[WARN]\x1b[0m"),
-      ("[FAIL]", "\x1b[1;31m[FAIL]\x1b[0m"),
-      ("[FIXED]", "\x1b[32m[FIXED]\x1b[0m"),
-      ("[PLANNED]", "\x1b[36m[PLANNED]\x1b[0m"),
-      ("[FAILED]", "\x1b[1;31m[FAILED]\x1b[0m"),
-      ("  PASS", "  \x1b[32mPASS\x1b[0m"),
-      ("  WARN", "  \x1b[33mWARN\x1b[0m"),
-      ("  FAIL", "  \x1b[1;31mFAIL\x1b[0m"),
-    ];
-    REPL.iter().fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, &(k, v)| acc.replace(k, v))
+    let true = use_color else { return s };
+    const TAGS: &[(&str, &str)] =
+      &[("[PASS]", "32"), ("[WARN]", "33"), ("[FAIL]", "1;31"), ("[FIXED]", "32"), ("[PLANNED]", "36"), ("[FAILED]", "1;31"), ("  PASS", "32"), ("  WARN", "33"), ("  FAIL", "1;31")];
+    TAGS.iter().fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, &(k, c)| {
+      let trimmed = k.trim_start();
+      let pad = &k[..k.len() - trimmed.len()];
+      acc.replace(k, &format!("{pad}\x1b[{c}m{trimmed}\x1b[0m"))
+    })
   }
   fn run_with_signals<E: std::fmt::Display, F: std::future::Future<Output = Result<i32, E>>>(
     cmd: &str, c_err: bool, f: impl FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) -> F,
@@ -140,11 +117,7 @@ mod app {
     }
     let (globals, args) = extract_global_options(&raw_args).unwrap_or_else(|e| fail_cli(e, ColorChoice::Auto.should_color_stderr()));
     let (quiet, out_opts, c_out, c_err) = (globals.quiet, globals.output_options(), globals.color.should_color_stdout(), globals.color.should_color_stderr());
-    if let Some(d) = globals.cwd
-      && let Err(e) = std::env::set_current_dir(&d)
-    {
-      die("", format!("failed to change working directory to `{}`: {e}", d.display()), c_err);
-    }
+    globals.cwd.as_ref().into_iter().for_each(|d| std::env::set_current_dir(d).unwrap_or_else(|e| die("", format!("failed to change working directory to `{}`: {e}", d.display()), c_err)));
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let base_config = WorkerConfig { path: discover_config_path(&cwd), color: globals.color, ..WorkerConfig::default() };
     match parse_args(&args, base_config).unwrap_or_else(|e| fail_cli(e, c_err)) {
@@ -163,10 +136,10 @@ mod app {
       CliAction::Check(o) => {
         reject_json("check", o.json, c_err);
         let r = run_check(&o, None);
-        if !r.is_ok() {
+        let true = r.is_ok() else {
           emit_report("check", o.json, &r, format_check_report, true, c_out, c_err);
-          std::process::exit(1);
-        }
+          std::process::exit(1)
+        };
         match o.graph {
           Some(gf) => emit_graph("check", &o.path, &o.env, &o.config_overrides, gf, c_err),
           None if !quiet || o.json => emit_report("check", o.json, &r, format_check_report, false, c_out, c_err),
@@ -177,9 +150,7 @@ mod app {
       CliAction::Doctor(o) => {
         reject_json("doctor", o.json, c_err);
         let r = run_doctor(&o, None, None);
-        if !quiet || o.json || r.has_failures() {
-          emit_report("doctor", o.json, &r, format_doctor_report, false, c_out, c_err);
-        }
+        (!quiet || o.json || r.has_failures()).then(|| emit_report("doctor", o.json, &r, format_doctor_report, false, c_out, c_err));
         exit_if(i32::from(r.has_failures()));
       }
       CliAction::Keygen(o) => emit_res("keygen", run_keygen(&o), quiet, c_err),
@@ -234,9 +205,7 @@ mod app {
         } else {
           r.config.apply_output_log_level(out_opts);
           let mut sp = WorkerLaunchSpec::current_exe().unwrap_or_else(|e| die("", e, c_err));
-          if !env.disabled && !r.config.watch {
-            sp.extra_env.extend(extra_env_pairs(&env.loaded));
-          }
+          (!env.disabled && !r.config.watch).then(|| sp.extra_env.extend(extra_env_pairs(&env.loaded)));
           exit_if(run_async(Supervisor::new(r.config, sp).run(), c_err).unwrap_or_else(|e| die_startup("supervisor", &e, Some(&cp), c_err)).exit_code);
         }
       }
