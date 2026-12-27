@@ -1232,18 +1232,6 @@ impl CompiledSchema {
         Some(if *i >= lo && *i <= hi { Ok(()) } else { Err(M::err_raw(|| check_i64_err(val, lo, hi))) })
       }
       (CompiledNode::String { min_len, max_len, format: None }, V::String(s)) if min_len <= 1 && s.len() >= min_len as usize && s.len() <= max_len as usize => Some(Ok(())),
-      (CompiledNode::Number(nx), V::Float(f)) => {
-        let (min, max, flags, m) = self.numbers[nx as usize];
-        if m.is_none()
-          && f.is_finite()
-          && (flags & NUM_INTEGER) == 0
-          && ((flags & NUM_HAS_MIN) == 0 || if (flags & NUM_EXCL_MIN) != 0 { *f > min } else { *f >= min })
-          && ((flags & NUM_HAS_MAX) == 0 || if (flags & NUM_EXCL_MAX) != 0 { *f < max } else { *f <= max })
-        {
-          return Some(Ok(()));
-        }
-        Some(self.validate_leaf_slow_num::<M>(nx, val))
-      }
       (CompiledNode::StringConst(sp), V::String(s)) => {
         Some(if eq_span(self.strings.as_bytes(), sp, s.as_bytes()) { Ok(()) } else { Err(M::err_plain(|| format!("value must be one of [{:?}]", slice_str(&self.strings, sp)))) })
       }
@@ -1259,12 +1247,6 @@ impl CompiledSchema {
       | (CompiledNode::Const(_) | CompiledNode::Enum(_), _) => Some(self.validate_leaf_slow::<M>(node, val)),
       _ => None,
     }
-  }
-  #[cold]
-  #[inline(never)]
-  fn validate_leaf_slow_num<'v, M: EvalMode<'v>>(&self, nx: u32, val: &'v ConfigValue) -> Result<(), M::Err> {
-    let (min, max, flags, m) = self.numbers[nx as usize];
-    check_f64::<M>(val, min, max, flags, m)
   }
   #[cold]
   #[inline(never)]
