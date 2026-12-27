@@ -41,16 +41,10 @@ pub struct HttpError {
   pub headers: Vec<(String, String)>,
 }
 impl HttpError {
-  pub fn new(status: u16, msg: Option<impl Into<String>>) -> Self {
-    Self { status, message: msg.map(Into::into).unwrap_or_else(|| default_status_message(status).to_owned()), code: None, headers: Vec::new() }
-  }
-  pub fn with_code(mut self, code: impl Into<String>) -> Self {
-    self.code = Some(code.into());
-    self
-  }
-  pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-    self.headers.push((k.into(), v.into()));
-    self
+  def_fns! {
+    pub fn new(status: u16, msg: Option<impl Into<String>>) -> Self { Self { status, message: msg.map(Into::into).unwrap_or_else(|| default_status_message(status).to_owned()), code: None, headers: Vec::new() } }
+    pub fn with_code(mut self, code: impl Into<String>) -> Self { self.code = Some(code.into()); self }
+    pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.headers.push((k.into(), v.into())); self }
   }
 }
 impl fmt::Display for HttpError {
@@ -67,23 +61,11 @@ pub enum ServerError {
 }
 macro_rules! server_error_ctors { ($($name:ident => $status:literal),* $(,)?) => { $(pub fn $name(msg: impl Into<String>) -> Self { Self::http($status, msg) })* }; }
 impl ServerError {
-  pub fn internal(m: impl Into<String>) -> Self {
-    Self::Internal(m.into())
-  }
-  pub fn http(status: u16, msg: impl Into<String>) -> Self {
-    Self::Http(HttpError::new(status, Some(msg)))
-  }
-  pub fn with_code(mut self, code: impl Into<String>) -> Self {
-    if let Self::Http(ref mut e) = self {
-      e.code = Some(code.into());
-    }
-    self
-  }
-  pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-    if let Self::Http(ref mut e) = self {
-      e.headers.push((k.into(), v.into()));
-    }
-    self
+  def_fns! {
+    pub fn internal(m: impl Into<String>) -> Self { Self::Internal(m.into()) }
+    pub fn http(status: u16, msg: impl Into<String>) -> Self { Self::Http(HttpError::new(status, Some(msg))) }
+    pub fn with_code(mut self, code: impl Into<String>) -> Self { if let Self::Http(ref mut e) = self { e.code = Some(code.into()); } self }
+    pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { if let Self::Http(ref mut e) = self { e.headers.push((k.into(), v.into())); } self }
   }
   server_error_ctors!(
     bad_request => 400, unauthorized => 401, forbidden => 403, not_found => 404, method_not_allowed => 405, request_timeout => 408, conflict => 409,

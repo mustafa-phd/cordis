@@ -13,16 +13,19 @@ type SseBytesMut = ntex::util::BytesMut;
 type SseBytes = Bytes;
 #[cfg(target_arch = "wasm32")]
 type SseBytesMut = bytes::BytesMut;
+use cordis_integrity::ascii::{fmt_u128, has_zero_byte};
 const CR_MASK: u64 = u64::from_ne_bytes([b'\r'; 8]);
 const LF_MASK: u64 = u64::from_ne_bytes([b'\n'; 8]);
+#[inline]
 fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
-  super::find_byte_swar(bytes, |w| super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK), |c| c == b'\r' || c == b'\n')
+  super::find_byte_swar(bytes, |w| has_zero_byte(w ^ CR_MASK) | has_zero_byte(w ^ LF_MASK), |c| c == b'\r' || c == b'\n')
 }
+#[inline]
 fn has_invalid_field_byte(bytes: &[u8], nul: bool) -> bool {
   let (chunks, rem) = bytes.as_chunks::<8>();
   chunks.iter().any(|chunk| {
     let w = u64::from_ne_bytes(*chunk);
-    (super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK) | if nul { super::has_zero_byte(w) } else { 0 }) != 0
+    (has_zero_byte(w ^ CR_MASK) | has_zero_byte(w ^ LF_MASK) | if nul { has_zero_byte(w) } else { 0 }) != 0
   }) || rem.iter().any(|&c| c == b'\r' || c == b'\n' || (nul && c == 0))
 }
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
@@ -31,49 +34,18 @@ pub struct SseEvent {
   buf: SseBytesMut,
 }
 impl SseEvent {
-  fn push_line(&mut self, pfx: &[u8], val: &[u8]) {
-    self.buf.reserve(pfx.len() + val.len() + 1);
-    self.buf.extend_from_slice(pfx);
-    self.buf.extend_from_slice(val);
-    self.buf.extend_from_slice(b"\n");
+  def_fns! {
+    #[inline] fn push_line(&mut self, pfx: &[u8], val: &[u8]) { self.buf.reserve(pfx.len() + val.len() + 1); self.buf.extend_from_slice(pfx); self.buf.extend_from_slice(val); self.buf.extend_from_slice(b"\n"); }
+    #[inline] fn field(mut self, pfx: &[u8], val: &str, nul: bool) -> Res<Self> { if has_invalid_field_byte(val.as_bytes(), nul) { return Err(ServerError::internal("invalid SSE field")); } self.push_line(pfx, val.as_bytes()); Ok(self) }
+    #[inline] fn into_frame(mut self) -> SseBytes { self.buf.extend_from_slice(b"\n"); self.buf.freeze() }
+    #[inline] pub fn new() -> Self { Self { buf: SseBytesMut::with_capacity(256) } }
+    #[inline] pub fn event(self, name: impl AsRef<str>) -> Res<Self> { self.field(b"event: ", name.as_ref(), false) }
+    #[inline] pub fn id(self, id: impl AsRef<str>) -> Res<Self> { self.field(b"id: ", id.as_ref(), true) }
+    #[inline] pub fn comment(self, text: impl AsRef<str>) -> Res<Self> { self.field(b":", text.as_ref(), false) }
+    #[inline] pub fn retry(mut self, duration: Duration) -> Self { self.push_line(b"retry: ", fmt_u128(duration.as_millis(), &mut [0u8; 40])); self }
+    #[inline] pub fn into_bytes(self) -> Bytes { #[cfg(not(target_arch = "wasm32"))] { cordis_http::native_to_bytes(self.into_frame()) } #[cfg(target_arch = "wasm32")] { self.into_frame() } }
   }
-  fn field(mut self, pfx: &[u8], val: &str, nul: bool) -> Res<Self> {
-    if has_invalid_field_byte(val.as_bytes(), nul) {
-      return Err(ServerError::internal("invalid SSE field"));
-    }
-    self.push_line(pfx, val.as_bytes());
-    Ok(self)
-  }
-  fn into_frame(mut self) -> SseBytes {
-    self.buf.extend_from_slice(b"\n");
-    self.buf.freeze()
-  }
-  pub fn new() -> Self {
-    Self { buf: SseBytesMut::with_capacity(256) }
-  }
-  pub fn event(self, name: impl AsRef<str>) -> Res<Self> {
-    self.field(b"event: ", name.as_ref(), false)
-  }
-  pub fn id(self, id: impl AsRef<str>) -> Res<Self> {
-    self.field(b"id: ", id.as_ref(), true)
-  }
-  pub fn comment(self, text: impl AsRef<str>) -> Res<Self> {
-    self.field(b":", text.as_ref(), false)
-  }
-  pub fn retry(mut self, duration: Duration) -> Self {
-    self.push_line(b"retry: ", crate::fmt_u128(duration.as_millis(), &mut [0u8; 40]));
-    self
-  }
-  pub fn into_bytes(self) -> Bytes {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      cordis_http::native_to_bytes(self.into_frame())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.into_frame()
-    }
-  }
+  #[inline]
   pub fn data(mut self, data: impl AsRef<str>) -> Self {
     let mut rem = data.as_ref().as_bytes();
     self.buf.reserve(rem.len() + 28);
@@ -102,9 +74,7 @@ impl SseEvent {
       Ok(self)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-      Ok(self.data(serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?))
-    }
+    Ok(self.data(serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?))
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,20 +88,11 @@ impl Default for SseKeepAlive {
   }
 }
 impl SseKeepAlive {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn interval(mut self, interval: Duration) -> Self {
-    self.interval = interval;
-    self
-  }
-  pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> {
-    self.frame = SseEvent::new().comment(text)?.into_frame();
-    Ok(self)
-  }
-  pub fn event(mut self, event: SseEvent) -> Self {
-    self.frame = event.into_frame();
-    self
+  def_fns! {
+    pub fn new() -> Self { Self::default() }
+    pub fn interval(mut self, interval: Duration) -> Self { self.interval = interval; self }
+    pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> { self.frame = SseEvent::new().comment(text)?.into_frame(); Ok(self) }
+    pub fn event(mut self, event: SseEvent) -> Self { self.frame = event.into_frame(); self }
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -176,12 +137,9 @@ mod native {
     keep_alive: Option<SseKeepAlive>,
   }
   impl<S> Sse<S> {
-    pub fn new(stream: S) -> Self {
-      Self { stream, keep_alive: None }
-    }
-    pub fn keep_alive(mut self, keep_alive: SseKeepAlive) -> Self {
-      self.keep_alive = Some(keep_alive);
-      self
+    def_fns! {
+      pub fn new(stream: S) -> Self { Self { stream, keep_alive: None } }
+      pub fn keep_alive(mut self, keep_alive: SseKeepAlive) -> Self { self.keep_alive = Some(keep_alive); self }
     }
   }
   impl<S: futures_util::Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static> crate::IntoResponse for Sse<S> {

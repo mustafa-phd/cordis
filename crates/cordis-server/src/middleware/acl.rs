@@ -13,8 +13,19 @@ pub struct AclConfig {
   pub allowed_hosts: Option<AllowedHosts>,
   pub deny_hosts: Vec<String>,
 }
-fn is_simple_lower_dns_host(b: &[u8]) -> bool {
-  !b.is_empty() && b[0] != b'.' && b[b.len() - 1] != b'.' && b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.')
+const SIMPLE_DNS_LUT: [u8; 256] = {
+  let (mut t, mut i) = ([1u8; 256], 0usize);
+  while i < 256 {
+    let b = i as u8;
+    if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.' {
+      t[i] = 0;
+    }
+    i += 1;
+  }
+  t
+};
+def_fns! {
+  #[inline] fn is_simple_lower_dns_host(b: &[u8]) -> bool { !b.is_empty() && b[0] != b'.' && b[b.len() - 1] != b'.' && crate::http::scan_lut_or(b, &SIMPLE_DNS_LUT) == 0 }
 }
 #[derive(Debug, Clone)]
 pub struct AclMatcher {
@@ -51,11 +62,9 @@ impl AclMatcher {
   }
 }
 impl AclConfig {
-  pub fn compile(&self) -> AclMatcher {
-    AclMatcher::new(self)
-  }
-  pub fn allows_host(&self, raw: &str) -> bool {
-    self.compile().allows_host(raw)
+  def_fns! {
+    pub fn compile(&self) -> AclMatcher { AclMatcher::new(self) }
+    pub fn allows_host(&self, raw: &str) -> bool { self.compile().allows_host(raw) }
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
