@@ -4536,3 +4536,161 @@ fn serde_codecs_wire_compat_depth_limits_and_non_finite_rejection() {
     }
   }
 }
+
+fn service_default_buffered() -> LoggerService {
+  let svc = LoggerService::new();
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+  svc
+}
+
+fn msg_texts(msgs: &[Arc<Message>]) -> Vec<&str> {
+  msgs.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect()
+}
+
+#[test]
+fn dispatch_single_exporter_stricter_than_default_ring_buffer() {
+  // Default buffering enabled (capacity 1000, fallback Info) with a stricter single exporter (Error)
+  // and a target-scoped env filter so GATE_HAS_TARGETS is active and cached-epoch hits occur.
+  let svc = service_default_buffered();
+  svc.set_level_filter(Some(LogLevelFilter::parse("info,app:noisy=debug").unwrap()));
+  let strict = rec(LoggerLevel::Error);
+  svc.register_exporter(strict.clone());
+
+  let log = svc.logger("app:noisy");
+  // Emit multiple times at each level so repeated calls exercise target level_cache (known_epoch == snap.epoch).
+  for pass in ["p1", "p2"] {
+    log.error(vec![format!("err-{pass}").into()]);
+    log.warn(vec![format!("warn-{pass}").into()]);
+    log.info(vec![format!("info-{pass}").into()]);
+    log.info_fields(vec![format!("info-fields-{pass}").into()], [("k", LogValue::from("v"))]);
+    log.debug(vec![format!("dbg-{pass}").into()]);
+    log.trace(vec![format!("trace-{pass}").into()]);
+  }
+
+  let exported = strict.snapshot();
+  assert_eq!(msg_texts(&exported), vec!["err-p1", "err-p2"]);
+
+  let history = svc.history();
+  assert_eq!(msg_texts(&history), vec!["err-p1", "warn-p1", "info-p1", "info-fields-p1", "dbg-p1", "err-p2", "warn-p2", "info-p2", "info-fields-p2", "dbg-p2"]);
+
+  // Also test a target-compiled stricter single exporter without an env filter (default buffer Info).
+  let svc2 = service_default_buffered();
+  let cfg = ExporterConfig { levels: Some(HashMap::from([("default".into(), LoggerLevel::Error.as_u8()), ("app".into(), LoggerLevel::Warn.as_u8())])), ..ExporterConfig::default() };
+  let compiled_strict = Arc::new(RecordingExporter::new(cfg));
+  svc2.register_exporter(compiled_strict.clone());
+
+  let app_log = svc2.logger("app:svc");
+  for pass in ["a1", "a2"] {
+    app_log.warn(vec![format!("w-{pass}").into()]);
+    app_log.info(vec![format!("i-{pass}").into()]);
+    app_log.debug(vec![format!("d-{pass}").into()]);
+  }
+  assert_eq!(msg_texts(&compiled_strict.snapshot()), vec!["w-a1", "w-a2"]);
+  assert_eq!(msg_texts(&svc2.history()), vec!["w-a1", "i-a1", "w-a2", "i-a2"]);
+}
+
+#[test]
+fn dispatch_verbose_exporter_does_not_pollute_ring_buffer_single_and_multi() {
+  // Single-exporter setup: exporter allows Trace, ring buffer defaults to Info.
+  let svc = service_default_buffered();
+  let verbose = rec(LoggerLevel::Trace);
+  svc.register_exporter(verbose.clone());
+
+  let log = svc.logger("worker");
+  for pass in ["s1", "s2"] {
+    log.error(vec![format!("err-{pass}").into()]);
+    log.warn(vec![format!("warn-{pass}").into()]);
+    log.info(vec![format!("info-{pass}").into()]);
+    log.debug(vec![format!("dbg-{pass}").into()]);
+    log.trace(vec![format!("trace-{pass}").into()]);
+  }
+  assert_eq!(msg_texts(&verbose.snapshot()), vec!["err-s1", "warn-s1", "info-s1", "dbg-s1", "trace-s1", "err-s2", "warn-s2", "info-s2", "dbg-s2", "trace-s2"]);
+  assert_eq!(msg_texts(&svc.history()), vec!["err-s1", "warn-s1", "info-s1", "err-s2", "warn-s2", "info-s2"]);
+
+  // Target-specific env filter + logger level override on ring buffer while exporter stays Trace.
+  svc.clear_history();
+  svc.set_level_filter(Some(LogLevelFilter::parse("warn,worker:special=debug").unwrap()));
+  let mut overridden = svc.logger("other");
+  overridden.level = Some(LoggerLevel::Error.as_u8());
+  overridden.warn(vec!["env-warn".into()]);
+  overridden.info(vec!["env-info-rejected".into()]);
+  let special = svc.logger("worker:special");
+  special.debug(vec!["special-dbg".into()]);
+  special.trace(vec!["special-trace-rejected".into()]);
+  assert_eq!(msg_texts(&svc.history()), vec!["env-warn", "special-dbg"]);
+
+  // Multi-exporter setup: one strict (Error) + one verbose (Trace), buffer limit Warn.
+  let multi = service_default_buffered();
+  multi.set_level_filter(Some(LogLevelFilter::parse("warn").unwrap()));
+  let exp_strict = rec(LoggerLevel::Error);
+  let exp_verbose = rec(LoggerLevel::Trace);
+  multi.register_exporter(exp_strict.clone());
+  multi.register_exporter(exp_verbose.clone());
+
+  let mlog = multi.logger("multi:svc");
+  mlog.error(vec!["m-err".into()]);
+  mlog.warn(vec!["m-warn".into()]);
+  mlog.info(vec!["m-info".into()]);
+  mlog.debug(vec!["m-dbg".into()]);
+  mlog.trace(vec!["m-trace".into()]);
+
+  assert_eq!(msg_texts(&exp_strict.snapshot()), vec!["m-err"]);
+  assert_eq!(msg_texts(&exp_verbose.snapshot()), vec!["m-err", "m-warn", "m-info", "m-dbg", "m-trace"]);
+  assert_eq!(msg_texts(&multi.history()), vec!["m-err", "m-warn"]);
+}
+
+#[test]
+fn dispatch_single_exporter_with_zero_buffer_capacity() {
+  // Buffer capacity 0 with a single static exporter (GATE_SINGLE_STATIC fast path).
+  let svc = LoggerService::with_buffer_capacity(0);
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+  let warn_exp = rec(LoggerLevel::Warn);
+  let warn_id = svc.register_exporter(warn_exp.clone());
+
+  let log = svc.logger("zero:static");
+  for pass in ["z1", "z2"] {
+    log.error(vec![format!("err-{pass}").into()]);
+    log.warn(vec![format!("warn-{pass}").into()]);
+    log.info(vec![format!("info-{pass}").into()]);
+  }
+  assert_eq!(msg_texts(&warn_exp.snapshot()), vec!["err-z1", "warn-z1", "err-z2", "warn-z2"]);
+  assert!(svc.history().is_empty());
+
+  // Buffer capacity 0 with a single target-compiled exporter (GATE_HAS_TARGETS cached-epoch fast path).
+  assert!(svc.remove_exporter(warn_id));
+  let cfg = ExporterConfig { levels: Some(HashMap::from([("default".into(), LoggerLevel::Error.as_u8()), ("zero:dbg".into(), LoggerLevel::Debug.as_u8())])), ..ExporterConfig::default() };
+  let target_exp = Arc::new(RecordingExporter::new(cfg));
+  svc.register_exporter(target_exp.clone());
+
+  let dbg_log = svc.logger("zero:dbg:sub");
+  let other_log = svc.logger("zero:other");
+  for pass in ["t1", "t2"] {
+    dbg_log.debug(vec![format!("dbg-{pass}").into()]);
+    dbg_log.trace(vec![format!("trace-{pass}").into()]);
+    other_log.error(vec![format!("other-err-{pass}").into()]);
+    other_log.warn(vec![format!("other-warn-{pass}").into()]);
+  }
+  assert_eq!(msg_texts(&target_exp.snapshot()), vec!["dbg-t1", "other-err-t1", "dbg-t2", "other-err-t2"]);
+  assert!(svc.history().is_empty());
+
+  // Re-enabling buffer dynamically must start buffering allowed records without leaking filtered ones to the exporter.
+  svc.set_buffer_capacity(16);
+  other_log.info(vec!["buf-only-info".into()]);
+  dbg_log.debug(vec!["exp-only-dbg".into()]);
+  assert_eq!(msg_texts(&target_exp.snapshot()), vec!["dbg-t1", "other-err-t1", "dbg-t2", "other-err-t2", "exp-only-dbg"]);
+  assert_eq!(msg_texts(&svc.history()), vec!["buf-only-info"]);
+
+  // Disabling buffer again returns to zero-buffer behavior.
+  svc.set_buffer_capacity(0);
+  assert!(svc.history().is_empty());
+  other_log.info(vec!["dropped-info".into()]);
+  other_log.error(vec!["kept-err".into()]);
+  assert_eq!(msg_texts(&target_exp.snapshot()), vec!["dbg-t1", "other-err-t1", "dbg-t2", "other-err-t2", "exp-only-dbg", "kept-err"]);
+  assert!(svc.history().is_empty());
+}

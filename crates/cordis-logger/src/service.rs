@@ -592,7 +592,7 @@ impl LoggerService {
     }
     let mut fb_cache = None;
     let first_idx = if let [entry] = exporters {
-      if (known_epoch == 0 || snap.epoch != known_epoch) && !snap.entry_allows(entry, name, level, level_override, &mut fb_cache) {
+      if (buf_on || known_epoch == 0 || snap.epoch != known_epoch) && !snap.entry_allows(entry, name, level, level_override, &mut fb_cache) {
         if !(buf_on && snap.buffer_allows(name, level, level_override, &mut fb_cache)) {
           return;
         }
@@ -629,7 +629,7 @@ impl LoggerService {
         }
       }
     }
-    if buf_on {
+    if buf_on && snap.buffer_allows(name, level, level_override, &mut fb_cache) {
       self.push_ring_buffer(msg);
     } else {
       recycle_message(msg);
