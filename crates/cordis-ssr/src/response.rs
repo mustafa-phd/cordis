@@ -17,7 +17,6 @@ use std::{
   task::{Context, Poll, Waker},
   time::Duration,
 };
-
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_SUSPENSE_BOUNDARIES: usize = 256;
 pub const DEFAULT_MAX_RESPONSE_HEADERS: usize = 64;
@@ -26,7 +25,6 @@ pub const DEFAULT_MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
 pub const DEFAULT_MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
-
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
   m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -89,12 +87,15 @@ macro_rules! impl_abort_debug {
   };
 }
 impl_abort_debug!(AbortController, AbortSignal);
-macro_rules! pub_fns { ($($(#[$m:meta])* fn $n:ident($($p:tt)*) -> $r:ty = $b:expr;)*) => { $($(#[$m])* pub fn $n($($p)*) -> $r { $b })* }; }
 impl AbortController {
-  pub_fns! {
-    fn new() -> Self = Self::default();
-    fn signal(&self) -> AbortSignal = AbortSignal(Arc::clone(&self.0));
-    fn is_aborted(&self) -> bool = self.0.aborted.load(Ordering::Acquire);
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn signal(&self) -> AbortSignal {
+    AbortSignal(Arc::clone(&self.0))
+  }
+  pub fn is_aborted(&self) -> bool {
+    self.0.aborted.load(Ordering::Acquire)
   }
   pub fn abort(&self) {
     if !self.0.aborted.swap(true, Ordering::AcqRel) {
@@ -273,16 +274,36 @@ impl PartialEq for ResponseMeta {
 }
 impl Eq for ResponseMeta {}
 impl ResponseMeta {
-  pub_fns! {
-    fn new() -> Self = Self::default();
-    fn with_limits(max_headers: usize, max_header_bytes: usize) -> Self = Self(Arc::new(Mutex::new(ResponseMetaState { max_headers, max_header_bytes, ..ResponseMetaState::default() })));
-    fn set_status(&self, status: u16) -> bool = (100..=599).contains(&status) && self.try_mutate(|g| { g.status = Some(status); true });
-    fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool = self.push_header(name.into(), value.into(), true);
-    fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool = self.push_header(name.into(), value.into(), false);
-    fn seal(&self) -> () = lock(&self.0).sealed = true;
-    fn is_sealed(&self) -> bool = lock(&self.0).sealed;
-    fn status(&self) -> Option<u16> = lock(&self.0).status;
-    fn headers(&self) -> Vec<(String, String)> = lock(&self.0).sorted_entries().into_iter().map(|(_, _, k, v)| (k.clone(), v.clone())).collect();
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn with_limits(max_headers: usize, max_header_bytes: usize) -> Self {
+    Self(Arc::new(Mutex::new(ResponseMetaState { max_headers, max_header_bytes, ..ResponseMetaState::default() })))
+  }
+  pub fn set_status(&self, status: u16) -> bool {
+    (100..=599).contains(&status)
+      && self.try_mutate(|g| {
+        g.status = Some(status);
+        true
+      })
+  }
+  pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
+    self.push_header(name.into(), value.into(), true)
+  }
+  pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
+    self.push_header(name.into(), value.into(), false)
+  }
+  pub fn seal(&self) {
+    lock(&self.0).sealed = true;
+  }
+  pub fn is_sealed(&self) -> bool {
+    lock(&self.0).sealed
+  }
+  pub fn status(&self) -> Option<u16> {
+    lock(&self.0).status
+  }
+  pub fn headers(&self) -> Vec<(String, String)> {
+    lock(&self.0).sorted_entries().into_iter().map(|(_, _, k, v)| (k.clone(), v.clone())).collect()
   }
   fn try_mutate(&self, f: impl FnOnce(&mut ResponseMetaState) -> bool) -> bool {
     let mut g = lock(&self.0);
@@ -307,10 +328,8 @@ impl ResponseMeta {
     if let Some((bts, es)) = map.get_mut(low_key) {
       if replace {
         es.clear();
-        *bts = entry_bytes;
-      } else {
-        *bts = bts.saturating_add(entry_bytes);
       }
+      *bts = if replace { entry_bytes } else { bts.saturating_add(entry_bytes) };
       es.push(entry);
     } else {
       map.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
@@ -475,12 +494,19 @@ impl RenderOptions {
   pub async fn await_boundary<T, F: Future<Output = Result<T, SsrError>>>(&self, fut: F) -> Result<T, SsrError> {
     await_timeout(fut, self.boundary_timeout, self.render_timeout, "boundary", 0, self.abort_signal.clone()).await
   }
-  pub_fns! {
-    fn with_user_agent(mut self, user_agent: Option<&str>) -> Self = { self.streaming_mode = self.resolve_streaming_mode(user_agent); self };
-    #[inline]
-    fn resolve_streaming_mode(&self, user_agent: Option<&str>) -> StreamingMode = if user_agent.is_some_and(is_html_limited_bot) { StreamingMode::InOrder } else { self.streaming_mode };
-    fn try_for_request(&self) -> Result<Self, SsrError> = if let Some(g) = &self.nonce_generator { self.try_for_request_with(|| g()) } else { self.try_for_request_with(try_generate_csp_nonce) };
-    fn for_request(&self) -> Self = self.try_for_request().unwrap_or_else(|_| Self { response: ResponseMeta::new(), nonce: None, ..self.clone() });
+  pub fn with_user_agent(mut self, user_agent: Option<&str>) -> Self {
+    self.streaming_mode = self.resolve_streaming_mode(user_agent);
+    self
+  }
+  #[inline]
+  pub fn resolve_streaming_mode(&self, user_agent: Option<&str>) -> StreamingMode {
+    if user_agent.is_some_and(is_html_limited_bot) { StreamingMode::InOrder } else { self.streaming_mode }
+  }
+  pub fn try_for_request(&self) -> Result<Self, SsrError> {
+    if let Some(g) = &self.nonce_generator { self.try_for_request_with(|| g()) } else { self.try_for_request_with(try_generate_csp_nonce) }
+  }
+  pub fn for_request(&self) -> Self {
+    self.try_for_request().unwrap_or_else(|_| Self { response: ResponseMeta::new(), nonce: None, ..self.clone() })
   }
   pub fn apply_response_headers(&self, mut set_status: impl FnMut(u16), mut has_header: impl FnMut(&str) -> bool, mut set_header: impl FnMut(&str, &str), mut append_header: impl FnMut(&str, &str)) {
     if let Some(status) = self.response.status() {
@@ -495,21 +521,18 @@ impl RenderOptions {
         set_header("content-security-policy", "script-src 'none'");
       }
     }
-    for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
-      if !has_header(k) {
-        set_header(k, v);
-      }
-    }
+    [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")]
+      .into_iter()
+      .filter(|(k, _)| !has_header(k))
+      .for_each(|(k, v)| set_header(k, v));
   }
   pub fn try_for_request_with<F: FnOnce() -> Result<String, SsrError>>(&self, gen_nonce: F) -> Result<Self, SsrError> {
-    let nonce = if self.nonce_policy == NoncePolicy::PerRequest {
-      let n = gen_nonce()?;
-      if !is_valid_csp_nonce(&n) {
-        return Err(SsrError::Deferred(if n.is_empty() { "CSP nonce generator returned empty nonce" } else { "CSP nonce generator returned invalid nonce" }.into()));
-      }
-      Some(n)
-    } else {
-      None
+    let nonce = match self.nonce_policy {
+      NoncePolicy::Disabled => None,
+      NoncePolicy::PerRequest => match gen_nonce()? {
+        n if is_valid_csp_nonce(&n) => Some(n),
+        n => return Err(SsrError::Deferred(if n.is_empty() { "CSP nonce generator returned empty nonce" } else { "CSP nonce generator returned invalid nonce" }.into())),
+      },
     };
     Ok(Self { response: ResponseMeta::new(), nonce, ..self.clone() })
   }

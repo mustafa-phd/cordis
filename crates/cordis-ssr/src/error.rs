@@ -7,7 +7,6 @@ pub enum SsrError {
   Limit(String),
   Aborted,
 }
-
 impl fmt::Display for SsrError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {

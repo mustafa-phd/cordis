@@ -23,7 +23,6 @@ pub(crate) fn allowlisted_preload_params(as_type: Option<&str>, crossorigin: Opt
     crossorigin.map(|c| lookup_sorted(c.trim(), &["", "anonymous", "use-credentials"]).ok_or(())).transpose().ok()?,
   ))
 }
-
 /// Formats an RFC 8288 HTTP `Link` preload header value for a same-origin stylesheet, modulepreload, or preload asset.
 ///
 /// Rejects unsafe, cross-origin, protocol-relative, or header-injectable target URLs and non-allowlisted parameters.
@@ -32,14 +31,11 @@ pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossori
   if !is_same_origin_path(href) || !is_valid_http_field_value(href) || href.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"')) {
     return None;
   }
-  let (out_rel, need_as, fixed_as) = if rel.eq_ignore_ascii_case("stylesheet") {
-    ("preload", false, Some("style"))
-  } else if rel.eq_ignore_ascii_case("modulepreload") {
-    ("modulepreload", false, None)
-  } else if rel.eq_ignore_ascii_case("preload") {
-    ("preload", true, None)
-  } else {
-    return None;
+  let (out_rel, need_as, fixed_as) = match () {
+    _ if rel.eq_ignore_ascii_case("stylesheet") => ("preload", false, Some("style")),
+    _ if rel.eq_ignore_ascii_case("modulepreload") => ("modulepreload", false, None),
+    _ if rel.eq_ignore_ascii_case("preload") => ("preload", true, None),
+    _ => return None,
   };
   let (parsed_as, out_co) = allowlisted_preload_params(if need_as { Some(as_type?) } else { None }, crossorigin)?;
   let mut out = String::with_capacity(href.len() + 32);

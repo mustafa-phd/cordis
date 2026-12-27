@@ -8,10 +8,8 @@ use cordis_integrity::InlineMap;
 use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, future::Future, hash::Hash, prelude::v1::*, sync::Arc};
-
 pub const MAX_HEAD_COLLECT_DEPTH: usize = 64;
 pub const DEFAULT_MAX_HEAD_ELEMENTS: usize = 256;
-
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum HeadKey {
   Title,
@@ -24,7 +22,6 @@ enum HeadKey {
   ModulePreload(Cow<'static, str>),
   Preload(Box<(Option<Cow<'static, str>>, Cow<'static, str>)>),
 }
-
 fn cow_lower(c: Cow<'static, str>) -> Cow<'static, str> {
   if c.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(c.to_ascii_lowercase()) } else { c }
 }
@@ -161,11 +158,10 @@ impl HeadCollector {
   }
   fn push_or_descend(&mut self, mut n: Html, depth: usize, stack: &mut Vec<(usize, Html)>) {
     match &mut n {
-      Html::Empty => {}
       Html::HtmlAttrs(a) => self.root_attrs[0].extend_capped(std::mem::take(a), DEFAULT_MAX_HEAD_ELEMENTS),
       Html::BodyAttrs(a) => self.root_attrs[1].extend_capped(std::mem::take(a), DEFAULT_MAX_HEAD_ELEMENTS),
       Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
-      Html::Fragment(_) | Html::Head(_) => {}
+      Html::Empty | Html::Fragment(_) | Html::Head(_) => {}
       other if self.nodes.len() < DEFAULT_MAX_HEAD_ELEMENTS && head_key(other).is_none_or(|k| self.keys.get_or_insert_with(Default::default).insert_if_absent(k, self.nodes.len())) => {
         self.nodes.push(n);
       }
@@ -206,7 +202,6 @@ impl HeadCollector {
     }
   }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageInfo {
   pub path: String,
@@ -223,7 +218,6 @@ impl PageInfo {
     self
   }
 }
-
 type SyncHeadFn = Box<dyn Fn(&PageInfo) -> Vec<Html> + Send + Sync>;
 type AsyncHeadFn = Box<dyn Fn(&PageInfo) -> BoxFuture<'static, Vec<Html>> + Send + Sync>;
 enum HeadHook {
@@ -231,26 +225,35 @@ enum HeadHook {
   Async(AsyncHeadFn),
 }
 type ActivePred = Option<Arc<dyn Fn() -> bool + Send + Sync>>;
-
-macro_rules! head_fns {
-  ($($(#[$m:meta])* fn $n:ident($($p:tt)*) -> $r:ty = $b:expr;)*) => { $($(#[$m])* pub fn $n($($p)*) -> $r { $b })* };
-  (async $($n:ident($($p:tt)*) -> $r:ty = $b:expr;)*) => { $(pub async fn $n($($p)*) -> $r { $b })* };
-}
 #[derive(Default)]
 pub struct RenderHead(Vec<(HeadHook, ActivePred)>);
 impl RenderHead {
-  head_fns! {
-    fn new() -> Self = Self::default();
-    fn is_empty(&self) -> bool = self.0.is_empty();
-    fn has_active_hooks(&self) -> bool = self.0.iter().any(|(_, a)| a.as_ref().is_none_or(|p| p()));
-    fn document(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html = Self::wrap(lang, info, self.collect(info), body);
-    /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from synchronous head hooks.
-    fn collect_link_headers(&self, info: &PageInfo) -> Vec<String> = { let (mut s, mut o) = (LinkHeaderSet::default(), Vec::new()); s.collect(Some(&self.collect(info)), &[], &[], |h| o.push(h)); o };
+  pub fn new() -> Self {
+    Self::default()
   }
-  head_fns! { async
-    collect_async(&self, info: &PageInfo) -> Vec<Html> = self.collect_async_with_options(info, &RenderOptions::default()).await.unwrap_or_default();
-    document_async_with_options(&self, lang: &'static str, info: &PageInfo, body: Html, opts: &RenderOptions) -> Result<Html, SsrError> = Ok(Self::wrap(lang, info, self.collect_async_with_options(info, opts).await?, body));
-    document_async(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html = Self::wrap(lang, info, self.collect_async(info).await, body);
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
+  }
+  pub fn has_active_hooks(&self) -> bool {
+    self.0.iter().any(|(_, a)| a.as_ref().is_none_or(|p| p()))
+  }
+  pub fn document(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
+    Self::wrap(lang, info, self.collect(info), body)
+  }
+  /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from synchronous head hooks.
+  pub fn collect_link_headers(&self, info: &PageInfo) -> Vec<String> {
+    let (mut s, mut o) = (LinkHeaderSet::default(), Vec::new());
+    s.collect(Some(&self.collect(info)), &[], &[], |h| o.push(h));
+    o
+  }
+  pub async fn collect_async(&self, info: &PageInfo) -> Vec<Html> {
+    self.collect_async_with_options(info, &RenderOptions::default()).await.unwrap_or_default()
+  }
+  pub async fn document_async_with_options(&self, lang: &'static str, info: &PageInfo, body: Html, opts: &RenderOptions) -> Result<Html, SsrError> {
+    Ok(Self::wrap(lang, info, self.collect_async_with_options(info, opts).await?, body))
+  }
+  pub async fn document_async(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
+    Self::wrap(lang, info, self.collect_async(info).await, body)
   }
   pub fn register_fn(&mut self, f: impl Fn(&PageInfo) -> Vec<Html> + Send + Sync + 'static) -> &mut Self {
     self.0.push((HeadHook::Sync(Box::new(f)), None));
@@ -276,19 +279,18 @@ impl RenderHead {
     }
     let mut html_merged = AttrCollector::default();
     html_merged.extend_capped([(Cow::Borrowed("lang"), Cow::Borrowed(lang))].into_iter().chain(ha.entries), DEFAULT_MAX_HEAD_ELEMENTS);
-    let body_node = if ba.entries.is_empty() {
-      body
-    } else if let Html::Element(tag, ref mut attrs, _) = body
-      && tag.eq_ignore_ascii_case("body")
-    {
-      let mut m = AttrCollector::default();
-      m.extend_capped(std::mem::take(attrs).into_iter().chain(ba.entries), DEFAULT_MAX_HEAD_ELEMENTS);
-      *attrs = m.entries;
-      body
-    } else {
-      Html::Fragment(vec![Html::BodyAttrs(ba.entries), body])
-    };
-    fragment([raw("<!doctype html>"), Html::Element("html", html_merged.entries, vec![h("head").children(c.nodes), body_node])])
+    if !ba.entries.is_empty() {
+      if let Html::Element(tag, ref mut attrs, _) = body
+        && tag.eq_ignore_ascii_case("body")
+      {
+        let mut m = AttrCollector::default();
+        m.extend_capped(std::mem::take(attrs).into_iter().chain(ba.entries), DEFAULT_MAX_HEAD_ELEMENTS);
+        *attrs = m.entries;
+      } else {
+        body = Html::Fragment(vec![Html::BodyAttrs(ba.entries), body]);
+      }
+    }
+    fragment([raw("<!doctype html>"), Html::Element("html", html_merged.entries, vec![h("head").children(c.nodes), body])])
   }
   pub fn collect(&self, info: &PageInfo) -> Vec<Html> {
     let mut c = HeadCollector::default();
@@ -303,33 +305,32 @@ impl RenderHead {
     c.nodes
   }
   pub async fn collect_async_with_options(&self, info: &PageInfo, opts: &RenderOptions) -> Result<Vec<Html>, SsrError> {
+    let is_aborted = || opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted);
     let fail_abort = || {
       opts.notify_error(&SsrError::Aborted);
       Err(SsrError::Aborted)
     };
-    if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+    if is_aborted() {
       return fail_abort();
     }
-    let active: Vec<bool> = self.0.iter().map(|(_, a)| a.as_ref().is_none_or(|p| p())).collect();
-    let futs: Vec<_> = self
-      .0
+    let active: Vec<&HeadHook> = self.0.iter().filter(|(_, a)| a.as_ref().is_none_or(|p| p())).map(|(h, _)| h).collect();
+    let futs: Vec<_> = active
       .iter()
-      .zip(&active)
       .enumerate()
-      .filter_map(|(i, ((hook, _), &a))| match (hook, a) {
-        (HeadHook::Async(h), true) => {
+      .filter_map(|(i, hook)| match hook {
+        HeadHook::Async(h) => {
           let fut = h(info);
           Some(await_timeout(async move { Ok(fut.await) }, opts.boundary_timeout, opts.render_timeout, "head hook", i as u64, opts.abort_signal.clone()))
         }
-        _ => None,
+        HeadHook::Sync(_) => None,
       })
       .collect();
     let results = if futs.is_empty() { Vec::new() } else { join_all(futs).await };
-    if results.iter().any(|r| matches!(r, Err(SsrError::Aborted))) || opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+    if results.iter().any(|r| matches!(r, Err(SsrError::Aborted))) || is_aborted() {
       return fail_abort();
     }
     let (mut resolved, mut c) = (results.into_iter(), HeadCollector::default());
-    for ((hook, _), _) in self.0.iter().zip(&active).filter(|(_, a)| **a) {
+    for hook in active {
       match hook {
         HeadHook::Sync(f) => c.extend(f(info)),
         HeadHook::Async(_) => match resolved.next() {

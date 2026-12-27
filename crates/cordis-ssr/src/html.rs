@@ -10,7 +10,6 @@ pub enum ClientDirective {
   Media(Cow<'static, str>),
   Only(Option<Cow<'static, str>>),
 }
-
 impl ClientDirective {
   pub const fn as_str(&self) -> &'static str {
     match self {
@@ -79,30 +78,48 @@ impl<T: Into<Html>> From<Vec<T>> for Html {
     fragment(v)
   }
 }
-macro_rules! html_ctors {
-  ($( $(#[$m:meta])* pub fn $f:ident($($a:ident: $t:ty),*) -> Html = $body:expr; )*) => {
-    $( $(#[$m])* pub fn $f($($a: $t),*) -> Html { $body } )*
-  };
+#[inline]
+pub fn h(tag: &'static str) -> Html {
+  Html::Element(tag, Vec::new(), Vec::new())
 }
-html_ctors!(
-  #[inline] pub fn h(tag: &'static str) -> Html = Html::Element(tag, Vec::new(), Vec::new());
-  #[inline] pub fn raw(s: impl Into<Cow<'static, str>>) -> Html = Html::Raw(s.into());
-  pub fn fragment(items: impl IntoIterator<Item = impl Into<Html>>) -> Html = Html::Fragment(items.into_iter().map(Into::into).collect());
-  pub fn head(items: impl IntoIterator<Item = impl Into<Html>>) -> Html = Html::Head(items.into_iter().map(Into::into).collect());
-  pub fn island(name: impl Into<Cow<'static, str>>, props: Vec<u8>, directive: Option<ClientDirective>, child: impl Into<Html>) -> Html = Html::Island(Box::new(Island { name: name.into(), props, directive, module_url: None, child: child.into(), fallback: None }));
-  #[inline] pub fn document(lang: &'static str, head: Html, body: Html) -> Html = Html::Fragment(vec![raw("<!doctype html>"), Html::Element("html", vec![(Cow::Borrowed("lang"), Cow::Borrowed(lang))], vec![head, body])]);
-  #[inline] pub fn title(text: impl Into<Cow<'static, str>>) -> Html = Html::Element("title", Vec::new(), vec![Html::Text(text.into())]);
-  #[inline] pub fn charset(enc: impl Into<Cow<'static, str>>) -> Html = Html::Element("meta", vec![(Cow::Borrowed("charset"), enc.into())], Vec::new());
-  #[inline] pub fn meta(name: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html = Html::Element("meta", vec![(Cow::Borrowed("name"), name.into()), (Cow::Borrowed("content"), content.into())], Vec::new());
-  pub fn html_attrs() -> Html = Html::HtmlAttrs(Vec::new());
-  pub fn body_attrs() -> Html = Html::BodyAttrs(Vec::new());
-);
+#[inline]
+pub fn raw(s: impl Into<Cow<'static, str>>) -> Html {
+  Html::Raw(s.into())
+}
+pub fn fragment(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
+  Html::Fragment(items.into_iter().map(Into::into).collect())
+}
+pub fn head(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
+  Html::Head(items.into_iter().map(Into::into).collect())
+}
+pub fn island(name: impl Into<Cow<'static, str>>, props: Vec<u8>, directive: Option<ClientDirective>, child: impl Into<Html>) -> Html {
+  Html::Island(Box::new(Island { name: name.into(), props, directive, module_url: None, child: child.into(), fallback: None }))
+}
+#[inline]
+pub fn document(lang: &'static str, head: Html, body: Html) -> Html {
+  Html::Fragment(vec![raw("<!doctype html>"), Html::Element("html", vec![(Cow::Borrowed("lang"), Cow::Borrowed(lang))], vec![head, body])])
+}
+#[inline]
+pub fn title(text: impl Into<Cow<'static, str>>) -> Html {
+  Html::Element("title", Vec::new(), vec![Html::Text(text.into())])
+}
+#[inline]
+pub fn charset(enc: impl Into<Cow<'static, str>>) -> Html {
+  Html::Element("meta", vec![(Cow::Borrowed("charset"), enc.into())], Vec::new())
+}
+#[inline]
+pub fn meta(name: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html {
+  Html::Element("meta", vec![(Cow::Borrowed("name"), name.into()), (Cow::Borrowed("content"), content.into())], Vec::new())
+}
+pub fn html_attrs() -> Html {
+  Html::HtmlAttrs(Vec::new())
+}
+pub fn body_attrs() -> Html {
+  Html::BodyAttrs(Vec::new())
+}
 pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
   let css = css.into();
-  h("style").child(Html::Raw(match escape_style(&css) {
-    Cow::Borrowed(_) => css,
-    Cow::Owned(s) => Cow::Owned(s),
-  }))
+  h("style").child(Html::Raw(if let Cow::Owned(s) = escape_style(&css) { Cow::Owned(s) } else { css }))
 }
 pub fn suspense(fb: impl Into<Html>, c: impl Future<Output = Html> + Send + 'static) -> Html {
   try_suspense(fb, async move { Ok::<Html, SsrError>(c.await) })
