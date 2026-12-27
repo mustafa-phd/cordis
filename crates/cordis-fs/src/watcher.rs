@@ -8,10 +8,16 @@ pub type EventListener = Arc<dyn Fn(WatchEvent) + Send + Sync>;
 pub type ReadyListener = Arc<dyn Fn() + Send + Sync>;
 pub type ErrorListener = Arc<dyn Fn(FsError) + Send + Sync>;
 pub type WatchDisposer = Box<dyn FnOnce() + Send + Sync>;
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WatchOptions {
   pub filter: Option<WatchFilter>,
   pub debounce_ms: Option<u64>,
+  pub recursive: bool,
+}
+impl Default for WatchOptions {
+  fn default() -> Self {
+    Self { filter: None, debounce_ms: None, recursive: true }
+  }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WatchEventKind {

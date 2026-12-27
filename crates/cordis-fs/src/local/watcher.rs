@@ -169,6 +169,7 @@ impl DebounceQueue {
 struct Worker {
   root: PathBuf,
   is_file: bool,
+  recursive: bool,
   target_file: Option<OsString>,
   filter: Option<CompiledWatchFilter>,
   conf: Option<ConfinedRoot>,
@@ -199,9 +200,10 @@ impl Worker {
       })
   }
   fn seed_from(&mut self, w: &Watcher, start: PathBuf, start_depth: usize) {
+    let max_depth = if self.recursive { MAX_SEED_DEPTH } else { 1 };
     let mut queue = VecDeque::from([(start, start_depth)]);
     while let Some((dir, depth)) = queue.pop_front() {
-      if self.stopped() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS || depth >= MAX_SEED_DEPTH {
+      if self.stopped() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS || depth >= max_depth {
         break;
       }
       let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
@@ -215,7 +217,7 @@ impl Worker {
         if self.stopped() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
           break;
         }
-        (self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < MAX_SEED_DEPTH).then(|| queue.push_back((p, depth + 1)));
+        (self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < max_depth).then(|| queue.push_back((p, depth + 1)));
       }
     }
   }
@@ -237,7 +239,7 @@ impl Worker {
       if if self.is_file {
         self.target_file.as_deref() != p.file_name()
       } else {
-        p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file) || !p.starts_with(&self.root) || !self.filter_ok(&p, None)
+        p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file) || !p.starts_with(&self.root) || (!self.recursive && p.parent() != Some(self.root.as_path())) || !self.filter_ok(&p, None)
       } {
         continue;
       }
@@ -269,17 +271,19 @@ impl Worker {
         match (is_both_src && both_dst_is_dir, is_dir) {
           (true, _) => {
             let removed = self.known_dirs.remove_subtree(&p);
-            if let Some(dst) = both_dst.as_deref().filter(|d| d.starts_with(&self.root) && self.filter_ok(d, None)) {
+            if let Some(dst) = both_dst.as_deref().filter(|d| d.starts_with(&self.root) && (self.recursive || d.parent() == Some(self.root.as_path())) && self.filter_ok(d, None)) {
               let is_new = self.known_dirs.insert(dst.to_path_buf());
-              for old in removed {
-                if let Some(np) = old.strip_prefix(&p).ok().filter(|r| !r.as_os_str().is_empty()).map(|rel| dst.join(rel)).filter(|np| self.filter_ok(np, None)) {
-                  self.known_dirs.insert(np);
+              if self.recursive {
+                for old in removed {
+                  if let Some(np) = old.strip_prefix(&p).ok().filter(|r| !r.as_os_str().is_empty()).map(|rel| dst.join(rel)).filter(|np| self.filter_ok(np, None)) {
+                    self.known_dirs.insert(np);
+                  }
                 }
+                is_new.then(|| self.seed_dir(&w, dst));
               }
-              is_new.then(|| self.seed_dir(&w, dst));
             }
           }
-          (false, true) => _ = self.known_dirs.insert(p.clone()).then(|| self.seed_dir(&w, &p)),
+          (false, true) => _ = (self.known_dirs.insert(p.clone()) && self.recursive).then(|| self.seed_dir(&w, &p)),
           (false, false) if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() => _ = self.known_dirs.remove_subtree(&p),
           _ => {}
         }
@@ -363,11 +367,24 @@ pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, con
     Config::default().with_follow_symlinks(false),
   )
   .map_err(map_n)?;
-  nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
+  let recursive = watcher.options().recursive;
+  nw.watch(&root, if is_file || !recursive { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
   let known_dirs = KnownDirs { cap: if is_file { 0 } else { MAX_KNOWN_DIRS }, ..Default::default() };
   let nw_slot = Arc::new(Mutex::new(Some(nw)));
-  let worker =
-    Worker { root, is_file, target_file, filter, conf, debounce, deb: DebounceQueue::default(), known_dirs, nw: Arc::clone(&nw_slot), weak: Arc::downgrade(&watcher), stop: Arc::clone(&stop) };
+  let worker = Worker {
+    root,
+    is_file,
+    recursive,
+    target_file,
+    filter,
+    conf,
+    debounce,
+    deb: DebounceQueue::default(),
+    known_dirs,
+    nw: Arc::clone(&nw_slot),
+    weak: Arc::downgrade(&watcher),
+    stop: Arc::clone(&stop),
+  };
   std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
   watcher.emit_ready();
   Ok(Box::new(move || {

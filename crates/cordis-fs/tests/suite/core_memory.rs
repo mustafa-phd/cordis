@@ -1880,3 +1880,118 @@ async fn policy_restricted_watcher_remount_enforces_policy_and_redacts_errors() 
   watcher.dispose();
   assert_eq!(ok_disp.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_non_recursive_watch_and_prefix_hub() {
+  assert!(WatchOptions::default().recursive);
+
+  let mem = Arc::new(MemoryFs::new());
+  let fs = Fs::new();
+  let _guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap();
+  mkdirs(&fs, &["memory:///dir/sub", "memory:///other"]).await;
+  fs.write_file("memory:///dir/exact.txt", "init").await.unwrap();
+
+  let nonrec = WatchOptions { recursive: false, ..Default::default() };
+  let w_root_nr = fs.watch_with("memory:///", nonrec.clone()).unwrap();
+  let w_root_rec = fs.watch("memory:///").unwrap();
+  let w_dir_nr = fs.watch_with("memory:///dir/", nonrec.clone()).unwrap();
+  let w_dir_rec = fs.watch("memory:///dir/").unwrap();
+  let w_dir_filt = fs.watch_with("memory:///dir/", WatchOptions { filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), debounce_ms: None, recursive: false }).unwrap();
+  let w_exact_nr = fs.watch_with("memory:///dir/exact.txt", nonrec.clone()).unwrap();
+
+  let (mut rx_root_nr, _u1) = watch_rx(&w_root_nr);
+  let (mut rx_root_rec, _u2) = watch_rx(&w_root_rec);
+  let (mut rx_dir_nr, _u3) = watch_rx(&w_dir_nr);
+  let (mut rx_dir_rec, _u4) = watch_rx(&w_dir_rec);
+  let (mut rx_dir_filt, _u5) = watch_rx(&w_dir_filt);
+  let (mut rx_exact_nr, _u6) = watch_rx(&w_exact_nr);
+
+  // Many unrelated subtree watchers to exercise prefix-indexed dispatch.
+  let mut sib_watchers = Vec::new();
+  let mut sib_unsubs = Vec::new();
+  let sib_hits = Arc::new(AtomicUsize::new(0));
+  for i in 0..64 {
+    let opts = if i % 2 == 0 { nonrec.clone() } else { WatchOptions::default() };
+    let w = fs.watch_with(format!("memory:///sib_{i}/"), opts).unwrap();
+    let c = Arc::clone(&sib_hits);
+    sib_unsubs.push(w.on_event(move |_| {
+      c.fetch_add(1, Ordering::Relaxed);
+    }));
+    sib_watchers.push(w);
+  }
+
+  // 1. Top-level file: direct child of root only.
+  fs.write_file("memory:///top.txt", "t").await.unwrap();
+  let ev = recv_timeout(&mut rx_root_nr).await;
+  assert_eq!((ev.kind, ev.url.as_str()), (WatchEventKind::Create, "memory:///top.txt"));
+  assert_eq!(recv_timeout(&mut rx_root_rec).await, ev);
+  assert!(rx_dir_nr.try_recv().is_err() && rx_dir_rec.try_recv().is_err());
+
+  // 2. Direct child of /dir/ (.rs file): delivered to dir_nr, dir_rec, dir_filt, root_rec; ignored by root_nr & exact_nr.
+  fs.write_file("memory:///dir/lib.rs", "fn main() {}").await.unwrap();
+  let ev_rs = recv_timeout(&mut rx_dir_nr).await;
+  assert_eq!((ev_rs.kind, ev_rs.url.as_str()), (WatchEventKind::Create, "memory:///dir/lib.rs"));
+  assert_eq!(recv_timeout(&mut rx_dir_rec).await, ev_rs);
+  assert_eq!(recv_timeout(&mut rx_dir_filt).await, ev_rs);
+  assert_eq!(recv_timeout(&mut rx_root_rec).await, ev_rs);
+  assert!(rx_root_nr.try_recv().is_err() && rx_exact_nr.try_recv().is_err());
+
+  // 3. Exact file watch parity with recursive: false.
+  fs.write_file("memory:///dir/exact.txt", "v2").await.unwrap();
+  let ev_ex = recv_timeout(&mut rx_exact_nr).await;
+  assert_eq!((ev_ex.kind, ev_ex.url.as_str()), (WatchEventKind::Modify, "memory:///dir/exact.txt"));
+  assert_eq!(recv_timeout(&mut rx_dir_nr).await, ev_ex);
+  assert_eq!(recv_timeout(&mut rx_dir_rec).await, ev_ex);
+  assert_eq!(recv_timeout(&mut rx_root_rec).await, ev_ex);
+  assert!(rx_dir_filt.try_recv().is_err() && rx_root_nr.try_recv().is_err());
+
+  // 4. Nested grandchild under /dir/sub/: delivered to dir_rec & root_rec ONLY; ignored by dir_nr, dir_filt, root_nr, exact_nr.
+  fs.write_file("memory:///dir/sub/grandchild.rs", "deep").await.unwrap();
+  let ev_deep = recv_timeout(&mut rx_dir_rec).await;
+  assert_eq!((ev_deep.kind, ev_deep.url.as_str()), (WatchEventKind::Create, "memory:///dir/sub/grandchild.rs"));
+  assert_eq!(recv_timeout(&mut rx_root_rec).await, ev_deep);
+  assert!(rx_dir_nr.try_recv().is_err() && rx_dir_filt.try_recv().is_err() && rx_root_nr.try_recv().is_err() && rx_exact_nr.try_recv().is_err());
+
+  // 5. Removing direct-child dir /dir/sub recursively: dir_nr receives RemoveDir for /dir/sub/ but NOT Remove for grandchild.rs.
+  fs.remove_all("memory:///dir/sub").await.unwrap();
+  let ev_rm_dir = recv_timeout(&mut rx_dir_nr).await;
+  assert_eq!((ev_rm_dir.kind, ev_rm_dir.url.as_str()), (WatchEventKind::RemoveDir, "memory:///dir/sub/"));
+  assert!(rx_dir_nr.try_recv().is_err());
+  let mut rec_rm = Vec::new();
+  for _ in 0..2 {
+    rec_rm.push(recv_timeout(&mut rx_dir_rec).await);
+    let _ = recv_timeout(&mut rx_root_rec).await;
+  }
+  assert!(rec_rm.iter().any(|e| e.kind == WatchEventKind::Remove && e.url.as_str() == "memory:///dir/sub/grandchild.rs"));
+  assert!(rec_rm.iter().any(|e| e.kind == WatchEventKind::RemoveDir && e.url.as_str() == "memory:///dir/sub/"));
+  assert_eq!(sib_hits.load(Ordering::Relaxed), 0);
+
+  // 6. Dead-watcher pruning via uncalled disposers + multi-event batch deduplication alongside live watchers.
+  mkdirs(&fs, &["memory:///prune/sub"]).await;
+  fs.write_file("memory:///prune/sub/f.txt", "x").await.unwrap();
+  let live = fs.watch("memory:///prune/").unwrap();
+  let (mut rx_live, _u_live) = watch_rx(&live);
+  let prune_url = Url::parse("memory:///prune/").unwrap();
+  for i in 0..16 {
+    let w = Arc::new(Watcher::new(prune_url.clone(), if i % 2 == 0 { nonrec.clone() } else { WatchOptions::default() }));
+    let disp = mem.watch(Arc::clone(&w)).unwrap();
+    drop(disp);
+    w.dispose();
+  }
+  // Batch of 2 events (Remove file + RemoveDir) triggers dead pruning once per dead ID without underflow.
+  fs.remove_all("memory:///prune/sub").await.unwrap();
+  let mut live_evs = Vec::new();
+  for _ in 0..2 {
+    live_evs.push(recv_timeout(&mut rx_live).await);
+  }
+  assert!(live_evs.iter().any(|e| e.kind == WatchEventKind::Remove && e.url.as_str() == "memory:///prune/sub/f.txt"));
+  assert!(live_evs.iter().any(|e| e.kind == WatchEventKind::RemoveDir && e.url.as_str() == "memory:///prune/sub/"));
+
+  // Dispose all remaining watchers and verify clean disposer cleanup (including repeated disposal).
+  drop(sib_unsubs);
+  for w in [w_root_nr, w_root_rec, w_dir_nr, w_dir_rec, w_dir_filt, w_exact_nr, live].into_iter().chain(sib_watchers) {
+    w.dispose();
+    w.dispose();
+  }
+}

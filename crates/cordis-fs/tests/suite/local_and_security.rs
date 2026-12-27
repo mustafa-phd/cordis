@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use url::Url;
 
-const W10: WatchOptions = WatchOptions { debounce_ms: Some(10), filter: None };
+const W10: WatchOptions = WatchOptions { debounce_ms: Some(10), filter: None, recursive: true };
 
 #[cfg(unix)]
 async fn assert_single_file_unreadable_and_fifo(dir: &TestDir, fs: &Fs, name: &str, fifo_name: &str, check_head: bool) {
@@ -280,7 +280,7 @@ async fn local_watcher_events_filtering_and_policy_confinement() {
   dir.mkdir("allowed");
   dir.mkdir("denied");
   let confined = local_fs().with_intercept(FsIntercept::allow(dir.url("allowed/").as_str(), FsPermissionSet::ALL)).unwrap();
-  let mut wh = WatchHarness::start(&confined, &dir.url("allowed/"), WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["**/*.txt".into()])) }).await;
+  let mut wh = WatchHarness::start(&confined, &dir.url("allowed/"), WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["**/*.txt".into()])), recursive: true }).await;
 
   let assert_allowed = |e: &WatchEvent| {
     let s = e.url.as_str();
@@ -798,7 +798,7 @@ async fn cross_mount_local_rename_partial_file_cleanup_and_empty_dir() {
 #[tokio::test]
 async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering() {
   let dir = TestDir::new("watch-fifo-debounce");
-  let mut wh = WatchHarness::start(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), WatchOptions { debounce_ms: Some(25), filter: None }).await;
+  let mut wh = WatchHarness::start(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), WatchOptions { debounce_ms: Some(25), filter: None, recursive: true }).await;
   dir.write("first.txt", "1");
   for i in 0..300 {
     dir.write("hot.txt", format!("v{i}"));
@@ -825,9 +825,12 @@ async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering()
   fdir.mkdir("target");
   let outside = TestDir::new("watch-excluded-outside");
   outside.write("secret.txt", "classified");
-  let mut fwh =
-    WatchHarness::start(&confined_local_fs(&fdir.url(""), FsPermissionSet::ALL), &fdir.url(""), WatchOptions { debounce_ms: Some(15), filter: Some(WatchFilter::Patterns(vec!["src/**".into()])) })
-      .await;
+  let mut fwh = WatchHarness::start(
+    &confined_local_fs(&fdir.url(""), FsPermissionSet::ALL),
+    &fdir.url(""),
+    WatchOptions { debounce_ms: Some(15), filter: Some(WatchFilter::Patterns(vec!["src/**".into()])), recursive: true },
+  )
+  .await;
   for i in 0..100 {
     fdir.write(&format!("target/build_{i}.o"), "obj");
   }
@@ -863,6 +866,7 @@ async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering()
         }
         is_dir || rel.ends_with(".txt")
       }))),
+      recursive: true,
     },
   )
   .await;
@@ -1101,7 +1105,7 @@ async fn local_watcher_bounded_seeding_prompt_startup_and_depth_limit() {
   let mut fwh = WatchHarness::start(
     &confined_local_fs(&fdir.url(""), FsPermissionSet::ALL),
     &fdir.url(""),
-    WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["included/**".into()])) },
+    WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["included/**".into()])), recursive: true },
   )
   .await;
   std::fs::remove_dir(fdir.join("excluded/a/b/c")).unwrap();
@@ -2523,4 +2527,58 @@ fn local_watch_and_watch_path_enforce_policy_confinement_fail_closed() {
     };
     assert_eq!(err.code, FsErrorCode::InterceptDenied, "confined root must block outside: {err}");
   }
+}
+
+#[tokio::test]
+async fn local_fs_non_recursive_watch_and_parity() {
+  let dir = TestDir::new("watch-nonrec");
+  dir.mkdir("existing_sub/deep");
+  dir.write("single.txt", "v1");
+
+  let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+  let mut wh_nr = WatchHarness::start(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut wh_rec = WatchHarness::start(&fs, &dir.url(""), W10).await;
+
+  // 1. Nested grandchild write must be ignored by non-recursive watcher, delivered to recursive watcher.
+  dir.write("existing_sub/deep/grandchild.txt", "nested");
+  dir.write("direct.txt", "top");
+  let mut leaked_nested = false;
+  let direct_ev = next_matching_event(
+    &mut wh_nr.rx,
+    Duration::from_secs(3),
+    |e| leaked_nested |= e.url.as_str().contains("/deep/") || e.url.as_str().ends_with("/grandchild.txt"),
+    |e| e.url.as_str().ends_with("/direct.txt"),
+  )
+  .await;
+  assert!(direct_ev.is_some() && !leaked_nested, "non-recursive watcher leaked nested event or missed direct.txt");
+  let rec_nested = next_matching_event(&mut wh_rec.rx, Duration::from_secs(3), |_| {}, |e| e.url.as_str().ends_with("/existing_sub/deep/grandchild.txt")).await;
+  assert!(rec_nested.is_some(), "recursive watcher should receive nested grandchild event");
+
+  // 2. Removing a pre-existing direct-child directory must be classified as RemoveDir (proving depth-0 seeding).
+  std::fs::remove_dir_all(dir.join("existing_sub")).unwrap();
+  let mut leaked_deep_rm = false;
+  let rm_dir_ev = next_matching_event(
+    &mut wh_nr.rx,
+    Duration::from_secs(3),
+    |e| leaked_deep_rm |= e.url.as_str().contains("/deep"),
+    |e| e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/existing_sub/"),
+  )
+  .await;
+  assert!(rm_dir_ev.is_some() && !leaked_deep_rm, "expected RemoveDir for direct child existing_sub without nested events");
+
+  // 3. Creating and removing a new direct-child directory under non-recursive watch.
+  dir.mkdir("fresh_sub");
+  wh_nr.expect(WatchEventKind::CreateDir, "/fresh_sub/").await;
+  std::fs::remove_dir(dir.join("fresh_sub")).unwrap();
+  wh_nr.expect(WatchEventKind::RemoveDir, "/fresh_sub/").await;
+
+  wh_nr.dispose();
+  wh_rec.dispose();
+
+  // 4. Exact file watch parity with recursive: false.
+  let mut wh_file = WatchHarness::start(&fs, &dir.url("single.txt"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  dir.write("single.txt", "v2");
+  let ev = next_matching_event(&mut wh_file.rx, Duration::from_secs(3), |_| {}, |e| e.url.as_str().ends_with("/single.txt")).await;
+  assert!(ev.is_some(), "expected event for single-file watch with recursive: false");
+  wh_file.dispose();
 }

@@ -267,3 +267,66 @@ fn perf_bench_round3() {
     });
   }
 }
+
+#[cfg(feature = "memory")]
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-fs --test perf_bench bench_memory_watch_hub -- --ignored --nocapture --test-threads=1"]
+fn bench_memory_watch_hub() {
+  use cordis_fs::{FsProvider, WatchOptions, Watcher};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+
+  for &n in &[8usize, 64, 512] {
+    let mem = Arc::new(MemoryFs::new());
+    let fs = Fs::new();
+    let _guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).expect("mount");
+    rt.block_on(async {
+      fs.mkdir_all("memory:///target/sub").await.expect("mkdir");
+      fs.write_file("memory:///target/sub/file.txt", "init").await.expect("init");
+    });
+
+    let mut watchers = Vec::with_capacity(n + 1);
+    let mut unsubs = Vec::with_capacity(n + 1);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let w_target = fs.watch("memory:///target/").expect("watch target");
+    let h_clone = Arc::clone(&hits);
+    unsubs.push(w_target.on_event(move |_| {
+      h_clone.fetch_add(1, Ordering::Relaxed);
+    }));
+    watchers.push(w_target);
+    for i in 0..n {
+      let w = fs.watch(format!("memory:///sib_{i}/")).expect("watch sib");
+      watchers.push(w);
+    }
+
+    let target_url = Url::parse("memory:///target/sub/file.txt").expect("target url");
+    let payload = b"update".to_vec();
+    let iters = if n >= 512 { 10_000 } else { 20_000 };
+    bench(&format!("memory_watch_hub_dispatch_{n}"), iters, || {
+      let r = rt.block_on(fs.write_file(&target_url, payload.clone())).expect("write");
+      black_box(r);
+    });
+    assert!(hits.load(Ordering::Relaxed) >= iters as usize);
+    drop(unsubs);
+    for w in watchers {
+      w.dispose();
+    }
+
+    // Dead-watcher pruning benchmark: register `n` watchers directly on MemoryFs, drop their
+    // disposers without calling them, close/drop the watchers, then trigger a single write to
+    // prune all `n` dead entries.
+    let target_dir = Url::parse("memory:///target/").expect("target dir");
+    let prune_iters = if n >= 512 { 100 } else { 500 };
+    bench(&format!("memory_watch_hub_dead_prune_{n}"), prune_iters, || {
+      for _ in 0..n {
+        let w = Arc::new(Watcher::new(target_dir.clone(), WatchOptions::default()));
+        let disp = mem.watch(Arc::clone(&w)).expect("direct watch");
+        drop(disp);
+        w.dispose();
+      }
+      let r = rt.block_on(fs.write_file(&target_url, payload.clone())).expect("prune write");
+      black_box(r);
+    });
+  }
+}

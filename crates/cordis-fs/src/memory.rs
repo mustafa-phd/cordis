@@ -239,8 +239,100 @@ impl Entry {
   }
 }
 
-type WatchSub = (u64, String, Weak<Watcher>, Option<CompiledWatchFilter>);
-type WatchRegistry = (u64, FastHashMap<String, (Url, Vec<WatchSub>)>);
+struct WatchSub {
+  id: u64,
+  weak: Weak<Watcher>,
+  filter: Option<CompiledWatchFilter>,
+}
+struct PrefixBucket {
+  prefix: Arc<str>,
+  recursive: Vec<WatchSub>,
+  direct: Vec<WatchSub>,
+}
+impl PrefixBucket {
+  fn new(prefix: Arc<str>) -> Self {
+    Self { prefix, recursive: Vec::new(), direct: Vec::new() }
+  }
+  fn is_empty(&self) -> bool {
+    self.recursive.is_empty() && self.direct.is_empty()
+  }
+  fn vec_mut(&mut self, recursive: bool) -> &mut Vec<WatchSub> {
+    if recursive { &mut self.recursive } else { &mut self.direct }
+  }
+}
+struct RootWatchers {
+  root: Arc<str>,
+  base_url: Url,
+  by_prefix: FastHashMap<Arc<str>, PrefixBucket>,
+}
+struct WatchLoc {
+  root: Arc<str>,
+  prefix: Arc<str>,
+  recursive: bool,
+  idx: usize,
+}
+#[derive(Default)]
+struct WatchRegistry {
+  next_id: u64,
+  roots: FastHashMap<Arc<str>, RootWatchers>,
+  by_id: FastHashMap<u64, WatchLoc>,
+}
+impl WatchRegistry {
+  fn remove_in_root(re: &mut RootWatchers, by_id: &mut FastHashMap<u64, WatchLoc>, loc: &WatchLoc) {
+    if let Some(bucket) = re.by_prefix.get_mut(&loc.prefix) {
+      let subs = bucket.vec_mut(loc.recursive);
+      if loc.idx < subs.len() {
+        subs.swap_remove(loc.idx);
+        if let Some(moved) = subs.get(loc.idx)
+          && let Some(moved_loc) = by_id.get_mut(&moved.id)
+        {
+          moved_loc.idx = loc.idx;
+        }
+      }
+      if bucket.is_empty() {
+        re.by_prefix.remove(&loc.prefix);
+      }
+    }
+  }
+  fn remove_by_id(&mut self, id: u64) -> bool {
+    let Some(loc) = self.by_id.remove(&id) else { return false };
+    if let Some(re) = self.roots.get_mut(&loc.root) {
+      Self::remove_in_root(re, &mut self.by_id, &loc);
+      if re.by_prefix.is_empty() {
+        self.roots.remove(&loc.root);
+      }
+    }
+    true
+  }
+  fn prune_root_ids(&mut self, root: &str, ids: &[u64]) -> usize {
+    let mut removed = 0usize;
+    if let Some(re) = self.roots.get_mut(root) {
+      for &id in ids {
+        if let Some(loc) = self.by_id.remove(&id) {
+          Self::remove_in_root(re, &mut self.by_id, &loc);
+          removed += 1;
+        }
+      }
+      if re.by_prefix.is_empty() {
+        self.roots.remove(root);
+      }
+    }
+    removed
+  }
+}
+
+fn visit_watch_prefixes(key: &str, mut f: impl FnMut(&str, &str, bool)) {
+  f(key, "", false);
+  if key.is_empty() {
+    return;
+  }
+  let (mut cur, mut is_nested) = (key, false);
+  while let Some((parent, _)) = cur.rsplit_once('/') {
+    f(parent, &key[parent.len() + 1..], is_nested);
+    (cur, is_nested) = (parent, true);
+  }
+  f("", key, is_nested);
+}
 
 #[derive(Default)]
 struct WatchHub {
@@ -251,20 +343,37 @@ impl WatchHub {
   fn has_any(&self) -> bool {
     self.active.load(Ordering::Acquire) > 0
   }
-  fn register(&self, root: String, prefix: String, w: Weak<Watcher>, filter: Option<CompiledWatchFilter>) -> FsResult<u64> {
-    let (base_url, mut reg) = (parse_url(&root)?, write(&self.registry));
-    let id = (reg.0, reg.0 += 1).0;
-    reg.1.entry(root).or_insert_with(|| (base_url, Vec::new())).1.push((id, prefix, w, filter));
+  fn register(&self, root: &str, prefix: &str, recursive: bool, weak: Weak<Watcher>, filter: Option<CompiledWatchFilter>) -> FsResult<u64> {
+    let mut reg = write(&self.registry);
+    let root_arc = if let Some(re) = reg.roots.get(root) {
+      Arc::clone(&re.root)
+    } else {
+      let base_url = parse_url(root)?;
+      let r: Arc<str> = Arc::from(root);
+      reg.roots.insert(Arc::clone(&r), RootWatchers { root: Arc::clone(&r), base_url, by_prefix: FastHashMap::default() });
+      r
+    };
+    let id = (reg.next_id, reg.next_id += 1).0;
+    let Some(re) = reg.roots.get_mut(root) else { return Ok(id) };
+    let (prefix_arc, idx) = if let Some(bucket) = re.by_prefix.get_mut(prefix) {
+      let subs = bucket.vec_mut(recursive);
+      let idx = subs.len();
+      subs.push(WatchSub { id, weak, filter });
+      (Arc::clone(&bucket.prefix), idx)
+    } else {
+      let p: Arc<str> = Arc::from(prefix);
+      let mut bucket = PrefixBucket::new(Arc::clone(&p));
+      bucket.vec_mut(recursive).push(WatchSub { id, weak, filter });
+      re.by_prefix.insert(Arc::clone(&p), bucket);
+      (p, 0)
+    };
+    reg.by_id.insert(id, WatchLoc { root: root_arc, prefix: prefix_arc, recursive, idx });
     self.active.fetch_add(1, Ordering::Release);
     Ok(id)
   }
-  fn retain_subs(&self, root: &str, mut keep: impl FnMut(&WatchSub) -> bool) {
-    let mut reg = write(&self.registry);
-    if let Some((_, subs)) = reg.1.get_mut(root) {
-      let before = subs.len();
-      subs.retain(|s| keep(s));
-      self.active.fetch_sub(before - subs.len(), Ordering::AcqRel);
-      subs.is_empty().then(|| reg.1.remove(root));
+  fn unregister(&self, id: u64) {
+    if write(&self.registry).remove_by_id(id) {
+      self.active.fetch_sub(1, Ordering::AcqRel);
     }
   }
   fn dispatch(&self, (root, events): PendingBatch) {
@@ -272,22 +381,32 @@ impl WatchHub {
       return;
     }
     let (mut notes, mut dead) = (Vec::new(), Vec::new());
-    if let Some((base_url, subs)) = read(&self.registry).1.get(&root) {
+    if let Some(re) = read(&self.registry).roots.get(root.as_str()) {
+      let base_url = &re.base_url;
       for (key, is_dir, kind) in &events {
         let mut url_cache = None;
-        for (id, pre, weak, filter) in subs.iter().filter(|(_, pre, ..)| crate::path::path_prefix_match(pre, key)) {
-          let rel = if pre.is_empty() { key.as_str() } else { key.get(pre.len() + 1..).unwrap_or("") };
-          match weak.upgrade().filter(|w| !w.is_closed()) {
-            None => dead.push(*id),
-            Some(w) if rel.is_empty() || filter.as_ref().is_none_or(|f| f.matches(rel, kind.is_dir())) => {
-              notes.push((w, WatchEvent { url: url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, key, *is_dir)).clone(), kind: *kind }));
+        visit_watch_prefixes(key, |pre, rel, is_nested| {
+          if let Some(bucket) = re.by_prefix.get(pre) {
+            let iter = bucket.recursive.iter().chain(if is_nested { &[][..] } else { &bucket.direct[..] });
+            for sub in iter {
+              match sub.weak.upgrade().filter(|w| !w.is_closed()) {
+                None => dead.push(sub.id),
+                Some(w) if rel.is_empty() || sub.filter.as_ref().is_none_or(|f| f.matches(rel, kind.is_dir())) => {
+                  notes.push((w, WatchEvent { url: url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, key, *is_dir)).clone(), kind: *kind }));
+                }
+                Some(_) => {}
+              }
             }
-            Some(_) => {}
           }
-        }
+        });
       }
     }
-    (!dead.is_empty()).then(|| self.retain_subs(&root, |(id, ..)| !dead.contains(id)));
+    if !dead.is_empty() {
+      let removed = write(&self.registry).prune_root_ids(&root, &dead);
+      if removed > 0 {
+        self.active.fetch_sub(removed, Ordering::AcqRel);
+      }
+    }
     notes.into_iter().for_each(|(w, ev)| w.emit_event(ev));
   }
 }
@@ -944,10 +1063,11 @@ impl FsProvider for MemoryFs {
   }
   fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
     let (loc, filter) = (locate(watcher.url().clone())?, watcher.options().filter.as_ref().map(CompiledWatchFilter::compile).transpose()?);
-    let (root, inner) = (loc.root, Arc::clone(&self.inner));
-    let id = inner.watchers.register(root.clone(), loc.segs.join("/"), Arc::downgrade(&watcher), filter)?;
+    let inner = Arc::clone(&self.inner);
+    let prefix = loc.segs.join("/");
+    let id = inner.watchers.register(&loc.root, &prefix, watcher.options().recursive, Arc::downgrade(&watcher), filter)?;
     watcher.emit_ready();
-    Ok(Box::new(move || inner.watchers.retain_subs(&root, |(sid, ..)| *sid != id)))
+    Ok(Box::new(move || inner.watchers.unregister(id)))
   }
   fn read_bytes(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
     ready_fut(self.read_lookup(url, true, false, true, None, |_, _, entry, _, u| match &entry.kind {
