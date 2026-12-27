@@ -107,7 +107,7 @@ pub const MAX_TLS_POOL_BINDING_ENTRIES: usize = 16;
 /// Maximum approximate byte weight retained in a thread-local pooled [`Message`].
 pub const MAX_TLS_POOL_BINDING_BYTES: usize = 4096;
 
-pub(crate) fn approx_log_value_bytes(v: &LogValue, depth: usize) -> usize {
+fn approx_log_value_bytes(v: &LogValue, depth: usize) -> usize {
   const BASE: usize = std::mem::size_of::<LogValue>();
   if depth >= DEFAULT_MAX_POSTCARD_DEPTH {
     return BASE;
