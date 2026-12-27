@@ -300,10 +300,8 @@ struct MirrorTarget {
   value: AnyArc,
   provider: Fiber,
   provider_is_root: bool,
-  target: Arc<str>,
-  target_hash: u64,
-  target_realm: RealmId,
-  target_binding_id: u64,
+  hop_ids: [u64; MAX_ALIAS_HOPS],
+  hop_len: usize,
 }
 
 enum AliasResolveError {
@@ -949,15 +947,9 @@ impl ServiceRegistryInner {
               Some(f) => (f, false),
               None => (alias.provider.clone(), true),
             };
-            return Some(MirrorTarget {
-              value: Arc::clone(val),
-              provider,
-              provider_is_root,
-              target: Arc::clone(&cur_name),
-              target_hash: cur_hash,
-              target_realm: cur_realm,
-              target_binding_id: e.binding.id,
-            });
+            let mut hop_ids = [0u64; MAX_ALIAS_HOPS];
+            hop_ids[..hop].copy_from_slice(&visited_ids[1..=hop]);
+            return Some(MirrorTarget { value: Arc::clone(val), provider, provider_is_root, hop_ids, hop_len: hop });
           }
           SlotData::Lazy(_) => return None,
           SlotData::Alias { target, target_hash, target_realm } => (Arc::clone(target), *target_hash, *target_realm),
@@ -966,6 +958,28 @@ impl ServiceRegistryInner {
       (cur_name, cur_hash, cur_realm) = next;
     }
     None
+  }
+  fn verify_mirror_chain(&self, first_target: (Arc<str>, u64, RealmId), m: &MirrorTarget) -> bool {
+    let (mut cur_name, mut cur_hash, mut cur_realm) = first_target;
+    for idx in 0..m.hop_len {
+      let si = self.shard_idx(cur_hash, cur_realm);
+      let guard = self.by_name[si].load();
+      let Some(e) = guard.get(&cur_name, cur_realm) else {
+        return false;
+      };
+      if e.binding.id != m.hop_ids[idx] || (!e.provider_is_root && !e.provider.is_ready()) || e.check.is_some() {
+        return false;
+      }
+      if idx + 1 < m.hop_len {
+        let SlotData::Alias { target, target_hash, target_realm } = &e.data else {
+          return false;
+        };
+        (cur_name, cur_hash, cur_realm) = (Arc::clone(target), *target_hash, *target_realm);
+      } else {
+        return matches!(&e.data, SlotData::Eager(val) if Arc::ptr_eq(val, &m.value));
+      }
+    }
+    false
   }
   fn sync_alias_type_mirror(&self, alias: &AliasLink) {
     let Some(tid) = alias.typed_key else {
@@ -976,14 +990,23 @@ impl ServiceRegistryInner {
     let old = {
       let _w = lock(&self.shard_locks[alias_si]);
       let cur_named = self.by_name[alias_si].load();
-      let still_live = cur_named.get(&alias.name, alias.realm).is_some_and(|e| e.binding.id == alias.binding_id && matches!(e.data, SlotData::Alias { .. }));
-      match (still_live, resolved) {
-        (true, Some(m)) if self.by_name[self.shard_idx(m.target_hash, m.target_realm)].load().get(&m.target, m.target_realm).is_some_and(|te| te.binding.id == m.target_binding_id) => {
-          let mut next = (**self.by_type[alias_si].load()).clone();
-          next.insert((tid, alias.realm), TypedEntry { provider_is_root: m.provider_is_root, value: m.value, check: alias.check, binding_id: alias.binding_id, provider: m.provider });
-          Some(self.by_type[alias_si].swap(Arc::new(next)))
+      let first_target = cur_named.get(&alias.name, alias.realm).and_then(|e| {
+        if e.binding.id != alias.binding_id || (!e.provider_is_root && !e.provider.is_ready()) {
+          return None;
         }
-        _ => self.remove_type_slot(alias_si, tid, alias.realm, alias.binding_id),
+        match &e.data {
+          SlotData::Alias { target, target_hash, target_realm } => Some((Arc::clone(target), *target_hash, *target_realm)),
+          _ => None,
+        }
+      });
+      if let (Some(first), Some(m)) = (first_target, resolved)
+        && self.verify_mirror_chain(first, &m)
+      {
+        let mut next = (**self.by_type[alias_si].load()).clone();
+        next.insert((tid, alias.realm), TypedEntry { provider_is_root: m.provider_is_root, value: m.value, check: alias.check, binding_id: alias.binding_id, provider: m.provider });
+        Some(self.by_type[alias_si].swap(Arc::new(next)))
+      } else {
+        self.remove_type_slot(alias_si, tid, alias.realm, alias.binding_id)
       }
     };
     drop(old);
@@ -1249,6 +1272,11 @@ impl Context {
   }
   pub fn get_named<S: Any + Send + Sync + 'static>(&self, name: &str) -> Option<Scoped<S>> {
     self.inner.root.services.try_get::<S>(self, name, hash_str_const(name), None)
+  }
+  pub fn service_provider(&self, name: &str) -> Option<Fiber> {
+    let realm = self.realm_id(name);
+    let (_, si) = self.inner.root.services.name_shard(name, realm);
+    self.inner.root.services.by_name[si].load().get(name, realm).map(|e| e.provider.clone())
   }
   #[inline(always)]
   pub fn with_service<S: Service, R>(&self, f: impl FnOnce(&S) -> R) -> Result<R, CoreError> {

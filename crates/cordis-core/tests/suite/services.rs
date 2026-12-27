@@ -1946,3 +1946,352 @@ fn lazy_service_panic_unwind_wakes_waiters_cleanly() -> Result<(), CoreError> {
   }
   Ok(())
 }
+
+#[tokio::test]
+async fn contender_wake_gated_on_restart_and_update_until_disposal() -> Result<(), CoreError> {
+  let root = Context::new();
+  let _d_err = root.on_error(|_| Ok(()))?;
+
+  // 1. restart(): provider with async disposer keeps ownership while contender stays Failed
+  let entered = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Sender<()>>));
+  let release = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Receiver<()>>));
+  let gen_counter = Arc::new(AtomicUsize::new(0));
+  let (e_in, r_in, g_in) = (Arc::clone(&entered), Arc::clone(&release), Arc::clone(&gen_counter));
+  let provider = root.use_component(Component::new(move |ctx| {
+    let n = g_in.fetch_add(1, Ordering::SeqCst) + 1;
+    ctx.provide(Arc::new(Db { url: format!("owner-{n}") }))?;
+    let (etx, rrx) = (Arc::clone(&e_in), Arc::clone(&r_in));
+    Ok(EffectOutput::async_disposer(move || {
+      let tx = etx.lock().unwrap().take();
+      let rx = rrx.lock().unwrap().take();
+      Box::pin(async move {
+        if let Some(tx) = tx {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+        Ok(())
+      })
+    }))
+  }))?;
+  provider.await_active().await?;
+
+  let contender_runs = Arc::new(AtomicUsize::new(0));
+  let cr = Arc::clone(&contender_runs);
+  let contender = root.use_component(Component::new(move |ctx| {
+    cr.fetch_add(1, Ordering::SeqCst);
+    ctx.provide(Arc::new(Db { url: "contender".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  assert!(matches!(contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+  assert_eq!(contender_runs.load(Ordering::SeqCst), 1);
+
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  let (rel_tx, rel_rx) = tokio::sync::oneshot::channel();
+  *entered.lock().unwrap() = Some(tx);
+  *release.lock().unwrap() = Some(rel_rx);
+
+  provider.restart()?;
+  rx.await.unwrap();
+  // While provider is mid-restart inside its async disposer, contender must not wake.
+  assert_eq!(contender.state(), FiberState::Failed);
+  assert_eq!(contender_runs.load(Ordering::SeqCst), 1);
+
+  let _ = rel_tx.send(());
+  provider.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "owner-2");
+  assert_eq!(contender.state(), FiberState::Failed);
+  assert_eq!(contender_runs.load(Ordering::SeqCst), 1);
+
+  // Disposing provider wakes contender only after disposer completes.
+  let (tx2, rx2) = tokio::sync::oneshot::channel();
+  let (rel_tx2, rel_rx2) = tokio::sync::oneshot::channel();
+  *entered.lock().unwrap() = Some(tx2);
+  *release.lock().unwrap() = Some(rel_rx2);
+
+  let mut disp_fut = Box::pin(provider.dispose());
+  tokio::select! {
+    res = &mut disp_fut => panic!("provider disposed before async disposer released: {res:?}"),
+    _ = rx2 => {}
+  }
+  assert_eq!(contender.state(), FiberState::Failed);
+  assert_eq!(contender_runs.load(Ordering::SeqCst), 1);
+
+  let _ = rel_tx2.send(());
+  disp_fut.await?;
+  contender.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "contender");
+  contender.dispose().await?;
+
+  // 2. update(): config update restart must not let contender steal the service
+  let upd_entered = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Sender<()>>));
+  let upd_release = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Receiver<()>>));
+  let (ue, ur) = (Arc::clone(&upd_entered), Arc::clone(&upd_release));
+  let upd_provider = root.use_component_with(
+    Component::with_config::<String, _>(move |ctx, cfg| {
+      ctx.provide(Arc::new(Db { url: (*cfg).clone() }))?;
+      let (etx, rrx) = (Arc::clone(&ue), Arc::clone(&ur));
+      Ok(EffectOutput::async_disposer(move || {
+        let tx = etx.lock().unwrap().take();
+        let rx = rrx.lock().unwrap().take();
+        Box::pin(async move {
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          if let Some(rx) = rx {
+            let _ = rx.await;
+          }
+          Ok(())
+        })
+      }))
+    }),
+    Arc::new("cfg-v1".to_owned()),
+    cordis_core::FiberOptions::default(),
+  )?;
+  upd_provider.await_active().await?;
+
+  let upd_contender = root.use_component(Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "upd-contender".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  assert!(matches!(upd_contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+
+  let (utx, urx) = tokio::sync::oneshot::channel();
+  let (urel_tx, urel_rx) = tokio::sync::oneshot::channel();
+  *upd_entered.lock().unwrap() = Some(utx);
+  *upd_release.lock().unwrap() = Some(urel_rx);
+
+  let mut upd_fut = upd_provider.update(Arc::new("cfg-v2".to_owned()));
+  tokio::select! {
+    res = &mut upd_fut => panic!("update finished before async disposer released: {res:?}"),
+    _ = urx => {}
+  }
+  assert_eq!(upd_contender.state(), FiberState::Failed);
+
+  let _ = urel_tx.send(());
+  upd_fut.await?;
+  assert_eq!(root.service::<Db>()?.url, "cfg-v2");
+  assert_eq!(upd_contender.state(), FiberState::Failed);
+
+  upd_provider.dispose().await?;
+  upd_contender.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "upd-contender");
+  upd_contender.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn contender_wake_gated_on_temp_dep_loss_mid_unload_and_pending_disposal() -> Result<(), CoreError> {
+  let root = Context::new();
+  let _d_err = root.on_error(|_| Ok(()))?;
+
+  // 1. Temporary dependency loss + disposal while Pending
+  let calc_d1 = root.provide(Arc::new(Calc { factor: 2 }))?;
+  let provider = root.use_component(
+    Component::new(|ctx| {
+      let c = ctx.service::<Calc>()?;
+      ctx.provide(Arc::new(Db { url: format!("dep-owner-{}", c.factor) }))?;
+      Ok(EffectOutput::None)
+    })
+    .require::<Calc>(),
+  )?;
+  provider.await_active().await?;
+
+  let contender = root.use_component(Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "dep-contender".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  assert!(matches!(contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+
+  // Lose Calc temporarily: provider transitions to Pending, contender must stay Failed.
+  calc_d1.dispose().await?;
+  root.flush().await;
+  assert_eq!(provider.state(), FiberState::Pending);
+  assert!(root.get_service::<Db>().is_none());
+  assert_eq!(contender.state(), FiberState::Failed);
+
+  // Restore Calc: provider reclaims Db, contender still Failed.
+  let calc_d2 = root.provide(Arc::new(Calc { factor: 5 }))?;
+  provider.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "dep-owner-5");
+  assert_eq!(contender.state(), FiberState::Failed);
+
+  // Lose Calc again so provider is Pending, then dispose provider while Pending:
+  // withheld keys must wake contender.
+  calc_d2.dispose().await?;
+  root.flush().await;
+  assert_eq!(provider.state(), FiberState::Pending);
+  assert_eq!(contender.state(), FiberState::Failed);
+
+  provider.dispose().await?;
+  contender.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "dep-contender");
+  contender.dispose().await?;
+
+  // 2. Mid-unload disposal: restart begins unloading, then dispose() arrives during async disposer
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let etx = Arc::new(Mutex::new(Some(entered_tx)));
+  let rrx = Arc::new(Mutex::new(Some(release_rx)));
+  let mid_provider = root.use_component(Component::new(move |ctx| {
+    ctx.provide(Arc::new(Db { url: "mid-owner".into() }))?;
+    let (e, r) = (Arc::clone(&etx), Arc::clone(&rrx));
+    Ok(EffectOutput::async_disposer(move || {
+      let tx = e.lock().unwrap().take();
+      let rx = r.lock().unwrap().take();
+      Box::pin(async move {
+        if let Some(tx) = tx {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+        Ok(())
+      })
+    }))
+  }))?;
+  mid_provider.await_active().await?;
+
+  let mid_contender = root.use_component(Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "mid-contender".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  assert!(matches!(mid_contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+
+  mid_provider.restart()?;
+  entered_rx.await.unwrap();
+  let mut mid_disp = Box::pin(mid_provider.dispose());
+  tokio::select! {
+    biased;
+    res = &mut mid_disp => panic!("mid-unload provider disposed before async disposer released: {res:?}"),
+    () = std::future::ready(()) => {}
+  }
+  assert!(mid_provider.is_disposed());
+  assert_eq!(mid_contender.state(), FiberState::Failed);
+
+  let _ = release_tx.send(());
+  mid_disp.await?;
+  mid_contender.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "mid-contender");
+  mid_contender.dispose().await?;
+
+  // 3. Manual Disposable::dispose() on active fiber with async disposer wakes contender immediately
+  let manual_disp = Arc::new(Mutex::new(None::<cordis_core::Disposable>));
+  let disposer_ran = Arc::new(AtomicBool::new(false));
+  let (md, dr) = (Arc::clone(&manual_disp), Arc::clone(&disposer_ran));
+  let active_provider = root.use_component(Component::new(move |ctx| {
+    let d = ctx.provide(Arc::new(Db { url: "manual-owner".into() }))?;
+    *md.lock().unwrap() = Some(d);
+    let dr2 = Arc::clone(&dr);
+    Ok(EffectOutput::async_fn(move || async move {
+      dr2.store(true, Ordering::SeqCst);
+      Ok(())
+    }))
+  }))?;
+  active_provider.await_active().await?;
+
+  let manual_contender = root.use_component(Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "manual-contender".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  assert!(matches!(manual_contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+
+  let d = manual_disp.lock().unwrap().take().expect("provider disposable");
+  d.dispose().await?;
+  manual_contender.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "manual-contender");
+  assert_eq!(active_provider.state(), FiberState::Active);
+  assert!(!disposer_ran.load(Ordering::SeqCst));
+
+  manual_contender.dispose().await?;
+  active_provider.dispose().await?;
+  assert!(disposer_ran.load(Ordering::SeqCst));
+  Ok(())
+}
+
+#[test]
+fn alias_multihop_mirror_sync_concurrent_intermediate_unregister_never_serves_stale() -> Result<(), CoreError> {
+  struct MirrorHopSvc(usize);
+  cordis_core::impl_service!(MirrorHopSvc => "alias.race.top");
+
+  let root = Context::new();
+  let _d_target = root.provide_named("alias.race.target", Arc::new(MirrorHopSvc(0)))?;
+
+  for round in 1..=256usize {
+    let d_mid = root.provide_named_alias("alias.race.mid", "alias.race.target")?;
+    let d_top = root.provide_alias::<MirrorHopSvc>("alias.race.mid")?;
+    assert_eq!(root.service::<MirrorHopSvc>()?.0, round - 1);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let (r1, b1, b2) = (root.clone(), Arc::clone(&barrier), Arc::clone(&barrier));
+    std::thread::scope(|s| {
+      let h_sync = s.spawn(move || {
+        b1.wait();
+        for step in 0..8usize {
+          let _ = r1.set_named("alias.race.target", Arc::new(MirrorHopSvc(round * 10 + step)));
+        }
+      });
+      let h_unreg = s.spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        b2.wait();
+        rt.block_on(d_mid.dispose()).unwrap();
+      });
+      h_sync.join().unwrap();
+      h_unreg.join().unwrap();
+    });
+
+    assert!(root.get_service::<MirrorHopSvc>().is_none(), "stale typed mirror survived intermediate unregister in round {round}");
+    assert!(matches!(root.service::<MirrorHopSvc>(), Err(CoreError::NotProvided(_))), "stale service() survived intermediate unregister in round {round}");
+
+    root.set_named("alias.race.target", Arc::new(MirrorHopSvc(round)))?;
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    rt.block_on(d_top.dispose())?;
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn fiber_and_component_reconciliation_helpers() -> Result<(), CoreError> {
+  let root = Context::new();
+  assert!(!root.fiber().is_disposed());
+  // begin_dispose is a no-op on root
+  root.fiber().begin_dispose();
+  assert!(!root.fiber().is_disposed());
+
+  let comp = Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "helper-db".into() }))?;
+    Ok(EffectOutput::None)
+  })
+  .provide_service::<Db>()
+  .with_provide(["db", "extra.svc"]);
+  assert_eq!(comp.provide_deps(), &["db".to_owned(), "extra.svc".to_owned()]);
+
+  let provider_comp = Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "helper-db".into() }))?;
+    Ok(EffectOutput::None)
+  })
+  .provide_service::<Db>();
+  assert_eq!(provider_comp.provide_deps(), &["db".to_owned()]);
+
+  assert!(root.service_provider("db").is_none());
+  let fiber = root.use_component(provider_comp)?;
+  fiber.await_active().await?;
+  assert!(!fiber.is_disposed());
+  assert_eq!(root.service_provider("db").map(|f| f.id()), Some(fiber.id()));
+
+  let iso = root.isolate::<Db>(Some(RealmId::new()));
+  assert!(iso.service_provider("db").is_none());
+  let d_iso = iso.provide(Arc::new(Db { url: "iso-db".into() }))?;
+  assert_eq!(iso.service_provider("db").map(|f| f.id()), Some(root.fiber().id()));
+  d_iso.dispose().await?;
+  assert!(iso.service_provider("db").is_none());
+
+  fiber.begin_dispose();
+  assert!(fiber.is_disposed());
+  assert!(matches!(fiber.restart(), Err(CoreError::Disposed)));
+  fiber.dispose().await?;
+  assert_eq!(fiber.state(), FiberState::Disposed);
+  assert!(root.service_provider("db").is_none());
+  Ok(())
+}

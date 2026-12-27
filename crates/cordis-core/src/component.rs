@@ -175,6 +175,9 @@ impl Component {
   pub fn inject_deps(&self) -> &Inject {
     &self.inject
   }
+  pub fn provide_deps(&self) -> &[String] {
+    &self.provide
+  }
   pub fn with_name(mut self, name: impl Into<String>) -> Self {
     self.name = Some(Arc::from(name.into()));
     self
