@@ -1,6 +1,8 @@
-//! `#![no_std]` + `alloc` RFC 9110 HTTP token and field-value validation.
+//! `#![no_std]` + `alloc` RFC 9110 HTTP token/field-value validation and strict percent-decoding.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 macro_rules! byte_lut {
   (|$b:ident| $pred:expr) => {{
@@ -80,4 +82,63 @@ pub fn validate_http_headers(headers: &[(String, String)]) -> Result<(), &'stati
     is_valid_http_token(n).then_some(()).ok_or("invalid HTTP header name")?;
     is_valid_http_field_value(v).then_some(()).ok_or("invalid HTTP header value")
   })
+}
+
+#[inline]
+fn find_percent(b: &[u8]) -> Option<usize> {
+  let (chunks, rem) = b.as_chunks::<8>();
+  for (ci, chunk) in chunks.iter().enumerate() {
+    if crate::ascii::has_byte_swar(u64::from_ne_bytes(*chunk), b'%') {
+      return chunk.iter().position(|&c| c == b'%').map(|j| ci * 8 + j);
+    }
+  }
+  rem.iter().position(|&c| c == b'%').map(|j| chunks.len() * 8 + j)
+}
+#[cold]
+#[inline(never)]
+fn decode_percent_strict_raw(b: &[u8], mut pct: usize, mut push: impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), &'static str> {
+  let mut pos = 0usize;
+  loop {
+    let hi = b.get(pct + 1).and_then(|&c| crate::codec::hex_nibble(c)).ok_or("malformed percent-encoding")?;
+    let lo = b.get(pct + 2).and_then(|&c| crate::codec::hex_nibble(c)).ok_or("malformed percent-encoding")?;
+    push(&b[pos..pct])?;
+    push(&[(hi << 4) | lo])?;
+    pos = pct + 3;
+    match find_percent(&b[pos..]) {
+      Some(rel) => pct = pos + rel,
+      None => return push(&b[pos..]),
+    }
+  }
+}
+#[inline]
+pub fn decode_percent_strict_into(input: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
+  let b = input.as_bytes();
+  let Some(pct) = find_percent(b) else {
+    dst.get_mut(..b.len()).ok_or("destination buffer too small")?.copy_from_slice(b);
+    return Ok(b.len());
+  };
+  let mut w = 0usize;
+  decode_percent_strict_raw(b, pct, |s| {
+    let next = w.checked_add(s.len()).ok_or("destination buffer too small")?;
+    dst.get_mut(w..next).ok_or("destination buffer too small")?.copy_from_slice(s);
+    w = next;
+    Ok(())
+  })?;
+  core::str::from_utf8(&dst[..w]).map_err(|_| "invalid UTF-8")?;
+  Ok(w)
+}
+#[inline]
+pub fn decode_percent_strict_cow(input: &str) -> Result<Cow<'_, str>, &'static str> {
+  let b = input.as_bytes();
+  let Some(pct) = find_percent(b) else { return Ok(Cow::Borrowed(input)) };
+  let mut out = Vec::with_capacity(b.len().saturating_sub(2));
+  decode_percent_strict_raw(b, pct, |s| {
+    out.extend_from_slice(s);
+    Ok(())
+  })?;
+  String::from_utf8(out).map(Cow::Owned).map_err(|_| "invalid UTF-8")
+}
+#[inline]
+pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
+  decode_percent_strict_cow(input).map(Cow::into_owned)
 }

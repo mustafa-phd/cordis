@@ -39,14 +39,7 @@ pub(crate) fn trim_ascii_fast(v: &str) -> &str {
   if !b.is_empty() && b[0].is_ascii() && b[b.len() - 1].is_ascii() { v.trim_ascii() } else { v.trim() }
 }
 
-#[inline]
-pub(crate) fn parse_ascii_u64(b: &[u8]) -> Option<u64> {
-  bail_if!(b.is_empty() || b[0].wrapping_sub(b'0') > 9, None);
-  b.iter().try_fold(0u64, |acc, &c| {
-    let d = c.wrapping_sub(b'0');
-    (d <= 9).then(|| acc.checked_mul(10)?.checked_add(u64::from(d))).flatten()
-  })
-}
+pub(crate) use cordis_integrity::parse_ascii_u64;
 
 macro_rules! impl_key_lookup {
   ($t:ident, $m:ident, $o:ty, $r:ty) => {

@@ -50,10 +50,9 @@ pub(super) fn early_response_native(status: u16, body: &'static [u8], close_hdr:
   (r, (!body.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(body))))
 }
 fn format_req_id(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
   buf[..4].copy_from_slice(b"req-");
   for i in (4..20).rev() {
-    buf[i] = HEX[(v & 0xf) as usize];
+    buf[i] = cordis_integrity::HEX_LOWER[(v & 0xf) as usize];
     v >>= 4;
   }
   buf

@@ -57,10 +57,9 @@ pub fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>)
   }
 }
 pub fn sign_cookie_value(name: &str, value: &str, ring: &CookieKeyRing) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
   let (mac, mut hex_buf) = (compute_cookie_mac(&ring.primary, name, value), [0u8; 64]);
   for (i, &b) in mac.iter().enumerate() {
-    (hex_buf[i * 2], hex_buf[i * 2 + 1]) = (HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]);
+    (hex_buf[i * 2], hex_buf[i * 2 + 1]) = (cordis_integrity::HEX_LOWER[(b >> 4) as usize], cordis_integrity::HEX_LOWER[(b & 0xf) as usize]);
   }
   let mut out = String::with_capacity(value.len() + 65);
   out.push_str(value);

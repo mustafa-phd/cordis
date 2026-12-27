@@ -23,7 +23,7 @@ pub const HEX_NIBBLE_LUT: [u8; 256] = {
   }
   t
 };
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const HEX_PAIR_LUT: [[u8; 2]; 256] = {
   let (mut t, mut i) = ([[0u8; 2]; 256], 0usize);
   while i < 256 {

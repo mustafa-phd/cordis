@@ -1,4 +1,5 @@
-use cordis_integrity::ascii::{DEC_DIGITS_LUT, fmt_i64, fmt_u64};
+use cordis_integrity::HEX_LOWER;
+use cordis_integrity::ascii::{DEC_DIGITS_LUT, fmt_i64, fmt_u64, has_byte_swar_mask};
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, encode_hex_lower};
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +35,6 @@ pub enum TimestampFormat {
   EpochMs,
 }
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 const CHAR_CLASS: [u8; 256] = {
@@ -51,12 +51,8 @@ const CHAR_CLASS: [u8; 256] = {
   }
   t
 };
-const fn swar_has_byte(w: u64, b: u8) -> u64 {
-  let x = w ^ (b as u64 * SWAR_LO);
-  x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
-}
 const fn swar_escape_mask(w: u64) -> u64 {
-  (w | w.wrapping_sub(0x20 * SWAR_LO) | w.wrapping_add(SWAR_LO) | swar_has_byte(w, b'"') | swar_has_byte(w, b'\\')) & SWAR_HI
+  (w | w.wrapping_sub(0x20 * SWAR_LO) | w.wrapping_add(SWAR_LO) | has_byte_swar_mask(w, b'"') | has_byte_swar_mask(w, b'\\')) & SWAR_HI
 }
 fn swar_skip_clean(bytes: &[u8], i: &mut usize) {
   for chunk in bytes[*i..].as_chunks::<8>().0 {
