@@ -1003,6 +1003,29 @@ mod native {
   }
 
   #[test]
+  fn watcher_on_remove_only_emits_moved_in_dir_any_without_eviction() {
+    let cache = Arc::new(RwLock::new(TemplateCache::new()));
+    insert_templates(&mut cache.write().unwrap(), &["comp/nav.cordis", "<nav>v1</nav>", "pages/index.cordis", "<main>ok</main>"]);
+    let h = MemWatcherHarness::with_options("mem:///workspace", Arc::clone(&cache), TemplateWatchOptions::new().with_root_dir("/workspace/site-a").with_eviction(TemplateWatchEviction::OnRemoveOnly));
+    // Out-of-root Any event must still be confined and dropped.
+    h.emit("mem:///workspace/site-b/moved-in", WatchEventKind::Any);
+    assert!(h.take_events().is_empty());
+    // Newly moved-in directories inside root with no cached entries must emit discovery events without evicting cache.
+    let expected = [("mem:///workspace/site-a/moved-in", "/workspace/site-a/moved-in"), ("mem:///workspace/site-a/pages/nested/moved", "/workspace/site-a/pages/nested/moved")];
+    for (url, _) in expected {
+      h.emit(url, WatchEventKind::Any);
+    }
+    let evs = h.take_events();
+    assert_eq!(evs.len(), expected.len());
+    for (ev, (_, exp_path)) in evs.iter().zip(expected.iter()) {
+      assert_eq!(ev.kind, WatchEventKind::Any);
+      assert_eq!(ev.path, std::path::Path::new(exp_path));
+      assert!(ev.invalidated.is_empty());
+    }
+    assert_paths(&cache, &["comp/nav.cordis", "pages/index.cordis"], &[]);
+  }
+
+  #[test]
   fn cache_dir_prefix_index_invalidation_and_single_file_no_sibling_eviction() {
     let cache = Arc::new(RwLock::new(TemplateCache::new()));
     let (id_c, id_d) = {
@@ -1522,6 +1545,49 @@ mod server {
       assert!(st == 200 && body.contains("<template") && body.contains("$cordisRC("), "expected out-of-order when opt-out disabled: {body}");
     }
     ctx_no.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn mounted_routes_return_utf8_text_plain_errors_on_404_500_503() {
+    let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
+    let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+    let observed = observe_server_errors(&ctx);
+    svc.register_host_fn("boom", |_| Err("SECRET_DB_TOKEN_12345".into()));
+    svc.register_template("boom.cordis", "<p>{boom()}</p>").unwrap();
+    svc.register_template("ok.cordis", "<p>ok</p>").unwrap();
+    mount_empty(&ctx, &["/missing-buf", "nope.cordis", "/boom-buf", "boom.cordis", "/ok-buf", "ok.cordis"]);
+    mount_stream_empty(&ctx, &["/missing-stream", "nope.cordis", "/boom-stream", "boom.cordis", "/ok-stream", "ok.cordis"]);
+
+    for (path, exp_status, exp_body, expect_retry_after) in [
+      ("/missing-buf", 404, "Not Found", false),
+      ("/missing-stream", 404, "Not Found", false),
+      ("/boom-buf", 500, "Internal Server Error", false),
+      ("/boom-stream", 500, "Internal Server Error", false),
+    ] {
+      let (status, headers, body) = inject_bytes(&server, path).await;
+      assert_eq!(status, exp_status, "status for {path}");
+      assert_eq!(headers.get("content-type"), Some("text/plain; charset=utf-8"), "content-type for {path}");
+      assert_eq!(headers.get("x-content-type-options"), Some("nosniff"), "nosniff for {path}");
+      assert_eq!(headers.get("retry-after").is_some(), expect_retry_after, "retry-after for {path}");
+      assert_eq!(body, exp_body, "body for {path}");
+      assert!(!body.contains("SECRET_DB_TOKEN_12345"));
+    }
+
+    let _held = svc.try_acquire_render_permit().unwrap();
+    for path in ["/ok-buf", "/ok-stream"] {
+      let (status, headers, body) = inject_bytes(&server, path).await;
+      assert_eq!(status, 503, "status for {path}");
+      assert_eq!(headers.get("content-type"), Some("text/plain; charset=utf-8"), "content-type for {path}");
+      assert_eq!(headers.get("x-content-type-options"), Some("nosniff"), "nosniff for {path}");
+      assert_eq!(headers.get("retry-after"), Some("1"), "retry-after for {path}");
+      assert_eq!(body, "Service Unavailable", "body for {path}");
+    }
+    drop(_held);
+
+    let errs = observed.lock().unwrap().clone();
+    assert_eq!(errs.len(), 6, "expected 6 ServerErrorEvent observations, got {errs:?}");
+    assert!(errs.iter().all(|e| !e.contains("SECRET_DB_TOKEN_12345")), "secret leaked into ServerErrorEvent: {errs:?}");
+    ctx.fiber().dispose().await.unwrap();
   }
 }
 

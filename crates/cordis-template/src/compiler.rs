@@ -82,7 +82,7 @@ impl TemplateCompiler {
     let (fm_slots, imports) = (lower.next_slot, frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone()));
     let (src, last_line, i, end, depth, max_depth, limits, eof_no_gt) = (source, Cell::new(0), body_offset, source.len(), 0, self.limits.max_depth.min(MAX_EXEC_BUILD_DEPTH), &self.limits, false);
     let mut sc = Scanner { src, line_starts, last_line, i, end, depth, max_depth, limits, eof_no_gt, lower: &mut lower };
-    let ops = sc.scan_body(None, &[], EscapeContext::Text, None)?;
+    let ops = sc.scan_body(None, &[], EscapeContext::Text, SlotTarget::None)?;
     Ok(CompiledTemplate::from_compiled(hash, frontmatter, prop_schema, imports, lower.exprs, fm_slots, ops))
   }
 }
@@ -171,7 +171,7 @@ impl<'a> Scanner<'a, '_> {
   }
   fn scan_block_body(&mut self, mode: BlockMode, stop_kws: &[&str]) -> Result<Vec<IrOp>, TemplateError> {
     match mode {
-      BlockMode::Content(ctx) => self.scan_body(None, stop_kws, ctx, None),
+      BlockMode::Content(ctx, forbid_slots) => self.scan_body(None, stop_kws, ctx, if forbid_slots { SlotTarget::ForbidInBlock } else { SlotTarget::None }),
       BlockMode::HtmlAttrs(need_space) => {
         let (mut ops, mut lit) = (Vec::new(), String::new());
         let _ = self.scan_html_attrs(&mut ops, &mut lit, None, stop_kws, need_space, None)?;
@@ -184,7 +184,7 @@ impl<'a> Scanner<'a, '_> {
     let ops = self.scan_block_body(mode, &[close_kw])?;
     (self.i < self.end && self.read_braced()?.0.trim() == close_kw).then_some(ops).ok_or_else(|| TemplateError::parse(format!("expected `{{{close_kw}}}` after `{{:else}}`"), self.sp(open)))
   }
-  fn scan_body(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext, mut named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<Vec<IrOp>, TemplateError> {
+  fn scan_body(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext, mut named_slots: SlotTarget<'_>) -> Result<Vec<IrOp>, TemplateError> {
     let rem = if self.depth == 0 { self.end.saturating_sub(self.i) } else { 0 };
     let (mut ops, mut lit, mut same_tag_depth, check_lt) =
       (Vec::with_capacity((rem / 64).clamp(usize::from(rem > 0) * 4, 64)), String::with_capacity(rem.min(256)), 0usize, text_ctx == EscapeContext::Text || close_tag.is_some());
@@ -207,12 +207,13 @@ impl<'a> Scanner<'a, '_> {
         }
         b'{' => {
           Self::flush_lit(&mut ops, &mut lit);
-          ops.push(self.scan_brace_op(BlockMode::Content(text_ctx))?);
+          ops.push(self.scan_brace_op(BlockMode::Content(text_ctx, !matches!(named_slots, SlotTarget::None)))?);
         }
         b'}' => return Err(TemplateError::parse("unbalanced `}` brace", self.sp(self.i))),
         b'<' => {
-          let close_scan =
-            close_tag.filter(|_| !self.eof_no_gt).map_or(CloseTagScan::NoMatch, |ct| if named_slots.is_some() { scan_close_tag_exact_status(rest, ct) } else { scan_close_tag_status(rest, ct) });
+          let close_scan = close_tag
+            .filter(|_| !self.eof_no_gt)
+            .map_or(CloseTagScan::NoMatch, |ct| if matches!(named_slots, SlotTarget::Route(_)) { scan_close_tag_exact_status(rest, ct) } else { scan_close_tag_status(rest, ct) });
           self.eof_no_gt |= close_scan == CloseTagScan::NoGt;
           if let CloseTagScan::Matched(clen) = close_scan {
             if same_tag_depth == 0 {
@@ -241,10 +242,12 @@ impl<'a> Scanner<'a, '_> {
                   html_tag_name_len(after_lt)
                 };
                 if (b.is_ascii_uppercase() || (b == b's' && nlen == 4 && after_lt.starts_with("slot")))
-                  && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
+                  && let open = self.i
+                  && let Some((op, routed)) = self.try_scan_tag(!matches!(named_slots, SlotTarget::None))?
                 {
+                  named_slots.reject_if_forbidden(routed.is_some(), || self.sp(open))?;
                   Self::flush_lit(&mut ops, &mut lit);
-                  match (named_slots.as_deref_mut(), routed.filter(|s| s != DEFAULT_SLOT)) {
+                  match (named_slots.route_mut(), routed.filter(|s| s != DEFAULT_SLOT)) {
                     (Some(slots), Some(sname)) => slots.entry(sname).or_default().push(op),
                     _ => ops.push(op),
                   }
@@ -253,12 +256,13 @@ impl<'a> Scanner<'a, '_> {
                 if nlen > 0 && tag_delim(ab.get(nlen)) {
                   let tag = &after_lt[..nlen];
                   if matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p') && (is_raw_text_tag(tag) || tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("noscript")) {
-                    self.scan_raw_text_element_known(tag, nlen, &mut ops, &mut lit, named_slots.as_deref_mut())?;
-                  } else if let Some(slots) = named_slots.as_deref_mut() {
+                    self.scan_raw_text_element_known(tag, nlen, &mut ops, &mut lit, &mut named_slots)?;
+                  } else if !matches!(named_slots, SlotTarget::None) {
                     let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut elem_ops, &mut elem_lit, Some(&mut detected_slot))?;
+                    named_slots.reject_if_forbidden(detected_slot.is_some(), || self.sp(open))?;
                     let (ro, rl) = if detected_slot.is_some() { (self.finish_slotted_html_element(open, tag_name, sc, elem_ops, elem_lit)?, String::new()) } else { (elem_ops, elem_lit) };
-                    Self::route_slotted(&mut ops, &mut lit, detected_slot.is_some().then_some(slots), detected_slot, ro, rl);
+                    Self::route_slotted(&mut ops, &mut lit, detected_slot.is_some().then(|| named_slots.route_mut()).flatten(), detected_slot, ro, rl);
                   } else {
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut ops, &mut lit, None)?;
                     same_tag_depth += usize::from(!sc && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) && !is_void_tag(tag_name));
@@ -302,7 +306,7 @@ impl<'a> Scanner<'a, '_> {
       Self::flush_lit(&mut elem_ops, &mut elem_lit)
     }
     if !self_closing && (is_tpl || !is_void_tag(tag)) {
-      let body = self.dive(open, |sc| sc.scan_body(Some(tag), &[], EscapeContext::Text, None))?;
+      let body = self.dive(open, |sc| sc.scan_body(Some(tag), &[], EscapeContext::Text, SlotTarget::None))?;
       let clen = scan_close_tag(self.rest(), tag).ok_or_else(|| TemplateError::parse(format!("missing `</{tag}>`"), self.sp(open)))?;
       let mut close_str = self.rest()[..clen].to_owned();
       self.i += clen;
@@ -324,16 +328,16 @@ impl<'a> Scanner<'a, '_> {
       self.dive(open, |s| s.scan_each(e, s.sp(t_off + rel), open, mode))
     } else if let Some((e, rel)) = strip_kw_rel(t, "@html") {
       match mode {
-        BlockMode::Content(EscapeContext::Text) => {
+        BlockMode::Content(EscapeContext::Text, _) => {
           let esp = self.sp(t_off + rel);
           Ok(IrOp::RawExpr { expr: self.compile_lower(e, esp)?, span: esp })
         }
-        BlockMode::Content(_) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed inside HTML attribute values; use `{expr}` instead", sp)),
+        BlockMode::Content(_, _) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed inside HTML attribute values; use `{expr}` instead", sp)),
         BlockMode::HtmlAttrs(_) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp)),
       }
     } else if matches!(t, ":else" | "/if" | "/each") || strip_kw_rel(t, ":else").is_some() {
       Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), if matches!(mode, BlockMode::HtmlAttrs(_)) { sp } else { self.sp(t_off) }))
-    } else if let BlockMode::Content(context) = mode {
+    } else if let BlockMode::Content(context, _) = mode {
       let esp = self.sp(t_off);
       Ok(IrOp::TextExpr { expr: self.compile_lower(t, esp)?, span: esp, context })
     } else {
@@ -358,9 +362,10 @@ impl<'a> Scanner<'a, '_> {
     }
     Ok(())
   }
-  fn scan_raw_text_element_known(&mut self, tag: &str, nlen: usize, ops: &mut Vec<IrOp>, lit: &mut String, named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<(), TemplateError> {
+  fn scan_raw_text_element_known(&mut self, tag: &str, nlen: usize, ops: &mut Vec<IrOp>, lit: &mut String, named_slots: &mut SlotTarget<'_>) -> Result<(), TemplateError> {
     let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
-    let (_, self_closing) = self.scan_html_start_tag_known(nlen, &mut elem_ops, &mut elem_lit, named_slots.is_some().then_some(&mut detected_slot))?;
+    let (_, self_closing) = self.scan_html_start_tag_known(nlen, &mut elem_ops, &mut elem_lit, (!matches!(named_slots, SlotTarget::None)).then_some(&mut detected_slot))?;
+    named_slots.reject_if_forbidden(detected_slot.is_some(), || self.sp(open))?;
     (!self_closing).then_some(()).ok_or_else(|| TemplateError::parse(format!("HTML5 forbids self-closing `<{tag}>`; use an explicit `</{tag}>` closing tag"), self.sp(open)))?;
     let after_open = self.i;
     let full_end = if tag.eq_ignore_ascii_case("plaintext") {
@@ -370,11 +375,11 @@ impl<'a> Scanner<'a, '_> {
     };
     elem_lit.push_str(&self.src[after_open..full_end]);
     self.i = full_end;
-    Self::route_slotted(ops, lit, named_slots, detected_slot, elem_ops, elem_lit);
+    Self::route_slotted(ops, lit, named_slots.route_mut(), detected_slot, elem_ops, elem_lit);
     Ok(())
   }
   fn scan_sub_range(&mut self, start: usize, end: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
-    Scanner { last_line: Cell::new(self.last_line.get()), i: start, end, eof_no_gt: false, lower: self.lower, ..*self }.scan_body(None, &[], text_ctx, None)
+    Scanner { last_line: Cell::new(self.last_line.get()), i: start, end, eof_no_gt: false, lower: self.lower, ..*self }.scan_body(None, &[], text_ctx, SlotTarget::None)
   }
   fn scan_html_start_tag_known(&mut self, nlen: usize, ops: &mut Vec<IrOp>, lit: &mut String, slot_out: Option<&mut Option<String>>) -> Result<(&'a str, bool), TemplateError> {
     let (open, after_name) = (self.i, self.i + 1 + nlen);
@@ -413,17 +418,12 @@ impl<'a> Scanner<'a, '_> {
           return Ok(false);
         }
         if self.rest().starts_with("{{") {
-          if need_space {
-            lit.push(' ')
-          };
-          lit.push('{');
-          self.i += 2;
-        } else {
-          Self::flush_lit(ops, lit);
-          ops.push(self.scan_brace_op(BlockMode::HtmlAttrs(need_space))?);
-          if self.i < self.end && !bytes[self.i].is_ascii_whitespace() && !is_tag_end(bytes, self.i, self.end) && !is_stop_kw(self.rest(), stop_kws) {
-            return Err(TemplateError::parse("start-tag control block must be followed by whitespace or tag end", self.sp(self.i)));
-          }
+          return Err(TemplateError::parse("unexpected `{{` in HTML start-tag attribute position", self.sp(self.i)));
+        }
+        Self::flush_lit(ops, lit);
+        ops.push(self.scan_brace_op(BlockMode::HtmlAttrs(need_space))?);
+        if self.i < self.end && !bytes[self.i].is_ascii_whitespace() && !is_tag_end(bytes, self.i, self.end) && !is_stop_kw(self.rest(), stop_kws) {
+          return Err(TemplateError::parse("start-tag control block must be followed by whitespace or tag end", self.sp(self.i)));
         }
         stripped = false;
         continue;
@@ -491,9 +491,7 @@ impl<'a> Scanner<'a, '_> {
   fn emit_html_attr(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, ws_start: usize, need_space: bool, attr: &HtmlAttr<'_>) -> Result<bool, TemplateError> {
     let (src, has_braces) = (self.src, attr.val.is_some_and(|(_, _, rs, re)| find_byte2(b'{', b'}', &self.src.as_bytes()[rs..re]).is_some()));
     let push_raw = |out: &mut String, end: usize| {
-      if need_space {
-        out.push(' ')
-      }
+      out.extend(need_space.then_some(' '));
       out.push_str(&src[ws_start..end]);
     };
     let kind = classify_attr(attr.name);
@@ -505,7 +503,7 @@ impl<'a> Scanner<'a, '_> {
     }
     let Some((val_start, quoted, rs, re)) = attr.val else {
       if kind != AttrKind::DomId {
-        push_raw(lit, self.i)
+        push_raw(lit, self.i);
       }
       return Ok(kind == AttrKind::DomId);
     };
@@ -526,10 +524,7 @@ impl<'a> Scanner<'a, '_> {
         let parts = match self.scan_attr_dynamic(rs, re, EscapeContext::AttrQuoted)? {
           AttrDyn::Static(combined) => return emit_static(lit, &combined),
           AttrDyn::Single(expr, span) => vec![IrOp::TextExpr { expr, span, context: EscapeContext::AttrQuoted }],
-          AttrDyn::Parts(mut parts) => {
-            decode_static_ops(&mut parts);
-            parts
-          }
+          AttrDyn::Parts(mut parts) => (decode_static_ops(&mut parts), parts).1,
         };
         Self::flush_lit(ops, lit);
         let mut prefix = String::with_capacity(usize::from(need_space) + (val_start - ws_start));
@@ -550,15 +545,8 @@ impl<'a> Scanner<'a, '_> {
         } else {
           match self.scan_attr_dynamic(rs, re, ctx)? {
             AttrDyn::Static(combined) => skind.write_escaped(&combined, lit),
-            AttrDyn::Single(expr, span) => {
-              Self::flush_lit(ops, lit);
-              ops.push(IrOp::TextExpr { expr, span, context: ctx });
-            }
-            AttrDyn::Parts(mut parts) => {
-              Self::flush_lit(ops, lit);
-              decode_static_ops(&mut parts);
-              ops.push(IrOp::SanitizedAttr { kind: skind, parts, span: self.sp(rs) });
-            }
+            AttrDyn::Single(expr, span) => (Self::flush_lit(ops, lit), ops.push(IrOp::TextExpr { expr, span, context: ctx })).1,
+            AttrDyn::Parts(mut parts) => (Self::flush_lit(ops, lit), decode_static_ops(&mut parts), ops.push(IrOp::SanitizedAttr { kind: skind, parts, span: self.sp(rs) })).2,
           }
         }
         lit.push(q);
@@ -702,7 +690,7 @@ impl<'a> Scanner<'a, '_> {
     }
     let (mut fallback, mut slots) = (Vec::new(), BTreeMap::new());
     if !self_closing {
-      let body = self.dive(open, |sc| sc.scan_body(Some(name), &[], EscapeContext::Text, (!is_slot).then_some(&mut slots)))?;
+      let body = self.dive(open, |sc| sc.scan_body(Some(name), &[], EscapeContext::Text, if is_slot { SlotTarget::None } else { SlotTarget::Route(&mut slots) }))?;
       if is_slot {
         fallback = body;
       } else if !body.is_empty() && !(!slots.is_empty() && body.iter().all(|op| matches!(op, IrOp::StaticHtml(s) if s.trim().is_empty()))) {
@@ -730,9 +718,27 @@ fn decode_static_ops(ops: &mut [IrOp]) {
   });
 }
 
+enum SlotTarget<'s> {
+  None,
+  Route(&'s mut BTreeMap<String, Vec<IrOp>>),
+  ForbidInBlock,
+}
+impl SlotTarget<'_> {
+  fn route_mut(&mut self) -> Option<&mut BTreeMap<String, Vec<IrOp>>> {
+    if let Self::Route(slots) = self { Some(slots) } else { None }
+  }
+  fn reject_if_forbidden(&self, has_slot: bool, sp: impl FnOnce() -> SourceSpan) -> Result<(), TemplateError> {
+    if matches!(self, Self::ForbidInBlock) && has_slot {
+      Err(TemplateError::parse("named `slot` attribute is not allowed inside `{#if}` or `{#each}` blocks in a component body; move the control block inside the slotted element", sp()))
+    } else {
+      Ok(())
+    }
+  }
+}
+
 #[derive(Clone, Copy)]
 enum BlockMode {
-  Content(EscapeContext),
+  Content(EscapeContext, bool),
   HtmlAttrs(bool),
 }
 

@@ -1395,3 +1395,95 @@ async fn sync_fast_paths_honor_abort_error_callbacks_and_stream_lifecycle_hooks(
   assert!(matches!(item, Err(TemplateError::Render(ref m)) if m.contains("max output bytes") || m.contains("max_output_bytes")), "expected limit error, got {item:?}");
   assert_eq!(*events.lock().unwrap(), vec!["shell_error", "on_error"]);
 }
+
+#[test]
+fn compiler_rejects_named_slot_inside_control_blocks_in_component_body() {
+  let compiler = TemplateCompiler::new();
+  for bad in [
+    r#"<Card>{#if show}<div slot="header">hi</div>{/if}</Card>"#, r#"<Card>{#each xs as x}<span slot="item">{x}</span>{/each}</Card>"#,
+    r#"<Card>{#if show}<script slot="head">1</script>{/if}</Card>"#, r#"<Card>{#if show}<Child slot="header" />{/if}</Card>"#,
+    r#"<Card>{#each xs as x}{#if x}<p slot="header">{x}</p>{/if}{/each}</Card>"#,
+  ] {
+    let err = compiler.compile(bad).expect_err(&format!("expected parse error for `{bad}`"));
+    assert!(matches!(err, TemplateError::Parse { ref message, .. } if message.contains("slot")), "unexpected error for `{bad}`: {err:?}");
+  }
+
+  let mut ctx = RenderContext::new();
+  {
+    let comps = Arc::make_mut(&mut ctx.components);
+    comps.insert("Card".into(), Arc::new(compile(r#"<section><header><slot name="header" /></header><main><slot /></main></section>"#)));
+    comps.insert("Inner".into(), Arc::new(compile(r#"<article><slot name="header" /></article>"#)));
+  }
+  let valid_inside_slotted = compile(r#"<Card><div slot="header">{#if show}hi{/if}</div>body</Card>"#);
+  assert_eq!(render_to_string(&valid_inside_slotted, &props([("show", true.into())]), &ctx).unwrap(), "<section><header><div>hi</div></header><main>body</main></section>");
+  let valid_nested_comp = compile(r#"<Card>{#if show}<Inner><span slot="header">ok</span></Inner>{/if}</Card>"#);
+  assert_eq!(render_to_string(&valid_nested_comp, &props([("show", true.into())]), &ctx).unwrap(), "<section><header></header><main><article><span>ok</span></article></main></section>");
+}
+
+#[test]
+fn compiler_rejects_double_open_brace_in_html_attr_position() {
+  let compiler = TemplateCompiler::new();
+  for bad in [r#"<div {{class="a"}}>x</div>"#, r#"<div id="x" {{>x</div>"#, r#"<div {{#if ok}}class="a"{{/if}}>x</div>"#] {
+    let err = compiler.compile(bad).expect_err(&format!("expected parse error for `{bad}`"));
+    assert!(matches!(err, TemplateError::Parse { ref message, .. } if message.contains("{{")), "unexpected error for `{bad}`: {err:?}");
+  }
+  let valid_attr_val = compile(r#"<div title="{{literal}}">{{text}}</div>"#);
+  assert_eq!(render_to_string(&valid_attr_val, &HashMap::new(), &RenderContext::new()).unwrap(), r#"<div title="{literal}">{text}</div>"#);
+}
+
+#[test]
+fn frontmatter_rejects_reserved_literal_binding_names() {
+  let compiler = TemplateCompiler::new();
+  for bad in ["---\nconst true = 1\n---\n<p>{true}</p>", "---\nlet false = 2\n---\n<p>{false}</p>", "---\nconst null = 3\n---\n<p>{null}</p>"] {
+    let err = compiler.compile(bad).expect_err(&format!("expected parse error for `{bad}`"));
+    assert!(matches!(err, TemplateError::Parse { ref message, .. } if message.contains("reserved literal")), "unexpected error for `{bad}`: {err:?}");
+  }
+  let ok = compile("---\nconst true_val = true\nlet false_val = false\nconst null_val = null\n---\n<p>{true_val}:{false_val}:{null_val}</p>");
+  assert_eq!(render_to_string(&ok, &HashMap::new(), &RenderContext::new()).unwrap(), "<p>true:false:</p>");
+}
+
+#[tokio::test]
+async fn async_render_entrypoints_short_circuit_when_pre_aborted() {
+  use cordis_ssr::{AbortController, PageInfo, RenderHead, RenderOptions, SsrError};
+  use cordis_template::{render_to_string_async, render_via_ssr_document_stream_async};
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let host_tpl = compile("<p>{ping()}</p>");
+  let empty = HashMap::new();
+
+  let make_aborted_ctx = || {
+    let ac = AbortController::new();
+    ac.abort();
+    let called = Arc::new(AtomicBool::new(false));
+    let called_cb = Arc::clone(&called);
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let opts = RenderOptions::new().with_abort_signal(ac.signal()).with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Aborted)));
+    let mut ctx = RenderContext::new().with_options(opts);
+    Arc::make_mut(&mut ctx.hosts).insert(
+      "ping".into(),
+      HostEntry::Slice(Arc::new(move |_| {
+        called_cb.store(true, Ordering::Release);
+        Ok(TemplateValue::String("pong".into()))
+      })),
+    );
+    (ctx, called, seen)
+  };
+
+  let (ctx1, called1, seen1) = make_aborted_ctx();
+  let err1 = render_to_string_async(&host_tpl, &empty, &ctx1).await.unwrap_err();
+  assert!(matches!(err1, TemplateError::Render(ref m) if m.contains("abort")), "expected abort error, got {err1:?}");
+  assert!(!called1.load(Ordering::Acquire), "host fn must not run when render_to_string_async is pre-aborted");
+  assert_eq!(*seen1.lock().unwrap(), vec![true]);
+
+  let (ctx2, called2, seen2) = make_aborted_ctx();
+  let head = RenderHead::new();
+  let page = PageInfo::new("/aborted", "Aborted");
+  let err2 = match render_via_ssr_document_stream_async(&host_tpl, &empty, &ctx2, "en", &page, &head).await {
+    Ok(_) => panic!("expected abort error from render_via_ssr_document_stream_async"),
+    Err(e) => e,
+  };
+  assert!(matches!(err2, TemplateError::Render(ref m) if m.contains("abort")), "expected abort error, got {err2:?}");
+  assert!(!called2.load(Ordering::Acquire), "host fn must not run when render_via_ssr_document_stream_async is pre-aborted");
+  assert_eq!(*seen2.lock().unwrap(), vec![true]);
+}

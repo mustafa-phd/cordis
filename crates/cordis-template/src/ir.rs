@@ -205,10 +205,10 @@ fn walk_ops_summary(
           walk(parts, depth + 1, max_depth, fm_slots, check, s, est)?;
         }
         IrOp::Conditional { branches, else_ops } => {
-          for (cond, _, bops) in branches {
-            check(*cond)?;
-            walk(bops, depth + 1, max_depth, fm_slots, check, s, est)?;
-          }
+          branches.iter().try_for_each(|(c, _, b)| {
+            check(*c)?;
+            walk(b, depth + 1, max_depth, fm_slots, check, s, est)
+          })?;
           walk(else_ops, depth + 1, max_depth, fm_slots, check, s, est)?;
         }
         IrOp::Loop { iterable, item_slot, index_slot, body, else_ops, .. } => {
@@ -881,33 +881,30 @@ impl CompiledTemplate {
         ExprNode::Call { .. } => has_host_call = true,
         _ => {}
       }
-      if topo_ok {
-        match eval_node_metrics(node, len, metrics, max_depth, Some(idx))? {
-          Some(m) => metrics[idx] = m,
-          None => topo_ok = false,
-        }
+      if let Some(m) = topo_ok.then(|| eval_node_metrics(node, len, metrics, max_depth, Some(idx))).transpose()? {
+        if let Some(m) = m { metrics[idx] = m } else { topo_ok = false }
       }
     }
     if !topo_ok {
       let (mut state, mut stack, mut cbuf) = (vec![0u8; len], Vec::new(), [ExprId(0); 3]);
       metrics.fill((0, 0, 0));
       for root in 0..len {
-        if state[root] == 0 {
-          stack.push((root, false));
-          while let Some((idx, expanded)) = stack.pop() {
-            if expanded {
-              (metrics[idx], state[idx]) = (eval_node_metrics(&self.exprs[idx], len, metrics, max_depth, None)?.unwrap_or((1, 1, 1)), 2);
-            } else if state[idx] == 1 {
-              return Err(depth_err(max_depth));
-            } else if state[idx] == 0 {
-              state[idx] = 1;
-              stack.push((idx, true));
-              for &cid in expr_children(&self.exprs[idx], &mut cbuf) {
-                let c = check_id(cid)?;
-                (state[c] != 1).then_some(()).ok_or_else(|| depth_err(max_depth))?;
-                if state[c] == 0 {
-                  stack.push((c, false));
-                }
+        if state[root] != 0 {
+          continue;
+        }
+        stack.push((root, false));
+        while let Some((idx, expanded)) = stack.pop() {
+          if expanded {
+            (metrics[idx], state[idx]) = (eval_node_metrics(&self.exprs[idx], len, metrics, max_depth, None)?.unwrap_or((1, 1, 1)), 2);
+          } else if state[idx] == 1 {
+            return Err(depth_err(max_depth));
+          } else if state[idx] == 0 {
+            (state[idx], _) = (1, stack.push((idx, true)));
+            for &cid in expr_children(&self.exprs[idx], &mut cbuf) {
+              let c = check_id(cid)?;
+              (state[c] != 1).then_some(()).ok_or_else(|| depth_err(max_depth))?;
+              if state[c] == 0 {
+                stack.push((c, false));
               }
             }
           }

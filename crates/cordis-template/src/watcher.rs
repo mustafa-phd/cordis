@@ -80,18 +80,16 @@ impl TemplateWatcher {
     type CanonRootCell = Arc<Mutex<Option<(Option<PathBuf>, Option<PathBuf>)>>>;
     let canon_root: CanonRootCell = Arc::new(Mutex::new((!is_file).then_some((None, None))));
     if is_file {
+      let init = |cell: &CanonRootCell, root: &Path| _ = lock::lock(cell).get_or_insert((canonicalize_distinct(root), None));
       #[cfg(not(target_arch = "wasm32"))]
-      let spawned = tokio::runtime::Handle::try_current()
-        .map(|h| {
-          let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
-          h.spawn_blocking(move || _ = lock::lock(&cell).get_or_insert((canonicalize_distinct(&root), None)));
-        })
-        .is_ok();
-      #[cfg(target_arch = "wasm32")]
-      let spawned = false;
-      if !spawned {
-        *lock::lock(&canon_root) = Some((canonicalize_distinct(&raw_root), None));
+      if let Ok(h) = tokio::runtime::Handle::try_current() {
+        let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
+        h.spawn_blocking(move || init(&cell, &root));
+      } else {
+        init(&canon_root, &raw_root);
       }
+      #[cfg(target_arch = "wasm32")]
+      init(&canon_root, &raw_root);
     }
     let unsub = watcher.on_event(move |ev: WatchEvent| {
       let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());
@@ -135,13 +133,6 @@ impl TemplateWatcher {
           Some(if ev.kind == WatchEventKind::RemoveDir || evict_on_modify { lock::write(&cache).evict_dir_prefixes(&root_keys, true) } else { Vec::new() })
         }
         WatchEventKind::RemoveDir => evict_if_dir(false),
-        WatchEventKind::CreateDir => {
-          if evict_on_modify {
-            evict_if_dir(false)
-          } else {
-            Some(Vec::new())
-          }
-        }
         WatchEventKind::Any if is_tpl => Some(if evict_on_modify {
           let mut c = lock::write(&cache);
           let mut evicted = c.evict_paths(&keys);
@@ -155,11 +146,11 @@ impl TemplateWatcher {
         WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_tpl => {
           Some(if ev.kind == WatchEventKind::Remove || evict_on_modify { lock::write(&cache).evict_paths(&keys) } else { Vec::new() })
         }
-        WatchEventKind::Any => {
+        WatchEventKind::CreateDir | WatchEventKind::Any => {
           if evict_on_modify {
-            evict_if_dir(true)
+            evict_if_dir(ev.kind == WatchEventKind::Any)
           } else {
-            lock::read(&cache).has_dir_prefixes(&keys, false).then(Vec::new)
+            Some(Vec::new())
           }
         }
         _ => None,

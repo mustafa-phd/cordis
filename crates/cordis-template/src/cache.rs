@@ -422,15 +422,11 @@ impl ResolvedCache {
     if self.version.load(AtomicOrdering::Acquire) != expected_ver {
       return;
     }
-    match namespace {
-      None => {
-        self.last.store(Some(Arc::new((expected_ver, Arc::clone(&norm_path), Arc::clone(&entry)))));
-        shard.unscoped.insert(norm_path, entry);
-      }
-      Some(ns) => {
-        let cap = self.max_scoped.load(AtomicOrdering::Acquire).max(1);
-        shard.scoped.insert(norm_path, Arc::from(ns), entry, cap, |_, _| {});
-      }
+    if let Some(ns) = namespace {
+      shard.scoped.insert(norm_path, Arc::from(ns), entry, self.max_scoped.load(AtomicOrdering::Acquire).max(1), |_, _| {});
+    } else {
+      self.last.store(Some(Arc::new((expected_ver, Arc::clone(&norm_path), Arc::clone(&entry)))));
+      shard.unscoped.insert(norm_path, entry);
     }
   }
   fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>, clear_all: bool) -> bool {
@@ -609,11 +605,10 @@ impl TemplateCache {
         self.invalidate_resolved_patched(&self.reverse_dependents_many(rdeps.iter().copied()), &[]);
       }
       for parent in rdeps {
-        if let Some(p) = self.entries.get_mut(&parent) {
-          p.deps.remove(&tid);
-          if p.hash.is_some() {
-            self.waiting_deps.add(parent, Arc::clone(&dep_path), wait_cap);
-          }
+        if let Some(p) = self.entries.get_mut(&parent)
+          && (p.deps.remove(&tid), p.hash.is_some()).1
+        {
+          self.waiting_deps.add(parent, Arc::clone(&dep_path), wait_cap);
         }
       }
       self.set_dependencies_inner(tid, HashSet::new());
@@ -814,9 +809,7 @@ impl TemplateCache {
     let old_hashes: Vec<_> = targets
       .iter()
       .filter_map(|&id| {
-        let prev = self.detach_and_release(id, None, true);
-        let _ = self.ledger.append("template.invalidate", prev.unwrap_or(Blake3Hash::ZERO));
-        prev
+        self.detach_and_release(id, None, true).inspect(|&h| _ = self.ledger.append("template.invalidate", h)).or_else(|| (_ = self.ledger.append("template.invalidate", Blake3Hash::ZERO), None).1)
       })
       .map(Some)
       .collect();
@@ -871,32 +864,26 @@ impl TemplateCache {
     if let Some((_, ref rpath, ref rtpl)) = root
       && rtpl.imports.is_empty()
     {
-      return Ok((
-        ResolvedGraph { components: Arc::clone(&EMPTY_COMPONENTS), scoped: Arc::new(ScopedComponents::with_root(Some(Arc::clone(rpath)), Some(rtpl.hash))), ctx_components: OnceLock::new() },
-        rtpl.summary_flags().0,
-      ));
+      let scoped = Arc::new(ScopedComponents::with_root(Some(Arc::clone(rpath)), Some(rtpl.hash)));
+      return Ok((ResolvedGraph { components: Arc::clone(&EMPTY_COMPONENTS), scoped, ctx_components: OnceLock::new() }, rtpl.summary_flags().0));
     }
     let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.summary_flags().0), HashSet::new(), VecDeque::new());
     let cap = root.as_ref().map_or(self.entries.len(), |(_, _, t)| t.imports.len() + 1);
     let (mut by_path, mut hash_to_path) = (HashMap::with_capacity(if has_root { 1 } else { cap }), HashMap::with_capacity(cap));
     let (mut flat, mut flat_paths) = if has_root { (ComponentLibrary::new(), HashMap::new()) } else { (ComponentLibrary::with_capacity(cap), HashMap::with_capacity(cap)) };
-    let (skip_id, root_path, root_hash, mut next_item) = match root {
-      Some((rid, rpath, rtpl)) => {
-        let rhash = rtpl.hash;
-        record_hash_path(&mut hash_to_path, rhash, &rpath);
-        (Some(rid), Some(Arc::clone(&rpath)), Some(rhash), Some((rpath, rtpl)))
-      }
-      None => {
-        for (&id, e) in &self.entries {
-          if let Some(tpl) = e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl)) {
-            record_hash_path(&mut hash_to_path, tpl.hash, &e.path);
-            if !tpl.imports.is_empty() && seen.insert(id) {
-              queue.push_back((Arc::clone(&e.path), tpl));
-            }
+    let (skip_id, root_path, root_hash, mut next_item) = if let Some((rid, rpath, rtpl)) = root {
+      record_hash_path(&mut hash_to_path, rtpl.hash, &rpath);
+      (Some(rid), Some(Arc::clone(&rpath)), Some(rtpl.hash), Some((rpath, rtpl)))
+    } else {
+      for (&id, e) in &self.entries {
+        if let Some(tpl) = e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl)) {
+          record_hash_path(&mut hash_to_path, tpl.hash, &e.path);
+          if !tpl.imports.is_empty() && seen.insert(id) {
+            queue.push_back((Arc::clone(&e.path), tpl));
           }
         }
-        (None, None, None, None)
       }
+      (None, None, None, None)
     };
     let mut rbuf = [0u8; 256];
     while let Some((cur_path, cur_tpl)) = next_item.take().or_else(|| queue.pop_front()) {
@@ -935,14 +922,7 @@ impl TemplateCache {
     self.compiler = compiler;
   }
   pub(crate) fn update_locked(cache: &RwLock<Self>, compiler: &TemplateCompiler, path: &Path, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
-    Self::compile_and_commit_with(
-      &mut (),
-      compiler,
-      path,
-      source,
-      |_, norm, hash| lock::read(cache).lookup_for_compile(norm, hash),
-      |_, norm, hash, tpl| lock::write(cache).commit_compiled(norm, hash, tpl),
-    )
+    Self::compile_and_commit_with(&mut (), compiler, path, source, |_, n, h| lock::read(cache).lookup_for_compile(n, h), |_, n, h, t| lock::write(cache).commit_compiled(n, h, t))
   }
   fn compile_and_commit_with<Ctx>(
     ctx: &mut Ctx, compiler: &TemplateCompiler, path: &Path, source: &str, lookup: impl FnOnce(&mut Ctx, &Path, Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome>,
@@ -1009,16 +989,10 @@ impl TemplateCache {
       let (id, entry_path, tpl) = guard.lookup_node(norm).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", norm.display())))?;
       let (graph, has_host_call) = guard.resolve_graph_locked(Some((id, Arc::clone(&entry_path), Arc::clone(&tpl))), namespace)?;
       let (root_path, plan, warm) = (Arc::clone(&entry_path), OnceLock::new(), AtomicBool::new(false));
-      let entry = ResolvedEntry {
-        tpl,
-        root_path,
-        graph,
-        plan,
-        warm,
-        has_host_call,
-        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-        inline_safe: OnceLock::new(),
-      };
+      #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+      let entry = ResolvedEntry { tpl, root_path, graph, plan, warm, has_host_call, inline_safe: OnceLock::new() };
+      #[cfg(not(all(feature = "server", not(target_arch = "wasm32"))))]
+      let entry = ResolvedEntry { tpl, root_path, graph, plan, warm, has_host_call };
       (ver, entry_path, Arc::new(entry))
     };
     resolved.insert_if_version(entry_path, namespace, Arc::clone(&entry), ver);

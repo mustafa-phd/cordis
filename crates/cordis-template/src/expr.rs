@@ -93,7 +93,11 @@ pub(crate) fn compile_frontmatter_into<'a>(
       (p.i >= p.s.len()).then_some(()).ok_or_else(|| TemplateError::parse("unexpected trailing token in import", p.span()))?;
       imports.push(TemplateImport { name, path, span: sp });
     } else if p.eat_kw("const") || p.eat_kw("let") {
-      let name = p.take_ident().filter(|_| p.eat_byte(b'=')).ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?;
+      let name = p.take_ident().ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?;
+      if matches!(name, "true" | "false" | "null") {
+        return Err(TemplateError::parse(format!("cannot bind reserved literal `{name}` in frontmatter"), sp));
+      }
+      p.eat_byte(b'=').then_some(()).ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?;
       p.ws();
       let (expr_src, esp) = (&p.s[p.i..], p.span());
       let expr_id = compile_expr_into(expr_src, esp, limits, arena, &|n| scopes.get(n))?;
