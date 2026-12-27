@@ -364,11 +364,11 @@ fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
   Ok(())
 }
 #[cfg(feature = "template")]
-pub(crate) fn collect_template_paths_under(root: &Path, max_artifacts: usize) -> Vec<(PathBuf, PathBuf)> {
-  let Ok(canon_root) = std::fs::canonicalize(root) else { return Vec::new() };
-  let (mut stack, mut out) = (vec![canon_root.clone()], Vec::new());
-  while let Some(dir) = stack.pop().filter(|_| out.len() < max_artifacts) {
-    let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+pub(crate) fn collect_template_paths_in_dir(canon_root: &Path, anchor: &cordis_fs::CapDir, max_artifacts: usize) -> Vec<(PathBuf, PathBuf)> {
+  let Ok(root_dir) = anchor.try_clone() else { return Vec::new() };
+  let (mut stack, mut out) = (vec![(PathBuf::new(), root_dir)], Vec::new());
+  while let Some((rel_dir, dir)) = stack.pop().filter(|_| out.len() < max_artifacts) {
+    let Ok(rd) = dir.entries() else { continue };
     let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -379,28 +379,32 @@ pub(crate) fn collect_template_paths_under(root: &Path, max_artifacts: usize) ->
       if ft.is_symlink() {
         continue;
       }
-      let path = entry.path();
-      if ft.is_dir() && !entry.file_name().to_str().is_some_and(is_default_ignored_watch_dir) {
-        stack.push(path);
-      } else if ft.is_file()
-        && cordis_template::is_template_path(&path)
-        && let Ok(rel) = path.strip_prefix(&canon_root)
-      {
-        out.push((rel.to_path_buf(), path));
+      let name = entry.file_name();
+      let rel = rel_dir.join(&name);
+      let full = canon_root.join(&rel);
+      if ft.is_dir() && !name.to_str().is_some_and(is_default_ignored_watch_dir) {
+        if let Ok(sub_dir) = cordis_fs::open_dir_nofollow(&full) {
+          stack.push((rel, sub_dir));
+        }
+      } else if ft.is_file() && cordis_template::is_template_path(&full) {
+        out.push((rel, full));
       }
     }
   }
   out
 }
 #[cfg(feature = "template")]
-fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) -> Vec<PathBuf> {
-  collect_template_paths_under(root, max_artifacts)
+pub(crate) fn read_templates_under_dir(root: &Path, max_artifacts: usize, max_source_bytes: usize) -> Vec<(PathBuf, String)> {
+  let Ok(canon_root) = std::fs::canonicalize(root) else { return Vec::new() };
+  let Ok(anchor) = cordis_fs::open_dir_nofollow(&canon_root) else { return Vec::new() };
+  collect_template_paths_in_dir(&canon_root, &anchor, max_artifacts)
     .into_iter()
-    .filter_map(|(rel, path)| {
-      let source = crate::read_bounded_string(&path, max_source_bytes).ok()?;
-      svc.register_template(&rel, &source).ok().map(|_| rel)
-    })
+    .filter_map(|(rel, path)| cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &path, max_source_bytes).ok().map(|src| (rel, src)))
     .collect()
+}
+#[cfg(feature = "template")]
+fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) -> Vec<PathBuf> {
+  read_templates_under_dir(root, max_artifacts, max_source_bytes).into_iter().filter_map(|(rel, source)| svc.register_template(&rel, &source).ok().map(|_| rel)).collect()
 }
 pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: BuiltinComponentDeps) {
   let (fs, logger, base_dir, env_map, route_registry, allow_loopback_http, wasm_loader, env_reload) =
@@ -468,7 +472,7 @@ pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: Bu
             let dir = match (tpl_base_dir, parsed.dir) {
               (Some(base), Some(sub)) => {
                 let cb = std::fs::canonicalize(&base).map_err(|e| ce("@cordisjs/template dir", format!("template base dir `{}`: {e}", base.display())))?;
-                canonicalize_under_canon_root(&cb, &base.join(&sub), false).map_err(|e| ce("@cordisjs/template dir", format!("template dir `{sub}`: {e:?}")))?
+                canonicalize_under_canon_root(&cb, &base.join(&sub), true).map_err(|e| ce("@cordisjs/template dir", format!("template dir `{sub}`: {e:?}")))?
               }
               (Some(base), None) => std::fs::canonicalize(&base).unwrap_or(base),
               (None, Some(sub)) => std::fs::canonicalize(&sub).unwrap_or_else(|_| PathBuf::from(sub)),

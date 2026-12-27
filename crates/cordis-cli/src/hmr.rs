@@ -903,14 +903,6 @@ impl WasmHmr {
     }
     seen.len()
   }
-  fn collect_disk_templates(scan_root: &Path, max_artifacts: usize, max_source_bytes: usize) -> Vec<(PathBuf, String)> {
-    let Ok(canon_root) = std::fs::canonicalize(scan_root) else { return Vec::new() };
-    let Ok(anchor) = cordis_fs::open_dir_nofollow(&canon_root) else { return Vec::new() };
-    crate::runtime::collect_template_paths_under(&canon_root, max_artifacts)
-      .into_iter()
-      .filter_map(|(rel, path)| cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &path, max_source_bytes).ok().map(|src| (rel, src)))
-      .collect()
-  }
   fn resolve_anchored_read_target(
     norm_path: &Path, canon_path: Option<&Path>, raw_root_dir: Option<&Path>, canon_root_dir: Option<&Path>, watcher_roots: &[(PathBuf, PathBuf)],
   ) -> Option<(PathBuf, PathBuf)> {
@@ -948,7 +940,7 @@ impl WasmHmr {
     for root in scan_roots {
       let Ok(canon_root) = std::fs::canonicalize(root) else { continue };
       let Ok(anchor) = cordis_fs::open_dir_nofollow(&canon_root) else { continue };
-      for (rel, full_path) in crate::runtime::collect_template_paths_under(&canon_root, max_art) {
+      for (rel, full_path) in crate::runtime::collect_template_paths_in_dir(&canon_root, &anchor, max_art) {
         if cordis_core::lock::read(cache).get_by_path(&rel).is_none()
           && let Ok(src) = cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &full_path, max_source_bytes)
           && Self::reload_template_entry(cache, service, &rel, &src).is_ok()
@@ -1064,7 +1056,7 @@ impl WasmHmr {
           let (max_art, max_source_bytes, mut disk_files, mut disk_set) =
             (cordis_core::lock::read(&cache).max_artifacts(), Self::max_template_source_bytes(service.as_deref()), Vec::new(), HashSet::new());
           for root in &scan_roots {
-            for (rel, src) in Self::collect_disk_templates(root, max_art, max_source_bytes) {
+            for (rel, src) in crate::runtime::read_templates_under_dir(root, max_art, max_source_bytes) {
               if disk_set.insert(rel.clone()) {
                 disk_files.push((rel, src));
               }

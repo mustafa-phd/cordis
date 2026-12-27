@@ -1742,6 +1742,63 @@ async fn template_routes_render_over_http_and_update_after_hmr_edit() {
   h.shutdown().await;
 }
 #[cfg(feature = "template")]
+#[tokio::test]
+async fn template_startup_accepts_dot_and_dot_slash_dir_and_rejects_escapes() {
+  let dir = TestProject::new("template-dir-dot-and-escapes");
+  dir.write_file("index.cordis", "<h1>Root</h1>");
+  dir.write_file("nested/about.cordis", "<p>About</p>");
+  for dir_val in [".", "./"] {
+    dir.write_file("cordis.yml", format!("- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \"{dir_val}\"\n"));
+    let rt = crate::common::try_boot_runtime_with_env(&dir.worker_config_no_env(), None).await.unwrap();
+    let active = rt.template_services().active_services();
+    assert_eq!(active.len(), 1);
+    assert_eq!(tpl_html(&active[0], "index.cordis"), "<h1>Root</h1>");
+    assert_eq!(tpl_html(&active[0], "nested/about.cordis"), "<p>About</p>");
+    rt.shutdown().await;
+  }
+  for bad in ["..", "../outside", "/tmp"] {
+    dir.write_file("cordis.yml", format!("- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \"{bad}\"\n"));
+    let err = crate::common::try_boot_runtime_with_env(&dir.worker_config_no_env(), None).await.err().unwrap().to_string();
+    assert!(err.contains("confined"), "expected confinement error for `{bad}`, got: {err}");
+  }
+}
+#[cfg(all(unix, feature = "template"))]
+#[tokio::test]
+async fn template_startup_rejects_symlinked_dir_and_intermediate_dir_escapes() {
+  let outside = TestProject::new("template-symlink-outside");
+  outside.write_file("secret.cordis", "<p>SECRET</p>");
+  outside.write_file("sub/nested_secret.cordis", "<p>NESTED_SECRET</p>");
+  let dir = TestProject::new("template-symlink-escape");
+  dir.write_file("pages/ok.cordis", "<p>OK</p>");
+  dir.write_file("pages/real/child.cordis", "<p>CHILD</p>");
+  std::os::unix::fs::symlink(outside.path(), dir.path().join("ext_link")).unwrap();
+  std::os::unix::fs::symlink(outside.path(), dir.path().join("pages/linked_parent")).unwrap();
+  std::os::unix::fs::symlink(outside.path().join("secret.cordis"), dir.path().join("pages/linked_leaf.cordis")).unwrap();
+  for escape_dir in ["ext_link", "ext_link/sub"] {
+    dir.write_file("cordis.yml", format!("- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \"{escape_dir}\"\n"));
+    let err = crate::common::try_boot_runtime_with_env(&dir.worker_config_no_env(), None).await.err().unwrap().to_string();
+    assert!(err.contains("Escapes"), "expected symlink escape error for `{escape_dir}`, got: {err}");
+  }
+  dir.write_file("cordis.yml", "- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \"pages\"\n");
+  let rt = crate::common::try_boot_runtime_with_env(&dir.worker_config_no_env(), None).await.unwrap();
+  let svc = rt.template_services().active_services().into_iter().next().unwrap();
+  assert_eq!(tpl_html(&svc, "ok.cordis"), "<p>OK</p>");
+  assert_eq!(tpl_html(&svc, "real/child.cordis"), "<p>CHILD</p>");
+  assert!(svc.get_by_path("linked_parent/secret.cordis").is_none());
+  assert!(svc.get_by_path("linked_parent/sub/nested_secret.cordis").is_none());
+  assert!(svc.get_by_path("linked_leaf.cordis").is_none());
+  rt.shutdown().await;
+  dir.write_file("cordis.yml", "- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \".\"\n");
+  let rt = crate::common::try_boot_runtime_with_env(&dir.worker_config_no_env(), None).await.unwrap();
+  let svc = rt.template_services().active_services().into_iter().next().unwrap();
+  assert_eq!(tpl_html(&svc, "pages/ok.cordis"), "<p>OK</p>");
+  assert!(svc.get_by_path("ext_link/secret.cordis").is_none());
+  assert!(svc.get_by_path("ext_link/sub/nested_secret.cordis").is_none());
+  assert!(svc.get_by_path("pages/linked_parent/secret.cordis").is_none());
+  assert!(svc.get_by_path("pages/linked_leaf.cordis").is_none());
+  rt.shutdown().await;
+}
+#[cfg(feature = "template")]
 #[test]
 fn template_schema_validates_dir_root_routes_and_render_options() {
   let (schema, _, _) = cordis_cli::builtin_config_schema(Some("@cordisjs/template")).unwrap();
