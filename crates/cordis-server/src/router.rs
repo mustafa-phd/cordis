@@ -436,7 +436,10 @@ impl<'a> ParamCap<'a> {
     if self.heap.is_empty() && self.len < 8 {
       (self.buf[self.len], self.len) = (seg, self.len + 1);
     } else {
-      self.heap.is_empty().then(|| self.heap.extend_from_slice(&self.buf[..self.len]));
+      if self.heap.is_empty() {
+        self.heap.extend_from_slice(&self.buf[..self.len]);
+        self.len = 0;
+      }
       self.heap.push(seg);
     }
   }

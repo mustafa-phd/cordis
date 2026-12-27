@@ -5080,3 +5080,81 @@ fn accept_and_header_parsers_reject_partial_wildcards_and_unicode_whitespace() {
     (Ok(Some((0, 1))), Ok(None), Err("range"))
   );
 }
+
+#[cfg(feature = "forwarded")]
+#[test]
+fn forwarded_ipv6_ipv4_embedded_40_to_45_bytes_and_xff_resolution() {
+  let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+  for (raw, expected) in [
+    ("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+    ("[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]:443", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+    ("\"[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]:8443\"", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+    ("0000:0000:0000:0000:0000:ffff:192.168.100.200", "192.168.100.200"),
+    ("[0000:0000:0000:0000:0000:ffff:10.20.30.40]:8080", "10.20.30.40"),
+    ("2001:0db8:85a3:0000:0000:8a2e:192.168.1.1", "2001:db8:85a3::8a2e:c0a8:101"),
+    ("::ffff:ffff:ffff:ffff:ffff:255.255.255.255", "::ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+  ] {
+    assert_eq!(parse_ip(raw), Some(ip(expected)), "raw={raw:?}");
+  }
+  for bad in
+    ["ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.2550", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff:ffff:ffff:ffff:ffff:ffff:256.255.255.255", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:1.2.3.4"]
+  {
+    assert_eq!(parse_ip(bad), None, "bad={bad:?}");
+  }
+
+  let ranges = TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into(), "2001:db8::/32".into()]).compile();
+  let hops2 = TrustProxyConfig::Hops(2).compile();
+  let all = TrustProxyConfig::All(true).compile();
+
+  // 45-byte IPv4-mapped IPv6 proxy in X-Forwarded-For does not stop trusted traversal early.
+  let xff_mapped = "203.0.113.55, 0000:0000:0000:0000:0000:ffff:10.0.0.2";
+  assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some(xff_mapped)), ip("203.0.113.55"));
+  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some(xff_mapped)), ip("203.0.113.55"));
+  assert_eq!(all.resolve_client_ip(ip("127.0.0.1"), Some(xff_mapped)), ip("203.0.113.55"));
+
+  // 45-byte non-mapped IPv4-embedded IPv6 client behind a 41-byte trusted IPv6 proxy.
+  let xff_embedded = "\"[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]:443\", [2001:0db8:85a3:0000:0000:8a2e:192.168.1.1]:8080";
+  assert_eq!(ranges.resolve_client_ip(ip("::1"), Some(xff_embedded)), ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+  assert_eq!(hops2.resolve_client_ip(ip("::1"), Some(xff_embedded)), ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+}
+
+#[cfg(feature = "acl")]
+#[test]
+fn acl_matcher_o1_many_same_length_hosts_and_edge_cases() {
+  let mut deny_hosts: Vec<String> = (0..1024).map(|i| format!("h{i:04}.denied.example.com")).collect();
+  // Also include >=63-byte hosts colliding on bit 63 of the length bitmask.
+  let long_prefix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  for i in 0..128 {
+    deny_hosts.push(format!("{long_prefix}-h{i:04}.denied.example.com"));
+  }
+  let matcher = AclConfig { allowed_hosts: Some(AllowedHosts::Any), deny_hosts }.compile();
+
+  for i in [0, 1, 42, 511, 1023] {
+    let h = format!("h{i:04}.denied.example.com");
+    assert!(!matcher.allows_host(&h));
+    assert!(!matcher.allows_host(&h.to_ascii_uppercase()));
+    assert!(!matcher.allows_host(&format!("{h}.")));
+    assert!(!matcher.allows_host(&format!("{h}:443")));
+  }
+  for i in [0, 63, 127] {
+    assert!(!matcher.allows_host(&format!("{long_prefix}-h{i:04}.denied.example.com")));
+  }
+  // Same-length non-denied hosts (both 24-byte and >=63-byte) are allowed.
+  assert!(matcher.allows_host("h9999.denied.example.com"));
+  assert!(matcher.allows_host("api01.allowed.example.co"));
+  assert!(matcher.allows_host(&format!("{long_prefix}-h9999.denied.example.com")));
+  assert!(matcher.allows_host("short.example"));
+
+  // Wildcards, mixed-case deny rules, and allow-list combinations preserve exact semantics.
+  let mixed = AclConfig {
+    allowed_hosts: Some(AllowedHosts::List(vec!["*.svc.example.com".into(), "api.example.com".into()])),
+    deny_hosts: vec!["ADMIN.SVC.EXAMPLE.COM".into(), "*.blocked.svc.example.com".into()],
+  }
+  .compile();
+  assert!(mixed.allows_host("app.svc.example.com"));
+  assert!(mixed.allows_host("API.EXAMPLE.COM:8443"));
+  assert!(!mixed.allows_host("admin.svc.example.com"));
+  assert!(!mixed.allows_host("a.blocked.svc.example.com"));
+  assert!(!mixed.allows_host("other.example.com"));
+  assert!(!mixed.allows_host(""));
+}

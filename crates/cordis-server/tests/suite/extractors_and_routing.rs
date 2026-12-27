@@ -292,8 +292,8 @@ async fn matched_route_and_matched_path_extractor_across_dispatch_lifecycle() {
   let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
   let raw_req = Request::get("/unmatched");
   assert_eq!(raw_req.matched_route(), None);
-  assert!(matches!(MatchedPath::from_request_parts(&raw_req), Err(ServerError::Internal(_))));
-  assert_eq!(Option::<MatchedPath>::from_request_parts(&raw_req).unwrap(), None);
+  assert!(matches!(MatchedPath::from_request_parts(&raw_req).await, Err(ServerError::Internal(_))));
+  assert_eq!(Option::<MatchedPath>::from_request_parts(&raw_req).await.unwrap(), None);
 
   let (mw_log, send_log, err_log, check_log, chain_log) = (Arc::clone(&log), Arc::clone(&log), Arc::clone(&log), Arc::clone(&log), Arc::clone(&log));
   srv
@@ -397,8 +397,8 @@ async fn matched_route_and_matched_path_extractor_across_dispatch_lifecycle() {
       &ctx,
       "/fb",
       async_middleware(|req, res, _| async move {
-        assert_eq!((Option::<MatchedPath>::from_request_parts(&req).unwrap(), req.matched_route()), (None, None));
-        assert_internal_err(MatchedPath::from_request_parts(&req), "missing matched route path");
+        assert_eq!((Option::<MatchedPath>::from_request_parts(&req).await.unwrap(), req.matched_route()), (None, None));
+        assert_internal_err(MatchedPath::from_request_parts(&req).await, "missing matched route path");
         res.status(404).text("fallback-ok");
         Ok(None)
       }),
@@ -874,6 +874,116 @@ async fn url_for_security_multi_optional_inline_separators_and_group_naming() {
   assert_eq!(v2_desc.options.timeout_ms, Some(4321));
   assert_eq!(v2_desc.options.metadata.get("scope"), Some(&cordis_server::RouteOptionValue::String("api".into())));
   assert_eq!(v2_desc.options.metadata.get("ver"), Some(&cordis_server::RouteOptionValue::String("2".into())));
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn router_param_cap_backtracking_does_not_leak_stale_params() {
+  let (ctx, srv) = in_mem(ServerConfig::default());
+  srv
+    .handle(&ctx, "GET", "/deep/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/:p10/leaf", |req: Request| async move {
+      let vals: Vec<&str> = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"].into_iter().map(|k| req.param(k).unwrap_or("-")).collect();
+      format!("leaf:{}", vals.join(","))
+    })
+    .unwrap();
+  srv
+    .handle(&ctx, "GET", "/deep/*rest", |req: Request| async move {
+      let params = req.params();
+      format!("wc:len={}:p1={}:rest={}", params.named.len(), req.param("p1").unwrap_or("-"), req.param("rest").unwrap_or("-"))
+    })
+    .unwrap();
+  // Inline branch (>8 params) backtracks via truncate(0) before sibling param branch runs.
+  srv.handle(&ctx, "GET", "/mix/a-:p1/b-:p2/c-:p3/d-:p4/e-:p5/f-:p6/g-:p7/h-:p8/i-:p9/leaf", |req: Request| async move { format!("mix-leaf:{}", req.param("p9").unwrap_or("-")) }).unwrap();
+  srv
+    .handle(&ctx, "GET", "/mix/:first/:second/*tail", |req: Request| async move {
+      format!("mix-fb:{}:{}:{}", req.param("first").unwrap_or("-"), req.param("second").unwrap_or("-"), req.param("tail").unwrap_or("-"))
+    })
+    .unwrap();
+  // Partial-depth spill (>8 total params, truncating across inline/heap boundary back to depth 2).
+  srv
+    .handle(&ctx, "GET", "/part/:s1/:s2/a-:p1/b-:p2/c-:p3/d-:p4/e-:p5/f-:p6/g-:p7/leaf", |req: Request| async move {
+      format!("part-leaf:{}:{}", req.param("s1").unwrap_or("-"), req.param("p7").unwrap_or("-"))
+    })
+    .unwrap();
+  srv
+    .handle(&ctx, "GET", "/part/:s1/:s2/:k1/*tail", |req: Request| async move {
+      format!("part-fb:{}:{}:{}:{}", req.param("s1").unwrap_or("-"), req.param("s2").unwrap_or("-"), req.param("k1").unwrap_or("-"), req.param("tail").unwrap_or("-"))
+    })
+    .unwrap();
+
+  for (path, body) in [
+    ("/deep/v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/leaf", "leaf:v1,v2,v3,v4,v5,v6,v7,v8,v9,v10"),
+    ("/deep/v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/miss", "wc:len=1:p1=-:rest=v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/miss"),
+    ("/mix/a-1/b-2/c-3/d-4/e-5/f-6/g-7/h-8/i-9/leaf", "mix-leaf:9"),
+    ("/mix/a-1/b-2/c-3/d-4/e-5/f-6/g-7/h-8/i-9/miss", "mix-fb:a-1:b-2:c-3/d-4/e-5/f-6/g-7/h-8/i-9/miss"),
+    ("/part/u1/u2/a-1/b-2/c-3/d-4/e-5/f-6/g-7/leaf", "part-leaf:u1:7"),
+    ("/part/u1/u2/a-1/b-2/c-3/d-4/e-5/f-6/g-7/miss", "part-fb:u1:u2:a-1:b-2/c-3/d-4/e-5/f-6/g-7/miss"),
+  ] {
+    check_inject(&srv, Request::get(path), 200, body).await;
+  }
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn async_from_request_parts_composes_with_body_extractors_and_rejects() {
+  struct SessionStore(tokio::sync::RwLock<std::collections::HashMap<String, String>>);
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct AsyncAuthUser(String);
+
+  impl FromRequestParts for AsyncAuthUser {
+    async fn from_request_parts(req: &Request) -> Result<Self, ServerError> {
+      tokio::task::yield_now().await;
+      let token = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ").map(str::to_owned)).ok_or_else(|| ServerError::unauthorized("missing bearer token"))?;
+      let store = req.state::<SessionStore>().ok_or_else(|| ServerError::internal("missing session store"))?;
+      let guard = store.0.read().await;
+      guard.get(&token).cloned().map(Self).ok_or_else(|| ServerError::forbidden("invalid session token"))
+    }
+  }
+
+  let mut sessions = std::collections::HashMap::new();
+  sessions.insert("tok-alice".to_owned(), "alice".to_owned());
+  let (ctx, srv) = in_mem(ServerConfig::default());
+  srv.with_state(SessionStore(tokio::sync::RwLock::new(sessions)));
+
+  let ran = Arc::new(AtomicUsize::new(0));
+  let ran_ref = Arc::clone(&ran);
+  srv
+    .handle(&ctx, "POST", "/items/:id", move |auth: AsyncAuthUser, Path(p): Path<UserPath>, Postcard(item): Postcard<ItemPayload>| {
+      let ran = Arc::clone(&ran_ref);
+      async move {
+        ran.fetch_add(1, Ordering::Relaxed);
+        format!("user={};id={};name={};count={}", auth.0, p.id, item.name, item.count)
+      }
+    })
+    .unwrap();
+  srv
+    .handle(&ctx, "POST", "/opt-auth", |opt: Option<AsyncAuthUser>, res: Result<AsyncAuthUser, ServerError>, body: String| async move {
+      format!("opt={};res_ok={};body={body}", opt.map_or("anon", |u| if u.0 == "alice" { "alice" } else { "other" }), res.is_ok())
+    })
+    .unwrap();
+  srv.handle(&ctx, "GET", "/whoami", |auth: AsyncAuthUser| async move { auth.0 }).unwrap();
+
+  let pc = encode_postcard(&ItemPayload { name: "widget".into(), count: 3 }).unwrap();
+  check_inject(
+    &srv,
+    Request::post("/items/42").with_header("authorization", "Bearer tok-alice").with_header("content-type", POSTCARD_CONTENT_TYPE).with_body(pc.clone()),
+    200,
+    "user=alice;id=42;name=widget;count=3",
+  )
+  .await;
+  assert_eq!(ran.load(Ordering::Relaxed), 1);
+
+  let r_unauth = srv.inject(Request::post("/items/42").with_header("content-type", POSTCARD_CONTENT_TYPE).with_body(pc.clone())).await;
+  assert_eq!(r_unauth.status, 401);
+  let r_forbid = srv.inject(Request::post("/items/42").with_header("authorization", "Bearer bad-tok").with_header("content-type", POSTCARD_CONTENT_TYPE).with_body(pc)).await;
+  assert_eq!(r_forbid.status, 403);
+  assert_eq!(ran.load(Ordering::Relaxed), 1);
+
+  check_inject(&srv, Request::post("/opt-auth").with_text("hi"), 200, "opt=anon;res_ok=false;body=hi").await;
+  check_inject(&srv, Request::post("/opt-auth").with_header("authorization", "Bearer tok-alice").with_text("hi"), 200, "opt=alice;res_ok=true;body=hi").await;
+  check_inject(&srv, Request::get("/whoami").with_header("authorization", "Bearer tok-alice"), 200, "alice").await;
+  assert_eq!(srv.inject(Request::get("/whoami")).await.status, 401);
 
   dispose(&ctx).await;
 }

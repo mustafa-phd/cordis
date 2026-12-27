@@ -31,7 +31,7 @@ fn parse_ipv4_opt_port(b: &[u8]) -> Option<Ipv4Addr> {
 #[inline]
 fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
   let (b, blen) = (s.as_bytes(), s.len());
-  (2..=39).contains(&blen).then_some(())?;
+  (2..=45).contains(&blen).then_some(())?;
   let (mut groups, mut len, mut compress, mut i) = ([0u16; 8], 0usize, None::<usize>, 0usize);
   if b[0] == b':' {
     (b[1] == b':').then_some(())?;

@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use std::ops::{Deref, DerefMut};
 use std::{fmt, future::Future, sync::Arc};
 pub trait FromRequestParts: Sized {
-  fn from_request_parts(req: &Request) -> Res<Self>;
+  fn from_request_parts(req: &Request) -> impl Future<Output = Res<Self>> + Send;
 }
 pub trait FromRequest: Sized {
   fn from_request(req: Request) -> impl Future<Output = Res<Self>> + Send;
@@ -72,7 +72,7 @@ impl PartialEq for MatchedPath {
 impl Eq for MatchedPath {}
 macro_rules! impl_extract {
   (parts: $($(#[$m:meta])* impl[$($g:tt)*] $ty:ty => |$req:ident| $body:expr;)*) => {
-    $($(#[$m])* impl<$($g)*> FromRequestParts for $ty { #[inline] fn from_request_parts($req: &Request) -> Res<Self> { $body } })*
+    $($(#[$m])* impl<$($g)*> FromRequestParts for $ty { #[inline] fn from_request_parts($req: &Request) -> impl Future<Output = Res<Self>> + Send { std::future::ready($body) } })*
   };
   (async: $($(#[$m:meta])* impl[$($g:tt)*] $ty:ty => |$req:ident| $body:expr;)*) => {
     $($(#[$m])* impl<$($g)*> FromRequest for $ty { #[inline] async fn from_request($req: Request) -> Res<Self> { $body } })*
@@ -80,19 +80,29 @@ macro_rules! impl_extract {
 }
 impl_extract! {
   parts:
-  impl[T: DeserializeOwned] Path<T> => |req| req.params_as().map(Self);
-  impl[T: DeserializeOwned] Query<T> => |req| req.query_as().map(Self);
+  impl[T: DeserializeOwned + Send] Path<T> => |req| req.params_as().map(Self);
+  impl[T: DeserializeOwned + Send] Query<T> => |req| req.query_as().map(Self);
   impl[T: Send + Sync + 'static] State<T> => |req| req.state::<T>().map(Self).ok_or_else(|| ServerError::internal(format!("missing application state: {}", std::any::type_name::<T>())));
   impl[T: Send + Sync + 'static] Extension<T> => |req| req.ext::<T>().map(Self).ok_or_else(|| ServerError::internal(format!("missing request extension: {}", std::any::type_name::<T>())));
   impl[] Headers => |req| Ok(req.headers().clone());
   impl[] MatchedPath => |req| req.matched_route_descriptor().map(Self).ok_or_else(|| ServerError::internal("missing matched route path"));
-  impl[T: FromRequestParts] Option<T> => |req| Ok(T::from_request_parts(req).ok());
-  impl[T: FromRequestParts] Result<T, ServerError> => |req| Ok(T::from_request_parts(req));
+}
+impl<T: FromRequestParts + Send> FromRequestParts for Option<T> {
+  #[inline]
+  async fn from_request_parts(req: &Request) -> Res<Self> {
+    Ok(T::from_request_parts(req).await.ok())
+  }
+}
+impl<T: FromRequestParts + Send> FromRequestParts for Result<T, ServerError> {
+  #[inline]
+  async fn from_request_parts(req: &Request) -> Res<Self> {
+    Ok(T::from_request_parts(req).await)
+  }
 }
 impl<T: FromRequestParts + Send> FromRequest for T {
   #[inline]
-  fn from_request(req: Request) -> impl Future<Output = Res<Self>> + Send {
-    std::future::ready(T::from_request_parts(&req))
+  async fn from_request(req: Request) -> Res<Self> {
+    T::from_request_parts(&req).await
   }
 }
 impl FromRequest for Request {
@@ -133,7 +143,7 @@ macro_rules! impl_handlers {
       where F: Fn($($p,)* $last) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse, $($p: FromRequestParts + Send,)* $last: FromRequest + Send {
         fn call(self: Arc<Self>, req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
           Box::pin(async move {
-            $(let $p = $p::from_request_parts(&req)?;)*
+            $(let $p = $p::from_request_parts(&req).await?;)*
             let $last = $last::from_request(req).await?;
             (self)($($p,)* $last).await.into_response(&res)?;
             Ok(None)
