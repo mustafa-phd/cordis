@@ -1,22 +1,8 @@
 pub use cordis_http::IpRange;
 use cordis_http::{HostPatternSet, normalize_ip, parse_port_bytes};
+use cordis_integrity::HEX_NIBBLE_LUT;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-const HEX_LUT: [u8; 256] = {
-  let mut t = [255u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    t[i] = match i as u8 {
-      b'0'..=b'9' => (i as u8) - b'0',
-      b'a'..=b'f' => (i as u8) - b'a' + 10,
-      b'A'..=b'F' => (i as u8) - b'A' + 10,
-      _ => 255,
-    };
-    i += 1;
-  }
-  t
-};
 
 #[inline]
 fn trim_ip_token(raw: &str) -> &str {
@@ -118,7 +104,7 @@ fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
     let mut val = 0u16;
     let mut digits = 0u8;
     while i < blen {
-      let d = HEX_LUT[b[i] as usize];
+      let d = HEX_NIBBLE_LUT[b[i] as usize];
       if d > 15 {
         break;
       }

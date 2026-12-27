@@ -14,7 +14,7 @@ macro_rules! byte_lut {
   }};
 }
 const TCHAR_LUT: [u8; 256] = byte_lut!(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
-const FIELD_VAL_LUT: [u8; 256] = byte_lut!(|b| b == b'\t' || (b >= 0x20 && b != 0x7F));
+pub const HTTP_FIELD_VAL_LUT: [u8; 256] = byte_lut!(|b| b == b'\t' || (b >= 0x20 && b != 0x7F));
 const HOST_LUT: [u8; 256] =
   byte_lut!(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'%' | b':' | b'[' | b']'));
 fn is_valid_port(bytes: &[u8]) -> bool {
@@ -66,8 +66,8 @@ pub fn is_valid_http_field_value_bytes(bytes: &[u8]) -> bool {
   let (chunks, rem) = bytes.as_chunks::<8>();
   chunks.iter().all(|chunk| {
     let w = u64::from_ne_bytes(*chunk);
-    ((w.wrapping_sub(LO) | w.wrapping_add(ONE)) & HI) == 0 || chunk.iter().all(|&b| FIELD_VAL_LUT[b as usize] != 0)
-  }) && rem.iter().all(|&b| FIELD_VAL_LUT[b as usize] != 0)
+    ((w.wrapping_sub(LO) | w.wrapping_add(ONE)) & HI) == 0 || chunk.iter().all(|&b| HTTP_FIELD_VAL_LUT[b as usize] != 0)
+  }) && rem.iter().all(|&b| HTTP_FIELD_VAL_LUT[b as usize] != 0)
 }
 pub fn is_valid_http_field_value(value: &str) -> bool {
   is_valid_http_field_value_bytes(value.as_bytes())

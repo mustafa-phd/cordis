@@ -10,28 +10,17 @@ pub use cordis_integrity::{
   is_valid_http_field_value, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, validate_authority_and_host, validate_http_headers,
 };
 
-const VALID_FIELD_BYTE: [bool; 256] = {
-  let (mut t, mut i) = ([true; 256], 0usize);
-  while i < 256 {
-    let b = i as u8;
-    if b <= 0x08 || (b >= 0x0A && b <= 0x1F) || b == 0x7F {
-      t[i] = false;
-    }
-    i += 1;
-  }
-  t
-};
 #[inline]
 pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
   let bytes = v.as_bytes();
-  let Some(first_bad) = bytes.iter().position(|&b| !VALID_FIELD_BYTE[b as usize]) else { return Cow::Borrowed(v) };
+  let Some(first_bad) = bytes.iter().position(|&b| cordis_integrity::HTTP_FIELD_VAL_LUT[b as usize] == 0) else { return Cow::Borrowed(v) };
   let mut out = String::with_capacity(bytes.len() - 1);
   if first_bad > 0 {
     out.push_str(&v[..first_bad]);
   }
   let mut seg_start = first_bad + 1;
   for i in (first_bad + 1)..bytes.len() {
-    if !VALID_FIELD_BYTE[bytes[i] as usize] {
+    if cordis_integrity::HTTP_FIELD_VAL_LUT[bytes[i] as usize] == 0 {
       if seg_start < i {
         out.push_str(&v[seg_start..i]);
       }

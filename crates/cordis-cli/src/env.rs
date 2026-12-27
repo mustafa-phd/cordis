@@ -240,16 +240,23 @@ pub enum EnvParseDiagnosticKind {
   UnclosedQuote,
 }
 
-impl_default! { EnvLoadOptions => Self { mode: None, env_files: Vec::new(), no_env: false, env_prefix: Some(DEFAULT_ENV_PREFIX.into()) }; }
-impl_err!(EnvError, |s, f| {
-  let (lbl, m) = match s {
-    Self::NotFound(p) => ("file not found", p),
-    Self::PermissionDenied(m) => ("permission denied", m),
-    Self::Io(m) => ("io error", m),
-    Self::Config(m) => ("invalid configuration", m),
-  };
-  write!(f, "{lbl}: {m}")
-});
+impl Default for EnvLoadOptions {
+  fn default() -> Self {
+    Self { mode: None, env_files: Vec::new(), no_env: false, env_prefix: Some(DEFAULT_ENV_PREFIX.into()) }
+  }
+}
+impl fmt::Display for EnvError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let (lbl, m) = match self {
+      Self::NotFound(p) => ("file not found", p),
+      Self::PermissionDenied(m) => ("permission denied", m),
+      Self::Io(m) => ("io error", m),
+      Self::Config(m) => ("invalid configuration", m),
+    };
+    write!(f, "{lbl}: {m}")
+  }
+}
+impl std::error::Error for EnvError {}
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvMap {
   values: BTreeMap<String, String>,
@@ -378,9 +385,22 @@ pub const MAX_EXPANDED_ENTRIES: usize = 4_096;
 pub const MAX_EXPANSION_DEPTH: usize = 64;
 pub const MAX_EXPANSION_STEPS: usize = 4_096;
 pub const MAX_TOTAL_EXPANSION_STEPS: usize = 65_536;
-impl_disp! {
-  EnvParseDiagnosticKind => |self, f| f.write_str(match self { Self::MissingSeparator => "missing separator", Self::InvalidKey => "invalid key", Self::UnclosedQuote => "unclosed quote" });
-  EnvParseDiagnostic => |self, f| match &self.file { Some(file) => write!(f, "{file}:{} ({}): {}", self.line, self.kind, self.message), None => write!(f, "line {} ({}): {}", self.line, self.kind, self.message) };
+impl fmt::Display for EnvParseDiagnosticKind {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Self::MissingSeparator => "missing separator",
+      Self::InvalidKey => "invalid key",
+      Self::UnclosedQuote => "unclosed quote",
+    })
+  }
+}
+impl fmt::Display for EnvParseDiagnostic {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match &self.file {
+      Some(file) => write!(f, "{file}:{} ({}): {}", self.line, self.kind, self.message),
+      None => write!(f, "line {} ({}): {}", self.line, self.kind, self.message),
+    }
+  }
 }
 pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDotenv {
   let norm = if src.as_bytes().contains(&b'\r') { Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n")) } else { Cow::Borrowed(src) };
@@ -673,7 +693,8 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
     return process_env.clone();
   }
   let cap_entries = parsed.len().min(MAX_EXPANDED_ENTRIES);
-  let raw: FxHashMap<&str, &str> = parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+  let mut raw: FxHashMap<&str, &str> = FxHashMap::with_capacity_and_hasher(parsed.len(), Default::default());
+  raw.extend(parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())));
   let proc_map: FxHashMap<&str, &str> = if process_env.is_empty() {
     FxHashMap::default()
   } else {

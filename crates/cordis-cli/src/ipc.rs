@@ -15,22 +15,35 @@ use tokio::{
   io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
   process::Command,
 };
-macro_rules! signal_kind {
-  ($($v:ident => ($s:literal, $c:literal)),* $(,)?) => {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[serde(rename_all = "UPPERCASE")]
-    pub enum SignalKind { $($v),* }
-    impl SignalKind {
-      pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s),* } }
-      pub const fn exit_code(self) -> i32 { match self { $(Self::$v => $c),* } }
-    }
-    impl fmt::Display for SignalKind { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
-  };
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum SignalKind {
+  SigInt,
+  SigTerm,
+  SigHup,
+  SigKill,
+  SigAbrt,
+  SigBus,
+  SigFpe,
+  SigIll,
+  SigSegv,
+  SigStop,
 }
-signal_kind!(
-  SigInt => ("SIGINT", 130), SigTerm => ("SIGTERM", 143), SigHup => ("SIGHUP", 129), SigKill => ("SIGKILL", 137), SigAbrt => ("SIGABRT", 134),
-  SigBus => ("SIGBUS", 135), SigFpe => ("SIGFPE", 136), SigIll => ("SIGILL", 132), SigSegv => ("SIGSEGV", 139), SigStop => ("SIGSTOP", 147),
-);
+impl SignalKind {
+  const META: [(&'static str, i32); 10] =
+    [("SIGINT", 130), ("SIGTERM", 143), ("SIGHUP", 129), ("SIGKILL", 137), ("SIGABRT", 134), ("SIGBUS", 135), ("SIGFPE", 136), ("SIGILL", 132), ("SIGSEGV", 139), ("SIGSTOP", 147)];
+  pub const fn as_str(self) -> &'static str {
+    Self::META[self as usize].0
+  }
+  pub const fn exit_code(self) -> i32 {
+    Self::META[self as usize].1
+  }
+}
+impl fmt::Display for SignalKind {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfig {
@@ -91,8 +104,22 @@ pub struct SupervisorOutcome {
   pub stop_reason: String,
 }
 
-impl_default! {
-  DaemonConfig => Self { enabled: false, auto_restart: true, heartbeat_interval_ms: None, heartbeat_timeout_ms: None, exit_timeout_ms: 10_000, restart_delay_ms: 1_000, max_restart_delay_ms: 30_000, backoff_multiplier: 2.0, max_restarts: 5, crash_window_ms: 60_000, stability_threshold_ms: 30_000 };
+impl Default for DaemonConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      auto_restart: true,
+      heartbeat_interval_ms: None,
+      heartbeat_timeout_ms: None,
+      exit_timeout_ms: 10_000,
+      restart_delay_ms: 1_000,
+      max_restart_delay_ms: 30_000,
+      backoff_multiplier: 2.0,
+      max_restarts: 5,
+      crash_window_ms: 60_000,
+      stability_threshold_ms: 30_000,
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -141,15 +168,24 @@ pub enum ExitDecision {
   RestartAfter { delay_ms: u64 },
 }
 
-impl_err!(IpcError, |s, f| match s {
-  Self::EmptyFrame => f.write_str("IPC frame length must be non-zero"),
-  Self::FrameTooLarge { len, max } => write!(f, "IPC frame {len} exceeds max {max}"),
-  Self::TruncatedFrame { expected, actual } => write!(f, "IPC frame truncated: {actual}/{expected}"),
-  Self::Encode(e) => write!(f, "postcard encode: {e}"),
-  Self::Decode(e) => write!(f, "postcard decode: {e}"),
-  Self::Io(e) => write!(f, "IPC I/O: {e}"),
-});
-impl_from_err!(IpcError; std::io::Error => Io);
+impl fmt::Display for IpcError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::EmptyFrame => f.write_str("IPC frame length must be non-zero"),
+      Self::FrameTooLarge { len, max } => write!(f, "IPC frame {len} exceeds max {max}"),
+      Self::TruncatedFrame { expected, actual } => write!(f, "IPC frame truncated: {actual}/{expected}"),
+      Self::Encode(e) => write!(f, "postcard encode: {e}"),
+      Self::Decode(e) => write!(f, "postcard decode: {e}"),
+      Self::Io(e) => write!(f, "IPC I/O: {e}"),
+    }
+  }
+}
+impl std::error::Error for IpcError {}
+impl From<std::io::Error> for IpcError {
+  fn from(err: std::io::Error) -> Self {
+    Self::Io(err)
+  }
+}
 fn encode_payload(message: &IpcMessage, max: usize) -> Result<([u8; FRAME_HEADER_LEN], Vec<u8>), IpcError> {
   let payload = encode_postcard(message).map_err(|e| IpcError::Encode(e.to_string()))?;
   let len = payload.len();
@@ -247,7 +283,9 @@ impl SupervisorPolicy {
     self.config = config;
   }
 
-  ref_getters! { crash_count -> usize : |s| s.crash_timestamps.len(); }
+  pub fn crash_count(&self) -> usize {
+    self.crash_timestamps.len()
+  }
   pub fn evaluate_exit(&mut self, s: WorkerExitStatus, now_ms: u64) -> ExitDecision {
     let auto = self.config.enabled && self.config.auto_restart;
     let stop_reason = match () {
@@ -353,7 +391,7 @@ impl Supervisor {
 
   pub async fn run(self) -> Result<SupervisorOutcome, IpcError> {
     let mut signals = ShutdownSignals::new()?;
-    let (sock_dir, expected_uid) = crate::macros::blocking(
+    let (sock_dir, expected_uid) = crate::blocking(
       || -> Result<(PathBuf, u32), IpcError> {
         let dir = create_private_socket_dir()?;
         #[cfg(unix)]

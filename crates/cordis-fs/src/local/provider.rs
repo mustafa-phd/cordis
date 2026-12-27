@@ -4,8 +4,8 @@ use super::{
   io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, ms_to_system_time, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
   ops::{
     LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, mkdir_sync, open_for_write, open_local, read_chunk_std,
-    read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_and_open_with_root, resolve_and_stat_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file, stream_write_chunks,
-    symlink_sync, unlink_if_inode, walk_next_batch,
+    read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file, stream_write_chunks, symlink_sync, unlink_if_inode,
+    walk_next_batch,
   },
   safe_open::{CapDir, SafeOpenOptions},
   watcher::watch_path_with_root,
@@ -16,6 +16,7 @@ use crate::{
   WatchDisposer, Watcher, WriteOptions, WriteResult,
   entry::{validate_open_opts, validate_write_opts},
   error::{ensure, fserr},
+  provider::ready_fut,
 };
 use futures_util::stream::{self, BoxStream};
 use std::{
@@ -194,7 +195,7 @@ impl FsProvider for LocalFs {
     if opts.atomic
       && let Err(e) = validate_write_opts(&opts, &url)
     {
-      return Box::pin(std::future::ready(Err(e)));
+      return ready_fut(Err(e));
     }
     self.spawn_with(ctx, move |ctx, roots| {
       let (p, t) = to_path_cow(&url)?;
@@ -378,12 +379,12 @@ impl FsProvider for LocalFs {
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     self.spawn_with(ctx, move |ctx, roots| {
       let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &url, Op::Other, false)));
-      resolve_and_stat_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None)
+      resolve_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None, None).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats })
     })
   }
   fn open(&self, url: Url, opts: OpenOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
     if let Err(e) = validate_open_opts(&opts, &url) {
-      return Box::pin(std::future::ready(Err(e)));
+      return ready_fut(Err(e));
     }
     self.spawn_with(ctx, move |ctx, roots| {
       let (p, t) = to_path_cow(&url)?;
@@ -409,10 +410,10 @@ impl FsProvider for LocalFs {
     })
   }
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-    self.run_batch(urls, opts, ctx, |u, opened, follow, bp| resolve_and_stat_with_root(u, opened, follow, Some(bp)))
+    self.run_batch(urls, opts, ctx, |u, opened, follow, bp| resolve_with_root(u, opened, follow, None, Some(bp)).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats }))
   }
   fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndOpenResult>>> {
-    self.run_batch(urls, opts, ctx, move |u, opened, follow, bp| resolve_and_open_with_root(u, opened, follow, inline_limit, Some(bp)))
+    self.run_batch(urls, opts, ctx, move |u, opened, follow, bp| resolve_with_root(u, opened, follow, Some(inline_limit), Some(bp)))
   }
   fn walk(
     &self, root: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>, ctx: &OpContext,

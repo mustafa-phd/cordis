@@ -370,52 +370,49 @@ pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) ->
   }
   Ok(ConfigOutput::Text(o))
 }
-macro_rules! push_strs {
-  ($o:expr, $($s:expr),+ $(,)?) => {{ $( $o.push_str($s); )+ }};
-}
 pub fn format_check_report(r: &CheckReport) -> String {
   if r.diagnostics.is_empty() {
     let mut o = String::with_capacity(14 + r.config_path.len() + r.mode.len());
-    push_strs!(o, "OK: ", &r.config_path, " (mode: ", &r.mode, ")");
+    crate::push_all(&mut o, &["OK: ", &r.config_path, " (mode: ", &r.mode, ")"]);
     return o;
   }
   let mut o = String::with_capacity(64 + r.config_path.len() + r.mode.len() + r.diagnostics.len() * 64);
-  push_strs!(o, "Check report for ", &r.config_path, " (mode: ", &r.mode, ")\n");
+  crate::push_all(&mut o, &["Check report for ", &r.config_path, " (mode: ", &r.mode, ")\n"]);
   for d in &r.diagnostics {
-    push_strs!(o, "  ", d.severity.tag());
+    crate::push_all(&mut o, &["  ", d.severity.tag()]);
     if let Some(p) = d.path.as_deref() {
-      push_strs!(o, " [", p, "]: ");
+      crate::push_all(&mut o, &[" [", p, "]: "]);
     } else {
       o.push_str(": ");
     }
-    push_strs!(o, &d.message, "\n");
+    crate::push_all(&mut o, &[&d.message, "\n"]);
   }
   o
 }
 pub fn format_doctor_report(r: &DoctorReport) -> String {
   let mut o = String::with_capacity(96 + r.config_path.len() + r.checks.len() * 96 + r.fixes.len() * 80);
-  push_strs!(o, "Cordis Doctor (", &r.config_path, ")\n");
+  crate::push_all(&mut o, &["Cordis Doctor (", &r.config_path, ")\n"]);
   for c in &r.checks {
-    push_strs!(o, "  [", c.status.tag(), "] ", &c.name, ": ", &c.message, "\n");
+    crate::push_all(&mut o, &["  [", c.status.tag(), "] ", &c.name, ": ", &c.message, "\n"]);
     if c.status != CheckStatus::Pass {
       if let Some(h) = c.fix_hint.as_deref() {
-        push_strs!(o, "    hint: ", h, "\n");
+        crate::push_all(&mut o, &["    hint: ", h, "\n"]);
       }
       if let Some(cmd) = c.fix_command.as_deref() {
-        push_strs!(o, "    fix : ", cmd, if c.fixable { " (auto-fixable with --fix)\n" } else { "\n" });
+        crate::push_all(&mut o, &["    fix : ", cmd, if c.fixable { " (auto-fixable with --fix)\n" } else { "\n" }]);
       }
     }
   }
   if !r.fixes.is_empty() {
     o.push_str(if r.fixes.iter().all(|f| f.status == DoctorFixStatus::Planned) { "Planned fixes (dry-run):\n" } else { "Fixes:\n" });
     for f in &r.fixes {
-      push_strs!(o, "  [", f.status.tag(), "] ", &f.check, ": ", &f.message, " (`", &f.command, "`)\n");
+      crate::push_all(&mut o, &["  [", f.status.tag(), "] ", &f.check, ": ", &f.message, " (`", &f.command, "`)\n"]);
     }
   }
   let (p, w, f) = r.counts();
   o.push_str("Summary: ");
   let mut push_cnt = |n: usize, sfx: &str| {
-    crate::macros::push_u64(&mut o, n as u64);
+    crate::push_u64(&mut o, n as u64);
     o.push_str(sfx);
   };
   push_cnt(p, " passed, ");
@@ -716,13 +713,6 @@ fn run_doctor_pass(
       };
       let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&p, None, sidecar.as_ref().map(|(_, m)| m), explicit_id);
       let verify_res: Result<(), WasmHostError> = (|| {
-        let digest = cordis_integrity::blake3_hash(&bundle.wasm_bytes);
-        if let Some(hex) = sidecar.as_ref().and_then(|(_, m)| m.expected_blake3.as_ref()) {
-          let expected = cordis_package_wasm::parse_blake3_hex(hex)?;
-          if digest != expected {
-            return Err(WasmHostError::DigestMismatch { expected, actual: digest });
-          }
-        }
         let envelope = if let Some(ref sig_bytes) = bundle.sig_bytes {
           cordis_package_wasm::decode_wasm_envelope(sig_bytes)?
         } else if let Some(env) = sidecar.as_ref().and_then(|(_, m)| m.signature.clone()) {
@@ -730,11 +720,7 @@ fn run_doctor_pass(
         } else {
           return Err(WasmHostError::MissingSignature { path: cordis_package_wasm::wasm_signature_sidecar_path(&p) });
         };
-        if envelope.body.manifest_digest.is_none() && sidecar.as_ref().is_some_and(|(_, m)| m.has_policy_overrides()) {
-          return Err(WasmHostError::InvalidManifest(format!("signed wasm plugin {} has sidecar manifest policy overrides not bound by manifest_digest", p.display())));
-        }
-        let check_manifest = envelope.body.manifest_digest.is_some().then_some(sidecar.as_ref().map(|(_, m)| m)).flatten();
-        cordis_package_wasm::verify_wasm_envelope(st, &bundle.wasm_bytes, &envelope, expected_name.as_deref(), check_manifest)?;
+        crate::wasm_host::verify_wasm_bundle_envelope(st, &p, &bundle.wasm_bytes, &envelope, sidecar.as_ref().map(|(_, m)| m), expected_name.as_deref(), crate::wasm_host::ManifestCheckMode::Strict)?;
         Ok(())
       })();
       match verify_res {
@@ -798,29 +784,24 @@ pub fn run_wit_for_world_output(version: &str, world: &str, out_path: Option<&st
   write_file_atomic(path, content.as_bytes(), "WIT")?;
   Ok(CommandOutput::Status(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len())))
 }
-macro_rules! require_json {
-  ($cmd:literal, $unused:expr, $body:expr) => {{
-    #[cfg(feature = "json")]
-    {
-      $body
-    }
-    #[cfg(not(feature = "json"))]
-    {
-      let _ = $unused;
-      Err(concat!("`", $cmd, "` requires the `json` feature").into())
-    }
-  }};
-}
+#[cfg(feature = "json")]
 pub fn run_schema_output(service: Option<&str>, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  require_json!("cordis schema", (service, out_path), emit_schema_command_output(export_config_json_schema(service)?, out_path))
+  emit_schema_command_output(export_config_json_schema(service)?, out_path)
 }
+#[cfg(not(feature = "json"))]
+pub fn run_schema_output(_service: Option<&str>, _out_path: Option<&str>) -> Result<CommandOutput, String> {
+  Err("`cordis schema` requires the `json` feature".into())
+}
+#[cfg(feature = "json")]
 pub fn run_schema_file_output(schema_path: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  require_json!("cordis schema --schema", (schema_path, out_path), {
-    let path = Path::new(schema_path);
-    let bytes = read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?;
-    let schema: SchemaType = serde_json::from_slice(&bytes).map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
-    emit_schema_command_output(export_schema_type_json_schema(&schema, path.file_stem().and_then(|s| s.to_str()), None)?, out_path)
-  })
+  let path = Path::new(schema_path);
+  let bytes = read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?;
+  let schema: SchemaType = serde_json::from_slice(&bytes).map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
+  emit_schema_command_output(export_schema_type_json_schema(&schema, path.file_stem().and_then(|s| s.to_str()), None)?, out_path)
+}
+#[cfg(not(feature = "json"))]
+pub fn run_schema_file_output(_schema_path: &str, _out_path: Option<&str>) -> Result<CommandOutput, String> {
+  Err("`cordis schema --schema` requires the `json` feature".into())
 }
 pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, String> {
   match action {
@@ -835,22 +816,28 @@ pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, Str
     ManifestAction::Inspect { path, json } => {
       let m = load_wasm_manifest_file(Path::new(path))?;
       if *json {
-        return require_json!("cordis manifest inspect --json", &m, serde_json::to_string_pretty(&m).map(CommandOutput::Payload).map_err(|e| e.to_string()));
+        #[cfg(feature = "json")]
+        return serde_json::to_string_pretty(&m).map(CommandOutput::Payload).map_err(|e| e.to_string());
+        #[cfg(not(feature = "json"))]
+        return Err("`cordis manifest inspect --json` requires the `json` feature".into());
       }
       Ok(CommandOutput::Payload(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject)))
     }
     ManifestAction::Validate { path, json } => {
       let m = load_wasm_manifest_file(Path::new(path))?;
       if *json {
-        return require_json!("cordis manifest validate --json", (path, &m), {
+        #[cfg(feature = "json")]
+        {
           #[derive(serde::Serialize)]
           struct ValidManifest<'a> {
             path: &'a str,
             name: &'a str,
             valid: bool,
           }
-          serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map(CommandOutput::Payload).map_err(|e| e.to_string())
-        });
+          return serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map(CommandOutput::Payload).map_err(|e| e.to_string());
+        }
+        #[cfg(not(feature = "json"))]
+        return Err("`cordis manifest validate --json` requires the `json` feature".into());
       }
       Ok(CommandOutput::Status(format!("OK: valid WASM manifest {path} ({})", m.name)))
     }

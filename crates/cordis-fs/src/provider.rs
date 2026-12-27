@@ -154,6 +154,11 @@ pub const MAX_READ_AT_LEN: usize = 16 * 1024 * 1024;
 fn unsup_handle(op: &'static str) -> BoxFuture<'static, FsResult<()>> {
   Box::pin(std::future::ready(Err(FsError::not_supported(None, format!("file handle does not support {op}()")))))
 }
+macro_rules! unsup_handle_methods {
+  ($($name:ident),+ $(,)?) => {
+    $(fn $name(&self) -> BoxFuture<'_, FsResult<()>> { unsup_handle(stringify!($name)) })+
+  };
+}
 pub trait FileHandle: Send + Sync {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>>;
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>>;
@@ -167,21 +172,7 @@ pub trait FileHandle: Send + Sync {
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>>;
   fn sync_data(&self) -> BoxFuture<'_, FsResult<()>>;
   fn sync_all(&self) -> BoxFuture<'_, FsResult<()>>;
-  fn lock(&self) -> BoxFuture<'_, FsResult<()>> {
-    unsup_handle("lock")
-  }
-  fn lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
-    unsup_handle("lock_shared")
-  }
-  fn try_lock(&self) -> BoxFuture<'_, FsResult<()>> {
-    unsup_handle("try_lock")
-  }
-  fn try_lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
-    unsup_handle("try_lock_shared")
-  }
-  fn unlock(&self) -> BoxFuture<'_, FsResult<()>> {
-    unsup_handle("unlock")
-  }
+  unsup_handle_methods!(lock, lock_shared, try_lock, try_lock_shared, unlock);
   fn close(&self) -> BoxFuture<'_, FsResult<()>>;
 }
 fn unsup<T: Send + 'static>(url: Url, op: &'static str) -> BoxFuture<'static, FsResult<T>> {
@@ -301,6 +292,12 @@ pub trait FsProvider: Send + Sync {
 }
 
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+#[inline]
+pub(crate) fn ready_fut<'a, T: Send + 'a>(res: FsResult<T>) -> BoxFuture<'a, FsResult<T>> {
+  Box::pin(std::future::ready(res))
+}
+
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 #[derive(Default)]
 pub(crate) struct WaiterQueue {
   next_id: u64,
@@ -322,6 +319,9 @@ impl WaiterQueue {
   }
   pub(crate) fn take_all(&mut self) -> Vec<std::task::Waker> {
     if self.waiters.is_empty() { Vec::new() } else { self.waiters.drain().map(|(_, w)| w).collect() }
+  }
+  pub(crate) fn wake(wakers: Vec<std::task::Waker>) {
+    wakers.into_iter().for_each(std::task::Waker::wake);
   }
 }
 
