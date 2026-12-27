@@ -114,6 +114,9 @@ impl HttpTlsConfig {
     if self.require_pq_kex && self.max_tls_version == Some(TlsVersion::Tls12) {
       return Err("require_pq_kex requires TLS 1.3 and cannot be combined with max_tls_version Tls12");
     }
+    if self.require_pq_kex && self.min_tls_version == Some(TlsVersion::Tls12) {
+      return Err("require_pq_kex requires TLS 1.3 and cannot be combined with min_tls_version Tls12");
+    }
     Ok(())
   }
 
@@ -210,6 +213,7 @@ mod native {
     });
     static PQ: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
       let mut p = rustls::crypto::aws_lc_rs::default_provider();
+      p.cipher_suites.retain(|cs| matches!(cs, rustls::SupportedCipherSuite::Tls13(_)));
       p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
       Arc::new(p)
     });
@@ -238,6 +242,9 @@ mod native {
     static TLS12_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS12];
     static TLS12_AND_13: [&rustls::SupportedProtocolVersion; 2] = [&rustls::version::TLS13, &rustls::version::TLS12];
     tls.validate_version_bounds().map_err(HttpError::config_error)?;
+    if tls.require_pq_kex {
+      return Ok(&TLS13_ONLY);
+    }
     Ok(match (tls.min_tls_version, tls.max_tls_version) {
       (Some(TlsVersion::Tls13), _) => &TLS13_ONLY,
       (_, Some(TlsVersion::Tls12)) => &TLS12_ONLY,
