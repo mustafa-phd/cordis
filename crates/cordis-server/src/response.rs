@@ -135,6 +135,43 @@ impl FinalizedBody {
   }
 }
 
+/// RFC 9110 Section 6.5.1 forbidden trailer field names (framing, routing,
+/// request modifiers/conditionals, authentication, response controls, and
+/// representation framing).
+const FORBIDDEN_TRAILER_NAMES: &[&str] = &[
+  "age", "authorization", "cache-control", "connection", "content-encoding", "content-length", "content-range", "content-type", "cookie", "date", "expect", "expires", "host", "if-match",
+  "if-modified-since", "if-none-match", "if-range", "if-unmodified-since", "keep-alive", "location", "max-forwards", "pragma", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+  "range", "retry-after", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "vary", "warning", "www-authenticate",
+];
+
+#[inline]
+fn is_forbidden_trailer_name(name: &str) -> bool {
+  FORBIDDEN_TRAILER_NAMES.iter().any(|&f| name.eq_ignore_ascii_case(f))
+}
+
+/// Returns `true` if `(name, value)` is a valid RFC 9110 Section 6.5.1 trailer field.
+#[inline]
+pub(crate) fn is_valid_trailer_field(name: &str, value: &str) -> bool {
+  cordis_http::is_valid_http_token(name) && cordis_http::is_valid_http_field_value(value) && !is_forbidden_trailer_name(name)
+}
+
+fn filter_valid_trailers(mut trailers: Headers) -> Option<Headers> {
+  if trailers.is_empty() {
+    return None;
+  }
+  trailers.retain_keys(|k| cordis_http::is_valid_http_token(k) && !is_forbidden_trailer_name(k));
+  if trailers.iter().any(|(_, v)| !cordis_http::is_valid_http_field_value(v)) {
+    let mut clean = Headers::new();
+    for (k, v) in trailers.iter() {
+      if is_valid_trailer_field(k, v) {
+        clean.append_str(k, v);
+      }
+    }
+    trailers = clean;
+  }
+  (!trailers.is_empty()).then_some(trailers)
+}
+
 /// Shared slot for streaming response trailers populated when a response body stream finishes.
 #[derive(Clone, Default)]
 pub struct ResponseTrailers {
@@ -146,7 +183,7 @@ impl ResponseTrailers {
   }
 
   pub fn set(&self, trailers: Headers) {
-    *lock(&self.inner) = (!trailers.is_empty()).then_some(trailers);
+    *lock(&self.inner) = filter_valid_trailers(trailers);
   }
 
   pub fn get(&self) -> Option<Headers> {
