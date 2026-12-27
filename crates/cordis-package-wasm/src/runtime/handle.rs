@@ -3,7 +3,7 @@ use super::wasi_http::{self, WasiHttpIncomingRequestData, WasiHttpOutgoingRespon
 use super::{
   WasmComponentWorld, bindings,
   engine::{LivePluginInstance, PluginInstanceHost, contextualize_wasmtime_error},
-  store::WasmStoreState,
+  store::{WasmStoreState, reconcile_wasi_fuel},
 };
 use crate::{
   abi::{WasmPluginAbiVersion, decode_postcard, encode_postcard},
@@ -22,7 +22,7 @@ use std::{
   time::{Duration, Instant},
 };
 use tokio::sync::watch;
-use wasmtime::Store;
+use wasmtime::{AsContextMut, Store};
 pub(super) type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 pub(super) type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 pub(super) const MAX_GUEST_ERROR_BYTES: usize = 4 * 1024;
@@ -403,7 +403,7 @@ impl WasmPluginHandle {
     if let (Some(obs), Some(started)) = (&host.factory.spec.observer, started) {
       let pending = live.store.data().pending_wasi_fuel.load(Ordering::Relaxed);
       let consumed = match live.store.get_fuel() {
-        Ok(rem) => initial_fuel.saturating_sub(rem).saturating_add(pending).min(initial_fuel),
+        Ok(rem) => initial_fuel.saturating_sub(rem).saturating_add(pending),
         Err(_) => {
           if on_timeout {
             live.limits.initial_fuel.unwrap_or(0)
@@ -491,6 +491,7 @@ impl WasmPluginHandle {
       }
       Some(Ok(res)) => res,
       Some(Err(dur)) => {
+        let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
         Self::record_obs(&self.host, &live, started, initial_fuel, true);
         drop(live);
         return Err(self.timeout_err(stage, label().as_ref(), dur));
@@ -498,6 +499,12 @@ impl WasmPluginHandle {
     };
     match result {
       Ok(guest_res) => {
+        if let Err(err) = reconcile_wasi_fuel(&mut live.store.as_context_mut()) {
+          Self::record_obs(&self.host, &live, started, initial_fuel, false);
+          let mapped = Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err);
+          drop(live);
+          return Err(mapped);
+        }
         let (expired_on_checkin, discarded) = Self::checkin_sync(&self.host, live, permit, hops, started, initial_fuel);
         if !expired_on_checkin.is_empty() || discarded.is_some() {
           Self::dispose_checked_in(&self.host, &self.plugin_name, expired_on_checkin, discarded, timeout, &mut deadline, &mut dispose_rx).await;
@@ -505,6 +512,7 @@ impl WasmPluginHandle {
         guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(stage, label().as_ref())))
       }
       Err(err) => {
+        let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
         Self::record_obs(&self.host, &live, started, initial_fuel, false);
         let mapped = Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err);
         drop(live);
@@ -605,7 +613,7 @@ impl WasmPluginHandle {
         proxy.call_handle(&mut live.store, req_res, out_res).await?;
         match live.store.data_mut().wasi_http_tasks.take_buffered_response() {
           Some(Ok(captured)) => Ok(wasi_http::finalize_captured_response(captured)),
-          Some(Err(code)) => Ok(Err(format!("wasi:http response error: {code:?}"))),
+          Some(Err(err)) => Ok(Err(err.into_message())),
           None => Ok(Err("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned())),
         }
       })
@@ -649,7 +657,7 @@ impl WasmPluginHandle {
           self.recorded = true;
           if let (Some(obs), Some(started)) = (&self.observer, self.started) {
             let pending = live.store.data().pending_wasi_fuel.load(Ordering::Relaxed);
-            let consumed = initial_fuel.saturating_sub(live.store.get_fuel().unwrap_or(initial_fuel)).saturating_add(pending).min(initial_fuel);
+            let consumed = initial_fuel.saturating_sub(live.store.get_fuel().unwrap_or(initial_fuel)).saturating_add(pending);
             obs.record_invocation(consumed, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
             when!(let Some(e) = err => obs.record_error(e));
           }
@@ -674,11 +682,18 @@ impl WasmPluginHandle {
         race_disposed_inner(&host.disposing, &host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, call_fut)).await
       };
       if let Some(Ok(Ok(()))) = outcome {
+        if let Err(err) = reconcile_wasi_fuel(&mut live.store.as_context_mut()) {
+          let mapped = Self::map_wasmtime_call_err(&host, &plugin_name, stage, label_str, &mut live, err);
+          inv_guard.record(&live, initial_fuel, Some(&mapped));
+          drop(live);
+          return Err(mapped);
+        }
         inv_guard.recorded = true;
         Self::checkin_instance(CheckinContext { host: &host, plugin_name: &plugin_name, live, permit, hops: 0, started, initial_fuel, timeout, deadline: &mut deadline, dispose_rx: &mut dispose_rx })
           .await;
         return Ok(());
       }
+      let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
       let mapped = match outcome {
         None => Self::state_err_for(&plugin_name, stage, label_str, "disposed"),
         Some(Err(dur)) => Self::timeout_err_for(&plugin_name, stage, label_str, dur),
@@ -698,7 +713,7 @@ impl WasmPluginHandle {
     }));
     enum PollOutcome {
       Finished(Result<(), WasmHostError>),
-      StreamingReady(Result<wasi_http::CapturedOutgoingResponse, wasi_http::ErrorCode>),
+      StreamingReady(Result<wasi_http::CapturedOutgoingResponse, wasi_http::CapturedResponseError>),
     }
     let outcome = std::future::poll_fn(|cx| {
       let_or!(Some(fut) = call_fut.as_mut() => return std::task::Poll::Ready(PollOutcome::Finished(Ok(()))));
@@ -711,13 +726,13 @@ impl WasmPluginHandle {
       }
     })
     .await;
-    let map_missing_or_code = |code: Option<wasi_http::ErrorCode>| -> WasmHostError {
+    let map_missing_or_code = |err: Option<wasi_http::CapturedResponseError>| -> WasmHostError {
       bail_if!(
         inbound_overflowed.load(Ordering::Acquire),
         WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx())
       );
-      match code {
-        Some(c) => WasmHostError::GuestError(truncate_guest_error(format!("wasi:http response error: {c:?}"))).with_context(err_ctx()),
+      match err {
+        Some(e) => WasmHostError::GuestError(e.into_message()).with_context(err_ctx()),
         None => WasmHostError::GuestError("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned()).with_context(err_ctx()),
       }
     };
@@ -725,7 +740,7 @@ impl WasmPluginHandle {
       PollOutcome::Finished(Err(err)) => Err(err),
       PollOutcome::Finished(Ok(())) => match outparam_slot.take() {
         Some(Ok(captured)) => wasi_http::into_streaming_response(captured, None).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx())),
-        Some(Err(code)) => Err(map_missing_or_code(Some(code))),
+        Some(Err(err)) => Err(map_missing_or_code(Some(err))),
         None => Err(map_missing_or_code(None)),
       },
       PollOutcome::StreamingReady(Ok(captured)) => {
@@ -742,15 +757,15 @@ impl WasmPluginHandle {
         });
         wasi_http::into_streaming_response(captured, cancel_guard).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
       }
-      PollOutcome::StreamingReady(Err(code)) => {
-        if matches!(code, wasi_http::ErrorCode::HttpResponseIncomplete)
+      PollOutcome::StreamingReady(Err(err)) => {
+        if err.is_incomplete()
           && let Some(fut) = call_fut.take()
-          && let Err(err) = fut.await
+          && let Err(call_err) = fut.await
         {
-          return Err(err);
+          return Err(call_err);
         }
         drop(call_fut);
-        Err(map_missing_or_code(Some(code)))
+        Err(map_missing_or_code(Some(err)))
       }
     }
   }
