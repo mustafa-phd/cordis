@@ -71,6 +71,7 @@ define_wasm_host_error! {
   #[cfg(not(target_arch = "wasm32"))]
   Wasmtime(wasmtime::Error) => Self::Wasmtime(e) => write!(f, "wasmtime runtime error: {e}");
   GuestError(String) => Self::GuestError(m) => write!(f, "wasm guest error: {m}");
+  ReentrantCall { plugin_name: String, fiber_id: u64, active_depth: usize } => Self::ReentrantCall { plugin_name, fiber_id, active_depth } => write!(f, "re-entrant call cycle detected for plugin \"{plugin_name}\" (fiber #{fiber_id}, active depth {active_depth} >= 1)");
   CallTimedOut { timeout: Duration } => Self::CallTimedOut { timeout } => write!(f, "wasm call timed out after {}ms", timeout.as_millis());
   CapabilityDenied(String) => Self::CapabilityDenied(m) => write!(f, "capability denied: {m}");
   InvalidManifest(String) => Self::InvalidManifest(m) => write!(f, "invalid wasm plugin manifest: {m}");
@@ -120,6 +121,13 @@ impl WasmHostError {
     match self {
       Self::PayloadTooLarge { .. } => true,
       Self::Plugin { source, .. } => source.is_payload_too_large(),
+      _ => false,
+    }
+  }
+  pub fn is_reentrant(&self) -> bool {
+    match self {
+      Self::ReentrantCall { .. } => true,
+      Self::Plugin { source, .. } => source.is_reentrant(),
       _ => false,
     }
   }

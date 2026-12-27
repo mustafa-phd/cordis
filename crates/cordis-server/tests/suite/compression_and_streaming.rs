@@ -1008,6 +1008,7 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
               headers: hdrs(&[("content-type", "text/plain; charset=utf-8")]),
               body: FinalizedBody::Stream { stream: std::sync::Mutex::new(s), content_length: Some(len) },
               force_close: false,
+              trailers: None,
             }))
           })
         }),
@@ -2630,5 +2631,38 @@ async fn streaming_request_decompression_five_layers_ratio_and_verbatim_upstream
   timed(err_ready.notified(), "upstream stream error observed").await;
   let captured = seen_err.lock().unwrap().take().expect("expected upstream ServerError");
   assert!(captured.starts_with("internal:payload read:"), "expected verbatim internal payload read error, got: {captured:?}");
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn response_stream_with_trailers_populates_finalized_trailers() {
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  get_sync(&server, &ctx, "/trailers", |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let slot_s = slot.clone();
+    let body = Box::pin(stream::unfold((Some(Bytes::from_static(b"streamed")), Some(slot_s)), |(mut chunk, mut slot)| async move {
+      if let Some(c) = chunk.take() {
+        return Some((Ok::<_, ServerError>(c), (None, slot)));
+      }
+      if let Some(s) = slot.take() {
+        let mut h = Headers::new();
+        h.append("x-checksum", "sha256=abc123");
+        s.set(h);
+      }
+      None
+    }));
+    res.status(200).stream_with_trailers(body, slot);
+    Ok(())
+  });
+
+  let resp = inject_raw(&server, "GET", "/trailers", &[]).await;
+  assert_eq!(resp.status, 200);
+  let trailers_slot = resp.trailers.clone();
+  assert!(resp.trailers().is_none(), "trailers should not be populated before stream EOF");
+  let bytes = resp.body.into_bytes().await.unwrap();
+  assert_eq!(bytes.as_ref(), b"streamed");
+  let trailers = trailers_slot.expect("trailers slot").get().expect("trailers populated after EOF");
+  assert_eq!(trailers.get("x-checksum"), Some("sha256=abc123"));
   dispose(&ctx).await;
 }

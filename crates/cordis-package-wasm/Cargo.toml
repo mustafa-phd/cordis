@@ -55,7 +55,7 @@ cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 url = { workspace = true, optional = true }
-wasmtime = { workspace = true, optional = true }
+wasmtime = { workspace = true, features = ["call-hook"], optional = true }
 wasmtime-wasi = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

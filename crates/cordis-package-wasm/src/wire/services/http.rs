@@ -273,6 +273,38 @@ pub fn is_forbidden_http_header(name: &str) -> bool {
     _ => false,
   }
 }
+/// Returns `true` if `name` is forbidden in HTTP trailer sections per RFC 9110 §6.5.1
+/// (message framing, routing, authentication, caching, content metadata, and hop-by-hop fields).
+#[inline]
+pub fn is_forbidden_http_trailer(name: &str) -> bool {
+  match name.len() {
+    2 => name.eq_ignore_ascii_case("te"),
+    3 => name.eq_ignore_ascii_case("age"),
+    4 => name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("vary") || name.eq_ignore_ascii_case("date") || name.eq_ignore_ascii_case("etag"),
+    5 => name.eq_ignore_ascii_case("range"),
+    6 => name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("expect") || name.eq_ignore_ascii_case("pragma"),
+    7 => name.eq_ignore_ascii_case("upgrade") || name.eq_ignore_ascii_case("trailer") || name.eq_ignore_ascii_case("expires") || name.eq_ignore_ascii_case("warning"),
+    8 => name.eq_ignore_ascii_case("location") || name.eq_ignore_ascii_case("if-match") || name.eq_ignore_ascii_case("if-range"),
+    10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive") || name.eq_ignore_ascii_case("set-cookie"),
+    11 => name.eq_ignore_ascii_case("content-md5") || name.eq_ignore_ascii_case("retry-after"),
+    12 => name.eq_ignore_ascii_case("content-type") || name.eq_ignore_ascii_case("max-forwards"),
+    13 => {
+      name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cache-control")
+        || name.eq_ignore_ascii_case("content-range")
+        || name.eq_ignore_ascii_case("if-none-match")
+        || name.eq_ignore_ascii_case("last-modified")
+    }
+    14 => name.eq_ignore_ascii_case("content-length"),
+    16 => {
+      name.eq_ignore_ascii_case("proxy-connection") || name.eq_ignore_ascii_case("content-encoding") || name.eq_ignore_ascii_case("content-location") || name.eq_ignore_ascii_case("www-authenticate")
+    }
+    17 => name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("if-modified-since"),
+    18 => name.eq_ignore_ascii_case("proxy-authenticate"),
+    19 => name.eq_ignore_ascii_case("proxy-authorization") || name.eq_ignore_ascii_case("if-unmodified-since"),
+    _ => false,
+  }
+}
 #[cfg(all(not(target_arch = "wasm32"), feature = "bridge-server"))]
 pub(crate) fn validate_http_status(status: u16) -> Result<u16, String> {
   bail_if!(!(100..=599).contains(&status), Err(alloc::format!("invalid HTTP status code {status} (expected 100..=599)")));

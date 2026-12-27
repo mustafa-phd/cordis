@@ -428,6 +428,10 @@ impl WasmPluginLoader {
           allow_udp: false,
           allow_ip_name_lookup: false,
           allowed_socket_addrs: std::collections::BTreeSet::new(),
+          allowed_bind_addrs: std::collections::BTreeSet::new(),
+          allowed_dns_hosts: std::collections::BTreeSet::new(),
+          block_private_ips: true,
+          allow_loopback: false,
           ..self.wasi_policy.clone()
         };
         Ok(clamp_wasi_with_limits(&req, &self.wasi_policy, l))

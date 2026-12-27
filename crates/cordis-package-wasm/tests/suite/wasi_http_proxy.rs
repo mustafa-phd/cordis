@@ -3026,3 +3026,198 @@ async fn wasi_http_local_service_chaining_depth_guard_and_outbound_hook() {
   fa.dispose().await.expect("dispose svc-a");
   fb.dispose().await.expect("dispose svc-b");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_cyclic_local_chain_returns_loop_detected_without_deadlock_and_scrubs_errors() {
+  // 1. Plugin A with max_concurrent_instances = 1 calling itself via a.cordis.internal must NOT deadlock
+  //    (inherited active plugin stack detects reentrancy immediately and maps it to LoopDetected).
+  let limits = WasmResourceLimits { max_concurrent_instances: Some(1), ..Default::default() };
+  let loader = permissive_loader(limits.clone()).with_allowed_outbound_hosts(["http://self.cordis.internal", "http://boom.cordis.internal"]).unwrap();
+  let ctx = Context::new();
+  let (f_self, h_self) = mount_loaded(&ctx, &loader, "svc-self", build_wasi_http_outbound_client_wasm("self.cordis.internal", "/loop")).await.expect("mount self");
+  loader.register_local_http_service("self", h_self.clone()).expect("register self");
+
+  let err = tokio::time::timeout(Duration::from_secs(3), h_self.handle_wasi_http_request(wasi_get_request("localhost", "/")))
+    .await
+    .expect("cyclic local HTTP chain must not deadlock")
+    .expect_err("cyclic local HTTP chain must fail");
+  assert!(err.to_string().contains("LoopDetected"), "expected LoopDetected without deadlock, got: {err}");
+
+  // 2. Unrecognized internal failure in a local target plugin must be scrubbed to InternalError(None)
+  //    (no internal host error details leaked to the calling plugin).
+  let trapping_wasm = compile_wasi_http_component("boom-target", WasiHttpWatSpec { pages: 1, bump_start: 4096, body: r#"(unreachable)"#, ..Default::default() });
+  let (f_boom, h_boom) = mount_loaded(&ctx, &loader, "svc-boom", trapping_wasm).await.expect("mount boom");
+  loader.register_local_http_service("boom", h_boom).expect("register boom");
+  let (f_caller, h_caller) = mount_loaded(&ctx, &loader, "svc-caller", build_wasi_http_outbound_client_wasm("boom.cordis.internal", "/boom")).await.expect("mount caller");
+
+  let scrubbed = h_caller.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("trapping target must fail caller");
+  let msg = scrubbed.to_string();
+  assert!(msg.contains("InternalError(None)"), "expected scrubbed InternalError(None), got: {msg}");
+  assert!(!msg.contains("unreachable") && !msg.contains("boom-target"), "internal host details must not leak: {msg}");
+
+  loader.unregister_local_http_service("self");
+  loader.unregister_local_http_service("boom");
+  f_caller.dispose().await.expect("dispose caller");
+  f_boom.dispose().await.expect("dispose boom");
+  f_self.dispose().await.expect("dispose self");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_passthrough_hook_revalidates_mutated_url_headers_and_local_reroute() {
+  use cordis_package_wasm::{WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest};
+  let limits = WasmResourceLimits::default();
+  let loader = permissive_loader(limits).with_allowed_outbound_hosts(["http://orig.cordis.internal", "http://target.cordis.internal"]).unwrap();
+  let ctx = Context::new();
+  let (f_target, h_target) = mount_loaded(&ctx, &loader, "svc-target", build_wasi_http_responder_wasm(200, "rerouted-ok")).await.expect("mount target");
+  loader.register_local_http_service("target", h_target).expect("register target");
+  let (f_client, h_client) = mount_loaded(&ctx, &loader, "svc-client", build_wasi_http_outbound_client_wasm("orig.cordis.internal", "/start")).await.expect("mount client");
+
+  // 1. Passthrough re-routing from orig.cordis.internal -> target.cordis.internal with valid header succeeds.
+  loader.set_outbound_http_hook(Some(Arc::new(|mut req: WasiHttpOutboundHookRequest| {
+    Box::pin(async move {
+      req.url = "http://target.cordis.internal/rerouted".into();
+      req.headers.push(("x-hook-added".into(), b"1".to_vec()));
+      WasiHttpOutboundHookOutcome::Passthrough(req)
+    })
+  })));
+  let ok = h_client.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("passthrough reroute to allowed local service must succeed");
+  assert_eq!((ok.status, ok.body.as_slice()), (200, b"rerouted-ok".as_slice()));
+
+  // 2. Passthrough mutating URL to a disallowed host is rejected on re-validation.
+  loader.set_outbound_http_hook(Some(Arc::new(|mut req: WasiHttpOutboundHookRequest| {
+    Box::pin(async move {
+      req.url = "http://forbidden.example.com/evil".into();
+      WasiHttpOutboundHookOutcome::Passthrough(req)
+    })
+  })));
+  let deny = h_client.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("passthrough to disallowed host must fail");
+  assert!(deny.to_string().contains("HttpRequestDenied"), "expected HttpRequestDenied, got: {deny}");
+
+  // 3. Passthrough injecting a forbidden header is rejected with HttpProtocolError.
+  loader.set_outbound_http_hook(Some(Arc::new(|mut req: WasiHttpOutboundHookRequest| {
+    Box::pin(async move {
+      req.url = "http://target.cordis.internal/ok".into();
+      req.headers.push(("transfer-encoding".into(), b"chunked".to_vec()));
+      WasiHttpOutboundHookOutcome::Passthrough(req)
+    })
+  })));
+  let bad_hdr = h_client.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("passthrough with forbidden header must fail");
+  assert!(bad_hdr.to_string().contains("HttpProtocolError"), "expected HttpProtocolError, got: {bad_hdr}");
+
+  loader.set_outbound_http_hook(None);
+  loader.unregister_local_http_service("target");
+  f_client.dispose().await.expect("dispose client");
+  f_target.dispose().await.expect("dispose target");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_trailers_end_to_end_forbidden_rejection_server_bridge_and_external_fail_closed() {
+  // 1. Guest responds with valid trailer `x-checksum: sha256=ok` on `/ok` and attempts forbidden
+  //    RFC 9110 Section 6.5.1 trailer `set-cookie: a=1` on `/forbidden`.
+  let trailer_wasm = compile_wasi_http_component(
+    "trailer-responder",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 16384,
+      data: r#"(data (i32.const 1024) "x-checksum") (data (i32.const 1040) "sha256=ok") (data (i32.const 1056) "set-cookie") (data (i32.const 1072) "a=1") (data (i32.const 1088) "hello-trailers") (data (i32.const 1120) "x-forbid")"#,
+      imports: &["fields-new", "fields-append", "fields-has", "req-headers", "resp-new", "resp-body", "body-write", "stream-write", "stream-drop", "body-finish", "outparam-set"],
+      body: r#"(local $forbid i32) (local $resp i32) (local $obody i32) (local $ostr i32) (local $tr i32)
+        (local.set $forbid (call $fields-has (call $req-headers (local.get $req)) (i32.const 1120) (i32.const 8)))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $obody (i32.load (i32.const 2052)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (call $body-write (local.get $obody) (i32.const 2048))
+        (local.set $ostr (i32.load (i32.const 2052)))
+        (call $stream-write (local.get $ostr) (i32.const 1088) (i32.const 14) (i32.const 2048))
+        (call $stream-drop (local.get $ostr))
+        (local.set $tr (call $fields-new))
+        (if (local.get $forbid)
+          (then (call $fields-append (local.get $tr) (i32.const 1056) (i32.const 10) (i32.const 1072) (i32.const 3) (i32.const 2048)))
+          (else (call $fields-append (local.get $tr) (i32.const 1024) (i32.const 10) (i32.const 1040) (i32.const 9) (i32.const 2048))))
+        (call $body-finish (local.get $obody) (i32.const 1) (local.get $tr) (i32.const 2048))
+        (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0))
+          (then (unreachable)))"#,
+      ..Default::default()
+    },
+  );
+  let ctx = Context::new();
+  let loader = default_loader();
+  let (f, h) = mount_loaded(&ctx, &loader, "trailer-resp", trailer_wasm).await.expect("mount trailer-resp");
+
+  // Buffered path returns trailers.
+  let buf_resp = h.handle_wasi_http_request(wasi_get_request("localhost", "/ok")).await.expect("buffered trailer response");
+  assert_eq!((buf_resp.status, buf_resp.body.as_slice()), (200, b"hello-trailers".as_slice()));
+  assert_eq!(buf_resp.trailers.as_deref(), Some(&[("x-checksum".to_owned(), b"sha256=ok".to_vec())][..]));
+
+  // Streaming path delivers trailers via trailers receiver.
+  let stream_resp = h.handle_wasi_http_request_streaming(wasi_empty_streaming_get("/ok", 64 * 1024)).await.expect("streaming trailer response");
+  let trailers_rx = stream_resp.take_trailers_receiver();
+  assert_eq!(collect_stream_body(stream_resp.body).await, b"hello-trailers");
+  let got_trailers = trailers_rx.await.expect("oneshot").expect("trailers ok").expect("some trailers");
+  assert_eq!(got_trailers, vec![("x-checksum".to_owned(), b"sha256=ok".to_vec())]);
+
+  // Forbidden RFC 9110 §6.5.1 trailer (`set-cookie`) is rejected by OutgoingBody::finish.
+  let mut forbid_req = wasi_get_request("localhost", "/forbidden");
+  forbid_req.headers.push(("x-forbid".into(), b"1".to_vec()));
+  assert!(h.handle_wasi_http_request(forbid_req).await.is_err(), "forbidden trailer set-cookie must fail finish");
+
+  // Server bridge forwards sanitized trailers into cordis_server::HttpResponseData::trailers().
+  #[cfg(feature = "bridge-server")]
+  {
+    use cordis_package_wasm::bridges::WasmHttpBridge;
+    use cordis_server::{Server, ServerConfig};
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+    let bridge = WasmHttpBridge::new(server.clone());
+    let _route = bridge.mount_wasi_http_route(&ctx, "GET", "/wasi-trailers", h.clone(), 64 * 1024).unwrap();
+    let srv_resp = server.inject(cordis_server::Request::get("/wasi-trailers")).await;
+    assert_eq!(srv_resp.status, 200);
+    let slot = srv_resp.trailers.clone();
+    let body_bytes = srv_resp.body.into_bytes().await.unwrap();
+    assert_eq!(body_bytes.as_ref(), b"hello-trailers");
+    let srv_trailers = slot.expect("server trailers slot").get().expect("populated server trailers");
+    assert_eq!(srv_trailers.get("x-checksum"), Some("sha256=ok"));
+  }
+  f.dispose().await.expect("dispose trailer-resp");
+
+  // 2. External outbound request with non-empty request trailers fails closed with HttpProtocolError.
+  let (ok_auth, ok_task) = spawn_body_counter_server("ok").await;
+  let ext_trailer_data = format!(r#"(data (i32.const 1024) "{ok_auth}") (data (i32.const 1280) "/up") (data (i32.const 1300) "x-req-tr") (data (i32.const 1320) "v1")"#);
+  let mut ext_imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
+  ext_imports.extend(["out-req-set-method", "out-req-body", "fields-append"]);
+  let ext_trailer_body = format!(
+    r#"(local $oreq i32) (local $req_body i32) (local $tr i32) (local $fut i32) (local $poll i32)
+        (local.set $oreq (call $out-req-new (call $fields-new)))
+        (drop (call $out-req-set-method (local.get $oreq) (i32.const 2) (i32.const 0) (i32.const 0)))
+        (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+        (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {})))
+        (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 3)))
+        (call $out-req-body (local.get $oreq) (i32.const 2048))
+        (local.set $req_body (i32.load (i32.const 2052)))
+        (local.set $tr (call $fields-new))
+        (call $fields-append (local.get $tr) (i32.const 1300) (i32.const 8) (i32.const 1320) (i32.const 2) (i32.const 2048))
+        (call $body-finish (local.get $req_body) (i32.const 1) (local.get $tr) (i32.const 2048))
+        (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (local.set $fut (i32.load (i32.const 2056)))
+        (local.set $poll (call $fut-sub (local.get $fut)))
+        (call $poll-block (local.get $poll))
+        (call $poll-drop (local.get $poll))
+        (call $fut-get (local.get $fut) (i32.const 2048))
+        (if (i32.eq (i32.load8_u (i32.const 2064)) (i32.const 1))
+          (then
+            (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2072)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+            (return)))
+        (call $outparam-set (local.get $out) (i32.const 0) (call $resp-new (call $fields-new)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+    ok_auth.len()
+  );
+  let ext_trailer_wasm = compile_wasi_http_component(
+    "ext-req-trailers",
+    WasiHttpWatSpec { pages: 2, bump_start: 16384, outgoing_handler: true, data: &ext_trailer_data, imports: &ext_imports, body: &ext_trailer_body, ..Default::default() },
+  );
+  let ext_loader = outbound_loader(WasmResourceLimits::default(), [format!("http://{ok_auth}")]);
+  let (f_ext, h_ext) = mount_loaded(&ctx, &ext_loader, "ext-req-trailers", ext_trailer_wasm).await.expect("mount ext-req-trailers");
+  let ext_err = h_ext.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("external outbound request with trailers must fail closed");
+  assert!(ext_err.to_string().contains("HttpProtocolError"), "expected HttpProtocolError for external request trailers, got: {ext_err}");
+  f_ext.dispose().await.expect("dispose ext-req-trailers");
+  ok_task.abort();
+}

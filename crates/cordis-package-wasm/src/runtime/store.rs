@@ -23,7 +23,7 @@ use std::sync::atomic::AtomicUsize;
 use std::{
   collections::{HashMap, HashSet},
   io,
-  net::SocketAddr,
+  net::{IpAddr, SocketAddr},
   pin::Pin,
   sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
   sync::{Arc, Mutex},
@@ -165,6 +165,10 @@ pub(super) struct HostHeapBudget {
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
 impl HostHeapBudget {
   methods! { pub(super) fn new(limit: usize) -> Self => Self { used: Arc::new(AtomicUsize::new(0)), limit: limit.max(1) }; }
+  #[inline]
+  pub(super) fn used(&self) -> usize {
+    self.used.load(Ordering::Acquire)
+  }
   fn try_reserve_raw(&self, bytes: usize) -> bool {
     bytes == 0 || self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(bytes).filter(|&n| n <= self.limit)).is_ok()
   }
@@ -235,16 +239,165 @@ impl Drop for HostHeapReservation {
     self.release_all();
   }
 }
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
+#[inline]
+pub(super) fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
+  cordis_http::is_blocked_ip_for_policy(ip, allow_loopback, block_private_ips)
+}
+#[cfg(not(any(feature = "wasi-http", feature = "bridge-http")))]
+pub(super) fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
+  match ip {
+    IpAddr::V4(v4) => {
+      if v4.is_loopback() {
+        return !allow_loopback;
+      }
+      if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_link_local() {
+        return true;
+      }
+      if block_private_ips {
+        let [a, b, _, _] = v4.octets();
+        return v4.is_private() || (a == 100 && (64..=127).contains(&b)) || a == 0;
+      }
+      false
+    }
+    IpAddr::V6(v6) => {
+      if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_blocked_ip_for_wasi_policy(IpAddr::V4(mapped), allow_loopback, block_private_ips);
+      }
+      if v6.is_loopback() {
+        return !allow_loopback;
+      }
+      if v6.is_unspecified() || v6.is_multicast() || ((v6.segments()[0] & 0xffc0) == 0xfe80) {
+        return true;
+      }
+      block_private_ips && ((v6.segments()[0] & 0xfe00) == 0xfc00)
+    }
+  }
+}
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
+#[inline]
+pub(super) fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
+  cordis_http::is_blocked_hostname_for_policy(host, allow_loopback, block_private_ips)
+}
+#[cfg(not(any(feature = "wasi-http", feature = "bridge-http")))]
+pub(super) fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
+  let trimmed = host.trim().trim_end_matches('.');
+  bail_if!(trimmed.is_empty(), true);
+  if trimmed.eq_ignore_ascii_case("localhost") || trimmed.ends_with(".localhost") || trimmed.ends_with(".LOCALHOST") {
+    return !allow_loopback;
+  }
+  block_private_ips && (trimmed.ends_with(".local") || trimmed.ends_with(".internal") || trimmed.eq_ignore_ascii_case("metadata.google.internal") || trimmed.eq_ignore_ascii_case("metadata"))
+}
+pub(super) struct WasiDnsPolicy {
+  pub(super) allow_ip_name_lookup: bool,
+  pub(super) allowed_dns_hosts: HashSet<String>,
+  pub(super) allow_loopback: bool,
+  pub(super) block_private_ips: bool,
+}
+impl WasiDnsPolicy {
+  pub(super) fn is_host_allowed(&self, host: &str) -> bool {
+    bail_if!(!self.allow_ip_name_lookup || self.allowed_dns_hosts.is_empty(), false);
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    bail_if!(trimmed.is_empty(), false);
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+      bail_if!(is_blocked_ip_for_wasi_policy(ip, self.allow_loopback, self.block_private_ips), false);
+    } else {
+      bail_if!(is_blocked_hostname_for_wasi_policy(trimmed, self.allow_loopback, self.block_private_ips), false);
+    }
+    if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) { self.allowed_dns_hosts.contains(trimmed) } else { self.allowed_dns_hosts.contains(&trimmed.to_ascii_lowercase()) }
+  }
+  #[inline]
+  pub(super) fn is_resolved_ip_allowed(&self, ip: IpAddr) -> bool {
+    !is_blocked_ip_for_wasi_policy(ip, self.allow_loopback, self.block_private_ips)
+  }
+}
+#[derive(Default)]
+pub(super) struct WasiSocketResourceTracker {
+  tcp_sockets: HashSet<u32>,
+  udp_sockets: HashSet<u32>,
+  udp_in_streams: HashSet<u32>,
+  udp_out_streams: HashSet<u32>,
+  dns_streams: HashSet<u32>,
+  active: bool,
+}
+impl WasiSocketResourceTracker {
+  #[inline]
+  pub(super) fn is_active(&self) -> bool {
+    self.active
+  }
+  #[inline]
+  pub(super) fn track_tcp(&mut self, rep: u32) {
+    self.tcp_sockets.insert(rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn untrack_tcp(&mut self, rep: u32) {
+    self.tcp_sockets.remove(&rep);
+  }
+  #[inline]
+  pub(super) fn track_udp(&mut self, rep: u32) {
+    self.udp_sockets.insert(rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn untrack_udp(&mut self, rep: u32) {
+    self.udp_sockets.remove(&rep);
+  }
+  #[inline]
+  pub(super) fn track_udp_streams(&mut self, in_rep: u32, out_rep: u32) {
+    self.udp_in_streams.insert(in_rep);
+    self.udp_out_streams.insert(out_rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn untrack_udp_in(&mut self, rep: u32) {
+    self.udp_in_streams.remove(&rep);
+  }
+  #[inline]
+  pub(super) fn untrack_udp_out(&mut self, rep: u32) {
+    self.udp_out_streams.remove(&rep);
+  }
+  #[inline]
+  pub(super) fn track_dns(&mut self, rep: u32) {
+    self.dns_streams.insert(rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn untrack_dns(&mut self, rep: u32) {
+    self.dns_streams.remove(&rep);
+  }
+  pub(super) fn reset(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
+    use wasmtime::component::Resource;
+    use wasmtime_wasi::p2::bindings::sockets;
+    for rep in self.dns_streams.drain() {
+      let _ = table.delete(Resource::<sockets::ip_name_lookup::ResolveAddressStream>::new_own(rep));
+    }
+    for rep in self.udp_in_streams.drain() {
+      let _ = table.delete(Resource::<sockets::udp::IncomingDatagramStream>::new_own(rep));
+    }
+    for rep in self.udp_out_streams.drain() {
+      let _ = table.delete(Resource::<sockets::udp::OutgoingDatagramStream>::new_own(rep));
+    }
+    for rep in self.tcp_sockets.drain() {
+      let _ = table.delete(Resource::<sockets::tcp::TcpSocket>::new_own(rep));
+    }
+    for rep in self.udp_sockets.drain() {
+      let _ = table.delete(Resource::<sockets::udp::UdpSocket>::new_own(rep));
+    }
+    self.active = false;
+  }
+}
 def_struct! {
   pub struct WasmStoreState {
     pub(super) limits: TrackingStoreLimits, pub(super) wasi_ctx: wasmtime_wasi::WasiCtx, pub(super) wasi_table: wasmtime_wasi::ResourceTable,
-    #[cfg(feature = "wasi-cloud")] pub(super) host_heap_budget: HostHeapBudget,
+    pub(super) wasi_dns_policy: WasiDnsPolicy, pub(super) has_bind_addrs: bool, pub(super) wasi_socket_resources: WasiSocketResourceTracker,
+    #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))] pub(super) host_heap_budget: HostHeapBudget,
     #[cfg(feature = "wasi-http")] pub(super) wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-http")] pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker, #[cfg(feature = "wasi-cloud")] pub(super) wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker, #[cfg(feature = "wasi-cloud")] pub(super) kv_store: Option<crate::stores::KvStore>, #[cfg(feature = "wasi-cloud")] pub(super) variables_store: Option<crate::stores::VariablesStore>, pub(super) stdout_stream: BoundedStdioStream, pub(super) stderr_stream: BoundedStdioStream, pub(super) stdio_enabled: bool, pub(super) max_stdio_line_bytes: usize, pub(super) max_stdio_buffer_bytes: usize,
     pub(super) max_payload_bytes: usize, pub(super) max_host_calls: Option<u32>, pub(super) host_call_fuel_cost: u64, pub(super) log_sink: Option<WasmLogSink>, pub(super) ctx: Context,
     pub(super) root_ctx: Context, pub(super) wire: Option<Arc<Wire>>, pub(super) inject: Inject, pub(super) caller_context: Arc<WasmRpcCallerContext>,
     pub(super) event_delivery: Arc<super::engine::LazyEventDelivery>, pub(super) observer: Option<WasmPluginObserver>, pub(super) slot_id: u64,
     pub(super) resources: Arc<PluginResourceRegistry>, pub(super) last_service: Option<(Arc<str>, Arc<WasmRpcService>)>, pub(super) service_cache: HashMap<String, Arc<WasmRpcService>>,
-    pub(super) service_cache_epoch: (u64, u64), pub(super) host_calls_used: Arc<AtomicU32>, pub(super) invocation_fuel_budget: Option<u64>, pub(super) tick_epoch: Arc<AtomicU64>,
+    pub(super) service_cache_epoch: (u64, u64), pub(super) host_calls_used: Arc<AtomicU32>, pub(super) pending_wasi_fuel: AtomicU64, pub(super) invocation_fuel_budget: Option<u64>, pub(super) tick_epoch: Arc<AtomicU64>,
     pub(super) deadline_tick: u64, pub(super) aborted: Option<Arc<AtomicBool>>, pub(super) ignore_abort: bool,
   }
 }
@@ -300,21 +453,42 @@ impl WasmStoreState {
         .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to configure WASI preopened directory {:?} -> {:?}: {e}", mount.host_path, mount.guest_path)))?;
     }
     let allowed_socket_addrs: Arc<HashSet<SocketAddr>> = Arc::new(wp.allowed_socket_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect());
-    let (allow_tcp, allow_udp) = (wp.allow_tcp, wp.allow_udp);
+    let allowed_bind_addrs: Arc<HashSet<SocketAddr>> = Arc::new(wp.allowed_bind_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect());
+    let has_bind_addrs = !allowed_bind_addrs.is_empty();
+    let (allow_tcp, allow_udp, allow_loopback, block_private_ips) = (wp.allow_tcp, wp.allow_udp, wp.allow_loopback, wp.block_private_ips);
     wb.allow_tcp(allow_tcp).allow_udp(allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup).socket_addr_check(move |addr, reason| {
-      let allowed = Arc::clone(&allowed_socket_addrs);
+      let (outbound, bind) = (Arc::clone(&allowed_socket_addrs), Arc::clone(&allowed_bind_addrs));
       Box::pin(async move {
-        if allowed.is_empty() {
-          return false;
-        }
+        let is_implicit_bind = addr.ip().is_unspecified() && addr.port() == 0;
+        let matches_bind = || !bind.is_empty() && (bind.contains(&addr) || bind.contains(&SocketAddr::new(addr.ip(), 0)));
+        let matches_outbound = || !outbound.is_empty() && outbound.contains(&addr);
         match reason {
-          SocketAddrUse::TcpBind => allow_tcp && (allowed.contains(&addr) || (addr.ip().is_unspecified() && addr.port() == 0)),
-          SocketAddrUse::TcpConnect | SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => allow_tcp && allowed.contains(&addr),
-          SocketAddrUse::UdpBind => allow_udp && (allowed.contains(&addr) || (addr.ip().is_unspecified() && addr.port() == 0)),
-          SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => allow_udp && allowed.contains(&addr),
+          SocketAddrUse::TcpConnect => allow_tcp && !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_outbound(),
+          SocketAddrUse::TcpBind => {
+            if is_implicit_bind {
+              allow_tcp && (!outbound.is_empty() || matches_bind())
+            } else {
+              allow_tcp && !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_bind()
+            }
+          }
+          SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => allow_tcp && (is_implicit_bind || !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips)) && matches_bind(),
+          SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => allow_udp && !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_outbound(),
+          SocketAddrUse::UdpBind => {
+            if is_implicit_bind {
+              allow_udp && (!outbound.is_empty() || matches_bind())
+            } else {
+              allow_udp && !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_bind()
+            }
+          }
         }
       })
     });
+    let wasi_dns_policy = WasiDnsPolicy {
+      allow_ip_name_lookup: wp.allow_ip_name_lookup,
+      allowed_dns_hosts: wp.allowed_dns_hosts.iter().map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).collect(),
+      allow_loopback,
+      block_private_ips,
+    };
     let (store_limits, invocation_fuel_budget, max_wasi_resources) = (TrackingStoreLimits::new(limits.build_store_limits()), limits.effective_init_fuel(), limits.max_wasi_resources.max(1));
     let (max_payload_bytes, max_host_calls, host_call_fuel_cost) = (limits.max_payload_bytes, limits.max_host_calls, limits.host_call_fuel_cost.unwrap_or(0));
     let mut wasi_table = wasmtime_wasi::ResourceTable::new();
@@ -338,11 +512,14 @@ impl WasmStoreState {
       limits: store_limits,
       wasi_ctx: wb.build(),
       wasi_table,
+      wasi_dns_policy,
+      has_bind_addrs,
+      wasi_socket_resources: WasiSocketResourceTracker::default(),
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),
       #[cfg(feature = "wasi-http")]
       wasi_http_tasks: wasi_http::WasiHttpTaskTracker::new(host_heap_budget.clone()),
-      #[cfg(feature = "wasi-cloud")]
+      #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
       host_heap_budget,
       #[cfg(feature = "wasi-cloud")]
       wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker::default(),
@@ -372,6 +549,7 @@ impl WasmStoreState {
       service_cache: HashMap::new(),
       resources: inst.resources,
       host_calls_used: Arc::new(AtomicU32::new(0)),
+      pending_wasi_fuel: AtomicU64::new(0),
       invocation_fuel_budget,
       tick_epoch: Arc::clone(&spec.tick_epoch),
       deadline_tick: u64::MAX,
@@ -386,14 +564,27 @@ impl WasmStoreState {
   pub(super) fn set_reapply(&mut self, reapply: bool) {
     self.caller_context.set_reapply(reapply);
   }
-  methods! { pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) => { self.host_calls_used.store(0, Ordering::Relaxed); self.invocation_fuel_budget = fuel_budget; }; }
+  methods! { pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) => { self.host_calls_used.store(0, Ordering::Relaxed); self.pending_wasi_fuel.store(0, Ordering::Relaxed); self.invocation_fuel_budget = fuel_budget; }; }
   #[inline]
   pub(super) fn charge_wasi_host_call(&self, import_name: &str) -> wasmtime::Result<()> {
     if let Some(limit) = self.max_host_calls {
       let prev = self.host_calls_used.fetch_add(1, Ordering::Relaxed);
       bail_if!(prev >= limit, Err(wasmtime::Error::msg(format!("WASM host call limit exceeded ({limit}) in {import_name}"))));
     }
+    if self.host_call_fuel_cost > 0 {
+      let prev = self.pending_wasi_fuel.fetch_add(self.host_call_fuel_cost, Ordering::Relaxed);
+      if let Some(budget) = self.invocation_fuel_budget
+        && prev.saturating_add(self.host_call_fuel_cost) > budget
+      {
+        return Err(wasmtime::Error::from(Trap::OutOfFuel));
+      }
+    }
     Ok(())
+  }
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+  #[inline]
+  pub(super) fn host_heap_used_bytes(&self) -> usize {
+    self.host_heap_budget.used()
   }
   #[cfg(feature = "wasi-http")]
   #[inline]
@@ -405,7 +596,11 @@ impl WasmStoreState {
   pub(super) fn live_wasi_cloud_handles(&self) -> usize {
     self.wasi_cloud_resources.live_handles()
   }
-  methods! { pub(super) fn reset_transient_wasi_state(&mut self) => { #[cfg(feature = "wasi-http")] self.reset_wasi_http_state(); }; }
+  pub(super) fn reset_transient_wasi_state(&mut self) {
+    #[cfg(feature = "wasi-http")]
+    self.reset_wasi_http_state();
+    when!(self.wasi_socket_resources.is_active() => self.wasi_socket_resources.reset(&mut self.wasi_table));
+  }
   methods! {
     pub fn ctx(&self) -> &Context => &self.ctx;
     pub fn inject(&self) -> &Inject => &self.inject;
@@ -595,7 +790,26 @@ impl WasmStoreState {
   }
 }
 #[inline]
+pub(super) fn reconcile_wasi_fuel(store: &mut StoreContextMut<'_, WasmStoreState>) -> wasmtime::Result<()> {
+  let pending = store.data().pending_wasi_fuel.swap(0, Ordering::Relaxed);
+  bail_if!(pending == 0, Ok(()));
+  let has_budget = store.data().invocation_fuel_budget.is_some();
+  if let Ok(remaining) = store.get_fuel() {
+    if has_budget {
+      if remaining < pending {
+        let _ = store.set_fuel(0);
+        return Err(wasmtime::Error::from(Trap::OutOfFuel));
+      }
+      store.set_fuel(remaining - pending)?;
+    } else {
+      let _ = store.set_fuel(remaining.saturating_sub(pending));
+    }
+  }
+  Ok(())
+}
+#[inline]
 pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<Result<(), String>> {
+  reconcile_wasi_fuel(store)?;
   let state = store.data();
   let next_calls = state.host_calls_used.load(Ordering::Relaxed).saturating_add(1);
   if let Some(max_calls) = state.max_host_calls

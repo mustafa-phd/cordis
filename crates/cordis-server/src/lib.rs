@@ -84,7 +84,7 @@ pub use protocol::*;
 pub use request::{Request, RouteParams, RoutePath};
 #[cfg(feature = "json")]
 pub use response::Json;
-pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Postcard, Redirect, Response, Text};
+pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Postcard, Redirect, Response, ResponseTrailers, Text};
 #[cfg(not(target_arch = "wasm32"))]
 pub use router::UrlParam;
 #[cfg(not(target_arch = "wasm32"))]

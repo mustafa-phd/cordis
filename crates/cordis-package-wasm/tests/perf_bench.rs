@@ -670,6 +670,7 @@ cordis_package_sdk::export_http_handler!(PayloadHandler);
         path_with_query: Some("/512k".into()),
         headers: Vec::new(),
         body: Box::pin(stream::empty()),
+        trailers: None,
         max_body_bytes: 2 * 1024 * 1024,
         between_bytes_timeout: None,
       };
