@@ -36,11 +36,15 @@ impl Default for RootState {
 }
 impl RootState {
   #[inline(always)]
+  fn stripe(&self, h: u64) -> &CachePadded<AtomicU64> {
+    &self.adm_stripes[((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)]
+  }
+  #[inline(always)]
   pub(super) fn adm_epochs(&self, h: u64) -> (u64, u64) {
-    (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_stripes[((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)].load(Ordering::Acquire))
+    (self.adm_struct_epoch.load(Ordering::Acquire), self.stripe(h).load(Ordering::Acquire))
   }
   pub(super) fn bump_adm_service_hashed(&self, h: u64) {
-    self.adm_stripes[((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)].fetch_add(1, Ordering::Release);
+    self.stripe(h).fetch_add(1, Ordering::Release);
   }
   pub(super) fn bump_adm_structural(&self) {
     self.adm_struct_epoch.fetch_add(1, Ordering::Release);
@@ -80,16 +84,15 @@ impl_default_new!(Context);
 impl_debug! { Context: |s, f| f.debug_struct("Context").field("fiber_id", &s.inner.fiber.id()).field("generation", &s.inner.generation).finish(); }
 
 macro_rules! ctx_fwd {
-  ($($(#[$a:meta])* $m:ident $([$($g:tt)*])? ($($p:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
-    $( $(#[$a])* pub fn $m$(<$($g)*>)?(&self $(, $p: $t)*) -> $ret { let $s = self; $body } )+
+  ($($(#[$a:meta])* $vis:vis $m:ident $([$($g:tt)*])? ($($p:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $( $(#[$a])* $vis fn $m$(<$($g)*>)?(&self $(, $p: $t)*) -> $ret { let $s = self; $body } )+
   };
 }
 impl Context {
   pub fn new() -> Self {
     let root = Arc::new(RootState::default());
     let rf = Fiber::new_root(Arc::clone(&root));
-    _ = root.root_fiber.set(Arc::downgrade(&rf.inner));
-    Self::root_with_fiber(root, rf)
+    (_ = root.root_fiber.set(Arc::downgrade(&rf.inner)), Self::root_with_fiber(root, rf)).1
   }
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
     let is_root = fiber.is_root();
@@ -97,48 +100,28 @@ impl Context {
     let (generation, scope, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
     Self { inner: Arc::new(ContextInner { root, root_fiber, fiber, is_root, generation, scope, isolate_id, isolate_named, intercepts, meta }) }
   }
-  #[inline]
-  pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
-    let mut i = (*self.inner).clone();
-    f(&mut i);
-    Self { inner: Arc::new(i) }
-  }
-  fn batch_map<T>(&self, entries: impl IntoIterator<Item = T>, mut f: impl FnMut(&mut ContextInner, T)) -> Self {
-    let mut it = entries.into_iter().peekable();
-    if it.peek().is_none() { self.clone() } else { self.map_inner(|i| it.for_each(|e| f(i, e))) }
-  }
-  #[inline]
-  pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {
-    self.map_inner(|i| {
-      i.root_fiber.get_or_insert_with(|| i.fiber.clone());
-      (i.fiber, i.generation, i.is_root) = (fiber, generation, false);
-    })
-  }
-  #[inline(always)]
-  pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) {
-    self.inner.isolate_named.get(name).copied().unwrap_or((RealmId::SHARED, 0))
-  }
-  pub fn root(&self) -> Context {
-    let rf = self.inner.root.root_fiber.get().and_then(Weak::upgrade).map(|inner| Fiber { inner }).or_else(|| self.inner.root_fiber.clone()).unwrap_or_else(|| self.inner.fiber.clone());
-    Self::root_with_fiber(Arc::clone(&self.inner.root), rf)
-  }
   ctx_fwd! {
-    #[inline(always)] realm_id(name: &str) -> RealmId => |s| s.realm_and_version(name).0;
-    #[inline(always)] fiber() -> &Fiber => |s| &s.inner.fiber;
-    #[inline(always)] generation() -> u64 => |s| s.inner.generation;
-    with_child_scope() -> Context => |s| s.map_inner(|i| i.scope = i.scope.child());
-    ptr_eq(other: &Context) -> bool => |s| Arc::ptr_eq(&s.inner, &other.inner);
-    spawn(fut: BoxFuture<'static, ()>) -> () => |s| s.inner.fiber.spawn(fut);
-    extend() -> Context => |s| s.map_inner(|_| {});
-    extend_with[T: Any + Send + Sync + 'static](key: impl AsRef<str>, value: T) -> Context => |s| s.map_inner(|i| _ = i.meta.insert(Cow::Owned(key.as_ref().to_owned()), Arc::new(value)));
-    isolate[S: Service](realm: Option<RealmId>) -> Context => |s| s.map_inner(|i| i.push_isolate(Cow::Borrowed(S::NAME), realm));
-    isolate_named(name: impl Into<String>, realm: Option<RealmId>) -> Context => |s| s.map_inner(|i| i.push_isolate(Cow::Owned(name.into()), realm));
-    intercept[S: Service](metadata: S::Metadata) -> Context => |s| s.map_inner(|i| i.push_intercept(Cow::Borrowed(S::NAME), Arc::new(metadata)));
-    effect[F: FnOnce() -> Result<EffectOutput, CoreError>](setup: F, label: Option<&str>) -> Result<Disposable, CoreError> => |s| s.fiber().effect_in_context(s, setup, label);
-    on_dispose[F: FnOnce() -> Result<(), CoreError> + Send + 'static](f: F) -> Result<Disposable, CoreError> => |s| s.fiber().effect_sync_dispose(s, f);
-    meta[T: Any + Send + Sync + 'static](key: &str) -> Option<Arc<T>> => |s| s.inner.meta.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok());
-    isolate_named_batch[I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>](entries: I) -> Context => |s| s.batch_map(entries, |i, (n, r)| i.push_isolate(Cow::Owned(n.into()), r));
-    intercept_named_batch[I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>](entries: I) -> Context => |s| s.batch_map(entries, |i, (n, v)| i.push_intercept(Cow::Owned(n.into()), v));
+    #[inline] pub(super) map_inner(f: impl FnOnce(&mut ContextInner)) -> Self => |s| { let mut i = (*s.inner).clone(); (f(&mut i), Self { inner: Arc::new(i) }).1 };
+    batch_map[T](entries: impl IntoIterator<Item = T>, f: impl FnMut(&mut ContextInner, T)) -> Self => |s| { let (mut f, mut it) = (f, entries.into_iter().peekable()); if it.peek().is_none() { s.clone() } else { s.map_inner(|i| it.for_each(|e| f(i, e))) } };
+    #[inline] pub(super) set_child_fiber(fiber: Fiber, generation: u64) -> Self => |s| s.map_inner(|i| { i.root_fiber.get_or_insert_with(|| i.fiber.clone()); (i.fiber, i.generation, i.is_root) = (fiber, generation, false); });
+    #[inline(always)] pub(super) realm_and_version(name: &str) -> (RealmId, u64) => |s| s.inner.isolate_named.get(name).copied().unwrap_or((RealmId::SHARED, 0));
+    pub root() -> Context => |s| Self::root_with_fiber(Arc::clone(&s.inner.root), s.inner.root.root_fiber.get().and_then(Weak::upgrade).map(|inner| Fiber { inner }).or_else(|| s.inner.root_fiber.clone()).unwrap_or_else(|| s.inner.fiber.clone()));
+    #[inline(always)] pub realm_id(name: &str) -> RealmId => |s| s.realm_and_version(name).0;
+    #[inline(always)] pub fiber() -> &Fiber => |s| &s.inner.fiber;
+    #[inline(always)] pub generation() -> u64 => |s| s.inner.generation;
+    pub with_child_scope() -> Context => |s| s.map_inner(|i| i.scope = i.scope.child());
+    pub ptr_eq(other: &Context) -> bool => |s| Arc::ptr_eq(&s.inner, &other.inner);
+    pub spawn(fut: BoxFuture<'static, ()>) -> () => |s| s.inner.fiber.spawn(fut);
+    pub extend() -> Context => |s| s.map_inner(|_| {});
+    pub extend_with[T: Any + Send + Sync + 'static](key: impl AsRef<str>, value: T) -> Context => |s| s.map_inner(|i| _ = i.meta.insert(Cow::Owned(key.as_ref().to_owned()), Arc::new(value)));
+    pub isolate[S: Service](realm: Option<RealmId>) -> Context => |s| s.map_inner(|i| i.push_isolate(Cow::Borrowed(S::NAME), realm));
+    pub isolate_named(name: impl Into<String>, realm: Option<RealmId>) -> Context => |s| s.map_inner(|i| i.push_isolate(Cow::Owned(name.into()), realm));
+    pub intercept[S: Service](metadata: S::Metadata) -> Context => |s| s.map_inner(|i| i.push_intercept(Cow::Borrowed(S::NAME), Arc::new(metadata)));
+    pub effect[F: FnOnce() -> Result<EffectOutput, CoreError>](setup: F, label: Option<&str>) -> Result<Disposable, CoreError> => |s| s.fiber().effect_in_context(s, setup, label);
+    pub on_dispose[F: FnOnce() -> Result<(), CoreError> + Send + 'static](f: F) -> Result<Disposable, CoreError> => |s| s.fiber().effect_sync_dispose(s, f);
+    pub meta[T: Any + Send + Sync + 'static](key: &str) -> Option<Arc<T>> => |s| s.inner.meta.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok());
+    pub isolate_named_batch[I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>](entries: I) -> Context => |s| s.batch_map(entries, |i, (n, r)| i.push_isolate(Cow::Owned(n.into()), r));
+    pub intercept_named_batch[I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>](entries: I) -> Context => |s| s.batch_map(entries, |i, (n, v)| i.push_intercept(Cow::Owned(n.into()), v));
   }
   pub async fn tick(&self) {
     self.inner.root.runtime.tick().await;
@@ -162,8 +145,6 @@ impl Context {
       vals.extend(node.value.downcast_ref::<M>().cloned());
       cur = node.parent.as_deref();
     }
-    vals.extend(leading);
-    vals.reverse();
-    f(&vals)
+    (vals.extend(leading), vals.reverse(), f(&vals)).2
   }
 }
