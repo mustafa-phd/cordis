@@ -65,16 +65,18 @@ impl RetryBudget {
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
       let (ttl_ms, now) = (self.config.ttl_ms.max(1), std::time::Instant::now());
-      let elapsed_ms = now.saturating_duration_since(self.window_start).as_millis().min(u128::from(u64::MAX)) as u64;
-      if elapsed_ms >= ttl_ms.saturating_mul(2) {
-        (self.prev_deposits, self.prev_withdrawals, self.cur_deposits, self.cur_withdrawals, self.window_start) = (0, 0, 0, 0, now);
-        0
-      } else if elapsed_ms >= ttl_ms {
-        (self.prev_deposits, self.prev_withdrawals, self.cur_deposits, self.cur_withdrawals) = (self.cur_deposits, self.cur_withdrawals, 0, 0);
-        self.window_start += Duration::from_millis(ttl_ms);
-        elapsed_ms - ttl_ms
+      let el = now.saturating_duration_since(self.window_start).as_millis().min(u128::from(u64::MAX)) as u64;
+      if el >= ttl_ms.saturating_mul(2) {
+        ((self.prev_deposits, self.prev_withdrawals, self.cur_deposits, self.cur_withdrawals, self.window_start) = (0, 0, 0, 0, now), 0).1
+      } else if el >= ttl_ms {
+        (
+          (self.prev_deposits, self.prev_withdrawals, self.cur_deposits, self.cur_withdrawals) = (self.cur_deposits, self.cur_withdrawals, 0, 0),
+          self.window_start += Duration::from_millis(ttl_ms),
+          el - ttl_ms,
+        )
+          .2
       } else {
-        elapsed_ms
+        el
       }
     }
     #[cfg(not(any(not(target_arch = "wasm32"), target_os = "wasi")))]
@@ -85,9 +87,7 @@ impl RetryBudget {
     let rem_weight = u128::from(ttl_ms.saturating_sub(self.advance()));
     let eff = |cur: u64, prev: u64| cur.saturating_add(((u128::from(prev) * rem_weight) / u128::from(ttl_ms)) as u64);
     let allowed = self.reserve_tokens.saturating_add(eff(self.cur_deposits, self.prev_deposits)) >= eff(self.cur_withdrawals, self.prev_withdrawals).saturating_add(BUDGET_SCALE);
-    if allowed {
-      self.cur_withdrawals = self.cur_withdrawals.saturating_add(BUDGET_SCALE);
-    }
+    allowed.then(|| self.cur_withdrawals = self.cur_withdrawals.saturating_add(BUDGET_SCALE));
     allowed
   }
 }
@@ -145,29 +145,17 @@ impl RetryConfig {
     self.max_delay(duration_to_ms(d))
   }
   pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    self.methods = Some(v.into_iter().map(Into::into).collect());
-    self
+    (self.methods = Some(v.into_iter().map(Into::into).collect()), self).1
   }
   pub fn status_codes(mut self, v: impl IntoIterator<Item = u16>) -> Self {
-    self.status_codes = Some(v.into_iter().collect());
-    self
+    (self.status_codes = Some(v.into_iter().collect()), self).1
   }
   pub fn classify(mut self, f: impl Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync + 'static) -> Self {
-    self.classifier = Some(RetryClassifier::new(f));
-    self
+    (self.classifier = Some(RetryClassifier::new(f)), self).1
   }
   pub fn merge(&self, ov: &Self) -> Self {
-    Self {
-      max_retries: ov.max_retries.or(self.max_retries),
-      delay: ov.delay.or(self.delay),
-      max_delay: ov.max_delay.or(self.max_delay),
-      backoff_factor: ov.backoff_factor.or(self.backoff_factor),
-      jitter: ov.jitter.or(self.jitter),
-      methods: ov.methods.as_ref().or(self.methods.as_ref()).cloned(),
-      status_codes: ov.status_codes.as_ref().or(self.status_codes.as_ref()).cloned(),
-      budget: ov.budget.or(self.budget),
-      classifier: ov.classifier.as_ref().or(self.classifier.as_ref()).cloned(),
-    }
+    macro_rules! ov { (copy: [$($f:ident),*]; clone: [$($c:ident),*]) => { Self { $($f: ov.$f.or(self.$f),)* $($c: ov.$c.as_ref().or(self.$c.as_ref()).cloned(),)* } }; }
+    ov!(copy: [max_retries, delay, max_delay, backoff_factor, jitter, budget]; clone: [methods, status_codes, classifier])
   }
 }
 
@@ -190,15 +178,7 @@ pub struct ResolvedRetryPolicy {
 static DEFAULT_RETRY_METHODS: LazyLock<HashSet<String>> = LazyLock::new(|| ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].into_iter().map(str::to_owned).collect());
 static DEFAULT_RETRY_STATUSES: LazyLock<HashSet<u16>> = LazyLock::new(|| [408, 429, 500, 502, 503, 504].into_iter().collect());
 const DEFAULT_METHOD_MASK: u8 = 0b0001_1111;
-const DEFAULT_STATUS_BITS: [u64; 10] = {
-  let (mut bits, codes, mut i) = ([0u64; 10], [408u16, 429, 500, 502, 503, 504], 0usize);
-  while i < codes.len() {
-    let c = codes[i] as usize;
-    bits[c >> 6] |= 1u64 << (c & 63);
-    i += 1;
-  }
-  bits
-};
+const DEFAULT_STATUS_BITS: [u64; 10] = [0, 0, 0, 0, 0, 0, (1 << 24) | (1 << 45), (1 << 52) | (1 << 54) | (1 << 55) | (1 << 56), 0, 0];
 
 #[inline]
 fn known_method_bit(m: &str) -> Option<u8> {
@@ -221,9 +201,9 @@ pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
     |m| {
       m.iter().fold((HashSet::with_capacity(m.len()), 0u8, false), |(mut set, mut mask, mut custom), s| {
         if let Some(bit) = known_method_bit(s) {
-          mask |= 1u8 << bit;
+          mask |= 1u8 << bit
         } else {
-          custom = true;
+          custom = true
         }
         set.insert(if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase() } else { s.clone() });
         (set, mask, custom)
@@ -235,12 +215,11 @@ pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
     |s| {
       s.iter().fold((HashSet::with_capacity(s.len()), [0u64; 10], false), |(mut set, mut bits, mut high), &code| {
         if code < 640 {
-          bits[(code >> 6) as usize] |= 1u64 << (code & 63);
+          bits[(code >> 6) as usize] |= 1u64 << (code & 63)
         } else {
-          high = true;
+          high = true
         }
-        set.insert(code);
-        (set, bits, high)
+        (set.insert(code), (set, bits, high)).1
       })
     },
   );

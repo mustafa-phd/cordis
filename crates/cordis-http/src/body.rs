@@ -48,12 +48,7 @@ pub enum CompressionEncoding {
 }
 impl CompressionEncoding {
   pub const fn as_str(self) -> &'static str {
-    match self {
-      Self::Zstd => "zstd",
-      Self::Br => "br",
-      Self::Gzip => "gzip",
-      Self::Deflate => "deflate",
-    }
+    ["zstd", "br", "gzip", "deflate"][self as usize]
   }
   pub fn parse(t: &str) -> Option<Self> {
     match t.as_bytes() {
@@ -251,7 +246,13 @@ impl Default for ResponseBody {
     Self::empty()
   }
 }
+macro_rules! body_field_accessors {
+  ($($get:ident, $set:ident => $f:ident : $t:ty),*) => {
+    $(pub fn $get(&self) -> $t { self.$f } pub fn $set(&mut self, v: $t) { self.$f = v })*
+  };
+}
 impl ResponseBody {
+  body_field_accessors!(content_length, set_declared_content_length => declared_len: Option<u64>, max_body_bytes, set_max_body_bytes => max_body_bytes: Option<usize>);
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn is_streaming(&self) -> bool {
     self.is_streaming
@@ -264,35 +265,26 @@ impl ResponseBody {
   }
   pub fn from_bytes(bytes: impl Into<Bytes>) -> Self {
     let b = bytes.into();
-    let len = b.len() as u64;
-    Self { declared_len: Some(len), ..Self::wrap(if b.is_empty() { BodyInner::Empty } else { BodyInner::Buffered(b) }) }
+    Self { declared_len: Some(b.len() as u64), ..Self::wrap(if b.is_empty() { BodyInner::Empty } else { BodyInner::Buffered(b) }) }
   }
   pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self {
-    self.max_body_bytes = max;
-    self
+    (self.max_body_bytes = max, self).1
   }
-  pub fn set_max_body_bytes(&mut self, max: Option<usize>) {
-    self.max_body_bytes = max
+  fn is_cancelled(&self) -> bool {
+    self.state.cancelled.load(Ordering::Acquire)
   }
-  pub fn set_declared_content_length(&mut self, len: Option<u64>) {
-    self.declared_len = len
-  }
-  pub fn content_length(&self) -> Option<u64> {
-    self.declared_len
-  }
-  pub fn max_body_bytes(&self) -> Option<usize> {
-    self.max_body_bytes
+  fn take_slot(&self) -> Option<BodyInner> {
+    self.state.slot.lock().ok().and_then(|mut s| s.take())
   }
   pub fn cancel(&self) {
     self.state.cancelled.store(true, Ordering::Release);
-    drop(self.state.slot.lock().ok().and_then(|mut s| s.take()));
+    drop(self.take_slot());
   }
   fn check_declared_len(&self) -> Result<(), HttpError> {
     if let (Some(max), Some(decl)) = (self.max_body_bytes, self.declared_len)
       && decl > max as u64
     {
-      self.cancel();
-      return Err(HttpError::decode_error(format!("response Content-Length ({decl}) exceeds max_body_bytes ({max})")));
+      return (self.cancel(), Err(HttpError::decode_error(format!("response Content-Length ({decl}) exceeds max_body_bytes ({max})")))).1;
     }
     Ok(())
   }
@@ -309,7 +301,7 @@ impl ResponseBody {
   }
   #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
   pub(crate) fn take_buffered(&self) -> Option<Bytes> {
-    bail_if!(self.state.cancelled.load(Ordering::Acquire), None);
+    bail_if!(self.is_cancelled(), None);
     let mut slot = self.state.slot.lock().ok()?;
     match slot.take() {
       Some(BodyInner::Buffered(b)) => Some(b),
@@ -318,28 +310,24 @@ impl ResponseBody {
     }
   }
   pub fn into_stream(&self) -> BoxByteStream {
-    bail_if!(self.state.cancelled.load(Ordering::Acquire), Box::pin(stream::empty()));
+    bail_if!(self.is_cancelled(), Box::pin(stream::empty()));
     if let Err(err) = self.check_declared_len() {
       return Box::pin(stream::once(async move { Err(err) }));
     }
     let (max, state) = (self.max_body_bytes, Arc::clone(&self.state));
-    let cancel_err = |st: &ResponseBodyState, e: HttpError| {
-      st.cancelled.store(true, Ordering::Release);
-      Err(e)
-    };
-    match self.state.slot.lock().ok().and_then(|mut s| s.take()) {
+    let cancel_err = |st: &ResponseBodyState, e: HttpError| (st.cancelled.store(true, Ordering::Release), Err(e)).1;
+    let limit_err = || HttpError::decode_error("response body exceeded max_body_bytes");
+    match self.take_slot() {
       None | Some(BodyInner::Empty) => Box::pin(stream::empty()),
       Some(BodyInner::ReadyStream(s)) => s,
-      Some(BodyInner::Buffered(c)) => {
-        Box::pin(stream::once(async move { if max.is_some_and(|m| c.len() > m) { cancel_err(&state, HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(c) } }))
-      }
+      Some(BodyInner::Buffered(c)) => Box::pin(stream::once(async move { if max.is_some_and(|m| c.len() > m) { cancel_err(&state, limit_err()) } else { Ok(c) } })),
       Some(BodyInner::Stream(inner)) => Box::pin(stream::unfold(Some((inner, state, 0usize)), move |st| async move {
         let (mut s, state, mut seen) = st?;
         bail_if!(state.cancelled.load(Ordering::Acquire), None);
         match s.next().await? {
           Ok(chunk) => {
             seen = seen.saturating_add(chunk.len());
-            if max.is_some_and(|m| seen > m) { Some((cancel_err(&state, HttpError::decode_error("response body exceeded max_body_bytes")), None)) } else { Some((Ok(chunk), Some((s, state, seen)))) }
+            if max.is_some_and(|m| seen > m) { Some((cancel_err(&state, limit_err()), None)) } else { Some((Ok(chunk), Some((s, state, seen)))) }
           }
           Err(e) => Some((cancel_err(&state, e), None)),
         }
@@ -348,13 +336,13 @@ impl ResponseBody {
   }
   pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
     self.check_declared_len()?;
-    bail_if!(self.state.cancelled.load(Ordering::Acquire), Ok(None));
+    bail_if!(self.is_cancelled(), Ok(None));
     let mut stream = self.into_stream();
     let res = stream.next().await.transpose()?;
     if res.is_some()
-      && !self.state.cancelled.load(Ordering::Acquire)
+      && !self.is_cancelled()
       && let Ok(mut s) = self.state.slot.lock()
-      && !self.state.cancelled.load(Ordering::Acquire)
+      && !self.is_cancelled()
     {
       *s = Some(BodyInner::ReadyStream(stream));
     }
@@ -370,11 +358,9 @@ impl ResponseBody {
       };
       let timed: BoxByteStream = Box::pin(stream::unfold(Some((s, Box::pin(tokio::time::sleep_until(dl)), method, url)), move |state| async move {
         let (mut s, mut sleep, m, u) = state?;
-        let next = s.next();
-        futures_util::pin_mut!(next);
-        match futures_util::future::select(next, sleep.as_mut()).await {
-          futures_util::future::Either::Left((Some(item), _)) => Some((item, Some((s, sleep, m, u)))),
-          futures_util::future::Either::Left((None, _)) => None,
+        match crate::select_either(s.next(), sleep.as_mut()).await {
+          futures_util::future::Either::Left(Some(item)) => Some((item, Some((s, sleep, m, u)))),
+          futures_util::future::Either::Left(None) => None,
           futures_util::future::Either::Right(_) => Some((Err(HttpError::timeout(&m, &u, ms)), None)),
         }
       }));
@@ -417,11 +403,12 @@ pub struct HttpResponse {
   remote_addr: Option<SocketAddr>,
 }
 macro_rules! resp_accessors {
-  (opt: [$($wf:ident => $f:ident : $t:ty),*]; preds: [$($pf:ident => $lo:literal .. $hi:literal),*]; field: [$($gf:ident -> $gt:ty),*]; body_fwd: [$($bf:ident -> $bt:ty : $bm:ident),*]) => {
+  (opt: [$($wf:ident => $f:ident : $t:ty),*]; preds: [$($pf:ident => $lo:literal .. $hi:literal),*]; field: [$($gf:ident -> $gt:ty),*]; body_fwd: [$($bf:ident -> $bt:ty : $bm:ident),*]; val: [$($vf:ident($($va:tt)*) => $vb:expr),*]) => {
     $(pub fn $wf(mut self, v: $t) -> Self { self.$f = Some(v); self })*
     $(pub fn $pf(&self) -> bool { ($lo..$hi).contains(&self.status) })*
     $(pub fn $gf(&self) -> $gt { self.$gf })*
     $(pub fn $bf(&self) -> $bt { self.body.$bm() })*
+    $(pub fn $vf(mut self, $($va)*) -> Self { $vb(&mut self); self })*
   };
 }
 impl HttpResponse {
@@ -429,7 +416,13 @@ impl HttpResponse {
     opt: [with_meta => meta: HttpRequestMeta, with_version => version: HttpVersion, with_remote_addr => remote_addr: SocketAddr];
     preds: [is_informational => 100..200, is_success => 200..300, is_redirection => 300..400, is_client_error => 400..500, is_server_error => 500..600];
     field: [version -> Option<HttpVersion>, remote_addr -> Option<SocketAddr>];
-    body_fwd: [content_length -> Option<u64>: content_length, stream -> BoxByteStream: into_stream, cancel -> (): cancel]
+    body_fwd: [content_length -> Option<u64>: content_length, stream -> BoxByteStream: into_stream, cancel -> (): cancel];
+    val: [
+      with_max_body_bytes(m: Option<usize>) => |s: &mut Self| s.body.set_max_body_bytes(m),
+      with_headers(h: HttpHeaders) => |s: &mut Self| s.headers = h,
+      with_header(k: impl AsRef<str>, v: impl Into<String>) => |s: &mut Self| s.headers.append(k, v),
+      with_url(u: impl Into<String>) => |s: &mut Self| s.url = u.into()
+    ]
   );
   fn with_body(status: u16, status_text: impl Into<String>, body: ResponseBody) -> Self {
     Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None, version: None, remote_addr: None }
@@ -443,32 +436,15 @@ impl HttpResponse {
   pub fn streaming<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: u16, t: impl Into<String>, st: S) -> Self {
     Self::with_body(s, t, ResponseBody::from_stream(st))
   }
-  pub fn with_max_body_bytes(mut self, m: Option<usize>) -> Self {
-    self.body.set_max_body_bytes(m);
-    self
-  }
-  pub fn with_headers(mut self, h: HttpHeaders) -> Self {
-    self.headers = h;
-    self
-  }
-  pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
-    self.headers.append(k, v);
-    self
-  }
-  pub fn with_url(mut self, u: impl Into<String>) -> Self {
-    self.url = u.into();
-    self
+  fn status_err(&self, with_resp: Option<Self>) -> HttpError {
+    let (m, u) = self.meta.as_ref().map_or(("GET", self.url.as_str()), |x| (x.method.as_str(), x.url.as_str()));
+    HttpError::status_error(m, u, self.status, &self.status_text, with_resp)
   }
   pub fn error_for_status(self) -> Result<Self, HttpError> {
-    bail_if!(self.is_success(), Ok(self));
-    let (m, u, st, txt) =
-      self.meta.as_ref().map_or(("GET".to_owned(), self.url.clone(), self.status, self.status_text.clone()), |x| (x.method.clone(), x.url.clone(), self.status, self.status_text.clone()));
-    Err(HttpError::status_error(m, &u, st, &txt, Some(self)))
+    if self.is_success() { Ok(self) } else { Err(self.clone().status_err(Some(self))) }
   }
   pub fn error_for_status_ref(&self) -> Result<&Self, HttpError> {
-    bail_if!(self.is_success(), Ok(self));
-    let (m, u) = self.meta.as_ref().map_or(("GET", self.url.as_str()), |x| (x.method.as_str(), x.url.as_str()));
-    Err(HttpError::status_error(m, u, self.status, &self.status_text, None))
+    if self.is_success() { Ok(self) } else { Err(self.status_err(None)) }
   }
   pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
     self.body.chunk().await
@@ -546,41 +522,35 @@ impl<B: AsRef<[u8]>> ChunkBatch<B> {
 pub fn iter_content_encoding_tokens<'a>(values: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
   values.flat_map(|v| v.split(',')).map(|s| s.trim_matches([' ', '\t'])).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("identity"))
 }
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn maybe_decompress_response(resp: HttpResponse, _: Option<usize>, _: Option<usize>) -> Result<HttpResponse, HttpError> {
+  Ok(resp)
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
-  #[cfg(target_arch = "wasm32")]
+  bail_if!(resp.headers.is_empty() || matches!(resp.status, 100..=199 | 204 | 304) || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD")), Ok(resp));
+  let Some(ce) = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING) else { return Ok(resp) };
+  bail_if!(resp.headers.get_ntex_first(&ntex::http::header::CONTENT_LENGTH).is_some_and(|v| v.trim() == "0") && !resp.headers.contains_ntex(&ntex::http::header::TRANSFER_ENCODING), Ok(resp));
+  let (mut encs, mut enc_len, mut unknown) = ([CompressionEncoding::Gzip; 4], 0usize, false);
+  for tok in iter_content_encoding_tokens(std::iter::once(ce.as_ref())) {
+    let Some(enc) = CompressionEncoding::parse(tok) else {
+      unknown = true;
+      break;
+    };
+    if enc_len < encs.len() {
+      encs[enc_len] = enc;
+    }
+    enc_len += 1;
+  }
+  drop(ce);
+  bail_if!(unknown || enc_len == 0, Ok(resp));
+  bail_if!(enc_len > encs.len(), (resp.cancel(), Err(HttpError::decode_error("too many stacked content-encoding layers"))).1);
+  #[cfg(not(feature = "compression"))]
   {
     let _ = (max_body, max_ratio);
-    Ok(resp)
+    let ce_owned = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING).map_or_else(String::new, std::borrow::Cow::into_owned);
+    (resp.cancel(), Err(HttpError::decode_error(format!("compressed response ('{ce_owned}') requires the `compression` feature")))).1
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    bail_if!(resp.headers.is_empty() || matches!(resp.status, 100..=199 | 204 | 304) || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD")), Ok(resp));
-    let Some(ce) = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING) else { return Ok(resp) };
-    bail_if!(resp.headers.get_ntex_first(&ntex::http::header::CONTENT_LENGTH).is_some_and(|v| v.trim() == "0") && !resp.headers.contains_ntex(&ntex::http::header::TRANSFER_ENCODING), Ok(resp));
-    let (mut encs, mut enc_len, mut unknown) = ([CompressionEncoding::Gzip; 4], 0usize, false);
-    for tok in iter_content_encoding_tokens(std::iter::once(ce.as_ref())) {
-      let Some(enc) = CompressionEncoding::parse(tok) else {
-        unknown = true;
-        break;
-      };
-      if enc_len < encs.len() {
-        encs[enc_len] = enc;
-      }
-      enc_len += 1;
-    }
-    drop(ce);
-    bail_if!(unknown || enc_len == 0, Ok(resp));
-    if enc_len > encs.len() {
-      return (resp.cancel(), Err(HttpError::decode_error("too many stacked content-encoding layers"))).1;
-    }
-    #[cfg(not(feature = "compression"))]
-    {
-      let _ = (max_body, max_ratio);
-      let ce_owned = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING).map_or_else(String::new, std::borrow::Cow::into_owned);
-      resp.cancel();
-      Err(HttpError::decode_error(format!("compressed response ('{ce_owned}') requires the `compression` feature")))
-    }
-    #[cfg(feature = "compression")]
-    crate::codec::wrap_response(resp, &encs[..enc_len], max_body, max_ratio)
-  }
+  #[cfg(feature = "compression")]
+  crate::codec::wrap_response(resp, &encs[..enc_len], max_body, max_ratio)
 }

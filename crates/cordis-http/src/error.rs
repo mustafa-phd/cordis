@@ -28,15 +28,7 @@ pub enum HttpErrorCode {
 }
 impl HttpErrorCode {
   pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Timeout => "TIMEOUT",
-      Self::StatusError => "STATUS_ERROR",
-      Self::NetworkError => "NETWORK_ERROR",
-      Self::ConfigError => "CONFIG_ERROR",
-      Self::DecodeError => "DECODE_ERROR",
-      Self::RedirectError => "REDIRECT_ERROR",
-      Self::Aborted => "ABORTED",
-    }
+    ["TIMEOUT", "STATUS_ERROR", "NETWORK_ERROR", "CONFIG_ERROR", "DECODE_ERROR", "REDIRECT_ERROR", "ABORTED"][self as usize]
   }
   pub fn is_retryable(self) -> bool {
     matches!(self, Self::Timeout | Self::NetworkError)
@@ -102,7 +94,6 @@ impl HttpError {
   pub(crate) fn simple(code: HttpErrorCode, msg: impl Into<String>) -> Self {
     Self::new(msg, Some(code), None, None, None, None, None)
   }
-
   pub fn timeout(method: impl Into<String>, url: &str, ms: u64) -> Self {
     let (m, c) = (method.into(), sanitize_url(url));
     Self::new(format!("HTTP request timed out after {ms}ms: {m} {c}"), Some(HttpErrorCode::Timeout), None, Some(m), Some(c), None, Some(ms))

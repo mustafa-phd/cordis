@@ -1,13 +1,11 @@
+use crate::body::RequestBody;
+use crate::error::{ConfigValidationError, HttpError};
+use crate::headers::{HeaderPatch, HttpHeaders};
+use crate::proxy::{CompiledProxy, ProxyConfig, ResolvedProxy, encode_basic_auth, parse_no_proxy_matcher};
+use crate::retry::{RetryConfig, validate_retry_config};
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::security::cached_http_rustls_client_config;
-use crate::{
-  body::RequestBody,
-  error::{ConfigValidationError, HttpError},
-  headers::{HeaderPatch, HttpHeaders},
-  proxy::{CompiledProxy, ProxyConfig, ResolvedProxy, encode_basic_auth, parse_no_proxy_matcher},
-  retry::{RetryConfig, validate_retry_config},
-  security::{ClientIdentity, HttpTlsConfig},
-};
+use crate::security::{ClientIdentity, HttpTlsConfig};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
@@ -137,16 +135,13 @@ impl HttpConfig {
     Self::default()
   }
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
-    self.base_url = Some(v.into());
-    self
+    (self.base_url = Some(v.into()), self).1
   }
   pub fn resolve(self, host: impl Into<String>, addr: SocketAddr) -> Self {
     self.resolve_to_addrs(host, [addr])
   }
   pub fn resolve_to_addrs(mut self, host: impl Into<String>, addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
-    let mut h = host.into();
-    h.make_ascii_lowercase();
-    self.resolve_overrides.insert(h, addrs.into_iter().collect());
+    self.resolve_overrides.insert(host.into().to_ascii_lowercase(), addrs.into_iter().collect());
     self
   }
   pub fn effective_pool_idle_timeout(&self) -> Duration {
@@ -171,22 +166,14 @@ impl HttpConfig {
     let Some(first) = it.next() else { return Self::default() };
     let Some(second) = it.next() else { return first.clone() };
     let (mut rest, mut n, mut spill) = ([second; 4], 1usize, Vec::new());
-    it.for_each(|c| {
-      if n < rest.len() {
-        (rest[n], n) = (c, n + 1);
-      } else {
-        spill.push(c);
-      }
-    });
+    it.for_each(|c| if n < rest.len() { (rest[n], n) = (c, n + 1) } else { spill.push(c) });
     let all = || std::iter::once(first).chain(rest[..n].iter().copied()).chain(spill.iter().copied());
     let (mut acc, mut last_base, mut last_tls, mut last_proxy, mut hdr_ops, mut hdr_srcs, mut retry) = (Self::default(), None, None, None, 0usize, 0usize, None::<RetryConfig>);
     for ov in all() {
       macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { acc.$f = Some(v); })* }; }
       for_copy_cfg_fields!(ov_copy);
       (last_base, last_tls, last_proxy) = (ov.base_url.as_ref().or(last_base), ov.tls.as_ref().or(last_tls), ov.proxy.as_ref().or(last_proxy));
-      if !ov.headers.is_empty() {
-        (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1);
-      }
+      (!ov.headers.is_empty()).then(|| (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1));
       if let Some(ref o) = ov.retry {
         retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o)));
       }
@@ -246,16 +233,13 @@ impl RequestConfig {
     self
   }
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
-    self.config.base_url = Some(v.into());
-    self
+    (self.config.base_url = Some(v.into()), self).1
   }
   pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-    self.params.push((k.into(), v.into()));
-    self
+    (self.params.push((k.into(), v.into())), self).1
   }
   pub fn body(mut self, b: impl Into<RequestBody>) -> Self {
-    self.body = b.into();
-    self
+    (self.body = b.into(), self).1
   }
   pub fn try_clone(&self) -> Option<Self> {
     Some(Self {
@@ -286,47 +270,43 @@ impl RequestConfig {
     Ok(self)
   }
 }
+fn verr(path: impl Into<String>, message: impl Into<String>) -> ConfigValidationError {
+  ConfigValidationError { path: path.into(), message: message.into() }
+}
 pub(crate) fn validate_tls(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
-  tls.validate_version_bounds().map_err(|m| ConfigValidationError { path: "tls".into(), message: m.into() })?;
+  tls.validate_version_bounds().map_err(|m| verr("tls", m))?;
   if let Some(id) = tls.client_identity() {
     let empty = match id {
       ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => c.is_empty() || k.is_empty(),
       ClientIdentity::PemBundle(b) => b.is_empty(),
       ClientIdentity::Der { cert_chain_der: c, private_key_der: k } => c.is_empty() || c.iter().any(Vec::is_empty) || k.is_empty(),
     };
-    ensure!(!empty, ConfigValidationError { path: "tls.clientIdentity".into(), message: "client identity buffers must not be empty".into() });
+    ensure!(!empty, verr("tls.clientIdentity", "client identity buffers must not be empty"));
   }
   #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-  return cached_http_rustls_client_config(tls).map(|_| ()).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() });
+  return cached_http_rustls_client_config(tls).map(|_| ()).map_err(|e| verr("tls", e.message()));
   #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
-  return Err(ConfigValidationError { path: "tls".into(), message: "TLS configuration requires the `tls` feature".into() });
+  return Err(verr("tls", "TLS configuration requires the `tls` feature"));
   #[cfg(target_arch = "wasm32")]
   Ok(())
 }
 
 pub(crate) fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(Option<Url>, Option<Arc<CompiledProxy>>), ConfigValidationError> {
-  let ve = |path: String, message: &str| ConfigValidationError { path, message: message.into() };
-  let parsed_base_url = config
-    .base_url
-    .as_deref()
-    .map(|base| Url::parse(base).ok().filter(|u| matches!(u.scheme(), "http" | "https")).ok_or_else(|| ve("base_url".into(), "must be a valid http/https URL")))
-    .transpose()?;
-  config.headers.validate_for_overlay().map_err(|(name, msg)| ve(format!("headers.{name}"), msg))?;
-  if let Some(r) = &config.retry {
-    validate_retry_config(r)?;
-  }
+  let parsed_base_url =
+    config.base_url.as_deref().map(|base| Url::parse(base).ok().filter(|u| matches!(u.scheme(), "http" | "https")).ok_or_else(|| verr("base_url", "must be a valid http/https URL"))).transpose()?;
+  config.headers.validate_for_overlay().map_err(|(name, msg)| verr(format!("headers.{name}"), msg))?;
+  config.retry.as_ref().map_or(Ok(()), validate_retry_config)?;
   for (host, addrs) in &config.resolve_overrides {
-    ensure!(!host.trim().is_empty(), ve("resolve_overrides".into(), "resolve override hostname must not be empty"));
-    ensure!(!addrs.is_empty(), ve(format!("resolve_overrides.{host}"), "resolve override address list must not be empty"));
+    ensure!(!host.trim().is_empty(), verr("resolve_overrides", "resolve override hostname must not be empty"));
+    ensure!(!addrs.is_empty(), verr(format!("resolve_overrides.{host}"), "resolve override address list must not be empty"));
   }
   let compiled_proxy = config
     .proxy
     .as_ref()
     .map(|p| {
-      let parse_p =
-        |path: &str, raw: &Option<String>| raw.as_deref().map(|s| ResolvedProxy::from_url(s).map_err(|e| ConfigValidationError { path: path.into(), message: e.message().to_owned() })).transpose();
+      let parse_p = |path: &str, raw: &Option<String>| raw.as_deref().map(|s| ResolvedProxy::from_url(s).map_err(|e| verr(path, e.message()))).transpose();
       let (http_p, https_p, all_p) = (parse_p("proxy.http_proxy", &p.http_proxy)?, parse_p("proxy.https_proxy", &p.https_proxy)?, parse_p("proxy.all_proxy", &p.all_proxy)?);
-      let no_proxy = p.no_proxy.as_deref().map(|np| parse_no_proxy_matcher(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })).transpose()?.flatten();
+      let no_proxy = p.no_proxy.as_deref().map(|np| parse_no_proxy_matcher(np).map_err(|m| verr("proxy.no_proxy", m))).transpose()?.flatten();
       Ok(Arc::new(CompiledProxy { http: http_p.or_else(|| all_p.clone()), https: https_p.or(all_p), no_proxy }))
     })
     .transpose()?;
