@@ -2,7 +2,6 @@ use crate::{error::SsrError, escape::escape_style};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, future::Future, prelude::v1::*};
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientDirective {
   Load,
@@ -23,9 +22,7 @@ impl ClientDirective {
     }
   }
 }
-
 pub(crate) type Attrs = Vec<(Cow<'static, str>, Cow<'static, str>)>;
-
 pub struct Island {
   pub name: Cow<'static, str>,
   pub props: Vec<u8>,
@@ -34,7 +31,6 @@ pub struct Island {
   pub child: Html,
   pub fallback: Option<Html>,
 }
-
 pub enum Html {
   Element(&'static str, Attrs, Vec<Html>),
   Text(Cow<'static, str>),
@@ -48,7 +44,6 @@ pub enum Html {
   BodyAttrs(Attrs),
   Empty,
 }
-
 impl Html {
   #[cold]
   #[inline(never)]
@@ -83,7 +78,6 @@ impl Html {
     }
   }
 }
-
 impl Drop for Html {
   #[inline]
   fn drop(&mut self) {
@@ -94,24 +88,13 @@ impl Drop for Html {
     }
   }
 }
-
-macro_rules! impl_from_html {
-  ($($t:ty => |$v:ident| $e:expr);* $(;)?) => {$(impl From<$t> for Html { fn from($v: $t) -> Self { $e } })*};
-}
-
-impl_from_html!(
-  &'static str => |s| Html::Text(Cow::Borrowed(s));
-  String => |s| Html::Text(Cow::Owned(s));
-  Cow<'static, str> => |s| Html::Text(s);
-  Option<Html> => |o| o.unwrap_or(Html::Empty);
-);
-
+macro_rules! impl_from_html { ($($t:ty => |$v:ident| $e:expr);* $(;)?) => {$(impl From<$t> for Html { fn from($v: $t) -> Self { $e } })*}; }
+impl_from_html!(&'static str => |s| Html::Text(Cow::Borrowed(s)); String => |s| Html::Text(Cow::Owned(s)); Cow<'static, str> => |s| Html::Text(s); Option<Html> => |o| o.unwrap_or(Html::Empty););
 impl<T: Into<Html>> From<Vec<T>> for Html {
   fn from(v: Vec<T>) -> Self {
     fragment(v)
   }
 }
-
 #[inline]
 pub fn h(tag: &'static str) -> Html {
   Html::Element(tag, Vec::new(), Vec::new())
@@ -139,15 +122,12 @@ pub fn try_suspense<E: Into<SsrError>>(fb: impl Into<Html>, c: impl Future<Outpu
 pub fn try_suspense_with_fallback<E: Into<SsrError>>(loading: impl Into<Html>, error_fallback: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
   Html::Suspense(Box::new(loading.into()), error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
 }
-/// Creates a critical blocking async boundary that resolves before HTTP status/headers commit in partially blocked streaming.
 pub fn blocking(c: impl Future<Output = Html> + Send + 'static) -> Html {
   try_blocking(async move { Ok::<Html, SsrError>(c.await) })
 }
-/// Creates a fallible critical blocking async boundary that resolves before HTTP status/headers commit in partially blocked streaming.
 pub fn try_blocking<E: Into<SsrError>>(c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
   try_blocking_with_fallback(None, c)
 }
-/// Creates a fallible critical blocking async boundary with an optional error fallback node.
 pub fn try_blocking_with_fallback<E: Into<SsrError>>(error_fallback: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
   Html::Blocking(error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
 }
@@ -179,7 +159,6 @@ pub fn html_attrs() -> Html {
 pub fn body_attrs() -> Html {
   Html::BodyAttrs(Vec::new())
 }
-
 impl Html {
   #[inline]
   pub fn attr(mut self, k: impl Into<Cow<'static, str>>, v: impl Into<Cow<'static, str>>) -> Self {
@@ -203,11 +182,8 @@ impl Html {
     self
   }
   #[inline]
-  pub fn text(mut self, s: impl Into<Cow<'static, str>>) -> Self {
-    if let Html::Element(_, _, v) | Html::Fragment(v) = &mut self {
-      v.push(Html::Text(s.into()));
-    }
-    self
+  pub fn text(self, s: impl Into<Cow<'static, str>>) -> Self {
+    self.child(Html::Text(s.into()))
   }
   pub fn module_url(mut self, url: impl Into<Cow<'static, str>>) -> Self {
     if let Html::Island(island) = &mut self {
@@ -222,7 +198,6 @@ impl Html {
     self
   }
 }
-
 pub trait IntoHtml {
   type Output;
   fn into_html(self) -> Self::Output;

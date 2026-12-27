@@ -1,5 +1,4 @@
 use std::{fmt, prelude::v1::*};
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsrError {
   Deferred(String),
@@ -20,15 +19,12 @@ impl fmt::Display for SsrError {
     }
   }
 }
-
 impl std::error::Error for SsrError {}
-
 impl From<String> for SsrError {
   fn from(m: String) -> Self {
     Self::Deferred(m)
   }
 }
-
 impl From<&str> for SsrError {
   fn from(m: &str) -> Self {
     Self::Deferred(m.to_owned())
