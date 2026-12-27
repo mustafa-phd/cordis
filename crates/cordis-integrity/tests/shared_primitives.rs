@@ -618,3 +618,43 @@ fn http_host_and_authority_validation_covers_valid_ipv6_and_malformed_cases() {
   assert_eq!(validate_authority_and_host(Some("user@example.com"), core::iter::empty::<&[u8]>()), Err("invalid HTTP authority"));
   assert_eq!(validate_authority_and_host(None, [b"bad/host".as_slice()]), Err("invalid HTTP Host header"));
 }
+
+#[test]
+fn hex_nibble_lut_and_const_fn_cover_all_256_bytes() {
+  use cordis_integrity::{HEX_NIBBLE_LUT, hex_nibble};
+
+  const ZERO: Option<u8> = hex_nibble(b'0');
+  const LOWER_F: Option<u8> = hex_nibble(b'f');
+  const UPPER_A: Option<u8> = hex_nibble(b'A');
+  const INVALID: Option<u8> = hex_nibble(b'g');
+  assert_eq!((ZERO, LOWER_F, UPPER_A, INVALID), (Some(0), Some(15), Some(10), None));
+
+  for b in 0u8..=255 {
+    let expected = match b {
+      b'0'..=b'9' => Some(b - b'0'),
+      b'a'..=b'f' => Some(b - b'a' + 10),
+      b'A'..=b'F' => Some(b - b'A' + 10),
+      _ => None,
+    };
+    assert_eq!(HEX_NIBBLE_LUT[b as usize], expected.unwrap_or(0xFF), "HEX_NIBBLE_LUT mismatch at byte 0x{b:02x}");
+    assert_eq!(hex_nibble(b), expected, "hex_nibble mismatch at byte 0x{b:02x}");
+  }
+}
+
+#[test]
+fn http_field_val_lut_matches_rfc9110_for_all_256_bytes() {
+  use cordis_integrity::{HTTP_FIELD_VAL_LUT, is_valid_http_field_value_bytes};
+
+  for b in 0u8..=255 {
+    let expected = b == b'\t' || (b >= 0x20 && b != 0x7F);
+    assert_eq!(HTTP_FIELD_VAL_LUT[b as usize] != 0, expected, "HTTP_FIELD_VAL_LUT mismatch at byte 0x{b:02x}");
+    assert_eq!(is_valid_http_field_value_bytes(&[b]), expected, "is_valid_http_field_value_bytes mismatch at byte 0x{b:02x}");
+  }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn current_unix_secs_returns_plausible_timestamp_on_native() {
+  let now = cordis_integrity::current_unix_secs("test_at").expect("native system clock should be available");
+  assert!(now > 1_700_000_000, "unexpected unix timestamp: {now}");
+}
