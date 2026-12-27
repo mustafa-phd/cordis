@@ -2452,14 +2452,18 @@ fn tls_version_bounds_validation_digest_cache_isolation_and_postcard() {
   assert_eq!(max12.digest(), HttpTlsConfig::new().with_max_tls_version(TlsVersion::Tls12).digest());
   assert_eq!(min13.clone().with_min_tls_version(None).digest(), d_base);
 
-  // Validation rejects inverted bounds and require_pq_kex + max_tls_version(Tls12) on all targets
+  // Validation rejects inverted bounds and require_pq_kex + Tls12 min/max bounds on all targets
   let inverted = HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls13).with_max_tls_version(TlsVersion::Tls12);
   let pq_tls12 = HttpTlsConfig::new().with_require_pq_kex(true).with_max_tls_version(TlsVersion::Tls12);
+  let pq_min_tls12 = HttpTlsConfig::new().with_require_pq_kex(true).with_min_tls_version(TlsVersion::Tls12);
+  let pq_min12_max13 = HttpTlsConfig::new().with_require_pq_kex(true).with_min_tls_version(TlsVersion::Tls12).with_max_tls_version(TlsVersion::Tls13);
   let pq_tls12_bounded = HttpTlsConfig::new().with_require_pq_kex(true).with_min_tls_version(TlsVersion::Tls12).with_max_tls_version(TlsVersion::Tls12);
-  for bad in [&inverted, &pq_tls12, &pq_tls12_bounded] {
+  for bad in [&inverted, &pq_tls12, &pq_min_tls12, &pq_min12_max13, &pq_tls12_bounded] {
     let err = validate_http_config(&HttpConfig::new().with_tls(bad.clone())).unwrap_err();
     assert_eq!(err.path, "tls");
   }
+  assert!(validate_http_config(&HttpConfig::new().with_tls(pq_min_tls12.clone())).unwrap_err().message.contains("min_tls_version Tls12"));
+  assert!(validate_http_config(&HttpConfig::new().with_tls(pq_tls12.clone())).unwrap_err().message.contains("max_tls_version Tls12"));
 
   // Postcard round-trip serialization
   for v in [TlsVersion::Tls12, TlsVersion::Tls13] {
@@ -2485,13 +2489,15 @@ fn tls_version_bounds_validation_digest_cache_isolation_and_postcard() {
       &both,
       &HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls12).with_max_tls_version(TlsVersion::Tls12),
       &HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls13).with_max_tls_version(TlsVersion::Tls13),
+      &HttpTlsConfig::new().with_require_pq_kex(true),
       &HttpTlsConfig::new().with_require_pq_kex(true).with_min_tls_version(TlsVersion::Tls13),
+      &HttpTlsConfig::new().with_require_pq_kex(true).with_max_tls_version(TlsVersion::Tls13),
     ] {
       validate_http_config(&HttpConfig::new().with_tls(ok.clone())).unwrap();
     }
 
     // Direct rustls builder and cache reject invalid bounds with ConfigError
-    for bad in [&inverted, &pq_tls12, &pq_tls12_bounded] {
+    for bad in [&inverted, &pq_tls12, &pq_min_tls12, &pq_min12_max13, &pq_tls12_bounded] {
       assert_eq!(build_rustls_client_config(bad, vec![b"http/1.1".to_vec()]).unwrap_err().code(), Some(HttpErrorCode::ConfigError));
       assert_eq!(cached_http_rustls_client_config(bad).unwrap_err().code(), Some(HttpErrorCode::ConfigError));
     }

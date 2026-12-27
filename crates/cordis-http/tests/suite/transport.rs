@@ -1711,6 +1711,7 @@ fn tls_unit_pq_digest_cache_validation_and_mtls_redaction() {
   let (hybrid, strict) = (pq_crypto_provider(false), pq_crypto_provider(true));
   assert!(hybrid.kx_groups[0].name() == NamedGroup::X25519MLKEM768 && hybrid.kx_groups.len() > 1);
   assert!(strict.kx_groups.len() == 1 && strict.kx_groups[0].name() == NamedGroup::X25519MLKEM768);
+  assert!(!strict.cipher_suites.is_empty() && strict.cipher_suites.iter().all(|cs| matches!(cs, rustls::SupportedCipherSuite::Tls13(_))));
   assert!(Arc::ptr_eq(&pq_crypto_provider(false), &hybrid) && Arc::ptr_eq(&pq_crypto_provider(true), &strict) && !Arc::ptr_eq(&hybrid, &strict));
 
   // Default config & postcard roundtrip
@@ -3152,4 +3153,16 @@ http_test!(tls_version_bounds_enforce_negotiated_protocol_and_reject_mismatches,
   let err_12_on_13 = http_12.request(&format!("https://localhost:{}/v", srv_13.port()), req().timeout(3_000)).await.unwrap_err();
   assert_ne!(err_12_on_13.code(), Some(HttpErrorCode::ConfigError));
   ctx_12.fiber().dispose().await.unwrap();
+
+  // Default-bound require_pq_kex client enforces TLS 1.3 and rejects TLS 1.2-only server
+  let tls_pq_default = test_tls_config().with_require_pq_kex(true);
+  assert_eq!((tls_pq_default.min_tls_version(), tls_pq_default.max_tls_version()), (None, None));
+  let (p_pq_13, _, _) = probe_tls_handshake(srv_13.port(), build_rustls_client_config(&tls_pq_default, vec![b"http/1.1".to_vec()]).unwrap()).await;
+  assert_eq!(p_pq_13, Some(ProtocolVersion::TLSv1_3));
+  let (ctx_pq, http_pq) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).tls(tls_pq_default));
+  assert_eq!(req_text(&http_pq, &format!("https://localhost:{}/v", srv_13.port()), req()).await, "TLSv1.3");
+  assert_eq!(req_text(&http_pq, &format!("https://localhost:{}/v", srv_dual.port()), req()).await, "TLSv1.3");
+  let err_pq_on_12 = http_pq.request(&format!("https://localhost:{}/v", srv_12.port()), req().timeout(3_000)).await.unwrap_err();
+  assert_ne!(err_pq_on_12.code(), Some(HttpErrorCode::ConfigError));
+  ctx_pq.fiber().dispose().await.unwrap();
 });
