@@ -86,6 +86,8 @@ struct RenderOptionsRaw {
   max_output_bytes: Option<std::num::NonZeroUsize>,
   max_suspense_boundaries: Option<std::num::NonZeroUsize>,
   emit_link_headers: Option<bool>,
+  bootstrap_scripts: Option<Vec<String>>,
+  bootstrap_modules: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -148,6 +150,12 @@ impl From<TemplateConfigRaw> for TemplateConfig {
         o.max_suspense_boundaries = Some(v.get());
       }
       o.emit_link_headers = ro.emit_link_headers.unwrap_or(o.emit_link_headers);
+      if let Some(scripts) = ro.bootstrap_scripts {
+        o.bootstrap_scripts = scripts;
+      }
+      if let Some(modules) = ro.bootstrap_modules {
+        o.bootstrap_modules = modules;
+      }
     }
     cfg
   }
@@ -156,7 +164,12 @@ impl From<TemplateConfigRaw> for TemplateConfig {
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let (u1, u0, en) = (|| SchemaType::integer_range(Some(1), None), || SchemaType::integer_range(Some(0), None), |vs: &[&str]| SchemaType::one_of(vs.iter().copied()));
+    let (u1, u0, en, sa) = (
+      || SchemaType::integer_range(Some(1), None),
+      || SchemaType::integer_range(Some(0), None),
+      |vs: &[&str]| SchemaType::one_of(vs.iter().copied()),
+      || SchemaType::array(SchemaType::string()).build(),
+    );
     let ro = [
       ("nonce_policy", en(&["per_request", "per-request", "perrequest", "disabled", "none"]), "CSP nonce policy for rendered responses"),
       ("error_mode", en(&["fallback", "strict"]), "Error handling mode for template rendering"),
@@ -166,6 +179,8 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("max_output_bytes", u1(), "Maximum rendered HTML output size in bytes"),
       ("max_suspense_boundaries", u1(), "Maximum suspense boundaries per render"),
       ("emit_link_headers", SchemaType::Boolean, "Emit HTTP Link preload headers for rendered assets"),
+      ("bootstrap_scripts", sa(), "Classic bootstrap script URLs injected before </body>"),
+      ("bootstrap_modules", sa(), "ES module bootstrap script URLs injected before </body>"),
     ]
     .into_iter()
     .fold(SchemaType::object(), |b, (k, ty, d)| b.field(k, ty, false).with_description(d))
@@ -238,6 +253,10 @@ pub struct TemplateRequest {
 pub struct TemplateResponse {
   pub digest: Blake3Hash,
   pub html: String,
+  #[serde(default)]
+  pub nonce: Option<String>,
+  #[serde(default)]
+  pub link_headers: Vec<String>,
 }
 
 pub struct TemplateService {
@@ -405,11 +424,14 @@ impl TemplateService {
     let _ = acquire_permit;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
       let mut html = self.eval_entry_with_limits(entry, props, self.limits, cancel)?;
+      let (mut nonce, mut link_headers) = (None, Vec::new());
       if has_bootstrap(&self.render_options) {
         let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
         html = render_raw_via_ssr_sync(html, &opts)?;
+        nonce = opts.nonce;
+        link_headers = opts.response.headers().into_iter().filter_map(|(k, v)| k.eq_ignore_ascii_case("link").then_some(v)).collect();
       }
-      Ok(TemplateResponse { digest: entry.parts().0.hash, html })
+      Ok(TemplateResponse { digest: entry.parts().0.hash, html, nonce, link_headers })
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {

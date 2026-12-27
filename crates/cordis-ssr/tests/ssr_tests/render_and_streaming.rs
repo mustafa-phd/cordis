@@ -529,7 +529,11 @@ fn render_options_for_request_and_csp_nonce_isolation() {
 
   #[cfg(target_arch = "wasm32")]
   {
-    assert!(matches!(RenderOptions::default().try_for_request(), Err(SsrError::Deferred(_))));
+    let (wa, wb) = (RenderOptions::default().try_for_request().expect("wasm32 PerRequest a"), RenderOptions::default().try_for_request().expect("wasm32 PerRequest b"));
+    let (na, nb) = (wa.nonce.as_deref().expect("wa nonce"), wb.nonce.as_deref().expect("wb nonce"));
+    check_nonce(na);
+    check_nonce(nb);
+    assert_ne!(na, nb);
     let d = disabled_base.try_for_request().expect("wasm32 Disabled must succeed");
     assert!(d.nonce.is_none() && !d.response.is_sealed() && d.response.status().is_none() && d.response.headers().is_empty());
   }
@@ -5538,4 +5542,128 @@ async fn bootstrap_scripts_nonce_policy_security_escaping_and_byte_limits() {
     let mut s = render_stream_with_options(body_doc([h("p").text("ok")]), limit_opts.clone().with_streaming_mode(mode));
     assert!(matches!(s.next().await, Some(Err(SsrError::Limit(_)))), "{mode:?} must enforce max_output_bytes");
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn formatted_closing_tail_splits_scripts_and_ooo_suspense_across_whitespace_case_and_chunks() {
+  let long_ws = format!("</body>{}</html>{}", " ".repeat(40), "\n".repeat(32));
+  let boot_opts = no_nonce_opts().with_bootstrap_scripts(["/app.js"]).with_bootstrap_modules(["/mod.mjs"]);
+  let expected_boot = r#"<script src="/app.js" async></script><script type="module" src="/mod.mjs" async></script>"#;
+
+  // 1. Buffered bootstrap scripts on formatted multi-line, spaced, uppercase, and >64B closing tails.
+  for tail in ["</body>\n</html>\n", "</body \t>\r\n</html >  ", "</BODY>\n</HTML>", "</Body >\n  </Html\t>\r\n", long_ws.as_str()] {
+    let doc_html = format!("<!DOCTYPE html>\n<html>\n<head></head>\n<body>\n  <p>hi</p>\n{tail}");
+    let out = render_to_string_with_options(raw(doc_html), &boot_opts).await.expect("formatted buffered bootstrap");
+    assert!(out.ends_with(&format!("{expected_boot}{tail}")), "tail {tail:?}: out={out:?}");
+  }
+
+  // 2. Buffered island runtime injection on formatted closing tail.
+  let island_tail = "</BODY >\n</HTML>\n";
+  let island_doc = fragment([raw("<!DOCTYPE html><html><head></head><body>"), island("Counter", vec![1, 2], Some(ClientDirective::Load), h("button").text("0")), raw("  "), raw(island_tail)]);
+  let island_out = render_to_string_with_options(island_doc, &no_nonce_opts()).await.expect("formatted island");
+  assert!(island_out.ends_with(island_tail), "island tail must be preserved verbatim: {island_out:?}");
+  let tail_pos = island_out.len() - island_tail.len();
+  let script_pos = island_out.rfind("</script>").expect("island runtime script");
+  assert!(script_pos < tail_pos, "island script must precede closing body/html: {island_out:?}");
+
+  // 3. Malformed closing tags and fragments lacking </body> or </html> keep append-at-end behavior.
+  for non_match in ["<html><body><p>x</p></body></html extra>", "<html><body><p>x</p></body x></html>", "<html><body><p>x</p></body>", "<html><body><p>x</p></html>", "<div>fragment only</div>"] {
+    let out = render_to_string_with_options(raw(non_match), &boot_opts).await.expect("non-match render");
+    assert_eq!(out, format!("{non_match}{expected_boot}"), "non_match {non_match:?}");
+  }
+
+  // 4. Out-of-order Suspense streaming (BodyOutput::Single) preserves formatted tails verbatim.
+  for tail in ["</body>\n</html>\n", "</body >\r\n</html \t> ", "</BODY></HTML>"] {
+    let node = fragment([raw("<!DOCTYPE html><html><head></head><body>"), suspense(h("span").text("loading"), async { h("p").text("resolved") }), raw(tail)]);
+    let chunks: Vec<String> = render_stream_with_options(node, boot_opts.clone()).map(|r| r.expect("ooo chunk")).collect().await;
+    let joined = chunks.concat();
+    assert!(joined.ends_with(tail), "ooo single tail {tail:?}: {joined:?}");
+    let body_close_idx = joined.len() - tail.len();
+    assert!(joined[..body_close_idx].contains("<template id=\"cordis-c-0\""), "template must precede tail: {joined:?}");
+    assert!(joined[..body_close_idx].contains(expected_boot), "bootstrap must precede tail: {joined:?}");
+  }
+
+  // 5. Out-of-order Suspense streaming (BodyOutput::Chunks) with closing tail in final chunk AND spanning adjacent chunks.
+  let run_chunks_case = |label: &'static str, node: Html, expected_tail: &'static str| {
+    let opts = boot_opts.clone();
+    async move {
+      let prepared = prepare_stream_with_options(node, opts).await.expect("prepare ooo chunks");
+      let chunks: Vec<String> = prepared.into_stream().map(|r| r.expect("ooo chunks")).collect().await;
+      let joined = chunks.concat();
+      assert!(joined.ends_with(expected_tail), "{label}: expected tail {expected_tail:?} in {joined:?}");
+      let tail_start = joined.len() - expected_tail.len();
+      assert!(joined[..tail_start].contains("<template id=\"cordis-c-") && joined[..tail_start].contains("<p>done</p></template>"), "{label}: template must precede tail: {joined:?}");
+      assert!(joined[..tail_start].contains(expected_boot), "{label}: bootstrap must precede tail: {joined:?}");
+      assert_eq!(joined.to_ascii_lowercase().matches("</body").count(), 1, "{label}: duplicate </body> in {joined:?}");
+      assert_eq!(joined.to_ascii_lowercase().matches("</html").count(), 1, "{label}: duplicate </html> in {joined:?}");
+      joined.len()
+    }
+  };
+  let len1 = run_chunks_case(
+    "tail in last chunk",
+    fragment([raw("<!DOCTYPE html><html><head></head><body>"), blocking(async { h("div").text("blk") }), suspense(h("span").text("fb"), async { h("p").text("done") }), raw("\n</body>\n</html>\n")]),
+    "</body>\n</html>\n",
+  )
+  .await;
+  let len2 = run_chunks_case(
+    "body and html in separate chunks",
+    fragment([
+      raw("<!DOCTYPE html><html><head></head><body>"),
+      blocking(async { h("div").text("b1") }),
+      suspense(h("span").text("fb"), async { h("p").text("done") }),
+      raw("</BODY >\n"),
+      blocking(async { raw("  </HTML>\n") }),
+    ]),
+    "</BODY >\n  </HTML>\n",
+  )
+  .await;
+  let _len3 = run_chunks_case(
+    "closing body tag split mid-tag across chunks",
+    fragment([
+      raw("<!DOCTYPE html><html><head></head><body>"),
+      suspense(h("span").text("fb"), async { h("p").text("done") }),
+      blocking(async { raw("</bo") }),
+      blocking(async { raw("dy>\r\n</html>") }),
+    ]),
+    "</body>\r\n</html>",
+  )
+  .await;
+  assert!(len1 > 0 && len2 > 0);
+}
+
+#[test]
+fn nonce_generator_option_and_cross_target_try_for_request() {
+  let n1 = cordis_ssr::try_generate_csp_nonce().expect("nonce 1");
+  let n2 = cordis_ssr::try_generate_csp_nonce().expect("nonce 2");
+  assert_eq!(n1.len(), 22);
+  assert_eq!(n2.len(), 22);
+  assert_ne!(n1, n2);
+
+  let counter = Arc::new(AtomicUsize::new(0));
+  let c = Arc::clone(&counter);
+  let opts = RenderOptions::new().with_nonce_generator(move || {
+    let id = c.fetch_add(1, Ordering::SeqCst);
+    Ok(format!("customNonce_{id:04}"))
+  });
+  assert!(format!("{opts:?}").contains("nonce_generator: Some(\"<fn>\")"));
+  let r1 = opts.try_for_request().expect("custom r1");
+  let r2 = opts.try_for_request().expect("custom r2");
+  assert_eq!(r1.nonce.as_deref(), Some("customNonce_0000"));
+  assert_eq!(r2.nonce.as_deref(), Some("customNonce_0001"));
+
+  // Disabled policy skips custom generator and sets nonce = None.
+  let disabled = opts.clone().with_nonce_policy(NoncePolicy::Disabled);
+  let calls_before = counter.load(Ordering::SeqCst);
+  let rd = disabled.try_for_request().expect("disabled");
+  assert_eq!(rd.nonce, None);
+  assert_eq!(counter.load(Ordering::SeqCst), calls_before);
+
+  // Empty, invalid, or failing custom generator must fail closed.
+  for bad in ["", "bad nonce!", "abc;def"] {
+    let bad_opts = RenderOptions::new().with_nonce_generator(move || Ok(bad.to_owned()));
+    assert!(matches!(bad_opts.try_for_request(), Err(SsrError::Deferred(_))), "must reject {bad:?}");
+  }
+  let err_opts = RenderOptions::new().with_nonce_generator(|| Err(SsrError::Deferred("rng offline".into())));
+  assert!(matches!(err_opts.try_for_request(), Err(SsrError::Deferred(ref m)) if m.contains("rng offline")));
 }

@@ -491,7 +491,7 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
   let cfg = parse(json!({
     "max_fuel": 50_000, "max_depth": 16, "max_loop_iterations": 1_000, "max_allocations": 2_048,
     "max_artifacts": 128, "max_source_bytes": 65_536, "max_scoped_per_shard": 32, "max_concurrent_renders": 8, "render_permit_timeout_ms": 0, "auto_detect_bots": false,
-    "render_options": { "nonce_policy": "disabled", "error_mode": "strict", "streaming_mode": "in_order", "boundary_timeout_ms": 250, "render_timeout_ms": 1_500, "max_output_bytes": 1_048_576, "max_suspense_boundaries": 16, "emit_link_headers": true }
+    "render_options": { "nonce_policy": "disabled", "error_mode": "strict", "streaming_mode": "in_order", "boundary_timeout_ms": 250, "render_timeout_ms": 1_500, "max_output_bytes": 1_048_576, "max_suspense_boundaries": 16, "emit_link_headers": true, "bootstrap_scripts": ["/assets/runtime.js", "/assets/app.js"], "bootstrap_modules": ["/assets/entry.mjs"] }
   }));
   let r = &cfg.render_options;
   assert_eq!(
@@ -505,8 +505,13 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
     (r.nonce_policy, r.error_mode, r.streaming_mode, r.boundary_timeout, r.render_timeout, r.max_output_bytes, r.max_suspense_boundaries, r.emit_link_headers),
     (NoncePolicy::Disabled, ErrorMode::Strict, StreamingMode::InOrder, Some(Duration::from_millis(250)), Some(Duration::from_millis(1_500)), Some(1_048_576), Some(16), true)
   );
-  let z = parse(json!({ "render_permit_timeout_ms": 0, "render_options": { "boundary_timeout_ms": 0, "render_timeout_ms": 0, "emit_link_headers": false } }));
+  assert_eq!(r.bootstrap_scripts, vec!["/assets/runtime.js".to_owned(), "/assets/app.js".to_owned()]);
+  assert_eq!(r.bootstrap_modules, vec!["/assets/entry.mjs".to_owned()]);
+  let z = parse(
+    json!({ "render_permit_timeout_ms": 0, "render_options": { "boundary_timeout_ms": 0, "render_timeout_ms": 0, "emit_link_headers": false, "bootstrap_scripts": [], "bootstrap_modules": [] } }),
+  );
   assert_eq!((z.render_options.boundary_timeout, z.render_options.render_timeout, z.render_options.emit_link_headers), (None, None, false));
+  assert!(z.render_options.bootstrap_scripts.is_empty() && z.render_options.bootstrap_modules.is_empty());
   for (k, v, ok) in
     [("nonce_policy", "per_request", true), ("nonce_policy", "per-request", true), ("nonce_policy", "perrequest", true), ("nonce_policy", "disabled", false), ("nonce_policy", "none", false)]
   {
@@ -527,6 +532,10 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
   assert_rejects(json!({ "render_options": { "unknown_render_opt": true } }), "unknown_render_opt", fld_n);
   assert_rejects(json!({ "auto_detect_bots": "yes" }), "auto_detect_bots", fld_n);
   assert_rejects(json!({ "render_options": { "emit_link_headers": "yes" } }), "emit_link_headers", fld_n);
+  for f in ["bootstrap_scripts", "bootstrap_modules"] {
+    assert_rejects(json!({ "render_options": { f: "/app.js" } }), f, fld_n);
+    assert_rejects(json!({ "render_options": { f: [123] } }), f, fld_n);
+  }
   ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard", "max_concurrent_renders"]
     .into_iter()
     .for_each(|f| assert_rejects(json!({ f: 0 }), f, nz_n));
@@ -2338,4 +2347,99 @@ async fn mounted_http_routes_validate_bootstrap_and_emit_scripts_and_link_header
     assert_eq!((st_buf, st_str), (500, 500), "expected 500 fail-closed for {bad_url}");
     bctx.fiber().dispose().await.unwrap();
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn buffered_template_response_preserves_nonce_link_headers_and_serde_compat() {
+  use cordis_core::CallableService;
+  use cordis_ssr::NoncePolicy;
+  use cordis_template::{TEMPLATE_SERVICE_NAME, TemplateResponse};
+  use serde_json::json;
+
+  // 1. Declaratively deserialize TemplateConfig with bootstrap_scripts and bootstrap_modules.
+  let cfg: TemplateConfig = serde_json::from_value(json!({
+    "render_options": {
+      "nonce_policy": "per_request",
+      "emit_link_headers": true,
+      "bootstrap_scripts": ["/assets/app.js", "/assets/app.js"],
+      "bootstrap_modules": ["/assets/mod.mjs"]
+    }
+  }))
+  .expect("declarative TemplateConfig with bootstrap fields");
+
+  let root = cordis_core::Context::new();
+  let svc = Arc::new(TemplateService::with_config(cfg));
+  let _prov = root.provide(Arc::clone(&svc)).unwrap();
+  let scoped = root.get_named::<TemplateService>(TEMPLATE_SERVICE_NAME).expect("scoped TemplateService");
+
+  let formatted_tpl = "<!DOCTYPE html>\n<html>\n<head></head>\n<body>\n  <p>Hello {name}</p>\n</body>\n</html>\n";
+  svc.register_template("page.cordis", formatted_tpl).unwrap();
+  let p = props([("name", TemplateValue::String("Cordis".into()))]);
+  let expected_links = vec!["</assets/app.js>; rel=preload; as=script".to_owned(), "</assets/mod.mjs>; rel=modulepreload".to_owned()];
+
+  let verify_resp = |label: &str, resp: &TemplateResponse| -> String {
+    let nonce = resp.nonce.clone().unwrap_or_else(|| panic!("{label}: expected non-empty CSP nonce"));
+    assert_eq!(nonce.len(), 22, "{label}: nonce length");
+    let exp_script = format!(r#"<script nonce="{nonce}" src="/assets/app.js" async></script>"#);
+    let exp_mod = format!(r#"<script nonce="{nonce}" type="module" src="/assets/mod.mjs" async></script>"#);
+    assert!(resp.html.contains(&exp_script) && resp.html.contains(&exp_mod), "{label}: missing nonce-bearing scripts in {}", resp.html);
+    assert!(resp.html.ends_with(&format!("{exp_script}{exp_mod}</body>\n</html>\n")), "{label}: scripts must precede formatted closing tail: {}", resp.html);
+    assert_eq!(resp.link_headers, expected_links, "{label}: link_headers");
+    nonce
+  };
+
+  let r_render = svc.render("page.cordis", &p).unwrap();
+  let r_cancel = svc.render_with_cancel("page.cordis", &p, None).unwrap();
+  let r_call = TemplateService::call_with_cancel(&scoped, TemplateRequest { path: "page.cordis".into(), props: p.clone() }, None).unwrap();
+  let permit = svc.try_acquire_render_permit().unwrap();
+  let r_permit = TemplateService::call_with_permit_and_cancel(&scoped, TemplateRequest { path: "page.cordis".into(), props: p.clone() }, permit, None).unwrap();
+  let r_invoke = svc.invoke(&scoped, TemplateRequest { path: "page.cordis".into(), props: p.clone() }).unwrap();
+
+  let n1 = verify_resp("render", &r_render);
+  let n2 = verify_resp("render_with_cancel", &r_cancel);
+  let n3 = verify_resp("call_with_cancel", &r_call);
+  let n4 = verify_resp("call_with_permit_and_cancel", &r_permit);
+  let n5 = verify_resp("CallableService::invoke", &r_invoke);
+  let unique: std::collections::HashSet<&str> = [n1.as_str(), n2.as_str(), n3.as_str(), n4.as_str(), n5.as_str()].into_iter().collect();
+  assert_eq!(unique.len(), 5, "per-request nonces must rotate across buffered entry points");
+
+  // 2. serde_json round-trip, legacy JSON (without nonce/link_headers) deserialization, and postcard round-trip.
+  let json_val = serde_json::to_value(&r_render).unwrap();
+  let roundtrip_json: TemplateResponse = serde_json::from_value(json_val).unwrap();
+  assert_eq!(roundtrip_json, r_render);
+
+  let legacy_json = json!({ "digest": r_render.digest, "html": "<p>legacy</p>" });
+  let legacy: TemplateResponse = serde_json::from_value(legacy_json).unwrap();
+  assert_eq!(legacy.digest, r_render.digest);
+  assert_eq!(legacy.html, "<p>legacy</p>");
+  assert_eq!(legacy.nonce, None);
+  assert!(legacy.link_headers.is_empty());
+
+  let encoded = cordis_integrity::encode_postcard(&r_render).unwrap();
+  let decoded: TemplateResponse = cordis_integrity::decode_postcard(&encoded).unwrap();
+  assert_eq!(decoded, r_render);
+
+  // 3. emit_link_headers = false preserves nonce and omits link_headers.
+  let no_link_svc =
+    TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_emit_link_headers(false).with_bootstrap_scripts(["/assets/app.js"]), ..Default::default() });
+  no_link_svc.register_template("p.cordis", "<p>x</p>").unwrap();
+  let r_nolink = no_link_svc.render("p.cordis", &HashMap::new()).unwrap();
+  assert!(r_nolink.nonce.is_some());
+  assert!(r_nolink.link_headers.is_empty());
+
+  // 4. NoncePolicy::Disabled returns nonce = None while still returning link_headers.
+  let disabled_svc =
+    TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_bootstrap_scripts(["/assets/app.js"]), ..Default::default() });
+  disabled_svc.register_template("p.cordis", "<p>x</p>").unwrap();
+  let r_disabled = disabled_svc.render("p.cordis", &HashMap::new()).unwrap();
+  assert_eq!(r_disabled.nonce, None);
+  assert_eq!(r_disabled.link_headers, vec!["</assets/app.js>; rel=preload; as=script".to_owned()]);
+
+  // 5. Without bootstrap scripts, nonce is None and link_headers is empty.
+  let plain_svc = TemplateService::new();
+  plain_svc.register_template("p.cordis", "<p>plain</p>").unwrap();
+  let r_plain = plain_svc.render("p.cordis", &HashMap::new()).unwrap();
+  assert_eq!(r_plain.nonce, None);
+  assert!(r_plain.link_headers.is_empty());
 }
