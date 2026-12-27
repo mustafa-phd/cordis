@@ -1,5 +1,7 @@
 //! `#![no_std]` + `alloc` canonical HTTP and filesystem wire DTOs shared across host and WASM crates.
 
+use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard_bounded};
+use crate::http::{is_valid_http_header_value, validate_http_headers};
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -7,12 +9,8 @@ use alloc::vec::Vec;
 use core::str::Utf8Error;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard_bounded};
-use crate::http::{is_valid_http_header_value, validate_http_headers};
-
 pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
 pub const DEFAULT_MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
-
 macro_rules! impl_envelope_postcard {
   ($ty:ty) => {
     impl $ty {
@@ -34,7 +32,6 @@ macro_rules! impl_envelope_postcard {
     }
   };
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpRequestEnvelope {
   pub method: String,
@@ -45,7 +42,6 @@ pub struct HttpRequestEnvelope {
   pub params: BTreeMap<String, String>,
   pub body: Vec<u8>,
 }
-
 impl HttpRequestEnvelope {
   pub fn header(&self, name: &str) -> Option<&str> {
     self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
@@ -74,7 +70,6 @@ impl HttpRequestEnvelope {
   }
 }
 impl_envelope_postcard!(HttpRequestEnvelope);
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpResponseEnvelope {
   pub status: u16,
@@ -82,7 +77,6 @@ pub struct HttpResponseEnvelope {
   pub headers: Vec<(String, String)>,
   pub body: Vec<u8>,
 }
-
 impl HttpResponseEnvelope {
   fn with_ct(status: u16, ct: &str, body: Vec<u8>) -> Self {
     Self { status, status_text: String::new(), headers: vec![("content-type".to_string(), ct.to_string())], body }
@@ -143,14 +137,11 @@ impl HttpResponseEnvelope {
   }
   #[inline]
   pub fn validate_headers(&self) -> Result<(), &'static str> {
-    if !is_valid_http_header_value(&self.status_text) {
-      return Err("invalid HTTP status text");
-    }
+    is_valid_http_header_value(&self.status_text).then_some(()).ok_or("invalid HTTP status text")?;
     validate_http_headers(&self.headers)
   }
 }
 impl_envelope_postcard!(HttpResponseEnvelope);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryType {
@@ -159,7 +150,6 @@ pub enum EntryType {
   Symlink,
   Other,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stats {
   pub entry_type: EntryType,
@@ -172,7 +162,6 @@ pub struct Stats {
   pub dev: Option<u64>,
   pub version: Option<String>,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirEntry {
   pub name: String,
