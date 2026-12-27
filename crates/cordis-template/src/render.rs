@@ -2,7 +2,6 @@ use std::{
   borrow::Cow,
   cell::RefCell,
   collections::HashMap,
-  fmt::Write as _,
   path::Path,
   pin::Pin,
   sync::{
@@ -28,7 +27,7 @@ use crate::{
   },
   ir::{
     AsyncSlotProducer, BlockBatch, CompiledTemplate, ComponentExec, ComponentLibrary, ComponentSlot, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, FastPropArg,
-    GuardedTarget, HostRegistry, OpRange, SanitizedAttrKind, VmLimits, WriteCtx,
+    GuardedTarget, HostRegistry, OpRange, SanitizedAttrKind, StrSpan, VmLimits, WriteCtx,
   },
 };
 
@@ -119,19 +118,8 @@ impl RenderContext {
     components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>, resolved_plan: Option<Arc<ResolvedPlan>>,
   ) -> Self {
     let base_components = (scoped_components.is_some() || resolved_plan.is_some()).then(|| Arc::clone(&components));
-    Self {
-      components,
-      hosts,
-      limits,
-      options,
-      max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
-      async_slots: HashMap::new(),
-      slot_resolver: None,
-      scoped_components,
-      resolved_plan,
-      base_components,
-      cancel: None,
-    }
+    let (max_component_depth, async_slots, slot_resolver, cancel) = (DEFAULT_MAX_COMPONENT_DEPTH, HashMap::new(), None, None);
+    Self { components, hosts, limits, options, max_component_depth, async_slots, slot_resolver, scoped_components, resolved_plan, base_components, cancel }
   }
 }
 
@@ -160,12 +148,6 @@ impl SegBuf {
   fn is_empty(&self) -> bool {
     self.segs.is_empty() && self.buf.is_empty()
   }
-  fn push_seg(&mut self, seg: Seg) {
-    if !self.buf.is_empty() {
-      self.segs.push(Seg::Ready(std::mem::take(&mut self.buf)));
-    }
-    self.segs.push(seg);
-  }
   fn approx_len(&self) -> usize {
     self.segs.iter().fold(self.buf.len(), |a, s| match s {
       Seg::Ready(t) => a.saturating_add(t.len()),
@@ -187,23 +169,24 @@ impl SegBuf {
       return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
     }
     budget.charge_alloc(1usize.saturating_add(fb.as_deref().map_or(0, Self::approx_len)), SourceSpan::default())?;
-    self.push_seg(Seg::Pending(fb, source));
+    if !self.buf.is_empty() {
+      self.segs.push(Seg::Ready(std::mem::take(&mut self.buf)));
+    }
+    self.segs.push(Seg::Pending(fb, source));
     Ok(())
   }
   fn append_from(&mut self, src: &Self, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
-    for seg in &src.segs {
+    for seg in src.segs.iter().chain((!src.buf.is_empty()).then_some(&Seg::Ready(String::new()))) {
       match seg {
-        Seg::Ready(s) if !s.is_empty() => {
-          budget.charge_alloc(s.len(), SourceSpan::default())?;
-          self.buf.push_str(s);
+        Seg::Ready(s) => {
+          let s = if s.is_empty() { src.buf.as_str() } else { s.as_str() };
+          if !s.is_empty() {
+            budget.charge_alloc(s.len(), SourceSpan::default())?;
+            self.buf.push_str(s);
+          }
         }
         Seg::Pending(fb, p) => self.push_pending(budget, allow_async, fb.clone(), p.clone())?,
-        Seg::Ready(_) => {}
       }
-    }
-    if !src.buf.is_empty() {
-      budget.charge_alloc(src.buf.len(), SourceSpan::default())?;
-      self.buf.push_str(&src.buf);
     }
     Ok(())
   }
@@ -231,34 +214,32 @@ fn write_escaped_fast<const ATTR: bool, const QUOTE: bool>(s: &str, precharged: 
   if !QUOTE && s.is_empty() {
     return Ok(());
   }
+  let esc = if ATTR { write_escaped_attr } else { write_escaped_text };
   if s.len().saturating_mul(6).saturating_add(usize::from(QUOTE) * 2) <= budget.remaining_alloc().saturating_add(precharged) {
     let before = buf.len();
     if QUOTE {
-      buf.push('"');
+      buf.push('"')
     }
-    (if ATTR { write_escaped_attr } else { write_escaped_text })(s, buf);
+    esc(s, buf);
     if QUOTE {
-      buf.push('"');
+      buf.push('"')
     }
     budget.sub_alloc_sat((buf.len() - before).saturating_sub(precharged));
     return Ok(());
   }
   let q = if QUOTE { "\"" } else { "" };
-  write_escaped_slow((q, q), s, precharged, budget, (prog, span), buf, if ATTR { write_escaped_attr } else { write_escaped_text })
+  write_escaped_slow((q, q), s, precharged, budget, (prog, span), buf, esc)
 }
 
 #[inline(never)]
 fn write_sanitized_visit(s: &str, kind: SanitizedAttrKind, precharged: usize, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String) -> Result<(), TemplateError> {
+  let before = buf.len();
   if s.len().saturating_mul(6) <= budget.remaining_alloc().saturating_add(precharged) {
-    let before = buf.len();
-    let _ = kind.visit(s, &mut |seg| {
-      write_escaped_attr(seg, buf);
-      Ok::<(), std::convert::Infallible>(())
-    });
+    kind.write_escaped(s, buf);
     budget.sub_alloc_sat((buf.len() - before).saturating_sub(precharged));
     return Ok(());
   }
-  let (before, mut credit) = (buf.len(), precharged);
+  let mut credit = precharged;
   kind
     .visit(s, &mut |seg| {
       let seg_start = buf.len();
@@ -281,6 +262,7 @@ fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, 
   write_sanitized_visit(s, kind, precharged, budget, prog, span, buf)
 }
 
+#[inline]
 fn write_str_ctx(s: &str, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String, ctx: WriteCtx, precharged: usize) -> Result<(), TemplateError> {
   match ctx {
     Some(EscapeContext::Text) => write_escaped_fast::<false, false>(s, precharged, budget, prog, span, buf),
@@ -315,11 +297,7 @@ fn write_raw_charged(s: &str, quote: bool, budget: &mut VmBudget, prog: &ExecPro
   Ok(())
 }
 
-#[inline(always)]
-fn write_bool(b: bool, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String, ctx: WriteCtx) -> Result<(), TemplateError> {
-  write_raw_charged(if b { "true" } else { "false" }, ctx == Some(EscapeContext::AttrUnquoted), budget, prog, span, buf)
-}
-
+#[inline]
 fn write_null(budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String, ctx: WriteCtx) -> Result<(), TemplateError> {
   if ctx == Some(EscapeContext::AttrUnquoted) { write_raw_charged("\"\"", false, budget, prog, span, buf) } else { Ok(()) }
 }
@@ -351,13 +329,12 @@ fn write_guarded_str(pq_quote: (&str, char), s: &str, precharged: usize, budget:
 #[inline(never)]
 fn format_slow_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<(String, usize), TemplateError> {
   if matches!(v, TemplateValue::Float(_)) {
-    let mut tmp = String::new();
-    let _ = write!(&mut tmp, "{v}");
-    Ok((tmp, 0))
+    Ok((format!("{v}"), 0))
   } else {
-    let s = format_compound_value(v, budget, sp)?;
-    let len = s.len();
-    Ok((s, len))
+    format_compound_value(v, budget, sp).map(|s| {
+      let len = s.len();
+      (s, len)
+    })
   }
 }
 
@@ -368,20 +345,22 @@ fn write_val_slow(w: WriteCtx, v: &TemplateValue, budget: &mut VmBudget, prog: &
   write_str_ctx(&s, budget, prog, span, buf, w, pre)
 }
 
+#[inline]
 fn write_val(w: WriteCtx, v: &TemplateValue, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String) -> Result<(), TemplateError> {
   match v {
     TemplateValue::String(s) => write_str_ctx(s, budget, prog, span, buf, w, 0),
     TemplateValue::Int(n) => write_i64(*n, budget, prog, span, buf, w),
     TemplateValue::Null => write_null(budget, prog, span, buf, w),
-    TemplateValue::Bool(b) => write_bool(*b, budget, prog, span, buf, w),
+    TemplateValue::Bool(b) => write_raw_charged(if *b { "true" } else { "false" }, w == Some(EscapeContext::AttrUnquoted), budget, prog, span, buf),
     other => write_val_slow(w, other, budget, prog, span, buf),
   }
 }
 
+#[inline]
 fn write_fast_val(w: WriteCtx, v: &FastVal<'_, '_>, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String) -> Result<(), TemplateError> {
   match v {
     FastVal::Null => write_null(budget, prog, span, buf, w),
-    FastVal::Bool(b) => write_bool(*b, budget, prog, span, buf, w),
+    FastVal::Bool(b) => write_raw_charged(if *b { "true" } else { "false" }, w == Some(EscapeContext::AttrUnquoted), budget, prog, span, buf),
     FastVal::Int(n) => write_i64(*n, budget, prog, span, buf, w),
     FastVal::Float(f) => write_val_slow(w, &TemplateValue::Float(*f), budget, prog, span, buf),
     FastVal::Str(s) => write_str_ctx(s, budget, prog, span, buf, w, 0),
@@ -393,7 +372,7 @@ fn write_guarded_fast(pq: &str, quote: char, v: &FastVal<'_, '_>, budget: &mut V
   if let Some(s) = v.as_str() {
     return write_guarded_str((pq, quote), s, 0, budget, prog, span, buf);
   }
-  let mut num = [0u8; 21];
+  let (sp, mut num) = (prog.span(span), [0u8; 21]);
   let scalar = match *v {
     FastVal::Null => return Ok(()),
     FastVal::Bool(b) => {
@@ -404,17 +383,17 @@ fn write_guarded_fast(pq: &str, quote: char, v: &FastVal<'_, '_>, budget: &mut V
       }
     }
     FastVal::Int(n) => fmt_i64_buf(&mut num, n),
-    FastVal::Float(f) => {
-      let (s, pre) = format_slow_val(&TemplateValue::Float(f), budget, prog.span(span))?;
-      return write_guarded_str((pq, quote), &s, pre, budget, prog, span, buf);
-    }
     _ => {
-      let Some(tv) = v.as_tv() else { return Ok(()) };
-      let (s, pre) = format_slow_val(tv, budget, prog.span(span))?;
+      let (s, pre) = match *v {
+        FastVal::Float(f) => format_slow_val(&TemplateValue::Float(f), budget, sp)?,
+        _ => match v.as_tv() {
+          Some(tv) => format_slow_val(tv, budget, sp)?,
+          None => return Ok(()),
+        },
+      };
       return write_guarded_str((pq, quote), &s, pre, budget, prog, span, buf);
     }
   };
-  let sp = prog.span(span);
   budget.charge_fuel(1, sp)?;
   budget.charge_alloc(pq.len().saturating_add(scalar.len()).saturating_add(quote.len_utf8()), sp)?;
   buf.push_str(pq);
@@ -449,10 +428,12 @@ struct SlotScope<'a> {
   parent: EvalFrame<'a>,
 }
 impl<'a> SlotScope<'a> {
-  fn find(&self, outlet_idx: u32, key: &str) -> Option<(usize, &'a ComponentSlot)> {
+  #[inline(always)]
+  fn find_lazy<'k>(&self, outlet_idx: u32, key: impl FnOnce() -> &'k str) -> Option<(usize, &'a ComponentSlot)> {
     let idx = if let Some(&mapped) = self.slot_map.and_then(|m| m.get(outlet_idx as usize)) {
       (mapped != u16::MAX).then_some(mapped as usize)?
     } else {
+      let key = key();
       self.slots.iter().position(|s| s.0.1 as usize == key.len() && self.prog.pool_str(s.0) == key)?
     };
     Some((idx, &self.slots[idx]))
@@ -476,23 +457,15 @@ pub(crate) struct EvalCtx<'a> {
 impl<'a> EvalCtx<'a> {
   pub(crate) fn from_render_context(c: &'a RenderContext) -> Self {
     let over = c.base_components.as_ref().is_some_and(|b| !Arc::ptr_eq(b, &c.components));
-    Self {
-      components: &c.components,
-      hosts: &c.hosts,
-      limits: c.limits,
-      max_component_depth: c.max_component_depth,
-      max_output_bytes: c.options.max_output_bytes,
-      async_slots: Some(&c.async_slots),
-      slot_resolver: c.slot_resolver.as_ref().filter(|r| r.has_providers()),
-      scoped_components: c.scoped_components.as_deref(),
-      resolved_plan: (!over).then_some(c.resolved_plan.as_deref()).flatten(),
-      components_overridden: over,
-      cancel: c.cancel.as_ref(),
-    }
+    let (components, hosts, limits, max_component_depth, max_output_bytes) = (&*c.components, &*c.hosts, c.limits, c.max_component_depth, c.options.max_output_bytes);
+    let (async_slots, slot_resolver, scoped_components) = (Some(&c.async_slots), c.slot_resolver.as_ref().filter(|r| r.has_providers()), c.scoped_components.as_deref());
+    let (resolved_plan, components_overridden, cancel) = ((!over).then_some(c.resolved_plan.as_deref()).flatten(), over, c.cancel.as_ref());
+    Self { components, hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel }
   }
 }
 
 const COMP_CACHE_SIZE: usize = 32;
+#[inline]
 fn comp_cache_slot(prog_ptr: *const ExecProgram, call_idx: u32) -> usize {
   let h = (prog_ptr as usize).wrapping_mul(0x9e37_79b9) ^ (call_idx as usize).wrapping_mul(0x517c_c1b7);
   ((h >> 6) ^ h) & (COMP_CACHE_SIZE - 1)
@@ -506,7 +479,7 @@ struct ChildTarget<'a>(&'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, 
 
 struct Eval<'b, 'a> {
   budget: &'b mut VmBudget,
-  ctx: EvalCtx<'a>,
+  ctx: &'b EvalCtx<'a>,
   root_path: Option<&'a Path>,
   depth: usize,
   op_depth: usize,
@@ -516,6 +489,7 @@ struct Eval<'b, 'a> {
   comp_cache: Option<Box<[Option<CachedCall<'a>>; COMP_CACHE_SIZE]>>,
 }
 impl<'a> Eval<'_, 'a> {
+  #[inline(always)]
   fn with_op_depth<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
     if self.op_depth >= self.ctx.limits.max_depth {
       return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.ctx.limits.max_depth }, sp));
@@ -525,6 +499,7 @@ impl<'a> Eval<'_, 'a> {
     self.op_depth -= 1;
     r
   }
+  #[inline]
   fn exec_maybe_batched(&mut self, range: OpRange, extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let total_fuel = extra_fuel + u64::from(batch.static_fuel);
     if batch.straight_line && !self.raw_attr_mode && self.budget.try_commit_batch(total_fuel, batch.static_bytes as usize, usize::from(batch.max_depth)) {
@@ -541,7 +516,7 @@ impl<'a> Eval<'_, 'a> {
     tmp.segs.clear();
     let (prev_async, prev_raw) = (std::mem::replace(&mut self.allow_async, allow_async), std::mem::replace(&mut self.raw_attr_mode, raw_attr));
     self.depth += usize::from(bump_depth);
-    let r = self.with_op_depth(sp, |e| e.exec_range(range, frame, &mut tmp));
+    let r = self.with_op_depth(sp, |e| e.exec_ops(frame.prog.ops_slice(range), frame, &mut tmp));
     (self.depth, self.allow_async, self.raw_attr_mode) = (self.depth - usize::from(bump_depth), prev_async, prev_raw);
     r.map(|()| tmp)
   }
@@ -557,6 +532,12 @@ impl<'a> Eval<'_, 'a> {
   }
   #[inline(always)]
   fn eval_child(&mut self, t: ChildTarget<'_>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut SegBuf) -> Result<(), TemplateError> {
+    if t.1.root_batch.straight_line && t.1.max_slots == 0 && t.1.fm_bindings.is_empty() && t.0.prop_schema.is_empty() && !self.raw_attr_mode && self.depth < self.ctx.max_component_depth {
+      self.budget.check_cancelled(SourceSpan::default())?;
+      if self.budget.try_commit_batch(1 + u64::from(t.1.root_batch.static_fuel), t.1.root_batch.static_bytes as usize, usize::from(t.1.root_batch.max_depth)) {
+        return exec_straight_line(t.1.ops_slice(t.1.root_range), t.1, &EvalEnv::with_table(props, None, &[]), self.ctx.hosts, self.budget, &mut out.buf);
+      }
+    }
     self.depth += 1;
     let res = self.eval_tpl(t.0, t.1, t.2, t.3, props, slots, out);
     self.depth -= 1;
@@ -577,8 +558,8 @@ impl<'a> Eval<'_, 'a> {
         return exec_straight_line(prog.ops_slice(prog.root_range), prog, &env, self.ctx.hosts, self.budget, &mut out.buf);
       }
     }
-    let scope = FrameScope(cur_path, (plan_node.is_none() && !tpl.imports.is_empty()).then(|| self.ctx.scoped_components.zip(cur_path).and_then(|(sc, p)| sc.scope_map(p))).flatten());
     self.budget.charge_fuel(1, SourceSpan::default())?;
+    let scope = FrameScope(cur_path, (plan_node.is_none() && !tpl.imports.is_empty()).then(|| self.ctx.scoped_components.zip(cur_path).and_then(|(sc, p)| sc.scope_map(p))).flatten());
     if prog.max_slots == 0 && prog.fm_bindings.is_empty() {
       let env = EvalEnv::with_table(props, prop_schema, &[]);
       return self.exec_ops(prog.ops_slice(prog.root_range), EvalFrame { prog, scope, plan_node, env: &env, slots }, out);
@@ -644,23 +625,23 @@ impl<'a> Eval<'_, 'a> {
       Ok(())
     })
   }
-  fn exec_range(&mut self, range: OpRange, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
-    self.exec_ops(frame.prog.ops_slice(range), frame, out)
-  }
   fn exec_ops(&mut self, ops: &[ExecOp], frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let EvalFrame { prog, env, slots, .. } = frame;
     let (slot_slice, hosts) = (env.slot_table_slice(), self.ctx.hosts);
     for &op in ops {
       match op {
-        ExecOp::StaticHtml(_) | ExecOp::WriteRef { .. } | ExecOp::WriteLocalAddInt { .. } | ExecOp::WriteLocalFieldTernary(_) | ExecOp::WriteExpr { .. } => {
-          exec_leaf_op::<false>(op, prog, env, slot_slice, hosts, self.budget, &mut out.buf, self.raw_attr_mode)?
-        }
         ExecOp::GuardedAttr(idx) if let (pq_sp, quote, GuardedTarget::Parts(parts), span) = prog.guarded[idx as usize] => {
           self.budget.charge_fuel(1, SourceSpan::default())?;
           let pq = prog.pool_str(pq_sp);
           self.with_buffered_str(parts, frame, out, prog.span(span), |e, combined, dst| write_guarded_str((pq, quote), combined, combined.len(), e.budget, prog, span, &mut dst.buf))?;
         }
-        ExecOp::GuardedAttr(_) => exec_leaf_op::<false>(op, prog, env, slot_slice, hosts, self.budget, &mut out.buf, self.raw_attr_mode)?,
+        ExecOp::StaticHtml(_) | ExecOp::WriteRef { .. } | ExecOp::WriteLocalAddInt { .. } | ExecOp::WriteLocalFieldTernary(_) | ExecOp::WriteExpr { .. } | ExecOp::GuardedAttr(_) => {
+          exec_leaf_op::<false>(op, prog, env, slot_slice, hosts, self.budget, &mut out.buf, self.raw_attr_mode)?
+        }
+        ExecOp::BatchRun(idx) => {
+          let (range, batch) = prog.batches[idx as usize];
+          self.exec_maybe_batched(range, 0, batch, frame, out)?;
+        }
         ExecOp::SanitizedAttr(idx) => {
           self.budget.charge_fuel(1, SourceSpan::default())?;
           let (kind, parts, span) = prog.sanitized[idx as usize];
@@ -677,7 +658,7 @@ impl<'a> Eval<'_, 'a> {
               break;
             }
           }
-          self.with_op_depth(target.0, |e| e.exec_range(target.1, frame, out))?;
+          self.with_op_depth(target.0, |e| e.exec_ops(prog.ops_slice(target.1), frame, out))?;
         }
         ExecOp::Loop(idx) => {
           self.budget.charge_fuel(1, SourceSpan::default())?;
@@ -690,11 +671,33 @@ impl<'a> Eval<'_, 'a> {
             FastVal::Null => &[],
             o => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot iterate over {}", o.type_name())), sp)),
           };
-          if slice.is_empty() { self.with_op_depth(sp, |e| e.exec_range(else_range, frame, out))? } else { self.run_loop_slice(idx, sp, slice, frame, out)? }
+          if slice.is_empty() { self.with_op_depth(sp, |e| e.exec_ops(prog.ops_slice(else_range), frame, out))? } else { self.run_loop_slice(idx, sp, slice, frame, out)? }
         }
         ExecOp::SlotOutlet(idx) => {
           self.budget.charge_fuel(1, SourceSpan::default())?;
-          self.exec_slot_outlet(idx, frame, slots, out)?;
+          if let Some(slot_scope) = slots
+            && let Some((slot_idx, slot_info)) = slot_scope.find_lazy(idx, || prog.slots[idx as usize].0.map_or(DEFAULT_SLOT, |n| prog.pool_str(n)))
+          {
+            if slot_scope.states.is_empty() {
+              let (seg_idx, before) = (out.segs.len(), out.buf.len());
+              if slot_info.2.straight_line
+                && !self.raw_attr_mode
+                && self.op_depth < self.ctx.limits.max_depth
+                && self.budget.try_commit_batch(u64::from(slot_info.2.static_fuel), slot_info.2.static_bytes as usize, usize::from(slot_info.2.max_depth))
+              {
+                exec_straight_line(slot_scope.parent.prog.ops_slice(slot_info.1), slot_scope.parent.prog, slot_scope.parent.env, hosts, self.budget, &mut out.buf)?;
+              } else {
+                self.with_op_depth(SourceSpan::default(), |e| e.exec_maybe_batched(slot_info.1, 0, slot_info.2, slot_scope.parent, out))?;
+              }
+              if out.segs.len() == seg_idx && out.buf.len() == before {
+                self.exec_slot_fallback(idx, frame, out)?;
+              }
+            } else {
+              self.exec_slot_buffered(idx, slot_idx, slot_info, frame, slot_scope, out)?;
+            }
+          } else {
+            self.exec_slot_fallback(idx, frame, out)?;
+          }
         }
         ExecOp::ComponentCall(idx) => {
           self.budget.charge_fuel(1, SourceSpan::default())?;
@@ -708,71 +711,63 @@ impl<'a> Eval<'_, 'a> {
     if fallback.0 >= fallback.1 || !self.allow_async || self.depth >= self.ctx.max_component_depth {
       return Ok(None);
     }
-    if let [ExecOp::StaticHtml(span)] = frame.prog.ops_slice(fallback) {
-      return self.with_op_depth(SourceSpan::default(), |e| {
-        e.budget.charge_fuel(1, SourceSpan::default())?;
-        (span.1 > 0).then(|| e.budget.charge_alloc(span.1 as usize, SourceSpan::default()).map(|()| Arc::new(SegBuf { buf: frame.prog.pool_str(*span).to_owned(), segs: Vec::new() }))).transpose()
-      });
+    if let [ExecOp::StaticHtml(sp)] = frame.prog.ops_slice(fallback) {
+      self.budget.charge_fuel(1, SourceSpan::default())?;
+      if sp.1 == 0 {
+        return Ok(None);
+      }
+      self.budget.charge_alloc(sp.1 as usize, SourceSpan::default())?;
+      return Ok(Some(Arc::new(SegBuf { buf: frame.prog.pool_str(*sp).to_owned(), segs: Vec::new() })));
     }
     let tmp = self.eval_buffered(fallback, frame, SourceSpan::default(), false, true, true)?;
     Ok((!tmp.is_empty()).then(|| Arc::new(tmp)))
   }
-  fn exec_slot_outlet(&mut self, idx: u32, frame: EvalFrame<'_>, slots: Option<&SlotScope<'_>>, out: &mut SegBuf) -> Result<(), TemplateError> {
-    let (name, fallback) = frame.prog.slots[idx as usize];
-    let (key, mut handled) = (name.map_or(DEFAULT_SLOT, |n| frame.prog.pool_str(n)), false);
-    if let Some(slot_scope) = slots
-      && let Some((slot_idx, slot_info)) = slot_scope.find(idx, key)
-    {
-      if let Some(state_cell) = slot_scope.states.get(slot_idx) {
-        let state = state_cell.borrow();
-        match &*state {
-          SlotState::Unrendered => {
-            drop(state);
-            let (seg_idx, start_pos) = (out.segs.len(), out.buf.len());
-            self.with_op_depth(SourceSpan::default(), |e| e.exec_maybe_batched(slot_info.1, 0, slot_info.2, slot_scope.parent, out))?;
-            *state_cell.borrow_mut() = if out.segs.len() == seg_idx && out.buf.len() == start_pos {
-              SlotState::Empty
-            } else {
-              handled = true;
-              if out.segs.len() == seg_idx {
-                SlotState::Buffered(Box::new(SegBuf { buf: out.buf[start_pos..].to_owned(), segs: Vec::new() }))
-              } else {
-                let first = match &out.segs[seg_idx] {
-                  Seg::Ready(s) if s.len() > start_pos => Some(Seg::Ready(s[start_pos..].to_owned())),
-                  _ => None,
-                };
-                SlotState::Buffered(Box::new(SegBuf { buf: out.buf.clone(), segs: first.into_iter().chain(out.segs[seg_idx + 1..].iter().cloned()).collect() }))
-              }
-            };
-          }
-          SlotState::Empty => {}
-          SlotState::Buffered(buf) => {
-            handled = true;
-            out.append_from(buf, self.budget, self.allow_async)?;
-          }
-        }
-      } else {
-        let before = (out.segs.len(), out.buf.len());
+  #[inline(never)]
+  fn exec_slot_buffered(&mut self, idx: u32, slot_idx: usize, slot_info: &ComponentSlot, frame: EvalFrame<'_>, slot_scope: &SlotScope<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
+    let cell = &slot_scope.states[slot_idx];
+    let state = cell.borrow();
+    let handled = match &*state {
+      SlotState::Buffered(buf) => (out.append_from(buf, self.budget, self.allow_async)?, true).1,
+      SlotState::Empty => false,
+      SlotState::Unrendered => {
+        drop(state);
+        let (seg_idx, start_pos) = (out.segs.len(), out.buf.len());
         self.with_op_depth(SourceSpan::default(), |e| e.exec_maybe_batched(slot_info.1, 0, slot_info.2, slot_scope.parent, out))?;
-        handled = (out.segs.len(), out.buf.len()) != before;
+        let produced = out.segs.len() != seg_idx || out.buf.len() != start_pos;
+        *cell.borrow_mut() = if !produced {
+          SlotState::Empty
+        } else if out.segs.len() == seg_idx {
+          SlotState::Buffered(Box::new(SegBuf { buf: out.buf[start_pos..].to_owned(), segs: Vec::new() }))
+        } else {
+          let first = matches!(&out.segs[seg_idx], Seg::Ready(s) if s.len() > start_pos).then(|| Seg::Ready(out.segs[seg_idx].as_str().unwrap_or("")[start_pos..].to_owned()));
+          SlotState::Buffered(Box::new(SegBuf { buf: out.buf.clone(), segs: first.into_iter().chain(out.segs[seg_idx + 1..].iter().cloned()).collect() }))
+        };
+        produced
       }
-    }
+    };
     if !handled {
-      let pending = self
-        .ctx
-        .async_slots
-        .and_then(|m| m.get(key))
-        .map(|p| PendingSource::AsyncSlot(Arc::clone(p)))
-        .or_else(|| name.map(|n| frame.prog.pool_str(n)).and_then(|s| self.ctx.slot_resolver.filter(|r| r.has_provider_for(s)).map(|r| PendingSource::Resolver(r.clone(), Arc::<str>::from(s)))));
-      if let Some(src) = pending {
-        let fb = self.eval_async_fallback(fallback, frame)?;
-        out.push_pending(self.budget, self.allow_async, fb, src)?;
-      } else if fallback.0 < fallback.1 {
-        self.depth += 1;
-        let r = self.with_op_depth(SourceSpan::default(), |e| e.exec_range(fallback, frame, out));
-        self.depth -= 1;
-        r?;
-      }
+      self.exec_slot_fallback(idx, frame, out)?;
+    }
+    Ok(())
+  }
+  #[inline(never)]
+  fn exec_slot_fallback(&mut self, idx: u32, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
+    let (name, fallback) = frame.prog.slots[idx as usize];
+    let key = name.map_or(DEFAULT_SLOT, |n| frame.prog.pool_str(n));
+    let pending = self
+      .ctx
+      .async_slots
+      .and_then(|m| m.get(key))
+      .map(|p| PendingSource::AsyncSlot(Arc::clone(p)))
+      .or_else(|| name.map(|n| frame.prog.pool_str(n)).and_then(|s| self.ctx.slot_resolver.filter(|r| r.has_provider_for(s)).map(|r| PendingSource::Resolver(r.clone(), Arc::<str>::from(s)))));
+    if let Some(src) = pending {
+      let fb = self.eval_async_fallback(fallback, frame)?;
+      out.push_pending(self.budget, self.allow_async, fb, src)?;
+    } else if fallback.0 < fallback.1 {
+      self.depth += 1;
+      let r = self.with_op_depth(SourceSpan::default(), |e| e.exec_ops(frame.prog.ops_slice(fallback), frame, out));
+      self.depth -= 1;
+      r?;
     }
     Ok(())
   }
@@ -787,9 +782,13 @@ impl<'a> Eval<'_, 'a> {
     let (prog_ptr, scope_map_ptr) = (std::ptr::from_ref(prog), scope.1.map_or(std::ptr::null(), std::ptr::from_ref));
     let allow_flat = !(self.ctx.scoped_components.is_some() && scope.0.is_some() && self.root_path != scope.0);
     let cache_slot = comp_cache_slot(prog_ptr, idx);
-    if let Some(&h) = self.comp_cache.as_deref().and_then(|c| c[cache_slot].as_ref()).filter(|h| h.0 == prog_ptr && h.3 == idx && h.1 == scope_map_ptr && h.2 == allow_flat) {
-      let (plen, slen) = (if comp.props.len() > 1 { h.8 as usize } else { 0 }, if !comp.slots.is_empty() { h.10 as usize } else { 0 });
-      return self.dispatch_component_call(frame, comp, ChildTarget(h.4, h.5, h.6, None), (plen > 0).then_some(&h.7[..plen]), (slen > 0).then_some(&h.9[..slen]), out);
+    if let Some(h) = self.comp_cache.as_deref().and_then(|c| c[cache_slot].as_ref()).filter(|h| h.0 == prog_ptr && h.3 == idx && h.1 == scope_map_ptr && h.2 == allow_flat) {
+      let (target, plen, slen) = (ChildTarget(h.4, h.5, h.6, None), if comp.props.len() > 1 { h.8 as usize } else { 0 }, if !comp.slots.is_empty() { h.10 as usize } else { 0 });
+      if plen == 0 && slen == 0 {
+        return self.dispatch_component_call(frame, comp, target, None, None, out);
+      }
+      let (pbuf, sbuf) = (h.7, h.9);
+      return self.dispatch_component_call(frame, comp, target, (plen > 0).then_some(&pbuf[..plen]), (slen > 0).then_some(&sbuf[..slen]), out);
     }
     let (mut pbuf, mut sbuf) = ([u16::MAX; 8], [u16::MAX; 8]);
     let (target, plen, slen) = self.resolve_component_miss(prog, idx, cache_slot, scope, allow_flat, comp, &mut pbuf, &mut sbuf)?;
@@ -799,19 +798,26 @@ impl<'a> Eval<'_, 'a> {
   fn dispatch_component_call(
     &mut self, frame: EvalFrame<'_>, comp: &ComponentExec, target: ChildTarget<'_>, prop_map: Option<&[u16]>, slot_map: Option<&[u16]>, out: &mut SegBuf,
   ) -> Result<(), TemplateError> {
-    let states = if comp.slots.is_empty() || target.1.single_use_slots {
-      InlineSlots::Empty
-    } else {
-      InlineSlots::<_, 4>::new_with(comp.slots.len(), std::mem::size_of::<RefCell<SlotState>>(), || RefCell::new(SlotState::Unrendered), self.budget, SourceSpan::default())?
-    };
-    let slot_scope = (!comp.slots.is_empty()).then_some(SlotScope { prog: frame.prog, slots: &comp.slots, states: &states, slot_map, parent: frame });
+    if comp.slots.is_empty() {
+      return self.dispatch_component_props(frame, comp, target, prop_map, None, out);
+    }
+    if target.1.single_use_slots {
+      return self.dispatch_component_props(frame, comp, target, prop_map, Some(&SlotScope { prog: frame.prog, slots: &comp.slots, states: &[], slot_map, parent: frame }), out);
+    }
+    let states = InlineSlots::<_, 4>::new_with(comp.slots.len(), std::mem::size_of::<RefCell<SlotState>>(), || RefCell::new(SlotState::Unrendered), self.budget, SourceSpan::default())?;
+    self.dispatch_component_props(frame, comp, target, prop_map, Some(&SlotScope { prog: frame.prog, slots: &comp.slots, states: &states, slot_map, parent: frame }), out)
+  }
+  #[inline]
+  fn dispatch_component_props(
+    &mut self, frame: EvalFrame<'_>, comp: &ComponentExec, target: ChildTarget<'_>, prop_map: Option<&[u16]>, slot_scope: Option<&SlotScope<'_>>, out: &mut SegBuf,
+  ) -> Result<(), TemplateError> {
     match comp.props.as_slice() {
-      [] => self.eval_child(target, Props::Slice(&[]), slot_scope.as_ref(), out),
+      [] => self.eval_child(target, Props::Empty, slot_scope, out),
       [(k, v)] => {
         let val = self.resolve_fast_prop_arg(frame.prog, v, frame.env, frame.env.slot_table_slice())?;
-        self.eval_child(target, Props::Single(frame.prog.pool_str(*k), val.as_ref()), slot_scope.as_ref(), out)
+        self.eval_child(target, Props::Single(frame.prog.pool_str(*k), val.as_ref()), slot_scope, out)
       }
-      _ => self.exec_component_multi_props(frame, comp, target, prop_map, slot_scope.as_ref(), out),
+      _ => self.exec_component_multi_props(frame, comp, target, prop_map, slot_scope, out),
     }
   }
   #[cold]
@@ -863,25 +869,38 @@ impl<'a> Eval<'_, 'a> {
       }
     }
   }
+  #[inline(always)]
+  fn exec_mapped_stack<const N: usize>(
+    &mut self, frame: EvalFrame<'_>, props: &[(StrSpan, FastPropArg)], target: ChildTarget<'_>, prop_map: Option<&[u16]>, slot_scope: Option<&SlotScope<'_>>, out: &mut SegBuf,
+  ) -> Result<(), TemplateError> {
+    let (slot_slice, mut vals) = (frame.env.slot_table_slice(), [const { Cow::Borrowed(&NULL_VALUE) }; N]);
+    for (dst, (_, v)) in vals.iter_mut().zip(props) {
+      *dst = self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)?;
+    }
+    self.eval_child(target, Props::Mapped(&MappedProps(frame.prog, props, &vals[..props.len()], prop_map)), slot_scope, out)
+  }
   fn exec_component_multi_props(
     &mut self, frame: EvalFrame<'_>, comp: &ComponentExec, target: ChildTarget<'_>, prop_map: Option<&[u16]>, slot_scope: Option<&SlotScope<'_>>, out: &mut SegBuf,
   ) -> Result<(), TemplateError> {
     let (props, slot_slice) = (comp.props.as_slice(), frame.env.slot_table_slice());
-    let mut vals = InlineSlots::<_, 4>::new_with(props.len(), std::mem::size_of::<Cow<'_, TemplateValue>>(), || Cow::Borrowed(&NULL_VALUE), self.budget, SourceSpan::default())?;
-    for (slot, (_, v)) in vals.iter_mut().zip(props) {
-      *slot = self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)?;
-    }
     if !comp.has_dup_props {
-      return self.eval_child(target, Props::Mapped(&MappedProps(frame.prog, props, &vals, prop_map)), slot_scope, out);
+      return match props.len() {
+        2 => self.exec_mapped_stack::<2>(frame, props, target, prop_map, slot_scope, out),
+        3 => self.exec_mapped_stack::<3>(frame, props, target, prop_map, slot_scope, out),
+        4 => self.exec_mapped_stack::<4>(frame, props, target, prop_map, slot_scope, out),
+        5..=8 => self.exec_mapped_stack::<8>(frame, props, target, prop_map, slot_scope, out),
+        _ => {
+          self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<Cow<'_, TemplateValue>>()), SourceSpan::default())?;
+          let vals = props.iter().map(|(_, v)| self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)).collect::<Result<Vec<_>, _>>()?;
+          self.eval_child(target, Props::Mapped(&MappedProps(frame.prog, props, &vals, prop_map)), slot_scope, out)
+        }
+      };
     }
+    self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<(&str, Cow<'_, TemplateValue>)>()), SourceSpan::default())?;
     let mut pairs: Vec<(&str, Cow<'_, TemplateValue>)> = Vec::with_capacity(props.len());
-    for (&(kspan, _), val) in props.iter().zip(vals.iter_mut()) {
-      let (k, val) = (frame.prog.pool_str(kspan), std::mem::replace(val, Cow::Borrowed(&NULL_VALUE)));
-      if let Some((_, slot)) = pairs.iter_mut().find(|(ek, _)| *ek == k) {
-        *slot = val;
-      } else {
-        pairs.push((k, val));
-      }
+    for &(kspan, ref v) in props {
+      let (k, val) = (frame.prog.pool_str(kspan), self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)?);
+      if let Some((_, slot)) = pairs.iter_mut().find(|(ek, _)| *ek == k) { *slot = val } else { pairs.push((k, val)) }
     }
     self.eval_child(target, Props::Slice(&pairs), slot_scope, out)
   }
@@ -939,12 +958,17 @@ fn exec_leaf_op<const FAST: bool>(
     }
     ExecOp::WriteLocalAddInt { slot, imm, fallback_prog, ctx, span } => {
       let wctx = eff(ctx);
-      let fast_int = FAST.then(|| match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
+      let fast_int = match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
         SlotVal::Int(n) => Some(n),
         SlotVal::Ref(TemplateValue::Int(n)) => Some(*n),
         _ => None,
-      });
-      if let Some(Some(sum)) = fast_int.map(|opt| opt.and_then(|n| n.checked_add(i64::from(imm)))) {
+      };
+      if let Some(sum) = fast_int.and_then(|n| n.checked_add(i64::from(imm))) {
+        if !FAST {
+          let sp = prog.span(span);
+          budget.check_depth(2, sp)?;
+          budget.charge_fuel(4, sp)?;
+        }
         write_i64(sum, budget, prog, span, buf, wctx)?;
       } else {
         if !FAST {
@@ -1010,11 +1034,10 @@ fn slot_field_truthy(slot_slice: &[SlotVal<'_>], slot: u32, field: &str, sp: imp
   })
 }
 
+#[inline]
 fn check_not_cancelled(cancel: Option<&Arc<AtomicBool>>) -> Result<(), TemplateError> {
   if cancel.is_some_and(|f| f.load(AtomicOrdering::Acquire)) { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())) } else { Ok(()) }
 }
-
-const MAX_RECORDED_SLOT_ERRORS: usize = 64;
 
 #[derive(Clone, Default)]
 pub(crate) struct SlotErrorStore {
@@ -1028,7 +1051,7 @@ impl SlotErrorStore {
       self.cancelled.store(true, AtomicOrdering::Release);
     }
     let mut g = lock::lock(&self.errors);
-    if is_cancel || g.len() < MAX_RECORDED_SLOT_ERRORS {
+    if is_cancel || g.len() < 64 {
       g.push(err);
     }
   }
@@ -1057,25 +1080,23 @@ enum StreamInner {
   Ssr(HtmlStream),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type StreamPermit = Option<tokio::sync::OwnedSemaphorePermit>;
+#[cfg(target_arch = "wasm32")]
+type StreamPermit = ();
+
 pub struct TemplateStream {
   inner: Option<StreamInner>,
   cancel: Option<Arc<AtomicBool>>,
   slot_errors: Option<SlotErrorStore>,
-  #[cfg(not(target_arch = "wasm32"))]
-  permit: Option<tokio::sync::OwnedSemaphorePermit>,
+  permit: StreamPermit,
 }
 impl TemplateStream {
-  fn from_parts(inner: Option<StreamInner>, cancel: Option<Arc<AtomicBool>>, slot_errors: Option<SlotErrorStore>) -> Self {
-    Self {
-      inner,
-      cancel,
-      slot_errors,
-      #[cfg(not(target_arch = "wasm32"))]
-      permit: None,
-    }
+  fn from_inner(inner: Option<StreamInner>, cancel: Option<Arc<AtomicBool>>, slot_errors: Option<SlotErrorStore>) -> Self {
+    Self { inner, cancel, slot_errors, permit: StreamPermit::default() }
   }
   pub(crate) fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_errors: SlotErrorStore) -> Self {
-    Self::from_parts(Some(StreamInner::Ssr(inner)), cancel, Some(slot_errors))
+    Self::from_inner(Some(StreamInner::Ssr(inner)), cancel, Some(slot_errors))
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
@@ -1083,14 +1104,14 @@ impl TemplateStream {
     self
   }
   fn ready(html: String, cancel: Option<Arc<AtomicBool>>) -> Self {
-    Self::from_parts((!html.is_empty()).then_some(StreamInner::Ready(Some(html))), cancel, None)
+    Self::from_inner((!html.is_empty()).then_some(StreamInner::Ready(Some(html))), cancel, None)
   }
   fn finish(&mut self, item: Option<Result<String, TemplateError>>) -> Poll<Option<Result<String, TemplateError>>> {
     self.inner = None;
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.permit = None;
-    }
+    let _ = self.permit.take();
+    #[cfg(target_arch = "wasm32")]
+    let _ = self.permit;
     Poll::Ready(item)
   }
 }
@@ -1128,6 +1149,7 @@ fn notify_ssr_err(opts: &RenderOptions, err: SsrError) -> TemplateError {
   TemplateError::Render(err.to_string())
 }
 
+#[inline]
 fn check_not_aborted(opts: &RenderOptions) -> Result<(), TemplateError> {
   if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { Err(notify_ssr_err(opts, SsrError::Aborted)) } else { Ok(()) }
 }
@@ -1136,7 +1158,7 @@ fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Result<(), Te
   if let Some(max) = opts.max_output_bytes.filter(|&m| len > m) { Err(notify_ssr_err(opts, SsrError::Limit(format!("output exceeded max_output_bytes ({max})")))) } else { Ok(()) }
 }
 
-pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
+pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
   let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), segs: Vec::new() }, VmBudget::new(ctx.limits));
   if let Some(c) = ctx.cancel {
@@ -1151,7 +1173,8 @@ pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
   Ok(seg_buf)
 }
 
-pub(crate) fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>, opts: &RenderOptions) -> Result<String, TemplateError> {
+#[inline]
+pub(crate) fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, opts: &RenderOptions) -> Result<String, TemplateError> {
   check_not_aborted(opts)?;
   let html = eval_root(tpl, props, ctx, false)?.buf;
   check_not_aborted(opts)?;
@@ -1159,6 +1182,7 @@ pub(crate) fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, Tem
   Ok(html)
 }
 
+#[inline]
 pub(crate) fn has_bootstrap(opts: &RenderOptions) -> bool {
   !opts.bootstrap_scripts.is_empty() || !opts.bootstrap_modules.is_empty()
 }
@@ -1171,7 +1195,7 @@ pub(crate) fn render_raw_via_ssr_sync(html: String, opts: &RenderOptions) -> Res
 }
 
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
-  let html = eval_to_string(tpl, props, EvalCtx::from_render_context(ctx), &ctx.options)?;
+  let html = eval_to_string(tpl, props, &EvalCtx::from_render_context(ctx), &ctx.options)?;
   if !has_bootstrap(&ctx.options) { Ok(html) } else { render_raw_via_ssr_sync(html, &ctx.options) }
 }
 
@@ -1180,14 +1204,9 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::new(render_stream_with_options(Html::Empty, ctx.options.clone()), ctx.cancel.clone(), SlotErrorStore::default()));
   }
-  let seg_buf = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?;
-  if seg_buf.segs.is_empty()
-    && !has_bootstrap(&ctx.options)
-    && ctx.options.abort_signal.is_none()
-    && ctx.options.on_shell_ready.is_none()
-    && ctx.options.on_all_ready.is_none()
-    && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max)
-  {
+  let seg_buf = eval_root(tpl, props, &EvalCtx::from_render_context(ctx), true)?;
+  let o = &ctx.options;
+  if seg_buf.segs.is_empty() && !has_bootstrap(o) && o.abort_signal.is_none() && o.on_shell_ready.is_none() && o.on_all_ready.is_none() && o.max_output_bytes.is_none_or(|m| seg_buf.buf.len() <= m) {
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::ready(seg_buf.buf, ctx.cancel.clone()));
   }
@@ -1242,11 +1261,8 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
       Ok(html) => html,
       Err(SsrError::Aborted) => return Err(notify_ssr_err(opts, SsrError::Aborted)),
       Err(err) => {
-        if let SsrError::Deferred(_) = &err
-          && matches!(deferred_err, Some(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }))
-          && let Some(err) = deferred_err.take()
-        {
-          return Err(err);
+        if let Some(e) = deferred_err.take_if(|e| matches!(&err, SsrError::Deferred(_)) && matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })) {
+          return Err(e);
         }
         let (ssr_err, tpl_err) = match err {
           SsrError::Timeout(_) => (SsrError::Timeout("suspense boundary timed out".into()), TemplateError::Render("suspense boundary timed out".into())),
@@ -1263,13 +1279,13 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
     let total = total_static.saturating_add(slot_html.len());
     check_max_output_with_opts(total, opts)?;
     let mut out = if pi == 1
-      && let Some(Seg::Ready(mut first)) = seg_buf.segs.first_mut().map(|s| std::mem::replace(s, Seg::Ready(String::new())))
+      && let Some(Seg::Ready(first)) = seg_buf.segs.first_mut().map(|s| std::mem::replace(s, Seg::Ready(String::new())))
     {
-      first.reserve(total.saturating_sub(first.len()));
       first
     } else {
-      String::with_capacity(total)
+      String::new()
     };
+    out.reserve(total.saturating_sub(out.len()));
     seg_buf.segs.into_iter().enumerate().for_each(|(i, seg)| out.push_str(if i == pi { &slot_html } else { seg.as_str().unwrap_or("") }));
     out.push_str(&seg_buf.buf);
     return Ok(out);
@@ -1280,41 +1296,42 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
 }
 
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
-  resolve_async_segments(eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?, ctx).await
+  resolve_async_segments(eval_root(tpl, props, &EvalCtx::from_render_context(ctx), true)?, ctx).await
 }
 
 pub(crate) fn render_to_ssr_html_inner(
   tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool, slot_errors: Option<&SlotErrorStore>,
 ) -> Result<Html, TemplateError> {
-  Ok(seg_buf_to_ssr_html(eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?, ctx.cancel.as_ref(), include_loading, slot_errors))
+  Ok(seg_buf_to_ssr_html(eval_root(tpl, props, &EvalCtx::from_render_context(ctx), true)?, ctx.cancel.as_ref(), include_loading, slot_errors))
 }
 
 fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
   let non_empty_fb = fb.filter(|f| !f.is_empty());
-  let loading = non_empty_fb.as_ref().filter(|_| include_loading).map_or(Html::Empty, |f| {
-    let mut s = String::new();
-    f.push_loading_text(&mut s);
-    if s.is_empty() { Html::Empty } else { raw(s) }
-  });
+  let mut loading_s = String::new();
+  if include_loading && let Some(f) = non_empty_fb.as_ref() {
+    f.push_loading_text(&mut loading_s);
+  }
+  let loading = if loading_s.is_empty() { Html::Empty } else { raw(loading_s) };
   let fb_html = || non_empty_fb.as_ref().map(|f| seg_buf_to_ssr_html((**f).clone(), cancel, include_loading, slot_errors));
   let (err_fb, none_fb, cancel_cl, slot_errors_cl) = (fb_html(), matches!(src, PendingSource::Resolver(..)).then(fb_html).flatten(), cancel.cloned(), slot_errors.cloned());
-  let mapped: BoxFuture<'static, Result<Html, SsrError>> = Box::pin(async move {
-    let record_err = |err: TemplateError| {
-      let msg = err.to_string();
-      if let Some(s) = slot_errors_cl.as_ref() {
-        s.record(err);
-      }
-      SsrError::Deferred(msg)
-    };
-    check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?;
-    let resolved = match src {
-      PendingSource::AsyncSlot(prod) => prod().await.map(raw),
-      PendingSource::Resolver(resolver, slot_name) => resolver.resolve_slot(&slot_name).await.map(|opt| opt.map_or_else(|| none_fb.unwrap_or(Html::Empty), raw)),
-    };
-    check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?;
-    resolved.map_err(record_err)
-  });
-  try_suspense_with_fallback(loading, err_fb, mapped)
+  try_suspense_with_fallback(
+    loading,
+    err_fb,
+    Box::pin(async move {
+      let record_err = |err: TemplateError| {
+        let msg = err.to_string();
+        slot_errors_cl.as_ref().inspect(|s| s.record(err));
+        SsrError::Deferred(msg)
+      };
+      check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?;
+      let resolved = match src {
+        PendingSource::AsyncSlot(prod) => prod().await.map(raw),
+        PendingSource::Resolver(resolver, slot_name) => resolver.resolve_slot(&slot_name).await.map(|opt| opt.map_or_else(|| none_fb.unwrap_or(Html::Empty), raw)),
+      };
+      check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?;
+      resolved.map_err(record_err)
+    }),
+  )
 }
 
 fn seg_buf_to_ssr_html(seg_buf: SegBuf, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
@@ -1325,10 +1342,7 @@ fn seg_buf_to_ssr_html(seg_buf: SegBuf, cancel: Option<&Arc<AtomicBool>>, includ
   for seg in seg_buf.segs.into_iter().chain((!seg_buf.buf.is_empty()).then_some(Seg::Ready(seg_buf.buf))) {
     match seg {
       Seg::Ready(s) if !s.is_empty() => pending_raw.get_or_insert_default().push_str(&s),
-      Seg::Pending(fb, src) => {
-        nodes.extend(pending_raw.take().map(raw));
-        nodes.push(pending_to_ssr_html(fb, src, cancel, include_loading, slot_errors));
-      }
+      Seg::Pending(fb, src) => (nodes.extend(pending_raw.take().map(raw)), nodes.push(pending_to_ssr_html(fb, src, cancel, include_loading, slot_errors))).1,
       Seg::Ready(_) => {}
     }
   }

@@ -74,24 +74,14 @@ impl TemplateCompiler {
       }
     }
     let line_starts: &[usize] = if ls_heap.is_empty() { &ls_stack[..ls_len] } else { &ls_heap };
-    let mut lower = LowerState { exprs: Vec::with_capacity((source.len() / 64).min(128)), scopes: ScopeTable::new(), next_slot: 0 };
+    let mut lower = LowerState { exprs: Vec::with_capacity((source.len() / 32).clamp(8, 128)), scopes: ScopeTable::new(), next_slot: 0 };
     let frontmatter = fm_src
       .filter(|(fm, _)| !fm.trim().is_empty())
       .map(|(fm, off)| compile_frontmatter_into(fm, span_at(line_starts, source.len(), off), &self.limits, &mut lower.exprs, &mut lower.scopes, &mut lower.next_slot))
       .transpose()?;
     let (fm_slots, imports) = (lower.next_slot, frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone()));
-    let mut sc = Scanner {
-      src: source,
-      line_starts,
-      last_line: Cell::new(0),
-      i: body_offset,
-      end: source.len(),
-      depth: 0,
-      max_depth: self.limits.max_depth.min(MAX_EXEC_BUILD_DEPTH),
-      limits: &self.limits,
-      eof_no_gt: false,
-      lower: &mut lower,
-    };
+    let (src, last_line, i, end, depth, max_depth, limits, eof_no_gt) = (source, Cell::new(0), body_offset, source.len(), 0, self.limits.max_depth.min(MAX_EXEC_BUILD_DEPTH), &self.limits, false);
+    let mut sc = Scanner { src, line_starts, last_line, i, end, depth, max_depth, limits, eof_no_gt, lower: &mut lower };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, None)?;
     Ok(CompiledTemplate::from_compiled(hash, frontmatter, prop_schema, imports, lower.exprs, fm_slots, ops))
   }
@@ -102,9 +92,11 @@ fn span_at(ls: &[usize], src_len: usize, off: usize) -> SourceSpan {
   let idx = ls.partition_point(|&start| start <= end).saturating_sub(1);
   SourceSpan::new(idx + 1, end - ls[idx] + 1, end)
 }
+#[inline]
 fn tag_delim(b: Option<&u8>) -> bool {
   b.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
 }
+#[inline]
 fn is_tag_end(bytes: &[u8], i: usize, end: usize) -> bool {
   bytes[i] == b'>' || (bytes[i] == b'/' && i + 1 < end && bytes[i + 1] == b'>')
 }
@@ -135,6 +127,7 @@ impl<'a> Scanner<'a, '_> {
   fn rest(&self) -> &'a str {
     &self.src[self.i..self.end]
   }
+  #[inline]
   fn sp(&self, off: usize) -> SourceSpan {
     let (end, cur, ls) = (off.min(self.src.len()), self.last_line.get(), self.line_starts);
     let idx = if end < ls[cur] {
@@ -149,13 +142,12 @@ impl<'a> Scanner<'a, '_> {
     self.last_line.set(idx);
     SourceSpan::new(idx + 1, end - ls[idx] + 1, end)
   }
+  #[inline]
   fn flush_lit(ops: &mut Vec<IrOp>, lit: &mut String) {
     if !lit.is_empty() {
-      if let Some(IrOp::StaticHtml(prev)) = ops.last_mut() {
-        prev.push_str(lit);
-        lit.clear();
-      } else {
-        ops.push(IrOp::StaticHtml(std::mem::take(lit)));
+      match ops.last_mut() {
+        Some(IrOp::StaticHtml(prev)) => (prev.push_str(lit), lit.clear()).1,
+        _ => ops.push(IrOp::StaticHtml(std::mem::take(lit))),
       }
     }
   }
@@ -165,9 +157,7 @@ impl<'a> Scanner<'a, '_> {
     }
   }
   fn dive<T>(&mut self, off: usize, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
-    if self.depth >= self.max_depth {
-      return Err(TemplateError::parse(format!("maximum template nesting depth ({}) exceeded", self.max_depth), self.sp(off)));
-    }
+    (self.depth < self.max_depth).then_some(()).ok_or_else(|| TemplateError::parse(format!("maximum template nesting depth ({}) exceeded", self.max_depth), self.sp(off)))?;
     self.depth += 1;
     let r = f(self);
     self.depth -= 1;
@@ -196,8 +186,8 @@ impl<'a> Scanner<'a, '_> {
   }
   fn scan_body(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext, mut named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<Vec<IrOp>, TemplateError> {
     let rem = if self.depth == 0 { self.end.saturating_sub(self.i) } else { 0 };
-    let (mut ops, mut lit, mut same_tag_depth) = (Vec::with_capacity((rem / 64).clamp(usize::from(rem > 0) * 4, 64)), String::with_capacity(rem.min(256)), 0usize);
-    let (mut elem_ops, mut elem_lit, check_lt) = (Vec::new(), String::new(), text_ctx == EscapeContext::Text || close_tag.is_some());
+    let (mut ops, mut lit, mut same_tag_depth, check_lt) =
+      (Vec::with_capacity((rem / 64).clamp(usize::from(rem > 0) * 4, 64)), String::with_capacity(rem.min(256)), 0usize, text_ctx == EscapeContext::Text || close_tag.is_some());
     while self.i < self.end {
       let bytes = &self.src.as_bytes()[self.i..self.end];
       let plain = if check_lt { find_byte3(b'{', b'}', b'<', bytes) } else { find_byte2(b'{', b'}', bytes) }.unwrap_or(bytes.len());
@@ -239,20 +229,15 @@ impl<'a> Scanner<'a, '_> {
                 self.scan_markup_or_comment(&mut lit)?;
                 continue;
               }
-              Some(b'{' | b'/') => {
-                if let Some(off) = dynamic_tag_brace_offset(rest) {
-                  return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off)));
-                }
-              }
+              Some(b'{' | b'/') if let Some(off) = dynamic_tag_brace_offset(rest) => return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off))),
               Some(b) if b.is_ascii_alphabetic() => {
                 let (after_lt, ab) = (&rest[1..], &rest.as_bytes()[1..]);
                 let fast_len = 1 + ab[1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'-').count();
                 let nlen = if tag_delim(ab.get(fast_len)) {
                   fast_len
+                } else if let Some(off) = dynamic_tag_brace_offset(rest) {
+                  return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off)));
                 } else {
-                  if let Some(off) = dynamic_tag_brace_offset(rest) {
-                    return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off)));
-                  }
                   html_tag_name_len(after_lt)
                 };
                 if (b.is_ascii_uppercase() || (b == b's' && nlen == 4 && after_lt.starts_with("slot")))
@@ -270,15 +255,9 @@ impl<'a> Scanner<'a, '_> {
                   if matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p') && (is_raw_text_tag(tag) || tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("noscript")) {
                     self.scan_raw_text_element_known(tag, nlen, &mut ops, &mut lit, named_slots.as_deref_mut())?;
                   } else if let Some(slots) = named_slots.as_deref_mut() {
-                    let (open, mut detected_slot) = (self.i, None);
-                    elem_ops.clear();
-                    elem_lit.clear();
+                    let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut elem_ops, &mut elem_lit, Some(&mut detected_slot))?;
-                    let (ro, rl) = if detected_slot.is_some() {
-                      (self.finish_slotted_html_element(open, tag_name, sc, std::mem::take(&mut elem_ops), std::mem::take(&mut elem_lit))?, String::new())
-                    } else {
-                      (std::mem::take(&mut elem_ops), std::mem::take(&mut elem_lit))
-                    };
+                    let (ro, rl) = if detected_slot.is_some() { (self.finish_slotted_html_element(open, tag_name, sc, elem_ops, elem_lit)?, String::new()) } else { (elem_ops, elem_lit) };
                     Self::route_slotted(&mut ops, &mut lit, detected_slot.is_some().then_some(slots), detected_slot, ro, rl);
                   } else {
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut ops, &mut lit, None)?;
@@ -336,8 +315,7 @@ impl<'a> Scanner<'a, '_> {
     Ok(elem_ops)
   }
   fn scan_brace_op(&mut self, mode: BlockMode) -> Result<IrOp, TemplateError> {
-    let open = self.i;
-    let (raw, sp) = self.read_braced()?;
+    let (open, (raw, sp)) = (self.i, self.read_braced()?);
     let (t, lead) = trim_with_lead(raw);
     let t_off = sp.offset + lead;
     if let Some((c, rel)) = strip_kw_rel(t, "#if") {
@@ -383,9 +361,7 @@ impl<'a> Scanner<'a, '_> {
   fn scan_raw_text_element_known(&mut self, tag: &str, nlen: usize, ops: &mut Vec<IrOp>, lit: &mut String, named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<(), TemplateError> {
     let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
     let (_, self_closing) = self.scan_html_start_tag_known(nlen, &mut elem_ops, &mut elem_lit, named_slots.is_some().then_some(&mut detected_slot))?;
-    if self_closing {
-      return Err(TemplateError::parse(format!("HTML5 forbids self-closing `<{tag}>`; use an explicit `</{tag}>` closing tag"), self.sp(open)));
-    }
+    (!self_closing).then_some(()).ok_or_else(|| TemplateError::parse(format!("HTML5 forbids self-closing `<{tag}>`; use an explicit `</{tag}>` closing tag"), self.sp(open)))?;
     let after_open = self.i;
     let full_end = if tag.eq_ignore_ascii_case("plaintext") {
       self.end
@@ -459,16 +435,18 @@ impl<'a> Scanner<'a, '_> {
           stripped = false;
           continue;
         }
-        let msg = match b {
-          b'}' => "unbalanced `}` brace",
-          b'=' => "unexpected `=` in HTML start-tag attribute position",
-          _ => "unexpected quote in HTML start-tag attribute position",
-        };
-        return Err(TemplateError::parse(msg, self.sp(self.i)));
+        return Err(TemplateError::parse(
+          match b {
+            b'}' => "unbalanced `}` brace",
+            b'=' => "unexpected `=` in HTML start-tag attribute position",
+            _ => "unexpected quote in HTML start-tag attribute position",
+          },
+          self.sp(self.i),
+        ));
       };
-      if attr.after_name < self.end && bytes[attr.after_name] == b'{' && !is_stop_kw(&self.src[attr.after_name..self.end], stop_kws) {
-        return Err(TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(attr.after_name)));
-      }
+      (attr.after_name >= self.end || bytes[attr.after_name] != b'{' || is_stop_kw(&self.src[attr.after_name..self.end], stop_kws))
+        .then_some(())
+        .ok_or_else(|| TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(attr.after_name)))?;
       self.i = attr.next;
       if let Some(slot_target) = slot_out.as_deref_mut()
         && attr.name.eq_ignore_ascii_case("slot")
@@ -514,7 +492,7 @@ impl<'a> Scanner<'a, '_> {
     let (src, has_braces) = (self.src, attr.val.is_some_and(|(_, _, rs, re)| find_byte2(b'{', b'}', &self.src.as_bytes()[rs..re]).is_some()));
     let push_raw = |out: &mut String, end: usize| {
       if need_space {
-        out.push(' ');
+        out.push(' ')
       }
       out.push_str(&src[ws_start..end]);
     };
@@ -527,7 +505,7 @@ impl<'a> Scanner<'a, '_> {
     }
     let Some((val_start, quoted, rs, re)) = attr.val else {
       if kind != AttrKind::DomId {
-        push_raw(lit, self.i);
+        push_raw(lit, self.i)
       }
       return Ok(kind == AttrKind::DomId);
     };
@@ -535,24 +513,14 @@ impl<'a> Scanner<'a, '_> {
     match kind {
       AttrKind::DomId => {
         let emit_static = |lit: &mut String, val: &str| {
-          if is_blocked_fragment_id(val) {
-            return Ok(true);
-          }
-          push_raw(lit, val_start);
-          lit.push(q);
-          write_escaped_attr(val, lit);
-          lit.push(q);
-          Ok(false)
+          if is_blocked_fragment_id(val) { Ok(true) } else { Ok(((push_raw(lit, val_start), lit.push(q), write_escaped_attr(val, lit), lit.push(q)), false).1) }
         };
         if !has_braces {
           let Some(decoded) = decode_entities_strict(&src[rs..re]) else { return Ok(true) };
           return match decoded {
             Cow::Owned(d) => emit_static(lit, &d),
             Cow::Borrowed(d) if is_blocked_fragment_id(d) => Ok(true),
-            Cow::Borrowed(_) => {
-              push_raw(lit, self.i);
-              Ok(false)
-            }
+            Cow::Borrowed(_) => Ok((push_raw(lit, self.i), false).1),
           };
         }
         let parts = match self.scan_attr_dynamic(rs, re, EscapeContext::AttrQuoted)? {
@@ -575,19 +543,13 @@ impl<'a> Scanner<'a, '_> {
           AttrKind::Srcset => (SanitizedAttrKind::Srcset, EscapeContext::SrcsetAttr),
           _ => (SanitizedAttrKind::Style, EscapeContext::StyleAttr),
         };
-        let write_san = |val: &str, out: &mut String| {
-          _ = skind.visit(val, &mut |seg| {
-            write_escaped_attr(seg, out);
-            Ok::<(), std::convert::Infallible>(())
-          })
-        };
         push_raw(lit, val_start);
         lit.push(q);
         if !has_braces {
-          write_san(&decode_entities(&src[rs..re]), lit);
+          skind.write_escaped(&decode_entities(&src[rs..re]), lit);
         } else {
           match self.scan_attr_dynamic(rs, re, ctx)? {
-            AttrDyn::Static(combined) => write_san(&combined, lit),
+            AttrDyn::Static(combined) => skind.write_escaped(&combined, lit),
             AttrDyn::Single(expr, span) => {
               Self::flush_lit(ops, lit);
               ops.push(IrOp::TextExpr { expr, span, context: ctx });
@@ -607,12 +569,7 @@ impl<'a> Scanner<'a, '_> {
           push_raw(lit, self.i);
           return Ok(false);
         }
-        let mut emit_unq = |expr, span| {
-          push_raw(lit, val_start);
-          Self::flush_lit(ops, lit);
-          ops.push(IrOp::TextExpr { expr, span, context: EscapeContext::AttrUnquoted });
-          Ok(false)
-        };
+        let mut emit_unq = |expr, span| Ok(((push_raw(lit, val_start), Self::flush_lit(ops, lit), ops.push(IrOp::TextExpr { expr, span, context: EscapeContext::AttrUnquoted })), false).1);
         if quoted.is_none()
           && let Some((e, s)) = self.try_single_attr_expr(rs, re)?
         {
@@ -673,13 +630,8 @@ impl<'a> Scanner<'a, '_> {
     let iter_sp = self.sp(sp.offset + iter_lead);
     let iterable = self.compile_lower(iter_trimmed, iter_sp)?;
     let (saved_slot, item_slot) = (self.lower.next_slot, self.lower.next_slot);
-    self.lower.next_slot += 1;
-    let idx_undo = index.map(|idx_name| {
-      let s = self.lower.next_slot;
-      self.lower.next_slot += 1;
-      (s, self.lower.scopes.push_scoped(idx_name, s))
-    });
-    let item_undo = self.lower.scopes.push_scoped(item, item_slot);
+    self.lower.next_slot += 1 + u32::from(index.is_some());
+    let (idx_undo, item_undo) = (index.map(|n| (item_slot + 1, self.lower.scopes.push_scoped(n, item_slot + 1))), self.lower.scopes.push_scoped(item, item_slot));
     let body_res = self.scan_block_body(mode, &[":else", "/each"]);
     self.lower.scopes.pop_scoped(item_undo);
     idx_undo.into_iter().for_each(|(_, u)| self.lower.scopes.pop_scoped(u));
@@ -692,9 +644,7 @@ impl<'a> Scanner<'a, '_> {
     {
       if let Some(IrOp::StaticHtml(s)) = body.first_mut() { s.insert(0, ' ') } else { body.insert(0, IrOp::StaticHtml(" ".to_owned())) }
     }
-    if self.i >= self.end {
-      return Err(TemplateError::parse("unclosed `{#each}` block", self.sp(open)));
-    }
+    (self.i < self.end).then_some(()).ok_or_else(|| TemplateError::parse("unclosed `{#each}` block", self.sp(open)))?;
     let (tag, tsp) = self.read_braced()?;
     let else_ops = match tag.trim() {
       "/each" => Vec::new(),
@@ -731,29 +681,23 @@ impl<'a> Scanner<'a, '_> {
         && !s.is_empty()
       {
         routed_slot = Some(s.to_owned());
-        continue;
-      }
-      if is_slot {
-        if k == "name" {
-          slot_name = Some(match v {
-            ComponentAttrVal::Str(s) => s.to_owned(),
-            ComponentAttrVal::Expr { offset, .. } => return Err(TemplateError::parse("dynamic `<slot name={...}>` expression is not supported; slot names must be static strings", self.sp(offset))),
-            ComponentAttrVal::Bool => return Err(TemplateError::parse("`<slot name>` requires a static string value", self.sp(open))),
-          });
-        }
-      } else {
-        props.push((
-          k.to_owned(),
-          match v {
-            ComponentAttrVal::Bool => PropArg::Static(TemplateValue::Bool(true)),
-            ComponentAttrVal::Str(s) => PropArg::Static(TemplateValue::String(s.to_owned())),
-            ComponentAttrVal::Expr { src: expr_src, offset } => {
-              let (trimmed, lead) = trim_with_lead(expr_src);
-              let esp = self.sp(offset + lead);
-              PropArg::Expr { expr: self.compile_lower(trimmed, esp)?, span: esp }
-            }
-          },
-        ));
+      } else if is_slot && k == "name" {
+        slot_name = Some(match v {
+          ComponentAttrVal::Str(s) => s.to_owned(),
+          ComponentAttrVal::Expr { offset, .. } => return Err(TemplateError::parse("dynamic `<slot name={...}>` expression is not supported; slot names must be static strings", self.sp(offset))),
+          ComponentAttrVal::Bool => return Err(TemplateError::parse("`<slot name>` requires a static string value", self.sp(open))),
+        });
+      } else if !is_slot {
+        let arg = match v {
+          ComponentAttrVal::Bool => PropArg::Static(TemplateValue::Bool(true)),
+          ComponentAttrVal::Str(s) => PropArg::Static(TemplateValue::String(s.to_owned())),
+          ComponentAttrVal::Expr { src: expr_src, offset } => {
+            let (trimmed, lead) = trim_with_lead(expr_src);
+            let esp = self.sp(offset + lead);
+            PropArg::Expr { expr: self.compile_lower(trimmed, esp)?, span: esp }
+          }
+        };
+        props.push((k.to_owned(), arg));
       }
     }
     let (mut fallback, mut slots) = (Vec::new(), BTreeMap::new());
@@ -800,14 +744,8 @@ fn visit_static_ops(ops: &mut [IrOp], f: fn(&mut String)) {
   for op in ops {
     match op {
       IrOp::StaticHtml(s) => f(s),
-      IrOp::Conditional { branches, else_ops } => {
-        branches.iter_mut().for_each(|(_, _, b)| visit_static_ops(b, f));
-        visit_static_ops(else_ops, f);
-      }
-      IrOp::Loop { body, else_ops, .. } => {
-        visit_static_ops(body, f);
-        visit_static_ops(else_ops, f);
-      }
+      IrOp::Conditional { branches, else_ops } => (branches.iter_mut().for_each(|(_, _, b)| visit_static_ops(b, f)), visit_static_ops(else_ops, f)).1,
+      IrOp::Loop { body, else_ops, .. } => (visit_static_ops(body, f), visit_static_ops(else_ops, f)).1,
       _ => {}
     }
   }
@@ -821,13 +759,10 @@ fn dynamic_tag_brace_offset(rest: &str) -> Option<usize> {
   }
   let (bytes, mut i) = (tail.as_bytes(), tail.as_bytes().first().is_some_and(u8::is_ascii_alphabetic).then_some(1)?);
   while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'/' | b'>') {
-    if bytes[i] == b'{' {
-      if bytes.get(i + 1) != Some(&b'{') {
-        return Some(base + i);
-      }
-      i += 1;
+    if bytes[i] == b'{' && bytes.get(i + 1) != Some(&b'{') {
+      return Some(base + i);
     }
-    i += 1;
+    i += 1 + usize::from(bytes[i] == b'{');
   }
   None
 }
@@ -853,11 +788,10 @@ fn scan_html_attr_item<'a>(src: &'a str, start: usize, end: usize, stop_kws: &[&
     }
     let rel = find_closing_brace(&slice[1..]).ok_or(())?;
     if !is_quoted && !stop_kws.is_empty() {
-      let inner = slice[1..1 + rel].trim();
-      if strip_kw_rel(inner, "#if").is_some() || strip_kw_rel(inner, "#each").is_some() {
-        block_depth += 1;
-      } else if matches!(inner, "/if" | "/each") {
-        block_depth = block_depth.saturating_sub(1);
+      match slice[1..1 + rel].trim() {
+        s if strip_kw_rel(s, "#if").is_some() || strip_kw_rel(s, "#each").is_some() => block_depth += 1,
+        "/if" | "/each" => block_depth = block_depth.saturating_sub(1),
+        _ => {}
       }
     }
     Ok(Some(2 + rel))

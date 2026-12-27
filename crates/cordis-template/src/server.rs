@@ -53,12 +53,13 @@ fn remaining(deadline: Instant) -> Option<Duration> {
   Some(deadline.saturating_duration_since(Instant::now()))
 }
 
-async fn collect_head_nodes(
-  req: &Request, title: String, head: &RenderHead, opts: &mut RenderOptions, deadline: Instant, cancel: &Arc<AtomicBool>, slot_errors: &SlotErrorStore,
+async fn maybe_collect_head(
+  req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &mut RenderOptions, deadline: Instant, cancel: &Arc<AtomicBool>, slot_errors: &SlotErrorStore,
 ) -> Result<Vec<Html>, ServerError> {
+  let Some((h_svc, title)) = head.zip(page_title) else { return Ok(Vec::new()) };
   let page = PageInfo::new(req.path().to_owned(), title).with_response_meta(opts.response.clone());
   opts.render_timeout = remaining(deadline);
-  run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(head.collect_async_with_options(&page, opts), Some(cancel), slot_errors)).await
+  run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(h_svc.collect_async_with_options(&page, opts), Some(cancel), slot_errors)).await
 }
 
 struct CancelOnDrop(Arc<AtomicBool>, bool);
@@ -127,20 +128,16 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         return Ok(None);
       }
       let (deadline, cancel) = (Instant::now() + t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT), Arc::new(AtomicBool::new(false)));
-      let mut guard = CancelOnDrop(Arc::clone(&cancel), true);
-      let active_resolver = slots_active.then_some(resolver).flatten();
+      let (mut guard, active_resolver, slot_errors) = (CancelOnDrop(Arc::clone(&cancel), true), slots_active.then_some(resolver).flatten(), SlotErrorStore::default());
       let page_title = head_active.then(|| props.get("title").and_then(|v| if let TemplateValue::String(s) = v { Some(s.clone()) } else { None }).unwrap_or_default());
       if stream {
-        let (auto_detect_bots, slot_errors) = (t.auto_detect_bots(), SlotErrorStore::default());
-        let slot_errors_bg = slot_errors.clone();
+        let (auto_detect_bots, slot_errors_bg) = (t.auto_detect_bots(), slot_errors.clone());
         let (mut html, rc, permit) =
           render_mounted(t, resolved, permit, deadline, &cancel, active_resolver, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
         let mut opts = if auto_detect_bots { rc.options.with_user_agent(req.header_first("user-agent")) } else { rc.options };
-        if let (Some(h_svc), Some(title)) = (head.as_ref(), page_title) {
-          let nodes = collect_head_nodes(&req, title, h_svc, &mut opts, deadline, &cancel, &slot_errors).await?;
-          if !nodes.is_empty() {
-            html = fragment([Html::Head(nodes), html]);
-          }
+        let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &cancel, &slot_errors).await?;
+        if !nodes.is_empty() {
+          html = fragment([Html::Head(nodes), html]);
         }
         opts.render_timeout = remaining(deadline);
         let error_mode = opts.error_mode;
@@ -150,24 +147,21 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       } else {
         let (mut html, mut opts, _permit) = if slots_active {
           let (seg_buf, mut rc, permit) =
-            render_mounted(t, resolved, permit, deadline, &cancel, active_resolver, move |tpl, rc| eval_root(tpl, &props, EvalCtx::from_render_context(rc), true)).await?;
+            render_mounted(t, resolved, permit, deadline, &cancel, active_resolver, move |tpl, rc| eval_root(tpl, &props, &EvalCtx::from_render_context(rc), true)).await?;
           rc.options.render_timeout = remaining(deadline);
           (run_ssr_until(deadline, rc.options.error_mode, &cancel, resolve_async_segments(seg_buf, &rc)).await?, rc.options, permit)
         } else {
           let (rendered, rc, permit) = render_mounted(t, resolved, permit, deadline, &cancel, None, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
           (rendered, rc.options, permit)
         };
-        if let (Some(h_svc), Some(title)) = (head.as_ref(), page_title) {
-          let slot_errors = SlotErrorStore::default();
-          let nodes = collect_head_nodes(&req, title, h_svc, &mut opts, deadline, &cancel, &slot_errors).await?;
-          if !nodes.is_empty() {
-            opts.render_timeout = remaining(deadline);
-            let (scripts, modules) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules));
-            let res =
-              run_ssr_until(deadline, opts.error_mode, &cancel, await_cancellable(render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &opts), Some(&cancel), &slot_errors)).await;
-            (opts.bootstrap_scripts, opts.bootstrap_modules) = (scripts, modules);
-            html = res?;
-          }
+        let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &cancel, &slot_errors).await?;
+        if !nodes.is_empty() {
+          opts.render_timeout = remaining(deadline);
+          let (scripts, modules) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules));
+          let res =
+            run_ssr_until(deadline, opts.error_mode, &cancel, await_cancellable(render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &opts), Some(&cancel), &slot_errors)).await;
+          (opts.bootstrap_scripts, opts.bootstrap_modules) = (scripts, modules);
+          html = res?;
         }
         guard.1 = false;
         res.set_html_with_options(html, &opts);

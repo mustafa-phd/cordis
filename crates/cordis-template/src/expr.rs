@@ -35,16 +35,8 @@ impl<'a> ScopeTable<'a> {
     s
   }
   pub(crate) fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
-    (
-      name,
-      self.map.as_mut().map_or_else(
-        || {
-          self.small.push((name, slot));
-          None
-        },
-        |m| m.insert(name, slot),
-      ),
-    )
+    let prev = self.map.as_mut().map_or_else(|| (self.small.push((name, slot)), None).1, |m| m.insert(name, slot));
+    (name, prev)
   }
   pub(crate) fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
     match (&mut self.map, prev) {
@@ -57,14 +49,10 @@ impl<'a> ScopeTable<'a> {
 
 pub(crate) fn compile_expr_into<F: Fn(&str) -> Option<u32>>(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &F) -> Result<ExprId, TemplateError> {
   let max_depth = limits.max_depth.min(MAX_EXEC_BUILD_DEPTH);
-  if max_depth == 0 {
-    return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: 0 }, base));
-  }
+  (max_depth > 0).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::DepthExceeded { limit: 0 }, base))?;
   let mut p = ExprParser { s: src, i: 0, base, depth: 1, max_depth, arena, lookup_slot };
   p.ws();
-  if p.i >= p.s.len() {
-    return Err(TemplateError::parse("empty expression", base));
-  }
+  (p.i < p.s.len()).then_some(()).ok_or_else(|| TemplateError::parse("empty expression", base))?;
   let (expr, _) = p.parse_ternary()?;
   p.ws();
   (p.i >= p.s.len()).then_some(expr).ok_or_else(|| TemplateError::parse(format!("unexpected trailing token `{}`", &p.s[p.i..]), p.span()))
@@ -148,9 +136,7 @@ struct ExprParser<'a, 's, F: Fn(&str) -> Option<u32>> {
 }
 impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
   fn push(&mut self, node: ExprNode) -> Result<ExprId, TemplateError> {
-    if self.arena.len() >= MAX_EXPR_NODES {
-      return Err(TemplateError::parse(format!("expression arena exceeds maximum of {MAX_EXPR_NODES} nodes"), self.span()));
-    }
+    (self.arena.len() < MAX_EXPR_NODES).then_some(()).ok_or_else(|| TemplateError::parse(format!("expression arena exceeds maximum of {MAX_EXPR_NODES} nodes"), self.span()))?;
     let id = ExprId(self.arena.len() as u32);
     self.arena.push(node);
     Ok(id)
@@ -275,9 +261,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
   fn parse_list(&mut self, close: u8) -> Result<(Vec<ExprId>, u16), TemplateError> {
     let (mut out, mut peak) = (Vec::new(), 1usize);
     while !self.eat_byte(close) {
-      if out.len() >= MAX_EXPR_ARITY {
-        return Err(TemplateError::parse(format!("expression arity exceeds maximum of {MAX_EXPR_ARITY}"), self.span()));
-      }
+      (out.len() < MAX_EXPR_ARITY).then_some(()).ok_or_else(|| TemplateError::parse(format!("expression arity exceeds maximum of {MAX_EXPR_ARITY}"), self.span()))?;
       let (id, arg_peak) = self.scoped_depth(true, Self::parse_ternary)?;
       peak = peak.max(out.len().saturating_add(usize::from(arg_peak)));
       self.check_peak(peak)?;
@@ -367,7 +351,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
         'n' => '\n',
         'r' => '\r',
         't' => '\t',
-        o => o,
+        _ => e,
       });
       cur = pos + 1 + e.len_utf8();
       rel = find_byte2(q, b'\\', &bytes[cur..]).ok_or_else(|| TemplateError::parse("unterminated string literal", sp0()))?;
