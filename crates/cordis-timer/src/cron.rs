@@ -2,22 +2,29 @@
 use cordis_core::civil_from_days;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{borrow::Cow, fmt, str::FromStr};
-macro_rules! def_consts { ($($v:vis $n:ident : $t:ty = $e:expr;)*) => { $($v const $n: $t = $e;)* }; }
-macro_rules! def_fns {
-  ($( $(#[$m:meta])* $v:vis fn $n:ident ( $($p:tt)* ) -> $r:ty => $b:expr ; )*) => { $( $(#[$m])* $v fn $n($($p)*) -> $r { $b } )* };
-  (const $( $(#[$m:meta])* $v:vis fn $n:ident ( $($p:tt)* ) -> $r:ty => $b:expr ; )*) => { $( $(#[$m])* $v const fn $n($($p)*) -> $r { $b } )* };
-}
-def_consts!(
-  SECS_PER_DAY: i64 = 86_400; MAX_CRON_ERROR_BYTES: usize = 4096;
-  pub MIN_UTC_OFFSET_SECS: i32 = -43_200; pub MAX_UTC_OFFSET_SECS: i32 = 50_400;
-  pub MAX_CRON_EXPR_BYTES: usize = 1024; pub MAX_CRON_FIELD_SEGMENTS: usize = 64;
-  DOM_WILD: u8 = 1; DOW_WILD: u8 = 2; DOM_LW: u8 = 4; ALL_DAYS_WILD: u8 = 3;
-  FLAG_ALL_WILD: u8 = 8; FLAG_DOW_ONLY: u8 = 16; FLAG_DOM_SIMPLE: u8 = 32; FLAG_EVERY_SEC: u8 = 64; FLAG_SINGLE_TOD: u8 = 128;
-  ALL_MONTHS_MASK: u16 = 0x1FFE; MONTHS_31_MASK: u16 = 0x15AA; ALL_60_MASK: u64 = (1u64 << 60) - 1; ALL_24_MASK: u32 = (1u32 << 24) - 1;
-  F_SEC: u8 = 0; F_MIN: u8 = 1; F_HOUR: u8 = 2; F_DOM: u8 = 3; F_MON: u8 = 4; F_DOW: u8 = 5;
-);
+const SECS_PER_DAY: i64 = 86_400;
+pub const MIN_UTC_OFFSET_SECS: i32 = -43_200;
+pub const MAX_UTC_OFFSET_SECS: i32 = 50_400;
+pub const MAX_CRON_EXPR_BYTES: usize = 1024;
+pub const MAX_CRON_FIELD_SEGMENTS: usize = 64;
+const DOM_WILD: u8 = 1;
+const DOW_WILD: u8 = 2;
+const DOM_LW: u8 = 4;
+const ALL_DAYS_WILD: u8 = 3;
+const FLAG_ALL_WILD: u8 = 8;
+const FLAG_DOW_ONLY: u8 = 16;
+const FLAG_DOM_SIMPLE: u8 = 32;
+const FLAG_EVERY_SEC: u8 = 64;
+const FLAG_SINGLE_TOD: u8 = 128;
+const ALL_MONTHS_MASK: u16 = 0x1FFE;
+const ALL_60_MASK: u64 = (1u64 << 60) - 1;
+const ALL_24_MASK: u32 = (1u32 << 24) - 1;
+const F_DOM: u8 = 3;
+const F_MON: u8 = 4;
+const F_DOW: u8 = 5;
+const FIELD_NAMES: [&str; 6] = ["second", "minute", "hour", "day-of-month", "month", "day-of-week"];
 #[cfg(feature = "cron-tz")]
-def_consts!(pub MAX_TIMEZONE_BYTES: usize = 128; MAX_TRANSITION_TIME_SECS: i32 = 167 * 3600 + 59 * 60 + 59; DEFAULT_TRANSITION_TIME_SECS: i32 = 7200; MAX_DST_SEGMENT_STEPS: usize = 128;);
+pub const MAX_TIMEZONE_BYTES: usize = 128;
 const MAX_D: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const CUM_DAYS: [[u16; 12]; 2] = [[0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334], [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]];
 const STEP_60_MASKS: [u64; 61] = {
@@ -35,13 +42,14 @@ fn de_bounded_string<'de, const MAX: usize, D: Deserializer<'de>>(d: D) -> Resul
   let s = String::deserialize(d)?;
   (s.len() <= MAX).then_some(s).ok_or_else(|| serde::de::Error::custom(format!("string length exceeds maximum of {MAX} bytes")))
 }
-def_fns!(const fn field_name(kind: u8) -> &'static str => ["second", "minute", "hour", "day-of-month", "month", "day-of-week"][kind as usize];);
-def_fns!(fn check_utc_offset(off: i32) -> Result<i32, CronError> => (MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&off).then_some(off).ok_or_else(|| CronError(format!("UTC offset {off}s out of range ({MIN_UTC_OFFSET_SECS}..={MAX_UTC_OFFSET_SECS})"))););
+fn check_utc_offset(off: i32) -> Result<i32, CronError> {
+  (MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&off).then_some(off).ok_or_else(|| CronError(format!("UTC offset {off}s out of range ({MIN_UTC_OFFSET_SECS}..={MAX_UTC_OFFSET_SECS})")))
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CronError(String);
 impl<'de> Deserialize<'de> for CronError {
   fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    de_bounded_string::<MAX_CRON_ERROR_BYTES, D>(d).map(Self)
+    de_bounded_string::<4096, D>(d).map(Self)
   }
 }
 impl fmt::Display for CronError {
@@ -50,7 +58,7 @@ impl fmt::Display for CronError {
   }
 }
 impl std::error::Error for CronError {}
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum ExprText {
   Inline(u8, [u8; 30]),
   Heap(Box<str>),
@@ -69,12 +77,6 @@ impl ExprText {
     }
   }
 }
-impl PartialEq for ExprText {
-  fn eq(&self, other: &Self) -> bool {
-    self.as_str() == other.as_str()
-  }
-}
-impl Eq for ExprText {}
 impl fmt::Debug for ExprText {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     fmt::Debug::fmt(self.as_str(), f)
@@ -102,11 +104,15 @@ mod tz {
     pub fold: DstFoldPolicy,
   }
   impl DstPolicy {
-    def_fns!(const
-      pub fn new(gap: DstGapPolicy, fold: DstFoldPolicy) -> Self => Self { gap, fold };
-      pub fn with_gap(self, gap: DstGapPolicy) -> Self => Self { gap, ..self };
-      pub fn with_fold(self, fold: DstFoldPolicy) -> Self => Self { fold, ..self };
-    );
+    pub const fn new(gap: DstGapPolicy, fold: DstFoldPolicy) -> Self {
+      Self { gap, fold }
+    }
+    pub const fn with_gap(self, gap: DstGapPolicy) -> Self {
+      Self { gap, ..self }
+    }
+    pub const fn with_fold(self, fold: DstFoldPolicy) -> Self {
+      Self { fold, ..self }
+    }
   }
   macro_rules! impl_validated_serde {
     ($($ty:ty),*) => {
@@ -130,17 +136,12 @@ mod tz {
   }
   impl DstTransition {
     fn validate(self) -> Result<Self, CronError> {
-      match self {
-        Self::MonthWeekDay { month, week, weekday, .. } => {
-          check_range(month, 1, 12, "month")?;
-          check_range(week, 1, 5, "week")?;
-          check_range(weekday, 0, 6, "weekday")?;
-        }
-        Self::Julian1 { day, .. } => check_range(day, 1, 365, "Julian day")?,
-        Self::Julian0 { day, .. } => check_range(day, 0, 365, "zero-based Julian day")?,
-      }
-      let t = self.time_secs();
-      (-MAX_TRANSITION_TIME_SECS..=MAX_TRANSITION_TIME_SECS).contains(&t).then_some(self).ok_or_else(|| CronError(format!("DST transition time {t}s out of range")))
+      let t = match self {
+        Self::MonthWeekDay { month, week, weekday, time_secs } => (check_range(month, 1, 12, "month")?, check_range(week, 1, 5, "week")?, check_range(weekday, 0, 6, "weekday")?, time_secs).3,
+        Self::Julian1 { day, time_secs } => (check_range(day, 1, 365, "Julian day")?, time_secs).1,
+        Self::Julian0 { day, time_secs } => (check_range(day, 0, 365, "zero-based Julian day")?, time_secs).1,
+      };
+      (-604_799..=604_799).contains(&t).then_some(self).ok_or_else(|| CronError(format!("DST transition time {t}s out of range")))
     }
     const fn time_secs(self) -> i32 {
       match self {
@@ -245,15 +246,29 @@ mod tz {
       ensure!(!tz.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()), CronError(format!("invalid whitespace or control character in timezone '{tz}'")));
       lookup_iana_zone(tz).map_or_else(|| parse_posix_tz(tz), Ok)
     }
-    def_fns!(
-      pub fn fixed_offset(utc_offset_secs: i32) -> Result<Self, CronError> => check_utc_offset(utc_offset_secs).map(|off| if off == 0 { Self::Utc } else { Self::FixedOffset(off) });
-      pub fn validate(self) -> Result<Self, CronError> => match self { Self::Utc => Ok(Self::Utc), Self::FixedOffset(off) => Self::fixed_offset(off), Self::Dst(r) => r.validate().map(Self::Dst) };
-      pub fn offset_at_utc(&self, utc_secs: i64) -> i32 => if let Self::Dst(rule) = self { rule.offset_at_utc(utc_secs) } else { self.std_offset_secs() };
-    );
-    def_fns!(const
-      pub fn dst(rule: DstRule) -> Self => Self::Dst(rule);
-      pub fn std_offset_secs(&self) -> i32 => match self { Self::Utc => 0, Self::FixedOffset(off) => *off, Self::Dst(rule) => rule.std_offset_secs };
-    );
+    pub fn fixed_offset(utc_offset_secs: i32) -> Result<Self, CronError> {
+      check_utc_offset(utc_offset_secs).map(|off| if off == 0 { Self::Utc } else { Self::FixedOffset(off) })
+    }
+    pub fn validate(self) -> Result<Self, CronError> {
+      match self {
+        Self::Utc => Ok(Self::Utc),
+        Self::FixedOffset(off) => Self::fixed_offset(off),
+        Self::Dst(r) => r.validate().map(Self::Dst),
+      }
+    }
+    pub fn offset_at_utc(&self, utc_secs: i64) -> i32 {
+      if let Self::Dst(rule) = self { rule.offset_at_utc(utc_secs) } else { self.std_offset_secs() }
+    }
+    pub const fn dst(rule: DstRule) -> Self {
+      Self::Dst(rule)
+    }
+    pub const fn std_offset_secs(&self) -> i32 {
+      match self {
+        Self::Utc => 0,
+        Self::FixedOffset(off) => *off,
+        Self::Dst(rule) => rule.std_offset_secs,
+      }
+    }
   }
   impl FromStr for CronTimeZone {
     type Err = CronError;
@@ -261,7 +276,9 @@ mod tz {
       Self::parse(s)
     }
   }
-  def_fns!(const fn mwd(month: u8, week: u8, weekday: u8, hour: i32, min: i32) -> DstTransition => DstTransition::MonthWeekDay { month, week, weekday, time_secs: hour * 3600 + min * 60 };);
+  const fn mwd(month: u8, week: u8, weekday: u8, hour: i32, min: i32) -> DstTransition {
+    DstTransition::MonthWeekDay { month, week, weekday, time_secs: hour * 3600 + min * 60 }
+  }
   fn lookup_iana_zone(name: &str) -> Option<CronTimeZone> {
     const NA: (DstTransition, DstTransition) = (mwd(3, 2, 0, 2, 0), mwd(11, 1, 0, 2, 0));
     const AU: (DstTransition, DstTransition) = (mwd(10, 1, 0, 2, 0), mwd(4, 1, 0, 3, 0));
@@ -326,20 +343,14 @@ mod tz {
   }
   fn parse_hms_offset<'a>(s: &'a str, max_hour: u32, full: &str) -> Result<(i32, &'a str), CronError> {
     let (sign, rest) = s.strip_prefix('+').map_or_else(|| s.strip_prefix('-').map_or((1i32, s), |r| (-1, r)), |r| (1, r));
-    let (h, mut rest) = parse_uint_prefix(rest, if max_hour >= 100 { 3 } else { 2 }, max_hour, "hour out of range", full)?;
-    let (m, sec) = if let Some(r) = rest.strip_prefix(':') {
-      let (m, r) = parse_uint_prefix(r, 2, 59, "minute out of range", full)?;
-      let (sec, r) = r.strip_prefix(':').map_or(Ok((0, r)), |r2| parse_uint_prefix(r2, 2, 59, "second out of range", full))?;
-      rest = r;
-      (m, sec)
-    } else {
-      (0, 0)
-    };
+    let (h, rest) = parse_uint_prefix(rest, if max_hour >= 100 { 3 } else { 2 }, max_hour, "hour out of range", full)?;
+    let (has_m, (m, rest)) = rest.strip_prefix(':').map_or(Ok((false, (0, rest))), |r| parse_uint_prefix(r, 2, 59, "minute out of range", full).map(|v| (true, v)))?;
+    let (sec, rest) = if has_m { rest.strip_prefix(':').map_or(Ok((0, rest)), |r| parse_uint_prefix(r, 2, 59, "second out of range", full))? } else { (0, rest) };
     let total = (h as i32).checked_mul(3600).and_then(|v| v.checked_add((m as i32) * 60 + sec as i32)).and_then(|v| v.checked_mul(sign)).ok_or_else(|| tz_err("offset overflow", full))?;
     Ok((total, rest))
   }
   fn parse_posix_transition<'a>(s: &'a str, full: &str) -> Result<(DstTransition, &'a str), CronError> {
-    let parse_time = |r: &'a str| r.strip_prefix('/').map_or(Ok((DEFAULT_TRANSITION_TIME_SECS, r)), |x| parse_hms_offset(x, 167, full));
+    let parse_time = |r: &'a str| r.strip_prefix('/').map_or(Ok((7200, r)), |x| parse_hms_offset(x, 167, full));
     let (tr, rest) = if let Some(r) = s.strip_prefix('M') {
       let (mo, r) = parse_uint_prefix(r, 2, 99, "", full)?;
       let (wk, r) = parse_uint_prefix(r.strip_prefix('.').ok_or_else(|| tz_err("malformed M-rule", full))?, 1, 9, "", full)?;
@@ -361,14 +372,15 @@ mod tz {
     let std_utc_off = check_utc_offset(posix_std_off.checked_neg().ok_or_else(|| tz_err("offset overflow", tz))?)?;
     ret_if!(rest.is_empty(), CronTimeZone::fixed_offset(std_utc_off));
     let rest = parse_tz_abbr(rest, tz)?;
-    let (dst_utc_off, rest) = if rest.starts_with(',') {
-      (check_utc_offset(std_utc_off.checked_add(3600).ok_or_else(|| tz_err("DST offset overflow", tz))?)?, rest)
-    } else if matches!(rest.as_bytes().first(), Some(&b'+' | &b'-' | b'0'..=b'9')) {
-      let (off, r) = parse_hms_offset(rest, 24, tz)?;
-      (check_utc_offset(off.checked_neg().ok_or_else(|| tz_err("DST offset overflow", tz))?)?, r)
-    } else {
-      return Err(tz_err("missing DST transition rules", tz));
+    let (raw_dst, rest) = match rest.as_bytes().first() {
+      Some(b',') => (std_utc_off.checked_add(3600), rest),
+      Some(&b'+' | &b'-' | b'0'..=b'9') => {
+        let (off, r) = parse_hms_offset(rest, 24, tz)?;
+        (off.checked_neg(), r)
+      }
+      _ => return Err(tz_err("missing DST transition rules", tz)),
     };
+    let dst_utc_off = check_utc_offset(raw_dst.ok_or_else(|| tz_err("DST offset overflow", tz))?)?;
     let (start, rest) = parse_posix_transition(rest.strip_prefix(',').ok_or_else(|| tz_err("expected ',' before DST start rule", tz))?, tz)?;
     let (end, rest) = parse_posix_transition(rest.strip_prefix(',').ok_or_else(|| tz_err("expected ',' before DST end rule", tz))?, tz)?;
     ensure!(rest.is_empty(), tz_err("unexpected trailing characters", tz));
@@ -379,25 +391,16 @@ mod tz {
 pub use tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronSchedule {
-  uniform_recip: u64,
-  second: u64,
-  minute: u64,
-  hour: u32,
-  first_sod: u32,
-  first_ms: u32,
-  uniform_period: u32,
-  dom: [u32; 3],
-  month: u16,
-  dow: [u8; 2],
-  flags: u8,
-  first_sec: u8,
+  // (second, minute, hour, dom, month, dow, dow_nth)
+  m: (u64, u64, u32, [u32; 3], u16, [u8; 2], u64),
+  // (uniform_recip, first_sod, first_ms, uniform_period, flags, first_sec)
+  f: (u64, u32, u32, u32, u8, u8),
   #[cfg(not(feature = "cron-tz"))]
   utc_offset_secs: i32,
   #[cfg(feature = "cron-tz")]
   timezone: CronTimeZone,
   #[cfg(feature = "cron-tz")]
   dst_policy: DstPolicy,
-  dow_nth: u64,
   expression: ExprText,
 }
 const fn compute_uniform_period(second: u64, minute: u64, hour: u32) -> u32 {
@@ -474,12 +477,11 @@ impl CronSchedule {
       (s, m, h, dm, mo, dw, 0u64, fl)
     } else {
       let (five, [s, m, h, d, mo, dw]) = split_cron_fields(trimmed)?;
-      let (second, minute, hour, month) =
-        (if five { 1 } else { parse_mask(s, F_SEC, 0, 59)? }, parse_mask(m, F_MIN, 0, 59)?, parse_mask(h, F_HOUR, 0, 23)? as u32, parse_mask(mo, F_MON, 1, 12)? as u16);
+      let (second, minute, hour, month) = (if five { 1 } else { parse_mask(s, 0, 0, 59)? }, parse_mask(m, 1, 0, 59)?, parse_mask(h, 2, 0, 23)? as u32, parse_mask(mo, F_MON, 1, 12)? as u16);
       let ((dom, dom_flags), (dow, dow_nth, dow_flags)) = (parse_dom(d)?, parse_dow(dw)?);
       let flags = dom_flags | dow_flags;
       ensure!(
-        !(flags & DOM_WILD == 0 && flags & DOW_WILD != 0 && (month & MONTHS_31_MASK) == 0)
+        !(flags & DOM_WILD == 0 && flags & DOW_WILD != 0 && (month & 0x15AA) == 0)
           || MAX_D.iter().enumerate().any(|(i, &md)| (month & (1 << (i + 1))) != 0 && (flags & DOM_LW != 0 || ((dom[0] | dom[2]) & valid_days(md)) != 0 || (dom[1] & ((1u32 << md) - 1)) != 0)),
         CronError("cron month and day-of-month combination can never occur".into())
       );
@@ -488,9 +490,7 @@ impl CronSchedule {
     let mut uniform_period = compute_uniform_period(second, minute, hour);
     if month == ALL_MONTHS_MASK && (flags & ALL_DAYS_WILD) == ALL_DAYS_WILD {
       flags |= FLAG_ALL_WILD;
-      if second == ALL_60_MASK && minute == ALL_60_MASK && hour == ALL_24_MASK {
-        (flags, uniform_period) = (flags | FLAG_EVERY_SEC, 1);
-      }
+      (second == ALL_60_MASK && minute == ALL_60_MASK && hour == ALL_24_MASK).then(|| (flags, uniform_period) = (flags | FLAG_EVERY_SEC, 1));
     } else if month == ALL_MONTHS_MASK && (flags & DOM_WILD) != 0 && (flags & DOW_WILD) == 0 && dow_nth == 0 && dow[1] == 0 && (dow[0] & 0x7F) != 0 {
       flags |= FLAG_DOW_ONLY;
     }
@@ -498,26 +498,16 @@ impl CronSchedule {
       | (u8::from(second.count_ones() == 1 && minute.count_ones() == 1 && hour.count_ones() == 1) * FLAG_SINGLE_TOD);
     let (first_sec, first_min, first_hour) = (second.trailing_zeros() as u8, minute.trailing_zeros() as u8, hour.trailing_zeros() as u8);
     let first_ms = u32::from(first_min) * 60 + u32::from(first_sec);
+    let recip = if matches!(uniform_period, 0 | 1 | 86_400) { 0 } else { (u64::MAX / u64::from(uniform_period)).wrapping_add(1) };
     Ok(Self {
-      uniform_recip: uniform_recip_for(uniform_period),
-      second,
-      minute,
-      hour,
-      first_sod: u32::from(first_hour) * 3600 + first_ms,
-      first_ms,
-      uniform_period,
-      dom,
-      month,
-      dow,
-      flags,
-      first_sec,
+      m: (second, minute, hour, dom, month, dow, dow_nth),
+      f: (recip, u32::from(first_hour) * 3600 + first_ms, first_ms, uniform_period, flags, first_sec),
       #[cfg(not(feature = "cron-tz"))]
       utc_offset_secs: 0,
       #[cfg(feature = "cron-tz")]
       timezone: CronTimeZone::Utc,
       #[cfg(feature = "cron-tz")]
       dst_policy: DstPolicy::default(),
-      dow_nth,
       expression: ExprText::new(trimmed),
     })
   }
@@ -560,7 +550,7 @@ impl CronSchedule {
   #[cfg(feature = "cron-tz")]
   fn next_utc_secs_dst(&self, mut cur_utc: i64, rule: DstRule) -> Option<i64> {
     let max_off = i64::from(rule.max_offset_secs());
-    for _ in 0..MAX_DST_SEGMENT_STEPS {
+    for _ in 0..128 {
       let mut seg = rule.segment_at_utc(cur_utc, true)?;
       let (off, prev_off, next_off) = (i64::from(seg.2), i64::from(seg.3), i64::from(seg.4));
       if cur_utc == seg.0 && off > prev_off && self.dst_policy.gap == DstGapPolicy::ShiftForward {
@@ -569,7 +559,7 @@ impl CronSchedule {
       let fold_second = self.dst_policy.fold == DstFoldPolicy::Second;
       let mut fold_start = (!seg.5 && next_off < off).then(|| seg.1.checked_sub(off - next_off)).flatten();
       if fold_second && fold_start.is_some_and(|s| cur_utc >= s) {
-        cur_utc = seg.1;
+        (cur_utc = seg.1);
         continue;
       }
       let local_start =
@@ -592,89 +582,83 @@ impl CronSchedule {
   }
   #[inline(always)]
   fn next_sod_delta(&self, sod: u32) -> Option<u32> {
-    ret_if!((self.flags & FLAG_SINGLE_TOD) != 0, (sod <= self.first_sod).then(|| self.first_sod - sod));
-    let p = self.uniform_period;
+    ret_if!((self.f.4 & FLAG_SINGLE_TOD) != 0, (sod <= self.f.1).then(|| self.f.1 - sod));
+    let p = self.f.3;
     if p != 0 && p < SECS_PER_DAY as u32 {
-      ret_if!(sod <= self.first_sod, Some(self.first_sod - sod));
-      let rem = fastmod_u32(sod - self.first_sod, p, self.uniform_recip);
+      ret_if!(sod <= self.f.1, Some(self.f.1 - sod));
+      let rem = fastmod_u32(sod - self.f.1, p, self.f.0);
       let delta = if rem == 0 { 0 } else { p - rem };
       return (sod + delta < SECS_PER_DAY as u32).then_some(delta);
     }
-    let (h, rem) = ((sod / 3600) as u8, sod % 3600);
-    let (m, s) = ((rem / 60) as u8, (rem % 60) as u8);
-    if (self.hour & (1u32 << h)) != 0 {
-      if (self.minute & (1u64 << m)) != 0
-        && let Some(ns) = next_bit(self.second, s)
+    let ((h, rem), (m, s)) = (((sod / 3600) as u8, sod % 3600), (((sod % 3600) / 60) as u8, (sod % 60) as u8));
+    if (self.m.2 & (1u32 << h)) != 0 {
+      if (self.m.1 & (1u64 << m)) != 0
+        && let Some(ns) = next_bit(self.m.0, s)
       {
         return Some(u32::from(ns - s));
       }
-      if let Some(nm) = next_bit(self.minute, m + 1) {
-        return Some(u32::from(nm) * 60 + u32::from(self.first_sec) - rem);
+      if let Some(nm) = next_bit(self.m.1, m + 1) {
+        return Some(u32::from(nm) * 60 + u32::from(self.f.5) - rem);
       }
     }
-    next_bit(u64::from(self.hour), h + 1).map(|nh| u32::from(nh) * 3600 + self.first_ms - sod)
+    next_bit(u64::from(self.m.2), h + 1).map(|nh| u32::from(nh) * 3600 + self.f.2 - sod)
   }
   #[inline]
   fn next_local_secs_at_or_after(&self, local_secs: i64) -> Option<i64> {
-    if (self.flags & FLAG_ALL_WILD) != 0 {
-      ret_if!((self.flags & FLAG_EVERY_SEC) != 0, Some(local_secs));
+    if (self.f.4 & FLAG_ALL_WILD) != 0 {
+      ret_if!((self.f.4 & FLAG_EVERY_SEC) != 0, Some(local_secs));
       let sod = if local_secs >= 0 { (local_secs as u64 % SECS_PER_DAY as u64) as u32 } else { local_secs.rem_euclid(SECS_PER_DAY) as u32 };
-      let p = self.uniform_period;
+      let p = self.f.3;
       let delta = if p == SECS_PER_DAY as u32 {
-        if sod <= self.first_sod { self.first_sod - sod } else { SECS_PER_DAY as u32 + self.first_sod - sod }
+        if sod <= self.f.1 { self.f.1 - sod } else { SECS_PER_DAY as u32 + self.f.1 - sod }
       } else if p != 0 {
-        let n = if sod >= self.first_sod { sod - self.first_sod } else { sod + (SECS_PER_DAY as u32 - self.first_sod) };
-        let rem = fastmod_u32(n, p, self.uniform_recip);
+        let rem = fastmod_u32(if sod >= self.f.1 { sod - self.f.1 } else { sod + (SECS_PER_DAY as u32 - self.f.1) }, p, self.f.0);
         if rem == 0 { 0 } else { p - rem }
       } else {
-        self.next_sod_delta(sod).unwrap_or(SECS_PER_DAY as u32 + self.first_sod - sod)
+        self.next_sod_delta(sod).unwrap_or(SECS_PER_DAY as u32 + self.f.1 - sod)
       };
       return local_secs.checked_add(i64::from(delta));
     }
     self.next_local_secs_calendar(local_secs)
   }
   fn next_local_secs_calendar(&self, local_secs: i64) -> Option<i64> {
-    let (days, sod) = if local_secs >= 0 {
-      ((local_secs as u64 / SECS_PER_DAY as u64) as i64, (local_secs as u64 % SECS_PER_DAY as u64) as u32)
-    } else {
-      (local_secs.div_euclid(SECS_PER_DAY), local_secs.rem_euclid(SECS_PER_DAY) as u32)
-    };
-    if (self.flags & FLAG_DOW_ONLY) != 0 {
-      let (dow, dow_mask) = (dow_from_days(days), self.dow[0] & 0x7F);
+    let days = div_euclid_pos(local_secs, SECS_PER_DAY);
+    let sod = local_secs.wrapping_sub(days.wrapping_mul(SECS_PER_DAY)) as u32;
+    if (self.f.4 & FLAG_DOW_ONLY) != 0 {
+      let (dow, dow_mask) = (dow_from_days(days), self.m.5[0] & 0x7F);
       if (dow_mask & (1u8 << dow)) != 0
         && let Some(delta) = self.next_sod_delta(sod)
       {
         return local_secs.checked_add(i64::from(delta));
       }
       let delta_days = i64::from(((u32::from(dow_mask) | (u32::from(dow_mask) << 7)) >> (dow + 1)).trailing_zeros()) + 1;
-      return local_secs.checked_add(delta_days * SECS_PER_DAY + i64::from(self.first_sod) - i64::from(sod));
+      return local_secs.checked_add(delta_days * SECS_PER_DAY + i64::from(self.f.1) - i64::from(sod));
     }
     let (y0, mon, dom) = civil_from_days(days);
-    let month_start_days = days - i64::from(dom - 1);
-    if (self.month & (1 << mon)) != 0 {
-      let simple = (self.flags & FLAG_DOM_SIMPLE) != 0;
-      let dm = if simple { self.dom[0] } else { self.day_mask_with_start(y0, mon, month_start_days) };
+    let (leap0, month_start_days) = (is_leap_year(y0), days - i64::from(dom - 1));
+    if (self.m.4 & (1 << mon)) != 0 {
+      let simple = (self.f.4 & FLAG_DOM_SIMPLE) != 0;
+      let dm = if simple { self.m.3[0] } else { self.day_mask_with_start(leap0, mon, month_start_days) };
       if (dm & (1 << dom)) != 0
         && let Some(delta) = self.next_sod_delta(sod)
       {
         return local_secs.checked_add(i64::from(delta));
       }
-      let dm = if simple && dm >= (1u32 << 29) { dm & valid_days(days_in_month_leap(is_leap_year(y0), mon)) } else { dm };
+      let dm = if simple && dm >= (1u32 << 29) { dm & valid_days(days_in_month_leap(leap0, mon)) } else { dm };
       if let Some(d) = next_bit(u64::from(dm), dom + 1) {
-        return (month_start_days + i64::from(d - 1)).checked_mul(SECS_PER_DAY)?.checked_add(i64::from(self.first_sod));
+        return (month_start_days + i64::from(d - 1)).checked_mul(SECS_PER_DAY)?.checked_add(i64::from(self.f.1));
       }
     }
-    let leap0 = is_leap_year(y0);
     let y0_start = month_start_days - i64::from(CUM_DAYS[usize::from(leap0)][usize::from(mon - 1)]);
     let (sy, sm, mut year_start) =
-      if (self.month & (1 << mon)) != 0 { if mon < 12 { (y0, mon + 1, y0_start) } else { (y0.checked_add(1)?, 1, y0_start.checked_add(365 + i64::from(leap0))?) } } else { (y0, mon, y0_start) };
+      if (self.m.4 & (1 << mon)) != 0 { if mon < 12 { (y0, mon + 1, y0_start) } else { (y0.checked_add(1)?, 1, y0_start.checked_add(365 + i64::from(leap0))?) } } else { (y0, mon, y0_start) };
     for y in sy..=sy.saturating_add(40) {
       let leap = is_leap_year(y);
       let (cum, mut mc) = (&CUM_DAYS[usize::from(leap)], if y == sy { sm } else { 1 });
-      while let Some(mo) = next_bit(u64::from(self.month), mc) {
+      while let Some(mo) = next_bit(u64::from(self.m.4), mc) {
         let d1 = year_start.checked_add(i64::from(cum[usize::from(mo - 1)]))?;
-        let dm = self.day_mask_with_start(y, mo, d1);
-        ret_if!(dm != 0, d1.checked_add(i64::from(dm.trailing_zeros() as u8 - 1))?.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(self.first_sod)));
+        let dm = self.day_mask_with_start(leap, mo, d1);
+        ret_if!(dm != 0, d1.checked_add(i64::from(dm.trailing_zeros() as u8 - 1))?.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(self.f.1)));
         mc = mo + 1;
       }
       year_start = year_start.checked_add(365 + i64::from(leap))?;
@@ -682,20 +666,20 @@ impl CronSchedule {
     None
   }
   #[inline]
-  fn day_mask_with_start(&self, y: i64, m: u8, first_day: i64) -> u32 {
-    let dim = days_in_month_leap(is_leap_year(y), m);
+  fn day_mask_with_start(&self, leap: bool, m: u8, first_day: i64) -> u32 {
+    let dim = days_in_month_leap(leap, m);
     let valid = valid_days(dim);
-    ret_if!((self.flags & FLAG_DOM_SIMPLE) != 0, self.dom[0] & valid);
-    let (dom_w, dow_w) = (self.flags & DOM_WILD != 0, self.flags & DOW_WILD != 0);
-    ret_if!(dim == 0 || (dom_w && dow_w), valid);
-    let first = if !dow_w || self.flags & DOM_LW != 0 || self.dom[2] != 0 { dow_from_days(first_day) } else { 0 };
+    ret_if!((self.f.4 & FLAG_DOM_SIMPLE) != 0, self.m.3[0] & valid);
+    let (dom_w, dow_w) = (self.f.4 & DOM_WILD != 0, self.f.4 & DOW_WILD != 0);
+    ret_if!(dom_w && dow_w, valid);
+    let first = if !dow_w || self.f.4 & DOM_LW != 0 || self.m.3[2] != 0 { dow_from_days(first_day) } else { 0 };
     let dom = if dom_w {
       0
     } else {
-      let w = self.dom[2] & valid;
-      (self.dom[0] & valid)
-        | if self.dom[1] != 0 { (self.dom[1].reverse_bits() >> (31 - dim)) & valid } else { 0 }
-        | if self.flags & DOM_LW != 0 { 1u32 << (dim - [2, 0, 0, 0, 0, 0, 1][usize::from((first + dim - 1) % 7)]) } else { 0 }
+      let w = self.m.3[2] & valid;
+      (self.m.3[0] & valid)
+        | if self.m.3[1] != 0 { (self.m.3[1].reverse_bits() >> (31 - dim)) & valid } else { 0 }
+        | if self.f.4 & DOM_LW != 0 { 1u32 << (dim - [2, 0, 0, 0, 0, 0, 1][usize::from((first + dim - 1) % 7)]) } else { 0 }
         | if w != 0 {
           let (last, sats, suns) = (1u32 << dim, w & dow_days(first, valid, 0x40), w & dow_days(first, valid, 0x01));
           (w & dow_days(first, valid, 0x3E)) | ((sats & 2) << 2) | ((sats & !2) >> 1) | ((suns & last) >> 2) | ((suns & !last) << 1)
@@ -704,24 +688,36 @@ impl CronSchedule {
         }
     };
     ret_if!(dow_w, dom);
-    let nth = if self.dow_nth == 0 { 0 } else { (0..5u32).fold(0u32, |a, k| a | (rot7(((self.dow_nth >> (k * 7)) & 0x7F) as u8, first) << (k * 7 + 1))) & valid };
-    let dow = dow_days(first, valid, self.dow[0] & 0x7F) | if self.dow[1] != 0 { dow_days(first, valid, self.dow[1] & 0x7F) & (0x7Fu32 << (dim - 6)) } else { 0 } | nth;
+    let nth = if self.m.6 == 0 { 0 } else { (0..5u32).fold(0u32, |a, k| a | (rot7(((self.m.6 >> (k * 7)) & 0x7F) as u8, first) << (k * 7 + 1))) & valid };
+    let dow = dow_days(first, valid, self.m.5[0] & 0x7F) | if self.m.5[1] != 0 { dow_days(first, valid, self.m.5[1] & 0x7F) & (0x7Fu32 << (dim - 6)) } else { 0 } | nth;
     if dom_w { dow } else { (dom | dow) & valid }
   }
 }
 #[cfg(feature = "cron-tz")]
 impl CronSchedule {
-  def_fns!(
-    pub fn parse_with_timezone(expr: &str, timezone: CronTimeZone) -> Result<Self, CronError> => Self::parse(expr)?.with_timezone(timezone);
-    pub fn parse_in_timezone(expr: &str, tz: &str) -> Result<Self, CronError> => Self::parse_with_timezone(expr, CronTimeZone::parse(tz)?);
-    pub fn with_timezone(mut self, timezone: CronTimeZone) -> Result<Self, CronError> => { self.timezone = timezone.validate()?; Ok(self) };
-  );
-  def_fns!(const
-    pub fn with_dst_policy(mut self, dst_policy: DstPolicy) -> Self => { self.dst_policy = dst_policy; self };
-    pub fn timezone(&self) -> &CronTimeZone => &self.timezone;
-    pub fn dst_policy(&self) -> DstPolicy => self.dst_policy;
-    pub fn utc_offset_secs(&self) -> i32 => self.timezone.std_offset_secs();
-  );
+  pub fn parse_with_timezone(expr: &str, timezone: CronTimeZone) -> Result<Self, CronError> {
+    Self::parse(expr)?.with_timezone(timezone)
+  }
+  pub fn parse_in_timezone(expr: &str, tz: &str) -> Result<Self, CronError> {
+    Self::parse_with_timezone(expr, CronTimeZone::parse(tz)?)
+  }
+  pub fn with_timezone(mut self, timezone: CronTimeZone) -> Result<Self, CronError> {
+    self.timezone = timezone.validate()?;
+    Ok(self)
+  }
+  pub const fn with_dst_policy(mut self, dst_policy: DstPolicy) -> Self {
+    self.dst_policy = dst_policy;
+    self
+  }
+  pub const fn timezone(&self) -> &CronTimeZone {
+    &self.timezone
+  }
+  pub const fn dst_policy(&self) -> DstPolicy {
+    self.dst_policy
+  }
+  pub const fn utc_offset_secs(&self) -> i32 {
+    self.timezone.std_offset_secs()
+  }
 }
 impl FromStr for CronSchedule {
   type Err = CronError;
@@ -772,7 +768,13 @@ impl<'de> Deserialize<'de> for CronSchedule {
     res.map_err(serde::de::Error::custom)
   }
 }
-def_fns!(const fn try_parse_small_uint(bytes: &[u8]) -> Option<u32> => match bytes { [a @ b'0'..=b'9'] => Some((*a - b'0') as u32), [a @ b'0'..=b'9', b @ b'0'..=b'9'] => Some((*a - b'0') as u32 * 10 + (*b - b'0') as u32), _ => None };);
+const fn try_parse_small_uint(bytes: &[u8]) -> Option<u32> {
+  match bytes {
+    [a @ b'0'..=b'9'] => Some((*a - b'0') as u32),
+    [a @ b'0'..=b'9', b @ b'0'..=b'9'] => Some((*a - b'0') as u32 * 10 + (*b - b'0') as u32),
+    _ => None,
+  }
+}
 fn lookup_abbr(bytes: &[u8], is_dow: bool) -> Option<u32> {
   let &[a, b, c] = bytes else { return None };
   ret_if!(!(a.is_ascii_alphabetic() && b.is_ascii_alphabetic() && c.is_ascii_alphabetic()), None);
@@ -785,12 +787,12 @@ fn lookup_abbr(bytes: &[u8], is_dow: bool) -> Option<u32> {
 }
 fn for_each_item(raw: &str, field: u8, mut f: impl FnMut(&str) -> Result<(), CronError>) -> Result<(), CronError> {
   if !raw.as_bytes().contains(&b',') {
-    ensure!(!raw.is_empty(), CronError(format!("empty segment in {} field", field_name(field))));
+    ensure!(!raw.is_empty(), CronError(format!("empty segment in {} field", FIELD_NAMES[field as usize])));
     return f(raw);
   }
   for (idx, item) in raw.split(',').enumerate() {
-    ensure!(idx < MAX_CRON_FIELD_SEGMENTS, CronError(format!("too many segments in {} field (max {MAX_CRON_FIELD_SEGMENTS})", field_name(field))));
-    ensure!(!item.is_empty(), CronError(format!("empty segment in {} field", field_name(field))));
+    ensure!(idx < MAX_CRON_FIELD_SEGMENTS, CronError(format!("too many segments in {} field (max {MAX_CRON_FIELD_SEGMENTS})", FIELD_NAMES[field as usize])));
+    ensure!(!item.is_empty(), CronError(format!("empty segment in {} field", FIELD_NAMES[field as usize])));
     f(item)?;
   }
   Ok(())
@@ -834,13 +836,13 @@ fn parse_dom(raw: &str) -> Result<([u32; 3], u8), CronError> {
   }
   let (mut dom, mut flags) = ([0u32; 3], 0u8);
   for_each_item(raw, F_DOM, |item| {
-    match item.as_bytes() {
+    let _: () = match item.as_bytes() {
       [b'L' | b'l'] => dom[1] |= 1,
       [b'L' | b'l', b'W' | b'w'] => flags |= DOM_LW,
       [b'L' | b'l', b'-', _, ..] => dom[1] |= 1u32 << parse_range(&item[2..], F_DOM, item, 1, 30, "day-of-month L offset")?,
       [.., b'W' | b'w'] => dom[2] |= 1u32 << parse_range(&item[..item.len() - 1], F_DOM, item, 1, 31, "day-of-month")?,
       b => dom[0] |= try_parse_simple_mask(b, F_DOM, 1, 31).map_or_else(|| parse_mask_item(item, F_DOM, 1, 31), Ok)? as u32,
-    }
+    };
     Ok(())
   })?;
   Ok((dom, flags))
@@ -880,7 +882,7 @@ fn parse_mask_item(item: &str, field: u8, min: u32, max: u32) -> Result<u64, Cro
   let (base, step) = match item.split_once('/') {
     Some((l, r)) if !l.is_empty() && !r.is_empty() && !r.contains('/') => {
       let s = parse_u32(r, field, item)?;
-      ensure!(s > 0, CronError(format!("step value must be > 0 in {} field", field_name(field))));
+      ensure!(s > 0, CronError(format!("step value must be > 0 in {} field", FIELD_NAMES[field as usize])));
       (l, Some(s))
     }
     Some(_) => return Err(invalid_tok(item, field)),
@@ -898,12 +900,8 @@ fn parse_mask_item(item: &str, field: u8, min: u32, max: u32) -> Result<u64, Cro
   let step = step.unwrap_or(1);
   ret_if!(step == 1 && start <= end, Ok(if is_dow && end == 7 { (if start < 7 { ((1u64 << (7 - start)) - 1) << start } else { 0 }) | 1 } else { ((1u64 << (end - start + 1)) - 1) << start }));
   let (mut mask, mut off) = (0u64, 0u32);
-  let (first_len, total) = if start <= end {
-    (end - start + 1, end - start + 1)
-  } else {
-    let fl = cmax.saturating_add(1).saturating_sub(start);
-    (fl, fl + (end - min + 1))
-  };
+  let first_len = if start <= end { end - start + 1 } else { cmax.saturating_add(1).saturating_sub(start) };
+  let total = if start <= end { first_len } else { first_len + (end - min + 1) };
   while off < total {
     let v = if off < first_len { start + off } else { min + (off - first_len) };
     mask |= 1u64 << if is_dow { v % 7 } else { v };
@@ -912,11 +910,16 @@ fn parse_mask_item(item: &str, field: u8, min: u32, max: u32) -> Result<u64, Cro
   }
   Ok(mask)
 }
-def_fns!(
-  fn invalid_tok(tok: &str, field: u8) -> CronError => CronError(format!("invalid token '{tok}' in {} field", field_name(field)));
-  fn parse_val(tok: &str, field: u8, min: u32, max: u32) -> Result<u32, CronError> => matches!(field, F_DOW | F_MON).then(|| lookup_abbr(tok.as_bytes(), field == F_DOW)).flatten().map_or_else(|| parse_range(tok, field, tok, min, max, field_name(field)), Ok);
-  fn parse_range(s: &str, field: u8, full: &str, min: u32, max: u32, label: &str) -> Result<u32, CronError> => { let v = parse_u32(s, field, full)?; (v >= min && v <= max).then_some(v).ok_or_else(|| CronError(format!("value {v} out of range for {label} ({min}..={max})"))) };
-);
+fn invalid_tok(tok: &str, field: u8) -> CronError {
+  CronError(format!("invalid token '{tok}' in {} field", FIELD_NAMES[field as usize]))
+}
+fn parse_val(tok: &str, field: u8, min: u32, max: u32) -> Result<u32, CronError> {
+  matches!(field, F_DOW | F_MON).then(|| lookup_abbr(tok.as_bytes(), field == F_DOW)).flatten().map_or_else(|| parse_range(tok, field, tok, min, max, FIELD_NAMES[field as usize]), Ok)
+}
+fn parse_range(s: &str, field: u8, full: &str, min: u32, max: u32, label: &str) -> Result<u32, CronError> {
+  let v = parse_u32(s, field, full)?;
+  (v >= min && v <= max).then_some(v).ok_or_else(|| CronError(format!("value {v} out of range for {label} ({min}..={max})")))
+}
 fn parse_u32(s: &str, field: u8, full: &str) -> Result<u32, CronError> {
   let bytes = s.as_bytes();
   if let Some(v) = try_parse_small_uint(bytes) {
@@ -928,18 +931,41 @@ fn parse_u32(s: &str, field: u8, full: &str) -> Result<u32, CronError> {
     (d <= 9).then(|| val.checked_mul(10)?.checked_add(u32::from(d))).flatten().ok_or_else(|| invalid_tok(full, field))
   })
 }
-def_fns!(
-  #[inline] fn div_euclid_pos(v: i64, d: i64) -> i64 => if v >= 0 { (v as u64 / d as u64) as i64 } else { v.div_euclid(d) };
-  #[inline] fn dow_from_days(days: i64) -> u8 => if days >= -4 { (((days + 4) as u64) % 7) as u8 } else { (days + 4).rem_euclid(7) as u8 };
-  #[inline] fn rot7(dw: u8, first: u8) -> u32 => u32::from(((dw >> first) | (dw << (7 - first))) & 0x7F);
-  #[inline] fn dow_days(first: u8, valid: u32, dw: u8) -> u32 => { let r = rot7(dw, first); ((r | (r << 7) | (r << 14) | (r << 21) | (r << 28)) << 1) & valid };
-  #[inline(always)] fn next_bit(mask: u64, from: u8) -> Option<u8> => { let s = mask >> from; (s != 0).then(|| from + s.trailing_zeros() as u8) };
-);
-def_fns!(const
-  fn is_leap_year(y: i64) -> bool => (y & 3) == 0 && (y % 100 != 0 || y % 400 == 0);
-  fn valid_days(dim: u8) -> u32 => ((1u64 << (dim as u32 + 1)) - 2) as u32;
-  fn days_in_month_leap(leap: bool, m: u8) -> u8 => if m == 2 { 28 + leap as u8 } else if m >= 1 && m <= 12 { MAX_D[(m - 1) as usize] } else { 0 };
-  fn uniform_recip_for(p: u32) -> u64 => if matches!(p, 0 | 1 | 86_400) { 0 } else { (u64::MAX / p as u64).wrapping_add(1) };
-  #[inline(always)] fn fastmod_u32(n: u32, d: u32, recip: u64) -> u32 => (((recip.wrapping_mul(n as u64) as u128) * (d as u128)) >> 64) as u32;
-  fn pack3(b: &[u8; 3]) -> u32 => u32::from_le_bytes([b[0], b[1], b[2], 0]);
-);
+#[inline]
+fn div_euclid_pos(v: i64, d: i64) -> i64 {
+  if v >= 0 { (v as u64 / d as u64) as i64 } else { v.div_euclid(d) }
+}
+#[inline]
+fn dow_from_days(days: i64) -> u8 {
+  if days >= -4 { (((days + 4) as u64) % 7) as u8 } else { (days + 4).rem_euclid(7) as u8 }
+}
+#[inline]
+fn rot7(dw: u8, first: u8) -> u32 {
+  u32::from(((dw >> first) | (dw << (7 - first))) & 0x7F)
+}
+#[inline]
+fn dow_days(first: u8, valid: u32, dw: u8) -> u32 {
+  let r = rot7(dw, first);
+  ((r | (r << 7) | (r << 14) | (r << 21) | (r << 28)) << 1) & valid
+}
+#[inline(always)]
+fn next_bit(mask: u64, from: u8) -> Option<u8> {
+  let s = mask >> from;
+  (s != 0).then(|| from + s.trailing_zeros() as u8)
+}
+const fn is_leap_year(y: i64) -> bool {
+  (y & 3) == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+const fn valid_days(dim: u8) -> u32 {
+  ((1u64 << (dim as u32 + 1)) - 2) as u32
+}
+const fn days_in_month_leap(leap: bool, m: u8) -> u8 {
+  if m == 2 { 28 + leap as u8 } else { MAX_D[(m - 1) as usize] }
+}
+#[inline(always)]
+const fn fastmod_u32(n: u32, d: u32, recip: u64) -> u32 {
+  (((recip.wrapping_mul(n as u64) as u128) * (d as u128)) >> 64) as u32
+}
+const fn pack3(b: &[u8; 3]) -> u32 {
+  u32::from_le_bytes([b[0], b[1], b[2], 0])
+}
