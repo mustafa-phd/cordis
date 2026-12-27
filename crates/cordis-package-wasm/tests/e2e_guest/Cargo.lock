@@ -58,6 +58,7 @@ dependencies = [
  "cordis-integrity",
  "postcard",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@ Escaped-by-default streaming server-side HTML renderer with out-of-order Suspens
 
 - `#![no_std]` + `alloc` core (`#![forbid(unsafe_code)]`) exporting `FragmentRequest`, `FragmentResponse`, `FragmentBody`, `HeadElement`, `HtmlNode`, and `TemplateValue` even when `default-features = false`.
 - Full streaming renderer enabled by the `runtime` feature (default): `Html`, `IntoHtml`, `ClientDirective`, `RenderHead`, `PageInfo`, `RenderOptions`, `ResponseMeta`, `StreamingMode`, `ErrorMode`, `NoncePolicy`, `PreparedStream`, and `SsrError`.
-- Optional `json` feature enables `serde_json` interoperability for `TemplateValue`.
+- Unconditional `serde_json` interoperability for `TemplateValue` (including `TemplateValue::to_json_string` under `#![no_std]` + `alloc`).
 
 ## Verification
 

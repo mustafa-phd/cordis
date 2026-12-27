@@ -236,32 +236,29 @@ fn http_validators_json_depth_and_template_value_bounds() {
     assert!(matches!(TemplateValue::from_postcard_map(&oversized), Err(cordis_integrity::codec::PostcardDecodeError::PayloadTooLarge { .. })));
   }
 
-  #[cfg(feature = "json")]
-  {
-    for (v, expected) in [
-      (TemplateValue::Float(f64::NAN), "null"),
-      (TemplateValue::Float(f64::INFINITY), "null"),
-      (TemplateValue::Float(f64::NEG_INFINITY), "null"),
-      (TemplateValue::Float(1.5), "1.5"),
-      (TemplateValue::List(vec![TemplateValue::Float(f64::NAN), TemplateValue::Float(f64::INFINITY), TemplateValue::Float(f64::NEG_INFINITY), TemplateValue::Float(-0.5)]), "[null,null,null,-0.5]"),
-    ] {
-      assert_eq!(v.to_json_string(), expected);
-    }
-    let (mut list_128, mut map_128, mut mixed_128) = (TemplateValue::Int(42), TemplateValue::Int(42), TemplateValue::Int(42));
-    for i in 0..DEFAULT_MAX_JSON_DEPTH {
-      list_128 = TemplateValue::List(vec![list_128]);
-      map_128 = TemplateValue::Map(BTreeMap::from([("a".into(), map_128)]));
-      mixed_128 = if i % 2 == 0 { TemplateValue::List(vec![mixed_128]) } else { TemplateValue::Map(BTreeMap::from([("m".into(), mixed_128)])) };
-    }
-    for (label, v128, v129) in [
-      ("list", &list_128, TemplateValue::List(vec![list_128.clone()])),
-      ("map", &map_128, TemplateValue::Map(BTreeMap::from([("a".into(), map_128.clone())]))),
-      ("mixed", &mixed_128, TemplateValue::List(vec![mixed_128.clone()])),
-    ] {
-      let (j128, j129) = (v128.to_json_string(), v129.to_json_string());
-      assert!(j128.contains("42") && !j128.contains("null"), "{label} depth 128: {j128}");
-      assert!(j129.contains("null") && !j129.contains("42"), "{label} depth 129: {j129}");
-    }
+  for (v, expected) in [
+    (TemplateValue::Float(f64::NAN), "null"),
+    (TemplateValue::Float(f64::INFINITY), "null"),
+    (TemplateValue::Float(f64::NEG_INFINITY), "null"),
+    (TemplateValue::Float(1.5), "1.5"),
+    (TemplateValue::List(vec![TemplateValue::Float(f64::NAN), TemplateValue::Float(f64::INFINITY), TemplateValue::Float(f64::NEG_INFINITY), TemplateValue::Float(-0.5)]), "[null,null,null,-0.5]"),
+  ] {
+    assert_eq!(v.to_json_string(), expected);
+  }
+  let (mut list_128, mut map_128, mut mixed_128) = (TemplateValue::Int(42), TemplateValue::Int(42), TemplateValue::Int(42));
+  for i in 0..DEFAULT_MAX_JSON_DEPTH {
+    list_128 = TemplateValue::List(vec![list_128]);
+    map_128 = TemplateValue::Map(BTreeMap::from([("a".into(), map_128)]));
+    mixed_128 = if i % 2 == 0 { TemplateValue::List(vec![mixed_128]) } else { TemplateValue::Map(BTreeMap::from([("m".into(), mixed_128)])) };
+  }
+  for (label, v128, v129) in [
+    ("list", &list_128, TemplateValue::List(vec![list_128.clone()])),
+    ("map", &map_128, TemplateValue::Map(BTreeMap::from([("a".into(), map_128.clone())]))),
+    ("mixed", &mixed_128, TemplateValue::List(vec![mixed_128.clone()])),
+  ] {
+    let (j128, j129) = (v128.to_json_string(), v129.to_json_string());
+    assert!(j128.contains("42") && !j128.contains("null"), "{label} depth 128: {j128}");
+    assert!(j129.contains("null") && !j129.contains("42"), "{label} depth 129: {j129}");
   }
 }
 
