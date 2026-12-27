@@ -183,12 +183,12 @@ async fn scoped_error_hooks_cascade_longest_prefix_first_bubble_transform_and_ov
     }
   });
 
-  // 1. Bubbling + error transformation from /api/v2 -> /api -> root-scoped -> global -> event -> default error body
+  // 1. Bubbling + error transformation from /api/v2 -> /api -> root-scoped -> global -> event -> default error
   trace.clear();
   let (st, hdrs, body) = inject_get(&server, "/api/v2/bubble").await;
-  let (err_st, err_msg, err_cd) = decode_error_fields(ErrorFormat::Legacy, &body);
+  let (err_st, err_msg, err_code) = decode_error_fields(ErrorFormat::Legacy, &body);
   assert_eq!((st, hdrs.get("content-type")), (502, Some(expected_error_ct(ErrorFormat::Legacy))));
-  assert_eq!((err_st, err_msg.as_str(), err_cd.as_deref()), (502, "api-escalated", Some("API_ESC")));
+  assert_eq!((err_st, err_msg.as_str(), err_code.as_deref()), (502, "api-escalated", Some("API_ESC")));
   assert_eq!(trace.snapshot(), vec!["v2:400:V2_RAW", "api:422:V2_MAPPED", "root-scoped:502:API_ESC", "global:502:API_ESC", "event:502:API_ESC"]);
 
   // 2. Override / recovery short-circuits parent scoped, root scoped, global, and event

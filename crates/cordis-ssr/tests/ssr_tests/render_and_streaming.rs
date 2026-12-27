@@ -503,7 +503,7 @@ fn render_options_for_request_and_csp_nonce_isolation() {
     .expect("Disabled skips CSPRNG");
   assert!(!invoked && disabled_req.nonce.is_none() && !disabled_req.response.is_sealed() && disabled_req.response.status().is_none() && disabled_req.response.headers().is_empty());
 
-  #[cfg(not(target_arch = "wasm32"))]
+  #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
   {
     let check_nonce = |n: &str| {
       assert_eq!(n.len(), 22);
@@ -516,26 +516,36 @@ fn render_options_for_request_and_csp_nonce_isolation() {
     }
     assert!(a != b && b != c && a != c);
 
-    let (fa, fb) = (base.for_request(), base.try_for_request().expect("native try_for_request"));
+    let (fa, fb) = (base.for_request(), base.try_for_request().expect("native/wasi try_for_request"));
     let (na, nb) = (fa.nonce.as_deref().expect("na"), fb.nonce.as_deref().expect("nb"));
     check_nonce(na);
     check_nonce(nb);
     assert!(na != "stale-nonce" && nb != "stale-nonce" && na != nb);
     assert_eq!(base.for_request().with_nonce("single").nonce.as_deref(), Some("single"));
     assert_eq!(disabled_base.for_request().nonce, None);
-    let d = disabled_base.try_for_request().expect("native Disabled ok");
+    let d = disabled_base.try_for_request().expect("native/wasi Disabled ok");
     assert!(d.nonce.is_none() && !d.response.is_sealed() && d.response.status().is_none());
   }
 
-  #[cfg(target_arch = "wasm32")]
+  #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
   {
-    let (wa, wb) = (RenderOptions::default().try_for_request().expect("wasm32 PerRequest a"), RenderOptions::default().try_for_request().expect("wasm32 PerRequest b"));
-    let (na, nb) = (wa.nonce.as_deref().expect("wa nonce"), wb.nonce.as_deref().expect("wb nonce"));
-    check_nonce(na);
-    check_nonce(nb);
-    assert_ne!(na, nb);
+    let nonce_err = try_generate_csp_nonce().expect_err("non-WASI wasm32 must fail closed without CSPRNG");
+    assert!(
+      matches!(
+        nonce_err,
+        SsrError::Deferred(ref m)
+          if m.contains("with_nonce_generator") && m.contains("try_for_request_with") && m.contains("NoncePolicy::Disabled")
+      ),
+      "unexpected non-WASI wasm32 error: {nonce_err}"
+    );
+    assert!(matches!(base.try_for_request(), Err(SsrError::Deferred(_))));
+    let failed_req = base.for_request();
+    assert!(failed_req.nonce.is_none() && !failed_req.response.is_sealed() && failed_req.response.status().is_none() && failed_req.response.headers().is_empty());
+    let (_, headers) = collect_headers_via(|st, has, set, app| failed_req.apply_response_headers(st, has, set, app));
+    assert!(headers.contains(&("content-security-policy".into(), "script-src 'none'".into())), "for_request fail-closed must emit script-src 'none', got: {headers:?}");
     let d = disabled_base.try_for_request().expect("wasm32 Disabled must succeed");
     assert!(d.nonce.is_none() && !d.response.is_sealed() && d.response.status().is_none() && d.response.headers().is_empty());
+    assert_eq!(disabled_base.for_request().nonce, None);
   }
 }
 
@@ -5634,16 +5644,29 @@ async fn formatted_closing_tail_splits_scripts_and_ooo_suspense_across_whitespac
 
 #[test]
 fn nonce_generator_option_and_cross_target_try_for_request() {
-  let n1 = cordis_ssr::try_generate_csp_nonce().expect("nonce 1");
-  let n2 = cordis_ssr::try_generate_csp_nonce().expect("nonce 2");
-  assert_eq!(n1.len(), 22);
-  assert_eq!(n2.len(), 22);
-  assert_ne!(n1, n2);
+  #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+  {
+    let n1 = cordis_ssr::try_generate_csp_nonce().expect("nonce 1");
+    let n2 = cordis_ssr::try_generate_csp_nonce().expect("nonce 2");
+    assert_eq!(n1.len(), 22);
+    assert_eq!(n2.len(), 22);
+    assert_ne!(n1, n2);
+  }
 
-  let counter = Arc::new(AtomicUsize::new(0));
-  let c = Arc::clone(&counter);
+  #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+  {
+    assert!(matches!(cordis_ssr::try_generate_csp_nonce(), Err(SsrError::Deferred(_))));
+    assert!(matches!(RenderOptions::new().try_for_request(), Err(SsrError::Deferred(_))));
+    let fallback = RenderOptions::new().for_request();
+    assert_eq!(fallback.nonce, None);
+    let (_, headers) = collect_headers_via(|st, has, set, app| fallback.apply_response_headers(st, has, set, app));
+    assert!(headers.contains(&("content-security-policy".into(), "script-src 'none'".into())), "for_request fail-closed must emit script-src 'none', got: {headers:?}");
+  }
+
+  let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let c = std::sync::Arc::clone(&counter);
   let opts = RenderOptions::new().with_nonce_generator(move || {
-    let id = c.fetch_add(1, Ordering::SeqCst);
+    let id = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Ok(format!("customNonce_{id:04}"))
   });
   assert!(format!("{opts:?}").contains("nonce_generator: Some(\"<fn>\")"));
@@ -5654,10 +5677,10 @@ fn nonce_generator_option_and_cross_target_try_for_request() {
 
   // Disabled policy skips custom generator and sets nonce = None.
   let disabled = opts.clone().with_nonce_policy(NoncePolicy::Disabled);
-  let calls_before = counter.load(Ordering::SeqCst);
+  let calls_before = counter.load(std::sync::atomic::Ordering::SeqCst);
   let rd = disabled.try_for_request().expect("disabled");
   assert_eq!(rd.nonce, None);
-  assert_eq!(counter.load(Ordering::SeqCst), calls_before);
+  assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), calls_before);
 
   // Empty, invalid, or failing custom generator must fail closed.
   for bad in ["", "bad nonce!", "abc;def"] {

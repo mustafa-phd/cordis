@@ -294,7 +294,13 @@ fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut 
 
 fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, version: Version) -> HttpResponse {
   let status_code = resp.status_code();
-  let trailers = if is_bodyless_status(status_code) || matches!(resp.body, FinalizedBody::Head { .. }) { None } else { resp.trailers.take() };
+  let bodyless = is_bodyless_status(status_code);
+  let trailers = if bodyless || matches!(resp.body, FinalizedBody::Head { .. }) {
+    resp.trailers = None;
+    None
+  } else {
+    resp.trailers.take()
+  };
   if trailers.is_some() && version != Version::HTTP_11 {
     let mut b = HttpResponse::builder(StatusCode::NOT_IMPLEMENTED);
     b.header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
@@ -340,16 +346,20 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, 
   if !keep_zero_cl {
     resp.headers.remove_ntex(&header::CONTENT_LENGTH);
   }
-  let mut r = match native {
-    Some(NativeBody::Bytes(nb)) => b.body(nb),
-    Some(NativeBody::Stream(ns)) => encode_ntex_stream(b, ns, native_stream_cl),
-    None => match resp.body {
-      FinalizedBody::Empty => b.build(),
-      FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NativeBytes, NtexBoxErr>>()))),
-      FinalizedBody::Head { content_length: None } => b.body(Body::None),
-      FinalizedBody::Bytes(d) => b.body(bytes_to_native(d)),
-      FinalizedBody::Stream { stream, content_length } => encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native)), content_length),
-    },
+  let mut r = if bodyless {
+    b.body(Body::None)
+  } else {
+    match native {
+      Some(NativeBody::Bytes(nb)) => b.body(nb),
+      Some(NativeBody::Stream(ns)) => encode_ntex_stream(b, ns, native_stream_cl),
+      None => match resp.body {
+        FinalizedBody::Empty => b.build(),
+        FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NativeBytes, NtexBoxErr>>()))),
+        FinalizedBody::Head { content_length: None } => b.body(Body::None),
+        FinalizedBody::Bytes(d) => b.body(bytes_to_native(d)),
+        FinalizedBody::Stream { stream, content_length } => encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native)), content_length),
+      },
+    }
   };
   if r.headers().is_empty() {
     *r.headers_mut() = resp.headers.into_ntex();

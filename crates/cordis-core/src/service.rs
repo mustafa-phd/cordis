@@ -668,15 +668,34 @@ impl ServiceRegistryInner {
   }
   pub(super) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
     let is_vis = |e: &SlotEntry| e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber()));
-    self
-      .resolve_named_slot(check_ctx, self.name_shard(name, realm).1, name, realm, is_vis, |b, chain, val, chk, _, _| {
-        if chk.is_some_and(|c| !c(val.as_ref(), check_ctx)) {
-          return Err(CoreError::NotProvided(name.to_owned()));
+    let (binding, data, check) = {
+      let guard = self.by_name[self.name_shard(name, realm).1].load();
+      let e = guard.get(name, realm).filter(|e| is_vis(e))?;
+      match &e.data {
+        SlotData::Eager(val) => return e.check.is_none_or(|c| c(val.as_ref(), check_ctx)).then(|| BindingChain::single(Arc::clone(&e.binding))),
+        SlotData::Lazy(_) if e.check.is_none() => return Some(BindingChain::single(Arc::clone(&e.binding))),
+        SlotData::Lazy(_) | SlotData::Alias { .. } => (Arc::clone(&e.binding), e.data.clone(), e.check),
+      }
+    };
+    match data {
+      SlotData::Lazy(lazy) => {
+        let val = self.materialize_slot(&binding, &lazy).ok()?;
+        check.is_none_or(|c| c(val.as_ref(), check_ctx)).then(|| BindingChain::single(binding))
+      }
+      SlotData::Alias { target, target_hash, target_realm } => {
+        let (chain, td, checks) = self.resolve_alias_chain(&binding, check, &target, target_hash, target_realm, is_vis).ok()?;
+        match td {
+          SlotData::Eager(val) => run_hop_checks(&checks, &val, check_ctx).then_some(chain),
+          SlotData::Lazy(_) if checks.1 == 0 => Some(chain),
+          SlotData::Lazy(lazy) => {
+            let val = self.materialize_slot(chain.terminal(), &lazy).ok()?;
+            run_hop_checks(&checks, &val, check_ctx).then_some(chain)
+          }
+          SlotData::Alias { .. } => None,
         }
-        Ok(chain.unwrap_or_else(|| BindingChain::single(Arc::clone(b))))
-      })
-      .ok()
-      .flatten()
+      }
+      SlotData::Eager(_) => None,
+    }
   }
   pub(super) fn wake_contenders(&self, name: &str, realm: RealmId) {
     if self.contender_count.load(Ordering::Acquire) != 0 && self.by_name[self.name_shard(name, realm).1].load().get(name, realm).is_none() {
@@ -902,7 +921,6 @@ impl ServiceRegistryInner {
     let mut non_root: Option<Fiber> = (!alias.provider_is_root).then(|| alias.provider.clone());
     let mut visited_ids = [0u64; MAX_ALIAS_HOPS + 1];
     visited_ids[0] = alias.binding_id;
-    let mut has_extra_check = false;
     for hop in 1..=MAX_ALIAS_HOPS {
       let si = self.shard_idx(cur_hash, cur_realm);
       let next = {
@@ -919,12 +937,12 @@ impl ServiceRegistryInner {
           }
         }
         visited_ids[hop] = e.binding.id;
-        if e.check.is_some() && alias.check.is_none() {
-          has_extra_check = true;
+        if e.check.is_some() {
+          return None;
         }
         match &e.data {
           SlotData::Eager(val) => {
-            if has_extra_check || val.as_ref().type_id() != tid {
+            if val.as_ref().type_id() != tid {
               return None;
             }
             let (provider, provider_is_root) = match non_root {

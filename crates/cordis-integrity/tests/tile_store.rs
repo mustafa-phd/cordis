@@ -1210,3 +1210,136 @@ fn posix_tile_store_rejects_oversized_tile_files_with_limit_exceeded() {
   fs::write(&partial_path, vec![0xCDu8; 4_096]).unwrap();
   assert_eq!(store.read_tile(0, 1, 3), Err(IntegrityError::LimitExceeded { kind: "merkle tile bytes", limit: 3 * TILE_HASH_LEN, actual: 3 * TILE_HASH_LEN + 1 }));
 }
+
+fn assert_no_temp_files(dir: &std::path::Path) {
+  let Ok(entries) = fs::read_dir(dir) else { return };
+  for entry in entries.flatten() {
+    let path = entry.path();
+    let name = entry.file_name();
+    assert!(!name.to_string_lossy().starts_with(".tmp."), "leaked temp file: {}", path.display());
+    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+      assert_no_temp_files(&path);
+    }
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_rejects_symlinked_root_parent_dir_and_pruning_symlinks() {
+  use std::os::unix::fs::symlink;
+
+  let outside = TempDir::new("tile-symlink-root-outside");
+  let outside_dir = outside.path().join("external");
+  fs::create_dir_all(&outside_dir).unwrap();
+  let sentinel_partial = outside_dir.join("3");
+  let sentinel_tmp = outside_dir.join(".tmp.1.0");
+  fs::write(&sentinel_partial, b"keep-partial").unwrap();
+  fs::write(&sentinel_tmp, b"keep-tmp").unwrap();
+
+  let tmp = TempDir::new("tile-symlink-root-tests");
+
+  // 1. Symlink at the store root itself must be rejected.
+  let root_link = tmp.path().join("root-link");
+  symlink(&outside_dir, &root_link).unwrap();
+  assert!(matches!(PosixTileStore::new(&root_link), Err(IntegrityError::Io { .. })));
+
+  // 2. Symlink at an intermediate ancestor of the store root must be rejected.
+  let nested_under_link = root_link.join("nested/store");
+  assert!(matches!(PosixTileStore::new(&nested_under_link), Err(IntegrityError::Io { .. })));
+  assert!(!outside_dir.join("nested").exists());
+
+  // 3. Dangling symlink at the store root must be rejected.
+  let dangling_link = tmp.path().join("dangling-root");
+  symlink(outside.path().join("does-not-exist"), &dangling_link).unwrap();
+  assert!(matches!(PosixTileStore::new(&dangling_link), Err(IntegrityError::Io { .. })));
+
+  // 4. Parent-dir (`..`) component in store root must be rejected.
+  let parent_dir_root = tmp.path().join("sub/../escape");
+  assert!(matches!(PosixTileStore::new(&parent_dir_root), Err(IntegrityError::Io { .. })));
+
+  // 5. Partial-directory symlink must never be followed or have its contents deleted during NoOp pruning.
+  let real_root = tmp.path().join("real-store");
+  let store = PosixTileStore::new(&real_root).unwrap();
+  let hashes = tile_hashes();
+  store.write_tile(0, 6, &hashes).unwrap();
+  let pdir_link = store.tile_path(0, 6, 3).unwrap().parent().unwrap().to_path_buf();
+  symlink(&outside_dir, &pdir_link).unwrap();
+  // Re-writing the identical full tile hits the NoOp + prune_superseded_partials path.
+  store.write_tile(0, 6, &hashes).unwrap();
+  assert!(sentinel_partial.exists());
+  assert!(sentinel_tmp.exists());
+  assert_no_temp_files(&real_root);
+}
+
+#[test]
+fn posix_tile_store_write_tiles_cleans_all_staged_temps_on_errors() {
+  let tmp = TempDir::new("tile-write-tiles-no-leaks");
+  let store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let hashes_a = Arc::new(tile_hashes());
+  let mut hashes_b_vec = tile_hashes();
+  hashes_b_vec[0] = blake3_hash(b"diverging-tile-0");
+  let hashes_b = Arc::new(hashes_b_vec);
+
+  // 1. Multi-tile batch where levels 2 and 1 stage cleanly before level 0 fails prefix validation.
+  store.write_tile(0, 10, &hashes_a[..2]).unwrap();
+  let conflicting_batch =
+    [TileWrite { level: 2, index: 10, hashes: &hashes_a[..2] }, TileWrite { level: 1, index: 10, hashes: &hashes_a[..2] }, TileWrite { level: 0, index: 10, hashes: &hashes_b[..4] }];
+  assert!(matches!(store.write_tiles(&conflicting_batch), Err(IntegrityError::Io { .. })));
+  assert_eq!(store.read_tile(2, 10, 2).unwrap(), None);
+  assert_eq!(store.read_tile(1, 10, 2).unwrap(), None);
+  assert_no_temp_files(tmp.path());
+
+  // 2. Concurrent multi-tile prefix conflict under stripe locks (zero sleeps, Barrier-synchronized).
+  for round in 0..8u64 {
+    let base = 100 + round * 4;
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (sa, sb, ha, hb, ba, bb) = (Arc::clone(&store), Arc::clone(&store), Arc::clone(&hashes_a), Arc::clone(&hashes_b), Arc::clone(&barrier), Arc::clone(&barrier));
+    let ta = std::thread::spawn(move || {
+      let batch = [
+        TileWrite { level: 0, index: base, hashes: &ha[..4] },
+        TileWrite { level: 0, index: base + 1, hashes: &ha[..4] },
+        TileWrite { level: 0, index: base + 2, hashes: &ha[..4] },
+        TileWrite { level: 0, index: base + 3, hashes: &ha[..4] },
+      ];
+      ba.wait();
+      sa.write_tiles(&batch)
+    });
+    let tb = std::thread::spawn(move || {
+      let batch = [
+        TileWrite { level: 0, index: base, hashes: &hb[..4] },
+        TileWrite { level: 0, index: base + 1, hashes: &hb[..4] },
+        TileWrite { level: 0, index: base + 2, hashes: &hb[..4] },
+        TileWrite { level: 0, index: base + 3, hashes: &hb[..4] },
+      ];
+      bb.wait();
+      sb.write_tiles(&batch)
+    });
+    let (ra, rb) = (ta.join().unwrap(), tb.join().unwrap());
+    assert!(ra.is_ok() ^ rb.is_ok(), "expected exactly one winner on round {round}: ra={ra:?}, rb={rb:?}");
+    assert_no_temp_files(tmp.path());
+  }
+
+  // 3. Multi-tile batch encountering a planted symlink leaves zero staged temp files.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+    let outside = TempDir::new("tile-batch-symlink-outside");
+    let target = outside.path().join("outside-leaf");
+    fs::write(&target, b"outside").unwrap();
+    let link_path = store.tile_path(0, 501, TILE_WIDTH).unwrap();
+    fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+    symlink(&target, &link_path).unwrap();
+
+    let symlink_batch = [
+      TileWrite { level: 2, index: 500, hashes: &hashes_a[..2] },
+      TileWrite { level: 1, index: 500, hashes: &hashes_a[..2] },
+      TileWrite { level: 0, index: 501, hashes: &hashes_a },
+      TileWrite { level: 0, index: 502, hashes: &hashes_a[..3] },
+    ];
+    assert!(matches!(store.write_tiles(&symlink_batch), Err(IntegrityError::Io { .. })));
+    assert_eq!(store.read_tile(2, 500, 2).unwrap(), None);
+    assert_eq!(store.read_tile(1, 500, 2).unwrap(), None);
+    assert_eq!(store.read_tile(0, 502, 3).unwrap(), None);
+    assert_no_temp_files(tmp.path());
+  }
+}

@@ -1203,11 +1203,13 @@ struct RepeatBody {
   ctrl: Arc<RepeatControl>,
   logical_deadline: Option<Instant>,
   repeat_deadline: Option<Instant>,
+  backoff_override: Option<(Option<Instant>, Option<i64>)>,
 }
 impl RepeatBody {
   #[inline]
   fn clear_deadline_and_signal(&mut self, clock: &VirtualClock) {
     self.repeat_deadline = None;
+    self.backoff_override = None;
     self.ctrl.set_deadline(clock, None);
     self.ctrl.signal_change();
   }
@@ -1279,6 +1281,7 @@ impl JobRecord {
     if let JobBody::Repeat(rb) = &mut self.body {
       rb.repeat_deadline = plan.chunk_deadline;
       rb.logical_deadline = plan.logical_deadline;
+      rb.backoff_override = None;
       rb.ctrl.set_deadline(clock, plan.chunk_deadline);
       if signal_ctrl {
         rb.ctrl.signal_change();
@@ -2379,7 +2382,7 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
             } else {
               let (body, after_delay) = match kind_opt.take() {
                 Some(RegisterKind::After(task, delay)) => (JobBody::After(Some(task)), Some(delay)),
-                Some(RegisterKind::Repeat(spec, ctrl)) => (JobBody::Repeat(Box::new(RepeatBody { spec, ctrl, logical_deadline: None, repeat_deadline: None })), None),
+                Some(RegisterKind::Repeat(spec, ctrl)) => (JobBody::Repeat(Box::new(RepeatBody { spec, ctrl, logical_deadline: None, repeat_deadline: None, backoff_override: None })), None),
                 None => return Err(ScheduleError::RuntimeUnavailable),
               };
               let sig = signal_opt.take().unwrap_or_else(|| ctx.fiber().signal());
@@ -3272,7 +3275,7 @@ enum RunOutcome {
 }
 enum RepeatDisposition {
   Continue,
-  Backoff(Duration),
+  Backoff(Duration, u64),
   StopFinished,
 }
 #[inline]
@@ -3487,7 +3490,7 @@ fn eval_repeat_disposition(clock: &VirtualClock, ctx: &Context, state: &JobState
           state.set_removal_reason(TimerRemovalReason::FailureStopped);
           RepeatDisposition::StopFinished
         }
-        FailurePolicy::Backoff { initial_delay, max_delay, multiplier } => RepeatDisposition::Backoff(compute_backoff_delay(initial_delay, max_delay, multiplier, streak)),
+        FailurePolicy::Backoff { initial_delay, max_delay, multiplier } => RepeatDisposition::Backoff(compute_backoff_delay(initial_delay, max_delay, multiplier, streak), streak),
       })
     }
     RunOutcome::Cancelled => None,
@@ -3558,6 +3561,46 @@ async fn drain_allow_all_in_flight<'a>(
   }
   state.is_cancelled() || !is_context_live(ctx)
 }
+fn apply_allow_all_backoff(sched: &Scheduler, state: &JobState, delay: Duration, streak: u64) {
+  let shard = sched.shard_for_id(state.id);
+  let mut inner = lock(&shard.inner);
+  let Some((_, job)) = inner.get_mut_by_id(state.id) else { return };
+  ret_if!(shard.draining.load(Ordering::Acquire) || job.state.is_cancelled() || job.state.has_flag(FLAG_FINISHED | FLAG_STOPPED) || !is_context_live(&job.ctx));
+  let cur_streak = job.state.consecutive_failures.load(Ordering::Acquire);
+  ret_if!(cur_streak == 0 || cur_streak > streak);
+  if let JobBody::Repeat(rb) = &mut job.body {
+    clear_cron_target(&mut rb.spec);
+  }
+  if job.state.is_paused() {
+    job.remaining = delay;
+    job.has_paused_rem = true;
+    job.state.set_next_run_ms(None);
+    if let JobBody::Repeat(rb) = &mut job.body {
+      rb.clear_deadline_and_signal(&sched.clock);
+    }
+    return;
+  }
+  let now = Instant::now();
+  let now_ms = sched.clock.now_ms_at(now);
+  let next_sched = NextSchedule::Delay { delay, logical: now.checked_add(delay) };
+  let planned = match &mut job.body {
+    JobBody::Repeat(rb) => rb.spec.plan(&job.state, now, now_ms, next_sched),
+    JobBody::After(_) => None,
+  };
+  if let Some(plan) = planned {
+    job.apply_repeat_plan(&plan, &sched.clock, false);
+    if let JobBody::Repeat(rb) = &mut job.body {
+      rb.backoff_override = Some((plan.chunk_deadline, plan.target_ms));
+      rb.ctrl.signal_change();
+    }
+  } else {
+    job.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
+    job.state.set_next_run_ms(None);
+    if let JobBody::Repeat(rb) = &mut job.body {
+      rb.clear_deadline_and_signal(&sched.clock);
+    }
+  }
+}
 fn spawn_allow_all_run<Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
   target: (&Arc<Scheduler>, &Arc<JobState>, &Context, &Arc<RepeatControl>), label: &'static str, run_number: u64, timing: (Instant, Option<(Duration, Instant)>), job_ctx: Option<JobContext>, fut: Fut,
 ) -> bool {
@@ -3573,10 +3616,16 @@ fn spawn_allow_all_run<Fut: Future<Output = Out> + Send + 'static, Out: IntoRunO
     let run_guard = guard;
     let mut fut = pin!(fut);
     let outcome = run_guarded_poll(&run_guard.sched, &run_guard.state, &task_ctx, timeout_at, job_ctx.as_ref(), |cx| fut.as_mut().poll(cx).map(IntoRunOutcome::into_run_outcome)).await;
-    if let Some(RepeatDisposition::StopFinished) = eval_repeat_disposition(&run_guard.sched.clock, &task_ctx, &run_guard.state, label, run_number, (started_at, Instant::now()), outcome) {
-      run_guard.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
-      run_guard.state.set_next_run_ms(None);
-      run_guard.ctrl.signal_change();
+    match eval_repeat_disposition(&run_guard.sched.clock, &task_ctx, &run_guard.state, label, run_number, (started_at, Instant::now()), outcome) {
+      Some(RepeatDisposition::StopFinished) => {
+        run_guard.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
+        run_guard.state.set_next_run_ms(None);
+        run_guard.ctrl.signal_change();
+      }
+      Some(RepeatDisposition::Backoff(delay, streak)) => {
+        apply_allow_all_backoff(&run_guard.sched, &run_guard.state, delay, streak);
+      }
+      Some(RepeatDisposition::Continue) | None => {}
     }
   }) {
     Ok(tracked) => {
@@ -3783,9 +3832,16 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
             if active_run.is_some() {
               ctrl_anchor = rb.logical_deadline.take();
             } else {
-              cur.chunk = rb.ctrl.load_deadline(&sched.clock);
+              if let Some((dl, target_ms)) = rb.backoff_override.take() {
+                cur.chunk = dl;
+                cur.target_ms = target_ms;
+                rb.ctrl.set_deadline(&sched.clock, dl);
+                job.state.set_next_run_ms(target_ms);
+              } else {
+                cur.chunk = rb.ctrl.load_deadline(&sched.clock);
+                cur.target_ms = load_ts(&job.state.next_run_ms);
+              }
               cur.logical = rb.logical_deadline;
-              cur.target_ms = load_ts(&job.state.next_run_ms);
             }
           }
           if active_run.is_none() {
@@ -3974,6 +4030,7 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
       if overlap == OverlapPolicy::AllowAll {
         let label = spec.label();
         let mut stop_after_spawn = false;
+        let mut sync_backoff = None;
         let spawned = match invoked {
           StartInvoke::Cancelled => {
             guard.cancelled = true;
@@ -3989,7 +4046,11 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
               stop_after_spawn = true;
               true
             }
-            Some(RepeatDisposition::Continue | RepeatDisposition::Backoff(_)) => true,
+            Some(RepeatDisposition::Backoff(delay, streak)) => {
+              sync_backoff = Some((delay, streak));
+              true
+            }
+            Some(RepeatDisposition::Continue) => true,
           },
         };
         if !spawned {
@@ -4001,10 +4062,35 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
         if should_stop_repeat(&state, shard, Some(now_ms), true) || stop_after_spawn {
           break;
         }
+        if let Some((delay, streak)) = sync_backoff {
+          apply_allow_all_backoff(&sched, &state, delay, streak);
+          continue;
+        }
         if !is_manual_trigger && !state.is_paused() && !state.is_cancelled() && !state.has_flag(FLAG_STOPPED) && ctrl.epoch.load(Ordering::Acquire) == local_epoch {
-          let Some(plan) = cur.plan_next(&mut spec, &state, (now, now_ms), false, (due_deadline, cron_target_ms)) else { break };
-          state.set_next_run_ms(plan.target_ms);
-          ctrl.set_deadline(&sched.clock, cur.chunk);
+          if matches!(&spec, RepeatSpec::Cron(cs) if cs.next_target_ms == NONE_TS) {
+            let mut inner = lock(&shard.inner);
+            let Some((_, job)) = inner.get_mut_by_id(state.id) else { return };
+            if !job.state.is_paused() && !job.state.is_cancelled() && !job.state.has_flag(FLAG_STOPPED) && ctrl.epoch.load(Ordering::Acquire) == local_epoch {
+              let next_sched = compute_next_repeat_schedule(&mut spec, &job.state, now, now_ms, false, due_deadline, cron_target_ms);
+              let planned = match &mut job.body {
+                JobBody::Repeat(rb) => {
+                  let p = rb.spec.plan(&job.state, now, now_ms, next_sched);
+                  if matches!(rb.spec, RepeatSpec::Cron(_)) {
+                    spec = rb.spec.clone();
+                  }
+                  p
+                }
+                JobBody::After(_) => None,
+              };
+              let Some(plan) = planned else { break };
+              job.apply_repeat_plan(&plan, &sched.clock, false);
+              cur.apply(&plan);
+            }
+          } else {
+            let Some(plan) = cur.plan_next(&mut spec, &state, (now, now_ms), false, (due_deadline, cron_target_ms)) else { break };
+            state.set_next_run_ms(plan.target_ms);
+            ctrl.set_deadline(&sched.clock, cur.chunk);
+          }
         }
         continue;
       }
@@ -4089,14 +4175,14 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
           spec = rb.spec.clone();
         }
         let _ = guard.clear_running();
-        if let RepeatDisposition::Backoff(_) = disposition {
+        if let RepeatDisposition::Backoff(_, _) = disposition {
           if let JobBody::Repeat(rb) = &mut job.body {
             clear_cron_target(&mut rb.spec);
           }
           clear_cron_target(&mut spec);
         }
         if job.state.is_paused() {
-          if let RepeatDisposition::Backoff(delay) = disposition {
+          if let RepeatDisposition::Backoff(delay, _) = disposition {
             job.remaining = delay;
             job.has_paused_rem = true;
           } else if let JobBody::Repeat(rb) = &job.body
@@ -4116,7 +4202,7 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
           false
         } else {
           let next_sched = match disposition {
-            RepeatDisposition::Backoff(delay) => NextSchedule::Delay { delay, logical: now.checked_add(delay) },
+            RepeatDisposition::Backoff(delay, _) => NextSchedule::Delay { delay, logical: now.checked_add(delay) },
             _ => compute_next_repeat_schedule(&mut spec, &job.state, now, now_ms, was_rescheduled, due_deadline, cron_target_ms),
           };
           let planned = match &mut job.body {
@@ -4375,10 +4461,208 @@ fn apply_cron_options(cron: CronSchedule, _extra: Option<&JobExtra>) -> Result<C
   Ok(cron)
 }
 
+#[derive(Clone, Copy)]
+enum ScheduleMode {
+  Debounce,
+  Throttle { trailing: bool },
+}
+struct ScheduledState<T> {
+  disposed: bool,
+  pending_arg: Option<T>,
+  pending_timer: Option<TimerHandle>,
+  timer_gen: u64,
+  last_run: Option<Instant>,
+  abort_sub: Option<AbortSubscription>,
+}
+struct ScheduledInner<T> {
+  ctx: Context,
+  delay: Duration,
+  mode: ScheduleMode,
+  disposed: AtomicBool,
+  callback: Arc<dyn Fn(T) + Send + Sync>,
+  state: Mutex<ScheduledState<T>>,
+}
+impl<T: Send + 'static> ScheduledInner<T> {
+  fn new(ctx: &Context, delay: Duration, mode: ScheduleMode, callback: Arc<dyn Fn(T) + Send + Sync>) -> Arc<Self> {
+    let signal = ctx.fiber().signal();
+    let live = !signal.is_aborted() && is_context_live(ctx);
+    let inner = Arc::new(Self {
+      ctx: ctx.clone(),
+      delay,
+      mode,
+      disposed: AtomicBool::new(!live),
+      callback,
+      state: Mutex::new(ScheduledState { disposed: !live, pending_arg: None, pending_timer: None, timer_gen: 0, last_run: None, abort_sub: None }),
+    });
+    if live {
+      let weak = Arc::downgrade(&inner);
+      let sub = signal.on_abort_scoped(move || {
+        if let Some(inner) = weak.upgrade() {
+          inner.dispose_inner();
+        }
+      });
+      {
+        let mut st = lock(&inner.state);
+        if !st.disposed {
+          st.abort_sub = Some(sub);
+        }
+      }
+      if signal.is_aborted() || !is_context_live(ctx) {
+        inner.dispose_inner();
+      }
+    }
+    inner
+  }
+  #[inline]
+  fn is_disposed(&self) -> bool {
+    self.disposed.load(Ordering::Acquire) || self.ctx.fiber().signal().is_aborted() || !is_context_live(&self.ctx)
+  }
+  fn dispose_inner(&self) {
+    self.disposed.store(true, Ordering::Release);
+    let (old_timer, old_arg, old_sub) = {
+      let mut st = lock(&self.state);
+      st.disposed = true;
+      st.timer_gen = st.timer_gen.wrapping_add(1);
+      (st.pending_timer.take(), st.pending_arg.take(), st.abort_sub.take())
+    };
+    if let Some(h) = old_timer {
+      h.cancel();
+    }
+    drop(old_arg);
+    drop(old_sub);
+  }
+  fn schedule_timer(self: &Arc<Self>, st: &mut ScheduledState<T>, delay: Duration) {
+    st.timer_gen = st.timer_gen.wrapping_add(1);
+    let timer_gen = st.timer_gen;
+    let inner = Arc::clone(self);
+    let handle = TimerService.after_in(&self.ctx, delay, async move {
+      let arg = {
+        let mut st = lock(&inner.state);
+        if st.disposed || st.timer_gen != timer_gen {
+          None
+        } else {
+          st.pending_timer = None;
+          if matches!(inner.mode, ScheduleMode::Throttle { .. }) {
+            st.last_run = Some(Instant::now());
+          }
+          st.pending_arg.take()
+        }
+      };
+      if let Some(arg) = arg {
+        (inner.callback)(arg);
+      }
+    });
+    if handle.is_active() {
+      st.pending_timer = Some(handle);
+    } else {
+      st.pending_timer = None;
+    }
+  }
+  fn call(self: &Arc<Self>, arg: T) {
+    ret_if!(self.disposed.load(Ordering::Acquire));
+    if self.ctx.fiber().signal().is_aborted() || !is_context_live(&self.ctx) {
+      self.dispose_inner();
+      return;
+    }
+    let (run_now, old_timer, old_arg) = {
+      let mut st = lock(&self.state);
+      if st.disposed || self.ctx.fiber().signal().is_aborted() || !is_context_live(&self.ctx) {
+        st.disposed = true;
+        self.disposed.store(true, Ordering::Release);
+        st.timer_gen = st.timer_gen.wrapping_add(1);
+        (None, st.pending_timer.take(), st.pending_arg.take())
+      } else {
+        match self.mode {
+          ScheduleMode::Debounce => {
+            let prev_arg = st.pending_arg.replace(arg);
+            let reused = st.pending_timer.as_ref().is_some_and(|h| h.reschedule(TimerSchedule::After(self.delay)).is_ok());
+            if !reused {
+              st.pending_timer = None;
+              self.schedule_timer(&mut st, self.delay);
+            }
+            (None, None, prev_arg)
+          }
+          ScheduleMode::Throttle { trailing } => {
+            let now = Instant::now();
+            let remaining = st.last_run.map_or(Duration::ZERO, |last| self.delay.saturating_sub(now.saturating_duration_since(last)));
+            if remaining.is_zero() {
+              st.last_run = Some(now);
+              st.timer_gen = st.timer_gen.wrapping_add(1);
+              (Some(arg), st.pending_timer.take(), st.pending_arg.take())
+            } else if trailing {
+              let prev_arg = st.pending_arg.replace(arg);
+              if !st.pending_timer.as_ref().is_some_and(TimerHandle::is_active) {
+                st.pending_timer = None;
+                self.schedule_timer(&mut st, remaining);
+              }
+              (None, None, prev_arg)
+            } else {
+              (None, None, Some(arg))
+            }
+          }
+        }
+      }
+    };
+    if let Some(h) = old_timer {
+      h.cancel();
+    }
+    drop(old_arg);
+    if let Some(arg) = run_now {
+      (self.callback)(arg);
+    }
+  }
+}
+
+/// Cloneable, fiber-scoped handle returned by [`TimerService::debounce_in`] and [`TimerService::throttle_in`].
+pub struct ScheduledHandle<T> {
+  inner: Arc<ScheduledInner<T>>,
+}
+impl<T> Clone for ScheduledHandle<T> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self { inner: Arc::clone(&self.inner) }
+  }
+}
+impl<T: Send + 'static> fmt::Debug for ScheduledHandle<T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ScheduledHandle").field("delay", &self.inner.delay).field("disposed", &self.is_disposed()).finish()
+  }
+}
+impl<T: Send + 'static> ScheduledHandle<T> {
+  /// Triggers the debounced or throttled callback with `arg`. No-op once disposed.
+  #[inline]
+  pub fn call(&self, arg: T) {
+    self.inner.call(arg);
+  }
+  /// Cancels any pending timer, drops buffered arguments, and marks this handle disposed.
+  #[inline]
+  pub fn cancel(&self) {
+    self.inner.dispose_inner();
+  }
+  /// Alias for [`Self::cancel`].
+  #[inline]
+  pub fn dispose(&self) {
+    self.cancel();
+  }
+  /// Returns `true` if this handle or its owning fiber has been disposed.
+  #[inline]
+  pub fn is_disposed(&self) -> bool {
+    self.inner.is_disposed()
+  }
+}
+
 /// Stateless `"std:timer"` service delegating to a fiber-sharded per-runtime Tokio timer scheduler.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TimerService;
 impl TimerService {
+  /// Creates a fiber-scoped debounced handle that invokes `callback` with the latest argument after `delay` of inactivity.
+  pub fn debounce_in<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(&self, ctx: &Context, delay: Duration, callback: F) -> ScheduledHandle<T> {
+    ScheduledHandle { inner: ScheduledInner::new(ctx, delay, ScheduleMode::Debounce, Arc::new(callback)) }
+  }
+  /// Creates a fiber-scoped throttled handle that executes immediately on the leading edge and optionally runs one trailing call per `delay` window.
+  pub fn throttle_in<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(&self, ctx: &Context, delay: Duration, trailing: bool, callback: F) -> ScheduledHandle<T> {
+    ScheduledHandle { inner: ScheduledInner::new(ctx, delay, ScheduleMode::Throttle { trailing }, Arc::new(callback)) }
+  }
   pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
     schedule_after_job(ctx, AfterTask::ZeroArg(TaskFuture::Infallible(Box::pin(task))), delay, None).unwrap_or(TimerHandle(None))
   }

@@ -1,6 +1,6 @@
 use super::{
   confinement::{ConfinedRoot, RootCache},
-  io_util::{Op, classify_io, io_err},
+  io_util::{Op, classify_io, denied, io_err},
   ops::stat_sync,
 };
 use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file};
@@ -400,7 +400,11 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
 
 pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, conf_root: Option<&Path>, roots: Option<&RootCache>) -> FsResult<WatchDisposer> {
   let (u, map_io, map_n) = (watcher.url(), |e| io_err(e, watcher.url(), Op::Other), |e| notify_err(e, watcher.url()));
-  let pol_root = if conf_root.is_none() { watcher.policy().and_then(|p| p.confinement_root(u, FsPermissionSet::WATCH)).and_then(|u| u.to_file_path().ok()) } else { None };
+  let pol_root = if conf_root.is_none() {
+    watcher.policy().map(|p| p.check_and_confinement_path(u, FsPermissionSet::WATCH).map_err(|()| denied(u, format!("policy denied watch() for {u}")))).transpose()?.flatten()
+  } else {
+    None
+  };
   let effective_root = conf_root.or(pol_root.as_deref());
   let conf = effective_root.map(|rp| ConfinedRoot::open(rp, roots, u, Op::Other, false)).transpose()?;
   let resolved = match conf {

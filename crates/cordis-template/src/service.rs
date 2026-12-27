@@ -24,7 +24,7 @@ pub const DEFAULT_MAX_CONCURRENT_RENDERS: usize = 32;
 pub const DEFAULT_RENDER_PERMIT_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Deserialize)]
-#[serde(from = "TemplateConfigRaw")]
+#[serde(try_from = "TemplateConfigRaw")]
 pub struct TemplateConfig {
   pub limits: VmLimits,
   pub render_options: RenderOptions,
@@ -50,41 +50,16 @@ impl Default for TemplateConfig {
   }
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum NoncePolicyRaw {
-  #[serde(alias = "per-request", alias = "perrequest")]
-  PerRequest,
-  #[serde(alias = "none")]
-  Disabled,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ErrorModeRaw {
-  Fallback,
-  Strict,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StreamingModeRaw {
-  #[serde(alias = "out-of-order", alias = "outoforder")]
-  OutOfOrder,
-  #[serde(alias = "in-order", alias = "inorder")]
-  InOrder,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RenderOptionsRaw {
-  nonce_policy: Option<NoncePolicyRaw>,
-  error_mode: Option<ErrorModeRaw>,
-  streaming_mode: Option<StreamingModeRaw>,
+  nonce_policy: Option<String>,
+  error_mode: Option<String>,
+  streaming_mode: Option<String>,
   boundary_timeout_ms: Option<u64>,
   render_timeout_ms: Option<u64>,
-  max_output_bytes: Option<std::num::NonZeroUsize>,
-  max_suspense_boundaries: Option<std::num::NonZeroUsize>,
+  max_output_bytes: Option<usize>,
+  max_suspense_boundaries: Option<usize>,
   emit_link_headers: Option<bool>,
   bootstrap_scripts: Option<Vec<String>>,
   bootstrap_modules: Option<Vec<String>>,
@@ -93,61 +68,85 @@ struct RenderOptionsRaw {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct TemplateConfigRaw {
-  max_fuel: Option<std::num::NonZeroU64>,
-  max_depth: Option<std::num::NonZeroUsize>,
-  max_loop_iterations: Option<std::num::NonZeroUsize>,
-  max_allocations: Option<std::num::NonZeroUsize>,
-  max_artifacts: Option<std::num::NonZeroUsize>,
-  max_source_bytes: Option<std::num::NonZeroUsize>,
-  max_scoped_per_shard: Option<std::num::NonZeroUsize>,
-  max_concurrent_renders: Option<std::num::NonZeroUsize>,
+  max_fuel: Option<u64>,
+  max_depth: Option<usize>,
+  max_loop_iterations: Option<usize>,
+  max_allocations: Option<usize>,
+  max_artifacts: Option<usize>,
+  max_source_bytes: Option<usize>,
+  max_scoped_per_shard: Option<usize>,
+  max_concurrent_renders: Option<usize>,
   render_permit_timeout_ms: Option<u64>,
   auto_detect_bots: Option<bool>,
   render_options: Option<RenderOptionsRaw>,
 }
 
-impl From<TemplateConfigRaw> for TemplateConfig {
-  fn from(d: TemplateConfigRaw) -> Self {
+impl TryFrom<TemplateConfigRaw> for TemplateConfig {
+  type Error = String;
+  fn try_from(d: TemplateConfigRaw) -> Result<Self, Self::Error> {
+    fn pos<T: PartialEq + From<u8>>(name: &str, val: Option<T>, default: T) -> Result<T, String> {
+      val.map_or(Ok(default), |v| if v == T::from(0) { Err(format!("`{name}` must be >= 1")) } else { Ok(v) })
+    }
+    fn parse_enum<T: Copy>(raw: Option<String>, field: &str, expect: &str, table: &[(&str, T)], dst: &mut T) -> Result<(), String> {
+      if let Some(s) = raw {
+        let trimmed = s.trim();
+        *dst = table.iter().find_map(|&(k, v)| trimmed.eq_ignore_ascii_case(k).then_some(v)).ok_or_else(|| {
+          let low = trimmed.to_ascii_lowercase();
+          format!("invalid `render_options.{field}` `{low}` (expected {expect})")
+        })?;
+      }
+      Ok(())
+    }
     let mut cfg = Self::default();
     cfg.limits = VmLimits {
-      max_fuel: d.max_fuel.map_or(cfg.limits.max_fuel, std::num::NonZeroU64::get),
-      max_depth: d.max_depth.map_or(cfg.limits.max_depth, std::num::NonZeroUsize::get),
-      max_loop_iterations: d.max_loop_iterations.map_or(cfg.limits.max_loop_iterations, std::num::NonZeroUsize::get),
-      max_allocations: d.max_allocations.map_or(cfg.limits.max_allocations, std::num::NonZeroUsize::get),
+      max_fuel: pos("max_fuel", d.max_fuel, cfg.limits.max_fuel)?,
+      max_depth: pos("max_depth", d.max_depth, cfg.limits.max_depth)?,
+      max_loop_iterations: pos("max_loop_iterations", d.max_loop_iterations, cfg.limits.max_loop_iterations)?,
+      max_allocations: pos("max_allocations", d.max_allocations, cfg.limits.max_allocations)?,
     };
-    cfg.max_artifacts = d.max_artifacts.map_or(cfg.max_artifacts, std::num::NonZeroUsize::get);
-    cfg.max_source_bytes = d.max_source_bytes.map_or(cfg.max_source_bytes, std::num::NonZeroUsize::get);
-    cfg.max_scoped_per_shard = d.max_scoped_per_shard.map_or(cfg.max_scoped_per_shard, std::num::NonZeroUsize::get);
-    cfg.max_concurrent_renders = d.max_concurrent_renders.map_or(cfg.max_concurrent_renders, std::num::NonZeroUsize::get);
+    cfg.max_artifacts = pos("max_artifacts", d.max_artifacts, cfg.max_artifacts)?;
+    cfg.max_source_bytes = pos("max_source_bytes", d.max_source_bytes, cfg.max_source_bytes)?;
+    cfg.max_scoped_per_shard = pos("max_scoped_per_shard", d.max_scoped_per_shard, cfg.max_scoped_per_shard)?;
+    cfg.max_concurrent_renders = pos("max_concurrent_renders", d.max_concurrent_renders, cfg.max_concurrent_renders)?;
     cfg.render_permit_timeout = d.render_permit_timeout_ms.map_or(cfg.render_permit_timeout, Duration::from_millis);
     cfg.auto_detect_bots = d.auto_detect_bots.unwrap_or(cfg.auto_detect_bots);
     if let Some(ro) = d.render_options {
       let o = &mut cfg.render_options;
-      if let Some(p) = ro.nonce_policy {
-        o.nonce_policy = match p {
-          NoncePolicyRaw::PerRequest => NoncePolicy::PerRequest,
-          NoncePolicyRaw::Disabled => NoncePolicy::Disabled,
-        };
-      }
-      if let Some(m) = ro.error_mode {
-        o.error_mode = match m {
-          ErrorModeRaw::Fallback => ErrorMode::Fallback,
-          ErrorModeRaw::Strict => ErrorMode::Strict,
-        };
-      }
-      if let Some(s) = ro.streaming_mode {
-        o.streaming_mode = match s {
-          StreamingModeRaw::OutOfOrder => StreamingMode::OutOfOrder,
-          StreamingModeRaw::InOrder => StreamingMode::InOrder,
-        };
-      }
+      parse_enum(
+        ro.nonce_policy,
+        "nonce_policy",
+        "`per_request` or `disabled`",
+        &[
+          ("per_request", NoncePolicy::PerRequest),
+          ("per-request", NoncePolicy::PerRequest),
+          ("perrequest", NoncePolicy::PerRequest),
+          ("disabled", NoncePolicy::Disabled),
+          ("none", NoncePolicy::Disabled),
+        ],
+        &mut o.nonce_policy,
+      )?;
+      parse_enum(ro.error_mode, "error_mode", "`fallback` or `strict`", &[("fallback", ErrorMode::Fallback), ("strict", ErrorMode::Strict)], &mut o.error_mode)?;
+      parse_enum(
+        ro.streaming_mode,
+        "streaming_mode",
+        "`out_of_order` or `in_order`",
+        &[
+          ("out_of_order", StreamingMode::OutOfOrder),
+          ("out-of-order", StreamingMode::OutOfOrder),
+          ("outoforder", StreamingMode::OutOfOrder),
+          ("in_order", StreamingMode::InOrder),
+          ("in-order", StreamingMode::InOrder),
+          ("inorder", StreamingMode::InOrder),
+        ],
+        &mut o.streaming_mode,
+      )?;
       o.boundary_timeout = ro.boundary_timeout_ms.map_or(o.boundary_timeout, |ms| (ms > 0).then(|| Duration::from_millis(ms)));
       o.render_timeout = ro.render_timeout_ms.map_or(o.render_timeout, |ms| (ms > 0).then(|| Duration::from_millis(ms)));
       if let Some(v) = ro.max_output_bytes {
-        o.max_output_bytes = Some(v.get());
+        o.max_output_bytes = Some(pos("render_options.max_output_bytes", Some(v), v)?);
       }
       if let Some(v) = ro.max_suspense_boundaries {
-        o.max_suspense_boundaries = Some(v.get());
+        o.max_suspense_boundaries = Some(pos("render_options.max_suspense_boundaries", Some(v), v)?);
       }
       o.emit_link_headers = ro.emit_link_headers.unwrap_or(o.emit_link_headers);
       if let Some(scripts) = ro.bootstrap_scripts {
@@ -157,7 +156,7 @@ impl From<TemplateConfigRaw> for TemplateConfig {
         o.bootstrap_modules = modules;
       }
     }
-    cfg
+    Ok(cfg)
   }
 }
 
@@ -407,9 +406,9 @@ impl TemplateService {
     let max_out = self.render_options.max_output_bytes;
     if has_host_call {
       let hosts = self.hosts.load();
-      eval_to_string(tpl, props, EvalCtx::new(components, &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_out, Some(scoped), plan, cancel))
+      eval_to_string(tpl, props, EvalCtx::new(components, &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_out, Some(scoped), plan, cancel), &self.render_options)
     } else {
-      eval_to_string(tpl, props, EvalCtx::new(components, &EMPTY_HOSTS, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_out, Some(scoped), plan, cancel))
+      eval_to_string(tpl, props, EvalCtx::new(components, &EMPTY_HOSTS, limits, DEFAULT_MAX_COMPONENT_DEPTH, max_out, Some(scoped), plan, cancel), &self.render_options)
     }
   }
   fn render_buffered(

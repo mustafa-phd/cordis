@@ -1047,16 +1047,15 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct DecodedLegacyError {
   pub status: u16,
   pub message: String,
   pub code: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct DecodedProblemDetailsError {
-  #[serde(rename = "type")]
   pub kind: String,
   pub title: String,
   pub status: u16,
@@ -1066,11 +1065,9 @@ pub struct DecodedProblemDetailsError {
 
 pub fn expected_error_ct(format: cordis_server::ErrorFormat) -> &'static str {
   #[cfg(feature = "json")]
-  {
-    match format {
-      cordis_server::ErrorFormat::Legacy => "application/json",
-      cordis_server::ErrorFormat::ProblemDetails => "application/problem+json",
-    }
+  match format {
+    cordis_server::ErrorFormat::Legacy => "application/json",
+    cordis_server::ErrorFormat::ProblemDetails => "application/problem+json",
   }
   #[cfg(not(feature = "json"))]
   {
@@ -1079,31 +1076,28 @@ pub fn expected_error_ct(format: cordis_server::ErrorFormat) -> &'static str {
   }
 }
 
-pub fn decode_error_fields(format: cordis_server::ErrorFormat, bytes: &[u8]) -> (u16, String, Option<String>) {
+pub fn decode_error_fields(format: cordis_server::ErrorFormat, body: &[u8]) -> (u16, String, Option<String>) {
   #[cfg(feature = "json")]
   {
-    match format {
-      cordis_server::ErrorFormat::Legacy => {
-        let e: DecodedLegacyError = serde_json::from_slice(bytes).expect("valid legacy JSON error");
-        (e.status, e.message, e.code)
-      }
-      cordis_server::ErrorFormat::ProblemDetails => {
-        let e: DecodedProblemDetailsError = serde_json::from_slice(bytes).expect("valid problem-details JSON error");
-        (e.status, e.detail, e.code)
-      }
-    }
+    let v: serde_json::Value = serde_json::from_slice(body).expect("valid JSON error body");
+    let status = v["status"].as_u64().expect("status u64") as u16;
+    let msg_key = match format {
+      cordis_server::ErrorFormat::Legacy => "message",
+      cordis_server::ErrorFormat::ProblemDetails => "detail",
+    };
+    let msg = v[msg_key].as_str().expect("error message/detail string").to_owned();
+    let code = v.get("code").and_then(|c| c.as_str()).map(str::to_owned);
+    (status, msg, code)
   }
   #[cfg(not(feature = "json"))]
-  {
-    match format {
-      cordis_server::ErrorFormat::Legacy => {
-        let e: DecodedLegacyError = cordis_integrity::codec::decode_postcard_bounded(bytes).expect("valid legacy postcard error");
-        (e.status, e.message, e.code)
-      }
-      cordis_server::ErrorFormat::ProblemDetails => {
-        let e: DecodedProblemDetailsError = cordis_integrity::codec::decode_postcard_bounded(bytes).expect("valid problem-details postcard error");
-        (e.status, e.detail, e.code)
-      }
+  match format {
+    cordis_server::ErrorFormat::Legacy => {
+      let e: DecodedLegacyError = cordis_integrity::codec::decode_postcard_bounded(body).expect("valid postcard legacy error");
+      (e.status, e.message, e.code)
+    }
+    cordis_server::ErrorFormat::ProblemDetails => {
+      let e: DecodedProblemDetailsError = cordis_integrity::codec::decode_postcard_bounded(body).expect("valid postcard problem details error");
+      (e.status, e.detail, e.code)
     }
   }
 }

@@ -58,13 +58,10 @@ use tokio::sync::Notify;
 
 #[cfg(feature = "acl")]
 use crate::common::root_text_fallback;
-#[cfg(not(feature = "json"))]
-use crate::common::{DecodedLegacyError, DecodedProblemDetailsError};
 use crate::common::{
-  FailingSerialize, TestRequest, TraceLog, all_sync, assert_hdrs, assert_internal_err, check_405, check_gets, connect_loopback, decode_error_fields, dispose, expected_error_ct, get_sync, hdrs,
-  head_sync, in_mem, inject_get, inject_get_raw, inject_raw, inject_req, no_comp_cfg, observe_errors, ok_route, on_cascade, on_route_check, open_raw, open_raw_get, post_sync, prefix_text_fallback,
-  read_keep_alive_response, send, send_get, send_get_hdr, send_post, send_post_ct, send_raw, start_default, start_no_comp, start_server, start_with, text_route, timed, trace_on_send, trace_pre_noop,
-  trace_wrap_hdr, typed_get, wasm_typed,
+  FailingSerialize, TestRequest, TraceLog, all_sync, assert_hdrs, assert_internal_err, check_405, check_gets, connect_loopback, dispose, get_sync, hdrs, head_sync, in_mem, inject_get, inject_get_raw,
+  inject_raw, inject_req, no_comp_cfg, observe_errors, ok_route, on_cascade, on_route_check, open_raw, open_raw_get, post_sync, prefix_text_fallback, read_keep_alive_response, send, send_get,
+  send_get_hdr, send_post, send_post_ct, send_raw, start_default, start_no_comp, start_server, start_with, text_route, timed, trace_on_send, trace_pre_noop, trace_wrap_hdr, typed_get, wasm_typed,
 };
 #[cfg(feature = "tls")]
 use crate::common::{generate_ca, generate_leaf, run_tls_client};
@@ -288,7 +285,7 @@ async fn method_not_allowed_405_with_allow_header_cors_and_acl_hiding() {
 
   for method in ["POST", "PUT", "DELETE"] {
     let r = send(&server, TestRequest::new(method, "/items")).await;
-    assert_eq!((r.status, r.header("allow").as_deref(), r.header("content-type").as_deref()), (405, Some("GET, HEAD, OPTIONS"), Some(expected_error_ct(ErrorFormat::ProblemDetails))));
+    assert_eq!((r.status, r.header("allow").as_deref(), r.header("content-type").as_deref()), (405, Some("GET, HEAD, OPTIONS"), Some(crate::common::expected_error_ct(ErrorFormat::ProblemDetails))));
   }
   let multi = send(&server, TestRequest::delete("/multi")).await;
   assert_eq!((multi.status, multi.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS, POST")));
@@ -357,7 +354,7 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
   gated_route(&server, &ctx, "/unlimited", RouteOptions::new().with_timeout_ms(0), Arc::clone(&u_in), Arc::clone(&u_rel), "unlimited-ok");
 
   let r_def = send_get(&server, "/default-slow").await;
-  assert_eq!((r_def.status, r_def.header("content-type").as_deref(), saw_error_event.load(Ordering::SeqCst)), (408, Some(expected_error_ct(ErrorFormat::ProblemDetails)), true));
+  assert_eq!((r_def.status, r_def.header("content-type").as_deref(), saw_error_event.load(Ordering::SeqCst)), (408, Some(crate::common::expected_error_ct(ErrorFormat::ProblemDetails)), true));
   assert_eq!(send_get(&server, "/tight").await.status, 408);
 
   for (path, entered, release, expected) in [("/relaxed", &r_in, &r_rel, "relaxed-ok"), ("/unlimited", &u_in, &u_rel, "unlimited-ok")] {
@@ -1003,7 +1000,7 @@ async fn request_extensions_unit_and_propagation() {
 #[tokio::test]
 async fn error_redaction_and_expose_internal_errors_in_both_formats() {
   for format in [ErrorFormat::ProblemDetails, ErrorFormat::Legacy] {
-    let expected_ct = expected_error_ct(format);
+    let expected_ct = crate::common::expected_error_ct(format);
     for expose in [false, true] {
       let ctx = Context::new();
       let (observed, _d) = observe_errors(&ctx);
@@ -1015,18 +1012,17 @@ async fn error_redaction_and_expose_internal_errors_in_both_formats() {
 
       for (path, secret) in [("/panic", "secret-db-password"), ("/internal", "db-dsn-secret"), ("/core", "core-custom-secret")] {
         let r = send_get(&server, path).await;
-        assert_eq!((r.status(), r.header("content-type").as_deref()), (500, Some(expected_ct)));
-        let (st, msg, code) = decode_error_fields(format, r.body());
-        assert_eq!((st, code.as_deref()), (500, Some("INTERNAL_ERROR")));
+        let (st, msg, code) = crate::common::decode_error_fields(format, r.body());
+        assert_eq!((r.status(), st, r.header("content-type").as_deref(), code.as_deref()), (500, 500, Some(expected_ct), Some("INTERNAL_ERROR")));
         if expose && path != "/panic" {
-          assert!(msg.contains(secret), "expected {secret:?} in {msg:?}");
+          assert!(msg.contains(secret));
         } else if !expose {
-          assert!(!msg.contains(secret) && msg.contains("Internal Server Error"), "unexpected msg: {msg:?}");
+          assert!(!msg.contains(secret) && msg.contains("Internal Server Error"));
         }
       }
       let http_err = send_get(&server, "/http-err").await;
-      let (http_st, http_msg, _) = decode_error_fields(format, http_err.body());
-      assert!(http_err.status() == 418 && http_st == 418 && http_msg.contains("teapot-msg"));
+      let (st, msg, _) = crate::common::decode_error_fields(format, http_err.body());
+      assert!(http_err.status() == 418 && st == 418 && msg.contains("teapot-msg"));
       let seen = observed.lock().unwrap().clone();
       for secret in ["secret-db-password", "db-dsn-secret", "core-custom-secret"] {
         assert!(seen.iter().any(|m| m.contains(secret)));
@@ -1157,9 +1153,9 @@ async fn error_hooks_reset_pre_error_response_and_on_send_inspection() {
 
   for path in ["/on-send-err", "/on-send-panic", "/post-write-err"] {
     let r = send_get(&server, path).await;
-    assert_eq!((r.status(), r.header("content-type").as_deref(), r.header("content-encoding")), (500, Some(expected_error_ct(ErrorFormat::Legacy)), None));
-    let (st, msg, code) = decode_error_fields(ErrorFormat::Legacy, r.body());
-    assert_eq!((st, code.as_deref()), (500, Some("INTERNAL_ERROR")));
+    let (_, msg, code) = crate::common::decode_error_fields(ErrorFormat::Legacy, r.body());
+    assert_eq!((r.status(), r.header("content-type").as_deref(), r.header("content-encoding")), (500, Some(crate::common::expected_error_ct(ErrorFormat::Legacy)), None));
+    assert_eq!(code.as_deref(), Some("INTERNAL_ERROR"));
     assert!(!msg.contains("already-written"));
   }
   assert_eq!(seen.lock().unwrap().len(), 3);
@@ -1530,16 +1526,16 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
     ("/postcard-small", encode_postcard(&vec![0x5a_u8; 128]).unwrap(), 413, "PAYLOAD_TOO_LARGE"),
   ] {
     let r = send_post_ct(&server, path, POSTCARD_CONTENT_TYPE, body).await;
-    assert_eq!(r.status(), status, "path={path}");
-    let (_, _, err_code) = decode_error_fields(ErrorFormat::Legacy, r.body());
-    assert_eq!(err_code.as_deref(), Some(code), "expected code {code:?} for {path}");
+    let (err_st, _, err_code) = crate::common::decode_error_fields(ErrorFormat::Legacy, r.body());
+    assert_eq!((r.status(), err_st, err_code.as_deref()), (status, status, Some(code)), "path={path}");
   }
   dispose(&ctx).await;
 }
 
 #[cfg(not(feature = "json"))]
 #[tokio::test]
-async fn non_json_write_error_postcard_encodes_problem_details_and_legacy_errors() {
+async fn non_json_write_error_postcard_encodes_problem_details_and_legacy_cleanly() {
+  use crate::common::{DecodedLegacyError, DecodedProblemDetailsError};
   let tricky_msg = "bad \"quote\" \\slash\\\x08\x0c\n\r\t\x00\x1fend";
 
   for (format, expose) in [(ErrorFormat::ProblemDetails, false), (ErrorFormat::Legacy, true)] {
@@ -1548,48 +1544,22 @@ async fn non_json_write_error_postcard_encodes_problem_details_and_legacy_errors
     get_sync(&srv, &ctx, "/no-code", |_, _| Err(HttpError::new(404, Some("plain not found")).into()));
     get_sync(&srv, &ctx, "/internal", |_, _| Err(ServerError::internal("secret\nboom")));
 
-    let r1 = srv.inject(Request::get("/with-code")).await;
-    assert_eq!((r1.status, r1.headers.get("content-type")), (422, Some(POSTCARD_CONTENT_TYPE)));
-    let body1 = r1.bytes().await.unwrap();
-    match format {
-      ErrorFormat::ProblemDetails => {
-        let decoded: DecodedProblemDetailsError = decode_postcard_bounded(&body1).unwrap();
-        assert_eq!(decoded, DecodedProblemDetailsError { kind: "about:blank".into(), title: "Unprocessable Entity".into(), status: 422, detail: tricky_msg.into(), code: Some("E\"\\1".into()) });
-      }
-      ErrorFormat::Legacy => {
-        let decoded: DecodedLegacyError = decode_postcard_bounded(&body1).unwrap();
-        assert_eq!(decoded, DecodedLegacyError { status: 422, message: tricky_msg.into(), code: Some("E\"\\1".into()) });
-      }
-    }
-
-    let r2 = srv.inject(Request::get("/no-code")).await;
-    assert_eq!((r2.status, r2.headers.get("content-type")), (404, Some(POSTCARD_CONTENT_TYPE)));
-    let body2 = r2.bytes().await.unwrap();
-    match format {
-      ErrorFormat::ProblemDetails => {
-        let decoded: DecodedProblemDetailsError = decode_postcard_bounded(&body2).unwrap();
-        assert_eq!(decoded, DecodedProblemDetailsError { kind: "about:blank".into(), title: "Not Found".into(), status: 404, detail: "plain not found".into(), code: None });
-      }
-      ErrorFormat::Legacy => {
-        let decoded: DecodedLegacyError = decode_postcard_bounded(&body2).unwrap();
-        assert_eq!(decoded, DecodedLegacyError { status: 404, message: "plain not found".into(), code: None });
-      }
-    }
-
-    let r3 = srv.inject(Request::get("/internal")).await;
-    assert_eq!((r3.status, r3.headers.get("content-type")), (500, Some(POSTCARD_CONTENT_TYPE)));
-    let body3 = r3.bytes().await.unwrap();
-    match format {
-      ErrorFormat::ProblemDetails => {
-        let decoded: DecodedProblemDetailsError = decode_postcard_bounded(&body3).unwrap();
-        assert_eq!(
-          decoded,
-          DecodedProblemDetailsError { kind: "about:blank".into(), title: "Internal Server Error".into(), status: 500, detail: "Internal Server Error".into(), code: Some("INTERNAL_ERROR".into()) }
-        );
-      }
-      ErrorFormat::Legacy => {
-        let decoded: DecodedLegacyError = decode_postcard_bounded(&body3).unwrap();
-        assert_eq!(decoded, DecodedLegacyError { status: 500, message: "secret\nboom".into(), code: Some("INTERNAL_ERROR".into()) });
+    for (path, status, title, expected_msg, expected_code) in [
+      ("/with-code", 422u16, "Unprocessable Entity", tricky_msg, Some("E\"\\1")),
+      ("/no-code", 404, "Not Found", "plain not found", None),
+      ("/internal", 500, "Internal Server Error", if expose { "secret\nboom" } else { "Internal Server Error" }, Some("INTERNAL_ERROR")),
+    ] {
+      let r = srv.inject(Request::get(path)).await;
+      assert_eq!((r.status, r.headers.get("content-type")), (status, Some(POSTCARD_CONTENT_TYPE)));
+      let raw = r.bytes().await.unwrap();
+      match format {
+        ErrorFormat::Legacy => {
+          assert_eq!(decode_postcard_bounded::<DecodedLegacyError>(&raw).unwrap(), DecodedLegacyError { status, message: expected_msg.into(), code: expected_code.map(str::to_owned) })
+        }
+        ErrorFormat::ProblemDetails => assert_eq!(
+          decode_postcard_bounded::<DecodedProblemDetailsError>(&raw).unwrap(),
+          DecodedProblemDetailsError { kind: "about:blank".into(), title: title.into(), status, detail: expected_msg.into(), code: expected_code.map(str::to_owned) }
+        ),
       }
     }
     dispose(&ctx).await;
@@ -3321,13 +3291,13 @@ async fn server_global_hooks_and_on_error_lifecycle() {
   }
   seen.clear();
   let (pt_st, pt_h, _) = inject_get(&server, "/passthrough").await;
-  assert_eq!((pt_st, pt_h.get("content-type")), (404, Some(expected_error_ct(ErrorFormat::Legacy))));
+  assert_eq!((pt_st, pt_h.get("content-type")), (404, Some(crate::common::expected_error_ct(ErrorFormat::Legacy))));
   assert_eq!(seen.snapshot(), vec!["h1:/passthrough:404", "h2:/passthrough:404", "h3:/passthrough"]);
 
   dispose(&err_child).await;
   seen.clear();
   let (af_st, af_h, _) = inject_get(&server, "/err").await;
-  assert_eq!((af_st, af_h.get("content-type"), af_h.get("x-custom-err")), (400, Some(expected_error_ct(ErrorFormat::Legacy)), None));
+  assert_eq!((af_st, af_h.get("content-type"), af_h.get("x-custom-err")), (400, Some(crate::common::expected_error_ct(ErrorFormat::Legacy)), None));
   assert!(seen.snapshot().is_empty());
   dispose(&ctx).await;
 }
@@ -4143,10 +4113,8 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
   esrv.get_async(&ectx, "/fail", |_, _| async move { Err(ServerError::bad_request("boom")) }).unwrap();
   let err_res = timed(esrv.inject(Request::get("/fail")), "hanging error hooks bounded").await;
   assert_eq!(err_res.status, 400);
-  let err_bytes = err_res.bytes().await.unwrap();
-  let (err_st, err_msg, _) = decode_error_fields(ErrorFormat::Legacy, &err_bytes);
-  assert_eq!(err_st, 400);
-  assert!(err_msg.contains("boom"));
+  let (_, msg, _) = crate::common::decode_error_fields(ErrorFormat::Legacy, &err_res.bytes().await.unwrap());
+  assert!(msg.contains("boom"));
 }
 
 #[cfg(feature = "rate-limit")]

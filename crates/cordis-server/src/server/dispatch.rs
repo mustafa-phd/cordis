@@ -651,19 +651,19 @@ fn write_error_postcard(format: ErrorFormat, status: u16, message: &str, code: O
   }
   #[derive(serde::Serialize)]
   struct ProblemDetailsError<'a> {
-    #[serde(rename = "type")]
     kind: &'static str,
     title: &'static str,
     status: u16,
     detail: &'a str,
     code: Option<&'a str>,
   }
-  let body = match format {
-    ErrorFormat::Legacy => cordis_integrity::codec::encode_postcard(&LegacyError { status, message, code }),
-    ErrorFormat::ProblemDetails => cordis_integrity::codec::encode_postcard(&ProblemDetailsError { kind: "about:blank", title: default_status_message(status), status, detail: message, code }),
-  }
-  .unwrap_or_default();
-  (NativeBytes::from(body), HeaderValue::from_static(POSTCARD_CONTENT_TYPE))
+  let bytes = match format {
+    ErrorFormat::Legacy => cordis_integrity::codec::encode_postcard(&LegacyError { status, message, code }).unwrap_or_default(),
+    ErrorFormat::ProblemDetails => {
+      cordis_integrity::codec::encode_postcard(&ProblemDetailsError { kind: "about:blank", title: default_status_message(status), status, detail: message, code }).unwrap_or_default()
+    }
+  };
+  (NativeBytes::from(bytes), HeaderValue::from_static(POSTCARD_CONTENT_TYPE))
 }
 
 async fn run_error_hook(h: &OnErrorHook, req: &Request, res: &Response, err: &mut ServerError, deadline: Option<tokio::time::Instant>) -> bool {

@@ -407,11 +407,7 @@ impl Response {
   }
 
   fn finish(&self, body: FinalizedBody) -> &Self {
-    self.with_data(|d, fin| {
-      d.body = body;
-      d.trailers = None;
-      *fin = true;
-    })
+    self.with_data(|d, fin| (d.body, d.trailers, *fin) = (body, None, true))
   }
 
   #[inline]

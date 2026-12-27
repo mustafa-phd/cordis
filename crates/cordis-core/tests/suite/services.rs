@@ -919,6 +919,138 @@ async fn lazy_service_set_replacement_check_gating_realm_and_inject_resolution()
 }
 
 #[tokio::test]
+async fn lazy_lookup_defers_materialization_during_snapshot_and_step_eval() -> Result<(), CoreError> {
+  struct CheckedLazyDep {
+    allow: Arc<AtomicBool>,
+    val: u32,
+  }
+  impl Service for CheckedLazyDep {
+    const NAME: &'static str = "lazy.checked.dep";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _: &Context) -> bool {
+      self.allow.load(Ordering::SeqCst)
+    }
+  }
+
+  let root = Context::new();
+
+  // 1. Pending fiber with available unchecked lazy service + missing required service:
+  //    neither step_eval nor snapshot should invoke the lazy factory.
+  let db_calls = Arc::new(AtomicUsize::new(0));
+  let dc = Arc::clone(&db_calls);
+  let d_db = root.provide_lazy::<Db, _>(move |_| {
+    dc.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(Db { url: "pg://deferred".into() }))
+  })?;
+
+  let pending = root.inject(Inject::of::<Db>().require::<Calc>(), |_| Ok(EffectOutput::None))?;
+  root.flush().await;
+  assert_eq!(pending.state(), FiberState::Pending);
+  assert_eq!(pending.snapshot(), FiberSnapshot::Pending { missing: vec!["calc".to_owned()] });
+  assert_eq!(db_calls.load(Ordering::SeqCst), 0);
+
+  // 2. Active fiber with optional unchecked lazy dependency that it never reads during setup:
+  //    factory stays at 0 until consumer reads it, then invokes once without reloading the fiber.
+  let opt_runs = Arc::new(AtomicUsize::new(0));
+  let opt_unloads = Arc::new(AtomicUsize::new(0));
+  let opt_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let (or, ou, oc) = (Arc::clone(&opt_runs), Arc::clone(&opt_unloads), Arc::clone(&opt_ctx_slot));
+  let opt_fiber = root.inject(Inject::empty().optional::<Db>(), move |ctx| {
+    or.fetch_add(1, Ordering::SeqCst);
+    *oc.lock().unwrap() = Some(ctx.clone());
+    let ou2 = Arc::clone(&ou);
+    Ok(EffectOutput::sync(move || {
+      ou2.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    }))
+  })?;
+  opt_fiber.await_active().await?;
+  assert_eq!((opt_runs.load(Ordering::SeqCst), opt_unloads.load(Ordering::SeqCst), db_calls.load(Ordering::SeqCst)), (1, 0, 0));
+
+  let consumer_ctx = opt_ctx_slot.lock().unwrap().clone().expect("captured consumer ctx");
+  assert_eq!(consumer_ctx.with_service::<Db, _>(|db| db.url.clone())?, "pg://deferred");
+  assert_eq!(consumer_ctx.service::<Db>()?.url, "pg://deferred");
+  assert_eq!(consumer_ctx.get_service::<Db>().expect("promoted db").url, "pg://deferred");
+  root.flush().await;
+  assert_eq!((db_calls.load(Ordering::SeqCst), opt_runs.load(Ordering::SeqCst), opt_unloads.load(Ordering::SeqCst)), (1, 1, 0));
+
+  // 3. Unchecked alias chain targeting a lazy service through snapshot and step_eval:
+  //    factory stays at 0 until consumer accesses the alias, then runs once without fiber reload.
+  let alias_calls = Arc::new(AtomicUsize::new(0));
+  let ac = Arc::clone(&alias_calls);
+  let d_raw = root.provide_named_lazy::<u64, _>("lazy.alias.raw", move |_| {
+    ac.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(4242_u64))
+  })?;
+  let d_mid = root.provide_named_alias("lazy.alias.mid", "lazy.alias.raw")?;
+  let d_top = root.provide_named_alias("lazy.alias.top", "lazy.alias.mid")?;
+
+  let alias_runs = Arc::new(AtomicUsize::new(0));
+  let alias_unloads = Arc::new(AtomicUsize::new(0));
+  let alias_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let (ar, au, actx) = (Arc::clone(&alias_runs), Arc::clone(&alias_unloads), Arc::clone(&alias_ctx_slot));
+  let alias_fiber = root.inject(Inject::empty().with_name("lazy.alias.top").with_name("lazy.alias.gate"), move |ctx| {
+    ar.fetch_add(1, Ordering::SeqCst);
+    *actx.lock().unwrap() = Some(ctx.clone());
+    let au2 = Arc::clone(&au);
+    Ok(EffectOutput::sync(move || {
+      au2.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    }))
+  })?;
+  root.flush().await;
+  assert_eq!(alias_fiber.snapshot(), FiberSnapshot::Pending { missing: vec!["lazy.alias.gate".to_owned()] });
+  assert_eq!(alias_calls.load(Ordering::SeqCst), 0);
+
+  let d_gate = root.provide_named("lazy.alias.gate", Arc::new(true))?;
+  alias_fiber.await_active().await?;
+  assert_eq!((alias_runs.load(Ordering::SeqCst), alias_unloads.load(Ordering::SeqCst), alias_calls.load(Ordering::SeqCst)), (1, 0, 0));
+
+  let captured_alias_ctx = alias_ctx_slot.lock().unwrap().clone().expect("captured alias ctx");
+  assert_eq!(*captured_alias_ctx.service_named::<u64>("lazy.alias.top")?, 4242);
+  root.flush().await;
+  assert_eq!((alias_calls.load(Ordering::SeqCst), alias_runs.load(Ordering::SeqCst), alias_unloads.load(Ordering::SeqCst)), (1, 1, 0));
+
+  // 4. Checked lazy service (HAS_CHECK = true) still enforces Service::check during
+  //    dependency evaluation (snapshot/step_eval) and resolution, directly and via alias.
+  let allow = Arc::new(AtomicBool::new(false));
+  let chk_calls = Arc::new(AtomicUsize::new(0));
+  let (al, cc) = (Arc::clone(&allow), Arc::clone(&chk_calls));
+  let d_chk = root.provide_lazy::<CheckedLazyDep, _>(move |_| {
+    cc.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(CheckedLazyDep { allow: Arc::clone(&al), val: 99 }))
+  })?;
+  let d_chk_alias = root.provide_named_alias("lazy.checked.alias", CheckedLazyDep::NAME)?;
+
+  let chk_fiber = root.inject(Inject::of::<CheckedLazyDep>(), |_| Ok(EffectOutput::None))?;
+  let chk_alias_fiber = root.inject(Inject::empty().with_name("lazy.checked.alias"), |_| Ok(EffectOutput::None))?;
+  root.flush().await;
+  assert_eq!(chk_calls.load(Ordering::SeqCst), 1);
+  assert_eq!(chk_fiber.snapshot(), FiberSnapshot::Pending { missing: vec![CheckedLazyDep::NAME.to_owned()] });
+  assert_eq!(chk_alias_fiber.snapshot(), FiberSnapshot::Pending { missing: vec!["lazy.checked.alias".to_owned()] });
+  assert!(root.get_service::<CheckedLazyDep>().is_none());
+  assert_eq!(root.service::<CheckedLazyDep>().unwrap_err(), CoreError::NotProvided(CheckedLazyDep::NAME.into()));
+  assert_eq!(root.with_service::<CheckedLazyDep, _>(|s| s.val).unwrap_err(), CoreError::NotProvided(CheckedLazyDep::NAME.into()));
+
+  allow.store(true, Ordering::SeqCst);
+  assert_eq!(root.service::<CheckedLazyDep>()?.val, 99);
+  assert_eq!(root.with_service::<CheckedLazyDep, _>(|s| s.val)?, 99);
+  assert_eq!(root.get_service::<CheckedLazyDep>().expect("checked lazy allowed").val, 99);
+  assert_eq!(chk_calls.load(Ordering::SeqCst), 1);
+  let chk_fiber_ok = root.inject(Inject::of::<CheckedLazyDep>(), |_| Ok(EffectOutput::None))?;
+  chk_fiber_ok.await_active().await?;
+
+  for f in [chk_fiber_ok, chk_alias_fiber, chk_fiber, alias_fiber, opt_fiber, pending] {
+    f.dispose().await?;
+  }
+  for d in [d_chk_alias, d_chk, d_gate, d_top, d_mid, d_raw, d_db] {
+    d.dispose().await?;
+  }
+  Ok(())
+}
+
+#[tokio::test]
 async fn alias_eager_typed_and_named_resolution_and_disposal_leaves_target_intact() -> Result<(), CoreError> {
   let root = Context::new();
   let primary = Arc::new(Db { url: "pg://primary".into() });
@@ -1189,6 +1321,75 @@ async fn alias_self_cycle_multi_hop_cycle_and_check_gating() -> Result<(), CoreE
   assert_eq!(root.with_service::<GatedAliasSvc, _>(|s| s.val)?, 88);
 
   for d in [d_gated_alias, d_gated_target, d_c3, d_c2, d_c1, d_ab] {
+    d.dispose().await?;
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_typed_lookup_enforces_checked_intermediate_hops_and_dynamic_replacement() -> Result<(), CoreError> {
+  struct OuterCheckedSvc {
+    allow: Arc<AtomicBool>,
+    val: u32,
+  }
+  impl Service for OuterCheckedSvc {
+    const NAME: &'static str = "outer.checked.svc";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _: &Context) -> bool {
+      self.allow.load(Ordering::SeqCst)
+    }
+  }
+
+  struct MiddleCheckedSvc;
+  impl Service for MiddleCheckedSvc {
+    const NAME: &'static str = "middle.checked.svc";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _: &Context) -> bool {
+      true
+    }
+  }
+
+  let root = Context::new();
+  let outer_allow = Arc::new(AtomicBool::new(true));
+  let d_raw = root.provide_named("hop.checked.raw", Arc::new(OuterCheckedSvc { allow: Arc::clone(&outer_allow), val: 77 }))?;
+
+  // 1. Checked outer alias -> checked middle hop -> raw target:
+  //    middle hop check must NOT be bypassed by by_type mirroring on service/with_service/get_service.
+  let d_mid_checked = root.provide_alias::<MiddleCheckedSvc>("hop.checked.raw")?;
+  let d_outer = root.provide_alias::<OuterCheckedSvc>(MiddleCheckedSvc::NAME)?;
+  assert_eq!(root.service::<OuterCheckedSvc>().unwrap_err(), CoreError::NotProvided(OuterCheckedSvc::NAME.into()));
+  assert_eq!(root.with_service::<OuterCheckedSvc, _>(|s| s.val).unwrap_err(), CoreError::NotProvided(OuterCheckedSvc::NAME.into()));
+  assert!(root.get_service::<OuterCheckedSvc>().is_none());
+
+  // 2. Replace middle hop with an unchecked named alias:
+  //    downstream hops are now unchecked, so outer typed alias mirrors cleanly into by_type
+  //    and honors outer check on all typed fast paths.
+  d_mid_checked.dispose().await?;
+  let d_mid_unchecked = root.provide_named_alias(MiddleCheckedSvc::NAME, "hop.checked.raw")?;
+  assert_eq!(root.service::<OuterCheckedSvc>()?.val, 77);
+  assert_eq!(root.with_service::<OuterCheckedSvc, _>(|s| s.val)?, 77);
+  assert_eq!(root.get_service::<OuterCheckedSvc>().expect("mirrored unchecked downstream chain").val, 77);
+
+  outer_allow.store(false, Ordering::SeqCst);
+  assert_eq!(root.service::<OuterCheckedSvc>().unwrap_err(), CoreError::NotProvided(OuterCheckedSvc::NAME.into()));
+  assert_eq!(root.with_service::<OuterCheckedSvc, _>(|s| s.val).unwrap_err(), CoreError::NotProvided(OuterCheckedSvc::NAME.into()));
+  assert!(root.get_service::<OuterCheckedSvc>().is_none());
+  outer_allow.store(true, Ordering::SeqCst);
+  // Warm up by_type + TLS cache again before dynamic replacement.
+  assert_eq!(root.service::<OuterCheckedSvc>()?.val, 77);
+  assert_eq!(root.with_service::<OuterCheckedSvc, _>(|s| s.val)?, 77);
+
+  // 3. Dynamically replace middle hop from unchecked back to checked:
+  //    stale by_type mirror must be evicted so service/with_service/get_service enforce middle hop check.
+  d_mid_unchecked.dispose().await?;
+  let d_mid_checked2 = root.provide_alias::<MiddleCheckedSvc>("hop.checked.raw")?;
+  assert_eq!(root.service::<OuterCheckedSvc>().unwrap_err(), CoreError::NotProvided(OuterCheckedSvc::NAME.into()));
+  assert_eq!(root.with_service::<OuterCheckedSvc, _>(|s| s.val).unwrap_err(), CoreError::NotProvided(OuterCheckedSvc::NAME.into()));
+  assert!(root.get_service::<OuterCheckedSvc>().is_none());
+
+  for d in [d_outer, d_mid_checked2, d_raw] {
     d.dispose().await?;
   }
   Ok(())

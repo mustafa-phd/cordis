@@ -482,9 +482,9 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
     schema.validate(&to_cv(&v)).unwrap();
     serde_json::from_value(v).unwrap()
   };
-  let assert_rejects = |payload: Value, field: &str, serde_needles: &[&str]| {
+  let assert_rejects = |payload: Value, field: &str, serde_needles: &[&str], require_field_in_serde: bool| {
     let (se, de) = (schema.validate(&to_cv(&payload)).unwrap_err().to_string(), serde_json::from_value::<TemplateConfig>(payload).err().expect("expected serde error").to_string());
-    assert!(se.contains(field) && serde_needles.iter().any(|n| de.contains(n)), "field `{field}`: schema=`{se}`, serde=`{de}`");
+    assert!(se.contains(field) && serde_needles.iter().any(|n| de.contains(n)) && (!require_field_in_serde || de.contains(field)), "field `{field}`: schema=`{se}`, serde=`{de}`");
   };
   let def_cfg = parse(json!({}));
   assert!(def_cfg.auto_detect_bots);
@@ -523,23 +523,35 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
   for (v, is_ooo) in [("out_of_order", true), ("out-of-order", true), ("outoforder", true), ("in_order", false), ("in-order", false), ("inorder", false)] {
     assert_eq!(parse(json!({ "render_options": { "streaming_mode": v } })).render_options.streaming_mode == StreamingMode::OutOfOrder, is_ooo);
   }
-  let (var_n, u64_n, fld_n, nz_n) =
-    (&["unknown variant", "invalid"][..], &["invalid value", "expected u64"][..], &["unknown field", "invalid type"][..], &[">= 1", "nonzero", "zero", "at least 1"][..]);
-  [("nonce_policy", "static"), ("error_mode", "lenient"), ("streaming_mode", "buffered")].into_iter().for_each(|(f, v)| assert_rejects(json!({ "render_options": { f: v } }), f, var_n));
-  assert_rejects(json!({ "render_permit_timeout_ms": -1 }), "render_permit_timeout_ms", u64_n);
-  ["boundary_timeout_ms", "render_timeout_ms"].into_iter().for_each(|f| assert_rejects(json!({ "render_options": { f: -1 } }), f, u64_n));
-  assert_rejects(json!({ "unknown_top_level": 1 }), "unknown_top_level", fld_n);
-  assert_rejects(json!({ "render_options": { "unknown_render_opt": true } }), "unknown_render_opt", fld_n);
-  assert_rejects(json!({ "auto_detect_bots": "yes" }), "auto_detect_bots", fld_n);
-  assert_rejects(json!({ "render_options": { "emit_link_headers": "yes" } }), "emit_link_headers", fld_n);
+  // Trimmed and mixed-case/uppercase enum strings are accepted by serde TryFrom deserialization.
+  for (v, expected) in [(" PER-REQUEST ", NoncePolicy::PerRequest), ("\tDisabled\n", NoncePolicy::Disabled), (" NONE ", NoncePolicy::Disabled)] {
+    let parsed: TemplateConfig = serde_json::from_value(json!({ "render_options": { "nonce_policy": v } })).unwrap();
+    assert_eq!(parsed.render_options.nonce_policy, expected);
+  }
+  for (v, expected) in [(" STRICT ", ErrorMode::Strict), (" Fallback ", ErrorMode::Fallback)] {
+    let parsed: TemplateConfig = serde_json::from_value(json!({ "render_options": { "error_mode": v } })).unwrap();
+    assert_eq!(parsed.render_options.error_mode, expected);
+  }
+  for (v, expected) in [(" IN-ORDER ", StreamingMode::InOrder), (" Out_Of_Order ", StreamingMode::OutOfOrder), (" InOrder ", StreamingMode::InOrder)] {
+    let parsed: TemplateConfig = serde_json::from_value(json!({ "render_options": { "streaming_mode": v } })).unwrap();
+    assert_eq!(parsed.render_options.streaming_mode, expected);
+  }
+  let (var_n, u64_n, fld_n, nz_n) = (&["invalid"][..], &["invalid value", "expected u64"][..], &["unknown field", "invalid type"][..], &[">= 1"][..]);
+  [("nonce_policy", "static"), ("error_mode", "lenient"), ("streaming_mode", "buffered")].into_iter().for_each(|(f, v)| assert_rejects(json!({ "render_options": { f: v } }), f, var_n, true));
+  assert_rejects(json!({ "render_permit_timeout_ms": -1 }), "render_permit_timeout_ms", u64_n, false);
+  ["boundary_timeout_ms", "render_timeout_ms"].into_iter().for_each(|f| assert_rejects(json!({ "render_options": { f: -1 } }), f, u64_n, false));
+  assert_rejects(json!({ "unknown_top_level": 1 }), "unknown_top_level", fld_n, true);
+  assert_rejects(json!({ "render_options": { "unknown_render_opt": true } }), "unknown_render_opt", fld_n, true);
+  assert_rejects(json!({ "auto_detect_bots": "yes" }), "auto_detect_bots", fld_n, false);
+  assert_rejects(json!({ "render_options": { "emit_link_headers": "yes" } }), "emit_link_headers", fld_n, false);
   for f in ["bootstrap_scripts", "bootstrap_modules"] {
-    assert_rejects(json!({ "render_options": { f: "/app.js" } }), f, fld_n);
-    assert_rejects(json!({ "render_options": { f: [123] } }), f, fld_n);
+    assert_rejects(json!({ "render_options": { f: "/app.js" } }), f, fld_n, false);
+    assert_rejects(json!({ "render_options": { f: [123] } }), f, fld_n, false);
   }
   ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard", "max_concurrent_renders"]
     .into_iter()
-    .for_each(|f| assert_rejects(json!({ f: 0 }), f, nz_n));
-  ["max_output_bytes", "max_suspense_boundaries"].into_iter().for_each(|f| assert_rejects(json!({ "render_options": { f: 0 } }), f, nz_n));
+    .for_each(|f| assert_rejects(json!({ f: 0 }), f, nz_n, true));
+  ["max_output_bytes", "max_suspense_boundaries"].into_iter().for_each(|f| assert_rejects(json!({ "render_options": { f: 0 } }), f, nz_n, true));
 }
 
 #[tokio::test]

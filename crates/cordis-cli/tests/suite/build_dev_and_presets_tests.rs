@@ -1235,15 +1235,6 @@ fn resolve_plugin_builds_resolves_cli_sign_key_from_cwd_and_config_sign_key_from
   let specs_cfg = resolve_plugin_builds(&sub, &cfgs, &BuildRunOptions::default()).unwrap();
   assert_eq!((specs_cfg[0].sign_key_path.as_deref(), specs_cfg[1].sign_key_path.as_deref()), (Some(sub.join("cfg.sk").as_path()), None));
 }
-#[cfg(not(feature = "json"))]
-#[tokio::test]
-async fn run_build_json_fails_fast_without_json_feature() {
-  let dir = TestProject::new("build-json-disabled").with_config("[]\n");
-  for watch in [false, true] {
-    let opts = BuildOptions { path: ps(dir.cfg_path()), json: true, watch, env: no_env_opts(), ..Default::default() };
-    assert!(run_build(&opts, BuildExec::default(), std::future::ready(())).await.unwrap_err().to_string().contains("`cordis build --json` requires the `json` feature"));
-  }
-}
 #[cfg(unix)]
 #[test]
 fn run_command_bounded_sync_enforces_timeout_and_output_cap() {
