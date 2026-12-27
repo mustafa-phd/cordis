@@ -3,7 +3,7 @@ use super::{
   io_util::{Op, classify_io, denied, io_err},
   ops::stat_sync,
 };
-use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file};
+use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file};
 use cordis_core::{FastMap as FastHashMap, lock::lock};
 use notify::{
   Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
@@ -30,9 +30,6 @@ const MAX_SEED_DEPTH: usize = 32;
 fn path_url(p: &Path, is_dir: bool) -> Result<Url, ()> {
   if is_dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }
 }
-fn permits(pol: Option<&FsPolicy>, path: &Path, is_dir: bool) -> bool {
-  pol.is_none_or(|p| path_url(path, is_dir).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
-}
 pub fn map_event_kind(kind: &EventKind) -> Option<WatchEventKind> {
   match kind {
     EventKind::Create(_) => Some(WatchEventKind::Create),
@@ -44,8 +41,7 @@ pub fn map_event_kind(kind: &EventKind) -> Option<WatchEventKind> {
 }
 pub fn classify_event_kind(kind: &EventKind, exists: bool, is_dir: bool, was_dir: bool) -> Option<WatchEventKind> {
   let base = map_event_kind(kind)?;
-  let is_rem = matches!(kind, EventKind::Remove(RK::Folder | RK::Any) | EventKind::Modify(MK::Name(RM::From))) || (matches!(kind, EventKind::Modify(MK::Name(RM::Any | RM::Both))) && !exists);
-  if is_rem {
+  if matches!(kind, EventKind::Remove(RK::Folder | RK::Any) | EventKind::Modify(MK::Name(RM::From))) || (matches!(kind, EventKind::Modify(MK::Name(RM::Any | RM::Both))) && !exists) {
     return Some(if matches!(kind, EventKind::Remove(RK::Folder)) || was_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove });
   }
   if exists && is_dir && matches!(kind, EventKind::Modify(MK::Name(RM::To | RM::Both | RM::Any))) {
@@ -80,30 +76,17 @@ fn notify_err(err: notify::Error, url: &Url) -> FsError {
   fserr(code, url, err.to_string()).with_cause(err)
 }
 fn emit_one(w: &Watcher, p: &Path, kind: WatchEventKind) {
-  if let Ok(url) = path_url(p, kind.is_dir()).or_else(|_| Url::from_file_path(p)) {
-    w.emit_event(WatchEvent { url, kind });
-  }
+  let _ = path_url(p, kind.is_dir()).or_else(|_| Url::from_file_path(p)).map(|url| w.emit_event(WatchEvent { url, kind }));
 }
-fn canon_ev(p: &Path) -> PathBuf {
-  std::fs::canonicalize(p).unwrap_or_else(|_| p.parent().and_then(|par| std::fs::canonicalize(par).ok()).zip(p.file_name()).map_or_else(|| p.to_path_buf(), |(par, n)| par.join(n)))
-}
-
 fn stat_path(conf: Option<&ConfinedRoot>, path: &Path, url: &Url) -> (Option<(bool, bool, bool)>, bool) {
   let meta = conf.map_or_else(|| std::fs::symlink_metadata(path).ok().map(|m| (m.is_file(), m.is_dir(), m.file_type().is_symlink())), |cs| cs.symlink_meta(path, url));
-  let (is_sym, is_rdir) = meta.map_or((false, false), |(_, d, s)| (s, d));
-  let is_dir = is_rdir || (is_sym && conf.map_or_else(|| std::fs::metadata(path).is_ok_and(|m| m.is_dir()), |cs| cs.follow_is_dir(path, url)));
+  let is_dir = meta.is_some_and(|(_, d, s)| d || (s && conf.map_or_else(|| std::fs::metadata(path).is_ok_and(|m| m.is_dir()), |cs| cs.follow_is_dir(path, url))));
   (meta, is_dir)
 }
 
 enum Msg {
   Ev(notify::Result<Event>),
   Stop,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RefreshState {
-  Pending,
-  Ok,
-  Failed,
 }
 struct KnownDirs {
   cap: usize,
@@ -112,19 +95,8 @@ struct KnownDirs {
   next_seq: u64,
 }
 impl KnownDirs {
-  fn with_capacity(cap: usize) -> Self {
-    Self { cap, entries: BTreeMap::new(), order: VecDeque::new(), next_seq: 0 }
-  }
-  fn len(&self) -> usize {
-    self.entries.len()
-  }
-  fn contains(&self, p: &Path) -> bool {
-    self.entries.contains_key(p)
-  }
   fn maybe_compact(&mut self) {
-    if self.order.len() > self.entries.len() * 2 + 256 {
-      self.order.retain(|(seq, p)| self.entries.get(p) == Some(seq));
-    }
+    (self.order.len() > self.entries.len() * 2 + 256).then(|| self.order.retain(|(seq, p)| self.entries.get(p) == Some(seq)));
   }
   fn insert(&mut self, p: PathBuf) -> bool {
     if self.cap == 0 {
@@ -132,31 +104,25 @@ impl KnownDirs {
     }
     self.next_seq = self.next_seq.wrapping_add(1);
     let seq = self.next_seq;
-    if let Some(cur) = self.entries.get_mut(&p) {
+    let is_new = if let Some(cur) = self.entries.get_mut(&p) {
       *cur = seq;
-      self.order.push_back((seq, p));
-      self.maybe_compact();
-      return false;
-    }
-    while self.entries.len() >= self.cap {
-      let Some((old_seq, old_p)) = self.order.pop_front() else { break };
-      if self.entries.get(&old_p) == Some(&old_seq) {
-        self.entries.remove(&old_p);
+      false
+    } else {
+      while self.entries.len() >= self.cap {
+        let Some((old_seq, old_p)) = self.order.pop_front() else { break };
+        (self.entries.get(&old_p) == Some(&old_seq)).then(|| self.entries.remove(&old_p));
       }
-    }
-    self.entries.insert(p.clone(), seq);
+      self.entries.insert(p.clone(), seq);
+      true
+    };
     self.order.push_back((seq, p));
     self.maybe_compact();
-    true
+    is_new
   }
   fn remove_subtree(&mut self, prefix: &Path) -> Vec<PathBuf> {
     let keys: Vec<PathBuf> = self.entries.range(prefix.to_path_buf()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect();
-    keys.iter().for_each(|k| {
-      self.entries.remove(k);
-    });
-    if !keys.is_empty() {
-      self.maybe_compact();
-    }
+    keys.iter().for_each(|k| _ = self.entries.remove(k));
+    (!keys.is_empty()).then(|| self.maybe_compact());
     keys
   }
 }
@@ -180,33 +146,14 @@ impl Worker {
   fn alive(&self) -> Option<Arc<Watcher>> {
     self.weak.upgrade().filter(|w| !w.is_closed())
   }
-  fn rel_str<'a>(&self, cand: &'a Path) -> Option<Cow<'a, str>> {
-    cand.strip_prefix(&self.root).ok().and_then(|r| r.to_str()).map(|s| if cfg!(windows) && s.contains('\\') { Cow::Owned(s.replace('\\', "/")) } else { Cow::Borrowed(s) })
-  }
-  fn may_filter_ok(&self, cand: &Path) -> bool {
-    self.is_file || self.filter.as_ref().is_none_or(|f| self.rel_str(cand).is_some_and(|rel| !rel.is_empty() && f.may_match(&rel)))
-  }
-  fn filter_ok(&self, cand: &Path, is_dir: bool) -> bool {
-    self.is_file || self.filter.as_ref().is_none_or(|f| self.rel_str(cand).is_some_and(|rel| !rel.is_empty() && f.matches(&rel, is_dir)))
-  }
-  fn next_debounce_deadline(&mut self) -> Option<Instant> {
-    while let Some((due, p, seq)) = self.debounce_queue.front() {
-      if self.pending.get(p).is_some_and(|&(_, cur)| cur == *seq) {
-        return Some(*due);
-      }
-      self.debounce_queue.pop_front();
-    }
-    None
-  }
-  fn flush_due(&mut self, w: &Watcher, now: Instant) {
-    while self.debounce_queue.front().is_some_and(|(due, _, _)| *due <= now) {
-      let Some((_, p, seq)) = self.debounce_queue.pop_front() else { break };
-      if self.pending.get(&p).is_some_and(|&(_, cur)| cur == seq)
-        && let Some((k, _)) = self.pending.remove(&p)
-      {
-        emit_one(w, &p, k);
-      }
-    }
+  fn filter_ok(&self, cand: &Path, is_dir: Option<bool>) -> bool {
+    self.is_file
+      || self.filter.as_ref().is_none_or(|f| {
+        cand.strip_prefix(&self.root).ok().and_then(Path::to_str).is_some_and(|s| {
+          let rel = if cfg!(windows) && s.contains('\\') { Cow::Owned(s.replace('\\', "/")) } else { Cow::Borrowed(s) };
+          !rel.is_empty() && is_dir.map_or_else(|| f.may_match(&rel), |d| f.matches(&rel, d))
+        })
+      })
   }
   fn push(&mut self, w: &Watcher, path: PathBuf, kind: WatchEventKind, now: Instant) {
     if self.debounce.is_zero() || (self.pending.len() >= MAX_DEBOUNCE_PENDING && !self.pending.contains_key(&path)) {
@@ -214,26 +161,16 @@ impl Worker {
     }
     self.next_gen = self.next_gen.wrapping_add(1);
     let seq = self.next_gen;
-    if let Some((pk, pg)) = self.pending.get_mut(&path) {
-      (*pk, *pg) = (merge_event_kind(*pk, kind), seq);
-    } else {
-      self.pending.insert(path.clone(), (kind, seq));
-    }
+    self.pending.entry(path.clone()).and_modify(|(pk, pg)| (*pk, *pg) = (merge_event_kind(*pk, kind), seq)).or_insert((kind, seq));
     self.debounce_queue.push_back((now + self.debounce, path, seq));
-    if self.debounce_queue.len() > self.pending.len() * 2 + 256 {
-      self.debounce_queue.retain(|(_, p, seq)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *seq));
-    }
-  }
-  fn rel_depth(&self, p: &Path) -> usize {
-    p.strip_prefix(&self.root).map_or(0, |r| r.components().count())
+    (self.debounce_queue.len() > self.pending.len() * 2 + 256).then(|| self.debounce_queue.retain(|(_, p, s)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *s)));
   }
   fn seed_from(&mut self, w: &Watcher, start: PathBuf, start_depth: usize) {
     let mut queue = VecDeque::from([(start, start_depth)]);
     while let Some((dir, depth)) = queue.pop_front() {
-      if self.stop.load(Ordering::Acquire) || self.known_dirs.len() >= MAX_KNOWN_DIRS || depth >= MAX_SEED_DEPTH {
+      if self.stop.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS || depth >= MAX_SEED_DEPTH {
         break;
       }
-      let next_depth = depth + 1;
       let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
         let Ok(it) = cs.read_dir(&dir, w.url()) else { continue };
         it.collect()
@@ -242,35 +179,18 @@ impl Worker {
         rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()
       };
       for p in subdirs {
-        if self.stop.load(Ordering::Acquire) || self.known_dirs.len() >= MAX_KNOWN_DIRS {
+        if self.stop.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
           break;
         }
-        if self.may_filter_ok(&p) && self.known_dirs.insert(p.clone()) && next_depth < MAX_SEED_DEPTH {
-          queue.push_back((p, next_depth));
-        }
+        (self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < MAX_SEED_DEPTH).then(|| queue.push_back((p, depth + 1)));
       }
     }
   }
-  fn seed_known_dirs(&mut self) {
-    if self.is_file || self.stop.load(Ordering::Acquire) {
-      return;
-    }
-    let Some(w) = self.alive() else { return };
-    if let Some(cs) = self.conf.as_mut()
-      && cs.refresh(w.url()).is_err()
-    {
-      return;
-    }
-    self.seed_from(&w, self.root.clone(), 0);
-  }
-  fn handle(&mut self, res: notify::Result<Event>, refresh_state: &mut RefreshState, now: Instant) -> bool {
+  fn handle(&mut self, res: notify::Result<Event>, refresh_state: &mut Option<bool>, now: Instant) -> bool {
     let Some(w) = self.alive() else { return false };
     let ev = match res {
       Ok(ev) => ev,
-      Err(e) => {
-        w.emit_error(notify_err(e, w.url()));
-        return true;
-      }
+      Err(e) => return (w.emit_error(notify_err(e, w.url())), true).1,
     };
     if map_event_kind(&ev.kind).is_none() {
       return true;
@@ -281,19 +201,18 @@ impl Worker {
       if self.stop.load(Ordering::Acquire) {
         return false;
       }
-      if (self.is_file && self.target_file.as_deref() != p.file_name()) || (!self.is_file && p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file)) {
+      let skip_name = if self.is_file {
+        self.target_file.as_deref() != p.file_name()
+      } else {
+        p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file) || !p.starts_with(&self.root) || !self.filter_ok(&p, None)
+      };
+      if skip_name {
         continue;
       }
-      if !self.is_file && (!p.starts_with(&self.root) || !self.may_filter_ok(&p)) {
-        continue;
-      }
-      if let Some(cs) = self.conf.as_mut() {
-        if *refresh_state == RefreshState::Pending {
-          *refresh_state = if cs.refresh(w.url()).is_ok() { RefreshState::Ok } else { RefreshState::Failed };
-        }
-        if *refresh_state == RefreshState::Failed {
-          return true;
-        }
+      if let Some(cs) = self.conf.as_mut()
+        && !*refresh_state.get_or_insert_with(|| cs.refresh(w.url()).is_ok())
+      {
+        return true;
       }
       let (meta, is_dir) = stat_path(self.conf.as_ref(), &p, w.url());
       if meta.is_some_and(|(f, d, s)| !f && !d && !s) {
@@ -302,67 +221,71 @@ impl Worker {
       let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)));
       let both_dst_is_dir = is_both_src && both_dst.as_deref().is_some_and(|dst| stat_path(self.conf.as_ref(), dst, w.url()).1);
       let kind = if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind };
-      let was_dir = self.known_dirs.contains(&p) || both_dst_is_dir || self.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
+      let was_dir = self.known_dirs.entries.contains_key(&p) || both_dst_is_dir || self.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
       let classified = classify_event_kind(&kind, meta.is_some(), is_dir, was_dir);
       let cp = match &self.conf {
         Some(cs) => cs.resolve_path_buf(&p, w.url(), true).ok(),
-        None => pol.is_some().then(|| canon_ev(&p)),
+        None => pol
+          .is_some()
+          .then(|| std::fs::canonicalize(&p).unwrap_or_else(|_| p.parent().and_then(|par| std::fs::canonicalize(par).ok()).zip(p.file_name()).map_or_else(|| p.clone(), |(par, n)| par.join(n)))),
       };
-      if (self.conf.is_some() && cp.is_none()) || !permits(pol, cp.as_deref().unwrap_or(&p), is_dir || classified == Some(WatchEventKind::RemoveDir)) {
+      let perm_ok = pol.is_none_or(|po| path_url(cp.as_deref().unwrap_or(&p), is_dir || classified == Some(WatchEventKind::RemoveDir)).is_ok_and(|u| po.permits(&u, FsPermissionSet::WATCH)));
+      if (self.conf.is_some() && cp.is_none()) || !perm_ok {
         continue;
       }
       if !self.is_file {
         if is_both_src && both_dst_is_dir {
           let removed = self.known_dirs.remove_subtree(&p);
-          if let Some(dst) = both_dst.as_deref()
-            && dst.starts_with(&self.root)
-            && self.may_filter_ok(dst)
-          {
+          if let Some(dst) = both_dst.as_deref().filter(|d| d.starts_with(&self.root) && self.filter_ok(d, None)) {
             let is_new = self.known_dirs.insert(dst.to_path_buf());
             for old in removed {
-              if let Ok(rel) = old.strip_prefix(&p)
-                && !rel.as_os_str().is_empty()
-              {
+              if let Some(rel) = old.strip_prefix(&p).ok().filter(|r| !r.as_os_str().is_empty()) {
                 let np = dst.join(rel);
-                if self.may_filter_ok(&np) {
-                  self.known_dirs.insert(np);
-                }
+                self.filter_ok(&np, None).then(|| self.known_dirs.insert(np));
               }
             }
-            if is_new {
-              self.seed_from(&w, dst.to_path_buf(), self.rel_depth(dst));
-            }
+            is_new.then(|| self.seed_from(&w, dst.to_path_buf(), dst.strip_prefix(&self.root).map_or(0, |r| r.components().count())));
           }
         } else if is_dir {
-          if self.known_dirs.insert(p.clone()) {
-            self.seed_from(&w, p.clone(), self.rel_depth(&p));
-          }
+          self.known_dirs.insert(p.clone()).then(|| self.seed_from(&w, p.clone(), p.strip_prefix(&self.root).map_or(0, |r| r.components().count())));
         } else if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() {
           self.known_dirs.remove_subtree(&p);
         }
       }
-      if let Some(k) = classified
-        && self.filter_ok(&p, is_dir || k.is_dir())
-      {
+      if let Some(k) = classified.filter(|k| self.filter_ok(&p, Some(is_dir || k.is_dir()))) {
         self.push(&w, p, k, now);
       }
     }
     true
   }
   fn run(mut self, rx: mpsc::Receiver<Msg>, overflow: Arc<AtomicBool>) {
-    self.seed_known_dirs();
+    if !self.is_file
+      && !self.stop.load(Ordering::Acquire)
+      && let Some(w) = self.alive()
+      && self.conf.as_mut().is_none_or(|cs| cs.refresh(w.url()).is_ok())
+    {
+      self.seed_from(&w, self.root.clone(), 0);
+    }
     'outer: while !self.stop.load(Ordering::Acquire) {
-      if let Some(w) = overflow.swap(false, Ordering::AcqRel).then(|| self.alive()).flatten() {
+      if overflow.swap(false, Ordering::AcqRel)
+        && let Some(w) = self.alive()
+      {
         w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
       }
-      let timeout = self.next_debounce_deadline().map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+      let due = loop {
+        match self.debounce_queue.front() {
+          Some((d, p, seq)) if self.pending.get(p).is_some_and(|&(_, cur)| cur == *seq) => break Some(*d),
+          Some(_) => _ = self.debounce_queue.pop_front(),
+          None => break None,
+        }
+      };
+      let timeout = due.map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
       let mut first = match rx.recv_timeout(timeout) {
         Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
         Ok(Msg::Ev(res)) => Some(res),
         Err(RecvTimeoutError::Timeout) => None,
       };
-      let mut refresh_state = RefreshState::Pending;
-      let batch_now = Instant::now();
+      let (mut refresh_state, batch_now) = (None, Instant::now());
       for _ in 0..256 {
         let Some(res) = first.take().or_else(|| match rx.try_recv() {
           Ok(Msg::Ev(r)) => Some(r),
@@ -375,10 +298,17 @@ impl Worker {
           break 'outer;
         }
       }
-      let now = Instant::now();
       if !self.stop.load(Ordering::Acquire) && !self.pending.is_empty() {
         let Some(w) = self.alive() else { break };
-        self.flush_due(&w, now);
+        let now = Instant::now();
+        while self.debounce_queue.front().is_some_and(|(due, _, _)| *due <= now) {
+          let Some((_, p, seq)) = self.debounce_queue.pop_front() else { break };
+          if self.pending.get(&p).is_some_and(|&(_, cur)| cur == seq)
+            && let Some((k, _)) = self.pending.remove(&p)
+          {
+            emit_one(&w, &p, k);
+          }
+        }
       }
     }
     *lock(&self.nw) = None;
@@ -419,7 +349,7 @@ pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, con
   )
   .map_err(map_n)?;
   nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
-  let known_dirs = KnownDirs::with_capacity(if is_file { 0 } else { MAX_KNOWN_DIRS });
+  let known_dirs = KnownDirs { cap: if is_file { 0 } else { MAX_KNOWN_DIRS }, entries: BTreeMap::new(), order: VecDeque::new(), next_seq: 0 };
   let nw_slot = Arc::new(Mutex::new(Some(nw)));
   let worker = Worker {
     root,
