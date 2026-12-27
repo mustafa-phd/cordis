@@ -47,7 +47,7 @@ fn remaining(to: To) -> Option<Duration> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn make_to(opts: &RenderOptions) -> To {
-  if tokio::runtime::Handle::try_current().is_err() { (None, None, false) } else { (opts.boundary_timeout, opts.render_timeout.map(|d| tokio::time::Instant::now() + d), true) }
+  if tokio::runtime::Handle::try_current().is_err() { (None, None, false) } else { (opts.boundary_timeout, opts.render_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d)), true) }
 }
 #[cfg(target_arch = "wasm32")]
 fn remaining(_: To) -> Option<Duration> {
@@ -991,7 +991,8 @@ impl StreamCore {
   }
   fn for_buffered(opts: Option<&RenderOptions>, nid: u64) -> Self {
     let owned = opts.cloned().unwrap_or_else(|| RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled));
-    let mut core = Self::from_owned(owned.clone(), 0, false, make_to(&owned));
+    let to = make_to(&owned);
+    let mut core = Self::from_owned(owned, 0, false, to);
     core.nid = nid;
     core
   }

@@ -1447,7 +1447,7 @@ fn simd_tag_open_scanner_differential_and_error_offsets() {
     while p < b.len() {
       match b[p] {
         b'>' => return Ok((&s[..if st == 6 { p - 1 } else { p }], &s[p + 1..], st == 6)),
-        b'/' if st <= 3 => (st, p) = (6, p + 1),
+        b'/' if st <= 3 || st == 6 => (st, p) = (6, p + 1),
         c @ (b'"' | b'\'') if st == 4 => (st, p) = (1, p + 2 + b[p + 1..].iter().position(|&x| x == c).ok_or(TagOpenError::UnclosedQuote(p))?),
         b'{' if brace_hook.is_some() => (st, p) = (1, p + 2 + brace_hook.unwrap()(&s[p + 1..]).ok_or(TagOpenError::UnbalancedBrace(p))?),
         c => {
@@ -1946,4 +1946,23 @@ fn scan_strict_entity_decoding_and_find_head_close() {
   assert_eq!(&doc_str[pos..pos + 7], "</head>");
   assert!(pos > doc_str.find("</template>").unwrap());
   assert_eq!(find_head_close("<div>no head</div>"), None);
+}
+
+#[test]
+fn html5_consecutive_slash_self_closing_and_attr_whitespace_scan() {
+  // WHATWG HTML5 13.2.5.40: any run of 1+ `/` outside an attribute value before `>` is self-closing.
+  for (input, want_sc) in [("/>", true), ("//>", true), ("/// >", false), ("///>", true), ("svg//>", true), ("desc//>", true), ("div a=1//>", false), ("div a=1 //>", true), ("div a=\"x\"//>", true)] {
+    let (_, _, sc) = scan_tag_open_with(input, None).expect("valid tag open");
+    assert_eq!(sc, want_sc, "scan_tag_open_with({input:?}) self-closing mismatch");
+  }
+
+  // `<svg//>` is self-closing so `</head>` immediately after is in HTML namespace, not foreign SVG.
+  let svg_sc = "<head><svg//></head>";
+  assert_eq!(find_head_close(svg_sc), Some(svg_sc.find("</head>").unwrap()));
+  // `<svg><desc//>` stays in foreign SVG (self-closing `<desc//>` does not enter HTML integration point).
+  let desc_sc = "<head><svg><desc//></head></svg></head>";
+  assert_eq!(find_head_close(desc_sc), Some(desc_sc.rfind("</head>").unwrap()));
+  // Repeated whitespace before `=` preserves HTML integration-point detection on `<annotation-xml>`.
+  let ann_ws = "<head><math><annotation-xml encoding  =\"text/html\"></head></annotation-xml></math></head>";
+  assert_eq!(find_head_close(ann_ws), Some(ann_ws.find("</head>").unwrap()));
 }
