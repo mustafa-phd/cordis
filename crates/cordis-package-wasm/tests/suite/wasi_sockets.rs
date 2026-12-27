@@ -1447,3 +1447,759 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
   ff.dispose().await.unwrap();
   let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn wasi_sockets_outbound_tcp_ephemeral_bind_works_without_bind_allowlist() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let peer_port = listener.local_addr().unwrap().port();
+  let peer_addr = listener.local_addr().unwrap().to_string();
+
+  let accept_task = tokio::spawn(async move {
+    let (_sock, _) = listener.accept().await.unwrap();
+  });
+
+  // WAT component testing:
+  // '4': IPv4 start-bind(0.0.0.0:0) + finish-bind + start-connect(127.0.0.1:peer_port) + finish-connect -> succeeds
+  // '6': IPv6 start-bind([::]:0) + finish-bind -> succeeds
+  // 'x': IPv4 start-bind(0.0.0.0:54321) -> Err(AccessDenied=1)
+  // 'l': IPv4 start-bind(127.0.0.1:0) -> Err(AccessDenied=1)
+  // 's': IPv4 start-bind(0.0.0.0:0) + finish-bind + start-listen -> Err(AccessDenied=1)
+  // 'n': IPv4 start-bind(0.0.0.0:0) -> Err(AccessDenied=1) (used when allowed_socket_addrs is empty)
+  let tcp_ephemeral_wat = format!(
+    r#"
+    (component
+      (import "wasi:io/poll@0.2.0" (instance $poll
+        (export "pollable" (type $p_self (sub resource)))
+        (export "[method]pollable.block" (func (param "self" (borrow $p_self))))
+      ))
+      (alias export $poll "pollable" (type $pollable))
+      (import "wasi:io/streams@0.2.0" (instance $streams
+        (export "input-stream" (type (sub resource)))
+        (export "output-stream" (type (sub resource)))
+      ))
+      (alias export $streams "input-stream" (type $in_stream))
+      (alias export $streams "output-stream" (type $out_stream))
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type (sub resource)))
+        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+        (export "error-code" (type (eq $net_err_def)))
+        (type $af_def (enum "ipv4" "ipv6"))
+        (export "ip-address-family" (type (eq $af_def)))
+        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
+        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
+        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
+        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
+        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
+        (export "ip-socket-address" (type (eq $ipsa_def)))
+      ))
+      (alias export $net "network" (type $network))
+      (alias export $net "error-code" (type $net_err))
+      (alias export $net "ip-address-family" (type $af))
+      (alias export $net "ip-socket-address" (type $ipsa))
+      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+        (alias outer 1 $network (type $nw))
+        (export "instance-network" (func (result (own $nw))))
+      ))
+      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
+        (alias outer 1 $pollable (type $tp))
+        (alias outer 1 $in_stream (type $tis))
+        (alias outer 1 $out_stream (type $tos))
+        (alias outer 1 $network (type $tnw))
+        (alias outer 1 $net_err (type $terr))
+        (alias outer 1 $ipsa (type $tipsa))
+        (export "tcp-socket" (type $ts (sub resource)))
+        (export "[method]tcp-socket.start-bind" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "local-address" $tipsa) (result (result (error $terr)))))
+        (export "[method]tcp-socket.finish-bind" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
+        (export "[method]tcp-socket.start-connect" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "remote-address" $tipsa) (result (result (error $terr)))))
+        (export "[method]tcp-socket.finish-connect" (func (param "self" (borrow $ts)) (result (result (tuple (own $tis) (own $tos)) (error $terr)))))
+        (export "[method]tcp-socket.start-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
+        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $ts)) (result (own $tp))))
+      ))
+      (alias export $tcp "tcp-socket" (type $tcp_sock))
+      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
+        (alias outer 1 $af (type $taf))
+        (alias outer 1 $tcp_sock (type $tcs))
+        (alias outer 1 $net_err (type $tcerr))
+        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $poll "[method]pollable.block" (func $pblock_fn))
+      (alias export $inet "instance-network" (func $inet_fn))
+      (alias export $tc "create-tcp-socket" (func $tc_fn))
+      (alias export $tcp "[method]tcp-socket.start-bind" (func $sb_fn))
+      (alias export $tcp "[method]tcp-socket.finish-bind" (func $fb_fn))
+      (alias export $tcp "[method]tcp-socket.start-connect" (func $sc_fn))
+      (alias export $tcp "[method]tcp-socket.finish-connect" (func $fc_fn))
+      (alias export $tcp "[method]tcp-socket.start-listen" (func $sl_fn))
+      (alias export $tcp "[method]tcp-socket.subscribe" (func $sub_fn))
+      (core func $f_pblock (canon lower (func $pblock_fn)))
+      (core func $f_inet (canon lower (func $inet_fn)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
+      (core func $f_sb (canon lower (func $sb_fn) (memory $mem)))
+      (core func $f_fb (canon lower (func $fb_fn) (memory $mem)))
+      (core func $f_sc (canon lower (func $sc_fn) (memory $mem)))
+      (core func $f_fc (canon lower (func $fc_fn) (memory $mem)))
+      (core func $f_sl (canon lower (func $sl_fn) (memory $mem)))
+      (core func $f_sub (canon lower (func $sub_fn)))
+      (core module $m
+        (import "env" "memory" (memory 1))
+        (import "s" "pblock" (func $pblock (param i32)))
+        (import "s" "inet" (func $inet (result i32)))
+        (import "s" "tc" (func $tc (param i32 i32)))
+        (import "s" "sb" (func $sb (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "fb" (func $fb (param i32 i32)))
+        (import "s" "sc" (func $sc (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "fc" (func $fc (param i32 i32)))
+        (import "s" "sl" (func $sl (param i32 i32)))
+        (import "s" "sub" (func $sub (param i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+          (local $mode i32) (local $net i32) (local $sock i32)
+          (local.set $mode (i32.load8_u (local.get 0)))
+          (local.set $net (call $inet))
+          ;; '6' -> IPv6 ephemeral bind [::]:0
+          (if (i32.eq (local.get $mode) (i32.const 54)) (then
+            (call $tc (i32.const 1) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (local.set $sock (i32.load (i32.const 1028)))
+            (call $sb (local.get $sock) (local.get $net) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (call $pblock (call $sub (local.get $sock)))
+            (call $fb (local.get $sock) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (return (i32.const 0))
+          ))
+          ;; All other modes use IPv4 TCP socket
+          (call $tc (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (local.set $sock (i32.load (i32.const 1028)))
+          ;; 'x' -> explicit 0.0.0.0:54321 must return AccessDenied (1)
+          (if (i32.eq (local.get $mode) (i32.const 120)) (then
+            (call $sb (local.get $sock) (local.get $net) (i32.const 0) (i32.const 54321) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+            (if (i32.ne (i32.load8_u (i32.const 1025)) (i32.const 1)) (then (unreachable)))
+            (return (i32.const 0))
+          ))
+          ;; 'l' -> explicit 127.0.0.1:0 must return AccessDenied (1)
+          (if (i32.eq (local.get $mode) (i32.const 108)) (then
+            (call $sb (local.get $sock) (local.get $net) (i32.const 0) (i32.const 0) (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+            (if (i32.ne (i32.load8_u (i32.const 1025)) (i32.const 1)) (then (unreachable)))
+            (return (i32.const 0))
+          ))
+          ;; 'n' -> 0.0.0.0:0 with no outbound or bind allowlist must return AccessDenied (1)
+          (if (i32.eq (local.get $mode) (i32.const 110)) (then
+            (call $sb (local.get $sock) (local.get $net) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+            (if (i32.ne (i32.load8_u (i32.const 1025)) (i32.const 1)) (then (unreachable)))
+            (return (i32.const 0))
+          ))
+          ;; Bind 0.0.0.0:0 for '4' and 's'
+          (call $sb (local.get $sock) (local.get $net) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $pblock (call $sub (local.get $sock)))
+          (call $fb (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          ;; 's' -> start-listen on implicitly bound outbound socket must return AccessDenied (1)
+          (if (i32.eq (local.get $mode) (i32.const 115)) (then
+            (call $sl (local.get $sock) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+            (if (i32.ne (i32.load8_u (i32.const 1025)) (i32.const 1)) (then (unreachable)))
+            (return (i32.const 0))
+          ))
+          ;; '4' -> connect to 127.0.0.1:{peer_port}
+          (call $sc (local.get $sock) (local.get $net) (i32.const 0) (i32.const {peer_port}) (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $pblock (call $sub (local.get $sock)))
+          (call $fc (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "s" (instance
+          (export "pblock" (func $f_pblock))
+          (export "inet" (func $f_inet))
+          (export "tc" (func $f_tc))
+          (export "sb" (func $f_sb))
+          (export "fb" (func $f_fb))
+          (export "sc" (func $f_sc))
+          (export "fc" (func $f_fc))
+          (export "sl" (func $f_sl))
+          (export "sub" (func $f_sub))
+        ))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest
+        (export "apply" (func $apply))
+        (export "dispose" (func $dispose))
+        (export "on-event" (func $on_event))
+        (export "on-call" (func $on_call))
+      )
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#
+  );
+  let wasm = wat::parse_str(&tcp_ephemeral_wat).expect("parse tcp_ephemeral_wat");
+
+  // 1. Outbound TCP policy with empty allowed_bind_addrs allows 0.0.0.0:0 and [::]:0 binds,
+  //    succeeds connecting to allowlisted peer, and still rejects explicit binds and listen.
+  let limits = WasmResourceLimits { wasi_allow_tcp: true, ..Default::default() };
+  let policy = WasmWasiPolicy::new().with_tcp(true).with_allow_loopback(true).with_allowed_socket_addr(&peer_addr);
+  assert!(policy.allowed_bind_addrs.is_empty());
+  let loader = permissive_loader(limits.clone()).with_wasi_policy(policy.clone());
+  let manifest = WasmPluginManifest::new("tcp-ephemeral-out").with_wasi(policy);
+  let ctx = Context::new();
+  let compiled = compile_bytes(&loader, "tcp-ephemeral-out", wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), WasmPluginConfig::default(), None).await;
+
+  handle.call_event("4", vec![]).await.expect("outbound IPv4 TCP ephemeral bind + connect must succeed without allowed_bind_addrs");
+  accept_task.await.unwrap();
+  handle.call_event("6", vec![]).await.expect("outbound IPv6 TCP ephemeral bind [::]:0 must succeed without allowed_bind_addrs");
+  handle.call_event("x", vec![]).await.expect("explicit non-ephemeral 0.0.0.0:54321 TCP bind must return AccessDenied");
+  handle.call_event("l", vec![]).await.expect("explicit 127.0.0.1:0 TCP bind must return AccessDenied");
+  handle.call_event("s", vec![]).await.expect("start-listen on outbound-only implicitly bound TCP socket must return AccessDenied");
+  fiber.dispose().await.unwrap();
+
+  // 2. When both allowed_socket_addrs and allowed_bind_addrs are empty, even 0.0.0.0:0 bind is denied.
+  let empty_policy = WasmWasiPolicy::new().with_tcp(true);
+  let empty_loader = permissive_loader(limits).with_wasi_policy(empty_policy.clone());
+  let empty_manifest = WasmPluginManifest::new("tcp-ephemeral-empty").with_wasi(empty_policy);
+  let empty_compiled = compile_bytes(&empty_loader, "tcp-ephemeral-empty", wasm, CompileOptions::default()).await.unwrap();
+  let (ef, eh, _) = common::mount_compiled(&ctx, &empty_loader, empty_compiled, Inject::default(), Some(empty_manifest), WasmPluginConfig::default(), None).await;
+  eh.call_event("n", vec![]).await.expect("ephemeral TCP bind without outbound or bind allowlist must return AccessDenied");
+  ef.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowlisted() {
+  // Probe a free port for explicit non-zero port wildcard bind tests.
+  let probe_v4 = TcpListener::bind("0.0.0.0:0").await.unwrap();
+  let explicit_v4_port = probe_v4.local_addr().unwrap().port();
+  drop(probe_v4);
+
+  let probe_v6 = TcpListener::bind("[::]:0").await.unwrap();
+  let explicit_v6_port = probe_v6.local_addr().unwrap().port();
+  drop(probe_v6);
+
+  // WAT component testing wildcard TCP bind + listen:
+  // '4': bind 0.0.0.0:0 -> local-address (non-zero port) -> start-listen + finish-listen -> succeeds
+  // '6': bind [::]:0 -> local-address (non-zero port) -> start-listen + finish-listen -> succeeds
+  // 'e': bind 0.0.0.0:{explicit_v4_port} -> start-listen + finish-listen -> succeeds
+  // 'd': bind 0.0.0.0:54322 (not allowlisted) -> Err(AccessDenied=1)
+  let wildcard_tcp_wat = format!(
+    r#"
+    (component
+      (import "wasi:io/poll@0.2.0" (instance $poll
+        (export "pollable" (type $p_self (sub resource)))
+        (export "[method]pollable.block" (func (param "self" (borrow $p_self))))
+      ))
+      (alias export $poll "pollable" (type $pollable))
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type (sub resource)))
+        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+        (export "error-code" (type (eq $net_err_def)))
+        (type $af_def (enum "ipv4" "ipv6"))
+        (export "ip-address-family" (type (eq $af_def)))
+        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
+        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
+        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
+        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
+        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
+        (export "ip-socket-address" (type (eq $ipsa_def)))
+      ))
+      (alias export $net "network" (type $network))
+      (alias export $net "error-code" (type $net_err))
+      (alias export $net "ip-address-family" (type $af))
+      (alias export $net "ip-socket-address" (type $ipsa))
+      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+        (alias outer 1 $network (type $nw))
+        (export "instance-network" (func (result (own $nw))))
+      ))
+      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
+        (alias outer 1 $pollable (type $tp))
+        (alias outer 1 $network (type $tnw))
+        (alias outer 1 $net_err (type $terr))
+        (alias outer 1 $ipsa (type $tipsa))
+        (export "tcp-socket" (type $ts (sub resource)))
+        (export "[method]tcp-socket.start-bind" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "local-address" $tipsa) (result (result (error $terr)))))
+        (export "[method]tcp-socket.finish-bind" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
+        (export "[method]tcp-socket.start-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
+        (export "[method]tcp-socket.finish-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
+        (export "[method]tcp-socket.local-address" (func (param "self" (borrow $ts)) (result (result $tipsa (error $terr)))))
+        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $ts)) (result (own $tp))))
+      ))
+      (alias export $tcp "tcp-socket" (type $tcp_sock))
+      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
+        (alias outer 1 $af (type $taf))
+        (alias outer 1 $tcp_sock (type $tcs))
+        (alias outer 1 $net_err (type $tcerr))
+        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $poll "[method]pollable.block" (func $pblock_fn))
+      (alias export $inet "instance-network" (func $inet_fn))
+      (alias export $tc "create-tcp-socket" (func $tc_fn))
+      (alias export $tcp "[method]tcp-socket.start-bind" (func $sb_fn))
+      (alias export $tcp "[method]tcp-socket.finish-bind" (func $fb_fn))
+      (alias export $tcp "[method]tcp-socket.start-listen" (func $sl_fn))
+      (alias export $tcp "[method]tcp-socket.finish-listen" (func $fl_fn))
+      (alias export $tcp "[method]tcp-socket.local-address" (func $la_fn))
+      (alias export $tcp "[method]tcp-socket.subscribe" (func $sub_fn))
+      (core func $f_pblock (canon lower (func $pblock_fn)))
+      (core func $f_inet (canon lower (func $inet_fn)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
+      (core func $f_sb (canon lower (func $sb_fn) (memory $mem)))
+      (core func $f_fb (canon lower (func $fb_fn) (memory $mem)))
+      (core func $f_sl (canon lower (func $sl_fn) (memory $mem)))
+      (core func $f_fl (canon lower (func $fl_fn) (memory $mem)))
+      (core func $f_la (canon lower (func $la_fn) (memory $mem)))
+      (core func $f_sub (canon lower (func $sub_fn)))
+      (core module $m
+        (import "env" "memory" (memory 1))
+        (import "s" "pblock" (func $pblock (param i32)))
+        (import "s" "inet" (func $inet (result i32)))
+        (import "s" "tc" (func $tc (param i32 i32)))
+        (import "s" "sb" (func $sb (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "fb" (func $fb (param i32 i32)))
+        (import "s" "sl" (func $sl (param i32 i32)))
+        (import "s" "fl" (func $fl (param i32 i32)))
+        (import "s" "la" (func $la (param i32 i32)))
+        (import "s" "sub" (func $sub (param i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+          (local $mode i32) (local $net i32) (local $sock i32) (local $port i32)
+          (local.set $mode (i32.load8_u (local.get 0)))
+          (local.set $net (call $inet))
+          ;; '6' -> IPv6 wildcard [::]:0 bind + listen
+          (if (i32.eq (local.get $mode) (i32.const 54)) (then
+            (call $tc (i32.const 1) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (local.set $sock (i32.load (i32.const 1028)))
+            (call $sb (local.get $sock) (local.get $net) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (call $pblock (call $sub (local.get $sock)))
+            (call $fb (local.get $sock) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (call $la (local.get $sock) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (if (i32.eq (i32.load16_u (i32.const 1032)) (i32.const 0)) (then (unreachable)))
+            (call $sl (local.get $sock) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (call $pblock (call $sub (local.get $sock)))
+            (call $fl (local.get $sock) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (return (i32.const 0))
+          ))
+          ;; IPv4 socket for '4', 'e', 'd'
+          (call $tc (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (local.set $sock (i32.load (i32.const 1028)))
+          ;; 'd' -> unallowlisted 0.0.0.0:54322 must return AccessDenied (1)
+          (if (i32.eq (local.get $mode) (i32.const 100)) (then
+            (call $sb (local.get $sock) (local.get $net) (i32.const 0) (i32.const 54322) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+            (if (i32.ne (i32.load8_u (i32.const 1025)) (i32.const 1)) (then (unreachable)))
+            (return (i32.const 0))
+          ))
+          ;; 'e' -> explicit non-zero port 0.0.0.0:{explicit_v4_port} bind + listen
+          (if (i32.eq (local.get $mode) (i32.const 101)) (then
+            (call $sb (local.get $sock) (local.get $net) (i32.const 0) (i32.const {explicit_v4_port}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (call $pblock (call $sub (local.get $sock)))
+            (call $fb (local.get $sock) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (call $sl (local.get $sock) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (call $pblock (call $sub (local.get $sock)))
+            (call $fl (local.get $sock) (i32.const 1024))
+            (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+            (return (i32.const 0))
+          ))
+          ;; '4' -> ephemeral 0.0.0.0:0 bind + non-zero local-address + listen
+          (call $sb (local.get $sock) (local.get $net) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $pblock (call $sub (local.get $sock)))
+          (call $fb (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $la (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (local.set $port (i32.load16_u (i32.const 1032)))
+          (if (i32.eq (local.get $port) (i32.const 0)) (then (unreachable)))
+          (call $sl (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $pblock (call $sub (local.get $sock)))
+          (call $fl (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "s" (instance
+          (export "pblock" (func $f_pblock))
+          (export "inet" (func $f_inet))
+          (export "tc" (func $f_tc))
+          (export "sb" (func $f_sb))
+          (export "fb" (func $f_fb))
+          (export "sl" (func $f_sl))
+          (export "fl" (func $f_fl))
+          (export "la" (func $f_la))
+          (export "sub" (func $f_sub))
+        ))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest
+        (export "apply" (func $apply))
+        (export "dispose" (func $dispose))
+        (export "on-event" (func $on_event))
+        (export "on-call" (func $on_call))
+      )
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#
+  );
+  let tcp_wasm = wat::parse_str(&wildcard_tcp_wat).expect("parse wildcard_tcp_wat");
+  let ctx = Context::new();
+
+  // 1. Ephemeral wildcard TCP bind and listen on 0.0.0.0:0 and [::]:0 (even with allow_loopback=false).
+  let limits = WasmResourceLimits { wasi_allow_tcp: true, wasi_allow_udp: true, ..Default::default() };
+  let ephemeral_bind_policy = WasmWasiPolicy::new().with_tcp(true).with_allowed_bind_addrs(["0.0.0.0:0", "[::]:0"]);
+  let loader = permissive_loader(limits.clone()).with_wasi_policy(ephemeral_bind_policy.clone());
+  let manifest = WasmPluginManifest::new("tcp-wild-eph").with_wasi(ephemeral_bind_policy);
+  let compiled = compile_bytes(&loader, "tcp-wild-eph", tcp_wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), WasmPluginConfig::default(), None).await;
+
+  handle.call_event("4", vec![]).await.expect("wildcard 0.0.0.0:0 TCP bind + listen must succeed");
+  handle.call_event("6", vec![]).await.expect("wildcard [::]:0 TCP bind + listen must succeed");
+  fiber.dispose().await.unwrap();
+
+  // 2. Explicit non-zero port wildcard TCP bind succeeds when allowlisted, and unlisted wildcard port is denied.
+  let explicit_v4_str = format!("0.0.0.0:{explicit_v4_port}");
+  let explicit_bind_policy = WasmWasiPolicy::new().with_tcp(true).with_allowed_bind_addr(&explicit_v4_str);
+  let loader2 = permissive_loader(limits.clone()).with_wasi_policy(explicit_bind_policy.clone());
+  let manifest2 = WasmPluginManifest::new("tcp-wild-exp").with_wasi(explicit_bind_policy);
+  let compiled2 = compile_bytes(&loader2, "tcp-wild-exp", tcp_wasm, CompileOptions::default()).await.unwrap();
+  let (f2, h2, _) = common::mount_compiled(&ctx, &loader2, compiled2, Inject::default(), Some(manifest2), WasmPluginConfig::default(), None).await;
+
+  h2.call_event("e", vec![]).await.expect("explicit allowlisted 0.0.0.0:<port> TCP bind + listen must succeed");
+  h2.call_event("d", vec![]).await.expect("unallowlisted 0.0.0.0:54322 TCP bind must return AccessDenied");
+  f2.dispose().await.unwrap();
+
+  // 3. Wildcard UDP binds on 0.0.0.0 and :: (ephemeral port 0 and explicit non-zero port).
+  let explicit_udp_v4 = format!("0.0.0.0:{explicit_v4_port}");
+  let explicit_udp_v6 = format!("[::]:{explicit_v6_port}");
+  let udp_policy = WasmWasiPolicy::new().with_udp(true).with_allowed_bind_addrs(["0.0.0.0:0", "[::]:0"]);
+  let udp_loader = permissive_loader(limits.clone()).with_wasi_policy(udp_policy.clone()).with_allowed_provides(["udp_wild"]);
+  let udp_manifest = WasmPluginManifest::new("udp-wild").with_allowed_provides(["udp_wild"]).with_wasi(udp_policy);
+  let udp_compiled = compile_bytes(&udp_loader, "udp-wild", common::e2e_guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap();
+  let (uf, uh, _) = common::mount_compiled(&ctx, &udp_loader, udp_compiled, Inject::default(), Some(udp_manifest), e2e_cfg("udp_wild"), None).await;
+
+  for bind_addr in ["0.0.0.0:0", "[::]:0", explicit_udp_v4.as_str(), explicit_udp_v6.as_str()] {
+    let bound = uh.call_service("udp_wild", "udp_bind", encode_postcard(&bind_addr.to_owned()).unwrap()).await.unwrap_or_else(|e| panic!("allowlisted wildcard UDP bind {bind_addr} failed: {e}"));
+    assert!(!bound.is_empty());
+  }
+  uf.dispose().await.unwrap();
+
+  // 4. Explicit non-zero UDP wildcard bind denied when only a different port is allowlisted.
+  let udp_strict_policy = WasmWasiPolicy::new().with_udp(true).with_allowed_bind_addr(&explicit_udp_v4);
+  let udp_strict_loader = permissive_loader(limits).with_wasi_policy(udp_strict_policy.clone()).with_allowed_provides(["udp_strict"]);
+  let udp_strict_manifest = WasmPluginManifest::new("udp-strict").with_allowed_provides(["udp_strict"]).with_wasi(udp_strict_policy);
+  let udp_strict_compiled = compile_bytes(&udp_strict_loader, "udp-strict", common::e2e_guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap();
+  let (usf, ush, _) = common::mount_compiled(&ctx, &udp_strict_loader, udp_strict_compiled, Inject::default(), Some(udp_strict_manifest), e2e_cfg("udp_strict"), None).await;
+
+  let ok_exp = ush.call_service("udp_strict", "udp_bind", encode_postcard(&explicit_udp_v4).unwrap()).await.expect("explicit allowlisted UDP wildcard bind must succeed");
+  assert!(!ok_exp.is_empty());
+  let denied_exp = ush.call_service("udp_strict", "udp_bind", encode_postcard(&"0.0.0.0:54322".to_owned()).unwrap()).await.unwrap_err();
+  assert!(denied_exp.to_string().contains("udp bind failed"), "expected unallowlisted wildcard UDP bind denial, got: {denied_exp}");
+  usf.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wasi_sockets_outbound_rejects_unspecified_ips_even_when_allowlisted() {
+  // WAT component testing outbound TcpConnect, connected UdpStream (UdpSend+UdpReceive),
+  // and unconnected UdpSend to 0.0.0.0:8080 and [::]:8080 -> all must return AccessDenied (1).
+  let outbound_unspec_wat = r#"
+    (component
+      (import "wasi:io/poll@0.2.0" (instance $poll
+        (export "pollable" (type $p_self (sub resource)))
+        (export "[method]pollable.block" (func (param "self" (borrow $p_self))))
+      ))
+      (alias export $poll "pollable" (type $pollable))
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type (sub resource)))
+        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+        (export "error-code" (type (eq $net_err_def)))
+        (type $af_def (enum "ipv4" "ipv6"))
+        (export "ip-address-family" (type (eq $af_def)))
+        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
+        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
+        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
+        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
+        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
+        (export "ip-socket-address" (type (eq $ipsa_def)))
+      ))
+      (alias export $net "network" (type $network))
+      (alias export $net "error-code" (type $net_err))
+      (alias export $net "ip-address-family" (type $af))
+      (alias export $net "ip-socket-address" (type $ipsa))
+      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+        (alias outer 1 $network (type $nw))
+        (export "instance-network" (func (result (own $nw))))
+      ))
+      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
+        (alias outer 1 $network (type $tnw))
+        (alias outer 1 $net_err (type $terr))
+        (alias outer 1 $ipsa (type $tipsa))
+        (export "tcp-socket" (type $ts (sub resource)))
+        (export "[method]tcp-socket.start-connect" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "remote-address" $tipsa) (result (result (error $terr)))))
+      ))
+      (alias export $tcp "tcp-socket" (type $tcp_sock))
+      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
+        (alias outer 1 $af (type $taf))
+        (alias outer 1 $tcp_sock (type $tcs))
+        (alias outer 1 $net_err (type $tcerr))
+        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
+      ))
+      (import "wasi:sockets/udp@0.2.0" (instance $udp
+        (alias outer 1 $pollable (type $up))
+        (alias outer 1 $network (type $unw))
+        (alias outer 1 $net_err (type $uerr))
+        (alias outer 1 $ipsa (type $uipsa))
+        (type $out_dg_rec_def (record (field "data" (list u8)) (field "remote-address" (option $uipsa))))
+        (export "outgoing-datagram" (type $out_dg_rec (eq $out_dg_rec_def)))
+        (export "udp-socket" (type $us (sub resource)))
+        (export "incoming-datagram-stream" (type $in_dg (sub resource)))
+        (export "outgoing-datagram-stream" (type $out_dg (sub resource)))
+        (export "[method]udp-socket.start-bind" (func (param "self" (borrow $us)) (param "network" (borrow $unw)) (param "local-address" $uipsa) (result (result (error $uerr)))))
+        (export "[method]udp-socket.finish-bind" (func (param "self" (borrow $us)) (result (result (error $uerr)))))
+        (export "[method]udp-socket.stream" (func (param "self" (borrow $us)) (param "remote-address" (option $uipsa)) (result (result (tuple (own $in_dg) (own $out_dg)) (error $uerr)))))
+        (export "[method]udp-socket.subscribe" (func (param "self" (borrow $us)) (result (own $up))))
+        (export "[method]outgoing-datagram-stream.check-send" (func (param "self" (borrow $out_dg)) (result (result u64 (error $uerr)))))
+        (export "[method]outgoing-datagram-stream.send" (func (param "self" (borrow $out_dg)) (param "datagrams" (list $out_dg_rec)) (result (result u64 (error $uerr)))))
+      ))
+      (alias export $udp "udp-socket" (type $udp_sock))
+      (import "wasi:sockets/udp-create-socket@0.2.0" (instance $uc
+        (alias outer 1 $af (type $uaf))
+        (alias outer 1 $udp_sock (type $ucs))
+        (alias outer 1 $net_err (type $ucerr))
+        (export "create-udp-socket" (func (param "address-family" $uaf) (result (result (own $ucs) (error $ucerr)))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (global $bump (mut i32) (i32.const 16384))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $poll "[method]pollable.block" (func $pblock_fn))
+      (alias export $inet "instance-network" (func $inet_fn))
+      (alias export $tc "create-tcp-socket" (func $tc_fn))
+      (alias export $tcp "[method]tcp-socket.start-connect" (func $tsc_fn))
+      (alias export $uc "create-udp-socket" (func $uc_fn))
+      (alias export $udp "[method]udp-socket.start-bind" (func $usb_fn))
+      (alias export $udp "[method]udp-socket.finish-bind" (func $ufb_fn))
+      (alias export $udp "[method]udp-socket.stream" (func $ust_fn))
+      (alias export $udp "[method]udp-socket.subscribe" (func $usub_fn))
+      (alias export $udp "[method]outgoing-datagram-stream.check-send" (func $ucs_fn))
+      (alias export $udp "[method]outgoing-datagram-stream.send" (func $usend_fn))
+      (core func $f_pblock (canon lower (func $pblock_fn)))
+      (core func $f_inet (canon lower (func $inet_fn)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
+      (core func $f_tsc (canon lower (func $tsc_fn) (memory $mem)))
+      (core func $f_uc (canon lower (func $uc_fn) (memory $mem)))
+      (core func $f_usb (canon lower (func $usb_fn) (memory $mem)))
+      (core func $f_ufb (canon lower (func $ufb_fn) (memory $mem)))
+      (core func $f_ust (canon lower (func $ust_fn) (memory $mem)))
+      (core func $f_usub (canon lower (func $usub_fn)))
+      (core func $f_ucs (canon lower (func $ucs_fn) (memory $mem)))
+      (core func $f_usend (canon lower (func $usend_fn) (memory $mem)))
+      (core module $m
+        (import "env" "memory" (memory 1))
+        (import "s" "pblock" (func $pblock (param i32)))
+        (import "s" "inet" (func $inet (result i32)))
+        (import "s" "tc" (func $tc (param i32 i32)))
+        (import "s" "tsc" (func $tsc (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "uc" (func $uc (param i32 i32)))
+        (import "s" "usb" (func $usb (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "ufb" (func $ufb (param i32 i32)))
+        (import "s" "ust" (func $ust (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "usub" (func $usub (param i32) (result i32)))
+        (import "s" "ucs" (func $ucs (param i32 i32)))
+        (import "s" "usend" (func $usend (param i32 i32 i32 i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+          (local $net i32) (local $t4 i32) (local $t6 i32) (local $u4 i32) (local $u6 i32) (local $out i32)
+          (local.set $net (call $inet))
+
+          ;; 1. TcpConnect to 0.0.0.0:8080 -> must return Err (AccessDenied=1 or InvalidArgument=3)
+          (call $tc (i32.const 0) (i32.const 1024))
+          (local.set $t4 (i32.load (i32.const 1028)))
+          (call $tsc (local.get $t4) (local.get $net) (i32.const 0) (i32.const 8080) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+          (if (i32.and (i32.ne (i32.load8_u (i32.const 1025)) (i32.const 1)) (i32.ne (i32.load8_u (i32.const 1025)) (i32.const 3))) (then (unreachable)))
+
+          ;; 2. TcpConnect to [::]:8080 -> must return Err (AccessDenied=1 or InvalidArgument=3)
+          (call $tc (i32.const 1) (i32.const 1024))
+          (local.set $t6 (i32.load (i32.const 1028)))
+          (call $tsc (local.get $t6) (local.get $net) (i32.const 1) (i32.const 8080) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+          (if (i32.and (i32.ne (i32.load8_u (i32.const 1025)) (i32.const 1)) (i32.ne (i32.load8_u (i32.const 1025)) (i32.const 3))) (then (unreachable)))
+
+          ;; 3. UDP IPv4 connected stream(Some(0.0.0.0:8080)) (checks UdpSend + UdpReceive) -> must return Err (AccessDenied=1 or InvalidArgument=3)
+          (call $uc (i32.const 0) (i32.const 1024))
+          (local.set $u4 (i32.load (i32.const 1028)))
+          (call $usb (local.get $u4) (local.get $net) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $pblock (call $usub (local.get $u4)))
+          (call $ufb (local.get $u4) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $ust (local.get $u4) (i32.const 1) (i32.const 0) (i32.const 8080) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+          (if (i32.and (i32.ne (i32.load8_u (i32.const 1028)) (i32.const 1)) (i32.ne (i32.load8_u (i32.const 1028)) (i32.const 3))) (then (unreachable)))
+
+          ;; 4. UDP IPv4 unconnected stream(None) + send(remote=Some(0.0.0.0:8080)) (checks UdpSend) -> must return Err (AccessDenied=1 or InvalidArgument=3)
+          (call $ust (local.get $u4) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (local.set $out (i32.load (i32.const 1032)))
+          (call $ucs (local.get $out) (i32.const 1024))
+          ;; outgoing-datagram at 4096: [ptr:u32, len:u32, opt_tag:u8=1, pad(3), ipsa_tag:u8=0, pad(3), port:u16=8080, ipv4=(0,0,0,0)]
+          (i32.store (i32.const 4096) (i32.const 8192))
+          (i32.store (i32.const 4100) (i32.const 4))
+          (i32.store8 (i32.const 4104) (i32.const 1))
+          (i32.store8 (i32.const 4108) (i32.const 0))
+          (i32.store16 (i32.const 4112) (i32.const 8080))
+          (i32.store (i32.const 4114) (i32.const 0))
+          (call $usend (local.get $out) (i32.const 4096) (i32.const 1) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+          (if (i32.and (i32.ne (i32.load8_u (i32.const 1032)) (i32.const 1)) (i32.ne (i32.load8_u (i32.const 1032)) (i32.const 3))) (then (unreachable)))
+
+          ;; 5. UDP IPv6 connected stream(Some([::]:8080)) (checks UdpSend + UdpReceive) -> must return Err (AccessDenied=1 or InvalidArgument=3)
+          (call $uc (i32.const 1) (i32.const 1024))
+          (local.set $u6 (i32.load (i32.const 1028)))
+          (call $usb (local.get $u6) (local.get $net) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $pblock (call $usub (local.get $u6)))
+          (call $ufb (local.get $u6) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $ust (local.get $u6) (i32.const 1) (i32.const 1) (i32.const 8080) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+          (if (i32.and (i32.ne (i32.load8_u (i32.const 1028)) (i32.const 1)) (i32.ne (i32.load8_u (i32.const 1028)) (i32.const 3))) (then (unreachable)))
+
+          (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "s" (instance
+          (export "pblock" (func $f_pblock))
+          (export "inet" (func $f_inet))
+          (export "tc" (func $f_tc))
+          (export "tsc" (func $f_tsc))
+          (export "uc" (func $f_uc))
+          (export "usb" (func $f_usb))
+          (export "ufb" (func $f_ufb))
+          (export "ust" (func $f_ust))
+          (export "usub" (func $f_usub))
+          (export "ucs" (func $f_ucs))
+          (export "usend" (func $f_usend))
+        ))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest
+        (export "apply" (func $apply))
+        (export "dispose" (func $dispose))
+        (export "on-event" (func $on_event))
+        (export "on-call" (func $on_call))
+      )
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#;
+  let wasm = wat::parse_str(outbound_unspec_wat).expect("parse outbound_unspec_wat");
+  let limits = WasmResourceLimits { wasi_allow_tcp: true, wasi_allow_udp: true, ..Default::default() };
+  let policy = WasmWasiPolicy::new().with_tcp(true).with_udp(true).with_allow_loopback(true).with_block_private_ips(false).with_allowed_socket_addrs(["0.0.0.0:8080", "[::]:8080"]);
+  let loader = permissive_loader(limits).with_wasi_policy(policy.clone());
+  let manifest = WasmPluginManifest::new("unspec-outbound").with_wasi(policy);
+  let ctx = Context::new();
+  let compiled = compile_bytes(&loader, "unspec-outbound", wasm, CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), WasmPluginConfig::default(), None).await;
+
+  handle.call_event("go", vec![]).await.expect("outbound TcpConnect/UdpSend/UdpReceive to 0.0.0.0 and :: must all return AccessDenied");
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wasi_dns_denies_mixed_case_internal_hostnames_even_when_allowlisted() {
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { wasi_allow_ip_name_lookup: true, ..Default::default() };
+
+  // 1. Even when explicitly allowlisted, mixed-case internal/localhost domains must be denied
+  //    (both with default features and under minimal `--no-default-features --features host`).
+  let policy = WasmWasiPolicy::new()
+    .with_ip_name_lookup(true)
+    .with_allow_loopback(false)
+    .with_block_private_ips(true)
+    .with_allowed_dns_hosts(["app.Localhost", "printer.LOCAL", "api.Internal", "Metadata.Google.Internal", "localhost", "café.LOCAL"]);
+  let loader = permissive_loader(limits.clone()).with_wasi_policy(policy.clone()).with_allowed_provides(["dns_mixed"]);
+  let manifest = WasmPluginManifest::new("dns-mixed").with_allowed_provides(["dns_mixed"]).with_wasi(policy);
+  let compiled = compile_bytes(&loader, "dns-mixed", common::e2e_guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), e2e_cfg("dns_mixed"), None).await;
+
+  for blocked in ["app.Localhost:80", "app.LOCALHOST.:80", "printer.LOCAL:80", "api.Internal:80", "Metadata.Google.Internal:80", "LOCALHOST:80", "café.LOCAL:80"] {
+    let err = handle.call_service("dns_mixed", "dns_lookup", encode_postcard(&blocked.to_owned()).unwrap()).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("dns lookup failed") && msg.contains("PermissionDenied"), "expected PermissionDenied for mixed-case blocked host {blocked}, got: {msg}");
+  }
+  fiber.dispose().await.unwrap();
+
+  // 2. Allowlisted uppercase/trailing-dot localhost still normalizes and resolves when allow_loopback=true.
+  let loopback_policy = WasmWasiPolicy::new().with_ip_name_lookup(true).with_allow_loopback(true).with_allowed_dns_host("localhost");
+  let loader2 = permissive_loader(limits).with_wasi_policy(loopback_policy.clone()).with_allowed_provides(["dns_ok"]);
+  let manifest2 = WasmPluginManifest::new("dns-ok").with_allowed_provides(["dns_ok"]).with_wasi(loopback_policy);
+  let compiled2 = compile_bytes(&loader2, "dns-ok", common::e2e_guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap();
+  let (f2, h2, _) = common::mount_compiled(&ctx, &loader2, compiled2, Inject::default(), Some(manifest2), e2e_cfg("dns_ok"), None).await;
+
+  for allowed in ["LOCALHOST:80", "LocalHost.:80"] {
+    let res =
+      h2.call_service("dns_ok", "dns_lookup", encode_postcard(&allowed.to_owned()).unwrap()).await.unwrap_or_else(|e| panic!("expected {allowed} to resolve when allow_loopback=true, got: {e}"));
+    assert!(!res.is_empty());
+  }
+  f2.dispose().await.unwrap();
+}

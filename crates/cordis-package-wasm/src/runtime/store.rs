@@ -21,6 +21,7 @@ use cordis_core::{
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
 use std::sync::atomic::AtomicUsize;
 use std::{
+  borrow::Cow,
   collections::{HashMap, HashSet},
   io,
   net::{IpAddr, SocketAddr},
@@ -280,13 +281,23 @@ pub(super) fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bo
   cordis_http::is_blocked_hostname_for_policy(host, allow_loopback, block_private_ips)
 }
 #[cfg(not(any(feature = "wasi-http", feature = "bridge-http")))]
+#[inline]
+fn ends_with_ascii_case_insensitive(haystack: &str, suffix: &[u8]) -> bool {
+  let bytes = haystack.as_bytes();
+  bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+#[cfg(not(any(feature = "wasi-http", feature = "bridge-http")))]
 pub(super) fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
   let trimmed = host.trim().trim_end_matches('.');
   bail_if!(trimmed.is_empty(), true);
-  if trimmed.eq_ignore_ascii_case("localhost") || trimmed.ends_with(".localhost") || trimmed.ends_with(".LOCALHOST") {
+  if trimmed.eq_ignore_ascii_case("localhost") || ends_with_ascii_case_insensitive(trimmed, b".localhost") {
     return !allow_loopback;
   }
-  block_private_ips && (trimmed.ends_with(".local") || trimmed.ends_with(".internal") || trimmed.eq_ignore_ascii_case("metadata.google.internal") || trimmed.eq_ignore_ascii_case("metadata"))
+  block_private_ips
+    && (ends_with_ascii_case_insensitive(trimmed, b".local")
+      || ends_with_ascii_case_insensitive(trimmed, b".internal")
+      || trimmed.eq_ignore_ascii_case("metadata.google.internal")
+      || trimmed.eq_ignore_ascii_case("metadata"))
 }
 pub(super) struct WasiDnsPolicy {
   pub(super) allow_ip_name_lookup: bool,
@@ -299,12 +310,13 @@ impl WasiDnsPolicy {
     bail_if!(!self.allow_ip_name_lookup || self.allowed_dns_hosts.is_empty(), false);
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
     bail_if!(trimmed.is_empty(), false);
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+    let normalized: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) };
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
       bail_if!(is_blocked_ip_for_wasi_policy(ip, self.allow_loopback, self.block_private_ips), false);
     } else {
-      bail_if!(is_blocked_hostname_for_wasi_policy(trimmed, self.allow_loopback, self.block_private_ips), false);
+      bail_if!(is_blocked_hostname_for_wasi_policy(&normalized, self.allow_loopback, self.block_private_ips), false);
     }
-    if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) { self.allowed_dns_hosts.contains(trimmed) } else { self.allowed_dns_hosts.contains(&trimmed.to_ascii_lowercase()) }
+    self.allowed_dns_hosts.contains(normalized.as_ref())
   }
   #[inline]
   pub(super) fn is_resolved_ip_allowed(&self, ip: IpAddr) -> bool {
@@ -462,7 +474,7 @@ impl WasiTransientResourceTracker {
 def_struct! {
   pub struct WasmStoreState {
     pub(super) limits: TrackingStoreLimits, pub(super) wasi_ctx: wasmtime_wasi::WasiCtx, pub(super) wasi_table: wasmtime_wasi::ResourceTable,
-    pub(super) wasi_dns_policy: WasiDnsPolicy, pub(super) has_bind_addrs: bool, pub(super) allow_outbound_udp: bool, pub(super) wasi_transient_resources: WasiTransientResourceTracker,
+    pub(super) wasi_dns_policy: WasiDnsPolicy, pub(super) has_bind_addrs: bool, pub(super) allow_outbound_tcp: bool, pub(super) allow_outbound_udp: bool, pub(super) wasi_transient_resources: WasiTransientResourceTracker,
     #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))] pub(super) host_heap_budget: HostHeapBudget,
     #[cfg(feature = "wasi-http")] pub(super) wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-http")] pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker, #[cfg(feature = "wasi-cloud")] pub(super) wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker, #[cfg(feature = "wasi-cloud")] pub(super) kv_store: Option<crate::stores::KvStore>, #[cfg(feature = "wasi-cloud")] pub(super) variables_store: Option<crate::stores::VariablesStore>, pub(super) stdout_stream: BoundedStdioStream, pub(super) stderr_stream: BoundedStdioStream, pub(super) stdio_enabled: bool, pub(super) max_stdio_line_bytes: usize, pub(super) max_stdio_buffer_bytes: usize,
     pub(super) max_payload_bytes: usize, pub(super) max_host_calls: Option<u32>, pub(super) host_call_fuel_cost: u64, pub(super) log_sink: Option<WasmLogSink>, pub(super) ctx: Context,
@@ -527,12 +539,14 @@ impl WasmStoreState {
     let allowed_socket_addrs: Arc<HashSet<SocketAddr>> = Arc::new(wp.allowed_socket_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect());
     let allowed_bind_addrs: Arc<HashSet<SocketAddr>> = Arc::new(wp.allowed_bind_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect());
     let has_bind_addrs = !allowed_bind_addrs.is_empty();
+    let allow_outbound_tcp = wp.allow_tcp && !allowed_socket_addrs.is_empty();
     let allow_outbound_udp = wp.allow_udp && !allowed_socket_addrs.is_empty();
     let (allow_tcp, allow_udp, allow_loopback, block_private_ips) = (wp.allow_tcp, wp.allow_udp, wp.allow_loopback, wp.block_private_ips);
     wb.allow_tcp(allow_tcp).allow_udp(allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup).socket_addr_check(move |addr, reason| {
       let (outbound, bind) = (Arc::clone(&allowed_socket_addrs), Arc::clone(&allowed_bind_addrs));
       Box::pin(async move {
         let is_implicit_bind = addr.ip().is_unspecified() && addr.port() == 0;
+        let is_allowed_bind_ip = || addr.ip().is_unspecified() || !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips);
         let matches_bind = || !bind.is_empty() && (bind.contains(&addr) || bind.contains(&SocketAddr::new(addr.ip(), 0)));
         let matches_outbound = || !outbound.is_empty() && outbound.contains(&addr);
         match reason {
@@ -541,16 +555,16 @@ impl WasmStoreState {
             if is_implicit_bind {
               allow_tcp && (!outbound.is_empty() || matches_bind())
             } else {
-              allow_tcp && !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_bind()
+              allow_tcp && is_allowed_bind_ip() && matches_bind()
             }
           }
-          SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => allow_tcp && (is_implicit_bind || !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips)) && matches_bind(),
+          SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => allow_tcp && is_allowed_bind_ip() && matches_bind(),
           SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => allow_udp && !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_outbound(),
           SocketAddrUse::UdpBind => {
             if is_implicit_bind {
               allow_udp && (!outbound.is_empty() || matches_bind())
             } else {
-              allow_udp && !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_bind()
+              allow_udp && is_allowed_bind_ip() && matches_bind()
             }
           }
         }
@@ -587,6 +601,7 @@ impl WasmStoreState {
       wasi_table,
       wasi_dns_policy,
       has_bind_addrs,
+      allow_outbound_tcp,
       allow_outbound_udp,
       wasi_transient_resources: WasiTransientResourceTracker::default(),
       #[cfg(feature = "wasi-http")]
