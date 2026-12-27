@@ -15,7 +15,7 @@ macro_rules! byte_lut {
 }
 
 const TCHAR_LUT: [u8; 256] = byte_lut!(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
-const FIELD_VAL_LUT: [u8; 256] = byte_lut!(|b| b == b'\t' || (b >= 0x20 && b != 0x7F));
+pub const HTTP_FIELD_VAL_LUT: [u8; 256] = byte_lut!(|b| b == b'\t' || (b >= 0x20 && b != 0x7F));
 const HOST_LUT: [u8; 256] =
   byte_lut!(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'%' | b':' | b'[' | b']'));
 
@@ -137,11 +137,11 @@ pub fn is_valid_http_field_value_bytes(bytes: &[u8]) -> bool {
   for chunk in chunks {
     let w = u64::from_ne_bytes(*chunk);
     // Fast-path: all 8 bytes in 0x20..=0x7E (printable ASCII).
-    if ((w.wrapping_sub(LO) | w.wrapping_add(ONE)) & HI) != 0 && !chunk.iter().all(|&b| FIELD_VAL_LUT[b as usize] != 0) {
+    if ((w.wrapping_sub(LO) | w.wrapping_add(ONE)) & HI) != 0 && !chunk.iter().all(|&b| HTTP_FIELD_VAL_LUT[b as usize] != 0) {
       return false;
     }
   }
-  rem.iter().all(|&b| FIELD_VAL_LUT[b as usize] != 0)
+  rem.iter().all(|&b| HTTP_FIELD_VAL_LUT[b as usize] != 0)
 }
 
 /// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`),

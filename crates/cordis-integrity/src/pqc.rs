@@ -36,7 +36,7 @@ const ML_KEM_768_SUBKEY_CONTEXT: &str = "cordis-integrity 2026-12 ML-KEM-768 sub
 const ML_KEM_768_EXPORT_SECRET_CONTEXT: &str = "cordis-integrity 2026-12 ML-KEM-768 export secret";
 const ML_KEM_768_DK_PKE_LEN: usize = 384 * 3;
 
-pub(crate) fn current_unix_secs(at_method: &'static str) -> Result<u64, IntegrityError> {
+pub fn current_unix_secs(at_method: &'static str) -> Result<u64, IntegrityError> {
   #[cfg(not(target_arch = "wasm32"))]
   {
     let _ = at_method;

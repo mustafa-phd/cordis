@@ -10,6 +10,19 @@ use serde::de::{self, Deserialize, DeserializeOwned, DeserializeSeed, Deserializ
 
 pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
+pub const HEX_NIBBLE_LUT: [u8; 256] = {
+  let (mut t, mut i) = ([0xFFu8; 256], 0usize);
+  while i < 256 {
+    t[i] = match i as u8 {
+      b'0'..=b'9' => (i as u8) - b'0',
+      b'a'..=b'f' => (i as u8) - b'a' + 10,
+      b'A'..=b'F' => (i as u8) - b'A' + 10,
+      _ => 0xFF,
+    };
+    i += 1;
+  }
+  t
+};
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const HEX_PAIR_LUT: [[u8; 2]; 256] = {
   let mut t = [[0u8; 2]; 256];
@@ -59,13 +72,9 @@ impl PostcardDecodeError {
 }
 
 #[inline]
-pub fn hex_nibble(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
+pub const fn hex_nibble(b: u8) -> Option<u8> {
+  let v = HEX_NIBBLE_LUT[b as usize];
+  if v < 16 { Some(v) } else { None }
 }
 
 #[inline]
