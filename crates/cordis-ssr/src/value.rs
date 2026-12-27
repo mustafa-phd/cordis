@@ -140,99 +140,6 @@ fn str_weight(s: &str) -> usize {
   s.len().saturating_add(extra).max(1)
 }
 
-fn write_json_str(s: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-  f.write_str("\"")?;
-  let mut last = 0;
-  for (i, b) in s.bytes().enumerate() {
-    let esc = match b {
-      b'"' => Some("\\\""),
-      b'\\' => Some("\\\\"),
-      0x08 => Some("\\b"),
-      0x0C => Some("\\f"),
-      b'\n' => Some("\\n"),
-      b'\r' => Some("\\r"),
-      b'\t' => Some("\\t"),
-      0x00..=0x1F => None,
-      _ => continue,
-    };
-    if last < i {
-      f.write_str(&s[last..i])?;
-    }
-    if let Some(e) = esc {
-      f.write_str(e)?;
-    } else {
-      write!(f, "\\u{b:04x}")?;
-    }
-    last = i + 1;
-  }
-  if last < s.len() {
-    f.write_str(&s[last..])?;
-  }
-  f.write_str("\"")
-}
-
-enum FmtFrame<'a> {
-  List(core::slice::Iter<'a, TemplateValue>, bool),
-  Map(alloc::collections::btree_map::Iter<'a, String, TemplateValue>, bool),
-}
-
-fn fmt_nested_json(root: &TemplateValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-  let mut stack: Vec<FmtFrame<'_>> = Vec::new();
-  let mut cur = Some(root);
-  loop {
-    if let Some(val) = cur.take() {
-      match val {
-        TemplateValue::Null => f.write_str("null")?,
-        TemplateValue::Bool(b) => f.write_str(if *b { "true" } else { "false" })?,
-        TemplateValue::Int(n) => write!(f, "{n}")?,
-        TemplateValue::Float(fl) if fl.is_finite() => write!(f, "{fl}")?,
-        TemplateValue::Float(_) => f.write_str("null")?,
-        TemplateValue::String(s) => write_json_str(s, f)?,
-        TemplateValue::List(_) | TemplateValue::Map(_) if stack.len() >= DEFAULT_MAX_JSON_DEPTH => f.write_str("null")?,
-        TemplateValue::List(xs) => {
-          f.write_str("[")?;
-          stack.push(FmtFrame::List(xs.iter(), true));
-        }
-        TemplateValue::Map(m) => {
-          f.write_str("{")?;
-          stack.push(FmtFrame::Map(m.iter(), true));
-        }
-      }
-    }
-    match stack.last_mut() {
-      None => return Ok(()),
-      Some(FmtFrame::List(it, first)) => match it.next() {
-        Some(v) => {
-          if !*first {
-            f.write_str(",")?;
-          }
-          *first = false;
-          cur = Some(v);
-        }
-        None => {
-          f.write_str("]")?;
-          stack.pop();
-        }
-      },
-      Some(FmtFrame::Map(it, first)) => match it.next() {
-        Some((k, v)) => {
-          if !*first {
-            f.write_str(",")?;
-          }
-          *first = false;
-          write_json_str(k, f)?;
-          f.write_str(":")?;
-          cur = Some(v);
-        }
-        None => {
-          f.write_str("}")?;
-          stack.pop();
-        }
-      },
-    }
-  }
-}
-
 impl fmt::Display for TemplateValue {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
@@ -241,7 +148,7 @@ impl fmt::Display for TemplateValue {
       Self::Int(n) => write!(f, "{n}"),
       Self::Float(fl) => write!(f, "{fl}"),
       Self::String(s) => f.write_str(s),
-      Self::List(_) | Self::Map(_) => fmt_nested_json(self, f),
+      Self::List(_) | Self::Map(_) => f.write_str(&serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))),
     }
   }
 }
@@ -257,10 +164,8 @@ impl_from_template_value!(
   String => |v| Self::String(v), &str => |v| Self::String(v.to_owned()), Vec<TemplateValue> => |v| Self::List(v), BTreeMap<String, TemplateValue> => |v| Self::Map(v),
 );
 
-#[cfg(feature = "json")]
 struct JsonTemplateValue<'a>(&'a TemplateValue, usize);
 
-#[cfg(feature = "json")]
 impl Serialize for JsonTemplateValue<'_> {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     match self.0 {

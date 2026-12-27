@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["runtime"]
-json = ["dep:serde_json"]
+json = []
 runtime = ["serde/std", "dep:base64", "dep:bytes", "dep:futures-util", "dep:memchr", "dep:getrandom", "dep:tokio"]
 
 [dependencies]
@@ -20,7 +20,7 @@ futures-util = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, default-features = false, features = ["alloc"], optional = true }
+serde_json = { workspace = true, default-features = false, features = ["alloc"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = { workspace = true, optional = true }

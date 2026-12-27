@@ -226,6 +226,10 @@ impl HeadCollector {
     &self.nodes
   }
   #[inline]
+  pub(crate) fn nodes_mut(&mut self) -> &mut [Html] {
+    &mut self.nodes
+  }
+  #[inline]
   pub(crate) fn take_nodes(&mut self) -> Vec<Html> {
     std::mem::take(&mut self.nodes)
   }

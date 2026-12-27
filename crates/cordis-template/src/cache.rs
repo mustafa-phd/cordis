@@ -320,19 +320,17 @@ fn build_resolved_plan(tpl: &Arc<CompiledTemplate>, root_path: Option<Arc<Path>>
           let ptr = Arc::as_ptr(&child_tpl);
           let node_idx = if let Some(idx_map) = node_index.as_mut() {
             *idx_map.entry((ptr, child_path.clone())).or_insert_with(|| {
-              let i = nodes.len();
               nodes.push(ResolvedNodePlan { tpl: child_tpl, prog: child_prog, path: child_path, children: Vec::new() });
-              i
+              nodes.len() - 1
             })
-          } else if let Some(i) = nodes.iter().position(|n| Arc::as_ptr(&n.tpl) == ptr && n.path.as_deref() == child_path.as_deref()) {
-            i
           } else {
-            let i = nodes.len();
-            nodes.push(ResolvedNodePlan { tpl: child_tpl, prog: child_prog, path: child_path, children: Vec::new() });
-            if nodes.len() > 8 {
-              node_index = Some(nodes.iter().enumerate().map(|(ni, n)| ((Arc::as_ptr(&n.tpl), n.path.clone()), ni)).collect());
-            }
-            i
+            nodes.iter().position(|n| Arc::as_ptr(&n.tpl) == ptr && n.path.as_deref() == child_path.as_deref()).unwrap_or_else(|| {
+              nodes.push(ResolvedNodePlan { tpl: child_tpl, prog: child_prog, path: child_path, children: Vec::new() });
+              if nodes.len() > 8 {
+                node_index = Some(nodes.iter().enumerate().map(|(ni, n)| ((Arc::as_ptr(&n.tpl), n.path.clone()), ni)).collect());
+              }
+              nodes.len() - 1
+            })
           } as u32;
           Some(ResolvedCall { node_idx, prop_map, slot_map })
         })
@@ -1172,7 +1170,7 @@ impl TemplateCache {
   #[allow(clippy::too_many_arguments)]
   fn bfs_imports(
     &self, queue: &mut VecDeque<(Arc<Path>, Arc<CompiledTemplate>)>, seen: &mut HashSet<TemplateId>, namespace: Option<&Path>, by_path: &mut ScopedByPath, hash_to_path: &mut HashPathTable,
-    mut flat: Option<(&mut ComponentLibrary, &mut FlatPaths)>, mut has_host_call: Option<&mut bool>,
+    mut flat: Option<(&mut ComponentLibrary, &mut FlatPaths)>, mut has_host_call: Option<&mut bool>, flat_root_only: bool,
   ) -> Result<(), TemplateError> {
     while let Some((cur_path, cur_tpl)) = queue.pop_front() {
       let mut local = HashMap::with_capacity(cur_tpl.imports.len());
@@ -1195,49 +1193,26 @@ impl TemplateCache {
       if !local.is_empty() {
         by_path.insert(cur_path, local);
       }
+      if flat_root_only {
+        flat = None;
+      }
     }
     Ok(())
   }
   fn resolve_graph_locked(&self, root: Option<ResolvedNode>, namespace: Option<&Path>) -> Result<(ResolvedGraph, bool), TemplateError> {
+    let (mut by_path, mut hash_to_path, mut flat, mut flat_paths) = (HashMap::new(), HashMap::new(), ComponentLibrary::new(), HashMap::new());
+    let (mut seen, mut queue) = (HashSet::new(), VecDeque::new());
     if let Some((rid, rpath, rtpl)) = root {
       let mut has_host_call = rtpl.summary_flags().0;
       if rtpl.imports.is_empty() {
         return Ok((ResolvedGraph { components: Arc::clone(&EMPTY_COMPONENTS), scoped: Arc::new(ScopedComponents::with_root(Some(rpath), Some(rtpl.hash))) }, has_host_call));
       }
-      let n = rtpl.imports.len();
-      let (mut by_path, mut flat, mut local) = (HashMap::with_capacity(1), ComponentLibrary::with_capacity(n), HashMap::with_capacity(n));
-      let (mut seen, mut queue) = (None::<HashSet<TemplateId>>, None::<VecDeque<(Arc<Path>, Arc<CompiledTemplate>)>>);
-      for imp in &rtpl.imports {
-        let Some((dep_id, dep_path, dep_tpl)) = resolve_import_with(&rpath, &imp.path, namespace, |p| self.lookup_node(p))? else { continue };
-        has_host_call |= dep_tpl.summary_flags().0;
-        let imp_name: Arc<str> = Arc::from(imp.name.as_str());
-        flat.insert(imp.name.clone(), Arc::clone(&dep_tpl));
-        local.insert(imp_name, (Arc::clone(&dep_path), Arc::clone(&dep_tpl)));
-        if !dep_tpl.imports.is_empty() && dep_id != rid {
-          let s = seen.get_or_insert_with(|| HashSet::from([rid]));
-          if s.insert(dep_id) {
-            queue.get_or_insert_with(|| VecDeque::with_capacity(4)).push_back((dep_path, dep_tpl));
-          }
-        }
-      }
-      if !local.is_empty() {
-        by_path.insert(Arc::clone(&rpath), local);
-      }
-      let (mut hash_to_path, mut flat_paths) = (HashMap::new(), HashMap::new());
-      if let (Some(seen), Some(queue)) = (seen.as_mut(), queue.as_mut()) {
-        record_hash_path(&mut hash_to_path, rtpl.hash, &rpath);
-        if let Some(root_local) = by_path.get(&rpath) {
-          for (name, (dp, dt)) in root_local {
-            flat_paths.insert(Arc::clone(name), (dt.hash, Arc::clone(dp)));
-            record_hash_path(&mut hash_to_path, dt.hash, dp);
-          }
-        }
-        self.bfs_imports(queue, seen, namespace, &mut by_path, &mut hash_to_path, None, Some(&mut has_host_call))?;
-      }
+      record_hash_path(&mut hash_to_path, rtpl.hash, &rpath);
+      seen.insert(rid);
+      queue.push_back((Arc::clone(&rpath), Arc::clone(&rtpl)));
+      self.bfs_imports(&mut queue, &mut seen, namespace, &mut by_path, &mut hash_to_path, Some((&mut flat, &mut flat_paths)), Some(&mut has_host_call), true)?;
       return Ok((ResolvedGraph { components: Arc::new(flat), scoped: Arc::new(ScopedComponents::from_parts(Some(rpath), Some(rtpl.hash), by_path, hash_to_path, flat_paths)) }, has_host_call));
     }
-    let (mut by_path, mut hash_to_path, mut flat, mut flat_paths) = (HashMap::new(), HashMap::new(), ComponentLibrary::new(), HashMap::new());
-    let (mut seen, mut queue) = (HashSet::new(), VecDeque::new());
     for (&id, e) in &self.entries {
       if let Some(tpl) = e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl)) {
         record_hash_path(&mut hash_to_path, tpl.hash, &e.path);
@@ -1246,7 +1221,7 @@ impl TemplateCache {
         }
       }
     }
-    self.bfs_imports(&mut queue, &mut seen, namespace, &mut by_path, &mut hash_to_path, Some((&mut flat, &mut flat_paths)), None)?;
+    self.bfs_imports(&mut queue, &mut seen, namespace, &mut by_path, &mut hash_to_path, Some((&mut flat, &mut flat_paths)), None, false)?;
     Ok((ResolvedGraph { components: Arc::new(flat), scoped: Arc::new(ScopedComponents::from_parts(None, None, by_path, hash_to_path, flat_paths)) }, false))
   }
   pub(crate) fn resolved_cache(&self) -> Arc<ResolvedCache> {

@@ -131,6 +131,17 @@ pub enum SanitizedAttrKind {
   Style,
 }
 
+impl SanitizedAttrKind {
+  #[inline]
+  pub(crate) fn visit<E>(self, val: &str, emit: &mut impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+    match self {
+      Self::Url => cordis_ssr::visit_sanitized_url_attr(val, emit),
+      Self::Srcset => cordis_ssr::visit_sanitized_srcset_attr(val, emit),
+      Self::Style => cordis_ssr::visit_sanitized_style_attr(val, emit),
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PropArg {
   Static(TemplateValue),
@@ -1196,60 +1207,48 @@ fn finish_metrics(max_child: u32, peak: usize, weight: u32, max_depth: usize) ->
   (peak <= MAX_EXPR_STACK).then_some((d, peak as u16, weight)).ok_or_else(|| TemplateError::Codec(format!("expression stack depth {peak} exceeds maximum of {MAX_EXPR_STACK}")))
 }
 
-#[inline]
-fn compute_topo_metrics(node: &ExprNode, idx: usize, len: usize, metrics: &[(u32, u16, u32)], max_depth: usize) -> Result<Option<(u32, u16, u32)>, TemplateError> {
-  let get = |cid: ExprId| -> Result<Option<(u32, u16, u32)>, TemplateError> {
-    let c = cid.0 as usize;
-    if c < idx {
-      Ok(Some(metrics[c]))
-    } else if c >= len {
-      Err(TemplateError::Codec(format!("expression index {} out of bounds (len {len})", cid.0)))
-    } else {
-      Ok(None)
-    }
-  };
-  let (mc, peak, weight) = match node {
-    ExprNode::Literal(_) | ExprNode::Local(_) | ExprNode::Var(_) | ExprNode::PropsMap | ExprNode::PropField(_) => (0, 1, 1),
-    ExprNode::PropIndex(a) | ExprNode::Field(a, _) | ExprNode::Not(a) | ExprNode::Neg(a) => {
-      let Some(ma) = get(*a)? else { return Ok(None) };
-      (ma.0, usize::from(ma.1).max(1), 1u32.saturating_add(ma.2))
-    }
-    ExprNode::Index(a, b) | ExprNode::Binary { left: a, right: b, .. } => {
-      let (Some(ma), Some(mb)) = (get(*a)?, get(*b)?) else { return Ok(None) };
-      let pb = usize::from(mb.1);
-      let peak = if matches!(node, ExprNode::Binary { op: BinOp::Or | BinOp::And, .. }) { usize::from(ma.1).max(pb).max(1) } else { usize::from(ma.1).max(pb.saturating_add(1)).max(1) };
-      (ma.0.max(mb.0), peak, 1u32.saturating_add(ma.2).saturating_add(mb.2))
-    }
-    ExprNode::Ternary { cond, then_expr, else_expr } => {
-      let (Some(mc), Some(mt), Some(me)) = (get(*cond)?, get(*then_expr)?, get(*else_expr)?) else { return Ok(None) };
-      (mc.0.max(mt.0).max(me.0), usize::from(mc.1).max(usize::from(mt.1)).max(usize::from(me.1)).max(1), 1u32.saturating_add(mc.2).saturating_add(mt.2).saturating_add(me.2))
-    }
-    ExprNode::Call { args, .. } | ExprNode::List(args) => {
-      let mut mc = 0u32;
-      let mut peak = 1usize;
-      let mut w = 1u32;
-      for (i, &arg) in args.iter().enumerate() {
-        let Some(ma) = get(arg)? else { return Ok(None) };
-        mc = mc.max(ma.0);
-        peak = peak.max(i.saturating_add(usize::from(ma.1)));
-        w = w.saturating_add(ma.2);
-      }
-      (mc, peak, w)
-    }
-  };
-  finish_metrics(mc, peak, weight, max_depth).map(Some)
-}
-
-fn validate_node_metrics(node: &ExprNode, max_child: u32, weight: u32, max_depth: usize, child_peak: impl Fn(ExprId) -> usize) -> Result<(u32, u16, u32), TemplateError> {
-  let peak = match node {
+fn expr_node_peak(node: &ExprNode, child_peak: impl Fn(ExprId) -> usize) -> usize {
+  match node {
     ExprNode::Literal(_) | ExprNode::Local(_) | ExprNode::Var(_) | ExprNode::PropsMap | ExprNode::PropField(_) => 1,
     ExprNode::PropIndex(a) | ExprNode::Field(a, _) | ExprNode::Not(a) | ExprNode::Neg(a) => child_peak(*a).max(1),
     ExprNode::Binary { op: BinOp::Or | BinOp::And, left, right } => child_peak(*left).max(child_peak(*right)).max(1),
     ExprNode::Index(a, b) | ExprNode::Binary { left: a, right: b, .. } => child_peak(*a).max(child_peak(*b).saturating_add(1)).max(1),
     ExprNode::Ternary { cond, then_expr, else_expr } => child_peak(*cond).max(child_peak(*then_expr)).max(child_peak(*else_expr)).max(1),
     ExprNode::Call { args, .. } | ExprNode::List(args) => args.iter().enumerate().fold(1usize, |p, (i, &arg)| p.max(i.saturating_add(child_peak(arg)))),
-  };
-  finish_metrics(max_child, peak, weight, max_depth)
+  }
+}
+
+#[inline]
+fn compute_topo_metrics(node: &ExprNode, idx: usize, len: usize, metrics: &[(u32, u16, u32)], max_depth: usize) -> Result<Option<(u32, u16, u32)>, TemplateError> {
+  let (mut mc, mut weight, mut ready) = (0u32, 1u32, true);
+  let mut oob = None;
+  for_each_expr_child(node, |cid| {
+    if oob.is_some() || !ready {
+      return;
+    }
+    let c = cid.0 as usize;
+    if c < idx {
+      let m = metrics[c];
+      mc = mc.max(m.0);
+      weight = weight.saturating_add(m.2);
+    } else if c >= len {
+      oob = Some(cid.0);
+    } else {
+      ready = false;
+    }
+  });
+  if let Some(c) = oob {
+    return Err(TemplateError::Codec(format!("expression index {c} out of bounds (len {len})")));
+  }
+  if !ready {
+    return Ok(None);
+  }
+  let peak = expr_node_peak(node, |cid| usize::from(metrics[cid.0 as usize].1));
+  finish_metrics(mc, peak, weight, max_depth).map(Some)
+}
+
+fn validate_node_metrics(node: &ExprNode, max_child: u32, weight: u32, max_depth: usize, child_peak: impl Fn(ExprId) -> usize) -> Result<(u32, u16, u32), TemplateError> {
+  finish_metrics(max_child, expr_node_peak(node, child_peak), weight, max_depth)
 }
 
 fn for_each_expr_child(node: &ExprNode, mut f: impl FnMut(ExprId)) {

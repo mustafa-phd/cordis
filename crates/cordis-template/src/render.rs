@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use cordis_core::lock;
 use cordis_ssr::{
   AbortSignal, ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, is_blocked_fragment_id, raw, render_stream_with_options,
-  render_to_string_with_options, try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_style_attr, visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
+  render_to_string_with_options, try_suspense_with_fallback, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 
@@ -160,6 +160,7 @@ enum PendingSource {
   Resolver(TemplateSlotResolverService, Arc<str>),
 }
 
+#[derive(Clone)]
 enum Seg {
   Ready(String),
   Shared(Arc<str>),
@@ -418,11 +419,7 @@ fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, 
     }
     Ok(())
   };
-  let res = match kind {
-    SanitizedAttrKind::Url => visit_sanitized_url_attr(s, &mut emit),
-    SanitizedAttrKind::Srcset => visit_sanitized_srcset_attr(s, &mut emit),
-    SanitizedAttrKind::Style => visit_sanitized_style_attr(s, &mut emit),
-  };
+  let res = kind.visit(s, &mut emit);
   if res.is_err() {
     buf.truncate(before);
   }
@@ -969,110 +966,6 @@ fn push_i64_batched(n: i64, ctx: WriteCtx, budget: &mut VmBudget, prog: &ExecPro
   }
 }
 
-fn exec_batched_ops(ops: &[ExecOp], prog: &ExecProgram, env: &EvalEnv<'_, '_>, hosts: &HostRegistry, budget: &mut VmBudget, buf: &mut String) -> Result<(), TemplateError> {
-  let slot_slice = env.slot_table_slice();
-  for &op in ops {
-    match op {
-      ExecOp::StaticHtml(span) => {
-        if span.1 > 0 {
-          buf.push_str(prog.pool_str(span));
-        }
-      }
-      ExecOp::WriteLocalField { slot, field, ctx, span } => {
-        let fname = prog.pool_str(field);
-        match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
-          SlotVal::Ref(TemplateValue::Map(m)) => match m.get(fname) {
-            Some(TemplateValue::String(s)) if ctx == WriteCtx::Text => {
-              if !s.is_empty() {
-                if s.len().saturating_mul(6) <= budget.remaining_alloc() {
-                  let before = buf.len();
-                  write_escaped_text(s, buf);
-                  budget.sub_alloc_sat(buf.len() - before);
-                } else {
-                  write_str_ctx(s, budget, prog.span(span), buf, WriteCtx::Text, 0)?;
-                }
-              }
-            }
-            Some(TemplateValue::Int(n)) => push_i64_batched(*n, ctx, budget, prog, span, buf)?,
-            Some(v) => write_val_with(ctx, v, budget, prog.span(span), buf)?,
-            None => write_null(budget, prog.span(span), buf, ctx)?,
-          },
-          SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => write_null(budget, prog.span(span), buf, ctx)?,
-          other => {
-            let sp = prog.span(span);
-            let res = eval_slot_field(other, fname, sp)?;
-            write_fast_val_with(ctx, &res, budget, sp, buf)?;
-          }
-        }
-      }
-      ExecOp::WriteRef { target, ctx, span } => {
-        let sp = prog.span(span);
-        match eval_simple_ref_inner::<1, false>(budget, target, prog, env, slot_slice, sp)? {
-          RefVal::Val(v) => write_val_with(ctx, v, budget, sp, buf)?,
-          RefVal::Int(n) => write_i64(n, budget, sp, buf, ctx)?,
-          RefVal::Null => write_null(budget, sp, buf, ctx)?,
-        }
-      }
-      ExecOp::WriteLocalAddInt { slot, imm, fallback_prog, ctx, span } => {
-        let fast_int = match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
-          SlotVal::Int(n) => Some(n),
-          SlotVal::Ref(TemplateValue::Int(n)) => Some(*n),
-          _ => None,
-        };
-        if let Some(sum) = fast_int.and_then(|n| n.checked_add(i64::from(imm))) {
-          push_i64_batched(sum, ctx, budget, prog, span, buf)?;
-        } else {
-          let sp = prog.span(span);
-          let val = eval_expr_prog(prog, fallback_prog, env, hosts, budget, sp, true)?;
-          write_fast_val_with(ctx, &val, budget, sp, buf)?;
-        }
-      }
-      ExecOp::WriteLocalFieldTernary(idx) => {
-        let t = prog.ternaries[idx as usize];
-        let field = prog.pool_str(t.field);
-        let truthy = match slot_slice.get(t.slot as usize).copied().unwrap_or(SlotVal::Empty) {
-          SlotVal::Ref(TemplateValue::Map(m)) => m.get(field).is_some_and(TemplateValue::is_truthy),
-          SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => false,
-          other => eval_slot_field(other, field, prog.span(t.span))?.is_truthy(),
-        };
-        if t.has_pre_rendered {
-          let chosen = prog.pool_str(if truthy { t.then_str } else { t.else_str });
-          if !chosen.is_empty() {
-            if chosen.len() <= budget.remaining_alloc() {
-              budget.sub_alloc_sat(chosen.len());
-              buf.push_str(chosen);
-            } else {
-              return budget.alloc_exceeded(prog.span(t.span));
-            }
-          }
-        } else {
-          let sp = prog.span(t.span);
-          let val = eval_expr_prog(prog, if truthy { t.then_prog } else { t.else_prog }, env, hosts, budget, sp, true)?;
-          write_fast_val_with(t.ctx, &val, budget, sp, buf)?;
-        }
-      }
-      ExecOp::WriteExpr { prog_idx, ctx, span } => {
-        let sp = prog.span(span);
-        let val = eval_expr_prog(prog, prog_idx, env, hosts, budget, sp, true)?;
-        write_fast_val_with(ctx, &val, budget, sp, buf)?;
-      }
-      ExecOp::GuardedAttrExpr(idx) => {
-        let g = prog.guarded_exprs[idx as usize];
-        let (pq, sp) = (prog.pool_str(g.prefix_quote), prog.span(g.span));
-        let gw = GuardedWriter(pq, g.quote);
-        let GuardedTarget::Ref(r) = g.target else { unreachable!() };
-        match eval_simple_ref_inner::<1, false>(budget, r, prog, env, slot_slice, sp)? {
-          RefVal::Val(v) => write_val_with(gw, v, budget, sp, buf)?,
-          RefVal::Int(n) => write_guarded_i64(pq, g.quote, n, budget, sp, buf)?,
-          RefVal::Null => {}
-        }
-      }
-      _ => unreachable!(),
-    }
-  }
-  Ok(())
-}
-
 struct Eval<'b, 'a> {
   budget: &'b mut VmBudget,
   ctx: EvalCtx<'a>,
@@ -1108,7 +1001,7 @@ impl<'a> Eval<'_, 'a> {
   fn exec_maybe_batched(&mut self, range: OpRange, extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     let total_fuel = extra_fuel + u64::from(batch.static_fuel);
     if batch.straight_line && !self.raw_attr_mode && self.budget.try_commit_batch(total_fuel, batch.static_bytes as usize, usize::from(batch.max_depth)) {
-      return exec_batched_ops(frame.prog.ops_slice(range), frame.prog, frame.env, self.ctx.hosts, self.budget, &mut out.out.buf);
+      return self.exec_range_inner::<false>(range, frame, out);
     }
     if extra_fuel > 0 {
       self.budget.charge_fuel(extra_fuel, SourceSpan::default())?;
@@ -1194,7 +1087,6 @@ impl<'a> Eval<'_, 'a> {
     let mut table = SlotTable::from_slice_budgeted(frame.env.slot_table_slice(), self.budget, sp)?;
     let slot_buf: &mut [SlotVal<'b>] = &mut table;
     let (item_idx, index_slot, can_batch) = (lp.item_slot as usize, lp.has_index.then_some(lp.index_slot as usize), batch.straight_line && !self.raw_attr_mode);
-    let body_ops = frame.prog.ops_slice(lp.body);
     let bind = |slots: &mut [SlotVal<'b>], idx: usize, elem: &'b TemplateValue| {
       if let Some(c) = index_slot.and_then(|s| slots.get_mut(s)) {
         *c = SlotVal::Int(idx as i64);
@@ -1209,10 +1101,10 @@ impl<'a> Eval<'_, 'a> {
         if can_batch {
           let chunk = e.budget.charge_loop_batch(slice.len() - i, u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth), sp)?;
           if chunk > 0 {
-            let (prog, hosts, buf) = (frame.prog, e.ctx.hosts, &mut out.out.buf);
             for elem in &slice[i..i + chunk] {
               bind(slot_buf, i, elem);
-              exec_batched_ops(body_ops, prog, &frame.env.rebind_table(slot_buf), hosts, e.budget, buf)?;
+              let iter_env = frame.env.rebind_table(slot_buf);
+              e.exec_range_inner::<false>(lp.body, EvalFrame { env: &iter_env, ..frame }, out)?;
               i += 1;
             }
             continue;
@@ -1228,90 +1120,131 @@ impl<'a> Eval<'_, 'a> {
     })
   }
   fn exec_range(&mut self, range: OpRange, frame: EvalFrame<'_>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
+    self.exec_range_inner::<true>(range, frame, out)
+  }
+  fn exec_range_inner<const CHARGE: bool>(&mut self, range: OpRange, frame: EvalFrame<'_>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     let EvalFrame { prog, env, slots, .. } = frame;
     let slot_slice = env.slot_table_slice();
     for &op in prog.ops_slice(range) {
       match op {
         ExecOp::StaticHtml(span) => {
-          self.budget.charge_fuel(1, SourceSpan::default())?;
+          if CHARGE {
+            self.budget.charge_fuel(1, SourceSpan::default())?;
+          }
           if span.1 > 0 {
-            self.budget.charge_alloc(span.1 as usize, SourceSpan::default())?;
+            if CHARGE {
+              self.budget.charge_alloc(span.1 as usize, SourceSpan::default())?;
+            }
             out.out.buf.push_str(prog.pool_str(span));
           }
         }
         ExecOp::WriteLocalField { slot, field, ctx, span } => {
-          let (sp, wctx) = (prog.span(span), self.write_ctx(ctx));
-          self.budget.check_depth(2, sp)?;
-          self.budget.charge_fuel(3, sp)?;
+          let wctx = if CHARGE { self.write_ctx(ctx) } else { ctx };
           let fname = prog.pool_str(field);
+          if CHARGE {
+            let sp = prog.span(span);
+            self.budget.check_depth(2, sp)?;
+            self.budget.charge_fuel(3, sp)?;
+          }
           match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
             SlotVal::Ref(TemplateValue::Map(m)) => match m.get(fname) {
-              Some(v) => write_val_with(wctx, v, self.budget, sp, &mut out.out.buf)?,
-              None => write_null(self.budget, sp, &mut out.out.buf, wctx)?,
+              Some(TemplateValue::String(s)) if !CHARGE && wctx == WriteCtx::Text => {
+                if !s.is_empty() {
+                  if s.len().saturating_mul(6) <= self.budget.remaining_alloc() {
+                    let before = out.out.buf.len();
+                    write_escaped_text(s, &mut out.out.buf);
+                    self.budget.sub_alloc_sat(out.out.buf.len() - before);
+                  } else {
+                    write_str_ctx(s, self.budget, prog.span(span), &mut out.out.buf, WriteCtx::Text, 0)?;
+                  }
+                }
+              }
+              Some(TemplateValue::Int(n)) if !CHARGE => push_i64_batched(*n, wctx, self.budget, prog, span, &mut out.out.buf)?,
+              Some(v) => write_val_with(wctx, v, self.budget, prog.span(span), &mut out.out.buf)?,
+              None => write_null(self.budget, prog.span(span), &mut out.out.buf, wctx)?,
             },
-            SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => write_null(self.budget, sp, &mut out.out.buf, wctx)?,
-            other => self.write_local_field_slow(other, fname, sp, &mut out.out.buf, wctx)?,
+            SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => write_null(self.budget, prog.span(span), &mut out.out.buf, wctx)?,
+            other => self.write_local_field_slow(other, fname, prog.span(span), &mut out.out.buf, wctx)?,
           }
         }
         ExecOp::WriteRef { target, ctx, span } => {
-          let (sp, wctx) = (prog.span(span), self.write_ctx(ctx));
-          match eval_simple_ref_inner::<1, true>(self.budget, target, prog, env, slot_slice, sp)? {
+          let (sp, wctx) = (prog.span(span), if CHARGE { self.write_ctx(ctx) } else { ctx });
+          match eval_simple_ref_inner::<1, CHARGE>(self.budget, target, prog, env, slot_slice, sp)? {
             RefVal::Val(v) => write_val_with(wctx, v, self.budget, sp, &mut out.out.buf)?,
             RefVal::Int(n) => write_i64(n, self.budget, sp, &mut out.out.buf, wctx)?,
             RefVal::Null => write_null(self.budget, sp, &mut out.out.buf, wctx)?,
           }
         }
         ExecOp::WriteLocalAddInt { slot, imm, fallback_prog, ctx, span } => {
-          let (sp, wctx) = (prog.span(span), self.write_ctx(ctx));
+          let wctx = if CHARGE { self.write_ctx(ctx) } else { ctx };
           let fast_int = match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
             SlotVal::Int(n) => Some(n),
             SlotVal::Ref(TemplateValue::Int(n)) => Some(*n),
             _ => None,
           };
           if let Some(sum) = fast_int.and_then(|n| n.checked_add(i64::from(imm))) {
-            self.budget.check_depth(2, sp)?;
-            self.budget.charge_fuel(4, sp)?;
-            write_i64(sum, self.budget, sp, &mut out.out.buf, wctx)?;
+            if CHARGE {
+              let sp = prog.span(span);
+              self.budget.check_depth(2, sp)?;
+              self.budget.charge_fuel(4, sp)?;
+              write_i64(sum, self.budget, sp, &mut out.out.buf, wctx)?;
+            } else {
+              push_i64_batched(sum, wctx, self.budget, prog, span, &mut out.out.buf)?;
+            }
           } else {
-            self.budget.charge_fuel(1, SourceSpan::default())?;
-            let val = eval_expr_prog(prog, fallback_prog, env, self.ctx.hosts, self.budget, sp, false)?;
+            let sp = prog.span(span);
+            if CHARGE {
+              self.budget.charge_fuel(1, SourceSpan::default())?;
+            }
+            let val = eval_expr_prog(prog, fallback_prog, env, self.ctx.hosts, self.budget, sp, !CHARGE)?;
             write_fast_val_with(wctx, &val, self.budget, sp, &mut out.out.buf)?;
           }
         }
         ExecOp::WriteLocalFieldTernary(idx) => {
           let t = prog.ternaries[idx as usize];
           let sp = prog.span(t.span);
-          self.budget.check_depth(2, sp)?;
-          self.budget.charge_fuel(5, sp)?;
+          if CHARGE {
+            self.budget.check_depth(2, sp)?;
+            self.budget.charge_fuel(5, sp)?;
+          }
           let field = prog.pool_str(t.field);
           let truthy = match slot_slice.get(t.slot as usize).copied().unwrap_or(SlotVal::Empty) {
             SlotVal::Ref(TemplateValue::Map(m)) => m.get(field).is_some_and(TemplateValue::is_truthy),
             SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => false,
             other => eval_slot_field(other, field, sp)?.is_truthy(),
           };
-          if t.has_pre_rendered && !self.raw_attr_mode {
+          if t.has_pre_rendered && (!CHARGE || !self.raw_attr_mode) {
             let chosen = prog.pool_str(if truthy { t.then_str } else { t.else_str });
             if !chosen.is_empty() {
-              self.budget.charge_alloc(chosen.len(), sp)?;
+              if CHARGE {
+                self.budget.charge_alloc(chosen.len(), sp)?;
+              } else if chosen.len() <= self.budget.remaining_alloc() {
+                self.budget.sub_alloc_sat(chosen.len());
+              } else {
+                return self.budget.alloc_exceeded(sp);
+              }
               out.out.buf.push_str(chosen);
             }
           } else {
+            let wctx = if CHARGE { self.write_ctx(t.ctx) } else { t.ctx };
             let val = eval_expr_prog(prog, if truthy { t.then_prog } else { t.else_prog }, env, self.ctx.hosts, self.budget, sp, true)?;
-            write_fast_val_with(self.write_ctx(t.ctx), &val, self.budget, sp, &mut out.out.buf)?;
+            write_fast_val_with(wctx, &val, self.budget, sp, &mut out.out.buf)?;
           }
         }
         ExecOp::WriteExpr { prog_idx, ctx, span } => {
-          self.budget.charge_fuel(1, SourceSpan::default())?;
-          let sp = prog.span(span);
-          let val = eval_expr_prog(prog, prog_idx, env, self.ctx.hosts, self.budget, sp, false)?;
-          write_fast_val_with(self.write_ctx(ctx), &val, self.budget, sp, &mut out.out.buf)?;
+          if CHARGE {
+            self.budget.charge_fuel(1, SourceSpan::default())?;
+          }
+          let (sp, wctx) = (prog.span(span), if CHARGE { self.write_ctx(ctx) } else { ctx });
+          let val = eval_expr_prog(prog, prog_idx, env, self.ctx.hosts, self.budget, sp, !CHARGE)?;
+          write_fast_val_with(wctx, &val, self.budget, sp, &mut out.out.buf)?;
         }
         ExecOp::BatchRun(idx) => {
           let seg = prog.batches[idx as usize];
           if !self.raw_attr_mode && self.budget.try_commit_batch(u64::from(seg.batch.static_fuel), seg.batch.static_bytes as usize, usize::from(seg.batch.max_depth)) {
-            exec_batched_ops(prog.ops_slice(seg.range), prog, env, self.ctx.hosts, self.budget, &mut out.out.buf)?;
+            self.exec_range_inner::<false>(seg.range, frame, out)?;
           } else {
-            self.exec_range(seg.range, frame, out)?;
+            self.exec_range_inner::<true>(seg.range, frame, out)?;
           }
         }
         ExecOp::GuardedAttrExpr(idx) => {
@@ -1319,14 +1252,16 @@ impl<'a> Eval<'_, 'a> {
           let (pq, sp) = (prog.pool_str(g.prefix_quote), prog.span(g.span));
           let gw = GuardedWriter(pq, g.quote);
           match g.target {
-            GuardedTarget::Ref(r) => match eval_simple_ref_inner::<1, true>(self.budget, r, prog, env, slot_slice, sp)? {
+            GuardedTarget::Ref(r) => match eval_simple_ref_inner::<1, CHARGE>(self.budget, r, prog, env, slot_slice, sp)? {
               RefVal::Val(v) => write_val_with(gw, v, self.budget, sp, &mut out.out.buf)?,
               RefVal::Int(n) => write_guarded_i64(pq, g.quote, n, self.budget, sp, &mut out.out.buf)?,
               RefVal::Null => {}
             },
             GuardedTarget::Expr(prog_idx) => {
-              self.budget.charge_fuel(1, SourceSpan::default())?;
-              let val = eval_expr_prog(prog, prog_idx, env, self.ctx.hosts, self.budget, sp, false)?;
+              if CHARGE {
+                self.budget.charge_fuel(1, SourceSpan::default())?;
+              }
+              let val = eval_expr_prog(prog, prog_idx, env, self.ctx.hosts, self.budget, sp, !CHARGE)?;
               write_fast_val_with(gw, &val, self.budget, sp, &mut out.out.buf)?;
             }
           }
@@ -2127,44 +2062,8 @@ fn pending_to_ssr_html(fb: Option<SlotFallback>, src: PendingSource, cancel: Opt
   try_suspense_with_fallback(loading, err_fb, mapped)
 }
 
-fn seg_buf_ref_to_ssr_html(seg_buf: &SegBuf, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
-  if seg_buf.segs.is_empty() {
-    return if seg_buf.buf.is_empty() { Html::Empty } else { raw(seg_buf.buf.clone()) };
-  }
-  let (mut nodes, mut pending_raw): (Vec<Html>, Option<String>) = (Vec::with_capacity(seg_buf.segs.len() + 1), None);
-  let flush_raw = |nodes: &mut Vec<Html>, pending: &mut Option<String>| {
-    if let Some(s) = pending.take().filter(|s| !s.is_empty()) {
-      nodes.push(raw(s));
-    }
-  };
-  for seg in &seg_buf.segs {
-    match seg {
-      Seg::Ready(s) if !s.is_empty() => pending_raw.get_or_insert_with(String::new).push_str(s),
-      Seg::Shared(s) if !s.is_empty() => pending_raw.get_or_insert_with(String::new).push_str(s),
-      Seg::Ready(_) | Seg::Shared(_) => {}
-      Seg::Pending(fb, src) => {
-        flush_raw(&mut nodes, &mut pending_raw);
-        nodes.push(pending_to_ssr_html(fb.clone(), src.clone(), cancel, include_loading, slot_errors));
-      }
-    }
-  }
-  if !seg_buf.buf.is_empty() {
-    pending_raw.get_or_insert_with(String::new).push_str(&seg_buf.buf);
-  }
-  flush_raw(&mut nodes, &mut pending_raw);
-  match nodes.len() {
-    0 => Html::Empty,
-    1 => nodes.pop().unwrap_or(Html::Empty),
-    _ => fragment(nodes),
-  }
-}
-
-fn seg_buf_to_ssr_html(seg_buf: SegBuf, ctx: &RenderContext, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
-  if seg_buf.segs.is_empty() {
-    return if seg_buf.buf.is_empty() { Html::Empty } else { raw(seg_buf.buf) };
-  }
-  let segs = seg_buf.into_segs();
-  let (mut nodes, mut pending_raw): (Vec<Html>, Option<String>) = (Vec::with_capacity(segs.len()), None);
+fn segs_to_ssr_html(segs: impl Iterator<Item = Seg>, cap: usize, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
+  let (mut nodes, mut pending_raw): (Vec<Html>, Option<String>) = (Vec::with_capacity(cap), None);
   let flush_raw = |nodes: &mut Vec<Html>, pending: &mut Option<String>| {
     if let Some(s) = pending.take().filter(|s| !s.is_empty()) {
       nodes.push(raw(s));
@@ -2180,7 +2079,7 @@ fn seg_buf_to_ssr_html(seg_buf: SegBuf, ctx: &RenderContext, include_loading: bo
       Seg::Ready(_) | Seg::Shared(_) => {}
       Seg::Pending(fb, src) => {
         flush_raw(&mut nodes, &mut pending_raw);
-        nodes.push(pending_to_ssr_html(fb, src, ctx.cancel.as_ref(), include_loading, slot_errors));
+        nodes.push(pending_to_ssr_html(fb, src, cancel, include_loading, slot_errors));
       }
     }
   }
@@ -2190,6 +2089,23 @@ fn seg_buf_to_ssr_html(seg_buf: SegBuf, ctx: &RenderContext, include_loading: bo
     1 => nodes.pop().unwrap_or(Html::Empty),
     _ => fragment(nodes),
   }
+}
+
+fn seg_buf_ref_to_ssr_html(seg_buf: &SegBuf, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
+  if seg_buf.segs.is_empty() {
+    return if seg_buf.buf.is_empty() { Html::Empty } else { raw(seg_buf.buf.clone()) };
+  }
+  let tail = (!seg_buf.buf.is_empty()).then(|| Seg::Ready(seg_buf.buf.clone()));
+  segs_to_ssr_html(seg_buf.segs.iter().cloned().chain(tail), seg_buf.segs.len() + 1, cancel, include_loading, slot_errors)
+}
+
+fn seg_buf_to_ssr_html(seg_buf: SegBuf, ctx: &RenderContext, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
+  if seg_buf.segs.is_empty() {
+    return if seg_buf.buf.is_empty() { Html::Empty } else { raw(seg_buf.buf) };
+  }
+  let segs = seg_buf.into_segs();
+  let len = segs.len();
+  segs_to_ssr_html(segs.into_iter(), len, ctx.cancel.as_ref(), include_loading, slot_errors)
 }
 
 pub async fn render_via_ssr_document_stream_async(
