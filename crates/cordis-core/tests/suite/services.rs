@@ -2295,3 +2295,109 @@ async fn fiber_and_component_reconciliation_helpers() -> Result<(), CoreError> {
   assert!(root.service_provider("db").is_none());
   Ok(())
 }
+
+#[tokio::test]
+async fn transient_service_providers_distinct_instances_cycles_panics_check_realm_and_disposal() -> Result<(), CoreError> {
+  struct TrSvc(usize);
+  cordis_core::impl_service!(TrSvc => "tr_svc");
+
+  struct CheckedTr(usize);
+  impl Service for CheckedTr {
+    const NAME: &'static str = "checked_tr";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, ctx: &Context) -> bool {
+      ctx.get_service::<Db>().is_some()
+    }
+  }
+
+  struct CycA;
+  cordis_core::impl_service!(CycA => "cyc_a");
+  struct CycB;
+  cordis_core::impl_service!(CycB => "cyc_b");
+
+  let root = Context::new();
+  let calls = Arc::new(AtomicUsize::new(0));
+  let c1 = Arc::clone(&calls);
+  let d_tr = root.provide_transient::<TrSvc, _>(move |_| {
+    let n = c1.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Arc::new(TrSvc(n)))
+  })?;
+
+  // Every lookup creates a fresh distinct Arc without promoting to eager.
+  let a = root.service::<TrSvc>()?;
+  let b = root.get_service::<TrSvc>().unwrap();
+  let c = root.with_service::<TrSvc, _>(|s| s.0)?;
+  assert_eq!((a.0, b.0, c), (1, 2, 3));
+  assert!(!std::ptr::eq(&*a, &*b));
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  // Named transient service + alias to transient service
+  let named_calls = Arc::new(AtomicUsize::new(0));
+  let nc = Arc::clone(&named_calls);
+  let d_named = root.provide_named_transient("tr.named", move |_| {
+    let n = nc.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Arc::new(n))
+  })?;
+  let n1 = root.service_named::<usize>("tr.named")?;
+  let n2 = root.get_named::<usize>("tr.named").unwrap();
+  let n3 = root.with_service_named::<usize, _>("tr.named", |v| *v)?;
+  assert_eq!((*n1, *n2, n3), (1, 2, 3));
+  assert!(!std::ptr::eq(&*n1, &*n2));
+
+  let d_alias = root.provide_named_alias("tr.alias", "tr.named")?;
+  let al1 = root.service_named::<usize>("tr.alias")?;
+  let al2 = root.service_named::<usize>("tr.alias")?;
+  assert_eq!((*al1, *al2), (4, 5));
+  assert!(!std::ptr::eq(&*al1, &*al2));
+  d_alias.dispose().await?;
+  d_named.dispose().await?;
+  assert!(root.get_named::<usize>("tr.named").is_none());
+
+  // Re-entrant self cycle and mutual cycle detection
+  let d_self = root.provide_transient::<CycA, _>(move |ctx| {
+    let _ = ctx.service::<CycA>()?;
+    Ok(Arc::new(CycA))
+  })?;
+  assert!(matches!(root.service::<CycA>(), Err(CoreError::CircularDependency { .. })));
+  d_self.dispose().await?;
+
+  let d_ca = root.provide_transient::<CycA, _>(move |ctx| {
+    let _ = ctx.service::<CycB>()?;
+    Ok(Arc::new(CycA))
+  })?;
+  let d_cb = root.provide_transient::<CycB, _>(move |ctx| {
+    let _ = ctx.service::<CycA>()?;
+    Ok(Arc::new(CycB))
+  })?;
+  assert!(matches!(root.service::<CycA>(), Err(CoreError::CircularDependency { .. })));
+  d_ca.dispose().await?;
+  d_cb.dispose().await?;
+
+  // Panic catching in transient factory
+  let d_panic = root.provide_named_transient::<usize, _>("tr.panic", |_| panic!("transient factory boom"))?;
+  assert!(matches!(root.service_named::<usize>("tr.panic"), Err(CoreError::Panic(ref msg)) if msg.contains("transient factory boom")));
+  d_panic.dispose().await?;
+
+  // Service::check gating
+  let d_chk = root.provide_transient::<CheckedTr, _>(|_| Ok(Arc::new(CheckedTr(7))))?;
+  assert!(root.get_service::<CheckedTr>().is_none());
+  let d_db = root.provide(Arc::new(Db { url: "ok".into() }))?;
+  assert_eq!(root.service::<CheckedTr>()?.0, 7);
+  d_db.dispose().await?;
+  d_chk.dispose().await?;
+
+  // Realm isolation
+  let iso = root.isolate::<TrSvc>(Some(RealmId::new()));
+  assert!(iso.get_service::<TrSvc>().is_none());
+  let d_iso = iso.provide_transient::<TrSvc, _>(|_| Ok(Arc::new(TrSvc(99))))?;
+  assert_eq!(iso.service::<TrSvc>()?.0, 99);
+  assert_eq!(root.service::<TrSvc>()?.0, 4);
+  d_iso.dispose().await?;
+
+  // Disposal unregisters transient provider
+  d_tr.dispose().await?;
+  assert!(root.get_service::<TrSvc>().is_none());
+  assert_eq!(root.service::<TrSvc>().unwrap_err(), CoreError::NotProvided("tr_svc".into()));
+  Ok(())
+}

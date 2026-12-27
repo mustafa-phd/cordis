@@ -6574,3 +6574,257 @@ fn parked_worker_emitting_via_ref_does_not_leak_context_or_bus() {
   tx_release2.send(()).unwrap();
   worker2.join().unwrap();
 }
+
+#[test]
+fn slow_path_sync_event_dispatch_catches_panics() {
+  cordis_core::event_key!(SlowSync => "test/slow-sync-panic", i32);
+  cordis_core::event_key!(SlowMut => "test/slow-mut-panic", MutSyncMode, i32);
+
+  // 1. once / max_calls slow path (SyncMode & MutSyncMode)
+  {
+    let root = Context::new();
+    let seen = cnt_new();
+    let s1 = Arc::clone(&seen);
+    let _d1 = root
+      .once_default::<SlowSync, _>(|_| {
+        panic!("once sync boom");
+      })
+      .unwrap();
+    let _d2 = root
+      .on_default::<SlowSync, _>(move |v| {
+        s1.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      })
+      .unwrap();
+
+    let err = root.emit::<SlowSync>(&3).unwrap_err();
+    assert_eq!(err.errors.len(), 1);
+    assert!(err.errors[0].contains("once sync boom"));
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+    // once listener was cleaned up so second emit succeeds cleanly
+    root.emit::<SlowSync>(&4).unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 7);
+
+    let _m1 = root
+      .once_mut_default::<SlowMut, _>(|_, _| {
+        panic!("once mut boom");
+      })
+      .unwrap();
+    let _m2 = root
+      .on_mut_default::<SlowMut, _>(|v, _| {
+        *v += 10;
+        Ok(())
+      })
+      .unwrap();
+    let mut val = 1;
+    let err = root.emit_mut::<SlowMut>(&mut val).unwrap_err();
+    assert_eq!(err.errors.len(), 1);
+    assert!(err.errors[0].contains("once mut boom"));
+    assert_eq!(val, 11);
+    root.emit_mut::<SlowMut>(&mut val).unwrap();
+    assert_eq!(val, 21);
+  }
+
+  // 2. Active tracing & observer slow path
+  {
+    struct PanicObs(Arc<Mutex<Vec<Option<String>>>>);
+    impl cordis_core::EventListenerObserver for PanicObs {
+      fn on_exit(&self, _listener: &cordis_core::ListenerEvent<'_>, _duration: std::time::Duration, _stopped_propagation: bool, error: Option<&str>) {
+        self.0.lock().unwrap().push(error.map(str::to_owned));
+      }
+    }
+
+    let root = Context::new();
+    let obs_errs = log_new::<Option<String>>();
+    root.set_event_listener_observer(PanicObs(Arc::clone(&obs_errs)));
+    let session = root.trace_events();
+
+    let seen = cnt_new();
+    let s1 = Arc::clone(&seen);
+    let _d1 = root.on::<SlowSync, _>(|_| panic!("traced sync boom"), opt_l("panicker")).unwrap();
+    let _d2 = root
+      .on::<SlowSync, _>(
+        move |_| {
+          s1.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        },
+        opt_l("survivor"),
+      )
+      .unwrap();
+
+    let err = root.emit::<SlowSync>(&1).unwrap_err();
+    assert!(err.errors[0].contains("traced sync boom"));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+    let rep = session.finish();
+    assert!(rep.has_errors());
+    assert_eq!(rep.called.len(), 2);
+    assert!(rep.called[0].error.as_deref().is_some_and(|e| e.contains("traced sync boom")));
+    assert!(rep.called[1].error.is_none());
+    let logged = log_take(&obs_errs);
+    assert_eq!(logged.len(), 2);
+    assert!(logged[0].as_deref().is_some_and(|e| e.contains("traced sync boom")));
+    assert!(logged[1].is_none());
+    root.clear_event_listener_observer();
+  }
+
+  // 3. Explicit emit_traced and emit_mut_traced
+  {
+    let root = Context::new();
+    let seen = cnt_new();
+    let s1 = Arc::clone(&seen);
+    let _d1 = root.on::<SlowSync, _>(|_| panic!("emit_traced boom"), opt_l("p1")).unwrap();
+    let _d2 = root
+      .on::<SlowSync, _>(
+        move |_| {
+          s1.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        },
+        opt_l("ok1"),
+      )
+      .unwrap();
+    let rep = root.emit_traced::<SlowSync>(&1);
+    assert!(rep.has_errors());
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert!(rep.called[0].error.as_deref().is_some_and(|e| e.contains("emit_traced boom")));
+
+    let _m1 = root.on_mut::<SlowMut, _>(|_, _| panic!("emit_mut_traced boom"), opt_l("mp1")).unwrap();
+    let _m2 = root
+      .on_mut::<SlowMut, _>(
+        |v, _| {
+          *v += 5;
+          Ok(())
+        },
+        opt_l("mok1"),
+      )
+      .unwrap();
+    let mut v = 2;
+    let mrep = root.emit_mut_traced::<SlowMut>(&mut v);
+    assert!(mrep.has_errors());
+    assert_eq!(v, 7);
+    assert!(mrep.called[0].error.as_deref().is_some_and(|e| e.contains("emit_mut_traced boom")));
+  }
+
+  // 4. Co-registered wildcard slow path
+  {
+    let root = Context::new();
+    let wild_hits = cnt_new();
+    let wh = Arc::clone(&wild_hits);
+    let _w = root
+      .on_any_default(move |_| {
+        wh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })
+      .unwrap();
+    let _d1 = root.on_default::<SlowSync, _>(|_| panic!("wild sync boom")).unwrap();
+    let _m1 = root.on_mut_default::<SlowMut, _>(|_, _| panic!("wild mut boom")).unwrap();
+
+    let err = root.emit::<SlowSync>(&1).unwrap_err();
+    assert!(err.errors[0].contains("wild sync boom"));
+    let mut v = 0;
+    let merr = root.emit_mut::<SlowMut>(&mut v).unwrap_err();
+    assert!(merr.errors[0].contains("wild mut boom"));
+    assert_eq!(wild_hits.load(Ordering::SeqCst), 2);
+  }
+}
+
+#[tokio::test]
+async fn event_subscriptions_explicit_false_and_zero_override_defaults() {
+  cordis_core::event_key!(MergeSync => "test/merge-opt-sync", i32);
+  cordis_core::event_key!(MergeAsync => "test/merge-opt-async", AsyncMode, i32);
+
+  // Semantic PartialEq ignores explicit-override bitmask.
+  assert_eq!(EventOptions::default(), EventOptions::priority(0));
+  assert_eq!(EventOptions::default(), EventOptions::default().with_prepend(false).with_global(false).with_priority(0));
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let order = log_new::<&'static str>();
+
+  let o1 = Arc::clone(&order);
+  let o2 = Arc::clone(&order);
+  let o3 = Arc::clone(&order);
+  let o4 = Arc::clone(&order);
+  let o5 = Arc::clone(&order);
+  let o6 = Arc::clone(&order);
+
+  let _sub = child
+    .subscribe(move |reg: &mut EventSubscriptions<'_>| {
+      reg.with_defaults(EventOptions::prepend().with_global(true).with_priority(10));
+      // Inherits defaults: priority=10, global=true, prepend=true
+      reg.on_default::<MergeSync, _>(move |_| {
+        o1.lock().unwrap().push("inherited_first");
+        Ok(())
+      })?;
+      // Explicit prepend(false) appends after inherited_first at priority=10, still global=true
+      reg.on::<MergeSync, _>(
+        move |_| {
+          o2.lock().unwrap().push("append_at_10");
+          Ok(())
+        },
+        EventOptions::default().with_prepend(false).with_label("append-10"),
+      )?;
+      // Explicit priority(0) runs BEFORE priority=10, still inherits global=true
+      reg.on::<MergeSync, _>(
+        move |_| {
+          o3.lock().unwrap().push("explicit_prio_0");
+          Ok(())
+        },
+        EventOptions::priority(0).with_label("prio-0"),
+      )?;
+      // Explicit global(false) does NOT hear root emits, only child emits
+      reg.on::<MergeSync, _>(
+        move |_| {
+          o4.lock().unwrap().push("scoped_only");
+          Ok(())
+        },
+        EventOptions::default().with_global(false).with_label("scoped-only"),
+      )?;
+      // Async listener with explicit priority(0) and global(false)
+      reg.on_async::<MergeAsync, _, _>(
+        move |_| {
+          let o = Arc::clone(&o5);
+          async move {
+            o.lock().unwrap().push("async_scoped_0");
+            Ok(())
+          }
+        },
+        EventOptions::priority(0).with_global(false).with_label("async-scoped-0"),
+      )?;
+      reg.on_async_default::<MergeAsync, _, _>(move |_| {
+        let o = Arc::clone(&o6);
+        async move {
+          o.lock().unwrap().push("async_default_10");
+          Ok(())
+        }
+      })?;
+      Ok(())
+    })
+    .unwrap();
+
+  // Verify listener metadata
+  let infos = root.listeners_of::<MergeSync>();
+  let find = |lbl: &str| infos.iter().find(|i| i.label.as_deref() == Some(lbl)).unwrap();
+  assert_eq!(find("prio-0").priority, 0);
+  assert!(find("prio-0").global);
+  assert_eq!(find("scoped-only").priority, 10);
+  assert!(!find("scoped-only").global);
+  assert_eq!(find("append-10").priority, 10);
+  assert!(find("append-10").global);
+
+  // Emit on root: global listeners fire in priority/prepend order; scoped_only is skipped
+  root.emit::<MergeSync>(&1).unwrap();
+  assert_eq!(log_take(&order), vec!["explicit_prio_0", "inherited_first", "append_at_10"]);
+
+  // Emit on child: scoped_only also fires (prepended at priority=10 before inherited_first)
+  child.emit::<MergeSync>(&1).unwrap();
+  assert_eq!(log_take(&order), vec!["explicit_prio_0", "scoped_only", "inherited_first", "append_at_10"]);
+
+  // Async emit on root: only async_default_10 fires
+  root.emit_async::<MergeAsync>(Arc::new(1)).await.unwrap();
+  assert_eq!(log_take(&order), vec!["async_default_10"]);
+
+  // Async emit on child: async_scoped_0 (priority 0) runs before async_default_10 (priority 10)
+  child.emit_async::<MergeAsync>(Arc::new(1)).await.unwrap();
+  assert_eq!(log_take(&order), vec!["async_scoped_0", "async_default_10"]);
+}

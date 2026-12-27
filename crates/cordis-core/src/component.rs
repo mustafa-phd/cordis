@@ -126,34 +126,81 @@ pub struct Component {
   provide: Vec<String>,
   executor: ComponentExecutor,
 }
-macro_rules! fwd_inject {
-  (svc: $($m:ident),+) => { $(pub fn $m<S: Service>(mut self) -> Self { self.inject = self.inject.$m::<S>(); self })+ };
-  (meta: $($m:ident),+) => { $(pub fn $m<S: Service>(mut self, metadata: S::Metadata) -> Self { self.inject = self.inject.$m::<S>(metadata); self })+ };
-  (name: $($m:ident => $im:ident),+) => { $(pub fn $m(mut self, name: impl AsRef<str>) -> Self { self.inject = self.inject.$im(name); self })+ };
-  (get: $($m:ident -> $ret:ty => |$s:ident| $body:expr;)+) => { $(pub fn $m(&self) -> $ret { let $s = self; $body })+ };
-  (set: $($m:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) => |$s:ident| $body:expr;)+) => { $(pub fn $m$(<$($g)*>)?(mut self $(, $a: $t)*) -> Self { let $s = &mut self; $body; self })+ };
-  (ctor: $($vis:vis $m:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) => $body:expr;)+) => { $($vis fn $m$(<$($g)*>)?($($a: $t),*) -> Self { $body })+ };
-}
 impl Component {
-  fwd_inject! { ctor:
-    mk(executor: ComponentExecutor) => Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor };
-    pub from_executor(executor: ExecutorFn) => Self::mk(ComponentExecutor::Async(executor));
-    pub new[F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](f: F) => Self::mk(ComponentExecutor::Sync(Arc::new(move |ctx, _| f(ctx))));
-    pub new_async[F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static](f: F) => { let f = Arc::new(f); Self::from_executor(Arc::new(move |ctx, _| Box::pin(f(ctx)))) };
-    pub with_config[C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](f: F) => Self::mk(ComponentExecutor::Sync(Arc::new(move |ctx, cfg| f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?))));
-    pub with_config_async[C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync + 'static](f: F) => Self::from_executor(Arc::new(move |ctx, cfg| downcast_cfg::<C>(&ctx.fiber().name(), cfg).map_or_else(|e| Box::pin(ready(Err(e))) as BoxFuture<'static, _>, |t| f(ctx, t))));
-    pub from_plugin[P: Plugin](plugin: P) => { let (inject, provide, plugin) = (plugin.inject(), plugin.provide(), Arc::new(plugin)); Self::with_config_async::<P::Config, _>(move |ctx, cfg| plugin.apply_async(ctx, cfg)).with_name(P::NAME).with_inject(inject).with_provide(provide) };
+  fn mk(executor: ComponentExecutor) -> Self {
+    Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor }
   }
-  fwd_inject! { get: id -> u64 => |s| s.id; inject_deps -> &Inject => |s| &s.inject; provide_deps -> &[String] => |s| &s.provide; }
-  fwd_inject! { set:
-    with_name(name: impl Into<String>) => |s| s.name = Some(Arc::from(name.into()));
-    with_inject(inject: impl Into<Inject>) => |s| s.inject = inject.into();
-    with_provide[I: IntoIterator<Item = S>, S: Into<String>](provide: I) => |s| s.provide = provide.into_iter().map(Into::into).collect();
-    provide_service[S: Service]() => |s| _ = (!s.provide.iter().any(|p| p == S::NAME)).then(|| s.provide.push(S::NAME.to_owned()));
+  pub fn from_executor(executor: ExecutorFn) -> Self {
+    Self::mk(ComponentExecutor::Async(executor))
   }
-  fwd_inject!(svc: require, optional);
-  fwd_inject!(meta: require_meta, optional_meta);
-  fwd_inject!(name: require_name => with_name, optional_name => optional_name);
+  pub fn new<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
+    Self::mk(ComponentExecutor::Sync(Arc::new(move |ctx, _| f(ctx))))
+  }
+  pub fn new_async<F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static>(f: F) -> Self {
+    let f = Arc::new(f);
+    Self::from_executor(Arc::new(move |ctx, _| Box::pin(f(ctx))))
+  }
+  pub fn with_config<C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
+    Self::mk(ComponentExecutor::Sync(Arc::new(move |ctx, cfg| f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?))))
+  }
+  pub fn with_config_async<C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync + 'static>(f: F) -> Self {
+    Self::from_executor(Arc::new(move |ctx, cfg| downcast_cfg::<C>(&ctx.fiber().name(), cfg).map_or_else(|e| Box::pin(ready(Err(e))) as BoxFuture<'static, _>, |t| f(ctx, t))))
+  }
+  pub fn from_plugin<P: Plugin>(plugin: P) -> Self {
+    let (inject, provide, plugin) = (plugin.inject(), plugin.provide(), Arc::new(plugin));
+    Self::with_config_async::<P::Config, _>(move |ctx, cfg| plugin.apply_async(ctx, cfg)).with_name(P::NAME).with_inject(inject).with_provide(provide)
+  }
+  pub fn id(&self) -> u64 {
+    self.id
+  }
+  pub fn inject_deps(&self) -> &Inject {
+    &self.inject
+  }
+  pub fn provide_deps(&self) -> &[String] {
+    &self.provide
+  }
+  pub fn with_name(mut self, name: impl Into<String>) -> Self {
+    self.name = Some(Arc::from(name.into()));
+    self
+  }
+  pub fn with_inject(mut self, inject: impl Into<Inject>) -> Self {
+    self.inject = inject.into();
+    self
+  }
+  pub fn with_provide<I: IntoIterator<Item = S>, S: Into<String>>(mut self, provide: I) -> Self {
+    self.provide = provide.into_iter().map(Into::into).collect();
+    self
+  }
+  pub fn provide_service<S: Service>(mut self) -> Self {
+    if !self.provide.iter().any(|p| p == S::NAME) {
+      self.provide.push(S::NAME.to_owned());
+    }
+    self
+  }
+  pub fn require<S: Service>(mut self) -> Self {
+    self.inject = self.inject.require::<S>();
+    self
+  }
+  pub fn optional<S: Service>(mut self) -> Self {
+    self.inject = self.inject.optional::<S>();
+    self
+  }
+  pub fn require_meta<S: Service>(mut self, metadata: S::Metadata) -> Self {
+    self.inject = self.inject.require_meta::<S>(metadata);
+    self
+  }
+  pub fn optional_meta<S: Service>(mut self, metadata: S::Metadata) -> Self {
+    self.inject = self.inject.optional_meta::<S>(metadata);
+    self
+  }
+  pub fn require_name(mut self, name: impl AsRef<str>) -> Self {
+    self.inject = self.inject.with_name(name);
+    self
+  }
+  pub fn optional_name(mut self, name: impl AsRef<str>) -> Self {
+    self.inject = self.inject.optional_name(name);
+    self
+  }
 }
 
 pub(super) struct ComponentRuntime {
@@ -164,6 +211,9 @@ pub(super) struct ComponentRuntime {
   fibers: Mutex<Vec<(u64, Fiber)>>,
 }
 impl ComponentRuntime {
+  pub(super) fn is_empty(&self) -> bool {
+    lock(&self.fibers).is_empty()
+  }
   fn fibers(&self) -> Vec<Fiber> {
     lock(&self.fibers).iter().map(|(_, f)| f.clone()).collect()
   }
@@ -173,7 +223,10 @@ impl ComponentRuntime {
   }
   pub(super) fn remove_fiber(&self, fiber_id: u64) -> bool {
     let mut fs = lock(&self.fibers);
-    (fs.iter().position(|(id, _)| *id == fiber_id).map(|p| fs.remove(p)), fs.is_empty()).1
+    if let Some(p) = fs.iter().position(|(id, _)| *id == fiber_id) {
+      fs.remove(p);
+    }
+    fs.is_empty()
   }
 }
 
@@ -214,7 +267,7 @@ impl ComponentRegistryInner {
   }
   pub(super) fn prune_runtime_if_empty(&self, id: u64, expected: Option<&Arc<ComponentRuntime>>) {
     let mut rts = write(&self.runtimes);
-    if !rts.get(&id).is_some_and(|cur| expected.is_none_or(|e| Arc::ptr_eq(cur, e)) && lock(&cur.fibers).is_empty()) {
+    if !rts.get(&id).is_some_and(|cur| expected.is_none_or(|e| Arc::ptr_eq(cur, e)) && cur.is_empty()) {
       return;
     }
     let old_rt = rts.remove(&id);
@@ -229,19 +282,27 @@ impl ComponentRegistryInner {
   }
 }
 
-macro_rules! ctx_comp_fwd {
-  ($($m:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) -> $ret:ty $(where [$($w:tt)*])? => |$s:ident| $body:expr;)+) => {
-    $(pub fn $m$(<$($g)*>)?(&self $(, $a: $t)*) -> $ret $(where $($w)*)? { let $s = self; $body })+
-  };
-}
 impl Context {
-  ctx_comp_fwd! {
-    use_component(component: Component) -> Result<Fiber, CoreError> => |s| s.use_component_with(component, unit_arc(), FiberOptions::default());
-    replace(old: &Component, new_comp: Component) -> Vec<Fiber> => |s| s.try_replace(old, new_comp).unwrap_or_default();
-    plugin[P: Plugin](plugin: P) -> Result<Fiber, CoreError> where [P::Config: Default] => |s| s.plugin_with_options(plugin, P::Config::default(), FiberOptions::default());
-    plugin_with[P: Plugin](plugin: P, config: P::Config) -> Result<Fiber, CoreError> => |s| s.plugin_with_options(plugin, config, FiberOptions::default());
-    plugin_with_options[P: Plugin](plugin: P, config: P::Config, options: FiberOptions) -> Result<Fiber, CoreError> => |s| s.use_component_with(Component::from_plugin(plugin), into_any_arc(config), options);
-    inject[F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](deps: impl Into<Inject>, cb: F) -> Result<Fiber, CoreError> => |s| s.use_component(Component::new(cb).with_inject(deps));
+  pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> {
+    self.use_component_with(component, unit_arc(), FiberOptions::default())
+  }
+  pub fn replace(&self, old: &Component, new_comp: Component) -> Vec<Fiber> {
+    self.try_replace(old, new_comp).unwrap_or_default()
+  }
+  pub fn plugin<P: Plugin>(&self, plugin: P) -> Result<Fiber, CoreError>
+  where
+    P::Config: Default,
+  {
+    self.plugin_with_options(plugin, P::Config::default(), FiberOptions::default())
+  }
+  pub fn plugin_with<P: Plugin>(&self, plugin: P, config: P::Config) -> Result<Fiber, CoreError> {
+    self.plugin_with_options(plugin, config, FiberOptions::default())
+  }
+  pub fn plugin_with_options<P: Plugin>(&self, plugin: P, config: P::Config, options: FiberOptions) -> Result<Fiber, CoreError> {
+    self.use_component_with(Component::from_plugin(plugin), into_any_arc(config), options)
+  }
+  pub fn inject<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(&self, deps: impl Into<Inject>, cb: F) -> Result<Fiber, CoreError> {
+    self.use_component(Component::new(cb).with_inject(deps))
   }
   pub fn try_replace(&self, old: &Component, new_comp: Component) -> Result<Vec<Fiber>, CoreError> {
     let comps = &self.inner.root.components;
@@ -305,8 +366,12 @@ impl Context {
     };
     let (updated, new_inject) = (old_rt.fibers(), Arc::new(new_comp.inject));
     updated.iter().for_each(|f| f.replace_runtime(Arc::clone(&new_rt), Arc::clone(&new_inject)));
-    (!same_id && lock(&old_rt.fibers).is_empty()).then(|| comps.prune_runtime_if_empty(old_rt.id, Some(&old_rt)));
-    lock(&new_rt.fibers).is_empty().then(|| comps.prune_runtime_if_empty(new_rt.id, Some(&new_rt)));
+    if !same_id && old_rt.is_empty() {
+      comps.prune_runtime_if_empty(old_rt.id, Some(&old_rt));
+    }
+    if new_rt.is_empty() {
+      comps.prune_runtime_if_empty(new_rt.id, Some(&new_rt));
+    }
     Ok(updated)
   }
   pub fn use_component_with(&self, component: Component, config: AnyArc, options: FiberOptions) -> Result<Fiber, CoreError> {
