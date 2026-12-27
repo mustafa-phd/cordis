@@ -2,7 +2,6 @@ use crate::{
   error::SsrError,
   http::{is_html_limited_bot, is_valid_http_field_value, is_valid_http_token},
 };
-#[cfg(not(target_arch = "wasm32"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cordis_integrity::InlineMap;
 use std::{
@@ -511,6 +510,27 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
   Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
+/// Generates a fresh 128-bit per-request CSP nonce on `wasm32` targets encoded as URL-safe base64 without padding.
+///
+/// Uses `std::collections::hash_map::RandomState` (which draws from WASI randomness on `wasm32-wasip2`/`wasm32-wasip1`)
+/// combined with a monotonic counter so sequential requests never collide. Callers needing a custom host CSPRNG
+/// can override this via [`RenderOptions::with_nonce_generator`].
+#[cfg(target_arch = "wasm32")]
+pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
+  use std::collections::hash_map::RandomState;
+  use std::hash::BuildHasher;
+  use std::sync::atomic::AtomicU64;
+
+  static COUNTER: AtomicU64 = AtomicU64::new(1);
+  let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+  let mut bytes = [0u8; 16];
+  let hi = RandomState::new().hash_one((seq, 0u8));
+  let lo = RandomState::new().hash_one((seq, 1u8));
+  bytes[..8].copy_from_slice(&hi.to_le_bytes());
+  bytes[8..].copy_from_slice(&lo.to_le_bytes());
+  Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
 #[inline]
 pub(crate) fn is_valid_csp_nonce(nonce: &str) -> bool {
   let b = nonce.as_bytes();
@@ -530,11 +550,13 @@ pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> 
 pub(crate) type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
 pub(crate) type ErrorObserver = Arc<dyn Fn(&SsrError) + Send + Sync>;
 pub(crate) type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type NonceGenerator = Arc<dyn Fn() -> Result<String, SsrError> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RenderOptions {
   pub nonce: Option<String>,
   pub nonce_policy: NoncePolicy,
+  pub nonce_generator: Option<NonceGenerator>,
   pub error_mode: ErrorMode,
   pub streaming_mode: StreamingMode,
   pub boundary_timeout: Option<Duration>,
@@ -559,6 +581,7 @@ impl fmt::Debug for RenderOptions {
     f.debug_struct("RenderOptions")
       .field("nonce", &self.nonce)
       .field("nonce_policy", &self.nonce_policy)
+      .field("nonce_generator", &self.nonce_generator.as_ref().map(|_| "<fn>"))
       .field("error_mode", &self.error_mode)
       .field("streaming_mode", &self.streaming_mode)
       .field("boundary_timeout", &self.boundary_timeout)
@@ -585,6 +608,7 @@ impl Default for RenderOptions {
     Self {
       nonce: None,
       nonce_policy: NoncePolicy::PerRequest,
+      nonce_generator: None,
       error_mode: ErrorMode::Fallback,
       streaming_mode: StreamingMode::OutOfOrder,
       boundary_timeout: Some(DEFAULT_BOUNDARY_TIMEOUT),
@@ -625,6 +649,7 @@ impl RenderOptions {
   opt_setters!(
     with_nonce(nonce: impl Into<String> => Some(nonce.into())),
     with_nonce_policy(nonce_policy: NoncePolicy => nonce_policy),
+    with_nonce_generator(nonce_generator: impl Fn() -> Result<String, SsrError> + Send + Sync + 'static => Some(Arc::new(nonce_generator))),
     with_error_mode(error_mode: ErrorMode => error_mode),
     with_streaming_mode(streaming_mode: StreamingMode => streaming_mode),
     with_boundary_timeout(boundary_timeout: Option<Duration> => boundary_timeout),
@@ -696,14 +721,10 @@ impl RenderOptions {
     Ok(copy)
   }
   pub fn try_for_request(&self) -> Result<Self, SsrError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.try_for_request_with(try_generate_csp_nonce)
+    if let Some(generator) = &self.nonce_generator {
+      return self.try_for_request_with(|| generator());
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.try_for_request_with(|| Err(SsrError::Deferred("wasm32 has no OS CSPRNG; supply a nonce generator via try_for_request_with or set NoncePolicy::Disabled".into())))
-    }
+    self.try_for_request_with(try_generate_csp_nonce)
   }
   pub fn for_request(&self) -> Self {
     self.try_for_request().unwrap_or_else(|_| {

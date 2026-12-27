@@ -28,7 +28,6 @@ use std::{
 };
 
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
-const CLOSING_TAIL: &str = "</body></html>";
 const SWAP_RUNTIME_BODY: &str = include_str!("swap_runtime.js");
 const ISLAND_RUNTIME_BODY: &str = include_str!("island_runtime.js");
 const REC_WALK_DEPTH: usize = 64;
@@ -1435,15 +1434,129 @@ fn synthesize_bootstrap_links_with(scripts: &[String], modules: &[String], seen:
   }
 }
 
+fn strip_closing_tag_suffix(b: &[u8], tag: &[u8]) -> Option<usize> {
+  let mut i = b.len();
+  while i > 0 && b[i - 1].is_ascii_whitespace() {
+    i -= 1;
+  }
+  if i == 0 || b[i - 1] != b'>' {
+    return None;
+  }
+  i -= 1;
+  while i > 0 && b[i - 1].is_ascii_whitespace() {
+    i -= 1;
+  }
+  let start = i.checked_sub(tag.len() + 2)?;
+  (b[start] == b'<' && b[start + 1] == b'/' && b[start + 2..i].eq_ignore_ascii_case(tag)).then_some(start)
+}
+
+fn find_closing_tail_start(s: &str) -> Option<usize> {
+  let b = s.as_bytes();
+  let html_start = strip_closing_tag_suffix(b, b"html")?;
+  strip_closing_tag_suffix(&b[..html_start], b"body")
+}
+
+struct RevChunksCursor<'a> {
+  chunks: &'a [String],
+  chunk: usize,
+  offset: usize,
+}
+
+impl<'a> RevChunksCursor<'a> {
+  fn new(chunks: &'a [String]) -> Option<Self> {
+    let last = chunks.len().checked_sub(1)?;
+    Some(Self { chunks, chunk: last, offset: chunks[last].len() })
+  }
+  fn prev_byte(&mut self) -> Option<u8> {
+    while self.offset == 0 {
+      if self.chunk == 0 {
+        return None;
+      }
+      self.chunk -= 1;
+      self.offset = self.chunks[self.chunk].len();
+    }
+    self.offset -= 1;
+    Some(self.chunks[self.chunk].as_bytes()[self.offset])
+  }
+  fn peek_byte(&self) -> Option<u8> {
+    let (mut c, mut o) = (self.chunk, self.offset);
+    while o == 0 {
+      if c == 0 {
+        return None;
+      }
+      c -= 1;
+      o = self.chunks[c].len();
+    }
+    Some(self.chunks[c].as_bytes()[o - 1])
+  }
+  fn skip_ws(&mut self) {
+    while self.peek_byte().is_some_and(|b| b.is_ascii_whitespace()) {
+      let _ = self.prev_byte();
+    }
+  }
+  fn match_closing_tag(&mut self, tag: &[u8]) -> bool {
+    self.skip_ws();
+    if self.prev_byte() != Some(b'>') {
+      return false;
+    }
+    self.skip_ws();
+    for &expected in tag.iter().rev() {
+      let Some(actual) = self.prev_byte() else { return false };
+      if !actual.eq_ignore_ascii_case(&expected) {
+        return false;
+      }
+    }
+    self.prev_byte() == Some(b'/') && self.prev_byte() == Some(b'<')
+  }
+}
+
+fn split_closing_tail_from_chunks(chunks: &mut Vec<String>, total: &mut usize) -> Option<String> {
+  if let Some(last) = chunks.last_mut()
+    && let Some(idx) = find_closing_tail_start(last)
+  {
+    let tail = last.split_off(idx);
+    *total = total.saturating_sub(tail.len());
+    return Some(tail);
+  }
+  let (chunk_idx, byte_off) = {
+    let mut cur = RevChunksCursor::new(chunks)?;
+    if !cur.match_closing_tag(b"html") || !cur.match_closing_tag(b"body") {
+      return None;
+    }
+    (cur.chunk, cur.offset)
+  };
+  let tail_len = (chunks[chunk_idx].len() - byte_off) + chunks[chunk_idx + 1..].iter().map(String::len).sum::<usize>();
+  let mut tail = String::with_capacity(tail_len);
+  tail.push_str(&chunks[chunk_idx][byte_off..]);
+  chunks[chunk_idx].truncate(byte_off);
+  for c in chunks.drain(chunk_idx + 1..) {
+    tail.push_str(&c);
+  }
+  if chunks[chunk_idx].is_empty() {
+    chunks.pop();
+  }
+  *total = total.saturating_sub(tail.len());
+  Some(tail)
+}
+
 fn maybe_append_tail_scripts(html: &mut String, has_island: bool, scripts: &[String], modules: &[String], nonce: Option<&str>, policy: NoncePolicy) -> Result<(), SsrError> {
   let has_bootstrap = !scripts.is_empty() || !modules.is_empty();
   if !has_island && !has_bootstrap {
     return Ok(());
   }
   let nonce = require_script_nonce(nonce, policy)?;
-  let tail = html.ends_with(CLOSING_TAIL);
-  if tail {
-    html.truncate(html.len() - CLOSING_TAIL.len());
+  let mut tail_buf = [0u8; 64];
+  let mut tail_len = 0usize;
+  let mut tail_owned: Option<String> = None;
+  if let Some(idx) = find_closing_tail_start(html) {
+    let len = html.len() - idx;
+    if len <= tail_buf.len() {
+      tail_buf[..len].copy_from_slice(&html.as_bytes()[idx..]);
+      tail_len = len;
+      html.truncate(idx);
+    } else {
+      tail_owned = Some(html.split_off(idx));
+    }
   }
   if has_island {
     write_script(html, nonce, ISLAND_RUNTIME_BODY);
@@ -1451,8 +1564,12 @@ fn maybe_append_tail_scripts(html: &mut String, has_island: bool, scripts: &[Str
   if has_bootstrap {
     write_bootstrap_scripts(html, nonce, scripts, modules);
   }
-  if tail {
-    html.push_str(CLOSING_TAIL);
+  if let Some(tail) = tail_owned {
+    html.push_str(&tail);
+  } else if tail_len > 0
+    && let Ok(tail) = std::str::from_utf8(&tail_buf[..tail_len])
+  {
+    html.push_str(tail);
   }
   Ok(())
 }
@@ -2299,13 +2416,8 @@ impl StreamEngine {
     let mut open = String::with_capacity(nonce.map_or(8, |n| n.len() + 18));
     write_script_open(&mut open, nonce);
     let tail = match &mut body {
-      BodyOutput::Single(s) => s.ends_with(CLOSING_TAIL).then(|| s.split_off(s.len() - CLOSING_TAIL.len())),
-      BodyOutput::Chunks(chunks, total) => chunks.last_mut().and_then(|last| {
-        last.ends_with(CLOSING_TAIL).then(|| {
-          *total = total.saturating_sub(CLOSING_TAIL.len());
-          last.split_off(last.len() - CLOSING_TAIL.len())
-        })
-      }),
+      BodyOutput::Single(s) => find_closing_tail_start(s).map(|idx| s.split_off(idx)),
+      BodyOutput::Chunks(chunks, total) => split_closing_tail_from_chunks(chunks, total),
     };
     let extra = open.len()
       + SWAP_RUNTIME_BODY.len()

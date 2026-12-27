@@ -127,7 +127,7 @@ pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut SmallSt
 }
 
 #[inline]
-pub(crate) fn with_ascii_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+fn with_ascii_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
   if !s.bytes().any(|b| b.is_ascii_uppercase()) {
     return f(s);
   }
@@ -145,7 +145,7 @@ pub(crate) fn with_ascii_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
 }
 
 #[inline]
-pub(crate) fn map_get_ascii_ci<'a, K: Borrow<str> + Eq + Hash, V>(map: &'a InlineMap<K, V>, name: &str) -> Option<&'a V> {
+fn map_get_ascii_ci<'a, K: Borrow<str> + Eq + Hash, V>(map: &'a InlineMap<K, V>, name: &str) -> Option<&'a V> {
   with_ascii_lowercase(name, |low| map.get(low))
 }
 
