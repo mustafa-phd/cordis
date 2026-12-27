@@ -284,27 +284,6 @@ fn write_charged(min_len: usize, precharged: usize, quote: bool, budget: &mut Vm
   Ok(())
 }
 
-const SRCSET_FLAGS: [u8; 256] = {
-  let mut t = [0u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let c = i as u8;
-    let mut f = 0u8;
-    if c <= 0x20 || c == 0x7f || c == b',' {
-      f |= 1;
-    }
-    if c < 0x20 || c == 0x7f || c == b'(' {
-      f |= 2;
-    }
-    if matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'') {
-      f |= 4;
-    }
-    t[i] = f;
-    i += 1;
-  }
-  t
-};
-
 #[inline]
 fn write_escaped_fast(s: &str, quote: bool, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, buf: &mut String, escape_fn: impl FnOnce(&str, &mut String)) -> Result<(), TemplateError> {
   if !quote && s.is_empty() {
@@ -327,80 +306,13 @@ fn write_escaped_fast(s: &str, quote: bool, precharged: usize, budget: &mut VmBu
   write_charged(min_len, precharged, quote, budget, sp, buf, |b| escape_fn(s, b))
 }
 
-#[inline]
-fn try_write_fast_http_srcset(s: &str, buf: &mut String) -> bool {
-  let (b, mut i, mut esc) = (s.as_bytes(), 0usize, 0u8);
-  while i < b.len() {
-    while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
-      i += 1;
-    }
-    if i >= b.len() {
-      break;
-    }
-    if b[i..].starts_with(b"https://") {
-      i += 8;
-    } else if b[i..].starts_with(b"http://") {
-      i += 7;
-    } else {
-      return false;
-    }
-    let mut url_flags = 0u8;
-    while i < b.len() && !b[i].is_ascii_whitespace() {
-      url_flags |= SRCSET_FLAGS[b[i] as usize];
-      i += 1;
-    }
-    if url_flags & 1 != 0 {
-      return false;
-    }
-    let mut desc_flags = 0u8;
-    while i < b.len() && b[i] != b',' {
-      desc_flags |= SRCSET_FLAGS[b[i] as usize];
-      i += 1;
-    }
-    if desc_flags & 2 != 0 {
-      return false;
-    }
-    esc |= (url_flags | desc_flags) & 4;
-    i += usize::from(i < b.len() && b[i] == b',');
-  }
-  if esc != 0 {
-    write_escaped_attr(s, buf);
-  } else {
-    buf.push_str(s);
-  }
-  true
-}
-
 fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, buf: &mut String) -> Result<(), TemplateError> {
   if s.is_empty() {
     return Ok(());
   }
   budget.charge_str_fuel(s.len(), sp)?;
-  let b = s.as_bytes();
-  let is_http = b.starts_with(b"https://") || b.starts_with(b"http://");
-  if kind == SanitizedAttrKind::Url && is_http && !b.last().is_some_and(u8::is_ascii_whitespace) {
+  if kind == SanitizedAttrKind::Url && (s.starts_with("https://") || s.starts_with("http://")) && !s.as_bytes().last().is_some_and(u8::is_ascii_whitespace) {
     return write_escaped_fast(s, false, precharged, budget, sp, buf, write_escaped_attr);
-  }
-  if kind == SanitizedAttrKind::Srcset && is_http {
-    if precharged == 0 && s.len().saturating_mul(6) <= budget.remaining_alloc() {
-      let before = buf.len();
-      if try_write_fast_http_srcset(s, buf) {
-        budget.sub_alloc_sat(buf.len() - before);
-        return Ok(());
-      }
-    } else {
-      if s.len() > precharged && s.len() - precharged > budget.remaining_alloc() {
-        return budget.charge_alloc(s.len() - precharged, sp);
-      }
-      let before = buf.len();
-      if try_write_fast_http_srcset(s, buf) {
-        if let Err(e) = budget.charge_extra(buf.len() - before, precharged, sp) {
-          buf.truncate(before);
-          return Err(e);
-        }
-        return Ok(());
-      }
-    }
   }
   let mut credit = precharged;
   let before = buf.len();
@@ -482,40 +394,19 @@ fn write_guarded_i64(pq: &str, quote: char, n: i64, budget: &mut VmBudget, sp: S
   push_guarded_raw(pq, quote, s, budget, sp, buf)
 }
 
-const GUARDED_ID_FLAGS: [u8; 256] = {
-  let mut t = [0u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let c = i as u8;
-    let mut f = 0u8;
-    if !c.is_ascii_alphabetic() && c != b'_' {
-      f |= 1;
-    }
-    if matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'') {
-      f |= 2;
-    }
-    t[i] = f;
-    i += 1;
-  }
-  t
-};
-
 #[inline]
 fn write_guarded_str(pq: &str, quote: char, s: &str, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, buf: &mut String) -> Result<(), TemplateError> {
   budget.charge_str_fuel(s.len(), sp)?;
-  let b = s.as_bytes();
-  if precharged == 0
-    && let (Some(&first), Some(&last)) = (b.first(), b.last())
-    && (0x21..=0x7E).contains(&first)
-    && (0x21..=0x7E).contains(&last)
-    && !matches!(first, b'c' | b'C' | b'$')
-  {
-    let flags = b.iter().fold(0u8, |acc, &c| acc | GUARDED_ID_FLAGS[c as usize]);
-    if flags == 1 {
-      return push_guarded_raw(pq, quote, s, budget, sp, buf);
-    }
-  }
   if !is_blocked_fragment_id(s) {
+    let max_out = pq.len().saturating_add(s.len().saturating_mul(6)).saturating_add(quote.len_utf8());
+    if precharged == 0 && max_out <= budget.remaining_alloc() {
+      let before = buf.len();
+      buf.push_str(pq);
+      write_escaped_attr(s, buf);
+      buf.push(quote);
+      budget.sub_alloc_sat(buf.len() - before);
+      return Ok(());
+    }
     let min_len = pq.len().saturating_add(s.len()).saturating_add(quote.len_utf8());
     write_charged(min_len, precharged, false, budget, sp, buf, |b| {
       b.push_str(pq);
