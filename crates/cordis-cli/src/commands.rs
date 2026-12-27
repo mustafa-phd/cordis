@@ -510,8 +510,25 @@ fn run_doctor_pass(
         if !name.starts_with("@cordisjs/") {
           validate_wasm_decl_entry(name, decl, |_, msg| checks.push(dcheck(&format!("manifest:{name}"), Fail, msg)));
           is_wasm_path(name).then(|| wasm_paths.push((id.map(String::from), String::from(name))));
-        } else if let Err((_, msg)) = crate::include::parse_decl_intercepts(decl) {
-          checks.push(dcheck(&format!("manifest:{name}"), Fail, msg));
+        } else {
+          if let Err(e) = validate_builtin_service_config(name, decl.get("config").unwrap_or(&ConfigValue::Null)) {
+            let check_name = format!("service:{name}");
+            if let Some(cap) = builtin_service_feature(name).filter(|c| !c.enabled) {
+              checks.push(dcheck_with_fix(
+                &check_name,
+                Fail,
+                format!("{name}: {e}"),
+                Some(format!("Rebuild cordis-cli with `--features {}` or `--features full-services`", cap.feature)),
+                Some(format!("cargo build -p cordis-cli --features {}", cap.feature)),
+                false,
+              ));
+            } else {
+              checks.push(dcheck(&check_name, Fail, format!("{name}: {e}")));
+            }
+          }
+          if let Err((_, msg)) = crate::include::parse_decl_intercepts(decl) {
+            checks.push(dcheck(&format!("manifest:{name}"), Fail, msg));
+          }
         }
       }
       resolved_value = Some(val);

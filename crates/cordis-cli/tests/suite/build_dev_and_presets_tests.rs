@@ -1292,3 +1292,80 @@ async fn dev_config_reload_refreshes_live_wasm_trust_store_on_sign_key_rotation(
   let _ = shut_tx.send(());
   assert!(rotated && tokio::time::timeout(Duration::from_secs(10), dev_handle).await.unwrap().unwrap().unwrap() == 0);
 }
+
+#[test]
+fn dev_watch_debouncer_accepts_single_plugin_plus_config_reload_without_overflow() {
+  use cordis_cli::{DevWatchEvent, WatchDebouncer, dev_watch_max_pending};
+  let mut deb = WatchDebouncer::with_limits(Duration::from_millis(20), Duration::from_millis(80), dev_watch_max_pending(1));
+  let t0 = std::time::Instant::now();
+  deb.push(DevWatchEvent::Plugin("only-plug".into()), t0);
+  deb.push(DevWatchEvent::ConfigReload, t0);
+  assert!(!deb.is_overflowed());
+  let batch = deb.drain_ready(t0 + Duration::from_millis(25)).expect("expected debounced batch");
+  assert!(!batch.overflowed && batch.items.contains(&DevWatchEvent::Plugin("only-plug".into())) && batch.items.contains(&DevWatchEvent::ConfigReload));
+}
+
+#[test]
+fn dev_cli_validates_open_early_and_supports_bare_host_and_strict_port() {
+  let parse = |args: &[&str]| parse_args(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), WorkerConfig::default());
+  for bad in ["--open=/a b", "--open=\\admin", "--open=:evil", "--open=foo\nbar"] {
+    let err = parse(&["dev", bad]).unwrap_err();
+    assert!(matches!(err, cordis_cli::CliError::Syntax(_)), "expected syntax error for {bad}, got {err:?}");
+  }
+  let CliAction::Dev(bare_host) = parse(&["dev", "--host"]).unwrap() else { panic!("expected dev") };
+  assert!(bare_host.config.config_overrides.contains(&("server.host".into(), "0.0.0.0".into())));
+  assert!(!bare_host.strict_port);
+
+  let CliAction::Dev(with_cfg) = parse(&["dev", "--host", "custom.yml", "--strict-port"]).unwrap() else { panic!("expected dev") };
+  assert_eq!(with_cfg.config.path, "custom.yml");
+  assert!(with_cfg.config.config_overrides.contains(&("server.host".into(), "0.0.0.0".into())));
+  assert!(with_cfg.strict_port);
+
+  let CliAction::Dev(explicit_host) = parse(&["dev", "--host", "127.0.0.1"]).unwrap() else { panic!("expected dev") };
+  assert!(explicit_host.config.config_overrides.contains(&("server.host".into(), "127.0.0.1".into())));
+
+  let CliAction::Dev(inline_host) = parse(&["dev", "--host=::1"]).unwrap() else { panic!("expected dev") };
+  assert!(inline_host.config.config_overrides.contains(&("server.host".into(), "::1".into())));
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn dev_server_url_discovers_nested_group_and_skips_disabled() {
+  let tree = cordis_cli::parse_yaml(
+    "- id: disabled-grp\n  name: \"@cordisjs/group\"\n  disabled: true\n  config:\n    - id: s1\n      name: \"@cordisjs/server\"\n      config:\n        host: disabled.local\n- id: active-grp\n  name: \"@cordisjs/group\"\n  config:\n    - id: s-off\n      name: \"@cordisjs/server\"\n      disabled: true\n      config:\n        host: off.local\n    - id: s-on\n      name: \"@cordisjs/server\"\n      config:\n        host: 0.0.0.0\n        tls:\n          cert: a.pem\n          key: a.key\n",
+  )
+  .value;
+  let items = tree.as_array().unwrap();
+  assert_eq!(cordis_cli::resolve_dev_server_url_from_tree(items, 8443), "https://127.0.0.1:8443");
+}
+
+#[cfg(feature = "hmr")]
+#[tokio::test]
+async fn hmr_and_server_port_fallback_and_strict_port_behavior() {
+  let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let busy_port = blocker.local_addr().unwrap().port();
+  let ctx = cordis_core::Context::new();
+  let loader = cordis_package_wasm::WasmPluginLoader::new(cordis_package_wasm::WasmResourceLimits::default()).unwrap();
+  let hmr = cordis_cli::WasmHmr::with_defaults(ctx, loader);
+  let ctrl_strict = cordis_cli::HmrHttpControl::try_new(hmr.clone()).unwrap();
+  assert!(cordis_cli::HmrServerHandle::start_with_port_fallback(busy_port, true, ctrl_strict).await.is_err());
+  let ctrl_fallback = cordis_cli::HmrHttpControl::try_new(hmr.clone()).unwrap();
+  let srv = cordis_cli::HmrServerHandle::start_with_port_fallback(busy_port, false, ctrl_fallback).await.unwrap();
+  assert_ne!(srv.addr().port(), busy_port);
+  srv.shutdown().await;
+  hmr.dispose();
+
+  #[cfg(feature = "server")]
+  {
+    let dir = TestProject::new("dev-port-fallback").with_config(format!("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {busy_port}\n"));
+    let cfg = WorkerConfig { path: ps(dir.cfg_path()), base_url: Some(ps(dir.path())), env: no_env_opts(), ..Default::default() };
+    let log_svc = cordis_cli::build_logger(&cfg).unwrap();
+    let strict_res = cordis_cli::NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { port_fallback: Some(false), ..Default::default() }).await;
+    assert!(strict_res.is_err(), "strict port should fail when port {busy_port} is occupied");
+    let rt = cordis_cli::NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { port_fallback: Some(true), ..Default::default() }).await.unwrap();
+    let bound_port = rt.ctx().get_named::<cordis_server::Server>("std:server").unwrap().port();
+    assert_ne!(bound_port, busy_port);
+    rt.shutdown().await;
+  }
+  drop(blocker);
+}

@@ -58,6 +58,7 @@ pub const EXIT_CODE_FATAL: i32 = 52;
 pub const DEFAULT_CONFIG_PATH: &str = "./cordis.yml";
 pub const DEFAULT_DEV_DEBOUNCE_MS: u64 = 150;
 pub const DEFAULT_DEV_HMR_PORT: u16 = 0;
+pub const DEFAULT_DEV_PORT_FALLBACK_RANGE: u16 = 100;
 pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
 pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
 pub const MAX_INTERPOLATION_DEPTH: usize = 64;

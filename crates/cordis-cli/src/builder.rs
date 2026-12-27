@@ -69,13 +69,16 @@ fn resolve_cargo_target_root(spec: &ResolvedPluginBuild, env_map: Option<&BTreeM
   let raw = if spec.uses_preset_build { host() } else { env_map.and_then(|m| m.get("CARGO_TARGET_DIR")).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(host) };
   raw.map(|p| resolve_relative_path(&spec.source_dir, p)).unwrap_or_else(|| spec.source_dir.join("target"))
 }
-fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<serde_json::Value, String> {
+fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<ConfigValue, String> {
   let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
   let mut cmd = std::process::Command::new(cargo);
   cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"]).arg(manifest_path);
   let (status, out_bytes, err_bytes) = run_command_bounded_sync(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CMD_OUTPUT_BYTES * 4).map_err(|e| e.to_string())?;
   ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
-  serde_json::from_slice(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))
+  let text = std::str::from_utf8(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))?;
+  let doc = crate::yaml::parse_yaml_with_node_limit(text, MAX_CARGO_METADATA_NODES);
+  ensure(doc.errors.is_empty(), || format!("parse cargo metadata JSON: {}", crate::yaml::format_yaml_errors("cargo metadata", &doc.errors)))?;
+  Ok(doc.value)
 }
 pub(crate) fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> BuildResult<WatchFilter> {
   let m = (!watch_ignore.is_empty()).then(|| GlobMatcher::try_new(watch_ignore).map_err(|e| bctx("invalid watch_ignore glob", e))).transpose()?;
@@ -231,9 +234,12 @@ fn resolve_cli_sign_key_path(p: &str) -> PathBuf {
 fn preset_build_host_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
   PRESET_BUILD_HOST_ENV_ALLOWLIST.iter().filter_map(|&k| std::env::var_os(k).filter(|v| k != "CARGO_TARGET_DIR" || !v.is_empty()).map(|v| (k, v)))
 }
-fn wasm_filename_from_pkg(pkg: &serde_json::Value) -> Option<String> {
-  let tgt = pkg["targets"].as_array().and_then(|ts| ts.iter().find(|t| t["kind"].as_array().is_some_and(|ks| ks.iter().any(|k| matches!(k.as_str(), Some("cdylib" | "lib"))))));
-  let n = tgt.and_then(|t| t["name"].as_str()).or_else(|| pkg["name"].as_str())?.trim();
+fn wasm_filename_from_pkg(pkg: &ConfigValue) -> Option<String> {
+  let tgt = pkg
+    .get("targets")
+    .and_then(ConfigValue::as_array)
+    .and_then(|ts| ts.iter().find(|t| t.get("kind").and_then(ConfigValue::as_array).is_some_and(|ks| ks.iter().any(|k| matches!(k.as_str(), Some("cdylib" | "lib"))))));
+  let n = tgt.and_then(|t| t.get("name").and_then(ConfigValue::as_str)).or_else(|| pkg.get("name").and_then(ConfigValue::as_str))?.trim();
   (!n.is_empty()).then(|| format!("{}.wasm", n.replace('-', "_")))
 }
 fn allowed_watch_rel(rel_path: &str, extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> Option<String> {
@@ -456,27 +462,34 @@ pub(crate) fn check_plugin_build_toolchains(
     }
   }
 }
-fn run_safe_tool(bin: &Path, args: &[&str], penv: &BTreeMap<String, String>) -> std::io::Result<std::process::Output> {
-  std::process::Command::new(bin).args(args).env_clear().envs(penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k))).output()
+const DOCTOR_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+const DOCTOR_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+fn run_safe_tool(bin: &Path, args: &[&str], penv: &BTreeMap<String, String>, timeout: Duration) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+  let mut cmd = std::process::Command::new(bin);
+  cmd.args(args).env_clear().envs(penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k)));
+  let prog = bin.to_string_lossy();
+  run_command_bounded_sync(&mut cmd, &prog, timeout, MAX_CMD_OUTPUT_BYTES)
 }
 pub(crate) fn install_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
   let valid = validate_wasm_build_target(target)?;
   let rustup_bin = find_executable("rustup", src, penv).ok_or_else(|| format!("missing required tool `rustup` in PATH to install target `{valid}`"))?;
-  let out = run_safe_tool(&rustup_bin, &["target", "add", valid], penv).map_err(|e| format!("failed to execute `{}` target add {valid}: {e}", rustup_bin.display()))?;
-  let false = out.status.success() else { return Ok(format!("installed Rust target `{valid}`")) };
-  let detail = String::from_utf8_lossy(&out.stderr);
-  Err(if detail.trim().is_empty() { format!("`rustup target add {valid}` exited with {}", out.status) } else { format!("`rustup target add {valid}` failed: {}", detail.trim()) })
+  let (status, _, stderr) =
+    run_safe_tool(&rustup_bin, &["target", "add", valid], penv, DOCTOR_INSTALL_TIMEOUT).map_err(|e| format!("failed to execute `{}` target add {valid}: {e}", rustup_bin.display()))?;
+  let false = status.success() else { return Ok(format!("installed Rust target `{valid}`")) };
+  let detail = String::from_utf8_lossy(&stderr);
+  Err(if detail.trim().is_empty() { format!("`rustup target add {valid}` exited with {status}") } else { format!("`rustup target add {valid}` failed: {}", detail.trim()) })
 }
 fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, (bool, String)> {
   let rustc_bin = find_executable("rustc", src, penv).ok_or_else(|| (false, format!("missing required tool `rustc` in PATH to verify target `{target}`")))?;
   let hint = format!("ensure target `{target}` is installed (`rustup target add {target}`)");
-  let out = run_safe_tool(&rustc_bin, &["--print", "sysroot"], penv).map_err(|e| (false, format!("failed to execute `{}` --print sysroot: {e} ({hint})", rustc_bin.display())))?;
-  let true = out.status.success() else {
-    let detail = String::from_utf8_lossy(&out.stderr);
+  let (status, stdout, stderr) =
+    run_safe_tool(&rustc_bin, &["--print", "sysroot"], penv, DOCTOR_TOOL_TIMEOUT).map_err(|e| (false, format!("failed to execute `{}` --print sysroot: {e} ({hint})", rustc_bin.display())))?;
+  let true = status.success() else {
+    let detail = String::from_utf8_lossy(&stderr);
     let d = detail.trim();
-    return Err((false, format!("`rustc --print sysroot` exited with {}{}{d}; {hint}", out.status, if d.is_empty() { "" } else { ": " })));
+    return Err((false, format!("`rustc --print sysroot` exited with {status}{}{d}; {hint}", if d.is_empty() { "" } else { ": " })));
   };
-  let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+  let sysroot = String::from_utf8_lossy(&stdout).trim().to_owned();
   ensure(!sysroot.is_empty(), || (false, format!("`rustc --print sysroot` returned empty output; {hint}")))?;
   if Path::new(&sysroot).join("lib").join("rustlib").join(target).is_dir() {
     Ok(sysroot)
@@ -495,6 +508,7 @@ fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String
 }
 const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR"];
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CARGO_METADATA_NODES: usize = 100_000;
 const MAX_PLUGIN_MANIFESTS: usize = 128;
 fn check_no_cargo_config(dir: &Path, lbl: &str, pol: &impl Fn(String) -> BuildError) -> BuildResult<()> {
   let cargo_dir = match cordis_fs::open_dir_nofollow(&dir.join(".cargo")) {
@@ -548,13 +562,13 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResul
   let root_manifest = inside(&root, &root.join("Cargo.toml"), &format!("crate `{}` Cargo.toml", root.display()), "crate root")?;
   let root_toml = cordis_fs::read_bounded_string_nofollow(&root_manifest, MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?;
   let meta = run_cargo_metadata(&root_manifest).map_err(pol)?;
-  let ws_raw = PathBuf::from(meta["workspace_root"].as_str().ok_or_else(|| pol("cargo metadata missing workspace_root".into()))?);
+  let ws_raw = PathBuf::from(meta.get("workspace_root").and_then(ConfigValue::as_str).ok_or_else(|| pol("cargo metadata missing workspace_root".into()))?);
   let ws_root = std::fs::canonicalize(&ws_raw).unwrap_or(ws_raw);
-  let (enclosing_ws, mut pkg_by_dir) = (ws_root != root, HashMap::<PathBuf, serde_json::Value>::new());
+  let (enclosing_ws, mut pkg_by_dir) = (ws_root != root, HashMap::<PathBuf, ConfigValue>::new());
   let (confinement_root, scope_label) = if enclosing_ws { (ws_root.as_path(), "workspace root") } else { (root.as_path(), "plugin root") };
-  let index_pkgs = |val: &mut serde_json::Value, map: &mut HashMap<PathBuf, serde_json::Value>| {
-    for pkg in val["packages"].as_array_mut().into_iter().flat_map(|p| p.drain(..)) {
-      let Some(k) = pkg["manifest_path"].as_str().and_then(|s| Path::new(s).parent()).map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())) else { continue };
+  let index_pkgs = |val: &mut ConfigValue, map: &mut HashMap<PathBuf, ConfigValue>| {
+    for pkg in val.get_mut("packages").and_then(ConfigValue::as_array_mut).into_iter().flat_map(|p| p.drain(..)) {
+      let Some(k) = pkg.get("manifest_path").and_then(ConfigValue::as_str).and_then(|s| Path::new(s).parent()).map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())) else { continue };
       map.entry(k).or_insert(pkg);
     }
   };
@@ -586,16 +600,26 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResul
     let mpath = inside(&cdir, &cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"), "crate root")?;
     let text = if cdir == root { root_toml.clone() } else { cordis_fs::read_bounded_string_nofollow(&mpath, MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))? };
     (!pkg_by_dir.contains_key(&cdir)).then(|| run_cargo_metadata(&mpath).map_err(pol).map(|mut sub| index_pkgs(&mut sub, &mut pkg_by_dir))).transpose()?;
-    for kind in pkg_by_dir.get(&cdir).and_then(|p| p["targets"].as_array()).into_iter().flatten().filter_map(|t| t["kind"].as_array()).flatten().filter_map(serde_json::Value::as_str) {
+    for kind in pkg_by_dir
+      .get(&cdir)
+      .and_then(|p| p.get("targets"))
+      .and_then(ConfigValue::as_array)
+      .into_iter()
+      .flatten()
+      .filter_map(|t| t.get("kind").and_then(ConfigValue::as_array))
+      .flatten()
+      .filter_map(ConfigValue::as_str)
+    {
       ensure(kind != "custom-build", || pol(format!("custom package.build is forbidden in {lbl}")))?;
       ensure(kind != "proc-macro", || pol(format!("proc-macro crates are forbidden in {lbl}")))?;
     }
     let pkg_deps = pkg_by_dir
       .get(&cdir)
-      .and_then(|p| p["dependencies"].as_array())
+      .and_then(|p| p.get("dependencies"))
+      .and_then(ConfigValue::as_array)
       .into_iter()
       .flatten()
-      .filter_map(|d| Some((format!("dependency `{}`", d["name"].as_str()?), PathBuf::from(d["path"].as_str()?))));
+      .filter_map(|d| Some((format!("dependency `{}`", d.get("name").and_then(ConfigValue::as_str)?), PathBuf::from(d.get("path").and_then(ConfigValue::as_str)?))));
     let override_deps = collect_override_paths_from_toml(&text, cdir == root).into_iter().map(|(dlbl, dp)| (dlbl, cdir.join(dp)));
     for (dlbl, dep_raw) in pkg_deps.chain(override_deps) {
       let c = match canonicalize_under_canon_root(&active_confinement, &dep_raw, true) {

@@ -143,16 +143,17 @@ pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
   #[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")))]
   ("xdg-open", vec![url.to_owned()])
 }
+#[doc(hidden)]
+pub const fn dev_watch_max_pending(spec_count: usize) -> usize {
+  spec_count.saturating_add(2)
+}
 pub fn resolve_dev_open_url(base_url: &str, open_path: Option<&str>) -> Result<String, String> {
   let base = Url::parse(base_url).map_err(|e| format!("invalid dev server URL `{base_url}`: {e}"))?;
   crate::ensure(matches!(base.scheme(), "http" | "https"), || format!("invalid dev server URL `{base_url}`: only http and https URLs are supported"))?;
   let Some(raw) = open_path else { return Ok(base.into()) };
-  crate::ensure(!raw.chars().any(char::is_control), || "invalid `--open` path: control characters and NUL bytes are not allowed".to_owned())?;
-  let (trimmed, inv) = (raw.trim(), |msg: &str| format!("invalid `--open` path `{raw}`: {msg}"));
+  let trimmed = crate::cli::validate_open_path(raw)?;
   let false = trimmed.is_empty() else { return Ok(base.into()) };
-  crate::ensure(!trimmed.chars().any(char::is_whitespace), || inv("whitespace is not allowed"))?;
-  crate::ensure(!trimmed.contains('\\'), || inv("backslashes are not allowed"))?;
-  crate::ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || trimmed.split(['/', '?', '#']).next().is_some_and(|seg| seg.contains(':'))), || inv("expected a relative path"))?;
+  let inv = |msg: &str| format!("invalid `--open` path `{raw}`: {msg}");
   let joined = base.join(trimmed).map_err(|e| inv(&e.to_string()))?;
   crate::ensure(matches!(joined.scheme(), "http" | "https") && (joined.origin(), joined.username(), joined.password()) == (base.origin(), base.username(), base.password()), || {
     inv("resolved URL must stay on the dev server origin")
@@ -220,7 +221,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     if !sum.all_succeeded() {
       let mut failed: HashSet<String> = sum.outcomes.iter().zip(specs.iter()).filter(|&(o, _)| matches!(o, PluginBuildOutcome::Failed { .. })).map(|(_, sp)| sp.id.clone()).collect();
       eprintln!("cordis dev: initial build failed; watching for source changes before booting runtime...");
-      let mut deb = WatchDebouncer::with_limits(win, max_wait, specs.len().max(1));
+      let mut deb = WatchDebouncer::with_limits(win, max_wait, dev_watch_max_pending(specs.len()));
       while !failed.is_empty() {
         let Some(batch) = (tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut rx, &overflow, &mut deb) => b }) else { return Ok(1) };
         let (overflowed, mut reloaded_cfg) = (batch.overflowed || overflow.swap(false, Ordering::AcqRel), false);
@@ -253,7 +254,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     }
   }
   let svc = build_logger_async(&opts.config).await.map_err(crate::builder::bmsg)?;
-  let boot = BootOptions { preloaded_env: Some(&current_env), base_process_env: Some(&base_process_env), extra_trust_keys: &extra_trust_keys };
+  let boot = BootOptions { preloaded_env: Some(&current_env), base_process_env: Some(&base_process_env), extra_trust_keys: &extra_trust_keys, port_fallback: Some(!opts.strict_port) };
   let rt = match NativeRuntime::boot(&opts.config, &svc.logger("cordis"), boot).await {
     Ok(rt) => rt,
     Err(e) => return (flush_logger_async(svc).await, Err(crate::builder::bmsg(e))).1,
@@ -266,10 +267,13 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     let cfg_dir = parent_dir_or_dot(Path::new(&opts.config.path)).to_path_buf();
     sync_hmr_wasm_plugins_async(&hmr, rt.include(), &fs, std::slice::from_ref(&cfg_dir)).await;
     let srv = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
-      Ok(ctrl) => HmrServerHandle::start(opts.hmr_port, ctrl).await.map_err(crate::builder::bmsg),
+      Ok(ctrl) => HmrServerHandle::start_with_port_fallback(opts.hmr_port, opts.strict_port, ctrl).await.map_err(crate::builder::bmsg),
       Err(e) => Err(e),
     };
     let Ok(srv) = srv else { return (_ = (hmr.dispose(), rt.shutdown().await, flush_logger_async(svc).await), srv.map(|_| 0)).1 };
+    if !opts.strict_port && opts.hmr_port > 0 && srv.addr().port() != opts.hmr_port && !output.quiet {
+      eprintln!("cordis dev: HMR port {} is in use, trying another one: {}", opts.hmr_port, srv.addr().port());
+    }
     (!output.quiet).then(|| println!("HMR server listening on http://{}", srv.addr()));
     (Some(hmr), Some(srv))
   } else {
@@ -291,7 +295,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let open_url = |rt: &NativeRuntime| active_dev_server_url(rt).or_else(|| hmr_url.clone());
   opts.open.as_deref().into_iter().for_each(|p| open_dev_browser(open_url(&rt).as_deref(), Some(p)));
   let (has_runtime_env_watch, bg_state) = (rt.env_watch_count() > 0, Arc::new(std::sync::Mutex::new((specs, plugin_ws, Arc::new(current_env.loaded.env.as_map().clone())))));
-  let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) = (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), lock(&bg_state).0.len().max(1), Arc::clone(&overflow));
+  let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) = (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), dev_watch_max_pending(lock(&bg_state).0.len()), Arc::clone(&overflow));
   let (wasm_loader_bg, trust_keys_bg, allow_unsigned_bg) = (rt.wasm_loader().clone(), opts.config.trust_keys.clone(), opts.config.allow_unsigned_wasm);
   let base_dir_bg = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
   let cfg_dir_bg = non_empty_parent(&resolve_relative_path(&base_dir_bg, &opts.config.path)).unwrap_or(&base_dir_bg).to_path_buf();
@@ -394,7 +398,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
           Some(DevShortcut::Help) => println!("{}", format_dev_shortcut_help()),
           Some(DevShortcut::ShowUrls) => println!("{}", format_dev_urls(active_dev_server_url(&rt).as_deref(), hmr_url.as_deref())),
           Some(DevShortcut::ClearScreen) => clear_terminal_screen(),
-          Some(DevShortcut::OpenBrowser) => open_dev_browser(open_url(&rt).as_deref(), None),
+          Some(DevShortcut::OpenBrowser) => open_dev_browser(open_url(&rt).as_deref(), opts.open.as_deref()),
           Some(DevShortcut::Rebuild) => {
             (!output.quiet).then(|| println!("cordis dev: triggering full rebuild and HMR reload..."));
             if !lock(&bg_state_main).0.is_empty() {
@@ -471,20 +475,39 @@ async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, include: &Include, fs: &Fs, 
     }
   }
 }
+#[cfg(feature = "server")]
+#[doc(hidden)]
+pub fn resolve_dev_server_url_from_tree(tree: &[ConfigValue], port: u16) -> String {
+  let mut cfg: Option<ConfigValue> = None;
+  for item in tree {
+    if crate::wasm_host::walk_config_objects(item, &["plugins"], &mut |decl, _, disabled| {
+      if !disabled && decl.spec_name() == Some("@cordisjs/server") {
+        cfg = decl.get("config").cloned();
+        Err(())
+      } else {
+        Ok(())
+      }
+    })
+    .is_err()
+    {
+      break;
+    }
+  }
+  let host = cfg.as_ref().and_then(|c| c.get("host")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1");
+  let scheme = if cfg.as_ref().and_then(|c| c.get("tls")).is_some_and(|v| !matches!(v, ConfigValue::Null)) { "https" } else { "http" };
+  let display_host = match host {
+    "0.0.0.0" => "127.0.0.1".to_owned(),
+    "::" | "[::]" => "[::1]".to_owned(),
+    h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+    h => h.to_owned(),
+  };
+  format!("{scheme}://{display_host}:{port}")
+}
 fn active_dev_server_url(rt: &NativeRuntime) -> Option<String> {
   #[cfg(feature = "server")]
   {
     let srv = rt.ctx().get_named::<cordis_server::Server>("std:server")?;
-    let cfg = rt.include().effective_tree().into_iter().find(|d| d.spec_name() == Some("@cordisjs/server")).and_then(|d| d.get("config").cloned());
-    let host = cfg.as_ref().and_then(|c| c.get("host")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1");
-    let scheme = if cfg.as_ref().and_then(|c| c.get("tls")).is_some_and(|v| !matches!(v, ConfigValue::Null)) { "https" } else { "http" };
-    let display_host = match host {
-      "0.0.0.0" => "127.0.0.1".to_owned(),
-      "::" | "[::]" => "[::1]".to_owned(),
-      h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
-      h => h.to_owned(),
-    };
-    Some(format!("{scheme}://{display_host}:{}", srv.port()))
+    Some(resolve_dev_server_url_from_tree(&rt.include().effective_tree(), srv.port()))
   }
   #[cfg(not(feature = "server"))]
   {
@@ -524,7 +547,7 @@ where
   Fut: std::future::Future<Output = crate::builder::BuildResult<()>>,
 {
   let (win, mut wctx) = (Duration::from_millis(debounce_ms.max(10)), start_watch_context(specs, &spec.config_path, debounce_ms).await?);
-  let mut deb = WatchDebouncer::with_limits(win, win.saturating_mul(4), specs.len().max(1));
+  let mut deb = WatchDebouncer::with_limits(win, win.saturating_mul(4), dev_watch_max_pending(specs.len()));
   tokio::pin!(shutdown);
   while let Some(batch) = tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut wctx.rx, &wctx.overflow, &mut deb) => b } {
     let (overflowed, mut dirty) = (batch.overflowed || wctx.overflow.swap(false, Ordering::AcqRel), Vec::new());

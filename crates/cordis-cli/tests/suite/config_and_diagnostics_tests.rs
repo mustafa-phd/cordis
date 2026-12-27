@@ -2221,3 +2221,73 @@ async fn logger_intercept_parsing_and_native_runtime_error_event_attachment() {
   assert_eq!(observed.lock().unwrap().as_ref(), Some(&("intercepted:probe".to_owned(), Some(LoggerLevel::Trace.as_u8()))));
   rt.shutdown().await;
 }
+
+#[test]
+fn builtin_service_validation_rejects_unknown_names_in_check_and_doctor() {
+  let err = validate_builtin_service_config("@cordisjs/servr", &ConfigValue::Null).unwrap_err();
+  assert!(err.contains("unknown built-in service `@cordisjs/servr`") && err.contains("@cordisjs/server"), "unexpected error: {err}");
+  let err_unknown = validate_builtin_service_config("@cordisjs/nonexistent-xyz", &ConfigValue::Null).unwrap_err();
+  assert!(err_unknown.contains("unknown built-in service `@cordisjs/nonexistent-xyz`"), "unexpected error: {err_unknown}");
+  for valid in ["@cordisjs/env", "@cordisjs/fs", "@cordisjs/logger", "@cordisjs/timer", "@cordisjs/ssr", "@cordisjs/hmr"] {
+    assert!(validate_builtin_service_config(valid, &ConfigValue::Null).is_ok(), "{valid} should validate");
+  }
+  let dir = TestProject::new("doctor-builtin-validation").with_config("- id: typo\n  name: \"@cordisjs/servr\"\n- id: bad-srv\n  name: \"@cordisjs/server\"\n  config:\n    port: \"not-a-port\"\n");
+  let report = run_doctor(&DoctorOptions { path: ps(dir.cfg_path()), allow_unsigned_wasm: true, env: no_env_opts(), ..Default::default() }, Some(&BTreeMap::new()), Some(dir.path()));
+  assert!(report.has_failures());
+  let typo_chk = report.checks.iter().find(|c| c.name == "service:@cordisjs/servr").expect("missing typo service check");
+  assert!(typo_chk.status == CheckStatus::Fail && typo_chk.message.contains("unknown built-in service"));
+  #[cfg(feature = "server")]
+  {
+    let srv_chk = report.checks.iter().find(|c| c.name == "service:@cordisjs/server").expect("missing server config check");
+    assert_eq!(srv_chk.status, CheckStatus::Fail);
+  }
+}
+
+#[cfg(all(unix, feature = "builder"))]
+#[test]
+fn doctor_tool_execution_is_bounded_for_noisy_output() {
+  let dir = TestProject::new("doctor-bounded-tool")
+    .with_file("plug/Cargo.toml", "[package]\nname = \"bounded-plug\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n")
+    .with_file("plug/src/lib.rs", "pub fn noop() {}\n")
+    .with_config("builds:\n  - id: bounded\n    source: ./plug\n    output: ./dist/bounded.wasm\n");
+  let bin_dir = dir.join("bin");
+  std::fs::create_dir_all(&bin_dir).unwrap();
+  for (name, body) in [("cargo", "#!/bin/sh\nexit 0\n"), ("rustc", "#!/bin/sh\nhead -c 2097152 /dev/zero | tr '\\0' 'x' >&2\nexit 1\n")] {
+    let p = bin_dir.join(name);
+    std::fs::write(&p, body).unwrap();
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+  }
+  let penv = BTreeMap::from([("PATH".to_owned(), bin_dir.to_string_lossy().into_owned())]);
+  let report = run_doctor(&DoctorOptions { path: ps(dir.cfg_path()), allow_unsigned_wasm: true, env: no_env_opts(), ..Default::default() }, Some(&penv), Some(dir.path()));
+  let build_chk = report.checks.iter().find(|c| c.name == "toolchain:bounded").expect("missing toolchain:bounded check");
+  assert!(build_chk.status == CheckStatus::Fail && build_chk.message.contains("rustc --print sysroot"));
+  assert!(build_chk.message.len() <= cordis_cli::MAX_CMD_OUTPUT_BYTES + 256);
+}
+
+#[test]
+fn apply_patches_key_order_is_deterministic_and_env_separator_works_with_origins() {
+  let base = vec![cfg_val!({ "id": "p1", "name": "demo" })];
+  let mut patch = PatchOptions { id: Some("p1".into()), ..Default::default() };
+  for (k, v) in [("zebra", 1), ("alpha", 2), ("middle", 3), ("beta", 4), ("omega", 5)] {
+    patch.set_override(k.into(), cfg_val!(v));
+  }
+  let first = apply_patches(&base, std::slice::from_ref(&patch));
+  let first_keys: Vec<&str> = first.data[0].as_object_ref().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+  assert_eq!(first_keys, vec!["id", "name", "alpha", "beta", "middle", "omega", "zebra"]);
+  for _ in 0..8 {
+    let next = apply_patches(&base, std::slice::from_ref(&patch));
+    let keys: Vec<&str> = next.data[0].as_object_ref().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, first_keys);
+  }
+
+  let dir = TestProject::new("custom-env-sep-origins").with_config("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 3000\n    host: 127.0.0.1\n");
+  let env_map = BTreeMap::from([("CORDIS___SRV___PORT".to_owned(), "4321".to_owned())]);
+  let cli_env = cordis_cli::load_cli_env_for_config(dir.cfg_path().to_str().unwrap(), &no_env_opts(), Some(&env_map)).unwrap();
+  let resolved = cordis_cli::resolve_config_sync_with_separator(dir.cfg_path(), &cli_env, Some("CORDIS"), "___", &[]).unwrap();
+  assert_eq!(resolved.value.as_array().unwrap()[0].get("config").unwrap().get("port"), Some(&cfg_val!(4321)));
+  assert!(resolved.env_origins.iter().any(|(path, origin)| path.contains(&cordis_cli::PathSegment::Key("port".into())) && origin.contains("CORDIS___SRV___PORT")));
+}

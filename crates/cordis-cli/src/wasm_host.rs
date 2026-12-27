@@ -375,8 +375,53 @@ fn parse_fs_perms(v: &ConfigValue) -> Result<FsPermissionSet, CoreError> {
     _ => Err(fserr(format!("expected permission string or array, got {}", v.kind()))),
   }
 }
+struct DepthCheck;
+impl<'de> serde::Deserialize<'de> for DepthCheck {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+      type Value = DepthCheck;
+      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any value")
+      }
+      fn visit_bool<E>(self, _: bool) -> Result<DepthCheck, E> {
+        Ok(DepthCheck)
+      }
+      fn visit_i64<E>(self, _: i64) -> Result<DepthCheck, E> {
+        Ok(DepthCheck)
+      }
+      fn visit_u64<E>(self, _: u64) -> Result<DepthCheck, E> {
+        Ok(DepthCheck)
+      }
+      fn visit_f64<E>(self, _: f64) -> Result<DepthCheck, E> {
+        Ok(DepthCheck)
+      }
+      fn visit_str<E>(self, _: &str) -> Result<DepthCheck, E> {
+        Ok(DepthCheck)
+      }
+      fn visit_unit<E>(self) -> Result<DepthCheck, E> {
+        Ok(DepthCheck)
+      }
+      fn visit_none<E>(self) -> Result<DepthCheck, E> {
+        Ok(DepthCheck)
+      }
+      fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<DepthCheck, D::Error> {
+        <DepthCheck as serde::Deserialize>::deserialize(d)
+      }
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<DepthCheck, A::Error> {
+        while seq.next_element::<DepthCheck>()?.is_some() {}
+        Ok(DepthCheck)
+      }
+      fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<DepthCheck, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, DepthCheck>()?.is_some() {}
+        Ok(DepthCheck)
+      }
+    }
+    deserializer.deserialize_any(V)
+  }
+}
 pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> {
-  crate::config::deserialize_config_value::<serde_json::Value>(spec, false, false).map_err(|e| fserr(e.to_string()))?;
+  crate::config::deserialize_config_value::<DepthCheck>(spec, false, false).map_err(|e| fserr(e.to_string()))?;
   let obj = match spec {
     ConfigValue::Null => return Ok(FsIntercept::unrestricted()),
     ConfigValue::String(root) => {
@@ -1143,11 +1188,8 @@ pub(crate) async fn spawn_wasm_inner_fiber(
       .await?
     }
   };
-  let pre_verified = Mutex::new(
-    (!manifest.name.trim().is_empty())
-      .then(|| lock(&wasm.verified_boot).get_mut(&path).and_then(|b| (!b.wasm_bytes.is_empty()).then(|| (std::mem::take(&mut b.wasm_bytes), b.envelope.clone()))))
-      .flatten(),
-  );
+  let pre_verified =
+    Mutex::new((!manifest.name.trim().is_empty()).then(|| lock(&wasm.verified_boot).get(&path).and_then(|b| (!b.wasm_bytes.is_empty()).then(|| (b.wasm_bytes.clone(), b.envelope.clone())))).flatten());
   let manifest = Arc::new(manifest);
   let preloaded_manifest = decl.spec_id().and_then(|id| wasm.preloaded_manifests.get(id)).cloned();
   let wrapper_inject = decl_inject.clone();
