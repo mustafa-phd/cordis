@@ -563,36 +563,31 @@ pub fn parse_logger_intercept(spec: &ConfigValue) -> Result<LoggerIntercept, Cor
   struct LoggerObj {
     name: Option<String>,
     level: Option<LevelSpec>,
-    #[serde(rename = "required")]
-    _required: Option<bool>,
+    required: Option<bool>,
   }
   let logerr = |m: &dyn std::fmt::Display| CoreError::custom(format!("invalid intercept.logger: {m}"));
   match spec {
-    ConfigValue::String(raw) => {
-      let name = raw.trim();
-      ensure(!name.is_empty(), || logerr(&"name must not be empty"))?;
-      Ok(LoggerIntercept { name: Some(name.to_owned()), level: None })
+    ConfigValue::String(name) => {
+      let trimmed = name.trim();
+      ensure(!trimmed.is_empty(), || logerr(&"name must not be empty"))?;
+      Ok(LoggerIntercept { name: Some(trimmed.to_owned()), level: None })
     }
     ConfigValue::Object(_) => {
       let o: LoggerObj = crate::config::deserialize_config_value(spec, false, false).map_err(|e| logerr(&e))?;
-      let name = o
-        .name
-        .map(|raw| {
-          let trimmed = raw.trim();
+      let _ = o.required;
+      let name = match o.name {
+        Some(n) => {
+          let trimmed = n.trim();
           ensure(!trimmed.is_empty(), || logerr(&"name must not be empty"))?;
-          Ok::<_, CoreError>(trimmed.to_owned())
-        })
-        .transpose()?;
-      let level = o
-        .level
-        .map(|spec| match spec {
-          LevelSpec::Num(n) => Ok(n),
-          LevelSpec::Name(raw) => {
-            let trimmed = raw.trim();
-            LoggerLevel::parse(trimmed).map(LoggerLevel::as_u8).or_else(|| trimmed.parse::<u8>().ok()).ok_or_else(|| logerr(&format!("invalid level `{raw}`")))
-          }
-        })
-        .transpose()?;
+          Some(trimmed.to_owned())
+        }
+        None => None,
+      };
+      let level = match o.level {
+        Some(LevelSpec::Num(n)) => Some(n),
+        Some(LevelSpec::Name(s)) => Some(LoggerLevel::parse(&s).ok_or_else(|| logerr(&format!("unknown log level `{s}`")))?.as_u8()),
+        None => None,
+      };
       Ok(LoggerIntercept { name, level })
     }
     _ => Err(logerr(&format!("expected string or object, got {}", spec.kind()))),

@@ -73,7 +73,11 @@ fn extract_group_items_slice(d: &ConfigValue) -> &[ConfigValue] {
   d.get("config").and_then(ConfigValue::as_array).unwrap_or(&[])
 }
 fn normalize_service_alias(name: &str) -> &str {
-  if name == "template" { TEMPLATE_SERVICE_NAME } else { name }
+  match name {
+    "template" => TEMPLATE_SERVICE_NAME,
+    "logger" => LoggerService::NAME,
+    _ => name,
+  }
 }
 fn add_inject_meta<T: Send + Sync + 'static>(inj: Inject, optional: bool, name: String, meta: T) -> Inject {
   if optional { inj.optional_named_meta(name, meta) } else { inj.with_named_meta(name, meta) }
@@ -835,9 +839,7 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
           ConfigValue::Bool(true) => inject = inject.with_name(canon),
           ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => inject = inject.optional_name(canon),
           other if svc == Fs::NAME => inject = add_inject_meta(inject, optional, svc.clone(), parse_fs_intercept(other)?),
-          other if svc == LoggerService::NAME || svc == "logger" => {
-            inject = add_inject_meta(inject, optional, LoggerService::NAME.to_owned(), parse_logger_intercept(other)?);
-          }
+          other if svc == LoggerService::NAME || svc == "logger" => inject = add_inject_meta(inject, optional, LoggerService::NAME.to_owned(), parse_logger_intercept(other)?),
           other if svc == TEMPLATE_SERVICE_NAME || svc == "template" => {
             #[cfg(feature = "template")]
             {

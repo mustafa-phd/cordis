@@ -429,9 +429,9 @@ pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: Bu
   reg_sync(map, "@cordisjs/fs", move |ctx, _| ctx.provide(Arc::new(fs.clone())).map(|_| EffectOutput::None));
   reg_sync(map, "@cordisjs/logger", move |ctx, _| {
     let svc = Arc::new(logger.service().clone());
-    let err_disp = svc.attach(&ctx)?;
-    let prov_disp = ctx.provide(svc)?;
-    Ok(EffectOutput::children(vec![err_disp, prov_disp]))
+    let d_provide = ctx.provide(Arc::clone(&svc))?;
+    let d_attach = svc.attach(&ctx)?;
+    Ok(EffectOutput::Children(vec![d_provide, d_attach]))
   });
   #[cfg(feature = "server")]
   reg_async(map, "@cordisjs/server", move |ctx, decl| {
@@ -645,8 +645,8 @@ impl NativeRuntime {
     let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(StartupError::boot)?;
     ctx.provide(Arc::new(fs.clone())).map_err(StartupError::boot)?;
     let logger_svc = Arc::new(logger.service().clone());
-    logger_svc.attach(&ctx).map_err(StartupError::boot)?;
-    ctx.provide(logger_svc).map_err(StartupError::boot)?;
+    ctx.provide(Arc::clone(&logger_svc)).map_err(StartupError::boot)?;
+    let _logger_attach = logger_svc.attach(&ctx).map_err(StartupError::boot)?;
     let validated_wasm_fs_root = config.wasm_fs_root.as_deref().map(cordis_package_wasm::validate_fs_root).transpose().map_err(StartupError::boot)?;
     let (intercept, wasm_confined_root) = match validated_wasm_fs_root.as_deref() {
       Some(root) => {
