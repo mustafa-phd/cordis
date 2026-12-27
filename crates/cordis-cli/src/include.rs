@@ -122,7 +122,12 @@ impl Drop for WatchGuard {
   }
 }
 
-impl_err!(HostError, |s, f| write!(f, "{}: {}", s.code, s.message));
+impl std::fmt::Display for HostError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{}: {}", self.code, self.message)
+  }
+}
+impl std::error::Error for HostError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoadReconcileError {
@@ -149,34 +154,80 @@ pub enum GroupAction {
   Remove { id: String },
 }
 
-impl_err!(LoadReconcileError, |s, f| {
-  let (label, items): (&str, Vec<String>) = match s {
-    Self::Yaml(e) => ("YAML", e.iter().map(ToString::to_string).collect()),
-    Self::EnvInterpolation(i) => ("env interpolation", i.iter().map(|x| format!("{}: {}", fmt_path(&x.path), x.message)).collect()),
-    Self::Host(e) => return write!(f, "host error: {e}"),
-  };
-  match items.as_slice() {
-    [] => write!(f, "{label} error"),
-    [one] => f.write_str(one),
-    many => {
-      write!(f, "Found {} {label} errors:", many.len())?;
-      many.iter().try_for_each(|item| write!(f, "\n  - {item}"))
+impl std::fmt::Display for LoadReconcileError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let (label, items): (&str, Vec<String>) = match self {
+      Self::Yaml(e) => ("YAML", e.iter().map(ToString::to_string).collect()),
+      Self::EnvInterpolation(i) => ("env interpolation", i.iter().map(|x| format!("{}: {}", fmt_path(&x.path), x.message)).collect()),
+      Self::Host(e) => return write!(f, "host error: {e}"),
+    };
+    match items.as_slice() {
+      [] => write!(f, "{label} error"),
+      [one] => f.write_str(one),
+      many => {
+        write!(f, "Found {} {label} errors:", many.len())?;
+        many.iter().try_for_each(|item| write!(f, "\n  - {item}"))
+      }
     }
   }
-});
-impl_err!(IncludeError, |s, f| match s {
-  Self::UnsupportedExtension(p) => write!(f, "unsupported config file extension: {p}"),
-  Self::Fs(e) => write!(f, "fs error: {e}"),
-  Self::LoadReconcile(e) => write!(f, "config load/reconcile error: {e}"),
-  Self::Host(e) => write!(f, "host error: {e}"),
-  Self::Core(e) => write!(f, "core error: {e}"),
-  Self::Aggregate(e) => write!(f, "{e}"),
-  Self::NotFound(p) => write!(f, "config file not found: {p}"),
-  Self::InvalidConfig(m) => write!(f, "invalid config: {m}"),
-  Self::Integrity(e) => write!(f, "integrity error: {e}"),
-});
-impl_from_err!(LoadReconcileError; Vec<YamlError> => Yaml, HostError => Host);
-impl_from_err!(IncludeError; FsError => Fs, LoadReconcileError => LoadReconcile, HostError => Host, CoreError => Core, AggregateError => Aggregate, IntegrityError => Integrity);
+}
+impl std::error::Error for LoadReconcileError {}
+impl std::fmt::Display for IncludeError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::UnsupportedExtension(p) => write!(f, "unsupported config file extension: {p}"),
+      Self::Fs(e) => write!(f, "fs error: {e}"),
+      Self::LoadReconcile(e) => write!(f, "config load/reconcile error: {e}"),
+      Self::Host(e) => write!(f, "host error: {e}"),
+      Self::Core(e) => write!(f, "core error: {e}"),
+      Self::Aggregate(e) => write!(f, "{e}"),
+      Self::NotFound(p) => write!(f, "config file not found: {p}"),
+      Self::InvalidConfig(m) => write!(f, "invalid config: {m}"),
+      Self::Integrity(e) => write!(f, "integrity error: {e}"),
+    }
+  }
+}
+impl std::error::Error for IncludeError {}
+impl From<Vec<YamlError>> for LoadReconcileError {
+  fn from(err: Vec<YamlError>) -> Self {
+    Self::Yaml(err)
+  }
+}
+impl From<HostError> for LoadReconcileError {
+  fn from(err: HostError) -> Self {
+    Self::Host(err)
+  }
+}
+impl From<FsError> for IncludeError {
+  fn from(err: FsError) -> Self {
+    Self::Fs(err)
+  }
+}
+impl From<LoadReconcileError> for IncludeError {
+  fn from(err: LoadReconcileError) -> Self {
+    Self::LoadReconcile(err)
+  }
+}
+impl From<HostError> for IncludeError {
+  fn from(err: HostError) -> Self {
+    Self::Host(err)
+  }
+}
+impl From<CoreError> for IncludeError {
+  fn from(err: CoreError) -> Self {
+    Self::Core(err)
+  }
+}
+impl From<AggregateError> for IncludeError {
+  fn from(err: AggregateError) -> Self {
+    Self::Aggregate(err)
+  }
+}
+impl From<IntegrityError> for IncludeError {
+  fn from(err: IntegrityError) -> Self {
+    Self::Integrity(err)
+  }
+}
 const GROUP_META_KEY: &str = "cordis.group";
 pub type SpecSpawner = Arc<dyn Fn(&Context, ConfigValue) -> Result<Fiber, CoreError> + Send + Sync + 'static>;
 
@@ -448,8 +499,22 @@ type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
 pub fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
   if decl.names().is_empty() { comp.clone() } else { comp.names().into_iter().fold(decl, |m, n| if m.contains(&n) { m } else { m.with_name(n) }) }
 }
-impl_default! {
-  IncludeConfig => Self { path: String::new(), mode: None, initial: None, patches: vec![], watch: false, env: None, env_prefix: None, env_separator: DEFAULT_ENV_SEPARATOR.to_owned(), cli_overrides: vec![], wasm_manifests: HashMap::new(), wasm_inject: vec![] };
+impl Default for IncludeConfig {
+  fn default() -> Self {
+    Self {
+      path: String::new(),
+      mode: None,
+      initial: None,
+      patches: vec![],
+      watch: false,
+      env: None,
+      env_prefix: None,
+      env_separator: DEFAULT_ENV_SEPARATOR.to_owned(),
+      cli_overrides: vec![],
+      wasm_manifests: HashMap::new(),
+      wasm_inject: vec![],
+    }
+  }
 }
 type PrevalidatedWasmMap = HashMap<(Vec<String>, Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 impl IncludeInner {
@@ -726,17 +791,33 @@ impl Include {
     lock(&st.inner).watch = Some(WatchGuard { watcher, unsub: Some(unsub), task });
     Ok(())
   }
-  ref_getters! {
-    url -> &Url : |s| &s.state.url;
-    watched_urls -> Vec<Url> : |s| std::iter::once(&s.state.url).chain(s.state.overlay_urls.iter().flatten()).cloned().collect();
-    effective_tree -> Vec<ConfigValue> : |s| lock(&s.state.inner).effective_tree.clone();
-    revision -> u64 : |s| lock(&s.state.inner).revision;
-    children -> Vec<(String, Fiber)> : |s| lock(&s.state.inner).group.children();
-    wasm_plugins -> WasmPluginTable : |s| lock(&s.state.inner).wasm.plugins.clone();
-    verify_ledger -> Result<(), IntegrityError> : |s| lock(&s.state.inner).ledger.verify();
-    ledger_snapshot -> IntegrityLedger : |s| lock(&s.state.inner).ledger.clone();
-    #[doc(hidden)]
-    prevalidated_wasm_len -> usize : |s| lock(&lock(&s.state.inner).wasm.prevalidated).len();
+  pub fn url(&self) -> &Url {
+    &self.state.url
+  }
+  pub fn watched_urls(&self) -> Vec<Url> {
+    std::iter::once(&self.state.url).chain(self.state.overlay_urls.iter().flatten()).cloned().collect()
+  }
+  pub fn effective_tree(&self) -> Vec<ConfigValue> {
+    lock(&self.state.inner).effective_tree.clone()
+  }
+  pub fn revision(&self) -> u64 {
+    lock(&self.state.inner).revision
+  }
+  pub fn children(&self) -> Vec<(String, Fiber)> {
+    lock(&self.state.inner).group.children()
+  }
+  pub fn wasm_plugins(&self) -> WasmPluginTable {
+    lock(&self.state.inner).wasm.plugins.clone()
+  }
+  pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
+    lock(&self.state.inner).ledger.verify()
+  }
+  pub fn ledger_snapshot(&self) -> IntegrityLedger {
+    lock(&self.state.inner).ledger.clone()
+  }
+  #[doc(hidden)]
+  pub fn prevalidated_wasm_len(&self) -> usize {
+    lock(&lock(&self.state.inner).wasm.prevalidated).len()
   }
 
   pub fn subscribe_reload(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -1228,7 +1309,7 @@ async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpa
   let (base_dir, preloaded_manifests, cli_inject) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests), Arc::clone(&wasm.cli_inject));
   let verified_manifests: HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest> =
     lock(&wasm.verified_boot).iter().filter_map(|(p, b)| b.manifest.as_ref().map(|m| (p.clone(), m.clone()))).collect();
-  crate::macros::blocking(
+  crate::blocking(
     move || {
       validate_wasm_actions_sync(
         &actions,

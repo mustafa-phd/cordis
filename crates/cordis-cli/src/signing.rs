@@ -8,7 +8,7 @@ use cordis_fs::{SafeOpenOptions, open_file_leaf_nofollow};
 use cordis_integrity::{Blake3Hash, IntegrityLedger, KeyRoles, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, PostcardCodec as _, TrustStore, Zeroizing};
 use cordis_package_wasm::{
   WasmHostError, WasmPluginManifest, decode_wasm_envelope, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact, validate_wasm_component_header,
-  verify_wasm_envelope, wasm_signature_sidecar_path,
+  wasm_signature_sidecar_path,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -101,23 +101,87 @@ pub struct PluginBuildConfig {
   pub artifact: Option<String>,
 }
 
-impl_disp! {
-  KeygenOutput => |self, f| {
+impl std::fmt::Display for KeygenOutput {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     let ts = self.trust_store_path.as_ref().map_or_else(String::new, |p| format!("\nTrust store: {}", p.display()));
-    write!(f, "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}{ts}\nRole       : {}\nKey ID     : {}", self.secret_key_path.display(), self.public_key_path.display(), self.role, self.key_id.to_hex())
-  };
-  SignWasmOutput => |self, f| write!(f, "Signed WASM component\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name, self.digest.to_hex(), self.signer_key_id.to_hex());
-  SignLedgerOutput => |self, f| write!(f, "Signed integrity ledger\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), self.signature_path.display(), self.entry_count, self.head_hash.to_hex(), self.signer_key_id.to_hex());
-  VerifyLedgerOutput => |self, f| match (&self.signature_path, &self.signer_key_id) {
-    (Some(sig), Some(kid)) => write!(f, "Verified integrity ledger and checkpoint\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), sig.display(), self.entry_count, self.head_hash.to_hex(), kid.to_hex()),
-    _ => write!(f, "Verified integrity ledger\nLedger    : {}\nEntries   : {}\nHead Hash : {}", self.ledger_path.display(), self.entry_count, self.head_hash.to_hex()),
-  };
-  VerifyWasmOutput => |self, f| write!(f, "Verified WASM signature\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name.as_deref().unwrap_or("<unspecified>"), self.digest.to_hex(), self.signer_key_id.to_hex());
+    write!(
+      f,
+      "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}{ts}\nRole       : {}\nKey ID     : {}",
+      self.secret_key_path.display(),
+      self.public_key_path.display(),
+      self.role,
+      self.key_id.to_hex()
+    )
+  }
+}
+impl std::fmt::Display for SignWasmOutput {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(
+      f,
+      "Signed WASM component\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}",
+      self.wasm_path.display(),
+      self.signature_path.display(),
+      self.plugin_name,
+      self.digest.to_hex(),
+      self.signer_key_id.to_hex()
+    )
+  }
+}
+impl std::fmt::Display for SignLedgerOutput {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(
+      f,
+      "Signed integrity ledger\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}",
+      self.ledger_path.display(),
+      self.signature_path.display(),
+      self.entry_count,
+      self.head_hash.to_hex(),
+      self.signer_key_id.to_hex()
+    )
+  }
+}
+impl std::fmt::Display for VerifyLedgerOutput {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match (&self.signature_path, &self.signer_key_id) {
+      (Some(sig), Some(kid)) => write!(
+        f,
+        "Verified integrity ledger and checkpoint\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}",
+        self.ledger_path.display(),
+        sig.display(),
+        self.entry_count,
+        self.head_hash.to_hex(),
+        kid.to_hex()
+      ),
+      _ => write!(f, "Verified integrity ledger\nLedger    : {}\nEntries   : {}\nHead Hash : {}", self.ledger_path.display(), self.entry_count, self.head_hash.to_hex()),
+    }
+  }
+}
+impl std::fmt::Display for VerifyWasmOutput {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(
+      f,
+      "Verified WASM signature\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}",
+      self.wasm_path.display(),
+      self.signature_path.display(),
+      self.plugin_name.as_deref().unwrap_or("<unspecified>"),
+      self.digest.to_hex(),
+      self.signer_key_id.to_hex()
+    )
+  }
 }
 pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
   &["target", ".git", ".hg", ".svn", "dist", "build", "out", "gen", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
-impl_err!(PluginPolicyError, |s, f| write!(f, "plugin policy violation for {:?}: {}", s.path, s.reason));
-impl_default! { BuildRunOptions => Self { target: DEFAULT_WASM_BUILD_TARGET.into(), world: None, release: false, jobs: None, sign_key: None }; }
+impl std::fmt::Display for PluginPolicyError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "plugin policy violation for {:?}: {}", self.path, self.reason)
+  }
+}
+impl std::error::Error for PluginPolicyError {}
+impl Default for BuildRunOptions {
+  fn default() -> Self {
+    Self { target: DEFAULT_WASM_BUILD_TARGET.into(), world: None, release: false, jobs: None, sign_key: None }
+  }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginToolchain {
@@ -157,7 +221,7 @@ pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
 }
 pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String> {
   let owned = p.to_path_buf();
-  crate::macros::blocking(move || load_secret_key(&owned), |e| format!("read secret key task failed: {e}")).await
+  crate::blocking(move || load_secret_key(&owned), |e| format!("read secret key task failed: {e}")).await
 }
 pub fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> std::result::Result<(), String> {
   write_file_atomic_with_mode(p, b, 0o644, lbl, true)
@@ -199,7 +263,11 @@ fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKe
   MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| format!("invalid secret key: {e}"))
 }
 
-impl_disp! { PluginToolchain => |self, f| f.write_str(self.as_str()); }
+impl std::fmt::Display for PluginToolchain {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
 pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
   let (t, perr) = (path.trim(), |r: String| PluginPolicyError { path: path.into(), reason: r });
   ensure(!t.is_empty(), || perr("plugin path cannot be empty".into()))?;
@@ -377,16 +445,8 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
     };
     (bytes, manifest, sp, env)
   };
-  if let Some(hex) = manifest.as_ref().and_then(|m| m.expected_blake3.as_ref()) {
-    let expected = cordis_package_wasm::parse_blake3_hex(hex).map_err(|e| format!("verify failed: {e}"))?;
-    let actual = cordis_integrity::blake3_hash(&bytes);
-    ensure(actual == expected, || format!("verify failed: {}", WasmHostError::DigestMismatch { expected, actual }))?;
-  }
-  ensure(!(env.body.manifest_digest.is_none() && manifest.as_ref().is_some_and(WasmPluginManifest::has_policy_overrides)), || {
-    format!("verify failed: signed wasm plugin {} has manifest policy overrides not bound by manifest_digest", wp.display())
-  })?;
   let expected_name = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None);
-  let check_manifest = (o.manifest_path.is_some() || env.body.manifest_digest.is_some()).then_some(manifest.as_ref()).flatten();
-  verify_wasm_envelope(&store, &bytes, &env, expected_name.as_deref(), check_manifest).map_err(|e| format!("verify failed: {e}"))?;
+  let mode = if o.manifest_path.is_some() { crate::wasm_host::ManifestCheckMode::Explicit } else { crate::wasm_host::ManifestCheckMode::Strict };
+  crate::wasm_host::verify_wasm_bundle_envelope(&store, &wp, &bytes, &env, manifest.as_ref(), expected_name.as_deref(), mode).map_err(|e| format!("verify failed: {e}"))?;
   Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
 }

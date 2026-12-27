@@ -33,60 +33,101 @@ pub struct ScaffoldOptions {
   pub output: CliOutputOptions,
 }
 
-macro_rules! f {
-  (wit) => {
-    TemplateFile { path: "wit/cordis-plugin.wit", contents: CANONICAL_CORDIS_PLUGIN_WIT }
-  };
-  ($p:literal => $s:literal) => {
-    TemplateFile { path: $p, contents: include_str!(concat!("../templates/", $s)) }
-  };
-  ($p:literal, $c:expr) => {
-    TemplateFile { path: $p, contents: $c }
-  };
+const fn tf(path: &'static str, contents: &'static str) -> TemplateFile {
+  TemplateFile { path, contents }
 }
-macro_rules! define_templates {
-  ($( $v:ident, $n:literal $(| $al:literal)*, $d:expr, [ $($files:expr),+ ] );+ $(;)?) => {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum BuiltinTemplate { $($v),+ }
-    pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[$(BuiltinTemplate::$v),+];
-    const META: &[(&str, &str, &[TemplateFile])] = &[$(($n, $d, &[$($files),+])),+];
-    impl BuiltinTemplate {
-      pub fn from_name(n: &str) -> Option<Self> { match n.trim().to_ascii_lowercase().as_str() { $($n $(| $al)* => Some(Self::$v),)+ _ => None } }
-      pub const fn name(self) -> &'static str { META[self as usize].0 }
-      pub const fn description(self) -> &'static str { META[self as usize].1 }
-      pub const fn files(self) -> &'static [TemplateFile] { META[self as usize].2 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BuiltinTemplate {
+  RustApp,
+  WasmPlugin,
+  WasiHttp,
+  WasiCloud,
+}
+pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[BuiltinTemplate::RustApp, BuiltinTemplate::WasmPlugin, BuiltinTemplate::WasiHttp, BuiltinTemplate::WasiCloud];
+const META: &[(&str, &str, &[TemplateFile])] = &[
+  (
+    "rust-app",
+    "Cordis Rust app (cordis-core, cordis-server, ntex, tokio, serde, futures-util, postcard)",
+    &[
+      tf("rust-toolchain.toml", include_str!("../templates/rust-app/rust-toolchain.toml")),
+      tf("Cargo.toml", include_str!("../templates/rust-app/Cargo.toml.tmpl")),
+      tf("src/lib.rs", include_str!("../templates/rust-app/src/lib.rs")),
+      tf("src/main.rs", include_str!("../templates/rust-app/src/main.rs")),
+      tf("tests/health_tests.rs", include_str!("../templates/rust-app/tests/health_tests.rs")),
+      tf("cordis.yml", include_str!("../templates/rust-app/cordis.yml")),
+      tf(".gitignore", include_str!("../templates/rust-app/gitignore.tmpl")),
+      tf("README.md", include_str!("../templates/rust-app/README.md")),
+    ],
+  ),
+  (
+    "wasm-plugin",
+    "Cordis Rust WASM Component Model plugin (cordis:plugin@1.0.0, cordis-package-sdk, wasm32-wasip2, postcard)",
+    &[
+      tf("rust-toolchain.toml", include_str!("../templates/wasm-plugin/rust-toolchain.toml")),
+      tf("Cargo.toml", include_str!("../templates/wasm-plugin/Cargo.toml.tmpl")),
+      tf("cordis.yml", include_str!("../templates/wasm-plugin/cordis.yml")),
+      tf("src/lib.rs", include_str!("../templates/wasm-plugin/src/lib.rs")),
+      tf("tests/plugin_tests.rs", include_str!("../templates/wasm-plugin/tests/plugin_tests.rs")),
+      tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
+      tf(".gitignore", include_str!("../templates/wasm-plugin/gitignore.tmpl")),
+      tf("README.md", include_str!("../templates/wasm-plugin/README.md")),
+    ],
+  ),
+  (
+    "wasi-http",
+    "Cordis Rust WASI HTTP proxy plugin (wasi:http/proxy, wasm32-wasip2, declarative HTTP routes)",
+    &[
+      tf("rust-toolchain.toml", include_str!("../templates/wasi-http/rust-toolchain.toml")),
+      tf("Cargo.toml", include_str!("../templates/wasi-http/Cargo.toml.tmpl")),
+      tf("cordis.yml", include_str!("../templates/wasi-http/cordis.yml")),
+      tf("src/lib.rs", include_str!("../templates/wasi-http/src/lib.rs")),
+      tf("tests/http_tests.rs", include_str!("../templates/wasi-http/tests/http_tests.rs")),
+      tf("wit/proxy.wit", CANONICAL_WASI_HTTP_WIT_FILES[0].1),
+      tf("wit/deps/clocks/clocks.wit", CANONICAL_WASI_HTTP_WIT_FILES[1].1),
+      tf("wit/deps/io/io.wit", CANONICAL_WASI_HTTP_WIT_FILES[2].1),
+      tf(".gitignore", include_str!("../templates/wasi-http/gitignore.tmpl")),
+      tf("README.md", include_str!("../templates/wasi-http/README.md")),
+    ],
+  ),
+  (
+    "wasi-cloud",
+    "Cordis Rust WASI Cloud plugin (cordis:wasi-cloud, wasm32-wasip2, keyvalue/config/logging)",
+    &[
+      tf("rust-toolchain.toml", include_str!("../templates/wasi-cloud/rust-toolchain.toml")),
+      tf("Cargo.toml", include_str!("../templates/wasi-cloud/Cargo.toml.tmpl")),
+      tf("cordis.yml", include_str!("../templates/wasi-cloud/cordis.yml")),
+      tf("src/lib.rs", include_str!("../templates/wasi-cloud/src/lib.rs")),
+      tf("tests/cloud_tests.rs", include_str!("../templates/wasi-cloud/tests/cloud_tests.rs")),
+      tf("wit/world.wit", CANONICAL_WASI_CLOUD_WIT_FILES[0].1),
+      tf("wit/deps/config-draft/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[1].1),
+      tf("wit/deps/config-rc1/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[2].1),
+      tf("wit/deps/keyvalue-draft/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[3].1),
+      tf("wit/deps/keyvalue-draft2/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[4].1),
+      tf("wit/deps/logging-draft/logging.wit", CANONICAL_WASI_CLOUD_WIT_FILES[5].1),
+      tf(".gitignore", include_str!("../templates/wasi-cloud/gitignore.tmpl")),
+      tf("README.md", include_str!("../templates/wasi-cloud/README.md")),
+    ],
+  ),
+];
+impl BuiltinTemplate {
+  pub fn from_name(n: &str) -> Option<Self> {
+    match n.trim().to_ascii_lowercase().as_str() {
+      "rust-app" => Some(Self::RustApp),
+      "wasm-plugin" => Some(Self::WasmPlugin),
+      "wasi-http" | "wasi-http-plugin" => Some(Self::WasiHttp),
+      "wasi-cloud" | "wasi-cloud-plugin" => Some(Self::WasiCloud),
+      _ => None,
     }
-  };
-}
-define_templates! {
-  RustApp, "rust-app", "Cordis Rust app (cordis-core, cordis-server, ntex, tokio, serde, futures-util, postcard)", [
-    f!("rust-toolchain.toml" => "rust-app/rust-toolchain.toml"), f!("Cargo.toml" => "rust-app/Cargo.toml.tmpl"),
-    f!("src/lib.rs" => "rust-app/src/lib.rs"), f!("src/main.rs" => "rust-app/src/main.rs"),
-    f!("tests/health_tests.rs" => "rust-app/tests/health_tests.rs"), f!("cordis.yml" => "rust-app/cordis.yml"),
-    f!(".gitignore" => "rust-app/gitignore.tmpl"), f!("README.md" => "rust-app/README.md")
-  ];
-  WasmPlugin, "wasm-plugin", "Cordis Rust WASM Component Model plugin (cordis:plugin@1.0.0, cordis-package-sdk, wasm32-wasip2, postcard)", [
-    f!("rust-toolchain.toml" => "wasm-plugin/rust-toolchain.toml"), f!("Cargo.toml" => "wasm-plugin/Cargo.toml.tmpl"),
-    f!("cordis.yml" => "wasm-plugin/cordis.yml"), f!("src/lib.rs" => "wasm-plugin/src/lib.rs"),
-    f!("tests/plugin_tests.rs" => "wasm-plugin/tests/plugin_tests.rs"), f!(wit),
-    f!(".gitignore" => "wasm-plugin/gitignore.tmpl"), f!("README.md" => "wasm-plugin/README.md")
-  ];
-  WasiHttp, "wasi-http" | "wasi-http-plugin", "Cordis Rust WASI HTTP proxy plugin (wasi:http/proxy, wasm32-wasip2, declarative HTTP routes)", [
-    f!("rust-toolchain.toml" => "wasi-http/rust-toolchain.toml"), f!("Cargo.toml" => "wasi-http/Cargo.toml.tmpl"),
-    f!("cordis.yml" => "wasi-http/cordis.yml"), f!("src/lib.rs" => "wasi-http/src/lib.rs"),
-    f!("tests/http_tests.rs" => "wasi-http/tests/http_tests.rs"),
-    f!("wit/proxy.wit", CANONICAL_WASI_HTTP_WIT_FILES[0].1), f!("wit/deps/clocks/clocks.wit", CANONICAL_WASI_HTTP_WIT_FILES[1].1), f!("wit/deps/io/io.wit", CANONICAL_WASI_HTTP_WIT_FILES[2].1),
-    f!(".gitignore" => "wasi-http/gitignore.tmpl"), f!("README.md" => "wasi-http/README.md")
-  ];
-  WasiCloud, "wasi-cloud" | "wasi-cloud-plugin", "Cordis Rust WASI Cloud plugin (cordis:wasi-cloud, wasm32-wasip2, keyvalue/config/logging)", [
-    f!("rust-toolchain.toml" => "wasi-cloud/rust-toolchain.toml"), f!("Cargo.toml" => "wasi-cloud/Cargo.toml.tmpl"),
-    f!("cordis.yml" => "wasi-cloud/cordis.yml"), f!("src/lib.rs" => "wasi-cloud/src/lib.rs"),
-    f!("tests/cloud_tests.rs" => "wasi-cloud/tests/cloud_tests.rs"),
-    f!("wit/world.wit", CANONICAL_WASI_CLOUD_WIT_FILES[0].1), f!("wit/deps/config-draft/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[1].1),
-    f!("wit/deps/config-rc1/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[2].1), f!("wit/deps/keyvalue-draft/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[3].1),
-    f!("wit/deps/keyvalue-draft2/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[4].1), f!("wit/deps/logging-draft/logging.wit", CANONICAL_WASI_CLOUD_WIT_FILES[5].1),
-    f!(".gitignore" => "wasi-cloud/gitignore.tmpl"), f!("README.md" => "wasi-cloud/README.md")
-  ];
+  }
+  pub const fn name(self) -> &'static str {
+    META[self as usize].0
+  }
+  pub const fn description(self) -> &'static str {
+    META[self as usize].1
+  }
+  pub const fn files(self) -> &'static [TemplateFile] {
+    META[self as usize].2
+  }
 }
 pub fn to_valid_cargo_name(name: &str) -> String {
   let mut out = String::with_capacity(name.len());
@@ -122,7 +163,11 @@ pub fn format_unknown_template_error(tpl: &str) -> String {
   let h = (q.len() >= 2).then(|| find_closest_match(&q, &names)).flatten().map(|n| format!(" Did you mean \"{n}\"? "));
   format!("unknown template \"{tpl}\".{}Supported templates: {SUPPORTED_TEMPLATE_NAMES}", h.as_deref().unwrap_or(" "))
 }
-impl_default! { ScaffoldOptions => Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into(), output: CliOutputOptions::default() }; }
+impl Default for ScaffoldOptions {
+  fn default() -> Self {
+    Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into(), output: CliOutputOptions::default() }
+  }
+}
 type ScaffoldRes<T = ()> = Result<T, Box<dyn std::error::Error>>;
 #[doc(hidden)]
 pub enum TargetState {
