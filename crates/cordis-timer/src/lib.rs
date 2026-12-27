@@ -20,28 +20,6 @@ macro_rules! ret_if {
     }
   };
 }
-macro_rules! def_fns {
-  ($( $(#[$m:meta])* $vis:vis $n:ident($($a:ident : $t:ty),*) -> $r:ty => $b:expr ),* $(,)?) => {
-    $( $(#[$m])* $vis fn $n($($a : $t),*) -> $r { $b } )*
-  };
-  (inline $( $(#[$m:meta])* $vis:vis $n:ident($($a:ident : $t:ty),*) -> $r:ty => $b:expr ),* $(,)?) => {
-    $( #[inline] $(#[$m])* $vis fn $n($($a : $t),*) -> $r { $b } )*
-  };
-  (const $( $(#[$m:meta])* $vis:vis $n:ident($($a:ident : $t:ty),*) -> $r:ty => $b:expr ),* $(,)?) => {
-    $( $(#[$m])* $vis const fn $n($($a : $t),*) -> $r { $b } )*
-  };
-  (inline const $( $(#[$m:meta])* $vis:vis $n:ident($($a:ident : $t:ty),*) -> $r:ty => $b:expr ),* $(,)?) => {
-    $( #[inline] $(#[$m])* $vis const fn $n($($a : $t),*) -> $r { $b } )*
-  };
-}
-macro_rules! pub_methods {
-  ($( $(#[$m:meta])* $n:ident($($a:tt)*) -> $r:ty => $b:expr ),* $(,)?) => {
-    $( $(#[$m])* pub fn $n($($a)*) -> $r { $b } )*
-  };
-  ($( $(#[$m:meta])* $n:ident($($a:tt)*) -> $r:ty { $b:expr } ),* $(,)?) => {
-    $( $(#[$m])* pub fn $n($($a)*) -> $r { $b } )*
-  };
-}
 
 pub mod cron;
 #[cfg(not(target_arch = "wasm32"))]
