@@ -3,7 +3,6 @@ use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_bounded, enco
 use core::fmt;
 use serde::{Deserialize, Serialize};
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
-
 /// Dynamic template value with bounded binary `postcard` and JSON serialization.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum TemplateValue {
@@ -24,7 +23,6 @@ impl Drop for TemplateValue {
     }
   }
 }
-macro_rules! tv_fns { ($($(#[$m:meta])* fn $n:ident($($p:tt)*) -> $r:ty = $b:expr;)*) => { $($(#[$m])* pub fn $n($($p)*) -> $r { $b })* }; }
 impl TemplateValue {
   #[cold]
   fn drop_iterative(&mut self) {
@@ -37,12 +35,18 @@ impl TemplateValue {
       }
     }
   }
-  tv_fns! {
-    fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> = encode_postcard(self);
-    fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> = decode_postcard_bounded(bytes);
-    #[cfg(feature = "runtime")]
-    fn from_postcard_map(bytes: &[u8]) -> Result<std::collections::HashMap<String, Self>, PostcardDecodeError> = decode_postcard_bounded(bytes);
-    fn to_json_string(&self) -> String = serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"));
+  pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+    encode_postcard(self)
+  }
+  pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
+    decode_postcard_bounded(bytes)
+  }
+  #[cfg(feature = "runtime")]
+  pub fn from_postcard_map(bytes: &[u8]) -> Result<std::collections::HashMap<String, Self>, PostcardDecodeError> {
+    decode_postcard_bounded(bytes)
+  }
+  pub fn to_json_string(&self) -> String {
+    serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))
   }
   pub fn is_truthy(&self) -> bool {
     match self {
@@ -69,15 +73,9 @@ impl TemplateValue {
   fn alloc_weight_capped_nested(&self, limit: usize) -> usize {
     let (mut total, mut st) = (0usize, vec![self]);
     while let Some(node) = st.pop() {
-      let bound = match node {
-        Self::Int(n) => {
-          total = total.saturating_add(int_weight(*n));
-          total
-        }
-        Self::String(s) => {
-          total = total.saturating_add(str_weight(s));
-          total
-        }
+      match node {
+        Self::Int(n) => total = total.saturating_add(int_weight(*n)),
+        Self::String(s) => total = total.saturating_add(str_weight(s)),
         Self::List(v) => {
           total = total.saturating_add(1);
           let b = total.saturating_add(st.len()).saturating_add(v.len());
@@ -85,7 +83,6 @@ impl TemplateValue {
             return b;
           }
           st.extend(v);
-          total
         }
         Self::Map(m) => {
           total = total.saturating_add(1);
@@ -101,15 +98,11 @@ impl TemplateValue {
             }
             st.push(v);
           }
-          total
         }
-        _ => {
-          total = total.saturating_add(1);
-          total
-        }
-      };
-      if bound > limit {
-        return bound;
+        _ => total = total.saturating_add(1),
+      }
+      if total > limit {
+        return total;
       }
     }
     total

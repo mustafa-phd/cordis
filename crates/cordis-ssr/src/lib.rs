@@ -4,7 +4,6 @@
 extern crate alloc;
 #[cfg(feature = "runtime")]
 extern crate std;
-
 #[cfg(feature = "runtime")]
 mod error;
 #[cfg(feature = "runtime")]

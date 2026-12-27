@@ -5,24 +5,54 @@ use crate::{
 };
 use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
-
-macro_rules! s_fns { ($($(#[$m:meta])* $v:vis fn $n:ident $([$($g:tt)*])? ($($p:tt)*) -> $r:ty = $b:expr;)*) => { $($(#[$m])* $v fn $n $(<$($g)*>)? ($($p)*) -> $r { $b })* }; }
-s_fns! {
-  #[inline] pub(crate) fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool = s.as_bytes().get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix));
-  fn clean_meta_key(s: &str) -> Option<&str> = (!s.bytes().any(|b| b < 0x20 || b == 0x7F)).then(|| s.trim_matches(' ')).filter(|t| !t.is_empty() && t.len() <= 64 && !t.as_bytes().contains(&b' '));
-  fn has_meta_prefix(t: &str, prefixes: &[&[u8]]) -> bool = prefixes.iter().any(|&p| has_ascii_prefix(t, p) && !t[p.len()..].is_empty() && t.as_bytes()[p.len()..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-')));
-  fn allowlisted_meta_name(name: &str) -> Option<&str> = clean_meta_key(name).filter(|t| lookup_sorted(t, &["application-name", "author", "color-scheme", "creator", "description", "format-detection", "generator", "googlebot", "keywords", "publisher", "rating", "robots", "theme-color", "viewport"]).is_some() || has_meta_prefix(t, &[b"twitter:", b"og:", b"article:", b"book:", b"profile:", b"music:", b"video:", b"dc.", b"apple-mobile-web-app-"]));
-  fn allowlisted_meta_property(property: &str) -> Option<&str> = clean_meta_key(property).filter(|t| has_meta_prefix(t, &[b"og:", b"article:", b"book:", b"profile:", b"music:", b"video:", b"product:", b"twitter:", b"fb:"]));
-  fn url_scheme(s: &str) -> Option<&str> = { let i = s.as_bytes().iter().position(|&c| matches!(c, b':' | b'/' | b'?' | b'#'))?; (s.as_bytes()[i] == b':').then_some(&s[..i]) };
-  fn is_blocked_ident_prefix(at: bool, p: &[u8]) -> bool = [b"url" as &[u8], b"data", b"vbscript", b"behavior", b"javascript", b"expression", b"image-set", b"-moz-binding", b"-webkit-image-set"].iter().any(|w| w.starts_with(p)) || (at && [b"import" as &[u8], b"charset"].iter().any(|w| w.starts_with(p)));
-  pub fn is_reserved_cordis_attr(n: &str) -> bool = has_ascii_prefix(n, b"data-cordis");
-  #[inline] fn is_name_char(b: u8) -> bool = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':');
-  fn valid_name(n: &str) -> bool = !n.is_empty() && n.bytes().all(is_name_char);
-  #[inline] pub fn sanitize_style_attr(css: &str) -> Option<&str> = (memchr(b'<', css.as_bytes()).is_none() && is_safe_css(css)).then_some(css);
-  #[inline] pub fn visit_sanitized_style_attr[E](css: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> = sanitize_style_attr(css).filter(|s| !s.is_empty()).map_or(Ok(()), &mut emit);
-  #[inline(always)] fn sanitize_trimmed_url(t: &str) -> &str = if t.starts_with("https://") || t.starts_with("http://") { t } else if is_protocol_relative(t) || url_scheme(t).is_some_and(|s| !is_safe_url_scheme(s)) { "about:blank" } else { t };
-  #[inline] pub fn sanitize_url_slice(url: &str) -> &str = sanitize_trimmed_url(&url[url.bytes().take_while(|&b| b <= 0x20).count()..]);
-  #[inline] pub fn visit_sanitized_url_attr[E](url: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> = { let s = sanitize_url_slice(url); if s.is_empty() { Ok(()) } else { emit(s) } };
+#[inline]
+pub(crate) fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
+  s.as_bytes().get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+}
+fn allowlisted_meta<'a>(s: &'a str, exact: &[&'static str], prefixes: &[&[u8]]) -> Option<&'a str> {
+  (!s.bytes().any(|b| b < 0x20 || b == 0x7F)).then(|| s.trim_matches(' ')).filter(|t| {
+    !t.is_empty()
+      && t.len() <= 64
+      && !t.as_bytes().contains(&b' ')
+      && ((!exact.is_empty() && lookup_sorted(t, exact).is_some())
+        || prefixes.iter().any(|&p| has_ascii_prefix(t, p) && !t[p.len()..].is_empty() && t.as_bytes()[p.len()..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))))
+  })
+}
+fn url_scheme(s: &str) -> Option<&str> {
+  let i = s.as_bytes().iter().position(|&c| matches!(c, b':' | b'/' | b'?' | b'#'))?;
+  (s.as_bytes()[i] == b':').then_some(&s[..i])
+}
+pub fn is_reserved_cordis_attr(n: &str) -> bool {
+  has_ascii_prefix(n, b"data-cordis")
+}
+#[inline]
+fn is_name_char(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')
+}
+#[inline]
+fn valid_name(n: &str) -> bool {
+  !n.is_empty() && n.bytes().all(is_name_char)
+}
+#[inline]
+pub fn sanitize_style_attr(css: &str) -> Option<&str> {
+  (memchr(b'<', css.as_bytes()).is_none() && is_safe_css(css)).then_some(css)
+}
+#[inline]
+pub fn visit_sanitized_style_attr<E>(css: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+  sanitize_style_attr(css).filter(|s| !s.is_empty()).map_or(Ok(()), &mut emit)
+}
+#[inline(always)]
+fn sanitize_trimmed_url(t: &str) -> &str {
+  if !t.starts_with("https://") && !t.starts_with("http://") && (is_protocol_relative(t) || url_scheme(t).is_some_and(|s| !is_safe_url_scheme(s))) { "about:blank" } else { t }
+}
+#[inline]
+pub fn sanitize_url_slice(url: &str) -> &str {
+  sanitize_trimmed_url(&url[url.bytes().take_while(|&b| b <= 0x20).count()..])
+}
+#[inline]
+pub fn visit_sanitized_url_attr<E>(url: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+  let s = sanitize_url_slice(url);
+  if s.is_empty() { Ok(()) } else { emit(s) }
 }
 fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
   const TAGS: &[&str] = &[
@@ -35,9 +65,6 @@ fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
     "span" => Some("span"),
     "a" => Some("a"),
     "p" => Some("p"),
-    "li" => Some("li"),
-    "td" => Some("td"),
-    "tr" => Some("tr"),
     _ => lookup_sorted(tag, TAGS),
   }
 }
@@ -55,7 +82,6 @@ fn sanitize_head_link_url<'a>(canonical_rel: &str, url: &'a str) -> Option<&'a s
     url_scheme(t).and_then(|s| (!is_safe_url_scheme(s)).then_some("about:blank"))
   }
 }
-
 #[derive(Clone, Copy, Default)]
 struct CssTokenMatcher {
   at: bool,
@@ -83,28 +109,20 @@ impl CssTokenMatcher {
         self.ident_len = u8::MAX;
         return false;
       }
-      (self.ident[n], self.ident_len) = (
-        c,
-        if is_blocked_ident_prefix(self.at, {
-          self.ident[n] = c;
-          &self.ident[..n + 1]
-        }) {
-          (n + 1) as u8
-        } else {
-          u8::MAX
-        },
-      );
+      self.ident[n] = c;
+      let p = &self.ident[..n + 1];
+      let blocked_pfx = [b"url" as &[u8], b"data", b"vbscript", b"behavior", b"javascript", b"expression", b"image-set", b"-moz-binding", b"-webkit-image-set"].iter().any(|w| w.starts_with(p))
+        || (self.at && [b"import" as &[u8], b"charset"].iter().any(|w| w.starts_with(p)));
+      self.ident_len = if blocked_pfx { (n + 1) as u8 } else { u8::MAX };
       return self.ident_len != u8::MAX && matches!((n + 1, self.at, &self.ident[..n + 1]), (6, true, b"import") | (7, true, b"charset") | (12, _, b"-moz-binding"));
     }
     let (len, _) = (std::mem::take(&mut self.ident_len), self.at = false);
     if self.wait != 0 {
-      if c == self.wait {
-        return true;
-      }
-      if !c.is_ascii_whitespace() {
+      let hit = c == self.wait;
+      if !hit && !c.is_ascii_whitespace() {
         self.wait = 0;
       }
-      return false;
+      return hit;
     }
     let exp = match &self.ident[..if (3..=17).contains(&len) { len as usize } else { 0 }] {
       b"url" | b"image-set" | b"expression" | b"-webkit-image-set" => b'(',
@@ -196,9 +214,9 @@ fn decode_css_escape(b: &[u8], i: &mut usize) -> Result<Option<u8>, ()> {
     return Ok(Some(c0.to_ascii_lowercase()));
   }
   let (end, mut val) = ((*i + 6).min(b.len()), 0u32);
-  while *i < end && b[*i].is_ascii_hexdigit() {
-    let c = b[*i];
-    val = (val << 4) | u32::from(if c.is_ascii_digit() { c - b'0' } else { (c | 0x20) - b'a' + 10 });
+  while *i < end {
+    let Some(d) = (b[*i] as char).to_digit(16) else { break };
+    val = (val << 4) | d;
     *i += 1;
   }
   if b.get(*i).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
@@ -211,9 +229,13 @@ pub(crate) fn visit_safe_head_element<T>(el: &HeadElement, out: &mut T, on_void:
   const LINK_RELS: &[&str] = &["alternate", "author", "canonical", "dns-prefetch", "help", "icon", "license", "next", "nofollow", "noopener", "noreferrer", "preconnect", "prev"];
   const CHARSETS: &[&str] = &["iso-8859-1", "us-ascii", "utf-8", "windows-1252"];
   const HTTP_EQUIVS: &[&str] = &["content-language", "x-dns-prefetch-control", "x-ua-compatible"];
+  const META_NAMES: &[&str] =
+    &["application-name", "author", "color-scheme", "creator", "description", "format-detection", "generator", "googlebot", "keywords", "publisher", "rating", "robots", "theme-color", "viewport"];
+  const META_NAME_PFX: &[&[u8]] = &[b"twitter:", b"og:", b"article:", b"book:", b"profile:", b"music:", b"video:", b"dc.", b"apple-mobile-web-app-"];
+  const META_PROP_PFX: &[&[u8]] = &[b"og:", b"article:", b"book:", b"profile:", b"music:", b"video:", b"product:", b"twitter:", b"fb:"];
   match el {
-    HeadElement::Meta { name, content } => allowlisted_meta_name(name).map_or((), |n| on_void(out, "meta", &[("name", n), ("content", content)])),
-    HeadElement::PropertyMeta { property, content } => allowlisted_meta_property(property).map_or((), |p| on_void(out, "meta", &[("property", p), ("content", content)])),
+    HeadElement::Meta { name, content } => allowlisted_meta(name, META_NAMES, META_NAME_PFX).map_or((), |n| on_void(out, "meta", &[("name", n), ("content", content)])),
+    HeadElement::PropertyMeta { property, content } => allowlisted_meta(property, &[], META_PROP_PFX).map_or((), |p| on_void(out, "meta", &[("property", p), ("content", content)])),
     HeadElement::Charset(cs) => lookup_sorted(cs.trim(), CHARSETS).map_or((), |c| on_void(out, "meta", &[("charset", c)])),
     HeadElement::HttpEquiv { http_equiv, content } => lookup_sorted(http_equiv.trim(), HTTP_EQUIVS).map_or((), |c| on_void(out, "meta", &[("http-equiv", c), ("content", content)])),
     HeadElement::Link { rel, href } => {
@@ -253,7 +275,6 @@ fn allowlisted_fragment_attr_key(k: &str, v: &str) -> Option<Option<&'static str
   match k {
     "class" => Some(Some("class")),
     "href" => Some(Some("href")),
-    "id" => (!is_blocked_fragment_id(v)).then_some(Some("id")),
     "src" => Some(Some("src")),
     _ if k.eq_ignore_ascii_case("id") => (!is_blocked_fragment_id(v)).then_some(Some("id")),
     _ => lookup_sorted(k, ATTRS).map(Some).or_else(|| ((has_ascii_prefix(k, b"data-") || has_ascii_prefix(k, b"aria-")) && !is_reserved_cordis_attr(k) && valid_name(k)).then_some(None)),
@@ -272,14 +293,7 @@ pub(crate) fn sanitize_fragment_element(tag: &str, attrs: Vec<(String, String)>)
 #[cold]
 #[inline(never)]
 fn valid_attr_name_non_ascii(n: &str) -> bool {
-  n.chars().all(|c| {
-    if c.is_ascii() {
-      is_name_char(c as u8)
-    } else {
-      let u = c as u32;
-      !c.is_control() && !c.is_whitespace() && !(0xFDD0..=0xFDEF).contains(&u) && (u & 0xFFFE) != 0xFFFE
-    }
-  })
+  n.chars().all(|c| if c.is_ascii() { is_name_char(c as u8) } else { !c.is_control() && !c.is_whitespace() && !(0xFDD0..=0xFDEF).contains(&(c as u32)) && ((c as u32) & 0xFFFE) != 0xFFFE })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttrKind {
@@ -369,18 +383,42 @@ fn classify_tag(tag: &str) -> TagFlags {
   }
   if valid_name(tag) { TagFlags::VALID_ONLY } else { TagFlags(0) }
 }
-macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( #[inline] $v fn $f($a: &str) -> bool { $e } )*}; }
-preds!(
-  fn is_safe_url_scheme(s) = matches!(s.len(), 3..=6) && (s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("mailto") || s.eq_ignore_ascii_case("tel"));
-  pub fn is_void_tag(t) = classify_tag(t).is_void();
-  pub fn is_raw_text_tag(t) = classify_tag(t).is_rawtext_or_rcdata() && !t.eq_ignore_ascii_case("iframe") && !t.eq_ignore_ascii_case("noscript");
-  pub fn is_url_attr(n) = classify_attr(n) == AttrKind::Url;
-  pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
-  pub fn is_dom_id_attr(n) = classify_attr(n) == AttrKind::DomId;
-  pub fn is_srcdoc_attr(n) = n.eq_ignore_ascii_case("srcdoc");
-  pub fn is_srcset_attr(n) = classify_attr(n) == AttrKind::Srcset;
-  pub fn is_style_attr(n) = classify_attr(n) == AttrKind::Style;
-);
+#[inline]
+fn is_safe_url_scheme(s: &str) -> bool {
+  matches!(s.len(), 3..=6) && (s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("mailto") || s.eq_ignore_ascii_case("tel"))
+}
+#[inline]
+pub fn is_void_tag(t: &str) -> bool {
+  classify_tag(t).is_void()
+}
+#[inline]
+pub fn is_raw_text_tag(t: &str) -> bool {
+  classify_tag(t).is_rawtext_or_rcdata() && !t.eq_ignore_ascii_case("iframe") && !t.eq_ignore_ascii_case("noscript")
+}
+#[inline]
+pub fn is_url_attr(n: &str) -> bool {
+  classify_attr(n) == AttrKind::Url
+}
+#[inline]
+pub fn is_event_handler_attr(n: &str) -> bool {
+  n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on")
+}
+#[inline]
+pub fn is_dom_id_attr(n: &str) -> bool {
+  classify_attr(n) == AttrKind::DomId
+}
+#[inline]
+pub fn is_srcdoc_attr(n: &str) -> bool {
+  n.eq_ignore_ascii_case("srcdoc")
+}
+#[inline]
+pub fn is_srcset_attr(n: &str) -> bool {
+  classify_attr(n) == AttrKind::Srcset
+}
+#[inline]
+pub fn is_style_attr(n: &str) -> bool {
+  classify_attr(n) == AttrKind::Style
+}
 #[inline(always)]
 fn scan_srcset_url_end(b: &[u8], mut i: usize) -> usize {
   let (chunks, rem) = b[i..].as_chunks::<8>();

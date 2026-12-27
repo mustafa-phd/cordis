@@ -4,36 +4,78 @@ use crate::{
 };
 use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
-macro_rules! scan_fns {
-  ($($(#[$m:meta])* $v:vis fn $n:ident $([$($g:tt)*])? ($($p:tt)*) -> $r:ty = $b:expr;)*) => { $($(#[$m])* $v fn $n $(<$($g)*>)? ($($p)*) -> $r { $b })* };
+#[inline]
+fn is_boundary_byte(c: u8) -> bool {
+  c.is_ascii_whitespace() || matches!(c, b'/' | b'>')
 }
-scan_fns! {
-  #[inline] fn is_boundary_byte(c: u8) -> bool = c.is_ascii_whitespace() || matches!(c, b'/' | b'>');
-  #[inline] fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool = s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && a.as_bytes().get(tag.len()).map_or(allow_eof, |&c| is_boundary_byte(c)));
-  #[inline] fn check_tag(cand: &[u8], target: &[u8], complete: bool, pending: TagPending) -> TagMatch = if complete { if cand.eq_ignore_ascii_case(target) { TagMatch::Hit(pending) } else { TagMatch::None } } else if cand.len() <= target.len() && target[..cand.len()].eq_ignore_ascii_case(cand) { TagMatch::Partial } else { TagMatch::None };
-  #[inline] fn first_match[T: Copy](items: &[T], mut f: impl FnMut(T) -> TagMatch) -> TagMatch = items.iter().copied().map(&mut f).find(|&m| m != TagMatch::None).unwrap_or(TagMatch::None);
-  fn tail_window(bytes: &[u8], max: usize) -> (&[u8], bool) = (bytes.get(bytes.len().saturating_sub(max)..).unwrap_or(bytes), bytes.len() > max);
-  fn gt_script_esc_u8(st: &mut u8) -> () = *st = if matches!(*st, 1 | 2 | 5 | 8) { 0 } else if *st >= 6 { 6 } else { 3 };
-  fn is_self_closing_before_gt(st: u8, seg: &[u8]) -> bool = if seg.is_empty() { st == 6 } else { seg[seg.len() - 1] == b'/' && (st != 5 || seg.iter().any(u8::is_ascii_whitespace)) };
-  pub fn html_tag_name_len(s: &str) -> usize = if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { 1 + s.as_bytes()[1..].iter().take_while(|&&b| !is_boundary_byte(b)).count() } else { 0 };
-  #[inline(always)] fn find_close_quote[const STOP_LT: bool](b: &[u8], start: usize, q: u8) -> Option<usize> = { let rest = &b[start..]; if STOP_LT { memchr2(b'<', q, rest).filter(|&rel| rest[rel] == q).map(|rel| start + rel) } else { memchr(q, rest).map(|r| start + r) } };
-  /// Scans an HTML or component start-tag header starting immediately after `<` (or `<TagName`),
-  /// optionally invoking `brace_hook` on `{` to skip balanced template interpolations.
-  #[inline] pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> = if brace_hook.is_some() { scan_tag_open_inner::<true>(s, brace_hook) } else { scan_tag_open_inner::<false>(s, None) };
-  fn is_attr_stop(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}');
-  #[inline(always)] fn match_tag_prefix(cand: &[u8], pre: &[u8], tag: &[u8]) -> Option<bool> = { let (total, n) = (pre.len() + tag.len(), cand.len().min(pre.len() + tag.len())); let p = n.min(pre.len()); if cand[..p] != pre[..p] || !cand[p..n].eq_ignore_ascii_case(&tag[..n - p]) { None } else if cand.len() <= total { Some(false) } else { is_boundary_byte(cand[total]).then_some(true) } };
-  fn is_foreign_font_breakout_attr(name: &[u8]) -> bool = matches!(name.len(), 4 | 5) && (name.eq_ignore_ascii_case(b"color") || name.eq_ignore_ascii_case(b"face") || name.eq_ignore_ascii_case(b"size"));
-  fn is_html_annotation_encoding(val: &[u8]) -> bool = val.eq_ignore_ascii_case(b"text/html") || val.eq_ignore_ascii_case(b"application/xhtml+xml");
-  pub fn decode_entities(s: &str) -> Cow<'_, str> = decode_entities_inner::<false>(s).unwrap_or(Cow::Borrowed(s));
-  pub fn decode_entities_strict(s: &str) -> Option<Cow<'_, str>> = decode_entities_inner::<true>(s);
-  pub fn scan_close_tag_status(src: &str, tag: &str) -> CloseTagScan = scan_close_tag_inner(src, tag, false);
-  pub fn scan_close_tag_exact_status(src: &str, tag: &str) -> CloseTagScan = scan_close_tag_inner(src, tag, true);
-  pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> = if let CloseTagScan::Matched(n) = scan_close_tag_inner(src, tag, false) { Some(n) } else { None };
-  pub fn scan_close_tag_exact(src: &str, tag: &str) -> Option<usize> = if let CloseTagScan::Matched(n) = scan_close_tag_inner(src, tag, true) { Some(n) } else { None };
-  /// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
-  pub fn scan_markup_decl(src: &str) -> Option<usize> = scan_markup_decl_in(src, true);
-  pub fn find_head_close(s: &str) -> Option<usize> = find_doc_markers_inner(s, true, false, false, false).0;
-  pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool) -> (Option<usize>, Option<Span>, Option<Span>) = find_doc_markers_inner(s, want_head, want_html, want_body, true);
+#[inline]
+fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
+  s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && a.as_bytes().get(tag.len()).map_or(allow_eof, |&c| is_boundary_byte(c)))
+}
+#[inline]
+fn first_match<T: Copy>(items: &[T], mut f: impl FnMut(T) -> TagMatch) -> TagMatch {
+  items.iter().copied().map(&mut f).find(|&m| m != TagMatch::None).unwrap_or(TagMatch::None)
+}
+fn tail_window(bytes: &[u8], max: usize) -> (&[u8], bool) {
+  (bytes.get(bytes.len().saturating_sub(max)..).unwrap_or(bytes), bytes.len() > max)
+}
+fn gt_script_esc_u8(st: &mut u8) {
+  *st = match *st {
+    1 | 2 | 5 | 8 => 0,
+    6.. => 6,
+    _ => 3,
+  };
+}
+pub fn html_tag_name_len(s: &str) -> usize {
+  if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { 1 + s.as_bytes()[1..].iter().take_while(|&&b| !is_boundary_byte(b)).count() } else { 0 }
+}
+#[inline(always)]
+fn find_close_quote<const STOP_LT: bool>(b: &[u8], start: usize, q: u8) -> Option<usize> {
+  let rest = &b[start..];
+  if STOP_LT { memchr2(b'<', q, rest).filter(|&rel| rest[rel] == q).map(|rel| start + rel) } else { memchr(q, rest).map(|r| start + r) }
+}
+/// Scans an HTML or component start-tag header starting immediately after `<` (or `<TagName`),
+/// optionally invoking `brace_hook` on `{` to skip balanced template interpolations.
+#[inline]
+pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> {
+  if brace_hook.is_some() { scan_tag_open_inner::<true>(s, brace_hook) } else { scan_tag_open_inner::<false>(s, None) }
+}
+fn is_attr_stop(b: u8) -> bool {
+  matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}')
+}
+fn is_foreign_font_breakout_attr(name: &[u8]) -> bool {
+  matches!(name.len(), 4 | 5) && (name.eq_ignore_ascii_case(b"color") || name.eq_ignore_ascii_case(b"face") || name.eq_ignore_ascii_case(b"size"))
+}
+fn is_html_annotation_encoding(val: &[u8]) -> bool {
+  val.eq_ignore_ascii_case(b"text/html") || val.eq_ignore_ascii_case(b"application/xhtml+xml")
+}
+pub fn decode_entities(s: &str) -> Cow<'_, str> {
+  decode_entities_inner::<false>(s).unwrap_or(Cow::Borrowed(s))
+}
+pub fn decode_entities_strict(s: &str) -> Option<Cow<'_, str>> {
+  decode_entities_inner::<true>(s)
+}
+pub fn scan_close_tag_status(src: &str, tag: &str) -> CloseTagScan {
+  scan_close_tag_inner(src, tag, false)
+}
+pub fn scan_close_tag_exact_status(src: &str, tag: &str) -> CloseTagScan {
+  scan_close_tag_inner(src, tag, true)
+}
+pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
+  if let CloseTagScan::Matched(n) = scan_close_tag_inner(src, tag, false) { Some(n) } else { None }
+}
+pub fn scan_close_tag_exact(src: &str, tag: &str) -> Option<usize> {
+  if let CloseTagScan::Matched(n) = scan_close_tag_inner(src, tag, true) { Some(n) } else { None }
+}
+/// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
+pub fn scan_markup_decl(src: &str) -> Option<usize> {
+  scan_markup_decl_in(src, true)
+}
+pub fn find_head_close(s: &str) -> Option<usize> {
+  find_doc_markers_inner(s, true, false, false, false).0
+}
+pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool) -> (Option<usize>, Option<Span>, Option<Span>) {
+  find_doc_markers_inner(s, want_head, want_html, want_body, true)
 }
 const NS_TAGS: [&[u8]; 13] = [b"svg", b"math", b"mglyph", b"malignmark", b"annotation-xml", b"mi", b"mo", b"mn", b"ms", b"mtext", b"foreignobject", b"desc", b"title"];
 const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
@@ -75,11 +117,20 @@ impl Default for NsStack {
   }
 }
 impl NsStack {
-  scan_fns! {
-    fn top(&self) -> Option<u8> = self.len.checked_sub(1).map(|i| self.stack[i as usize]);
-    fn in_foreign(&self) -> bool = self.overflow > 0 || self.top().is_some_and(|f| f <= 3);
-    fn is_root(&self) -> bool = self.len == 0 && self.overflow == 0;
-    fn pop_foreign(&mut self) -> () = { self.overflow = 0; while self.top().is_some_and(|f| f <= 3) { self.len -= 1; } };
+  fn top(&self) -> Option<u8> {
+    self.len.checked_sub(1).map(|i| self.stack[i as usize])
+  }
+  fn in_foreign(&self) -> bool {
+    self.overflow > 0 || self.top().is_some_and(|f| f <= 3)
+  }
+  fn is_root(&self) -> bool {
+    self.len == 0 && self.overflow == 0
+  }
+  fn pop_foreign(&mut self) {
+    self.overflow = 0;
+    while self.top().is_some_and(|f| f <= 3) {
+      self.len -= 1;
+    }
   }
   fn push(&mut self, frame: u8) {
     if self.overflow == 0 && (self.len as usize) < 64 {
@@ -104,7 +155,12 @@ impl NsStack {
     const RAW_TAGS: &[&str] = &["iframe", "noembed", "noframes", "noscript", "plaintext", "script", "style", "textarea", "title", "xmp"];
     const CLOSE_FOREIGN: &[(&[u8], TagPending)] = &[(b"svg", TagPending::CloseNs(0)), (b"math", TagPending::CloseNs(1)), (b"br", TagPending::BreakoutForeign), (b"p", TagPending::BreakoutForeign)];
     const OPEN_HTML: &[(&[u8], TagPending)] = &[(b"template", TagPending::OpenTemplate), (b"svg", TagPending::OpenNs(0)), (b"math", TagPending::OpenNs(1))];
-    let (top, foreign, chk) = (self.top(), self.in_foreign(), |t: &[u8], p: TagPending| check_tag(tag, t, complete, p));
+    let (top, foreign) = (self.top(), self.in_foreign());
+    let chk = |t: &[u8], p: TagPending| match complete {
+      true if tag.eq_ignore_ascii_case(t) => TagMatch::Hit(p),
+      false if tag.len() <= t.len() && t[..tag.len()].eq_ignore_ascii_case(tag) => TagMatch::Partial,
+      _ => TagMatch::None,
+    };
     if !is_open {
       if !foreign {
         return top.filter(|&t| t > 3).map_or(TagMatch::None, |t| chk(NS_TAGS[t as usize], TagPending::CloseNs(t)));
@@ -115,16 +171,22 @@ impl NsStack {
       });
     }
     if foreign {
-      let mut m = top.filter(|&f| f <= 1).map_or(TagMatch::None, |f| chk(NS_TAGS[f as usize], TagPending::OpenNs(f))).or_else(|| chk(b"font", TagPending::ForeignFont));
-      if m == TagMatch::None && self.overflow == 0 {
-        let (ann, ips): (_, &[u8]) = match top {
-          Some(0) => (TagMatch::None, &[10, 11, 12]),
-          Some(1) => (chk(b"annotation-xml", TagPending::MathAnnotationXml), &[5, 6, 7, 8, 9]),
-          _ => (TagMatch::None, &[]),
-        };
-        m = ann.or_else(|| first_match(ips, |f| chk(NS_TAGS[f as usize], TagPending::OpenNs(f))));
-      }
-      return m.or_else(|| first_match(FOREIGN_BREAKOUT_TAGS, |t| chk(t, TagPending::BreakoutForeign)));
+      return top
+        .filter(|&f| f <= 1)
+        .map_or(TagMatch::None, |f| chk(NS_TAGS[f as usize], TagPending::OpenNs(f)))
+        .or_else(|| chk(b"font", TagPending::ForeignFont))
+        .or_else(|| match (self.overflow, top) {
+          (0, Some(0)) => first_match(&[10, 11, 12], |f| chk(NS_TAGS[f as usize], TagPending::OpenNs(f))),
+          (0, Some(1)) => chk(b"annotation-xml", TagPending::MathAnnotationXml).or_else(|| first_match(&[5, 6, 7, 8, 9], |f| chk(NS_TAGS[f as usize], TagPending::OpenNs(f)))),
+          _ => TagMatch::None,
+        })
+        .or_else(|| {
+          if complete {
+            FOREIGN_BREAKOUT_TAGS.binary_search_by(|cand| cand.iter().copied().cmp(tag.iter().map(u8::to_ascii_lowercase))).ok().map_or(TagMatch::None, |_| TagMatch::Hit(TagPending::BreakoutForeign))
+          } else {
+            first_match(FOREIGN_BREAKOUT_TAGS, |t| chk(t, TagPending::BreakoutForeign))
+          }
+        });
     }
     first_match(OPEN_HTML, |(t, p)| chk(t, p))
       .or_else(|| top.filter(|&t| (5..=9).contains(&t)).map_or(TagMatch::None, |_| first_match(&[(b"mglyph" as &[u8], 2u8), (b"malignmark", 3)], |(t, f)| chk(t, TagPending::OpenNs(f)))))
@@ -147,14 +209,11 @@ fn step_script_esc_u8(st: &mut u8, bytes: &[u8]) {
     *st = if *st >= 6 { 6 } else { 3 };
   }
   for &c in tail {
-    *st = if c == b'-' {
-      [0, 2, 5, 4, 5, 5, 7, 8, 8][(*st as usize).min(8)]
-    } else if *st >= 6 {
-      6
-    } else if *st > 0 {
-      3
-    } else {
-      0
+    *st = match (c, *st) {
+      (b'-', s) => [0, 2, 5, 4, 5, 5, 7, 8, 8][(s as usize).min(8)],
+      (_, 6..) => 6,
+      (_, 1..) => 3,
+      _ => 0,
     };
   }
 }
@@ -164,19 +223,12 @@ fn step_comment(st: &mut (u8, u8), bytes: &[u8]) {
     *st = (2, 0);
   }
   for &c in tail {
-    *st = if st.0 == 0 && c == b'-' {
-      (1, 1)
-    } else {
-      (
-        2,
-        if c == b'-' {
-          if st.1 == 3 { 1 } else { (st.1 + 1).min(2) }
-        } else if st.1 == 2 && c == b'!' {
-          3
-        } else {
-          0
-        },
-      )
+    *st = match (*st, c) {
+      ((0, _), b'-') => (1, 1),
+      ((_, 3), b'-') => (2, 1),
+      ((_, d), b'-') => (2, (d + 1).min(2)),
+      ((_, 2), b'!') => (2, 3),
+      _ => (2, 0),
     };
   }
 }
@@ -192,9 +244,6 @@ fn step_tag_attr_state(st: u8, c: u8) -> u8 {
 }
 #[inline]
 fn advance_tag_state_no_eq(mut st: u8, mut seg: &[u8]) -> u8 {
-  if seg.is_empty() {
-    return st;
-  }
   if st == 5 {
     let Some(ws) = seg.iter().position(u8::is_ascii_whitespace) else { return 5 };
     (st, seg) = (1, &seg[ws + 1..]);
@@ -205,17 +254,25 @@ fn advance_tag_state_no_eq(mut st: u8, mut seg: &[u8]) -> u8 {
   if seg.is_empty() {
     return st;
   }
-  let end = seg.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |p| p + 1);
-  if end == 0 {
-    return match st {
-      2 => 3,
-      6 => 1,
-      _ => st,
-    };
+  match seg.iter().rposition(|c| !c.is_ascii_whitespace()) {
+    None => [0, 1, 3, 3, 4, 5, 1][st as usize],
+    Some(p) if seg[p] == b'/' => {
+      if p + 1 < seg.len() {
+        1
+      } else {
+        6
+      }
+    }
+    Some(p) => {
+      if p + 1 < seg.len() {
+        3
+      } else {
+        2
+      }
+    }
   }
-  let s = if seg[end - 1] == b'/' { 6 } else { 2 };
-  if end < seg.len() { if s == 6 { 1 } else { 3 } } else { s }
 }
+#[inline(always)]
 fn skip_quoted_string(bytes: &[u8], q: u8, mut cur: usize) -> Option<usize> {
   let fast_end = (cur + 24).min(bytes.len());
   while cur < fast_end {
@@ -294,9 +351,7 @@ enum TagScanStop {
 fn scan_tag_unquoted_kernel<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8], mut p: usize, st: &mut u8) -> TagScanStop {
   while p < b.len() {
     if *st == 4 {
-      while p < b.len() && b[p].is_ascii_whitespace() {
-        p += 1;
-      }
+      p += b[p..].iter().take_while(|c| c.is_ascii_whitespace()).count();
       if p >= b.len() {
         return TagScanStop::Eof;
       }
@@ -312,12 +367,10 @@ fn scan_tag_unquoted_kernel<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8
       }
       continue;
     }
-    let delim = if STOP_LT {
-      memchr3(b'>', b'<', b'=', &b[p..])
-    } else if STOP_BRACE {
-      memchr3(b'>', b'=', b'{', &b[p..])
-    } else {
-      memchr2(b'>', b'=', &b[p..])
+    let delim = match (STOP_LT, STOP_BRACE) {
+      (true, _) => memchr3(b'>', b'<', b'=', &b[p..]),
+      (false, true) => memchr3(b'>', b'=', b'{', &b[p..]),
+      _ => memchr2(b'>', b'=', &b[p..]),
     };
     let Some(rel) = delim else {
       if STOP_LT {
@@ -327,7 +380,11 @@ fn scan_tag_unquoted_kernel<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8
     };
     let pos = p + rel;
     match b[pos] {
-      b'>' => return TagScanStop::Gt(pos, !(pos > p && b[pos - 1] != b'/') && is_self_closing_before_gt(*st, &b[p..pos])),
+      b'>' => {
+        let seg = &b[p..pos];
+        let sc = if seg.is_empty() { *st == 6 } else { seg[seg.len() - 1] == b'/' && (*st != 5 || seg.iter().any(u8::is_ascii_whitespace)) };
+        return TagScanStop::Gt(pos, sc);
+      }
       b'<' if STOP_LT => {
         *st = advance_tag_state_no_eq(*st, &b[p..pos]);
         return TagScanStop::Lt(pos);
@@ -561,12 +618,9 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
     let attr_start = name_start + html_tag_name_len(&src[name_start..]);
     let tag = &src[name_start..attr_start];
     if !is_open {
-      let (attr_end, after) = match scan_tag_open_with(&src[attr_start..], None) {
-        Ok((_, rest, _)) => (src.len() - rest.len() - 1, src.len() - rest.len()),
-        Err(TagOpenError::UnclosedQuote(_)) => {
-          let gt = attr_start + memchr(b'>', &b[attr_start..])?;
-          (gt, gt + 1)
-        }
+      let after = match scan_tag_open_with(&src[attr_start..], None) {
+        Ok((_, rest, _)) => src.len() - rest.len(),
+        Err(TagOpenError::UnclosedQuote(_)) => attr_start + memchr(b'>', &b[attr_start..])? + 1,
         Err(_) => return None,
       };
       let pending = hit_of(&ns, false, tag);
@@ -578,7 +632,7 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
         ns.apply_ns_pending(pending, false, false);
       } else if !ns.in_foreign()
         && tmpl_ns.is_empty()
-        && let Some(hit) = on_tag(false, tag, pos, attr_start, attr_end)
+        && let Some(hit) = on_tag(false, tag, pos, attr_start, after - 1)
       {
         return Some(hit);
       }
@@ -616,19 +670,14 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
     {
       return Some(hit);
     }
-    i = match pending {
+    i = after;
+    match pending {
       TagPending::OpenRaw("plaintext") => return None,
-      TagPending::OpenRaw(_) => after + find_raw_tag_close(&src[after..], tag)?.1,
-      TagPending::OpenTemplate => {
-        tmpl_ns.push((ns.len, ns.overflow));
-        after
-      }
-      TagPending::OpenNs(_) => {
-        ns.apply_ns_pending(pending, sc, false);
-        after
-      }
-      _ => after,
-    };
+      TagPending::OpenRaw(_) => i += find_raw_tag_close(&src[after..], tag)?.1,
+      TagPending::OpenTemplate => tmpl_ns.push((ns.len, ns.overflow)),
+      TagPending::OpenNs(_) => ns.apply_ns_pending(pending, sc, false),
+      _ => {}
+    }
   }
   None
 }
@@ -654,9 +703,7 @@ fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: 
     let _ = scan_html_data(s, |is_open, tag, pos, attr_start, attr_end| {
       let flags = TagFlags::classify(tag);
       if is_open && flags.is_body() {
-        if want_body {
-          body_span.get_or_insert((attr_start, attr_end));
-        }
+        body_span = body_span.or_else(|| want_body.then_some((attr_start, attr_end)));
         return Some(());
       } else if is_open && want_html && flags.is_html() {
         html_span.get_or_insert((attr_start, attr_end));
@@ -789,16 +836,20 @@ enum ScanMode {
   Cdata(u8),
 }
 #[derive(Clone, Copy)]
+enum ClassifyKind {
+  CloseTemplate,
+  Tag(TagPending),
+  ScriptEsc(u8),
+  Comment,
+  Cdata,
+  BogusDecl,
+  GenericTag,
+}
+#[derive(Clone, Copy)]
 enum Classify {
   None,
   Partial,
-  CloseTemplate(usize),
-  Tag(TagPending, usize),
-  ScriptEsc(u8, usize),
-  Comment(usize),
-  Cdata(usize),
-  BogusDecl(usize),
-  GenericTag(usize),
+  Hit(ClassifyKind, usize),
 }
 fn scan_tag_unquoted_tracked(b: &[u8], i: usize, st: &mut u8, pending: TagPending, t: &mut TagAttrTrack) -> TagScanStop {
   for (p, &c) in b.iter().enumerate().skip(i) {
@@ -833,10 +884,16 @@ pub(crate) struct TemplateScanState {
   buf_len: u8,
 }
 impl TemplateScanState {
-  scan_fns! {
-    #[inline] pub(crate) fn in_foreign(&self) -> bool = self.ns.in_foreign();
-    #[inline] pub(crate) fn is_html_data(&self) -> bool = self.mode == ScanMode::Data && self.raw_tag.is_none() && !self.in_foreign();
-    fn scan_lt(&mut self, s: &str, pos: usize, out: &mut String) -> Option<usize> = self.scan_cand(&s.as_bytes()[pos..s.len().min(pos + SCAN_LOOKAHEAD)], 0, out).map(|adv| pos + adv);
+  #[inline]
+  pub(crate) fn in_foreign(&self) -> bool {
+    self.ns.in_foreign()
+  }
+  #[inline]
+  pub(crate) fn is_html_data(&self) -> bool {
+    self.mode == ScanMode::Data && self.raw_tag.is_none() && !self.in_foreign()
+  }
+  fn scan_lt(&mut self, s: &str, pos: usize, out: &mut String) -> Option<usize> {
+    self.scan_cand(&s.as_bytes()[pos..s.len().min(pos + SCAN_LOOKAHEAD)], 0, out).map(|adv| pos + adv)
   }
   #[inline(always)]
   pub(crate) fn emit_direct(&mut self, out: &mut String, scratch: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
@@ -931,20 +988,20 @@ impl TemplateScanState {
       return Classify::Partial;
     }
     let (c1, mut partial) = (cand[1], false);
-    let mut check = |pre: &[u8], name: &[u8], exact: bool, make: fn(usize) -> Classify| match if exact {
-      (cand[..cand.len().min(pre.len())] == pre[..cand.len().min(pre.len())]).then_some(cand.len() >= pre.len())
-    } else {
-      match_tag_prefix(cand, pre, name)
-    } {
-      Some(true) => Some(make(pre.len() + name.len())),
-      Some(false) => {
-        partial = true;
-        None
+    let mut check = |pre: &[u8], name: &[u8], exact: bool, kind: ClassifyKind| {
+      let (total, n) = (pre.len() + name.len(), cand.len().min(pre.len() + name.len()));
+      let p = n.min(pre.len());
+      if cand[..p] != pre[..p] || (!exact && !cand[p..n].eq_ignore_ascii_case(&name[..n - p])) {
+        return None;
       }
-      None => None,
+      if cand.len() < total || (!exact && cand.len() == total) {
+        partial = true;
+        return None;
+      }
+      (exact || is_boundary_byte(cand[total])).then_some(Classify::Hit(kind, total))
     };
     if c1 == b'/'
-      && let Some(m) = check(b"</", b"template", false, Classify::CloseTemplate)
+      && let Some(m) = check(b"</", b"template", false, ClassifyKind::CloseTemplate)
     {
       return m;
     }
@@ -953,16 +1010,16 @@ impl TemplateScanState {
     }
     if let Some(rt) = self.raw_tag {
       let m = match rt {
-        "script" if self.script_esc == 0 => check(b"<!--", b"", true, Classify::Comment).or_else(|| check(b"</", b"script", false, |n| Classify::Tag(TagPending::CloseRaw, n))),
-        "script" if self.script_esc < 6 => check(b"</", b"script", false, |n| Classify::Tag(TagPending::CloseRaw, n)).or_else(|| check(b"<", b"script", false, |n| Classify::ScriptEsc(6, n))),
-        "script" => check(b"</", b"script", false, |n| Classify::ScriptEsc(3, n)),
+        "script" if self.script_esc == 0 => check(b"<!--", b"", true, ClassifyKind::Comment).or_else(|| check(b"</", b"script", false, ClassifyKind::Tag(TagPending::CloseRaw))),
+        "script" if self.script_esc < 6 => check(b"</", b"script", false, ClassifyKind::Tag(TagPending::CloseRaw)).or_else(|| check(b"<", b"script", false, ClassifyKind::ScriptEsc(6))),
+        "script" => check(b"</", b"script", false, ClassifyKind::ScriptEsc(3)),
         "plaintext" => None,
-        _ => check(b"</", rt.as_bytes(), false, |n| Classify::Tag(TagPending::CloseRaw, n)),
+        _ => check(b"</", rt.as_bytes(), false, ClassifyKind::Tag(TagPending::CloseRaw)),
       };
       return m.unwrap_or(if partial { Classify::Partial } else { Classify::None });
     }
     if c1 == b'!'
-      && let Some(m) = check(b"<!--", b"", true, Classify::Comment).or_else(|| self.in_foreign().then(|| check(b"<![CDATA[", b"", true, Classify::Cdata)).flatten())
+      && let Some(m) = check(b"<!--", b"", true, ClassifyKind::Comment).or_else(|| self.in_foreign().then(|| check(b"<![CDATA[", b"", true, ClassifyKind::Cdata)).flatten())
     {
       return m;
     }
@@ -972,10 +1029,10 @@ impl TemplateScanState {
     let (is_open, start) = match c1 {
       b'/' => match cand.get(2).copied() {
         Some(b) if b.is_ascii_alphabetic() => (false, 2),
-        Some(_) => return Classify::BogusDecl(2),
+        Some(_) => return Classify::Hit(ClassifyKind::BogusDecl, 2),
         None => return Classify::Partial,
       },
-      b'!' | b'?' => return Classify::BogusDecl(2),
+      b'!' | b'?' => return Classify::Hit(ClassifyKind::BogusDecl, 2),
       b if b.is_ascii_alphabetic() => (true, 1),
       _ => return Classify::None,
     };
@@ -983,12 +1040,12 @@ impl TemplateScanState {
     let complete = end < cand.len();
     if complete || cand.len() < SCAN_LOOKAHEAD {
       match self.ns.classify_tag(is_open, &cand[start..end], complete) {
-        TagMatch::Hit(pending) => return Classify::Tag(pending, end),
+        TagMatch::Hit(pending) => return Classify::Hit(ClassifyKind::Tag(pending), end),
         TagMatch::Partial => return Classify::Partial,
         TagMatch::None => {}
       }
     }
-    Classify::GenericTag(2)
+    Classify::Hit(ClassifyKind::GenericTag, 2)
   }
   fn finish_tag(&mut self, pending: TagPending, self_closing: bool) {
     self.mode = ScanMode::Data;
@@ -1006,8 +1063,7 @@ impl TemplateScanState {
     }
   }
   fn scan_cand(&mut self, cand: &[u8], old: usize, out: &mut String) -> Option<usize> {
-    let cls = self.classify(cand);
-    let len = match cls {
+    let (kind, len) = match self.classify(cand) {
       Classify::Partial => {
         self.buf[..cand.len()].copy_from_slice(cand);
         self.buf_len = cand.len() as u8;
@@ -1022,29 +1078,28 @@ impl TemplateScanState {
         }
         return Some(usize::from(old == 0));
       }
-      Classify::CloseTemplate(n) | Classify::Tag(_, n) | Classify::ScriptEsc(_, n) | Classify::Comment(n) | Classify::Cdata(n) | Classify::BogusDecl(n) | Classify::GenericTag(n) => n,
+      Classify::Hit(kind, n) => (kind, n),
     };
     self.buf_len = 0;
     let tok = String::from_utf8_lossy(&cand[..len.max(old)]);
-    if matches!(cls, Classify::Tag(TagPending::OpenRaw("plaintext"), _)) || (matches!(cls, Classify::CloseTemplate(_)) && !(self.is_html_data() && self.depth > 0)) {
+    if matches!(kind, ClassifyKind::Tag(TagPending::OpenRaw("plaintext"))) || (matches!(kind, ClassifyKind::CloseTemplate) && !(self.is_html_data() && self.depth > 0)) {
       out.extend(["&lt;", &tok[1..]]);
     } else {
       out.push_str(&tok);
-      match cls {
-        Classify::CloseTemplate(_) => (self.depth, self.mode) = (self.depth - 1, ScanMode::Tag(1, 0, TagPending::None)),
-        Classify::Tag(p, _) => {
+      match kind {
+        ClassifyKind::CloseTemplate => (self.depth, self.mode) = (self.depth - 1, ScanMode::Tag(1, 0, TagPending::None)),
+        ClassifyKind::Tag(p) => {
           if matches!(p, TagPending::ForeignFont | TagPending::MathAnnotationXml) {
             self.attr_track = TagAttrTrack::default();
           }
           self.mode = ScanMode::Tag(1, 0, p);
         }
-        Classify::ScriptEsc(v, _) => self.script_esc = v,
-        Classify::Comment(_) if self.raw_tag == Some("script") => self.script_esc = 1,
-        Classify::Comment(_) => self.mode = ScanMode::Comment((0, 0)),
-        Classify::Cdata(_) => self.mode = ScanMode::Cdata(0),
-        Classify::BogusDecl(_) => self.mode = ScanMode::BogusDecl,
-        Classify::GenericTag(_) => self.mode = ScanMode::Tag(0, 0, TagPending::None),
-        Classify::None | Classify::Partial => {}
+        ClassifyKind::ScriptEsc(v) => self.script_esc = v,
+        ClassifyKind::Comment if self.raw_tag == Some("script") => self.script_esc = 1,
+        ClassifyKind::Comment => self.mode = ScanMode::Comment((0, 0)),
+        ClassifyKind::Cdata => self.mode = ScanMode::Cdata(0),
+        ClassifyKind::BogusDecl => self.mode = ScanMode::BogusDecl,
+        ClassifyKind::GenericTag => self.mode = ScanMode::Tag(0, 0, TagPending::None),
       }
     }
     Some(len.saturating_sub(old))

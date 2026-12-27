@@ -11,7 +11,6 @@ pub enum HeadElement {
   HttpEquiv { http_equiv: String, content: String },
   Preload { href: String, as_type: String, crossorigin: Option<String> },
 }
-
 impl HeadElement {
   pub fn byte_len(&self) -> usize {
     match self {
@@ -47,14 +46,27 @@ impl Drop for HtmlNode {
     }
   }
 }
-macro_rules! node_fns { ($($n:ident($($p:tt)*) -> Self = $b:expr;)*) => { $(pub fn $n($($p)*) -> Self { $b })* }; }
 impl HtmlNode {
-  node_fns! {
-    text(s: impl Into<String>) -> Self = Self::Text(s.into());
-    element(tag: impl Into<String>) -> Self = Self::Element { tag: tag.into(), attrs: Vec::new(), children: Vec::new() };
-    attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self = { if let Self::Element { attrs, .. } = &mut self { attrs.push((name.into(), value.into())); } self };
-    child(self, child: impl Into<Self>) -> Self = self.children([child]);
-    children(mut self, items: impl IntoIterator<Item = impl Into<Self>>) -> Self = { if let Self::Element { children, .. } = &mut self { children.extend(items.into_iter().map(Into::into)); } self };
+  pub fn text(s: impl Into<String>) -> Self {
+    Self::Text(s.into())
+  }
+  pub fn element(tag: impl Into<String>) -> Self {
+    Self::Element { tag: tag.into(), attrs: Vec::new(), children: Vec::new() }
+  }
+  pub fn attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    if let Self::Element { attrs, .. } = &mut self {
+      attrs.push((name.into(), value.into()));
+    }
+    self
+  }
+  pub fn child(self, child: impl Into<Self>) -> Self {
+    self.children([child])
+  }
+  pub fn children(mut self, items: impl IntoIterator<Item = impl Into<Self>>) -> Self {
+    if let Self::Element { children, .. } = &mut self {
+      children.extend(items.into_iter().map(Into::into));
+    }
+    self
   }
 }
 impl From<String> for HtmlNode {
