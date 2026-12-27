@@ -1366,16 +1366,6 @@ impl CompiledSchema {
           self.eval_object_fallback::<M, Validate>(obj, entries, d + 1, 0, steps).map_err(|e| M::push_seg(e, Seg::Index(i)))
         })
       }
-      CompiledNode::String { min_len: 0, max_len: u32::MAX, format: None } => {
-        arr.iter().enumerate().try_for_each(|(i, item)| if matches!(item, ConfigValue::String(_)) { Ok(()) } else { Err(M::err_at(Seg::Index(i), || format!("expected string, got {}", item.kind()))) })
-      }
-      CompiledNode::String { min_len, max_len, format } => {
-        let hi = if max_len == u32::MAX { usize::MAX } else { max_len as usize };
-        arr.iter().enumerate().try_for_each(|(i, item)| {
-          let ConfigValue::String(s) = item else { return Err(M::err_at(Seg::Index(i), || format!("expected string, got {}", item.kind()))) };
-          check_str::<M>(s, min_len as usize, hi, format).map_err(|e| M::push_seg(e, Seg::Index(i)))
-        })
-      }
       CompiledNode::Union(uid) => arr.iter().enumerate().try_for_each(|(i, item)| self.eval_union::<M, Validate>(uid, item, d + 1, false, steps).map_err(|e| M::push_seg(e, Seg::Index(i)))),
       _ => arr.iter().enumerate().try_for_each(|(i, item)| self.eval_node::<M, Validate>(items, item, d + 1, steps).map_err(|e| M::push_seg(e, Seg::Index(i)))),
     }
