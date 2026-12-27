@@ -257,15 +257,9 @@ mod posix {
         return Ok(WitnessAdvanceOutcome::Advanced);
       }
       let bytes = encode_postcard_bounded(&next, MAX_WITNESS_STATE_BYTES).map_err(|e| map_encode_bounded_err(&next, e, "witness origin state bytes"))?;
-      let tmp = store_posix::stage_temp_file(&self.root, &self.root_dir, &rel, &bytes, STORE_KIND)?;
-      if let Err(err) = store_posix::reject_symlink_components(&self.root, &self.root_dir, &rel, STORE_KIND) {
-        let _ = self.root_dir.remove_file(&tmp);
-        return Err(err);
-      }
-      if let Err(err) = self.root_dir.rename(&tmp, &self.root_dir, &rel) {
-        let _ = self.root_dir.remove_file(&tmp);
-        return Err(store_posix::rel_io_err(&self.root, &rel, err));
-      }
+      let (_, leaf) = store_posix::split_parent_leaf(&rel, STORE_KIND)?;
+      let staged = store_posix::stage_temp_file(&self.root, &self.root_dir, &rel, &bytes, STORE_KIND)?;
+      staged.publish_to(&self.root, &self.root_dir, &rel, leaf, STORE_KIND)?;
       store_posix::sync_dir(&self.root, &self.root_dir, Path::new(""), STORE_KIND)?;
       Ok(WitnessAdvanceOutcome::Advanced)
     }

@@ -125,6 +125,25 @@ fn int_range_err(i: i64, ty: &'static str) -> ConfigDecodeError {
   ConfigDecodeError::Message(format!("integer {i} out of range for {ty}"))
 }
 
+#[cold]
+#[inline(never)]
+fn prefix_field_error(key: &str, err: ConfigDecodeError) -> ConfigDecodeError {
+  match err {
+    ConfigDecodeError::DepthExceeded { max } => ConfigDecodeError::DepthExceeded { max },
+    ConfigDecodeError::Message(msg) => {
+      let prefixed = if let Some((head, _)) = msg.split_once(": ")
+        && !head.is_empty()
+        && head.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+      {
+        format!("{key}.{msg}")
+      } else {
+        format!("{key}: {msg}")
+      };
+      ConfigDecodeError::Message(prefixed)
+    }
+  }
+}
+
 /// Reusable bounded-depth Serde `Deserializer` over any [`ConfigNode`].
 #[derive(Clone, Copy)]
 pub struct ConfigNodeDeserializer<N> {
@@ -198,7 +217,7 @@ impl<'de, N: ConfigNode<'de>> de::Deserializer<'de> for ConfigNodeDeserializer<N
           }
           MapSource::Normalized(out.into_iter())
         };
-        visitor.visit_map(NodeMapAccess { source, next_val: None, options: self.options, depth: self.depth })
+        visitor.visit_map(NodeMapAccess { source, active_key: None, next_val: None, options: self.options, depth: self.depth })
       }
     }
   }
@@ -272,6 +291,7 @@ enum MapSource<'de, N> {
 }
 struct NodeMapAccess<'de, N> {
   source: MapSource<'de, N>,
+  active_key: Option<Cow<'de, str>>,
   next_val: Option<N>,
   options: ConfigDecodeOptions,
   depth: usize,
@@ -296,25 +316,49 @@ impl<'de, N: ConfigNode<'de>> NodeMapAccess<'de, N> {
     }
   }
 }
+#[inline]
+fn deserialize_cow_key<'de, K: DeserializeSeed<'de>>(key: &Cow<'de, str>, seed: K) -> Result<K::Value, ConfigDecodeError> {
+  match key {
+    Cow::Borrowed(s) => seed.deserialize(de::value::BorrowedStrDeserializer::<ConfigDecodeError>::new(s)),
+    Cow::Owned(s) => seed.deserialize(de::value::StrDeserializer::<ConfigDecodeError>::new(s.as_str())),
+  }
+}
 impl<'de, N: ConfigNode<'de>> MapAccess<'de> for NodeMapAccess<'de, N> {
   type Error = ConfigDecodeError;
   #[inline]
   fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-    let Some((k, v)) = self.next_pair() else { return Ok(None) };
+    let Some((k, v)) = self.next_pair() else {
+      self.active_key = None;
+      return Ok(None);
+    };
     self.next_val = Some(v);
-    let key_de: de::value::CowStrDeserializer<'de, ConfigDecodeError> = IntoDeserializer::into_deserializer(k);
-    seed.deserialize(key_de).map(Some)
+    let key_ref = self.active_key.insert(k);
+    deserialize_cow_key(key_ref, seed).map(Some)
   }
   #[inline]
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+    let key = self.active_key.take();
     let node = self.next_val.take().ok_or_else(|| ConfigDecodeError::Message("missing map value".into()))?;
-    seed.deserialize(child_deserializer(node, self.options, self.depth)?)
+    let res = match child_deserializer(node, self.options, self.depth) {
+      Ok(de) => seed.deserialize(de),
+      Err(err) => Err(err),
+    };
+    match (res, key) {
+      (Ok(v), _) => Ok(v),
+      (Err(err), Some(k)) => Err(prefix_field_error(&k, err)),
+      (Err(err), None) => Err(err),
+    }
   }
   #[inline]
   fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, kseed: K, vseed: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
     let Some((k, node)) = self.next_pair() else { return Ok(None) };
-    let key_de: de::value::CowStrDeserializer<'de, ConfigDecodeError> = IntoDeserializer::into_deserializer(k);
-    Ok(Some((kseed.deserialize(key_de)?, vseed.deserialize(child_deserializer(node, self.options, self.depth)?)?)))
+    let key = deserialize_cow_key(&k, kseed)?;
+    let val = match child_deserializer(node, self.options, self.depth) {
+      Ok(de) => vseed.deserialize(de),
+      Err(err) => Err(err),
+    }
+    .map_err(|err| prefix_field_error(&k, err))?;
+    Ok(Some((key, val)))
   }
   #[inline]
   fn size_hint(&self) -> Option<usize> {
