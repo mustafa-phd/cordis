@@ -4519,12 +4519,11 @@ impl Context {
       let res = catch_sync(name, || f(payload));
       (!matches!(res, Ok(None))).then_some(res)
     };
-    (0..fast.len())
-      .find_map(|i| {
-        let (e, f) = fast.get(i);
-        call_one(i, e, f)
-      })
-      .unwrap_or(Ok(None))
+    match fast {
+      FastSlice::One { entry, f } => call_one(0, entry, f).unwrap_or(Ok(None)),
+      FastSlice::Two { e0, f0, e1, f1 } => call_one(0, e0, f0).or_else(|| call_one(1, e1, f1)).unwrap_or(Ok(None)),
+      FastSlice::Many { entries, fns } => entries.iter().zip(fns).enumerate().find_map(|(i, (e, f))| call_one(i, e, f)).unwrap_or(Ok(None)),
+    }
   }
   async fn run_fast_bail_async<P, R>(shard: &EventShard, snap: &HookSnap, fast: &FastBailAsync<P, Option<R>>, scope: &Scope, payload: Arc<P>) -> Result<Option<R>, CoreError> {
     let (all_unscoped, scopes, target_scope, snap_ep, len, mut payload) = (snap.all_unscoped, &snap.scopes, scope.0.as_slice(), snap.dispose_epoch, fast.len(), Some(payload));
