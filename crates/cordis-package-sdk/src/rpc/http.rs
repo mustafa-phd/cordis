@@ -115,9 +115,9 @@ impl HttpResponseStream {
         return Err(format!("http response stream exceeded max_bytes limit ({} > {max_bytes})", out.len().saturating_add(resp.chunk.len())));
       }
       if out.is_empty() {
-        out = resp.chunk;
+        out = resp.chunk
       } else {
-        out.extend_from_slice(&resp.chunk);
+        out.extend_from_slice(&resp.chunk)
       }
       if resp.eof {
         return Ok(out);

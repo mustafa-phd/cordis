@@ -13,8 +13,6 @@ pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 pub const BYTES_CONTENT_TYPE: &str = "application/octet-stream";
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
-const UNSUPPORTED_OUTGOING: &str = "wasi:http/outgoing-handler@0.2.0 requires wasm32 with the `wasi-http` feature";
 
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 #[doc(hidden)]
@@ -207,12 +205,10 @@ fn parse_request_target_slow(input: String) -> (Option<Scheme>, Option<String>, 
     _ => Scheme::Other(s.to_ascii_lowercase()),
   };
   let rem = rest[auth_end..].split_once('#').map_or(&rest[auth_end..], |(b, _)| b);
-  let pq = if rem.is_empty() {
-    String::from("/")
-  } else if rem.starts_with('?') {
-    format!("/{rem}")
-  } else {
-    String::from(rem)
+  let pq = match rem {
+    "" => String::from("/"),
+    r if r.starts_with('?') => format!("/{r}"),
+    r => String::from(r),
   };
   (Some(scheme), Some(String::from(&rest[..auth_end])), pq)
 }
@@ -405,29 +401,19 @@ pub trait StreamingHttpHandler {
 }
 pub fn dispatch_handler<H: HttpHandler>(request: Request) -> Response {
   let limit = H::max_request_body_bytes();
-  if request.body.len() > limit {
-    return HttpError::RequestBodyTooLarge { size: request.body.len(), limit }.to_response();
-  }
-  H::handle(request).into_response()
+  if request.body.len() > limit { HttpError::RequestBodyTooLarge { size: request.body.len(), limit }.to_response() } else { H::handle(request).into_response() }
 }
 
 fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Result<(), HttpError> {
   headers.validate().map_err(|m| HttpError::InvalidHeader(String::from(m)))?;
-  for (n, _) in headers.iter() {
-    if is_forbidden_http_header(n) {
-      return Err(HttpError::InvalidHeader(format!("forbidden HTTP header `{n}`")));
-    }
-    if is_trailer && is_forbidden_http_trailer(n) {
-      return Err(HttpError::InvalidHeader(format!("forbidden HTTP trailer `{n}`")));
-    }
-  }
-  Ok(())
+  headers.iter().try_for_each(|(n, _)| match () {
+    _ if is_forbidden_http_header(n) => Err(HttpError::InvalidHeader(format!("forbidden HTTP header `{n}`"))),
+    _ if is_trailer && is_forbidden_http_trailer(n) => Err(HttpError::InvalidHeader(format!("forbidden HTTP trailer `{n}`"))),
+    _ => Ok(()),
+  })
 }
 fn validate_head(status: u16, headers: &HttpHeaders) -> Result<(), HttpError> {
-  if !(100..=599).contains(&status) {
-    return Err(HttpError::InvalidStatus(status));
-  }
-  validate_headers(headers, false)
+  if !(100..=599).contains(&status) { Err(HttpError::InvalidStatus(status)) } else { validate_headers(headers, false) }
 }
 
 // --- Streaming HTTP request & response bodies ---
@@ -455,25 +441,19 @@ impl IncomingBodyStream {
       if next > max_bytes {
         return Err(if self.is_request { HttpError::RequestBodyTooLarge { size: next, limit: max_bytes } } else { HttpError::BodyTooLarge { size: next, limit: max_bytes } });
       }
-      if out.is_empty() {
-        out = chunk;
-      } else {
-        out.extend_from_slice(&chunk);
-      }
+      if out.is_empty() { out = chunk } else { out.extend_from_slice(&chunk) }
     }
     Ok(out)
   }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 pub struct OutgoingBodyWriter {
   suppress_body: bool,
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
   stream: Option<wit::wasi::io::streams::OutputStream>,
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
   body: Option<wit::wasi::http::types::OutgoingBody>,
-}
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
-pub struct OutgoingBodyWriter {
-  suppress_body: bool,
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
   slot: Rc<RefCell<Option<Response>>>,
 }
 impl OutgoingBodyWriter {
@@ -482,14 +462,11 @@ impl OutgoingBodyWriter {
   }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 pub struct ResponseWriter {
   suppress_body: bool,
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
   outparam: Rc<RefCell<Option<wit::wasi::http::types::ResponseOutparam>>>,
-}
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
-pub struct ResponseWriter {
-  suppress_body: bool,
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
   slot: Rc<RefCell<Option<Response>>>,
 }
 impl ResponseWriter {
@@ -625,6 +602,10 @@ mod imp {
     }
   }
   impl IncomingBodyStream {
+    fn from_wit(is_request: bool, b: types::IncomingBody, err_msg: &str) -> Result<Self, HttpError> {
+      let s = wit_ok(b.stream(), err_msg)?;
+      Ok(Self { is_request, stream: Some(s), body: Some(b), future_trailers: None, trailers: None })
+    }
     pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
       let Some(st) = self.stream.as_ref() else { return Ok(None) };
       loop {
@@ -736,11 +717,9 @@ mod imp {
     let (method, path_with_query, scheme, authority, headers) =
       (from_wit_method(r.method()), r.path_with_query().unwrap_or_else(|| String::from("/")), r.scheme().map(from_wit_scheme), r.authority(), decode_headers(&r.headers()));
     let is_head = method == Method::Head;
-    let body = match r.consume().map_err(|()| "failed to consume incoming HTTP request body").and_then(|b| {
-      b.stream().map(|s| IncomingBodyStream { is_request: true, stream: Some(s), body: Some(b), future_trailers: None, trailers: None }).map_err(|()| "failed to open incoming HTTP body stream")
-    }) {
+    let body = match wit_ok(r.consume(), "failed to consume incoming HTTP request body").and_then(|b| IncomingBodyStream::from_wit(true, b, "failed to open incoming HTTP body stream")) {
       Ok(b) => b,
-      Err(msg) => return write_response_out(response_out, Response::internal_error(msg), is_head),
+      Err(err) => return write_response_out(response_out, Response::internal_error(err.to_string()), is_head),
     };
     run(StreamingRequest { method, path_with_query, scheme, authority, headers, body }, response_out, is_head);
   }
@@ -791,8 +770,8 @@ mod imp {
       let resp = res.map_err(|()| transport("outgoing HTTP response already consumed"))?.map_err(|e| map_error_code(&e))?;
       let (status, headers) = (resp.status(), decode_headers(&resp.headers()));
       let b = wit_ok(resp.consume(), "failed to consume incoming HTTP response body")?;
-      let s = wit_ok(b.stream(), "failed to open incoming HTTP response body stream")?;
-      Ok(Some(StreamingResponse { status, headers, body: IncomingBodyStream { is_request: false, stream: Some(s), body: Some(b), future_trailers: None, trailers: None }, trailers: None }))
+      let body = IncomingBodyStream::from_wit(false, b, "failed to open incoming HTTP response body stream")?;
+      Ok(Some(StreamingResponse { status, headers, body, trailers: None }))
     }
     pub fn wait(mut self) -> Result<StreamingResponse, HttpError> {
       self.future.as_ref().ok_or_else(|| transport(AWAITED))?.subscribe().block();
@@ -851,10 +830,7 @@ mod imp {
       Ok(Some(self.data[self.offset - n..self.offset].to_vec()))
     }
     pub fn trailers(&mut self) -> Result<Option<HttpHeaders>, HttpError> {
-      if !self.eof {
-        return Err(HttpError::Transport(String::from("cannot read HTTP trailers before body stream reaches EOF")));
-      }
-      Ok(self.trailers.clone())
+      if !self.eof { Err(HttpError::Transport(String::from("cannot read HTTP trailers before body stream reaches EOF"))) } else { Ok(self.trailers.clone()) }
     }
   }
   impl OutgoingBodyWriter {
@@ -888,7 +864,7 @@ mod imp {
     }
   }
   macro_rules! unsup_outgoing {
-    ($($vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty;)*) => { $($vis fn $name($($args)*) -> Result<$ret, HttpError> { Err(HttpError::Unsupported(UNSUPPORTED_OUTGOING)) })* };
+    ($($vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty;)*) => { $($vis fn $name($($args)*) -> Result<$ret, HttpError> { Err(HttpError::Unsupported("wasi:http/outgoing-handler@0.2.0 requires wasm32 with the `wasi-http` feature")) })* };
   }
   impl PendingOutgoingResponse {
     unsup_outgoing! {

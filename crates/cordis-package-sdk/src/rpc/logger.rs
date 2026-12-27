@@ -36,10 +36,7 @@ fn log_borrowed(level: LogLevel, target: &str, message: &str, defaults: &[(Strin
 }
 #[inline]
 fn finish_fields(count: usize, extra_len: usize, payload: &[u8]) -> Result<(), String> {
-  if count != extra_len {
-    return Err(String::from("fields iterator shorter than size_hint"));
-  }
-  call_raw(SERVICE_LOGGER, "log", payload).map(|_| ())
+  if count != extra_len { Err(String::from("fields iterator shorter than size_hint")) } else { call_raw(SERVICE_LOGGER, "log", payload).map(|_| ()) }
 }
 #[cold]
 fn spill_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut buf: Vec<u8>, mut count: usize, extra_len: usize, iter: I) -> Result<(), String> {

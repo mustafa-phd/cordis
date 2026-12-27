@@ -205,15 +205,20 @@ pub mod server {
       WireCursorError::BadUtf8 => "postcard deserialize invalid UTF-8",
     })
   }
-  #[inline]
-  fn read_pairs<T>(c: &mut WireCursor<'_>, mut out: T, reserve: impl FnOnce(&mut T, usize), mut push: impl FnMut(&mut T, String, String)) -> Result<T, String> {
+  #[inline(always)]
+  fn read_pair_len(c: &mut WireCursor<'_>) -> Result<usize, String> {
     let len = c.read_varint_usize().map_err(wire_err)?;
     if len > c.remaining_len() / 2 {
       return Err(wire_err(WireCursorError::UnexpectedEnd));
     }
-    reserve(&mut out, len);
+    Ok(len)
+  }
+  #[inline]
+  fn read_pairs(c: &mut WireCursor<'_>) -> Result<Vec<(String, String)>, String> {
+    let len = read_pair_len(c)?;
+    let mut out = Vec::with_capacity(len);
     for _ in 0..len {
-      push(&mut out, String::from(c.read_str().map_err(wire_err)?), String::from(c.read_str().map_err(wire_err)?));
+      out.push((String::from(c.read_str().map_err(wire_err)?), String::from(c.read_str().map_err(wire_err)?)));
     }
     Ok(out)
   }
@@ -223,14 +228,24 @@ pub mod server {
     }
     let mut c = WireCursor::new(bytes);
     let (method, url, path) = (String::from(c.read_str().map_err(wire_err)?), String::from(c.read_str().map_err(wire_err)?), String::from(c.read_str().map_err(wire_err)?));
-    let query = read_pairs(&mut c, Vec::new(), Vec::reserve, |v, k, x| v.push((k, x)))?;
-    let headers = read_pairs(&mut c, Vec::new(), Vec::reserve, |v, k, x| v.push((k, x)))?;
-    let params = read_pairs(&mut c, BTreeMap::new(), |_, _| {}, |m, k, x| _ = m.insert(k, x))?;
-    let body = c.read_len_bytes().map_err(wire_err)?.to_vec();
-    if !c.is_empty() {
-      return Err(GuestError::TrailingBytes { remaining: c.remaining_len() }.to_string());
+    let (query, headers) = (read_pairs(&mut c)?, read_pairs(&mut c)?);
+    let mut params = BTreeMap::new();
+    for _ in 0..read_pair_len(&mut c)? {
+      params.insert(String::from(c.read_str().map_err(wire_err)?), String::from(c.read_str().map_err(wire_err)?));
     }
-    Ok(HttpRequestEnvelope { method, url, path, query, headers, params, body })
+    let body = c.read_len_bytes().map_err(wire_err)?.to_vec();
+    if !c.is_empty() { Err(GuestError::TrailingBytes { remaining: c.remaining_len() }.to_string()) } else { Ok(HttpRequestEnvelope { method, url, path, query, headers, params, body }) }
+  }
+  #[inline(always)]
+  fn write_http_response(w: &mut impl WireOut, resp: &HttpResponseEnvelope) {
+    w.write_varint(u64::from(resp.status));
+    w.write_lp(resp.status_text.as_bytes());
+    w.write_varint(resp.headers.len() as u64);
+    for (k, v) in &resp.headers {
+      w.write_lp(k.as_bytes());
+      w.write_lp(v.as_bytes());
+    }
+    w.write_lp(&resp.body);
   }
   fn encode_http_response(resp: &HttpResponseEnvelope) -> Result<Vec<u8>, String> {
     let exact = varint_u64_len(u64::from(resp.status))
@@ -241,15 +256,14 @@ pub mod server {
     if exact > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
       return Err(payload_too_large(exact));
     }
-    let mut out = Vec::with_capacity(exact);
-    out.write_varint(u64::from(resp.status));
-    out.write_lp(resp.status_text.as_bytes());
-    out.write_varint(resp.headers.len() as u64);
-    for (k, v) in &resp.headers {
-      out.write_lp(k.as_bytes());
-      out.write_lp(v.as_bytes());
+    if exact <= 128 {
+      let mut buf = [0u8; 128];
+      let mut w = SliceOut { buf: &mut buf, pos: 0 };
+      write_http_response(&mut w, resp);
+      return Ok(w.buf[..w.pos].to_vec());
     }
-    out.write_lp(&resp.body);
+    let mut out = Vec::with_capacity(exact);
+    write_http_response(&mut out, resp);
     Ok(out)
   }
   pub fn on_route<F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(event_name: &str, mut handler: F) {

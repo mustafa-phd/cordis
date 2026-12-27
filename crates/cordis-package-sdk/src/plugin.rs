@@ -22,22 +22,26 @@ pub trait CordisPlugin {
 fn fmt_cfg_err(e: GuestError) -> String {
   format!("config decode failed: {e}")
 }
-#[inline]
-fn apply_empty_config<P: CordisPlugin>() -> Result<(), String> {
+#[cold]
+fn apply_empty_fallback<P: CordisPlugin>() -> Result<(), String> {
   const EMPTY_ARR: WireConfigValue = WireConfigValue::Array(Vec::new());
-  if core::mem::size_of::<P::Config>() == 0
-    && let Ok(cfg) = runtime::decode_raw::<P::Config>(&[])
-  {
-    return P::apply(cfg);
-  }
-  let cfg = config::decode_empty_object::<P::Config>()
-    .or_else(|_| runtime::decode_raw::<P::Config>(&[]).map_err(GuestError::from))
+  let cfg = runtime::decode_raw::<P::Config>(&[])
+    .map_err(GuestError::from)
     .or_else(|_| config::decode_wire_config::<P::Config>(&WireConfigValue::Null))
     .or_else(|_| config::decode_wire_config::<P::Config>(&EMPTY_ARR))
     .map_err(fmt_cfg_err)?;
   P::apply(cfg)
 }
 #[inline]
+fn apply_empty_config<P: CordisPlugin>() -> Result<(), String> {
+  if core::mem::size_of::<P::Config>() == 0
+    && let Ok(cfg) = runtime::decode_raw::<P::Config>(&[])
+  {
+    return P::apply(cfg);
+  }
+  config::decode_empty_object::<P::Config>().map_or_else(|_| apply_empty_fallback::<P>(), P::apply)
+}
+#[inline(never)]
 fn apply_wire_fallback<P: CordisPlugin>(config_bytes: &[u8], raw_err: PostcardDecodeError) -> Result<(), String> {
   if matches!(raw_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
     return Err(fmt_cfg_err(GuestError::from(raw_err)));
