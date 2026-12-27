@@ -349,29 +349,10 @@ fn find_ls_or_ps_from(b: &[u8], mut pos: usize, lim: usize) -> Option<usize> {
 
 #[inline]
 fn find_script_json_first(b: &[u8]) -> Option<usize> {
-  if b.len() >= 64 {
-    return match memchr3(b'&', b'<', b'>', b) {
-      None => memchr(0xE2, b).and_then(|rel| find_ls_or_ps_from(b, rel, b.len())),
-      Some(p1) => {
-        let e2 = if p1 >= 16 { memchr(0xE2, &b[..p1]) } else { b[..p1].iter().position(|&c| c == 0xE2) };
-        Some(e2.and_then(|rel| find_ls_or_ps_from(b, rel, p1)).unwrap_or(p1))
-      }
-    };
+  match memchr3(b'&', b'<', b'>', b) {
+    None => memchr(0xE2, b).and_then(|rel| find_ls_or_ps_from(b, rel, b.len())),
+    Some(p1) => Some(memchr(0xE2, &b[..p1]).and_then(|rel| find_ls_or_ps_from(b, rel, p1)).unwrap_or(p1)),
   }
-  let (chunks, rem) = b.as_chunks::<8>();
-  let mut base = 0usize;
-  for chunk in chunks {
-    let mut m = swar_script_json_mask(u64::from_le_bytes(*chunk));
-    while m != 0 {
-      let pos = base + first_mask_offset(m);
-      if b[pos] != 0xE2 || is_ls_or_ps(b, pos) {
-        return Some(pos);
-      }
-      m &= m - 1;
-    }
-    base += 8;
-  }
-  rem.iter().enumerate().find_map(|(j, &c)| (matches!(c, b'&' | b'<' | b'>') || (c == 0xE2 && is_ls_or_ps(b, base + j))).then_some(base + j))
 }
 
 // Script JSON escapes for '&' (6), '<' (12), '>' (14) indexed by `c & 15`.

@@ -612,6 +612,12 @@ macro_rules! opt_setters {
   };
 }
 
+macro_rules! opt_notifiers {
+  ($($f:ident($field:ident $(, $arg:ident: $t:ty)*)),* $(,)?) => {
+    $(#[inline] pub fn $f(&self $(, $arg: $t)*) { if let Some(cb) = &self.$field { cb($($arg),*); } })*
+  };
+}
+
 impl RenderOptions {
   pub fn new() -> Self {
     Self::default()
@@ -631,51 +637,13 @@ impl RenderOptions {
     with_emit_link_headers(emit_link_headers: bool => emit_link_headers),
     with_bootstrap_scripts(bootstrap_scripts: impl IntoIterator<Item = impl Into<String>> => bootstrap_scripts.into_iter().map(Into::into).collect()),
     with_bootstrap_modules(bootstrap_modules: impl IntoIterator<Item = impl Into<String>> => bootstrap_modules.into_iter().map(Into::into).collect()),
+    with_error_fallback(error_fallback: impl Fn(&SsrError) -> String + Send + Sync + 'static => Some(Arc::new(error_fallback))),
+    with_on_error(on_error: impl Fn(&SsrError) + Send + Sync + 'static => Some(Arc::new(on_error))),
+    with_on_shell_ready(on_shell_ready: impl Fn() + Send + Sync + 'static => Some(Arc::new(on_shell_ready))),
+    with_on_shell_error(on_shell_error: impl Fn(&SsrError) + Send + Sync + 'static => Some(Arc::new(on_shell_error))),
+    with_on_all_ready(on_all_ready: impl Fn() + Send + Sync + 'static => Some(Arc::new(on_all_ready))),
   );
-  pub fn with_error_fallback(mut self, f: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
-    self.error_fallback = Some(Arc::new(f));
-    self
-  }
-  pub fn with_on_error(mut self, f: impl Fn(&SsrError) + Send + Sync + 'static) -> Self {
-    self.on_error = Some(Arc::new(f));
-    self
-  }
-  pub fn with_on_shell_ready(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
-    self.on_shell_ready = Some(Arc::new(f));
-    self
-  }
-  pub fn with_on_shell_error(mut self, f: impl Fn(&SsrError) + Send + Sync + 'static) -> Self {
-    self.on_shell_error = Some(Arc::new(f));
-    self
-  }
-  pub fn with_on_all_ready(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
-    self.on_all_ready = Some(Arc::new(f));
-    self
-  }
-  #[inline]
-  pub fn notify_error(&self, err: &SsrError) {
-    if let Some(cb) = &self.on_error {
-      cb(err);
-    }
-  }
-  #[inline]
-  pub fn notify_shell_ready(&self) {
-    if let Some(cb) = &self.on_shell_ready {
-      cb();
-    }
-  }
-  #[inline]
-  pub fn notify_shell_error(&self, err: &SsrError) {
-    if let Some(cb) = &self.on_shell_error {
-      cb(err);
-    }
-  }
-  #[inline]
-  pub fn notify_all_ready(&self) {
-    if let Some(cb) = &self.on_all_ready {
-      cb();
-    }
-  }
+  opt_notifiers!(notify_error(on_error, err: &SsrError), notify_shell_ready(on_shell_ready), notify_shell_error(on_shell_error, err: &SsrError), notify_all_ready(on_all_ready),);
   /// Awaits a single boundary future honoring `boundary_timeout`, `render_timeout`, and `abort_signal`.
   pub async fn await_boundary<T, F: Future<Output = Result<T, SsrError>>>(&self, fut: F) -> Result<T, SsrError> {
     await_timeout(fut, self.boundary_timeout, self.render_timeout, "boundary", 0, self.abort_signal.clone()).await

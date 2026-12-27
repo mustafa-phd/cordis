@@ -226,6 +226,10 @@ impl HeadCollector {
     &self.nodes
   }
   #[inline]
+  pub(crate) fn nodes_mut(&mut self) -> &mut [Html] {
+    &mut self.nodes
+  }
+  #[inline]
   pub(crate) fn take_nodes(&mut self) -> Vec<Html> {
     std::mem::take(&mut self.nodes)
   }
@@ -446,16 +450,7 @@ impl RenderHead {
         }
       })
       .collect();
-    if futs.is_empty() {
-      let mut c = HeadCollector::default();
-      for (e, active) in self.0.iter().zip(active_mask.iter().copied()) {
-        if active && let HeadHook::Sync(f) = &e.hook {
-          c.extend(f(info));
-        }
-      }
-      return Ok(c.into_nodes_with_root_attrs());
-    }
-    let results = join_all(futs).await;
+    let results = if futs.is_empty() { Vec::new() } else { join_all(futs).await };
     if results.iter().any(|r| matches!(r, Err(SsrError::Aborted))) || opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
       opts.notify_error(&SsrError::Aborted);
       return Err(SsrError::Aborted);

@@ -1,6 +1,6 @@
 use crate::fragment::HeadElement;
 use crate::http::{allowlisted_crossorigin, allowlisted_preload_as, is_protocol_relative, is_same_origin_path, lookup_sorted};
-use memchr::{memchr, memchr2, memchr3};
+use memchr::{memchr, memchr2};
 use std::prelude::v1::*;
 
 #[inline]
@@ -201,100 +201,6 @@ fn find_css_comment_end(bytes: &[u8]) -> Option<usize> {
   None
 }
 
-#[inline]
-fn find_css_special_or_nul(bytes: &[u8]) -> Result<Option<usize>, ()> {
-  let mut pos = 0;
-  while let Some(off) = memchr3(0, b'/', b'\\', &bytes[pos..]) {
-    let idx = pos + off;
-    match bytes[idx] {
-      0 => return Err(()),
-      b'\\' => return Ok(Some(idx)),
-      _ if bytes.get(idx + 1) == Some(&b'*') => return Ok(Some(idx)),
-      _ => pos = idx + 1,
-    }
-  }
-  Ok(None)
-}
-
-#[inline]
-fn ends_with_ident_word(span: &[u8], end: usize, word: &[u8]) -> bool {
-  end >= word.len() && span[end - word.len()..end].eq_ignore_ascii_case(word) && (end == word.len() || !is_css_ident(span[end - word.len() - 1]))
-}
-
-#[inline]
-fn trim_end_ws(span: &[u8], mut end: usize) -> usize {
-  while end > 0 && span[end - 1].is_ascii_whitespace() {
-    end -= 1;
-  }
-  end
-}
-
-#[inline]
-fn is_safe_css_tokens_clean(span: &[u8]) -> bool {
-  let mut pos = 0;
-  while let Some(off) = memchr3(b':', b'(', b'@', &span[pos..]) {
-    let at = pos + off;
-    let blocked = match span[at] {
-      b':' if at >= 4 => {
-        let end = trim_end_ws(span, at);
-        end >= 4
-          && match span[end - 1] | 0x20 {
-            b'a' => (span[end - 2] | 0x20) == b't' && ends_with_ident_word(span, end, b"data"),
-            b'r' => end >= 8 && (span[end - 3] | 0x20) == b'i' && ends_with_ident_word(span, end, b"behavior"),
-            b't' => end >= 8 && (span[end - 2] | 0x20) == b'p' && (ends_with_ident_word(span, end, b"vbscript") || ends_with_ident_word(span, end, b"javascript")),
-            _ => false,
-          }
-      }
-      b'(' if at >= 3 => {
-        let end = trim_end_ws(span, at);
-        end >= 3
-          && match span[end - 1] | 0x20 {
-            b'l' => (span[end - 2] | 0x20) == b'r' && ends_with_ident_word(span, end, b"url"),
-            b'n' => end >= 10 && (span[end - 4] | 0x20) == b's' && ends_with_ident_word(span, end, b"expression"),
-            b't' => end >= 9 && (span[end - 2] | 0x20) == b'e' && (ends_with_ident_word(span, end, b"image-set") || ends_with_ident_word(span, end, b"-webkit-image-set")),
-            _ => false,
-          }
-      }
-      b'@' => {
-        let rest = &span[at + 1..];
-        (rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"import")) || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"charset"))
-      }
-      _ => false,
-    };
-    if blocked {
-      return false;
-    }
-    pos = at + 1;
-  }
-  pos = 0;
-  while let Some(off) = memchr2(b'z', b'Z', &span[pos..]) {
-    let at = pos + off;
-    if at >= 3 && at + 9 <= span.len() && span[at - 3] == b'-' && span[at - 3..at + 9].eq_ignore_ascii_case(b"-moz-binding") && (at == 3 || !is_css_ident(span[at - 4])) {
-      return false;
-    }
-    pos = at + 1;
-  }
-  true
-}
-
-#[inline]
-fn scan_css_quotes_clean(span: &[u8], allow_trailing_open: bool) -> Option<usize> {
-  let mut pos = 0;
-  while let Some(off) = memchr2(b'"', b'\'', &span[pos..]) {
-    let open = pos + off;
-    let Some(close_rel) = memchr(span[open], &span[open + 1..]) else {
-      return allow_trailing_open.then_some(open);
-    };
-    let close = open + 1 + close_rel;
-    let inner = &span[open + 1..close];
-    if if inner.len() < 32 { inner.iter().any(|&c| matches!(c, b'\n' | b'\r' | b'\x0C')) } else { memchr3(b'\n', b'\r', b'\x0C', inner).is_some() } {
-      return None;
-    }
-    pos = close + 1;
-  }
-  Some(span.len())
-}
-
 /// Returns `true` if `css` passes strict CSS validation, rejecting exfiltration/script-execution
 /// primitives (`url(`, `image-set(`, `-webkit-image-set(`, `expression(`, `@import`, `@charset`,
 /// `-moz-binding`, `behavior:`, `javascript:`, `vbscript:`, `data:`), NUL bytes, unclosed comments,
@@ -303,33 +209,6 @@ pub fn is_safe_css(css: &str) -> bool {
   let b = css.as_bytes();
   let (mut spaced, mut stripped, mut stripped_len, mut quote, mut i) = (CssTokenMatcher::new(), [CssTokenMatcher::new(); 8], 0usize, 0u8, 0usize);
   while i < b.len() {
-    if quote == 0 && stripped_len == 0 && spaced.is_idle() {
-      match find_css_special_or_nul(&b[i..]) {
-        Err(()) => return false,
-        Ok(None) => return scan_css_quotes_clean(&b[i..], false).is_some() && is_safe_css_tokens_clean(&b[i..]),
-        Ok(Some(rel)) if rel >= 16 => {
-          let Some(mut safe_end) = scan_css_quotes_clean(&b[i..i + rel], true) else { return false };
-          while safe_end > 0 {
-            let c = b[i + safe_end - 1];
-            if matches!(c, b'"' | b'\'') {
-              safe_end = 0;
-              break;
-            }
-            if !is_css_ident(c) && !c.is_ascii_whitespace() && c != b'@' {
-              break;
-            }
-            safe_end -= 1;
-          }
-          if safe_end > 0 {
-            if !is_safe_css_tokens_clean(&b[i..i + safe_end]) {
-              return false;
-            }
-            i += safe_end;
-          }
-        }
-        Ok(Some(_)) => {}
-      }
-    }
     let c = b[i];
     if c == 0 {
       return false;

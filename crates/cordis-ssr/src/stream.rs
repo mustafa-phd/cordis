@@ -112,35 +112,22 @@ impl Stream for InFlight {
 }
 
 #[derive(Default)]
-struct SlotBitSet(Vec<u64>);
+struct SlotBitSet(Vec<bool>);
 
 impl SlotBitSet {
   #[inline]
   fn insert(&mut self, idx: usize) {
-    let w = idx >> 6;
-    if w >= self.0.len() {
-      self.0.resize(w + 1, 0);
+    if idx >= self.0.len() {
+      self.0.resize(idx + 1, false);
     }
-    self.0[w] |= 1u64 << (idx & 63);
+    self.0[idx] = true;
   }
   #[inline]
   fn remove(&mut self, idx: usize) -> bool {
-    let Some(word) = self.0.get_mut(idx >> 6) else { return false };
-    let mask = 1u64 << (idx & 63);
-    let had = (*word & mask) != 0;
-    *word &= !mask;
-    had
+    self.0.get_mut(idx).is_some_and(|b| std::mem::replace(b, false))
   }
   fn into_indices(self) -> impl Iterator<Item = usize> {
-    self.0.into_iter().enumerate().flat_map(|(w, mut word)| {
-      std::iter::from_fn(move || {
-        (word != 0).then(|| {
-          let tz = word.trailing_zeros() as usize;
-          word &= word - 1;
-          (w << 6) + tz
-        })
-      })
-    })
+    self.0.into_iter().enumerate().filter_map(|(i, b)| b.then_some(i))
   }
 }
 
@@ -161,48 +148,6 @@ impl<T> SlotVec<T> {
   #[inline]
   fn take(&mut self, idx: usize) -> Option<T> {
     self.0.get_mut(idx).and_then(Option::take)
-  }
-}
-
-struct SlotQueue<T> {
-  base: usize,
-  slots: VecDeque<Option<T>>,
-}
-impl<T> Default for SlotQueue<T> {
-  fn default() -> Self {
-    Self { base: 0, slots: VecDeque::new() }
-  }
-}
-impl<T> SlotQueue<T> {
-  #[inline]
-  fn insert(&mut self, idx: usize, val: T) {
-    if self.slots.is_empty() {
-      self.base = idx;
-      self.slots.push_back(Some(val));
-    } else if idx < self.base {
-      let diff = self.base - idx;
-      self.slots.reserve(diff);
-      for _ in 0..diff - 1 {
-        self.slots.push_front(None);
-      }
-      self.slots.push_front(Some(val));
-      self.base = idx;
-    } else {
-      let rel = idx - self.base;
-      if rel >= self.slots.len() {
-        self.slots.resize_with(rel + 1, || None);
-      }
-      self.slots[rel] = Some(val);
-    }
-  }
-  #[inline]
-  fn take(&mut self, idx: usize) -> Option<T> {
-    let val = self.slots.get_mut(idx.checked_sub(self.base)?).and_then(Option::take)?;
-    while self.slots.front().is_some_and(Option::is_none) {
-      self.slots.pop_front();
-      self.base += 1;
-    }
-    Some(val)
   }
 }
 
@@ -662,19 +607,46 @@ trait WalkMode {
   ) -> Option<(Option<Html>, Option<u64>)>;
 }
 
-struct OooWalk<'a, 'b> {
+struct OooWalk<'a, 'b, 'c> {
   head: Option<&'a mut HeadState>,
   pend: Option<&'b mut Pend>,
+  blocking: Option<(&'c mut Vec<Seg>, &'c mut Vec<PendItem>)>,
 }
 
-impl WalkMode for OooWalk<'_, '_> {
+impl OooWalk<'_, '_, '_> {
   #[inline]
-  fn track_rawtext(&self) -> bool {
-    self.pend.is_some()
+  fn push_part(&mut self, out: &mut String, budget: &mut WalkBudget, seg: Seg) {
+    if let Some((parts, _)) = self.blocking.as_mut() {
+      if !out.is_empty() {
+        budget.add_base_bytes(out.len());
+        parts.push(Seg::Html(take_prefix_keeping_cap(out)));
+      }
+      parts.push(seg);
+    }
   }
   #[inline]
-  fn on_head(&mut self, v: Vec<Html>, _: &mut String, _: &mut WalkBudget) -> Option<Vec<Html>> {
-    if let Some(hs) = self.head.as_deref_mut() {
+  fn direct_head(&self) -> bool {
+    self.blocking.as_ref().is_none_or(|(p, _)| p.is_empty())
+  }
+}
+
+impl WalkMode for OooWalk<'_, '_, '_> {
+  #[inline]
+  fn track_rawtext(&self) -> bool {
+    self.pend.is_some() || self.blocking.is_some()
+  }
+  #[inline]
+  fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>> {
+    if self.blocking.is_some() {
+      if self.direct_head()
+        && let Some(hs) = self.head.as_deref_mut()
+      {
+        hs.hoisted.extend(v);
+      } else {
+        self.push_part(out, budget, Seg::Head(v));
+      }
+      None
+    } else if let Some(hs) = self.head.as_deref_mut() {
       hs.hoisted.extend(v);
       None
     } else if v.len() <= 1 && v.first().is_none_or(|n| !matches!(n, Html::Fragment(_) | Html::Head(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_))) {
@@ -686,93 +658,18 @@ impl WalkMode for OooWalk<'_, '_> {
     }
   }
   #[inline]
-  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, _: &mut String, _: &mut WalkBudget) {
-    if let Some(hs) = self.head.as_deref_mut() {
-      hs.extend_root_attrs(is_body, attrs);
-    }
-  }
-  #[inline]
-  fn on_root_open(&mut self, is_body: bool, attr_start: usize, attr_end: usize) {
-    if let Some(hs) = self.head.as_deref_mut() {
-      hs.record_root_open(is_body, attr_start, attr_end);
-    }
-  }
-  #[inline]
-  fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
-    let Some(hs) = self.head.as_deref_mut() else { return false };
-    hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), false);
-    true
-  }
-  #[inline]
-  fn on_async<T: TmplSink>(
-    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
-  ) -> Option<(Option<Html>, Option<u64>)> {
-    let slot_id = if budget.rawtext_depth == 0
-      && let Some(p) = self.pend.as_deref_mut()
-    {
-      let id = push_pend_item(p, err_fb, content, budget)?;
-      emit_suspense_placeholder(tmpl, out, id);
-      Some(id)
-    } else {
-      None
-    };
-    Some((fb_node, slot_id))
-  }
-}
-
-enum OooPart {
-  Html(String),
-  Blocking(u64),
-  Head(Vec<Html>),
-  HeadTag(&'static str, Vec<Html>),
-  RootAttrs(bool, Attrs),
-}
-
-struct BlockingOooWalk<'a> {
-  head: Option<&'a mut HeadState>,
-  parts: &'a mut Vec<OooPart>,
-  blocking_pend: &'a mut Vec<PendItem>,
-  suspense_pend: &'a mut Vec<PendItem>,
-  nid: &'a mut u64,
-}
-
-impl BlockingOooWalk<'_> {
-  #[inline]
-  fn flush_out(&mut self, out: &mut String, budget: &mut WalkBudget) {
-    if !out.is_empty() {
-      budget.add_base_bytes(out.len());
-      self.parts.push(OooPart::Html(take_prefix_keeping_cap(out)));
-    }
-  }
-}
-
-impl WalkMode for BlockingOooWalk<'_> {
-  #[inline]
-  fn track_rawtext(&self) -> bool {
-    true
-  }
-  #[inline]
-  fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>> {
-    if !self.parts.is_empty() || self.head.is_none() {
-      self.flush_out(out, budget);
-      self.parts.push(OooPart::Head(v));
-    } else if let Some(hs) = self.head.as_deref_mut() {
-      hs.hoisted.extend(v);
-    }
-    None
-  }
-  #[inline]
   fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget) {
-    if !self.parts.is_empty() || self.head.is_none() {
-      self.flush_out(out, budget);
-      self.parts.push(OooPart::RootAttrs(is_body, attrs));
-    } else if let Some(hs) = self.head.as_deref_mut() {
+    if self.direct_head()
+      && let Some(hs) = self.head.as_deref_mut()
+    {
       hs.extend_root_attrs(is_body, attrs);
+    } else if self.blocking.is_some() {
+      self.push_part(out, budget, Seg::RootAttrs(is_body, attrs));
     }
   }
   #[inline]
   fn on_root_open(&mut self, is_body: bool, attr_start: usize, attr_end: usize) {
-    if self.parts.is_empty()
+    if self.direct_head()
       && let Some(hs) = self.head.as_deref_mut()
     {
       hs.record_root_open(is_body, attr_start, attr_end);
@@ -780,28 +677,37 @@ impl WalkMode for BlockingOooWalk<'_> {
   }
   #[inline]
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
-    if self.parts.is_empty()
+    if self.direct_head()
       && let Some(hs) = self.head.as_deref_mut()
     {
       hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), false);
       return true;
     }
-    self.flush_out(out, budget);
-    self.parts.push(OooPart::HeadTag(tag, std::mem::take(ch)));
-    true
+    if self.blocking.is_some() {
+      self.push_part(out, budget, Seg::HeadTag(tag, std::mem::take(ch)));
+      return true;
+    }
+    false
   }
   #[inline]
   fn on_async<T: TmplSink>(
     &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)> {
-    if fb_node.is_none() {
-      let id = push_pend(self.blocking_pend, self.nid, err_fb, content, budget)?;
-      self.flush_out(out, budget);
-      self.parts.push(OooPart::Blocking(id));
+    if fb_node.is_none()
+      && let (Some((parts, blk_pend)), Some((_, nid))) = (self.blocking.as_mut(), self.pend.as_deref_mut())
+    {
+      let id = push_pend(blk_pend, nid, err_fb, content, budget)?;
+      if !out.is_empty() {
+        budget.add_base_bytes(out.len());
+        parts.push(Seg::Html(take_prefix_keeping_cap(out)));
+      }
+      parts.push(Seg::Slot(id));
       return None;
     }
-    let slot_id = if budget.rawtext_depth == 0 {
-      let id = push_pend(self.suspense_pend, self.nid, err_fb, content, budget)?;
+    let slot_id = if budget.rawtext_depth == 0
+      && let Some(p) = self.pend.as_deref_mut()
+    {
+      let id = push_pend_item(p, err_fb, content, budget)?;
       emit_suspense_placeholder(tmpl, out, id);
       Some(id)
     } else {
@@ -1154,7 +1060,7 @@ fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink>(nodes:
 
 #[inline]
 fn walk_v<I: IntoIterator<Item = Html>>(v: I, target: WalkTarget<'_>, h: Option<&mut HeadState>, t: Option<(&mut TemplateScanState, &mut String)>, p: Option<&mut Pend>) {
-  let mut mode = OooWalk { head: h, pend: p };
+  let mut mode = OooWalk { head: h, pend: p, blocking: None };
   match t {
     Some((state, scratch)) => walk_with_sink(v, target, &mut mode, WithTmpl { state, scratch }),
     None => walk_with_sink(v, target, &mut mode, NoTmpl),
@@ -1172,6 +1078,21 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
   let mut budget = WalkBudget::new(base_bytes, max_output_bytes, None);
   let hoisted_est: usize = hoisted_slice.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
   let mut rendered = String::with_capacity(raw_span.len().saturating_add(hoisted_est));
+  let check = |budget: &mut WalkBudget, n: usize| if budget.check_bytes(n) { Ok(()) } else { Err(budget.take_err()) };
+  let write_preserving = |rendered: &mut String, budget: &mut WalkBudget, name: &str, raw_val: &str, extra_val: Option<&str>| -> Result<(), SsrError> {
+    let est = rendered.len().saturating_add(name.len()).saturating_add(raw_val.len()).saturating_add(extra_val.map_or(4, |e| e.len().saturating_add(5)));
+    check(budget, est)?;
+    rendered.extend([" ", name, "=\""]);
+    write_escaped_attr_preserving_entities(raw_val, rendered);
+    if let Some(hv) = extra_val {
+      if !raw_val.is_empty() && !hv.is_empty() {
+        rendered.push(' ');
+      }
+      write_escaped_attr(hv, rendered);
+    }
+    rendered.push('"');
+    check(budget, rendered.len())
+  };
   for (raw_name, raw_val) in raw_collector.as_slice() {
     let kind = classify_attr(raw_name);
     if kind == AttrKind::Blocked {
@@ -1181,34 +1102,12 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
       used[hi] = true;
       let (hk, hv) = &hoisted_slice[hi];
       if raw_name.as_ref() == "class" {
-        if !budget.check_bytes(rendered.len().saturating_add(9).saturating_add(raw_val.len()).saturating_add(hv.len())) {
-          return Err(budget.take_err());
-        }
-        rendered.push_str(" class=\"");
-        write_escaped_attr_preserving_entities(raw_val, &mut rendered);
-        if !raw_val.is_empty() && !hv.is_empty() {
-          rendered.push(' ');
-        }
-        write_escaped_attr(hv, &mut rendered);
-        rendered.push('"');
-        if !budget.check_bytes(rendered.len()) {
-          return Err(budget.take_err());
-        }
+        write_preserving(&mut rendered, &mut budget, "class", raw_val, Some(hv))?;
       } else if !write_one_elem_attr(hk, hv, &mut rendered, 0, &mut budget) {
         return Err(budget.take_err());
       }
-      continue;
-    }
-    if kind == AttrKind::Normal {
-      if !budget.check_bytes(rendered.len().saturating_add(raw_name.len()).saturating_add(raw_val.len()).saturating_add(4)) {
-        return Err(budget.take_err());
-      }
-      rendered.extend([" ", raw_name.as_ref(), "=\""]);
-      write_escaped_attr_preserving_entities(raw_val, &mut rendered);
-      rendered.push('"');
-      if !budget.check_bytes(rendered.len()) {
-        return Err(budget.take_err());
-      }
+    } else if kind == AttrKind::Normal {
+      write_preserving(&mut rendered, &mut budget, raw_name, raw_val, None)?;
     } else if !write_one_elem_attr(raw_name, &decode_entities(raw_val), &mut rendered, 0, &mut budget) {
       return Err(budget.take_err());
     }
@@ -1221,15 +1120,14 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
   Ok(rendered)
 }
 
-fn apply_splices(src: &str, splices: &mut [(usize, usize, &str)], extra: usize) -> String {
+fn prep_splices(src_len: usize, splices: &mut [(usize, usize, &str)]) -> (usize, usize) {
   splices.sort_unstable_by_key(|&(s, e, _)| (s, e));
-  let mut new_len = src.len();
-  for &(s, e, rep) in splices.iter() {
-    new_len = new_len.saturating_sub(e - s).saturating_add(rep.len());
-  }
-  let mut out = String::with_capacity(new_len.saturating_add(extra));
-  let mut pos = 0;
-  for &(s, e, rep) in splices.iter() {
+  splices.iter().fold((src_len, 0usize), |(nl, me), &(s, e, rep)| (nl.saturating_sub(e - s).saturating_add(rep.len()), me.max(e)))
+}
+
+fn apply_splices_sorted(src: &str, splices: &[(usize, usize, &str)], cap: usize) -> String {
+  let (mut out, mut pos) = (String::with_capacity(cap), 0);
+  for &(s, e, rep) in splices {
     if s >= pos {
       out.push_str(&src[pos..s]);
       out.push_str(rep);
@@ -1240,20 +1138,19 @@ fn apply_splices(src: &str, splices: &mut [(usize, usize, &str)], extra: usize) 
   out
 }
 
+fn apply_splices(src: &str, splices: &mut [(usize, usize, &str)], extra: usize) -> String {
+  let (new_len, _) = prep_splices(src.len(), splices);
+  apply_splices_sorted(src, splices, new_len.saturating_add(extra))
+}
+
 fn apply_splices_owned(mut src: String, splices: &mut [(usize, usize, &str)], extra: usize) -> String {
-  splices.sort_unstable_by_key(|&(s, e, _)| (s, e));
-  let mut new_len = src.len();
-  let mut max_end = 0usize;
-  for &(s, e, rep) in splices.iter() {
-    new_len = new_len.saturating_sub(e - s).saturating_add(rep.len());
-    max_end = max_end.max(e);
-  }
+  let (new_len, max_end) = prep_splices(src.len(), splices);
   if src.len() >= 4096 && max_end <= 1024 && src.capacity() >= new_len.saturating_add(extra) {
-    let prefix = apply_splices(&src[..max_end], splices, 0);
+    let prefix = apply_splices_sorted(&src[..max_end], splices, new_len.saturating_sub(src.len() - max_end));
     src.replace_range(..max_end, &prefix);
     return src;
   }
-  apply_splices(&src, splices, extra)
+  apply_splices_sorted(&src, splices, new_len.saturating_add(extra))
 }
 
 type RootAttrSplice = Option<(usize, usize, String)>;
@@ -1515,37 +1412,25 @@ fn bootstrap_scripts_extra(scripts: &[String], modules: &[String], nonce: Option
 }
 
 fn write_bootstrap_scripts(out: &mut String, nonce: Option<&str>, scripts: &[String], modules: &[String]) {
-  for src in scripts {
-    out.push_str("<script");
-    if let Some(n) = nonce {
-      write_attr(out, "nonce", n);
+  for (list, attr) in [(scripts, " src=\""), (modules, " type=\"module\" src=\"")] {
+    for src in list {
+      out.push_str("<script");
+      if let Some(n) = nonce {
+        write_attr(out, "nonce", n);
+      }
+      out.extend([attr, escape_attr(src).as_ref(), "\" async></script>"]);
     }
-    let esc = escape_attr(src);
-    out.extend([" src=\"", esc.as_ref(), "\" async></script>"]);
-  }
-  for src in modules {
-    out.push_str("<script");
-    if let Some(n) = nonce {
-      write_attr(out, "nonce", n);
-    }
-    let esc = escape_attr(src);
-    out.extend([" type=\"module\" src=\"", esc.as_ref(), "\" async></script>"]);
   }
 }
 
 fn synthesize_bootstrap_links_with(scripts: &[String], modules: &[String], seen: &mut SmallStringSet, mut on_header: impl FnMut(String)) {
-  for src in scripts {
-    if let Some(hdr) = format_link_header(src, "preload", Some("script"), None)
-      && seen.insert(hdr.clone())
-    {
-      on_header(hdr);
-    }
-  }
-  for src in modules {
-    if let Some(hdr) = format_link_header(src, "modulepreload", None, None)
-      && seen.insert(hdr.clone())
-    {
-      on_header(hdr);
+  for (list, rel, as_val) in [(scripts, "preload", Some("script")), (modules, "modulepreload", None)] {
+    for src in list {
+      if let Some(hdr) = format_link_header(src, rel, as_val, None)
+        && seen.insert(hdr.clone())
+      {
+        on_header(hdr);
+      }
     }
   }
 }
@@ -1910,7 +1795,7 @@ struct InOrderMode {
   head_tmpl: Option<TemplateScanState>,
   pending_late_attrs: [AttrCollector; 2],
   unspliced_attrs: [AttrCollector; 2],
-  ready: SlotQueue<ReadySlot>,
+  ready: SlotVec<ReadySlot>,
   buffered_bytes: usize,
   limit_err: Option<SsrError>,
   head_flush: Option<HeadFlushPending>,
@@ -2765,9 +2650,9 @@ fn blocking_depth_err() -> SsrError {
   SsrError::Limit(format!("max blocking traversal depth ({MAX_BLOCKING_DEPTH}) exceeded"))
 }
 
-async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To, mut total_boundaries: u64) -> Result<(Html, u64), SsrError> {
+async fn resolve_blocking_slice(nodes: &mut [Html], opts: &RenderOptions, to: To, mut total_boundaries: u64) -> Result<u64, SsrError> {
   let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
-  let mut frontier: Vec<(&mut Html, usize, bool)> = vec![(&mut root, 0, false)];
+  let mut frontier: Vec<(&mut Html, usize, bool)> = nodes.iter_mut().rev().map(|n| (n, 0, false)).collect();
   loop {
     let (mut targets, mut pending) = (Vec::new(), Vec::new());
     while let Some((node, depth, in_fb)) = frontier.pop() {
@@ -2821,8 +2706,12 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To, mut
       frontier.push((target, depth, in_fb));
     }
   }
-  drop(frontier);
-  Ok((root, total_boundaries))
+  Ok(total_boundaries)
+}
+
+async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To, total_boundaries: u64) -> Result<(Html, u64), SsrError> {
+  let n = resolve_blocking_slice(std::slice::from_mut(&mut root), opts, to, total_boundaries).await?;
+  Ok((root, n))
 }
 
 struct AsyncHeadState {
@@ -3008,37 +2897,6 @@ pub async fn prepare_stream(html: Html) -> Result<PreparedStream, SsrError> {
   prepare_stream_with_options(html, RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled)).await
 }
 
-fn has_blocking_node(nodes: &[Html]) -> Result<bool, SsrError> {
-  let mut st: Vec<(&Html, usize)> = nodes.iter().map(|n| (n, 0)).collect();
-  while let Some((n, depth)) = st.pop() {
-    if depth > MAX_BLOCKING_DEPTH {
-      return Err(blocking_depth_err());
-    }
-    let next_depth = depth + 1;
-    match n {
-      Html::Blocking(..) => return Ok(true),
-      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => st.extend(ch.iter().map(|c| (c, next_depth))),
-      Html::Island(island) => {
-        if matches!(island.directive, Some(ClientDirective::Only(_))) {
-          if let Some(fb) = island.fallback.as_ref() {
-            st.push((fb, next_depth));
-          }
-        } else {
-          st.push((&island.child, next_depth));
-        }
-      }
-      Html::Suspense(fb, err_fb, _) => {
-        if let Some(efb) = err_fb.as_deref() {
-          st.push((efb, next_depth));
-        }
-        st.push((fb, next_depth));
-      }
-      _ => {}
-    }
-  }
-  Ok(false)
-}
-
 async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To, shell_to: To) -> Result<StreamEngine, SsrError> {
   if let Html::Raw(_) = &html {
     let mut engine = StreamEngine::init_ooo_core(html, StreamCore::new(opts, 0, false, to));
@@ -3047,9 +2905,9 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To, shell_to: 
   let elem_nonce = active_nonce(opts.nonce.as_deref());
   let (mut shell, mut hs, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), false);
   let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
-  let (mut parts, mut blocking_pend, mut suspense_pend, mut nid) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+  let (mut parts, mut blocking_pend, mut suspense_pend) = (Vec::new(), Vec::new(), (Vec::new(), 0u64));
   {
-    let mut mode = BlockingOooWalk { head: Some(&mut hs), parts: &mut parts, blocking_pend: &mut blocking_pend, suspense_pend: &mut suspense_pend, nid: &mut nid };
+    let mut mode = OooWalk { head: Some(&mut hs), pend: Some(&mut suspense_pend), blocking: Some((&mut parts, &mut blocking_pend)) };
     walk_with_sink([html], WalkTarget { out: &mut shell, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, &mut mode, NoTmpl);
   }
   if let Some(e) = budget.err.take() {
@@ -3060,11 +2918,11 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To, shell_to: 
   } else {
     if !shell.is_empty() {
       budget.add_base_bytes(shell.len());
-      parts.push(OooPart::Html(std::mem::take(&mut shell)));
+      parts.push(Seg::Html(std::mem::take(&mut shell)));
     }
     enum ResolvedBlocking {
       Html(String),
-      Parts(Vec<OooPart>),
+      Parts(Vec<Seg>),
     }
     let mut resolved_map: SlotVec<ResolvedBlocking> = SlotVec(Vec::with_capacity(blocking_pend.len()));
     let mut wave_depth = 0usize;
@@ -3076,22 +2934,21 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To, shell_to: 
       for (id, node) in resolve_blocking_wave(std::mem::take(&mut blocking_pend), opts, shell_to).await? {
         let (mut sub_out, mut sub_parts) = (String::with_capacity(128), Vec::new());
         {
-          let mut mode = BlockingOooWalk { head: None, parts: &mut sub_parts, blocking_pend: &mut blocking_pend, suspense_pend: &mut suspense_pend, nid: &mut nid };
+          let mut mode = OooWalk { head: None, pend: Some(&mut suspense_pend), blocking: Some((&mut sub_parts, &mut blocking_pend)) };
           walk_with_sink([node], WalkTarget { out: &mut sub_out, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, &mut mode, NoTmpl);
         }
         if let Some(e) = budget.err.take() {
           return Err(e);
         }
-        if sub_parts.is_empty() {
-          if !sub_out.is_empty() {
-            budget.add_base_bytes(sub_out.len());
+        if !sub_out.is_empty() {
+          budget.add_base_bytes(sub_out.len());
+          if sub_parts.is_empty() {
             resolved_map.insert(id as usize, ResolvedBlocking::Html(sub_out));
+            continue;
           }
-        } else {
-          if !sub_out.is_empty() {
-            budget.add_base_bytes(sub_out.len());
-            sub_parts.push(OooPart::Html(sub_out));
-          }
+          sub_parts.push(Seg::Html(sub_out));
+        }
+        if !sub_parts.is_empty() {
           resolved_map.insert(id as usize, ResolvedBlocking::Parts(sub_parts));
         }
       }
@@ -3099,11 +2956,11 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To, shell_to: 
     let (mut body_chunks, mut total_chunks, mut stack) = (Vec::with_capacity(parts.len()), 0usize, parts.into_iter().rev().collect::<Vec<_>>());
     while let Some(part) = stack.pop() {
       match part {
-        OooPart::Html(s) => {
+        Seg::Html(s) => {
           total_chunks = total_chunks.saturating_add(s.len());
           body_chunks.push(s);
         }
-        OooPart::Blocking(id) => match resolved_map.take(id as usize) {
+        Seg::Slot(id) => match resolved_map.take(id as usize) {
           Some(ResolvedBlocking::Html(s)) => {
             total_chunks = total_chunks.saturating_add(s.len());
             body_chunks.push(s);
@@ -3111,8 +2968,8 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To, shell_to: 
           Some(ResolvedBlocking::Parts(sub)) => stack.extend(sub.into_iter().rev()),
           None => {}
         },
-        OooPart::Head(v) => hs.hoisted.extend(v),
-        OooPart::HeadTag(tag, ch) => {
+        Seg::Head(v) => hs.hoisted.extend(v),
+        Seg::HeadTag(tag, ch) => {
           hs.hoisted.extend(ch);
           if hs.shell.pre.is_none() {
             let mut pre = String::with_capacity(total_chunks);
@@ -3129,30 +2986,30 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To, shell_to: 
             body_chunks.push(close);
           }
         }
-        OooPart::RootAttrs(is_body, a) => hs.extend_root_attrs(is_body, a),
+        Seg::RootAttrs(is_body, a) => hs.extend_root_attrs(is_body, a),
+        Seg::CloseHeadTemplate(_) => {}
       }
     }
     if body_chunks.len() == 1 { BodyOutput::Single(body_chunks.pop().unwrap_or_default()) } else { BodyOutput::Chunks(body_chunks, total_chunks) }
   };
-  for (_, err_fb, _) in &mut suspense_pend {
-    if let Some(efb) = err_fb.as_mut()
-      && has_blocking_node(std::slice::from_ref(efb))?
-    {
-      let (resolved, next_nid) = resolve_blocking_tree(std::mem::replace(efb, Html::Empty), opts, shell_to, nid).await?;
-      *efb = resolved;
-      nid = next_nid;
+  for (_, err_fb, _) in &mut suspense_pend.0 {
+    if let Some(efb) = err_fb.as_mut() {
+      suspense_pend.1 = resolve_blocking_slice(std::slice::from_mut(efb), opts, shell_to, suspense_pend.1).await?;
     }
   }
-  if has_blocking_node(hs.hoisted.nodes())? {
-    let (resolved_head, head_blk_count) = resolve_blocking_tree(Html::Fragment(hs.hoisted.take_nodes()), opts, shell_to, nid).await?;
-    nid = head_blk_count;
-    let (mut new_hc, (ha, ba)) = (HeadCollector::default(), hs.hoisted.take_root_attrs());
-    new_hc.extend_html_attrs(ha.into_attrs());
-    new_hc.extend_body_attrs(ba.into_attrs());
-    new_hc.extend([resolved_head]);
-    hs.hoisted = new_hc;
+  if !hs.hoisted.nodes().is_empty() {
+    let before = suspense_pend.1;
+    suspense_pend.1 = resolve_blocking_slice(hs.hoisted.nodes_mut(), opts, shell_to, before).await?;
+    if suspense_pend.1 > before {
+      let (nodes, (ha, ba)) = (hs.hoisted.take_nodes(), hs.hoisted.take_root_attrs());
+      let mut new_hc = HeadCollector::default();
+      new_hc.extend_html_attrs(ha.into_attrs());
+      new_hc.extend_body_attrs(ba.into_attrs());
+      new_hc.extend(nodes);
+      hs.hoisted = new_hc;
+    }
   }
-  let mut engine = StreamEngine::finish_ooo_init(StreamCore::new(opts, 0, has_island, to), body, hs, (suspense_pend, nid), budget);
+  let mut engine = StreamEngine::finish_ooo_init(StreamCore::new(opts, 0, has_island, to), body, hs, suspense_pend, budget);
   engine.take_init_error().map_or(Ok(engine), Err)
 }
 

@@ -6,7 +6,7 @@ use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
   AttrKind, AttrScanError, CloseTagScan, HtmlAttr, TagOpenError, TemplateValue, classify_attr, decode_entities, decode_entities_strict, find_byte, find_byte2, find_byte3, find_closing_brace,
   find_raw_tag_close, html_tag_name_len, is_blocked_fragment_id, is_raw_text_tag, is_void_tag, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status,
-  scan_html_attr_with, scan_markup_decl, scan_tag_open_with, scan_unquoted_bytes, visit_sanitized_srcset_attr, visit_sanitized_style_attr, visit_sanitized_url_attr, write_escaped_attr,
+  scan_html_attr_with, scan_markup_decl, scan_tag_open_with, scan_unquoted_bytes, write_escaped_attr,
 };
 
 use crate::error::{SourceSpan, TemplateError};
@@ -847,15 +847,10 @@ impl<'a> Scanner<'a, '_> {
 }
 
 fn write_sanitized_attr(val: &str, kind: SanitizedAttrKind, out: &mut String) {
-  let mut emit = |seg: &str| -> Result<(), std::convert::Infallible> {
+  let _ = kind.visit(val, &mut |seg| -> Result<(), std::convert::Infallible> {
     write_escaped_attr(seg, out);
     Ok(())
-  };
-  let _ = match kind {
-    SanitizedAttrKind::Url => visit_sanitized_url_attr(val, &mut emit),
-    SanitizedAttrKind::Srcset => visit_sanitized_srcset_attr(val, &mut emit),
-    SanitizedAttrKind::Style => visit_sanitized_style_attr(val, &mut emit),
-  };
+  });
 }
 
 #[derive(Clone, Copy)]

@@ -259,55 +259,44 @@ impl VmBudget {
   }
 }
 
-#[allow(clippy::large_enum_variant)]
-enum LocalSlots<'a> {
-  Empty,
-  Inline([Option<Cow<'a, TemplateValue>>; 4], usize),
-  Heap(Vec<Option<Cow<'a, TemplateValue>>>),
-}
-impl<'a> LocalSlots<'a> {
-  fn as_slice(&self) -> &[Option<Cow<'a, TemplateValue>>] {
-    match self {
-      Self::Empty => &[],
-      Self::Inline(s, len) => &s[..*len],
-      Self::Heap(v) => v,
-    }
-  }
-  fn as_mut_slice(&mut self) -> &mut [Option<Cow<'a, TemplateValue>>] {
-    match self {
-      Self::Empty => &mut [],
-      Self::Inline(s, len) => &mut s[..*len],
-      Self::Heap(v) => v,
-    }
-  }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) enum SlotVal<'a> {
+  #[default]
   Empty,
   Ref(&'a TemplateValue),
   Int(i64),
 }
 
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum SlotTable<'a> {
+pub(crate) enum InlineSlots<T> {
   Empty,
-  Inline4([SlotVal<'a>; 4], usize),
-  Inline16([SlotVal<'a>; 16], usize),
-  Heap(Vec<SlotVal<'a>>),
+  Inline4([T; 4], usize),
+  Inline16([T; 16], usize),
+  Heap(Vec<T>),
 }
+
+type LocalSlots<'a> = InlineSlots<Option<Cow<'a, TemplateValue>>>;
+pub(crate) type SlotTable<'a> = InlineSlots<SlotVal<'a>>;
+
+impl<T: Default> InlineSlots<T> {
+  #[inline]
+  fn new_with_alloc(len: usize, allow_16: bool, elem_bytes: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
+    match len {
+      0 => Ok(Self::Empty),
+      1..=4 => Ok(Self::Inline4(std::array::from_fn(|_| T::default()), len)),
+      5..=16 if allow_16 => Ok(Self::Inline16(std::array::from_fn(|_| T::default()), len)),
+      _ => {
+        budget.charge_alloc(len.saturating_mul(elem_bytes), sp)?;
+        Ok(Self::Heap((0..len).map(|_| T::default()).collect()))
+      }
+    }
+  }
+}
+
 impl<'a> SlotTable<'a> {
   #[inline]
   fn new_budgeted(len: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
-    match len {
-      0 => Ok(Self::Empty),
-      1..=4 => Ok(Self::Inline4([SlotVal::Empty; 4], len)),
-      5..=16 => Ok(Self::Inline16([SlotVal::Empty; 16], len)),
-      _ => {
-        budget.charge_alloc(len.saturating_mul(std::mem::size_of::<SlotVal<'_>>()), sp)?;
-        Ok(Self::Heap(vec![SlotVal::Empty; len]))
-      }
-    }
+    Self::new_with_alloc(len, true, std::mem::size_of::<SlotVal<'_>>(), budget, sp)
   }
   #[inline]
   pub fn from_slice_budgeted(src: &[SlotVal<'a>], budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
@@ -316,10 +305,11 @@ impl<'a> SlotTable<'a> {
     Ok(table)
   }
 }
-impl<'a> std::ops::Deref for SlotTable<'a> {
-  type Target = [SlotVal<'a>];
+
+impl<T> std::ops::Deref for InlineSlots<T> {
+  type Target = [T];
   #[inline]
-  fn deref(&self) -> &[SlotVal<'a>] {
+  fn deref(&self) -> &[T] {
     match self {
       Self::Empty => &[],
       Self::Inline4(s, len) => &s[..*len],
@@ -328,9 +318,10 @@ impl<'a> std::ops::Deref for SlotTable<'a> {
     }
   }
 }
-impl<'a> std::ops::DerefMut for SlotTable<'a> {
+
+impl<T> std::ops::DerefMut for InlineSlots<T> {
   #[inline]
-  fn deref_mut(&mut self) -> &mut [SlotVal<'a>] {
+  fn deref_mut(&mut self) -> &mut [T] {
     match self {
       Self::Empty => &mut [],
       Self::Inline4(s, len) => &mut s[..*len],
@@ -474,20 +465,12 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
 fn run_frontmatter<'a>(
   prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget,
 ) -> Result<LocalSlots<'a>, TemplateError> {
-  let len = fm_slots as usize;
-  let mut slots = match len {
-    0 => LocalSlots::Empty,
-    1..=4 => LocalSlots::Inline([const { None }; 4], len),
-    _ => {
-      budget.charge_alloc(len.saturating_mul(std::mem::size_of::<usize>()), SourceSpan::default())?;
-      LocalSlots::Heap(vec![None; len])
-    }
-  };
+  let mut slots = LocalSlots::new_with_alloc(fm_slots as usize, false, std::mem::size_of::<usize>(), budget, SourceSpan::default())?;
   for &(slot, prog_idx, sp_idx) in &prog.fm_bindings {
     let sp = prog.span(sp_idx);
-    let env = EvalEnv { props, prop_schema, slots: SlotsView::Locals(slots.as_slice()) };
+    let env = EvalEnv { props, prop_schema, slots: SlotsView::Locals(&slots) };
     let val = eval_expr_prog(prog, prog_idx, &env, hosts, budget, sp, false)?.into_long_cow(budget, sp)?;
-    if let Some(cell) = slots.as_mut_slice().get_mut(slot as usize) {
+    if let Some(cell) = slots.get_mut(slot as usize) {
       *cell = Some(val);
     }
   }
@@ -517,7 +500,7 @@ fn with_frontmatter_slot_env<'a, S, R>(
 ) -> Result<R, TemplateError> {
   let fm = run_frontmatter(prog, fm_slots, props, prop_schema, hosts, budget_of(state))?;
   let mut slot_table = SlotTable::new_budgeted(max_slots as usize, budget_of(state), SourceSpan::default())?;
-  for (dst, src) in slot_table.iter_mut().zip(fm.as_slice().iter()) {
+  for (dst, src) in slot_table.iter_mut().zip(fm.iter()) {
     if let Some(v) = src {
       *dst = SlotVal::Ref(v.as_ref());
     }
@@ -1167,17 +1150,11 @@ fn eval_str_cmp(a: &str, b: &str, budget: &mut VmBudget, sp: SourceSpan) -> Resu
 #[inline]
 fn eval_scalar_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<Option<bool>, TemplateError> {
   let seq_eq = |a: usize, b: usize| if a != b { Some(false) } else { (a == 0).then_some(true) };
-  Ok(match (left, right) {
-    (TemplateValue::Null, TemplateValue::Null) => Some(true),
-    (TemplateValue::Bool(a), TemplateValue::Bool(b)) => Some(a == b),
-    (TemplateValue::Int(a), TemplateValue::Int(b)) => Some(a == b),
-    (TemplateValue::Float(a), TemplateValue::Float(b)) => Some(a == b),
-    (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) => Some(cmp_i64_f64(*a, *b) == Some(Ordering::Equal)),
-    (TemplateValue::String(a), TemplateValue::String(b)) => Some(a.len() == b.len() && eval_str_cmp(a, b, budget, sp)? == Ordering::Equal),
-    (TemplateValue::List(a), TemplateValue::List(b)) => seq_eq(a.len(), b.len()),
-    (TemplateValue::Map(a), TemplateValue::Map(b)) => seq_eq(a.len(), b.len()),
-    _ => Some(false),
-  })
+  match (left, right) {
+    (TemplateValue::List(a), TemplateValue::List(b)) => Ok(seq_eq(a.len(), b.len())),
+    (TemplateValue::Map(a), TemplateValue::Map(b)) => Ok(seq_eq(a.len(), b.len())),
+    _ => fast_eq(&FastVal::from_local(left), &FastVal::from_local(right), budget, sp).map(Some),
+  }
 }
 
 fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<bool, TemplateError> {

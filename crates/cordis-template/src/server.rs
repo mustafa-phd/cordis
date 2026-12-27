@@ -65,31 +65,30 @@ async fn run_blocking_until<T: Send + 'static>(deadline: Instant, cancel: &Arc<A
   run_until_deadline(deadline, cancel, async { tokio::task::spawn_blocking(f).await.map_err(|_| TemplateError::Render("template render task failed".into()))? }).await
 }
 
+async fn collect_head_nodes(head: &RenderHead, page: &PageInfo, opts: &mut RenderOptions, deadline: Instant, cancel: &Arc<AtomicBool>, slot_errors: &SlotErrorStore) -> Result<Vec<Html>, ServerError> {
+  opts.render_timeout = Some(remaining_budget(deadline));
+  run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(head.collect_async_with_options(page, opts), Some(cancel), slot_errors)).await
+}
+
 async fn apply_head_to_buffered(
   html: String, head: &RenderHead, page: &PageInfo, opts: &mut RenderOptions, deadline: Instant, cancel: &Arc<AtomicBool>, slot_errors: &SlotErrorStore,
 ) -> Result<String, ServerError> {
-  opts.render_timeout = Some(remaining_budget(deadline));
-  let head_nodes = run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(head.collect_async_with_options(page, opts), Some(cancel), slot_errors)).await?;
+  let head_nodes = collect_head_nodes(head, page, opts, deadline, cancel, slot_errors).await?;
   if head_nodes.is_empty() {
     return Ok(html);
   }
   opts.render_timeout = Some(remaining_budget(deadline));
   let (saved_scripts, saved_modules) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules));
   let res = run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(render_to_string_with_options(fragment([Html::Head(head_nodes), raw(html)]), opts), Some(cancel), slot_errors)).await;
-  opts.bootstrap_scripts = saved_scripts;
-  opts.bootstrap_modules = saved_modules;
+  (opts.bootstrap_scripts, opts.bootstrap_modules) = (saved_scripts, saved_modules);
   res
 }
 
 async fn apply_head_to_stream_html(
   html: Html, head: &RenderHead, page: &PageInfo, opts: &mut RenderOptions, deadline: Instant, cancel: &Arc<AtomicBool>, slot_errors: &SlotErrorStore,
 ) -> Result<Html, ServerError> {
-  opts.render_timeout = Some(remaining_budget(deadline));
-  let head_nodes = run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(head.collect_async_with_options(page, opts), Some(cancel), slot_errors)).await?;
-  if head_nodes.is_empty() {
-    return Ok(html);
-  }
-  Ok(fragment([Html::Head(head_nodes), html]))
+  let head_nodes = collect_head_nodes(head, page, opts, deadline, cancel, slot_errors).await?;
+  Ok(if head_nodes.is_empty() { html } else { fragment([Html::Head(head_nodes), html]) })
 }
 
 struct CancelOnDrop {

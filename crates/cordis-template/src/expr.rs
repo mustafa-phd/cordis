@@ -17,7 +17,7 @@ impl<'a> ScopeTable<'a> {
   }
   #[inline]
   pub(crate) fn get(&self, name: &str) -> Option<u32> {
-    if let Some(m) = &self.map { m.get(name).copied() } else { self.small.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)) }
+    self.map.as_ref().map_or_else(|| self.small.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)), |m| m.get(name).copied())
   }
   fn get_or_insert_frontmatter(&mut self, name: &'a str, next_slot: &mut u32) -> u32 {
     if let Some(existing) = self.get(name) {
@@ -36,12 +36,15 @@ impl<'a> ScopeTable<'a> {
     s
   }
   pub(crate) fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
-    if let Some(m) = &mut self.map {
-      (name, m.insert(name, slot))
-    } else {
-      self.small.push((name, slot));
-      (name, None)
-    }
+    (
+      name,
+      if let Some(m) = &mut self.map {
+        m.insert(name, slot)
+      } else {
+        self.small.push((name, slot));
+        None
+      },
+    )
   }
   pub(crate) fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
     if let Some(m) = &mut self.map {
