@@ -1,17 +1,18 @@
 #[cfg(target_arch = "wasm32")]
 mod imp {
-  use crate::HostLogLevel;
-  use crate::wit::cordis::plugin::host as wit_host;
   pub(crate) use crate::wit::cordis::plugin::host::{call, emit, provide, subscribe};
+  use crate::{HostLogLevel, wit::cordis::plugin::host as wit_host};
   pub(crate) fn log(level: HostLogLevel, message: &str) {
-    let l = match level {
-      HostLogLevel::Trace => wit_host::Level::Trace,
-      HostLogLevel::Debug => wit_host::Level::Debug,
-      HostLogLevel::Info => wit_host::Level::Info,
-      HostLogLevel::Warn => wit_host::Level::Warn,
-      HostLogLevel::Error => wit_host::Level::Error,
-    };
-    wit_host::log(l, message);
+    wit_host::log(
+      match level {
+        HostLogLevel::Trace => wit_host::Level::Trace,
+        HostLogLevel::Debug => wit_host::Level::Debug,
+        HostLogLevel::Info => wit_host::Level::Info,
+        HostLogLevel::Warn => wit_host::Level::Warn,
+        HostLogLevel::Error => wit_host::Level::Error,
+      },
+      message,
+    );
   }
 }
 
@@ -31,9 +32,7 @@ mod imp {
     pub allow_provide: bool,
     pub on_call: Option<NativeCallHandler>,
   }
-  std::thread_local! {
-    static OVERRIDE: RefCell<Option<NativeHostOverride>> = const { RefCell::new(None) };
-  }
+  std::thread_local! { static OVERRIDE: RefCell<Option<NativeHostOverride>> = const { RefCell::new(None) }; }
   #[doc(hidden)]
   pub fn with_native_host<R>(ov: NativeHostOverride, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<NativeHostOverride>);
@@ -45,24 +44,25 @@ mod imp {
     let _reset = Reset(OVERRIDE.with(|s| s.borrow_mut().replace(ov)));
     f()
   }
+  fn check_flag(pred: impl FnOnce(&NativeHostOverride) -> bool) -> Result<(), String> {
+    OVERRIDE.with(|s| if s.borrow().as_ref().is_some_and(pred) { Ok(()) } else { unsupported() })
+  }
   pub(crate) fn log(_level: HostLogLevel, _message: &str) {}
   pub(crate) fn subscribe(_topic: &str) -> Result<(), String> {
-    OVERRIDE.with(|s| if s.borrow().as_ref().is_some_and(|o| o.allow_subscribe) { Ok(()) } else { unsupported() })
+    check_flag(|o| o.allow_subscribe)
   }
   pub(crate) fn emit(_topic: &str, _payload: &[u8]) -> Result<u32, String> {
     unsupported()
   }
   pub(crate) fn provide(_service: &str) -> Result<(), String> {
-    OVERRIDE.with(|s| if s.borrow().as_ref().is_some_and(|o| o.allow_provide) { Ok(()) } else { unsupported() })
+    check_flag(|o| o.allow_provide)
   }
   pub(crate) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let Some(mut handler) = OVERRIDE.with(|s| s.borrow_mut().as_mut().and_then(|o| o.on_call.take())) else {
-      return unsupported();
-    };
-    let res = handler(service, method, payload);
+    let Some(mut h) = OVERRIDE.with(|s| s.borrow_mut().as_mut().and_then(|o| o.on_call.take())) else { return unsupported() };
+    let res = h(service, method, payload);
     OVERRIDE.with(|s| {
       if let Some(o) = s.borrow_mut().as_mut() {
-        o.on_call = Some(handler);
+        o.on_call = Some(h);
       }
     });
     res
