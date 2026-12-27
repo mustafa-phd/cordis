@@ -400,13 +400,8 @@ pub(crate) fn run_frontmatter<'a>(
 ) -> Result<LocalSlots<'a>, TemplateError> {
   let (n, mut slots) = (fm_slots as usize, LocalSlots::new_with(fm_slots as usize, std::mem::size_of::<usize>(), || None, budget, SourceSpan::default())?);
   for &(slot, prog_idx, sp_idx) in &prog.fm_bindings {
-    let (sp, mut view_inline, mut view_heap) = (prog.span(sp_idx), [SlotVal::Empty; 16], Vec::new());
-    let view: &mut [SlotVal<'_>] = if n <= 16 {
-      &mut view_inline[..n]
-    } else {
-      view_heap.resize(n, SlotVal::Empty);
-      &mut view_heap
-    };
+    let (sp, mut vi, mut vh) = (prog.span(sp_idx), [SlotVal::Empty; 16], Vec::new());
+    let view = if n <= 16 { &mut vi[..n] } else { (vh.resize(n, SlotVal::Empty), &mut vh).1 };
     fill_slot_table(view, &slots);
     let val = eval_expr_prog(prog, prog_idx, &EvalEnv::with_table(props, prop_schema, view), hosts, budget, sp, false)?.into_long_cow(budget, sp)?;
     if let Some(cell) = slots.get_mut(slot as usize) {
@@ -774,8 +769,7 @@ where
     return Err(stack_bounds_err(MAX_EXPR_STACK, sp));
   }
   budget.charge_alloc(max_stack as usize, sp)?;
-  let mut stack = Vec::with_capacity(max_stack as usize);
-  stack.resize_with(max_stack as usize, || FastVal::Null);
+  let mut stack: Vec<_> = (0..max_stack).map(|_| FastVal::Null).collect();
   eval_expr_prog_with_stack(&mut stack, prog, instrs, env, hosts, budget, sp)
 }
 

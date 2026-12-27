@@ -11,7 +11,7 @@ use std::{
 };
 
 use cordis_core::{Context as CordisContext, Scoped};
-use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
+use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, Response, RouteOptions, RoutePath, Server, ServerError, ServerErrorEvent, ServerErrorPayload};
 use cordis_ssr::{ErrorMode, Html, PageInfo, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options, raw, render_to_string_with_options};
 use futures_util::stream::Stream;
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
@@ -104,6 +104,23 @@ async fn render_mounted<T: Send + 'static>(
   .await
 }
 
+async fn write_error_response(ctx: &CordisContext, req: &Request, res: &Response, err: ServerError) {
+  if ctx.has_hooks_of::<ServerErrorEvent>() {
+    let payload = Arc::new(ServerErrorPayload { error: err.clone(), req: req.clone(), res: res.clone() });
+    let _ = ctx.cascade_async::<ServerErrorEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await;
+    if res.is_finalized() {
+      return;
+    }
+  }
+  let (status, msg, extra) = match err {
+    ServerError::Http(e) => (e.status, e.message, e.headers),
+    ServerError::Internal(_) | ServerError::Core(_) => (500, "Internal Server Error".to_owned(), Vec::new()),
+  };
+  res.status(status);
+  extra.into_iter().for_each(|(k, v)| _ = res.append_header(k, v));
+  res.set_header("content-type", "text/plain; charset=utf-8").set_header("x-content-type-options", "nosniff").text(msg);
+}
+
 fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
   ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F, stream: bool,
 ) -> Result<Arc<HttpRoute>, TemplateError> {
@@ -113,58 +130,65 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
   let h: HttpMiddleware = Arc::new(move |req, res, _| {
     let (t, req_ctx, resolved, f) = (templates.clone(), req_ctx.clone(), Arc::clone(&resolved), Arc::clone(&pfn));
     Box::pin(async move {
-      let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
-      let props = f(&req);
-      let head = req_ctx.get_named::<RenderHead>("std:ssr").or_else(|| t.bound_render_head());
-      let resolver = req_ctx.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER).map(|s| (*s).clone()).or_else(|| t.bound_slot_resolver());
-      let (slots_active, head_active) = (t.has_async_slots() || resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers), head.as_deref().is_some_and(RenderHead::has_active_hooks));
-      if !stream
-        && !slots_active
-        && !head_active
-        && let Some((html, opts)) = t.try_render_inline(&resolved.0, resolved.1.as_deref(), &props).map_err(|e| ServerError::internal(e.redacted_message()))?
-      {
-        drop(permit);
-        res.set_html_with_options(html, &opts);
-        return Ok(None);
-      }
-      let (deadline, cancel) = (Instant::now() + t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT), Arc::new(AtomicBool::new(false)));
-      let (mut guard, active_resolver, slot_errors) = (CancelOnDrop(Arc::clone(&cancel), true), slots_active.then_some(resolver).flatten(), SlotErrorStore::default());
-      let page_title = head_active.then(|| props.get("title").and_then(|v| if let TemplateValue::String(s) = v { Some(s.clone()) } else { None }).unwrap_or_default());
-      if stream {
-        let (auto_detect_bots, slot_errors_bg) = (t.auto_detect_bots(), slot_errors.clone());
-        let (mut html, rc, permit) =
-          render_mounted(t, resolved, permit, deadline, &cancel, active_resolver, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
-        let mut opts = if auto_detect_bots { rc.options.with_user_agent(req.header_first("user-agent")) } else { rc.options };
-        let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &cancel, &slot_errors).await?;
-        if !nodes.is_empty() {
-          html = fragment([Html::Head(nodes), html]);
+      let result: Result<(), ServerError> = async {
+        let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
+        let props = f(&req);
+        let head = req_ctx.get_named::<RenderHead>("std:ssr").or_else(|| t.bound_render_head());
+        let resolver = req_ctx.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER).map(|s| (*s).clone()).or_else(|| t.bound_slot_resolver());
+        let (slots_active, head_active) = (t.has_async_slots() || resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers), head.as_deref().is_some_and(RenderHead::has_active_hooks));
+        if !stream
+          && !slots_active
+          && !head_active
+          && let Some((html, opts)) = t.try_render_inline(&resolved.0, resolved.1.as_deref(), &props).map_err(map_tpl_err)?
+        {
+          drop(permit);
+          res.set_html_with_options(html, &opts);
+          return Ok(());
         }
-        opts.render_timeout = remaining(deadline);
-        let error_mode = opts.error_mode;
-        let prepared = run_ssr_until(deadline, error_mode, &cancel, async { prepare_stream_with_options(html, opts).await.map_err(|err| map_ssr_err_with_slot(err, Some(&slot_errors))) }).await?;
-        prepared.apply_response_headers(|s| _ = res.status(s), |k| res.has_header(k), |k, v| _ = res.set_header(k, v), |k, v| _ = res.append_header(k, v));
-        res.native_stream(Box::pin(GuardedTemplateStream(TemplateStream::new(prepared.into_stream(), Some(cancel), slot_errors).with_permit(permit), guard)));
-      } else {
-        let (mut html, mut opts, _permit) = if slots_active {
-          let (seg_buf, mut rc, permit) =
-            render_mounted(t, resolved, permit, deadline, &cancel, active_resolver, move |tpl, rc| eval_root(tpl, &props, &EvalCtx::from_render_context(rc), true)).await?;
-          rc.options.render_timeout = remaining(deadline);
-          (run_ssr_until(deadline, rc.options.error_mode, &cancel, resolve_async_segments(seg_buf, &rc)).await?, rc.options, permit)
-        } else {
-          let (rendered, rc, permit) = render_mounted(t, resolved, permit, deadline, &cancel, None, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
-          (rendered, rc.options, permit)
-        };
-        let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &cancel, &slot_errors).await?;
-        if !nodes.is_empty() {
+        let (deadline, cancel) = (Instant::now() + t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT), Arc::new(AtomicBool::new(false)));
+        let (mut guard, active_resolver, slot_errors) = (CancelOnDrop(Arc::clone(&cancel), true), slots_active.then_some(resolver).flatten(), SlotErrorStore::default());
+        let page_title = head_active.then(|| props.get("title").and_then(|v| if let TemplateValue::String(s) = v { Some(s.clone()) } else { None }).unwrap_or_default());
+        if stream {
+          let (auto_detect_bots, slot_errors_bg) = (t.auto_detect_bots(), slot_errors.clone());
+          let (mut html, rc, permit) =
+            render_mounted(t, resolved, permit, deadline, &cancel, active_resolver, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
+          let mut opts = if auto_detect_bots { rc.options.with_user_agent(req.header_first("user-agent")) } else { rc.options };
+          let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &cancel, &slot_errors).await?;
+          if !nodes.is_empty() {
+            html = fragment([Html::Head(nodes), html]);
+          }
           opts.render_timeout = remaining(deadline);
-          let (scripts, modules) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules));
-          let res =
-            run_ssr_until(deadline, opts.error_mode, &cancel, await_cancellable(render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &opts), Some(&cancel), &slot_errors)).await;
-          (opts.bootstrap_scripts, opts.bootstrap_modules) = (scripts, modules);
-          html = res?;
+          let error_mode = opts.error_mode;
+          let prepared = run_ssr_until(deadline, error_mode, &cancel, async { prepare_stream_with_options(html, opts).await.map_err(|err| map_ssr_err_with_slot(err, Some(&slot_errors))) }).await?;
+          prepared.apply_response_headers(|s| _ = res.status(s), |k| res.has_header(k), |k, v| _ = res.set_header(k, v), |k, v| _ = res.append_header(k, v));
+          res.native_stream(Box::pin(GuardedTemplateStream(TemplateStream::new(prepared.into_stream(), Some(cancel), slot_errors).with_permit(permit), guard)));
+        } else {
+          let (mut html, mut opts, _permit) = if slots_active {
+            let (seg_buf, mut rc, permit) =
+              render_mounted(t, resolved, permit, deadline, &cancel, active_resolver, move |tpl, rc| eval_root(tpl, &props, &EvalCtx::from_render_context(rc), true)).await?;
+            rc.options.render_timeout = remaining(deadline);
+            (run_ssr_until(deadline, rc.options.error_mode, &cancel, resolve_async_segments(seg_buf, &rc)).await?, rc.options, permit)
+          } else {
+            let (rendered, rc, permit) = render_mounted(t, resolved, permit, deadline, &cancel, None, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
+            (rendered, rc.options, permit)
+          };
+          let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &cancel, &slot_errors).await?;
+          if !nodes.is_empty() {
+            opts.render_timeout = remaining(deadline);
+            let (scripts, modules) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules));
+            let res =
+              run_ssr_until(deadline, opts.error_mode, &cancel, await_cancellable(render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &opts), Some(&cancel), &slot_errors)).await;
+            (opts.bootstrap_scripts, opts.bootstrap_modules) = (scripts, modules);
+            html = res?;
+          }
+          guard.1 = false;
+          res.set_html_with_options(html, &opts);
         }
-        guard.1 = false;
-        res.set_html_with_options(html, &opts);
+        Ok(())
+      }
+      .await;
+      if let Err(err) = result {
+        write_error_response(&req_ctx, &req, &res, err).await;
       }
       Ok(None)
     })

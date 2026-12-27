@@ -176,17 +176,16 @@ impl SegBuf {
     Ok(())
   }
   fn append_from(&mut self, src: &Self, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
-    for seg in src.segs.iter().chain((!src.buf.is_empty()).then_some(&Seg::Ready(String::new()))) {
+    for seg in &src.segs {
       match seg {
-        Seg::Ready(s) => {
-          let s = if s.is_empty() { src.buf.as_str() } else { s.as_str() };
-          if !s.is_empty() {
-            budget.charge_alloc(s.len(), SourceSpan::default())?;
-            self.buf.push_str(s);
-          }
-        }
+        Seg::Ready(s) if !s.is_empty() => (budget.charge_alloc(s.len(), SourceSpan::default())?, self.buf.push_str(s)).1,
         Seg::Pending(fb, p) => self.push_pending(budget, allow_async, fb.clone(), p.clone())?,
+        Seg::Ready(_) => {}
       }
+    }
+    if !src.buf.is_empty() {
+      budget.charge_alloc(src.buf.len(), SourceSpan::default())?;
+      self.buf.push_str(&src.buf);
     }
     Ok(())
   }
@@ -216,14 +215,10 @@ fn write_escaped_fast<const ATTR: bool, const QUOTE: bool>(s: &str, precharged: 
   }
   let esc = if ATTR { write_escaped_attr } else { write_escaped_text };
   if s.len().saturating_mul(6).saturating_add(usize::from(QUOTE) * 2) <= budget.remaining_alloc().saturating_add(precharged) {
-    let before = buf.len();
-    if QUOTE {
-      buf.push('"')
-    }
+    let (before, q) = (buf.len(), QUOTE.then_some('"'));
+    buf.extend(q);
     esc(s, buf);
-    if QUOTE {
-      buf.push('"')
-    }
+    buf.extend(q);
     budget.sub_alloc_sat((buf.len() - before).saturating_sub(precharged));
     return Ok(());
   }
@@ -287,13 +282,10 @@ fn write_raw_charged(s: &str, quote: bool, budget: &mut VmBudget, prog: &ExecPro
     return budget.alloc_exceeded(prog.span(span));
   }
   budget.sub_alloc_sat(need);
-  if quote {
-    buf.push('"');
-  }
+  let q = quote.then_some('"');
+  buf.extend(q);
   buf.push_str(s);
-  if quote {
-    buf.push('"');
-  }
+  buf.extend(q);
   Ok(())
 }
 
@@ -384,13 +376,16 @@ fn write_guarded_fast(pq: &str, quote: char, v: &FastVal<'_, '_>, budget: &mut V
     }
     FastVal::Int(n) => fmt_i64_buf(&mut num, n),
     _ => {
-      let (s, pre) = match *v {
-        FastVal::Float(f) => format_slow_val(&TemplateValue::Float(f), budget, sp)?,
-        _ => match v.as_tv() {
-          Some(tv) => format_slow_val(tv, budget, sp)?,
-          None => return Ok(()),
-        },
+      let tmp_f;
+      let tv = if let FastVal::Float(f) = *v {
+        tmp_f = TemplateValue::Float(f);
+        &tmp_f
+      } else if let Some(t) = v.as_tv() {
+        t
+      } else {
+        return Ok(());
       };
+      let (s, pre) = format_slow_val(tv, budget, sp)?;
       return write_guarded_str((pq, quote), &s, pre, budget, prog, span, buf);
     }
   };
@@ -713,11 +708,10 @@ impl<'a> Eval<'_, 'a> {
     }
     if let [ExecOp::StaticHtml(sp)] = frame.prog.ops_slice(fallback) {
       self.budget.charge_fuel(1, SourceSpan::default())?;
-      if sp.1 == 0 {
-        return Ok(None);
+      if sp.1 > 0 {
+        self.budget.charge_alloc(sp.1 as usize, SourceSpan::default())?;
       }
-      self.budget.charge_alloc(sp.1 as usize, SourceSpan::default())?;
-      return Ok(Some(Arc::new(SegBuf { buf: frame.prog.pool_str(*sp).to_owned(), segs: Vec::new() })));
+      return Ok((sp.1 > 0).then(|| Arc::new(SegBuf { buf: frame.prog.pool_str(*sp).to_owned(), segs: Vec::new() })));
     }
     let tmp = self.eval_buffered(fallback, frame, SourceSpan::default(), false, true, true)?;
     Ok((!tmp.is_empty()).then(|| Arc::new(tmp)))
@@ -1034,7 +1028,7 @@ fn slot_field_truthy(slot_slice: &[SlotVal<'_>], slot: u32, field: &str, sp: imp
   })
 }
 
-#[inline]
+#[inline(always)]
 fn check_not_cancelled(cancel: Option<&Arc<AtomicBool>>) -> Result<(), TemplateError> {
   if cancel.is_some_and(|f| f.load(AtomicOrdering::Acquire)) { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())) } else { Ok(()) }
 }
@@ -1107,11 +1101,7 @@ impl TemplateStream {
     Self::from_inner((!html.is_empty()).then_some(StreamInner::Ready(Some(html))), cancel, None)
   }
   fn finish(&mut self, item: Option<Result<String, TemplateError>>) -> Poll<Option<Result<String, TemplateError>>> {
-    self.inner = None;
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = self.permit.take();
-    #[cfg(target_arch = "wasm32")]
-    let _ = self.permit;
+    (self.inner, self.permit) = (None, StreamPermit::default());
     Poll::Ready(item)
   }
 }
@@ -1149,9 +1139,14 @@ fn notify_ssr_err(opts: &RenderOptions, err: SsrError) -> TemplateError {
   TemplateError::Render(err.to_string())
 }
 
-#[inline]
+#[inline(always)]
 fn check_not_aborted(opts: &RenderOptions) -> Result<(), TemplateError> {
   if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { Err(notify_ssr_err(opts, SsrError::Aborted)) } else { Ok(()) }
+}
+#[inline(always)]
+fn check_ready(cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions) -> Result<(), TemplateError> {
+  check_not_cancelled(cancel)?;
+  check_not_aborted(opts)
 }
 
 fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Result<(), TemplateError> {
@@ -1228,8 +1223,7 @@ pub(crate) async fn await_cancellable<T>(fut: impl std::future::Future<Output = 
 pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderContext) -> Result<String, TemplateError> {
   let (opts, bootstrap) = (&ctx.options, has_bootstrap(&ctx.options));
   if !bootstrap && seg_buf.segs.is_empty() && opts.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
-    check_not_cancelled(ctx.cancel.as_ref())?;
-    check_not_aborted(opts)?;
+    check_ready(ctx.cancel.as_ref(), opts)?;
     return Ok(seg_buf.buf);
   }
   let mut pending = seg_buf.segs.iter().enumerate().filter(|(_, s)| s.as_str().is_none());
@@ -1239,8 +1233,7 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
     && let (Some((pi, Seg::Pending(fb, _))), None) = (pending.next(), pending.next())
     && fb.as_deref().is_none_or(|f| f.segs.is_empty())
   {
-    check_not_cancelled(ctx.cancel.as_ref())?;
-    check_not_aborted(opts)?;
+    check_ready(ctx.cancel.as_ref(), opts)?;
     let total_static = seg_buf.segs.iter().filter_map(Seg::as_str).map(str::len).fold(seg_buf.buf.len(), usize::saturating_add);
     check_max_output_with_opts(total_static, opts)?;
     let Seg::Pending(fb, src) = std::mem::replace(&mut seg_buf.segs[pi], Seg::Ready(String::new())) else { return Ok(String::new()) };
@@ -1278,13 +1271,8 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
     };
     let total = total_static.saturating_add(slot_html.len());
     check_max_output_with_opts(total, opts)?;
-    let mut out = if pi == 1
-      && let Some(Seg::Ready(first)) = seg_buf.segs.first_mut().map(|s| std::mem::replace(s, Seg::Ready(String::new())))
-    {
-      first
-    } else {
-      String::new()
-    };
+    let mut out =
+      (pi == 1).then(|| seg_buf.segs.first_mut().and_then(|s| if let Seg::Ready(first) = std::mem::replace(s, Seg::Ready(String::new())) { Some(first) } else { None })).flatten().unwrap_or_default();
     out.reserve(total.saturating_sub(out.len()));
     seg_buf.segs.into_iter().enumerate().for_each(|(i, seg)| out.push_str(if i == pi { &slot_html } else { seg.as_str().unwrap_or("") }));
     out.push_str(&seg_buf.buf);
@@ -1296,6 +1284,7 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
 }
 
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
+  check_ready(ctx.cancel.as_ref(), &ctx.options)?;
   resolve_async_segments(eval_root(tpl, props, &EvalCtx::from_render_context(ctx), true)?, ctx).await
 }
 
@@ -1306,8 +1295,7 @@ pub(crate) fn render_to_ssr_html_inner(
 }
 
 fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
-  let non_empty_fb = fb.filter(|f| !f.is_empty());
-  let mut loading_s = String::new();
+  let (non_empty_fb, mut loading_s) = (fb.filter(|f| !f.is_empty()), String::new());
   if include_loading && let Some(f) = non_empty_fb.as_ref() {
     f.push_loading_text(&mut loading_s);
   }
@@ -1353,7 +1341,7 @@ fn seg_buf_to_ssr_html(seg_buf: SegBuf, cancel: Option<&Arc<AtomicBool>>, includ
 pub async fn render_via_ssr_document_stream_async(
   t: &CompiledTemplate, p: &HashMap<String, TemplateValue>, c: &RenderContext, lang: &'static str, page: &PageInfo, head: &RenderHead,
 ) -> Result<TemplateStream, TemplateError> {
-  check_not_cancelled(c.cancel.as_ref())?;
+  check_ready(c.cancel.as_ref(), &c.options)?;
   let slot_errors = SlotErrorStore::default();
   let body = render_to_ssr_html_inner(t, p, c, true, Some(&slot_errors))?;
   let doc = await_cancellable(head.document_async_with_options(lang, page, h("body").child(body), &c.options), c.cancel.as_ref(), &slot_errors).await?;

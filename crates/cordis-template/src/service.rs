@@ -462,21 +462,17 @@ impl Service for TemplateService {
   }
 }
 
-fn resolve_scoped_path(ns: &str, raw_path: &str) -> Result<(PathBuf, PathBuf), TemplateError> {
+pub(crate) fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &str) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
+  let Some(ref ns) = scope.resolve_intercept().namespace else {
+    return Ok((normalize_path(Path::new(raw_path)), None));
+  };
   let ns_path = PathBuf::from(normalize_namespace_str(ns).ok_or_else(|| TemplateError::Cache(format!("invalid template namespace `{ns}`")))?);
   check_confined_rel(raw_path, &ns_path, "template path")?;
   let joined = normalize_path(&ns_path.join(raw_path));
   if Path::new(raw_path).components().any(|c| !matches!(c, PathComp::CurDir | PathComp::Normal(_))) || !joined.starts_with(&ns_path) {
     return Err(TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")));
   }
-  (joined != ns_path).then_some((ns_path, joined)).ok_or_else(|| TemplateError::Cache(format!("template path `{raw_path}` is empty within namespace `{ns}`")))
-}
-
-pub(crate) fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &str) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
-  match scope.resolve_intercept().namespace {
-    Some(ref ns) => resolve_scoped_path(ns, raw_path).map(|(ns_path, joined)| (joined, Some(ns_path))),
-    None => Ok((normalize_path(Path::new(raw_path)), None)),
-  }
+  (joined != ns_path).then_some((joined, Some(ns_path))).ok_or_else(|| TemplateError::Cache(format!("template path `{raw_path}` is empty within namespace `{ns}`")))
 }
 
 impl CallableService for TemplateService {
