@@ -1,10 +1,7 @@
 //! Shared `postcard` binary serialization, bounded varint cursor/encoder, and strict ASCII hex helpers.
 
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
-use core::cell::Cell;
-use core::fmt;
+use alloc::{string::String, vec, vec::Vec};
+use core::{cell::Cell, fmt};
 use serde::Serialize;
 use serde::de::{self, Deserialize, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 
@@ -12,26 +9,17 @@ pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
 pub const HEX_NIBBLE_LUT: [u8; 256] = {
   let (mut t, mut i) = ([0xFFu8; 256], 0usize);
-  while i < 256 {
-    t[i] = match i as u8 {
-      b'0'..=b'9' => (i as u8) - b'0',
-      b'a'..=b'f' => (i as u8) - b'a' + 10,
-      b'A'..=b'F' => (i as u8) - b'A' + 10,
-      _ => 0xFF,
-    };
+  while i < 16 {
+    if i < 10 {
+      t[b'0' as usize + i] = i as u8
+    } else {
+      (t[b'a' as usize + i - 10], t[b'A' as usize + i - 10]) = (i as u8, i as u8)
+    }
     i += 1;
   }
   t
 };
 pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-const HEX_PAIR_LUT: [[u8; 2]; 256] = {
-  let (mut t, mut i) = ([[0u8; 2]; 256], 0usize);
-  while i < 256 {
-    t[i] = [HEX_LOWER[i >> 4], HEX_LOWER[i & 0x0f]];
-    i += 1;
-  }
-  t
-};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostcardDecodeError {
   PayloadTooLarge { actual: usize, max: usize },
@@ -52,10 +40,7 @@ impl From<postcard::Error> for PostcardDecodeError {
 }
 impl PostcardDecodeError {
   pub(crate) fn into_postcard_decode_error(self) -> postcard::Error {
-    match self {
-      Self::Postcard(err) => err,
-      _ => postcard::Error::DeserializeBadEncoding,
-    }
+    if let Self::Postcard(err) = self { err } else { postcard::Error::DeserializeBadEncoding }
   }
   pub(crate) fn into_postcard_encode_error(self) -> postcard::Error {
     match self {
@@ -71,50 +56,18 @@ pub const fn hex_nibble(b: u8) -> Option<u8> {
   if v < 16 { Some(v) } else { None }
 }
 fn map_bounded_ser_err(err: postcard::Error, overflow_size: Option<usize>, max_bytes: usize) -> PostcardDecodeError {
-  match (err, overflow_size) {
-    (postcard::Error::SerializeBufferFull, Some(actual)) => PostcardDecodeError::PayloadTooLarge { actual, max: max_bytes },
-    (other, _) => PostcardDecodeError::Postcard(other),
-  }
-}
-#[inline]
-fn check_bounded_next_len(cur: usize, add: usize, limit: usize, overflow_size: &mut Option<usize>) -> Result<usize, postcard::Error> {
-  let next = cur.saturating_add(add);
-  (next <= limit).then_some(next).ok_or_else(|| {
-    *overflow_size = Some(next);
-    postcard::Error::SerializeBufferFull
-  })
-}
-struct BoundedMutVec<'a> {
-  buf: &'a mut Vec<u8>,
-  limit: usize,
-  overflow_size: &'a mut Option<usize>,
-}
-impl postcard::ser_flavors::Flavor for BoundedMutVec<'_> {
-  type Output = ();
-  #[inline]
-  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
-    self.try_extend(&[data])
-  }
-  #[inline]
-  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-    check_bounded_next_len(self.buf.len(), data.len(), self.limit, self.overflow_size)?;
-    self.buf.extend_from_slice(data);
-    Ok(())
-  }
-  fn finalize(self) -> Result<(), postcard::Error> {
-    Ok(())
-  }
+  if let (postcard::Error::SerializeBufferFull, Some(actual)) = (&err, overflow_size) { PostcardDecodeError::PayloadTooLarge { actual, max: max_bytes } } else { PostcardDecodeError::Postcard(err) }
 }
 pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, postcard::Error> {
   postcard::to_allocvec(value)
 }
 pub fn encode_postcard_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), PostcardDecodeError> {
   buf.clear();
-  let mut overflow_size = None;
-  postcard::serialize_with_flavor(value, BoundedMutVec { buf, limit: max_bytes, overflow_size: &mut overflow_size }).map_err(|err| {
-    buf.clear();
-    map_bounded_ser_err(err, overflow_size, max_bytes)
-  })
+  let (mut tmp, mut overflow) = (StackOrVecBuf::<0>::Heap(core::mem::take(buf)), None);
+  let res = postcard::serialize_with_flavor(value, StackOrVecFlavor::new(&mut tmp, max_bytes, &mut overflow)).map_err(|err| map_bounded_ser_err(err, overflow, max_bytes));
+  *buf = tmp.into_vec();
+  res.is_err().then(|| buf.clear());
+  res
 }
 pub fn encode_postcard_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, PostcardDecodeError> {
   let mut buf = Vec::with_capacity(256usize.min(max_bytes));
@@ -135,10 +88,7 @@ impl<const N: usize> StackOrVecBuf<N> {
     Self::Stack { buf: [0u8; N], len: 0 }
   }
   pub fn len(&self) -> usize {
-    match self {
-      Self::Stack { len, .. } => *len,
-      Self::Heap(v) => v.len(),
-    }
+    self.as_slice().len()
   }
   pub fn is_empty(&self) -> bool {
     self.len() == 0
@@ -154,17 +104,9 @@ impl<const N: usize> StackOrVecBuf<N> {
   }
   pub fn into_vec(self) -> Vec<u8> {
     match self {
-      Self::Stack { buf, len } => buf[..len].to_vec(),
       Self::Heap(v) => v,
+      Self::Stack { buf, len } => buf[..len].to_vec(),
     }
-  }
-  #[cold]
-  fn spill_push(&mut self, needed: usize, data: &[u8]) {
-    let Self::Stack { buf, len } = self else { return };
-    let mut v = Vec::with_capacity(needed.max(N.saturating_mul(2).max(16)));
-    v.extend_from_slice(&buf[..*len]);
-    v.extend_from_slice(data);
-    *self = Self::Heap(v);
   }
 }
 pub struct StackOrVecFlavor<'a, const N: usize = 128> {
@@ -183,13 +125,19 @@ impl<const N: usize> postcard::ser_flavors::Flavor for StackOrVecFlavor<'_, N> {
     self.try_extend(&[data])
   }
   fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-    let next_len = check_bounded_next_len(self.buf.len(), data.len(), self.limit, self.overflow_size)?;
+    let next_len = self.buf.len().saturating_add(data.len());
+    (next_len <= self.limit).then_some(()).ok_or_else(|| (*self.overflow_size = Some(next_len), postcard::Error::SerializeBufferFull).1)?;
     match self.buf {
       StackOrVecBuf::Stack { buf, len } if data.len() <= N - *len => {
         buf[*len..*len + data.len()].copy_from_slice(data);
         *len += data.len();
       }
-      StackOrVecBuf::Stack { .. } => self.buf.spill_push(next_len, data),
+      StackOrVecBuf::Stack { buf, len } => {
+        let mut v = Vec::with_capacity(next_len.max(N.saturating_mul(2).max(16)));
+        v.extend_from_slice(&buf[..*len]);
+        v.extend_from_slice(data);
+        *self.buf = StackOrVecBuf::Heap(v);
+      }
       StackOrVecBuf::Heap(v) => v.extend_from_slice(data),
     }
     Ok(())
@@ -241,12 +189,8 @@ impl DepthState {
     self.0.get()
   }
   fn enter<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
-    let rem = self.0.get();
-    if rem == 0 {
-      self.1.set(true);
-      return Err(de::Error::custom("postcard nesting depth exceeded"));
-    }
-    self.0.set(rem - 1);
+    let next = self.0.get().checked_sub(1).ok_or_else(|| (self.1.set(true), de::Error::custom("postcard nesting depth exceeded")).1)?;
+    self.0.set(next);
     Ok(DepthGuard(self))
   }
 }
@@ -314,7 +258,7 @@ impl_depth_wrap!(
   vw: visit_some<Deserializer>, visit_newtype_struct<Deserializer>, visit_seq<SeqAccess>, visit_map<MapAccess>, visit_enum<EnumAccess>
 );
 fn write_hex_lower(bytes: &[u8], out: &mut [u8]) {
-  out.as_chunks_mut::<2>().0.iter_mut().zip(bytes).for_each(|(dst, &b)| *dst = HEX_PAIR_LUT[b as usize]);
+  out.as_chunks_mut::<2>().0.iter_mut().zip(bytes).for_each(|(dst, &b)| *dst = [HEX_LOWER[(b >> 4) as usize], HEX_LOWER[(b & 0x0f) as usize]]);
 }
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
   let mut out = vec![0u8; bytes.len().saturating_mul(2)];
@@ -326,10 +270,6 @@ pub(crate) fn encode_hex_lower_32(bytes: &[u8; 32]) -> [u8; 64] {
   let mut out = [0u8; 64];
   write_hex_lower(bytes, &mut out);
   out
-}
-#[cfg(any(feature = "ledger", feature = "pqc"))]
-pub(crate) fn encoded_postcard_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, postcard::Error> {
-  postcard::serialize_with_flavor(value, postcard::ser_flavors::Size::default())
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarintError {
@@ -351,31 +291,18 @@ pub const fn postcard_varint_len(n: usize) -> usize {
 #[inline]
 pub fn read_varint_u64(bytes: &[u8]) -> Result<(u64, &[u8]), VarintError> {
   let (&first, rest) = bytes.split_first().ok_or(VarintError::Eof)?;
-  if first < 0x80 {
-    return Ok((first as u64, rest));
-  }
+  let false = first < 0x80 else { return Ok((first as u64, rest)) };
   let (mut val, mut shift) = ((first & 0x7F) as u64, 7u32);
   for (i, &b) in rest.iter().enumerate() {
-    if i == 8 {
-      return match b {
-        0 => Err(VarintError::NonCanonical),
-        1 => Ok((val | (1u64 << 63), &rest[9..])),
-        _ => Err(VarintError::Overflow),
-      };
-    }
-    if b < 0x80 {
-      return if b == 0 { Err(VarintError::NonCanonical) } else { Ok((val | ((b as u64) << shift), &rest[i + 1..])) };
-    }
+    let false = i == 8 else { return if b == 1 { Ok((val | (1u64 << 63), &rest[9..])) } else { Err(if b == 0 { VarintError::NonCanonical } else { VarintError::Overflow }) } };
+    let false = b < 0x80 else { return if b == 0 { Err(VarintError::NonCanonical) } else { Ok((val | ((b as u64) << shift), &rest[i + 1..])) } };
     (val, shift) = (val | (((b & 0x7F) as u64) << shift), shift + 7);
   }
   Err(VarintError::Eof)
 }
 #[inline]
 pub fn write_varint_u64(out: &mut Vec<u8>, mut value: u64) {
-  if value < 0x80 {
-    out.push(value as u8);
-    return;
-  }
+  let false = value < 0x80 else { return out.push(value as u8) };
   let (mut buf, mut i) = ([0u8; 10], 0usize);
   while value >= 0x80 {
     (buf[i], value, i) = ((value as u8) | 0x80, value >> 7, i + 1);
@@ -423,13 +350,11 @@ impl<'de> WireCursor<'de> {
   pub fn peek(&self) -> Option<u8> {
     self.bytes.first().copied()
   }
-  #[inline]
   pub fn read_u8(&mut self) -> Result<u8, WireCursorError> {
     let (&b, rest) = self.bytes.split_first().ok_or(WireCursorError::UnexpectedEnd)?;
     self.bytes = rest;
     Ok(b)
   }
-  #[inline]
   pub fn read_bytes(&mut self, len: usize) -> Result<&'de [u8], WireCursorError> {
     let (head, rest) = self.bytes.split_at_checked(len).ok_or(WireCursorError::UnexpectedEnd)?;
     self.bytes = rest;
@@ -437,15 +362,6 @@ impl<'de> WireCursor<'de> {
   }
   #[inline(always)]
   pub fn read_varint_u64(&mut self) -> Result<u64, WireCursorError> {
-    let (&b0, rest) = self.bytes.split_first().ok_or(WireCursorError::UnexpectedEnd)?;
-    if b0 < 0x80 {
-      self.bytes = rest;
-      return Ok(u64::from(b0));
-    }
-    self.read_varint_u64_slow()
-  }
-  #[cold]
-  fn read_varint_u64_slow(&mut self) -> Result<u64, WireCursorError> {
     let (val, rest) = read_varint_u64(self.bytes).map_err(|e| if e == VarintError::Eof { WireCursorError::UnexpectedEnd } else { WireCursorError::BadVarint(e) })?;
     self.bytes = rest;
     Ok(val)
@@ -468,7 +384,7 @@ impl<'de> WireCursor<'de> {
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) struct WireReader<'a, 'b> {
-  cursor: WireCursor<'a>,
+  pub(crate) cursor: WireCursor<'a>,
   label: &'b str,
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
@@ -476,25 +392,19 @@ impl<'a, 'b> WireReader<'a, 'b> {
   pub(crate) const fn new(bytes: &'a [u8], label: &'b str) -> Self {
     Self { cursor: WireCursor::new(bytes), label }
   }
-  pub(crate) const fn remaining(&self) -> &'a [u8] {
-    self.cursor.remaining()
-  }
-  fn err(&self, detail: impl fmt::Display) -> crate::error::IntegrityError {
+  pub(crate) fn err(&self, detail: impl fmt::Display) -> crate::error::IntegrityError {
     crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: {detail}", self.label))
   }
   pub(crate) fn read_varint_u64(&mut self) -> Result<u64, crate::error::IntegrityError> {
     self.cursor.read_varint_u64().map_err(|e| self.err(e))
   }
-  pub(crate) fn read_usize(&mut self) -> Result<usize, crate::error::IntegrityError> {
-    self.cursor.read_varint_usize().map_err(|e| self.err(e))
-  }
   pub(crate) fn read_bounded_len(&mut self, limit: usize, kind: &'static str) -> Result<usize, crate::error::IntegrityError> {
-    let len = self.read_usize()?;
+    let len = self.cursor.read_varint_usize().map_err(|e| self.err(e))?;
     crate::error::check_limit(len, limit, kind)?;
     Ok(len)
   }
   pub(crate) fn read_bounded_str(&mut self, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<&'a str, crate::error::IntegrityError> {
-    let len = self.read_usize()?;
+    let len = self.cursor.read_varint_usize().map_err(|e| self.err(e))?;
     crate::error::check_bounded_str(len, max, kind, empty_err)?;
     core::str::from_utf8(self.read_bytes(len)?).map_err(|e| self.err(alloc::format!("invalid UTF-8: {e}")))
   }
@@ -505,38 +415,30 @@ impl<'a, 'b> WireReader<'a, 'b> {
     let head: [u8; 32] = self.read_bytes(32)?.try_into().map_err(|_| self.err("unexpected end of input"))?;
     Ok(crate::hash::Blake3Hash::from_bytes(head))
   }
+  #[cfg(feature = "pqc")]
+  pub(crate) fn read_fixed_prefixed(&mut self, expected: usize) -> Result<&'a [u8], crate::error::IntegrityError> {
+    (self.read_varint_u64()? == expected as u64).then_some(()).ok_or_else(|| self.err("invalid encoding"))?;
+    self.read_bytes(expected)
+  }
+  #[cfg(feature = "pqc")]
+  pub(crate) fn read_vec<T>(
+    &mut self, max: usize, kind: &'static str, min_sz: usize, mut f: impl FnMut(&mut Self) -> Result<T, crate::error::IntegrityError>,
+  ) -> Result<Vec<T>, crate::error::IntegrityError> {
+    let n = self.read_bounded_len(max, kind)?;
+    n.checked_mul(min_sz).is_some_and(|b| self.cursor.remaining_len() >= b).then_some(()).ok_or_else(|| self.err("unexpected end of input"))?;
+    (0..n).map(|_| f(self)).collect()
+  }
   pub(crate) fn finish(self) -> Result<(), crate::error::IntegrityError> {
     let rem = self.cursor.remaining_len();
     (rem == 0).then_some(()).ok_or_else(|| crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {} (unexpected {rem} trailing byte(s))", self.label)))
   }
 }
-#[cfg(feature = "pqc")]
-impl<'a> WireReader<'a, '_> {
-  pub(crate) fn set_remaining(&mut self, rem: &'a [u8]) {
-    self.cursor.set_remaining(rem);
-  }
-  pub(crate) fn read_u16(&mut self) -> Result<u16, crate::error::IntegrityError> {
-    u16::try_from(self.read_varint_u64()?).map_err(|_| self.err("invalid encoding"))
-  }
-  pub(crate) fn decode_opt_u64(&mut self, field_label: &str) -> Result<Option<u64>, crate::error::IntegrityError> {
-    match self.cursor.read_u8().map_err(|e| self.err(e))? {
-      0 => Ok(None),
-      1 => Ok(Some(self.read_varint_u64()?)),
-      _ => Err(crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {field_label}"))),
-    }
-  }
-  pub(crate) fn read_fixed_prefixed(&mut self, expected: usize) -> Result<&'a [u8], crate::error::IntegrityError> {
-    (self.read_varint_u64()? == expected as u64).then_some(()).ok_or_else(|| self.err("invalid encoding"))?;
-    self.read_bytes(expected)
-  }
-}
 fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
-  for (i, (dst, &[hi_b, lo_b])) in out.iter_mut().zip(bytes.as_chunks::<2>().0).enumerate() {
-    let hi = hex_nibble(hi_b).ok_or_else(|| alloc::format!("invalid hex byte at offset {}", i * 2))?;
-    let lo = hex_nibble(lo_b).ok_or_else(|| alloc::format!("invalid hex byte at offset {}", i * 2 + 1))?;
-    *dst = (hi << 4) | lo;
-  }
-  Ok(())
+  out.iter_mut().zip(bytes.as_chunks::<2>().0).enumerate().try_for_each(|(i, (dst, &[hi_b, lo_b]))| {
+    let nib = |b, off| hex_nibble(b).ok_or_else(|| alloc::format!("invalid hex byte at offset {off}"));
+    *dst = (nib(hi_b, i * 2)? << 4) | nib(lo_b, i * 2 + 1)?;
+    Ok(())
+  })
 }
 pub fn decode_hex_array<const N: usize>(hex: &str) -> Result<[u8; N], String> {
   let b = hex.as_bytes();

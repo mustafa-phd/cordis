@@ -110,11 +110,9 @@ impl HttpResponseEnvelope {
     self.headers.push((name.into(), value.into()));
     self
   }
-  pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+  pub fn set_header(self, name: impl Into<String>, value: impl Into<String>) -> Self {
     let name = name.into();
-    self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
-    self.headers.push((name, value.into()));
-    self
+    self.remove_header(&name).header(name, value)
   }
   pub fn remove_header(mut self, name: &str) -> Self {
     self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));

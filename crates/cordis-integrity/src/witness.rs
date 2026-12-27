@@ -1,6 +1,6 @@
 //! Transport-agnostic stateful C2SP `tlog-witness` engine and pluggable state stores.
 
-use crate::checkpoint::{LedgerCheckpoint, VerifyPolicy, WitnessCosignature, decode_b64_hash, parse_canonical_u64, validate_c2sp_origin, validate_c2sp_signer_name};
+use crate::checkpoint::{LedgerCheckpoint, VerifyPolicy, WitnessCosignature, decode_b64_hash, parse_canonical_u64, validate_c2sp_origin};
 use crate::codec::DEFAULT_MAX_POSTCARD_BYTES;
 use crate::error::{IntegrityError, check_limit, ser_err};
 use crate::fxhash::FxHashMap;
@@ -9,9 +9,8 @@ use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, merkle_empty_r
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pqc::current_unix_secs;
 use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey};
-use crate::trust_store::TrustStore;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use crate::trust_store::{TrustStore, validate_c2sp_signer_name};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -35,11 +34,7 @@ impl AddCheckpointRequest {
     (!text.as_bytes().contains(&b'\r')).then_some(()).ok_or_else(|| ser_err("C2SP add-checkpoint request must use LF line endings"))?;
     let (header, note) = text.split_once("\n\n").ok_or_else(|| ser_err("C2SP add-checkpoint request missing blank-line separator"))?;
     let mut lines = header.split('\n');
-    let old_str = lines
-      .next()
-      .ok_or_else(|| ser_err("C2SP add-checkpoint request missing old size line"))?
-      .strip_prefix(ADD_CHECKPOINT_OLD_PREFIX)
-      .ok_or_else(|| ser_err("C2SP add-checkpoint request must start with 'old <size>'"))?;
+    let old_str = lines.next().and_then(|l| l.strip_prefix(ADD_CHECKPOINT_OLD_PREFIX)).ok_or_else(|| ser_err("C2SP add-checkpoint request must start with 'old <size>'"))?;
     let (old_size, mut proof_hashes) = (parse_canonical_u64(old_str, "old tree size")?, Vec::new());
     for line in lines {
       (!line.is_empty()).then_some(()).ok_or_else(|| ser_err("C2SP add-checkpoint request must not contain empty lines in proof block"))?;
@@ -53,12 +48,8 @@ impl AddCheckpointRequest {
     let note = self.checkpoint.to_c2sp_note(signer_name)?;
     let mut out = String::with_capacity(28 + self.proof_hashes.len() * 45 + note.len());
     let _ = writeln!(out, "{ADD_CHECKPOINT_OLD_PREFIX}{}", self.old_size);
-    self.proof_hashes.iter().for_each(|h| {
-      BASE64_STANDARD.encode_string(h.as_bytes(), &mut out);
-      out.push('\n');
-    });
-    out.push('\n');
-    out.push_str(&note);
+    self.proof_hashes.iter().for_each(|h| (BASE64_STANDARD.encode_string(h.as_bytes(), &mut out), out.push('\n')).0);
+    let _ = write!(out, "\n{note}");
     check_limit(out.len(), DEFAULT_MAX_POSTCARD_BYTES, "C2SP add-checkpoint request bytes")?;
     Ok(out)
   }
@@ -123,11 +114,7 @@ impl WitnessStateStore for MemoryWitnessStore {
     check_monotonic_advance(expected, next)?;
     let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
     let current = map.get(origin).copied().unwrap_or_else(WitnessOriginState::empty);
-    if current != expected {
-      return Ok(WitnessAdvanceOutcome::Conflict { current });
-    }
-    map.insert(origin.to_owned(), next);
-    Ok(WitnessAdvanceOutcome::Advanced)
+    Ok(if current != expected { WitnessAdvanceOutcome::Conflict { current } } else { (map.insert(origin.to_owned(), next), WitnessAdvanceOutcome::Advanced).1 })
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -137,35 +124,29 @@ mod posix {
   use crate::error::{IntegrityError, map_decode_err, map_encode_bounded_err};
   use crate::fxhash::fx_hash_str;
   use crate::hash::blake3_hash;
-  use crate::posix as store_posix;
-  use cap_std::fs::Dir as CapDir;
+  use crate::posix::PosixRoot;
   use std::path::{Path, PathBuf};
-  use std::sync::PoisonError;
 
   const MAX_WITNESS_STATE_BYTES: usize = 256;
-  const STORE_KIND: &str = "witness";
   fn origin_file(origin: &str, ext: &str) -> PathBuf {
     PathBuf::from(format!("{}.{ext}", blake3_hash(origin.as_bytes()).to_hex()))
   }
   #[derive(Debug)]
   pub struct PosixWitnessStore {
-    root: PathBuf,
-    root_dir: CapDir,
-    stripes: store_posix::WriteLockStripes,
+    root: PosixRoot,
   }
   impl PosixWitnessStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, IntegrityError> {
-      let root = root.into();
-      Ok(Self { root_dir: store_posix::open_root_dir(&root)?, root, stripes: store_posix::new_write_lock_stripes() })
+      Ok(Self { root: PosixRoot::open(root.into(), "witness")? })
     }
     pub fn root(&self) -> &Path {
-      &self.root
+      self.root.path()
     }
     pub fn origin_path(&self, origin: &str) -> PathBuf {
-      self.root.join(origin_file(origin, "state"))
+      self.root().join(origin_file(origin, "state"))
     }
     fn read_state_file(&self, rel: &Path) -> Result<Option<WitnessOriginState>, IntegrityError> {
-      let Some(bytes) = store_posix::read_file_nofollow_bounded(&self.root, &self.root_dir, rel, MAX_WITNESS_STATE_BYTES, "witness origin state bytes", STORE_KIND)? else { return Ok(None) };
+      let Some(bytes) = self.root.read_file(rel, MAX_WITNESS_STATE_BYTES, "witness origin state bytes")? else { return Ok(None) };
       Ok(Some(decode_postcard_bounded(&bytes).map_err(|e| map_decode_err(e, "witness origin state bytes", "witness origin state"))?))
     }
   }
@@ -177,16 +158,12 @@ mod posix {
       check_monotonic_advance(expected, next)?;
       let hex = blake3_hash(origin.as_bytes()).to_hex();
       let (rel, lock_rel) = (PathBuf::from(format!("{hex}.state")), PathBuf::from(format!("{hex}.lock")));
-      let _guard = self.stripes[store_posix::stripe_index(fx_hash_str(origin))].lock().unwrap_or_else(PoisonError::into_inner);
-      let _file_lock = store_posix::lock_exclusive_nofollow(&self.root, &self.root_dir, &lock_rel, STORE_KIND)?;
+      let (_guard, _file_lock) = (self.root.lock_stripe(fx_hash_str(origin)), self.root.lock_exclusive(&lock_rel)?);
       let existing = self.read_state_file(&rel)?;
       let current = existing.unwrap_or_else(WitnessOriginState::empty);
-      if current != expected {
-        return Ok(WitnessAdvanceOutcome::Conflict { current });
-      }
+      let true = current == expected else { return Ok(WitnessAdvanceOutcome::Conflict { current }) };
       if existing != Some(next) {
-        let bytes = encode_postcard_bounded(&next, MAX_WITNESS_STATE_BYTES).map_err(|e| map_encode_bounded_err(&next, e, "witness origin state bytes"))?;
-        store_posix::write_file_atomic_synced(&self.root, &self.root_dir, &rel, &bytes, STORE_KIND)?;
+        self.root.write_atomic_synced(&rel, &encode_postcard_bounded(&next, MAX_WITNESS_STATE_BYTES).map_err(|e| map_encode_bounded_err(&next, e, "witness origin state bytes"))?)?;
       }
       Ok(WitnessAdvanceOutcome::Advanced)
     }
@@ -228,9 +205,8 @@ impl WitnessLogConfig {
     let p = match &self.key {
       WitnessLogKey::PublicKey(pk) => VerifyPolicy::with_public_key(pk),
       WitnessLogKey::TrustStore(s) => VerifyPolicy::with_trust_store(s.as_ref()),
-    }
-    .with_origin(&self.origin)
-    .at(now_unix_secs);
+    };
+    let p = p.with_origin(&self.origin).at(now_unix_secs);
     self.signer_name.as_deref().map_or(p, |n| p.with_signer_name(n))
   }
 }
@@ -288,12 +264,11 @@ impl<S: WitnessStateStore> TlogWitness<S> {
     Ok(Self { secret_key, signer_name, logs, store, deterministic: false })
   }
   pub fn from_logs(secret_key: MlDsa65SecretKey, signer_name: impl Into<String>, logs: impl IntoIterator<Item = WitnessLogConfig>, store: S) -> Result<Self, IntegrityError> {
-    let mut map = FxHashMap::default();
-    for cfg in logs {
-      validate_c2sp_origin(&cfg.origin)?;
+    let map = logs.into_iter().try_fold(FxHashMap::default(), |mut map, cfg| {
       (!map.contains_key(&cfg.origin)).then_some(()).ok_or_else(|| ser_err(format!("duplicate witness log origin: {:?}", cfg.origin)))?;
       map.insert(cfg.origin.clone(), cfg);
-    }
+      Ok(map)
+    })?;
     Self::new(secret_key, signer_name, map, store)
   }
   pub const fn with_deterministic_signing(mut self, deterministic: bool) -> Self {
@@ -314,29 +289,28 @@ impl<S: WitnessStateStore> TlogWitness<S> {
     self.handle_add_checkpoint_at(body, current_unix_secs("TlogWitness::handle_add_checkpoint_at")?)
   }
   pub fn handle_add_checkpoint_at(&self, body: &str, now_unix_secs: u64) -> Result<AddCheckpointResponse, IntegrityError> {
+    use AddCheckpointResponse as R;
     let mut req = match AddCheckpointRequest::parse(body) {
-      Ok(req) => req,
-      Err(err) => return Ok(AddCheckpointResponse::BadRequest { message: err.to_string() }),
+      Ok(r) => r,
+      Err(e) => return Ok(R::BadRequest { message: e.to_string() }),
     };
-    let Some(log_cfg) = self.logs.get(&req.checkpoint.origin) else { return Ok(AddCheckpointResponse::UnknownLog { origin: req.checkpoint.origin }) };
-    if let Err(err) = req.checkpoint.verify_and_normalize(&log_cfg.verify_policy(now_unix_secs)) {
-      return Ok(AddCheckpointResponse::Forbidden { message: err.to_string() });
+    let Some(log_cfg) = self.logs.get(&req.checkpoint.origin) else { return Ok(R::UnknownLog { origin: req.checkpoint.origin }) };
+    if let Err(e) = req.checkpoint.verify_and_normalize(&log_cfg.verify_policy(now_unix_secs)) {
+      return Ok(R::Forbidden { message: e.to_string() });
     }
     let stored = self.store.load_origin(&req.checkpoint.origin)?.unwrap_or_else(WitnessOriginState::empty);
-    if req.old_size != stored.tree_size {
-      return Ok(AddCheckpointResponse::Conflict { known_size: stored.tree_size });
-    }
-    if req.checkpoint.entry_count < stored.tree_size {
-      return Ok(AddCheckpointResponse::Unprocessable { message: format!("checkpoint tree size {} is smaller than stored tree size {}", req.checkpoint.entry_count, stored.tree_size) });
-    }
-    if let Err(err) = verify_consistency(&req.consistency_proof(), &stored.merkle_root, &req.checkpoint.merkle_root) {
-      return Ok(AddCheckpointResponse::Unprocessable { message: err.to_string() });
+    let true = req.old_size == stored.tree_size else { return Ok(R::Conflict { known_size: stored.tree_size }) };
+    let true = req.checkpoint.entry_count >= stored.tree_size else {
+      return Ok(R::Unprocessable { message: format!("checkpoint tree size {} is smaller than stored tree size {}", req.checkpoint.entry_count, stored.tree_size) });
+    };
+    if let Err(e) = verify_consistency(&req.consistency_proof(), &stored.merkle_root, &req.checkpoint.merkle_root) {
+      return Ok(R::Unprocessable { message: e.to_string() });
     }
     let next = WitnessOriginState { tree_size: req.checkpoint.entry_count, merkle_root: req.checkpoint.merkle_root };
     if let WitnessAdvanceOutcome::Conflict { current } = self.store.advance_origin(&req.checkpoint.origin, stored, next)? {
-      return Ok(AddCheckpointResponse::Conflict { known_size: current.tree_size });
+      return Ok(R::Conflict { known_size: current.tree_size });
     }
     let cosignature = WitnessCosignature::sign_with(&self.secret_key, &self.signer_name, now_unix_secs, &req.checkpoint, self.deterministic)?;
-    Ok(AddCheckpointResponse::Cosigned { signature_line: cosignature.to_c2sp_signature_line()?, cosignature })
+    Ok(R::Cosigned { signature_line: cosignature.to_c2sp_signature_line()?, cosignature })
   }
 }

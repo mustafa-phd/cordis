@@ -113,7 +113,6 @@ pub(crate) fn to_arr<const N: usize>(slice: &[u8], kind: &'static str) -> Result
   slice.try_into().map_err(|_| IntegrityError::InvalidLength { kind, expected: N, actual: slice.len() })
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-#[inline]
 pub(crate) fn check_limit(actual: usize, limit: usize, kind: &'static str) -> Result<(), IntegrityError> {
   (actual <= limit).then_some(()).ok_or(IntegrityError::LimitExceeded { kind, limit, actual })
 }
@@ -125,19 +124,15 @@ pub(crate) fn ser_err(e: impl fmt::Display) -> IntegrityError {
 pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(), IntegrityError> {
   (actual == expected).then_some(()).ok_or_else(|| IntegrityError::Serialization(alloc::format!("unsupported {label} version {actual} (expected {expected})")))
 }
-#[inline]
 pub(crate) fn check_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash) -> Result<(), IntegrityError> {
   (expected == actual).then_some(()).ok_or_else(|| IntegrityError::DigestMismatch { label: label.into(), expected, actual })
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-#[inline]
 pub(crate) fn check_bounded_str(len: usize, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<(), IntegrityError> {
-  if let Some(msg) = empty_err.filter(|_| len == 0) {
-    return Err(IntegrityError::Serialization(msg.into()));
-  }
+  empty_err.filter(|_| len == 0).map_or(Ok(()), |m| Err(IntegrityError::Serialization(m.into())))?;
   check_limit(len, max, kind)
 }
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "ledger")]
 pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
   struct V(usize, &'static str, Option<&'static str>);
   impl serde::de::Visitor<'_> for V {
@@ -146,11 +141,10 @@ pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize,
       write!(f, "{}{} (max {} bytes)", if self.2.is_some() { "non-empty " } else { "" }, self.1, self.0)
     }
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
-      self.visit_string(alloc::borrow::ToOwned::to_owned(v))
+      check_bounded_str(v.len(), self.0, self.1, self.2).map_err(E::custom).map(|()| alloc::borrow::ToOwned::to_owned(v))
     }
     fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
-      check_bounded_str(v.len(), self.0, self.1, self.2).map_err(E::custom)?;
-      Ok(v)
+      check_bounded_str(v.len(), self.0, self.1, self.2).map_err(E::custom).map(|()| v)
     }
   }
   d.deserialize_str(V(max, kind, empty_err))
@@ -163,14 +157,12 @@ pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserial
       write!(f, "a sequence of at most {} {}", self.0, self.1)
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      if let Some(actual) = seq.size_hint().filter(|&h| h > self.0) {
-        return Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual }));
-      }
+      seq.size_hint().filter(|&h| h > self.0).map_or(Ok(()), |actual| Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual })))?;
       let mut out = alloc::vec::Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(self.0).min(1024)));
       while let Some(item) = seq.next_element()? {
-        if out.len() >= self.0 {
-          return Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual: out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0)) }));
-        }
+        (out.len() < self.0)
+          .then_some(())
+          .ok_or_else(|| serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual: out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0)) }))?;
         out.push(item);
       }
       Ok(out)
@@ -179,10 +171,11 @@ pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserial
   d.deserialize_seq(V(max, kind, core::marker::PhantomData))
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-#[inline]
 pub(crate) fn map_encode_bounded_err<T: serde::Serialize + ?Sized>(value: &T, err: crate::codec::PostcardDecodeError, kind: &'static str) -> IntegrityError {
   match err {
-    crate::codec::PostcardDecodeError::PayloadTooLarge { actual, max } => IntegrityError::LimitExceeded { kind, limit: max, actual: crate::codec::encoded_postcard_len(value).unwrap_or(actual) },
+    crate::codec::PostcardDecodeError::PayloadTooLarge { actual, max } => {
+      IntegrityError::LimitExceeded { kind, limit: max, actual: postcard::serialize_with_flavor(value, postcard::ser_flavors::Size::default()).unwrap_or(actual) }
+    }
     other => ser_err(other),
   }
 }

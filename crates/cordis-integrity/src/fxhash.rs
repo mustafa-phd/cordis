@@ -34,17 +34,9 @@ impl Hasher for FxHasher {
   fn write(&mut self, bytes: &[u8]) {
     let (chunks, mut rem) = bytes.as_chunks::<8>();
     chunks.iter().for_each(|c| self.write_word(u64::from_ne_bytes(*c)));
-    if rem.len() >= 4 {
-      self.write_word(u64::from(u32::from_ne_bytes([rem[0], rem[1], rem[2], rem[3]])));
-      rem = &rem[4..];
-    }
-    if rem.len() >= 2 {
-      self.write_word(u64::from(u16::from_ne_bytes([rem[0], rem[1]])));
-      rem = &rem[2..];
-    }
-    if let Some(&last) = rem.first() {
-      self.write_word(u64::from(last));
-    }
+    (rem.len() >= 4).then(|| (self.write_word(u64::from(u32::from_ne_bytes([rem[0], rem[1], rem[2], rem[3]]))), rem = &rem[4..]));
+    (rem.len() >= 2).then(|| (self.write_word(u64::from(u16::from_ne_bytes([rem[0], rem[1]]))), rem = &rem[2..]));
+    rem.first().into_iter().for_each(|&last| self.write_word(u64::from(last)));
   }
   impl_write_int!(
     write_u8(u8 => u64::from), write_u16(u16 => u64::from), write_u32(u32 => u64::from), write_u64(u64 => |x| x), write_usize(usize => |x| x as u64),
@@ -127,10 +119,7 @@ pub fn fx_hash_str(s: &str) -> u64 {
 }
 pub fn fx_hash_str_pair(a: &str, b: &str) -> u64 {
   let mut h = FxHasher::new();
-  [a.as_bytes(), b.as_bytes()].into_iter().for_each(|s| {
-    h.write(s);
-    h.write_word(s.len() as u64);
-  });
+  [a.as_bytes(), b.as_bytes()].into_iter().for_each(|s| (h.write(s), h.write_word(s.len() as u64)).0);
   h.finish_avalanching()
 }
 pub fn fx_hash_ascii_lowercase(s: &str) -> u64 {
