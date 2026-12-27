@@ -8,10 +8,12 @@ use cap_std::fs::OpenOptionsExt as _;
 use cap_std::{ambient_authority, fs::OpenOptions as CapOpenOptions};
 #[cfg(unix)]
 use rustix::{fs::OFlags, io::Errno};
-use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{self, Read as _};
-use std::path::{Component, Path, PathBuf};
+use std::{
+  ffi::OsStr,
+  fs::File,
+  io::{self, Read as _},
+  path::{Component, Path, PathBuf},
+};
 
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -89,22 +91,18 @@ fn symlink_err(name: &OsStr) -> io::Error {
 }
 pub(super) fn is_eloop(e: &io::Error) -> bool {
   #[cfg(unix)]
-  {
-    e.raw_os_error() == Some(Errno::LOOP.raw_os_error())
-  }
+  return e.raw_os_error() == Some(Errno::LOOP.raw_os_error());
   #[cfg(not(unix))]
-  {
-    let _ = e;
-    false
-  }
+  return (e, false).1;
+}
+fn check_platform() -> io::Result<()> {
+  if cfg!(any(unix, windows)) { Ok(()) } else { Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported")) }
 }
 fn map_integrity_err(e: io::Error, name: &OsStr) -> io::Error {
-  if is_eloop(&e) {
-    symlink_err(name)
-  } else if e.kind() == io::ErrorKind::NotADirectory {
-    invalid(format!("not a directory: {}", Path::new(name).display()))
-  } else {
-    e
+  match () {
+    () if is_eloop(&e) => symlink_err(name),
+    () if e.kind() == io::ErrorKind::NotADirectory => invalid(format!("not a directory: {}", Path::new(name).display())),
+    () => e,
   }
 }
 fn map_leaf_err(dir: &CapDir, name: &OsStr, e: io::Error, require_file: bool) -> io::Error {
@@ -200,38 +198,28 @@ pub(super) fn step_or_create_dir(cur: &CapDir, comp: &OsStr, create: Option<Opti
       let res = {
         use cap_std::fs::DirBuilderExt as _;
         let mut b = cap_std::fs::DirBuilder::new();
-        mode_opt.map(|m| b.mode(m & 0o7777));
+        if let Some(m) = mode_opt {
+          b.mode(m & 0o7777);
+        }
         cur.create_dir_with(comp, &b)
       };
       #[cfg(not(unix))]
-      let res = {
-        let _ = mode_opt;
-        cur.create_dir(comp)
-      };
-      if let Err(ce) = res
-        && ce.kind() != io::ErrorKind::AlreadyExists
-      {
-        return Err(ce);
-      }
+      let res = (mode_opt, cur.create_dir(comp)).1;
+      res.or_else(|ce| if ce.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(ce) })?;
       open_dir_step(cur, comp, false)
     }
     Err(e) => Err(e),
   }
 }
-pub fn walk_dirs_nofollow(mut cur: CapDir, comps: &[&OsStr], create: Option<Option<u32>>) -> io::Result<CapDir> {
-  for &comp in comps {
-    cur = step_or_create_dir(&cur, comp, create)?;
-  }
-  Ok(cur)
+pub fn walk_dirs_nofollow(cur: CapDir, comps: &[&OsStr], create: Option<Option<u32>>) -> io::Result<CapDir> {
+  comps.iter().try_fold(cur, |c, &comp| step_or_create_dir(&c, comp, create))
 }
 pub(super) fn walk_dirs_nofollow_ref(dir: &CapDir, comps: &[&OsStr], create: Option<Option<u32>>) -> io::Result<Option<CapDir>> {
   let Some((&first, rest)) = comps.split_first() else { return Ok(None) };
   walk_dirs_nofollow(step_or_create_dir(dir, first, create)?, rest, create).map(Some)
 }
 pub fn open_leaf_nofollow_in_dir(dir: &CapDir, name: &OsStr, opts: SafeOpenOptions) -> io::Result<File> {
-  if !cfg!(any(unix, windows)) {
-    return Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"));
-  }
+  check_platform()?;
   let file = dir.open_with(name, &opts.to_cap_options(true))?.into_std();
   let m = file.metadata()?;
   if m.file_type().is_symlink() || !m.is_file() { Err(invalid(format!("path {} is not a regular file", Path::new(name).display()))) } else { Ok(file) }
@@ -259,20 +247,15 @@ pub fn open_path_nofollow(path: &Path) -> io::Result<PathTarget> {
   if has_trailing_separator(path) {
     return Ok(PathTarget::Dir(open_dir_step(&parent_dir, leaf, false).map_err(|e| map_integrity_err(e, leaf))?));
   }
-  if !cfg!(any(unix, windows)) {
-    return Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"));
-  }
+  check_platform()?;
   let opts = SafeOpenOptions { backup_semantics: cfg!(windows), ..SafeOpenOptions::read_only() }.to_cap_options(true);
   let file = parent_dir.open_with(leaf, &opts).map_err(|e| map_leaf_err(&parent_dir, leaf, e, false))?.into_std();
   let meta = file.metadata()?;
-  if meta.file_type().is_symlink() {
-    Err(symlink_err(leaf))
-  } else if meta.is_file() {
-    Ok(PathTarget::File(file))
-  } else if meta.is_dir() {
-    Ok(PathTarget::Dir(CapDir::from_std_file(file)))
-  } else {
-    Err(io::Error::new(io::ErrorKind::InvalidData, format!("path {} is neither a regular file nor a directory", path.display())))
+  match (meta.file_type().is_symlink(), meta.is_file(), meta.is_dir()) {
+    (true, _, _) => Err(symlink_err(leaf)),
+    (_, true, _) => Ok(PathTarget::File(file)),
+    (_, _, true) => Ok(PathTarget::Dir(CapDir::from_std_file(file))),
+    _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("path {} is neither a regular file nor a directory", path.display()))),
   }
 }
 /// Reads an open file into `buf` up to `max_bytes`, failing fast if metadata or read length exceeds `max_bytes`.

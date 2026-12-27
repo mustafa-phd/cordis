@@ -12,22 +12,22 @@ use crate::{
   FsErrorCode, FsResult, Stats,
   error::{ensure, fserr},
 };
-use cordis_core::FastMap as FastHashMap;
-const MAX_LINKS: usize = 40;
 use cap_std::{
   ambient_authority,
   fs::{Metadata as CapMetadata, Permissions as CapPermissions},
 };
-use cordis_core::lock::{read, write};
-#[cfg(target_os = "linux")]
-use std::ffi::{CStr, CString};
+use cordis_core::{
+  FastMap as FastHashMap,
+  lock::{read, write},
+};
+const MAX_LINKS: usize = 40;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
   borrow::Cow,
   cell::RefCell,
   collections::VecDeque,
-  ffi::{OsStr, OsString},
+  ffi::{CStr, CString, OsStr, OsString},
   fs::File,
   io::{self, ErrorKind},
   ops::Deref,
@@ -38,10 +38,6 @@ use std::{
   },
 };
 use url::Url;
-
-// ---------------------------------------------------------------------------
-// Path confinement, bounded reads, and symlink-safe open primitives
-// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub enum ConfineError {
@@ -76,9 +72,7 @@ pub fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
   let (normalized, mut missing) = (norm(path), Vec::new());
   let mut cur = normalized.as_path();
   while let Some(parent) = cur.parent().filter(|p| *p != cur && !p.as_os_str().is_empty()) {
-    if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
-      return None;
-    }
+    (!std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink())).then_some(())?;
     missing.push(cur.file_name()?);
     if let Ok(mut canon) = std::fs::canonicalize(parent) {
       missing.into_iter().rev().for_each(|comp| canon.push(comp));
@@ -103,11 +97,10 @@ pub fn ensure_parent(p: &Path) -> Result<(), String> {
 }
 fn read_bounded_file(file: File, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
   let mut buf = Vec::new();
-  read_bounded_file_into(file, max_bytes, &mut buf).map_err(|e| match e {
+  read_bounded_file_into(file, max_bytes, &mut buf).map(|()| buf).map_err(|e| match e {
     BoundedReadError::Io(io) => io,
     BoundedReadError::TooLarge(_) => io::Error::new(ErrorKind::InvalidData, format!("file {} exceeds maximum allowed size ({max_bytes} bytes)", display_path.display())),
-  })?;
-  Ok(buf)
+  })
 }
 fn read_bounded_str(file: File, display_path: &Path, max_bytes: usize) -> io::Result<String> {
   String::from_utf8(read_bounded_file(file, display_path, max_bytes)?).map_err(|_| io::Error::new(ErrorKind::InvalidData, format!("file {} is not valid UTF-8", display_path.display())))
@@ -222,10 +215,11 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &
   let leaf = path.file_name().ok_or_else(|| format!("create {label}: path {} has no file name", path.display()))?;
   let parent_dir = create_dir_all_leaf_nofollow(parent_dir_or_dot(path), None).map_err(|e| format!("create parent dir for {label}: {e}"))?;
   let check_target = |dir: &CapDir| -> Result<(), String> {
+    let refuse = |what| format!("refusing to overwrite {what} {label} {}", path.display());
     match dir.symlink_metadata(leaf) {
-      Ok(m) if m.file_type().is_symlink() => Err(format!("refusing to overwrite symlink {label} {}", path.display())),
-      Ok(m) if m.is_dir() => Err(format!("refusing to overwrite directory {label} {}", path.display())),
-      Ok(_) if !force => Err(format!("refusing to overwrite existing {label} {} without --force", path.display())),
+      Ok(m) if m.file_type().is_symlink() => Err(refuse("symlink")),
+      Ok(m) if m.is_dir() => Err(refuse("directory")),
+      Ok(_) if !force => Err(format!("{} without --force", refuse("existing"))),
       Ok(_) => Ok(()),
       Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
       Err(e) => Err(format!("inspect {label}: {e}")),
@@ -236,7 +230,7 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &
   super::atomic::flush_file(&mut gf.file, bytes, true).map_err(|e| format!("write {label}: {e}"))?;
   drop(gf);
   if !force {
-    match guard.commit_hard_link(leaf) {
+    match guard.commit(leaf, true) {
       Ok(()) => return Ok(()),
       Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(format!("refusing to overwrite existing {label} {} without --force", path.display())),
       Err(e) if e.kind() != ErrorKind::Unsupported => return Err(format!("replace {label}: {e}")),
@@ -244,12 +238,8 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &
     }
   }
   check_target(guard.parent())?;
-  guard.commit_rename(leaf).map_err(|e| format!("replace {label}: {e}"))
+  guard.commit(leaf, false).map_err(|e| format!("replace {label}: {e}"))
 }
-
-// ---------------------------------------------------------------------------
-// Read-shared confinement root cache and ConfinedDir validation
-// ---------------------------------------------------------------------------
 
 const ROOT_CACHE_MAX: usize = 256;
 const L1_SLOTS: usize = 16;
@@ -378,19 +368,21 @@ fn verify_dir_identity(dir: &CapDir, root: &Path, canon: &Path, url: &Url, op: O
   Ok(di)
 }
 
+#[cfg(not(unix))]
+fn verify_dir_identity(_: &CapDir, _: &Path, _: &Path, _: &Url, _: Op, _: &str) -> FsResult<(u64, u64)> {
+  Ok((0, 0))
+}
+
+fn is_live_dir(m: &std::fs::Metadata) -> bool {
+  #[cfg(unix)]
+  let live = m.nlink() > 0;
+  #[cfg(not(unix))]
+  let live = true;
+  live && !m.file_type().is_symlink() && m.is_dir()
+}
+
 fn ancestors_are_real_dirs(path: &Path) -> bool {
-  let mut cur = path.parent();
-  while let Some(anc) = cur.filter(|a| !a.as_os_str().is_empty() && a.parent().is_some()) {
-    #[cfg(unix)]
-    let live = |m: &std::fs::Metadata| m.nlink() > 0;
-    #[cfg(not(unix))]
-    let live = |_: &std::fs::Metadata| true;
-    if !std::fs::symlink_metadata(anc).is_ok_and(|m| live(&m) && !m.file_type().is_symlink() && m.is_dir()) {
-      return false;
-    }
-    cur = anc.parent();
-  }
-  true
+  std::iter::successors(path.parent(), |a| a.parent()).take_while(|a| !a.as_os_str().is_empty() && a.parent().is_some()).all(|anc| std::fs::symlink_metadata(anc).is_ok_and(|m| is_live_dir(&m)))
 }
 
 #[cfg(target_os = "linux")]
@@ -398,23 +390,24 @@ thread_local! {
   static READLINK_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-#[cfg(target_os = "linux")]
 fn proc_fd_cstr_of(dir: &CapDir) -> Option<CString> {
-  use std::os::fd::{AsFd as _, AsRawFd as _};
-  let fd = dir.as_fd().as_raw_fd();
-  (fd >= 0).then(|| CString::new(format!("/proc/self/fd/{fd}")).ok()).flatten()
+  #[cfg(target_os = "linux")]
+  {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let fd = dir.as_fd().as_raw_fd();
+    (fd >= 0).then(|| CString::new(format!("/proc/self/fd/{fd}")).ok()).flatten()
+  }
+  #[cfg(not(target_os = "linux"))]
+  {
+    let _ = dir;
+    None
+  }
 }
 
 #[cfg(target_os = "linux")]
 fn proc_fd_path_matches(dir: &CapDir, cached_path: Option<&CStr>, expected: &Path) -> Option<bool> {
-  let owned;
-  let path = match cached_path {
-    Some(p) => p,
-    None => {
-      owned = proc_fd_cstr_of(dir)?;
-      owned.as_c_str()
-    }
-  };
+  let owned = cached_path.is_none().then(|| proc_fd_cstr_of(dir)).flatten();
+  let path = cached_path.or(owned.as_deref())?;
   READLINK_BUF
     .try_with(|cell| {
       let mut buf = cell.borrow_mut();
@@ -425,14 +418,16 @@ fn proc_fd_path_matches(dir: &CapDir, cached_path: Option<&CStr>, expected: &Pat
     .flatten()
 }
 
-fn dir_is_live(dir: &CapDir, #[cfg(target_os = "linux")] cached_proc_path: Option<&CStr>, entry_path: &Path, canon: &Path, has_distinct_canon: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
+fn dir_is_live(dir: &CapDir, cached_proc_path: Option<&CStr>, entry_path: &Path, canon: &Path, has_distinct_canon: bool, dev_ino: (u64, u64)) -> bool {
   #[cfg(unix)]
   {
-    let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.nlink() > 0 && !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == dev_ino);
+    let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| is_live_dir(&m) && (m.dev(), m.ino()) == dev_ino);
     #[cfg(target_os = "linux")]
     if let Some(matches_canon) = proc_fd_path_matches(dir, cached_proc_path, canon) {
       return matches_canon && (!has_distinct_canon || (same(entry_path) && same(canon) && ancestors_are_real_dirs(entry_path)));
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cached_proc_path;
     dir.dir_metadata().is_ok_and(|m| m.nlink() > 0 && (m.dev(), m.ino()) == dev_ino)
       && same(entry_path)
       && ancestors_are_real_dirs(entry_path)
@@ -440,10 +435,8 @@ fn dir_is_live(dir: &CapDir, #[cfg(target_os = "linux")] cached_proc_path: Optio
   }
   #[cfg(not(unix))]
   {
-    let _ = (dir, has_distinct_canon);
-    std::fs::symlink_metadata(entry_path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-      && ancestors_are_real_dirs(entry_path)
-      && std::fs::canonicalize(entry_path).ok().as_deref() == Some(canon)
+    let _ = (dir, cached_proc_path, has_distinct_canon, dev_ino);
+    std::fs::symlink_metadata(entry_path).is_ok_and(|m| is_live_dir(&m)) && ancestors_are_real_dirs(entry_path) && std::fs::canonicalize(entry_path).ok().as_deref() == Some(canon)
   }
 }
 
@@ -456,9 +449,7 @@ pub(super) struct ConfinedDir {
   has_distinct_canon: bool,
   pub(super) dir: CapDir,
   referenced: AtomicBool,
-  #[cfg(target_os = "linux")]
   proc_fd_path: Option<CString>,
-  #[cfg(unix)]
   dev_ino: (u64, u64),
 }
 impl ConfinedDir {
@@ -469,22 +460,9 @@ impl ConfinedDir {
   pub(super) fn open(root: &Path, url: &Url, op: Op) -> FsResult<Self> {
     let dir = open_dir_nofollow(root).map_err(|e| err_for(true, e, url, op))?;
     let canon_root = std::fs::canonicalize(root).map_err(|e| err_for(true, e, url, op))?;
-    #[cfg(unix)]
-    let dev_ino = verify_dir_identity(&dir, root, &canon_root, url, op, "confinement root changed")?;
-    let entry_root = to_entry(root).into_owned();
-    Ok(Self {
-      has_distinct_canon: entry_root != canon_root,
-      canon_root_url: Url::from_directory_path(&canon_root).ok(),
-      #[cfg(target_os = "linux")]
-      proc_fd_path: proc_fd_cstr_of(&dir),
-      #[cfg(unix)]
-      dev_ino,
-      root: root.to_path_buf(),
-      entry_root,
-      canon_root,
-      dir,
-      referenced: AtomicBool::new(false),
-    })
+    let (dev_ino, entry_root) = (verify_dir_identity(&dir, root, &canon_root, url, op, "confinement root changed")?, to_entry(root).into_owned());
+    let (has_distinct_canon, canon_root_url, proc_fd_path) = (entry_root != canon_root, Url::from_directory_path(&canon_root).ok(), proc_fd_cstr_of(&dir));
+    Ok(Self { root: root.to_path_buf(), entry_root, canon_root, canon_root_url, has_distinct_canon, dir, referenced: AtomicBool::new(false), proc_fd_path, dev_ino })
   }
   pub(super) fn join_canon_url(&self, rel: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
     join_rel_to_url(self.canon_root_url.as_ref(), &self.canon_root, rel, dir, orig)
@@ -494,16 +472,7 @@ impl ConfinedDir {
     clean_rel(&self.canon_root, &entry, url).or_else(|_| clean_rel(&self.root, &entry, url))
   }
   pub(super) fn is_still_valid(&self) -> bool {
-    dir_is_live(
-      &self.dir,
-      #[cfg(target_os = "linux")]
-      self.proc_fd_path.as_deref(),
-      &self.entry_root,
-      &self.canon_root,
-      self.has_distinct_canon,
-      #[cfg(unix)]
-      self.dev_ino,
-    )
+    dir_is_live(&self.dir, self.proc_fd_path.as_deref(), &self.entry_root, &self.canon_root, self.has_distinct_canon, self.dev_ino)
   }
   pub(super) fn resolve_rel(&self, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>)> {
     let (p, t, m, _) = resolve_rel_in_dir(&self.dir, &self.root, &self.canon_root, rel, trailing, url, deep_missing)?;
@@ -512,11 +481,8 @@ impl ConfinedDir {
   pub(super) fn resolve_parent_leaf(&self, rel: &Path, url: &Url, deep_missing: bool, decode: bool) -> FsResult<PathBuf> {
     let leaf = rel.file_name().ok_or_else(|| inv(url, "no filename"))?;
     let mut rp = self.resolve_rel(rel.parent().unwrap_or_else(|| Path::new("")), false, url, deep_missing)?.0;
-    if decode {
-      rp.push(decode_os(leaf, url)?)
-    } else {
-      rp.push(leaf)
-    }
+    let seg: Cow<'_, OsStr> = if decode { Cow::Owned(decode_os(leaf, url)?.into()) } else { Cow::Borrowed(leaf) };
+    rp.push(&*seg);
     Ok(rp)
   }
 }
@@ -535,21 +501,15 @@ pub(super) fn get_or_open_root(cache: Option<&RootCache>, root: &Path, url: &Url
       c.evict_if(root, |d| Arc::ptr_eq(d, &vd));
     }
   }
-  match ConfinedDir::open(root, url, op) {
-    Ok(vd) => {
+  ConfinedDir::open(root, url, op)
+    .map(|vd| {
       let arc = Arc::new(vd);
       if let Some(c) = cache {
         c.insert(root.to_path_buf(), Arc::clone(&arc));
       }
-      Ok(arc)
-    }
-    Err(e) => {
-      if let Some(c) = cache {
-        c.evict_if(root, |_| true);
-      }
-      Err(e)
-    }
-  }
+      arc
+    })
+    .inspect_err(|_| _ = cache.map(|c| c.evict_if(root, |_| true)))
 }
 pub(super) fn open_parent_nofollow<'a>(root: &'a Path, url: &Url, op: Op) -> FsResult<(CapDir, OsString, &'a Path)> {
   let (par, name) = (root.parent().ok_or_else(|| denied(url, "no parent"))?, root.file_name().ok_or_else(|| denied(url, "no filename"))?);
@@ -562,23 +522,13 @@ pub(super) fn open_parent_nofollow<'a>(root: &'a Path, url: &Url, op: Op) -> FsR
 pub(super) struct FileRootIdentity {
   pub(super) root: PathBuf,
   pub(super) canon_path: PathBuf,
-  #[cfg(unix)]
   pub(super) parent_dev_ino: (u64, u64),
 }
 impl FileRootIdentity {
   pub(super) fn is_still_valid(&self, dir: &CapDir, name: &OsStr) -> bool {
     self.root.parent().zip(self.canon_path.parent()).is_some_and(|(par, cp)| {
       let ep = to_entry(par);
-      dir_is_live(
-        dir,
-        #[cfg(target_os = "linux")]
-        None,
-        &ep,
-        cp,
-        ep.as_ref() != cp,
-        #[cfg(unix)]
-        self.parent_dev_ino,
-      )
+      dir_is_live(dir, None, &ep, cp, ep.as_ref() != cp, self.parent_dev_ino)
     }) && !dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink())
   }
 }
@@ -594,16 +544,9 @@ impl ConfinedRoot {
       Err(e) if (e.code == FsErrorCode::NotADirectory || (allow_missing && e.code == FsErrorCode::NotFound)) && root.parent().is_some() && root.file_name().is_some() => {
         let (dir, name, par) = open_parent_nofollow(root, url, op)?;
         let mut canon_path = std::fs::canonicalize(par).map_err(|e| err_for(true, e, url, op))?;
-        #[cfg(unix)]
         let parent_dev_ino = verify_dir_identity(&dir, par, &canon_path, url, op, "confinement parent changed")?;
         canon_path.push(decode_os(&name, url)?);
-        let identity = FileRootIdentity {
-          root: root.to_path_buf(),
-          canon_path,
-          #[cfg(unix)]
-          parent_dev_ino,
-        };
-        Ok(Self::File { identity, dir, name })
+        Ok(Self::File { identity: FileRootIdentity { root: root.to_path_buf(), canon_path, parent_dev_ino }, dir, name })
       }
       Err(e) => Err(e),
     }
@@ -689,22 +632,21 @@ impl Target {
   pub(super) fn open(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, parent_for_root: bool, allow_missing_root: bool) -> FsResult<Self> {
     let Some(rp) = root else { return Self::open_ambient(path, url, op, parent_for_root) };
     let rel = clean_rel(rp, path, url)?;
-    if rel.as_os_str().is_empty() {
+    let (handle, rel, is_root) = if rel.as_os_str().is_empty() {
       if parent_for_root && rp.parent().is_some() && rp.file_name().is_some() {
         let (dir, name, _) = open_parent_nofollow(rp, url, op)?;
-        return Ok(Self { handle: CapHandle::Owned(dir), rel: PathBuf::from(name), is_root: false, confined: true, ambient_path: None });
+        (CapHandle::Owned(dir), PathBuf::from(name), false)
+      } else {
+        match ConfinedRoot::open(rp, cache, url, op, allow_missing_root)? {
+          ConfinedRoot::Dir(vd) => (CapHandle::Cached(vd), PathBuf::from("."), true),
+          ConfinedRoot::File { dir, name, .. } => (CapHandle::Owned(dir), PathBuf::from(name), false),
+        }
       }
-      let (handle, rel, is_root) = match ConfinedRoot::open(rp, cache, url, op, allow_missing_root)? {
-        ConfinedRoot::Dir(vd) => (CapHandle::Cached(vd), PathBuf::from("."), true),
-        ConfinedRoot::File { dir, name, .. } => (CapHandle::Owned(dir), PathBuf::from(name), false),
-      };
-      return Ok(Self { handle, rel, is_root, confined: true, ambient_path: None });
-    }
-    let handle = match cache {
-      Some(_) => CapHandle::Cached(get_or_open_root(cache, rp, url, op)?),
-      None => CapHandle::Owned(open_dir_nofollow(rp).map_err(|e| err_for(true, e, url, op))?),
+    } else {
+      let h = if cache.is_some() { CapHandle::Cached(get_or_open_root(cache, rp, url, op)?) } else { CapHandle::Owned(open_dir_nofollow(rp).map_err(|e| err_for(true, e, url, op))?) };
+      (h, rel, false)
     };
-    Ok(Self { handle, rel, is_root: false, confined: true, ambient_path: None })
+    Ok(Self { handle, rel, is_root, confined: true, ambient_path: None })
   }
   pub(super) fn open_ambient(path: &Path, url: &Url, op: Op, require_parent: bool) -> FsResult<Self> {
     let (dir_path, rel, is_root) = match (path.parent(), path.file_name()) {
@@ -733,17 +675,16 @@ impl Target {
     if !self.confined {
       let Some(ref orig) = self.ambient_path else { return Ok(false) };
       let resolved = to_entry_owned(to_path(&resolve_realpath_sync(orig, trailing, None, None, url, deep_missing)?)?.0);
-      if resolved == *orig {
-        return Ok(false);
-      }
-      *self = Self::open_ambient(&resolved, url, Op::Other, false)?;
-      return Ok(true);
+      return if resolved == *orig { Ok(false) } else { (*self = Self::open_ambient(&resolved, url, Op::Other, false)?, Ok(true)).1 };
     }
     let CapHandle::Cached(ref vd) = self.handle else { return Ok(false) };
-    if self.is_root {
+    let resolved = if self.is_root {
       return Ok(false);
-    }
-    let resolved = if !follow { vd.resolve_parent_leaf(&self.rel, url, true, false)? } else { vd.resolve_rel(&self.rel, trailing, url, deep_missing)?.0 };
+    } else if !follow {
+      vd.resolve_parent_leaf(&self.rel, url, true, false)?
+    } else {
+      vd.resolve_rel(&self.rel, trailing, url, deep_missing)?.0
+    };
     if resolved == self.rel {
       return Ok(false);
     }
@@ -809,6 +750,7 @@ fn reopen_rel_dir(root_dir: &CapDir, rel: &Path) -> io::Result<CapDir> {
 pub(super) fn resolve_rel_in_dir(
   root_dir: &CapDir, root: &Path, canon_root: &Path, rel: &Path, trailing: bool, url: &Url, deep_missing: bool,
 ) -> FsResult<(PathBuf, bool, Option<CapMetadata>, Option<CapDir>)> {
+  let me = |e| err_for(true, e, url, Op::Other);
   let (mut comps, mut queue) = (rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None }).peekable(), None::<VecDeque<OsString>>);
   let (mut cur_rel, mut cur_dir, mut dir_flag, mut links) = (PathBuf::new(), None::<CapDir>, trailing, 0usize);
   while let Some(seg) = queue.as_mut().and_then(VecDeque::pop_front).map(Cow::Owned).or_else(|| comps.next().map(Cow::Borrowed)) {
@@ -820,19 +762,16 @@ pub(super) fn resolve_rel_in_dir(
         ensure(cur_rel.pop(), || denied(url, "escapes confinement"))?;
       }
       let more = queue.as_ref().is_some_and(|q| !q.is_empty()) || comps.peek().is_some();
-      cur_dir = (!cur_rel.as_os_str().is_empty() && more).then(|| reopen_rel_dir(root_dir, &cur_rel).map_err(|e| err_for(true, e, url, Op::Other))).transpose()?;
+      cur_dir = (!cur_rel.as_os_str().is_empty() && more).then(|| reopen_rel_dir(root_dir, &cur_rel).map_err(me)).transpose()?;
       continue;
     }
     let is_last = queue.as_ref().is_none_or(VecDeque::is_empty) && comps.peek().is_none();
     let (base, seg_path) = (cur_dir.as_ref().unwrap_or(root_dir), Path::new(seg_os));
     let drain_missing = |cur_rel: &mut PathBuf, q: Option<VecDeque<OsString>>, rem_comps: &mut dyn Iterator<Item = &OsStr>, e: io::Error| {
-      ensure(deep_missing, || err_for(true, e, url, Op::Other))?;
+      ensure(deep_missing, || me(e))?;
       cur_rel.push(seg_os);
-      for rem in q.into_iter().flatten() {
-        if rem == OsStr::new("..") { ensure(cur_rel.pop(), || denied(url, "escapes confinement"))? } else { cur_rel.push(decode_os(&rem, url)?) }
-      }
-      for rem in rem_comps {
-        cur_rel.push(decode_os(rem, url)?);
+      for rem in q.into_iter().flatten().map(Cow::Owned).chain(rem_comps.map(Cow::Borrowed)) {
+        if &*rem == OsStr::new("..") { ensure(cur_rel.pop(), || denied(url, "escapes confinement"))? } else { cur_rel.push(decode_os(&rem, url)?) }
       }
       Ok((std::mem::take(cur_rel), dir_flag, None, None))
     };
@@ -847,22 +786,22 @@ pub(super) fn resolve_rel_in_dir(
         Err(hop_err) => match base.symlink_metadata(seg_path) {
           Ok(m) if m.file_type().is_symlink() => m,
           Ok(m) if !m.is_dir() => return Err(not_dir(url)),
-          Ok(_) => return Err(err_for(true, hop_err, url, Op::Other)),
+          Ok(_) => return Err(me(hop_err)),
           Err(e) if e.kind() == ErrorKind::NotFound => return drain_missing(&mut cur_rel, queue, &mut comps, e),
-          Err(e) => return Err(err_for(true, e, url, Op::Other)),
+          Err(e) => return Err(me(e)),
         },
       }
     } else {
       match base.symlink_metadata(seg_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return (cur_rel.push(seg_os), Ok((cur_rel, dir_flag, None, cur_dir))).1,
-        Err(e) => return Err(err_for(true, e, url, Op::Other)),
+        Err(e) => return Err(me(e)),
       }
     };
     if meta.file_type().is_symlink() {
       ensure(links < MAX_LINKS, || inv(url, "too many symlinks"))?;
       links += 1;
-      let target = base.read_link_contents(seg_path).map_err(|e| err_for(true, e, url, Op::Other))?;
+      let target = base.read_link_contents(seg_path).map_err(me)?;
       dir_flag |= is_last && has_trailing_sep(&decode_os(target.as_os_str(), url)?);
       let target_rel = if target.is_absolute() {
         cur_rel.clear();
@@ -896,11 +835,12 @@ pub(super) fn resolve_realpath_sync(path: &Path, trailing: bool, root: Option<&P
         path_to_url(&identity.canon_path, false, url)
       }
       Err(e) if e.code == FsErrorCode::NotFound => {
+        let me = |err| err_for(true, err, url, Op::Other);
         let (cur, root_missing) = walk_missing_ancestors(rp, url)?;
         ensure(!root_missing.is_empty(), || e)?;
         ensure(deep_missing || root_missing.len() + rel.components().count() <= 1, || fserr(FsErrorCode::NotFound, url, "not found"))?;
-        let _ = open_dir_nofollow(cur).map_err(|err| err_for(true, err, url, Op::Other))?;
-        let mut c = std::fs::canonicalize(cur).map_err(|err| err_for(true, err, url, Op::Other))?;
+        open_dir_nofollow(cur).map_err(me)?;
+        let mut c = std::fs::canonicalize(cur).map_err(me)?;
         for seg in root_missing.into_iter().rev().chain(rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None })) {
           c.push(decode_os(seg, url)?);
         }

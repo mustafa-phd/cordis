@@ -94,10 +94,7 @@ impl OpenedFile {
   }
   fwd_active! { stat -> Stats; sync_data -> (); sync_all -> (); lock -> (); lock_shared -> (); try_lock -> (); try_lock_shared -> (); unlock -> (); }
   pub async fn close(&self) -> FsResult<()> {
-    if let Some(h) = self.inner.take_handle() {
-      h.close().await?;
-    }
-    Ok(())
+    if let Some(h) = self.inner.take_handle() { h.close().await } else { Ok(()) }
   }
   fn state_mut(&mut self) -> &mut IoState {
     self.state.get_mut().unwrap_or_else(PoisonError::into_inner)
@@ -138,17 +135,8 @@ macro_rules! fwd_handle {
 }
 impl FileHandle for OpenedFile {
   fwd_handle! {
-    fn read_at(&self, offset: u64, len: usize) -> Vec<u8>;
-    fn truncate(&self, len: u64) -> ();
-    fn stat(&self) -> Stats;
-    fn sync_data(&self) -> ();
-    fn sync_all(&self) -> ();
-    fn lock(&self) -> ();
-    fn lock_shared(&self) -> ();
-    fn try_lock(&self) -> ();
-    fn try_lock_shared(&self) -> ();
-    fn unlock(&self) -> ();
-    fn close(&self) -> ();
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8>; fn truncate(&self, len: u64) -> (); fn stat(&self) -> Stats; fn sync_data(&self) -> (); fn sync_all(&self) -> ();
+    fn lock(&self) -> (); fn lock_shared(&self) -> (); fn try_lock(&self) -> (); fn try_lock_shared(&self) -> (); fn unlock(&self) -> (); fn close(&self) -> ();
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
     Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.write_at(offset, data).await })
@@ -199,18 +187,9 @@ impl AsyncWrite for OpenedFile {
       }
       let hash = *buf_hash.get_or_insert_with(|| write_buf_hash(buf));
       let (append, offset, data) = (this.inner.append, this.cursor, buf.to_vec());
-      *this.state_mut() = IoState::Write {
-        len: buf.len(),
-        hash,
-        fut: Box::pin(async move {
-          if append {
-            handle.append_write(offset, data).await
-          } else {
-            let n = handle.write_at(offset, data).await?;
-            Ok((n, offset.saturating_add(n as u64)))
-          }
-        }),
-      };
+      let fut: BoxFuture<'static, FsResult<(usize, u64)>> =
+        Box::pin(async move { if append { handle.append_write(offset, data).await } else { handle.write_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } });
+      *this.state_mut() = IoState::Write { len: buf.len(), hash, fut };
     };
     *this.state_mut() = IoState::Idle;
     let (n, next_cursor) = res?;
@@ -251,14 +230,9 @@ impl AsyncSeek for OpenedFile {
 }
 impl fmt::Debug for OpenedFile {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("OpenedFile")
-      .field("url", &self.inner.url.as_str())
-      .field("can_read", &self.inner.can_read)
-      .field("can_write", &self.inner.can_write)
-      .field("append", &self.inner.append)
-      .field("cursor", &self.cursor)
-      .field("closed", &self.is_closed())
-      .finish()
+    let (i, mut ds) = (&self.inner, f.debug_struct("OpenedFile"));
+    ds.field("url", &i.url.as_str()).field("can_read", &i.can_read).field("can_write", &i.can_write);
+    ds.field("append", &i.append).field("cursor", &self.cursor).field("closed", &self.is_closed()).finish()
   }
 }
 
@@ -266,17 +240,12 @@ pub enum WriteSource {
   Bytes(Vec<u8>),
   Stream(ByteStream),
 }
-macro_rules! impl_write_source {
-  ($($ty:ty => |$v:ident| $body:expr),+ $(,)?) => {
-    $(impl From<$ty> for WriteSource { fn from($v: $ty) -> Self { $body } })+
-  };
-}
-impl_write_source!(
-  Vec<u8> => |b| Self::Bytes(b),
-  &[u8] => |b| Self::Bytes(b.to_vec()),
-  String => |t| Self::Bytes(t.into_bytes()),
-  &str => |t| Self::Bytes(t.as_bytes().to_vec()),
-  ByteStream => |s| Self::Stream(s),
+crate::path::impl_from!(WriteSource =>
+  Vec<u8>: |b| Self::Bytes(b),
+  &[u8]: |b| Self::Bytes(b.to_vec()),
+  String: |t| Self::Bytes(t.into_bytes()),
+  &str: |t| Self::Bytes(t.as_bytes().to_vec()),
+  ByteStream: |s| Self::Stream(s),
 );
 
 #[derive(Clone)]

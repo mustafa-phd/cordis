@@ -74,12 +74,12 @@ impl CompiledWatchFilter {
       let (mut base_len, mut base) = (0usize, String::new());
       for &s in &segs {
         let mut sc = cost;
-        let lit = if !s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[')) {
-          std::borrow::Cow::Borrowed(s)
-        } else if let Ok(ScannedGlob::Literal(l)) = scan_glob(s, s, false, &mut sc) {
-          std::borrow::Cow::Owned(l)
-        } else {
-          break;
+        let lit = match s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[')) {
+          false => std::borrow::Cow::Borrowed(s),
+          true => match scan_glob(s, s, false, &mut sc) {
+            Ok(ScannedGlob::Literal(l)) => std::borrow::Cow::Owned(l),
+            _ => break,
+          },
         };
         (!base.is_empty()).then(|| base.push('/'));
         base.push_str(&lit);
@@ -90,13 +90,12 @@ impl CompiledWatchFilter {
         cost = cost.saturating_add(entry.len().saturating_sub(joined.len()));
         check_cost(cost, entry)?;
         if base.is_empty() {
-          match rules.last_mut() {
-            Some(FilterRule::RootGroup { neg: pn, matcher }) if *pn == neg => matcher.push_watch_pattern(&joined, &mut cost)?,
-            _ => {
-              let mut matcher = GlobMatcher::default();
-              matcher.push_watch_pattern(&joined, &mut cost)?;
-              rules.push(FilterRule::RootGroup { neg, matcher });
-            }
+          if let Some(FilterRule::RootGroup { matcher, .. }) = rules.last_mut().filter(|r| matches!(r, FilterRule::RootGroup { neg: pn, .. } if *pn == neg)) {
+            matcher.push_watch_pattern(&joined, &mut cost)?;
+          } else {
+            let mut matcher = GlobMatcher::default();
+            matcher.push_watch_pattern(&joined, &mut cost)?;
+            rules.push(FilterRule::RootGroup { neg, matcher });
           }
           continue;
         }
@@ -133,10 +132,10 @@ impl CompiledWatchFilter {
 fn norm_rel(raw: &str) -> Option<Vec<&str>> {
   (!raw.starts_with('/')).then_some(())?;
   raw.split('/').try_fold(Vec::new(), |mut segs, s| {
-    if s == ".." {
-      segs.pop()?;
-    } else if !s.is_empty() && s != "." {
-      segs.push(s);
+    match s {
+      ".." => _ = segs.pop()?,
+      "" | "." => {}
+      _ => segs.push(s),
     }
     Some(segs)
   })

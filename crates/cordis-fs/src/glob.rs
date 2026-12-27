@@ -126,17 +126,19 @@ pub struct GlobMatcher {
   cost: usize,
 }
 impl GlobMatcher {
+  fn finalize_prune(mut self) -> Self {
+    (!self.prune_disabled && self.prune_prefixes.len() > 1).then(|| (self.prune_prefixes.sort_unstable(), self.prune_prefixes.dedup()));
+    self
+  }
   pub fn try_new<I: IntoIterator<Item = S>, S: AsRef<str>>(raw: I) -> FsResult<Self> {
     let mut m = Self::default();
     raw.into_iter().try_for_each(|r| m.push_raw(r.as_ref(), true))?;
-    (!m.prune_disabled && m.prune_prefixes.len() > 1).then(|| (m.prune_prefixes.sort_unstable(), m.prune_prefixes.dedup()));
-    Ok(m)
+    Ok(m.finalize_prune())
   }
   pub fn new<I: IntoIterator<Item = S>, S: AsRef<str>>(raw: I) -> Self {
     let mut m = Self::default();
     raw.into_iter().for_each(|r| _ = m.push_raw(r.as_ref(), true));
-    (!m.prune_disabled && m.prune_prefixes.len() > 1).then(|| (m.prune_prefixes.sort_unstable(), m.prune_prefixes.dedup()));
-    m
+    m.finalize_prune()
   }
   pub(super) fn push_watch_pattern(&mut self, raw: &str, cost: &mut usize) -> FsResult<()> {
     self.cost = *cost;
@@ -189,12 +191,12 @@ impl GlobMatcher {
       return true;
     }
     is_dir && self.has_trail_patterns && {
-      let (mut buf, owned) = ([0u8; 512], if n.len() >= 512 { format!("{n}/") } else { String::new() });
+      let mut buf = [0u8; 512];
+      let owned;
       let ws = if n.len() < 512 {
-        buf[..n.len()].copy_from_slice(n.as_bytes());
-        buf[n.len()] = b'/';
-        std::str::from_utf8(&buf[..n.len() + 1]).unwrap_or(n)
+        (buf[..n.len()].copy_from_slice(n.as_bytes()), buf[n.len()] = b'/', std::str::from_utf8(&buf[..n.len() + 1]).unwrap_or(n)).2
       } else {
+        owned = format!("{n}/");
         &owned
       };
       self.patterns.iter().any(|pat| pat.trail && pat.is_match(ws))
@@ -245,19 +247,14 @@ impl GlobMatcher {
       return self.charge_unbounded(raw).map(|()| self.any_depth_dirs.insert(dir.to_owned()));
     }
     let lead = raw.len() - t.len();
-    if lead > 0 {
-      self.cost = self.cost.saturating_add(lead);
-      check_cost(self.cost, raw)?;
-    }
+    (lead > 0).then(|| (self.cost = self.cost.saturating_add(lead), check_cost(self.cost, raw)).1).transpose()?;
     match scan_glob(t, raw, braces, &mut self.cost)? {
       ScannedGlob::Invalid => {}
       ScannedGlob::Literal(lit) => {
         if let Some(s) = lit.rfind('/') {
           self.record_prune_prefix(Some(&lit[..s]));
         }
-        if let Some(d) = lit.strip_suffix('/').filter(|d| !d.is_empty()) {
-          self.dir_literals.get_or_insert_with(FastHashSet::default).insert(d.to_owned());
-        }
+        lit.strip_suffix('/').filter(|d| !d.is_empty()).map(|d| self.dir_literals.get_or_insert_with(FastHashSet::default).insert(d.to_owned()));
         self.literals.get_or_insert_with(FastHashSet::default).insert(lit);
       }
       ScannedGlob::Pattern { fg, max_slashes, trail } => {
@@ -324,10 +321,7 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
     check_cost(*cost, orig)?;
     return Ok(ScannedGlob::Literal(s.to_owned()));
   }
-  if cost.saturating_add(s.len()) > MAX_EXPANDED {
-    *cost = cost.saturating_add(s.len());
-    check_cost(*cost, orig)?;
-  }
+  check_cost(cost.saturating_add(s.len()), orig)?;
   let may_be_lit = s.as_bytes().contains(&b'\\');
   let (b, mut i, mut fg, mut lit) = (s.as_bytes(), 0, String::with_capacity(s.len() + 4), if may_be_lit { String::with_capacity(s.len()) } else { String::new() });
   let (mut is_lit, mut dangling, mut unbounded, mut stack, mut slashes, mut trim_lead, mut expanded) = (may_be_lit, false, false, Vec::<BraceFrame>::new(), 0usize, braces, 1usize);
@@ -386,11 +380,8 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
         fg.push('}');
       }
       b'*' => {
-        let mut j = i;
-        while j < b.len() && b[j] == b'*' {
-          fg.push('*');
-          j += 1;
-        }
+        let j = b[i..].iter().position(|&c| c != b'*').map_or(b.len(), |k| i + k);
+        (0..j - i).for_each(|_| fg.push('*'));
         (*cost, is_lit, trim_lead, unbounded, i) = (cost.saturating_add(j - i - 1), false, false, unbounded || j - i >= 2, j);
       }
       b'?' | b'[' => {
@@ -398,10 +389,7 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
         fg.push(byte as char);
       }
       b'/' => {
-        match stack.last_mut() {
-          Some(top) => top.cur_alt += 1,
-          None => slashes += 1,
-        }
+        *stack.last_mut().map_or(&mut slashes, |t| &mut t.cur_alt) += 1;
         emit(false, '/');
         i += 1;
       }

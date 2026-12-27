@@ -28,39 +28,18 @@ pub trait WalkBackend {
   fn resolve_symlink(&mut self, parent: &Self::Dir, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<WalkSymTarget<Self::Dir>>>>;
 }
 
-#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-pub trait SyncWalkBackend {
-  type Dir;
-  fn child_dir(parent: &Self::Dir, name: &str) -> Self::Dir;
-  fn init(&mut self, root_url: &Url, follow_symlinks: bool, same_fs: bool) -> FsResult<Option<WalkInit<Self::Dir>>>;
-  fn read_dir(&mut self, dir: &Self::Dir, dir_url: &Url, depth: usize) -> FsResult<Option<Vec<DirEntry>>>;
-  fn stat_child(&self, parent: &Self::Dir, name: &str, url: &Url) -> FsResult<Option<Stats>>;
-  fn resolve_symlink(&mut self, parent: &Self::Dir, name: &str, sym_url: &Url) -> FsResult<Option<WalkSymTarget<Self::Dir>>>;
-}
-
-#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-struct SyncWalkAdapter<'a, B>(&'a mut B);
-#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-impl<B: SyncWalkBackend> WalkBackend for SyncWalkAdapter<'_, B> {
-  type Dir = B::Dir;
-  fn child_dir(parent: &Self::Dir, name: &str) -> Self::Dir {
-    B::child_dir(parent, name)
-  }
-  fn init(&mut self, r: &Url, fl: bool, sf: bool) -> impl Future<Output = FsResult<Option<WalkInit<Self::Dir>>>> {
-    std::future::ready(self.0.init(r, fl, sf))
-  }
-  fn read_dir(&mut self, d: &Self::Dir, u: &Url, depth: usize) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
-    std::future::ready(self.0.read_dir(d, u, depth))
-  }
-  fn stat_child(&self, p: &Self::Dir, n: &str, u: &Url) -> impl Future<Output = FsResult<Option<Stats>>> {
-    std::future::ready(self.0.stat_child(p, n, u))
-  }
-  fn resolve_symlink(&mut self, p: &Self::Dir, n: &str, u: &Url) -> impl Future<Output = FsResult<Option<WalkSymTarget<Self::Dir>>>> {
-    std::future::ready(self.0.resolve_symlink(p, n, u))
-  }
-}
-
 type FrameDirEntry<P> = (WalkFrame<(P, Url)>, Option<WalkEntry>);
+
+#[derive(Default)]
+struct WalkState {
+  pending: Vec<DirEntry>,
+  rel_buf: String,
+  visited: FastHashSet<Url>,
+  root_dev: Option<u64>,
+  yielded: usize,
+  done: bool,
+  inited: bool,
+}
 
 pub struct WalkDriver<P> {
   root_url: Url,
@@ -70,48 +49,26 @@ pub struct WalkDriver<P> {
   policy: Option<Arc<FsPolicy>>,
   stack: Vec<WalkTask<(P, Url)>>,
   frame_dirs: Vec<FrameDirEntry<P>>,
-  pending: Vec<DirEntry>,
   cur: Option<WalkFrame<(P, Url)>>,
-  rel_buf: String,
-  visited: FastHashSet<Url>,
-  root_dev: Option<u64>,
-  yielded: usize,
-  done: bool,
-  inited: bool,
+  s: WalkState,
 }
 impl<P> WalkDriver<P> {
   pub fn new(root_url: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>) -> Self {
-    Self {
-      root_url,
-      opts,
-      exclude,
-      matcher,
-      policy,
-      stack: Vec::new(),
-      frame_dirs: Vec::new(),
-      pending: Vec::new(),
-      cur: None,
-      rel_buf: String::new(),
-      visited: FastHashSet::default(),
-      root_dev: None,
-      yielded: 0,
-      done: false,
-      inited: false,
-    }
+    Self { root_url, opts, exclude, matcher, policy, stack: Vec::new(), frame_dirs: Vec::new(), cur: None, s: WalkState::default() }
   }
   #[cfg(feature = "memory")]
   #[inline]
   pub fn is_done(&self) -> bool {
-    self.done
+    self.s.done
   }
   #[cfg(feature = "memory")]
   #[inline]
   pub fn mark_done(&mut self) {
-    self.done = true;
+    self.s.done = true;
   }
   #[inline]
   fn crosses_fs(&self, dev: Option<u64>) -> bool {
-    self.opts.same_file_system && self.root_dev.is_some() && dev.is_some() && dev != self.root_dev
+    self.opts.same_file_system && self.s.root_dev.is_some() && dev.is_some() && dev != self.s.root_dev
   }
   #[inline]
   fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
@@ -127,7 +84,7 @@ impl<P> WalkDriver<P> {
   }
   fn visit_canon(&mut self, mut canon: Url) -> Option<Url> {
     ensure_trailing_slash(&mut canon);
-    (self.permits_read(&canon) && self.visited.insert(canon.clone())).then_some(canon)
+    (self.permits_read(&canon) && self.s.visited.insert(canon.clone())).then_some(canon)
   }
   #[inline]
   fn finish_dir_opt(&mut self, dir: Option<(P, Url)>, url: Option<Url>, canon: Option<Url>, rel: String, depth: usize, stat: Option<Stats>) -> Option<WalkEntry> {
@@ -135,40 +92,32 @@ impl<P> WalkDriver<P> {
       return url.map(|url| WalkEntry { url, relative_path: rel, entry_type: EntryType::Directory, depth, stat });
     };
     let entry = url.map(|url| WalkEntry { url, relative_path: rel.clone(), entry_type: EntryType::Directory, depth, stat });
-    let frame = WalkFrame { dir, canon, rel, depth: depth + 1 };
-    if self.opts.contents_first && entry.is_some() {
-      self.frame_dirs.push((frame, entry));
-      return None;
-    }
-    self.frame_dirs.push((frame, None));
-    entry
+    let (push_entry, ret) = if self.opts.contents_first && entry.is_some() { (entry, None) } else { (None, entry) };
+    (self.frame_dirs.push((WalkFrame { dir, canon, rel, depth: depth + 1 }, push_entry)), ret).1
   }
   pub async fn next_entry<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
-    if self.done || self.opts.max_entries.is_some_and(|m| self.yielded >= m) {
-      self.done = true;
-      return Ok(None);
+    if self.s.done || self.opts.max_entries.is_some_and(|m| self.s.yielded >= m) {
+      return Ok((self.s.done = true, None).1);
     }
-    if !self.inited {
-      self.inited = true;
-      let init_res = if !self.permits_read(&self.root_url) {
-        Err(denied(&self.root_url, format!("policy denied walk() for {}", self.root_url)))
-      } else if self.opts.max_depth == Some(0) {
-        Ok(None)
-      } else {
-        backend.init(&self.root_url, self.opts.follow_symlinks, self.opts.same_file_system).await
+    if !self.s.inited {
+      self.s.inited = true;
+      let init_res = match (!self.permits_read(&self.root_url), self.opts.max_depth) {
+        (true, _) => Err(denied(&self.root_url, format!("policy denied walk() for {}", self.root_url))),
+        (false, Some(0)) => Ok(None),
+        _ => backend.init(&self.root_url, self.opts.follow_symlinks, self.opts.same_file_system).await,
       };
       match init_res {
         Ok(Some((start_dir, root_dev, canon))) => {
-          self.root_dev = root_dev;
+          self.s.root_dev = root_dev;
           let canon = canon.and_then(|u| self.visit_canon(u));
           self.stack.push(WalkTask::Enter(WalkFrame { dir: (start_dir, self.root_url.clone()), canon, rel: String::new(), depth: 1 }));
         }
-        Ok(None) => return Ok((self.done = true, None).1),
-        Err(e) => return Err((self.done = true, e).1),
+        Ok(None) => return Ok((self.s.done = true, None).1),
+        Err(e) => return Err((self.s.done = true, e).1),
       }
     }
     loop {
-      let Some(DirEntry { name, entry_type: raw_type }) = self.pending.pop() else {
+      let Some(DirEntry { name, entry_type: raw_type }) = self.s.pending.pop() else {
         self.cur = None;
         for (frame, leave) in self.frame_dirs.drain(..).rev() {
           if let Some(e) = leave {
@@ -177,12 +126,12 @@ impl<P> WalkDriver<P> {
           self.stack.push(WalkTask::Enter(frame));
         }
         match self.stack.pop() {
-          None => return Ok((self.done = true, None).1),
-          Some(WalkTask::Leave(entry)) => return Ok((self.yielded += 1, Some(entry)).1),
+          None => return Ok((self.s.done = true, None).1),
+          Some(WalkTask::Leave(entry)) => return Ok((self.s.yielded += 1, Some(entry)).1),
           Some(WalkTask::Enter(frame)) => {
             if let Some(mut entries) = backend.read_dir(&frame.dir.0, &frame.dir.1, frame.depth).await? {
               self.opts.sort.then(|| entries.sort_unstable_by(|a, b| b.name.cmp(&a.name)));
-              (self.pending, self.cur) = (entries, Some(frame));
+              (self.s.pending, self.cur) = (entries, Some(frame));
             }
           }
         }
@@ -191,13 +140,13 @@ impl<P> WalkDriver<P> {
       let Some(f) = self.cur.as_ref() else { continue };
       let (is_dir, is_sym, depth, rel_is_name) = (raw_type == EntryType::Directory, raw_type == EntryType::Symlink && self.opts.follow_symlinks, f.depth, f.rel.is_empty());
       if !rel_is_name {
-        self.rel_buf.clear();
-        self.rel_buf.reserve(f.rel.len() + 1 + name.len());
-        self.rel_buf.push_str(&f.rel);
-        self.rel_buf.push('/');
-        self.rel_buf.push_str(&name);
+        self.s.rel_buf.clear();
+        self.s.rel_buf.reserve(f.rel.len() + 1 + name.len());
+        self.s.rel_buf.push_str(&f.rel);
+        self.s.rel_buf.push('/');
+        self.s.rel_buf.push_str(&name);
       }
-      let rel_str = if rel_is_name { name.as_str() } else { &self.rel_buf };
+      let rel_str = if rel_is_name { name.as_str() } else { &self.s.rel_buf };
       if self.is_excluded(rel_str, is_dir) {
         continue;
       }
@@ -217,12 +166,12 @@ impl<P> WalkDriver<P> {
         None
       };
       let Some(parent_dir) = self.cur.as_ref().map(|f| &f.dir.0) else { continue };
+      let take_rel = |name: String, rel_buf: &str| if rel_is_name { name } else { rel_buf.to_owned() };
       let item = if is_dir {
-        let need_stat = (self.opts.stat && can_yield) || (self.opts.same_file_system && self.root_dev.is_some() && descend);
+        let need_stat = (self.opts.stat && can_yield) || (self.opts.same_file_system && self.s.root_dev.is_some() && descend);
         let st = if need_stat { backend.stat_child(parent_dir, &name, entry_url.as_ref().unwrap_or(&self.root_url)).await? } else { None };
         let next_dir = (descend && !self.crosses_fs(st.as_ref().and_then(|s| s.dev))).then(|| (B::child_dir(parent_dir, &name), entry_url.clone().unwrap_or_else(|| self.root_url.clone())));
-        let rel = if rel_is_name { name } else { self.rel_buf.clone() };
-        self.finish_dir_opt(next_dir, can_yield.then_some(entry_url).flatten(), canon_child, rel, depth, self.opts.stat.then_some(st).flatten())
+        self.finish_dir_opt(next_dir, can_yield.then_some(entry_url).flatten(), canon_child, take_rel(name, &self.s.rel_buf), depth, self.opts.stat.then_some(st).flatten())
       } else if is_sym {
         let sym_url = entry_url.unwrap_or_else(|| self.root_url.clone());
         let (canon, et, target_dir, st_opt) = match backend.resolve_symlink(parent_dir, &name, &sym_url).await {
@@ -232,9 +181,7 @@ impl<P> WalkDriver<P> {
           Err(e) if e.code == FsErrorCode::NotFound => {
             if can_yield {
               let stat = if self.opts.stat { backend.stat_child(parent_dir, &name, &sym_url).await? } else { None };
-              let rel = if rel_is_name { name } else { self.rel_buf.clone() };
-              self.yielded += 1;
-              return Ok(Some(WalkEntry { url: sym_url, relative_path: rel, entry_type: EntryType::Symlink, depth, stat }));
+              return Ok((self.s.yielded += 1, Some(WalkEntry { url: sym_url, relative_path: take_rel(name, &self.s.rel_buf), entry_type: EntryType::Symlink, depth, stat })).1);
             }
             continue;
           }
@@ -242,7 +189,7 @@ impl<P> WalkDriver<P> {
         };
         let dev = st_opt.as_ref().and_then(|s| s.dev);
         let stat = if self.opts.stat { if let Some(s) = st_opt { Some(s) } else { backend.stat_child(parent_dir, &name, &sym_url).await? } } else { None };
-        let rel = if rel_is_name { name } else { self.rel_buf.clone() };
+        let rel = take_rel(name, &self.s.rel_buf);
         if et == EntryType::Directory {
           let Some(c) = (!self.is_excluded(&rel, true)).then(|| self.visit_canon(canon)).flatten() else { continue };
           self.finish_dir_opt((descend && !self.crosses_fs(dev)).then_some((target_dir, sym_url.clone())), can_yield_dir.then_some(sym_url), Some(c), rel, depth, stat)
@@ -252,26 +199,22 @@ impl<P> WalkDriver<P> {
       } else if can_yield {
         let url = entry_url.unwrap_or_else(|| self.root_url.clone());
         let stat = if self.opts.stat { backend.stat_child(parent_dir, &name, &url).await? } else { None };
-        let rel = if rel_is_name { name } else { self.rel_buf.clone() };
-        Some(WalkEntry { url, relative_path: rel, entry_type: raw_type, depth, stat })
+        Some(WalkEntry { url, relative_path: take_rel(name, &self.s.rel_buf), entry_type: raw_type, depth, stat })
       } else {
         None
       };
       if let Some(entry) = item {
-        return Ok((self.yielded += 1, Some(entry)).1);
+        return Ok((self.s.yielded += 1, Some(entry)).1);
       }
     }
   }
   #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
   #[inline]
-  pub fn next_entry_sync<B: SyncWalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
-    let mut adapter = SyncWalkAdapter(backend);
-    let fut = std::pin::pin!(self.next_entry(&mut adapter));
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match fut.poll(&mut cx) {
-      std::task::Poll::Ready(res) => res,
-      std::task::Poll::Pending => unreachable!("sync walk backend yielded Pending"),
-    }
+  pub fn next_entry_sync<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
+    let std::task::Poll::Ready(res) = std::pin::pin!(self.next_entry(backend)).poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) else {
+      unreachable!("sync walk backend yielded Pending")
+    };
+    res
   }
 }
 

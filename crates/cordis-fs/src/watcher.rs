@@ -68,10 +68,10 @@ impl State {
   fn rebuild_snapshot(&mut self) {
     let (mut events, mut changes) = (Vec::new(), Vec::new());
     for (_, h) in &self.hooks {
-      match h {
-        Hook::Event(f) => events.push(Arc::clone(f)),
-        Hook::Change(f) => changes.push(Arc::clone(f)),
-        _ => {}
+      if let Hook::Event(f) = h {
+        events.push(Arc::clone(f));
+      } else if let Hook::Change(f) = h {
+        changes.push(Arc::clone(f));
       }
     }
     self.snapshot = Arc::new(ListenerSnapshot { events, changes });
@@ -174,13 +174,11 @@ impl Watcher {
       }
       Arc::clone(&s.snapshot)
     };
-    if !ev.is_file() || snap.changes.is_empty() {
-      Self::dispatch(&snap.events, ev);
-    } else if snap.events.is_empty() {
+    if ev.is_file() && !snap.changes.is_empty() {
+      (!snap.events.is_empty()).then(|| Self::dispatch(&snap.events, ev.clone()));
       Self::dispatch(&snap.changes, ev.url);
     } else {
-      Self::dispatch(&snap.events, ev.clone());
-      Self::dispatch(&snap.changes, ev.url);
+      Self::dispatch(&snap.events, ev);
     }
   }
   pub fn emit_ready(&self) {

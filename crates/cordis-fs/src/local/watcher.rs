@@ -88,6 +88,7 @@ enum Msg {
   Ev(notify::Result<Event>),
   Stop,
 }
+#[derive(Default)]
 struct KnownDirs {
   cap: usize,
   entries: BTreeMap<PathBuf, u64>,
@@ -127,6 +128,44 @@ impl KnownDirs {
   }
 }
 
+#[derive(Default)]
+struct DebounceQueue {
+  pending: FastHashMap<PathBuf, (WatchEventKind, u64)>,
+  queue: VecDeque<(Instant, PathBuf, u64)>,
+  next_gen: u64,
+}
+impl DebounceQueue {
+  fn push(&mut self, w: &Watcher, path: PathBuf, kind: WatchEventKind, now: Instant, debounce: Duration) {
+    if debounce.is_zero() || (self.pending.len() >= MAX_DEBOUNCE_PENDING && !self.pending.contains_key(&path)) {
+      return emit_one(w, &path, kind);
+    }
+    self.next_gen = self.next_gen.wrapping_add(1);
+    let seq = self.next_gen;
+    self.pending.entry(path.clone()).and_modify(|(pk, pg)| (*pk, *pg) = (merge_event_kind(*pk, kind), seq)).or_insert((kind, seq));
+    self.queue.push_back((now + debounce, path, seq));
+    (self.queue.len() > self.pending.len() * 2 + 256).then(|| self.queue.retain(|(_, p, s)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *s)));
+  }
+  fn next_due(&mut self) -> Option<Instant> {
+    while let Some(&(d, ref p, seq)) = self.queue.front() {
+      if self.pending.get(p).is_some_and(|&(_, cur)| cur == seq) {
+        return Some(d);
+      }
+      self.queue.pop_front();
+    }
+    None
+  }
+  fn flush_due(&mut self, w: &Watcher, now: Instant) {
+    while self.queue.front().is_some_and(|(due, _, _)| *due <= now) {
+      let Some((_, p, seq)) = self.queue.pop_front() else { break };
+      if self.pending.get(&p).is_some_and(|&(_, cur)| cur == seq)
+        && let Some((k, _)) = self.pending.remove(&p)
+      {
+        emit_one(w, &p, k);
+      }
+    }
+  }
+}
+
 struct Worker {
   root: PathBuf,
   is_file: bool,
@@ -134,17 +173,21 @@ struct Worker {
   filter: Option<CompiledWatchFilter>,
   conf: Option<ConfinedRoot>,
   debounce: Duration,
-  pending: FastHashMap<PathBuf, (WatchEventKind, u64)>,
-  debounce_queue: VecDeque<(Instant, PathBuf, u64)>,
-  next_gen: u64,
+  deb: DebounceQueue,
   known_dirs: KnownDirs,
   nw: Arc<Mutex<Option<RecommendedWatcher>>>,
   weak: Weak<Watcher>,
   stop: Arc<AtomicBool>,
 }
 impl Worker {
+  fn stopped(&self) -> bool {
+    self.stop.load(Ordering::Acquire)
+  }
   fn alive(&self) -> Option<Arc<Watcher>> {
     self.weak.upgrade().filter(|w| !w.is_closed())
+  }
+  fn seed_dir(&mut self, w: &Watcher, dir: &Path) {
+    self.seed_from(w, dir.to_path_buf(), dir.strip_prefix(&self.root).map_or(0, |r| r.components().count()));
   }
   fn filter_ok(&self, cand: &Path, is_dir: Option<bool>) -> bool {
     self.is_file
@@ -155,20 +198,10 @@ impl Worker {
         })
       })
   }
-  fn push(&mut self, w: &Watcher, path: PathBuf, kind: WatchEventKind, now: Instant) {
-    if self.debounce.is_zero() || (self.pending.len() >= MAX_DEBOUNCE_PENDING && !self.pending.contains_key(&path)) {
-      return emit_one(w, &path, kind);
-    }
-    self.next_gen = self.next_gen.wrapping_add(1);
-    let seq = self.next_gen;
-    self.pending.entry(path.clone()).and_modify(|(pk, pg)| (*pk, *pg) = (merge_event_kind(*pk, kind), seq)).or_insert((kind, seq));
-    self.debounce_queue.push_back((now + self.debounce, path, seq));
-    (self.debounce_queue.len() > self.pending.len() * 2 + 256).then(|| self.debounce_queue.retain(|(_, p, s)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *s)));
-  }
   fn seed_from(&mut self, w: &Watcher, start: PathBuf, start_depth: usize) {
     let mut queue = VecDeque::from([(start, start_depth)]);
     while let Some((dir, depth)) = queue.pop_front() {
-      if self.stop.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS || depth >= MAX_SEED_DEPTH {
+      if self.stopped() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS || depth >= MAX_SEED_DEPTH {
         break;
       }
       let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
@@ -179,7 +212,7 @@ impl Worker {
         rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()
       };
       for p in subdirs {
-        if self.stop.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
+        if self.stopped() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
           break;
         }
         (self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < MAX_SEED_DEPTH).then(|| queue.push_back((p, depth + 1)));
@@ -198,15 +231,14 @@ impl Worker {
     let pol = w.policy().map(Arc::as_ref);
     let both_dst = matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both))).then(|| ev.paths.get(1).cloned()).flatten();
     for (idx, p) in ev.paths.into_iter().enumerate() {
-      if self.stop.load(Ordering::Acquire) {
+      if self.stopped() {
         return false;
       }
-      let skip_name = if self.is_file {
+      if if self.is_file {
         self.target_file.as_deref() != p.file_name()
       } else {
         p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file) || !p.starts_with(&self.root) || !self.filter_ok(&p, None)
-      };
-      if skip_name {
+      } {
         continue;
       }
       if let Some(cs) = self.conf.as_mut()
@@ -221,7 +253,7 @@ impl Worker {
       let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)));
       let both_dst_is_dir = is_both_src && both_dst.as_deref().is_some_and(|dst| stat_path(self.conf.as_ref(), dst, w.url()).1);
       let kind = if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind };
-      let was_dir = self.known_dirs.entries.contains_key(&p) || both_dst_is_dir || self.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
+      let was_dir = self.known_dirs.entries.contains_key(&p) || both_dst_is_dir || self.deb.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
       let classified = classify_event_kind(&kind, meta.is_some(), is_dir, was_dir);
       let cp = match &self.conf {
         Some(cs) => cs.resolve_path_buf(&p, w.url(), true).ok(),
@@ -234,52 +266,45 @@ impl Worker {
         continue;
       }
       if !self.is_file {
-        if is_both_src && both_dst_is_dir {
-          let removed = self.known_dirs.remove_subtree(&p);
-          if let Some(dst) = both_dst.as_deref().filter(|d| d.starts_with(&self.root) && self.filter_ok(d, None)) {
-            let is_new = self.known_dirs.insert(dst.to_path_buf());
-            for old in removed {
-              if let Some(rel) = old.strip_prefix(&p).ok().filter(|r| !r.as_os_str().is_empty()) {
-                let np = dst.join(rel);
-                self.filter_ok(&np, None).then(|| self.known_dirs.insert(np));
+        match (is_both_src && both_dst_is_dir, is_dir) {
+          (true, _) => {
+            let removed = self.known_dirs.remove_subtree(&p);
+            if let Some(dst) = both_dst.as_deref().filter(|d| d.starts_with(&self.root) && self.filter_ok(d, None)) {
+              let is_new = self.known_dirs.insert(dst.to_path_buf());
+              for old in removed {
+                if let Some(np) = old.strip_prefix(&p).ok().filter(|r| !r.as_os_str().is_empty()).map(|rel| dst.join(rel)).filter(|np| self.filter_ok(np, None)) {
+                  self.known_dirs.insert(np);
+                }
               }
+              is_new.then(|| self.seed_dir(&w, dst));
             }
-            is_new.then(|| self.seed_from(&w, dst.to_path_buf(), dst.strip_prefix(&self.root).map_or(0, |r| r.components().count())));
           }
-        } else if is_dir {
-          self.known_dirs.insert(p.clone()).then(|| self.seed_from(&w, p.clone(), p.strip_prefix(&self.root).map_or(0, |r| r.components().count())));
-        } else if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() {
-          self.known_dirs.remove_subtree(&p);
+          (false, true) => _ = self.known_dirs.insert(p.clone()).then(|| self.seed_dir(&w, &p)),
+          (false, false) if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() => _ = self.known_dirs.remove_subtree(&p),
+          _ => {}
         }
       }
       if let Some(k) = classified.filter(|k| self.filter_ok(&p, Some(is_dir || k.is_dir()))) {
-        self.push(&w, p, k, now);
+        self.deb.push(&w, p, k, now, self.debounce);
       }
     }
     true
   }
   fn run(mut self, rx: mpsc::Receiver<Msg>, overflow: Arc<AtomicBool>) {
     if !self.is_file
-      && !self.stop.load(Ordering::Acquire)
+      && !self.stopped()
       && let Some(w) = self.alive()
       && self.conf.as_mut().is_none_or(|cs| cs.refresh(w.url()).is_ok())
     {
       self.seed_from(&w, self.root.clone(), 0);
     }
-    'outer: while !self.stop.load(Ordering::Acquire) {
+    'outer: while !self.stopped() {
       if overflow.swap(false, Ordering::AcqRel)
         && let Some(w) = self.alive()
       {
         w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
       }
-      let due = loop {
-        match self.debounce_queue.front() {
-          Some((d, p, seq)) if self.pending.get(p).is_some_and(|&(_, cur)| cur == *seq) => break Some(*d),
-          Some(_) => _ = self.debounce_queue.pop_front(),
-          None => break None,
-        }
-      };
-      let timeout = due.map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+      let timeout = self.deb.next_due().map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
       let mut first = match rx.recv_timeout(timeout) {
         Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
         Ok(Msg::Ev(res)) => Some(res),
@@ -294,21 +319,13 @@ impl Worker {
         }) else {
           break;
         };
-        if self.stop.load(Ordering::Acquire) || !self.handle(res, &mut refresh_state, batch_now) {
+        if self.stopped() || !self.handle(res, &mut refresh_state, batch_now) {
           break 'outer;
         }
       }
-      if !self.stop.load(Ordering::Acquire) && !self.pending.is_empty() {
+      if !self.stopped() && !self.deb.pending.is_empty() {
         let Some(w) = self.alive() else { break };
-        let now = Instant::now();
-        while self.debounce_queue.front().is_some_and(|(due, _, _)| *due <= now) {
-          let Some((_, p, seq)) = self.debounce_queue.pop_front() else { break };
-          if self.pending.get(&p).is_some_and(|&(_, cur)| cur == seq)
-            && let Some((k, _)) = self.pending.remove(&p)
-          {
-            emit_one(&w, &p, k);
-          }
-        }
+        self.deb.flush_due(&w, Instant::now());
       }
     }
     *lock(&self.nw) = None;
@@ -321,12 +338,10 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
 
 pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, conf_root: Option<&Path>, roots: Option<&RootCache>) -> FsResult<WatchDisposer> {
   let (u, map_io, map_n) = (watcher.url(), |e| io_err(e, watcher.url(), Op::Other), |e| notify_err(e, watcher.url()));
-  let pol_root = conf_root
-    .is_none()
-    .then(|| watcher.policy().map(|p| p.check_and_confinement_path(u, FsPermissionSet::WATCH).map_err(|()| denied(u, format!("policy denied watch() for {u}")))).transpose())
-    .transpose()?
-    .flatten()
-    .flatten();
+  let pol_root = match (conf_root, watcher.policy()) {
+    (None, Some(p)) => p.check_and_confinement_path(u, FsPermissionSet::WATCH).map_err(|()| denied(u, format!("policy denied watch() for {u}")))?,
+    _ => None,
+  };
   let effective_root = conf_root.or(pol_root.as_deref());
   let conf = effective_root.map(|rp| ConfinedRoot::open(rp, roots, u, Op::Other, false)).transpose()?;
   let resolved = if let Some(ref cs) = conf { cs.resolve_path_buf(&filename, u, false)? } else { filename };
@@ -349,23 +364,10 @@ pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, con
   )
   .map_err(map_n)?;
   nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
-  let known_dirs = KnownDirs { cap: if is_file { 0 } else { MAX_KNOWN_DIRS }, entries: BTreeMap::new(), order: VecDeque::new(), next_seq: 0 };
+  let known_dirs = KnownDirs { cap: if is_file { 0 } else { MAX_KNOWN_DIRS }, ..Default::default() };
   let nw_slot = Arc::new(Mutex::new(Some(nw)));
-  let worker = Worker {
-    root,
-    is_file,
-    target_file,
-    filter,
-    conf,
-    debounce,
-    pending: FastHashMap::default(),
-    debounce_queue: VecDeque::new(),
-    next_gen: 0,
-    known_dirs,
-    nw: Arc::clone(&nw_slot),
-    weak: Arc::downgrade(&watcher),
-    stop: Arc::clone(&stop),
-  };
+  let worker =
+    Worker { root, is_file, target_file, filter, conf, debounce, deb: DebounceQueue::default(), known_dirs, nw: Arc::clone(&nw_slot), weak: Arc::downgrade(&watcher), stop: Arc::clone(&stop) };
   std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
   watcher.emit_ready();
   Ok(Box::new(move || {

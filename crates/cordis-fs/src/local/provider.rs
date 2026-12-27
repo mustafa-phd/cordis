@@ -183,9 +183,7 @@ impl FsProvider for LocalFs {
     })
   }
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
-    if opts.atomic
-      && let Err(e) = validate_write_opts(&opts, &url)
-    {
+    if let Err(e) = opts.atomic.then(|| validate_write_opts(&opts, &url)).transpose() {
       return ready_fut(Err(e));
     }
     self.spawn_with(ctx, move |ctx, roots| {
@@ -260,12 +258,8 @@ impl FsProvider for LocalFs {
   fn set_times(&self, url: Url, times: FileTimes, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.run(url, ctx, false, move |e, t, ctx, r, u| {
       let mut st = std::fs::FileTimes::new();
-      if let Some(a) = times.accessed_ms {
-        st = st.set_accessed(ms_to_system_time(a, &u)?);
-      }
-      if let Some(m) = times.modified_ms {
-        st = st.set_modified(ms_to_system_time(m, &u)?);
-      }
+      st = times.accessed_ms.map(|a| ms_to_system_time(a, &u)).transpose()?.map_or(st, |a| st.set_accessed(a));
+      st = times.modified_ms.map(|m| ms_to_system_time(m, &u)).transpose()?.map_or(st, |m| st.set_modified(m));
       let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::Mut, false, false)?;
       let spec = if cfg!(windows) { SafeOpenOptions::for_set_times() } else { SafeOpenOptions::read_only() };
       let file = target.run_io(true, t, &u, Op::Mut, false, |tg| tg.handle.open_with(&tg.rel, &spec.to_cap_options(false)).map(cap_std::fs::File::into_std))?;
@@ -321,26 +315,21 @@ impl FsProvider for LocalFs {
       let (first, cont, url) = spawn_fs(move || {
         let (p, _) = to_path_cow(&url)?;
         let entry = to_entry(&p);
-        if let Some((vd, rel)) = fast_confined_root(ctx.primary_root(), &entry, Some(&roots), &url, Op::Other, true) {
-          match if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(&*rel) } {
-            Ok(mut iter) => {
-              let (first, done) = read_dir_batch(&mut iter, true, &url, READDIR_BATCH);
-              return Ok((first, (!done).then_some((iter, true)), url));
-            }
-            Err(e) if !is_escape_err(&e) => return Err(err_for(true, e, &url, Op::Other)),
-            Err(_) => {}
+        let fast =
+          fast_confined_root(ctx.primary_root(), &entry, Some(&roots), &url, Op::Other, true).map(|(vd, rel)| if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(&*rel) });
+        let (mut iter, is_conf) = match fast {
+          Some(Ok(iter)) => (iter, true),
+          Some(Err(e)) if !is_escape_err(&e) => return Err(err_for(true, e, &url, Op::Other)),
+          _ => {
+            let mut target = Target::open(&entry, ctx.primary_root(), Some(&roots), &url, Op::Other, false, false)?;
+            (target.run_io(true, true, &url, Op::Other, false, Target::read_dir)?, target.confined)
           }
-        }
-        let mut target = Target::open(&entry, ctx.primary_root(), Some(&roots), &url, Op::Other, false, false)?;
-        let is_conf = target.confined;
-        let mut iter = target.run_io(true, true, &url, Op::Other, false, Target::read_dir)?;
+        };
         let (first, done) = read_dir_batch(&mut iter, is_conf, &url, READDIR_BATCH);
         Ok((first, (!done).then_some((iter, is_conf)), url))
       })
       .await?;
-      let Some((iter, is_conf)) = cont else {
-        return Ok(Box::pin(stream::iter(first)) as DirEntryStream);
-      };
+      let Some((iter, is_conf)) = cont else { return Ok(Box::pin(stream::iter(first)) as DirEntryStream) };
       Ok(batched_stream((iter, is_conf), first, url, |(mut iter, is_conf), u| {
         let (batch, done) = read_dir_batch(&mut iter, is_conf, u, READDIR_BATCH);
         Ok((batch, (!done).then_some((iter, is_conf))))
@@ -367,8 +356,7 @@ impl FsProvider for LocalFs {
       let (p, t) = to_path_cow(&url)?;
       assert_file(t, &url)?;
       let e = to_entry(&p);
-      let op = if opts.wants_write() { Op::Mut } else { Op::Read };
-      let no_im = opts.if_match.is_none();
+      let (op, no_im) = (if opts.wants_write() { Op::Mut } else { Op::Read }, opts.if_match.is_none());
       let spec = SafeOpenOptions {
         read: opts.read,
         write: opts.write,

@@ -13,14 +13,7 @@ impl LocalFs {
   }
 }
 #[cfg(target_arch = "wasm32")]
-impl crate::FsProvider for LocalFs {
-  fn capabilities(&self) -> crate::Capabilities {
-    Default::default()
-  }
-  fn supported_ops(&self) -> crate::SupportedOps {
-    Default::default()
-  }
-}
+impl crate::FsProvider for LocalFs {}
 
 #[cfg(not(target_arch = "wasm32"))]
 mod atomic;
