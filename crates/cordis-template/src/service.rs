@@ -44,16 +44,9 @@ pub struct TemplateConfig {
 }
 impl Default for TemplateConfig {
   fn default() -> Self {
-    Self {
-      limits: VmLimits::default(),
-      render_options: RenderOptions::default(),
-      max_artifacts: DEFAULT_MAX_ARTIFACTS,
-      max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
-      max_scoped_per_shard: DEFAULT_MAX_SCOPED_PER_SHARD,
-      max_concurrent_renders: DEFAULT_MAX_CONCURRENT_RENDERS,
-      render_permit_timeout: DEFAULT_RENDER_PERMIT_TIMEOUT,
-      auto_detect_bots: true,
-    }
+    let (limits, render_options, max_artifacts, max_source_bytes) = (VmLimits::default(), RenderOptions::default(), DEFAULT_MAX_ARTIFACTS, DEFAULT_MAX_SOURCE_BYTES);
+    let (max_scoped_per_shard, max_concurrent_renders, render_permit_timeout, auto_detect_bots) = (DEFAULT_MAX_SCOPED_PER_SHARD, DEFAULT_MAX_CONCURRENT_RENDERS, DEFAULT_RENDER_PERMIT_TIMEOUT, true);
+    Self { limits, render_options, max_artifacts, max_source_bytes, max_scoped_per_shard, max_concurrent_renders, render_permit_timeout, auto_detect_bots }
   }
 }
 
@@ -172,11 +165,13 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("max_concurrent_renders", "Maximum concurrent template renders"),
     ]
     .into_iter()
-    .fold(SchemaType::object().field("render_options", ro, false).with_description("SSR rendering options"), |b, (k, d)| b.field(k, u1(), false).with_description(d))
-    .field("render_permit_timeout_ms", u0(), false)
-    .with_description("Maximum wait time in milliseconds for a render permit (0 fails fast)")
-    .field("auto_detect_bots", SchemaType::Boolean, false)
-    .with_description("Automatically switch streaming routes to in-order HTML for crawler/bot User-Agents")
+    .map(|(k, d)| (k, u1(), d))
+    .chain([
+      ("render_options", ro, "SSR rendering options"),
+      ("render_permit_timeout_ms", u0(), "Maximum wait time in milliseconds for a render permit (0 fails fast)"),
+      ("auto_detect_bots", SchemaType::Boolean, "Automatically switch streaming routes to in-order HTML for crawler/bot User-Agents"),
+    ])
+    .fold(SchemaType::object(), |b, (k, ty, d)| b.field(k, ty, false).with_description(d))
     .build()
   });
   &SCHEMA
@@ -205,17 +200,12 @@ impl TemplateInterceptMeta {
 
 fn normalize_namespace_str(raw: &str) -> Option<String> {
   let ns = raw.trim();
-  if ns.is_empty() || ns.contains(['\0', '\\']) || ns.starts_with('/') || Path::new(ns).is_absolute() || ns.split('/').any(|seg| seg == "..") {
-    return None;
-  }
-  let segs: Vec<_> = Path::new(ns)
-    .components()
-    .filter_map(|c| match c {
-      PathComp::CurDir => None,
-      PathComp::Normal(s) => Some(s.to_str()),
-      _ => Some(None),
-    })
-    .collect::<Option<_>>()?;
+  (!ns.is_empty() && !ns.contains(['\0', '\\']) && !ns.starts_with('/') && !Path::new(ns).is_absolute() && !ns.split('/').any(|seg| seg == "..")).then_some(())?;
+  let segs = Path::new(ns).components().try_fold(Vec::new(), |mut acc, c| match c {
+    PathComp::CurDir => Some(acc),
+    PathComp::Normal(s) => s.to_str().map(|s| (acc.push(s), acc).1),
+    _ => None,
+  })?;
   (!segs.is_empty()).then(|| segs.join("/"))
 }
 
@@ -235,18 +225,18 @@ pub struct TemplateResponse {
   pub link_headers: Vec<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type PermitPool = Arc<tokio::sync::Semaphore>;
+#[cfg(target_arch = "wasm32")]
+type PermitPool = ();
+
 pub struct TemplateService {
   resolved: Arc<ResolvedCache>,
-  #[cfg(not(target_arch = "wasm32"))]
-  render_permits: Arc<tokio::sync::Semaphore>,
-  limits: VmLimits,
-  render_options: RenderOptions,
+  render_permits: PermitPool,
+  cfg: TemplateConfig,
   hosts: ArcSwap<HostRegistry>,
   cache: Arc<RwLock<TemplateCache>>,
   compiler: TemplateCompiler,
-  max_concurrent_renders: usize,
-  render_permit_timeout: Duration,
-  auto_detect_bots: bool,
   has_async_slots: AtomicBool,
   async_slots: ArcSwap<HashMap<String, AsyncSlotProducer>>,
   render_head: ArcSwapOption<Scoped<RenderHead>>,
@@ -261,37 +251,23 @@ impl TemplateService {
   pub fn new() -> Self {
     Self::with_config(TemplateConfig::default())
   }
-  pub fn with_config(cfg: TemplateConfig) -> Self {
-    let (compiler, mut cache, max_concurrent_renders) = (TemplateCompiler { limits: cfg.limits, max_source_bytes: cfg.max_source_bytes }, TemplateCache::new(), cfg.max_concurrent_renders.max(1));
+  pub fn with_config(mut cfg: TemplateConfig) -> Self {
+    cfg.max_concurrent_renders = cfg.max_concurrent_renders.max(1);
+    let (compiler, mut cache) = (TemplateCompiler { limits: cfg.limits, max_source_bytes: cfg.max_source_bytes }, TemplateCache::new());
     cache.set_max_artifacts(cfg.max_artifacts);
     cache.set_max_scoped(cfg.max_scoped_per_shard);
     cache.set_compiler(compiler);
-    let resolved = cache.resolved_cache();
-    Self {
-      cache: Arc::new(RwLock::new(cache)),
-      resolved,
-      hosts: ArcSwap::from_pointee(HostRegistry::new()),
-      async_slots: ArcSwap::from_pointee(HashMap::new()),
-      has_async_slots: AtomicBool::new(false),
-      render_head: ArcSwapOption::empty(),
-      slot_resolver: ArcSwapOption::empty(),
-      compiler,
-      limits: cfg.limits,
-      render_options: cfg.render_options,
-      max_concurrent_renders,
-      render_permit_timeout: cfg.render_permit_timeout,
-      auto_detect_bots: cfg.auto_detect_bots,
-      #[cfg(not(target_arch = "wasm32"))]
-      render_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_renders)),
-    }
+    let (resolved, hosts, async_slots, has_async_slots) = (cache.resolved_cache(), ArcSwap::from_pointee(HostRegistry::new()), ArcSwap::from_pointee(HashMap::new()), AtomicBool::new(false));
+    let (cache, render_head, slot_resolver) = (Arc::new(RwLock::new(cache)), ArcSwapOption::empty(), ArcSwapOption::empty());
+    #[cfg(not(target_arch = "wasm32"))]
+    let render_permits = Arc::new(tokio::sync::Semaphore::new(cfg.max_concurrent_renders));
+    #[cfg(target_arch = "wasm32")]
+    let render_permits = ();
+    Self { cache, resolved, hosts, async_slots, has_async_slots, render_head, slot_resolver, compiler, cfg, render_permits }
   }
   pub fn bind_context(&self, ctx: &CordisContext) {
-    if let Some(h) = ctx.get_named::<RenderHead>("std:ssr") {
-      self.render_head.store(Some(Arc::new(h)))
-    }
-    if let Some(r) = ctx.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER) {
-      self.slot_resolver.store(Some(Arc::new((*r).clone())))
-    }
+    ctx.get_named::<RenderHead>("std:ssr").inspect(|h| self.render_head.store(Some(Arc::new(h.clone()))));
+    ctx.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER).inspect(|r| self.slot_resolver.store(Some(Arc::new((**r).clone()))));
   }
   pub fn set_slot_resolver(&self, resolver: Option<TemplateSlotResolverService>) {
     self.slot_resolver.store(resolver.map(Arc::new));
@@ -308,19 +284,19 @@ impl TemplateService {
     self.slot_resolver.load_full().map(|r| (*r).clone())
   }
   pub fn auto_detect_bots(&self) -> bool {
-    self.auto_detect_bots
+    self.cfg.auto_detect_bots
   }
   pub fn max_source_bytes(&self) -> usize {
     self.compiler.max_source_bytes
   }
   pub fn max_concurrent_renders(&self) -> usize {
-    self.max_concurrent_renders
+    self.cfg.max_concurrent_renders
   }
   pub fn render_permit_timeout(&self) -> Duration {
-    self.render_permit_timeout
+    self.cfg.render_permit_timeout
   }
   pub fn render_timeout(&self) -> Option<Duration> {
-    self.render_options.render_timeout
+    self.cfg.render_options.render_timeout
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn try_acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
@@ -328,10 +304,10 @@ impl TemplateService {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub async fn acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
-    if self.render_permit_timeout.is_zero() {
+    if self.cfg.render_permit_timeout.is_zero() {
       self.try_acquire_render_permit()
     } else {
-      tokio::time::timeout(self.render_permit_timeout, Arc::clone(&self.render_permits).acquire_owned()).await.ok().and_then(Result::ok).ok_or(TemplateError::Overloaded)
+      tokio::time::timeout(self.cfg.render_permit_timeout, Arc::clone(&self.render_permits).acquire_owned()).await.ok().and_then(Result::ok).ok_or(TemplateError::Overloaded)
     }
   }
   pub fn cache(&self) -> Arc<RwLock<TemplateCache>> {
@@ -369,25 +345,18 @@ impl TemplateService {
     self.resolved.get(&normalize_path_cow(path.as_ref()), None).map(|entry| entry.is_inline_safe())
   }
   fn request_opts(&self) -> Result<RenderOptions, TemplateError> {
-    self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
+    self.cfg.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
   }
+  #[inline]
   fn eval_entry_with_limits(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
     let hosts_guard = entry.has_host_call.then(|| self.hosts.load());
-    let ctx = EvalCtx {
-      components: &entry.graph.components,
-      hosts: hosts_guard.as_deref().map_or(&EMPTY_HOSTS, |g| g),
-      limits,
-      max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
-      max_output_bytes: self.render_options.max_output_bytes,
-      async_slots: None,
-      slot_resolver: None,
-      scoped_components: Some(&entry.graph.scoped),
-      resolved_plan: entry.plan_arc().map(Arc::as_ref),
-      components_overridden: false,
-      cancel,
-    };
-    eval_to_string(&entry.tpl, props, ctx, &self.render_options)
+    let (components, hosts, max_component_depth, max_output_bytes) =
+      (&*entry.graph.components, hosts_guard.as_deref().map_or(&*EMPTY_HOSTS, |g| g), DEFAULT_MAX_COMPONENT_DEPTH, self.cfg.render_options.max_output_bytes);
+    let (async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden) = (None, None, Some(&*entry.graph.scoped), entry.plan_arc().map(Arc::as_ref), false);
+    let ctx = EvalCtx { components, hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel };
+    eval_to_string(&entry.tpl, props, &ctx, &self.cfg.render_options)
   }
+  #[inline]
   fn render_buffered(
     &self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>, acquire_permit: bool,
   ) -> Result<TemplateResponse, TemplateError> {
@@ -397,10 +366,10 @@ impl TemplateService {
     #[cfg(not(target_arch = "wasm32"))]
     let _permit = acquire_permit.then(|| self.render_permits.try_acquire().map_err(|_| TemplateError::Overloaded)).transpose()?;
     #[cfg(target_arch = "wasm32")]
-    let _ = acquire_permit;
+    let _ = (acquire_permit, self.render_permits);
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
-      let mut html = self.eval_entry_with_limits(entry, props, self.limits, cancel)?;
-      let (nonce, link_headers) = if has_bootstrap(&self.render_options) {
+      let mut html = self.eval_entry_with_limits(entry, props, self.cfg.limits, cancel)?;
+      let (nonce, link_headers) = if has_bootstrap(&self.cfg.render_options) {
         let opts = self.request_opts()?;
         html = render_raw_via_ssr_sync(html, &opts)?;
         (opts.nonce, opts.response.headers().into_iter().filter_map(|(k, v)| k.eq_ignore_ascii_case("link").then_some(v)).collect())
@@ -419,7 +388,7 @@ impl TemplateService {
       return self.finish_render_context(&entry.graph, self.hosts.load_full(), entry.plan_arc().cloned());
     }
     let scoped = Some(Arc::new(ScopedComponents::with_root(Some(Arc::from(norm.into_owned())), None)));
-    Ok(RenderContext::from_resolved(Arc::new(ComponentLibrary::new()), self.hosts.load_full(), self.limits, self.request_opts()?, scoped, None))
+    Ok(RenderContext::from_resolved(Arc::new(ComponentLibrary::new()), self.hosts.load_full(), self.cfg.limits, self.request_opts()?, scoped, None))
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     self.render_buffered(path.as_ref(), None, props, None, true)
@@ -452,15 +421,15 @@ impl TemplateService {
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn try_render_inline(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, RenderOptions)>, TemplateError> {
-    if has_bootstrap(&self.render_options) {
+    if has_bootstrap(&self.cfg.render_options) {
       return Ok(None);
     }
     let Some(entry) = self.resolved.get(&normalize_path_cow(path), namespace).filter(|e| e.is_inline_safe()) else { return Ok(None) };
-    let inline_limits = VmLimits { max_fuel: self.limits.max_fuel.min(1024), max_allocations: self.limits.max_allocations.min(32 * 1024), ..self.limits };
+    let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
     match self.eval_entry_with_limits(&entry, props, inline_limits, None) {
       Ok(html) => Ok(Some((html, self.request_opts()?))),
-      Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.limits.max_fuel => Ok(None),
-      Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.limits.max_allocations => Ok(None),
+      Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.cfg.limits.max_fuel => Ok(None),
+      Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.cfg.limits.max_allocations => Ok(None),
       Err(e) => Err(e),
     }
   }
@@ -474,7 +443,7 @@ impl TemplateService {
     self.finish_render_context(&entry.graph, hosts, entry.plan_arc().cloned())
   }
   fn finish_render_context(&self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, plan: Option<Arc<crate::cache::ResolvedPlan>>) -> Result<RenderContext, TemplateError> {
-    let mut rc = RenderContext::from_resolved(graph.components_for_context(), hosts, self.limits, self.request_opts()?, Some(Arc::clone(&graph.scoped)), plan);
+    let mut rc = RenderContext::from_resolved(graph.components_for_context(), hosts, self.cfg.limits, self.request_opts()?, Some(Arc::clone(&graph.scoped)), plan);
     if self.has_async_slots.load(AtomicOrdering::Acquire) {
       rc.async_slots = (**self.async_slots.load()).clone();
     }
