@@ -417,10 +417,6 @@ impl ConfigObject {
     self.lookup_with(key, || hash).map(|(i, _)| i)
   }
   #[inline(always)]
-  pub(super) fn get_hashed(&self, key: &str, hash: u64) -> Option<&ConfigValue> {
-    self.lookup_with(key, || hash).map(|(_, v)| v)
-  }
-  #[inline(always)]
   pub fn get(&self, key: &str) -> Option<&ConfigValue> {
     self.lookup_with(key, || hash_str(key)).map(|(_, v)| v)
   }

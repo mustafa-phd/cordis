@@ -1878,19 +1878,16 @@ fn fast_validate_leaf(schema: &SchemaType, value: &ConfigValue) -> Option<bool> 
   }
 }
 
-fn fast_eval_obj<K: EvalKind, const HAS_COMPILED: bool>(
-  compiled: Option<(&CompiledSchema, u32)>, fields: &std::collections::BTreeMap<String, Field>, min_props: Option<usize>, max_props: Option<usize>, entries: &ConfigObject, d: usize,
-  remaining: &mut usize,
+fn fast_eval_obj<K: EvalKind>(
+  fields: &std::collections::BTreeMap<String, Field>, min_props: Option<usize>, max_props: Option<usize>, entries: &ConfigObject, d: usize, remaining: &mut usize,
 ) -> Option<K::Out> {
   let slice = entries.as_slice();
-  if (!HAS_COMPILED && fields.len() > *remaining) || slice.len() > fields.len() || (!K::RESOLVE && slice.len() < min_props.unwrap_or(0)) || slice.len() > max_props.unwrap_or(usize::MAX) {
+  if fields.len() > *remaining || slice.len() > fields.len() || (!K::RESOLVE && slice.len() < min_props.unwrap_or(0)) || slice.len() > max_props.unwrap_or(usize::MAX) {
     return None;
   }
-  if !HAS_COMPILED {
-    *remaining -= fields.len();
-  }
+  *remaining -= fields.len();
   let (mut out, mut matched, mut hint, target_cap, depth_ok) = (None::<Vec<(String, ConfigValue)>>, 0usize, 0usize, slice.len().max(fields.len()), d + 1 < MAX_SCHEMA_DEPTH);
-  for (fi, (k, f)) in fields.iter().enumerate() {
+  for (k, f) in fields {
     let pos = (matched < slice.len()).then(|| if slice.get(hint).is_some_and(|(ek, _)| ek == k) { Some(hint) } else { entries.pos(k) }.inspect(|&i| hint = i + 1)).flatten();
     if let Some(i) = pos {
       matched += 1;
@@ -1899,44 +1896,31 @@ fn fast_eval_obj<K: EvalKind, const HAS_COMPILED: bool>(
       }
       let v = &slice[i].1;
       if let Some(ok) = fast_validate_leaf(&f.schema, v) {
-        if !ok || (!HAS_COMPILED && matches!(f.schema, SchemaType::Optional { .. }) && !count_extra_nodes(&f.schema, remaining, d + 1)) {
+        if !ok || (matches!(f.schema, SchemaType::Optional { .. }) && !count_extra_nodes(&f.schema, remaining, d + 1)) {
           return None;
         }
-      } else if K::RESOLVE {
-        if let (SchemaType::Object { fields: cf, additional: ObjectAdditional::Closed, min_properties: cmin, max_properties: cmax, dependent_required: cdep }, ConfigValue::Object(ce)) = (&f.schema, v)
-          && cdep.is_empty()
-        {
-          if let Some(u) = fast_eval_obj::<Resolve, false>(None, cf, *cmin, *cmax, ce, d + 1, remaining)? {
+      } else if let (SchemaType::Object { fields: cf, additional: ObjectAdditional::Closed, min_properties: cmin, max_properties: cmax, dependent_required: cdep }, ConfigValue::Object(ce)) =
+        (&f.schema, v)
+        && cdep.is_empty()
+      {
+        if K::RESOLVE {
+          if let Some(u) = fast_eval_obj::<Resolve>(cf, *cmin, *cmax, ce, d + 1, remaining)? {
             set_resolved_entry(&mut out, entries, target_cap, i, u);
           }
-        } else if (!HAS_COMPILED && !count_extra_nodes(&f.schema, remaining, d + 1)) || !fast_validate_no_defs(&f.schema, v, d + 1) {
-          return None;
+        } else {
+          fast_eval_obj::<Validate>(cf, *cmin, *cmax, ce, d + 1, remaining)?;
         }
-      } else if !HAS_COMPILED {
-        if let (SchemaType::Object { fields: cf, additional: ObjectAdditional::Closed, min_properties: cmin, max_properties: cmax, dependent_required: cdep }, ConfigValue::Object(ce)) = (&f.schema, v)
-          && cdep.is_empty()
-        {
-          fast_eval_obj::<Validate, false>(None, cf, *cmin, *cmax, ce, d + 1, remaining)?;
-        } else if !count_extra_nodes(&f.schema, remaining, d + 1) || !fast_validate_live(None, &f.schema, v, d + 1) {
-          return None;
-        }
-      } else {
-        let child = compiled.and_then(|(c, n)| match c.nodes[n as usize] {
-          CompiledNode::Object(oid) if (c.objects[oid as usize].fields.1 - c.objects[oid as usize].fields.0) as usize == fields.len() => Some((c, c.obj_fields(&c.objects[oid as usize])[fi].1)),
-          _ => None,
-        });
-        if !fast_validate_live(child, &f.schema, v, d + 1) {
-          return None;
-        }
+      } else if !count_extra_nodes(&f.schema, remaining, d + 1) || !fast_validate_no_defs(&f.schema, v, d + 1) {
+        return None;
       }
     } else if K::RESOLVE
       && let Some(def) = &f.default
     {
-      if !depth_ok || fast_validate_leaf(&f.schema, def) != Some(true) || (!HAS_COMPILED && matches!(f.schema, SchemaType::Optional { .. }) && !count_extra_nodes(&f.schema, remaining, d + 1)) {
+      if !depth_ok || fast_validate_leaf(&f.schema, def) != Some(true) || (matches!(f.schema, SchemaType::Optional { .. }) && !count_extra_nodes(&f.schema, remaining, d + 1)) {
         return None;
       }
       clone_entries(&mut out, entries, target_cap).push((k.clone(), def.clone()));
-    } else if f.required || (!HAS_COMPILED && !count_extra_nodes(&f.schema, remaining, d + 1)) {
+    } else if f.required || !count_extra_nodes(&f.schema, remaining, d + 1) {
       return None;
     }
   }
@@ -1966,120 +1950,6 @@ fn fast_validate_no_defs(schema: &SchemaType, value: &ConfigValue, d: usize) -> 
     }
     _ => false,
   }
-}
-
-fn fast_validate_live(compiled: Option<(&CompiledSchema, u32)>, schema: &SchemaType, value: &ConfigValue, d: usize) -> bool {
-  if d >= MAX_SCHEMA_DEPTH {
-    return false;
-  }
-  if let Some(ok) = fast_validate_leaf(schema, value) {
-    return ok;
-  }
-  use ConfigValue as V;
-  match (schema, value) {
-    (SchemaType::String { min_len, max_len, one_of: Some(vals), format }, V::String(s)) => {
-      if (min_len.is_some() || max_len.is_some() || format.is_some()) && check_str::<Silent>(s, min_len.unwrap_or(0), max_len.unwrap_or(usize::MAX), *format).is_err() {
-        return false;
-      }
-      if vals.len() < ONE_OF_INDEX_THRESHOLD {
-        vals.iter().any(|v| v == s)
-      } else if let Some((c, n)) = compiled
-        && let CompiledNode::StringOneOf(oi) = c.nodes[n as usize]
-      {
-        match &c.one_ofs[oi as usize].4 {
-          (_, seed, Some(t)) => t.get_hashed(hash_str_with_seed(s, *seed), |i| vals.get(i).is_some_and(|v| v == s)).is_some(),
-          _ => vals.iter().any(|v| v == s),
-        }
-      } else {
-        false
-      }
-    }
-    (SchemaType::Optional { inner }, v) => fast_validate_live(
-      compiled.and_then(|(c, n)| match c.nodes[n as usize] {
-        CompiledNode::Optional(ch) => Some((c, ch)),
-        _ => None,
-      }),
-      inner,
-      v,
-      d + 1,
-    ),
-    (SchemaType::Union { variants }, V::Object(entries)) => {
-      let Some((c, n)) = compiled else { return false };
-      let CompiledNode::Union(uid) = c.nodes[n as usize] else { return false };
-      let (vspan, _, _, Some((field_sp, hash, set))) = &c.unions[uid as usize] else { return false };
-      let Some(tag_s) = entries.get_hashed(slice_str(&c.strings, *field_sp), *hash).and_then(V::as_str) else { return false };
-      let Some(idx) = find_str_set(set, c.strings.as_bytes(), &c.str_spans, tag_s) else { return false };
-      variants.get(idx).is_some_and(|v| fast_validate_live(c.variant_slice(*vspan).get(idx).map(|&vn| (c, vn)), v, value, d + 1))
-    }
-    (SchemaType::Array { items, min_items, max_items, unique_items: false }, V::Array(arr)) if arr.len() < 16 => {
-      if arr.len() < min_items.unwrap_or(0) || arr.len() > max_items.unwrap_or(usize::MAX) {
-        return false;
-      }
-      let item = compiled.and_then(|(c, n)| match c.nodes[n as usize] {
-        CompiledNode::Array(op) => match c.ops[op as usize] {
-          SeqOp::Array(ch, ..) => Some((c, ch)),
-          _ => None,
-        },
-        _ => None,
-      });
-      arr.iter().all(|it| fast_validate_live(item, items, it, d + 1))
-    }
-    (SchemaType::Map { values, min_properties, max_properties }, V::Object(entries)) if entries.len() < 16 => {
-      entries.len() >= min_properties.unwrap_or(0) && entries.len() <= max_properties.unwrap_or(usize::MAX) && entries.iter().all(|(_, v)| fast_validate_live(None, values, v, d + 1))
-    }
-    (SchemaType::Object { fields, additional: ObjectAdditional::Closed, min_properties, max_properties, dependent_required }, V::Object(entries)) if dependent_required.is_empty() => {
-      let mut dummy = MAX_SCHEMA_NODES;
-      fast_eval_obj::<Validate, true>(compiled, fields, *min_properties, *max_properties, entries, d, &mut dummy).is_some()
-    }
-    (SchemaType::Ref(_) | SchemaType::Defs { .. }, _) => false,
-    _ => false,
-  }
-}
-
-#[inline]
-fn fast_resolve_union(c: &CompiledSchema, variants: &[SchemaType], value: &ConfigValue, entries: &ConfigObject) -> Option<ConfigValue> {
-  let CompiledNode::Union(uid) = c.nodes[0] else { return None };
-  let (vspan, _, _, Some((field_sp, hash, set))) = &c.unions[uid as usize] else { return None };
-  if variants.len() != (vspan.1 - vspan.0) as usize {
-    return None;
-  }
-  let tag_name = slice_str(&c.strings, *field_sp);
-  let tag_pos = entries.pos_hashed(tag_name, *hash)?;
-  let tag_s = entries.as_slice()[tag_pos].1.as_str()?;
-  let idx = find_str_set(set, c.strings.as_bytes(), &c.str_spans, tag_s)?;
-  let SchemaType::Object { fields, additional: ObjectAdditional::Closed, min_properties, max_properties, dependent_required } = variants.get(idx)? else { return None };
-  if !dependent_required.is_empty() {
-    return None;
-  }
-  let resolved = if entries.len() == 2 && fields.len() == 2 && 2 >= min_properties.unwrap_or(0) && 2 <= max_properties.unwrap_or(usize::MAX) {
-    let mut it = fields.iter();
-    let (k0, f0) = it.next()?;
-    let (k1, f1) = it.next()?;
-    let (tag_f, other_k, other_f) = if k0 == tag_name {
-      (f0, k1, f1)
-    } else if k1 == tag_name {
-      (f1, k0, f0)
-    } else {
-      return None;
-    };
-    if fast_validate_leaf(&tag_f.schema, &entries.as_slice()[tag_pos].1) != Some(true) {
-      return None;
-    }
-    let (ok, ov) = &entries.as_slice()[1 - tag_pos];
-    if ok != other_k || fast_validate_leaf(&other_f.schema, ov) != Some(true) {
-      return None;
-    }
-    None
-  } else {
-    let mut dummy = MAX_SCHEMA_NODES;
-    fast_eval_obj::<Resolve, true>(None, fields, *min_properties, *max_properties, entries, 1, &mut dummy)?
-  };
-  if (resolved.is_some() || variants.len() <= 16)
-    && !variants[..idx].iter().all(|v| matches!(v, SchemaType::Object { fields, .. } if fields.get(tag_name).and_then(extract_string_tag).is_some_and(|t| t != tag_s)))
-  {
-    return None;
-  }
-  Some(resolved.unwrap_or_else(|| value.clone()))
 }
 
 type CompiledCacheEntry = (usize, (u64, u64), CompiledSchema);
@@ -2124,13 +1994,12 @@ impl CompiledCache {
   }
 }
 
-fn with_compiled<T>(schema: &SchemaType, fast: impl FnOnce(&CompiledSchema) -> Option<T>, run: impl Fn(&CompiledSchema) -> T) -> T {
+fn with_compiled<T>(schema: &SchemaType, run: impl Fn(&CompiledSchema) -> T) -> T {
   let ptr = (schema as *const SchemaType) as usize;
   if let Ok(Some(res)) = COMPILED_CACHE.try_with(|cell| {
     let mut cache = cell.try_borrow_mut().ok()?;
     let has = cache.find_slot(ptr);
-    let compiled = cache.get_or_compile(schema, ptr, has);
-    Some(fast(compiled).unwrap_or_else(|| run(compiled)))
+    Some(run(cache.get_or_compile(schema, ptr, has)))
   }) {
     return res;
   }
@@ -2151,11 +2020,11 @@ impl SchemaType {
       && fields.len() >= 2
     {
       let mut remaining = MAX_SCHEMA_NODES - 1;
-      if fast_eval_obj::<Validate, false>(None, fields, *min_properties, *max_properties, entries, 0, &mut remaining).is_some() {
+      if fast_eval_obj::<Validate>(fields, *min_properties, *max_properties, entries, 0, &mut remaining).is_some() {
         return Ok(());
       }
     }
-    with_compiled(self, |c| (!matches!(c.nodes[0], CompiledNode::NodeLimitExceeded) && fast_validate_live(Some((c, 0)), self, value, 0)).then_some(Ok(())), |c| c.validate(value))
+    with_compiled(self, |c| c.validate(value))
   }
   pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {
     if let (Self::Object { fields, additional: ObjectAdditional::Closed, min_properties, max_properties, dependent_required }, ConfigValue::Object(entries)) = (self, value)
@@ -2163,18 +2032,10 @@ impl SchemaType {
       && fields.len() >= 2
     {
       let mut remaining = MAX_SCHEMA_NODES - 1;
-      if let Some(resolved) = fast_eval_obj::<Resolve, false>(None, fields, *min_properties, *max_properties, entries, 0, &mut remaining) {
+      if let Some(resolved) = fast_eval_obj::<Resolve>(fields, *min_properties, *max_properties, entries, 0, &mut remaining) {
         return Ok(resolved.unwrap_or_else(|| value.clone()));
       }
     }
-    with_compiled(
-      self,
-      |c| match (self, value) {
-        (Self::String { .. }, _) => fast_validate_live(Some((c, 0)), self, value, 0).then(|| Ok(value.clone())),
-        (Self::Union { variants }, ConfigValue::Object(entries)) => fast_resolve_union(c, variants, value, entries).map(Ok),
-        _ => None,
-      },
-      |c| c.resolve(value),
-    )
+    with_compiled(self, |c| c.resolve(value))
   }
 }
