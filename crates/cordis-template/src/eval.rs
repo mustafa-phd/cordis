@@ -816,12 +816,17 @@ fn eval_bin_slow<'a, 'e>(op: BinOp, mut l: FastVal<'a, 'e>, r: FastVal<'a, 'e>, 
       }))
     }
     BinOp::Add if l.as_str().is_some() || r.as_str().is_some() => {
+      let min_len = l.as_str().map_or(0, str::len).saturating_add(r.as_str().map_or(0, str::len));
+      if min_len > budget.alloc_remaining {
+        budget.charge_alloc(min_len, sp)?;
+      }
       let mut s = if let FastVal::Owned(ref mut b) = l
         && let TemplateValue::String(a) = b.as_mut()
       {
         (budget.charge_alloc(a.len(), sp)?, core::mem::take(a)).1
       } else {
-        let mut buf = String::with_capacity(l.as_str().map_or(16, str::len) + r.as_str().map_or(16, str::len));
+        let cap = l.as_str().map_or(16, str::len).saturating_add(r.as_str().map_or(16, str::len)).min(budget.alloc_remaining);
+        let mut buf = String::with_capacity(cap);
         (l.push_to_string_budgeted(&mut buf, budget, sp)?, buf).1
       };
       (r.push_to_string_budgeted(&mut s, budget, sp)?, FastVal::Owned(Box::new(TemplateValue::String(s)))).1
@@ -1444,7 +1449,10 @@ impl<'a> Eval<'_, 'a> {
         } else if out.segs.len() == seg_idx {
           SlotState::Buffered(Box::new(SegBuf { buf: out.buf[start_pos..].to_owned(), segs: Vec::new() }))
         } else {
-          let first = matches!(&out.segs[seg_idx], Seg::Ready(s) if s.len() > start_pos).then(|| Seg::Ready(out.segs[seg_idx].as_str().unwrap_or("")[start_pos..].to_owned()));
+          let first = match &out.segs[seg_idx] {
+            Seg::Ready(s) => (s.len() > start_pos).then(|| Seg::Ready(s[start_pos..].to_owned())),
+            pending @ Seg::Pending(..) => Some(pending.clone()),
+          };
           SlotState::Buffered(Box::new(SegBuf { buf: out.buf.clone(), segs: first.into_iter().chain(out.segs[seg_idx + 1..].iter().cloned()).collect() }))
         };
         produced

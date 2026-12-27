@@ -1487,3 +1487,59 @@ async fn async_render_entrypoints_short_circuit_when_pre_aborted() {
   assert!(!called2.load(Ordering::Acquire), "host fn must not run when render_via_ssr_document_stream_async is pre-aborted");
   assert_eq!(*seen2.lock().unwrap(), vec![true]);
 }
+
+#[test]
+fn string_concat_enforces_alloc_budget_before_preallocation_across_operand_kinds() {
+  let big = TemplateValue::String("x".repeat(4 * 1024 * 1024));
+  let tight = ctx_with_limits(|l| l.max_allocations = 64);
+
+  // Borrowed string + borrowed string, scalar + borrowed string, borrowed string + scalar, and owned string + borrowed string.
+  assert_alloc_err(render_to_string(&compile("{a + b}"), &props([("a", big.clone()), ("b", big.clone())]), &tight), Some(64));
+  assert_alloc_err(render_to_string(&compile("{n + b}"), &props([("n", 42.into()), ("b", big.clone())]), &tight), Some(64));
+  assert_alloc_err(render_to_string(&compile("{a + n}"), &props([("a", big.clone()), ("n", 42.into())]), &tight), Some(64));
+  assert_alloc_err(render_to_string(&compile("{(a + \"!\") + b}"), &props([("a", "hi".into()), ("b", big)]), &tight), Some(64));
+
+  // Valid concatenations under tight budgets (including scalar + string where default 16-byte hint exceeds remaining budget).
+  let exact = ctx_with_limits(|l| l.max_allocations = 12);
+  assert_eq!(render_to_string(&compile("{n + s}"), &props([("n", 7.into()), ("s", "ok".into())]), &exact).unwrap(), "7ok");
+  assert_eq!(render_to_string(&compile("{s + n}"), &props([("s", "ok".into()), ("n", 7.into())]), &exact).unwrap(), "ok7");
+  assert_eq!(render_to_string(&compile("{a + b}"), &props([("a", "ab".into()), ("b", "cd".into())]), &exact).unwrap(), "abcd");
+}
+
+#[tokio::test]
+async fn repeated_buffered_slots_preserve_leading_pending_segments() {
+  let ctx = ctx_with_components([
+    ("Dup", "<slot />|<slot />"),
+    ("WrapDup", "<div><slot />|<slot /></div>"),
+    ("AfterAsyncDup", "<slot name=\"pre\" /><slot />|<slot />"),
+    ("FallbackDup", "<slot>fb</slot>|<slot>fb</slot>"),
+  ])
+  .with_options(no_nonce_opts())
+  .with_async_slot("pre", || async { Ok("[PRE]".into()) })
+  .with_async_slot("a", || async { Ok("<span>A</span>".into()) })
+  .with_async_slot("b", || async { Ok("<span>B</span>".into()) });
+
+  // Slot starts immediately with a pending async segment (start_pos == 0, no leading static text).
+  let only_pending = compile("<Dup><slot name=\"a\" /></Dup>");
+  assert_eq!(render_to_string_async(&only_pending, &HashMap::new(), &ctx).await.unwrap(), "<span>A</span>|<span>A</span>");
+  let streamed_only = collect_stream(render_stream(&only_pending, &HashMap::new(), &ctx).unwrap()).await;
+  assert_eq!(streamed_only.matches("<span>A</span>").count(), 2, "expected two resolved async segments in stream: {streamed_only}");
+
+  // Mixed leading pending + static text + trailing pending + trailing text (both start_pos == 0 and start_pos > 0).
+  let mixed_zero = compile("<Dup><slot name=\"a\" />-mid-<slot name=\"b\" />-end</Dup>");
+  assert_eq!(render_to_string_async(&mixed_zero, &HashMap::new(), &ctx).await.unwrap(), "<span>A</span>-mid-<span>B</span>-end|<span>A</span>-mid-<span>B</span>-end");
+  let mixed_nonzero = compile("<WrapDup><slot name=\"a\" />-mid-<slot name=\"b\" />-end</WrapDup>");
+  assert_eq!(render_to_string_async(&mixed_nonzero, &HashMap::new(), &ctx).await.unwrap(), "<div><span>A</span>-mid-<span>B</span>-end|<span>A</span>-mid-<span>B</span>-end</div>");
+
+  // Leading static text + pending segment inside repeated slot with start_pos == 0 and start_pos > 0.
+  let static_then_pending = compile("<Dup>head-<slot name=\"a\" />-tail</Dup>");
+  assert_eq!(render_to_string_async(&static_then_pending, &HashMap::new(), &ctx).await.unwrap(), "head-<span>A</span>-tail|head-<span>A</span>-tail");
+
+  // Repeated slot immediately following another async segment (out.buf flushed, so start_pos == 0).
+  let after_async = compile("<AfterAsyncDup><slot name=\"a\" /></AfterAsyncDup>");
+  assert_eq!(render_to_string_async(&after_async, &HashMap::new(), &ctx).await.unwrap(), "[PRE]<span>A</span>|<span>A</span>");
+
+  // Empty slot still invokes fallback on every render.
+  let empty_slot = compile("<FallbackDup></FallbackDup>");
+  assert_eq!(render_to_string_async(&empty_slot, &HashMap::new(), &ctx).await.unwrap(), "fb|fb");
+}
