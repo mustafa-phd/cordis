@@ -179,7 +179,7 @@ pub(crate) fn map_encode_bounded_err<T: serde::Serialize + ?Sized>(value: &T, er
     other => ser_err(other),
   }
 }
-#[cfg(feature = "pqc")]
+#[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) fn map_decode_err(err: crate::codec::PostcardDecodeError, bytes_kind: &'static str, label: &str) -> IntegrityError {
   use crate::codec::PostcardDecodeError as E;
   match err {
