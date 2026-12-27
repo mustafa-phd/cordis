@@ -163,26 +163,18 @@ pub const fn classify_ip(ip: IpAddr) -> IpClass {
     IpAddr::V6(v6) => classify_ipv6(v6),
   }
 }
-#[inline]
-pub const fn is_private_ip(ip: IpAddr) -> bool {
-  !classify_ip(ip).is_public()
+macro_rules! ssrf_const_preds {
+  ($($f:ident($a:ident: $t:ty $(, $b:ident: $bt:ty)*) -> $r:ty => $e:expr),* $(,)?) => {
+    $(#[inline] pub const fn $f($a: $t $(, $b: $bt)*) -> $r { $e })*
+  };
 }
-#[inline]
-pub const fn is_loopback_ip(ip: IpAddr) -> bool {
-  normalize_ip(ip).is_loopback()
-}
-#[inline]
-pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-  is_blocked_ip_for_policy(ip, allow_loopback, true)
-}
-#[inline]
-pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
-  !classify_ipv4(ip).is_public()
-}
-#[inline]
-pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
-  !classify_ipv6(ip).is_public()
-}
+ssrf_const_preds!(
+  is_private_ip(ip: IpAddr) -> bool => !classify_ip(ip).is_public(),
+  is_loopback_ip(ip: IpAddr) -> bool => normalize_ip(ip).is_loopback(),
+  is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool => is_blocked_ip_for_policy(ip, allow_loopback, true),
+  is_private_ipv4(ip: Ipv4Addr) -> bool => !classify_ipv4(ip).is_public(),
+  is_private_ipv6(ip: Ipv6Addr) -> bool => !classify_ipv6(ip).is_public(),
+);
 pub fn normalize_hostname(host: &str) -> String {
   normalize_hostname_cow(host).into_owned()
 }

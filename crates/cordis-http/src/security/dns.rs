@@ -50,6 +50,20 @@ impl Default for SsrfDnsCache {
     Self::new()
   }
 }
+macro_rules! dns_accessors {
+  (get: [$($(#[$m:meta])* $gf:ident(&$gs:ident $(, $ga:ident: $gt:ty)*) -> $gr:ty : $gb:expr),*]; set: [$($sf:ident(mut $ss:ident, $sa:ident: $st:ty) => $sb:expr),*]) => {
+    $($(#[$m])* pub fn $gf(&$gs $(, $ga: $gt)*) -> $gr { $gb })*
+    $(pub fn $sf(mut $ss, $sa: $st) -> Self { $sb; $ss })*
+    pub fn new() -> Self { Self::build(DnsCacheConfig::default(), None) }
+    pub fn with_config(cfg: DnsCacheConfig) -> Self { Self::build(cfg, None) }
+    pub fn with_config_and_resolver(cfg: DnsCacheConfig, r: impl Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static) -> Self { Self::build(cfg, Some(Arc::new(r))) }
+    pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> { self.resolve_url_with_loopback(url, false).await }
+    pub async fn resolve_url_with_loopback(&self, url: &url::Url, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
+      self.resolve_and_validate(url.host_str().ok_or(SsrfError::InvalidUrl)?, url.port_or_known_default().ok_or(SsrfError::InvalidUrl)?, lb).await
+    }
+    pub async fn resolve_host_port_with_loopback(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> { self.resolve_and_validate(host, port, lb).await }
+  };
+}
 impl SsrfDnsCache {
   fn build(cfg: DnsCacheConfig, resolver: Option<DnsResolverFn>) -> Self {
     let cap = cfg.capacity.max(1);
@@ -57,52 +71,23 @@ impl SsrfDnsCache {
     let (lookup_timeout, semaphore) = (Duration::from_millis(DEFAULT_DNS_LOOKUP_TIMEOUT_MS), Arc::new(Semaphore::new(DEFAULT_DNS_MAX_CONCURRENT_LOOKUPS)));
     Self { shards, hasher: RandomState::new(), generation: Arc::new(AtomicU64::new(0)), ttl: cfg.ttl, lookup_timeout, semaphore, resolver, clock: None }
   }
-  pub fn new() -> Self {
-    Self::build(DnsCacheConfig::default(), None)
-  }
-  pub fn with_config(cfg: DnsCacheConfig) -> Self {
-    Self::build(cfg, None)
-  }
-  pub fn with_config_and_resolver(cfg: DnsCacheConfig, r: impl Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static) -> Self {
-    Self::build(cfg, Some(Arc::new(r)))
-  }
-  pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
-    (self.clock = Some(Arc::new(clock)), self).1
-  }
-  pub fn with_lookup_timeout(mut self, timeout: Duration) -> Self {
-    (self.lookup_timeout = timeout.max(Duration::from_millis(1)), self).1
-  }
-  pub fn with_max_concurrent_lookups(mut self, max: usize) -> Self {
-    (self.semaphore = Arc::new(Semaphore::new(max.max(1))), self).1
-  }
-  pub fn ttl(&self) -> Duration {
-    self.ttl
-  }
-  pub fn generation(&self) -> u64 {
-    self.generation.load(Ordering::Acquire)
-  }
-  pub fn len(&self) -> usize {
-    self.shards.iter().map(|s| s.lock().map_or(0, |g| g.cache.len())).sum()
-  }
-  pub fn is_empty(&self) -> bool {
-    self.shards.iter().all(|s| s.lock().is_ok_and(|g| g.cache.is_empty()))
-  }
-  #[doc(hidden)]
-  pub fn shard_index_for(&self, host: &str) -> usize {
-    (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1)
-  }
+  dns_accessors!(
+    get: [
+      ttl(&self) -> Duration : self.ttl,
+      generation(&self) -> u64 : self.generation.load(Ordering::Acquire),
+      len(&self) -> usize : self.shards.iter().map(|s| s.lock().map_or(0, |g| g.cache.len())).sum(),
+      is_empty(&self) -> bool : self.shards.iter().all(|s| s.lock().is_ok_and(|g| g.cache.is_empty())),
+      #[doc(hidden)] shard_index_for(&self, host: &str) -> usize : (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1)
+    ];
+    set: [
+      with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) => self.clock = Some(Arc::new(clock)),
+      with_lookup_timeout(mut self, timeout: Duration) => self.lookup_timeout = timeout.max(Duration::from_millis(1)),
+      with_max_concurrent_lookups(mut self, max: usize) => self.semaphore = Arc::new(Semaphore::new(max.max(1)))
+    ]
+  );
   pub fn clear(&self) {
     self.shards.iter().filter_map(|s| s.lock().ok()).for_each(|mut g| g.cache.clear());
     self.generation.fetch_add(1, Ordering::AcqRel);
-  }
-  pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {
-    self.resolve_url_with_loopback(url, false).await
-  }
-  pub async fn resolve_url_with_loopback(&self, url: &url::Url, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
-    self.resolve_and_validate(url.host_str().ok_or(SsrfError::InvalidUrl)?, url.port_or_known_default().ok_or(SsrfError::InvalidUrl)?, lb).await
-  }
-  pub async fn resolve_host_port_with_loopback(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
-    self.resolve_and_validate(host, port, lb).await
   }
   pub async fn resolve_and_validate(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
     let norm = normalize_hostname_cow(host);
@@ -157,11 +142,11 @@ impl SsrfDnsCache {
         if let Ok(mut g) = shards[sidx].lock() {
           g.in_flight.remove(key.as_ref());
           guard.3 = false;
-          result
-            .as_ref()
-            .ok()
-            .filter(|a| !a.iter().any(|&ip| is_blocked_ip(ip, lb)))
-            .map(|a| g.cache.insert(Arc::clone(&key), (Arc::clone(a), clock.as_ref().map_or_else(Instant::now, |c| c()) + ttl)));
+          if let Ok(a) = result.as_ref()
+            && !a.iter().any(|&ip| is_blocked_ip(ip, lb))
+          {
+            g.cache.insert(Arc::clone(&key), (Arc::clone(a), clock.as_ref().map_or_else(Instant::now, |c| c()) + ttl));
+          }
         }
         let _ = tx.send(Some(result));
       }));

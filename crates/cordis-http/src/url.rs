@@ -21,28 +21,45 @@ const SIMPLE_PATH_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !
 pub fn mime_type_for_path(path: &str) -> &'static str {
   let (b, len) = (path.as_bytes(), path.len());
   bail_if!(len < 3, "application/octet-stream");
-  let Some(dot) = (len.saturating_sub(6)..len).rev().find(|&i| matches!(b[i], b'.' | b'/' | b'\\')).filter(|&i| b[i] == b'.' && i > 0 && i + 2 <= len && !matches!(b[i - 1], b'/' | b'\\')) else {
-    return "application/octet-stream";
-  };
-  let ext = &b[dot + 1..];
-  let mut buf = [0u8; 5];
-  ext.iter().zip(&mut buf).for_each(|(&c, d)| *d = if c.is_ascii_alphabetic() { c | 0x20 } else { c });
-  match &buf[..ext.len()] {
-    b"js" | b"mjs" => "text/javascript; charset=utf-8",
-    b"md" | b"txt" | b"csv" | b"log" => "text/plain; charset=utf-8",
-    b"htm" | b"html" => "text/html; charset=utf-8",
-    b"css" => "text/css; charset=utf-8",
-    b"xml" => "application/xml; charset=utf-8",
-    b"json" => "application/json; charset=utf-8",
-    b"svg" => "image/svg+xml",
-    b"png" => "image/png",
-    b"jpg" | b"jpeg" => "image/jpeg",
-    b"gif" => "image/gif",
-    b"ico" => "image/x-icon",
-    b"webp" => "image/webp",
-    b"pdf" => "application/pdf",
-    b"wasm" => "application/wasm",
-    b"woff2" => "font/woff2",
+  let (mut i, min_dot, mut dot) = (len, len.saturating_sub(6), usize::MAX);
+  while i > min_dot {
+    i -= 1;
+    if b[i] == b'.' {
+      dot = i;
+      break;
+    }
+    bail_if!(matches!(b[i], b'/' | b'\\'), "application/octet-stream");
+  }
+  bail_if!(dot == usize::MAX || dot == 0 || dot + 2 > len || matches!(b[dot - 1], b'/' | b'\\'), "application/octet-stream");
+  match b[dot + 1..] {
+    [a, c] => match [a | 0x20, c | 0x20] {
+      [b'j', b's'] => "text/javascript; charset=utf-8",
+      [b'm', b'd'] => "text/plain; charset=utf-8",
+      _ => "application/octet-stream",
+    },
+    [a, c, d] => match [a | 0x20, c | 0x20, d | 0x20] {
+      [b'h', b't', b'm'] => "text/html; charset=utf-8",
+      [b'c', b's', b's'] => "text/css; charset=utf-8",
+      [b'm', b'j', b's'] => "text/javascript; charset=utf-8",
+      [b't', b'x', b't'] | [b'c', b's', b'v'] | [b'l', b'o', b'g'] => "text/plain; charset=utf-8",
+      [b'x', b'm', b'l'] => "application/xml; charset=utf-8",
+      [b's', b'v', b'g'] => "image/svg+xml",
+      [b'p', b'n', b'g'] => "image/png",
+      [b'j', b'p', b'g'] => "image/jpeg",
+      [b'g', b'i', b'f'] => "image/gif",
+      [b'i', b'c', b'o'] => "image/x-icon",
+      [b'p', b'd', b'f'] => "application/pdf",
+      _ => "application/octet-stream",
+    },
+    [a, c, d, e] => match u32::from_ne_bytes([a, c, d, e]) | 0x2020_2020 {
+      x if x == u32::from_ne_bytes(*b"html") => "text/html; charset=utf-8",
+      x if x == u32::from_ne_bytes(*b"json") => "application/json; charset=utf-8",
+      x if x == u32::from_ne_bytes(*b"jpeg") => "image/jpeg",
+      x if x == u32::from_ne_bytes(*b"webp") => "image/webp",
+      x if x == u32::from_ne_bytes(*b"wasm") => "application/wasm",
+      _ => "application/octet-stream",
+    },
+    [a, c, d, e, b'2'] if (u32::from_ne_bytes([a, c, d, e]) | 0x2020_2020) == u32::from_ne_bytes(*b"woff") => "font/woff2",
     _ => "application/octet-stream",
   }
 }
@@ -123,9 +140,9 @@ pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(St
     (false, Some(b)) => Url::parse(raw).or_else(|_| join_fast(b, raw))?,
     (_, None) => Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid URL '{raw}': {e}")))?,
   };
-  (!params.is_empty()).then(|| {
+  if !params.is_empty() {
     url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-  });
+  }
   Ok(url)
 }
 #[inline]
@@ -133,7 +150,7 @@ fn try_fast_sanitize_http_url(raw: &str, first_at: usize) -> Option<String> {
   let (prefix_len, default_port) = if raw.starts_with("https://") {
     (8, 443u16)
   } else if raw.starts_with("http://") {
-    (7, 80u16)
+    (7, 80)
   } else {
     return None;
   };
@@ -148,11 +165,10 @@ fn try_fast_sanitize_http_url(raw: &str, first_at: usize) -> Option<String> {
   let (host, port) = memchr::memchr(b':', hostport).map_or((hostport, None), |c| (&hostport[..c], Some(&hostport[c + 1..])));
   bail_if!(host.is_empty() || host[0].is_ascii_digit() || !host.iter().all(|&b| LOWER_HOST_BYTE[b as usize]), None);
   bail_if!(port.is_some_and(|p| p.first() == Some(&b'0') || parse_port_bytes(p).is_none_or(|v| v == 0 || v == default_port)), None);
-  let (mut in_path, mut prev) = (true, 0u8);
-  for &b in &rest[auth_end..] {
-    bail_if!(!SAFE_URL_BYTE[b as usize] || (in_path && b == b'.' && matches!(prev, b'/' | b'.')), None);
-    in_path.then(|| (in_path, prev) = (!matches!(b, b'?' | b'#'), b));
-  }
+  let tail = &rest[auth_end..];
+  bail_if!(!tail.iter().all(|&b| SAFE_URL_BYTE[b as usize]), None);
+  let path = &tail[..memchr::memchr2(b'?', b'#', tail).unwrap_or(tail.len())];
+  bail_if!(memchr::memchr_iter(b'.', path).any(|i| i > 0 && matches!(path[i - 1], b'/' | b'.')), None);
   let mut out = String::with_capacity(raw.len() - at - 1);
   (out.push_str(&raw[..prefix_len]), out.push_str(&raw[prefix_len + at + 1..]), Some(out)).2
 }

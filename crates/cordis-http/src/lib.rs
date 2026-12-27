@@ -21,6 +21,13 @@ macro_rules! bail_if {
 }
 macro_rules! option_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })* }; }
 macro_rules! value_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = v; self })* }; }
+macro_rules! default_new {
+  () => {
+    pub fn new() -> Self {
+      Self::default()
+    }
+  };
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn select_either<A, B>(a: impl std::future::Future<Output = A>, b: impl std::future::Future<Output = B>) -> Result<A, B> {
   futures_util::pin_mut!(a, b);
@@ -150,8 +157,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     let header_op = SchemaType::union([SchemaType::object().required_field("Set", s()).build(), SchemaType::object().required_field("Append", s()).build(), SchemaType::one_of(["Omit"])]);
     let headers = SchemaType::object().required_field("ops", SchemaType::array(SchemaType::tuple([s(), header_op]).closed().build()).build()).build();
     let proxy = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].into_iter().fold(SchemaType::object(), |b, k| b.field(k, s().optional(), false)).build();
-    let mut b = SchemaType::object();
-    for (k, ty, desc) in [
+    let b = [
       ("base_url", s().optional(), Some("Default base URL for outbound requests")),
       ("headers", headers, Some("Default request headers")),
       ("timeout", u0().optional(), Some("Total request timeout in milliseconds")),
@@ -164,9 +170,9 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("https_only", SchemaType::Boolean.optional(), Some("Require HTTPS scheme for all outbound requests")),
       ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), Some("Static hostname-to-SocketAddr DNS overrides")),
       ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
-    ] {
-      b = desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d));
-    }
+    ]
+    .into_iter()
+    .fold(SchemaType::object(), |b, (k, ty, desc)| desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d)));
     let b = ["auto_decompress", "keep_alive"].into_iter().fold(b, |b, k| b.field(k, SchemaType::Boolean.optional(), false));
     ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_decompression_ratio", "pool_idle_timeout", "pool_max_idle_per_host"]
       .into_iter()
