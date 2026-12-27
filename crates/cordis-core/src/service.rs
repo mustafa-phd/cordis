@@ -5,7 +5,6 @@ use crate::{
   utils::{
     AnyArc, CachePadded, CoreError, EffectLabel, FastMap, RealmMap, SingleOrMap, hash_seed, hash_str_const,
     lock::{lock, read, write},
-    pack_short_name,
   },
 };
 use arc_swap::ArcSwap;
@@ -53,7 +52,7 @@ pub trait Service: Any + Send + Sync + 'static {
     let target = caller.unwrap_or(use_site);
     let leading = (!target.is_root())
       .then(|| {
-        let (f, _) = check_admission_hashed(target, Self::NAME, const { hash_str_const(Self::NAME) }, const { pack_short_name(Self::NAME) })?;
+        let (f, _) = check_admission_hashed(target, Self::NAME, const { hash_str_const(Self::NAME) })?;
         let f = f?;
         let d = read(&f.inner.data);
         (!d.provisions.contains(Self::NAME, target.realm_id(Self::NAME))).then(|| d.inject.get_metadata::<Self::Metadata>(Self::NAME))?
@@ -512,7 +511,7 @@ impl ServiceRegistryInner {
     self.notify_service_change_with_deps(ctx, name, realm, None, Vec::new())
   }
   fn checked_resolve<T: Any + Send + Sync + 'static, R>(&self, ctx: &Context, name: &str, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, &T) -> R) -> Result<R, CoreError> {
-    self.resolve_slot_hashed(ctx, name, hash_str_const(name), (!ctx.is_root()).then(|| pack_short_name(name)).flatten(), typed, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
+    self.resolve_slot_hashed(ctx, name, hash_str_const(name), typed, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
   }
   #[inline(always)]
   fn checked_resolve_typed<S: Service, R>(&self, ctx: &Context, f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> {
@@ -528,7 +527,7 @@ impl ServiceRegistryInner {
   }
   #[cold]
   fn checked_resolve_typed_slow<S: Service, R>(&self, ctx: &Context, f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> {
-    self.resolve_slot_hashed(ctx, S::NAME, const { hash_str_const(S::NAME) }, const { pack_short_name(S::NAME) }, Some(TypeId::of::<S>()), |val, chk| Self::check_and_apply(ctx, S::NAME, val, chk, f))
+    self.resolve_slot_hashed(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), |val, chk| Self::check_and_apply(ctx, S::NAME, val, chk, f))
   }
   #[inline(always)]
   fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
@@ -1000,9 +999,7 @@ impl ServiceRegistryInner {
     )
   }
   #[inline]
-  fn resolve_slot_hashed<R>(
-    &self, ctx: &Context, name: &str, name_hash: u64, packed: Option<(u8, [u64; 3])>, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>,
-  ) -> Result<R, CoreError> {
+  fn resolve_slot_hashed<R>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<R, CoreError> {
     let iso_id = ctx.isolate_id();
     if ctx.is_root() {
       if iso_id == 0 && typed.is_none() {
@@ -1013,7 +1010,7 @@ impl ServiceRegistryInner {
       return self.with_slot_and_cache(ctx, SlotLookup { name, name_hash, typed, realm, iso_id, adm_cache: (0, 0, 0, false) }, f)?.ok_or_else(|| CoreError::NotProvided(name.to_owned()));
     }
     let ((realm, iso_ver), (struct_ep, svc_ep)) = (ctx.realm_and_version(name), ctx.inner.root.adm_epochs(name_hash));
-    let adm = resolve_admission_hashed(ctx, name, name_hash, packed, realm, iso_ver);
+    let adm = resolve_admission_hashed(ctx, name, name_hash, realm, iso_ver);
     let (af, opt) = adm.as_ref(ctx.fiber()).ok_or_else(|| CoreError::NotInjected(name.to_owned()))?;
     if af.is_some_and(|f_adm| !opt && !f_adm.is_active_or_unloading()) {
       return Err(CoreError::InactiveContext(name.to_owned()));

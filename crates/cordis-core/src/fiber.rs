@@ -2,7 +2,7 @@ use crate::{
   component::{ComponentExecutor, ComponentRuntime},
   context::{Context, RootState},
   events::{AsyncNext, EventBus, HookEntry, run_cascade},
-  reflect::{FastAdmSlot, FiberAdmCache, Inject, RealmId},
+  reflect::{FiberAdmCache, Inject, RealmId},
   service::{ServiceBinding, ServiceRegistryInner},
   utils::{
     AbortInner, AbortSignal, AnyArc, CoreError, Deadline, DropGuard, EffectLabel, FastSet, IdPath, RealmMap, catch_async_call, catch_async_res, catch_sync,
@@ -592,7 +592,6 @@ pub(super) struct FiberInner {
   tasks_notify: Notify,
   settle_notify: Notify,
   pub(super) data: RwLock<FiberData>,
-  pub(super) fast_adm: FastAdmSlot,
   pub(super) adm_cache: ArcSwapOption<FiberAdmCache>,
 }
 impl FiberInner {
@@ -637,7 +636,6 @@ impl Fiber {
         tasks_notify: Notify::new(),
         settle_notify: Notify::new(),
         data: RwLock::new(data),
-        fast_adm: FastAdmSlot::new(),
         adm_cache: ArcSwapOption::empty(),
       }),
     }

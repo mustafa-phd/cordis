@@ -144,34 +144,12 @@ impl Inject {
 impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |n| Self::empty().with_name(n); Vec<String> => Inject: |n| Self::from_names(n); Vec<&str> => Inject: |n| Self::from_names(n); &[&str] => Inject: |n| Self::from_names(n.iter().copied()); }
 
 const ADM_CACHE_CAP: usize = 512;
-const FAST_ADM_ISO_LIMIT: u64 = 1u64 << 56;
-const FAST_ADM_KEY_MASK: u64 = (1u64 << 61) - 1;
 
 #[derive(Clone, Copy)]
 pub(super) enum AdmHit {
   Denied,
   None(bool),
   SelfFiber(bool),
-}
-impl AdmHit {
-  #[inline]
-  const fn encode_meta(self, len: u8, iso_ver: u64) -> u64 {
-    let (kind, opt) = match self {
-      Self::Denied => (0u64, 0u64),
-      Self::None(o) => (1, o as u64),
-      Self::SelfFiber(o) => (2, o as u64),
-    };
-    iso_ver | ((len as u64) << 56) | (kind << 61) | (opt << 63)
-  }
-  #[inline]
-  const fn decode_meta(meta: u64) -> Self {
-    let opt = (meta >> 63) != 0;
-    match (meta >> 61) & 3 {
-      1 => Self::None(opt),
-      2 => Self::SelfFiber(opt),
-      _ => Self::Denied,
-    }
-  }
 }
 
 #[derive(Clone)]
@@ -214,49 +192,6 @@ pub(super) fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(Str
   provide.iter().map(|n| (n.clone(), ctx.realm_id(n))).collect()
 }
 
-#[repr(align(64))]
-pub(super) struct FastAdmSlot {
-  seq: AtomicU64,
-  struct_ep: AtomicU64,
-  svc_ep: AtomicU64,
-  realm: AtomicU64,
-  iso_meta: AtomicU64,
-  w: [AtomicU64; 3],
-}
-impl FastAdmSlot {
-  pub(super) const fn new() -> Self {
-    Self { seq: AtomicU64::new(0), struct_ep: AtomicU64::new(0), svc_ep: AtomicU64::new(0), realm: AtomicU64::new(0), iso_meta: AtomicU64::new(0), w: [const { AtomicU64::new(0) }; 3] }
-  }
-  #[inline]
-  fn try_get(&self, struct_ep: u64, svc_ep: u64, packed: (u8, [u64; 3]), realm: RealmId, iso_ver: u64) -> Option<AdmHit> {
-    let s1 = (iso_ver < FAST_ADM_ISO_LIMIT).then(|| self.seq.load(Ordering::Acquire)).filter(|&s| s != 0 && (s & 1) == 0)?;
-    let im = self.iso_meta.load(Ordering::Relaxed);
-    let ok = self.struct_ep.load(Ordering::Relaxed) == struct_ep
-      && self.svc_ep.load(Ordering::Relaxed) == svc_ep
-      && self.realm.load(Ordering::Relaxed) == realm.raw()
-      && (im & FAST_ADM_KEY_MASK) == (iso_ver | ((packed.0 as u64) << 56))
-      && self.w.iter().zip(packed.1).all(|(a, v)| a.load(Ordering::Relaxed) == v);
-    if !ok {
-      return None;
-    }
-    std::sync::atomic::fence(Ordering::Acquire);
-    (self.seq.load(Ordering::Relaxed) == s1).then(|| AdmHit::decode_meta(im))
-  }
-  fn store(&self, struct_ep: u64, svc_ep: u64, packed: (u8, [u64; 3]), realm: RealmId, iso_ver: u64, hit: AdmHit) {
-    let s = self.seq.load(Ordering::Relaxed);
-    if iso_ver >= FAST_ADM_ISO_LIMIT || (s & 1) != 0 || self.seq.compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed).is_err() {
-      return;
-    }
-    std::sync::atomic::fence(Ordering::Release);
-    self.struct_ep.store(struct_ep, Ordering::Relaxed);
-    self.svc_ep.store(svc_ep, Ordering::Relaxed);
-    self.realm.store(realm.raw(), Ordering::Relaxed);
-    self.iso_meta.store(hit.encode_meta(packed.0, iso_ver), Ordering::Relaxed);
-    self.w.iter().zip(packed.1).for_each(|(slot, val)| slot.store(val, Ordering::Relaxed));
-    self.seq.store(s.wrapping_add(2), Ordering::Release);
-  }
-}
-
 pub(super) enum AdmResolution {
   Hit(AdmHit),
   Ancestor(Fiber, bool),
@@ -280,25 +215,18 @@ impl AdmResolution {
 }
 
 #[inline]
-pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64, packed: Option<(u8, [u64; 3])>, realm: RealmId, iso_ver: u64) -> AdmResolution {
+pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64, realm: RealmId, iso_ver: u64) -> AdmResolution {
   if ctx.is_root() {
     return AdmResolution::Hit(AdmHit::None(false));
   }
   let (fiber, (struct_ep, svc_ep)) = (ctx.fiber(), ctx.inner.root.adm_epochs(name_hash));
-  if let Some(hit) = packed.and_then(|p| fiber.inner.fast_adm.try_get(struct_ep, svc_ep, p, realm, iso_ver)) {
-    return AdmResolution::Hit(hit);
-  }
-  resolve_admission_slow(ctx, fiber, name, packed, realm, iso_ver, struct_ep, svc_ep)
-}
-#[cold]
-#[allow(clippy::too_many_arguments)]
-fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, packed: Option<(u8, [u64; 3])>, realm: RealmId, iso_ver: u64, struct_ep: u64, svc_ep: u64) -> AdmResolution {
   if let Some(hit) = fiber.inner.adm_cache.load().as_ref().and_then(|c| c.get(struct_ep, svc_ep, name, realm, iso_ver)).and_then(AdmCached::to_resolution) {
-    if let (Some(p), AdmResolution::Hit(fast)) = (packed, &hit) {
-      fiber.inner.fast_adm.store(struct_ep, svc_ep, p, realm, iso_ver, *fast);
-    }
     return hit;
   }
+  resolve_admission_slow(ctx, fiber, name, realm, iso_ver, struct_ep, svc_ep)
+}
+#[cold]
+fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, realm: RealmId, iso_ver: u64, struct_ep: u64, svc_ep: u64) -> AdmResolution {
   let (prefix, mut cur, mut res) = (name.split_once('.').map(|(p, _)| p), Some(ctx), AdmResolution::Hit(AdmHit::Denied));
   while let Some(cur_ctx) = cur.filter(|c| c.realm_and_version(name).1 == iso_ver) {
     let f = cur_ctx.fiber();
@@ -317,12 +245,7 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, packed: Opti
     cur = (!f.is_root() && check_inject).then(|| f.inner.parent.as_ref()).flatten();
   }
   let stored = match &res {
-    AdmResolution::Hit(h) => {
-      if let Some(p) = packed {
-        fiber.inner.fast_adm.store(struct_ep, svc_ep, p, realm, iso_ver, *h);
-      }
-      AdmCached::Hit(*h)
-    }
+    AdmResolution::Hit(h) => AdmCached::Hit(*h),
     AdmResolution::Ancestor(af, opt) => AdmCached::Ancestor(Arc::downgrade(&af.inner), *opt),
   };
   fiber.inner.adm_cache.rcu(|cur| {
@@ -336,7 +259,7 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, packed: Opti
   res
 }
 #[inline]
-pub(super) fn check_admission_hashed(ctx: &Context, name: &str, name_hash: u64, packed: Option<(u8, [u64; 3])>) -> Option<(Option<Fiber>, bool)> {
+pub(super) fn check_admission_hashed(ctx: &Context, name: &str, name_hash: u64) -> Option<(Option<Fiber>, bool)> {
   let (realm, iso_ver) = ctx.realm_and_version(name);
-  resolve_admission_hashed(ctx, name, name_hash, packed, realm, iso_ver).as_ref(ctx.fiber()).map(|(af, opt)| (af.cloned(), opt))
+  resolve_admission_hashed(ctx, name, name_hash, realm, iso_ver).as_ref(ctx.fiber()).map(|(af, opt)| (af.cloned(), opt))
 }

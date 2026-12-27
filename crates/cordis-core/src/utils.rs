@@ -724,20 +724,6 @@ pub(super) const fn hash_str_const(s: &str) -> u64 {
   hash_mix(h, b.len() as u64)
 }
 
-#[inline]
-pub(super) const fn pack_short_name(s: &str) -> Option<(u8, [u64; 3])> {
-  let b = s.as_bytes();
-  if b.len() > 24 {
-    return None;
-  }
-  let (mut words, mut i) = ([0u64; 3], 0);
-  while i < b.len() {
-    words[i >> 3] |= (b[i] as u64) << ((i & 7) << 3);
-    i += 1;
-  }
-  Some((b.len() as u8, words))
-}
-
 pub(super) type EffectLabel = InlineStr;
 
 #[derive(Clone)]
