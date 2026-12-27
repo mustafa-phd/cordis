@@ -244,6 +244,38 @@ pub trait WalkBackend {
   fn resolve_symlink(&mut self, path: &Self::Path, sym_url: &Url) -> impl Future<Output = FsResult<Option<WalkSymTarget<Self::Path>>>>;
 }
 
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+pub trait SyncWalkBackend {
+  type Path: Default;
+  fn join_path(parent: &Self::Path, name: &str) -> Self::Path;
+  fn init(&mut self, root_url: &Url, follow_symlinks: bool, same_fs: bool) -> FsResult<Option<WalkInit<Self::Path>>>;
+  fn read_dir(&mut self, dir: &Self::Path, dir_url: &Url) -> FsResult<Option<Vec<DirEntry>>>;
+  fn stat_opt(&self, path: &Self::Path, url: &Url) -> FsResult<Option<Stats>>;
+  fn resolve_symlink(&mut self, path: &Self::Path, sym_url: &Url) -> FsResult<Option<WalkSymTarget<Self::Path>>>;
+}
+
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+struct SyncWalkAdapter<'a, B>(&'a mut B);
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+impl<B: SyncWalkBackend> WalkBackend for SyncWalkAdapter<'_, B> {
+  type Path = B::Path;
+  fn join_path(parent: &Self::Path, name: &str) -> Self::Path {
+    B::join_path(parent, name)
+  }
+  fn init(&mut self, root_url: &Url, follow_symlinks: bool, same_fs: bool) -> impl Future<Output = FsResult<Option<WalkInit<Self::Path>>>> {
+    std::future::ready(self.0.init(root_url, follow_symlinks, same_fs))
+  }
+  fn read_dir(&mut self, dir: &Self::Path, dir_url: &Url) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+    std::future::ready(self.0.read_dir(dir, dir_url))
+  }
+  fn stat_opt(&self, path: &Self::Path, url: &Url) -> impl Future<Output = FsResult<Option<Stats>>> {
+    std::future::ready(self.0.stat_opt(path, url))
+  }
+  fn resolve_symlink(&mut self, path: &Self::Path, sym_url: &Url) -> impl Future<Output = FsResult<Option<WalkSymTarget<Self::Path>>>> {
+    std::future::ready(self.0.resolve_symlink(path, sym_url))
+  }
+}
+
 pub struct WalkDriver<P: Default> {
   root_url: Url,
   core: WalkCore<(P, Url)>,
@@ -376,12 +408,13 @@ impl<P: Default> WalkDriver<P> {
   }
   #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
   #[inline]
-  pub fn next_entry_sync<B: WalkBackend<Path = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
+  pub fn next_entry_sync<B: SyncWalkBackend<Path = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
     use std::{
       pin::pin,
       task::{Context, Poll, Waker},
     };
-    let fut = pin!(self.next_entry(backend));
+    let mut adapter = SyncWalkAdapter(backend);
+    let fut = pin!(self.next_entry(&mut adapter));
     let mut cx = Context::from_waker(Waker::noop());
     match fut.poll(&mut cx) {
       Poll::Ready(res) => res,

@@ -8,47 +8,111 @@ use std::{
   collections::{BTreeMap, HashMap},
   fmt,
 };
-pub_structs! {
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default)]
-  pub struct EnvConfig { populate: bool, mode: Option<String>, env_dir: Option<String>, env_file_path: Vec<String>, env_prefix: Vec<String> }
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default)]
-  pub struct LoadedEnv { env: EnvMap, file_keys: Vec<String>, diagnostics: Vec<EnvParseDiagnostic>, sources: BTreeMap<String, EnvValueSource> }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(default)]
-  pub struct EnvLoadOptions { mode: Option<String>, env_files: Vec<String>, no_env: bool, env_prefix: Option<String> }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct EnvParseDiagnostic { file: Option<String>, line: usize, kind: EnvParseDiagnosticKind, message: String }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ParsedEnvEntry { key: String, value: String, line: usize }
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ParsedDotenv { entries: Vec<ParsedEnvEntry>, diagnostics: Vec<EnvParseDiagnostic> }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvConfig {
+  pub populate: bool,
+  pub mode: Option<String>,
+  pub env_dir: Option<String>,
+  pub env_file_path: Vec<String>,
+  pub env_prefix: Vec<String>,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoadedEnv {
+  pub env: EnvMap,
+  pub file_keys: Vec<String>,
+  pub diagnostics: Vec<EnvParseDiagnostic>,
+  pub sources: BTreeMap<String, EnvValueSource>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvLoadOptions {
+  pub mode: Option<String>,
+  pub env_files: Vec<String>,
+  pub no_env: bool,
+  pub env_prefix: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvParseDiagnostic {
+  pub file: Option<String>,
+  pub line: usize,
+  pub kind: EnvParseDiagnosticKind,
+  pub message: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedEnvEntry {
+  pub key: String,
+  pub value: String,
+  pub line: usize,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedDotenv {
+  pub entries: Vec<ParsedEnvEntry>,
+  pub diagnostics: Vec<EnvParseDiagnostic>,
+}
+
 #[cfg(feature = "runtime")]
-pub_structs! {
-  #[derive(Debug, Clone, PartialEq)] pub struct CliEnvResult { loaded: LoadedEnv, disabled: bool, mode: String }
+#[derive(Debug, Clone, PartialEq)]
+pub struct CliEnvResult {
+  pub loaded: LoadedEnv,
+  pub disabled: bool,
+  pub mode: String,
 }
-consts! { pub DEFAULT_MAX_ENV_FILE_BYTES: usize = 1024 * 1024; pub DEFAULT_ENV_PREFIX: &str = "CORDIS"; }
-fns! {
-  pub trait ExpandHooks {
-    fn max_depth(&self) -> usize;
-    fn max_bytes(&self) -> Option<usize> { None }
-    fn escape_backslash_dollar(&self) -> bool { false }
-    fn escape_double_dollar_brace(&self) -> bool { false }
-    fn expand_unbraced(&self) -> bool { false }
-    fn on_depth_exceeded(&mut self);
-    fn resolve_braced(&mut self, expr: &str, out: &mut String, depth: usize) -> Option<bool>;
-    fn resolve_unbraced(&mut self, _name: &str, _out: &mut String, _depth: usize) -> bool { false }
+
+pub const DEFAULT_MAX_ENV_FILE_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_ENV_PREFIX: &str = "CORDIS";
+
+pub trait ExpandHooks {
+  fn max_depth(&self) -> usize;
+  fn max_bytes(&self) -> Option<usize> {
+    None
   }
-  pub trait FileReader { fn read_to_string(&self, path: &str) -> Result<String, EnvError>; }
-  impl EnvMap {
-    pub fn new(values: BTreeMap<String, String>) -> Self { Self { values } }
-    pub fn get(&self, key: &str) -> Option<&str> { self.values.get(key).map(String::as_str) }
-    pub fn is_empty(&self) -> bool { self.values.is_empty() }
-    pub fn as_map(&self) -> &BTreeMap<String, String> { &self.values }
+  fn escape_backslash_dollar(&self) -> bool {
+    false
   }
-  impl fmt::Debug for EnvMap { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_map().entries(self.values.iter().map(|(k, v)| (k, if is_sensitive_key(k) { "[REDACTED]" } else { v.as_str() }))).finish() } }
-  fn effective_mode_str<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>) -> &'a str { mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| process_env.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development") }
-  pub fn extract_process_env(loaded: &LoadedEnv) -> BTreeMap<String, String> { loaded.env.as_map().iter().filter(|(k, _)| loaded.sources.get(*k) == Some(&EnvValueSource::ProcessEnv)).map(|(k, v)| (k.clone(), v.clone())).collect() }
+  fn escape_double_dollar_brace(&self) -> bool {
+    false
+  }
+  fn expand_unbraced(&self) -> bool {
+    false
+  }
+  fn on_depth_exceeded(&mut self);
+  fn resolve_braced(&mut self, expr: &str, out: &mut String, depth: usize) -> Option<bool>;
+  fn resolve_unbraced(&mut self, _name: &str, _out: &mut String, _depth: usize) -> bool {
+    false
+  }
 }
+pub trait FileReader {
+  fn read_to_string(&self, path: &str) -> Result<String, EnvError>;
+}
+impl EnvMap {
+  pub fn new(values: BTreeMap<String, String>) -> Self {
+    Self { values }
+  }
+  pub fn get(&self, key: &str) -> Option<&str> {
+    self.values.get(key).map(String::as_str)
+  }
+  pub fn is_empty(&self) -> bool {
+    self.values.is_empty()
+  }
+  pub fn as_map(&self) -> &BTreeMap<String, String> {
+    &self.values
+  }
+}
+impl fmt::Debug for EnvMap {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_map().entries(self.values.iter().map(|(k, v)| (k, if is_sensitive_key(k) { "[REDACTED]" } else { v.as_str() }))).finish()
+  }
+}
+fn effective_mode_str<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>) -> &'a str {
+  mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| process_env.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development")
+}
+pub fn extract_process_env(loaded: &LoadedEnv) -> BTreeMap<String, String> {
+  loaded.env.as_map().iter().filter(|(k, _)| loaded.sources.get(*k) == Some(&EnvValueSource::ProcessEnv)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 pub fn push_str_capped(out: &mut String, s: &str, max_bytes: Option<usize>) -> bool {
   let Some(cap) = max_bytes else {
     out.push_str(s);
@@ -156,11 +220,26 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
   }
   flush(out, lit, b.len())
 }
-pub_enums! {
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum EnvValueSource { File { file: String, line: usize }, ProcessEnv }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum EnvError { NotFound(String), PermissionDenied(String), Io(String), Config(String) }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum EnvParseDiagnosticKind { MissingSeparator, InvalidKey, UnclosedQuote }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvValueSource {
+  File { file: String, line: usize },
+  ProcessEnv,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvError {
+  NotFound(String),
+  PermissionDenied(String),
+  Io(String),
+  Config(String),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvParseDiagnosticKind {
+  MissingSeparator,
+  InvalidKey,
+  UnclosedQuote,
+}
+
 impl_default! { EnvLoadOptions => Self { mode: None, env_files: Vec::new(), no_env: false, env_prefix: Some(DEFAULT_ENV_PREFIX.into()) }; }
 impl_err!(EnvError, |s, f| {
   let (lbl, m) = match s {
@@ -171,7 +250,10 @@ impl_err!(EnvError, |s, f| {
   };
   write!(f, "{lbl}: {m}")
 });
-priv_structs! { #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct EnvMap { values: BTreeMap<String, String> } }
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvMap {
+  values: BTreeMap<String, String>,
+}
 pub fn is_sensitive_key(key: &str) -> bool {
   #[inline]
   fn rest_ci(hay: &[u8], needle: &[u8]) -> bool {
@@ -435,12 +517,20 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
 pub fn parse_dotenv(src: &str) -> Vec<(String, String)> {
   parse_dotenv_with_diagnostics(src, None).entries.into_iter().map(|e| (e.key, e.value)).collect()
 }
-priv_structs! {
-  struct EnvExpander<'a> {
-    proc_map: FxHashMap<&'a str, &'a str>, raw: FxHashMap<&'a str, &'a str>, memo_idx: FxHashMap<&'a str, usize>, memo_vals: Vec<(&'a str, String)>,
-    active: Vec<&'a str>, rem_steps: usize, total_rem_steps: usize, total_bytes: usize, cap: usize, tainted: bool,
-  }
+
+struct EnvExpander<'a> {
+  proc_map: FxHashMap<&'a str, &'a str>,
+  raw: FxHashMap<&'a str, &'a str>,
+  memo_idx: FxHashMap<&'a str, usize>,
+  memo_vals: Vec<(&'a str, String)>,
+  active: Vec<&'a str>,
+  rem_steps: usize,
+  total_rem_steps: usize,
+  total_bytes: usize,
+  cap: usize,
+  tainted: bool,
 }
+
 impl<'a> EnvExpander<'a> {
   fn value_cap(&self) -> usize {
     MAX_EXPANDED_VALUE_BYTES.min(MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes))
@@ -517,14 +607,26 @@ impl<'a> EnvExpander<'a> {
   }
 }
 impl ExpandHooks for EnvExpander<'_> {
-  fns! {
-    fn max_depth(&self) -> usize { MAX_EXPANSION_DEPTH }
-    fn max_bytes(&self) -> Option<usize> { Some(self.cap) }
-    fn escape_backslash_dollar(&self) -> bool { true }
-    fn expand_unbraced(&self) -> bool { true }
-    fn on_depth_exceeded(&mut self) { self.tainted = true; }
-    fn resolve_unbraced(&mut self, name: &str, out: &mut String, depth: usize) -> bool { let max_b = self.max_bytes(); self.lookup_ref(name, depth).is_some_and(|v| push_str_capped(out, &v, max_b)) }
+  fn max_depth(&self) -> usize {
+    MAX_EXPANSION_DEPTH
   }
+  fn max_bytes(&self) -> Option<usize> {
+    Some(self.cap)
+  }
+  fn escape_backslash_dollar(&self) -> bool {
+    true
+  }
+  fn expand_unbraced(&self) -> bool {
+    true
+  }
+  fn on_depth_exceeded(&mut self) {
+    self.tainted = true;
+  }
+  fn resolve_unbraced(&mut self, name: &str, out: &mut String, depth: usize) -> bool {
+    let max_b = self.max_bytes();
+    self.lookup_ref(name, depth).is_some_and(|v| push_str_capped(out, &v, max_b))
+  }
+
   fn resolve_braced(&mut self, expr: &str, out: &mut String, depth: usize) -> Option<bool> {
     let b = expr.as_bytes();
     let (mut op, mut scan) = (None, 0);
@@ -619,15 +721,39 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod rt_fs {
   use super::*;
-  priv_structs! { #[derive(Debug, Clone)] pub struct FsFileReader { base_dir: std::path::PathBuf, anchor: Option<std::sync::Arc<CapDir>> } }
-  fns! {
-    impl FsFileReader { pub fn new(base_dir: impl Into<std::path::PathBuf>) -> Self { let base_dir = base_dir.into(); let anchor = open_dir_leaf_nofollow(&base_dir).ok().map(std::sync::Arc::new); Self { base_dir, anchor } } }
-    pub fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path::Path, max_bytes: usize) -> Result<String, EnvError> { read_bounded_string_display(target, display_path, max_bytes).map_err(|e| map_env_io(e, display_path)) }
-    pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String { effective_mode_str(opts.mode.as_deref(), penv).to_string() }
-    pub fn resolve_base_process_env(process_env: Option<&BTreeMap<String, String>>, cli_env: Option<&CliEnvResult>) -> BTreeMap<String, String> { process_env.cloned().or_else(|| cli_env.map(|e| extract_process_env(&e.loaded))).unwrap_or_else(|| std::env::vars().collect()) }
-    fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig { EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() } }
-    impl FileReader for ExplicitCliEnvReader { fn read_to_string(&self, path: &str) -> Result<String, EnvError> { ensure(!path.as_bytes().contains(&0), || EnvError::Config(format!("{path}: path contains NUL byte")))?; let full = cordis_fs::resolve_relative_path(&self.0, path); read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES) } }
+  #[derive(Debug, Clone)]
+  pub struct FsFileReader {
+    base_dir: std::path::PathBuf,
+    anchor: Option<std::sync::Arc<CapDir>>,
   }
+
+  impl FsFileReader {
+    pub fn new(base_dir: impl Into<std::path::PathBuf>) -> Self {
+      let base_dir = base_dir.into();
+      let anchor = open_dir_leaf_nofollow(&base_dir).ok().map(std::sync::Arc::new);
+      Self { base_dir, anchor }
+    }
+  }
+  pub fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path::Path, max_bytes: usize) -> Result<String, EnvError> {
+    read_bounded_string_display(target, display_path, max_bytes).map_err(|e| map_env_io(e, display_path))
+  }
+  pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
+    effective_mode_str(opts.mode.as_deref(), penv).to_string()
+  }
+  pub fn resolve_base_process_env(process_env: Option<&BTreeMap<String, String>>, cli_env: Option<&CliEnvResult>) -> BTreeMap<String, String> {
+    process_env.cloned().or_else(|| cli_env.map(|e| extract_process_env(&e.loaded))).unwrap_or_else(|| std::env::vars().collect())
+  }
+  fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
+    EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() }
+  }
+  impl FileReader for ExplicitCliEnvReader {
+    fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
+      ensure(!path.as_bytes().contains(&0), || EnvError::Config(format!("{path}: path contains NUL byte")))?;
+      let full = cordis_fs::resolve_relative_path(&self.0, path);
+      read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES)
+    }
+  }
+
   fn map_env_io(e: std::io::Error, p: &std::path::Path) -> EnvError {
     let d = p.display();
     match e.kind() {
@@ -742,9 +868,13 @@ mod rt_common {
       })
       .collect()
   }
-  fns! {
-    pub fn format_env_parse_warning(d: &EnvParseDiagnostic) -> String { let loc = d.file.as_deref().map_or_else(|| format!("at line {}", d.line), |f| format!("in {f}:{}", d.line)); format!("cordis warning: .env parse issue {loc} ({}): {}", d.kind, d.message) }
-    pub fn report_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) { diagnostics.iter().for_each(|d| eprintln!("{}", format_env_parse_warning(d))); }
+
+  pub fn format_env_parse_warning(d: &EnvParseDiagnostic) -> String {
+    let loc = d.file.as_deref().map_or_else(|| format!("at line {}", d.line), |f| format!("in {f}:{}", d.line));
+    format!("cordis warning: .env parse issue {loc} ({}): {}", d.kind, d.message)
+  }
+  pub fn report_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) {
+    diagnostics.iter().for_each(|d| eprintln!("{}", format_env_parse_warning(d)));
   }
 }
 #[cfg(feature = "runtime")]

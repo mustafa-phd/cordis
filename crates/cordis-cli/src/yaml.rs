@@ -11,29 +11,66 @@ use cordis_spec::{ConfigObject, value::ConfigValue};
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::HashMap, fmt::Write as _};
-pub_structs! {
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct YamlError { message: String, line: usize, column: usize, filename: Option<String> }
-  #[derive(Debug, Clone, PartialEq)]
-  pub struct ParsedDocument { value: ConfigValue, errors: Vec<YamlError>, root_pos: Option<(usize, usize)> }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct InvalidModeError { mode: String, reason: String }
-  #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-  pub struct PatchOptions { id: Option<String>, insert: Option<Vec<ConfigValue>>, name: Option<String>, overrides: HashMap<String, ConfigValue> }
-  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-  pub struct PatchResult { data: Vec<ConfigValue>, warnings: Vec<DiagnosticWarning> }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YamlError {
+  pub message: String,
+  pub line: usize,
+  pub column: usize,
+  pub filename: Option<String>,
 }
-fns! {
-  impl YamlError {
-    pub fn new(message: impl Into<String>, line: usize, column: usize) -> Self { Self { message: message.into(), line, column, filename: None } }
-    fn at(message: impl Into<String>, span: Span) -> Self { Self::new(message, span.start.line(), span.start.col() + 1) }
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedDocument {
+  pub value: ConfigValue,
+  pub errors: Vec<YamlError>,
+  pub root_pos: Option<(usize, usize)>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvalidModeError {
+  pub mode: String,
+  pub reason: String,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PatchOptions {
+  pub id: Option<String>,
+  pub insert: Option<Vec<ConfigValue>>,
+  pub name: Option<String>,
+  pub overrides: HashMap<String, ConfigValue>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PatchResult {
+  pub data: Vec<ConfigValue>,
+  pub warnings: Vec<DiagnosticWarning>,
+}
+
+impl YamlError {
+  pub fn new(message: impl Into<String>, line: usize, column: usize) -> Self {
+    Self { message: message.into(), line, column, filename: None }
   }
-  impl PatchOptions { pub fn set_override(&mut self, key: String, value: ConfigValue) { self.overrides.insert(key, value); } }
-  pub fn resolve_core_scalar(s: &str) -> ConfigValue { parse_scalar(s, true) }
-  pub fn parse_overlay_yaml(filename: &str, content: &str) -> Result<Vec<ConfigValue>, Vec<YamlError>> { parse_top_level_array(filename, content) }
-  pub(crate) fn entry_by_path_mut<'a>(list: &'a mut [ConfigValue], path: &[usize]) -> Option<&'a mut ConfigValue> { let (&first, rest) = path.split_first()?; rest.iter().try_fold(list.get_mut(first)?, |cur, &idx| crate::include::group_members_mut(cur)?.get_mut(idx)) }
-  #[inline] fn write_yaml_str(out: &mut String, s: &str) { if is_plain_yaml_str(s) { out.push_str(s) } else { write_yaml_quoted(out, s) } }
+  fn at(message: impl Into<String>, span: Span) -> Self {
+    Self::new(message, span.start.line(), span.start.col() + 1)
+  }
 }
+impl PatchOptions {
+  pub fn set_override(&mut self, key: String, value: ConfigValue) {
+    self.overrides.insert(key, value);
+  }
+}
+pub fn resolve_core_scalar(s: &str) -> ConfigValue {
+  parse_scalar(s, true)
+}
+pub fn parse_overlay_yaml(filename: &str, content: &str) -> Result<Vec<ConfigValue>, Vec<YamlError>> {
+  parse_top_level_array(filename, content)
+}
+pub(crate) fn entry_by_path_mut<'a>(list: &'a mut [ConfigValue], path: &[usize]) -> Option<&'a mut ConfigValue> {
+  let (&first, rest) = path.split_first()?;
+  rest.iter().try_fold(list.get_mut(first)?, |cur, &idx| crate::include::group_members_mut(cur)?.get_mut(idx))
+}
+#[inline]
+fn write_yaml_str(out: &mut String, s: &str) {
+  if is_plain_yaml_str(s) { out.push_str(s) } else { write_yaml_quoted(out, s) }
+}
+
 impl_err!(YamlError, |s, f| {
   if let Some(file) = &s.filename {
     write!(f, "{file}:")?;
@@ -41,10 +78,17 @@ impl_err!(YamlError, |s, f| {
   write!(f, "{}:{}: {}", s.line, s.column, s.message)
 });
 impl_err!(InvalidModeError, |s, f| write!(f, "invalid config mode {:?}: {}", s.mode, s.reason));
-priv_enums! {
-  enum Frame { Seq(Vec<ConfigValue>, usize), Map(Vec<(String, ConfigValue)>, Vec<ConfigValue>, Option<(String, bool)>, usize) }
-  #[derive(Clone, PartialEq, Eq)] pub(crate) enum EntryPath { Top(usize), Nested(Vec<usize>) }
+
+enum Frame {
+  Seq(Vec<ConfigValue>, usize),
+  Map(Vec<(String, ConfigValue)>, Vec<ConfigValue>, Option<(String, bool)>, usize),
 }
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum EntryPath {
+  Top(usize),
+  Nested(Vec<usize>),
+}
+
 #[inline]
 fn is_plain_str_key(s: &str) -> bool {
   s.as_bytes().first().is_some_and(|b| !matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'~'))
@@ -301,18 +345,42 @@ pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchRes
   }
   PatchResult { data: out, warnings }
 }
-fns! {
-  #[cfg(feature = "json")] pub fn dump_json(value: &ConfigValue) -> String { serde_json::to_string_pretty(&ConfigValueJson(value)).unwrap_or_default() }
-  #[cfg(feature = "json")] pub fn dump_json_array(items: &[ConfigValue]) -> String { let wrapped: Vec<ConfigValueJson<'_>> = items.iter().map(ConfigValueJson).collect(); serde_json::to_string_pretty(&wrapped).unwrap_or_default() }
-  #[inline] fn parse_scalar_cow(s: Cow<'_, str>, yaml_extras: bool) -> ConfigValue { parse_scalar_non_string(&s, yaml_extras).unwrap_or_else(|| ConfigValue::String(s.into_owned())) }
-  pub(crate) fn parse_scalar(s: &str, yaml_extras: bool) -> ConfigValue { parse_scalar_non_string(s, yaml_extras).unwrap_or_else(|| ConfigValue::String(s.to_owned())) }
-  fn tag_sfx(tag: Option<&saphyr_parser::Tag>) -> Option<&str> { tag.filter(|t| t.handle == "!" || t.handle == "tag:yaml.org,2002:").map(|t| t.suffix.as_str()) }
-  pub(crate) fn format_yaml_errors(file: &str, errs: &[YamlError]) -> String { errs.iter().map(|e| format!("{file}:{}:{}: {}", e.line, e.column, e.message)).collect::<Vec<_>>().join("; ") }
-  impl EntryPath {
-    pub(crate) fn from_slice(s: &[usize]) -> Self { if s.len() == 1 { Self::Top(s[0]) } else { Self::Nested(s.to_vec()) } }
-    #[inline] pub(crate) fn as_slice(&self) -> &[usize] { match self { Self::Top(i) => std::slice::from_ref(i), Self::Nested(v) => v.as_slice() } }
+
+#[cfg(feature = "json")]
+pub fn dump_json(value: &ConfigValue) -> String {
+  serde_json::to_string_pretty(&ConfigValueJson(value)).unwrap_or_default()
+}
+#[cfg(feature = "json")]
+pub fn dump_json_array(items: &[ConfigValue]) -> String {
+  let wrapped: Vec<ConfigValueJson<'_>> = items.iter().map(ConfigValueJson).collect();
+  serde_json::to_string_pretty(&wrapped).unwrap_or_default()
+}
+#[inline]
+fn parse_scalar_cow(s: Cow<'_, str>, yaml_extras: bool) -> ConfigValue {
+  parse_scalar_non_string(&s, yaml_extras).unwrap_or_else(|| ConfigValue::String(s.into_owned()))
+}
+pub(crate) fn parse_scalar(s: &str, yaml_extras: bool) -> ConfigValue {
+  parse_scalar_non_string(s, yaml_extras).unwrap_or_else(|| ConfigValue::String(s.to_owned()))
+}
+fn tag_sfx(tag: Option<&saphyr_parser::Tag>) -> Option<&str> {
+  tag.filter(|t| t.handle == "!" || t.handle == "tag:yaml.org,2002:").map(|t| t.suffix.as_str())
+}
+pub(crate) fn format_yaml_errors(file: &str, errs: &[YamlError]) -> String {
+  errs.iter().map(|e| format!("{file}:{}:{}: {}", e.line, e.column, e.message)).collect::<Vec<_>>().join("; ")
+}
+impl EntryPath {
+  pub(crate) fn from_slice(s: &[usize]) -> Self {
+    if s.len() == 1 { Self::Top(s[0]) } else { Self::Nested(s.to_vec()) }
+  }
+  #[inline]
+  pub(crate) fn as_slice(&self) -> &[usize] {
+    match self {
+      Self::Top(i) => std::slice::from_ref(i),
+      Self::Nested(v) => v.as_slice(),
+    }
   }
 }
+
 pub fn dump_yaml(value: &ConfigValue) -> String {
   let est = match value {
     ConfigValue::Array(xs) => (xs.len() * 256).clamp(256, 65_536),
@@ -511,86 +579,36 @@ fn resolve_patch_target<'a>(
   }
   Some((path, entry))
 }
-consts! {
-  SPACES: &str = "                                                                ";
-  PLAIN_FIRST_BAD: u128 = ((1u128 << 0x21) - 1) | (1u128 << 0x7f) | ascii_mask(b"-?:,[]{}#&*!|>'\"%@`");
-  PLAIN_INNER_SPECIAL: u128 = ((1u128 << 0x20) - 1) | (1u128 << 0x7f) | ascii_mask(b",[]{} #");
-  QUOTE_ESC_MASK: u128 = ((1u128 << 0x20) - 1) | ascii_mask(b"\"\\");
-}
-#[inline]
-fn push_indent(out: &mut String, mut n: usize) {
-  while n > 0 {
-    let chunk = n.min(SPACES.len());
-    out.push_str(&SPACES[..chunk]);
-    n -= chunk;
-  }
-}
-const fn ascii_mask(bytes: &[u8]) -> u128 {
-  let (mut m, mut i) = (0u128, 0);
-  while i < bytes.len() {
-    m |= 1u128 << bytes[i];
-    i += 1;
-  }
-  m
-}
-#[inline]
 fn is_plain_yaml_str(s: &str) -> bool {
   let b = s.as_bytes();
   let (Some(&first), Some(&last)) = (b.first(), b.last()) else { return false };
-  if (first < 128 && ((PLAIN_FIRST_BAD >> first) & 1) != 0) || (last <= b':' && (last == b':' || last.is_ascii_whitespace())) {
+  if first <= 0x20 || first == 0x7f || b"-?:,[]{}#&*!|>'\"%@`".contains(&first) || last == b':' || last.is_ascii_whitespace() {
     return false;
   }
-  if b.len() <= 5 && parse_scalar_non_string(s, true).is_some() {
+  if parse_scalar_non_string(s, true).is_some() || (matches!(first, b'0'..=b'9' | b'+' | b'.') && s.parse::<f64>().is_ok()) {
     return false;
   }
-  if matches!(first, b'0'..=b'9' | b'+' | b'.') && ((first == b'0' && b.len() >= 2 && matches!(b[1], b'x' | b'o')) || parse_scalar_non_string(s, true).is_some() || s.parse::<f64>().is_ok()) {
-    return false;
-  }
-  let mut non_ascii = false;
-  for (i, &c) in b.iter().enumerate() {
-    if c >= 0x80 {
-      non_ascii = true;
-    } else if ((PLAIN_INNER_SPECIAL >> c) & 1) != 0 && !((c == b' ' && (i == 0 || b[i - 1] != b':')) || (c == b'#' && (i == 0 || b[i - 1] != b' '))) {
-      return false;
-    }
-  }
-  !(non_ascii && (s.trim() != s || s.chars().any(char::is_control)))
+  !s.contains(": ") && !s.contains(" #") && s.trim() == s && !s.chars().any(|c| c.is_control() || matches!(c, ',' | '[' | ']' | '{' | '}'))
 }
-#[inline]
 fn write_yaml_quoted(out: &mut String, s: &str) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let (b, mut lit) = (s.as_bytes(), 0usize);
-  out.reserve(b.len() + 2);
   out.push('"');
-  for (i, &c) in b.iter().enumerate() {
-    if c >= 128 || ((QUOTE_ESC_MASK >> c) & 1) == 0 {
-      continue;
-    }
-    if lit < i {
-      out.push_str(&s[lit..i]);
-    }
+  for c in s.chars() {
     match c {
-      b'"' => out.push_str("\\\""),
-      b'\\' => out.push_str("\\\\"),
-      0x08 => out.push_str("\\b"),
-      0x0c => out.push_str("\\f"),
-      b'\n' => out.push_str("\\n"),
-      b'\r' => out.push_str("\\r"),
-      b'\t' => out.push_str("\\t"),
-      _ => {
-        if let Ok(u) = std::str::from_utf8(&[b'\\', b'u', b'0', b'0', HEX[(c >> 4) as usize], HEX[(c & 0xf) as usize]]) {
-          out.push_str(u);
-        }
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\x08' => out.push_str("\\b"),
+      '\x0c' => out.push_str("\\f"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      c if (c as u32) < 0x20 => {
+        let _ = write!(out, "\\u{:04x}", c as u32);
       }
+      c => out.push(c),
     }
-    lit = i + 1;
-  }
-  if lit < b.len() {
-    out.push_str(&s[lit..]);
   }
   out.push('"');
 }
-#[inline]
 fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
   match v {
     ConfigValue::Null => out.push_str("null"),
@@ -601,7 +619,7 @@ fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
     ConfigValue::Float(f) => {
       let start = out.len();
       let _ = write!(out, "{f}");
-      if !out.as_bytes()[start..].iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) {
+      if !out[start..].contains(['.', 'e', 'E']) {
         out.push_str(".0");
       }
     }
@@ -623,14 +641,13 @@ fn write_yaml_kv(out: &mut String, k: &str, v: &ConfigValue, child_indent: usize
 }
 fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: usize) {
   if depth > crate::MAX_EVAL_DEPTH {
-    push_indent(out, indent);
-    out.push_str("null\n");
+    let _ = writeln!(out, "{:indent$}null", "");
     return;
   }
   match val {
     ConfigValue::Object(es) if !es.is_empty() => {
       for (k, v) in es {
-        push_indent(out, indent);
+        let _ = write!(out, "{:indent$}", "");
         write_yaml_kv(out, k, v, indent + 2, depth);
       }
     }
@@ -639,21 +656,20 @@ fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: u
         match item {
           ConfigValue::Object(es) if !es.is_empty() => {
             for (i, (k, v)) in es.iter().enumerate() {
-              push_indent(out, if i == 0 { indent } else { indent + 2 });
               if i == 0 {
-                out.push_str("- ");
+                let _ = write!(out, "{:indent$}- ", "");
+              } else {
+                let _ = write!(out, "{:w$}", "", w = indent + 2);
               }
               write_yaml_kv(out, k, v, indent + 4, depth);
             }
           }
           ConfigValue::Array(a) if !a.is_empty() => {
-            push_indent(out, indent);
-            out.push_str("-\n");
+            let _ = writeln!(out, "{:indent$}-", "");
             write_yaml_depth(out, item, indent + 2, depth + 1);
           }
           _ => {
-            push_indent(out, indent);
-            out.push_str("- ");
+            let _ = write!(out, "{:indent$}- ", "");
             write_yaml_inline(out, item);
             out.push('\n');
           }
@@ -661,7 +677,7 @@ fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: u
       }
     }
     _ => {
-      push_indent(out, indent);
+      let _ = write!(out, "{:indent$}", "");
       write_yaml_inline(out, val);
       out.push('\n');
     }

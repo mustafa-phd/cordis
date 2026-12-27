@@ -26,57 +26,161 @@ use std::{
   collections::BTreeMap,
   path::{Path, PathBuf},
 };
-pub_structs! {
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-  pub struct CheckDiagnostic { kind: &'static str, severity: CheckStatus, path: Option<String>, message: String }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-  pub struct CheckReport { config_path: String, mode: String, diagnostics: Vec<CheckDiagnostic> }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-  pub struct DoctorCheck {
-    name: String, status: CheckStatus, message: String,
-    #[serde(skip_serializing_if = "Option::is_none")] fix_hint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")] fix_command: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")] fixable: bool,
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckDiagnostic {
+  pub kind: &'static str,
+  pub severity: CheckStatus,
+  pub path: Option<String>,
+  pub message: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckReport {
+  pub config_path: String,
+  pub mode: String,
+  pub diagnostics: Vec<CheckDiagnostic>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorCheck {
+  pub name: String,
+  pub status: CheckStatus,
+  pub message: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub fix_hint: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub fix_command: Option<String>,
+  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  pub fixable: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorFixAction {
+  pub check: String,
+  pub status: DoctorFixStatus,
+  pub command: String,
+  pub message: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+  pub config_path: String,
+  pub checks: Vec<DoctorCheck>,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub fixes: Vec<DoctorFixAction>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InfoReport {
+  pub version: String,
+  pub config_path: String,
+  pub mode: String,
+  pub log_level: String,
+  pub wasm_policy: String,
+  pub features: Vec<String>,
+  pub env_files_loaded: Vec<String>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DependencyGraphSnapshot {
+  pub nodes: Vec<String>,
+  pub edges: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DoctorFixStatus {
+  Planned,
+  Applied,
+  Failed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+  Pass,
+  Warn,
+  Fail,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigOutput {
+  Text(String),
+  Binary(Vec<u8>),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandOutput {
+  Payload(String),
+  Status(String),
+}
+
+pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
+  let t = version.trim();
+  match t.strip_prefix(['v', 'V']).unwrap_or(t) {
+    "1.0.0" | "1.0" => Ok(("1.0.0", CORDIS_PLUGIN_WIT_V1_0_0)),
+    o => Err(format!("unsupported WIT version {o:?} (supported: 1.0.0)")),
   }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-  pub struct DoctorFixAction { check: String, status: DoctorFixStatus, command: String, message: String }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-  pub struct DoctorReport { config_path: String, checks: Vec<DoctorCheck>, #[serde(skip_serializing_if = "Vec::is_empty")] fixes: Vec<DoctorFixAction> }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-  pub struct InfoReport { version: String, config_path: String, mode: String, log_level: String, wasm_policy: String, features: Vec<String>, env_files_loaded: Vec<String> }
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-  pub struct DependencyGraphSnapshot { nodes: Vec<String>, edges: Vec<(String, String)> }
 }
-pub_enums! {
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum DoctorFixStatus { Planned, Applied, Failed }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum CheckStatus { Pass, Warn, Fail }
-  #[derive(Debug, Clone, PartialEq, Eq)] pub enum ConfigOutput { Text(String), Binary(Vec<u8>) }
-  #[derive(Debug, Clone, PartialEq, Eq)] pub enum CommandOutput { Payload(String), Status(String) }
+pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckReport {
+  let doc = parse_yaml(content);
+  let mut diags: Vec<_> = doc.errors.iter().map(|e| fdiag("yaml_syntax", cfg_path, &e.message)).collect();
+  check_config_value(&doc.value, cfg_path, &mut diags);
+  CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags }
 }
-fns! {
-  pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> { let t = version.trim(); match t.strip_prefix(['v', 'V']).unwrap_or(t) { "1.0.0" | "1.0" => Ok(("1.0.0", CORDIS_PLUGIN_WIT_V1_0_0)), o => Err(format!("unsupported WIT version {o:?} (supported: 1.0.0)")) } }
-  pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckReport { let doc = parse_yaml(content); let mut diags: Vec<_> = doc.errors.iter().map(|e| fdiag("yaml_syntax", cfg_path, &e.message)).collect(); check_config_value(&doc.value, cfg_path, &mut diags); CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags } }
-  #[cfg(feature = "json")] pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> { let (s, t, d) = builtin_config_schema(service)?; export_schema_type_json_schema(s, Some(t), Some(d)) }
-  #[cfg(feature = "json")] pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> { serde_json::to_string_pretty(r) }
-  fn resolve_penv<'a>(penv: Option<&'a BTreeMap<String, String>>, owned: &'a mut Option<BTreeMap<String, String>>) -> &'a BTreeMap<String, String> { penv.unwrap_or_else(|| owned.insert(std::env::vars().collect())) }
-  pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> { let penv: BTreeMap<String, String> = std::env::vars().collect(); let env_res = load_cli_env_for_config(&o.config_path, &o.env, Some(&penv)).map_err(|e| format!("failed to load .env files: {e}"))?; Ok(build_info_report(o, Some(&env_res), &penv)) }
-  pub fn build_dependency_graph(path: &Path, env_opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>, cli_overrides: &[(String, String)]) -> Result<DependencyGraphSnapshot, String> { let ps = path.to_string_lossy().into_owned(); let er = load_cli_env_for_config(&ps, env_opts, penv).map_err(|e| format!("failed to load .env files: {e}"))?; Ok(build_dependency_graph_from_value(&resolve_config_sync(path, &er, env_opts.env_prefix.as_deref(), cli_overrides)?.value)) }
-  pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> Result<String, String> { run_wit_for_world_output(version, world, out_path).map(CommandOutput::into_text) }
-  pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> { run_schema_output(service, out_path).map(CommandOutput::into_text) }
-  #[cfg(feature = "json")] pub fn run_schema_for_type(schema: &SchemaType, title: Option<&str>, description: Option<&str>, out_path: Option<&str>) -> Result<String, String> { emit_schema_command_output(export_schema_type_json_schema(schema, title, description)?, out_path).map(CommandOutput::into_text) }
-  pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> { run_schema_file_output(schema_path, out_path).map(CommandOutput::into_text) }
-  pub fn run_manifest(action: &ManifestAction) -> Result<String, String> { run_manifest_output(action).map(CommandOutput::into_text) }
-  fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic { CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() } }
-  pub(crate) fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck { DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint: None, fix_command: None, fixable: false } }
-  pub(crate) fn dcheck_with_fix(name: &str, status: CheckStatus, msg: impl Into<String>, fix_hint: Option<String>, fix_command: Option<String>, fixable: bool) -> DoctorCheck { DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint, fix_command, fixable } }
-  fn config_wasm_entries_from_value(v: &ConfigValue) -> Vec<(Option<String>, String)> { let mut es = Vec::new(); collect_plugins(v, &mut es); es.into_iter().filter(|(_, n, _, d)| !d && is_wasm_path(n)).map(|(id, n, _, _)| (id.map(String::from), String::from(n))).collect() }
-  fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> { s.len().checked_sub(suffix.len()).filter(|&i| s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(suffix)).map(|i| &s[..i]) }
-  fn default_manifest_output_path(input: &Path) -> PathBuf {
-    let s = input.to_string_lossy();
-    let stem = [".manifest.json", ".manifest.yaml", ".manifest.yml", ".json", ".yaml", ".yml"].into_iter().find_map(|ext| strip_suffix_ignore_ascii_case(&s, ext)).unwrap_or(&s);
-    PathBuf::from(format!("{stem}.manifest.{}", cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT))
-  }
+#[cfg(feature = "json")]
+pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> {
+  let (s, t, d) = builtin_config_schema(service)?;
+  export_schema_type_json_schema(s, Some(t), Some(d))
 }
+#[cfg(feature = "json")]
+pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> {
+  serde_json::to_string_pretty(r)
+}
+fn resolve_penv<'a>(penv: Option<&'a BTreeMap<String, String>>, owned: &'a mut Option<BTreeMap<String, String>>) -> &'a BTreeMap<String, String> {
+  penv.unwrap_or_else(|| owned.insert(std::env::vars().collect()))
+}
+pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> {
+  let penv: BTreeMap<String, String> = std::env::vars().collect();
+  let env_res = load_cli_env_for_config(&o.config_path, &o.env, Some(&penv)).map_err(|e| format!("failed to load .env files: {e}"))?;
+  Ok(build_info_report(o, Some(&env_res), &penv))
+}
+pub fn build_dependency_graph(path: &Path, env_opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>, cli_overrides: &[(String, String)]) -> Result<DependencyGraphSnapshot, String> {
+  let ps = path.to_string_lossy().into_owned();
+  let er = load_cli_env_for_config(&ps, env_opts, penv).map_err(|e| format!("failed to load .env files: {e}"))?;
+  Ok(build_dependency_graph_from_value(&resolve_config_sync(path, &er, env_opts.env_prefix.as_deref(), cli_overrides)?.value))
+}
+pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> Result<String, String> {
+  run_wit_for_world_output(version, world, out_path).map(CommandOutput::into_text)
+}
+pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
+  run_schema_output(service, out_path).map(CommandOutput::into_text)
+}
+#[cfg(feature = "json")]
+pub fn run_schema_for_type(schema: &SchemaType, title: Option<&str>, description: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
+  emit_schema_command_output(export_schema_type_json_schema(schema, title, description)?, out_path).map(CommandOutput::into_text)
+}
+pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> {
+  run_schema_file_output(schema_path, out_path).map(CommandOutput::into_text)
+}
+pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
+  run_manifest_output(action).map(CommandOutput::into_text)
+}
+fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic {
+  CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() }
+}
+pub(crate) fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck {
+  DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint: None, fix_command: None, fixable: false }
+}
+pub(crate) fn dcheck_with_fix(name: &str, status: CheckStatus, msg: impl Into<String>, fix_hint: Option<String>, fix_command: Option<String>, fixable: bool) -> DoctorCheck {
+  DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint, fix_command, fixable }
+}
+fn config_wasm_entries_from_value(v: &ConfigValue) -> Vec<(Option<String>, String)> {
+  let mut es = Vec::new();
+  collect_plugins(v, &mut es);
+  es.into_iter().filter(|(_, n, _, d)| !d && is_wasm_path(n)).map(|(id, n, _, _)| (id.map(String::from), String::from(n))).collect()
+}
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+  s.len().checked_sub(suffix.len()).filter(|&i| s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(suffix)).map(|i| &s[..i])
+}
+fn default_manifest_output_path(input: &Path) -> PathBuf {
+  let s = input.to_string_lossy();
+  let stem = [".manifest.json", ".manifest.yaml", ".manifest.yml", ".json", ".yaml", ".yml"].into_iter().find_map(|ext| strip_suffix_ignore_ascii_case(&s, ext)).unwrap_or(&s);
+  PathBuf::from(format!("{stem}.manifest.{}", cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT))
+}
+
 pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'static str, &'static str), String> {
   let v = version.trim();
   let norm = v.strip_prefix(['v', 'V']).unwrap_or(v);
@@ -87,16 +191,42 @@ pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'s
     o => Err(format!("unsupported WIT world {o:?} (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
   }
 }
-fns! {
-  impl DoctorFixStatus { const fn tag(self) -> &'static str { [("PLANNED"), ("FIXED"), ("FAILED")][self as usize] } }
-  impl CheckStatus { const fn tag(self) -> &'static str { ["PASS", "WARN", "FAIL"][self as usize] } }
-  impl CheckReport { pub fn is_ok(&self) -> bool { !self.diagnostics.iter().any(|d| d.severity == CheckStatus::Fail) } }
-  impl DoctorReport {
-    pub fn has_failures(&self) -> bool { self.checks.iter().any(|c| c.status == CheckStatus::Fail) }
-    fn counts(&self) -> (usize, usize, usize) { self.checks.iter().fold((0, 0, 0), |(p, w, f), c| match c.status { CheckStatus::Pass => (p + 1, w, f), CheckStatus::Warn => (p, w + 1, f), CheckStatus::Fail => (p, w, f + 1) }) }
+
+impl DoctorFixStatus {
+  const fn tag(self) -> &'static str {
+    [("PLANNED"), ("FIXED"), ("FAILED")][self as usize]
   }
-  impl CommandOutput { pub fn into_text(self) -> String { match self { Self::Payload(s) | Self::Status(s) => s } } }
 }
+impl CheckStatus {
+  const fn tag(self) -> &'static str {
+    ["PASS", "WARN", "FAIL"][self as usize]
+  }
+}
+impl CheckReport {
+  pub fn is_ok(&self) -> bool {
+    !self.diagnostics.iter().any(|d| d.severity == CheckStatus::Fail)
+  }
+}
+impl DoctorReport {
+  pub fn has_failures(&self) -> bool {
+    self.checks.iter().any(|c| c.status == CheckStatus::Fail)
+  }
+  fn counts(&self) -> (usize, usize, usize) {
+    self.checks.iter().fold((0, 0, 0), |(p, w, f), c| match c.status {
+      CheckStatus::Pass => (p + 1, w, f),
+      CheckStatus::Warn => (p, w + 1, f),
+      CheckStatus::Fail => (p, w, f + 1),
+    })
+  }
+}
+impl CommandOutput {
+  pub fn into_text(self) -> String {
+    match self {
+      Self::Payload(s) | Self::Status(s) => s,
+    }
+  }
+}
+
 #[inline]
 fn push_mermaid_node(out: &mut String, id: &str) {
   if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -391,14 +521,30 @@ pub fn run_doctor(o: &DoctorOptions, penv_opt: Option<&BTreeMap<String, String>>
   refreshed.fixes = actions;
   refreshed
 }
-priv_structs! { struct PlannedDoctorFix { check: String, command: String, kind: DoctorFixKind } }
-priv_enums! {
-  enum DoctorFixKind {
-    #[cfg(feature = "builder")] InstallRustTarget { src: PathBuf, target: String },
-    #[cfg(feature = "builder")] BuildPlugin { plugin_id: String, cfg: Box<PluginBuildConfig> },
-    SignPlugin { wasm_path: PathBuf, sign_key_path: PathBuf, plugin_name: Option<String> },
-  }
+struct PlannedDoctorFix {
+  check: String,
+  command: String,
+  kind: DoctorFixKind,
 }
+
+enum DoctorFixKind {
+  #[cfg(feature = "builder")]
+  InstallRustTarget {
+    src: PathBuf,
+    target: String,
+  },
+  #[cfg(feature = "builder")]
+  BuildPlugin {
+    plugin_id: String,
+    cfg: Box<PluginBuildConfig>,
+  },
+  SignPlugin {
+    wasm_path: PathBuf,
+    sign_key_path: PathBuf,
+    plugin_name: Option<String>,
+  },
+}
+
 impl PlannedDoctorFix {
   fn plan_message(&self) -> String {
     match &self.kind {
@@ -697,7 +843,12 @@ pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, Str
       let m = load_wasm_manifest_file(Path::new(path))?;
       if *json {
         return require_json!("cordis manifest validate --json", (path, &m), {
-          priv_structs! { #[derive(serde::Serialize)] struct ValidManifest<'a> { path: &'a str, name: &'a str, valid: bool } }
+          #[derive(serde::Serialize)]
+          struct ValidManifest<'a> {
+            path: &'a str,
+            name: &'a str,
+            valid: bool,
+          }
           serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map(CommandOutput::Payload).map_err(|e| e.to_string())
         });
       }

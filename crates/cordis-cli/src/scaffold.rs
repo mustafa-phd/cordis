@@ -8,11 +8,31 @@ use std::{
   io::{BufRead, Write as _},
   path::{Component, Path, PathBuf},
 };
-pub_structs! {
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct TemplateFile { path: &'static str, contents: &'static str }
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct CreateArgs { dry_run: bool, forced: bool, ignore_existing: bool, git: bool, template: Option<String>, yes: bool, project: Option<String> }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ScaffoldOptions { name: String, version: String, template: String, #[serde(skip)] output: CliOutputOptions }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemplateFile {
+  pub path: &'static str,
+  pub contents: &'static str,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateArgs {
+  pub dry_run: bool,
+  pub forced: bool,
+  pub ignore_existing: bool,
+  pub git: bool,
+  pub template: Option<String>,
+  pub yes: bool,
+  pub project: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScaffoldOptions {
+  pub name: String,
+  pub version: String,
+  pub template: String,
+  #[serde(skip)]
+  pub output: CliOutputOptions,
+}
+
 macro_rules! f {
   (wit) => {
     TemplateFile { path: "wit/cordis-plugin.wit", contents: CANONICAL_CORDIS_PLUGIN_WIT }
@@ -104,12 +124,30 @@ pub fn format_unknown_template_error(tpl: &str) -> String {
 }
 impl_default! { ScaffoldOptions => Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into(), output: CliOutputOptions::default() }; }
 type ScaffoldRes<T = ()> = Result<T, Box<dyn std::error::Error>>;
-pub_enums! { #[doc(hidden)] pub enum TargetState { NotFound, EmptyDir, NonEmptyDir, File } }
-fns! {
-  pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 { let c = o.output.color.should_color_stderr(); scaffold_status(scaffold_run_inner(o, a, cwd, &mut std::io::stdin().lock()), c) }
-  #[doc(hidden)] pub fn run_scaffold_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> i32 { let c = o.output.color.should_color_stderr(); scaffold_status(scaffold_run_inner(o, a, cwd, r), c) }
-  fn scaffold_status(res: ScaffoldRes, color_err: bool) -> i32 { res.err().map_or(0, |e| { eprintln!("{} {e}", if color_err { "\x1b[1;31merror\x1b[0m" } else { "error" }); 1 }) }
+#[doc(hidden)]
+pub enum TargetState {
+  NotFound,
+  EmptyDir,
+  NonEmptyDir,
+  File,
 }
+
+pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 {
+  let c = o.output.color.should_color_stderr();
+  scaffold_status(scaffold_run_inner(o, a, cwd, &mut std::io::stdin().lock()), c)
+}
+#[doc(hidden)]
+pub fn run_scaffold_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> i32 {
+  let c = o.output.color.should_color_stderr();
+  scaffold_status(scaffold_run_inner(o, a, cwd, r), c)
+}
+fn scaffold_status(res: ScaffoldRes, color_err: bool) -> i32 {
+  res.err().map_or(0, |e| {
+    eprintln!("{} {e}", if color_err { "\x1b[1;31merror\x1b[0m" } else { "error" });
+    1
+  })
+}
+
 #[doc(hidden)]
 pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> Result<(), String> {
   match cordis_fs::canonicalize_confined(root, cwd, true) {

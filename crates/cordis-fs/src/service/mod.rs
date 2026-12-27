@@ -4,7 +4,7 @@ mod walk;
 
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-pub(crate) use walk::{WalkBackend, WalkDriver};
+pub(crate) use walk::{SyncWalkBackend, WalkDriver};
 
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, OpenOptions,
@@ -31,8 +31,11 @@ use std::{
 };
 use url::Url;
 
-const ATOMIC_TEMP_ATTEMPTS: usize = 16;
-const ATOMIC_RENAME_RETRIES: usize = 10;
+pub(crate) const ATOMIC_TEMP_ATTEMPTS: usize = 16;
+pub(crate) const ATOMIC_RENAME_RETRIES: usize = 10;
+pub(crate) const fn busy_retry_backoff_ms(attempt: usize) -> u64 {
+  20 * (attempt as u64 + 1)
+}
 
 fn is_dir_url(u: &Url) -> bool {
   is_hierarchical(u) && u.path().ends_with('/')
@@ -132,7 +135,7 @@ async fn retry_temp_alloc_async<T, E, Fut: Future<Output = Result<T, (E, bool)>>
   retry_async(ATOMIC_TEMP_ATTEMPTS, f, |_| std::future::ready(())).await
 }
 async fn retry_on_busy_async<T, E, Fut: Future<Output = Result<T, (E, bool)>>>(f: impl FnMut() -> Fut) -> Result<T, E> {
-  retry_async(ATOMIC_RENAME_RETRIES + 1, f, |r| cordis_core::sleep_ms(20 * (r as u64 + 1))).await
+  retry_async(ATOMIC_RENAME_RETRIES + 1, f, |r| cordis_core::sleep_ms(busy_retry_backoff_ms(r))).await
 }
 
 pub(super) struct MountInner {

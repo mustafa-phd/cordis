@@ -449,51 +449,29 @@ fn ancestors_are_real_dirs(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy)]
-struct ProcFdPath {
-  buf: [u8; 40],
-  len: u8,
-}
-#[cfg(target_os = "linux")]
-impl ProcFdPath {
-  fn from_dir(dir: &CapDir) -> Option<Self> {
-    use std::os::fd::{AsFd as _, AsRawFd as _};
-    let fd = dir.as_fd().as_raw_fd();
-    if fd < 0 {
-      return None;
-    }
-    const PREFIX: &[u8] = b"/proc/self/fd/";
-    let mut num = [0u8; 20];
-    let digits = cordis_integrity::ascii::fmt_u64(fd as u64, &mut num);
-    let len = PREFIX.len() + digits.len();
-    let mut buf = [0u8; 40];
-    buf[..PREFIX.len()].copy_from_slice(PREFIX);
-    buf[PREFIX.len()..len].copy_from_slice(digits);
-    Some(Self { buf, len: len as u8 })
-  }
-  #[inline]
-  fn as_path(&self) -> Option<&Path> {
-    std::str::from_utf8(&self.buf[..self.len as usize]).ok().map(Path::new)
-  }
+fn proc_fd_path_of(dir: &CapDir) -> Option<PathBuf> {
+  use std::os::fd::{AsFd as _, AsRawFd as _};
+  let fd = dir.as_fd().as_raw_fd();
+  (fd >= 0).then(|| PathBuf::from(format!("/proc/self/fd/{fd}")))
 }
 
 #[cfg(target_os = "linux")]
-fn proc_fd_path_matches(dir: &CapDir, cached_path: Option<&ProcFdPath>, expected: &Path) -> Option<bool> {
-  let computed;
+fn proc_fd_path_matches(dir: &CapDir, cached_path: Option<&Path>, expected: &Path) -> Option<bool> {
+  let owned;
   let path = match cached_path {
     Some(p) => p,
-    None => match ProcFdPath::from_dir(dir) {
+    None => match proc_fd_path_of(dir) {
       Some(p) => {
-        computed = p;
-        &computed
+        owned = p;
+        owned.as_path()
       }
       None => return Some(false),
     },
   };
-  std::fs::read_link(path.as_path()?).ok().map(|actual| actual == expected)
+  std::fs::read_link(path).ok().map(|actual| actual == expected)
 }
 
-fn dir_is_live(dir: &CapDir, #[cfg(target_os = "linux")] cached_proc_path: Option<&ProcFdPath>, entry_path: &Path, canon: &Path, has_distinct_canon: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
+fn dir_is_live(dir: &CapDir, #[cfg(target_os = "linux")] cached_proc_path: Option<&Path>, entry_path: &Path, canon: &Path, has_distinct_canon: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
   #[cfg(unix)]
   {
     let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.nlink() > 0 && !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == dev_ino);
@@ -525,7 +503,7 @@ pub(super) struct ConfinedDir {
   pub(super) dir: CapDir,
   referenced: AtomicBool,
   #[cfg(target_os = "linux")]
-  proc_fd_path: Option<ProcFdPath>,
+  proc_fd_path: Option<PathBuf>,
   #[cfg(unix)]
   dev_ino: (u64, u64),
 }
@@ -545,7 +523,7 @@ impl ConfinedDir {
     let has_distinct_canon = entry_root != canon_root;
     let canon_root_url = Url::from_directory_path(&canon_root).ok();
     #[cfg(target_os = "linux")]
-    let proc_fd_path = ProcFdPath::from_dir(&dir);
+    let proc_fd_path = proc_fd_path_of(&dir);
     Ok(Self {
       root: root.to_path_buf(),
       entry_root,
@@ -571,7 +549,7 @@ impl ConfinedDir {
     dir_is_live(
       &self.dir,
       #[cfg(target_os = "linux")]
-      self.proc_fd_path.as_ref(),
+      self.proc_fd_path.as_deref(),
       &self.entry_root,
       &self.canon_root,
       self.has_distinct_canon,

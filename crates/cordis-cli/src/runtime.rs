@@ -42,67 +42,166 @@ use std::{
 use tokio::net::UnixStream;
 use tokio::{sync::mpsc, task::JoinHandle};
 use url::Url;
-priv_structs! {
-  struct EnvReloadEntry { ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: Arc<BTreeMap<String, String>> }
-  pub struct RegisteredWasmBridges {
-    pub live_env: LiveEnvMap,
-    pub route_registry: wasm_bridges::ServerRouteRegistry,
-    pub kv_store: wasm_bridges::KvStore,
-    pub variables_store: wasm_bridges::VariablesStore,
-    #[cfg(feature = "http")]
-    http_bridge_ctx: Option<Context>,
-  }
-  pub struct NativeRuntime {
-    ctx: Context, include: Include, loader: WasmPluginLoader, bridges: RegisteredWasmBridges, env_reload: EnvReloadRegistry,
-    #[cfg(feature = "template")] template_services: TemplateServiceRegistry,
-    logger: Logger, ledger_out: Option<PathBuf>, kv_store_path: Option<PathBuf>, _fs_mount: MountGuard, _wasm_fs_mount: MountGuard, watched_env_paths: Vec<PathBuf>,
-    env_watches: EnvWatchGuard, env_watch_task: Option<JoinHandle<()>>,
-  }
-  struct EnvWatchCtx { cfg_str: String, env_opts: EnvLoadOptions, penv: Arc<BTreeMap<String, String>>, include: Include, live_env: LiveEnvMap, env_reload: EnvReloadRegistry, logger: Logger }
-  #[derive(Clone, Default)] pub struct EnvReloadRegistry { entries: Arc<Mutex<HashMap<u64, EnvReloadEntry>>>, next_id: Arc<AtomicU64> }
+
+struct EnvReloadEntry {
+  ctx: Context,
+  config: EnvConfig,
+  reader_dir: PathBuf,
+  process_env: Arc<BTreeMap<String, String>>,
+}
+pub struct RegisteredWasmBridges {
+  pub live_env: LiveEnvMap,
+  pub route_registry: wasm_bridges::ServerRouteRegistry,
+  pub kv_store: wasm_bridges::KvStore,
+  pub variables_store: wasm_bridges::VariablesStore,
+  #[cfg(feature = "http")]
+  http_bridge_ctx: Option<Context>,
+}
+pub struct NativeRuntime {
+  ctx: Context,
+  include: Include,
+  loader: WasmPluginLoader,
+  bridges: RegisteredWasmBridges,
+  env_reload: EnvReloadRegistry,
   #[cfg(feature = "template")]
-  struct ParsedTemplatePluginConfig { config: cordis_template::TemplateConfig, dir: Option<String>, routes: Vec<(String, String, bool)> }
+  template_services: TemplateServiceRegistry,
+  logger: Logger,
+  ledger_out: Option<PathBuf>,
+  kv_store_path: Option<PathBuf>,
+  _fs_mount: MountGuard,
+  _wasm_fs_mount: MountGuard,
+  watched_env_paths: Vec<PathBuf>,
+  env_watches: EnvWatchGuard,
+  env_watch_task: Option<JoinHandle<()>>,
+}
+struct EnvWatchCtx {
+  cfg_str: String,
+  env_opts: EnvLoadOptions,
+  penv: Arc<BTreeMap<String, String>>,
+  include: Include,
+  live_env: LiveEnvMap,
+  env_reload: EnvReloadRegistry,
+  logger: Logger,
+}
+#[derive(Clone, Default)]
+pub struct EnvReloadRegistry {
+  entries: Arc<Mutex<HashMap<u64, EnvReloadEntry>>>,
+  next_id: Arc<AtomicU64>,
+}
+#[cfg(feature = "template")]
+struct ParsedTemplatePluginConfig {
+  config: cordis_template::TemplateConfig,
+  dir: Option<String>,
+  routes: Vec<(String, String, bool)>,
+}
+#[cfg(feature = "template")]
+#[derive(Default)]
+struct State {
+  entries: HashMap<u64, Arc<cordis_template::TemplateService>>,
+  roots: HashMap<u64, PathBuf>,
+  initial_paths: HashMap<u64, Vec<PathBuf>>,
+  listeners: HashMap<u64, Arc<dyn Fn(TemplateServiceEvent) + Send + Sync>>,
+  archived_ledger: IntegrityLedger,
+}
+#[cfg(feature = "template")]
+#[derive(Clone, Default)]
+pub struct TemplateServiceRegistry {
+  state: Arc<Mutex<State>>,
+  next_id: Arc<AtomicU64>,
+}
+
+pub struct BuiltinComponentDeps {
+  pub fs: Fs,
+  pub logger: Logger,
+  pub base_dir: Option<PathBuf>,
+  pub env_map: Option<Arc<BTreeMap<String, String>>>,
+  pub route_registry: wasm_bridges::ServerRouteRegistry,
+  pub allow_loopback_http: bool,
+  pub wasm_loader: Option<wasm::WasmPluginLoader>,
+  pub env_reload: Option<EnvReloadRegistry>,
   #[cfg(feature = "template")]
-  #[derive(Default)] struct State { entries: HashMap<u64, Arc<cordis_template::TemplateService>>, roots: HashMap<u64, PathBuf>, initial_paths: HashMap<u64, Vec<PathBuf>>, listeners: HashMap<u64, Arc<dyn Fn(TemplateServiceEvent) + Send + Sync>>, archived_ledger: IntegrityLedger }
-  #[cfg(feature = "template")] #[derive(Clone, Default)] pub struct TemplateServiceRegistry { state: Arc<Mutex<State>>, next_id: Arc<AtomicU64> }
+  pub template_registry: Option<TemplateServiceRegistry>,
 }
-pub_structs! {
-  pub struct BuiltinComponentDeps {
-    fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm_bridges::ServerRouteRegistry,
-    allow_loopback_http: bool, wasm_loader: Option<wasm::WasmPluginLoader>, env_reload: Option<EnvReloadRegistry>,
-    #[cfg(feature = "template")] template_registry: Option<TemplateServiceRegistry>,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq)] pub struct StartupError { kind: StartupErrorKind }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupError {
+  pub kind: StartupErrorKind,
 }
-pub_enums! {
-  #[derive(Debug, Clone, PartialEq, Eq)] pub enum StartupErrorKind { MissingConfig { path: String }, BootFailed { message: String } }
-  #[cfg(feature = "template")] pub enum TemplateServiceEvent { Added(Arc<cordis_template::TemplateService>), Removed(Arc<cordis_template::TemplateService>) }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupErrorKind {
+  MissingConfig { path: String },
+  BootFailed { message: String },
 }
+#[cfg(feature = "template")]
+pub enum TemplateServiceEvent {
+  Added(Arc<cordis_template::TemplateService>),
+  Removed(Arc<cordis_template::TemplateService>),
+}
+
 pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
 pub const SSR_BRIDGE_SERVICE: &str = "std:ssr-bridge";
 pub type LiveEnvMap = Arc<RwLock<Arc<BTreeMap<String, String>>>>;
-fns! {
-  pub fn parse_env_config_value(v: &ConfigValue) -> Result<EnvConfig, String> { decode_cv(v) }
-  pub fn format_startup_error(prefix: &str, err: &dyn fmt::Display, path: Option<&str>) -> String { path.map_or_else(|| format!("{prefix}: {err}"), |p| format!("{prefix} ({p}): {err}")) }
-  #[cfg(any(feature = "hmr", feature = "builder", feature = "template"))] pub(crate) fn is_default_ignored_watch_dir(seg: &str) -> bool { crate::signing::DEFAULT_IGNORED_WATCH_DIRS.contains(&seg) }
-  fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError { CoreError::custom(format!("{ctx}: {e}")) }
-  fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), CoreError> { ctx.provide_named(k, Arc::new(v)).map(|_| ()) }
-  fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> { if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::config::extract_config::<T>(v).map_err(|e| e.to_string()) } }
-  impl StartupError { fn boot(e: impl fmt::Display) -> Self { Self { kind: StartupErrorKind::BootFailed { message: e.to_string() } } } }
-  impl EnvWatchGuard {
-    pub(crate) fn new() -> Self { Self(Vec::new()) }
-    #[cfg(feature = "builder")] pub(crate) fn push(&mut self, w: Arc<Watcher>, unsub: Box<dyn FnOnce() + Send>) { self.0.push((w, unsub)); }
-  }
-  impl Drop for EnvWatchGuard { fn drop(&mut self) { self.0.drain(..).for_each(|(w, unsub)| _ = (unsub(), w.dispose())); } }
-  impl LiveEnvReader { pub fn snapshot(&self) -> Arc<BTreeMap<String, String>> { Arc::clone(&cordis_core::lock::read(&self.0)) } }
+
+pub fn parse_env_config_value(v: &ConfigValue) -> Result<EnvConfig, String> {
+  decode_cv(v)
 }
-impl EnvReloadRegistry {
-  fns! {
-    pub fn new() -> Self { Self { entries: Arc::new(Mutex::new(HashMap::new())), next_id: Arc::new(AtomicU64::new(1)) } }
-    pub fn register(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: BTreeMap<String, String>) -> u64 { self.register_arc(ctx, config, reader_dir, Arc::new(process_env)) }
-    fn register_arc(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: Arc<BTreeMap<String, String>>) -> u64 { let id = self.next_id.fetch_add(1, Ordering::Relaxed); lock(&self.entries).insert(id, EnvReloadEntry { ctx, config, reader_dir, process_env }); id }
-    pub fn unregister(&self, id: u64) { lock(&self.entries).remove(&id); }
+pub fn format_startup_error(prefix: &str, err: &dyn fmt::Display, path: Option<&str>) -> String {
+  path.map_or_else(|| format!("{prefix}: {err}"), |p| format!("{prefix} ({p}): {err}"))
+}
+#[cfg(any(feature = "hmr", feature = "builder", feature = "template"))]
+pub(crate) fn is_default_ignored_watch_dir(seg: &str) -> bool {
+  crate::signing::DEFAULT_IGNORED_WATCH_DIRS.contains(&seg)
+}
+fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError {
+  CoreError::custom(format!("{ctx}: {e}"))
+}
+fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), CoreError> {
+  ctx.provide_named(k, Arc::new(v)).map(|_| ())
+}
+fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
+  if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::config::extract_config::<T>(v).map_err(|e| e.to_string()) }
+}
+impl StartupError {
+  fn boot(e: impl fmt::Display) -> Self {
+    Self { kind: StartupErrorKind::BootFailed { message: e.to_string() } }
   }
+}
+impl EnvWatchGuard {
+  pub(crate) fn new() -> Self {
+    Self(Vec::new())
+  }
+  #[cfg(feature = "builder")]
+  pub(crate) fn push(&mut self, w: Arc<Watcher>, unsub: Box<dyn FnOnce() + Send>) {
+    self.0.push((w, unsub));
+  }
+}
+impl Drop for EnvWatchGuard {
+  fn drop(&mut self) {
+    self.0.drain(..).for_each(|(w, unsub)| _ = (unsub(), w.dispose()));
+  }
+}
+impl LiveEnvReader {
+  pub fn snapshot(&self) -> Arc<BTreeMap<String, String>> {
+    Arc::clone(&cordis_core::lock::read(&self.0))
+  }
+}
+
+impl EnvReloadRegistry {
+  pub fn new() -> Self {
+    Self { entries: Arc::new(Mutex::new(HashMap::new())), next_id: Arc::new(AtomicU64::new(1)) }
+  }
+  pub fn register(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: BTreeMap<String, String>) -> u64 {
+    self.register_arc(ctx, config, reader_dir, Arc::new(process_env))
+  }
+  fn register_arc(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: Arc<BTreeMap<String, String>>) -> u64 {
+    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    lock(&self.entries).insert(id, EnvReloadEntry { ctx, config, reader_dir, process_env });
+    id
+  }
+  pub fn unregister(&self, id: u64) {
+    lock(&self.entries).remove(&id);
+  }
+
   pub async fn reload_all(&self) {
     let dead = |c: &Context| matches!(c.fiber().state(), FiberState::Disposed | FiberState::Unloading | FiberState::Failed);
     let snapshot: Vec<_> = {
@@ -123,11 +222,31 @@ impl EnvReloadRegistry {
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
 fn parse_template_plugin_config(v: &ConfigValue) -> Result<ParsedTemplatePluginConfig, String> {
-  priv_enums! {
-    #[derive(Deserialize)] #[serde(untagged)] enum RouteTargetDto { Path(String), Detailed { template: String, #[serde(default)] stream: bool } }
-    #[derive(Deserialize)] #[serde(untagged)] enum RoutesDto { Map(BTreeMap<String, RouteTargetDto>), List(Vec<RouteListItemDto>) }
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum RouteTargetDto {
+    Path(String),
+    Detailed {
+      template: String,
+      #[serde(default)]
+      stream: bool,
+    },
   }
-  priv_structs! { #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct RouteListItemDto { path: String, template: String, #[serde(default)] stream: bool } }
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum RoutesDto {
+    Map(BTreeMap<String, RouteTargetDto>),
+    List(Vec<RouteListItemDto>),
+  }
+
+  #[derive(Deserialize)]
+  #[serde(deny_unknown_fields)]
+  struct RouteListItemDto {
+    path: String,
+    template: String,
+    #[serde(default)]
+    stream: bool,
+  }
   if matches!(v, ConfigValue::Null) {
     return Ok(ParsedTemplatePluginConfig { config: cordis_template::TemplateConfig::default(), dir: None, routes: Vec::new() });
   }
@@ -176,11 +295,18 @@ fn parse_template_plugin_config(v: &ConfigValue) -> Result<ParsedTemplatePluginC
   }
   Ok(ParsedTemplatePluginConfig { config, dir, routes })
 }
-fns! {
-  #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
-  pub fn parse_template_config_value(v: &ConfigValue) -> Result<cordis_template::TemplateConfig, String> { parse_template_plugin_config(v).map(|p| p.config) }
-  impl RegisteredWasmBridges { pub fn dispose(&self) { #[cfg(feature = "server")] self.route_registry.detach_http_bridge(); } }
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
+pub fn parse_template_config_value(v: &ConfigValue) -> Result<cordis_template::TemplateConfig, String> {
+  parse_template_plugin_config(v).map(|p| p.config)
 }
+impl RegisteredWasmBridges {
+  pub fn dispose(&self) {
+    #[cfg(feature = "server")]
+    self.route_registry.detach_http_bridge();
+  }
+}
+
 pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
   if let Some(cap) = builtin_service_feature(name)
     && !cap.enabled
@@ -440,7 +566,12 @@ pub fn build_runtime_trust_store(trust_keys: &[String], extra_keys: &[MlDsa65Pub
 }
 type WatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
 pub(crate) struct EnvWatchGuard(Vec<WatchHandle>);
-pub_structs! { #[derive(Default)] pub struct BootOptions<'a> { base_process_env: Option<&'a BTreeMap<String, String>>, preloaded_env: Option<&'a CliEnvResult>, extra_trust_keys: &'a [MlDsa65PublicKey] } }
+#[derive(Default)]
+pub struct BootOptions<'a> {
+  pub base_process_env: Option<&'a BTreeMap<String, String>>,
+  pub preloaded_env: Option<&'a CliEnvResult>,
+  pub extra_trust_keys: &'a [MlDsa65PublicKey],
+}
 #[derive(Clone)]
 pub struct LiveEnvReader(LiveEnvMap);
 impl NativeRuntime {
@@ -721,12 +852,25 @@ async fn persist_artifact_async(path: PathBuf, label: &'static str, encoded: Res
     logger.error(vec![format!("failed to persist {label} to `{}`: {err}", path.display()).into()]);
   }
 }
-fns! {
-  #[doc(hidden)] pub fn matches_env_watch_path(names: &HashSet<String>, rel: &str, is_dir: bool) -> bool { !is_dir && names.contains(rel) }
-  pub async fn build_logger_async(config: &WorkerConfig) -> Result<Arc<LoggerService>, StartupError> { if config.log_file.is_none() { return build_logger(config); } let cfg = config.clone(); tokio::task::spawn_blocking(move || build_logger(&cfg)).await.map_err(|e| StartupError::boot(format!("logger init task failed: {e}")))? }
-  pub(crate) async fn flush_logger_async(svc: Arc<LoggerService>) { let _ = tokio::task::spawn_blocking(move || svc.flush()).await; }
-  pub async fn run_in_process_with_env(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> { run_in_process_with_boot_options(config, base_process_env, &[]).await }
+
+#[doc(hidden)]
+pub fn matches_env_watch_path(names: &HashSet<String>, rel: &str, is_dir: bool) -> bool {
+  !is_dir && names.contains(rel)
 }
+pub async fn build_logger_async(config: &WorkerConfig) -> Result<Arc<LoggerService>, StartupError> {
+  if config.log_file.is_none() {
+    return build_logger(config);
+  }
+  let cfg = config.clone();
+  tokio::task::spawn_blocking(move || build_logger(&cfg)).await.map_err(|e| StartupError::boot(format!("logger init task failed: {e}")))?
+}
+pub(crate) async fn flush_logger_async(svc: Arc<LoggerService>) {
+  let _ = tokio::task::spawn_blocking(move || svc.flush()).await;
+}
+pub async fn run_in_process_with_env(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
+  run_in_process_with_boot_options(config, base_process_env, &[]).await
+}
+
 pub async fn run_in_process_with_boot_options(
   config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey],
 ) -> Result<i32, StartupError> {
@@ -800,25 +944,59 @@ pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> 
   flush_logger_async(svc).await;
   Ok(exit_code)
 }
-fns! {
-  #[derive(Debug, Clone, PartialEq, Eq)] pub struct WatchBatch<T> { pub items: Vec<T>, pub overflowed: bool }
-  #[derive(Debug)] pub struct WatchDebouncer<T: Eq + Hash> { window: Duration, max_wait: Duration, max_pending: usize, pending: FxHashSet<T>, first_event_at: Option<Instant>, deadline: Option<Instant>, overflowed: bool }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchBatch<T> {
+  pub items: Vec<T>,
+  pub overflowed: bool,
 }
+#[derive(Debug)]
+pub struct WatchDebouncer<T: Eq + Hash> {
+  window: Duration,
+  max_wait: Duration,
+  max_pending: usize,
+  pending: FxHashSet<T>,
+  first_event_at: Option<Instant>,
+  deadline: Option<Instant>,
+  overflowed: bool,
+}
+
 impl<T: Eq + Hash> WatchDebouncer<T> {
-  fns! {
-    pub fn new(window: Duration) -> Self { Self::with_limits(window, window.saturating_mul(4), DEFAULT_WATCH_MAX_PENDING) }
-    pub fn with_limits(window: Duration, max_wait: Duration, max_pending: usize) -> Self { Self { window, max_wait: max_wait.max(window), max_pending, pending: FxHashSet::default(), first_event_at: None, deadline: None, overflowed: false } }
-    fn bump_deadline(&mut self, now: Instant) { let first = *self.first_event_at.get_or_insert(now); self.deadline = Some((now + self.window).min(first + self.max_wait)); }
-    pub fn push(&mut self, item: T, now: Instant) { if self.pending.len() < self.max_pending { self.pending.insert(item); } else if !self.pending.contains(&item) { self.overflowed = true; } self.bump_deadline(now); }
-    fn mark_overflow(&mut self, now: Instant) { self.overflowed = true; self.bump_deadline(now); }
+  pub fn new(window: Duration) -> Self {
+    Self::with_limits(window, window.saturating_mul(4), DEFAULT_WATCH_MAX_PENDING)
   }
+  pub fn with_limits(window: Duration, max_wait: Duration, max_pending: usize) -> Self {
+    Self { window, max_wait: max_wait.max(window), max_pending, pending: FxHashSet::default(), first_event_at: None, deadline: None, overflowed: false }
+  }
+  fn bump_deadline(&mut self, now: Instant) {
+    let first = *self.first_event_at.get_or_insert(now);
+    self.deadline = Some((now + self.window).min(first + self.max_wait));
+  }
+  pub fn push(&mut self, item: T, now: Instant) {
+    if self.pending.len() < self.max_pending {
+      self.pending.insert(item);
+    } else if !self.pending.contains(&item) {
+      self.overflowed = true;
+    }
+    self.bump_deadline(now);
+  }
+  fn mark_overflow(&mut self, now: Instant) {
+    self.overflowed = true;
+    self.bump_deadline(now);
+  }
+
   ref_getters! {
     deadline -> Option<Instant> : |s| s.deadline;
     pending_len -> usize : |s| s.pending.len();
     is_overflowed -> bool : |s| s.overflowed;
   }
-  fns! {
-    pub fn drain_ready(&mut self, now: Instant) -> Option<WatchBatch<T>> { if now < self.deadline? { return None; } (self.deadline, self.first_event_at) = (None, None); Some(WatchBatch { items: self.pending.drain().collect(), overflowed: std::mem::take(&mut self.overflowed) }) }
+
+  pub fn drain_ready(&mut self, now: Instant) -> Option<WatchBatch<T>> {
+    if now < self.deadline? {
+      return None;
+    }
+    (self.deadline, self.first_event_at) = (None, None);
+    Some(WatchBatch { items: self.pending.drain().collect(), overflowed: std::mem::take(&mut self.overflowed) })
   }
 }
 pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut tokio::sync::mpsc::Receiver<T>, overflow: &AtomicBool, deb: &mut WatchDebouncer<T>) -> Option<WatchBatch<T>> {
@@ -847,20 +1025,47 @@ pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut tokio::sync::mpsc::Rece
     }
   }
 }
-fns! {
-  pub async fn run_debounced_channel_loop<T: Eq + Hash, F: FnMut(WatchBatch<T>) -> Fut, Fut: Future<Output = bool>>(mut rx: tokio::sync::mpsc::Receiver<T>, overflow: Arc<AtomicBool>, mut deb: WatchDebouncer<T>, mut on_batch: F) { while let Some(batch) = next_debounced_batch(&mut rx, &overflow, &mut deb).await { if !on_batch(batch).await { break; } } }
+
+pub async fn run_debounced_channel_loop<T: Eq + Hash, F: FnMut(WatchBatch<T>) -> Fut, Fut: Future<Output = bool>>(
+  mut rx: tokio::sync::mpsc::Receiver<T>, overflow: Arc<AtomicBool>, mut deb: WatchDebouncer<T>, mut on_batch: F,
+) {
+  while let Some(batch) = next_debounced_batch(&mut rx, &overflow, &mut deb).await {
+    if !on_batch(batch).await {
+      break;
+    }
+  }
 }
+
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
 impl TemplateServiceRegistry {
-  fns! {
-    pub fn new() -> Self { Self { state: Arc::new(Mutex::new(State::default())), next_id: Arc::new(AtomicU64::new(1)) } }
-    #[doc(hidden)] pub fn identity_key(&self) -> usize { Arc::as_ptr(&self.state) as usize }
-    pub fn active_services(&self) -> Vec<Arc<cordis_template::TemplateService>> { lock(&self.state).entries.values().cloned().collect() }
-    pub fn register(&self, svc: Arc<cordis_template::TemplateService>) -> u64 { self.register_with_root_and_paths(svc, None, Vec::new()) }
-    pub fn register_with_root(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>) -> u64 { let root = root.map(|r| std::fs::canonicalize(&r).unwrap_or(r)); self.register_with_root_and_paths(svc, root, Vec::new()) }
-    #[cfg(feature = "hmr")] pub(crate) fn root_for_cache(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Option<PathBuf> { let st = lock(&self.state); st.entries.iter().find_map(|(id, svc)| Arc::ptr_eq(&svc.cache(), cache).then(|| st.roots.get(id).cloned()).flatten()) }
-    #[cfg(feature = "hmr")] pub(crate) fn initial_paths_for_cache(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Vec<PathBuf> { let st = lock(&self.state); st.entries.iter().find_map(|(id, svc)| Arc::ptr_eq(&svc.cache(), cache).then(|| st.initial_paths.get(id).cloned()).flatten()).unwrap_or_default() }
+  pub fn new() -> Self {
+    Self { state: Arc::new(Mutex::new(State::default())), next_id: Arc::new(AtomicU64::new(1)) }
   }
+  #[doc(hidden)]
+  pub fn identity_key(&self) -> usize {
+    Arc::as_ptr(&self.state) as usize
+  }
+  pub fn active_services(&self) -> Vec<Arc<cordis_template::TemplateService>> {
+    lock(&self.state).entries.values().cloned().collect()
+  }
+  pub fn register(&self, svc: Arc<cordis_template::TemplateService>) -> u64 {
+    self.register_with_root_and_paths(svc, None, Vec::new())
+  }
+  pub fn register_with_root(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>) -> u64 {
+    let root = root.map(|r| std::fs::canonicalize(&r).unwrap_or(r));
+    self.register_with_root_and_paths(svc, root, Vec::new())
+  }
+  #[cfg(feature = "hmr")]
+  pub(crate) fn root_for_cache(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Option<PathBuf> {
+    let st = lock(&self.state);
+    st.entries.iter().find_map(|(id, svc)| Arc::ptr_eq(&svc.cache(), cache).then(|| st.roots.get(id).cloned()).flatten())
+  }
+  #[cfg(feature = "hmr")]
+  pub(crate) fn initial_paths_for_cache(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Vec<PathBuf> {
+    let st = lock(&self.state);
+    st.entries.iter().find_map(|(id, svc)| Arc::ptr_eq(&svc.cache(), cache).then(|| st.initial_paths.get(id).cloned()).flatten()).unwrap_or_default()
+  }
+
   fn register_with_root_and_paths(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>, paths: Vec<PathBuf>) -> u64 {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let listeners: Vec<_> = {
@@ -936,12 +1141,37 @@ where
     .with_name(name),
   );
 }
-fns! {
-  fn emit_log(logger: &Logger, target: &str, level: u8, message: String, fields: Vec<(String, String)>) { let mut ch = if fields.is_empty() { logger.clone() } else { logger.child(fields.into_iter().map(|(k, v)| (k, LogValue::String(v)))) }; let t = target.trim(); (!t.is_empty()).then(|| ch.name = t.to_owned()); let args = vec![message.into()]; match level { 0 => ch.error(args), 1 => ch.warn(args), 2 => ch.info(args), 3 => ch.debug(args), _ => ch.trace(args) } }
-  fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutput, CoreError> { Ok(EffectOutput::sync(move || { let _ = f(); Ok(()) })) }
-  fn resolve_kv_store_path(kv_store: Option<&str>, base_dir: &Path, cfg_dir: &Path) -> Option<PathBuf> { match kv_store.map(str::trim).filter(|s| !s.is_empty()) { Some(raw) if raw.eq_ignore_ascii_case("memory") => None, Some(raw) => Some(resolve_relative_path(base_dir, raw)), None => Some(cfg_dir.join(".cordis").join("kv.postcard")) } }
-  fn reg_sync<F: Fn(Context, Arc<ConfigValue>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(map: &ComponentMap, name: &'static str, f: F) { map.register(name, CoreComponent::with_config::<ConfigValue, _>(f).with_name(name)); }
+
+fn emit_log(logger: &Logger, target: &str, level: u8, message: String, fields: Vec<(String, String)>) {
+  let mut ch = if fields.is_empty() { logger.clone() } else { logger.child(fields.into_iter().map(|(k, v)| (k, LogValue::String(v)))) };
+  let t = target.trim();
+  (!t.is_empty()).then(|| ch.name = t.to_owned());
+  let args = vec![message.into()];
+  match level {
+    0 => ch.error(args),
+    1 => ch.warn(args),
+    2 => ch.info(args),
+    3 => ch.debug(args),
+    _ => ch.trace(args),
+  }
 }
+fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutput, CoreError> {
+  Ok(EffectOutput::sync(move || {
+    let _ = f();
+    Ok(())
+  }))
+}
+fn resolve_kv_store_path(kv_store: Option<&str>, base_dir: &Path, cfg_dir: &Path) -> Option<PathBuf> {
+  match kv_store.map(str::trim).filter(|s| !s.is_empty()) {
+    Some(raw) if raw.eq_ignore_ascii_case("memory") => None,
+    Some(raw) => Some(resolve_relative_path(base_dir, raw)),
+    None => Some(cfg_dir.join(".cordis").join("kv.postcard")),
+  }
+}
+fn reg_sync<F: Fn(Context, Arc<ConfigValue>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(map: &ComponentMap, name: &'static str, f: F) {
+  map.register(name, CoreComponent::with_config::<ConfigValue, _>(f).with_name(name));
+}
+
 async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<(Arc<Watcher>, Box<dyn FnOnce() + Send>)>, Option<mpsc::Receiver<()>>) {
   if by_dir.is_empty() {
     return (Vec::new(), None);

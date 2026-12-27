@@ -16,75 +16,169 @@ use std::{
   path::PathBuf,
   sync::LazyLock,
 };
-pub_structs! {
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct CliSyntaxError { command: String, message: String }
-  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct CliOutputOptions { quiet: bool, verbose: bool, color: ColorChoice }
-  #[derive(Debug, Clone, Default, PartialEq, Eq)] pub struct GlobalOptions { cwd: Option<PathBuf>, quiet: bool, verbose: bool, color: ColorChoice }
-  #[derive(Debug, Clone, Copy)] pub struct OptSpec { long: &'static str, short: Option<char>, short_aliases: &'static [char], kind: OptKind, desc: &'static str, values: &'static [&'static str], value_aliases: &'static [&'static str] }
-  #[derive(Debug, Clone, Copy)] pub struct CmdSpec { name: &'static str, aliases: &'static [&'static str], subcommands: &'static [&'static str], usage: &'static str, desc: &'static str, options: &'static [OptSpec] }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSyntaxError {
+  pub command: String,
+  pub message: String,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CliOutputOptions {
+  pub quiet: bool,
+  pub verbose: bool,
+  pub color: ColorChoice,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalOptions {
+  pub cwd: Option<PathBuf>,
+  pub quiet: bool,
+  pub verbose: bool,
+  pub color: ColorChoice,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct OptSpec {
+  pub long: &'static str,
+  pub short: Option<char>,
+  pub short_aliases: &'static [char],
+  pub kind: OptKind,
+  pub desc: &'static str,
+  pub values: &'static [&'static str],
+  pub value_aliases: &'static [&'static str],
+}
+#[derive(Debug, Clone, Copy)]
+pub struct CmdSpec {
+  pub name: &'static str,
+  pub aliases: &'static [&'static str],
+  pub subcommands: &'static [&'static str],
+  pub usage: &'static str,
+  pub desc: &'static str,
+  pub options: &'static [OptSpec],
+}
+
 impl_err!(CliSyntaxError, |s, f| if s.command.is_empty() { f.write_str(&s.message) } else { write!(f, "{}: {}", s.command, s.message) });
-pub_enums! {
-  #[derive(Debug, Clone, PartialEq, Eq)] pub enum CliError { Syntax(CliSyntaxError), Runtime(String) }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum OptKind { Bool, Value(&'static str), OptionalValue(&'static str), Multi(&'static str) }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliError {
+  Syntax(CliSyntaxError),
+  Runtime(String),
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptKind {
+  Bool,
+  Value(&'static str),
+  OptionalValue(&'static str),
+  Multi(&'static str),
+}
+
 impl_err!(CliError, |s, f| match s {
   Self::Syntax(e) => write!(f, "{e}"),
   Self::Runtime(m) => f.write_str(m),
 });
 impl_from_err!(CliError; CliSyntaxError => Syntax);
-fns! {
-  fn syn(cmd: &str, msg: impl Into<String>) -> CliError { CliError::Syntax(CliSyntaxError { command: cmd.into(), message: msg.into() }) }
-  const fn cmd_index(name: &str) -> Option<usize> { match name.as_bytes() { b"" => Some(0), b"help" | b"h" => Some(1), b"init" => Some(2), b"new" | b"create" => Some(3), b"run" | b"start" => Some(4), b"dev" => Some(5), b"build" => Some(6), b"info" => Some(7), b"check" | b"validate" => Some(8), b"config" => Some(9), b"doctor" => Some(10), b"keygen" => Some(11), b"sign-wasm" => Some(12), b"sign-ledger" => Some(13), b"verify-ledger" => Some(14), b"verify-wasm" => Some(15), b"wit" => Some(16), b"schema" => Some(17), b"manifest" => Some(18), b"completions" | b"completion" => Some(19), _ => None, } }
-  pub fn find_command(name: &str) -> Option<&'static CmdSpec> { cmd_index(name).map(|i| &CMD_SPECS[i]) }
-  #[cfg(not(target_arch = "wasm32"))] pub fn discover_config_path(start_dir: &std::path::Path) -> String { start_dir.ancestors().find_map(|d| ["cordis.yml", "cordis.yaml"].into_iter().map(|n| d.join(n)).find(|p| p.is_file())).map_or_else(|| "./cordis.yml".to_owned(), |p| p.to_string_lossy().into_owned()) }
-  fn format_did_you_mean(input: &str, cands: &[&str], prefix: &str) -> String { find_closest_match(&input.to_ascii_lowercase(), cands).map_or_else(String::new, |m| format!(" Did you mean '{prefix}{m}'?")) }
-  fn format_invalid_opt_value(lbl: &str, raw: &str, valid: &[&str]) -> String { format!("invalid value `{raw}` for `{lbl}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(raw, valid, "")) }
-  fn split_long_opt(tok: &str) -> Option<(&str, Option<&str>)> { tok.strip_prefix("--").map(|rest| rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v)))) }
-  pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String { let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") }; if use_color { format!("\x1b[1;31mcordis{p} error:\x1b[0m {msg}\nRun `cordis{p} --help` for usage.") } else { format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.") } }
-  impl ColorChoice {
-    pub fn use_color_with_env(
-      self, is_tty: bool, no_color: Option<&str>, clicolor_force: Option<&str>, force_color: Option<&str>, clicolor: Option<&str>, term: Option<&str>,
-    ) -> bool {
-      match self {
-        Self::Always => true,
-        Self::Never => false,
-        Self::Auto => {
-          if no_color.is_some_and(|v| !v.is_empty()) {
-            return false;
-          }
-          let is_forced = |v: Option<&str>| v.is_some_and(|s| !s.is_empty() && s != "0");
-          if is_forced(clicolor_force) || is_forced(force_color) {
-            return true;
-          }
-          if clicolor == Some("0") || term.is_some_and(|t| t.eq_ignore_ascii_case("dumb")) {
-            return false;
-          }
-          is_tty
-        }
-      }
-    }
-    pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool { self.use_color_with_env(is_tty, no_color_env, None, None, None, None) }
-    fn should_color_with_tty(self, is_tty: bool) -> bool {
-      if !matches!(self, Self::Auto) {
-        return matches!(self, Self::Always);
-      }
-      let (nc, cf, fc, cc, tm) = (
-        std::env::var("NO_COLOR").ok(),
-        std::env::var("CLICOLOR_FORCE").ok(),
-        std::env::var("FORCE_COLOR").ok(),
-        std::env::var("CLICOLOR").ok(),
-        std::env::var("TERM").ok(),
-      );
-      self.use_color_with_env(is_tty, nc.as_deref(), cf.as_deref(), fc.as_deref(), cc.as_deref(), tm.as_deref())
-    }
-    pub fn should_color_stdout(self) -> bool { self.should_color_with_tty(std::io::IsTerminal::is_terminal(&std::io::stdout())) }
-    pub fn should_color_stderr(self) -> bool { self.should_color_with_tty(std::io::IsTerminal::is_terminal(&std::io::stderr())) }
-  }
-  impl GlobalOptions { pub const fn output_options(&self) -> CliOutputOptions { CliOutputOptions { quiet: self.quiet, verbose: self.verbose, color: self.color } } }
-  impl OptSpec { pub(crate) fn all_shorts(&self) -> impl Iterator<Item = char> + '_ { self.short.into_iter().chain(self.short_aliases.iter().copied()) } }
-  impl CmdOptIndex { #[inline] fn get_short(&self, ch: char) -> Option<usize> { let b = u32::from(ch); (b < 128).then(|| self.by_short[b as usize]).filter(|&i| i != u8::MAX).map(usize::from) } }
+
+fn syn(cmd: &str, msg: impl Into<String>) -> CliError {
+  CliError::Syntax(CliSyntaxError { command: cmd.into(), message: msg.into() })
 }
+const fn cmd_index(name: &str) -> Option<usize> {
+  match name.as_bytes() {
+    b"" => Some(0),
+    b"help" | b"h" => Some(1),
+    b"init" => Some(2),
+    b"new" | b"create" => Some(3),
+    b"run" | b"start" => Some(4),
+    b"dev" => Some(5),
+    b"build" => Some(6),
+    b"info" => Some(7),
+    b"check" | b"validate" => Some(8),
+    b"config" => Some(9),
+    b"doctor" => Some(10),
+    b"keygen" => Some(11),
+    b"sign-wasm" => Some(12),
+    b"sign-ledger" => Some(13),
+    b"verify-ledger" => Some(14),
+    b"verify-wasm" => Some(15),
+    b"wit" => Some(16),
+    b"schema" => Some(17),
+    b"manifest" => Some(18),
+    b"completions" | b"completion" => Some(19),
+    _ => None,
+  }
+}
+pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
+  cmd_index(name).map(|i| &CMD_SPECS[i])
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn discover_config_path(start_dir: &std::path::Path) -> String {
+  start_dir.ancestors().find_map(|d| ["cordis.yml", "cordis.yaml"].into_iter().map(|n| d.join(n)).find(|p| p.is_file())).map_or_else(|| "./cordis.yml".to_owned(), |p| p.to_string_lossy().into_owned())
+}
+fn format_did_you_mean(input: &str, cands: &[&str], prefix: &str) -> String {
+  find_closest_match(&input.to_ascii_lowercase(), cands).map_or_else(String::new, |m| format!(" Did you mean '{prefix}{m}'?"))
+}
+fn format_invalid_opt_value(lbl: &str, raw: &str, valid: &[&str]) -> String {
+  format!("invalid value `{raw}` for `{lbl}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(raw, valid, ""))
+}
+fn split_long_opt(tok: &str) -> Option<(&str, Option<&str>)> {
+  tok.strip_prefix("--").map(|rest| rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v))))
+}
+pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String {
+  let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
+  if use_color { format!("\x1b[1;31mcordis{p} error:\x1b[0m {msg}\nRun `cordis{p} --help` for usage.") } else { format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.") }
+}
+impl ColorChoice {
+  pub fn use_color_with_env(self, is_tty: bool, no_color: Option<&str>, clicolor_force: Option<&str>, force_color: Option<&str>, clicolor: Option<&str>, term: Option<&str>) -> bool {
+    match self {
+      Self::Always => true,
+      Self::Never => false,
+      Self::Auto => {
+        if no_color.is_some_and(|v| !v.is_empty()) {
+          return false;
+        }
+        let is_forced = |v: Option<&str>| v.is_some_and(|s| !s.is_empty() && s != "0");
+        if is_forced(clicolor_force) || is_forced(force_color) {
+          return true;
+        }
+        if clicolor == Some("0") || term.is_some_and(|t| t.eq_ignore_ascii_case("dumb")) {
+          return false;
+        }
+        is_tty
+      }
+    }
+  }
+  pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool {
+    self.use_color_with_env(is_tty, no_color_env, None, None, None, None)
+  }
+  fn should_color_with_tty(self, is_tty: bool) -> bool {
+    if !matches!(self, Self::Auto) {
+      return matches!(self, Self::Always);
+    }
+    let (nc, cf, fc, cc, tm) = (std::env::var("NO_COLOR").ok(), std::env::var("CLICOLOR_FORCE").ok(), std::env::var("FORCE_COLOR").ok(), std::env::var("CLICOLOR").ok(), std::env::var("TERM").ok());
+    self.use_color_with_env(is_tty, nc.as_deref(), cf.as_deref(), fc.as_deref(), cc.as_deref(), tm.as_deref())
+  }
+  pub fn should_color_stdout(self) -> bool {
+    self.should_color_with_tty(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+  }
+  pub fn should_color_stderr(self) -> bool {
+    self.should_color_with_tty(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+  }
+}
+impl GlobalOptions {
+  pub const fn output_options(&self) -> CliOutputOptions {
+    CliOutputOptions { quiet: self.quiet, verbose: self.verbose, color: self.color }
+  }
+}
+impl OptSpec {
+  pub(crate) fn all_shorts(&self) -> impl Iterator<Item = char> + '_ {
+    self.short.into_iter().chain(self.short_aliases.iter().copied())
+  }
+}
+impl CmdOptIndex {
+  #[inline]
+  fn get_short(&self, ch: char) -> Option<usize> {
+    let b = u32::from(ch);
+    (b < 128).then(|| self.by_short[b as usize]).filter(|&i| i != u8::MAX).map(usize::from)
+  }
+}
+
 str_enum! {
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
   pub enum Shell { Bash => "bash", Zsh => "zsh", Fish => "fish", PowerShell => "powershell" | "pwsh" | "ps1" }
@@ -109,31 +203,42 @@ macro_rules! cmd_table {
     &[$(CmdSpec { name: $n, aliases: &[$($a),*], subcommands: &[$($($sc),*)?], usage: $u, desc: $d, options: $opts }),*]
   };
 }
-consts! {
-  H: OptSpec = opt!(b "help", Some('h'), "Show help"); MD: OptSpec = opt!(v "mode", Some('m'), "mode", "Environment mode");
-  EF: OptSpec = opt!(m "env-file", None, "path", "Explicit .env file path"); NE: OptSpec = opt!(b "no-env", None, "Disable automatic .env loading");
-  EP: OptSpec = opt!(v "env-prefix", None, "prefix", "Prefixed env override namespace"); NEP: OptSpec = opt!(b "no-env-prefix", None, "Disable prefixed env overrides");
-  CF: OptSpec = opt!(m "config", None, "key=val", "Override config key via dot-path");
-  LL: OptSpec = opt!(v "log-level", None, "level", "Log level", ["trace", "debug", "info", "warn", "error", "silent"]);
-  LF: OptSpec = opt!(v "log-format", None, "fmt", "Log format (pretty, json)", ["pretty", "json"], ["text"]);
-  WP: OptSpec = opt!(v "wasm-profile", None, "prof", "WASM profile", ["minimal", "standard", "polyglot"], ["strict", "balanced", "permissive"]);
-  WS: OptSpec = opt!(m "wasm", None, "path", "Load .wasm plugin"); WM: OptSpec = opt!(m "wasm-manifest", None, "path", "Explicit .wasm manifest");
-  WI: OptSpec = opt!(m "wasm-inject", None, "svc", "Inject host service"); EA: OptSpec = opt!(m "env-allow", None, "key", "Allow env var for WASM");
-  TK: OptSpec = opt!(m "trust-key", None, "path", "Trusted ML-DSA-65 pubkey, trust store, or dir (repeatable)");
-  TS: OptSpec = opt!(m "trust-store", None, "path", "Trusted ML-DSA-65 postcard trust store (repeatable)");
-  UW: OptSpec = opt!(b "allow-unsigned-wasm", None, "Disable strict WASM signature check (dev/local only)");
-  LH: OptSpec = opt!(b "allow-loopback-http", None, "Allow loopback HTTP"); TG: OptSpec = opt!(v "target", None, "target", "WASM build target");
-  WD: OptSpec = opt!(v "world", None, "world", "WIT world", ["plugin", "wasi-http", "wasi-cloud"]); RL: OptSpec = opt!(b "release", None, "Release build");
-  JB: OptSpec = opt!(v "jobs", Some('j'), "n", "Max parallel builds"); PL: OptSpec = opt!(m "plugin", Some('p'), "id", "Build only the specified plugin ID");
-  SK: OptSpec = opt!(v "sign-key", None, "path", "ML-DSA-65 secret key for signing built plugins"); JS: OptSpec = opt!(b "json", None, "Emit JSON");
-  GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format", ["dot", "mermaid", "postcard"], ["graphviz", "mmd"]);
-  OUT: OptSpec = opt!(v "out", Some('o'), "path", "Output file path"); KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key file (mode 0600)");
-  LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown"); PT: OptSpec = opt!(v "port", None, "port", "Override server bind port");
-  HS: OptSpec = opt!(v "host", None, "host", "Override server bind host"); LS: OptSpec = opt!(v "listen", None, "addr", "Override server bind host:port");
-  VAR: OptSpec = opt!(m "variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
-  KV: OptSpec = opt!(v "kv-store", None, "path", "WASI Cloud KV store snapshot path");
-  DIR: OptSpec = opt!(m "dir", None, "spec", "Preopen host dir for WASI (HOST_DIR[::GUEST_DIR[:ro|:rw]])");
-}
+const H: OptSpec = opt!(b "help", Some('h'), "Show help");
+const MD: OptSpec = opt!(v "mode", Some('m'), "mode", "Environment mode");
+const EF: OptSpec = opt!(m "env-file", None, "path", "Explicit .env file path");
+const NE: OptSpec = opt!(b "no-env", None, "Disable automatic .env loading");
+const EP: OptSpec = opt!(v "env-prefix", None, "prefix", "Prefixed env override namespace");
+const NEP: OptSpec = opt!(b "no-env-prefix", None, "Disable prefixed env overrides");
+const CF: OptSpec = opt!(m "config", None, "key=val", "Override config key via dot-path");
+const LL: OptSpec = opt!(v "log-level", None, "level", "Log level", ["trace", "debug", "info", "warn", "error", "silent"]);
+const LF: OptSpec = opt!(v "log-format", None, "fmt", "Log format (pretty, json)", ["pretty", "json"], ["text"]);
+const WP: OptSpec = opt!(v "wasm-profile", None, "prof", "WASM profile", ["minimal", "standard", "polyglot"], ["strict", "balanced", "permissive"]);
+const WS: OptSpec = opt!(m "wasm", None, "path", "Load .wasm plugin");
+const WM: OptSpec = opt!(m "wasm-manifest", None, "path", "Explicit .wasm manifest");
+const WI: OptSpec = opt!(m "wasm-inject", None, "svc", "Inject host service");
+const EA: OptSpec = opt!(m "env-allow", None, "key", "Allow env var for WASM");
+const TK: OptSpec = opt!(m "trust-key", None, "path", "Trusted ML-DSA-65 pubkey, trust store, or dir (repeatable)");
+const TS: OptSpec = opt!(m "trust-store", None, "path", "Trusted ML-DSA-65 postcard trust store (repeatable)");
+const UW: OptSpec = opt!(b "allow-unsigned-wasm", None, "Disable strict WASM signature check (dev/local only)");
+const LH: OptSpec = opt!(b "allow-loopback-http", None, "Allow loopback HTTP");
+const TG: OptSpec = opt!(v "target", None, "target", "WASM build target");
+const WD: OptSpec = opt!(v "world", None, "world", "WIT world", ["plugin", "wasi-http", "wasi-cloud"]);
+const RL: OptSpec = opt!(b "release", None, "Release build");
+const JB: OptSpec = opt!(v "jobs", Some('j'), "n", "Max parallel builds");
+const PL: OptSpec = opt!(m "plugin", Some('p'), "id", "Build only the specified plugin ID");
+const SK: OptSpec = opt!(v "sign-key", None, "path", "ML-DSA-65 secret key for signing built plugins");
+const JS: OptSpec = opt!(b "json", None, "Emit JSON");
+const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format", ["dot", "mermaid", "postcard"], ["graphviz", "mmd"]);
+const OUT: OptSpec = opt!(v "out", Some('o'), "path", "Output file path");
+const KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key file (mode 0600)");
+const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown");
+const PT: OptSpec = opt!(v "port", None, "port", "Override server bind port");
+const HS: OptSpec = opt!(v "host", None, "host", "Override server bind host");
+const LS: OptSpec = opt!(v "listen", None, "addr", "Override server bind host:port");
+const VAR: OptSpec = opt!(m "variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
+const KV: OptSpec = opt!(v "kv-store", None, "path", "WASI Cloud KV store snapshot path");
+const DIR: OptSpec = opt!(m "dir", None, "spec", "Preopen host dir for WASI (HOST_DIR[::GUEST_DIR[:ro|:rw]])");
+
 pub(crate) const ROOT_O: &[OptSpec] = &[
   opt!(b "version", Some('v'), ['V'], "Show version"),
   opt!(v "cwd", Some('C'), "dir", "Change working directory"),
@@ -220,7 +325,10 @@ pub fn validate_wasm_build_target(raw: &str) -> Result<&str, String> {
   ensure(ok, || format!("invalid WASM build target `{raw}`: expected a valid Rust target triple such as `wasm32-wasip2`"))?;
   Ok(raw)
 }
-priv_structs! { struct CmdOptIndex { by_long: FxHashMap<&'static str, u8>, by_short: [u8; 128] } }
+struct CmdOptIndex {
+  by_long: FxHashMap<&'static str, u8>,
+  by_short: [u8; 128],
+}
 fn opt_index_for_idx(cmd_idx: usize) -> &'static CmdOptIndex {
   static OPT_INDICES: LazyLock<Vec<CmdOptIndex>> = LazyLock::new(|| {
     CMD_SPECS
@@ -365,67 +473,27 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
-fn levenshtein_bounded<T: Eq>(mut a: &[T], mut b: &[T], max_d: usize) -> usize {
-  if !a.is_empty() && !b.is_empty() {
-    if a[0] == b[0] {
-      let p = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-      (a, b) = (&a[p..], &b[p..]);
-    }
-    if !a.is_empty() && !b.is_empty() && a[a.len() - 1] == b[b.len() - 1] {
-      let s = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
-      (a, b) = (&a[..a.len() - s], &b[..b.len() - s]);
-    }
-  }
-  if a.is_empty() || b.is_empty() {
-    return a.len().max(b.len());
-  }
-  if a.len().abs_diff(b.len()) > max_d {
-    return max_d + 1;
-  }
-  let m = b.len();
-  let inf = (max_d + 1) as u8;
-  let mut stack = [inf; 128];
-  let mut heap = Vec::new();
-  let (mut prev, mut curr) = if m < 63 {
-    stack.split_at_mut(64)
-  } else {
-    heap.resize((m + 2) * 2, inf);
-    heap.split_at_mut(m + 2)
-  };
-  for (j, slot) in prev.iter_mut().enumerate().take((max_d + 1).min(m + 1)) {
-    *slot = j as u8;
-  }
+fn levenshtein(a: &[char], b: &[char]) -> usize {
+  let mut prev: Vec<usize> = (0..=b.len()).collect();
+  let mut curr = vec![0; b.len() + 1];
   for (i, ca) in a.iter().enumerate() {
-    let lo = i.saturating_sub(max_d);
-    let hi = (i + max_d + 1).min(m);
-    curr[lo] = if lo == 0 { (i + 1) as u8 } else { inf };
-    prev[hi + 1] = inf;
-    let mut row_min = curr[lo];
-    for j in lo..hi {
-      let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + u8::from(ca != &b[j]));
-      curr[j + 1] = v;
-      row_min = row_min.min(v);
-    }
-    if row_min > max_d as u8 {
-      return max_d + 1;
+    curr[0] = i + 1;
+    for (j, cb) in b.iter().enumerate() {
+      curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
     }
     std::mem::swap(&mut prev, &mut curr);
   }
-  usize::from(prev[m])
+  prev[b.len()]
 }
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
-  let (mut cap, ascii, mut best) = ((input.len() / 2).clamp(1, 3), input.is_ascii(), None::<(usize, &'a str)>);
+  let a: Vec<char> = input.chars().collect();
+  let (mut cap, mut best) = ((input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>);
   for &c in cands {
-    let both_ascii = ascii && c.is_ascii();
-    if both_ascii && input.len().abs_diff(c.len()) > cap {
+    let b: Vec<char> = c.chars().collect();
+    if a.len().abs_diff(b.len()) > cap {
       continue;
     }
-    let d = if both_ascii {
-      levenshtein_bounded(input.as_bytes(), c.as_bytes(), cap)
-    } else {
-      let (ac, bc): (Vec<char>, Vec<char>) = (input.chars().collect(), c.chars().collect());
-      levenshtein_bounded(&ac, &bc, cap)
-    };
+    let d = levenshtein(&a, &b);
     if d <= cap && best.is_none_or(|(bd, _)| d < bd) {
       best = Some((d, c));
       if d == 0 {
@@ -519,22 +587,71 @@ pub fn show_command_help(name: &str) -> Option<String> {
 mod rt {
   use super::*;
   const MAX_CMD_OPTS: usize = 40;
-  priv_structs! { struct Parsed<'a> { idx: &'static CmdOptIndex, pos: Vec<&'a str>, flags: u64, set_vals: u64, last: [Option<&'a str>; MAX_CMD_OPTS], multi: Vec<(u8, &'a str)> } }
-  fns! {
-    impl<'a> Parsed<'a> {
-      fn new(idx: &'static CmdOptIndex) -> Self { Self { idx, pos: Vec::new(), flags: 0, set_vals: 0, last: [None; MAX_CMD_OPTS], multi: Vec::new() } }
-      #[inline] fn set_flag_idx(&mut self, oi: usize, v: bool) { if oi < 64 { if v { self.flags |= 1u64 << oi } else { self.flags &= !(1u64 << oi) } } }
-      #[inline] fn push_val_idx(&mut self, oi: usize, is_multi: bool, v: &'a str) { if oi < MAX_CMD_OPTS { self.last[oi] = Some(v); self.set_vals |= 1u64 << oi; }; if is_multi { self.multi.push((oi as u8, v)); } }
-      #[inline] fn fl(&self, k: &str) -> bool { self.flags != 0 && self.idx.by_long.get(k).is_some_and(|&oi| (self.flags & (1u64 << oi)) != 0) }
-      #[inline] fn opt(&self, k: &str) -> Option<&'a str> { (self.set_vals != 0).then(|| self.idx.by_long.get(k).and_then(|&oi| self.last.get(usize::from(oi)).copied().flatten())).flatten() }
-      #[inline] fn sopt(&self, k: &str) -> Option<String> { self.opt(k).map(str::to_owned) }
-      fn vals_iter<'b>(&'b self, k: &str) -> impl Iterator<Item = &'a str> + 'b { let t = (!self.multi.is_empty()).then(|| self.idx.by_long.get(k).copied()).flatten(); self.multi.iter().filter_map(move |&(oi, v)| (t == Some(oi)).then_some(v)) }
-      fn list(&self, k: &str) -> Vec<String> { if self.multi.is_empty() { Vec::new() } else { self.vals_iter(k).map(str::to_owned).collect() } }
-      fn req(&self, c: &str, i: usize, m: &str) -> Result<String, CliError> { self.pos.get(i).copied().map(str::to_owned).ok_or_else(|| syn(c, m)) }
-      fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> { if !self.multi.is_empty() { self.vals_iter("wasm").try_for_each(|w| validate_wasm_plugin_path(w).map(|_| base.push(w.to_owned())).map_err(|e| syn(c, e.to_string())))?; } Ok(base) }
-      fn trust_keys(&self, mut base: Vec<String>) -> Vec<String> { if !self.multi.is_empty() { base.extend(self.vals_iter("trust-key").chain(self.vals_iter("trust-store")).map(str::to_owned)); } base }
+  struct Parsed<'a> {
+    idx: &'static CmdOptIndex,
+    pos: Vec<&'a str>,
+    flags: u64,
+    set_vals: u64,
+    last: [Option<&'a str>; MAX_CMD_OPTS],
+    multi: Vec<(u8, &'a str)>,
+  }
+
+  impl<'a> Parsed<'a> {
+    fn new(idx: &'static CmdOptIndex) -> Self {
+      Self { idx, pos: Vec::new(), flags: 0, set_vals: 0, last: [None; MAX_CMD_OPTS], multi: Vec::new() }
+    }
+    #[inline]
+    fn set_flag_idx(&mut self, oi: usize, v: bool) {
+      if oi < 64 {
+        if v { self.flags |= 1u64 << oi } else { self.flags &= !(1u64 << oi) }
+      }
+    }
+    #[inline]
+    fn push_val_idx(&mut self, oi: usize, is_multi: bool, v: &'a str) {
+      if oi < MAX_CMD_OPTS {
+        self.last[oi] = Some(v);
+        self.set_vals |= 1u64 << oi;
+      };
+      if is_multi {
+        self.multi.push((oi as u8, v));
+      }
+    }
+    #[inline]
+    fn fl(&self, k: &str) -> bool {
+      self.flags != 0 && self.idx.by_long.get(k).is_some_and(|&oi| (self.flags & (1u64 << oi)) != 0)
+    }
+    #[inline]
+    fn opt(&self, k: &str) -> Option<&'a str> {
+      (self.set_vals != 0).then(|| self.idx.by_long.get(k).and_then(|&oi| self.last.get(usize::from(oi)).copied().flatten())).flatten()
+    }
+    #[inline]
+    fn sopt(&self, k: &str) -> Option<String> {
+      self.opt(k).map(str::to_owned)
+    }
+    fn vals_iter<'b>(&'b self, k: &str) -> impl Iterator<Item = &'a str> + 'b {
+      let t = (!self.multi.is_empty()).then(|| self.idx.by_long.get(k).copied()).flatten();
+      self.multi.iter().filter_map(move |&(oi, v)| (t == Some(oi)).then_some(v))
+    }
+    fn list(&self, k: &str) -> Vec<String> {
+      if self.multi.is_empty() { Vec::new() } else { self.vals_iter(k).map(str::to_owned).collect() }
+    }
+    fn req(&self, c: &str, i: usize, m: &str) -> Result<String, CliError> {
+      self.pos.get(i).copied().map(str::to_owned).ok_or_else(|| syn(c, m))
+    }
+    fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> {
+      if !self.multi.is_empty() {
+        self.vals_iter("wasm").try_for_each(|w| validate_wasm_plugin_path(w).map(|_| base.push(w.to_owned())).map_err(|e| syn(c, e.to_string())))?;
+      }
+      Ok(base)
+    }
+    fn trust_keys(&self, mut base: Vec<String>) -> Vec<String> {
+      if !self.multi.is_empty() {
+        base.extend(self.vals_iter("trust-key").chain(self.vals_iter("trust-store")).map(str::to_owned));
+      }
+      base
     }
   }
+
   impl<'a> Parsed<'a> {
     fn env(&self, c: &str) -> Result<EnvLoadOptions, CliError> {
       let (no_prefix, raw_prefix) = (self.fl("no-env-prefix"), self.opt("env-prefix").map(str::trim));
@@ -589,16 +706,38 @@ mod rt {
     BuildOptions => Self { path: crate::DEFAULT_CONFIG_PATH.into(), build: BuildRunOptions::default(), env: EnvLoadOptions::default(), config_overrides: vec![], plugins: vec![], trust_keys: vec![], allow_unsigned_wasm: false, json: false, watch: false, run: false };
     DoctorOptions => Self { path: crate::DEFAULT_CONFIG_PATH.into(), target: None, extra_plugins: vec![], trust_keys: vec![], allow_unsigned_wasm: false, env: EnvLoadOptions::default(), config_overrides: vec![], json: false, fix: false, dry_run: false };
   }
-  pub_enums! {
-    #[derive(Debug, Clone, PartialEq, Eq)] pub enum ManifestAction { Compile { input_path: String, out_path: Option<String> }, Inspect { path: String, json: bool }, Validate { path: String, json: bool } }
-    #[derive(Debug, Clone, PartialEq)] #[allow(clippy::large_enum_variant)]
-    pub enum CliAction {
-      None, Output(String), Init(CreateArgs), New(CreateArgs), Run(RunOptions), Dev(Box<DevOptions>), Build(BuildOptions), Info(InfoOptions), Check(CheckOptions),
-      Config(ConfigOptions), Doctor(DoctorOptions), Keygen(KeygenOptions), SignWasm(SignWasmOptions), SignLedger(SignLedgerOptions), VerifyLedger(VerifyLedgerOptions),
-      VerifyWasm(VerifyWasmOptions), Wit { version: String, world: String, out_path: Option<String> }, Schema { service: Option<String>, schema_path: Option<String>, out_path: Option<String> },
-      Manifest(ManifestAction), Completions(Shell),
-    }
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub enum ManifestAction {
+    Compile { input_path: String, out_path: Option<String> },
+    Inspect { path: String, json: bool },
+    Validate { path: String, json: bool },
   }
+  #[derive(Debug, Clone, PartialEq)]
+  #[allow(clippy::large_enum_variant)]
+  pub enum CliAction {
+    None,
+    Output(String),
+    Init(CreateArgs),
+    New(CreateArgs),
+    Run(RunOptions),
+    Dev(Box<DevOptions>),
+    Build(BuildOptions),
+    Info(InfoOptions),
+    Check(CheckOptions),
+    Config(ConfigOptions),
+    Doctor(DoctorOptions),
+    Keygen(KeygenOptions),
+    SignWasm(SignWasmOptions),
+    SignLedger(SignLedgerOptions),
+    VerifyLedger(VerifyLedgerOptions),
+    VerifyWasm(VerifyWasmOptions),
+    Wit { version: String, world: String, out_path: Option<String> },
+    Schema { service: Option<String>, schema_path: Option<String>, out_path: Option<String> },
+    Manifest(ManifestAction),
+    Completions(Shell),
+  }
+
   pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliError> {
     parse_args_impl(args, base)
   }
@@ -772,7 +911,11 @@ mod rt {
     let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect();
     if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) }
   }
-  priv_enums! { #[derive(Clone, Copy)] enum OptLabel<'a> { Long(&'a str), Short(char) } }
+  #[derive(Clone, Copy)]
+  enum OptLabel<'a> {
+    Long(&'a str),
+    Short(char),
+  }
   impl OptLabel<'_> {
     fn render(self) -> String {
       match self {
@@ -886,7 +1029,17 @@ mod rt {
     let text = crate::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES).map_err(|e| CliError::Runtime(format!("read `--variable` file `{trimmed}`: {e}")))?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     #[cfg(any(feature = "json", feature = "builder"))]
-    priv_enums! { #[derive(Deserialize)] #[serde(untagged)] enum VarScalar { Str(String), Bool(bool), Int(i64), Uint(u64), Float(f64), #[cfg(feature = "builder")] Datetime(toml::value::Datetime) } }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum VarScalar {
+      Str(String),
+      Bool(bool),
+      Int(i64),
+      Uint(u64),
+      Float(f64),
+      #[cfg(feature = "builder")]
+      Datetime(toml::value::Datetime),
+    }
     #[cfg(any(feature = "json", feature = "builder"))]
     let push_map = |out: &mut Vec<(String, String)>, map: std::collections::BTreeMap<String, VarScalar>| -> Result<(), CliError> {
       use VarScalar::*;
@@ -944,11 +1097,30 @@ mod rt {
     }
     Ok(())
   }
-  fns! {
-    pub(crate) fn normalize_wasi_guest_path(path: &str) -> String { let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect(); if parts.is_empty() { "/".to_owned() } else { parts.join("/") } }
-    fn validate_log_level_directive(raw: &str) -> Result<String, String> { let trimmed = raw.trim(); if matches!(trimmed, "trace" | "debug" | "info" | "warn" | "error" | "silent") { return Ok(trimmed.to_owned()); } cordis_logger::LogLevelFilter::parse_strict(trimmed)?; Ok(if !trimmed.contains(',') && !trimmed.contains('=') { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() }) }
-    fn parse_wasi_dir_specs<'a>(cmd: &str, mut raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> { let Some(first) = raw_specs.next() else { return Ok(()) }; let mut seen: cordis_integrity::FxHashSet<String> = out.iter().map(|d| normalize_wasi_guest_path(&d.guest_path)).collect(); for raw in std::iter::once(first).chain(raw_specs) { let dir = parse_wasi_dir_spec(raw).map_err(|e| syn(cmd, e))?; ensure(seen.insert(normalize_wasi_guest_path(&dir.guest_path)), || syn(cmd, format!("duplicate `--dir` guest path `{}`", dir.guest_path)))?; out.push(dir); } Ok(()) }
+
+  pub(crate) fn normalize_wasi_guest_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
+    if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
   }
+  fn validate_log_level_directive(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if matches!(trimmed, "trace" | "debug" | "info" | "warn" | "error" | "silent") {
+      return Ok(trimmed.to_owned());
+    }
+    cordis_logger::LogLevelFilter::parse_strict(trimmed)?;
+    Ok(if !trimmed.contains(',') && !trimmed.contains('=') { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() })
+  }
+  fn parse_wasi_dir_specs<'a>(cmd: &str, mut raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> {
+    let Some(first) = raw_specs.next() else { return Ok(()) };
+    let mut seen: cordis_integrity::FxHashSet<String> = out.iter().map(|d| normalize_wasi_guest_path(&d.guest_path)).collect();
+    for raw in std::iter::once(first).chain(raw_specs) {
+      let dir = parse_wasi_dir_spec(raw).map_err(|e| syn(cmd, e))?;
+      ensure(seen.insert(normalize_wasi_guest_path(&dir.guest_path)), || syn(cmd, format!("duplicate `--dir` guest path `{}`", dir.guest_path)))?;
+      out.push(dir);
+    }
+    Ok(())
+  }
+
   pub fn parse_wasi_dir_spec(raw: &str) -> Result<WasmWasiPreopenDir, String> {
     ensure(!raw.trim().is_empty(), || "`--dir` cannot be empty".to_owned())?;
     ensure(!raw.contains('\0'), || "`--dir` cannot contain NUL bytes".to_owned())?;
