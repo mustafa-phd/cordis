@@ -9,6 +9,7 @@ use crate::{
   entry::{match_version, validate_atomic_target},
   error::ensure,
   path::next_temp_name,
+  service::{ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, busy_retry_backoff_ms},
 };
 #[cfg(unix)]
 use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -26,9 +27,6 @@ use std::{
 };
 use url::Url;
 
-const ATOMIC_TEMP_ATTEMPTS: usize = 16;
-const ATOMIC_RENAME_RETRIES: usize = 10;
-
 fn retry_sync<T, E>(attempts: usize, mut f: impl FnMut() -> Result<T, (E, bool)>, mut on_retry: impl FnMut(usize)) -> Result<T, E> {
   for a in 0..attempts {
     match f() {
@@ -38,12 +36,6 @@ fn retry_sync<T, E>(attempts: usize, mut f: impl FnMut() -> Result<T, (E, bool)>
     }
   }
   unreachable!()
-}
-fn retry_temp_alloc<T, E>(f: impl FnMut() -> Result<T, (E, bool)>) -> Result<T, E> {
-  retry_sync(ATOMIC_TEMP_ATTEMPTS, f, |_| {})
-}
-fn retry_on_busy<T, E>(f: impl FnMut() -> Result<T, (E, bool)>, mut wait: impl FnMut(u64)) -> Result<T, E> {
-  retry_sync(ATOMIC_RENAME_RETRIES + 1, f, |r| wait(20 * (r as u64 + 1)))
 }
 
 pub(super) fn flush_file(f: &mut std::fs::File, data: &[u8], sync: bool) -> io::Result<()> {
@@ -92,14 +84,18 @@ pub(super) struct GuardedFile {
 pub(super) fn alloc_temp_file(parent: CapHandle, leaf: &OsStr, mode: Option<u32>, nofollow: bool) -> io::Result<(GuardedFile, Arc<TempFileGuard>)> {
   let opts = SafeOpenOptions { mode, ..SafeOpenOptions::write_create_new() };
   let cap_o = opts.to_cap_options(false);
-  let (temp_name, file) = retry_temp_alloc(|| {
-    let name = next_temp_name(&leaf.to_string_lossy());
-    let opened = if nofollow { open_file_nofollow_in_dir(&parent, Path::new(&name), opts) } else { parent.open_with(&name, &cap_o).map(|f| f.into_std()) };
-    opened.map(|f| (name, f)).map_err(|e| {
-      let retry = e.kind() == ErrorKind::AlreadyExists;
-      (e, retry)
-    })
-  })?;
+  let (temp_name, file) = retry_sync(
+    ATOMIC_TEMP_ATTEMPTS,
+    || {
+      let name = next_temp_name(&leaf.to_string_lossy());
+      let opened = if nofollow { open_file_nofollow_in_dir(&parent, Path::new(&name), opts) } else { parent.open_with(&name, &cap_o).map(|f| f.into_std()) };
+      opened.map(|f| (name, f)).map_err(|e| {
+        let retry = e.kind() == ErrorKind::AlreadyExists;
+        (e, retry)
+      })
+    },
+    |_| {},
+  )?;
   let guard = Arc::new(TempFileGuard { parent, temp_name, committed: AtomicBool::new(false) });
   let gf = GuardedFile { file, _guard: Arc::clone(&guard) };
   #[cfg(unix)]
@@ -201,13 +197,14 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
   if opts.exclusive {
     return target.guard.commit_hard_link(&target.leaf).map_err(|e| err_for(is_conf, e, url, Op::Mut));
   }
-  retry_on_busy(
+  retry_sync(
+    ATOMIC_RENAME_RETRIES + 1,
     || {
       target.guard.commit_rename(&target.leaf).map_err(|e| {
         let retry = classify_io(&e, Op::DirMut) == FsErrorCode::Busy;
         (err_for(is_conf, e, url, Op::DirMut), retry)
       })
     },
-    |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+    |r| std::thread::sleep(std::time::Duration::from_millis(busy_retry_backoff_ms(r))),
   )
 }

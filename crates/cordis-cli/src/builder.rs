@@ -113,12 +113,21 @@ pub(crate) async fn load_env_async(path: &str, env_opts: &EnvLoadOptions, env_ma
   let (path, env_opts, env_map) = (path.to_owned(), env_opts.clone(), env_map.cloned());
   crate::macros::blocking(move || load_cli_env_for_config(&path, &env_opts, env_map.as_ref()).map_err(|e| bctx("failed to load .env files", e)), |e| bctx("env load task failed", e)).await
 }
+fn spawn_err(prog: &str, detail: impl fmt::Display) -> BuildError {
+  bmsg(format!("spawn `{prog}`: {detail}"))
+}
+fn run_err(prog: &str, detail: impl fmt::Display) -> BuildError {
+  bmsg(format!("run `{prog}`: {detail}"))
+}
+fn timeout_err(prog: &str, timeout: Duration) -> BuildError {
+  bmsg(format!("command `{prog}` timed out after {}ms", timeout.as_millis()))
+}
 #[doc(hidden)]
 pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
   cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-  let mut child = cmd.spawn().map_err(|e| bmsg(format!("spawn `{prog}`: {e}")))?;
-  let stdout = child.stdout.take().ok_or_else(|| bmsg(format!("spawn `{prog}`: missing stdout pipe")))?;
-  let stderr = child.stderr.take().ok_or_else(|| bmsg(format!("spawn `{prog}`: missing stderr pipe")))?;
+  let mut child = cmd.spawn().map_err(|e| spawn_err(prog, e))?;
+  let stdout = child.stdout.take().ok_or_else(|| spawn_err(prog, "missing stdout pipe"))?;
+  let stderr = child.stderr.take().ok_or_else(|| spawn_err(prog, "missing stderr pipe"))?;
   let out_t = std::thread::spawn(move || read_stream_bounded_sync(stdout, max_output_bytes));
   let err_t = std::thread::spawn(move || read_stream_bounded_sync(stderr, max_output_bytes));
   let cleanup = |child: &mut std::process::Child, out_t: std::thread::JoinHandle<_>, err_t: std::thread::JoinHandle<_>| {
@@ -132,59 +141,94 @@ pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, tim
         let now = Instant::now();
         if now >= deadline {
           cleanup(&mut child, out_t, err_t);
-          return Err(bmsg(format!("command `{prog}` timed out after {}ms", timeout.as_millis())));
+          return Err(timeout_err(prog, timeout));
         }
         std::thread::sleep(Duration::from_millis(5).min(deadline - now));
       }
       Err(e) => {
         cleanup(&mut child, out_t, err_t);
-        return Err(bmsg(format!("run `{prog}`: {e}")));
+        return Err(run_err(prog, e));
       }
     }
   };
-  let join_pipe =
-    |h: std::thread::JoinHandle<std::io::Result<Vec<u8>>>, lbl: &str| h.join().map_err(|_| bmsg(format!("run `{prog}`: {lbl} reader panicked")))?.map_err(|e| bmsg(format!("run `{prog}`: {e}")));
+  let join_pipe = |h: std::thread::JoinHandle<std::io::Result<Vec<u8>>>, lbl: &str| h.join().map_err(|_| run_err(prog, format!("{lbl} reader panicked")))?.map_err(|e| run_err(prog, e));
   Ok((status, join_pipe(out_t, "stdout")?, join_pipe(err_t, "stderr")?))
 }
 pub async fn run_command_bounded(cmd: &mut tokio::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
   cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-  let mut child = cmd.spawn().map_err(|e| bmsg(format!("spawn `{prog}`: {e}")))?;
-  let stdout = child.stdout.take().ok_or_else(|| bmsg(format!("spawn `{prog}`: missing stdout pipe")))?;
-  let stderr = child.stderr.take().ok_or_else(|| bmsg(format!("spawn `{prog}`: missing stderr pipe")))?;
+  let mut child = cmd.spawn().map_err(|e| spawn_err(prog, e))?;
+  let stdout = child.stdout.take().ok_or_else(|| spawn_err(prog, "missing stdout pipe"))?;
+  let stderr = child.stderr.take().ok_or_else(|| spawn_err(prog, "missing stderr pipe"))?;
   let fut = async {
     let (out_res, err_res, wait_res) = tokio::join!(read_stream_bounded(stdout, max_output_bytes), read_stream_bounded(stderr, max_output_bytes), child.wait());
     Ok::<_, std::io::Error>((wait_res?, out_res?, err_res?))
   };
   match tokio::time::timeout(timeout, fut).await {
     Ok(Ok(triple)) => Ok(triple),
-    Ok(Err(e)) => Err(bmsg(format!("run `{prog}`: {e}"))),
+    Ok(Err(e)) => Err(run_err(prog, e)),
     Err(_) => {
       let _ = child.kill().await;
       let _ = child.wait().await;
-      Err(bmsg(format!("command `{prog}` timed out after {}ms", timeout.as_millis())))
+      Err(timeout_err(prog, timeout))
     }
   }
 }
-pub_enums! {
-  #[derive(Debug, Clone, PartialEq, Eq)] pub enum BuildError { Policy(PluginPolicyError), Message(String) }
-  #[derive(Debug, Clone)] pub enum PluginBuildOutcome { Success(PluginBuildSuccess), Failed { id: String, error: BuildError } }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildError {
+  Policy(PluginPolicyError),
+  Message(String),
 }
+#[derive(Debug, Clone)]
+pub enum PluginBuildOutcome {
+  Success(PluginBuildSuccess),
+  Failed { id: String, error: BuildError },
+}
+
 impl_err!(BuildError, |s, f| match s {
   Self::Policy(e) => write!(f, "{e}"),
   Self::Message(m) => f.write_str(m),
 });
 impl_from_err!(BuildError; PluginPolicyError => Policy);
-pub_structs! {
-  #[derive(Debug, Clone)]
-  pub struct ResolvedPluginBuild {
-    id: String, explicit_id: Option<String>, source_dir: PathBuf, toolchain: PluginToolchain, world: String, sign_key_path: Option<PathBuf>,
-    watch_ignore: Vec<String>, ignore_dirs: Vec<String>, watch_extensions: Vec<String>, output_path: PathBuf, artifact_path: Option<PathBuf>,
-    command_steps: Vec<Vec<String>>, uses_default_cargo: bool, uses_preset_build: bool, target: String, release: bool,
-  }
-  #[derive(Debug, Clone)] pub struct PluginBuildSuccess { id: String, output_path: PathBuf, bytes: usize, duration_ms: u64, signed: bool }
-  #[derive(Debug, Clone, Default)] pub struct BuildSummary { outcomes: Vec<PluginBuildOutcome> }
-  #[derive(Default)] pub struct BuildExec<'a> { cli_env: Option<&'a CliEnvResult>, process_env: Option<&'a BTreeMap<String, String>>, output: CliOutputOptions }
+
+#[derive(Debug, Clone)]
+pub struct ResolvedPluginBuild {
+  pub id: String,
+  pub explicit_id: Option<String>,
+  pub source_dir: PathBuf,
+  pub toolchain: PluginToolchain,
+  pub world: String,
+  pub sign_key_path: Option<PathBuf>,
+  pub watch_ignore: Vec<String>,
+  pub ignore_dirs: Vec<String>,
+  pub watch_extensions: Vec<String>,
+  pub output_path: PathBuf,
+  pub artifact_path: Option<PathBuf>,
+  pub command_steps: Vec<Vec<String>>,
+  pub uses_default_cargo: bool,
+  pub uses_preset_build: bool,
+  pub target: String,
+  pub release: bool,
 }
+#[derive(Debug, Clone)]
+pub struct PluginBuildSuccess {
+  pub id: String,
+  pub output_path: PathBuf,
+  pub bytes: usize,
+  pub duration_ms: u64,
+  pub signed: bool,
+}
+#[derive(Debug, Clone, Default)]
+pub struct BuildSummary {
+  pub outcomes: Vec<PluginBuildOutcome>,
+}
+#[derive(Default)]
+pub struct BuildExec<'a> {
+  pub cli_env: Option<&'a CliEnvResult>,
+  pub process_env: Option<&'a BTreeMap<String, String>>,
+  pub output: CliOutputOptions,
+}
+
 impl ResolvedPluginBuild {
   pub fn command_steps(&self) -> &[Vec<String>] {
     &self.command_steps
@@ -195,27 +239,80 @@ impl BuildSummary {
     self.outcomes.iter().all(|o| matches!(o, PluginBuildOutcome::Success(_)))
   }
 }
-priv_structs! {
-  #[derive(serde::Deserialize)] struct CargoMetadata { packages: Vec<CargoMetaPackage>, workspace_root: PathBuf }
-  #[derive(serde::Deserialize)] struct CargoMetaPackage { name: String, manifest_path: PathBuf, #[serde(default)] targets: Vec<CargoMetaTarget>, #[serde(default)] dependencies: Vec<CargoMetaDep> }
-  #[derive(serde::Deserialize)] struct CargoMetaTarget { name: String, #[serde(default)] kind: Vec<String> }
-  #[derive(serde::Deserialize)] struct CargoMetaDep { name: String, path: Option<PathBuf> }
+
+#[derive(serde::Deserialize)]
+struct CargoMetadata {
+  packages: Vec<CargoMetaPackage>,
+  workspace_root: PathBuf,
 }
-fns! {
-  pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> { dir.join("Cargo.toml").is_file().then_some(PluginToolchain::Rust) }
-  pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> BuildResult<()> { validate_rust_plugin_source_with_artifact(dir, id).map(|_| ()) }
-  pub fn is_allowed_preset_compiler(program: &str) -> bool { matches!(program, "cargo") }
-  pub fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> BuildResult<()> { validate_wasm_component_header(Some(dest), bytes).map_err(|e| bctx("invalid WASM component", e))?; write_file_atomic(dest, bytes, "wasm artifact").map_err(bmsg) }
-  fn resolve_cli_sign_key_path(p: &str) -> PathBuf { let path = Path::new(p); if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| resolve_relative_path(&cwd, p)) } }
-  fn safe_tool_env(penv: &BTreeMap<String, String>) -> impl Iterator<Item = (&String, &String)> { penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k)) }
-  fn host_cargo_target_dir() -> Option<std::ffi::OsString> { std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) }
-  fn preset_build_host_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> { PRESET_BUILD_HOST_ENV_ALLOWLIST.iter().filter_map(|&k| std::env::var_os(k).filter(|v| k != "CARGO_TARGET_DIR" || !v.is_empty()).map(|v| (k, v))) }
-  fn wasm_filename_from_pkg(pkg: &CargoMetaPackage) -> Option<String> { let n = pkg.targets.iter().find(|t| t.kind.iter().any(|k| k == "cdylib" || k == "lib")).map(|t| t.name.as_str()).unwrap_or(pkg.name.as_str()).trim(); (!n.is_empty()).then(|| format!("{}.wasm", n.replace('-', "_"))) }
-  fn allowed_watch_rel(rel_path: &str, extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> Option<String> { let norm = rel_path.replace('\\', "/"); let t = norm.trim_start_matches("./").trim_start_matches('/'); (!t.is_empty() && !t.split('/').any(|s| crate::runtime::is_default_ignored_watch_dir(s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned()) }
-  pub(crate) fn bmsg(m: impl fmt::Display) -> BuildError { BuildError::Message(m.to_string()) }
-  pub(crate) fn bctx(ctx: &str, e: impl fmt::Display) -> BuildError { BuildError::Message(format!("{ctx}: {e}")) }
-  pub(crate) fn print_build_summary_with_output(sum: &BuildSummary, output: CliOutputOptions) { let (out, err) = format_build_summary_lines(sum, output.quiet, output.color.should_color_stdout(), output.color.should_color_stderr()); out.into_iter().for_each(|l| println!("{l}")); err.into_iter().for_each(|l| eprintln!("{l}")); }
+#[derive(serde::Deserialize)]
+struct CargoMetaPackage {
+  name: String,
+  manifest_path: PathBuf,
+  #[serde(default)]
+  targets: Vec<CargoMetaTarget>,
+  #[serde(default)]
+  dependencies: Vec<CargoMetaDep>,
 }
+#[derive(serde::Deserialize)]
+struct CargoMetaTarget {
+  name: String,
+  #[serde(default)]
+  kind: Vec<String>,
+}
+#[derive(serde::Deserialize)]
+struct CargoMetaDep {
+  name: String,
+  path: Option<PathBuf>,
+}
+
+pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
+  dir.join("Cargo.toml").is_file().then_some(PluginToolchain::Rust)
+}
+pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> BuildResult<()> {
+  validate_rust_plugin_source_with_artifact(dir, id).map(|_| ())
+}
+pub fn is_allowed_preset_compiler(program: &str) -> bool {
+  matches!(program, "cargo")
+}
+pub fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> BuildResult<()> {
+  validate_wasm_component_header(Some(dest), bytes).map_err(|e| bctx("invalid WASM component", e))?;
+  write_file_atomic(dest, bytes, "wasm artifact").map_err(bmsg)
+}
+fn resolve_cli_sign_key_path(p: &str) -> PathBuf {
+  let path = Path::new(p);
+  if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| resolve_relative_path(&cwd, p)) }
+}
+fn safe_tool_env(penv: &BTreeMap<String, String>) -> impl Iterator<Item = (&String, &String)> {
+  penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k))
+}
+fn host_cargo_target_dir() -> Option<std::ffi::OsString> {
+  std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty())
+}
+fn preset_build_host_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+  PRESET_BUILD_HOST_ENV_ALLOWLIST.iter().filter_map(|&k| std::env::var_os(k).filter(|v| k != "CARGO_TARGET_DIR" || !v.is_empty()).map(|v| (k, v)))
+}
+fn wasm_filename_from_pkg(pkg: &CargoMetaPackage) -> Option<String> {
+  let n = pkg.targets.iter().find(|t| t.kind.iter().any(|k| k == "cdylib" || k == "lib")).map(|t| t.name.as_str()).unwrap_or(pkg.name.as_str()).trim();
+  (!n.is_empty()).then(|| format!("{}.wasm", n.replace('-', "_")))
+}
+fn allowed_watch_rel(rel_path: &str, extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> Option<String> {
+  let norm = rel_path.replace('\\', "/");
+  let t = norm.trim_start_matches("./").trim_start_matches('/');
+  (!t.is_empty() && !t.split('/').any(|s| crate::runtime::is_default_ignored_watch_dir(s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned())
+}
+pub(crate) fn bmsg(m: impl fmt::Display) -> BuildError {
+  BuildError::Message(m.to_string())
+}
+pub(crate) fn bctx(ctx: &str, e: impl fmt::Display) -> BuildError {
+  BuildError::Message(format!("{ctx}: {e}"))
+}
+pub(crate) fn print_build_summary_with_output(sum: &BuildSummary, output: CliOutputOptions) {
+  let (out, err) = format_build_summary_lines(sum, output.quiet, output.color.should_color_stdout(), output.color.should_color_stderr());
+  out.into_iter().for_each(|l| println!("{l}"));
+  err.into_iter().for_each(|l| eprintln!("{l}"));
+}
+
 pub fn matches_source_watch_path_with_filters(rel_path: &str, _tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
   let Some(t) = allowed_watch_rel(rel_path, extra_ignore, ignore_matcher) else { return false };
   let p = Path::new(&t);
@@ -766,8 +863,17 @@ async fn build_single_plugin_with_timeout(
 }
 #[cfg(feature = "json")]
 fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
-  priv_enums! { #[derive(serde::Serialize)] #[serde(tag = "status", rename_all = "lowercase")] enum Outcome<'a> { Success { id: &'a str, output_path: std::borrow::Cow<'a, str>, bytes: usize, duration_ms: u64, signed: bool }, Failed { id: &'a str, error: String } } }
-  priv_structs! { #[derive(serde::Serialize)] struct Summary<'a> { ok: bool, outcomes: Vec<Outcome<'a>> } }
+  #[derive(serde::Serialize)]
+  #[serde(tag = "status", rename_all = "lowercase")]
+  enum Outcome<'a> {
+    Success { id: &'a str, output_path: std::borrow::Cow<'a, str>, bytes: usize, duration_ms: u64, signed: bool },
+    Failed { id: &'a str, error: String },
+  }
+  #[derive(serde::Serialize)]
+  struct Summary<'a> {
+    ok: bool,
+    outcomes: Vec<Outcome<'a>>,
+  }
   let outcomes = sum
     .outcomes
     .iter()

@@ -8,8 +8,10 @@ use crate::{
   error::{ensure, fserr, inv_path},
   now_millis,
   path::{ensure_trailing_slash, push_encoded_path},
-  percent_decode_segment, resolve_path,
-  service::{WalkBackend, WalkDriver},
+  percent_decode_segment,
+  provider::{WaiterQueue, fwd_file_handle},
+  resolve_path,
+  service::{SyncWalkBackend, WalkDriver},
 };
 use cordis_core::{
   FastMap as FastHashMap,
@@ -244,13 +246,7 @@ static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 struct InodeLock {
   shared: usize,
   exclusive: Option<u64>,
-  next_waiter: u64,
-  waiters: FastHashMap<u64, Waker>,
-}
-impl InodeLock {
-  fn take_wakers(&mut self) -> Vec<Waker> {
-    if self.waiters.is_empty() { Vec::new() } else { self.waiters.drain().map(|(_, w)| w).collect() }
-  }
+  waiters: WaiterQueue,
 }
 
 struct FileNode {
@@ -708,7 +704,7 @@ impl MemoryFileHandle {
         lk.exclusive = None;
         lk.shared += 1;
         self.held_lock.store(LOCK_SHARED, Ordering::Relaxed);
-        (true, lk.take_wakers())
+        (true, lk.waiters.take_all())
       }
       (false, _) if lk.exclusive.is_some() => (false, Vec::new()),
       (false, _) => {
@@ -743,7 +739,7 @@ impl MemoryFileHandle {
         }
         _ => false,
       };
-      if released || wake_even_if_unlocked { lk.take_wakers() } else { Vec::new() }
+      if released || wake_even_if_unlocked { lk.waiters.take_all() } else { Vec::new() }
     };
     wakers.into_iter().for_each(Waker::wake);
   }
@@ -790,11 +786,6 @@ impl MemoryFileHandle {
     })
   }
 }
-macro_rules! fwd_mem_handle {
-  ($($name:ident(&$this:ident $(, $a:ident: $t:ty)*) -> $ret:ty => $body:expr;)*) => {
-    $(fn $name(&$this $(, $a: $t)*) -> BoxFuture<'_, FsResult<$ret>> { $body })*
-  };
-}
 impl FileHandle for MemoryFileHandle {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
     ready_fut((|| {
@@ -813,7 +804,7 @@ impl FileHandle for MemoryFileHandle {
   fn append_write(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
     ready_fut(self.write_impl(offset, data))
   }
-  fwd_mem_handle! {
+  fwd_file_handle! {
     truncate(&self, len: u64) -> () => ready_fut(self.mutate_node(|g| truncate_node(g, len, self.max_file_bytes, &self.url)));
     stat(&self) -> Stats => ready_fut(self.check_open().map(|()| read(&self.node).stats()));
     sync_data(&self) -> () => ready_fut(self.check_open());
@@ -856,15 +847,9 @@ impl Future for MemoryLockFuture<'_> {
       }
       let (ok, wakers) = self.handle.try_acquire_locked(&mut lk, self.exclusive);
       if ok {
-        if let Some(id) = self.waiter_id.take() {
-          lk.waiters.remove(&id);
-        }
+        lk.waiters.unregister(&mut self.waiter_id);
       } else {
-        let id = *self.waiter_id.get_or_insert_with(|| {
-          lk.next_waiter = lk.next_waiter.wrapping_add(1);
-          lk.next_waiter
-        });
-        lk.waiters.insert(id, cx.waker().clone());
+        lk.waiters.register(&mut self.waiter_id, cx.waker());
       }
       (ok, wakers)
     };
@@ -874,9 +859,9 @@ impl Future for MemoryLockFuture<'_> {
 }
 impl Drop for MemoryLockFuture<'_> {
   fn drop(&mut self) {
-    if let Some(id) = self.waiter_id.take() {
+    if self.waiter_id.is_some() {
       let node = read(&self.handle.node);
-      lock(&node.lock).waiters.remove(&id);
+      lock(&node.lock).waiters.unregister(&mut self.waiter_id);
     }
   }
 }
@@ -1694,58 +1679,54 @@ struct MemWalkBackend<'a> {
   store: Option<&'a RootStore>,
   base_url: &'a mut Option<Url>,
 }
-impl WalkBackend for MemWalkBackend<'_> {
+impl SyncWalkBackend for MemWalkBackend<'_> {
   type Path = String;
   fn join_path(parent: &String, name: &str) -> String {
     join_key(parent, name)
   }
-  fn init(&mut self, root_url: &Url, follow_symlinks: bool, _same_fs: bool) -> impl std::future::Future<Output = FsResult<Option<(String, Option<u64>, Option<Url>)>>> {
-    std::future::ready((|| {
-      let (root, start_key, exists) = if let Some((k, _)) = fast_key(root_url)
-        && let r = fast_root(root_url)
-        && self.st.roots.get(r.as_ref()).is_none_or(|s| s.symlink_count == 0)
-      {
-        let ex = self.st.roots.get(r.as_ref()).is_some_and(|s| s.entries.contains_key(k));
-        (r.into_owned(), k.to_owned(), ex)
-      } else {
-        let loc = locate(root_url.clone())?;
-        let (sk, ex) = if loc.segs.is_empty() && !self.st.roots.contains_key(&loc.root) { (String::new(), false) } else { self.st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)? };
-        (loc.root, sk, ex)
-      };
-      let canon = if follow_symlinks {
-        let base_url = self.base_url.insert(Url::parse(&root).map_err(|e| FsError::invalid_path(None, e.to_string()))?);
-        Some(key_to_url_from_base(base_url, &start_key, true))
-      } else {
-        None
-      };
-      ensure(exists || (start_key.is_empty() && !self.st.roots.contains_key(&root)), || err(FsErrorCode::NotFound, root_url))?;
-      ensure(!exists || self.st.entry(&root, &start_key).is_some_and(Entry::is_dir), || err(FsErrorCode::NotADirectory, root_url))?;
-      self.store = self.st.roots.get(&root);
-      *self.root_key = Some(root);
-      Ok(Some((start_key, None, canon)))
-    })())
+  fn init(&mut self, root_url: &Url, follow_symlinks: bool, _same_fs: bool) -> FsResult<Option<(String, Option<u64>, Option<Url>)>> {
+    let (root, start_key, exists) = if let Some((k, _)) = fast_key(root_url)
+      && let r = fast_root(root_url)
+      && self.st.roots.get(r.as_ref()).is_none_or(|s| s.symlink_count == 0)
+    {
+      let ex = self.st.roots.get(r.as_ref()).is_some_and(|s| s.entries.contains_key(k));
+      (r.into_owned(), k.to_owned(), ex)
+    } else {
+      let loc = locate(root_url.clone())?;
+      let (sk, ex) = if loc.segs.is_empty() && !self.st.roots.contains_key(&loc.root) { (String::new(), false) } else { self.st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)? };
+      (loc.root, sk, ex)
+    };
+    let canon = if follow_symlinks {
+      let base_url = self.base_url.insert(Url::parse(&root).map_err(|e| FsError::invalid_path(None, e.to_string()))?);
+      Some(key_to_url_from_base(base_url, &start_key, true))
+    } else {
+      None
+    };
+    ensure(exists || (start_key.is_empty() && !self.st.roots.contains_key(&root)), || err(FsErrorCode::NotFound, root_url))?;
+    ensure(!exists || self.st.entry(&root, &start_key).is_some_and(Entry::is_dir), || err(FsErrorCode::NotADirectory, root_url))?;
+    self.store = self.st.roots.get(&root);
+    *self.root_key = Some(root);
+    Ok(Some((start_key, None, canon)))
   }
-  fn read_dir(&mut self, dir: &String, _dir_url: &Url) -> impl std::future::Future<Output = FsResult<Option<Vec<DirEntry>>>> {
-    std::future::ready(Ok(Some(self.store.map_or_else(Vec::new, |s| s.direct_children(dir)))))
+  fn read_dir(&mut self, dir: &String, _dir_url: &Url) -> FsResult<Option<Vec<DirEntry>>> {
+    Ok(Some(self.store.map_or_else(Vec::new, |s| s.direct_children(dir))))
   }
-  fn stat_opt(&self, path: &String, _url: &Url) -> impl std::future::Future<Output = FsResult<Option<Stats>>> {
-    std::future::ready(Ok(self.store.and_then(|s| s.entries.get(path)).map(Entry::stats)))
+  fn stat_opt(&self, path: &String, _url: &Url) -> FsResult<Option<Stats>> {
+    Ok(self.store.and_then(|s| s.entries.get(path)).map(Entry::stats))
   }
-  fn resolve_symlink(&mut self, path: &String, sym_url: &Url) -> impl std::future::Future<Output = FsResult<Option<(Url, EntryType, String, Option<Stats>)>>> {
-    std::future::ready((|| {
-      let Some(root_key) = self.root_key.as_deref() else { return Ok(None) };
-      let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
-      let (target_key, exists) = self.st.resolve(root_key, &segs, sym_url, FOLLOW)?;
-      let Some(target_entry) = exists.then(|| self.store.and_then(|s| s.entries.get(&target_key))).flatten() else {
-        return Err(err(FsErrorCode::NotFound, sym_url));
-      };
-      let et = target_entry.entry_type();
-      let base_url = match self.base_url.as_ref() {
-        Some(u) => u,
-        None => self.base_url.insert(Url::parse(root_key).map_err(|e| FsError::invalid_path(None, e.to_string()))?),
-      };
-      Ok(Some((key_to_url_from_base(base_url, &target_key, et == EntryType::Directory), et, target_key, Some(target_entry.stats()))))
-    })())
+  fn resolve_symlink(&mut self, path: &String, sym_url: &Url) -> FsResult<Option<(Url, EntryType, String, Option<Stats>)>> {
+    let Some(root_key) = self.root_key.as_deref() else { return Ok(None) };
+    let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    let (target_key, exists) = self.st.resolve(root_key, &segs, sym_url, FOLLOW)?;
+    let Some(target_entry) = exists.then(|| self.store.and_then(|s| s.entries.get(&target_key))).flatten() else {
+      return Err(err(FsErrorCode::NotFound, sym_url));
+    };
+    let et = target_entry.entry_type();
+    let base_url = match self.base_url.as_ref() {
+      Some(u) => u,
+      None => self.base_url.insert(Url::parse(root_key).map_err(|e| FsError::invalid_path(None, e.to_string()))?),
+    };
+    Ok(Some((key_to_url_from_base(base_url, &target_key, et == EntryType::Directory), et, target_key, Some(target_entry.stats()))))
   }
 }
 

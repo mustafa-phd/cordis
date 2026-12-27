@@ -31,44 +31,116 @@ signal_kind!(
   SigInt => ("SIGINT", 130), SigTerm => ("SIGTERM", 143), SigHup => ("SIGHUP", 129), SigKill => ("SIGKILL", 137), SigAbrt => ("SIGABRT", 134),
   SigBus => ("SIGBUS", 135), SigFpe => ("SIGFPE", 136), SigIll => ("SIGILL", 132), SigSegv => ("SIGSEGV", 139), SigStop => ("SIGSTOP", 147),
 );
-pub_structs! {
-  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-  pub struct DaemonConfig {
-    enabled: bool, auto_restart: bool, heartbeat_interval_ms: Option<u64>, heartbeat_timeout_ms: Option<u64>,
-    exit_timeout_ms: u64, restart_delay_ms: u64, max_restart_delay_ms: u64, backoff_multiplier: f64,
-    max_restarts: usize, crash_window_ms: u64, stability_threshold_ms: u64,
-  }
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct SharedState { start_time_ms: u64, entries: BTreeMap<String, Vec<u8>> }
-  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-  pub struct ConfigBootstrap { config: WorkerConfig, shared: SharedState }
-  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-  pub struct StartPayload { daemon: DaemonConfig }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct HeartbeatPayload { timestamp_ms: u64 }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ExitPayload { signal: Option<SignalKind>, reason: Option<String> }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-  pub struct WorkerExitStatus { code: Option<i32>, signal: Option<SignalKind>, started: bool, uptime_ms: Option<u64>, exiting: bool, heartbeat_timed_out: bool }
-  #[derive(Debug, Clone)] pub struct WorkerLaunchSpec { program: PathBuf, pre_args: Vec<String>, extra_env: Vec<(String, String)> }
-  #[derive(Debug, Clone, PartialEq, Eq)] pub struct SupervisorOutcome { exit_code: i32, restarts: usize, stop_reason: String }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonConfig {
+  pub enabled: bool,
+  pub auto_restart: bool,
+  pub heartbeat_interval_ms: Option<u64>,
+  pub heartbeat_timeout_ms: Option<u64>,
+  pub exit_timeout_ms: u64,
+  pub restart_delay_ms: u64,
+  pub max_restart_delay_ms: u64,
+  pub backoff_multiplier: f64,
+  pub max_restarts: usize,
+  pub crash_window_ms: u64,
+  pub stability_threshold_ms: u64,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedState {
+  pub start_time_ms: u64,
+  pub entries: BTreeMap<String, Vec<u8>>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigBootstrap {
+  pub config: WorkerConfig,
+  pub shared: SharedState,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartPayload {
+  pub daemon: DaemonConfig,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatPayload {
+  pub timestamp_ms: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitPayload {
+  pub signal: Option<SignalKind>,
+  pub reason: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerExitStatus {
+  pub code: Option<i32>,
+  pub signal: Option<SignalKind>,
+  pub started: bool,
+  pub uptime_ms: Option<u64>,
+  pub exiting: bool,
+  pub heartbeat_timed_out: bool,
+}
+#[derive(Debug, Clone)]
+pub struct WorkerLaunchSpec {
+  pub program: PathBuf,
+  pub pre_args: Vec<String>,
+  pub extra_env: Vec<(String, String)>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorOutcome {
+  pub exit_code: i32,
+  pub restarts: usize,
+  pub stop_reason: String,
+}
+
 impl_default! {
   DaemonConfig => Self { enabled: false, auto_restart: true, heartbeat_interval_ms: None, heartbeat_timeout_ms: None, exit_timeout_ms: 10_000, restart_delay_ms: 1_000, max_restart_delay_ms: 30_000, backoff_multiplier: 2.0, max_restarts: 5, crash_window_ms: 60_000, stability_threshold_ms: 30_000 };
 }
-priv_structs! {
-  #[derive(Debug, Clone)] pub struct SupervisorPolicy { config: DaemonConfig, crash_timestamps: VecDeque<u64> }
-  pub struct ShutdownSignals { #[cfg(unix)] sigint: tokio::signal::unix::Signal, #[cfg(unix)] sigterm: tokio::signal::unix::Signal, #[cfg(unix)] sighup: tokio::signal::unix::Signal }
-  pub struct Supervisor { config: WorkerConfig, launch_spec: WorkerLaunchSpec, max_frame_size: usize, startup_timeout: Duration, ipc_write_timeout: Duration }
+
+#[derive(Debug, Clone)]
+pub struct SupervisorPolicy {
+  config: DaemonConfig,
+  crash_timestamps: VecDeque<u64>,
 }
-pub_enums! {
-  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[allow(clippy::large_enum_variant)]
-  pub enum IpcMessage { ConfigBootstrap(ConfigBootstrap), Start(StartPayload), Shared(SharedState), Heartbeat(HeartbeatPayload), Exit(ExitPayload) }
-  #[derive(Debug)]
-  pub enum IpcError { EmptyFrame, FrameTooLarge { len: usize, max: usize }, TruncatedFrame { expected: usize, actual: usize }, Encode(String), Decode(String), Io(std::io::Error) }
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub enum ExitDecision { Stop { exit_code: i32, reason: String }, RestartImmediate, RestartAfter { delay_ms: u64 } }
+pub struct ShutdownSignals {
+  #[cfg(unix)]
+  sigint: tokio::signal::unix::Signal,
+  #[cfg(unix)]
+  sigterm: tokio::signal::unix::Signal,
+  #[cfg(unix)]
+  sighup: tokio::signal::unix::Signal,
 }
+pub struct Supervisor {
+  config: WorkerConfig,
+  launch_spec: WorkerLaunchSpec,
+  max_frame_size: usize,
+  startup_timeout: Duration,
+  ipc_write_timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+pub enum IpcMessage {
+  ConfigBootstrap(ConfigBootstrap),
+  Start(StartPayload),
+  Shared(SharedState),
+  Heartbeat(HeartbeatPayload),
+  Exit(ExitPayload),
+}
+#[derive(Debug)]
+pub enum IpcError {
+  EmptyFrame,
+  FrameTooLarge { len: usize, max: usize },
+  TruncatedFrame { expected: usize, actual: usize },
+  Encode(String),
+  Decode(String),
+  Io(std::io::Error),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitDecision {
+  Stop { exit_code: i32, reason: String },
+  RestartImmediate,
+  RestartAfter { delay_ms: u64 },
+}
+
 impl_err!(IpcError, |s, f| match s {
   Self::EmptyFrame => f.write_str("IPC frame length must be non-zero"),
   Self::FrameTooLarge { len, max } => write!(f, "IPC frame {len} exceeds max {max}"),
@@ -98,14 +170,38 @@ pub fn bind_unix_listener(socket_path: &Path) -> std::io::Result<UnixListener> {
   std::fs::set_permissions(socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
   Ok(listener)
 }
-fns! {
-  pub fn encode_frame(message: &IpcMessage, max: usize) -> Result<Vec<u8>, IpcError> { let (hdr, payload) = encode_payload(message, max)?; Ok([hdr.as_slice(), &payload].concat()) }
-  impl WorkerExitStatus { fn resolved_exit_code(&self, ensure_non_zero: bool) -> i32 { let c = self.code.or_else(|| self.signal.map(SignalKind::exit_code)).unwrap_or(1); if ensure_non_zero && c == 0 { 1 } else { c } } }
-  impl WorkerLaunchSpec { pub fn current_exe() -> std::io::Result<Self> { Ok(Self { program: std::env::current_exe()?, pre_args: Vec::new(), extra_env: Vec::new() }) } }
-  struct SocketDirGuard(Option<PathBuf>);
-  impl SocketDirGuard { async fn cleanup_async(mut self) { if let Some(dir) = self.0.take() { _ = tokio::task::spawn_blocking(move || _ = std::fs::remove_dir_all(&dir)).await; } } }
-  impl Drop for SocketDirGuard { fn drop(&mut self) { if let Some(dir) = self.0.take() { _ = std::fs::remove_dir_all(&dir) } } }
+
+pub fn encode_frame(message: &IpcMessage, max: usize) -> Result<Vec<u8>, IpcError> {
+  let (hdr, payload) = encode_payload(message, max)?;
+  Ok([hdr.as_slice(), &payload].concat())
 }
+impl WorkerExitStatus {
+  fn resolved_exit_code(&self, ensure_non_zero: bool) -> i32 {
+    let c = self.code.or_else(|| self.signal.map(SignalKind::exit_code)).unwrap_or(1);
+    if ensure_non_zero && c == 0 { 1 } else { c }
+  }
+}
+impl WorkerLaunchSpec {
+  pub fn current_exe() -> std::io::Result<Self> {
+    Ok(Self { program: std::env::current_exe()?, pre_args: Vec::new(), extra_env: Vec::new() })
+  }
+}
+struct SocketDirGuard(Option<PathBuf>);
+impl SocketDirGuard {
+  async fn cleanup_async(mut self) {
+    if let Some(dir) = self.0.take() {
+      _ = tokio::task::spawn_blocking(move || _ = std::fs::remove_dir_all(&dir)).await;
+    }
+  }
+}
+impl Drop for SocketDirGuard {
+  fn drop(&mut self) {
+    if let Some(dir) = self.0.take() {
+      _ = std::fs::remove_dir_all(&dir)
+    }
+  }
+}
+
 pub fn decode_frame(bytes: &[u8], max: usize) -> Result<(IpcMessage, usize), IpcError> {
   ensure(bytes.len() >= FRAME_HEADER_LEN, || IpcError::TruncatedFrame { expected: FRAME_HEADER_LEN, actual: bytes.len() })?;
   let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
@@ -144,10 +240,13 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> Result<O
   Ok(Some(decode_postcard(&payload).map_err(|e| IpcError::Decode(e.to_string()))?))
 }
 impl SupervisorPolicy {
-  fns! {
-    pub fn new(config: DaemonConfig) -> Self { Self { config, crash_timestamps: VecDeque::new() } }
-    fn set_config(&mut self, config: DaemonConfig) { self.config = config; }
+  pub fn new(config: DaemonConfig) -> Self {
+    Self { config, crash_timestamps: VecDeque::new() }
   }
+  fn set_config(&mut self, config: DaemonConfig) {
+    self.config = config;
+  }
+
   ref_getters! { crash_count -> usize : |s| s.crash_timestamps.len(); }
   pub fn evaluate_exit(&mut self, s: WorkerExitStatus, now_ms: u64) -> ExitDecision {
     let auto = self.config.enabled && self.config.auto_restart;
@@ -235,12 +334,23 @@ pub fn create_private_socket_dir() -> std::io::Result<PathBuf> {
   Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "failed to create unique private socket directory"))
 }
 impl Supervisor {
-  fns! {
-    pub fn new(config: WorkerConfig, launch_spec: WorkerLaunchSpec) -> Self { Self { config, launch_spec, max_frame_size: DEFAULT_MAX_FRAME_SIZE, startup_timeout: Duration::from_secs(30), ipc_write_timeout: Duration::from_secs(10) } }
-    pub fn with_startup_timeout(mut self, timeout: Duration) -> Self { self.startup_timeout = timeout.max(Duration::from_millis(1)); self }
-    pub fn with_ipc_write_timeout(mut self, timeout: Duration) -> Self { self.ipc_write_timeout = timeout.max(Duration::from_millis(1)); self }
-    async fn write_ipc(&self, stream: &mut tokio::net::UnixStream, msg: &IpcMessage) -> Result<(), IpcError> { tokio::time::timeout(self.ipc_write_timeout, write_frame(stream, msg, self.max_frame_size)).await.map_err(|_| IpcError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out")))? }
+  pub fn new(config: WorkerConfig, launch_spec: WorkerLaunchSpec) -> Self {
+    Self { config, launch_spec, max_frame_size: DEFAULT_MAX_FRAME_SIZE, startup_timeout: Duration::from_secs(30), ipc_write_timeout: Duration::from_secs(10) }
   }
+  pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+    self.startup_timeout = timeout.max(Duration::from_millis(1));
+    self
+  }
+  pub fn with_ipc_write_timeout(mut self, timeout: Duration) -> Self {
+    self.ipc_write_timeout = timeout.max(Duration::from_millis(1));
+    self
+  }
+  async fn write_ipc(&self, stream: &mut tokio::net::UnixStream, msg: &IpcMessage) -> Result<(), IpcError> {
+    tokio::time::timeout(self.ipc_write_timeout, write_frame(stream, msg, self.max_frame_size))
+      .await
+      .map_err(|_| IpcError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out")))?
+  }
+
   pub async fn run(self) -> Result<SupervisorOutcome, IpcError> {
     let mut signals = ShutdownSignals::new()?;
     let (sock_dir, expected_uid) = crate::macros::blocking(

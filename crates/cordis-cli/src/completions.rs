@@ -1,12 +1,26 @@
 use crate::cli::{CMD_SPECS, CmdSpec, OptKind, OptSpec, ROOT_O, SUBCMD_GLOBAL_O, Shell};
 use std::{fmt::Write as _, sync::LazyLock};
-fns! {
-  fn cmd_names(sp: &CmdSpec) -> impl Iterator<Item = &'static str> + '_ { std::iter::once(sp.name).chain(sp.aliases.iter().copied()) }
-  fn push_iter<'a>(out: &mut String, items: impl IntoIterator<Item = &'a str>, sep: &str) { push_sep(out, items, sep, |o, s| o.push_str(s)); }
-  fn push_no_squote(out: &mut String, s: &str) { s.split('\'').for_each(|p| out.push_str(p)); }
-  fn push_ps_escaped(out: &mut String, s: &str) { push_iter(out, s.split('\''), "''"); }
-  fn opt_path_hint(o: &OptSpec) -> Option<&'static str> { match o.kind { OptKind::Value("dir") | OptKind::Multi("dir") => Some("dir"), OptKind::Value("path") | OptKind::Multi("path") => Some("file"), _ => None } }
+
+fn cmd_names(sp: &CmdSpec) -> impl Iterator<Item = &'static str> + '_ {
+  std::iter::once(sp.name).chain(sp.aliases.iter().copied())
 }
+fn push_iter<'a>(out: &mut String, items: impl IntoIterator<Item = &'a str>, sep: &str) {
+  push_sep(out, items, sep, |o, s| o.push_str(s));
+}
+fn push_no_squote(out: &mut String, s: &str) {
+  s.split('\'').for_each(|p| out.push_str(p));
+}
+fn push_ps_escaped(out: &mut String, s: &str) {
+  push_iter(out, s.split('\''), "''");
+}
+fn opt_path_hint(o: &OptSpec) -> Option<&'static str> {
+  match o.kind {
+    OptKind::Value("dir") | OptKind::Multi("dir") => Some("dir"),
+    OptKind::Value("path") | OptKind::Multi("path") => Some("file"),
+    _ => None,
+  }
+}
+
 fn push_sep<T>(out: &mut String, items: impl IntoIterator<Item = T>, sep: &str, mut emit: impl FnMut(&mut String, T)) {
   for (i, item) in items.into_iter().enumerate() {
     (i > 0).then(|| out.push_str(sep));

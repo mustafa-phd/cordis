@@ -299,3 +299,37 @@ pub trait FsProvider: Send + Sync {
     Box::pin(async move { res })
   }
 }
+
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+#[derive(Default)]
+pub(crate) struct WaiterQueue {
+  next_id: u64,
+  waiters: cordis_core::FastMap<u64, std::task::Waker>,
+}
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+impl WaiterQueue {
+  pub(crate) fn register(&mut self, slot: &mut Option<u64>, waker: &std::task::Waker) {
+    let id = *slot.get_or_insert_with(|| {
+      self.next_id = self.next_id.wrapping_add(1);
+      self.next_id
+    });
+    self.waiters.insert(id, waker.clone());
+  }
+  pub(crate) fn unregister(&mut self, slot: &mut Option<u64>) {
+    if let Some(id) = slot.take() {
+      self.waiters.remove(&id);
+    }
+  }
+  pub(crate) fn take_all(&mut self) -> Vec<std::task::Waker> {
+    if self.waiters.is_empty() { Vec::new() } else { self.waiters.drain().map(|(_, w)| w).collect() }
+  }
+}
+
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+macro_rules! fwd_file_handle {
+  ($($name:ident(&$this:ident $(, $a:ident: $t:ty)*) -> $ret:ty => $body:expr;)*) => {
+    $(fn $name(&$this $(, $a: $t)*) -> BoxFuture<'_, FsResult<$ret>> { $body })*
+  };
+}
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+pub(crate) use fwd_file_handle;

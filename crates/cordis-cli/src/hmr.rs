@@ -38,29 +38,74 @@ use tokio::{
   task::JoinHandle,
 };
 use url::{Host, Url};
-consts! { pub DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50); pub DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250); }
-fns! {
-  pub fn is_css_path(path: &str) -> bool { let clean = path.split(['#', '?']).next().unwrap_or(path).trim().as_bytes(); clean.len() > 4 && clean[clean.len() - 4..].eq_ignore_ascii_case(b".css") && !matches!(clean[clean.len() - 5], b'/' | b'\\') }
-  pub const fn loopback_bind_addr(port: u16) -> SocketAddr { SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port) }
+pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
+pub const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
+
+pub fn is_css_path(path: &str) -> bool {
+  let clean = path.split(['#', '?']).next().unwrap_or(path).trim().as_bytes();
+  clean.len() > 4 && clean[clean.len() - 4..].eq_ignore_ascii_case(b".css") && !matches!(clean[clean.len() - 5], b'/' | b'\\')
 }
-pub_structs! {
-  #[derive(Debug, Clone)] pub struct HmrConfig { debounce: Duration, max_wait: Duration, max_pending: usize, channel_capacity: usize }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ReloadError { phase: ReloadErrorPhase, plugin_name: String, path: String, message: String, #[serde(default)] fiber_ids: Vec<u64> }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct HmrEventEnvelope { seq: u64, timestamp_ms: u64, event: ReloadEvent }
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct HmrReloadRequest { paths: Vec<String> }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct HmrReloadResponse { results: Vec<ReloadEvent> }
+pub const fn loopback_bind_addr(port: u16) -> SocketAddr {
+  SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
+
+#[derive(Debug, Clone)]
+pub struct HmrConfig {
+  pub debounce: Duration,
+  pub max_wait: Duration,
+  pub max_pending: usize,
+  pub channel_capacity: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadError {
+  pub phase: ReloadErrorPhase,
+  pub plugin_name: String,
+  pub path: String,
+  pub message: String,
+  #[serde(default)]
+  pub fiber_ids: Vec<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HmrEventEnvelope {
+  pub seq: u64,
+  pub timestamp_ms: u64,
+  pub event: ReloadEvent,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HmrReloadRequest {
+  pub paths: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HmrReloadResponse {
+  pub results: Vec<ReloadEvent>,
+}
+
 impl_default! { HmrConfig => Self { debounce: DEFAULT_DEBOUNCE, max_wait: DEFAULT_MAX_WAIT, max_pending: DEFAULT_MAX_PENDING, channel_capacity: DEFAULT_CHANNEL_CAPACITY }; }
-pub_enums! {
-  #[derive(Debug)] pub enum HmrError { ForbiddenNativeExtension(PathBuf), Fs(FsError), WasmHost(WasmHostError), Invalid(String) }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum ReloadErrorPhase { Compile, SettleRollback }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub enum ReloadEvent {
-    Connected { latest_seq: u64 }, FullReload { reason: String }, Reloaded { path: String, plugin_name: String, replaced_fibers: usize },
-    Failed { path: String, error: ReloadError }, Skipped { path: String, reason: String }, Custom { event: String, payload: String },
-    CssUpdated { path: String, href: String, timestamp_ms: u64 },
-  }
+
+#[derive(Debug)]
+pub enum HmrError {
+  ForbiddenNativeExtension(PathBuf),
+  Fs(FsError),
+  WasmHost(WasmHostError),
+  Invalid(String),
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadErrorPhase {
+  Compile,
+  SettleRollback,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReloadEvent {
+  Connected { latest_seq: u64 },
+  FullReload { reason: String },
+  Reloaded { path: String, plugin_name: String, replaced_fibers: usize },
+  Failed { path: String, error: ReloadError },
+  Skipped { path: String, reason: String },
+  Custom { event: String, payload: String },
+  CssUpdated { path: String, href: String, timestamp_ms: u64 },
+}
+
 impl_err!(HmrError, s => {
   Self::ForbiddenNativeExtension(p) => |f: &mut fmt::Formatter<'_>| write!(f, "forbidden native ext: {}", p.display()),
   Self::Fs(e) => |f: &mut fmt::Formatter<'_>| write!(f, "fs error: {e}"),
@@ -68,31 +113,56 @@ impl_err!(HmrError, s => {
   Self::Invalid(msg) => |f: &mut fmt::Formatter<'_>| f.write_str(msg),
 });
 impl_disp! { ReloadError => |self, f| write!(f, "[{:?}:{}] {}", self.phase, self.plugin_name, self.message); }
-fns! {
-  impl ReloadEvent {
-    pub const fn event_type(&self) -> &'static str { match self { Self::Connected { .. } => "connected", Self::FullReload { .. } => "full-reload", Self::Reloaded { .. } => "reloaded", Self::Failed { .. } => "failed", Self::Skipped { .. } => "skipped", Self::Custom { .. } => "custom", Self::CssUpdated { .. } => "css-update" } }
+
+impl ReloadEvent {
+  pub const fn event_type(&self) -> &'static str {
+    match self {
+      Self::Connected { .. } => "connected",
+      Self::FullReload { .. } => "full-reload",
+      Self::Reloaded { .. } => "reloaded",
+      Self::Failed { .. } => "failed",
+      Self::Skipped { .. } => "skipped",
+      Self::Custom { .. } => "custom",
+      Self::CssUpdated { .. } => "css-update",
+    }
   }
 }
-priv_structs! {
-  #[cfg(feature = "template")]
-  struct TemplateCacheSnapshot { key: usize, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<PathBuf>, known_paths: HashSet<PathBuf> }
-  #[cfg(feature = "template")] #[derive(Default)]
-  struct TemplateReloadOutcome { touched: bool, errors: Vec<ReloadError> }
-  #[cfg(feature = "template")]
-  struct TrackedTemplateCache {
-    cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
-    service: Option<Arc<cordis_template::TemplateService>>,
-    root_dir: Option<PathBuf>,
-    known_paths: HashSet<PathBuf>,
-    registry_refs: usize,
-    watchers: HashMap<usize, cordis_template::TemplateWatcher>,
-    child_disposables: HashMap<u64, cordis_core::Disposable>,
-  }
+
+#[cfg(feature = "template")]
+struct TemplateCacheSnapshot {
+  key: usize,
+  cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
+  service: Option<Arc<cordis_template::TemplateService>>,
+  root_dir: Option<PathBuf>,
+  known_paths: HashSet<PathBuf>,
 }
-priv_enums! {
-  #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-  enum Change { Wasm(PathBuf), WasmSig(PathBuf), WasmManifest(PathBuf), Css(PathBuf, String), #[cfg(feature = "template")] Template(PathBuf, cordis_fs::WatchEventKind) }
+#[cfg(feature = "template")]
+#[derive(Default)]
+struct TemplateReloadOutcome {
+  touched: bool,
+  errors: Vec<ReloadError>,
 }
+#[cfg(feature = "template")]
+struct TrackedTemplateCache {
+  cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
+  service: Option<Arc<cordis_template::TemplateService>>,
+  root_dir: Option<PathBuf>,
+  known_paths: HashSet<PathBuf>,
+  registry_refs: usize,
+  watchers: HashMap<usize, cordis_template::TemplateWatcher>,
+  child_disposables: HashMap<u64, cordis_core::Disposable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Change {
+  Wasm(PathBuf),
+  WasmSig(PathBuf),
+  WasmManifest(PathBuf),
+  Css(PathBuf, String),
+  #[cfg(feature = "template")]
+  Template(PathBuf, cordis_fs::WatchEventKind),
+}
+
 impl Drop for Inner {
   fn drop(&mut self) {
     self.dispose();
@@ -145,10 +215,14 @@ impl WasmHmr {
       }),
     }
   }
-  fns! {
-    pub fn with_defaults(ctx: Context, loader: WasmPluginLoader) -> Self { Self::new(ctx, loader, HmrConfig::default()) }
-    pub fn register(&self, path: impl AsRef<Path>, component: CoreComponent, manifest: WasmPluginManifest, observer: Option<WasmPluginObserver>) -> Result<PathBuf, HmrError> { self.register_with_reload_context(path, component, manifest, observer, None) }
+
+  pub fn with_defaults(ctx: Context, loader: WasmPluginLoader) -> Self {
+    Self::new(ctx, loader, HmrConfig::default())
   }
+  pub fn register(&self, path: impl AsRef<Path>, component: CoreComponent, manifest: WasmPluginManifest, observer: Option<WasmPluginObserver>) -> Result<PathBuf, HmrError> {
+    self.register_with_reload_context(path, component, manifest, observer, None)
+  }
+
   ref_getters! {
     dispose -> () : |s| s.inner.dispose();
     subscribe -> broadcast::Receiver<HmrEventEnvelope> : |s| s.inner.events_tx.subscribe();
@@ -190,15 +264,32 @@ impl WasmHmr {
     let c = Self::canon(p);
     c != p && lock(&self.inner.plugins).remove(&c).is_some()
   }
-  fns! {
-    pub fn get_component(&self, path: impl AsRef<Path>) -> Option<CoreComponent> { self.with_entry(path.as_ref(), |e| e.component.clone()) }
-    #[cfg(feature = "builder")] pub(crate) fn registered_paths(&self) -> Vec<PathBuf> { lock(&self.inner.plugins).keys().cloned().collect() }
-    #[cfg(feature = "builder")] pub(crate) fn is_dir_watched(&self, canon_dir: &Path) -> bool { lock(&self.inner.watches).iter().any(|(_, root, _)| root.as_deref().is_some_and(|r| canon_dir.starts_with(r))) }
-    #[cfg(feature = "builder")] pub(crate) fn source_component_id(&self, path: impl AsRef<Path>) -> Option<u64> { self.with_entry(path.as_ref(), |e| e.source_component_id) }
-    pub fn component_generation(&self, path: impl AsRef<Path>) -> Option<u64> { self.with_entry(path.as_ref(), |e| e.generation) }
-    pub fn latest_observer(&self, path: impl AsRef<Path>) -> Option<WasmPluginObserver> { self.with_entry(path.as_ref(), |e| e.observer.clone()).flatten() }
-    pub fn manifest(&self, path: impl AsRef<Path>) -> Option<Arc<WasmPluginManifest>> { self.with_entry(path.as_ref(), |e| Arc::clone(&e.manifest)) }
+
+  pub fn get_component(&self, path: impl AsRef<Path>) -> Option<CoreComponent> {
+    self.with_entry(path.as_ref(), |e| e.component.clone())
   }
+  #[cfg(feature = "builder")]
+  pub(crate) fn registered_paths(&self) -> Vec<PathBuf> {
+    lock(&self.inner.plugins).keys().cloned().collect()
+  }
+  #[cfg(feature = "builder")]
+  pub(crate) fn is_dir_watched(&self, canon_dir: &Path) -> bool {
+    lock(&self.inner.watches).iter().any(|(_, root, _)| root.as_deref().is_some_and(|r| canon_dir.starts_with(r)))
+  }
+  #[cfg(feature = "builder")]
+  pub(crate) fn source_component_id(&self, path: impl AsRef<Path>) -> Option<u64> {
+    self.with_entry(path.as_ref(), |e| e.source_component_id)
+  }
+  pub fn component_generation(&self, path: impl AsRef<Path>) -> Option<u64> {
+    self.with_entry(path.as_ref(), |e| e.generation)
+  }
+  pub fn latest_observer(&self, path: impl AsRef<Path>) -> Option<WasmPluginObserver> {
+    self.with_entry(path.as_ref(), |e| e.observer.clone()).flatten()
+  }
+  pub fn manifest(&self, path: impl AsRef<Path>) -> Option<Arc<WasmPluginManifest>> {
+    self.with_entry(path.as_ref(), |e| Arc::clone(&e.manifest))
+  }
+
   fn with_entry<R>(&self, p: &Path, f: impl FnOnce(&Entry) -> R) -> Option<R> {
     if let Some(v) = lock(&self.inner.plugins).get(p) {
       return Some(f(v));
@@ -510,12 +601,20 @@ impl WasmHmr {
     })
     .await;
   }
-  fns! {
-    fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> { cordis_fs::read_bounded_bytes(path, max_bytes).ok().map(|b| blake3_hash(&b)) }
-    fn hash_sidecar(wasm_path: &Path) -> Option<Blake3Hash> { Self::hash_bounded_file(&wasm_signature_sidecar_path(wasm_path), MAX_SIGNATURE_FILE_BYTES) }
-    fn hash_manifest_sidecar(wasm_path: &Path) -> Option<Blake3Hash> { Self::hash_bounded_file(&cordis_package_wasm::find_wasm_sidecar_manifest(wasm_path)?, MAX_MANIFEST_FILE_BYTES) }
-    fn canon(p: &Path) -> PathBuf { std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) }
+
+  fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> {
+    cordis_fs::read_bounded_bytes(path, max_bytes).ok().map(|b| blake3_hash(&b))
   }
+  fn hash_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
+    Self::hash_bounded_file(&wasm_signature_sidecar_path(wasm_path), MAX_SIGNATURE_FILE_BYTES)
+  }
+  fn hash_manifest_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
+    Self::hash_bounded_file(&cordis_package_wasm::find_wasm_sidecar_manifest(wasm_path)?, MAX_MANIFEST_FILE_BYTES)
+  }
+  fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+  }
+
   fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
     let stem = file_name.len().checked_sub(9).filter(|&i| file_name[i..].eq_ignore_ascii_case(".postcard")).map(|i| &file_name[..i])?;
     if is_wasm_path(stem) {
@@ -541,9 +640,6 @@ impl WasmHmr {
   }
   fn normalize_watch_path(path: &Path) -> PathBuf {
     path.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect()
-  }
-  fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
-    cordis_fs::canonicalize_best_effort(path)
   }
   fn is_dir_recovery_kind(kind: cordis_fs::WatchEventKind) -> bool {
     matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any)
@@ -881,7 +977,7 @@ impl WasmHmr {
       for (path, kind) in events_owned {
         let norm_path = Self::normalize_watch_path(&path);
         if seen_events.insert((norm_path.clone(), kind)) {
-          let canon_path = canon_cache.entry(norm_path.clone()).or_insert_with(|| Self::canonicalize_best_effort(&path)).clone();
+          let canon_path = canon_cache.entry(norm_path.clone()).or_insert_with(|| cordis_fs::canonicalize_best_effort(&path)).clone();
           let is_tpl = cordis_template::is_template_path(&norm_path);
           prepared.push((path, norm_path, canon_path, kind, is_tpl));
         }
@@ -891,7 +987,7 @@ impl WasmHmr {
       let mut source_cache: cordis_integrity::FxHashMap<(PathBuf, PathBuf, usize), Result<String, IoErrInfo>> = Default::default();
       for TemplateCacheSnapshot { key: ckey, cache, service, root_dir, known_paths: mut known } in caches {
         let (mut touched, mut needs_dir_recovery, raw_root, canon_root) =
-          (false, false, root_dir.as_deref().map(Self::normalize_watch_path), root_dir.as_deref().and_then(Self::canonicalize_best_effort));
+          (false, false, root_dir.as_deref().map(Self::normalize_watch_path), root_dir.as_deref().and_then(cordis_fs::canonicalize_best_effort));
         let root_ref = canon_root.as_deref();
         if root_dir.is_some() && root_ref.is_none() {
           continue;
@@ -947,10 +1043,16 @@ impl WasmHmr {
     self.apply_updated_template_known(updated);
     outcome
   }
-  fns! {
-    #[doc(hidden)] pub async fn reload_template_paths_for_test(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> bool { self.reload_template_paths(events).await.touched }
-    #[doc(hidden)] pub fn tracked_template_known_paths(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Option<HashSet<PathBuf>> { lock(&self.inner.template_caches).get(&(Arc::as_ptr(cache) as usize)).map(|e| e.known_paths.clone()) }
+
+  #[doc(hidden)]
+  pub async fn reload_template_paths_for_test(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> bool {
+    self.reload_template_paths(events).await.touched
   }
+  #[doc(hidden)]
+  pub fn tracked_template_known_paths(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Option<HashSet<PathBuf>> {
+    lock(&self.inner.template_caches).get(&(Arc::as_ptr(cache) as usize)).map(|e| e.known_paths.clone())
+  }
+
   async fn rescan_all_template_caches(&self) {
     let roots: Vec<PathBuf> = lock(&self.inner.watches).iter().map(|(w, cached, _)| Self::watcher_roots(w, cached.as_deref()).1).collect();
     let caches = self.snapshot_template_caches();
@@ -985,13 +1087,56 @@ impl WasmHmr {
     self.apply_updated_template_known(updated);
   }
 }
-priv_structs! {
-  #[derive(Clone)] struct Entry { component: CoreComponent, #[cfg(feature = "builder")] source_component_id: u64, generation: u64, manifest: Arc<WasmPluginManifest>, observer: Option<WasmPluginObserver>, digest: Blake3Hash, sig_digest: Option<Blake3Hash>, manifest_digest: Option<Blake3Hash>, reload_context: Option<WasmDeclReloadContext> }
-  struct Inner { ctx: Context, loader: WasmPluginLoader, config: HmrConfig, plugins: Mutex<HashMap<PathBuf, Entry>>, reload_lock: AsyncMutex<()>, events_tx: broadcast::Sender<HmrEventEnvelope>, next_seq: AtomicU64, watches: Mutex<Vec<(Arc<Watcher>, Option<PathBuf>, Box<dyn FnOnce() + Send>)>>, #[cfg(feature = "template")] template_caches: Mutex<HashMap<usize, TrackedTemplateCache>>, #[cfg(feature = "template")] template_registry_unsubs: Mutex<HashMap<usize, Box<dyn FnOnce() + Send>>>, debounce: Mutex<Option<(mpsc::Sender<Change>, Arc<AtomicBool>, JoinHandle<()>)>> }
-  #[derive(Clone)] pub struct WasmHmr { inner: Arc<Inner> }
-  #[derive(Clone)] pub struct HmrHttpControl { hmr: WasmHmr, auth_token: Arc<str>, auth_digest: Blake3Hash, events_cookie_token: Arc<str>, events_cookie_digest: Blake3Hash, sse_permits: Arc<tokio::sync::Semaphore> }
-  pub struct HmrServerHandle { addr: SocketAddr, ctx: Context, server: Server }
+
+#[derive(Clone)]
+struct Entry {
+  component: CoreComponent,
+  #[cfg(feature = "builder")]
+  source_component_id: u64,
+  generation: u64,
+  manifest: Arc<WasmPluginManifest>,
+  observer: Option<WasmPluginObserver>,
+  digest: Blake3Hash,
+  sig_digest: Option<Blake3Hash>,
+  manifest_digest: Option<Blake3Hash>,
+  reload_context: Option<WasmDeclReloadContext>,
 }
+type WatchEntry = (Arc<Watcher>, Option<PathBuf>, Box<dyn FnOnce() + Send>);
+type DebounceTask = (mpsc::Sender<Change>, Arc<AtomicBool>, JoinHandle<()>);
+struct Inner {
+  ctx: Context,
+  loader: WasmPluginLoader,
+  config: HmrConfig,
+  plugins: Mutex<HashMap<PathBuf, Entry>>,
+  reload_lock: AsyncMutex<()>,
+  events_tx: broadcast::Sender<HmrEventEnvelope>,
+  next_seq: AtomicU64,
+  watches: Mutex<Vec<WatchEntry>>,
+  #[cfg(feature = "template")]
+  template_caches: Mutex<HashMap<usize, TrackedTemplateCache>>,
+  #[cfg(feature = "template")]
+  template_registry_unsubs: Mutex<HashMap<usize, Box<dyn FnOnce() + Send>>>,
+  debounce: Mutex<Option<DebounceTask>>,
+}
+#[derive(Clone)]
+pub struct WasmHmr {
+  inner: Arc<Inner>,
+}
+#[derive(Clone)]
+pub struct HmrHttpControl {
+  hmr: WasmHmr,
+  auth_token: Arc<str>,
+  auth_digest: Blake3Hash,
+  events_cookie_token: Arc<str>,
+  events_cookie_digest: Blake3Hash,
+  sse_permits: Arc<tokio::sync::Semaphore>,
+}
+pub struct HmrServerHandle {
+  addr: SocketAddr,
+  ctx: Context,
+  server: Server,
+}
+
 impl HmrHttpControl {
   const CLIENT_JS: &str = include_str!("../assets/hmr_client.js");
   fn random_hex_token_32() -> Result<String, HmrError> {
@@ -999,17 +1144,40 @@ impl HmrHttpControl {
     getrandom::fill(&mut bytes).map_err(|e| HmrError::Invalid(format!("OS CSPRNG unavailable for HMR token generation: {e}")))?;
     Ok(encode_hex_lower(&bytes))
   }
-  fns! {
-    pub fn try_new(hmr: WasmHmr) -> Result<Self, HmrError> { Self::try_with_token(hmr, Self::random_hex_token_32()?) }
-    pub fn with_max_sse_subscribers(mut self, max: usize) -> Self { self.sse_permits = Arc::new(tokio::sync::Semaphore::new(max)); self }
-    fn fail_closed(hmr: WasmHmr) -> Self { let d = blake3_hash(b"cordis-hmr-csprng-unavailable"); Self { hmr, auth_token: Arc::from(""), auth_digest: d, events_cookie_token: Arc::from(""), events_cookie_digest: d, sse_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HMR_SSE_SUBSCRIBERS)) } }
-    pub fn new(hmr: WasmHmr) -> Self { Self::try_new(hmr.clone()).unwrap_or_else(|_| Self::fail_closed(hmr)) }
-    pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self { Self::try_with_token(hmr.clone(), token).unwrap_or_else(|_| Self::fail_closed(hmr)) }
-    pub fn auth_token(&self) -> &str { &self.auth_token }
-    fn verify_digest(expected_non_empty: bool, expected_digest: Blake3Hash, tok: &str) -> bool { expected_non_empty && !tok.is_empty() && expected_digest == blake3_hash(tok.as_bytes()) }
-    fn apply_cors(res: &Response, req: &Request) { if let Some(o) = Self::single_hdr(req, "origin", 128).map(str::trim).filter(|o| Self::is_loopback(o, false)) { res.set_header("access-control-allow-origin", o).set_header("access-control-allow-credentials", "true").set_header("vary", "Origin"); } }
-    fn single_hdr<'a>(req: &'a Request, name: &str, max: usize) -> Option<&'a str> { let vals = req.headers().get_all(name); (vals.len() == 1 && vals[0].len() <= max).then(|| vals[0]) }
+
+  pub fn try_new(hmr: WasmHmr) -> Result<Self, HmrError> {
+    Self::try_with_token(hmr, Self::random_hex_token_32()?)
   }
+  pub fn with_max_sse_subscribers(mut self, max: usize) -> Self {
+    self.sse_permits = Arc::new(tokio::sync::Semaphore::new(max));
+    self
+  }
+  fn fail_closed(hmr: WasmHmr) -> Self {
+    let d = blake3_hash(b"cordis-hmr-csprng-unavailable");
+    Self { hmr, auth_token: Arc::from(""), auth_digest: d, events_cookie_token: Arc::from(""), events_cookie_digest: d, sse_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HMR_SSE_SUBSCRIBERS)) }
+  }
+  pub fn new(hmr: WasmHmr) -> Self {
+    Self::try_new(hmr.clone()).unwrap_or_else(|_| Self::fail_closed(hmr))
+  }
+  pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self {
+    Self::try_with_token(hmr.clone(), token).unwrap_or_else(|_| Self::fail_closed(hmr))
+  }
+  pub fn auth_token(&self) -> &str {
+    &self.auth_token
+  }
+  fn verify_digest(expected_non_empty: bool, expected_digest: Blake3Hash, tok: &str) -> bool {
+    expected_non_empty && !tok.is_empty() && expected_digest == blake3_hash(tok.as_bytes())
+  }
+  fn apply_cors(res: &Response, req: &Request) {
+    if let Some(o) = Self::single_hdr(req, "origin", 128).map(str::trim).filter(|o| Self::is_loopback(o, false)) {
+      res.set_header("access-control-allow-origin", o).set_header("access-control-allow-credentials", "true").set_header("vary", "Origin");
+    }
+  }
+  fn single_hdr<'a>(req: &'a Request, name: &str, max: usize) -> Option<&'a str> {
+    let vals = req.headers().get_all(name);
+    (vals.len() == 1 && vals[0].len() <= max).then(|| vals[0])
+  }
+
   pub fn try_with_token(hmr: WasmHmr, token: impl Into<String>) -> Result<Self, HmrError> {
     let token = token.into();
     let (auth_digest, ect) = (blake3_hash(token.as_bytes()), if token.is_empty() { String::new() } else { Self::random_hex_token_32()? });
@@ -1178,15 +1346,26 @@ impl HmrHttpControl {
     ok && (allow_path || (url.path() == "/" && url.query().is_none() && url.fragment().is_none() && !raw.ends_with(['/', ':', '?', '#'])))
   }
   fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
-    priv_enums! {
-      #[derive(Serialize)] #[serde(untagged)]
-      enum SseBody<'a> {
-        Connected { latest_seq: u64 }, FullReload { reason: &'a str }, Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
-        Failed { path: &'a str, error: &'a ReloadError }, Skipped { path: &'a str, reason: &'a str }, Custom { event: &'a str, payload: &'a str },
-        CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
-      }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum SseBody<'a> {
+      Connected { latest_seq: u64 },
+      FullReload { reason: &'a str },
+      Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
+      Failed { path: &'a str, error: &'a ReloadError },
+      Skipped { path: &'a str, reason: &'a str },
+      Custom { event: &'a str, payload: &'a str },
+      CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
     }
-    priv_structs! { #[derive(Serialize)] struct SsePayload<'a> { seq: u64, timestamp_ms: u64, #[serde(rename = "type")] kind: &'static str, event: SseBody<'a> } }
+
+    #[derive(Serialize)]
+    struct SsePayload<'a> {
+      seq: u64,
+      timestamp_ms: u64,
+      #[serde(rename = "type")]
+      kind: &'static str,
+      event: SseBody<'a>,
+    }
     let event = match &env.event {
       ReloadEvent::Connected { latest_seq } => SseBody::Connected { latest_seq: *latest_seq },
       ReloadEvent::FullReload { reason } => SseBody::FullReload { reason },
@@ -1204,10 +1383,14 @@ impl HmrHttpControl {
   }
 }
 impl HmrServerHandle {
-  fns! {
-    pub fn addr(&self) -> SocketAddr { self.addr }
-    pub async fn shutdown(self) { self.server.close().await; let _ = self.ctx.fiber().dispose().await; }
+  pub fn addr(&self) -> SocketAddr {
+    self.addr
   }
+  pub async fn shutdown(self) {
+    self.server.close().await;
+    let _ = self.ctx.fiber().dispose().await;
+  }
+
   pub async fn start(port: u16, ctrl: HmrHttpControl) -> Result<Self, String> {
     let ctx = Context::new();
     let cfg = ServerConfig { host: "127.0.0.1".into(), port, compression: CompressionConfig::disabled(), workers: Some(1), ..ServerConfig::default() };

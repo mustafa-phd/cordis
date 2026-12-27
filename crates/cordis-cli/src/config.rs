@@ -25,41 +25,117 @@ use std::{
   collections::{BTreeMap, HashMap},
   path::Path,
 };
-pub_structs! {
-  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerConfig {
+  pub base_url: Option<String>,
+  pub path: String,
+  pub mode: Option<String>,
+  pub env: EnvLoadOptions,
+  pub daemon: DaemonConfig,
+  pub watch: bool,
+  pub log_level: Option<String>,
+  pub wasm_profile: Option<WasmResourceProfile>,
+  pub wasm_plugins: Vec<String>,
+  pub wasm_manifests: Vec<String>,
+  pub wasm_inject: Vec<String>,
+  pub wasm_fs_root: Option<String>,
   #[serde(default)]
-  pub struct WorkerConfig {
-    base_url: Option<String>, path: String, mode: Option<String>, env: EnvLoadOptions, daemon: DaemonConfig,
-    watch: bool, log_level: Option<String>, wasm_profile: Option<WasmResourceProfile>,
-    wasm_plugins: Vec<String>, wasm_manifests: Vec<String>, wasm_inject: Vec<String>,
-    wasm_fs_root: Option<String>,
-    #[serde(default)] wasm_preopened_dirs: Vec<WasmWasiPreopenDir>,
-    env_allow: Vec<String>, plugin_builds: Vec<PluginBuildConfig>, allow_unsigned_wasm: bool,
-    allow_loopback_http: bool, trust_keys: Vec<String>, log_format: Option<cordis_logger::OutputFormat>,
-    log_file: Option<String>, log_rotate: Option<String>, log_max_files: Option<usize>,
-    ledger_out: Option<String>, config_overrides: Vec<(String, String)>,
-    #[serde(default)] variables: Vec<(String, String)>, #[serde(default)] kv_store: Option<String>,
-    #[serde(default)] color: crate::cli::ColorChoice,
-  }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-  pub struct BuiltinServiceFeature { service: &'static str, feature: &'static str, enabled: bool }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct SourceLocation { filename: String, line: usize, column: usize }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct InterpolationIssue { key: String, path: Vec<PathSegment>, message: String, location: Option<SourceLocation> }
-  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct InterpolateEnvResponse { value: ConfigValue, issues: Vec<InterpolationIssue> }
-  pub struct ResolvedConfig { value: ConfigValue, mode: String, file_origins: OriginMap, env_origins: OriginMap }
+  pub wasm_preopened_dirs: Vec<WasmWasiPreopenDir>,
+  pub env_allow: Vec<String>,
+  pub plugin_builds: Vec<PluginBuildConfig>,
+  pub allow_unsigned_wasm: bool,
+  pub allow_loopback_http: bool,
+  pub trust_keys: Vec<String>,
+  pub log_format: Option<cordis_logger::OutputFormat>,
+  pub log_file: Option<String>,
+  pub log_rotate: Option<String>,
+  pub log_max_files: Option<usize>,
+  pub ledger_out: Option<String>,
+  pub config_overrides: Vec<(String, String)>,
+  #[serde(default)]
+  pub variables: Vec<(String, String)>,
+  #[serde(default)]
+  pub kv_store: Option<String>,
+  #[serde(default)]
+  pub color: crate::cli::ColorChoice,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinServiceFeature {
+  pub service: &'static str,
+  pub feature: &'static str,
+  pub enabled: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLocation {
+  pub filename: String,
+  pub line: usize,
+  pub column: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpolationIssue {
+  pub key: String,
+  pub path: Vec<PathSegment>,
+  pub message: String,
+  pub location: Option<SourceLocation>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InterpolateEnvResponse {
+  pub value: ConfigValue,
+  pub issues: Vec<InterpolationIssue>,
+}
+pub struct ResolvedConfig {
+  pub value: ConfigValue,
+  pub mode: String,
+  pub file_origins: OriginMap,
+  pub env_origins: OriginMap,
+}
+
 use crate::yaml::EntryPath as DeclPos;
-priv_enums! {
-  #[derive(Clone, Copy)] enum PathSegRef<'a> { Key(&'a str), Index(usize) }
+
+#[derive(Clone, Copy)]
+enum PathSegRef<'a> {
+  Key(&'a str),
+  Index(usize),
 }
-priv_structs! {
-  struct DeclPosIndex { positions: Vec<DeclPos>, by_hash: FxHashMap<u64, usize>, server_pos: Option<usize> }
-  pub(crate) struct DiffLeafRef<'a> { pub(crate) path: String, pub(crate) positional_path: Vec<PathSegment>, pub(crate) value: &'a ConfigValue }
-  pub struct OriginTrack<'a> { pub base_pos: &'a [PathSegment], pub source: &'a str, pub file_origins: &'a mut OriginMap, pub env_origins: &'a mut OriginMap }
-  struct Interp<'a, E: EnvLookup> { env: &'a E, base: &'a [PathSegment], path: &'a [PathSegRef<'a>], issues: &'a mut Vec<InterpolationIssue>, used_vars: Option<&'a mut Vec<String>> }
-  #[derive(Clone, Copy)] struct SetNestedOpts { into_config: bool, lowercase_new: bool, allow_array_index: bool }
-  pub(crate) struct EnvOverrideOptions<'a> { pub(crate) sources: Option<&'a BTreeMap<String, EnvValueSource>>, pub(crate) prefix: Option<&'a str>, pub(crate) separator: &'a str, pub(crate) cli_overrides: &'a [(String, String)] }
+
+struct DeclPosIndex {
+  positions: Vec<DeclPos>,
+  by_hash: FxHashMap<u64, usize>,
+  server_pos: Option<usize>,
 }
+pub(crate) struct DiffLeafRef<'a> {
+  pub(crate) path: String,
+  pub(crate) positional_path: Vec<PathSegment>,
+  pub(crate) value: &'a ConfigValue,
+}
+pub struct OriginTrack<'a> {
+  pub base_pos: &'a [PathSegment],
+  pub source: &'a str,
+  pub file_origins: &'a mut OriginMap,
+  pub env_origins: &'a mut OriginMap,
+}
+struct Interp<'a, E: EnvLookup> {
+  env: &'a E,
+  base: &'a [PathSegment],
+  path: &'a [PathSegRef<'a>],
+  issues: &'a mut Vec<InterpolationIssue>,
+  used_vars: Option<&'a mut Vec<String>>,
+}
+#[derive(Clone, Copy)]
+struct SetNestedOpts {
+  into_config: bool,
+  lowercase_new: bool,
+  allow_array_index: bool,
+}
+pub(crate) struct EnvOverrideOptions<'a> {
+  pub(crate) sources: Option<&'a BTreeMap<String, EnvValueSource>>,
+  pub(crate) prefix: Option<&'a str>,
+  pub(crate) separator: &'a str,
+  pub(crate) cli_overrides: &'a [(String, String)],
+}
+
 fn decl_pos_to_path_segments(pos: &DeclPos, prefix: &[PathSegment]) -> Vec<PathSegment> {
   let s = pos.as_slice();
   let mut out = Vec::with_capacity(prefix.len() + s.len() * 2);
@@ -130,30 +206,91 @@ impl WorkerConfig {
     self.plugin_builds.iter().try_for_each(PluginBuildConfig::validate)
   }
 }
-fns! {
-  pub fn validate_log_rotate_spec(raw: &str) -> Result<String, String> { raw.parse::<cordis_logger::RotationPolicy>().map(|p| p.to_string()) }
-  const fn bsf(service: &'static str, feature: &'static str, enabled: bool) -> BuiltinServiceFeature { BuiltinServiceFeature { service, feature, enabled } }
-  pub fn builtin_service_feature(name: &str) -> Option<BuiltinServiceFeature> { BUILTIN_SERVICE_FEATURES.iter().find(|f| f.service == name).copied() }
-  pub fn compiled_features() -> Vec<String> { COMPILED_FEATURES.iter().filter(|&&(_, on)| on).map(|&(name, _)| name.to_owned()).collect() }
-  pub(crate) fn disabled_optional_features() -> Vec<&'static str> { COMPILED_FEATURES[2..].iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect() }
-  pub fn interpolate_env_with<E: EnvLookup>(v: &ConfigValue, env: &E, base: &[PathSegment]) -> InterpolateEnvResponse { let mut issues = Vec::new(); let value = interpolate_walk(v, env, base, &mut issues, None); InterpolateEnvResponse { value, issues } }
-  pub fn coerce_env_scalar(raw: &str) -> ConfigValue { if raw.is_empty() { ConfigValue::String(String::new()) } else { crate::yaml::parse_scalar(raw, false) } }
-  pub fn bind_prefixed_env(items: &mut [ConfigValue], env: &HashMap<String, String>, prefix: &str, separator: &str) -> Vec<(String, String)> { if env.is_empty() { Vec::new() } else { bind_prefixed_env_core(items, env.iter().map(|(k, v)| (k.as_str(), v.as_str())), prefix, separator, None) } }
-  #[inline] fn lookup_obj_step<'a>(cur: &'a ConfigValue, es: &'a ConfigObject, seg: &str) -> Option<(&'a ConfigValue, bool)> { es.get(seg).map(|v| (v, false)).or_else(|| cur.spec_name().and_then(|_| es.get("config")?.as_object_ref()?.get(seg)).map(|v| (v, true))) }
-  pub fn bind_cli_overrides(items: &mut [ConfigValue], overrides: &[(String, String)]) -> Vec<(String, String)> { apply_cli_overrides_to_items(items, overrides, None, parse_cli_config_value) }
-  fn record_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, source: &str, out: &mut OriginMap) { walk_origin_paths(v, pos_path, false, &mut |p| _ = out.insert(p.to_vec(), source.to_owned())); }
-  #[cold] fn push_issue_ref(issues: &mut Vec<InterpolationIssue>, key: &str, base: &[PathSegment], path: &[PathSegRef<'_>], msg: impl Into<String>) { issues.push(InterpolationIssue { key: key.to_owned(), path: materialize_path(base, path), message: msg.into(), location: None }); }
-  fn interpolate_walk<E: EnvLookup>(v: &ConfigValue, env: &E, base: &[PathSegment], issues: &mut Vec<InterpolationIssue>, pos_vars: Option<&mut HashMap<Vec<PathSegment>, Vec<String>>>) -> ConfigValue { let mut path = Vec::with_capacity(8); interpolate_walk_inner(v, env, base, &mut path, issues, pos_vars, 0).unwrap_or_else(|| v.clone()) }
-  fn is_var(s: &str) -> bool { let b = s.as_bytes(); !b.is_empty() && (b[0].is_ascii_alphabetic() || b[0] == b'_') && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_') }
-  fn resolve_items_idx_path<'a>(items: &'a [ConfigValue], path: &[usize]) -> Option<&'a ConfigValue> { let (&first, rest) = path.split_first()?; rest.iter().try_fold(items.get(first)?, |cur, &idx| group_members(cur)?.get(idx)) }
-  fn is_reserved_or_existing_field(decl: &ConfigValue, first: &str) -> bool { DECL_RESERVED_FIELDS.iter().any(|f| f.eq_ignore_ascii_case(first)) || decl.as_object_ref().is_some_and(|o| o.iter().any(|(k, _)| k.eq_ignore_ascii_case(first))) }
-  fn format_env_source(src: &EnvValueSource) -> String { match src { EnvValueSource::File { file, line } => format!("{file}:{line}"), EnvValueSource::ProcessEnv => "process.env".to_owned() } }
-  pub(crate) fn collect_diff_leaf_refs<'a>(v: &'a ConfigValue, prefix: &str, pos: &mut Vec<PathSegment>, out: &mut Vec<DiffLeafRef<'a>>) { let mut buf = String::with_capacity(prefix.len() + 64); buf.push_str(prefix); collect_diff_leaf_refs_buf(v, &mut buf, pos, out); }
-  pub(crate) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, String> { let opts = cordis_integrity::ConfigDecodeOptions { normalize_keys, skip_null_fields, reject_non_finite_floats: true, ..cordis_integrity::ConfigDecodeOptions::new(crate::MAX_EVAL_DEPTH) }; cordis_integrity::deserialize_config_node(CliConfigNode(v), opts).map_err(|e| e.to_string()) }
-  pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> { deserialize_config_value(v, true, false) }
-  impl EnvLookup for BTreeMap<String, String> { fn get_var(&self, key: &str) -> Option<&str> { self.get(key).map(String::as_str) } }
-  impl EnvLookup for HashMap<String, String> { fn get_var(&self, key: &str) -> Option<&str> { self.get(key).map(String::as_str) } }
+
+pub fn validate_log_rotate_spec(raw: &str) -> Result<String, String> {
+  raw.parse::<cordis_logger::RotationPolicy>().map(|p| p.to_string())
 }
+const fn bsf(service: &'static str, feature: &'static str, enabled: bool) -> BuiltinServiceFeature {
+  BuiltinServiceFeature { service, feature, enabled }
+}
+pub fn builtin_service_feature(name: &str) -> Option<BuiltinServiceFeature> {
+  BUILTIN_SERVICE_FEATURES.iter().find(|f| f.service == name).copied()
+}
+pub fn compiled_features() -> Vec<String> {
+  COMPILED_FEATURES.iter().filter(|&&(_, on)| on).map(|&(name, _)| name.to_owned()).collect()
+}
+pub(crate) fn disabled_optional_features() -> Vec<&'static str> {
+  COMPILED_FEATURES[2..].iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
+}
+pub fn interpolate_env_with<E: EnvLookup>(v: &ConfigValue, env: &E, base: &[PathSegment]) -> InterpolateEnvResponse {
+  let mut issues = Vec::new();
+  let value = interpolate_walk(v, env, base, &mut issues, None);
+  InterpolateEnvResponse { value, issues }
+}
+pub fn coerce_env_scalar(raw: &str) -> ConfigValue {
+  if raw.is_empty() { ConfigValue::String(String::new()) } else { crate::yaml::parse_scalar(raw, false) }
+}
+pub fn bind_prefixed_env(items: &mut [ConfigValue], env: &HashMap<String, String>, prefix: &str, separator: &str) -> Vec<(String, String)> {
+  if env.is_empty() { Vec::new() } else { bind_prefixed_env_core(items, env.iter().map(|(k, v)| (k.as_str(), v.as_str())), prefix, separator, None) }
+}
+#[inline]
+fn lookup_obj_step<'a>(cur: &'a ConfigValue, es: &'a ConfigObject, seg: &str) -> Option<(&'a ConfigValue, bool)> {
+  es.get(seg).map(|v| (v, false)).or_else(|| cur.spec_name().and_then(|_| es.get("config")?.as_object_ref()?.get(seg)).map(|v| (v, true)))
+}
+pub fn bind_cli_overrides(items: &mut [ConfigValue], overrides: &[(String, String)]) -> Vec<(String, String)> {
+  apply_cli_overrides_to_items(items, overrides, None, parse_cli_config_value)
+}
+fn record_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, source: &str, out: &mut OriginMap) {
+  walk_origin_paths(v, pos_path, false, &mut |p| _ = out.insert(p.to_vec(), source.to_owned()));
+}
+#[cold]
+fn push_issue_ref(issues: &mut Vec<InterpolationIssue>, key: &str, base: &[PathSegment], path: &[PathSegRef<'_>], msg: impl Into<String>) {
+  issues.push(InterpolationIssue { key: key.to_owned(), path: materialize_path(base, path), message: msg.into(), location: None });
+}
+fn interpolate_walk<E: EnvLookup>(v: &ConfigValue, env: &E, base: &[PathSegment], issues: &mut Vec<InterpolationIssue>, pos_vars: Option<&mut HashMap<Vec<PathSegment>, Vec<String>>>) -> ConfigValue {
+  let mut path = Vec::with_capacity(8);
+  interpolate_walk_inner(v, env, base, &mut path, issues, pos_vars, 0).unwrap_or_else(|| v.clone())
+}
+fn is_var(s: &str) -> bool {
+  let b = s.as_bytes();
+  !b.is_empty() && (b[0].is_ascii_alphabetic() || b[0] == b'_') && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+}
+fn resolve_items_idx_path<'a>(items: &'a [ConfigValue], path: &[usize]) -> Option<&'a ConfigValue> {
+  let (&first, rest) = path.split_first()?;
+  rest.iter().try_fold(items.get(first)?, |cur, &idx| group_members(cur)?.get(idx))
+}
+fn is_reserved_or_existing_field(decl: &ConfigValue, first: &str) -> bool {
+  DECL_RESERVED_FIELDS.iter().any(|f| f.eq_ignore_ascii_case(first)) || decl.as_object_ref().is_some_and(|o| o.iter().any(|(k, _)| k.eq_ignore_ascii_case(first)))
+}
+fn format_env_source(src: &EnvValueSource) -> String {
+  match src {
+    EnvValueSource::File { file, line } => format!("{file}:{line}"),
+    EnvValueSource::ProcessEnv => "process.env".to_owned(),
+  }
+}
+pub(crate) fn collect_diff_leaf_refs<'a>(v: &'a ConfigValue, prefix: &str, pos: &mut Vec<PathSegment>, out: &mut Vec<DiffLeafRef<'a>>) {
+  let mut buf = String::with_capacity(prefix.len() + 64);
+  buf.push_str(prefix);
+  collect_diff_leaf_refs_buf(v, &mut buf, pos, out);
+}
+pub(crate) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, String> {
+  let opts = cordis_integrity::ConfigDecodeOptions { normalize_keys, skip_null_fields, reject_non_finite_floats: true, ..cordis_integrity::ConfigDecodeOptions::new(crate::MAX_EVAL_DEPTH) };
+  cordis_integrity::deserialize_config_node(CliConfigNode(v), opts).map_err(|e| e.to_string())
+}
+pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
+  deserialize_config_value(v, true, false)
+}
+impl EnvLookup for BTreeMap<String, String> {
+  fn get_var(&self, key: &str) -> Option<&str> {
+    self.get(key).map(String::as_str)
+  }
+}
+impl EnvLookup for HashMap<String, String> {
+  fn get_var(&self, key: &str) -> Option<&str> {
+    self.get(key).map(String::as_str)
+  }
+}
+
 pub fn extract_plugin_builds(value: &ConfigValue) -> Result<Vec<PluginBuildConfig>, PluginPolicyError> {
   const KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins", "builds", "plugin_builds", "pluginBuilds"];
   let mut out = Vec::new();

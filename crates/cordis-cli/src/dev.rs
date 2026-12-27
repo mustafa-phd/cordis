@@ -30,28 +30,75 @@ use std::{
 };
 use tokio::sync::mpsc;
 use url::Url;
-pub_structs! {
-  #[doc(hidden)] #[derive(Clone, Copy)]
-  pub struct DevSpecReloadInput<'a> { config_path: &'a str, build_opts: &'a BuildRunOptions, env_opts: &'a EnvLoadOptions, base_process_env: &'a BTreeMap<String, String>, config_overrides: &'a [(String, String)], plugins_filter: &'a [String] }
-  #[derive(Default)]
-  pub struct DevExec<'a> { cli_env: Option<&'a CliEnvResult>, process_env: Option<&'a BTreeMap<String, String>>, output: CliOutputOptions, ready: Option<tokio::sync::oneshot::Sender<()>>, shortcut_rx: Option<mpsc::Receiver<DevShortcut>>, enable_tty_shortcuts: bool }
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct DevSpecReloadInput<'a> {
+  pub config_path: &'a str,
+  pub build_opts: &'a BuildRunOptions,
+  pub env_opts: &'a EnvLoadOptions,
+  pub base_process_env: &'a BTreeMap<String, String>,
+  pub config_overrides: &'a [(String, String)],
+  pub plugins_filter: &'a [String],
 }
-pub_enums! {
-  #[doc(hidden)] #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] pub enum DevWatchEvent { Plugin(String), ConfigReload, RebuildAll }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum DevShortcut { Help, Rebuild, ShowUrls, OpenBrowser, ClearScreen, Quit }
+#[derive(Default)]
+pub struct DevExec<'a> {
+  pub cli_env: Option<&'a CliEnvResult>,
+  pub process_env: Option<&'a BTreeMap<String, String>>,
+  pub output: CliOutputOptions,
+  pub ready: Option<tokio::sync::oneshot::Sender<()>>,
+  pub shortcut_rx: Option<mpsc::Receiver<DevShortcut>>,
+  pub enable_tty_shortcuts: bool,
 }
-priv_structs! {
-  struct DevWatchContext { fs: Fs, _fs_mount: cordis_fs::MountGuard, tx: mpsc::Sender<DevWatchEvent>, rx: mpsc::Receiver<DevWatchEvent>, overflow: Arc<AtomicBool>, fs_debounce_ms: u64, plugin_ws: EnvWatchGuard, config_ws: EnvWatchGuard }
-  struct ReloadedWatchSpecs { env: CliEnvResult, specs: Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)> }
-  pub(crate) struct WatchReloadSpec {
-    pub(crate) config_path: String, pub(crate) build: BuildRunOptions, pub(crate) env: EnvLoadOptions, pub(crate) base_process_env: BTreeMap<String, String>,
-    pub(crate) config_overrides: Vec<(String, String)>, pub(crate) plugins: Vec<String>,
-  }
-  struct WatchReloadConfig {
-    spec: WatchReloadSpec, fs: Fs, fs_debounce_ms: u64,
-    tx: mpsc::Sender<DevWatchEvent>, overflow: Arc<AtomicBool>, log_prefix: &'static str,
-  }
+
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DevWatchEvent {
+  Plugin(String),
+  ConfigReload,
+  RebuildAll,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevShortcut {
+  Help,
+  Rebuild,
+  ShowUrls,
+  OpenBrowser,
+  ClearScreen,
+  Quit,
+}
+
+struct DevWatchContext {
+  fs: Fs,
+  _fs_mount: cordis_fs::MountGuard,
+  tx: mpsc::Sender<DevWatchEvent>,
+  rx: mpsc::Receiver<DevWatchEvent>,
+  overflow: Arc<AtomicBool>,
+  fs_debounce_ms: u64,
+  plugin_ws: EnvWatchGuard,
+  config_ws: EnvWatchGuard,
+}
+struct ReloadedWatchSpecs {
+  env: CliEnvResult,
+  specs: Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)>,
+}
+pub(crate) struct WatchReloadSpec {
+  pub(crate) config_path: String,
+  pub(crate) build: BuildRunOptions,
+  pub(crate) env: EnvLoadOptions,
+  pub(crate) base_process_env: BTreeMap<String, String>,
+  pub(crate) config_overrides: Vec<(String, String)>,
+  pub(crate) plugins: Vec<String>,
+}
+struct WatchReloadConfig {
+  spec: WatchReloadSpec,
+  fs: Fs,
+  fs_debounce_ms: u64,
+  tx: mpsc::Sender<DevWatchEvent>,
+  overflow: Arc<AtomicBool>,
+  log_prefix: &'static str,
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder", feature = "hmr"))]
 pub fn sync_hmr_wasm_plugins(hmr: &WasmHmr, plugins: &WasmPluginTable) {
   let active = plugins.all();
@@ -72,13 +119,24 @@ pub fn format_hmr_reload_event(event: &ReloadEvent) -> Option<(bool, String)> {
     _ => None,
   }
 }
-fns! {
-  pub fn should_enable_dev_shortcuts(stdin_is_tty: bool, quiet: bool) -> bool { stdin_is_tty && !quiet }
-  pub fn format_dev_shortcut_help() -> &'static str { "Shortcuts (press key + Enter):\n  h  show shortcut help\n  r  trigger full rebuild and HMR reload\n  u  show active server and HMR URLs\n  o  open in browser\n  c  clear screen\n  q  quit" }
-  pub fn format_dev_urls(server_url: Option<&str>, hmr_url: Option<&str>) -> String { format!("Server: {}\nHMR:    {}", server_url.unwrap_or("not running"), hmr_url.unwrap_or("disabled")) }
-  #[doc(hidden)] pub async fn reload_dev_specs_on_watch_batch(batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>) -> Option<crate::builder::BuildResult<Vec<ResolvedPluginBuild>>> { reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, input).await.map(|r| r.map(|(specs, _)| specs)) }
-  pub fn format_dev_readiness_banner(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize) -> String { format!("cordis dev ready (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})") }
+
+pub fn should_enable_dev_shortcuts(stdin_is_tty: bool, quiet: bool) -> bool {
+  stdin_is_tty && !quiet
 }
+pub fn format_dev_shortcut_help() -> &'static str {
+  "Shortcuts (press key + Enter):\n  h  show shortcut help\n  r  trigger full rebuild and HMR reload\n  u  show active server and HMR URLs\n  o  open in browser\n  c  clear screen\n  q  quit"
+}
+pub fn format_dev_urls(server_url: Option<&str>, hmr_url: Option<&str>) -> String {
+  format!("Server: {}\nHMR:    {}", server_url.unwrap_or("not running"), hmr_url.unwrap_or("disabled"))
+}
+#[doc(hidden)]
+pub async fn reload_dev_specs_on_watch_batch(batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>) -> Option<crate::builder::BuildResult<Vec<ResolvedPluginBuild>>> {
+  reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, input).await.map(|r| r.map(|(specs, _)| specs))
+}
+pub fn format_dev_readiness_banner(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize) -> String {
+  format!("cordis dev ready (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
+}
+
 pub fn parse_dev_shortcut(line: &str) -> Option<DevShortcut> {
   let [b] = line.trim().as_bytes() else { return None };
   match b.to_ascii_lowercase() {
@@ -630,13 +688,35 @@ fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], o
       .for_each(push_unique);
   }
 }
-fns! {
-  fn watch_debounce_window(debounce_ms: u64) -> (Duration, Duration) { let win = Duration::from_millis(debounce_ms.max(10)); (win, win.saturating_mul(4)) }
-  fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool { a.world == b.world && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release) == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release) }
-  fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize, use_color: bool) -> String { if use_color { format!("\x1b[32mcordis dev ready\x1b[0m (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})") } else { format_dev_readiness_banner(mode, config_path, hmr_status, watched_plugins) } }
-  fn is_matching_config_file(rel: &str, file_name: &str, stem: &str) -> bool { let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel); base == file_name || (!stem.is_empty() && base.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml") || rest.ends_with(".json")))) }
-  impl WatchReloadSpec { fn as_input(&self) -> DevSpecReloadInput<'_> { let (config_path, build_opts, env_opts, base_process_env, config_overrides, plugins_filter) = (&self.config_path, &self.build, &self.env, &self.base_process_env, self.config_overrides.as_slice(), self.plugins.as_slice()); DevSpecReloadInput { config_path, build_opts, env_opts, base_process_env, config_overrides, plugins_filter } } }
+
+fn watch_debounce_window(debounce_ms: u64) -> (Duration, Duration) {
+  let win = Duration::from_millis(debounce_ms.max(10));
+  (win, win.saturating_mul(4))
 }
+fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool {
+  a.world == b.world
+    && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release)
+      == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
+}
+fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize, use_color: bool) -> String {
+  if use_color {
+    format!("\x1b[32mcordis dev ready\x1b[0m (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
+  } else {
+    format_dev_readiness_banner(mode, config_path, hmr_status, watched_plugins)
+  }
+}
+fn is_matching_config_file(rel: &str, file_name: &str, stem: &str) -> bool {
+  let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+  base == file_name || (!stem.is_empty() && base.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml") || rest.ends_with(".json"))))
+}
+impl WatchReloadSpec {
+  fn as_input(&self) -> DevSpecReloadInput<'_> {
+    let (config_path, build_opts, env_opts, base_process_env, config_overrides, plugins_filter) =
+      (&self.config_path, &self.build, &self.env, &self.base_process_env, self.config_overrides.as_slice(), self.plugins.as_slice());
+    DevSpecReloadInput { config_path, build_opts, env_opts, base_process_env, config_overrides, plugins_filter }
+  }
+}
+
 async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, fs_debounce_ms: u64, filter: WatchFilter, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), event: DevWatchEvent) {
   if let Ok(url) = Url::from_directory_path(dir)
     && let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter) }).await
@@ -700,7 +780,9 @@ async fn spawn_plugin_watchers(
   Ok(ws)
 }
 impl WatchReloadConfig {
-  fns! { fn new(spec: WatchReloadSpec, fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str) -> Self { Self { spec, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix } } }
+  fn new(spec: WatchReloadSpec, fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str) -> Self {
+    Self { spec, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix }
+  }
   async fn reload_on_batch(&self, batch_items: &[DevWatchEvent], overflowed: bool, current_specs: &[ResolvedPluginBuild]) -> Option<ReloadedWatchSpecs> {
     match reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, self.spec.as_input()).await? {
       Ok((new_specs, env)) => {
