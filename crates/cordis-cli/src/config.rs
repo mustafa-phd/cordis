@@ -4,8 +4,7 @@ use crate::{
   expand_template,
   include::group_members,
   ipc::DaemonConfig,
-  macros::push_u64,
-  read_bounded_string,
+  push_u64, read_bounded_string,
   signing::{PluginBuildConfig, PluginPolicyError, validate_wasm_plugin_path},
   yaml::{apply_patches, entry_by_path_mut, overlay_layers_to_patches, parse_overlay_yaml, parse_yaml, resolve_overlay_paths, validate_mode_name},
 };
@@ -183,13 +182,38 @@ impl Serialize for ConfigValueJson<'_> {
     }
   }
 }
-impl_default! {
-  WorkerConfig => Self {
-    base_url: None, path: DEFAULT_CONFIG_PATH.into(), mode: None, env: Default::default(), daemon: Default::default(), watch: false, log_level: None, wasm_profile: None,
-    wasm_plugins: vec![], wasm_manifests: vec![], wasm_inject: vec![], wasm_fs_root: None, wasm_preopened_dirs: vec![], env_allow: vec![], plugin_builds: vec![],
-    allow_unsigned_wasm: false, allow_loopback_http: false, trust_keys: vec![], log_format: None, log_file: None, log_rotate: None, log_max_files: None,
-    ledger_out: None, config_overrides: vec![], variables: vec![], kv_store: None, color: crate::cli::ColorChoice::default(),
-  };
+impl Default for WorkerConfig {
+  fn default() -> Self {
+    Self {
+      base_url: None,
+      path: DEFAULT_CONFIG_PATH.into(),
+      mode: None,
+      env: Default::default(),
+      daemon: Default::default(),
+      watch: false,
+      log_level: None,
+      wasm_profile: None,
+      wasm_plugins: vec![],
+      wasm_manifests: vec![],
+      wasm_inject: vec![],
+      wasm_fs_root: None,
+      wasm_preopened_dirs: vec![],
+      env_allow: vec![],
+      plugin_builds: vec![],
+      allow_unsigned_wasm: false,
+      allow_loopback_http: false,
+      trust_keys: vec![],
+      log_format: None,
+      log_file: None,
+      log_rotate: None,
+      log_max_files: None,
+      ledger_out: None,
+      config_overrides: vec![],
+      variables: vec![],
+      kv_store: None,
+      color: crate::cli::ColorChoice::default(),
+    }
+  }
 }
 impl WorkerConfig {
   pub fn apply_output_log_level(&mut self, output: crate::cli::CliOutputOptions) {

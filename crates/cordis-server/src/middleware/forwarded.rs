@@ -1,58 +1,58 @@
 pub use cordis_http::IpRange;
 use cordis_http::{HostPatternSet, normalize_ip, parse_port_bytes};
+use cordis_integrity::HEX_NIBBLE_LUT;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-const HEX_LUT: [u8; 256] = {
-  let (mut t, mut i) = ([255u8; 256], 0);
-  while i < 256 {
-    t[i] = match i as u8 {
-      b'0'..=b'9' => i as u8 - b'0',
-      b'a'..=b'f' => i as u8 - b'a' + 10,
-      b'A'..=b'F' => i as u8 - b'A' + 10,
-      _ => 255,
-    };
-    i += 1;
-  }
-  t
-};
+#[inline]
 fn parse_ipv4_opt_port(b: &[u8]) -> Option<Ipv4Addr> {
-  let (mut octets, mut i, len) = ([0u8; 4], 0, b.len());
-  for (part, slot) in octets.iter_mut().enumerate() {
-    let d0 = b.get(i)?.wrapping_sub(b'0');
+  let (mut octets, mut i, len, mut part) = ([0u8; 4], 0usize, b.len(), 0usize);
+  while part < 4 {
+    if i >= len {
+      return None;
+    }
+    let d0 = b[i].wrapping_sub(b'0');
     if d0 > 9 {
       return None;
     }
     let mut val = u16::from(d0);
     i += 1;
-    if d0 == 0 {
-      if b.get(i).is_some_and(|c| c.wrapping_sub(b'0') <= 9) {
-        return None;
-      }
-    } else {
-      for _ in 0..2 {
-        let Some(&c) = b.get(i) else { break };
-        let d = c.wrapping_sub(b'0');
-        if d > 9 {
-          break;
+    if d0 != 0 {
+      if i < len {
+        let d1 = b[i].wrapping_sub(b'0');
+        if d1 <= 9 {
+          val = val * 10 + u16::from(d1);
+          i += 1;
+          if i < len {
+            let d2 = b[i].wrapping_sub(b'0');
+            if d2 <= 9 {
+              val = val * 10 + u16::from(d2);
+              if val > 255 {
+                return None;
+              }
+              i += 1;
+            }
+          }
         }
-        val = val * 10 + u16::from(d);
-        i += 1;
       }
-      if val > 255 {
-        return None;
-      }
+    } else if i < len && b[i].wrapping_sub(b'0') <= 9 {
+      return None;
     }
-    *slot = val as u8;
-    if part < 3 {
-      if b.get(i) != Some(&b'.') {
+    octets[part] = val as u8;
+    part += 1;
+    if part < 4 {
+      if i >= len || b[i] != b'.' {
         return None;
       }
       i += 1;
     }
   }
-  (i == len || (b[i] == b':' && parse_port_bytes(&b[i + 1..]).is_some())).then(|| Ipv4Addr::from(octets))
+  if i == len {
+    return Some(Ipv4Addr::from(octets));
+  }
+  (b[i] == b':' && parse_port_bytes(&b[i + 1..]).is_some()).then(|| Ipv4Addr::from(octets))
 }
+#[inline]
 fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
   let (b, blen) = (s.as_bytes(), s.len());
   if !(2..=39).contains(&blen) {
@@ -73,12 +73,16 @@ fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
       return None;
     }
     let (mut val, mut digits) = (0u16, 0u8);
-    while i < blen && HEX_LUT[b[i] as usize] <= 15 {
+    while i < blen {
+      let d = HEX_NIBBLE_LUT[b[i] as usize];
+      if d > 15 {
+        break;
+      }
       digits += 1;
       if digits > 4 {
         return None;
       }
-      val = (val << 4) | u16::from(HEX_LUT[b[i] as usize]);
+      val = (val << 4) | u16::from(d);
       i += 1;
     }
     if digits == 0 {

@@ -156,19 +156,6 @@ fn validate_validity_window(not_before: Option<u64>, expires_at: Option<u64>) ->
   }
   Ok(())
 }
-fn current_unix_secs() -> Result<u64, WasmHostError> {
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map(|d| d.as_secs())
-      .map_err(|e| sig_err(format!("system clock is before UNIX epoch; cannot verify signature validity window: {e}")))
-  }
-  #[cfg(target_arch = "wasm32")]
-  {
-    Err(sig_err("system clock is unavailable on wasm32; pass an explicit timestamp via verify_wasm_envelope_with_digest_at"))
-  }
-}
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
   let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before: None, expires_at: None };
@@ -184,13 +171,13 @@ methods! { pub fn wasm_signature_sidecar_path(wasm_path: &Path) -> PathBuf => si
 pub fn verify_wasm_envelope(
   store: &TrustStore, wasm: &[u8], env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, current_unix_secs()?)
+  verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?)
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn verify_wasm_envelope_with_digest(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, current_unix_secs()?)
+  verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?)
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type VerifiedSigCacheKey = (Blake3Hash, Blake3Hash, Blake3Hash);
@@ -203,14 +190,32 @@ pub(crate) fn verified_sig_cache_key(env: &WasmSignedEnvelope) -> VerifiedSigCac
 fn verify_wasm_envelope_with_precomputed_digest(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, current_unix_secs()?, None)
+  verify_wasm_envelope_with_precomputed_digest_at(
+    store,
+    actual,
+    env,
+    expected_name,
+    expected_manifest_name,
+    expected_manifest_digest,
+    cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?,
+    None,
+  )
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify_wasm_envelope_cached_with_precomputed_digest(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
   sig_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, current_unix_secs()?, Some(sig_cache))
+  verify_wasm_envelope_with_precomputed_digest_at(
+    store,
+    actual,
+    env,
+    expected_name,
+    expected_manifest_name,
+    expected_manifest_digest,
+    cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?,
+    Some(sig_cache),
+  )
 }
 pub fn verify_wasm_envelope_with_digest_at(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64,
@@ -244,7 +249,7 @@ fn check_validity_window_at(key_id: Blake3Hash, not_before: Option<u64>, expires
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, (not_before, expires_at): (Option<u64>, Option<u64>)) -> Result<(), WasmHostError> {
-  let now_unix_secs = current_unix_secs()?;
+  let now_unix_secs = cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?;
   validate_validity_window(not_before, expires_at)?;
   store.resolve_key_for_role_at(&key_id, KeyRoles::WASM_PLUGIN, now_unix_secs).map_err(|err| map_trust_store_err(err, key_id))?;
   check_validity_window_at(key_id, not_before, expires_at, now_unix_secs)

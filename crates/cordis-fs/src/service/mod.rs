@@ -93,17 +93,9 @@ pub(super) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
   if is_file && win_pipe {
     return resolve_path([name], Some(dir));
   }
-  let clean = b.iter().all(|&c| c > 0x20 && !matches!(c, b'%' | b'?' | b'#' | b'\\') && c < 0x80);
-  if clean {
+  if b.iter().all(|&c| c > 0x20 && !matches!(c, b'%' | b'?' | b'#' | b'\\') && c < 0x80) {
     let mut out = dir.clone();
-    let ok = if let Ok(mut segs) = out.path_segments_mut() {
-      segs.pop_if_empty();
-      segs.push(name);
-      true
-    } else {
-      false
-    };
-    if ok {
+    if out.path_segments_mut().is_ok_and(|mut s| (s.pop_if_empty().push(name), true).1) {
       return Ok(out);
     }
   }
@@ -143,18 +135,10 @@ pub(super) struct MountInner {
   pub(super) prefix: Box<str>,
   pub(super) provider: Arc<dyn FsProvider>,
 }
-#[derive(Clone)]
-pub(super) struct Mount(Arc<MountInner>);
-impl std::ops::Deref for Mount {
-  type Target = MountInner;
-  #[inline]
-  fn deref(&self) -> &MountInner {
-    &self.0
-  }
-}
-impl Mount {
-  fn new(id: u64, prefix: &str, provider: Arc<dyn FsProvider>) -> Self {
-    Self(Arc::new(MountInner { id, prefix: Box::from(prefix), provider }))
+pub(super) type Mount = Arc<MountInner>;
+impl MountInner {
+  fn new(id: u64, prefix: &str, provider: Arc<dyn FsProvider>) -> Mount {
+    Arc::new(Self { id, prefix: Box::from(prefix), provider })
   }
   fn require_op(&self, chk: fn(SupportedOps) -> bool, name: &str, url: &Url) -> FsResult<()> {
     ensure(chk(self.provider.supported_ops()), || not_sup(url, format!("the provider mounted at {} does not support {name}()", self.prefix)))
@@ -371,13 +355,14 @@ async fn resolve_policy_url_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url
   Ok(c)
 }
 async fn resolve_target_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, fl: bool) -> FsResult<(Url, OpContext)> {
+  let Some(pol) = policy else { return Ok((url.clone(), OpContext::unconfined())) };
   if m.provider.capabilities().local_confinement
-    && let Some(root) = conf_root(policy, url, url, req, op)?
+    && let Some(root) = conf_root(Some(pol), url, url, req, op)?
   {
-    return Ok((url.clone(), OpContext::from_arcs(Some(root), None)));
+    return Ok((url.clone(), op_ctx(Some(root))));
   }
-  let c = resolve_policy_url_with(policy, m, url, req, op, fl).await?;
-  Ok((c.clone(), op_ctx(conf_root(policy, &c, url, req, op)?)))
+  let c = resolve_policy_url_with(Some(pol), m, url, req, op, fl).await?;
+  Ok((c.clone(), op_ctx(conf_root(Some(pol), &c, url, req, op)?)))
 }
 async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&str>, follow: bool, ctx: &OpContext) -> FsResult<()> {
   match exp {
@@ -493,21 +478,14 @@ impl Fs {
     })))
   }
   async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, OpContext)> {
-    let Some(pol) = self.policy.as_deref() else {
-      let m = self.route(url)?;
-      m.require_op(chk, name, url)?;
-      return Ok((m, url.clone(), OpContext::unconfined()));
-    };
-    let fast_root = conf_root(Some(pol), url, url, req, name)?;
+    let fast_root = conf_root(self.policy.as_deref(), url, url, req, name)?;
     let m = self.route(url)?;
     m.require_op(chk, name, url)?;
-    if m.provider.capabilities().local_confinement
-      && let Some(root) = fast_root
-    {
-      return Ok((m, url.clone(), op_ctx(Some(root))));
+    if self.policy.is_none() || (m.provider.capabilities().local_confinement && fast_root.is_some()) {
+      return Ok((m, url.clone(), op_ctx(fast_root)));
     }
-    let c = resolve_policy_url_with(Some(pol), &m, url, req, name, fl).await?;
-    Ok((m, c.clone(), op_ctx(conf_root(Some(pol), &c, url, req, name)?)))
+    let c = resolve_policy_url_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
+    Ok((m, c.clone(), op_ctx(conf_root(self.policy.as_deref(), &c, url, req, name)?)))
   }
   async fn run_op_resolved<T>(
     &self, u: Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str, fl: bool, f: impl for<'a> FnOnce(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<T>>,
@@ -612,8 +590,7 @@ impl Fs {
         if dm.provider.supported_ops().stat {
           match self.lstat_dest(&dm, &strip_trailing_slash(&to), "rename").await {
             Ok(st) if st.entry_type == EntryType::Directory => {
-              let mut entries = self.readdir_stream(&to).await?;
-              ensure(entries.next().await.transpose()?.is_none(), || fserr(FsErrorCode::DirectoryNotEmpty, &to, "directory not empty"))?;
+              ensure(self.readdir_stream(&to).await?.next().await.transpose()?.is_none(), || fserr(FsErrorCode::DirectoryNotEmpty, &to, "directory not empty"))?;
               existing_empty_dir = true;
             }
             Ok(_) => return Err(fserr(FsErrorCode::NotADirectory, &to, "not a directory")),
@@ -623,8 +600,7 @@ impl Fs {
         }
       }
       let target_absent = !is_dir && self.target_is_absent(&dm, &to, "rename").await;
-      let copy_opts = if existing_empty_dir { CopyOptions { recursive: true, ..CopyOptions::default() } } else { CopyOptions::default() };
-      let (copy_res, created_dir) = self.copy_tree_tracked(from.clone(), to.clone(), copy_opts).await;
+      let (copy_res, created_dir) = self.copy_tree_tracked(from.clone(), to.clone(), CopyOptions { recursive: existing_empty_dir, ..CopyOptions::default() }).await;
       let res = match copy_res {
         Ok(_) => self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await,
         Err(err) => Err(err),
@@ -683,7 +659,7 @@ impl Fs {
       let id = st.next_mount_id;
       st.mounts
         .0
-        .insert_unique(&key, Mount::new(id, &key, provider))
+        .insert_unique(&key, MountInner::new(id, &key, provider))
         .map_err(|e| FsError::new(FsErrorCode::AlreadyExists, None, format!("mount {key} overlaps {}", e.map_or(key.as_str(), |o| &o.prefix))))?;
       st.next_mount_id += 1;
     }
