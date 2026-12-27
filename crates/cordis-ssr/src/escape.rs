@@ -340,6 +340,21 @@ fn find_lt_matching(s: &str, mut i: usize, pred: impl Fn(&str, usize) -> bool) -
 fn find_style_close(s: &str, i: usize) -> Option<usize> {
   find_lt_matching(s, i, |s, pos| s.as_bytes().get(pos + 1) == Some(&b'/'))
 }
+fn find_script_close(s: &str, i: usize) -> Option<usize> {
+  find_lt_matching(s, i, |s, pos| s[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"script")))
+}
+#[inline]
+pub fn write_escaped_script_content(s: &str, o: &mut String) {
+  if let Some(f) = find_script_close(s, 0) {
+    write_rep(s, f, o, find_script_close, "<\\/", 2);
+  } else {
+    o.push_str(s);
+  }
+}
+#[inline]
+pub fn escape_script_content(s: &str) -> Cow<'_, str> {
+  escape_rep(s, find_script_close(s, 0), find_script_close, "<\\/", 2)
+}
 fn find_template_close(s: &str, i: usize) -> Option<usize> {
   find_lt_matching(s, i, |s, pos| {
     s[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"template") && a.as_bytes().get(8).is_none_or(|&c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>')))

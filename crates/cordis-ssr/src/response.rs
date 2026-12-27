@@ -77,16 +77,16 @@ pub struct AbortController(Arc<AbortState>);
 /// Cancellation handle paired with an [`AbortController`] and attached to [`RenderOptions`].
 #[derive(Clone)]
 pub struct AbortSignal(Arc<AbortState>);
-macro_rules! impl_abort_debug {
-  ($($t:ident),*) => {
-    $(impl fmt::Debug for $t {
-      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct(stringify!($t)).field("aborted", &self.is_aborted()).finish()
-      }
-    })*
-  };
+impl fmt::Debug for AbortController {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("AbortController").field("aborted", &self.is_aborted()).finish()
+  }
 }
-impl_abort_debug!(AbortController, AbortSignal);
+impl fmt::Debug for AbortSignal {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("AbortSignal").field("aborted", &self.is_aborted()).finish()
+  }
+}
 impl AbortController {
   pub fn new() -> Self {
     Self::default()
@@ -420,20 +420,36 @@ pub struct RenderOptions {
   pub abort_signal: Option<AbortSignal>,
   pub response: ResponseMeta,
   pub emit_link_headers: bool,
+  pub bootstrap_script_content: Option<String>,
   pub bootstrap_scripts: Vec<String>,
   pub bootstrap_modules: Vec<String>,
 }
 impl fmt::Debug for RenderOptions {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let (mut s, fn_opt) = (f.debug_struct("RenderOptions"), |b: bool| b.then_some("<fn>"));
-    macro_rules! df { ($($k:ident),*) => { $(s.field(stringify!($k), &self.$k);)* }; }
-    macro_rules! ff { ($($k:ident),*) => { $(s.field(stringify!($k), &fn_opt(self.$k.is_some()));)* }; }
-    df!(
-      nonce, nonce_policy, error_mode, streaming_mode, boundary_timeout, shell_timeout, render_timeout, max_output_bytes, max_suspense_boundaries, abort_signal, response, emit_link_headers,
-      bootstrap_scripts, bootstrap_modules
-    );
-    ff!(nonce_generator, error_fallback, on_error, on_shell_ready, on_shell_error, on_all_ready);
-    s.finish()
+    let fn_opt = |b: bool| b.then_some("<fn>");
+    f.debug_struct("RenderOptions")
+      .field("nonce", &self.nonce)
+      .field("nonce_policy", &self.nonce_policy)
+      .field("error_mode", &self.error_mode)
+      .field("streaming_mode", &self.streaming_mode)
+      .field("boundary_timeout", &self.boundary_timeout)
+      .field("shell_timeout", &self.shell_timeout)
+      .field("render_timeout", &self.render_timeout)
+      .field("max_output_bytes", &self.max_output_bytes)
+      .field("max_suspense_boundaries", &self.max_suspense_boundaries)
+      .field("abort_signal", &self.abort_signal)
+      .field("response", &self.response)
+      .field("emit_link_headers", &self.emit_link_headers)
+      .field("bootstrap_script_content", &self.bootstrap_script_content)
+      .field("bootstrap_scripts", &self.bootstrap_scripts)
+      .field("bootstrap_modules", &self.bootstrap_modules)
+      .field("nonce_generator", &fn_opt(self.nonce_generator.is_some()))
+      .field("error_fallback", &fn_opt(self.error_fallback.is_some()))
+      .field("on_error", &fn_opt(self.on_error.is_some()))
+      .field("on_shell_ready", &fn_opt(self.on_shell_ready.is_some()))
+      .field("on_shell_error", &fn_opt(self.on_shell_error.is_some()))
+      .field("on_all_ready", &fn_opt(self.on_all_ready.is_some()))
+      .finish()
   }
 }
 impl Default for RenderOptions {
@@ -457,40 +473,124 @@ impl Default for RenderOptions {
       abort_signal: None,
       response: ResponseMeta::new(),
       emit_link_headers: true,
+      bootstrap_script_content: None,
       bootstrap_scripts: Vec::new(),
       bootstrap_modules: Vec::new(),
     }
   }
 }
-macro_rules! opt_setters { ($($f:ident($field:ident: $t:ty => $e:expr)),* $(,)?) => { $(pub fn $f(mut self, $field: $t) -> Self { self.$field = $e; self })* }; }
-macro_rules! opt_notifiers { ($($f:ident($field:ident $(, $arg:ident: $t:ty)*)),* $(,)?) => { $(#[inline] pub fn $f(&self $(, $arg: $t)*) { if let Some(cb) = &self.$field { cb($($arg),*); } })* }; }
 impl RenderOptions {
   pub fn new() -> Self {
     Self::default()
   }
-  opt_setters!(
-    with_nonce(nonce: impl Into<String> => Some(nonce.into())),
-    with_nonce_policy(nonce_policy: NoncePolicy => nonce_policy),
-    with_nonce_generator(nonce_generator: impl Fn() -> Result<String, SsrError> + Send + Sync + 'static => Some(Arc::new(nonce_generator))),
-    with_error_mode(error_mode: ErrorMode => error_mode),
-    with_streaming_mode(streaming_mode: StreamingMode => streaming_mode),
-    with_boundary_timeout(boundary_timeout: Option<Duration> => boundary_timeout),
-    with_shell_timeout(shell_timeout: Option<Duration> => shell_timeout),
-    with_render_timeout(render_timeout: Option<Duration> => render_timeout),
-    with_max_output_bytes(max_output_bytes: Option<usize> => max_output_bytes),
-    with_max_suspense_boundaries(max_suspense_boundaries: Option<usize> => max_suspense_boundaries),
-    with_abort_signal(abort_signal: AbortSignal => Some(abort_signal)),
-    with_response_meta(response: ResponseMeta => response),
-    with_emit_link_headers(emit_link_headers: bool => emit_link_headers),
-    with_bootstrap_scripts(bootstrap_scripts: impl IntoIterator<Item = impl Into<String>> => bootstrap_scripts.into_iter().map(Into::into).collect()),
-    with_bootstrap_modules(bootstrap_modules: impl IntoIterator<Item = impl Into<String>> => bootstrap_modules.into_iter().map(Into::into).collect()),
-    with_error_fallback(error_fallback: impl Fn(&SsrError) -> String + Send + Sync + 'static => Some(Arc::new(error_fallback))),
-    with_on_error(on_error: impl Fn(&SsrError) + Send + Sync + 'static => Some(Arc::new(on_error))),
-    with_on_shell_ready(on_shell_ready: impl Fn() + Send + Sync + 'static => Some(Arc::new(on_shell_ready))),
-    with_on_shell_error(on_shell_error: impl Fn(&SsrError) + Send + Sync + 'static => Some(Arc::new(on_shell_error))),
-    with_on_all_ready(on_all_ready: impl Fn() + Send + Sync + 'static => Some(Arc::new(on_all_ready))),
-  );
-  opt_notifiers!(notify_error(on_error, err: &SsrError), notify_shell_ready(on_shell_ready), notify_shell_error(on_shell_error, err: &SsrError), notify_all_ready(on_all_ready),);
+  pub fn with_nonce(mut self, nonce: impl Into<String>) -> Self {
+    self.nonce = Some(nonce.into());
+    self
+  }
+  pub fn with_nonce_policy(mut self, nonce_policy: NoncePolicy) -> Self {
+    self.nonce_policy = nonce_policy;
+    self
+  }
+  pub fn with_nonce_generator(mut self, nonce_generator: impl Fn() -> Result<String, SsrError> + Send + Sync + 'static) -> Self {
+    self.nonce_generator = Some(Arc::new(nonce_generator));
+    self
+  }
+  pub fn with_error_mode(mut self, error_mode: ErrorMode) -> Self {
+    self.error_mode = error_mode;
+    self
+  }
+  pub fn with_streaming_mode(mut self, streaming_mode: StreamingMode) -> Self {
+    self.streaming_mode = streaming_mode;
+    self
+  }
+  pub fn with_boundary_timeout(mut self, boundary_timeout: Option<Duration>) -> Self {
+    self.boundary_timeout = boundary_timeout;
+    self
+  }
+  pub fn with_shell_timeout(mut self, shell_timeout: Option<Duration>) -> Self {
+    self.shell_timeout = shell_timeout;
+    self
+  }
+  pub fn with_render_timeout(mut self, render_timeout: Option<Duration>) -> Self {
+    self.render_timeout = render_timeout;
+    self
+  }
+  pub fn with_max_output_bytes(mut self, max_output_bytes: Option<usize>) -> Self {
+    self.max_output_bytes = max_output_bytes;
+    self
+  }
+  pub fn with_max_suspense_boundaries(mut self, max_suspense_boundaries: Option<usize>) -> Self {
+    self.max_suspense_boundaries = max_suspense_boundaries;
+    self
+  }
+  pub fn with_abort_signal(mut self, abort_signal: AbortSignal) -> Self {
+    self.abort_signal = Some(abort_signal);
+    self
+  }
+  pub fn with_response_meta(mut self, response: ResponseMeta) -> Self {
+    self.response = response;
+    self
+  }
+  pub fn with_emit_link_headers(mut self, emit_link_headers: bool) -> Self {
+    self.emit_link_headers = emit_link_headers;
+    self
+  }
+  pub fn with_bootstrap_script_content(mut self, content: impl Into<String>) -> Self {
+    self.bootstrap_script_content = Some(content.into());
+    self
+  }
+  pub fn with_bootstrap_scripts(mut self, bootstrap_scripts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.bootstrap_scripts = bootstrap_scripts.into_iter().map(Into::into).collect();
+    self
+  }
+  pub fn with_bootstrap_modules(mut self, bootstrap_modules: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.bootstrap_modules = bootstrap_modules.into_iter().map(Into::into).collect();
+    self
+  }
+  pub fn with_error_fallback(mut self, error_fallback: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
+    self.error_fallback = Some(Arc::new(error_fallback));
+    self
+  }
+  pub fn with_on_error(mut self, on_error: impl Fn(&SsrError) + Send + Sync + 'static) -> Self {
+    self.on_error = Some(Arc::new(on_error));
+    self
+  }
+  pub fn with_on_shell_ready(mut self, on_shell_ready: impl Fn() + Send + Sync + 'static) -> Self {
+    self.on_shell_ready = Some(Arc::new(on_shell_ready));
+    self
+  }
+  pub fn with_on_shell_error(mut self, on_shell_error: impl Fn(&SsrError) + Send + Sync + 'static) -> Self {
+    self.on_shell_error = Some(Arc::new(on_shell_error));
+    self
+  }
+  pub fn with_on_all_ready(mut self, on_all_ready: impl Fn() + Send + Sync + 'static) -> Self {
+    self.on_all_ready = Some(Arc::new(on_all_ready));
+    self
+  }
+  #[inline]
+  pub fn notify_error(&self, err: &SsrError) {
+    if let Some(cb) = &self.on_error {
+      cb(err);
+    }
+  }
+  #[inline]
+  pub fn notify_shell_ready(&self) {
+    if let Some(cb) = &self.on_shell_ready {
+      cb();
+    }
+  }
+  #[inline]
+  pub fn notify_shell_error(&self, err: &SsrError) {
+    if let Some(cb) = &self.on_shell_error {
+      cb(err);
+    }
+  }
+  #[inline]
+  pub fn notify_all_ready(&self) {
+    if let Some(cb) = &self.on_all_ready {
+      cb();
+    }
+  }
   pub async fn await_boundary<T, F: Future<Output = Result<T, SsrError>>>(&self, fut: F) -> Result<T, SsrError> {
     await_timeout(fut, self.boundary_timeout, self.render_timeout, "boundary", 0, self.abort_signal.clone()).await
   }

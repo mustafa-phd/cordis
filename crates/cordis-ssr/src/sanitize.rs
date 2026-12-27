@@ -331,22 +331,63 @@ pub fn classify_attr(n: &str) -> AttrKind {
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TagFlags(u16);
-macro_rules! tag_flag_bits {
-  ($($c:ident = $bit:expr => $f:ident;)*) => {
-    impl TagFlags {
-      $(const $c: u16 = 1 << $bit;)*
-      $(#[inline] pub(crate) fn $f(self) -> bool { (self.0 & Self::$c) != 0 })*
-      #[inline] pub(crate) fn classify(tag: &str) -> Self { classify_tag(tag) }
-      const VALID_ONLY: Self = Self(Self::VALID);
-    }
-  };
+impl TagFlags {
+  const VALID: u16 = 1 << 0;
+  const VOID: u16 = 1 << 1;
+  const RAWTEXT_OR_RCDATA: u16 = 1 << 2;
+  const SPECIAL_TMPL: u16 = 1 << 3;
+  const HEAD: u16 = 1 << 4;
+  const PLAINTEXT: u16 = 1 << 5;
+  const HTML: u16 = 1 << 6;
+  const BODY: u16 = 1 << 7;
+  const SCRIPT_OR_STYLE: u16 = 1 << 8;
+  const TEMPLATE: u16 = 1 << 9;
+  const VALID_ONLY: Self = Self(Self::VALID);
+  #[inline]
+  pub(crate) fn classify(tag: &str) -> Self {
+    classify_tag(tag)
+  }
+  #[inline]
+  pub(crate) fn is_valid(self) -> bool {
+    (self.0 & Self::VALID) != 0
+  }
+  #[inline]
+  pub(crate) fn is_void(self) -> bool {
+    (self.0 & Self::VOID) != 0
+  }
+  #[inline]
+  pub(crate) fn is_rawtext_or_rcdata(self) -> bool {
+    (self.0 & Self::RAWTEXT_OR_RCDATA) != 0
+  }
+  #[inline]
+  pub(crate) fn is_special_tmpl(self) -> bool {
+    (self.0 & Self::SPECIAL_TMPL) != 0
+  }
+  #[inline]
+  pub(crate) fn is_head(self) -> bool {
+    (self.0 & Self::HEAD) != 0
+  }
+  #[inline]
+  pub(crate) fn is_plaintext(self) -> bool {
+    (self.0 & Self::PLAINTEXT) != 0
+  }
+  #[inline]
+  pub(crate) fn is_html(self) -> bool {
+    (self.0 & Self::HTML) != 0
+  }
+  #[inline]
+  pub(crate) fn is_body(self) -> bool {
+    (self.0 & Self::BODY) != 0
+  }
+  #[inline]
+  pub(crate) fn is_script_or_style(self) -> bool {
+    (self.0 & Self::SCRIPT_OR_STYLE) != 0
+  }
+  #[inline]
+  pub(crate) fn is_template(self) -> bool {
+    (self.0 & Self::TEMPLATE) != 0
+  }
 }
-tag_flag_bits!(
-  VALID = 0 => is_valid; VOID = 1 => is_void; RAWTEXT_OR_RCDATA = 2 => is_rawtext_or_rcdata;
-  SPECIAL_TMPL = 3 => is_special_tmpl; HEAD = 4 => is_head; PLAINTEXT = 5 => is_plaintext;
-  HTML = 6 => is_html; BODY = 7 => is_body; SCRIPT_OR_STYLE = 8 => is_script_or_style;
-  TEMPLATE = 9 => is_template;
-);
 #[inline]
 fn classify_tag(tag: &str) -> TagFlags {
   let b = tag.as_bytes();

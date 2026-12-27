@@ -1845,25 +1845,21 @@ fn island_idle_timeout_and_module_url_sanitization() {
     assert!(markup.contains("data-cordis-client=\"idle\" data-cordis-props=\"\"") && !markup.contains("data-cordis-timeout"));
   }
 
-  // Safe module URLs are emitted and HTML-escaped.
+  // Safe same-origin root-relative module URLs are emitted and HTML-escaped.
   for (raw_url, expected_attr) in [
     ("/assets/counter.js", "data-cordis-url=\"/assets/counter.js\""),
-    ("./islands/chart.mjs?v=1&k=\"a\"", "data-cordis-url=\"./islands/chart.mjs?v=1&amp;k=&quot;a&quot;\""),
-    ("../shared/mod.js", "data-cordis-url=\"../shared/mod.js\""),
-    ("island.js", "data-cordis-url=\"island.js\""),
-    ("  /trimmed/island.js", "data-cordis-url=\"/trimmed/island.js\""),
-    ("https://cdn.example.com/islands/v1.js?a=1&b=2", "data-cordis-url=\"https://cdn.example.com/islands/v1.js?a=1&amp;b=2\""),
-    ("http://localhost:3000/island.js", "data-cordis-url=\"http://localhost:3000/island.js\""),
-    ("HTTPS://CDN.EXAMPLE.COM/mod.js", "data-cordis-url=\"HTTPS://CDN.EXAMPLE.COM/mod.js\""),
+    ("/islands/chart.mjs?v=1&k=\"a\"", "data-cordis-url=\"/islands/chart.mjs?v=1&amp;k=&quot;a&quot;\""),
+    ("  /trimmed/island.js  ", "data-cordis-url=\"/trimmed/island.js\""),
   ] {
     let html = render_sync(island("SafeUrl", vec![], Some(ClientDirective::Visible(None)), Html::Empty).module_url(raw_url));
     assert!(html.contains(expected_attr), "expected {expected_attr} for {raw_url:?}, got: {html}");
   }
 
-  // Unsafe module URLs are rejected and omitted.
+  // Cross-origin, non-root-relative, protocol-relative, backslash, control-char, and unsafe module URLs are rejected and omitted.
   for unsafe_url in [
-    "", "   ", "javascript:alert(1)", "  JavaScript:alert(1)", "java\tscript:alert(1)", "data:text/javascript,alert(1)", "blob:https://example.com/1234", "//evil.example/island.js",
-    "/\\evil.example/island.js", "mailto:user@example.com", "tel:+15551234567", "about:blank",
+    "", "   ", "https://cdn.example.com/islands/v1.js?a=1&b=2", "http://localhost:3000/island.js", "HTTPS://CDN.EXAMPLE.COM/mod.js", "./islands/chart.mjs", "../shared/mod.js", "island.js",
+    "javascript:alert(1)", "  JavaScript:alert(1)", "java\tscript:alert(1)", "data:text/javascript,alert(1)", "blob:https://example.com/1234", "//evil.example/island.js", "/\\evil.example/island.js",
+    "/path\\with\\backslash.js", "/has space.js", "/ctrl\n.js", "/del\x7F.js", "mailto:user@example.com", "tel:+15551234567", "about:blank",
   ] {
     let html = render_sync(island("UnsafeUrl", vec![], Some(ClientDirective::Load), Html::Empty).module_url(unsafe_url));
     let (markup, _) = html.split_once("<script>").expect("runtime");
@@ -1945,6 +1941,40 @@ const createLazyEnv = (moduleLoader) => createIslandEnv({ readyState: 'complete'
     const errEvents = env.docEvents.filter((e) => e.type === 'cordis:hydrate-error');
     assert.deepEqual(errEvents.map((e) => e.detail.name).sort(), ['BrokenMod', 'EmptyMod']);
     assert.ok(errEvents.every((e) => e.bubbles === true && e.detail.error && typeof e.detail.error.message === 'string'));
+  }
+
+  // 3. DOM-injected cross-origin, protocol-relative, backslash, scheme, malformed, and opaque-origin URLs are rejected without calling import().
+  {
+    const blockedImports = [];
+    const env = createIslandEnv({ readyState: 'complete', moduleLoader: (u) => { blockedImports.push(u); return Promise.resolve({ default: () => {} }); } });
+    const badUrls = [
+      'https://evil.example/island.js',
+      'http://evil.example/island.js',
+      '//evil.example/island.js',
+      '/\\evil.example/island.js',
+      '/safe\\backslash.js',
+      'javascript:alert(1)',
+      'data:text/javascript,export default () => {}',
+      'http://[::1',
+    ];
+    for (let i = 0; i < badUrls.length; i++) {
+      const el = env.mount({ 'data-cordis-island': 'Bad' + i, 'data-cordis-client': 'load', 'data-cordis-url': badUrls[i], 'data-cordis-props': '' });
+      assert.equal(el._p, null, 'rejected island must be dequeued for ' + badUrls[i]);
+    }
+    await flush();
+    assert.deepEqual(blockedImports, [], 'import() must never be called for blocked URLs');
+    const errs = env.docEvents.filter((e) => e.type === 'cordis:hydrate-error');
+    assert.equal(errs.length, badUrls.length);
+    assert.ok(errs.every((e) => e.bubbles === true && e.detail.error && typeof e.detail.error.message === 'string'));
+
+    // Opaque origin ('null') rejects even root-relative URLs without calling import().
+    const opaqueImports = [];
+    const opaqueEnv = createIslandEnv({ readyState: 'complete', origin: 'null', moduleLoader: (u) => { opaqueImports.push(u); return Promise.resolve({ default: () => {} }); } });
+    const opaqueEl = opaqueEnv.mount({ 'data-cordis-island': 'OpaqueMod', 'data-cordis-client': 'load', 'data-cordis-url': '/island.js', 'data-cordis-props': '' });
+    await flush();
+    assert.equal(opaqueEl._p, null, 'opaque origin island must be dequeued');
+    assert.deepEqual(opaqueImports, [], 'import() must never be called on opaque origin');
+    assert.equal(opaqueEnv.docEvents.filter((e) => e.type === 'cordis:hydrate-error').length, 1);
   }
 })().catch((err) => { console.error(err); process.exit(1); });
 "#;
@@ -5551,6 +5581,89 @@ async fn bootstrap_scripts_nonce_policy_security_escaping_and_byte_limits() {
   for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
     let mut s = render_stream_with_options(body_doc([h("p").text("ok")]), limit_opts.clone().with_streaming_mode(mode));
     assert!(matches!(s.next().await, Some(Err(SsrError::Limit(_)))), "{mode:?} must enforce max_output_bytes");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn bootstrap_script_content_inline_modes_nonce_escaping_order_and_limits() {
+  let code = r#"window.__BOOT__ = (1 < 2 && 3 > 1) ? "</script></SCRIPT><div>ok</div>" : "";"#;
+  let escaped_code = r#"window.__BOOT__ = (1 < 2 && 3 > 1) ? "<\/script><\/SCRIPT><div>ok</div>" : "";"#;
+  let expected_inline = format!(r#"<script nonce="bootNonce123">{escaped_code}</script>"#);
+  let expected_ext = concat!(r#"<script nonce="bootNonce123" src="/app.js" async></script>"#, r#"<script nonce="bootNonce123" type="module" src="/entry.mjs" async></script>"#);
+
+  let base_opts = || RenderOptions::new().with_nonce("bootNonce123").with_bootstrap_script_content(code).with_bootstrap_scripts(["/app.js"]).with_bootstrap_modules(["/entry.mjs"]);
+  assert!(format!("{:?}", base_opts()).contains("bootstrap_script_content"));
+
+  // 1. Sync fast path: Empty, Raw, Text, and full document emit inline script BEFORE external scripts/modules with </script> escaped and JS operators intact.
+  for (node, prefix) in [(Html::Empty, ""), (raw("<div>raw</div>"), "<div>raw</div>"), (Html::from("a < b"), "a &lt; b")] {
+    let o = no_nonce_opts().with_bootstrap_script_content(code).with_bootstrap_scripts(["/app.js"]);
+    let out = render_to_string_with_options(node, &o).await.expect("sync fast path");
+    assert_eq!(out, format!(r#"{prefix}<script>{escaped_code}</script><script src="/app.js" async></script>"#));
+  }
+  let sync_doc = render_to_string_with_options(body_doc([h("p").text("hi")]), &base_opts()).await.expect("sync doc");
+  assert!(sync_doc.ends_with(&format!("{expected_inline}{expected_ext}</body></html>")), "sync_doc: {sync_doc}");
+  assert!(!sync_doc.contains("</SCRIPT>"));
+  assert_eq!(sync_doc.matches("</script>").count(), 3);
+
+  // 2. OOO streaming emits inline bootstrap before external scripts in the initial shell chunk.
+  let (release_ooo, wait_ooo) = make_gate();
+  let mut ooo_stream = render_stream_with_options(
+    body_doc([suspense("fb", async move {
+      wait_ooo.await;
+      h("p").text("done")
+    })]),
+    base_opts().with_streaming_mode(StreamingMode::OutOfOrder),
+  );
+  let shell = next_ok(&mut ooo_stream).await;
+  assert!(shell.contains(&format!("{expected_inline}{expected_ext}")) && !shell.contains("</body></html>"), "ooo shell: {shell}");
+  release_ooo();
+  let rest = drain_to_string(ooo_stream).await;
+  assert!(rest.contains("done") && rest.ends_with("</body></html>") && !rest.contains(escaped_code), "ooo rest: {rest}");
+
+  // 3. InOrder streaming emits inline bootstrap before external scripts in the final chunk before </body></html>.
+  let (release_io, wait_io) = make_gate();
+  let mut io_stream = render_stream_with_options(
+    body_doc([
+      h("header").text("top"),
+      suspense("fb", async move {
+        wait_io.await;
+        h("p").text("done-io")
+      }),
+    ]),
+    base_opts().with_streaming_mode(StreamingMode::InOrder),
+  );
+  let first = next_ok(&mut io_stream).await;
+  assert!(first.contains("<header>top</header>") && !first.contains(escaped_code), "io first: {first}");
+  release_io();
+  let tail = drain_to_string(io_stream).await;
+  assert!(tail.contains("<p>done-io</p>") && tail.ends_with(&format!("{expected_inline}{expected_ext}</body></html>")), "io tail: {tail}");
+
+  // 4. Empty Some("") is a no-op: emits no <script> tag and does NOT trigger NoncePolicy::PerRequest errors.
+  let empty_opts = RenderOptions::new().with_bootstrap_script_content("");
+  let empty_sync = render_to_string_with_options(body_doc([h("p").text("clean")]), &empty_opts).await.expect("empty content must not fail PerRequest");
+  assert!(!empty_sync.contains("<script"), "empty content must not emit script: {empty_sync}");
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let out = collect_stream_str(body_doc([h("p").text("clean")]), Some(empty_opts.clone().with_streaming_mode(mode))).await;
+    assert!(!out.contains("<script"), "{mode:?} empty content must not emit script: {out}");
+  }
+
+  // 5. NoncePolicy::PerRequest rejects non-empty bootstrap_script_content without a valid nonce.
+  for bad in [RenderOptions::new().with_bootstrap_script_content("window.x=1;"), RenderOptions::new().with_nonce("bad!").with_bootstrap_script_content("window.x=1;")] {
+    assert!(matches!(render_to_string_with_options(body_doc([h("p").text("x")]), &bad).await, Err(SsrError::Deferred(_))));
+    for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+      let mut s = render_stream_with_options(body_doc([h("p").text("x")]), bad.clone().with_streaming_mode(mode));
+      assert!(matches!(s.next().await, Some(Err(SsrError::Deferred(_)))), "{mode:?} must reject missing/invalid nonce");
+    }
+  }
+
+  // 6. max_output_bytes enforces inline bootstrap script bytes across sync, OOO, and InOrder modes.
+  let base_len = render_to_string_with_options(body_doc([h("p").text("ok")]), &no_nonce_opts()).await.expect("base").len();
+  let tight = no_nonce_opts().with_max_output_bytes(Some(base_len + 10)).with_bootstrap_script_content("window.__LONG_BOOTSTRAP_PAYLOAD__ = 1234567890;");
+  assert!(matches!(render_to_string_with_options(body_doc([h("p").text("ok")]), &tight).await, Err(SsrError::Limit(_))));
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let mut s = render_stream_with_options(body_doc([h("p").text("ok")]), tight.clone().with_streaming_mode(mode));
+    assert!(matches!(s.next().await, Some(Err(SsrError::Limit(_)))), "{mode:?} must enforce max_output_bytes for inline bootstrap");
   }
 }
 
