@@ -86,10 +86,14 @@ impl<T: ?Sized> Clone for Scoped<T> {
   }
 }
 impl<T: Service> Scoped<T> {
-  getters! { |s| pub fn resolve_intercept(&self) -> T::Metadata => s.service.resolve_intercept_with_caller(&s.use_site, Some(s.caller())); }
+  pub fn resolve_intercept(&self) -> T::Metadata {
+    self.service.resolve_intercept_with_caller(&self.use_site, Some(self.caller()))
+  }
 }
 impl<T: CallableService> Scoped<T> {
-  getters! { |s| pub fn call(&self, input: T::Input) -> T::Output => s.service.invoke(s, input); }
+  pub fn call(&self, input: T::Input) -> T::Output {
+    self.service.invoke(self, input)
+  }
 }
 impl<T: ?Sized> Deref for Scoped<T> {
   type Target = T;
@@ -107,10 +111,14 @@ impl<T: ?Sized> Scoped<T> {
   pub fn into_inner(self) -> Arc<T> {
     self.service
   }
-  getters! { |s|
-    pub fn inner(&self) -> &Arc<T> => &s.service;
-    pub fn caller(&self) -> &Context => s.caller.as_ref().unwrap_or(&s.use_site);
-    pub fn extend[U: ?Sized](&self, derived: Arc<U>) -> Scoped<U> => Scoped { service: derived, use_site: s.use_site.clone(), caller: s.caller.clone() };
+  pub fn inner(&self) -> &Arc<T> {
+    &self.service
+  }
+  pub fn caller(&self) -> &Context {
+    self.caller.as_ref().unwrap_or(&self.use_site)
+  }
+  pub fn extend<U: ?Sized>(&self, derived: Arc<U>) -> Scoped<U> {
+    Scoped { service: derived, use_site: self.use_site.clone(), caller: self.caller.clone() }
   }
 }
 
@@ -249,20 +257,52 @@ pub(super) struct ServiceBinding {
   pub(super) release_notify: Notify,
 }
 impl ServiceBinding {
-  getters! { |s|
-    pub(super) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool => {
-      let mut d = lock(&s.dependents);
-      !d.unregistered && s.ctx.fiber().is_ready() && svcs.has_binding_id(&s.name, s.realm, s.id) && { if d.map.get(&fiber.id()).is_none() { d.map.insert(fiber.id(), fiber.clone()); } true }
-    };
-    pub(super) fn remove_dependent(&self, fiber_id: u64) => { let empty = { let mut d = lock(&s.dependents); d.map.remove(&fiber_id).is_some() && d.map.is_empty() }; if empty { s.release_notify.notify_waiters(); } };
+  pub(super) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
+    let mut d = lock(&self.dependents);
+    !d.unregistered && self.ctx.fiber().is_ready() && svcs.has_binding_id(&self.name, self.realm, self.id) && {
+      if d.map.get(&fiber.id()).is_none() {
+        d.map.insert(fiber.id(), fiber.clone());
+      }
+      true
+    }
   }
-  async_getters! { |s| pub(super) async fn wait_dependents_empty(&self) => if !lock(&s.dependents).map.is_empty() { s.ctx.inner.root.runtime.wait_until(&s.release_notify, || lock(&s.dependents).map.is_empty()).await; }; }
+  pub(super) fn remove_dependent(&self, fiber_id: u64) {
+    let empty = {
+      let mut d = lock(&self.dependents);
+      d.map.remove(&fiber_id).is_some() && d.map.is_empty()
+    };
+    if empty {
+      self.release_notify.notify_waiters();
+    }
+  }
+  pub(super) async fn wait_dependents_empty(&self) {
+    if !lock(&self.dependents).map.is_empty() {
+      self.ctx.inner.root.runtime.wait_until(&self.release_notify, || lock(&self.dependents).map.is_empty()).await;
+    }
+  }
 }
 
-fns! {
-  #[inline(always)] fn provider_visible_to(provider_is_root: bool, provider: &Fiber, ctx: &Context) -> bool => provider_is_root || provider.is_ready() || provider.is_ancestor_of(ctx.fiber());
-  fn prune_weak_bucket(map: &mut WeakFiberBuckets, name: &str, realm: RealmId, remove_fid: Option<u64>, drop_dead: bool) => if map.get_mut(name, realm).is_some_and(|b| { if let Some(fid) = remove_fid { b.remove(&fid); }; if drop_dead { b.retain(|_, w| w.strong_count() > 0); } b.is_empty() }) { map.remove(name, realm); };
-  #[inline(always)] fn svc_tls_idx(reg_id: u64, name_hash: u64, iso_id: u64) -> usize => { let h = reg_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash ^ iso_id.wrapping_mul(0x517c_c1b7_2722_0a95); ((h ^ (h >> 32)) as usize) & (SVC_TLS_SIZE - 1) };
+#[inline(always)]
+fn provider_visible_to(provider_is_root: bool, provider: &Fiber, ctx: &Context) -> bool {
+  provider_is_root || provider.is_ready() || provider.is_ancestor_of(ctx.fiber())
+}
+fn prune_weak_bucket(map: &mut WeakFiberBuckets, name: &str, realm: RealmId, remove_fid: Option<u64>, drop_dead: bool) {
+  if map.get_mut(name, realm).is_some_and(|b| {
+    if let Some(fid) = remove_fid {
+      b.remove(&fid);
+    };
+    if drop_dead {
+      b.retain(|_, w| w.strong_count() > 0);
+    }
+    b.is_empty()
+  }) {
+    map.remove(name, realm);
+  }
+}
+#[inline(always)]
+fn svc_tls_idx(reg_id: u64, name_hash: u64, iso_id: u64) -> usize {
+  let h = reg_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash ^ iso_id.wrapping_mul(0x517c_c1b7_2722_0a95);
+  ((h ^ (h >> 32)) as usize) & (SVC_TLS_SIZE - 1)
 }
 
 #[derive(Clone)]
@@ -276,8 +316,14 @@ struct SlotEntry {
 }
 type WeakFiberBuckets = RealmMap<FastMap<u64, Weak<FiberInner>>>;
 impl SlotEntry {
-  fns! { #[inline] fn new(binding: Arc<ServiceBinding>, provider: Fiber, data: SlotData, typed_key: Option<TypeId>, check: Option<ValueCheckFn>) -> Self => Self { provider_is_root: provider.is_root(), data, typed_key, check, binding, provider }; }
-  getters! { |s| #[inline] fn visible_to(&self, ctx: &Context) -> bool => provider_visible_to(s.provider_is_root, &s.provider, ctx); }
+  #[inline]
+  fn new(binding: Arc<ServiceBinding>, provider: Fiber, data: SlotData, typed_key: Option<TypeId>, check: Option<ValueCheckFn>) -> Self {
+    Self { provider_is_root: provider.is_root(), data, typed_key, check, binding, provider }
+  }
+  #[inline]
+  fn visible_to(&self, ctx: &Context) -> bool {
+    provider_visible_to(self.provider_is_root, &self.provider, ctx)
+  }
 }
 
 const SVC_SHARDS: usize = 128;
@@ -304,9 +350,13 @@ impl SvcTlsSlot {
       shard_and_flags: Cell::new(0),
     }
   }
-  fns! {
-    #[inline(always)] fn pack_ep(struct_ep: u64, svc_ep: u64) -> u64 => struct_ep ^ svc_ep.rotate_left(32);
-    #[inline(always)] fn pack_sf(shard_idx: usize, need_active: bool) -> u32 => (shard_idx as u32) | ((need_active as u32) << 31);
+  #[inline(always)]
+  fn pack_ep(struct_ep: u64, svc_ep: u64) -> u64 {
+    struct_ep ^ svc_ep.rotate_left(32)
+  }
+  #[inline(always)]
+  fn pack_sf(shard_idx: usize, need_active: bool) -> u32 {
+    (shard_idx as u32) | ((need_active as u32) << 31)
   }
 }
 thread_local! {
@@ -316,10 +366,23 @@ thread_local! {
 #[derive(Clone, Default)]
 struct NamedShard(SingleOrMap<Arc<str>, SingleOrMap<RealmId, Arc<SlotEntry>>>);
 impl NamedShard {
-  getters! { |s| #[inline(always)] fn get(&self, name: &str, realm: RealmId) -> Option<&Arc<SlotEntry>> => s.0.get(name)?.get(&realm); }
-  mut_methods! { |s|
-    fn insert(&mut self, name: Arc<str>, realm: RealmId, entry: Arc<SlotEntry>) => match s.0.get_mut(name.as_ref()) { Some(slot) => _ = slot.insert(realm, entry), None => _ = s.0.insert(name, SingleOrMap::Single(realm, entry)) };
-    fn remove(&mut self, name: &str, realm: RealmId) => if s.0.get_mut(name).is_some_and(|slot| { slot.remove(&realm); slot.is_empty() }) { s.0.remove(name); };
+  #[inline(always)]
+  fn get(&self, name: &str, realm: RealmId) -> Option<&Arc<SlotEntry>> {
+    self.0.get(name)?.get(&realm)
+  }
+  fn insert(&mut self, name: Arc<str>, realm: RealmId, entry: Arc<SlotEntry>) {
+    match self.0.get_mut(name.as_ref()) {
+      Some(slot) => _ = slot.insert(realm, entry),
+      None => _ = self.0.insert(name, SingleOrMap::Single(realm, entry)),
+    }
+  }
+  fn remove(&mut self, name: &str, realm: RealmId) {
+    if self.0.get_mut(name).is_some_and(|slot| {
+      slot.remove(&realm);
+      slot.is_empty()
+    }) {
+      self.0.remove(name);
+    }
   }
 }
 
@@ -332,8 +395,14 @@ struct TypedEntry {
   provider: Fiber,
 }
 impl TypedEntry {
-  fns! { #[inline] fn from_eager(e: &SlotEntry, value: &AnyArc) -> Self => Self { provider_is_root: e.provider_is_root, value: Arc::clone(value), check: e.check, binding_id: e.binding.id, provider: e.provider.clone() }; }
-  getters! { |s| #[inline(always)] fn visible_to(&self, ctx: &Context) -> bool => provider_visible_to(s.provider_is_root, &s.provider, ctx); }
+  #[inline]
+  fn from_eager(e: &SlotEntry, value: &AnyArc) -> Self {
+    Self { provider_is_root: e.provider_is_root, value: Arc::clone(value), check: e.check, binding_id: e.binding.id, provider: e.provider.clone() }
+  }
+  #[inline(always)]
+  fn visible_to(&self, ctx: &Context) -> bool {
+    provider_visible_to(self.provider_is_root, &self.provider, ctx)
+  }
 }
 
 type TypedShard = SingleOrMap<(TypeId, RealmId), TypedEntry>;
@@ -381,95 +450,203 @@ impl Default for ServiceRegistryInner {
   }
 }
 impl ServiceRegistryInner {
-  fns! {
-    #[inline] fn check_and_apply[T: Any + Send + Sync + 'static, R](ctx: &Context, name: &str, value: &AnyArc, check: Option<ValueCheckFn>, f: impl FnOnce(&AnyArc, &T) -> R) -> Result<R, CoreError> => if check.is_some_and(|c| !c(value.as_ref(), ctx)) { Err(CoreError::NotProvided(name.to_owned())) } else { value.downcast_ref::<T>().map(|s| f(value, s)).ok_or_else(|| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() }) };
-    #[inline(always)] fn downcast_scoped[T: Any + Send + Sync + 'static](name: &str, res: Result<Option<Scoped<T>>, CoreError>) -> Result<Scoped<T>, CoreError> => res?.ok_or_else(|| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() });
-    fn reevaluate_all(first: Option<Fiber>, rest: Vec<Fiber>) => first.into_iter().chain(rest).for_each(|f| f.trigger_reevaluate());
+  #[inline]
+  fn check_and_apply<T: Any + Send + Sync + 'static, R>(ctx: &Context, name: &str, value: &AnyArc, check: Option<ValueCheckFn>, f: impl FnOnce(&AnyArc, &T) -> R) -> Result<R, CoreError> {
+    if check.is_some_and(|c| !c(value.as_ref(), ctx)) {
+      Err(CoreError::NotProvided(name.to_owned()))
+    } else {
+      value.downcast_ref::<T>().map(|s| f(value, s)).ok_or_else(|| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })
+    }
   }
-  getters! { |s|
-    #[inline(always)] fn shard_idx(&self, name_hash: u64, realm: RealmId) -> usize => { let h = if realm.raw() == 0 { name_hash ^ s.seed } else { (name_hash ^ s.seed ^ realm.raw().wrapping_mul(0x517c_c1b7_2722_0a95)).wrapping_mul(0x517c_c1b7_2722_0a95) }; ((h ^ (h >> 32)) as usize) & (SVC_SHARDS - 1) };
-    #[inline] fn name_shard(&self, name: &str, realm: RealmId) -> (u64, usize) => { let h = hash_str_const(name); (h, s.shard_idx(h, realm)) };
-    #[inline(always)] fn lookup_tls_shard(&self, name_hash: u64, tid: TypeId, iso_id: u64, adm: Option<(u64, u64, &Fiber)>) -> Option<(usize, RealmId)> => {
-      let tls_idx = svc_tls_idx(s.id, name_hash, iso_id);
-      SVC_TLS_CACHE.with(|c| {
-        let sl = &c[tls_idx];
-        if sl.reg_id.get() == s.id && sl.iso_id.get() == iso_id && sl.tid.get() == tid {
-          let sf = sl.shard_and_flags.get();
-          if adm.is_none_or(|(fid, ep_tag, fiber)| sl.adm_fiber_id.get() == fid && sl.adm_ep_tag.get() == ep_tag && ((sf >> 31) == 0 || fiber.is_active_or_unloading())) {
-            return Some(((sf as usize) & (SVC_SHARDS - 1), sl.realm.get()));
-          }
+  #[inline(always)]
+  fn downcast_scoped<T: Any + Send + Sync + 'static>(name: &str, res: Result<Option<Scoped<T>>, CoreError>) -> Result<Scoped<T>, CoreError> {
+    res?.ok_or_else(|| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })
+  }
+  fn reevaluate_all(first: Option<Fiber>, rest: Vec<Fiber>) {
+    first.into_iter().chain(rest).for_each(|f| f.trigger_reevaluate())
+  }
+  #[inline(always)]
+  fn shard_idx(&self, name_hash: u64, realm: RealmId) -> usize {
+    let h = if realm.raw() == 0 { name_hash ^ self.seed } else { (name_hash ^ self.seed ^ realm.raw().wrapping_mul(0x517c_c1b7_2722_0a95)).wrapping_mul(0x517c_c1b7_2722_0a95) };
+    ((h ^ (h >> 32)) as usize) & (SVC_SHARDS - 1)
+  }
+  #[inline]
+  fn name_shard(&self, name: &str, realm: RealmId) -> (u64, usize) {
+    let h = hash_str_const(name);
+    (h, self.shard_idx(h, realm))
+  }
+  #[inline(always)]
+  fn lookup_tls_shard(&self, name_hash: u64, tid: TypeId, iso_id: u64, adm: Option<(u64, u64, &Fiber)>) -> Option<(usize, RealmId)> {
+    let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
+    SVC_TLS_CACHE.with(|c| {
+      let sl = &c[tls_idx];
+      if sl.reg_id.get() == self.id && sl.iso_id.get() == iso_id && sl.tid.get() == tid {
+        let sf = sl.shard_and_flags.get();
+        if adm.is_none_or(|(fid, ep_tag, fiber)| sl.adm_fiber_id.get() == fid && sl.adm_ep_tag.get() == ep_tag && ((sf >> 31) == 0 || fiber.is_active_or_unloading())) {
+          return Some(((sf as usize) & (SVC_SHARDS - 1), sl.realm.get()));
         }
-        None
+      }
+      None
+    })
+  }
+  #[inline(always)]
+  fn fast_typed_slot<S: Service>(&self, ctx: &Context) -> Option<(usize, TypeId, RealmId)> {
+    let (name_hash, tid, iso_id) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.isolate_id());
+    let (shard_idx, realm) = if ctx.is_root() {
+      if iso_id == 0 { (self.shard_idx(name_hash, RealmId::SHARED), RealmId::SHARED) } else { self.lookup_tls_shard(name_hash, tid, iso_id, None)? }
+    } else {
+      let (fiber, (se, ve)) = (ctx.fiber(), ctx.inner.root.adm_epochs(name_hash));
+      self.lookup_tls_shard(name_hash, tid, iso_id, Some((fiber.id(), SvcTlsSlot::pack_ep(se, ve), fiber)))?
+    };
+    Some((shard_idx & (SVC_SHARDS - 1), tid, realm))
+  }
+  pub(super) fn has_binding_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
+    self.by_name[self.name_shard(name, realm).1].load().get(name, realm).is_some_and(|e| e.binding.id == id)
+  }
+  fn notify_if_ready(&self, ctx: &Context, name: &str, realm: RealmId) {
+    if ctx.fiber().is_ready() {
+      self.notify_service_change(ctx, name, realm);
+    }
+  }
+  pub(super) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) {
+    self.notify_service_change_with_deps(ctx, name, realm, None, Vec::new())
+  }
+  fn checked_resolve<T: Any + Send + Sync + 'static, R>(&self, ctx: &Context, name: &str, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, &T) -> R) -> Result<R, CoreError> {
+    self.resolve_slot_hashed(ctx, name, hash_str_const(name), (!ctx.is_root()).then(|| pack_short_name(name)).flatten(), typed, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
+  }
+  #[inline(always)]
+  fn checked_resolve_typed<S: Service, R>(&self, ctx: &Context, f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> {
+    if let Some((si, tid, realm)) = self.fast_typed_slot::<S>(ctx)
+      && let Some(e) = self.by_type[si & (SVC_SHARDS - 1)].load().get(&(tid, realm))
+      && e.visible_to(ctx)
+      && let Some(svc) = e.value.downcast_ref::<S>()
+      && (!S::HAS_CHECK || e.check.is_none() || svc.check(ctx))
+    {
+      return Ok(f(&e.value, svc));
+    }
+    self.checked_resolve_typed_slow::<S, R>(ctx, f)
+  }
+  #[cold]
+  fn checked_resolve_typed_slow<S: Service, R>(&self, ctx: &Context, f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> {
+    self.resolve_slot_hashed(ctx, S::NAME, const { hash_str_const(S::NAME) }, const { pack_short_name(S::NAME) }, Some(TypeId::of::<S>()), |val, chk| Self::check_and_apply(ctx, S::NAME, val, chk, f))
+  }
+  #[inline(always)]
+  fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
+    if let Some((si, tid, realm)) = self.fast_typed_slot::<S>(ctx)
+      && let Some(e) = self.by_type[si & (SVC_SHARDS - 1)].load().get(&(tid, realm))
+      && e.visible_to(ctx)
+      && let Ok(service) = Arc::clone(&e.value).downcast::<S>()
+      && (!S::HAS_CHECK || e.check.is_none() || service.check(ctx))
+    {
+      return Ok(Scoped { service, use_site: ctx.clone(), caller: None });
+    }
+    Self::downcast_scoped(S::NAME, self.checked_resolve_typed_slow::<S, _>(ctx, |v, _| Arc::clone(v).downcast::<S>().ok().map(|service| Scoped { service, use_site: ctx.clone(), caller: None })))
+  }
+  fn resolve<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> {
+    Self::downcast_scoped(name, self.checked_resolve::<T, _>(ctx, name, typed, |v, _| Arc::clone(v).downcast::<T>().ok().map(|service| Scoped { service, use_site: ctx.clone(), caller: None })))
+  }
+  #[inline]
+  fn try_get<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>) -> Option<Scoped<T>> {
+    let (realm, si) = (ctx.realm_id(name), self.shard_idx(name_hash, ctx.realm_id(name)));
+    if let Some(tid) = typed
+      && let Some(e) = self.by_type[si].load().get(&(tid, realm))
+    {
+      if !e.visible_to(ctx) {
+        return None;
+      }
+      let service = Arc::clone(&e.value).downcast::<T>().ok()?;
+      return e.check.is_none_or(|c| c(service.as_ref(), ctx)).then(|| Scoped { service, use_site: ctx.clone(), caller: None });
+    }
+    self
+      .resolve_named_slot(
+        ctx,
+        si,
+        name,
+        realm,
+        |e| e.visible_to(ctx),
+        |_, val, chk, _, _| {
+          if chk.is_some_and(|c| !c(val.as_ref(), ctx)) {
+            return Err(CoreError::NotProvided(name.to_owned()));
+          }
+          let service = Arc::clone(val).downcast::<T>().map_err(|_| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })?;
+          Ok(Scoped { service, use_site: ctx.clone(), caller: None })
+        },
+      )
+      .ok()
+      .flatten()
+  }
+  pub(super) fn remove_contender(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) {
+    if self.contender_count.load(Ordering::Acquire) != 0 {
+      let mut cs = lock(&self.contenders);
+      keys.iter().for_each(|(n, r)| prune_weak_bucket(&mut cs, n, *r, Some(fid), true));
+      self.contender_count.store(cs.len(), Ordering::Release);
+    }
+  }
+  pub(super) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<Arc<ServiceBinding>> {
+    let is_vis = |e: &SlotEntry| e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber()));
+    self
+      .resolve_named_slot(check_ctx, self.name_shard(name, realm).1, name, realm, is_vis, |b, val, chk, _, _| {
+        if chk.is_some_and(|c| !c(val.as_ref(), check_ctx)) {
+          return Err(CoreError::NotProvided(name.to_owned()));
+        }
+        Ok(Arc::clone(b))
+      })
+      .ok()
+      .flatten()
+  }
+  pub(super) fn wake_contenders(&self, name: &str, realm: RealmId) {
+    if self.contender_count.load(Ordering::Acquire) != 0 && self.by_name[self.name_shard(name, realm).1].load().get(name, realm).is_none() {
+      let fibers: Vec<Fiber> = {
+        let mut cs = lock(&self.contenders);
+        let rm = cs.remove(name, realm);
+        self.contender_count.store(cs.len(), Ordering::Release);
+        rm.into_iter().flat_map(FastMap::into_values).filter_map(|w| w.upgrade().map(|inner| Fiber { inner })).collect()
+      };
+      fibers.into_iter().for_each(|f| f.retry_contender());
+    }
+  }
+  fn remove_type_slot(&self, shard_idx: usize, tid: TypeId, realm: RealmId, binding_id: u64) -> Option<Arc<TypedShard>> {
+    let (slot, cur) = (&self.by_type[shard_idx], self.by_type[shard_idx].load());
+    cur.get(&(tid, realm)).is_some_and(|e| e.binding_id == binding_id).then(|| {
+      let mut next = (**cur).clone();
+      next.remove(&(tid, realm));
+      slot.swap(if next.is_empty() { Arc::clone(&EMPTY_TYPED_SHARD) } else { Arc::new(next) })
+    })
+  }
+  fn write_slot(&self, shard_idx: usize, cur: &NamedShard, name: &Arc<str>, realm: RealmId, typed_key: Option<TypeId>, entry: Arc<SlotEntry>) -> (Arc<NamedShard>, Option<Arc<TypedShard>>) {
+    let old_typed = typed_key.and_then(|tid| {
+      entry.data.as_eager().map(|val| {
+        let mut next = (**self.by_type[shard_idx].load()).clone();
+        next.insert((tid, realm), TypedEntry::from_eager(&entry, val));
+        self.by_type[shard_idx].swap(Arc::new(next))
+      })
+    });
+    let mut next = cur.clone();
+    next.insert(Arc::clone(name), realm, entry);
+    (self.by_name[shard_idx].swap(Arc::new(next)), old_typed)
+  }
+  fn remove_from_table(&self, binding: &ServiceBinding) -> bool {
+    let si = self.shard_idx(binding.name_hash, binding.realm);
+    let old = {
+      let _w = lock(&self.shard_locks[si]);
+      let cur = self.by_name[si].load();
+      cur.get(&binding.name, binding.realm).filter(|e| e.binding.id == binding.id).map(|e| {
+        let ot = e.typed_key.and_then(|t| self.remove_type_slot(si, t, binding.realm, binding.id));
+        let mut next = (**cur).clone();
+        next.remove(&binding.name, binding.realm);
+        let na = if next.0.is_empty() { Arc::clone(&EMPTY_NAMED_SHARD) } else { Arc::new(next) };
+        (self.by_name[si].swap(na), ot)
       })
     };
-    #[inline(always)] fn fast_typed_slot[S: Service](&self, ctx: &Context) -> Option<(usize, TypeId, RealmId)> => {
-      let (name_hash, tid, iso_id) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.isolate_id());
-      let (shard_idx, realm) = if ctx.is_root() { if iso_id == 0 { (s.shard_idx(name_hash, RealmId::SHARED), RealmId::SHARED) } else { s.lookup_tls_shard(name_hash, tid, iso_id, None)? } } else { let (fiber, (se, ve)) = (ctx.fiber(), ctx.inner.root.adm_epochs(name_hash)); s.lookup_tls_shard(name_hash, tid, iso_id, Some((fiber.id(), SvcTlsSlot::pack_ep(se, ve), fiber)))? };
-      Some((shard_idx & (SVC_SHARDS - 1), tid, realm))
-    };
-    pub(super) fn has_binding_id(&self, name: &str, realm: RealmId, id: u64) -> bool => s.by_name[s.name_shard(name, realm).1].load().get(name, realm).is_some_and(|e| e.binding.id == id);
-    fn notify_if_ready(&self, ctx: &Context, name: &str, realm: RealmId) => if ctx.fiber().is_ready() { s.notify_service_change(ctx, name, realm); };
-    pub(super) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) => s.notify_service_change_with_deps(ctx, name, realm, None, Vec::new());
-    fn checked_resolve[T: Any + Send + Sync + 'static, R](&self, ctx: &Context, name: &str, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, &T) -> R) -> Result<R, CoreError> => s.resolve_slot_hashed(ctx, name, hash_str_const(name), (!ctx.is_root()).then(|| pack_short_name(name)).flatten(), typed, |val, chk| Self::check_and_apply(ctx, name, val, chk, f));
-    #[inline(always)] fn checked_resolve_typed[S: Service, R](&self, ctx: &Context, f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> => {
-      if let Some((si, tid, realm)) = s.fast_typed_slot::<S>(ctx) && let Some(e) = s.by_type[si & (SVC_SHARDS - 1)].load().get(&(tid, realm)) && e.visible_to(ctx) && let Some(svc) = e.value.downcast_ref::<S>() && (!S::HAS_CHECK || e.check.is_none() || svc.check(ctx)) { return Ok(f(&e.value, svc)); }
-      s.checked_resolve_typed_slow::<S, R>(ctx, f)
-    };
-    #[cold] fn checked_resolve_typed_slow[S: Service, R](&self, ctx: &Context, f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> => s.resolve_slot_hashed(ctx, S::NAME, const { hash_str_const(S::NAME) }, const { pack_short_name(S::NAME) }, Some(TypeId::of::<S>()), |val, chk| Self::check_and_apply(ctx, S::NAME, val, chk, f));
-    #[inline(always)] fn resolve_typed[S: Service](&self, ctx: &Context) -> Result<Scoped<S>, CoreError> => {
-      if let Some((si, tid, realm)) = s.fast_typed_slot::<S>(ctx)
-        && let Some(e) = s.by_type[si & (SVC_SHARDS - 1)].load().get(&(tid, realm))
-        && e.visible_to(ctx)
-        && let Ok(service) = Arc::clone(&e.value).downcast::<S>()
-        && (!S::HAS_CHECK || e.check.is_none() || service.check(ctx))
-      {
-        return Ok(Scoped { service, use_site: ctx.clone(), caller: None });
-      }
-      Self::downcast_scoped(S::NAME, s.checked_resolve_typed_slow::<S, _>(ctx, |v, _| Arc::clone(v).downcast::<S>().ok().map(|service| Scoped { service, use_site: ctx.clone(), caller: None })))
-    };
-    fn resolve[T: Any + Send + Sync + 'static](&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> => Self::downcast_scoped(name, s.checked_resolve::<T, _>(ctx, name, typed, |v, _| Arc::clone(v).downcast::<T>().ok().map(|service| Scoped { service, use_site: ctx.clone(), caller: None })));
-    #[inline] fn try_get[T: Any + Send + Sync + 'static](&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>) -> Option<Scoped<T>> => {
-      let (realm, si) = (ctx.realm_id(name), s.shard_idx(name_hash, ctx.realm_id(name)));
-      if let Some(tid) = typed && let Some(e) = s.by_type[si].load().get(&(tid, realm)) {
-        if !e.visible_to(ctx) { return None; }
-        let service = Arc::clone(&e.value).downcast::<T>().ok()?;
-        return e.check.is_none_or(|c| c(service.as_ref(), ctx)).then(|| Scoped { service, use_site: ctx.clone(), caller: None });
-      }
-      s.resolve_named_slot(ctx, si, name, realm, |e| e.visible_to(ctx), |_, val, chk, _, _| {
-        if chk.is_some_and(|c| !c(val.as_ref(), ctx)) { return Err(CoreError::NotProvided(name.to_owned())); }
-        let service = Arc::clone(val).downcast::<T>().map_err(|_| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })?;
-        Ok(Scoped { service, use_site: ctx.clone(), caller: None })
-      }).ok().flatten()
-    };
-    pub(super) fn remove_contender(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) => if s.contender_count.load(Ordering::Acquire) != 0 { let mut cs = lock(&s.contenders); keys.iter().for_each(|(n, r)| prune_weak_bucket(&mut cs, n, *r, Some(fid), true)); s.contender_count.store(cs.len(), Ordering::Release); };
-    pub(super) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<Arc<ServiceBinding>> => {
-      let is_vis = |e: &SlotEntry| e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber()));
-      s.resolve_named_slot(check_ctx, s.name_shard(name, realm).1, name, realm, is_vis, |b, val, chk, _, _| {
-        if chk.is_some_and(|c| !c(val.as_ref(), check_ctx)) { return Err(CoreError::NotProvided(name.to_owned())); }
-        Ok(Arc::clone(b))
-      }).ok().flatten()
-    };
-    pub(super) fn wake_contenders(&self, name: &str, realm: RealmId) => if s.contender_count.load(Ordering::Acquire) != 0 && s.by_name[s.name_shard(name, realm).1].load().get(name, realm).is_none() {
-      let fibers: Vec<Fiber> = { let mut cs = lock(&s.contenders); let rm = cs.remove(name, realm); s.contender_count.store(cs.len(), Ordering::Release); rm.into_iter().flat_map(FastMap::into_values).filter_map(|w| w.upgrade().map(|inner| Fiber { inner })).collect() };
-      fibers.into_iter().for_each(|f| f.retry_contender());
-    };
-    fn remove_type_slot(&self, shard_idx: usize, tid: TypeId, realm: RealmId, binding_id: u64) -> Option<Arc<TypedShard>> => { let (slot, cur) = (&s.by_type[shard_idx], s.by_type[shard_idx].load()); cur.get(&(tid, realm)).is_some_and(|e| e.binding_id == binding_id).then(|| { let mut next = (**cur).clone(); next.remove(&(tid, realm)); slot.swap(if next.is_empty() { Arc::clone(&EMPTY_TYPED_SHARD) } else { Arc::new(next) }) }) };
-    fn write_slot(&self, shard_idx: usize, cur: &NamedShard, name: &Arc<str>, realm: RealmId, typed_key: Option<TypeId>, entry: Arc<SlotEntry>) -> (Arc<NamedShard>, Option<Arc<TypedShard>>) => {
-      let old_typed = typed_key.and_then(|tid| entry.data.as_eager().map(|val| { let mut next = (**s.by_type[shard_idx].load()).clone(); next.insert((tid, realm), TypedEntry::from_eager(&entry, val)); s.by_type[shard_idx].swap(Arc::new(next)) }));
-      let mut next = cur.clone(); next.insert(Arc::clone(name), realm, entry);
-      (s.by_name[shard_idx].swap(Arc::new(next)), old_typed)
-    };
-    fn remove_from_table(&self, binding: &ServiceBinding) -> bool => {
-      let si = s.shard_idx(binding.name_hash, binding.realm);
-      let old = { let _w = lock(&s.shard_locks[si]); let cur = s.by_name[si].load(); cur.get(&binding.name, binding.realm).filter(|e| e.binding.id == binding.id).map(|e| { let ot = e.typed_key.and_then(|t| s.remove_type_slot(si, t, binding.realm, binding.id)); let mut next = (**cur).clone(); next.remove(&binding.name, binding.realm); let na = if next.0.is_empty() { Arc::clone(&EMPTY_NAMED_SHARD) } else { Arc::new(next) }; (s.by_name[si].swap(na), ot) }) };
-      old.is_some()
-    };
-    pub(super) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) => if !old_inject.is_empty() || !new_inject.is_empty() {
-      let (mut w, fid, weak) = (write(&s.watchers), fiber.id(), Arc::downgrade(&fiber.inner));
+    old.is_some()
+  }
+  pub(super) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {
+    if !old_inject.is_empty() || !new_inject.is_empty() {
+      let (mut w, fid, weak) = (write(&self.watchers), fiber.id(), Arc::downgrade(&fiber.inner));
       old_inject.keys().filter(|n| !new_inject.contains(n)).for_each(|name| prune_weak_bucket(&mut w, name, ctx.realm_id(name), Some(fid), false));
       new_inject.keys().filter(|n| !old_inject.contains(n)).for_each(|name| _ = w.entry_or_default(Arc::from(name), ctx.realm_id(name)).insert(fid, Weak::clone(&weak)));
-      s.watcher_count.store(w.len(), Ordering::Release);
-    };
+      self.watcher_count.store(w.len(), Ordering::Release);
+    }
   }
   #[cold]
   fn materialize_slot(&self, binding: &Arc<ServiceBinding>, lazy: &LazySlot) -> Result<AnyArc, CoreError> {
@@ -960,35 +1137,79 @@ impl ServiceRegistryInner {
 }
 
 impl Context {
-  getters! { |s|
-    #[inline(always)] pub fn service[S: Service](&self) -> Result<Scoped<S>, CoreError> => s.inner.root.services.resolve_typed::<S>(s);
-    pub fn service_named[S: Any + Send + Sync + 'static](&self, name: &str) -> Result<Scoped<S>, CoreError> => s.inner.root.services.resolve::<S>(s, name, None);
-    #[inline(always)] pub fn get_service[S: Service](&self) -> Option<Scoped<S>> => s.inner.root.services.try_get::<S>(s, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()));
-    pub fn get_named[S: Any + Send + Sync + 'static](&self, name: &str) -> Option<Scoped<S>> => s.inner.root.services.try_get::<S>(s, name, hash_str_const(name), None);
-    #[inline(always)] pub fn with_service[S: Service, R](&self, f: impl FnOnce(&S) -> R) -> Result<R, CoreError> => s.inner.root.services.checked_resolve_typed::<S, R>(s, |_, v| f(v));
-    pub fn with_service_named[T: Any + Send + Sync + 'static, R](&self, name: &str, f: impl FnOnce(&T) -> R) -> Result<R, CoreError> => s.inner.root.services.checked_resolve::<T, R>(s, name, None, |_, v| f(v));
-    pub fn provide[S: Service](&self, service: Arc<S>) -> Result<Disposable, CoreError> => s.provide_inner(Arc::from(S::NAME), Some(TypeId::of::<S>()), SlotData::Eager(service), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), true);
-    pub fn provide_named[T: Any + Send + Sync + 'static](&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> => s.provide_inner(Arc::from(name.into()), None, SlotData::Eager(value), None, true);
-    pub fn provide_lazy[S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static](&self, factory: F) -> Result<Disposable, CoreError> => s.provide_lazy_inner(Arc::from(S::NAME), Some(TypeId::of::<S>()), Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc)), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn));
-    pub fn provide_named_lazy[T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static](&self, name: impl Into<String>, factory: F) -> Result<Disposable, CoreError> => s.provide_lazy_inner(Arc::from(name.into()), None, Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc)), None);
-    pub fn provide_alias[S: Service](&self, target: impl AsRef<str>) -> Result<Disposable, CoreError> => s.provide_alias_inner(Arc::from(S::NAME), Some(TypeId::of::<S>()), Arc::from(target.as_ref()), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn));
-    pub fn provide_named_alias(&self, alias: impl AsRef<str>, target: impl AsRef<str>) -> Result<Disposable, CoreError> => s.provide_alias_inner(Arc::from(alias.as_ref()), None, Arc::from(target.as_ref()), None);
-    pub fn set_service[S: Service](&self, value: Arc<S>) -> Result<(), CoreError> => s.set_inner(S::NAME, Some(TypeId::of::<S>()), &(value as AnyArc), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn));
-    pub fn on_service[F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static](&self, l: F) -> Result<Disposable, CoreError> => s.on_default::<ServiceEvent, _>(l);
-    pub fn set_named[T: Any + Send + Sync + 'static](&self, name: impl AsRef<str>, value: Arc<T>) -> Result<(), CoreError> => {
-      let (nr, val): (&str, AnyArc) = (name.as_ref(), value);
-      match s.set_inner(nr, None, &val, None) { Err(CoreError::CannotSetWithoutProvide(_)) => match s.provide_inner(Arc::from(nr), None, SlotData::Eager(Arc::clone(&val)), None, false) { Ok(_) => Ok(()), Err(CoreError::AlreadyRegistered { .. }) => s.set_inner(nr, None, &val, None), Err(e) => Err(e) }, res => res }
-    };
-    fn validate_provide(&self, owner: &Context, name: &str) -> Result<(), CoreError> => {
-      let (fiber, rt) = (owner.fiber(), read(&owner.fiber().inner.data).runtime.clone());
-      if rt.as_ref().is_some_and(|rt| !rt.provide_set.is_empty() && !rt.provide_set.contains(name)) { return Err(CoreError::custom(format!("component `{}` attempted to provide undeclared service `{name}`", fiber.name()))); }
-      let inject = fiber.inject();
-      if !inject.has_required() { return Ok(()); }
-      let mut provs: Vec<_> = read(&fiber.inner.data).provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect();
-      if let Some(rt) = &rt { provs.extend(declared_provisions(&fiber.ctx(), &rt.provide)); }
-      provs.push((name.to_owned(), owner.realm_id(name)));
-      s.inner.root.components.detect_cycle_for(fiber.id(), &fiber.name(), &fiber.ctx(), &inject, &provs)
-    };
+  #[inline(always)]
+  pub fn service<S: Service>(&self) -> Result<Scoped<S>, CoreError> {
+    self.inner.root.services.resolve_typed::<S>(self)
+  }
+  pub fn service_named<S: Any + Send + Sync + 'static>(&self, name: &str) -> Result<Scoped<S>, CoreError> {
+    self.inner.root.services.resolve::<S>(self, name, None)
+  }
+  #[inline(always)]
+  pub fn get_service<S: Service>(&self) -> Option<Scoped<S>> {
+    self.inner.root.services.try_get::<S>(self, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()))
+  }
+  pub fn get_named<S: Any + Send + Sync + 'static>(&self, name: &str) -> Option<Scoped<S>> {
+    self.inner.root.services.try_get::<S>(self, name, hash_str_const(name), None)
+  }
+  #[inline(always)]
+  pub fn with_service<S: Service, R>(&self, f: impl FnOnce(&S) -> R) -> Result<R, CoreError> {
+    self.inner.root.services.checked_resolve_typed::<S, R>(self, |_, v| f(v))
+  }
+  pub fn with_service_named<T: Any + Send + Sync + 'static, R>(&self, name: &str, f: impl FnOnce(&T) -> R) -> Result<R, CoreError> {
+    self.inner.root.services.checked_resolve::<T, R>(self, name, None, |_, v| f(v))
+  }
+  pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
+    self.provide_inner(Arc::from(S::NAME), Some(TypeId::of::<S>()), SlotData::Eager(service), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), true)
+  }
+  pub fn provide_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
+    self.provide_inner(Arc::from(name.into()), None, SlotData::Eager(value), None, true)
+  }
+  pub fn provide_lazy<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
+    self.provide_lazy_inner(Arc::from(S::NAME), Some(TypeId::of::<S>()), Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc)), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
+  }
+  pub fn provide_named_lazy<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
+    &self, name: impl Into<String>, factory: F,
+  ) -> Result<Disposable, CoreError> {
+    self.provide_lazy_inner(Arc::from(name.into()), None, Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc)), None)
+  }
+  pub fn provide_alias<S: Service>(&self, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
+    self.provide_alias_inner(Arc::from(S::NAME), Some(TypeId::of::<S>()), Arc::from(target.as_ref()), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
+  }
+  pub fn provide_named_alias(&self, alias: impl AsRef<str>, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
+    self.provide_alias_inner(Arc::from(alias.as_ref()), None, Arc::from(target.as_ref()), None)
+  }
+  pub fn set_service<S: Service>(&self, value: Arc<S>) -> Result<(), CoreError> {
+    self.set_inner(S::NAME, Some(TypeId::of::<S>()), &(value as AnyArc), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
+  }
+  pub fn on_service<F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
+    self.on_default::<ServiceEvent, _>(l)
+  }
+  pub fn set_named<T: Any + Send + Sync + 'static>(&self, name: impl AsRef<str>, value: Arc<T>) -> Result<(), CoreError> {
+    let (nr, val): (&str, AnyArc) = (name.as_ref(), value);
+    match self.set_inner(nr, None, &val, None) {
+      Err(CoreError::CannotSetWithoutProvide(_)) => match self.provide_inner(Arc::from(nr), None, SlotData::Eager(Arc::clone(&val)), None, false) {
+        Ok(_) => Ok(()),
+        Err(CoreError::AlreadyRegistered { .. }) => self.set_inner(nr, None, &val, None),
+        Err(e) => Err(e),
+      },
+      res => res,
+    }
+  }
+  fn validate_provide(&self, owner: &Context, name: &str) -> Result<(), CoreError> {
+    let (fiber, rt) = (owner.fiber(), read(&owner.fiber().inner.data).runtime.clone());
+    if rt.as_ref().is_some_and(|rt| !rt.provide_set.is_empty() && !rt.provide_set.contains(name)) {
+      return Err(CoreError::custom(format!("component `{}` attempted to provide undeclared service `{name}`", fiber.name())));
+    }
+    let inject = fiber.inject();
+    if !inject.has_required() {
+      return Ok(());
+    }
+    let mut provs: Vec<_> = read(&fiber.inner.data).provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect();
+    if let Some(rt) = &rt {
+      provs.extend(declared_provisions(&fiber.ctx(), &rt.provide));
+    }
+    provs.push((name.to_owned(), owner.realm_id(name)));
+    self.inner.root.components.detect_cycle_for(fiber.id(), &fiber.name(), &fiber.ctx(), &inject, &provs)
   }
   fn set_inner(&self, name: &str, typed_key: Option<TypeId>, value: &AnyArc, check: Option<ValueCheckFn>) -> Result<(), CoreError> {
     self.fiber().assert_running_generation(self.generation()).map_err(|_| CoreError::InactiveContext(name.to_owned()))?;

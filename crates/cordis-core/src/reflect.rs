@@ -28,9 +28,11 @@ impl RealmId {
   pub fn new() -> Self {
     Self(NEXT_REALM_ID.fetch_add(1, Ordering::Relaxed))
   }
-  getters! { |s|
-    pub fn raw(&self) -> u64 => s.0;
-    pub fn is_shared(&self) -> bool => s.0 == 0;
+  pub fn raw(&self) -> u64 {
+    self.0
+  }
+  pub fn is_shared(&self) -> bool {
+    self.0 == 0
   }
 }
 impl_default_new!(RealmId);
@@ -111,16 +113,32 @@ impl Inject {
     require, require_meta, with_name, with_named_meta => true;
     optional, optional_meta, optional_name, optional_named_meta => false;
   }
-  getters! { |s|
-    pub fn contains(&self, name: &str) -> bool => s.find(name).is_some();
-    pub fn names(&self) -> Vec<String> => s.keys().map(str::to_owned).collect();
-    pub(super) fn is_empty(&self) -> bool => s.entries.is_empty();
-    pub(super) fn has_required(&self) -> bool => s.required_count > 0;
-    pub(super) fn requirement(&self, name: &str) -> Option<bool> => s.find(name).map(|e| e.required);
-    pub(super) fn keys(&self) -> impl Iterator<Item = &str> => s.entries.iter().map(|(k, _)| k.as_str());
-    pub(super) fn required_names(&self) -> impl Iterator<Item = &str> => s.entries.iter().filter(|(_, e)| e.required).map(|(k, _)| k.as_str());
-    pub(super) fn optional_names(&self) -> impl Iterator<Item = &str> => s.entries.iter().filter(|(_, e)| !e.required).map(|(k, _)| k.as_str());
-    pub(super) fn get_metadata[M: Clone + Send + Sync + 'static](&self, name: &str) -> Option<M> => s.find(name)?.metadata.as_ref()?.downcast_ref::<M>().cloned();
+  pub fn contains(&self, name: &str) -> bool {
+    self.find(name).is_some()
+  }
+  pub fn names(&self) -> Vec<String> {
+    self.keys().map(str::to_owned).collect()
+  }
+  pub(super) fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+  pub(super) fn has_required(&self) -> bool {
+    self.required_count > 0
+  }
+  pub(super) fn requirement(&self, name: &str) -> Option<bool> {
+    self.find(name).map(|e| e.required)
+  }
+  pub(super) fn keys(&self) -> impl Iterator<Item = &str> {
+    self.entries.iter().map(|(k, _)| k.as_str())
+  }
+  pub(super) fn required_names(&self) -> impl Iterator<Item = &str> {
+    self.entries.iter().filter(|(_, e)| e.required).map(|(k, _)| k.as_str())
+  }
+  pub(super) fn optional_names(&self) -> impl Iterator<Item = &str> {
+    self.entries.iter().filter(|(_, e)| !e.required).map(|(k, _)| k.as_str())
+  }
+  pub(super) fn get_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Option<M> {
+    self.find(name)?.metadata.as_ref()?.downcast_ref::<M>().cloned()
   }
 }
 impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |n| Self::empty().with_name(n); Vec<String> => Inject: |n| Self::from_names(n); Vec<&str> => Inject: |n| Self::from_names(n); &[&str] => Inject: |n| Self::from_names(n.iter().copied()); }
@@ -244,16 +262,20 @@ pub(super) enum AdmResolution {
   Ancestor(Fiber, bool),
 }
 impl AdmResolution {
-  getters! { |s|
-    pub(super) fn as_ref['a](&'a self, self_fiber: &'a Fiber) -> Option<(Option<&'a Fiber>, bool)> => match s {
-      Self::Hit(AdmHit::Denied) => None, Self::Hit(AdmHit::None(opt)) => Some((None, *opt)),
-      Self::Hit(AdmHit::SelfFiber(opt)) => Some((Some(self_fiber), *opt)), Self::Ancestor(f, opt) => Some((Some(f), *opt)),
-    };
-    pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool) => match s {
+  pub(super) fn as_ref<'a>(&'a self, self_fiber: &'a Fiber) -> Option<(Option<&'a Fiber>, bool)> {
+    match self {
+      Self::Hit(AdmHit::Denied) => None,
+      Self::Hit(AdmHit::None(opt)) => Some((None, *opt)),
+      Self::Hit(AdmHit::SelfFiber(opt)) => Some((Some(self_fiber), *opt)),
+      Self::Ancestor(f, opt) => Some((Some(f), *opt)),
+    }
+  }
+  pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool) {
+    match self {
       Self::Hit(AdmHit::None(_)) => (fiber_id, struct_ep, svc_ep, false),
       Self::Hit(AdmHit::SelfFiber(opt)) => (fiber_id, struct_ep, svc_ep, !*opt),
       _ => (u64::MAX, 0, 0, false),
-    };
+    }
   }
 }
 
