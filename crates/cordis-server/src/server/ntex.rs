@@ -1,13 +1,13 @@
 use super::dispatch::{check_early_reject_native, early_response_native, execute_http_pipeline_native, single_content_length};
 use super::{DispatchSnapshot, Res, ServerState};
 use crate::request::{IncomingBody, Request};
-use crate::response::{FinalizedBody, HttpResponseData, NativeBody};
+use crate::response::{FinalizedBody, HttpResponseData, NativeBody, ResponseTrailers, is_valid_trailer_field};
 use crate::{Headers, NativeBytes, ServerError};
 use cordis_core::lock::into_inner;
 use cordis_http::bytes_to_native;
 use futures_util::{Stream, StreamExt};
 use ntex::http::{
-  ConnectionType, HttpServiceConfig, KeepAlive,
+  ConnectionType, HttpServiceConfig, KeepAlive, StatusCode, Version,
   body::{Body, SizedStream},
   header,
 };
@@ -118,17 +118,18 @@ fn spawn_ntex_body_stream(pre: Option<NativeBytes>, mut payload: ntex::http::Pay
 }
 
 async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot>, mut nreq: ntex::http::Request) -> HttpResponse {
+  let version = nreq.version();
   let hbytes = if state.config.max_header_bytes > 0 { nreq.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.as_str().len() + v.as_bytes().len() + 4)) } else { 0 };
   if let Some((early, native)) = check_early_reject_native(&state, hbytes) {
-    return encode_ntex_response(early, native);
+    return encode_ntex_response(early, native, version);
   }
   let head_auth = nreq.head().authority();
   let uri_auth = nreq.uri().authority().map(|a| a.as_str());
-  let close_hdr = nreq.version() != ntex::http::Version::HTTP_2;
+  let close_hdr = version != Version::HTTP_2;
   let authority = match (head_auth, uri_auth) {
     (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
       let (e, n) = early_response_native(400, b"Bad Request", close_hdr);
-      return encode_ntex_response(e, n);
+      return encode_ntex_response(e, n, version);
     }
     (a, b) => a.or(b),
   };
@@ -137,7 +138,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     Ok(_) => None,
     Err(_) => {
       let (e, n) = early_response_native(400, b"Bad Request", close_hdr);
-      return encode_ntex_response(e, n);
+      return encode_ntex_response(e, n, version);
     }
   };
   let (peer_ip, inc, uri) =
@@ -148,13 +149,121 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
   }
   let req = Request::from_ntex(nreq.method().as_str(), uri, Headers::from_ntex_owned(raw_headers), inc, state.config.body_limit, peer_ip);
   let (resp, native) = execute_http_pipeline_native(&state, &snap, req, hbytes).await;
-  encode_ntex_response(resp, native)
+  encode_ntex_response(resp, native, version)
 }
 
 fn static_reason_phrase(text: &str) -> Option<&'static str> {
-  static REASONS: LazyLock<std::collections::HashSet<&'static str>> =
-    LazyLock::new(|| (100..=599).filter_map(|c| ntex::http::StatusCode::from_u16(c).ok().and_then(|s| s.canonical_reason())).collect());
+  static REASONS: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| (100..=599).filter_map(|c| StatusCode::from_u16(c).ok().and_then(|s| s.canonical_reason())).collect());
   REASONS.get(text).copied()
+}
+
+#[inline]
+fn is_bodyless_status(status: StatusCode) -> bool {
+  status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED || (status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS)
+}
+
+#[inline]
+fn format_chunk_header(mut n: usize, buf: &mut [u8; 18]) -> &[u8] {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let digits = if n == 0 { 1 } else { (n.ilog2() as usize / 4) + 1 };
+  for pos in (0..digits).rev() {
+    buf[pos] = HEX[n & 0xf];
+    n >>= 4;
+  }
+  buf[digits] = b'\r';
+  buf[digits + 1] = b'\n';
+  &buf[..digits + 2]
+}
+
+fn encode_final_chunk_with_trailers(trailers: &ResponseTrailers) -> NativeBytes {
+  let Some(hdrs) = trailers.get() else {
+    return NativeBytes::from_static(b"0\r\n\r\n");
+  };
+  let mut cap = 5usize;
+  for (k, v) in hdrs.iter() {
+    if is_valid_trailer_field(k, v) {
+      cap = cap.saturating_add(k.len() + v.len() + 4);
+    }
+  }
+  if cap == 5 {
+    return NativeBytes::from_static(b"0\r\n\r\n");
+  }
+  let mut buf = ntex::util::BytesMut::with_capacity(cap);
+  buf.extend_from_slice(b"0\r\n");
+  for (k, v) in hdrs.iter() {
+    if is_valid_trailer_field(k, v) {
+      buf.extend_from_slice(k.as_bytes());
+      buf.extend_from_slice(b": ");
+      buf.extend_from_slice(v.as_bytes());
+      buf.extend_from_slice(b"\r\n");
+    }
+  }
+  buf.extend_from_slice(b"\r\n");
+  buf.freeze()
+}
+
+enum ChunkTrailerEmit {
+  Poll,
+  Data(NativeBytes),
+  Crlf,
+  Done,
+}
+
+struct ChunkedTrailerStream<S> {
+  stream: S,
+  trailers: ResponseTrailers,
+  state: ChunkTrailerEmit,
+}
+
+impl<S: Stream<Item = Res<NativeBytes>> + Unpin> Stream for ChunkedTrailerStream<S> {
+  type Item = Result<NativeBytes, std::io::Error>;
+
+  fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+    const SMALL_CHUNK_LIMIT: usize = 4096;
+    let this = self.get_mut();
+    match std::mem::replace(&mut this.state, ChunkTrailerEmit::Poll) {
+      ChunkTrailerEmit::Done => {
+        this.state = ChunkTrailerEmit::Done;
+        std::task::Poll::Ready(None)
+      }
+      ChunkTrailerEmit::Data(chunk) => {
+        this.state = ChunkTrailerEmit::Crlf;
+        std::task::Poll::Ready(Some(Ok(chunk)))
+      }
+      ChunkTrailerEmit::Crlf => std::task::Poll::Ready(Some(Ok(NativeBytes::from_static(b"\r\n")))),
+      ChunkTrailerEmit::Poll => loop {
+        match std::pin::Pin::new(&mut this.stream).poll_next(cx) {
+          std::task::Poll::Pending => return std::task::Poll::Pending,
+          std::task::Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
+          std::task::Poll::Ready(Some(Ok(chunk))) => {
+            let mut hdr_buf = [0u8; 18];
+            let hdr = format_chunk_header(chunk.len(), &mut hdr_buf);
+            if chunk.len() <= SMALL_CHUNK_LIMIT {
+              let mut framed = ntex::util::BytesMut::with_capacity(hdr.len() + chunk.len() + 2);
+              framed.extend_from_slice(hdr);
+              framed.extend_from_slice(&chunk);
+              framed.extend_from_slice(b"\r\n");
+              return std::task::Poll::Ready(Some(Ok(framed.freeze())));
+            }
+            this.state = ChunkTrailerEmit::Data(chunk);
+            return std::task::Poll::Ready(Some(Ok(NativeBytes::copy_from_slice(hdr))));
+          }
+          std::task::Poll::Ready(Some(Err(e))) => {
+            this.state = ChunkTrailerEmit::Done;
+            return std::task::Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))));
+          }
+          std::task::Poll::Ready(None) => {
+            this.state = ChunkTrailerEmit::Done;
+            return std::task::Poll::Ready(Some(Ok(encode_final_chunk_with_trailers(&this.trailers))));
+          }
+        }
+      },
+    }
+  }
+}
+
+fn encode_chunked_with_trailers_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(stream: S, trailers: ResponseTrailers) -> ChunkedTrailerStream<S> {
+  ChunkedTrailerStream { stream, trailers, state: ChunkTrailerEmit::Poll }
 }
 
 fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut b: ntex::http::ResponseBuilder, stream: S, content_length: Option<u64>) -> HttpResponse {
@@ -183,7 +292,13 @@ fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut 
   }
 }
 
-fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>) -> HttpResponse {
+fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, version: Version) -> HttpResponse {
+  let trailers = resp.trailers.take();
+  if trailers.is_some() && version != Version::HTTP_11 {
+    let mut b = HttpResponse::builder(StatusCode::NOT_IMPLEMENTED);
+    b.header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
+    return b.body(NativeBytes::from_static(b"streaming response trailers require HTTP/1.1"));
+  }
   let status_code = resp.status_code();
   let mut b = HttpResponse::builder(status_code);
   if let Some(text) = resp.status_text.as_deref()
@@ -193,6 +308,32 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>) 
     b.reason(reason);
   }
   let close = resp.force_close || (resp.headers.contains_ntex(&header::CONNECTION) && resp.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))));
+  if let Some(trailers) = trailers
+    && !is_bodyless_status(status_code)
+    && !matches!(resp.body, FinalizedBody::Head { .. })
+  {
+    resp.headers.remove_ntex(&header::CONTENT_LENGTH);
+    resp.headers.set_ntex_header(header::TRANSFER_ENCODING, header::HeaderValue::from_static("chunked"));
+    let mut r = match native {
+      Some(NativeBody::Stream(ns)) => b.streaming(encode_chunked_with_trailers_stream(ns, trailers)),
+      Some(NativeBody::Bytes(nb)) => b.streaming(encode_chunked_with_trailers_stream(futures_util::stream::iter([Ok(nb)]), trailers)),
+      None => match resp.body {
+        FinalizedBody::Stream { stream, .. } => b.streaming(encode_chunked_with_trailers_stream(into_inner(stream).map(|x| x.map(bytes_to_native)), trailers)),
+        FinalizedBody::Bytes(d) => b.streaming(encode_chunked_with_trailers_stream(futures_util::stream::iter([Ok(bytes_to_native(d))]), trailers)),
+        FinalizedBody::Empty | FinalizedBody::Head { .. } => b.streaming(encode_chunked_with_trailers_stream(futures_util::stream::empty::<Res<NativeBytes>>(), trailers)),
+      },
+    };
+    r.head_mut().no_chunking(true);
+    if r.headers().is_empty() {
+      *r.headers_mut() = resp.headers.into_ntex();
+    } else {
+      resp.headers.write_to_ntex(r.headers_mut());
+    }
+    if close {
+      r.head_mut().set_connection_type(ConnectionType::Close);
+    }
+    return r;
+  }
   let (native_stream_cl, keep_zero_cl) = if resp.headers.contains_ntex(&header::CONTENT_LENGTH) {
     let single = single_content_length(&resp.headers);
     (matches!(native, Some(NativeBody::Stream(_))).then_some(single).flatten(), native.is_none() && matches!(resp.body, FinalizedBody::Empty) && single == Some(0))

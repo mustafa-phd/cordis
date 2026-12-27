@@ -2663,3 +2663,233 @@ async fn response_stream_with_trailers_populates_finalized_trailers() {
   assert_eq!(trailers.get("x-checksum"), Some("sha256=abc123"));
   dispose(&ctx).await;
 }
+
+async fn read_raw_response_eof(server: &Server, wire_req: &[u8]) -> (String, Vec<u8>) {
+  let mut sock = crate::common::open_raw(server, wire_req).await;
+  let mut raw = Vec::new();
+  tokio::time::timeout(Duration::from_secs(5), tokio::io::AsyncReadExt::read_to_end(&mut sock, &mut raw)).await.expect("live TCP response timed out").expect("read live TCP response");
+  let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("HTTP header separator");
+  let head = String::from_utf8(raw[..sep].to_vec()).expect("UTF-8 HTTP response head");
+  let body = raw[sep + 4..].to_vec();
+  (head, body)
+}
+
+#[tokio::test]
+async fn live_http11_stream_with_trailers_encodes_chunked_body_and_trailers() {
+  let (ctx, server) = start_no_comp().await;
+  let large = vec![b'x'; 5000];
+  let large_expected = large.clone();
+  get_sync(&server, &ctx, "/live-trailers", move |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let slot_s = slot.clone();
+    let chunks = vec![Bytes::new(), Bytes::from_static(b"hello "), Bytes::from(large.clone())];
+    let body = Box::pin(stream::unfold((chunks.into_iter(), Some(slot_s)), |(mut it, mut slot)| async move {
+      if let Some(c) = it.next() {
+        return Some((Ok::<_, ServerError>(c), (it, slot)));
+      }
+      if let Some(s) = slot.take() {
+        let mut h = Headers::new();
+        h.append("x-checksum", "sha256=deadbeef");
+        h.append("server-timing", "app;dur=12");
+        s.set(h);
+      }
+      None
+    }));
+    res.status(200).set_header("content-length", "999").set_header("trailer", "x-checksum, server-timing").stream_with_trailers(body, slot);
+    Ok(())
+  });
+
+  // Deliberately omit `Connection: close` to verify clean EOF termination under HTTP/1.1 default keep-alive.
+  let req = format!("GET /live-trailers HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", server.port());
+  let (head, body) = read_raw_response_eof(&server, req.as_bytes()).await;
+  let head_lower = head.to_ascii_lowercase();
+  assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected status line: {head:?}");
+  assert_eq!(head_lower.matches("transfer-encoding: chunked").count(), 1, "expected single Transfer-Encoding: chunked header, got: {head:?}");
+  assert!(!head_lower.contains("content-length:"), "Content-Length must be stripped on chunked trailer responses: {head:?}");
+
+  let mut expected_prefix = Vec::new();
+  expected_prefix.extend_from_slice(b"6\r\nhello \r\n1388\r\n");
+  expected_prefix.extend_from_slice(&large_expected);
+  expected_prefix.extend_from_slice(b"\r\n0\r\n");
+  assert!(body.starts_with(&expected_prefix), "chunked wire framing mismatch: {:?}", String::from_utf8_lossy(&body[..body.len().min(64)]));
+  let trailer_wire = std::str::from_utf8(&body[expected_prefix.len()..]).expect("UTF-8 trailers");
+  assert!(trailer_wire.ends_with("\r\n\r\n"), "trailer block must end with CRLF CRLF: {trailer_wire:?}");
+  let trailer_lines: Vec<&str> = trailer_wire.trim_end_matches("\r\n\r\n").split("\r\n").collect();
+  assert_eq!(trailer_lines.len(), 2, "expected 2 trailer lines, got: {trailer_lines:?}");
+  assert!(trailer_lines.contains(&"x-checksum: sha256=deadbeef"), "missing x-checksum trailer: {trailer_lines:?}");
+  assert!(trailer_lines.contains(&"server-timing: app;dur=12"), "missing server-timing trailer: {trailer_lines:?}");
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn live_http11_stream_with_empty_trailers_terminates_cleanly() {
+  let (ctx, server) = start_no_comp().await;
+  get_sync(&server, &ctx, "/empty-never-set", |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let body = Box::pin(stream::iter([Ok::<_, ServerError>(Bytes::from_static(b"abc"))]));
+    res.status(200).stream_with_trailers(body, slot);
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/empty-explicit", |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let slot_s = slot.clone();
+    let body = Box::pin(stream::unfold((Some(Bytes::from_static(b"xyz")), Some(slot_s)), |(mut chunk, mut slot)| async move {
+      if let Some(c) = chunk.take() {
+        return Some((Ok::<_, ServerError>(c), (None, slot)));
+      }
+      if let Some(s) = slot.take() {
+        s.set(Headers::new());
+      }
+      None
+    }));
+    res.status(200).stream_with_trailers(body, slot);
+    Ok(())
+  });
+
+  for (path, expected_body) in [("/empty-never-set", b"3\r\nabc\r\n0\r\n\r\n".as_slice()), ("/empty-explicit", b"3\r\nxyz\r\n0\r\n\r\n".as_slice())] {
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port());
+    let (head, body) = read_raw_response_eof(&server, req.as_bytes()).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{path}: {head:?}");
+    assert!(head.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{path}: {head:?}");
+    assert_eq!(body.as_slice(), expected_body, "{path}: unexpected wire body");
+  }
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn stream_with_trailers_filters_forbidden_rfc9110_fields_identically_live_and_inject() {
+  let (ctx, server) = start_no_comp().await;
+  let forbidden = ["content-length", "transfer-encoding", "host", "authorization", "set-cookie", "cache-control", "trailer", "date", "connection", "content-type"];
+  get_sync(&server, &ctx, "/mixed-trailers", move |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let slot_s = slot.clone();
+    let body = Box::pin(stream::unfold((Some(Bytes::from_static(b"ok")), Some(slot_s)), |(mut chunk, mut slot)| async move {
+      if let Some(c) = chunk.take() {
+        return Some((Ok::<_, ServerError>(c), (None, slot)));
+      }
+      if let Some(s) = slot.take() {
+        let mut h = Headers::new();
+        h.append("x-checksum", "sha256=ok");
+        h.append("content-length", "2");
+        h.append("transfer-encoding", "chunked");
+        h.append("host", "evil.example");
+        h.append("authorization", "Bearer secret");
+        h.append("set-cookie", "sid=1");
+        h.append("cache-control", "no-store");
+        h.append("trailer", "x-checksum");
+        h.append("date", "Sun, 06 Nov 1994 08:49:37 GMT");
+        h.append("connection", "close");
+        h.append("content-type", "text/plain");
+        s.set(h);
+      }
+      None
+    }));
+    res.status(200).stream_with_trailers(body, slot);
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/only-forbidden-trailers", |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let slot_s = slot.clone();
+    let body = Box::pin(stream::unfold((Some(Bytes::from_static(b"ok")), Some(slot_s)), |(mut chunk, mut slot)| async move {
+      if let Some(c) = chunk.take() {
+        return Some((Ok::<_, ServerError>(c), (None, slot)));
+      }
+      if let Some(s) = slot.take() {
+        let mut h = Headers::new();
+        h.append("content-length", "2");
+        h.append("authorization", "Bearer secret");
+        s.set(h);
+      }
+      None
+    }));
+    res.status(200).stream_with_trailers(body, slot);
+    Ok(())
+  });
+
+  // 1. Server::inject parity
+  let resp = inject_raw(&server, "GET", "/mixed-trailers", &[]).await;
+  let slot = resp.trailers.clone().expect("trailers slot");
+  assert_eq!(resp.body.into_bytes().await.unwrap().as_ref(), b"ok");
+  let injected_trailers = slot.get().expect("valid trailer preserved in inject");
+  assert_eq!(injected_trailers.get("x-checksum"), Some("sha256=ok"));
+  for name in forbidden {
+    assert!(!injected_trailers.has(name), "forbidden trailer {name} leaked in Server::inject");
+  }
+
+  let resp_only_bad = inject_raw(&server, "GET", "/only-forbidden-trailers", &[]).await;
+  let slot_bad = resp_only_bad.trailers.clone().expect("trailers slot");
+  assert_eq!(resp_only_bad.body.into_bytes().await.unwrap().as_ref(), b"ok");
+  assert!(slot_bad.get().is_none(), "all-forbidden trailers must yield None in Server::inject");
+
+  // 2. Live HTTP/1.1 wire parity
+  let req_mixed = format!("GET /mixed-trailers HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port());
+  let (_, body_mixed) = read_raw_response_eof(&server, req_mixed.as_bytes()).await;
+  assert_eq!(body_mixed, b"2\r\nok\r\n0\r\nx-checksum: sha256=ok\r\n\r\n");
+
+  let req_bad = format!("GET /only-forbidden-trailers HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port());
+  let (_, body_bad) = read_raw_response_eof(&server, req_bad.as_bytes()).await;
+  assert_eq!(body_bad, b"2\r\nok\r\n0\r\n\r\n");
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn live_http10_stream_with_trailers_returns_501_not_implemented() {
+  let (ctx, server) = start_no_comp().await;
+  get_sync(&server, &ctx, "/trailers-v10", |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let body = Box::pin(stream::iter([Ok::<_, ServerError>(Bytes::from_static(b"data"))]));
+    res.status(200).stream_with_trailers(body, slot);
+    Ok(())
+  });
+
+  let req = format!("GET /trailers-v10 HTTP/1.0\r\nHost: 127.0.0.1:{}\r\n\r\n", server.port());
+  let (head, body) = read_raw_response_eof(&server, req.as_bytes()).await;
+  assert!(head.starts_with("HTTP/1.1 501 Not Implemented\r\n") || head.starts_with("HTTP/1.0 501 Not Implemented\r\n"), "expected 501 Not Implemented for HTTP/1.0 trailers, got: {head:?}");
+  assert!(!head.to_ascii_lowercase().contains("transfer-encoding: chunked"), "501 response must not be chunked: {head:?}");
+  assert_eq!(body, b"streaming response trailers require HTTP/1.1");
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn live_http2_stream_with_trailers_returns_501_not_implemented() {
+  let (ctx, server, cert_pem) = start_h2_server(|cfg| cfg.compression = CompressionConfig::disabled()).await;
+  get_sync(&server, &ctx, "/trailers-h2", |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let body = Box::pin(stream::iter([Ok::<_, ServerError>(Bytes::from_static(b"data"))]));
+    res.status(200).stream_with_trailers(body, slot);
+    Ok(())
+  });
+
+  let url = format!("https://127.0.0.1:{}/trailers-h2", server.port());
+  let (status, body) = run_h2_client(cert_pem, move |client| async move {
+    let resp = client.get(&url).send().await.expect("send h2 request");
+    let status = resp.status().as_u16();
+    let body = resp.body().await.expect("read h2 body").to_vec();
+    (status, body)
+  })
+  .await;
+  assert_eq!(status, 501, "expected 501 Not Implemented for HTTP/2 trailers");
+  assert_eq!(body, b"streaming response trailers require HTTP/1.1");
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn live_http11_normal_stream_without_trailers_remains_unaffected() {
+  let (ctx, server) = start_no_comp().await;
+  get_sync(&server, &ctx, "/plain-stream", |_, res| {
+    let body = Box::pin(stream::iter([Ok::<_, ServerError>(Bytes::from_static(b"part1-")), Ok::<_, ServerError>(Bytes::from_static(b"part2"))]));
+    res.status(200).stream(body);
+    Ok(())
+  });
+
+  let req = format!("GET /plain-stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port());
+  let (head, body) = read_raw_response_eof(&server, req.as_bytes()).await;
+  assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected status line: {head:?}");
+  assert!(head.to_ascii_lowercase().contains("transfer-encoding: chunked"), "expected chunked header: {head:?}");
+  assert!(body.ends_with(b"0\r\n\r\n"), "expected standard chunked terminator: {:?}", String::from_utf8_lossy(&body));
+  let wire_str = String::from_utf8_lossy(&body);
+  assert!(wire_str.contains("part1-") && wire_str.contains("part2"), "missing body chunks: {wire_str:?}");
+  dispose(&ctx).await;
+}
