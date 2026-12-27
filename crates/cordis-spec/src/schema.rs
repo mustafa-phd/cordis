@@ -132,6 +132,12 @@ pub enum SchemaType {
     #[serde(with = "guarded")]
     root: Box<SchemaType>,
   },
+  PropertyNames {
+    #[serde(with = "guarded")]
+    inner: Box<SchemaType>,
+    #[serde(with = "guarded")]
+    names: Box<SchemaType>,
+  },
 }
 impl Serialize for SchemaType {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -180,7 +186,11 @@ impl Serialize for Field {
 }
 macro_rules! schema_mutators {
   ($($m:ident($ty:ty) => $($pat:ident)|+ { $field:ident };)+) => {
-    $(pub fn $m(mut self, val: $ty) -> Self { match &mut self { $(Self::$pat { $field, .. })|+ => *$field = Some(val), _ => {} } self })+
+    $(pub fn $m(mut self, val: $ty) -> Self {
+      let target = if let Self::PropertyNames { inner, .. } = &mut self { &mut **inner } else { &mut self };
+      match target { $(Self::$pat { $field, .. })|+ => *$field = Some(val), _ => {} }
+      self
+    })+
   };
 }
 fn merge_dep_reqs(map: &mut BTreeMap<String, Vec<String>>, trigger: String, reqs: impl IntoIterator<Item = String>) {
@@ -232,6 +242,7 @@ pub struct ObjectBuilder {
   min_properties: Option<usize>,
   max_properties: Option<usize>,
   dependent_required: BTreeMap<String, Vec<String>>,
+  property_names: Option<Box<SchemaType>>,
   last: Option<String>,
 }
 impl ObjectBuilder {
@@ -256,6 +267,7 @@ impl ObjectBuilder {
     catchall(schema: SchemaType) => additional = ObjectAdditional::Schema(Box::new(schema));
     min_properties(min: usize) => min_properties = Some(min);
     max_properties(max: usize) => max_properties = Some(max);
+    property_names(schema: SchemaType) => property_names = Some(Box::new(schema));
   }
   pub fn required_field(self, name: &str, schema: SchemaType) -> Self {
     self.field(name, schema, true)
@@ -271,7 +283,9 @@ impl ObjectBuilder {
     self
   }
   pub fn build(self) -> SchemaType {
-    SchemaType::Object { fields: self.fields, additional: self.additional, min_properties: self.min_properties, max_properties: self.max_properties, dependent_required: self.dependent_required }
+    let obj =
+      SchemaType::Object { fields: self.fields, additional: self.additional, min_properties: self.min_properties, max_properties: self.max_properties, dependent_required: self.dependent_required };
+    if let Some(names) = self.property_names { SchemaType::PropertyNames { inner: Box::new(obj), names } } else { obj }
   }
 }
 impl SchemaType {
@@ -309,7 +323,7 @@ impl SchemaType {
     Self::Map { values: Box::new(values), min_properties: None, max_properties: None }
   }
   pub fn object() -> ObjectBuilder {
-    ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new(), last: None }
+    ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new(), property_names: None, last: None }
   }
   pub fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder {
     TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, min_items: None, max_items: None, unique_items: false }
@@ -367,20 +381,38 @@ impl SchemaType {
     min_properties(usize) => Object | Map { min_properties };
     max_properties(usize) => Object | Map { max_properties };
   }
+  pub fn property_names(self, schema: SchemaType) -> Self {
+    match self {
+      Self::Object { .. } | Self::Map { .. } => Self::PropertyNames { inner: Box::new(self), names: Box::new(schema) },
+      Self::PropertyNames { inner, .. } => Self::PropertyNames { inner, names: Box::new(schema) },
+      other => other,
+    }
+  }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
-    if let Self::Object { fields, .. } = &mut self {
+    let target = if let Self::PropertyNames { inner, .. } = &mut self { &mut **inner } else { &mut self };
+    if let Self::Object { fields, .. } = target {
       fields.extend(extra.into_iter().map(|(k, f)| (k.into(), f)));
     }
     self
   }
-  pub fn merge(mut self, other: Self) -> Self {
-    let Self::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d } = &mut self else { return self };
-    if let Self::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd } = other {
+  pub fn merge(self, other: Self) -> Self {
+    let (lhs_pn, mut lhs) = match self {
+      Self::PropertyNames { inner, names } => (Some(names), *inner),
+      s => (None, s),
+    };
+    let Self::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d } = &mut lhs else {
+      return if let Some(names) = lhs_pn { Self::PropertyNames { inner: Box::new(lhs), names } } else { lhs };
+    };
+    let (rhs_pn, rhs) = match other {
+      Self::PropertyNames { inner, names } => (Some(names), *inner),
+      s => (None, s),
+    };
+    if let Self::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd } = rhs {
       f.extend(rf);
       (*a, *mn, *mx) = (ra, rmn.or(*mn), rmx.or(*mx));
       rd.into_iter().for_each(|(k, r)| merge_dep_reqs(d, k, r));
     }
-    self
+    if let Some(names) = rhs_pn.or(lhs_pn) { Self::PropertyNames { inner: Box::new(lhs), names } } else { lhs }
   }
   pub fn pick(self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
     self.filter_fields(keys, true)
@@ -389,7 +421,8 @@ impl SchemaType {
     self.filter_fields(keys, false)
   }
   fn filter_fields(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>, keep: bool) -> Self {
-    if let Self::Object { fields, dependent_required, .. } = &mut self {
+    let target = if let Self::PropertyNames { inner, .. } = &mut self { &mut **inner } else { &mut self };
+    if let Self::Object { fields, dependent_required, .. } = target {
       let owned: Vec<_> = keys.into_iter().collect();
       let set: HashSet<&str> = owned.iter().map(AsRef::as_ref).collect();
       fields.retain(|k, _| set.contains(k.as_str()) == keep);
@@ -398,7 +431,8 @@ impl SchemaType {
     self
   }
   fn set_required(mut self, req: bool) -> Self {
-    if let Self::Object { fields, .. } = &mut self {
+    let target = if let Self::PropertyNames { inner, .. } = &mut self { &mut **inner } else { &mut self };
+    if let Self::Object { fields, .. } = target {
       fields.values_mut().for_each(|f| f.required = req);
     }
     self
@@ -420,6 +454,7 @@ impl SchemaType {
       Self::Conditional { .. } => "conditional",
       Self::Ref(_) => "ref",
       Self::Defs { .. } => "defs",
+      Self::PropertyNames { inner, .. } => inner.name(),
     }
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
@@ -462,7 +497,16 @@ impl SchemaType {
     let il = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
     let extra = |o: Option<Option<&'a SchemaType>>, em: &mut JsonSchemaEmitter<'a>| o.map(|s| s.map_or(V::Bool(false), |s| em.node(s, depth + 1)));
     let ty = match self {
-      Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } | Self::Const(_) | Self::Enum(_) | Self::Conditional { .. } | Self::Ref(_) | Self::Defs { .. } => None,
+      Self::Union { .. }
+      | Self::OneOf { .. }
+      | Self::AllOf { .. }
+      | Self::Optional { .. }
+      | Self::Const(_)
+      | Self::Enum(_)
+      | Self::Conditional { .. }
+      | Self::Ref(_)
+      | Self::Defs { .. }
+      | Self::PropertyNames { .. } => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
       Self::Map { .. } => Some("object"),
       _ => Some(self.name()),
@@ -530,6 +574,13 @@ impl SchemaType {
         }
         root.write_json_schema(depth + 1, em, out);
         _ = em.1.as_mut().map(|(_, _, sc)| undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { sc.insert(k, p) } else { sc.remove(k) }));
+      }
+      Self::PropertyNames { inner, names } => {
+        let inner_d = if matches!(&**inner, Self::Object { .. } | Self::Map { .. }) { depth } else { depth + 1 };
+        if inner_d < MAX_SCHEMA_DEPTH {
+          inner.write_json_schema(inner_d, em, out);
+        }
+        out.push(("propertyNames".into(), em.node(names, depth + 1)));
       }
       Self::Boolean | Self::String { .. } | Self::Defs { .. } => {}
     }

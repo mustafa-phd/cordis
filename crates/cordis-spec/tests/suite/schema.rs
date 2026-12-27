@@ -1989,3 +1989,129 @@ fn json_schema_hoists_nested_and_shadowed_defs_with_lexical_refs() {
   assert_eq!(rfc_js.get("properties").unwrap().get("outer").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/ns~1type~0v1")));
   assert_eq!(rfc_js.get("properties").unwrap().get("inner").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/ns~1type~0v1__1")));
 }
+
+#[test]
+fn tagged_union_enforces_discriminator_length_and_format_constraints() {
+  // 1. Two-field tagged union with min_len violated by discriminator literal
+  let bad_min = SchemaType::union([
+    SchemaType::object().required_field("kind", SchemaType::String { min_len: Some(4), max_len: None, one_of: Some(vec!["a".into()]), format: None }).required_field("val", s_int()).build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["ok"])).required_field("val", s_str()).optional_field("flag", SchemaType::boolean()).with_default(cfg_val!(true)).build(),
+  ]);
+  assert_compiled_parity(&bad_min, &[cfg_val!({ "kind" => "a", "val" => 1 }), cfg_val!({ "kind" => "ok", "val" => "hi" })]);
+  assert!(bad_min.validate(&cfg_val!({ "kind" => "a", "val" => 1 })).is_err());
+  assert!(bad_min.resolve(&cfg_val!({ "kind" => "a", "val" => 1 })).is_err());
+  assert_eq!(bad_min.resolve(&cfg_val!({ "kind" => "ok", "val" => "hi" })).unwrap().get("flag"), Some(&cfg_val!(true)));
+
+  // 2. Two-field tagged union with max_len violated by discriminator literal (no defaults anywhere)
+  let bad_max = SchemaType::union([
+    SchemaType::object().required_field("kind", SchemaType::String { min_len: None, max_len: Some(2), one_of: Some(vec!["long_tag".into()]), format: None }).required_field("val", s_int()).build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["b"])).required_field("val", s_str()).build(),
+  ]);
+  assert_compiled_parity(&bad_max, &[cfg_val!({ "kind" => "long_tag", "val" => 7 }), cfg_val!({ "kind" => "b", "val" => "x" })]);
+  assert!(bad_max.validate(&cfg_val!({ "kind" => "long_tag", "val" => 7 })).is_err());
+  assert!(bad_max.resolve(&cfg_val!({ "kind" => "long_tag", "val" => 7 })).is_err());
+  assert!(bad_max.validate(&cfg_val!({ "kind" => "b", "val" => "x" })).is_ok());
+
+  // 3. Two-field tagged union & oneOf with format constraint violated by discriminator literal
+  let bad_fmt_variants = vec![
+    SchemaType::object()
+      .required_field("kind", SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["not-an-email".into()]), format: Some(StringFormat::Email) })
+      .required_field("val", s_int())
+      .build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["other"])).required_field("val", s_str()).build(),
+  ];
+  for s in [SchemaType::union(bad_fmt_variants.clone()), SchemaType::OneOf { variants: bad_fmt_variants }] {
+    let invalid = cfg_val!({ "kind" => "not-an-email", "val" => 42 });
+    let valid = cfg_val!({ "kind" => "other", "val" => "ok" });
+    assert_compiled_parity(&s, &[invalid.clone(), valid.clone()]);
+    assert!(s.validate(&invalid).is_err());
+    assert!(s.resolve(&invalid).is_err());
+    assert!(s.validate(&valid).is_ok());
+  }
+
+  // 4. Valid constrained discriminator (satisfies min_len, max_len, and format) + plain tagged union fast path
+  let good_constrained = SchemaType::union([
+    SchemaType::object()
+      .required_field("kind", SchemaType::String { min_len: Some(5), max_len: Some(32), one_of: Some(vec!["a@b.com".into()]), format: Some(StringFormat::Email) })
+      .required_field("val", s_int())
+      .build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["plain"])).required_field("val", s_str()).build(),
+  ]);
+  assert_compiled_parity(&good_constrained, &[cfg_val!({ "kind" => "a@b.com", "val" => 1 }), cfg_val!({ "kind" => "plain", "val" => "hi" }), cfg_val!({ "kind" => "a@b.com", "val" => "wrong" })]);
+  assert!(good_constrained.validate(&cfg_val!({ "kind" => "a@b.com", "val" => 1 })).is_ok());
+  assert!(good_constrained.validate(&cfg_val!({ "kind" => "plain", "val" => "hi" })).is_ok());
+  assert!(good_constrained.validate(&cfg_val!({ "kind" => "a@b.com", "val" => "wrong" })).is_err());
+
+  // 5. Large (>8 variants) plain tagged union fast path
+  let big_union = SchemaType::union(tagged_variants(12, "type", |i| format!("v{i}"), |b, _| b.required_field("n", s_int())));
+  assert_compiled_parity(&big_union, &[cfg_val!({ "type" => "v0", "n" => 1 }), cfg_val!({ "type" => "v11", "n" => 2 }), cfg_val!({ "type" => "v11", "n" => "bad" })]);
+  assert!(big_union.validate(&cfg_val!({ "type" => "v11", "n" => 2 })).is_ok());
+  assert!(big_union.validate(&cfg_val!({ "type" => "v11", "n" => "bad" })).is_err());
+}
+
+#[test]
+fn property_names_validation_resolution_composition_and_json_schema() {
+  // 1. Map with length-constrained keys (including UTF-8 char length)
+  let len_map = SchemaType::map(s_int()).property_names(SchemaType::String { min_len: Some(2), max_len: Some(5), one_of: None, format: None });
+  let map_cases = [cfg_val!({}), cfg_val!({ "ab" => 1, "héllo" => 2 }), cfg_val!({ "x" => 1 }), cfg_val!({ "toolong" => 1 }), cfg_val!({ "ab" => "not_int" })];
+  assert_compiled_parity(&len_map, &map_cases);
+  assert!(len_map.validate(&cfg_val!({ "ab" => 1, "héllo" => 2 })).is_ok());
+  assert_err_path_contains(len_map.validate(&cfg_val!({ "x" => 1 })), "$", "invalid property name \"x\"");
+  assert_err_path_contains(len_map.validate(&cfg_val!({ "toolong" => 1 })), "$", "longer than 5 chars");
+  assert_postcard_rt(&len_map);
+
+  // 2. Map with format-constrained keys (hostname) & min/max_properties chained after property_names
+  let host_map = SchemaType::map(s_str()).property_names(SchemaType::string_format(StringFormat::Hostname)).min_properties(1).max_properties(2);
+  let host_cases = [cfg_val!({ "api.example.com" => "ok" }), cfg_val!({ "bad host!" => "no" }), cfg_val!({}), cfg_val!({ "a.com" => "1", "b.com" => "2", "c.com" => "3" })];
+  assert_compiled_parity(&host_map, &host_cases);
+  assert!(host_map.validate(&cfg_val!({ "api.example.com" => "ok" })).is_ok());
+  assert_err_contains(host_map.validate(&cfg_val!({ "bad host!" => "no" })), "invalid property name \"bad host!\"");
+  assert_err_contains(host_map.validate(&cfg_val!({})), "fewer than 1 properties");
+  assert_err_contains(host_map.validate(&cfg_val!({ "a.com" => "1", "b.com" => "2", "c.com" => "3" })), "more than 2 properties");
+
+  // 3. ObjectBuilder::property_names with one_of and defaults (both valid and invalid default key)
+  let obj_pn =
+    SchemaType::object().required_field("env", s_str()).field_with_default("tier", s_str(), cfg_val!("prod")).lenient().property_names(SchemaType::one_of(["env", "tier", "region"])).build();
+  let obj_cases = [cfg_val!({ "env" => "us" }), cfg_val!({ "env" => "us", "region" => "east" }), cfg_val!({ "env" => "us", "bad" => "x" })];
+  assert_compiled_parity(&obj_pn, &obj_cases);
+  let resolved = obj_pn.resolve(&cfg_val!({ "env" => "us" })).unwrap();
+  assert_eq!(resolved.get("tier"), Some(&cfg_val!("prod")));
+  assert_err_path_contains(obj_pn.validate(&cfg_val!({ "env" => "us", "bad" => "x" })), "$", "invalid property name \"bad\"");
+  assert_postcard_rt(&obj_pn);
+
+  // Default-injected key violating propertyNames must fail during resolve()
+  let bad_def_key = SchemaType::object().field_with_default("x", s_int(), cfg_val!(1)).property_names(SchemaType::String { min_len: Some(3), max_len: None, one_of: None, format: None }).build();
+  assert!(bad_def_key.validate(&cfg_val!({})).is_ok());
+  assert_err_contains(bad_def_key.resolve(&cfg_val!({})), "invalid property name \"x\"");
+
+  // 4. Nested object path + non-string/union key schema + composition helpers (partial, extend, merge)
+  let nested =
+    SchemaType::object().required_field("cfg", SchemaType::map(s_int()).property_names(SchemaType::union([SchemaType::one_of(["a"]), SchemaType::string_format(StringFormat::Email)]))).build();
+  assert_compiled_parity(&nested, &[cfg_val!({ "cfg" => { "a" => 1, "u@example.com" => 2 } }), cfg_val!({ "cfg" => { "bad" => 1 } })]);
+  assert!(nested.validate(&cfg_val!({ "cfg" => { "a" => 1, "u@example.com" => 2 } })).is_ok());
+  assert_err_path_contains(nested.validate(&cfg_val!({ "cfg" => { "bad" => 1 } })), "$.cfg", "invalid property name \"bad\"");
+
+  let composed = obj_pn.clone().partial().extend([("region", Field::new(s_str(), false))]);
+  assert!(composed.validate(&cfg_val!({})).is_ok());
+  assert!(composed.validate(&cfg_val!({ "bad" => "x" })).is_err());
+  let merged = SchemaType::object().required_field("a", s_int()).build().merge(SchemaType::object().optional_field("b", s_int()).lenient().property_names(SchemaType::one_of(["a", "b"])).build());
+  assert!(merged.validate(&cfg_val!({ "a" => 1, "b" => 2 })).is_ok());
+  assert!(merged.validate(&cfg_val!({ "a" => 1, "c" => 3 })).is_err());
+
+  // 5. JSON Schema 2020-12 export emits "propertyNames" inline on both Object and Map, and omits when unset
+  let obj_js = obj_pn.to_json_schema(Some("ObjPN"), None);
+  assert_eq!(obj_js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
+  assert_eq!(obj_js.get("type"), Some(&cfg_val!("object")));
+  assert!(obj_js.get("properties").is_some());
+  assert_eq!(obj_js.get("propertyNames").and_then(|p| p.get("enum")), Some(&cfg_val!(["env", "tier", "region"])));
+
+  let map_js = host_map.to_json_schema(None, None);
+  assert_eq!(map_js.get("type"), Some(&cfg_val!("object")));
+  assert_eq!(map_js.get("additionalProperties").and_then(|a| a.get("type")), Some(&cfg_val!("string")));
+  assert_eq!(map_js.get("propertyNames").and_then(|p| p.get("format")), Some(&cfg_val!("hostname")));
+  assert_eq!(map_js.get("minProperties"), Some(&cfg_val!(1)));
+  assert_eq!(map_js.get("maxProperties"), Some(&cfg_val!(2)));
+
+  let plain_js = SchemaType::map(s_int()).to_json_schema(None, None);
+  assert_eq!(plain_js.get("propertyNames"), None);
+}
