@@ -1,9 +1,6 @@
 use crate::{ServerError, ServerTlsConfig};
-use ntex::tls::{
-  TlsVersion,
-  server::{ClientAuth, TlsServerConfig},
-  x509::{Certificate, Identity},
-};
+use ntex::tls::server::{ClientAuth, TlsServerConfig};
+use ntex::tls::x509::{Certificate, Identity};
 use std::sync::Arc;
 
 pub fn build_ntex_tls_server_config(cfg: &ServerTlsConfig) -> Result<TlsServerConfig, ServerError> {
@@ -18,10 +15,8 @@ pub fn build_ntex_tls_server_config(cfg: &ServerTlsConfig) -> Result<TlsServerCo
     _ => return Err(ServerError::internal("TLS requires PEM or DER cert/key")),
   };
   let alpn = if cfg.alpn_protocols.is_empty() { vec![b"h2".to_vec(), b"http/1.1".to_vec()] } else { cfg.alpn_protocols.clone() };
-  let mut tc = TlsServerConfig::new(id).rustls_provider(prov).alpn(alpn);
-  if cfg.require_pq_kex {
-    tc = tc.min_version(TlsVersion::Tls13);
-  }
+  let tc = TlsServerConfig::new(id).rustls_provider(prov).alpn(alpn);
+  let tc = if cfg.require_pq_kex { tc.min_version(ntex::tls::TlsVersion::Tls13) } else { tc };
   let mut cas = Vec::new();
   for pem in &cfg.client_ca_pem {
     for cert in cordis_http::parse_pem_certs(pem).map_err(|e| err(&e))? {

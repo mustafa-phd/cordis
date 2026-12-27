@@ -9,20 +9,16 @@ use futures_util::StreamExt;
 use serde::Serialize;
 #[cfg(feature = "json")]
 use serde::de::DeserializeOwned;
-use std::{
-  borrow::Cow,
-  sync::{Arc, Mutex},
-};
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 type StaticCt = ntex::http::header::HeaderValue;
 #[cfg(target_arch = "wasm32")]
 type StaticCt = &'static str;
-#[cfg(not(target_arch = "wasm32"))]
 const fn static_ct(s: &'static str) -> StaticCt {
-  ntex::http::header::HeaderValue::from_static(s)
-}
-#[cfg(target_arch = "wasm32")]
-const fn static_ct(s: &'static str) -> StaticCt {
+  #[cfg(not(target_arch = "wasm32"))]
+  return ntex::http::header::HeaderValue::from_static(s);
+  #[cfg(target_arch = "wasm32")]
   s
 }
 const CT_TEXT_PLAIN: StaticCt = static_ct("text/plain; charset=utf-8");
@@ -32,13 +28,9 @@ const CT_JSON: StaticCt = static_ct("application/json");
 const CT_POSTCARD: StaticCt = static_ct(crate::protocol::POSTCARD_CONTENT_TYPE);
 fn set_static_ct(h: &mut Headers, ct: StaticCt, overwrite: bool) {
   #[cfg(not(target_arch = "wasm32"))]
-  if overwrite || !h.contains_ntex(&ntex::http::header::CONTENT_TYPE) {
-    h.set_ntex_header(ntex::http::header::CONTENT_TYPE, ct);
-  }
+  (overwrite || !h.contains_ntex(&ntex::http::header::CONTENT_TYPE)).then(|| h.set_ntex_header(ntex::http::header::CONTENT_TYPE, ct));
   #[cfg(target_arch = "wasm32")]
-  if overwrite || !h.has("content-type") {
-    h.set_str("content-type", ct);
-  }
+  (overwrite || !h.has("content-type")).then(|| h.set_str("content-type", ct));
 }
 pub(crate) fn sanitize_status_text(raw: String) -> Option<String> {
   let val = match cordis_http::sanitize_header_value(&raw) {
@@ -54,17 +46,35 @@ pub enum FinalizedBody {
   Stream { stream: Mutex<BoxByteStream>, content_length: Option<u64> },
 }
 impl FinalizedBody {
-  def_fns! {
-    fn from_bytes(b: Bytes) -> Self { if b.is_empty() { Self::Empty } else { Self::Bytes(b) } }
-    pub fn as_bytes(&self) -> Option<&[u8]> { match self { Self::Empty | Self::Head { .. } => Some(&[]), Self::Bytes(b) => Some(b.as_ref()), Self::Stream { .. } => None } }
+  fn from_bytes(b: Bytes) -> Self {
+    if b.is_empty() { Self::Empty } else { Self::Bytes(b) }
   }
-  def_async! {
-    pub async fn into_bytes(self) -> Res<Bytes> { self.into_bytes_with_limit(BodyLimit::default()).await }
-    pub async fn into_text(self) -> Res<String> { self.into_text_with_limit(BodyLimit::default()).await }
-    pub async fn into_text_with_limit(self, limit: BodyLimit) -> Res<String> { String::from_utf8(self.into_bytes_with_limit(limit).await?.to_vec()).map_err(|e| ServerError::internal(format!("invalid UTF-8 response body: {e}"))) }
-    #[cfg(feature = "json")] pub async fn into_json[T: DeserializeOwned](self) -> Res<T> { self.into_json_with_limit(BodyLimit::default()).await }
-    #[cfg(feature = "json")] pub async fn into_json_with_limit[T: DeserializeOwned](self, limit: BodyLimit) -> Res<T> { serde_json::from_slice(&self.into_bytes_with_limit(limit).await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}"))) }
+  pub fn as_bytes(&self) -> Option<&[u8]> {
+    match self {
+      Self::Empty | Self::Head { .. } => Some(&[]),
+      Self::Bytes(b) => Some(b.as_ref()),
+      Self::Stream { .. } => None,
+    }
   }
+
+  pub async fn into_bytes(self) -> Res<Bytes> {
+    self.into_bytes_with_limit(BodyLimit::default()).await
+  }
+  pub async fn into_text(self) -> Res<String> {
+    self.into_text_with_limit(BodyLimit::default()).await
+  }
+  pub async fn into_text_with_limit(self, limit: BodyLimit) -> Res<String> {
+    String::from_utf8(self.into_bytes_with_limit(limit).await?.to_vec()).map_err(|e| ServerError::internal(format!("invalid UTF-8 response body: {e}")))
+  }
+  #[cfg(feature = "json")]
+  pub async fn into_json<T: DeserializeOwned>(self) -> Res<T> {
+    self.into_json_with_limit(BodyLimit::default()).await
+  }
+  #[cfg(feature = "json")]
+  pub async fn into_json_with_limit<T: DeserializeOwned>(self, limit: BodyLimit) -> Res<T> {
+    serde_json::from_slice(&self.into_bytes_with_limit(limit).await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")))
+  }
+
   pub async fn into_bytes_with_limit(self, limit: BodyLimit) -> Res<Bytes> {
     let max = limit.as_option();
     let too_large = |m: usize| ServerError::payload_too_large(format!("response body exceeds limit of {m} bytes")).with_code("PAYLOAD_TOO_LARGE");
@@ -72,15 +82,11 @@ impl FinalizedBody {
       Self::Empty | Self::Head { .. } => Ok(Bytes::new()),
       Self::Bytes(b) => max.filter(|&m| b.len() > m).map_or(Ok(b), |m| Err(too_large(m))),
       Self::Stream { stream, content_length } => {
-        if let Some(m) = max.filter(|&m| content_length.is_some_and(|cl| cl > m as u64)) {
-          return Err(too_large(m));
-        }
+        ensure!(max.is_none_or(|m| content_length.is_none_or(|cl| cl <= m as u64)), too_large(max.unwrap()));
         let (mut s, mut out) = (cordis_core::lock::into_inner(stream), bytes::BytesMut::new());
         while let Some(chunk) = s.next().await.transpose()? {
           let total = out.len().checked_add(chunk.len()).ok_or_else(|| ServerError::payload_too_large("response body size overflow").with_code("PAYLOAD_TOO_LARGE"))?;
-          if let Some(m) = max.filter(|&m| total > m) {
-            return Err(too_large(m));
-          }
+          ensure!(max.is_none_or(|m| total <= m), too_large(max.unwrap()));
           out.extend_from_slice(&chunk);
         }
         Ok(out.freeze())
@@ -96,20 +102,34 @@ fn is_forbidden_trailer_name(name: &str) -> bool {
   ];
   (2..=19).contains(&name.len()) && FORBIDDEN.iter().any(|s| s.len() == name.len() && name.eq_ignore_ascii_case(s))
 }
-def_fns! {
-  fn is_valid_trailer_field(name: &str, value: &str) -> bool { cordis_http::is_valid_http_token(name) && cordis_http::is_valid_http_field_value(value) && !is_forbidden_trailer_name(name) }
-  fn filter_valid_trailers(mut trailers: Headers) -> Option<Headers> { if trailers.is_empty() { return None; } trailers.retain_keys(|k| cordis_http::is_valid_http_token(k) && !is_forbidden_trailer_name(k)); if trailers.iter().any(|(_, v)| !cordis_http::is_valid_http_field_value(v)) { let mut clean = Headers::new(); trailers.iter().filter(|(k, v)| is_valid_trailer_field(k, v)).for_each(|(k, v)| clean.append_str(k, v)); trailers = clean; } (!trailers.is_empty()).then_some(trailers) }
+
+fn filter_valid_trailers(mut trailers: Headers) -> Option<Headers> {
+  trailers.retain_keys(|k| cordis_http::is_valid_http_token(k) && !is_forbidden_trailer_name(k));
+  if trailers.iter().any(|(_, v)| !cordis_http::is_valid_http_field_value(v)) {
+    let mut clean = Headers::new();
+    trailers.iter().filter(|(_, v)| cordis_http::is_valid_http_field_value(v)).for_each(|(k, v)| clean.append_str(k, v));
+    trailers = clean;
+  }
+  (!trailers.is_empty()).then_some(trailers)
 }
+
 #[derive(Clone, Default)]
 pub struct ResponseTrailers {
   inner: Arc<Mutex<Option<Headers>>>,
 }
 impl ResponseTrailers {
-  def_fns! {
-    pub fn new() -> Self { Self::default() }
-    pub fn set(&self, trailers: Headers) { *lock(&self.inner) = filter_valid_trailers(trailers); }
-    pub fn get(&self) -> Option<Headers> { lock(&self.inner).clone() }
-    #[cfg(not(target_arch = "wasm32"))] pub(crate) fn with_headers[R](&self, f: impl FnOnce(Option<&Headers>) -> R) -> R { f(lock(&self.inner).as_ref()) }
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn set(&self, trailers: Headers) {
+    *lock(&self.inner) = filter_valid_trailers(trailers);
+  }
+  pub fn get(&self) -> Option<Headers> {
+    lock(&self.inner).clone()
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn with_headers<R>(&self, f: impl FnOnce(Option<&Headers>) -> R) -> R {
+    f(lock(&self.inner).as_ref())
   }
 }
 pub struct HttpResponseData {
@@ -126,15 +146,38 @@ macro_rules! fwd_body {
   };
 }
 impl HttpResponseData {
-  def_fns! {
-    #[inline] pub fn new(status: u16, body: impl Into<Bytes>) -> Self { Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false, trailers: None } }
-    pub fn trailers(&self) -> Option<Headers> { self.trailers.as_ref().and_then(ResponseTrailers::get) }
-    pub fn text(status: u16, text: impl Into<String>) -> Self { let mut r = Self::new(status, text.into().into_bytes()); set_static_ct(&mut r.headers, CT_TEXT_PLAIN, true); r }
-    #[cfg(feature = "json")] pub fn json[T: Serialize + ?Sized](status: u16, value: &T) -> Res<Self> { let mut r = Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?); set_static_ct(&mut r.headers, CT_JSON, true); Ok(r) }
-    pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self { self.headers.set_sanitized(k.as_ref(), &v.into()); self }
-    pub fn body_bytes(&self) -> Option<&[u8]> { self.body.as_bytes() }
-    #[cfg(not(target_arch = "wasm32"))] pub fn status_code(&self) -> ntex::http::StatusCode { ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR) }
-    pub(crate) fn set_status(&mut self, status: u16) { if self.status != status { self.status_text = None; } self.status = status; }
+  #[inline]
+  pub fn new(status: u16, body: impl Into<Bytes>) -> Self {
+    Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false, trailers: None }
+  }
+  pub fn trailers(&self) -> Option<Headers> {
+    self.trailers.as_ref().and_then(ResponseTrailers::get)
+  }
+  pub fn text(status: u16, text: impl Into<String>) -> Self {
+    let mut r = Self::new(status, text.into().into_bytes());
+    set_static_ct(&mut r.headers, CT_TEXT_PLAIN, true);
+    r
+  }
+  #[cfg(feature = "json")]
+  pub fn json<T: Serialize + ?Sized>(status: u16, value: &T) -> Res<Self> {
+    let mut r = Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?);
+    set_static_ct(&mut r.headers, CT_JSON, true);
+    Ok(r)
+  }
+  pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
+    self.headers.set_sanitized(k.as_ref(), &v.into());
+    self
+  }
+  pub fn body_bytes(&self) -> Option<&[u8]> {
+    self.body.as_bytes()
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn status_code(&self) -> ntex::http::StatusCode {
+    ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR)
+  }
+  pub(crate) fn set_status(&mut self, status: u16) {
+    (self.status != status).then(|| self.status_text = None);
+    self.status = status;
   }
   fwd_body!(
     bytes() -> Bytes => into_bytes;
@@ -166,10 +209,25 @@ struct ResponseInner {
   native: Option<NativeBody>,
 }
 impl ResponseInner {
-  def_fns! {
-    #[inline] fn set_vec(&mut self, b: Vec<u8>) { #[cfg(not(target_arch = "wasm32"))] { (self.data.body, self.native) = (FinalizedBody::Empty, (!b.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from(b)))); } #[cfg(target_arch = "wasm32")] { self.data.body = FinalizedBody::from_bytes(Bytes::from(b)); } (self.data.trailers, self.finalized) = (None, true); }
-    #[cfg(not(target_arch = "wasm32"))] #[inline] fn set_native(&mut self, nb: Option<NativeBody>) { (self.data.body, self.data.trailers, self.native, self.finalized) = (FinalizedBody::Empty, None, nb, true); }
-    #[inline] fn take_data(&mut self) -> HttpResponseData { self.finalized = true; let st = self.data.status; std::mem::replace(&mut self.data, HttpResponseData::new(st, Bytes::new())) }
+  fn set_vec(&mut self, b: Vec<u8>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      (self.data.body, self.native) = (FinalizedBody::Empty, (!b.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from(b))));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.data.body = FinalizedBody::from_bytes(Bytes::from(b));
+    }
+    (self.data.trailers, self.finalized) = (None, true);
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn set_native(&mut self, nb: Option<NativeBody>) {
+    (self.data.body, self.data.trailers, self.native, self.finalized) = (FinalizedBody::Empty, None, nb, true);
+  }
+  fn take_data(&mut self) -> HttpResponseData {
+    self.finalized = true;
+    let st = self.data.status;
+    std::mem::replace(&mut self.data, HttpResponseData::new(st, Bytes::new()))
   }
 }
 #[derive(Clone)]
@@ -180,6 +238,10 @@ impl Default for Response {
   fn default() -> Self {
     Self::new()
   }
+}
+macro_rules! redirect_ctors {
+  (res: $($fn:ident => $st:literal),*) => { $(pub fn $fn(&self, location: impl AsRef<str>) -> Res<&Self> { self.redirect_with_status($st, location) })* };
+  ($($fn:ident => $st:literal),*) => { $(pub fn $fn(location: impl Into<String>) -> Self { Self::with_status($st, location) })* };
 }
 impl Response {
   #[inline]
@@ -193,39 +255,99 @@ impl Response {
       })),
     }
   }
-  def_fns! {
-    pub fn status(&self, s: u16) -> &Self { lock(&self.inner).data.set_status(s); self }
-    pub fn status_code(&self) -> u16 { lock(&self.inner).data.status }
-    pub fn status_text(&self) -> String { let g = lock(&self.inner); g.data.status_text.as_deref().unwrap_or_else(|| crate::protocol::default_status_message(g.data.status)).to_owned() }
-    pub fn set_status_text(&self, text: impl Into<String>) -> &Self { lock(&self.inner).data.status_text = sanitize_status_text(text.into()); self }
-    pub fn header(&self, name: impl AsRef<str>) -> Option<String> { lock(&self.inner).data.headers.get_joined(name.as_ref()).map(Cow::into_owned) }
-    pub fn has_header(&self, name: impl AsRef<str>) -> bool { lock(&self.inner).data.headers.has(name.as_ref()) }
-    pub fn remove_header(&self, name: impl AsRef<str>) -> &Self { lock(&self.inner).data.headers.delete(name.as_ref()); self }
-    pub fn set_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self { lock(&self.inner).data.headers.set_sanitized(n.as_ref(), &v.into()); self }
-    pub fn append_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self { lock(&self.inner).data.headers.append_sanitized(n.as_ref(), &v.into()); self }
-    pub fn with_headers(&self, f: impl FnOnce(&mut Headers)) -> &Self { f(&mut lock(&self.inner).data.headers); self }
-    #[inline] pub fn is_finalized(&self) -> bool { lock(&self.inner).finalized }
-    fn finish(&self, body: FinalizedBody) -> &Self { self.with_data(|d, fin| (d.body, d.trailers, *fin) = (body, None, true)) }
-    #[inline] fn finish_with_ct(&self, ct: StaticCt, overwrite_ct: bool, b: Vec<u8>) -> &Self { let mut g = lock(&self.inner); set_static_ct(&mut g.data.headers, ct, overwrite_ct); g.set_vec(b); self }
-    pub(crate) fn finish_empty(&self, status: u16, f: impl FnOnce(&mut Headers)) -> &Self { self.with_data(|d, fin| { d.set_status(status); f(&mut d.headers); (d.body, d.trailers, *fin) = (FinalizedBody::Empty, None, true); }) }
-    #[cfg(not(target_arch = "wasm32"))] pub(crate) fn finish_native_with(&self, f: impl FnOnce(&mut HttpResponseData), nb: Option<NativeBody>) -> &Self { let mut g = lock(&self.inner); f(&mut g.data); g.set_native(nb); self }
-    pub fn bytes(&self, d: impl Into<Bytes>) -> &Self { self.finish(FinalizedBody::from_bytes(d.into())) }
-    #[cfg(not(target_arch = "wasm32"))] pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self { let d = d.into(); lock(&self.inner).set_native((!d.is_empty()).then_some(NativeBody::Bytes(d))); self }
-    #[cfg(not(target_arch = "wasm32"))] pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self { lock(&self.inner).set_native(Some(NativeBody::Stream(s))); self }
-    #[inline] pub fn text(&self, text: impl Into<String>) -> &Self { self.finish_with_ct(CT_TEXT_PLAIN, false, text.into().into_bytes()) }
-    pub fn html(&self, html: impl Into<String>) -> &Self { self.finish_with_ct(CT_TEXT_HTML, false, html.into().into_bytes()) }
-    pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> { Ok(self.finish_with_ct(CT_POSTCARD, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?)) }
-    pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> { Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, value, options)?)) }
-    pub fn set_signed_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions, ring: &http::cookie::CookieKeyRing) -> Res<&Self> { self.set_cookie(name, &http::cookie::sign_cookie_value(name, value, ring), options) }
-    pub fn clear_cookie(&self, name: &str, options: &http::cookie::CookieOptions) -> Res<&Self> { self.set_cookie(name, "", &http::cookie::CookieOptions { max_age: Some(0), expires: Some(0), ..options.clone() }) }
-    pub fn no_content(&self) -> &Self { self.finish_empty(204, |h| ["content-type", "content-length"].into_iter().for_each(|k| h.delete(k))) }
-    pub fn redirect(&self, location: impl AsRef<str>) -> Res<&Self> { self.redirect_with_status(303, location) }
-    pub fn redirect_temporary(&self, location: impl AsRef<str>) -> Res<&Self> { self.redirect_with_status(307, location) }
-    pub fn redirect_permanent(&self, location: impl AsRef<str>) -> Res<&Self> { self.redirect_with_status(308, location) }
-    pub fn stream(&self, s: BoxByteStream) -> &Self { self.finish(FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }) }
-    pub fn stream_with_trailers(&self, s: BoxByteStream, trailers: ResponseTrailers) -> &Self { self.with_data(|d, fin| (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, Some(trailers), true)) }
-    pub fn send(&self, value: impl IntoResponse) -> Res<&Self> { value.into_response(self)?; Ok(self) }
+
+  pub fn status(&self, s: u16) -> &Self {
+    lock(&self.inner).data.set_status(s);
+    self
   }
+  pub fn status_code(&self) -> u16 {
+    lock(&self.inner).data.status
+  }
+  pub fn status_text(&self) -> String {
+    let g = lock(&self.inner);
+    g.data.status_text.as_deref().unwrap_or_else(|| crate::protocol::default_status_message(g.data.status)).to_owned()
+  }
+  pub fn set_status_text(&self, text: impl Into<String>) -> &Self {
+    lock(&self.inner).data.status_text = sanitize_status_text(text.into());
+    self
+  }
+  pub fn header(&self, name: impl AsRef<str>) -> Option<String> {
+    lock(&self.inner).data.headers.get_joined(name.as_ref()).map(Cow::into_owned)
+  }
+  pub fn has_header(&self, name: impl AsRef<str>) -> bool {
+    lock(&self.inner).data.headers.has(name.as_ref())
+  }
+  pub fn remove_header(&self, name: impl AsRef<str>) -> &Self {
+    lock(&self.inner).data.headers.delete(name.as_ref());
+    self
+  }
+  pub fn set_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self {
+    lock(&self.inner).data.headers.set_sanitized(n.as_ref(), &v.into());
+    self
+  }
+  pub fn append_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self {
+    lock(&self.inner).data.headers.append_sanitized(n.as_ref(), &v.into());
+    self
+  }
+  pub fn with_headers(&self, f: impl FnOnce(&mut Headers)) -> &Self {
+    f(&mut lock(&self.inner).data.headers);
+    self
+  }
+  #[inline]
+  pub fn is_finalized(&self) -> bool {
+    lock(&self.inner).finalized
+  }
+  #[inline]
+  fn finish_with_ct(&self, ct: StaticCt, overwrite_ct: bool, b: Vec<u8>) -> &Self {
+    let mut g = lock(&self.inner);
+    set_static_ct(&mut g.data.headers, ct, overwrite_ct);
+    g.set_vec(b);
+    self
+  }
+  pub(crate) fn finish_empty(&self, status: u16, f: impl FnOnce(&mut Headers)) -> &Self {
+    self.with_data(|d, fin| {
+      d.set_status(status);
+      f(&mut d.headers);
+      (d.body, d.trailers, *fin) = (FinalizedBody::Empty, None, true);
+    })
+  }
+  pub fn bytes(&self, d: impl Into<Bytes>) -> &Self {
+    self.with_data(|data, fin| (data.body, data.trailers, *fin) = (FinalizedBody::from_bytes(d.into()), None, true))
+  }
+  #[inline]
+  pub fn text(&self, text: impl Into<String>) -> &Self {
+    self.finish_with_ct(CT_TEXT_PLAIN, false, text.into().into_bytes())
+  }
+  pub fn html(&self, html: impl Into<String>) -> &Self {
+    self.finish_with_ct(CT_TEXT_HTML, false, html.into().into_bytes())
+  }
+  pub fn postcard<T: Serialize>(&self, value: &T) -> Res<&Self> {
+    Ok(self.finish_with_ct(CT_POSTCARD, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?))
+  }
+  pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> {
+    Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, value, options)?))
+  }
+  pub fn set_signed_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions, ring: &http::cookie::CookieKeyRing) -> Res<&Self> {
+    self.set_cookie(name, &http::cookie::sign_cookie_value(name, value, ring), options)
+  }
+  pub fn clear_cookie(&self, name: &str, options: &http::cookie::CookieOptions) -> Res<&Self> {
+    self.set_cookie(name, "", &http::cookie::CookieOptions { max_age: Some(0), expires: Some(0), ..options.clone() })
+  }
+  pub fn no_content(&self) -> &Self {
+    self.finish_empty(204, |h| ["content-type", "content-length"].into_iter().for_each(|k| h.delete(k)))
+  }
+  redirect_ctors!(res: redirect => 303, redirect_temporary => 307, redirect_permanent => 308);
+  pub fn stream(&self, s: BoxByteStream) -> &Self {
+    self.with_data(|d, fin| (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, None, true))
+  }
+  pub fn stream_with_trailers(&self, s: BoxByteStream, trailers: ResponseTrailers) -> &Self {
+    self.with_data(|d, fin| (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, Some(trailers), true))
+  }
+  pub fn send(&self, value: impl IntoResponse) -> Res<&Self> {
+    value.into_response(self)?;
+    Ok(self)
+  }
+
   fn with_data(&self, f: impl FnOnce(&mut HttpResponseData, &mut bool)) -> &Self {
     let mut g = lock(&self.inner);
     #[cfg(not(target_arch = "wasm32"))]
@@ -248,24 +370,12 @@ impl Response {
     #[cfg(target_arch = "wasm32")]
     Ok(self.finish_with_ct(CT_JSON, true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?))
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn reset_for_error(&self) {
-    const KEEP: &[&str] = &[
-      "access-control-allow-origin", "access-control-allow-credentials", "access-control-expose-headers", "access-control-allow-methods", "access-control-allow-headers", "access-control-max-age",
-      "vary",
-    ];
-    self.with_data(|d, fin| {
-      (*fin, d.status, d.status_text, d.body, d.trailers) = (false, 200, None, FinalizedBody::Empty, None);
-      if !d.headers.is_empty() {
-        d.headers.retain_keys(|k| KEEP.contains(&k));
-      }
-    });
-  }
   pub fn redirect_with_status(&self, status: u16, location: impl AsRef<str>) -> Res<&Self> {
     let loc = location.as_ref();
-    if !(300..=399).contains(&status) || loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
-      return Err(ServerError::internal(if !(300..=399).contains(&status) { "invalid redirect status" } else { "invalid redirect location" }));
-    }
+    ensure!(
+      (300..=399).contains(&status) && !loc.is_empty() && !loc.bytes().any(|b| b < 0x20 || b == 0x7f),
+      ServerError::internal(if !(300..=399).contains(&status) { "invalid redirect status" } else { "invalid redirect location" })
+    );
     Ok(self.finish_empty(status, |h| h.set_str("location", loc)))
   }
   pub(crate) fn apply_data(&self, d: HttpResponseData) {
@@ -277,7 +387,44 @@ impl Response {
       (dst.body, dst.trailers, *fin) = (d.body, d.trailers, true);
     });
   }
-  #[cfg(not(target_arch = "wasm32"))]
+  pub fn finalize(&self) -> HttpResponseData {
+    let mut g = lock(&self.inner);
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut data = g.take_data();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(nb) = g.native.take() {
+      data.body = nb.into_finalized(None);
+    }
+    data
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Response {
+  pub(crate) fn finish_native_with(&self, f: impl FnOnce(&mut HttpResponseData), nb: Option<NativeBody>) -> &Self {
+    let mut g = lock(&self.inner);
+    f(&mut g.data);
+    g.set_native(nb);
+    self
+  }
+  pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self {
+    let d = d.into();
+    lock(&self.inner).set_native((!d.is_empty()).then_some(NativeBody::Bytes(d)));
+    self
+  }
+  pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self {
+    lock(&self.inner).set_native(Some(NativeBody::Stream(s)));
+    self
+  }
+  pub(crate) fn reset_for_error(&self) {
+    const KEEP: &[&str] = &[
+      "access-control-allow-origin", "access-control-allow-credentials", "access-control-expose-headers", "access-control-allow-methods", "access-control-allow-headers", "access-control-max-age",
+      "vary",
+    ];
+    self.with_data(|d, fin| {
+      (*fin, d.status, d.status_text, d.body, d.trailers) = (false, 200, None, FinalizedBody::Empty, None);
+      (!d.headers.is_empty()).then(|| d.headers.retain_keys(|k| KEEP.contains(&k)));
+    });
+  }
   #[inline]
   pub(crate) fn into_native(self) -> (HttpResponseData, Option<NativeBody>) {
     Arc::try_unwrap(self.inner).map_or_else(
@@ -291,37 +438,49 @@ impl Response {
       },
     )
   }
-  pub fn finalize(&self) -> HttpResponseData {
-    let mut g = lock(&self.inner);
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-    let mut data = g.take_data();
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(nb) = g.native.take() {
-      data.body = nb.into_finalized(None);
-    }
-    data
-  }
 }
 #[cfg(feature = "ssr")]
 impl Response {
-  def_fns! {
-    fn apply_ssr_options_inner(d: &mut HttpResponseData, opts: &cordis_ssr::RenderOptions) { let data = std::cell::RefCell::new(d); opts.apply_response_headers(|s| data.borrow_mut().set_status(s), |k| data.borrow().headers.has(k), |k, v| data.borrow_mut().headers.set_sanitized(k, v), |k, v| data.borrow_mut().headers.append_sanitized(k, v)); }
-    pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self { let mut g = lock(&self.inner); Self::apply_ssr_options_inner(&mut g.data, opts); g.set_vec(html.into().into_bytes()); self }
-    fn resolve_ssr_nonce(opts: &mut cordis_ssr::RenderOptions) -> Res<()> { #[cfg(not(target_arch = "wasm32"))] if opts.nonce.is_none() && opts.nonce_policy == cordis_ssr::NoncePolicy::PerRequest { opts.nonce = Some(cordis_ssr::try_generate_csp_nonce().map_err(|e| ServerError::internal(format!("SSR nonce generation failed: {e}")))?); } #[cfg(target_arch = "wasm32")] let _ = opts; Ok(()) }
-    fn finish_ssr_stream(&self, opts: &cordis_ssr::RenderOptions, s: BoxByteStream) -> &Self { self.with_data(|d, fin| { Self::apply_ssr_options_inner(d, opts); (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, None, true); }) }
-    pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self { let opts = prepared.options().clone(); self.finish_ssr_stream(&opts, prepared.into_byte_stream(|e| ServerError::internal(e.to_string()))) }
+  fn apply_ssr_options_inner(d: &mut HttpResponseData, opts: &cordis_ssr::RenderOptions) {
+    let data = std::cell::RefCell::new(d);
+    opts.apply_response_headers(
+      |s| data.borrow_mut().set_status(s),
+      |k| data.borrow().headers.has(k),
+      |k, v| data.borrow_mut().headers.set_sanitized(k, v),
+      |k, v| data.borrow_mut().headers.append_sanitized(k, v),
+    );
   }
-  def_async! {
-    pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> { Self::resolve_ssr_nonce(&mut opts)?; Ok(self.set_prepared_stream(cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?)) }
+  pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self {
+    let mut g = lock(&self.inner);
+    Self::apply_ssr_options_inner(&mut g.data, opts);
+    g.set_vec(html.into().into_bytes());
+    self
+  }
+  fn resolve_ssr_nonce(#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] opts: &mut cordis_ssr::RenderOptions) -> Res<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if opts.nonce.is_none() && opts.nonce_policy == cordis_ssr::NoncePolicy::PerRequest {
+      opts.nonce = Some(cordis_ssr::try_generate_csp_nonce().map_err(|e| ServerError::internal(format!("SSR nonce generation failed: {e}")))?);
+    }
+    Ok(())
+  }
+  fn finish_ssr_stream(&self, opts: &cordis_ssr::RenderOptions, s: BoxByteStream) -> &Self {
+    self.with_data(|d, fin| {
+      Self::apply_ssr_options_inner(d, opts);
+      (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, None, true);
+    })
+  }
+  pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self {
+    let opts = prepared.options().clone();
+    self.finish_ssr_stream(&opts, prepared.into_byte_stream(|e| ServerError::internal(e.to_string())))
+  }
+  pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> {
+    Self::resolve_ssr_nonce(&mut opts)?;
+    Ok(self.set_prepared_stream(cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?))
   }
   pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> &Self {
     if let Err(e) = Self::resolve_ssr_nonce(&mut opts) {
       opts.response.seal();
-      return self.with_data(|d, fin| {
-        d.set_status(500);
-        set_static_ct(&mut d.headers, CT_TEXT_PLAIN, true);
-        (d.body, d.trailers, *fin) = (FinalizedBody::from_bytes(Bytes::from(e.to_string())), None, true);
-      });
+      return self.status(500).finish_with_ct(CT_TEXT_PLAIN, true, e.to_string().into_bytes());
     }
     let opts_ref = opts.clone();
     self.finish_ssr_stream(&opts_ref, cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string())))
@@ -345,10 +504,11 @@ pub struct Redirect {
   status: u16,
   location: String,
 }
-macro_rules! redirect_ctors { ($($fn:ident => $st:literal),*) => { $(pub fn $fn(location: impl Into<String>) -> Self { Self::with_status($st, location) })* }; }
 impl Redirect {
   redirect_ctors!(to => 303, temporary => 307, permanent => 308);
-  def_fns! { pub fn with_status(status: u16, location: impl Into<String>) -> Self { Self { status, location: location.into() } } }
+  pub fn with_status(status: u16, location: impl Into<String>) -> Self {
+    Self { status, location: location.into() }
+  }
 }
 macro_rules! impl_into_resp {
   ($($(#[$m:meta])* impl[$($g:tt)*] $t:ty => |$s:ident, $r:ident| $b:expr;)*) => {
@@ -356,15 +516,9 @@ macro_rules! impl_into_resp {
   };
 }
 impl_into_resp! {
-  impl[] () => |self, r| { let mut g = lock(&r.inner); if !g.finalized { (g.data.body, g.data.trailers, g.finalized) = (FinalizedBody::Empty, None, true); #[cfg(not(target_arch = "wasm32"))] { g.native = None; } } Ok(()) };
+  impl[] () => |self, r| { let mut g = lock(&r.inner); (!g.finalized).then(|| { #[cfg(not(target_arch = "wasm32"))] { g.set_native(None); } #[cfg(target_arch = "wasm32")] { (g.data.body, g.data.trailers, g.finalized) = (FinalizedBody::Empty, None, true); } }); Ok(()) };
   impl[] String => |self, r| { r.text(self); Ok(()) };
-  impl[] &'static str => |self, r| {
-    let mut g = lock(&r.inner);
-    set_static_ct(&mut g.data.headers, CT_TEXT_PLAIN, false);
-    #[cfg(not(target_arch = "wasm32"))] g.set_native((!self.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(self.as_bytes()))));
-    #[cfg(target_arch = "wasm32")] { g.data.body = FinalizedBody::from_bytes(Bytes::from_static(self.as_bytes())); (g.data.trailers, g.finalized) = (None, true); }
-    Ok(())
-  };
+  impl[] &'static str => |self, r| { let mut g = lock(&r.inner); set_static_ct(&mut g.data.headers, CT_TEXT_PLAIN, false); #[cfg(not(target_arch = "wasm32"))] g.set_native((!self.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(self.as_bytes())))); #[cfg(target_arch = "wasm32")] { (g.data.body, g.data.trailers, g.finalized) = (FinalizedBody::from_bytes(Bytes::from_static(self.as_bytes())), None, true); } Ok(()) };
   impl[] Bytes => |self, r| { r.bytes(self); Ok(()) };
   #[cfg(not(target_arch = "wasm32"))] impl[] NativeBytes => |self, r| { r.native_bytes(self); Ok(()) };
   impl[] Vec<u8> => |self, r| { lock(&r.inner).set_vec(self); Ok(()) };

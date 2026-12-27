@@ -35,155 +35,130 @@ impl Default for CorsConfig {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn is_valid_simple_dns_origin(origin: &str) -> bool {
-  let Some(auth) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else { return false };
-  let (host, port) = auth.split_once(':').map_or((auth, None), |(h, p)| (h, Some(p)));
-  let b = host.as_bytes();
-  if port.is_some_and(|p| cordis_http::parse_port_bytes(p.as_bytes()).is_none()) || b.is_empty() || b.len() > 253 {
-    return false;
-  }
-  let (mut label_start, mut i) = (0usize, 0usize);
-  while i <= b.len() {
-    if i == b.len() || b[i] == b'.' {
-      let l = i - label_start;
-      if l == 0 || l > 63 || b[label_start] == b'-' || b[i - 1] == b'-' {
-        return false;
-      }
-      if i == b.len() {
-        return b[label_start].is_ascii_lowercase();
-      }
-      label_start = i + 1;
-    } else if !(b[i].is_ascii_lowercase() || b[i].is_ascii_digit() || b[i] == b'-') {
-      return false;
-    }
-    i += 1;
-  }
-  false
-}
-#[cfg(not(target_arch = "wasm32"))]
-enum CompiledOrigin {
-  Any,
-  Reflect,
-  Exact(Box<str>, Option<ntex::http::header::HeaderValue>),
-  SmallList(Box<[(Box<str>, ntex::http::header::HeaderValue)]>),
-  MapList(std::collections::HashMap<Box<str>, ntex::http::header::HeaderValue, cordis_core::FastBuildHasher>),
-}
-#[cfg(not(target_arch = "wasm32"))]
-struct CompiledCors {
-  origin: CompiledOrigin,
-  varies: bool,
-  methods_val: Option<ntex::http::header::HeaderValue>,
-  allowed_headers_val: Option<ntex::http::header::HeaderValue>,
-  has_allowed_headers: bool,
-  exposed_headers_val: Option<ntex::http::header::HeaderValue>,
-  credentials: bool,
-  max_age_val: Option<ntex::http::header::HeaderValue>,
-  preflight_continue: bool,
-  options_success_status: u16,
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl CompiledCors {
-  fn new(cfg: CorsConfig) -> Self {
-    let to_hv = crate::http::sanitized_header_value;
-    let varies = !matches!(cfg.origin, OriginPolicy::Any);
-    let origin = match cfg.origin {
-      OriginPolicy::Any => CompiledOrigin::Any,
-      OriginPolicy::Reflect => CompiledOrigin::Reflect,
-      OriginPolicy::Exact(e) => CompiledOrigin::Exact(e.clone().into_boxed_str(), to_hv(&e)),
-      OriginPolicy::List(l) if l.len() <= 8 => CompiledOrigin::SmallList(l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect()),
-      OriginPolicy::List(l) => CompiledOrigin::MapList(l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect()),
-    };
-    Self {
-      origin,
-      varies,
-      methods_val: to_hv(&cfg.methods.join(", ")),
-      has_allowed_headers: cfg.allowed_headers.is_some(),
-      allowed_headers_val: cfg.allowed_headers.as_ref().and_then(|a| to_hv(&a.join(", "))),
-      exposed_headers_val: (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| to_hv(&s)),
-      credentials: cfg.credentials,
-      max_age_val: cfg.max_age.and_then(|m| to_hv(&m.to_string())),
-      preflight_continue: cfg.preflight_continue,
-      options_success_status: cfg.options_success_status,
-    }
-  }
-  fn match_origin_hv(&self, origin: &str) -> Option<ntex::http::header::HeaderValue> {
-    match &self.origin {
-      CompiledOrigin::Any => Some(ntex::http::header::HeaderValue::from_static("*")),
-      CompiledOrigin::Exact(e, hv) => (e.as_ref() == origin).then(|| hv.clone()).flatten(),
-      CompiledOrigin::SmallList(l) => l.iter().find_map(|(k, hv)| (k.as_ref() == origin).then(|| hv.clone())),
-      CompiledOrigin::MapList(m) => m.get(origin).cloned(),
-      CompiledOrigin::Reflect => {
-        let ok = is_valid_simple_dns_origin(origin)
-          || (!origin.is_empty()
-            && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
-            && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
-            && url::Url::parse(origin).is_ok_and(|u| {
-              matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
-            }));
-        ok.then(|| ntex::http::header::HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
-      }
-    }
-  }
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
+mod native {
+  use super::{CorsConfig, OriginPolicy};
   use ntex::http::header::*;
-  const HV_TRUE: HeaderValue = HeaderValue::from_static("true");
-  const HV_VARY_ORIGIN: HeaderValue = HeaderValue::from_static("Origin");
-  const HV_VARY_ACRH: HeaderValue = HeaderValue::from_static("Access-Control-Request-Headers");
-  if cfg.credentials && matches!(cfg.origin, OriginPolicy::Any) {
-    return Err(crate::ServerError::internal("CORS credentials cannot be combined with wildcard origin '*'"));
-  }
-  let cfg = CompiledCors::new(cfg);
-  on_request!(ctx, move |p, next| {
-    let origin = p.req.headers().get_ntex_joined(&ORIGIN);
-    let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o));
-    let is_preflight = p.req.method().as_bytes() == b"OPTIONS" && matched.is_some() && p.req.headers().get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
-    let req_hdrs = (is_preflight && !cfg.has_allowed_headers).then(|| p.req.headers().get_ntex_joined(&ACCESS_CONTROL_REQUEST_HEADERS)).flatten();
-    if let Some(ref h) = req_hdrs
-      && (!cordis_http::is_valid_http_field_value(h) || !h.is_ascii() || h.contains('\t'))
-    {
-      if cfg.varies {
-        p.res.with_headers(|hdrs| hdrs.append_ntex_header(VARY, HV_VARY_ORIGIN));
-      }
-      return Box::pin(std::future::ready(Ok(Err(crate::HttpError::new(400, Some("Invalid Access-Control-Request-Headers")).into()))));
-    }
-    let short_circuit = is_preflight && !cfg.preflight_continue;
-    if cfg.varies || matched.is_some() {
-      let apply = |h: &mut crate::Headers| {
-        if cfg.varies {
-          h.append_ntex_header(VARY, HV_VARY_ORIGIN);
-        }
-        let Some(o) = matched else { return };
-        h.set_ntex_header(ACCESS_CONTROL_ALLOW_ORIGIN, o);
-        if cfg.credentials {
-          h.set_ntex_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HV_TRUE);
-        }
-        if let Some(ref exposed) = cfg.exposed_headers_val {
-          h.set_ntex_header(ACCESS_CONTROL_EXPOSE_HEADERS, exposed.clone());
-        }
-        if is_preflight {
-          for (name, val) in [(ACCESS_CONTROL_ALLOW_METHODS, &cfg.methods_val), (ACCESS_CONTROL_ALLOW_HEADERS, &cfg.allowed_headers_val), (ACCESS_CONTROL_MAX_AGE, &cfg.max_age_val)] {
-            if let Some(v) = val {
-              h.set_ntex_header(name, v.clone());
-            }
-          }
-          if !cfg.has_allowed_headers {
-            h.append_ntex_header(VARY, HV_VARY_ACRH);
-            if let Some(hv) = req_hdrs.as_deref().and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
-              h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
-            }
-          }
-        }
-      };
-      if short_circuit {
-        p.res.finish_empty(cfg.options_success_status, apply);
+  #[inline]
+  fn is_valid_simple_dns_origin(origin: &str) -> bool {
+    let Some(auth) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else { return false };
+    let (host, port) = auth.split_once(':').map_or((auth, None), |(h, p)| (h, Some(p)));
+    let b = host.as_bytes();
+    bail_if!(port.is_some_and(|p| cordis_http::parse_port_bytes(p.as_bytes()).is_none()) || b.is_empty() || b.len() > 253, false);
+    let (mut label_start, mut i) = (0usize, 0usize);
+    while i <= b.len() {
+      if i == b.len() || b[i] == b'.' {
+        let l = i - label_start;
+        bail_if!(l == 0 || l > 63 || b[label_start] == b'-' || b[i - 1] == b'-', false);
+        bail_if!(i == b.len(), b[label_start].is_ascii_lowercase());
+        label_start = i + 1;
       } else {
-        p.res.with_headers(apply);
+        bail_if!(!(b[i].is_ascii_lowercase() || b[i].is_ascii_digit() || b[i] == b'-'), false);
+      }
+      i += 1;
+    }
+    false
+  }
+  enum CompiledOrigin {
+    Any,
+    Reflect,
+    Exact(Box<str>, Option<HeaderValue>),
+    SmallList(Box<[(Box<str>, HeaderValue)]>),
+    MapList(std::collections::HashMap<Box<str>, HeaderValue, cordis_core::FastBuildHasher>),
+  }
+  struct CompiledCors {
+    origin: CompiledOrigin,
+    varies: bool,
+    methods_val: Option<HeaderValue>,
+    allowed_headers_val: Option<HeaderValue>,
+    has_allowed_headers: bool,
+    exposed_headers_val: Option<HeaderValue>,
+    credentials: bool,
+    max_age_val: Option<HeaderValue>,
+    preflight_continue: bool,
+    options_success_status: u16,
+  }
+  impl CompiledCors {
+    fn new(cfg: CorsConfig) -> Self {
+      let to_hv = crate::http::sanitized_header_value;
+      let varies = !matches!(cfg.origin, OriginPolicy::Any);
+      let pairs = |l: Vec<String>| l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv)));
+      let origin = match cfg.origin {
+        OriginPolicy::Any => CompiledOrigin::Any,
+        OriginPolicy::Reflect => CompiledOrigin::Reflect,
+        OriginPolicy::Exact(e) => CompiledOrigin::Exact(e.clone().into_boxed_str(), to_hv(&e)),
+        OriginPolicy::List(l) if l.len() <= 8 => CompiledOrigin::SmallList(pairs(l).collect()),
+        OriginPolicy::List(l) => CompiledOrigin::MapList(pairs(l).collect()),
+      };
+      Self {
+        origin,
+        varies,
+        methods_val: to_hv(&cfg.methods.join(", ")),
+        has_allowed_headers: cfg.allowed_headers.is_some(),
+        allowed_headers_val: cfg.allowed_headers.as_ref().and_then(|a| to_hv(&a.join(", "))),
+        exposed_headers_val: (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| to_hv(&s)),
+        credentials: cfg.credentials,
+        max_age_val: cfg.max_age.and_then(|m| to_hv(&m.to_string())),
+        preflight_continue: cfg.preflight_continue,
+        options_success_status: cfg.options_success_status,
       }
     }
-    if short_circuit { Box::pin(std::future::ready(Ok(Ok(())))) } else { next() }
-  })
-  .map_err(Into::into)
+    fn match_origin_hv(&self, origin: &str) -> Option<HeaderValue> {
+      match &self.origin {
+        CompiledOrigin::Any => Some(HeaderValue::from_static("*")),
+        CompiledOrigin::Exact(e, hv) => (e.as_ref() == origin).then(|| hv.clone()).flatten(),
+        CompiledOrigin::SmallList(l) => l.iter().find_map(|(k, hv)| (k.as_ref() == origin).then(|| hv.clone())),
+        CompiledOrigin::MapList(m) => m.get(origin).cloned(),
+        CompiledOrigin::Reflect => {
+          let ok = is_valid_simple_dns_origin(origin)
+            || (!origin.is_empty()
+              && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
+              && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
+              && url::Url::parse(origin).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
+              }));
+          ok.then(|| HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
+        }
+      }
+    }
+  }
+  pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
+    const HV_VARY_ORIGIN: HeaderValue = HeaderValue::from_static("Origin");
+    ensure!(!(cfg.credentials && matches!(cfg.origin, OriginPolicy::Any)), crate::ServerError::internal("CORS credentials cannot be combined with wildcard origin '*'"));
+    let cfg = CompiledCors::new(cfg);
+    on_request!(ctx, move |p, next| {
+      let origin = p.req.headers().get_ntex_joined(&ORIGIN);
+      let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o));
+      let is_preflight = p.req.method().as_bytes() == b"OPTIONS" && matched.is_some() && p.req.headers().get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
+      let req_hdrs = (is_preflight && !cfg.has_allowed_headers).then(|| p.req.headers().get_ntex_joined(&ACCESS_CONTROL_REQUEST_HEADERS)).flatten();
+      if req_hdrs.as_deref().is_some_and(|h| !cordis_http::is_valid_http_field_value(h) || !h.is_ascii() || h.contains('\t')) {
+        cfg.varies.then(|| p.res.with_headers(|hdrs| hdrs.append_ntex_header(VARY, HV_VARY_ORIGIN)));
+        return Box::pin(std::future::ready(Ok(Err(crate::HttpError::new(400, Some("Invalid Access-Control-Request-Headers")).into()))));
+      }
+      let short_circuit = is_preflight && !cfg.preflight_continue;
+      if cfg.varies || matched.is_some() {
+        let apply = |h: &mut crate::Headers| {
+          cfg.varies.then(|| h.append_ntex_header(VARY, HV_VARY_ORIGIN));
+          let Some(o) = matched else { return };
+          h.set_ntex_header(ACCESS_CONTROL_ALLOW_ORIGIN, o);
+          cfg.credentials.then(|| h.set_ntex_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true")));
+          cfg.exposed_headers_val.iter().for_each(|e| h.set_ntex_header(ACCESS_CONTROL_EXPOSE_HEADERS, e.clone()));
+          if is_preflight {
+            [(ACCESS_CONTROL_ALLOW_METHODS, &cfg.methods_val), (ACCESS_CONTROL_ALLOW_HEADERS, &cfg.allowed_headers_val), (ACCESS_CONTROL_MAX_AGE, &cfg.max_age_val)]
+              .into_iter()
+              .filter_map(|(n, v)| v.as_ref().map(|v| (n, v.clone())))
+              .for_each(|(n, v)| h.set_ntex_header(n, v));
+            if !cfg.has_allowed_headers {
+              h.append_ntex_header(VARY, HeaderValue::from_static("Access-Control-Request-Headers"));
+              req_hdrs.as_deref().and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()).into_iter().for_each(|hv| h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv));
+            }
+          }
+        };
+        let _ = if short_circuit { p.res.finish_empty(cfg.options_success_status, apply) } else { p.res.with_headers(apply) };
+      }
+      if short_circuit { Box::pin(std::future::ready(Ok(Ok(())))) } else { next() }
+    })
+    .map_err(Into::into)
+  }
 }
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::register;

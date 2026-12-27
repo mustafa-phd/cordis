@@ -5,16 +5,15 @@ use crate::response::{FinalizedBody, HttpResponseData, NativeBody, ResponseTrail
 use crate::{Headers, NativeBytes, ServerError};
 use cordis_core::lock::into_inner;
 use cordis_http::bytes_to_native;
-use futures_util::{Stream, StreamExt};
-use ntex::http::{
-  ConnectionType, HttpServiceConfig, KeepAlive, StatusCode, Version,
-  body::{Body, SizedStream},
-  header,
-};
+use futures_util::{Stream, StreamExt, future::Either};
+use ntex::http::body::{Body, SizedStream};
+use ntex::http::header::{self, HeaderValue};
+use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive, StatusCode, Version};
 use ntex::web::{self, HttpResponse};
 use ntex::{SharedCfg, time::Seconds};
-use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
+use std::{pin::Pin, rc::Rc};
 use tokio::sync::{mpsc, oneshot};
 
 type NtexBoxErr = Rc<dyn std::error::Error>;
@@ -26,29 +25,20 @@ pub(super) fn run_ntex(
     let secs = |ms: u64| Seconds(ms.div_ceil(1000).min(u16::MAX as u64) as u16);
     let ka = if st.config.keep_alive_ms == 0 { KeepAlive::Disabled } else { KeepAlive::Timeout(secs(st.config.keep_alive_ms)) };
     let mut hcfg = HttpServiceConfig::new().set_request_target_validation(true).set_request_target_normalization(false).set_keepalive(ka).set_client_timeout(secs(st.config.client_request_timeout_ms));
-    if st.config.max_header_bytes > 65_535 {
-      hcfg = hcfg.set_max_buf_size(st.config.max_header_bytes.saturating_add(4096));
-    }
-    let scfg = SharedCfg::new("cordis-server").add(hcfg);
-    let sf = Arc::clone(&st);
+    hcfg = if st.config.max_header_bytes > 65_535 { hcfg.set_max_buf_size(st.config.max_header_bytes.saturating_add(4096)) } else { hcfg };
+    let (scfg, sf) = (SharedCfg::new("cordis-server").add(hcfg), Arc::clone(&st));
     let mut b = web::HttpServer::new(async move |_| {
       let s = Arc::clone(&sf);
       ntex::service::fn_service(move |r: ntex::http::Request| {
-        let s = Arc::clone(&s);
-        let snap = s.load_dispatch();
+        let (s, snap) = (Arc::clone(&s), s.load_dispatch());
         async move { Ok::<_, ntex::http::error::HttpError>(handle_ntex_request(s, snap, r).await) }
       })
     })
     .workers(workers)
     .disable_signals();
-    if st.config.max_connections > 0 {
-      b = b.max_connections(st.config.max_connections);
-    }
+    b = if st.config.max_connections > 0 { b.max_connections(st.config.max_connections) } else { b };
     #[cfg(feature = "tls")]
-    let res = match tls.as_ref() {
-      Some(t) => b.listen_tls(listener, t, ntex::tls::Rustls, scfg),
-      None => b.listen(listener, scfg),
-    };
+    let res = if let Some(t) = tls.as_ref() { b.listen_tls(listener, t, ntex::tls::Rustls, scfg) } else { b.listen(listener, scfg) };
     #[cfg(not(feature = "tls"))]
     let res = b.listen(listener, scfg);
     match res {
@@ -57,35 +47,28 @@ pub(super) fn run_ntex(
         let _ = rtx.send(Ok((srv.clone(), ntex::rt::System::current())));
         let _ = srv.await;
       }
-      Err(e) => {
-        let _ = rtx.send(Err(e.to_string()));
-      }
+      Err(e) => _ = rtx.send(Err(e.to_string())),
     }
   });
 }
 fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> Result<IncomingBody, (Option<NativeBytes>, ntex::http::Payload)> {
-  const EAGER_BODY_CAP: usize = 64 * 1024;
-  if matches!(payload, ntex::http::Payload::None) {
-    return Ok(IncomingBody::Empty);
-  }
-  let (mut cx, mut acc) = (std::task::Context::from_waker(std::task::Waker::noop()), cordis_http::ChunkBatch::<NativeBytes>::default());
+  bail_if!(matches!(payload, ntex::http::Payload::None), Ok(IncomingBody::Empty));
+  let (mut cx, mut acc) = (Context::from_waker(std::task::Waker::noop()), cordis_http::ChunkBatch::<NativeBytes>::default());
   loop {
-    match std::pin::Pin::new(&mut payload).poll_next(&mut cx) {
-      std::task::Poll::Ready(None) => return Ok(acc.into_option().map_or(IncomingBody::Empty, IncomingBody::Buffered)),
-      std::task::Poll::Ready(Some(Err(e))) => {
+    match Pin::new(&mut payload).poll_next(&mut cx) {
+      Poll::Ready(None) => return Ok(acc.into_option().map_or(IncomingBody::Empty, IncomingBody::Buffered)),
+      Poll::Ready(Some(Err(e))) => {
         let err = ServerError::internal(format!("payload read: {e}"));
-        return Ok(match acc.into_option() {
-          Some(c) => IncomingBody::native_stream(Box::pin(futures_util::stream::iter([Ok(c), Err(err)]))),
-          None => IncomingBody::native_stream(Box::pin(futures_util::stream::once(async move { Err(err) }))),
-        });
+        return Ok(IncomingBody::NativeStream(Arc::new(std::sync::Mutex::new(Some(match acc.into_option() {
+          Some(c) => Box::pin(futures_util::stream::iter([Ok(c), Err(err)])),
+          None => Box::pin(futures_util::stream::once(std::future::ready(Err(err)))),
+        })))));
       }
-      std::task::Poll::Ready(Some(Ok(chunk))) => {
+      Poll::Ready(Some(Ok(chunk))) => {
         acc.push(chunk);
-        if acc.len() >= EAGER_BODY_CAP {
-          return Err((acc.into_option(), payload));
-        }
+        bail_if!(acc.len() >= 64 * 1024, Err((acc.into_option(), payload)));
       }
-      std::task::Poll::Pending => return Err((acc.into_option(), payload)),
+      Poll::Pending => return Err((acc.into_option(), payload)),
     }
   }
 }
@@ -100,11 +83,11 @@ fn spawn_ntex_body_stream(pre: Option<NativeBytes>, mut payload: ntex::http::Pay
     while let Ok(permit) = tx.reserve().await {
       let (next, closed) = (payload.next(), tx.closed());
       futures_util::pin_mut!(next, closed);
-      let futures_util::future::Either::Left((Some(c), _)) = futures_util::future::select(next, closed).await else { break };
+      let Either::Left((Some(c), _)) = futures_util::future::select(next, closed).await else { break };
       permit.send(c.map_err(|e| ServerError::internal(format!("payload read: {e}"))));
     }
   });
-  IncomingBody::native_stream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
+  IncomingBody::NativeStream(Arc::new(std::sync::Mutex::new(Some(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)))))))
 }
 async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot>, mut nreq: ntex::http::Request) -> HttpResponse {
   let version = nreq.version();
@@ -121,7 +104,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     (a, b) => a.or(b),
   };
   let insert_host = match cordis_integrity::validate_authority_and_host(authority, nreq.headers().get_all(&header::HOST).map(|v| v.as_bytes())) {
-    Ok(Some(auth)) if !nreq.headers().contains_key(&header::HOST) => header::HeaderValue::from_str(auth).ok(),
+    Ok(Some(auth)) if !nreq.headers().contains_key(&header::HOST) => HeaderValue::from_str(auth).ok(),
     Ok(_) => None,
     Err(_) => return bad_req(),
   };
@@ -135,10 +118,15 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
   let (resp, native) = execute_http_pipeline_native(&state, &snap, req, hbytes).await;
   encode_ntex_response(resp, native, version)
 }
-def_fns! {
-  fn static_reason_phrase(text: &str) -> Option<&'static str> { static REASONS: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| (100..=599).filter_map(|c| StatusCode::from_u16(c).ok().and_then(|s| s.canonical_reason())).collect()); REASONS.get(text).copied() }
-  fn is_bodyless_status(status: StatusCode) -> bool { status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED || (status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS) }
-  fn encode_final_chunk_with_trailers(trailers: &ResponseTrailers) -> NativeBytes { trailers.with_headers(|hdrs| { let Some(hdrs) = hdrs.filter(|h| !h.is_empty()) else { return NativeBytes::from_static(b"0\r\n\r\n") }; let mut buf = ntex::util::BytesMut::with_capacity(hdrs.iter().fold(5usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4))); buf.extend_from_slice(b"0\r\n"); for (k, v) in hdrs.iter() { [k.as_bytes(), b": ", v.as_bytes(), b"\r\n"].into_iter().for_each(|p| buf.extend_from_slice(p)); } buf.extend_from_slice(b"\r\n"); buf.freeze() }) }
+fn encode_final_chunk_with_trailers(trailers: &ResponseTrailers) -> NativeBytes {
+  trailers.with_headers(|hdrs| {
+    let Some(hdrs) = hdrs.filter(|h| !h.is_empty()) else { return NativeBytes::from_static(b"0\r\n\r\n") };
+    let mut buf = ntex::util::BytesMut::with_capacity(hdrs.iter().fold(5usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4)));
+    buf.extend_from_slice(b"0\r\n");
+    hdrs.iter().for_each(|(k, v)| [k.as_bytes(), b": ", v.as_bytes(), b"\r\n"].into_iter().for_each(|p| buf.extend_from_slice(p)));
+    buf.extend_from_slice(b"\r\n");
+    buf.freeze()
+  })
 }
 enum ChunkTrailerEmit {
   Poll,
@@ -153,8 +141,7 @@ struct ChunkedTrailerStream<S> {
 }
 impl<S: Stream<Item = Res<NativeBytes>> + Unpin> Stream for ChunkedTrailerStream<S> {
   type Item = Result<NativeBytes, std::io::Error>;
-  fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
-    use std::task::Poll;
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
     let this = self.get_mut();
     match std::mem::replace(&mut this.state, ChunkTrailerEmit::Poll) {
       ChunkTrailerEmit::Done => {
@@ -167,7 +154,7 @@ impl<S: Stream<Item = Res<NativeBytes>> + Unpin> Stream for ChunkedTrailerStream
       }
       ChunkTrailerEmit::Crlf => Poll::Ready(Some(Ok(NativeBytes::from_static(b"\r\n")))),
       ChunkTrailerEmit::Poll => loop {
-        match std::pin::Pin::new(&mut this.stream).poll_next(cx) {
+        match Pin::new(&mut this.stream).poll_next(cx) {
           Poll::Pending => return Poll::Pending,
           Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
           Poll::Ready(Some(Ok(chunk))) => {
@@ -210,8 +197,7 @@ fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut 
               return Some((Ok(c), (Some(s), rem)));
             }
             Some(Err(e)) => return Some((Err(Rc::new(e) as NtexBoxErr), (None, 0))),
-            None if rem > 0 => return Some((Err(Rc::new(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "response stream truncated")) as NtexBoxErr), (None, 0))),
-            None => return None,
+            None => return (rem > 0).then(|| (Err(Rc::new(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "response stream truncated")) as NtexBoxErr), (None, 0))),
           }
         }
       })),
@@ -220,22 +206,21 @@ fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut 
   }
 }
 fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, version: Version) -> HttpResponse {
+  static REASONS: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| (100..=599).filter_map(|c| StatusCode::from_u16(c).ok().and_then(|s| s.canonical_reason())).collect());
   let status_code = resp.status_code();
-  let bodyless = is_bodyless_status(status_code);
+  let bodyless = status_code == StatusCode::NO_CONTENT || status_code == StatusCode::NOT_MODIFIED || (status_code.is_informational() && status_code != StatusCode::SWITCHING_PROTOCOLS);
   let trailers = (!bodyless && !matches!(resp.body, FinalizedBody::Head { .. })).then(|| resp.trailers.take()).flatten();
   if trailers.is_some() && version != Version::HTTP_11 {
-    let mut b = HttpResponse::builder(StatusCode::NOT_IMPLEMENTED);
-    b.header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
-    return b.body(NativeBytes::from_static(b"streaming response trailers require HTTP/1.1"));
+    return HttpResponse::builder(StatusCode::NOT_IMPLEMENTED)
+      .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+      .body(NativeBytes::from_static(b"streaming response trailers require HTTP/1.1"));
   }
   let mut b = HttpResponse::builder(status_code);
-  if let Some(reason) = resp.status_text.as_deref().filter(|&t| status_code.canonical_reason() != Some(t)).and_then(static_reason_phrase) {
-    b.reason(reason);
-  }
+  resp.status_text.as_deref().filter(|&t| status_code.canonical_reason() != Some(t)).and_then(|t| REASONS.get(t)).map(|&reason| b.reason(reason));
   let close = resp.force_close || (resp.headers.contains_ntex(&header::CONNECTION) && resp.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))));
   let mut r = if let Some(trailers) = trailers {
     resp.headers.remove_ntex(&header::CONTENT_LENGTH);
-    resp.headers.set_ntex_header(header::TRANSFER_ENCODING, header::HeaderValue::from_static("chunked"));
+    resp.headers.set_ntex_header(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     macro_rules! trail_stream {
       ($s:expr) => {
         b.streaming(ChunkedTrailerStream { stream: $s, trailers, state: ChunkTrailerEmit::Poll })
@@ -253,9 +238,7 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, 
   } else {
     let single = resp.headers.contains_ntex(&header::CONTENT_LENGTH).then(|| single_content_length(&resp.headers)).flatten();
     let native_stream_cl = matches!(native, Some(NativeBody::Stream(_))).then_some(single).flatten();
-    if !(native.is_none() && matches!(resp.body, FinalizedBody::Empty) && single == Some(0)) {
-      resp.headers.remove_ntex(&header::CONTENT_LENGTH);
-    }
+    (!(native.is_none() && matches!(resp.body, FinalizedBody::Empty) && single == Some(0))).then(|| resp.headers.remove_ntex(&header::CONTENT_LENGTH));
     match (bodyless, native, resp.body) {
       (true, _, _) | (false, None, FinalizedBody::Head { content_length: None }) => b.body(Body::None),
       (false, Some(NativeBody::Bytes(nb)), _) => b.body(nb),
@@ -267,12 +250,10 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, 
     }
   };
   if r.headers().is_empty() {
-    *r.headers_mut() = resp.headers.into_ntex();
+    *r.headers_mut() = resp.headers.into_ntex()
   } else {
-    resp.headers.write_to_ntex(r.headers_mut());
+    resp.headers.write_to_ntex(r.headers_mut())
   }
-  if close {
-    r.head_mut().set_connection_type(ConnectionType::Close);
-  }
+  close.then(|| r.head_mut().set_connection_type(ConnectionType::Close));
   r
 }
