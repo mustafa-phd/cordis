@@ -1276,24 +1276,18 @@ mod imp {
       Ok(OutgoingBodyWriter { inner: OutgoingBodyInner { slot: Some(slot) }, suppress_body })
     }
   }
+  macro_rules! unsupported_http_stubs {
+    ($($fn:ident($($sig:tt)*) -> $ret:ty;)*) => {
+      $(pub(super) fn $fn($($sig)*) -> Result<$ret, HttpError> { Err(HttpError::Unsupported(UNSUPPORTED_OUTGOING)) })*
+    };
+  }
   pub(super) struct PendingOutgoingResponseInner;
   impl PendingOutgoingResponseInner {
-    pub(super) fn is_ready(&self) -> Result<bool, HttpError> {
-      Err(HttpError::Unsupported(UNSUPPORTED_OUTGOING))
+    unsupported_http_stubs! {
+      is_ready(&self) -> bool;
+      try_take(&mut self) -> Option<StreamingResponse>;
+      wait(self) -> StreamingResponse;
     }
-
-    pub(super) fn try_take(&mut self) -> Result<Option<StreamingResponse>, HttpError> {
-      Err(HttpError::Unsupported(UNSUPPORTED_OUTGOING))
-    }
-
-    pub(super) fn wait(self) -> Result<StreamingResponse, HttpError> {
-      Err(HttpError::Unsupported(UNSUPPORTED_OUTGOING))
-    }
-  }
-  macro_rules! unsupported_http_stubs {
-    ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
-      $(pub(super) fn $fn($($arg: $ty),*) -> Result<$ret, HttpError> { Err(HttpError::Unsupported(UNSUPPORTED_OUTGOING)) })*
-    };
   }
   unsupported_http_stubs! {
     send_outgoing(_r: &Request, _o: Option<&RequestOptions>, _m: usize) -> Response;

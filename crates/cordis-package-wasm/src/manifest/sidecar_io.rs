@@ -155,37 +155,59 @@ fn sidecars_have_signature(sig_bytes: Option<&[u8]>, manifest_path: Option<&Path
     _ => Ok(false),
   }
 }
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+enum WasmIoAnchor<'a> {
+  Confined { anchor: CapDir, rel_wasm: PathBuf, base: &'a Path, display_wasm: PathBuf },
+  Unconfined(&'a Path),
+}
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+impl<'a> WasmIoAnchor<'a> {
+  fn open(wasm_path: &'a Path, base_dir: Option<&'a Path>) -> Result<Self, WasmHostError> {
+    let Some(base) = base_dir else {
+      return Ok(Self::Unconfined(wasm_path));
+    };
+    let anchor = open_dir_nofollow(base).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm base directory {}: {e}", base.display())))?;
+    let rel_wasm = resolve_rel_within_base(wasm_path, base, "module")?;
+    let display_wasm = base.join(&rel_wasm);
+    Ok(Self::Confined { anchor, rel_wasm, base, display_wasm })
+  }
+  fn display_path(&self) -> PathBuf {
+    match self {
+      Self::Confined { display_wasm, .. } => display_wasm.clone(),
+      Self::Unconfined(p) => p.to_path_buf(),
+    }
+  }
+  fn read_sidecars(&self, max_sig_bytes: usize, max_manifest_bytes: usize) -> Result<RawSidecarTuple, WasmHostError> {
+    match self {
+      Self::Confined { anchor, rel_wasm, base, .. } => read_sidecars_in_anchor(anchor, rel_wasm, base, max_sig_bytes, max_manifest_bytes),
+      Self::Unconfined(p) => read_sidecars_unconfined(p, max_sig_bytes, max_manifest_bytes),
+    }
+  }
+  fn read_wasm(&self, max_wasm_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
+    match self {
+      Self::Confined { anchor, rel_wasm, display_wasm, base } => read_wasm_in_anchor(anchor, rel_wasm, display_wasm, base, max_wasm_bytes),
+      Self::Unconfined(p) => read_regular_file_bounded_io(p, max_wasm_bytes),
+    }
+  }
+}
 /// Reads optional `.wasm.sig` and sidecar manifest bytes for `wasm_path` under a single `CapDir`
 /// anchor when `base_dir` is provided (or leaf-nofollow when unconfined), without opening or
 /// reading the `.wasm` artifact itself.
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
 pub fn read_confined_wasm_sidecars(wasm_path: &Path, base_dir: Option<&Path>, max_sig_bytes: usize, max_manifest_bytes: usize) -> Result<ConfinedWasmSidecars, WasmHostError> {
-  if let Some(base) = base_dir {
-    let anchor = open_dir_nofollow(base).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm base directory {}: {e}", base.display())))?;
-    let rel_wasm = resolve_rel_within_base(wasm_path, base, "module")?;
-    let display_wasm = base.join(&rel_wasm);
-    let (sig_path, sig_bytes, manifest_path, manifest_bytes) = read_sidecars_in_anchor(&anchor, &rel_wasm, base, max_sig_bytes, max_manifest_bytes)?;
-    return Ok(ConfinedWasmSidecars { wasm_path: display_wasm, sig_path, sig_bytes, manifest_path, manifest_bytes });
-  }
-  let (sig_path, sig_bytes, manifest_path, manifest_bytes) = read_sidecars_unconfined(wasm_path, max_sig_bytes, max_manifest_bytes)?;
-  Ok(ConfinedWasmSidecars { wasm_path: wasm_path.to_path_buf(), sig_path, sig_bytes, manifest_path, manifest_bytes })
+  let io = WasmIoAnchor::open(wasm_path, base_dir)?;
+  let (sig_path, sig_bytes, manifest_path, manifest_bytes) = io.read_sidecars(max_sig_bytes, max_manifest_bytes)?;
+  Ok(ConfinedWasmSidecars { wasm_path: io.display_path(), sig_path, sig_bytes, manifest_path, manifest_bytes })
 }
 /// Reads a WASM module together with its optional `.wasm.sig` and sidecar manifest under a single
 /// `CapDir` anchor when `base_dir` is provided, enforcing bounded reads and rejecting symlinks and
 /// path escapes.
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
 pub fn read_confined_wasm_bundle(wasm_path: &Path, base_dir: Option<&Path>, max_wasm_bytes: usize, max_sig_bytes: usize, max_manifest_bytes: usize) -> Result<ConfinedWasmBundle, WasmHostError> {
-  if let Some(base) = base_dir {
-    let anchor = open_dir_nofollow(base).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm base directory {}: {e}", base.display())))?;
-    let rel_wasm = resolve_rel_within_base(wasm_path, base, "module")?;
-    let display_wasm = base.join(&rel_wasm);
-    let wasm_bytes = read_wasm_in_anchor(&anchor, &rel_wasm, &display_wasm, base, max_wasm_bytes)?;
-    let (sig_path, sig_bytes, manifest_path, manifest_bytes) = read_sidecars_in_anchor(&anchor, &rel_wasm, base, max_sig_bytes, max_manifest_bytes)?;
-    return Ok(ConfinedWasmBundle { wasm_path: display_wasm, wasm_bytes, sig_path, sig_bytes, manifest_path, manifest_bytes });
-  }
-  let wasm_bytes = read_regular_file_bounded_io(wasm_path, max_wasm_bytes)?;
-  let (sig_path, sig_bytes, manifest_path, manifest_bytes) = read_sidecars_unconfined(wasm_path, max_sig_bytes, max_manifest_bytes)?;
-  Ok(ConfinedWasmBundle { wasm_path: wasm_path.to_path_buf(), wasm_bytes, sig_path, sig_bytes, manifest_path, manifest_bytes })
+  let io = WasmIoAnchor::open(wasm_path, base_dir)?;
+  let wasm_bytes = io.read_wasm(max_wasm_bytes)?;
+  let (sig_path, sig_bytes, manifest_path, manifest_bytes) = io.read_sidecars(max_sig_bytes, max_manifest_bytes)?;
+  Ok(ConfinedWasmBundle { wasm_path: io.display_path(), wasm_bytes, sig_path, sig_bytes, manifest_path, manifest_bytes })
 }
 /// Checks for a detached `.wasm.sig`, an embedded signature in a sidecar manifest, or a
 /// caller-supplied preloaded signature under a single `CapDir` anchor before opening `.wasm`.
@@ -196,23 +218,13 @@ pub fn read_confined_wasm_bundle(wasm_path: &Path, base_dir: Option<&Path>, max_
 pub fn read_confined_wasm_bundle_if_signed(
   wasm_path: &Path, base_dir: Option<&Path>, max_wasm_bytes: usize, max_sig_bytes: usize, max_manifest_bytes: usize, has_preloaded_sig: bool,
 ) -> Result<Option<ConfinedWasmBundle>, WasmHostError> {
-  if let Some(base) = base_dir {
-    let anchor = open_dir_nofollow(base).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm base directory {}: {e}", base.display())))?;
-    let rel_wasm = resolve_rel_within_base(wasm_path, base, "module")?;
-    let display_wasm = base.join(&rel_wasm);
-    let (sig_path, sig_bytes, manifest_path, manifest_bytes) = read_sidecars_in_anchor(&anchor, &rel_wasm, base, max_sig_bytes, max_manifest_bytes)?;
-    if !sidecars_have_signature(sig_bytes.as_deref(), manifest_path.as_deref(), manifest_bytes.as_deref(), has_preloaded_sig)? {
-      return Ok(None);
-    }
-    let wasm_bytes = read_wasm_in_anchor(&anchor, &rel_wasm, &display_wasm, base, max_wasm_bytes)?;
-    return Ok(Some(ConfinedWasmBundle { wasm_path: display_wasm, wasm_bytes, sig_path, sig_bytes, manifest_path, manifest_bytes }));
-  }
-  let (sig_path, sig_bytes, manifest_path, manifest_bytes) = read_sidecars_unconfined(wasm_path, max_sig_bytes, max_manifest_bytes)?;
+  let io = WasmIoAnchor::open(wasm_path, base_dir)?;
+  let (sig_path, sig_bytes, manifest_path, manifest_bytes) = io.read_sidecars(max_sig_bytes, max_manifest_bytes)?;
   if !sidecars_have_signature(sig_bytes.as_deref(), manifest_path.as_deref(), manifest_bytes.as_deref(), has_preloaded_sig)? {
     return Ok(None);
   }
-  let wasm_bytes = read_regular_file_bounded_io(wasm_path, max_wasm_bytes)?;
-  Ok(Some(ConfinedWasmBundle { wasm_path: wasm_path.to_path_buf(), wasm_bytes, sig_path, sig_bytes, manifest_path, manifest_bytes }))
+  let wasm_bytes = io.read_wasm(max_wasm_bytes)?;
+  Ok(Some(ConfinedWasmBundle { wasm_path: io.display_path(), wasm_bytes, sig_path, sig_bytes, manifest_path, manifest_bytes }))
 }
 pub fn load_wasm_sidecar_manifest_confined(wasm_path: &Path, base_dir: Option<&Path>, max_bytes: usize) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
   let raw = if let Some(base) = base_dir {
