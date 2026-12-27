@@ -115,10 +115,6 @@ pub mod chain {
     fn pop_end(&mut self, idx: u32) -> Option<T> {
       (idx != NIL).then(|| Key { index: idx, version: self.nodes[idx as usize].version }).and_then(|k| self.remove(k))
     }
-    pub(super) fn pop_front_keyed(&mut self) -> Option<(Key, T)> {
-      let k = (self.head != NIL).then(|| Key { index: self.head, version: self.nodes[self.head as usize].version })?;
-      self.remove(k).map(|v| (k, v))
-    }
     fn push_end(&mut self, value: T, back: bool) -> Key {
       let idx = self.allocate(value);
       self.link(idx, back);
@@ -149,16 +145,8 @@ pub mod chain {
     }
     fn unlink(&mut self, idx: u32) {
       let (p, n) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
-      if p == NIL {
-        self.head = n;
-      } else {
-        self.nodes[p as usize].next = n;
-      };
-      if n == NIL {
-        self.tail = p;
-      } else {
-        self.nodes[n as usize].prev = p;
-      }
+      *(if p == NIL { &mut self.head } else { &mut self.nodes[p as usize].next }) = n;
+      *(if n == NIL { &mut self.tail } else { &mut self.nodes[n as usize].prev }) = p;
     }
     fn allocate(&mut self, value: T) -> u32 {
       self.len += 1;
@@ -297,20 +285,14 @@ impl fmt::Display for CoreError {
           Some(n) => write!(f, "fiber <{n}> {phase} timed out")?,
           None => write!(f, "fiber {phase} timed out")?,
         }
-        if let Some(ms) = timeout_ms {
-          write!(f, " after {ms}ms")?;
-        }
-        Ok(())
+        timeout_ms.map_or(Ok(()), |ms| write!(f, " after {ms}ms"))
       }
       Self::CircularDependency { component, cycle } => {
         match component.as_deref().filter(|n| !n.is_empty()) {
           Some(n) => write!(f, "circular dependency detected for fiber <{n}>")?,
           None => f.write_str("circular dependency detected")?,
         }
-        if !cycle.is_empty() {
-          write!(f, ": {}", cycle.join(" -> "))?;
-        }
-        Ok(())
+        if cycle.is_empty() { Ok(()) } else { write!(f, ": {}", cycle.join(" -> ")) }
       }
       Self::NotInjected(s) => write!(f, "cannot get property \"{s}\" without inject"),
       Self::InactiveContext(s) => write!(f, "cannot get required service \"{s}\" in inactive context"),
@@ -328,25 +310,14 @@ impl fmt::Display for CoreError {
 impl std::error::Error for CoreError {}
 impl_from! { AggregateError => CoreError: |v| Self::Aggregate(v); String => CoreError: |v| Self::Custom(v); &str => CoreError: |v| Self::Custom(v.to_owned()); }
 
-const LRU_NIL: u64 = chain::Key::NONE_RAW;
-const LRU_TOMBSTONE: u64 = u64::MAX - 1;
-
-struct LruEntry<K, V> {
-  hash: u64,
-  key: K,
-  val: V,
-}
 pub struct LruCache<K, V> {
   cap: usize,
-  hasher: FastBuildHasher,
-  slots: Vec<u64>,
-  chain: chain::Chain<LruEntry<K, V>>,
-  tombstones: usize,
+  map: FastMap<K, chain::Key>,
+  chain: chain::Chain<(K, V)>,
 }
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   pub fn with_capacity(cap: usize) -> Self {
-    let sc = if cap == 0 { 0 } else { (cap.min(64) * 2).next_power_of_two().max(8) };
-    Self { cap, hasher: FastBuildHasher::default(), slots: vec![LRU_NIL; sc], chain: chain::Chain::new(), tombstones: 0 }
+    Self { cap, map: FastMap::with_capacity_and_hasher(cap.min(64), FastBuildHasher::default()), chain: chain::Chain::new() }
   }
   pub fn len(&self) -> usize {
     self.chain.len()
@@ -358,77 +329,20 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   pub fn slab_len(&self) -> usize {
     self.chain.slot_count()
   }
-  #[inline]
-  fn find_slot<Q: ?Sized + Eq + Hash>(&self, k: &Q, hash: u64) -> Option<(usize, chain::Key)>
-  where
-    K: Borrow<Q>,
-  {
-    let mask = self.slots.len().checked_sub(1)?;
-    let mut pos = (hash as usize) & mask;
-    loop {
-      let raw = self.slots[pos];
-      if raw == LRU_NIL {
-        return None;
-      } else if raw != LRU_TOMBSTONE
-        && let Some(key) = chain::Key::from_u64(raw)
-        && let Some(e) = self.chain.get(key)
-        && e.hash == hash
-        && e.key.borrow() == k
-      {
-        return Some((pos, key));
-      }
-      pos = (pos + 1) & mask;
-    }
-  }
-  #[inline]
-  fn probe_slot(&self, hash: u64, pred: impl Fn(u64) -> bool) -> usize {
-    let (mask, mut pos) = (self.slots.len() - 1, (hash as usize) & (self.slots.len() - 1));
-    while !pred(self.slots[pos]) {
-      pos = (pos + 1) & mask;
-    }
-    pos
-  }
   pub fn clear(&mut self) {
-    self.slots.fill(LRU_NIL);
+    self.map.clear();
     self.chain.clear();
-    self.tombstones = 0;
   }
   pub fn drain_all(&mut self) -> Vec<V> {
-    self.slots.fill(LRU_NIL);
-    self.tombstones = 0;
-    self.chain.drain_values().into_iter().map(|e| e.val).collect()
-  }
-  fn rehash(&mut self, new_cap: usize) {
-    let new_cap = new_cap.next_power_of_two().max(8);
-    let (mask, mut slots) = (new_cap - 1, vec![LRU_NIL; new_cap]);
-    for (key, e) in self.chain.iter() {
-      let mut pos = (e.hash as usize) & mask;
-      while slots[pos] != LRU_NIL {
-        pos = (pos + 1) & mask;
-      }
-      slots[pos] = key.to_u64();
-    }
-    (self.slots, self.tombstones) = (slots, 0);
-  }
-  fn ensure_slot_capacity(&mut self) -> bool {
-    let t = if self.slots.is_empty() {
-      Some((self.cap.min(64) * 2).max(8))
-    } else if (self.chain.len() + self.tombstones + 1) * 4 >= self.slots.len() * 3 {
-      Some(if (self.chain.len() + 1) * 2 >= self.slots.len() { self.slots.len() * 2 } else { self.slots.len() })
-    } else {
-      None
-    };
-    t.is_some_and(|t| {
-      self.rehash(t);
-      true
-    })
+    self.map.clear();
+    self.chain.drain_values().into_iter().map(|(_, v)| v).collect()
   }
   #[inline]
   fn touch<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<chain::Key>
   where
     K: Borrow<Q>,
   {
-    let (_, key) = self.find_slot(k, self.hasher.hash_one(k))?;
+    let &key = self.map.get(k)?;
     self.chain.move_to_back(key);
     Some(key)
   }
@@ -438,7 +352,7 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     K: Borrow<Q>,
   {
     let key = self.touch(k)?;
-    self.chain.get(key).map(|e| &e.val)
+    self.chain.get(key).map(|(_, v)| v)
   }
   #[inline]
   pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
@@ -446,42 +360,29 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     K: Borrow<Q>,
   {
     let key = self.touch(k)?;
-    self.chain.get_mut(key).map(|e| &mut e.val)
+    self.chain.get_mut(key).map(|(_, v)| v)
   }
   pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
   where
     K: Borrow<Q>,
   {
-    let (pos, key) = self.find_slot(k, self.hasher.hash_one(k))?;
-    (self.slots[pos], self.tombstones) = (LRU_TOMBSTONE, self.tombstones + 1);
-    self.chain.remove(key).map(|e| e.val)
+    let key = self.map.remove(k)?;
+    self.chain.remove(key).map(|(_, v)| v)
   }
   pub fn insert(&mut self, k: K, v: V) -> Option<V> {
     if self.cap == 0 {
       return None;
     }
-    let hash = self.hasher.hash_one(&k);
-    if let Some((_, key)) = self.find_slot(&k, hash) {
+    if let Some(&key) = self.map.get(&k) {
       self.chain.move_to_back(key);
-      return self.chain.get_mut(key).map(|e| std::mem::replace(&mut e.val, v));
+      return self.chain.get_mut(key).map(|(_, old)| std::mem::replace(old, v));
     }
-    let evicted = (self.chain.len() >= self.cap).then(|| self.chain.pop_front_keyed()).flatten().map(|(ok, old)| {
-      let raw = ok.to_u64();
-      let pos = self.probe_slot(old.hash, |sl| sl == raw || sl == LRU_NIL);
-      if self.slots[pos] == raw {
-        self.slots[pos] = LRU_TOMBSTONE;
-        self.tombstones += 1;
-      }
-      old.val
+    let evicted = (self.chain.len() >= self.cap).then(|| self.chain.pop_front()).flatten().map(|(ok, ov)| {
+      self.map.remove(&ok);
+      ov
     });
-    let key = self.chain.push_back(LruEntry { hash, key: k, val: v });
-    if !self.ensure_slot_capacity() {
-      let pos = self.probe_slot(hash, |sl| sl == LRU_NIL || sl == LRU_TOMBSTONE);
-      if self.slots[pos] == LRU_TOMBSTONE {
-        self.tombstones -= 1;
-      }
-      self.slots[pos] = key.to_u64();
-    }
+    let key = self.chain.push_back((k.clone(), v));
+    self.map.insert(k, key);
     evicted
   }
 }
@@ -575,19 +476,13 @@ pub(super) fn hash_seed() -> u64 {
 pub(super) fn catch_sync<T>(ctx: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
   std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
 }
-#[inline]
-fn catch_async_map<O: Send + 'static, R: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
-  name: &'static str, f: impl FnOnce() -> Fut, map: impl FnOnce(O) -> R + Send + 'static,
-) -> BoxFuture<'static, Result<R, CoreError>> {
-  match catch_sync(name, || Ok(f())) {
-    Ok(fut) => Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))).map(map) }),
-    Err(e) => Box::pin(ready(Err(e))),
-  }
-}
 pub(super) fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
   name: &'static str, f: impl FnOnce() -> Fut,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
-  catch_async_map(name, f, std::convert::identity)
+  match catch_sync(name, || Ok(f())) {
+    Ok(fut) => Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))) }),
+    Err(e) => Box::pin(ready(Err(e))),
+  }
 }
 pub(super) fn append_u64(base: &[u64], id: u64) -> Arc<[u64]> {
   base.iter().copied().chain([id]).collect()
@@ -852,47 +747,6 @@ impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
       Self::Heap(v) => v.push(val),
     }
   }
-  #[inline]
-  pub(super) fn pop(&mut self) -> Option<T> {
-    match self {
-      Self::Inline { len, buf } if *len > 0 => {
-        *len -= 1;
-        Some(buf[*len])
-      }
-      Self::Inline { .. } => None,
-      Self::Heap(v) => v.pop(),
-    }
-  }
-}
-
-pub(super) struct SmallSet<T: Copy + Eq + Hash + Default, const N: usize> {
-  inline: [T; N],
-  len: usize,
-  overflow: Option<FastSet<T>>,
-}
-impl<T: Copy + Eq + Hash + Default, const N: usize> SmallSet<T, N> {
-  #[inline]
-  pub(super) fn new() -> Self {
-    Self { inline: [T::default(); N], len: 0, overflow: None }
-  }
-  #[inline]
-  pub(super) fn insert(&mut self, val: T) -> bool {
-    if let Some(set) = &mut self.overflow {
-      set.insert(val)
-    } else if self.inline[..self.len].contains(&val) {
-      false
-    } else if self.len < N {
-      self.inline[self.len] = val;
-      self.len += 1;
-      true
-    } else {
-      let mut set = FastSet::with_capacity_and_hasher(N * 2, FastBuildHasher::default());
-      set.extend(self.inline);
-      let ok = set.insert(val);
-      self.overflow = Some(set);
-      ok
-    }
-  }
 }
 
 #[derive(Default)]
@@ -1139,35 +993,23 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       }
     }
   }
-  pub(super) fn retain_mut(&mut self, f: impl FnMut(&mut V) -> bool) -> bool {
+  pub(super) fn retain_kv_mut(&mut self, f: impl FnMut(&K, &mut V) -> bool) -> bool {
     let mut f = f;
     match self {
       Self::Empty => false,
-      Self::Single(_, v) => {
-        f(v) || {
+      Self::Single(k, v) => {
+        f(k, v) || {
           *self = Self::Empty;
           false
-        }
-      }
-      Self::Map(m) => {
-        m.retain(|_, v| f(v));
-        !m.is_empty()
-      }
-    }
-  }
-  pub(super) fn retain_kv_mut(&mut self, f: impl FnMut(&K, &mut V) -> bool) {
-    let mut f = f;
-    match self {
-      Self::Empty => {}
-      Self::Single(k, v) => {
-        if !f(k, v) {
-          *self = Self::Empty;
         }
       }
       Self::Map(m) => {
         m.retain(|k, v| f(k, v));
         if m.is_empty() {
           *self = Self::Empty;
+          false
+        } else {
+          true
         }
       }
     }
@@ -1240,7 +1082,7 @@ impl<V> RealmMap<V> {
   }
   pub(super) fn retain(&mut self, f: impl FnMut(&V) -> bool) {
     let mut f = f;
-    self.0.retain(|_, sl| sl.retain_mut(|v| f(v)));
+    self.0.retain(|_, sl| sl.retain_kv_mut(|_, v| f(v)));
   }
   pub(super) fn into_values(self) -> impl Iterator<Item = V> {
     self.0.into_values().flat_map(SingleOrMap::into_values)
@@ -1285,14 +1127,6 @@ pub(super) struct AbortInner {
 impl AbortInner {
   pub(super) fn new(aborted: bool) -> Arc<Self> {
     Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(aborted.then_some(None)).0, listeners: Mutex::new(FastMap::default()) })
-  }
-  fn resolved_reason(&self) -> String {
-    self.tx.borrow().as_ref().and_then(Clone::clone).unwrap_or_else(|| "aborted".to_owned())
-  }
-  async fn wait_aborted(&self) {
-    if !self.aborted.load(Ordering::SeqCst) {
-      _ = self.tx.subscribe().wait_for(Option::is_some).await;
-    }
   }
 }
 
@@ -1342,13 +1176,17 @@ impl AbortSignal {
   }
   pub fn aborted(&self) -> impl Future<Output = ()> + Send + 'static {
     let inner = Arc::clone(&self.inner);
-    async move { inner.wait_aborted().await }
+    async move {
+      if !inner.aborted.load(Ordering::SeqCst) {
+        _ = inner.tx.subscribe().wait_for(Option::is_some).await;
+      }
+    }
   }
   pub fn aborted_with_reason(&self) -> impl Future<Output = String> + Send + 'static {
-    let inner = Arc::clone(&self.inner);
+    let (fut, sig) = (self.aborted(), self.clone());
     async move {
-      inner.wait_aborted().await;
-      inner.resolved_reason()
+      fut.await;
+      sig.reason().unwrap_or_else(|| "aborted".to_owned())
     }
   }
   fn register(&self, listener: AbortListener) -> AbortSubscription {
@@ -1360,7 +1198,7 @@ impl AbortSignal {
         return AbortSubscription { inner: Some(Arc::downgrade(&self.inner)), id };
       }
     }
-    listener(&self.inner.resolved_reason());
+    listener(&self.reason().unwrap_or_else(|| "aborted".to_owned()));
     AbortSubscription { inner: None, id: 0 }
   }
   pub(super) fn trigger(&self, reason: Option<String>) {
