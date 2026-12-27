@@ -450,7 +450,7 @@ impl HeaderPatch {
         if target.map.len() < pre.len() {
           let mut out = (**pre).clone();
           out.reserve(target.map.len());
-          target.map.iter().for_each(|(k, v)| _ = (!out.contains_key(k) && !compiled.omitted_keys.contains(k)).then(|| out.append(k.clone(), v.clone())));
+          target.map.iter().for_each(|(k, v)| _ = (!pre.contains_key(k) && !compiled.omitted_keys.contains(k)).then(|| out.append(k.clone(), v.clone())));
           return target.map = Arc::new(out);
         }
       }
