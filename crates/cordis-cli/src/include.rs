@@ -7,7 +7,7 @@ use crate::{
   wasm_host::{WasmPluginTable, WasmSpawnerState, parse_fs_intercept, parse_logger_intercept},
   yaml::{PatchOptions, YamlError, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths},
 };
-use cordis_core::{AggregateError, Component as CoreComponent, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service, lock::lock};
+use cordis_core::{AggregateError, Component as CoreComponent, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Service, lock::lock};
 use cordis_fs::{Fs, FsError, FsErrorCode, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_integrity::{Blake3Hash, FxHashMap, FxHashSet, IntegrityError, IntegrityLedger, blake3_hash};
 use cordis_logger::LoggerService;
@@ -337,12 +337,33 @@ impl Group {
       st.config_index.clear();
       st.children.drain().map(|(_, f)| f).collect()
     };
+    fibers.iter().for_each(Fiber::begin_dispose);
     let _ = join_all(fibers.into_iter().map(|f| async move { _ = f.dispose().await })).await;
   }
   pub fn apply_actions(&self, actions: &[GroupAction], next_config: Option<Vec<ConfigValue>>) -> Result<(), CoreError> {
-    if lock(&self.state).disposed {
-      return Ok(());
+    let (track_config, mut removed_fibers) = (next_config.is_none(), Vec::new());
+    {
+      let mut st = lock(&self.state);
+      if st.disposed {
+        return Ok(());
+      }
+      let mut removed_slots = HashSet::new();
+      for action in actions {
+        if let GroupAction::Remove { id } = action {
+          if let Some(f) = st.children.remove(id) {
+            f.begin_dispose();
+            removed_fibers.push(f);
+          }
+          if track_config {
+            removed_slots.extend(st.config_index.remove(id));
+          }
+        }
+      }
+      if track_config && !removed_slots.is_empty() {
+        st.compact_removed(&removed_slots);
+      }
     }
+    self.dispose_fibers_bg(removed_fibers);
     let create_count = actions.iter().filter(|a| matches!(a, GroupAction::Create { .. })).count();
     let mut spawned = Vec::with_capacity(create_count);
     if create_count > 0 {
@@ -368,15 +389,10 @@ impl Group {
         self.dispose_fibers_bg(spawned);
         return Ok(());
       }
-      let (track_config, mut removed_slots, mut spawned_iter) = (next_config.is_none(), HashSet::new(), spawned.into_iter());
+      let mut spawned_iter = spawned.into_iter();
       for action in actions {
         match action {
-          GroupAction::Remove { id } => {
-            to_dispose.extend(st.children.remove(id));
-            if track_config {
-              removed_slots.extend(st.config_index.remove(id));
-            }
-          }
+          GroupAction::Remove { .. } => {}
           GroupAction::Update { id, config } => {
             if track_config {
               st.upsert_cfg(id, config);
@@ -385,7 +401,10 @@ impl Group {
           }
           GroupAction::Create { id, config } => {
             let Some(f) = spawned_iter.next() else { return Err(CoreError::custom("missing pre-spawned fiber for GroupAction::Create")) };
-            to_dispose.extend(st.children.remove(id));
+            if let Some(old) = st.children.remove(id) {
+              old.begin_dispose();
+              to_dispose.push(old);
+            }
             st.children.insert(id.clone(), f);
             if track_config {
               st.upsert_cfg(id, config);
@@ -396,8 +415,6 @@ impl Group {
       if let Some(next) = next_config {
         st.config = next;
         st.rebuild_config_index();
-      } else if !removed_slots.is_empty() {
-        st.compact_removed(&removed_slots);
       }
     }
     self.dispose_fibers_bg(to_dispose);
@@ -789,20 +806,21 @@ fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
   }
   let mut prev_map: FxHashMap<&str, (usize, &ConfigValue)> = FxHashMap::with_capacity_and_hasher(prev.len(), Default::default());
   prev.iter().enumerate().filter_map(|(idx, d)| d.spec_id().map(|id| (id, (idx, d)))).for_each(|(id, v)| _ = prev_map.insert(id, v));
-  let (mut matched, mut actions) = (vec![false; prev.len()], Vec::new());
+  let (mut matched, mut rest) = (vec![false; prev.len()], Vec::new());
   for d in next {
     let Some(id) = d.spec_id() else { continue };
     match prev_map.get(id) {
-      None => actions.push(GroupAction::Create { id: id.to_owned(), config: d.clone() }),
+      None => rest.push(GroupAction::Create { id: id.to_owned(), config: d.clone() }),
       Some(&(slot, o)) => {
         matched[slot] = true;
         if o != d {
-          actions.push(GroupAction::Update { id: id.to_owned(), config: d.clone() });
+          rest.push(GroupAction::Update { id: id.to_owned(), config: d.clone() });
         }
       }
     }
   }
-  actions.extend(prev.iter().enumerate().filter(|&(idx, _)| !matched[idx]).filter_map(|(_, d)| d.spec_id().map(|id| GroupAction::Remove { id: id.to_owned() })));
+  let mut actions: Vec<GroupAction> = prev.iter().enumerate().filter(|&(idx, _)| !matched[idx]).filter_map(|(_, d)| d.spec_id().map(|id| GroupAction::Remove { id: id.to_owned() })).collect();
+  actions.extend(rest);
   actions
 }
 fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
@@ -939,10 +957,63 @@ fn prevalidate_decl_fields(decl: &ConfigValue) -> Result<(), HostError> {
 fn build_spec_spawner_from_env(env: SpecRuntimeEnv) -> SpecSpawner {
   Arc::new(move |parent_ctx, decl| spawn_decl_fiber(parent_ctx, decl, &env))
 }
+fn push_provide_key(out: &mut Vec<String>, raw: &str) {
+  if raw.is_empty() {
+    return;
+  }
+  let canon = normalize_service_alias(raw);
+  if !out.iter().any(|k| k == canon) {
+    out.push(canon.to_owned());
+  }
+}
+fn collect_decl_provides(decl: &ConfigValue, env: &SpecRuntimeEnv) -> Vec<String> {
+  let mut keys = Vec::new();
+  if let Some(raw) = decl.get("provide") {
+    match raw {
+      ConfigValue::String(n) => push_provide_key(&mut keys, n),
+      ConfigValue::Array(items) => items.iter().filter_map(ConfigValue::as_str).for_each(|n| push_provide_key(&mut keys, n)),
+      ConfigValue::Object(entries) => entries.iter().filter(|(_, v)| !matches!(v, ConfigValue::Bool(false) | ConfigValue::Null)).for_each(|(svc, _)| push_provide_key(&mut keys, svc)),
+      _ => {}
+    }
+  }
+  let name = crate::wasm_host::decl_name(decl);
+  if name != GROUP_NAME
+    && let Some(comp) = env.components.get(name)
+  {
+    comp.provide_deps().iter().for_each(|n| push_provide_key(&mut keys, n));
+  }
+  keys
+}
+fn find_disposing_owner(provider: Fiber) -> Option<Fiber> {
+  let mut cur = Some(provider);
+  while let Some(fiber) = cur {
+    if fiber.is_disposed() && fiber.state() != FiberState::Disposed {
+      return Some(fiber);
+    }
+    cur = fiber.parent().map(|p| p.fiber().clone());
+  }
+  None
+}
+async fn wait_disposing_providers(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) {
+  for key in collect_decl_provides(decl, env) {
+    loop {
+      if iso.fiber().is_disposed() {
+        return;
+      }
+      let Some(owner) = iso.service_provider(&key).and_then(find_disposing_owner) else {
+        break;
+      };
+      if owner.settle().await != FiberSnapshot::Disposed {
+        tokio::task::yield_now().await;
+      }
+    }
+  }
+}
 async fn start_inner(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Option<Fiber>, CoreError> {
   if is_decl_disabled(decl) {
     return Ok(None);
   }
+  wait_disposing_providers(iso, decl, env).await;
   let f = spawn_inner(iso, decl, env).await?;
   f.await_active().await?;
   Ok(Some(f))
