@@ -1287,3 +1287,461 @@ async fn alias_multi_fiber_mirror_confinement_and_hop_cap() -> Result<(), CoreEr
   }
   Ok(())
 }
+
+#[tokio::test]
+async fn alias_provider_disposal_waits_for_dependent_fiber_async_dispose() -> Result<(), CoreError> {
+  let root = Context::new();
+  let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+  let target_provider = root.use_component(Component::new(|ctx| {
+    ctx.provide_named("order.pg", Arc::new(Db { url: "pg://order".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  target_provider.await_active().await?;
+
+  let ev_alias = Arc::clone(&events);
+  let alias_provider = root.use_component(Component::new(move |ctx| {
+    ctx.provide_alias::<Db>("order.pg")?;
+    let ev = Arc::clone(&ev_alias);
+    ctx.effect(
+      move || {
+        Ok(EffectOutput::async_fn(move || async move {
+          ev.lock().unwrap().push("alias:disposed");
+          Ok(())
+        }))
+      },
+      Some("alias-dispose"),
+    )?;
+    Ok(EffectOutput::None)
+  }))?;
+  alias_provider.await_active().await?;
+
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let etx = Arc::new(Mutex::new(Some(entered_tx)));
+  let rrx = Arc::new(Mutex::new(Some(release_rx)));
+  let ev_consumer = Arc::clone(&events);
+  let consumer = root.inject(Inject::of::<Db>(), move |ctx| {
+    let _db = ctx.service::<Db>()?;
+    let (etx, rrx, ev) = (Arc::clone(&etx), Arc::clone(&rrx), Arc::clone(&ev_consumer));
+    Ok(EffectOutput::async_disposer(move || {
+      let etx = etx.lock().unwrap().take();
+      let rrx = rrx.lock().unwrap().take();
+      Box::pin(async move {
+        if let Some(tx) = etx {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = rrx {
+          let _ = rx.await;
+        }
+        ev.lock().unwrap().push("consumer:disposed");
+        Ok(())
+      })
+    }))
+  })?;
+  consumer.await_active().await?;
+
+  let mut dispose_fut = Box::pin(alias_provider.dispose());
+  tokio::select! {
+    res = &mut dispose_fut => panic!("alias provider disposed before dependent fiber unloaded: {res:?}"),
+    _ = entered_rx => {}
+  }
+  assert!(events.lock().unwrap().is_empty(), "alias provider dispose hook must not run before consumer finishes unloading");
+
+  let _ = release_tx.send(());
+  dispose_fut.await?;
+  assert_eq!(events.lock().unwrap().as_slice(), &["consumer:disposed", "alias:disposed"]);
+  assert_eq!(consumer.state(), FiberState::Pending);
+
+  consumer.dispose().await?;
+  target_provider.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_multi_hop_intermediate_disposal_and_replacement_ordering() -> Result<(), CoreError> {
+  let root = Context::new();
+  let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+  let prov_c = root.use_component(Component::new(|ctx| {
+    ctx.provide_named("chain.c", Arc::new(10_u32))?;
+    Ok(EffectOutput::None)
+  }))?;
+  prov_c.await_active().await?;
+
+  let ev_b = Arc::clone(&events);
+  let prov_b = root.use_component(Component::new(move |ctx| {
+    ctx.provide_named_alias("chain.b", "chain.c")?;
+    let ev = Arc::clone(&ev_b);
+    ctx.effect(
+      move || {
+        Ok(EffectOutput::async_fn(move || async move {
+          ev.lock().unwrap().push("b:disposed");
+          Ok(())
+        }))
+      },
+      Some("b-dispose"),
+    )?;
+    Ok(EffectOutput::None)
+  }))?;
+  prov_b.await_active().await?;
+
+  let prov_a = root.use_component(Component::new(|ctx| {
+    ctx.provide_named_alias("chain.a", "chain.b")?;
+    Ok(EffectOutput::None)
+  }))?;
+  prov_a.await_active().await?;
+
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let etx = Arc::new(Mutex::new(Some(entered_tx)));
+  let rrx = Arc::new(Mutex::new(Some(release_rx)));
+  let ev_consumer = Arc::clone(&events);
+  let runs = Arc::new(AtomicUsize::new(0));
+  let r = Arc::clone(&runs);
+  let consumer = root.inject(Inject::empty().with_name("chain.a"), move |ctx| {
+    assert_eq!(*ctx.service_named::<u32>("chain.a")?, 10);
+    r.fetch_add(1, Ordering::SeqCst);
+    let (etx, rrx, ev) = (Arc::clone(&etx), Arc::clone(&rrx), Arc::clone(&ev_consumer));
+    Ok(EffectOutput::async_disposer(move || {
+      let etx = etx.lock().unwrap().take();
+      let rrx = rrx.lock().unwrap().take();
+      Box::pin(async move {
+        if let Some(tx) = etx {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = rrx {
+          let _ = rx.await;
+        }
+        ev.lock().unwrap().push("consumer:disposed");
+        Ok(())
+      })
+    }))
+  })?;
+  consumer.await_active().await?;
+  assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+  let mut dispose_b = Box::pin(prov_b.dispose());
+  tokio::select! {
+    res = &mut dispose_b => panic!("middle alias provider disposed before consumer unloaded: {res:?}"),
+    _ = entered_rx => {}
+  }
+  assert!(events.lock().unwrap().is_empty());
+
+  let _ = release_tx.send(());
+  dispose_b.await?;
+  assert_eq!(events.lock().unwrap().as_slice(), &["consumer:disposed", "b:disposed"]);
+  assert_eq!(consumer.state(), FiberState::Pending);
+
+  // Re-providing intermediate hop reactivates consumer cleanly.
+  let prov_b2 = root.use_component(Component::new(|ctx| {
+    ctx.provide_named_alias("chain.b", "chain.c")?;
+    Ok(EffectOutput::None)
+  }))?;
+  prov_b2.await_active().await?;
+  consumer.await_active().await?;
+  assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+  consumer.dispose().await?;
+  prov_a.dispose().await?;
+  prov_b2.dispose().await?;
+  prov_c.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_optional_dependency_disposal_waits_for_consumer_unload() -> Result<(), CoreError> {
+  let root = Context::new();
+  let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+  let target = root.use_component(Component::new(|ctx| {
+    ctx.provide_named("opt.raw", Arc::new(55_u32))?;
+    Ok(EffectOutput::None)
+  }))?;
+  target.await_active().await?;
+
+  let ev_alias = Arc::clone(&events);
+  let alias_prov = root.use_component(Component::new(move |ctx| {
+    ctx.provide_named_alias("opt.alias", "opt.raw")?;
+    let ev = Arc::clone(&ev_alias);
+    ctx.effect(
+      move || {
+        Ok(EffectOutput::async_fn(move || async move {
+          ev.lock().unwrap().push("opt-alias:disposed");
+          Ok(())
+        }))
+      },
+      Some("opt-alias-dispose"),
+    )?;
+    Ok(EffectOutput::None)
+  }))?;
+  alias_prov.await_active().await?;
+
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let etx = Arc::new(Mutex::new(Some(entered_tx)));
+  let rrx = Arc::new(Mutex::new(Some(release_rx)));
+  let ev_consumer = Arc::clone(&events);
+  let seen = Arc::new(Mutex::new(Vec::<Option<u32>>::new()));
+  let s = Arc::clone(&seen);
+  let consumer = root.inject(Inject::empty().optional_name("opt.alias"), move |ctx| {
+    let val = ctx.get_named::<u32>("opt.alias").map(|v| *v);
+    s.lock().unwrap().push(val);
+    let (etx, rrx, ev) = (Arc::clone(&etx), Arc::clone(&rrx), Arc::clone(&ev_consumer));
+    Ok(EffectOutput::async_disposer(move || {
+      let etx = etx.lock().unwrap().take();
+      let rrx = rrx.lock().unwrap().take();
+      Box::pin(async move {
+        if let Some(tx) = etx {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = rrx {
+          let _ = rx.await;
+        }
+        ev.lock().unwrap().push("opt-consumer:disposed");
+        Ok(())
+      })
+    }))
+  })?;
+  consumer.await_active().await?;
+  assert_eq!(seen.lock().unwrap().as_slice(), &[Some(55)]);
+
+  let mut dispose_alias = Box::pin(alias_prov.dispose());
+  tokio::select! {
+    res = &mut dispose_alias => panic!("optional alias provider disposed before consumer unloaded: {res:?}"),
+    _ = entered_rx => {}
+  }
+  assert!(events.lock().unwrap().is_empty());
+
+  let _ = release_tx.send(());
+  dispose_alias.await?;
+  assert_eq!(events.lock().unwrap().as_slice(), &["opt-consumer:disposed", "opt-alias:disposed"]);
+
+  consumer.await_active().await?;
+  assert_eq!(seen.lock().unwrap().as_slice(), &[Some(55), None]);
+
+  consumer.dispose().await?;
+  target.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_concurrent_disposal_during_run_apply_rolls_back_and_reevaluates() -> Result<(), CoreError> {
+  let root = Context::new();
+  let target = root.use_component(Component::new(|ctx| {
+    ctx.provide_named("race.target", Arc::new(7_u32))?;
+    Ok(EffectOutput::None)
+  }))?;
+  target.await_active().await?;
+
+  for _ in 0..64 {
+    let alias_prov = root.use_component(Component::new(|ctx| {
+      ctx.provide_named_alias("race.alias", "race.target")?;
+      Ok(EffectOutput::None)
+    }))?;
+    alias_prov.await_active().await?;
+
+    let consumer = root.inject(Inject::empty().with_name("race.alias"), |ctx| {
+      let _ = ctx.service_named::<u32>("race.alias")?;
+      Ok(EffectOutput::None)
+    })?;
+
+    alias_prov.dispose().await?;
+    root.flush().await;
+    assert_eq!(consumer.state(), FiberState::Pending);
+    consumer.dispose().await?;
+  }
+
+  target.dispose().await?;
+  Ok(())
+}
+
+#[test]
+fn lazy_service_cross_thread_two_node_cycle_returns_circular_dependency() -> Result<(), CoreError> {
+  struct XThreadA;
+  struct XThreadB;
+  cordis_core::impl_service!(XThreadA => "lazy.xthread.a");
+  cordis_core::impl_service!(XThreadB => "lazy.xthread.b");
+
+  let root = Context::new();
+  let barrier = Arc::new(Barrier::new(2));
+  let (b1, b2) = (Arc::clone(&barrier), Arc::clone(&barrier));
+  let (first_a, first_b) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+  let _da = root.provide_lazy::<XThreadA, _>(move |ctx| {
+    if first_a.swap(false, Ordering::SeqCst) {
+      b1.wait();
+    }
+    let _ = ctx.service::<XThreadB>()?;
+    Ok(Arc::new(XThreadA))
+  })?;
+  let _db = root.provide_lazy::<XThreadB, _>(move |ctx| {
+    if first_b.swap(false, Ordering::SeqCst) {
+      b2.wait();
+    }
+    let _ = ctx.service::<XThreadA>()?;
+    Ok(Arc::new(XThreadB))
+  })?;
+
+  let (r1, r2) = (root.clone(), root.clone());
+  let (res_a, res_b) = std::thread::scope(|s| {
+    let ha = s.spawn(move || r1.service::<XThreadA>().map(|_| ()));
+    let hb = s.spawn(move || r2.service::<XThreadB>().map(|_| ()));
+    (ha.join().unwrap(), hb.join().unwrap())
+  });
+
+  assert!(matches!(res_a, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for A, got {res_a:?}");
+  assert!(matches!(res_b, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for B, got {res_b:?}");
+  let has_both =
+    [&res_a, &res_b].iter().any(|r| matches!(r, Err(CoreError::CircularDependency { cycle, .. }) if cycle.iter().any(|n| n == "lazy.xthread.a") && cycle.iter().any(|n| n == "lazy.xthread.b")));
+  assert!(has_both, "expected cross-thread cycle names in error: a={res_a:?}, b={res_b:?}");
+  Ok(())
+}
+
+#[test]
+fn lazy_service_cross_thread_three_node_cycle_returns_circular_dependency() -> Result<(), CoreError> {
+  struct X3A;
+  struct X3B;
+  struct X3C;
+  cordis_core::impl_service!(X3A => "lazy.x3.a");
+  cordis_core::impl_service!(X3B => "lazy.x3.b");
+  cordis_core::impl_service!(X3C => "lazy.x3.c");
+
+  let root = Context::new();
+  let barrier = Arc::new(Barrier::new(3));
+  let (ba, bb, bc) = (Arc::clone(&barrier), Arc::clone(&barrier), Arc::clone(&barrier));
+  let (fa, fb, fc) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+  let _da = root.provide_lazy::<X3A, _>(move |ctx| {
+    if fa.swap(false, Ordering::SeqCst) {
+      ba.wait();
+    }
+    let _ = ctx.service::<X3B>()?;
+    Ok(Arc::new(X3A))
+  })?;
+  let _db = root.provide_lazy::<X3B, _>(move |ctx| {
+    if fb.swap(false, Ordering::SeqCst) {
+      bb.wait();
+    }
+    let _ = ctx.service::<X3C>()?;
+    Ok(Arc::new(X3B))
+  })?;
+  let _dc = root.provide_lazy::<X3C, _>(move |ctx| {
+    if fc.swap(false, Ordering::SeqCst) {
+      bc.wait();
+    }
+    let _ = ctx.service::<X3A>()?;
+    Ok(Arc::new(X3C))
+  })?;
+
+  let (ra, rb, rc) = (root.clone(), root.clone(), root.clone());
+  let (ea, eb, ec) = std::thread::scope(|s| {
+    let ha = s.spawn(move || ra.service::<X3A>().map(|_| ()));
+    let hb = s.spawn(move || rb.service::<X3B>().map(|_| ()));
+    let hc = s.spawn(move || rc.service::<X3C>().map(|_| ()));
+    (ha.join().unwrap(), hb.join().unwrap(), hc.join().unwrap())
+  });
+
+  for res in [&ea, &eb, &ec] {
+    assert!(matches!(res, Err(CoreError::CircularDependency { .. })), "expected CircularDependency, got {res:?}");
+  }
+  let has_all_three = [&ea, &eb, &ec].iter().any(|r| {
+    matches!(
+      r,
+      Err(CoreError::CircularDependency { cycle, .. })
+        if cycle.iter().any(|n| n == "lazy.x3.a")
+          && cycle.iter().any(|n| n == "lazy.x3.b")
+          && cycle.iter().any(|n| n == "lazy.x3.c")
+    )
+  });
+  assert!(has_all_three, "expected 3-node cycle names in error: a={ea:?}, b={eb:?}, c={ec:?}");
+  Ok(())
+}
+
+#[test]
+fn lazy_service_independent_factories_initialize_concurrently() -> Result<(), CoreError> {
+  struct IndepA(u32);
+  struct IndepB(u32);
+  cordis_core::impl_service!(IndepA => "lazy.indep.a");
+  cordis_core::impl_service!(IndepB => "lazy.indep.b");
+
+  let root = Context::new();
+  let overlap_barrier = Arc::new(Barrier::new(2));
+  let (ba, bb) = (Arc::clone(&overlap_barrier), Arc::clone(&overlap_barrier));
+  let calls_a = Arc::new(AtomicUsize::new(0));
+  let calls_b = Arc::new(AtomicUsize::new(0));
+  let (ca, cb) = (Arc::clone(&calls_a), Arc::clone(&calls_b));
+
+  let _da = root.provide_lazy::<IndepA, _>(move |_| {
+    ca.fetch_add(1, Ordering::SeqCst);
+    ba.wait();
+    Ok(Arc::new(IndepA(101)))
+  })?;
+  let _db = root.provide_lazy::<IndepB, _>(move |_| {
+    cb.fetch_add(1, Ordering::SeqCst);
+    bb.wait();
+    Ok(Arc::new(IndepB(202)))
+  })?;
+
+  let start = Arc::new(Barrier::new(4));
+  let (a1, a2, b1, b2) = std::thread::scope(|s| {
+    let (r1, r2, r3, r4) = (root.clone(), root.clone(), root.clone(), root.clone());
+    let (s1, s2, s3, s4) = (Arc::clone(&start), Arc::clone(&start), Arc::clone(&start), Arc::clone(&start));
+    let h1 = s.spawn(move || {
+      s1.wait();
+      r1.service::<IndepA>().unwrap().into_inner()
+    });
+    let h2 = s.spawn(move || {
+      s2.wait();
+      r2.service::<IndepA>().unwrap().into_inner()
+    });
+    let h3 = s.spawn(move || {
+      s3.wait();
+      r3.service::<IndepB>().unwrap().into_inner()
+    });
+    let h4 = s.spawn(move || {
+      s4.wait();
+      r4.service::<IndepB>().unwrap().into_inner()
+    });
+    (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.join().unwrap())
+  });
+
+  assert_eq!((calls_a.load(Ordering::SeqCst), calls_b.load(Ordering::SeqCst)), (1, 1));
+  assert!(Arc::ptr_eq(&a1, &a2) && a1.0 == 101);
+  assert!(Arc::ptr_eq(&b1, &b2) && b1.0 == 202);
+  Ok(())
+}
+
+#[test]
+fn lazy_service_panic_unwind_wakes_waiters_cleanly() -> Result<(), CoreError> {
+  struct PanicLazy(u32);
+  cordis_core::impl_service!(PanicLazy => "lazy.panic.wake");
+
+  for _ in 0..32 {
+    let root = Context::new();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let factory_entered = Arc::new(Barrier::new(2));
+    let (att, fe) = (Arc::clone(&attempts), Arc::clone(&factory_entered));
+    let _d = root.provide_lazy::<PanicLazy, _>(move |_| {
+      if att.fetch_add(1, Ordering::SeqCst) == 0 {
+        fe.wait();
+        panic!("boom during lazy init");
+      }
+      Ok(Arc::new(PanicLazy(42)))
+    })?;
+
+    let (r1, r2, fe2) = (root.clone(), root.clone(), Arc::clone(&factory_entered));
+    let (res1, res2) = std::thread::scope(|s| {
+      let h1 = s.spawn(move || r1.service::<PanicLazy>().map(|v| v.0));
+      let h2 = s.spawn(move || {
+        fe2.wait();
+        r2.service::<PanicLazy>().map(|v| v.0)
+      });
+      (h1.join().unwrap(), h2.join().unwrap())
+    });
+
+    assert!(matches!(res1, Err(CoreError::Panic(ref m)) if m.contains("boom during lazy init")), "unexpected res1: {res1:?}");
+    assert_eq!(res2?, 42);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(root.service::<PanicLazy>()?.0, 42);
+  }
+  Ok(())
+}
