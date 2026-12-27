@@ -1,11 +1,13 @@
-use crate::body::RequestBody;
-use crate::error::{ConfigValidationError, HttpError};
-use crate::headers::{HeaderPatch, HttpHeaders};
-use crate::proxy::{CompiledProxy, ProxyConfig, ResolvedProxy, encode_basic_auth, parse_no_proxy_matcher};
-use crate::retry::{RetryConfig, validate_retry_config};
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::security::cached_http_rustls_client_config;
-use crate::security::{ClientIdentity, HttpTlsConfig};
+use crate::{
+  body::RequestBody,
+  error::{ConfigValidationError, HttpError},
+  headers::{HeaderPatch, HttpHeaders},
+  proxy::{CompiledProxy, ProxyConfig, ResolvedProxy, encode_basic_auth, parse_no_proxy_matcher},
+  retry::{RetryConfig, validate_retry_config},
+  security::{ClientIdentity, HttpTlsConfig},
+};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
@@ -141,8 +143,7 @@ impl HttpConfig {
     self.resolve_to_addrs(host, [addr])
   }
   pub fn resolve_to_addrs(mut self, host: impl Into<String>, addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
-    self.resolve_overrides.insert(host.into().to_ascii_lowercase(), addrs.into_iter().collect());
-    self
+    (self.resolve_overrides.insert(host.into().to_ascii_lowercase(), addrs.into_iter().collect()), self).1
   }
   pub fn effective_pool_idle_timeout(&self) -> Duration {
     Duration::from_millis(self.pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT_MS))
@@ -173,7 +174,9 @@ impl HttpConfig {
       macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { acc.$f = Some(v); })* }; }
       for_copy_cfg_fields!(ov_copy);
       (last_base, last_tls, last_proxy) = (ov.base_url.as_ref().or(last_base), ov.tls.as_ref().or(last_tls), ov.proxy.as_ref().or(last_proxy));
-      (!ov.headers.is_empty()).then(|| (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1));
+      if !ov.headers.is_empty() {
+        (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1);
+      }
       if let Some(ref o) = ov.retry {
         retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o)));
       }
@@ -185,8 +188,7 @@ impl HttpConfig {
       1 => all().find(|c| !c.headers.is_empty()).map_or_else(HeaderPatch::new, |c| c.headers.clone()),
       _ => {
         let mut ops = Vec::with_capacity(hdr_ops);
-        all().for_each(|c| ops.extend_from_slice(c.headers.entries()));
-        HeaderPatch::from_ops(ops)
+        (all().for_each(|c| ops.extend_from_slice(c.headers.entries())), HeaderPatch::from_ops(ops)).1
       }
     };
     acc
@@ -208,8 +210,9 @@ pub struct RequestConfig {
   pub on_redirect: Option<RedirectHook>,
 }
 macro_rules! req_cfg_setters {
-  (cfg: [$($cf:ident: $ct:ty),*]; own: [$($of:ident: $ot:ty),*]; dual: [$($df:ident: $dt:ty),*]; into_opt: [$($iof:ident => $iot:ty),*]; body_res: [$($(#[$m:meta])* $bf:ident),*]) => {
+  (cfg: [$($cf:ident: $ct:ty),*]; cfg_into: [$($cif:ident => $cit:ty),*]; own: [$($of:ident: $ot:ty),*]; dual: [$($df:ident: $dt:ty),*]; into_opt: [$($iof:ident => $iot:ty),*]; body_res: [$($(#[$m:meta])* $bf:ident),*]) => {
     $(pub fn $cf(mut self, v: $ct) -> Self { self.config.$cf = Some(v); self })*
+    $(pub fn $cif(mut self, v: impl Into<$cit>) -> Self { self.config.$cif = Some(v.into()); self })*
     $(pub fn $of(mut self, v: $ot) -> Self { self.$of = Some(v); self })*
     $(pub fn $df(mut self, v: $dt) -> Self { self.$df = v; self.config.$df = Some(v); self })*
     $(pub fn $iof(mut self, v: impl Into<$iot>) -> Self { self.$iof = Some(v.into()); self })*
@@ -219,6 +222,7 @@ macro_rules! req_cfg_setters {
 impl RequestConfig {
   req_cfg_setters!(
     cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig];
+    cfg_into: [base_url => String];
     own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
     dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool];
     into_opt: [method => String];
@@ -229,11 +233,7 @@ impl RequestConfig {
     Self::default()
   }
   pub fn https_only(mut self, v: bool) -> Self {
-    (self.https_only, self.config.https_only) = (Some(v), Some(v));
-    self
-  }
-  pub fn base_url(mut self, v: impl Into<String>) -> Self {
-    (self.config.base_url = Some(v.into()), self).1
+    ((self.https_only, self.config.https_only) = (Some(v), Some(v)), self).1
   }
   pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
     (self.params.push((k.into(), v.into())), self).1
@@ -257,59 +257,50 @@ impl RequestConfig {
     })
   }
   pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self {
-    self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into())));
-    self
+    (self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into()))), self).1
   }
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
-    self.body = RequestBody::form_pairs(p);
-    self
+    (self.body = RequestBody::form_pairs(p), self).1
   }
   pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
     let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?;
-    self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())));
-    Ok(self)
+    (self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned()))), Ok(self)).1
   }
-}
-fn verr(path: impl Into<String>, message: impl Into<String>) -> ConfigValidationError {
-  ConfigValidationError { path: path.into(), message: message.into() }
 }
 pub(crate) fn validate_tls(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
-  tls.validate_version_bounds().map_err(|m| verr("tls", m))?;
-  if let Some(id) = tls.client_identity() {
-    let empty = match id {
-      ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => c.is_empty() || k.is_empty(),
-      ClientIdentity::PemBundle(b) => b.is_empty(),
-      ClientIdentity::Der { cert_chain_der: c, private_key_der: k } => c.is_empty() || c.iter().any(Vec::is_empty) || k.is_empty(),
-    };
-    ensure!(!empty, verr("tls.clientIdentity", "client identity buffers must not be empty"));
-  }
+  tls.validate_version_bounds().map_err(|m| ConfigValidationError { path: "tls".into(), message: m.into() })?;
+  let empty = tls.client_identity().is_some_and(|id| match id {
+    ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => c.is_empty() || k.is_empty(),
+    ClientIdentity::PemBundle(b) => b.is_empty(),
+    ClientIdentity::Der { cert_chain_der: c, private_key_der: k } => c.is_empty() || c.iter().any(Vec::is_empty) || k.is_empty(),
+  });
+  ensure!(!empty, ConfigValidationError { path: "tls.clientIdentity".into(), message: "client identity buffers must not be empty".into() });
   #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-  return cached_http_rustls_client_config(tls).map(|_| ()).map_err(|e| verr("tls", e.message()));
+  return cached_http_rustls_client_config(tls).map(|_| ()).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() });
   #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
-  return Err(verr("tls", "TLS configuration requires the `tls` feature"));
+  return Err(ConfigValidationError { path: "tls".into(), message: "TLS configuration requires the `tls` feature".into() });
   #[cfg(target_arch = "wasm32")]
   Ok(())
 }
 
 pub(crate) fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(Option<Url>, Option<Arc<CompiledProxy>>), ConfigValidationError> {
+  let ve = |path: String, message: &str| ConfigValidationError { path, message: message.into() };
   let parsed_base_url =
-    config.base_url.as_deref().map(|base| Url::parse(base).ok().filter(|u| matches!(u.scheme(), "http" | "https")).ok_or_else(|| verr("base_url", "must be a valid http/https URL"))).transpose()?;
-  config.headers.validate_for_overlay().map_err(|(name, msg)| verr(format!("headers.{name}"), msg))?;
+    config.base_url.as_deref().map(|b| Url::parse(b).ok().filter(|u| matches!(u.scheme(), "http" | "https")).ok_or_else(|| ve("base_url".into(), "must be a valid http/https URL"))).transpose()?;
+  config.headers.validate_for_overlay().map_err(|(name, msg)| ve(format!("headers.{name}"), msg))?;
   config.retry.as_ref().map_or(Ok(()), validate_retry_config)?;
   for (host, addrs) in &config.resolve_overrides {
-    ensure!(!host.trim().is_empty(), verr("resolve_overrides", "resolve override hostname must not be empty"));
-    ensure!(!addrs.is_empty(), verr(format!("resolve_overrides.{host}"), "resolve override address list must not be empty"));
+    ensure!(!host.trim().is_empty(), ve("resolve_overrides".into(), "resolve override hostname must not be empty"));
+    ensure!(!addrs.is_empty(), ve(format!("resolve_overrides.{host}"), "resolve override address list must not be empty"));
   }
-  let compiled_proxy = config
-    .proxy
-    .as_ref()
-    .map(|p| {
-      let parse_p = |path: &str, raw: &Option<String>| raw.as_deref().map(|s| ResolvedProxy::from_url(s).map_err(|e| verr(path, e.message()))).transpose();
-      let (http_p, https_p, all_p) = (parse_p("proxy.http_proxy", &p.http_proxy)?, parse_p("proxy.https_proxy", &p.https_proxy)?, parse_p("proxy.all_proxy", &p.all_proxy)?);
-      let no_proxy = p.no_proxy.as_deref().map(|np| parse_no_proxy_matcher(np).map_err(|m| verr("proxy.no_proxy", m))).transpose()?.flatten();
-      Ok(Arc::new(CompiledProxy { http: http_p.or_else(|| all_p.clone()), https: https_p.or(all_p), no_proxy }))
-    })
-    .transpose()?;
+  let compiled_proxy = if let Some(p) = &config.proxy {
+    let parse_p = |path: &str, raw: &Option<String>| raw.as_deref().map(|s| ResolvedProxy::from_url(s).map_err(|e| ve(path.into(), e.message()))).transpose();
+    let (http_p, https_p, all_p) = (parse_p("proxy.http_proxy", &p.http_proxy)?, parse_p("proxy.https_proxy", &p.https_proxy)?, parse_p("proxy.all_proxy", &p.all_proxy)?);
+    let no_proxy = p.no_proxy.as_deref().map(|np| parse_no_proxy_matcher(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })).transpose()?.flatten();
+    Some(Arc::new(CompiledProxy { http: http_p.or_else(|| all_p.clone()), https: https_p.or(all_p), no_proxy }))
+  } else {
+    None
+  };
   Ok((parsed_base_url, compiled_proxy))
 }
 

@@ -1,14 +1,13 @@
-use crate::body::{HttpResponse, RequestBody};
-use crate::error::HttpError;
-use crate::headers::HttpHeaders;
-use crate::proxy::ResolvedProxy;
-use crate::security::HttpTlsConfig;
-use crate::settings::RedirectMode;
+use crate::{
+  body::{HttpResponse, RequestBody},
+  error::HttpError,
+  headers::HttpHeaders,
+  proxy::ResolvedProxy,
+  security::HttpTlsConfig,
+  settings::RedirectMode,
+};
 use cordis_core::AbortSignal;
-use std::future::Future;
-use std::net::SocketAddr;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 use url::Url;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,8 +42,7 @@ pub trait HttpTransport: Send + Sync + 'static {
   fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture;
   fn close(&self) {}
   fn close_async(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    self.close();
-    Box::pin(std::future::ready(()))
+    (self.close(), Box::pin(std::future::ready(()))).1
   }
 }
 #[derive(Debug, Default, Clone, Copy)]

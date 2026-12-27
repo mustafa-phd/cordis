@@ -79,21 +79,33 @@ macro_rules! impl_key_lookup {
         std::hash::Hash::hash(&self.$m(), s);
       }
     }
+    impl PartialEq for $o {
+      fn eq(&self, o: &Self) -> bool {
+        (self as &dyn $t) == (o as &dyn $t)
+      }
+    }
+    impl Eq for $o {}
+    impl std::hash::Hash for $o {
+      fn hash<H: std::hash::Hasher>(&self, s: &mut H) {
+        std::hash::Hash::hash(self as &dyn $t, s);
+      }
+    }
   };
 }
 pub(crate) use impl_key_lookup;
-macro_rules! impl_ascii_key {
-  ($($t:ty => |$s:ident| $e:expr),*) => {
-    $(impl PartialEq for $t { fn eq(&self, o: &Self) -> bool { let ($s, ob) = (self, o); ($e).eq_ignore_ascii_case({ let $s = ob; $e }) } }
-      impl Eq for $t {}
-      impl std::hash::Hash for $t { fn hash<H: std::hash::Hasher>(&self, h: &mut H) { let $s = self; hash_ascii_lower($e, h); } })*
-  };
-}
-#[derive(Debug, Clone)]
-pub(crate) struct AsciiString(pub(crate) String);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AsciiStr<'a>(pub(crate) &'a str);
-impl_ascii_key!(AsciiString => |s| &s.0, AsciiStr<'_> => |s| s.0);
+impl PartialEq for AsciiStr<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.0.eq_ignore_ascii_case(other.0)
+  }
+}
+impl Eq for AsciiStr<'_> {}
+impl std::hash::Hash for AsciiStr<'_> {
+  fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    hash_ascii_lower(self.0, state);
+  }
+}
 pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
   use std::hash::Hash;
   let bytes = s.as_bytes();

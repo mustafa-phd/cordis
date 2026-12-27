@@ -11,22 +11,20 @@ use crate::transport::{FetchInit, HttpTransport, default_transport};
 use crate::url::{check_redirect_scheme, normalize_method, resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url};
 use cordis_core::{AbortSignal, AsyncCascadeMode, Context, CoreError, EffectOutput, EventKey};
 use serde::Serialize;
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::fmt;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::{borrow::Cow, collections::HashMap, fmt, net::SocketAddr, time::Duration};
 use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct BudgetKey<S = crate::AsciiString>(S, Option<u16>);
+struct BudgetKeyRef<'a>(crate::AsciiStr<'a>, Option<u16>);
+#[derive(Debug, Clone)]
+struct BudgetKey(String, Option<u16>);
 impl BudgetKey {
-  fn as_ref(&self) -> BudgetKey<crate::AsciiStr<'_>> {
-    BudgetKey(crate::AsciiStr(&self.0.0), self.1)
+  fn as_ref(&self) -> BudgetKeyRef<'_> {
+    BudgetKeyRef(crate::AsciiStr(&self.0), self.1)
   }
 }
-crate::impl_key_lookup!(BudgetLookup, as_budget_ref, BudgetKey, BudgetKey<crate::AsciiStr<'_>>);
+crate::impl_key_lookup!(BudgetLookup, as_budget_ref, BudgetKey, BudgetKeyRef<'_>);
 pub struct HttpFetchPayload {
   pub url: Url,
   pub init: Mutex<FetchInit>,
@@ -84,16 +82,14 @@ impl HttpShared {
     Self { transport, retry_budgets: Mutex::new(cordis_core::LruCache::with_capacity(256)) }
   }
   fn with_budget<R>(&self, host: &str, port: Option<u16>, cfg: RetryBudgetConfig, f: impl FnOnce(&mut RetryBudget) -> R) -> Option<R> {
-    let key_ref = BudgetKey(crate::AsciiStr(host), port);
+    let key_ref = BudgetKeyRef(crate::AsciiStr(host), port);
     let mut guard = self.retry_budgets.lock().ok()?;
-    if let Some(b) = guard.get_mut(&key_ref as &dyn BudgetLookup)
-      && b.config() == cfg
-    {
+    if let Some(b) = guard.get_mut(&key_ref as &dyn BudgetLookup).filter(|b| b.config() == cfg) {
       return Some(f(b));
     }
     let mut b = RetryBudget::new(cfg);
     let out = f(&mut b);
-    guard.insert(BudgetKey(crate::AsciiString(host.to_ascii_lowercase()), port), b);
+    guard.insert(BudgetKey(host.to_ascii_lowercase(), port), b);
     Some(out)
   }
 }
@@ -156,18 +152,14 @@ impl Http {
   }
   pub fn register_with_transport(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
     let svc = Self::compile_with(ctx.clone(), config, Arc::new(HttpShared::new(Arc::clone(&transport))));
-    if let Err(err) = &svc.compiled {
-      return Err(CoreError::custom(err.to_string()));
-    }
+    svc.compiled.as_ref().map_err(|e| CoreError::custom(e.to_string()))?;
     ctx.provide_named(<Self as cordis_core::Service>::NAME, Arc::new(svc.clone()))?;
     ctx.fiber().effect(
       move || {
         let t = Arc::clone(&transport);
         Ok(EffectOutput::async_disposer(move || {
-          Box::pin({
-            let t = Arc::clone(&t);
-            async move { (t.close_async().await, Ok(())).1 }
-          })
+          let t = Arc::clone(&t);
+          Box::pin(async move { (t.close_async().await, Ok(())).1 })
         }))
       },
       Some("ctx.std.http.transport"),
@@ -216,10 +208,14 @@ impl Http {
     );
     let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
     let fast = (!has_fetch_hooks).then_some(&self.compiled).and_then(|r| r.as_ref().ok());
-    let (owned_compiled, ov_cfg, mut base_headers, auto_dec) = match fast {
-      Some(base) if req_cfg.config.is_empty() => (None, None, base.headers_auto_dec.clone(), base.auto_dec),
-      Some(base) if let Some((hdrs, ad)) = Self::resolve_fast_overlay(base, &mut req_cfg.config)? => (None, Some(req_cfg.config), hdrs, ad),
-      _ => {
+    let fast_res = match fast {
+      Some(base) if req_cfg.config.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec)),
+      Some(base) => Self::resolve_fast_overlay(base, &mut req_cfg.config)?.map(|(hdrs, ad)| (Some(std::mem::take(&mut req_cfg.config)), hdrs, ad)),
+      None => None,
+    };
+    let (owned_compiled, ov_cfg, mut base_headers, auto_dec) = match fast_res {
+      Some((ov, hdrs, ad)) => (None, ov, hdrs, ad),
+      None => {
         let owned = self.resolve_compiled(req_cfg.config)?;
         let (h, ad) = (owned.headers_auto_dec.clone(), owned.auto_dec);
         (Some(owned), None, h, ad)
@@ -232,10 +228,8 @@ impl Http {
     if let Some(ct) = body.default_content_type() {
       base_headers.set_if_absent("content-type", ct);
     }
-    if let Some(len) = body.stream_content_length()
-      && !base_headers.contains("transfer-encoding")
-    {
-      base_headers.set_if_absent("content-length", &len.to_string());
+    if let Some(l) = body.stream_content_length().filter(|_| !base_headers.contains("transfer-encoding")) {
+      base_headers.set_if_absent("content-length", &l.to_string());
     }
     macro_rules! eff {
       ($f:ident) => {
@@ -260,9 +254,7 @@ impl Http {
     let (deadline, req_method) = eff_timeout.filter(|&ms| ms > 0).map_or((None, None), |ms| (Some((tokio::time::Instant::now() + Duration::from_millis(ms), ms)), Some(method.clone())));
     let budget_cfg = base_compiled.retry_policy.as_ref().and_then(|p| p.budget);
     let (budget_host, budget_port) = (target.host_str().unwrap_or(""), target.port_or_known_default());
-    if let Some(cfg) = budget_cfg {
-      self.shared.with_budget(budget_host, budget_port, cfg, RetryBudget::deposit);
-    }
+    budget_cfg.map(|cfg| self.shared.with_budget(budget_host, budget_port, cfg, RetryBudget::deposit));
     let mut base_init = Some(FetchInit {
       method,
       headers: base_headers,
@@ -301,11 +293,8 @@ impl Http {
         let res = if has_fetch_hooks { Box::pin(self.fetch_with_hooks(&target, init, eff_base, &hop_ctx)).await } else { self.run_fetch_hops(Cow::Borrowed(&target), init, &hop_ctx).await };
         let Some(p) = base_compiled.retry_policy.as_ref().filter(|_| !is_last) else { return res };
         bail_if!(!p.should_retry(&res) || budget_cfg.is_some_and(|cfg| !self.shared.with_budget(budget_host, budget_port, cfg, RetryBudget::withdraw).unwrap_or(true)), res);
-        let wait = res
-          .as_ref()
-          .ok()
-          .and_then(|resp| (resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay)), resp.cancel()).0)
-          .unwrap_or_else(|| compute_backoff_delay(p, attempt));
+        let wait =
+          res.as_ref().ok().and_then(|r| (r.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay)), r.cancel()).0).unwrap_or_else(|| compute_backoff_delay(p, attempt));
         check_abort(active_sig)?;
         sleep_with_abort(wait, active_sig).await?;
       }
@@ -323,11 +312,8 @@ impl Http {
   async fn fetch_with_hooks(&self, initial_url: &Url, base_init: FetchInit, eff: &HttpConfig, hop_ctx: &HopCtx) -> Result<HttpResponse, HttpError> {
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: eff.clone() });
     let (p_in, http, ctx_c) = (Arc::clone(&payload), self.clone(), Arc::new(hop_ctx.clone()));
-    self
-      .ctx
-      .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), p_in.take_init(), &ctx_c).await) }))
-      .await
-      .map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?
+    let run = move || Box::pin(async move { Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), p_in.take_init(), &ctx_c).await) }) as _;
+    self.ctx.cascade_async::<HttpFetchEvent, _>(payload, run).await.map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?
   }
   async fn run_fetch_hops(&self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: &HopCtx) -> Result<HttpResponse, HttpError> {
     let (hop_sig, mut custom_proxy) = (init.signal.take(), init.proxy.take());
@@ -336,35 +322,28 @@ impl Http {
     loop {
       check_abort(hop_sig.as_ref())?;
       let can_follow = redirect_mode == RedirectMode::Follow && hops < max_redirects;
+      let scheme = cur_url.scheme();
       ensure!(
-        matches!(cur_url.scheme(), "http" | "https"),
-        HttpError::config_error(if init.block_private_ips {
-          format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())
-        } else {
-          format!("unsupported URL scheme '{}'", cur_url.scheme())
-        })
+        matches!(scheme, "http" | "https"),
+        HttpError::config_error(if init.block_private_ips { format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{scheme}'") } else { format!("unsupported URL scheme '{scheme}'") })
       );
-      ensure!(!hop_ctx.https_only || cur_url.scheme().eq_ignore_ascii_case("https"), HttpError::config_error(format!("HTTPS required by https_only policy (got scheme '{}')", cur_url.scheme())));
+      ensure!(!hop_ctx.https_only || scheme.eq_ignore_ascii_case("https"), HttpError::config_error(format!("HTTPS required by https_only policy (got scheme '{scheme}')")));
       let body_backup = can_follow.then(|| init.body.try_clone_replayable()).flatten();
       let req_body = std::mem::take(&mut init.body);
       let mut hop_init = if can_follow {
         FetchInit { body: req_body, ..init.clone() }
       } else {
-        let mut taken = std::mem::take(&mut init);
-        (init.method, taken.body) = (taken.method.clone(), req_body);
-        taken
+        let (m, mut t) = (init.method.clone(), std::mem::take(&mut init));
+        ((t.body, init.method) = (req_body, m), t).1
       };
       hop_init.signal = hop_sig.clone();
       hop_init.proxy = custom_proxy.clone().or_else(|| hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(cur_url.as_ref())));
       if hop_init.pinned_addrs.is_none()
-        && let Some(overrides) = hop_ctx.resolve_overrides.as_deref()
-        && let Some(host) = cur_url.host_str()
+        && let Some(addrs) =
+          hop_ctx.resolve_overrides.as_deref().zip(cur_url.host_str()).and_then(|(ov, h)| if h.bytes().any(|b| b.is_ascii_uppercase()) { ov.get(h.to_ascii_lowercase().as_str()) } else { ov.get(h) })
       {
-        let addrs = if host.bytes().any(|b| b.is_ascii_uppercase()) { overrides.get(host.to_ascii_lowercase().as_str()) } else { overrides.get(host) };
-        if let Some(addrs) = addrs {
-          let default_port = cur_url.port_or_known_default().unwrap_or(80);
-          hop_init.pinned_addrs = Some(addrs.iter().map(|&sa| if sa.port() == 0 { SocketAddr::new(sa.ip(), default_port) } else { sa }).collect());
-        }
+        let dp = cur_url.port_or_known_default().unwrap_or(80);
+        hop_init.pinned_addrs = Some(addrs.iter().map(|&sa| if sa.port() == 0 { SocketAddr::new(sa.ip(), dp) } else { sa }).collect());
       }
       let resp = self.shared.transport.fetch(cur_url.as_ref().clone(), hop_init).await?;
       if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
@@ -399,8 +378,7 @@ fn finalize_response(resp: HttpResponse, method: String, url: String, max_body: 
   if hop_ctx.auto_dec { maybe_decompress_response(resp, max_body, hop_ctx.max_ratio) } else { Ok(resp) }
 }
 pub(crate) fn check_abort(sig: Option<&AbortSignal>) -> Result<(), HttpError> {
-  ensure!(!sig.is_some_and(AbortSignal::is_aborted), HttpError::aborted(sig.and_then(AbortSignal::reason).unwrap_or_else(|| "request aborted".into())));
-  Ok(())
+  sig.filter(|s| s.is_aborted()).map_or(Ok(()), |s| Err(HttpError::aborted(s.reason().unwrap_or_else(|| "request aborted".into()))))
 }
 
 #[cold]
@@ -409,21 +387,15 @@ async fn resolve_redirect_hop(
   previous: &mut Vec<Url>,
 ) -> Result<RedirectStep, HttpError> {
   let rerr = |m: String| HttpError::redirect_error(&init.method, cur_url.as_str(), m);
-  if redirect_mode == RedirectMode::Error {
-    let (st, loc) = (resp.status, sanitize_url(resp.headers.get("location").unwrap_or_default()));
-    return (resp.cancel(), Err(rerr(format!("redirect blocked (status {st}, location {loc})")))).1;
-  }
+  let raw_loc = resp.headers.get("location").unwrap_or_default();
+  bail_if!(redirect_mode == RedirectMode::Error, (resp.cancel(), Err(rerr(format!("redirect blocked (status {}, location {})", resp.status, sanitize_url(raw_loc))))).1);
   bail_if!(redirect_mode != RedirectMode::Follow, Ok(RedirectStep::Return(resp)));
   bail_if!(hops >= max_redirects, (resp.cancel(), Err(rerr(format!("exceeded maximum redirects ({max_redirects})")))).1);
-  let raw_loc = resp.headers.get("location").unwrap_or_default();
   let next_url = cur_url.join(raw_loc).map_err(|e| (resp.cancel(), rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))).1)?;
   check_redirect_scheme(&init.method, cur_url, &next_url).inspect_err(|_| resp.cancel())?;
   let same_host = cur_url.host_str().zip(next_url.host_str()).map_or(cur_url.host_str().is_none() && next_url.host_str().is_none(), |(a, b)| a.eq_ignore_ascii_case(b));
   let origin_changed = !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme());
-  if origin_changed {
-    init.pinned_addrs = None;
-    ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|h| init.headers.remove_discard(h));
-  }
+  origin_changed.then(|| (init.pinned_addrs = None, ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|h| init.headers.remove_discard(h))));
   if let Some(hook) = hop_ctx.on_redirect.as_ref() {
     previous.push(cur_url.clone());
     match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone(), previous: previous.clone(), headers: resp.headers.clone() }).await {
@@ -446,18 +418,20 @@ async fn resolve_redirect_hop(
   Ok(RedirectStep::Follow(next_url, origin_changed))
 }
 
-async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>) -> Result<(), HttpError> {
-  #[cfg(not(target_arch = "wasm32"))]
-  if !dur.is_zero() {
-    let sl = tokio::time::sleep(dur);
-    let Some(s) = sig else { return (sl.await, Ok(())).1 };
-    if let futures_util::future::Either::Right(r) = crate::select_either(sl, s.aborted_with_reason()).await {
-      return Err(HttpError::aborted(r));
-    }
-  }
-  #[cfg(target_arch = "wasm32")]
-  let _ = (dur, sig);
+#[cfg(target_arch = "wasm32")]
+async fn sleep_with_abort(_: Duration, _: Option<&AbortSignal>) -> Result<(), HttpError> {
   Ok(())
+}
+#[cfg(not(target_arch = "wasm32"))]
+async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>) -> Result<(), HttpError> {
+  bail_if!(dur.is_zero(), Ok(()));
+  let Some(s) = sig else { return (tokio::time::sleep(dur).await, Ok(())).1 };
+  let (fut, timer) = (s.aborted_with_reason(), tokio::time::sleep(dur));
+  futures_util::pin_mut!(fut, timer);
+  match futures_util::future::select(timer, fut).await {
+    futures_util::future::Either::Left(_) => Ok(()),
+    futures_util::future::Either::Right((r, _)) => Err(HttpError::aborted(r)),
+  }
 }
 
 pub struct RequestBuilder<'a> {
@@ -491,13 +465,12 @@ impl RequestBuilder<'_> {
   pub fn try_clone(&self) -> Option<Self> {
     Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() })
   }
-  pub fn bearer_auth(mut self, tok: impl AsRef<str>) -> Self {
-    if is_valid_http_field_value(tok.as_ref()) {
-      self.header("authorization", format!("Bearer {}", tok.as_ref()))
-    } else {
-      self.build_err.get_or_insert_with(|| HttpError::config_error("invalid bearer token"));
-      self
-    }
+  fn with_err(mut self, msg: &str) -> Self {
+    self.build_err.get_or_insert_with(|| HttpError::config_error(msg));
+    self
+  }
+  pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self {
+    if is_valid_http_field_value(tok.as_ref()) { self.header("authorization", format!("Bearer {}", tok.as_ref())) } else { self.with_err("invalid bearer token") }
   }
   pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self {
     (self.req = self.req.params(pairs), self).1
@@ -505,24 +478,17 @@ impl RequestBuilder<'_> {
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
     (self.req = self.req.form_pairs(p), self).1
   }
-  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(mut self, u: U, p: Option<P>) -> Self {
-    if u.as_ref().contains(':') {
-      self.build_err.get_or_insert_with(|| HttpError::config_error("basic auth username must not contain ':'"));
-      return self;
-    }
-    self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)))
+  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
+    if u.as_ref().contains(':') { self.with_err("basic auth username must not contain ':'") } else { self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref))) }
   }
   pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Self {
     match self.req.query(v) {
-      Ok(r) => self.req = r,
-      Err(e) => (self.req, _) = (RequestConfig::default(), self.build_err.get_or_insert(e)),
+      Ok(r) => (self.req = r, self).1,
+      Err(e) => ((self.req, _) = (RequestConfig::default(), self.build_err.get_or_insert(e)), self).1,
     }
-    self
   }
   pub async fn send(mut self) -> Result<HttpResponse, HttpError> {
-    if let Some(err) = self.build_err.take() {
-      return Err(err);
-    }
+    self.build_err.take().map_or(Ok(()), Err)?;
     (self.method.as_ref() != "GET").then(|| self.req.method = Some(self.method.into_owned()));
     self.http.request(&self.url, self.req).await
   }
