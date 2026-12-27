@@ -62,6 +62,12 @@ fn push_idx_seg(mut err: EvalErr, i: usize) -> EvalErr {
   _ = err.as_mut().map(|e| e.0.push(PathSegment::Index(i)));
   err
 }
+#[cold]
+#[inline(never)]
+fn err_prop_name(err: EvalErr, key: &str) -> EvalErr {
+  let se = into_schema_error(err);
+  Some(Box::new((Vec::new(), Ok(format!("invalid property name \"{key}\": {}", se.message)))))
+}
 #[inline(always)]
 fn err_key<const SILENT: bool>(err: EvalErr, k: &str) -> EvalErr {
   if SILENT { None } else { push_key(err, k) }
@@ -189,7 +195,7 @@ fn cow_vec<'a, T: Clone>(out: &'a mut Option<Vec<T>>, prefix: &[T], cap: usize) 
 type Span = (u32, u32);
 type CompiledField = (Span, u32, u32);
 type CompiledStrSet = (Span, Option<(u64, SlotTable)>);
-type CompiledObject = (Span, u32, Span, usize, usize, u32, u32);
+type CompiledObject = (Span, u32, Span, usize, usize, u32, u32, u32);
 type DetectedTag<'a> = (&'a str, u64, Vec<&'a str>, Option<(u64, SlotTable)>);
 #[inline(never)]
 fn all_ints_in_range(arr: &[ConfigValue], min: i64, max: i64) -> bool {
@@ -206,7 +212,11 @@ fn all_ints_in_range(arr: &[ConfigValue], min: i64, max: i64) -> bool {
 }
 fn tag_of(f: &Field) -> Option<&str> {
   (f.required && f.default.is_none()).then(|| match &f.schema {
-    SchemaType::String { one_of: Some(vs), .. } if vs.len() == 1 => Some(vs[0].as_str()),
+    SchemaType::String { min_len, max_len, one_of: Some(vs), format }
+      if vs.len() == 1 && ((min_len.is_none() && max_len.is_none() && format.is_none()) || check_str::<true>(&vs[0], min_len.unwrap_or(0), max_len.unwrap_or(usize::MAX), *format).is_ok()) =>
+    {
+      Some(vs[0].as_str())
+    }
     SchemaType::Const(ConfigValue::String(s)) => Some(s.as_str()),
     _ => None,
   })?
@@ -255,6 +265,7 @@ enum CompiledNode {
   Conditional(u32),
   Ref(u32),
   UnresolvedRef(Span),
+  PropertyNames(u32, u32),
   Limit(bool),
 }
 const _: () = assert!(std::mem::size_of::<CompiledNode>() <= 16);
@@ -348,7 +359,7 @@ impl CompiledSchema {
         CompiledNode::Tuple(_) => 16,
         CompiledNode::Object(..) => 32,
         CompiledNode::Optional(inner) => 1 | masks[inner as usize],
-        CompiledNode::Ref(t) => masks[t as usize],
+        CompiledNode::Ref(t) | CompiledNode::PropertyNames(t, _) => masks[t as usize],
         CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
         CompiledNode::AllOf(vspan) => self.variant_slice(vspan).iter().fold(63u8, |a, &(v, _)| a & masks[v as usize]),
         CompiledNode::Const(ci) => 1u8 << self.vals[ci as usize].kind_idx(),
@@ -374,7 +385,7 @@ impl CompiledSchema {
       let any = |sp: Span| self.variant_slice(sp).iter().any(|&(v, _)| has(v));
       let hd = !self.has_defaults[i]
         && match self.nodes[i] {
-          CompiledNode::Ref(t) | CompiledNode::Optional(t) => has(t),
+          CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::PropertyNames(t, _) => has(t),
           CompiledNode::Object(oid, _) => self.fields[self.objects[oid as usize].0.0 as usize..self.objects[oid as usize].0.1 as usize].iter().any(|cf| has(cf.1)) || has(self.objects[oid as usize].1),
           CompiledNode::Union(uid) => any(self.unions[uid as usize].0),
           CompiledNode::AllOf(vspan) => any(vspan),
@@ -429,7 +440,7 @@ impl CompiledSchema {
       SchemaType::Optional { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, hd)| (CompiledNode::Optional(c), hd))?,
       SchemaType::Map { values, min_properties, max_properties } => {
         let ((c, hd), ms) = (self.compile_node(values, depth + 1, defs, hr)?, (self.bitmasks.extend_from_slice(&[0, 0]), self.bitmasks.len() as u32 - 2).1);
-        (CompiledNode::Object(push_idx(&mut self.objects, ((0, 0), c, (0, 0), min_properties.unwrap_or(0), max_properties.unwrap_or(usize::MAX), NO_IDX, ms)), true), hd)
+        (CompiledNode::Object(push_idx(&mut self.objects, ((0, 0), c, (0, 0), min_properties.unwrap_or(0), max_properties.unwrap_or(usize::MAX), NO_IDX, ms, NO_IDX)), true), hd)
       }
       SchemaType::Object { fields, additional, min_properties, max_properties, dependent_required } => {
         let (fs, flen, ms, mut any_def) = (self.fields.len(), fields.len(), self.bitmasks.len(), false);
@@ -459,7 +470,7 @@ impl CompiledSchema {
           let (ts, rs) = (self.push_str(t), self.push_str_set(r.iter().map(String::as_str), None).0);
           self.dep_reqs.push((ts, rs));
         }
-        let obj = ((fs as u32, (fs + flen) as u32), addl, (dep_start, self.dep_reqs.len() as u32), min_properties.unwrap_or(0), max_properties.unwrap_or(usize::MAX), lookup, ms as u32);
+        let obj = ((fs as u32, (fs + flen) as u32), addl, (dep_start, self.dep_reqs.len() as u32), min_properties.unwrap_or(0), max_properties.unwrap_or(usize::MAX), lookup, ms as u32, NO_IDX);
         (CompiledNode::Object(push_idx(&mut self.objects, obj), false), any_def)
       }
       SchemaType::Union { variants } | SchemaType::OneOf { variants } => {
@@ -510,6 +521,18 @@ impl CompiledSchema {
         undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { defs.insert(k, p) } else { defs.remove(k) });
         return Some(hd);
       }
+      SchemaType::PropertyNames { inner, names } => {
+        let (names_n, _) = self.compile_node(names, depth + 1, defs, hr)?;
+        if matches!(&**inner, SchemaType::Object { .. } | SchemaType::Map { .. }) {
+          let hd = self.compile_into_slot(idx, inner, depth, defs, hr)?;
+          if let CompiledNode::Object(oid, _) = self.nodes[idx] {
+            self.objects[oid as usize].7 = names_n;
+          }
+          return Some(hd);
+        }
+        let (in_n, hd) = self.compile_node(inner, depth + 1, defs, hr)?;
+        (CompiledNode::PropertyNames(in_n, names_n), hd)
+      }
     };
     (self.nodes[idx], self.has_defaults[idx]) = (node, has_def);
     Some(has_def)
@@ -529,6 +552,32 @@ impl CompiledSchema {
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn eval_val<const SILENT: bool>(&self, node: u32, val: &ConfigValue, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
     if self.validate_leaf(node, val) { Ok(()) } else { self.eval_node::<SILENT, ()>(node, val, d, steps) }
+  }
+  #[inline(never)]
+  fn check_prop_name<const SILENT: bool>(&self, names_node: u32, key: &str, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
+    if d >= MAX_SCHEMA_DEPTH {
+      return Err(err_plain::<SILENT>(|| limit_err(false)));
+    }
+    let res = match self.nodes[names_node as usize] {
+      CompiledNode::String(min_l, max_l) => check_str::<SILENT>(key, min_l as usize, if max_l == u32::MAX { usize::MAX } else { max_l as usize }, None),
+      CompiledNode::StringConst(sp) => {
+        eq_span(self.strings.as_bytes(), sp, key.as_bytes()).then_some(()).ok_or_else(|| err_plain::<SILENT>(|| format!("value must be one of [{:?}]", self.str_at(sp))))
+      }
+      CompiledNode::StringRule(ri) => {
+        if self.check_str_rule_fast(ri, key) {
+          Ok(())
+        } else {
+          let (mn, mx, fmt, set) = &self.str_rules[ri as usize];
+          check_str::<SILENT>(key, *mn, *mx, *fmt).and_then(|()| {
+            set.as_ref().filter(|(sp, l)| find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, key).is_none()).map_or(Ok(()), |(sp, _)| {
+              Err(err_plain::<SILENT>(|| format!("value must be one of {:?}", self.str_spans[sp.0 as usize..sp.1 as usize].iter().map(|&x| self.str_at(x)).collect::<Vec<_>>())))
+            })
+          })
+        }
+      }
+      _ => self.eval_val::<SILENT>(names_node, &ConfigValue::String(key.to_owned()), d, steps),
+    };
+    res.map_err(|e| if SILENT { None } else { err_prop_name(e, key) })
   }
   #[cold]
   fn check_dep_req<const SILENT: bool>(&self, obj: &CompiledObject, fields: &[CompiledField], seen: &[u64], entries: &ConfigObject) -> Result<(), EvalErr> {
@@ -566,6 +615,9 @@ impl CompiledSchema {
     let seen = if mw == 1 { &mut s1[..] } else { (large.resize(mw, 0), &mut large[..]).1 };
     let (mut first_unknown, mut out, target_cap, mut cursor, child_depth) = (None::<&str>, None::<Vec<(String, ConfigValue)>>, entries.len().max(fields.len()), 0usize, d + 1);
     for (i, (k, v)) in slice.iter().enumerate() {
+      if obj.7 != NO_IDX {
+        self.check_prop_name::<SILENT>(obj.7, k, child_depth, steps)?;
+      }
       let node_id = if let Some(idx) = if cursor < fields.len() && eq_span(bytes, fields[cursor].0, k.as_bytes()) { Some(cursor) } else { find_span(lookup, bytes, fields, |cf| cf.0, k) } {
         (cursor = if idx < cursor { usize::MAX } else { idx + 1 }, seen[idx >> 6] |= 1u64 << (idx & 63), fields[idx].1).2
       } else if obj.1 >= ADDL_OPEN {
@@ -589,6 +641,9 @@ impl CompiledSchema {
       while rem != 0 {
         let (name_sp, node_id, def_idx) = fields[(wi << 6) + rem.trailing_zeros() as usize];
         let (cd, fname) = ((rem &= rem - 1, &self.defaults[def_idx as usize]).1, self.str_at(name_sp));
+        if obj.7 != NO_IDX {
+          self.check_prop_name::<SILENT>(obj.7, fname, child_depth, steps)?;
+        }
         let resolved =
           if cd.3 { None } else { self.eval_node::<SILENT, Option<ConfigValue>>(node_id, &cd.1, child_depth, steps).map_err(|e| err_key::<SILENT>(e, fname))? }.unwrap_or_else(|| cd.1.clone());
         cow_vec(&mut out, slice, target_cap).push((fname.to_owned(), resolved));
@@ -647,12 +702,13 @@ impl CompiledSchema {
       N::Enum(_) => "enum",
       N::Conditional(_) => "conditional",
       N::Ref(_) | N::UnresolvedRef(_) => "ref",
+      N::PropertyNames(t, _) => self.node_name(t),
       N::Limit(_) => "schema",
     }
   }
   #[inline(always)]
   fn obj_fast_ok(&self, obj: &CompiledObject, d: usize) -> bool {
-    obj.2.0 == obj.2.1 && d + 1 < MAX_SCHEMA_DEPTH && (obj.3..=obj.4).contains(&((obj.0.1 - obj.0.0) as usize))
+    obj.2.0 == obj.2.1 && obj.7 == NO_IDX && d + 1 < MAX_SCHEMA_DEPTH && (obj.3..=obj.4).contains(&((obj.0.1 - obj.0.0) as usize))
   }
   #[inline(never)]
   fn validate_obj_arr<const SILENT: bool>(&self, oid: u32, arr: &[ConfigValue], d: usize, base: usize, steps: &mut usize) -> Result<(), EvalErr> {
@@ -717,7 +773,13 @@ impl CompiledSchema {
           let (obj, (ek, ev)) = (&self.objects[oid as usize], &slice[1 - pos]);
           let f = &self.fields[obj.0.0 as usize..obj.0.1 as usize];
           let fi = usize::from(f.len() == 2 && eq_span(bytes, f[0].0, field_str.as_bytes()));
-          if f.len() == 2 && obj.2.0 == obj.2.1 && (obj.3..=obj.4).contains(&2) && eq_span(bytes, f[fi].0, ek.as_bytes()) && self.eval_val::<true>(f[fi].1, ev, cd + 1, steps).is_ok() {
+          if f.len() == 2
+            && obj.2.0 == obj.2.1
+            && obj.7 == NO_IDX
+            && (obj.3..=obj.4).contains(&2)
+            && eq_span(bytes, f[fi].0, ek.as_bytes())
+            && self.eval_val::<true>(f[fi].1, ev, cd + 1, steps).is_ok()
+          {
             return Ok(M::default());
           }
         }
@@ -823,6 +885,15 @@ impl CompiledSchema {
           (node, d) = (b, d + 1);
           continue;
         }
+        (CompiledNode::PropertyNames(in_n, names_n), v) => {
+          if let V::Object(entries) = v {
+            for (k, _) in entries.as_slice() {
+              self.check_prop_name::<SILENT>(names_n, k, d + 1, steps)?;
+            }
+          }
+          (node, d) = (in_n, d + 1);
+          continue;
+        }
         (CompiledNode::UnresolvedRef(sp), _) => Err(err_plain::<SILENT>(|| format!("unresolved schema reference \"{}\"", self.str_at(sp)))),
         (CompiledNode::Limit(node), _) => Err(err_plain::<SILENT>(|| if node { format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})") } else { limit_err(false) })),
         (_, got) => Err(err_plain::<SILENT>(|| format!("expected {}, got {}", self.node_name(node), got.kind()))),
@@ -900,6 +971,11 @@ fn hash_schema(h: &mut (u64, u64, usize), schema: &SchemaType, d: usize, seed: u
     SchemaType::Defs { defs, root } => {
       hash_mix(h, 17 ^ ((defs.len() as u64) << 16));
       (defs.iter().for_each(|(k, v)| extra(h, hash_str_with_seed(k, seed), Some(v))), hash_schema(h, root, d + 1, seed)).1
+    }
+    SchemaType::PropertyNames { inner, names } => {
+      hash_mix(h, 18);
+      hash_schema(h, inner, d + 1, seed);
+      hash_schema(h, names, d + 1, seed);
     }
     _ => {}
   }

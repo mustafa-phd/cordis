@@ -88,6 +88,44 @@ impl SlotTable {
     t
   }
   #[inline(always)]
+  pub(super) fn lookup_slot(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
+    let (slots, tag, Some(mask)) = (&*self.0, ((hash >> 57) as u32) << 24, self.0.len().checked_sub(1)) else { return None };
+    let mut pos = (hash as usize) & mask;
+    loop {
+      match slots[pos] {
+        EMPTY_SLOT => return None,
+        s if (s & SLOT_TAG_MASK) == tag && eq((s & SLOT_IDX_MASK) as usize) => return Some((pos, (s & SLOT_IDX_MASK) as usize)),
+        _ => pos = (pos + 1) & mask,
+      }
+    }
+  }
+  pub(super) fn replace_index(&mut self, hash: u64, old_idx: usize, new_idx: usize) {
+    let Some(mask) = self.0.len().checked_sub(1) else { return };
+    let slots = &mut *self.0;
+    let mut pos = (hash as usize) & mask;
+    while slots[pos] != EMPTY_SLOT {
+      if (slots[pos] & SLOT_IDX_MASK) as usize == old_idx {
+        slots[pos] = (slots[pos] & SLOT_TAG_MASK) | (new_idx as u32 & SLOT_IDX_MASK);
+        return;
+      }
+      pos = (pos + 1) & mask;
+    }
+  }
+  pub(super) fn remove_slot(&mut self, rem_pos: usize, mut hash_at: impl FnMut(usize) -> u64) {
+    let Some(mask) = self.0.len().checked_sub(1) else { return };
+    let slots = &mut *self.0;
+    let (mut hole, mut cur) = (rem_pos, (rem_pos + 1) & mask);
+    while slots[cur] != EMPTY_SLOT {
+      let ideal = (hash_at((slots[cur] & SLOT_IDX_MASK) as usize) as usize) & mask;
+      if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
+        slots[hole] = slots[cur];
+        hole = cur;
+      }
+      cur = (cur + 1) & mask;
+    }
+    slots[hole] = EMPTY_SLOT;
+  }
+  #[inline(always)]
   pub(super) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
     let (slots, tag, Some(mask)) = (&*self.0, ((hash >> 57) as u32) << 24, self.0.len().checked_sub(1)) else { return Err(0) };
     let mut pos = (hash as usize) & mask;
@@ -244,13 +282,30 @@ impl ConfigObject {
     }
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
-    let (idx, inner) = (self.pos(key, None)?, self.data_mut());
-    let removed = if inner.1.0.is_empty() { inner.0.remove(idx).1 } else { inner.0.swap_remove(idx).1 };
+    let d = self.0.as_deref()?;
+    let (seed, rem_pos, idx) = if d.1.0.is_empty() {
+      (0, 0, d.0.iter().position(|(k, _)| k.as_bytes() == key.as_bytes())?)
+    } else {
+      let seed = hash_seed();
+      let (sp, idx) = d.1.lookup_slot(hash_str_with_seed(key, seed), |i| d.0[i].0.as_bytes() == key.as_bytes())?;
+      (seed, sp, idx)
+    };
+    let inner = self.data_mut();
+    let indexed = !inner.1.0.is_empty();
+    let last_idx = inner.0.len() - 1;
+    let removed = if indexed { inner.0.swap_remove(idx).1 } else { inner.0.remove(idx).1 };
     let len = inner.0.len();
     if len == 0 {
-      self.0 = None
-    } else {
-      inner.1 = if len > OBJECT_INDEX_THRESHOLD { rebuild_index(&inner.0) } else { SlotTable::default() }
+      self.0 = None;
+    } else if indexed {
+      if len <= OBJECT_INDEX_THRESHOLD {
+        inner.1 = SlotTable::default();
+      } else {
+        if idx != last_idx {
+          inner.1.replace_index(hash_str_with_seed(&inner.0[idx].0, seed), last_idx, idx);
+        }
+        inner.1.remove_slot(rem_pos, |i| hash_str_with_seed(&inner.0[i].0, seed));
+      }
     }
     Some(removed)
   }

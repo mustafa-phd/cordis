@@ -428,3 +428,83 @@ fn human_readable_serializer_and_serde_depth_guards() {
   }
   assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
 }
+
+#[test]
+fn config_object_o1_remove_backward_shift_collisions_and_large_scale() {
+  // High-load-factor table (22 entries -> 32-slot table, ~69% load, guaranteed probe chains & wrap-around)
+  let (mut obj, mut exp) = (ConfigObject::new(), Vec::new());
+  for i in 0..22_i64 {
+    let k = format!("slot_key_{i:02}");
+    obj.insert(k.clone(), cfg_val!(i));
+    exp.push((k, cfg_val!(i)));
+  }
+  assert_obj(&obj, &exp);
+
+  // COW preservation on indexed object: missing key and present key removal
+  let snap = obj.clone();
+  let mut cow = obj.clone();
+  assert_eq!(cow.remove("nonexistent_key"), None);
+  assert_obj(&cow, &exp);
+  assert_eq!(cow.remove("slot_key_00"), Some(cfg_val!(0)));
+  assert_obj(&snap, &exp);
+  assert_eq!(cow.get("slot_key_00"), None);
+  assert_eq!(cow.get("slot_key_21"), Some(&cfg_val!(21)));
+
+  // Remove first, last, middle, and interleaved entries down across OBJECT_INDEX_THRESHOLD to empty
+  let order = [0usize, 21, 10, 1, 19, 5, 14, 2, 18, 7, 13, 3, 17, 8, 12, 4, 16, 9, 11, 6, 15, 20];
+  for idx in order {
+    let k = format!("slot_key_{idx:02}");
+    let pos = exp.iter().position(|(ek, _)| ek == &k).unwrap();
+    let expected = if exp.len() > 8 { exp.swap_remove(pos).1 } else { exp.remove(pos).1 };
+    assert_eq!(obj.remove(&k), Some(expected));
+    assert_eq!(obj.remove(&k), None);
+    assert_obj(&obj, &exp);
+  }
+  assert!(obj.is_empty());
+
+  // Re-insert past threshold, overwrite, remove every even key, then re-insert with new values
+  for i in 0..40_i64 {
+    let k = format!("re_{i:02}");
+    obj.insert(k.clone(), cfg_val!(i));
+    exp.push((k, cfg_val!(i)));
+  }
+  for i in (0..40).step_by(2) {
+    let k = format!("re_{i:02}");
+    let pos = exp.iter().position(|(ek, _)| ek == &k).unwrap();
+    let expected = exp.swap_remove(pos).1;
+    assert_eq!(obj.remove(&k), Some(expected));
+  }
+  assert_obj(&obj, &exp);
+  for i in (0..40_i64).step_by(2) {
+    let k = format!("re_{i:02}");
+    obj.insert(k.clone(), cfg_val!(i + 500));
+    exp.push((k, cfg_val!(i + 500)));
+  }
+  assert_obj(&obj, &exp);
+
+  // Large-object repeated deletion (4,096 keys removed in interleaved stride order — O(n) total)
+  const N: usize = 4_096;
+  let mut big = ConfigObject::with_capacity(N);
+  for i in 0..N {
+    big.insert(format!("big_{i:04}"), cfg_val!(i as i64));
+  }
+  // Stride 157 is coprime to 4096, visiting every index exactly once in scrambled order
+  let mut idx = 0usize;
+  for step in 0..N {
+    let k = format!("big_{idx:04}");
+    assert_eq!(big.remove(&k), Some(cfg_val!(idx as i64)));
+    assert_eq!(big.get(&k), None);
+    if step % 512 == 0 {
+      let probe = (idx + 157) % N;
+      if step + 1 < N {
+        assert_eq!(big.get(&format!("big_{probe:04}")), Some(&cfg_val!(probe as i64)));
+      }
+    }
+    idx = (idx + 157) % N;
+  }
+  assert!(big.is_empty());
+  for i in 0..64_i64 {
+    big.insert(format!("post_{i}"), cfg_val!(i));
+  }
+  assert_eq!((big.len(), big.get("post_0"), big.get("post_63")), (64, Some(&cfg_val!(0)), Some(&cfg_val!(63))));
+}
