@@ -1669,21 +1669,27 @@ fn map_ssr_err_with_slot(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> T
   }
 }
 
-fn check_max_output(len: usize, max_output_bytes: Option<usize>, opts: Option<&RenderOptions>) -> Result<(), TemplateError> {
-  if let Some(max) = max_output_bytes
-    && len > max
-  {
-    let err = SsrError::Limit(format!("output exceeded max_output_bytes ({max})"));
-    if let Some(o) = opts {
-      o.notify_error(&err);
-    }
-    return Err(TemplateError::Render(err.to_string()));
-  }
-  Ok(())
+#[inline]
+fn aborted_err(opts: &RenderOptions) -> TemplateError {
+  let err = SsrError::Aborted;
+  opts.notify_error(&err);
+  TemplateError::Render(err.to_string())
+}
+
+#[inline]
+fn check_not_aborted(opts: &RenderOptions) -> Result<(), TemplateError> {
+  if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { Err(aborted_err(opts)) } else { Ok(()) }
 }
 
 fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Result<(), TemplateError> {
-  check_max_output(len, opts.max_output_bytes, Some(opts))
+  if let Some(max) = opts.max_output_bytes
+    && len > max
+  {
+    let err = SsrError::Limit(format!("output exceeded max_output_bytes ({max})"));
+    opts.notify_error(&err);
+    return Err(TemplateError::Render(err.to_string()));
+  }
+  Ok(())
 }
 
 fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
@@ -1706,9 +1712,11 @@ fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx
   Ok(seg_buf)
 }
 
-pub(crate) fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>) -> Result<String, TemplateError> {
+pub(crate) fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>, opts: &RenderOptions) -> Result<String, TemplateError> {
+  check_not_aborted(opts)?;
   let html = eval_root(tpl, props, ctx, false)?.into_string();
-  check_max_output(html.len(), ctx.max_output_bytes, None)?;
+  check_not_aborted(opts)?;
+  check_max_output_with_opts(html.len(), opts)?;
   Ok(html)
 }
 
@@ -1725,7 +1733,7 @@ pub(crate) fn render_raw_via_ssr_sync(html: String, opts: &RenderOptions) -> Res
 }
 
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
-  let html = eval_to_string(tpl, props, EvalCtx::from_render_context(ctx))?;
+  let html = eval_to_string(tpl, props, EvalCtx::from_render_context(ctx), &ctx.options)?;
   if !has_bootstrap(&ctx.options) {
     return Ok(html);
   }
@@ -1733,8 +1741,19 @@ pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, Template
 }
 
 pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
+  if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+    check_not_cancelled(ctx.cancel.as_ref())?;
+    let slot_errors = SlotErrorStore::default();
+    return Ok(TemplateStream::new(render_stream_with_options(Html::Empty, ctx.options.clone()), ctx.cancel.clone(), slot_errors));
+  }
   let seg_buf = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?;
-  if seg_buf.segs.is_empty() && !has_bootstrap(&ctx.options) && ctx.options.abort_signal.is_none() && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
+  if seg_buf.segs.is_empty()
+    && !has_bootstrap(&ctx.options)
+    && ctx.options.abort_signal.is_none()
+    && ctx.options.on_shell_ready.is_none()
+    && ctx.options.on_all_ready.is_none()
+    && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max)
+  {
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::ready(seg_buf.buf, ctx.cancel.clone()));
   }
@@ -1809,17 +1828,10 @@ pub(crate) fn eval_async_segments(tpl: &CompiledTemplate, props: &HashMap<String
 }
 
 pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderContext) -> Result<String, TemplateError> {
-  let notify_aborted = || {
-    let err = SsrError::Aborted;
-    ctx.options.notify_error(&err);
-    TemplateError::Render(err.to_string())
-  };
   let bootstrap = has_bootstrap(&ctx.options);
   if !bootstrap && seg_buf.segs.is_empty() && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
     check_not_cancelled(ctx.cancel.as_ref())?;
-    if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
-      return Err(notify_aborted());
-    }
+    check_not_aborted(&ctx.options)?;
     return Ok(seg_buf.buf);
   }
   if !bootstrap {
@@ -1839,9 +1851,7 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
       }
     }
     if pending_count == 1 && !has_dynamic_fb && ctx.options.error_fallback.is_none() && ctx.options.max_suspense_boundaries.is_none_or(|m| m >= 1) {
-      if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
-        return Err(notify_aborted());
-      }
+      check_not_aborted(&ctx.options)?;
       check_max_output_with_opts(total_static, &ctx.options)?;
       let handle_slot_err = |ssr_err: SsrError, tpl_err: TemplateError, fb: Option<&str>| -> Result<String, TemplateError> {
         ctx.options.notify_error(&ssr_err);
@@ -1856,7 +1866,7 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
           match await_single_slot(src, static_fb.as_deref(), ctx.cancel.as_ref(), &ctx.options).await {
             Ok(s) => s,
             Err(SingleSlotErr::Cancelled(err)) => return Err(err),
-            Err(SingleSlotErr::Aborted) => return Err(notify_aborted()),
+            Err(SingleSlotErr::Aborted) => return Err(aborted_err(&ctx.options)),
             Err(SingleSlotErr::Timeout(msg)) => handle_slot_err(SsrError::Timeout(msg.clone()), TemplateError::Render(msg), static_fb.as_deref())?,
             Err(SingleSlotErr::Deferred(err)) => handle_slot_err(SsrError::Deferred(err.to_string()), err, static_fb.as_deref())?,
           }
