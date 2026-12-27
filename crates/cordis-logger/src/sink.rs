@@ -131,39 +131,30 @@ const STATIC_ERRS: [&str; 4] = ["console exporter queue full; record dropped", "
 
 #[derive(Default)]
 pub(crate) struct ErrorSlot {
-  // High 32 bits: epoch (Even = no error; Odd = error active). Low 8 bits: static_kind (0 = dynamic; 1..=4 = STATIC_ERRS[kind - 1]).
+  // High 32 bits: epoch (odd = active). Low 8 bits: 0 = dynamic (`err`), 1..=4 = `STATIC_ERRS[k - 1]`.
   state: CachePadded<AtomicU64>,
   err: Mutex<Option<String>>,
 }
 impl ErrorSlot {
-  #[inline]
-  const fn pack(epoch: u32, kind: u8) -> u64 {
-    ((epoch as u64) << 32) | (kind as u64)
-  }
-  #[inline]
-  const fn unpack(state: u64) -> (u32, u8) {
-    ((state >> 32) as u32, state as u8)
-  }
-  #[inline]
-  fn static_msg(kind: u8) -> Option<String> {
-    (kind as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)).map(|s| (*s).to_owned())
-  }
-  #[inline]
+  #[cold]
   fn bump_odd(&self, kind: u8) {
     let _ = self.state.0.try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
-      let cur = (st >> 32) as u32;
-      Some(Self::pack(cur.wrapping_add(1 + (cur & 1)), kind))
+      let ep = (st >> 32) as u32;
+      Some((u64::from(ep.wrapping_add(1 + (ep & 1))) << 32) | u64::from(kind))
     });
   }
-  #[inline]
-  fn load_active(&self) -> Option<Option<String>> {
-    let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
-    ((epoch & 1) != 0).then(|| Self::static_msg(kind))
+  fn static_msg(st: u64) -> Option<String> {
+    (st as u8 as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)).map(|s| (*s).to_owned())
   }
   pub(crate) fn get(&self) -> Option<String> {
-    self.load_active()?.or_else(|| {
+    let st = self.state.0.load(Ordering::Acquire);
+    if ((st >> 32) & 1) == 0 {
+      return None;
+    }
+    Self::static_msg(st).or_else(|| {
       let g = lock(&self.err);
-      self.load_active()?.or_else(|| g.clone())
+      let st = self.state.0.load(Ordering::Acquire);
+      (((st >> 32) & 1) != 0).then(|| Self::static_msg(st).or_else(|| g.clone())).flatten()
     })
   }
   #[cold]
@@ -176,48 +167,41 @@ impl ErrorSlot {
   fn epoch_relaxed(&self) -> u32 {
     (self.state.0.load(Ordering::Relaxed) >> 32) as u32
   }
-  #[cold]
-  #[cfg(not(target_arch = "wasm32"))]
-  fn set_static_err(&self, kind: u8) {
-    self.bump_odd(kind);
-  }
   #[inline]
   #[cfg(not(target_arch = "wasm32"))]
   fn clear_if_epoch(&self, expected: u32) {
-    let st = self.state.0.load(Ordering::Relaxed);
-    let cur = (st >> 32) as u32;
-    if (cur & 1) != 0 && cur == expected {
-      self.clear_if_epoch_slow(expected, st);
+    if (expected & 1) != 0 {
+      let st = self.state.0.load(Ordering::Relaxed);
+      if (st >> 32) as u32 == expected {
+        self.clear_slow(expected, st);
+      }
     }
   }
   #[cold]
   #[cfg(not(target_arch = "wasm32"))]
-  fn clear_if_epoch_slow(&self, expected: u32, st: u64) {
-    let next = Self::pack(expected.wrapping_add(1), 0);
+  fn clear_slow(&self, expected: u32, st: u64) {
+    let next = u64::from(expected.wrapping_add(1)) << 32;
     if (st as u8) != 0 {
       let _ = self.state.0.compare_exchange(st, next, Ordering::AcqRel, Ordering::Relaxed);
       return;
     }
     let mut g = lock(&self.err);
-    let cur_st = self.state.0.load(Ordering::Acquire);
-    let (cur, kind) = Self::unpack(cur_st);
-    if (cur & 1) != 0 && cur == expected && self.state.0.compare_exchange(cur_st, next, Ordering::AcqRel, Ordering::Relaxed).is_ok() && kind == 0 {
+    let cur = self.state.0.load(Ordering::Acquire);
+    if (cur >> 32) as u32 == expected && self.state.0.compare_exchange(cur, next, Ordering::AcqRel, Ordering::Relaxed).is_ok() && (cur as u8) == 0 {
       *g = None;
     }
   }
   #[cfg(target_arch = "wasm32")]
   fn set(&self, err: Option<String>) {
-    match err {
-      Some(e) => self.set_err(e),
-      None if ((self.state.0.load(Ordering::Relaxed) >> 32) as u32 & 1) != 0 => {
-        let mut g = lock(&self.err);
-        let cur_st = self.state.0.load(Ordering::Acquire);
-        let cur = (cur_st >> 32) as u32;
-        if (cur & 1) != 0 && self.state.0.compare_exchange(cur_st, Self::pack(cur.wrapping_add(1), 0), Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-          *g = None;
-        }
+    if let Some(e) = err {
+      self.set_err(e);
+    } else if ((self.state.0.load(Ordering::Relaxed) >> 32) & 1) != 0 {
+      let mut g = lock(&self.err);
+      let cur = self.state.0.load(Ordering::Acquire);
+      let ep = (cur >> 32) as u32;
+      if (ep & 1) != 0 && self.state.0.compare_exchange(cur, u64::from(ep.wrapping_add(1)) << 32, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        *g = None;
       }
-      None => {}
     }
   }
 }
@@ -891,7 +875,7 @@ mod backend {
     #[cold]
     fn fail(&self, disconnected: bool) -> Result<(), String> {
       let idx = usize::from(self.err_base) + usize::from(disconnected);
-      self.last_error.set_static_err((idx + 1) as u8);
+      self.last_error.bump_odd((idx + 1) as u8);
       Err(STATIC_ERRS[idx].to_owned())
     }
   }

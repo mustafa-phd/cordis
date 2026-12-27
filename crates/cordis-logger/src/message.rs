@@ -311,6 +311,30 @@ impl Bindings {
 
 const MAX_ITER_LAYERS: usize = MAX_SPAN_CHAIN_DEPTH + 2;
 
+#[inline]
+pub(crate) fn next_merged_layer<'a>(layers: &mut [&'a [(String, LogValue)]]) -> Option<(&'a str, &'a LogValue)> {
+  let mut min_key: Option<&'a str> = None;
+  for layer in layers.iter() {
+    if let Some(first) = layer.first() {
+      let k = first.0.as_str();
+      if min_key.is_none_or(|m| k < m) {
+        min_key = Some(k);
+      }
+    }
+  }
+  let key = min_key?;
+  let mut val: Option<&'a LogValue> = None;
+  for layer in layers.iter_mut() {
+    if let Some((first, rest)) = layer.split_first()
+      && first.0.as_str() == key
+    {
+      *layer = rest;
+      val = Some(&first.1);
+    }
+  }
+  val.map(|v| (key, v))
+}
+
 pub struct BindingsIter<'a> {
   layers: [&'a [(String, LogValue)]; MAX_ITER_LAYERS],
   count: u8,
@@ -319,27 +343,7 @@ impl<'a> Iterator for BindingsIter<'a> {
   type Item = (&'a str, &'a LogValue);
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let layers = &mut self.layers[..self.count as usize];
-    let mut min_key: Option<&'a str> = None;
-    for layer in layers.iter() {
-      if let Some(first) = layer.first() {
-        let k = first.0.as_str();
-        if min_key.is_none_or(|m| k < m) {
-          min_key = Some(k);
-        }
-      }
-    }
-    let key = min_key?;
-    let mut val: Option<&'a LogValue> = None;
-    for layer in layers.iter_mut() {
-      if let Some((first, rest)) = layer.split_first()
-        && first.0.as_str() == key
-      {
-        *layer = rest;
-        val = Some(&first.1);
-      }
-    }
-    val.map(|v| (key, v))
+    next_merged_layer(&mut self.layers[..self.count as usize])
   }
 }
 impl<'a> IntoIterator for &'a Bindings {

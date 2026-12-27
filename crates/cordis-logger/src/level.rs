@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use cordis_integrity::fx_hash_bytes;
+use cordis_integrity::fxhash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,21 +48,9 @@ pub(crate) const fn level_allows(limit: u8, level: u8) -> bool {
   level < limit.wrapping_add(1)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TableSlot {
-  off: u32,
-  len: u32,
-  level: u8,
-}
-impl TableSlot {
-  const EMPTY: Self = Self { off: 0, len: u32::MAX, level: 0 };
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PrefixMap {
-  entries: Vec<(Box<str>, u8)>,
-  arena: Box<[u8]>,
-  table: Box<[TableSlot]>,
+  entries: HashMap<Box<str>, u8, FxBuildHasher>,
   min_len: usize,
   max_len: usize,
   len_mask: u64,
@@ -85,28 +73,15 @@ fn skip_colons_back(nb: &[u8], mut p: usize) -> usize {
 }
 
 impl PrefixMap {
-  #[inline]
-  fn cmp_desc_len(a: &str, b: &str) -> std::cmp::Ordering {
-    b.len().cmp(&a.len()).then_with(|| a.cmp(b))
-  }
   pub(crate) fn from_hash_map(map: &HashMap<String, u8>, skip_default: bool) -> Self {
-    let mut entries: Vec<(Box<str>, u8)> = map.iter().filter(|(k, _)| !(skip_default && k.as_str() == "default")).map(|(k, &v)| (k.as_str().into(), v)).collect();
-    entries.sort_unstable_by(|a, b| Self::cmp_desc_len(&a.0, &b.0));
+    let entries = map.iter().filter(|(k, _)| !(skip_default && k.as_str() == "default")).map(|(k, &v)| (k.as_str().into(), v)).collect();
     let mut pm = Self { entries, ..Self::default() };
     pm.rebuild_meta();
     pm
   }
   fn rebuild_meta(&mut self) {
     (self.min_len, self.max_len, self.len_mask, self.first_mask, self.has_non_ascii) = (usize::MAX, 0, 0, 0, false);
-    if self.entries.is_empty() {
-      (self.arena, self.table) = (Box::new([]), Box::new([]));
-      return;
-    }
-    let mut arena = Vec::with_capacity(self.entries.iter().map(|(k, _)| k.len()).sum());
-    let cap = (self.entries.len() * 2).next_power_of_two();
-    let mask = cap - 1;
-    let mut table = vec![TableSlot::EMPTY; cap];
-    for (k, level) in &self.entries {
+    for k in self.entries.keys() {
       let (kb, len) = (k.as_bytes(), k.len());
       (self.min_len, self.max_len) = (self.min_len.min(len), self.max_len.max(len));
       if len < 64 {
@@ -117,54 +92,22 @@ impl PrefixMap {
         Some(_) => self.has_non_ascii = true,
         None => self.first_mask |= 1u128 << b':',
       }
-      let off = arena.len() as u32;
-      arena.extend_from_slice(kb);
-      let mut slot = (fx_hash_bytes(kb) as usize) & mask;
-      while table[slot].len != u32::MAX {
-        slot = (slot + 1) & mask;
-      }
-      table[slot] = TableSlot { off, len: len as u32, level: *level };
-    }
-    (self.arena, self.table) = (arena.into_boxed_slice(), table.into_boxed_slice());
-  }
-  #[inline]
-  fn find_slot(&self, key: &[u8]) -> Option<usize> {
-    let (mask, kl) = (self.table.len() - 1, key.len() as u32);
-    let mut slot = (fx_hash_bytes(key) as usize) & mask;
-    loop {
-      let e = self.table[slot];
-      if e.len == u32::MAX {
-        return None;
-      }
-      if e.len == kl && &self.arena[e.off as usize..(e.off + e.len) as usize] == key {
-        return Some(slot);
-      }
-      slot = (slot + 1) & mask;
     }
   }
   fn insert(&mut self, key: String, level: u8) {
-    match self.entries.binary_search_by(|(k, _)| Self::cmp_desc_len(k, &key)) {
-      Ok(idx) => {
-        self.entries[idx].1 = level;
-        if let Some(slot) = self.find_slot(key.as_bytes()) {
-          self.table[slot].level = level;
-        }
-      }
-      Err(idx) => {
-        self.entries.insert(idx, (key.into_boxed_str(), level));
-        self.rebuild_meta();
-      }
+    if self.entries.insert(key.into_boxed_str(), level).is_none() {
+      self.rebuild_meta();
     }
   }
   fn remove(&mut self, key: &str) -> Option<u8> {
-    let (_, old) = self.entries.remove(self.entries.binary_search_by(|(k, _)| Self::cmp_desc_len(k, key)).ok()?);
+    let old = self.entries.remove(key)?;
     self.rebuild_meta();
     Some(old)
   }
   #[inline]
   pub(crate) fn lookup_prefix(&self, name: &str) -> Option<u8> {
     let (nb, nlen) = (name.as_bytes(), name.len());
-    if self.table.is_empty() || nlen < self.min_len || (nlen > 0 && !if nb[0] < 128 { (self.first_mask & (1u128 << nb[0])) != 0 } else { self.has_non_ascii }) {
+    if self.entries.is_empty() || nlen < self.min_len || (nlen > 0 && !if nb[0] < 128 { (self.first_mask & (1u128 << nb[0])) != 0 } else { self.has_non_ascii }) {
       return None;
     }
     let mut end = if nlen <= self.max_len {
@@ -181,9 +124,9 @@ impl PrefixMap {
     };
     while end >= self.min_len {
       if (end >= 64 || (self.len_mask & (1u64 << end)) != 0)
-        && let Some(slot) = self.find_slot(&nb[..end])
+        && let Some(&level) = self.entries.get(&name[..end])
       {
-        return Some(self.table[slot].level);
+        return Some(level);
       }
       let mut p = end;
       while p > 0 && nb[p - 1] != b':' {

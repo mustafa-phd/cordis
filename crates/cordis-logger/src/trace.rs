@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
-use crate::message::{LogValue, approx_entries_bytes};
+use crate::message::{LogValue, approx_entries_bytes, next_merged_layer};
 
 /// W3C Trace Context `sampled` flag (`0x01`).
 pub const TRACE_FLAG_SAMPLED: u8 = 0x01;
@@ -233,27 +233,7 @@ impl<'a> Iterator for SpanFieldsIter<'a> {
   type Item = (&'a str, &'a LogValue);
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let layers = &mut self.layers[..self.count as usize];
-    let mut min_key: Option<&'a str> = None;
-    for layer in layers.iter() {
-      if let Some(first) = layer.first() {
-        let k = first.0.as_str();
-        if min_key.is_none_or(|m| k < m) {
-          min_key = Some(k);
-        }
-      }
-    }
-    let key = min_key?;
-    let mut val: Option<&'a LogValue> = None;
-    for layer in layers.iter_mut() {
-      if let Some((first, rest)) = layer.split_first()
-        && first.0.as_str() == key
-      {
-        *layer = rest;
-        val = Some(&first.1);
-      }
-    }
-    val.map(|v| (key, v))
+    next_merged_layer(&mut self.layers[..self.count as usize])
   }
 }
 

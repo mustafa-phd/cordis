@@ -92,25 +92,11 @@ pub(crate) fn format_ymd(days: i64) -> Option<[u8; 10]> {
 
 #[inline]
 fn push_u64(buf: &mut Vec<u8>, n: u64) {
-  if n < 10 {
-    buf.push(b'0' + n as u8);
-  } else if n < 100 {
-    let i = (n as usize) * 2;
-    buf.extend_from_slice(&DEC_DIGITS_LUT[i..i + 2]);
-  } else if n < 10_000 {
-    let (hi, lo) = ((n / 100) as usize, ((n % 100) as usize) * 2);
-    if hi < 10 {
-      buf.extend_from_slice(&[b'0' + hi as u8, DEC_DIGITS_LUT[lo], DEC_DIGITS_LUT[lo + 1]]);
-    } else {
-      buf.extend_from_slice(&[DEC_DIGITS_LUT[hi * 2], DEC_DIGITS_LUT[hi * 2 + 1], DEC_DIGITS_LUT[lo], DEC_DIGITS_LUT[lo + 1]]);
-    }
-  } else {
-    buf.extend_from_slice(fmt_u64(n, &mut [0u8; 20]));
-  }
+  buf.extend_from_slice(fmt_u64(n, &mut [0u8; 20]));
 }
 #[inline]
 fn push_i64(buf: &mut Vec<u8>, n: i64) {
-  if n >= 0 { push_u64(buf, n as u64) } else { buf.extend_from_slice(fmt_i64(n, &mut [0u8; 21])) }
+  buf.extend_from_slice(fmt_i64(n, &mut [0u8; 21]));
 }
 #[cold]
 fn depth_exceeded_err() -> String {
@@ -162,23 +148,12 @@ fn push_sanitized(out: &mut Vec<u8>, input: &str) {
     return;
   }
   let bytes = input.as_bytes();
-  let (mut idx, mut quote) = (0usize, false);
-  let (chunks, rem) = bytes.as_chunks::<8>();
-  for chunk in chunks {
-    let w = u64::from_le_bytes(*chunk);
-    let m = swar_escape_mask(w);
-    if m != 0 {
-      return push_sanitized_slow(out, input, bytes, idx + (m.trailing_zeros() >> 3) as usize, quote);
-    }
-    quote |= (swar_has_byte(w, b' ') | swar_has_byte(w, b'=')) != 0;
-    idx += 8;
-  }
-  let flags = rem.iter().fold(0u8, |acc, &b| acc | CHAR_CLASS[b as usize]);
+  let flags = bytes.iter().fold(0u8, |acc, &b| acc | CHAR_CLASS[b as usize]);
   if (flags & (2 | 8)) != 0 {
-    let rel = rem.iter().position(|&b| (CHAR_CLASS[b as usize] & (2 | 8)) != 0).unwrap_or(0);
-    return push_sanitized_slow(out, input, bytes, idx + rel, quote || (flags & 1) != 0);
+    let hit = bytes.iter().position(|&b| (CHAR_CLASS[b as usize] & (2 | 8)) != 0).unwrap_or(0);
+    return push_sanitized_slow(out, input, bytes, hit, (flags & 1) != 0);
   }
-  if quote || (flags & 1) != 0 {
+  if (flags & 1) != 0 {
     out.push(b'"');
     out.extend_from_slice(bytes);
     out.push(b'"');
