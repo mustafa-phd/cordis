@@ -1,14 +1,10 @@
-use crate::error::{ConfigValidationError, HttpError};
-use crate::security::{normalize_hostname, normalize_hostname_cow, normalize_ip};
 use crate::url::{LOWER_HOST_BYTE, TlsSlotCache, sanitize_parsed_url, sanitize_url};
+use crate::{error::ConfigValidationError, error::HttpError, security::normalize_hostname, security::normalize_hostname_cow, security::normalize_ip};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use cordis_integrity::http::{decode_percent_strict_cow, decode_percent_strict_into};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
-use std::borrow::{Borrow, Cow};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::{collections::HashMap, fmt, hash::Hash};
+use std::{borrow::Borrow, borrow::Cow, collections::HashMap, fmt, hash::Hash, net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, sync::Arc, sync::LazyLock, sync::Mutex};
 use url::Url;
 #[inline]
 fn encode_basic_auth_bytes(raw: &[u8]) -> String {
@@ -432,25 +428,17 @@ static NO_PROXY_GLOBAL_CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<H
 fn with_no_proxy_cached<R>(rules: &str, f: impl FnOnce(&Arc<HostPatternSet>) -> R) -> Result<Option<R>, String> {
   let trimmed = crate::trim_ascii_fast(rules);
   bail_if!(trimmed.is_empty(), Ok(None));
-  NO_PROXY_TLS_CACHE.with(|c| {
-    c.with_or_try_insert(
-      trimmed,
-      || {
-        if let Some(hit) = NO_PROXY_GLOBAL_CACHE.lock().ok().and_then(|mut g| g.get(trimmed).cloned()) {
-          return Ok(hit);
-        }
-        let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
-        trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()).try_for_each(|e| set.insert_entry(e, true, &mut cidrs))?;
-        set.compile_cidrs(cidrs);
-        let arc = Arc::new(set);
-        if let Ok(mut g) = NO_PROXY_GLOBAL_CACHE.lock() {
-          g.insert(trimmed.to_owned(), Arc::clone(&arc));
-        }
-        Ok(arc)
-      },
-      |a| Ok((!a.is_empty()).then(|| f(a))),
-    )
-  })
+  let build = || {
+    if let Some(hit) = NO_PROXY_GLOBAL_CACHE.lock().ok().and_then(|mut g| g.get(trimmed).cloned()) {
+      return Ok(hit);
+    }
+    let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
+    trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()).try_for_each(|e| set.insert_entry(e, true, &mut cidrs))?;
+    set.compile_cidrs(cidrs);
+    let arc = Arc::new(set);
+    (NO_PROXY_GLOBAL_CACHE.lock().ok().map(|mut g| g.insert(trimmed.to_owned(), Arc::clone(&arc))), Ok(arc)).1
+  };
+  NO_PROXY_TLS_CACHE.with(|c| c.with_or_try_insert(trimmed, build, |a| Ok((!a.is_empty()).then(|| f(a)))))
 }
 pub(crate) struct CompiledProxy {
   http: Option<ResolvedProxy>,

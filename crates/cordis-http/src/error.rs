@@ -62,24 +62,35 @@ impl std::error::Error for HttpError {
   }
 }
 macro_rules! err_fns {
-  (simple: [$($sf:ident => $sc:ident),*]; pred: [$($pf:ident => $pc:ident),*]; get: [$($gf:ident (&$gs:ident) -> $gt:ty : $gb:expr),*]) => {
+  (simple: [$($sf:ident => $sc:ident),*]; pred: [$($pf:ident => $pc:ident),*]; meta_copy: [$($mf:ident: $mt:ty),*]; meta_str: [$($ms:ident),*]) => {
     $(pub fn $sf(msg: impl Into<String>) -> Self { Self::simple(HttpErrorCode::$sc, msg) })*
     $(pub fn $pf(&self) -> bool { self.meta.code == Some(HttpErrorCode::$pc) })*
-    $(pub fn $gf(&$gs) -> $gt { $gb })*
+    $(pub fn $mf(&self) -> $mt { self.meta.$mf })*
+    $(pub fn $ms(&self) -> Option<&str> { self.meta.$ms.as_deref() })*
   };
 }
 impl HttpError {
   err_fns!(
     simple: [config_error => ConfigError, decode_error => DecodeError, invalid_url => ConfigError, aborted => Aborted];
     pred: [is_timeout => Timeout, is_status => StatusError, is_redirect => RedirectError, is_decode => DecodeError, is_network => NetworkError, is_config => ConfigError, is_aborted => Aborted];
-    get: [
-      code(&self) -> Option<HttpErrorCode> : self.meta.code, status(&self) -> Option<u16> : self.meta.status, timeout_ms(&self) -> Option<u64> : self.meta.timeout_ms,
-      method(&self) -> Option<&str> : self.meta.method.as_deref(), url(&self) -> Option<&str> : self.meta.url.as_deref(), meta(&self) -> &HttpErrorMeta : &self.meta,
-      message(&self) -> &str : &self.message, response(&self) -> Option<&HttpResponse> : self.response.as_deref(),
-      cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> : self.cause.as_deref(),
-      is_retryable(&self) -> bool : self.meta.code.is_some_and(HttpErrorCode::is_retryable)
-    ]
+    meta_copy: [code: Option<HttpErrorCode>, status: Option<u16>, timeout_ms: Option<u64>];
+    meta_str: [method, url]
   );
+  pub fn meta(&self) -> &HttpErrorMeta {
+    &self.meta
+  }
+  pub fn message(&self) -> &str {
+    &self.message
+  }
+  pub fn response(&self) -> Option<&HttpResponse> {
+    self.response.as_deref()
+  }
+  pub fn cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+    self.cause.as_deref()
+  }
+  pub fn is_retryable(&self) -> bool {
+    self.meta.code.is_some_and(HttpErrorCode::is_retryable)
+  }
   pub fn new(
     message: impl Into<String>, code: Option<HttpErrorCode>, response: Option<HttpResponse>, method: Option<String>, url: Option<String>, status: Option<u16>, timeout_ms: Option<u64>,
   ) -> Self {

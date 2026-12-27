@@ -1,16 +1,15 @@
 use crate::body::{HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
-use crate::error::{ConfigValidationError, HttpError, HttpErrorCode};
-use crate::headers::{HeaderPatch, HttpHeaders, is_valid_http_field_value};
-use crate::proxy::{CompiledProxy, ProxyConfig, encode_basic_auth};
 use crate::retry::{ResolvedRetryPolicy, RetryBudgetMap, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
-use crate::security::{HttpTlsConfig, SSRF_BLOCKED_PREFIX};
 use crate::settings::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config_full};
-use crate::transport::{FetchInit, HttpTransport, default_transport};
 use crate::url::{resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url};
+use crate::{error::ConfigValidationError, error::HttpError, error::HttpErrorCode, headers::HeaderPatch, headers::HttpHeaders, headers::is_valid_http_field_value};
+use crate::{
+  proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth, security::HttpTlsConfig, security::SSRF_BLOCKED_PREFIX, transport::FetchInit, transport::HttpTransport,
+  transport::default_transport,
+};
 use cordis_core::{AbortSignal, AsyncCascadeMode, Context, CoreError, EffectOutput, EventKey};
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
-use std::{borrow::Cow, collections::HashMap, fmt, net::SocketAddr, time::Duration};
+use std::{borrow::Cow, collections::HashMap, fmt, net::SocketAddr, sync::Arc, sync::Mutex, time::Duration};
 use url::Url;
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 fn normalize_method(mut s: String) -> String {
@@ -116,8 +115,8 @@ impl<'a> HopCtx<'a> {
   fn apply_hop_routing(&self, cur_url: &Url, init: &mut FetchInit, custom_proxy: Option<&crate::proxy::ResolvedProxy>) {
     init.proxy = custom_proxy.cloned().or_else(|| self.base.proxy.as_deref().and_then(|pr| pr.resolve_for(cur_url)));
     if init.pinned_addrs.is_none()
-      && let Some(addrs) =
-        self.base.resolve_overrides.as_deref().zip(cur_url.host_str()).and_then(|(ov, h)| if h.bytes().any(|b| b.is_ascii_uppercase()) { ov.get(h.to_ascii_lowercase().as_str()) } else { ov.get(h) })
+      && let Some((ov, h)) = self.base.resolve_overrides.as_deref().zip(cur_url.host_str())
+      && let Some(addrs) = if h.bytes().any(|b| b.is_ascii_uppercase()) { ov.get(h.to_ascii_lowercase().as_str()) } else { ov.get(h) }
     {
       let dp = cur_url.port_or_known_default().unwrap_or(80);
       init.pinned_addrs = Some(addrs.iter().map(|&sa| if sa.port() == 0 { SocketAddr::new(sa.ip(), dp) } else { sa }).collect());
@@ -142,15 +141,28 @@ impl<'a> HopCtx<'a> {
 }
 macro_rules! http_verbs {
   ($($f:ident => $m:literal),*) => {
-    $(pub fn $f(&self, url: impl Into<String>) -> RequestBuilder<'_> { RequestBuilder { http: self, method: Cow::Borrowed($m), url: url.into(), req: RequestConfig::default(), build_err: None } })*
-    pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> { Self::register_with_transport(ctx, config, default_transport()) }
-    pub fn config(&self) -> &HttpConfig { &self.config }
-    pub fn for_context(&self, ctx: &Context) -> Self { Self::compile_with(ctx.clone(), self.config.clone(), Arc::clone(&self.shared)) }
-    pub fn extend(&self, overrides: HttpConfig) -> Self { Self::compile_with(self.ctx.clone(), self.config.merge(&overrides), Arc::clone(&self.shared)) }
-    pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> { RequestBuilder { http: self, method: Cow::Owned(normalize_method(method.into())), url: url.into(), req: RequestConfig::default(), build_err: None } }
+    $(pub fn $f(&self, url: impl Into<String>) -> RequestBuilder<'_> { self.builder(Cow::Borrowed($m), url.into()) })*
   };
 }
 impl Http {
+  fn builder(&self, method: Cow<'static, str>, url: String) -> RequestBuilder<'_> {
+    RequestBuilder { http: self, method, url, req: RequestConfig::default(), build_err: None }
+  }
+  pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> {
+    Self::register_with_transport(ctx, config, default_transport())
+  }
+  pub fn config(&self) -> &HttpConfig {
+    &self.config
+  }
+  pub fn for_context(&self, ctx: &Context) -> Self {
+    Self::compile_with(ctx.clone(), self.config.clone(), Arc::clone(&self.shared))
+  }
+  pub fn extend(&self, overrides: HttpConfig) -> Self {
+    Self::compile_with(self.ctx.clone(), self.config.merge(&overrides), Arc::clone(&self.shared))
+  }
+  pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> {
+    self.builder(Cow::Owned(normalize_method(method.into())), url.into())
+  }
   pub fn resolve_config(&self, ov: Option<&HttpConfig>) -> HttpConfig {
     let m = cordis_core::Service::resolve_intercept(self, &self.ctx);
     ov.map_or(m.clone(), |o| m.merge(o))
@@ -162,12 +174,7 @@ impl Http {
     ctx.fiber().effect(
       move || {
         let t = Arc::clone(&transport);
-        Ok(EffectOutput::async_disposer(move || {
-          Box::pin({
-            let t = Arc::clone(&t);
-            async move { (t.close_async().await, Ok(())).1 }
-          })
-        }))
+        Ok(EffectOutput::async_disposer(move || Box::pin(async move { (t.close_async().await, Ok(())).1 })))
       },
       Some("ctx.std.http.transport"),
     )?;
@@ -209,27 +216,27 @@ impl Http {
       }
       _ => None,
     };
+    let cfg_err = |e: ConfigValidationError| HttpError::config_error(e.to_string());
     let (owned_compiled, ov_cfg, mut base_headers, auto_dec) = match fast_res {
       Some((ov, h, ad)) => (None, ov, h, ad),
       None => {
-        let o = match &self.compiled {
-          Ok(base) if req_cfg.config.is_empty() => Arc::clone(base),
-          Ok(base) => CompiledConfig::compile(base.config.merge(&req_cfg.config)).map_err(|e| HttpError::config_error(e.to_string()))?,
-          Err(err) if req_cfg.config.is_empty() => return Err(HttpError::config_error(err.to_string())),
-          Err(_) => CompiledConfig::compile(cordis_core::Service::resolve_intercept(self, &self.ctx).merge(&req_cfg.config)).map_err(|e| HttpError::config_error(e.to_string()))?,
+        let o = if req_cfg.config.is_empty() {
+          self.compiled.as_ref().map(Arc::clone).map_err(|e| cfg_err(e.clone()))?
+        } else {
+          let base = self.compiled.as_ref().map_or_else(|_| cordis_core::Service::resolve_intercept(self, &self.ctx), |b| b.config.clone());
+          CompiledConfig::compile(base.merge(&req_cfg.config)).map_err(cfg_err)?
         };
         let (h, ad) = (o.headers_auto_dec.clone(), o.auto_dec);
         (Some(o), None, h, ad)
       }
     };
-    let base_compiled = owned_compiled.as_deref().map_or_else(|| self.compiled.as_deref().map_err(|e| HttpError::config_error(e.to_string())), Ok)?;
+    let base_compiled = owned_compiled.as_deref().map_or_else(|| self.compiled.as_deref().map_err(|e| cfg_err(e.clone())), Ok)?;
     let target = resolve_url_with_base(url, base_compiled.parsed_base_url.as_ref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref())?;
-    if let Some(ct) = body.default_content_type() {
-      base_headers.set_if_absent("content-type", ct);
-    }
+    body.default_content_type().into_iter().for_each(|ct| base_headers.set_if_absent("content-type", ct));
     if body.as_bytes().is_none()
-      && let Some(l) = body.content_length().filter(|_| !base_headers.contains("transfer-encoding"))
+      && !base_headers.contains("transfer-encoding")
+      && let Some(l) = body.content_length()
     {
       base_headers.set_if_absent("content-length", &l.to_string());
     }
@@ -409,14 +416,6 @@ macro_rules! forward_req {
     $(pub fn $f(mut self, v: $t) -> Self { self.req = self.req.$f(v); self })*
     $(pub fn $f2(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.req = self.req.$f2(k, v); self })*
     $($(#[$m])* pub fn $bf<T: Serialize + ?Sized>(mut self, v: &T) -> Self { match RequestBody::$bf(v) { Ok(b) => self.req.body = b, Err(e) => { self.build_err.get_or_insert(e); } } self })*
-    pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self { self.req = self.req.params(pairs); self }
-    pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.req = self.req.form_pairs(p); self }
-    pub fn try_clone(&self) -> Option<Self> { Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() }) }
-    fn with_err(mut self, msg: &str) -> Self { self.build_err.get_or_insert_with(|| HttpError::config_error(msg)); self }
-    pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self { if is_valid_http_field_value(tok.as_ref()) { self.header("authorization", format!("Bearer {}", tok.as_ref())) } else { self.with_err("invalid bearer token") } }
-    pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self { if u.as_ref().contains(':') { self.with_err("basic auth username must not contain ':'") } else { self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref))) } }
-    pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Self { match self.req.query(v) { Ok(r) => { self.req = r; self } Err(e) => { self.req = RequestConfig::default(); self.build_err.get_or_insert(e); self } } }
-    pub async fn send(mut self) -> Result<HttpResponse, HttpError> { self.build_err.take().map_or(Ok(()), Err)?; self.http.request_inner(&self.url, self.method, self.req).await }
   };
 }
 impl RequestBuilder<'_> {
@@ -433,4 +432,33 @@ impl RequestBuilder<'_> {
     two: [header, append_header, param];
     body_res: [#[cfg(feature = "json")] json, postcard, form]
   );
+  pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self {
+    (self.req = self.req.params(pairs), self).1
+  }
+  pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
+    (self.req = self.req.form_pairs(p), self).1
+  }
+  pub fn try_clone(&self) -> Option<Self> {
+    Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() })
+  }
+  fn with_err(mut self, msg: &str) -> Self {
+    (self.build_err = self.build_err.or_else(|| Some(HttpError::config_error(msg))), self).1
+  }
+  pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self {
+    if is_valid_http_field_value(tok.as_ref()) { self.header("authorization", format!("Bearer {}", tok.as_ref())) } else { self.with_err("invalid bearer token") }
+  }
+  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
+    if u.as_ref().contains(':') { self.with_err("basic auth username must not contain ':'") } else { self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref))) }
+  }
+  pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Self {
+    match self.req.query(v) {
+      Ok(r) => self.req = r,
+      Err(e) => (self.req, self.build_err) = (RequestConfig::default(), self.build_err.or(Some(e))),
+    }
+    self
+  }
+  pub async fn send(mut self) -> Result<HttpResponse, HttpError> {
+    self.build_err.take().map_or(Ok(()), Err)?;
+    self.http.request_inner(&self.url, self.method, self.req).await
+  }
 }

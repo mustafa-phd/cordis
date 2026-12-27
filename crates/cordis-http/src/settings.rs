@@ -1,11 +1,7 @@
-use crate::body::RequestBody;
-use crate::error::{ConfigValidationError, HttpError};
-use crate::headers::{HeaderPatch, HttpHeaders};
-use crate::proxy::{CompiledProxy, ProxyConfig, encode_basic_auth};
-use crate::retry::{RetryConfig, validate_retry_config};
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::security::cached_http_rustls_client_config;
-use crate::security::{ClientIdentity, HttpTlsConfig};
+use crate::{body::RequestBody, error::ConfigValidationError, error::HttpError, headers::HeaderPatch, headers::HttpHeaders, proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth};
+use crate::{retry::RetryConfig, retry::validate_retry_config, security::ClientIdentity, security::HttpTlsConfig};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
@@ -39,9 +35,16 @@ pub struct RedirectAction {
   pub pinned_addrs: Option<Vec<SocketAddr>>,
   pub stop: bool,
 }
-macro_rules! redirect_actions { ($($f:ident($($a:ident: $t:ty),*) => $b:expr),*) => { $(pub fn $f($($a: $t),*) -> Self { $b })* }; }
 impl RedirectAction {
-  redirect_actions!(follow() => Self::default(), follow_pinned(addrs: Vec<SocketAddr>) => Self { pinned_addrs: Some(addrs), stop: false }, stop() => Self { pinned_addrs: None, stop: true });
+  pub fn follow() -> Self {
+    Self::default()
+  }
+  pub fn follow_pinned(addrs: Vec<SocketAddr>) -> Self {
+    Self { pinned_addrs: Some(addrs), stop: false }
+  }
+  pub fn stop() -> Self {
+    Self { pinned_addrs: None, stop: true }
+  }
 }
 pub type RedirectHook = Arc<dyn Fn(RedirectHop) -> Pin<Box<dyn Future<Output = Result<RedirectAction, HttpError>> + Send>> + Send + Sync>;
 macro_rules! header_patch_builders {
@@ -53,11 +56,7 @@ macro_rules! header_patch_builders {
     pub fn user_agent(self, v: impl Into<String>) -> Self { self.header("user-agent", v) }
     pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self { self.header("authorization", format!("Bearer {}", tok.as_ref())) }
     pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self { self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref))) }
-    pub fn timeout_duration(self, d: Duration) -> Self { self.timeout(duration_to_ms(d)) }
-    pub fn connect_timeout_duration(self, d: Duration) -> Self { self.connect_timeout(duration_to_ms(d)) }
-    pub fn headers_timeout_duration(self, d: Duration) -> Self { self.headers_timeout(duration_to_ms(d)) }
-    pub fn body_timeout_duration(self, d: Duration) -> Self { self.body_timeout(duration_to_ms(d)) }
-    pub fn pool_idle_timeout_duration(self, d: Duration) -> Self { self.pool_idle_timeout(duration_to_ms(d)) }
+    duration_setters!(timeout_duration => timeout, connect_timeout_duration => connect_timeout, headers_timeout_duration => headers_timeout, body_timeout_duration => body_timeout, pool_idle_timeout_duration => pool_idle_timeout);
   };
 }
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -104,11 +103,6 @@ macro_rules! effective_getters {
     $(pub fn $f(&self) -> $t { self.$field.unwrap_or($d) })*
     $(pub fn $nf(&self) -> Option<usize> { self.$nfield.map_or(Some($nd), |n| (n > 0).then_some(n)) })*
     $(pub fn $af(self, v: $aty) -> Self { self.$at(v) })*
-    pub fn base_url(mut self, v: impl Into<String>) -> Self { self.base_url = Some(v.into()); self }
-    pub fn resolve(self, host: impl Into<String>, addr: SocketAddr) -> Self { self.resolve_to_addrs(host, [addr]) }
-    pub fn resolve_to_addrs(mut self, host: impl Into<String>, addrs: impl IntoIterator<Item = SocketAddr>) -> Self { self.resolve_overrides.insert(host.into().to_ascii_lowercase(), addrs.into_iter().collect()); self }
-    pub fn effective_pool_idle_timeout(&self) -> Duration { Duration::from_millis(self.pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT_MS)) }
-    pub fn merge(&self, ov: &Self) -> Self { Self::merge_all([self, ov]) }
   };
 }
 impl HttpConfig {
@@ -124,6 +118,21 @@ impl HttpConfig {
     nz: [effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO];
     alias: [with_tls => tls: HttpTlsConfig, with_proxy => proxy: ProxyConfig]
   );
+  pub fn base_url(mut self, v: impl Into<String>) -> Self {
+    (self.base_url = Some(v.into()), self).1
+  }
+  pub fn resolve(self, host: impl Into<String>, addr: SocketAddr) -> Self {
+    self.resolve_to_addrs(host, [addr])
+  }
+  pub fn resolve_to_addrs(mut self, host: impl Into<String>, addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
+    (self.resolve_overrides.insert(host.into().to_ascii_lowercase(), addrs.into_iter().collect()), self).1
+  }
+  pub fn effective_pool_idle_timeout(&self) -> Duration {
+    Duration::from_millis(self.pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT_MS))
+  }
+  pub fn merge(&self, ov: &Self) -> Self {
+    Self::merge_all([self, ov])
+  }
   #[inline]
   pub fn is_empty(&self) -> bool {
     macro_rules! all_none { ($($f:ident),*) => { $(self.$f.is_none())&&* }; }
@@ -141,17 +150,9 @@ impl HttpConfig {
       macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { acc.$f = Some(v); })* }; }
       for_copy_cfg_fields!(ov_copy);
       (last_base, last_tls, last_proxy) = (ov.base_url.as_ref().or(last_base), ov.tls.as_ref().or(last_tls), ov.proxy.as_ref().or(last_proxy));
-      if !ov.headers.is_empty() {
-        (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1);
-      }
-      if let Some(ref o) = ov.retry {
-        retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o)));
-      }
-      if !ov.resolve_overrides.is_empty() {
-        for (h, a) in &ov.resolve_overrides {
-          acc.resolve_overrides.insert(h.to_ascii_lowercase(), a.clone());
-        }
-      }
+      (!ov.headers.is_empty()).then(|| (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1));
+      ov.retry.as_ref().into_iter().for_each(|o| retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o))));
+      ov.resolve_overrides.iter().for_each(|(h, a)| drop(acc.resolve_overrides.insert(h.to_ascii_lowercase(), a.clone())));
     }
     (acc.base_url, acc.tls, acc.proxy, acc.retry) = (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), retry);
     acc.headers = match hdr_srcs {
@@ -159,9 +160,7 @@ impl HttpConfig {
       1 => all().find(|c| !c.headers.is_empty()).map_or_else(HeaderPatch::new, |c| c.headers.clone()),
       _ => {
         let mut ops = Vec::with_capacity(hdr_ops);
-        for c in all() {
-          ops.extend_from_slice(c.headers.entries());
-        }
+        all().for_each(|c| ops.extend_from_slice(c.headers.entries()));
         HeaderPatch::from_ops(ops)
       }
     };
@@ -183,31 +182,43 @@ pub struct RequestConfig {
   pub on_redirect: Option<RedirectHook>,
 }
 macro_rules! req_cfg_setters {
-  (cfg: [$($cf:ident: $ct:ty),*]; cfg_into: [$($cif:ident => $cit:ty),*]; own: [$($of:ident: $ot:ty),*]; dual: [$($df:ident: $dt:ty),*]; into_opt: [$($iof:ident => $iot:ty),*]; body_res: [$($(#[$m:meta])* $bf:ident),*]) => {
+  (cfg: [$($cf:ident: $ct:ty),*]; own: [$($of:ident: $ot:ty),*]; dual: [$($df:ident: $dt:ty),*]; body_res: [$($(#[$m:meta])* $bf:ident),*]) => {
     $(pub fn $cf(mut self, v: $ct) -> Self { self.config.$cf = Some(v); self })*
-    $(pub fn $cif(mut self, v: impl Into<$cit>) -> Self { self.config.$cif = Some(v.into()); self })*
     $(pub fn $of(mut self, v: $ot) -> Self { self.$of = Some(v); self })*
     $(pub fn $df(mut self, v: $dt) -> Self { self.$df = v; self.config.$df = Some(v); self })*
-    $(pub fn $iof(mut self, v: impl Into<$iot>) -> Self { self.$iof = Some(v.into()); self })*
     $($(#[$m])* pub fn $bf<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::$bf(v)?; Ok(self) })*
-    pub fn https_only(mut self, v: bool) -> Self { (self.https_only, self.config.https_only) = (Some(v), Some(v)); self }
-    pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.params.push((k.into(), v.into())); self }
-    pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self { self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into()))); self }
-    pub fn body(mut self, b: impl Into<RequestBody>) -> Self { self.body = b.into(); self }
-    pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.body = RequestBody::form_pairs(p); self }
   };
 }
 impl RequestConfig {
   default_new!();
   req_cfg_setters!(
     cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig];
-    cfg_into: [base_url => String];
     own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
     dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool];
-    into_opt: [method => String];
     body_res: [#[cfg(feature = "json")] json, form]
   );
   header_patch_builders!(config.headers);
+  pub fn base_url(mut self, v: impl Into<String>) -> Self {
+    (self.config.base_url = Some(v.into()), self).1
+  }
+  pub fn method(mut self, v: impl Into<String>) -> Self {
+    (self.method = Some(v.into()), self).1
+  }
+  pub fn https_only(mut self, v: bool) -> Self {
+    ((self.https_only, self.config.https_only) = (Some(v), Some(v)), self).1
+  }
+  pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    (self.params.push((k.into(), v.into())), self).1
+  }
+  pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self {
+    (self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into()))), self).1
+  }
+  pub fn body(mut self, b: impl Into<RequestBody>) -> Self {
+    (self.body = b.into(), self).1
+  }
+  pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
+    (self.body = RequestBody::form_pairs(p), self).1
+  }
   pub fn try_clone(&self) -> Option<Self> {
     let (body, method, config, params, signal, pinned_addrs, on_redirect) =
       (self.body.try_clone_replayable()?, self.method.clone(), self.config.clone(), self.params.clone(), self.signal.clone(), self.pinned_addrs.clone(), self.on_redirect.clone());

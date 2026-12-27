@@ -21,6 +21,7 @@ macro_rules! bail_if {
 }
 macro_rules! option_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })* }; }
 macro_rules! value_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = v; self })* }; }
+macro_rules! duration_setters { ($($f:ident => $t:ident),* $(,)?) => { $(pub fn $f(self, d: std::time::Duration) -> Self { self.$t(crate::settings::duration_to_ms(d)) })* }; }
 macro_rules! default_new {
   () => {
     pub fn new() -> Self {
