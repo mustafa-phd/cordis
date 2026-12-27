@@ -242,12 +242,13 @@ impl Bindings {
   }
   #[inline]
   pub(crate) fn try_for_each_entry<E>(&self, mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
-    match (self.span.as_deref(), self.parent.as_deref(), self.overlay.is_empty()) {
-      (None, None, _) => self.overlay.iter().try_for_each(|(k, v)| f(k, v)),
-      (Some(s), None, true) if s.parent.is_none() => s.entries.iter().try_for_each(|(k, v)| f(k, v)),
-      (None, Some(p), true) => p.entries.iter().try_for_each(|(k, v)| f(k, v)),
-      _ => self.iter().try_for_each(|(k, v)| f(k, v)),
-    }
+    let slice: Option<&[(String, LogValue)]> = match (self.span.as_deref(), self.parent.as_deref(), self.overlay.is_empty()) {
+      (None, None, _) => Some(&self.overlay),
+      (Some(s), None, true) if s.parent.is_none() => Some(&s.entries),
+      (None, Some(p), true) => Some(&p.entries),
+      _ => None,
+    };
+    if let Some(entries) = slice { entries.iter().try_for_each(|(k, v)| f(k, v)) } else { self.iter().try_for_each(|(k, v)| f(k, v)) }
   }
   fn find_in<'a>(slice: &'a [(String, LogValue)], key: &str) -> Option<&'a LogValue> {
     slice.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().map(|i| &slice[i].1)

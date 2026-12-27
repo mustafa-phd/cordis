@@ -122,6 +122,18 @@ fn encode_u_brace(c: u16) -> [u8; 8] {
 }
 
 #[inline]
+const fn utf8_char_width(b: u8) -> usize {
+  if b >= 0xF0 {
+    4
+  } else if b >= 0xE0 {
+    3
+  } else if b >= 0xC0 {
+    2
+  } else {
+    1
+  }
+}
+#[inline]
 const fn classify_control_cp(cp: u32, line_sep: bool) -> Option<u16> {
   match cp {
     0x0080..=0x009F | 0x061C | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 => Some(cp as u16),
@@ -215,15 +227,7 @@ fn push_sanitized_slow(out: &mut Vec<u8>, input: &str, bytes: &[u8], hit: usize,
         i += if b == 0xE2 { 3 } else { 2 };
       }
     } else {
-      i += if b >= 0xF0 {
-        4
-      } else if b >= 0xE0 {
-        3
-      } else if b >= 0xC0 {
-        2
-      } else {
-        1
-      };
+      i += utf8_char_width(b);
     }
   }
   out.extend_from_slice(&bytes[start..]);
@@ -309,7 +313,7 @@ enum TsKind {
   Epoch(usize),
 }
 
-#[inline]
+#[inline(never)]
 fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, timestamp_format: TimestampFormat, ansi: bool) -> Result<(), String> {
   let ts_kind = scratch.resolve_ts(timestamps, timestamp_format, msg.ts);
   let out = &mut scratch.buf;
@@ -366,50 +370,136 @@ fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, ti
   Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn serialize_val_nested<const JSON: bool, S: serde::Serializer>(v: &LogValue, depth: usize, serializer: S) -> Result<S::Ok, S::Error> {
+  use serde::ser::{Error as _, SerializeMap as _, SerializeSeq as _};
+  struct Nested<'a, const JSON: bool>(&'a LogValue, usize);
+  impl<const JSON: bool> Serialize for Nested<'_, JSON> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      match self.0 {
+        LogValue::Array(_) | LogValue::Object(_) => serialize_val_nested::<JSON, _>(self.0, self.1, s),
+        _ => SerVal::<JSON>(self.0).serialize(s),
+      }
+    }
+  }
+  struct Slice<'a, const JSON: bool>(&'a [LogValue], usize);
+  impl<const JSON: bool> Serialize for Slice<'_, JSON> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      let mut seq = s.serialize_seq(Some(self.0.len()))?;
+      for v in self.0 {
+        seq.serialize_element(&Nested::<JSON>(v, self.1))?;
+      }
+      seq.end()
+    }
+  }
+  struct Map<'a, const JSON: bool>(&'a std::collections::BTreeMap<String, LogValue>, usize);
+  impl<const JSON: bool> Serialize for Map<'_, JSON> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      let mut map = s.serialize_map(Some(self.0.len()))?;
+      for (k, v) in self.0 {
+        map.serialize_entry(k, &Nested::<JSON>(v, self.1))?;
+      }
+      map.end()
+    }
+  }
+  if depth >= DEFAULT_MAX_POSTCARD_DEPTH {
+    return Err(S::Error::custom(if JSON { depth_exceeded_err() } else { "depth".into() }));
+  }
+  match v {
+    LogValue::Array(items) if JSON => Slice::<true>(items, depth + 1).serialize(serializer),
+    LogValue::Object(map) if JSON => Map::<true>(map, depth + 1).serialize(serializer),
+    LogValue::Array(items) => (6u8, Slice::<false>(items, depth + 1)).serialize(serializer),
+    LogValue::Object(map) => (7u8, Map::<false>(map, depth + 1)).serialize(serializer),
+    _ => SerVal::<JSON>(v).serialize(serializer),
+  }
+}
+
+struct SerVal<'a, const JSON: bool>(&'a LogValue);
+impl<const JSON: bool> Serialize for SerVal<'_, JSON> {
+  #[inline(always)]
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::Error as _;
+    match self.0 {
+      LogValue::String(s) if JSON => serializer.serialize_str(s),
+      LogValue::String(s) => (0u8, s.as_str()).serialize(serializer),
+      LogValue::Int(n) if JSON => serializer.serialize_i64(*n),
+      LogValue::Int(n) => (1u8, *n).serialize(serializer),
+      LogValue::Uint(n) if JSON => serializer.serialize_u64(*n),
+      LogValue::Uint(n) => (2u8, *n).serialize(serializer),
+      LogValue::Float(f) if JSON => {
+        if f.is_finite() {
+          serializer.serialize_f64(*f)
+        } else {
+          Err(S::Error::custom("cannot serialize non-finite float to JSON"))
+        }
+      }
+      LogValue::Float(f) => (3u8, *f).serialize(serializer),
+      LogValue::Bool(b) if JSON => serializer.serialize_bool(*b),
+      LogValue::Bool(b) => (4u8, *b).serialize(serializer),
+      LogValue::Null if JSON => serializer.serialize_unit(),
+      LogValue::Null => serializer.serialize_u8(5),
+      LogValue::Array(_) | LogValue::Object(_) => serialize_val_nested::<JSON, _>(self.0, 0, serializer),
+    }
+  }
+}
+
+struct SerArgs<'a, const JSON: bool>(&'a [LogValue]);
+impl<const JSON: bool> Serialize for SerArgs<'_, JSON> {
+  #[inline(always)]
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq as _;
+    let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+    for v in self.0 {
+      seq.serialize_element(&SerVal::<JSON>(v))?;
+    }
+    seq.end()
+  }
+}
+
+struct SerBindings<'a, const JSON: bool>(&'a crate::message::Bindings);
+impl<const JSON: bool> Serialize for SerBindings<'_, JSON> {
+  #[inline(always)]
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    let mut map = serializer.serialize_map(if JSON { None } else { Some(self.0.len()) })?;
+    self.0.try_for_each_entry(|k, v| map.serialize_entry(k, &SerVal::<JSON>(v)))?;
+    map.end()
+  }
+}
+
 #[cfg(feature = "json")]
 mod json_codec {
   use std::io;
 
-  use serde::ser::{Error as _, SerializeMap as _, SerializeSeq as _, SerializeStruct as _};
+  use cordis_integrity::codec::encode_hex_lower;
+  use serde::ser::SerializeStruct as _;
   use serde::{Serialize, Serializer};
 
-  use super::{DEFAULT_MAX_POSTCARD_DEPTH, HEX_LOWER, SWAR_HI, SWAR_LO, TimestampFormat, TsKind, depth_exceeded_err, encode_u_brace, match_utf8_control};
-  use crate::message::{Bindings, LogValue, Message};
-
-  #[inline]
-  fn hex_into<const N: usize, const M: usize>(src: &[u8; N]) -> [u8; M] {
-    let mut dst = [0u8; M];
-    for (i, &b) in src.iter().enumerate() {
-      dst[i * 2] = HEX_LOWER[(b >> 4) as usize];
-      dst[i * 2 + 1] = HEX_LOWER[(b & 0xF) as usize];
-    }
-    dst
-  }
+  use super::{HEX_LOWER, SWAR_HI, SWAR_LO, SerArgs, SerBindings, TimestampFormat, encode_u_brace, match_utf8_control, utf8_char_width};
+  use crate::message::Message;
 
   struct SanitizedJsonFormatter;
-
   impl serde_json::ser::Formatter for SanitizedJsonFormatter {
     #[inline(always)]
     fn write_string_fragment<W: ?Sized + io::Write>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()> {
       let bytes = fragment.as_bytes();
-      if bytes.len() < 8 {
-        if let Some(rel) = bytes.iter().position(|&b| b >= 0x7F) {
-          return write_sanitized_fragment_slow(writer, bytes, rel);
-        }
-        return writer.write_all(bytes);
-      }
       let mut idx = 0usize;
-      let (chunks, rem) = bytes.as_chunks::<8>();
-      for chunk in chunks {
-        let w = u64::from_le_bytes(*chunk);
-        let m = (w | w.wrapping_add(SWAR_LO)) & SWAR_HI;
-        if m != 0 {
-          return write_sanitized_fragment_slow(writer, bytes, idx + (m.trailing_zeros() >> 3) as usize);
+      if bytes.len() >= 8 {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+          let w = u64::from_le_bytes(*chunk);
+          let m = (w | w.wrapping_add(SWAR_LO)) & SWAR_HI;
+          if m != 0 {
+            return write_sanitized_fragment_slow(writer, bytes, idx + (m.trailing_zeros() >> 3) as usize);
+          }
+          idx += 8;
         }
-        idx += 8;
-      }
-      if let Some(rel) = rem.iter().position(|&b| b >= 0x7F) {
-        return write_sanitized_fragment_slow(writer, bytes, idx + rel);
+        if let Some(rel) = rem.iter().position(|&b| b >= 0x7F) {
+          return write_sanitized_fragment_slow(writer, bytes, idx + rel);
+        }
+      } else if let Some(rel) = bytes.iter().position(|&b| b >= 0x7F) {
+        return write_sanitized_fragment_slow(writer, bytes, rel);
       }
       writer.write_all(bytes)
     }
@@ -440,93 +530,10 @@ mod json_codec {
           i += if b == 0xE2 { 3 } else { 2 };
         }
       } else {
-        i += if b >= 0xF0 {
-          4
-        } else if b >= 0xE0 {
-          3
-        } else if b >= 0xC0 {
-          2
-        } else {
-          1
-        };
+        i += utf8_char_width(b);
       }
     }
     writer.write_all(&bytes[start..])
-  }
-
-  #[cold]
-  #[inline(never)]
-  fn serialize_json_nested<S: Serializer>(v: &LogValue, depth: usize, serializer: S) -> Result<S::Ok, S::Error> {
-    if depth >= DEFAULT_MAX_POSTCARD_DEPTH {
-      return Err(S::Error::custom(depth_exceeded_err()));
-    }
-    match v {
-      LogValue::Array(items) => {
-        let mut seq = serializer.serialize_seq(Some(items.len()))?;
-        for item in items {
-          seq.serialize_element(&JsonNestedValue(item, depth + 1))?;
-        }
-        seq.end()
-      }
-      LogValue::Object(map) => {
-        let mut m = serializer.serialize_map(Some(map.len()))?;
-        for (k, val) in map {
-          m.serialize_entry(k, &JsonNestedValue(val, depth + 1))?;
-        }
-        m.end()
-      }
-      _ => JsonLogValue(v).serialize(serializer),
-    }
-  }
-
-  struct JsonNestedValue<'a>(&'a LogValue, usize);
-  impl Serialize for JsonNestedValue<'_> {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      match self.0 {
-        LogValue::Array(_) | LogValue::Object(_) => serialize_json_nested(self.0, self.1, serializer),
-        _ => JsonLogValue(self.0).serialize(serializer),
-      }
-    }
-  }
-
-  struct JsonLogValue<'a>(&'a LogValue);
-  impl Serialize for JsonLogValue<'_> {
-    #[inline(always)]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      match self.0 {
-        LogValue::String(s) => serializer.serialize_str(s),
-        LogValue::Int(n) => serializer.serialize_i64(*n),
-        LogValue::Uint(n) => serializer.serialize_u64(*n),
-        LogValue::Float(f) if f.is_finite() => serializer.serialize_f64(*f),
-        LogValue::Float(_) => Err(S::Error::custom("cannot serialize non-finite float to JSON")),
-        LogValue::Bool(b) => serializer.serialize_bool(*b),
-        LogValue::Null => serializer.serialize_unit(),
-        LogValue::Array(_) | LogValue::Object(_) => serialize_json_nested(self.0, 0, serializer),
-      }
-    }
-  }
-
-  struct JsonArgs<'a>(&'a [LogValue]);
-  impl Serialize for JsonArgs<'_> {
-    #[inline(always)]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-      for v in self.0 {
-        seq.serialize_element(&JsonLogValue(v))?;
-      }
-      seq.end()
-    }
-  }
-
-  struct JsonBindings<'a>(&'a Bindings);
-  impl Serialize for JsonBindings<'_> {
-    #[inline(always)]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      let mut map = serializer.serialize_map(None)?;
-      self.0.try_for_each_entry(|k, v| map.serialize_entry(k, &JsonLogValue(v)))?;
-      map.end()
-    }
   }
 
   enum JsonTs<'a> {
@@ -535,54 +542,63 @@ mod json_codec {
     Epoch(u64),
   }
 
-  struct JsonMessage<'a> {
-    msg: &'a Message,
-    ts: JsonTs<'a>,
+  #[cold]
+  #[inline(never)]
+  fn serialize_span_fields<S: serde::ser::SerializeStruct>(st: &mut S, msg: &Message, ctx: crate::trace::SpanContext) -> Result<(), S::Error> {
+    if let Some(span_name) = msg.span_name.as_deref() {
+      st.serialize_field("span_name", span_name)?;
+    }
+    st.serialize_field("trace_id", &encode_hex_lower(&ctx.trace_id()))?;
+    st.serialize_field("span_id", &encode_hex_lower(&ctx.span_id()))?;
+    if ctx.trace_flags() != 0 {
+      st.serialize_field("trace_flags", &ctx.trace_flags())?;
+    }
+    Ok(())
   }
+
+  struct JsonMessage<'a>(&'a Message, JsonTs<'a>);
   impl Serialize for JsonMessage<'_> {
     #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      let msg = self.0;
       let mut st = serializer.serialize_struct("Message", 11)?;
-      st.serialize_field("sn", &self.msg.sn)?;
-      match self.ts {
+      st.serialize_field("sn", &msg.sn)?;
+      match self.1 {
         JsonTs::None => {}
         JsonTs::Str(s) => st.serialize_field("ts", s)?,
         JsonTs::Epoch(n) => st.serialize_field("ts", &n)?,
       }
-      st.serialize_field("name", self.msg.name.as_ref())?;
-      st.serialize_field("type", &self.msg.kind)?;
-      st.serialize_field("level", &self.msg.level)?;
-      st.serialize_field("args", &JsonArgs(&self.msg.args))?;
-      st.serialize_field("bindings", &JsonBindings(&self.msg.bindings))?;
-      if let Some(ctx) = self.msg.valid_span_context() {
-        if let Some(span_name) = self.msg.span_name.as_deref() {
-          st.serialize_field("span_name", span_name)?;
-        }
-        let tid_hex = hex_into::<16, 32>(&ctx.trace_id());
-        let sid_hex = hex_into::<8, 16>(&ctx.span_id());
-        st.serialize_field("trace_id", std::str::from_utf8(&tid_hex).unwrap_or(""))?;
-        st.serialize_field("span_id", std::str::from_utf8(&sid_hex).unwrap_or(""))?;
-        if ctx.trace_flags() != 0 {
-          st.serialize_field("trace_flags", &ctx.trace_flags())?;
-        }
+      st.serialize_field("name", msg.name.as_ref())?;
+      st.serialize_field("type", &msg.kind)?;
+      st.serialize_field("level", &msg.level)?;
+      st.serialize_field("args", &SerArgs::<true>(&msg.args))?;
+      st.serialize_field("bindings", &SerBindings::<true>(&msg.bindings))?;
+      if let Some(ctx) = msg.valid_span_context() {
+        serialize_span_fields(&mut st, msg, ctx)?;
       }
       st.end()
     }
   }
 
+  #[inline]
   pub(super) fn write_json_record(scratch: &mut super::EncodeScratch, msg: &Message, timestamps: bool, timestamp_format: TimestampFormat) -> Result<(), String> {
-    let ts_kind = scratch.resolve_ts(timestamps, timestamp_format, msg.ts);
-    let ts = match ts_kind {
-      TsKind::None => JsonTs::None,
-      TsKind::Iso => JsonTs::Str(std::str::from_utf8(&scratch.last_iso_ansi[4..28]).unwrap_or("")),
-      TsKind::Time => JsonTs::Str(std::str::from_utf8(&scratch.last_iso_ansi[15..27]).unwrap_or("")),
-      TsKind::Epoch(_) => JsonTs::Epoch(msg.ts),
+    let ts = if !timestamps {
+      JsonTs::None
+    } else {
+      match timestamp_format {
+        TimestampFormat::Iso8601 if scratch.update_civil_ts(msg.ts) => JsonTs::Str(std::str::from_utf8(&scratch.last_iso_ansi[4..28]).unwrap_or("")),
+        TimestampFormat::TimeOnly => {
+          scratch.update_civil_ts(msg.ts);
+          JsonTs::Str(std::str::from_utf8(&scratch.last_iso_ansi[15..27]).unwrap_or(""))
+        }
+        TimestampFormat::Iso8601 | TimestampFormat::EpochMs => JsonTs::Epoch(msg.ts),
+      }
     };
     let out = &mut scratch.buf;
     let base = out.len();
-    let view = JsonMessage { msg, ts };
+    out.reserve(256);
     let mut ser = serde_json::Serializer::with_formatter(&mut *out, SanitizedJsonFormatter);
-    if let Err(err) = view.serialize(&mut ser) {
+    if let Err(err) = JsonMessage(msg, ts).serialize(&mut ser) {
       out.truncate(base);
       return Err(err.to_string());
     }
@@ -613,117 +629,28 @@ impl postcard::ser_flavors::Flavor for VecFlavor<'_> {
   }
 }
 
-#[cold]
-#[inline(never)]
-fn serialize_postcard_nested<S: serde::Serializer>(v: &LogValue, depth: usize, serializer: S) -> Result<S::Ok, S::Error> {
-  use serde::ser::Error as _;
-  if depth >= DEFAULT_MAX_POSTCARD_DEPTH {
-    return Err(S::Error::custom("depth"));
-  }
-  match v {
-    LogValue::Array(items) => serializer.serialize_newtype_variant("LogValue", 6, "Array", &PostcardNestedSlice(items, depth + 1)),
-    LogValue::Object(map) => serializer.serialize_newtype_variant("LogValue", 7, "Object", &PostcardNestedMap(map, depth + 1)),
-    _ => PostcardLogValue(v).serialize(serializer),
-  }
-}
-
-struct PostcardNestedValue<'a>(&'a LogValue, usize);
-impl Serialize for PostcardNestedValue<'_> {
-  #[inline]
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    match self.0 {
-      LogValue::Array(_) | LogValue::Object(_) => serialize_postcard_nested(self.0, self.1, serializer),
-      _ => PostcardLogValue(self.0).serialize(serializer),
-    }
-  }
-}
-
-struct PostcardNestedSlice<'a>(&'a [LogValue], usize);
-impl Serialize for PostcardNestedSlice<'_> {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeSeq as _;
-    let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-    for v in self.0 {
-      seq.serialize_element(&PostcardNestedValue(v, self.1))?;
-    }
-    seq.end()
-  }
-}
-
-struct PostcardNestedMap<'a>(&'a std::collections::BTreeMap<String, LogValue>, usize);
-impl Serialize for PostcardNestedMap<'_> {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeMap as _;
-    let mut map = serializer.serialize_map(Some(self.0.len()))?;
-    for (k, v) in self.0 {
-      map.serialize_entry(k, &PostcardNestedValue(v, self.1))?;
-    }
-    map.end()
-  }
-}
-
-struct PostcardLogValue<'a>(&'a LogValue);
-impl Serialize for PostcardLogValue<'_> {
-  #[inline(always)]
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    match self.0 {
-      LogValue::String(s) => serializer.serialize_newtype_variant("LogValue", 0, "String", s),
-      LogValue::Int(n) => serializer.serialize_newtype_variant("LogValue", 1, "Int", n),
-      LogValue::Uint(n) => serializer.serialize_newtype_variant("LogValue", 2, "Uint", n),
-      LogValue::Float(f) => serializer.serialize_newtype_variant("LogValue", 3, "Float", f),
-      LogValue::Bool(b) => serializer.serialize_newtype_variant("LogValue", 4, "Bool", b),
-      LogValue::Null => serializer.serialize_unit_variant("LogValue", 5, "Null"),
-      LogValue::Array(_) | LogValue::Object(_) => serialize_postcard_nested(self.0, 0, serializer),
-    }
-  }
-}
-
-struct PostcardArgs<'a>(&'a [LogValue]);
-impl Serialize for PostcardArgs<'_> {
-  #[inline(always)]
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeSeq as _;
-    let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-    for v in self.0 {
-      seq.serialize_element(&PostcardLogValue(v))?;
-    }
-    seq.end()
-  }
-}
-
-struct PostcardBindings<'a>(&'a crate::message::Bindings);
-impl Serialize for PostcardBindings<'_> {
-  #[inline(always)]
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeMap as _;
-    let mut map = serializer.serialize_map(Some(self.0.len()))?;
-    self.0.try_for_each_entry(|k, v| map.serialize_entry(k, &PostcardLogValue(v)))?;
-    map.end()
-  }
-}
-
 struct PostcardMessage<'a>(&'a Message);
 impl Serialize for PostcardMessage<'_> {
   #[inline(always)]
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeStruct as _;
     let msg = self.0;
-    let (trace_id, span_id, trace_flags, span_name) = match msg.valid_span_context() {
-      Some(ctx) => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags(), msg.span_name.as_deref()),
-      None => (None, None, 0, None),
-    };
     let mut st = serializer.serialize_struct("Message", 11)?;
     st.serialize_field("sn", &msg.sn)?;
     st.serialize_field("ts", &msg.ts)?;
     st.serialize_field("name", msg.name.as_ref())?;
-    st.serialize_field("type", &msg.kind)?;
+    st.serialize_field("type", &(msg.kind as u8))?;
     st.serialize_field("level", &msg.level)?;
-    st.serialize_field("args", &PostcardArgs(&msg.args))?;
-    st.serialize_field("bindings", &PostcardBindings(&msg.bindings))?;
-    st.serialize_field("trace_id", &trace_id)?;
-    st.serialize_field("span_id", &span_id)?;
-    st.serialize_field("trace_flags", &trace_flags)?;
-    st.serialize_field("span_name", &span_name)?;
+    st.serialize_field("args", &SerArgs::<false>(&msg.args))?;
+    st.serialize_field("bindings", &SerBindings::<false>(&msg.bindings))?;
+    if let Some(ctx) = msg.valid_span_context() {
+      st.serialize_field("trace_id", &Some(ctx.trace_id()))?;
+      st.serialize_field("span_id", &Some(ctx.span_id()))?;
+      st.serialize_field("trace_flags", &ctx.trace_flags())?;
+      st.serialize_field("span_name", &msg.span_name.as_deref())?;
+    } else {
+      st.serialize_field("span", &(0u8, 0u8, 0u8, 0u8))?;
+    }
     st.end()
   }
 }
@@ -731,6 +658,7 @@ impl Serialize for PostcardMessage<'_> {
 #[inline]
 pub(crate) fn encode_message_postcard_into(out: &mut Vec<u8>, msg: &Message) -> Result<(), ()> {
   let base = out.len();
+  out.reserve(128);
   if postcard::serialize_with_flavor(&PostcardMessage(msg), VecFlavor(out)).is_err() {
     out.truncate(base);
     return Err(());
@@ -741,6 +669,7 @@ pub(crate) fn encode_message_postcard_into(out: &mut Vec<u8>, msg: &Message) -> 
 #[inline]
 fn write_postcard_record(out: &mut Vec<u8>, msg: &Message) -> Result<(), String> {
   let base = out.len();
+  out.reserve(132);
   out.extend_from_slice(&[0u8; 4]);
   if encode_message_postcard_into(out, msg).is_err() {
     out.truncate(base);
