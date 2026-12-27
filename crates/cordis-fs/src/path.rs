@@ -1,6 +1,6 @@
 use crate::error::{FsError, FsResult, ensure, inv_path};
 pub use cordis_core::FastBuildHasher;
-use cordis_integrity::codec::hex_nibble;
+use cordis_integrity::HEX_LOWER;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::{
   collections::hash_map::RandomState,
@@ -73,8 +73,6 @@ fn next_temp_id() -> u64 {
   z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
   (z ^ (z >> 31)) & ((1u64 << 48) - 1)
 }
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
 pub(crate) fn next_temp_name(avoid_leaf: &str) -> String {
   let avoid = avoid_leaf.trim_end_matches(['.', ' ']);
   let check_avoid = avoid.len() == 24;
@@ -238,54 +236,8 @@ pub(crate) fn path_prefix_match(pre: &str, path: &str) -> bool {
   pre.is_empty() || path == pre || (path.len() > pre.len() && path.starts_with(pre) && path.as_bytes()[pre.len()] == b'/')
 }
 #[inline]
-fn has_byte_swar(word: u64, byte: u8) -> bool {
-  let mask = u64::from_ne_bytes([byte; 8]);
-  let x = word ^ mask;
-  (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
-}
-
-#[inline]
-fn decode_percent_byte(b: &[u8], i: usize) -> Option<(u8, usize)> {
-  if b[i] == b'%' {
-    let hi = hex_nibble(*b.get(i + 1)?)?;
-    let lo = hex_nibble(*b.get(i + 2)?)?;
-    Some(((hi << 4) | lo, i + 3))
-  } else {
-    Some((b[i], i + 1))
-  }
-}
-
-#[cold]
-fn decode_percent_slow(b: &[u8], start: usize) -> Option<String> {
-  let first = start + b[start..].iter().position(|&c| c == b'%')?;
-  let mut out = Vec::with_capacity(b.len());
-  out.extend_from_slice(&b[..first]);
-  let mut i = first;
-  while i < b.len() {
-    let (byte, next) = decode_percent_byte(b, i)?;
-    out.push(byte);
-    i = next;
-  }
-  String::from_utf8(out).ok()
-}
-
-#[inline]
 pub fn decode_percent_strict(input: &str) -> Option<String> {
-  let b = input.as_bytes();
-  let (chunks, rem) = b.as_chunks::<8>();
-  let mut off = 0usize;
-  for chunk in chunks {
-    if has_byte_swar(u64::from_ne_bytes(*chunk), b'%') {
-      return decode_percent_slow(b, off);
-    }
-    off += 8;
-  }
-  for &c in rem {
-    if c == b'%' {
-      return decode_percent_slow(b, off);
-    }
-  }
-  Some(input.to_owned())
+  cordis_integrity::http::decode_percent_strict(input).ok()
 }
 fn write_segments<'a>(names: impl IntoIterator<Item = &'a str>, base: &Url, out: &mut String) -> bool {
   let (mut count, mut last_was_dotdot) = (0usize, false);
@@ -408,29 +360,18 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
     }
   }
 }
-fn validate_decoded_segment(decoded: &[u8], check_utf8: bool, hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
-  if check_utf8 && std::str::from_utf8(decoded).is_err() {
-    return Err(inv_path(url, format!("invalid percent-encoding in {url}")));
-  }
+fn validate_decoded_segment(decoded: &[u8], hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
   ensure(!(hierarchical && decoded.contains(&b'/')), || inv_path(url, format!("encoded '/' disallowed: {href}")))?;
   ensure(decoded != b"." && decoded != b"..", || inv_path(url, format!("encoded dot segment disallowed: {href}")))
 }
 fn check_percent_segment(seg: &str, hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
-  let b = seg.as_bytes();
-  if b.len() <= 256 {
+  if seg.len() <= 256 {
     let mut buf = [0u8; 256];
-    let (mut i, mut len, mut has_non_ascii) = (0usize, 0usize, false);
-    while i < b.len() {
-      let (byte, next) = decode_percent_byte(b, i).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
-      i = next;
-      has_non_ascii |= byte >= 0x80;
-      buf[len] = byte;
-      len += 1;
-    }
-    return validate_decoded_segment(&buf[..len], has_non_ascii, hierarchical, url, href);
+    let len = cordis_integrity::http::decode_percent_strict_into(seg, &mut buf).map_err(|_| inv_path(url, format!("invalid percent-encoding in {url}")))?;
+    return validate_decoded_segment(&buf[..len], hierarchical, url, href);
   }
   let decoded = decode_percent_strict(seg).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
-  validate_decoded_segment(decoded.as_bytes(), false, hierarchical, url, href)
+  validate_decoded_segment(decoded.as_bytes(), hierarchical, url, href)
 }
 #[cold]
 #[inline(never)]
@@ -462,9 +403,7 @@ pub fn assert_location(url: &Url) -> FsResult<()> {
   let mut i = 0usize;
   for chunk in chunks {
     let w = u64::from_le_bytes(*chunk);
-    let m1 = w ^ 0x2525_2525_2525_2525;
-    let m2 = w ^ 0x2e2e_2e2e_2e2e_2e2e;
-    let hit = ((m1.wrapping_sub(0x0101_0101_0101_0101) & !m1) | (m2.wrapping_sub(0x0101_0101_0101_0101) & !m2)) & 0x8080_8080_8080_8080;
+    let hit = cordis_integrity::ascii::has_byte_swar_mask(w, b'%') | cordis_integrity::ascii::has_byte_swar_mask(w, b'.');
     if hit != 0 {
       i += (hit.trailing_zeros() >> 3) as usize;
       break;

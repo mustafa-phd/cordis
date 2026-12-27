@@ -57,9 +57,6 @@ impl StaticConfig {
     Self { root: root.into(), ..Self::default() }
   }
 }
-fn parse_ascii_u64(s: &str) -> Option<u64> {
-  (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
-}
 pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64)>, &'static str> {
   let trimmed = crate::http::trim_http_ows(hdr);
   if !trimmed.as_bytes().get(..6).is_some_and(|p| p.eq_ignore_ascii_case(b"bytes=")) || trimmed.as_bytes()[6..].contains(&b',') {
@@ -68,9 +65,9 @@ pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64
   let (s, e) = trimmed[6..].split_once('-').filter(|_| total > 0).ok_or("range")?;
   let (s, e) = (crate::http::trim_http_ows(s), crate::http::trim_http_ows(e));
   let (a, b) = if s.is_empty() {
-    (total.saturating_sub(parse_ascii_u64(e).filter(|&n| n > 0).ok_or("range")?), total - 1)
+    (total.saturating_sub(cordis_integrity::parse_ascii_u64(e.as_bytes()).filter(|&n| n > 0).ok_or("range")?), total - 1)
   } else {
-    (parse_ascii_u64(s).ok_or("range")?, if e.is_empty() { total - 1 } else { parse_ascii_u64(e).ok_or("range")?.min(total - 1) })
+    (cordis_integrity::parse_ascii_u64(s.as_bytes()).ok_or("range")?, if e.is_empty() { total - 1 } else { cordis_integrity::parse_ascii_u64(e.as_bytes()).ok_or("range")?.min(total - 1) })
   };
   (a < total && b >= a).then_some(Some((a, b))).ok_or("range")
 }

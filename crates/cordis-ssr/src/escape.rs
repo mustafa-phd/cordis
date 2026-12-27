@@ -24,12 +24,7 @@ pub fn write_attr(o: &mut String, name: &str, val: &str) {
   write_escaped_attr(val, o);
   o.push('"');
 }
-const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-/// SWAR helper: sets the high bit (`0x80`) of each zero byte lane in `x`.
-#[inline(always)]
-pub const fn has_zero_byte(x: u64) -> u64 {
-  !(((x & MASK_7F) + MASK_7F) | x | MASK_7F)
-}
+pub use cordis_integrity::ascii::has_zero_byte;
 /// SWAR helper: returns a non-zero lane mask for any `&`, `<`, or `>` byte in `w`.
 #[inline(always)]
 pub const fn swar_text_mask(w: u64) -> u64 {

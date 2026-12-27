@@ -1,4 +1,29 @@
-//! Zero-allocation `#![no_std]` integer-to-ASCII formatting helpers.
+//! Zero-allocation `#![no_std]` integer-to-ASCII formatting, parsing, and SWAR byte-scan helpers.
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+#[inline(always)]
+pub const fn has_zero_byte(v: u64) -> u64 {
+  !(((v & SWAR_7F) + SWAR_7F) | v | SWAR_7F)
+}
+#[inline(always)]
+pub const fn has_byte_swar_mask(w: u64, byte: u8) -> u64 {
+  has_zero_byte(w ^ (byte as u64 * SWAR_LO))
+}
+#[inline(always)]
+pub const fn has_byte_swar(w: u64, byte: u8) -> bool {
+  has_byte_swar_mask(w, byte) != 0
+}
+#[inline]
+pub fn parse_ascii_u64(b: &[u8]) -> Option<u64> {
+  if b.is_empty() || b[0].wrapping_sub(b'0') > 9 {
+    return None;
+  }
+  b.iter().try_fold(0u64, |acc, &c| {
+    let d = c.wrapping_sub(b'0');
+    (d <= 9).then(|| acc.checked_mul(10)?.checked_add(u64::from(d))).flatten()
+  })
+}
 
 /// Two-digit decimal lookup table (`00`..`99`).
 pub const DEC_DIGITS_LUT: &[u8; 200] =

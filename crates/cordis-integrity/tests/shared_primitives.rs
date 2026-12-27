@@ -658,3 +658,44 @@ fn current_unix_secs_returns_plausible_timestamp_on_native() {
   let now = cordis_integrity::current_unix_secs("test_at").expect("native system clock should be available");
   assert!(now > 1_700_000_000, "unexpected unix timestamp: {now}");
 }
+
+#[test]
+fn consolidated_hex_swar_ascii_u64_and_percent_decode_primitives() {
+  use cordis_integrity::http::{decode_percent_strict, decode_percent_strict_cow, decode_percent_strict_into};
+  use cordis_integrity::{HEX_LOWER, has_byte_swar, has_byte_swar_mask, has_zero_byte, parse_ascii_u64};
+
+  assert_eq!(HEX_LOWER, b"0123456789abcdef");
+  assert_eq!(has_zero_byte(u64::from_le_bytes(*b"abcdefgh")), 0);
+  assert_eq!(has_zero_byte(u64::from_le_bytes(*b"abc\0efgh")), 0x80u64 << 24);
+  assert_eq!(has_zero_byte(u64::from_le_bytes([0, 1, 0, 1, 2, 0x80, 0xFF, 0])), 0x8000_0000_0080_0080);
+  let w = u64::from_le_bytes(*b"a%cdef%h");
+  assert_eq!(has_byte_swar_mask(w, b'%'), (0x80u64 << 8) | (0x80u64 << 48));
+  assert!(has_byte_swar(w, b'%') && has_byte_swar(w, b'a') && !has_byte_swar(w, b'z'));
+
+  assert_eq!((parse_ascii_u64(b"0"), parse_ascii_u64(b"00042"), parse_ascii_u64(b"18446744073709551615")), (Some(0), Some(42), Some(u64::MAX)));
+  for bad in [&b""[..], b"+1", b"-1", b" 1", b"1 ", b"12a3", b"18446744073709551616", b"99999999999999999999"] {
+    assert_eq!(parse_ascii_u64(bad), None, "expected None for {bad:?}");
+  }
+
+  let mut buf = [0u8; 64];
+  for clean in ["", "abc", "src/components/button/index.tsx"] {
+    assert!(matches!(decode_percent_strict_cow(clean), Ok(Cow::Borrowed(s)) if s == clean));
+    assert_eq!(decode_percent_strict(clean).as_deref(), Ok(clean));
+    assert_eq!(decode_percent_strict_into(clean, &mut buf), Ok(clean.len()));
+    assert_eq!(&buf[..clean.len()], clean.as_bytes());
+  }
+  let (encoded, expected) = ("hello%20world%2F%E2%9C%93%21%2fend", "hello world/\u{2713}!/end");
+  assert!(matches!(decode_percent_strict_cow(encoded), Ok(Cow::Owned(ref s)) if s == expected));
+  assert_eq!(decode_percent_strict(encoded).as_deref(), Ok(expected));
+  let n = decode_percent_strict_into(encoded, &mut buf).unwrap();
+  assert_eq!(&buf[..n], expected.as_bytes());
+  for bad in ["%", "a%", "trunc%2", "bad%2G", "bad%G2", "%zz"] {
+    assert_eq!((decode_percent_strict(bad), decode_percent_strict_into(bad, &mut buf)), (Err("malformed percent-encoding"), Err("malformed percent-encoding")));
+  }
+  for bad_utf8 in ["%FF", "%C3%28", "ok%80tail"] {
+    assert_eq!((decode_percent_strict(bad_utf8), decode_percent_strict_into(bad_utf8, &mut buf)), (Err("invalid UTF-8"), Err("invalid UTF-8")));
+  }
+  let mut tiny = [0u8; 2];
+  assert_eq!(decode_percent_strict_into("abcd", &mut tiny), Err("destination buffer too small"));
+  assert_eq!(decode_percent_strict_into("a%20bc", &mut tiny), Err("destination buffer too small"));
+}

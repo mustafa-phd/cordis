@@ -5,10 +5,7 @@ pub mod cookie;
 pub mod sse;
 use crate::Headers;
 
-#[inline]
-pub(crate) fn has_zero_byte(v: u64) -> u64 {
-  v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
-}
+pub(crate) use cordis_integrity::ascii::has_zero_byte;
 #[inline]
 pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 {
   let (chunks, rem) = bytes.as_chunks::<4>();

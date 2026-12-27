@@ -114,9 +114,8 @@ pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpEr
 pub fn from_postcard_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
   cordis_integrity::codec::decode_postcard(b).map_err(|e| HttpError::decode_error(format!("postcard deserialize: {e}")))
 }
-pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  decode_percent_strict_cow(input).map(Cow::into_owned)
-}
+pub use cordis_integrity::http::decode_percent_strict;
+pub(crate) use cordis_integrity::http::{decode_percent_strict_cow, decode_percent_strict_into};
 pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)]) -> Result<Url, HttpError> {
   match base_url {
     Some(b) => with_base_url_cached(b, |u| resolve_url_with_base(raw, Some(u), params)),
@@ -188,37 +187,6 @@ pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(St
     let _ = url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
   });
   Ok(url)
-}
-
-#[inline]
-fn decode_percent_strict_raw(b: &[u8], mut pct: usize, mut push: impl FnMut(&[u8])) -> Result<(), &'static str> {
-  let mut pos = 0usize;
-  loop {
-    let byte = hex_byte(b, pct).ok_or("malformed percent-encoding")?;
-    push(&b[pos..pct]);
-    push(&[byte]);
-    pos = pct + 3;
-    match memchr::memchr(b'%', &b[pos..]) {
-      Some(rel) => pct = pos + rel,
-      None => return (push(&b[pos..]), Ok(())).1,
-    }
-  }
-}
-#[inline]
-pub(crate) fn decode_percent_strict_into(input: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
-  let b = input.as_bytes();
-  let Some(pct) = memchr::memchr(b'%', b) else { return (dst[..b.len()].copy_from_slice(b), Ok(b.len())).1 };
-  let mut w = 0usize;
-  decode_percent_strict_raw(b, pct, |s| (dst[w..w + s.len()].copy_from_slice(s), w += s.len()).0)?;
-  std::str::from_utf8(&dst[..w]).map_err(|_| "invalid UTF-8")?;
-  Ok(w)
-}
-pub(crate) fn decode_percent_strict_cow(input: &str) -> Result<Cow<'_, str>, &'static str> {
-  let b = input.as_bytes();
-  let Some(pct) = memchr::memchr(b'%', b) else { return Ok(Cow::Borrowed(input)) };
-  let mut out = Vec::with_capacity(b.len().saturating_sub(2));
-  decode_percent_strict_raw(b, pct, |s| out.extend_from_slice(s))?;
-  String::from_utf8(out).map(Cow::Owned).map_err(|_| "invalid UTF-8")
 }
 
 #[inline]

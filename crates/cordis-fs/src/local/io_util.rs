@@ -174,11 +174,10 @@ pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
   }
 }
 fn push_hex_sep(buf: &mut [u8], pos: &mut usize, v: u128, sep: bool) {
-  const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
   let start = *pos;
   let mut x = v;
   loop {
-    buf[*pos] = HEX_LOWER[(x & 0xf) as usize];
+    buf[*pos] = cordis_integrity::HEX_LOWER[(x & 0xf) as usize];
     *pos += 1;
     x >>= 4;
     if x == 0 {
