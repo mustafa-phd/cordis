@@ -1253,7 +1253,7 @@ fn validate_log_rotate_spec_delegates_to_rotation_policy() {
     assert!(validate_log_rotate_spec(bad).is_err() && bad.parse::<cordis_logger::RotationPolicy>().is_err());
   }
 }
-#[cfg(feature = "json")]
+#[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 #[test]
 fn export_config_json_schema_preserves_all_service_schemas() {
   let root: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
