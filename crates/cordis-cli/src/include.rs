@@ -4,12 +4,13 @@ use crate::{
   DEFAULT_ENV_SEPARATOR, GROUP_NAME, MAX_CONFIG_FILE_BYTES,
   config::{InterpolationIssue, SourceLocation, builtin_service_feature},
   ensure,
-  wasm_host::{WasmPluginTable, WasmSpawnerState, parse_fs_intercept},
+  wasm_host::{WasmPluginTable, WasmSpawnerState, parse_fs_intercept, parse_logger_intercept},
   yaml::{PatchOptions, YamlError, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths},
 };
 use cordis_core::{AggregateError, Component as CoreComponent, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service, lock::lock};
 use cordis_fs::{Fs, FsError, FsErrorCode, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_integrity::{Blake3Hash, FxHashMap, FxHashSet, IntegrityError, IntegrityLedger, blake3_hash};
+use cordis_logger::LoggerService;
 use cordis_package_wasm::is_wasm_path;
 use cordis_spec::value::{ConfigValue, PathSegment};
 #[cfg(feature = "template")]
@@ -72,7 +73,11 @@ fn extract_group_items_slice(d: &ConfigValue) -> &[ConfigValue] {
   d.get("config").and_then(ConfigValue::as_array).unwrap_or(&[])
 }
 fn normalize_service_alias(name: &str) -> &str {
-  if name == "template" { TEMPLATE_SERVICE_NAME } else { name }
+  match name {
+    "template" => TEMPLATE_SERVICE_NAME,
+    "logger" => LoggerService::NAME,
+    _ => name,
+  }
 }
 fn add_inject_meta<T: Send + Sync + 'static>(inj: Inject, optional: bool, name: String, meta: T) -> Inject {
   if optional { inj.optional_named_meta(name, meta) } else { inj.with_named_meta(name, meta) }
@@ -834,6 +839,7 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
           ConfigValue::Bool(true) => inject = inject.with_name(canon),
           ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => inject = inject.optional_name(canon),
           other if svc == Fs::NAME => inject = add_inject_meta(inject, optional, svc.clone(), parse_fs_intercept(other)?),
+          other if svc == LoggerService::NAME || svc == "logger" => inject = add_inject_meta(inject, optional, LoggerService::NAME.to_owned(), parse_logger_intercept(other)?),
           other if svc == TEMPLATE_SERVICE_NAME || svc == "template" => {
             #[cfg(feature = "template")]
             {
@@ -902,6 +908,8 @@ pub(crate) fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch
   for (svc, meta) in entries.iter().filter(|(s, m)| !s.is_empty() && !matches!(m, ConfigValue::Null)) {
     if svc == Fs::NAME {
       batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
+    } else if svc == LoggerService::NAME || svc == "logger" {
+      batch.push((LoggerService::NAME.to_owned(), Arc::new(parse_logger_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
     } else if svc == TEMPLATE_SERVICE_NAME || svc == "template" {
       #[cfg(feature = "template")]
       batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(parse_template_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
