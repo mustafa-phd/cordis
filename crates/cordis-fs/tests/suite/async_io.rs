@@ -580,3 +580,151 @@ async fn opened_file_concurrent_append_cursor_accuracy_local() {
   let url = dir.url("conc_append.log");
   assert_concurrent_append_cursor_accuracy(&fs, url.as_str()).await;
 }
+
+#[tokio::test]
+async fn opened_file_poll_write_cancellation_drains_mismatched_writes() {
+  use cordis_fs::{BoxFuture, EntryType, FileHandle, FsError, FsErrorCode, FsProvider, FsResult, OpContext, OpenOptions, Stats, SupportedOps};
+  use futures_util::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+  use std::{
+    pin::Pin,
+    sync::{
+      Arc, Mutex,
+      atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+  };
+  use tokio::sync::Notify;
+  use url::Url;
+
+  struct WriteGateState {
+    data: Mutex<Vec<u8>>,
+    events: Mutex<Vec<&'static str>>,
+    gate: Notify,
+    released: AtomicBool,
+    fail_next: AtomicBool,
+  }
+  struct WriteGateHandle(Arc<WriteGateState>);
+  impl FileHandle for WriteGateHandle {
+    fn read_at(&self, _o: u64, _l: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+    fn write_at(&self, offset: u64, buf: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(async move {
+        st.events.lock().unwrap().push("write_start");
+        while !st.released.load(Ordering::SeqCst) {
+          st.gate.notified().await;
+        }
+        if st.fail_next.swap(false, Ordering::SeqCst) {
+          st.events.lock().unwrap().push("write_err");
+          return Err(FsError::new(FsErrorCode::PermissionDenied, None, "injected write error"));
+        }
+        let mut data = st.data.lock().unwrap();
+        let end = offset as usize + buf.len();
+        if end > data.len() {
+          data.resize(end, 0);
+        }
+        data[offset as usize..end].copy_from_slice(&buf);
+        st.events.lock().unwrap().push("write_end");
+        Ok(buf.len())
+      })
+    }
+    fn truncate(&self, _l: u64) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+      let sz = self.0.data.lock().unwrap().len() as u64;
+      Box::pin(std::future::ready(Ok(Stats { entry_type: EntryType::File, size: sz, mtime_ms: 0, atime_ms: None, birthtime_ms: None, mode: None, version: None, dev: None, ino: None })))
+    }
+    fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+  }
+  struct WriteGateProvider(Arc<WriteGateState>);
+  impl FsProvider for WriteGateProvider {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { open: true, ..SupportedOps::default() }
+    }
+    fn open(&self, _u: Url, _o: OpenOptions, _c: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(std::future::ready(Ok(Box::new(WriteGateHandle(st)) as Box<dyn FileHandle>)))
+    }
+  }
+
+  async fn open_gated() -> (cordis_fs::OpenedFile, Arc<WriteGateState>) {
+    let st = Arc::new(WriteGateState { data: Mutex::new(Vec::new()), events: Mutex::new(Vec::new()), gate: Notify::new(), released: AtomicBool::new(false), fail_next: AtomicBool::new(false) });
+    let fs = cordis_fs::Fs::new();
+    let _g = fs.mount("wgate:", Arc::new(WriteGateProvider(Arc::clone(&st)))).unwrap();
+    let file = fs.open("wgate:///f", OpenOptions::new().read(true).write(true)).await.unwrap();
+    (file, st)
+  }
+
+  fn poll_once_pending<T>(f: impl FnOnce(&mut Context<'_>) -> Poll<T>) {
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(f(&mut cx), Poll::Pending), "expected Poll::Pending");
+  }
+
+  // 1. Cancelled large write followed by a smaller write_all (must not panic or return n > buf.len()).
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"0123456789"));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"hi"));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+    f.write_all(b"hi").await.unwrap();
+    assert_eq!(*st.data.lock().unwrap(), b"0123456789hi");
+    assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "write_start", "write_end"]);
+    assert_eq!(f.stream_position().await.unwrap(), 12);
+  }
+
+  // 2. Cancelled pending write followed by a same-length write with different bytes (must not silently drop new write).
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"aaaa"));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"bbbb"));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+    f.write_all(b"bbbb").await.unwrap();
+    assert_eq!(*st.data.lock().unwrap(), b"aaaabbbb");
+    assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "write_start", "write_end"]);
+    assert_eq!(f.stream_position().await.unwrap(), 8);
+  }
+
+  // 3. Cancelled pending write followed by an empty write (must drain prior write, advance cursor, and return Ok(0)).
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"hello"));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b""));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+    let n = f.write(b"").await.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(*st.data.lock().unwrap(), b"hello");
+    assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end"]);
+    assert_eq!(f.stream_position().await.unwrap(), 5);
+  }
+
+  // 4. Cancelled pending write that fails propagates its error on drain and leaves cursor/state clean for subsequent writes.
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"failing-write"));
+    st.fail_next.store(true, Ordering::SeqCst);
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+    let err = f.write(b"ok").await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(*st.data.lock().unwrap(), b"");
+    assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_err"]);
+    assert_eq!(f.stream_position().await.unwrap(), 0);
+    f.write_all(b"ok").await.unwrap();
+    assert_eq!(*st.data.lock().unwrap(), b"ok");
+    assert_eq!(f.stream_position().await.unwrap(), 2);
+  }
+}

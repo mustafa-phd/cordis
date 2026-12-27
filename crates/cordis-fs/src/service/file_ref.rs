@@ -3,10 +3,14 @@ use crate::{
   BoxFuture, ByteStream, FileHandle, FsErrorCode, FsResult, OpenOptions, Stats, VersionedText, WriteOptions, WriteResult, collect_stream,
   error::{ensure, fserr, inv_path},
 };
-use cordis_core::lock::{read, write};
+use cordis_core::{
+  FastHasher,
+  lock::{read, write},
+};
 use futures_util::io::{AsyncRead, AsyncSeek, AsyncWrite};
 use std::{
   fmt,
+  hash::Hasher,
   io::{self, SeekFrom},
   pin::Pin,
   sync::{Arc, Mutex, PoisonError, RwLock},
@@ -39,7 +43,7 @@ impl OpenedFileInner {
 enum IoState {
   Idle,
   Read(BoxFuture<'static, FsResult<Vec<u8>>>),
-  Write(BoxFuture<'static, FsResult<(usize, u64)>>),
+  Write { len: usize, hash: u64, fut: BoxFuture<'static, FsResult<(usize, u64)>> },
   Flush(BoxFuture<'static, FsResult<()>>),
   Close(BoxFuture<'static, FsResult<()>>),
   SeekEnd { delta: i64, fut: BoxFuture<'static, FsResult<Stats>> },
@@ -59,6 +63,12 @@ impl Clone for OpenedFile {
 
 fn checked_seek(base: u64, delta: i64) -> io::Result<u64> {
   base.checked_add_signed(delta).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek to a negative or overflowing position"))
+}
+
+fn write_buf_hash(buf: &[u8]) -> u64 {
+  let mut h = FastHasher::default();
+  h.write(buf);
+  h.finish()
 }
 
 macro_rules! fwd_active {
@@ -105,7 +115,7 @@ impl OpenedFile {
     self.state.get_mut().unwrap_or_else(PoisonError::into_inner)
   }
   fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    if let IoState::Write(fut) = self.state_mut() {
+    if let IoState::Write { fut, .. } = self.state_mut() {
       let res = ready!(fut.as_mut().poll(cx));
       *self.state_mut() = IoState::Idle;
       let (_, next_cursor) = res?;
@@ -167,29 +177,39 @@ impl AsyncRead for OpenedFile {
 impl AsyncWrite for OpenedFile {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
     let this = self.get_mut();
+    let mut buf_hash = None;
     let res = loop {
-      if let IoState::Write(fut) = this.state_mut() {
-        break ready!(fut.as_mut().poll(cx));
+      if let IoState::Write { len, hash, fut } = this.state_mut() {
+        if !buf.is_empty() && *len == buf.len() && *hash == *buf_hash.get_or_insert_with(|| write_buf_hash(buf)) {
+          break ready!(fut.as_mut().poll(cx));
+        }
+        ready!(this.poll_drain_write(cx))?;
+      } else {
+        *this.state_mut() = IoState::Idle;
       }
-      *this.state_mut() = IoState::Idle;
       let handle = this.inner.active_for(this.inner.can_write, "writing")?;
       if buf.is_empty() {
         return Poll::Ready(Ok(0));
       }
+      let hash = *buf_hash.get_or_insert_with(|| write_buf_hash(buf));
       let (append, offset, data) = (this.inner.append, this.cursor, buf.to_vec());
-      *this.state_mut() = IoState::Write(Box::pin(async move {
-        if append {
-          handle.append_write(offset, data).await
-        } else {
-          let n = handle.write_at(offset, data).await?;
-          Ok((n, offset.saturating_add(n as u64)))
-        }
-      }));
+      *this.state_mut() = IoState::Write {
+        len: buf.len(),
+        hash,
+        fut: Box::pin(async move {
+          if append {
+            handle.append_write(offset, data).await
+          } else {
+            let n = handle.write_at(offset, data).await?;
+            Ok((n, offset.saturating_add(n as u64)))
+          }
+        }),
+      };
     };
     *this.state_mut() = IoState::Idle;
     let (n, next_cursor) = res?;
     this.cursor = next_cursor;
-    Poll::Ready(Ok(n))
+    Poll::Ready(Ok(n.min(buf.len())))
   }
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let this = self.get_mut();
