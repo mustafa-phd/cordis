@@ -1,11 +1,9 @@
 //! Typed binary `postcard` RPC client wrappers for built-in Cordis host services.
 use crate::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError};
-use crate::decode_str;
-use crate::runtime::{call_raw, register_callback, unregister_callback, with_encoded};
+use crate::runtime::{call_raw, decode_str, register_callback, unregister_callback, with_encoded};
 use alloc::{string::String, string::ToString, vec::Vec};
 use cordis_integrity::varint_u64_len;
 use serde::{Serialize, de::DeserializeOwned};
-
 struct BorrowedBytes<'a>(&'a [u8]);
 impl Serialize for BorrowedBytes<'_> {
   #[inline]
@@ -13,7 +11,6 @@ impl Serialize for BorrowedBytes<'_> {
     serializer.serialize_bytes(self.0)
   }
 }
-
 #[inline]
 pub(super) const fn lp_len(n: usize) -> usize {
   varint_u64_len(n as u64) + n
@@ -22,7 +19,6 @@ pub(super) const fn lp_len(n: usize) -> usize {
 pub(super) fn payload_too_large(size: usize) -> String {
   GuestError::PayloadTooLarge { size, limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }.to_string()
 }
-
 pub(super) trait WireOut {
   fn push_byte(&mut self, b: u8);
   fn write_slice(&mut self, bytes: &[u8]);
@@ -40,21 +36,18 @@ pub(super) trait WireOut {
     self.write_slice(bytes);
   }
 }
-pub(super) struct SliceOut<'a> {
-  pub(super) buf: &'a mut [u8],
-  pub(super) pos: usize,
-}
+pub(super) struct SliceOut<'a>(pub(super) &'a mut [u8], pub(super) usize);
 impl WireOut for SliceOut<'_> {
   #[inline(always)]
   fn push_byte(&mut self, b: u8) {
-    self.buf[self.pos] = b;
-    self.pos += 1;
+    self.0[self.1] = b;
+    self.1 += 1;
   }
   #[inline(always)]
   fn write_slice(&mut self, bytes: &[u8]) {
-    let end = self.pos + bytes.len();
-    self.buf[self.pos..end].copy_from_slice(bytes);
-    self.pos = end;
+    let end = self.1 + bytes.len();
+    self.0[self.1..end].copy_from_slice(bytes);
+    self.1 = end;
   }
 }
 impl WireOut for Vec<u8> {
@@ -67,26 +60,25 @@ impl WireOut for Vec<u8> {
     self.extend_from_slice(bytes);
   }
 }
-
-macro_rules! send_wire_frame {
-  ($svc:expr, $method:expr, $total:expr, |$out:ident| $write:expr) => {{
+macro_rules! with_slice_frame {
+  ($total:expr, |$out:ident| $write:expr, |$bytes:ident| $finish:expr) => {{
     let total = $total;
-    if total > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-      return Err(payload_too_large(total));
-    }
-    if total <= 256 {
-      let mut buf = [0u8; 256];
-      let mut $out = SliceOut { buf: &mut buf, pos: 0 };
+    if total > DEFAULT_MAX_WIRE_PAYLOAD_BYTES { return Err(payload_too_large(total)); }
+    if total <= 128 {
+      let mut buf = [0u8; 128];
+      let mut $out = SliceOut(&mut buf, 0);
       $write;
-      call_raw($svc, $method, &$out.buf[..$out.pos]).map(|_| ())
+      let $bytes: &[u8] = &$out.0[..$out.1];
+      $finish
     } else {
-      let mut $out = Vec::with_capacity(total);
+      let mut buf = alloc::vec![0u8; total];
+      let mut $out = SliceOut(&mut buf, 0);
       $write;
-      call_raw($svc, $method, &$out).map(|_| ())
+      let $bytes: &[u8] = &buf;
+      $finish
     }
   }};
 }
-
 #[inline]
 fn with_encoded_str<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
   with_encoded(value, f).map_err(|e| e.to_string())?
@@ -99,7 +91,6 @@ fn rpc_raw<Req: Serialize + ?Sized>(service: &str, method: &str, req: &Req) -> R
 fn rpc<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, String> {
   decode_str(&rpc_raw(service, method, req)?)
 }
-
 macro_rules! rpc_fns {
   ($service:expr; $($name:ident ($($arg:ident : $ty:ty),* $(,)?) => $method:literal, $req:expr => $res:tt $(: $field:ident -> $out:ty)?;)*) => { $(rpc_fns!(@one $service; $name ($($arg: $ty),*) => $method, $req => $res $(: $field -> $out)?);)* };
   (@one $service:expr; $name:ident ($($arg:ident : $ty:ty),*) => $method:literal, $req:expr => ()) => { pub fn $name($($arg: $ty),*) -> Result<(), String> { rpc_raw($service, $method, $req).map(|_| ()) } };
@@ -120,11 +111,9 @@ macro_rules! callback_wrappers {
   (@on $svc:expr; $on:ident ($req:ty) -> $res:ty) => { pub fn $on<F: FnMut($req) -> Result<$res, String> + Send + 'static>(event_name: &str, handler: F) { register_callback($svc, event_name, handler); } };
   (@on $svc:expr; $on:ident ($a:ty, $b:ty) -> $res:ty) => { pub fn $on<F: FnMut($a, $b) -> Result<$res, String> + Send + 'static>(event_name: &str, mut handler: F) { register_callback($svc, event_name, move |(a, b): ($a, $b)| handler(a, b)); } };
 }
-
 pub mod http;
 pub mod kv;
 pub mod logger;
-
 pub mod fs {
   use super::*;
   use crate::fs::*;
@@ -144,7 +133,6 @@ pub mod fs {
     rename(from: impl AsRef<str>, to: impl AsRef<str>) => "rename", &(from.as_ref(), to.as_ref()) => ();
   }
 }
-
 pub mod timer {
   use super::*;
   use crate::services::{SERVICE_TIMER, timer::*};
@@ -178,7 +166,6 @@ pub mod timer {
   }
   timer_sched! { after / after_typed => false; every / every_typed => true; }
 }
-
 macro_rules! kv_str_rpc_mod {
   ($mod_name:ident, $svc:ident, $get_res:ty, $list_res:ty) => {
     pub mod $mod_name {
@@ -190,7 +177,6 @@ macro_rules! kv_str_rpc_mod {
 }
 kv_str_rpc_mod!(env, SERVICE_ENV, crate::services::env::EnvGetResponse, crate::services::env::EnvListResponse);
 kv_str_rpc_mod!(variables, SERVICE_VARIABLES, crate::services::variables::VariableGetResponse, crate::services::variables::VariableListKeysResponse);
-
 pub mod server {
   use super::*;
   use crate::{BTreeMap, runtime::register_callback_raw, services::SERVICE_SERVER, services::server::*};
@@ -206,19 +192,20 @@ pub mod server {
     })
   }
   #[inline(always)]
+  fn read_string(c: &mut WireCursor<'_>) -> Result<String, String> {
+    c.read_str().map(String::from).map_err(wire_err)
+  }
+  #[inline(always)]
   fn read_pair_len(c: &mut WireCursor<'_>) -> Result<usize, String> {
     let len = c.read_varint_usize().map_err(wire_err)?;
-    if len > c.remaining_len() / 2 {
-      return Err(wire_err(WireCursorError::UnexpectedEnd));
-    }
-    Ok(len)
+    if len > c.remaining_len() / 2 { Err(wire_err(WireCursorError::UnexpectedEnd)) } else { Ok(len) }
   }
   #[inline]
   fn read_pairs(c: &mut WireCursor<'_>) -> Result<Vec<(String, String)>, String> {
     let len = read_pair_len(c)?;
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
-      out.push((String::from(c.read_str().map_err(wire_err)?), String::from(c.read_str().map_err(wire_err)?)));
+      out.push((read_string(c)?, read_string(c)?));
     }
     Ok(out)
   }
@@ -227,25 +214,13 @@ pub mod server {
       return Err(payload_too_large(bytes.len()));
     }
     let mut c = WireCursor::new(bytes);
-    let (method, url, path) = (String::from(c.read_str().map_err(wire_err)?), String::from(c.read_str().map_err(wire_err)?), String::from(c.read_str().map_err(wire_err)?));
-    let (query, headers) = (read_pairs(&mut c)?, read_pairs(&mut c)?);
+    let (method, url, path, query, headers) = (read_string(&mut c)?, read_string(&mut c)?, read_string(&mut c)?, read_pairs(&mut c)?, read_pairs(&mut c)?);
     let mut params = BTreeMap::new();
     for _ in 0..read_pair_len(&mut c)? {
-      params.insert(String::from(c.read_str().map_err(wire_err)?), String::from(c.read_str().map_err(wire_err)?));
+      params.insert(read_string(&mut c)?, read_string(&mut c)?);
     }
     let body = c.read_len_bytes().map_err(wire_err)?.to_vec();
     if !c.is_empty() { Err(GuestError::TrailingBytes { remaining: c.remaining_len() }.to_string()) } else { Ok(HttpRequestEnvelope { method, url, path, query, headers, params, body }) }
-  }
-  #[inline(always)]
-  fn write_http_response(w: &mut impl WireOut, resp: &HttpResponseEnvelope) {
-    w.write_varint(u64::from(resp.status));
-    w.write_lp(resp.status_text.as_bytes());
-    w.write_varint(resp.headers.len() as u64);
-    for (k, v) in &resp.headers {
-      w.write_lp(k.as_bytes());
-      w.write_lp(v.as_bytes());
-    }
-    w.write_lp(&resp.body);
   }
   fn encode_http_response(resp: &HttpResponseEnvelope) -> Result<Vec<u8>, String> {
     let exact = varint_u64_len(u64::from(resp.status))
@@ -253,18 +228,20 @@ pub mod server {
       .saturating_add(varint_u64_len(resp.headers.len() as u64))
       .saturating_add(resp.headers.iter().fold(0usize, |a, (k, v)| a.saturating_add(lp_len(k.len())).saturating_add(lp_len(v.len()))))
       .saturating_add(lp_len(resp.body.len()));
-    if exact > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-      return Err(payload_too_large(exact));
-    }
-    if exact <= 128 {
-      let mut buf = [0u8; 128];
-      let mut w = SliceOut { buf: &mut buf, pos: 0 };
-      write_http_response(&mut w, resp);
-      return Ok(w.buf[..w.pos].to_vec());
-    }
-    let mut out = Vec::with_capacity(exact);
-    write_http_response(&mut out, resp);
-    Ok(out)
+    with_slice_frame!(
+      exact,
+      |w| {
+        w.write_varint(u64::from(resp.status));
+        w.write_lp(resp.status_text.as_bytes());
+        w.write_varint(resp.headers.len() as u64);
+        for (k, v) in &resp.headers {
+          w.write_lp(k.as_bytes());
+          w.write_lp(v.as_bytes());
+        }
+        w.write_lp(&resp.body);
+      },
+      |b| Ok(b.to_vec())
+    )
   }
   pub fn on_route<F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(event_name: &str, mut handler: F) {
     register_callback_raw(SERVICE_SERVER, event_name, move |payload| encode_http_response(&handler(decode_http_request(payload)?)?));
@@ -292,7 +269,6 @@ pub mod server {
     unbind unregister_route_handler(route_id) => unregister_route;
   }
 }
-
 #[cfg(feature = "ssr")]
 pub mod ssr {
   use super::*;

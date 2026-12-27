@@ -2,7 +2,6 @@ use crate::codec::GuestError;
 use crate::config::{self, WireConfigValue};
 use crate::{String, Vec, format, runtime};
 use cordis_integrity::codec::PostcardDecodeError;
-
 /// Trait implemented by `cordis:plugin@1.0.0` guest plugins.
 pub trait CordisPlugin {
   type Config: serde::de::DeserializeOwned;
@@ -17,20 +16,18 @@ pub trait CordisPlugin {
     runtime::run_disposers();
   }
 }
-
 #[cold]
 fn fmt_cfg_err(e: GuestError) -> String {
   format!("config decode failed: {e}")
 }
 #[cold]
 fn apply_empty_fallback<P: CordisPlugin>() -> Result<(), String> {
-  const EMPTY_ARR: WireConfigValue = WireConfigValue::Array(Vec::new());
-  let cfg = runtime::decode_raw::<P::Config>(&[])
+  let decoded = runtime::decode_raw::<P::Config>(&[])
     .map_err(GuestError::from)
-    .or_else(|_| config::decode_wire_config::<P::Config>(&WireConfigValue::Null))
-    .or_else(|_| config::decode_wire_config::<P::Config>(&EMPTY_ARR))
+    .or_else(|_| config::decode_wire_config(&WireConfigValue::Null))
+    .or_else(|_| config::decode_wire_config(&WireConfigValue::Array(Vec::new())))
     .map_err(fmt_cfg_err)?;
-  P::apply(cfg)
+  P::apply(decoded)
 }
 #[inline]
 fn apply_empty_config<P: CordisPlugin>() -> Result<(), String> {
@@ -56,15 +53,8 @@ fn apply_wire_fallback<P: CordisPlugin>(config_bytes: &[u8], raw_err: PostcardDe
 #[doc(hidden)]
 #[inline]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
-  if config_bytes.is_empty() {
-    return apply_empty_config::<P>();
-  }
-  match runtime::decode_raw::<P::Config>(config_bytes) {
-    Ok(cfg) => P::apply(cfg),
-    Err(raw_err) => apply_wire_fallback::<P>(config_bytes, raw_err),
-  }
+  if config_bytes.is_empty() { apply_empty_config::<P>() } else { runtime::decode_raw::<P::Config>(config_bytes).map_or_else(|raw_err| apply_wire_fallback::<P>(config_bytes, raw_err), P::apply) }
 }
-
 #[macro_export]
 macro_rules! export_plugin {
   ($plugin:ty) => {

@@ -2,12 +2,21 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(not(all(target_arch = "wasm32", any(feature = "runtime", feature = "wasi-http", feature = "wasi-cloud"))), forbid(unsafe_code))]
 #![cfg_attr(all(target_arch = "wasm32", any(feature = "runtime", feature = "wasi-http", feature = "wasi-cloud")), deny(unsafe_code))]
-
 extern crate alloc;
-
+macro_rules! impl_status_predicates {
+  ($field:ident) => {
+    pub const fn is_success(&self) -> bool {
+      self.$field >= 200 && self.$field < 300
+    }
+    pub const fn is_client_error(&self) -> bool {
+      self.$field >= 400 && self.$field < 500
+    }
+    pub const fn is_server_error(&self) -> bool {
+      self.$field >= 500 && self.$field < 600
+    }
+  };
+}
 pub mod config;
-#[cfg(feature = "runtime")]
-mod host;
 #[cfg(feature = "runtime")]
 mod plugin;
 #[cfg(feature = "runtime")]
@@ -16,31 +25,12 @@ pub mod rpc;
 pub mod runtime;
 pub mod wasi_cloud;
 pub mod wasi_http;
-mod wasi_router;
-
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
 #[allow(unsafe_code)]
 pub mod wit {
   wit_bindgen::generate!({ path: "../cordis-package-wasm/wit/plugin.wit", world: "plugin", pub_export_macro: true, export_macro_name: "export_wit_plugin" });
 }
-
-#[cfg(feature = "runtime")]
-#[cold]
-fn guest_err_str(e: GuestError) -> String {
-  e.to_string()
-}
-#[cfg(feature = "runtime")]
-#[inline]
-pub(crate) fn decode_str<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-  runtime::decode_fast(bytes).map_err(guest_err_str)
-}
-#[cfg(feature = "runtime")]
-#[inline]
-pub(crate) fn encode_str<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
-  cordis_integrity::codec::encode_postcard_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).map_err(|e| guest_err_str(GuestError::from(e)))
-}
-
 pub use alloc::{collections::BTreeMap, format, string::String, string::ToString, vec, vec::Vec};
 pub use codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, decode_bounded, decode_bounded_with_depth, encode, encode_bounded};
 pub use config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WireConfigValue};
@@ -62,7 +52,6 @@ pub use services::server::{
 #[cfg(feature = "ssr")]
 pub use services::ssr;
 pub use services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, timer, variables};
-
 #[cfg(feature = "runtime")]
 pub mod prelude {
   #[cfg(feature = "ssr")]

@@ -1,30 +1,27 @@
 //! Isolated key-value storage RPC client (`service = "kv"`).
 use super::*;
 use crate::services::{SERVICE_KV, kv::*};
-
 struct BorrowedStrSlice<'a, K: AsRef<str>>(&'a [K]);
 impl<K: AsRef<str>> Serialize for BorrowedStrSlice<'_, K> {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeSeq;
-    let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-    for k in self.0 {
-      seq.serialize_element(k.as_ref())?;
-    }
-    seq.end()
+    serializer.collect_seq(self.0.iter().map(AsRef::as_ref))
   }
 }
-
 #[inline]
 fn kv_set_frame(method: &str, store: &str, key: &str, value: &[u8], ttl_ms: Option<u64>) -> Result<(), String> {
   let total = lp_len(store.len()).saturating_add(lp_len(key.len())).saturating_add(lp_len(value.len())).saturating_add(ttl_ms.map_or(0, varint_u64_len));
-  send_wire_frame!(SERVICE_KV, method, total, |out| {
-    out.write_lp(store.as_bytes());
-    out.write_lp(key.as_bytes());
-    out.write_lp(value);
-    if let Some(ttl) = ttl_ms {
-      out.write_varint(ttl);
-    }
-  })
+  with_slice_frame!(
+    total,
+    |out| {
+      out.write_lp(store.as_bytes());
+      out.write_lp(key.as_bytes());
+      out.write_lp(value);
+      if let Some(ttl) = ttl_ms {
+        out.write_varint(ttl);
+      }
+    },
+    |b| call_raw(SERVICE_KV, method, b).map(|_| ())
+  )
 }
 pub fn set(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>) -> Result<(), String> {
   kv_set_frame("set", store.as_ref(), key.as_ref(), value.as_ref(), None)
@@ -32,7 +29,6 @@ pub fn set(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>
 pub fn set_with_ttl(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>, ttl_ms: u64) -> Result<(), String> {
   kv_set_frame("set_with_ttl", store.as_ref(), key.as_ref(), value.as_ref(), Some(ttl_ms))
 }
-
 rpc_fns! { SERVICE_KV;
   get(store: impl AsRef<str>, key: impl AsRef<str>) => "get", &(store.as_ref(), key.as_ref()) => KvGetResponse : value -> Option<Vec<u8>>;
   delete(store: impl AsRef<str>, key: impl AsRef<str>) => "delete", &(store.as_ref(), key.as_ref()) => KvDeleteResponse : deleted -> bool;
@@ -47,7 +43,6 @@ rpc_fns! { SERVICE_KV;
   set_many(store: impl AsRef<str>, entries: &[KvSetEntry]) => "set_many", &(store.as_ref(), entries) => ();
   delete_many(store: impl AsRef<str>, keys: &[impl AsRef<str>]) => "delete_many", &(store.as_ref(), BorrowedStrSlice(keys)) => KvDeleteManyResponse : deleted -> u32;
 }
-
 macro_rules! kv_forward {
   ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => { $(pub fn $name(&self, $($arg: $ty),*) -> Result<$ret, String> { $name(&self.store, $($arg),*) })* };
 }

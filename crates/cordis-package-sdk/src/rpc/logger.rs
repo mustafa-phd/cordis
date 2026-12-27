@@ -1,19 +1,7 @@
 //! Structured logger RPC client (`service = "logger"`).
 use super::*;
 use crate::services::{SERVICE_LOGGER, logger::LogEntry, logger::LogLevel};
-
 rpc_fns! { SERVICE_LOGGER; log(entry: &LogEntry) => "log", entry => (); }
-
-#[inline]
-const fn level_disc(level: LogLevel) -> u8 {
-  match level {
-    LogLevel::Error => 0,
-    LogLevel::Warn => 1,
-    LogLevel::Info => 2,
-    LogLevel::Debug => 3,
-    LogLevel::Trace => 4,
-  }
-}
 #[inline]
 fn header_size(target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) -> usize {
   let base = 1usize.saturating_add(lp_len(target.len())).saturating_add(lp_len(message.len())).saturating_add(varint_u64_len(total_fields as u64));
@@ -21,7 +9,7 @@ fn header_size(target: &str, message: &str, defaults: &[(String, String)], total
 }
 #[inline]
 fn write_header<O: WireOut>(buf: &mut O, level: LogLevel, target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) {
-  buf.push_byte(level_disc(level));
+  buf.push_byte([LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug, LogLevel::Trace].iter().position(|&l| l == level).unwrap_or(0) as u8);
   buf.write_lp(target.as_bytes());
   buf.write_lp(message.as_bytes());
   buf.write_varint(total_fields as u64);
@@ -30,16 +18,8 @@ fn write_header<O: WireOut>(buf: &mut O, level: LogLevel, target: &str, message:
     buf.write_lp(v.as_bytes());
   }
 }
-fn log_borrowed(level: LogLevel, target: &str, message: &str, defaults: &[(String, String)]) -> Result<(), String> {
-  let total = header_size(target, message, defaults, defaults.len());
-  send_wire_frame!(SERVICE_LOGGER, "log", total, |out| write_header(&mut out, level, target, message, defaults, defaults.len()))
-}
-#[inline]
-fn finish_fields(count: usize, extra_len: usize, payload: &[u8]) -> Result<(), String> {
-  if count != extra_len { Err(String::from("fields iterator shorter than size_hint")) } else { call_raw(SERVICE_LOGGER, "log", payload).map(|_| ()) }
-}
 #[cold]
-fn spill_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut buf: Vec<u8>, mut count: usize, extra_len: usize, iter: I) -> Result<(), String> {
+fn finish_heap_log<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut buf: Vec<u8>, iter: I, mut count: usize, extra_len: usize) -> Result<(), String> {
   for (k, v) in iter {
     count += 1;
     if count > extra_len {
@@ -53,58 +33,62 @@ fn spill_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut buf
     buf.write_lp(kb);
     buf.write_lp(vb);
   }
-  finish_fields(count, extra_len, &buf)
+  if count != extra_len {
+    return Err(String::from("fields iterator shorter than size_hint"));
+  }
+  call_raw(SERVICE_LOGGER, "log", &buf).map(|_| ())
 }
 fn log_with_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(
   level: LogLevel, target: &str, message: &str, defaults: &[(String, String)], extra_len: usize, mut iter: I,
 ) -> Result<(), String> {
   let total = defaults.len().checked_add(extra_len).ok_or_else(|| payload_too_large(usize::MAX))?;
-  if total >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 {
-    return Err(payload_too_large(total.saturating_mul(2)));
-  }
   let hdr = header_size(target, message, defaults, total);
-  if hdr > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-    return Err(payload_too_large(hdr));
+  if total >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 || hdr > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+    return Err(payload_too_large(hdr.max(total.saturating_mul(2))));
   }
-  if hdr > 256 {
+  if hdr > 128 {
     let mut buf = Vec::with_capacity(hdr.saturating_add(extra_len.saturating_mul(16)).min(DEFAULT_MAX_WIRE_PAYLOAD_BYTES));
     write_header(&mut buf, level, target, message, defaults, total);
-    return spill_extra(buf, 0, extra_len, iter);
+    return finish_heap_log(buf, iter, 0, extra_len);
   }
-  let mut stack = [0u8; 256];
-  let mut out = SliceOut { buf: &mut stack, pos: 0 };
+  let (mut stack, mut count) = ([0u8; 128], 0usize);
+  let mut out = SliceOut(&mut stack, 0);
   write_header(&mut out, level, target, message, defaults, total);
-  let mut count = 0usize;
   while let Some((k, v)) = iter.next() {
     count += 1;
     if count > extra_len {
       return Err(String::from("fields iterator exceeded size_hint"));
     }
     let (kb, vb) = (k.as_ref().as_bytes(), v.as_ref().as_bytes());
-    let need = lp_len(kb.len()).saturating_add(lp_len(vb.len()));
-    if out.pos + need > 256 {
-      let mut buf = Vec::with_capacity(out.pos.saturating_add(need).clamp(512, DEFAULT_MAX_WIRE_PAYLOAD_BYTES));
-      buf.extend_from_slice(&out.buf[..out.pos]);
-      return spill_extra(buf, count - 1, extra_len, core::iter::once((k, v)).chain(iter));
+    let next = out.1.saturating_add(lp_len(kb.len())).saturating_add(lp_len(vb.len()));
+    if next > 128 {
+      if next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+        return Err(payload_too_large(next));
+      }
+      let mut buf = Vec::with_capacity(next.clamp(256, DEFAULT_MAX_WIRE_PAYLOAD_BYTES));
+      buf.extend_from_slice(&out.0[..out.1]);
+      buf.write_lp(kb);
+      buf.write_lp(vb);
+      return finish_heap_log(buf, iter, count, extra_len);
     }
     out.write_lp(kb);
     out.write_lp(vb);
   }
-  finish_fields(count, extra_len, &out.buf[..out.pos])
+  if count != extra_len {
+    return Err(String::from("fields iterator shorter than size_hint"));
+  }
+  call_raw(SERVICE_LOGGER, "log", &out.0[..out.1]).map(|_| ())
 }
-
 macro_rules! logger_level_fns {
-  ($($name:ident => $level:ident;)*) => { $(pub fn $name(target: impl AsRef<str>, message: impl AsRef<str>) -> Result<(), String> { log_borrowed(LogLevel::$level, target.as_ref(), message.as_ref(), &[]) })* };
+  ($($name:ident => $level:ident;)*) => { $(pub fn $name(target: impl AsRef<str>, message: impl AsRef<str>) -> Result<(), String> { log_with_extra(LogLevel::$level, target.as_ref(), message.as_ref(), &[], 0, core::iter::empty::<(&str, &str)>()) })* };
 }
 logger_level_fns! { error => Error; warn => Warn; info => Info; debug => Debug; trace => Trace; }
-
 macro_rules! logger_methods {
   ($($name:ident / $with_name:ident => $level:ident;)*) => { $(
     pub fn $name(&self, message: impl AsRef<str>) -> Result<(), String> { self.log(LogLevel::$level, message) }
     pub fn $with_name<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(&self, message: impl AsRef<str>, fields: I) -> Result<(), String> { self.log_with_fields(LogLevel::$level, message, fields) }
   )* };
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Logger {
   target: String,
@@ -128,7 +112,7 @@ impl Logger {
     LogEntry { level, target: self.target.clone(), message: message.into(), fields: self.fields.clone() }
   }
   pub fn log(&self, level: LogLevel, message: impl AsRef<str>) -> Result<(), String> {
-    log_borrowed(level, &self.target, message.as_ref(), &self.fields)
+    log_with_extra(level, &self.target, message.as_ref(), &self.fields, 0, core::iter::empty::<(&str, &str)>())
   }
   pub fn with_fields<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, fields: I) -> Self {
     let iter = fields.into_iter();
@@ -146,10 +130,11 @@ impl Logger {
     let max_extra = (DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2).saturating_sub(self.fields.len());
     let extra = iter.try_fold(Vec::new(), |mut v, item| {
       if v.len() >= max_extra {
-        return Err(payload_too_large(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1));
+        Err(payload_too_large(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1))
+      } else {
+        v.push(item);
+        Ok(v)
       }
-      v.push(item);
-      Ok(v)
     })?;
     log_with_extra(level, &self.target, message.as_ref(), &self.fields, extra.len(), extra.into_iter())
   }

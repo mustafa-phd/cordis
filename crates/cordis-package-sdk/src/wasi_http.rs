@@ -1,5 +1,6 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
-pub use crate::wasi_router::{RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter};
+#[path = "wasi_router.rs"]
+mod wasi_router;
 use alloc::{format, rc::Rc, string::String, string::ToString, vec::Vec};
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
@@ -7,20 +8,18 @@ use cordis_package_wasm::wire::services::http::{HttpHeaderValues, HttpHeadersIte
 use cordis_package_wasm::wire::services::server::POSTCARD_CONTENT_TYPE;
 use core::{cell::RefCell, fmt, str::Utf8Error};
 use serde::{Serialize, de::DeserializeOwned};
-
+pub use wasi_router::{RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter};
 pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 pub const BYTES_CONTENT_TYPE: &str = "application/octet-stream";
-
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 #[doc(hidden)]
 #[allow(unsafe_code)]
 pub mod wit {
   wit_bindgen::generate!({ path: "../cordis-package-wasm/wit/wasi-http", world: "proxy", generate_all, pub_export_macro: true, export_macro_name: "export_wasi_http_proxy" });
 }
-
 macro_rules! http_str_enum {
   ($name:ident; $($var:ident => $label:literal),+ $(,)?) => {
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,45 +30,29 @@ macro_rules! http_str_enum {
 }
 http_str_enum!(Method; Get => "GET", Head => "HEAD", Post => "POST", Put => "PUT", Delete => "DELETE", Connect => "CONNECT", Options => "OPTIONS", Trace => "TRACE", Patch => "PATCH");
 http_str_enum!(Scheme; Http => "http", Https => "https");
-
 impl Method {
   #[inline]
   pub fn parse(method: &str) -> Self {
     let (p4, p8) = (u32::from_le_bytes, u64::from_le_bytes);
     match method.as_bytes() {
-      [a, b, c] => match p4([*a, *b, *c, 0]) & 0x00DF_DFDF {
-        v if v == p4([b'G', b'E', b'T', 0]) => return Self::Get,
-        v if v == p4([b'P', b'U', b'T', 0]) => return Self::Put,
-        _ => {}
-      },
-      [a, b, c, d] => match p4([*a, *b, *c, *d]) & 0xDFDF_DFDF {
-        v if v == p4(*b"POST") => return Self::Post,
-        v if v == p4(*b"HEAD") => return Self::Head,
-        _ => {}
-      },
-      [a, b, c, d, e] => match p8([*a, *b, *c, *d, *e, 0, 0, 0]) & 0x0000_00DF_DFDF_DFDF {
-        v if v == p8([b'P', b'A', b'T', b'C', b'H', 0, 0, 0]) => return Self::Patch,
-        v if v == p8([b'T', b'R', b'A', b'C', b'E', 0, 0, 0]) => return Self::Trace,
-        _ => {}
-      },
-      [a, b, c, d, e, f] if (p8([*a, *b, *c, *d, *e, *f, 0, 0]) & 0x0000_DFDF_DFDF_DFDF) == p8([b'D', b'E', b'L', b'E', b'T', b'E', 0, 0]) => return Self::Delete,
-      [a, b, c, d, e, f, g] => match p8([*a, *b, *c, *d, *e, *f, *g, 0]) & 0x00DF_DFDF_DFDF_DFDF {
-        v if v == p8([b'O', b'P', b'T', b'I', b'O', b'N', b'S', 0]) => return Self::Options,
-        v if v == p8([b'C', b'O', b'N', b'N', b'E', b'C', b'T', 0]) => return Self::Connect,
-        _ => {}
-      },
-      _ => {}
+      [a, b, c] if p4([*a, *b, *c, 0]) & 0x00DF_DFDF == p4(*b"GET\0") => Self::Get,
+      [a, b, c] if p4([*a, *b, *c, 0]) & 0x00DF_DFDF == p4(*b"PUT\0") => Self::Put,
+      [a, b, c, d] if p4([*a, *b, *c, *d]) & 0xDFDF_DFDF == p4(*b"POST") => Self::Post,
+      [a, b, c, d] if p4([*a, *b, *c, *d]) & 0xDFDF_DFDF == p4(*b"HEAD") => Self::Head,
+      [a, b, c, d, e] if p8([*a, *b, *c, *d, *e, 0, 0, 0]) & 0x0000_00DF_DFDF_DFDF == p8(*b"PATCH\0\0\0") => Self::Patch,
+      [a, b, c, d, e] if p8([*a, *b, *c, *d, *e, 0, 0, 0]) & 0x0000_00DF_DFDF_DFDF == p8(*b"TRACE\0\0\0") => Self::Trace,
+      [a, b, c, d, e, f] if p8([*a, *b, *c, *d, *e, *f, 0, 0]) & 0x0000_DFDF_DFDF_DFDF == p8(*b"DELETE\0\0") => Self::Delete,
+      [a, b, c, d, e, f, g] if p8([*a, *b, *c, *d, *e, *f, *g, 0]) & 0x00DF_DFDF_DFDF_DFDF == p8(*b"OPTIONS\0") => Self::Options,
+      [a, b, c, d, e, f, g] if p8([*a, *b, *c, *d, *e, *f, *g, 0]) & 0x00DF_DFDF_DFDF_DFDF == p8(*b"CONNECT\0") => Self::Connect,
+      _ => Self::Other(String::from(method)),
     }
-    Self::Other(String::from(method))
   }
 }
 impl From<&str> for Method {
-  #[inline]
   fn from(value: &str) -> Self {
     Self::parse(value)
   }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
   InvalidHeader(String),
@@ -111,11 +94,16 @@ impl fmt::Display for HttpError {
   }
 }
 impl core::error::Error for HttpError {}
-macro_rules! impl_from {
-  ($dst:ty; $($ty:ty => |$e:ident| $body:expr;)*) => { $(impl From<$ty> for $dst { fn from($e: $ty) -> Self { $body } })* };
+macro_rules! impl_http_errors {
+  ($($ty:ty => |$e:ident| $body:expr;)*) => {
+    impl IntoErrorResponse for HttpError { fn into_error_response(self) -> Response { self.to_response() } }
+    $(impl From<$ty> for HttpError { fn from($e: $ty) -> Self { $body } } impl IntoErrorResponse for $ty { fn into_error_response(self) -> Response { HttpError::from(self).to_response() } })*
+  };
 }
-impl_from! { HttpError; GuestError => |e| Self::Codec(e); Utf8Error => |e| Self::Utf8(e.to_string()); String => |e| Self::Other(e); &str => |e| Self::Other(String::from(e)); }
-
+impl_http_errors! { GuestError => |e| Self::Codec(e); Utf8Error => |e| Self::Utf8(e.to_string()); String => |e| Self::Other(e); &str => |e| Self::Other(String::from(e)); }
+fn transport_err(msg: &str) -> HttpError {
+  HttpError::Transport(String::from(msg))
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestOptions {
   pub connect_timeout_ns: Option<u64>,
@@ -131,7 +119,6 @@ macro_rules! impl_timeout_ms {
   };
 }
 impl_timeout_ms! { connect_timeout_ms => connect_timeout_ns; first_byte_timeout_ms => first_byte_timeout_ns; between_bytes_timeout_ms => between_bytes_timeout_ns; }
-
 macro_rules! impl_http_header_methods {
   () => {
     impl_http_header_methods!(@mut header => append(name: impl Into<String>, value: impl Into<String>); set_header => set(name: impl Into<String>, value: impl Into<String>); remove_header => remove(name: &str););
@@ -162,7 +149,6 @@ macro_rules! impl_http_body_methods {
     }
   };
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request<B = Vec<u8>> {
   pub method: Method,
@@ -173,25 +159,6 @@ pub struct Request<B = Vec<u8>> {
   pub body: B,
 }
 pub type StreamingRequest = Request<IncomingBodyStream>;
-
-macro_rules! impl_status_predicates {
-  ($status_fn:ident) => {
-    pub const fn $status_fn(&self) -> u16 {
-      self.status
-    }
-    pub const fn is_success(&self) -> bool {
-      self.status >= 200 && self.status < 300
-    }
-    pub const fn is_client_error(&self) -> bool {
-      self.status >= 400 && self.status < 500
-    }
-    pub const fn is_server_error(&self) -> bool {
-      self.status >= 500 && self.status < 600
-    }
-  };
-}
-#[cfg(feature = "runtime")]
-pub(crate) use impl_status_predicates;
 #[cold]
 fn parse_request_target_slow(input: String) -> (Option<Scheme>, Option<String>, String) {
   let Some((s, rest)) = input.split_once("://") else { return (None, None, input) };
@@ -212,13 +179,15 @@ fn parse_request_target_slow(input: String) -> (Option<Scheme>, Option<String>, 
   };
   (Some(scheme), Some(String::from(&rest[..auth_end])), pq)
 }
-
 impl<B> Request<B> {
   #[inline]
   pub fn with_body(method: Method, path_with_query: impl Into<String>, body: B) -> Self {
     let input = path_with_query.into();
     let (scheme, authority, path_with_query) = if input.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { parse_request_target_slow(input) } else { (None, None, input) };
     Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body }
+  }
+  fn map_body<B2>(self, f: impl FnOnce(B) -> B2) -> Request<B2> {
+    Request { method: self.method, path_with_query: self.path_with_query, scheme: self.scheme, authority: self.authority, headers: self.headers, body: f(self.body) }
   }
   pub fn scheme(mut self, scheme: Scheme) -> Self {
     self.scheme = Some(scheme);
@@ -255,16 +224,17 @@ impl<B> Request<B> {
     let (nb, nlen, qb, mut pos) = (name.as_bytes(), name.len(), query.as_bytes(), 0usize);
     while pos < qb.len() {
       let rem = &qb[pos..];
-      let seg_len = rem.iter().position(|&b| b == b'&').unwrap_or(rem.len());
-      if seg_len > 0 && seg_len >= nlen && (nlen == 0 || rem[0] == nb[0]) && &rem[..nlen] == nb {
-        if seg_len == nlen {
+      if rem[0] != b'&' && rem.len() >= nlen && (nlen == 0 || rem[0] == nb[0]) && &rem[..nlen] == nb {
+        if rem.len() == nlen || rem[nlen] == b'&' {
           return Some("");
         }
         if rem[nlen] == b'=' {
-          return Some(&query[pos + nlen + 1..pos + seg_len]);
+          let vs = pos + nlen + 1;
+          let ve = qb[vs..].iter().position(|&b| b == b'&').map_or(qb.len(), |r| vs + r);
+          return Some(&query[vs..ve]);
         }
       }
-      pos += seg_len + 1;
+      pos += qb[pos..].iter().position(|&b| b == b'&')? + 1;
     }
     None
   }
@@ -296,7 +266,6 @@ impl Request {
   impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
   impl_http_body_methods!(text, postcard);
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response<B = Vec<u8>> {
   pub status: u16,
@@ -310,12 +279,17 @@ impl<B> Response<B> {
     self.status = status;
     self
   }
+  pub const fn status_code(&self) -> u16 {
+    self.status
+  }
+  impl_status_predicates!(status);
   impl_http_header_methods!();
-  impl_status_predicates!(status_code);
 }
 macro_rules! impl_response_builders {
   (raw $($rfn:ident => $rcode:literal),+; status $($st_fn:ident => $st_code:literal),+; str $($sfn:ident => $sct:ident),+; bytes $($bfn:ident => $bct:ident),+) => {
     impl Response {
+      pub fn no_content() -> Self { Self::new(204, Vec::new()) }
+      pub fn redirect(status: u16, location: impl Into<String>) -> Self { Self::new(status, Vec::new()).header("location", location) }
       $(#[inline] pub fn $rfn(body: impl Into<Vec<u8>>) -> Self { Self::new($rcode, body) })+
       $(pub fn $st_fn(message: impl Into<String>) -> Self { Self::text(message).status($st_code) })+
       $(#[inline] pub fn $sfn(body: impl Into<String>) -> Self { Self::new(200, body.into().into_bytes()).header("content-type", $sct) })+
@@ -335,12 +309,6 @@ impl Response {
   pub fn trailers(&self) -> Option<&HttpHeaders> {
     self.trailers.as_ref()
   }
-  pub fn no_content() -> Self {
-    Self::new(204, Vec::new())
-  }
-  pub fn redirect(status: u16, location: impl Into<String>) -> Self {
-    Self::new(status, Vec::new()).header("location", location)
-  }
   pub fn postcard<T: Serialize + ?Sized>(status: u16, value: &T) -> Result<Self, HttpError> {
     Ok(Self::new(status, encode(value)?).header("content-type", POSTCARD_CONTENT_TYPE))
   }
@@ -355,7 +323,6 @@ impl_response_builders!(
   str text => TEXT_CONTENT_TYPE, html => HTML_CONTENT_TYPE, json => JSON_CONTENT_TYPE;
   bytes json_bytes => JSON_CONTENT_TYPE, bytes => BYTES_CONTENT_TYPE
 );
-
 pub trait IntoResponse {
   fn into_response(self) -> Response;
 }
@@ -373,11 +340,6 @@ impl_into_response! {
   Response => |r| r; HttpError => |e| e.to_response(); String => |s| Response::text(s); &'static str => |s| Response::text(s);
   Vec<u8> => |b| Response::bytes(b); &'static [u8] => |b| Response::bytes(b); () => |_u| Response::no_content();
 }
-macro_rules! impl_into_error_via_http_error {
-  ($($ty:ty),+ $(,)?) => { $(impl IntoErrorResponse for $ty { fn into_error_response(self) -> Response { HttpError::from(self).to_response() } })+ };
-}
-impl_into_error_via_http_error!(HttpError, GuestError, Utf8Error, String, &str);
-
 impl<R: IntoResponse> IntoResponse for (u16, R) {
   fn into_response(self) -> Response {
     self.1.into_response().status(self.0)
@@ -388,7 +350,6 @@ impl<T: IntoResponse, E: IntoErrorResponse> IntoResponse for Result<T, E> {
     self.map_or_else(IntoErrorResponse::into_error_response, IntoResponse::into_response)
   }
 }
-
 pub trait HttpHandler {
   type Response: IntoResponse;
   fn handle(request: Request) -> Self::Response;
@@ -403,7 +364,6 @@ pub fn dispatch_handler<H: HttpHandler>(request: Request) -> Response {
   let limit = H::max_request_body_bytes();
   if request.body.len() > limit { HttpError::RequestBodyTooLarge { size: request.body.len(), limit }.to_response() } else { H::handle(request).into_response() }
 }
-
 fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Result<(), HttpError> {
   headers.validate().map_err(|m| HttpError::InvalidHeader(String::from(m)))?;
   headers.iter().try_for_each(|(n, _)| match () {
@@ -415,8 +375,6 @@ fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Result<(), HttpE
 fn validate_head(status: u16, headers: &HttpHeaders) -> Result<(), HttpError> {
   if !(100..=599).contains(&status) { Err(HttpError::InvalidStatus(status)) } else { validate_headers(headers, false) }
 }
-
-// --- Streaming HTTP request & response bodies ---
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 pub struct IncomingBodyStream {
   is_request: bool,
@@ -446,7 +404,6 @@ impl IncomingBodyStream {
     Ok(out)
   }
 }
-
 pub struct OutgoingBodyWriter {
   suppress_body: bool,
   #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
@@ -460,8 +417,16 @@ impl OutgoingBodyWriter {
   pub fn write_str(&mut self, text: &str) -> Result<(), HttpError> {
     self.write_chunk(text.as_bytes())
   }
+  pub fn finish(self) -> Result<(), HttpError> {
+    self.finish_validated(None)
+  }
+  pub fn finish_with_trailers(self, trailers: impl Into<HttpHeaders>) -> Result<(), HttpError> {
+    let trailers = trailers.into();
+    validate_headers(&trailers, true)?;
+    let trailers = (!self.suppress_body && !trailers.is_empty()).then_some(trailers);
+    self.finish_validated(trailers)
+  }
 }
-
 pub struct ResponseWriter {
   suppress_body: bool,
   #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
@@ -470,8 +435,7 @@ pub struct ResponseWriter {
   slot: Rc<RefCell<Option<Response>>>,
 }
 impl ResponseWriter {
-  #[inline]
-  pub(crate) fn suppress_body(mut self) -> Self {
+  fn suppress_body(mut self) -> Self {
     self.suppress_body = true;
     self
   }
@@ -483,28 +447,23 @@ impl ResponseWriter {
   pub fn send(self, response: Response) -> Result<(), HttpError> {
     let trailers = response.trailers.filter(|t| !t.is_empty());
     trailers.as_ref().map(|t| validate_headers(t, true)).transpose()?;
-    validate_head(response.status, &response.headers)?;
-    self.send_validated(response.status, response.headers, response.body, trailers)
+    let trailers = (!self.suppress_body).then_some(trailers).flatten();
+    let mut writer = self.start(response.status, response.headers)?;
+    writer.write_chunk(&response.body)?;
+    writer.finish_validated(trailers)
   }
 }
-
 macro_rules! delegate_body {
   ($($fn:ident($($a:ident : $t:ty),*) -> $ret:ty => $op:ident($($c:expr),*);)*) => { $(pub fn $fn(&mut self, $($a: $t),*) -> $ret { self.body.$op($($c),*) })* };
 }
 impl StreamingResponse {
-  delegate_body! {
-    next_chunk(max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> => next_chunk(max_bytes);
-    read_body_to_end(max_bytes: usize) -> Result<Vec<u8>, HttpError> => read_to_end(max_bytes);
-    trailers() -> Result<Option<HttpHeaders>, HttpError> => trailers();
-  }
+  delegate_body! { next_chunk(max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> => next_chunk(max_bytes); read_body_to_end(max_bytes: usize) -> Result<Vec<u8>, HttpError> => read_to_end(max_bytes); trailers() -> Result<Option<HttpHeaders>, HttpError> => trailers(); }
 }
-
 pub struct PendingOutgoingResponse {
   #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
   future: Option<wit::wasi::http::types::FutureIncomingResponse>,
 }
 pub type OutgoingResponseResult = Result<StreamingResponse, HttpError>;
-
 pub fn start_request(request: &Request) -> Result<PendingOutgoingResponse, HttpError> {
   start_request_with_options(request, None)
 }
@@ -522,42 +481,36 @@ pub fn send_with_options(request: &Request, options: Option<&RequestOptions>, ma
 pub fn send(request: &Request) -> Result<Response, HttpError> {
   send_with_options(request, None, DEFAULT_MAX_HTTP_BODY_BYTES)
 }
-
+const NO_RESPONSE_ERR: &str = "streaming HTTP handler returned without starting a response";
+const TRAILERS_BEFORE_EOF_ERR: &str = "cannot read HTTP trailers before body stream reaches EOF";
+const STREAM_FINISHED_ERR: &str = "outgoing HTTP body stream already finished";
 pub fn wait_any(pending: &mut Vec<PendingOutgoingResponse>) -> Result<Option<(usize, OutgoingResponseResult)>, HttpError> {
   if pending.is_empty() {
     return Ok(None);
   }
-  let idx = *poll_ready(pending)?.first().ok_or_else(|| HttpError::Transport(String::from("wasi:io/poll returned no ready responses")))?;
+  let idx = *poll_ready(pending)?.first().ok_or_else(|| transport_err("wasi:io/poll returned no ready responses"))?;
   Ok(Some((idx, pending.remove(idx).wait())))
 }
 pub fn wait_all(mut pending: Vec<PendingOutgoingResponse>) -> Vec<OutgoingResponseResult> {
   let (mut indices, mut results): (Vec<usize>, Vec<Option<OutgoingResponseResult>>) = ((0..pending.len()).collect(), (0..pending.len()).map(|_| None).collect());
-  while !pending.is_empty() {
-    match poll_ready(&pending) {
-      Ok(mut ready) if !ready.is_empty() => {
-        ready.sort_unstable_by(|a, b| b.cmp(a));
-        ready.dedup();
-        let len = pending.len();
-        for idx in ready.into_iter().filter(|&i| i < len) {
-          results[indices.remove(idx)] = Some(pending.remove(idx).wait());
-        }
-      }
-      outcome => {
-        let err = outcome.err().unwrap_or_else(|| HttpError::Transport(String::from("wasi:io/poll returned no ready responses")));
+  while let Some(step) = wait_any(&mut pending).transpose() {
+    match step {
+      Ok((idx, res)) => results[indices.remove(idx)] = Some(res),
+      Err(err) => {
         indices.drain(..).for_each(|i| results[i] = Some(Err(err.clone())));
         break;
       }
     }
   }
-  results.into_iter().map(|o| o.unwrap_or_else(|| Err(HttpError::Transport(String::from("pending outgoing HTTP response missing result"))))).collect()
+  results.into_iter().map(|o| o.unwrap_or_else(|| Err(transport_err("pending outgoing HTTP response missing result")))).collect()
 }
-
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 mod imp {
   use super::*;
   use crate::wasi_http::wit::wasi::http::{outgoing_handler, types};
   use crate::wasi_http::wit::wasi::io::{poll, streams::StreamError};
   const WASI_CHUNK_BYTES: usize = 65_536;
+  const AWAITED: &str = "pending outgoing HTTP response already awaited";
   macro_rules! wit_enum_conv {
     ($from_fn:ident, $to_fn:ident, $wit_ty:path, $sdk_ty:path; $($u:ident),+; other $o:ident) => {
       fn $from_fn(v: $wit_ty) -> $sdk_ty { use {$sdk_ty as S, $wit_ty as W}; match v { $(W::$u => S::$u,)+ W::$o(s) => S::$o(s) } }
@@ -566,18 +519,11 @@ mod imp {
   }
   wit_enum_conv!(from_wit_method, to_wit_method, types::Method, Method; Get, Head, Post, Put, Delete, Connect, Options, Trace, Patch; other Other);
   wit_enum_conv!(from_wit_scheme, to_wit_scheme, types::Scheme, Scheme; Http, Https; other Other);
-
-  fn transport(msg: &str) -> HttpError {
-    HttpError::Transport(String::from(msg))
-  }
   fn wit_ok<T>(r: Result<T, ()>, msg: &str) -> Result<T, HttpError> {
-    r.map_err(|()| transport(msg))
+    r.map_err(|()| transport_err(msg))
   }
   fn set_opt<T>(v: Option<T>, f: impl FnOnce(T) -> Result<(), ()>, msg: &str) -> Result<(), HttpError> {
     v.map(|x| wit_ok(f(x), msg)).transpose().map(|_| ())
-  }
-  fn map_io_error(err: &crate::wasi_http::wit::wasi::io::error::Error) -> HttpError {
-    types::http_error_code(err).map_or_else(|| transport("HTTP stream operation failed"), |c| map_error_code(&c))
   }
   fn decode_headers(fields: &types::Fields) -> HttpHeaders {
     HttpHeaders::from_pairs(fields.entries().into_iter().map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())))
@@ -592,19 +538,17 @@ mod imp {
     match code {
       E::HttpRequestBodySize(Some(l)) => HttpError::RequestBodyTooLarge { size: lim(*l).saturating_add(1), limit: lim(*l) },
       E::HttpRequestBodySize(None) => HttpError::PayloadTooLarge,
-      E::HttpResponseBodySize(Some(l)) => HttpError::BodyTooLarge { size: lim(*l).saturating_add(1), limit: lim(*l) },
-      E::HttpResponseBodySize(None) => HttpError::BodyTooLarge { size: 0, limit: 0 },
-      E::ConnectionReadTimeout | E::HttpResponseTimeout | E::ConnectionTimeout => transport("HTTP stream timed out"),
-      E::HttpProtocolError => transport("HTTP stream protocol error"),
-      E::HttpResponseIncomplete => transport("HTTP stream incomplete"),
-      E::ConnectionTerminated | E::ConnectionRefused => transport("HTTP connection error"),
+      E::HttpResponseBodySize(l) => HttpError::BodyTooLarge { size: l.map_or(0, |v| lim(v).saturating_add(1)), limit: l.map_or(0, lim) },
+      E::ConnectionReadTimeout | E::HttpResponseTimeout | E::ConnectionTimeout => transport_err("HTTP stream timed out"),
+      E::HttpProtocolError => transport_err("HTTP stream protocol error"),
+      E::HttpResponseIncomplete => transport_err("HTTP stream incomplete"),
+      E::ConnectionTerminated | E::ConnectionRefused => transport_err("HTTP connection error"),
       other => HttpError::Transport(format!("{other:?}")),
     }
   }
   impl IncomingBodyStream {
     fn from_wit(is_request: bool, b: types::IncomingBody, err_msg: &str) -> Result<Self, HttpError> {
-      let s = wit_ok(b.stream(), err_msg)?;
-      Ok(Self { is_request, stream: Some(s), body: Some(b), future_trailers: None, trailers: None })
+      Ok(Self { is_request, stream: Some(wit_ok(b.stream(), err_msg)?), body: Some(b), future_trailers: None, trailers: None })
     }
     pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
       let Some(st) = self.stream.as_ref() else { return Ok(None) };
@@ -613,32 +557,23 @@ mod imp {
           Ok(c) if c.is_empty() => continue,
           Ok(c) => return Ok(Some(c)),
           Err(StreamError::Closed) => {
-            self.stream = None;
-            self.future_trailers = self.body.take().map(types::IncomingBody::finish);
+            (self.stream, self.future_trailers) = (None, self.body.take().map(types::IncomingBody::finish));
             return Ok(None);
           }
-          Err(StreamError::LastOperationFailed(err)) => return Err(map_io_error(&err)),
+          Err(StreamError::LastOperationFailed(err)) => return Err(types::http_error_code(&err).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_error_code(&c))),
         }
       }
     }
     pub fn trailers(&mut self) -> Result<Option<HttpHeaders>, HttpError> {
       if self.stream.is_some() || self.body.is_some() {
-        return Err(transport("cannot read HTTP trailers before body stream reaches EOF"));
+        return Err(transport_err(TRAILERS_BEFORE_EOF_ERR));
       }
-      if let Some(cached) = &self.trailers {
-        return cached.clone();
-      }
-      let Some(fut) = self.future_trailers.as_ref() else { return Ok(None) };
+      let Some(fut) = self.future_trailers.take() else { return self.trailers.clone().unwrap_or(Ok(None)) };
       fut.subscribe().block();
-      let outcome = fut
-        .get()
-        .ok_or_else(|| transport("incoming HTTP trailers not ready after block"))?
-        .map_err(|()| transport("incoming HTTP trailers already consumed"))
-        .and_then(|r| r.map_err(|e| map_error_code(&e)))
-        .map(|f| f.map(|f| decode_headers(&f)).filter(|h| !h.is_empty()));
-      self.future_trailers = None;
-      self.trailers = Some(outcome.clone());
-      outcome
+      let res = fut.get().ok_or_else(|| transport_err("incoming HTTP trailers not ready after block"))?.map_err(|()| transport_err("incoming HTTP trailers already consumed"));
+      let out = res.and_then(|r| r.map_err(|e| map_error_code(&e))).map(|f| f.map(|f| decode_headers(&f)).filter(|h| !h.is_empty()));
+      self.trailers = Some(out.clone());
+      out
     }
   }
   impl Drop for IncomingBodyStream {
@@ -646,98 +581,81 @@ mod imp {
       let _ = (self.stream.take(), self.future_trailers.take(), self.body.take().map(types::IncomingBody::finish));
     }
   }
-
   impl OutgoingBodyWriter {
     pub fn write_chunk(&mut self, mut rem: &[u8]) -> Result<(), HttpError> {
       if rem.is_empty() || self.suppress_body {
         return Ok(());
       }
-      let st = self.stream.as_ref().ok_or_else(|| transport("outgoing HTTP body stream already finished"))?;
+      let st = self.stream.as_ref().ok_or_else(|| transport_err(STREAM_FINISHED_ERR))?;
       let werr = |e: StreamError| match e {
-        StreamError::Closed => transport("outgoing HTTP body stream closed unexpectedly"),
-        StreamError::LastOperationFailed(e) => map_io_error(&e),
+        StreamError::Closed => transport_err("outgoing HTTP body stream closed unexpectedly"),
+        StreamError::LastOperationFailed(e) => types::http_error_code(&e).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_error_code(&c)),
       };
       while !rem.is_empty() {
-        let avail = st.check_write().map_err(werr)?;
-        if avail == 0 {
-          st.subscribe().block();
-        } else {
-          let n = usize::try_from(avail).unwrap_or(usize::MAX).min(WASI_CHUNK_BYTES).min(rem.len());
-          st.write(&rem[..n]).map_err(werr)?;
-          rem = &rem[n..];
+        match usize::try_from(st.check_write().map_err(werr)?).unwrap_or(usize::MAX) {
+          0 => st.subscribe().block(),
+          avail => {
+            let n = avail.min(WASI_CHUNK_BYTES).min(rem.len());
+            st.write(&rem[..n]).map_err(werr)?;
+            rem = &rem[n..];
+          }
         }
       }
       st.blocking_flush().map_err(werr)
     }
-    pub fn finish(mut self) -> Result<(), HttpError> {
-      self.finish_encoded(None)
-    }
-    pub fn finish_with_trailers(mut self, trailers: impl Into<HttpHeaders>) -> Result<(), HttpError> {
-      let trailers = trailers.into();
-      validate_headers(&trailers, true)?;
-      let encoded = (!self.suppress_body && !trailers.is_empty()).then(|| encode_headers(&trailers)).transpose()?;
-      self.finish_encoded(encoded)
-    }
-    fn finish_encoded(&mut self, encoded: Option<types::Fields>) -> Result<(), HttpError> {
+    pub(super) fn finish_validated(mut self, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
+      let encoded = trailers.as_ref().map(encode_headers).transpose()?;
       self.stream = None;
       self.body.take().map(|b| types::OutgoingBody::finish(b, encoded).map_err(|e| map_error_code(&e))).transpose().map(|_| ())
     }
   }
-
   impl ResponseWriter {
+    fn from_out(out: types::ResponseOutparam, suppress_body: bool) -> (Rc<RefCell<Option<types::ResponseOutparam>>>, Self) {
+      let slot = Rc::new(RefCell::new(Some(out)));
+      (Rc::clone(&slot), Self { suppress_body, outparam: slot })
+    }
     pub(super) fn start_validated(self, status: u16, headers: HttpHeaders) -> Result<OutgoingBodyWriter, HttpError> {
       const CONSUMED: &str = "response-outparam already consumed";
       if self.outparam.borrow().is_none() {
-        return Err(transport(CONSUMED));
+        return Err(transport_err(CONSUMED));
       }
       let out_resp = types::OutgoingResponse::new(encode_headers(&headers)?);
       out_resp.set_status_code(status).map_err(|()| HttpError::InvalidStatus(status))?;
       let body = wit_ok(out_resp.body(), "failed to acquire outgoing HTTP response body")?;
       let stream = wit_ok(body.write(), "failed to open outgoing HTTP response stream")?;
-      types::ResponseOutparam::set(self.outparam.borrow_mut().take().ok_or_else(|| transport(CONSUMED))?, Ok(out_resp));
+      types::ResponseOutparam::set(self.outparam.borrow_mut().take().ok_or_else(|| transport_err(CONSUMED))?, Ok(out_resp));
       Ok(OutgoingBodyWriter { suppress_body: self.suppress_body, body: Some(body), stream: Some(stream) })
     }
-    pub(super) fn send_validated(self, status: u16, headers: HttpHeaders, body: Vec<u8>, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
-      let encoded = (!self.suppress_body).then_some(trailers).flatten().as_ref().map(encode_headers).transpose()?;
-      let mut writer = self.start_validated(status, headers)?;
-      writer.write_chunk(&body)?;
-      writer.finish_encoded(encoded)
-    }
   }
-
   fn write_response_out(response_out: types::ResponseOutparam, resp: Response, suppress_body: bool) {
-    let slot = Rc::new(RefCell::new(Some(response_out)));
-    if let Err(err) = (ResponseWriter { suppress_body, outparam: Rc::clone(&slot) }).send(resp)
+    let (slot, writer) = ResponseWriter::from_out(response_out, suppress_body);
+    if let Err(err) = writer.send(resp)
       && let Some(out) = slot.borrow_mut().take()
     {
-      let _ = (ResponseWriter { suppress_body, outparam: Rc::new(RefCell::new(Some(out))) }).send(Response::internal_error(err.to_string()));
+      let _ = ResponseWriter::from_out(out, suppress_body).1.send(Response::internal_error(err.to_string()));
     }
   }
   fn dispatch_incoming(r: types::IncomingRequest, response_out: types::ResponseOutparam, run: impl FnOnce(StreamingRequest, types::ResponseOutparam, bool)) {
     let (method, path_with_query, scheme, authority, headers) =
       (from_wit_method(r.method()), r.path_with_query().unwrap_or_else(|| String::from("/")), r.scheme().map(from_wit_scheme), r.authority(), decode_headers(&r.headers()));
     let is_head = method == Method::Head;
-    let body = match wit_ok(r.consume(), "failed to consume incoming HTTP request body").and_then(|b| IncomingBodyStream::from_wit(true, b, "failed to open incoming HTTP body stream")) {
-      Ok(b) => b,
-      Err(err) => return write_response_out(response_out, Response::internal_error(err.to_string()), is_head),
-    };
-    run(StreamingRequest { method, path_with_query, scheme, authority, headers, body }, response_out, is_head);
+    match wit_ok(r.consume(), "failed to consume incoming HTTP request body").and_then(|b| IncomingBodyStream::from_wit(true, b, "failed to open incoming HTTP body stream")) {
+      Ok(body) => run(StreamingRequest { method, path_with_query, scheme, authority, headers, body }, response_out, is_head),
+      Err(err) => write_response_out(response_out, Response::internal_error(err.to_string()), is_head),
+    }
   }
   pub fn handle_incoming<H: HttpHandler>(request: types::IncomingRequest, response_out: types::ResponseOutparam) {
     dispatch_incoming(request, response_out, |mut req, out, is_head| {
-      let resp = req.body.read_to_end(H::max_request_body_bytes()).map_or_else(
-        |e| e.to_response(),
-        |body| H::handle(Request { method: req.method, path_with_query: req.path_with_query, scheme: req.scheme, authority: req.authority, headers: req.headers, body }).into_response(),
-      );
+      let resp = req.body.read_to_end(H::max_request_body_bytes()).map_or_else(|e| e.to_response(), |body| H::handle(req.map_body(|_| body)).into_response());
       write_response_out(out, resp, is_head);
     });
   }
   pub fn handle_streaming_incoming<H: StreamingHttpHandler>(request: types::IncomingRequest, response_out: types::ResponseOutparam) {
     dispatch_incoming(request, response_out, |req, out, is_head| {
-      let slot = Rc::new(RefCell::new(Some(out)));
-      let res = H::handle(req, ResponseWriter { suppress_body: false, outparam: Rc::clone(&slot) });
+      let (slot, writer) = ResponseWriter::from_out(out, false);
+      let res = H::handle(req, writer);
       if let Some(out) = slot.borrow_mut().take() {
-        write_response_out(out, res.err().map_or_else(|| Response::internal_error("streaming HTTP handler returned without starting a response"), |e| e.to_response()), is_head);
+        write_response_out(out, res.err().map_or_else(|| Response::internal_error(NO_RESPONSE_ERR), |e| e.to_response()), is_head);
       }
     });
   }
@@ -747,61 +665,53 @@ mod imp {
     wit_ok(out_req.set_path_with_query(Some(&request.path_with_query)), "invalid outgoing HTTP path")?;
     set_opt(request.scheme.as_ref(), |s| out_req.set_scheme(Some(&to_wit_scheme(s))), "invalid outgoing HTTP scheme")?;
     set_opt(request.authority.as_deref(), |a| out_req.set_authority(Some(a)), "invalid outgoing HTTP authority")?;
-    let wit_opts = options
-      .map(|opts| {
-        let o = types::RequestOptions::new();
-        set_opt(opts.connect_timeout_ns, |d| o.set_connect_timeout(Some(d)), "failed to set connect timeout")?;
-        set_opt(opts.first_byte_timeout_ns, |d| o.set_first_byte_timeout(Some(d)), "failed to set first-byte timeout")?;
-        set_opt(opts.between_bytes_timeout_ns, |d| o.set_between_bytes_timeout(Some(d)), "failed to set between-bytes timeout")?;
-        Ok::<_, HttpError>(o)
-      })
-      .transpose()?;
-    Ok((out_req, wit_opts))
+    let Some(opts) = options else { return Ok((out_req, None)) };
+    let o = types::RequestOptions::new();
+    set_opt(opts.connect_timeout_ns, |d| o.set_connect_timeout(Some(d)), "failed to set connect timeout")?;
+    set_opt(opts.first_byte_timeout_ns, |d| o.set_first_byte_timeout(Some(d)), "failed to set first-byte timeout")?;
+    set_opt(opts.between_bytes_timeout_ns, |d| o.set_between_bytes_timeout(Some(d)), "failed to set between-bytes timeout")?;
+    Ok((out_req, Some(o)))
   }
-  const AWAITED: &str = "pending outgoing HTTP response already awaited";
   impl PendingOutgoingResponse {
     pub fn is_ready(&self) -> Result<bool, HttpError> {
       Ok(self.future.as_ref().is_some_and(|fut| fut.subscribe().ready()))
     }
     pub fn try_take(&mut self) -> Result<Option<StreamingResponse>, HttpError> {
-      let Some(fut) = self.future.as_ref() else { return Err(transport(AWAITED)) };
+      let Some(fut) = self.future.as_ref() else { return Err(transport_err(AWAITED)) };
       let Some(res) = fut.get() else { return Ok(None) };
       self.future = None;
-      let resp = res.map_err(|()| transport("outgoing HTTP response already consumed"))?.map_err(|e| map_error_code(&e))?;
+      let resp = res.map_err(|()| transport_err("outgoing HTTP response already consumed"))?.map_err(|e| map_error_code(&e))?;
       let (status, headers) = (resp.status(), decode_headers(&resp.headers()));
-      let b = wit_ok(resp.consume(), "failed to consume incoming HTTP response body")?;
-      let body = IncomingBodyStream::from_wit(false, b, "failed to open incoming HTTP response body stream")?;
+      let body = IncomingBodyStream::from_wit(false, wit_ok(resp.consume(), "failed to consume incoming HTTP response body")?, "failed to open incoming HTTP response body stream")?;
       Ok(Some(StreamingResponse { status, headers, body, trailers: None }))
     }
     pub fn wait(mut self) -> Result<StreamingResponse, HttpError> {
-      self.future.as_ref().ok_or_else(|| transport(AWAITED))?.subscribe().block();
-      self.try_take()?.ok_or_else(|| transport("outgoing HTTP response not ready after block"))
+      self.future.as_ref().ok_or_else(|| transport_err(AWAITED))?.subscribe().block();
+      self.try_take()?.ok_or_else(|| transport_err("outgoing HTTP response not ready after block"))
     }
   }
   pub(super) fn poll_ready_impl(pending: &[PendingOutgoingResponse]) -> Result<Vec<usize>, HttpError> {
-    let pollables: Vec<_> = pending.iter().map(|i| i.future.as_ref().ok_or_else(|| transport(AWAITED)).map(|f| f.subscribe())).collect::<Result<_, _>>()?;
+    let pollables: Vec<_> = pending.iter().map(|i| i.future.as_ref().ok_or_else(|| transport_err(AWAITED)).map(|f| f.subscribe())).collect::<Result<_, _>>()?;
     let ready = poll::poll(&pollables.iter().collect::<Vec<_>>());
-    drop(pollables);
     Ok(ready.into_iter().map(|i| i as usize).filter(|&i| i < pending.len()).collect())
   }
   pub(super) fn start_request_impl(request: &Request, options: Option<&RequestOptions>) -> Result<PendingOutgoingResponse, HttpError> {
-    if !request.body.is_empty() {
-      let (mut writer, pending) = start_streaming_impl(request, options)?;
-      writer.write_chunk(&request.body)?;
-      return writer.finish().map(|()| pending);
+    if request.body.is_empty() {
+      let (out_req, wit_opts) = build_outgoing_request(request, options)?;
+      return Ok(PendingOutgoingResponse { future: Some(outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_error_code(&e))?) });
     }
-    let (out_req, wit_opts) = build_outgoing_request(request, options)?;
-    Ok(PendingOutgoingResponse { future: Some(outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_error_code(&e))?) })
+    let (mut writer, pending) = start_streaming_impl(request, options)?;
+    writer.write_chunk(&request.body)?;
+    writer.finish().map(|()| pending)
   }
   pub(super) fn start_streaming_impl(request: &Request, options: Option<&RequestOptions>) -> Result<(OutgoingBodyWriter, PendingOutgoingResponse), HttpError> {
     let (out_req, wit_opts) = build_outgoing_request(request, options)?;
     let out_body = wit_ok(out_req.body(), "failed to acquire outgoing HTTP request body")?;
     let stream = wit_ok(out_body.write(), "failed to open outgoing HTTP request stream")?;
-    let future = outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_error_code(&e))?;
-    Ok((OutgoingBodyWriter { suppress_body: false, stream: Some(stream), body: Some(out_body) }, PendingOutgoingResponse { future: Some(future) }))
+    let future = Some(outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_error_code(&e))?);
+    Ok((OutgoingBodyWriter { suppress_body: false, stream: Some(stream), body: Some(out_body) }, PendingOutgoingResponse { future }))
   }
 }
-
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 mod imp {
   use super::*;
@@ -821,33 +731,27 @@ mod imp {
         self.eof = true;
         return Ok(None);
       }
-      let max_bytes = max_bytes.max(1);
-      if self.offset == 0 && max_bytes >= self.data.len() {
+      let n = (self.data.len() - self.offset).min(max_bytes.max(1));
+      if self.offset == 0 && n == self.data.len() {
         return Ok(Some(core::mem::take(&mut self.data)));
       }
-      let n = (self.data.len() - self.offset).min(max_bytes);
       self.offset += n;
       Ok(Some(self.data[self.offset - n..self.offset].to_vec()))
     }
     pub fn trailers(&mut self) -> Result<Option<HttpHeaders>, HttpError> {
-      if !self.eof { Err(HttpError::Transport(String::from("cannot read HTTP trailers before body stream reaches EOF"))) } else { Ok(self.trailers.clone()) }
+      if !self.eof { Err(transport_err(TRAILERS_BEFORE_EOF_ERR)) } else { Ok(self.trailers.clone()) }
     }
   }
   impl OutgoingBodyWriter {
     pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
       if !chunk.is_empty() && !self.suppress_body {
-        self.slot.borrow_mut().as_mut().ok_or_else(|| HttpError::Transport(String::from("outgoing HTTP body stream already finished")))?.body.extend_from_slice(chunk);
+        self.slot.borrow_mut().as_mut().ok_or_else(|| transport_err(STREAM_FINISHED_ERR))?.body.extend_from_slice(chunk);
       }
       Ok(())
     }
-    pub fn finish(self) -> Result<(), HttpError> {
-      Ok(())
-    }
-    pub fn finish_with_trailers(self, trailers: impl Into<HttpHeaders>) -> Result<(), HttpError> {
-      let trailers = trailers.into();
-      validate_headers(&trailers, true)?;
+    pub(super) fn finish_validated(self, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
       if let Some(resp) = self.slot.borrow_mut().as_mut() {
-        resp.trailers = (!self.suppress_body && !trailers.is_empty()).then_some(trailers);
+        resp.trailers = trailers;
       }
       Ok(())
     }
@@ -857,29 +761,27 @@ mod imp {
       *self.slot.borrow_mut() = Some(Response { status, headers, body: Vec::new(), trailers: None });
       Ok(OutgoingBodyWriter { suppress_body: self.suppress_body, slot: self.slot })
     }
-    pub(super) fn send_validated(self, status: u16, headers: HttpHeaders, body: Vec<u8>, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
-      *self.slot.borrow_mut() =
-        Some(Response { status, headers, body: if self.suppress_body { Vec::new() } else { body }, trailers: (!self.suppress_body).then_some(trailers).flatten().filter(|t| !t.is_empty()) });
-      Ok(())
-    }
   }
   macro_rules! unsup_outgoing {
     ($($vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty;)*) => { $($vis fn $name($($args)*) -> Result<$ret, HttpError> { Err(HttpError::Unsupported("wasi:http/outgoing-handler@0.2.0 requires wasm32 with the `wasi-http` feature")) })* };
   }
   impl PendingOutgoingResponse {
-    unsup_outgoing! {
-      pub fn is_ready(&self) -> bool;
-      pub fn try_take(&mut self) -> Option<StreamingResponse>;
-      pub fn wait(self) -> StreamingResponse;
-    }
+    unsup_outgoing! { pub fn is_ready(&self) -> bool; pub fn try_take(&mut self) -> Option<StreamingResponse>; pub fn wait(self) -> StreamingResponse; }
   }
   unsup_outgoing! {
     pub(super) fn poll_ready_impl(_p: &[PendingOutgoingResponse]) -> Vec<usize>;
     pub(super) fn start_request_impl(_r: &Request, _o: Option<&RequestOptions>) -> PendingOutgoingResponse;
     pub(super) fn start_streaming_impl(_r: &Request, _o: Option<&RequestOptions>) -> (OutgoingBodyWriter, PendingOutgoingResponse);
   }
+  pub(super) fn run_in_memory_streaming(r: Request, run: impl FnOnce(StreamingRequest, ResponseWriter) -> Result<(), HttpError>) -> Result<Response, HttpError> {
+    let slot = Rc::new(RefCell::new(None));
+    run(r.map_body(IncomingBodyStream::from_request_bytes), ResponseWriter { suppress_body: false, slot: Rc::clone(&slot) })?;
+    slot.borrow_mut().take().ok_or_else(|| transport_err(NO_RESPONSE_ERR))
+  }
+  pub fn dispatch_streaming_handler<H: StreamingHttpHandler>(request: Request) -> Result<Response, HttpError> {
+    run_in_memory_streaming(request, H::handle)
+  }
 }
-
 pub fn poll_ready(pending: &[PendingOutgoingResponse]) -> Result<Vec<usize>, HttpError> {
   if pending.is_empty() { Ok(Vec::new()) } else { imp::poll_ready_impl(pending) }
 }
@@ -891,20 +793,8 @@ pub fn start_streaming_request(request: &Request, options: Option<&RequestOption
   request.validate_headers().map_err(|m| HttpError::InvalidHeader(String::from(m)))?;
   imp::start_streaming_impl(request, options)
 }
-
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
-pub(crate) fn run_in_memory_streaming(r: Request, run: impl FnOnce(StreamingRequest, ResponseWriter) -> Result<(), HttpError>) -> Result<Response, HttpError> {
-  let req =
-    StreamingRequest { method: r.method, path_with_query: r.path_with_query, scheme: r.scheme, authority: r.authority, headers: r.headers, body: IncomingBodyStream::from_request_bytes(r.body) };
-  let slot = Rc::new(RefCell::new(None));
-  run(req, ResponseWriter { suppress_body: false, slot: Rc::clone(&slot) })?;
-  slot.borrow_mut().take().ok_or_else(|| HttpError::Transport(String::from("streaming HTTP handler returned without starting a response")))
-}
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
-pub fn dispatch_streaming_handler<H: StreamingHttpHandler>(request: Request) -> Result<Response, HttpError> {
-  run_in_memory_streaming(request, H::handle)
-}
-
+pub use imp::dispatch_streaming_handler;
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 #[doc(hidden)]
 pub use imp::{handle_incoming as __handle_wasi_incoming, handle_streaming_incoming as __handle_wasi_streaming_incoming};
@@ -912,7 +802,7 @@ pub use imp::{handle_incoming as __handle_wasi_incoming, handle_streaming_incomi
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __export_wasi_http_guest {
-  ($mod_name:ident, $guest_ty:ident, $bridge_fn:ident, $handler:ty, $_err:literal) => {
+  ($mod_name:ident, $guest_ty:ident, $bridge_fn:ident, $handler:ty, $_macro:literal) => {
     #[cfg(target_arch = "wasm32")]
     mod $mod_name {
       use super::*;
@@ -928,26 +818,21 @@ macro_rules! __export_wasi_http_guest {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __export_wasi_http_guest {
-  ($mod_name:ident, $guest_ty:ident, $bridge_fn:ident, $handler:ty, $err:literal) => {
+  ($mod_name:ident, $guest_ty:ident, $bridge_fn:ident, $handler:ty, $macro:literal) => {
     #[cfg(target_arch = "wasm32")]
-    compile_error!($err);
+    compile_error!(concat!("`", $macro, "` requires enabling the `wasi-http` feature on `cordis-package-sdk`"));
   };
 }
 #[macro_export]
 macro_rules! export_http_handler {
   ($h:ty) => {
-    $crate::__export_wasi_http_guest!(
-      __cordis_wasi_http_export, __CordisWasiHttpGuest, __handle_wasi_incoming, $h, "`export_http_handler!` requires enabling the `wasi-http` feature on `cordis-package-sdk`"
-    );
+    $crate::__export_wasi_http_guest!(__cordis_wasi_http_export, __CordisWasiHttpGuest, __handle_wasi_incoming, $h, "export_http_handler!");
   };
 }
 #[macro_export]
 macro_rules! export_streaming_http_handler {
   ($h:ty) => {
-    $crate::__export_wasi_http_guest!(
-      __cordis_wasi_http_streaming_export, __CordisWasiHttpStreamingGuest, __handle_wasi_streaming_incoming, $h,
-      "`export_streaming_http_handler!` requires enabling the `wasi-http` feature on `cordis-package-sdk`"
-    );
+    $crate::__export_wasi_http_guest!(__cordis_wasi_http_streaming_export, __CordisWasiHttpStreamingGuest, __handle_wasi_streaming_incoming, $h, "export_streaming_http_handler!");
   };
 }
 #[macro_export]
