@@ -313,17 +313,29 @@ impl WasiDnsPolicy {
 }
 #[derive(Default)]
 pub(super) struct WasiSocketResourceTracker {
-  tcp_sockets: HashSet<u32>,
-  udp_sockets: HashSet<u32>,
+  pollables: HashSet<u32>,
+  tcp_in_streams: HashSet<u32>,
+  tcp_out_streams: HashSet<u32>,
   udp_in_streams: HashSet<u32>,
   udp_out_streams: HashSet<u32>,
   dns_streams: HashSet<u32>,
+  tcp_sockets: HashSet<u32>,
+  udp_sockets: HashSet<u32>,
   active: bool,
 }
 impl WasiSocketResourceTracker {
   #[inline]
   pub(super) fn is_active(&self) -> bool {
     self.active
+  }
+  #[inline]
+  pub(super) fn track_pollable(&mut self, rep: u32) {
+    self.pollables.insert(rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn untrack_pollable(&mut self, rep: u32) {
+    when!(!self.pollables.is_empty() => { self.pollables.remove(&rep); });
   }
   #[inline]
   pub(super) fn track_tcp(&mut self, rep: u32) {
@@ -333,6 +345,28 @@ impl WasiSocketResourceTracker {
   #[inline]
   pub(super) fn untrack_tcp(&mut self, rep: u32) {
     self.tcp_sockets.remove(&rep);
+  }
+  #[inline]
+  pub(super) fn track_tcp_streams(&mut self, in_rep: u32, out_rep: u32) {
+    self.tcp_in_streams.insert(in_rep);
+    self.tcp_out_streams.insert(out_rep);
+    self.active = true;
+  }
+  #[inline]
+  pub(super) fn is_tcp_input_stream(&self, rep: u32) -> bool {
+    !self.tcp_in_streams.is_empty() && self.tcp_in_streams.contains(&rep)
+  }
+  #[inline]
+  pub(super) fn is_tcp_output_stream(&self, rep: u32) -> bool {
+    !self.tcp_out_streams.is_empty() && self.tcp_out_streams.contains(&rep)
+  }
+  #[inline]
+  pub(super) fn untrack_tcp_in(&mut self, rep: u32) {
+    when!(!self.tcp_in_streams.is_empty() => { self.tcp_in_streams.remove(&rep); });
+  }
+  #[inline]
+  pub(super) fn untrack_tcp_out(&mut self, rep: u32) {
+    when!(!self.tcp_out_streams.is_empty() => { self.tcp_out_streams.remove(&rep); });
   }
   #[inline]
   pub(super) fn track_udp(&mut self, rep: u32) {
@@ -368,29 +402,35 @@ impl WasiSocketResourceTracker {
   }
   pub(super) fn reset(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
     use wasmtime::component::Resource;
-    use wasmtime_wasi::p2::bindings::sockets;
-    for rep in self.dns_streams.drain() {
-      let _ = table.delete(Resource::<sockets::ip_name_lookup::ResolveAddressStream>::new_own(rep));
+    use wasmtime_wasi::p2::bindings::{io, sockets};
+    macro_rules! drain_delete {
+      ($set:expr, $ty:ty) => {
+        for rep in $set.drain() {
+          let res = table.delete(Resource::<$ty>::new_own(rep));
+          debug_assert!(!matches!(res, Err(wasmtime_wasi::ResourceTableError::HasChildren)), "WASI socket resource {rep} still had active children during reset");
+        }
+      };
     }
-    for rep in self.udp_in_streams.drain() {
-      let _ = table.delete(Resource::<sockets::udp::IncomingDatagramStream>::new_own(rep));
-    }
-    for rep in self.udp_out_streams.drain() {
-      let _ = table.delete(Resource::<sockets::udp::OutgoingDatagramStream>::new_own(rep));
-    }
-    for rep in self.tcp_sockets.drain() {
-      let _ = table.delete(Resource::<sockets::tcp::TcpSocket>::new_own(rep));
-    }
-    for rep in self.udp_sockets.drain() {
-      let _ = table.delete(Resource::<sockets::udp::UdpSocket>::new_own(rep));
-    }
+    // Tear down in strict child-before-parent topological order:
+    // 1. Pollables subscribed to streams, sockets, or DNS resolve streams.
+    drain_delete!(self.pollables, io::poll::Pollable);
+    // 2. Child streams derived from TCP/UDP sockets and DNS lookups.
+    drain_delete!(self.tcp_in_streams, io::streams::InputStream);
+    drain_delete!(self.tcp_out_streams, io::streams::OutputStream);
+    drain_delete!(self.udp_in_streams, sockets::udp::IncomingDatagramStream);
+    drain_delete!(self.udp_out_streams, sockets::udp::OutgoingDatagramStream);
+    drain_delete!(self.dns_streams, sockets::ip_name_lookup::ResolveAddressStream);
+    // 3. Parent sockets. (`Network` handles from `instance-network` are intentionally preserved because
+    //    guests such as Rust `std` on `wasm32-wasip2` cache the singleton handle across pooled invocations.)
+    drain_delete!(self.tcp_sockets, sockets::tcp::TcpSocket);
+    drain_delete!(self.udp_sockets, sockets::udp::UdpSocket);
     self.active = false;
   }
 }
 def_struct! {
   pub struct WasmStoreState {
     pub(super) limits: TrackingStoreLimits, pub(super) wasi_ctx: wasmtime_wasi::WasiCtx, pub(super) wasi_table: wasmtime_wasi::ResourceTable,
-    pub(super) wasi_dns_policy: WasiDnsPolicy, pub(super) has_bind_addrs: bool, pub(super) wasi_socket_resources: WasiSocketResourceTracker,
+    pub(super) wasi_dns_policy: WasiDnsPolicy, pub(super) has_bind_addrs: bool, pub(super) allow_outbound_udp: bool, pub(super) wasi_socket_resources: WasiSocketResourceTracker,
     #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))] pub(super) host_heap_budget: HostHeapBudget,
     #[cfg(feature = "wasi-http")] pub(super) wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-http")] pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker, #[cfg(feature = "wasi-cloud")] pub(super) wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker, #[cfg(feature = "wasi-cloud")] pub(super) kv_store: Option<crate::stores::KvStore>, #[cfg(feature = "wasi-cloud")] pub(super) variables_store: Option<crate::stores::VariablesStore>, pub(super) stdout_stream: BoundedStdioStream, pub(super) stderr_stream: BoundedStdioStream, pub(super) stdio_enabled: bool, pub(super) max_stdio_line_bytes: usize, pub(super) max_stdio_buffer_bytes: usize,
     pub(super) max_payload_bytes: usize, pub(super) max_host_calls: Option<u32>, pub(super) host_call_fuel_cost: u64, pub(super) log_sink: Option<WasmLogSink>, pub(super) ctx: Context,
@@ -455,6 +495,7 @@ impl WasmStoreState {
     let allowed_socket_addrs: Arc<HashSet<SocketAddr>> = Arc::new(wp.allowed_socket_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect());
     let allowed_bind_addrs: Arc<HashSet<SocketAddr>> = Arc::new(wp.allowed_bind_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect());
     let has_bind_addrs = !allowed_bind_addrs.is_empty();
+    let allow_outbound_udp = wp.allow_udp && !allowed_socket_addrs.is_empty();
     let (allow_tcp, allow_udp, allow_loopback, block_private_ips) = (wp.allow_tcp, wp.allow_udp, wp.allow_loopback, wp.block_private_ips);
     wb.allow_tcp(allow_tcp).allow_udp(allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup).socket_addr_check(move |addr, reason| {
       let (outbound, bind) = (Arc::clone(&allowed_socket_addrs), Arc::clone(&allowed_bind_addrs));
@@ -514,6 +555,7 @@ impl WasmStoreState {
       wasi_table,
       wasi_dns_policy,
       has_bind_addrs,
+      allow_outbound_udp,
       wasi_socket_resources: WasiSocketResourceTracker::default(),
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),
