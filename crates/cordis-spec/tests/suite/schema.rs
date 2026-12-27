@@ -1545,7 +1545,9 @@ fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
   assert_compiled_parity(&nested_defs, &[cfg_val!(42), cfg_val!("no")]);
   assert!(nested_defs.validate(&cfg_val!(42)).is_ok() && nested_defs.validate(&cfg_val!("no")).is_err());
   let nested_js = nested_defs.to_json_schema(None, None);
-  assert_eq!(nested_js.get("$defs").unwrap().get("T").unwrap().get("type"), Some(&cfg_val!("integer")));
+  assert_eq!(nested_js.get("$ref"), Some(&cfg_val!("#/$defs/T__1")));
+  assert_eq!(nested_js.get("$defs").unwrap().get("T").unwrap().get("type"), Some(&cfg_val!("string")));
+  assert_eq!(nested_js.get("$defs").unwrap().get("T__1").unwrap().get("type"), Some(&cfg_val!("integer")));
   assert_eq!(nested_js.get("$defs").unwrap().get("Outer").unwrap().get("type"), Some(&cfg_val!("boolean")));
 
   // Lexical scoping: inner Defs shadows outer Defs without leaking to sibling fields
@@ -1810,4 +1812,180 @@ fn fixed_point_kind_masks_step_budget_and_unified_node_limits() {
   let wide_union = SchemaType::union((0..(MAX_SCHEMA_NODES + 500)).map(|_| s_int()).collect::<Vec<_>>());
   let wide_union_js = wide_union.to_json_schema(None, None);
   assert_eq!(count_json_nodes(&wide_union_js), MAX_SCHEMA_NODES);
+}
+
+#[test]
+fn json_schema_hoists_nested_and_shadowed_defs_with_lexical_refs() {
+  fn unescape_rfc6901(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+      if c == '~' {
+        match chars.next() {
+          Some('0') => out.push('~'),
+          Some('1') => out.push('/'),
+          Some(other) => {
+            out.push('~');
+            out.push(other);
+          }
+          None => out.push('~'),
+        }
+      } else {
+        out.push(c);
+      }
+    }
+    out
+  }
+
+  fn walk_and_check(v: &ConfigValue, is_root: bool, root_defs: Option<&cordis_spec::value::ConfigObject>) {
+    match v {
+      ConfigValue::Object(obj) => {
+        for (k, child) in obj.iter() {
+          if k == "$defs" {
+            assert!(is_root, "found nested $defs outside root schema");
+            if let ConfigValue::Object(defs_obj) = child {
+              for (_, def_val) in defs_obj.iter() {
+                walk_and_check(def_val, false, root_defs);
+              }
+            }
+          } else if k == "$ref" {
+            let ptr = child.as_str().expect("$ref must be a string");
+            let encoded = ptr.strip_prefix("#/$defs/").expect("$ref must start with #/$defs/");
+            let key = unescape_rfc6901(encoded);
+            let defs = root_defs.expect("document with $ref must have root $defs");
+            assert!(defs.get(&key).is_some(), "$ref {ptr:?} resolved to missing root $defs key {key:?}");
+          } else {
+            walk_and_check(child, false, root_defs);
+          }
+        }
+      }
+      ConfigValue::Array(arr) => {
+        for item in arr {
+          walk_and_check(item, false, root_defs);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  fn assert_valid_hoisted_doc(doc: &ConfigValue) {
+    assert_eq!(doc.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
+    let root_defs = doc.get("$defs").and_then(ConfigValue::as_object_ref);
+    walk_and_check(doc, true, root_defs);
+  }
+
+  // 1. Flat top-level SchemaType::Defs with unique names keeps identical $defs keys and #/$defs/<name> pointers
+  let flat = SchemaType::object().required_field("a", SchemaType::ref_def("Alpha")).required_field("b", SchemaType::ref_def("Beta")).build().with_defs([("Alpha", s_str()), ("Beta", s_int())]);
+  let flat_js = flat.to_json_schema(Some("Flat"), None);
+  assert_valid_hoisted_doc(&flat_js);
+  let flat_defs = flat_js.get("$defs").unwrap();
+  assert_eq!(flat_defs.as_object_ref().unwrap().len(), 2);
+  assert_eq!(flat_defs.get("Alpha").unwrap().get("type"), Some(&cfg_val!("string")));
+  assert_eq!(flat_defs.get("Beta").unwrap().get("type"), Some(&cfg_val!("integer")));
+  assert_eq!(flat_js.get("properties").unwrap().get("a").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Alpha")));
+  assert_eq!(flat_js.get("properties").unwrap().get("b").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Beta")));
+
+  // 2. Nested Defs inside Object, Array, Union, AllOf, and Conditional
+  let in_obj = SchemaType::object().required_field("wrapped", SchemaType::ref_def("ObjDef").with_def("ObjDef", s_int())).with_description("Nested def field").with_default(cfg_val!(7)).build();
+  let in_arr = SchemaType::array(SchemaType::ref_def("ArrDef").with_def("ArrDef", s_str())).build();
+  let in_union = SchemaType::union([SchemaType::boolean(), SchemaType::ref_def("UnionDef").with_def("UnionDef", s_ir(Some(0), Some(10)))]);
+  let in_allof = SchemaType::all_of([SchemaType::ref_def("AllDef").with_def("AllDef", s_ir(Some(1), None)), s_ir(None, Some(99))]);
+  let in_cond = SchemaType::conditional(
+    SchemaType::ref_def("IfDef").with_def("IfDef", s_int()),
+    Some(SchemaType::ref_def("ThenDef").with_def("ThenDef", s_ir(Some(10), None))),
+    Some(SchemaType::ref_def("ElseDef").with_def("ElseDef", s_str())),
+  );
+  let containers =
+    SchemaType::object().required_field("obj", in_obj).required_field("arr", in_arr).required_field("uni", in_union).required_field("all", in_allof).required_field("cond", in_cond).build();
+  let containers_js = containers.to_json_schema(None, None);
+  assert_valid_hoisted_doc(&containers_js);
+  let c_defs = containers_js.get("$defs").unwrap();
+  for k in ["ObjDef", "ArrDef", "UnionDef", "AllDef", "IfDef", "ThenDef", "ElseDef"] {
+    assert!(c_defs.get(k).is_some(), "missing hoisted def {k}");
+  }
+  let obj_wrapped = containers_js.get("properties").unwrap().get("obj").unwrap().get("properties").unwrap().get("wrapped").unwrap();
+  assert_eq!(obj_wrapped.get("$ref"), Some(&cfg_val!("#/$defs/ObjDef")));
+  assert_eq!(obj_wrapped.get("description"), Some(&cfg_val!("Nested def field")));
+  assert_eq!(obj_wrapped.get("default"), Some(&cfg_val!(7)));
+
+  // 3. Shadowed inner definitions + sibling reuse + pre-existing __1 collision
+  let shadowed = SchemaType::object()
+    .required_field("outer_before", SchemaType::ref_def("T"))
+    .required_field("inner_one", SchemaType::ref_def("T").with_def("T", s_int()))
+    .required_field("outer_mid", SchemaType::ref_def("T"))
+    .required_field("inner_two", SchemaType::ref_def("T").with_def("T", SchemaType::boolean()))
+    .required_field("outer_after", SchemaType::ref_def("T"))
+    .required_field("pre_existing", SchemaType::ref_def("T__1"))
+    .build()
+    .with_defs([("T", s_str()), ("T__1", SchemaType::number())]);
+  assert_compiled_parity(
+    &shadowed,
+    &[
+      cfg_val!({ "outer_before" => "a", "inner_one" => 1, "outer_mid" => "b", "inner_two" => true, "outer_after" => "c", "pre_existing" => 1.5 }),
+      cfg_val!({ "outer_before" => "a", "inner_one" => "wrong", "outer_mid" => "b", "inner_two" => true, "outer_after" => "c", "pre_existing" => 1.5 }),
+    ],
+  );
+  let shadowed_js = shadowed.to_json_schema(None, None);
+  assert_valid_hoisted_doc(&shadowed_js);
+  let s_defs = shadowed_js.get("$defs").unwrap();
+  assert_eq!(s_defs.as_object_ref().unwrap().len(), 4);
+  assert_eq!(s_defs.get("T").unwrap().get("type"), Some(&cfg_val!("string")));
+  assert_eq!(s_defs.get("T__1").unwrap().get("type"), Some(&cfg_val!("number")));
+  assert_eq!(s_defs.get("T__2").unwrap().get("type"), Some(&cfg_val!("integer")));
+  assert_eq!(s_defs.get("T__3").unwrap().get("type"), Some(&cfg_val!("boolean")));
+  let s_props = shadowed_js.get("properties").unwrap();
+  assert_eq!(s_props.get("outer_before").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T")));
+  assert_eq!(s_props.get("inner_one").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T__2")));
+  assert_eq!(s_props.get("outer_mid").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T")));
+  assert_eq!(s_props.get("inner_two").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T__3")));
+  assert_eq!(s_props.get("outer_after").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T")));
+  assert_eq!(s_props.get("pre_existing").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T__1")));
+
+  // 4. Self-recursive and mutually recursive definitions in nested/shadowed frames
+  let outer_node = SchemaType::object().required_field("label", s_str()).optional_field("next", SchemaType::ref_def("Node").optional()).build();
+  let inner_mutual = SchemaType::ref_def("Node").with_defs([
+    ("Node", SchemaType::object().required_field("id", s_int()).optional_field("peer", SchemaType::ref_def("Peer")).build()),
+    ("Peer", SchemaType::object().required_field("flag", SchemaType::boolean()).optional_field("back", SchemaType::ref_def("Node")).build()),
+  ]);
+  let recursive_shadow = SchemaType::object()
+    .required_field("outer_tree", SchemaType::ref_def("Node"))
+    .required_field("inner_graph", inner_mutual)
+    .required_field("outer_tail", SchemaType::ref_def("Node"))
+    .build()
+    .with_def("Node", outer_node);
+  let rec_ok = cfg_val!({
+    "outer_tree" => { "label" => "root", "next" => { "label" => "child", "next" => null } },
+    "inner_graph" => { "id" => 1, "peer" => { "flag" => true, "back" => { "id" => 2 } } },
+    "outer_tail" => { "label" => "tail" }
+  });
+  assert!(recursive_shadow.validate(&rec_ok).is_ok());
+  assert_compiled_parity(&recursive_shadow, &[rec_ok]);
+  let rec_js = recursive_shadow.to_json_schema(None, None);
+  assert_valid_hoisted_doc(&rec_js);
+  let rec_defs = rec_js.get("$defs").unwrap();
+  assert_eq!(rec_defs.as_object_ref().unwrap().len(), 3);
+  // Outer Node self-ref points to #/$defs/Node
+  let outer_next_anyof = rec_defs.get("Node").unwrap().get("properties").unwrap().get("next").unwrap().get("anyOf").unwrap().as_array().unwrap();
+  assert_eq!(outer_next_anyof[0].get("$ref"), Some(&cfg_val!("#/$defs/Node")));
+  // Shadowed inner Node -> Node__1 references Peer, and Peer references Node__1
+  assert_eq!(rec_defs.get("Node__1").unwrap().get("properties").unwrap().get("peer").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Peer")));
+  assert_eq!(rec_defs.get("Peer").unwrap().get("properties").unwrap().get("back").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Node__1")));
+  let rec_props = rec_js.get("properties").unwrap();
+  assert_eq!(rec_props.get("outer_tree").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Node")));
+  assert_eq!(rec_props.get("inner_graph").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Node__1")));
+  assert_eq!(rec_props.get("outer_tail").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Node")));
+
+  // 5. RFC 6901 escaping (~ and /) on original and disambiguated keys
+  let rfc_shadow = SchemaType::object()
+    .required_field("outer", SchemaType::ref_def("ns/type~v1"))
+    .required_field("inner", SchemaType::ref_def("ns/type~v1").with_def("ns/type~v1", s_int()))
+    .build()
+    .with_def("ns/type~v1", s_str());
+  let rfc_js = rfc_shadow.to_json_schema(None, None);
+  assert_valid_hoisted_doc(&rfc_js);
+  let rfc_defs = rfc_js.get("$defs").unwrap();
+  assert_eq!(rfc_defs.get("ns/type~v1").unwrap().get("type"), Some(&cfg_val!("string")));
+  assert_eq!(rfc_defs.get("ns/type~v1__1").unwrap().get("type"), Some(&cfg_val!("integer")));
+  assert_eq!(rfc_js.get("properties").unwrap().get("outer").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/ns~1type~0v1")));
+  assert_eq!(rfc_js.get("properties").unwrap().get("inner").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/ns~1type~0v1__1")));
 }
