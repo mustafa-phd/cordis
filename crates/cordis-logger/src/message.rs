@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::{Deserialize, Serialize};
@@ -21,16 +20,11 @@ pub enum LogValue {
   Object(BTreeMap<String, LogValue>),
 }
 const _: () = assert!(std::mem::size_of::<LogValue>() <= 32);
+macro_rules! impl_val_as {
+  ($($m:ident -> $r:ty: $v:ident),+ $(,)?) => { $(pub fn $m(&self) -> Option<$r> { if let Self::$v(x) = self { Some(x) } else { None } })+ };
+}
 impl LogValue {
-  pub fn as_str(&self) -> Option<&str> {
-    if let Self::String(s) = self { Some(s) } else { None }
-  }
-  pub fn as_array(&self) -> Option<&[LogValue]> {
-    if let Self::Array(a) = self { Some(a) } else { None }
-  }
-  pub fn as_object(&self) -> Option<&BTreeMap<String, LogValue>> {
-    if let Self::Object(m) = self { Some(m) } else { None }
-  }
+  impl_val_as!(as_str -> &str: String, as_array -> &[LogValue]: Array, as_object -> &BTreeMap<String, LogValue>: Object);
   fn fmt_bounded(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
     match self {
       Self::String(s) => f.write_str(s),
@@ -43,20 +37,12 @@ impl LogValue {
       Self::Object(_) if depth >= DEFAULT_MAX_POSTCARD_DEPTH => f.write_str("{...}"),
       Self::Array(items) => {
         f.write_str("[")?;
-        for (i, x) in items.iter().enumerate() {
-          if i > 0 {
-            f.write_str(", ")?;
-          }
-          x.fmt_bounded(f, depth + 1)?;
-        }
+        items.iter().enumerate().try_for_each(|(i, x)| f.write_str(if i > 0 { ", " } else { "" }).and_then(|()| x.fmt_bounded(f, depth + 1)))?;
         f.write_str("]")
       }
       Self::Object(map) => {
         f.write_str("{")?;
-        for (i, (k, v)) in map.iter().enumerate() {
-          write!(f, "{}{k}: ", if i > 0 { ", " } else { "" })?;
-          v.fmt_bounded(f, depth + 1)?;
-        }
+        map.iter().enumerate().try_for_each(|(i, (k, v))| write!(f, "{}{k}: ", if i > 0 { ", " } else { "" }).and_then(|()| v.fmt_bounded(f, depth + 1)))?;
         f.write_str("}")
       }
     }
@@ -68,8 +54,8 @@ impl fmt::Display for LogValue {
   }
 }
 macro_rules! impl_log_value_from {
-  ($v:ident: $($t:ty),+ $(,)?) => { $(impl From<$t> for LogValue { fn from(x: $t) -> Self { Self::$v(x.into()) } })+ };
-  ($v:ident as $to:ty: $($t:ty),+ $(,)?) => { $(impl From<$t> for LogValue { fn from(x: $t) -> Self { Self::$v(x as $to) } })+ };
+  ($v:ident: $($t:ty),+) => { $(impl From<$t> for LogValue { fn from(x: $t) -> Self { Self::$v(x.into()) } })+ };
+  ($v:ident as $to:ty: $($t:ty),+) => { $(impl From<$t> for LogValue { fn from(x: $t) -> Self { Self::$v(x as $to) } })+ };
 }
 impl_log_value_from!(String: String, &str);
 impl_log_value_from!(Int: i8, i16, i32, i64);
@@ -78,27 +64,16 @@ impl_log_value_from!(Uint: u8, u16, u32, u64);
 impl_log_value_from!(Uint as u64: usize);
 impl_log_value_from!(Float: f32, f64);
 impl_log_value_from!(Bool: bool);
-impl<T: Into<LogValue>> From<Option<T>> for LogValue {
-  fn from(v: Option<T>) -> Self {
-    v.map_or(Self::Null, Into::into)
-  }
+macro_rules! impl_generic_from {
+  ($($t:ty => |$x:ident| $body:expr);+ $(;)?) => { $(impl<T: Into<LogValue>> From<$t> for LogValue { fn from($x: $t) -> Self { $body } })+ };
 }
-impl<T: Into<LogValue>> From<Vec<T>> for LogValue {
-  fn from(v: Vec<T>) -> Self {
-    Self::Array(v.into_iter().map(Into::into).collect())
-  }
-}
-impl<T: Into<LogValue>> From<BTreeMap<String, T>> for LogValue {
-  fn from(m: BTreeMap<String, T>) -> Self {
-    Self::Object(m.into_iter().map(|(k, v)| (k, v.into())).collect())
-  }
-}
-
-/// Maximum binding entry count retained in a thread-local pooled [`Message`].
+impl_generic_from!(
+  Option<T> => |v| v.map_or(Self::Null, Into::into);
+  Vec<T> => |v| Self::Array(v.into_iter().map(Into::into).collect());
+  BTreeMap<String, T> => |m| Self::Object(m.into_iter().map(|(k, v)| (k, v.into())).collect());
+);
 pub const MAX_TLS_POOL_BINDING_ENTRIES: usize = 16;
-/// Maximum approximate byte weight retained in a thread-local pooled [`Message`].
 pub const MAX_TLS_POOL_BINDING_BYTES: usize = 4096;
-
 fn approx_log_value_bytes(v: &LogValue, depth: usize) -> usize {
   const BASE: usize = std::mem::size_of::<LogValue>();
   match v {
@@ -114,8 +89,8 @@ pub(crate) fn approx_entries_bytes(entries: &[(String, LogValue)]) -> usize {
 }
 #[derive(Debug, PartialEq)]
 pub(crate) struct FlatBindings {
-  pub(crate) entries: Vec<(String, LogValue)>,
-  pub(crate) approx_bytes: usize,
+  entries: Vec<(String, LogValue)>,
+  approx_bytes: usize,
 }
 impl FlatBindings {
   pub(crate) fn new(entries: Vec<(String, LogValue)>) -> Self {
@@ -123,8 +98,6 @@ impl FlatBindings {
     Self { entries, approx_bytes }
   }
 }
-pub(crate) type BindingsArc = Arc<BTreeMap<String, LogValue>>;
-pub(crate) type FlatBindingsArc = Arc<FlatBindings>;
 pub(crate) fn assign_arc<T: ?Sized>(slot: &mut Option<Arc<T>>, next: Option<&Arc<T>>) {
   match next {
     Some(f) if !matches!(slot, Some(cur) if Arc::ptr_eq(cur, f)) => *slot = Some(Arc::clone(f)),
@@ -132,75 +105,42 @@ pub(crate) fn assign_arc<T: ?Sized>(slot: &mut Option<Arc<T>>, next: Option<&Arc
     _ => {}
   }
 }
-
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Bindings {
   span: Option<SpanFieldsArc>,
-  parent: Option<FlatBindingsArc>,
+  parent: Option<Arc<FlatBindings>>,
   overlay: Vec<(String, LogValue)>,
-  len: AtomicUsize,
-}
-impl Clone for Bindings {
-  fn clone(&self) -> Self {
-    Self { span: self.span.clone(), parent: self.parent.clone(), overlay: self.overlay.clone(), len: AtomicUsize::new(self.len.load(Ordering::Relaxed)) }
-  }
 }
 impl Bindings {
   fn from_flat(flat: Vec<(String, LogValue)>) -> Self {
-    let len = flat.len();
-    if len == 0 { Self::default() } else { Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new(), len: AtomicUsize::new(len) } }
+    if flat.is_empty() { Self::default() } else { Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new() } }
   }
-  pub fn from_parent(parent: BindingsArc) -> Self {
+  pub fn from_parent(parent: Arc<BTreeMap<String, LogValue>>) -> Self {
     Self::from_flat(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
   }
-  fn set_flat_parents(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&FlatBindingsArc>, len: usize) {
+  pub(crate) fn set_or_clear_flat_parents(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&Arc<FlatBindings>>) {
     assign_arc(&mut self.span, span);
-    assign_arc(&mut self.parent, parent);
-    *self.len.get_mut() = len;
-  }
-  pub(crate) fn set_or_clear_flat_parents(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&FlatBindingsArc>) {
-    let parent = parent.filter(|p| !p.entries.is_empty());
-    let len = match (span, parent) {
-      (None, None) => 0,
-      (Some(s), None) if s.parent.is_none() => s.entries.len(),
-      (None, Some(p)) => p.entries.len(),
-      _ => usize::MAX,
-    };
-    self.set_flat_parents(span, parent, len);
+    assign_arc(&mut self.parent, parent.filter(|p| !p.entries.is_empty()));
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn clear_keep_capacity(&mut self) {
-    if self.span.as_ref().is_some_and(|f| f.total_entries > MAX_TLS_POOL_BINDING_ENTRIES || f.approx_bytes > MAX_TLS_POOL_BINDING_BYTES) {
-      self.span = None;
-    }
-    if self.parent.as_ref().is_some_and(|f| f.entries.len() > MAX_TLS_POOL_BINDING_ENTRIES || f.approx_bytes > MAX_TLS_POOL_BINDING_BYTES) {
-      self.parent = None;
-    }
-    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES {
-      self.overlay = Vec::new()
-    } else {
-      self.overlay.clear()
-    }
-    *self.len.get_mut() = 0;
+    self.span.take_if(|f| f.exceeds_pool_limits());
+    self.parent.take_if(|f| f.entries.len() > MAX_TLS_POOL_BINDING_ENTRIES || f.approx_bytes > MAX_TLS_POOL_BINDING_BYTES);
+    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES { self.overlay = Vec::new() } else { self.overlay.clear() }
   }
-  pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&FlatBindingsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) {
-    let parent = parent.filter(|p| !p.entries.is_empty());
-    let items = &mut self.overlay;
-    items.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
-    if items.is_empty() {
-      return self.set_or_clear_flat_parents(span, parent);
+  pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&Arc<FlatBindings>>, extra: impl IntoIterator<Item = (K, LogValue)>) {
+    self.overlay.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
+    if self.overlay.len() >= 2 {
+      self.overlay.sort_by(|a, b| a.0.cmp(&b.0));
+      self.overlay.dedup_by(|later, earlier| (later.0 == earlier.0).then(|| std::mem::swap(earlier, later)).is_some());
     }
-    if items.len() >= 2 {
-      items.sort_by(|a, b| a.0.cmp(&b.0));
-      items.dedup_by(|later, earlier| (later.0 == earlier.0).then(|| std::mem::swap(earlier, later)).is_some());
-    }
-    let len = if span.is_some() || parent.is_some() { usize::MAX } else { items.len() };
-    self.set_flat_parents(span, parent, len);
+    self.set_or_clear_flat_parents(span, parent);
   }
-  fn single_slice(&self) -> Option<&[(String, LogValue)]> {
+  #[inline]
+  pub(crate) fn single_slice(&self) -> Option<&[(String, LogValue)]> {
     match (self.span.as_deref(), self.parent.as_deref(), self.overlay.is_empty()) {
       (None, None, _) => Some(&self.overlay),
-      (Some(s), None, true) if s.parent.is_none() => Some(&s.entries),
+      (Some(s), None, true) => s.single_entries(),
       (None, Some(p), true) => Some(&p.entries),
       _ => None,
     }
@@ -208,11 +148,12 @@ impl Bindings {
   pub(crate) fn try_for_each_entry<E>(&self, mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
     if let Some(entries) = self.single_slice() { entries.iter().try_for_each(|(k, v)| f(k, v)) } else { self.iter().try_for_each(|(k, v)| f(k, v)) }
   }
-  fn find_in<'a>(slice: &'a [(String, LogValue)], key: &str) -> Option<&'a LogValue> {
-    slice.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().map(|i| &slice[i].1)
-  }
   pub fn get(&self, key: &str) -> Option<&LogValue> {
-    Self::find_in(&self.overlay, key).or_else(|| self.parent.as_deref().and_then(|p| Self::find_in(&p.entries, key))).or_else(|| self.span.as_deref().and_then(|s| s.get(key)))
+    [Some(self.overlay.as_slice()), self.parent.as_deref().map(|p| p.entries.as_slice())]
+      .into_iter()
+      .flatten()
+      .find_map(|s| s.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().map(|i| &s[i].1))
+      .or_else(|| self.span.as_deref().and_then(|s| s.get(key)))
   }
   #[inline]
   pub fn is_empty(&self) -> bool {
@@ -220,34 +161,29 @@ impl Bindings {
   }
   #[inline]
   pub fn len(&self) -> usize {
-    match self.len.load(Ordering::Relaxed) {
-      usize::MAX => self.compute_len(),
-      n => n,
-    }
-  }
-  #[cold]
-  fn compute_len(&self) -> usize {
-    let n = self.single_slice().map_or_else(|| self.iter().count(), |s| s.len());
-    self.len.store(n, Ordering::Relaxed);
-    n
+    self.single_slice().map_or_else(|| self.iter().count(), |s| s.len())
   }
   #[inline]
   pub fn iter(&self) -> BindingsIter<'_> {
     let (mut layers, mut count) = ([&[][..]; MAX_ITER_LAYERS], 0usize);
     if let Some(s) = self.span.as_deref() {
-      count = if s.parent.is_none() { (!s.entries.is_empty()).then(|| layers[0] = &s.entries).map_or(0, |()| 1) } else { s.collect_layers(&mut layers[..MAX_SPAN_CHAIN_DEPTH]) };
+      count = if let Some(e) = s.single_entries() { (!e.is_empty()).then(|| layers[0] = e).map_or(0, |()| 1) } else { s.collect_layers(&mut layers[..MAX_SPAN_CHAIN_DEPTH]) };
     }
-    for slice in [self.parent.as_deref().map(|p| p.entries.as_slice()), Some(self.overlay.as_slice())].into_iter().flatten().filter(|s| !s.is_empty()) {
-      layers[count] = slice;
-      count += 1;
-    }
-    BindingsIter { layers, count: count as u8 }
+    count +=
+      [self.parent.as_deref().map(|p| p.entries.as_slice()), Some(self.overlay.as_slice())].into_iter().flatten().filter(|s| !s.is_empty()).zip(&mut layers[count..]).map(|(s, dst)| *dst = s).count();
+    BindingsIter::from_layers(layers, count as u8)
   }
 }
 const MAX_ITER_LAYERS: usize = MAX_SPAN_CHAIN_DEPTH + 2;
 pub struct MergedLayersIter<'a, const N: usize> {
-  pub(crate) layers: [&'a [(String, LogValue)]; N],
-  pub(crate) count: u8,
+  layers: [&'a [(String, LogValue)]; N],
+  count: u8,
+}
+impl<'a, const N: usize> MergedLayersIter<'a, N> {
+  #[inline]
+  pub(crate) const fn from_layers(layers: [&'a [(String, LogValue)]; N], count: u8) -> Self {
+    Self { layers, count }
+  }
 }
 impl<'a, const N: usize> Iterator for MergedLayersIter<'a, N> {
   type Item = (&'a str, &'a LogValue);
@@ -267,38 +203,21 @@ impl<'a, const N: usize> Iterator for MergedLayersIter<'a, N> {
   }
 }
 pub type BindingsIter<'a> = MergedLayersIter<'a, MAX_ITER_LAYERS>;
-impl<'a> IntoIterator for &'a Bindings {
-  type Item = (&'a str, &'a LogValue);
-  type IntoIter = BindingsIter<'a>;
-  fn into_iter(self) -> Self::IntoIter {
-    self.iter()
-  }
+macro_rules! impl_bindings_traits {
+  ($($item:item)+) => { $($item)+ };
 }
-impl PartialEq for Bindings {
-  fn eq(&self, other: &Self) -> bool {
-    (self.is_empty() && other.is_empty())
-      || (self.len() == other.len()
-        && match (self.single_slice(), other.single_slice()) {
-          (Some(a), Some(b)) => std::ptr::eq(a, b) || a == b,
-          _ => self.iter().eq(other.iter()),
-        })
-  }
-}
-impl From<BTreeMap<String, LogValue>> for Bindings {
-  fn from(map: BTreeMap<String, LogValue>) -> Self {
-    Self::from_flat(map.into_iter().collect())
-  }
-}
-impl From<BindingsArc> for Bindings {
-  fn from(parent: BindingsArc) -> Self {
-    Self::from_parent(parent)
-  }
-}
-impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings {
-  fn from_iter<T: IntoIterator<Item = (K, LogValue)>>(iter: T) -> Self {
-    Self::from(iter.into_iter().map(|(k, v)| (k.into(), v)).collect::<BTreeMap<_, _>>())
-  }
-}
+impl_bindings_traits!(
+  impl<'a> IntoIterator for &'a Bindings { type Item = (&'a str, &'a LogValue); type IntoIter = BindingsIter<'a>; fn into_iter(self) -> Self::IntoIter { self.iter() } }
+  impl PartialEq for Bindings { fn eq(&self, other: &Self) -> bool { (self.is_empty() && other.is_empty()) || (self.len() == other.len() && match (self.single_slice(), other.single_slice()) { (Some(a), Some(b)) => std::ptr::eq(a, b) || a == b, _ => self.iter().eq(other.iter()) }) } }
+  impl From<BTreeMap<String, LogValue>> for Bindings { fn from(map: BTreeMap<String, LogValue>) -> Self { Self::from_flat(map.into_iter().collect()) } }
+  impl From<Arc<BTreeMap<String, LogValue>>> for Bindings { fn from(parent: Arc<BTreeMap<String, LogValue>>) -> Self { Self::from_parent(parent) } }
+  impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings { fn from_iter<T: IntoIterator<Item = (K, LogValue)>>(iter: T) -> Self { Self::from(iter.into_iter().map(|(k, v)| (k.into(), v)).collect::<BTreeMap<_, _>>()) } }
+  impl<'de> Deserialize<'de> for Bindings { fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { BTreeMap::<String, LogValue>::deserialize(d).map(Self::from) } }
+  fn ser_arc_str<S: serde::Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::Error> { ser.serialize_str(s) }
+  fn de_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Arc<str>, D::Error> { String::deserialize(de).map(Arc::from) }
+  fn ser_opt_arc_str<S: serde::Serializer>(s: &Option<Arc<str>>, ser: S) -> Result<S::Ok, S::Error> { s.as_deref().serialize(ser) }
+  fn de_opt_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Arc<str>>, D::Error> { Option::<String>::deserialize(de).map(|opt| opt.map(Arc::from)) }
+);
 impl Serialize for Bindings {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -307,23 +226,6 @@ impl Serialize for Bindings {
     self.try_for_each_entry(|k, v| map.serialize_entry(k, v))?;
     map.end()
   }
-}
-impl<'de> Deserialize<'de> for Bindings {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    BTreeMap::<String, LogValue>::deserialize(deserializer).map(Self::from)
-  }
-}
-fn ser_arc_str<S: serde::Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::Error> {
-  ser.serialize_str(s)
-}
-fn de_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Arc<str>, D::Error> {
-  String::deserialize(de).map(Arc::from)
-}
-fn ser_opt_arc_str<S: serde::Serializer>(s: &Option<Arc<str>>, ser: S) -> Result<S::Ok, S::Error> {
-  s.as_deref().serialize(ser)
-}
-fn de_opt_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Arc<str>>, D::Error> {
-  Option::<String>::deserialize(de).map(|opt| opt.map(Arc::from))
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -354,8 +256,7 @@ impl Message {
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
     let mut out = Vec::with_capacity(128);
-    crate::format::encode_message_postcard_into(&mut out, self).map_err(|()| postcard::Error::SerdeSerCustom)?;
-    Ok(out)
+    crate::format::encode_message_postcard_into(&mut out, self).map(|()| out).map_err(|()| postcard::Error::SerdeSerCustom)
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
     cordis_integrity::codec::decode_postcard_bounded(bytes)
