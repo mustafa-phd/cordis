@@ -21,35 +21,25 @@ consts! {
 tokio::task_local! {
   static IN_SSR_RENDER: bool;
 }
-methods! { fn in_ssr_render() -> bool => IN_SSR_RENDER.try_with(|&active| active).unwrap_or(false); }
-methods! { fn truncate_utf8(s: &str, max_bytes: usize) -> &str => if s.len() <= max_bytes { s } else { &s[..s.floor_char_boundary(max_bytes)] }; }
-fn escape_text_bounded(raw: &str, max_bytes: usize) -> String {
-  let escaped = escape_text(raw);
-  bail_if!(escaped.len() <= max_bytes, escaped.into_owned());
-  let mut out = String::with_capacity(max_bytes);
-  let mut buf = [0u8; 4];
-  for ch in raw.chars() {
-    let piece = escape_text(ch.encode_utf8(&mut buf));
-    when!(out.len().saturating_add(piece.len()) > max_bytes => break);
-    out.push_str(&piece);
-  }
-  out
-}
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum StoredSlotSource {
-  Text(Arc<str>),
-  Event(Arc<str>),
-}
-impl From<SlotProviderSource> for StoredSlotSource {
-  fn from(src: SlotProviderSource) -> Self {
-    match src {
-      SlotProviderSource::Text(s) => Self::Text(Arc::from(s)),
-      SlotProviderSource::Event(s) => Self::Event(Arc::from(s)),
+methods! {
+  fn in_ssr_render() -> bool => IN_SSR_RENDER.try_with(|&active| active).unwrap_or(false);
+  fn truncate_utf8(s: &str, max_bytes: usize) -> &str => if s.len() <= max_bytes { s } else { &s[..s.floor_char_boundary(max_bytes)] };
+  fn escape_text_bounded(raw: &str, max_bytes: usize) -> String => {
+    let escaped = escape_text(raw);
+    bail_if!(escaped.len() <= max_bytes, escaped.into_owned());
+    let (mut out, mut buf) = (String::with_capacity(max_bytes), [0u8; 4]);
+    for ch in raw.chars() {
+      let piece = escape_text(ch.encode_utf8(&mut buf));
+      when!(out.len().saturating_add(piece.len()) > max_bytes => break);
+      out.push_str(&piece);
     }
-  }
+    out
+  };
 }
-def_struct! { struct HeadHookEntry { priority: i32, event_name: Arc<str>, handle_slot: Option<WasmPluginHandleSlot>, trusted: bool, } }
-def_struct! { struct SlotProviderEntry { priority: i32, slot_name: Arc<str>, source: StoredSlotSource, handle_slot: Option<WasmPluginHandleSlot>, } }
+def_enum! { #[derive(Clone, PartialEq, Eq, Hash)] enum StoredSlotSource { Text(Arc<str>), Event(Arc<str>), } }
+impl From<SlotProviderSource> for StoredSlotSource {
+  methods! { fn from(src: SlotProviderSource) -> Self => match src { SlotProviderSource::Text(s) => Self::Text(Arc::from(s)), SlotProviderSource::Event(s) => Self::Event(Arc::from(s)) }; }
+}
 pub const DEFAULT_HEAD_HOOK_CONCURRENCY: usize = 16;
 type HeadHookSnap = (Arc<str>, WasmPluginHandleSlot, bool);
 type SlotProviderSnap = (StoredSlotSource, Option<WasmPluginHandleSlot>);
@@ -58,140 +48,107 @@ type SlotSnapshotMap = HashMap<Arc<str>, Arc<[SlotProviderSnap]>>;
 type HeadHookDedupKey = (Option<u64>, i32, Arc<str>);
 type SlotProviderDedupKey = (Option<u64>, i32, Arc<str>, StoredSlotSource);
 def_struct! {
+  struct HeadHookEntry { priority: i32, event_name: Arc<str>, handle_slot: Option<WasmPluginHandleSlot>, trusted: bool, }
+  struct SlotProviderEntry { priority: i32, slot_name: Arc<str>, source: StoredSlotSource, handle_slot: Option<WasmPluginHandleSlot>, }
   struct SsrInner {
     head_hooks: super::OwnedBridgeTable<HeadHookEntry>, head_hook_dedup: HashMap<HeadHookDedupKey, u64>, head_order: BTreeSet<(i32, u64)>,
     slot_providers: super::OwnedBridgeTable<SlotProviderEntry>, slot_provider_dedup: HashMap<SlotProviderDedupKey, u64>, slots_by_name: HashMap<Arc<str>, BTreeSet<(i32, u64)>>,
     max_global_head_hooks: usize, max_global_slot_providers: usize, head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>,
     head_hook_count: Arc<AtomicUsize>, slot_provider_count: Arc<AtomicUsize>,
   }
-}
-impl SsrInner {
-  fn new(
-    head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>, head_hook_count: Arc<AtomicUsize>, slot_provider_count: Arc<AtomicUsize>,
-  ) -> Self {
-    Self {
-      head_hooks: super::OwnedBridgeTable::default(),
-      head_hook_dedup: HashMap::new(),
-      head_order: BTreeSet::new(),
-      slot_providers: super::OwnedBridgeTable::default(),
-      slot_provider_dedup: HashMap::new(),
-      slots_by_name: HashMap::new(),
-      max_global_head_hooks: MAX_GLOBAL_HEAD_HOOKS,
-      max_global_slot_providers: MAX_GLOBAL_SLOT_PROVIDERS,
-      head_snapshot,
-      head_dirty,
-      slots_snapshot,
-      head_hook_count,
-      slot_provider_count,
-    }
-  }
-  fn publish_head_snapshot(&self) -> HeadSnapshot {
-    let head_hooks: HeadSnapshot = self
-      .head_order
-      .iter()
-      .filter_map(|&(_, id)| {
-        let h = self.head_hooks.get(id)?;
-        h.handle_slot.clone().map(|s| (Arc::clone(&h.event_name), s, h.trusted))
-      })
-      .collect();
-    *write(&self.head_snapshot) = Arc::clone(&head_hooks);
-    self.head_dirty.store(false, Ordering::Release);
-    head_hooks
-  }
-  fn update_slot_snapshot(&self, slot_name: &Arc<str>) {
-    let mut snap = write(&self.slots_snapshot);
-    if let Some(order) = self.slots_by_name.get(slot_name) {
-      let providers: Arc<[SlotProviderSnap]> = order
-        .iter()
-        .filter_map(|&(_, id)| {
-          let p = self.slot_providers.get(id)?;
-          Some((p.source.clone(), p.handle_slot.clone()))
-        })
-        .collect();
-      snap.insert(Arc::clone(slot_name), providers);
-    } else {
-      snap.remove(slot_name);
-    }
-  }
-  fn insert_head_hook(&mut self, id: u64, owner: Option<u64>, entry: HeadHookEntry) {
-    self.head_hook_dedup.entry((owner, entry.priority, Arc::clone(&entry.event_name))).or_insert(id);
-    self.head_order.insert((entry.priority, id));
-    self.head_hooks.insert(id, owner, entry);
-    self.head_hook_count.store(self.head_hooks.len(), Ordering::Release);
-    self.head_dirty.store(true, Ordering::Release);
-  }
-  fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> {
-    let entry = self.head_hooks.remove(id)?;
-    let key = (entry.owner, entry.value.priority, Arc::clone(&entry.value.event_name));
-    when!(self.head_hook_dedup.get(&key) == Some(&id) => self.head_hook_dedup.remove(&key));
-    self.head_order.remove(&(entry.value.priority, id));
-    self.head_hook_count.store(self.head_hooks.len(), Ordering::Release);
-    self.head_dirty.store(true, Ordering::Release);
-    Some(entry)
-  }
-  fn insert_slot_provider(&mut self, id: u64, owner: Option<u64>, entry: SlotProviderEntry) {
-    let slot_name = Arc::clone(&entry.slot_name);
-    self.slot_provider_dedup.entry((owner, entry.priority, Arc::clone(&slot_name), entry.source.clone())).or_insert(id);
-    self.slots_by_name.entry(Arc::clone(&slot_name)).or_default().insert((entry.priority, id));
-    self.slot_providers.insert(id, owner, entry);
-    self.slot_provider_count.store(self.slot_providers.len(), Ordering::Release);
-    self.update_slot_snapshot(&slot_name);
-  }
-  fn remove_slot_provider(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<SlotProviderEntry>> {
-    let entry = self.slot_providers.remove(id)?;
-    let key = (entry.owner, entry.value.priority, Arc::clone(&entry.value.slot_name), entry.value.source.clone());
-    when!(self.slot_provider_dedup.get(&key) == Some(&id) => self.slot_provider_dedup.remove(&key));
-    if let Some(set) = self.slots_by_name.get_mut(&entry.value.slot_name) {
-      set.remove(&(entry.value.priority, id));
-      when!(set.is_empty() => self.slots_by_name.remove(&entry.value.slot_name));
-    }
-    self.slot_provider_count.store(self.slot_providers.len(), Ordering::Release);
-    self.update_slot_snapshot(&entry.value.slot_name);
-    Some(entry)
-  }
-}
-def_struct! {
   #[derive(Clone)] pub struct SsrBridge {
     inner: Arc<Mutex<SsrInner>>, head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>, max_rendered_slot_bytes: Arc<AtomicUsize>,
     head_hook_concurrency: Arc<AtomicUsize>, next_id: Arc<AtomicU64>, head_hook_count: Arc<AtomicUsize>, slot_provider_count: Arc<AtomicUsize>,
   }
 }
+impl SsrInner {
+  methods! {
+    fn new(head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>, head_hook_count: Arc<AtomicUsize>, slot_provider_count: Arc<AtomicUsize>) -> Self => Self {
+      head_hooks: super::OwnedBridgeTable::default(), head_hook_dedup: HashMap::new(), head_order: BTreeSet::new(), slot_providers: super::OwnedBridgeTable::default(),
+      slot_provider_dedup: HashMap::new(), slots_by_name: HashMap::new(), max_global_head_hooks: MAX_GLOBAL_HEAD_HOOKS, max_global_slot_providers: MAX_GLOBAL_SLOT_PROVIDERS,
+      head_snapshot, head_dirty, slots_snapshot, head_hook_count, slot_provider_count,
+    };
+    fn publish_head_snapshot(&self) -> HeadSnapshot => {
+      let head_hooks: HeadSnapshot = self.head_order.iter().filter_map(|&(_, id)| { let h = self.head_hooks.get(id)?; h.handle_slot.clone().map(|s| (Arc::clone(&h.event_name), s, h.trusted)) }).collect();
+      *write(&self.head_snapshot) = Arc::clone(&head_hooks);
+      self.head_dirty.store(false, Ordering::Release);
+      head_hooks
+    };
+    fn update_slot_snapshot(&self, slot_name: &Arc<str>) => {
+      let mut snap = write(&self.slots_snapshot);
+      if let Some(order) = self.slots_by_name.get(slot_name) {
+        let providers: Arc<[SlotProviderSnap]> = order.iter().filter_map(|&(_, id)| self.slot_providers.get(id).map(|p| (p.source.clone(), p.handle_slot.clone()))).collect();
+        snap.insert(Arc::clone(slot_name), providers);
+      } else {
+        snap.remove(slot_name);
+      }
+    };
+    fn insert_head_hook(&mut self, id: u64, owner: Option<u64>, entry: HeadHookEntry) => {
+      self.head_hook_dedup.entry((owner, entry.priority, Arc::clone(&entry.event_name))).or_insert(id);
+      self.head_order.insert((entry.priority, id));
+      self.head_hooks.insert(id, owner, entry);
+      self.head_hook_count.store(self.head_hooks.len(), Ordering::Release);
+      self.head_dirty.store(true, Ordering::Release);
+    };
+    fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> => {
+      let entry = self.head_hooks.remove(id)?;
+      let key = (entry.owner, entry.value.priority, Arc::clone(&entry.value.event_name));
+      when!(self.head_hook_dedup.get(&key) == Some(&id) => self.head_hook_dedup.remove(&key));
+      self.head_order.remove(&(entry.value.priority, id));
+      self.head_hook_count.store(self.head_hooks.len(), Ordering::Release);
+      self.head_dirty.store(true, Ordering::Release);
+      Some(entry)
+    };
+    fn insert_slot_provider(&mut self, id: u64, owner: Option<u64>, entry: SlotProviderEntry) => {
+      let slot_name = Arc::clone(&entry.slot_name);
+      self.slot_provider_dedup.entry((owner, entry.priority, Arc::clone(&slot_name), entry.source.clone())).or_insert(id);
+      self.slots_by_name.entry(Arc::clone(&slot_name)).or_default().insert((entry.priority, id));
+      self.slot_providers.insert(id, owner, entry);
+      self.slot_provider_count.store(self.slot_providers.len(), Ordering::Release);
+      self.update_slot_snapshot(&slot_name);
+    };
+    fn remove_slot_provider(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<SlotProviderEntry>> => {
+      let entry = self.slot_providers.remove(id)?;
+      let key = (entry.owner, entry.value.priority, Arc::clone(&entry.value.slot_name), entry.value.source.clone());
+      when!(self.slot_provider_dedup.get(&key) == Some(&id) => self.slot_provider_dedup.remove(&key));
+      if let Some(set) = self.slots_by_name.get_mut(&entry.value.slot_name) {
+        set.remove(&(entry.value.priority, id));
+        when!(set.is_empty() => self.slots_by_name.remove(&entry.value.slot_name));
+      }
+      self.slot_provider_count.store(self.slot_providers.len(), Ordering::Release);
+      self.update_slot_snapshot(&entry.value.slot_name);
+      Some(entry)
+    };
+  }
+}
 impl_default!(SsrBridge => Self::new());
 impl SsrBridge {
-  pub fn new() -> Self {
-    let head_snapshot: Arc<RwLock<HeadSnapshot>> = Arc::new(RwLock::new(Arc::from([])));
-    let head_dirty = Arc::new(AtomicBool::new(false));
-    let slots_snapshot: Arc<RwLock<SlotSnapshotMap>> = Arc::new(RwLock::new(HashMap::new()));
-    let head_hook_count = Arc::new(AtomicUsize::new(0));
-    let slot_provider_count = Arc::new(AtomicUsize::new(0));
-    Self {
-      inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&head_snapshot), Arc::clone(&head_dirty), Arc::clone(&slots_snapshot), Arc::clone(&head_hook_count), Arc::clone(&slot_provider_count)))),
-      head_snapshot,
-      head_dirty,
-      slots_snapshot,
-      max_rendered_slot_bytes: Arc::new(AtomicUsize::new(MAX_RENDERED_SLOT_BYTES)),
-      head_hook_concurrency: Arc::new(AtomicUsize::new(DEFAULT_HEAD_HOOK_CONCURRENCY)),
-      next_id: Arc::new(AtomicU64::new(1)),
-      head_hook_count,
-      slot_provider_count,
-    }
-  }
-  fn load_head_snapshot(&self) -> HeadSnapshot {
-    bail_if!(!self.head_dirty.load(Ordering::Acquire), Arc::clone(&read(&self.head_snapshot)));
-    let g = lock(&self.inner);
-    if self.head_dirty.load(Ordering::Acquire) { g.publish_head_snapshot() } else { Arc::clone(&read(&self.head_snapshot)) }
-  }
-  methods! { pub fn with_max_global_head_hooks(self, max: usize) -> Self => { lock(&self.inner).max_global_head_hooks = max; self }; }
-  methods! { pub fn with_max_global_slot_providers(self, max: usize) -> Self => { lock(&self.inner).max_global_slot_providers = max; self }; }
-  methods! { pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self => { self.max_rendered_slot_bytes.store(max, Ordering::Release); self }; }
-  methods! { pub fn with_head_hook_concurrency(self, concurrency: usize) -> Self => { self.head_hook_concurrency.store(concurrency.max(1), Ordering::Release); self }; }
   methods! {
+    pub fn new() -> Self => {
+      let (head_snapshot, head_dirty, slots_snapshot, head_hook_count, slot_provider_count) = (
+        Arc::new(RwLock::new(Arc::from([]))), Arc::new(AtomicBool::new(false)), Arc::new(RwLock::new(HashMap::new())), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)),
+      );
+      Self {
+        inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&head_snapshot), Arc::clone(&head_dirty), Arc::clone(&slots_snapshot), Arc::clone(&head_hook_count), Arc::clone(&slot_provider_count)))),
+        head_snapshot, head_dirty, slots_snapshot, max_rendered_slot_bytes: Arc::new(AtomicUsize::new(MAX_RENDERED_SLOT_BYTES)),
+        head_hook_concurrency: Arc::new(AtomicUsize::new(DEFAULT_HEAD_HOOK_CONCURRENCY)), next_id: Arc::new(AtomicU64::new(1)), head_hook_count, slot_provider_count,
+      }
+    };
+    fn load_head_snapshot(&self) -> HeadSnapshot => {
+      bail_if!(!self.head_dirty.load(Ordering::Acquire), Arc::clone(&read(&self.head_snapshot)));
+      let g = lock(&self.inner);
+      if self.head_dirty.load(Ordering::Acquire) { g.publish_head_snapshot() } else { Arc::clone(&read(&self.head_snapshot)) }
+    };
+    pub fn with_max_global_head_hooks(self, max: usize) -> Self => { lock(&self.inner).max_global_head_hooks = max; self };
+    pub fn with_max_global_slot_providers(self, max: usize) -> Self => { lock(&self.inner).max_global_slot_providers = max; self };
+    pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self => { self.max_rendered_slot_bytes.store(max, Ordering::Release); self };
+    pub fn with_head_hook_concurrency(self, concurrency: usize) -> Self => { self.head_hook_concurrency.store(concurrency.max(1), Ordering::Release); self };
     pub fn head_hook_count(&self) -> usize => self.head_hook_count.load(Ordering::Acquire);
     pub fn slot_provider_count(&self) -> usize => self.slot_provider_count.load(Ordering::Acquire);
     pub fn has_slot_provider(&self, slot_name: &str) -> bool => read(&self.slots_snapshot).get(slot_name).is_some_and(|providers| !providers.is_empty());
+    pub fn to_ssr_head_element(el: &SsrHeadElement) -> cordis_ssr::HeadElement => el.clone();
+    pub fn render_head_elements(elements: &[SsrHeadElement]) -> String => cordis_ssr::render_head_elements(elements);
   }
-  methods! { pub fn to_ssr_head_element(el: &SsrHeadElement) -> cordis_ssr::HeadElement => el.clone(); }
-  methods! { pub fn render_head_elements(elements: &[SsrHeadElement]) -> String => cordis_ssr::render_head_elements(elements); }
   pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
     use futures_util::StreamExt as _;
     bail_if!(in_ssr_render(), Vec::new());
@@ -285,14 +242,13 @@ fn register_ssr_entry<T: 'static, Resp: serde::Serialize>(
   Ok(encoded)
 }
 #[cfg(feature = "bridge-template")]
-fn redact_props_decode_err(err: cordis_integrity::codec::PostcardDecodeError) -> &'static str {
-  use cordis_integrity::codec::PostcardDecodeError;
-  match err {
-    PostcardDecodeError::Postcard(_) => "template props decode error",
-    PostcardDecodeError::TrailingBytes { .. } => "template props trailing bytes rejected",
-    PostcardDecodeError::PayloadTooLarge { .. } => "template props payload too large",
-    PostcardDecodeError::DepthExceeded { .. } => "template props nesting depth exceeded",
-  }
+methods! {
+  fn redact_props_decode_err(err: cordis_integrity::codec::PostcardDecodeError) -> &'static str => match err {
+    cordis_integrity::codec::PostcardDecodeError::Postcard(_) => "template props decode error",
+    cordis_integrity::codec::PostcardDecodeError::TrailingBytes { .. } => "template props trailing bytes rejected",
+    cordis_integrity::codec::PostcardDecodeError::PayloadTooLarge { .. } => "template props payload too large",
+    cordis_integrity::codec::PostcardDecodeError::DepthExceeded { .. } => "template props nesting depth exceeded",
+  };
 }
 pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
   WasmRpcService::new_with_context(SERVICE_SSR, move |caller, method, payload| {

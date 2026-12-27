@@ -14,39 +14,23 @@ consts! {
   pub const WASM_SIGNATURE_ENVELOPE_VERSION: u16 = 1; pub const WASM_SIGNATURE_CONTEXT: &[u8] = b"cordis:wasm:plugin:v1"; pub const WASM_SIGNATURE_SIDECAR_EXT: &str = "sig";
   const SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:sig-envelope:v1\0"; const MANIFEST_DIGEST_DOMAIN: &[u8] = b"cordis:wasm:manifest-digest:v1\0";
 }
-fn sig_err(e: impl std::fmt::Display) -> WasmHostError {
-  WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum WasmTrustPolicy {
-  #[default]
-  Strict,
-  AllowUnsigned,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VerifiedWasmArtifact {
-  pub digest: Blake3Hash,
-  pub signer_key_id: Option<Blake3Hash>,
-}
-/// Verified WASM artifact bundle produced by [`verify_confined_wasm_artifact`].
-#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-#[derive(Debug, Clone)]
-pub struct VerifiedWasmBundle {
-  pub wasm_path: PathBuf,
-  pub wasm_bytes: Vec<u8>,
-  pub digest: Blake3Hash,
-  pub signer_key_id: Blake3Hash,
-  pub envelope: WasmSignedEnvelope,
-  pub manifest_path: Option<PathBuf>,
-  pub manifest: Option<WasmPluginManifest>,
-  pub manifest_digest: Option<Blake3Hash>,
-}
+methods! { fn sig_err(e: impl std::fmt::Display) -> WasmHostError => WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() }; }
+def_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)] pub enum WasmTrustPolicy { #[default] Strict, AllowUnsigned, } }
 def_struct! {
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct VerifiedWasmArtifact { pub digest: Blake3Hash, pub signer_key_id: Option<Blake3Hash>, }
   /// Unified signed envelope body binding the WASM artifact BLAKE3 digest, optional plugin name,
   /// optional canonical manifest digest, and optional `[not_before, expires_at]` UNIX-second validity window.
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(deny_unknown_fields)] pub struct WasmArtifactSignatureBody {
     pub artifact_digest: Blake3Hash, pub plugin_name: Option<String>, pub manifest_digest: Option<Blake3Hash>, #[serde(default)] pub not_before: Option<u64>,
     #[serde(default)] pub expires_at: Option<u64>,
+  }
+}
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+def_struct! {
+  /// Verified WASM artifact bundle produced by [`verify_confined_wasm_artifact`].
+  #[derive(Debug, Clone)] pub struct VerifiedWasmBundle {
+    pub wasm_path: PathBuf, pub wasm_bytes: Vec<u8>, pub digest: Blake3Hash, pub signer_key_id: Blake3Hash, pub envelope: WasmSignedEnvelope,
+    pub manifest_path: Option<PathBuf>, pub manifest: Option<WasmPluginManifest>, pub manifest_digest: Option<Blake3Hash>,
   }
 }
 pub type WasmSignedEnvelope = SignedEnvelope<WasmArtifactSignatureBody>;
@@ -72,16 +56,13 @@ impl<'a> CanonicalConfigValue<'a> {
       ConfigValue::Null => Self::Null,
       ConfigValue::Bool(b) => Self::Bool(*b),
       ConfigValue::Int(i) => Self::Int(*i),
-      ConfigValue::Float(f) => {
-        let bits = if *f == 0.0 {
-          0.0f64.to_bits()
-        } else if f.is_nan() {
-          f64::NAN.to_bits()
-        } else {
-          f.to_bits()
-        };
-        Self::Float(bits)
-      }
+      ConfigValue::Float(f) => Self::Float(if *f == 0.0 {
+        0.0f64.to_bits()
+      } else if f.is_nan() {
+        f64::NAN.to_bits()
+      } else {
+        f.to_bits()
+      }),
       ConfigValue::String(s) => Self::String(s),
       ConfigValue::Array(items) => Self::Array(items.iter().map(Self::from_value).collect()),
       ConfigValue::Object(obj) => Self::Object(obj.iter().map(|(k, v)| (k.as_str(), Self::from_value(v))).collect()),
@@ -142,89 +123,27 @@ pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
   };
   hash_canonical_postcard(MANIFEST_DIGEST_DOMAIN, &canonical)
 }
-pub fn wasm_envelope_signing_payload(v: u16, key_id: &Blake3Hash, body: &WasmArtifactSignatureBody) -> Blake3Hash {
-  hash_canonical_postcard(
+methods! {
+  pub fn wasm_envelope_signing_payload(v: u16, key_id: &Blake3Hash, body: &WasmArtifactSignatureBody) -> Blake3Hash => hash_canonical_postcard(
     SIGNING_PAYLOAD_DOMAIN,
     &(v, key_id.as_bytes(), body.artifact_digest.as_bytes(), body.plugin_name.as_deref(), body.manifest_digest.as_ref().map(Blake3Hash::as_bytes), body.not_before, body.expires_at),
-  )
-}
-fn validate_validity_window(not_before: Option<u64>, expires_at: Option<u64>) -> Result<(), WasmHostError> {
-  if let (Some(nb), Some(exp)) = (not_before, expires_at)
-    && nb > exp
-  {
-    return Err(sig_err(format!("inverted signature validity window: not_before ({nb}) > expires_at ({exp})")));
-  }
-  Ok(())
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
-  let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before: None, expires_at: None };
-  SignedEnvelope::sign_with(sk, WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, false).map_err(sig_err)
-}
-methods! { pub fn encode_wasm_envelope(env: &WasmSignedEnvelope) -> Result<Vec<u8>, WasmHostError> => env.to_postcard().map_err(sig_err); }
-pub fn decode_wasm_envelope(bytes: &[u8]) -> Result<WasmSignedEnvelope, WasmHostError> {
-  let env = WasmSignedEnvelope::from_postcard(bytes, WASM_SIGNATURE_ENVELOPE_VERSION, "signature envelope").map_err(sig_err)?;
-  validate_validity_window(env.body.not_before, env.body.expires_at)?;
-  Ok(env)
-}
-methods! { pub fn wasm_signature_sidecar_path(wasm_path: &Path) -> PathBuf => sidecar_path_for(wasm_path, WASM_SIGNATURE_SIDECAR_EXT); }
-pub fn verify_wasm_envelope(
-  store: &TrustStore, wasm: &[u8], env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
-) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?)
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub fn verify_wasm_envelope_with_digest(
-  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
-) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?)
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) type VerifiedSigCacheKey = (Blake3Hash, Blake3Hash, Blake3Hash);
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn verified_sig_cache_key(env: &WasmSignedEnvelope) -> VerifiedSigCacheKey {
-  (env.key_id, wasm_envelope_signing_payload(env.version, &env.key_id, &env.body), blake3_hash(env.signature.as_bytes()))
-}
-#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-fn verify_wasm_envelope_with_precomputed_digest(
-  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
-) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_precomputed_digest_at(
-    store,
-    actual,
-    env,
-    expected_name,
-    expected_manifest_name,
-    expected_manifest_digest,
-    cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?,
-    None,
-  )
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn verify_wasm_envelope_cached_with_precomputed_digest(
-  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
-  sig_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>,
-) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_precomputed_digest_at(
-    store,
-    actual,
-    env,
-    expected_name,
-    expected_manifest_name,
-    expected_manifest_digest,
-    cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?,
-    Some(sig_cache),
-  )
-}
-pub fn verify_wasm_envelope_with_digest_at(
-  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64,
-) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  let expected_manifest_digest = expected_manifest.map(manifest_canonical_digest);
-  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest.map(|m| m.name.as_str()), expected_manifest_digest, now_unix_secs, None)
-}
-fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError {
-  match err {
+  );
+  fn validate_validity_window(not_before: Option<u64>, expires_at: Option<u64>) -> Result<(), WasmHostError> => {
+    if let (Some(nb), Some(exp)) = (not_before, expires_at) && nb > exp {
+      return Err(sig_err(format!("inverted signature validity window: not_before ({nb}) > expires_at ({exp})")));
+    }
+    Ok(())
+  };
+  pub fn encode_wasm_envelope(env: &WasmSignedEnvelope) -> Result<Vec<u8>, WasmHostError> => env.to_postcard().map_err(sig_err);
+  pub fn decode_wasm_envelope(bytes: &[u8]) -> Result<WasmSignedEnvelope, WasmHostError> => {
+    let env = WasmSignedEnvelope::from_postcard(bytes, WASM_SIGNATURE_ENVELOPE_VERSION, "signature envelope").map_err(sig_err)?;
+    validate_validity_window(env.body.not_before, env.body.expires_at)?;
+    Ok(env)
+  };
+  pub fn wasm_signature_sidecar_path(wasm_path: &Path) -> PathBuf => sidecar_path_for(wasm_path, WASM_SIGNATURE_SIDECAR_EXT);
+  pub fn verify_wasm_envelope(store: &TrustStore, wasm: &[u8], env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>) -> Result<VerifiedWasmArtifact, WasmHostError> => verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?);
+  pub fn verify_wasm_envelope_with_digest_at(store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64) -> Result<VerifiedWasmArtifact, WasmHostError> => verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest.map(|m| m.name.as_str()), expected_manifest.map(manifest_canonical_digest), now_unix_secs, None);
+  fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError => match err {
     IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
     IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
     IntegrityError::UnauthorizedRole { key_id, required, actual } => WasmHostError::UnauthorizedKeyRole { key_id, required, actual },
@@ -232,27 +151,38 @@ fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError
     IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
     IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id },
     other => sig_err(other),
-  }
-}
-fn check_validity_window_at(key_id: Blake3Hash, not_before: Option<u64>, expires_at: Option<u64>, now_unix_secs: u64) -> Result<(), WasmHostError> {
-  if let Some(nb) = not_before
-    && now_unix_secs < nb
-  {
-    return Err(WasmHostError::SignatureNotYetValid { key_id, not_before: nb, now: now_unix_secs });
-  }
-  if let Some(exp) = expires_at
-    && now_unix_secs > exp
-  {
-    return Err(WasmHostError::SignatureExpired { key_id, expires_at: exp, now: now_unix_secs });
-  }
-  Ok(())
+  };
+  fn check_validity_window_at(key_id: Blake3Hash, not_before: Option<u64>, expires_at: Option<u64>, now_unix_secs: u64) -> Result<(), WasmHostError> => {
+    if let Some(nb) = not_before && now_unix_secs < nb { return Err(WasmHostError::SignatureNotYetValid { key_id, not_before: nb, now: now_unix_secs }); }
+    if let Some(exp) = expires_at && now_unix_secs > exp { return Err(WasmHostError::SignatureExpired { key_id, expires_at: exp, now: now_unix_secs }); }
+    Ok(())
+  };
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, (not_before, expires_at): (Option<u64>, Option<u64>)) -> Result<(), WasmHostError> {
-  let now_unix_secs = cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?;
-  validate_validity_window(not_before, expires_at)?;
-  store.resolve_key_for_role_at(&key_id, KeyRoles::WASM_PLUGIN, now_unix_secs).map_err(|err| map_trust_store_err(err, key_id))?;
-  check_validity_window_at(key_id, not_before, expires_at, now_unix_secs)
+pub(crate) type VerifiedSigCacheKey = (Blake3Hash, Blake3Hash, Blake3Hash);
+#[cfg(not(target_arch = "wasm32"))]
+methods! {
+  pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> => SignedEnvelope::sign_with(sk, WASM_SIGNATURE_ENVELOPE_VERSION, WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before: None, expires_at: None }, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, false).map_err(sig_err);
+  pub fn verify_wasm_envelope_with_digest(store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>) -> Result<VerifiedWasmArtifact, WasmHostError> => verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?);
+  #[inline] pub(crate) fn verified_sig_cache_key(env: &WasmSignedEnvelope) -> VerifiedSigCacheKey => (env.key_id, wasm_envelope_signing_payload(env.version, &env.key_id, &env.body), blake3_hash(env.signature.as_bytes()));
+  pub(crate) fn verify_wasm_envelope_cached_with_precomputed_digest(store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>, sig_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>) -> Result<VerifiedWasmArtifact, WasmHostError> => verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?, Some(sig_cache));
+  pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, window: (Option<u64>, Option<u64>)) -> Result<(), WasmHostError> => {
+    let (not_before, expires_at) = window;
+    let now_unix_secs = cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?;
+    validate_validity_window(not_before, expires_at)?;
+    store.resolve_key_for_role_at(&key_id, KeyRoles::WASM_PLUGIN, now_unix_secs).map_err(|err| map_trust_store_err(err, key_id))?;
+    check_validity_window_at(key_id, not_before, expires_at, now_unix_secs)
+  };
+  pub(crate) fn reject_unbound_policy_overrides(manifest: Option<&WasmPluginManifest>, env: &WasmSignedEnvelope, plugin_name: &str) -> Result<(), WasmHostError> => {
+    bail_if!(manifest.is_some_and(WasmPluginManifest::has_policy_overrides) && env.body.manifest_digest.is_none(), Err(WasmHostError::UnsignedPluginRejected { plugin_name: plugin_name.to_owned() }));
+    Ok(())
+  };
+  fn has_ext_ci(name: &str, exts: &[&str]) -> bool => exts.iter().any(|ext| name.len() >= ext.len() && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes()));
+  fn trust_path_io_err(path: &Path, msg: impl std::fmt::Display) -> IntegrityError => IntegrityError::Io { path: path.display().to_string(), message: msg.to_string() };
+}
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+methods! {
+  fn verify_wasm_envelope_with_precomputed_digest(store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>) -> Result<VerifiedWasmArtifact, WasmHostError> => verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)?, None);
 }
 #[allow(clippy::too_many_arguments)]
 fn verify_wasm_envelope_with_precomputed_digest_at(
@@ -303,11 +233,6 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   }
   Ok(VerifiedWasmArtifact { digest: actual, signer_key_id: Some(env.key_id) })
 }
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn reject_unbound_policy_overrides(manifest: Option<&WasmPluginManifest>, env: &WasmSignedEnvelope, plugin_name: &str) -> Result<(), WasmHostError> {
-  bail_if!(manifest.is_some_and(WasmPluginManifest::has_policy_overrides) && env.body.manifest_digest.is_none(), Err(WasmHostError::UnsignedPluginRejected { plugin_name: plugin_name.to_owned() }));
-  Ok(())
-}
 /// Reads a WASM artifact and its sidecars under optional `CapDir` confinement and verifies its
 /// ML-DSA-65 signature against `trust_store`.
 ///
@@ -354,14 +279,6 @@ pub fn verify_confined_wasm_artifact(
     manifest,
     manifest_digest,
   })
-}
-#[cfg(not(target_arch = "wasm32"))]
-fn has_ext_ci(name: &str, exts: &[&str]) -> bool {
-  exts.iter().any(|ext| name.len() >= ext.len() && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes()))
-}
-#[cfg(not(target_arch = "wasm32"))]
-fn trust_path_io_err(path: &Path, msg: impl std::fmt::Display) -> IntegrityError {
-  IntegrityError::Io { path: path.display().to_string(), message: msg.to_string() }
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn read_bounded_trust_file(file: std::fs::File, err_path: impl Fn() -> PathBuf, max: usize, buf: &mut Vec<u8>) -> Result<(), IntegrityError> {

@@ -18,19 +18,15 @@ wasmtime::component::bindgen!({
   },
   imports: { default: trappable },
 });
-pub struct WasiKvBucket {
-  store_name: String,
-  _reservation: HostHeapReservation,
-}
-def_struct! { pub struct WasiKvCas { store_name: String, key: String, expected_version: Option<u64>, current_value: Option<Arc<[u8]>>, _reservation: HostHeapReservation, } }
-#[derive(Default)]
-pub(super) struct WasiCloudResourceTracker {
-  live_handles: usize,
+def_struct! {
+  pub struct WasiKvBucket { store_name: String, _reservation: HostHeapReservation, }
+  pub struct WasiKvCas { store_name: String, key: String, expected_version: Option<u64>, current_value: Option<Arc<[u8]>>, _reservation: HostHeapReservation, }
+  #[derive(Default)] pub(super) struct WasiCloudResourceTracker { live_handles: usize, }
 }
 impl WasiCloudResourceTracker {
-  #[inline]
-  pub(super) fn live_handles(&self) -> usize {
-    self.live_handles
+  methods! {
+    #[inline] pub(super) fn live_handles(&self) -> usize => self.live_handles;
+    #[inline] fn dec(&mut self) => self.live_handles = self.live_handles.saturating_sub(1);
   }
   fn push<T: 'static + Send>(&mut self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
@@ -39,31 +35,15 @@ impl WasiCloudResourceTracker {
   }
   fn drop_rep<T: 'static + Send>(&mut self, table: &mut ResourceTable, rep: u32) -> wasmtime::Result<()> {
     let _ = table.delete(Resource::<T>::new_own(rep))?;
-    self.live_handles = self.live_handles.saturating_sub(1);
+    self.dec();
     Ok(())
   }
-  #[inline]
-  fn dec(&mut self) {
-    self.live_handles = self.live_handles.saturating_sub(1);
-  }
 }
-def_enum! { enum KvErr { NoSuchStore, AccessDenied, Other(String), } }
-def_enum! { enum CasOutcome { Swapped, Failed(Resource<WasiKvCas>), StoreError(KvErr), } }
-fn check_payload_len(state: &WasmStoreState, kind: &str, len: usize) -> Result<(), String> {
-  let max = state.caller_context.max_payload_bytes();
-  if len > max { Err(format!("{kind} ({len} bytes) exceeds maximum allowed ({max} bytes)")) } else { Ok(()) }
+def_enum! {
+  enum KvErr { NoSuchStore, AccessDenied, Other(String), }
+  enum CasOutcome { Swapped, Failed(Resource<WasiKvCas>), StoreError(KvErr), }
 }
-methods! { fn check_kv_len(state: &WasmStoreState, kind: &str, len: usize) -> Result<(), KvErr> => check_payload_len(state, kind, len).map_err(KvErr::Other); }
-fn add_bounded_payload(total: &mut usize, add: usize, max: usize, kind: &str) -> Result<(), String> {
-  let next = total.checked_add(add).ok_or_else(|| format!("{kind} exceeds maximum allowed ({max} bytes)"))?;
-  bail_if!(next > max, Err(format!("{kind} ({next} bytes) exceeds maximum allowed ({max} bytes)")));
-  *total = next;
-  Ok(())
-}
-fn add_bounded_pair_payload(total: &mut usize, a: usize, b: usize, max: usize, kind: &str) -> Result<(), String> {
-  let pair = a.checked_add(b).ok_or_else(|| format!("{kind} exceeds maximum allowed ({max} bytes)"))?;
-  add_bounded_payload(total, pair, max, kind)
-}
+type KvKeyPage = (Vec<String>, Option<String>);
 macro_rules! try_kv {
   ($e:expr) => {
     match $e {
@@ -72,39 +52,112 @@ macro_rules! try_kv {
     }
   };
 }
-fn push_cas_resource(state: &mut WasmStoreState, store_name: String, key: String, kv: &KvStore) -> Result<Resource<WasiKvCas>, KvErr> {
-  let entry = kv.get_versioned_shared(&store_name, &key);
-  when!(let Some((ref value, _)) = entry => check_kv_len(state, "kv value", value.len())?);
-  let (current_value, expected_version) = entry.map_or((None, None), |(v, ver)| (Some(v), Some(ver)));
-  let bytes = store_name.len().saturating_add(key.len()).saturating_add(current_value.as_ref().map_or(0, |v| v.len()));
-  let Some(reservation) = state.host_heap_budget.try_reserve(bytes) else {
-    return Err(KvErr::Other("WASI host heap budget exceeded".to_owned()));
+methods! {
+  fn check_payload_len(state: &WasmStoreState, kind: &str, len: usize) -> Result<(), String> => {
+    let max = state.caller_context.max_payload_bytes();
+    if len > max { Err(format!("{kind} ({len} bytes) exceeds maximum allowed ({max} bytes)")) } else { Ok(()) }
   };
-  state
-    .wasi_cloud_resources
-    .push(&mut state.wasi_table, WasiKvCas { store_name, key, expected_version, current_value, _reservation: reservation })
-    .map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
+  fn check_kv_len(state: &WasmStoreState, kind: &str, len: usize) -> Result<(), KvErr> => check_payload_len(state, kind, len).map_err(KvErr::Other);
+  fn add_bounded_payload(total: &mut usize, add: usize, max: usize, kind: &str) -> Result<(), String> => {
+    let next = total.checked_add(add).ok_or_else(|| format!("{kind} exceeds maximum allowed ({max} bytes)"))?;
+    bail_if!(next > max, Err(format!("{kind} ({next} bytes) exceeds maximum allowed ({max} bytes)")));
+    *total = next;
+    Ok(())
+  };
+  fn add_bounded_pair_payload(total: &mut usize, a: usize, b: usize, max: usize, kind: &str) -> Result<(), String> => add_bounded_payload(total, a.checked_add(b).ok_or_else(|| format!("{kind} exceeds maximum allowed ({max} bytes)"))?, max, kind);
+  fn push_cas_resource(state: &mut WasmStoreState, store_name: String, key: String, kv: &KvStore) -> Result<Resource<WasiKvCas>, KvErr> => {
+    let entry = kv.get_versioned_shared(&store_name, &key);
+    when!(let Some((ref value, _)) = entry => check_kv_len(state, "kv value", value.len())?);
+    let (current_value, expected_version) = entry.map_or((None, None), |(v, ver)| (Some(v), Some(ver)));
+    let bytes = store_name.len().saturating_add(key.len()).saturating_add(current_value.as_ref().map_or(0, |v| v.len()));
+    let_or!(Some(reservation) = state.host_heap_budget.try_reserve(bytes) => return Err(KvErr::Other("WASI host heap budget exceeded".to_owned())));
+    state.wasi_cloud_resources.push(&mut state.wasi_table, WasiKvCas { store_name, key, expected_version, current_value, _reservation: reservation }).map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
+  };
+  fn resolve_kv_bucket(state: &WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(String, KvStore), KvErr>> => Ok(resolve_kv_bucket_ref(state, bucket)?.map(|(s, kv)| (s.to_owned(), kv.clone())));
+  fn max_batch_items(state: &WasmStoreState) -> usize => state.kv_store.as_ref().map_or(crate::stores::DEFAULT_MAX_BATCH_ITEMS, KvStore::max_batch_items);
+  fn lift_bounded_kv_str(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, s: WasmStr, kind: &str) -> wasmtime::Result<Result<String, KvErr>> => {
+    let borrowed = s.to_str(store)?;
+    when!(let Err(err) = check_kv_len(store.data(), kind, borrowed.len()) => return Ok(Err(err)));
+    Ok(Ok(borrowed.into_owned()))
+  };
+  fn lift_bounded_kv_bytes(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, b: WasmList<u8>, kind: &str) -> Result<Vec<u8>, KvErr> => {
+    let slice = b.as_le_slice(store);
+    check_kv_len(store.data(), kind, slice.len())?;
+    Ok(slice.to_vec())
+  };
+  fn config_get_str(state: &WasmStoreState, key: &str) -> Result<Option<String>, String> => {
+    check_payload_len(state, "config key", key.len())?;
+    state.caller_context.check_variable(key)?;
+    let value = state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?.get(&state.caller_context, key);
+    when!(let Some(ref v) = value => check_payload_len(state, "config value", v.len())?);
+    Ok(value)
+  };
+  fn config_get_all(state: &WasmStoreState) -> Result<Vec<(String, String)>, String> => {
+    let (store, max) = (state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?, state.caller_context.max_payload_bytes());
+    let keys = store.list_keys(&state.caller_context);
+    let (mut out, mut total) = (Vec::with_capacity(keys.len()), 0usize);
+    for key in keys {
+      if let Some(val) = store.get(&state.caller_context, &key) {
+        add_bounded_pair_payload(&mut total, key.len(), val.len(), max, "config get-all payload")?;
+        out.push((key, val));
+      }
+    }
+    Ok(out)
+  };
+  fn kv_open(state: &mut WasmStoreState, identifier: String) -> Result<Resource<WasiKvBucket>, KvErr> => {
+    bail_if!(state.caller_context.check_kv_store(&identifier).is_err(), Err(KvErr::AccessDenied));
+    bail_if!(state.kv_store.is_none(), Err(KvErr::NoSuchStore));
+    let_or!(Some(reservation) = state.host_heap_budget.try_reserve(identifier.len()) => return Err(KvErr::Other("WASI host heap budget exceeded".to_owned())));
+    state.wasi_cloud_resources.push(&mut state.wasi_table, WasiKvBucket { store_name: identifier, _reservation: reservation }).map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
+  };
+  fn kv_bucket_get_str(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str) -> wasmtime::Result<Result<Option<Vec<u8>>, KvErr>> => kv_with_key_ref(state, self_, key, |kv, s, k| {
+    let value = kv.get(s, k);
+    when!(let Some(ref v) = value => check_kv_len(state, "kv value", v.len())?);
+    Ok(value)
+  });
+  fn kv_bucket_set(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: String, value: Vec<u8>) -> wasmtime::Result<Result<(), KvErr>> => {
+    let (store_name, kv) = try_kv!(resolve_kv_bucket(state, self_)?);
+    Ok(kv.set(store_name, key, value, None).map_err(KvErr::Other))
+  };
+  fn kv_bucket_list_keys(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, cursor: Option<String>) -> wasmtime::Result<Result<KvKeyPage, KvErr>> => {
+    let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
+    Ok(kv.list_keys_page(store_name, None, cursor.as_deref(), None, state.caller_context.max_payload_bytes()).map(|p| (p.keys, p.next_cursor)).map_err(KvErr::Other))
+  };
+  fn kv_cas_swap(state: &mut WasmStoreState, cas_res: Resource<WasiKvCas>, value: Vec<u8>) -> wasmtime::Result<CasOutcome> => {
+    let WasiKvCas { store_name, key, expected_version, current_value: _, _reservation } = state.wasi_table.delete(cas_res)?;
+    drop(_reservation);
+    state.wasi_cloud_resources.dec();
+    bail_if!(state.caller_context.check_kv_store(&store_name).is_err(), Ok(CasOutcome::StoreError(KvErr::AccessDenied)));
+    let_or!(Some(kv) = state.kv_store.clone() => return Ok(CasOutcome::StoreError(KvErr::NoSuchStore)));
+    match kv.compare_and_swap(store_name.clone(), key.clone(), expected_version, value, None) {
+      Ok(KvCasResult::Swapped { .. }) => Ok(CasOutcome::Swapped),
+      Ok(KvCasResult::Conflict { .. }) => Ok(match push_cas_resource(state, store_name, key, &kv) { Ok(res) => CasOutcome::Failed(res), Err(err) => CasOutcome::StoreError(err) }),
+      Err(err) => Ok(CasOutcome::StoreError(KvErr::Other(err))),
+    }
+  };
+  fn wasi_log_str(state: &WasmStoreState, level: wasi::logging::logging::Level, context: &str, message: &str) => {
+    let_or!(Some(sink) = state.log_sink.as_ref() => return);
+    let max_bytes = state.max_stdio_line_bytes.min(state.caller_context.max_payload_bytes());
+    bail_if!(max_bytes == 0);
+    use wasi::logging::logging::Level as L;
+    let mapped = match level { L::Trace => WasmLogLevel::Trace, L::Debug => WasmLogLevel::Debug, L::Info => WasmLogLevel::Info, L::Warn => WasmLogLevel::Warn, L::Error | L::Critical => WasmLogLevel::Error };
+    if context.is_empty() {
+      sink(state.plugin_name(), mapped, &message[..message.floor_char_boundary(max_bytes)]);
+    } else {
+      let formatted = format!("[{}] {}", &context[..context.floor_char_boundary(max_bytes)], &message[..message.floor_char_boundary(max_bytes)]);
+      sink(state.plugin_name(), mapped, &formatted[..formatted.floor_char_boundary(max_bytes)]);
+    }
+  };
 }
 fn resolve_kv_bucket_ref<'a>(state: &'a WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(&'a str, &'a KvStore), KvErr>> {
   let store_name = state.wasi_table.get(bucket)?.store_name.as_str();
   bail_if!(state.caller_context.check_kv_store(store_name).is_err(), Ok(Err(KvErr::AccessDenied)));
   Ok(state.kv_store.as_ref().map(|kv| (store_name, kv)).ok_or(KvErr::NoSuchStore))
 }
-fn resolve_kv_bucket(state: &WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(String, KvStore), KvErr>> {
-  Ok(resolve_kv_bucket_ref(state, bucket)?.map(|(s, kv)| (s.to_owned(), kv.clone())))
-}
-fn max_batch_items(state: &WasmStoreState) -> usize {
-  state.kv_store.as_ref().map_or(crate::stores::DEFAULT_MAX_BATCH_ITEMS, KvStore::max_batch_items)
-}
-fn lift_bounded_kv_str(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, s: WasmStr, kind: &str) -> wasmtime::Result<Result<String, KvErr>> {
-  let borrowed = s.to_str(store)?;
-  when!(let Err(err) = check_kv_len(store.data(), kind, borrowed.len()) => return Ok(Err(err)));
-  Ok(Ok(borrowed.into_owned()))
-}
-fn lift_bounded_kv_bytes(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, b: WasmList<u8>, kind: &str) -> Result<Vec<u8>, KvErr> {
-  let slice = b.as_le_slice(store);
-  check_kv_len(store.data(), kind, slice.len())?;
-  Ok(slice.to_vec())
+fn kv_with_key_ref<R>(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str, f: impl FnOnce(&KvStore, &str, &str) -> Result<R, KvErr>) -> wasmtime::Result<Result<R, KvErr>> {
+  try_kv!(check_kv_len(state, "kv key", key.len()));
+  let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
+  Ok(f(kv, store_name, key))
 }
 fn lift_bounded_kv_keys(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, keys: WasmList<WasmStr>, op: &str) -> wasmtime::Result<Result<Vec<String>, KvErr>> {
   let max_batch = max_batch_items(store.data());
@@ -135,99 +188,6 @@ fn lift_bounded_kv_set_many(store: &mut wasmtime::StoreContextMut<'_, WasmStoreS
     out.push(KvSetEntry { key: k.into_owned(), value: v.to_vec(), ttl_ms: None });
   }
   Ok(Ok(out))
-}
-fn config_get_str(state: &WasmStoreState, key: &str) -> Result<Option<String>, String> {
-  check_payload_len(state, "config key", key.len())?;
-  state.caller_context.check_variable(key)?;
-  let store = state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?;
-  let value = store.get(&state.caller_context, key);
-  when!(let Some(ref v) = value => check_payload_len(state, "config value", v.len())?);
-  Ok(value)
-}
-fn config_get_all(state: &WasmStoreState) -> Result<Vec<(String, String)>, String> {
-  let (store, max) = (state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?, state.caller_context.max_payload_bytes());
-  let keys = store.list_keys(&state.caller_context);
-  let (mut out, mut total) = (Vec::with_capacity(keys.len()), 0usize);
-  for key in keys {
-    if let Some(val) = store.get(&state.caller_context, &key) {
-      add_bounded_pair_payload(&mut total, key.len(), val.len(), max, "config get-all payload")?;
-      out.push((key, val));
-    }
-  }
-  Ok(out)
-}
-fn kv_open(state: &mut WasmStoreState, identifier: String) -> Result<Resource<WasiKvBucket>, KvErr> {
-  bail_if!(state.caller_context.check_kv_store(&identifier).is_err(), Err(KvErr::AccessDenied));
-  bail_if!(state.kv_store.is_none(), Err(KvErr::NoSuchStore));
-  let Some(reservation) = state.host_heap_budget.try_reserve(identifier.len()) else {
-    return Err(KvErr::Other("WASI host heap budget exceeded".to_owned()));
-  };
-  state
-    .wasi_cloud_resources
-    .push(&mut state.wasi_table, WasiKvBucket { store_name: identifier, _reservation: reservation })
-    .map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
-}
-fn kv_bucket_get_str(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str) -> wasmtime::Result<Result<Option<Vec<u8>>, KvErr>> {
-  try_kv!(check_kv_len(state, "kv key", key.len()));
-  let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
-  let value = kv.get(store_name, key);
-  when!(let Some(ref v) = value => try_kv!(check_kv_len(state, "kv value", v.len())));
-  Ok(Ok(value))
-}
-fn kv_bucket_set(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: String, value: Vec<u8>) -> wasmtime::Result<Result<(), KvErr>> {
-  let (store_name, kv) = try_kv!(resolve_kv_bucket(state, self_)?);
-  Ok(kv.set(store_name, key, value, None).map_err(KvErr::Other))
-}
-fn kv_bucket_delete_str(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str) -> wasmtime::Result<Result<(), KvErr>> {
-  try_kv!(check_kv_len(state, "kv key", key.len()));
-  let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
-  let _ = kv.delete(store_name, key);
-  Ok(Ok(()))
-}
-fn kv_bucket_exists_str(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str) -> wasmtime::Result<Result<bool, KvErr>> {
-  try_kv!(check_kv_len(state, "kv key", key.len()));
-  let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
-  Ok(Ok(kv.exists(store_name, key)))
-}
-type KvKeyPage = (Vec<String>, Option<String>);
-fn kv_bucket_list_keys(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, cursor: Option<String>) -> wasmtime::Result<Result<KvKeyPage, KvErr>> {
-  let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
-  Ok(kv.list_keys_page(store_name, None, cursor.as_deref(), None, state.caller_context.max_payload_bytes()).map(|p| (p.keys, p.next_cursor)).map_err(KvErr::Other))
-}
-fn kv_cas_swap(state: &mut WasmStoreState, cas_res: Resource<WasiKvCas>, value: Vec<u8>) -> wasmtime::Result<CasOutcome> {
-  let WasiKvCas { store_name, key, expected_version, current_value: _, _reservation } = state.wasi_table.delete(cas_res)?;
-  drop(_reservation);
-  state.wasi_cloud_resources.dec();
-  bail_if!(state.caller_context.check_kv_store(&store_name).is_err(), Ok(CasOutcome::StoreError(KvErr::AccessDenied)));
-  let_or!(Some(kv) = state.kv_store.clone() => return Ok(CasOutcome::StoreError(KvErr::NoSuchStore)));
-  match kv.compare_and_swap(store_name.clone(), key.clone(), expected_version, value, None) {
-    Ok(KvCasResult::Swapped { .. }) => Ok(CasOutcome::Swapped),
-    Ok(KvCasResult::Conflict { .. }) => Ok(match push_cas_resource(state, store_name, key, &kv) {
-      Ok(res) => CasOutcome::Failed(res),
-      Err(err) => CasOutcome::StoreError(err),
-    }),
-    Err(err) => Ok(CasOutcome::StoreError(KvErr::Other(err))),
-  }
-}
-fn wasi_log_str(state: &WasmStoreState, level: wasi::logging::logging::Level, context: &str, message: &str) {
-  let_or!(Some(sink) = state.log_sink.as_ref() => return);
-  let max_bytes = state.max_stdio_line_bytes.min(state.caller_context.max_payload_bytes());
-  bail_if!(max_bytes == 0);
-  use wasi::logging::logging::Level as L;
-  let mapped = match level {
-    L::Trace => WasmLogLevel::Trace,
-    L::Debug => WasmLogLevel::Debug,
-    L::Info => WasmLogLevel::Info,
-    L::Warn => WasmLogLevel::Warn,
-    L::Error | L::Critical => WasmLogLevel::Error,
-  };
-  let plugin_name = state.plugin_name();
-  if context.is_empty() {
-    sink(plugin_name, mapped, &message[..message.floor_char_boundary(max_bytes)]);
-  } else {
-    let formatted = format!("[{}] {}", &context[..context.floor_char_boundary(max_bytes)], &message[..message.floor_char_boundary(max_bytes)]);
-    sink(plugin_name, mapped, &formatted[..formatted.floor_char_boundary(max_bytes)]);
-  }
 }
 macro_rules! link_config_store {
   ($linker:expr, $iface:literal, $pkg:ident) => {{
@@ -301,12 +261,12 @@ macro_rules! link_keyvalue_pkg {
       inst.func_wrap("[method]bucket.delete", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_kv!(store, "store", "bucket.delete");
         let k = key.to_str(&store)?;
-        Ok((kv_bucket_delete_str(store.data(), &b, &k)?.map_err(Error::from),))
+        Ok((kv_with_key_ref(store.data(), &b, &k, |kv, s, k| { let _ = kv.delete(s, k); Ok(()) })?.map_err(Error::from),))
       })?;
       inst.func_wrap("[method]bucket.exists", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_kv!(store, "store", "bucket.exists");
         let k = key.to_str(&store)?;
-        Ok((kv_bucket_exists_str(store.data(), &b, &k)?.map_err(Error::from),))
+        Ok((kv_with_key_ref(store.data(), &b, &k, |kv, s, k| Ok(kv.exists(s, k)))?.map_err(Error::from),))
       })?;
       inst.func_wrap("[method]bucket.list-keys", |mut store, (b, cursor): (Resource<WasiKvBucket>, Option<WasmStr>)| {
         charge_kv!(store, "store", "bucket.list-keys");
