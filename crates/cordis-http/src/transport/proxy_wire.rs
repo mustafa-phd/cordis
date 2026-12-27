@@ -1,15 +1,9 @@
-use crate::headers::is_valid_http_field_value;
-use crate::security::SSRF_BLOCKED_PREFIX;
-use ntex::codec::Decoder;
+use crate::{headers::is_valid_http_field_value, security::SSRF_BLOCKED_PREFIX};
 use ntex::connect::{Connect, ConnectError, Connector as TcpConnector};
-use ntex::http::StatusCode;
 use ntex::io::{Base, FilterBuf, FilterLayer, Io, Layer, Sealed};
 use ntex::service::{Ctx, Service};
-use ntex::util::BytesMut as NtexBytesMut;
-use ntex::{Error as NtexError, SharedCfg};
-use std::cell::RefCell;
-use std::io;
-use std::net::SocketAddr;
+use ntex::{Error as NtexError, SharedCfg, codec::Decoder, http::StatusCode, util::BytesMut as NtexBytesMut};
+use std::{cell::RefCell, io, net::SocketAddr};
 
 #[cfg(feature = "tls")]
 pub(super) type TlsArg = std::sync::Arc<rustls::ClientConfig>;
@@ -45,11 +39,8 @@ fn proxy_target(req: &Connect<ntex::url::Url>, bp: bool, msg: &str) -> Result<(S
 }
 fn parse_headers_grow<'a, T>(mut run: impl for<'b> FnMut(&'b mut [httparse::Header<'a>]) -> Result<httparse::Status<T>, httparse::Error>) -> Result<httparse::Status<T>, httparse::Error> {
   let mut stack = [httparse::EMPTY_HEADER; 64];
-  if let res @ (Ok(_) | Err(_)) = run(&mut stack)
-    && !matches!(res, Err(httparse::Error::TooManyHeaders))
-  {
-    return res;
-  }
+  let res = run(&mut stack);
+  bail_if!(!matches!(res, Err(httparse::Error::TooManyHeaders)), res);
   let mut cap = 128usize;
   loop {
     let mut heap = vec![httparse::EMPTY_HEADER; cap];
@@ -149,21 +140,18 @@ impl ProxyOriginPrefix {
         } else {
           let take = cap.min(src.len());
           if take == src.len() {
-            src.move_to(dst);
+            src.move_to(dst)
           } else {
-            src.split_into(take, dst);
+            src.split_into(take, dst)
           }
           take
         };
         *rem -= take as u64;
-        if *rem == 0 {
-          *phase = if *chunked { ProxyWritePhase::ChunkCrLf } else { ProxyWritePhase::Head };
-        }
+        let (done, ch) = (*rem == 0, *chunked);
+        done.then(|| *phase = if ch { ProxyWritePhase::ChunkCrLf } else { ProxyWritePhase::Head });
         continue;
       }
-      if !src.is_empty() {
-        src.split_to(src.len().min(MAX_HEAD_BYTES.saturating_sub(buf.len()) + 1)).iter().for_each(|s| buf.extend_from_slice(s));
-      }
+      (!src.is_empty()).then(|| src.split_to(src.len().min(MAX_HEAD_BYTES.saturating_sub(buf.len()) + 1)).iter().for_each(|s| buf.extend_from_slice(s)));
       match phase {
         ProxyWritePhase::Head => {
           let Some((head_len, cl, chunked)) = parse_proxy_req_head(buf)? else { break };
@@ -173,12 +161,10 @@ impl ProxyOriginPrefix {
             None => dst.extend_from_slice(head),
           }
           buf.drain(..head_len);
-          *phase = if chunked {
-            ProxyWritePhase::ChunkSize
-          } else if let Some(rem) = cl.filter(|&n| n > 0) {
-            ProxyWritePhase::Body { rem, chunked: false }
-          } else {
-            ProxyWritePhase::Head
+          *phase = match (chunked, cl.filter(|&n| n > 0)) {
+            (true, _) => ProxyWritePhase::ChunkSize,
+            (false, Some(rem)) => ProxyWritePhase::Body { rem, chunked: false },
+            (false, None) => ProxyWritePhase::Head,
           };
         }
         ProxyWritePhase::ChunkSize => match httparse::parse_chunk_size(buf) {
@@ -207,9 +193,7 @@ impl ProxyOriginPrefix {
           ensure!(lf > 0 && buf[lf - 1] == b'\r', inv("invalid trailer line ending"));
           dst.extend_from_slice(&buf[..=lf]);
           buf.drain(..=lf);
-          if lf == 1 {
-            *phase = ProxyWritePhase::Head;
-          }
+          (lf == 1).then(|| *phase = ProxyWritePhase::Head);
         }
         ProxyWritePhase::Body { .. } => {}
       }
@@ -222,11 +206,7 @@ impl FilterLayer for ProxyOriginPrefix {
   fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
     buf.with_read_buffers(|src, dst| {
       if let Some(b) = src.take().filter(|b| !b.is_empty()) {
-        if dst.is_empty() {
-          *dst = b;
-        } else {
-          dst.extend_from_slice(&b);
-        }
+        if dst.is_empty() { *dst = b } else { dst.extend_from_slice(&b) }
       }
     });
     Ok(())

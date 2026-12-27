@@ -37,9 +37,7 @@ impl ClientIdentity {
 struct DigestCache(std::sync::OnceLock<[u8; 32]>);
 impl Clone for DigestCache {
   fn clone(&self) -> Self {
-    let out = std::sync::OnceLock::new();
-    let _ = self.0.get().map(|&d| out.set(d));
-    Self(out)
+    Self(self.0.get().map_or_else(std::sync::OnceLock::new, |&d| std::sync::OnceLock::from(d)))
   }
 }
 impl PartialEq for DigestCache {
@@ -102,8 +100,7 @@ impl HttpTlsConfig {
     self.client_identity.as_ref()
   }
   pub fn with_client_identity(mut self, id: ClientIdentity) -> Self {
-    (self.client_identity, self.cached_digest) = (Some(id), DigestCache::default());
-    self
+    ((self.client_identity, self.cached_digest) = (Some(id), DigestCache::default()), self).1
   }
   pub fn with_client_identity_pem(self, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
     self.with_client_identity(ClientIdentity::from_pem(c, k))
@@ -134,16 +131,15 @@ mod native {
   use super::{ClientIdentity, HttpTlsConfig, TlsVersion};
   use crate::error::HttpError;
   use cordis_core::LruCache;
-  use rustls::client::{ClientConfig as RustlsClientConfig, ClientSessionMemoryCache};
-  use rustls::crypto::CryptoProvider;
+  use rustls::client::ClientSessionMemoryCache;
   use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-  use rustls::{ClientConfig, NamedGroup, RootCertStore};
+  use rustls::{ClientConfig, NamedGroup, RootCertStore, crypto::CryptoProvider};
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Arc, LazyLock, Mutex};
   pub const DEFAULT_VALIDATED_TLS_CACHE_CAPACITY: usize = 64;
   static BUILDS: AtomicU64 = AtomicU64::new(0);
   static HITS: AtomicU64 = AtomicU64::new(0);
-  static CACHE: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
+  static CACHE: LazyLock<Mutex<LruCache<[u8; 32], Arc<ClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
 
   pub fn validated_tls_cache_builds() -> u64 {
     BUILDS.load(Ordering::Relaxed)
@@ -154,7 +150,7 @@ mod native {
   pub fn validated_tls_cache_len() -> usize {
     CACHE.lock().map_or(0, |g| g.len())
   }
-  pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> {
+  pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<ClientConfig>, HttpError> {
     cached_http_rustls_client_config_with_digest(tls).map(|(c, _)| c)
   }
   pub fn parse_pem_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, HttpError> {
@@ -186,13 +182,12 @@ mod native {
     });
     Arc::clone(if require_pq_kex { &PQ } else { &DEF })
   }
-  pub fn cached_http_rustls_client_config_with_digest(tls: &HttpTlsConfig) -> Result<(Arc<RustlsClientConfig>, [u8; 32]), HttpError> {
+  pub fn cached_http_rustls_client_config_with_digest(tls: &HttpTlsConfig) -> Result<(Arc<ClientConfig>, [u8; 32]), HttpError> {
     let dig = tls.digest();
     if let Ok(mut g) = CACHE.lock()
       && let Some(hit) = g.get(&dig)
     {
-      HITS.fetch_add(1, Ordering::Relaxed);
-      return Ok((Arc::clone(hit), dig));
+      return (HITS.fetch_add(1, Ordering::Relaxed), Ok((Arc::clone(hit), dig))).1;
     }
     let built = build_rustls_client_config(tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
     BUILDS.fetch_add(1, Ordering::Relaxed);
@@ -204,33 +199,20 @@ mod native {
     }
     Ok((built, dig))
   }
-  fn resolve_protocol_versions(tls: &HttpTlsConfig) -> Result<&'static [&'static rustls::SupportedProtocolVersion], HttpError> {
-    static TLS13_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
-    static TLS12_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS12];
-    static TLS12_AND_13: [&rustls::SupportedProtocolVersion; 2] = [&rustls::version::TLS13, &rustls::version::TLS12];
+  pub fn build_rustls_client_config(tls: &HttpTlsConfig, alpn: Vec<Vec<u8>>) -> Result<Arc<ClientConfig>, HttpError> {
     tls.validate_version_bounds().map_err(HttpError::config_error)?;
-    bail_if!(tls.require_pq_kex, Ok(&TLS13_ONLY));
-    Ok(match (tls.min_tls_version, tls.max_tls_version) {
-      (Some(TlsVersion::Tls13), _) => &TLS13_ONLY,
-      (_, Some(TlsVersion::Tls12)) => &TLS12_ONLY,
-      _ => &TLS12_AND_13,
-    })
-  }
-  pub fn build_rustls_client_config(tls: &HttpTlsConfig, alpn: Vec<Vec<u8>>) -> Result<Arc<RustlsClientConfig>, HttpError> {
-    let versions = resolve_protocol_versions(tls)?;
+    let versions: &[&rustls::SupportedProtocolVersion] = match (tls.require_pq_kex, tls.min_tls_version, tls.max_tls_version) {
+      (true, _, _) | (_, Some(TlsVersion::Tls13), _) => &[&rustls::version::TLS13],
+      (_, _, Some(TlsVersion::Tls12)) => &[&rustls::version::TLS12],
+      _ => &[&rustls::version::TLS13, &rustls::version::TLS12],
+    };
     let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
     let roots = if tls.use_webpki_roots && tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty() {
       Arc::clone(webpki_roots())
     } else {
       let mut r = if tls.use_webpki_roots { (**webpki_roots()).clone() } else { RootCertStore::empty() };
-      for pem in &tls.custom_ca_certs_pem {
-        for c in parse_pem_certs(pem)? {
-          r.add(c).map_err(|e| ce("invalid CA cert", &e))?;
-        }
-      }
-      for der in &tls.custom_ca_certs_der {
-        r.add(CertificateDer::from(der.clone())).map_err(|e| ce("invalid CA DER", &e))?;
-      }
+      tls.custom_ca_certs_pem.iter().try_for_each(|pem| parse_pem_certs(pem)?.into_iter().try_for_each(|c| r.add(c).map_err(|e| ce("invalid CA cert", &e))))?;
+      tls.custom_ca_certs_der.iter().try_for_each(|der| r.add(CertificateDer::from(der.clone())).map_err(|e| ce("invalid CA DER", &e)))?;
       Arc::new(r)
     };
     let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex)).with_protocol_versions(versions).map_err(|e| ce("TLS protocol error", &e))?.with_root_certificates(roots);

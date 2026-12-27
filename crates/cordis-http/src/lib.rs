@@ -24,6 +24,15 @@ macro_rules! option_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut 
 macro_rules! value_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = v; self })* }; }
 pub(crate) use {option_setters, value_setters};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn select_either<A, B>(a: impl std::future::Future<Output = A>, b: impl std::future::Future<Output = B>) -> futures_util::future::Either<A, B> {
+  futures_util::pin_mut!(a, b);
+  match futures_util::future::select(a, b).await {
+    futures_util::future::Either::Left((v, _)) => futures_util::future::Either::Left(v),
+    futures_util::future::Either::Right((v, _)) => futures_util::future::Either::Right(v),
+  }
+}
+
 #[inline]
 pub(crate) fn trim_ascii_fast(v: &str) -> &str {
   let b = v.as_bytes();
@@ -70,33 +79,21 @@ macro_rules! impl_key_lookup {
         std::hash::Hash::hash(&self.$m(), s);
       }
     }
-    impl PartialEq for $o {
-      fn eq(&self, o: &Self) -> bool {
-        (self as &dyn $t) == (o as &dyn $t)
-      }
-    }
-    impl Eq for $o {}
-    impl std::hash::Hash for $o {
-      fn hash<H: std::hash::Hasher>(&self, s: &mut H) {
-        std::hash::Hash::hash(self as &dyn $t, s);
-      }
-    }
   };
 }
 pub(crate) use impl_key_lookup;
+macro_rules! impl_ascii_key {
+  ($($t:ty => |$s:ident| $e:expr),*) => {
+    $(impl PartialEq for $t { fn eq(&self, o: &Self) -> bool { let ($s, ob) = (self, o); ($e).eq_ignore_ascii_case({ let $s = ob; $e }) } }
+      impl Eq for $t {}
+      impl std::hash::Hash for $t { fn hash<H: std::hash::Hasher>(&self, h: &mut H) { let $s = self; hash_ascii_lower($e, h); } })*
+  };
+}
+#[derive(Debug, Clone)]
+pub(crate) struct AsciiString(pub(crate) String);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AsciiStr<'a>(pub(crate) &'a str);
-impl PartialEq for AsciiStr<'_> {
-  fn eq(&self, other: &Self) -> bool {
-    self.0.eq_ignore_ascii_case(other.0)
-  }
-}
-impl Eq for AsciiStr<'_> {}
-impl std::hash::Hash for AsciiStr<'_> {
-  fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-    hash_ascii_lower(self.0, state);
-  }
-}
+impl_ascii_key!(AsciiString => |s| &s.0, AsciiStr<'_> => |s| s.0);
 pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
   use std::hash::Hash;
   let bytes = s.as_bytes();
@@ -178,15 +175,9 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("keep_alive", SchemaType::Boolean.optional(), None),
       ("max_decompression_ratio", u0().optional(), None),
     ] {
-      b = b.field(k, ty, false);
-      if let Some(d) = desc {
-        b = b.with_description(d);
-      }
+      b = desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d));
     }
-    for k in ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "pool_idle_timeout", "pool_max_idle_per_host"] {
-      b = b.field(k, u0().optional(), false);
-    }
-    b.build()
+    ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "pool_idle_timeout", "pool_max_idle_per_host"].into_iter().fold(b, |b, k| b.field(k, u0().optional(), false)).build()
   });
   &SCHEMA
 }

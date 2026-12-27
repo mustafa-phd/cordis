@@ -20,15 +20,13 @@ use std::time::Duration;
 use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct BudgetKeyRef<'a>(crate::AsciiStr<'a>, Option<u16>);
-#[derive(Debug, Clone)]
-struct BudgetKey(String, Option<u16>);
+struct BudgetKey<S = crate::AsciiString>(S, Option<u16>);
 impl BudgetKey {
-  fn as_ref(&self) -> BudgetKeyRef<'_> {
-    BudgetKeyRef(crate::AsciiStr(&self.0), self.1)
+  fn as_ref(&self) -> BudgetKey<crate::AsciiStr<'_>> {
+    BudgetKey(crate::AsciiStr(&self.0.0), self.1)
   }
 }
-crate::impl_key_lookup!(BudgetLookup, as_budget_ref, BudgetKey, BudgetKeyRef<'_>);
+crate::impl_key_lookup!(BudgetLookup, as_budget_ref, BudgetKey, BudgetKey<crate::AsciiStr<'_>>);
 pub struct HttpFetchPayload {
   pub url: Url,
   pub init: Mutex<FetchInit>,
@@ -64,16 +62,12 @@ struct CompiledConfig {
 impl CompiledConfig {
   fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
     let (parsed_base_url, proxy) = validate_http_config_non_tls(&config)?;
-    if let Some(t) = config.tls.as_ref() {
-      validate_tls(t)?;
-    }
+    config.tls.as_ref().map_or(Ok(()), validate_tls)?;
     let mut headers_raw = HttpHeaders::new();
     config.headers.apply_to(&mut headers_raw);
     let mut headers_auto_dec = headers_raw.clone();
     let auto_dec = config.effective_auto_decompress() && !headers_auto_dec.has_ae_or_range();
-    if auto_dec {
-      headers_auto_dec.set_auto_accept_encoding();
-    }
+    auto_dec.then(|| headers_auto_dec.set_auto_accept_encoding());
     let retry_policy = config.retry.as_ref().filter(|r| r.max_retries.unwrap_or(0) > 0).map(|r| Arc::new(resolve_retry_policy(r)));
     let tls = config.tls.clone().map(Arc::new);
     let resolve_overrides = (!config.resolve_overrides.is_empty()).then(|| Arc::new(config.resolve_overrides.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect()));
@@ -90,7 +84,7 @@ impl HttpShared {
     Self { transport, retry_budgets: Mutex::new(cordis_core::LruCache::with_capacity(256)) }
   }
   fn with_budget<R>(&self, host: &str, port: Option<u16>, cfg: RetryBudgetConfig, f: impl FnOnce(&mut RetryBudget) -> R) -> Option<R> {
-    let key_ref = BudgetKeyRef(crate::AsciiStr(host), port);
+    let key_ref = BudgetKey(crate::AsciiStr(host), port);
     let mut guard = self.retry_budgets.lock().ok()?;
     if let Some(b) = guard.get_mut(&key_ref as &dyn BudgetLookup)
       && b.config() == cfg
@@ -99,7 +93,7 @@ impl HttpShared {
     }
     let mut b = RetryBudget::new(cfg);
     let out = f(&mut b);
-    guard.insert(BudgetKey(host.to_ascii_lowercase(), port), b);
+    guard.insert(BudgetKey(crate::AsciiString(host.to_ascii_lowercase()), port), b);
     Some(out)
   }
 }
@@ -170,8 +164,10 @@ impl Http {
       move || {
         let t = Arc::clone(&transport);
         Ok(EffectOutput::async_disposer(move || {
-          let t = Arc::clone(&t);
-          Box::pin(async move { (t.close_async().await, Ok(())).1 })
+          Box::pin({
+            let t = Arc::clone(&t);
+            async move { (t.close_async().await, Ok(())).1 }
+          })
         }))
       },
       Some("ctx.std.http.transport"),
@@ -199,9 +195,7 @@ impl Http {
     let mut hdrs = base.headers_raw.clone();
     ov_headers.apply_one_shot_owned(&mut hdrs);
     let auto_dec = eff_auto_dec && !hdrs.has_ae_or_range();
-    if auto_dec {
-      hdrs.set_auto_accept_encoding();
-    }
+    auto_dec.then(|| hdrs.set_auto_accept_encoding());
     Ok(Some((hdrs, auto_dec)))
   }
   fn resolve_compiled(&self, ov: HttpConfig) -> Result<Arc<CompiledConfig>, HttpError> {
@@ -224,15 +218,8 @@ impl Http {
     let fast = (!has_fetch_hooks).then_some(&self.compiled).and_then(|r| r.as_ref().ok());
     let (owned_compiled, ov_cfg, mut base_headers, auto_dec) = match fast {
       Some(base) if req_cfg.config.is_empty() => (None, None, base.headers_auto_dec.clone(), base.auto_dec),
-      Some(base) => match Self::resolve_fast_overlay(base, &mut req_cfg.config)? {
-        Some((hdrs, ad)) => (None, Some(req_cfg.config), hdrs, ad),
-        None => {
-          let owned = self.resolve_compiled(req_cfg.config)?;
-          let (h, ad) = (owned.headers_auto_dec.clone(), owned.auto_dec);
-          (Some(owned), None, h, ad)
-        }
-      },
-      None => {
+      Some(base) if let Some((hdrs, ad)) = Self::resolve_fast_overlay(base, &mut req_cfg.config)? => (None, Some(req_cfg.config), hdrs, ad),
+      _ => {
         let owned = self.resolve_compiled(req_cfg.config)?;
         let (h, ad) = (owned.headers_auto_dec.clone(), owned.auto_dec);
         (Some(owned), None, h, ad)
@@ -317,11 +304,7 @@ impl Http {
         let wait = res
           .as_ref()
           .ok()
-          .and_then(|resp| {
-            let ra = resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay));
-            resp.cancel();
-            ra
-          })
+          .and_then(|resp| (resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay)), resp.cancel()).0)
           .unwrap_or_else(|| compute_backoff_delay(p, attempt));
         check_abort(active_sig)?;
         sleep_with_abort(wait, active_sig).await?;
@@ -331,9 +314,7 @@ impl Http {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((dl, ms)) = deadline {
       let resp = tokio::time::timeout_at(dl, run_attempts).await.map_err(|_| HttpError::timeout(req_method.as_deref().unwrap_or("GET"), target.as_str(), ms))??;
-      if resp.body.is_streaming() {
-        resp.body.wrap_deadline(dl, ms, req_method.unwrap_or_else(|| "GET".to_owned()), sanitize_parsed_url_owned(target));
-      }
+      resp.body.is_streaming().then(|| resp.body.wrap_deadline(dl, ms, req_method.unwrap_or_else(|| "GET".to_owned()), sanitize_parsed_url_owned(target)));
       return Ok(resp);
     }
     run_attempts.await
@@ -369,9 +350,8 @@ impl Http {
       let mut hop_init = if can_follow {
         FetchInit { body: req_body, ..init.clone() }
       } else {
-        let saved_method = init.method.clone();
         let mut taken = std::mem::take(&mut init);
-        (taken.body, init.method) = (req_body, saved_method);
+        (init.method, taken.body) = (taken.method.clone(), req_body);
         taken
       };
       hop_init.signal = hop_sig.clone();
@@ -390,9 +370,7 @@ impl Http {
       if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
         match Box::pin(resolve_redirect_hop(cur_url.as_ref(), &mut init, (redirect_mode, max_redirects, hops), body_backup, resp, hop_ctx, &mut previous)).await? {
           RedirectStep::Follow(next_url, origin_changed) => {
-            if origin_changed {
-              custom_proxy = None;
-            }
+            origin_changed.then(|| custom_proxy = None);
             (cur_url, hops) = (Cow::Owned(next_url), hops + 1);
             continue;
           }
@@ -421,13 +399,8 @@ fn finalize_response(resp: HttpResponse, method: String, url: String, max_body: 
   if hop_ctx.auto_dec { maybe_decompress_response(resp, max_body, hop_ctx.max_ratio) } else { Ok(resp) }
 }
 pub(crate) fn check_abort(sig: Option<&AbortSignal>) -> Result<(), HttpError> {
-  if let Some(s) = sig
-    && s.is_aborted()
-  {
-    Err(HttpError::aborted(s.reason().unwrap_or_else(|| "request aborted".into())))
-  } else {
-    Ok(())
-  }
+  ensure!(!sig.is_some_and(AbortSignal::is_aborted), HttpError::aborted(sig.and_then(AbortSignal::reason).unwrap_or_else(|| "request aborted".into())));
+  Ok(())
 }
 
 #[cold]
@@ -464,9 +437,7 @@ async fn resolve_redirect_hop(
   let strip_body = downgrade || resp.status == 303;
   resp.cancel();
   if strip_body {
-    if downgrade {
-      init.method = "GET".into();
-    }
+    downgrade.then(|| init.method = "GET".into());
     init.body = RequestBody::Empty;
     ["content-length", "content-type", "transfer-encoding"].into_iter().for_each(|h| init.headers.remove_discard(h));
   } else {
@@ -476,24 +447,17 @@ async fn resolve_redirect_hop(
 }
 
 async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>) -> Result<(), HttpError> {
-  bail_if!(dur.is_zero(), Ok(()));
   #[cfg(not(target_arch = "wasm32"))]
-  if let Some(s) = sig {
-    let (fut, timer) = (s.aborted_with_reason(), tokio::time::sleep(dur));
-    futures_util::pin_mut!(fut, timer);
-    match futures_util::future::select(timer, fut).await {
-      futures_util::future::Either::Left(_) => Ok(()),
-      futures_util::future::Either::Right((r, _)) => Err(HttpError::aborted(r)),
+  if !dur.is_zero() {
+    let sl = tokio::time::sleep(dur);
+    let Some(s) = sig else { return (sl.await, Ok(())).1 };
+    if let futures_util::future::Either::Right(r) = crate::select_either(sl, s.aborted_with_reason()).await {
+      return Err(HttpError::aborted(r));
     }
-  } else {
-    tokio::time::sleep(dur).await;
-    Ok(())
   }
   #[cfg(target_arch = "wasm32")]
-  {
-    let _ = (dur, sig);
-    Ok(())
-  }
+  let _ = (dur, sig);
+  Ok(())
 }
 
 pub struct RequestBuilder<'a> {
@@ -559,9 +523,7 @@ impl RequestBuilder<'_> {
     if let Some(err) = self.build_err.take() {
       return Err(err);
     }
-    if self.method.as_ref() != "GET" {
-      self.req.method = Some(self.method.into_owned());
-    }
+    (self.method.as_ref() != "GET").then(|| self.req.method = Some(self.method.into_owned()));
     self.http.request(&self.url, self.req).await
   }
 }

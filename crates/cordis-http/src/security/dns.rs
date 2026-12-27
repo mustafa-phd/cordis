@@ -1,15 +1,11 @@
 use super::ssrf::{SsrfError, is_blocked_hostname_norm, is_blocked_ip, normalize_hostname_cow};
 use cordis_core::LruCache;
-use std::{
-  collections::{HashMap, hash_map::RandomState},
-  hash::BuildHasher,
-  net::{IpAddr, SocketAddr, ToSocketAddrs},
-  sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-  },
-  time::{Duration, Instant},
-};
+use std::collections::{HashMap, hash_map::RandomState};
+use std::hash::BuildHasher;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 
 pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
@@ -116,11 +112,7 @@ impl SsrfDnsCache {
     (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1)
   }
   pub fn clear(&self) {
-    self.shards.iter().for_each(|s| {
-      if let Ok(mut g) = s.lock() {
-        g.cache.clear();
-      }
-    });
+    self.shards.iter().for_each(|s| drop(s.lock().map(|mut g| g.cache.clear())));
     self.generation.fetch_add(1, Ordering::AcqRel);
   }
   pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {

@@ -17,7 +17,7 @@ macro_rules! byte_table {
   }};
 }
 const SAFE_URL_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !matches!(b, b'\\' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}'));
-const LOWER_HOST_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'));
+pub(crate) const LOWER_HOST_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'));
 const SIMPLE_PATH_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !matches!(b, b'?' | b'#' | b'\\' | b'%' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}'));
 #[inline]
 pub fn mime_type_for_path(path: &str) -> &'static str {
@@ -95,14 +95,14 @@ pub fn decode_percent_lenient(input: &str) -> Cow<'_, str> {
   buf[pct] = first_byte;
   let (mut w, mut pos) = (pct + 1, pct + 3);
   while pos < b.len() {
-    let c = b[pos];
-    if c == b'%'
-      && let Some(decoded) = hex_byte(b, pos)
+    let (v, step) = if b[pos] == b'%'
+      && let Some(d) = hex_byte(b, pos)
     {
-      (buf[w], w, pos) = (decoded, w + 1, pos + 3);
+      (d, 3)
     } else {
-      (buf[w], w, pos) = (c, w + 1, pos + 1);
-    }
+      (b[pos], 1)
+    };
+    (buf[w], w, pos) = (v, w + 1, pos + step);
   }
   let decoded = &buf[..w];
   Cow::Owned(std::str::from_utf8(decoded).map_or_else(|_| String::from_utf8_lossy(decoded).into_owned(), str::to_owned))
@@ -128,9 +128,7 @@ pub(crate) fn normalize_method(mut s: String) -> String {
   if trimmed.len() == s.len() { (s.make_ascii_uppercase(), s).1 } else { trimmed.to_ascii_uppercase() }
 }
 pub(crate) fn sanitize_parsed_url_owned(mut url: Url) -> String {
-  if !url.username().is_empty() || url.password().is_some() {
-    let _ = (url.set_username(""), url.set_password(None));
-  }
+  (!url.username().is_empty() || url.password().is_some()).then(|| (url.set_username(""), url.set_password(None)));
   url.into()
 }
 pub(crate) fn check_redirect_scheme(method: &str, from_url: &Url, next_url: &Url) -> Result<(), HttpError> {
@@ -190,44 +188,55 @@ pub fn sanitize_parsed_url(url: &Url) -> String {
 pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(String, String)]) -> Result<Url, HttpError> {
   let mut url = match (matches!(raw.as_bytes().first(), Some(b'/' | b'?' | b'#')), base) {
     (true, Some(b)) => join_fast(b, raw)?,
-    (false, Some(b)) => match Url::parse(raw) {
-      Ok(u) => u,
-      Err(_) => join_fast(b, raw)?,
-    },
+    (false, Some(b)) => Url::parse(raw).or_else(|_| join_fast(b, raw))?,
     (_, None) => Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid URL '{raw}': {e}")))?,
   };
-  if !params.is_empty() {
+  (!params.is_empty()).then(|| {
     url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-  }
+  });
   Ok(url)
 }
 
-pub(crate) fn decode_percent_strict_cow(input: &str) -> Result<Cow<'_, str>, &'static str> {
+#[inline]
+pub(crate) fn decode_percent_strict_into(input: &str, out: &mut [u8]) -> Result<usize, &'static str> {
   let b = input.as_bytes();
-  let Some(mut pct) = memchr::memchr(b'%', b) else { return Ok(Cow::Borrowed(input)) };
-  let (mut out, mut pos) = (Vec::with_capacity(b.len().saturating_sub(2)), 0usize);
+  let Some(mut pct) = memchr::memchr(b'%', b) else {
+    out[..b.len()].copy_from_slice(b);
+    return Ok(b.len());
+  };
+  let (mut w, mut pos) = (0usize, 0usize);
   loop {
     let byte = hex_byte(b, pct).ok_or("malformed percent-encoding")?;
-    out.extend_from_slice(&b[pos..pct]);
-    out.push(byte);
-    pos = pct + 3;
+    let seg = pct - pos;
+    out[w..w + seg].copy_from_slice(&b[pos..pct]);
+    out[w + seg] = byte;
+    (w, pos) = (w + seg + 1, pct + 3);
     match memchr::memchr(b'%', &b[pos..]) {
       Some(rel) => pct = pos + rel,
       None => break,
     }
   }
-  out.extend_from_slice(&b[pos..]);
+  let tail = b.len() - pos;
+  out[w..w + tail].copy_from_slice(&b[pos..]);
+  w += tail;
+  std::str::from_utf8(&out[..w]).map_err(|_| "invalid UTF-8")?;
+  Ok(w)
+}
+
+pub(crate) fn decode_percent_strict_cow(input: &str) -> Result<Cow<'_, str>, &'static str> {
+  bail_if!(memchr::memchr(b'%', input.as_bytes()).is_none(), Ok(Cow::Borrowed(input)));
+  let mut out = vec![0u8; input.len()];
+  let n = decode_percent_strict_into(input, &mut out)?;
+  out.truncate(n);
   String::from_utf8(out).map(Cow::Owned).map_err(|_| "invalid UTF-8")
 }
 
 #[inline]
 fn try_fast_sanitize_http_url(raw: &str, first_at: usize) -> Option<String> {
-  let (prefix_len, default_port) = if raw.starts_with("https://") {
-    (8, 443u16)
-  } else if raw.starts_with("http://") {
-    (7, 80u16)
-  } else {
-    return None;
+  let (prefix_len, default_port) = match () {
+    _ if raw.starts_with("https://") => (8, 443u16),
+    _ if raw.starts_with("http://") => (7, 80u16),
+    _ => return None,
   };
   let bytes = raw.as_bytes();
   bail_if!(first_at < prefix_len, None);
@@ -286,13 +295,7 @@ impl<V, const N: usize> TlsSlotCache<V, N> {
   }
   #[inline]
   pub(crate) fn get_with<R>(&self, key: &str, f: impl FnOnce(&V) -> R) -> Option<R> {
-    let slots = self.slots.borrow();
-    if let Some(v) = slots[0].1.as_ref()
-      && slots[0].0.as_str() == key
-    {
-      return Some(f(v));
-    }
-    slots[1..].iter().find_map(|(k, v)| (k.as_str() == key).then_some(v.as_ref())).flatten().map(f)
+    self.slots.borrow().iter().find_map(|(k, v)| (k.as_str() == key).then_some(v.as_ref())).flatten().map(f)
   }
   #[inline]
   pub(crate) fn insert(&self, key: &str, val: V) {
