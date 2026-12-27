@@ -2,7 +2,6 @@
 use super::*;
 use crate::services::{SERVICE_HTTP, http::*, server::POSTCARD_CONTENT_TYPE};
 use alloc::format;
-
 rpc_fns! { SERVICE_HTTP;
   request(req: &HttpRequest) => "request", req => HttpResponse;
   stream_open(req: &HttpStreamOpenRequest) => "stream_open", req => HttpStreamOpenResponse;
@@ -33,13 +32,11 @@ pub fn post_bytes(url: impl AsRef<str>, body: impl AsRef<[u8]>) -> Result<HttpRe
 pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
   with_encoded_str(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body))
 }
-
 fn is_host_closed_stream_error(err: &str) -> bool {
   const NEEDLES: &[&[u8]] = &[b"closed", b"timed out", b"not found", b"not in readable download state"];
   let bytes = err.as_bytes();
   (0..bytes.len()).any(|i| NEEDLES.iter().any(|n| bytes[i..].get(..n.len()).is_some_and(|w| w.eq_ignore_ascii_case(n))))
 }
-
 #[derive(Debug)]
 struct StreamHandle {
   stream_id: u64,
@@ -74,7 +71,6 @@ macro_rules! delegate_stream_handle {
     }
   };
 }
-
 #[derive(Debug)]
 pub struct HttpResponseStream {
   handle: StreamHandle,
@@ -83,7 +79,10 @@ pub struct HttpResponseStream {
 }
 impl HttpResponseStream {
   delegate_stream_handle!();
-  crate::wasi_http::impl_status_predicates!(status);
+  impl_status_predicates!(status);
+  pub const fn status(&self) -> u16 {
+    self.status
+  }
   pub const fn from_stream_id(stream_id: u64) -> Self {
     Self { handle: StreamHandle::new(stream_id), status: 0, headers: Vec::new() }
   }
@@ -130,7 +129,6 @@ impl From<HttpStreamOpenResponse> for HttpResponseStream {
     Self::from_open_response(resp)
   }
 }
-
 #[derive(Debug)]
 pub struct HttpRequestStream {
   handle: StreamHandle,

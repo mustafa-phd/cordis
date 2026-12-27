@@ -1,16 +1,16 @@
 //! Guest byte-bus runtime, local callback dispatch, and declarative RPC router.
+#[path = "host.rs"]
+mod host;
 use crate::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError};
-use crate::{HostLogLevel, String, Vec, decode_str, encode_str, host, vec};
+use crate::{HostLogLevel, String, ToString, Vec, vec};
 use alloc::{boxed::Box, rc::Rc};
 use cordis_integrity::{HeapTable, codec::PostcardDecodeError, fxhash::fx_hash_str, fxhash::fx_hash_str_pair};
 use core::cell::{Cell, RefCell};
 use serde::{Serialize, de::DeserializeOwned};
-
 type EventHandler = dyn FnMut(&[u8]) -> Result<(), String> + Send;
 type RpcHandler = dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send;
 type CallbackHandler = dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send;
 type DisposeCallback = Box<dyn FnOnce() + Send>;
-
 struct PairKey(Box<str>, usize);
 impl PairKey {
   #[inline(always)]
@@ -18,15 +18,10 @@ impl PairKey {
     let (kb, al, bl) = (self.0.as_bytes(), a.len(), b.len());
     self.1 == al && kb.len() == al + bl && &kb[al..] == b.as_bytes() && &kb[..al] == a.as_bytes()
   }
-  #[inline]
   fn from_pair((a, b): (&str, &str)) -> Self {
-    let mut s = String::with_capacity(a.len() + b.len());
-    s.push_str(a);
-    s.push_str(b);
-    Self(s.into_boxed_str(), a.len())
+    Self([a, b].concat().into_boxed_str(), a.len())
   }
 }
-
 struct StrTable<V>(HeapTable<Box<str>, V>);
 impl<V> Default for StrTable<V> {
   fn default() -> Self {
@@ -46,20 +41,26 @@ impl<V> StrTable<V> {
     self.0.upsert_by_hash(fx_hash_str(key), |k| &**k == key, || Box::from(key), val, true);
   }
 }
-
+#[cold]
+fn guest_err_str(e: GuestError) -> String {
+  e.to_string()
+}
 #[inline]
 pub(crate) fn decode_raw<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PostcardDecodeError> {
   cordis_integrity::codec::decode_postcard_with_limits(bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, DEFAULT_MAX_WIRE_DEPTH)
 }
 #[inline]
-pub(crate) fn decode_fast<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
-  decode_raw(bytes).map_err(GuestError::from)
+pub(crate) fn decode_str<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+  decode_raw(bytes).map_err(|e| guest_err_str(GuestError::from(e)))
+}
+#[inline]
+fn encode_str<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
+  cordis_integrity::codec::encode_postcard_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).map_err(|e| guest_err_str(GuestError::from(e)))
 }
 #[inline]
 pub(crate) fn with_encoded<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> R) -> Result<R, GuestError> {
   cordis_integrity::codec::with_encoded_postcard_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, f).map_err(GuestError::from)
 }
-
 struct RuntimeState {
   event_handlers: StrTable<Vec<Rc<RefCell<EventHandler>>>>,
   callback_handlers: HeapTable<PairKey, Rc<RefCell<CallbackHandler>>>,
@@ -79,7 +80,6 @@ std::thread_local! {
 fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
   RUNTIME.with(|cell| f(&mut cell.borrow_mut()))
 }
-
 pub fn log(level: HostLogLevel, message: &str) {
   host::log(level, message);
 }
@@ -108,7 +108,7 @@ pub fn unregister_callback(service: &str, method: &str) -> bool {
   with_state(|s| s.callback_handlers.remove_by_hash(fx_hash_str_pair(service, method), |k| k.matches((service, method))).is_some())
 }
 pub fn call<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, GuestError> {
-  decode_fast(&with_encoded(req, |payload| host::call(service, method, payload).map_err(GuestError::Host))??)
+  decode_raw(&with_encoded(req, |payload| host::call(service, method, payload).map_err(GuestError::Host))??).map_err(GuestError::from)
 }
 #[inline]
 pub fn call_raw(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -121,7 +121,6 @@ macro_rules! host_log_fns {
   ($($name:ident => $level:ident;)*) => { $(pub fn $name(message: &str) { log(HostLogLevel::$level, message); })* };
 }
 host_log_fns! { trace => Trace; debug => Debug; info => Info; warn => Warn; error => Error; }
-
 pub fn on_raw<F: FnMut(&[u8]) -> Result<(), String> + Send + 'static>(topic: &str, handler: F) -> Result<(), GuestError> {
   host::subscribe(topic).map_err(GuestError::Host)?;
   with_state(|state| {
@@ -137,53 +136,35 @@ fn typed_callback<Req: DeserializeOwned + 'static, Res: Serialize + 'static, F: 
 ) -> impl FnMut(&[u8]) -> Result<Vec<u8>, String> + Send + 'static {
   move |payload| encode_str(&handler(decode_str(payload)?)?)
 }
-
 #[cold]
-fn quoted_err(prefix: &str, val: &str) -> String {
-  let mut s = String::with_capacity(prefix.len() + val.len() + 1);
-  s.push_str(prefix);
-  s.push_str(val);
-  s.push('"');
+fn quoted_err(prefix: &str, name: &str) -> String {
+  let mut s = String::with_capacity(prefix.len() + name.len() + 1);
+  [prefix, name, "\""].into_iter().for_each(|p| s.push_str(p));
   s
 }
-
-enum EventBatch {
-  Empty,
-  One(Rc<RefCell<EventHandler>>),
-  Many(Vec<Rc<RefCell<EventHandler>>>),
+#[cold]
+fn svc_err(prefix: &str, service: &str, method: &str) -> String {
+  let mut s = String::with_capacity(prefix.len() + service.len() + method.len() + 11);
+  [prefix, service, "\" method \"", method, "\""].into_iter().for_each(|p| s.push_str(p));
+  s
 }
 fn dispatch_event_inner(topic: &str, payload: &[u8]) -> Result<(), String> {
   let batch = RUNTIME.with(|c| match c.borrow().event_handlers.get(topic).map(Vec::as_slice) {
-    None | Some([]) => EventBatch::Empty,
-    Some([single]) => EventBatch::One(Rc::clone(single)),
-    Some(many) => EventBatch::Many(many.to_vec()),
+    None | Some([]) => None,
+    Some([single]) => Some(Ok(Rc::clone(single))),
+    Some(many) => Some(Err(many.to_vec())),
   });
   let invoke = |h: &Rc<RefCell<EventHandler>>| h.try_borrow_mut().map_err(|_| quoted_err("reentrant event dispatch for topic \"", topic))?(payload);
   match batch {
-    EventBatch::Empty => Ok(()),
-    EventBatch::One(h) => invoke(&h),
-    EventBatch::Many(handlers) => handlers.iter().try_for_each(invoke),
+    None => Ok(()),
+    Some(Ok(h)) => invoke(&h),
+    Some(Err(handlers)) => handlers.iter().try_for_each(invoke),
   }
 }
 #[inline]
 pub fn dispatch_event(topic: &str, payload: &[u8]) -> Result<(), String> {
-  if !HAS_EVENTS.with(Cell::get) {
-    return Ok(());
-  }
-  dispatch_event_inner(topic, payload)
+  if !HAS_EVENTS.with(Cell::get) { Ok(()) } else { dispatch_event_inner(topic, payload) }
 }
-
-#[cold]
-fn svc_method_err(prefix: &str, service: &str, method: &str) -> String {
-  let mut s = String::with_capacity(prefix.len() + service.len() + method.len() + 11);
-  s.push_str(prefix);
-  s.push_str(service);
-  s.push_str("\" method \"");
-  s.push_str(method);
-  s.push('"');
-  s
-}
-
 enum DispatchTarget {
   Callback(Rc<RefCell<CallbackHandler>>),
   Service(Rc<RefCell<RpcHandler>>),
@@ -198,18 +179,16 @@ pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<
     (!s.service_handlers.0.is_empty()).then(|| s.service_handlers.get(service).map(|h| DispatchTarget::Service(Rc::clone(h)))).flatten()
   });
   match target {
-    Some(DispatchTarget::Callback(cb)) => cb.try_borrow_mut().map_err(|_| svc_method_err("reentrant call to service \"", service, method))?(payload),
-    Some(DispatchTarget::Service(h)) => h.try_borrow_mut().map_err(|_| svc_method_err("reentrant call to service \"", service, method))?(method, payload),
-    None => Err(svc_method_err("no handler registered for service \"", service, method)),
+    Some(DispatchTarget::Callback(cb)) => cb.try_borrow_mut().map_err(|_| svc_err("reentrant call to service \"", service, method))?(payload),
+    Some(DispatchTarget::Service(h)) => h.try_borrow_mut().map_err(|_| svc_err("reentrant call to service \"", service, method))?(method, payload),
+    None => Err(svc_err("no handler registered for service \"", service, method)),
   }
 }
-
 pub fn run_disposers() {
   HAS_EVENTS.with(|f| f.set(false));
   let RuntimeState { disposers, .. } = with_state(core::mem::take);
   disposers.into_iter().rev().for_each(|cb| cb());
 }
-
 #[derive(Default)]
 pub struct ServiceRouter {
   handlers: StrTable<Box<CallbackHandler>>,
@@ -233,7 +212,6 @@ impl ServiceRouter {
     provide(service, move |method, payload| self.dispatch(method, payload))
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
-pub use crate::host::{NativeHostOverride, with_native_host};
+pub use host::{NativeHostOverride, with_native_host};

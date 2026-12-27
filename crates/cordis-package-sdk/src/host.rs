@@ -1,21 +1,19 @@
 #[cfg(target_arch = "wasm32")]
 mod imp {
-  pub(crate) use crate::wit::cordis::plugin::host::{call, emit, provide, subscribe};
-  use crate::{HostLogLevel, wit::cordis::plugin::host as wit_host};
-  pub(crate) fn log(level: HostLogLevel, message: &str) {
-    wit_host::log(
-      match level {
-        HostLogLevel::Trace => wit_host::Level::Trace,
-        HostLogLevel::Debug => wit_host::Level::Debug,
-        HostLogLevel::Info => wit_host::Level::Info,
-        HostLogLevel::Warn => wit_host::Level::Warn,
-        HostLogLevel::Error => wit_host::Level::Error,
-      },
-      message,
-    );
+  pub use crate::wit::cordis::plugin::host::{call, emit, provide, subscribe};
+  use crate::{HostLogLevel as H, wit::cordis::plugin::host as wit_host};
+  pub fn log(level: H, message: &str) {
+    use wit_host::Level as W;
+    let l = match level {
+      H::Trace => W::Trace,
+      H::Debug => W::Debug,
+      H::Info => W::Info,
+      H::Warn => W::Warn,
+      H::Error => W::Error,
+    };
+    wit_host::log(l, message);
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
   use crate::{HostLogLevel, String, Vec};
@@ -47,17 +45,17 @@ mod imp {
   fn check_flag(pred: impl FnOnce(&NativeHostOverride) -> bool) -> Result<(), String> {
     OVERRIDE.with(|s| if s.borrow().as_ref().is_some_and(pred) { Ok(()) } else { unsupported() })
   }
-  pub(crate) fn log(_level: HostLogLevel, _message: &str) {}
-  pub(crate) fn subscribe(_topic: &str) -> Result<(), String> {
+  pub fn log(_level: HostLogLevel, _message: &str) {}
+  pub fn subscribe(_topic: &str) -> Result<(), String> {
     check_flag(|o| o.allow_subscribe)
   }
-  pub(crate) fn emit(_topic: &str, _payload: &[u8]) -> Result<u32, String> {
+  pub fn emit(_topic: &str, _payload: &[u8]) -> Result<u32, String> {
     unsupported()
   }
-  pub(crate) fn provide(_service: &str) -> Result<(), String> {
+  pub fn provide(_service: &str) -> Result<(), String> {
     check_flag(|o| o.allow_provide)
   }
-  pub(crate) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+  pub fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
     let Some(mut h) = OVERRIDE.with(|s| s.borrow_mut().as_mut().and_then(|o| o.on_call.take())) else { return unsupported() };
     let res = h(service, method, payload);
     OVERRIDE.with(|s| {
@@ -68,8 +66,7 @@ mod imp {
     res
   }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use imp::{NativeHostOverride, with_native_host};
-pub(crate) use imp::{call, emit, log, provide, subscribe};
+pub(super) use imp::{call, emit, log, provide, subscribe};
