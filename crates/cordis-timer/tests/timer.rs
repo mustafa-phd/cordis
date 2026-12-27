@@ -4821,4 +4821,456 @@ mod native {
     }
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn allow_all_backoff_async_failures_sync_panics_recovery_and_cron() {
+    use cordis_timer::OverlapPolicy;
+    use tokio::sync::Notify;
+    let (root, timer) = (Context::new(), TimerService);
+    let _err_sub = root.on_error(|_| Ok(())).unwrap();
+
+    // 1. AllowAll + Backoff on spawned async failures: backoff longer than interval, cap, and recovery.
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+      let attempt = Arc::new(AtomicUsize::new(0));
+      let attempt_c = Arc::clone(&attempt);
+      let h = timer
+        .try_schedule_in(
+          &root,
+          TimerSchedule::Every(ms(50)),
+          opts().with_overlap(OverlapPolicy::AllowAll).with_failure_policy(FailurePolicy::Backoff { initial_delay: ms(120), max_delay: ms(300), multiplier: 2 }),
+          move || {
+            let n = attempt_c.fetch_add(1, Ordering::SeqCst) + 1;
+            let tx = tx.clone();
+            async move {
+              let _ = tx.send((n, tokio::time::Instant::now()));
+              if n <= 3 { Err(CoreError::custom(format!("allow_all backoff err {n}"))) } else { Ok(()) }
+            }
+          },
+        )
+        .unwrap();
+      let t0 = tokio::time::Instant::now();
+      adv(50).await;
+      let (n1, at1) = recv_tick(&mut rx, "allow_all backoff run 1").await;
+      assert_eq!((n1, at1.duration_since(t0)), (1, ms(50)));
+      yield_until(|| h.consecutive_failures() == 1 && !h.is_running(), "run 1 failed").await;
+      adv_y(119).await;
+      assert!(rx.try_recv().is_err(), "AllowAll backoff 1 (120ms) must push out normal 50ms interval");
+      adv(1).await;
+      let (n2, at2) = recv_tick(&mut rx, "allow_all backoff run 2").await;
+      assert_eq!((n2, at2.duration_since(at1)), (2, ms(120)));
+      yield_until(|| h.consecutive_failures() == 2 && !h.is_running(), "run 2 failed").await;
+      adv_y(239).await;
+      assert!(rx.try_recv().is_err(), "AllowAll backoff 2 (240ms) must not fire early");
+      adv(1).await;
+      let (n3, at3) = recv_tick(&mut rx, "allow_all backoff run 3").await;
+      assert_eq!((n3, at3.duration_since(at2)), (3, ms(240)));
+      yield_until(|| h.consecutive_failures() == 3 && !h.is_running(), "run 3 failed").await;
+      adv_y(299).await;
+      assert!(rx.try_recv().is_err(), "AllowAll backoff 3 (capped 300ms) must not fire early");
+      adv(1).await;
+      let (n4, at4) = recv_tick(&mut rx, "allow_all backoff run 4 recovery").await;
+      assert_eq!((n4, at4.duration_since(at3)), (4, ms(300)));
+      yield_until(|| h.consecutive_failures() == 0 && !h.is_running(), "run 4 recovered").await;
+      assert_eq!((h.error_count(), h.consecutive_failures()), (3, 0));
+      adv_y(49).await;
+      assert!(rx.try_recv().is_err(), "normal 50ms cadence must not fire early after recovery");
+      adv(1).await;
+      let (n5, at5) = recv_tick(&mut rx, "allow_all backoff run 5 normal").await;
+      assert_eq!((n5, at5.duration_since(at4)), (5, ms(50)));
+      h.cancel();
+    }
+
+    // 2. AllowAll + Backoff on synchronous task-factory panics + recovery.
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+      let attempt = Arc::new(AtomicUsize::new(0));
+      let attempt_c = Arc::clone(&attempt);
+      let h = timer
+        .schedule_in(
+          &root,
+          TimerSchedule::Every(ms(40)),
+          opts().with_overlap(OverlapPolicy::AllowAll).with_failure_policy(FailurePolicy::Backoff { initial_delay: ms(100), max_delay: ms(250), multiplier: 2 }),
+          move || {
+            let n = attempt_c.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = tx.send((n, tokio::time::Instant::now()));
+            if n <= 2 {
+              panic!("allow_all sync panic {n}");
+            }
+            async {}
+          },
+        )
+        .unwrap();
+      let t0 = tokio::time::Instant::now();
+      adv(40).await;
+      let (n1, at1) = recv_tick(&mut rx, "sync panic run 1").await;
+      assert_eq!((n1, at1.duration_since(t0)), (1, ms(40)));
+      yield_until(|| h.consecutive_failures() == 1, "sync panic 1 recorded").await;
+      adv_y(99).await;
+      assert!(rx.try_recv().is_err(), "sync panic backoff 1 (100ms) must not fire at 40ms interval");
+      adv(1).await;
+      let (n2, at2) = recv_tick(&mut rx, "sync panic run 2").await;
+      assert_eq!((n2, at2.duration_since(at1)), (2, ms(100)));
+      yield_until(|| h.consecutive_failures() == 2, "sync panic 2 recorded").await;
+      adv_y(199).await;
+      assert!(rx.try_recv().is_err(), "sync panic backoff 2 (200ms) must not fire early");
+      adv(1).await;
+      let (n3, at3) = recv_tick(&mut rx, "sync panic run 3 recovery").await;
+      assert_eq!((n3, at3.duration_since(at2)), (3, ms(200)));
+      yield_until(|| h.consecutive_failures() == 0 && !h.is_running(), "sync panic recovered").await;
+      adv(40).await;
+      let (n4, at4) = recv_tick(&mut rx, "sync panic run 4 normal").await;
+      assert_eq!((n4, at4.duration_since(at3)), (4, ms(40)));
+      h.cancel();
+    }
+
+    // 3. AllowAll + Backoff with Cron: clears cron target during backoff, restores cron cadence on recovery, respects end_at_ms.
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+      let attempt = Arc::new(AtomicUsize::new(0));
+      let attempt_c = Arc::clone(&attempt);
+      let h = timer
+        .try_schedule_in(
+          &root,
+          TimerSchedule::Cron(cron("* * * * * *")),
+          opts().with_overlap(OverlapPolicy::AllowAll).with_failure_policy(FailurePolicy::Backoff { initial_delay: ms(150), max_delay: ms(500), multiplier: 2 }),
+          move || {
+            let n = attempt_c.fetch_add(1, Ordering::SeqCst) + 1;
+            let tx = tx.clone();
+            async move {
+              let _ = tx.send((n, tokio::time::Instant::now()));
+              if n == 1 { Err(CoreError::custom("allow_all cron err")) } else { Ok(()) }
+            }
+          },
+        )
+        .unwrap();
+      adv_s(2).await;
+      let (c1, t1) = recv_tick(&mut rx, "allow_all cron 1").await;
+      assert_eq!(c1, 1);
+      yield_until(|| h.consecutive_failures() == 1 && !h.is_running(), "allow_all cron 1 failed").await;
+      adv_y(149).await;
+      assert!(rx.try_recv().is_err(), "cron backoff must not fire early");
+      adv(1).await;
+      let (c2, t2) = recv_tick(&mut rx, "allow_all cron 2 backoff").await;
+      assert_eq!((c2, t2.duration_since(t1)), (2, ms(150)));
+      yield_until(|| h.consecutive_failures() == 0 && !h.is_running(), "allow_all cron 2 recovered").await;
+      adv_s(2).await;
+      let (c3, _) = recv_tick(&mut rx, "allow_all cron 3 normal").await;
+      assert_eq!(c3, 3);
+      h.cancel();
+
+      let now_ms = clock_now_ms(&root, &timer);
+      let h_end = timer
+        .try_schedule_in(
+          &root,
+          TimerSchedule::Every(ms(50)),
+          opts().with_overlap(OverlapPolicy::AllowAll).with_end_at_ms(now_ms + 100).with_failure_policy(FailurePolicy::Backoff { initial_delay: ms(200), max_delay: ms(500), multiplier: 2 }),
+          || async { Err::<(), CoreError>(CoreError::custom("allow_all end_at fail")) },
+        )
+        .unwrap();
+      adv(50).await;
+      yield_until(|| !h_end.is_active() && !h_end.is_running(), "allow_all end_at backoff eviction").await;
+      assert_eq!((h_end.runs(), h_end.error_count()), (1, 1));
+    }
+
+    // 4. Concurrent AllowAll failures reconcile backoff cleanly (higher streak wins, zero leaks).
+    {
+      let gate1 = Arc::new(Notify::new());
+      let gate2 = Arc::new(Notify::new());
+      let (tx, mut rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+      let started = Arc::new(AtomicUsize::new(0));
+      let (g1, g2, s_c) = (Arc::clone(&gate1), Arc::clone(&gate2), Arc::clone(&started));
+      let h = timer
+        .try_schedule_in(
+          &root,
+          TimerSchedule::Every(ms(50)),
+          opts().with_overlap(OverlapPolicy::AllowAll).with_failure_policy(FailurePolicy::Backoff { initial_delay: ms(100), max_delay: ms(400), multiplier: 2 }),
+          move || {
+            let n = s_c.fetch_add(1, Ordering::SeqCst) + 1;
+            let (g1, g2, tx) = (Arc::clone(&g1), Arc::clone(&g2), tx.clone());
+            async move {
+              let _ = tx.send((n, tokio::time::Instant::now()));
+              match n {
+                1 => {
+                  g1.notified().await;
+                  Err(CoreError::custom("concurrent fail 1"))
+                }
+                2 => {
+                  g2.notified().await;
+                  Err(CoreError::custom("concurrent fail 2"))
+                }
+                _ => Ok(()),
+              }
+            }
+          },
+        )
+        .unwrap();
+      adv(50).await;
+      assert_eq!(recv_tick(&mut rx, "concurrent run 1").await.0, 1);
+      adv(50).await;
+      assert_eq!(recv_tick(&mut rx, "concurrent run 2").await.0, 2);
+      // Fail run 1 (streak=1, 100ms) then fail run 2 (streak=2, 200ms).
+      let fail_at = tokio::time::Instant::now();
+      gate1.notify_one();
+      yield_until(|| h.consecutive_failures() == 1, "concurrent fail 1 recorded").await;
+      gate2.notify_one();
+      yield_until(|| h.consecutive_failures() == 2 && !h.is_running(), "concurrent fail 2 recorded").await;
+      adv_y(199).await;
+      assert!(rx.try_recv().is_err(), "streak=2 backoff (200ms) must hold before run 3");
+      adv(1).await;
+      let (n3, at3) = recv_tick(&mut rx, "concurrent run 3 after reconciled backoff").await;
+      assert_eq!((n3, at3.duration_since(fail_at)), (3, ms(200)));
+      yield_until(|| h.consecutive_failures() == 0 && !h.is_running(), "concurrent run 3 recovered").await;
+      h.cancel();
+    }
+
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn debounce_in_coalescing_cancel_reentrancy_and_fiber_disposal() {
+    use cordis_timer::ScheduledHandle;
+    let (root, timer) = (Context::new(), TimerService);
+
+    // 1. Coalescing + argument replacement + cloneable handle.
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+      let dropped = Arc::new(AtomicUsize::new(0));
+      struct DropPayload(usize, Arc<AtomicUsize>);
+      impl Drop for DropPayload {
+        fn drop(&mut self) {
+          self.1.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+      let h: ScheduledHandle<DropPayload> = timer.debounce_in(&root, ms(100), move |p: DropPayload| {
+        let _ = tx.send((p.0, tokio::time::Instant::now()));
+      });
+      let h_clone = h.clone();
+      assert!(!h.is_disposed());
+      assert_eq!(timer.active_count(), 0);
+
+      h.call(DropPayload(1, Arc::clone(&dropped)));
+      assert_eq!(timer.active_count(), 1);
+      adv_y(60).await;
+      assert!(rx.try_recv().is_err(), "debounce must not fire before delay");
+      h_clone.call(DropPayload(2, Arc::clone(&dropped)));
+      assert_eq!(dropped.load(Ordering::SeqCst), 1, "superseded payload must be dropped immediately");
+      adv_y(60).await;
+      assert!(rx.try_recv().is_err(), "second call must reset debounce deadline");
+      let t_last = tokio::time::Instant::now();
+      h.call(DropPayload(3, Arc::clone(&dropped)));
+      assert_eq!(dropped.load(Ordering::SeqCst), 2);
+      adv_y(99).await;
+      assert!(rx.try_recv().is_err(), "debounce must not fire 1ms early");
+      adv(1).await;
+      let (val, fired_at) = recv_tick(&mut rx, "debounced latest payload").await;
+      assert_eq!((val, fired_at.duration_since(t_last)), (3, ms(100)));
+      yield_until(|| timer.active_count() == 0, "debounce timer evicted after fire").await;
+      assert_eq!(dropped.load(Ordering::SeqCst), 3);
+
+      // Manual cancel / dispose cancels pending timer and turns later calls into no-ops.
+      h.call(DropPayload(4, Arc::clone(&dropped)));
+      assert_eq!(timer.active_count(), 1);
+      h.cancel();
+      assert!(h.is_disposed());
+      assert!(h_clone.is_disposed());
+      assert_eq!(timer.active_count(), 0);
+      assert_eq!(dropped.load(Ordering::SeqCst), 4, "cancel must drop buffered payload");
+      h_clone.call(DropPayload(5, Arc::clone(&dropped)));
+      assert_eq!(timer.active_count(), 0);
+      adv_y(200).await;
+      assert!(rx.try_recv().is_err(), "disposed debounce handle must never fire");
+    }
+
+    // 2. Re-entrant trigger from inside callback preserves newly scheduled timer.
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+      let slot: Arc<std::sync::Mutex<Option<ScheduledHandle<usize>>>> = Arc::new(std::sync::Mutex::new(None));
+      let slot_c = Arc::clone(&slot);
+      let h = timer.debounce_in(&root, ms(50), move |v: usize| {
+        let _ = tx.send(v);
+        if v == 1
+          && let Some(handle) = slot_c.lock().unwrap().as_ref()
+        {
+          handle.call(2);
+        }
+      });
+      *slot.lock().unwrap() = Some(h.clone());
+      h.call(1);
+      adv(50).await;
+      assert_eq!(recv_tick(&mut rx, "re-entrant debounce 1").await, 1);
+      adv_y(49).await;
+      assert!(rx.try_recv().is_err(), "re-entrant debounce 2 must wait full delay");
+      adv(1).await;
+      assert_eq!(recv_tick(&mut rx, "re-entrant debounce 2").await, 2);
+      yield_until(|| timer.active_count() == 0, "re-entrant debounce drained").await;
+      slot.lock().unwrap().take();
+      h.dispose();
+    }
+
+    // 3. Fiber disposal automatically cancels pending timer, drops buffered payload, and leaves active_count() == 0.
+    {
+      let (child, child_ctx) = spawn_child_ctx(&root).await;
+      let dropped = Arc::new(AtomicUsize::new(0));
+      let fired = Arc::new(AtomicUsize::new(0));
+      struct GuardDrop(Arc<AtomicUsize>);
+      impl Drop for GuardDrop {
+        fn drop(&mut self) {
+          self.0.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+      let f_c = Arc::clone(&fired);
+      let h = timer.debounce_in(&child_ctx, ms(100), move |_g: GuardDrop| {
+        f_c.fetch_add(1, Ordering::SeqCst);
+      });
+      h.call(GuardDrop(Arc::clone(&dropped)));
+      assert_eq!(timer.active_count(), 1);
+      child.dispose().await.unwrap();
+      assert!(h.is_disposed());
+      assert_eq!(timer.active_count(), 0);
+      assert_eq!(dropped.load(Ordering::SeqCst), 1, "fiber disposal must drop buffered debounce payload");
+      h.call(GuardDrop(Arc::clone(&dropped)));
+      assert_eq!(timer.active_count(), 0);
+      adv_y(200).await;
+      assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+      // Creating debounce_in on an already-disposed context returns a disposed handle immediately.
+      let dead = timer.debounce_in(&child_ctx, ms(50), |_: ()| {});
+      assert!(dead.is_disposed());
+      dead.call(());
+      assert_eq!(timer.active_count(), 0);
+    }
+
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn throttle_in_leading_trailing_no_trailing_reentrancy_and_fiber_disposal() {
+    use cordis_timer::ScheduledHandle;
+    let (root, timer) = (Context::new(), TimerService);
+
+    // 1. trailing = true: immediate leading edge, single trailing call with latest payload, next leading after window.
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+      let h = timer.throttle_in(&root, ms(100), true, move |v: usize| {
+        let _ = tx.send((v, tokio::time::Instant::now()));
+      });
+      let t0 = tokio::time::Instant::now();
+      h.call(1);
+      let (v1, at1) = rx.try_recv().expect("leading call must execute synchronously");
+      assert_eq!((v1, at1.duration_since(t0)), (1, Duration::ZERO));
+      assert_eq!(timer.active_count(), 0);
+
+      adv_y(20).await;
+      h.call(2);
+      assert!(rx.try_recv().is_err(), "call inside window must not fire immediately");
+      assert_eq!(timer.active_count(), 1);
+      adv_y(30).await;
+      h.call(3);
+      assert_eq!(timer.active_count(), 1, "subsequent trailing calls must reuse single pending timer");
+      adv_y(49).await;
+      assert!(rx.try_recv().is_err(), "trailing call must wait until end of window");
+      adv(1).await;
+      let (v2, at2) = recv_tick(&mut rx, "throttle trailing call").await;
+      assert_eq!((v2, at2.duration_since(t0)), (3, ms(100)));
+      yield_until(|| timer.active_count() == 0, "throttle trailing timer evicted").await;
+
+      // After full window passes since trailing run, next call runs on leading edge again.
+      adv_y(100).await;
+      let t_lead2 = tokio::time::Instant::now();
+      h.call(4);
+      let (v3, at3) = rx.try_recv().expect("post-window call must execute synchronously on leading edge");
+      assert_eq!((v3, at3.duration_since(t_lead2)), (4, Duration::ZERO));
+
+      // Manual dispose cancels pending trailing call and marks handle disposed.
+      adv_y(10).await;
+      h.call(5);
+      assert_eq!(timer.active_count(), 1);
+      h.dispose();
+      assert!(h.is_disposed());
+      assert_eq!(timer.active_count(), 0);
+      h.call(6);
+      adv_y(200).await;
+      assert!(rx.try_recv().is_err());
+    }
+
+    // 2. trailing = false: immediate leading edge, calls inside window are dropped with zero scheduled timers.
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+      let h = timer.throttle_in(&root, ms(100), false, move |v: usize| {
+        let _ = tx.send(v);
+      });
+      h.call(10);
+      assert_eq!(rx.try_recv().unwrap(), 10);
+      adv_y(30).await;
+      h.call(11);
+      h.call(12);
+      assert_eq!(timer.active_count(), 0, "trailing=false must never schedule trailing timer");
+      adv_y(100).await;
+      assert!(rx.try_recv().is_err(), "dropped calls must never fire");
+      h.call(13);
+      assert_eq!(rx.try_recv().unwrap(), 13);
+      h.cancel();
+      assert!(h.is_disposed());
+    }
+
+    // 3. Re-entrant trigger from inside both leading and trailing callbacks preserves newly scheduled timer.
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+      let slot: Arc<std::sync::Mutex<Option<ScheduledHandle<usize>>>> = Arc::new(std::sync::Mutex::new(None));
+      let slot_c = Arc::clone(&slot);
+      let h = timer.throttle_in(&root, ms(50), true, move |v: usize| {
+        let _ = tx.send(v);
+        if v < 3
+          && let Some(handle) = slot_c.lock().unwrap().as_ref()
+        {
+          handle.call(v + 1);
+        }
+      });
+      *slot.lock().unwrap() = Some(h.clone());
+      h.call(1);
+      assert_eq!(rx.try_recv().unwrap(), 1, "leading call 1 runs immediately");
+      assert_eq!(timer.active_count(), 1, "re-entrant call 2 from leading callback must be preserved");
+      adv(50).await;
+      assert_eq!(recv_tick(&mut rx, "re-entrant throttle trailing 2").await, 2);
+      adv(50).await;
+      assert_eq!(recv_tick(&mut rx, "re-entrant throttle trailing 3").await, 3);
+      yield_until(|| timer.active_count() == 0, "re-entrant throttle drained").await;
+      slot.lock().unwrap().take();
+      h.dispose();
+    }
+
+    // 4. Fiber disposal cancels pending trailing timer, drops payload, leaves active_count() == 0.
+    {
+      let (child, child_ctx) = spawn_child_ctx(&root).await;
+      let dropped = Arc::new(AtomicUsize::new(0));
+      let calls = Arc::new(AtomicUsize::new(0));
+      struct Payload(Arc<AtomicUsize>);
+      impl Drop for Payload {
+        fn drop(&mut self) {
+          self.0.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+      let c_c = Arc::clone(&calls);
+      let h = timer.throttle_in(&child_ctx, ms(100), true, move |_p: Payload| {
+        c_c.fetch_add(1, Ordering::SeqCst);
+      });
+      h.call(Payload(Arc::clone(&dropped)));
+      assert_eq!((calls.load(Ordering::SeqCst), dropped.load(Ordering::SeqCst)), (1, 1));
+      h.call(Payload(Arc::clone(&dropped)));
+      assert_eq!(timer.active_count(), 1);
+      child.dispose().await.unwrap();
+      assert!(h.is_disposed());
+      assert_eq!(timer.active_count(), 0);
+      assert_eq!(dropped.load(Ordering::SeqCst), 2, "fiber disposal must drop buffered throttle payload");
+      h.call(Payload(Arc::clone(&dropped)));
+      adv_y(200).await;
+      assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
 }
