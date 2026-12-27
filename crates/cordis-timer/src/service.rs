@@ -1204,12 +1204,18 @@ struct RepeatBody {
   logical_deadline: Option<Instant>,
   repeat_deadline: Option<Instant>,
   backoff_override: Option<(Option<Instant>, Option<i64>)>,
+  schedule_epoch: u64,
 }
 impl RepeatBody {
+  #[inline]
+  fn bump_schedule_epoch(&mut self) {
+    self.schedule_epoch = self.schedule_epoch.wrapping_add(1);
+  }
   #[inline]
   fn clear_deadline_and_signal(&mut self, clock: &VirtualClock) {
     self.repeat_deadline = None;
     self.backoff_override = None;
+    self.bump_schedule_epoch();
     self.ctrl.set_deadline(clock, None);
     self.ctrl.signal_change();
   }
@@ -1284,6 +1290,7 @@ impl JobRecord {
       rb.backoff_override = None;
       rb.ctrl.set_deadline(clock, plan.chunk_deadline);
       if signal_ctrl {
+        rb.bump_schedule_epoch();
         rb.ctrl.signal_change();
       }
     }
@@ -2382,7 +2389,9 @@ fn register_job(ctx: &Context, kind: RegisterKind, extra: Option<Box<JobExtra>>)
             } else {
               let (body, after_delay) = match kind_opt.take() {
                 Some(RegisterKind::After(task, delay)) => (JobBody::After(Some(task)), Some(delay)),
-                Some(RegisterKind::Repeat(spec, ctrl)) => (JobBody::Repeat(Box::new(RepeatBody { spec, ctrl, logical_deadline: None, repeat_deadline: None, backoff_override: None })), None),
+                Some(RegisterKind::Repeat(spec, ctrl)) => {
+                  (JobBody::Repeat(Box::new(RepeatBody { spec, ctrl, logical_deadline: None, repeat_deadline: None, backoff_override: None, schedule_epoch: 0 })), None)
+                }
                 None => return Err(ScheduleError::RuntimeUnavailable),
               };
               let sig = signal_opt.take().unwrap_or_else(|| ctx.fiber().signal());
@@ -2820,6 +2829,7 @@ impl Scheduler {
     if job.state.defers_schedule_while_running(prev) {
       if let JobBody::Repeat(rb) = &mut job.body {
         rb.logical_deadline = Some(now);
+        rb.bump_schedule_epoch();
         rb.ctrl.signal_change();
       }
       return Some((None, false, None));
@@ -3591,6 +3601,7 @@ fn apply_allow_all_backoff(sched: &Scheduler, state: &JobState, delay: Duration,
     job.apply_repeat_plan(&plan, &sched.clock, false);
     if let JobBody::Repeat(rb) = &mut job.body {
       rb.backoff_override = Some((plan.chunk_deadline, plan.target_ms));
+      rb.bump_schedule_epoch();
       rb.ctrl.signal_change();
     }
   } else {
@@ -3779,6 +3790,7 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
   let overlap = state.overlap_policy();
   let mut cur = RepeatCursor { chunk: initial_plan.chunk_deadline, rem: initial_plan.extra_remaining, logical: initial_plan.logical_deadline, target_ms: initial_plan.target_ms };
   let mut local_epoch = 0u64;
+  let mut local_schedule_epoch = 0u64;
   let mut carried_now: Option<(Instant, i64)> = None;
   let mut sleep = pin!(tokio::time::sleep_until(Instant::now()));
   let mut ctrl_notified = pin!(ctrl.notify.notified());
@@ -3810,24 +3822,29 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
       carried_now = None;
       let mut sync_evicted = None;
       let mut ctrl_anchor = None;
-      let (should_exit, stop_allow_all, synced_active) = {
+      let (should_exit, stop_allow_all, synced_active, schedule_changed) = {
         let mut inner = lock(&shard.inner);
         let Some((slot, job)) = inner.get_mut_by_id(state.id) else { return };
         let epoch_now = ctrl.epoch.load(Ordering::Acquire);
         if check_cancelled_or_disposed(&job.state, &job.ctx) {
           guard.cancelled = true;
           sync_evicted = inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED).map(|(ev, _)| ev);
-          (true, false, false)
+          (true, false, false, false)
         } else if active_run.is_none() && should_stop_repeat(&job.state, shard, None, true) {
           if overlap == OverlapPolicy::AllowAll {
-            (false, true, false)
+            (false, true, false, false)
           } else {
             guard.cancelled = false;
             sync_evicted = inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED).map(|(ev, _)| ev);
-            (true, false, false)
+            (true, false, false, false)
           }
         } else {
-          if let JobBody::Repeat(rb) = &mut job.body {
+          let mut schedule_changed = false;
+          if let JobBody::Repeat(rb) = &mut job.body
+            && rb.schedule_epoch != local_schedule_epoch
+          {
+            schedule_changed = true;
+            local_schedule_epoch = rb.schedule_epoch;
             spec = rb.spec.clone();
             if active_run.is_some() {
               ctrl_anchor = rb.logical_deadline.take();
@@ -3844,7 +3861,7 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
               cur.logical = rb.logical_deadline;
             }
           }
-          if active_run.is_none() {
+          if schedule_changed && active_run.is_none() {
             cur.rem = job.remaining;
           }
           if job.trigger_pending > 0 && !job.state.has_reached_max_runs() {
@@ -3860,7 +3877,7 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
             fire_time_ms = now_ms;
           }
           local_epoch = epoch_now.wrapping_sub(u64::from(job.trigger_pending > 0));
-          (false, false, active_run.is_some())
+          (false, false, active_run.is_some(), schedule_changed)
         }
       };
       if let Some(ev) = sync_evicted {
@@ -3875,6 +3892,9 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
       }
       if synced_active {
         if is_manual_trigger {
+          if schedule_changed {
+            cur.clear();
+          }
           let _ = cancel_active_run(&mut active_run, state.cancel_grace_period()).await;
         } else {
           if let Some(run) = active_run.as_mut() {
@@ -4170,10 +4190,14 @@ async fn repeat_loop<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'sta
         let _ = guard.clear_running();
         true
       } else {
-        let was_rescheduled = ctrl.epoch.load(Ordering::Acquire) != local_epoch;
-        if let JobBody::Repeat(rb) = &job.body {
-          spec = rb.spec.clone();
-        }
+        let was_rescheduled = match &job.body {
+          JobBody::Repeat(rb) if rb.schedule_epoch != local_schedule_epoch => {
+            spec = rb.spec.clone();
+            local_schedule_epoch = rb.schedule_epoch;
+            true
+          }
+          _ => false,
+        };
         let _ = guard.clear_running();
         if let RepeatDisposition::Backoff(_, _) = disposition {
           if let JobBody::Repeat(rb) = &mut job.body {
