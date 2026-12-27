@@ -2345,3 +2345,96 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
   let _ = compile_bytes(&loader_race, "after-clear", wasm_a, CompileOptions::default()).await.unwrap();
   assert_eq!(loader_race.compile_count(), before + 1, "clear_component_cache must leave last_compiled empty");
 }
+
+#[tokio::test]
+async fn wasi_fuel_reconciliation_prevents_combined_overrun_and_reports_exact_metrics() {
+  let ctx = Context::new();
+  // Component with 3 modes in on-event topic:
+  // 'a' = WASM loop (~40k fuel) THEN wasi:clocks/monotonic-clock.now (60k WASI fuel)
+  // 'b' = wasi:clocks/monotonic-clock.now (60k WASI fuel) THEN WASM loop (~40k fuel)
+  // 'c' = wasi:clocks/monotonic-clock.now + tiny loop (within 100k budget)
+  let wat = r#"
+    (component
+      (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+        (export "now" (func (result u64)))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $clk "now" (func $now_fn))
+      (core func $f_now (canon lower (func $now_fn)))
+      (core module $m
+        (import "env" "memory" (memory 1))
+        (import "c" "now" (func $now (result i64)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+          (local $mode i32) (local $i i32)
+          (local.set $mode (i32.load8_u (local.get 0)))
+          (if (i32.eq (local.get $mode) (i32.const 97)) (then
+            (loop $l1 (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l1 (i32.lt_u (local.get $i) (i32.const 12000))))
+            (drop (call $now))
+            (return (i32.const 0))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 98)) (then
+            (drop (call $now))
+            (loop $l2 (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l2 (i32.lt_u (local.get $i) (i32.const 12000))))
+            (return (i32.const 0))
+          ))
+          (drop (call $now))
+          (loop $l3 (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l3 (i32.lt_u (local.get $i) (i32.const 200))))
+          (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "c" (instance (export "now" (func $f_now))))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest
+        (export "apply" (func $apply))
+        (export "dispose" (func $dispose))
+        (export "on-event" (func $on_event))
+        (export "on-call" (func $on_call))
+      )
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#;
+  let wasm = wat::parse_str(wat).expect("parse wasi fuel wat");
+
+  // 1. Both WASM-then-WASI ('a') and WASI-then-WASM ('b') must trap with OutOfFuel at 100_000.
+  for mode in ["a", "b"] {
+    let loader = permissive_loader(WasmResourceLimits { initial_fuel: Some(100_000), host_call_fuel_cost: Some(60_000), epoch_deadline: None, epoch_tick_interval: None, ..Default::default() });
+    let (fiber, handle, obs) = mount_active(&ctx, &loader, "wasi-fuel", wasm.clone(), Inject::default(), None, None).await;
+    let err = handle.call_event(mode, vec![]).await.expect_err(&format!("mode {mode} must trap with OutOfFuel"));
+    assert_eq!(err.trap_kind(), Some(&WasmTrapKind::OutOfFuel { budget: Some(100_000) }), "mode {mode} unexpected error: {err}");
+    assert_eq!(obs.last_fuel_consumed(), 100_000, "mode {mode} reconciled OutOfFuel must report exact 100_000 budget");
+    fiber.dispose().await.unwrap();
+  }
+
+  // 2. Within-budget call succeeds and reports combined WASM + WASI fuel.
+  let ok_loader = permissive_loader(WasmResourceLimits { initial_fuel: Some(100_000), host_call_fuel_cost: Some(25_000), epoch_deadline: None, epoch_tick_interval: None, ..Default::default() });
+  let (f_ok, h_ok, o_ok) = mount_active(&ctx, &ok_loader, "wasi-fuel-ok", wasm.clone(), Inject::default(), None, None).await;
+  h_ok.call_event("c", vec![]).await.expect("within-budget call must succeed");
+  let used = o_ok.last_fuel_consumed();
+  assert!(used > 25_000 && used < 100_000, "expected combined WASM+WASI fuel in (25_000, 100_000), got {used}");
+  f_ok.dispose().await.unwrap();
+
+  // 3. Unbounded (initial_fuel: None) still reports combined WASM + WASI fuel accurately.
+  let unb_loader = permissive_loader(WasmResourceLimits { initial_fuel: None, host_call_fuel_cost: Some(30_000), epoch_deadline: None, epoch_tick_interval: None, ..Default::default() });
+  let (f_unb, h_unb, o_unb) = mount_active(&ctx, &unb_loader, "wasi-fuel-unb", wasm, Inject::default(), None, None).await;
+  h_unb.call_event("c", vec![]).await.expect("unbounded call must succeed");
+  assert!(o_unb.last_fuel_consumed() > 30_000, "unbounded call must include WASI fuel, got {}", o_unb.last_fuel_consumed());
+  f_unb.dispose().await.unwrap();
+}

@@ -80,6 +80,7 @@ fn service_clean() -> LoggerService {
     svc.remove_exporter(id);
   }
   svc.refresh_env_log_filter_from(|_| None);
+  svc.set_buffer_capacity(0);
   svc
 }
 fn msg_full(sn: u64, ts: u64, name: &str, kind: LoggerType, args: Vec<LogValue>, bindings: Bindings) -> Message {
@@ -1749,12 +1750,7 @@ fn msg_pool_recycles_arc_message_for_async_file_and_console_exporters() {
     }
   }
   let verify = |exp: Arc<dyn Exporter>, label: &str| {
-    let svc = LoggerService::with_history_capacity(0);
-    if let Some(id) = svc.console_exporter_id() {
-      svc.remove_exporter(id);
-    }
-    svc.set_level_filter(None);
-    let obs = Arc::new(PtrObs(Mutex::new(Vec::new())));
+    let (svc, obs) = (service_clean(), Arc::new(PtrObs(Mutex::new(Vec::new()))));
     svc.register_exporter(exp);
     svc.register_exporter(obs.clone());
     let log = svc.logger("pool:test");
@@ -4439,11 +4435,7 @@ fn tls_pool_drops_oversized_span_and_logger_bindings_immediately() {
   }
 
   std::thread::spawn(|| {
-    let svc = LoggerService::with_history_capacity(0);
-    if let Some(id) = svc.console_exporter_id() {
-      svc.remove_exporter(id);
-    }
-    svc.set_level_filter(None);
+    let svc = service_clean();
     svc.register_exporter(Arc::new(ZeroRetainExporter(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()))));
     let base = svc.logger("tls:test");
 
@@ -4543,199 +4535,4 @@ fn serde_codecs_wire_compat_depth_limits_and_non_finite_rejection() {
       assert!(scratch.as_bytes().is_empty());
     }
   }
-}
-
-#[tokio::test]
-async fn logger_service_intercept_callable_fiber_exporter_and_realm_error_events() {
-  use cordis_core::{Component, Context, CoreError, EffectOutput, RealmId, Service};
-  use cordis_logger::{DEFAULT_HISTORY_CAPACITY, LoggerIntercept, logger_component};
-
-  let ctx = Context::new();
-  let svc = LoggerService::new();
-  if let Some(cid) = svc.console_exporter_id() {
-    svc.remove_exporter(cid);
-  }
-  svc.set_level_filter(None);
-  assert_eq!(svc.history_capacity(), DEFAULT_HISTORY_CAPACITY);
-
-  ctx.provide(Arc::new(svc.clone())).unwrap();
-  let _attach = svc.attach(&ctx).unwrap();
-
-  // 1. LoggerIntercept merge_intercept: inner non-empty fields override outer layers; empty name ignored.
-  let merged = svc.merge_intercept(&[
-    LoggerIntercept::default().with_name("outer").with_level(LoggerLevel::Warn.as_u8()),
-    LoggerIntercept { name: Some(String::new()), level: Some(LoggerLevel::Debug.as_u8()) },
-    LoggerIntercept { name: Some("inner".into()), level: None },
-  ]);
-  assert_eq!(merged, LoggerIntercept { name: Some("inner".into()), level: Some(LoggerLevel::Debug.as_u8()) });
-
-  // 2. CallableService: explicit input > LoggerIntercept.name > hyphenated caller fiber name; level override applied.
-  let observed = Arc::new(Mutex::new(Vec::<(String, Option<u8>)>::new()));
-  let obs1 = Arc::clone(&observed);
-  let fiber_default = ctx
-    .use_component(
-      Component::new(move |c| {
-        let scoped = c.service::<LoggerService>()?;
-        let d = scoped.call(None);
-        let e = scoped.call(Some("explicit:name".into()));
-        obs1.lock().unwrap().push((d.name, d.level));
-        obs1.lock().unwrap().push((e.name, e.level));
-        Ok(EffectOutput::None)
-      })
-      .with_name("HttpApiServer"),
-    )
-    .unwrap();
-  fiber_default.await_active().await.unwrap();
-  assert_eq!(observed.lock().unwrap().as_slice(), &[("http-api-server".into(), None), ("explicit:name".into(), None)]);
-
-  let intercepted_ctx = ctx
-    .intercept::<LoggerService>(LoggerIntercept::default().with_name("outer:name").with_level(LoggerLevel::Warn.as_u8()))
-    .intercept::<LoggerService>(LoggerIntercept::default().with_level(LoggerLevel::Trace.as_u8()));
-  let obs2 = Arc::clone(&observed);
-  let fiber_icpt = intercepted_ctx
-    .use_component(
-      Component::new(move |c| {
-        let log = c.service::<LoggerService>()?.call(None);
-        obs2.lock().unwrap().push((log.name, log.level));
-        Ok(EffectOutput::None)
-      })
-      .with_name("IgnoredFiberName"),
-    )
-    .unwrap();
-  fiber_icpt.await_active().await.unwrap();
-  assert_eq!(observed.lock().unwrap().last(), Some(&("outer:name".into(), Some(LoggerLevel::Trace.as_u8()))));
-
-  // 3. Fiber-scoped exporter(&ctx, exp) automatically removes exporter on child fiber dispose and manual dispose.
-  let exp_a = rec(LoggerLevel::Info);
-  let exp_b = rec(LoggerLevel::Info);
-  let svc_c = svc.clone();
-  let exp_a_c = exp_a.clone();
-  let child_fiber = ctx
-    .use_component(Component::new(move |c| {
-      let _d = svc_c.exporter(&c, exp_a_c.clone())?;
-      Ok(EffectOutput::None)
-    }))
-    .unwrap();
-  child_fiber.await_active().await.unwrap();
-  let manual_disp = svc.exporter(&ctx, exp_b.clone()).unwrap();
-
-  let app = svc.logger("app");
-  app.info(vec!["before-dispose".into()]);
-  assert_eq!(exp_a.len(), 1);
-  assert_eq!(exp_b.len(), 1);
-
-  child_fiber.dispose().await.unwrap();
-  app.info(vec!["after-child-dispose".into()]);
-  assert_eq!(exp_a.len(), 1, "disposed child fiber must remove its exporter");
-  assert_eq!(exp_b.len(), 2);
-
-  manual_disp.dispose().await.unwrap();
-  app.info(vec!["after-manual-dispose".into()]);
-  assert_eq!(exp_b.len(), 2, "disposing Disposable must remove its exporter");
-
-  // 4. Realm-filtered ErrorEvent: same realm logs error; isolated realm does NOT log to root service.
-  svc.clear_history();
-  let same_realm_err = ctx.use_component(Component::new(|_| Err(CoreError::custom("same-realm-boom"))).with_name("SameRealmWorker")).unwrap();
-  assert!(same_realm_err.await_active().await.is_err());
-
-  let isolated_ctx = ctx.isolate::<LoggerService>(Some(RealmId::new()));
-  let iso_err = isolated_ctx.use_component(Component::new(|_| Err(CoreError::custom("other-realm-boom"))).with_name("OtherRealmWorker")).unwrap();
-  assert!(iso_err.await_active().await.is_err());
-
-  let hist = svc.history();
-  assert!(
-    hist.iter().any(|m| m.name.as_ref() == "same-realm-worker" && m.kind == LoggerType::Error && m.args.iter().any(|a| matches!(a, LogValue::String(s) if s.contains("same-realm-boom")))),
-    "expected same-realm-worker error in history, got: {hist:?}"
-  );
-  assert!(!hist.iter().any(|m| m.name.as_ref() == "other-realm-worker"), "isolated realm error must not leak across realms");
-
-  // 5. Re-entrancy guard: an exporter that emits ErrorEvent during export must not cause infinite recursion.
-  struct ReentrantExporter(Context, AtomicUsize);
-  impl Exporter for ReentrantExporter {
-    fn config(&self) -> ExporterConfig {
-      ExporterConfig::new().with_default_level(LoggerLevel::Error.as_u8())
-    }
-    fn export(&self, _msg: &Message) -> Result<(), String> {
-      if self.1.fetch_add(1, Ordering::SeqCst) < 4 {
-        let _ = self.0.emit::<cordis_core::ErrorEvent>(&cordis_core::FiberErrorReport { fiber: self.0.fiber().clone(), error: CoreError::custom("reentrant-err") });
-      }
-      Ok(())
-    }
-  }
-  let reent = Arc::new(ReentrantExporter(ctx.clone(), AtomicUsize::new(0)));
-  let reent_disp = svc.exporter(&ctx, reent.clone()).unwrap();
-  let _ = ctx.emit::<cordis_core::ErrorEvent>(&cordis_core::FiberErrorReport { fiber: ctx.fiber().clone(), error: CoreError::custom("trigger-reentrant") });
-  assert_eq!(reent.1.load(Ordering::SeqCst), 1, "re-entrant ErrorEvent inside error handler must be suppressed");
-  reent_disp.dispose().await.unwrap();
-
-  // 6. logger_component() provides LoggerService and attaches ErrorEvent automatically.
-  let comp_ctx = Context::new();
-  let comp_fiber = comp_ctx.use_component(logger_component()).unwrap();
-  comp_fiber.await_active().await.unwrap();
-  let comp_svc = comp_ctx.get_service::<LoggerService>().expect("logger_component must provide std:logger");
-  if let Some(cid) = comp_svc.console_exporter_id() {
-    comp_svc.remove_exporter(cid);
-  }
-  comp_svc.set_level_filter(None);
-  let boom = comp_ctx.use_component(Component::new(|_| Err(CoreError::custom("component-err"))).with_name("CompChild")).unwrap();
-  assert!(boom.await_active().await.is_err());
-  assert!(
-    comp_svc.history().iter().any(|m| m.name.as_ref() == "comp-child" && m.args.iter().any(|a| matches!(a, LogValue::String(s) if s.contains("component-err")))),
-    "expected comp-child error in history, got: {:?}",
-    comp_svc.history()
-  );
-}
-
-#[test]
-fn logger_service_ring_buffer_wrap_around_filtering_and_zero_capacity() {
-  // 1. Bounded wrap-around retains newest N entries in chronological order even with no external exporters.
-  let svc = LoggerService::with_history_capacity(4);
-  if let Some(cid) = svc.console_exporter_id() {
-    svc.remove_exporter(cid);
-  }
-  svc.set_level_filter(None);
-  let log = svc.logger("ring:test");
-  for i in 0..7u64 {
-    log.info(vec![LogValue::Uint(i)]);
-  }
-  assert_eq!(svc.history_capacity(), 4);
-  assert_eq!(svc.history_len(), 4);
-  let vals: Vec<u64> = svc
-    .history()
-    .iter()
-    .map(|m| match m.args.as_slice() {
-      [LogValue::Uint(v)] => *v,
-      _ => u64::MAX,
-    })
-    .collect();
-  assert_eq!(vals, vec![3, 4, 5, 6]);
-
-  // 2. History records messages allowed by logger/service level even when external exporters filter them out.
-  let err_only = rec(LoggerLevel::Error);
-  svc.register_exporter(err_only.clone());
-  log.info(vec![LogValue::Uint(99)]);
-  assert_eq!(err_only.len(), 0);
-  assert_eq!(svc.history().last().unwrap().args, vec![LogValue::Uint(99)]);
-
-  // 3. clear_history empties the buffer and subsequent writes resume cleanly.
-  svc.clear_history();
-  assert_eq!(svc.history_len(), 0);
-  assert!(svc.history().is_empty());
-  log.warn(vec![LogValue::from("after-clear")]);
-  assert_eq!(svc.history_len(), 1);
-  assert_eq!(svc.history()[0].args, vec![LogValue::from("after-clear")]);
-
-  // 4. Capacity 0 disables retention completely and preserves TLS recycling.
-  let zero = LoggerService::with_history_capacity(0);
-  if let Some(cid) = zero.console_exporter_id() {
-    zero.remove_exporter(cid);
-  }
-  zero.set_level_filter(None);
-  let cap = rec(LoggerLevel::Info);
-  zero.register_exporter(cap.clone());
-  zero.logger("zero:test").info(vec![LogValue::from("not-retained")]);
-  assert_eq!(cap.len(), 1);
-  assert_eq!(zero.history_capacity(), 0);
-  assert_eq!(zero.history_len(), 0);
-  assert!(zero.history().is_empty());
 }

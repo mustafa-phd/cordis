@@ -1295,3 +1295,103 @@ async fn single_slot_boundary_timeout_and_stream_options_regression() {
   assert!(items.iter().any(|i| matches!(i, Err(TemplateError::Render(m)) if m.contains("timed out") || m.contains("timeout"))), "expected timeout error, got {items:?}");
   assert_eq!(*seen.lock().unwrap(), vec![true]);
 }
+
+#[tokio::test]
+async fn sync_fast_paths_honor_abort_error_callbacks_and_stream_lifecycle_hooks() {
+  use cordis_ssr::{AbortController, RenderOptions, SsrError};
+
+  let empty = HashMap::new();
+  let static_tpl = compile("<p>hello world</p>");
+  let host_tpl = compile("<p>{ping()}</p>");
+  fn mk_ping_hosts(f: impl Fn() + Send + Sync + 'static) -> Arc<HostRegistry> {
+    Arc::new(HostRegistry::from([(
+      "ping".into(),
+      HostEntry::Slice(Arc::new(move |_| {
+        f();
+        Ok(TemplateValue::String("pong".into()))
+      })),
+    )]))
+  }
+
+  // 1. render_to_string: pre-aborted signal skips host evaluation, errors, and invokes on_error.
+  let ac = AbortController::new();
+  ac.abort();
+  let called = Arc::new(AtomicBool::new(false));
+  let called_cb = Arc::clone(&called);
+  let (opts, seen) = ssr_error_observer(RenderOptions::new().with_abort_signal(ac.signal()), |e| matches!(e, SsrError::Aborted));
+  let mut ctx = RenderContext::new().with_options(opts);
+  ctx.hosts = mk_ping_hosts(move || called_cb.store(true, Ordering::Release));
+  let err = render_to_string(&host_tpl, &empty, &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("abort")), "expected abort error, got {err:?}");
+  assert!(!called.load(Ordering::Acquire), "host fn must not run when pre-aborted");
+  assert_eq!(*seen.lock().unwrap(), vec![true]);
+
+  // 2. render_to_string: abort triggered during evaluation errors and invokes on_error.
+  let ac = AbortController::new();
+  let ac_cb = ac.clone();
+  let (opts, seen) = ssr_error_observer(RenderOptions::new().with_abort_signal(ac.signal()), |e| matches!(e, SsrError::Aborted));
+  let mut ctx = RenderContext::new().with_options(opts);
+  ctx.hosts = mk_ping_hosts(move || ac_cb.abort());
+  let err = render_to_string(&host_tpl, &empty, &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("abort")), "expected abort error, got {err:?}");
+  assert_eq!(*seen.lock().unwrap(), vec![true]);
+
+  // 3. render_to_string: max_output_bytes exceeded errors and invokes on_error.
+  let (opts, seen) = ssr_error_observer(RenderOptions::new().with_max_output_bytes(Some(5)), |e| matches!(e, SsrError::Limit(_)));
+  let err = render_to_string(&static_tpl, &empty, &RenderContext::new().with_options(opts)).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected limit error, got {err:?}");
+  assert_eq!(*seen.lock().unwrap(), vec![true]);
+
+  // 4. render_stream: synchronous templates (non-empty and empty) honor on_shell_ready and on_all_ready.
+  for (src, expected_chunks) in [("<p>hello world</p>", vec!["<p>hello world</p>"]), ("", vec![])] {
+    let tpl = compile(src);
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (e1, e2) = (Arc::clone(&events), Arc::clone(&events));
+    let opts = RenderOptions::new().with_on_shell_ready(move || e1.lock().unwrap().push("shell_ready")).with_on_all_ready(move || e2.lock().unwrap().push("all_ready"));
+    let mut stream = render_stream(&tpl, &empty, &RenderContext::new().with_options(opts)).unwrap();
+    assert_eq!(*events.lock().unwrap(), vec!["shell_ready"], "on_shell_ready must fire synchronously for `{src}`");
+    let mut chunks = Vec::new();
+    while let Some(item) = stream.next().await {
+      chunks.push(item.unwrap());
+    }
+    assert_eq!(chunks, expected_chunks);
+    assert_eq!(*events.lock().unwrap(), vec!["shell_ready", "all_ready"], "on_all_ready must fire after stream completion for `{src}`");
+  }
+
+  // 5. render_stream: pre-aborted synchronous template skips host eval, fires on_shell_error and on_error, suppresses on_all_ready.
+  let ac = AbortController::new();
+  ac.abort();
+  let called = Arc::new(AtomicBool::new(false));
+  let called_cb = Arc::clone(&called);
+  let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let (e_shell_ready, e_shell_err, e_all_ready, e_err) = (Arc::clone(&events), Arc::clone(&events), Arc::clone(&events), Arc::clone(&events));
+  let opts = RenderOptions::new()
+    .with_abort_signal(ac.signal())
+    .with_on_shell_ready(move || e_shell_ready.lock().unwrap().push("shell_ready"))
+    .with_on_shell_error(move |_| e_shell_err.lock().unwrap().push("shell_error"))
+    .with_on_all_ready(move || e_all_ready.lock().unwrap().push("all_ready"))
+    .with_on_error(move |_| e_err.lock().unwrap().push("on_error"));
+  let mut ctx = RenderContext::new().with_options(opts);
+  ctx.hosts = mk_ping_hosts(move || called_cb.store(true, Ordering::Release));
+  let mut stream = render_stream(&host_tpl, &empty, &ctx).unwrap();
+  assert!(!called.load(Ordering::Acquire), "host fn must not run when render_stream is pre-aborted");
+  assert_eq!(*events.lock().unwrap(), vec!["shell_error"]);
+  let item = stream.next().await.expect("expected abort item");
+  assert!(matches!(item, Err(TemplateError::Render(ref m)) if m.contains("abort")), "expected abort error, got {item:?}");
+  assert_eq!(*events.lock().unwrap(), vec!["shell_error", "on_error"]);
+
+  // 6. render_stream: max_output_bytes exceeded fires on_shell_error and on_error, suppresses on_all_ready.
+  let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let (e_shell_ready, e_shell_err, e_all_ready, e_err) = (Arc::clone(&events), Arc::clone(&events), Arc::clone(&events), Arc::clone(&events));
+  let opts = RenderOptions::new()
+    .with_max_output_bytes(Some(5))
+    .with_on_shell_ready(move || e_shell_ready.lock().unwrap().push("shell_ready"))
+    .with_on_shell_error(move |_| e_shell_err.lock().unwrap().push("shell_error"))
+    .with_on_all_ready(move || e_all_ready.lock().unwrap().push("all_ready"))
+    .with_on_error(move |_| e_err.lock().unwrap().push("on_error"));
+  let mut stream = render_stream(&static_tpl, &empty, &RenderContext::new().with_options(opts)).unwrap();
+  assert_eq!(*events.lock().unwrap(), vec!["shell_error"]);
+  let item = stream.next().await.expect("expected limit item");
+  assert!(matches!(item, Err(TemplateError::Render(ref m)) if m.contains("max output bytes") || m.contains("max_output_bytes")), "expected limit error, got {item:?}");
+  assert_eq!(*events.lock().unwrap(), vec!["shell_error", "on_error"]);
+}

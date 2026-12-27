@@ -31,12 +31,45 @@ fn run_perf_benchmarks() {
   // Keep one sentinel timer alive so scheduler creation/pruning doesn't dominate microbenchmarks.
   let _sentinel = timer.after_in(&root, Duration::from_secs(86_400), async {});
 
-  // 1: Single after_in + immediate cancel (debounce/throttle churn)
+  // 1: Single after_in + immediate cancel (debounce/throttle churn baseline)
   bench("after_schedule_cancel_pair", 50_000, || {
     let h = timer.after_in(&root, Duration::from_secs(60), async {});
     black_box(h.id());
     h.cancel();
   });
+
+  // 1b: Native debounce_in churn (in-place O(1) reschedule)
+  let debounced = timer.debounce_in(&root, Duration::from_secs(60), |v: u64| {
+    black_box(v);
+  });
+  let mut seq = 0u64;
+  bench("debounce_in_churn", 50_000, || {
+    seq = seq.wrapping_add(1);
+    debounced.call(seq);
+  });
+  debounced.dispose();
+
+  // 1c: Native throttle_in churn (trailing = true inside window)
+  let throttled_trailing = timer.throttle_in(&root, Duration::from_secs(60), true, |v: u64| {
+    black_box(v);
+  });
+  throttled_trailing.call(0);
+  bench("throttle_in_trailing_churn", 50_000, || {
+    seq = seq.wrapping_add(1);
+    throttled_trailing.call(seq);
+  });
+  throttled_trailing.dispose();
+
+  // 1d: Native throttle_in churn (trailing = false inside window)
+  let throttled_leading = timer.throttle_in(&root, Duration::from_secs(60), false, |v: u64| {
+    black_box(v);
+  });
+  throttled_leading.call(0);
+  bench("throttle_in_no_trailing_churn", 50_000, || {
+    seq = seq.wrapping_add(1);
+    throttled_leading.call(seq);
+  });
+  throttled_leading.dispose();
 
   // 2: Bulk 1000 timers scheduled with varied deadlines + out-of-order cancel
   let mut handles = Vec::with_capacity(1000);

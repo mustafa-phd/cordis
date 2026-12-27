@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
 use cordis_core::lock::lock;
-use cordis_core::{CallableService, Component, Context, CoreError, Disposable, DisposerFn, EffectOutput, Scoped, Service};
+use cordis_core::{CallableService, Component, Context, CoreError, Disposable, EffectOutput, Scoped, Service};
 use serde::{Deserialize, Serialize};
 
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, PrefixMap, env_filter, level_allows};
@@ -175,90 +175,81 @@ const fn pack_gate(epoch: u64, max_p1: u8, has_targets: bool, single_static: boo
   ((epoch & CACHE_EPOCH_MASK) << 16) | (if has_targets { GATE_HAS_TARGETS } else { 0 }) | (if single_static { GATE_SINGLE_STATIC } else { 0 }) | (max_p1 as u64)
 }
 
-pub const DEFAULT_HISTORY_CAPACITY: usize = 1000;
+pub const DEFAULT_BUFFER_CAPACITY: usize = 1000;
+
+thread_local! {
+  static IN_ERROR_LOG: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ErrorLogReentryGuard;
+impl ErrorLogReentryGuard {
+  fn try_enter() -> Option<Self> {
+    IN_ERROR_LOG
+      .try_with(|flag| {
+        if flag.get() {
+          None
+        } else {
+          flag.set(true);
+          Some(Self)
+        }
+      })
+      .ok()
+      .flatten()
+  }
+}
+impl Drop for ErrorLogReentryGuard {
+  fn drop(&mut self) {
+    let _ = IN_ERROR_LOG.try_with(|flag| flag.set(false));
+  }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoggerIntercept {
   pub name: Option<String>,
   pub level: Option<u8>,
 }
-impl LoggerIntercept {
-  pub fn with_name(mut self, name: impl Into<String>) -> Self {
-    self.name = Some(name.into());
-    self
-  }
-  pub fn with_level(mut self, level: u8) -> Self {
-    self.level = Some(level);
-    self
-  }
-}
 
-struct MessageRing {
-  slots: Box<[Option<Arc<Message>>]>,
-  head: usize,
-  len: usize,
-}
-impl MessageRing {
-  fn new(capacity: usize) -> Self {
-    Self { slots: vec![None; capacity].into_boxed_slice(), head: 0, len: 0 }
-  }
-  #[inline]
-  fn push(&mut self, msg: Arc<Message>) -> Option<Arc<Message>> {
-    let cap = self.slots.len();
-    let evicted = self.slots[self.head].replace(msg);
-    self.head = if self.head + 1 == cap { 0 } else { self.head + 1 };
-    if self.len < cap {
-      self.len += 1;
-    }
-    evicted
-  }
-  fn snapshot(&self) -> Vec<Arc<Message>> {
-    let cap = self.slots.len();
-    let mut out = Vec::with_capacity(self.len);
-    if self.len == 0 {
-      return out;
-    }
-    let start = if self.len == cap { self.head } else { 0 };
-    for i in 0..self.len {
-      let idx = (start + i) % cap;
-      if let Some(ref msg) = self.slots[idx] {
-        out.push(Arc::clone(msg));
-      }
-    }
-    out
-  }
-  fn clear(&mut self) {
-    self.slots.fill(None);
-    self.head = 0;
-    self.len = 0;
-  }
-}
-
-fn hyphenate(s: &str) -> String {
-  let mut out = String::with_capacity(s.len());
-  let mut prev_word = false;
-  for ch in s.chars() {
-    if ch.is_ascii_uppercase() {
-      if prev_word {
+fn hyphenate(source: &str) -> String {
+  let mut out = String::with_capacity(source.len() + 4);
+  let mut prev_is_word = false;
+  for ch in source.chars() {
+    if ch == '_' {
+      out.push('-');
+      prev_is_word = false;
+    } else if ch.is_ascii_uppercase() {
+      if prev_is_word {
         out.push('-');
       }
       out.push(ch.to_ascii_lowercase());
-      prev_word = true;
+      prev_is_word = true;
     } else {
-      out.push(ch);
-      prev_word = ch.is_ascii_alphanumeric() || ch == '_';
+      for lower in ch.to_lowercase() {
+        out.push(lower);
+      }
+      prev_is_word = ch.is_ascii_alphanumeric();
     }
   }
   out
 }
 
-thread_local! {
-  static IN_ERROR_HANDLER: Cell<bool> = const { Cell::new(false) };
+struct RingBuffer {
+  cap: usize,
+  entries: VecDeque<Arc<Message>>,
 }
-struct ErrorHandlerGuard;
-impl Drop for ErrorHandlerGuard {
-  fn drop(&mut self) {
-    let _ = IN_ERROR_HANDLER.try_with(|flag| flag.set(false));
+impl RingBuffer {
+  fn new(cap: usize) -> Self {
+    Self { cap, entries: if cap == 0 { VecDeque::new() } else { VecDeque::with_capacity(cap.min(DEFAULT_BUFFER_CAPACITY)) } }
+  }
+  fn set_capacity(&mut self, cap: usize) {
+    self.cap = cap;
+    if cap == 0 {
+      self.entries.clear();
+      self.entries.shrink_to_fit();
+    } else {
+      while self.entries.len() > cap {
+        self.entries.pop_front();
+      }
+    }
   }
 }
 
@@ -267,7 +258,7 @@ struct DispatchSnapshot {
   epoch: u64,
   exporters: Vec<Entry>,
   env_filter: Option<LogLevelFilter>,
-  history_enabled: bool,
+  buffer_enabled: bool,
 }
 impl DispatchSnapshot {
   #[inline]
@@ -275,18 +266,18 @@ impl DispatchSnapshot {
     self.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override)
   }
   #[inline]
-  fn history_limit(&self, name: &str, level_override: Option<u8>, fb_cache: &mut Option<Option<u8>>) -> u8 {
+  fn buffer_limit(&self, name: &str, level_override: Option<u8>, fb_cache: &mut Option<Option<u8>>) -> u8 {
     fb_cache.get_or_insert_with(|| self.fallback(name, level_override)).unwrap_or(LoggerLevel::Info.as_u8())
   }
   #[inline]
-  fn history_allows(&self, name: &str, level: u8, level_override: Option<u8>, fb_cache: &mut Option<Option<u8>>) -> bool {
-    self.history_enabled && level_allows(self.history_limit(name, level_override, fb_cache), level)
+  fn buffer_allows(&self, name: &str, level: u8, level_override: Option<u8>, fb_cache: &mut Option<Option<u8>>) -> bool {
+    level_allows(self.buffer_limit(name, level_override, fb_cache), level)
   }
   #[inline]
   fn entry_limit(&self, entry: &Entry, name: &str, level_override: Option<u8>, fb_cache: &mut Option<Option<u8>>) -> u8 {
     match &entry.3 {
       LevelRule::Static(l) => *l,
-      LevelRule::Fallback => fb_cache.get_or_insert_with(|| self.fallback(name, level_override)).unwrap_or(LoggerLevel::Info.as_u8()),
+      LevelRule::Fallback => self.buffer_limit(name, level_override, fb_cache),
       LevelRule::Compiled { default, targets } => {
         targets.lookup_prefix(name).or(*default).or_else(|| *fb_cache.get_or_insert_with(|| self.fallback(name, level_override))).unwrap_or(LoggerLevel::Info.as_u8())
       }
@@ -299,21 +290,20 @@ impl DispatchSnapshot {
   #[inline]
   fn effective_max_p1(&self, name: &str, level_override: Option<u8>) -> u8 {
     let mut fb_cache = None;
-    let exp_max = self.exporters.iter().fold(u8::MAX, |m, e| max_non_off(m, self.entry_limit(e, name, level_override, &mut fb_cache)));
-    let max_lvl = if self.history_enabled { max_non_off(exp_max, self.history_limit(name, level_override, &mut fb_cache)) } else { exp_max };
-    max_lvl.wrapping_add(1)
+    let init = if self.buffer_enabled { self.buffer_limit(name, level_override, &mut fb_cache) } else { u8::MAX };
+    self.exporters.iter().fold(init, |m, e| max_non_off(m, self.entry_limit(e, name, level_override, &mut fb_cache))).wrapping_add(1)
   }
 }
 
 fn compute_gate_meta(snap: &DispatchSnapshot) -> (u8, bool, bool) {
-  if snap.exporters.is_empty() && !snap.history_enabled {
+  if snap.exporters.is_empty() && !snap.buffer_enabled {
     return (0, false, false);
   }
   let info = LoggerLevel::Info.as_u8();
   let mut has_targets = snap.env_filter.as_ref().is_some_and(|f| f.targets_len() > 0);
   let env_max = snap.env_filter.as_ref().map_or(info, |f| f.targets().fold(f.default_level().unwrap_or(info), |m, (_, l)| max_non_off(m, l)));
-  let init_lvl = if snap.history_enabled { env_max } else { u8::MAX };
-  let max_lvl = snap.exporters.iter().fold(init_lvl, |max_lvl, (_, _, cfg, rule, _)| match rule {
+  let init = if snap.buffer_enabled { env_max } else { u8::MAX };
+  let max_lvl = snap.exporters.iter().fold(init, |max_lvl, (_, _, cfg, rule, _)| match rule {
     LevelRule::Static(l) => max_non_off(max_lvl, *l),
     LevelRule::Fallback => max_non_off(max_lvl, env_max),
     LevelRule::Compiled { .. } => {
@@ -324,7 +314,7 @@ fn compute_gate_meta(snap: &DispatchSnapshot) -> (u8, bool, bool) {
       })
     }
   });
-  let single_static = matches!(snap.exporters.as_slice(), [(_, _, _, LevelRule::Static(l), _)] if !snap.history_enabled || *l == max_lvl);
+  let single_static = !snap.buffer_enabled && matches!(snap.exporters.as_slice(), [(_, _, _, LevelRule::Static(_), _)]);
   (max_lvl.wrapping_add(1), has_targets, single_static)
 }
 
@@ -343,8 +333,7 @@ struct ServiceInner {
   #[cfg(not(target_arch = "wasm32"))]
   service_id: u64,
   reg: Mutex<RegistryMeta>,
-  history: Option<CachePadded<Mutex<MessageRing>>>,
-  history_capacity: usize,
+  ring: Mutex<RingBuffer>,
   empty_bindings: BindingsArc,
   logger_name: Arc<str>,
 }
@@ -360,17 +349,16 @@ impl Default for LoggerService {
 }
 impl LoggerService {
   pub fn new() -> Self {
-    Self::with_history_capacity(DEFAULT_HISTORY_CAPACITY)
+    Self::with_buffer_capacity(DEFAULT_BUFFER_CAPACITY)
   }
-  pub fn with_history_capacity(history_capacity: usize) -> Self {
+  pub fn with_buffer_capacity(capacity: usize) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let env_filter = env_filter(|k| std::env::var(k).ok());
     #[cfg(target_arch = "wasm32")]
     let env_filter = None;
     let cfg = ExporterConfig::default();
     let rule = classify_levels(&cfg, env_filter.as_ref());
-    let history_enabled = history_capacity > 0;
-    let snap = Arc::new(DispatchSnapshot { epoch: 1, exporters: vec![(1, Arc::new(ConsoleExporter::new()), cfg, rule, Arc::new(ExporterStatus::new()))], env_filter, history_enabled });
+    let snap = Arc::new(DispatchSnapshot { epoch: 1, exporters: vec![(1, Arc::new(ConsoleExporter::new()), cfg, rule, Arc::new(ExporterStatus::new()))], env_filter, buffer_enabled: capacity > 0 });
     let (max_p1, has_targets, single_static) = compute_gate_meta(&snap);
     #[cfg(not(target_arch = "wasm32"))]
     let service_id = {
@@ -387,25 +375,10 @@ impl LoggerService {
         #[cfg(not(target_arch = "wasm32"))]
         service_id,
         reg: Mutex::new((1, Some(1))),
-        history: history_enabled.then(|| CachePadded(Mutex::new(MessageRing::new(history_capacity)))),
-        history_capacity,
+        ring: Mutex::new(RingBuffer::new(capacity)),
         empty_bindings: Arc::default(),
         logger_name: Arc::from("logger"),
       }),
-    }
-  }
-  pub fn history_capacity(&self) -> usize {
-    self.inner.history_capacity
-  }
-  pub fn history_len(&self) -> usize {
-    self.inner.history.as_ref().map_or(0, |h| lock(&h.0).len)
-  }
-  pub fn history(&self) -> Vec<Arc<Message>> {
-    self.inner.history.as_ref().map_or_else(Vec::new, |h| lock(&h.0).snapshot())
-  }
-  pub fn clear_history(&self) {
-    if let Some(ref h) = self.inner.history {
-      lock(&h.0).clear();
     }
   }
   #[inline]
@@ -495,40 +468,68 @@ impl LoggerService {
     ctx.effect(
       move || {
         let id = svc.register_exporter(exp);
-        let svc_rm = svc.clone();
-        Ok(EffectOutput::Disposer(DisposerFn::Sync(Box::new(move || {
-          svc_rm.remove_exporter(id);
+        Ok(EffectOutput::sync(move || {
+          svc.remove_exporter(id);
           Ok(())
-        }))))
+        }))
       },
       Some("logger.exporter()"),
     )
   }
   pub fn attach(&self, ctx: &Context) -> Result<Disposable, CoreError> {
-    let service_realm = ctx.realm_id(Self::NAME);
     let svc = self.clone();
+    let service_realm = ctx.realm_id(Self::NAME);
     ctx.on_error(move |report| {
-      if report.fiber.ctx().realm_id(Self::NAME) != service_realm {
+      let fiber_ctx = report.fiber.ctx();
+      if fiber_ctx.realm_id(Self::NAME) != service_realm {
         return Ok(());
       }
-      let entered = IN_ERROR_HANDLER
-        .try_with(|flag| {
-          if flag.get() {
-            false
-          } else {
-            flag.set(true);
-            true
-          }
-        })
-        .unwrap_or(true);
-      if !entered {
+      let Some(_guard) = ErrorLogReentryGuard::try_enter() else {
         return Ok(());
+      };
+      let msg = vec![LogValue::from(report.error.to_string())];
+      if let Some(scoped) = fiber_ctx.get_service::<LoggerService>() {
+        scoped.call(None).error(msg);
+      } else {
+        let intercept = svc.resolve_intercept(&fiber_ctx);
+        let name = intercept.name.filter(|s| !s.is_empty()).unwrap_or_else(|| hyphenate(&report.fiber.name()));
+        let mut logger = svc.logger(name);
+        logger.level = intercept.level;
+        logger.error(msg);
       }
-      let _guard = ErrorHandlerGuard;
-      let logger = report.fiber.ctx().get_service::<LoggerService>().map_or_else(|| svc.logger(hyphenate(&report.fiber.name())), |scoped| scoped.call(None));
-      logger.error(vec![LogValue::String(report.error.to_string())]);
       Ok(())
     })
+  }
+  pub fn buffer_capacity(&self) -> usize {
+    lock(&self.inner.ring).cap
+  }
+  pub fn set_buffer_capacity(&self, capacity: usize) {
+    let enabled = capacity > 0;
+    self.update_snapshot(|_, next| {
+      lock(&self.inner.ring).set_capacity(capacity);
+      next.buffer_enabled = enabled;
+      Some(())
+    });
+  }
+  pub fn history(&self) -> Vec<Arc<Message>> {
+    lock(&self.inner.ring).entries.iter().cloned().collect()
+  }
+  pub fn clear_history(&self) {
+    lock(&self.inner.ring).entries.clear();
+  }
+  fn push_ring_buffer(&self, msg: Arc<Message>) {
+    let evicted = {
+      let mut ring = lock(&self.inner.ring);
+      if ring.cap == 0 {
+        drop(ring);
+        recycle_message(msg);
+        return;
+      }
+      let evicted = (ring.entries.len() == ring.cap).then(|| ring.entries.pop_front()).flatten();
+      ring.entries.push_back(msg);
+      evicted
+    };
+    drop(evicted);
   }
   pub fn refresh_env_log_filter_from<F: Fn(&str) -> Option<String>>(&self, get_var: F) {
     self.set_level_filter(env_filter(get_var));
@@ -561,7 +562,7 @@ impl LoggerService {
     }
     let snap = self.snapshot();
     let mut fb_cache = None;
-    snap.history_allows(name, level, level_override, &mut fb_cache) || snap.exporters.iter().any(|e| snap.entry_allows(e, name, level, level_override, &mut fb_cache))
+    snap.exporters.iter().any(|e| snap.entry_allows(e, name, level, level_override, &mut fb_cache)) || (snap.buffer_enabled && snap.buffer_allows(name, level, level_override, &mut fb_cache))
   }
   #[inline(always)]
   fn export_one(&self, entry: &Entry, msg: &Arc<Message>, shard_idx: usize, sn: u64, is_report: bool) -> Option<String> {
@@ -585,15 +586,27 @@ impl LoggerService {
     let (kind, level, is_report, known_epoch) = meta;
     let snap = self.snapshot();
     let exporters = snap.exporters.as_slice();
-    let mut fb_cache = None;
-    let first_idx = match exporters {
-      [] => None,
-      [entry] => ((known_epoch != 0 && snap.epoch == known_epoch) || snap.entry_allows(entry, name, level, level_override, &mut fb_cache)).then_some(0),
-      many => many.iter().position(|e| snap.entry_allows(e, name, level, level_override, &mut fb_cache)),
-    };
-    if first_idx.is_none() && !snap.history_allows(name, level, level_override, &mut fb_cache) {
+    let buf_on = snap.buffer_enabled;
+    if exporters.is_empty() && !buf_on {
       return;
     }
+    let mut fb_cache = None;
+    let first_idx = if let [entry] = exporters {
+      if (known_epoch == 0 || snap.epoch != known_epoch) && !snap.entry_allows(entry, name, level, level_override, &mut fb_cache) {
+        if !(buf_on && snap.buffer_allows(name, level, level_override, &mut fb_cache)) {
+          return;
+        }
+        1
+      } else {
+        0
+      }
+    } else if let Some(i) = exporters.iter().position(|e| snap.entry_allows(e, name, level, level_override, &mut fb_cache)) {
+      i
+    } else if buf_on && snap.buffer_allows(name, level, level_override, &mut fb_cache) {
+      exporters.len()
+    } else {
+      return;
+    };
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
     let msg = if is_report {
       alloc_message((sn, cordis_core::now_epoch_ms(), kind, level), name, shared_name, args, None, pooled, fill_bindings)
@@ -601,13 +614,13 @@ impl LoggerService {
       with_current_span(|span| alloc_message((sn, cordis_core::now_epoch_ms(), kind, level), name, shared_name, args, span, pooled, fill_bindings))
     };
     let mut failures = Vec::new();
-    if let Some(start) = first_idx {
+    if first_idx < exporters.len() {
       if let [entry] = exporters {
         if let Some(err) = self.export_one(entry, &msg, shard_idx, sn, is_report) {
           failures.push(err);
         }
       } else {
-        for (idx, entry) in exporters[start..].iter().enumerate() {
+        for (idx, entry) in exporters[first_idx..].iter().enumerate() {
           if (idx == 0 || snap.entry_allows(entry, name, level, level_override, &mut fb_cache))
             && let Some(err) = self.export_one(entry, &msg, shard_idx, sn, is_report)
           {
@@ -616,11 +629,8 @@ impl LoggerService {
         }
       }
     }
-    if let Some(ref ring) = self.inner.history {
-      let evicted = lock(&ring.0).push(msg);
-      if let Some(old) = evicted {
-        recycle_message(old);
-      }
+    if buf_on {
+      self.push_ring_buffer(msg);
     } else {
       recycle_message(msg);
     }
@@ -644,39 +654,42 @@ impl Service for LoggerService {
   type Metadata = LoggerIntercept;
   fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
     values.iter().fold(LoggerIntercept::default(), |mut acc, layer| {
-      if let Some(ref n) = layer.name
-        && !n.is_empty()
-      {
-        acc.name = Some(n.clone());
+      if let Some(name) = layer.name.as_deref().filter(|s| !s.is_empty()) {
+        acc.name = Some(name.to_owned());
       }
-      if let Some(lvl) = layer.level {
-        acc.level = Some(lvl);
+      if let Some(level) = layer.level {
+        acc.level = Some(level);
       }
       acc
     })
   }
 }
+
 impl CallableService for LoggerService {
   type Input = Option<String>;
   type Output = Logger;
   fn invoke(&self, scope: &Scoped<Self>, input: Self::Input) -> Self::Output {
-    let meta = scope.resolve_intercept();
-    let name = input.filter(|s| !s.is_empty()).or_else(|| meta.name.filter(|s| !s.is_empty())).unwrap_or_else(|| hyphenate(&scope.caller().fiber().name()));
+    let intercept = scope.resolve_intercept();
+    let name = input.filter(|s| !s.is_empty()).or_else(|| intercept.name.filter(|s| !s.is_empty())).unwrap_or_else(|| hyphenate(&scope.caller().fiber().name()));
     let mut logger = self.logger(name);
-    logger.level = meta.level;
+    logger.level = intercept.level;
     logger
   }
 }
 
 pub fn logger_component() -> Component {
-  Component::new(|ctx| {
-    let svc = Arc::new(LoggerService::new());
-    let d_provide = ctx.provide(Arc::clone(&svc))?;
-    let d_attach = svc.attach(&ctx)?;
-    Ok(EffectOutput::Children(vec![d_provide, d_attach]))
+  logger_component_with_buffer_capacity(DEFAULT_BUFFER_CAPACITY)
+}
+
+pub fn logger_component_with_buffer_capacity(capacity: usize) -> Component {
+  Component::new(move |ctx: Context| -> Result<EffectOutput, CoreError> {
+    let svc = Arc::new(LoggerService::with_buffer_capacity(capacity));
+    let err_disp = svc.attach(&ctx)?;
+    let prov_disp = ctx.provide(svc)?;
+    Ok(EffectOutput::children(vec![err_disp, prov_disp]))
   })
   .with_name(LoggerService::NAME)
-  .provide_service::<LoggerService>()
+  .with_provide([LoggerService::NAME])
 }
 
 struct TargetCache {

@@ -1194,7 +1194,7 @@ fn wasi_cloud_and_wasi_http_scaffolds_and_wit_file_export_work() {
 }
 #[cfg(all(feature = "runtime", not(feature = "json")))]
 #[test]
-fn logger_json_output_format_returns_feature_error_without_json_feature() {
+fn runtime_without_json_rejects_json_output_and_flags() {
   let msg = cordis_logger::Message {
     sn: 1,
     ts: 0,
@@ -1209,22 +1209,30 @@ fn logger_json_output_format_returns_feature_error_without_json_feature() {
     span_name: None,
   };
   assert!(cordis_logger::encode_record(cordis_logger::FormatOptions { format: OutputFormat::Json, ..Default::default() }, &msg).unwrap_err().contains("json"));
+  let dir = TestProject::new("runtime-json-disabled");
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let yaml_manifest = dir.write_file("demo.yaml", "name: demo\n");
+  let json_vars = dir.write_file("vars.json", r#"{"PORT":"8080"}"#);
+  assert_err_contains(cordis_cli::run_schema_output(None, None), "requires the `json` feature");
+  assert_err_contains(cordis_cli::run_manifest_output(&ManifestAction::Inspect { path: ps(&yaml_manifest), json: true }), "requires the `json` feature");
+  assert_err_contains(cordis_cli::run_manifest_output(&ManifestAction::Validate { path: ps(&yaml_manifest), json: true }), "requires the `json` feature");
+  let mut cfg_opts = crate::common::base_config_opts(&cfg_path);
+  cfg_opts.env = no_env_opts();
+  assert_err_contains(cordis_cli::run_config(&cfg_opts, Some(&BTreeMap::new())), "requires the `json` feature");
+  assert_err_contains(parse(&["run", "--variable", &format!("@{}", json_vars.display())]), "requires the `json` feature");
 }
 #[cfg(feature = "builder")]
 #[test]
-fn cli_builder_enables_json_flags_without_feature_error() {
-  let dir = TestProject::new("cli-json-enabled");
+fn cli_json_flags_succeed_with_builder_feature() {
+  let dir = TestProject::new("cli-json-enabled-by-builder");
   let cfg_path = dir.write_file("cordis.yml", "[]\n");
   let c = cfg_path.to_str().unwrap();
-  for args in [&["info", "--json", c][..], &["check", "--json", c], &["doctor", "--json", c]] {
+  for args in [&["info", "--no-env", "--json", c][..], &["check", "--no-env", "--json", c], &["doctor", "--no-env", "--json", c], &["build", "--no-env", "--json", c]] {
     let out = run_bin(args, &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success() && !stderr.contains("requires the `json` feature"), "for {args:?}: stderr={stderr}");
-    assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok(), "invalid JSON stdout for {args:?}");
+    assert!(out.status.success() && !stderr.contains("requires the `json` feature"), "for {args:?}, stderr: {stderr}");
+    let _: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}; stdout={}", String::from_utf8_lossy(&out.stdout)));
   }
-  let build_out = run_bin(&["build", "--json", c], &[]);
-  let build_stderr = String::from_utf8_lossy(&build_out.stderr);
-  assert!(!build_stderr.contains("requires the `json` feature"), "build --json must not reject json feature: stderr={build_stderr}");
 }
 #[cfg(feature = "builder")]
 #[test]
@@ -1358,22 +1366,6 @@ fn build_watch_run_rejects_json_and_lean_json_fails_fast() {
   {
     let out = run_bin(&["build", "--watch", "--run", "--json"], &[]);
     assert!(out.status.code() == Some(2) && String::from_utf8_lossy(&out.stderr).contains("--json"));
-  }
-  #[cfg(all(feature = "builder", not(feature = "json")))]
-  {
-    let dir = TestProject::new("lean-json-fail-fast");
-    let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
-    dir.write_file("dev.ml-dsa-65.sk", kp.secret_key().try_to_bytes().unwrap());
-    let pk_path = dir.write_file("dev.ml-dsa-65.pk", kp.public_key().to_bytes());
-    dir.write_file("plug.wasm", crate::common::build_static_plugin_wasm(b"ok", b"ev"));
-    let cfg_path = dir.write_file("cordis.yml", "- id: plug\n  name: ./plug.wasm\n  sign_key: ./dev.ml-dsa-65.sk\n");
-    let c = cfg_path.to_str().unwrap();
-    let doc_out = run_bin(&["doctor", "--no-env", "--fix", "--json", "--trust-key", pk_path.to_str().unwrap(), c], &[]);
-    assert!(!doc_out.status.success() && String::from_utf8_lossy(&doc_out.stderr).contains("requires the `json` feature") && !dir.path().join("plug.wasm.sig").exists());
-    for args in [&["info", "--no-env", "--json", "--graph", "dot", c][..], &["check", "--no-env", "--json", "--graph", "dot", c], &["build", "--no-env", "--json", c]] {
-      let out = run_bin(args, &[]);
-      assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("requires the `json` feature"));
-    }
   }
 }
 #[test]

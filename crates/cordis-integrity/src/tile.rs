@@ -341,9 +341,6 @@ mod posix {
     fn rel_io_err(&self, rel: &Path, err: std::io::Error) -> IntegrityError {
       store_posix::rel_io_err(&self.root, rel, err)
     }
-    fn reject_symlink_components(&self, rel: &Path) -> Result<(), IntegrityError> {
-      store_posix::reject_symlink_components(&self.root, &self.root_dir, rel, STORE_KIND)
-    }
     fn read_file_nofollow(&self, rel: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
       store_posix::read_file_nofollow_bounded(&self.root, &self.root_dir, rel, max_bytes, "merkle tile bytes", STORE_KIND)
     }
@@ -356,9 +353,11 @@ mod posix {
       }
       Ok(Some(hashes))
     }
-    fn for_each_partial_entry(&self, pdir: &Path, mut f: impl FnMut(usize, PathBuf) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
-      self.reject_symlink_components(pdir)?;
-      let entries = match self.root_dir.read_dir(pdir) {
+    fn for_each_partial_entry(&self, pdir: &Path, mut f: impl FnMut(usize, &CapDir, &OsStr, PathBuf) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
+      let Some(pdir_cap) = store_posix::open_dir_nofollow(&self.root, &self.root_dir, pdir, STORE_KIND)? else {
+        return Ok(());
+      };
+      let entries = match pdir_cap.entries() {
         Ok(it) => it,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(self.rel_io_err(pdir, e)),
@@ -371,43 +370,48 @@ mod posix {
         };
         let name = entry.file_name();
         if let Some(w) = parse_partial_width(&name) {
-          f(w, pdir.join(name))?;
+          let full_rel = pdir.join(&name);
+          f(w, &pdir_cap, &name, full_rel)?;
         }
       }
       Ok(())
     }
-    fn remove_temps(&self, staged: &[(PathBuf, PathBuf)]) {
-      for (tmp, _) in staged {
-        let _ = self.root_dir.remove_file(tmp);
-      }
-    }
     fn rollback_published(&self, published: &[PathBuf]) {
       for target in published.iter().rev() {
-        let _ = self.root_dir.remove_file(target);
+        let _ = store_posix::remove_file_nofollow(&self.root, &self.root_dir, target, STORE_KIND);
       }
     }
-    fn stage_temp_file(&self, target_rel: &Path, bytes: &[u8]) -> Result<PathBuf, IntegrityError> {
+    fn stage_temp_file(&self, target_rel: &Path, bytes: &[u8]) -> Result<store_posix::StagedTemp, IntegrityError> {
       store_posix::stage_temp_file(&self.root, &self.root_dir, target_rel, bytes, STORE_KIND)
     }
-    fn check_file_prefix(&self, rel: &Path, expected_w: usize, bytes: &[u8], is_full: bool) -> Result<bool, IntegrityError> {
+    fn check_leaf_prefix(&self, parent_dir: &CapDir, full_rel: &Path, leaf: &OsStr, expected_w: usize, bytes: &[u8], is_full: bool) -> Result<bool, IntegrityError> {
       let max_bytes = expected_w.saturating_mul(TILE_HASH_LEN).min(FULL_TILE_BYTES);
-      let Some(existing) = self.read_file_nofollow(rel, max_bytes)? else { return Ok(false) };
+      let Some(existing) = store_posix::read_leaf_nofollow_bounded(&self.root, parent_dir, full_rel, leaf, max_bytes, "merkle tile bytes")? else {
+        return Ok(false);
+      };
       if existing.len() != expected_w * TILE_HASH_LEN {
         return Err(IntegrityError::InvalidLength { kind: "merkle tile bytes", expected: expected_w * TILE_HASH_LEN, actual: existing.len() });
       }
       let cmp = existing.len().min(bytes.len());
       if existing[..cmp] != bytes[..cmp] {
-        return Err(tile_prefix_mismatch_err(self.root.join(rel).display().to_string(), is_full));
+        return Err(tile_prefix_mismatch_err(self.root.join(full_rel).display().to_string(), is_full));
       }
       Ok(true)
+    }
+    fn check_file_prefix(&self, rel: &Path, expected_w: usize, bytes: &[u8], is_full: bool) -> Result<bool, IntegrityError> {
+      let (parent, leaf) = store_posix::split_parent_leaf(rel, STORE_KIND)?;
+      let Some(parent_dir) = store_posix::open_dir_nofollow(&self.root, &self.root_dir, parent, STORE_KIND)? else {
+        return Ok(false);
+      };
+      self.check_leaf_prefix(&parent_dir, rel, leaf, expected_w, bytes, is_full)
     }
     fn validate_write(&self, level: u8, index: u64, width: usize, bytes: &[u8]) -> Result<PosixWriteAction, IntegrityError> {
       if self.check_file_prefix(&self.tile_rel_path(level, index, TILE_WIDTH)?, TILE_WIDTH, bytes, true)? {
         return Ok(PosixWriteAction::NoOp { prune_width: TILE_WIDTH });
       }
       let mut widest_matching = 0usize;
-      self.for_each_partial_entry(&self.partial_rel_dir(level, index)?, |w, p| {
-        if self.check_file_prefix(&p, w, bytes, false)? && w >= width {
+      self.for_each_partial_entry(&self.partial_rel_dir(level, index)?, |w, pdir_cap, leaf, full_rel| {
+        if self.check_leaf_prefix(pdir_cap, &full_rel, leaf, w, bytes, false)? && w >= width {
           widest_matching = widest_matching.max(w);
         }
         Ok(())
@@ -419,27 +423,36 @@ mod posix {
     }
     fn prune_superseded_partials(&self, level: u8, index: u64, width: usize) {
       let Ok(pdir) = self.partial_rel_dir(level, index) else { return };
-      if self.reject_symlink_components(&pdir).is_err() {
+      let Ok(Some(pdir_cap)) = store_posix::open_dir_nofollow(&self.root, &self.root_dir, &pdir, STORE_KIND) else {
         return;
-      }
+      };
       if width == TILE_WIDTH {
-        if let Ok(entries) = self.root_dir.read_dir(&pdir) {
+        if let Ok(entries) = pdir_cap.entries() {
           for entry in entries.flatten() {
             let name = entry.file_name();
             if parse_partial_width(&name).is_some() || name.to_str().is_some_and(|s| s.starts_with(".tmp.")) {
-              let _ = self.root_dir.remove_file(pdir.join(name));
+              let _ = pdir_cap.remove_file(Path::new(&name));
             }
           }
         }
-        let _ = self.root_dir.remove_dir(&pdir);
+        drop(pdir_cap);
+        if let Ok((gp, pdir_leaf)) = store_posix::split_parent_leaf(&pdir, STORE_KIND)
+          && let Ok(Some(gp_cap)) = store_posix::open_dir_nofollow(&self.root, &self.root_dir, gp, STORE_KIND)
+        {
+          let _ = gp_cap.remove_dir(Path::new(pdir_leaf));
+        }
         return;
       }
-      let _ = self.for_each_partial_entry(&pdir, |w, p| {
-        if w < width {
-          let _ = self.root_dir.remove_file(&p);
+      if let Ok(entries) = pdir_cap.entries() {
+        for entry in entries.flatten() {
+          let name = entry.file_name();
+          if let Some(w) = parse_partial_width(&name)
+            && w < width
+          {
+            let _ = pdir_cap.remove_file(Path::new(&name));
+          }
         }
-        Ok(())
-      });
+      }
     }
   }
 
@@ -460,7 +473,7 @@ mod posix {
           return Ok(Some(exact));
         }
         let mut widest: Option<(usize, PathBuf)> = None;
-        self.for_each_partial_entry(&pdir, |w, p| {
+        self.for_each_partial_entry(&pdir, |w, _, _, p| {
           if w > width && widest.as_ref().is_none_or(|(best, _)| w > *best) {
             widest = Some((w, p));
           }
@@ -491,36 +504,22 @@ mod posix {
       }
       coalesced.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| (a.hashes.len() == TILE_WIDTH).cmp(&(b.hashes.len() == TILE_WIDTH))));
 
-      // Stage and fsync temp files outside the stripe locks.
+      // Stage and fsync temp files outside the stripe locks; each StagedTemp cleans itself up on drop.
       struct PreparedTile {
         level: u8,
         index: u64,
         width: usize,
         bytes: Vec<u8>,
-        staged: Option<(PathBuf, PathBuf)>,
+        staged: Option<store_posix::StagedTemp>,
       }
       let mut prepared = Vec::with_capacity(coalesced.len());
-      let mut all_staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(coalesced.len());
       for tile in coalesced {
         let width = tile.hashes.len();
         let mut bytes = Vec::with_capacity(width * TILE_HASH_LEN);
         tile.hashes.iter().for_each(|h| bytes.extend_from_slice(h.as_bytes()));
-        let staged = match self.validate_write(tile.level, tile.index, width, &bytes) {
-          Ok(PosixWriteAction::NoOp { .. }) => None,
-          Ok(PosixWriteAction::Write { target }) => match self.stage_temp_file(&target, &bytes) {
-            Ok(tmp) => {
-              all_staged.push((tmp.clone(), target.clone()));
-              Some((tmp, target))
-            }
-            Err(err) => {
-              self.remove_temps(&all_staged);
-              return Err(err);
-            }
-          },
-          Err(err) => {
-            self.remove_temps(&all_staged);
-            return Err(err);
-          }
+        let staged = match self.validate_write(tile.level, tile.index, width, &bytes)? {
+          PosixWriteAction::NoOp { .. } => None,
+          PosixWriteAction::Write { target } => Some(self.stage_temp_file(&target, &bytes)?),
         };
         prepared.push(PreparedTile { level: tile.level, index: tile.index, width, bytes, staged });
       }
@@ -531,57 +530,41 @@ mod posix {
       stripe_ids.dedup();
       let _guards: Vec<_> = stripe_ids.iter().map(|&s| self.stripes[s].lock().unwrap_or_else(PoisonError::into_inner)).collect();
 
-      let mut to_publish: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(prepared.len());
+      let mut to_publish: Vec<(store_posix::StagedTemp, PathBuf)> = Vec::with_capacity(prepared.len());
       let mut prunes: Vec<(u8, u64, usize)> = Vec::with_capacity(prepared.len());
       for tile in prepared {
-        match self.validate_write(tile.level, tile.index, tile.width, &tile.bytes) {
-          Ok(PosixWriteAction::NoOp { prune_width }) => {
-            if let Some((tmp, _)) = tile.staged {
-              let _ = self.root_dir.remove_file(&tmp);
-            }
+        match self.validate_write(tile.level, tile.index, tile.width, &tile.bytes)? {
+          PosixWriteAction::NoOp { prune_width } => {
+            // `tile.staged` drops here and unlinks its temp file automatically.
             prunes.push((tile.level, tile.index, prune_width));
           }
-          Ok(PosixWriteAction::Write { target }) => {
-            let tmp = match tile.staged {
-              Some((tmp, _)) => tmp,
-              None => match self.stage_temp_file(&target, &tile.bytes) {
-                Ok(tmp) => tmp,
-                Err(err) => {
-                  self.remove_temps(&to_publish);
-                  return Err(err);
-                }
-              },
+          PosixWriteAction::Write { target } => {
+            let staged = match tile.staged {
+              Some(s) => s,
+              None => self.stage_temp_file(&target, &tile.bytes)?,
             };
-            to_publish.push((tmp, target));
+            to_publish.push((staged, target));
             prunes.push((tile.level, tile.index, tile.width));
-          }
-          Err(err) => {
-            if let Some((tmp, _)) = tile.staged {
-              let _ = self.root_dir.remove_file(&tmp);
-            }
-            self.remove_temps(&to_publish);
-            return Err(err);
           }
         }
       }
 
       let mut published: Vec<PathBuf> = Vec::with_capacity(to_publish.len());
-      let mut synced_dirs: HashSet<&Path> = HashSet::with_capacity(to_publish.len());
-      for (idx, (tmp, target)) in to_publish.iter().enumerate() {
-        if let Err(err) = self.reject_symlink_components(target) {
+      let mut synced_dirs: HashSet<PathBuf> = HashSet::with_capacity(to_publish.len());
+      for (staged, target) in to_publish {
+        let publish_res = (|| -> Result<(), IntegrityError> {
+          let (parent_rel, target_leaf) = store_posix::split_parent_leaf(&target, STORE_KIND)?;
+          let target_parent = store_posix::ensure_dir_nofollow(&self.root, &self.root_dir, parent_rel, STORE_KIND)?;
+          staged.publish_to(&self.root, &target_parent, &target, target_leaf, STORE_KIND)
+        })();
+        if let Err(err) = publish_res {
           self.rollback_published(&published);
-          self.remove_temps(&to_publish[idx..]);
           return Err(err);
         }
-        if let Err(err) = self.root_dir.rename(tmp, &self.root_dir, target) {
-          self.rollback_published(&published);
-          self.remove_temps(&to_publish[idx..]);
-          return Err(self.rel_io_err(target, err));
-        }
-        published.push(target.clone());
-        synced_dirs.insert(target.parent().unwrap_or_else(|| Path::new("")));
+        synced_dirs.insert(target.parent().unwrap_or_else(|| Path::new("")).to_path_buf());
+        published.push(target);
       }
-      for dir in synced_dirs {
+      for dir in &synced_dirs {
         if let Err(err) = store_posix::sync_dir(&self.root, &self.root_dir, dir, STORE_KIND) {
           self.rollback_published(&published);
           return Err(err);
