@@ -98,8 +98,15 @@ fn is_plain_str_key(s: &str) -> bool {
     && (s.len() > 5 || !matches!(s, "null" | "Null" | "NULL" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE"))
 }
 pub fn parse_yaml(content: &str) -> ParsedDocument {
-  let (mut errors, mut stack, mut anchors, mut root, mut root_pos, mut budget) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, (ConfigValue, usize)>::default(), None, None, MAX_EVAL_NODES);
-  let lim_err = |span| YamlError::at(format!("YAML node limit exceeded (max {MAX_EVAL_NODES})"), span);
+  parse_yaml_with_node_limit(content, MAX_EVAL_NODES)
+}
+static WARM_OBJECT_HASH_SEED: std::sync::Once = std::sync::Once::new();
+pub(crate) fn parse_yaml_with_node_limit(content: &str, max_nodes: usize) -> ParsedDocument {
+  WARM_OBJECT_HASH_SEED.call_once(|| {
+    let _ = ConfigObject::from_entries((0..9).map(|i| (i.to_string(), ConfigValue::Null)).collect());
+  });
+  let (mut errors, mut stack, mut anchors, mut root, mut root_pos, mut budget) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, (ConfigValue, usize)>::default(), None, None, max_nodes);
+  let lim_err = |span| YamlError::at(format!("YAML node limit exceeded (max {max_nodes})"), span);
   for item in Parser::new_from_str(content) {
     let (event, span) = match item {
       Ok(pair) => pair,
@@ -183,7 +190,7 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
             (ConfigValue::Object(obj), aid)
           }
         };
-        (aid != 0).then(|| anchors.insert(aid, (val.clone(), subtree_node_count(&val, MAX_EVAL_NODES.saturating_add(1)))));
+        (aid != 0).then(|| anchors.insert(aid, (val.clone(), subtree_node_count(&val, max_nodes.saturating_add(1)))));
         push_val(val, &mut stack, &mut root);
       }
     }
@@ -276,12 +283,18 @@ pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchRes
     if let ConfigValue::Object(obj) = entry {
       if p.overrides.keys().any(|k| !obj.contains_key(k)) {
         let mut entries = Vec::with_capacity(obj.len() + p.overrides.len());
-        _ = (entries.extend_from_slice(obj.as_slice()), entries.extend(p.overrides.iter().map(|(k, v)| (k.clone(), v.clone()))), *obj = ConfigObject::from_entries(entries));
+        entries.extend_from_slice(obj.as_slice());
+        let mut sorted: Vec<(&String, &ConfigValue)> = p.overrides.iter().collect();
+        sorted.sort_unstable_by_key(|(a, _)| *a);
+        entries.extend(sorted.into_iter().map(|(k, v)| (k.clone(), v.clone())));
+        *obj = ConfigObject::from_entries(entries);
       } else {
         p.overrides.iter().for_each(|(k, v)| _ = obj.get_mut(k).map(|slot| *slot = v.clone()));
       }
     } else {
-      p.overrides.iter().for_each(|(k, v)| entry.set_field(k.clone(), v.clone()));
+      let mut sorted: Vec<(&String, &ConfigValue)> = p.overrides.iter().collect();
+      sorted.sort_unstable_by_key(|(a, _)| *a);
+      sorted.into_iter().for_each(|(k, v)| entry.set_field(k.clone(), v.clone()));
     }
     if mutates_id && old_id.as_deref() != entry.spec_id() {
       old_id.filter(|old| id_index.get(old) == Some(&path)).map(|old| id_index.remove(&old));

@@ -3170,3 +3170,30 @@ async fn signed_cli_wasm_boot_dedupes_verification_and_preserves_profile_and_cei
   assert_eq!(rt.wasm_loader().limits(), &WasmResourceLimits::from_profile(WasmResourceProfile::Standard));
   rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn multi_instance_signed_wasm_boot_shares_verified_boot_cache() {
+  let dir = TestProject::new("multi-instance-signed-wasm");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm_bytes = build_static_plugin_wasm(&[], &[]);
+  dir.write_file("shared.wasm", &wasm_bytes);
+  let mut manifest = WasmPluginManifest::new("shared").with_profile(WasmResourceProfile::Minimal);
+  let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("shared".into()), Some(&manifest)).unwrap();
+  manifest = manifest.with_signature(env);
+  dir.write_file("shared.wasm.postcard", encode_postcard(&manifest).unwrap());
+  let cfg_path = dir.write_file("cordis.yml", "- id: inst-a\n  name: ./shared.wasm\n- id: inst-b\n  name: ./shared.wasm\n");
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..Default::default() };
+  let log_svc = build_logger(&cfg).unwrap();
+  let rt =
+    NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+      .await
+      .unwrap();
+  let children = rt.include().children();
+  assert_eq!(children.len(), 2);
+  assert!(children.iter().any(|(id, f)| id == "inst-a" && f.snapshot() == FiberSnapshot::Active));
+  assert!(children.iter().any(|(id, f)| id == "inst-b" && f.snapshot() == FiberSnapshot::Active));
+  let active = rt.include().wasm_plugins().all();
+  assert_eq!(active.len(), 1);
+  assert_eq!(active[0].signer_key_id, Some(kp.public_key().key_id()));
+  rt.shutdown().await;
+}

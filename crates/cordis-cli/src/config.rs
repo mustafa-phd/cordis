@@ -10,6 +10,7 @@ use cordis_spec::ConfigObject;
 use cordis_spec::value::{ConfigValue, PathSegment};
 #[cfg(feature = "json")]
 use serde::Serializer;
+#[cfg(feature = "json")]
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -482,6 +483,11 @@ pub fn lookup_config_key<'a>(v: &'a ConfigValue, key_path: &str) -> Option<&'a C
   Some(cur)
 }
 pub fn resolve_config_sync(cfg_path: &Path, env_res: &CliEnvResult, env_prefix: Option<&str>, cli_overrides: &[(String, String)]) -> Result<ResolvedConfig, String> {
+  resolve_config_sync_with_separator(cfg_path, env_res, env_prefix, DEFAULT_ENV_SEPARATOR, cli_overrides)
+}
+pub fn resolve_config_sync_with_separator(
+  cfg_path: &Path, env_res: &CliEnvResult, env_prefix: Option<&str>, env_separator: &str, cli_overrides: &[(String, String)],
+) -> Result<ResolvedConfig, String> {
   let mode = validate_mode_name(&env_res.mode).map_err(|e| e.to_string())?.to_owned();
   let cs = cfg_path.to_string_lossy().into_owned();
   let raw = read_bounded_string(cfg_path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read {cs}: {e}"))?;
@@ -517,7 +523,7 @@ pub fn resolve_config_sync(cfg_path: &Path, env_res: &CliEnvResult, env_prefix: 
     }
   }
   let env_map = env_res.loaded.env.as_map();
-  let spec = (Some(&env_res.loaded.sources), env_prefix, DEFAULT_ENV_SEPARATOR, cli_overrides);
+  let spec = (Some(&env_res.loaded.sources), env_prefix, env_separator, cli_overrides);
   let (resolved_value, env_origins) = apply_env_and_overrides_generic(&merged, env_map, env_map.iter().map(|(k, v)| (k.as_str(), v.as_str())), spec, Some(&mut file_origins)).map_err(|issues| {
     issues
       .iter()
@@ -757,8 +763,8 @@ pub(crate) fn apply_env_and_overrides_generic<'a, E: EnvLookup>(
       _ => None,
     }
   {
-    let (sep, ctx) = env_sources.map_or((env_separator, None), |sources| (DEFAULT_ENV_SEPARATOR, Some((sources, root_seg.as_slice(), &mut env_origins))));
-    _ = bind_prefixed_env_core(items, env_iter, prefix, sep, ctx);
+    let ctx = env_sources.map(|sources| (sources, root_seg.as_slice(), &mut env_origins));
+    _ = bind_prefixed_env_core(items, env_iter, prefix, env_separator, ctx);
   }
   if !cli_overrides.is_empty() {
     match (&mut resolved, file_origins) {

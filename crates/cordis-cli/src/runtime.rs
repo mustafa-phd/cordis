@@ -262,13 +262,24 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
   }
   match name {
     "@cordisjs/env" => decode_cv::<EnvConfig>(cfg).map(|_| ()),
+    "@cordisjs/fs" | "@cordisjs/logger" => Ok(()),
     #[cfg(feature = "server")]
     "@cordisjs/server" => decode_cv::<cordis_server::ServerConfig>(cfg).map(|_| ()),
     #[cfg(feature = "http")]
     "@cordisjs/http" => decode_cv::<HttpConfig>(cfg).map(|_| ()),
+    #[cfg(feature = "timer")]
+    "@cordisjs/timer" => Ok(()),
+    #[cfg(feature = "ssr")]
+    "@cordisjs/ssr" => Ok(()),
     #[cfg(feature = "template")]
     "@cordisjs/template" => parse_template_config_value(cfg).map(|_| ()),
-    _ => Ok(()),
+    #[cfg(feature = "hmr")]
+    "@cordisjs/hmr" => Ok(()),
+    other => {
+      const KNOWN: &[&str] = &["@cordisjs/env", "@cordisjs/fs", "@cordisjs/logger", "@cordisjs/server", "@cordisjs/http", "@cordisjs/timer", "@cordisjs/ssr", "@cordisjs/template", "@cordisjs/hmr"];
+      let hint = crate::cli::find_closest_match(other, KNOWN).map_or_else(String::new, |m| format!("; did you mean `{m}`?"));
+      Err(format!("unknown built-in service `{other}`{hint}"))
+    }
   }
 }
 #[cfg(all(feature = "ssr", feature = "template"))]
@@ -343,6 +354,9 @@ fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Pat
   read_templates_under_dir(root, max_artifacts, max_source_bytes).into_iter().filter_map(|(rel, source)| svc.register_template(&rel, &source).ok().map(|_| rel)).collect()
 }
 pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: BuiltinComponentDeps) {
+  register_builtin_components_internal(map, deps, None);
+}
+fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinComponentDeps, port_fallback: Option<bool>) {
   let (fs, logger, base_dir, env_map, route_registry, allow_loopback_http, wasm_loader, env_reload) =
     (deps.fs, deps.logger, deps.base_dir, deps.env_map, deps.route_registry, deps.allow_loopback_http, deps.wasm_loader, deps.env_reload);
   #[cfg(feature = "template")]
@@ -363,25 +377,39 @@ pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: Bu
     }
   });
   reg_sync(map, "@cordisjs/fs", move |ctx, _| ctx.provide(Arc::new(fs.clone())).map(|_| EffectOutput::None));
+  let log_logger = logger.clone();
   reg_sync(map, "@cordisjs/logger", move |ctx, _| {
-    let svc = Arc::new(logger.service().clone());
+    let svc = Arc::new(log_logger.service().clone());
     let d_provide = ctx.provide(Arc::clone(&svc))?;
     let d_attach = svc.attach(&ctx)?;
     Ok(EffectOutput::Children(vec![d_provide, d_attach]))
   });
   #[cfg(feature = "server")]
-  reg_async(map, "@cordisjs/server", move |ctx, decl| {
-    let rr = route_registry.clone();
-    async move {
-      let cfg: cordis_server::ServerConfig = decode_cv(&decl).map_err(|e| ce("@cordisjs/server config", e))?;
-      let br = Arc::new(wasm_bridges::WasmHttpBridge::new(cordis_server::Server::start(&ctx, cfg).await.map_err(|e| ce("@cordisjs/server", e))?));
-      ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&br))?;
-      let id = rr.attach_http_bridge((*br).clone()).map_err(|e| ce("@cordisjs/server attach", e))?;
-      sync_disposer(move || rr.detach_http_bridge_if(id))
-    }
-  });
+  {
+    let srv_logger = logger.clone();
+    reg_async(map, "@cordisjs/server", move |ctx, decl| {
+      let (rr, srv_logger) = (route_registry.clone(), srv_logger.clone());
+      async move {
+        let mut cfg: cordis_server::ServerConfig = decode_cv(&decl).map_err(|e| ce("@cordisjs/server config", e))?;
+        let requested_port = cfg.port;
+        match port_fallback {
+          Some(true) if cfg.port > 0 && cfg.max_port.is_none() => cfg.max_port = Some(cfg.port.saturating_add(crate::DEFAULT_DEV_PORT_FALLBACK_RANGE)),
+          Some(false) => cfg.max_port = None,
+          _ => {}
+        }
+        let server = cordis_server::Server::start(&ctx, cfg).await.map_err(|e| ce("@cordisjs/server", e))?;
+        if requested_port > 0 && server.port() != requested_port {
+          srv_logger.warn(vec![format!("port {requested_port} is in use, using port {}", server.port()).into()]);
+        }
+        let br = Arc::new(wasm_bridges::WasmHttpBridge::new(server));
+        ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&br))?;
+        let id = rr.attach_http_bridge((*br).clone()).map_err(|e| ce("@cordisjs/server attach", e))?;
+        sync_disposer(move || rr.detach_http_bridge_if(id))
+      }
+    });
+  }
   #[cfg(not(feature = "server"))]
-  let _ = route_registry;
+  let _ = (route_registry, port_fallback);
   let _ = allow_loopback_http;
   #[cfg(feature = "http")]
   reg_sync(map, "@cordisjs/http", move |ctx, decl| Http::register(&ctx, decode_cv(&decl).map_err(|e| ce("@cordisjs/http config", e))?).map(|_| EffectOutput::None));
@@ -503,6 +531,7 @@ pub struct BootOptions<'a> {
   pub base_process_env: Option<&'a BTreeMap<String, String>>,
   pub preloaded_env: Option<&'a CliEnvResult>,
   pub extra_trust_keys: &'a [MlDsa65PublicKey],
+  pub port_fallback: Option<bool>,
 }
 #[derive(Clone)]
 pub struct LiveEnvReader(LiveEnvMap);
@@ -662,7 +691,7 @@ impl NativeRuntime {
       #[cfg(feature = "template")]
       template_registry: Some(template_services.clone()),
     };
-    register_builtin_components_with_wasm_loader(&components, deps);
+    register_builtin_components_internal(&components, deps, opts.port_fallback);
     let (watched_env_paths, env_watches, env_watch_rx) = if config.watch {
       let (cfg_dir_b, env_opts_b, penv_b, logger_b) = (cfg_dir.clone(), config.env.clone(), Arc::clone(&penv), logger.clone());
       let (paths, by_dir) = boot_blocking("env watch target scan", move || Ok(collect_confined_env_watch_targets(&cfg_dir_b, &env_opts_b, &penv_b, &logger_b))).await?;

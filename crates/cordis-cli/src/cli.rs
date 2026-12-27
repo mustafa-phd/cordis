@@ -256,7 +256,7 @@ const OUT: OptSpec = OptSpec::vl("out", Some('o'), "path", "Output file path");
 const KEY: OptSpec = OptSpec::vl("key", Some('k'), "path", "ML-DSA-65 secret key file (mode 0600)");
 const LO: OptSpec = OptSpec::vl("ledger-out", None, "path", "Write integrity ledger on shutdown");
 const PT: OptSpec = OptSpec::vl("port", None, "port", "Override server bind port");
-const HS: OptSpec = OptSpec::vl("host", None, "host", "Override server bind host");
+const HS: OptSpec = OptSpec::new("host", None, OptKind::OptionalValue("host"), "Override server bind host (bare --host binds 0.0.0.0)");
 const LS: OptSpec = OptSpec::vl("listen", None, "addr", "Override server bind host:port");
 const VAR: OptSpec = OptSpec::ml("variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
 const KV: OptSpec = OptSpec::vl("kv-store", None, "path", "WASI Cloud KV store snapshot path");
@@ -271,6 +271,7 @@ const DB: OptSpec = OptSpec::vl("debounce", None, "ms", "Watch debounce window")
 const HP: OptSpec = OptSpec::vl("hmr-port", None, "port", "Dev HMR port");
 const NH: OptSpec = OptSpec::fl("no-hmr", None, "Disable HMR server");
 const SB: OptSpec = OptSpec::fl("skip-build", None, "Skip initial plugin builds");
+const SP: OptSpec = OptSpec::fl("strict-port", None, "Fail if the configured server or HMR port is already in use");
 const OP: OptSpec = OptSpec::new("open", None, OptKind::OptionalValue("path"), "Open browser on startup (optional relative path via --open=<path>)");
 const CS: OptSpec = OptSpec::fl("clear-screen", None, "Clear terminal screen before startup and rebuild output");
 const NCS: OptSpec = OptSpec::fl("no-clear-screen", None, "Do not clear terminal screen before startup and rebuild output");
@@ -305,7 +306,7 @@ const SCAF_O: &[OptSpec] = &[
   H,
 ];
 const RUN_O: &[OptSpec] = &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
-const DEV_O: &[OptSpec] = &[DB, HP, NH, SB, OP, CS, NCS, PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
+const DEV_O: &[OptSpec] = &[DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
 const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
   OptSpec::vl("out-public", Some('p'), "path", "Public key output"),
@@ -579,9 +580,19 @@ pub fn show_command_help(name: &str) -> Option<String> {
   Some(render_help_body(d, &u, &[], &[], s.options))
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn validate_open_path(raw: &str) -> Result<&str, String> {
+  ensure(!raw.chars().any(char::is_control), || "invalid `--open` path: control characters and NUL bytes are not allowed".to_owned())?;
+  let (trimmed, inv) = (raw.trim(), |msg: &str| format!("invalid `--open` path `{raw}`: {msg}"));
+  let false = trimmed.is_empty() else { return Ok(trimmed) };
+  ensure(!trimmed.chars().any(char::is_whitespace), || inv("whitespace is not allowed"))?;
+  ensure(!trimmed.contains('\\'), || inv("backslashes are not allowed"))?;
+  ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || trimmed.split(['/', '?', '#']).next().is_some_and(|seg| seg.contains(':'))), || inv("expected a relative path"))?;
+  Ok(trimmed)
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod rt {
   use super::*;
-  const MAX_CMD_OPTS: usize = 40;
+  const MAX_CMD_OPTS: usize = 48;
   struct Parsed<'a> {
     idx: &'static CmdOptIndex,
     pos: Vec<&'a str>,
@@ -699,6 +710,7 @@ mod rt {
     pub hmr_port: u16,
     pub hmr_port_explicit: bool,
     pub no_hmr: bool,
+    pub strict_port: bool,
     pub open: Option<String>,
     pub clear_screen: bool,
     pub env: EnvLoadOptions,
@@ -805,6 +817,7 @@ mod rt {
         hmr_port: DEFAULT_DEV_HMR_PORT,
         hmr_port_explicit: false,
         no_hmr: false,
+        strict_port: false,
         open: None,
         clear_screen: true,
         env: Default::default(),
@@ -935,19 +948,22 @@ mod rt {
         let hmr_port = hmr_opt.map_or(Ok(DEFAULT_DEV_HMR_PORT), |v| v.parse().map_err(|_| syn(c, format!("invalid hmr-port `{v}`"))))?;
         let no_clear = p.fl("no-clear-screen");
         ensure(!(p.fl("clear-screen") && no_clear), || syn(c, "cannot use `--clear-screen` and `--no-clear-screen` together"))?;
-        let open = p
-          .fl("open")
-          .then(|| {
-            let raw = p.opt("open").unwrap_or("");
-            ensure(!raw.bytes().any(|b| b < 0x20 || b == 0x7f), || syn(c, "invalid `--open` path: control characters and NUL bytes are not allowed"))?;
-            let trimmed = raw.trim();
-            let has_scheme = trimmed.split_once(':').is_some_and(|(prefix, _)| !prefix.is_empty() && !prefix.contains(['/', '?', '#']));
-            ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || has_scheme), || syn(c, format!("invalid `--open` path `{raw}`: expected a relative path")))?;
-            Ok::<_, CliError>(trimmed.to_owned())
-          })
-          .transpose()?;
-        let (build, plugins, skip_build, no_hmr) = (p.build_opts(c)?, p.list("plugin"), p.fl("skip-build"), p.fl("no-hmr"));
-        Ok(CliAction::Dev(Box::new(DevOptions { config, build, plugins, skip_build, debounce_ms, hmr_port, hmr_port_explicit: hmr_opt.is_some(), no_hmr, open, clear_screen: !no_clear, env })))
+        let open = p.fl("open").then(|| validate_open_path(p.opt("open").unwrap_or("")).map(str::to_owned).map_err(|e| syn(c, e))).transpose()?;
+        let (build, plugins, skip_build, no_hmr, strict_port) = (p.build_opts(c)?, p.list("plugin"), p.fl("skip-build"), p.fl("no-hmr"), p.fl("strict-port"));
+        Ok(CliAction::Dev(Box::new(DevOptions {
+          config,
+          build,
+          plugins,
+          skip_build,
+          debounce_ms,
+          hmr_port,
+          hmr_port_explicit: hmr_opt.is_some(),
+          no_hmr,
+          strict_port,
+          open,
+          clear_screen: !no_clear,
+          env,
+        })))
       }
       "build" => {
         let (json, watch, run) = (p.fl("json"), p.fl("watch"), p.fl("run"));
@@ -1085,7 +1101,22 @@ mod rt {
       let lbl = || short_ch.map_or_else(|| format!("--{}", opt.long), |c| format!("-{c}"));
       match opt.kind {
         OptKind::Bool => _ = (p.set_flag_idx(oi, inline.map_or(Ok(true), |raw| parse_bool_val(spec.name, &lbl(), raw))?), i += 1),
-        OptKind::OptionalValue(_) => _ = (p.set_flag_idx(oi, true), inline.into_iter().for_each(|v| p.push_val_idx(oi, false, v)), i += 1),
+        OptKind::OptionalValue(_) => {
+          p.set_flag_idx(oi, true);
+          if let Some(v) = inline {
+            p.push_val_idx(oi, false, v);
+            i += 1;
+          } else if opt.long == "host"
+            && let Some(next) = args.get(i + 1).map(AsRef::as_ref)
+            && !next.starts_with('-')
+            && !looks_like_config_path(next)
+          {
+            p.push_val_idx(oi, false, next);
+            i += 2;
+          } else {
+            i += 1;
+          }
+        }
         OptKind::Value(_) | OptKind::Multi(_) => {
           let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl()))?;
           if opt.long == "log-level" && (v.contains(',') || v.contains('=')) {
@@ -1113,13 +1144,23 @@ mod rt {
     let port = port_str.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--listen` port `{port_str}` in `{raw}`")))?;
     Ok((host.to_owned(), port))
   }
+  fn looks_like_config_path(s: &str) -> bool {
+    s.contains(['/', '\\']) || s.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+  }
   fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
     if let Some((host, port)) = p.opt("listen").map(|raw| parse_listen_addr(cmd, raw)).transpose()? {
       overrides.extend([("server.host".to_owned(), host), ("server.port".to_owned(), port.to_string())]);
     }
-    if let Some(raw) = p.opt("host") {
-      ensure(!raw.trim().is_empty(), || syn(cmd, "`--host` cannot be empty"))?;
-      overrides.push(("server.host".to_owned(), raw.trim().to_owned()));
+    if p.fl("host") {
+      let host = match p.opt("host") {
+        Some(raw) => {
+          let trimmed = raw.trim();
+          ensure(!trimmed.is_empty(), || syn(cmd, "`--host` cannot be empty"))?;
+          trimmed
+        }
+        None => "0.0.0.0",
+      };
+      overrides.push(("server.host".to_owned(), host.to_owned()));
     }
     if let Some(raw) = p.opt("port") {
       overrides.push(("server.port".to_owned(), raw.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--port` `{raw}`: expected 0..=65535")))?.to_string()));
@@ -1138,7 +1179,7 @@ mod rt {
       ensure(!k.trim().is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
       (out.push((k.trim().to_owned(), s)), Ok(())).1
     };
-    #[cfg(not(all(feature = "json", feature = "builder")))]
+    #[cfg(not(any(feature = "json", feature = "builder")))]
     let _ = (&text, &out);
     if ext.eq_ignore_ascii_case("json") {
       #[cfg(feature = "json")]
