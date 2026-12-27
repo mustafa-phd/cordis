@@ -562,3 +562,36 @@ fn posix_witness_store_multiprocess_prevents_split_view() {
   assert_eq!(final_state.tree_size, 5);
   assert!(final_state.merkle_root == fork_a.merkle_root() || final_state.merkle_root == fork_b.merkle_root());
 }
+
+#[cfg(unix)]
+#[test]
+fn posix_witness_store_rejects_symlinked_root_parent_dir_and_lock_file() {
+  use std::os::unix::fs::symlink;
+
+  let outside = TempDir::new("cordis-witness-symlink-outside");
+  let outside_dir = outside.path().join("external");
+  fs::create_dir_all(&outside_dir).unwrap();
+  let outside_file = outside.path().join("lock-target.txt");
+  fs::write(&outside_file, b"untouched-lock-target").unwrap();
+
+  let tmp = TempDir::new("cordis-witness-symlink-root");
+
+  // 1. Symlink at store root and intermediate ancestor must be rejected.
+  let root_link = tmp.path().join("root-link");
+  symlink(&outside_dir, &root_link).unwrap();
+  assert!(matches!(PosixWitnessStore::new(&root_link), Err(IntegrityError::Io { .. })));
+  assert!(matches!(PosixWitnessStore::new(root_link.join("nested")), Err(IntegrityError::Io { .. })));
+  assert!(!outside_dir.join("nested").exists());
+
+  // 2. Parent-dir (`..`) component in store root must be rejected.
+  assert!(matches!(PosixWitnessStore::new(tmp.path().join("sub/../escape")), Err(IntegrityError::Io { .. })));
+
+  // 3. Planted symlink at the origin's exclusive lock file must be rejected without touching target.
+  let real_root = tmp.path().join("real-witness");
+  let store = PosixWitnessStore::new(&real_root).unwrap();
+  let lock_path = real_root.join(format!("{}.lock", blake3_hash(ORIGIN_B.as_bytes()).to_hex()));
+  symlink(&outside_file, &lock_path).unwrap();
+  let next = WitnessOriginState { tree_size: 1, merkle_root: blake3_hash(b"root1") };
+  assert!(matches!(store.advance_origin(ORIGIN_B, WitnessOriginState::empty(), next), Err(IntegrityError::Io { .. })));
+  assert_eq!(fs::read(&outside_file).unwrap(), b"untouched-lock-target");
+}

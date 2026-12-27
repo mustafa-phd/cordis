@@ -497,6 +497,95 @@ fn config_de_key_normalization_handles_small_and_spilled_objects() {
 }
 
 #[test]
+fn config_de_error_paths_include_dotted_keys_and_preserve_depth_exceeded() {
+  #[derive(Clone)]
+  enum Val {
+    Int(i64),
+    Str(&'static str),
+    Obj(Vec<(&'static str, Val)>),
+  }
+  #[derive(Clone, Copy)]
+  struct ValNode<'a>(&'a Val);
+  impl<'de> ConfigNode<'de> for ValNode<'de> {
+    fn kind(self) -> ConfigNodeKind<'de> {
+      match self.0 {
+        Val::Int(i) => ConfigNodeKind::Int(*i),
+        Val::Str(s) => ConfigNodeKind::String(s),
+        Val::Obj(es) => ConfigNodeKind::Object(es.len()),
+      }
+    }
+    fn array_get(self, _: usize) -> Option<Self> {
+      None
+    }
+    fn object_get(self, i: usize) -> Option<(&'de str, Self)> {
+      match self.0 {
+        Val::Obj(es) => es.get(i).map(|(k, v)| (*k, Self(v))),
+        _ => None,
+      }
+    }
+  }
+
+  #[derive(Debug, Deserialize, PartialEq, Eq)]
+  #[serde(rename_all = "snake_case")]
+  enum ErrorMode {
+    Strict,
+    Lenient,
+  }
+  #[derive(Debug, Deserialize, PartialEq, Eq)]
+  struct InnerOpts {
+    max_items: u8,
+  }
+  #[derive(Debug, Deserialize, PartialEq, Eq)]
+  struct RenderOptions {
+    error_mode: ErrorMode,
+    #[serde(default)]
+    nested: Option<InnerOpts>,
+  }
+  #[derive(Debug, Deserialize, PartialEq, Eq)]
+  struct RootConfig {
+    port: u8,
+    render_options: RenderOptions,
+  }
+
+  let opts = ConfigDecodeOptions { normalize_keys: true, checked_int_narrowing: true, ..ConfigDecodeOptions::new(16) };
+
+  // 1. Single-level integer range error -> "port: ..."
+  let bad_port = Val::Obj(vec![("port", Val::Int(999)), ("render_options", Val::Obj(vec![("error_mode", Val::Str("strict"))]))]);
+  let err = deserialize_config_node::<_, RootConfig>(ValNode(&bad_port), opts).unwrap_err();
+  let ConfigDecodeError::Message(msg) = err else { panic!("expected Message, got {err:?}") };
+  assert!(msg.starts_with("port: "), "unexpected single-level error: {msg}");
+
+  // 2. Single-level type mismatch error -> "port: invalid type: ..."
+  let bad_port_type = Val::Obj(vec![("port", Val::Str("nope")), ("render_options", Val::Obj(vec![("error_mode", Val::Str("strict"))]))]);
+  let err = deserialize_config_node::<_, RootConfig>(ValNode(&bad_port_type), opts).unwrap_err();
+  let ConfigDecodeError::Message(msg) = err else { panic!("expected Message, got {err:?}") };
+  assert!(msg.starts_with("port: "), "unexpected type mismatch error: {msg}");
+
+  // 3. Nested 2-level struct error (including camelCase normalization) -> "render_options.error_mode: ..."
+  let bad_mode = Val::Obj(vec![("port", Val::Int(80)), ("renderOptions", Val::Obj(vec![("errorMode", Val::Str("bogus"))]))]);
+  let err = deserialize_config_node::<_, RootConfig>(ValNode(&bad_mode), opts).unwrap_err();
+  let ConfigDecodeError::Message(msg) = err else { panic!("expected Message, got {err:?}") };
+  assert!(msg.starts_with("render_options.error_mode: "), "unexpected 2-level error: {msg}");
+
+  // 4. Nested 3-level struct error -> "render_options.nested.max_items: ..."
+  let bad_inner = Val::Obj(vec![("port", Val::Int(80)), ("render_options", Val::Obj(vec![("error_mode", Val::Str("lenient")), ("nested", Val::Obj(vec![("max_items", Val::Int(300))]))]))]);
+  let err = deserialize_config_node::<_, RootConfig>(ValNode(&bad_inner), opts).unwrap_err();
+  let ConfigDecodeError::Message(msg) = err else { panic!("expected Message, got {err:?}") };
+  assert!(msg.starts_with("render_options.nested.max_items: "), "unexpected 3-level error: {msg}");
+
+  // 5. Map (`next_entry_seed`) nested error -> "outer.inner: ..."
+  let bad_map = Val::Obj(vec![("outer", Val::Obj(vec![("inner", Val::Str("not-a-number"))]))]);
+  let err = deserialize_config_node::<_, BTreeMap<String, BTreeMap<String, u8>>>(ValNode(&bad_map), opts).unwrap_err();
+  let ConfigDecodeError::Message(msg) = err else { panic!("expected Message, got {err:?}") };
+  assert!(msg.starts_with("outer.inner: "), "unexpected map nested error: {msg}");
+
+  // 6. DepthExceeded must be preserved unchanged without being wrapped into Message.
+  let deep = Val::Obj(vec![("a", Val::Obj(vec![("b", Val::Obj(vec![("c", Val::Int(1))]))]))]);
+  let err = deserialize_config_node::<_, BTreeMap<String, BTreeMap<String, BTreeMap<String, i64>>>>(ValNode(&deep), ConfigDecodeOptions::new(2)).unwrap_err();
+  assert_eq!(err, ConfigDecodeError::DepthExceeded { max: 2 });
+}
+
+#[test]
 fn http_host_and_authority_validation_covers_valid_ipv6_and_malformed_cases() {
   use cordis_integrity::{is_valid_http_host, is_valid_http_host_bytes, validate_authority_and_host};
 
