@@ -6497,3 +6497,80 @@ async fn introspection_parity_wildcard_postcard_mismatch_observer_and_ergonomics
   child.remove_all_listeners_in_scope_of::<ParSyncEv>();
   assert!(stream2.is_closed());
 }
+
+#[test]
+fn parked_worker_emitting_via_ref_does_not_leak_context_or_bus() {
+  let dropped = Arc::new(AtomicUsize::new(0));
+  struct DropFlag(Arc<AtomicUsize>);
+  impl Drop for DropFlag {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+  let (tx_release, rx_release) = std::sync::mpsc::channel::<()>();
+  let root = Context::new();
+  let flag = DropFlag(Arc::clone(&dropped));
+  let _disp = root
+    .on_default::<Ping, _>(move |v| {
+      let _ = (&flag, *v);
+      Ok(())
+    })
+    .unwrap();
+
+  std::thread::scope(|s| {
+    let ctx_ref: &Context = &root;
+    let worker = s.spawn(move || {
+      // Emit multiple times via &Context (no owned Context on this thread) to populate TLS lease cache.
+      for i in 0..8 {
+        ctx_ref.emit::<Ping>(&i).unwrap();
+      }
+      tx_done.send(()).unwrap();
+      // Stay parked until main thread finishes checking drop while this thread is still alive.
+      rx_release.recv().unwrap();
+    });
+    rx_done.recv().unwrap();
+    // Dispose listener so the hook snapshot is replaced/dropped while worker stays parked.
+    _disp.dispose_sync().unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "listener closure must drop immediately even while emitting worker thread stays parked");
+    tx_release.send(()).unwrap();
+    worker.join().unwrap();
+  });
+
+  // Second check: root Context dropped completely while a parked worker thread still holds a dead Weak<SnapLease>.
+  let dropped2 = Arc::new(AtomicUsize::new(0));
+  let (tx_done2, rx_done2) = std::sync::mpsc::channel::<()>();
+  let (tx_release2, rx_release2) = std::sync::mpsc::channel::<()>();
+  let root_box = Arc::new(std::sync::Mutex::new(Some(Context::new())));
+  let flag2 = DropFlag(Arc::clone(&dropped2));
+  {
+    let guard = root_box.lock().unwrap();
+    let ctx = guard.as_ref().unwrap();
+    let _d = ctx
+      .on_default::<Ping, _>(move |v| {
+        let _ = (&flag2, *v);
+        Ok(())
+      })
+      .unwrap();
+    drop(_d); // dropping Disposable leaves the listener registered on EventBus until root Context drops
+  }
+  let root_for_worker = Arc::clone(&root_box);
+  let worker2 = std::thread::spawn(move || {
+    {
+      let guard = root_for_worker.lock().unwrap();
+      let ctx_ref: &Context = guard.as_ref().unwrap();
+      for i in 0..8 {
+        ctx_ref.emit::<Ping>(&i).unwrap();
+      }
+    }
+    tx_done2.send(()).unwrap();
+    rx_release2.recv().unwrap();
+  });
+  rx_done2.recv().unwrap();
+  // Drop the root Context while worker2 is alive and parked!
+  drop(root_box.lock().unwrap().take());
+  assert_eq!(dropped2.load(Ordering::SeqCst), 1, "root Context and EventBus must drop immediately while parked worker thread stays alive");
+  tx_release2.send(()).unwrap();
+  worker2.join().unwrap();
+}
