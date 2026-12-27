@@ -20,7 +20,9 @@ pub enum WasmPluginAbiVersion {
   V1_0_0,
 }
 impl std::fmt::Display for WasmPluginAbiVersion {
-  methods! { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => f.write_str("1.0.0"); }
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("1.0.0")
+  }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub type WasmLogSink = Arc<dyn Fn(&str, WasmLogLevel, &str) + Send + Sync + 'static>;
@@ -30,14 +32,20 @@ pub struct WasmPluginConfig {
   payload: Vec<u8>,
 }
 impl WasmPluginConfig {
-  methods! { pub fn empty() -> Self => Self::default(); }
-  methods! { pub fn from_raw(payload: Vec<u8>) -> Self => Self { payload }; }
+  pub fn empty() -> Self {
+    Self::default()
+  }
+  pub fn from_raw(payload: Vec<u8>) -> Self {
+    Self { payload }
+  }
   pub fn from_value<T: Serialize + ?Sized>(v: &T) -> Result<Self, WasmHostError> {
     Ok(Self { payload: encode_postcard(v)? })
   }
-  methods! {
-    pub fn as_bytes(&self) -> &[u8] => &self.payload;
-    pub fn into_bytes(self) -> Vec<u8> => self.payload;
+  pub fn as_bytes(&self) -> &[u8] {
+    &self.payload
+  }
+  pub fn into_bytes(self) -> Vec<u8> {
+    self.payload
   }
   pub fn decode<T: DeserializeOwned>(&self) -> Result<T, WasmHostError> {
     decode_postcard(&self.payload)
@@ -53,8 +61,11 @@ mod arc_bytes_serde {
     Vec::<u8>::deserialize(deserializer).map(Arc::from)
   }
 }
-def_struct! {
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct WasmEventEnvelope {
-    pub event_name: String, #[serde(with = "arc_bytes_serde")] pub payload: Arc<[u8]>, #[serde(default)] pub hops: u8,
-  }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmEventEnvelope {
+  pub event_name: String,
+  #[serde(with = "arc_bytes_serde")]
+  pub payload: Arc<[u8]>,
+  #[serde(default)]
+  pub hops: u8,
 }

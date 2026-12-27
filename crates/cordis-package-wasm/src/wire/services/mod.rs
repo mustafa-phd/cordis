@@ -1,9 +1,13 @@
 //! Shared `postcard` wire DTOs and `SERVICE_*` constants for built-in Cordis host services.
-consts! {
-  pub const SERVICE_FS: &str = "fs"; pub const SERVICE_HTTP: &str = "http"; pub const SERVICE_TIMER: &str = "timer"; pub const SERVICE_LOGGER: &str = "logger";
-  pub const SERVICE_ENV: &str = "env"; pub const SERVICE_SERVER: &str = "server"; pub const SERVICE_SSR: &str = "ssr"; pub const SERVICE_KV: &str = "kv";
-  pub const SERVICE_VARIABLES: &str = "variables";
-}
+pub const SERVICE_FS: &str = "fs";
+pub const SERVICE_HTTP: &str = "http";
+pub const SERVICE_TIMER: &str = "timer";
+pub const SERVICE_LOGGER: &str = "logger";
+pub const SERVICE_ENV: &str = "env";
+pub const SERVICE_SERVER: &str = "server";
+pub const SERVICE_SSR: &str = "ssr";
+pub const SERVICE_KV: &str = "kv";
+pub const SERVICE_VARIABLES: &str = "variables";
 pub mod http;
 pub mod server;
 #[cfg(feature = "ssr")]
@@ -24,7 +28,11 @@ pub mod ssr {
   }
   pub type UnregisterHeadHookRequest = RegisterHeadHookResponse;
   pub type UnregisterHeadHookResponse = super::server::UnregisterRouteResponse;
-  def_enum! { #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum SlotProviderSource { Text(String), Event(String), } }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub enum SlotProviderSource {
+    Text(String),
+    Event(String),
+  }
   wire_dto! {
     RenderTemplateRequest { template_id: String, props: Vec<u8> };
     RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 };
@@ -36,10 +44,23 @@ pub mod timer {
   use alloc::string::String;
   use alloc::vec::Vec;
   use serde::{Deserialize, Serialize};
-  def_enum! {
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)] pub enum ConflictPolicy { #[default] Reject, Replace, }
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum NamedTimerKind { Timeout { delay_ms: u64 }, Interval { delay_ms: u64 }, Cron { expression: String, utc_offset_secs: i32 }, }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] pub enum WireTimerKind { After, Every, Cron, }
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+  pub enum ConflictPolicy {
+    #[default]
+    Reject,
+    Replace,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub enum NamedTimerKind {
+    Timeout { delay_ms: u64 },
+    Interval { delay_ms: u64 },
+    Cron { expression: String, utc_offset_secs: i32 },
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  pub enum WireTimerKind {
+    After,
+    Every,
+    Cron,
   }
   wire_dto! {
     copy ScheduleTimerResponse { timer_id: u64 };
@@ -82,7 +103,11 @@ pub mod kv {
   use alloc::string::String;
   use alloc::vec::Vec;
   use serde::{Deserialize, Serialize};
-  def_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] pub enum KvCasResult { Swapped { version: u64 }, Conflict { current_version: Option<u64> }, } }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  pub enum KvCasResult {
+    Swapped { version: u64 },
+    Conflict { current_version: Option<u64> },
+  }
   wire_dto! {
     KvGetRequest { store: String, key: String };
     KvSetRequest { store: String, key: String, value: Vec<u8> };
@@ -137,9 +162,12 @@ pub mod logger {
     };
   }
   impl LogEntry {
-    methods! {
-      pub fn new(level: LogLevel, target: impl Into<String>, message: impl Into<String>) -> Self => Self { level, target: target.into(), message: message.into(), fields: Vec::new() };
-      pub fn field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self => { self.fields.push((key.into(), value.into())); self };
+    pub fn new(level: LogLevel, target: impl Into<String>, message: impl Into<String>) -> Self {
+      Self { level, target: target.into(), message: message.into(), fields: Vec::new() }
+    }
+    pub fn field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+      self.fields.push((key.into(), value.into()));
+      self
     }
     log_entry_levels!(error => Error, warn => Warn, info => Info, debug => Debug, trace => Trace);
     pub fn fields<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, fields: I) -> Self {

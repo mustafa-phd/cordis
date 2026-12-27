@@ -2709,3 +2709,55 @@ async fn server_bridge_rejects_unicode_whitespace_control_chars_and_canonicalize
   assert!(r1.route_id > 0);
   assert_eq!(registry.route_count(), 1);
 }
+#[cfg(feature = "bridge-server")]
+#[tokio::test]
+async fn server_bridge_adversarial_route_patterns_bounded_and_high_count_registration() {
+  use cordis_package_wasm::bridges::{ServerRouteRegistry, server_rpc_service};
+  use cordis_package_wasm::wire::services::server::{RegisterRouteRequest, RegisterRouteResponse};
+
+  let ctx = Context::new();
+  let registry = ServerRouteRegistry::new().with_reserved_route_prefixes(["/hmr", "/admin/internal", "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
+  let svc = server_rpc_service(registry.clone());
+  let limits = WasmResourceLimits { max_routes_per_plugin: 200, ..Default::default() };
+  let caller = WasmRpcCallerContext::for_plugin(88, Arc::new(HashSet::new()), &limits).with_context(ctx.clone());
+
+  // 1. Adversarial inline-dynamic wildcard bomb (would cause exponential backtracking / stack overflow recursively).
+  let mut wildcard_bomb = String::from("/");
+  for i in 0..40 {
+    wildcard_bomb.push_str(&format!("a{{p{i}}}"));
+  }
+  wildcard_bomb.push('b');
+  let err = svc
+    .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: wildcard_bomb, event_name: "ev".into() }).unwrap())
+    .await
+    .expect_err("adversarial wildcard bomb must be rejected without hang or stack overflow");
+  assert!(err.contains("access denied") && err.contains("reserved"), "unexpected wildcard bomb error: {err}");
+
+  // 2. Excessively long route path (> 4096 bytes) rejected cleanly.
+  let long_path = format!("/api/{}", "x".repeat(4200));
+  let long_err = svc
+    .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: long_path, event_name: "ev".into() }).unwrap())
+    .await
+    .expect_err("oversized route path must be rejected");
+  assert!(long_err.contains("exceeds maximum allowed"), "unexpected oversized path error: {long_err}");
+
+  // 3. Excessively deep route path (> 128 segments) rejected cleanly.
+  let deep_path: String = (0..140).map(|i| format!("/s{i}")).collect();
+  let deep_err = svc
+    .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: deep_path, event_name: "ev".into() }).unwrap())
+    .await
+    .expect_err("excessively deep route path must be rejected");
+  assert!(deep_err.contains("segment count"), "unexpected deep path error: {deep_err}");
+
+  // 4. High-count legitimate static route registration succeeds cleanly.
+  for i in 0..150usize {
+    let path = format!("/api/v1/resource-{i}/items");
+    let raw = svc
+      .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path, event_name: format!("ev_{i}") }).unwrap())
+      .await
+      .unwrap_or_else(|e| panic!("route {i} failed: {e}"));
+    let resp: RegisterRouteResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    assert!(resp.route_id > 0);
+  }
+  assert_eq!(registry.route_count(), 150);
+}

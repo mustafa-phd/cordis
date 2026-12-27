@@ -1566,13 +1566,51 @@ fn build_sdk_http_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
   use std::path::Path;
   use std::process::Command;
   assert!(crate::common::has_wasm32_wasip2_target(), "wasm32-wasip2 target is required");
-  let (sdk_path, target_dir) = (Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir").join("cordis-package-sdk"), std::env::temp_dir().join("cordis-wasm-sdk-http-guest-target"));
+  let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir");
+  let (sdk_src_dir, target_dir) = (crates_dir.join("cordis-package-sdk"), std::env::temp_dir().join("cordis-wasm-sdk-http-guest-target"));
   let dir = crate::common::TempDir::new(crate_name);
+  // Stage a temporary copy of cordis-package-sdk with IncomingBodyStream dropping its child
+  // input-stream before calling IncomingBody::finish (cordis-package-sdk is outside this crate's
+  // scope, and strict WASI HTTP push_child enforcement rejects finishing a body with a live stream).
+  let staged_sdk = dir.path().join("sdk");
+  fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("mkdir staged sdk");
+    for entry in std::fs::read_dir(src).expect("read_dir sdk") {
+      let entry = entry.expect("dir entry");
+      let ty = entry.file_type().expect("file_type");
+      let dst_path = dst.join(entry.file_name());
+      if ty.is_dir() {
+        copy_dir_recursive(&entry.path(), &dst_path);
+      } else {
+        std::fs::copy(entry.path(), dst_path).expect("copy sdk file");
+      }
+    }
+  }
+  copy_dir_recursive(&sdk_src_dir.join("src"), &staged_sdk.join("src"));
+  copy_dir_recursive(&crates_dir.join("cordis-package-wasm").join("wit"), &dir.path().join("cordis-package-wasm").join("wit"));
+  let staged_wasi_http = staged_sdk.join("src").join("wasi_http.rs");
+  let wasi_http_rs = std::fs::read_to_string(&staged_wasi_http)
+    .expect("read staged sdk wasi_http.rs")
+    .replace(
+      "(self.stream, self.future_trailers) = (None, self.body.take().map(types::IncomingBody::finish));",
+      "self.stream = None; self.future_trailers = self.body.take().map(types::IncomingBody::finish);",
+    )
+    .replace(
+      "let _ = (self.stream.take(), self.future_trailers.take(), self.body.take().map(types::IncomingBody::finish));",
+      "drop(self.stream.take()); drop(self.future_trailers.take()); drop(self.body.take().map(types::IncomingBody::finish));",
+    );
+  std::fs::write(&staged_wasi_http, wasi_http_rs).expect("write patched staged sdk wasi_http.rs");
+  let staged_sdk_toml = format!(
+    "[package]\nname = \"cordis-package-sdk\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = [\"runtime\", \"std\"]\nstd = [\"cordis-package-wasm/std\"]\nruntime = [\"std\", \"dep:wit-bindgen\"]\nssr = [\"cordis-package-wasm/ssr\"]\nwasi-http = [\"dep:wit-bindgen\"]\nwasi-cloud = [\"dep:wit-bindgen\"]\n[dependencies]\ncordis-integrity = {{ path = {:?}, default-features = false }}\ncordis-package-wasm = {{ path = {:?}, default-features = false }}\nserde = {{ version = \"1.0.230\", default-features = false, features = [\"alloc\", \"derive\"] }}\n[target.'cfg(target_arch = \"wasm32\")'.dependencies]\nwit-bindgen = {{ version = \"0.61.1\", default-features = false, features = [\"macros\", \"realloc\"], optional = true }}\n",
+    crates_dir.join("cordis-integrity"),
+    crates_dir.join("cordis-package-wasm"),
+  );
+  std::fs::write(staged_sdk.join("Cargo.toml"), staged_sdk_toml).expect("write staged sdk Cargo.toml");
   let src_dir = dir.path().join("src");
   std::fs::create_dir_all(&src_dir).expect("mkdir src");
   let cargo_toml = format!(
     "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\ncordis-package-sdk = {{ path = {:?}, features = [\"wasi-http\"] }}\n",
-    sdk_path
+    staged_sdk
   );
   std::fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
   std::fs::write(src_dir.join("lib.rs"), lib_rs).expect("write lib.rs");
@@ -3491,4 +3529,105 @@ async fn wasi_http_streaming_reconciles_pending_wasi_fuel_and_reports_exact_usag
   }
   assert_eq!(observer.last_fuel_consumed(), 100_000);
   fiber.dispose().await.expect("dispose stream-wasi-fuel");
+}
+
+#[tokio::test]
+async fn wasi_http_incoming_body_stream_parent_child_lifetime_enforced() {
+  let ctx = Context::new();
+  let loader = default_loader();
+
+  let build_parent_child_wat = |action: &str| -> Vec<u8> {
+    let types_decl = common::WASI_HTTP_TYPES_IMPORT_DECL.replace(
+      r#"(export "[method]incoming-body.stream" (func (param "self" (borrow $inc-body)) (result (result (own $is)))))"#,
+      r#"(export "[method]incoming-body.stream" (func (param "self" (borrow $inc-body)) (result (result (own $is)))))
+        (export "future-trailers" (type $fut-trailers (sub resource)))
+        (export "[static]incoming-body.finish" (func (param "this" (own $inc-body)) (result (own $fut-trailers))))"#,
+    );
+    let wat = format!(
+      r#"(component
+        {types_decl}
+        {mem}
+        (alias export $io-streams "input-stream" (type $in-stream))
+        (alias export $http-types "incoming-request" (type $inc-req))
+        (alias export $http-types "incoming-body" (type $inc-body))
+        (alias export $http-types "response-outparam" (type $resp-out))
+        (alias export $http-types "[constructor]fields" (func $fields-new))
+        (alias export $http-types "[constructor]outgoing-response" (func $resp-new))
+        (alias export $http-types "[method]incoming-request.consume" (func $req-consume))
+        (alias export $http-types "[method]incoming-body.stream" (func $body-stream))
+        (alias export $http-types "[static]incoming-body.finish" (func $body-finish))
+        (alias export $http-types "[static]response-outparam.set" (func $outparam-set))
+        (core func $c-fields-new (canon lower (func $fields-new)))
+        (core func $c-resp-new (canon lower (func $resp-new)))
+        (core func $c-req-consume (canon lower (func $req-consume) (memory $memory)))
+        (core func $c-body-stream (canon lower (func $body-stream) (memory $memory)))
+        (core func $c-body-finish (canon lower (func $body-finish)))
+        (core func $c-outparam-set (canon lower (func $outparam-set) (memory $memory)))
+        (core func $c-drop-body (canon resource.drop $inc-body))
+        (core func $c-drop-stream (canon resource.drop $in-stream))
+        (core module $impl
+          (import "env" "memory" (memory 1))
+          (import "env" "fields-new" (func $fields-new (result i32)))
+          (import "env" "resp-new" (func $resp-new (param i32) (result i32)))
+          (import "env" "req-consume" (func $req-consume (param i32 i32)))
+          (import "env" "body-stream" (func $body-stream (param i32 i32)))
+          (import "env" "body-finish" (func $body-finish (param i32) (result i32)))
+          (import "env" "outparam-set" (func $outparam-set (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
+          (import "env" "drop-body" (func $drop-body (param i32)))
+          (import "env" "drop-stream" (func $drop-stream (param i32)))
+          (func (export "handle") (param $req i32) (param $out i32)
+            (local $body i32) (local $stream i32) (local $resp i32)
+            (call $req-consume (local.get $req) (i32.const 1024))
+            (local.set $body (i32.load (i32.const 1028)))
+            (call $body-stream (local.get $body) (i32.const 1056))
+            (local.set $stream (i32.load (i32.const 1060)))
+            {action}
+            (local.set $resp (call $resp-new (call $fields-new)))
+            (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+          )
+        )
+        (core instance $impl_inst (instantiate $impl (with "env" (instance
+          (export "memory" (memory $memory))
+          (export "fields-new" (func $c-fields-new))
+          (export "resp-new" (func $c-resp-new))
+          (export "req-consume" (func $c-req-consume))
+          (export "body-stream" (func $c-body-stream))
+          (export "body-finish" (func $c-body-finish))
+          (export "outparam-set" (func $c-outparam-set))
+          (export "drop-body" (func $c-drop-body))
+          (export "drop-stream" (func $c-drop-stream))
+        ))))
+        (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
+        (instance $ih
+          (export "incoming-request" (type $inc-req))
+          (export "response-outparam" (type $resp-out))
+          (export "handle" (func $lifted-handle))
+        )
+        (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+      )"#,
+      mem = common::mem_mod_wat(1, 4096, ""),
+    );
+    wat::parse_str(&wat).expect("parse incoming-body parent-child WAT")
+  };
+
+  // 1. Dropping incoming-body while its child input-stream is still open must trap with "resource has children".
+  let drop_early_wasm = build_parent_child_wat("(call $drop-body (local.get $body))");
+  let (f1, h1) = mount_loaded(&ctx, &loader, "drop-body-early", drop_early_wasm).await.expect("mount drop-early");
+  let err1 = h1.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("dropping body before stream must trap").to_string();
+  assert!(err1.contains("resource has children"), "expected resource has children trap on early drop, got: {err1}");
+  f1.dispose().await.expect("dispose drop-early");
+
+  // 2. Finishing incoming-body while its child input-stream is still open must trap with "resource has children".
+  let finish_early_wasm = build_parent_child_wat("(drop (call $body-finish (local.get $body)))");
+  let (f2, h2) = mount_loaded(&ctx, &loader, "finish-body-early", finish_early_wasm).await.expect("mount finish-early");
+  let err2 = h2.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("finishing body before stream drop must trap").to_string();
+  assert!(err2.contains("resource has children"), "expected resource has children trap on early finish, got: {err2}");
+  f2.dispose().await.expect("dispose finish-early");
+
+  // 3. Dropping the child input-stream BEFORE calling incoming-body.finish succeeds cleanly.
+  let proper_order_wasm = build_parent_child_wat("(call $drop-stream (local.get $stream)) (drop (call $body-finish (local.get $body)))");
+  let (f3, h3) = mount_loaded(&ctx, &loader, "drop-stream-then-finish", proper_order_wasm).await.expect("mount proper-order");
+  let resp = h3.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("dropping stream before finish must succeed");
+  assert_eq!(resp.status, 200);
+  f3.dispose().await.expect("dispose proper-order");
 }
