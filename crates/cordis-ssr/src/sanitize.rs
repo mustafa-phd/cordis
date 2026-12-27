@@ -2,6 +2,7 @@ use crate::fragment::HeadElement;
 use crate::http::{allowlisted_crossorigin, allowlisted_preload_as, is_protocol_relative, is_same_origin_path, lookup_sorted};
 use memchr::{memchr, memchr2};
 use std::prelude::v1::*;
+
 #[inline]
 pub(crate) fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
   s.as_bytes().get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
@@ -20,18 +21,22 @@ pub(crate) fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
     "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "i", "img", "ins", "kbd", "li", "main", "mark", "nav", "ol", "p", "picture", "pre", "q", "rp",
     "rt", "ruby", "s", "samp", "search", "section", "small", "span", "strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "time", "tr", "u", "ul", "var", "wbr",
   ];
-  lookup_sorted(tag, TAGS)
+  match tag {
+    "div" => Some("div"),
+    "span" => Some("span"),
+    "a" => Some("a"),
+    "p" => Some("p"),
+    "li" => Some("li"),
+    "td" => Some("td"),
+    "tr" => Some("tr"),
+    _ => lookup_sorted(tag, TAGS),
+  }
 }
 fn clean_meta_key(s: &str) -> Option<&str> {
   (!s.bytes().any(|b| b < 0x20 || b == 0x7F)).then(|| s.trim_matches(' ')).filter(|t| !t.is_empty() && t.len() <= 64 && !t.as_bytes().contains(&b' '))
 }
 fn has_meta_prefix(t: &str, prefixes: &[&[u8]]) -> bool {
-  prefixes.iter().any(|&p| {
-    has_ascii_prefix(t, p) && {
-      let suf = &t.as_bytes()[p.len()..];
-      !suf.is_empty() && suf.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
-    }
-  })
+  prefixes.iter().any(|&p| has_ascii_prefix(t, p) && !t[p.len()..].is_empty() && t.as_bytes()[p.len()..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-')))
 }
 fn allowlisted_meta_name(name: &str) -> Option<&str> {
   const EXACT: &[&str] =
@@ -75,19 +80,21 @@ impl PartialEq for CssTokenMatcher {
   }
 }
 impl Eq for CssTokenMatcher {}
-fn is_blocked_ident_prefix(at: bool, prefix: &[u8]) -> bool {
-  match prefix[0] {
-    b'u' => b"url".starts_with(prefix),
-    b'd' => b"data".starts_with(prefix),
-    b'v' => b"vbscript".starts_with(prefix),
-    b'b' => b"behavior".starts_with(prefix),
-    b'j' => b"javascript".starts_with(prefix),
-    b'e' => b"expression".starts_with(prefix),
-    b'c' => at && b"charset".starts_with(prefix),
-    b'i' => b"image-set".starts_with(prefix) || (at && b"import".starts_with(prefix)),
-    b'-' => b"-moz-binding".starts_with(prefix) || b"-webkit-image-set".starts_with(prefix),
-    _ => false,
-  }
+fn is_blocked_ident_prefix(at: bool, p: &[u8]) -> bool {
+  const BLOCKED: &[(&[u8], bool)] = &[
+    (b"url", false),
+    (b"data", false),
+    (b"vbscript", false),
+    (b"behavior", false),
+    (b"javascript", false),
+    (b"expression", false),
+    (b"charset", true),
+    (b"image-set", false),
+    (b"import", true),
+    (b"-moz-binding", false),
+    (b"-webkit-image-set", false),
+  ];
+  BLOCKED.iter().any(|&(w, need_at)| (!need_at || at) && w.starts_with(p))
 }
 impl CssTokenMatcher {
   fn feed(&mut self, c: u8) -> bool {
@@ -133,6 +140,17 @@ impl CssTokenMatcher {
     hit
   }
 }
+fn find_css_comment_end(rest: &[u8]) -> Option<usize> {
+  let mut pos = 0;
+  while let Some(off) = memchr(b'*', &rest[pos..]) {
+    let star = pos + off;
+    if rest.get(star + 1) == Some(&b'/') {
+      return memchr(0, &rest[..star]).is_none().then_some(star);
+    }
+    pos = star + 1;
+  }
+  None
+}
 /// Returns `true` if `css` passes strict CSS validation, rejecting exfiltration/script-execution
 /// primitives (`url(`, `image-set(`, `-webkit-image-set(`, `expression(`, `@import`, `@charset`,
 /// `-moz-binding`, `behavior:`, `javascript:`, `vbscript:`, `data:`), NUL bytes, unclosed comments,
@@ -142,7 +160,7 @@ pub fn is_safe_css(css: &str) -> bool {
   let (mut spaced, mut stripped, mut stripped_len, mut quote, mut i) = (CssTokenMatcher::default(), [CssTokenMatcher::default(); 8], 0usize, 0u8, 0usize);
   while i < b.len() {
     let c = b[i];
-    if c == 0 {
+    if c == 0 || (quote != 0 && matches!(c, b'\n' | b'\r' | b'\x0C')) {
       return false;
     }
     if quote == 0 && c == b'/' && b.get(i + 1) == Some(&b'*') {
@@ -157,24 +175,9 @@ pub fn is_safe_css(css: &str) -> bool {
         stripped[stripped_len] = prev;
         stripped_len += 1;
       }
-      let Some(end) = (|| {
-        let (rest, mut pos) = (&b[i + 2..], 0);
-        while let Some(off) = memchr(b'*', &rest[pos..]) {
-          let star = pos + off;
-          if rest.get(star + 1) == Some(&b'/') {
-            return memchr(0, &rest[..star]).is_none().then_some(star);
-          }
-          pos = star + 1;
-        }
-        None
-      })() else {
-        return false;
-      };
+      let Some(end) = find_css_comment_end(&b[i + 2..]) else { return false };
       i += end + 4;
       continue;
-    }
-    if quote != 0 && matches!(c, b'\n' | b'\r' | b'\x0C') {
-      return false;
     }
     let ch = if c == b'\\' {
       i += 1;
@@ -188,9 +191,9 @@ pub fn is_safe_css(css: &str) -> bool {
       }
     } else {
       if quote == 0 && matches!(c, b'"' | b'\'') {
-        quote = c
+        quote = c;
       } else if quote == c {
-        quote = 0
+        quote = 0;
       }
       i += 1;
       c.to_ascii_lowercase()
@@ -243,26 +246,10 @@ pub(crate) fn visit_safe_head_element<T>(el: &HeadElement, out: &mut T, on_void:
   const CHARSETS: &[&str] = &["iso-8859-1", "us-ascii", "utf-8", "windows-1252"];
   const HTTP_EQUIVS: &[&str] = &["content-language", "x-dns-prefetch-control", "x-ua-compatible"];
   match el {
-    HeadElement::Meta { name, content } => {
-      if let Some(n) = allowlisted_meta_name(name) {
-        on_void(out, "meta", &[("name", n), ("content", content)])
-      }
-    }
-    HeadElement::PropertyMeta { property, content } => {
-      if let Some(p) = allowlisted_meta_property(property) {
-        on_void(out, "meta", &[("property", p), ("content", content)])
-      }
-    }
-    HeadElement::Charset(cs) => {
-      if let Some(c) = lookup_sorted(cs.trim(), CHARSETS) {
-        on_void(out, "meta", &[("charset", c)])
-      }
-    }
-    HeadElement::HttpEquiv { http_equiv, content } => {
-      if let Some(c) = lookup_sorted(http_equiv.trim(), HTTP_EQUIVS) {
-        on_void(out, "meta", &[("http-equiv", c), ("content", content)])
-      }
-    }
+    HeadElement::Meta { name, content } => allowlisted_meta_name(name).map_or((), |n| on_void(out, "meta", &[("name", n), ("content", content)])),
+    HeadElement::PropertyMeta { property, content } => allowlisted_meta_property(property).map_or((), |p| on_void(out, "meta", &[("property", p), ("content", content)])),
+    HeadElement::Charset(cs) => lookup_sorted(cs.trim(), CHARSETS).map_or((), |c| on_void(out, "meta", &[("charset", c)])),
+    HeadElement::HttpEquiv { http_equiv, content } => lookup_sorted(http_equiv.trim(), HTTP_EQUIVS).map_or((), |c| on_void(out, "meta", &[("http-equiv", c), ("content", content)])),
     HeadElement::Link { rel, href } => {
       if let Some(r) = lookup_sorted(rel.trim(), LINK_RELS)
         && let Some(h) = sanitize_head_link_url(r, href)
@@ -275,12 +262,15 @@ pub(crate) fn visit_safe_head_element<T>(el: &HeadElement, out: &mut T, on_void:
       let trimmed = href.trim();
       let Some(as_val) = allowlisted_preload_as(as_type.trim()).filter(|&a| a != "script" && is_same_origin_path(trimmed)) else { return };
       let mut attrs = [("rel", "preload"), ("href", trimmed), ("as", as_val), ("crossorigin", "")];
-      let len = if let Some(co) = crossorigin.as_deref() {
-        let Some(c) = allowlisted_crossorigin(co.trim()) else { return };
-        attrs[3].1 = c;
-        4
-      } else {
-        3
+      let len = match crossorigin.as_deref() {
+        Some(co) => match allowlisted_crossorigin(co.trim()) {
+          Some(c) => {
+            attrs[3].1 = c;
+            4
+          }
+          None => return,
+        },
+        None => 3,
       };
       on_void(out, "link", &attrs[..len]);
     }
@@ -314,8 +304,15 @@ pub fn is_reserved_cordis_attr(n: &str) -> bool {
 }
 pub(crate) fn allowlisted_fragment_attr_key(k: &str, v: &str) -> Option<Option<&'static str>> {
   const ATTRS: &[&str] = &["alt", "class", "href", "rel", "role", "src", "srcset", "target", "title"];
-  if k.eq_ignore_ascii_case("id") {
-    return (!is_blocked_fragment_id(v)).then_some(Some("id"));
+  match k {
+    "class" => return Some(Some("class")),
+    "href" => return Some(Some("href")),
+    "id" => return (!is_blocked_fragment_id(v)).then_some(Some("id")),
+    "src" => return Some(Some("src")),
+    "alt" => return Some(Some("alt")),
+    "title" => return Some(Some("title")),
+    _ if k.eq_ignore_ascii_case("id") => return (!is_blocked_fragment_id(v)).then_some(Some("id")),
+    _ => {}
   }
   lookup_sorted(k, ATTRS).map(Some).or_else(|| ((has_ascii_prefix(k, b"data-") || has_ascii_prefix(k, b"aria-")) && !is_reserved_cordis_attr(k) && valid_name(k)).then_some(None))
 }
@@ -356,27 +353,28 @@ pub enum AttrKind {
 }
 #[inline]
 pub fn classify_attr(n: &str) -> AttrKind {
-  if !valid_name(n) && (n.is_empty() || !valid_attr_name_non_ascii(n)) {
-    return AttrKind::Blocked;
-  }
   let b = n.as_bytes();
-  let b0 = b[0] | 0x20;
-  if (b.len() > 2 && b0 == b'o' && (b[1] | 0x20) == b'n') || (b.len() >= 11 && b0 == b'd' && b[..11].eq_ignore_ascii_case(b"data-cordis")) {
+  let Some(&first) = b.first() else { return AttrKind::Blocked };
+  let b0 = first | 0x20;
+  match (b.len(), b0) {
+    (2, b'i') if (b[1] | 0x20) == b'd' => return AttrKind::DomId,
+    (3, b's') if b.eq_ignore_ascii_case(b"src") => return AttrKind::Url,
+    (4, b'n') if b.eq_ignore_ascii_case(b"name") => return AttrKind::DomId,
+    (4, b'h' | b'c' | b'd') if b.eq_ignore_ascii_case(b"href") || b.eq_ignore_ascii_case(b"cite") || b.eq_ignore_ascii_case(b"data") => return AttrKind::Url,
+    (5, b'c') if b == b"class" => return AttrKind::Normal,
+    (5, b's') if b.eq_ignore_ascii_case(b"style") => return AttrKind::Style,
+    (5, b't') if b == b"title" => return AttrKind::Normal,
+    (6, b's') if b.eq_ignore_ascii_case(b"srcdoc") => return AttrKind::Blocked,
+    (6, b's') if b.eq_ignore_ascii_case(b"srcset") => return AttrKind::Srcset,
+    (6, b'a' | b'p') if b.eq_ignore_ascii_case(b"action") || b.eq_ignore_ascii_case(b"poster") => return AttrKind::Url,
+    (10, b'f' | b'x' | b'b') if b.eq_ignore_ascii_case(b"formaction") || b.eq_ignore_ascii_case(b"xlink:href") || b.eq_ignore_ascii_case(b"background") => return AttrKind::Url,
+    (11, b'i') if b.eq_ignore_ascii_case(b"imagesrcset") => return AttrKind::Srcset,
+    _ => {}
+  }
+  if (!valid_name(n) && !valid_attr_name_non_ascii(n)) || (b.len() > 2 && b0 == b'o' && (b[1] | 0x20) == b'n') || (b.len() >= 11 && b0 == b'd' && b[..11].eq_ignore_ascii_case(b"data-cordis")) {
     return AttrKind::Blocked;
   }
-  match (b.len(), b0) {
-    (2, b'i') if (b[1] | 0x20) == b'd' => AttrKind::DomId,
-    (3, b's') if b.eq_ignore_ascii_case(b"src") => AttrKind::Url,
-    (4, b'n') if b.eq_ignore_ascii_case(b"name") => AttrKind::DomId,
-    (4, b'h' | b'c' | b'd') if b.eq_ignore_ascii_case(b"href") || b.eq_ignore_ascii_case(b"cite") || b.eq_ignore_ascii_case(b"data") => AttrKind::Url,
-    (5, b's') if b.eq_ignore_ascii_case(b"style") => AttrKind::Style,
-    (6, b's') if b.eq_ignore_ascii_case(b"srcdoc") => AttrKind::Blocked,
-    (6, b's') if b.eq_ignore_ascii_case(b"srcset") => AttrKind::Srcset,
-    (6, b'a' | b'p') if b.eq_ignore_ascii_case(b"action") || b.eq_ignore_ascii_case(b"poster") => AttrKind::Url,
-    (10, b'f' | b'x' | b'b') if b.eq_ignore_ascii_case(b"formaction") || b.eq_ignore_ascii_case(b"xlink:href") || b.eq_ignore_ascii_case(b"background") => AttrKind::Url,
-    (11, b'i') if b.eq_ignore_ascii_case(b"imagesrcset") => AttrKind::Srcset,
-    _ => AttrKind::Normal,
-  }
+  AttrKind::Normal
 }
 #[derive(Clone, Copy)]
 pub(crate) struct TagFlags(u16);
@@ -386,6 +384,7 @@ macro_rules! tag_flag_bits {
       $(const $c: u16 = 1 << $bit;)*
       $(#[inline] pub(crate) fn $f(self) -> bool { (self.0 & Self::$c) != 0 })*
       #[inline] pub(crate) fn classify(tag: &str) -> Self { classify_tag(tag) }
+      pub(crate) const VALID_ONLY: Self = Self(Self::VALID);
     }
   };
 }
@@ -393,37 +392,43 @@ tag_flag_bits!(
   VALID = 0 => is_valid; VOID = 1 => is_void; RAWTEXT_OR_RCDATA = 2 => is_rawtext_or_rcdata;
   SPECIAL_TMPL = 3 => is_special_tmpl; HEAD = 4 => is_head; PLAINTEXT = 5 => is_plaintext;
   HTML = 6 => is_html; BODY = 7 => is_body; SCRIPT_OR_STYLE = 8 => is_script_or_style;
+  TEMPLATE = 9 => is_template;
 );
 #[inline]
 fn classify_tag(tag: &str) -> TagFlags {
-  if !valid_name(tag) {
-    return TagFlags(0);
-  }
-  const RAW_TMPL: u16 = TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
   let b = tag.as_bytes();
-  let extra = match (b.len(), b[0] | 0x20) {
-    (2, b'b' | b'h') if (b[1] | 0x20) == b'r' => TagFlags::VOID,
-    (3, b'i' | b'c' | b'w') if b.eq_ignore_ascii_case(b"img") || b.eq_ignore_ascii_case(b"col") || b.eq_ignore_ascii_case(b"wbr") => TagFlags::VOID,
-    (3, b's') if b.eq_ignore_ascii_case(b"svg") => TagFlags::SPECIAL_TMPL,
-    (3, b'x') if b.eq_ignore_ascii_case(b"xmp") => RAW_TMPL,
-    (4, b'h') if b.eq_ignore_ascii_case(b"head") => TagFlags::HEAD,
-    (4, b'h') if b.eq_ignore_ascii_case(b"html") => TagFlags::HTML,
-    (4, b'b') if b.eq_ignore_ascii_case(b"body") => TagFlags::BODY,
-    (4, b'm') if b.eq_ignore_ascii_case(b"math") => TagFlags::SPECIAL_TMPL,
-    (4, b'm' | b'l' | b'a' | b'b') if b.eq_ignore_ascii_case(b"meta") || b.eq_ignore_ascii_case(b"link") || b.eq_ignore_ascii_case(b"area") || b.eq_ignore_ascii_case(b"base") => TagFlags::VOID,
-    (5, b'i' | b'e' | b't') if b.eq_ignore_ascii_case(b"input") || b.eq_ignore_ascii_case(b"embed") || b.eq_ignore_ascii_case(b"track") => TagFlags::VOID,
-    (5, b's') if b.eq_ignore_ascii_case(b"style") => RAW_TMPL | TagFlags::SCRIPT_OR_STYLE,
-    (5, b't') if b.eq_ignore_ascii_case(b"title") => RAW_TMPL,
-    (6, b's') if b.eq_ignore_ascii_case(b"source") => TagFlags::VOID,
-    (6, b's') if b.eq_ignore_ascii_case(b"script") => RAW_TMPL | TagFlags::SCRIPT_OR_STYLE,
-    (6, b'i') if b.eq_ignore_ascii_case(b"iframe") => RAW_TMPL,
-    (7, b'n') if b.eq_ignore_ascii_case(b"noembed") => RAW_TMPL,
-    (8, b't') if b.eq_ignore_ascii_case(b"template") => TagFlags::SPECIAL_TMPL,
-    (8, b't' | b'n') if b.eq_ignore_ascii_case(b"textarea") || b.eq_ignore_ascii_case(b"noframes") || b.eq_ignore_ascii_case(b"noscript") => RAW_TMPL,
-    (9, b'p') if b.eq_ignore_ascii_case(b"plaintext") => RAW_TMPL | TagFlags::PLAINTEXT,
-    _ => 0,
-  };
-  TagFlags(TagFlags::VALID | extra)
+  let Some(&first) = b.first() else { return TagFlags(0) };
+  const RAW_TMPL: u16 = TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
+  match (b.len(), first | 0x20) {
+    (1, b'p' | b'a') => return TagFlags::VALID_ONLY,
+    (2, b't') if b == b"td" || b == b"tr" => return TagFlags::VALID_ONLY,
+    (2, b'b' | b'h') if (b[1] | 0x20) == b'r' => return TagFlags(TagFlags::VALID | TagFlags::VOID),
+    (3, b'd') if b == b"div" => return TagFlags::VALID_ONLY,
+    (3, b'i' | b'c' | b'w') if b.eq_ignore_ascii_case(b"img") || b.eq_ignore_ascii_case(b"col") || b.eq_ignore_ascii_case(b"wbr") => return TagFlags(TagFlags::VALID | TagFlags::VOID),
+    (3, b's') if b.eq_ignore_ascii_case(b"svg") => return TagFlags(TagFlags::VALID | TagFlags::SPECIAL_TMPL),
+    (3, b'x') if b.eq_ignore_ascii_case(b"xmp") => return TagFlags(TagFlags::VALID | RAW_TMPL),
+    (4, b's') if b == b"span" => return TagFlags::VALID_ONLY,
+    (4, b'h') if b.eq_ignore_ascii_case(b"head") => return TagFlags(TagFlags::VALID | TagFlags::HEAD),
+    (4, b'h') if b.eq_ignore_ascii_case(b"html") => return TagFlags(TagFlags::VALID | TagFlags::HTML),
+    (4, b'b') if b.eq_ignore_ascii_case(b"body") => return TagFlags(TagFlags::VALID | TagFlags::BODY),
+    (4, b'm') if b.eq_ignore_ascii_case(b"math") => return TagFlags(TagFlags::VALID | TagFlags::SPECIAL_TMPL),
+    (4, b'm' | b'l' | b'a' | b'b') if b.eq_ignore_ascii_case(b"meta") || b.eq_ignore_ascii_case(b"link") || b.eq_ignore_ascii_case(b"area") || b.eq_ignore_ascii_case(b"base") => {
+      return TagFlags(TagFlags::VALID | TagFlags::VOID);
+    }
+    (5, b'i' | b'e' | b't') if b.eq_ignore_ascii_case(b"input") || b.eq_ignore_ascii_case(b"embed") || b.eq_ignore_ascii_case(b"track") => return TagFlags(TagFlags::VALID | TagFlags::VOID),
+    (5, b's') if b.eq_ignore_ascii_case(b"style") => return TagFlags(TagFlags::VALID | RAW_TMPL | TagFlags::SCRIPT_OR_STYLE),
+    (5, b't') if b.eq_ignore_ascii_case(b"title") => return TagFlags(TagFlags::VALID | RAW_TMPL),
+    (6, b's') if b.eq_ignore_ascii_case(b"source") => return TagFlags(TagFlags::VALID | TagFlags::VOID),
+    (6, b's') if b.eq_ignore_ascii_case(b"script") => return TagFlags(TagFlags::VALID | RAW_TMPL | TagFlags::SCRIPT_OR_STYLE),
+    (6, b'i') if b.eq_ignore_ascii_case(b"iframe") => return TagFlags(TagFlags::VALID | RAW_TMPL),
+    (7, b'n') if b.eq_ignore_ascii_case(b"noembed") => return TagFlags(TagFlags::VALID | RAW_TMPL),
+    (7, b'a') if b == b"article" => return TagFlags::VALID_ONLY,
+    (8, b't') if b.eq_ignore_ascii_case(b"template") => return TagFlags(TagFlags::VALID | TagFlags::SPECIAL_TMPL | TagFlags::TEMPLATE),
+    (8, b't' | b'n') if b.eq_ignore_ascii_case(b"textarea") || b.eq_ignore_ascii_case(b"noframes") || b.eq_ignore_ascii_case(b"noscript") => return TagFlags(TagFlags::VALID | RAW_TMPL),
+    (9, b'p') if b.eq_ignore_ascii_case(b"plaintext") => return TagFlags(TagFlags::VALID | RAW_TMPL | TagFlags::PLAINTEXT),
+    _ => {}
+  }
+  if valid_name(tag) { TagFlags::VALID_ONLY } else { TagFlags(0) }
 }
 macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( #[inline] $v fn $f($a: &str) -> bool { $e } )*}; }
 preds!(
@@ -448,6 +453,13 @@ pub fn visit_sanitized_style_attr<E>(css: &str, mut emit: impl FnMut(&str) -> Re
   }
   Ok(())
 }
+#[inline(always)]
+fn sanitize_trimmed_url(t: &str) -> &str {
+  if t.starts_with("https://") || t.starts_with("http://") {
+    return t;
+  }
+  if is_protocol_relative(t) || url_scheme(t).is_some_and(|s| !is_safe_url_scheme(s)) { "about:blank" } else { t }
+}
 #[inline]
 pub fn sanitize_url_slice(url: &str) -> &str {
   let b = url.as_bytes();
@@ -455,11 +467,7 @@ pub fn sanitize_url_slice(url: &str) -> &str {
   while start < b.len() && b[start] <= 0x20 {
     start += 1;
   }
-  let t = &url[start..];
-  if t.starts_with("https://") || t.starts_with("http://") {
-    return t;
-  }
-  if is_protocol_relative(t) || url_scheme(t).is_some_and(|s| !is_safe_url_scheme(s)) { "about:blank" } else { t }
+  sanitize_trimmed_url(&url[start..])
 }
 pub(crate) fn sanitize_island_module_url(url: &str) -> Option<&str> {
   let s = sanitize_url_slice(url);
@@ -507,7 +515,7 @@ pub fn visit_sanitized_srcset_attr<E>(src: &str, mut emit: impl FnMut(&str) -> R
       trimmed_end -= 1;
     }
     let trimmed = &src[url_start..trimmed_end];
-    let sanitized = sanitize_url_slice(trimmed);
+    let sanitized = if b[url_start] <= 0x20 { sanitize_url_slice(trimmed) } else { sanitize_trimmed_url(trimmed) };
     if sanitized.as_ptr() != trimmed.as_ptr() || sanitized.len() != trimmed.len() {
       if clean_start < url_start {
         emit(&src[clean_start..url_start])?;

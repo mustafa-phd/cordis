@@ -1,6 +1,7 @@
 use crate::sanitize::is_tag_match;
 use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
+
 #[inline]
 pub fn find_byte(needle: u8, hay: &[u8]) -> Option<usize> {
   memchr(needle, hay)
@@ -13,7 +14,6 @@ pub fn find_byte2(a: u8, b: u8, hay: &[u8]) -> Option<usize> {
 pub fn find_byte3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
   memchr3(a, b, c, hay)
 }
-
 /// Writes a single HTML attribute ` name="escaped_val"` to `o`.
 #[inline]
 pub fn write_attr(o: &mut String, name: &str, val: &str) {
@@ -138,14 +138,12 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
 fn html_char_ref_len(b: &[u8]) -> Option<usize> {
   let rest = b.strip_prefix(b"&")?;
   if let Some(after) = rest.strip_prefix(b"#") {
-    let is_hex = matches!(after.first(), Some(b'x' | b'X'));
-    let digits = &after[usize::from(is_hex)..];
-    let n = digits.iter().take(8).take_while(|c| if is_hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() }).count();
-    return (n > 0 && digits.get(n) == Some(&b';')).then_some(2 + usize::from(is_hex) + n + 1);
+    let hex = matches!(after.first(), Some(b'x' | b'X'));
+    let digits = &after[usize::from(hex)..];
+    let n = digits.iter().take(8).take_while(|c| if hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() }).count();
+    return (n > 0 && digits.get(n) == Some(&b';')).then_some(3 + usize::from(hex) + n);
   }
-  if !rest.first().is_some_and(u8::is_ascii_alphabetic) {
-    return None;
-  }
+  rest.first().filter(|c| c.is_ascii_alphabetic())?;
   let n = 1 + rest[1..].iter().take(31).take_while(|c| c.is_ascii_alphanumeric()).count();
   (rest.get(n) == Some(&b';')).then_some(n + 2)
 }
@@ -320,10 +318,7 @@ pub fn escape_script_json(s: &str) -> Cow<'_, str> {
     None => memchr(0xE2, b).and_then(|rel| find_ls_or_ps_from(b, rel, b.len())),
     Some(p1) => Some(memchr(0xE2, &b[..p1]).and_then(|rel| find_ls_or_ps_from(b, rel, p1)).unwrap_or(p1)),
   };
-  match first {
-    None => Cow::Borrowed(s),
-    Some(p) => escape_script_json_from(s, p),
-  }
+  first.map_or(Cow::Borrowed(s), |p| escape_script_json_from(s, p))
 }
 fn write_rep(s: &str, mut p: usize, o: &mut String, find: fn(&str, usize) -> Option<usize>, rep: &str, step: usize) {
   o.reserve(s.len().saturating_add(8));

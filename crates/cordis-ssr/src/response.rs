@@ -26,6 +26,7 @@ pub const DEFAULT_MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
 pub const DEFAULT_MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
   m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -41,7 +42,7 @@ impl WakerSlab {
       && let Some(entry) = self.entries.get_mut(id)
     {
       match entry {
-        Some(existing) if !existing.will_wake(waker) => existing.clone_from(waker),
+        Some(e) if !e.will_wake(waker) => e.clone_from(waker),
         Some(_) => {}
         None => (*entry, self.active) = (Some(waker.clone()), self.active + 1),
       }
@@ -173,29 +174,25 @@ pub(crate) struct TimeoutFuture<F> {
 }
 impl<F: Unpin> Unpin for TimeoutFuture<F> {}
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
-  pub(crate) fn new_checked(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64, has_rt: bool) -> Self {
+  pub(crate) fn new_checked(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64, has_rt: bool, abort: Option<AbortSignal>) -> Self {
+    let abort = abort.map(AbortRegistration::new);
     #[cfg(not(target_arch = "wasm32"))]
     {
       let dur = if has_rt { boundary.into_iter().chain(rem).min() } else { None };
       let deadline = dur.and_then(|d| tokio::time::Instant::now().checked_add(d));
-      Self { fut, abort: None, timer: TimerState { dur, deadline, expired_zero: dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO), sleep: None, label, id } }
+      Self { fut, abort, timer: TimerState { dur, deadline, expired_zero: dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO), sleep: None, label, id } }
     }
     #[cfg(target_arch = "wasm32")]
     {
       let _ = (boundary, rem, label, id, has_rt);
-      Self { fut, abort: None }
+      Self { fut, abort }
     }
-  }
-  pub(crate) fn with_abort(mut self, abort: Option<AbortSignal>) -> Self {
-    self.abort = abort.map(AbortRegistration::new);
-    self
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[cold]
   fn timeout_err(&mut self) -> Poll<Result<T, SsrError>> {
-    let dur = self.timer.dur.unwrap_or(Duration::ZERO);
     self.abort.as_mut().map(AbortRegistration::deregister);
-    Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, dur.as_millis()))))
+    Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, self.timer.dur.unwrap_or(Duration::ZERO).as_millis()))))
   }
 }
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFuture<F> {
@@ -228,7 +225,7 @@ pub(crate) async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(
   let has_rt = (boundary.is_some() || rem.is_some()) && tokio::runtime::Handle::try_current().is_ok();
   #[cfg(target_arch = "wasm32")]
   let has_rt = false;
-  TimeoutFuture::new_checked(std::pin::pin!(fut), boundary, rem, label, id, has_rt).with_abort(abort).await
+  TimeoutFuture::new_checked(std::pin::pin!(fut), boundary, rem, label, id, has_rt, abort).await
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ErrorMode {
@@ -277,9 +274,9 @@ impl ResponseMetaState {
   }
 }
 impl PartialEq for ResponseMetaState {
-  fn eq(&self, other: &Self) -> bool {
-    (self.status, self.sealed, self.max_headers, self.max_header_bytes, self.count, self.bytes) == (other.status, other.sealed, other.max_headers, other.max_header_bytes, other.count, other.bytes)
-      && self.sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())).eq(other.sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())))
+  fn eq(&self, o: &Self) -> bool {
+    (self.status, self.sealed, self.max_headers, self.max_header_bytes, self.count, self.bytes) == (o.status, o.sealed, o.max_headers, o.max_header_bytes, o.count, o.bytes)
+      && self.sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())).eq(o.sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())))
   }
 }
 impl Eq for ResponseMetaState {}
@@ -327,9 +324,9 @@ impl ResponseMeta {
     low_buf.iter_mut().zip(name.as_bytes()).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
     let Ok(low_key) = std::str::from_utf8(&low_buf[..name.len()]) else { return false };
     let entry_bytes = name.len().saturating_add(value.len());
-    let (drop_count, drop_bytes) = if replace { g.headers.as_deref().and_then(|m| m.get(low_key)).map_or((0, 0), |(b, es)| (es.len(), *b)) } else { (0, 0) };
-    let (new_count, new_bytes) = (g.count.saturating_sub(drop_count).saturating_add(1), g.bytes.saturating_sub(drop_bytes).saturating_add(entry_bytes));
-    if new_count > g.max_headers || new_bytes > g.max_header_bytes {
+    let (dc, db) = if replace { g.headers.as_deref().and_then(|m| m.get(low_key)).map_or((0, 0), |(b, es)| (es.len(), *b)) } else { (0, 0) };
+    let (nc, nb) = (g.count.saturating_sub(dc).saturating_add(1), g.bytes.saturating_sub(db).saturating_add(entry_bytes));
+    if nc > g.max_headers || nb > g.max_header_bytes {
       return false;
     }
     let entry = (g.next_seq, replace, name, value);
@@ -346,7 +343,7 @@ impl ResponseMeta {
     } else {
       map.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
     }
-    (g.count, g.bytes) = (new_count, new_bytes);
+    (g.count, g.bytes) = (nc, nb);
     true
   }
   fn push_header(&self, name: String, value: String, replace: bool) -> bool {
@@ -366,12 +363,12 @@ impl ResponseMeta {
     self.push_header(name.into(), value.into(), false)
   }
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
-    let location = location.into();
+    let loc = location.into();
     (300..=399).contains(&status)
-      && location.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES
-      && is_valid_http_field_value(&location)
+      && loc.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES
+      && is_valid_http_field_value(&loc)
       && self.try_mutate(|g| {
-        Self::try_set_header_locked(g, "location".into(), location, true) && {
+        Self::try_set_header_locked(g, "location".into(), loc, true) && {
           g.status = Some(status);
           true
         }
@@ -426,10 +423,10 @@ pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> 
     (None, NoncePolicy::PerRequest) => Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())),
   }
 }
-pub(crate) type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
+type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
 pub(crate) type ErrorObserver = Arc<dyn Fn(&SsrError) + Send + Sync>;
-pub(crate) type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
-pub(crate) type NonceGenerator = Arc<dyn Fn() -> Result<String, SsrError> + Send + Sync>;
+type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
+type NonceGenerator = Arc<dyn Fn() -> Result<String, SsrError> + Send + Sync>;
 #[derive(Clone)]
 pub struct RenderOptions {
   pub nonce: Option<String>,
@@ -455,11 +452,11 @@ pub struct RenderOptions {
 }
 impl fmt::Debug for RenderOptions {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mut d = f.debug_struct("RenderOptions");
-    let fields: [(&str, &dyn fmt::Debug); 20] = [
-      ("nonce", &self.nonce),
+    let (mut d, fn_opt) = (f.debug_struct("RenderOptions"), |b: bool| b.then_some("<fn>"));
+    [
+      ("nonce", &self.nonce as &dyn fmt::Debug),
       ("nonce_policy", &self.nonce_policy),
-      ("nonce_generator", &self.nonce_generator.is_some().then_some("<fn>")),
+      ("nonce_generator", &fn_opt(self.nonce_generator.is_some())),
       ("error_mode", &self.error_mode),
       ("streaming_mode", &self.streaming_mode),
       ("boundary_timeout", &self.boundary_timeout),
@@ -467,20 +464,21 @@ impl fmt::Debug for RenderOptions {
       ("render_timeout", &self.render_timeout),
       ("max_output_bytes", &self.max_output_bytes),
       ("max_suspense_boundaries", &self.max_suspense_boundaries),
-      ("error_fallback", &self.error_fallback.is_some().then_some("<fn>")),
-      ("on_error", &self.on_error.is_some().then_some("<fn>")),
-      ("on_shell_ready", &self.on_shell_ready.is_some().then_some("<fn>")),
-      ("on_shell_error", &self.on_shell_error.is_some().then_some("<fn>")),
-      ("on_all_ready", &self.on_all_ready.is_some().then_some("<fn>")),
+      ("error_fallback", &fn_opt(self.error_fallback.is_some())),
+      ("on_error", &fn_opt(self.on_error.is_some())),
+      ("on_shell_ready", &fn_opt(self.on_shell_ready.is_some())),
+      ("on_shell_error", &fn_opt(self.on_shell_error.is_some())),
+      ("on_all_ready", &fn_opt(self.on_all_ready.is_some())),
       ("abort_signal", &self.abort_signal),
       ("response", &self.response),
       ("emit_link_headers", &self.emit_link_headers),
       ("bootstrap_scripts", &self.bootstrap_scripts),
       ("bootstrap_modules", &self.bootstrap_modules),
-    ];
-    for (k, v) in fields {
+    ]
+    .into_iter()
+    .for_each(|(k, v)| {
       d.field(k, v);
-    }
+    });
     d.finish()
   }
 }
