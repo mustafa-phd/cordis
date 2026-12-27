@@ -356,6 +356,39 @@ pub(super) fn poll_async_unit<O: Send + 'static, Fut: Future<Output = Result<O, 
 }
 
 #[inline]
+#[allow(dead_code)]
+fn poll_async_map_unpin<O: Send + 'static, R: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Unpin + Send + 'static>(
+  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut, map: impl FnOnce(O) -> R + Send + 'static,
+) -> PollStep<Result<R, CoreError>> {
+  match std::panic::catch_unwind(AssertUnwindSafe(|| {
+    let mut fut = f();
+    match std::pin::Pin::new(&mut fut).poll(cx) {
+      std::task::Poll::Ready(res) => PollStep::Ready(res.map(map)),
+      std::task::Poll::Pending => box_pending_catch(name, Box::pin(fut), map),
+    }
+  })) {
+    Ok(step) => step,
+    Err(p) => PollStep::Ready(Err(CoreError::from_panic(p, name))),
+  }
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(super) fn poll_async_call_unpin<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Unpin + Send + 'static>(
+  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut,
+) -> PollStep<Result<O, CoreError>> {
+  poll_async_map_unpin(name, cx, f, std::convert::identity)
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(super) fn poll_async_unit_unpin<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Unpin + Send + 'static>(
+  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut,
+) -> PollStep<Result<(), CoreError>> {
+  poll_async_map_unpin(name, cx, f, |_| ())
+}
+
+#[inline]
 pub(super) fn await_poll_step<T>(f: impl FnOnce(&mut std::task::Context<'_>) -> PollStep<T>) -> impl Future<Output = T> {
   let mut init = Some(f);
   let mut pending: Option<BoxFuture<'static, T>> = None;

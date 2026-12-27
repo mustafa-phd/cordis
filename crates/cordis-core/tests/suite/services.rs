@@ -1057,11 +1057,10 @@ async fn alias_forward_registration_chained_hops_and_snapshot_missing() -> Resul
   assert_eq!(*root.service_named::<u64>("hop.0")?, 777);
   assert_eq!(*root.get_named::<u64>("hop.0").expect("8-hop alias"), 777);
 
-  let d_over = root.provide_named_alias("hop.over", "hop.0")?;
-  assert!(matches!(root.service_named::<u64>("hop.over"), Err(CoreError::CircularDependency { .. })));
+  // 9th hop is rejected immediately at registration time with CircularDependency.
+  assert!(matches!(root.provide_named_alias("hop.over", "hop.0"), Err(CoreError::CircularDependency { .. })));
   assert!(root.get_named::<u64>("hop.over").is_none());
 
-  d_over.dispose().await?;
   for d in chain_disps {
     d.dispose().await?;
   }
@@ -1190,6 +1189,100 @@ async fn alias_self_cycle_multi_hop_cycle_and_check_gating() -> Result<(), CoreE
   assert_eq!(root.with_service::<GatedAliasSvc, _>(|s| s.val)?, 88);
 
   for d in [d_gated_alias, d_gated_target, d_c3, d_c2, d_c1, d_ab] {
+    d.dispose().await?;
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn alias_multi_fiber_mirror_confinement_and_hop_cap() -> Result<(), CoreError> {
+  struct ConfinedSvc {
+    tag: &'static str,
+  }
+  impl Service for ConfinedSvc {
+    const NAME: &'static str = "confined.svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  // Fiber A provides the target service with an async dispose hook so we can observe the Unloading window.
+  let (unloading_tx, unloading_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let utx = Arc::new(Mutex::new(Some(unloading_tx)));
+  let rrx = Arc::new(Mutex::new(Some(release_rx)));
+  let fiber_a = root.use_component(Component::new(move |ctx| {
+    ctx.provide_named("confined.raw", Arc::new(ConfinedSvc { tag: "from-a" }))?;
+    let (utx, rrx) = (Arc::clone(&utx), Arc::clone(&rrx));
+    ctx.effect(
+      move || {
+        Ok(EffectOutput::async_disposer(move || {
+          let utx = utx.lock().unwrap().take();
+          let rrx = rrx.lock().unwrap().take();
+          Box::pin(async move {
+            if let Some(tx) = utx {
+              let _ = tx.send(());
+            }
+            if let Some(rx) = rrx {
+              let _ = rx.await;
+            }
+            Ok(())
+          })
+        }))
+      },
+      Some("hold-unloading"),
+    )?;
+    Ok(EffectOutput::None)
+  }))?;
+  fiber_a.await_active().await?;
+
+  // Fiber B (distinct non-root fiber) registers a typed alias pointing to Fiber A's service.
+  let fiber_b = root.use_component(Component::new(|ctx| {
+    ctx.provide_alias::<ConfinedSvc>("confined.raw")?;
+    Ok(EffectOutput::None)
+  }))?;
+  fiber_b.await_active().await?;
+
+  // While both fibers are Active, all typed resolution paths work.
+  assert_eq!(root.service::<ConfinedSvc>()?.tag, "from-a");
+  assert_eq!(root.with_service::<ConfinedSvc, _>(|s| s.tag)?, "from-a");
+  assert_eq!(root.get_service::<ConfinedSvc>().expect("active multi-fiber alias").tag, "from-a");
+
+  // Start disposing Fiber A; once Fiber A enters Unloading, multi-fiber alias must NOT be mirrored in by_type
+  // so resolve_typed, checked_resolve_typed (with_service/service), and try_get (get) all deny access.
+  let mut dispose_fut = Box::pin(fiber_a.dispose());
+  tokio::select! {
+    res = &mut dispose_fut => panic!("fiber_a disposal finished prematurely: {res:?}"),
+    _ = unloading_rx => {}
+  }
+  assert!(root.get_service::<ConfinedSvc>().is_none(), "try_get must deny unloading target across multi-fiber alias");
+  assert!(matches!(root.service::<ConfinedSvc>(), Err(CoreError::NotProvided(_))), "resolve_typed must deny unloading target");
+  assert!(matches!(root.with_service::<ConfinedSvc, _>(|s| s.tag), Err(CoreError::NotProvided(_))), "checked_resolve_typed must deny unloading target");
+
+  let _ = release_tx.send(());
+  dispose_fut.await?;
+  fiber_b.dispose().await?;
+
+  // Single-fiber chain (both target and alias in same fiber) still works cleanly.
+  let single = root.use_component(Component::new(|ctx| {
+    ctx.provide_named("confined.single.raw", Arc::new(ConfinedSvc { tag: "single-fiber" }))?;
+    ctx.provide_alias::<ConfinedSvc>("confined.single.raw")?;
+    Ok(EffectOutput::None)
+  }))?;
+  single.await_active().await?;
+  assert_eq!(root.service::<ConfinedSvc>()?.tag, "single-fiber");
+  assert_eq!(root.with_service::<ConfinedSvc, _>(|s| s.tag)?, "single-fiber");
+  single.dispose().await?;
+
+  // Alias chains exceeding MAX_ALIAS_HOPS (8) fail immediately at registration time.
+  let mut disps = Vec::new();
+  disps.push(root.provide_named("cap.target", Arc::new(99_u64))?);
+  for i in (0..8).rev() {
+    let next = if i == 7 { "cap.target".to_owned() } else { format!("cap.{}", i + 1) };
+    disps.push(root.provide_named_alias(format!("cap.{i}"), next)?);
+  }
+  assert_eq!(*root.service_named::<u64>("cap.0")?, 99);
+  assert!(matches!(root.provide_named_alias("cap.9", "cap.0"), Err(CoreError::CircularDependency { .. })));
+  for d in disps {
     d.dispose().await?;
   }
   Ok(())

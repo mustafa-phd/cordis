@@ -435,42 +435,19 @@ impl ServiceRegistryInner {
         let service = Arc::clone(&e.value).downcast::<T>().ok()?;
         return e.check.is_none_or(|c| c(service.as_ref(), ctx)).then(|| Scoped { service, use_site: ctx.clone(), caller: None });
       }
-      let fetched = s.by_name[si].load().get(name, realm).and_then(|e| e.visible_to(ctx).then(|| (e.data.clone(), Arc::clone(&e.binding), e.check)))?;
-      let (val, checks): (AnyArc, HopChecks) = match fetched.0 {
-        SlotData::Eager(v) => (v, ([fetched.2, None, None, None, None, None, None, None, None], usize::from(fetched.2.is_some()))),
-        SlotData::Lazy(lazy) => (s.materialize_slot(&fetched.1, &lazy).ok()?, ([fetched.2, None, None, None, None, None, None, None, None], usize::from(fetched.2.is_some()))),
-        SlotData::Alias { target, target_hash, target_realm } => {
-          let (b, data, checks) = s.resolve_alias_chain(&fetched.1, fetched.2, &target, target_hash, target_realm, |e| e.visible_to(ctx)).ok()?;
-          let v = match data {
-            SlotData::Eager(v) => v,
-            SlotData::Lazy(lazy) => s.materialize_slot(&b, &lazy).ok()?,
-            SlotData::Alias { .. } => return None,
-          };
-          (v, checks)
-        }
-      };
-      if !run_hop_checks(&checks, &val, ctx) { return None; }
-      let service = val.downcast::<T>().ok()?;
-      Some(Scoped { service, use_site: ctx.clone(), caller: None })
+      s.resolve_named_slot(ctx, si, name, realm, |e| e.visible_to(ctx), |_, val, chk, _, _| {
+        if chk.is_some_and(|c| !c(val.as_ref(), ctx)) { return Err(CoreError::NotProvided(name.to_owned())); }
+        let service = Arc::clone(val).downcast::<T>().map_err(|_| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })?;
+        Ok(Scoped { service, use_site: ctx.clone(), caller: None })
+      }).ok().flatten()
     };
     pub(super) fn remove_contender(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) => if s.contender_count.load(Ordering::Acquire) != 0 { let mut cs = lock(&s.contenders); keys.iter().for_each(|(n, r)| prune_weak_bucket(&mut cs, n, *r, Some(fid), true)); s.contender_count.store(cs.len(), Ordering::Release); };
     pub(super) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<Arc<ServiceBinding>> => {
       let is_vis = |e: &SlotEntry| e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber()));
-      let (b, data, c) = s.by_name[s.name_shard(name, realm).1].load().get(name, realm).and_then(|e| is_vis(e).then(|| (Arc::clone(&e.binding), e.data.clone(), e.check)))?;
-      let (target_b, v, checks) = match data {
-        SlotData::Eager(v) => (b, v, ([c, None, None, None, None, None, None, None, None], usize::from(c.is_some()))),
-        SlotData::Lazy(lazy) => (Arc::clone(&b), s.materialize_slot(&b, &lazy).ok()?, ([c, None, None, None, None, None, None, None, None], usize::from(c.is_some()))),
-        SlotData::Alias { target, target_hash, target_realm } => {
-          let (tb, td, checks) = s.resolve_alias_chain(&b, c, &target, target_hash, target_realm, is_vis).ok()?;
-          let v = match td {
-            SlotData::Eager(v) => v,
-            SlotData::Lazy(lazy) => s.materialize_slot(&tb, &lazy).ok()?,
-            SlotData::Alias { .. } => return None,
-          };
-          (tb, v, checks)
-        }
-      };
-      run_hop_checks(&checks, &v, check_ctx).then_some(target_b)
+      s.resolve_named_slot(check_ctx, s.name_shard(name, realm).1, name, realm, is_vis, |b, val, chk, _, _| {
+        if chk.is_some_and(|c| !c(val.as_ref(), check_ctx)) { return Err(CoreError::NotProvided(name.to_owned())); }
+        Ok(Arc::clone(b))
+      }).ok().flatten()
     };
     pub(super) fn wake_contenders(&self, name: &str, realm: RealmId) => if s.contender_count.load(Ordering::Acquire) != 0 && s.by_name[s.name_shard(name, realm).1].load().get(name, realm).is_none() {
       let fibers: Vec<Fiber> = { let mut cs = lock(&s.contenders); let rm = cs.remove(name, realm); s.contender_count.store(cs.len(), Ordering::Release); rm.into_iter().flat_map(FastMap::into_values).filter_map(|w| w.upgrade().map(|inner| Fiber { inner })).collect() };
@@ -589,7 +566,7 @@ impl ServiceRegistryInner {
     }
     let mut path: Vec<(Arc<str>, RealmId)> = vec![(Arc::from(alias_name), alias_realm), (Arc::from(target_name), target_realm)];
     let (mut cur_name, mut cur_hash, mut cur_realm): (Arc<str>, u64, RealmId) = (Arc::from(target_name), target_hash, target_realm);
-    for _ in 0..=MAX_ALIAS_HOPS {
+    for _ in 1..=MAX_ALIAS_HOPS {
       let next = {
         let guard = self.by_name[self.shard_idx(cur_hash, cur_realm)].load();
         match guard.get(&cur_name, cur_realm) {
@@ -610,7 +587,7 @@ impl ServiceRegistryInner {
       }
       (cur_name, cur_hash, cur_realm) = (next_name, next_hash, next_realm);
     }
-    Ok(())
+    Err(CoreError::CircularDependency { component, cycle: path.into_iter().map(|(n, _)| n.as_ref().to_owned()).collect() })
   }
   fn resolve_alias_chain(
     &self, first_binding: &Arc<ServiceBinding>, first_check: Option<ValueCheckFn>, target: &Arc<str>, target_hash: u64, target_realm: RealmId, is_visible: impl Fn(&SlotEntry) -> bool,
@@ -663,6 +640,7 @@ impl ServiceRegistryInner {
         _ => return None,
       }
     };
+    let mut non_root: Option<Fiber> = (!alias.provider_is_root).then(|| alias.provider.clone());
     let mut visited_ids = [0u64; MAX_ALIAS_HOPS + 1];
     visited_ids[0] = alias.binding_id;
     let mut has_extra_check = false;
@@ -674,6 +652,13 @@ impl ServiceRegistryInner {
         if (!e.provider_is_root && !e.provider.is_ready()) || visited_ids[..hop].contains(&e.binding.id) {
           return None;
         }
+        if !e.provider_is_root {
+          match &non_root {
+            None => non_root = Some(e.provider.clone()),
+            Some(prev) if prev.id() != e.provider.id() => return None,
+            Some(_) => {}
+          }
+        }
         visited_ids[hop] = e.binding.id;
         if e.check.is_some() && alias.check.is_none() {
           has_extra_check = true;
@@ -683,7 +668,10 @@ impl ServiceRegistryInner {
             if has_extra_check || val.as_ref().type_id() != tid {
               return None;
             }
-            let (provider, provider_is_root) = if !e.provider_is_root { (e.provider.clone(), false) } else { (alias.provider.clone(), alias.provider_is_root) };
+            let (provider, provider_is_root) = match non_root {
+              Some(f) => (f, false),
+              None => (alias.provider.clone(), true),
+            };
             return Some(MirrorTarget {
               value: Arc::clone(val),
               provider,
@@ -768,6 +756,53 @@ impl ServiceRegistryInner {
     });
   }
   #[inline]
+  fn resolve_named_slot<R>(
+    &self, ctx: &Context, shard_idx: usize, name: &str, realm: RealmId, is_vis: impl Fn(&SlotEntry) -> bool,
+    on_found: impl FnOnce(&Arc<ServiceBinding>, &AnyArc, Option<ValueCheckFn>, Option<TypeId>, Option<bool>) -> Result<R, CoreError>,
+  ) -> Result<Option<R>, CoreError> {
+    let pending = {
+      let guard = self.by_name[shard_idx].load();
+      let Some(e) = guard.get(name, realm).filter(|e| is_vis(e)) else {
+        return Ok(None);
+      };
+      match &e.data {
+        SlotData::Eager(val) => return on_found(&e.binding, val, e.check, e.typed_key, None).map(Some),
+        SlotData::Lazy(_) | SlotData::Alias { .. } => (Arc::clone(&e.binding), e.data.clone(), e.check, e.typed_key),
+      }
+    };
+    self.resolve_slot_slow(ctx, name, pending.0, pending.1, pending.2, pending.3, is_vis, on_found)
+  }
+  #[cold]
+  #[allow(clippy::too_many_arguments)]
+  fn resolve_slot_slow<R>(
+    &self, ctx: &Context, name: &str, binding: Arc<ServiceBinding>, data: SlotData, check: Option<ValueCheckFn>, typed_key: Option<TypeId>, is_vis: impl Fn(&SlotEntry) -> bool,
+    on_found: impl FnOnce(&Arc<ServiceBinding>, &AnyArc, Option<ValueCheckFn>, Option<TypeId>, Option<bool>) -> Result<R, CoreError>,
+  ) -> Result<Option<R>, CoreError> {
+    match data {
+      SlotData::Eager(val) => on_found(&binding, &val, check, typed_key, None).map(Some),
+      SlotData::Lazy(lazy) => {
+        let val = self.materialize_slot(&binding, &lazy)?;
+        on_found(&binding, &val, check, typed_key, Some(false)).map(Some)
+      }
+      SlotData::Alias { target, target_hash, target_realm } => {
+        let (target_b, td, checks) = match self.resolve_alias_chain(&binding, check, &target, target_hash, target_realm, is_vis) {
+          Ok(res) => res,
+          Err(AliasResolveError::NotFound) => return Ok(None),
+          Err(AliasResolveError::Cycle(cycle)) => return Err(CoreError::CircularDependency { component: Some(ctx.fiber().name()), cycle }),
+        };
+        let val = match td {
+          SlotData::Eager(v) => v,
+          SlotData::Lazy(lazy) => self.materialize_slot(&target_b, &lazy)?,
+          SlotData::Alias { .. } => return Ok(None),
+        };
+        if !run_hop_checks(&checks, &val, ctx) {
+          return Err(CoreError::NotProvided(name.to_owned()));
+        }
+        on_found(&target_b, &val, None, typed_key, Some(true)).map(Some)
+      }
+    }
+  }
+  #[inline]
   fn with_slot_and_cache<R>(&self, ctx: &Context, l: SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<Option<R>, CoreError> {
     let shard_idx = self.shard_idx(l.name_hash, l.realm);
     if let Some(tid) = l.typed
@@ -779,54 +814,22 @@ impl ServiceRegistryInner {
       self.populate_tls_cache(l, tid, shard_idx);
       return f(&entry.value, entry.check).map(Some);
     }
-    enum PendingSlot {
-      Lazy(Arc<LazySlot>, Arc<ServiceBinding>, Option<ValueCheckFn>, Option<TypeId>),
-      Alias(Arc<ServiceBinding>, Option<ValueCheckFn>, Option<TypeId>, Arc<str>, u64, RealmId),
-    }
-    let pending = {
-      let guard = self.by_name[shard_idx].load();
-      let Some(e) = guard.get(l.name, l.realm) else {
-        return Ok(None);
-      };
-      if !e.visible_to(ctx) {
-        return Ok(None);
-      }
-      match &e.data {
-        SlotData::Eager(val) => return f(val, e.check).map(Some),
-        SlotData::Lazy(lazy) => PendingSlot::Lazy(Arc::clone(lazy), Arc::clone(&e.binding), e.check, e.typed_key),
-        SlotData::Alias { target, target_hash, target_realm } => PendingSlot::Alias(Arc::clone(&e.binding), e.check, e.typed_key, Arc::clone(target), *target_hash, *target_realm),
-      }
-    };
-    match pending {
-      PendingSlot::Lazy(lazy, binding, check, typed_key) => {
-        let val = self.materialize_slot(&binding, &lazy)?;
-        if let Some(tid) = l.typed.filter(|&t| typed_key == Some(t)) {
-          self.populate_tls_cache(l, tid, shard_idx);
-        }
-        f(&val, check).map(Some)
-      }
-      PendingSlot::Alias(binding, check, typed_key, target, target_hash, target_realm) => {
-        let (target_b, data, checks) = match self.resolve_alias_chain(&binding, check, &target, target_hash, target_realm, |e| e.visible_to(ctx)) {
-          Ok(res) => res,
-          Err(AliasResolveError::NotFound) => return Ok(None),
-          Err(AliasResolveError::Cycle(cycle)) => return Err(CoreError::CircularDependency { component: Some(ctx.fiber().name()), cycle }),
-        };
-        let val = match data {
-          SlotData::Eager(v) => v,
-          SlotData::Lazy(lazy) => self.materialize_slot(&target_b, &lazy)?,
-          SlotData::Alias { .. } => return Ok(None),
-        };
-        if !run_hop_checks(&checks, &val, ctx) {
-          return Err(CoreError::NotProvided(l.name.to_owned()));
-        }
-        if let Some(tid) = l.typed.filter(|&t| typed_key == Some(t))
-          && self.by_type[shard_idx].load().get(&(tid, l.realm)).is_some()
+    self.resolve_named_slot(
+      ctx,
+      shard_idx,
+      l.name,
+      l.realm,
+      |e| e.visible_to(ctx),
+      |_, val, chk, typed_key, slow_alias| {
+        if let Some(via_alias) = slow_alias
+          && let Some(tid) = l.typed.filter(|&t| typed_key == Some(t))
+          && (!via_alias || self.by_type[shard_idx].load().get(&(tid, l.realm)).is_some())
         {
           self.populate_tls_cache(l, tid, shard_idx);
         }
-        f(&val, None).map(Some)
-      }
-    }
+        f(val, chk)
+      },
+    )
   }
   #[inline]
   fn resolve_slot_hashed<R>(
@@ -835,43 +838,8 @@ impl ServiceRegistryInner {
     let iso_id = ctx.isolate_id();
     if ctx.is_root() {
       if iso_id == 0 && typed.is_none() {
-        enum RootPending {
-          Lazy(Arc<LazySlot>, Arc<ServiceBinding>, Option<ValueCheckFn>),
-          Alias(Arc<ServiceBinding>, Option<ValueCheckFn>, Arc<str>, u64, RealmId),
-        }
-        let pending = {
-          let guard = self.by_name[self.shard_idx(name_hash, RealmId::SHARED)].load();
-          match guard.get(name, RealmId::SHARED) {
-            Some(e) if e.visible_to(ctx) => match &e.data {
-              SlotData::Eager(val) => return f(val, e.check),
-              SlotData::Lazy(lazy) => RootPending::Lazy(Arc::clone(lazy), Arc::clone(&e.binding), e.check),
-              SlotData::Alias { target, target_hash, target_realm } => RootPending::Alias(Arc::clone(&e.binding), e.check, Arc::clone(target), *target_hash, *target_realm),
-            },
-            _ => return Err(CoreError::NotProvided(name.to_owned())),
-          }
-        };
-        return match pending {
-          RootPending::Lazy(lazy, binding, check) => {
-            let val = self.materialize_slot(&binding, &lazy)?;
-            f(&val, check)
-          }
-          RootPending::Alias(binding, check, target, target_hash, target_realm) => {
-            let (target_b, data, checks) = match self.resolve_alias_chain(&binding, check, &target, target_hash, target_realm, |e| e.visible_to(ctx)) {
-              Ok(res) => res,
-              Err(AliasResolveError::NotFound) => return Err(CoreError::NotProvided(name.to_owned())),
-              Err(AliasResolveError::Cycle(cycle)) => return Err(CoreError::CircularDependency { component: Some(ctx.fiber().name()), cycle }),
-            };
-            let val = match data {
-              SlotData::Eager(v) => v,
-              SlotData::Lazy(lazy) => self.materialize_slot(&target_b, &lazy)?,
-              SlotData::Alias { .. } => return Err(CoreError::NotProvided(name.to_owned())),
-            };
-            if !run_hop_checks(&checks, &val, ctx) {
-              return Err(CoreError::NotProvided(name.to_owned()));
-            }
-            f(&val, None)
-          }
-        };
+        let si = self.shard_idx(name_hash, RealmId::SHARED);
+        return self.resolve_named_slot(ctx, si, name, RealmId::SHARED, |e| e.visible_to(ctx), |_, val, chk, _, _| f(val, chk))?.ok_or_else(|| CoreError::NotProvided(name.to_owned()));
       }
       let realm = ctx.realm_and_version(name).0;
       return self.with_slot_and_cache(ctx, SlotLookup { name, name_hash, typed, realm, iso_id, adm_cache: (0, 0, 0, false) }, f)?.ok_or_else(|| CoreError::NotProvided(name.to_owned()));
