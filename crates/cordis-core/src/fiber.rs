@@ -3,7 +3,7 @@ use crate::{
   context::{Context, RootState},
   events::{AsyncNext, EventBus, HookEntry, run_cascade},
   reflect::{FiberAdmCache, Inject, RealmId},
-  service::{ServiceBinding, ServiceRegistryInner},
+  service::{BindingChain, BindingChainIds, ServiceBinding, ServiceRegistryInner},
   utils::{
     AbortInner, AbortSignal, AnyArc, CoreError, Deadline, DropGuard, EffectLabel, FastSet, IdPath, RealmMap, catch_async_call, catch_async_res, catch_sync,
     chain::{Chain, Key},
@@ -35,7 +35,7 @@ static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_FIBER_ID: AtomicU64 = AtomicU64::new(1);
 static ROOT_NAME: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("root"));
 
-type ResolvedDep = (Arc<str>, RealmId, Arc<ServiceBinding>);
+type ResolvedDep = (Arc<str>, RealmId, BindingChain);
 type UpdateHookFn = Arc<dyn Fn(AnyArc, AsyncNext<()>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync>;
 
 thread_local! { static LOCAL_APPLY_STACK: std::cell::RefCell<Vec<Fiber>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -532,8 +532,8 @@ pub(super) struct FiberData {
   disposables: Chain<Arc<EffectEntry>>,
   update_hooks: Chain<Arc<UpdateHookEntry>>,
   pub(super) provisions: RealmMap<Arc<ServiceBinding>>,
-  pub(super) dependencies: RealmMap<Arc<ServiceBinding>>,
-  optional_ids: Vec<(String, Option<u64>)>,
+  pub(super) dependencies: RealmMap<BindingChain>,
+  optional_ids: Vec<(String, Option<BindingChainIds>)>,
   pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
   pending_update: Option<PendingUpdate>,
 }
@@ -542,7 +542,7 @@ struct CleanupParts {
   tasks_cancel: Option<AbortSignal>,
   disposables: Chain<Arc<EffectEntry>>,
   provisions: RealmMap<Arc<ServiceBinding>>,
-  deps: RealmMap<Arc<ServiceBinding>>,
+  deps: RealmMap<BindingChain>,
 }
 impl FiberData {
   fn is_running(&self) -> bool {
@@ -1812,10 +1812,10 @@ impl Fiber {
     if !is_live {
       return self.run_apply(res, opt_resolved).await;
     }
-    let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|(_, _, b)| b.id))).collect();
+    let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|(_, _, c)| c.ids()))).collect();
     let changed = {
       let d = read(&self.inner.data);
-      res.iter().any(|(n, r, b)| d.dependencies.get(n, *r).is_none_or(|cur| cur.id != b.id)) || d.optional_ids != opt_ids
+      res.iter().any(|(n, r, c)| d.dependencies.get(n, *r).is_none_or(|cur| !cur.same_ids(c))) || d.optional_ids != opt_ids
     };
     if changed {
       let w = self.set_state(FiberState::Unloading);
@@ -1825,19 +1825,26 @@ impl Fiber {
         self.set_pending_reeval(true);
       }
     } else {
-      let keep: FastSet<u64> = res.iter().map(|(_, _, b)| b.id).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref().map(|(_, _, b)| b.id))).collect();
+      let keep: FastSet<u64> =
+        res.iter().flat_map(|(_, _, c)| c.iter().map(|b| b.id)).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref()).flat_map(|(_, _, c)| c.iter().map(|b| b.id))).collect();
       let mut dropped = Vec::new();
       let notify = {
         let mut d = write(&self.inner.data);
-        d.dependencies.retain(|b| {
-          keep.contains(&b.id) || {
-            dropped.push(Arc::clone(b));
+        d.dependencies.retain(|chain| {
+          chain.iter().all(|b| keep.contains(&b.id)) || {
+            dropped.push(chain.clone());
             false
           }
         });
         d.state == FiberState::Loading && !d.disposed && self.set_state_locked(&mut d, FiberState::Active)
       };
-      dropped.into_iter().for_each(|dep| dep.remove_dependent(self.id()));
+      dropped.into_iter().for_each(|chain| {
+        for dep in chain.iter() {
+          if !keep.contains(&dep.id) {
+            dep.remove_dependent(self.id());
+          }
+        }
+      });
       self.notify_provisions_if(notify);
     }
   }
@@ -1845,12 +1852,17 @@ impl Fiber {
     if (self.inner.state_bits.load(Ordering::Acquire) & 0x10) != 0 {
       return;
     }
-    let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|(_, _, b)| b.id))).collect();
+    let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|(_, _, c)| c.ids()))).collect();
     resolved.extend(opt_resolved.into_iter().filter_map(|(_, o)| o));
-    for (i, (_, _, dep)) in resolved.iter().enumerate() {
-      if !dep.try_add_dependent(self, &self.inner.root.services) {
-        resolved[..i].iter().for_each(|(_, _, d)| d.remove_dependent(self.id()));
-        return self.set_pending_reeval(true);
+    for (i, (_, _, chain)) in resolved.iter().enumerate() {
+      for (j, dep) in chain.iter().enumerate() {
+        if !dep.try_add_dependent(self, &self.inner.root.services) {
+          for prev_hop in chain.iter().take(j) {
+            prev_hop.remove_dependent(self.id());
+          }
+          resolved[..i].iter().for_each(|(_, _, c)| c.remove_dependent(self.id()));
+          return self.set_pending_reeval(true);
+        }
       }
     }
     let committed = {
@@ -1868,7 +1880,7 @@ impl Fiber {
     };
     match committed {
       Ok((run_ctx, config, runtime)) => self.execute_committed_apply(run_ctx, config, runtime).await,
-      Err(resolved) => resolved.into_iter().for_each(|(_, _, d)| d.remove_dependent(self.id())),
+      Err(resolved) => resolved.into_iter().for_each(|(_, _, c)| c.remove_dependent(self.id())),
     }
   }
   async fn run_update(&self, to_commit: AnyArc) -> Result<(), CoreError> {
