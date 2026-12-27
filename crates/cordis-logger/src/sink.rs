@@ -114,9 +114,6 @@ impl Default for ExporterConfig {
 #[derive(Default)]
 #[repr(align(128))]
 pub(crate) struct CachePadded<T>(pub(crate) T);
-macro_rules! impl_config_with {
-  ($($m:ident($f:ident: $t:ty)),+ $(,)?) => { $(pub fn $m(mut self, $f: $t) -> Self { self.$f = $f; self })+ };
-}
 impl ExporterConfig {
   pub fn new() -> Self {
     Self::default()
@@ -129,8 +126,38 @@ impl ExporterConfig {
     let map: HashMap<String, u8> = filter.default_level().map(|d| ("default".into(), d)).into_iter().chain(filter.targets().map(|(t, l)| (t.to_owned(), l))).collect();
     self.levels = (!map.is_empty()).then_some(map);
   }
-  impl_config_with!(with_format(format: OutputFormat), with_timestamps(timestamps: bool), with_timestamp_format(timestamp_format: TimestampFormat), with_ansi(ansi: bool));
-  impl_config_with!(with_stream(stream: ConsoleStream), with_queue_capacity(queue_capacity: usize), with_queue_max_bytes(queue_max_bytes: usize), with_backpressure(backpressure: BackpressureMode));
+  pub fn with_format(mut self, format: OutputFormat) -> Self {
+    self.format = format;
+    self
+  }
+  pub fn with_timestamps(mut self, timestamps: bool) -> Self {
+    self.timestamps = timestamps;
+    self
+  }
+  pub fn with_timestamp_format(mut self, timestamp_format: TimestampFormat) -> Self {
+    self.timestamp_format = timestamp_format;
+    self
+  }
+  pub fn with_ansi(mut self, ansi: bool) -> Self {
+    self.ansi = ansi;
+    self
+  }
+  pub fn with_stream(mut self, stream: ConsoleStream) -> Self {
+    self.stream = stream;
+    self
+  }
+  pub fn with_queue_capacity(mut self, queue_capacity: usize) -> Self {
+    self.queue_capacity = queue_capacity;
+    self
+  }
+  pub fn with_queue_max_bytes(mut self, queue_max_bytes: usize) -> Self {
+    self.queue_max_bytes = queue_max_bytes;
+    self
+  }
+  pub fn with_backpressure(mut self, backpressure: BackpressureMode) -> Self {
+    self.backpressure = backpressure;
+    self
+  }
   #[inline]
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
     self.levels.as_ref().filter(|m| !m.is_empty()).and_then(|m| lookup_prefix_with_default(m, name)).or(fallback).unwrap_or(LoggerLevel::Info.as_u8())
@@ -203,25 +230,6 @@ impl ErrorSlot {
   }
 }
 
-macro_rules! impl_sink_exporter {
-  ($($ty:ty => |$cfg:ident, $msg:ident| $is_stderr:expr),+ $(,)?) => { $(
-    impl $ty {
-      pub fn last_error(&self) -> Option<String> { self.last_error.get() }
-      pub fn dropped_count(&self) -> u64 { self.backend.dropped_count() }
-      pub fn shutdown(&self) { self.backend.sync(true); }
-      fn write_record(&self, $msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> { let $cfg = &self.config; self.backend.send($msg, opts, $cfg.backpressure, $is_stderr, &self.last_error) }
-    }
-    impl Exporter for $ty {
-      fn config(&self) -> ExporterConfig { self.config.clone() }
-      fn export(&self, msg: &Message) -> Result<(), String> { self.write_record(&Arc::new(msg.clone()), FormatOptions::from_config(&self.config)) }
-      fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> { self.write_record(msg, FormatOptions::from_config(&self.config)) }
-      fn export_with_config(&self, msg: &Arc<Message>, cfg: &ExporterConfig) -> Result<(), String> { self.write_record(msg, FormatOptions::from_config(cfg)) }
-      fn flush(&self) { self.backend.sync(false); }
-      fn dropped_count(&self) -> u64 { self.backend.dropped_count() }
-    }
-    impl Drop for $ty { fn drop(&mut self) { self.backend.sync(true); } }
-  )+ };
-}
 #[cfg(target_arch = "wasm32")]
 mod backend {
   use super::*;
@@ -758,7 +766,18 @@ mod backend {
     pub fn new(path: impl Into<PathBuf>) -> Self {
       Self { path: path.into(), ..Self::default() }
     }
-    impl_config_with!(with_exporter_config(exporter: ExporterConfig), with_rotation(rotation: RotationPolicy), with_max_files(max_files: Option<usize>));
+    pub fn with_exporter_config(mut self, exporter: ExporterConfig) -> Self {
+      self.exporter = exporter;
+      self
+    }
+    pub fn with_rotation(mut self, rotation: RotationPolicy) -> Self {
+      self.rotation = rotation;
+      self
+    }
+    pub fn with_max_files(mut self, max_files: Option<usize>) -> Self {
+      self.max_files = max_files;
+      self
+    }
   }
   struct FileState {
     dir: CapDir,
@@ -976,8 +995,44 @@ mod backend {
       state.open_in_dir(None)?;
       Ok(Self { config: config.exporter, backend: ConsoleBackend::lazy("cordis-file", 2, cap, max_bytes, Sink::File(Box::new(state))), last_error })
     }
+    pub fn last_error(&self) -> Option<String> {
+      self.last_error.get()
+    }
+    pub fn dropped_count(&self) -> u64 {
+      self.backend.dropped_count()
+    }
+    pub fn shutdown(&self) {
+      self.backend.sync(true);
+    }
+    fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
+      self.backend.send(msg, opts, self.config.backpressure, false, &self.last_error)
+    }
   }
-  impl_sink_exporter!(FileExporter => |_cfg, _msg| false);
+  impl Exporter for FileExporter {
+    fn config(&self) -> ExporterConfig {
+      self.config.clone()
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      self.write_record(&Arc::new(msg.clone()), FormatOptions::from_config(&self.config))
+    }
+    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+      self.write_record(msg, FormatOptions::from_config(&self.config))
+    }
+    fn export_with_config(&self, msg: &Arc<Message>, cfg: &ExporterConfig) -> Result<(), String> {
+      self.write_record(msg, FormatOptions::from_config(cfg))
+    }
+    fn flush(&self) {
+      self.backend.sync(false);
+    }
+    fn dropped_count(&self) -> u64 {
+      self.backend.dropped_count()
+    }
+  }
+  impl Drop for FileExporter {
+    fn drop(&mut self) {
+      self.backend.sync(true);
+    }
+  }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::{FileExporter, FileExporterConfig};
@@ -1002,5 +1057,42 @@ impl ConsoleExporter {
     let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.queue_max_bytes, &last_error);
     Self { config, backend, last_error }
   }
+  pub fn last_error(&self) -> Option<String> {
+    self.last_error.get()
+  }
+  pub fn dropped_count(&self) -> u64 {
+    self.backend.dropped_count()
+  }
+  pub fn shutdown(&self) {
+    self.backend.sync(true);
+  }
+  fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
+    let is_stderr = matches!(self.config.stream, ConsoleStream::Stderr) || matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
+    self.backend.send(msg, opts, self.config.backpressure, is_stderr, &self.last_error)
+  }
 }
-impl_sink_exporter!(ConsoleExporter => |cfg, msg| matches!(cfg.stream, ConsoleStream::Stderr) || matches!(msg.kind, LoggerType::Error | LoggerType::Warn));
+impl Exporter for ConsoleExporter {
+  fn config(&self) -> ExporterConfig {
+    self.config.clone()
+  }
+  fn export(&self, msg: &Message) -> Result<(), String> {
+    self.write_record(&Arc::new(msg.clone()), FormatOptions::from_config(&self.config))
+  }
+  fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+    self.write_record(msg, FormatOptions::from_config(&self.config))
+  }
+  fn export_with_config(&self, msg: &Arc<Message>, cfg: &ExporterConfig) -> Result<(), String> {
+    self.write_record(msg, FormatOptions::from_config(cfg))
+  }
+  fn flush(&self) {
+    self.backend.sync(false);
+  }
+  fn dropped_count(&self) -> u64 {
+    self.backend.dropped_count()
+  }
+}
+impl Drop for ConsoleExporter {
+  fn drop(&mut self) {
+    self.backend.sync(true);
+  }
+}
