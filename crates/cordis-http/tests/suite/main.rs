@@ -12,6 +12,7 @@ mod common_temp_dir;
 mod common;
 
 mod core;
+mod insights_regression;
 #[cfg(not(target_arch = "wasm32"))]
 mod security_and_proxy;
 #[cfg(not(target_arch = "wasm32"))]

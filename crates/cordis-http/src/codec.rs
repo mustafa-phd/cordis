@@ -396,7 +396,7 @@ impl StreamDecoder {
     let mut fin = Vec::new();
     match self {
       Self::DeflateInit(None) | Self::Inflate { ended: true, .. } | Self::Br { ended: true, .. } => {}
-      Self::DeflateInit(Some(byte)) => return Ok(Self::init_deflate(Some(byte), &[], b, true)?.1),
+      Self::DeflateInit(Some(byte)) => return Ok(Self::init_deflate(Some(byte), &[], b, true, None)?.1),
       Self::Inflate { mut dec, .. } => drop(inflate_into(&mut dec, &[], b, &mut fin, true, None)?),
       Self::Gz(g) => g.1.finish()?,
       Self::Br { mut state, .. } => drop(brotli_run_chunk(&mut state, &[], b, &mut fin, true, None)?),
@@ -407,22 +407,28 @@ impl StreamDecoder {
     }
     Ok(fin)
   }
-  fn init_deflate(first: Option<u8>, input: &[u8], b: &mut Budget, finish: bool) -> Result<(Self, Vec<u8>), HttpError> {
+  fn init_deflate(first: Option<u8>, input: &[u8], b: &mut Budget, finish: bool, inline_cap: Option<usize>) -> Result<(Self, Vec<u8>, usize, bool), HttpError> {
     let owned = first.map(|byte| [&[byte][..], input].concat());
     let data = owned.as_deref().unwrap_or(input);
+    let cap = data.len().saturating_mul(4).min(b.rem.unwrap_or(usize::MAX)).min(inline_cap.unwrap_or(MAX_DECOMPRESS_PREALLOC)).min(MAX_DECOMPRESS_PREALLOC);
     try_zlib_or_raw(data, b, false, |zlib, bud| {
-      let (mut dec, mut out) = (flate2::Decompress::new(zlib), Vec::with_capacity(data.len().saturating_mul(4).min(MAX_DECOMPRESS_PREALLOC)));
-      let (_, ended, _) = inflate_into(&mut dec, data, bud, &mut out, finish, None)?;
-      Ok((Self::Inflate { dec, ended }, out))
+      let (mut dec, mut out) = (flate2::Decompress::new(zlib), Vec::with_capacity(cap));
+      let (consumed, ended, hit_cap) = inflate_into(&mut dec, data, bud, &mut out, finish, inline_cap)?;
+      Ok((Self::Inflate { dec, ended }, out, consumed, hit_cap))
     })
   }
   fn push(&mut self, input: &[u8], b: &mut Budget, inline_cap: Option<usize>) -> Result<(Vec<u8>, usize, bool), HttpError> {
     bail_if!(input.is_empty(), Ok((Vec::new(), 0, false)));
+    bail_if!(inline_cap == Some(0), Ok((Vec::new(), 0, true)));
     match self {
       Self::DeflateInit(first) => {
         bail_if!(first.is_none() && input.len() == 1, (*first = Some(input[0]), Ok((Vec::new(), 1, false))).1);
-        let (next, out) = Self::init_deflate(*first, input, b, false)?;
-        (*self = next, Ok((out, input.len(), false))).1
+        let had_first = first.is_some();
+        let (next, out, consumed, hit_cap) = Self::init_deflate(*first, input, b, false, inline_cap)?;
+        if !had_first || consumed > 0 {
+          *self = next;
+        }
+        Ok((out, consumed.saturating_sub(usize::from(had_first)), hit_cap))
       }
       Self::Inflate { ended: true, .. } | Self::Br { ended: true, .. } => Ok((Vec::new(), input.len(), false)),
       _ => {

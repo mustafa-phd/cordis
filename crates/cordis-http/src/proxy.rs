@@ -68,16 +68,31 @@ impl ResolvedProxy {
     };
     let rest = trimmed[prefix_len..].strip_suffix('/').unwrap_or(&trimmed[prefix_len..]);
     let rb = rest.as_bytes();
-    bail_if!(rb.is_empty() || memchr::memchr3(b'/', b'?', b'#', rb).is_some(), None);
+    bail_if!(rb.is_empty() || memchr::memchr3(b'/', b'?', b'#', rb).is_some() || memchr::memchr(b'\\', rb).is_some(), None);
     let (userinfo, hostport) = memchr::memrchr(b'@', rb).map_or((None, rest), |at| (Some(&rest[..at]), &rest[at + 1..]));
     let (host, port) = match memchr::memchr(b':', hostport.as_bytes()) {
-      Some(c) => (&hostport[..c], Some(parse_port_bytes(&hostport.as_bytes()[c + 1..]).filter(|&p| p != 0)?)),
+      Some(c) => {
+        let pb = &hostport.as_bytes()[c + 1..];
+        bail_if!(pb.first() == Some(&b'0'), None);
+        (&hostport[..c], Some(parse_port_bytes(pb).filter(|&p| p != 0)?))
+      }
       None => (hostport, None),
     };
     let hb = host.as_bytes();
-    bail_if!(hb.is_empty() || hb[0].is_ascii_digit() || hb[0] == b'.' || hb[hb.len() - 1] == b'.' || !hb.iter().all(|&b| LOWER_HOST_BYTE[b as usize]), None);
+    let last_label = memchr::memrchr(b'.', hb).map_or(hb, |dot| &hb[dot + 1..]);
+    bail_if!(
+      hb.is_empty()
+        || hb[0] == b'.'
+        || hb[hb.len() - 1] == b'.'
+        || last_label.first().is_none_or(u8::is_ascii_digit)
+        || !hb.iter().all(|&b| LOWER_HOST_BYTE[b as usize])
+        || hb.windows(2).any(|w| w == b"..")
+        || host.contains("xn--"),
+      None
+    );
     let authorization = match userinfo.filter(|ui| !ui.is_empty()) {
       Some(ui) => {
+        bail_if!(!ui.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b':' | b'%')), None);
         let (u, p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
         match decode_proxy_auth(u, p) {
           Ok(a) => Some(a),
