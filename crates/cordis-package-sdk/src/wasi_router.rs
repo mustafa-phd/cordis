@@ -88,7 +88,11 @@ fn strip_query(path: &str) -> &str {
 }
 #[inline(always)]
 fn split_seg(rem: &str) -> Option<(&str, &str)> {
-  (!rem.is_empty()).then(|| rem.split_once('/').unwrap_or((rem, "")))
+  let (b, mut i) = (rem.as_bytes(), 0);
+  while i < b.len() && b[i] != b'/' {
+    i += 1;
+  }
+  (!b.is_empty()).then(|| if i < b.len() { (&rem[..i], &rem[i + 1..]) } else { (rem, "") })
 }
 #[inline]
 fn normalize_wildcard(rem: &str) -> Cow<'_, str> {
@@ -96,14 +100,7 @@ fn normalize_wildcard(rem: &str) -> Cow<'_, str> {
   if !t.contains("//") {
     return Cow::Borrowed(t);
   }
-  let mut out = String::with_capacity(t.len());
-  for s in t.split('/').filter(|s| !s.is_empty()) {
-    if !out.is_empty() {
-      out.push('/');
-    }
-    out.push_str(s);
-  }
-  Cow::Owned(out)
+  Cow::Owned(t.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/"))
 }
 
 enum MatchValues<'p> {
@@ -124,10 +121,9 @@ impl<'p> MatchValues<'p> {
   }
   #[cold]
   fn spill_push(&mut self, val: Cow<'p, str>) {
-    if let Self::Inline(buf, n) = self {
-      *self = Self::Heap(buf[..*n].iter().map(|&s| Cow::Borrowed(s)).chain(core::iter::once(val)).collect());
-    } else if let Self::Heap(v) = self {
-      v.push(val);
+    match self {
+      Self::Inline(buf, n) => *self = Self::Heap(buf[..*n].iter().map(|&s| Cow::Borrowed(s)).chain(core::iter::once(val)).collect()),
+      Self::Heap(v) => v.push(val),
     }
   }
   #[inline(always)]
@@ -251,19 +247,14 @@ impl<H> Default for TrieNode<H> {
 }
 impl<H> TrieNode<H> {
   fn upsert_exact(&mut self, method: Method, entry: RouteEntry<H>) {
-    if let Some((_, e)) = self.exact_handlers.iter_mut().find(|(m, _)| *m == method) {
-      *e = entry;
-    } else {
-      self.exact_handlers.push((method, entry));
-    }
+    if let Some((_, e)) = self.exact_handlers.iter_mut().find(|(m, _)| *m == method) { *e = entry } else { self.exact_handlers.push((method, entry)) }
   }
   fn get_or_insert_static(&mut self, seg: &str) -> &mut Self {
-    if let Some(i) = self.static_children.iter().position(|(k, _)| &**k == seg) {
-      return &mut self.static_children[i].1;
-    }
-    self.static_children.push((Box::from(seg), Self::default()));
-    let last = self.static_children.len() - 1;
-    &mut self.static_children[last].1
+    let i = self.static_children.iter().position(|(k, _)| &**k == seg).unwrap_or_else(|| {
+      self.static_children.push((Box::from(seg), Self::default()));
+      self.static_children.len() - 1
+    });
+    &mut self.static_children[i].1
   }
   #[inline(always)]
   fn find_static(&self, seg: &str) -> Option<&Self> {
@@ -274,11 +265,7 @@ impl<H> TrieNode<H> {
     let mut params = Vec::new();
     let leaf = self.walk_mut(path, &mut params);
     let entry = RouteEntry { handler, param_names: (!params.is_empty()).then(|| Arc::<[Box<str>]>::from(params)) };
-    if let Some(m) = method {
-      leaf.upsert_exact(m, entry);
-    } else {
-      leaf.any_handler = Some(entry);
-    }
+    if let Some(m) = method { leaf.upsert_exact(m, entry) } else { leaf.any_handler = Some(entry) }
   }
   fn walk_mut(&mut self, mut path: &str, params: &mut Vec<Box<str>>) -> &mut Self {
     let mut cur = self;
@@ -316,12 +303,8 @@ impl<H> TrieNode<H> {
       e
     };
     other.exact_handlers.into_iter().for_each(|(m, e)| self.upsert_exact(m, prepend(e)));
-    if let Some(e) = other.any_handler {
-      self.any_handler = Some(prepend(e));
-    }
-    if let Some(e) = other.fallback {
-      self.fallback = Some(Box::new(prepend(*e)));
-    }
+    self.any_handler = other.any_handler.map(prepend).or_else(|| self.any_handler.take());
+    self.fallback = other.fallback.map(|e| Box::new(prepend(*e))).or_else(|| self.fallback.take());
     other.static_children.into_iter().for_each(|(seg, child)| self.get_or_insert_static(&seg).merge_from(child, prefix));
     for (dst, src) in [(&mut self.param_child, other.param_child), (&mut self.wildcard_child, other.wildcard_child)] {
       if let Some(c) = src {

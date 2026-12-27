@@ -37,12 +37,13 @@ fn max_range_data_bytes(max_bytes: usize) -> usize {
   }
   cap
 }
-def_struct! { struct FsWriteStreamState { tx: Option<mpsc::Sender<FsResult<Vec<u8>>>>, task: Option<tokio::task::JoinHandle<Result<(), String>>>, bytes_written: usize, max_total_bytes: usize, } }
 def_struct! {
+  struct FsWriteStreamState { tx: Option<mpsc::Sender<FsResult<Vec<u8>>>>, task: Option<tokio::task::JoinHandle<Result<(), String>>>, bytes_written: usize, max_total_bytes: usize, }
   struct FsWriteStreamHandle {
     state: tokio::sync::Mutex<FsWriteStreamState>, cancel_tx: Mutex<Option<mpsc::Sender<FsResult<Vec<u8>>>>>, abort_handle: tokio::task::AbortHandle, deadline: tokio::time::Instant,
     timeout_ms: u64, finished: Arc<AtomicBool>,
   }
+  #[derive(Default)] struct FsWriteStreamRegistry { streams: super::OwnedBridgeTable<Arc<FsWriteStreamHandle>>, }
 }
 impl FsWriteStreamHandle {
   methods! { fn cancel(&self) => { drop(lock(&self.cancel_tx).take()); when!(let Ok(mut guard) = self.state.try_lock() => drop(guard.tx.take())); self.abort_handle.abort(); }; }
@@ -57,9 +58,39 @@ impl FsWriteStreamHandle {
 impl Drop for FsWriteStreamHandle {
   methods! { fn drop(&mut self) => { drop(lock(&self.cancel_tx).take()); when!(!self.finished.load(Ordering::Acquire) => self.abort_handle.abort()); }; }
 }
-#[derive(Default)]
-struct FsWriteStreamRegistry {
-  streams: super::OwnedBridgeTable<Arc<FsWriteStreamHandle>>,
+methods! {
+  fn escapes_err(vp: &str) -> String => format!("access denied: virtual path {vp:?} escapes sandbox root");
+  fn take_write_stream(registry: &Arc<Mutex<FsWriteStreamRegistry>>, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<Arc<FsWriteStreamHandle>> => {
+    let mut handle = None;
+    super::remove_owned_entry(registry, id, caller, |g| &g.streams, |g, i| g.streams.remove(i), |h| handle = Some(h));
+    handle
+  };
+  fn url_within(boundary: &Url, target: &Url) -> bool => {
+    let (r, t) = (boundary.as_str(), target.as_str());
+    if r.ends_with('/') { t == r.trim_end_matches('/') || t.starts_with(r) } else { t == r || (t.starts_with(r) && t.as_bytes().get(r.len()) == Some(&b'/')) }
+  };
+  fn ensure_dir_url(url: Url) -> Result<Url, WasmHostError> => {
+    assert_location(&url).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
+    bail_if!(url.as_str().ends_with('/'), Ok(url));
+    Url::parse(&format!("{}/", url.as_str())).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))
+  };
+  fn path_to_target_url(path: &Path, trailing_slash: bool) -> Result<Url, String> => (if trailing_slash { Url::from_directory_path(path) } else { Url::from_file_path(path) }).map_err(|()| "failed to construct canonical target url".to_owned());
+  fn map_confine_err(sub_root: &str, err: ConfineError) -> WasmHostError => match err {
+    ConfineError::Escapes => WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root:?} symlink escapes workspace root")),
+    other => WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root:?}: {other:?}")),
+  };
+  fn split_url_parent_leaf(url: &Url) -> Option<(Url, String)> => {
+    let trimmed = url.as_str().trim_end_matches('/');
+    let slash = trimmed.rfind('/')?;
+    bail_if!(slash <= url.scheme().len() + 2, None);
+    Some((Url::parse(&trimmed[..slash]).ok()?, trimmed[slash + 1..].to_owned()))
+  };
+  fn append_url_segments(base: &Url, segments: &[String], trailing_slash: bool) -> Result<Url, String> => {
+    let mut out = base.as_str().trim_end_matches('/').to_owned();
+    for seg in segments { out.push('/'); out.push_str(seg); }
+    when!(trailing_slash && !out.ends_with('/') => out.push('/'));
+    Url::parse(&out).map_err(|e| format!("failed to construct canonical target url: {e}"))
+  };
 }
 fn fail_write_stream<T>(
   mut state: tokio::sync::MutexGuard<'_, FsWriteStreamState>, registry: &Arc<Mutex<FsWriteStreamRegistry>>, handle: &FsWriteStreamHandle, id: u64, msg: String,
@@ -72,17 +103,6 @@ fn fail_write_stream<T>(
     handle.cancel();
   }
   Err(msg)
-}
-fn url_within(boundary: &Url, target: &Url) -> bool {
-  let (r, t) = (boundary.as_str(), target.as_str());
-  if r.ends_with('/') { t == r.trim_end_matches('/') || t.starts_with(r) } else { t == r || (t.starts_with(r) && t.as_bytes().get(r.len()) == Some(&b'/')) }
-}
-fn ensure_dir_url(url: Url) -> Result<Url, WasmHostError> {
-  assert_location(&url).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
-  bail_if!(url.as_str().ends_with('/'), Ok(url));
-  let mut norm = url.as_str().to_owned();
-  norm.push('/');
-  Url::parse(&norm).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))
 }
 fn canonicalize_file_root_sync(root_url: &Url) -> Result<(Url, Option<Url>), WasmHostError> {
   bail_if!(root_url.scheme() != "file", Ok((root_url.clone(), None)));
@@ -107,25 +127,7 @@ fn canonicalize_file_root_sync(root_url: &Url) -> Result<(Url, Option<Url>), Was
   }
   Ok((root_url.clone(), None))
 }
-fn verify_child_path_confined(canon_parent: &Path, child_path: &Path) -> Result<Option<PathBuf>, ConfineError> {
-  let_or!(Ok(rel) = child_path.strip_prefix(canon_parent) => return Err(ConfineError::Escapes));
-  let (mut cur, mut all_exist) = (canon_parent.to_path_buf(), true);
-  for comp in rel.components() {
-    cur.push(comp);
-    match std::fs::symlink_metadata(&cur) {
-      Ok(meta) => {
-        bail_if!(meta.file_type().is_symlink(), Err(ConfineError::Escapes));
-      }
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-        all_exist = false;
-        break;
-      }
-      Err(e) => return Err(ConfineError::TargetIo(e)),
-    }
-  }
-  if all_exist { canonicalize_under_canon_root(canon_parent, child_path, true).map(Some) } else { Ok(None) }
-}
-fn resolve_write_path_confined(canon_root: &Path, target_path: &Path) -> Result<PathBuf, ConfineError> {
+fn walk_confined_path(canon_root: &Path, target_path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), ConfineError> {
   let_or!(Ok(rel) = target_path.strip_prefix(canon_root) => return Err(ConfineError::Escapes));
   let (mut cur, mut deepest_existing, mut missing_tail) = (canon_root.to_path_buf(), canon_root.to_path_buf(), Vec::new());
   for comp in rel.components() {
@@ -148,61 +150,51 @@ fn resolve_write_path_confined(canon_root: &Path, target_path: &Path) -> Result<
       Err(e) => return Err(ConfineError::TargetIo(e)),
     }
   }
+  Ok((deepest_existing, missing_tail))
+}
+fn verify_child_path_confined(canon_parent: &Path, child_path: &Path) -> Result<Option<PathBuf>, ConfineError> {
+  let (_, missing) = walk_confined_path(canon_parent, child_path)?;
+  if missing.is_empty() { canonicalize_under_canon_root(canon_parent, child_path, true).map(Some) } else { Ok(None) }
+}
+fn resolve_write_path_confined(canon_root: &Path, target_path: &Path) -> Result<PathBuf, ConfineError> {
+  let (deepest_existing, missing_tail) = walk_confined_path(canon_root, target_path)?;
   let mut canon = canonicalize_under_canon_root(canon_root, &deepest_existing, true)?;
   for seg in missing_tail {
     canon.push(seg);
   }
   Ok(canon)
 }
-fn path_to_target_url(path: &Path, trailing_slash: bool) -> Result<Url, String> {
-  let res = if trailing_slash { Url::from_directory_path(path) } else { Url::from_file_path(path) };
-  res.map_err(|()| "failed to construct canonical target url".to_owned())
-}
-fn map_confine_err(sub_root: &str, err: ConfineError) -> WasmHostError {
-  match err {
-    ConfineError::Escapes => WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root:?} symlink escapes workspace root")),
-    other => WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root:?}: {other:?}")),
-  }
-}
-fn split_url_parent_leaf(url: &Url) -> Option<(Url, String)> {
-  let trimmed = url.as_str().trim_end_matches('/');
-  let slash = trimmed.rfind('/')?;
-  bail_if!(slash <= url.scheme().len() + 2, None);
-  let (leaf, parent) = (trimmed[slash + 1..].to_owned(), Url::parse(&trimmed[..slash]).ok()?);
-  Some((parent, leaf))
-}
-fn append_url_segments(base: &Url, segments: &[String], trailing_slash: bool) -> Result<Url, String> {
-  let mut out = base.as_str().trim_end_matches('/').to_owned();
-  for seg in segments {
-    out.push('/');
-    out.push_str(seg);
-  }
-  when!(trailing_slash && !out.ends_with('/') => out.push('/'));
-  Url::parse(&out).map_err(|e| format!("failed to construct canonical target url: {e}"))
-}
 def_struct! { #[derive(Clone)] pub struct WasmFsScope { fs: Fs, root_url: Url, canonical_root: Arc<OnceCell<Url>>, parent_boundary: Option<Arc<Url>>, } }
 impl WasmFsScope {
-  methods! { pub fn new(fs: Fs, root_url: Url) -> Result<Self, WasmHostError> => Self::new_with_boundary(fs, root_url, None); }
-  fn new_confined(fs: Fs, root_url: Url, pre_canon: Option<Url>, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> {
-    let root_url = ensure_dir_url(root_url)?;
-    let mut confined = fs;
-    if let Some(ref boundary) = parent_boundary {
-      confined = confined.with_intercept(FsIntercept::allow(boundary.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
-    }
-    confined = confined.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
-    let canonical_root = Arc::new(OnceCell::new_with(pre_canon));
-    Ok(Self { fs: confined, root_url, canonical_root, parent_boundary })
-  }
-  fn new_with_boundary(fs: Fs, root_url: Url, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> {
-    let root_url = ensure_dir_url(root_url)?;
-    let (norm_root, pre_canon) = canonicalize_file_root_sync(&root_url)?;
-    Self::new_confined(fs, norm_root, pre_canon, parent_boundary)
-  }
-  pub fn resolve_sandboxed(&self, vp: &str) -> Result<Url, String> {
-    let resolved = resolve_path(vp.trim_start_matches('/'), Some(&self.root_url)).map_err(|e| format!("invalid virtual path {vp:?}: {e}"))?;
-    assert_location(&resolved).map_err(|e| format!("invalid virtual location {vp:?}: {e}"))?;
-    bail_if!(!resolved.as_str().starts_with(self.root_url.as_str()), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
-    Ok(resolved)
+  methods! {
+    pub fn new(fs: Fs, root_url: Url) -> Result<Self, WasmHostError> => Self::new_with_boundary(fs, root_url, None);
+    fn new_confined(fs: Fs, root_url: Url, pre_canon: Option<Url>, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> => {
+      let root_url = ensure_dir_url(root_url)?;
+      let mut confined = fs;
+      when!(let Some(ref boundary) = parent_boundary => confined = confined.with_intercept(FsIntercept::allow(boundary.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?);
+      confined = confined.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
+      Ok(Self { fs: confined, root_url, canonical_root: Arc::new(OnceCell::new_with(pre_canon)), parent_boundary })
+    };
+    fn new_with_boundary(fs: Fs, root_url: Url, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> => {
+      let (norm_root, pre_canon) = canonicalize_file_root_sync(&ensure_dir_url(root_url)?)?;
+      Self::new_confined(fs, norm_root, pre_canon, parent_boundary)
+    };
+    pub fn resolve_sandboxed(&self, vp: &str) -> Result<Url, String> => {
+      let resolved = resolve_path(vp.trim_start_matches('/'), Some(&self.root_url)).map_err(|e| format!("invalid virtual path {vp:?}: {e}"))?;
+      assert_location(&resolved).map_err(|e| format!("invalid virtual location {vp:?}: {e}"))?;
+      bail_if!(!resolved.as_str().starts_with(self.root_url.as_str()), Err(escapes_err(vp)));
+      Ok(resolved)
+    };
+    fn is_within_bounds(&self, canon_root: &Url, target: &Url) -> bool => url_within(canon_root, target) && self.parent_boundary.as_ref().is_none_or(|b| url_within(b, target));
+    fn validate_sub_root(&self, sub_root: &str) -> Result<(String, Url), WasmHostError> => {
+      let (valid, deny) = (crate::loader::validate_fs_root(sub_root)?, WasmHostError::CapabilityDenied);
+      let resolved = resolve_path(valid.as_str(), Some(&self.root_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?;
+      assert_location(&resolved).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?;
+      bail_if!(!resolved.as_str().starts_with(self.root_url.as_str()), Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root"))));
+      Ok((valid, resolved))
+    };
+    pub fn is_canonicalized(&self) -> bool => self.root_url.scheme() != "file" || self.canonical_root.initialized();
+    pub fn fs(&self) -> &Fs => &self.fs;
   }
   pub async fn canonical_root_url(&self) -> Result<&Url, String> {
     self
@@ -223,23 +215,22 @@ impl WasmFsScope {
       })
       .await
   }
-  methods! { fn is_within_bounds(&self, canon_root: &Url, target: &Url) -> bool => url_within(canon_root, target) && self.parent_boundary.as_ref().is_none_or(|b| url_within(b, target)); }
   pub async fn resolve_canonical(&self, vp: &str) -> Result<Url, String> {
-    let (lexical, canon_root) = (self.resolve_sandboxed(vp)?, self.canonical_root_url().await.map_err(|_| format!("access denied: virtual path {vp:?} escapes sandbox root"))?);
+    let (lexical, canon_root) = (self.resolve_sandboxed(vp)?, self.canonical_root_url().await.map_err(|_| escapes_err(vp))?);
     let canon_target = self.fs.realpath(lexical).await.map_err(|e| format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code))?;
-    bail_if!(!self.is_within_bounds(canon_root, &canon_target), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+    bail_if!(!self.is_within_bounds(canon_root, &canon_target), Err(escapes_err(vp)));
     Ok(canon_target)
   }
   async fn resolve_parent_canonical_checked(&self, vp: &str, action: &str) -> Result<Url, (Option<FsErrorCode>, String)> {
     let (lexical, root_trimmed) = (self.resolve_sandboxed(vp).map_err(|e| (None, e))?, self.root_url.as_str().trim_end_matches('/'));
     bail_if!(lexical.as_str().trim_end_matches('/') == root_trimmed, Err((None, format!("access denied: cannot {action} sandbox root"))));
-    let_or!(Some((parent, leaf)) = split_url_parent_leaf(&lexical) => return Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root"))));
-    bail_if!(leaf.is_empty() || !url_within(&self.root_url, &parent), Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root"))));
-    let canon_root = self.canonical_root_url().await.map_err(|_| (None, format!("access denied: virtual path {vp:?} escapes sandbox root")))?;
+    let_or!(Some((parent, leaf)) = split_url_parent_leaf(&lexical) => return Err((None, escapes_err(vp))));
+    bail_if!(leaf.is_empty() || !url_within(&self.root_url, &parent), Err((None, escapes_err(vp))));
+    let canon_root = self.canonical_root_url().await.map_err(|_| (None, escapes_err(vp)))?;
     let canon_parent = self.fs.realpath(parent).await.map_err(|e| (Some(e.code), format!("access denied: failed to resolve parent of virtual path {vp:?}: {}", e.code)))?;
-    bail_if!(!self.is_within_bounds(canon_root, &canon_parent), Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root"))));
+    bail_if!(!self.is_within_bounds(canon_root, &canon_parent), Err((None, escapes_err(vp))));
     let target = append_url_segments(&canon_parent, &[leaf], false).map_err(|e| (None, e))?;
-    bail_if!(!self.is_within_bounds(canon_root, &target), Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root"))));
+    bail_if!(!self.is_within_bounds(canon_root, &target), Err((None, escapes_err(vp))));
     bail_if!(target.as_str().trim_end_matches('/') == canon_root.as_str().trim_end_matches('/'), Err((None, format!("access denied: cannot {action} sandbox root"))));
     Ok(target)
   }
@@ -247,25 +238,23 @@ impl WasmFsScope {
     let lexical = self.resolve_sandboxed(vp)?;
     let trailing_slash = lexical.as_str().ends_with('/');
     if self.root_url.scheme() != "file" {
-      bail_if!(self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &lexical)), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+      bail_if!(self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &lexical)), Err(escapes_err(vp)));
       bail_if!(self.fs.lstat(lexical.clone()).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink), Err(format!("access denied: symlink leaf for {vp:?}")));
-      let Ok(canon_root) = self.canonical_root_url().await else {
-        return Ok(lexical);
-      };
+      let_or!(Ok(canon_root) = self.canonical_root_url().await => return Ok(lexical));
       let (mut cur, mut tail) = (lexical.clone(), Vec::new());
       loop {
         match self.fs.realpath(cur.clone()).await {
           Ok(canon_ancestor) => {
             bail_if!(self.fs.lstat(cur.clone()).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink), Err(format!("access denied: symlink in write path for {vp:?}")));
-            bail_if!(!self.is_within_bounds(canon_root, &canon_ancestor), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+            bail_if!(!self.is_within_bounds(canon_root, &canon_ancestor), Err(escapes_err(vp)));
             tail.reverse();
             let target = append_url_segments(&canon_ancestor, &tail, trailing_slash)?;
-            bail_if!(!self.is_within_bounds(canon_root, &target), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+            bail_if!(!self.is_within_bounds(canon_root, &target), Err(escapes_err(vp)));
             return Ok(target);
           }
           Err(e) if e.code == FsErrorCode::NotFound => {
             bail_if!(cur.as_str().trim_end_matches('/') == self.root_url.as_str().trim_end_matches('/'), Ok(lexical));
-            let_or!(Some((parent, leaf)) = split_url_parent_leaf(&cur) => return Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+            let_or!(Some((parent, leaf)) = split_url_parent_leaf(&cur) => return Err(escapes_err(vp)));
             tail.push(leaf);
             cur = parent;
           }
@@ -277,42 +266,35 @@ impl WasmFsScope {
       Ok(canon_root) => {
         let rel = lexical.as_str().strip_prefix(self.root_url.as_str()).unwrap_or("");
         let rewritten = if rel.is_empty() { canon_root.clone() } else { canon_root.join(rel).map_err(|e| format!("failed to construct canonical target url: {e}"))? };
-        bail_if!(!self.is_within_bounds(canon_root, &rewritten), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+        bail_if!(!self.is_within_bounds(canon_root, &rewritten), Err(escapes_err(vp)));
         let_or!((Ok(canon_root_path), Ok(target_path)) = (canon_root.to_file_path(), rewritten.to_file_path()) => return Err(format!("access denied: invalid sandbox path for {vp:?}")));
         let vp_owned = vp.to_owned();
         let canon_target = tokio::task::spawn_blocking(move || resolve_write_path_confined(&canon_root_path, &target_path))
           .await
           .map_err(|_| format!("access denied: failed to verify write path for {vp_owned:?}"))?
-          .map_err(|_| format!("access denied: virtual path {vp:?} escapes sandbox root"))?;
+          .map_err(|_| escapes_err(vp))?;
         let target_url = path_to_target_url(&canon_target, trailing_slash)?;
-        bail_if!(!self.is_within_bounds(canon_root, &target_url), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+        bail_if!(!self.is_within_bounds(canon_root, &target_url), Err(escapes_err(vp)));
         Ok(target_url)
       }
       Err(_) => {
         let_or!(Some(ref boundary) = self.parent_boundary => return Err(format!("access denied: uncanonicalized sandbox root for {vp:?}")));
-        bail_if!(!url_within(boundary, &lexical), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+        bail_if!(!url_within(boundary, &lexical), Err(escapes_err(vp)));
         let_or!((Ok(boundary_path), Ok(root_path), Ok(target_path)) = (boundary.to_file_path(), self.root_url.to_file_path(), lexical.to_file_path()) => return Err(format!("access denied: invalid sandbox root path for {vp:?}")));
         let vp_owned = vp.to_owned();
         let canon_target = tokio::task::spawn_blocking(move || {
           let canon_boundary = std::fs::canonicalize(&boundary_path).map_err(|_| format!("access denied: uncanonicalized ancestor root for {vp_owned:?}"))?;
           bail_if!(canon_boundary != boundary_path, Err(format!("access denied: uncanonicalized ancestor root for {vp_owned:?}")));
-          verify_child_path_confined(&canon_boundary, &root_path).map_err(|_| format!("access denied: virtual path {vp_owned:?} escapes sandbox root"))?;
-          resolve_write_path_confined(&canon_boundary, &target_path).map_err(|_| format!("access denied: virtual path {vp_owned:?} escapes sandbox root"))
+          verify_child_path_confined(&canon_boundary, &root_path).map_err(|_| escapes_err(&vp_owned))?;
+          resolve_write_path_confined(&canon_boundary, &target_path).map_err(|_| escapes_err(&vp_owned))
         })
         .await
         .map_err(|_| format!("access denied: failed to verify sandbox root for {vp:?}"))??;
         let target_url = path_to_target_url(&canon_target, trailing_slash)?;
-        bail_if!(!url_within(boundary, &target_url) || !url_within(&self.root_url, &target_url), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+        bail_if!(!url_within(boundary, &target_url) || !url_within(&self.root_url, &target_url), Err(escapes_err(vp)));
         Ok(target_url)
       }
     }
-  }
-  fn validate_sub_root(&self, sub_root: &str) -> Result<(String, Url), WasmHostError> {
-    let (valid, deny) = (crate::loader::validate_fs_root(sub_root)?, WasmHostError::CapabilityDenied);
-    let resolved = resolve_path(valid.as_str(), Some(&self.root_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?;
-    assert_location(&resolved).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?;
-    bail_if!(!resolved.as_str().starts_with(self.root_url.as_str()), Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root"))));
-    Ok((valid, resolved))
   }
   pub async fn sub_scope_async(&self, sub_root: &str) -> Result<Self, WasmHostError> {
     let (valid, resolved) = self.validate_sub_root(sub_root)?;
@@ -334,13 +316,11 @@ impl WasmFsScope {
       Self::new_confined(self.fs.clone(), resolved_under_canon, None, parent_boundary)
     }
   }
-  methods! {
-    pub fn is_canonicalized(&self) -> bool => self.root_url.scheme() != "file" || self.canonical_root.initialized();
-    pub fn fs(&self) -> &Fs => &self.fs;
-  }
 }
-methods! { fn map_entry(e: ReaddirEntry) -> FsDirEntry => FsDirEntry { name: e.name(), entry_type: e.entry_type() }; }
-methods! { pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService => fs_rpc_service_with_max_dir_entries(base_scope, DEFAULT_MAX_READ_DIR_ENTRIES); }
+methods! {
+  fn map_entry(e: ReaddirEntry) -> FsDirEntry => FsDirEntry { name: e.name(), entry_type: e.entry_type() };
+  pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService => fs_rpc_service_with_max_dir_entries(base_scope, DEFAULT_MAX_READ_DIR_ENTRIES);
+}
 pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entries: usize) -> WasmRpcService {
   let base_scope = Arc::new(base_scope);
   let scope_cache: Arc<RwLock<HashMap<String, Arc<WasmFsScope>>>> = Arc::new(RwLock::new(HashMap::new()));
@@ -482,9 +462,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           }
         },
         "write_stream_finish" (req: FsWriteStreamFinishRequest) -> {
-          let mut handle = None;
-          super::remove_owned_entry(&write_streams, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| handle = Some(h));
-          let handle = handle.ok_or_else(|| format!("fs write stream {} not found", req.stream_id))?;
+          let handle = take_write_stream(&write_streams, req.stream_id, &caller).ok_or_else(|| format!("fs write stream {} not found", req.stream_id))?;
           let task = handle.close_and_take_task(true).await.ok_or_else(|| format!("fs write stream {} already finished", req.stream_id))?;
           let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
           let res = tokio::time::timeout_at(handle.deadline, task)
@@ -495,8 +473,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           res
         },
         "write_stream_abort" (req: FsWriteStreamAbortRequest) -> {
-          let mut handle = None;
-          super::remove_owned_entry(&write_streams, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| handle = Some(h));
+          let handle = take_write_stream(&write_streams, req.stream_id, &caller);
           let aborted = handle.is_some();
           if let Some(handle) = handle
             && let Some(task) = handle.close_and_take_task(false).await

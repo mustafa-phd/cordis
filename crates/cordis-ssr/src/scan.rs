@@ -319,20 +319,11 @@ fn step_tag_attr_state(st: u8, c: u8) -> u8 {
     _ => st,
   }
 }
-fn trailing_slash_odd(st: u8, seg: &[u8]) -> (usize, bool) {
-  let slash_start = seg.iter().rposition(|&c| c != b'/').map_or(0, |p| p + 1);
-  let odd = (seg.len() - slash_start) & 1 == 1;
-  (slash_start, if slash_start == 0 && st == 6 { !odd } else { odd })
-}
 fn is_self_closing_before_gt(st: u8, seg: &[u8]) -> bool {
   if seg.is_empty() {
     return st == 6;
   }
-  if seg[seg.len() - 1] != b'/' {
-    return false;
-  }
-  let (slash_start, is_6) = trailing_slash_odd(st, seg);
-  is_6 && !(st == 5 && !seg[..slash_start].iter().any(u8::is_ascii_whitespace))
+  seg[seg.len() - 1] == b'/' && (st != 5 || seg.iter().any(u8::is_ascii_whitespace))
 }
 #[inline]
 fn advance_tag_state_no_eq(mut st: u8, mut seg: &[u8]) -> u8 {
@@ -357,7 +348,7 @@ fn advance_tag_state_no_eq(mut st: u8, mut seg: &[u8]) -> u8 {
       s => s,
     };
   }
-  let s = if seg[end - 1] == b'/' && trailing_slash_odd(st, &seg[..end]).1 { 6 } else { 2 };
+  let s = if seg[end - 1] == b'/' { 6 } else { 2 };
   if end < seg.len() { if s == 6 { 1 } else { 3 } } else { s }
 }
 pub fn html_tag_name_len(s: &str) -> usize {
@@ -1006,7 +997,7 @@ impl TagAttrTrack {
     if prev == 5 && next != 5 {
       self.finish_val()
     }
-    if prev == 3 && next != 4 {
+    if prev == 3 && !matches!(next, 3 | 4) {
       self.capture_val = false
     }
     if next == 2 {
@@ -1048,7 +1039,7 @@ fn scan_tag_unquoted_tracked(b: &[u8], i: usize, st: &mut u8, pending: TagPendin
       b'>' => return TagScanStop::Gt(p, prev == 6),
       b'<' => return TagScanStop::Lt(p),
       b'"' | b'\'' if prev == 4 => return TagScanStop::Quote(p, c),
-      b'/' if prev <= 3 => 6,
+      b'/' if prev <= 3 || prev == 6 => 6,
       _ => step_tag_attr_state(prev, c),
     };
     t.step_unquoted(prev, *st, c, pending);

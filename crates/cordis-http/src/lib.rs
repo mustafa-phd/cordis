@@ -24,6 +24,15 @@ macro_rules! option_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut 
 macro_rules! value_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = v; self })* }; }
 pub(crate) use {option_setters, value_setters};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn select_either<A, B>(a: impl std::future::Future<Output = A>, b: impl std::future::Future<Output = B>) -> futures_util::future::Either<A, B> {
+  futures_util::pin_mut!(a, b);
+  match futures_util::future::select(a, b).await {
+    futures_util::future::Either::Left((v, _)) => futures_util::future::Either::Left(v),
+    futures_util::future::Either::Right((v, _)) => futures_util::future::Either::Right(v),
+  }
+}
+
 #[inline]
 pub(crate) fn trim_ascii_fast(v: &str) -> &str {
   let b = v.as_bytes();
@@ -160,28 +169,27 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     let header_op = SchemaType::union([SchemaType::object().required_field("Set", s()).build(), SchemaType::object().required_field("Append", s()).build(), SchemaType::one_of(["Omit"])]);
     let headers = SchemaType::object().required_field("ops", SchemaType::array(SchemaType::tuple([s(), header_op]).closed().build()).build()).build();
     let proxy = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].into_iter().fold(SchemaType::object(), |b, k| b.field(k, s().optional(), false)).build();
-    let b = [
-      ("base_url", s().optional(), "Default base URL for outbound requests"),
-      ("headers", headers, "Default request headers"),
-      ("timeout", u0().optional(), "Total request timeout in milliseconds"),
-      ("connect_timeout", u0().optional(), "TCP connect timeout in milliseconds"),
-      ("retry", any().optional(), "Retry policy configuration"),
-      ("tls", any().optional(), "Outbound TLS configuration"),
-      ("proxy", proxy.optional(), "Outbound proxy configuration"),
-      ("block_private_ips", SchemaType::Boolean.optional(), "SSRF protection blocking private IP ranges"),
-      ("allow_loopback", SchemaType::Boolean.optional(), "Permit requests to loopback addresses"),
-      ("https_only", SchemaType::Boolean.optional(), "Require HTTPS scheme for all outbound requests"),
-      ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), "Static hostname-to-SocketAddr DNS overrides"),
-    ]
-    .into_iter()
-    .fold(SchemaType::object(), |b, (k, ty, d)| b.field(k, ty, false).with_description(d));
-    let b = [("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional()), ("auto_decompress", SchemaType::Boolean.optional()), ("keep_alive", SchemaType::Boolean.optional())]
-      .into_iter()
-      .fold(b, |b, (k, ty)| b.field(k, ty, false));
-    ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_decompression_ratio", "pool_idle_timeout", "pool_max_idle_per_host"]
-      .into_iter()
-      .fold(b, |b, k| b.field(k, u0().optional(), false))
-      .build()
+    let mut b = SchemaType::object();
+    for (k, ty, desc) in [
+      ("base_url", s().optional(), Some("Default base URL for outbound requests")),
+      ("headers", headers, Some("Default request headers")),
+      ("timeout", u0().optional(), Some("Total request timeout in milliseconds")),
+      ("connect_timeout", u0().optional(), Some("TCP connect timeout in milliseconds")),
+      ("retry", any().optional(), Some("Retry policy configuration")),
+      ("tls", any().optional(), Some("Outbound TLS configuration")),
+      ("proxy", proxy.optional(), Some("Outbound proxy configuration")),
+      ("block_private_ips", SchemaType::Boolean.optional(), Some("SSRF protection blocking private IP ranges")),
+      ("allow_loopback", SchemaType::Boolean.optional(), Some("Permit requests to loopback addresses")),
+      ("https_only", SchemaType::Boolean.optional(), Some("Require HTTPS scheme for all outbound requests")),
+      ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), Some("Static hostname-to-SocketAddr DNS overrides")),
+      ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
+      ("auto_decompress", SchemaType::Boolean.optional(), None),
+      ("keep_alive", SchemaType::Boolean.optional(), None),
+      ("max_decompression_ratio", u0().optional(), None),
+    ] {
+      b = desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d));
+    }
+    ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "pool_idle_timeout", "pool_max_idle_per_host"].into_iter().fold(b, |b, k| b.field(k, u0().optional(), false)).build()
   });
   &SCHEMA
 }

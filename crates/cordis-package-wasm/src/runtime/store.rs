@@ -165,21 +165,13 @@ pub(super) struct HostHeapBudget {
 }
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
 impl HostHeapBudget {
-  methods! { pub(super) fn new(limit: usize) -> Self => Self { used: Arc::new(AtomicUsize::new(0)), limit: limit.max(1) }; }
-  #[inline]
-  pub(super) fn used(&self) -> usize {
-    self.used.load(Ordering::Acquire)
-  }
-  fn try_reserve_raw(&self, bytes: usize) -> bool {
-    bytes == 0 || self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(bytes).filter(|&n| n <= self.limit)).is_ok()
-  }
-  methods! { fn release_raw(&self, bytes: usize) => if bytes > 0 { self.used.fetch_sub(bytes, Ordering::Release); }; }
   methods! {
+    pub(super) fn new(limit: usize) -> Self => Self { used: Arc::new(AtomicUsize::new(0)), limit: limit.max(1) };
+    #[inline] pub(super) fn used(&self) -> usize => self.used.load(Ordering::Acquire);
+    fn try_reserve_raw(&self, bytes: usize) -> bool => bytes == 0 || self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(bytes).filter(|&n| n <= self.limit)).is_ok();
+    fn release_raw(&self, bytes: usize) => if bytes > 0 { self.used.fetch_sub(bytes, Ordering::Release); };
     pub(super) fn try_reserve(&self, bytes: usize) -> Option<HostHeapReservation> => self.try_reserve_raw(bytes).then(|| HostHeapReservation { budget: self.clone(), bytes });
-  }
-  #[cfg(feature = "wasi-http")]
-  methods! {
-    pub(super) fn empty_reservation(&self) -> HostHeapReservation => HostHeapReservation { budget: self.clone(), bytes: 0 };
+    #[cfg(feature = "wasi-http")] pub(super) fn empty_reservation(&self) -> HostHeapReservation => HostHeapReservation { budget: self.clone(), bytes: 0 };
   }
 }
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
@@ -189,49 +181,15 @@ pub(super) struct HostHeapReservation {
 }
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
 impl HostHeapReservation {
-  #[cfg(feature = "wasi-http")]
-  #[inline]
-  pub(super) fn budget(&self) -> &HostHeapBudget {
-    &self.budget
-  }
-  #[cfg(feature = "wasi-http")]
-  #[inline]
-  pub(super) fn bytes(&self) -> usize {
-    self.bytes
-  }
-  #[cfg(feature = "wasi-http")]
-  pub(super) fn try_grow(&mut self, add: usize) -> bool {
-    bail_if!(add == 0, true);
-    let ok = self.budget.try_reserve_raw(add);
-    when!(ok => self.bytes = self.bytes.saturating_add(add));
-    ok
-  }
-  #[cfg(feature = "wasi-http")]
-  pub(super) fn shrink(&mut self, sub: usize) {
-    let actual = sub.min(self.bytes);
-    when!(actual > 0 => { self.bytes -= actual; self.budget.release_raw(actual); });
-  }
-  #[cfg(feature = "wasi-http")]
-  pub(super) fn try_resize(&mut self, next: usize) -> bool {
-    if next > self.bytes {
-      self.try_grow(next - self.bytes)
-    } else {
-      self.shrink(self.bytes - next);
-      true
-    }
-  }
-  #[cfg(feature = "wasi-http")]
   methods! {
-    pub(super) fn take(&mut self) -> Self => Self { budget: self.budget.clone(), bytes: std::mem::take(&mut self.bytes) };
-  }
-  methods! {
+    #[cfg(feature = "wasi-http")] #[inline] pub(super) fn budget(&self) -> &HostHeapBudget => &self.budget;
+    #[cfg(feature = "wasi-http")] #[inline] pub(super) fn bytes(&self) -> usize => self.bytes;
+    #[cfg(feature = "wasi-http")] pub(super) fn take(&mut self) -> Self => Self { budget: self.budget.clone(), bytes: std::mem::take(&mut self.bytes) };
     pub(super) fn release_all(&mut self) => { let bytes = std::mem::take(&mut self.bytes); self.budget.release_raw(bytes); };
-  }
-  #[cfg(feature = "wasi-http")]
-  pub(super) fn absorb(&mut self, mut other: Self) {
-    debug_assert!(Arc::ptr_eq(&self.budget.used, &other.budget.used));
-    let bytes = std::mem::take(&mut other.bytes);
-    self.bytes = self.bytes.saturating_add(bytes);
+    #[cfg(feature = "wasi-http")] pub(super) fn shrink(&mut self, sub: usize) => { let actual = sub.min(self.bytes); when!(actual > 0 => { self.bytes -= actual; self.budget.release_raw(actual); }); };
+    #[cfg(feature = "wasi-http")] pub(super) fn try_grow(&mut self, add: usize) -> bool => { bail_if!(add == 0, true); let ok = self.budget.try_reserve_raw(add); when!(ok => self.bytes = self.bytes.saturating_add(add)); ok };
+    #[cfg(feature = "wasi-http")] pub(super) fn try_resize(&mut self, next: usize) -> bool => if next > self.bytes { self.try_grow(next - self.bytes) } else { self.shrink(self.bytes - next); true };
+    #[cfg(feature = "wasi-http")] pub(super) fn absorb(&mut self, other: Self) => { let mut other = other; debug_assert!(Arc::ptr_eq(&self.budget.used, &other.budget.used)); self.bytes = self.bytes.saturating_add(std::mem::take(&mut other.bytes)); };
   }
 }
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
@@ -249,29 +207,14 @@ pub(super) fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, bl
 pub(super) fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
   match ip {
     IpAddr::V4(v4) => {
-      if v4.is_loopback() {
-        return !allow_loopback;
-      }
-      if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_link_local() {
-        return true;
-      }
-      if block_private_ips {
-        let [a, b, _, _] = v4.octets();
-        return v4.is_private() || (a == 100 && (64..=127).contains(&b)) || a == 0;
-      }
-      false
+      bail_if!(v4.is_loopback(), !allow_loopback);
+      let [a, b, _, _] = v4.octets();
+      v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_link_local() || (block_private_ips && (v4.is_private() || (a == 100 && (64..=127).contains(&b)) || a == 0))
     }
     IpAddr::V6(v6) => {
-      if let Some(mapped) = v6.to_ipv4_mapped() {
-        return is_blocked_ip_for_wasi_policy(IpAddr::V4(mapped), allow_loopback, block_private_ips);
-      }
-      if v6.is_loopback() {
-        return !allow_loopback;
-      }
-      if v6.is_unspecified() || v6.is_multicast() || ((v6.segments()[0] & 0xffc0) == 0xfe80) {
-        return true;
-      }
-      block_private_ips && ((v6.segments()[0] & 0xfe00) == 0xfc00)
+      when!(let Some(mapped) = v6.to_ipv4_mapped() => return is_blocked_ip_for_wasi_policy(IpAddr::V4(mapped), allow_loopback, block_private_ips));
+      bail_if!(v6.is_loopback(), !allow_loopback);
+      v6.is_unspecified() || v6.is_multicast() || ((v6.segments()[0] & 0xffc0) == 0xfe80) || (block_private_ips && ((v6.segments()[0] & 0xfe00) == 0xfc00))
     }
   }
 }
@@ -323,151 +266,47 @@ impl WasiDnsPolicy {
     !is_blocked_ip_for_wasi_policy(ip, self.allow_loopback, self.block_private_ips)
   }
 }
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(super) enum TransientKind {
+  Pollable = 0,
+  IoError = 1,
+  DirStream = 2,
+  InputStream = 3,
+  OutputStream = 4,
+  UdpIn = 5,
+  UdpOut = 6,
+  Dns = 7,
+  Tcp = 8,
+  Udp = 9,
+}
 #[derive(Default)]
 pub(super) struct WasiTransientResourceTracker {
-  pollables: HashSet<u32>,
-  io_errors: HashSet<u32>,
-  dir_streams: HashSet<u32>,
-  input_streams: HashSet<u32>,
-  output_streams: HashSet<u32>,
-  udp_in_streams: HashSet<u32>,
-  udp_out_streams: HashSet<u32>,
-  dns_streams: HashSet<u32>,
-  tcp_sockets: HashSet<u32>,
-  udp_sockets: HashSet<u32>,
+  sets: [HashSet<u32>; 10],
   active: bool,
 }
 impl WasiTransientResourceTracker {
-  #[inline]
-  pub(super) fn is_active(&self) -> bool {
-    self.active
+  methods! {
+    #[inline] pub(super) fn is_active(&self) -> bool => self.active;
+    #[inline] pub(super) fn track(&mut self, kind: TransientKind, rep: u32) => { self.sets[kind as usize].insert(rep); self.active = true; };
+    #[inline] pub(super) fn untrack(&mut self, kind: TransientKind, rep: u32) => { let set = &mut self.sets[kind as usize]; when!(!set.is_empty() => { set.remove(&rep); }); };
+    pub(super) fn reset_pollables(&mut self, table: &mut wasmtime_wasi::ResourceTable) => self.drain_kind::<wasmtime_wasi::p2::bindings::io::poll::Pollable>(TransientKind::Pollable, table);
   }
-  #[inline]
-  pub(super) fn track_pollable(&mut self, rep: u32) {
-    self.pollables.insert(rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn untrack_pollable(&mut self, rep: u32) {
-    when!(!self.pollables.is_empty() => { self.pollables.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn track_io_error(&mut self, rep: u32) {
-    self.io_errors.insert(rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn untrack_io_error(&mut self, rep: u32) {
-    when!(!self.io_errors.is_empty() => { self.io_errors.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn track_dir_stream(&mut self, rep: u32) {
-    self.dir_streams.insert(rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn untrack_dir_stream(&mut self, rep: u32) {
-    when!(!self.dir_streams.is_empty() => { self.dir_streams.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn track_input_stream(&mut self, rep: u32) {
-    self.input_streams.insert(rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn untrack_input_stream(&mut self, rep: u32) {
-    when!(!self.input_streams.is_empty() => { self.input_streams.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn track_output_stream(&mut self, rep: u32) {
-    self.output_streams.insert(rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn untrack_output_stream(&mut self, rep: u32) {
-    when!(!self.output_streams.is_empty() => { self.output_streams.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn track_tcp(&mut self, rep: u32) {
-    self.tcp_sockets.insert(rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn untrack_tcp(&mut self, rep: u32) {
-    when!(!self.tcp_sockets.is_empty() => { self.tcp_sockets.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn track_tcp_streams(&mut self, in_rep: u32, out_rep: u32) {
-    self.input_streams.insert(in_rep);
-    self.output_streams.insert(out_rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn track_udp(&mut self, rep: u32) {
-    self.udp_sockets.insert(rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn untrack_udp(&mut self, rep: u32) {
-    when!(!self.udp_sockets.is_empty() => { self.udp_sockets.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn track_udp_streams(&mut self, in_rep: u32, out_rep: u32) {
-    self.udp_in_streams.insert(in_rep);
-    self.udp_out_streams.insert(out_rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn untrack_udp_in(&mut self, rep: u32) {
-    when!(!self.udp_in_streams.is_empty() => { self.udp_in_streams.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn untrack_udp_out(&mut self, rep: u32) {
-    when!(!self.udp_out_streams.is_empty() => { self.udp_out_streams.remove(&rep); });
-  }
-  #[inline]
-  pub(super) fn track_dns(&mut self, rep: u32) {
-    self.dns_streams.insert(rep);
-    self.active = true;
-  }
-  #[inline]
-  pub(super) fn untrack_dns(&mut self, rep: u32) {
-    when!(!self.dns_streams.is_empty() => { self.dns_streams.remove(&rep); });
-  }
-  pub(super) fn reset_pollables(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
-    use wasmtime::component::Resource;
-    use wasmtime_wasi::p2::bindings::io;
-    for rep in self.pollables.drain() {
-      let res = table.delete(Resource::<io::poll::Pollable>::new_own(rep));
-      debug_assert!(!matches!(res, Err(wasmtime_wasi::ResourceTableError::HasChildren)), "WASI pollable {rep} still had active children during reset");
+  fn drain_kind<T: 'static>(&mut self, kind: TransientKind, table: &mut wasmtime_wasi::ResourceTable) {
+    for rep in self.sets[kind as usize].drain() {
+      let res = table.delete(wasmtime::component::Resource::<T>::new_own(rep));
+      debug_assert!(!matches!(res, Err(wasmtime_wasi::ResourceTableError::HasChildren)), "WASI transient resource {rep} still had active children during reset");
     }
   }
   pub(super) fn reset_remaining(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
-    use wasmtime::component::Resource;
     use wasmtime_wasi::p2::bindings::{filesystem, io, sockets};
-    macro_rules! drain_delete {
-      ($set:expr, $ty:ty) => {
-        for rep in $set.drain() {
-          let res = table.delete(Resource::<$ty>::new_own(rep));
-          debug_assert!(!matches!(res, Err(wasmtime_wasi::ResourceTableError::HasChildren)), "WASI transient resource {rep} still had active children during reset");
-        }
-      };
-    }
-    // Tear down remaining transient handles in strict child-before-parent topological order
-    // (pollables were already deleted in `reset_pollables` before WASI HTTP reset):
-    // 1. Leaf errors and directory entry streams.
-    drain_delete!(self.io_errors, io::error::Error);
-    drain_delete!(self.dir_streams, filesystem::types::DirectoryEntryStream);
-    // 2. Child streams derived from filesystem descriptors, TCP/UDP sockets, and DNS lookups.
-    drain_delete!(self.input_streams, io::streams::InputStream);
-    drain_delete!(self.output_streams, io::streams::OutputStream);
-    drain_delete!(self.udp_in_streams, sockets::udp::IncomingDatagramStream);
-    drain_delete!(self.udp_out_streams, sockets::udp::OutgoingDatagramStream);
-    drain_delete!(self.dns_streams, sockets::ip_name_lookup::ResolveAddressStream);
-    // 3. Parent sockets. (Cacheable `Network`, stdio, terminal, and `Descriptor` handles are
-    //    intentionally preserved across pooled invocations and bounded by the high-water mark.)
-    drain_delete!(self.tcp_sockets, sockets::tcp::TcpSocket);
-    drain_delete!(self.udp_sockets, sockets::udp::UdpSocket);
+    // Strict child-before-parent topological order (pollables already reset before WASI HTTP reset):
+    macro_rules! drain { ($($t:ty => $k:ident),+ $(,)?) => { $(self.drain_kind::<$t>(TransientKind::$k, table);)+ }; }
+    drain!(
+      io::error::Error => IoError, filesystem::types::DirectoryEntryStream => DirStream, io::streams::InputStream => InputStream, io::streams::OutputStream => OutputStream,
+      sockets::udp::IncomingDatagramStream => UdpIn, sockets::udp::OutgoingDatagramStream => UdpOut, sockets::ip_name_lookup::ResolveAddressStream => Dns,
+      sockets::tcp::TcpSocket => Tcp, sockets::udp::UdpSocket => Udp,
+    );
     self.active = false;
   }
 }
@@ -549,25 +388,21 @@ impl WasmStoreState {
         let is_allowed_bind_ip = || addr.ip().is_unspecified() || !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips);
         let matches_bind = || !bind.is_empty() && (bind.contains(&addr) || bind.contains(&SocketAddr::new(addr.ip(), 0)));
         let matches_outbound = || !outbound.is_empty() && outbound.contains(&addr);
-        match reason {
-          SocketAddrUse::TcpConnect => allow_tcp && !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_outbound(),
-          SocketAddrUse::TcpBind => {
-            if is_implicit_bind {
-              allow_tcp && (!outbound.is_empty() || matches_bind())
-            } else {
-              allow_tcp && is_allowed_bind_ip() && matches_bind()
-            }
+        let (proto_ok, outbound_only, bind_only) = match reason {
+          SocketAddrUse::TcpConnect => (allow_tcp, true, false),
+          SocketAddrUse::TcpBind => (allow_tcp, false, false),
+          SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => (allow_tcp, false, true),
+          SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => (allow_udp, true, false),
+          SocketAddrUse::UdpBind => (allow_udp, false, false),
+        };
+        proto_ok
+          && if outbound_only {
+            !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_outbound()
+          } else if !bind_only && is_implicit_bind {
+            !outbound.is_empty() || matches_bind()
+          } else {
+            is_allowed_bind_ip() && matches_bind()
           }
-          SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => allow_tcp && is_allowed_bind_ip() && matches_bind(),
-          SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => allow_udp && !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_outbound(),
-          SocketAddrUse::UdpBind => {
-            if is_implicit_bind {
-              allow_udp && (!outbound.is_empty() || matches_bind())
-            } else {
-              allow_udp && is_allowed_bind_ip() && matches_bind()
-            }
-          }
-        }
       })
     });
     let wasi_dns_policy = WasiDnsPolicy {
@@ -646,14 +481,26 @@ impl WasmStoreState {
       ignore_abort: false,
     })
   }
-  methods! { pub(super) fn plugin_name(&self) -> &str => self.caller_context.plugin_name().unwrap_or(""); }
-  pub(super) fn set_active_event_hops(&mut self, h: u8) {
-    self.caller_context.set_active_event_hops(h);
+  methods! {
+    pub(super) fn plugin_name(&self) -> &str => self.caller_context.plugin_name().unwrap_or("");
+    pub(super) fn set_active_event_hops(&mut self, h: u8) => self.caller_context.set_active_event_hops(h);
+    pub(super) fn set_reapply(&mut self, reapply: bool) => self.caller_context.set_reapply(reapply);
+    pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) => { self.host_calls_used.store(0, Ordering::Relaxed); self.pending_wasi_fuel.store(0, Ordering::Relaxed); self.invocation_fuel_budget = fuel_budget; };
+    #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))] #[inline] pub(super) fn host_heap_used_bytes(&self) -> usize => self.host_heap_budget.used();
+    #[cfg(feature = "wasi-http")] #[inline] pub(super) fn reset_wasi_http_state(&mut self) => when!(self.wasi_http_tasks.is_active() => self.wasi_http_tasks.reset(&mut self.wasi_table));
+    #[cfg(feature = "wasi-cloud")] #[inline] pub(super) fn live_wasi_cloud_handles(&self) -> usize => self.wasi_cloud_resources.live_handles();
+    #[inline] pub(super) fn live_wasi_handles(&self) -> usize => self.wasi_table.len();
+    pub fn ctx(&self) -> &Context => &self.ctx;
+    pub fn inject(&self) -> &Inject => &self.inject;
+    pub(super) fn flush_stdio(&mut self) => { let _ = self.flush_stdio_inner(false); };
+    pub(super) fn flush_stdio_and_take_stderr_excerpt(&mut self) -> Option<String> => self.flush_stdio_inner(true);
+    #[inline] pub(super) fn check_payload_size(&self, len: usize) -> Result<(), String> => (len <= self.max_payload_bytes).then_some(()).ok_or_else(|| format!("payload size {len} exceeds maximum allowed {} bytes", self.max_payload_bytes));
+    #[inline] pub(super) fn check_ident_len(&self, kind: &str, value: &str) -> Result<(), String> => { let max = MAX_HOST_IDENT_BYTES.min(self.max_payload_bytes); (value.len() <= max).then_some(()).ok_or_else(|| format!("{kind} length {} exceeds maximum allowed {max} bytes", value.len())) };
+    pub(super) fn cached_wire_ref(&mut self) -> Option<&Wire> => { when!(self.wire.is_none() => self.wire = Wire::for_context(&self.root_ctx).ok()); self.wire.as_deref() };
+    pub(super) fn warn_sink(&self, msg: &str) => when!(let Some(sink) = &self.log_sink => sink(self.plugin_name(), WasmLogLevel::Warn, msg));
+    pub(super) fn validate_host_subscribe(&self, topic: &str) -> Result<(), String> => { self.check_ident_len("event topic", topic)?; self.caller_context.check_event_capability(topic) };
+    pub(super) fn ensure_wire_init(&mut self) => when!(self.wire.is_none() => self.wire = Wire::for_context(&self.root_ctx).ok());
   }
-  pub(super) fn set_reapply(&mut self, reapply: bool) {
-    self.caller_context.set_reapply(reapply);
-  }
-  methods! { pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) => { self.host_calls_used.store(0, Ordering::Relaxed); self.pending_wasi_fuel.store(0, Ordering::Relaxed); self.invocation_fuel_budget = fuel_budget; }; }
   #[inline]
   pub(super) fn charge_wasi_host_call(&self, import_name: &str) -> wasmtime::Result<()> {
     if let Some(limit) = self.max_host_calls {
@@ -670,35 +517,12 @@ impl WasmStoreState {
     }
     Ok(())
   }
-  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-  #[inline]
-  pub(super) fn host_heap_used_bytes(&self) -> usize {
-    self.host_heap_budget.used()
-  }
-  #[cfg(feature = "wasi-http")]
-  #[inline]
-  pub(super) fn reset_wasi_http_state(&mut self) {
-    when!(self.wasi_http_tasks.is_active() => self.wasi_http_tasks.reset(&mut self.wasi_table));
-  }
-  #[cfg(feature = "wasi-cloud")]
-  #[inline]
-  pub(super) fn live_wasi_cloud_handles(&self) -> usize {
-    self.wasi_cloud_resources.live_handles()
-  }
-  #[inline]
-  pub(super) fn live_wasi_handles(&self) -> usize {
-    self.wasi_table.len()
-  }
   pub(super) fn reset_transient_wasi_state(&mut self) {
     let transient_active = self.wasi_transient_resources.is_active();
     when!(transient_active => self.wasi_transient_resources.reset_pollables(&mut self.wasi_table));
     #[cfg(feature = "wasi-http")]
     self.reset_wasi_http_state();
     when!(transient_active => self.wasi_transient_resources.reset_remaining(&mut self.wasi_table));
-  }
-  methods! {
-    pub fn ctx(&self) -> &Context => &self.ctx;
-    pub fn inject(&self) -> &Inject => &self.inject;
   }
   pub(super) fn emit_stdio_lines(sink: &WasmLogSink, plugin: &str, level: WasmLogLevel, bytes: &[u8], max_line: usize) {
     bail_if!(bytes.is_empty() || max_line == 0);
@@ -733,26 +557,11 @@ impl WasmStoreState {
     }
     excerpt
   }
-  pub(super) fn flush_stdio(&mut self) {
-    let _ = self.flush_stdio_inner(false);
-  }
-  methods! { pub(super) fn flush_stdio_and_take_stderr_excerpt(&mut self) -> Option<String> => self.flush_stdio_inner(true); }
-  #[inline]
-  pub(super) fn check_payload_size(&self, len: usize) -> Result<(), String> {
-    let max = self.max_payload_bytes;
-    (len <= max).then_some(()).ok_or_else(|| format!("payload size {len} exceeds maximum allowed {max} bytes"))
-  }
-  #[inline]
-  pub(super) fn check_ident_len(&self, kind: &str, value: &str) -> Result<(), String> {
-    let max = MAX_HOST_IDENT_BYTES.min(self.max_payload_bytes);
-    (value.len() <= max).then_some(()).ok_or_else(|| format!("{kind} length {} exceeds maximum allowed {max} bytes", value.len()))
-  }
   pub(super) fn check_service_capability(&self, service: &str) -> Result<(), String> {
     bail_if!(!self.inject.contains(service), Err(self.caller_context.deny("service", service, "inject")));
     when!(self.caller_context.capability_source() == CapabilitySource::Manifest => self.caller_context.check_set("service", service, "inject", |c| &c.allowed_inject)?);
     Ok(())
   }
-  methods! { pub(super) fn cached_wire_ref(&mut self) -> Option<&Wire> => { when!(self.wire.is_none() => self.wire = Wire::for_context(&self.root_ctx).ok()); self.wire.as_deref() }; }
   #[inline]
   pub(super) fn sync_service_cache_epoch(&mut self) -> bool {
     let ctx_epoch = self.resources.service_epoch();
@@ -817,10 +626,6 @@ impl WasmStoreState {
       sink(self.plugin_name(), mapped, bounded);
     }
   }
-  pub(super) fn warn_sink(&self, msg: &str) {
-    when!(let Some(sink) = &self.log_sink => sink(self.plugin_name(), WasmLogLevel::Warn, msg));
-  }
-  methods! { pub(super) fn validate_host_subscribe(&self, topic: &str) -> Result<(), String> => { self.check_ident_len("event topic", topic)?; self.caller_context.check_event_capability(topic) }; }
   pub(super) fn host_subscribe_validated(&mut self, topic: String) -> Result<(), String> {
     let event_tx = self.event_delivery.ensure_started()?;
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, event_tx, self.observer.clone())
@@ -832,9 +637,6 @@ impl WasmStoreState {
       .and_then(|()| self.check_payload_size(payload_len))
       .and_then(|()| self.caller_context.next_event_hops(topic))
       .inspect_err(|err| self.warn_sink(err))
-  }
-  pub(super) fn ensure_wire_init(&mut self) {
-    when!(self.wire.is_none() => self.wire = Wire::for_context(&self.root_ctx).ok());
   }
   pub(super) fn host_emit_slice(&self, wire: Option<&Wire>, topic: &str, payload: &[u8], next_hops: u8) -> Result<u32, String> {
     let Some(wire) = wire else {
@@ -885,23 +687,27 @@ impl WasmStoreState {
   }
 }
 #[inline]
+fn deduct_fuel(store: &mut StoreContextMut<'_, WasmStoreState>, cost: u64) -> wasmtime::Result<()> {
+  let has_budget = store.data().invocation_fuel_budget.is_some();
+  if let Ok(remaining) = store.get_fuel() {
+    if has_budget {
+      if remaining < cost {
+        let _ = store.set_fuel(0);
+        return Err(wasmtime::Error::from(Trap::OutOfFuel));
+      }
+      store.set_fuel(remaining - cost)?;
+    } else {
+      let _ = store.set_fuel(remaining.saturating_sub(cost));
+    }
+  }
+  Ok(())
+}
+#[inline]
 pub(super) fn reconcile_wasi_fuel(store: &mut StoreContextMut<'_, WasmStoreState>) -> wasmtime::Result<()> {
   bail_if!(store.data().pending_wasi_fuel.load(Ordering::Relaxed) == 0, Ok(()));
   let pending = store.data().pending_wasi_fuel.swap(0, Ordering::Relaxed);
   bail_if!(pending == 0, Ok(()));
-  let has_budget = store.data().invocation_fuel_budget.is_some();
-  if let Ok(remaining) = store.get_fuel() {
-    if has_budget {
-      if remaining < pending {
-        let _ = store.set_fuel(0);
-        return Err(wasmtime::Error::from(Trap::OutOfFuel));
-      }
-      store.set_fuel(remaining - pending)?;
-    } else {
-      let _ = store.set_fuel(remaining.saturating_sub(pending));
-    }
-  }
-  Ok(())
+  deduct_fuel(store, pending)
 }
 #[inline]
 pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<Result<(), String>> {
@@ -914,20 +720,7 @@ pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, 
     return Ok(Err(format!("host call limit exceeded on `{import_name}`: max {max_calls} host calls per invocation")));
   }
   let fuel_cost = state.host_call_fuel_cost;
-  if fuel_cost > 0 {
-    let has_budget = state.invocation_fuel_budget.is_some();
-    if let Ok(remaining) = store.get_fuel() {
-      if has_budget {
-        if remaining < fuel_cost {
-          let _ = store.set_fuel(0);
-          return Err(wasmtime::Error::from(Trap::OutOfFuel));
-        }
-        store.set_fuel(remaining - fuel_cost)?;
-      } else {
-        let _ = store.set_fuel(remaining.saturating_sub(fuel_cost));
-      }
-    }
-  }
+  when!(fuel_cost > 0 => deduct_fuel(store, fuel_cost)?);
   store.data().host_calls_used.store(next_calls, Ordering::Relaxed);
   Ok(Ok(()))
 }

@@ -85,8 +85,14 @@ macro_rules! methods {
 }
 #[allow(unused_macros)]
 macro_rules! def_enum {
-  ($(#[$m:meta])* $vis:vis enum $name:ident { $($body:tt)* }) => {
+  () => {};
+  ($(#[$m:meta])* $vis:vis enum $name:ident { $($body:tt)* } $($rest:tt)*) => {
     $(#[$m])* $vis enum $name { $($body)* }
+    def_enum!($($rest)*);
+  };
+  ($(#[$m:meta])* $vis:vis enum $name:ident <$lt:lifetime> { $($body:tt)* } $($rest:tt)*) => {
+    $(#[$m])* $vis enum $name <$lt> { $($body)* }
+    def_enum!($($rest)*);
   };
 }
 #[allow(unused_macros)]
@@ -107,14 +113,18 @@ macro_rules! impl_default {
 }
 #[allow(unused_macros)]
 macro_rules! def_struct {
-  ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $fvis:vis $f:ident : $ty:ty),* $(,)? }) => {
+  () => {};
+  ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $fvis:vis $f:ident : $ty:ty),* $(,)? } $($rest:tt)*) => {
     $(#[$m])* $vis struct $name { $($(#[$fm])* $fvis $f : $ty,)* }
+    def_struct!($($rest)*);
   };
-  ($(#[$m:meta])* $vis:vis struct $name:ident <$lt:lifetime> { $($(#[$fm:meta])* $fvis:vis $f:ident : $ty:ty),* $(,)? }) => {
+  ($(#[$m:meta])* $vis:vis struct $name:ident <$lt:lifetime> { $($(#[$fm:meta])* $fvis:vis $f:ident : $ty:ty),* $(,)? } $($rest:tt)*) => {
     $(#[$m])* $vis struct $name <$lt> { $($(#[$fm])* $fvis $f : $ty,)* }
+    def_struct!($($rest)*);
   };
-  ($(#[$m:meta])* $vis:vis struct $name:ident <$t:ident> { $($(#[$fm:meta])* $fvis:vis $f:ident : $ty:ty),* $(,)? }) => {
+  ($(#[$m:meta])* $vis:vis struct $name:ident <$t:ident> { $($(#[$fm:meta])* $fvis:vis $f:ident : $ty:ty),* $(,)? } $($rest:tt)*) => {
     $(#[$m])* $vis struct $name <$t> { $($(#[$fm])* $fvis $f : $ty,)* }
+    def_struct!($($rest)*);
   };
 }
 #[cfg(feature = "host")]

@@ -24,11 +24,7 @@ pub mod ssr {
   }
   pub type UnregisterHeadHookRequest = RegisterHeadHookResponse;
   pub type UnregisterHeadHookResponse = super::server::UnregisterRouteResponse;
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub enum SlotProviderSource {
-    Text(String),
-    Event(String),
-  }
+  def_enum! { #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum SlotProviderSource { Text(String), Event(String), } }
   wire_dto! {
     RenderTemplateRequest { template_id: String, props: Vec<u8> };
     RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 };
@@ -40,23 +36,10 @@ pub mod timer {
   use alloc::string::String;
   use alloc::vec::Vec;
   use serde::{Deserialize, Serialize};
-  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-  pub enum ConflictPolicy {
-    #[default]
-    Reject,
-    Replace,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub enum NamedTimerKind {
-    Timeout { delay_ms: u64 },
-    Interval { delay_ms: u64 },
-    Cron { expression: String, utc_offset_secs: i32 },
-  }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-  pub enum WireTimerKind {
-    After,
-    Every,
-    Cron,
+  def_enum! {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)] pub enum ConflictPolicy { #[default] Reject, Replace, }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum NamedTimerKind { Timeout { delay_ms: u64 }, Interval { delay_ms: u64 }, Cron { expression: String, utc_offset_secs: i32 }, }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] pub enum WireTimerKind { After, Every, Cron, }
   }
   wire_dto! {
     copy ScheduleTimerResponse { timer_id: u64 };
@@ -99,11 +82,7 @@ pub mod kv {
   use alloc::string::String;
   use alloc::vec::Vec;
   use serde::{Deserialize, Serialize};
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-  pub enum KvCasResult {
-    Swapped { version: u64 },
-    Conflict { current_version: Option<u64> },
-  }
+  def_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] pub enum KvCasResult { Swapped { version: u64 }, Conflict { current_version: Option<u64> }, } }
   wire_dto! {
     KvGetRequest { store: String, key: String };
     KvSetRequest { store: String, key: String, value: Vec<u8> };
@@ -158,20 +137,12 @@ pub mod logger {
     };
   }
   impl LogEntry {
-    pub fn new(level: LogLevel, target: impl Into<String>, message: impl Into<String>) -> Self {
-      Self { level, target: target.into(), message: message.into(), fields: Vec::new() }
+    methods! {
+      pub fn new(level: LogLevel, target: impl Into<String>, message: impl Into<String>) -> Self => Self { level, target: target.into(), message: message.into(), fields: Vec::new() };
+      pub fn field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self => { self.fields.push((key.into(), value.into())); self };
     }
     log_entry_levels!(error => Error, warn => Warn, info => Info, debug => Debug, trace => Trace);
-    pub fn field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-      self.fields.push((key.into(), value.into()));
-      self
-    }
-    pub fn fields<I, K, V>(mut self, fields: I) -> Self
-    where
-      I: IntoIterator<Item = (K, V)>,
-      K: Into<String>,
-      V: Into<String>,
-    {
+    pub fn fields<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, fields: I) -> Self {
       self.fields.extend(fields.into_iter().map(|(k, v)| (k.into(), v.into())));
       self
     }

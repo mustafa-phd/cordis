@@ -2,21 +2,10 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
 /// Maximum nesting depth permitted when deserializing [`WireConfigValue`] trees.
 pub const MAX_CONFIG_DECODE_DEPTH: usize = 32;
-/// `#![no_std]` + `alloc` configuration value wire-compatible with `cordis_spec::ConfigValue`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub enum WireConfigValue {
-  #[default]
-  Null,
-  Bool(bool),
-  Int(i64),
-  Float(f64),
-  String(String),
-  Array(Vec<WireConfigValue>),
-  Object(Vec<(String, WireConfigValue)>),
-}
+def_enum! { #[doc = "`#![no_std]` + `alloc` configuration value wire-compatible with `cordis_spec::ConfigValue`."] #[derive(Debug, Clone, Default, Serialize, Deserialize)] pub enum WireConfigValue { #[default] Null, Bool(bool), Int(i64), Float(f64), String(String), Array(Vec<WireConfigValue>), Object(Vec<(String, WireConfigValue)>), } }
 impl PartialEq for WireConfigValue {
-  fn eq(&self, other: &Self) -> bool {
-    match (self, other) {
+  methods! {
+    fn eq(&self, other: &Self) -> bool => match (self, other) {
       (Self::Null, Self::Null) => true,
       (Self::Bool(a), Self::Bool(b)) => a == b,
       (Self::Int(a), Self::Int(b)) => a == b,
@@ -25,7 +14,7 @@ impl PartialEq for WireConfigValue {
       (Self::Array(a), Self::Array(b)) => a == b,
       (Self::Object(a), Self::Object(b)) => a == b,
       _ => false,
-    }
+    };
   }
 }
 impl Eq for WireConfigValue {}

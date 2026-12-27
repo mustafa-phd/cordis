@@ -5690,3 +5690,95 @@ fn nonce_generator_option_and_cross_target_try_for_request() {
   let err_opts = RenderOptions::new().with_nonce_generator(|| Err(SsrError::Deferred("rng offline".into())));
   assert!(matches!(err_opts.try_for_request(), Err(SsrError::Deferred(ref m)) if m.contains("rng offline")));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ooo_template_scan_consecutive_slashes_and_attr_whitespace_before_eq() {
+  // Even runs of `/` (`<desc//>`, `<svg//>`, `<annotation-xml ...//>`) must be treated as self-closing
+  // under WHATWG HTML5 13.2.5.40 so `<template>` inside foreign content cannot mask a breakout `</template>`.
+  for (payload, expected_inner) in [
+    ("<svg><desc//><template><div></template>", "<svg><desc//><template><div>&lt;/template>"),
+    ("<svg><desc////><template><div></template>", "<svg><desc////><template><div>&lt;/template>"),
+    ("<svg//><template><div></template></template>", "<svg//><template><div></template>&lt;/template>"),
+    ("<math><annotation-xml encoding=\"text/html\"//><template><div></template>", "<math><annotation-xml encoding=\"text/html\"//><template><div>&lt;/template>"),
+    ("<svg><font color=red//><template><div></template></template>", "<svg><font color=red//><template><div></template>&lt;/template>"),
+  ] {
+    assert_slot_body(raw(payload), expected_inner).await;
+  }
+
+  // Repeated whitespace before `=` in `<annotation-xml encoding  ="text/html">` must preserve
+  // `capture_val` so the HTML integration point is entered and the inner `<template>` balances properly,
+  // while an extra `</template>` is still escaped.
+  for payload in [
+    "<math><annotation-xml encoding  =\"text/html\"><template><div></template></template>", "<math><annotation-xml encoding   =   \"text/html\"><template><div></template></template>",
+    "<math><annotation-xml encoding  =  text/html><template><div></template></template>", "<math><annotation-xml encoding\t\n=\"application/xhtml+xml\"><template><div></template></template>",
+  ] {
+    let expected = payload.replacen("</template></template>", "</template>&lt;/template>", 1);
+    assert_slot_body(raw(payload), &expected).await;
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn prepare_stream_blocking_waves_preserve_rawtext_depth_for_nested_suspense() {
+  for tag in ["textarea", "title", "script", "style"] {
+    // Single-wave Html::Blocking resolving to Html::Suspense inside rawtext/RCDATA
+    let single = if tag == "title" {
+      doc([h(tag).child(blocking(async { suspense("raw-fb", async { Html::from("resolved") }) }))], [h("p").text("body")])
+    } else {
+      body_doc([h(tag).child(blocking(async { suspense("raw-fb", async { Html::from("resolved") }) }))])
+    };
+    let prepared = prepare_stream_with_options(single, no_nonce_opts()).await.expect("prepare single");
+    let mut out = String::new();
+    drain_stream(&mut prepared.into_stream(), &mut out).await;
+    assert!(out.contains(&format!("<{tag}>raw-fb</{tag}>")), "expected inline fallback inside <{tag}>, got: {out}");
+    for forbidden in ["cordis-s-", "cordis-c-", "<template", "<!--/cordis-s-", "$cordisRC"] {
+      assert!(!out.contains(forbidden), "unexpected OOO marker {forbidden:?} inside <{tag}> after blocking wave: {out}");
+    }
+
+    // Multi-wave Html::Blocking resolving to nested Html::Suspense inside rawtext/RCDATA
+    let multi = if tag == "title" {
+      doc([h(tag).child(blocking(async { blocking(async { suspense("wave2-fb", async { Html::from("resolved") }) }) }))], [h("p").text("body")])
+    } else {
+      body_doc([h(tag).child(blocking(async { blocking(async { suspense("wave2-fb", async { Html::from("resolved") }) }) }))])
+    };
+    let prepared = prepare_stream_with_options(multi, no_nonce_opts()).await.expect("prepare multi");
+    let mut out = String::new();
+    drain_stream(&mut prepared.into_stream(), &mut out).await;
+    assert!(out.contains(&format!("<{tag}>wave2-fb</{tag}>")), "expected inline fallback inside <{tag}> after multi-wave blocking, got: {out}");
+    for forbidden in ["cordis-s-", "cordis-c-", "<template", "<!--/cordis-s-", "$cordisRC"] {
+      assert!(!out.contains(forbidden), "unexpected OOO marker {forbidden:?} inside <{tag}> after multi-wave blocking: {out}");
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn render_timeout_duration_max_does_not_panic() {
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let max_opts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_streaming_mode(mode)
+      .with_render_timeout(Some(Duration::MAX))
+      .with_boundary_timeout(Some(Duration::MAX))
+      .with_shell_timeout(Some(Duration::MAX));
+
+    // render_stream_with_options
+    let s = render_stream_with_options(body_doc([suspense("fb", async { h("p").text("stream-ok") })]), max_opts.clone());
+    let mut out = String::new();
+    drain_stream(&mut { s }, &mut out).await;
+    assert!(out.contains("stream-ok"), "render_stream_with_options({mode:?}) failed: {out}");
+
+    // prepare_stream_with_options
+    let prep = prepare_stream_with_options(body_doc([blocking(async { h("div").text("blk-ok") }), suspense("fb", async { h("p").text("prep-ok") })]), max_opts.clone())
+      .await
+      .expect("prepare_stream with Duration::MAX");
+    let mut prep_out = String::new();
+    drain_stream(&mut prep.into_stream(), &mut prep_out).await;
+    assert!(prep_out.contains("blk-ok") && prep_out.contains("prep-ok"), "prepare_stream({mode:?}) failed: {prep_out}");
+
+    // render_to_string_with_options
+    let rendered = render_to_string_with_options(body_doc([suspense("fb", async { h("span").text("str-ok") })]), &max_opts).await.expect("render_to_string with Duration::MAX");
+    assert!(rendered.contains("str-ok"), "render_to_string({mode:?}) failed: {rendered}");
+  }
+}

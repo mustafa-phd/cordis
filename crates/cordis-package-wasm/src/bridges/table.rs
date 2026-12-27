@@ -3,65 +3,43 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Default)]
 pub(super) struct OwnerCounts(HashMap<Option<u64>, usize>);
 impl OwnerCounts {
-  methods! { pub(super) fn count(&self, owner: Option<u64>) -> usize => self.0.get(&owner).copied().unwrap_or(0); }
-  pub(super) fn inc(&mut self, owner: Option<u64>) {
-    *self.0.entry(owner).or_insert(0) += 1;
-  }
-  pub(super) fn dec(&mut self, owner: Option<u64>) {
-    if let Some(c) = self.0.get_mut(&owner) {
-      if *c <= 1 {
-        let _ = self.0.remove(&owner);
-      } else {
-        *c -= 1;
-      }
-    }
+  methods! {
+    pub(super) fn count(&self, owner: Option<u64>) -> usize => self.0.get(&owner).copied().unwrap_or(0);
+    pub(super) fn inc(&mut self, owner: Option<u64>) => *self.0.entry(owner).or_insert(0) += 1;
+    pub(super) fn dec(&mut self, owner: Option<u64>) => if let Some(c) = self.0.get_mut(&owner) { if *c <= 1 { let _ = self.0.remove(&owner); } else { *c -= 1; } };
   }
 }
 methods! { pub(super) fn dispose_cleanup(slot: &mut Option<cordis_core::Disposable>) => if let Some(d) = slot.take() { let _ = d.dispose_sync(); }; }
-def_struct! { pub(super) struct OwnedBridgeEntry<T> { pub(super) owner: Option<u64>, pub(super) value: T, pub(super) disposer: Option<cordis_core::Disposable>, } }
-impl<T> OwnedBridgeEntry<T> {
-  methods! { pub(super) fn into_value_and_detach(mut self) -> T => { dispose_cleanup(&mut self.disposer); self.value }; }
-  methods! { pub(super) fn into_value_without_detach(mut self) -> T => { let _ = self.disposer.take(); self.value }; }
+def_struct! {
+  pub(super) struct OwnedBridgeEntry<T> { pub(super) owner: Option<u64>, pub(super) value: T, pub(super) disposer: Option<cordis_core::Disposable>, }
+  pub(super) struct OwnedBridgeTable<T> { entries: HashMap<u64, OwnedBridgeEntry<T>>, counts: OwnerCounts, }
 }
-pub(super) struct OwnedBridgeTable<T> {
-  entries: HashMap<u64, OwnedBridgeEntry<T>>,
-  counts: OwnerCounts,
+impl<T> OwnedBridgeEntry<T> {
+  methods! {
+    pub(super) fn into_value_and_detach(mut self) -> T => { dispose_cleanup(&mut self.disposer); self.value };
+    pub(super) fn into_value_without_detach(mut self) -> T => { let _ = self.disposer.take(); self.value };
+  }
 }
 impl<T> Default for OwnedBridgeTable<T> {
   methods! { fn default() -> Self => Self { entries: HashMap::new(), counts: OwnerCounts::default() }; }
 }
 impl<T> OwnedBridgeTable<T> {
-  #[cfg(any(feature = "bridge-server", feature = "bridge-ssr"))]
-  methods! { pub(super) fn len(&self) -> usize => self.entries.len(); }
-  methods! { pub(super) fn count(&self, owner: Option<u64>) -> usize => self.counts.count(owner); }
-  pub(super) fn reserve(&mut self, owner: Option<u64>) {
-    self.counts.inc(owner);
-  }
-  pub(super) fn release_reservation(&mut self, owner: Option<u64>) {
-    self.counts.dec(owner);
-  }
-  pub(super) fn insert_reserved(&mut self, id: u64, owner: Option<u64>, value: T) {
-    self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None });
-  }
-  #[cfg(any(feature = "bridge-server", feature = "bridge-timer", feature = "bridge-ssr"))]
-  pub(super) fn insert(&mut self, id: u64, owner: Option<u64>, value: T) {
-    self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None });
-    self.counts.inc(owner);
-  }
-  #[cfg(any(feature = "bridge-timer", feature = "bridge-ssr"))]
-  pub(super) fn get(&self, id: u64) -> Option<&T> {
-    self.entries.get(&id).map(|e| &e.value)
-  }
-  #[cfg(any(feature = "bridge-server", feature = "bridge-timer"))]
-  methods! { pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut T> => self.entries.get_mut(&id).map(|e| &mut e.value); }
-  methods! { pub(super) fn is_accessible_by(&self, id: u64, is_host: bool, caller_owner: Option<u64>) -> bool => self.entries.get(&id).is_some_and(|e| is_host || e.owner == caller_owner); }
-  #[cfg(any(feature = "bridge-http", feature = "bridge-timer"))]
-  pub(super) fn get_entry(&self, id: u64) -> Option<&OwnedBridgeEntry<T>> {
-    self.entries.get(&id)
-  }
-  #[cfg(feature = "bridge-timer")]
-  pub(super) fn iter(&self) -> impl Iterator<Item = (u64, &OwnedBridgeEntry<T>)> {
-    self.entries.iter().map(|(&id, e)| (id, e))
+  methods! {
+    #[cfg(any(feature = "bridge-server", feature = "bridge-ssr"))] pub(super) fn len(&self) -> usize => self.entries.len();
+    pub(super) fn count(&self, owner: Option<u64>) -> usize => self.counts.count(owner);
+    pub(super) fn reserve(&mut self, owner: Option<u64>) => self.counts.inc(owner);
+    pub(super) fn release_reservation(&mut self, owner: Option<u64>) => self.counts.dec(owner);
+    pub(super) fn insert_reserved(&mut self, id: u64, owner: Option<u64>, value: T) => { self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None }); };
+    #[cfg(any(feature = "bridge-server", feature = "bridge-timer", feature = "bridge-ssr"))] pub(super) fn insert(&mut self, id: u64, owner: Option<u64>, value: T) => { self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None }); self.counts.inc(owner); };
+    #[cfg(any(feature = "bridge-timer", feature = "bridge-ssr"))] pub(super) fn get(&self, id: u64) -> Option<&T> => self.entries.get(&id).map(|e| &e.value);
+    #[cfg(any(feature = "bridge-server", feature = "bridge-timer"))] pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut T> => self.entries.get_mut(&id).map(|e| &mut e.value);
+    pub(super) fn is_accessible_by(&self, id: u64, is_host: bool, caller_owner: Option<u64>) -> bool => self.entries.get(&id).is_some_and(|e| is_host || e.owner == caller_owner);
+    #[cfg(any(feature = "bridge-http", feature = "bridge-timer"))] pub(super) fn get_entry(&self, id: u64) -> Option<&OwnedBridgeEntry<T>> => self.entries.get(&id);
+    #[cfg(feature = "bridge-timer")] pub(super) fn iter(&self) -> impl Iterator<Item = (u64, &OwnedBridgeEntry<T>)> => self.entries.iter().map(|(&id, e)| (id, e));
+    #[cfg(feature = "bridge-server")] pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut T)> => self.entries.iter_mut().map(|(&id, e)| (id, &mut e.value));
+    #[cfg(feature = "bridge-server")] pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> => self.entries.values_mut().map(|e| &mut e.value);
+    pub(super) fn remove(&mut self, id: u64) -> Option<OwnedBridgeEntry<T>> => { let entry = self.entries.remove(&id)?; self.counts.dec(entry.owner); Some(entry) };
+    pub(super) fn attach_disposer(&mut self, id: u64, disposer: cordis_core::Disposable) -> Option<cordis_core::Disposable> => if let Some(entry) = self.entries.get_mut(&id) { entry.disposer = Some(disposer); None } else { Some(disposer) };
   }
   pub(super) fn get_owned(&self, id: u64, caller: &WasmRpcCallerContext, label: &str) -> Result<T, String>
   where
@@ -70,23 +48,6 @@ impl<T> OwnedBridgeTable<T> {
     let_or!(Some(entry) = self.entries.get(&id) => return Err(format!("{label} {id} not found or already closed")));
     bail_if!(!caller.is_host() && entry.owner != caller.owner_id(), Err(format!("{label} {id} does not belong to caller")));
     Ok(entry.value.clone())
-  }
-  #[cfg(feature = "bridge-server")]
-  pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut T)> {
-    self.entries.iter_mut().map(|(&id, e)| (id, &mut e.value))
-  }
-  #[cfg(feature = "bridge-server")]
-  pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-    self.entries.values_mut().map(|e| &mut e.value)
-  }
-  methods! { pub(super) fn remove(&mut self, id: u64) -> Option<OwnedBridgeEntry<T>> => { let entry = self.entries.remove(&id)?; self.counts.dec(entry.owner); Some(entry) }; }
-  pub(super) fn attach_disposer(&mut self, id: u64, disposer: cordis_core::Disposable) -> Option<cordis_core::Disposable> {
-    if let Some(entry) = self.entries.get_mut(&id) {
-      entry.disposer = Some(disposer);
-      None
-    } else {
-      Some(disposer)
-    }
   }
 }
 pub(super) struct BridgeCleanupTarget<'a, S> {
@@ -181,12 +142,11 @@ pub(super) struct TaskAbortGuard<F: FnOnce()> {
   on_drop: Option<F>,
 }
 impl<F: FnOnce()> TaskAbortGuard<F> {
-  methods! { pub(super) fn new(abort_handle: tokio::task::AbortHandle, on_drop: F) -> Self => Self { abort_handle: Some(abort_handle), on_drop: Some(on_drop) }; }
-  #[cfg(feature = "bridge-http")]
-  pub(super) fn abort_now(&mut self) {
-    when!(let Some(abort) = self.abort_handle.take() => abort.abort());
+  methods! {
+    pub(super) fn new(abort_handle: tokio::task::AbortHandle, on_drop: F) -> Self => Self { abort_handle: Some(abort_handle), on_drop: Some(on_drop) };
+    #[cfg(feature = "bridge-http")] pub(super) fn abort_now(&mut self) => { when!(let Some(abort) = self.abort_handle.take() => abort.abort()); };
+    pub(super) fn disarm(&mut self) => { self.abort_handle = None; self.on_drop = None; };
   }
-  methods! { pub(super) fn disarm(&mut self) => { self.abort_handle = None; self.on_drop = None; }; }
 }
 impl<F: FnOnce()> Drop for TaskAbortGuard<F> {
   methods! { fn drop(&mut self) => { when!(let Some(abort) = self.abort_handle.take() => abort.abort()); when!(let Some(on_drop) = self.on_drop.take() => on_drop()); }; }

@@ -17,145 +17,88 @@ use std::{
   sync::{Arc, Mutex},
   time::Duration,
 };
-consts! { const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8; const DEFAULT_INBOUND_STREAM_TIMEOUT_MS: u64 = 30_000; const DEFAULT_RESERVED_ROUTE_PREFIXES: &[&str] = &["/hmr"]; }
-fn segments_match_prefix(path_segs: &[&str], prefix_segs: &[&str], case_insensitive: bool) -> bool {
-  bail_if!(prefix_segs.is_empty(), true);
-  bail_if!(path_segs.len() < prefix_segs.len(), false);
-  path_segs.iter().zip(prefix_segs).all(|(a, b)| if case_insensitive { a.eq_ignore_ascii_case(b) } else { a == b })
-}
-const MAX_OPTIONAL_ROUTE_PARAMS: usize = 4;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RouteSegKind<'a> {
-  Wildcard,
-  OptionalParam,
-  RequiredParam,
-  InlineDynamic(&'a str),
-  Literal(&'a str),
-}
-
-fn classify_route_segment(seg: &str) -> RouteSegKind<'_> {
-  if seg.starts_with('*') || seg == "{*}" || (seg.starts_with("{*") && seg.ends_with('}')) {
-    return RouteSegKind::Wildcard;
-  }
-  if seg.starts_with(':') {
-    return if seg.ends_with('?') { RouteSegKind::OptionalParam } else { RouteSegKind::RequiredParam };
-  }
-  if seg.starts_with('{') && seg.ends_with('}') && !seg[1..seg.len() - 1].contains(['{', '}']) {
-    return if seg.ends_with("?}") { RouteSegKind::OptionalParam } else { RouteSegKind::RequiredParam };
-  }
-  if seg.contains(':') || seg.contains('{') {
-    return RouteSegKind::InlineDynamic(seg);
-  }
-  RouteSegKind::Literal(seg)
-}
-
-fn inline_dynamic_matches_ascii_ci(pattern: &str, target: &str) -> bool {
-  let bytes = pattern.as_bytes();
-  let mut parts: Vec<Option<&[u8]>> = Vec::new();
-  let mut i = 0usize;
-  let mut lit_start = 0usize;
-  while i < bytes.len() {
-    if bytes[i] == b':' {
-      if i > lit_start {
-        parts.push(Some(&bytes[lit_start..i]));
-      }
-      parts.push(None);
-      // In cordis-server, `:param` consumes the remainder of the segment.
-      lit_start = bytes.len();
-      break;
-    }
-    if bytes[i] == b'{' {
-      if i > lit_start {
-        parts.push(Some(&bytes[lit_start..i]));
-      }
-      parts.push(None);
-      if let Some(close_rel) = bytes[i + 1..].iter().position(|&b| b == b'}') {
-        i = i + 1 + close_rel + 1;
-        lit_start = i;
-        continue;
-      }
-      lit_start = bytes.len();
-      break;
-    }
-    i += 1;
-  }
-  if lit_start < bytes.len() {
-    parts.push(Some(&bytes[lit_start..]));
-  }
-  fn match_parts(parts: &[Option<&[u8]>], target: &[u8]) -> bool {
-    let Some((first, rest)) = parts.split_first() else {
-      return target.is_empty();
-    };
-    match first {
-      Some(lit) => target.len() >= lit.len() && target[..lit.len()].eq_ignore_ascii_case(lit) && match_parts(rest, &target[lit.len()..]),
-      None => {
-        if rest.is_empty() {
-          return true;
+consts! { const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8; const DEFAULT_INBOUND_STREAM_TIMEOUT_MS: u64 = 30_000; const DEFAULT_RESERVED_ROUTE_PREFIXES: &[&str] = &["/hmr"]; const MAX_OPTIONAL_ROUTE_PARAMS: usize = 4; }
+def_enum! { #[derive(Clone, Copy, PartialEq, Eq)] enum RouteSegKind<'a> { Wildcard, OptionalParam, RequiredParam, InlineDynamic(&'a str), Literal(&'a str), } }
+methods! {
+  fn segments_match_prefix(path_segs: &[&str], prefix_segs: &[&str], case_insensitive: bool) -> bool => {
+    bail_if!(prefix_segs.is_empty(), true);
+    bail_if!(path_segs.len() < prefix_segs.len(), false);
+    path_segs.iter().zip(prefix_segs).all(|(a, b)| if case_insensitive { a.eq_ignore_ascii_case(b) } else { a == b })
+  };
+  fn classify_route_segment(seg: &str) -> RouteSegKind<'_> => {
+    bail_if!(seg.starts_with('*') || seg == "{*}" || (seg.starts_with("{*") && seg.ends_with('}')), RouteSegKind::Wildcard);
+    bail_if!(seg.starts_with(':'), if seg.ends_with('?') { RouteSegKind::OptionalParam } else { RouteSegKind::RequiredParam });
+    bail_if!(seg.starts_with('{') && seg.ends_with('}') && !seg[1..seg.len() - 1].contains(['{', '}']), if seg.ends_with("?}") { RouteSegKind::OptionalParam } else { RouteSegKind::RequiredParam });
+    bail_if!(seg.contains(':') || seg.contains('{'), RouteSegKind::InlineDynamic(seg));
+    RouteSegKind::Literal(seg)
+  };
+  fn inline_dynamic_matches_ascii_ci(pattern: &str, target: &str) -> bool => {
+    let (bytes, mut parts, mut i, mut lit_start) = (pattern.as_bytes(), Vec::new(), 0usize, 0usize);
+    while i < bytes.len() {
+      if bytes[i] == b':' || bytes[i] == b'{' {
+        when!(i > lit_start => parts.push(Some(&bytes[lit_start..i])));
+        parts.push(None);
+        if bytes[i] == b'{' && let Some(close_rel) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+          i += close_rel + 2;
+          lit_start = i;
+          continue;
         }
-        for skip in 0..=target.len() {
-          if match_parts(rest, &target[skip..]) {
-            return true;
-          }
-        }
-        false
+        lit_start = bytes.len();
+        break;
+      }
+      i += 1;
+    }
+    when!(lit_start < bytes.len() => parts.push(Some(&bytes[lit_start..])));
+    fn match_parts(parts: &[Option<&[u8]>], target: &[u8]) -> bool {
+      let_or!(Some((first, rest)) = parts.split_first() => return target.is_empty());
+      match first {
+        Some(lit) => target.len() >= lit.len() && target[..lit.len()].eq_ignore_ascii_case(lit) && match_parts(rest, &target[lit.len()..]),
+        None => rest.is_empty() || (0..=target.len()).any(|skip| match_parts(rest, &target[skip..])),
       }
     }
-  }
-  match_parts(&parts, target.as_bytes())
-}
-
-fn route_can_shadow_reserved_prefix(path_segs: &[&str], reserved_segs: &[&str]) -> bool {
-  bail_if!(reserved_segs.is_empty(), true);
-  let optional_count = path_segs.iter().filter(|&&seg| matches!(classify_route_segment(seg), RouteSegKind::OptionalParam)).count();
-  bail_if!(optional_count > MAX_OPTIONAL_ROUTE_PARAMS, true);
-  fn matches_from(path_segs: &[&str], reserved_segs: &[&str], p_idx: usize, r_idx: usize) -> bool {
-    bail_if!(r_idx >= reserved_segs.len(), true);
-    let_or!(Some(&seg) = path_segs.get(p_idx) => return false);
-    match classify_route_segment(seg) {
-      RouteSegKind::Wildcard => true,
-      RouteSegKind::OptionalParam => matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1) || matches_from(path_segs, reserved_segs, p_idx + 1, r_idx),
-      RouteSegKind::RequiredParam => matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1),
-      RouteSegKind::InlineDynamic(pat) => inline_dynamic_matches_ascii_ci(pat, reserved_segs[r_idx]) && matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1),
-      RouteSegKind::Literal(lit) => lit.eq_ignore_ascii_case(reserved_segs[r_idx]) && matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1),
+    match_parts(&parts, target.as_bytes())
+  };
+  fn route_can_shadow_reserved_prefix(path_segs: &[&str], reserved_segs: &[&str]) -> bool => {
+    bail_if!(reserved_segs.is_empty(), true);
+    bail_if!(path_segs.iter().filter(|&&seg| matches!(classify_route_segment(seg), RouteSegKind::OptionalParam)).count() > MAX_OPTIONAL_ROUTE_PARAMS, true);
+    fn matches_from(path_segs: &[&str], reserved_segs: &[&str], p_idx: usize, r_idx: usize) -> bool {
+      bail_if!(r_idx >= reserved_segs.len(), true);
+      let_or!(Some(&seg) = path_segs.get(p_idx) => return false);
+      match classify_route_segment(seg) {
+        RouteSegKind::Wildcard => true,
+        RouteSegKind::OptionalParam => matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1) || matches_from(path_segs, reserved_segs, p_idx + 1, r_idx),
+        RouteSegKind::RequiredParam => matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1),
+        RouteSegKind::InlineDynamic(pat) => inline_dynamic_matches_ascii_ci(pat, reserved_segs[r_idx]) && matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1),
+        RouteSegKind::Literal(lit) => lit.eq_ignore_ascii_case(reserved_segs[r_idx]) && matches_from(path_segs, reserved_segs, p_idx + 1, r_idx + 1),
+      }
     }
-  }
-  matches_from(path_segs, reserved_segs, 0, 0)
-}
-fn matches_any_prefix(prefixes: &[String], norm_segs: &[&str], matcher: impl Fn(&[&str], &[&str]) -> bool) -> bool {
-  let mut pfx_buf = Vec::new();
-  prefixes.iter().any(|pfx| {
-    let trimmed = pfx.trim();
-    bail_if!(trimmed.is_empty(), false);
-    pfx_buf.clear();
-    pfx_buf.extend(trimmed.split('/').filter(|s| !s.is_empty()));
-    matcher(norm_segs, &pfx_buf)
-  })
-}
-fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_prefixes: &[String]) -> Result<String, String> {
-  bail_if!(!path.starts_with('/') || path.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#')), Err(format!("access denied: invalid plugin route path {path:?}")));
-  if path
-    .as_bytes()
-    .windows(3)
-    .any(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"2e") || w[1..].eq_ignore_ascii_case(b"2f") || w[1..].eq_ignore_ascii_case(b"5c") || w[1..].eq_ignore_ascii_case(b"00")))
-  {
-    return Err(format!("access denied: route path {path:?} cannot contain percent-encoded traversal or control bytes"));
-  }
-  for seg in path.split('/') {
-    bail_if!(seg == "." || seg == "..", Err(format!("access denied: route path {path:?} cannot contain path traversal segments")));
-  }
-  let canonical = cordis_server::RoutePath::new(path).as_str().to_owned();
-  let mut norm_segs = Vec::new();
-  for seg in canonical.split('/') {
-    bail_if!(seg == "." || seg == "..", Err(format!("access denied: route path {path:?} cannot contain path traversal segments")));
-    when!(!seg.is_empty() => norm_segs.push(seg));
-  }
-  bail_if!(matches_any_prefix(reserved_prefixes, &norm_segs, route_can_shadow_reserved_prefix), Err(format!("access denied: route path {path:?} targets or shadows a reserved host prefix")));
-  bail_if!(
-    !allowed_prefixes.is_empty() && !matches_any_prefix(allowed_prefixes, &norm_segs, |n, p| segments_match_prefix(n, p, false)),
-    Err(format!("access denied: route path {path:?} is outside allowed route prefixes"))
-  );
-  Ok(canonical)
+    matches_from(path_segs, reserved_segs, 0, 0)
+  };
+  fn matches_any_prefix(prefixes: &[String], norm_segs: &[&str], matcher: impl Fn(&[&str], &[&str]) -> bool) -> bool => {
+    let mut pfx_buf = Vec::new();
+    prefixes.iter().any(|pfx| {
+      let trimmed = pfx.trim();
+      bail_if!(trimmed.is_empty(), false);
+      pfx_buf.clear();
+      pfx_buf.extend(trimmed.split('/').filter(|s| !s.is_empty()));
+      matcher(norm_segs, &pfx_buf)
+    })
+  };
+  fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_prefixes: &[String]) -> Result<String, String> => {
+    bail_if!(!path.starts_with('/') || path.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#')), Err(format!("access denied: invalid plugin route path {path:?}")));
+    bail_if!(path.as_bytes().windows(3).any(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"2e") || w[1..].eq_ignore_ascii_case(b"2f") || w[1..].eq_ignore_ascii_case(b"5c") || w[1..].eq_ignore_ascii_case(b"00"))), Err(format!("access denied: route path {path:?} cannot contain percent-encoded traversal or control bytes")));
+    let trav_err = || format!("access denied: route path {path:?} cannot contain path traversal segments");
+    bail_if!(path.split('/').any(|s| s == "." || s == ".."), Err(trav_err()));
+    let canonical = cordis_server::RoutePath::new(path).as_str().to_owned();
+    let mut norm_segs = Vec::new();
+    for seg in canonical.split('/') {
+      bail_if!(seg == "." || seg == "..", Err(trav_err()));
+      when!(!seg.is_empty() => norm_segs.push(seg));
+    }
+    bail_if!(matches_any_prefix(reserved_prefixes, &norm_segs, route_can_shadow_reserved_prefix), Err(format!("access denied: route path {path:?} targets or shadows a reserved host prefix")));
+    bail_if!(!allowed_prefixes.is_empty() && !matches_any_prefix(allowed_prefixes, &norm_segs, |n, p| segments_match_prefix(n, p, false)), Err(format!("access denied: route path {path:?} is outside allowed route prefixes")));
+    Ok(canonical)
+  };
 }
 #[derive(Clone)]
 pub struct WasmHttpBridge {
@@ -164,19 +107,11 @@ pub struct WasmHttpBridge {
   trust_forwarded_proto: bool,
 }
 impl WasmHttpBridge {
-  pub fn new(server: Server) -> Self {
-    Self {
-      server,
-      #[cfg(feature = "wasi-http")]
-      trust_forwarded_proto: false,
-    }
+  methods! {
+    pub fn new(server: Server) -> Self => Self { server, #[cfg(feature = "wasi-http")] trust_forwarded_proto: false };
+    #[cfg(feature = "wasi-http")] pub fn with_trust_forwarded_proto(mut self, trust: bool) -> Self => { self.trust_forwarded_proto = trust; self };
+    pub fn server(&self) -> &Server => &self.server;
   }
-  #[cfg(feature = "wasi-http")]
-  pub fn with_trust_forwarded_proto(mut self, trust: bool) -> Self {
-    self.trust_forwarded_proto = trust;
-    self
-  }
-  methods! { pub fn server(&self) -> &Server => &self.server; }
   #[cfg(feature = "wasi-http")]
   pub fn mount_wasi_http_route(&self, ctx: &Context, method: &str, path: impl Into<String>, handle: WasmPluginHandle, max_body_bytes: usize) -> Result<Arc<HttpRoute>, ServerError> {
     let trust_forwarded_proto = self.trust_forwarded_proto;
@@ -207,6 +142,15 @@ pub async fn handle_wasi_http_server_request(handle: &WasmPluginHandle, req: &co
   handle_wasi_http_server_request_inner(handle, req, res, max_body_bytes, false).await
 }
 #[cfg(feature = "wasi-http")]
+fn build_wasi_trailers(entries: Vec<(String, Vec<u8>)>) -> cordis_server::Headers {
+  let mut hdrs = cordis_server::Headers::new();
+  for (k, v) in entries {
+    when!(crate::wire::services::http::is_forbidden_http_trailer(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) => continue);
+    when!(let Ok(v_str) = String::from_utf8(v) => hdrs.append(k, v_str));
+  }
+  hdrs
+}
+#[cfg(feature = "wasi-http")]
 async fn handle_wasi_http_server_request_inner(
   handle: &WasmPluginHandle, req: &cordis_server::Request, res: &cordis_server::Response, max_body_bytes: usize, trust_forwarded_proto: bool,
 ) -> Result<(), ServerError> {
@@ -219,14 +163,12 @@ async fn handle_wasi_http_server_request_inner(
       cordis_http::HttpError::config_error(err.to_string())
     })
   }));
-  let (scheme, authority) = (resolve_wasi_incoming_scheme(req, trust_forwarded_proto), req.header_first("host").map(str::to_owned));
-  let headers: Vec<(String, Vec<u8>)> = req.headers().iter().map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec())).collect();
   let incoming = crate::WasiHttpStreamingIncomingRequest {
     method: req.method().to_owned(),
-    scheme,
-    authority,
+    scheme: resolve_wasi_incoming_scheme(req, trust_forwarded_proto),
+    authority: req.header_first("host").map(str::to_owned),
     path_with_query: Some(req.url().to_owned()),
-    headers,
+    headers: req.headers().iter().map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec())).collect(),
     body,
     trailers: None,
     max_body_bytes,
@@ -234,61 +176,37 @@ async fn handle_wasi_http_server_request_inner(
   };
   let resp = match handle.handle_wasi_http_request_streaming(incoming).await {
     Ok(resp) => resp,
-    Err(err) if err.is_payload_too_large() || inbound_server_overflow.load(Ordering::Acquire) => {
-      return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
-    }
+    Err(err) if err.is_payload_too_large() || inbound_server_overflow.load(Ordering::Acquire) => return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into()),
     Err(_) => return Err(HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into()),
   };
   let mut trailers_rx = resp.take_trailers_receiver();
   res.status(resp.status);
   for (k, v) in resp.headers {
-    if crate::wire::services::http::is_forbidden_http_header(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) {
-      continue;
-    }
+    when!(crate::wire::services::http::is_forbidden_http_header(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) => continue);
     when!(let Ok(v_str) = String::from_utf8(v) => res.append_header(k, v_str));
   }
+  let map_body = |b: cordis_http::BoxByteStream| -> BoxByteStream { Box::pin(b.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))) };
   match trailers_rx.try_recv() {
-    Ok(Ok(None)) => {
-      res.stream(Box::pin(resp.body.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))));
+    Ok(Ok(None)) | Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+      res.stream(map_body(resp.body));
     }
     Ok(Ok(Some(entries))) => {
-      let trailers_slot = cordis_server::ResponseTrailers::new();
-      let mut hdrs = cordis_server::Headers::new();
-      for (k, v) in entries {
-        if crate::wire::services::http::is_forbidden_http_trailer(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) {
-          continue;
-        }
-        when!(let Ok(v_str) = String::from_utf8(v) => hdrs.append(k, v_str));
-      }
-      trailers_slot.set(hdrs);
-      res.stream_with_trailers(Box::pin(resp.body.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))), trailers_slot);
-    }
-    Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-      res.stream(Box::pin(resp.body.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))));
+      let slot = cordis_server::ResponseTrailers::new();
+      slot.set(build_wasi_trailers(entries));
+      res.stream_with_trailers(map_body(resp.body), slot);
     }
     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-      let trailers_slot = cordis_server::ResponseTrailers::new();
-      let slot_for_stream = trailers_slot.clone();
-      let wrapped = Box::pin(stream::unfold((resp.body, Some(trailers_rx), slot_for_stream), |(mut body, mut rx, slot)| async move {
-        if let Some(item) = body.next().await {
-          return Some((item.map_err(|e| ServerError::internal(e.to_string())), (body, rx, slot)));
-        }
+      let slot = cordis_server::ResponseTrailers::new();
+      let wrapped = Box::pin(stream::unfold((resp.body, Some(trailers_rx), slot.clone()), |(mut body, mut rx, slot)| async move {
+        when!(let Some(item) = body.next().await => return Some((item.map_err(|e| ServerError::internal(e.to_string())), (body, rx, slot))));
         if let Some(rx) = rx.take()
           && let Ok(Ok(Some(entries))) = rx.await
         {
-          let mut hdrs = cordis_server::Headers::new();
-          for (k, v) in entries {
-            if crate::wire::services::http::is_forbidden_http_trailer(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v)
-            {
-              continue;
-            }
-            when!(let Ok(v_str) = String::from_utf8(v) => hdrs.append(k, v_str));
-          }
-          slot.set(hdrs);
+          slot.set(build_wasi_trailers(entries));
         }
         None
       }));
-      res.stream_with_trailers(wrapped, trailers_slot);
+      res.stream_with_trailers(wrapped, slot);
     }
   }
   Ok(())
@@ -305,50 +223,61 @@ def_struct! {
     method: String, path: String, event_name: String, mode: RouteMode, owner_id: Option<u64>, max_payload_bytes: usize, max_inbound_stream_bytes: usize, max_open_http_streams: usize,
     ctx: Option<Context>, handle_slot: Option<WasmPluginHandleSlot>,
   }
-}
-struct RouteRecord {
-  spec: RouteMountSpec,
-  live_route: Option<Arc<HttpRoute>>,
-}
-methods! { fn is_stale_ctx(ctx: Option<&Context>) -> bool => ctx.is_some_and(|c| matches!(c.fiber().state(), FiberState::Disposed | FiberState::Unloading | FiberState::Failed)); }
-def_struct! { struct InboundRequestStreamState { stream: Option<BoxByteStream>, pending: Vec<u8>, pending_offset: usize, bytes_read: usize, max_bytes: usize, closed: bool, } }
-def_struct! { struct InboundRequestStreamHandle { deadline: tokio::time::Instant, timeout_ms: u64, overflowed: AtomicBool, state: tokio::sync::Mutex<InboundRequestStreamState>, } }
-fn close_inbound_stream(registry: &Arc<Mutex<RegistryInner>>, id: u64) {
-  when!(let Some(entry) = lock(registry).inbound_streams.remove(id) => drop(entry.into_value_and_detach()));
-}
-fn close_inbound_state(mut state: tokio::sync::MutexGuard<'_, InboundRequestStreamState>, registry: &Arc<Mutex<RegistryInner>>, id: u64) {
-  state.closed = true;
-  state.stream = None;
-  state.pending.clear();
-  state.pending_offset = 0;
-  drop(state);
-  close_inbound_stream(registry, id);
-}
-struct InboundRequestGuard {
-  registry: Arc<Mutex<RegistryInner>>,
-  stream_id: u64,
-}
-impl Drop for InboundRequestGuard {
-  fn drop(&mut self) {
-    close_inbound_stream(&self.registry, self.stream_id);
-  }
-}
-def_struct! {
+  struct RouteRecord { spec: RouteMountSpec, live_route: Option<Arc<HttpRoute>>, }
+  struct InboundRequestStreamState { stream: Option<BoxByteStream>, pending: Vec<u8>, pending_offset: usize, bytes_read: usize, max_bytes: usize, closed: bool, }
+  struct InboundRequestStreamHandle { deadline: tokio::time::Instant, timeout_ms: u64, overflowed: AtomicBool, state: tokio::sync::Mutex<InboundRequestStreamState>, }
+  struct InboundRequestGuard { registry: Arc<Mutex<RegistryInner>>, stream_id: u64, }
   struct InboundStreamState {
     handle: WasmPluginHandle, stream_id: u64, pending_initial: Option<Vec<u8>>, max_payload_bytes: usize, terminated: bool, guest_eof: bool, _inbound_guard: Option<InboundRequestGuard>,
   }
+  #[derive(Clone, PartialEq, Eq, Hash)] struct RouteDedupKey { owner_id: Option<u64>, method: String, path: String, event_name: String, mode: RouteMode, }
+  struct RegistryInner {
+    bridge: Option<(u64, WasmHttpBridge)>, routes: super::super::OwnedBridgeTable<RouteRecord>, route_dedup: HashMap<RouteDedupKey, u64>,
+    inbound_streams: super::super::OwnedBridgeTable<Arc<InboundRequestStreamHandle>>, max_global_routes: usize, max_inbound_stream_bytes: usize, reserved_prefixes: Vec<String>,
+    allowed_prefixes: Vec<String>,
+  }
+  struct RouteDispatchTarget<'a> {
+    handle: WasmPluginHandle, res: &'a cordis_server::Response, event_name: &'a str, outbound_streaming: bool, max_payload_bytes: usize, guard: Option<InboundRequestGuard>,
+  }
+  #[derive(Clone)] pub struct ServerRouteRegistry { inner: Arc<Mutex<RegistryInner>>, next_id: Arc<AtomicU64>, }
+}
+impl Drop for InboundRequestGuard {
+  methods! { fn drop(&mut self) => close_inbound_stream(&self.registry, self.stream_id); }
 }
 impl Drop for InboundStreamState {
-  fn drop(&mut self) {
-    if !self.guest_eof
-      && let Ok(rt) = tokio::runtime::Handle::try_current()
-    {
-      let (handle, stream_id) = (self.handle.clone(), self.stream_id);
-      rt.spawn(async move {
-        let _ = handle.call_service_typed::<HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse>(SERVICE_SERVER, "stream_close", &HttpStreamRouteCloseRequest { stream_id }).await;
-      });
-    }
+  methods! {
+    fn drop(&mut self) => {
+      if !self.guest_eof && let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let (handle, stream_id) = (self.handle.clone(), self.stream_id);
+        rt.spawn(async move {
+          let _ = handle.call_service_typed::<HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse>(SERVICE_SERVER, "stream_close", &HttpStreamRouteCloseRequest { stream_id }).await;
+        });
+      }
+    };
   }
+}
+methods! {
+  fn is_stale_ctx(ctx: Option<&Context>) -> bool => ctx.is_some_and(|c| matches!(c.fiber().state(), FiberState::Disposed | FiberState::Unloading | FiberState::Failed));
+  fn close_inbound_stream(registry: &Arc<Mutex<RegistryInner>>, id: u64) => { let entry = lock(registry).inbound_streams.remove(id); when!(let Some(entry) = entry => drop(entry.into_value_and_detach())); };
+  fn close_inbound_state(state: tokio::sync::MutexGuard<'_, InboundRequestStreamState>, registry: &Arc<Mutex<RegistryInner>>, id: u64) => {
+    let mut state = state;
+    state.closed = true;
+    state.stream = None;
+    state.pending.clear();
+    state.pending_offset = 0;
+    drop(state);
+    close_inbound_stream(registry, id);
+  };
+  fn apply_response_head(res: &cordis_server::Response, status: u16, status_text: String, headers: Vec<(String, String)>) -> Result<(), ServerError> => {
+    let status = crate::wire::services::http::validate_http_status(status).map_err(ServerError::internal)?;
+    crate::wire::services::http::validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes()))).map_err(ServerError::internal)?;
+    res.status(status);
+    when!(!status_text.is_empty() => res.set_status_text(status_text));
+    for (k, v) in headers { res.append_header(k, v); }
+    Ok(())
+  };
+  fn dispose_live_route(rec: RouteRecord) => when!(let Some(live) = rec.live_route => live.dispose());
+  fn route_dedup_key(owner_id: Option<u64>, spec: &RouteMountSpec) -> RouteDedupKey => RouteDedupKey { owner_id, method: spec.method.clone(), path: spec.path.clone(), event_name: spec.event_name.clone(), mode: spec.mode };
 }
 fn build_streaming_body(handle: WasmPluginHandle, stream_id: u64, initial_chunk: Vec<u8>, max_payload_bytes: usize, inbound_guard: Option<InboundRequestGuard>) -> BoxByteStream {
   let state = InboundStreamState {
@@ -397,62 +326,24 @@ fn build_streaming_body(handle: WasmPluginHandle, stream_id: u64, initial_chunk:
     }
   }))
 }
-fn apply_response_head(res: &cordis_server::Response, status: u16, status_text: String, headers: Vec<(String, String)>) -> Result<(), ServerError> {
-  let status = crate::wire::services::http::validate_http_status(status).map_err(ServerError::internal)?;
-  crate::wire::services::http::validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes()))).map_err(ServerError::internal)?;
-  res.status(status);
-  when!(!status_text.is_empty() => res.set_status_text(status_text));
-  for (k, v) in headers {
-    res.append_header(k, v);
-  }
-  Ok(())
-}
-fn dispose_live_route(rec: RouteRecord) {
-  when!(let Some(live) = rec.live_route => live.dispose());
-}
-def_struct! { #[derive(Clone, PartialEq, Eq, Hash)] struct RouteDedupKey { owner_id: Option<u64>, method: String, path: String, event_name: String, mode: RouteMode, } }
-fn route_dedup_key(owner_id: Option<u64>, spec: &RouteMountSpec) -> RouteDedupKey {
-  RouteDedupKey { owner_id, method: spec.method.clone(), path: spec.path.clone(), event_name: spec.event_name.clone(), mode: spec.mode }
-}
-def_struct! {
-  struct RegistryInner {
-    bridge: Option<(u64, WasmHttpBridge)>, routes: super::super::OwnedBridgeTable<RouteRecord>, route_dedup: HashMap<RouteDedupKey, u64>,
-    inbound_streams: super::super::OwnedBridgeTable<Arc<InboundRequestStreamHandle>>, max_global_routes: usize, max_inbound_stream_bytes: usize, reserved_prefixes: Vec<String>,
-    allowed_prefixes: Vec<String>,
-  }
-}
-impl Default for RegistryInner {
-  fn default() -> Self {
-    Self {
-      bridge: None,
-      routes: super::super::OwnedBridgeTable::default(),
-      route_dedup: HashMap::new(),
-      inbound_streams: super::super::OwnedBridgeTable::default(),
-      max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
-      max_inbound_stream_bytes: DEFAULT_MAX_INBOUND_STREAM_BYTES,
-      reserved_prefixes: DEFAULT_RESERVED_ROUTE_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
-      allowed_prefixes: Vec::new(),
-    }
-  }
-}
+impl_default!(RegistryInner => Self {
+  bridge: None, routes: super::super::OwnedBridgeTable::default(), route_dedup: HashMap::new(), inbound_streams: super::super::OwnedBridgeTable::default(),
+  max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES, max_inbound_stream_bytes: DEFAULT_MAX_INBOUND_STREAM_BYTES,
+  reserved_prefixes: DEFAULT_RESERVED_ROUTE_PREFIXES.iter().map(|s| (*s).to_owned()).collect(), allowed_prefixes: Vec::new(),
+});
 impl RegistryInner {
-  fn insert_route(&mut self, id: u64, owner: Option<u64>, rec: RouteRecord) {
-    self.route_dedup.entry(route_dedup_key(owner, &rec.spec)).or_insert(id);
-    self.routes.insert(id, owner, rec);
-  }
-  fn remove_route(&mut self, id: u64) -> Option<super::super::OwnedBridgeEntry<RouteRecord>> {
-    let entry = self.routes.remove(id)?;
-    let key = route_dedup_key(entry.owner, &entry.value.spec);
-    when!(self.route_dedup.get(&key) == Some(&id) => self.route_dedup.remove(&key));
-    Some(entry)
-  }
-  fn get_owned_inbound_stream(&self, id: u64, caller: &WasmRpcCallerContext) -> Result<Arc<InboundRequestStreamHandle>, String> {
-    self.inbound_streams.get_owned(id, caller, "HTTP request body stream")
-  }
-}
-def_struct! {
-  struct RouteDispatchTarget<'a> {
-    handle: WasmPluginHandle, res: &'a cordis_server::Response, event_name: &'a str, outbound_streaming: bool, max_payload_bytes: usize, guard: Option<InboundRequestGuard>,
+  methods! {
+    fn insert_route(&mut self, id: u64, owner: Option<u64>, rec: RouteRecord) => {
+      self.route_dedup.entry(route_dedup_key(owner, &rec.spec)).or_insert(id);
+      self.routes.insert(id, owner, rec);
+    };
+    fn remove_route(&mut self, id: u64) -> Option<super::super::OwnedBridgeEntry<RouteRecord>> => {
+      let entry = self.routes.remove(id)?;
+      let key = route_dedup_key(entry.owner, &entry.value.spec);
+      when!(self.route_dedup.get(&key) == Some(&id) => self.route_dedup.remove(&key));
+      Some(entry)
+    };
+    fn get_owned_inbound_stream(&self, id: u64, caller: &WasmRpcCallerContext) -> Result<Arc<InboundRequestStreamHandle>, String> => self.inbound_streams.get_owned(id, caller, "HTTP request body stream");
   }
 }
 async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(mut target: RouteDispatchTarget<'_>, envelope: &Req, map_err: impl Fn(crate::WasmHostError) -> ServerError) -> Result<(), ServerError> {
@@ -475,27 +366,18 @@ async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(mut target: Route
   }
   Ok(())
 }
-#[derive(Clone)]
-pub struct ServerRouteRegistry {
-  inner: Arc<Mutex<RegistryInner>>,
-  next_id: Arc<AtomicU64>,
-}
 impl_default!(ServerRouteRegistry => Self::new());
 impl ServerRouteRegistry {
-  methods! { pub fn new() -> Self => Self { inner: Arc::default(), next_id: Arc::new(AtomicU64::new(1)) }; }
-  methods! { pub fn with_max_global_routes(self, max: usize) -> Self => { lock(&self.inner).max_global_routes = max; self }; }
-  methods! { pub fn with_max_inbound_stream_bytes(self, max: usize) -> Self => { lock(&self.inner).max_inbound_stream_bytes = max; self }; }
-  pub fn with_allowed_route_prefixes(self, prefixes: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    lock(&self.inner).allowed_prefixes = prefixes.into_iter().map(Into::into).collect();
-    self
-  }
-  pub fn with_reserved_route_prefixes(self, prefixes: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    lock(&self.inner).reserved_prefixes = prefixes.into_iter().map(Into::into).collect();
-    self
-  }
   methods! {
+    pub fn new() -> Self => Self { inner: Arc::default(), next_id: Arc::new(AtomicU64::new(1)) };
+    pub fn with_max_global_routes(self, max: usize) -> Self => { lock(&self.inner).max_global_routes = max; self };
+    pub fn with_max_inbound_stream_bytes(self, max: usize) -> Self => { lock(&self.inner).max_inbound_stream_bytes = max; self };
+    pub fn with_allowed_route_prefixes(self, prefixes: impl IntoIterator<Item = impl Into<String>>) -> Self => { lock(&self.inner).allowed_prefixes = prefixes.into_iter().map(Into::into).collect(); self };
+    pub fn with_reserved_route_prefixes(self, prefixes: impl IntoIterator<Item = impl Into<String>>) -> Self => { lock(&self.inner).reserved_prefixes = prefixes.into_iter().map(Into::into).collect(); self };
     pub fn route_count(&self) -> usize => lock(&self.inner).routes.len();
     pub fn active_inbound_stream_count(&self) -> usize => lock(&self.inner).inbound_streams.len();
+    pub fn detach_http_bridge(&self) => { self.detach_bridge_inner(None); };
+    pub fn detach_http_bridge_if(&self, id: u64) -> bool => self.detach_bridge_inner(Some(id));
   }
   fn mount_route(registry: &Arc<Mutex<RegistryInner>>, next_id: &Arc<AtomicU64>, bridge: &WasmHttpBridge, spec: &RouteMountSpec) -> Result<Option<Arc<HttpRoute>>, String> {
     let_or!((Some(ctx), Some(slot)) = (spec.ctx.as_ref(), spec.handle_slot.clone()) => return Ok(None));
@@ -586,7 +468,8 @@ impl ServerRouteRegistry {
     when!(let Some(d) = displaced => d.dispose());
   }
   fn prune_stale_route(&self, route_id: u64) {
-    when!(let Some(entry) = lock(&self.inner).remove_route(route_id) => dispose_live_route(entry.into_value_and_detach()));
+    let entry = lock(&self.inner).remove_route(route_id);
+    when!(let Some(entry) = entry => dispose_live_route(entry.into_value_and_detach()));
   }
   pub fn attach_http_bridge(&self, bridge: WasmHttpBridge) -> Result<u64, String> {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -633,10 +516,6 @@ impl ServerRouteRegistry {
     }
     hit
   }
-  pub fn detach_http_bridge(&self) {
-    self.detach_bridge_inner(None);
-  }
-  methods! { pub fn detach_http_bridge_if(&self, id: u64) -> bool => self.detach_bridge_inner(Some(id)); }
 }
 pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
   WasmRpcService::new_with_context(SERVICE_SERVER, move |caller, method, payload| {
@@ -691,7 +570,8 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
               Ok(Some(live)) => registry.install_live_route(bridge_id, id, live),
               Ok(None) => {}
               Err(err) => {
-                when!(let Some(entry) = lock(&registry.inner).remove_route(id) => dispose_live_route(entry.into_value_without_detach()));
+                let entry = lock(&registry.inner).remove_route(id);
+                when!(let Some(entry) = entry => dispose_live_route(entry.into_value_without_detach()));
                 return Err(err);
               }
             }

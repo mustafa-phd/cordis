@@ -247,14 +247,10 @@ impl BindingChain {
     BindingChainIds { ids, len }
   }
   pub(super) fn same_ids(&self, other: &Self) -> bool {
-    self.terminal.id == other.terminal.id
-      && self.intermediate_len == other.intermediate_len
-      && self.intermediates[..self.intermediate_len].iter().zip(&other.intermediates[..other.intermediate_len]).all(|(a, b)| a.as_ref().map(|x| x.id) == b.as_ref().map(|x| x.id))
+    self.ids() == other.ids()
   }
   pub(super) fn remove_dependent(&self, fiber_id: u64) {
-    for b in self.iter() {
-      b.remove_dependent(fiber_id);
-    }
+    self.iter().for_each(|b| b.remove_dependent(fiber_id));
   }
 }
 
@@ -570,23 +566,13 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
-    if let Some((si, tid, realm)) = self.fast_typed_slot::<S>(ctx)
-      && let Some(e) = self.by_type[si & (SVC_SHARDS - 1)].load().get(&(tid, realm))
-      && provider_visible_to(e.provider_is_root, &e.provider, ctx)
-      && let Ok(service) = Arc::clone(&e.value).downcast::<S>()
-      && (!S::HAS_CHECK || e.check.is_none() || service.check(ctx))
-    {
-      return Ok(Scoped { service, use_site: ctx.clone(), caller: None });
-    }
     self
-      .checked_resolve_typed_slow::<S, _>(ctx, |v, _| Arc::clone(v).downcast::<S>().ok().map(|service| Scoped { service, use_site: ctx.clone(), caller: None }))?
+      .checked_resolve_typed::<S, _>(ctx, |v, _| Arc::clone(v).downcast::<S>().ok().map(|service| Scoped { service, use_site: ctx.clone(), caller: None }))?
       .ok_or_else(|| CoreError::TypeMismatch { service: S::NAME.to_owned(), expected: type_name::<S>().to_owned() })
   }
   fn resolve<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> {
     self
-      .resolve_slot_hashed(ctx, name, hash_str_const(name), typed, |val, chk| {
-        Self::check_and_apply::<T, _>(ctx, name, val, chk, |v, _| Arc::clone(v).downcast::<T>().ok().map(|service| Scoped { service, use_site: ctx.clone(), caller: None }))
-      })?
+      .checked_resolve::<T, _>(ctx, name, typed, |v, _| Arc::clone(v).downcast::<T>().ok().map(|service| Scoped { service, use_site: ctx.clone(), caller: None }))?
       .ok_or_else(|| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })
   }
   #[inline]
@@ -793,119 +779,111 @@ impl ServiceRegistryInner {
     }
     out
   }
+  fn walk_alias_hops<T>(&self, mut cur: (Arc<str>, u64, RealmId), mut step: impl FnMut(usize, &str, &SlotEntry) -> std::ops::ControlFlow<T>) -> Result<T, (Arc<str>, bool)> {
+    for hop in 1..=MAX_ALIAS_HOPS {
+      let guard = self.by_name[self.shard_idx(cur.1, cur.2)].load();
+      let Some(e) = guard.get(&cur.0, cur.2) else { return Err((cur.0, false)) };
+      if let std::ops::ControlFlow::Break(out) = step(hop, &cur.0, e) {
+        return Ok(out);
+      }
+      let Some(next) = e.data.alias_target() else { return Err((cur.0, false)) };
+      cur = next;
+    }
+    Err((cur.0, true))
+  }
   fn check_alias_cycle(&self, alias_name: &str, alias_realm: RealmId, target_name: &str, target_hash: u64, target_realm: RealmId, component: Option<String>) -> Result<(), CoreError> {
     if alias_name == target_name && alias_realm == target_realm {
       return Err(CoreError::CircularDependency { component, cycle: vec![alias_name.to_owned(), target_name.to_owned()] });
     }
     let mut path: Vec<(Arc<str>, RealmId)> = vec![(Arc::from(alias_name), alias_realm), (Arc::from(target_name), target_realm)];
-    let (mut cur_name, mut cur_hash, mut cur_realm): (Arc<str>, u64, RealmId) = (Arc::from(target_name), target_hash, target_realm);
-    for _ in 1..=MAX_ALIAS_HOPS {
-      let Some((next_name, next_hash, next_realm)) = self.by_name[self.shard_idx(cur_hash, cur_realm)].load().get(&cur_name, cur_realm).and_then(|e| e.data.alias_target()) else {
-        return Ok(());
-      };
-      let hit_cycle = path.iter().any(|(n, r)| n.as_ref() == next_name.as_ref() && *r == next_realm);
-      path.push((Arc::clone(&next_name), next_realm));
-      if hit_cycle {
-        break;
-      }
-      (cur_name, cur_hash, cur_realm) = (next_name, next_hash, next_realm);
+    let res = self.walk_alias_hops((Arc::from(target_name), target_hash, target_realm), |_, _, e| {
+      let Some((next_name, _, next_realm)) = e.data.alias_target() else { return std::ops::ControlFlow::Break(Ok(())) };
+      let hit = path.iter().any(|(n, r)| n.as_ref() == next_name.as_ref() && *r == next_realm);
+      path.push((next_name, next_realm));
+      if hit { std::ops::ControlFlow::Break(Err(())) } else { std::ops::ControlFlow::Continue(()) }
+    });
+    match res {
+      Ok(Ok(())) | Err((_, false)) => Ok(()),
+      Ok(Err(())) | Err((_, true)) => Err(CoreError::CircularDependency { component, cycle: path.into_iter().map(|(n, _)| n.as_ref().to_owned()).collect() }),
     }
-    Err(CoreError::CircularDependency { component, cycle: path.into_iter().map(|(n, _)| n.as_ref().to_owned()).collect() })
   }
   fn resolve_alias_chain(
     &self, first_binding: &Arc<ServiceBinding>, first_check: Option<ValueCheckFn>, target: &Arc<str>, target_hash: u64, target_realm: RealmId, is_visible: impl Fn(&SlotEntry) -> bool,
   ) -> Result<(BindingChain, SlotData, HopChecks), Option<Vec<String>>> {
-    let mut visited_ids = [0u64; MAX_ALIAS_HOPS + 1];
-    visited_ids[0] = first_binding.id;
-    let mut intermediates = [const { None }; MAX_ALIAS_HOPS];
-    intermediates[0] = Some(Arc::clone(first_binding));
-    let (mut intermediate_len, mut checks, mut check_len) = (1usize, [None; MAX_ALIAS_HOPS + 1], 0usize);
+    let (mut visited_ids, mut intermediates, mut intermediate_len, mut checks, mut check_len) =
+      ([0u64; MAX_ALIAS_HOPS + 1], [const { None }; MAX_ALIAS_HOPS], 1usize, [None; MAX_ALIAS_HOPS + 1], 0usize);
+    (visited_ids[0], intermediates[0]) = (first_binding.id, Some(Arc::clone(first_binding)));
     if let Some(c) = first_check {
-      checks[0] = Some(c);
-      check_len = 1;
+      (checks[0], check_len) = (Some(c), 1);
     }
-    let (mut cur_name, mut cur_hash, mut cur_realm) = (Arc::clone(target), target_hash, target_realm);
-    for hop in 1..=MAX_ALIAS_HOPS {
-      let found = {
-        let guard = self.by_name[self.shard_idx(cur_hash, cur_realm)].load();
-        guard.get(&cur_name, cur_realm).and_then(|e| is_visible(e).then(|| (Arc::clone(&e.binding), e.data.clone(), e.check)))
-      };
-      let Some((b, data, chk)) = found else { return Err(None) };
-      if visited_ids[..hop].contains(&b.id) {
-        return Err(Some(vec![first_binding.name.as_ref().to_owned(), cur_name.as_ref().to_owned()]));
+    match self.walk_alias_hops((Arc::clone(target), target_hash, target_realm), |hop, cur_name, e| {
+      if !is_visible(e) {
+        return std::ops::ControlFlow::Break(Err(None));
       }
-      visited_ids[hop] = b.id;
-      if let Some(c) = chk {
+      if visited_ids[..hop].contains(&e.binding.id) {
+        return std::ops::ControlFlow::Break(Err(Some(vec![first_binding.name.as_ref().to_owned(), cur_name.to_owned()])));
+      }
+      visited_ids[hop] = e.binding.id;
+      if let Some(c) = e.check {
         checks[check_len] = Some(c);
         check_len += 1;
       }
-      match data {
-        SlotData::Eager(_) | SlotData::Lazy(_) => return Ok((BindingChain { terminal: b, intermediates, intermediate_len }, data, (checks, check_len))),
-        SlotData::Alias { target: next_t, target_hash: next_h, target_realm: next_r } => {
-          if intermediate_len < MAX_ALIAS_HOPS {
-            intermediates[intermediate_len] = Some(b);
-            intermediate_len += 1;
-          }
-          (cur_name, cur_hash, cur_realm) = (next_t, next_h, next_r);
+      if matches!(e.data, SlotData::Alias { .. }) {
+        if intermediate_len < MAX_ALIAS_HOPS {
+          intermediates[intermediate_len] = Some(Arc::clone(&e.binding));
+          intermediate_len += 1;
         }
+        std::ops::ControlFlow::Continue(())
+      } else {
+        std::ops::ControlFlow::Break(Ok((BindingChain { terminal: Arc::clone(&e.binding), intermediates: intermediates.clone(), intermediate_len }, e.data.clone(), (checks, check_len))))
       }
+    }) {
+      Ok(res) => res,
+      Err((_, false)) => Err(None),
+      Err((cur, true)) => Err(Some(vec![first_binding.name.as_ref().to_owned(), cur.as_ref().to_owned()])),
     }
-    Err(Some(vec![first_binding.name.as_ref().to_owned(), cur_name.as_ref().to_owned()]))
   }
   fn resolve_eager_ready_for_mirror(&self, alias: &AliasLink) -> Option<MirrorTarget> {
     if !alias.provider_is_root && !alias.provider.is_ready() {
       return None;
     }
     let tid = alias.typed_key?;
-    let (mut cur_name, mut cur_hash, mut cur_realm) =
-      self.by_name[self.shard_idx(alias.name_hash, alias.realm)].load().get(&alias.name, alias.realm).filter(|e| e.binding.id == alias.binding_id).and_then(|e| e.data.alias_target())?;
-    let mut non_root: Option<Fiber> = (!alias.provider_is_root).then(|| alias.provider.clone());
-    let mut visited_ids = [0u64; MAX_ALIAS_HOPS + 1];
+    let first = self.by_name[self.shard_idx(alias.name_hash, alias.realm)].load().get(&alias.name, alias.realm).filter(|e| e.binding.id == alias.binding_id).and_then(|e| e.data.alias_target())?;
+    let (mut non_root, mut visited_ids) = ((!alias.provider_is_root).then(|| alias.provider.clone()), [0u64; MAX_ALIAS_HOPS + 1]);
     visited_ids[0] = alias.binding_id;
-    for hop in 1..=MAX_ALIAS_HOPS {
-      let next = {
-        let guard = self.by_name[self.shard_idx(cur_hash, cur_realm)].load();
-        let e = guard.get(&cur_name, cur_realm)?;
+    self
+      .walk_alias_hops(first, |hop, _, e| {
         if (!e.provider_is_root && !e.provider.is_ready()) || visited_ids[..hop].contains(&e.binding.id) || e.check.is_some() {
-          return None;
+          return std::ops::ControlFlow::Break(None);
         }
-        if !e.provider_is_root {
-          match &non_root {
-            None => non_root = Some(e.provider.clone()),
-            Some(prev) if prev.id() != e.provider.id() => return None,
-            Some(_) => {}
-          }
+        if !e.provider_is_root && non_root.get_or_insert_with(|| e.provider.clone()).id() != e.provider.id() {
+          return std::ops::ControlFlow::Break(None);
         }
         visited_ids[hop] = e.binding.id;
         match &e.data {
           SlotData::Eager(val) if val.as_ref().type_id() == tid => {
-            let (provider, provider_is_root) = non_root.map_or_else(|| (alias.provider.clone(), true), |f| (f, false));
+            let (provider, provider_is_root) = non_root.clone().map_or_else(|| (alias.provider.clone(), true), |f| (f, false));
             let mut hop_ids = [0u64; MAX_ALIAS_HOPS];
             hop_ids[..hop].copy_from_slice(&visited_ids[1..=hop]);
-            return Some((Arc::clone(val), provider, provider_is_root, hop_ids, hop));
+            std::ops::ControlFlow::Break(Some((Arc::clone(val), provider, provider_is_root, hop_ids, hop)))
           }
-          SlotData::Eager(_) | SlotData::Lazy(_) => return None,
-          SlotData::Alias { target, target_hash, target_realm } => (Arc::clone(target), *target_hash, *target_realm),
+          SlotData::Alias { .. } => std::ops::ControlFlow::Continue(()),
+          _ => std::ops::ControlFlow::Break(None),
         }
-      };
-      (cur_name, cur_hash, cur_realm) = next;
-    }
-    None
+      })
+      .ok()
+      .flatten()
   }
   fn verify_mirror_chain(&self, first_target: (Arc<str>, u64, RealmId), (val_m, _, _, hop_ids, hop_len): &MirrorTarget) -> bool {
-    let (mut cur_name, mut cur_hash, mut cur_realm) = first_target;
-    for &expected_id in &hop_ids[..*hop_len] {
-      let guard = self.by_name[self.shard_idx(cur_hash, cur_realm)].load();
-      let Some(e) = guard.get(&cur_name, cur_realm).filter(|e| e.binding.id == expected_id && (e.provider_is_root || e.provider.is_ready()) && e.check.is_none()) else {
-        return false;
-      };
-      if let Some(next) = e.data.alias_target() {
-        (cur_name, cur_hash, cur_realm) = next;
-      } else {
-        return matches!(&e.data, SlotData::Eager(val) if Arc::ptr_eq(val, val_m));
-      }
-    }
-    false
+    self
+      .walk_alias_hops(first_target, |hop, _, e| {
+        let Some(&expected_id) = hop_ids[..*hop_len].get(hop - 1) else { return std::ops::ControlFlow::Break(false) };
+        if e.binding.id != expected_id || (!e.provider_is_root && !e.provider.is_ready()) || e.check.is_some() {
+          return std::ops::ControlFlow::Break(false);
+        }
+        if matches!(e.data, SlotData::Alias { .. }) { std::ops::ControlFlow::Continue(()) } else { std::ops::ControlFlow::Break(matches!(&e.data, SlotData::Eager(val) if Arc::ptr_eq(val, val_m))) }
+      })
+      .unwrap_or(false)
   }
   fn sync_alias_type_mirror(&self, alias: &AliasLink) {
     let Some(tid) = alias.typed_key else { return };
@@ -1200,15 +1178,16 @@ impl Context {
   ) -> Result<Disposable, CoreError> {
     self.provide_slot(Arc::from(name.into()), None, Err(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))), None, true)
   }
-  pub fn provide_alias<S: Service>(&self, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
-    let target: Arc<str> = Arc::from(target.as_ref());
+  fn alias_data(&self, target: &str) -> SlotData {
+    let target: Arc<str> = Arc::from(target);
     let (target_hash, target_realm) = (hash_str_const(&target), self.realm_id(&target));
-    self.provide_slot(Arc::from(S::NAME), Some(TypeId::of::<S>()), Ok(SlotData::Alias { target, target_hash, target_realm }), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), true)
+    SlotData::Alias { target, target_hash, target_realm }
+  }
+  pub fn provide_alias<S: Service>(&self, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
+    self.provide_slot(Arc::from(S::NAME), Some(TypeId::of::<S>()), Ok(self.alias_data(target.as_ref())), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), true)
   }
   pub fn provide_named_alias(&self, alias: impl AsRef<str>, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
-    let target: Arc<str> = Arc::from(target.as_ref());
-    let (target_hash, target_realm) = (hash_str_const(&target), self.realm_id(&target));
-    self.provide_slot(Arc::from(alias.as_ref()), None, Ok(SlotData::Alias { target, target_hash, target_realm }), None, true)
+    self.provide_slot(Arc::from(alias.as_ref()), None, Ok(self.alias_data(target.as_ref())), None, true)
   }
   pub fn set_service<S: Service>(&self, value: Arc<S>) -> Result<(), CoreError> {
     self.set_inner(S::NAME, Some(TypeId::of::<S>()), &(value as AnyArc), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))

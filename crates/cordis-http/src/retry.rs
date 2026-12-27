@@ -2,13 +2,11 @@ use crate::body::HttpResponse;
 use crate::error::{ConfigValidationError, HttpError};
 use crate::settings::duration_to_ms;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::{
-  collections::HashSet,
-  fmt,
-  time::{Duration, SystemTime},
-};
+use std::time::{Duration, SystemTime};
 
 const BUDGET_SCALE: u64 = 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -35,8 +33,10 @@ pub(crate) struct RetryBudget {
   config: RetryBudgetConfig,
   deposit_tokens: u64,
   reserve_tokens: u64,
-  prev: [u64; 2],
-  cur: [u64; 2],
+  prev_deposits: u64,
+  prev_withdrawals: u64,
+  cur_deposits: u64,
+  cur_withdrawals: u64,
   #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
   window_start: std::time::Instant,
 }
@@ -46,8 +46,10 @@ impl RetryBudget {
       config,
       deposit_tokens: (config.retry_ratio * BUDGET_SCALE as f64).round().clamp(0.0, BUDGET_SCALE as f64) as u64,
       reserve_tokens: (u128::from(config.min_retries_per_sec) * u128::from(config.ttl_ms)).min(u128::from(u64::MAX)) as u64,
-      prev: [0; 2],
-      cur: [0; 2],
+      prev_deposits: 0,
+      prev_withdrawals: 0,
+      cur_deposits: 0,
+      cur_withdrawals: 0,
       #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
       window_start: std::time::Instant::now(),
     }
@@ -57,19 +59,24 @@ impl RetryBudget {
   }
   pub(crate) fn deposit(&mut self) {
     let _ = self.advance();
-    self.cur[0] = self.cur[0].saturating_add(self.deposit_tokens);
+    self.cur_deposits = self.cur_deposits.saturating_add(self.deposit_tokens);
   }
   fn advance(&mut self) -> u64 {
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
       let (ttl_ms, now) = (self.config.ttl_ms.max(1), std::time::Instant::now());
-      let elapsed_ms = now.saturating_duration_since(self.window_start).as_millis().min(u128::from(u64::MAX)) as u64;
-      if elapsed_ms >= ttl_ms.saturating_mul(2) {
-        ((self.prev, self.cur, self.window_start) = ([0; 2], [0; 2], now), 0).1
-      } else if elapsed_ms >= ttl_ms {
-        ((self.prev, self.cur) = (self.cur, [0; 2]), self.window_start += Duration::from_millis(ttl_ms), elapsed_ms - ttl_ms).2
+      let el = now.saturating_duration_since(self.window_start).as_millis().min(u128::from(u64::MAX)) as u64;
+      if el >= ttl_ms.saturating_mul(2) {
+        ((self.prev_deposits, self.prev_withdrawals, self.cur_deposits, self.cur_withdrawals, self.window_start) = (0, 0, 0, 0, now), 0).1
+      } else if el >= ttl_ms {
+        (
+          (self.prev_deposits, self.prev_withdrawals, self.cur_deposits, self.cur_withdrawals) = (self.cur_deposits, self.cur_withdrawals, 0, 0),
+          self.window_start += Duration::from_millis(ttl_ms),
+          el - ttl_ms,
+        )
+          .2
       } else {
-        elapsed_ms
+        el
       }
     }
     #[cfg(not(any(not(target_arch = "wasm32"), target_os = "wasi")))]
@@ -78,9 +85,10 @@ impl RetryBudget {
   pub(crate) fn withdraw(&mut self) -> bool {
     let ttl_ms = self.config.ttl_ms.max(1);
     let rem_weight = u128::from(ttl_ms.saturating_sub(self.advance()));
-    let eff = |i: usize| self.cur[i].saturating_add(((u128::from(self.prev[i]) * rem_weight) / u128::from(ttl_ms)) as u64);
-    let allowed = self.reserve_tokens.saturating_add(eff(0)) >= eff(1).saturating_add(BUDGET_SCALE);
-    (allowed.then(|| self.cur[1] = self.cur[1].saturating_add(BUDGET_SCALE)), allowed).1
+    let eff = |cur: u64, prev: u64| cur.saturating_add(((u128::from(prev) * rem_weight) / u128::from(ttl_ms)) as u64);
+    let allowed = self.reserve_tokens.saturating_add(eff(self.cur_deposits, self.prev_deposits)) >= eff(self.cur_withdrawals, self.prev_withdrawals).saturating_add(BUDGET_SCALE);
+    allowed.then(|| self.cur_withdrawals = self.cur_withdrawals.saturating_add(BUDGET_SCALE));
+    allowed
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,17 +154,8 @@ impl RetryConfig {
     (self.classifier = Some(RetryClassifier::new(f)), self).1
   }
   pub fn merge(&self, ov: &Self) -> Self {
-    Self {
-      max_retries: ov.max_retries.or(self.max_retries),
-      delay: ov.delay.or(self.delay),
-      max_delay: ov.max_delay.or(self.max_delay),
-      backoff_factor: ov.backoff_factor.or(self.backoff_factor),
-      jitter: ov.jitter.or(self.jitter),
-      methods: ov.methods.as_ref().or(self.methods.as_ref()).cloned(),
-      status_codes: ov.status_codes.as_ref().or(self.status_codes.as_ref()).cloned(),
-      budget: ov.budget.or(self.budget),
-      classifier: ov.classifier.as_ref().or(self.classifier.as_ref()).cloned(),
-    }
+    macro_rules! ov { (copy: [$($f:ident),*]; clone: [$($c:ident),*]) => { Self { $($f: ov.$f.or(self.$f),)* $($c: ov.$c.as_ref().or(self.$c.as_ref()).cloned(),)* } }; }
+    ov!(copy: [max_retries, delay, max_delay, backoff_factor, jitter, budget]; clone: [methods, status_codes, classifier])
   }
 }
 
@@ -179,15 +178,7 @@ pub struct ResolvedRetryPolicy {
 static DEFAULT_RETRY_METHODS: LazyLock<HashSet<String>> = LazyLock::new(|| ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].into_iter().map(str::to_owned).collect());
 static DEFAULT_RETRY_STATUSES: LazyLock<HashSet<u16>> = LazyLock::new(|| [408, 429, 500, 502, 503, 504].into_iter().collect());
 const DEFAULT_METHOD_MASK: u8 = 0b0001_1111;
-const DEFAULT_STATUS_BITS: [u64; 10] = {
-  let (mut bits, codes, mut i) = ([0u64; 10], [408u16, 429, 500, 502, 503, 504], 0usize);
-  while i < codes.len() {
-    let c = codes[i] as usize;
-    bits[c >> 6] |= 1u64 << (c & 63);
-    i += 1;
-  }
-  bits
-};
+const DEFAULT_STATUS_BITS: [u64; 10] = [0, 0, 0, 0, 0, 0, (1 << 24) | (1 << 45), (1 << 52) | (1 << 54) | (1 << 55) | (1 << 56), 0, 0];
 
 #[inline]
 fn known_method_bit(m: &str) -> Option<u8> {

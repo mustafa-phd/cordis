@@ -10,12 +10,9 @@ macro_rules! set_builders {
     $(pub fn $fn(mut self, items: impl IntoIterator<Item = impl Into<String>>) -> Self { self.$f.extend(items.into_iter().map(Into::into)); self })+
   };
 }
-fn inv(msg: impl Into<String>) -> WasmHostError {
-  WasmHostError::InvalidManifest(msg.into())
-}
-#[inline]
-fn is_blank(s: &str) -> bool {
-  s.is_empty() || (!s.as_bytes()[0].is_ascii_graphic() && s.trim().is_empty())
+methods! {
+  fn inv(msg: impl Into<String>) -> WasmHostError => WasmHostError::InvalidManifest(msg.into());
+  #[inline] fn is_blank(s: &str) -> bool => s.is_empty() || (!s.as_bytes()[0].is_ascii_graphic() && s.trim().is_empty());
 }
 pub use crate::wire::config::ConfigFieldType as WasmConfigFieldType;
 pub type WasmConfigFieldSchema = crate::wire::config::ConfigFieldSchema<ConfigValue>;
@@ -62,8 +59,8 @@ impl WasmConfigSchema {
     Ok(())
   }
 }
-fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool {
-  match t {
+methods! {
+  fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool => match t {
     WasmConfigFieldType::String => matches!(v, ConfigValue::String(_)),
     WasmConfigFieldType::Int => matches!(v, ConfigValue::Int(_)),
     WasmConfigFieldType::Float | WasmConfigFieldType::Number => matches!(v, ConfigValue::Int(_) | ConfigValue::Float(_)),
@@ -71,21 +68,15 @@ fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool {
     WasmConfigFieldType::Array => matches!(v, ConfigValue::Array(_)),
     WasmConfigFieldType::Object => matches!(v, ConfigValue::Object(_)),
     WasmConfigFieldType::Any => true,
-  }
+  };
+  fn normalize_guest_preopen_path(path: &str) -> String => {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|seg| !seg.is_empty() && *seg != ".").collect();
+    if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
+  };
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WasmWasiStdioMode {
-  #[default]
-  Drop,
-  BoundedLogger,
-}
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WasmWasiPreopenMode {
-  #[default]
-  ReadOnly,
-  ReadWrite,
+def_enum! {
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum WasmWasiStdioMode { #[default] Drop, BoundedLogger, }
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum WasmWasiPreopenMode { #[default] ReadOnly, ReadWrite, }
 }
 def_struct! {
   #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(deny_unknown_fields)] pub struct WasmWasiPreopenDir {
@@ -93,20 +84,10 @@ def_struct! {
   }
 }
 impl WasmWasiPreopenDir {
-  pub fn read_only(host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
-    Self { host_path: host_path.into(), guest_path: guest_path.into(), mode: WasmWasiPreopenMode::ReadOnly }
+  methods! {
+    pub fn read_only(host_path: impl Into<String>, guest_path: impl Into<String>) -> Self => Self { host_path: host_path.into(), guest_path: guest_path.into(), mode: WasmWasiPreopenMode::ReadOnly };
+    pub fn read_write(host_path: impl Into<String>, guest_path: impl Into<String>) -> Self => Self { host_path: host_path.into(), guest_path: guest_path.into(), mode: WasmWasiPreopenMode::ReadWrite };
   }
-  pub fn read_write(host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
-    Self { host_path: host_path.into(), guest_path: guest_path.into(), mode: WasmWasiPreopenMode::ReadWrite }
-  }
-}
-fn normalize_guest_preopen_path(path: &str) -> String {
-  let mut parts = Vec::new();
-  for seg in path.split(['/', '\\']) {
-    when!(seg.is_empty() || seg == "." => continue);
-    parts.push(seg);
-  }
-  if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
 }
 fn preopen_host_paths_match(a: &str, b: &str) -> bool {
   #[cfg(not(target_arch = "wasm32"))]
@@ -126,46 +107,26 @@ def_struct! {
     pub allowed_dns_hosts: BTreeSet<String>, pub block_private_ips: bool, pub allow_loopback: bool,
   }
 }
-impl Default for WasmWasiPolicy {
-  fn default() -> Self {
-    Self {
-      stdio_mode: WasmWasiStdioMode::default(),
-      allow_stdout: false,
-      allow_stderr: false,
-      env: BTreeMap::new(),
-      args: Vec::new(),
-      allow_wall_clock: false,
-      allow_monotonic_clock: false,
-      max_stdio_line_bytes: None,
-      max_stdio_buffer_bytes: None,
-      preopened_dirs: Vec::new(),
-      allow_tcp: false,
-      allow_udp: false,
-      allow_ip_name_lookup: false,
-      allowed_socket_addrs: BTreeSet::new(),
-      allowed_bind_addrs: BTreeSet::new(),
-      allowed_dns_hosts: BTreeSet::new(),
-      block_private_ips: true,
-      allow_loopback: false,
+impl_default!(WasmWasiPolicy => Self {
+  stdio_mode: WasmWasiStdioMode::default(), allow_stdout: false, allow_stderr: false, env: BTreeMap::new(), args: Vec::new(), allow_wall_clock: false, allow_monotonic_clock: false,
+  max_stdio_line_bytes: None, max_stdio_buffer_bytes: None, preopened_dirs: Vec::new(), allow_tcp: false, allow_udp: false, allow_ip_name_lookup: false,
+  allowed_socket_addrs: BTreeSet::new(), allowed_bind_addrs: BTreeSet::new(), allowed_dns_hosts: BTreeSet::new(), block_private_ips: true, allow_loopback: false,
+});
+methods! {
+  fn validate_socket_addr_set(addrs: &BTreeSet<String>, field: &str) -> Result<(), WasmHostError> => {
+    for addr in addrs {
+      bail_if!(addr.trim().is_empty(), Err(inv(format!("wasi.{field} entry cannot be empty"))));
+      bail_if!(addr.as_bytes().contains(&0), Err(inv(format!("wasi.{field} entry cannot contain NUL"))));
+      bail_if!(addr.trim() != addr || addr.parse::<std::net::SocketAddr>().is_err(), Err(inv(format!("wasi.{field} entry {addr:?} is not a valid IP:port socket address"))));
     }
-  }
-}
-fn validate_socket_addr_set(addrs: &BTreeSet<String>, field: &str) -> Result<(), WasmHostError> {
-  for addr in addrs {
-    bail_if!(addr.trim().is_empty(), Err(inv(format!("wasi.{field} entry cannot be empty"))));
-    bail_if!(addr.as_bytes().contains(&0), Err(inv(format!("wasi.{field} entry cannot contain NUL"))));
-    bail_if!(addr.trim() != addr || addr.parse::<std::net::SocketAddr>().is_err(), Err(inv(format!("wasi.{field} entry {addr:?} is not a valid IP:port socket address"))));
-  }
-  Ok(())
-}
-fn normalize_dns_host_entry(host: &str) -> Option<String> {
-  let trimmed = host.trim_end_matches('.');
-  bail_if!(
-    trimmed.is_empty() || host.trim() != host || host.as_bytes().contains(&0) || host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\' | '@' | ':')),
-    None
-  );
-  bail_if!(trimmed.split('.').any(str::is_empty), None);
-  Some(trimmed.to_ascii_lowercase())
+    Ok(())
+  };
+  fn normalize_dns_host_entry(host: &str) -> Option<String> => {
+    let trimmed = host.trim_end_matches('.');
+    bail_if!(trimmed.is_empty() || host.trim() != host || host.as_bytes().contains(&0) || host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\' | '@' | ':')), None);
+    bail_if!(trimmed.split('.').any(str::is_empty), None);
+    Some(trimmed.to_ascii_lowercase())
+  };
 }
 fn clamp_socket_addr_set(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usize) -> BTreeSet<String> {
   let mut out = BTreeSet::new();
@@ -183,8 +144,26 @@ fn clamp_socket_addr_set(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max
   out
 }
 impl WasmWasiPolicy {
-  methods! { pub fn new() -> Self => Self::default(); }
-  methods! { pub fn bounded_logger() -> Self => Self { stdio_mode: WasmWasiStdioMode::BoundedLogger, allow_stdout: true, allow_stderr: true, ..Self::default() }; }
+  methods! {
+    pub fn new() -> Self => Self::default();
+    pub fn bounded_logger() -> Self => Self { stdio_mode: WasmWasiStdioMode::BoundedLogger, allow_stdout: true, allow_stderr: true, ..Self::default() };
+    pub fn with_allowed_socket_addr(mut self, addr: impl Into<String>) -> Self => { self.allowed_socket_addrs.insert(addr.into()); self };
+    pub fn with_allowed_bind_addr(mut self, addr: impl Into<String>) -> Self => { self.allowed_bind_addrs.insert(addr.into()); self };
+    pub fn with_allowed_dns_host(mut self, host: impl Into<String>) -> Self => { self.allowed_dns_hosts.insert(host.into()); self };
+    pub fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self => { self.env.insert(k.into(), v.into()); self };
+    pub fn with_arg(mut self, a: impl Into<String>) -> Self => { self.args.push(a.into()); self };
+    pub fn with_preopened_dir(mut self, dir: WasmWasiPreopenDir) -> Self => { self.preopened_dirs.push(dir); self };
+    pub fn with_read_only_dir(self, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self => self.with_preopened_dir(WasmWasiPreopenDir::read_only(host_path, guest_path));
+    pub fn with_read_write_dir(self, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self => self.with_preopened_dir(WasmWasiPreopenDir::read_write(host_path, guest_path));
+    pub const fn effective_allow_stdout(&self) -> bool => matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stdout;
+    pub const fn effective_allow_stderr(&self) -> bool => matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stderr;
+  }
+  set_builders!(
+    with_allowed_socket_addrs => allowed_socket_addrs,
+    with_allowed_bind_addrs => allowed_bind_addrs,
+    with_allowed_dns_hosts => allowed_dns_hosts,
+    with_args => args,
+  );
   opt_builders! {
     with_stdio_mode(m: WasmWasiStdioMode) => stdio_mode = m;
     with_stdout(a: bool) => allow_stdout = a;
@@ -198,53 +177,6 @@ impl WasmWasiPolicy {
     with_allow_loopback(a: bool) => allow_loopback = a;
     with_max_stdio_line_bytes(b: usize) => max_stdio_line_bytes = Some(b);
     with_max_stdio_buffer_bytes(b: usize) => max_stdio_buffer_bytes = Some(b);
-  }
-  pub fn with_allowed_socket_addr(mut self, addr: impl Into<String>) -> Self {
-    self.allowed_socket_addrs.insert(addr.into());
-    self
-  }
-  pub fn with_allowed_socket_addrs(mut self, addrs: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    self.allowed_socket_addrs.extend(addrs.into_iter().map(Into::into));
-    self
-  }
-  pub fn with_allowed_bind_addr(mut self, addr: impl Into<String>) -> Self {
-    self.allowed_bind_addrs.insert(addr.into());
-    self
-  }
-  pub fn with_allowed_bind_addrs(mut self, addrs: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    self.allowed_bind_addrs.extend(addrs.into_iter().map(Into::into));
-    self
-  }
-  pub fn with_allowed_dns_host(mut self, host: impl Into<String>) -> Self {
-    self.allowed_dns_hosts.insert(host.into());
-    self
-  }
-  pub fn with_allowed_dns_hosts(mut self, hosts: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    self.allowed_dns_hosts.extend(hosts.into_iter().map(Into::into));
-    self
-  }
-  pub fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-    self.env.insert(k.into(), v.into());
-    self
-  }
-  pub fn with_arg(mut self, a: impl Into<String>) -> Self {
-    self.args.push(a.into());
-    self
-  }
-  pub fn with_args(mut self, a: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    self.args.extend(a.into_iter().map(Into::into));
-    self
-  }
-  methods! { pub fn with_preopened_dir(mut self, dir: WasmWasiPreopenDir) -> Self => { self.preopened_dirs.push(dir); self }; }
-  pub fn with_read_only_dir(self, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
-    self.with_preopened_dir(WasmWasiPreopenDir::read_only(host_path, guest_path))
-  }
-  pub fn with_read_write_dir(self, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
-    self.with_preopened_dir(WasmWasiPreopenDir::read_write(host_path, guest_path))
-  }
-  methods! {
-    pub const fn effective_allow_stdout(&self) -> bool => matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stdout;
-    pub const fn effective_allow_stderr(&self) -> bool => matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stderr;
   }
   pub fn validate(&self) -> Result<(), WasmHostError> {
     bail_if!(self.max_stdio_line_bytes == Some(0), Err(inv("wasi.max_stdio_line_bytes must be greater than 0")));
@@ -406,8 +338,12 @@ def_struct! {
   }
 }
 impl WasmPluginManifest {
-  pub fn new(name: impl Into<String>) -> Self {
-    Self { name: name.into(), ..Self::default() }
+  methods! {
+    pub fn new(name: impl Into<String>) -> Self => Self { name: name.into(), ..Self::default() };
+    pub fn has_policy_overrides(&self) -> bool => {
+      [&self.inject, &self.allowed_events, &self.allowed_outbound_hosts, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides].iter().any(|s| !s.is_empty())
+        || self.fs_root.is_some() || self.profile.is_some() || self.limits.is_some() || self.wasi.is_some() || self.config_schema.is_some()
+    };
   }
   set_builders!(
     with_inject => inject,
@@ -426,20 +362,6 @@ impl WasmPluginManifest {
     with_config_schema(s: WasmConfigSchema) => config_schema = Some(s);
     with_expected_blake3(s: impl Into<String>) => expected_blake3 = Some(s.into());
     with_signature(s: signature::WasmSignedEnvelope) => signature = Some(s);
-  }
-  pub fn has_policy_overrides(&self) -> bool {
-    !self.inject.is_empty()
-      || !self.allowed_events.is_empty()
-      || !self.allowed_outbound_hosts.is_empty()
-      || !self.allowed_env.is_empty()
-      || !self.allowed_kv_stores.is_empty()
-      || !self.allowed_variables.is_empty()
-      || !self.allowed_provides.is_empty()
-      || self.fs_root.is_some()
-      || self.profile.is_some()
-      || self.limits.is_some()
-      || self.wasi.is_some()
-      || self.config_schema.is_some()
   }
   pub fn validate(&self) -> Result<(), WasmHostError> {
     for (set, msg) in [
@@ -469,10 +391,7 @@ impl WasmPluginManifest {
     Ok(())
   }
 }
-pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmHostError> {
-  let t = hex.trim();
-  cordis_integrity::Blake3Hash::from_hex(t.strip_prefix("blake3:").unwrap_or(t)).map_err(|e| inv(format!("invalid expected_blake3: {e}")))
-}
+methods! { pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmHostError> => { let t = hex.trim(); cordis_integrity::Blake3Hash::from_hex(t.strip_prefix("blake3:").unwrap_or(t)).map_err(|e| inv(format!("invalid expected_blake3: {e}"))) }; }
 /// Static, target-independent [`cordis_spec::SchemaType`] for declarative `.wasm` manifest fields.
 pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::{ObjectBuilder, SchemaType};

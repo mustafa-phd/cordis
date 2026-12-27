@@ -1,13 +1,8 @@
 use crate::{headers::is_valid_http_field_value, security::SSRF_BLOCKED_PREFIX};
 use ntex::connect::{Connect, ConnectError, Connector as TcpConnector};
 use ntex::io::{Base, FilterBuf, FilterLayer, Io, Layer, Sealed};
-use ntex::{
-  Error as NtexError, SharedCfg,
-  codec::Decoder,
-  http::StatusCode,
-  service::{Ctx, Service},
-  util::BytesMut as NtexBytesMut,
-};
+use ntex::service::{Ctx, Service};
+use ntex::{Error as NtexError, SharedCfg, codec::Decoder, http::StatusCode, util::BytesMut as NtexBytesMut};
 use std::{cell::RefCell, io, net::SocketAddr};
 
 #[cfg(feature = "tls")]
@@ -43,9 +38,13 @@ fn proxy_target(req: &Connect<ntex::url::Url>, bp: bool, msg: &str) -> Result<(S
   }
 }
 fn parse_headers_grow<'a, T>(mut run: impl for<'b> FnMut(&'b mut [httparse::Header<'a>]) -> Result<httparse::Status<T>, httparse::Error>) -> Result<httparse::Status<T>, httparse::Error> {
-  let mut cap = 64usize;
+  let mut stack = [httparse::EMPTY_HEADER; 64];
+  let res = run(&mut stack);
+  bail_if!(!matches!(res, Err(httparse::Error::TooManyHeaders)), res);
+  let mut cap = 128usize;
   loop {
-    match if cap == 64 { run(&mut [httparse::EMPTY_HEADER; 64]) } else { run(&mut vec![httparse::EMPTY_HEADER; cap]) } {
+    let mut heap = vec![httparse::EMPTY_HEADER; cap];
+    match run(&mut heap) {
       Err(httparse::Error::TooManyHeaders) if cap < MAX_HEAD_BYTES => cap = (cap * 2).min(MAX_HEAD_BYTES),
       res => return res,
     }
@@ -91,17 +90,16 @@ fn parse_connect_resp_head(head_bytes: &[u8]) -> io::Result<(usize, u16, String)
       parsed = Some((|| {
         let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
         let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
-        let is_success = code.is_success();
-        resp.headers.iter().try_fold(false, |saw_cl, h| {
+        let (is_success, mut saw_cl) = (code.is_success(), false);
+        for h in resp.headers.iter() {
           if h.name.eq_ignore_ascii_case("content-length") {
             ensure!(!is_success, inv("forbidden Content-Length in 2xx proxy CONNECT response"));
             ensure!(!saw_cl && parse_content_length(h.value).is_some(), inv("invalid or duplicate Content-Length in proxy CONNECT response"));
-            Ok(true)
-          } else {
-            ensure!(!(is_success && h.name.eq_ignore_ascii_case("transfer-encoding")), inv("forbidden Transfer-Encoding in 2xx proxy CONNECT response"));
-            Ok(saw_cl)
+            saw_cl = true;
+          } else if is_success && h.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(inv("forbidden Transfer-Encoding in 2xx proxy CONNECT response"));
           }
-        })?;
+        }
         Ok((n, code.as_u16(), reason))
       })());
     }
@@ -149,9 +147,8 @@ impl ProxyOriginPrefix {
           take
         };
         *rem -= take as u64;
-        if *rem == 0 {
-          *phase = if *chunked { ProxyWritePhase::ChunkCrLf } else { ProxyWritePhase::Head };
-        }
+        let (done, ch) = (*rem == 0, *chunked);
+        done.then(|| *phase = if ch { ProxyWritePhase::ChunkCrLf } else { ProxyWritePhase::Head });
         continue;
       }
       (!src.is_empty()).then(|| src.split_to(src.len().min(MAX_HEAD_BYTES.saturating_sub(buf.len()) + 1)).iter().for_each(|s| buf.extend_from_slice(s)));
@@ -166,8 +163,8 @@ impl ProxyOriginPrefix {
           buf.drain(..head_len);
           *phase = match (chunked, cl.filter(|&n| n > 0)) {
             (true, _) => ProxyWritePhase::ChunkSize,
-            (_, Some(rem)) => ProxyWritePhase::Body { rem, chunked: false },
-            _ => ProxyWritePhase::Head,
+            (false, Some(rem)) => ProxyWritePhase::Body { rem, chunked: false },
+            (false, None) => ProxyWritePhase::Head,
           };
         }
         ProxyWritePhase::ChunkSize => match httparse::parse_chunk_size(buf) {
@@ -180,8 +177,10 @@ impl ProxyOriginPrefix {
           _ => return Err(inv("invalid HTTP chunk size")),
         },
         ProxyWritePhase::ChunkCrLf => {
-          let Some(crlf) = buf.get(..2) else { break };
-          ensure!(crlf == b"\r\n", inv("invalid HTTP chunk terminator"));
+          if buf.len() < 2 {
+            break;
+          }
+          ensure!(&buf[..2] == b"\r\n", inv("invalid HTTP chunk terminator"));
           dst.extend_from_slice(b"\r\n");
           buf.drain(..2);
           *phase = ProxyWritePhase::ChunkSize;
@@ -246,22 +245,21 @@ impl ProxyBase {
   pub(super) fn new(host: String, port: u16, proxy_addr: Option<SocketAddr>, bp: bool, proxy_https: bool, tls: &TlsArg) -> Self {
     #[cfg(not(feature = "tls"))]
     let _ = (proxy_https, tls);
-    #[cfg(feature = "tls")]
-    let proxy_tls = proxy_https.then(|| {
-      if tls.alpn_protocols.as_slice() == [b"http/1.1".as_slice()] {
-        std::sync::Arc::clone(tls)
-      } else {
-        let mut cfg = (**tls).clone();
-        (cfg.alpn_protocols = vec![b"http/1.1".to_vec()], std::sync::Arc::new(cfg)).1
-      }
-    });
     Self {
       host,
       port,
       proxy_addr,
       bp,
       #[cfg(feature = "tls")]
-      proxy_tls,
+      proxy_tls: proxy_https.then(|| {
+        if tls.alpn_protocols.len() == 1 && tls.alpn_protocols[0].as_slice() == b"http/1.1" {
+          std::sync::Arc::clone(tls)
+        } else {
+          let mut cfg = (**tls).clone();
+          cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+          std::sync::Arc::new(cfg)
+        }
+      }),
       tcp: TcpConnector::new(),
     }
   }

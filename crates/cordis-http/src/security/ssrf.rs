@@ -1,8 +1,6 @@
-use std::{
-  borrow::Cow,
-  fmt,
-  net::{IpAddr, Ipv4Addr, Ipv6Addr},
-};
+use std::borrow::Cow;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsrfError {
@@ -53,20 +51,8 @@ impl IpClass {
     matches!(self, Self::Public)
   }
   pub const fn reason(self) -> &'static str {
-    match self {
-      Self::Public => "public",
-      Self::Loopback => "loopback",
-      Self::Private => "private",
-      Self::LinkLocal => "link-local",
-      Self::Unspecified => "unspecified",
-      Self::Multicast => "multicast",
-      Self::Broadcast => "broadcast",
-      Self::Discard => "discard",
-      Self::Documentation => "documentation",
-      Self::CarrierGradeNat => "cgnat",
-      Self::Benchmarking => "benchmarking",
-      Self::Reserved => "reserved",
-    }
+    const REASONS: [&str; 12] = ["public", "loopback", "private", "link-local", "unspecified", "multicast", "broadcast", "discard", "documentation", "cgnat", "benchmarking", "reserved"];
+    REASONS[self as usize]
   }
 }
 
@@ -114,13 +100,8 @@ pub const fn classify_ipv4(ip: Ipv4Addr) -> IpClass {
     10 if (o[1] & 0xFE) == 18 => IpClass::Benchmarking,
     10 if o[1] == 51 && o[2] == 100 => IpClass::Documentation,
     11 if o[1] == 0 && o[2] == 113 => IpClass::Documentation,
-    12 => {
-      if o[1] == 255 && o[2] == 255 && o[3] == 255 {
-        IpClass::Broadcast
-      } else {
-        IpClass::Reserved
-      }
-    }
+    12 if o[1] == 255 && o[2] == 255 && o[3] == 255 => IpClass::Broadcast,
+    12 => IpClass::Reserved,
     _ => IpClass::Public,
   }
 }
@@ -304,12 +285,8 @@ fn is_blocked_hostname_ascii_trimmed(h: &str, allow_loopback: bool, block_privat
 #[inline]
 pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
   let b = host.as_bytes();
-  let trimmed = if b.first().is_some_and(|&c| !c.is_ascii() || c.is_ascii_whitespace() || c == b'[' || c == b']')
-    || b.last().is_some_and(|&c| !c.is_ascii() || c.is_ascii_whitespace() || c == b'[' || c == b']' || c == b'.')
-  {
-    host.trim().trim_end_matches('.').trim().trim_matches(|c| c == '[' || c == ']').trim().trim_end_matches('.')
-  } else {
-    host
-  };
+  let needs_trim = b.first().is_some_and(|&c| !c.is_ascii() || c.is_ascii_whitespace() || c == b'[' || c == b']')
+    || b.last().is_some_and(|&c| !c.is_ascii() || c.is_ascii_whitespace() || c == b'[' || c == b']' || c == b'.');
+  let trimmed = if needs_trim { host.trim().trim_end_matches('.').trim().trim_matches(|c| c == '[' || c == ']').trim().trim_end_matches('.') } else { host };
   if trimmed.bytes().any(|c| c.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) }
 }

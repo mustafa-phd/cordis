@@ -1,6 +1,8 @@
-use crate::{body::HttpResponse, url::sanitize_url};
+use crate::body::HttpResponse;
+use crate::url::sanitize_url;
 use serde::{Deserialize, Serialize};
-use std::{fmt, sync::Arc};
+use std::fmt;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigValidationError {
@@ -26,15 +28,7 @@ pub enum HttpErrorCode {
 }
 impl HttpErrorCode {
   pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Timeout => "TIMEOUT",
-      Self::StatusError => "STATUS_ERROR",
-      Self::NetworkError => "NETWORK_ERROR",
-      Self::ConfigError => "CONFIG_ERROR",
-      Self::DecodeError => "DECODE_ERROR",
-      Self::RedirectError => "REDIRECT_ERROR",
-      Self::Aborted => "ABORTED",
-    }
+    ["TIMEOUT", "STATUS_ERROR", "NETWORK_ERROR", "CONFIG_ERROR", "DECODE_ERROR", "REDIRECT_ERROR", "ABORTED"][self as usize]
   }
   pub fn is_retryable(self) -> bool {
     matches!(self, Self::Timeout | Self::NetworkError)
@@ -100,7 +94,6 @@ impl HttpError {
   pub(crate) fn simple(code: HttpErrorCode, msg: impl Into<String>) -> Self {
     Self::new(msg, Some(code), None, None, None, None, None)
   }
-
   pub fn timeout(method: impl Into<String>, url: &str, ms: u64) -> Self {
     let (m, c) = (method.into(), sanitize_url(url));
     Self::new(format!("HTTP request timed out after {ms}ms: {m} {c}"), Some(HttpErrorCode::Timeout), None, Some(m), Some(c), None, Some(ms))
@@ -114,7 +107,8 @@ impl HttpError {
     Self::new(format!("HTTP redirect error for {m} {c}: {r}"), Some(HttpErrorCode::RedirectError), None, Some(m), Some(c), None, None)
   }
   pub fn with_cause<E: std::error::Error + Send + Sync + 'static>(mut self, err: E) -> Self {
-    (self.cause = Some(Arc::new(err)), self).1
+    self.cause = Some(Arc::new(err));
+    self
   }
   pub fn status_error(method: impl Into<String>, url: &str, status: u16, txt: &str, resp: Option<HttpResponse>) -> Self {
     let (m, c) = (method.into(), sanitize_url(url));

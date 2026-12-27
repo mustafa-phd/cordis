@@ -72,6 +72,10 @@ pub(super) struct ContextInner {
   meta: SmallArcMap<InlineStr, AnyArc>,
 }
 impl ContextInner {
+  fn push_isolate(&mut self, name: Cow<'static, str>, realm: Option<RealmId>) {
+    self.isolate_id = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
+    self.isolate_named.insert(name, (realm.unwrap_or_default(), self.isolate_id));
+  }
   fn push_intercept(&mut self, name: Cow<'static, str>, value: AnyArc) {
     let parent = self.intercepts.get(name.as_ref()).cloned();
     let depth = parent.as_ref().map_or(1, |p| p.depth + 1);
@@ -83,12 +87,6 @@ impl ContextInner {
 pub struct Context {
   pub(super) inner: Arc<ContextInner>,
 }
-impl Drop for Context {
-  #[inline]
-  fn drop(&mut self) {
-    crate::events::purge_bus_tls_fast(self.inner.root.events.id());
-  }
-}
 impl_default_new!(Context);
 impl_debug! { Context: |s, f| f.debug_struct("Context").field("fiber_id", &s.inner.fiber.id()).field("generation", &s.inner.generation).finish(); }
 
@@ -96,7 +94,7 @@ impl Context {
   pub fn new() -> Self {
     let root = Arc::new(RootState::default());
     let rf = Fiber::new_root(Arc::clone(&root));
-    let _ = root.root_fiber.set(Arc::downgrade(&rf.inner));
+    _ = root.root_fiber.set(Arc::downgrade(&rf.inner));
     Self::root_with_fiber(root, rf)
   }
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
@@ -131,11 +129,7 @@ impl Context {
     })
   }
   fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context {
-    self.map_inner(|i| {
-      let ver = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
-      i.isolate_id = ver;
-      i.isolate_named.insert(name, (realm.unwrap_or_default(), ver));
-    })
+    self.map_inner(|i| i.push_isolate(name, realm))
   }
   pub(super) fn is_root(&self) -> bool {
     self.inner.is_root
@@ -196,7 +190,8 @@ impl Context {
     self.inner.root.runtime.tick().await;
   }
   pub async fn flush(&self) {
-    self.inner.root.runtime.wait_until(&self.inner.root.runtime.idle, || self.inner.root.runtime.active.load(Ordering::Acquire) == 0).await;
+    let rt = &self.inner.root.runtime;
+    rt.wait_until(&rt.idle, || rt.active.load(Ordering::Acquire) == 0).await;
   }
   #[inline]
   pub(super) fn with_intercepts<M: Clone + Send + Sync + 'static, R>(&self, name: &str, leading: Option<M>, f: impl FnOnce(&[M]) -> R) -> R {
