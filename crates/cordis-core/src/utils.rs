@@ -62,47 +62,35 @@ pub mod chain {
       self.iter()
     }
   }
+  macro_rules! chain_fwd {
+    (ref $($m:ident($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => { $(pub fn $m(&self $(, $a: $t)*) -> $ret { let $s = self; $body })+ };
+    (mut $($m:ident($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => { $(pub fn $m(&mut self $(, $a: $t)*) -> $ret { let $s = self; $body })+ };
+  }
   impl<T> Chain<T> {
     pub const fn new() -> Self {
       Self { nodes: Vec::new(), free: NIL, head: NIL, tail: NIL, len: 0 }
     }
-    pub fn len(&self) -> usize {
-      self.len
+    chain_fwd! { ref
+      len() -> usize => |s| s.len;
+      is_empty() -> bool => |s| s.len == 0;
+      slot_count() -> usize => |s| s.nodes.len();
+      iter() -> Iter<'_, T> => |s| Iter(s, s.head);
+      get(key: Key) -> Option<&T> => |s| s.nodes.get(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_ref();
     }
-    pub fn is_empty(&self) -> bool {
-      self.len == 0
-    }
-    pub fn slot_count(&self) -> usize {
-      self.nodes.len()
-    }
-    pub fn iter(&self) -> Iter<'_, T> {
-      Iter(self, self.head)
-    }
-    pub fn get(&self, key: Key) -> Option<&T> {
-      self.nodes.get(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_ref()
-    }
-    pub fn get_mut(&mut self, key: Key) -> Option<&mut T> {
-      self.nodes.get_mut(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_mut()
+    chain_fwd! { mut
+      get_mut(key: Key) -> Option<&mut T> => |s| s.nodes.get_mut(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_mut();
+      pop_front() -> Option<T> => |s| s.pop_end(false);
+      pop_back() -> Option<T> => |s| s.pop_end(true);
+      push_back(value: T) -> Key => |s| s.push_end(value, true);
+      push_front(value: T) -> Key => |s| s.push_end(value, false);
     }
     pub(super) fn clear(&mut self) {
       self.nodes.clear();
       (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
     }
-    pub fn pop_front(&mut self) -> Option<T> {
-      self.pop_end(false)
-    }
-    pub fn pop_back(&mut self) -> Option<T> {
-      self.pop_end(true)
-    }
     fn pop_end(&mut self, back: bool) -> Option<T> {
       let idx = if back { self.tail } else { self.head };
       (idx != NIL).then(|| Key(idx, self.nodes[idx as usize].0)).and_then(|k| self.remove(k))
-    }
-    pub fn push_back(&mut self, value: T) -> Key {
-      self.push_end(value, true)
-    }
-    pub fn push_front(&mut self, value: T) -> Key {
-      self.push_end(value, false)
     }
     pub fn drain_values(&mut self) -> Vec<T> {
       (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
@@ -138,11 +126,12 @@ pub mod chain {
       let end = if back { self.tail } else { self.head };
       (self.nodes[idx as usize].1, self.nodes[idx as usize].2) = if back { (end, NIL) } else { (NIL, end) };
       *(if back { &mut self.tail } else { &mut self.head }) = idx;
-      *(match (end == NIL, back) {
-        (true, true) => &mut self.head,
-        (true, false) => &mut self.tail,
-        (false, true) => &mut self.nodes[end as usize].2,
-        (false, false) => &mut self.nodes[end as usize].1,
+      *(if end == NIL {
+        if back { &mut self.head } else { &mut self.tail }
+      } else if back {
+        &mut self.nodes[end as usize].2
+      } else {
+        &mut self.nodes[end as usize].1
       }) = idx;
     }
     fn unlink(&mut self, idx: u32) {
@@ -264,16 +253,18 @@ impl fmt::Display for CoreError {
       Self::AsyncDisposalRequired => f.write_str("async disposal required: call dispose().await instead of dispose_sync()"),
       Self::StaleContext { expected, actual } => write!(f, "stale context: fiber is at generation {expected}, but context has generation {actual}"),
       Self::Timeout { component, phase, timeout_ms } => {
-        match component.as_deref().filter(|n| !n.is_empty()) {
-          Some(n) => write!(f, "fiber <{n}> {phase} timed out")?,
-          None => write!(f, "fiber {phase} timed out")?,
+        if let Some(n) = component.as_deref().filter(|n| !n.is_empty()) {
+          write!(f, "fiber <{n}> {phase} timed out")?
+        } else {
+          write!(f, "fiber {phase} timed out")?
         }
         timeout_ms.map_or(Ok(()), |ms| write!(f, " after {ms}ms"))
       }
       Self::CircularDependency { component, cycle } => {
-        match component.as_deref().filter(|n| !n.is_empty()) {
-          Some(n) => write!(f, "circular dependency detected for fiber <{n}>")?,
-          None => f.write_str("circular dependency detected")?,
+        if let Some(n) = component.as_deref().filter(|n| !n.is_empty()) {
+          write!(f, "circular dependency detected for fiber <{n}>")?
+        } else {
+          f.write_str("circular dependency detected")?
         }
         if cycle.is_empty() { Ok(()) } else { write!(f, ": {}", cycle.join(" -> ")) }
       }
@@ -301,6 +292,11 @@ pub struct LruCache<K, V> {
 macro_rules! fwd_chain_getters {
   ($($(#[$m:meta])* $f:ident => $c:ident -> $r:ty;)+) => { $( $(#[$m])* pub fn $f(&self) -> $r { self.chain.$c() } )+ };
 }
+macro_rules! lru_borrow {
+  ($($(#[$a:meta])* $m:ident($k:ident) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $( $(#[$a])* pub fn $m<Q: ?Sized + Eq + Hash>(&mut self, $k: &Q) -> $ret where K: Borrow<Q> { let $s = self; $body } )+
+  };
+}
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   pub fn with_capacity(cap: usize) -> Self {
     Self { cap, map: FastMap::with_capacity_and_hasher(cap.min(64), FastBuildHasher::default()), chain: chain::Chain::new() }
@@ -323,27 +319,10 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     self.chain.move_to_back(key);
     Some(key)
   }
-  #[inline]
-  pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
-  where
-    K: Borrow<Q>,
-  {
-    let key = self.touch(k)?;
-    self.chain.get(key).map(|(_, v)| v)
-  }
-  #[inline]
-  pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
-  where
-    K: Borrow<Q>,
-  {
-    let key = self.touch(k)?;
-    self.chain.get_mut(key).map(|(_, v)| v)
-  }
-  pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
-  where
-    K: Borrow<Q>,
-  {
-    self.chain.remove(self.map.remove(k)?).map(|(_, v)| v)
+  lru_borrow! {
+    #[inline] get(k) -> Option<&V> => |s| s.touch(k).and_then(|key| s.chain.get(key)).map(|(_, v)| v);
+    #[inline] get_mut(k) -> Option<&mut V> => |s| s.touch(k).and_then(|key| s.chain.get_mut(key)).map(|(_, v)| v);
+    remove(k) -> Option<V> => |s| s.chain.remove(s.map.remove(k)?).map(|(_, v)| v);
   }
   pub fn insert(&mut self, k: K, v: V) -> Option<V> {
     if self.cap == 0 {
@@ -610,33 +589,18 @@ pub(super) trait MapStore<K, V>: Sized {
   fn map_mut(&mut self) -> &mut FastMap<K, V>;
   fn from_map(m: FastMap<K, V>) -> Self;
 }
-impl<K, V> MapStore<K, V> for FastMap<K, V> {
-  #[inline(always)]
-  fn map_ref(&self) -> &FastMap<K, V> {
-    self
-  }
-  #[inline(always)]
-  fn map_mut(&mut self) -> &mut FastMap<K, V> {
-    self
-  }
-  #[inline]
-  fn from_map(m: FastMap<K, V>) -> Self {
-    m
-  }
+macro_rules! impl_map_store {
+  ($($ty:ty [$($b:tt)*] => |$s:ident| $mut_e:expr, $from_e:expr;)+) => {
+    $(impl<K $($b)*, V $($b)*> MapStore<K, V> for $ty {
+      #[inline(always)] fn map_ref(&self) -> &FastMap<K, V> { self }
+      #[inline(always)] fn map_mut(&mut self) -> &mut FastMap<K, V> { let $s = self; $mut_e }
+      #[inline] fn from_map(m: FastMap<K, V>) -> Self { $from_e(m) }
+    })+
+  };
 }
-impl<K: Clone, V: Clone> MapStore<K, V> for Arc<FastMap<K, V>> {
-  #[inline(always)]
-  fn map_ref(&self) -> &FastMap<K, V> {
-    self
-  }
-  #[inline]
-  fn map_mut(&mut self) -> &mut FastMap<K, V> {
-    Arc::make_mut(self)
-  }
-  #[inline]
-  fn from_map(m: FastMap<K, V>) -> Self {
-    Arc::new(m)
-  }
+impl_map_store! {
+  FastMap<K, V> [] => |s| s, std::convert::identity;
+  Arc<FastMap<K, V>> [: Clone] => |s| Arc::make_mut(s), Arc::new;
 }
 
 #[derive(Clone, Default)]
@@ -718,10 +682,7 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
     }
   }
   pub(super) fn clear_keep_cap(&mut self) {
-    match self {
-      Self::Map(m) => m.clear(),
-      _ => *self = Self::Empty,
-    }
+    if let Self::Map(m) = self { m.clear() } else { *self = Self::Empty }
   }
   #[inline]
   pub(super) fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<&mut V>
@@ -808,36 +769,27 @@ impl<V> Default for RealmMap<V> {
   }
 }
 macro_rules! realm_map_fwd {
-  ($($m:ident($($a:ident: $t:ty),*) -> $ret:ty => $inner:ident($($ca:expr),*);)+) => {
-    $(pub(super) fn $m(&self $(, $a: $t)*) -> $ret { self.0.$inner($($ca),*) })+
+  ($($(#[$attr:meta])* $m:ident($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $( $(#[$attr])* pub(super) fn $m(&self $(, $a: $t)*) -> $ret { let $s = &self.0; $body } )+
+  };
+  (mut $($m:ident($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $( pub(super) fn $m(&mut self $(, $a: $t)*) -> $ret { let $s = &mut self.0; $body } )+
   };
 }
 impl<V> RealmMap<V> {
   realm_map_fwd! {
-    is_empty() -> bool => is_empty();
-    len() -> usize => len();
+    is_empty() -> bool => |s| s.is_empty();
+    len() -> usize => |s| s.len();
+    #[inline(always)] get(name: &str, realm: RealmId) -> Option<&V> => |s| s.get(name)?.get(&realm);
+    contains(name: &str, realm: RealmId) -> bool => |s| s.get(name).and_then(|r| r.get(&realm)).is_some();
+    contains_name(name: &str) -> bool => |s| s.get(name).is_some();
+    values() -> impl Iterator<Item = &V> => |s| s.values().flat_map(SingleOrMap::values);
   }
-  #[inline(always)]
-  pub(super) fn get(&self, name: &str, realm: RealmId) -> Option<&V> {
-    self.0.get(name)?.get(&realm)
-  }
-  pub(super) fn contains(&self, name: &str, realm: RealmId) -> bool {
-    self.get(name, realm).is_some()
-  }
-  pub(super) fn contains_name(&self, name: &str) -> bool {
-    self.0.get(name).is_some()
-  }
-  pub(super) fn values(&self) -> impl Iterator<Item = &V> {
-    self.0.values().flat_map(SingleOrMap::values)
-  }
-  pub(super) fn get_mut(&mut self, name: &str, realm: RealmId) -> Option<&mut V> {
-    self.0.get_mut(name)?.get_mut(&realm)
-  }
-  pub(super) fn clear(&mut self) {
-    self.0 = SingleOrMap::Empty;
-  }
-  pub(super) fn insert(&mut self, name: Arc<str>, realm: RealmId, value: V) -> Option<V> {
-    self.0.entry_or_default(name).insert(realm, value)
+  realm_map_fwd! { mut
+    get_mut(name: &str, realm: RealmId) -> Option<&mut V> => |s| s.get_mut(name)?.get_mut(&realm);
+    clear() -> () => |s| *s = SingleOrMap::Empty;
+    insert(name: Arc<str>, realm: RealmId, value: V) -> Option<V> => |s| s.entry_or_default(name).insert(realm, value);
+    retain(f: impl FnMut(&V) -> bool) -> () => |s| { let mut f = f; s.retain_kv_mut(|_, sl| sl.retain_kv_mut(|_, v| f(v))); };
   }
   pub(super) fn remove(&mut self, name: &str, realm: RealmId) -> Option<V> {
     let slot = self.0.get_mut(name)?;
@@ -850,9 +802,6 @@ impl<V> RealmMap<V> {
     V: Default,
   {
     self.0.entry_or_default(name).entry_or_default(realm)
-  }
-  pub(super) fn retain(&mut self, mut f: impl FnMut(&V) -> bool) {
-    self.0.retain_kv_mut(|_, sl| sl.retain_kv_mut(|_, v| f(v)));
   }
   pub(super) fn into_values(self) -> impl Iterator<Item = V> {
     self.0.into_values().flat_map(SingleOrMap::into_values)
@@ -916,31 +865,24 @@ impl Drop for AbortSubscription {
   }
 }
 
+macro_rules! abort_fwd {
+  ($($m:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $(pub fn $m$(<$($g)*>)?(&self $(, $a: $t)*) -> $ret { let $s = self; $body })+
+  };
+}
 #[derive(Clone)]
 pub struct AbortSignal {
   pub(super) inner: Arc<AbortInner>,
 }
 impl AbortSignal {
-  pub fn is_aborted(&self) -> bool {
-    self.inner.aborted.load(Ordering::SeqCst)
-  }
-  pub fn reason(&self) -> Option<String> {
-    self.inner.tx.borrow().as_ref().and_then(Clone::clone)
-  }
-  pub fn listener_count(&self) -> usize {
-    lock(&self.inner.listeners).len()
-  }
-  pub fn ptr_eq(&self, other: &Self) -> bool {
-    Arc::ptr_eq(&self.inner, &other.inner)
-  }
-  pub fn on_abort_scoped<F: FnOnce() + Send + 'static>(&self, l: F) -> AbortSubscription {
-    self.register(Box::new(move |_| l()))
-  }
-  pub fn on_abort_with_reason_scoped<F: FnOnce(&str) + Send + 'static>(&self, l: F) -> AbortSubscription {
-    self.register(Box::new(l))
-  }
-  pub fn on_abort<F: FnOnce() + Send + 'static>(&self, l: F) {
-    self.on_abort_scoped(l).detach()
+  abort_fwd! {
+    is_aborted() -> bool => |s| s.inner.aborted.load(Ordering::SeqCst);
+    reason() -> Option<String> => |s| s.inner.tx.borrow().as_ref().and_then(Clone::clone);
+    listener_count() -> usize => |s| lock(&s.inner.listeners).len();
+    ptr_eq(other: &Self) -> bool => |s| Arc::ptr_eq(&s.inner, &other.inner);
+    on_abort_scoped[F: FnOnce() + Send + 'static](l: F) -> AbortSubscription => |s| s.register(Box::new(move |_| l()));
+    on_abort_with_reason_scoped[F: FnOnce(&str) + Send + 'static](l: F) -> AbortSubscription => |s| s.register(Box::new(l));
+    on_abort[F: FnOnce() + Send + 'static](l: F) -> () => |s| s.on_abort_scoped(l).detach();
   }
   pub fn aborted(&self) -> impl Future<Output = ()> + Send + 'static {
     let inner = Arc::clone(&self.inner);
@@ -952,10 +894,7 @@ impl AbortSignal {
   }
   pub fn aborted_with_reason(&self) -> impl Future<Output = String> + Send + 'static {
     let (fut, sig) = (self.aborted(), self.clone());
-    async move {
-      fut.await;
-      sig.reason().unwrap_or_else(|| "aborted".to_owned())
-    }
+    async move { (fut.await, sig.reason().unwrap_or_else(|| "aborted".to_owned())).1 }
   }
   fn register(&self, listener: AbortListener) -> AbortSubscription {
     if !self.is_aborted() {
@@ -995,17 +934,11 @@ impl AbortController {
   pub fn new() -> Self {
     Self { signal: AbortSignal { inner: AbortInner::new(false) } }
   }
-  pub fn signal(&self) -> AbortSignal {
-    self.signal.clone()
-  }
-  pub fn is_aborted(&self) -> bool {
-    self.signal.is_aborted()
-  }
-  pub fn abort(&self) {
-    self.signal.trigger(None)
-  }
-  pub fn abort_with_reason(&self, r: impl Into<String>) {
-    self.signal.trigger(Some(r.into()))
+  abort_fwd! {
+    signal() -> AbortSignal => |s| s.signal.clone();
+    is_aborted() -> bool => |s| s.signal.is_aborted();
+    abort() -> () => |s| s.signal.trigger(None);
+    abort_with_reason(r: impl Into<String>) -> () => |s| s.signal.trigger(Some(r.into()));
   }
 }
 
