@@ -708,32 +708,29 @@ impl ServiceRegistryInner {
       return Vec::new();
     }
     let rev = read(&self.reverse_aliases);
-    let mut out = Vec::new();
-    let mut seen = crate::utils::FastSet::default();
-    let mut queue: Vec<(Arc<str>, RealmId, usize)> = Vec::new();
-    if let Some(bucket) = rev.get(name, realm) {
-      for link in bucket.values() {
-        if seen.insert(link.binding_id) {
-          queue.push((Arc::clone(&link.name), link.realm, 1));
-          out.push(link.clone());
-        }
-      }
-    }
-    let mut head = 0;
-    while head < queue.len() {
-      let (cur_name, cur_realm, depth) = queue[head].clone();
-      head += 1;
-      if depth >= MAX_ALIAS_HOPS {
-        continue;
-      }
-      if let Some(bucket) = rev.get(&cur_name, cur_realm) {
+    let (mut out, mut seen, mut queue) = (Vec::new(), crate::utils::FastSet::default(), Vec::<(Arc<str>, RealmId, usize)>::new());
+    let mut head = 0usize;
+    let mut cur_name: &str = name;
+    let mut cur_realm = realm;
+    let mut depth = 0usize;
+    loop {
+      if let Some(bucket) = rev.get(cur_name, cur_realm) {
         for link in bucket.values() {
           if seen.insert(link.binding_id) {
-            queue.push((Arc::clone(&link.name), link.realm, depth + 1));
+            if depth + 1 < MAX_ALIAS_HOPS {
+              queue.push((Arc::clone(&link.name), link.realm, depth + 1));
+            }
             out.push(link.clone());
           }
         }
       }
+      if head >= queue.len() {
+        break;
+      }
+      cur_name = &queue[head].0;
+      cur_realm = queue[head].1;
+      depth = queue[head].2;
+      head += 1;
     }
     out
   }
@@ -744,23 +741,17 @@ impl ServiceRegistryInner {
     let mut path: Vec<(Arc<str>, RealmId)> = vec![(Arc::from(alias_name), alias_realm), (Arc::from(target_name), target_realm)];
     let (mut cur_name, mut cur_hash, mut cur_realm): (Arc<str>, u64, RealmId) = (Arc::from(target_name), target_hash, target_realm);
     for _ in 1..=MAX_ALIAS_HOPS {
-      let next = {
-        let guard = self.by_name[self.shard_idx(cur_hash, cur_realm)].load();
-        match guard.get(&cur_name, cur_realm) {
-          Some(e) => match &e.data {
-            SlotData::Alias { target, target_hash, target_realm } => Some((Arc::clone(target), *target_hash, *target_realm)),
-            _ => None,
-          },
-          None => None,
-        }
-      };
+      let next = self.by_name[self.shard_idx(cur_hash, cur_realm)].load().get(&cur_name, cur_realm).and_then(|e| match &e.data {
+        SlotData::Alias { target, target_hash, target_realm } => Some((Arc::clone(target), *target_hash, *target_realm)),
+        _ => None,
+      });
       let Some((next_name, next_hash, next_realm)) = next else {
         return Ok(());
       };
-      let hit_cycle = (next_name.as_ref() == alias_name && next_realm == alias_realm) || path.iter().any(|(n, r)| n.as_ref() == next_name.as_ref() && *r == next_realm);
+      let hit_cycle = path.iter().any(|(n, r)| n.as_ref() == next_name.as_ref() && *r == next_realm);
       path.push((Arc::clone(&next_name), next_realm));
       if hit_cycle {
-        return Err(CoreError::CircularDependency { component, cycle: path.into_iter().map(|(n, _)| n.as_ref().to_owned()).collect() });
+        break;
       }
       (cur_name, cur_hash, cur_realm) = (next_name, next_hash, next_realm);
     }

@@ -2419,19 +2419,17 @@ impl WildcardRegistry {
       true
     }
   }
-  fn remove_for_key(&self, wk: &WildcardKey, pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
-    let r = self.store.remove_matching_key(wk, pred, |_| false, |c| c);
-    if !r.is_empty() {
-      self.bump_epochs(r.iter().any(|e| e.is_sync_wildcard()));
+  fn finish_remove(&self, removed: Vec<Arc<HookEntry>>) -> Vec<Arc<HookEntry>> {
+    if !removed.is_empty() {
+      self.bump_epochs(removed.iter().any(|e| e.is_sync_wildcard()));
     }
-    r
+    removed
+  }
+  fn remove_for_key(&self, wk: &WildcardKey, pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
+    self.finish_remove(self.store.remove_matching_key(wk, pred, |_| false, |c| c))
   }
   fn remove_matching(&self, pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
-    let r = self.store.remove_matching_all(pred, |_, _| false, |c, _| c);
-    if !r.is_empty() {
-      self.bump_epochs(r.iter().any(|e| e.is_sync_wildcard()));
-    }
-    r
+    self.finish_remove(self.store.remove_matching_all(pred, |_, _| false, |c, _| c))
   }
   fn apply_key(next: &mut WildcardIndex, wk: &WildcardKey, bucket: Option<&TopicBuckets>) {
     match wk {
@@ -3714,14 +3712,24 @@ impl EventBus {
     PollMutAsync::Done(Ok((cur, len != 0 && control.is_propagation_stopped())))
   }
   #[inline(always)]
+  fn poll_fast_snap<'a, D: FastAsyncDriver<'a>>(cx: &mut TaskContext<'_>, shard: &'a EventShard, snap: &Arc<HookSnap>, scope: &'a Scope, input: D::Input) -> Result<FastDriverStep<'a, D>, D::Input> {
+    let Some(fast) = snap.fast.as_ref().and_then(|a| a.downcast_ref::<D::Fast>()) else { return Err(input) };
+    let fctx = FastSliceCtx { name: D::NAME, snap, bus_disp_ep: &shard.dispose_epoch, scope };
+    Ok(D::into_pending(shard, snap, D::poll_slice(cx, fctx, fast, 0, input)))
+  }
+  #[inline(always)]
   fn drive_fast_async<'a, D: FastAsyncDriver<'a> + 'a>(&'a self, scope: &'a Scope, input: D::Input) -> impl Future<Output = D::Output> + 'a {
     Self::drive_fast_async_inner::<D, _>(scope, input, move |cx, input| {
       let mut input_opt = Some(input);
       match self.try_load_fast_clean(const { hash_str_const(D::NAME) }, D::NAME, D::FLAG_MASK, |shard, snap| {
-        let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<D::Fast>())?;
         let inp = input_opt.take()?;
-        let fctx = FastSliceCtx { name: D::NAME, snap, bus_disp_ep: &shard.dispose_epoch, scope };
-        Some(D::into_pending(shard, snap, D::poll_slice(cx, fctx, fast, 0, inp)))
+        match Self::poll_fast_snap::<D>(cx, shard, snap, scope, inp) {
+          Ok(step) => Some(step),
+          Err(inp) => {
+            input_opt = Some(inp);
+            None
+          }
+        }
       }) {
         CleanSnap::Empty => Ok(FastStep::Done(D::empty_output(input_opt.unwrap()))),
         CleanSnap::Fast(step) => Ok(step),
@@ -3731,11 +3739,7 @@ impl EventBus {
   }
   #[cold]
   fn drive_fast_async_snap<'a, D: FastAsyncDriver<'a> + 'a>(shard: &'a EventShard, snap: Arc<HookSnap>, scope: &'a Scope, input: D::Input) -> impl Future<Output = D::Output> + 'a {
-    Self::drive_fast_async_inner::<D, _>(scope, input, move |cx, input| {
-      let Some(fast) = snap.fast.as_ref().and_then(|a| a.downcast_ref::<D::Fast>()) else { return Ok(FastStep::Done(D::empty_output(input))) };
-      let fctx = FastSliceCtx { name: D::NAME, snap: &snap, bus_disp_ep: &shard.dispose_epoch, scope };
-      Ok(D::into_pending(shard, &snap, D::poll_slice(cx, fctx, fast, 0, input)))
-    })
+    Self::drive_fast_async_inner::<D, _>(scope, input, move |cx, input| Ok(Self::poll_fast_snap::<D>(cx, shard, &snap, scope, input).unwrap_or_else(|inp| FastStep::Done(D::empty_output(inp)))))
   }
   #[inline(always)]
   fn drive_fast_async_inner<'a, D: FastAsyncDriver<'a> + 'a, S: FnOnce(&mut TaskContext<'_>, D::Input) -> Result<FastStep<D::Output, D::LastState, D::MoreState>, BoxFuture<'a, D::Output>> + 'a>(
@@ -3916,10 +3920,17 @@ impl EventBus {
       CleanSnap::Miss => self.emit_async_slow::<E>(scope, payload, Some(concurrency)).await,
     }
   }
-  async fn drain_bounded<Fut: Future>(futs: &mut futures_util::stream::FuturesUnordered<Fut>, limit: usize, mut on_item: impl FnMut(Fut::Output)) {
+  async fn drain_bounded<Fut: Future<Output = (Option<ListenerTrace>, Option<String>)>>(
+    futs: &mut futures_util::stream::FuturesUnordered<Fut>, limit: usize, errors: &mut Vec<String>, called: &mut Vec<ListenerTrace>,
+  ) {
     while futs.len() >= limit {
-      if let Some(item) = futs.next().await {
-        on_item(item);
+      if let Some((trace, err)) = futs.next().await {
+        if let Some(e) = err {
+          errors.push(e);
+        }
+        if let Some(t) = trace {
+          called.push(t);
+        }
       }
     }
   }
@@ -3932,15 +3943,7 @@ impl EventBus {
       let mut futs = futures_util::stream::FuturesUnordered::new();
       for h in entries.iter() {
         if limit > 1 {
-          Self::drain_bounded(&mut futs, limit, |(trace, err): (Option<ListenerTrace>, Option<String>)| {
-            if let Some(e) = err {
-              errors.push(e);
-            }
-            if let Some(t) = trace {
-              acc.called.push(t);
-            }
-          })
-          .await;
+          Self::drain_bounded(&mut futs, limit, &mut errors, &mut acc.called).await;
         }
         if let Err(reason) = h.check_eligible(scope) {
           acc.skip::<TRACED>(h, reason);
@@ -3984,15 +3987,7 @@ impl EventBus {
         }
       }
       if limit > 1 {
-        Self::drain_bounded(&mut futs, 1, |(trace, err)| {
-          if let Some(e) = err {
-            errors.push(e);
-          }
-          if let Some(t) = trace {
-            acc.called.push(t);
-          }
-        })
-        .await;
+        Self::drain_bounded(&mut futs, 1, &mut errors, &mut acc.called).await;
       }
     }
     drop(guard);
@@ -4633,6 +4628,15 @@ impl Context {
   async fn catch_fut_panic<O>(name: &str, fut: impl Future<Output = Result<O, CoreError>>) -> Result<O, CoreError> {
     AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name)))
   }
+  async fn run_fast_cascade<E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static>(
+    bus: &Arc<EventBus>, nh: u64, snap_ep: u64, layers: FastCascade<E::Payload, E::Output>, payload: Arc<E::Payload>, inner: F,
+  ) -> Result<E::Output, CoreError> {
+    if layers.is_empty() {
+      return catch_async_res(E::NAME, inner).await;
+    }
+    let runner = FastCascadeRunner { payload, bus: Arc::clone(bus), shard_idx: bus.shard_idx_hashed(nh), snap_ep };
+    Self::catch_fut_panic(E::NAME, run_cascade_with(layers, E::NAME, runner, inner)).await
+  }
   pub async fn cascade_async<E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static>(
     &self, payload: Arc<E::Payload>, inner: F,
   ) -> Result<E::Output, CoreError> {
@@ -4641,14 +4645,7 @@ impl Context {
       s.all_unscoped.then(|| s.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).map(|l| (Arc::clone(l), s.dispose_epoch))).flatten()
     }) {
       CleanSnap::Empty => catch_async_res(E::NAME, inner).await,
-      CleanSnap::Fast((layers, snap_ep)) => {
-        if layers.is_empty() {
-          catch_async_res(E::NAME, inner).await
-        } else {
-          let runner = FastCascadeRunner { payload, bus: Arc::clone(bus), shard_idx: bus.shard_idx_hashed(nh), snap_ep };
-          Self::catch_fut_panic(E::NAME, run_cascade_with(layers, E::NAME, runner, inner)).await
-        }
-      }
+      CleanSnap::Fast((layers, snap_ep)) => Self::run_fast_cascade::<E, F>(bus, nh, snap_ep, layers, payload, inner).await,
       CleanSnap::Miss if bus.is_observed_or_tracing() => self.cascade_async_traced::<E, F>(payload, inner).await.0,
       CleanSnap::Miss => self.cascade_async_inner::<false, E, F>(payload, inner).await.0,
     }
@@ -4673,17 +4670,16 @@ impl Context {
       && let Some(fast) = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>())
     {
       let layers = Arc::clone(fast);
-      if layers.is_empty() {
-        return (catch_async_res(E::NAME, inner).await, None);
-      }
-      let fut = if snap.all_unscoped {
-        let runner = FastCascadeRunner { payload, bus: Arc::clone(&bus), shard_idx: bus.shard_idx_hashed(nh), snap_ep: snap.dispose_epoch };
-        run_cascade_with(layers, E::NAME, runner, inner)
+      let res = if snap.all_unscoped {
+        Self::run_fast_cascade::<E, F>(&bus, nh, snap.dispose_epoch, layers, payload, inner).await
+      } else if layers.is_empty() {
+        catch_async_res(E::NAME, inner).await
       } else {
         let scope = scope.clone();
-        run_cascade(layers, E::NAME, move |(e, f), make_next| (e.matches(&scope) && e.is_alive()).then(|| f(Arc::clone(&payload), make_next())), inner)
+        let fut = run_cascade(layers, E::NAME, move |(e, f), make_next| (e.matches(&scope) && e.is_alive()).then(|| f(Arc::clone(&payload), make_next())), inner);
+        Self::catch_fut_panic(E::NAME, fut).await
       };
-      return (Self::catch_fut_panic(E::NAME, fut).await, None);
+      return (res, None);
     }
     type Layer<P, O> = (usize, Arc<HookEntry>, Option<TypedAsyncCascade<P, O>>);
     let mut layers: Vec<Layer<E::Payload, E::Output>> = Vec::with_capacity(snap.entries.len());
@@ -4836,12 +4832,10 @@ pub struct EventEmitter {
 }
 impl_debug! { EventEmitter: |s, f| f.debug_struct("EventEmitter").field("fiber_id", &s.ctx.fiber().id()).finish(); }
 macro_rules! emitter_fwd {
-  ($(sync $name:ident $([$($g:tt)*])? ($($a:ident : $t:ty),*) -> $ret:ty $(=> $m:ident $(::<$($tg:ty),*>)?)?;)* $(async $aname:ident [$($ag:tt)*] ($($aa:ident : $at:ty),*) -> $aret:ty => $am:ident $(::<$($atg:ty),*>)?;)*) => {
-    $(#[inline] pub fn $name $(<$($g)*>)? (&self $(, $a: $t)*) -> $ret { emitter_fwd!(@call self, $name $(, $m $(::<$($tg),*>)?)?, ($($a),*)) })*
-    $(pub async fn $aname<$($ag)*>(&self $(, $aa: $at)*) -> $aret { self.ctx.$am$(::<$($atg),*>)?($($aa),*).await })*
+  ($(sync $name:ident $([$($g:tt)*])? ($($a:ident : $t:ty),*) -> $ret:ty $(=> <$($tg:ty),*>)?;)* $(async $aname:ident [$($ag:tt)*] ($($aa:ident : $at:ty),*) -> $aret:ty $(=> <$($atg:ty),*>)?;)*) => {
+    $(#[inline] pub fn $name $(<$($g)*>)? (&self $(, $a: $t)*) -> $ret { self.ctx.$name$(::<$($tg),*>)?($($a),*) })*
+    $(pub async fn $aname<$($ag)*>(&self $(, $aa: $at)*) -> $aret { self.ctx.$aname$(::<$($atg),*>)?($($aa),*).await })*
   };
-  (@call $s:ident, $name:ident, ($($a:ident),*)) => { $s.ctx.$name($($a),*) };
-  (@call $s:ident, $name:ident, $m:ident $(::<$($tg:ty),*>)?, ($($a:ident),*)) => { $s.ctx.$m$(::<$($tg),*>)?($($a),*) };
 }
 impl EventEmitter {
   pub fn with_child_scope(&self) -> Self {
@@ -4872,31 +4866,31 @@ impl EventEmitter {
     sync event_trace_report () -> EventTraceReport;
     sync has_event_listener_observer () -> bool;
     sync max_listeners () -> usize;
-    sync has_hooks_of [E: EventKey] () -> bool => has_hooks_of::<E>;
-    sync has_hooks_in_scope_of [E: EventKey] () -> bool => has_hooks_in_scope_of::<E>;
-    sync listener_count_of [E: EventKey] () -> usize => listener_count_of::<E>;
-    sync listener_count_in_scope_of [E: EventKey] () -> usize => listener_count_in_scope_of::<E>;
-    sync emit [E: EventKey<Mode = SyncMode>] (payload: &E::Payload) -> Result<(), AggregateError> => emit::<E>;
-    sync emit_with [E: EventKey<Mode = SyncMode>] (make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => emit_with::<E>;
-    sync emit_mut [E: EventKey<Mode = MutSyncMode>] (payload: &mut E::Payload) -> Result<bool, AggregateError> => emit_mut::<E>;
-    sync emit_mut_with [E: EventKey<Mode = MutSyncMode>] (make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError> => emit_mut_with::<E>;
-    sync emit_traced [E: EventKey<Mode = SyncMode>] (payload: &E::Payload) -> DispatchReport => emit_traced::<E>;
-    sync emit_mut_traced [E: EventKey<Mode = MutSyncMode>] (payload: &mut E::Payload) -> DispatchReport => emit_mut_traced::<E>;
-    sync bail [E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static] (payload: &E::Payload) -> Result<Option<R>, CoreError> => bail::<E, R>;
-    sync bail_traced [E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static] (payload: &E::Payload) -> (Result<Option<R>, CoreError>, DispatchReport) => bail_traced::<E, R>;
-    async emit_mut_async [E: EventKey<Mode = MutAsyncMode>] (payload: E::Payload) -> Result<(E::Payload, bool), CoreError> => emit_mut_async::<E>;
-    async emit_mut_async_with [E: EventKey<Mode = MutAsyncMode>] (make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError> => emit_mut_async_with::<E>;
-    async emit_async [E: EventKey<Mode = AsyncMode>] (payload: Arc<E::Payload>) -> Result<(), AggregateError> => emit_async::<E>;
-    async emit_async_with [E: EventKey<Mode = AsyncMode>] (make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => emit_async_with::<E>;
-    async emit_async_parallel [E: EventKey<Mode = AsyncMode>] (payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError> => emit_async_parallel::<E>;
-    async emit_async_parallel_with [E: EventKey<Mode = AsyncMode>] (make_payload: impl FnOnce() -> E::Payload, concurrency: usize) -> Result<(), AggregateError> => emit_async_parallel_with::<E>;
-    async emit_async_traced [E: EventKey<Mode = AsyncMode>] (payload: Arc<E::Payload>) -> DispatchReport => emit_async_traced::<E>;
-    async emit_async_parallel_traced [E: EventKey<Mode = AsyncMode>] (payload: Arc<E::Payload>, concurrency: usize) -> DispatchReport => emit_async_parallel_traced::<E>;
-    async emit_mut_async_traced [E: EventKey<Mode = MutAsyncMode>] (payload: E::Payload) -> (Option<E::Payload>, DispatchReport) => emit_mut_async_traced::<E>;
-    async bail_async [E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static] (payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> => bail_async::<E, R>;
-    async bail_async_traced [E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static] (payload: Arc<E::Payload>) -> (Result<Option<R>, CoreError>, DispatchReport) => bail_async_traced::<E, R>;
-    async cascade_async [E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static] (payload: Arc<E::Payload>, inner: F) -> Result<E::Output, CoreError> => cascade_async::<E, F>;
-    async cascade_async_traced [E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static] (payload: Arc<E::Payload>, inner: F) -> (Result<E::Output, CoreError>, DispatchReport) => cascade_async_traced::<E, F>;
+    sync has_hooks_of [E: EventKey] () -> bool => <E>;
+    sync has_hooks_in_scope_of [E: EventKey] () -> bool => <E>;
+    sync listener_count_of [E: EventKey] () -> usize => <E>;
+    sync listener_count_in_scope_of [E: EventKey] () -> usize => <E>;
+    sync emit [E: EventKey<Mode = SyncMode>] (payload: &E::Payload) -> Result<(), AggregateError> => <E>;
+    sync emit_with [E: EventKey<Mode = SyncMode>] (make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => <E>;
+    sync emit_mut [E: EventKey<Mode = MutSyncMode>] (payload: &mut E::Payload) -> Result<bool, AggregateError> => <E>;
+    sync emit_mut_with [E: EventKey<Mode = MutSyncMode>] (make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError> => <E>;
+    sync emit_traced [E: EventKey<Mode = SyncMode>] (payload: &E::Payload) -> DispatchReport => <E>;
+    sync emit_mut_traced [E: EventKey<Mode = MutSyncMode>] (payload: &mut E::Payload) -> DispatchReport => <E>;
+    sync bail [E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static] (payload: &E::Payload) -> Result<Option<R>, CoreError> => <E, R>;
+    sync bail_traced [E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static] (payload: &E::Payload) -> (Result<Option<R>, CoreError>, DispatchReport) => <E, R>;
+    async emit_mut_async [E: EventKey<Mode = MutAsyncMode>] (payload: E::Payload) -> Result<(E::Payload, bool), CoreError> => <E>;
+    async emit_mut_async_with [E: EventKey<Mode = MutAsyncMode>] (make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError> => <E>;
+    async emit_async [E: EventKey<Mode = AsyncMode>] (payload: Arc<E::Payload>) -> Result<(), AggregateError> => <E>;
+    async emit_async_with [E: EventKey<Mode = AsyncMode>] (make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => <E>;
+    async emit_async_parallel [E: EventKey<Mode = AsyncMode>] (payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError> => <E>;
+    async emit_async_parallel_with [E: EventKey<Mode = AsyncMode>] (make_payload: impl FnOnce() -> E::Payload, concurrency: usize) -> Result<(), AggregateError> => <E>;
+    async emit_async_traced [E: EventKey<Mode = AsyncMode>] (payload: Arc<E::Payload>) -> DispatchReport => <E>;
+    async emit_async_parallel_traced [E: EventKey<Mode = AsyncMode>] (payload: Arc<E::Payload>, concurrency: usize) -> DispatchReport => <E>;
+    async emit_mut_async_traced [E: EventKey<Mode = MutAsyncMode>] (payload: E::Payload) -> (Option<E::Payload>, DispatchReport) => <E>;
+    async bail_async [E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static] (payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> => <E, R>;
+    async bail_async_traced [E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static] (payload: Arc<E::Payload>) -> (Result<Option<R>, CoreError>, DispatchReport) => <E, R>;
+    async cascade_async [E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static] (payload: Arc<E::Payload>, inner: F) -> Result<E::Output, CoreError> => <E, F>;
+    async cascade_async_traced [E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static] (payload: Arc<E::Payload>, inner: F) -> (Result<E::Output, CoreError>, DispatchReport) => <E, F>;
   }
 }
 
@@ -4938,6 +4932,7 @@ enum FastStep<O, L, M> {
   Last(L),
   More(Box<M>),
 }
+type FastDriverStep<'a, D> = FastStep<<D as FastAsyncDriver<'a>>::Output, <D as FastAsyncDriver<'a>>::LastState, <D as FastAsyncDriver<'a>>::MoreState>;
 trait FastAsyncDriver<'a> {
   const NAME: &'static str;
   const FLAG_MASK: u64;
