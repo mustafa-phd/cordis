@@ -728,6 +728,7 @@ define_router!(
       let mut resp = (e.handler)(req, p);
       if strip {
         resp.body.clear();
+        resp.trailers = None;
       }
       resp
     }),

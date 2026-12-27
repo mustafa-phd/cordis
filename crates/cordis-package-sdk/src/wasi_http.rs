@@ -689,15 +689,17 @@ impl ResponseWriter {
     self.inner.start(status, headers, self.suppress_body)
   }
   pub fn send(self, response: Response) -> Result<(), HttpError> {
+    let trailers = response.trailers.filter(|t| !t.is_empty());
+    if let Some(trailers) = trailers.as_ref() {
+      validate_outgoing_trailers(trailers)?;
+    }
     let suppress = self.suppress_body;
+    let encoded_trailers = imp::encode_trailers(trailers, suppress)?;
     let mut writer = self.start(response.status, response.headers)?;
     if !suppress {
       writer.write_chunk(&response.body)?;
     }
-    match response.trailers {
-      Some(trailers) if !trailers.is_empty() => writer.finish_with_trailers(trailers),
-      _ => writer.finish(),
-    }
+    writer.inner.finish_with_encoded_trailers(encoded_trailers)
   }
 }
 
@@ -978,6 +980,13 @@ mod imp {
     }
     st.blocking_flush().map_err(map_write_err)
   }
+  pub(super) type EncodedTrailers = Option<types::Fields>;
+  pub(super) fn encode_trailers(trailers: Option<HttpHeaders>, suppress_body: bool) -> Result<EncodedTrailers, HttpError> {
+    if suppress_body {
+      return Ok(None);
+    }
+    encode_outgoing_trailers(trailers.as_ref())
+  }
   pub(super) struct OutgoingBodyInner {
     body: Option<types::OutgoingBody>,
     stream: Option<OutputStream>,
@@ -988,11 +997,15 @@ mod imp {
     }
 
     pub(super) fn finish(&mut self) -> Result<(), HttpError> {
-      self.finish_with_trailers(None)
+      self.finish_with_encoded_trailers(None)
     }
 
     pub(super) fn finish_with_trailers(&mut self, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
       let encoded = trailers.as_ref().map(encode_headers).transpose()?;
+      self.finish_with_encoded_trailers(encoded)
+    }
+
+    pub(super) fn finish_with_encoded_trailers(&mut self, encoded: EncodedTrailers) -> Result<(), HttpError> {
       let _ = self.stream.take();
       if let Some(b) = self.body.take() {
         types::OutgoingBody::finish(b, encoded).map_err(|e| map_error_code(&e))?;
@@ -1029,7 +1042,7 @@ mod imp {
       if self.send_fallback_on_drop
         && let Some(out) = self.outparam.borrow_mut().take()
       {
-        write_response_out(out, Response::internal_error("streaming HTTP response writer dropped without starting a response"));
+        write_response_out(out, Response::internal_error("streaming HTTP response writer dropped without starting a response"), false);
       }
     }
   }
@@ -1048,14 +1061,21 @@ mod imp {
     }
     types::OutgoingBody::finish(body, trailers).map_err(|e| map_error_code(&e))
   }
-  fn write_response_out(response_out: types::ResponseOutparam, resp: Response) {
-    let (fields, status, payload, trailers) = match (encode_headers(&resp.headers), encode_outgoing_trailers(resp.trailers.as_ref())) {
+  fn write_response_out(response_out: types::ResponseOutparam, mut resp: Response, suppress_body: bool) {
+    if suppress_body {
+      resp.body.clear();
+      resp.trailers = None;
+    }
+    let (fields, status, mut payload, trailers) = match (encode_headers(&resp.headers), encode_outgoing_trailers(resp.trailers.as_ref())) {
       (Ok(f), Ok(t)) => (f, resp.status, resp.body, t),
       (Err(err), _) | (_, Err(err)) => {
         let fb = Response::internal_error(err.to_string());
         (encode_headers(&fb.headers).unwrap_or_else(|_| types::Fields::new()), 500, fb.body, None)
       }
     };
+    if suppress_body {
+      payload.clear();
+    }
     let out_resp = types::OutgoingResponse::new(fields);
     if out_resp.set_status_code(status).is_err() {
       let _ = out_resp.set_status_code(500);
@@ -1073,20 +1093,22 @@ mod imp {
   }
   pub(super) fn handle_incoming<H: HttpHandler>(request: types::IncomingRequest, response_out: types::ResponseOutparam) {
     let (method, path_with_query, scheme, authority, headers) = incoming_meta(&request);
+    let is_head = method == Method::Head;
     let body = match open_incoming_body(request) {
       Ok(mut stream) => match stream.read_to_end(H::max_request_body_bytes()) {
         Ok(bytes) => bytes,
-        Err(err) => return write_response_out(response_out, err.to_response()),
+        Err(err) => return write_response_out(response_out, err.to_response(), is_head),
       },
-      Err(msg) => return write_response_out(response_out, Response::internal_error(msg)),
+      Err(msg) => return write_response_out(response_out, Response::internal_error(msg), is_head),
     };
-    write_response_out(response_out, H::handle(Request { method, path_with_query, scheme, authority, headers, body }).into_response());
+    write_response_out(response_out, H::handle(Request { method, path_with_query, scheme, authority, headers, body }).into_response(), is_head);
   }
   pub(super) fn handle_streaming_incoming<H: StreamingHttpHandler>(request: types::IncomingRequest, response_out: types::ResponseOutparam) {
     let (method, path_with_query, scheme, authority, headers) = incoming_meta(&request);
+    let is_head = method == Method::Head;
     let body = match open_incoming_body(request) {
       Ok(b) => b,
-      Err(msg) => return write_response_out(response_out, Response::internal_error(msg)),
+      Err(msg) => return write_response_out(response_out, Response::internal_error(msg), is_head),
     };
     let slot = Rc::new(RefCell::new(Some(response_out)));
     let res = H::handle(
@@ -1094,7 +1116,7 @@ mod imp {
       ResponseWriter { inner: ResponseWriterInner { outparam: Rc::clone(&slot), send_fallback_on_drop: false }, suppress_body: false },
     );
     if let Some(out) = slot.borrow_mut().take() {
-      write_response_out(out, res.err().map_or_else(|| Response::internal_error("streaming HTTP handler returned without starting a response"), |e| e.to_response()));
+      write_response_out(out, res.err().map_or_else(|| Response::internal_error("streaming HTTP handler returned without starting a response"), |e| e.to_response()), is_head);
     }
   }
   fn build_outgoing_request(request: &Request, options: Option<&RequestOptions>) -> Result<(types::OutgoingRequest, Option<types::RequestOptions>), HttpError> {
@@ -1241,6 +1263,10 @@ mod imp {
       Ok(self.trailers.clone())
     }
   }
+  pub(super) type EncodedTrailers = Option<HttpHeaders>;
+  pub(super) fn encode_trailers(trailers: Option<HttpHeaders>, suppress_body: bool) -> Result<EncodedTrailers, HttpError> {
+    Ok((!suppress_body).then_some(trailers).flatten().filter(|t| !t.is_empty()))
+  }
   pub(super) struct OutgoingBodyInner {
     slot: Option<Rc<RefCell<Option<Response>>>>,
   }
@@ -1269,6 +1295,10 @@ mod imp {
         resp.trailers = trailers.filter(|t| !t.is_empty());
       }
       Ok(())
+    }
+
+    pub(super) fn finish_with_encoded_trailers(&mut self, trailers: EncodedTrailers) -> Result<(), HttpError> {
+      self.finish_with_trailers(trailers)
     }
   }
   pub(super) struct ResponseWriterInner {

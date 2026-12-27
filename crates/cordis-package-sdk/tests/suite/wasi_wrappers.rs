@@ -844,3 +844,124 @@ fn wasi_http_incoming_and_outgoing_trailers() {
     assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error for {forbidden}: {err:?}");
   }
 }
+
+#[test]
+fn wasi_http_response_writer_send_validates_trailers_before_committing() {
+  use cordis_package_sdk::wasi_http::{HttpHeaders, ResponseWriter, StreamingHttpHandler, StreamingRequest, StreamingRouter, dispatch_streaming_handler};
+
+  fn mk_trailers(name: &str, value: &str) -> HttpHeaders {
+    let mut trailers = HttpHeaders::new();
+    trailers.append(name, value);
+    trailers
+  }
+
+  struct SendTrailersHandler;
+  impl StreamingHttpHandler for SendTrailersHandler {
+    fn handle(request: StreamingRequest, response: ResponseWriter) -> Result<(), HttpError> {
+      match request.path() {
+        "/valid" => response.send(Response::text("ok-body").header("x-hdr", "1").with_trailers(mk_trailers("x-digest", "abc123"))),
+        "/empty-some" => {
+          let mut resp = Response::text("empty-trailers-body");
+          resp.trailers = Some(HttpHeaders::new());
+          response.send(resp)
+        }
+        "/forbidden" => response.send(Response::text("bad").with_trailers(mk_trailers("content-length", "3"))),
+        "/invalid" => response.send(Response::text("bad").with_trailers(mk_trailers("x-bad\r\nname", "val"))),
+        "/forbidden-swallow" => {
+          let err = response.send(Response::text("bad").with_trailers(mk_trailers("set-cookie", "a=1"))).expect_err("forbidden trailer must fail");
+          assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
+          Ok(())
+        }
+        "/invalid-swallow" => {
+          let err = response.send(Response::text("bad").with_trailers(mk_trailers("x-bad\r\nname", "val"))).expect_err("invalid trailer must fail");
+          assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
+          Ok(())
+        }
+        _ => response.send(Response::not_found("missing")),
+      }
+    }
+  }
+
+  let valid = dispatch_streaming_handler::<SendTrailersHandler>(Request::get("/valid")).expect("valid trailers via ResponseWriter::send");
+  assert_eq!((valid.status_code(), valid.body_text().unwrap(), valid.header_value("x-hdr")), (200, "ok-body", Some("1")));
+  assert_eq!(valid.trailers().and_then(|t| t.get("x-digest")), Some("abc123"));
+
+  let empty_some = dispatch_streaming_handler::<SendTrailersHandler>(Request::get("/empty-some")).expect("Some(empty) trailers treated as absent");
+  assert_eq!((empty_some.status_code(), empty_some.body_text().unwrap()), (200, "empty-trailers-body"));
+  assert!(empty_some.trailers().is_none());
+
+  for path in ["/forbidden", "/invalid"] {
+    let err = dispatch_streaming_handler::<SendTrailersHandler>(Request::get(path)).expect_err("invalid/forbidden trailer must fail");
+    assert!(matches!(err, HttpError::InvalidHeader(_)), "path {path}: {err:?}");
+  }
+
+  for path in ["/forbidden-swallow", "/invalid-swallow"] {
+    let err = dispatch_streaming_handler::<SendTrailersHandler>(Request::get(path)).expect_err("slot must remain uncommitted after trailer error");
+    assert!(matches!(err, HttpError::Transport(ref msg) if msg.contains("without starting a response")), "path {path}: {err:?}");
+  }
+
+  let mut router = StreamingRouter::new();
+  router
+    .get("/valid", |_, _, w| w.send(Response::text("router-body").header("x-route", "ok").with_trailers(mk_trailers("x-digest", "deadbeef"))))
+    .get("/empty-some", |_, _, w| {
+      let mut resp = Response::text("router-empty");
+      resp.trailers = Some(HttpHeaders::new());
+      w.send(resp)
+    })
+    .get("/forbidden", |_, _, w| w.send(Response::text("bad").with_trailers(mk_trailers("content-length", "3"))))
+    .get("/invalid", |_, _, w| w.send(Response::text("bad").with_trailers(mk_trailers("x-bad\r\nname", "val"))))
+    .get("/forbidden-swallow", |_, _, w| {
+      let err = w.send(Response::text("bad").with_trailers(mk_trailers("content-length", "3"))).expect_err("forbidden trailer must fail");
+      assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
+      Ok(())
+    })
+    .get("/invalid-swallow", |_, _, w| {
+      let err = w.send(Response::text("bad").with_trailers(mk_trailers("x-bad\r\nname", "val"))).expect_err("invalid trailer must fail");
+      assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
+      Ok(())
+    });
+
+  let r_get = router.handle_buffered(Request::get("/valid")).expect("GET via StreamingRouter::handle_buffered");
+  assert_eq!((r_get.status_code(), r_get.body_text().unwrap(), r_get.header_value("x-route")), (200, "router-body", Some("ok")));
+  assert_eq!(r_get.trailers().and_then(|t| t.get("x-digest")), Some("deadbeef"));
+
+  let r_head = router.handle_buffered(Request::head("/valid")).expect("HEAD fallback suppresses body and trailers in ResponseWriter::send");
+  assert_eq!((r_head.status_code(), r_head.body_text().unwrap(), r_head.header_value("x-route")), (200, "", Some("ok")));
+  assert!(r_head.trailers().is_none());
+
+  let r_empty = router.handle_buffered(Request::get("/empty-some")).expect("Some(empty) trailers via StreamingRouter");
+  assert_eq!((r_empty.status_code(), r_empty.body_text().unwrap()), (200, "router-empty"));
+  assert!(r_empty.trailers().is_none());
+
+  for req in [Request::get("/forbidden"), Request::head("/forbidden"), Request::get("/invalid"), Request::head("/invalid")] {
+    let err = router.handle_buffered(req).expect_err("invalid/forbidden trailer must fail");
+    assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
+  }
+
+  for req in [Request::get("/forbidden-swallow"), Request::head("/forbidden-swallow"), Request::get("/invalid-swallow"), Request::head("/invalid-swallow")] {
+    let err = router.handle_buffered(req).expect_err("slot must remain uncommitted after trailer error");
+    assert!(matches!(err, HttpError::Transport(ref msg) if msg.contains("without starting a response")), "unexpected error: {err:?}");
+  }
+}
+
+#[test]
+fn wasi_http_router_head_fallback_strips_body_and_trailers() {
+  use cordis_package_sdk::wasi_http::{HttpHeaders, Router};
+
+  let mut router = Router::new();
+  router.get("/report", |_, _| {
+    let mut trailers = HttpHeaders::new();
+    trailers.append("x-digest", "sha256:999");
+    Response::text("report-body").header("x-report", "v1").with_trailers(trailers)
+  });
+
+  let get_resp = router.handle(Request::get("/report"));
+  assert_eq!((get_resp.status_code(), get_resp.body_text().unwrap()), (200, "report-body"));
+  assert_eq!((get_resp.header_value("content-type"), get_resp.header_value("x-report")), (Some(TEXT_CONTENT_TYPE), Some("v1")));
+  assert_eq!(get_resp.trailers().and_then(|t| t.get("x-digest")), Some("sha256:999"));
+
+  let head_resp = router.handle(Request::head("/report"));
+  assert_eq!((head_resp.status_code(), head_resp.body_text().unwrap()), (200, ""));
+  assert_eq!((head_resp.header_value("content-type"), head_resp.header_value("x-report")), (Some(TEXT_CONTENT_TYPE), Some("v1")));
+  assert!(head_resp.trailers().is_none());
+}
