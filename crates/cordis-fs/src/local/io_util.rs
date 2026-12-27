@@ -95,11 +95,8 @@ pub(super) fn to_path(url: &Url) -> FsResult<(PathBuf, bool)> {
 pub(super) fn to_path_cow(url: &Url) -> FsResult<(Cow<'_, Path>, bool)> {
   ensure(url.scheme() == "file", || inv(url, "expected file URL"))?;
   #[cfg(unix)]
-  if let s = url.path()
-    && s.starts_with('/')
-    && url.host_str().is_none_or(|h| h.is_empty() || h == "localhost")
-    && !s.as_bytes().contains(&b'%')
-  {
+  if url.path().starts_with('/') && url.host_str().is_none_or(|h| h.is_empty() || h == "localhost") && !url.path().as_bytes().contains(&b'%') {
+    let s = url.path();
     return Ok((Cow::Borrowed(Path::new(s)), s.len() > 1 && s.as_bytes()[s.len() - 1] == b'/'));
   }
   to_path(url).map(|(p, t)| (Cow::Owned(p), t))
@@ -113,10 +110,7 @@ pub(super) fn to_entry(p: &Path) -> Cow<'_, Path> {
   if t.is_empty() || t.len() == s.len() || (cfg!(windows) && t.ends_with(':')) { Cow::Borrowed(p) } else { Cow::Owned(PathBuf::from(t)) }
 }
 pub(super) fn to_entry_owned(p: PathBuf) -> PathBuf {
-  match to_entry(&p) {
-    Cow::Borrowed(_) => p,
-    Cow::Owned(owned) => owned,
-  }
+  if let Cow::Owned(owned) = to_entry(&p) { owned } else { p }
 }
 pub(super) fn assert_file(trail: bool, u: &Url) -> FsResult<()> {
   if trail { Err(is_dir_err(u)) } else { Ok(()) }
@@ -146,14 +140,8 @@ pub(super) fn join_rel_to_url(base_url: Option<&Url>, canon_root: &Path, rel: &P
       if !dir && orig.as_str().strip_prefix(base.as_str()) == Some(rs) {
         return Ok(orig.clone());
       }
-      let bp = base.path().trim_end_matches('/');
-      let mut p = String::with_capacity(bp.len() + 1 + rs.len() + usize::from(dir));
-      p.push_str(bp);
-      p.push('/');
-      p.push_str(rs);
-      dir.then(|| p.push('/'));
       let mut out = base.clone();
-      out.set_path(&p);
+      out.set_path(&format!("{}/{rs}{}", base.path().trim_end_matches('/'), if dir { "/" } else { "" }));
       return Ok(out);
     }
   }
@@ -174,23 +162,15 @@ fn version_str_nanos(len: u64, mt: u128, di: Option<(u64, u64)>) -> String {
   let mut push_hex = |mut x: u128, sep: bool| {
     let start = pos;
     loop {
-      buf[pos] = cordis_integrity::HEX_LOWER[(x & 0xf) as usize];
-      pos += 1;
-      x >>= 4;
+      (buf[pos], pos, x) = (cordis_integrity::HEX_LOWER[(x & 0xf) as usize], pos + 1, x >> 4);
       if x == 0 {
         break;
       }
     }
     buf[start..pos].reverse();
-    if sep {
-      buf[pos] = b':';
-      pos += 1;
-    }
+    sep.then(|| (buf[pos] = b':', pos += 1));
   };
-  if let Some((d, i)) = di {
-    push_hex(d as u128, true);
-    push_hex(i as u128, true);
-  }
+  di.map(|(d, i)| (push_hex(d as u128, true), push_hex(i as u128, true)));
   push_hex(len as u128, true);
   push_hex(mt, false);
   std::str::from_utf8(&buf[..pos]).map_or_else(|_| format!("{len:x}:{mt:x}"), str::to_owned)
@@ -219,13 +199,9 @@ fn unix_ts_to_nanos(sec: i64, nsec: i64) -> u128 {
 }
 pub(super) fn to_version(m: &Metadata) -> String {
   #[cfg(unix)]
-  {
-    version_str_nanos(m.len(), unix_ts_to_nanos(m.mtime(), m.mtime_nsec()), Some((m.dev(), m.ino())))
-  }
+  return version_str_nanos(m.len(), unix_ts_to_nanos(m.mtime(), m.mtime_nsec()), Some((m.dev(), m.ino())));
   #[cfg(not(unix))]
-  {
-    version_str(m.len(), m.modified().ok(), None)
-  }
+  return version_str(m.len(), m.modified().ok(), None);
 }
 fn system_time_to_ms(t: SystemTime) -> i64 {
   match t.duration_since(UNIX_EPOCH) {
@@ -235,33 +211,15 @@ fn system_time_to_ms(t: SystemTime) -> i64 {
 }
 #[cfg(unix)]
 fn build_stats(et: EntryType, raw_len: u64, birthtime_ms: Option<i64>, mode: u32, di: (u64, u64), mtime: (i64, i64), atime: (i64, i64)) -> Stats {
-  let len = if et == EntryType::File { raw_len } else { 0 };
-  Stats {
-    entry_type: et,
-    size: len,
-    mtime_ms: unix_ts_to_ms(mtime.0, mtime.1),
-    atime_ms: Some(unix_ts_to_ms(atime.0, atime.1)),
-    birthtime_ms,
-    mode: Some(mode & 0o7777),
-    version: (et == EntryType::File).then(|| version_str_nanos(len, unix_ts_to_nanos(mtime.0, mtime.1), Some(di))),
-    dev: Some(di.0),
-    ino: Some(di.1),
-  }
+  let (len, mtime_ms, atime_ms) = (if et == EntryType::File { raw_len } else { 0 }, unix_ts_to_ms(mtime.0, mtime.1), Some(unix_ts_to_ms(atime.0, atime.1)));
+  let version = (et == EntryType::File).then(|| version_str_nanos(len, unix_ts_to_nanos(mtime.0, mtime.1), Some(di)));
+  Stats { entry_type: et, size: len, mtime_ms, atime_ms, birthtime_ms, mode: Some(mode & 0o7777), version, dev: Some(di.0), ino: Some(di.1) }
 }
 #[cfg(not(unix))]
 fn build_stats(et: EntryType, raw_len: u64, birthtime_ms: Option<i64>, readonly: bool, modified: Option<SystemTime>, atime_ms: Option<i64>) -> Stats {
   let len = if et == EntryType::File { raw_len } else { 0 };
-  Stats {
-    entry_type: et,
-    size: len,
-    mtime_ms: modified.map_or(0, system_time_to_ms),
-    atime_ms,
-    birthtime_ms,
-    mode: Some(if readonly { 0o444 } else { 0o666 }),
-    version: (et == EntryType::File).then(|| version_str(len, modified, None)),
-    dev: None,
-    ino: None,
-  }
+  let version = (et == EntryType::File).then(|| version_str(len, modified, None));
+  Stats { entry_type: et, size: len, mtime_ms: modified.map_or(0, system_time_to_ms), atime_ms, birthtime_ms, mode: Some(if readonly { 0o444 } else { 0o666 }), version, dev: None, ino: None }
 }
 macro_rules! meta_to_stats {
   ($m:expr, $conv:expr) => {{
@@ -285,12 +243,10 @@ pub(super) fn cap_to_stats(m: &CapMetadata) -> Stats {
   meta_to_stats!(m, cap_std::time::SystemTime::into_std)
 }
 pub(super) fn cap_meta(dir: &CapDir, rel: &Path, follow: bool) -> io::Result<CapMetadata> {
-  if rel.as_os_str().is_empty() {
-    dir.dir_metadata()
-  } else if follow {
-    dir.metadata(rel)
-  } else {
-    dir.symlink_metadata(rel)
+  match (rel.as_os_str().is_empty(), follow) {
+    (true, _) => dir.dir_metadata(),
+    (_, true) => dir.metadata(rel),
+    _ => dir.symlink_metadata(rel),
   }
 }
 #[cfg(target_os = "linux")]
@@ -316,11 +272,7 @@ pub(super) fn ms_to_system_time(ms: i64, url: &Url) -> FsResult<SystemTime> {
 
 pub(super) fn dev_ino_of(meta: &Metadata) -> (u64, u64) {
   #[cfg(unix)]
-  {
-    (meta.dev(), meta.ino())
-  }
+  return (meta.dev(), meta.ino());
   #[cfg(not(unix))]
-  {
-    (meta, (0, 0)).1
-  }
+  return (meta, (0, 0)).1;
 }

@@ -246,11 +246,7 @@ impl<T> UrlPrefixTrie<T> {
       return Ok(());
     }
     let slot = self.slot_mut(prefix).ok_or(None)?;
-    if slot.is_some() {
-      return Err(slot.as_ref());
-    }
-    *slot = Some(value);
-    Ok(())
+    if slot.is_some() { Err(slot.as_ref()) } else { (*slot = Some(value), Ok(())).1 }
   }
   pub fn remove(&mut self, prefix: &str) {
     if prefix.is_empty() {
@@ -342,9 +338,7 @@ impl PolicyIndex {
     self.has_base_perms |= !is_prefix;
     if let Some(entry) = self.trie.get_or_insert_with(prefix, PolicyEntry::default) {
       entry.perms |= perms;
-      if is_prefix && store_key && entry.prefix_url.is_none() {
-        entry.set_prefix_key(trim_prefix_key(prefix));
-      }
+      (is_prefix && store_key && entry.prefix_url.is_none()).then(|| entry.set_prefix_key(trim_prefix_key(prefix)));
     }
   }
   fn finalize_fast(&mut self, rules: &[FsInterceptRule]) {
@@ -358,24 +352,30 @@ impl PolicyIndex {
         (r.prefix.as_str(), trimmed.to_owned(), e)
       })
       .collect();
-    if entries.len() == 1 {
-      let (_, trimmed, e) = entries.remove(0);
-      self.fast = PolicyFastPath::Single(Box::new((trimmed, e)));
-    } else if entries.len() > 1 && entries.len() <= 8 {
-      entries.sort_by_key(|(_, trimmed, _)| trimmed.len());
-      self.fast = PolicyFastPath::Flat(entries.into_iter().map(|(_, t, e)| (t, e)).collect());
-    } else if entries.len() > 8 && entries.iter().all(|(p, _, _)| p.ends_with('/')) {
-      entries.sort_unstable_by_key(|(a, _, _)| *a);
-      if entries.windows(2).all(|w| !w[1].0.starts_with(w[0].0)) {
-        let lcp = entries[0].0.floor_char_boundary(entries[0].0.bytes().zip(entries[entries.len() - 1].0.bytes()).take_while(|(a, b)| a == b).count());
-        let first_key = entries[0].0.strip_suffix('/').unwrap_or(entries[0].0);
-        let rem = first_key.get(lcp..).map(|s| s.bytes().filter(|&b| b == b'/').count());
-        if let Some(rem_slashes) = rem.filter(|&rs| entries.iter().all(|(s, _, _)| s.strip_suffix('/').unwrap_or(s).get(lcp..).is_some_and(|k| k.bytes().filter(|&b| b == b'/').count() == rs))) {
-          let common = entries[0].0[..lcp].to_owned();
-          let entries = entries.into_iter().map(|(sp, _, e)| (sp.strip_suffix('/').unwrap_or(sp)[lcp..].to_owned(), e)).collect();
-          self.fast = PolicyFastPath::DisjointFixedDepth { common, rem_slashes, entries };
+    match entries.len() {
+      1 => {
+        self.fast = PolicyFastPath::Single(Box::new({
+          let (_, t, e) = entries.remove(0);
+          (t, e)
+        }))
+      }
+      2..=8 => {
+        entries.sort_by_key(|(_, trimmed, _)| trimmed.len());
+        self.fast = PolicyFastPath::Flat(entries.into_iter().map(|(_, t, e)| (t, e)).collect());
+      }
+      n if n > 8 && entries.iter().all(|(p, _, _)| p.ends_with('/')) => {
+        entries.sort_unstable_by_key(|(a, _, _)| *a);
+        if entries.windows(2).all(|w| !w[1].0.starts_with(w[0].0)) {
+          let lcp = entries[0].0.floor_char_boundary(entries[0].0.bytes().zip(entries[entries.len() - 1].0.bytes()).take_while(|(a, b)| a == b).count());
+          let rem = entries[0].0.strip_suffix('/').unwrap_or(entries[0].0).get(lcp..).map(|s| s.bytes().filter(|&b| b == b'/').count());
+          if let Some(rem_slashes) = rem.filter(|&rs| entries.iter().all(|(s, _, _)| s.strip_suffix('/').unwrap_or(s).get(lcp..).is_some_and(|k| k.bytes().filter(|&b| b == b'/').count() == rs))) {
+            let common = entries[0].0[..lcp].to_owned();
+            let entries = entries.into_iter().map(|(sp, _, e)| (sp.strip_suffix('/').unwrap_or(sp)[lcp..].to_owned(), e)).collect();
+            self.fast = PolicyFastPath::DisjointFixedDepth { common, rem_slashes, entries };
+          }
         }
       }
+      _ => {}
     }
   }
   fn from_rules(rules: &[FsInterceptRule]) -> Self {
@@ -406,14 +406,7 @@ impl PolicyIndex {
       PolicyFastPath::Flat(items) => items.iter().find(|(pre, e)| flat_prefix_matches(pre, url.as_str()) && e.grants(&mut g, req)).map(|(_, e)| e),
       PolicyFastPath::DisjointFixedDepth { common, rem_slashes, entries } => {
         let (tail, mut seen) = (url.as_str().strip_prefix(common.as_str())?, 0usize);
-        let cand = match tail.as_bytes().iter().position(|&b| {
-          b == b'/'
-            && ({
-              let h = seen == *rem_slashes;
-              seen += 1;
-              h
-            })
-        }) {
+        let cand = match tail.as_bytes().iter().position(|&b| b == b'/' && (seen += 1, seen - 1 == *rem_slashes).1) {
           Some(p) => &tail[..p],
           None if seen == *rem_slashes => tail,
           None => return None,

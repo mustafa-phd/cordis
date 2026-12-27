@@ -4,7 +4,7 @@ use super::{
   path::{append_encoded_segments, is_trailing_dir, split_parent_leaf},
 };
 use futures_util::{
-  Stream, StreamExt,
+  Stream, StreamExt, TryStreamExt,
   future::join_all,
   stream::{self, BoxStream},
 };
@@ -58,10 +58,12 @@ pub fn empty_stream() -> ByteStream {
 pub fn bytes_stream(b: Vec<u8>) -> ByteStream {
   if b.is_empty() { empty_stream() } else { Box::pin(stream::once(async move { Ok(b) })) }
 }
-pub async fn collect_stream(mut s: ByteStream) -> FsResult<Vec<u8>> {
-  let mut out: Option<Vec<u8>> = None;
+pub(crate) async fn collect_stream_with(mut s: ByteStream, mut on_total: impl FnMut(u64) -> FsResult<()>) -> FsResult<Vec<u8>> {
+  let (mut out, mut total): (Option<Vec<u8>>, u64) = (None, 0);
   while let Some(chunk) = s.next().await.transpose()? {
     if !chunk.is_empty() {
+      total = total.saturating_add(chunk.len() as u64);
+      on_total(total)?;
       match &mut out {
         None => out = Some(chunk),
         Some(buf) => buf.extend_from_slice(&chunk),
@@ -69,6 +71,9 @@ pub async fn collect_stream(mut s: ByteStream) -> FsResult<Vec<u8>> {
     }
   }
   Ok(out.unwrap_or_default())
+}
+pub async fn collect_stream(s: ByteStream) -> FsResult<Vec<u8>> {
+  collect_stream_with(s, |_| Ok(())).await
 }
 pub struct ReadResult {
   pub stream: ByteStream,
@@ -224,14 +229,7 @@ pub trait FsProvider: Send + Sync {
   }
   fn readdir_all(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<DirEntry>>> {
     let fut = self.readdir(url, ctx);
-    Box::pin(async move {
-      let mut st = fut.await?;
-      let mut out = Vec::with_capacity(st.size_hint().0);
-      while let Some(item) = st.next().await {
-        out.push(item?);
-      }
-      Ok(out)
-    })
+    Box::pin(async move { fut.await?.try_collect().await })
   }
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     let ctx = ctx.clone();
@@ -260,11 +258,12 @@ pub trait FsProvider: Send + Sync {
         let ctx = ctx.clone();
         async move {
           let rs = r?;
-          if rs.stats.entry_type != EntryType::File {
-            return Ok(ResolveAndOpenResult { url: rs.url, stats: rs.stats, body: OpenedBody::None });
-          }
-          let rd = self.read(rs.url.clone(), ReadOptions::default(), &ctx).await?;
-          let body = if rs.stats.size <= inline_limit as u64 { OpenedBody::Inline(collect_stream(rd.stream).await?) } else { OpenedBody::Stream(rd.stream) };
+          let body = if rs.stats.entry_type != EntryType::File {
+            OpenedBody::None
+          } else {
+            let rd = self.read(rs.url.clone(), ReadOptions::default(), &ctx).await?;
+            if rs.stats.size <= inline_limit as u64 { OpenedBody::Inline(collect_stream(rd.stream).await?) } else { OpenedBody::Stream(rd.stream) }
+          };
           Ok(ResolveAndOpenResult { url: rs.url, stats: rs.stats, body })
         }
       }))
@@ -286,50 +285,72 @@ pub trait FsProvider: Send + Sync {
     self.resolve_watch_url(url)
   }
   fn resolve_policy_url(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, Option<FsResult<Url>>> {
-    let res = self.resolve_watch_url(&url);
-    Box::pin(async move { res })
+    Box::pin(std::future::ready(self.resolve_watch_url(&url)))
   }
 }
 
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-#[inline]
-pub(crate) fn ready_fut<'a, T: Send + 'a>(res: FsResult<T>) -> BoxFuture<'a, FsResult<T>> {
-  Box::pin(std::future::ready(res))
-}
+mod internal {
+  use super::{BoxFuture, FsResult};
+  use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+  };
 
-#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-#[derive(Default)]
-pub(crate) struct WaiterQueue {
-  next_id: u64,
-  waiters: cordis_core::FastMap<u64, std::task::Waker>,
-}
-#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-impl WaiterQueue {
-  pub(crate) fn register(&mut self, slot: &mut Option<u64>, waker: &std::task::Waker) {
-    let id = *slot.get_or_insert_with(|| {
-      self.next_id = self.next_id.wrapping_add(1);
-      self.next_id
-    });
-    self.waiters.insert(id, waker.clone());
+  #[inline]
+  pub(crate) fn ready_fut<'a, T: Send + 'a>(res: FsResult<T>) -> BoxFuture<'a, FsResult<T>> {
+    Box::pin(std::future::ready(res))
   }
-  pub(crate) fn unregister(&mut self, slot: &mut Option<u64>) {
-    if let Some(id) = slot.take() {
-      self.waiters.remove(&id);
+  #[derive(Default)]
+  pub(crate) struct WaiterQueue {
+    next_id: u64,
+    waiters: cordis_core::FastMap<u64, Waker>,
+  }
+  impl WaiterQueue {
+    pub(crate) fn register(&mut self, slot: &mut Option<u64>, waker: &Waker) {
+      let id = *slot.get_or_insert_with(|| (self.next_id = self.next_id.wrapping_add(1), self.next_id).1);
+      self.waiters.insert(id, waker.clone());
+    }
+    pub(crate) fn unregister(&mut self, slot: &mut Option<u64>) {
+      slot.take().map(|id| self.waiters.remove(&id));
+    }
+    pub(crate) fn take_all(&mut self) -> Vec<Waker> {
+      if self.waiters.is_empty() { Vec::new() } else { self.waiters.drain().map(|(_, w)| w).collect() }
+    }
+    pub(crate) fn wake(wakers: Vec<Waker>) {
+      wakers.into_iter().for_each(Waker::wake);
     }
   }
-  pub(crate) fn take_all(&mut self) -> Vec<std::task::Waker> {
-    if self.waiters.is_empty() { Vec::new() } else { self.waiters.drain().map(|(_, w)| w).collect() }
+  pub(crate) struct WaiterFuture<P, D: FnMut(&mut Option<u64>)> {
+    id: Option<u64>,
+    poll: P,
+    drop: D,
   }
-  pub(crate) fn wake(wakers: Vec<std::task::Waker>) {
-    wakers.into_iter().for_each(std::task::Waker::wake);
+  impl<P, D: FnMut(&mut Option<u64>)> Unpin for WaiterFuture<P, D> {}
+  impl<P: FnMut(&mut Option<u64>, &Waker) -> Poll<FsResult<()>>, D: FnMut(&mut Option<u64>)> WaiterFuture<P, D> {
+    pub(crate) fn new(poll: P, drop: D) -> Self {
+      Self { id: None, poll, drop }
+    }
   }
+  impl<P: FnMut(&mut Option<u64>, &Waker) -> Poll<FsResult<()>>, D: FnMut(&mut Option<u64>)> Future for WaiterFuture<P, D> {
+    type Output = FsResult<()>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      let this = &mut *self;
+      (this.poll)(&mut this.id, cx.waker())
+    }
+  }
+  impl<P, D: FnMut(&mut Option<u64>)> Drop for WaiterFuture<P, D> {
+    fn drop(&mut self) {
+      self.id.is_some().then(|| (self.drop)(&mut self.id));
+    }
+  }
+  macro_rules! fwd_file_handle {
+    ($($name:ident(&$this:ident $(, $a:ident: $t:ty)*) -> $ret:ty => $body:expr;)*) => {
+      $(fn $name(&$this $(, $a: $t)*) -> BoxFuture<'_, FsResult<$ret>> { $body })*
+    };
+  }
+  pub(crate) use fwd_file_handle;
 }
-
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-macro_rules! fwd_file_handle {
-  ($($name:ident(&$this:ident $(, $a:ident: $t:ty)*) -> $ret:ty => $body:expr;)*) => {
-    $(fn $name(&$this $(, $a: $t)*) -> BoxFuture<'_, FsResult<$ret>> { $body })*
-  };
-}
-#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-pub(crate) use fwd_file_handle;
+pub(crate) use internal::{WaiterFuture, WaiterQueue, fwd_file_handle, ready_fut};

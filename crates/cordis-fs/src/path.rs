@@ -21,14 +21,11 @@ macro_rules! impl_from {
     $( impl From<$from> for $target { fn from($v: $from) -> Self { $body } } )+
   };
 }
+pub(crate) use impl_from;
 
 pub(crate) fn ensure_trailing_slash(url: &mut Url) {
-  if !url.path().ends_with('/') {
-    if let Ok(mut segs) = url.path_segments_mut() {
-      segs.push("");
-    } else {
-      url.set_path(&format!("{}/", url.path()));
-    }
+  if !url.path().ends_with('/') && url.path_segments_mut().map(|mut s| _ = s.push("")).is_err() {
+    url.set_path(&format!("{}/", url.path()));
   }
 }
 static TEMP_SEED: LazyLock<u64> = LazyLock::new(|| {
@@ -156,14 +153,8 @@ fn is_windows_drive_pipe(b: &[u8]) -> bool {
 #[inline]
 fn try_extend_segments(base: &Url, f: impl FnOnce(&mut url::PathSegmentsMut<'_>)) -> Option<Url> {
   let mut out = base.clone();
-  let ok = if let Ok(mut segs) = out.path_segments_mut() {
-    segs.pop_if_empty();
-    f(&mut segs);
-    true
-  } else {
-    false
-  };
-  ok.then_some(out)
+  out.path_segments_mut().ok().map(|mut segs| f(segs.pop_if_empty()))?;
+  Some(out)
 }
 pub(crate) fn push_encoded_path(out: &mut String, s: &str) {
   if s.as_bytes().iter().all(|&c| !needs_name_encode(c)) {

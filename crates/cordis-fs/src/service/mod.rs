@@ -4,7 +4,7 @@ mod walk;
 
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-pub(crate) use walk::{SyncWalkBackend, WalkDriver};
+pub(crate) use walk::{WalkBackend, WalkDriver};
 
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, OpenOptions,
@@ -155,10 +155,11 @@ async fn resolve_write_target(
   }
   ensure(owns(&dest), || fserr(FsErrorCode::CrossesDevices, url, format!("cross-mount write {url} -> {dest}")))?;
   if is_hierarchical(&dest) && dest.path().ends_with('/') {
-    return Ok((dest, None));
+    Ok((dest, None))
+  } else {
+    chk(&dest)?;
+    Ok((dest.clone(), stat_opt(&dest, prov, false, ctx).await?))
   }
-  chk(&dest)?;
-  Ok((dest.clone(), stat_opt(&dest, prov, false, ctx).await?))
 }
 
 fn op_ctx(root: Option<Arc<Path>>) -> OpContext {
@@ -209,13 +210,9 @@ fn conf_root(policy: Option<&FsPolicy>, url: &Url, report_url: &Url, req: FsPerm
   let Some(pol) = policy else { return Ok(None) };
   let deny = || denied(report_url, format!("policy denied {op}() for {report_url}"));
   #[cfg(not(target_arch = "wasm32"))]
-  {
-    pol.check_and_confinement_path(url, req).map_err(|()| deny())
-  }
+  return pol.check_and_confinement_path(url, req).map_err(|()| deny());
   #[cfg(target_arch = "wasm32")]
-  {
-    ensure(pol.permits(url, req), deny).map(|()| None)
-  }
+  ensure(pol.permits(url, req), deny).map(|()| None)
 }
 fn append_resolved_suffix(mut base: Url, mut suf: Vec<String>, tr: bool) -> Url {
   if suf.is_empty() { ((tr && is_hierarchical(&base)).then(|| ensure_trailing_slash(&mut base)), base).1 } else { (suf.reverse(), append_encoded_segments(&base, &suf, tr)).1 }
@@ -272,15 +269,17 @@ async fn resolve_policy_url_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url
   ensure(pol.permits(&c, req), || denied(url, format!("policy denied {op}() for {url}")))?;
   Ok(c)
 }
-async fn resolve_target_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, fl: bool) -> FsResult<(Url, OpContext)> {
+async fn resolve_target_with_root(policy: Option<&FsPolicy>, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, fl: bool, fast_root: Option<Arc<Path>>) -> FsResult<(Url, OpContext)> {
   let Some(pol) = policy else { return Ok((url.clone(), OpContext::unconfined())) };
-  if m.provider.capabilities().local_confinement
-    && let Some(root) = conf_root(Some(pol), url, url, req, op)?
-  {
-    return Ok((url.clone(), op_ctx(Some(root))));
+  if m.provider.capabilities().local_confinement && fast_root.is_some() {
+    return Ok((url.clone(), op_ctx(fast_root)));
   }
   let c = resolve_policy_url_with(Some(pol), m, url, req, op, fl).await?;
   Ok((c.clone(), op_ctx(conf_root(Some(pol), &c, url, req, op)?)))
+}
+async fn resolve_target_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, fl: bool) -> FsResult<(Url, OpContext)> {
+  let fast_root = if policy.is_some() && m.provider.capabilities().local_confinement { conf_root(policy, url, url, req, op)? } else { None };
+  resolve_target_with_root(policy, m, url, req, op, fl, fast_root).await
 }
 async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&str>, follow: bool, ctx: &OpContext) -> FsResult<()> {
   match exp {
@@ -399,11 +398,8 @@ impl Fs {
     let fast_root = conf_root(self.policy.as_deref(), url, url, req, name)?;
     let m = self.route(url)?;
     m.require_op(chk, name, url)?;
-    if self.policy.is_none() || (m.provider.capabilities().local_confinement && fast_root.is_some()) {
-      return Ok((m, url.clone(), op_ctx(fast_root)));
-    }
-    let c = resolve_policy_url_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
-    Ok((m, c.clone(), op_ctx(conf_root(self.policy.as_deref(), &c, url, req, name)?)))
+    let (c, ctx) = resolve_target_with_root(self.policy.as_deref(), &m, url, req, name, fl, fast_root).await?;
+    Ok((m, c, ctx))
   }
   async fn run_op_resolved<T>(
     &self, u: Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str, fl: bool, f: impl for<'a> FnOnce(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<T>>,
@@ -426,12 +422,8 @@ impl Fs {
   pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
     let pu = self.resolve(prefix)?;
     ensure(is_hierarchical(&pu), || inv_path(&pu, format!("non-hierarchical {pu}")))?;
-    let (parent, leaf) = if pu.path().ends_with('/') {
-      (pu, String::new())
-    } else {
-      let (par, leaf, _) = split_parent_leaf(&pu).ok_or_else(|| inv_path(&pu, format!("missing parent for {pu}")))?;
-      (par, leaf)
-    };
+    let (parent, leaf) =
+      if pu.path().ends_with('/') { (pu, String::new()) } else { split_parent_leaf(&pu).map(|(p, l, _)| (p, l)).ok_or_else(|| inv_path(&pu, format!("missing parent for {pu}")))? };
     let (m, mut rp, _) = self.prep_confined(&parent, FsPermissionSet::WRITE, |o| o.mkdir, "mkdtemp", true).await?;
     ensure_trailing_slash(&mut rp);
     retry_async(
@@ -444,12 +436,10 @@ impl Fs {
           self.check_policy(&cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?;
           let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), true);
           let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?);
-          m.provider
-            .mkdir(cand.clone(), false, &ctx)
-            .await
-            .map(|()| cand)
-            .map_err(|e| (e.code == FsErrorCode::AlreadyExists, e))
-            .map_err(|(r, e)| (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, "mkdtemp"), r))
+          m.provider.mkdir(cand.clone(), false, &ctx).await.map(|()| cand).map_err(|e| {
+            let r = e.code == FsErrorCode::AlreadyExists;
+            (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, "mkdtemp"), r)
+          })
         }
       },
       |_| std::future::ready(()),
@@ -523,19 +513,19 @@ impl Fs {
         }
       }
       let target_absent = !is_dir && self.target_is_absent(&dm, &to, "rename").await;
-      let (copy_res, created_dir) = self.copy_tree_tracked(from.clone(), to.clone(), CopyOptions { recursive: existing_empty_dir, ..CopyOptions::default() }).await;
-      let res = match copy_res {
-        Ok(_) => self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await,
-        Err(err) => Err(err),
+      let res = match self.copy_tree_tracked(from.clone(), to.clone(), CopyOptions { recursive: existing_empty_dir, ..CopyOptions::default() }).await {
+        (Ok(_), created_dir) => match self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await {
+          Ok(()) => return Ok(()),
+          Err(e) => (Err(e), created_dir),
+        },
+        (Err(e), created_dir) => (Err(e), created_dir),
       };
-      if res.is_err() {
-        if created_dir || target_absent {
-          let _ = self.remove_with(&to, RemoveOptions { recursive: is_dir, force: true }).await;
-        } else if existing_empty_dir {
-          self.clear_dir_children(&to).await;
-        }
+      if res.1 || target_absent {
+        let _ = self.remove_with(&to, RemoveOptions { recursive: is_dir, force: true }).await;
+      } else if existing_empty_dir {
+        self.clear_dir_children(&to).await;
       }
-      return res;
+      return res.0;
     }
     self.run_same_mount_pair(&sm, (&from, FsPermissionSet::WRITE), (&to, FsPermissionSet::WRITE), |o| o.rename, "rename", |p, cf, ct, ctx| p.rename(cf, ct, ctx)).await
   }
@@ -649,31 +639,29 @@ impl Fs {
     ensure(if_match.is_none() || native || (caps.conditional.stat && ops.stat), || not_sup(url, "conditional read not supported"))?;
     let (req_url, policy) = (url.clone(), self.policy.clone());
     Ok(async move {
-      let p = mount.provider.as_ref();
+      let (p, redact) = (mount.provider.as_ref(), |e| redact_err_any(policy.as_deref(), e, &[(&req_url, FsPermissionSet::READ)], "read"));
       let (url, ctx) = resolve_target_with(policy.as_deref(), &mount, &req_url, FsPermissionSet::READ, "read", true).await?;
       let st = if let Some(ref exp) = if_match
         && !native
       {
-        let s = p.stat(url.clone(), true, &ctx).await.map_err(|e| redact_err_any(policy.as_deref(), e, &[(&req_url, FsPermissionSet::READ)], "read"))?;
+        let s = p.stat(url.clone(), true, &ctx).await.map_err(redact)?;
         (match_version(&url, Some(&s), exp, &mount.prefix)?, Some(s)).1
       } else {
         None
       };
       let (mut start, mut end) = range.unwrap_or((None, None));
       if caps.range != Some(RangeCapability::Signed) && (start.unwrap_or(0) < 0 || end.unwrap_or(0) < 0) {
-        let s = match st {
-          Some(s) => Some(s),
-          None if ops.stat => p.stat(url.clone(), true, &ctx).await.ok(),
-          None => None,
+        let s = match (st, ops.stat) {
+          (Some(s), _) => Some(s),
+          (None, true) => p.stat(url.clone(), true, &ctx).await.ok(),
+          _ => None,
         };
         if let Some(sz) = s.filter(|s| s.entry_type == EntryType::File).map(|s| s.size) {
           let (a, b) = clamp_range(start, end, sz);
           (start, end) = (Some(a.min(i64::MAX as u64) as i64), Some(b.min(i64::MAX as u64) as i64));
         }
       }
-      p.read(url, ReadOptions { start, end, if_match: if native { if_match } else { None } }, &ctx)
-        .await
-        .map_err(|e| redact_err_any(policy.as_deref(), e, &[(&req_url, FsPermissionSet::READ)], "read"))
+      p.read(url, ReadOptions { start, end, if_match: if native { if_match } else { None } }, &ctx).await.map_err(redact)
     })
   }
   async fn write_source(&self, url: Url, source: WriteSource, opts: WriteOptions) -> FsResult<WriteResult> {
@@ -784,7 +772,8 @@ impl Fs {
     commit.map_err(redact)
   }
   fn resolve_watch_for_mount(mount: &Mount, url: &Url, policy: Option<&FsPolicy>) -> FsResult<Url> {
-    ensure(policy.is_none_or(|pol| pol.permits(url, FsPermissionSet::WATCH)), || denied(url, format!("policy denied watch() for {url}")))?;
+    let chk = |u: &Url| ensure(policy.is_none_or(|pol| pol.permits(u, FsPermissionSet::WATCH)), || denied(url, format!("policy denied watch() for {url}")));
+    chk(url)?;
     mount.require_op(|o| o.watch, "watch", url)?;
     if (policy.is_some() || mount.provider.is_confined()) && mount.provider.supported_ops().realpath {
       let r = mount
@@ -792,7 +781,7 @@ impl Fs {
         .resolve_watch_url_with_policy(url, policy)
         .ok_or_else(|| denied(url, "provider missing resolve_watch_url()"))?
         .map_err(|e| redact_err_any(policy, e, &[(url, FsPermissionSet::WATCH)], "watch"))?;
-      return ensure(policy.is_none_or(|pol| pol.permits(&r, FsPermissionSet::WATCH)), || denied(url, format!("policy denied watch() for {url}"))).map(|()| r);
+      return chk(&r).map(|()| r);
     }
     Ok(url.clone())
   }
@@ -838,8 +827,7 @@ impl Fs {
     let w = Arc::new(Watcher::new(url, opts).with_policy(self.policy.clone()));
     let d = mount.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch"))?;
     if let Some(old) = w.set_disposer(Some(d)) {
-      old();
-      return Ok(w);
+      return (old(), Ok(w)).1;
     }
     let id = {
       let mut st = write(&self.inner.state);

@@ -27,6 +27,9 @@ impl Fs {
     let root = conf_root(self.policy.as_deref(), &canon, url, FsPermissionSet::WRITE, op)?;
     dm.provider.stat(canon, false, &op_ctx(root)).await.map_err(|e| self.redact_err(e, url, FsPermissionSet::WRITE, op))
   }
+  async fn lstat_copy_dest(&self, dm: &Mount, dst: &Url) -> FsResult<Stats> {
+    self.lstat_dest(dm, &strip_trailing_slash(dst), "copy").await
+  }
   pub(super) async fn clear_dir_children(&self, dir: &Url) {
     let mut d = dir.clone();
     ensure_trailing_slash(&mut d);
@@ -47,7 +50,7 @@ impl Fs {
   }
   async fn check_dest_not_dir(&self, dm: &Mount, to: &Url, on_exists: Option<FsError>, error_on_exist: bool) -> FsResult<Option<u64>> {
     if dm.provider.supported_ops().stat {
-      match self.lstat_dest(dm, &strip_trailing_slash(to), "copy").await {
+      match self.lstat_copy_dest(dm, to).await {
         Ok(st) if st.entry_type == EntryType::Directory => return Err(fserr(FsErrorCode::IsADirectory, to, "is a directory")),
         Ok(_) if on_exists.is_none() => return if error_on_exist { Err(fserr(FsErrorCode::AlreadyExists, to, "already exists")) } else { Ok(Some(0)) },
         Err(se) if se.code == FsErrorCode::InterceptDenied || (on_exists.is_none() && se.code != FsErrorCode::NotFound) => return Err(se),
@@ -182,22 +185,24 @@ impl Fs {
           } else {
             None
           };
-          if opts.recursive && dm.provider.supported_ops().stat {
-            match self.lstat_dest(&dm, &strip_trailing_slash(&dst), "copy").await {
-              Ok(st) if st.entry_type == EntryType::Directory => {}
+          let need_mkdir = if opts.recursive && dm.provider.supported_ops().stat {
+            match self.lstat_copy_dest(&dm, &dst).await {
+              Ok(st) if st.entry_type == EntryType::Directory => false,
               Ok(_) => return Err(fserr(FsErrorCode::AlreadyExists, &dst, "already exists")),
-              Err(e) if e.code == FsErrorCode::NotFound => match self.mkdir(&dst).await {
-                Ok(()) => *created_root |= depth == 0,
-                Err(me) if me.code == FsErrorCode::AlreadyExists => {
-                  ensure(self.lstat_dest(&dm, &strip_trailing_slash(&dst), "copy").await?.entry_type == EntryType::Directory, || me)?;
-                }
-                Err(me) => return Err(me),
-              },
+              Err(e) if e.code == FsErrorCode::NotFound => true,
               Err(e) => return Err(e),
             }
           } else {
-            self.mkdir(&dst).await?;
-            *created_root |= depth == 0;
+            true
+          };
+          if need_mkdir {
+            match self.mkdir(&dst).await {
+              Ok(()) => *created_root |= depth == 0,
+              Err(me) if opts.recursive && dm.provider.supported_ops().stat && me.code == FsErrorCode::AlreadyExists => {
+                ensure(self.lstat_copy_dest(&dm, &dst).await?.entry_type == EntryType::Directory, || me)?
+              }
+              Err(me) => return Err(me),
+            }
           }
           let dst_times = (opts.preserve_timestamps && dm.provider.supported_ops().set_times)
             .then(|| st.as_ref().map(|s| (dst.clone(), FileTimes { accessed_ms: s.atime_ms, modified_ms: Some(s.mtime_ms) })))
@@ -205,21 +210,13 @@ impl Fs {
           let (mut sd, mut dd, mut dc) = (src, dst, dst_canon);
           ensure_trailing_slash(&mut sd);
           ensure_trailing_slash(&mut dd);
-          if let Some(d) = &mut dc {
+          if let Some(d) = dc.as_mut() {
             ensure_trailing_slash(d);
           }
           let mut entries = self.readdir_stream(&sd).await?;
           let mut children = Vec::new();
           while let Some(ent) = entries.next().await.transpose()? {
-            let child_rel: &str = if rel.is_empty() {
-              &ent.name
-            } else {
-              rel_buf.clear();
-              rel_buf.push_str(&rel);
-              rel_buf.push('/');
-              rel_buf.push_str(&ent.name);
-              &rel_buf
-            };
+            let child_rel: &str = if rel.is_empty() { &ent.name } else { (rel_buf.clear(), rel_buf.push_str(&rel), rel_buf.push('/'), rel_buf.push_str(&ent.name), rel_buf.as_str()).4 };
             if exclude.as_ref().is_some_and(|ex| if ent.entry_type == EntryType::Directory { ex.is_match_dir(child_rel) } else { ex.is_match(child_rel) }) {
               continue;
             }
@@ -239,7 +236,7 @@ impl Fs {
           match self.symlink(target.clone(), &dst).await {
             Ok(()) => {}
             Err(e) if e.code == FsErrorCode::AlreadyExists => {
-              if dm.provider.supported_ops().stat && self.lstat_dest(&dm, &strip_trailing_slash(&dst), "copy").await?.entry_type == EntryType::Directory {
+              if dm.provider.supported_ops().stat && self.lstat_copy_dest(&dm, &dst).await?.entry_type == EntryType::Directory {
                 return Err(fserr(FsErrorCode::IsADirectory, &dst, "is a directory"));
               }
               if opts.force {
