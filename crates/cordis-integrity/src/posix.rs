@@ -38,7 +38,7 @@ const O_NOFOLLOW_FLAG: i32 = 0x0100;
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-pub(crate) fn io_err(path: &Path, err: std::io::Error) -> IntegrityError {
+fn io_err(path: &Path, err: std::io::Error) -> IntegrityError {
   IntegrityError::Io { path: path.display().to_string(), message: err.to_string() }
 }
 
@@ -62,7 +62,7 @@ fn apply_nofollow(opts: &mut CapOpenOptions) {
   }
 }
 
-pub(crate) fn read_nofollow_opts() -> CapOpenOptions {
+fn read_nofollow_opts() -> CapOpenOptions {
   let mut opts = CapOpenOptions::new();
   opts.read(true);
   apply_nofollow(&mut opts);
@@ -95,7 +95,7 @@ pub(crate) fn reject_symlink_components(root: &Path, root_dir: &CapDir, rel: &Pa
   Ok(())
 }
 
-pub(crate) fn ensure_dir_all(root: &Path, root_dir: &CapDir, rel_dir: &Path, store_kind: &str) -> Result<(), IntegrityError> {
+fn ensure_dir_all(root: &Path, root_dir: &CapDir, rel_dir: &Path, store_kind: &str) -> Result<(), IntegrityError> {
   if rel_dir.as_os_str().is_empty() {
     return Ok(());
   }

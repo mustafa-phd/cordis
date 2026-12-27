@@ -91,7 +91,7 @@ fn simple_digest(v: u16, k: &Blake3Hash, body: &String) -> Blake3Hash {
 
 #[cfg(feature = "pqc")]
 fn build_store_wire(pk: &MlDsa65PublicKey, f: [&[u8]; 8]) -> Vec<u8> {
-  concat(&[f[0], f[1], pk.as_bytes(), f[2], f[3], &[1], f[4], &[1], f[5], f[6], f[7], &[KeyRoles::ROOT.bits()]])
+  concat(&[f[0], f[1], pk.as_bytes(), f[2], f[3], &[1], f[4], &[1], f[5], f[6], f[7], &[KeyRoles::ROOT.bits()], &[0]])
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
@@ -769,12 +769,14 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
   assert!(matches!(store.extend_from(disjoint), Err(IntegrityError::InvalidKey(_))));
   assert!(store.contains(&id1) && !store.is_revoked(&id1) && store.validity_window(&id1) == Some((Some(120), Some(180))) && store.revoked_len() == 1);
 
+  let empty_names = Vec::<(Blake3Hash, String)>::new();
   let dup_ok = encode_postcard(&(
     vec![kp2.public_key().clone(), kp2.public_key().clone()],
     Vec::<Blake3Hash>::new(),
     vec![(Some(10u64), Some(100u64)), (Some(50u64), Some(80u64))],
     0u64,
     vec![KeyRoles::OPERATIONAL.bits(); 2],
+    &empty_names,
   ))
   .unwrap();
   let dup_store = TrustStore::from_postcard(&dup_ok).unwrap();
@@ -786,11 +788,12 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
     vec![(Some(10u64), Some(20u64)), (Some(30u64), Some(40u64))],
     0u64,
     vec![KeyRoles::OPERATIONAL.bits(); 2],
+    &empty_names,
   ))
   .unwrap();
   assert!(matches!(TrustStore::from_postcard(&dup_disjoint), Err(IntegrityError::InvalidKey(_))));
 
-  let valid_win = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 0u64, vec![KeyRoles::OPERATIONAL.bits()])).unwrap();
+  let valid_win = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 0u64, vec![KeyRoles::OPERATIONAL.bits()], &empty_names)).unwrap();
   let mut corrupt_win = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
   corrupt_win.extend_from_slice(&[1u8, 0xFF]);
   let mismatched_win = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), Vec::<(Option<u64>, Option<u64>)>::new(), 0u64, vec![KeyRoles::OPERATIONAL.bits()])).unwrap();
@@ -842,14 +845,19 @@ fn trust_store_version_persists_across_reload_and_supports_legacy_wire_formats()
   let pk_v = vec![root_kp.public_key().clone()];
   let rev_v = vec![revoked_id];
   let win_v = vec![(Some(100u64), Some(2_000u64))];
-  for legacy in [encode_postcard(&(&pk_v, &rev_v)).unwrap(), encode_postcard(&(&pk_v, &rev_v, &win_v)).unwrap(), encode_postcard(&(&pk_v, &rev_v, &win_v, 128u64)).unwrap()] {
+  for legacy in [
+    encode_postcard(&(&pk_v, &rev_v)).unwrap(),
+    encode_postcard(&(&pk_v, &rev_v, &win_v)).unwrap(),
+    encode_postcard(&(&pk_v, &rev_v, &win_v, 128u64)).unwrap(),
+    encode_postcard(&(&pk_v, &rev_v, &win_v, 128u64, vec![KeyRoles::ROOT.bits()])).unwrap(),
+  ] {
     assert!(matches!(TrustStore::from_postcard(&legacy), Err(IntegrityError::Serialization(_))));
   }
   let mut trailing = store.to_postcard().unwrap();
   trailing.push(0x00);
   assert!(matches!(TrustStore::from_postcard(&trailing), Err(IntegrityError::Serialization(ref m)) if m.contains("trailing byte")));
 
-  let high_ver = encode_postcard(&(&pk_v, &rev_v, &win_v, 128u64, vec![KeyRoles::ROOT.bits()])).unwrap();
+  let high_ver = encode_postcard(&(&pk_v, &rev_v, &win_v, 128u64, vec![KeyRoles::ROOT.bits()], Vec::<(Blake3Hash, String)>::new())).unwrap();
   assert_eq!(TrustStore::from_postcard(&high_ver).unwrap().version(), 128);
   assert!(matches!(TrustStore::from_postcard(&high_ver[..high_ver.len() - 1]), Err(IntegrityError::Serialization(_))));
 
@@ -897,7 +905,15 @@ fn trust_store_extend_from_propagates_capacity_and_window_errors_without_mutatin
       MlDsa65PublicKey::try_from_slice(&raw).unwrap()
     })
     .collect();
-  let full_wire = encode_postcard(&(&wire_keys, Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>); wire_keys.len()], 0u64, vec![KeyRoles::OPERATIONAL.bits(); wire_keys.len()])).unwrap();
+  let full_wire = encode_postcard(&(
+    &wire_keys,
+    Vec::<Blake3Hash>::new(),
+    vec![(None::<u64>, None::<u64>); wire_keys.len()],
+    0u64,
+    vec![KeyRoles::OPERATIONAL.bits(); wire_keys.len()],
+    Vec::<(Blake3Hash, String)>::new(),
+  ))
+  .unwrap();
   let mut key_base = TrustStore::new();
   key_base.extend_from(TrustStore::from_postcard(&full_wire).unwrap()).unwrap();
   assert_eq!(key_base.len(), TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS);
@@ -1796,7 +1812,9 @@ fn trust_store_digest_and_signed_update_authenticate_embedded_store_version() {
   target.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
   assert_eq!(target.version(), 0);
 
-  let forged_wire = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], u64::MAX, vec![KeyRoles::ROOT.bits()])).unwrap();
+  let forged_wire =
+    encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], u64::MAX, vec![KeyRoles::ROOT.bits()], Vec::<(Blake3Hash, String)>::new()))
+      .unwrap();
   let forged = TrustStore::from_postcard(&forged_wire).unwrap();
   assert_eq!(forged.version(), u64::MAX);
   assert_ne!(target.digest(b"dom"), forged.digest(b"dom"));
@@ -2739,4 +2757,230 @@ fn ledger_checkpoint_verify_and_normalize_filters_cosignatures_binds_signer_name
   let mut too_many_wire = legacy_v1_bytes.to_vec();
   too_many_wire.extend_from_slice(&encode_postcard(&((max_cosigs + 1) as u64)).unwrap());
   assert_eq!(LedgerCheckpoint::from_postcard(&too_many_wire), Err(IntegrityError::LimitExceeded { kind: "C2SP witness cosignatures", limit: max_cosigs, actual: max_cosigs + 1 }));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_signer_names_roundtrip_canonical_encoding_and_digest() {
+  let (root_kp, w1_kp, w2_kp, rev_kp) = (kp(170), kp(171), kp(172), kp(173));
+  let (w1_id, w2_id, rev_id) = (w1_kp.public_key().key_id(), w2_kp.public_key().key_id(), rev_kp.public_key().key_id());
+
+  // Build two identical stores inserting witnesses in opposite orders to verify deterministic wire & digest.
+  let mut store_a = TrustStore::new();
+  store_a.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+  store_a.insert_witness(w1_kp.public_key().clone(), "witness-alpha.example/v1").unwrap();
+  store_a.insert_witness(w2_kp.public_key().clone(), "witness-beta.example/v1").unwrap();
+  store_a.revoke(rev_id);
+
+  let mut store_b = TrustStore::new();
+  store_b.revoke(rev_id);
+  store_b.insert_witness(w2_kp.public_key().clone(), "witness-beta.example/v1").unwrap();
+  store_b.insert_witness(w1_kp.public_key().clone(), "witness-alpha.example/v1").unwrap();
+  store_b.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+
+  let wire_a = store_a.to_postcard().unwrap();
+  let wire_b = store_b.to_postcard().unwrap();
+  assert_eq!(wire_a, wire_b);
+  assert_eq!(wire_a, encode_postcard(&store_a).unwrap());
+  assert_eq!(store_a.digest(b"dom"), store_b.digest(b"dom"));
+
+  // Round-trip via postcard and serde_json preserves signer_names and PartialEq.
+  let rt = TrustStore::from_postcard(&wire_a).unwrap();
+  assert_eq!(rt, store_a);
+  assert_eq!(rt.signer_name(&w1_id), Some("witness-alpha.example/v1"));
+  assert_eq!(rt.signer_name(&w2_id), Some("witness-beta.example/v1"));
+  assert_eq!(rt.signer_name(&root_kp.public_key().key_id()), None);
+  assert_eq!(rt.signer_name(&rev_id), None);
+
+  let json = serde_json::to_string(&store_a).unwrap();
+  let json_rt: TrustStore = serde_json::from_str(&json).unwrap();
+  assert_eq!(json_rt, store_a);
+  assert_eq!(json_rt.signer_name(&w1_id), Some("witness-alpha.example/v1"));
+  assert_eq!(json_rt.signer_name(&w2_id), Some("witness-beta.example/v1"));
+
+  // Digest changes when signer_names is added, modified, or removed.
+  let mut unbound = TrustStore::new();
+  unbound.insert_with_roles(w1_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+  let d_unbound = unbound.digest(b"dom");
+
+  let mut bound = unbound.clone();
+  bound.set_signer_name(&w1_id, "witness-1.example/v1").unwrap();
+  let d_bound = bound.digest(b"dom");
+  assert_ne!(d_unbound, d_bound);
+
+  let mut modified = bound.clone();
+  modified.set_signer_name(&w1_id, "witness-1-renamed.example/v1").unwrap();
+  let d_modified = modified.digest(b"dom");
+  assert_ne!(d_bound, d_modified);
+  assert_ne!(d_unbound, d_modified);
+
+  let mut removed = bound.clone();
+  removed.remove(&w1_id);
+  removed.insert_with_roles(w1_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+  assert_eq!(removed.digest(b"dom"), d_unbound);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_signed_update_authenticates_and_preserves_signer_names() {
+  let (root_kp, w_kp) = (kp(174), kp(175));
+  let (root_id, w_id) = (root_kp.public_key().key_id(), w_kp.public_key().key_id());
+
+  let mut base = TrustStore::new();
+  base.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+
+  let mut target = TrustStore::new();
+  target.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+  target.insert_witness(w_kp.public_key().clone(), "witness-auth.example/v1").unwrap();
+
+  let update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 500, target.clone()).unwrap();
+  let update_wire = update.to_postcard().unwrap();
+  let decoded_update = TrustStoreUpdate::from_postcard(&update_wire).unwrap();
+  assert_eq!(decoded_update, update);
+  assert_eq!(decoded_update.body.store.signer_name(&w_id), Some("witness-auth.example/v1"));
+
+  // Valid update succeeds and preserves signer_names bindings on the applied store.
+  let mut applied = base.clone();
+  assert_eq!(applied.apply_signed_update_at(&decoded_update, 250).unwrap(), root_id);
+  assert_eq!(applied.version(), 1);
+  assert_eq!(applied.signer_name(&w_id), Some("witness-auth.example/v1"));
+
+  // Tampering signer_names (modifying or stripping) on the signed update fails signature verification.
+  let mut tampered_modified = target.clone();
+  tampered_modified.set_signer_name(&w_id, "witness-spoofed.example/v1").unwrap();
+  let mut tampered_stripped = TrustStore::new();
+  tampered_stripped.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+  tampered_stripped.insert_with_roles(w_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+
+  for tampered_store in [tampered_modified, tampered_stripped] {
+    let forged_wire = concat(&[
+      &encode_postcard(&update.version).unwrap(),
+      update.key_id.as_bytes(),
+      &encode_postcard(&update.body.version).unwrap(),
+      &encode_postcard(&update.body.expires_at).unwrap(),
+      &tampered_store.to_postcard().unwrap(),
+      &encode_postcard(&update.signature).unwrap(),
+    ]);
+    let forged_update = TrustStoreUpdate::from_postcard(&forged_wire).unwrap();
+    assert_eq!(base.verify_signed_update_at(&forged_update, 250), Err(IntegrityError::VerificationFailed));
+    let mut attempt = base.clone();
+    assert_eq!(attempt.apply_signed_update_at(&forged_update, 250), Err(IntegrityError::VerificationFailed));
+    assert_eq!(attempt.version(), 0);
+  }
+}
+
+#[cfg(feature = "c2sp")]
+#[test]
+fn trust_store_signer_names_c2sp_witness_verification_after_persistence_and_update() {
+  let (root_kp, cp_kp, w_kp) = (kp(176), kp(177), kp(178));
+  let w_id = w_kp.public_key().key_id();
+  let origin = "cordis.example/persisted-witness/v1";
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("entry-0", blake3_hash(b"payload-0")).unwrap();
+  let base_cp = ledger.sign_checkpoint_for_origin_deterministic(cp_kp.secret_key(), origin).unwrap();
+
+  let valid_cosig = WitnessCosignature::sign_deterministic(w_kp.secret_key(), "witness-real.example/v1", 2_000, &base_cp).unwrap();
+  let spoofed_cosig = WitnessCosignature::sign_deterministic(w_kp.secret_key(), "witness-spoof.example/v1", 2_000, &base_cp).unwrap();
+
+  let mut valid_cp = base_cp.clone();
+  valid_cp.add_cosignature(valid_cosig).unwrap();
+  let valid_note = valid_cp.to_c2sp_note(origin).unwrap();
+
+  let mut spoofed_cp = base_cp.clone();
+  spoofed_cp.add_cosignature(spoofed_cosig).unwrap();
+  let spoofed_note = spoofed_cp.to_c2sp_note(origin).unwrap();
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+  store.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
+  store.insert_witness(w_kp.public_key().clone(), "witness-real.example/v1").unwrap();
+
+  // 1. After TrustStore postcard round-trip persistence.
+  let persisted = TrustStore::from_postcard(&store.to_postcard().unwrap()).unwrap();
+  assert_eq!(persisted.signer_name(&w_id), Some("witness-real.example/v1"));
+  let pol_persisted = VerifyPolicy::with_trust_store(&persisted).with_origin(origin).at(2_005).with_min_witnesses(1).with_max_witness_skew_secs(30);
+  assert!(LedgerCheckpoint::from_c2sp_note_verified(&valid_note, &pol_persisted).is_ok());
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&spoofed_note, &pol_persisted), Err(IntegrityError::VerificationFailed));
+
+  // 2. After signed TrustStoreUpdate round-trip + application.
+  let mut live = TrustStore::new();
+  live.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 5_000, store).unwrap();
+  let decoded_update = TrustStoreUpdate::from_postcard(&update.to_postcard().unwrap()).unwrap();
+  live.apply_signed_update_at(&decoded_update, 2_000).unwrap();
+  assert_eq!(live.signer_name(&w_id), Some("witness-real.example/v1"));
+
+  let pol_live = VerifyPolicy::with_trust_store(&live).with_origin(origin).at(2_005).with_min_witnesses(1).with_max_witness_skew_secs(30);
+  assert!(LedgerCheckpoint::from_c2sp_note_verified(&valid_note, &pol_live).is_ok());
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&spoofed_note, &pol_live), Err(IntegrityError::VerificationFailed));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_signer_names_malformed_wire_and_serde_rejected_fail_closed() {
+  let (kp1, kp2, rev_kp, unknown_kp) = (kp(179), kp(180), kp(181), kp(182));
+  let (id1, id2, rev_id, unknown_id) = (kp1.public_key().key_id(), kp2.public_key().key_id(), rev_kp.public_key().key_id(), unknown_kp.public_key().key_id());
+  let (lo_id, hi_id) = if id1 < id2 { (id1, id2) } else { (id2, id1) };
+
+  let keys = vec![kp1.public_key().clone(), kp2.public_key().clone()];
+  let revoked = vec![rev_id];
+  let windows = vec![(None::<u64>, None::<u64>); 2];
+  let roles = vec![KeyRoles::WITNESS.bits(); 2];
+
+  let encode_with_names = |names: Vec<(Blake3Hash, String)>| encode_postcard(&(&keys, &revoked, &windows, 0u64, &roles, &names)).unwrap();
+  let encode_json_with_names = |names: Vec<(Blake3Hash, String)>| serde_json::to_string(&(&keys, &revoked, &windows, 0u64, &roles, &names)).unwrap();
+
+  // Duplicate key, out-of-order keys, orphan/unknown key, revoked key, empty/invalid signer names.
+  let bad_cases: Vec<Vec<(Blake3Hash, String)>> = vec![
+    vec![(lo_id, "w-a.example/v1".into()), (lo_id, "w-b.example/v1".into())],
+    vec![(hi_id, "w-hi.example/v1".into()), (lo_id, "w-lo.example/v1".into())],
+    vec![(unknown_id, "w-unknown.example/v1".into())],
+    vec![(rev_id, "w-revoked.example/v1".into())],
+    vec![(lo_id, String::new())],
+    vec![(lo_id, "bad name".into())],
+    vec![(lo_id, "bad+name".into())],
+    vec![(lo_id, "bad\nname".into())],
+  ];
+  for bad_names in bad_cases {
+    let wire = encode_with_names(bad_names.clone());
+    assert!(matches!(TrustStore::from_postcard(&wire), Err(IntegrityError::Serialization(_))), "expected wire rejection for {bad_names:?}");
+    let json = encode_json_with_names(bad_names.clone());
+    assert!(serde_json::from_str::<TrustStore>(&json).is_err(), "expected JSON rejection for {bad_names:?}");
+  }
+
+  // Oversized signer name (> 256 bytes) fails with LimitExceeded in postcard and error in serde_json.
+  let over_name = "a".repeat(257);
+  let over_wire = encode_with_names(vec![(lo_id, over_name.clone())]);
+  assert_eq!(TrustStore::from_postcard(&over_wire), Err(IntegrityError::LimitExceeded { kind: "C2SP signer name bytes", limit: 256, actual: 257 }));
+  let over_json = encode_json_with_names(vec![(lo_id, over_name)]);
+  assert!(serde_json::from_str::<TrustStore>(&over_json).is_err());
+
+  // Signer names count exceeding DEFAULT_MAX_TRUST_STORE_KEYS fails with LimitExceeded.
+  let prefix = encode_postcard(&(&keys, &revoked, &windows, 0u64, &roles)).unwrap();
+  let mut too_many_wire = prefix.clone();
+  too_many_wire.extend_from_slice(&encode_postcard(&((TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS + 1) as u64)).unwrap());
+  assert_eq!(
+    TrustStore::from_postcard(&too_many_wire),
+    Err(IntegrityError::LimitExceeded { kind: "trust store signer names", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS + 1 })
+  );
+
+  // Truncated signer_names payload (declares 1 entry but missing body) and non-canonical varints fail closed.
+  let mut trunc_wire = prefix.clone();
+  trunc_wire.push(1);
+  assert!(matches!(TrustStore::from_postcard(&trunc_wire), Err(IntegrityError::Serialization(_))));
+
+  let mut non_canon_sn_len = prefix.clone();
+  non_canon_sn_len.extend_from_slice(&[0x80, 0x00]);
+  assert!(matches!(TrustStore::from_postcard(&non_canon_sn_len), Err(IntegrityError::Serialization(ref m)) if m.contains("non-canonical varint")));
+
+  let mut non_canon_name_len = prefix.clone();
+  non_canon_name_len.push(1);
+  non_canon_name_len.extend_from_slice(lo_id.as_bytes());
+  non_canon_name_len.extend_from_slice(&[0x81, 0x00, b'a']);
+  assert!(matches!(TrustStore::from_postcard(&non_canon_name_len), Err(IntegrityError::Serialization(ref m)) if m.contains("non-canonical varint")));
+
+  let mut ovf_sn_len = prefix;
+  ovf_sn_len.extend_from_slice(&ABOVE_U64_MAX_VARINT);
+  assert!(matches!(TrustStore::from_postcard(&ovf_sn_len), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
 }

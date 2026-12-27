@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, WireReader, encode_postcard_bounded};
 use crate::envelope::{SignedEnvelope, decode_signed_envelope_wire};
-use crate::error::{IntegrityError, check_version, de_bounded_seq, map_encode_bounded_err, ser_err};
+use crate::error::{IntegrityError, check_version, de_bounded_seq, de_bounded_str, map_encode_bounded_err, ser_err};
 #[cfg(feature = "ledger")]
 use crate::fxhash::FxHashMap;
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
@@ -685,12 +685,17 @@ impl TrustStore {
     self.try_extend_from(other)
   }
 
-  fn from_wire(wire_keys: Vec<MlDsa65PublicKey>, revoked: Vec<Blake3Hash>, windows: Vec<ValidityWindow>, version: u64, roles: Vec<u8>) -> Result<Self, IntegrityError> {
+  fn from_wire(
+    wire_keys: Vec<MlDsa65PublicKey>, revoked: Vec<Blake3Hash>, windows: Vec<ValidityWindow>, version: u64, roles: Vec<u8>, wire_signer_names: Vec<(Blake3Hash, String)>,
+  ) -> Result<Self, IntegrityError> {
     if windows.len() != wire_keys.len() {
       return Err(IntegrityError::Serialization(format!("trust store validity windows count ({}) does not match key count ({})", windows.len(), wire_keys.len())));
     }
     if roles.len() != wire_keys.len() {
       return Err(IntegrityError::Serialization(format!("trust store key roles count ({}) does not match key count ({})", roles.len(), wire_keys.len())));
+    }
+    if wire_signer_names.len() > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
+      return Err(IntegrityError::LimitExceeded { kind: "trust store signer names", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: wire_signer_names.len() });
     }
     let mut entries: Blake3Map<TrustStoreSlot> = HashMap::with_capacity_and_hasher(wire_keys.len() + revoked.len(), FoldBlake3BuildHasher::default());
     #[cfg(feature = "ledger")]
@@ -717,11 +722,36 @@ impl TrustStore {
         Self::index_prefix(&mut prefix_index, id);
       }
     }
+    let mut signer_names: Blake3Map<String> = HashMap::with_capacity_and_hasher(wire_signer_names.len(), FoldBlake3BuildHasher::default());
+    let mut prev_id: Option<Blake3Hash> = None;
+    for (id, name) in wire_signer_names {
+      if let Some(prev) = prev_id {
+        if id == prev {
+          return Err(IntegrityError::Serialization(format!("duplicate trust store signer name entry for ML-DSA-65 key {id}")));
+        }
+        if id < prev {
+          return Err(IntegrityError::Serialization(format!("out-of-order trust store signer name entry for ML-DSA-65 key {id}")));
+        }
+      }
+      prev_id = Some(id);
+      validate_c2sp_signer_name(&name)?;
+      match entries.get(&id) {
+        Some(TrustStoreSlot::Active(_)) => {
+          signer_names.insert(id, name);
+        }
+        Some(TrustStoreSlot::Revoked) => {
+          return Err(IntegrityError::Serialization(format!("trust store signer name bound to revoked ML-DSA-65 key {id}")));
+        }
+        None => {
+          return Err(IntegrityError::Serialization(format!("trust store signer name bound to unknown ML-DSA-65 key {id}")));
+        }
+      }
+    }
     Ok(Self {
       entries,
       #[cfg(feature = "ledger")]
       prefix_index,
-      signer_names: HashMap::with_hasher(FoldBlake3BuildHasher::default()),
+      signer_names,
       active_len,
       revoked_len,
       version,
@@ -734,6 +764,9 @@ impl TrustStore {
     }
     if self.revoked_len > Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
       return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: self.revoked_len });
+    }
+    if self.signer_names.len() > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
+      return Err(IntegrityError::LimitExceeded { kind: "trust store signer names", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: self.signer_names.len() });
     }
     Ok(())
   }
@@ -753,6 +786,14 @@ impl TrustStore {
       revoked.sort_unstable();
     }
     (active, revoked)
+  }
+
+  fn sorted_signer_names(&self) -> Vec<(Blake3Hash, &str)> {
+    let mut names: Vec<(Blake3Hash, &str)> = self.signer_names.iter().map(|(&id, name)| (id, name.as_str())).collect();
+    if names.len() > 1 {
+      names.sort_unstable_by_key(|(id, _)| *id);
+    }
+    names
   }
 
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
@@ -783,10 +824,25 @@ impl TrustStore {
     let version = r.read_varint_u64()?;
     let roles_len = r.read_bounded_len(Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")?;
     let roles = r.read_bytes(roles_len)?.to_vec();
-    Ok((Self::from_wire(keys, revoked, windows, version, roles)?, r.remaining()))
+    let sn_len = r.read_bounded_len(Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store signer names")?;
+    if sn_len.checked_mul(33).is_none_or(|n| r.remaining().len() < n) {
+      return Err(IntegrityError::Serialization("failed to decode trust store: unexpected end of input".into()));
+    }
+    let mut signer_names = Vec::with_capacity(sn_len);
+    for _ in 0..sn_len {
+      let id = r.read_hash()?;
+      let name_len = r.read_bounded_len(MAX_C2SP_SIGNER_NAME_BYTES, "C2SP signer name bytes")?;
+      if name_len == 0 {
+        return Err(ser_err("C2SP signer name cannot be empty"));
+      }
+      let name = core::str::from_utf8(r.read_bytes(name_len)?).map_err(|e| ser_err(format!("failed to decode trust store signer name: {e}")))?.to_owned();
+      validate_c2sp_signer_name(&name)?;
+      signer_names.push((id, name));
+    }
+    Ok((Self::from_wire(keys, revoked, windows, version, roles, signer_names)?, r.remaining()))
   }
 
-  /// Decodes a canonical 5-tuple `TrustStore` bundle, a single postcard-encoded `MlDsa65PublicKey`,
+  /// Decodes a canonical 6-tuple `TrustStore` bundle, a single postcard-encoded `MlDsa65PublicKey`,
   /// or raw `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
     if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
@@ -838,6 +894,12 @@ impl TrustStore {
     }
     h.update(&(revoked.len() as u64).to_le_bytes());
     revoked.iter().for_each(|id| h.update(id.as_bytes()));
+    let signer_names = self.sorted_signer_names();
+    h.update(&(signer_names.len() as u64).to_le_bytes());
+    for (id, name) in signer_names {
+      h.update(id.as_bytes());
+      h.update_len_prefixed(name.as_bytes());
+    }
     h.finalize()
   }
 }
@@ -854,6 +916,18 @@ fn de_trust_windows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Validi
 fn de_trust_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
   de_bounded_seq(d, TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")
 }
+struct BoundedSignerName(String);
+impl<'de> Deserialize<'de> for BoundedSignerName {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    let s = de_bounded_str(d, MAX_C2SP_SIGNER_NAME_BYTES, "C2SP signer name bytes", Some("C2SP signer name cannot be empty"))?;
+    validate_c2sp_signer_name(&s).map_err(de::Error::custom)?;
+    Ok(Self(s))
+  }
+}
+fn de_trust_signer_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(Blake3Hash, String)>, D::Error> {
+  let raw: Vec<(Blake3Hash, BoundedSignerName)> = de_bounded_seq(d, TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store signer names")?;
+  Ok(raw.into_iter().map(|(id, BoundedSignerName(name))| (id, name)).collect())
+}
 
 #[derive(Deserialize)]
 struct TrustStoreWire(
@@ -862,6 +936,7 @@ struct TrustStoreWire(
   #[serde(deserialize_with = "de_trust_windows")] Vec<ValidityWindow>,
   u64,
   #[serde(deserialize_with = "de_trust_roles")] Vec<u8>,
+  #[serde(deserialize_with = "de_trust_signer_names")] Vec<(Blake3Hash, String)>,
 );
 
 struct MappedSeq<'a, T>(&'a [&'a TrustStoreEntry], fn(&'a TrustStoreEntry) -> T);
@@ -879,12 +954,13 @@ impl Serialize for TrustStore {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     self.check_limits().map_err(serde::ser::Error::custom)?;
     let (entries, revoked) = self.sorted_parts();
-    (MappedSeq(&entries, |e| &e.key), &revoked, MappedSeq(&entries, TrustStoreEntry::window), self.version, MappedSeq(&entries, |e| e.roles().bits())).serialize(s)
+    let signer_names = self.sorted_signer_names();
+    (MappedSeq(&entries, |e| &e.key), &revoked, MappedSeq(&entries, TrustStoreEntry::window), self.version, MappedSeq(&entries, |e| e.roles().bits()), &signer_names).serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for TrustStore {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let TrustStoreWire(keys, revoked, windows, version, roles) = TrustStoreWire::deserialize(d)?;
-    Self::from_wire(keys, revoked, windows, version, roles).map_err(de::Error::custom)
+    let TrustStoreWire(keys, revoked, windows, version, roles, signer_names) = TrustStoreWire::deserialize(d)?;
+    Self::from_wire(keys, revoked, windows, version, roles, signer_names).map_err(de::Error::custom)
   }
 }

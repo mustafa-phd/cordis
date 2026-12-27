@@ -223,7 +223,6 @@ impl<const N: usize> StackBlake3Hasher<N> {
     let hasher = &mut self.hasher;
     buffered_write(&mut self.buf, &mut self.len, data, |prev, direct| Self::spill_update(hasher, prev, direct));
   }
-  #[cfg(feature = "ledger")]
   #[inline]
   pub(crate) fn update_len_prefixed(&mut self, data: &[u8]) {
     self.update(&(data.len() as u64).to_le_bytes());

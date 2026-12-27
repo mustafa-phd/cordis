@@ -132,7 +132,7 @@ pub(crate) fn check_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash
   (expected == actual).then_some(()).ok_or_else(|| IntegrityError::DigestMismatch { label: label.into(), expected, actual })
 }
 
-#[cfg(feature = "ledger")]
+#[cfg(any(feature = "ledger", feature = "pqc"))]
 #[inline]
 pub(crate) fn check_bounded_str(len: usize, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<(), IntegrityError> {
   if len == 0
@@ -146,7 +146,7 @@ pub(crate) fn check_bounded_str(len: usize, max: usize, kind: &'static str, empt
   Ok(())
 }
 
-#[cfg(feature = "ledger")]
+#[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
   struct BoundedStrVisitor(usize, &'static str, Option<&'static str>);
   impl BoundedStrVisitor {
