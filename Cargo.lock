@@ -543,7 +543,6 @@ version = "0.1.0"
 dependencies = [
  "cordis-integrity",
  "cordis-package-wasm",
- "cordis-ssr",
  "postcard",
  "serde",
  "wit-bindgen",

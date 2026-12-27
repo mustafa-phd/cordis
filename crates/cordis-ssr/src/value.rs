@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
 
-/// Dynamic template value with bounded binary `postcard` and optional JSON serialization.
+/// Dynamic template value with bounded binary `postcard` and JSON serialization.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum TemplateValue {
   #[default]
@@ -64,7 +64,6 @@ impl TemplateValue {
       Self::Map(m) => !m.is_empty(),
     }
   }
-  #[cfg(feature = "json")]
   pub fn to_json_string(&self) -> String {
     serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))
   }
