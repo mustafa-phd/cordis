@@ -1,10 +1,8 @@
-use std::fmt;
-use std::sync::Arc;
-
-use serde::{Deserialize, Serialize};
-
 use crate::body::HttpResponse;
 use crate::url::sanitize_url;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigValidationError {
@@ -17,7 +15,6 @@ impl fmt::Display for ConfigValidationError {
   }
 }
 impl std::error::Error for ConfigValidationError {}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum HttpErrorCode {
@@ -45,7 +42,6 @@ impl HttpErrorCode {
     matches!(self, Self::Timeout | Self::NetworkError)
   }
 }
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpErrorMeta {
   pub code: Option<HttpErrorCode>,
@@ -54,7 +50,6 @@ pub struct HttpErrorMeta {
   pub status: Option<u16>,
   pub timeout_ms: Option<u64>,
 }
-
 #[derive(Clone)]
 pub struct HttpError {
   message: String,
@@ -112,34 +107,21 @@ impl HttpError {
     let (m, c) = (method.into(), sanitize_url(url));
     Self::new(format!("HTTP request timed out after {ms}ms: {m} {c}"), Some(HttpErrorCode::Timeout), None, Some(m), Some(c), None, Some(ms))
   }
-
   pub fn network(method: impl Into<String>, url: &str, reason: impl Into<String>, cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>) -> Self {
     let (m, c, r) = (method.into(), sanitize_url(url), reason.into());
-    let mut e = Self::new(format!("HTTP network error for {m} {c}: {r}"), Some(HttpErrorCode::NetworkError), None, Some(m), Some(c), None, None);
-    e.cause = cause;
-    e
+    Self { cause, ..Self::new(format!("HTTP network error for {m} {c}: {r}"), Some(HttpErrorCode::NetworkError), None, Some(m), Some(c), None, None) }
   }
-
   pub fn redirect_error(method: impl Into<String>, url: &str, reason: impl Into<String>) -> Self {
     let (m, c, r) = (method.into(), sanitize_url(url), reason.into());
     Self::new(format!("HTTP redirect error for {m} {c}: {r}"), Some(HttpErrorCode::RedirectError), None, Some(m), Some(c), None, None)
   }
-
   pub fn with_cause<E: std::error::Error + Send + Sync + 'static>(mut self, err: E) -> Self {
     self.cause = Some(Arc::new(err));
     self
   }
-
   pub fn status_error(method: impl Into<String>, url: &str, status: u16, txt: &str, resp: Option<HttpResponse>) -> Self {
     let (m, c) = (method.into(), sanitize_url(url));
-    Self::new(
-      if txt.is_empty() { format!("HTTP {status} for {m} {c}") } else { format!("HTTP {status} {txt} for {m} {c}") },
-      Some(HttpErrorCode::StatusError),
-      resp,
-      Some(m),
-      Some(c),
-      Some(status),
-      None,
-    )
+    let msg = if txt.is_empty() { format!("HTTP {status} for {m} {c}") } else { format!("HTTP {status} {txt} for {m} {c}") };
+    Self::new(msg, Some(HttpErrorCode::StatusError), resp, Some(m), Some(c), Some(status), None)
   }
 }

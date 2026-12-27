@@ -1,18 +1,16 @@
+use crate::error::HttpError;
+use crate::security::{normalize_hostname, normalize_hostname_cow, normalize_ip};
+use crate::url::{TlsSlotCache, decode_percent_strict_cow, sanitize_parsed_url, sanitize_url};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use serde::{Deserialize, Serialize};
 use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex};
-
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use serde::{Deserialize, Serialize};
 use url::Url;
-
-use crate::error::HttpError;
-use crate::security::{normalize_hostname, normalize_hostname_cow, normalize_ip};
-use crate::url::{TlsSlotCache, decode_percent_strict_cow, sanitize_parsed_url, sanitize_url};
 
 pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
   let raw_len = user.len() + 1 + pass.len();
@@ -29,7 +27,14 @@ pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
   }
   out
 }
-
+#[inline]
+fn decode_proxy_auth(raw_u: &str, raw_p: Option<&str>) -> Result<(String, [u8; 32]), HttpError> {
+  let user = decode_percent_strict_cow(raw_u).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
+  let pass = raw_p.map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| HttpError::config_error(format!("invalid proxy password encoding: {e}"))))?;
+  let auth = encode_basic_auth(&user, &pass);
+  let dig = *cordis_integrity::blake3_hash(auth.as_bytes()).as_bytes();
+  Ok((auth, dig))
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProxy {
   pub is_https: bool,
@@ -65,42 +70,28 @@ impl ResolvedProxy {
     bail_if!(rb.is_empty() || memchr::memchr3(b'/', b'?', b'#', rb).is_some(), None);
     let (userinfo, hostport) = memchr::memrchr(b'@', rb).map_or((None, rest), |at| (Some(&rest[..at]), &rest[at + 1..]));
     let (host, port) = match memchr::memchr(b':', hostport.as_bytes()) {
-      Some(c) => {
-        let p = parse_port_bytes(&hostport.as_bytes()[c + 1..])?;
-        bail_if!(p == 0, None);
-        (&hostport[..c], Some(p))
-      }
+      Some(c) => (&hostport[..c], Some(parse_port_bytes(&hostport.as_bytes()[c + 1..]).filter(|&p| p != 0)?)),
       None => (hostport, None),
     };
     let hb = host.as_bytes();
     bail_if!(hb.is_empty() || hb[0].is_ascii_digit() || hb[0] == b'.' || hb[hb.len() - 1] == b'.' || !hb.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'), None);
-    let authorization = match userinfo {
-      Some(ui) if !ui.is_empty() => {
+    let (authorization, auth_digest) = match userinfo.filter(|ui| !ui.is_empty()) {
+      Some(ui) => {
         let (raw_u, raw_p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
-        let user = match decode_percent_strict_cow(raw_u) {
-          Ok(u) => u,
-          Err(e) => return Some(Err(HttpError::config_error(format!("invalid proxy username encoding: {e}")))),
-        };
-        let pass = match raw_p {
-          Some(p) => match decode_percent_strict_cow(p) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(HttpError::config_error(format!("invalid proxy password encoding: {e}")))),
-          },
-          None => Cow::Borrowed(""),
-        };
-        Some(encode_basic_auth(&user, &pass))
+        match decode_proxy_auth(raw_u, raw_p) {
+          Ok((a, d)) => (Some(a), Some(d)),
+          Err(e) => return Some(Err(e)),
+        }
       }
-      _ => None,
+      None => (None, None),
     };
     let eff_port = port.unwrap_or(default_port);
-    let auth_digest = authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes());
     let mut sanitized_url = String::with_capacity(prefix_len + hostport.len() + 1);
     sanitized_url.push_str(&raw[..prefix_len]);
     sanitized_url.push_str(if eff_port == default_port { host } else { hostport });
     sanitized_url.push('/');
     Some(Ok(Self { is_https, host: host.to_owned(), port: eff_port, authorization, sanitized_url, auth_digest }))
   }
-
   pub fn from_url(raw: &str) -> Result<Self, HttpError> {
     let trimmed = raw.trim();
     if let Some(res) = Self::try_from_url_fast(trimmed) {
@@ -113,14 +104,8 @@ impl ResolvedProxy {
       s => return Err(HttpError::config_error(format!("unsupported proxy scheme '{s}' (only http and https are supported)"))),
     };
     let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
-    let authorization = (!parsed.username().is_empty() || parsed.password().is_some())
-      .then(|| -> Result<String, HttpError> {
-        let user = decode_percent_strict_cow(parsed.username()).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
-        let pass = parsed.password().map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| HttpError::config_error(format!("invalid proxy password encoding: {e}"))))?;
-        Ok(encode_basic_auth(&user, &pass))
-      })
-      .transpose()?;
-    let auth_digest = authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes());
+    let (authorization, auth_digest) =
+      if !parsed.username().is_empty() || parsed.password().is_some() { decode_proxy_auth(parsed.username(), parsed.password()).map(|(a, d)| (Some(a), Some(d)))? } else { (None, None) };
     Ok(Self {
       is_https,
       host: normalize_hostname(raw_host),
@@ -130,7 +115,6 @@ impl ResolvedProxy {
       auth_digest,
     })
   }
-
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
     self.auth_digest
   }
@@ -142,36 +126,32 @@ impl IpRange {
   pub fn parts(self) -> (IpAddr, u8) {
     (self.0.network(), self.0.prefix_len())
   }
-
   pub fn contains(self, ip: IpAddr) -> bool {
     self.0.contains(&normalize_ip(ip))
   }
-
   pub fn new(network: IpAddr, prefix: u8) -> Self {
     Self(match network {
       IpAddr::V4(v4) => IpNet::V4(Ipv4Net::new(v4, prefix.min(32)).unwrap_or_else(|_| Ipv4Net::new_assert(v4, 32)).trunc()),
       IpAddr::V6(v6) => IpNet::V6(Ipv6Net::new(v6, prefix.min(128)).unwrap_or_else(|_| Ipv6Net::new_assert(v6, 128)).trunc()),
     })
   }
-
   pub fn parse(cidr: &str) -> Option<Self> {
-    fn strip_br(s: &str) -> &str {
-      s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(s)
-    }
     let t = cidr.trim();
-    let net = match t.split_once('/') {
-      Some((ip, pfx)) => IpNet::new(strip_br(ip).parse().ok()?, pfx.parse().ok()?).ok()?.trunc(),
-      None => IpNet::from(strip_br(t).parse::<IpAddr>().ok()?),
+    let (ip, pfx) = t.split_once('/').map_or((t, None), |(a, b)| (a, Some(b)));
+    let ip: IpAddr = ip.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(ip).parse().ok()?;
+    let net = match pfx {
+      Some(p) => IpNet::new(ip, p.parse().ok()?).ok()?.trunc(),
+      None => IpNet::from(ip),
     };
     Some(Self(match net {
-      IpNet::V6(v6) if v6.prefix_len() >= 96 => match v6.network().to_ipv4_mapped() {
-        Some(v4) => IpNet::V4(Ipv4Net::new(v4, v6.prefix_len() - 96).ok()?.trunc()),
-        None => IpNet::V6(v6),
-      },
+      IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+        v6.network().to_ipv4_mapped().map_or(IpNet::V6(v6), |v4| IpNet::V4(Ipv4Net::new(v4, v6.prefix_len() - 96).unwrap_or_else(|_| Ipv4Net::new_assert(v4, 32)).trunc()))
+      }
       other => other,
     }))
   }
 }
+
 #[inline]
 pub fn parse_port_bytes(b: &[u8]) -> Option<u16> {
   bail_if!(b.is_empty(), None);
@@ -184,8 +164,6 @@ pub fn parse_port_bytes(b: &[u8]) -> Option<u16> {
   }
   Some(val as u16)
 }
-
-#[inline]
 pub fn parse_bracketed_ipv6(s: &str) -> Option<(Ipv6Addr, Option<u16>)> {
   let rest = s.strip_prefix('[')?;
   let end = memchr::memchr(b']', rest.as_bytes())?;
@@ -193,8 +171,6 @@ pub fn parse_bracketed_ipv6(s: &str) -> Option<(Ipv6Addr, Option<u16>)> {
   let port = if after.is_empty() { None } else { Some(parse_port_bytes(after.strip_prefix(':')?.as_bytes())?) };
   Some((inner.parse().ok()?, port))
 }
-
-#[inline]
 pub fn split_host_port(s: &str) -> Option<(&str, Option<u16>)> {
   match s.rsplit_once(':') {
     Some((h, p)) if !h.contains(':') => Some((h, Some(parse_port_bytes(p.as_bytes())?))),
@@ -202,7 +178,6 @@ pub fn split_host_port(s: &str) -> Option<(&str, Option<u16>)> {
     None => Some((s, None)),
   }
 }
-
 fn merge_cidr_ranges<T: Copy + Ord>(mut ranges: Vec<(T, T)>, sat_add_one: fn(T) -> T) -> Vec<(T, T)> {
   ranges.sort_unstable();
   let mut merged: Vec<(T, T)> = Vec::with_capacity(ranges.len());
@@ -217,7 +192,6 @@ fn merge_cidr_ranges<T: Copy + Ord>(mut ranges: Vec<(T, T)>, sat_add_one: fn(T) 
   }
   merged
 }
-
 #[inline(always)]
 fn search_cidr_ranges<T: Copy + Ord>(any: bool, ranges: &[(T, T)], bits: T) -> bool {
   bail_if!(any, true);
@@ -236,7 +210,6 @@ enum PortMatcher {
   Many(Vec<u16>),
 }
 impl PortMatcher {
-  #[inline]
   fn matches(&self, port: Option<u16>) -> bool {
     match self {
       Self::Any => true,
@@ -244,29 +217,26 @@ impl PortMatcher {
       Self::Many(ps) => port.is_some_and(|p| ps.contains(&p)),
     }
   }
-
   fn add(&mut self, port: Option<u16>) {
-    match (self, port) {
-      (s, None) => *s = Self::Any,
-      (Self::Any, Some(_)) => {}
-      (Self::Single(existing), Some(p)) if *existing == p => {}
-      (s @ Self::Single(_), Some(p)) => {
-        if let Self::Single(existing) = *s {
-          *s = Self::Many(vec![existing, p]);
-        }
-      }
-      (Self::Many(ps), Some(p)) if !ps.contains(&p) => ps.push(p),
-      (Self::Many(_), Some(_)) => {}
+    let Some(p) = port else { return *self = Self::Any };
+    match self {
+      Self::Any => {}
+      Self::Single(e) if *e != p => *self = Self::Many(vec![*e, p]),
+      Self::Many(ps) if !ps.contains(&p) => ps.push(p),
+      _ => {}
     }
   }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PortTable<K: Eq + Hash> {
-  #[default]
-  Empty,
   Small(Vec<(K, PortMatcher)>),
   Large(HashMap<K, PortMatcher>),
+}
+impl<K: Eq + Hash> Default for PortTable<K> {
+  fn default() -> Self {
+    Self::Small(Vec::new())
+  }
 }
 impl<K: Eq + Hash + Ord> PortTable<K> {
   #[inline]
@@ -275,20 +245,19 @@ impl<K: Eq + Hash + Ord> PortTable<K> {
     K: Borrow<Q>,
   {
     match self {
-      Self::Empty => None,
       Self::Small(list) => list.iter().find_map(|(k, v)| (k.borrow() == key).then_some(v)),
       Self::Large(map) => map.get(key),
     }
   }
-  #[inline]
   fn is_empty(&self) -> bool {
-    matches!(self, Self::Empty)
+    match self {
+      Self::Small(v) => v.is_empty(),
+      Self::Large(m) => m.is_empty(),
+    }
   }
-
   fn insert_port(&mut self, key: K, port: Option<u16>) {
     let new_pm = || port.map_or(PortMatcher::Any, PortMatcher::Single);
     match self {
-      Self::Empty => *self = Self::Small(vec![(key, new_pm())]),
       Self::Small(list) => {
         if let Some((_, pm)) = list.iter_mut().find(|(k, _)| *k == key) {
           pm.add(port);
@@ -301,12 +270,7 @@ impl<K: Eq + Hash + Ord> PortTable<K> {
           *self = Self::Large(map);
         }
       }
-      Self::Large(map) => match map.entry(key) {
-        std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().add(port),
-        std::collections::hash_map::Entry::Vacant(e) => {
-          e.insert(new_pm());
-        }
-      },
+      Self::Large(map) => drop(map.entry(key).and_modify(|pm| pm.add(port)).or_insert_with(new_pm)),
     }
   }
 }
@@ -320,21 +284,15 @@ struct DomainTable {
   last_mask: u128,
 }
 impl DomainTable {
-  #[inline]
   fn is_empty(&self) -> bool {
     self.table.is_empty()
   }
-
-  #[inline]
   fn matches_len(&self, len: usize) -> bool {
     len >= self.min_len && len <= self.max_len && (self.len_mask & (1u64 << (len & 63))) != 0
   }
-
-  #[inline]
   fn contains(&self, domain: &str, port: Option<u16>) -> bool {
     self.table.get(domain).is_some_and(|pm| pm.matches(port))
   }
-
   fn insert(&mut self, domain: String, port: Option<u16>) {
     let len = domain.len();
     (self.min_len, self.max_len) = if self.table.is_empty() { (len, len) } else { (self.min_len.min(len), self.max_len.max(len)) };
@@ -403,46 +361,32 @@ impl HostPatternSet {
     out.compile_cidrs(ranges);
     out
   }
-
+  pub fn from_acl_patterns(patterns: &[String]) -> Self {
+    let (mut out, mut cidrs) = (Self::default(), Vec::new());
+    patterns.iter().for_each(|raw| drop(out.insert_entry(raw.trim(), false, &mut cidrs)));
+    out
+  }
   pub fn is_empty(&self) -> bool {
     !self.wildcard && self.ips.is_empty() && self.exact.is_empty() && self.suffixes.is_empty() && !self.any_v4 && !self.any_v6 && self.v4_cidrs.is_empty() && self.v6_cidrs.is_empty()
   }
-
-  #[inline(always)]
+  pub fn matches_cidr_ip(&self, ip: IpAddr) -> bool {
+    self.matches_cidr(if ip.is_ipv6() { normalize_ip(ip) } else { ip })
+  }
+  pub fn matches_normalized_cidr_ip(&self, ip: IpAddr) -> bool {
+    self.matches_cidr(ip)
+  }
+  pub fn matches_ip_addr(&self, ip: IpAddr) -> bool {
+    self.wildcard || self.matches_ip(ip, None)
+  }
   fn matches_cidr(&self, ip: IpAddr) -> bool {
     match ip {
       IpAddr::V4(a) => search_cidr_ranges(self.any_v4, &self.v4_cidrs, u32::from(a)),
       IpAddr::V6(a) => search_cidr_ranges(self.any_v6, &self.v6_cidrs, u128::from(a)),
     }
   }
-
-  #[inline(always)]
-  pub fn matches_cidr_ip(&self, ip: IpAddr) -> bool {
-    self.matches_cidr(if ip.is_ipv6() { normalize_ip(ip) } else { ip })
-  }
-
-  #[inline(always)]
-  pub fn matches_normalized_cidr_ip(&self, ip: IpAddr) -> bool {
-    self.matches_cidr(ip)
-  }
-
-  #[inline]
   fn matches_ip(&self, ip: IpAddr, port: Option<u16>) -> bool {
     let ip = if ip.is_ipv6() { normalize_ip(ip) } else { ip };
     (!self.ips.is_empty() && self.ips.get(&ip).is_some_and(|pm| pm.matches(port))) || self.matches_cidr(ip)
-  }
-
-  #[inline]
-  pub fn matches_ip_addr(&self, ip: IpAddr) -> bool {
-    self.wildcard || self.matches_ip(ip, None)
-  }
-
-  pub fn from_acl_patterns(patterns: &[String]) -> Self {
-    let (mut out, mut cidrs) = (Self::default(), Vec::new());
-    for raw in patterns {
-      let _ = out.insert_entry(raw.trim(), false, &mut cidrs);
-    }
-    out
   }
   #[inline]
   fn matches_domain(&self, norm: &str, port: Option<u16>) -> bool {
@@ -463,33 +407,30 @@ impl HostPatternSet {
     false
   }
   fn insert_entry(&mut self, entry: &str, no_proxy: bool, cidrs: &mut Vec<IpRange>) -> Result<(), String> {
-    if entry == "*" {
+    bail_if!(entry == "*", {
       self.wildcard = true;
-      return Ok(());
-    }
+      Ok(())
+    });
     if no_proxy && entry.contains('/') {
       cidrs.push(IpRange::parse(entry).ok_or_else(|| format!("invalid CIDR in no_proxy entry '{entry}'"))?);
       return Ok(());
     }
-    let Some(tok) = Self::parse_host_token(entry) else {
-      return if no_proxy { Err(format!("invalid host or port in no_proxy entry '{entry}'")) } else { Ok(()) };
-    };
+    let Some(tok) = Self::parse_host_token(entry) else { return if no_proxy { Err(format!("invalid host or port in no_proxy entry '{entry}'")) } else { Ok(()) } };
     match tok {
       ParsedHost::Ip(ip, port) => {
         ensure!(!(no_proxy && port == Some(0)), format!("invalid port in no_proxy entry '{entry}'"));
-        self.ips.insert_port(ip, if no_proxy { port } else { None });
+        self.ips.insert_port(ip, no_proxy.then_some(port).flatten());
       }
-      ParsedHost::Domain(host, port) => {
-        if no_proxy {
-          ensure!(port != Some(0), format!("invalid port in no_proxy entry '{entry}'"));
-          let domain = host.strip_prefix("*.").unwrap_or(host.as_ref()).trim_start_matches('.').trim_end_matches('.');
-          ensure!(!domain.is_empty() && !domain.contains('*'), format!("invalid host in no_proxy entry '{entry}'"));
-          self.exact.insert(domain.to_owned(), port);
-          self.suffixes.insert(domain.to_owned(), port);
-        } else if let Some(suf) = host.strip_prefix("*.") {
-          if !suf.is_empty() && !suf.contains('*') {
-            self.suffixes.insert(suf.to_owned(), None);
-          }
+      ParsedHost::Domain(host, port) if no_proxy => {
+        ensure!(port != Some(0), format!("invalid port in no_proxy entry '{entry}'"));
+        let domain = host.strip_prefix("*.").unwrap_or(host.as_ref()).trim_start_matches('.').trim_end_matches('.');
+        ensure!(!domain.is_empty() && !domain.contains('*'), format!("invalid host in no_proxy entry '{entry}'"));
+        self.exact.insert(domain.to_owned(), port);
+        self.suffixes.insert(domain.to_owned(), port);
+      }
+      ParsedHost::Domain(host, _) => {
+        if let Some(suf) = host.strip_prefix("*.").filter(|s| !s.is_empty() && !s.contains('*')) {
+          self.suffixes.insert(suf.to_owned(), None);
         } else if !host.contains('*') {
           self.exact.insert(host.into_owned(), None);
         }
@@ -500,16 +441,7 @@ impl HostPatternSet {
   #[inline]
   fn is_simple_lower_hostname(s: &str) -> bool {
     let b = s.as_bytes();
-    bail_if!(b.is_empty() || b[0] == b'.' || b[b.len() - 1] == b'.', false);
-    let mut has_alpha = false;
-    for &c in b {
-      if c.is_ascii_lowercase() {
-        has_alpha = true;
-      } else if !(c.is_ascii_digit() || c == b'.' || c == b'-') {
-        return false;
-      }
-    }
-    has_alpha
+    !b.is_empty() && b[0] != b'.' && b[b.len() - 1] != b'.' && b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-')) && b.iter().any(u8::is_ascii_lowercase)
   }
   #[inline]
   pub fn allows_host(allow: &Self, deny: Option<&Self>, raw: &str) -> bool {
@@ -546,8 +478,7 @@ thread_local! { static NO_PROXY_TLS_CACHE: TlsSlotCache<Arc<HostPatternSet>, 4> 
 static NO_PROXY_GLOBAL_CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<HostPatternSet>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(64)));
 #[inline]
 fn with_no_proxy_cached<R>(rules: &str, f: impl FnOnce(&Arc<HostPatternSet>) -> R) -> Result<Option<R>, String> {
-  let rb = rules.as_bytes();
-  let trimmed = if rb.first().is_some_and(|&b| b > 0x20 && b < 0x7F) && rb.last().is_some_and(|&b| b > 0x20 && b < 0x7F) { rules } else { rules.trim() };
+  let trimmed = crate::trim_ascii_fast(rules);
   bail_if!(trimmed.is_empty(), Ok(None));
   let mut f = Some(f);
   if let Some(Some(res)) = NO_PROXY_TLS_CACHE.with(|c| c.get_with(trimmed, |a| f.take().map(|func| func(a)))) {
@@ -577,7 +508,6 @@ fn with_no_proxy_cached<R>(rules: &str, f: impl FnOnce(&Arc<HostPatternSet>) -> 
 pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatternSet>>, String> {
   with_no_proxy_cached(rules, Arc::clone)
 }
-
 fn cached_resolved_proxy(raw: &str) -> Result<ResolvedProxy, HttpError> {
   thread_local! { static TLS_PROXY: TlsSlotCache<ResolvedProxy, 4> = TlsSlotCache::new(); }
   TLS_PROXY.with(|c| c.get_or_try_insert(raw, || ResolvedProxy::from_url(raw)))
@@ -590,14 +520,11 @@ pub(crate) struct CompiledProxy {
 }
 impl CompiledProxy {
   pub(crate) fn resolve_for(&self, url: &Url) -> Option<ResolvedProxy> {
-    if self.no_proxy.as_deref().is_some_and(|m| m.matches_url(url)) {
-      None
-    } else {
-      match url.scheme() {
-        "http" => self.http.clone(),
-        "https" => self.https.clone(),
-        _ => None,
-      }
+    bail_if!(self.no_proxy.as_deref().is_some_and(|m| m.matches_url(url)), None);
+    match url.scheme() {
+      "http" => self.http.clone(),
+      "https" => self.https.clone(),
+      _ => None,
     }
   }
 }
@@ -631,20 +558,15 @@ impl ProxyConfig {
   pub fn new() -> Self {
     Self::default()
   }
-
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn from_env() -> Self {
-    Self::from_env_with(|k| std::env::var(k).ok())
-  }
-
-  #[cfg(target_arch = "wasm32")]
-  pub fn from_env() -> Self {
-    Self::default()
-  }
-
-  pub fn from_env_with<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
+  pub fn from_env_with(lookup: impl Fn(&str) -> Option<String>) -> Self {
     let pick = |u: &str, l: &str| lookup(u).or_else(|| lookup(l)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy"), no_proxy: pick("NO_PROXY", "no_proxy") }
+  }
+  pub fn from_env() -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    return Self::from_env_with(|k| std::env::var(k).ok());
+    #[cfg(target_arch = "wasm32")]
+    Self::default()
   }
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
     if let Some(np) = self.no_proxy.as_deref()
@@ -652,11 +574,12 @@ impl ProxyConfig {
     {
       return Ok(None);
     }
-    let sel = match url.scheme() {
+    match url.scheme() {
       "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
       "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
       _ => None,
-    };
-    sel.map(cached_resolved_proxy).transpose()
+    }
+    .map(cached_resolved_proxy)
+    .transpose()
   }
 }
