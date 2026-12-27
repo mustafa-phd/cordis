@@ -230,6 +230,21 @@ impl Serialize for Field {
   }
 }
 
+macro_rules! builder_setters {
+  ($($m:ident($($arg:ident: $ty:ty),*) => $field:ident = $val:expr;)+) => {
+    $(pub fn $m(mut self $(, $arg: $ty)*) -> Self { self.$field = $val; self })+
+  };
+}
+
+macro_rules! schema_mutators {
+  ($($m:ident($ty:ty) => $($pat:ident)|+ { $field:ident };)+) => {
+    $(pub fn $m(mut self, val: $ty) -> Self {
+      match &mut self { $(Self::$pat { $field, .. })|+ => *$field = Some(val), _ => {} }
+      self
+    })+
+  };
+}
+
 #[derive(Debug, Clone)]
 pub struct ArrayBuilder {
   items: SchemaType,
@@ -238,17 +253,10 @@ pub struct ArrayBuilder {
   unique_items: bool,
 }
 impl ArrayBuilder {
-  pub fn min_items(mut self, min: usize) -> Self {
-    self.min_items = Some(min);
-    self
-  }
-  pub fn max_items(mut self, max: usize) -> Self {
-    self.max_items = Some(max);
-    self
-  }
-  pub fn unique_items(mut self, unique: bool) -> Self {
-    self.unique_items = unique;
-    self
+  builder_setters! {
+    min_items(min: usize) => min_items = Some(min);
+    max_items(max: usize) => max_items = Some(max);
+    unique_items(unique: bool) => unique_items = unique;
   }
   pub fn build(self) -> SchemaType {
     SchemaType::Array { items: Box::new(self.items), max_items: self.max_items, min_items: self.min_items, unique_items: self.unique_items }
@@ -265,29 +273,13 @@ pub struct TupleBuilder {
 }
 
 impl TupleBuilder {
-  pub fn closed(mut self) -> Self {
-    self.rest = TupleRest::Closed;
-    self
-  }
-  pub fn open(mut self) -> Self {
-    self.rest = TupleRest::Open;
-    self
-  }
-  pub fn rest(mut self, schema: SchemaType) -> Self {
-    self.rest = TupleRest::Schema(Box::new(schema));
-    self
-  }
-  pub fn min_items(mut self, min: usize) -> Self {
-    self.min_items = Some(min);
-    self
-  }
-  pub fn max_items(mut self, max: usize) -> Self {
-    self.max_items = Some(max);
-    self
-  }
-  pub fn unique_items(mut self, unique: bool) -> Self {
-    self.unique_items = unique;
-    self
+  builder_setters! {
+    closed() => rest = TupleRest::Closed;
+    open() => rest = TupleRest::Open;
+    rest(schema: SchemaType) => rest = TupleRest::Schema(Box::new(schema));
+    min_items(min: usize) => min_items = Some(min);
+    max_items(max: usize) => max_items = Some(max);
+    unique_items(unique: bool) => unique_items = unique;
   }
   pub fn build(self) -> SchemaType {
     SchemaType::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items }
@@ -310,37 +302,24 @@ impl ObjectBuilder {
     self.last = Some(name.into());
     self
   }
-  pub fn with_default(mut self, default: ConfigValue) -> Self {
-    if let Some(f) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) {
-      f.default = Some(default);
+  fn update_last(mut self, f: impl FnOnce(&mut Field)) -> Self {
+    if let Some(field) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) {
+      f(field);
     }
     self
   }
-  pub fn with_description(mut self, description: impl Into<String>) -> Self {
-    if let Some(f) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) {
-      f.description = Some(description.into());
-    }
-    self
+  pub fn with_default(self, default: ConfigValue) -> Self {
+    self.update_last(|f| f.default = Some(default))
   }
-  pub fn strict(mut self) -> Self {
-    self.additional = ObjectAdditional::Closed;
-    self
+  pub fn with_description(self, description: impl Into<String>) -> Self {
+    self.update_last(|f| f.description = Some(description.into()))
   }
-  pub fn lenient(mut self) -> Self {
-    self.additional = ObjectAdditional::Open;
-    self
-  }
-  pub fn catchall(mut self, schema: SchemaType) -> Self {
-    self.additional = ObjectAdditional::Schema(Box::new(schema));
-    self
-  }
-  pub fn min_properties(mut self, min: usize) -> Self {
-    self.min_properties = Some(min);
-    self
-  }
-  pub fn max_properties(mut self, max: usize) -> Self {
-    self.max_properties = Some(max);
-    self
+  builder_setters! {
+    strict() => additional = ObjectAdditional::Closed;
+    lenient() => additional = ObjectAdditional::Open;
+    catchall(schema: SchemaType) => additional = ObjectAdditional::Schema(Box::new(schema));
+    min_properties(min: usize) => min_properties = Some(min);
+    max_properties(max: usize) => max_properties = Some(max);
   }
   pub fn required_field(self, name: &str, schema: SchemaType) -> Self {
     self.field(name, schema, true)
@@ -457,61 +436,16 @@ impl SchemaType {
   pub fn required(self) -> Self {
     self.set_required(true)
   }
-  pub fn with_format(mut self, val: StringFormat) -> Self {
-    if let Self::String { format, .. } = &mut self {
-      *format = Some(val);
-    }
-    self
-  }
-  pub fn exclusive_min_f64(mut self, val: f64) -> Self {
-    if let Self::Number { exclusive_min, .. } = &mut self {
-      *exclusive_min = Some(val);
-    }
-    self
-  }
-  pub fn exclusive_max_f64(mut self, val: f64) -> Self {
-    if let Self::Number { exclusive_max, .. } = &mut self {
-      *exclusive_max = Some(val);
-    }
-    self
-  }
-  pub fn multiple_of_f64(mut self, val: f64) -> Self {
-    if let Self::Number { multiple_of, .. } = &mut self {
-      *multiple_of = Some(val);
-    }
-    self
-  }
-  pub fn exclusive_min_i64(mut self, val: i64) -> Self {
-    if let Self::Integer { exclusive_min, .. } = &mut self {
-      *exclusive_min = Some(val);
-    }
-    self
-  }
-  pub fn exclusive_max_i64(mut self, val: i64) -> Self {
-    if let Self::Integer { exclusive_max, .. } = &mut self {
-      *exclusive_max = Some(val);
-    }
-    self
-  }
-  pub fn multiple_of_i64(mut self, val: i64) -> Self {
-    if let Self::Integer { multiple_of, .. } = &mut self {
-      *multiple_of = Some(val);
-    }
-    self
-  }
-  pub fn min_properties(mut self, val: usize) -> Self {
-    match &mut self {
-      Self::Object { min_properties, .. } | Self::Map { min_properties, .. } => *min_properties = Some(val),
-      _ => {}
-    }
-    self
-  }
-  pub fn max_properties(mut self, val: usize) -> Self {
-    match &mut self {
-      Self::Object { max_properties, .. } | Self::Map { max_properties, .. } => *max_properties = Some(val),
-      _ => {}
-    }
-    self
+  schema_mutators! {
+    with_format(StringFormat) => String { format };
+    exclusive_min_f64(f64) => Number { exclusive_min };
+    exclusive_max_f64(f64) => Number { exclusive_max };
+    multiple_of_f64(f64) => Number { multiple_of };
+    exclusive_min_i64(i64) => Integer { exclusive_min };
+    exclusive_max_i64(i64) => Integer { exclusive_max };
+    multiple_of_i64(i64) => Integer { multiple_of };
+    min_properties(usize) => Object | Map { min_properties };
+    max_properties(usize) => Object | Map { max_properties };
   }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
     if let Self::Object { fields, .. } = &mut self {
@@ -538,33 +472,22 @@ impl SchemaType {
     }
     self
   }
-  pub fn pick(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-    if let Self::Object { fields, dependent_required, .. } = &mut self {
-      let keep: Vec<_> = keys.into_iter().collect();
-      let set: HashSet<&str> = keep.iter().map(AsRef::as_ref).collect();
-      fields.retain(|k, _| set.contains(k.as_str()));
-      dependent_required.retain(|k, reqs| {
-        if !set.contains(k.as_str()) {
-          return false;
-        }
-        reqs.retain(|r| set.contains(r.as_str()));
-        !reqs.is_empty()
-      });
-    }
-    self
+  pub fn pick(self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+    self.filter_fields(keys, true)
   }
-  pub fn omit(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+  pub fn omit(self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+    self.filter_fields(keys, false)
+  }
+  fn filter_fields(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>, keep: bool) -> Self {
     if let Self::Object { fields, dependent_required, .. } = &mut self {
-      let drop_keys: Vec<_> = keys.into_iter().collect();
-      let set: HashSet<&str> = drop_keys.iter().map(AsRef::as_ref).collect();
-      for k in &set {
-        fields.remove(*k);
-      }
+      let owned: Vec<_> = keys.into_iter().collect();
+      let set: HashSet<&str> = owned.iter().map(AsRef::as_ref).collect();
+      fields.retain(|k, _| set.contains(k.as_str()) == keep);
       dependent_required.retain(|k, reqs| {
-        if set.contains(k.as_str()) {
+        if set.contains(k.as_str()) != keep {
           return false;
         }
-        reqs.retain(|r| !set.contains(r.as_str()));
+        reqs.retain(|r| set.contains(r.as_str()) == keep);
         !reqs.is_empty()
       });
     }
