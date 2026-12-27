@@ -401,36 +401,28 @@ impl ConfigObject {
     }
   }
   #[inline(always)]
-  pub(super) fn pos(&self, key: &str) -> Option<usize> {
+  fn lookup_with(&self, key: &str, hash: impl FnOnce() -> u64) -> Option<(usize, &ConfigValue)> {
     match &self.0 {
       ObjectRepr::Empty => None,
-      ObjectRepr::Small(s) => s.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()),
-      ObjectRepr::Indexed(i) => i.pos_hashed(key, hash_str(key)),
+      ObjectRepr::Small(s) => s.iter().enumerate().find_map(|(i, (k, v))| (k.as_bytes() == key.as_bytes()).then_some((i, v))),
+      ObjectRepr::Indexed(i) => i.pos_hashed(key, hash()).map(|idx| (idx, &i.entries[idx].1)),
     }
+  }
+  #[inline(always)]
+  pub(super) fn pos(&self, key: &str) -> Option<usize> {
+    self.lookup_with(key, || hash_str(key)).map(|(i, _)| i)
   }
   #[inline(always)]
   pub(super) fn pos_hashed(&self, key: &str, hash: u64) -> Option<usize> {
-    match &self.0 {
-      ObjectRepr::Empty => None,
-      ObjectRepr::Small(s) => s.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()),
-      ObjectRepr::Indexed(i) => i.pos_hashed(key, hash),
-    }
+    self.lookup_with(key, || hash).map(|(i, _)| i)
   }
   #[inline(always)]
   pub(super) fn get_hashed(&self, key: &str, hash: u64) -> Option<&ConfigValue> {
-    match &self.0 {
-      ObjectRepr::Empty => None,
-      ObjectRepr::Small(s) => s.iter().find_map(|(k, v)| (k.as_bytes() == key.as_bytes()).then_some(v)),
-      ObjectRepr::Indexed(i) => i.pos_hashed(key, hash).map(|idx| &i.entries[idx].1),
-    }
+    self.lookup_with(key, || hash).map(|(_, v)| v)
   }
   #[inline(always)]
   pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-    match &self.0 {
-      ObjectRepr::Empty => None,
-      ObjectRepr::Small(s) => s.iter().find_map(|(k, v)| (k.as_bytes() == key.as_bytes()).then_some(v)),
-      ObjectRepr::Indexed(i) => i.pos_hashed(key, hash_str(key)).map(|idx| &i.entries[idx].1),
-    }
+    self.lookup_with(key, || hash_str(key)).map(|(_, v)| v)
   }
   pub fn contains_key(&self, key: &str) -> bool {
     self.pos(key).is_some()
@@ -656,59 +648,32 @@ impl ConfigValue {
   pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
     self.as_object_mut()?.get_mut(key)
   }
-  pub fn as_object_mut(&mut self) -> Option<&mut ConfigObject> {
-    match self {
-      Self::Object(v) => Some(v),
-      _ => None,
-    }
-  }
-  pub fn as_array_mut(&mut self) -> Option<&mut Vec<ConfigValue>> {
-    match self {
-      Self::Array(v) => Some(v),
-      _ => None,
-    }
-  }
-  pub fn as_bool(&self) -> Option<bool> {
-    match self {
-      Self::Bool(v) => Some(*v),
-      _ => None,
-    }
-  }
-  pub fn as_i64(&self) -> Option<i64> {
-    match self {
-      Self::Int(v) => Some(*v),
-      _ => None,
-    }
-  }
-  pub fn as_object_ref(&self) -> Option<&ConfigObject> {
-    match self {
-      Self::Object(v) => Some(v),
-      _ => None,
-    }
-  }
-  pub fn as_object(&self) -> Option<&[(String, ConfigValue)]> {
-    match self {
-      Self::Object(v) => Some(v),
-      _ => None,
-    }
-  }
-  pub fn as_array(&self) -> Option<&[ConfigValue]> {
-    match self {
-      Self::Array(v) => Some(v),
-      _ => None,
-    }
-  }
-  pub fn as_str(&self) -> Option<&str> {
-    match self {
-      Self::String(v) => Some(v),
-      _ => None,
-    }
-  }
   pub fn set_field(&mut self, key: impl Into<String>, value: ConfigValue) {
     if let Some(e) = self.as_object_mut() {
       e.insert(key, value);
     }
   }
+}
+
+macro_rules! impl_cv_accessors {
+  ($(ref $m:ident -> $r:ty => $v:ident;)* $(copy $cm:ident -> $cr:ty => $cv:ident;)* $(mut $mm:ident -> $mr:ty => $mv:ident;)*) => {
+    impl ConfigValue {
+      $(pub fn $m(&self) -> Option<$r> { match self { Self::$v(v) => Some(v), _ => None } })*
+      $(pub fn $cm(&self) -> Option<$cr> { match self { Self::$cv(v) => Some(*v), _ => None } })*
+      $(pub fn $mm(&mut self) -> Option<$mr> { match self { Self::$mv(v) => Some(v), _ => None } })*
+    }
+  };
+}
+
+impl_cv_accessors! {
+  ref as_object_ref -> &ConfigObject => Object;
+  ref as_object -> &[(String, ConfigValue)] => Object;
+  ref as_array -> &[ConfigValue] => Array;
+  ref as_str -> &str => String;
+  copy as_bool -> bool => Bool;
+  copy as_i64 -> i64 => Int;
+  mut as_object_mut -> &mut ConfigObject => Object;
+  mut as_array_mut -> &mut Vec<ConfigValue> => Array;
 }
 
 macro_rules! impl_from_cv {

@@ -1095,25 +1095,17 @@ impl CompiledSchema {
       if !triggered {
         continue;
       }
-      if rule.req_wide.is_empty() {
-        let missing = rule.req_inline & !seen[0];
+      let req_words = if rule.req_wide.is_empty() { std::slice::from_ref(&rule.req_inline) } else { &rule.req_wide };
+      for (wi, (&r, &s)) in req_words.iter().zip(seen.iter()).enumerate() {
+        let missing = r & !s;
         if missing != 0 {
           return Err(M::err_plain(|| {
-            format!("missing required field \"{}\" (required by \"{}\")", slice_str(&self.strings, fields[missing.trailing_zeros() as usize].0), slice_str(&self.strings, rule.trigger_name))
+            format!(
+              "missing required field \"{}\" (required by \"{}\")",
+              slice_str(&self.strings, fields[(wi << 6) + missing.trailing_zeros() as usize].0),
+              slice_str(&self.strings, rule.trigger_name)
+            )
           }));
-        }
-      } else {
-        for (wi, (&r, &s)) in rule.req_wide.iter().zip(seen.iter()).enumerate() {
-          let missing = r & !s;
-          if missing != 0 {
-            return Err(M::err_plain(|| {
-              format!(
-                "missing required field \"{}\" (required by \"{}\")",
-                slice_str(&self.strings, fields[(wi << 6) + missing.trailing_zeros() as usize].0),
-                slice_str(&self.strings, rule.trigger_name)
-              )
-            }));
-          }
         }
       }
       for &req_sp in &rule.extra_reqs {
@@ -1145,83 +1137,6 @@ impl CompiledSchema {
   }
   #[inline(never)]
   fn eval_object_fallback<'v, M: EvalMode<'v>, K: EvalKind>(&self, obj: &CompiledObject, entries: &'v ConfigObject, d: usize, start: usize, steps: &mut usize) -> Result<K::Out, M::Err> {
-    if start != 0 || obj.wide_masks.is_some() {
-      return self.eval_object_bailout::<M, K>(obj, entries, d, start, steps);
-    }
-    let fields = self.obj_fields(obj);
-    if !K::RESOLVE {
-      check_len::<M>(entries.len(), obj.min_properties, obj.max_properties, "properties")?;
-    } else if entries.len() > obj.max_properties {
-      return Err(M::err_plain(|| format!("more than {} properties", obj.max_properties)));
-    }
-    if M::SILENT && obj.additional == ADDL_CLOSED && entries.len() > fields.len() {
-      return Err(M::err_plain(String::new));
-    }
-    let (bytes, slice, mut first_unknown, mut out, target_cap, mut cursor, child_depth) =
-      (self.strings.as_bytes(), entries.as_slice(), None::<&'v str>, None::<Vec<(String, ConfigValue)>>, entries.len().max(fields.len()), 0usize, d + 1);
-    let mut seen = 0u64;
-    let depth_ok = child_depth < MAX_SCHEMA_DEPTH;
-    for (i, (k, v)) in slice.iter().enumerate() {
-      let node_id = if cursor < fields.len() && eq_span(bytes, fields[cursor].0, k.as_bytes()) {
-        let idx = cursor;
-        cursor += 1;
-        seen |= 1u64 << idx;
-        fields[idx].1
-      } else if let Some(idx) = obj.find_field(bytes, fields, k) {
-        cursor = if idx < cursor { usize::MAX } else { idx + 1 };
-        seen |= 1u64 << idx;
-        fields[idx].1
-      } else if obj.additional == ADDL_CLOSED {
-        if M::SILENT {
-          return Err(M::err_plain(String::new));
-        }
-        first_unknown.get_or_insert(k.as_str());
-        continue;
-      } else if obj.additional == ADDL_OPEN {
-        continue;
-      } else {
-        obj.additional
-      };
-      if !K::RESOLVE || !self.has_defaults[node_id as usize] {
-        let res = if depth_ok { self.validate_leaf::<M>(node_id, v).unwrap_or_else(|| self.eval_node::<M, Validate>(node_id, v, child_depth, steps)) } else { Err(M::err_plain(depth_err)) };
-        res.map_err(|e| M::push_seg(e, Seg::Field(k.as_str())))?;
-      } else if let Some(u) = self.eval_node::<M, Resolve>(node_id, v, child_depth, steps).map_err(|e| M::push_seg(e, Seg::Field(k.as_str())))? {
-        set_resolved_entry(&mut out, entries, target_cap, i, u);
-      }
-    }
-    let (r, dm) = (obj.req_inline[0], obj.def_inline[0]);
-    let missing = (if K::RESOLVE { r & !dm } else { r }) & !seen;
-    if missing != 0 {
-      return Err(M::err_plain(|| format!("missing required field \"{}\"", slice_str(&self.strings, fields[missing.trailing_zeros() as usize].0))));
-    }
-    if K::RESOLVE {
-      let mut rem = dm & !seen;
-      if rem != 0 {
-        let dst = clone_entries(&mut out, entries, target_cap);
-        while rem != 0 {
-          let (name_sp, node_id, def_idx) = fields[rem.trailing_zeros() as usize];
-          rem &= rem - 1;
-          let (cd, fname) = (&self.defaults[def_idx as usize], slice_str(&self.strings, name_sp));
-          let resolved = if cd.3 { cd.1.clone() } else { self.resolve_owned_val::<M>(node_id, &cd.1, child_depth, Some(fname), steps)?.unwrap_or_else(|| cd.1.clone()) };
-          dst.push((fname.to_owned(), resolved));
-        }
-      }
-    }
-    if let Some(u) = first_unknown {
-      return Err(M::err_plain(|| format!("unknown field \"{u}\"")));
-    }
-    if obj.dep_req != NO_UNIQUE {
-      let eff = if K::RESOLVE { seen | dm } else { seen };
-      self.check_dep_req::<M>(obj.dep_req, fields, &[eff], entries)?;
-    }
-    if K::RESOLVE {
-      check_len::<M>(out.as_ref().map_or(entries.len(), Vec::len), obj.min_properties, obj.max_properties, "properties")?;
-    }
-    Ok(if K::RESOLVE { K::from_opt(out.map(|e| ConfigValue::Object(ConfigObject::from_unique_entries(e)))) } else { K::Out::default() })
-  }
-  #[cold]
-  #[inline(never)]
-  fn eval_object_bailout<'v, M: EvalMode<'v>, K: EvalKind>(&self, obj: &CompiledObject, entries: &'v ConfigObject, d: usize, start: usize, steps: &mut usize) -> Result<K::Out, M::Err> {
     let n = (obj.fields.1 - obj.fields.0) as usize;
     if n <= 64 {
       self.eval_object_with::<M, K>(obj, entries, d, start, &mut [0u64; 1], steps)
