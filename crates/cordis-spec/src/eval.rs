@@ -1,6 +1,6 @@
 use crate::format::check_format;
 use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaType, StringFormat, TupleRest};
-use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, SlotTable, cmp_i64_f64, deep_equal, f64_as_exact_i64, hash_config_value, hash_seed, hash_str_with_seed, key_fp, swar_match_mask, wymix};
+use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, SlotTable, cmp_i64_f64, deep_equal, f64_as_exact_i64, hash_config_value, hash_seed, hash_str_with_seed, wymix};
 use serde::{Deserialize, Serialize};
 use std::{
   cell::RefCell,
@@ -531,7 +531,6 @@ struct CompiledObject {
   dep_req: u32,
   min_properties: usize,
   max_properties: usize,
-  small_fps: u64,
   lookup: Option<(u64, SlotTable)>,
   req_inline: [u64; 1],
   def_inline: [u64; 1],
@@ -543,17 +542,7 @@ impl CompiledObject {
   fn find_field(&self, bytes: &[u8], fields: &[CompiledField], key: &str) -> Option<usize> {
     let kb = key.as_bytes();
     match &self.lookup {
-      None => {
-        let mut m = swar_match_mask(self.small_fps, key_fp(kb), fields.len());
-        while m != 0 {
-          let i = (m.trailing_zeros() >> 3) as usize;
-          if eq_span(bytes, fields[i].0, kb) {
-            return Some(i);
-          }
-          m &= m - 1;
-        }
-        None
-      }
+      None => fields.iter().position(|cf| eq_span(bytes, cf.0, kb)),
       Some((seed, t)) => t.get_hashed(hash_str_with_seed(key, *seed), |i| eq_span(bytes, fields[i].0, kb)),
     }
   }
@@ -882,7 +871,7 @@ impl CompiledSchema {
         if self.nodes.len().saturating_add(fields_len) > MAX_SCHEMA_NODES {
           return None;
         }
-        let (mut req_mask, mut def_mask, mut small_fps, mut any_def) = (0u64, 0u64, 0u64, false);
+        let (mut req_mask, mut def_mask, mut any_def) = (0u64, 0u64, false);
         let mut wide = (fields_len > 64).then(|| Box::new((vec![0u64; fields_len.div_ceil(64)], vec![0u64; fields_len.div_ceil(64)])));
         self.fields.reserve(fields_len);
         for (i, (k, f)) in fields.iter().enumerate() {
@@ -895,9 +884,6 @@ impl CompiledSchema {
             wide.as_mut().map_or_else(|| def_mask |= 1u64 << i, |w| w.1[i >> 6] |= 1u64 << (i & 63));
             push_idx(&mut self.defaults, (0, dval.clone(), (depth + 1) as u8, false))
           });
-          if fields_len <= OBJECT_FIELD_HASH_THRESHOLD {
-            small_fps |= u64::from(key_fp(k.as_bytes())) << (i << 3);
-          }
           let name = self.push_str(k);
           self.fields.push((name, 0, def_idx));
         }
@@ -972,7 +958,6 @@ impl CompiledSchema {
             additional,
             min_properties: min_properties.unwrap_or(0),
             max_properties: max_properties.unwrap_or(usize::MAX),
-            small_fps,
             lookup,
             req_inline: [req_mask],
             def_inline: [def_mask],

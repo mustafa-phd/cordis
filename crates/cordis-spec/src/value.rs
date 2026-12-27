@@ -7,8 +7,6 @@ const MAX_PREALLOC_CAPACITY: usize = 256;
 const EMPTY_SLOT: u32 = u32::MAX;
 const SLOT_IDX_MASK: u32 = 0x00FF_FFFF;
 const SLOT_TAG_MASK: u32 = 0x7F00_0000;
-const SWAR_LO: u64 = 0x0101_0101_0101_0101;
-const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 pub(super) const I64_MIN_F64: f64 = i64::MIN as f64;
 
 #[inline(always)]
@@ -35,17 +33,6 @@ fn read_u64(b: &[u8]) -> u64 {
 #[inline(always)]
 pub(super) fn hash_str(s: &str) -> u64 {
   hash_str_with_seed(s, hash_seed())
-}
-
-#[inline(always)]
-pub(super) fn key_fp(b: &[u8]) -> u8 {
-  if b.is_empty() { 0 } else { (b.len() as u8).wrapping_mul(31) ^ b[b.len() - 1] }
-}
-
-#[inline(always)]
-pub(super) fn swar_match_mask(fps: u64, fp: u8, len: usize) -> u64 {
-  let x = fps ^ SWAR_LO.wrapping_mul(u64::from(fp));
-  x.wrapping_sub(SWAR_LO) & !x & SWAR_HI & if len >= 8 { u64::MAX } else { (1u64 << (len << 3)) - 1 }
 }
 
 #[inline(always)]
@@ -452,24 +439,14 @@ impl ConfigObject {
     }
     let mut write = 0usize;
     if entries.len() <= OBJECT_INDEX_THRESHOLD {
-      let mut fps = 0u64;
       for read in 0..entries.len() {
-        let (kb, fp) = (entries[read].0.as_bytes(), key_fp(entries[read].0.as_bytes()));
-        let (mut m, mut dup) = (swar_match_mask(fps, fp, write), None);
-        while m != 0 && dup.is_none() {
-          let i = (m.trailing_zeros() >> 3) as usize;
-          if entries[i].0.as_bytes() == kb {
-            dup = Some(i);
-          }
-          m &= m - 1;
-        }
-        if let Some(pos) = dup {
+        let kb = entries[read].0.as_bytes();
+        if let Some(pos) = entries[..write].iter().position(|(k, _)| k.as_bytes() == kb) {
           entries[pos].1 = std::mem::replace(&mut entries[read].1, ConfigValue::Null);
         } else {
           if write != read {
             entries.swap(write, read);
           }
-          fps |= u64::from(fp) << (write << 3);
           write += 1;
         }
       }
