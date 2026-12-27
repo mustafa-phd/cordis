@@ -138,17 +138,12 @@ mod runtime {
     }
   }
   fn clean_fragment_attrs(attrs: Vec<(String, String)>) -> Attrs {
-    if attrs.is_empty() {
-      return Vec::new();
-    }
-    let mut out = Vec::with_capacity(attrs.len());
-    for (k, v) in attrs {
-      if let Some(canonical) = allowlisted_fragment_attr_key(&k, &v) {
-        let key = canonical.map_or_else(|| Cow::Owned(if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k }), Cow::Borrowed);
-        out.push((key, Cow::Owned(v)));
-      }
-    }
-    out
+    attrs
+      .into_iter()
+      .filter_map(|(k, v)| {
+        allowlisted_fragment_attr_key(&k, &v).map(|c| (c.map_or_else(|| Cow::Owned(if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k }), Cow::Borrowed), Cow::Owned(v)))
+      })
+      .collect()
   }
   fn lower_html_node_step(mut node: HtmlNode) -> Result<Html, (&'static str, Attrs, Vec<HtmlNode>)> {
     match &mut node {
