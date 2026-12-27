@@ -63,88 +63,35 @@ pub mod chain {
     }
   }
   macro_rules! chain_fwd {
-    (ref $($m:ident($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => { $(pub fn $m(&self $(, $a: $t)*) -> $ret { let $s = self; $body })+ };
-    (mut $($m:ident($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => { $(pub fn $m(&mut self $(, $a: $t)*) -> $ret { let $s = self; $body })+ };
+    (ref $($(#[$a:meta])* $vis:vis $m:ident($($p:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => { $($(#[$a])* $vis fn $m(&self $(, $p: $t)*) -> $ret { let $s = self; $body })+ };
+    (mut $($(#[$a:meta])* $vis:vis $m:ident($($p:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => { $($(#[$a])* $vis fn $m(&mut self $(, $p: $t)*) -> $ret { let $s = self; $body })+ };
   }
   impl<T> Chain<T> {
     pub const fn new() -> Self {
       Self { nodes: Vec::new(), free: NIL, head: NIL, tail: NIL, len: 0 }
     }
     chain_fwd! { ref
-      len() -> usize => |s| s.len;
-      is_empty() -> bool => |s| s.len == 0;
-      slot_count() -> usize => |s| s.nodes.len();
-      iter() -> Iter<'_, T> => |s| Iter(s, s.head);
-      get(key: Key) -> Option<&T> => |s| s.nodes.get(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_ref();
+      #[inline] pub len() -> usize => |s| s.len;
+      #[inline] pub is_empty() -> bool => |s| s.len == 0;
+      pub slot_count() -> usize => |s| s.nodes.len();
+      pub iter() -> Iter<'_, T> => |s| Iter(s, s.head);
+      #[inline] pub get(key: Key) -> Option<&T> => |s| s.nodes.get(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_ref();
     }
     chain_fwd! { mut
-      get_mut(key: Key) -> Option<&mut T> => |s| s.nodes.get_mut(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_mut();
-      pop_front() -> Option<T> => |s| s.pop_end(false);
-      pop_back() -> Option<T> => |s| s.pop_end(true);
-      push_back(value: T) -> Key => |s| s.push_end(value, true);
-      push_front(value: T) -> Key => |s| s.push_end(value, false);
-    }
-    pub(super) fn clear(&mut self) {
-      self.nodes.clear();
-      (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
-    }
-    fn pop_end(&mut self, back: bool) -> Option<T> {
-      let idx = if back { self.tail } else { self.head };
-      (idx != NIL).then(|| Key(idx, self.nodes[idx as usize].0)).and_then(|k| self.remove(k))
-    }
-    pub fn drain_values(&mut self) -> Vec<T> {
-      (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
-      self.nodes.drain(..).filter_map(|n| n.3).collect()
-    }
-    fn push_end(&mut self, value: T, back: bool) -> Key {
-      self.len += 1;
-      let idx = if self.free != NIL {
-        let idx = self.free;
-        (self.free, self.nodes[idx as usize].3) = (self.nodes[idx as usize].2, Some(value));
-        idx
-      } else {
-        let idx = u32::try_from(self.nodes.len()).unwrap_or(NIL);
-        assert!(idx != NIL, "a chain holds fewer than u32::MAX values");
-        self.nodes.push((0, NIL, NIL, Some(value)));
-        idx
-      };
-      self.link(idx, back);
-      Key(idx, self.nodes[idx as usize].0)
-    }
-    pub fn move_to_back(&mut self, key: Key) {
-      if self.tail != key.0 && self.nodes.get(key.0 as usize).is_some_and(|n| n.0 == key.1 && n.3.is_some()) {
-        self.unlink(key.0);
-        self.link(key.0, true);
-      }
-    }
-    pub fn push_back_with(&mut self, f: impl FnOnce(Key) -> T) -> Key {
-      let key = if self.free != NIL { Key(self.free, self.nodes[self.free as usize].0) } else { Key(u32::try_from(self.nodes.len()).unwrap_or(NIL), 0) };
-      let val = f(key);
-      self.push_end(val, true)
-    }
-    fn link(&mut self, idx: u32, back: bool) {
-      let end = if back { self.tail } else { self.head };
-      (self.nodes[idx as usize].1, self.nodes[idx as usize].2) = if back { (end, NIL) } else { (NIL, end) };
-      *(if back { &mut self.tail } else { &mut self.head }) = idx;
-      *(if end == NIL {
-        if back { &mut self.head } else { &mut self.tail }
-      } else if back {
-        &mut self.nodes[end as usize].2
-      } else {
-        &mut self.nodes[end as usize].1
-      }) = idx;
-    }
-    fn unlink(&mut self, idx: u32) {
-      let (p, n) = (self.nodes[idx as usize].1, self.nodes[idx as usize].2);
-      *(if p == NIL { &mut self.head } else { &mut self.nodes[p as usize].2 }) = n;
-      *(if n == NIL { &mut self.tail } else { &mut self.nodes[n as usize].1 }) = p;
-    }
-    pub fn remove(&mut self, key: Key) -> Option<T> {
-      let value = self.nodes.get_mut(key.0 as usize).filter(|n| n.0 == key.1)?.3.take()?;
-      self.unlink(key.0);
-      let n = &mut self.nodes[key.0 as usize];
-      (n.0, n.1, n.2, self.free, self.len) = (n.0.wrapping_add(1), NIL, self.free, key.0, self.len - 1);
-      Some(value)
+      pub get_mut(key: Key) -> Option<&mut T> => |s| s.nodes.get_mut(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_mut();
+      pub pop_front() -> Option<T> => |s| s.pop_end(false);
+      #[inline] pub pop_back() -> Option<T> => |s| s.pop_end(true);
+      #[inline] pub push_back(value: T) -> Key => |s| s.push_end(value, true);
+      #[inline] pub push_front(value: T) -> Key => |s| s.push_end(value, false);
+      pub(super) clear() -> () => |s| _ = (s.nodes.clear(), s.free = NIL, s.head = NIL, s.tail = NIL, s.len = 0);
+      pop_end(back: bool) -> Option<T> => |s| { let i = if back { s.tail } else { s.head }; (i != NIL).then(|| s.remove(Key(i, s.nodes[i as usize].0))).flatten() };
+      pub drain_values() -> Vec<T> => |s| { (s.free, s.head, s.tail, s.len) = (NIL, NIL, NIL, 0); s.nodes.drain(..).filter_map(|n| n.3).collect() };
+      pub move_to_back(key: Key) -> () => |s| _ = (s.tail != key.0 && s.nodes.get(key.0 as usize).is_some_and(|n| n.0 == key.1 && n.3.is_some())).then(|| (s.unlink(key.0), s.link(key.0, true)));
+      pub push_back_with(f: impl FnOnce(Key) -> T) -> Key => |s| { let key = if s.free != NIL { Key(s.free, s.nodes[s.free as usize].0) } else { Key(u32::try_from(s.nodes.len()).unwrap_or(NIL), 0) }; s.push_end(f(key), true) };
+      unlink(idx: u32) -> () => |s| { let (p, n) = (s.nodes[idx as usize].1, s.nodes[idx as usize].2); *(if p == NIL { &mut s.head } else { &mut s.nodes[p as usize].2 }) = n; *(if n == NIL { &mut s.tail } else { &mut s.nodes[n as usize].1 }) = p; };
+      push_end(value: T, back: bool) -> Key => |s| { s.len += 1; let idx = if s.free != NIL { let i = s.free; ((s.free, s.nodes[i as usize].3) = (s.nodes[i as usize].2, Some(value)), i).1 } else { let i = u32::try_from(s.nodes.len()).unwrap_or(NIL); assert!(i != NIL, "a chain holds fewer than u32::MAX values"); (s.nodes.push((0, NIL, NIL, Some(value))), i).1 }; (s.link(idx, back), Key(idx, s.nodes[idx as usize].0)).1 };
+      link(idx: u32, back: bool) -> () => |s| { let end = if back { s.tail } else { s.head }; (s.nodes[idx as usize].1, s.nodes[idx as usize].2) = if back { (end, NIL) } else { (NIL, end) }; *(if back { &mut s.tail } else { &mut s.head }) = idx; *match (end == NIL, back) { (true, true) => &mut s.head, (true, false) => &mut s.tail, (false, true) => &mut s.nodes[end as usize].2, (false, false) => &mut s.nodes[end as usize].1 } = idx; };
+      pub remove(key: Key) -> Option<T> => |s| { let value = s.nodes.get_mut(key.0 as usize).filter(|n| n.0 == key.1)?.3.take()?; s.unlink(key.0); let n = &mut s.nodes[key.0 as usize]; ((n.0, n.1, n.2, s.free, s.len) = (n.0.wrapping_add(1), NIL, s.free, key.0, s.len - 1), Some(value)).1 };
     }
   }
   pub struct Iter<'a, T>(&'a Chain<T>, u32);
@@ -307,8 +254,7 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     self.chain.clear();
   }
   pub fn drain_all(&mut self) -> Vec<V> {
-    self.map.clear();
-    self.chain.drain_values().into_iter().map(|(_, v)| v).collect()
+    (self.map.clear(), self.chain.drain_values().into_iter().map(|(_, v)| v).collect()).1
   }
   #[inline]
   fn touch<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<chain::Key>
@@ -316,8 +262,7 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     K: Borrow<Q>,
   {
     let &key = self.map.get(k)?;
-    self.chain.move_to_back(key);
-    Some(key)
+    (self.chain.move_to_back(key), Some(key)).1
   }
   lru_borrow! {
     #[inline] get(k) -> Option<&V> => |s| s.touch(k).and_then(|key| s.chain.get(key)).map(|(_, v)| v);
@@ -332,10 +277,7 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
       self.chain.move_to_back(key);
       return self.chain.get_mut(key).map(|(_, old)| std::mem::replace(old, v));
     }
-    let evicted = (self.chain.len() >= self.cap).then(|| self.chain.pop_front()).flatten().map(|(ok, ov)| {
-      self.map.remove(&ok);
-      ov
-    });
+    let evicted = (self.chain.len() >= self.cap).then(|| self.chain.pop_front()).flatten().map(|(ok, ov)| (self.map.remove(&ok), ov).1);
     self.map.insert(k.clone(), self.chain.push_back((k, v)));
     evicted
   }
@@ -378,10 +320,7 @@ pub(super) fn await_poll_step<T>(f: impl FnOnce(&mut std::task::Context<'_>) -> 
     Err(fut) => fut.as_mut().poll(cx),
     Ok(init) => match init.take().map(|f| f(cx)) {
       Some(PollStep::Ready(v)) => std::task::Poll::Ready(v),
-      Some(PollStep::Pending(fut)) => {
-        st = Err(fut);
-        std::task::Poll::Pending
-      }
+      Some(PollStep::Pending(fut)) => (st = Err(fut), std::task::Poll::Pending).1,
       None => std::task::Poll::Pending,
     },
   })
@@ -405,6 +344,9 @@ pub(super) fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O,
     Err(e) => Box::pin(ready(Err(e))),
   }
 }
+pub(super) async fn catch_async_res<T, Fut: Future<Output = Result<T, CoreError>>>(ctx: &str, f: impl FnOnce() -> Fut) -> Result<T, CoreError> {
+  AssertUnwindSafe(catch_sync(ctx, || Ok(f()))?).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
+}
 pub(super) fn start_deadline(d: Option<Duration>) -> Deadline {
   d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().map(|_| (d, tokio::time::Instant::now() + d)))
 }
@@ -413,18 +355,10 @@ pub(super) fn finish_agg<T>(event: &str, ok: T, errors: Vec<String>) -> Result<T
 }
 pub(super) fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc {
   let mut opt = Some(config);
-  if let Some(a) = (&mut opt as &mut dyn Any).downcast_mut::<Option<AnyArc>>()
-    && let Some(arc) = a.take()
-  {
+  if let Some(arc) = (&mut opt as &mut dyn Any).downcast_mut::<Option<AnyArc>>().and_then(Option::take) {
     return arc;
   }
   opt.map_or_else(unit_arc, |c| Arc::new(c))
-}
-pub(super) async fn catch_async_res<T, Fut: Future<Output = Result<T, CoreError>>>(ctx: &str, f: impl FnOnce() -> Fut) -> Result<T, CoreError> {
-  match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-    Ok(fut) => AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx))),
-    Err(p) => Err(CoreError::from_panic(p, ctx)),
-  }
 }
 pub async fn sleep_ms(ms: u64) {
   tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -482,11 +416,6 @@ impl Hasher for FastHasher {
     self.0 = h;
   }
   fast_hash_ints!(write_u8(u8); write_u16(u16); write_u32(u32); write_u64(u64); write_usize(usize));
-  #[inline]
-  fn write_u128(&mut self, i: u128) {
-    self.write_u64(i as u64);
-    self.write_u64((i >> 64) as u64);
-  }
 }
 impl BuildHasher for FastBuildHasher {
   type Hasher = FastHasher;
@@ -542,8 +471,7 @@ impl<const N: usize> IdPath<N> {
   #[inline]
   pub(super) fn single(id: u64) -> Self {
     let mut ids = [0u64; N];
-    ids[0] = id;
-    Self::Inline { len: 1, ids }
+    (ids[0] = id, Self::Inline { len: 1, ids }).1
   }
   #[inline(always)]
   pub(super) fn is_empty(&self) -> bool {
@@ -561,8 +489,7 @@ impl<const N: usize> IdPath<N> {
     match self {
       Self::Inline { len, ids } if usize::from(*len) < N => {
         let mut next = *ids;
-        next[usize::from(*len)] = id;
-        Self::Inline { len: *len + 1, ids: next }
+        (next[usize::from(*len)] = id, Self::Inline { len: *len + 1, ids: next }).1
       }
       _ => Self::Deep(self.as_slice().iter().copied().chain([id]).collect()),
     }
@@ -634,7 +561,7 @@ impl<K: Eq + Hash, V, M: MapStore<K, V>> SingleOrMap<K, V, M> {
       Self::Map(m) => m.map_ref().get(key),
     }
   }
-  #[inline]
+  #[inline(always)]
   pub(super) fn get_key_value<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<(&K, &V)>
   where
     K: Borrow<Q>,
@@ -663,10 +590,7 @@ impl<K: Eq + Hash, V, M: MapStore<K, V>> SingleOrMap<K, V, M> {
   }
   pub(super) fn insert(&mut self, key: K, val: V) -> Option<V> {
     match self {
-      Self::Empty => {
-        *self = Self::Single(key, val);
-        None
-      }
+      Self::Empty => (*self = Self::Single(key, val), None).1,
       Self::Single(k, v) if *k == key => Some(std::mem::replace(v, val)),
       Self::Single(..) => self.promote_to_map().insert(key, val),
       Self::Map(m) => m.map_mut().insert(key, val),
@@ -721,8 +645,7 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       },
       Self::Map(m) => {
         let val = m.remove(key);
-        m.is_empty().then(|| *self = Self::Empty);
-        val
+        (m.is_empty().then(|| *self = Self::Empty), val).1
       }
       _ => None,
     }
@@ -732,23 +655,16 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
     match std::mem::replace(self, Self::Empty) {
       Self::Empty => {}
       Self::Single(k, _) => f(k),
-      Self::Map(mut m) => {
-        m.drain().for_each(|(k, _)| f(k));
-        *self = Self::Map(m);
-      }
+      Self::Map(mut m) => (m.drain().for_each(|(k, _)| f(k)), *self = Self::Map(m)).0,
     }
   }
   pub(super) fn retain_kv_mut(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) -> bool {
     let keep = match self {
       Self::Empty => return false,
       Self::Single(k, v) => f(k, v),
-      Self::Map(m) => {
-        m.retain(|k, v| f(k, v));
-        !m.is_empty()
-      }
+      Self::Map(m) => (m.retain(|k, v| f(k, v)), !m.is_empty()).1,
     };
-    (!keep).then(|| *self = Self::Empty);
-    keep
+    ((!keep).then(|| *self = Self::Empty), keep).1
   }
   pub(super) fn into_values(self) -> impl Iterator<Item = V> {
     match self {
@@ -790,12 +706,7 @@ impl<V> RealmMap<V> {
     clear() -> () => |s| *s = SingleOrMap::Empty;
     insert(name: Arc<str>, realm: RealmId, value: V) -> Option<V> => |s| s.entry_or_default(name).insert(realm, value);
     retain(f: impl FnMut(&V) -> bool) -> () => |s| { let mut f = f; s.retain_kv_mut(|_, sl| sl.retain_kv_mut(|_, v| f(v))); };
-  }
-  pub(super) fn remove(&mut self, name: &str, realm: RealmId) -> Option<V> {
-    let slot = self.0.get_mut(name)?;
-    let val = slot.remove(&realm);
-    slot.is_empty().then(|| self.0.remove(name));
-    val
+    remove(name: &str, realm: RealmId) -> Option<V> => |s| { let sl = s.get_mut(name)?; let v = sl.remove(&realm); sl.is_empty().then(|| s.remove(name)); v };
   }
   pub(super) fn entry_or_default(&mut self, name: Arc<str>, realm: RealmId) -> &mut V
   where
@@ -815,9 +726,7 @@ fn abort_err(sig: &AbortSignal) -> CoreError {
 pub(super) fn wait_with<T: Send + 'static>(
   signal: Option<AbortSignal>, reg: impl FnOnce(Mutex<Option<oneshot::Sender<T>>>) -> Result<Disposable, CoreError>,
 ) -> BoxFuture<'static, Result<T, CoreError>> {
-  if let Some(ref sig) = signal
-    && sig.is_aborted()
-  {
+  if let Some(sig) = signal.as_ref().filter(|s| s.is_aborted()) {
     return Box::pin(ready(Err(abort_err(sig))));
   }
   let (tx, rx) = oneshot::channel();
@@ -883,39 +792,25 @@ impl AbortSignal {
     on_abort_scoped[F: FnOnce() + Send + 'static](l: F) -> AbortSubscription => |s| s.register(Box::new(move |_| l()));
     on_abort_with_reason_scoped[F: FnOnce(&str) + Send + 'static](l: F) -> AbortSubscription => |s| s.register(Box::new(l));
     on_abort[F: FnOnce() + Send + 'static](l: F) -> () => |s| s.on_abort_scoped(l).detach();
-  }
-  pub fn aborted(&self) -> impl Future<Output = ()> + Send + 'static {
-    let inner = Arc::clone(&self.inner);
-    async move {
-      if !inner.aborted.load(Ordering::SeqCst) {
-        _ = inner.tx.subscribe().wait_for(Option::is_some).await;
-      }
-    }
-  }
-  pub fn aborted_with_reason(&self) -> impl Future<Output = String> + Send + 'static {
-    let (fut, sig) = (self.aborted(), self.clone());
-    async move { (fut.await, sig.reason().unwrap_or_else(|| "aborted".to_owned())).1 }
+    aborted() -> impl Future<Output = ()> + Send + 'static => |s| { let inner = Arc::clone(&s.inner); async move { if !inner.aborted.load(Ordering::SeqCst) { _ = inner.tx.subscribe().wait_for(Option::is_some).await; } } };
+    aborted_with_reason() -> impl Future<Output = String> + Send + 'static => |s| { let (fut, sig) = (s.aborted(), s.clone()); async move { (fut.await, sig.reason().unwrap_or_else(|| "aborted".to_owned())).1 } };
   }
   fn register(&self, listener: AbortListener) -> AbortSubscription {
     if !self.is_aborted() {
       let mut map = lock(&self.inner.listeners);
       if !self.is_aborted() {
         let id = NEXT_ABORT_ID.fetch_add(1, Ordering::Relaxed);
-        map.insert(id, listener);
-        return AbortSubscription { inner: Some(Arc::downgrade(&self.inner)), id };
+        return (map.insert(id, listener), AbortSubscription { inner: Some(Arc::downgrade(&self.inner)), id }).1;
       }
     }
-    listener(&self.reason().unwrap_or_else(|| "aborted".to_owned()));
-    AbortSubscription { inner: None, id: 0 }
+    (listener(&self.reason().unwrap_or_else(|| "aborted".to_owned())), AbortSubscription { inner: None, id: 0 }).1
   }
   pub(super) fn trigger(&self, reason: Option<String>) {
     let mut resolved = None;
     self.inner.tx.send_if_modified(|slot| {
       slot.is_none() && {
         resolved = Some(reason.as_deref().unwrap_or("aborted").to_owned());
-        *slot = Some(reason);
-        self.inner.aborted.store(true, Ordering::SeqCst);
-        true
+        (*slot = Some(reason), self.inner.aborted.store(true, Ordering::SeqCst), true).2
       }
     });
     if let Some(r) = resolved {

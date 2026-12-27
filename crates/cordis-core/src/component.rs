@@ -41,15 +41,12 @@ impl ProviderIndex {
     self.fibers.entry(fiber.id()).or_insert_with(|| Arc::downgrade(&fiber.inner));
   }
   pub(super) fn remove(&mut self, fiber_id: u64, service: &str) {
-    let empty = self.by_service.get_mut(service).is_some_and(|b| {
-      let zero = b.get_mut(&fiber_id).is_some_and(|c| {
-        *c -= 1;
-        *c == 0
-      });
-      zero.then(|| b.remove(&fiber_id));
+    if self.by_service.get_mut(service).is_some_and(|b| {
+      b.get_mut(&fiber_id).is_some_and(|c| (*c -= 1, *c == 0).1).then(|| b.remove(&fiber_id));
       b.is_empty()
-    });
-    empty.then(|| self.by_service.remove(service));
+    }) {
+      self.by_service.remove(service);
+    }
   }
 }
 
@@ -135,30 +132,17 @@ macro_rules! fwd_inject {
   (name: $($m:ident => $im:ident),+) => { $(pub fn $m(mut self, name: impl AsRef<str>) -> Self { self.inject = self.inject.$im(name); self })+ };
   (get: $($m:ident -> $ret:ty => |$s:ident| $body:expr;)+) => { $(pub fn $m(&self) -> $ret { let $s = self; $body })+ };
   (set: $($m:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) => |$s:ident| $body:expr;)+) => { $(pub fn $m$(<$($g)*>)?(mut self $(, $a: $t)*) -> Self { let $s = &mut self; $body; self })+ };
+  (ctor: $($vis:vis $m:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) => $body:expr;)+) => { $($vis fn $m$(<$($g)*>)?($($a: $t),*) -> Self { $body })+ };
 }
 impl Component {
-  fn mk(executor: ComponentExecutor) -> Self {
-    Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor }
-  }
-  pub fn from_executor(executor: ExecutorFn) -> Self {
-    Self::mk(ComponentExecutor::Async(executor))
-  }
-  pub fn new<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
-    Self::mk(ComponentExecutor::Sync(Arc::new(move |ctx, _| f(ctx))))
-  }
-  pub fn new_async<F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static>(f: F) -> Self {
-    let f = Arc::new(f);
-    Self::from_executor(Arc::new(move |ctx, _| Box::pin(f(ctx))))
-  }
-  pub fn with_config<C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
-    Self::mk(ComponentExecutor::Sync(Arc::new(move |ctx, cfg| f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?))))
-  }
-  pub fn with_config_async<C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync + 'static>(f: F) -> Self {
-    Self::from_executor(Arc::new(move |ctx, cfg| downcast_cfg::<C>(&ctx.fiber().name(), cfg).map_or_else(|e| Box::pin(ready(Err(e))) as BoxFuture<'static, _>, |t| f(ctx, t))))
-  }
-  pub fn from_plugin<P: Plugin>(plugin: P) -> Self {
-    let (inject, provide, plugin) = (plugin.inject(), plugin.provide(), Arc::new(plugin));
-    Self::with_config_async::<P::Config, _>(move |ctx, cfg| plugin.apply_async(ctx, cfg)).with_name(P::NAME).with_inject(inject).with_provide(provide)
+  fwd_inject! { ctor:
+    mk(executor: ComponentExecutor) => Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor };
+    pub from_executor(executor: ExecutorFn) => Self::mk(ComponentExecutor::Async(executor));
+    pub new[F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](f: F) => Self::mk(ComponentExecutor::Sync(Arc::new(move |ctx, _| f(ctx))));
+    pub new_async[F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static](f: F) => { let f = Arc::new(f); Self::from_executor(Arc::new(move |ctx, _| Box::pin(f(ctx)))) };
+    pub with_config[C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](f: F) => Self::mk(ComponentExecutor::Sync(Arc::new(move |ctx, cfg| f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?))));
+    pub with_config_async[C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync + 'static](f: F) => Self::from_executor(Arc::new(move |ctx, cfg| downcast_cfg::<C>(&ctx.fiber().name(), cfg).map_or_else(|e| Box::pin(ready(Err(e))) as BoxFuture<'static, _>, |t| f(ctx, t))));
+    pub from_plugin[P: Plugin](plugin: P) => { let (inject, provide, plugin) = (plugin.inject(), plugin.provide(), Arc::new(plugin)); Self::with_config_async::<P::Config, _>(move |ctx, cfg| plugin.apply_async(ctx, cfg)).with_name(P::NAME).with_inject(inject).with_provide(provide) };
   }
   fwd_inject! { get: id -> u64 => |s| s.id; inject_deps -> &Inject => |s| &s.inject; provide_deps -> &[String] => |s| &s.provide; }
   fwd_inject! { set:
@@ -189,8 +173,7 @@ impl ComponentRuntime {
   }
   pub(super) fn remove_fiber(&self, fiber_id: u64) -> bool {
     let mut fs = lock(&self.fibers);
-    fs.iter().position(|(id, _)| *id == fiber_id).map(|p| fs.remove(p));
-    fs.is_empty()
+    (fs.iter().position(|(id, _)| *id == fiber_id).map(|p| fs.remove(p)), fs.is_empty()).1
   }
 }
 
