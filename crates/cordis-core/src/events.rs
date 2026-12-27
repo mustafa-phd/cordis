@@ -3801,11 +3801,7 @@ impl EventBus {
         return Poll::Ready(Ok(()));
       };
       let (all_unscoped, scopes, target_scope) = (snap.all_unscoped, &snap.scopes, scope.0.as_slice());
-      let len = match fast {
-        FastSlice::One { .. } => 1,
-        FastSlice::Two { .. } => 2,
-        FastSlice::Many { fns, .. } => fns.len(),
-      };
+      let len = fast.len();
       loop {
         while futs.as_ref().is_some_and(|f| f.len() >= limit) {
           match futs.as_mut().unwrap().poll_next_unpin(cx) {
@@ -3821,12 +3817,7 @@ impl EventBus {
         if next_idx < len {
           let i = next_idx;
           next_idx += 1;
-          let (entry, f) = match fast {
-            FastSlice::One { entry, f } => (entry, f),
-            FastSlice::Two { e0, f0, .. } if i == 0 => (e0, f0),
-            FastSlice::Two { e1, f1, .. } => (e1, f1),
-            FastSlice::Many { entries, fns } => (&entries[i], &fns[i]),
-          };
+          let (entry, f) = fast.get(i);
           if (all_unscoped || scopes[i].matches(target_scope)) && alive(entry) {
             let p = if next_idx == len { payload.take().unwrap() } else { Arc::clone(payload.as_ref().unwrap()) };
             match f(p, cx) {
@@ -4528,11 +4519,12 @@ impl Context {
       let res = catch_sync(name, || f(payload));
       (!matches!(res, Ok(None))).then_some(res)
     };
-    match fast {
-      FastSlice::One { entry, f } => call_one(0, entry, f).unwrap_or(Ok(None)),
-      FastSlice::Two { e0, f0, e1, f1 } => call_one(0, e0, f0).or_else(|| call_one(1, e1, f1)).unwrap_or(Ok(None)),
-      FastSlice::Many { entries, fns } => entries.iter().zip(fns).enumerate().find_map(|(i, (e, f))| call_one(i, e, f)).unwrap_or(Ok(None)),
-    }
+    (0..fast.len())
+      .find_map(|i| {
+        let (e, f) = fast.get(i);
+        call_one(i, e, f)
+      })
+      .unwrap_or(Ok(None))
   }
   async fn run_fast_bail_async<P, R>(shard: &EventShard, snap: &HookSnap, fast: &FastBailAsync<P, Option<R>>, scope: &Scope, payload: Arc<P>) -> Result<Option<R>, CoreError> {
     let (all_unscoped, scopes, target_scope, snap_ep, len, mut payload) = (snap.all_unscoped, &snap.scopes, scope.0.as_slice(), snap.dispose_epoch, fast.len(), Some(payload));
