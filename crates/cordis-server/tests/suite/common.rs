@@ -1046,3 +1046,64 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     data = &data[size + 2..];
   }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct DecodedLegacyError {
+  pub status: u16,
+  pub message: String,
+  pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct DecodedProblemDetailsError {
+  #[serde(rename = "type")]
+  pub kind: String,
+  pub title: String,
+  pub status: u16,
+  pub detail: String,
+  pub code: Option<String>,
+}
+
+pub fn expected_error_ct(format: cordis_server::ErrorFormat) -> &'static str {
+  #[cfg(feature = "json")]
+  {
+    match format {
+      cordis_server::ErrorFormat::Legacy => "application/json",
+      cordis_server::ErrorFormat::ProblemDetails => "application/problem+json",
+    }
+  }
+  #[cfg(not(feature = "json"))]
+  {
+    let _ = format;
+    cordis_server::POSTCARD_CONTENT_TYPE
+  }
+}
+
+pub fn decode_error_fields(format: cordis_server::ErrorFormat, bytes: &[u8]) -> (u16, String, Option<String>) {
+  #[cfg(feature = "json")]
+  {
+    match format {
+      cordis_server::ErrorFormat::Legacy => {
+        let e: DecodedLegacyError = serde_json::from_slice(bytes).expect("valid legacy JSON error");
+        (e.status, e.message, e.code)
+      }
+      cordis_server::ErrorFormat::ProblemDetails => {
+        let e: DecodedProblemDetailsError = serde_json::from_slice(bytes).expect("valid problem-details JSON error");
+        (e.status, e.detail, e.code)
+      }
+    }
+  }
+  #[cfg(not(feature = "json"))]
+  {
+    match format {
+      cordis_server::ErrorFormat::Legacy => {
+        let e: DecodedLegacyError = cordis_integrity::codec::decode_postcard_bounded(bytes).expect("valid legacy postcard error");
+        (e.status, e.message, e.code)
+      }
+      cordis_server::ErrorFormat::ProblemDetails => {
+        let e: DecodedProblemDetailsError = cordis_integrity::codec::decode_postcard_bounded(bytes).expect("valid problem-details postcard error");
+        (e.status, e.detail, e.code)
+      }
+    }
+  }
+}

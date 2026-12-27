@@ -302,6 +302,7 @@ impl ResponseInner {
     {
       self.data.body = FinalizedBody::from_bytes(Bytes::from(b));
     }
+    self.data.trailers = None;
     self.finalized = true;
   }
 
@@ -309,6 +310,7 @@ impl ResponseInner {
   #[inline]
   fn set_native(&mut self, nb: Option<NativeBody>) {
     self.data.body = FinalizedBody::Empty;
+    self.data.trailers = None;
     self.native = nb;
     self.finalized = true;
   }
@@ -405,7 +407,11 @@ impl Response {
   }
 
   fn finish(&self, body: FinalizedBody) -> &Self {
-    self.with_data(|d, fin| (d.body, *fin) = (body, true))
+    self.with_data(|d, fin| {
+      d.body = body;
+      d.trailers = None;
+      *fin = true;
+    })
   }
 
   #[inline]
@@ -421,6 +427,7 @@ impl Response {
       d.set_status(status);
       f(&mut d.headers);
       d.body = FinalizedBody::Empty;
+      d.trailers = None;
       *fin = true;
     })
   }
@@ -591,6 +598,7 @@ impl Response {
     self.with_data(|d, fin| {
       let s = f(d);
       d.body = FinalizedBody::Stream { stream: Mutex::new(s), content_length: None };
+      d.trailers = None;
       *fin = true;
     })
   }
@@ -603,6 +611,7 @@ impl Response {
         d.set_status(500);
         d.headers.set_str("content-type", "text/plain; charset=utf-8");
         d.body = FinalizedBody::from_bytes(Bytes::from(e.to_string()));
+        d.trailers = None;
         *fin = true;
       });
     }
@@ -718,6 +727,7 @@ impl_into_resp! {
         g.native = None;
       }
       g.data.body = FinalizedBody::Empty;
+      g.data.trailers = None;
       g.finalized = true;
     }
     Ok(())
@@ -727,7 +737,7 @@ impl_into_resp! {
     let mut g = lock(&r.inner);
     set_static_ct(&mut g.data.headers, CT_TEXT_PLAIN, false);
     #[cfg(not(target_arch = "wasm32"))] g.set_native((!self.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(self.as_bytes()))));
-    #[cfg(target_arch = "wasm32")] { g.data.body = FinalizedBody::from_bytes(Bytes::from_static(self.as_bytes())); g.finalized = true; }
+    #[cfg(target_arch = "wasm32")] { g.data.body = FinalizedBody::from_bytes(Bytes::from_static(self.as_bytes())); g.data.trailers = None; g.finalized = true; }
     Ok(())
   };
   impl[] Bytes => |self, r| { r.bytes(self); Ok(()) };

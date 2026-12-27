@@ -511,6 +511,7 @@ fn forwarded_parse_ip_std_net_valid_and_rejected_edge_cases() {
   assert_eq!(matcher.resolve_client_ip(ip("127.0.0.1"), Some("203.0.113.9, [fe80::1%1]:8080, 10.0.0.2")), ip("10.0.0.2"));
 }
 
+#[cfg(feature = "json")]
 #[tokio::test]
 async fn error_json_wire_format_escapes_special_chars_for_problem_details_and_legacy() {
   use cordis_server::{ErrorFormat, HttpError, ServerError};

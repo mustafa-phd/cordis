@@ -214,6 +214,7 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
       },
     };
     data.body = FinalizedBody::Head { content_length };
+    data.trailers = None;
   } else {
     #[cfg(feature = "compression")]
     apply_response_compression(&state.config.compression, ae.as_deref(), &mut data, &mut native).await;
@@ -612,6 +613,7 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   })
 }
 
+#[cfg(feature = "json")]
 fn write_error_json(format: ErrorFormat, status: u16, message: &str, code: Option<&str>) -> (NativeBytes, HeaderValue) {
   #[derive(serde::Serialize)]
   struct LegacyError<'a> {
@@ -637,6 +639,31 @@ fn write_error_json(format: ErrorFormat, status: u16, message: &str, code: Optio
       HeaderValue::from_static("application/problem+json"),
     ),
   }
+}
+
+#[cfg(not(feature = "json"))]
+fn write_error_postcard(format: ErrorFormat, status: u16, message: &str, code: Option<&str>) -> (NativeBytes, HeaderValue) {
+  #[derive(serde::Serialize)]
+  struct LegacyError<'a> {
+    status: u16,
+    message: &'a str,
+    code: Option<&'a str>,
+  }
+  #[derive(serde::Serialize)]
+  struct ProblemDetailsError<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'a str,
+    code: Option<&'a str>,
+  }
+  let body = match format {
+    ErrorFormat::Legacy => cordis_integrity::codec::encode_postcard(&LegacyError { status, message, code }),
+    ErrorFormat::ProblemDetails => cordis_integrity::codec::encode_postcard(&ProblemDetailsError { kind: "about:blank", title: default_status_message(status), status, detail: message, code }),
+  }
+  .unwrap_or_default();
+  (NativeBytes::from(body), HeaderValue::from_static(POSTCARD_CONTENT_TYPE))
 }
 
 async fn run_error_hook(h: &OnErrorHook, req: &Request, res: &Response, err: &mut ServerError, deadline: Option<tokio::time::Instant>) -> bool {
@@ -692,7 +719,10 @@ async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &R
       (500, if state.config.expose_internal_errors { err.to_string() } else { default_status_message(500).into() }, Some("INTERNAL_ERROR".into()), vec![])
     }
   };
+  #[cfg(feature = "json")]
   let (body, ct) = write_error_json(state.config.error_format, status, &msg, code.as_deref());
+  #[cfg(not(feature = "json"))]
+  let (body, ct) = write_error_postcard(state.config.error_format, status, &msg, code.as_deref());
   res.finish_native_with(
     |d| {
       d.set_status(status);

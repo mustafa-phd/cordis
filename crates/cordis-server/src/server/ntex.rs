@@ -293,13 +293,13 @@ fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut 
 }
 
 fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, version: Version) -> HttpResponse {
-  let trailers = resp.trailers.take();
+  let status_code = resp.status_code();
+  let trailers = if is_bodyless_status(status_code) || matches!(resp.body, FinalizedBody::Head { .. }) { None } else { resp.trailers.take() };
   if trailers.is_some() && version != Version::HTTP_11 {
     let mut b = HttpResponse::builder(StatusCode::NOT_IMPLEMENTED);
     b.header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
     return b.body(NativeBytes::from_static(b"streaming response trailers require HTTP/1.1"));
   }
-  let status_code = resp.status_code();
   let mut b = HttpResponse::builder(status_code);
   if let Some(text) = resp.status_text.as_deref()
     && status_code.canonical_reason() != Some(text)
@@ -308,10 +308,7 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, 
     b.reason(reason);
   }
   let close = resp.force_close || (resp.headers.contains_ntex(&header::CONNECTION) && resp.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))));
-  if let Some(trailers) = trailers
-    && !is_bodyless_status(status_code)
-    && !matches!(resp.body, FinalizedBody::Head { .. })
-  {
+  if let Some(trailers) = trailers {
     resp.headers.remove_ntex(&header::CONTENT_LENGTH);
     resp.headers.set_ntex_header(header::TRANSFER_ENCODING, header::HeaderValue::from_static("chunked"));
     let mut r = match native {
