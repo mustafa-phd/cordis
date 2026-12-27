@@ -513,35 +513,59 @@ fn forwarded_parse_ip_std_net_valid_and_rejected_edge_cases() {
 
 #[tokio::test]
 async fn error_json_wire_format_escapes_special_chars_for_problem_details_and_legacy() {
+  use crate::common::expected_error_ct;
   use cordis_server::{ErrorFormat, HttpError, ServerError};
   let tricky = "bad \"quote\" \\slash\\\x08\x0c\n\r\t\x00\x1f café 🚀";
+  #[cfg(feature = "json")]
   let escaped = r#"bad \"quote\" \\slash\\\b\f\n\r\t\u0000\u001f café 🚀"#;
-  for (format, ct, expose, exp1, exp2, exp3) in [
-    (
-      ErrorFormat::ProblemDetails,
-      "application/problem+json",
-      false,
-      format!(r#"{{"type":"about:blank","title":"Unprocessable Entity","status":422,"detail":"{escaped}","code":"E\"\\1\n"}}"#),
-      r#"{"type":"about:blank","title":"Not Found","status":404,"detail":"plain not found"}"#,
-      r#"{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"Internal Server Error","code":"INTERNAL_ERROR"}"#,
-    ),
-    (
-      ErrorFormat::Legacy,
-      "application/json",
-      true,
-      format!(r#"{{"status":422,"message":"{escaped}","code":"E\"\\1\n"}}"#),
-      r#"{"status":404,"message":"plain not found"}"#,
-      r#"{"status":500,"message":"secret\t\"boom\"","code":"INTERNAL_ERROR"}"#,
-    ),
-  ] {
+  for (format, expose) in [(ErrorFormat::ProblemDetails, false), (ErrorFormat::Legacy, true)] {
+    let ct = expected_error_ct(format);
     let (ctx, srv) = in_mem(ServerConfig { error_format: format, expose_internal_errors: expose, ..no_comp_cfg() });
     get_sync(&srv, &ctx, "/with-code", move |_, _| Err(HttpError::new(422, Some(tricky)).with_code("E\"\\1\n").into()));
     get_sync(&srv, &ctx, "/no-code", |_, _| Err(HttpError::new(404, Some("plain not found")).into()));
     get_sync(&srv, &ctx, "/internal", |_, _| Err(ServerError::internal("secret\t\"boom\"")));
-    for (p, st, exp) in [("/with-code", 422, exp1.as_str()), ("/no-code", 404, exp2), ("/internal", 500, exp3)] {
-      let r = srv.inject(Request::get(p)).await;
-      assert_eq!((r.status, r.headers.get("content-type")), (st, Some(ct)));
-      assert_eq!(r.into_text().await.unwrap(), exp);
+    #[cfg(feature = "json")]
+    {
+      let (exp1, exp2, exp3) = match format {
+        ErrorFormat::ProblemDetails => (
+          format!(r#"{{"type":"about:blank","title":"Unprocessable Entity","status":422,"detail":"{escaped}","code":"E\"\\1\n"}}"#),
+          r#"{"type":"about:blank","title":"Not Found","status":404,"detail":"plain not found"}"#,
+          r#"{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"Internal Server Error","code":"INTERNAL_ERROR"}"#,
+        ),
+        ErrorFormat::Legacy => (
+          format!(r#"{{"status":422,"message":"{escaped}","code":"E\"\\1\n"}}"#),
+          r#"{"status":404,"message":"plain not found"}"#,
+          r#"{"status":500,"message":"secret\t\"boom\"","code":"INTERNAL_ERROR"}"#,
+        ),
+      };
+      for (p, st, exp) in [("/with-code", 422, exp1.as_str()), ("/no-code", 404, exp2), ("/internal", 500, exp3)] {
+        let r = srv.inject(Request::get(p)).await;
+        assert_eq!((r.status, r.headers.get("content-type")), (st, Some(ct)));
+        assert_eq!(r.into_text().await.unwrap(), exp);
+      }
+    }
+    #[cfg(not(feature = "json"))]
+    {
+      use crate::common::{DecodedLegacyError, DecodedProblemDetailsError};
+      use cordis_integrity::codec::decode_postcard_bounded;
+      for (p, st, exp_title, exp_msg, exp_code) in [
+        ("/with-code", 422u16, "Unprocessable Entity", tricky, Some("E\"\\1\n")),
+        ("/no-code", 404, "Not Found", "plain not found", None),
+        ("/internal", 500, "Internal Server Error", if expose { "secret\t\"boom\"" } else { "Internal Server Error" }, Some("INTERNAL_ERROR")),
+      ] {
+        let r = srv.inject(Request::get(p)).await;
+        assert_eq!((r.status, r.headers.get("content-type")), (st, Some(ct)));
+        let raw = r.bytes().await.unwrap();
+        match format {
+          ErrorFormat::Legacy => {
+            assert_eq!(decode_postcard_bounded::<DecodedLegacyError>(&raw).unwrap(), DecodedLegacyError { status: st, message: exp_msg.into(), code: exp_code.map(str::to_owned) })
+          }
+          ErrorFormat::ProblemDetails => assert_eq!(
+            decode_postcard_bounded::<DecodedProblemDetailsError>(&raw).unwrap(),
+            DecodedProblemDetailsError { kind: "about:blank".into(), title: exp_title.into(), status: st, detail: exp_msg.into(), code: exp_code.map(str::to_owned) }
+          ),
+        }
+      }
     }
     dispose(&ctx).await;
   }
