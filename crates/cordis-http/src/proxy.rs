@@ -1,15 +1,13 @@
 use crate::error::HttpError;
 use crate::security::{normalize_hostname, normalize_hostname_cow, normalize_ip};
-use crate::url::{TlsSlotCache, decode_percent_strict_cow, sanitize_parsed_url, sanitize_url};
+use crate::url::{LOWER_HOST_BYTE, TlsSlotCache, decode_percent_strict_cow, decode_percent_strict_into, sanitize_parsed_url, sanitize_url};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::borrow::{Borrow, Cow};
-use std::collections::HashMap;
-use std::fmt;
-use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::{collections::HashMap, fmt, hash::Hash};
 use url::Url;
 
 pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
@@ -29,9 +27,23 @@ pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
 }
 #[inline]
 fn decode_proxy_auth(raw_u: &str, raw_p: Option<&str>) -> Result<(String, [u8; 32]), HttpError> {
-  let user = decode_percent_strict_cow(raw_u).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
-  let pass = raw_p.map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| HttpError::config_error(format!("invalid proxy password encoding: {e}"))))?;
-  let auth = encode_basic_auth(&user, &pass);
+  let err = |w, e| HttpError::config_error(format!("invalid proxy {w} encoding: {e}"));
+  let p_str = raw_p.unwrap_or("");
+  let auth = if raw_u.len() + 1 + p_str.len() <= 256 {
+    let mut stack = [0u8; 256];
+    let u_len = decode_percent_strict_into(raw_u, &mut stack).map_err(|e| err("username", e))?;
+    stack[u_len] = b':';
+    let p_len = if p_str.is_empty() { 0 } else { decode_percent_strict_into(p_str, &mut stack[u_len + 1..]).map_err(|e| err("password", e))? };
+    let total = u_len + 1 + p_len;
+    let mut out = String::with_capacity(6 + total.div_ceil(3) * 4);
+    out.push_str("Basic ");
+    BASE64_STANDARD.encode_string(&stack[..total], &mut out);
+    out
+  } else {
+    let user = decode_percent_strict_cow(raw_u).map_err(|e| err("username", e))?;
+    let pass = raw_p.map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| err("password", e)))?;
+    encode_basic_auth(&user, &pass)
+  };
   let dig = *cordis_integrity::blake3_hash(auth.as_bytes()).as_bytes();
   Ok((auth, dig))
 }
@@ -74,7 +86,7 @@ impl ResolvedProxy {
       None => (hostport, None),
     };
     let hb = host.as_bytes();
-    bail_if!(hb.is_empty() || hb[0].is_ascii_digit() || hb[0] == b'.' || hb[hb.len() - 1] == b'.' || !hb.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'), None);
+    bail_if!(hb.is_empty() || hb[0].is_ascii_digit() || hb[0] == b'.' || hb[hb.len() - 1] == b'.' || !hb.iter().all(|&b| LOWER_HOST_BYTE[b as usize]), None);
     let (authorization, auth_digest) = match userinfo.filter(|ui| !ui.is_empty()) {
       Some(ui) => {
         let (raw_u, raw_p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
@@ -93,7 +105,7 @@ impl ResolvedProxy {
     Some(Ok(Self { is_https, host: host.to_owned(), port: eff_port, authorization, sanitized_url, auth_digest }))
   }
   pub fn from_url(raw: &str) -> Result<Self, HttpError> {
-    let trimmed = raw.trim();
+    let trimmed = crate::trim_ascii_fast(raw);
     if let Some(res) = Self::try_from_url_fast(trimmed) {
       return res;
     }
@@ -106,14 +118,8 @@ impl ResolvedProxy {
     let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
     let (authorization, auth_digest) =
       if !parsed.username().is_empty() || parsed.password().is_some() { decode_proxy_auth(parsed.username(), parsed.password()).map(|(a, d)| (Some(a), Some(d)))? } else { (None, None) };
-    Ok(Self {
-      is_https,
-      host: normalize_hostname(raw_host),
-      port: parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }),
-      authorization,
-      sanitized_url: sanitize_parsed_url(&parsed),
-      auth_digest,
-    })
+    let (host, port, sanitized_url) = (normalize_hostname(raw_host), parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }), sanitize_parsed_url(&parsed));
+    Ok(Self { is_https, host, port, authorization, sanitized_url, auth_digest })
   }
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
     self.auth_digest
@@ -144,15 +150,13 @@ impl IpRange {
       None => IpNet::from(ip),
     };
     Some(Self(match net {
-      IpNet::V6(v6) if v6.prefix_len() >= 96 => {
-        v6.network().to_ipv4_mapped().map_or(IpNet::V6(v6), |v4| IpNet::V4(Ipv4Net::new(v4, v6.prefix_len() - 96).unwrap_or_else(|_| Ipv4Net::new_assert(v4, 32)).trunc()))
-      }
+      IpNet::V6(v6) if v6.prefix_len() >= 96 => v6.network().to_ipv4_mapped().map_or(IpNet::V6(v6), |v4| Self::new(IpAddr::V4(v4), v6.prefix_len() - 96).0),
       other => other,
     }))
   }
 }
 
-#[inline]
+#[inline(always)]
 pub fn parse_port_bytes(b: &[u8]) -> Option<u16> {
   bail_if!(b.is_empty(), None);
   let mut val = 0u32;
@@ -349,17 +353,12 @@ impl HostPatternSet {
         IpNet::V6(n) => v6.push((u128::from(n.network()), u128::from(n.broadcast()))),
       }
     }
-    if !self.any_v4 && !v4.is_empty() {
-      self.v4_cidrs = merge_cidr_ranges(v4, |x| x.saturating_add(1));
-    }
-    if !self.any_v6 && !v6.is_empty() {
-      self.v6_cidrs = merge_cidr_ranges(v6, |x| x.saturating_add(1));
-    }
+    (!self.any_v4 && !v4.is_empty()).then(|| self.v4_cidrs = merge_cidr_ranges(v4, |x| x.saturating_add(1)));
+    (!self.any_v6 && !v6.is_empty()).then(|| self.v6_cidrs = merge_cidr_ranges(v6, |x| x.saturating_add(1)));
   }
   pub fn from_ip_ranges(ranges: impl IntoIterator<Item = IpRange>) -> Self {
     let mut out = Self::default();
-    out.compile_cidrs(ranges);
-    out
+    (out.compile_cidrs(ranges), out).1
   }
   pub fn from_acl_patterns(patterns: &[String]) -> Self {
     let (mut out, mut cidrs) = (Self::default(), Vec::new());
@@ -407,13 +406,9 @@ impl HostPatternSet {
     false
   }
   fn insert_entry(&mut self, entry: &str, no_proxy: bool, cidrs: &mut Vec<IpRange>) -> Result<(), String> {
-    bail_if!(entry == "*", {
-      self.wildcard = true;
-      Ok(())
-    });
+    bail_if!(entry == "*", (self.wildcard = true, Ok(())).1);
     if no_proxy && entry.contains('/') {
-      cidrs.push(IpRange::parse(entry).ok_or_else(|| format!("invalid CIDR in no_proxy entry '{entry}'"))?);
-      return Ok(());
+      return (cidrs.push(IpRange::parse(entry).ok_or_else(|| format!("invalid CIDR in no_proxy entry '{entry}'"))?), Ok(())).1;
     }
     let Some(tok) = Self::parse_host_token(entry) else { return if no_proxy { Err(format!("invalid host or port in no_proxy entry '{entry}'")) } else { Ok(()) } };
     match tok {
@@ -441,7 +436,7 @@ impl HostPatternSet {
   #[inline]
   fn is_simple_lower_hostname(s: &str) -> bool {
     let b = s.as_bytes();
-    !b.is_empty() && b[0] != b'.' && b[b.len() - 1] != b'.' && b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-')) && b.iter().any(u8::is_ascii_lowercase)
+    !b.is_empty() && b[0] != b'.' && b[b.len() - 1] != b'.' && b.iter().all(|&c| LOWER_HOST_BYTE[c as usize]) && b.iter().any(u8::is_ascii_lowercase)
   }
   #[inline]
   pub fn allows_host(allow: &Self, deny: Option<&Self>, raw: &str) -> bool {
@@ -480,29 +475,23 @@ static NO_PROXY_GLOBAL_CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<H
 fn with_no_proxy_cached<R>(rules: &str, f: impl FnOnce(&Arc<HostPatternSet>) -> R) -> Result<Option<R>, String> {
   let trimmed = crate::trim_ascii_fast(rules);
   bail_if!(trimmed.is_empty(), Ok(None));
-  let mut f = Some(f);
-  if let Some(Some(res)) = NO_PROXY_TLS_CACHE.with(|c| c.get_with(trimmed, |a| f.take().map(|func| func(a)))) {
-    return Ok(Some(res));
-  }
-  let arc = if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock()
-    && let Some(hit) = guard.get(trimmed)
-  {
-    Arc::clone(hit)
-  } else {
-    let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
-    for entry in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-      set.insert_entry(entry, true, &mut cidrs)?;
-    }
-    set.compile_cidrs(cidrs);
-    bail_if!(set.is_empty(), Ok(None));
-    let arc = Arc::new(set);
-    if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock() {
-      guard.insert(trimmed.to_owned(), Arc::clone(&arc));
-    }
-    arc
-  };
-  NO_PROXY_TLS_CACHE.with(|c| c.insert(trimmed, Arc::clone(&arc)));
-  Ok(f.take().map(|func| func(&arc)))
+  NO_PROXY_TLS_CACHE.with(|c| {
+    c.with_or_try_insert(
+      trimmed,
+      || {
+        if let Some(hit) = NO_PROXY_GLOBAL_CACHE.lock().ok().and_then(|mut g| g.get(trimmed).cloned()) {
+          return Ok(hit);
+        }
+        let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
+        trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()).try_for_each(|e| set.insert_entry(e, true, &mut cidrs))?;
+        set.compile_cidrs(cidrs);
+        let arc = Arc::new(set);
+        NO_PROXY_GLOBAL_CACHE.lock().ok().map(|mut g| g.insert(trimmed.to_owned(), Arc::clone(&arc)));
+        Ok(arc)
+      },
+      |a| Ok((!a.is_empty()).then(|| f(a))),
+    )
+  })
 }
 
 pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatternSet>>, String> {
@@ -569,11 +558,7 @@ impl ProxyConfig {
     Self::default()
   }
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
-    if let Some(np) = self.no_proxy.as_deref()
-      && with_no_proxy_cached(np, |m| m.matches_url(url)).map_err(HttpError::config_error)? == Some(true)
-    {
-      return Ok(None);
-    }
+    bail_if!(self.no_proxy.as_deref().map(|np| with_no_proxy_cached(np, |m| m.matches_url(url)).map_err(HttpError::config_error)).transpose()?.flatten() == Some(true), Ok(None));
     match url.scheme() {
       "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
       "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),

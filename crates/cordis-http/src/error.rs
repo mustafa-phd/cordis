@@ -1,8 +1,6 @@
-use crate::body::HttpResponse;
-use crate::url::sanitize_url;
+use crate::{body::HttpResponse, url::sanitize_url};
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigValidationError {
@@ -116,8 +114,7 @@ impl HttpError {
     Self::new(format!("HTTP redirect error for {m} {c}: {r}"), Some(HttpErrorCode::RedirectError), None, Some(m), Some(c), None, None)
   }
   pub fn with_cause<E: std::error::Error + Send + Sync + 'static>(mut self, err: E) -> Self {
-    self.cause = Some(Arc::new(err));
-    self
+    (self.cause = Some(Arc::new(err)), self).1
   }
   pub fn status_error(method: impl Into<String>, url: &str, status: u16, txt: &str, resp: Option<HttpResponse>) -> Self {
     let (m, c) = (method.into(), sanitize_url(url));

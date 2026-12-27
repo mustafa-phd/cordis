@@ -1,6 +1,8 @@
-use std::borrow::Cow;
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+  borrow::Cow,
+  fmt,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 pub const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsrfError {
@@ -135,14 +137,11 @@ pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
   let s0 = u16::from_be_bytes([octets[0], octets[1]]);
   bail_if!(s0 >= 0x2003 && s0 < 0xfc00, IpClass::Public);
   if s0 >= 0xfc00 {
-    return if (s0 & 0xff00) == 0xff00 {
-      IpClass::Multicast
-    } else if (s0 & 0xffc0) == 0xfe80 {
-      IpClass::LinkLocal
-    } else if (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfec0 {
-      IpClass::Private
-    } else {
-      IpClass::Public
+    return match s0 {
+      s if (s & 0xff00) == 0xff00 => IpClass::Multicast,
+      s if (s & 0xffc0) == 0xfe80 => IpClass::LinkLocal,
+      s if (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfec0 => IpClass::Private,
+      _ => IpClass::Public,
     };
   }
   let bits = ip.to_bits();

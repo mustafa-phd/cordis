@@ -1,8 +1,9 @@
-use crate::error::HttpError;
-use crate::proxy::parse_port_bytes;
+use crate::{error::HttpError, proxy::parse_port_bytes};
 use serde::{Serialize, de::DeserializeOwned};
-use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::{
+  borrow::Cow,
+  cell::{Cell, RefCell},
+};
 use url::Url;
 
 macro_rules! byte_table {
@@ -17,7 +18,7 @@ macro_rules! byte_table {
   }};
 }
 const SAFE_URL_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !matches!(b, b'\\' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}'));
-const LOWER_HOST_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'));
+pub(crate) const LOWER_HOST_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'));
 const SIMPLE_PATH_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !matches!(b, b'?' | b'#' | b'\\' | b'%' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}'));
 #[inline]
 pub fn mime_type_for_path(path: &str) -> &'static str {
@@ -90,10 +91,9 @@ pub fn decode_percent_lenient(input: &str) -> Cow<'_, str> {
     out.extend(percent_encoding::percent_decode_str(&input[pct + 3..]));
     Cow::Owned(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
   });
-  let mut buf = [0u8; 128];
+  let (mut buf, mut w, mut pos) = ([0u8; 128], pct + 1, pct + 3);
   buf[..pct].copy_from_slice(&b[..pct]);
   buf[pct] = first_byte;
-  let (mut w, mut pos) = (pct + 1, pct + 3);
   while pos < b.len() {
     let c = b[pos];
     if c == b'%'
@@ -162,16 +162,7 @@ fn join_fast(base: &Url, raw: &str) -> Result<Url, HttpError> {
 
 fn with_base_url_cached<R>(raw: &str, f: impl FnOnce(&Url) -> Result<R, HttpError>) -> Result<R, HttpError> {
   thread_local! { static TLS_BASE_URL: TlsSlotCache<Url, 4> = TlsSlotCache::new(); }
-  let mut f = Some(f);
-  TLS_BASE_URL.with(|c| {
-    if let Some(res) = c.get_with(raw, |u| f.take().map(|func| func(u))).flatten() {
-      return res;
-    }
-    let parsed = Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))?;
-    let res = f.take().map_or_else(|| Err(HttpError::invalid_url("base_url callback exhausted")), |func| func(&parsed));
-    c.insert(raw, parsed);
-    res
-  })
+  TLS_BASE_URL.with(|c| c.with_or_try_insert(raw, || Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}"))), f))
 }
 
 pub fn sanitize_parsed_url(url: &Url) -> String {
@@ -190,33 +181,43 @@ pub fn sanitize_parsed_url(url: &Url) -> String {
 pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(String, String)]) -> Result<Url, HttpError> {
   let mut url = match (matches!(raw.as_bytes().first(), Some(b'/' | b'?' | b'#')), base) {
     (true, Some(b)) => join_fast(b, raw)?,
-    (false, Some(b)) => match Url::parse(raw) {
-      Ok(u) => u,
-      Err(_) => join_fast(b, raw)?,
-    },
+    (false, Some(b)) => Url::parse(raw).or_else(|_| join_fast(b, raw))?,
     (_, None) => Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid URL '{raw}': {e}")))?,
   };
-  if !params.is_empty() {
-    url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-  }
+  (!params.is_empty()).then(|| {
+    let _ = url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+  });
   Ok(url)
 }
 
-pub(crate) fn decode_percent_strict_cow(input: &str) -> Result<Cow<'_, str>, &'static str> {
-  let b = input.as_bytes();
-  let Some(mut pct) = memchr::memchr(b'%', b) else { return Ok(Cow::Borrowed(input)) };
-  let (mut out, mut pos) = (Vec::with_capacity(b.len().saturating_sub(2)), 0usize);
+#[inline]
+fn decode_percent_strict_raw(b: &[u8], mut pct: usize, mut push: impl FnMut(&[u8])) -> Result<(), &'static str> {
+  let mut pos = 0usize;
   loop {
     let byte = hex_byte(b, pct).ok_or("malformed percent-encoding")?;
-    out.extend_from_slice(&b[pos..pct]);
-    out.push(byte);
+    push(&b[pos..pct]);
+    push(&[byte]);
     pos = pct + 3;
     match memchr::memchr(b'%', &b[pos..]) {
       Some(rel) => pct = pos + rel,
-      None => break,
+      None => return (push(&b[pos..]), Ok(())).1,
     }
   }
-  out.extend_from_slice(&b[pos..]);
+}
+#[inline]
+pub(crate) fn decode_percent_strict_into(input: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
+  let b = input.as_bytes();
+  let Some(pct) = memchr::memchr(b'%', b) else { return (dst[..b.len()].copy_from_slice(b), Ok(b.len())).1 };
+  let mut w = 0usize;
+  decode_percent_strict_raw(b, pct, |s| (dst[w..w + s.len()].copy_from_slice(s), w += s.len()).0)?;
+  std::str::from_utf8(&dst[..w]).map_err(|_| "invalid UTF-8")?;
+  Ok(w)
+}
+pub(crate) fn decode_percent_strict_cow(input: &str) -> Result<Cow<'_, str>, &'static str> {
+  let b = input.as_bytes();
+  let Some(pct) = memchr::memchr(b'%', b) else { return Ok(Cow::Borrowed(input)) };
+  let mut out = Vec::with_capacity(b.len().saturating_sub(2));
+  decode_percent_strict_raw(b, pct, |s| out.extend_from_slice(s))?;
   String::from_utf8(out).map(Cow::Owned).map_err(|_| "invalid UTF-8")
 }
 
@@ -284,32 +285,26 @@ impl<V, const N: usize> TlsSlotCache<V, N> {
   pub(crate) fn new() -> Self {
     Self { slots: RefCell::new(std::array::from_fn(|_| (String::new(), None))), idx: Cell::new(0) }
   }
-  #[inline]
-  pub(crate) fn get_with<R>(&self, key: &str, f: impl FnOnce(&V) -> R) -> Option<R> {
-    let slots = self.slots.borrow();
-    if let Some(v) = slots[0].1.as_ref()
-      && slots[0].0.as_str() == key
+  #[inline(always)]
+  pub(crate) fn with_or_try_insert<R, E>(&self, key: &str, build: impl FnOnce() -> Result<V, E>, f: impl FnOnce(&V) -> Result<R, E>) -> Result<R, E> {
     {
-      return Some(f(v));
+      let slots = self.slots.borrow();
+      if let Some(v) = slots[0].1.as_ref().filter(|_| slots[0].0.as_str() == key).or_else(|| slots[1..].iter().find_map(|(k, v)| (k.as_str() == key).then_some(v.as_ref())).flatten()) {
+        return f(v);
+      }
     }
-    slots[1..].iter().find_map(|(k, v)| (k.as_str() == key).then_some(v.as_ref())).flatten().map(f)
-  }
-  #[inline]
-  pub(crate) fn insert(&self, key: &str, val: V) {
+    let val = build()?;
+    let res = f(&val);
     let cur = self.idx.get();
     self.idx.set((cur + 1) % N);
     self.slots.borrow_mut()[cur] = (key.to_owned(), Some(val));
+    res
   }
   #[inline]
   pub(crate) fn get_or_try_insert<E>(&self, key: &str, build: impl FnOnce() -> Result<V, E>) -> Result<V, E>
   where
     V: Clone,
   {
-    if let Some(hit) = self.get_with(key, V::clone) {
-      return Ok(hit);
-    }
-    let val = build()?;
-    self.insert(key, val.clone());
-    Ok(val)
+    self.with_or_try_insert(key, build, |v| Ok(v.clone()))
   }
 }
