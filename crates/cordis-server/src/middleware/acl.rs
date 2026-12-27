@@ -17,15 +17,14 @@ const SIMPLE_DNS_LUT: [u8; 256] = {
   let (mut t, mut i) = ([1u8; 256], 0usize);
   while i < 256 {
     let b = i as u8;
-    if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.' {
-      t[i] = 0;
-    }
+    t[i] = !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.') as u8;
     i += 1;
   }
   t
 };
-def_fns! {
-  #[inline] fn is_simple_lower_dns_host(b: &[u8]) -> bool { !b.is_empty() && b[0] != b'.' && b[b.len() - 1] != b'.' && crate::http::scan_lut_or(b, &SIMPLE_DNS_LUT) == 0 }
+#[inline]
+fn is_simple_lower_dns_host(b: &[u8]) -> bool {
+  !b.is_empty() && b[0] != b'.' && b[b.len() - 1] != b'.' && crate::http::scan_lut_or(b, &SIMPLE_DNS_LUT) == 0
 }
 #[derive(Debug, Clone)]
 pub struct AclMatcher {
@@ -55,28 +54,23 @@ impl AclMatcher {
   #[inline]
   pub fn allows_host(&self, raw: &str) -> bool {
     let b = raw.as_bytes();
-    if self.allow_any && self.deny_exact_mask != 0 && is_simple_lower_dns_host(b) {
-      return (self.deny_exact_mask & (1u64 << b.len().min(63))) == 0 || !self.deny_exact.iter().any(|d| d.as_ref() == raw);
-    }
+    bail_if!(self.allow_any && self.deny_exact_mask != 0 && is_simple_lower_dns_host(b), (self.deny_exact_mask & (1u64 << b.len().min(63))) == 0 || !self.deny_exact.iter().any(|d| d.as_ref() == raw));
     HostPatternSet::allows_host(&self.allow, self.has_deny.then_some(&self.deny), raw)
   }
 }
 impl AclConfig {
-  def_fns! {
-    pub fn compile(&self) -> AclMatcher { AclMatcher::new(self) }
-    pub fn allows_host(&self, raw: &str) -> bool { self.compile().allows_host(raw) }
+  pub fn compile(&self) -> AclMatcher {
+    AclMatcher::new(self)
+  }
+  pub fn allows_host(&self, raw: &str) -> bool {
+    self.compile().allows_host(raw)
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register(ctx: &cordis_core::Context, cfg: AclConfig) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
   let matcher = cfg.compile();
   on_request!(ctx, move |p, next| {
-    if let Some(std::borrow::Cow::Borrowed(h)) = p.req.headers().get_ntex_joined(&ntex::http::header::HOST)
-      && matcher.allows_host(h)
-    {
-      next()
-    } else {
-      Box::pin(std::future::ready(Ok(Err(crate::ServerError::not_found("Not Found")))))
-    }
+    bail_if!(matches!(p.req.headers().get_ntex_joined(&ntex::http::header::HOST), Some(std::borrow::Cow::Borrowed(h)) if matcher.allows_host(h)), next());
+    Box::pin(std::future::ready(Ok(Err(crate::ServerError::not_found("Not Found")))))
   })
 }

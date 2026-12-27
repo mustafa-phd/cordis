@@ -91,8 +91,8 @@ pub struct ServerTlsConfig {
   pub require_pq_kex: bool,
 }
 impl ServerTlsConfig {
-  def_fns! {
-    pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self { Self { cert_chain_pem: Some(c.into()), private_key_pem: Some(k.into()), ..Self::default() } }
+  pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    Self { cert_chain_pem: Some(c.into()), private_key_pem: Some(k.into()), ..Self::default() }
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,9 +148,12 @@ impl Default for ServerConfig {
   }
 }
 impl ServerConfig {
-  def_fns! {
-    pub fn new(port: u16) -> Self { Self { port, ..Self::default() } }
-    pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self { self.tls = Some(tls); self }
+  pub fn new(port: u16) -> Self {
+    Self { port, ..Self::default() }
+  }
+  pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
+    self.tls = Some(tls);
+    self
   }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -180,11 +183,21 @@ pub struct RouteOptions {
 macro_rules! route_opt_setters { ($($fn:ident($arg:ident: $ty:ty) => $field:ident);* $(;)?) => { $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$field = Some($arg); self })* }; }
 impl RouteOptions {
   route_opt_setters!(with_body_limit(l: BodyLimit) => body_limit; with_timeout_ms(timeout_ms: u64) => timeout_ms; with_request_decompression(enabled: bool) => request_decompression);
-  def_fns! {
-    pub fn new() -> Self { Self::default() }
-    pub fn name(mut self, name: impl Into<String>) -> Self { self.name = Some(name.into()).filter(|n| !n.is_empty()).or(self.name); self }
-    pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self { self.metadata.insert(k.into(), v.into()); self }
-    pub fn merge_overrides(&mut self, o: &Self) { (self.body_limit, self.timeout_ms, self.request_decompression) = (o.body_limit.or(self.body_limit), o.timeout_ms.or(self.timeout_ms), o.request_decompression.or(self.request_decompression)); self.metadata.extend(o.metadata.iter().map(|(k, v)| (k.clone(), v.clone()))); }
+
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn name(mut self, name: impl Into<String>) -> Self {
+    self.name = Some(name.into()).filter(|n| !n.is_empty()).or(self.name);
+    self
+  }
+  pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self {
+    self.metadata.insert(k.into(), v.into());
+    self
+  }
+  pub fn merge_overrides(&mut self, o: &Self) {
+    (self.body_limit, self.timeout_ms, self.request_decompression) = (o.body_limit.or(self.body_limit), o.timeout_ms.or(self.timeout_ms), o.request_decompression.or(self.request_decompression));
+    self.metadata.extend(o.metadata.iter().map(|(k, v)| (k.clone(), v.clone())));
   }
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -207,5 +220,7 @@ pub struct RouteDescriptor {
   pub options: RouteOptions,
 }
 impl RouteDescriptor {
-  def_fns! { pub fn name(&self) -> Option<&str> { self.options.name.as_deref() } }
+  pub fn name(&self) -> Option<&str> {
+    self.options.name.as_deref()
+  }
 }

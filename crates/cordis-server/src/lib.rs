@@ -4,23 +4,30 @@
 use bytes::Bytes;
 use cordis_http::HttpHeaders;
 use futures_util::Stream;
-use std::{
-  any::{Any, TypeId},
-  collections::HashMap,
-  pin::Pin,
-  sync::Arc,
-};
+use std::any::{Any, TypeId};
+use std::{collections::HashMap, pin::Pin, sync::Arc};
 macro_rules! impl_from {
   ($($src:ty => $dst:ty : |$v:ident| $body:expr);* $(;)?) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })* };
 }
-macro_rules! def_fns {
-  ($($(#[$m:meta])* $vis:vis fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
-    $($(#[$m])* $vis fn $name $(<$($g)*>)? ($($args)*) $(-> $ret)? { $($body)* })*
+#[allow(unused_macros)]
+macro_rules! ensure {
+  ($cond:expr, $err:expr) => {
+    if !($cond) {
+      return Err($err);
+    }
   };
 }
-macro_rules! def_async {
-  ($($(#[$m:meta])* $vis:vis async fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
-    $($(#[$m])* $vis async fn $name $(<$($g)*>)? ($($args)*) $(-> $ret)? { $($body)* })*
+#[allow(unused_macros)]
+macro_rules! bail_if {
+  ($cond:expr) => {
+    if $cond {
+      return;
+    }
+  };
+  ($cond:expr, $ret:expr) => {
+    if $cond {
+      return $ret;
+    }
   };
 }
 mod error;
@@ -42,8 +49,6 @@ type Res<T> = Result<T, ServerError>;
 pub type Headers = HttpHeaders;
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
 #[cfg(not(target_arch = "wasm32"))]
-pub use ntex::util::Bytes as NativeBytes;
-#[cfg(not(target_arch = "wasm32"))]
 pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<NativeBytes>> + Send>>;
 pub(crate) fn downcast_arc<T: Send + Sync + 'static>(map: &HashMap<TypeId, Arc<dyn Any + Send + Sync>>) -> Option<Arc<T>> {
   map.get(&TypeId::of::<T>()).and_then(|v| Arc::clone(v).downcast::<T>().ok())
@@ -57,15 +62,11 @@ pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [
   &buf[..n]
 }
 pub use events::*;
-#[cfg(not(target_arch = "wasm32"))]
-pub use extract::Handler;
 pub use extract::{Extension, Form, FromRequest, FromRequestParts, MatchedPath, Path, Query, State};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
-pub use http::cookie::{CookieKey, CookieKeyRing, VerifiedCookie};
-#[cfg(not(target_arch = "wasm32"))]
-pub use http::sse::Sse;
-pub use http::{accept, cookie, sse};
+pub use http::cookie::{self, CookieKey, CookieKeyRing, VerifiedCookie};
+pub use http::{accept, sse};
 #[cfg(feature = "acl")]
 pub use middleware::acl;
 #[cfg(feature = "cors")]
@@ -78,18 +79,16 @@ pub use middleware::rate_limit::ClientIpKeyExtractor;
 pub use middleware::rate_limit::{self, KeyExtractor};
 #[cfg(feature = "static-files")]
 pub use middleware::static_files;
-#[cfg(not(target_arch = "wasm32"))]
-pub use ntex::http::StatusCode;
 pub use protocol::*;
 pub use request::{Request, RouteParams, RoutePath};
 #[cfg(feature = "json")]
 pub use response::Json;
 pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Postcard, Redirect, Response, ResponseTrailers, Text};
 #[cfg(not(target_arch = "wasm32"))]
-pub use router::UrlParam;
-#[cfg(not(target_arch = "wasm32"))]
 pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
+#[cfg(not(target_arch = "wasm32"))]
+pub use {extract::Handler, http::sse::Sse, ntex::http::StatusCode, ntex::util::Bytes as NativeBytes, router::UrlParam};
 
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::{SchemaType, value::ConfigValue};
@@ -117,15 +116,9 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), None),
       ("expose_internal_errors", SchemaType::Boolean, Some("Include internal error details in HTTP 500 responses")),
     ] {
-      b = b.field(k, ty, false);
-      if let Some(d) = desc {
-        b = b.with_description(d);
-      }
+      b = desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d));
     }
-    for k in ["keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"] {
-      b = b.field(k, u0(), false);
-    }
-    b.build()
+    ["keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"].into_iter().fold(b, |b, k| b.field(k, u0(), false)).build()
   });
   &SCHEMA
 }

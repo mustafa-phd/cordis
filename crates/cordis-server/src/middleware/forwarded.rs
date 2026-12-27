@@ -9,34 +9,20 @@ fn parse_ipv4_opt_port(b: &[u8]) -> Option<Ipv4Addr> {
   let (mut octets, mut i, len) = ([0u8; 4], 0usize, b.len());
   for (part, slot) in octets.iter_mut().enumerate() {
     let d0 = b.get(i)?.wrapping_sub(b'0');
-    if d0 > 9 {
-      return None;
-    }
-    let mut val = u16::from(d0);
+    let mut val = (d0 <= 9).then_some(u16::from(d0))?;
     i += 1;
     if d0 == 0 {
-      if i < len && b[i].wrapping_sub(b'0') <= 9 {
-        return None;
-      }
+      (i >= len || b[i].wrapping_sub(b'0') > 9).then_some(())?;
     } else {
       for _ in 0..2 {
-        let Some(&c) = b.get(i) else { break };
-        let d = c.wrapping_sub(b'0');
-        if d > 9 {
-          break;
-        }
-        val = val * 10 + u16::from(d);
-        i += 1;
+        let Some(d) = b.get(i).map(|&c| c.wrapping_sub(b'0')).filter(|&d| d <= 9) else { break };
+        (val, i) = (val * 10 + u16::from(d), i + 1);
       }
-      if val > 255 {
-        return None;
-      }
+      (val <= 255).then_some(())?;
     }
     *slot = val as u8;
     if part < 3 {
-      if b.get(i) != Some(&b'.') {
-        return None;
-      }
+      (b.get(i) == Some(&b'.')).then_some(())?;
       i += 1;
     }
   }
@@ -45,20 +31,14 @@ fn parse_ipv4_opt_port(b: &[u8]) -> Option<Ipv4Addr> {
 #[inline]
 fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
   let (b, blen) = (s.as_bytes(), s.len());
-  if !(2..=39).contains(&blen) {
-    return None;
-  }
+  (2..=39).contains(&blen).then_some(())?;
   let (mut groups, mut len, mut compress, mut i) = ([0u16; 8], 0usize, None::<usize>, 0usize);
   if b[0] == b':' {
-    if b[1] != b':' {
-      return None;
-    }
+    (b[1] == b':').then_some(())?;
     (compress, i) = (Some(0), 2);
   }
   while i < blen {
-    if len == 8 {
-      return None;
-    }
+    (len < 8).then_some(())?;
     let (mut val, mut digits) = (0u16, 0u8);
     while i < blen {
       let d = HEX_NIBBLE_LUT[b[i] as usize];
@@ -69,30 +49,19 @@ fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
         break;
       }
       digits += 1;
-      if digits > 4 {
-        return None;
-      }
-      val = (val << 4) | u16::from(d);
-      i += 1;
+      (digits <= 4).then_some(())?;
+      (val, i) = ((val << 4) | u16::from(d), i + 1);
     }
-    if digits == 0 {
-      return None;
-    }
-    groups[len] = val;
-    len += 1;
+    (digits > 0).then_some(())?;
+    (groups[len], len) = (val, len + 1);
     if i == blen {
       break;
     }
-    if b[i] != b':' || i + 1 == blen {
-      return None;
-    }
+    (b[i] == b':' && i + 1 < blen).then_some(())?;
     i += 1;
     if b[i] == b':' {
-      if compress.is_some() {
-        return None;
-      }
-      compress = Some(len);
-      i += 1;
+      compress.is_none().then_some(())?;
+      (compress, i) = (Some(len), i + 1);
     }
   }
   match compress {
@@ -112,15 +81,11 @@ pub fn parse_ip(raw: &str) -> Option<IpAddr> {
   let b = s.as_bytes();
   let s = if b.first() == Some(&b'"') || b.last() == Some(&b'"') { s.trim_matches('"') } else { s };
   let b = s.as_bytes();
-  if b.is_empty() {
-    return None;
-  }
+  (!b.is_empty()).then_some(())?;
   if b[0] == b'[' {
     let close = b[1..].iter().position(|&c| c == b']')? + 1;
     let after = &b[close + 1..];
-    if !after.is_empty() && (after[0] != b':' || parse_port_bytes(&after[1..]).is_none()) {
-      return None;
-    }
+    (after.is_empty() || (after[0] == b':' && parse_port_bytes(&after[1..]).is_some())).then_some(())?;
     return parse_ipv6_fast(&s[1..close]).map(|v6| v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4));
   }
   if b[0].is_ascii_digit()
@@ -171,9 +136,12 @@ impl TrustProxyMatcher {
     };
     Self(inner)
   }
-  def_fns! {
-    #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))] pub(super) fn needs_xff(&self) -> bool { !matches!(self.0, CompiledTrustProxy::None) }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
+  pub(super) fn needs_xff(&self) -> bool {
+    !matches!(self.0, CompiledTrustProxy::None)
   }
+
   #[inline]
   pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
     let mut client = if peer_ip.is_ipv6() { normalize_ip(peer_ip) } else { peer_ip };
@@ -201,8 +169,10 @@ impl TrustProxyMatcher {
   }
 }
 impl TrustProxyConfig {
-  def_fns! {
-    pub fn compile(&self) -> TrustProxyMatcher { TrustProxyMatcher::new(self) }
-    pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr { self.compile().resolve_client_ip(peer_ip, xff) }
+  pub fn compile(&self) -> TrustProxyMatcher {
+    TrustProxyMatcher::new(self)
+  }
+  pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
+    self.compile().resolve_client_ip(peer_ip, xff)
   }
 }

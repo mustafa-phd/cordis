@@ -1,21 +1,14 @@
-use crate::protocol::RouteDescriptor;
-use crate::request::descriptor_full_pattern;
 #[cfg(feature = "json")]
 use crate::response::Json;
-use crate::response::Postcard;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::response::{HttpResponseData, IntoResponse, Response};
-use crate::{Headers, Request, Res, ServerError};
+use crate::{Headers, Request, Res, ServerError, protocol::RouteDescriptor, request::descriptor_full_pattern, response::Postcard};
 use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
-use std::{
-  fmt,
-  future::Future,
-  ops::{Deref, DerefMut},
-  sync::Arc,
-};
+use std::ops::{Deref, DerefMut};
+use std::{fmt, future::Future, sync::Arc};
 pub trait FromRequestParts: Sized {
   fn from_request_parts(req: &Request) -> Res<Self>;
 }
@@ -50,38 +43,33 @@ impl MatchedPath {
     descriptor_full_pattern(&self.0)
   }
 }
-macro_rules! impl_matched_path {
-  () => {
-    impl Deref for MatchedPath {
-      type Target = str;
-      fn deref(&self) -> &str {
-        self.as_str()
-      }
-    }
-    impl AsRef<str> for MatchedPath {
-      fn as_ref(&self) -> &str {
-        self.as_str()
-      }
-    }
-    impl fmt::Debug for MatchedPath {
-      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("MatchedPath").field(&self.as_str()).finish()
-      }
-    }
-    impl fmt::Display for MatchedPath {
-      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-      }
-    }
-    impl PartialEq for MatchedPath {
-      fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-      }
-    }
-    impl Eq for MatchedPath {}
-  };
+impl Deref for MatchedPath {
+  type Target = str;
+  fn deref(&self) -> &str {
+    self.as_str()
+  }
 }
-impl_matched_path!();
+impl AsRef<str> for MatchedPath {
+  fn as_ref(&self) -> &str {
+    self.as_str()
+  }
+}
+impl fmt::Debug for MatchedPath {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("MatchedPath").field(&self.as_str()).finish()
+  }
+}
+impl fmt::Display for MatchedPath {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+impl PartialEq for MatchedPath {
+  fn eq(&self, other: &Self) -> bool {
+    self.as_str() == other.as_str()
+  }
+}
+impl Eq for MatchedPath {}
 macro_rules! impl_extract {
   (parts: $($(#[$m:meta])* impl[$($g:tt)*] $ty:ty => |$req:ident| $body:expr;)*) => {
     $($(#[$m])* impl<$($g)*> FromRequestParts for $ty { #[inline] fn from_request_parts($req: &Request) -> Res<Self> { $body } })*

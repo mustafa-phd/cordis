@@ -38,19 +38,23 @@ impl CookieOptions {
   cookie_opt_setters!(some: with_path(p: impl Into<String>) => path = p.into(); with_domain(d: impl Into<String>) => domain = d.into(); with_max_age(secs: i64) => max_age = secs; with_expires(unix_secs: u64) => expires = unix_secs; with_same_site(ss: SameSite) => same_site = ss);
   cookie_opt_setters!(val: with_http_only(http_only: bool) => http_only; with_secure(secure: bool) => secure; with_partitioned(partitioned: bool) => partitioned);
 }
-def_fns! {
-  #[inline] fn trim_quotes(s: &str) -> &str { let b = s.as_bytes(); if b.first() == Some(&b'"') || b.last() == Some(&b'"') { s.trim_matches('"') } else { s } }
-  #[inline] pub(crate) fn find_cookie_value['a](header: &'a str, name: &str) -> Option<&'a str> { header.split(';').find_map(|p| { let (k, v) = p.split_once('=')?; (super::trim_http_ows(k) == name).then(|| trim_quotes(super::trim_http_ows(v))) }) }
+#[inline]
+fn trim_quotes(s: &str) -> &str {
+  let b = s.as_bytes();
+  if b.first() == Some(&b'"') || b.last() == Some(&b'"') { s.trim_matches('"') } else { s }
+}
+#[inline]
+pub(crate) fn find_cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+  header.split(';').find_map(|p| {
+    let (k, v) = p.split_once('=')?;
+    (super::trim_http_ows(k) == name).then(|| trim_quotes(super::trim_http_ows(v)))
+  })
 }
 pub fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>) {
-  if out.is_empty() && !header.is_empty() {
-    out.reserve(header.as_bytes().iter().filter(|&&b| b == b';').count() + 1);
-  }
+  (out.is_empty() && !header.is_empty()).then(|| out.reserve(header.as_bytes().iter().filter(|&&b| b == b';').count() + 1));
   for (k, v) in header.split(';').filter_map(|p| p.split_once('=')) {
     let n = super::trim_http_ows(k);
-    if !n.is_empty() && !out.contains_key(n) {
-      out.insert(n.to_owned(), trim_quotes(super::trim_http_ows(v)).to_owned());
-    }
+    (!n.is_empty() && !out.contains_key(n)).then(|| out.insert(n.to_owned(), trim_quotes(super::trim_http_ows(v)).to_owned()));
   }
 }
 #[inline]
@@ -69,9 +73,7 @@ pub fn sign_cookie_value(name: &str, value: &str, ring: &CookieKeyRing) -> Strin
 pub fn verify_cookie_value<'a>(name: &str, signed: &'a str, ring: &CookieKeyRing) -> Option<VerifiedCookie<'a>> {
   let (value, hex_tag) = signed.rsplit_once('.')?;
   let tag: [u8; 32] = cordis_integrity::decode_hex_array(hex_tag).ok()?;
-  if cordis_integrity::constant_time_eq_32(&compute_cookie_mac(&ring.primary, name, value), &tag) {
-    return Some(VerifiedCookie { value, rotated: false });
-  }
+  bail_if!(cordis_integrity::constant_time_eq_32(&compute_cookie_mac(&ring.primary, name, value), &tag), Some(VerifiedCookie { value, rotated: false }));
   ring.fallbacks.iter().find(|k| cordis_integrity::constant_time_eq_32(&compute_cookie_mac(k, name, value), &tag)).map(|_| VerifiedCookie { value, rotated: true })
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -112,12 +114,22 @@ impl std::fmt::Debug for CookieKeyRing {
   }
 }
 impl CookieKeyRing {
-  def_fns! {
-    pub fn new(primary: CookieKey) -> Self { Self { primary, fallbacks: Vec::new() } }
-    pub fn with_fallback(mut self, key: CookieKey) -> Self { self.fallbacks.push(key); self }
-    pub fn with_fallbacks(mut self, keys: impl IntoIterator<Item = CookieKey>) -> Self { self.fallbacks.extend(keys); self }
-    pub fn primary(&self) -> &CookieKey { &self.primary }
-    pub fn fallbacks(&self) -> &[CookieKey] { &self.fallbacks }
+  pub fn new(primary: CookieKey) -> Self {
+    Self { primary, fallbacks: Vec::new() }
+  }
+  pub fn with_fallback(mut self, key: CookieKey) -> Self {
+    self.fallbacks.push(key);
+    self
+  }
+  pub fn with_fallbacks(mut self, keys: impl IntoIterator<Item = CookieKey>) -> Self {
+    self.fallbacks.extend(keys);
+    self
+  }
+  pub fn primary(&self) -> &CookieKey {
+    &self.primary
+  }
+  pub fn fallbacks(&self) -> &[CookieKey] {
+    &self.fallbacks
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,9 +165,10 @@ const COOKIE_LUT: [u8; 256] = {
 #[inline]
 pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<String> {
   let inner = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value);
-  if !cordis_http::is_valid_http_token(name) || (super::scan_lut_or(inner.as_bytes(), &COOKIE_LUT) & 1) != 0 || ((opt.same_site == Some(SameSite::None) || opt.partitioned) && !opt.secure) {
-    return Err(crate::ServerError::internal("invalid cookie"));
-  }
+  ensure!(
+    cordis_http::is_valid_http_token(name) && (super::scan_lut_or(inner.as_bytes(), &COOKIE_LUT) & 1) == 0 && !((opt.same_site == Some(SameSite::None) || opt.partitioned) && !opt.secure),
+    crate::ServerError::internal("invalid cookie")
+  );
   let expires = opt.expires.map(|ts| super::format_http_date_buf(ts).ok_or_else(|| crate::ServerError::internal("invalid cookie attribute"))).transpose()?;
   let extra = opt.domain.as_ref().map_or(0, |d| 9 + d.len()) + opt.path.as_ref().map_or(0, |p| 7 + p.len()) + usize::from(expires.is_some()) * 39 + 69;
   let mut out = String::with_capacity(name.len() + 1 + value.len() + extra);
@@ -172,19 +185,13 @@ pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<St
   }
   for (pfx, attr) in [("; Domain=", &opt.domain), ("; Path=", &opt.path)] {
     if let Some(val) = attr {
-      if val.is_empty() || (super::scan_lut_or(val.as_bytes(), &COOKIE_LUT) & 2) != 0 {
-        return Err(crate::ServerError::internal("invalid cookie attribute"));
-      }
+      ensure!(!val.is_empty() && (super::scan_lut_or(val.as_bytes(), &COOKIE_LUT) & 2) == 0, crate::ServerError::internal("invalid cookie attribute"));
       out.push_str(pfx);
       out.push_str(val);
     }
   }
-  if opt.http_only {
-    out.push_str("; HttpOnly");
-  }
-  if opt.secure {
-    out.push_str("; Secure");
-  }
+  opt.http_only.then(|| out.push_str("; HttpOnly"));
+  opt.secure.then(|| out.push_str("; Secure"));
   if let Some(ss) = opt.same_site {
     out.push_str(match ss {
       SameSite::Strict => "; SameSite=Strict",
@@ -192,8 +199,6 @@ pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<St
       SameSite::None => "; SameSite=None",
     });
   }
-  if opt.partitioned {
-    out.push_str("; Partitioned");
-  }
+  opt.partitioned.then(|| out.push_str("; Partitioned"));
   Ok(out)
 }
