@@ -1,26 +1,22 @@
-use std::future::Future;
-use std::net::SocketAddr;
-use std::pin::Pin;
-use std::sync::Arc;
-
-use cordis_core::AbortSignal;
-use url::Url;
-
 use crate::body::{HttpResponse, RequestBody};
 use crate::error::HttpError;
 use crate::headers::HttpHeaders;
 use crate::proxy::ResolvedProxy;
 use crate::security::HttpTlsConfig;
 use crate::settings::RedirectMode;
+use cordis_core::AbortSignal;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use url::Url;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 mod proxy_wire;
-
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{NtexHttpTransport, NtexTransportConfig};
-
 #[derive(Clone, Default)]
 pub struct FetchInit {
   pub method: String,
@@ -42,9 +38,7 @@ pub struct FetchInit {
   pub tls: Option<Arc<HttpTlsConfig>>,
   pub proxy: Option<ResolvedProxy>,
 }
-
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
-
 pub trait HttpTransport: Send + Sync + 'static {
   fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture;
   fn close(&self) {}
@@ -53,7 +47,6 @@ pub trait HttpTransport: Send + Sync + 'static {
     Box::pin(std::future::ready(()))
   }
 }
-
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WasmStubTransport;
 impl HttpTransport for WasmStubTransport {
@@ -61,7 +54,6 @@ impl HttpTransport for WasmStubTransport {
     Box::pin(async move { Err(HttpError::network(init.method, url.as_str(), "unavailable on wasm32", None)) })
   }
 }
-
 pub fn default_transport() -> Arc<dyn HttpTransport> {
   #[cfg(not(target_arch = "wasm32"))]
   return Arc::new(NtexHttpTransport::new());
