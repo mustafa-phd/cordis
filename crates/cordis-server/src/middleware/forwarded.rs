@@ -6,60 +6,47 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[inline]
 fn parse_ipv4_opt_port(b: &[u8]) -> Option<Ipv4Addr> {
-  let (mut octets, mut i, len, mut part) = ([0u8; 4], 0usize, b.len(), 0usize);
-  while part < 4 {
-    if i >= len {
-      return None;
-    }
-    let d0 = b[i].wrapping_sub(b'0');
+  let (mut octets, mut i, len) = ([0u8; 4], 0usize, b.len());
+  for (part, slot) in octets.iter_mut().enumerate() {
+    let d0 = b.get(i)?.wrapping_sub(b'0');
     if d0 > 9 {
       return None;
     }
     let mut val = u16::from(d0);
     i += 1;
-    if d0 != 0 {
-      if i < len {
-        let d1 = b[i].wrapping_sub(b'0');
-        if d1 <= 9 {
-          val = val * 10 + u16::from(d1);
-          i += 1;
-          if i < len {
-            let d2 = b[i].wrapping_sub(b'0');
-            if d2 <= 9 {
-              val = val * 10 + u16::from(d2);
-              if val > 255 {
-                return None;
-              }
-              i += 1;
-            }
-          }
-        }
+    if d0 == 0 {
+      if i < len && b[i].wrapping_sub(b'0') <= 9 {
+        return None;
       }
-    } else if i < len && b[i].wrapping_sub(b'0') <= 9 {
-      return None;
+    } else {
+      for _ in 0..2 {
+        let Some(&c) = b.get(i) else { break };
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+          break;
+        }
+        val = val * 10 + u16::from(d);
+        i += 1;
+      }
+      if val > 255 {
+        return None;
+      }
     }
-    octets[part] = val as u8;
-    part += 1;
-    if part < 4 {
-      if i >= len || b[i] != b'.' {
+    *slot = val as u8;
+    if part < 3 {
+      if b.get(i) != Some(&b'.') {
         return None;
       }
       i += 1;
     }
   }
-  if i == len {
-    return Some(Ipv4Addr::from(octets));
-  }
-  (b[i] == b':' && parse_port_bytes(&b[i + 1..]).is_some()).then(|| Ipv4Addr::from(octets))
+  (i == len || (b[i] == b':' && parse_port_bytes(&b[i + 1..]).is_some())).then(|| Ipv4Addr::from(octets))
 }
 #[inline]
 fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
   let (b, blen) = (s.as_bytes(), s.len());
   if !(2..=39).contains(&blen) {
     return None;
-  }
-  if b.contains(&b'.') {
-    return s.parse::<Ipv6Addr>().ok();
   }
   let (mut groups, mut len, mut compress, mut i) = ([0u16; 8], 0usize, None::<usize>, 0usize);
   if b[0] == b':' {
@@ -76,6 +63,9 @@ fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
     while i < blen {
       let d = HEX_NIBBLE_LUT[b[i] as usize];
       if d > 15 {
+        if b[i] == b'.' {
+          return s.parse::<Ipv6Addr>().ok();
+        }
         break;
       }
       digits += 1;
@@ -118,7 +108,9 @@ fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
 }
 #[inline]
 pub fn parse_ip(raw: &str) -> Option<IpAddr> {
-  let s = crate::http::trim_http_ows(raw).trim_matches('"');
+  let s = crate::http::trim_http_ows(raw);
+  let b = s.as_bytes();
+  let s = if b.first() == Some(&b'"') || b.last() == Some(&b'"') { s.trim_matches('"') } else { s };
   let b = s.as_bytes();
   if b.is_empty() {
     return None;
@@ -179,9 +171,8 @@ impl TrustProxyMatcher {
     };
     Self(inner)
   }
-  #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
-  pub(super) fn needs_xff(&self) -> bool {
-    !matches!(self.0, CompiledTrustProxy::None)
+  def_fns! {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))] pub(super) fn needs_xff(&self) -> bool { !matches!(self.0, CompiledTrustProxy::None) }
   }
   #[inline]
   pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
@@ -210,10 +201,8 @@ impl TrustProxyMatcher {
   }
 }
 impl TrustProxyConfig {
-  pub fn compile(&self) -> TrustProxyMatcher {
-    TrustProxyMatcher::new(self)
-  }
-  pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
-    self.compile().resolve_client_ip(peer_ip, xff)
+  def_fns! {
+    pub fn compile(&self) -> TrustProxyMatcher { TrustProxyMatcher::new(self) }
+    pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr { self.compile().resolve_client_ip(peer_ip, xff) }
   }
 }

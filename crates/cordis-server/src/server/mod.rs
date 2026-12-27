@@ -31,18 +31,10 @@ type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'st
 type OnErrorHook = Arc<dyn Fn(ServerError, Request, Response) -> OnSendOut + Send + Sync + 'static>;
 pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
 pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
-pub fn async_handler<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(f: F) -> HttpMiddleware {
-  Arc::new(move |req, res, _| {
-    let fut = f(req, res);
-    Box::pin(async move { fut.await.map(|()| None) })
-  })
-}
-pub fn typed_handler<H: Handler<T>, T>(h: H) -> HttpMiddleware {
-  let h = Arc::new(h);
-  Arc::new(move |req, res, _| Arc::clone(&h).call(req, res))
-}
-pub fn async_middleware<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(f: F) -> HttpMiddleware {
-  Arc::new(move |req, res, next| Box::pin(f(req, res, next)))
+def_fns! {
+  pub fn async_handler[F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static](f: F) -> HttpMiddleware { Arc::new(move |req, res, _| { let fut = f(req, res); Box::pin(async move { fut.await.map(|()| None) }) }) }
+  pub fn typed_handler[H: Handler<T>, T](h: H) -> HttpMiddleware { let h = Arc::new(h); Arc::new(move |req, res, _| Arc::clone(&h).call(req, res)) }
+  pub fn async_middleware[F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static](f: F) -> HttpMiddleware { Arc::new(move |req, res, next| Box::pin(f(req, res, next))) }
 }
 pub(super) struct MwInner<C> {
   pub(super) req: Request,
@@ -77,12 +69,9 @@ impl<T> Default for PrefixTable<T> {
   }
 }
 impl<T> PrefixTable<T> {
-  fn insert(&mut self, id: u64, prefix: &str, val: T) {
-    self.items.insert(id, val);
-    self.index.insert(id, prefix);
-  }
-  fn remove(&mut self, id: u64) -> bool {
-    self.items.remove(&id).map(|_| self.index.remove(id)).is_some()
+  def_fns! {
+    fn insert(&mut self, id: u64, prefix: &str, val: T) { self.items.insert(id, val); self.index.insert(id, prefix); }
+    fn remove(&mut self, id: u64) -> bool { self.items.remove(&id).map(|_| self.index.remove(id)).is_some() }
   }
 }
 #[derive(Default)]
@@ -100,14 +89,7 @@ struct GlobalHooks {
   on_error: Vec<(u64, OnErrorHook)>,
 }
 impl GlobalHooks {
-  fn build_snapshot(&self) -> Arc<GlobalHookSnapshot> {
-    Arc::new(GlobalHookSnapshot {
-      pre_handlers: self.pre_handlers.iter().map(|(_, h)| Arc::clone(h)).collect(),
-      middlewares: self.middlewares.iter().map(|(_, h)| Arc::clone(h)).collect(),
-      on_send: self.on_send.iter().map(|(_, h)| Arc::clone(h)).collect(),
-      on_error: self.on_error.iter().map(|(_, h)| Arc::clone(h)).collect(),
-    })
-  }
+  def_fns! { fn build_snapshot(&self) -> Arc<GlobalHookSnapshot> { Arc::new(GlobalHookSnapshot { pre_handlers: self.pre_handlers.iter().map(|(_, h)| Arc::clone(h)).collect(), middlewares: self.middlewares.iter().map(|(_, h)| Arc::clone(h)).collect(), on_send: self.on_send.iter().map(|(_, h)| Arc::clone(h)).collect(), on_error: self.on_error.iter().map(|(_, h)| Arc::clone(h)).collect() }) } }
 }
 #[derive(Clone, Default)]
 struct DispatchSnapshot {
@@ -170,38 +152,11 @@ struct ServerState {
   runtime: Mutex<Option<NtexRuntime>>,
 }
 impl ServerState {
-  fn flush_dirty_locked(m: &mut DispatchMutable, next: &mut DispatchSnapshot) {
-    if std::mem::take(&mut m.routes_dirty) {
-      next.routes = Arc::new(m.routes.compile_snapshot());
-    }
-    if std::mem::take(&mut m.fallbacks_dirty) {
-      next.fallbacks = Arc::new(m.fallbacks.clone());
-    }
-    if std::mem::take(&mut m.error_hooks_dirty) {
-      next.error_hooks = Arc::new(m.error_hooks.clone());
-    }
-  }
-  fn sync_hook_flags(&self, m: &DispatchMutable, next: &mut DispatchSnapshot) {
-    next.global_hooks = m.global_hooks.build_snapshot();
-    self.flags.has_global_hooks.store(!m.global_hooks.pre_handlers.is_empty() || !m.global_hooks.middlewares.is_empty() || !m.global_hooks.on_send.is_empty(), Ordering::Release);
-    self.flags.has_error_hooks.store(!m.global_hooks.on_error.is_empty() || !m.error_hooks.items.is_empty(), Ordering::Release);
-  }
-  fn remove_global_hook(&self, id: u64) {
-    self.update_dispatch(|m, next| {
-      m.global_hooks.pre_handlers.retain(|(hid, _)| *hid != id);
-      m.global_hooks.middlewares.retain(|(hid, _)| *hid != id);
-      m.global_hooks.on_send.retain(|(hid, _)| *hid != id);
-      m.global_hooks.on_error.retain(|(hid, _)| *hid != id);
-      m.error_hooks_dirty |= m.error_hooks.remove(id);
-      self.sync_hook_flags(m, next);
-    })
-  }
-  fn publish_dispatch_locked(&self, next: DispatchSnapshot) -> (Arc<DispatchSnapshot>, Arc<DispatchSnapshot>, u64) {
-    let snap = Arc::new(next);
-    let old = std::mem::replace(&mut *write(&self.dispatch_pub), Arc::clone(&snap));
-    let ver = self.ids.dispatch_ver.fetch_add(1, Ordering::Release) + 1;
-    self.flags.dispatch_dirty.store(false, Ordering::Release);
-    (snap, old, ver)
+  def_fns! {
+    fn flush_dirty_locked(m: &mut DispatchMutable, next: &mut DispatchSnapshot) { if std::mem::take(&mut m.routes_dirty) { next.routes = Arc::new(m.routes.compile_snapshot()); }; if std::mem::take(&mut m.fallbacks_dirty) { next.fallbacks = Arc::new(m.fallbacks.clone()); }; if std::mem::take(&mut m.error_hooks_dirty) { next.error_hooks = Arc::new(m.error_hooks.clone()); } }
+    fn sync_hook_flags(&self, m: &DispatchMutable, next: &mut DispatchSnapshot) { next.global_hooks = m.global_hooks.build_snapshot(); self.flags.has_global_hooks.store(!m.global_hooks.pre_handlers.is_empty() || !m.global_hooks.middlewares.is_empty() || !m.global_hooks.on_send.is_empty(), Ordering::Release); self.flags.has_error_hooks.store(!m.global_hooks.on_error.is_empty() || !m.error_hooks.items.is_empty(), Ordering::Release); }
+    fn remove_global_hook(&self, id: u64) { self.update_dispatch(|m, next| { m.global_hooks.pre_handlers.retain(|(hid, _)| *hid != id); m.global_hooks.middlewares.retain(|(hid, _)| *hid != id); m.global_hooks.on_send.retain(|(hid, _)| *hid != id); m.global_hooks.on_error.retain(|(hid, _)| *hid != id); m.error_hooks_dirty |= m.error_hooks.remove(id); self.sync_hook_flags(m, next); }) }
+    fn publish_dispatch_locked(&self, next: DispatchSnapshot) -> (Arc<DispatchSnapshot>, Arc<DispatchSnapshot>, u64) { let snap = Arc::new(next); let old = std::mem::replace(&mut *write(&self.dispatch_pub), Arc::clone(&snap)); let ver = self.ids.dispatch_ver.fetch_add(1, Ordering::Release) + 1; self.flags.dispatch_dirty.store(false, Ordering::Release); (snap, old, ver) }
   }
   fn load_dispatch(&self) -> Arc<DispatchSnapshot> {
     if self.flags.dispatch_dirty.load(Ordering::Acquire) {
@@ -409,59 +364,31 @@ impl Server {
     *lock(&server.state.runtime) = Some((srv, sys, Some(th)));
     Ok(server)
   }
-  pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
-    let p = cfg.port;
-    Self::create(ctx, cfg, p)
-  }
-  pub fn port(&self) -> u16 {
-    self.state.bound_port
-  }
-  pub fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
-    self.state.load_dispatch().routes.url_for(name, params)
-  }
-  pub fn routes(&self) -> Vec<RouteDescriptor> {
-    if self.state.flags.dispatch_dirty.load(Ordering::Acquire) { lock(&self.state.dispatch_write).routes.descriptors() } else { read(&self.state.dispatch_pub).routes.descriptors() }
-  }
-  pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
-    self.prefix_fallback(ctx, "/", h, RouteOptions::new())
-  }
-  pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup {
-    RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new() }
-  }
-  pub fn with_state<T: Send + Sync + 'static>(&self, value: T) -> &Self {
-    let _ = self.set_state(value);
-    self
-  }
-  pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-    self.state.flags.has_app_state.load(Ordering::Acquire).then(|| super::downcast_arc(&read(&self.state.dispatch_pub).app_state)).flatten()
-  }
-  pub fn has_state<T: 'static>(&self) -> bool {
-    self.state.flags.has_app_state.load(Ordering::Acquire) && read(&self.state.dispatch_pub).app_state.contains_key(&TypeId::of::<T>())
-  }
-  pub fn pre_handler<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(
-    &self, ctx: &Context, h: F,
-  ) -> Res<Arc<ServerHookHandle>> {
-    self.register_global_hook(ctx, "server.pre_handler", |hooks, id| hooks.pre_handlers.push((id, Arc::new(move |req, res| Box::pin(h(req, res))))))
-  }
-  pub fn middleware(&self, ctx: &Context, mw: HttpMiddleware) -> Res<Arc<ServerHookHandle>> {
-    self.register_global_hook(ctx, "server.middleware", |hooks, id| hooks.middlewares.push((id, mw)))
-  }
-  pub fn wrap<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(
-    &self, ctx: &Context, f: F,
-  ) -> Res<Arc<ServerHookHandle>> {
-    self.middleware(ctx, async_middleware(f))
-  }
-  pub fn on_send<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> {
-    self.register_global_hook(ctx, "server.on_send", |hooks, id| hooks.on_send.push((id, Arc::new(move |req, res| Box::pin(h(req, res))))))
-  }
-  pub fn on_error<F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> {
-    self.register_global_hook(ctx, "server.on_error", |hooks, id| hooks.on_error.push((id, Arc::new(move |err, req, res| Box::pin(h(err, req, res))))))
+  def_fns! {
+    pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> { let p = cfg.port; Self::create(ctx, cfg, p) }
+    pub fn port(&self) -> u16 { self.state.bound_port }
+    pub fn url_for[I: IntoIterator<Item = P>, P: UrlParam](&self, name: &str, params: I) -> Res<String> { self.state.load_dispatch().routes.url_for(name, params) }
+    pub fn routes(&self) -> Vec<RouteDescriptor> { if self.state.flags.dispatch_dirty.load(Ordering::Acquire) { lock(&self.state.dispatch_write).routes.descriptors() } else { read(&self.state.dispatch_pub).routes.descriptors() } }
+    pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> { self.prefix_fallback(ctx, "/", h, RouteOptions::new()) }
+    pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup { RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new() } }
+    pub fn with_state[T: Send + Sync + 'static](&self, value: T) -> &Self { let _ = self.set_state(value); self }
+    pub fn state[T: Send + Sync + 'static](&self) -> Option<Arc<T>> { self.state.flags.has_app_state.load(Ordering::Acquire).then(|| super::downcast_arc(&read(&self.state.dispatch_pub).app_state)).flatten() }
+    pub fn has_state[T: 'static](&self) -> bool { self.state.flags.has_app_state.load(Ordering::Acquire) && read(&self.state.dispatch_pub).app_state.contains_key(&TypeId::of::<T>()) }
+    pub fn pre_handler[F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static](&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> { self.register_global_hook(ctx, "server.pre_handler", |hooks, id| hooks.pre_handlers.push((id, Arc::new(move |req, res| Box::pin(h(req, res)))))) }
+    pub fn middleware(&self, ctx: &Context, mw: HttpMiddleware) -> Res<Arc<ServerHookHandle>> { self.register_global_hook(ctx, "server.middleware", |hooks, id| hooks.middlewares.push((id, mw))) }
+    pub fn wrap[F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static](&self, ctx: &Context, f: F) -> Res<Arc<ServerHookHandle>> { self.middleware(ctx, async_middleware(f)) }
+    pub fn on_send[F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static](&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> { self.register_global_hook(ctx, "server.on_send", |hooks, id| hooks.on_send.push((id, Arc::new(move |req, res| Box::pin(h(req, res)))))) }
+    pub fn on_error[F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static](&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> { self.register_global_hook(ctx, "server.on_error", |hooks, id| hooks.on_error.push((id, Arc::new(move |err, req, res| Box::pin(h(err, req, res)))))) }
+    pub fn set_state[T: Send + Sync + 'static](&self, value: T) -> Option<Arc<T>> { self.mutate_state(|m| m.insert(TypeId::of::<T>(), Arc::new(value))) }
+    pub fn remove_state[T: Send + Sync + 'static](&self) -> Option<Arc<T>> { self.state.flags.has_app_state.load(Ordering::Acquire).then(|| self.mutate_state(|m| m.remove(&TypeId::of::<T>()))).flatten() }
+    pub fn register_route_with_hooks(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, hooks: RouteHooks) -> RouteRes { self.register_route(ctx, m, p, wrap_with_hooks(h, hooks), options) }
+    fn mark_dispatch_dirty(&self, has_timeout: bool) { if has_timeout { self.state.flags.has_route_timeout_override.store(true, Ordering::Release); } self.state.flags.dispatch_dirty.store(true, Ordering::Release); }
   }
   pub fn prefix_on_error<F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(
     &self, ctx: &Context, prefix: impl Into<RoutePath>, h: F,
   ) -> Res<Arc<ServerHookHandle>> {
     let id = self.state.ids.hook.fetch_add(1, Ordering::Relaxed);
-    let full_prefix = join_prefix(&self.resolve_intercept(ctx).path.map(prefix_from_path).unwrap_or_default(), &prefix.into().0);
+    let full_prefix = join_prefix(&self.resolve_intercept(ctx).path.map(prefix_from_path).unwrap_or_default(), prefix.into().as_str());
     let handle = ServerHookHandle::register(ctx, "server.prefix_on_error", id, &self.state)?;
     let mut dm = lock(&self.state.dispatch_write);
     dm.error_hooks.insert(id, &full_prefix, Arc::new(move |err, req, res| Box::pin(h(err, req, res))));
@@ -469,15 +396,6 @@ impl Server {
     self.state.flags.has_error_hooks.store(true, Ordering::Release);
     self.mark_dispatch_dirty(false);
     Ok(handle)
-  }
-  pub fn set_state<T: Send + Sync + 'static>(&self, value: T) -> Option<Arc<T>> {
-    self.mutate_state(|m| m.insert(TypeId::of::<T>(), Arc::new(value)))
-  }
-  pub fn remove_state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-    self.state.flags.has_app_state.load(Ordering::Acquire).then(|| self.mutate_state(|m| m.remove(&TypeId::of::<T>()))).flatten()
-  }
-  pub fn register_route_with_hooks(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, hooks: RouteHooks) -> RouteRes {
-    self.register_route(ctx, m, p, wrap_with_hooks(h, hooks), options)
   }
   fn mutate_state<T: Send + Sync + 'static>(&self, f: impl FnOnce(&mut AppStateMap) -> Option<Arc<dyn std::any::Any + Send + Sync>>) -> Option<Arc<T>> {
     self
@@ -510,15 +428,9 @@ impl Server {
     if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) { format!("{sch}://[{host}]:{}", self.state.bound_port) } else { format!("{sch}://{host}:{}", self.state.bound_port) }
   }
   fn make_descriptor(&self, ctx: &Context, id: u64, method: String, p: impl Into<RoutePath>, options: RouteOptions) -> (String, Arc<RouteDescriptor>) {
-    let (prefix, pattern) = (self.resolve_intercept(ctx).path.map(prefix_from_path).unwrap_or_default(), p.into().0);
+    let (prefix, pattern) = (self.resolve_intercept(ctx).path.map(prefix_from_path).unwrap_or_default(), p.into().into_string());
     let full = join_prefix(&prefix, &pattern);
     (full.clone(), Arc::new(RouteDescriptor { id, kind: RouteKind::Http { method }, options, pattern: RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern: full } }))
-  }
-  fn mark_dispatch_dirty(&self, has_timeout: bool) {
-    if has_timeout {
-      self.state.flags.has_route_timeout_override.store(true, Ordering::Release);
-    }
-    self.state.flags.dispatch_dirty.store(true, Ordering::Release);
   }
   pub fn register_route(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> RouteRes {
     let (has_timeout, id, method) = (options.timeout_ms.is_some(), self.state.ids.route.fetch_add(1, Ordering::Relaxed), m.to_ascii_lowercase());
@@ -586,35 +498,13 @@ impl Server {
   }
   impl_route_methods!(server);
 }
-fn wasm_plugin_to_http(h: WasmPluginHandler) -> WasmHttpHandler {
-  Arc::new(move |env| {
-    let h = Arc::clone(&h);
-    Box::pin(async move { Ok(HttpResponseEnvelope::from_postcard(&h(env.to_postcard()?).await?)?) })
-  })
+def_fns! {
+  fn wasm_plugin_to_http(h: WasmPluginHandler) -> WasmHttpHandler { Arc::new(move |env| { let h = Arc::clone(&h); Box::pin(async move { Ok(HttpResponseEnvelope::from_postcard(&h(env.to_postcard()?).await?)?) }) }) }
+  fn join_prefix(prefix: &str, path: &str) -> String { match (prefix.is_empty(), RoutePath::new(path).as_str()) { (true, s) => s.to_owned(), (false, "/") => prefix.to_owned(), (false, s) => format!("{prefix}{s}") } }
 }
-fn join_prefix(prefix: &str, path: &str) -> String {
-  match (prefix.is_empty(), RoutePath::new(path).as_str()) {
-    (true, s) => s.to_owned(),
-    (false, "/") => prefix.to_owned(),
-    (false, s) => format!("{prefix}{s}"),
-  }
-}
-async fn run_pre_handlers(pre_handlers: &[PreHook], req: &Request, res: &Response) -> Res {
-  for h in pre_handlers {
-    if let Some(data) = h(req.clone(), res.clone()).await? {
-      res.apply_data(data);
-    }
-    if res.is_finalized() {
-      break;
-    }
-  }
-  Ok(())
-}
-async fn run_on_send_hooks(on_send: &[OnSendHook], req: &Request, res: &Response) -> Res {
-  for h in on_send {
-    h(req.clone(), res.clone()).await?;
-  }
-  Ok(())
+def_async! {
+  async fn run_pre_handlers(pre_handlers: &[PreHook], req: &Request, res: &Response) -> Res { for h in pre_handlers { if let Some(data) = h(req.clone(), res.clone()).await? { res.apply_data(data); }; if res.is_finalized() { break; } } Ok(()) }
+  async fn run_on_send_hooks(on_send: &[OnSendHook], req: &Request, res: &Response) -> Res { for h in on_send { h(req.clone(), res.clone()).await?; } Ok(()) }
 }
 fn typed_wasm_middleware(h: WasmHttpHandler) -> HttpMiddleware {
   Arc::new(move |req, _, _| {
@@ -653,15 +543,11 @@ pub struct RouteHooks {
   on_send: Vec<OnSendHook>,
 }
 impl RouteHooks {
-  pub fn new() -> Self {
-    Self::default()
+  def_fns! {
+    pub fn new() -> Self { Self::default() }
+    pub fn extend_from(&mut self, other: &Self) { self.pre_handlers.extend(other.pre_handlers.iter().cloned()); self.middlewares.extend(other.middlewares.iter().cloned()); self.on_send.extend(other.on_send.iter().cloned()); }
   }
   impl_hook_builders!();
-  pub fn extend_from(&mut self, other: &Self) {
-    self.pre_handlers.extend(other.pre_handlers.iter().cloned());
-    self.middlewares.extend(other.middlewares.iter().cloned());
-    self.on_send.extend(other.on_send.iter().cloned());
-  }
 }
 fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
   if hooks.pre_handlers.is_empty() && hooks.middlewares.is_empty() && hooks.on_send.is_empty() {
@@ -695,27 +581,15 @@ pub struct RouteGroup {
   hooks: RouteHooks,
 }
 impl RouteGroup {
-  pub fn prefix(&self) -> &str {
-    &self.prefix
-  }
-  pub fn group(&self, sub: impl Into<String>) -> Self {
-    Self { prefix: join_prefix(&self.prefix, &sub.into()), ..self.clone() }
-  }
-  pub fn with_options(mut self, o: RouteOptions) -> Self {
-    self.options.merge_overrides(&o);
-    self.options.name = None;
-    self
+  def_fns! {
+    pub fn prefix(&self) -> &str { &self.prefix }
+    pub fn group(&self, sub: impl Into<String>) -> Self { Self { prefix: join_prefix(&self.prefix, &sub.into()), ..self.clone() } }
+    pub fn with_options(mut self, o: RouteOptions) -> Self { self.options.merge_overrides(&o); self.options.name = None; self }
+    pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> { self.server.prefix_fallback(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone()) }
+    pub fn on_error[F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static](&self, h: F) -> Res<Arc<ServerHookHandle>> { self.server.prefix_on_error(&self.ctx, self.prefix.as_str(), h) }
+    fn register_http(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions) -> RouteRes { self.register_http_with_hooks(m, p, cb, o, RouteHooks::new()) }
   }
   impl_hook_builders!(hooks);
-  pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
-    self.server.prefix_fallback(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone())
-  }
-  pub fn on_error<F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(&self, h: F) -> Res<Arc<ServerHookHandle>> {
-    self.server.prefix_on_error(&self.ctx, self.prefix.as_str(), h)
-  }
-  fn register_http(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions) -> RouteRes {
-    self.register_http_with_hooks(m, p, cb, o, RouteHooks::new())
-  }
   pub fn register_http_with_hooks(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions, rh: RouteHooks) -> RouteRes {
     let (mut opts, mut hooks) = (self.options.clone(), self.hooks.clone());
     opts.merge_overrides(&o);

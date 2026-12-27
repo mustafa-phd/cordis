@@ -13,6 +13,16 @@ use std::{
 macro_rules! impl_from {
   ($($src:ty => $dst:ty : |$v:ident| $body:expr);* $(;)?) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })* };
 }
+macro_rules! def_fns {
+  ($($(#[$m:meta])* $vis:vis fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+    $($(#[$m])* $vis fn $name $(<$($g)*>)? ($($args)*) $(-> $ret)? { $($body)* })*
+  };
+}
+macro_rules! def_async {
+  ($($(#[$m:meta])* $vis:vis async fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+    $($(#[$m])* $vis async fn $name $(<$($g)*>)? ($($args)*) $(-> $ret)? { $($body)* })*
+  };
+}
 mod error;
 pub mod events;
 pub mod extract;
@@ -38,9 +48,6 @@ pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<NativeBytes>> + Sen
 pub(crate) fn downcast_arc<T: Send + Sync + 'static>(map: &HashMap<TypeId, Arc<dyn Any + Send + Sync>>) -> Option<Arc<T>> {
   map.get(&TypeId::of::<T>()).and_then(|v| Arc::clone(v).downcast::<T>().ok())
 }
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "rate-limit", feature = "static-files")))]
-pub(crate) use cordis_integrity::ascii::fmt_u64;
-pub(crate) use cordis_integrity::ascii::{fmt_i64, fmt_u128};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [u8; N]) -> &[u8] {
   use std::io::Write;

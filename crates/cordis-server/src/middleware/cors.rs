@@ -35,21 +35,31 @@ impl Default for CorsConfig {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
 fn is_valid_simple_dns_origin(origin: &str) -> bool {
   let Some(auth) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else { return false };
   let (host, port) = auth.split_once(':').map_or((auth, None), |(h, p)| (h, Some(p)));
-  if port.is_some_and(|p| cordis_http::parse_port_bytes(p.as_bytes()).is_none()) || host.is_empty() || host.len() > 253 {
+  let b = host.as_bytes();
+  if port.is_some_and(|p| cordis_http::parse_port_bytes(p.as_bytes()).is_none()) || b.is_empty() || b.len() > 253 {
     return false;
   }
-  let mut last_label = "";
-  for label in host.split('.') {
-    let b = label.as_bytes();
-    if b.is_empty() || b.len() > 63 || b[0] == b'-' || b[b.len() - 1] == b'-' || !b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+  let (mut label_start, mut i) = (0usize, 0usize);
+  while i <= b.len() {
+    if i == b.len() || b[i] == b'.' {
+      let l = i - label_start;
+      if l == 0 || l > 63 || b[label_start] == b'-' || b[i - 1] == b'-' {
+        return false;
+      }
+      if i == b.len() {
+        return b[label_start].is_ascii_lowercase();
+      }
+      label_start = i + 1;
+    } else if !(b[i].is_ascii_lowercase() || b[i].is_ascii_digit() || b[i] == b'-') {
       return false;
     }
-    last_label = label;
+    i += 1;
   }
-  last_label.as_bytes()[0].is_ascii_lowercase()
+  false
 }
 #[cfg(not(target_arch = "wasm32"))]
 enum CompiledOrigin {

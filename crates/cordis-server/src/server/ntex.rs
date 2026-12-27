@@ -135,24 +135,10 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
   let (resp, native) = execute_http_pipeline_native(&state, &snap, req, hbytes).await;
   encode_ntex_response(resp, native, version)
 }
-fn static_reason_phrase(text: &str) -> Option<&'static str> {
-  static REASONS: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| (100..=599).filter_map(|c| StatusCode::from_u16(c).ok().and_then(|s| s.canonical_reason())).collect());
-  REASONS.get(text).copied()
-}
-fn is_bodyless_status(status: StatusCode) -> bool {
-  status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED || (status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS)
-}
-fn encode_final_chunk_with_trailers(trailers: &ResponseTrailers) -> NativeBytes {
-  trailers.with_headers(|hdrs| {
-    let Some(hdrs) = hdrs.filter(|h| !h.is_empty()) else { return NativeBytes::from_static(b"0\r\n\r\n") };
-    let mut buf = ntex::util::BytesMut::with_capacity(hdrs.iter().fold(5usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4)));
-    buf.extend_from_slice(b"0\r\n");
-    for (k, v) in hdrs.iter() {
-      [k.as_bytes(), b": ", v.as_bytes(), b"\r\n"].into_iter().for_each(|p| buf.extend_from_slice(p));
-    }
-    buf.extend_from_slice(b"\r\n");
-    buf.freeze()
-  })
+def_fns! {
+  fn static_reason_phrase(text: &str) -> Option<&'static str> { static REASONS: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| (100..=599).filter_map(|c| StatusCode::from_u16(c).ok().and_then(|s| s.canonical_reason())).collect()); REASONS.get(text).copied() }
+  fn is_bodyless_status(status: StatusCode) -> bool { status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED || (status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS) }
+  fn encode_final_chunk_with_trailers(trailers: &ResponseTrailers) -> NativeBytes { trailers.with_headers(|hdrs| { let Some(hdrs) = hdrs.filter(|h| !h.is_empty()) else { return NativeBytes::from_static(b"0\r\n\r\n") }; let mut buf = ntex::util::BytesMut::with_capacity(hdrs.iter().fold(5usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4))); buf.extend_from_slice(b"0\r\n"); for (k, v) in hdrs.iter() { [k.as_bytes(), b": ", v.as_bytes(), b"\r\n"].into_iter().for_each(|p| buf.extend_from_slice(p)); } buf.extend_from_slice(b"\r\n"); buf.freeze() }) }
 }
 enum ChunkTrailerEmit {
   Poll,

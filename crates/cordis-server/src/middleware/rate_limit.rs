@@ -101,44 +101,13 @@ struct Shard<K> {
   head_exp: Option<Instant>,
 }
 impl<K: Eq + Hash + Clone> Shard<K> {
-  fn new(cap: usize) -> Self {
-    Self { cap: cap.min((u32::MAX - 1) as usize), len: 0, table: Vec::new(), slots: Vec::new(), free_head: NONE, lists: [(NONE, NONE); 3], head_exp: None }
-  }
-  #[inline]
-  fn entry_mut(&mut self, idx: u32) -> Option<&mut Entry<K>> {
-    if let Slot::Occupied(e) = self.slots.get_mut(idx as usize)? { Some(e) } else { None }
-  }
-  fn sync_head_exp(&mut self) {
-    let h = self.lists[LIST_EXP].0;
-    self.head_exp = (h != NONE).then(|| if let Some(Slot::Occupied(e)) = self.slots.get(h as usize) { Some(e.exp) } else { None }).flatten();
-  }
-  fn table_insert_into(table: &mut [u32], hash: u64, slot_idx: u32) {
-    let (mask, mut pos) = (table.len() - 1, ((hash >> 4) as usize) & (table.len() - 1));
-    while table[pos] != NONE {
-      pos = (pos + 1) & mask;
-    }
-    table[pos] = slot_idx;
-  }
-  fn unlink_both(&mut self, idx: u32) -> Option<u64> {
-    let Slot::Occupied(e) = self.slots.get(idx as usize)? else { return None };
-    let (li, hash) = (usize::from(e.throttled), e.hash);
-    self.unlink_list(li, LINK_STATE, idx);
-    let was_head = self.lists[LIST_EXP].0 == idx;
-    self.unlink_list(LIST_EXP, LINK_EXP, idx);
-    if was_head {
-      self.sync_head_exp();
-    }
-    Some(hash)
-  }
-  fn finalize_window(&mut self, idx: u32, now: Instant, max: u64, exp: Instant, throttled: bool) -> RateLimitResult {
-    let (allowed, cnt) = (max > 0, u64::from(max > 0));
-    self.push_list(usize::from(throttled), LINK_STATE, idx);
-    let was_empty = self.lists[LIST_EXP].0 == NONE;
-    self.push_list(LIST_EXP, LINK_EXP, idx);
-    if was_empty {
-      self.head_exp = Some(exp);
-    }
-    RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
+  def_fns! {
+    fn new(cap: usize) -> Self { Self { cap: cap.min((u32::MAX - 1) as usize), len: 0, table: Vec::new(), slots: Vec::new(), free_head: NONE, lists: [(NONE, NONE); 3], head_exp: None } }
+    #[inline] fn entry_mut(&mut self, idx: u32) -> Option<&mut Entry<K>> { if let Slot::Occupied(e) = self.slots.get_mut(idx as usize)? { Some(e) } else { None } }
+    #[inline] fn sync_head_exp(&mut self) { let h = self.lists[LIST_EXP].0; self.head_exp = (h != NONE).then(|| if let Some(Slot::Occupied(e)) = self.slots.get(h as usize) { Some(e.exp) } else { None }).flatten(); }
+    #[inline] fn table_insert_into(table: &mut [u32], hash: u64, slot_idx: u32) { let (mask, mut pos) = (table.len() - 1, ((hash >> 4) as usize) & (table.len() - 1)); while table[pos] != NONE { pos = (pos + 1) & mask; } table[pos] = slot_idx; }
+    #[inline] fn unlink_both(&mut self, idx: u32) -> Option<u64> { let Slot::Occupied(e) = self.slots.get(idx as usize)? else { return None }; let (li, hash) = (usize::from(e.throttled), e.hash); self.unlink_list(li, LINK_STATE, idx); let was_head = self.lists[LIST_EXP].0 == idx; self.unlink_list(LIST_EXP, LINK_EXP, idx); if was_head { self.sync_head_exp(); } Some(hash) }
+    #[inline] fn finalize_window(&mut self, idx: u32, now: Instant, max: u64, exp: Instant, throttled: bool) -> RateLimitResult { let (allowed, cnt) = (max > 0, u64::from(max > 0)); self.push_list(usize::from(throttled), LINK_STATE, idx); let was_empty = self.lists[LIST_EXP].0 == NONE; self.push_list(LIST_EXP, LINK_EXP, idx); if was_empty { self.head_exp = Some(exp); } RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) } }
   }
   #[inline]
   fn table_find<Q: Eq + ?Sized>(&self, hash: u64, key: &Q) -> Option<u32>
@@ -159,6 +128,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     }
     None
   }
+  #[inline]
   fn table_remove(&mut self, hash: u64, slot_idx: u32) {
     let Some(mask) = self.table.len().checked_sub(1) else { return };
     let mut pos = ((hash >> 4) as usize) & mask;
@@ -180,6 +150,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       pos = (pos + 1) & mask;
     }
   }
+  #[inline]
   fn push_list(&mut self, list_idx: usize, link: usize, idx: u32) {
     let tail = self.lists[list_idx].1;
     if let Some(e) = self.entry_mut(idx) {
@@ -192,6 +163,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     }
     self.lists[list_idx].1 = idx;
   }
+  #[inline]
   fn unlink_list(&mut self, list_idx: usize, link: usize, idx: u32) {
     let Some(e) = self.entry_mut(idx) else { return };
     let (prev, next) = std::mem::replace(&mut e.links[link], (NONE, NONE));
@@ -365,7 +337,7 @@ fn u64_header_value(n: u64) -> ntex::http::header::HeaderValue {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
   );
-  SMALL.get(n as usize).cloned().unwrap_or_else(|| HeaderValue::from_bytes(crate::fmt_u64(n, &mut [0u8; 20])).unwrap_or_else(|_| HeaderValue::from_static("0")))
+  SMALL.get(n as usize).cloned().unwrap_or_else(|| HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(n, &mut [0u8; 20])).unwrap_or_else(|_| HeaderValue::from_static("0")))
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {

@@ -5,48 +5,20 @@ pub mod cookie;
 pub mod sse;
 use crate::Headers;
 
-pub(crate) use cordis_integrity::ascii::has_zero_byte;
-#[inline]
-pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 {
-  let (chunks, rem) = bytes.as_chunks::<4>();
-  chunks.iter().fold(0u8, |a, c| a | lut[c[0] as usize] | lut[c[1] as usize] | lut[c[2] as usize] | lut[c[3] as usize]) | rem.iter().fold(0u8, |a, &b| a | lut[b as usize])
-}
-#[inline]
-pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> Option<usize> {
-  let (chunks, rem) = bytes.as_chunks::<8>();
-  for (ci, chunk) in chunks.iter().enumerate() {
-    if word_hit(u64::from_ne_bytes(*chunk)) != 0 {
-      return chunk.iter().position(|&c| byte_hit(c)).map(|j| ci * 8 + j);
-    }
-  }
-  rem.iter().position(|&c| byte_hit(c)).map(|j| chunks.len() * 8 + j)
-}
-#[inline]
-pub(crate) fn trim_http_ows(s: &str) -> &str {
-  let b = s.as_bytes();
-  if b.first().is_some_and(|&c| !matches!(c, b' ' | b'\t')) && b.last().is_some_and(|&c| !matches!(c, b' ' | b'\t')) {
-    return s;
-  }
-  s.trim_matches([' ', '\t'])
-}
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
-pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
-  if !h.get_all_iter("vary").any(|v| v.split(',').any(|p| matches!(trim_http_ows(p), "*" | "Accept-Encoding" | "accept-encoding") || trim_http_ows(p).eq_ignore_ascii_case("accept-encoding"))) {
-    h.append_sanitized("vary", "Accept-Encoding");
-  }
-}
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::HeaderValue> {
-  ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok()
+def_fns! {
+  #[inline] pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 { let (chunks, rem) = bytes.as_chunks::<4>(); chunks.iter().fold(0u8, |a, c| a | lut[c[0] as usize] | lut[c[1] as usize] | lut[c[2] as usize] | lut[c[3] as usize]) | rem.iter().fold(0u8, |a, &b| a | lut[b as usize]) }
+  #[inline] pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> Option<usize> { let (chunks, rem) = bytes.as_chunks::<8>(); for (ci, chunk) in chunks.iter().enumerate() { if word_hit(u64::from_ne_bytes(*chunk)) != 0 { return chunk.iter().position(|&c| byte_hit(c)).map(|j| ci * 8 + j); } } rem.iter().position(|&c| byte_hit(c)).map(|j| chunks.len() * 8 + j) }
+  #[inline] pub(crate) fn trim_http_ows(s: &str) -> &str { let b = s.as_bytes(); if b.first().is_some_and(|&c| !matches!(c, b' ' | b'\t')) && b.last().is_some_and(|&c| !matches!(c, b' ' | b'\t')) { return s; } s.trim_matches([' ', '\t']) }
+  #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))] pub(crate) fn append_vary_accept_encoding(h: &mut Headers) { if !h.get_all_iter("vary").any(|v| v.split(',').any(|p| matches!(trim_http_ows(p), "*" | "Accept-Encoding" | "accept-encoding") || trim_http_ows(p).eq_ignore_ascii_case("accept-encoding"))) { h.append_sanitized("vary", "Accept-Encoding"); } }
+  #[cfg(not(target_arch = "wasm32"))] #[inline] pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::HeaderValue> { ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok() }
+  pub fn format_http_date(s: u64) -> Option<String> { format_http_date_buf(s).and_then(|b| std::str::from_utf8(&b).ok().map(str::to_owned)) }
+  fn mtime_to_system_time(mtime_ms: Option<i64>) -> Option<std::time::SystemTime> { mtime_ms.filter(|&m| m >= 0).and_then(|m| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64))) }
 }
 pub(crate) fn format_http_date_buf(s: u64) -> Option<[u8; 29]> {
   if s > 253_402_300_799 {
     return None;
   }
-  thread_local! {
-    static DATE_CACHE: std::cell::Cell<(u64, [u8; 29])> = const { std::cell::Cell::new((u64::MAX, [0u8; 29])) };
-  }
+  thread_local! { static DATE_CACHE: std::cell::Cell<(u64, [u8; 29])> = const { std::cell::Cell::new((u64::MAX, [0u8; 29])) }; }
   DATE_CACHE.with(|c| {
     let (ts, buf) = c.get();
     if ts == s {
@@ -56,12 +28,6 @@ pub(crate) fn format_http_date_buf(s: u64) -> Option<[u8; 29]> {
     c.set((s, arr));
     Some(arr)
   })
-}
-pub fn format_http_date(s: u64) -> Option<String> {
-  format_http_date_buf(s).and_then(|b| std::str::from_utf8(&b).ok().map(str::to_owned))
-}
-fn mtime_to_system_time(mtime_ms: Option<i64>) -> Option<std::time::SystemTime> {
-  mtime_ms.filter(|&m| m >= 0).and_then(|m| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64)))
 }
 pub use cordis_http::decode_percent_lenient;
 macro_rules! get_hdr {

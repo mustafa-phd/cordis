@@ -53,9 +53,7 @@ impl Default for StaticConfig {
   }
 }
 impl StaticConfig {
-  pub fn new(root: impl Into<String>) -> Self {
-    Self { root: root.into(), ..Self::default() }
-  }
+  def_fns! { pub fn new(root: impl Into<String>) -> Self { Self { root: root.into(), ..Self::default() } } }
 }
 pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64)>, &'static str> {
   let trimmed = crate::http::trim_http_ows(hdr);
@@ -89,21 +87,13 @@ mod native {
 
   const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
   type FileCandidate = (Url, Url, Option<&'static str>);
-  fn fs_err(code: FsErrorCode, msg: impl Into<String>) -> FsError {
-    FsError::new(code, None, msg)
-  }
-  fn is_retryable(code: FsErrorCode) -> bool {
-    matches!(code, FsErrorCode::Unknown | FsErrorCode::Busy | FsErrorCode::VersionMismatch)
-  }
-  fn is_denied(code: FsErrorCode) -> bool {
-    matches!(code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported)
-  }
-  fn decode_rel<'a>(s: &'a str) -> Option<Cow<'a, str>> {
-    if s.contains('%') { cordis_fs::decode_percent_strict(s).map(Cow::Owned) } else { Some(Cow::Borrowed(s)) }
-  }
-  fn format_weak_etag(size: u64, mtime_ms: i64, pre: Option<&'static str>, buf: &mut [u8; 64]) -> usize {
-    let m = mtime_ms.max(0) as u64;
-    if let Some(enc) = pre { crate::fmt_stack(format_args!("W/\"{size:x}-{m:x}-{enc}\""), buf).len() } else { crate::fmt_stack(format_args!("W/\"{size:x}-{m:x}\""), buf).len() }
+  def_fns! {
+    fn fs_err(code: FsErrorCode, msg: impl Into<String>) -> FsError { FsError::new(code, None, msg) }
+    fn is_retryable(code: FsErrorCode) -> bool { matches!(code, FsErrorCode::Unknown | FsErrorCode::Busy | FsErrorCode::VersionMismatch) }
+    fn is_denied(code: FsErrorCode) -> bool { matches!(code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) }
+    fn decode_rel['a](s: &'a str) -> Option<Cow<'a, str>> { if s.contains('%') { cordis_fs::decode_percent_strict(s).map(Cow::Owned) } else { Some(Cow::Borrowed(s)) } }
+    fn format_weak_etag(size: u64, mtime_ms: i64, pre: Option<&'static str>, buf: &mut [u8; 64]) -> usize { let m = mtime_ms.max(0) as u64; if let Some(enc) = pre { crate::fmt_stack(format_args!("W/\"{size:x}-{m:x}-{enc}\""), buf).len() } else { crate::fmt_stack(format_args!("W/\"{size:x}-{m:x}\""), buf).len() } }
+    fn push_file_variants(out: &mut Vec<FileCandidate>, logical: Url, pre_encs: &[(&'static str, &'static str)]) { out.extend(pre_encs.iter().filter_map(|&(enc, ext)| append_ext(&logical, ext).map(|url| (url, logical.clone(), Some(enc))))); out.push((logical.clone(), logical, None)); }
   }
   fn negotiate_precompressed(header: &str) -> ([(&'static str, &'static str); 3], usize) {
     let (zstd, br, gz) = crate::http::accept::encoding_q_triple(header, "zstd", "br", "gzip");
@@ -151,10 +141,6 @@ mod native {
     if st.cfg.precompressed {
       crate::http::append_vary_accept_encoding(h);
     }
-  }
-  fn push_file_variants(out: &mut Vec<FileCandidate>, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
-    out.extend(pre_encs.iter().filter_map(|&(enc, ext)| append_ext(&logical, ext).map(|url| (url, logical.clone(), Some(enc)))));
-    out.push((logical.clone(), logical, None));
   }
   struct CachedRoot {
     root: Url,
@@ -214,32 +200,10 @@ mod native {
       RouteOptions::new(),
     )
   }
-  async fn cached_root(st: &State) -> Result<&CachedRoot, FsError> {
-    st.cached_root
-      .get_or_try_init(|| async {
-        let pfx = format!("{}/", st.fs.realpath(st.root.clone()).await?.as_str().trim_end_matches('/'));
-        let root = Url::parse(&pfx).map_err(|e| fs_err(FsErrorCode::InvalidPath, e.to_string()))?;
-        Ok(CachedRoot { root, confined_fs: st.fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))? })
-      })
-      .await
-  }
-  async fn map_fs_error(code: FsErrorCode, fallthrough: bool, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
-    let status = match code {
-      FsErrorCode::NotFound if fallthrough => return next().await,
-      FsErrorCode::NotFound => 404,
-      FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => 403,
-      FsErrorCode::InvalidPath => 400,
-      _ => 500,
-    };
-    Ok(Some(HttpResponseData::new(status, Bytes::new())))
-  }
-  async fn ensure_stream_empty(strm: &mut cordis_fs::ByteStream) -> Result<(), FsError> {
-    while let Some(c) = strm.next().await.transpose()? {
-      if !c.is_empty() {
-        return Err(fs_err(FsErrorCode::VersionMismatch, "static file grew during read"));
-      }
-    }
-    Ok(())
+  def_async! {
+    async fn cached_root(st: &State) -> Result<&CachedRoot, FsError> { st.cached_root.get_or_try_init(|| async { let pfx = format!("{}/", st.fs.realpath(st.root.clone()).await?.as_str().trim_end_matches('/')); let root = Url::parse(&pfx).map_err(|e| fs_err(FsErrorCode::InvalidPath, e.to_string()))?; Ok(CachedRoot { root, confined_fs: st.fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))? }) }).await }
+    async fn map_fs_error(code: FsErrorCode, fallthrough: bool, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> { let status = match code { FsErrorCode::NotFound if fallthrough => return next().await, FsErrorCode::NotFound => 404, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => 403, FsErrorCode::InvalidPath => 400, _ => 500 }; Ok(Some(HttpResponseData::new(status, Bytes::new()))) }
+    async fn ensure_stream_empty(strm: &mut cordis_fs::ByteStream) -> Result<(), FsError> { while let Some(c) = strm.next().await.transpose()? { if !c.is_empty() { return Err(fs_err(FsErrorCode::VersionMismatch, "static file grew during read")); } } Ok(()) }
   }
   async fn consume_or_stream_body(mut strm: cordis_fs::ByteStream, expected_len: u64) -> Result<OpenedStatic, FsError> {
     if expected_len == 0 {
@@ -390,7 +354,7 @@ mod native {
       }
     };
     let (etag_bytes, expected_len, mut cl_buf, mut cr_buf) = (etag_len.map(|n| &etag_buf[..n]), range.map_or(s.size, |(a, b)| b - a + 1), [0u8; 20], [0u8; 72]);
-    let cl_hv = HeaderValue::from_bytes(crate::fmt_u64(expected_len, &mut cl_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
+    let cl_hv = HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(expected_len, &mut cl_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
     let body = match opened {
       OpenedStatic::Empty => None,
       OpenedStatic::Inline(b) => (!b.is_empty()).then_some(NativeBody::Bytes(b)),
@@ -471,26 +435,9 @@ mod native {
       }
       Ok(None)
     }
-    async fn probe_urls(&self, urls: impl IntoIterator<Item = Url>) -> Result<Option<ResolveOutcome>, FsError> {
-      let mut list = Vec::new();
-      urls.into_iter().for_each(|u| push_file_variants(&mut list, u, self.pre_encs));
-      if list.is_empty() {
-        return Ok(None);
-      }
-      let batch: Vec<Url> = list.iter().map(|c| c.0.clone()).collect();
-      self.eval_candidates(list, self.cached.confined_fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?)
-    }
-    async fn resolve(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool) -> Result<ResolveOutcome, FsError> {
-      match self.resolve_phase(segs, ends_with_slash, allow_redirect, !allow_redirect, true).await {
-        Err(e)
-          if e.code == FsErrorCode::NotFound
-            && let Some(ref fb) = self.st.cfg.spa_fallback =>
-        {
-          let spa_segs: Vec<&str> = fb.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-          self.resolve_phase(&spa_segs, fb.ends_with('/'), false, true, false).await
-        }
-        other => other,
-      }
+    def_async! {
+      async fn probe_urls(&self, urls: impl IntoIterator<Item = Url>) -> Result<Option<ResolveOutcome>, FsError> { let mut list = Vec::new(); urls.into_iter().for_each(|u| push_file_variants(&mut list, u, self.pre_encs)); if list.is_empty() { return Ok(None); } let batch: Vec<Url> = list.iter().map(|c| c.0.clone()).collect(); self.eval_candidates(list, self.cached.confined_fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?) }
+      async fn resolve(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool) -> Result<ResolveOutcome, FsError> { match self.resolve_phase(segs, ends_with_slash, allow_redirect, !allow_redirect, true).await { Err(e) if e.code == FsErrorCode::NotFound && let Some(ref fb) = self.st.cfg.spa_fallback => { let spa_segs: Vec<&str> = fb.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect(); self.resolve_phase(&spa_segs, fb.ends_with('/'), false, true, false).await } other => other } }
     }
     async fn resolve_phase(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
       let (fs, root, cfg, not_found) = (&self.cached.confined_fs, &self.cached.root, &self.st.cfg, || fs_err(FsErrorCode::NotFound, "not found"));
