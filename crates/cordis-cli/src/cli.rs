@@ -55,7 +55,12 @@ pub struct CmdSpec {
   pub options: &'static [OptSpec],
 }
 
-impl_err!(CliSyntaxError, |s, f| if s.command.is_empty() { f.write_str(&s.message) } else { write!(f, "{}: {}", s.command, s.message) });
+impl fmt::Display for CliSyntaxError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if self.command.is_empty() { f.write_str(&self.message) } else { write!(f, "{}: {}", self.command, self.message) }
+  }
+}
+impl std::error::Error for CliSyntaxError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
@@ -70,11 +75,20 @@ pub enum OptKind {
   Multi(&'static str),
 }
 
-impl_err!(CliError, |s, f| match s {
-  Self::Syntax(e) => write!(f, "{e}"),
-  Self::Runtime(m) => f.write_str(m),
-});
-impl_from_err!(CliError; CliSyntaxError => Syntax);
+impl fmt::Display for CliError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Syntax(e) => write!(f, "{e}"),
+      Self::Runtime(m) => f.write_str(m),
+    }
+  }
+}
+impl std::error::Error for CliError {}
+impl From<CliSyntaxError> for CliError {
+  fn from(err: CliSyntaxError) -> Self {
+    Self::Syntax(err)
+  }
+}
 
 fn syn(cmd: &str, msg: impl Into<String>) -> CliError {
   CliError::Syntax(CliSyntaxError { command: cmd.into(), message: msg.into() })
@@ -179,141 +193,227 @@ impl CmdOptIndex {
   }
 }
 
-str_enum! {
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
-  pub enum Shell { Bash => "bash", Zsh => "zsh", Fish => "fish", PowerShell => "powershell" | "pwsh" | "ps1" }
-  err: "unsupported shell"
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shell {
+  Bash,
+  Zsh,
+  Fish,
+  PowerShell,
 }
-str_enum! {
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
-  pub enum ColorChoice { #[default] Auto => "auto", Always => "always", Never => "never" }
-  err: "invalid color mode"
+impl Shell {
+  const NAMES: [&str; 4] = ["bash", "zsh", "fish", "powershell"];
+  pub fn parse(raw: &str) -> Result<Self, String> {
+    crate::parse_enum(raw, &[(Self::Bash, &["bash"]), (Self::Zsh, &["zsh"]), (Self::Fish, &["fish"]), (Self::PowerShell, &["powershell", "pwsh", "ps1"])], "unsupported shell")
+  }
+  pub const fn as_str(self) -> &'static str {
+    Self::NAMES[self as usize]
+  }
 }
-macro_rules! opt {
-  (b $l:literal, $s:expr, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Bool, desc: $d, values: &[], value_aliases: &[] } };
-  (b $l:literal, $s:expr, [$($sa:literal),* $(,)?], $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[$($sa),*], kind: OptKind::Bool, desc: $d, values: &[], value_aliases: &[] } };
-  (v $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[], value_aliases: &[] } };
-  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[$($val),*], value_aliases: &[] } };
-  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?], [$($al:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[$($val),*], value_aliases: &[$($al),*] } };
-  (ov $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::OptionalValue($m), desc: $d, values: &[], value_aliases: &[] } };
-  (m $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Multi($m), desc: $d, values: &[], value_aliases: &[] } };
+impl fmt::Display for Shell {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
+  }
 }
-macro_rules! cmd_table {
-  ($($n:literal [$($a:literal),*] $(($($sc:literal),*))? $u:literal => $d:literal : $opts:expr;)*) => {
-    &[$(CmdSpec { name: $n, aliases: &[$($a),*], subcommands: &[$($($sc),*)?], usage: $u, desc: $d, options: $opts }),*]
-  };
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorChoice {
+  #[default]
+  Auto,
+  Always,
+  Never,
 }
-const H: OptSpec = opt!(b "help", Some('h'), "Show help");
-const MD: OptSpec = opt!(v "mode", Some('m'), "mode", "Environment mode");
-const EF: OptSpec = opt!(m "env-file", None, "path", "Explicit .env file path");
-const NE: OptSpec = opt!(b "no-env", None, "Disable automatic .env loading");
-const EP: OptSpec = opt!(v "env-prefix", None, "prefix", "Prefixed env override namespace");
-const NEP: OptSpec = opt!(b "no-env-prefix", None, "Disable prefixed env overrides");
-const CF: OptSpec = opt!(m "config", None, "key=val", "Override config key via dot-path");
-const LL: OptSpec = opt!(v "log-level", None, "level", "Log level", ["trace", "debug", "info", "warn", "error", "silent"]);
-const LF: OptSpec = opt!(v "log-format", None, "fmt", "Log format (pretty, json)", ["pretty", "json"], ["text"]);
-const WP: OptSpec = opt!(v "wasm-profile", None, "prof", "WASM profile", ["minimal", "standard", "polyglot"], ["strict", "balanced", "permissive"]);
-const WS: OptSpec = opt!(m "wasm", None, "path", "Load .wasm plugin");
-const WM: OptSpec = opt!(m "wasm-manifest", None, "path", "Explicit .wasm manifest");
-const WI: OptSpec = opt!(m "wasm-inject", None, "svc", "Inject host service");
-const EA: OptSpec = opt!(m "env-allow", None, "key", "Allow env var for WASM");
-const TK: OptSpec = opt!(m "trust-key", None, "path", "Trusted ML-DSA-65 pubkey, trust store, or dir (repeatable)");
-const TS: OptSpec = opt!(m "trust-store", None, "path", "Trusted ML-DSA-65 postcard trust store (repeatable)");
-const UW: OptSpec = opt!(b "allow-unsigned-wasm", None, "Disable strict WASM signature check (dev/local only)");
-const LH: OptSpec = opt!(b "allow-loopback-http", None, "Allow loopback HTTP");
-const TG: OptSpec = opt!(v "target", None, "target", "WASM build target");
-const WD: OptSpec = opt!(v "world", None, "world", "WIT world", ["plugin", "wasi-http", "wasi-cloud"]);
-const RL: OptSpec = opt!(b "release", None, "Release build");
-const JB: OptSpec = opt!(v "jobs", Some('j'), "n", "Max parallel builds");
-const PL: OptSpec = opt!(m "plugin", Some('p'), "id", "Build only the specified plugin ID");
-const SK: OptSpec = opt!(v "sign-key", None, "path", "ML-DSA-65 secret key for signing built plugins");
-const JS: OptSpec = opt!(b "json", None, "Emit JSON");
-const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format", ["dot", "mermaid", "postcard"], ["graphviz", "mmd"]);
-const OUT: OptSpec = opt!(v "out", Some('o'), "path", "Output file path");
-const KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key file (mode 0600)");
-const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown");
-const PT: OptSpec = opt!(v "port", None, "port", "Override server bind port");
-const HS: OptSpec = opt!(v "host", None, "host", "Override server bind host");
-const LS: OptSpec = opt!(v "listen", None, "addr", "Override server bind host:port");
-const VAR: OptSpec = opt!(m "variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
-const KV: OptSpec = opt!(v "kv-store", None, "path", "WASI Cloud KV store snapshot path");
-const DIR: OptSpec = opt!(m "dir", None, "spec", "Preopen host dir for WASI (HOST_DIR[::GUEST_DIR[:ro|:rw]])");
+impl ColorChoice {
+  const NAMES: [&str; 3] = ["auto", "always", "never"];
+  pub fn parse(raw: &str) -> Result<Self, String> {
+    crate::parse_enum(raw, &[(Self::Auto, &["auto"]), (Self::Always, &["always"]), (Self::Never, &["never"])], "invalid color mode")
+  }
+  pub const fn as_str(self) -> &'static str {
+    Self::NAMES[self as usize]
+  }
+}
+impl fmt::Display for ColorChoice {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+impl OptSpec {
+  const fn fl(long: &'static str, short: Option<char>, desc: &'static str) -> Self {
+    Self { long, short, short_aliases: &[], kind: OptKind::Bool, desc, values: &[], value_aliases: &[] }
+  }
+  const fn vl(long: &'static str, short: Option<char>, meta: &'static str, desc: &'static str) -> Self {
+    Self { long, short, short_aliases: &[], kind: OptKind::Value(meta), desc, values: &[], value_aliases: &[] }
+  }
+  const fn ov(long: &'static str, short: Option<char>, meta: &'static str, desc: &'static str) -> Self {
+    Self { long, short, short_aliases: &[], kind: OptKind::OptionalValue(meta), desc, values: &[], value_aliases: &[] }
+  }
+  const fn ml(long: &'static str, short: Option<char>, meta: &'static str, desc: &'static str) -> Self {
+    Self { long, short, short_aliases: &[], kind: OptKind::Multi(meta), desc, values: &[], value_aliases: &[] }
+  }
+  const fn shorts(mut self, short_aliases: &'static [char]) -> Self {
+    self.short_aliases = short_aliases;
+    self
+  }
+  const fn vals(mut self, values: &'static [&'static str]) -> Self {
+    self.values = values;
+    self
+  }
+  const fn aliases(mut self, value_aliases: &'static [&'static str]) -> Self {
+    self.value_aliases = value_aliases;
+    self
+  }
+}
+const fn cmd(name: &'static str, aliases: &'static [&'static str], subcommands: &'static [&'static str], usage: &'static str, desc: &'static str, options: &'static [OptSpec]) -> CmdSpec {
+  CmdSpec { name, aliases, subcommands, usage, desc, options }
+}
+const H: OptSpec = OptSpec::fl("help", Some('h'), "Show help");
+const MD: OptSpec = OptSpec::vl("mode", Some('m'), "mode", "Environment mode");
+const EF: OptSpec = OptSpec::ml("env-file", None, "path", "Explicit .env file path");
+const NE: OptSpec = OptSpec::fl("no-env", None, "Disable automatic .env loading");
+const EP: OptSpec = OptSpec::vl("env-prefix", None, "prefix", "Prefixed env override namespace");
+const NEP: OptSpec = OptSpec::fl("no-env-prefix", None, "Disable prefixed env overrides");
+const CF: OptSpec = OptSpec::ml("config", None, "key=val", "Override config key via dot-path");
+const LL: OptSpec = OptSpec::vl("log-level", None, "level", "Log level").vals(&["trace", "debug", "info", "warn", "error", "silent"]);
+const LF: OptSpec = OptSpec::vl("log-format", None, "fmt", "Log format (pretty, json)").vals(&["pretty", "json"]).aliases(&["text"]);
+const WP: OptSpec = OptSpec::vl("wasm-profile", None, "prof", "WASM profile").vals(&["minimal", "standard", "polyglot"]).aliases(&["strict", "balanced", "permissive"]);
+const WS: OptSpec = OptSpec::ml("wasm", None, "path", "Load .wasm plugin");
+const WM: OptSpec = OptSpec::ml("wasm-manifest", None, "path", "Explicit .wasm manifest");
+const WI: OptSpec = OptSpec::ml("wasm-inject", None, "svc", "Inject host service");
+const EA: OptSpec = OptSpec::ml("env-allow", None, "key", "Allow env var for WASM");
+const TK: OptSpec = OptSpec::ml("trust-key", None, "path", "Trusted ML-DSA-65 pubkey, trust store, or dir (repeatable)");
+const TS: OptSpec = OptSpec::ml("trust-store", None, "path", "Trusted ML-DSA-65 postcard trust store (repeatable)");
+const UW: OptSpec = OptSpec::fl("allow-unsigned-wasm", None, "Disable strict WASM signature check (dev/local only)");
+const LH: OptSpec = OptSpec::fl("allow-loopback-http", None, "Allow loopback HTTP");
+const TG: OptSpec = OptSpec::vl("target", None, "target", "WASM build target");
+const WD: OptSpec = OptSpec::vl("world", None, "world", "WIT world").vals(&["plugin", "wasi-http", "wasi-cloud"]);
+const RL: OptSpec = OptSpec::fl("release", None, "Release build");
+const JB: OptSpec = OptSpec::vl("jobs", Some('j'), "n", "Max parallel builds");
+const PL: OptSpec = OptSpec::ml("plugin", Some('p'), "id", "Build only the specified plugin ID");
+const SK: OptSpec = OptSpec::vl("sign-key", None, "path", "ML-DSA-65 secret key for signing built plugins");
+const JS: OptSpec = OptSpec::fl("json", None, "Emit JSON");
+const GR: OptSpec = OptSpec::vl("graph", None, "fmt", "Dependency graph format").vals(&["dot", "mermaid", "postcard"]).aliases(&["graphviz", "mmd"]);
+const OUT: OptSpec = OptSpec::vl("out", Some('o'), "path", "Output file path");
+const KEY: OptSpec = OptSpec::vl("key", Some('k'), "path", "ML-DSA-65 secret key file (mode 0600)");
+const LO: OptSpec = OptSpec::vl("ledger-out", None, "path", "Write integrity ledger on shutdown");
+const PT: OptSpec = OptSpec::vl("port", None, "port", "Override server bind port");
+const HS: OptSpec = OptSpec::vl("host", None, "host", "Override server bind host");
+const LS: OptSpec = OptSpec::vl("listen", None, "addr", "Override server bind host:port");
+const VAR: OptSpec = OptSpec::ml("variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
+const KV: OptSpec = OptSpec::vl("kv-store", None, "path", "WASI Cloud KV store snapshot path");
+const DIR: OptSpec = OptSpec::ml("dir", None, "spec", "Preopen host dir for WASI (HOST_DIR[::GUEST_DIR[:ro|:rw]])");
+const DM: OptSpec = OptSpec::fl("daemon", None, "Enable daemon supervision");
+const RW: OptSpec = OptSpec::fl("watch", Some('w'), "Watch for hot reload");
+const IP: OptSpec = OptSpec::fl("in-process", None, "Run in-process");
+const LFL: OptSpec = OptSpec::vl("log-file", None, "path", "Log file path");
+const LRT: OptSpec = OptSpec::vl("log-rotate", None, "spec", "Log rotation policy");
+const LMF: OptSpec = OptSpec::vl("log-max-files", None, "n", "Max rotated log files");
+const DB: OptSpec = OptSpec::vl("debounce", None, "ms", "Watch debounce window");
+const HP: OptSpec = OptSpec::vl("hmr-port", None, "port", "Dev HMR port");
+const NH: OptSpec = OptSpec::fl("no-hmr", None, "Disable HMR server");
+const SB: OptSpec = OptSpec::fl("skip-build", None, "Skip initial plugin builds");
+const OP: OptSpec = OptSpec::ov("open", None, "path", "Open browser on startup (optional relative path via --open=<path>)");
+const CS: OptSpec = OptSpec::fl("clear-screen", None, "Clear terminal screen before startup and rebuild output");
+const NCS: OptSpec = OptSpec::fl("no-clear-screen", None, "Do not clear terminal screen before startup and rebuild output");
+const BW: OptSpec = OptSpec::fl("watch", Some('w'), "Watch plugin sources and rebuild on changes");
+const BR: OptSpec = OptSpec::fl("run", Some('r'), "Run the application after building");
+const FMT: OptSpec = OptSpec::vl("format", None, "fmt", "Output format (yaml, json, postcard)").vals(&["yaml", "json", "postcard"]).aliases(&["yml"]);
+const KY: OptSpec = OptSpec::vl("key", None, "path", "Inspect dot-separated key");
+const OR: OptSpec = OptSpec::fl("origins", None, "Show key origins");
+const DF: OptSpec = OptSpec::vl("diff", None, "mode", "Diff against mode");
+const RV: OptSpec = OptSpec::fl("reveal", None, "Reveal redacted secrets");
+const FX: OptSpec = OptSpec::fl("fix", None, "Auto-remediate fixable diagnostic issues");
+const DR: OptSpec = OptSpec::fl("dry-run", None, "Preview --fix actions without modifying files");
+const SG: OptSpec = OptSpec::vl("sig", None, "path", "Detached signature path");
+const PNO: OptSpec = OptSpec::vl("plugin-name", None, "name", "Plugin name override");
+const PNE: OptSpec = OptSpec::vl("plugin-name", None, "name", "Expected plugin name");
+const MNF: OptSpec = OptSpec::vl("manifest", None, "path", "Explicit manifest path");
 
 pub(crate) const ROOT_O: &[OptSpec] = &[
-  opt!(b "version", Some('v'), ['V'], "Show version"),
-  opt!(v "cwd", Some('C'), "dir", "Change working directory"),
-  opt!(b "quiet", Some('q'), "Suppress routine informational output"),
-  opt!(b "verbose", None, "Enable verbose diagnostic output"),
-  opt!(v "color", None, "when", "Control ANSI color output", ["auto", "always", "never"]),
+  OptSpec::fl("version", Some('v'), "Show version").shorts(&['V']),
+  OptSpec::vl("cwd", Some('C'), "dir", "Change working directory"),
+  OptSpec::fl("quiet", Some('q'), "Suppress routine informational output"),
+  OptSpec::fl("verbose", None, "Enable verbose diagnostic output"),
+  OptSpec::vl("color", None, "when", "Control ANSI color output").vals(&["auto", "always", "never"]),
   H,
 ];
 const SCAF_O: &[OptSpec] = &[
-  opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin", "wasi-http", "wasi-cloud"], ["wasi-http-plugin", "wasi-cloud-plugin"]),
-  opt!(b "yes", Some('y'), "Accept defaults"),
-  opt!(b "force", Some('f'), "Overwrite non-empty dir"),
-  opt!(b "ignore-existing", None, "Keep existing files in non-empty dir"),
-  opt!(b "git", None, "Initialize a git repository"),
-  opt!(b "dry-run", None, "Preview without writing"),
+  OptSpec::vl("template", Some('t'), "tpl", "Project template").vals(&["rust-app", "wasm-plugin", "wasi-http", "wasi-cloud"]).aliases(&["wasi-http-plugin", "wasi-cloud-plugin"]),
+  OptSpec::fl("yes", Some('y'), "Accept defaults"),
+  OptSpec::fl("force", Some('f'), "Overwrite non-empty dir"),
+  OptSpec::fl("ignore-existing", None, "Keep existing files in non-empty dir"),
+  OptSpec::fl("git", None, "Initialize a git repository"),
+  OptSpec::fl("dry-run", None, "Preview without writing"),
   H,
 ];
-pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
-  "" [] "cordis [-C <dir>] <command> [options]" => "Cordis CLI" : ROOT_O;
-  "help" ["h"] "cordis help [command]" => "Display command help" : &[H];
-  "init" [] "cordis init [dir] [options]" => "Initialize a Cordis project" : SCAF_O;
-  "new" ["create"] "cordis new [name] [options]" => "Create a new Cordis project" : SCAF_O;
-  "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : &[
-    opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"),
-    opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"),
-    PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H
-  ];
-  "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : &[
-    opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"),
-    opt!(b "no-hmr", None, "Disable HMR server"), opt!(b "skip-build", None, "Skip initial plugin builds"),
-    opt!(ov "open", None, "path", "Open browser on startup (optional relative path via --open=<path>)"),
-    opt!(b "clear-screen", None, "Clear terminal screen before startup and rebuild output"),
-    opt!(b "no-clear-screen", None, "Do not clear terminal screen before startup and rebuild output"),
-    PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H
-  ];
-  "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : &[
-    opt!(b "watch", Some('w'), "Watch plugin sources and rebuild on changes"), opt!(b "run", Some('r'), "Run the application after building"),
-    PL, TG, WD, RL, JB, SK, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H
-  ];
-  "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H];
-  "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
-  "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : &[
-    opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)", ["yaml", "json", "postcard"], ["yml"]),
-    opt!(v "key", None, "path", "Inspect dot-separated key"), opt!(b "origins", None, "Show key origins"),
-    opt!(v "diff", None, "mode", "Diff against mode"), opt!(b "reveal", None, "Reveal redacted secrets"), MD, EF, NE, EP, NEP, CF, H
-  ];
-  "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : &[
-    opt!(b "fix", None, "Auto-remediate fixable diagnostic issues"),
-    opt!(b "dry-run", None, "Preview --fix actions without modifying files"),
-    TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H
-  ];
-  "keygen" [] "cordis keygen [options]" => "Generate ML-DSA-65 signing keypair" : &[
-    opt!(v "out-secret", Some('s'), "path", "Secret key output"),
-    opt!(v "out-public", Some('p'), "path", "Public key output"),
-    opt!(v "role", None, "role", "Authorized key role", ["wasm-plugin", "checkpoint", "root", "operational"]),
-    opt!(v "out-trust-store", None, "path", "Role-scoped postcard trust store output"),
-    opt!(b "force", Some('f'), "Overwrite existing keys"),
-    H
-  ];
-  "sign-wasm" [] "cordis sign-wasm <wasm> --key <sk>" => "Sign a WASM component" : &[
-    KEY, OUT, opt!(v "plugin-name", None, "name", "Plugin name override"), opt!(v "manifest", None, "path", "Explicit manifest path"), H
-  ];
-  "sign-ledger" [] "cordis sign-ledger <ledger> --key <sk>" => "Sign an integrity ledger" : &[KEY, OUT, H];
-  "verify-ledger" [] "cordis verify-ledger <ledger> [options]" => "Verify integrity ledger & checkpoint" : &[opt!(v "sig", None, "path", "Detached checkpoint signature path"), TK, TS, H];
-  "verify-wasm" [] "cordis verify-wasm <wasm> [options]" => "Verify WASM signature" : &[
-    opt!(v "sig", None, "path", "Detached signature path"), TK, TS, opt!(v "plugin-name", None, "name", "Expected plugin name"), opt!(v "manifest", None, "path", "Explicit manifest path"), H
-  ];
-  "wit" [] ("export") "cordis wit [export] [options]" => "Export plugin WIT contract" : &[opt!(v "version", Some('v'), "ver", "WIT contract version"), WD, OUT, H];
-  "schema" [] "cordis schema [options]" => "Export config JSON Schema" : &[
-    opt!(v "service", None, "name", "Built-in service or wasm-manifest", ["server", "http", "env", "template", "wasm-manifest"]),
-    opt!(v "schema", None, "path", "Custom plugin SchemaType JSON file"), OUT, H
-  ];
-  "manifest" [] ("compile", "inspect", "validate") "cordis manifest <compile|inspect|validate> <path>" => "Manage manifests" : &[OUT, JS, H];
-  "completions" ["completion"] ("bash", "zsh", "fish", "powershell") "cordis completions <shell>" => "Generate shell completions" : &[H];
-};
+pub const CMD_SPECS: &[CmdSpec] = &[
+  cmd("", &[], &[], "cordis [-C <dir>] <command> [options]", "Cordis CLI", ROOT_O),
+  cmd("help", &["h"], &[], "cordis help [command]", "Display command help", &[H]),
+  cmd("init", &[], &[], "cordis init [dir] [options]", "Initialize a Cordis project", SCAF_O),
+  cmd("new", &["create"], &[], "cordis new [name] [options]", "Create a new Cordis project", SCAF_O),
+  cmd(
+    "run",
+    &["start"],
+    &[],
+    "cordis run [config] [options]",
+    "Start a Cordis application",
+    &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H],
+  ),
+  cmd(
+    "dev",
+    &[],
+    &[],
+    "cordis dev [config] [options]",
+    "Build, watch, and run in dev mode",
+    &[DB, HP, NH, SB, OP, CS, NCS, PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H],
+  ),
+  cmd("build", &[], &[], "cordis build [config] [options]", "Build configured WASM plugins", &[BW, BR, PL, TG, WD, RL, JB, SK, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
+  cmd("info", &[], &[], "cordis info [config] [options]", "Show runtime and config summary", &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
+  cmd("check", &["validate"], &[], "cordis check [config] [options]", "Validate config & policies", &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
+  cmd("config", &[], &[], "cordis config [config] [options]", "Inspect resolved configuration", &[FMT, KY, OR, DF, RV, MD, EF, NE, EP, NEP, CF, H]),
+  cmd("doctor", &[], &[], "cordis doctor [config] [options]", "Run env & integrity diagnostics", &[FX, DR, TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
+  cmd(
+    "keygen",
+    &[],
+    &[],
+    "cordis keygen [options]",
+    "Generate ML-DSA-65 signing keypair",
+    &[
+      OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
+      OptSpec::vl("out-public", Some('p'), "path", "Public key output"),
+      OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational"]),
+      OptSpec::vl("out-trust-store", None, "path", "Role-scoped postcard trust store output"),
+      OptSpec::fl("force", Some('f'), "Overwrite existing keys"),
+      H,
+    ],
+  ),
+  cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> --key <sk>", "Sign a WASM component", &[KEY, OUT, PNO, MNF, H]),
+  cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> --key <sk>", "Sign an integrity ledger", &[KEY, OUT, H]),
+  cmd(
+    "verify-ledger",
+    &[],
+    &[],
+    "cordis verify-ledger <ledger> [options]",
+    "Verify integrity ledger & checkpoint",
+    &[OptSpec::vl("sig", None, "path", "Detached checkpoint signature path"), TK, TS, H],
+  ),
+  cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, H]),
+  cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),
+  cmd(
+    "schema",
+    &[],
+    &[],
+    "cordis schema [options]",
+    "Export config JSON Schema",
+    &[
+      OptSpec::vl("service", None, "name", "Built-in service or wasm-manifest").vals(&["server", "http", "env", "template", "wasm-manifest"]),
+      OptSpec::vl("schema", None, "path", "Custom plugin SchemaType JSON file"),
+      OUT,
+      H,
+    ],
+  ),
+  cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),
+  cmd("completions", &["completion"], &["bash", "zsh", "fish", "powershell"], "cordis completions <shell>", "Generate shell completions", &[H]),
+];
 pub fn validate_wasm_build_target(raw: &str) -> Result<&str, String> {
   ensure(!raw.is_empty(), || "WASM build target cannot be empty".to_owned())?;
   ensure(raw.len() <= 128, || format!("WASM build target `{raw}` exceeds maximum length (128)"))?;
@@ -473,27 +573,55 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
-fn levenshtein(a: &[char], b: &[char]) -> usize {
-  let mut prev: Vec<usize> = (0..=b.len()).collect();
-  let mut curr = vec![0; b.len() + 1];
-  for (i, ca) in a.iter().enumerate() {
-    curr[0] = i + 1;
-    for (j, cb) in b.iter().enumerate() {
-      curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
-    }
-    std::mem::swap(&mut prev, &mut curr);
+fn levenshtein_bounded<T: PartialEq>(a: &[T], b: &[T], cap: usize) -> usize {
+  let m = b.len();
+  if a.len().abs_diff(m) > cap {
+    return cap + 1;
   }
-  prev[b.len()]
+  let mut stack_buf = [0usize; 64];
+  let mut heap_buf = Vec::new();
+  let row: &mut [usize] = if m < stack_buf.len() {
+    &mut stack_buf[..=m]
+  } else {
+    heap_buf.resize(m + 1, 0);
+    &mut heap_buf
+  };
+  for (j, slot) in row.iter_mut().enumerate() {
+    *slot = j;
+  }
+  for (i, ca) in a.iter().enumerate() {
+    let mut prev_diag = row[0];
+    row[0] = i + 1;
+    let mut row_min = row[0];
+    for (j, cb) in b.iter().enumerate() {
+      let old = row[j + 1];
+      let v = (old + 1).min(row[j] + 1).min(prev_diag + usize::from(ca != cb));
+      prev_diag = old;
+      row[j + 1] = v;
+      row_min = row_min.min(v);
+    }
+    if row_min > cap {
+      return cap + 1;
+    }
+  }
+  row[m]
 }
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
-  let a: Vec<char> = input.chars().collect();
   let (mut cap, mut best) = ((input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>);
+  let input_ascii = input.is_ascii();
+  let mut a_chars = Vec::new();
+  let mut b_chars = Vec::new();
   for &c in cands {
-    let b: Vec<char> = c.chars().collect();
-    if a.len().abs_diff(b.len()) > cap {
-      continue;
-    }
-    let d = levenshtein(&a, &b);
+    let d = if input_ascii && c.is_ascii() {
+      levenshtein_bounded(input.as_bytes(), c.as_bytes(), cap)
+    } else {
+      if a_chars.is_empty() && !input.is_empty() {
+        a_chars.extend(input.chars());
+      }
+      b_chars.clear();
+      b_chars.extend(c.chars());
+      levenshtein_bounded(&a_chars, &b_chars, cap)
+    };
     if d <= cap && best.is_none_or(|(bd, _)| d < bd) {
       best = Some((d, c));
       if d == 0 {
@@ -675,36 +803,229 @@ mod rt {
       Ok(BuildRunOptions { target, world, release: self.fl("release"), jobs, sign_key: self.sopt("sign-key") })
     }
   }
-  str_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum GraphFormat { Dot => "dot" | "graphviz", Mermaid => "mermaid" | "mmd", Postcard => "postcard" } err: "unsupported graph format" }
-  str_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)] pub enum ConfigFormat { #[default] Yaml => "yaml" | "yml", Json => "json", Postcard => "postcard" } err: "unsupported config format" }
-  str_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)] #[serde(rename_all = "kebab-case")]
-    pub enum KeygenRole { #[default] Operational => "operational", WasmPlugin => "wasm-plugin", Checkpoint => "checkpoint", Root => "root" }
-    err: "unsupported key role"
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub enum GraphFormat {
+    Dot,
+    Mermaid,
+    Postcard,
   }
-  macro_rules! define_opts {
-    ($($(#[$meta:meta])* pub struct $name:ident { $($f:ident : $t:ty),* $(,)? })*) => {
-      $($(#[$meta])* #[derive(Debug, Clone, PartialEq)] pub struct $name { $(pub $f: $t),* })*
-    };
+  impl GraphFormat {
+    const NAMES: [&str; 3] = ["dot", "mermaid", "postcard"];
+    pub fn parse(raw: &str) -> Result<Self, String> {
+      crate::parse_enum(raw, &[(Self::Dot, &["dot", "graphviz"]), (Self::Mermaid, &["mermaid", "mmd"]), (Self::Postcard, &["postcard"])], "unsupported graph format")
+    }
+    pub const fn as_str(self) -> &'static str {
+      Self::NAMES[self as usize]
+    }
   }
-  define_opts! {
-    pub struct RunOptions { config: WorkerConfig, in_process: bool, env: EnvLoadOptions }
-    pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, plugins: Vec<String>, skip_build: bool, debounce_ms: u64, hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, open: Option<String>, clear_screen: bool, env: EnvLoadOptions }
-    #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, json: bool, watch: bool, run: bool }
-    #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
-    #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
-    #[derive(Eq)] pub struct ConfigOptions { path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat, key: Option<String>, origins: bool, diff: Option<String>, reveal: bool }
-    #[derive(Eq)] pub struct DoctorOptions { path: String, target: Option<String>, extra_plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, fix: bool, dry_run: bool }
-    #[derive(Eq)] pub struct KeygenOptions { out_secret: String, out_public: String, role: KeygenRole, out_trust_store: Option<String>, force: bool }
-    #[derive(Eq)] pub struct SignWasmOptions { wasm_path: String, secret_key_path: String, out_path: Option<String>, plugin_name: Option<String>, manifest_path: Option<String> }
-    #[derive(Eq)] pub struct SignLedgerOptions { ledger_path: String, secret_key_path: String, out_path: Option<String> }
-    #[derive(Eq)] pub struct VerifyLedgerOptions { ledger_path: String, sig_path: Option<String>, trust_keys: Vec<String> }
-    #[derive(Eq)] pub struct VerifyWasmOptions { wasm_path: String, sig_path: Option<String>, trust_keys: Vec<String>, plugin_name: Option<String>, manifest_path: Option<String> }
+  impl fmt::Display for GraphFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str(self.as_str())
+    }
   }
-  impl_default! {
-    DevOptions => Self { config: WorkerConfig::default(), build: BuildRunOptions::default(), plugins: vec![], skip_build: false, debounce_ms: DEFAULT_DEV_DEBOUNCE_MS, hmr_port: DEFAULT_DEV_HMR_PORT, hmr_port_explicit: false, no_hmr: false, open: None, clear_screen: true, env: EnvLoadOptions::default() };
-    BuildOptions => Self { path: crate::DEFAULT_CONFIG_PATH.into(), build: BuildRunOptions::default(), env: EnvLoadOptions::default(), config_overrides: vec![], plugins: vec![], trust_keys: vec![], allow_unsigned_wasm: false, json: false, watch: false, run: false };
-    DoctorOptions => Self { path: crate::DEFAULT_CONFIG_PATH.into(), target: None, extra_plugins: vec![], trust_keys: vec![], allow_unsigned_wasm: false, env: EnvLoadOptions::default(), config_overrides: vec![], json: false, fix: false, dry_run: false };
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+  pub enum ConfigFormat {
+    #[default]
+    Yaml,
+    Json,
+    Postcard,
+  }
+  impl ConfigFormat {
+    const NAMES: [&str; 3] = ["yaml", "json", "postcard"];
+    pub fn parse(raw: &str) -> Result<Self, String> {
+      crate::parse_enum(raw, &[(Self::Yaml, &["yaml", "yml"]), (Self::Json, &["json"]), (Self::Postcard, &["postcard"])], "unsupported config format")
+    }
+    pub const fn as_str(self) -> &'static str {
+      Self::NAMES[self as usize]
+    }
+  }
+  impl fmt::Display for ConfigFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str(self.as_str())
+    }
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+  #[serde(rename_all = "kebab-case")]
+  pub enum KeygenRole {
+    #[default]
+    Operational,
+    WasmPlugin,
+    Checkpoint,
+    Root,
+  }
+  impl KeygenRole {
+    const NAMES: [&str; 4] = ["operational", "wasm-plugin", "checkpoint", "root"];
+    pub fn parse(raw: &str) -> Result<Self, String> {
+      crate::parse_enum(raw, &[(Self::Operational, &["operational"]), (Self::WasmPlugin, &["wasm-plugin"]), (Self::Checkpoint, &["checkpoint"]), (Self::Root, &["root"])], "unsupported key role")
+    }
+    pub const fn as_str(self) -> &'static str {
+      Self::NAMES[self as usize]
+    }
+  }
+  impl fmt::Display for KeygenRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str(self.as_str())
+    }
+  }
+  #[derive(Debug, Clone, PartialEq)]
+  pub struct RunOptions {
+    pub config: WorkerConfig,
+    pub in_process: bool,
+    pub env: EnvLoadOptions,
+  }
+  #[derive(Debug, Clone, PartialEq)]
+  pub struct DevOptions {
+    pub config: WorkerConfig,
+    pub build: BuildRunOptions,
+    pub plugins: Vec<String>,
+    pub skip_build: bool,
+    pub debounce_ms: u64,
+    pub hmr_port: u16,
+    pub hmr_port_explicit: bool,
+    pub no_hmr: bool,
+    pub open: Option<String>,
+    pub clear_screen: bool,
+    pub env: EnvLoadOptions,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct BuildOptions {
+    pub path: String,
+    pub build: BuildRunOptions,
+    pub env: EnvLoadOptions,
+    pub config_overrides: Vec<(String, String)>,
+    pub plugins: Vec<String>,
+    pub trust_keys: Vec<String>,
+    pub allow_unsigned_wasm: bool,
+    pub json: bool,
+    pub watch: bool,
+    pub run: bool,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct InfoOptions {
+    pub config_path: String,
+    pub log_level: Option<String>,
+    pub env: EnvLoadOptions,
+    pub config_overrides: Vec<(String, String)>,
+    pub json: bool,
+    pub graph: Option<GraphFormat>,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct CheckOptions {
+    pub path: String,
+    pub extra_plugins: Vec<String>,
+    pub env: EnvLoadOptions,
+    pub config_overrides: Vec<(String, String)>,
+    pub json: bool,
+    pub graph: Option<GraphFormat>,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct ConfigOptions {
+    pub path: String,
+    pub env: EnvLoadOptions,
+    pub config_overrides: Vec<(String, String)>,
+    pub format: ConfigFormat,
+    pub key: Option<String>,
+    pub origins: bool,
+    pub diff: Option<String>,
+    pub reveal: bool,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct DoctorOptions {
+    pub path: String,
+    pub target: Option<String>,
+    pub extra_plugins: Vec<String>,
+    pub trust_keys: Vec<String>,
+    pub allow_unsigned_wasm: bool,
+    pub env: EnvLoadOptions,
+    pub config_overrides: Vec<(String, String)>,
+    pub json: bool,
+    pub fix: bool,
+    pub dry_run: bool,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct KeygenOptions {
+    pub out_secret: String,
+    pub out_public: String,
+    pub role: KeygenRole,
+    pub out_trust_store: Option<String>,
+    pub force: bool,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct SignWasmOptions {
+    pub wasm_path: String,
+    pub secret_key_path: String,
+    pub out_path: Option<String>,
+    pub plugin_name: Option<String>,
+    pub manifest_path: Option<String>,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct SignLedgerOptions {
+    pub ledger_path: String,
+    pub secret_key_path: String,
+    pub out_path: Option<String>,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct VerifyLedgerOptions {
+    pub ledger_path: String,
+    pub sig_path: Option<String>,
+    pub trust_keys: Vec<String>,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct VerifyWasmOptions {
+    pub wasm_path: String,
+    pub sig_path: Option<String>,
+    pub trust_keys: Vec<String>,
+    pub plugin_name: Option<String>,
+    pub manifest_path: Option<String>,
+  }
+  impl Default for DevOptions {
+    fn default() -> Self {
+      Self {
+        config: WorkerConfig::default(),
+        build: BuildRunOptions::default(),
+        plugins: vec![],
+        skip_build: false,
+        debounce_ms: DEFAULT_DEV_DEBOUNCE_MS,
+        hmr_port: DEFAULT_DEV_HMR_PORT,
+        hmr_port_explicit: false,
+        no_hmr: false,
+        open: None,
+        clear_screen: true,
+        env: EnvLoadOptions::default(),
+      }
+    }
+  }
+  impl Default for BuildOptions {
+    fn default() -> Self {
+      Self {
+        path: crate::DEFAULT_CONFIG_PATH.into(),
+        build: BuildRunOptions::default(),
+        env: EnvLoadOptions::default(),
+        config_overrides: vec![],
+        plugins: vec![],
+        trust_keys: vec![],
+        allow_unsigned_wasm: false,
+        json: false,
+        watch: false,
+        run: false,
+      }
+    }
+  }
+  impl Default for DoctorOptions {
+    fn default() -> Self {
+      Self {
+        path: crate::DEFAULT_CONFIG_PATH.into(),
+        target: None,
+        extra_plugins: vec![],
+        trust_keys: vec![],
+        allow_unsigned_wasm: false,
+        env: EnvLoadOptions::default(),
+        config_overrides: vec![],
+        json: false,
+        fix: false,
+        dry_run: false,
+      }
+    }
   }
 
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1061,18 +1382,18 @@ mod rt {
     };
     #[cfg(not(all(feature = "json", feature = "builder")))]
     let _ = (&text, &out);
-    macro_rules! parse_var_fmt {
-      ($ext_lit:literal, $feat:literal, $lbl:literal, $parse:expr) => {
-        if ext.eq_ignore_ascii_case($ext_lit) {
-          #[cfg(feature = $feat)]
-          return push_map(out, $parse(&text).map_err(|e| syn(cmd, format!("invalid {} in `--variable` file `{trimmed}`: {e}", $lbl)))?);
-          #[cfg(not(feature = $feat))]
-          return Err(syn(cmd, format!("`--variable` {} file `{trimmed}` requires the `{}` feature", $lbl, $feat)));
-        }
-      };
+    if ext.eq_ignore_ascii_case("json") {
+      #[cfg(feature = "json")]
+      return push_map(out, serde_json::from_str(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?);
+      #[cfg(not(feature = "json"))]
+      return Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")));
     }
-    parse_var_fmt!("json", "json", "JSON", serde_json::from_str);
-    parse_var_fmt!("toml", "builder", "TOML", toml::from_str);
+    if ext.eq_ignore_ascii_case("toml") {
+      #[cfg(feature = "builder")]
+      return push_map(out, toml::from_str(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?);
+      #[cfg(not(feature = "builder"))]
+      return Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")));
+    }
     Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`")))
   }
   fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
@@ -1154,13 +1475,7 @@ mod rt {
     }
     c.log_level = map_opt(p, cmd, "log-level", c.log_level, |cmd, l| validate_log_level_directive(l).map_err(|e| syn(cmd, format!("invalid log level `{l}`: {e}"))))?;
     c.log_format = map_opt(p, cmd, "log-format", c.log_format, |cmd, f| {
-      if f.eq_ignore_ascii_case("pretty") || f.eq_ignore_ascii_case("text") {
-        Ok(OutputFormat::Pretty)
-      } else if f.eq_ignore_ascii_case("json") {
-        Ok(OutputFormat::Json)
-      } else {
-        Err(syn(cmd, format_invalid_choice("invalid log format", f, LF.values, "")))
-      }
+      crate::parse_enum(f, &[(OutputFormat::Pretty, &["pretty", "text"]), (OutputFormat::Json, &["json"])], "").map_err(|_| syn(cmd, format_invalid_choice("invalid log format", f, LF.values, "")))
     })?;
     c.log_file = p.sopt("log-file").or(c.log_file);
     c.log_rotate = map_opt(p, cmd, "log-rotate", c.log_rotate, |cmd, r| validate_log_rotate_spec(r).map_err(|e| syn(cmd, e)))?;
@@ -1171,15 +1486,12 @@ mod rt {
     let trim_opt = |flag: &str, msg: &str| p.opt(flag).map(|raw| Some(raw.trim()).filter(|t| !t.is_empty()).map(str::to_owned).ok_or_else(|| syn(cmd, msg))).transpose();
     c.ledger_out = trim_opt("ledger-out", "`--ledger-out` requires a non-empty file path")?.or(c.ledger_out);
     c.wasm_profile = map_opt(p, cmd, "wasm-profile", c.wasm_profile, |cmd, pr| {
-      if pr.eq_ignore_ascii_case("minimal") || pr.eq_ignore_ascii_case("strict") {
-        Ok(WasmResourceProfile::Minimal)
-      } else if pr.eq_ignore_ascii_case("standard") || pr.eq_ignore_ascii_case("balanced") {
-        Ok(WasmResourceProfile::Standard)
-      } else if pr.eq_ignore_ascii_case("polyglot") || pr.eq_ignore_ascii_case("permissive") {
-        Ok(WasmResourceProfile::Polyglot)
-      } else {
-        Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, "")))
-      }
+      crate::parse_enum(
+        pr,
+        &[(WasmResourceProfile::Minimal, &["minimal", "strict"]), (WasmResourceProfile::Standard, &["standard", "balanced"]), (WasmResourceProfile::Polyglot, &["polyglot", "permissive"])],
+        "",
+      )
+      .map_err(|_| syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, "")))
     })?;
     c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
     c.wasm_manifests.extend(p.vals_iter("wasm-manifest").map(str::to_owned));

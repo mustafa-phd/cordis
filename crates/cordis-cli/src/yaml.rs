@@ -4,7 +4,7 @@ use crate::{
   GROUP_NAME, MAX_EVAL_DEPTH, MAX_EVAL_NODES,
   config::merge_objects_tracked,
   include::{DiagnosticWarning, group_members},
-  macros::push_i64,
+  push_i64,
 };
 use cordis_integrity::FxHashMap;
 use cordis_spec::{ConfigObject, value::ConfigValue};
@@ -71,13 +71,21 @@ fn write_yaml_str(out: &mut String, s: &str) {
   if is_plain_yaml_str(s) { out.push_str(s) } else { write_yaml_quoted(out, s) }
 }
 
-impl_err!(YamlError, |s, f| {
-  if let Some(file) = &s.filename {
-    write!(f, "{file}:")?;
+impl std::fmt::Display for YamlError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    if let Some(file) = &self.filename {
+      write!(f, "{file}:")?;
+    }
+    write!(f, "{}:{}: {}", self.line, self.column, self.message)
   }
-  write!(f, "{}:{}: {}", s.line, s.column, s.message)
-});
-impl_err!(InvalidModeError, |s, f| write!(f, "invalid config mode {:?}: {}", s.mode, s.reason));
+}
+impl std::error::Error for YamlError {}
+impl std::fmt::Display for InvalidModeError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "invalid config mode {:?}: {}", self.mode, self.reason)
+  }
+}
+impl std::error::Error for InvalidModeError {}
 
 enum Frame {
   Seq(Vec<ConfigValue>, usize),
@@ -422,10 +430,15 @@ fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
       _ => {}
     }
   }
-  let (mut dots, mut has_exp) = (0u8, false);
+  let (mut dots, mut has_exp, mut int_acc) = (0u8, false, 0i64);
+  let fast_uint = first.is_ascii_digit() && bytes.len() <= 18;
   for (i, &b) in bytes.iter().enumerate() {
     match b {
-      b'0'..=b'9' => {}
+      b'0'..=b'9' => {
+        if fast_uint {
+          int_acc = int_acc * 10 + i64::from(b - b'0');
+        }
+      }
       b'.' if dots == 0 => dots = 1,
       b'e' | b'E' => has_exp = true,
       b'+' | b'-' if i == 0 || has_exp => {}
@@ -433,7 +446,7 @@ fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
     }
   }
   if dots == 0 && !has_exp {
-    return s.parse::<i64>().ok().map(ConfigValue::Int);
+    return if fast_uint { Some(ConfigValue::Int(int_acc)) } else { s.parse::<i64>().ok().map(ConfigValue::Int) };
   }
   s.parse::<f64>().ok().filter(|v| v.is_finite()).map(ConfigValue::Float)
 }
@@ -582,32 +595,65 @@ fn resolve_patch_target<'a>(
 fn is_plain_yaml_str(s: &str) -> bool {
   let b = s.as_bytes();
   let (Some(&first), Some(&last)) = (b.first(), b.last()) else { return false };
-  if first <= 0x20 || first == 0x7f || b"-?:,[]{}#&*!|>'\"%@`".contains(&first) || last == b':' || last.is_ascii_whitespace() {
+  if first <= 0x20
+    || first == 0x7f
+    || matches!(first, b'-' | b'?' | b':' | b',' | b'[' | b']' | b'{' | b'}' | b'#' | b'&' | b'*' | b'!' | b'|' | b'>' | b'\'' | b'"' | b'%' | b'@' | b'`')
+    || last == b':'
+    || last.is_ascii_whitespace()
+  {
     return false;
   }
-  if parse_scalar_non_string(s, true).is_some() || (matches!(first, b'0'..=b'9' | b'+' | b'.') && s.parse::<f64>().is_ok()) {
+  if (b.len() <= 5 || matches!(first, b'0'..=b'9' | b'+' | b'.' | b'~')) && (parse_scalar_non_string(s, true).is_some() || (matches!(first, b'0'..=b'9' | b'+' | b'.') && s.parse::<f64>().is_ok())) {
     return false;
   }
-  !s.contains(": ") && !s.contains(" #") && s.trim() == s && !s.chars().any(|c| c.is_control() || matches!(c, ',' | '[' | ']' | '{' | '}'))
+  if (first >= 0x80 || last >= 0x80) && s.trim() != s {
+    return false;
+  }
+  let mut prev = 0u8;
+  for &c in b {
+    if c < 0x20 || c == 0x7f || matches!(c, b',' | b'[' | b']' | b'{' | b'}') || (prev == b':' && c == b' ') || (prev == b' ' && c == b'#') {
+      return false;
+    }
+    prev = c;
+  }
+  !b.iter().any(|&c| c >= 0x80) || !s.chars().any(char::is_control)
 }
 fn write_yaml_quoted(out: &mut String, s: &str) {
   out.push('"');
-  for c in s.chars() {
-    match c {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\x08' => out.push_str("\\b"),
-      '\x0c' => out.push_str("\\f"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      c if (c as u32) < 0x20 => {
-        let _ = write!(out, "\\u{:04x}", c as u32);
+  let b = s.as_bytes();
+  let mut lit = 0;
+  for (i, &c) in b.iter().enumerate() {
+    let esc = match c {
+      b'"' => "\\\"",
+      b'\\' => "\\\\",
+      0x08 => "\\b",
+      0x0c => "\\f",
+      b'\n' => "\\n",
+      b'\r' => "\\r",
+      b'\t' => "\\t",
+      0..=0x1f => {
+        out.push_str(&s[lit..i]);
+        let _ = write!(out, "\\u{:04x}", c);
+        lit = i + 1;
+        continue;
       }
-      c => out.push(c),
-    }
+      _ => continue,
+    };
+    out.push_str(&s[lit..i]);
+    out.push_str(esc);
+    lit = i + 1;
   }
+  out.push_str(&s[lit..]);
   out.push('"');
+}
+#[inline]
+fn push_indent(out: &mut String, mut n: usize) {
+  const SPACES: &str = "                                                                ";
+  while n > 0 {
+    let k = n.min(SPACES.len());
+    out.push_str(&SPACES[..k]);
+    n -= k;
+  }
 }
 fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
   match v {
@@ -641,13 +687,14 @@ fn write_yaml_kv(out: &mut String, k: &str, v: &ConfigValue, child_indent: usize
 }
 fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: usize) {
   if depth > crate::MAX_EVAL_DEPTH {
-    let _ = writeln!(out, "{:indent$}null", "");
+    push_indent(out, indent);
+    out.push_str("null\n");
     return;
   }
   match val {
     ConfigValue::Object(es) if !es.is_empty() => {
       for (k, v) in es {
-        let _ = write!(out, "{:indent$}", "");
+        push_indent(out, indent);
         write_yaml_kv(out, k, v, indent + 2, depth);
       }
     }
@@ -656,20 +703,21 @@ fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: u
         match item {
           ConfigValue::Object(es) if !es.is_empty() => {
             for (i, (k, v)) in es.iter().enumerate() {
+              push_indent(out, if i == 0 { indent } else { indent + 2 });
               if i == 0 {
-                let _ = write!(out, "{:indent$}- ", "");
-              } else {
-                let _ = write!(out, "{:w$}", "", w = indent + 2);
+                out.push_str("- ");
               }
               write_yaml_kv(out, k, v, indent + 4, depth);
             }
           }
           ConfigValue::Array(a) if !a.is_empty() => {
-            let _ = writeln!(out, "{:indent$}-", "");
+            push_indent(out, indent);
+            out.push_str("-\n");
             write_yaml_depth(out, item, indent + 2, depth + 1);
           }
           _ => {
-            let _ = write!(out, "{:indent$}- ", "");
+            push_indent(out, indent);
+            out.push_str("- ");
             write_yaml_inline(out, item);
             out.push('\n');
           }
@@ -677,7 +725,7 @@ fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: u
       }
     }
     _ => {
-      let _ = write!(out, "{:indent$}", "");
+      push_indent(out, indent);
       write_yaml_inline(out, val);
       out.push('\n');
     }

@@ -1,9 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
 pub const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsrfError {
   InvalidUrl,
@@ -52,7 +50,6 @@ impl IpClass {
   pub const fn is_public(self) -> bool {
     matches!(self, Self::Public)
   }
-
   pub const fn reason(self) -> &'static str {
     match self {
       Self::Public => "public",
@@ -81,6 +78,7 @@ const IPV4_FIRST_OCTET: [u8; 256] = {
   (t[100], t[169], t[172], t[192], t[198], t[203], t[255]) = (6, 7, 8, 9, 10, 11, 12);
   t
 };
+
 #[inline]
 pub const fn normalize_ip(ip: IpAddr) -> IpAddr {
   match ip {
@@ -102,59 +100,28 @@ pub const fn classify_ipv4(ip: Ipv4Addr) -> IpClass {
     3 => IpClass::Loopback,
     4 => IpClass::Multicast,
     5 => IpClass::Reserved,
-    6 => {
-      if (o[1] & 0xC0) == 64 {
-        IpClass::CarrierGradeNat
-      } else {
-        IpClass::Public
-      }
-    }
-    7 => {
-      if o[1] == 254 {
-        IpClass::LinkLocal
-      } else {
-        IpClass::Public
-      }
-    }
-    8 => {
-      if (o[1] & 0xF0) == 16 {
-        IpClass::Private
-      } else {
-        IpClass::Public
-      }
-    }
+    6 if (o[1] & 0xC0) == 64 => IpClass::CarrierGradeNat,
+    7 if o[1] == 254 => IpClass::LinkLocal,
+    8 if (o[1] & 0xF0) == 16 => IpClass::Private,
     9 => match (o[1], o[2]) {
       (168, _) => IpClass::Private,
       (0, 0) => IpClass::Reserved,
       (0, 2) => IpClass::Documentation,
       _ => IpClass::Public,
     },
-    10 => {
-      if (o[1] & 0xFE) == 18 {
-        IpClass::Benchmarking
-      } else if o[1] == 51 && o[2] == 100 {
-        IpClass::Documentation
-      } else {
-        IpClass::Public
-      }
-    }
-    11 => {
-      if o[1] == 0 && o[2] == 113 {
-        IpClass::Documentation
-      } else {
-        IpClass::Public
-      }
-    }
-    _ => {
+    10 if (o[1] & 0xFE) == 18 => IpClass::Benchmarking,
+    10 if o[1] == 51 && o[2] == 100 => IpClass::Documentation,
+    11 if o[1] == 0 && o[2] == 113 => IpClass::Documentation,
+    12 => {
       if o[1] == 255 && o[2] == 255 && o[3] == 255 {
         IpClass::Broadcast
       } else {
         IpClass::Reserved
       }
     }
+    _ => IpClass::Public,
   }
 }
-
 #[inline]
 const fn classify_embedded_ipv4(v4_bits: u32) -> IpClass {
   match classify_ipv4(Ipv4Addr::from_bits(v4_bits)) {
@@ -162,7 +129,6 @@ const fn classify_embedded_ipv4(v4_bits: u32) -> IpClass {
     other => other,
   }
 }
-
 #[inline]
 pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
   let octets = ip.octets();
@@ -192,21 +158,12 @@ pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
         _ => IpClass::Public,
       }
     }
-    0x0100 => {
-      if (bits >> 64) == 0x0100_0000_0000_0000 {
-        IpClass::Discard
-      } else {
-        IpClass::Public
-      }
-    }
-    0x0064 => {
-      if ((bits >> 96) & 0xffff) == 0xff9b {
-        let s2 = ((bits >> 80) & 0xffff) as u16;
-        bail_if!(s2 == 0 && ((bits >> 32) & 0xffff_ffff_ffff) == 0, classify_embedded_ipv4(bits as u32));
-        bail_if!(s2 == 1, IpClass::Private);
-      }
-      IpClass::Public
-    }
+    0x0100 if (bits >> 64) == 0x0100_0000_0000_0000 => IpClass::Discard,
+    0x0064 if ((bits >> 96) & 0xffff) == 0xff9b => match ((bits >> 80) & 0xffff) as u16 {
+      0 if ((bits >> 32) & 0xffff_ffff_ffff) == 0 => classify_embedded_ipv4(bits as u32),
+      1 => IpClass::Private,
+      _ => IpClass::Public,
+    },
     0x2001 => match ((bits >> 96) & 0xffff) as u16 {
       0x0db8 => IpClass::Documentation,
       0 => classify_embedded_ipv4(!(bits as u32)),
@@ -234,34 +191,34 @@ pub const fn classify_ip(ip: IpAddr) -> IpClass {
     IpAddr::V6(v6) => classify_ipv6(v6),
   }
 }
-
 #[inline]
 pub const fn is_private_ip(ip: IpAddr) -> bool {
   !classify_ip(ip).is_public()
 }
-
 #[inline]
 pub const fn is_loopback_ip(ip: IpAddr) -> bool {
   normalize_ip(ip).is_loopback()
 }
-
 #[inline]
 pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
   is_blocked_ip_for_policy(ip, allow_loopback, true)
 }
-
 #[inline]
 pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
   !classify_ipv4(ip).is_public()
 }
-
 #[inline]
 pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
   !classify_ipv6(ip).is_public()
 }
-
 pub fn normalize_hostname(host: &str) -> String {
   normalize_hostname_cow(host).into_owned()
+}
+pub fn is_blocked_hostname(domain: &str) -> bool {
+  is_blocked_hostname_for_policy(domain, false, true)
+}
+pub(super) fn is_blocked_hostname_norm(h: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
+  h.is_empty() || is_blocked_hostname_ascii_trimmed(h, allow_loopback, block_private_ips)
 }
 
 #[inline]
@@ -273,11 +230,6 @@ pub fn is_blocked_hostname_for_policy(domain: &str, allow_loopback: bool, block_
     return is_blocked_hostname_ascii_trimmed(domain, allow_loopback, block_private_ips);
   }
   is_blocked_hostname_norm(&normalize_hostname_cow(domain), allow_loopback, block_private_ips)
-}
-
-#[inline]
-pub fn is_blocked_hostname(domain: &str) -> bool {
-  is_blocked_hostname_for_policy(domain, false, true)
 }
 
 #[inline]
@@ -302,8 +254,8 @@ pub const fn is_blocked_ip_for_policy(ip: IpAddr, allow_loopback: bool, block_pr
 #[inline]
 fn parse_ipv4_fast(b: &[u8]) -> Option<Ipv4Addr> {
   bail_if!(b.len() < 7 || b.len() > 15, None);
-  let (mut octs, mut idx, mut pos) = ([0u8; 4], 0usize, 0usize);
-  while idx < 4 {
+  let (mut octs, mut pos) = ([0u8; 4], 0usize);
+  for (idx, slot) in octs.iter_mut().enumerate() {
     let first = b.get(pos)?.wrapping_sub(b'0');
     bail_if!(first > 9, None);
     let mut val = u16::from(first);
@@ -314,13 +266,11 @@ fn parse_ipv4_fast(b: &[u8]) -> Option<Ipv4Addr> {
       }
       let d = b[pos].wrapping_sub(b'0');
       bail_if!(first == 0 || d > 9, None);
-      val = val * 10 + u16::from(d);
-      pos += 1;
+      (val, pos) = (val * 10 + u16::from(d), pos + 1);
     }
     bail_if!(val > 255, None);
-    octs[idx] = val as u8;
-    idx += 1;
-    if idx < 4 {
+    *slot = val as u8;
+    if idx < 3 {
       bail_if!(b.get(pos) != Some(&b'.'), None);
       pos += 1;
     }
@@ -332,19 +282,14 @@ fn parse_ipv4_fast(b: &[u8]) -> Option<Ipv4Addr> {
 fn is_blocked_hostname_ascii_trimmed(h: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
   let (bytes, len) = (h.as_bytes(), h.len());
   let b0 = bytes[0];
-  if b0.is_ascii_digit() {
-    if let Some(ip) = parse_ipv4_fast(bytes) {
-      return is_blocked_ip_for_policy(IpAddr::V4(ip), allow_loopback, block_private_ips);
-    }
-    if len <= 45
-      && memchr::memchr(b':', bytes).is_some()
-      && let Ok(ip) = h.parse::<Ipv6Addr>()
-    {
-      return is_blocked_ip_for_policy(IpAddr::V6(ip), allow_loopback, block_private_ips);
-    }
-  } else if len <= 45
+  if b0.is_ascii_digit()
+    && let Some(ip) = parse_ipv4_fast(bytes)
+  {
+    return is_blocked_ip_for_policy(IpAddr::V4(ip), allow_loopback, block_private_ips);
+  }
+  if len <= 45
     && (b0 == b':' || b0.is_ascii_hexdigit())
-    && bytes.get(1).is_some_and(|&b1| b1 == b':' || b1.is_ascii_hexdigit())
+    && (b0.is_ascii_digit() || bytes.get(1).is_some_and(|&b1| b1 == b':' || b1.is_ascii_hexdigit()))
     && memchr::memchr(b':', bytes).is_some()
     && let Ok(ip) = h.parse::<Ipv6Addr>()
   {
@@ -368,10 +313,4 @@ pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
     host
   };
   if trimmed.bytes().any(|c| c.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) }
-}
-
-#[inline]
-pub(super) fn is_blocked_hostname_norm(h: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
-  bail_if!(h.is_empty(), true);
-  is_blocked_hostname_ascii_trimmed(h, allow_loopback, block_private_ips)
 }

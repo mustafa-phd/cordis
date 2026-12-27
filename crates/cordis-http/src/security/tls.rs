@@ -1,15 +1,11 @@
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
-
+use std::fmt;
 pub const DEFAULT_TLS_SESSION_CACHE_CAPACITY: usize = 256;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum TlsVersion {
   Tls12,
   Tls13,
 }
-
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClientIdentity {
   Pem { cert_chain_pem: Vec<u8>, private_key_pem: Vec<u8> },
@@ -29,11 +25,9 @@ impl ClientIdentity {
   pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
     Self::Pem { cert_chain_pem: c.into(), private_key_pem: k.into() }
   }
-
   pub fn from_pem_bundle(p: impl Into<Vec<u8>>) -> Self {
     Self::PemBundle(p.into())
   }
-
   pub fn from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
     Self::Der { cert_chain_der: c, private_key_der: k.into() }
   }
@@ -104,95 +98,68 @@ impl HttpTlsConfig {
   pub fn new() -> Self {
     Self::default()
   }
-
+  pub fn client_identity(&self) -> Option<&ClientIdentity> {
+    self.client_identity.as_ref()
+  }
+  pub fn with_client_identity(mut self, id: ClientIdentity) -> Self {
+    (self.client_identity, self.cached_digest) = (Some(id), DigestCache::default());
+    self
+  }
+  pub fn with_client_identity_pem(self, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    self.with_client_identity(ClientIdentity::from_pem(c, k))
+  }
+  pub fn with_client_identity_pem_bundle(self, p: impl Into<Vec<u8>>) -> Self {
+    self.with_client_identity(ClientIdentity::from_pem_bundle(p))
+  }
+  pub fn with_client_identity_der(self, c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    self.with_client_identity(ClientIdentity::from_der(c, k))
+  }
   pub(crate) fn validate_version_bounds(&self) -> Result<(), &'static str> {
-    if let (Some(min), Some(max)) = (self.min_tls_version, self.max_tls_version)
-      && min > max
-    {
-      return Err("min_tls_version must not exceed max_tls_version");
-    }
-    if self.require_pq_kex && self.max_tls_version == Some(TlsVersion::Tls12) {
-      return Err("require_pq_kex requires TLS 1.3 and cannot be combined with max_tls_version Tls12");
-    }
-    if self.require_pq_kex && self.min_tls_version == Some(TlsVersion::Tls12) {
-      return Err("require_pq_kex requires TLS 1.3 and cannot be combined with min_tls_version Tls12");
-    }
+    ensure!(!matches!((self.min_tls_version, self.max_tls_version), (Some(min), Some(max)) if min > max), "min_tls_version must not exceed max_tls_version");
+    ensure!(!(self.require_pq_kex && self.max_tls_version == Some(TlsVersion::Tls12)), "require_pq_kex requires TLS 1.3 and cannot be combined with max_tls_version Tls12");
+    ensure!(!(self.require_pq_kex && self.min_tls_version == Some(TlsVersion::Tls12)), "require_pq_kex requires TLS 1.3 and cannot be combined with min_tls_version Tls12");
     Ok(())
   }
-
   pub fn digest(&self) -> [u8; 32] {
     *self
       .cached_digest
       .0
       .get_or_init(|| cordis_integrity::codec::encode_postcard(self).map(|b| *cordis_integrity::blake3_hash(&b).as_bytes()).unwrap_or_else(|_| *cordis_integrity::blake3_hash(&[]).as_bytes()))
   }
-
-  pub fn client_identity(&self) -> Option<&ClientIdentity> {
-    self.client_identity.as_ref()
-  }
-
-  pub fn with_client_identity(mut self, id: ClientIdentity) -> Self {
-    self.client_identity = Some(id);
-    self.cached_digest = DigestCache::default();
-    self
-  }
-
-  pub fn with_client_identity_pem(self, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
-    self.with_client_identity(ClientIdentity::from_pem(c, k))
-  }
-
-  pub fn with_client_identity_pem_bundle(self, p: impl Into<Vec<u8>>) -> Self {
-    self.with_client_identity(ClientIdentity::from_pem_bundle(p))
-  }
-
-  pub fn with_client_identity_der(self, c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
-    self.with_client_identity(ClientIdentity::from_der(c, k))
-  }
 }
-
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+pub use native::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 mod native {
-  use std::sync::atomic::{AtomicU64, Ordering};
-  use std::sync::{Arc, LazyLock, Mutex};
-
+  use super::{ClientIdentity, HttpTlsConfig, TlsVersion};
+  use crate::error::HttpError;
   use cordis_core::LruCache;
   use rustls::client::{ClientConfig as RustlsClientConfig, ClientSessionMemoryCache};
   use rustls::crypto::CryptoProvider;
   use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
   use rustls::{ClientConfig, NamedGroup, RootCertStore};
-
-  use super::{ClientIdentity, HttpTlsConfig, TlsVersion};
-  use crate::error::HttpError;
-
+  use std::sync::atomic::{AtomicU64, Ordering};
+  use std::sync::{Arc, LazyLock, Mutex};
   pub const DEFAULT_VALIDATED_TLS_CACHE_CAPACITY: usize = 64;
   static BUILDS: AtomicU64 = AtomicU64::new(0);
   static HITS: AtomicU64 = AtomicU64::new(0);
-
-  fn cache() -> &'static Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>> {
-    static C: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
-    &C
-  }
+  static CACHE: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
 
   pub fn validated_tls_cache_builds() -> u64 {
     BUILDS.load(Ordering::Relaxed)
   }
-
   pub fn validated_tls_cache_hits() -> u64 {
     HITS.load(Ordering::Relaxed)
   }
-
   pub fn validated_tls_cache_len() -> usize {
-    cache().lock().map_or(0, |g| g.len())
+    CACHE.lock().map_or(0, |g| g.len())
   }
-
   pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> {
-    cached_http_rustls_client_config_with_digest(tls).map(|(cfg, _)| cfg)
+    cached_http_rustls_client_config_with_digest(tls).map(|(c, _)| c)
   }
-
   pub fn parse_pem_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, HttpError> {
     PrivateKeyDer::from_pem_slice(pem).map_err(|e| HttpError::config_error(format!("invalid key PEM: {e}")))
   }
-
   pub fn parse_pem_certs(mut pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, HttpError> {
     let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut pem).collect::<Result<_, _>>().map_err(|e| HttpError::config_error(format!("invalid cert PEM: {e}")))?;
     (!certs.is_empty()).then_some(certs).ok_or_else(|| HttpError::config_error("PEM contained no certificates"))
@@ -221,7 +188,7 @@ mod native {
   }
   pub fn cached_http_rustls_client_config_with_digest(tls: &HttpTlsConfig) -> Result<(Arc<RustlsClientConfig>, [u8; 32]), HttpError> {
     let dig = tls.digest();
-    if let Ok(mut g) = cache().lock()
+    if let Ok(mut g) = CACHE.lock()
       && let Some(hit) = g.get(&dig)
     {
       HITS.fetch_add(1, Ordering::Relaxed);
@@ -229,7 +196,7 @@ mod native {
     }
     let built = build_rustls_client_config(tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
     BUILDS.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut g) = cache().lock() {
+    if let Ok(mut g) = CACHE.lock() {
       if let Some(existing) = g.get(&dig) {
         return Ok((Arc::clone(existing), dig));
       }
@@ -242,16 +209,13 @@ mod native {
     static TLS12_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS12];
     static TLS12_AND_13: [&rustls::SupportedProtocolVersion; 2] = [&rustls::version::TLS13, &rustls::version::TLS12];
     tls.validate_version_bounds().map_err(HttpError::config_error)?;
-    if tls.require_pq_kex {
-      return Ok(&TLS13_ONLY);
-    }
+    bail_if!(tls.require_pq_kex, Ok(&TLS13_ONLY));
     Ok(match (tls.min_tls_version, tls.max_tls_version) {
       (Some(TlsVersion::Tls13), _) => &TLS13_ONLY,
       (_, Some(TlsVersion::Tls12)) => &TLS12_ONLY,
       _ => &TLS12_AND_13,
     })
   }
-
   pub fn build_rustls_client_config(tls: &HttpTlsConfig, alpn: Vec<Vec<u8>>) -> Result<Arc<RustlsClientConfig>, HttpError> {
     let versions = resolve_protocol_versions(tls)?;
     let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
@@ -289,9 +253,3 @@ mod native {
     Ok(Arc::new(cfg))
   }
 }
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-pub use native::{
-  DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, build_rustls_client_config, cached_http_rustls_client_config, cached_http_rustls_client_config_with_digest, parse_pem_certs, parse_pem_private_key,
-  pq_crypto_provider, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len,
-};

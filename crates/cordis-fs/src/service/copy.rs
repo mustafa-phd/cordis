@@ -47,21 +47,25 @@ impl Fs {
     let ctx = OpContext::from_arcs(conf_root(self.policy.as_deref(), &cf, src.1, src.2, op)?, conf_root(self.policy.as_deref(), &ct, dst.1, dst.2, op)?);
     Ok((cf, ct, ctx))
   }
-  async fn handle_copy_exist(&self, dm: &Mount, to: &Url, err: FsError, error_on_exist: bool) -> FsResult<u64> {
+  async fn check_dest_not_dir(&self, dm: &Mount, to: &Url, on_exists: Option<FsError>, error_on_exist: bool) -> FsResult<Option<u64>> {
     if dm.provider.supported_ops().stat {
       match self.lstat_dest(dm, &strip_trailing_slash(to), "copy").await {
         Ok(st) if st.entry_type == EntryType::Directory => return Err(fserr(FsErrorCode::IsADirectory, to, "is a directory")),
-        Err(se) if se.code == FsErrorCode::InterceptDenied => return Err(se),
+        Ok(_) if on_exists.is_none() => return if error_on_exist { Err(fserr(FsErrorCode::AlreadyExists, to, "already exists")) } else { Ok(Some(0)) },
+        Err(se) if se.code == FsErrorCode::InterceptDenied || (on_exists.is_none() && se.code != FsErrorCode::NotFound) => return Err(se),
         _ => {}
       }
     }
-    if error_on_exist { Err(err) } else { Ok(0) }
+    match on_exists {
+      Some(err) if error_on_exist => Err(err),
+      Some(_) => Ok(Some(0)),
+      None => Ok(None),
+    }
   }
   async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
     if sm.id == dm.id && sm.provider.supported_ops().copy {
       let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", (true, opts.force)).await?;
-      let single_opts = CopyOptions { exclude: Vec::new(), ..opts.clone() };
-      match sm.provider.copy_with(cf, ct, single_opts, &ctx).await {
+      match sm.provider.copy_with(cf, ct, CopyOptions { exclude: Vec::new(), ..opts.clone() }, &ctx).await {
         Ok(n) => return Ok(n),
         Err(e) if !opts.force && e.code == FsErrorCode::NotSupported => {}
         Err(e) => return Err(redact_err_any(self.policy.as_deref(), e, &[(from, FsPermissionSet::READ), (to, FsPermissionSet::WRITE)], "copy")),
@@ -92,13 +96,11 @@ impl Fs {
     };
     let rd = self.open_read(from, None, None)?.await?;
     let use_exclusive = !opts.force && dm.provider.capabilities().exclusive;
-    if !opts.force && !use_exclusive && dops.stat {
-      match self.lstat_dest(dm, &strip_trailing_slash(to), "copy").await {
-        Ok(st) if st.entry_type == EntryType::Directory => return Err(fserr(FsErrorCode::IsADirectory, to, "is a directory")),
-        Ok(_) => return if opts.error_on_exist { Err(fserr(FsErrorCode::AlreadyExists, to, "already exists")) } else { Ok(0) },
-        Err(e) if e.code == FsErrorCode::NotFound => {}
-        Err(e) => return Err(e),
-      }
+    if !opts.force
+      && !use_exclusive
+      && let Some(v) = self.check_dest_not_dir(dm, to, None, opts.error_on_exist).await?
+    {
+      return Ok(v);
     }
     let cleanup = !opts.force && !dm.provider.capabilities().local_confinement && !dm.provider.capabilities().atomic && self.target_is_absent(dm, to, "copy").await;
     let total = Arc::new(AtomicU64::new(0));
@@ -109,10 +111,9 @@ impl Fs {
       }
       item
     }));
-    let write_opts = WriteOptions { exclusive: use_exclusive, ..Default::default() };
-    if let Err(err) = self.write_source(to.clone(), WriteSource::Stream(counted), write_opts).await {
+    if let Err(err) = self.write_source(to.clone(), WriteSource::Stream(counted), WriteOptions { exclusive: use_exclusive, ..Default::default() }).await {
       if !opts.force && err.code == FsErrorCode::AlreadyExists {
-        return self.handle_copy_exist(dm, to, err, opts.error_on_exist).await;
+        return Ok(self.check_dest_not_dir(dm, to, Some(err), opts.error_on_exist).await?.unwrap_or(0));
       }
       if cleanup && !matches!(err.code, FsErrorCode::AlreadyExists | FsErrorCode::IsADirectory | FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied) {
         let _ = self.remove_with(to, RemoveOptions { recursive: false, force: true }).await;

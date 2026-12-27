@@ -111,7 +111,7 @@ pub(crate) fn prepare_builds(
 }
 pub(crate) async fn load_env_async(path: &str, env_opts: &EnvLoadOptions, env_map: Option<&BTreeMap<String, String>>) -> BuildResult<CliEnvResult> {
   let (path, env_opts, env_map) = (path.to_owned(), env_opts.clone(), env_map.cloned());
-  crate::macros::blocking(move || load_cli_env_for_config(&path, &env_opts, env_map.as_ref()).map_err(|e| bctx("failed to load .env files", e)), |e| bctx("env load task failed", e)).await
+  crate::blocking(move || load_cli_env_for_config(&path, &env_opts, env_map.as_ref()).map_err(|e| bctx("failed to load .env files", e)), |e| bctx("env load task failed", e)).await
 }
 fn spawn_err(prog: &str, detail: impl fmt::Display) -> BuildError {
   bmsg(format!("spawn `{prog}`: {detail}"))
@@ -185,11 +185,20 @@ pub enum PluginBuildOutcome {
   Failed { id: String, error: BuildError },
 }
 
-impl_err!(BuildError, |s, f| match s {
-  Self::Policy(e) => write!(f, "{e}"),
-  Self::Message(m) => f.write_str(m),
-});
-impl_from_err!(BuildError; PluginPolicyError => Policy);
+impl std::fmt::Display for BuildError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Policy(e) => write!(f, "{e}"),
+      Self::Message(m) => f.write_str(m),
+    }
+  }
+}
+impl std::error::Error for BuildError {}
+impl From<PluginPolicyError> for BuildError {
+  fn from(err: PluginPolicyError) -> Self {
+    Self::Policy(err)
+  }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedPluginBuild {
@@ -451,11 +460,7 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
     None => load_env_async(&opts.path, &opts.env, Some(&base_process_env)).await?,
   };
   let (env_prefix, config_overrides, output) = (opts.env.env_prefix.as_deref(), opts.config_overrides.as_slice(), exec.output);
-  let (mut specs, key) = prepare_builds_async(&opts.path, &opts.build, &current_env, env_prefix, config_overrides).await?;
-  if !opts.plugins.is_empty() {
-    let selected = select_plugin_ids(&specs, &opts.plugins, &opts.path)?;
-    specs.retain(|s| selected.contains(s.id.as_str()));
-  }
+  let (mut specs, key) = prepare_filtered_builds_async(&opts.path, &opts.build, &current_env, env_prefix, config_overrides, &opts.plugins).await?;
   let emit = |sum: &BuildSummary| -> BuildResult<()> {
     #[cfg(feature = "json")]
     if opts.json {
@@ -549,30 +554,24 @@ pub(crate) fn check_plugin_build_toolchains(
     }
   }
 }
+fn run_safe_tool(bin: &Path, args: &[&str], penv: &BTreeMap<String, String>) -> std::io::Result<std::process::Output> {
+  std::process::Command::new(bin).args(args).env_clear().envs(safe_tool_env(penv)).output()
+}
 pub(crate) fn install_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
   let valid = validate_wasm_build_target(target)?;
   let rustup_bin = find_executable("rustup", src, penv).ok_or_else(|| format!("missing required tool `rustup` in PATH to install target `{valid}`"))?;
-  let out = std::process::Command::new(&rustup_bin)
-    .args(["target", "add", valid])
-    .env_clear()
-    .envs(safe_tool_env(penv))
-    .output()
-    .map_err(|e| format!("failed to execute `{}` target add {valid}: {e}", rustup_bin.display()))?;
+  let out = run_safe_tool(&rustup_bin, &["target", "add", valid], penv).map_err(|e| format!("failed to execute `{}` target add {valid}: {e}", rustup_bin.display()))?;
   if out.status.success() {
     Ok(format!("installed Rust target `{valid}`"))
   } else {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let detail = stderr.trim();
+    let detail = String::from_utf8_lossy(&out.stderr);
+    let detail = detail.trim();
     Err(if detail.is_empty() { format!("`rustup target add {valid}` exited with {}", out.status) } else { format!("`rustup target add {valid}` failed: {detail}") })
   }
 }
 fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, (bool, String)> {
   let rustc_bin = find_executable("rustc", src, penv).ok_or_else(|| (false, format!("missing required tool `rustc` in PATH to verify target `{target}`")))?;
-  let out = std::process::Command::new(&rustc_bin)
-    .args(["--print", "sysroot"])
-    .env_clear()
-    .envs(safe_tool_env(penv))
-    .output()
+  let out = run_safe_tool(&rustc_bin, &["--print", "sysroot"], penv)
     .map_err(|e| (false, format!("failed to execute `{}` --print sysroot: {e} (ensure `{target}` is installed via `rustup target add {target}`)", rustc_bin.display())))?;
   if !out.status.success() {
     let detail = String::from_utf8_lossy(&out.stderr);
@@ -757,7 +756,7 @@ async fn build_single_plugin_with_timeout(
 ) -> BuildResult<PluginBuildSuccess> {
   let start = Instant::now();
   let (prep_spec, prep_env) = (spec.clone(), env_map.cloned());
-  let (cargo_target_root, expected_wasm_name, resolved_steps) = crate::macros::blocking(
+  let (cargo_target_root, expected_wasm_name, resolved_steps) = crate::blocking(
     move || -> BuildResult<PreparedBuildPlan> {
       if prep_spec.uses_preset_build {
         validate_polyglot_plugin_source(&prep_spec, prep_spec.command_steps())?;
@@ -808,7 +807,7 @@ async fn build_single_plugin_with_timeout(
     }
   }
   let post_spec = spec.clone();
-  let (byte_len, signed) = crate::macros::blocking(
+  let (byte_len, signed) = crate::blocking(
     move || -> BuildResult<(usize, bool)> {
       let src = if post_spec.artifact_path.is_some() {
         post_spec.artifact_path.clone()
@@ -903,7 +902,7 @@ pub(crate) async fn prepare_builds_async(
   path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
 ) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
   let (path, build_opts, env_owned, prefix_owned, overrides_owned) = (path.to_owned(), build_opts.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec());
-  crate::macros::blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned), |e| bctx("prepare builds task failed", e)).await
+  crate::blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned), |e| bctx("prepare builds task failed", e)).await
 }
 pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild]) -> BuildResult<Vec<MlDsa65PublicKey>> {
   let (mut keys, mut seen_ids, mut seen_paths) = (Vec::new(), HashSet::<Blake3Hash>::new(), HashSet::<PathBuf>::new());
@@ -921,16 +920,22 @@ pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[Res
   }
   Ok(keys)
 }
+pub(crate) async fn prepare_filtered_builds_async(
+  path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)], plugins: &[String],
+) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
+  let (mut specs, key) = prepare_builds_async(path, build_opts, env, env_prefix, config_overrides).await?;
+  if !plugins.is_empty() {
+    let selected = select_plugin_ids(&specs, plugins, path)?;
+    specs.retain(|s| selected.contains(s.id.as_str()));
+  }
+  Ok((specs, key))
+}
 pub async fn collect_build_trust_keys_for_options(opts: &BuildOptions, env: &CliEnvResult) -> BuildResult<Vec<MlDsa65PublicKey>> {
   if opts.allow_unsigned_wasm {
     return Ok(Vec::new());
   }
-  let (mut specs, key) = prepare_builds_async(&opts.path, &opts.build, env, opts.env.env_prefix.as_deref(), &opts.config_overrides).await?;
-  if !opts.plugins.is_empty() {
-    let selected = select_plugin_ids(&specs, &opts.plugins, &opts.path)?;
-    specs.retain(|s| selected.contains(s.id.as_str()));
-  }
-  crate::macros::blocking(move || collect_build_trust_keys(key.as_deref(), &specs), |e| bctx("collect build signing public keys task failed", e)).await
+  let (specs, key) = prepare_filtered_builds_async(&opts.path, &opts.build, env, opts.env.env_prefix.as_deref(), &opts.config_overrides, &opts.plugins).await?;
+  crate::blocking(move || collect_build_trust_keys(key.as_deref(), &specs), |e| bctx("collect build signing public keys task failed", e)).await
 }
 pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &HashSet<&str>, cfg: &WorkerConfig) -> BuildResult<()> {
   let unselected: Vec<_> = specs.iter().filter(|s| !selected.contains(s.id.as_str()) && s.output_path.is_file()).collect();

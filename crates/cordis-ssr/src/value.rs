@@ -2,7 +2,6 @@ use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec, vec::Ve
 use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_bounded, encode_postcard};
 use core::fmt;
 use serde::{Deserialize, Serialize};
-
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
 
 /// Dynamic template value with bounded binary `postcard` and JSON serialization.
@@ -17,7 +16,6 @@ pub enum TemplateValue {
   List(Vec<TemplateValue>),
   Map(BTreeMap<String, TemplateValue>),
 }
-
 impl Drop for TemplateValue {
   #[inline]
   fn drop(&mut self) {
@@ -28,7 +26,6 @@ impl Drop for TemplateValue {
     }
   }
 }
-
 impl TemplateValue {
   #[cold]
   fn drop_iterative(&mut self) {
@@ -127,18 +124,12 @@ impl TemplateValue {
     }
   }
 }
-
-#[inline]
 fn int_weight(n: i64) -> usize {
   if (0..10_000).contains(&n) { 1 } else { n.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1 + usize::from(n < 0) }
 }
-
-#[inline]
 fn str_weight(s: &str) -> usize {
-  let extra = s.bytes().filter(|&b| b < 0x20).count().saturating_mul(5);
-  s.len().saturating_add(extra).max(1)
+  s.len().saturating_add(s.bytes().filter(|&b| b < 0x20).count().saturating_mul(5)).max(1)
 }
-
 impl fmt::Display for TemplateValue {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
@@ -147,24 +138,18 @@ impl fmt::Display for TemplateValue {
       Self::Int(n) => write!(f, "{n}"),
       Self::Float(fl) => write!(f, "{fl}"),
       Self::String(s) => f.write_str(s),
-      Self::List(_) | Self::Map(_) => f.write_str(&serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))),
+      Self::List(_) | Self::Map(_) => f.write_str(&self.to_json_string()),
     }
   }
 }
-
 macro_rules! impl_from_template_value {
-  ($($src:ty => |$v:ident| $body:expr),* $(,)?) => {
-    $(impl From<$src> for TemplateValue { fn from($v: $src) -> Self { $body } })*
-  };
+  ($($src:ty => |$v:ident| $body:expr),* $(,)?) => { $(impl From<$src> for TemplateValue { fn from($v: $src) -> Self { $body } })* };
 }
-
 impl_from_template_value!(
   bool => |v| Self::Bool(v), i64 => |v| Self::Int(v), i32 => |v| Self::Int(i64::from(v)), f64 => |v| Self::Float(v),
   String => |v| Self::String(v), &str => |v| Self::String(v.to_owned()), Vec<TemplateValue> => |v| Self::List(v), BTreeMap<String, TemplateValue> => |v| Self::Map(v),
 );
-
 struct JsonTemplateValue<'a>(&'a TemplateValue, usize);
-
 impl Serialize for JsonTemplateValue<'_> {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     match self.0 {

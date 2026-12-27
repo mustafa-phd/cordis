@@ -23,7 +23,6 @@ const F_MONT: i64 = to_centered_mont(8_347_681) as i64;
 const F_ZETA1_MONT: i64 = mont_reduce(F_MONT * (-ZETA_TABLE_MONT[1] as i64)) as i64;
 const SHAKE128_RATE: usize = 168;
 const SHAKE256_RATE: usize = 136;
-
 const ZETA_TABLE_MONT: [i32; 256] = {
   let (mut result, mut x, mut i) = ([0i32; 256], 1i64, 0u32);
   while i < 256 {
@@ -33,7 +32,6 @@ const ZETA_TABLE_MONT: [i32; 256] = {
   }
   result
 };
-
 const KECCAKF_RC_PAIRS: [(u64, u64); 12] = [
   (0x0000_0000_0000_0001, 0x0000_0000_0000_8082),
   (0x8000_0000_0000_808A, 0x8000_0000_8000_8000),
@@ -48,7 +46,6 @@ const KECCAKF_RC_PAIRS: [(u64, u64); 12] = [
   (0x8000_0000_8000_8081, 0x8000_0000_0000_8080),
   (0x0000_0000_8000_0001, 0x8000_0000_8000_8008),
 ];
-
 macro_rules! keccak_lc_row {
   ($src:ident, $dst:ident, $d:ident, $base:expr, ($i0:expr, $r0:expr, $d0:expr), ($i1:expr, $r1:expr, $d1:expr), ($i2:expr, $r2:expr, $d2:expr), ($i3:expr, $r3:expr, $d3:expr), ($i4:expr, $r4:expr, $d4:expr) => |$b0:ident, $b1:ident, $b2:ident, $b3:ident, $b4:ident| [$e0:expr, $e1:expr, $e2:expr, $e3:expr, $e4:expr]) => {{
     let ($b0, $b1, $b2, $b3, $b4) = (
@@ -61,7 +58,6 @@ macro_rules! keccak_lc_row {
     ($dst[$base], $dst[$base + 1], $dst[$base + 2], $dst[$base + 3], $dst[$base + 4]) = ($e0, $e1, $e2, $e3, $e4);
   }};
 }
-
 #[inline(always)]
 fn keccak_round_lc(src: &[u64; 25], dst: &mut [u64; 25], rc: u64) {
   let c = core::array::from_fn::<u64, 5, _>(|x| src[x] ^ src[x + 5] ^ src[x + 10] ^ src[x + 15] ^ src[x + 20]);
@@ -72,7 +68,6 @@ fn keccak_round_lc(src: &[u64; 25], dst: &mut [u64; 25], rc: u64) {
   keccak_lc_row!(src, dst, d, 15, (4, 27, 4), (5, 36, 0), (11, 10, 1), (17, 15, 2), (23, 56, 3) => |b0, b1, b2, b3, b4| [b0 ^ (b1 & b2), b1 ^ (b2 | b3), b2 ^ ((!b3) | b4), !(b3 ^ (b4 & b0)), b4 ^ (b0 | b1)]);
   keccak_lc_row!(src, dst, d, 20, (2, 62, 2), (8, 55, 3), (14, 39, 4), (15, 41, 0), (21, 2, 1) => |b0, b1, b2, b3, b4| [b0 ^ ((!b1) & b2), b1 ^ (!(b2 | b3)), b2 ^ (b3 & b4), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]);
 }
-
 #[inline(never)]
 fn keccak_f1600(st: &mut [u64; 25]) {
   let toggle = |s: &mut [u64; 25]| [1, 2, 8, 12, 17, 20].into_iter().for_each(|i| s[i] = !s[i]);
@@ -84,25 +79,14 @@ fn keccak_f1600(st: &mut [u64; 25]) {
   }
   toggle(st);
 }
-
-#[inline]
-fn words_to_le_bytes<const B: usize>(words: &[u64], out: &mut [u8; B]) {
-  for (dst, &w) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-    *dst = w.to_le_bytes();
-  }
-}
-
 struct Shake256 {
   st: [u64; 25],
   pos: usize,
 }
-
 impl Shake256 {
-  #[inline]
   fn new() -> Self {
     Self { st: [0u64; 25], pos: 0 }
   }
-  #[inline]
   fn from_tr_words(tr: &[u64; 8]) -> Self {
     let mut st = [0u64; 25];
     st[..8].copy_from_slice(tr);
@@ -120,14 +104,11 @@ impl Shake256 {
       let (head, tail) = data.split_at(need);
       xor_partial(&mut self.st, self.pos, head);
       keccak_f1600(&mut self.st);
-      self.pos = 0;
-      data = tail;
+      (self.pos, data) = (0, tail);
     }
     let (blocks, rem) = data.as_chunks::<SHAKE256_RATE>();
     for block in blocks {
-      for (slot, word) in self.st[..17].iter_mut().zip(block.as_chunks::<8>().0) {
-        *slot ^= u64::from_le_bytes(*word);
-      }
+      self.st[..17].iter_mut().zip(block.as_chunks::<8>().0).for_each(|(s, w)| *s ^= u64::from_le_bytes(*w));
       keccak_f1600(&mut self.st);
     }
     if !rem.is_empty() {
@@ -139,27 +120,22 @@ impl Shake256 {
   fn finalize_xof(&mut self) {
     self.st[self.pos >> 3] ^= 0x1Fu64 << ((self.pos & 7) << 3);
     self.st[16] ^= 0x8000_0000_0000_0000;
-    keccak_f1600(&mut self.st);
     self.pos = 0;
+    keccak_f1600(&mut self.st);
   }
 }
-
 #[inline]
 fn xor_partial(st: &mut [u64; 25], mut pos: usize, mut data: &[u8]) {
   let mis = pos & 7;
   if mis != 0 {
-    let take = (8 - mis).min(data.len());
-    let mut tmp = [0u8; 8];
+    let (take, mut tmp) = ((8 - mis).min(data.len()), [0u8; 8]);
     tmp[mis..mis + take].copy_from_slice(&data[..take]);
     st[pos >> 3] ^= u64::from_le_bytes(tmp);
-    pos += take;
-    data = &data[take..];
+    (pos, data) = (pos + take, &data[take..]);
   }
-  let (words, rem) = data.as_chunks::<8>();
-  let mut widx = pos >> 3;
+  let ((words, rem), mut widx) = (data.as_chunks::<8>(), pos >> 3);
   for word in words {
-    st[widx] ^= u64::from_le_bytes(*word);
-    widx += 1;
+    (st[widx], widx) = (st[widx] ^ u64::from_le_bytes(*word), widx + 1);
   }
   if !rem.is_empty() {
     let mut tmp = [0u8; 8];
@@ -167,22 +143,15 @@ fn xor_partial(st: &mut [u64; 25], mut pos: usize, mut data: &[u8]) {
     st[widx] ^= u64::from_le_bytes(tmp);
   }
 }
-
 #[inline(always)]
 const fn mont_reduce(a: i64) -> i32 {
   let t = (a as i32).wrapping_mul(QINV);
   ((a - (t as i64).wrapping_mul(Q_I64)) >> 32) as i32
 }
-
-#[inline]
 const fn to_centered_mont(x: i32) -> i32 {
-  let mut m = (((x as i128) << 32).rem_euclid(Q as i128)) as i32;
-  if m > Q / 2 {
-    m -= Q;
-  }
-  m
+  let m = (((x as i128) << 32).rem_euclid(Q as i128)) as i32;
+  if m > Q / 2 { m - Q } else { m }
 }
-
 #[inline(always)]
 fn ntt_layer<const LEN: usize, const DOUBLE: usize>(a: &mut [i32; 256], m: &mut usize) {
   for chunk in a.as_chunks_mut::<DOUBLE>().0 {
@@ -196,7 +165,6 @@ fn ntt_layer<const LEN: usize, const DOUBLE: usize>(a: &mut [i32; 256], m: &mut 
     }
   }
 }
-
 fn ntt_inplace(a: &mut [i32; 256]) {
   let mut m = 0usize;
   ntt_layer::<128, 256>(a, &mut m);
@@ -208,7 +176,6 @@ fn ntt_inplace(a: &mut [i32; 256]) {
   ntt_layer::<2, 4>(a, &mut m);
   ntt_layer::<1, 2>(a, &mut m);
 }
-
 #[inline(always)]
 fn inv_ntt_layer<const LEN: usize, const DOUBLE: usize>(a: &mut [i32; 256], m: &mut usize) {
   for chunk in a.as_chunks_mut::<DOUBLE>().0 {
@@ -222,7 +189,6 @@ fn inv_ntt_layer<const LEN: usize, const DOUBLE: usize>(a: &mut [i32; 256], m: &
     }
   }
 }
-
 fn inv_ntt_inplace(a: &mut [i32; 256]) {
   let mut m = 256usize;
   inv_ntt_layer::<1, 2>(a, &mut m);
@@ -239,23 +205,18 @@ fn inv_ntt_inplace(a: &mut [i32; 256]) {
     *y = mont_reduce(F_ZETA1_MONT * i64::from(xv - yv));
   }
 }
-
 fn expand_a_poly_mont(rho: &[u8; 32], s: u8, r: u8) -> [i32; 256] {
   let mut st = [0u64; 25];
-  for (slot, word) in st[..4].iter_mut().zip(rho.as_chunks::<8>().0) {
-    *slot = u64::from_le_bytes(*word);
-  }
-  st[4] = u64::from(s) | (u64::from(r) << 8) | (0x1Fu64 << 16);
-  st[20] ^= 0x8000_0000_0000_0000;
+  st[..4].iter_mut().zip(rho.as_chunks::<8>().0).for_each(|(slot, w)| *slot = u64::from_le_bytes(*w));
+  (st[4], st[20]) = (u64::from(s) | (u64::from(r) << 8) | (0x1Fu64 << 16), 0x8000_0000_0000_0000);
   let (mut out, mut j, mut block) = ([0i32; 256], 0usize, [0u8; SHAKE128_RATE]);
   while j < 256 {
     keccak_f1600(&mut st);
-    words_to_le_bytes(&st[..21], &mut block);
+    block.as_chunks_mut::<8>().0.iter_mut().zip(&st[..21]).for_each(|(dst, &w)| *dst = w.to_le_bytes());
     for &[b0, b1, b2] in block.as_chunks::<3>().0 {
       let z = (i32::from(b2 & 0x7F) << 16) | (i32::from(b1) << 8) | i32::from(b0);
       if z < Q {
-        out[j] = to_centered_mont(z);
-        j += 1;
+        (out[j], j) = (to_centered_mont(z), j + 1);
         if j == 256 {
           break;
         }
@@ -264,7 +225,6 @@ fn expand_a_poly_mont(rho: &[u8; 32], s: u8, r: u8) -> [i32; 256] {
   }
   out
 }
-
 fn sample_in_ball(c_tilde: &[u8]) -> [i32; 256] {
   let mut xof = Shake256::new();
   xof.absorb(c_tilde);
@@ -282,13 +242,10 @@ fn sample_in_ball(c_tilde: &[u8]) -> [i32; 256] {
         break b;
       }
     };
-    c[i] = c[j];
-    c[j] = 1 - 2 * ((signs & 1) as i32);
-    signs >>= 1;
+    (c[i], c[j], signs) = (c[j], 1 - 2 * ((signs & 1) as i32), signs >> 1);
   }
   c
 }
-
 #[inline]
 fn validate_hints(y: &[u8]) -> Option<[usize; K]> {
   let (mut ends, mut prev) = ([0usize; K], 0usize);
@@ -302,7 +259,6 @@ fn validate_hints(y: &[u8]) -> Option<[usize; K]> {
   }
   y.get(prev..OMEGA)?.iter().all(|&b| b == 0).then_some(ends)
 }
-
 #[inline]
 fn unpack_z_and_check_norm(z_bytes: &[u8]) -> Option<[[i32; 256]; L]> {
   const MAX_RANGE: u32 = (2 * GAMMA1 - 2 * BETA - 1) as u32;
@@ -317,25 +273,19 @@ fn unpack_z_and_check_norm(z_bytes: &[u8]) -> Option<[[i32; 256]; L]> {
   }
   (bad == 0).then_some(z)
 }
-
 pub(crate) struct ExpandedVerifyKey {
   tr_words: [u64; 8],
   a_hat_mont: [[[i32; 256]; L]; K],
   t1_d2_hat_mont: [[i32; 256]; K],
 }
-
 impl ExpandedVerifyKey {
   pub(crate) fn from_pk_bytes(pk: &[u8; ML_DSA_65_PUBLIC_KEY_LEN]) -> Self {
     let mut tr_xof = Shake256::new();
     tr_xof.absorb(pk);
     tr_xof.finalize_xof();
-    let mut tr_words = [0u64; 8];
-    tr_words.copy_from_slice(&tr_xof.st[..8]);
-
-    let mut rho = [0u8; 32];
-    rho.copy_from_slice(&pk[..32]);
+    let tr_words: [u64; 8] = core::array::from_fn(|i| tr_xof.st[i]);
+    let rho: [u8; 32] = core::array::from_fn(|i| pk[i]);
     let a_hat_mont = core::array::from_fn(|r| core::array::from_fn(|s| expand_a_poly_mont(&rho, s as u8, r as u8)));
-
     let mut t1_d2_hat_mont = [[0i32; 256]; K];
     for (poly, chunk) in t1_d2_hat_mont.iter_mut().zip(pk[32..].as_chunks::<320>().0) {
       for (quad, &[b0, b1, b2, b3, b4]) in poly.as_chunks_mut::<4>().0.iter_mut().zip(chunk.as_chunks::<5>().0) {
@@ -344,35 +294,25 @@ impl ExpandedVerifyKey {
       }
       ntt_inplace(poly);
       for coeff in poly.iter_mut() {
-        let mut m = (((i128::from(*coeff)) << (D + 32)).rem_euclid(Q as i128)) as i32;
-        if m > Q / 2 {
-          m -= Q;
-        }
-        *coeff = m;
+        let m = (((i128::from(*coeff)) << (D + 32)).rem_euclid(Q as i128)) as i32;
+        *coeff = if m > Q / 2 { m - Q } else { m };
       }
     }
     Self { tr_words, a_hat_mont, t1_d2_hat_mont }
   }
-
   pub(crate) fn verify(&self, msg: &[u8], sig: &[u8; ML_DSA_65_SIGNATURE_LEN], ctx: &[u8]) -> bool {
     if ctx.len() > 255 {
       return false;
     }
     let hint_raw = &sig[C_TILDE_LEN + L * Z_POLY_BYTES..];
-    let (Some(hint_ends), Some(mut z_hat)) = (validate_hints(hint_raw), unpack_z_and_check_norm(&sig[C_TILDE_LEN..C_TILDE_LEN + L * Z_POLY_BYTES])) else {
-      return false;
-    };
+    let (Some(hint_ends), Some(mut z_hat)) = (validate_hints(hint_raw), unpack_z_and_check_norm(&sig[C_TILDE_LEN..C_TILDE_LEN + L * Z_POLY_BYTES])) else { return false };
     z_hat.iter_mut().for_each(ntt_inplace);
     let c_tilde = &sig[..C_TILDE_LEN];
     let mut c_hat = sample_in_ball(c_tilde);
     ntt_inplace(&mut c_hat);
-
     let mut mu_xof = Shake256::from_tr_words(&self.tr_words);
-    mu_xof.absorb(&[0u8, ctx.len() as u8]);
-    mu_xof.absorb(ctx);
-    mu_xof.absorb(msg);
+    [&[0u8, ctx.len() as u8][..], ctx, msg].into_iter().for_each(|s| mu_xof.absorb(s));
     mu_xof.finalize_xof();
-
     let mut c_xof = Shake256::from_tr_words(&core::array::from_fn(|i| mu_xof.st[i]));
     let (mut w, mut w1, mut w1_tilde, mut hint_start) = ([0i32; 256], [0u8; 256], [0u8; W1_LEN], 0usize);
     for k in 0..K {
@@ -389,23 +329,17 @@ impl ExpandedVerifyKey {
       inv_ntt_inplace(&mut w);
       for n in 0..256 {
         let rp = w[n] + ((w[n] >> 31) & Q);
-        w[n] = rp;
-        w1[n] = (((((rp + 127) >> 7) * 1025 + (1 << 21)) >> 22) & 15) as u8;
+        (w[n], w1[n]) = (rp, (((((rp + 127) >> 7) * 1025 + (1 << 21)) >> 22) & 15) as u8);
       }
       let hint_end = hint_ends[k];
       for &h_idx in &hint_raw[hint_start..hint_end] {
-        let idx = usize::from(h_idx);
-        let r1 = i32::from(w1[idx]);
+        let (idx, r1) = (usize::from(h_idx), i32::from(w1[usize::from(h_idx)]));
         let mut r0 = w[idx] - r1 * (2 * GAMMA2);
-        if r0 > (Q - 1) / 2 {
-          r0 -= Q;
-        }
+        r0 -= if r0 > (Q - 1) / 2 { Q } else { 0 };
         w1[idx] = if r0 > 0 { ((r1 + 1) & 15) as u8 } else { ((r1 - 1) & 15) as u8 };
       }
       hint_start = hint_end;
-      for (dst, &[lo, hi]) in w1_tilde[k * W1_POLY_BYTES..(k + 1) * W1_POLY_BYTES].iter_mut().zip(w1.as_chunks::<2>().0) {
-        *dst = lo | (hi << 4);
-      }
+      w1_tilde[k * W1_POLY_BYTES..(k + 1) * W1_POLY_BYTES].iter_mut().zip(w1.as_chunks::<2>().0).for_each(|(dst, &[lo, hi])| *dst = lo | (hi << 4));
     }
     c_xof.absorb(&w1_tilde);
     c_xof.finalize_xof();

@@ -10,9 +10,7 @@
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
-
 extern crate alloc;
-
 macro_rules! impl_display_error {
   ($ty:ty, |$s:ident, $f:ident| $body:expr) => {
     impl core::fmt::Display for $ty {
@@ -24,7 +22,6 @@ macro_rules! impl_display_error {
     impl core::error::Error for $ty {}
   };
 }
-
 pub mod ascii;
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 mod checkpoint;
@@ -56,10 +53,9 @@ mod trust_store;
 pub mod wire;
 #[cfg(feature = "c2sp")]
 pub mod witness;
-
 pub use codec::{
-  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthState, DepthWrap, PostcardCodec, PostcardDecodeError, StackOrVecBuf, StackOrVecFlavor, VarintError, WireCursor, WireCursorError,
-  decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_borrowed_with_limits, decode_postcard_bounded, decode_postcard_prefix_with_limits, decode_postcard_with_limits,
+  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthState, DepthWrap, HEX_NIBBLE_LUT, PostcardCodec, PostcardDecodeError, StackOrVecBuf, StackOrVecFlavor, VarintError, WireCursor,
+  WireCursorError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_borrowed_with_limits, decode_postcard_bounded, decode_postcard_prefix_with_limits, decode_postcard_with_limits,
   encode_hex_lower, encode_postcard, encode_postcard_bounded, encode_postcard_into_bounded, hex_nibble, postcard_varint_len, read_varint_u64, varint_u64_len, with_encoded_postcard_bounded,
   write_len_prefixed_bytes, write_varint_u64,
 };
@@ -72,8 +68,8 @@ pub use fxhash::{FxHashMap, FxHashSet};
 #[cfg(feature = "hash")]
 pub use hash::{BLAKE3_HASH_LEN, Blake3Hash, Blake3HashFlavor, Blake3Hasher, blake3_hash, constant_time_eq_32};
 pub use http::{
-  is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, validate_authority_and_host,
-  validate_http_headers,
+  HTTP_FIELD_VAL_LUT, is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token,
+  validate_authority_and_host, validate_http_headers,
 };
 pub use inline_map::{HeapTable, InlineMap};
 #[cfg(feature = "ledger")]
@@ -86,7 +82,6 @@ pub use pqc::*;
 #[cfg(feature = "ledger")]
 pub use tile::*;
 pub use wire::{DEFAULT_MAX_ENVELOPE_BYTES, DirEntry, EntryType, HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, Stats};
-
 #[cfg(feature = "std")]
 pub fn sidecar_path_for(path: &std::path::Path, ext: &str) -> std::path::PathBuf {
   let mut os = path.as_os_str().to_os_string();

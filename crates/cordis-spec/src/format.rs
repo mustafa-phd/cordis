@@ -15,14 +15,15 @@ pub(super) fn check_format(format: StringFormat, s: &str) -> bool {
     StringFormat::Hostname => is_hostname(b),
   }
 }
-fn dec2(a: u8, b: u8) -> Option<u8> {
-  (a.is_ascii_digit() && b.is_ascii_digit()).then(|| (a - b'0') * 10 + (b - b'0'))
+fn dec2(b: &[u8], i: usize) -> Option<u8> {
+  let (x, y) = (*b.get(i)?, *b.get(i + 1)?);
+  (x.is_ascii_digit() && y.is_ascii_digit()).then(|| (x - b'0') * 10 + (y - b'0'))
 }
 fn is_date_prefix(b: &[u8]) -> bool {
   if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
     return false;
   }
-  let (Some(y1), Some(y2), Some(m), Some(d)) = (dec2(b[0], b[1]), dec2(b[2], b[3]), dec2(b[5], b[6]), dec2(b[8], b[9])) else { return false };
+  let (Some(y1), Some(y2), Some(m), Some(d)) = (dec2(b, 0), dec2(b, 2), dec2(b, 5), dec2(b, 8)) else { return false };
   let y = u16::from(y1) * 100 + u16::from(y2);
   let max_d = match m {
     1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -36,8 +37,7 @@ fn is_date_time(b: &[u8]) -> bool {
   if b.len() < 20 || !is_date_prefix(b) || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
     return false;
   }
-  let (Some(h), Some(min), Some(sec)) = (dec2(b[11], b[12]), dec2(b[14], b[15]), dec2(b[17], b[18])) else { return false };
-  if h > 23 || min > 59 || sec > 60 {
+  if dec2(b, 11).is_none_or(|h| h > 23) || dec2(b, 14).is_none_or(|m| m > 59) || dec2(b, 17).is_none_or(|s| s > 60) {
     return false;
   }
   let mut i = 19;
@@ -50,7 +50,7 @@ fn is_date_time(b: &[u8]) -> bool {
   }
   match b.get(i..) {
     Some([b'Z' | b'z']) => true,
-    Some([b'+' | b'-', h1, h2, b':', m1, m2]) => dec2(*h1, *h2).is_some_and(|x| x <= 23) && dec2(*m1, *m2).is_some_and(|x| x <= 59),
+    Some(tz @ [b'+' | b'-', _, _, b':', _, _]) => dec2(tz, 1).is_some_and(|x| x <= 23) && dec2(tz, 4).is_some_and(|x| x <= 59),
     _ => false,
   }
 }
@@ -67,9 +67,7 @@ fn is_email(b: &[u8]) -> bool {
     && l[0] != b'.'
     && l[l.len() - 1] != b'.'
     && !l.windows(2).any(|w| w == b"..")
-    && l
-      .iter()
-      .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'/' | b'=' | b'?' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~' | b'.'))
+    && l.iter().all(|&c| c.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.".contains(&c))
     && d.contains(&b'.')
     && is_hostname(d)
 }
@@ -84,8 +82,7 @@ fn is_uri(b: &[u8]) -> bool {
       if c == b'%' {
         rest.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && rest.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
       } else {
-        c.is_ascii_alphanumeric()
-          || matches!(c, b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'@' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
+        c.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&c)
       }
     })
 }

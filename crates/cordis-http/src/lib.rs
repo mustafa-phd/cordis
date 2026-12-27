@@ -21,54 +21,69 @@ macro_rules! bail_if {
   };
 }
 macro_rules! option_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })* }; }
-pub(crate) use option_setters;
+macro_rules! value_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = v; self })* }; }
+pub(crate) use {option_setters, value_setters};
+
+#[inline]
+pub(crate) fn trim_ascii_fast(v: &str) -> &str {
+  let b = v.as_bytes();
+  if !b.is_empty() && b[0].is_ascii() && b[b.len() - 1].is_ascii() { v.trim_ascii() } else { v.trim() }
+}
+
+#[inline]
+pub(crate) fn parse_ascii_u64(b: &[u8]) -> Option<u64> {
+  bail_if!(b.is_empty() || b[0].wrapping_sub(b'0') > 9, None);
+  b.iter().try_fold(0u64, |acc, &c| {
+    let d = c.wrapping_sub(b'0');
+    (d <= 9).then(|| acc.checked_mul(10)?.checked_add(u64::from(d))).flatten()
+  })
+}
 
 macro_rules! impl_key_lookup {
-  ($trait:ident, $method:ident, $owned:ty, $ref:ty) => {
-    trait $trait {
-      fn $method(&self) -> $ref;
+  ($t:ident, $m:ident, $o:ty, $r:ty) => {
+    trait $t {
+      fn $m(&self) -> $r;
     }
-    impl $trait for $owned {
-      fn $method(&self) -> $ref {
+    impl $t for $o {
+      fn $m(&self) -> $r {
         self.as_ref()
       }
     }
-    impl $trait for $ref {
-      fn $method(&self) -> $ref {
+    impl $t for $r {
+      fn $m(&self) -> $r {
         *self
       }
     }
-    impl<'a> std::borrow::Borrow<dyn $trait + 'a> for $owned {
-      fn borrow(&self) -> &(dyn $trait + 'a) {
+    impl<'a> std::borrow::Borrow<dyn $t + 'a> for $o {
+      fn borrow(&self) -> &(dyn $t + 'a) {
         self
       }
     }
-    impl PartialEq for dyn $trait + '_ {
-      fn eq(&self, other: &Self) -> bool {
-        self.$method() == other.$method()
+    impl PartialEq for dyn $t + '_ {
+      fn eq(&self, o: &Self) -> bool {
+        self.$m() == o.$m()
       }
     }
-    impl Eq for dyn $trait + '_ {}
-    impl std::hash::Hash for dyn $trait + '_ {
+    impl Eq for dyn $t + '_ {}
+    impl std::hash::Hash for dyn $t + '_ {
       fn hash<H: std::hash::Hasher>(&self, s: &mut H) {
-        std::hash::Hash::hash(&self.$method(), s);
+        std::hash::Hash::hash(&self.$m(), s);
       }
     }
-    impl PartialEq for $owned {
-      fn eq(&self, other: &Self) -> bool {
-        (self as &dyn $trait) == (other as &dyn $trait)
+    impl PartialEq for $o {
+      fn eq(&self, o: &Self) -> bool {
+        (self as &dyn $t) == (o as &dyn $t)
       }
     }
-    impl Eq for $owned {}
-    impl std::hash::Hash for $owned {
+    impl Eq for $o {}
+    impl std::hash::Hash for $o {
       fn hash<H: std::hash::Hasher>(&self, s: &mut H) {
-        std::hash::Hash::hash(self as &dyn $trait, s);
+        std::hash::Hash::hash(self as &dyn $t, s);
       }
     }
   };
 }
 pub(crate) use impl_key_lookup;
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AsciiStr<'a>(pub(crate) &'a str);
 impl PartialEq for AsciiStr<'_> {
@@ -82,7 +97,6 @@ impl std::hash::Hash for AsciiStr<'_> {
     hash_ascii_lower(self.0, state);
   }
 }
-
 pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
   use std::hash::Hash;
   let bytes = s.as_bytes();

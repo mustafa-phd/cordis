@@ -1,17 +1,14 @@
+use crate::body::HttpResponse;
+use crate::error::{ConfigValidationError, HttpError};
+use crate::settings::duration_to_ms;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
-use serde::{Deserialize, Serialize};
-
-use crate::body::HttpResponse;
-use crate::error::{ConfigValidationError, HttpError};
-use crate::settings::duration_to_ms;
-
 const BUDGET_SCALE: u64 = 1000;
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RetryBudgetConfig {
   pub ttl_ms: u64,
@@ -24,30 +21,14 @@ impl Default for RetryBudgetConfig {
   }
 }
 impl RetryBudgetConfig {
+  crate::value_setters!(ttl_ms: u64, min_retries_per_sec: u32, retry_ratio: f64);
   pub fn new() -> Self {
     Self::default()
   }
-
-  pub fn ttl_ms(mut self, ms: u64) -> Self {
-    self.ttl_ms = ms;
-    self
-  }
-
   pub fn ttl(self, d: Duration) -> Self {
     self.ttl_ms(duration_to_ms(d))
   }
-
-  pub fn min_retries_per_sec(mut self, v: u32) -> Self {
-    self.min_retries_per_sec = v;
-    self
-  }
-
-  pub fn retry_ratio(mut self, r: f64) -> Self {
-    self.retry_ratio = r;
-    self
-  }
 }
-
 pub(crate) struct RetryBudget {
   config: RetryBudgetConfig,
   deposit_tokens: u64,
@@ -73,12 +54,13 @@ impl RetryBudget {
       window_start: std::time::Instant::now(),
     }
   }
-
-  #[inline]
   pub(crate) fn config(&self) -> RetryBudgetConfig {
     self.config
   }
-
+  pub(crate) fn deposit(&mut self) {
+    let _ = self.advance();
+    self.cur_deposits = self.cur_deposits.saturating_add(self.deposit_tokens);
+  }
   fn advance(&mut self) -> u64 {
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
@@ -98,12 +80,6 @@ impl RetryBudget {
     #[cfg(not(any(not(target_arch = "wasm32"), target_os = "wasi")))]
     0
   }
-
-  pub(crate) fn deposit(&mut self) {
-    let _ = self.advance();
-    self.cur_deposits = self.cur_deposits.saturating_add(self.deposit_tokens);
-  }
-
   pub(crate) fn withdraw(&mut self) -> bool {
     let ttl_ms = self.config.ttl_ms.max(1);
     let rem_weight = u128::from(ttl_ms.saturating_sub(self.advance()));
@@ -115,24 +91,19 @@ impl RetryBudget {
     allowed
   }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryDecision {
   Retry,
   NoRetry,
   Default,
 }
-
 type RetryClassifierFn = dyn Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync;
-
 #[derive(Clone)]
 pub struct RetryClassifier(Arc<RetryClassifierFn>);
 impl RetryClassifier {
-  pub fn new<F: Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync + 'static>(f: F) -> Self {
+  pub fn new(f: impl Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync + 'static) -> Self {
     Self(Arc::new(f))
   }
-
-  #[inline]
   pub fn classify(&self, res: &Result<HttpResponse, HttpError>) -> RetryDecision {
     (self.0)(res)
   }
@@ -167,30 +138,24 @@ impl RetryConfig {
   pub fn new() -> Self {
     Self::default()
   }
-
   pub fn delay_duration(self, d: Duration) -> Self {
     self.delay(duration_to_ms(d))
   }
-
   pub fn max_delay_duration(self, d: Duration) -> Self {
     self.max_delay(duration_to_ms(d))
   }
-
   pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self {
     self.methods = Some(v.into_iter().map(Into::into).collect());
     self
   }
-
   pub fn status_codes(mut self, v: impl IntoIterator<Item = u16>) -> Self {
     self.status_codes = Some(v.into_iter().collect());
     self
   }
-
-  pub fn classify<F: Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync + 'static>(mut self, f: F) -> Self {
+  pub fn classify(mut self, f: impl Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync + 'static) -> Self {
     self.classifier = Some(RetryClassifier::new(f));
     self
   }
-
   pub fn merge(&self, ov: &Self) -> Self {
     Self {
       max_retries: ov.max_retries.or(self.max_retries),
@@ -234,6 +199,7 @@ const DEFAULT_STATUS_BITS: [u64; 10] = {
   }
   bits
 };
+
 #[inline]
 fn known_method_bit(m: &str) -> Option<u8> {
   match m.len() {
@@ -250,36 +216,34 @@ fn known_method_bit(m: &str) -> Option<u8> {
 }
 
 pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
-  let (methods, method_mask, has_custom_methods) = match cfg.methods.as_ref() {
-    None => (DEFAULT_RETRY_METHODS.clone(), DEFAULT_METHOD_MASK, false),
-    Some(m) => {
-      let (mut set, mut mask, mut custom) = (HashSet::with_capacity(m.len()), 0u8, false);
-      for s in m {
+  let (methods, method_mask, has_custom_methods) = cfg.methods.as_ref().map_or_else(
+    || (DEFAULT_RETRY_METHODS.clone(), DEFAULT_METHOD_MASK, false),
+    |m| {
+      m.iter().fold((HashSet::with_capacity(m.len()), 0u8, false), |(mut set, mut mask, mut custom), s| {
         if let Some(bit) = known_method_bit(s) {
           mask |= 1u8 << bit;
         } else {
           custom = true;
         }
         set.insert(if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase() } else { s.clone() });
-      }
-      (set, mask, custom)
-    }
-  };
-  let (status_codes, status_bits, has_high_status) = match cfg.status_codes.as_ref() {
-    None => (DEFAULT_RETRY_STATUSES.clone(), DEFAULT_STATUS_BITS, false),
-    Some(s) => {
-      let (mut set, mut bits, mut high) = (HashSet::with_capacity(s.len()), [0u64; 10], false);
-      for &code in s {
+        (set, mask, custom)
+      })
+    },
+  );
+  let (status_codes, status_bits, has_high_status) = cfg.status_codes.as_ref().map_or_else(
+    || (DEFAULT_RETRY_STATUSES.clone(), DEFAULT_STATUS_BITS, false),
+    |s| {
+      s.iter().fold((HashSet::with_capacity(s.len()), [0u64; 10], false), |(mut set, mut bits, mut high), &code| {
         if code < 640 {
           bits[(code >> 6) as usize] |= 1u64 << (code & 63);
         } else {
           high = true;
         }
         set.insert(code);
-      }
-      (set, bits, high)
-    }
-  };
+        (set, bits, high)
+      })
+    },
+  );
   ResolvedRetryPolicy {
     max_retries: cfg.max_retries.unwrap_or(0),
     delay: Duration::from_millis(cfg.delay.unwrap_or(500)),
@@ -315,76 +279,50 @@ impl ResolvedRetryPolicy {
     }
     self.methods.iter().any(|a| a.eq_ignore_ascii_case(m))
   }
-
   #[inline]
   pub fn allows_status(&self, s: u16) -> bool {
     if s < 640 { (self.status_bits[(s >> 6) as usize] & (1u64 << (s & 63))) != 0 } else { self.has_high_status && self.status_codes.contains(&s) }
   }
-
   #[inline]
   pub fn should_retry(&self, res: &Result<HttpResponse, HttpError>) -> bool {
-    if let Some(c) = &self.classifier {
-      match c.classify(res) {
-        RetryDecision::Retry => return true,
-        RetryDecision::NoRetry => return false,
-        RetryDecision::Default => {}
-      }
-    }
-    match res {
-      Ok(resp) => self.allows_status(resp.status),
-      Err(e) => e.is_retryable(),
+    match self.classifier.as_ref().map(|c| c.classify(res)) {
+      Some(RetryDecision::Retry) => true,
+      Some(RetryDecision::NoRetry) => false,
+      _ => match res {
+        Ok(resp) => self.allows_status(resp.status),
+        Err(e) => e.is_retryable(),
+      },
     }
   }
-}
-#[inline]
-fn parse_retry_after_seconds_trimmed(b: &[u8]) -> Option<Duration> {
-  bail_if!(b.is_empty() || b[0].wrapping_sub(b'0') > 9, None);
-  b.iter()
-    .try_fold(0u64, |acc, &c| {
-      let d = c.wrapping_sub(b'0');
-      (d <= 9).then(|| acc.checked_mul(10)?.checked_add(u64::from(d))).flatten()
-    })
-    .map(Duration::from_secs)
-}
-
-#[inline]
-fn trim_ascii_slice(v: &str) -> &str {
-  let b = v.as_bytes();
-  if !b.is_empty() && b[0].is_ascii() && b[b.len() - 1].is_ascii() { v.trim_ascii() } else { v.trim() }
 }
 
 #[inline]
 pub fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> {
-  let trimmed = trim_ascii_slice(value);
+  let trimmed = crate::trim_ascii_fast(value);
   bail_if!(trimmed.is_empty(), None);
-  if let Some(secs) = parse_retry_after_seconds_trimmed(trimmed.as_bytes()) {
-    return Some(secs);
-  }
-  let dt = httpdate::parse_http_date(trimmed).ok()?;
-  Some(dt.duration_since(now).unwrap_or(Duration::ZERO))
+  crate::parse_ascii_u64(trimmed.as_bytes()).map(Duration::from_secs).or_else(|| Some(httpdate::parse_http_date(trimmed).ok()?.duration_since(now).unwrap_or(Duration::ZERO)))
 }
-
 #[inline]
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
   #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-  {
-    parse_retry_after_at(value, SystemTime::now())
-  }
+  return parse_retry_after_at(value, SystemTime::now());
   #[cfg(not(any(not(target_arch = "wasm32"), target_os = "wasi")))]
-  {
-    parse_retry_after_seconds_trimmed(trim_ascii_slice(value).as_bytes())
-  }
+  crate::parse_ascii_u64(crate::trim_ascii_fast(value).as_bytes()).map(Duration::from_secs)
+}
+#[inline]
+fn raw_pow2_ms(p: &ResolvedRetryPolicy, attempt: u32) -> u128 {
+  p.delay.as_millis().saturating_mul(1u128 << attempt.min(30)).min(p.max_delay.as_millis()).min(u128::from(u64::MAX))
 }
 
 #[inline]
 pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration {
-  let exp = attempt.min(30);
+  let factor = if p.jitter { 0.5 + 0.5 * rand.clamp(0.0, 1.0) } else { 1.0 };
   if p.backoff_factor == 2.0 {
-    let raw_ms = p.delay.as_millis().saturating_mul(1u128 << exp).min(p.max_delay.as_millis()).min(u128::from(u64::MAX)) as u64;
-    return Duration::from_millis(if p.jitter { ((raw_ms as f64) * (0.5 + 0.5 * rand.clamp(0.0, 1.0))) as u64 } else { raw_ms });
+    let raw_ms = raw_pow2_ms(p, attempt) as u64;
+    return Duration::from_millis(if p.jitter { ((raw_ms as f64) * factor) as u64 } else { raw_ms });
   }
-  let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(exp as i32)).min(p.max_delay.as_millis() as f64);
-  Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64)
+  let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64);
+  Duration::from_millis((raw * factor).max(0.0) as u64)
 }
 
 #[inline]
@@ -393,10 +331,9 @@ pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration 
   if !p.jitter {
     compute_backoff_delay_with_random(p, attempt, 0.0)
   } else if p.backoff_factor == 2.0 {
-    let raw_ms = p.delay.as_millis().saturating_mul(1u128 << attempt.min(30)).min(p.max_delay.as_millis()).min(u128::from(u64::MAX));
+    let raw_ms = raw_pow2_ms(p, attempt);
     let half = raw_ms >> 1;
-    let jitter_part = (raw_ms.saturating_sub(half) * u128::from(next_jitter_u64() >> 32)) >> 32;
-    Duration::from_millis((half + jitter_part) as u64)
+    Duration::from_millis((half + ((raw_ms.saturating_sub(half) * u128::from(next_jitter_u64() >> 32)) >> 32)) as u64)
   } else {
     compute_backoff_delay_with_random(p, attempt, (next_jitter_u64() >> 11) as f64 * INV_2_53)
   }

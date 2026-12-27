@@ -6,7 +6,6 @@ macro_rules! on_request {
     $ctx.on_cascade_async::<crate::ServerRequestEvent, _>($f, Default::default())
   };
 }
-
 #[cfg(feature = "acl")]
 pub mod acl;
 #[cfg(feature = "cors")]

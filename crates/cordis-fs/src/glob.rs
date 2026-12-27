@@ -125,6 +125,7 @@ pub struct GlobMatcher {
   ext_bloom: u64,
   any_depth_dirs: Option<FastHashSet<String>>,
   any_depth_dir_len_mask: u64,
+  any_depth_dir_bloom: u64,
   patterns: Vec<GlobPattern>,
   prune_prefixes: Vec<String>,
   prune_disabled: bool,
@@ -176,23 +177,18 @@ impl GlobMatcher {
   }
   #[inline(always)]
   fn matches_any_depth_dir(&self, n: &str) -> bool {
-    if self.any_depth_dir_len_mask == 0 {
-      return false;
-    }
     let Some(ref dirs) = self.any_depth_dirs else { return false };
-    let nb = n.as_bytes();
-    let mut seg_start = 0usize;
+    let (nb, mut start) = (n.as_bytes(), 0usize);
+    let check = |s: &str| (self.any_depth_dir_len_mask & (1u64 << s.len().min(63))) != 0 && (self.any_depth_dir_bloom & bloom_bit(s)) != 0 && dirs.contains(s);
     for (i, &b) in nb.iter().enumerate() {
       if b == b'/' {
-        let seg_len = i - seg_start;
-        if seg_len > 0 && (self.any_depth_dir_len_mask & (1u64 << seg_len.min(63))) != 0 && dirs.contains(&n[seg_start..i]) {
+        if i > start && check(&n[start..i]) {
           return true;
         }
-        seg_start = i + 1;
+        start = i + 1;
       }
     }
-    let seg_len = nb.len() - seg_start;
-    seg_len > 0 && (self.any_depth_dir_len_mask & (1u64 << seg_len.min(63))) != 0 && dirs.contains(&n[seg_start..])
+    nb.len() > start && check(&n[start..])
   }
   #[inline(always)]
   fn has_ext(&self, ext: &str) -> bool {
@@ -232,28 +228,26 @@ impl GlobMatcher {
     if n.is_empty() {
       return false;
     }
-    if self.literals.as_ref().is_some_and(|l| l.contains(n)) || (is_dir && self.dir_literals.as_ref().is_some_and(|d| d.contains(n))) {
-      return true;
-    }
-    if (self.ext_len_mask != 0 && self.matches_ext(n)) || self.matches_any_depth_dir(n) {
-      return true;
-    }
-    if self.patterns.iter().any(|pat| pat.is_match(n)) {
+    if self.literals.as_ref().is_some_and(|l| l.contains(n))
+      || (is_dir && self.dir_literals.as_ref().is_some_and(|d| d.contains(n)))
+      || (self.ext_len_mask != 0 && self.matches_ext(n))
+      || self.matches_any_depth_dir(n)
+      || self.patterns.iter().any(|pat| pat.is_match(n))
+    {
       return true;
     }
     is_dir && self.has_trail_patterns && {
       let mut buf = [0u8; 512];
-      if n.len() < buf.len() {
+      let owned;
+      let ws = if n.len() < buf.len() {
         buf[..n.len()].copy_from_slice(n.as_bytes());
         buf[n.len()] = b'/';
-        let ws = std::str::from_utf8(&buf[..n.len() + 1]).unwrap_or(n);
-        self.patterns.iter().any(|pat| pat.trail && pat.is_match(ws))
+        std::str::from_utf8(&buf[..n.len() + 1]).unwrap_or(n)
       } else {
-        let mut ws = String::with_capacity(n.len() + 1);
-        ws.push_str(n);
-        ws.push('/');
-        self.patterns.iter().any(|pat| pat.trail && pat.is_match(&ws))
-      }
+        owned = format!("{n}/");
+        &owned
+      };
+      self.patterns.iter().any(|pat| pat.trail && pat.is_match(ws))
     }
   }
   pub(super) fn matches_upward(&self, path: &str) -> bool {
@@ -305,8 +299,7 @@ impl GlobMatcher {
     }
     if let Some(dir) = t.strip_prefix("**/").and_then(|r| r.strip_suffix("/**")).filter(|d| is_plain_segment(d)) {
       self.charge_unbounded(raw)?;
-      self.any_depth_dir_len_mask |= 1u64 << dir.len().min(63);
-      self.any_depth_dirs.get_or_insert_with(FastHashSet::default).insert(dir.to_owned());
+      insert_masked(&mut self.any_depth_dirs, &mut self.any_depth_dir_len_mask, &mut self.any_depth_dir_bloom, dir.to_owned());
       return Ok(());
     }
     let lead_slashes = raw.len() - t.len();

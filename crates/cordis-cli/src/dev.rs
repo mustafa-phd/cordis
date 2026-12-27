@@ -164,13 +164,13 @@ async fn refresh_dev_trust_keys(
   if allow_unsigned_wasm {
     return Ok(Vec::new());
   }
-  crate::macros::blocking(move || crate::builder::collect_build_trust_keys(key.as_deref(), &specs), |e| crate::builder::bctx("load plugin signing public keys task failed", e)).await
+  crate::blocking(move || crate::builder::collect_build_trust_keys(key.as_deref(), &specs), |e| crate::builder::bctx("load plugin signing public keys task failed", e)).await
 }
 async fn refresh_dev_trust_store(
   trust_keys: &[String], key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, specs: Vec<ResolvedPluginBuild>, base_dir: PathBuf, cfg_dir: PathBuf,
 ) -> crate::builder::BuildResult<cordis_integrity::TrustStore> {
   let (extra, trust_keys) = (refresh_dev_trust_keys(false, key, specs).await?, trust_keys.to_vec());
-  let store = crate::macros::blocking(
+  let store = crate::blocking(
     move || crate::runtime::build_runtime_trust_store(&trust_keys, &extra, Some(&base_dir), Some(&cfg_dir)).map_err(crate::builder::bmsg),
     |e| crate::builder::bctx("refresh dev trust store task failed", e),
   )
@@ -257,7 +257,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     let selected = crate::builder::select_plugin_ids(&specs, &opts.plugins, &opts.config.path)?;
     if !opts.config.allow_unsigned_wasm {
       let (specs_check, selected_owned, cfg_check) = (specs.clone(), selected.iter().map(|s| (*s).to_owned()).collect::<HashSet<_>>(), opts.config.clone());
-      crate::macros::blocking(
+      crate::blocking(
         move || crate::builder::check_unselected_signed(&specs_check, &selected_owned.iter().map(String::as_str).collect(), &cfg_check),
         |e| crate::builder::bctx("verify unselected plugin signatures task failed", e),
       )
@@ -266,7 +266,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     specs.retain(|s| selected.contains(s.id.as_str()));
   }
   if !opts.config.allow_unsigned_wasm && key.is_none() {
-    let kp = crate::macros::blocking(
+    let kp = crate::blocking(
       || MlDsa65Keypair::generate().map_err(|e| crate::builder::bctx("generate ephemeral dev signing key", e)),
       |e| crate::builder::bctx("generate ephemeral dev signing key task failed", e),
     )
@@ -761,7 +761,7 @@ async fn reload_dev_specs_with_env_on_watch_batch(
   }
   let (cp, bo, eo, pe, ov, pl) =
     (input.config_path.to_owned(), input.build_opts.clone(), input.env_opts.clone(), input.base_process_env.clone(), input.config_overrides.to_vec(), input.plugins_filter.to_vec());
-  Some(crate::macros::blocking(move || reload_dev_specs(&cp, &bo, &eo, &pe, &ov, &pl), |e| crate::builder::bctx("reload dev specs task failed", e)).await)
+  Some(crate::blocking(move || reload_dev_specs(&cp, &bo, &eo, &pe, &ov, &pl), |e| crate::builder::bctx("reload dev specs task failed", e)).await)
 }
 async fn spawn_plugin_watchers(
   fs: &Fs, specs: &[ResolvedPluginBuild], fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>,

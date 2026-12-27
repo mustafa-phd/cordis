@@ -357,9 +357,9 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
       ensure(is_hierarchical(base), || inv_path(base, format!("non-hierarchical {base}")))?;
       if let PathInput::Path(s) = &input
         && is_simple_rel_path(s, base)
+        && let Some(out) = try_extend_segments(base, |segs| _ = segs.extend(s.split('/')))
       {
-        let sep = if base.path().ends_with('/') { "" } else { "/" };
-        return Ok(clone_url_with_path(base, &[base.path(), sep, s]));
+        return Ok(out);
       }
       if let PathInput::Segments(ns) = &input {
         let mut all_simple = !ns.is_empty() && base.query().is_none() && base.fragment().is_none();

@@ -227,18 +227,6 @@ impl Worker {
   fn rel_depth(&self, p: &Path) -> usize {
     p.strip_prefix(&self.root).map_or(0, |r| r.components().count())
   }
-  fn seed_dir(&mut self, queue: &mut VecDeque<(PathBuf, usize)>, p: PathBuf, next_depth: usize) -> bool {
-    if self.stop.load(Ordering::Acquire) || self.known_dirs.len() >= MAX_KNOWN_DIRS {
-      return false;
-    }
-    if !self.may_filter_ok(&p) {
-      return true;
-    }
-    if self.known_dirs.insert(p.clone()) && next_depth < MAX_SEED_DEPTH {
-      queue.push_back((p, next_depth));
-    }
-    true
-  }
   fn seed_from(&mut self, w: &Watcher, start: PathBuf, start_depth: usize) {
     let mut queue = VecDeque::from([(start, start_depth)]);
     while let Some((dir, depth)) = queue.pop_front() {
@@ -254,8 +242,11 @@ impl Worker {
         rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()
       };
       for p in subdirs {
-        if !self.seed_dir(&mut queue, p, next_depth) {
+        if self.stop.load(Ordering::Acquire) || self.known_dirs.len() >= MAX_KNOWN_DIRS {
           break;
+        }
+        if self.may_filter_ok(&p) && self.known_dirs.insert(p.clone()) && next_depth < MAX_SEED_DEPTH {
+          queue.push_back((p, next_depth));
         }
       }
     }
@@ -400,17 +391,15 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
 
 pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, conf_root: Option<&Path>, roots: Option<&RootCache>) -> FsResult<WatchDisposer> {
   let (u, map_io, map_n) = (watcher.url(), |e| io_err(e, watcher.url(), Op::Other), |e| notify_err(e, watcher.url()));
-  let pol_root = if conf_root.is_none() {
-    watcher.policy().map(|p| p.check_and_confinement_path(u, FsPermissionSet::WATCH).map_err(|()| denied(u, format!("policy denied watch() for {u}")))).transpose()?.flatten()
-  } else {
-    None
-  };
+  let pol_root = conf_root
+    .is_none()
+    .then(|| watcher.policy().map(|p| p.check_and_confinement_path(u, FsPermissionSet::WATCH).map_err(|()| denied(u, format!("policy denied watch() for {u}")))).transpose())
+    .transpose()?
+    .flatten()
+    .flatten();
   let effective_root = conf_root.or(pol_root.as_deref());
   let conf = effective_root.map(|rp| ConfinedRoot::open(rp, roots, u, Op::Other, false)).transpose()?;
-  let resolved = match conf {
-    Some(ref cs) => cs.resolve_path_buf(&filename, u, false)?,
-    None => filename,
-  };
+  let resolved = if let Some(ref cs) = conf { cs.resolve_path_buf(&filename, u, false)? } else { filename };
   let st = stat_sync(&resolved, effective_root, roots, true, false, u)?;
   let is_file = st.entry_type == EntryType::File;
   crate::error::ensure(is_file || st.entry_type == EntryType::Directory, || FsError::not_supported(Some(u.clone()), "cannot watch non-regular path"))?;

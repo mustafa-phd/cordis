@@ -386,9 +386,11 @@ impl TableInner {
   }
 }
 impl WasmPluginTable {
-  ref_getters! {
-    verify_ledger -> Result<(), IntegrityError> : |s| lock(&s.inner).ledger.verify();
-    all -> Vec<ActiveWasmPlugin> : |s| lock(&s.inner).by_path.values().map(|(p, _)| p.clone()).collect();
+  pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
+    lock(&self.inner).ledger.verify()
+  }
+  pub fn all(&self) -> Vec<ActiveWasmPlugin> {
+    lock(&self.inner).by_path.values().map(|(p, _)| p.clone()).collect()
   }
   pub(crate) fn ledger_snapshot(&self) -> IntegrityLedger {
     lock(&self.inner).ledger.clone()
@@ -443,7 +445,7 @@ impl WasmSpawnerState {
     self
       .loader
       .get_or_try_init(|| async move {
-        crate::macros::blocking(move || WasmPluginLoader::with_profile(profile).map_err(|e| cerr(format!("WASM_LOADER_INIT_FAILED: {e}"))), |e| cerr(format!("WASM_LOADER_INIT_FAILED: {e}"))).await
+        crate::blocking(move || WasmPluginLoader::with_profile(profile).map_err(|e| cerr(format!("WASM_LOADER_INIT_FAILED: {e}"))), |e| cerr(format!("WASM_LOADER_INIT_FAILED: {e}"))).await
       })
       .await
       .cloned()
@@ -819,20 +821,22 @@ fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(
     Some(p) => merr(spec, format!("inline `{k}` cannot alter signed sidecar {}{sig_suffix}", p.display())),
     None => merr(spec, format!("inline `{k}` cannot alter signed plugin{sig_suffix}")),
   };
-  macro_rules! sets {
-    ($($k:literal, $src:expr => $dst:expr;)*) => {
-      $(if let Some(v) = $src { ensure(!(signed && v != $dst), || deny($k))?; if !signed { $dst = v; } })*
-    };
-  }
-  sets! {
-    "inject", overlay.inject.map(InjectSpec::into_set) => m.inject;
-    "events", overlay.events.map(StringOrVec::into_set) => m.allowed_events;
-    "allowed_outbound_hosts", overlay.allowed_outbound_hosts.map(StringOrVec::into_set) => m.allowed_outbound_hosts;
-    "allowed_env", overlay.allowed_env.map(StringOrVec::into_set) => m.allowed_env;
-    "allowed_kv_stores", overlay.allowed_kv_stores.map(StringOrVec::into_set) => m.allowed_kv_stores;
-    "allowed_variables", overlay.allowed_variables.map(StringOrVec::into_set) => m.allowed_variables;
-    "allowed_provides", overlay.allowed_provides.map(StringOrVec::into_set) => m.allowed_provides;
-  }
+  let apply_set = |k: &str, src: Option<HashSet<String>>, dst: &mut HashSet<String>| -> Result<(), CoreError> {
+    if let Some(v) = src {
+      ensure(!(signed && v != *dst), || deny(k))?;
+      if !signed {
+        *dst = v;
+      }
+    }
+    Ok(())
+  };
+  apply_set("inject", overlay.inject.map(InjectSpec::into_set), &mut m.inject)?;
+  apply_set("events", overlay.events.map(StringOrVec::into_set), &mut m.allowed_events)?;
+  apply_set("allowed_outbound_hosts", overlay.allowed_outbound_hosts.map(StringOrVec::into_set), &mut m.allowed_outbound_hosts)?;
+  apply_set("allowed_env", overlay.allowed_env.map(StringOrVec::into_set), &mut m.allowed_env)?;
+  apply_set("allowed_kv_stores", overlay.allowed_kv_stores.map(StringOrVec::into_set), &mut m.allowed_kv_stores)?;
+  apply_set("allowed_variables", overlay.allowed_variables.map(StringOrVec::into_set), &mut m.allowed_variables)?;
+  apply_set("allowed_provides", overlay.allowed_provides.map(StringOrVec::into_set), &mut m.allowed_provides)?;
   if decl.get("intercept").and_then(ConfigValue::as_object).is_some_and(|o| o.iter().any(|(k, _)| k == "std:template" || k == "template")) {
     if signed {
       ensure(m.inject.contains("std:template"), || deny("intercept.template"))?;
@@ -840,26 +844,26 @@ fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(
       m.inject.insert("std:template".to_owned());
     }
   }
-  macro_rules! opts {
-    ($($k:literal, $val:expr => $dst:expr; $fill:expr;)*) => {
-      $(if let Some(v) = $val { ensure(!(signed && $dst.as_ref() != Some(&v) && !($fill && $dst.is_none())), || deny($k))?; $dst = Some(v); })*
-    };
+  fn apply_opt<T: PartialEq>(k: &str, val: Option<T>, dst: &mut Option<T>, signed: bool, fill: bool, deny: &impl Fn(&str) -> CoreError) -> Result<(), CoreError> {
+    if let Some(v) = val {
+      ensure(!(signed && dst.as_ref() != Some(&v) && !(fill && dst.is_none())), || deny(k))?;
+      *dst = Some(v);
+    }
+    Ok(())
   }
-  opts! {
-    "fs_root", overlay.fs_root => m.fs_root; false;
-    "profile", profile => m.profile; false;
-    "limits", limits => m.limits; false;
-    "wasi", wasi => m.wasi; false;
-    "config_schema", config_schema => m.config_schema; false;
-    "signature", overlay.signature => m.signature; false;
-  }
+  apply_opt("fs_root", overlay.fs_root, &mut m.fs_root, signed, false, &deny)?;
+  apply_opt("profile", profile, &mut m.profile, signed, false, &deny)?;
+  apply_opt("limits", limits, &mut m.limits, signed, false, &deny)?;
+  apply_opt("wasi", wasi, &mut m.wasi, signed, false, &deny)?;
+  apply_opt("config_schema", config_schema, &mut m.config_schema, signed, false, &deny)?;
+  apply_opt("signature", overlay.signature, &mut m.signature, signed, false, &deny)?;
   if let Some(v) = overlay.max_provided_services {
     ensure(!(signed && m.limits.as_ref().and_then(|l| l.max_provided_services) != Some(v)), || deny("max_provided_services"))?;
     m.limits.get_or_insert_with(Default::default).max_provided_services = Some(v);
   }
   if let Some(raw) = overlay.blake3 {
     parse_blake3_hex(&raw).map_err(|e| merr(spec, e))?;
-    opts! { "blake3", Some(raw.trim().to_ascii_lowercase()) => m.expected_blake3; true; }
+    apply_opt("blake3", Some(raw.trim().to_ascii_lowercase()), &mut m.expected_blake3, signed, true, &deny)?;
   }
   if m.name.trim().is_empty() {
     m.name = logical;
@@ -1153,6 +1157,29 @@ pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str]
   }
   inner(v, extra_keys, false, 0, visit)
 }
+#[derive(Clone, Copy)]
+pub(crate) enum ManifestCheckMode {
+  Strict,
+  Explicit,
+  WithFallback,
+}
+pub(crate) fn verify_wasm_bundle_envelope(
+  store: &cordis_package_wasm::TrustStore, wp: &Path, wasm_bytes: &[u8], envelope: &WasmSignedEnvelope, manifest: Option<&WasmPluginManifest>, expected_name: Option<&str>, mode: ManifestCheckMode,
+) -> Result<cordis_package_wasm::VerifiedWasmArtifact, WasmHostError> {
+  if let Some(hex) = manifest.and_then(|m| m.expected_blake3.as_ref()) {
+    let expected = parse_blake3_hex(hex)?;
+    let actual = cordis_integrity::blake3_hash(wasm_bytes);
+    if actual != expected {
+      return Err(WasmHostError::DigestMismatch { expected, actual });
+    }
+  }
+  if envelope.body.manifest_digest.is_none() && manifest.is_some_and(WasmPluginManifest::has_policy_overrides) {
+    return Err(WasmHostError::InvalidManifest(format!("signed wasm plugin {} has sidecar manifest policy overrides not bound by manifest_digest", wp.display())));
+  }
+  let fallback = (matches!(mode, ManifestCheckMode::WithFallback) && manifest.is_none() && envelope.body.manifest_digest.is_some()).then(|| WasmPluginManifest::new(expected_name.unwrap_or_default()));
+  let check = (matches!(mode, ManifestCheckMode::Explicit) || envelope.body.manifest_digest.is_some()).then_some(manifest.or(fallback.as_ref())).flatten();
+  verify_wasm_envelope(store, wasm_bytes, envelope, expected_name, check)
+}
 fn load_verified_sidecar(
   cfg_dir: &Path, raw: &str, explicit_id: Option<&str>, preloaded: Option<&WasmPluginManifest>, trust_store: &cordis_package_wasm::TrustStore, max_wasm_bytes: usize,
 ) -> Result<Option<VerifiedWasmBundle>, String> {
@@ -1164,8 +1191,7 @@ fn load_verified_sidecar(
   else {
     return Ok(None);
   };
-  let disk_manifest = decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?.map(|(_, m)| m);
-  let baseline = disk_manifest.or_else(|| preloaded.cloned());
+  let baseline = decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?.map(|(_, m)| m).or_else(|| preloaded.cloned());
   let envelope = match &bundle.sig_bytes {
     Some(sb) => decode_wasm_envelope(sb).map_err(|e| format!("failed to decode wasm signature {}: {e}", bundle.sig_path.as_deref().unwrap_or(&wp).display()))?,
     None => match baseline.as_ref().and_then(|m| m.signature.clone()) {
@@ -1173,14 +1199,9 @@ fn load_verified_sidecar(
       None => return Ok(None),
     },
   };
-  ensure(!(envelope.body.manifest_digest.is_none() && baseline.as_ref().is_some_and(WasmPluginManifest::has_policy_overrides)), || {
-    format!("signed wasm plugin {} has sidecar manifest policy overrides not bound by manifest_digest", wp.display())
-  })?;
   let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wp, None, baseline.as_ref(), explicit_id);
-  let fallback_manifest = (baseline.is_none() && envelope.body.manifest_digest.is_some()).then(|| WasmPluginManifest::new(expected_name.as_deref().unwrap_or_default()));
-  let check_manifest = envelope.body.manifest_digest.is_some().then_some(baseline.as_ref().or(fallback_manifest.as_ref())).flatten();
-  let v =
-    verify_wasm_envelope(trust_store, &bundle.wasm_bytes, &envelope, expected_name.as_deref(), check_manifest).map_err(|e| format!("wasm signature verification failed for {}: {e}", wp.display()))?;
+  let v = verify_wasm_bundle_envelope(trust_store, &wp, &bundle.wasm_bytes, &envelope, baseline.as_ref(), expected_name.as_deref(), ManifestCheckMode::WithFallback)
+    .map_err(|e| format!("wasm signature verification failed for {}: {e}", wp.display()))?;
   let manifest_digest = baseline.as_ref().map(cordis_package_wasm::manifest_canonical_digest);
   let wasm_path = std::fs::canonicalize(&bundle.wasm_path).unwrap_or(bundle.wasm_path);
   Ok(Some(VerifiedWasmBundle {
@@ -1350,7 +1371,7 @@ pub(crate) async fn spawn_wasm_inner_fiber(
       let (decl_b, name_b, base_dir_b, loader_b, preloaded_b, cli_inject_b) =
         (decl.clone(), name.to_owned(), wasm.base_dir.clone(), loader.clone(), Arc::clone(&wasm.preloaded_manifests), Arc::clone(&wasm.cli_inject));
       let verified_manifests: HashMap<PathBuf, WasmPluginManifest> = lock(&wasm.verified_boot).iter().filter_map(|(p, b)| b.manifest.as_ref().map(|m| (p.clone(), m.clone()))).collect();
-      crate::macros::blocking(
+      crate::blocking(
         move || prepare_wasm_decl_with_verified(&decl_b, &name_b, base_dir_b.as_deref(), Some(&loader_b), &preloaded_b, &verified_manifests, &cli_inject_b).map_err(|(c, m)| cerr(format!("{c}: {m}"))),
         |e| cerr(format!("WASM_PREPARE_JOIN_ERROR: {e}")),
       )

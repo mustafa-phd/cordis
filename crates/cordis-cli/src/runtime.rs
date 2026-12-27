@@ -418,7 +418,7 @@ pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: Bu
       let cfg = parse_env_config_value(&decl).map_err(|e| ce("@cordisjs/env config", e))?;
       let (reader_dir, penv) = (bd.unwrap_or_else(|| PathBuf::from(".")), em.unwrap_or_else(|| Arc::new(std::env::vars().collect())));
       let (rd_b, penv_b, cfg_b) = (reader_dir.clone(), Arc::clone(&penv), cfg.clone());
-      let loaded = crate::macros::blocking(move || load_env_with_config(&FsFileReader::new(rd_b), &penv_b, &cfg_b).map_err(|e| ce("@cordisjs/env", e)), |e| ce("@cordisjs/env task", e)).await?;
+      let loaded = crate::blocking(move || load_env_with_config(&FsFileReader::new(rd_b), &penv_b, &cfg_b).map_err(|e| ce("@cordisjs/env", e)), |e| ce("@cordisjs/env task", e)).await?;
       let _ = ctx.provide_named("std:env", Arc::new(loaded))?;
       env_reload.as_ref().map_or(Ok(EffectOutput::None), |reg| {
         let (id, reg_c) = (reg.register_arc(ctx.clone(), cfg, reader_dir, penv), reg.clone());
@@ -463,7 +463,7 @@ pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: Bu
       let (max_src, max_art, svc) = (parsed.config.max_source_bytes, parsed.config.max_artifacts, Arc::new(cordis_template::TemplateService::with_config(parsed.config)));
       let (preload_dir, preloaded_paths) = if tpl_base_dir.is_some() || parsed.dir.is_some() {
         let svc_b = Arc::clone(&svc);
-        crate::macros::blocking(
+        crate::blocking(
           move || {
             let dir = match (tpl_base_dir, parsed.dir) {
               (Some(base), Some(sub)) => {
@@ -549,10 +549,15 @@ pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, Startup
   }
   Ok(Arc::new(svc))
 }
-impl_err!(StartupError, |s, f| match &s.kind {
-  StartupErrorKind::MissingConfig { path } => write!(f, "config file not found: {path}"),
-  StartupErrorKind::BootFailed { message } => f.write_str(message),
-});
+impl std::fmt::Display for StartupError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match &self.kind {
+      StartupErrorKind::MissingConfig { path } => write!(f, "config file not found: {path}"),
+      StartupErrorKind::BootFailed { message } => f.write_str(message),
+    }
+  }
+}
+impl std::error::Error for StartupError {}
 pub fn resolve_watched_env_paths(config_file_path: &Path, env_options: &EnvLoadOptions, process_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
   if env_options.no_env {
     return Vec::new();
@@ -580,17 +585,33 @@ pub struct BootOptions<'a> {
 #[derive(Clone)]
 pub struct LiveEnvReader(LiveEnvMap);
 impl NativeRuntime {
-  ref_getters! {
-    ctx -> &Context : |s| &s.ctx;
-    include -> &Include : |s| &s.include;
-    wasm_loader -> &WasmPluginLoader : |s| &s.loader;
-    watched_env_paths -> &[PathBuf] : |s| &s.watched_env_paths;
-    env_watch_count -> usize : |s| s.env_watches.0.len();
-    env_reload -> &EnvReloadRegistry : |s| &s.env_reload;
-    #[cfg(feature = "template")]
-    template_services -> &TemplateServiceRegistry : |s| &s.template_services;
-    live_env -> LiveEnvReader : |s| LiveEnvReader(Arc::clone(&s.bridges.live_env));
-    ledger_out -> Option<&Path> : |s| s.ledger_out.as_deref();
+  pub fn ctx(&self) -> &Context {
+    &self.ctx
+  }
+  pub fn include(&self) -> &Include {
+    &self.include
+  }
+  pub fn wasm_loader(&self) -> &WasmPluginLoader {
+    &self.loader
+  }
+  pub fn watched_env_paths(&self) -> &[PathBuf] {
+    &self.watched_env_paths
+  }
+  pub fn env_watch_count(&self) -> usize {
+    self.env_watches.0.len()
+  }
+  pub fn env_reload(&self) -> &EnvReloadRegistry {
+    &self.env_reload
+  }
+  #[cfg(feature = "template")]
+  pub fn template_services(&self) -> &TemplateServiceRegistry {
+    &self.template_services
+  }
+  pub fn live_env(&self) -> LiveEnvReader {
+    LiveEnvReader(Arc::clone(&self.bridges.live_env))
+  }
+  pub fn ledger_out(&self) -> Option<&Path> {
+    self.ledger_out.as_deref()
   }
   fn snapshot_template_ledger(&self) -> Option<IntegrityLedger> {
     #[cfg(feature = "template")]
@@ -623,7 +644,7 @@ impl NativeRuntime {
       let (cfg_path_b, cfg_str_b, cfg_dir_b, base_dir_b) = (cfg_path.clone(), cfg_str.clone(), cfg_dir.clone(), base_dir.clone());
       let (env_opts_b, penv_b) = (config.env.clone(), Arc::clone(&penv));
       let (wasm_plugins_b, wasm_manifests_b, wasm_inject_b, preopen_b) = (config.wasm_plugins.clone(), config.wasm_manifests.clone(), config.wasm_inject.clone(), config.wasm_preopened_dirs.clone());
-      crate::macros::blocking(
+      crate::blocking(
         move || {
           ensure(cfg_path_b.exists(), || StartupError { kind: StartupErrorKind::MissingConfig { path: cfg_path_b.display().to_string() } })?;
           let env_map = match preloaded_env_map {
@@ -680,7 +701,7 @@ impl NativeRuntime {
     let (trust_store, verified_sidecars) = {
       let (trust_keys_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_plugins_b, wasm_manifests_b, tree_b) =
         (config.trust_keys.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), config.wasm_plugins.clone(), icfg.wasm_manifests.clone(), preloaded.effective_tree.clone());
-      crate::macros::blocking(
+      crate::blocking(
         move || {
           let trust_store = build_runtime_trust_store(&trust_keys_b, &extra_keys_b, Some(&base_dir_b), Some(&cfg_dir_b)).map_err(StartupError::boot)?;
           let verified_sidecars =
@@ -715,7 +736,7 @@ impl NativeRuntime {
     let kv_store_path = resolve_kv_store_path(config.kv_store.as_deref(), &base_dir, &cfg_dir);
     if let Some(kv_path) = kv_store_path.clone() {
       let kv_store = bridges.kv_store.clone();
-      crate::macros::blocking(
+      crate::blocking(
         move || {
           let max_bytes = cordis_package_wasm::bridges::kv::DEFAULT_MAX_TOTAL_BYTES.saturating_mul(2).max(16 * 1024 * 1024);
           match cordis_fs::read_bounded_bytes(&kv_path, max_bytes) {
@@ -743,7 +764,7 @@ impl NativeRuntime {
     #[cfg(any(feature = "http", feature = "server"))]
     let allow_loopback_http = config.allow_loopback_http;
     let (allow_unsigned_wasm, kv_store, variables_store, preopen_for_loader) = (config.allow_unsigned_wasm, bridges.kv_store.clone(), bridges.variables_store.clone(), resolved_preopened_dirs);
-    let loader = crate::macros::blocking(
+    let loader = crate::blocking(
       move || {
         let mut loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(effective_profile))
           .map_err(StartupError::boot)?
@@ -992,10 +1013,14 @@ impl<T: Eq + Hash> WatchDebouncer<T> {
     self.bump_deadline(now);
   }
 
-  ref_getters! {
-    deadline -> Option<Instant> : |s| s.deadline;
-    pending_len -> usize : |s| s.pending.len();
-    is_overflowed -> bool : |s| s.overflowed;
+  pub fn deadline(&self) -> Option<Instant> {
+    self.deadline
+  }
+  pub fn pending_len(&self) -> usize {
+    self.pending.len()
+  }
+  pub fn is_overflowed(&self) -> bool {
+    self.overflowed
   }
 
   pub fn drain_ready(&mut self, now: Instant) -> Option<WatchBatch<T>> {

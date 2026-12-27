@@ -138,27 +138,25 @@ impl Watcher {
         return (Box::new(|| {}), false);
       }
       s.next_id += 1;
-      let (id, affects_snap) = (s.next_id, matches!(hook, Hook::Event(_) | Hook::Change(_)));
+      let (id, affects) = (s.next_id, matches!(hook, Hook::Event(_) | Hook::Change(_)));
       s.hooks.push((id, hook));
-      if affects_snap {
+      if affects {
         s.rebuild_snapshot();
       }
       (id, s.ready)
     };
     let weak = Arc::downgrade(self);
-    (
-      Box::new(move || {
-        if let Some(w) = weak.upgrade() {
-          let mut s = write(&w.state);
-          if let Some(pos) = s.hooks.iter().position(|(k, _)| *k == id)
-            && matches!(s.hooks.swap_remove(pos).1, Hook::Event(_) | Hook::Change(_))
-          {
-            s.rebuild_snapshot();
-          }
+    let unsub = Box::new(move || {
+      if let Some(w) = weak.upgrade() {
+        let mut s = write(&w.state);
+        if let Some(pos) = s.hooks.iter().position(|(k, _)| *k == id)
+          && matches!(s.hooks.swap_remove(pos).1, Hook::Event(_) | Hook::Change(_))
+        {
+          s.rebuild_snapshot();
         }
-      }),
-      ready,
-    )
+      }
+    });
+    (unsub, ready)
   }
   fn dispatch<T: Clone>(ls: &[Arc<dyn Fn(T) + Send + Sync>], val: T) {
     if let Some((last, rest)) = ls.split_last() {
@@ -194,7 +192,13 @@ impl Watcher {
         return;
       }
       s.ready = true;
-      s.hooks.iter().filter_map(|(_, h)| if let Hook::Ready(f) = h { Some(Arc::clone(f)) } else { None }).collect()
+      s.hooks
+        .iter()
+        .filter_map(|(_, h)| match h {
+          Hook::Ready(f) => Some(Arc::clone(f)),
+          _ => None,
+        })
+        .collect()
     };
     ls.into_iter().for_each(|l| l());
   }
@@ -204,7 +208,13 @@ impl Watcher {
       if s.closed {
         return;
       }
-      s.hooks.iter().filter_map(|(_, h)| if let Hook::Error(f) = h { Some(Arc::clone(f)) } else { None }).collect()
+      s.hooks
+        .iter()
+        .filter_map(|(_, h)| match h {
+          Hook::Error(f) => Some(Arc::clone(f)),
+          _ => None,
+        })
+        .collect()
     };
     Self::dispatch(&ls, err);
   }
@@ -214,9 +224,8 @@ impl Watcher {
       if s.closed {
         return;
       }
-      s.closed = true;
+      (s.closed, s.snapshot) = (true, Arc::new(ListenerSnapshot::default()));
       s.hooks.clear();
-      s.snapshot = Arc::new(ListenerSnapshot::default());
       (s.disposer.take(), s.unregister.take())
     };
     [d, u].into_iter().flatten().for_each(|f| f());
