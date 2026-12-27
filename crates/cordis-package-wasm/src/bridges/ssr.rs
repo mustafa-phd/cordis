@@ -197,10 +197,7 @@ impl SsrBridge {
         StoredSlotSource::Event(event_name) => {
           let_or!(Some(handle) = slot.as_ref().and_then(|s| s.get()) => continue);
           if let Ok(mut text) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, event_name, &(slot_name, props))).await {
-            if text.len() > max_slot_bytes {
-              let end = text.floor_char_boundary(max_slot_bytes);
-              text.truncate(end);
-            }
+            when!(text.len() > max_slot_bytes => text.truncate(text.floor_char_boundary(max_slot_bytes)));
             return Some((text, max_slot_bytes));
           }
         }
@@ -259,59 +256,20 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         "ssr", method.as_str(), payload, max_bytes;
         "register_head_hook" (req: RegisterHeadHookRequest) => {
           let entry = HeadHookEntry { priority: req.priority, event_name: Arc::from(req.event_name), handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() };
-          register_ssr_entry(
-            &bridge,
-            &caller,
-            max_bytes,
-            "ssr:head-hook",
-            "head hook",
-            entry,
-            |g, e| g.head_hook_dedup.get(&(caller.owner_id(), e.priority, Arc::clone(&e.event_name))).copied(),
-            |g| &mut g.head_hooks,
-            |g| g.max_global_head_hooks,
-            SsrInner::insert_head_hook,
-            SsrInner::remove_head_hook,
-            |hook_id| RegisterHeadHookResponse { hook_id },
-          )
+          register_ssr_entry(&bridge, &caller, max_bytes, "ssr:head-hook", "head hook", entry, |g, e| g.head_hook_dedup.get(&(caller.owner_id(), e.priority, Arc::clone(&e.event_name))).copied(), |g| &mut g.head_hooks, |g| g.max_global_head_hooks, SsrInner::insert_head_hook, SsrInner::remove_head_hook, |hook_id| RegisterHeadHookResponse { hook_id })
         },
-        "unregister_head_hook" (req: UnregisterHeadHookRequest) -> {
-          let removed = super::remove_owned_entry(&bridge.inner, req.hook_id, &caller, |g| &g.head_hooks, SsrInner::remove_head_hook, |_| {});
-          Ok::<_, String>(UnregisterHeadHookResponse { removed })
-        },
+        "unregister_head_hook" (req: UnregisterHeadHookRequest) -> Ok::<_, String>(UnregisterHeadHookResponse { removed: super::remove_owned_entry(&bridge.inner, req.hook_id, &caller, |g| &g.head_hooks, SsrInner::remove_head_hook, |_| {}) }),
         "register_slot_provider" (req: RegisterSlotProviderRequest) => {
           let max_slot_bytes = bridge.max_rendered_slot_bytes.load(Ordering::Acquire).min(max_bytes);
-          if let SlotProviderSource::Text(ref text) = req.source
-            && text.len() > max_slot_bytes
-          {
-            return Err(format!("slot provider text payload ({} bytes) exceeds maximum allowed ({max_slot_bytes} bytes)", text.len()));
-          }
+          when!(let SlotProviderSource::Text(ref text) = req.source => bail_if!(text.len() > max_slot_bytes, Err(format!("slot provider text payload ({} bytes) exceeds maximum allowed ({max_slot_bytes} bytes)", text.len()))));
           let entry = SlotProviderEntry { priority: req.priority, slot_name: Arc::from(req.slot_name), source: StoredSlotSource::from(req.source), handle_slot: caller.plugin_handle().cloned() };
-          register_ssr_entry(
-            &bridge,
-            &caller,
-            max_bytes,
-            "ssr:slot-provider",
-            "slot provider",
-            entry,
-            |g, e| g.slot_provider_dedup.get(&(caller.owner_id(), e.priority, Arc::clone(&e.slot_name), e.source.clone())).copied(),
-            |g| &mut g.slot_providers,
-            |g| g.max_global_slot_providers,
-            SsrInner::insert_slot_provider,
-            SsrInner::remove_slot_provider,
-            |slot_id| RegisterSlotProviderResponse { slot_id },
-          )
+          register_ssr_entry(&bridge, &caller, max_bytes, "ssr:slot-provider", "slot provider", entry, |g, e| g.slot_provider_dedup.get(&(caller.owner_id(), e.priority, Arc::clone(&e.slot_name), e.source.clone())).copied(), |g| &mut g.slot_providers, |g| g.max_global_slot_providers, SsrInner::insert_slot_provider, SsrInner::remove_slot_provider, |slot_id| RegisterSlotProviderResponse { slot_id })
         },
-        "unregister_slot_provider" (req: UnregisterSlotProviderRequest) -> {
-          let removed = super::remove_owned_entry(&bridge.inner, req.slot_id, &caller, |g| &g.slot_providers, SsrInner::remove_slot_provider, |_| {});
-          Ok::<_, String>(UnregisterSlotProviderResponse { removed })
-        },
+        "unregister_slot_provider" (req: UnregisterSlotProviderRequest) -> Ok::<_, String>(UnregisterSlotProviderResponse { removed: super::remove_owned_entry(&bridge.inner, req.slot_id, &caller, |g| &g.slot_providers, SsrInner::remove_slot_provider, |_| {}) }),
         "render_fragment" (req: RenderFragmentRequest) => {
           bail_if!(in_ssr_render(), Err("re-entrant SSR render_fragment call is forbidden".to_owned()));
           let (slot_res, head) = futures_util::future::join(bridge.render_slot_raw(&req.fragment, &req.props), bridge.collect_head_elements(&req.path, &req.fragment)).await;
-          let body = match slot_res {
-            Some((text, _)) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
-            None => SsrFragmentBody::Text(req.path.clone()),
-          };
+          let body = slot_res.map_or_else(|| SsrFragmentBody::Text(req.path.clone()), |(text, _)| SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]));
           encode_rpc_bounded(&RenderFragmentResponse { head, body }, max_bytes)
         },
         "render_template" (req: RenderTemplateRequest) => {
@@ -321,39 +279,18 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
             bail_if!(!caller.is_host() && svc.resolve_intercept().namespace.is_none(), Err("TEMPLATE_NOT_FOUND".to_owned()));
             struct CancelOnDrop(Arc<AtomicBool>);
-            impl Drop for CancelOnDrop {
-              fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-              }
-            }
-            const DEFAULT_TEMPLATE_RENDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-            let (render_timeout, permit, cancel) = (
-              svc.render_timeout().unwrap_or(DEFAULT_TEMPLATE_RENDER_TIMEOUT),
-              svc.acquire_render_permit().await.map_err(|e| e.redacted_message().to_owned())?,
-              Arc::new(AtomicBool::new(false)),
-            );
+            impl Drop for CancelOnDrop { methods! { fn drop(&mut self) => self.0.store(true, Ordering::Release); } }
+            let (render_timeout, permit, cancel) = (svc.render_timeout().unwrap_or(std::time::Duration::from_secs(5)), svc.acquire_render_permit().await.map_err(|e| e.redacted_message().to_owned())?, Arc::new(AtomicBool::new(false)));
             let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
             let blocking = tokio::task::spawn_blocking(move || {
-              let props = if req.props.is_empty() {
-                HashMap::new()
-              } else {
-                cordis_integrity::codec::decode_postcard_bounded::<HashMap<String, cordis_template::TemplateValue>>(&req.props).map_err(|e| redact_props_decode_err(e).to_owned())?
-              };
-              cordis_template::TemplateService::call_with_permit_and_cancel(&svc, cordis_template::TemplateRequest { path: req.template_id, props }, permit, Arc::clone(&cancel))
-                .map(|resp| resp.html)
-                .map_err(|e| e.redacted_message().to_owned())
+              let props = if req.props.is_empty() { HashMap::new() } else { cordis_integrity::codec::decode_postcard_bounded::<HashMap<String, cordis_template::TemplateValue>>(&req.props).map_err(|e| redact_props_decode_err(e).to_owned())? };
+              cordis_template::TemplateService::call_with_permit_and_cancel(&svc, cordis_template::TemplateRequest { path: req.template_id, props }, permit, Arc::clone(&cancel)).map(|r| r.html).map_err(|e| e.redacted_message().to_owned())
             });
-            let html = tokio::time::timeout(render_timeout, blocking)
-              .await
-              .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?
-              .map_err(|_| "template render task failed".to_owned())??;
+            let html = tokio::time::timeout(render_timeout, blocking).await.map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?.map_err(|_| "template render task failed".to_owned())??;
             encode_rpc_bounded(&RenderTemplateResponse { html }, max_bytes)
           }
           #[cfg(not(feature = "bridge-template"))]
-          {
-            let _ = req;
-            Err("template rendering is not enabled in this build".into())
-          }
+          { let _ = req; Err("template rendering is not enabled in this build".into()) }
         }
       }
     })

@@ -40,33 +40,15 @@ fn hash_canonical_postcard<T: Serialize>(domain: &[u8], value: &T) -> Blake3Hash
   let _ = h.update_postcard(value);
   h.finalize()
 }
-#[derive(Serialize)]
-enum CanonicalConfigValue<'a> {
-  Null,
-  Bool(bool),
-  Int(i64),
-  Float(u64),
-  String(&'a str),
-  Array(Vec<CanonicalConfigValue<'a>>),
-  Object(BTreeMap<&'a str, CanonicalConfigValue<'a>>),
-}
+def_enum! { #[derive(Serialize)] enum CanonicalConfigValue<'a> { Null, Bool(bool), Int(i64), Float(u64), String(&'a str), Array(Vec<CanonicalConfigValue<'a>>), Object(BTreeMap<&'a str, CanonicalConfigValue<'a>>), } }
 impl<'a> CanonicalConfigValue<'a> {
-  fn from_value(v: &'a ConfigValue) -> Self {
-    match v {
-      ConfigValue::Null => Self::Null,
-      ConfigValue::Bool(b) => Self::Bool(*b),
-      ConfigValue::Int(i) => Self::Int(*i),
-      ConfigValue::Float(f) => Self::Float(if *f == 0.0 {
-        0.0f64.to_bits()
-      } else if f.is_nan() {
-        f64::NAN.to_bits()
-      } else {
-        f.to_bits()
-      }),
-      ConfigValue::String(s) => Self::String(s),
-      ConfigValue::Array(items) => Self::Array(items.iter().map(Self::from_value).collect()),
+  methods! {
+    fn from_value(v: &'a ConfigValue) -> Self => match v {
+      ConfigValue::Null => Self::Null, ConfigValue::Bool(b) => Self::Bool(*b), ConfigValue::Int(i) => Self::Int(*i),
+      ConfigValue::Float(f) => Self::Float(if *f == 0.0 { 0.0f64.to_bits() } else if f.is_nan() { f64::NAN.to_bits() } else { f.to_bits() }),
+      ConfigValue::String(s) => Self::String(s), ConfigValue::Array(items) => Self::Array(items.iter().map(Self::from_value).collect()),
       ConfigValue::Object(obj) => Self::Object(obj.iter().map(|(k, v)| (k.as_str(), Self::from_value(v))).collect()),
-    }
+    };
   }
 }
 struct CanonicalSchemaFields<'a>(&'a BTreeMap<String, super::WasmConfigFieldSchema>);
@@ -81,9 +63,8 @@ impl Serialize for SortedSet<'_> {
     let len = self.0.len();
     bail_if!(len == 0, serializer.collect_seq(std::iter::empty::<&str>()));
     bail_if!(len == 1, serializer.collect_seq(self.0.iter().map(String::as_str)));
-    const STACK_CAP: usize = 16;
-    if len <= STACK_CAP {
-      let mut arr = [""; STACK_CAP];
+    if len <= 16 {
+      let mut arr = [""; 16];
       for (slot, s) in arr.iter_mut().zip(self.0.iter()) {
         *slot = s.as_str();
       }
@@ -101,29 +82,15 @@ def_struct! {
     config_schema: Option<(bool, CanonicalSchemaFields<'a>)>,
   }
 }
-/// Computes a deterministic canonical BLAKE3 digest of all policy-bearing fields in `m`
-/// (excluding `signature` and `expected_blake3`).
-pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
-  let canonical = CanonicalManifest {
-    name: &m.name,
-    sets: [
-      SortedSet(&m.inject),
-      SortedSet(&m.allowed_events),
-      SortedSet(&m.allowed_outbound_hosts),
-      SortedSet(&m.allowed_env),
-      SortedSet(&m.allowed_kv_stores),
-      SortedSet(&m.allowed_variables),
-      SortedSet(&m.allowed_provides),
-    ],
-    fs_root: m.fs_root.as_deref(),
-    profile: m.profile.map(|p| p.as_str()),
-    limits: m.limits.as_ref(),
-    wasi: m.wasi.as_ref(),
-    config_schema: m.config_schema.as_ref().map(|s| (s.strict, CanonicalSchemaFields(&s.fields))),
-  };
-  hash_canonical_postcard(MANIFEST_DIGEST_DOMAIN, &canonical)
-}
 methods! {
+  /// Computes a deterministic canonical BLAKE3 digest of all policy-bearing fields in `m`
+  /// (excluding `signature` and `expected_blake3`).
+  pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash => hash_canonical_postcard(MANIFEST_DIGEST_DOMAIN, &CanonicalManifest {
+    name: &m.name,
+    sets: [SortedSet(&m.inject), SortedSet(&m.allowed_events), SortedSet(&m.allowed_outbound_hosts), SortedSet(&m.allowed_env), SortedSet(&m.allowed_kv_stores), SortedSet(&m.allowed_variables), SortedSet(&m.allowed_provides)],
+    fs_root: m.fs_root.as_deref(), profile: m.profile.map(|p| p.as_str()), limits: m.limits.as_ref(), wasi: m.wasi.as_ref(),
+    config_schema: m.config_schema.as_ref().map(|s| (s.strict, CanonicalSchemaFields(&s.fields))),
+  });
   pub fn wasm_envelope_signing_payload(v: u16, key_id: &Blake3Hash, body: &WasmArtifactSignatureBody) -> Blake3Hash => hash_canonical_postcard(
     SIGNING_PAYLOAD_DOMAIN,
     &(v, key_id.as_bytes(), body.artifact_digest.as_bytes(), body.plugin_name.as_deref(), body.manifest_digest.as_ref().map(Blake3Hash::as_bytes), body.not_before, body.expires_at),
@@ -192,6 +159,11 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   bail_if!(env.version != WASM_SIGNATURE_ENVELOPE_VERSION, Err(sig_err(format!("unsupported signature envelope version {} (expected {WASM_SIGNATURE_ENVELOPE_VERSION})", env.version))));
   validate_validity_window(env.body.not_before, env.body.expires_at)?;
   bail_if!(actual != env.body.artifact_digest, Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual }));
+  let verify_direct = || {
+    env
+      .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
+      .map_err(|err| map_trust_store_err(err, env.key_id))
+  };
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(cache) = sig_cache {
     let key = verified_sig_cache_key(env);
@@ -201,20 +173,12 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
       cordis_core::lock::lock(cache).insert(key, ());
     }
   } else {
-    env
-      .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
-      .map_err(|err| map_trust_store_err(err, env.key_id))?;
+    verify_direct()?;
   }
   #[cfg(target_arch = "wasm32")]
-  env
-    .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
-    .map_err(|err| map_trust_store_err(err, env.key_id))?;
+  verify_direct()?;
   check_validity_window_at(env.key_id, env.body.not_before, env.body.expires_at, now_unix_secs)?;
-  if let Some(exp) = expected_name
-    && env.body.plugin_name.as_deref() != Some(exp)
-  {
-    return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() });
-  }
+  when!(let Some(exp) = expected_name.filter(|&e| env.body.plugin_name.as_deref() != Some(e)) => return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() }));
   match (env.body.manifest_digest, expected_manifest_digest) {
     (Some(expected_md), Some(actual_md)) if expected_md == actual_md => {}
     (Some(_), Some(_)) | (None, Some(_)) => {
@@ -287,55 +251,47 @@ fn read_bounded_trust_file(file: std::fs::File, err_path: impl Fn() -> PathBuf, 
     cordis_fs::local::safe_open::BoundedReadError::TooLarge(actual) => IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual },
   })
 }
-/// Loads a [`TrustStore`] from a single regular file or a directory of `.pk` / `.pub` /
-/// `.trust.postcard` files with strict symlink/non-regular-file rejection and size/count bounds.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load_trust_store_from_path(path: &Path) -> Result<TrustStore, IntegrityError> {
-  use cordis_fs::local::safe_open::{PathTarget, open_path_nofollow, open_regular_file_in_dir};
-  let mut scratch = Vec::new();
-  match open_path_nofollow(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { IntegrityError::Serialization(e.to_string()) } else { trust_path_io_err(path, e) })? {
-    PathTarget::File(file) => {
-      read_bounded_trust_file(file, || path.to_path_buf(), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
-      bail_if!(
-        path.file_name().and_then(|n| n.to_str()).is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) && scratch.len() == ML_DSA_65_PUBLIC_KEY_LEN,
-        Ok(TrustStore::new().with_key(MlDsa65PublicKey::try_from_slice(&scratch)?))
-      );
-      TrustStore::from_postcard(&scratch)
+methods! {
+  fn merge_trust_bytes(store: &mut TrustStore, name: Option<&str>, bytes: &[u8]) -> Result<(), IntegrityError> => {
+    if name.is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) && bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN {
+      let pk = MlDsa65PublicKey::try_from_slice(bytes)?;
+      when!(!store.is_revoked(&pk.key_id()) => store.insert(pk)?);
+      return Ok(());
     }
-    PathTarget::Dir(dir) => {
-      let mut names = Vec::new();
-      for (seen, entry) in dir.entries().map_err(|e| trust_path_io_err(path, e))?.enumerate() {
-        bail_if!(
-          seen >= TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES,
-          Err(IntegrityError::LimitExceeded { kind: "trust key directory entries", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES, actual: seen + 1 })
-        );
-        let entry = entry.map_err(|e| trust_path_io_err(path, e))?;
-        let name = entry.file_name();
-        when!(!name.to_str().is_some_and(|n| has_ext_ci(n, &[".pk", ".pub", ".trust.postcard"])) => continue);
-        let ft = entry.file_type().map_err(|e| trust_path_io_err(&path.join(&name), e))?;
-        if ft.is_symlink() {
-          let p = path.join(&name);
-          return Err(trust_path_io_err(&p, format!("trust key path {} must be a regular file, not a symlink", p.display())));
-        } else if ft.is_file() {
-          names.push(name);
-        } else if !ft.is_dir() {
-          let p = path.join(&name);
-          return Err(trust_path_io_err(&p, format!("path {} is not a regular file", p.display())));
-        }
+    store.try_extend_from(TrustStore::from_postcard(bytes)?)
+  };
+  /// Loads a [`TrustStore`] from a single regular file or a directory of `.pk` / `.pub` /
+  /// `.trust.postcard` files with strict symlink/non-regular-file rejection and size/count bounds.
+  pub fn load_trust_store_from_path(path: &Path) -> Result<TrustStore, IntegrityError> => {
+    use cordis_fs::local::safe_open::{PathTarget, open_path_nofollow, open_regular_file_in_dir};
+    let (mut scratch, mut store) = (Vec::new(), TrustStore::new());
+    match open_path_nofollow(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { IntegrityError::Serialization(e.to_string()) } else { trust_path_io_err(path, e) })? {
+      PathTarget::File(file) => {
+        read_bounded_trust_file(file, || path.to_path_buf(), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
+        merge_trust_bytes(&mut store, path.file_name().and_then(|n| n.to_str()), &scratch)?;
+        Ok(store)
       }
-      names.sort_unstable();
-      let mut store = TrustStore::new();
-      for name in names {
-        let file = open_regular_file_in_dir(&dir, &name, false).map_err(|e| trust_path_io_err(&path.join(&name), e))?;
-        read_bounded_trust_file(file, || path.join(&name), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
-        if name.to_str().is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) && scratch.len() == ML_DSA_65_PUBLIC_KEY_LEN {
-          let pk = MlDsa65PublicKey::try_from_slice(&scratch)?;
-          when!(!store.is_revoked(&pk.key_id()) => store.insert(pk)?);
-        } else {
-          store.try_extend_from(TrustStore::from_postcard(&scratch)?)?;
+      PathTarget::Dir(dir) => {
+        let mut names = Vec::new();
+        for (seen, entry) in dir.entries().map_err(|e| trust_path_io_err(path, e))?.enumerate() {
+          bail_if!(seen >= TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES, Err(IntegrityError::LimitExceeded { kind: "trust key directory entries", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES, actual: seen + 1 }));
+          let entry = entry.map_err(|e| trust_path_io_err(path, e))?;
+          let name = entry.file_name();
+          when!(!name.to_str().is_some_and(|n| has_ext_ci(n, &[".pk", ".pub", ".trust.postcard"])) => continue);
+          let ft = entry.file_type().map_err(|e| trust_path_io_err(&path.join(&name), e))?;
+          if ft.is_symlink() { let p = path.join(&name); return Err(trust_path_io_err(&p, format!("trust key path {} must be a regular file, not a symlink", p.display()))); }
+          else if ft.is_file() { names.push(name); }
+          else if !ft.is_dir() { let p = path.join(&name); return Err(trust_path_io_err(&p, format!("path {} is not a regular file", p.display()))); }
         }
+        names.sort_unstable();
+        for name in names {
+          let file = open_regular_file_in_dir(&dir, &name, false).map_err(|e| trust_path_io_err(&path.join(&name), e))?;
+          read_bounded_trust_file(file, || path.join(&name), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
+          merge_trust_bytes(&mut store, name.to_str(), &scratch)?;
+        }
+        Ok(store)
       }
-      Ok(store)
     }
-  }
+  };
 }

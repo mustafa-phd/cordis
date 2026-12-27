@@ -68,16 +68,17 @@ fn schedule_oneshot_timeout(
   });
   (h, Some(phase))
 }
-fn validate_cron_min_interval(sched: &CronSchedule, min_ms: u64) -> Result<(), String> {
-  bail_if!(min_ms <= 1_000, Ok(()));
-  let_or!(Some(mut prev) = sched.next_utc_secs_after(0) => return Ok(()));
+fn parse_and_validate_cron(expr: &str, offset: i32, min_ms: u64) -> Result<CronSchedule, String> {
+  let sched = CronSchedule::parse_with_offset(expr, offset).map_err(|e| e.to_string())?;
+  bail_if!(min_ms <= 1_000, Ok(sched));
+  let_or!(Some(mut prev) = sched.next_utc_secs_after(0) => return Ok(sched));
   for _ in 0..CRON_MIN_INTERVAL_SAMPLES {
     let_or!(Some(next) = sched.next_utc_secs_after(prev) => break);
     let gap_ms = u64::try_from(next.saturating_sub(prev)).unwrap_or(u64::MAX).saturating_mul(1_000);
     bail_if!(gap_ms < min_ms, Err(format!("cron schedule interval {gap_ms}ms is below minimum allowed {min_ms}ms")));
     prev = next;
   }
-  Ok(())
+  Ok(sched)
 }
 impl TimerControl {
   methods! {
@@ -267,8 +268,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
       },
       "schedule_cron" (req: ScheduleCronRequest) => {
         caller.check_event_capability(&req.event_name)?;
-        let (hops, sched) = (caller.next_event_hops(&req.event_name)?, CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?);
-        validate_cron_min_interval(&sched, caller.min_timer_interval_ms())?;
+        let (hops, sched) = (caller.next_event_hops(&req.event_name)?, parse_and_validate_cron(&req.expression, req.utc_offset_secs, caller.min_timer_interval_ms())?);
         let data = Arc::<[u8]>::from(req.payload);
         let dedup_key = AnonTimerDedupKey {
           owner_id: caller.owner_id(),
@@ -291,11 +291,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         let validated_kind = match &req.kind {
           NamedTimerKind::Timeout { delay_ms } => ValidatedKind::Timeout(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?),
           NamedTimerKind::Interval { delay_ms } => ValidatedKind::Interval(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?),
-          NamedTimerKind::Cron { expression, utc_offset_secs } => {
-            let sched = CronSchedule::parse_with_offset(expression, *utc_offset_secs).map_err(|e| e.to_string())?;
-            validate_cron_min_interval(&sched, caller.min_timer_interval_ms())?;
-            ValidatedKind::Cron(sched)
-          }
+          NamedTimerKind::Cron { expression, utc_offset_secs } => ValidatedKind::Cron(parse_and_validate_cron(expression, *utc_offset_secs, caller.min_timer_interval_ms())?),
         };
         let mut g = lock(&state);
         let existing = g.named.get(&req.name).map(|e| (e.owner, e.timer_id));

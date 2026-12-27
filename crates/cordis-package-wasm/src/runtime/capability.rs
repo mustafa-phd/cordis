@@ -1,4 +1,5 @@
 use crate::{error::WasmHostError, manifest::WasmPluginManifest};
+use cordis_integrity::fxhash::FxHashMap;
 use std::{
   collections::{HashMap, HashSet},
   sync::Arc,
@@ -7,7 +8,7 @@ use url::Url;
 def_enum! {
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)] pub enum CapabilitySource { #[default] Loader, Manifest, }
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)] pub(super) enum SchemeFilter { Any, Http, Https, }
-  #[derive(Debug, Clone)] pub(super) enum HostRuleTable { Small(SmallHostArena), Large(HashMap<String, SchemePortRules>), }
+  #[derive(Debug, Clone)] pub(super) enum HostRuleTable { Small(SmallHostArena), Large(FxHashMap<String, SchemePortRules>), }
   enum FastPatternOutcome<'a> { Parsed { scheme: SchemeFilter, domain: &'a str, has_upper: bool, is_wildcard: bool, port: Option<u16> }, Whitespace, Userinfo, Fallback, }
 }
 consts! {
@@ -43,7 +44,7 @@ def_struct! {
   #[derive(Debug, Default, Clone)] pub(super) struct SchemePortRules { any_port_mask: u8, default_port_mask: u8, inline_mask: u8, inline_port: u16, #[allow(clippy::box_collection)] extra_ports: Option<Box<Vec<(u16, u8)>>>, }
   #[derive(Debug, Default, Clone)] pub(super) struct SmallHostArena { buf: String, entries: Vec<(u32, u32, SchemePortRules)>, }
   #[derive(Debug, Default, Clone)] pub struct OutboundHostMatcher { pub(super) exact: HostRuleTable, pub(super) wildcards: HostRuleTable, pub(super) rule_count: usize, }
-  #[derive(Debug, Clone, Default)] pub(super) struct CapStringSet { set: Arc<HashSet<String>>, }
+  #[derive(Debug, Clone, Default)] pub(super) struct CapStringSet { set: Arc<HashSet<String>>, small: Option<Arc<[Box<str>]>>, }
   #[derive(Debug, Clone, Default)] pub struct WasmCapabilitySet { pub(super) allowed_inject: CapStringSet, pub(super) allowed_events: CapStringSet, pub(super) allowed_outbound_hosts: Arc<OutboundHostMatcher>, pub(super) allowed_env: CapStringSet, pub(super) allowed_kv_stores: CapStringSet, pub(super) allowed_variables: CapStringSet, pub(super) allowed_provides: CapStringSet, }
 }
 impl SchemePortRules {
@@ -53,55 +54,31 @@ impl SchemePortRules {
     #[inline] fn port_mask(&self, port: u16) -> u8 => { let mut m = 0u8; when!(port == 80 && (self.default_port_mask & DEFAULT_PORT_HTTP) != 0 => m |= SCHEME_HTTP); when!(port == 443 && (self.default_port_mask & DEFAULT_PORT_HTTPS) != 0 => m |= SCHEME_HTTPS); when!(self.inline_mask != 0 && self.inline_port == port => m |= self.inline_mask); if let Some(extra) = &self.extra_ports { for &(rp, em) in extra.as_slice() { when!(rp == port => { m |= em; break; }); } } m };
     #[inline] fn matches(&self, scheme_bit: u8, port: Option<u16>) -> bool => { bail_if!((self.any_port_mask & scheme_bit) != 0, true); let_or!(Some(p) = port => return false); bail_if!((p == 443 && (self.default_port_mask & scheme_bit & DEFAULT_PORT_HTTPS) != 0) || (p == 80 && (self.default_port_mask & scheme_bit & DEFAULT_PORT_HTTP) != 0), true); bail_if!(self.inline_mask != 0 && self.inline_port == p && (self.inline_mask & scheme_bit) != 0, true); if let Some(extra) = &self.extra_ports { for &(rp, m) in extra.as_slice() { bail_if!(rp == p && (m & scheme_bit) != 0, true); } } false };
     fn merge_from(&mut self, other: &Self) -> usize => { let mut added = 0; let new_any = other.any_port_mask & !self.any_port_mask; when!(new_any != 0 => { self.any_port_mask |= new_any; added += 1; }); other.for_each_port(|p, bits| when!(self.insert_port_bits(p, bits) => added += 1)); added };
-  }
-  #[inline]
-  fn insert_port_bits(&mut self, port: u16, mut bits: u8) -> bool {
-    let mut changed = false;
-    if port == 80 && (bits & SCHEME_HTTP) != 0 {
-      when!((self.default_port_mask & DEFAULT_PORT_HTTP) == 0 => { self.default_port_mask |= DEFAULT_PORT_HTTP; changed = true; });
-      bits &= !SCHEME_HTTP;
-    }
-    if port == 443 && (bits & SCHEME_HTTPS) != 0 {
-      when!((self.default_port_mask & DEFAULT_PORT_HTTPS) == 0 => { self.default_port_mask |= DEFAULT_PORT_HTTPS; changed = true; });
-      bits &= !SCHEME_HTTPS;
-    }
-    bail_if!(bits == 0, changed);
-    when!(self.inline_mask == 0 => { self.inline_port = port; self.inline_mask = bits; return true; });
-    if self.inline_port == port {
-      let prev = self.inline_mask;
-      self.inline_mask |= bits;
-      return changed || self.inline_mask != prev;
-    }
-    let extra = self.extra_ports.get_or_insert_with(|| Box::new(Vec::new()));
-    if let Some((_, m)) = extra.iter_mut().find(|(rp, _)| *rp == port) {
-      let prev = *m;
-      *m |= bits;
-      changed || *m != prev
-    } else {
-      extra.push((port, bits));
-      true
-    }
-  }
-  fn for_each_port(&self, mut f: impl FnMut(u16, u8)) {
-    when!((self.default_port_mask & DEFAULT_PORT_HTTP) != 0 => f(80, SCHEME_HTTP));
-    when!((self.default_port_mask & DEFAULT_PORT_HTTPS) != 0 => f(443, SCHEME_HTTPS));
-    when!(self.inline_mask != 0 => f(self.inline_port, self.inline_mask));
-    if let Some(extra) = &self.extra_ports {
-      for &(p, m) in extra.as_slice() {
-        f(p, m);
-      }
-    }
-  }
-  fn intersect(a: &Self, b: &Self) -> Self {
-    let any_port_mask = a.any_port_mask & b.any_port_mask;
-    let mut out = Self { any_port_mask, ..Self::default() };
-    let mut add = |p, am, bm| {
-      let extra = (a.any_port_mask | am) & (b.any_port_mask | bm) & !any_port_mask;
-      when!(extra != 0 => { let _ = out.insert_port_bits(p, extra); });
+    #[inline] fn insert_port_bits(&mut self, port: u16, bits: u8) -> bool => {
+      let (mut bits, mut changed) = (bits, false);
+      when!(port == 80 && (bits & SCHEME_HTTP) != 0 => { when!((self.default_port_mask & DEFAULT_PORT_HTTP) == 0 => { self.default_port_mask |= DEFAULT_PORT_HTTP; changed = true; }); bits &= !SCHEME_HTTP; });
+      when!(port == 443 && (bits & SCHEME_HTTPS) != 0 => { when!((self.default_port_mask & DEFAULT_PORT_HTTPS) == 0 => { self.default_port_mask |= DEFAULT_PORT_HTTPS; changed = true; }); bits &= !SCHEME_HTTPS; });
+      bail_if!(bits == 0, changed);
+      when!(self.inline_mask == 0 => { self.inline_port = port; self.inline_mask = bits; return true; });
+      when!(self.inline_port == port => { let prev = self.inline_mask; self.inline_mask |= bits; return changed || self.inline_mask != prev; });
+      let extra = self.extra_ports.get_or_insert_with(|| Box::new(Vec::new()));
+      if let Some((_, m)) = extra.iter_mut().find(|(rp, _)| *rp == port) { let prev = *m; *m |= bits; changed || *m != prev } else { extra.push((port, bits)); true }
     };
-    a.for_each_port(|p, am| add(p, am, b.port_mask(p)));
-    b.for_each_port(|p, bm| add(p, a.port_mask(p), bm));
-    out
+    fn for_each_port(&self, f: impl FnMut(u16, u8)) => {
+      let mut f = f;
+      when!((self.default_port_mask & DEFAULT_PORT_HTTP) != 0 => f(80, SCHEME_HTTP));
+      when!((self.default_port_mask & DEFAULT_PORT_HTTPS) != 0 => f(443, SCHEME_HTTPS));
+      when!(self.inline_mask != 0 => f(self.inline_port, self.inline_mask));
+      when!(let Some(extra) = &self.extra_ports => for &(p, m) in extra.as_slice() { f(p, m); });
+    };
+    fn intersect(a: &Self, b: &Self) -> Self => {
+      let any_port_mask = a.any_port_mask & b.any_port_mask;
+      let mut out = Self { any_port_mask, ..Self::default() };
+      let mut add = |p, am, bm| { let extra = (a.any_port_mask | am) & (b.any_port_mask | bm) & !any_port_mask; when!(extra != 0 => { let _ = out.insert_port_bits(p, extra); }); };
+      a.for_each_port(|p, am| add(p, am, b.port_mask(p)));
+      b.for_each_port(|p, bm| add(p, a.port_mask(p), bm));
+      out
+    };
   }
 }
 impl SmallHostArena {
@@ -117,68 +94,29 @@ impl HostRuleTable {
     #[inline] fn is_empty(&self) -> bool => match self { Self::Small(a) => a.entries.is_empty(), Self::Large(m) => m.is_empty() };
     #[inline] fn len(&self) -> usize => match self { Self::Small(a) => a.entries.len(), Self::Large(m) => m.len() };
     #[inline] fn get(&self, key: &str) -> Option<&SchemePortRules> => match self { Self::Small(a) => { let (key_len, buf, key_bytes) = (key.len(), a.buf.as_bytes(), key.as_bytes()); for &(s, e, ref r) in &a.entries { let (s, e) = (s as usize, e as usize); bail_if!(e - s == key_len && &buf[s..e] == key_bytes, Some(r)); } None } Self::Large(m) => m.get(key) };
-  }
-  fn get_or_insert_str_mut(&mut self, key: &str, lowercase: bool) -> &mut SchemePortRules {
-    let key_len = key.len();
-    let eq = |existing: &str| existing.len() == key_len && if lowercase { existing.eq_ignore_ascii_case(key) } else { existing == key };
-    if let Self::Small(a) = self {
-      if let Some(idx) = a.entries.iter().position(|&(s, e, _)| eq(a.slice(s, e))) {
-        return match self {
-          Self::Small(a) => &mut a.entries[idx].2,
-          Self::Large(m) => m.entry(if lowercase { key.to_ascii_lowercase() } else { key.to_owned() }).or_default(),
-        };
-      }
-      if a.entries.len() >= SMALL_HOST_TABLE_CAP || a.buf.len().saturating_add(key_len) > u32::MAX as usize {
-        let arena = std::mem::take(a);
-        let mut map = HashMap::with_capacity(arena.entries.len() + 1);
-        for (s, e, r) in arena.entries {
-          map.insert(arena.buf[s as usize..e as usize].to_owned(), r);
+    fn get_or_insert_str_mut(&mut self, key: &str, lowercase: bool) -> &mut SchemePortRules => {
+      let (key_len, eq) = (key.len(), |existing: &str| existing.len() == key.len() && if lowercase { existing.eq_ignore_ascii_case(key) } else { existing == key });
+      if let Self::Small(a) = self {
+        if let Some(idx) = a.entries.iter().position(|&(s, e, _)| eq(a.slice(s, e))) {
+          return match self { Self::Small(a) => &mut a.entries[idx].2, Self::Large(m) => m.entry(if lowercase { key.to_ascii_lowercase() } else { key.to_owned() }).or_default() };
         }
-        *self = Self::Large(map);
-      }
-    }
-    match self {
-      Self::Small(a) => {
-        let start = a.buf.len() as u32;
-        if lowercase {
-          a.buf.extend(key.bytes().map(|b| b.to_ascii_lowercase() as char))
-        } else {
-          a.buf.push_str(key)
-        };
-        let idx = a.entries.len();
-        a.entries.push((start, a.buf.len() as u32, SchemePortRules::default()));
-        &mut a.entries[idx].2
-      }
-      Self::Large(m) => m.entry(if lowercase { key.to_ascii_lowercase() } else { key.to_owned() }).or_default(),
-    }
-  }
-  fn for_each(&self, mut f: impl FnMut(&str, &SchemePortRules)) {
-    match self {
-      Self::Small(a) => {
-        for &(s, e, ref r) in &a.entries {
-          f(a.slice(s, e), r);
+        if a.entries.len() >= SMALL_HOST_TABLE_CAP || a.buf.len().saturating_add(key_len) > u32::MAX as usize {
+          let arena = std::mem::take(a);
+          let mut map = FxHashMap::with_capacity_and_hasher(arena.entries.len() + 1, Default::default());
+          for (s, e, r) in arena.entries { map.insert(arena.buf[s as usize..e as usize].to_owned(), r); }
+          *self = Self::Large(map);
         }
       }
-      Self::Large(m) => {
-        for (k, r) in m {
-          f(k, r);
-        }
+      match self {
+        Self::Small(a) => { let start = a.buf.len() as u32; if lowercase { a.buf.extend(key.bytes().map(|b| b.to_ascii_lowercase() as char)) } else { a.buf.push_str(key) }; let idx = a.entries.len(); a.entries.push((start, a.buf.len() as u32, SchemePortRules::default())); &mut a.entries[idx].2 }
+        Self::Large(m) => m.entry(if lowercase { key.to_ascii_lowercase() } else { key.to_owned() }).or_default(),
       }
-    }
-  }
-  fn merge_into(self, dst: &mut Self, count: &mut usize) {
-    match self {
-      Self::Small(a) => {
-        for (s, e, rules) in a.entries {
-          *count += dst.get_or_insert_str_mut(&a.buf[s as usize..e as usize], false).merge_from(&rules);
-        }
-      }
-      Self::Large(m) => {
-        for (host, rules) in m {
-          *count += dst.get_or_insert_str_mut(&host, false).merge_from(&rules);
-        }
-      }
-    }
+    };
+    fn for_each(&self, f: impl FnMut(&str, &SchemePortRules)) => { let mut f = f; match self { Self::Small(a) => for &(s, e, ref r) in &a.entries { f(a.slice(s, e), r); }, Self::Large(m) => for (k, r) in m { f(k, r); } } };
+    fn merge_into(self, dst: &mut Self, count: &mut usize) => match self {
+      Self::Small(a) => for (s, e, rules) in a.entries { *count += dst.get_or_insert_str_mut(&a.buf[s as usize..e as usize], false).merge_from(&rules); },
+      Self::Large(m) => for (host, rules) in m { *count += dst.get_or_insert_str_mut(&host, false).merge_from(&rules); },
+    };
   }
 }
 pub(super) fn dot_suffixes(host: &str) -> impl Iterator<Item = &str> {
@@ -311,48 +249,42 @@ impl OutboundHostMatcher {
     pub(super) fn intersect_against_wildcards(src: &HostRuleTable, wild: &HostRuleTable, dst: &mut HostRuleTable, count: &mut usize, include_self: bool) => { bail_if!(src.is_empty() || wild.is_empty()); src.for_each(|host, rules| { when!(let Some(w_rules) = include_self.then(|| wild.get(host)).flatten() => Self::insert_intersected(dst, count, host, rules, w_rules)); for suffix in dot_suffixes(host) { when!(let Some(w_rules) = wild.get(suffix) => Self::insert_intersected(dst, count, host, rules, w_rules)); } }); };
     pub(super) fn merge(&mut self, other: Self) => { bail_if!(other.rule_count == 0); other.exact.merge_into(&mut self.exact, &mut self.rule_count); other.wildcards.merge_into(&mut self.wildcards, &mut self.rule_count); };
     #[inline] pub fn is_allowed(&self, url: &Url) -> bool => { bail_if!(self.rule_count == 0, false); let scheme_bit = match url.scheme() { "https" => SCHEME_HTTPS, "http" => SCHEME_HTTP, _ => return false }; let port = url.port_or_known_default(); let_or!(Some(raw_host) = url.host_str() => return false); let trimmed = raw_host.trim_end_matches('.'); bail_if!(trimmed.is_empty(), false); self.matches_with_bit(scheme_bit, trimmed, port) };
-  }
-  pub fn clamp_to(&self, ceiling: &Self) -> Self {
-    bail_if!(self.is_empty() || ceiling.is_empty(), Self::empty());
-    let mut out = Self::empty();
-    let (small, large) = if self.exact.len() <= ceiling.exact.len() { (&self.exact, &ceiling.exact) } else { (&ceiling.exact, &self.exact) };
-    small.for_each(|host, s_rules| when!(let Some(l_rules) = large.get(host) => Self::insert_intersected(&mut out.exact, &mut out.rule_count, host, s_rules, l_rules)));
-    Self::intersect_against_wildcards(&self.exact, &ceiling.wildcards, &mut out.exact, &mut out.rule_count, false);
-    Self::intersect_against_wildcards(&ceiling.exact, &self.wildcards, &mut out.exact, &mut out.rule_count, false);
-    Self::intersect_against_wildcards(&self.wildcards, &ceiling.wildcards, &mut out.wildcards, &mut out.rule_count, true);
-    Self::intersect_against_wildcards(&ceiling.wildcards, &self.wildcards, &mut out.wildcards, &mut out.rule_count, false);
-    out
-  }
-  #[inline]
-  fn matches_with_bit(&self, scheme_bit: u8, host: &str, port: Option<u16>) -> bool {
-    bail_if!(self.exact.get(host).is_some_and(|r| r.matches(scheme_bit, port)), true);
-    match &self.wildcards {
-      HostRuleTable::Small(a) => {
-        let (host_bytes, buf) = (host.as_bytes(), a.buf.as_bytes());
-        let host_len = host_bytes.len();
-        for &(s, e, ref r) in &a.entries {
-          let (s, e) = (s as usize, e as usize);
-          let slen = e - s;
-          bail_if!(host_len > slen && host_bytes[host_len - slen - 1] == b'.' && host_bytes[host_len - slen..] == buf[s..e] && r.matches(scheme_bit, port), true);
-        }
-        false
+    pub fn clamp_to(&self, ceiling: &Self) -> Self => {
+      bail_if!(self.is_empty() || ceiling.is_empty(), Self::empty());
+      let mut out = Self::empty();
+      let (small, large) = if self.exact.len() <= ceiling.exact.len() { (&self.exact, &ceiling.exact) } else { (&ceiling.exact, &self.exact) };
+      small.for_each(|host, s_rules| when!(let Some(l_rules) = large.get(host) => Self::insert_intersected(&mut out.exact, &mut out.rule_count, host, s_rules, l_rules)));
+      Self::intersect_against_wildcards(&self.exact, &ceiling.wildcards, &mut out.exact, &mut out.rule_count, false);
+      Self::intersect_against_wildcards(&ceiling.exact, &self.wildcards, &mut out.exact, &mut out.rule_count, false);
+      Self::intersect_against_wildcards(&self.wildcards, &ceiling.wildcards, &mut out.wildcards, &mut out.rule_count, true);
+      Self::intersect_against_wildcards(&ceiling.wildcards, &self.wildcards, &mut out.wildcards, &mut out.rule_count, false);
+      out
+    };
+    #[inline] fn matches_with_bit(&self, scheme_bit: u8, host: &str, port: Option<u16>) -> bool => {
+      bail_if!(self.exact.get(host).is_some_and(|r| r.matches(scheme_bit, port)), true);
+      match &self.wildcards {
+        HostRuleTable::Small(a) => { let (hb, buf) = (host.as_bytes(), a.buf.as_bytes()); for &(s, e, ref r) in &a.entries { let (s, e) = (s as usize, e as usize); let slen = e - s; bail_if!(hb.len() > slen && hb[hb.len() - slen - 1] == b'.' && hb[hb.len() - slen..] == buf[s..e] && r.matches(scheme_bit, port), true); } false }
+        HostRuleTable::Large(m) => !m.is_empty() && dot_suffixes(host).any(|suffix| m.get(suffix).is_some_and(|r| r.matches(scheme_bit, port))),
       }
-      HostRuleTable::Large(m) => !m.is_empty() && dot_suffixes(host).any(|suffix| m.get(suffix).is_some_and(|r| r.matches(scheme_bit, port))),
-    }
+    };
   }
 }
+const SMALL_CAP_SET_MAX: usize = 8;
 impl CapStringSet {
   methods! {
-    pub(super) fn from_hash_set(set: HashSet<String>) -> Self => Self { set: Arc::new(set) };
-    pub(super) fn from_arc(set: Arc<HashSet<String>>) -> Self => Self { set };
+    fn build_small(set: &HashSet<String>) -> Option<Arc<[Box<str>]>> => (!set.is_empty() && set.len() <= SMALL_CAP_SET_MAX).then(|| set.iter().map(|s| s.as_str().into()).collect());
+    pub(super) fn from_hash_set(set: HashSet<String>) -> Self => { let small = Self::build_small(&set); Self { set: Arc::new(set), small } };
+    pub(super) fn from_arc(set: Arc<HashSet<String>>) -> Self => { let small = Self::build_small(&set); Self { set, small } };
     #[inline] pub(super) fn as_hash_set(&self) -> &HashSet<String> => &self.set;
     #[inline] pub(super) fn is_empty(&self) -> bool => self.set.is_empty();
-    #[inline] pub(super) fn contains(&self, target: &str) -> bool => !self.set.is_empty() && self.set.contains(target);
+    #[inline] pub(super) fn contains(&self, target: &str) -> bool => match &self.small { Some(items) => items.iter().any(|s| s.as_ref() == target), None => !self.set.is_empty() && self.set.contains(target) };
     fn union(a: &Self, b: &Self) -> Self => { bail_if!(a.is_empty(), b.clone()); bail_if!(b.is_empty() || Arc::ptr_eq(&a.set, &b.set), a.clone()); let mut out = (*a.set).clone(); out.extend(b.set.iter().cloned()); Self::from_hash_set(out) };
     fn intersect(a: &Self, b: &Self) -> Self => { bail_if!(a.is_empty() || b.is_empty(), Self::default()); bail_if!(Arc::ptr_eq(&a.set, &b.set), a.clone()); let (small, large) = if a.set.len() <= b.set.len() { (&a.set, &b.set) } else { (&b.set, &a.set) }; Self::from_hash_set(small.iter().filter(|k| large.contains(*k)).cloned().collect()) };
   }
   fn extend<I: IntoIterator<Item = String>>(&mut self, items: I) {
-    Arc::make_mut(&mut self.set).extend(items);
+    let set = Arc::make_mut(&mut self.set);
+    set.extend(items);
+    self.small = Self::build_small(set);
   }
 }
 macro_rules! cap_set_accessors {
@@ -373,15 +305,12 @@ impl WasmCapabilitySet {
     fn combine(&self, other: &Self, hosts: Arc<OutboundHostMatcher>, f: fn(&CapStringSet, &CapStringSet) -> CapStringSet) -> Self => Self { allowed_inject: f(&self.allowed_inject, &other.allowed_inject), allowed_events: f(&self.allowed_events, &other.allowed_events), allowed_outbound_hosts: hosts, allowed_env: f(&self.allowed_env, &other.allowed_env), allowed_kv_stores: f(&self.allowed_kv_stores, &other.allowed_kv_stores), allowed_variables: f(&self.allowed_variables, &other.allowed_variables), allowed_provides: f(&self.allowed_provides, &other.allowed_provides) };
     pub fn from_manifest(m: &WasmPluginManifest) -> Result<Self, WasmHostError> => Ok(Self { allowed_inject: CapStringSet::from_hash_set(m.inject.clone()), allowed_events: CapStringSet::from_hash_set(m.allowed_events.clone()), allowed_outbound_hosts: Arc::new(OutboundHostMatcher::compile(m.allowed_outbound_hosts.iter().map(String::as_str))?), allowed_env: CapStringSet::from_hash_set(m.allowed_env.clone()), allowed_kv_stores: CapStringSet::from_hash_set(m.allowed_kv_stores.clone()), allowed_variables: CapStringSet::from_hash_set(m.allowed_variables.clone()), allowed_provides: CapStringSet::from_hash_set(m.allowed_provides.clone()) });
     pub fn clamp_to(&self, ceiling: &Self) -> Self => self.combine(ceiling, Arc::new(self.allowed_outbound_hosts.clamp_to(&ceiling.allowed_outbound_hosts)), CapStringSet::intersect);
+    pub fn merge(&self, other: &Self) -> Self => {
+      let hosts = if self.allowed_outbound_hosts.is_empty() { Arc::clone(&other.allowed_outbound_hosts) } else if other.allowed_outbound_hosts.is_empty() || Arc::ptr_eq(&self.allowed_outbound_hosts, &other.allowed_outbound_hosts) { Arc::clone(&self.allowed_outbound_hosts) } else { let mut m = (*self.allowed_outbound_hosts).clone(); m.merge((*other.allowed_outbound_hosts).clone()); Arc::new(m) };
+      self.combine(other, hosts, CapStringSet::union)
+    };
   }
-  cap_set_accessors! {
-    with_allowed_inject, allowed_inject => allowed_inject;
-    with_allowed_events, allowed_events => allowed_events;
-    with_allowed_env, allowed_env => allowed_env;
-    with_allowed_kv_stores, allowed_kv_stores => allowed_kv_stores;
-    with_allowed_variables, allowed_variables => allowed_variables;
-    with_allowed_provides, allowed_provides => allowed_provides;
-  }
+  cap_set_accessors! { with_allowed_inject, allowed_inject => allowed_inject; with_allowed_events, allowed_events => allowed_events; with_allowed_env, allowed_env => allowed_env; with_allowed_kv_stores, allowed_kv_stores => allowed_kv_stores; with_allowed_variables, allowed_variables => allowed_variables; with_allowed_provides, allowed_provides => allowed_provides; }
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, hosts: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = hosts.into_iter().collect();
     let compiled = OutboundHostMatcher::compile(pats.iter().map(AsRef::as_ref))?;
@@ -391,18 +320,6 @@ impl WasmCapabilitySet {
       Arc::make_mut(&mut self.allowed_outbound_hosts).merge(compiled)
     };
     Ok(self)
-  }
-  pub fn merge(&self, other: &Self) -> Self {
-    let hosts = if self.allowed_outbound_hosts.is_empty() {
-      Arc::clone(&other.allowed_outbound_hosts)
-    } else if other.allowed_outbound_hosts.is_empty() || Arc::ptr_eq(&self.allowed_outbound_hosts, &other.allowed_outbound_hosts) {
-      Arc::clone(&self.allowed_outbound_hosts)
-    } else {
-      let mut merged = (*self.allowed_outbound_hosts).clone();
-      merged.merge((*other.allowed_outbound_hosts).clone());
-      Arc::new(merged)
-    };
-    self.combine(other, hosts, CapStringSet::union)
   }
 }
 def_enum! { #[derive(Debug, Clone)] pub enum WasmCapabilityCeilingPolicy { Allowlist(WasmCapabilitySet), PerPlugin { ceilings: Arc<HashMap<String, WasmCapabilitySet>>, default: WasmCapabilitySet }, TrustGatedPassthrough { fallback: WasmCapabilitySet }, } }

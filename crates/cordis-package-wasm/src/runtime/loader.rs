@@ -18,7 +18,7 @@ use crate::{
   abi::WasmLogSink,
   error::{WasmErrorContext, WasmHostError, WasmLifecycleStage},
   limits::{WasmResourceLimits, WasmResourceProfile},
-  manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io},
+  manifest::{WasmPluginManifest, WasmWasiPolicy, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io},
   safe_open::{CapDir, is_symlink_io_error, open_dir_nofollow},
 };
 use cordis_core::{
@@ -52,7 +52,6 @@ def_struct! {
   #[derive(Debug, Clone, Default)] pub struct CompileOptions { pub envelope: Option<WasmSignedEnvelope>, pub manifest: Option<WasmPluginManifest>, pub skip_if_digest: Option<Blake3Hash>, }
   /// Options for building a Cordis [`Component`] via [`WasmPluginLoader::into_component`].
   #[derive(Clone, Default)] pub struct ComponentOptions { pub inject: Inject, pub manifest: Option<WasmPluginManifest>, pub observer: Option<WasmPluginObserver>, }
-  struct ComponentBuildParams { compiled: CompiledWasmPlugin, inject: Inject, limits: WasmResourceLimits, wasi_policy: WasmWasiPolicy, fs_root: Option<String>, capabilities: WasmCapabilitySet, capability_source: CapabilitySource, manifest_schema: Option<Arc<WasmConfigSchema>>, observer: Option<WasmPluginObserver>, }
   struct ModuleRootAnchor { canonical_root: PathBuf, dir: CapDir, }
   #[derive(Clone)] pub struct WasmPluginLoader {
     engine: Engine, linker: Arc<Linker<WasmStoreState>>, compilation_cache: Option<Cache>, limits: WasmResourceLimits, wasi_policy: WasmWasiPolicy,
@@ -114,40 +113,20 @@ impl WasmPluginLoader {
     /// Atomically replaces the active [`TrustStore`] without rebuilding the loader.
     pub fn replace_trust_store(&self, store: TrustStore) => { let next_gen = next_trust_store_gen(); *write(&self.trust_store) = (Arc::new(store), next_gen); self.trust_store_gen.store(next_gen, Ordering::Release); };
     fn load_trust_store(&self) -> (Arc<TrustStore>, u64) => { let guard = read(&self.trust_store); (Arc::clone(&guard.0), guard.1) };
-  }
-  fn build_with_log_sink(limits: WasmResourceLimits, log_sink: Option<WasmLogSink>) -> Result<Self, WasmHostError> {
-    let (built, dw) = (build_engine_components(&limits)?, WasmWasiPolicy::bounded_logger());
-    let (wasi_policy, cap, init_gen) = (clamp_wasi_with_limits(&dw, &dw, &limits), limits.max_cached_components, next_trust_store_gen());
-    Ok(Self {
-      engine: built.engine,
-      linker: built.linker,
-      compilation_cache: built.compilation_cache,
-      limits,
-      wasi_policy,
-      #[cfg(feature = "wasi-http")]
-      wasi_http: wasi_http::WasiHttpHostState::new(),
-      #[cfg(feature = "wasi-cloud")]
-      kv_store: None,
-      #[cfg(feature = "wasi-cloud")]
-      variables_store: None,
-      wasi_policy_error: None,
-      fs_root: None,
-      log_sink,
-      module_root: None,
-      module_root_anchor: Arc::default(),
-      capability_ceiling: WasmCapabilityCeilingPolicy::deny_all(),
-      trust_policy: WasmTrustPolicy::Strict,
-      trust_store: Arc::new(RwLock::new((Arc::new(TrustStore::new()), init_gen))),
-      trust_store_gen: Arc::new(AtomicU64::new(init_gen)),
-      verified_signatures: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
-      ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
-      component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
-      last_compiled: Arc::default(),
-      in_flight: Arc::default(),
-      tick_epoch: built.tick_epoch,
-      epoch_tick_interval: built.epoch_tick_interval,
-      compile_count: Arc::default(),
-    })
+    fn build_with_log_sink(limits: WasmResourceLimits, log_sink: Option<WasmLogSink>) -> Result<Self, WasmHostError> => {
+      let (built, dw) = (build_engine_components(&limits)?, WasmWasiPolicy::bounded_logger());
+      let (wasi_policy, cap, init_gen) = (clamp_wasi_with_limits(&dw, &dw, &limits), limits.max_cached_components, next_trust_store_gen());
+      Ok(Self {
+        engine: built.engine, linker: built.linker, compilation_cache: built.compilation_cache, limits, wasi_policy,
+        #[cfg(feature = "wasi-http")] wasi_http: wasi_http::WasiHttpHostState::new(),
+        #[cfg(feature = "wasi-cloud")] kv_store: None, #[cfg(feature = "wasi-cloud")] variables_store: None,
+        wasi_policy_error: None, fs_root: None, log_sink, module_root: None, module_root_anchor: Arc::default(), capability_ceiling: WasmCapabilityCeilingPolicy::deny_all(),
+        trust_policy: WasmTrustPolicy::Strict, trust_store: Arc::new(RwLock::new((Arc::new(TrustStore::new()), init_gen))), trust_store_gen: Arc::new(AtomicU64::new(init_gen)),
+        verified_signatures: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))), ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
+        component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))), last_compiled: Arc::default(), in_flight: Arc::default(),
+        tick_epoch: built.tick_epoch, epoch_tick_interval: built.epoch_tick_interval, compile_count: Arc::default(),
+      })
+    };
   }
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, h: I) -> Result<Self, WasmHostError> {
     let caps = self.capability_ceiling.as_allowlist_mut();
@@ -206,6 +185,7 @@ impl WasmPluginLoader {
   }
   methods! {
     fn record_ledger_event(&self, kind: &str, name: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) => record_wasm_ledger_event(&self.ledger, kind, name, digest, signer);
+    fn reject_unsigned(&self, plugin_name: String, digest: Blake3Hash) -> WasmHostError => { self.record_ledger_event("wasm.rejected", &plugin_name, digest, None); WasmHostError::UnsignedPluginRejected { plugin_name } };
     fn validate_loader_wasi_policy(&self) -> Result<(), WasmHostError> => self.wasi_policy_error.as_ref().map_or(Ok(()), |msg| Err(WasmHostError::InvalidManifest(msg.clone())));
   }
 }
@@ -233,16 +213,9 @@ impl WasmPluginLoader {
   }
   fn manifest_signature_eligible_for_passthrough(&self, m: &WasmPluginManifest) -> bool {
     let_or!(Some(ref env) = m.signature => return false);
-    let digest = match m.expected_blake3.as_deref() {
-      Some(hex) => match parse_blake3_hex(hex) {
-        Ok(d) => d,
-        Err(_) => return false,
-      },
-      None => env.body.artifact_digest,
-    };
+    let_or!(Ok(digest) = m.expected_blake3.as_deref().map_or(Ok(env.body.artifact_digest), parse_blake3_hex) => return false);
     let (store, _) = self.load_trust_store();
-    let md = manifest_canonical_digest(m);
-    self.verify_manifest_signature_with_store(&store, m, digest, env, md).is_ok()
+    self.verify_manifest_signature_with_store(&store, m, digest, env, manifest_canonical_digest(m)).is_ok()
   }
   #[inline]
   fn resolve_canonical_plugin_name<'a>(manifest_name: &'a str, compiled_name: &'a str, manifest_sig_verified: bool) -> &'a str {
@@ -289,90 +262,47 @@ impl WasmPluginLoader {
     fn read_verified_wasm_file(&self, path: &Path) -> Result<(PathBuf, Vec<u8>, Blake3Hash), WasmHostError> => { let resolved = self.resolve_confined_path_sync(path, false)?; let (bytes, display) = (self.read_resolved_file_bounded(&resolved, self.limits.max_wasm_module_bytes, false)?, resolved.display_path().to_path_buf()); validate_wasm_component_header(Some(&display), &bytes)?; let digest = blake3_hash(&bytes); Ok((display, bytes, digest)) };
     /// Wraps a [`CompiledWasmPlugin`] into a Cordis [`Component`] with optional manifest policy clamping and lifecycle observer.
     pub fn into_component(&self, compiled: CompiledWasmPlugin, options: ComponentOptions) -> Result<Component, WasmHostError> => self.build_component_from_compiled(compiled, options, None);
-  }
-  fn resolve_manifest_wasi_policy_with_limits(&self, m: &WasmPluginManifest, l: &WasmResourceLimits) -> Result<WasmWasiPolicy, WasmHostError> {
-    self.validate_loader_wasi_policy()?;
-    match &m.wasi {
-      Some(p) => {
-        p.validate()?;
-        Ok(clamp_wasi_with_limits(p, &self.wasi_policy, l))
+    fn resolve_manifest_wasi_policy_with_limits(&self, m: &WasmPluginManifest, l: &WasmResourceLimits) -> Result<WasmWasiPolicy, WasmHostError> => {
+      self.validate_loader_wasi_policy()?;
+      match &m.wasi {
+        Some(p) => { p.validate()?; Ok(clamp_wasi_with_limits(p, &self.wasi_policy, l)) }
+        None => { let mut req = self.wasi_policy.clone(); req.preopened_dirs.clear(); (req.allow_tcp, req.allow_udp, req.allow_ip_name_lookup, req.block_private_ips, req.allow_loopback) = (false, false, false, true, false); req.allowed_socket_addrs.clear(); req.allowed_bind_addrs.clear(); req.allowed_dns_hosts.clear(); Ok(clamp_wasi_with_limits(&req, &self.wasi_policy, l)) }
       }
-      None => {
-        let mut req = self.wasi_policy.clone();
-        req.preopened_dirs.clear();
-        (req.allow_tcp, req.allow_udp, req.allow_ip_name_lookup, req.block_private_ips, req.allow_loopback) = (false, false, false, true, false);
-        req.allowed_socket_addrs.clear();
-        req.allowed_bind_addrs.clear();
-        req.allowed_dns_hosts.clear();
-        Ok(clamp_wasi_with_limits(&req, &self.wasi_policy, l))
-      }
-    }
-  }
-  pub fn resolve_manifest_fs_root(&self, m: &WasmPluginManifest) -> Result<Option<String>, WasmHostError> {
-    let manifest_root = m.fs_root.as_deref().map(validate_fs_root).transpose()?;
-    let_or!((Some(loader_root), Some(manifest_root)) = (self.fs_root.as_deref(), manifest_root) => return Ok(None));
-    methods! { fn norm(p: &str) -> Vec<&str> => p.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect(); }
-    let (a, b) = (norm(loader_root), norm(&manifest_root));
-    let narrower = if b.starts_with(&a) {
-      &b
-    } else if a.starts_with(&b) {
-      &a
-    } else {
-      return Ok(None);
     };
-    bail_if!(narrower.is_empty(), Ok(None));
-    Ok(Some(narrower.join("/")))
-  }
-  #[inline]
-  fn lookup_cached_component(&self, digest: &Blake3Hash) -> Option<CachedCompiledPlugin> {
-    bail_if!(self.limits.max_cached_components == 0, None);
-    if let Some((d, c)) = read(&self.last_compiled).as_ref()
-      && d == digest
-    {
-      return Some(c.clone());
-    }
-    let mut cache = self.lock_cache();
-    let found = cache.get(digest).cloned()?;
-    *write(&self.last_compiled) = Some((*digest, found.clone()));
-    Some(found)
-  }
-  fn revalidate_compiled_signer(&self, compiled: &mut CompiledWasmPlugin, trust_store: &TrustStore, plugin_name: &str) -> Result<(), WasmHostError> {
-    let_or!(Some(key_id) = compiled.signer_key_id => return Ok(()));
-    if let Err(err) = revalidate_cached_signer(trust_store, key_id, compiled.verified_validity_window) {
-      when!(self.trust_policy == WasmTrustPolicy::Strict => { self.record_ledger_event("wasm.rejected", plugin_name, compiled.digest, Some(key_id)); return Err(err); });
-      compiled.signer_key_id = None;
-      compiled.verified_manifest_digest = None;
-      compiled.verified_manifest_envelope = None;
-      compiled.verified_validity_window = (None, None);
-    }
-    Ok(())
-  }
-  fn check_manifest_expected_digest(&self, manifest: &WasmPluginManifest, plugin_name: &str, digest: Blake3Hash) -> Result<(), WasmHostError> {
-    if let Some(ref hex) = manifest.expected_blake3 {
-      let expected = parse_blake3_hex(hex)?;
-      when!(digest != expected => { self.record_ledger_event("wasm.rejected", plugin_name, digest, None); return Err(WasmHostError::DigestMismatch { expected, actual: digest }); });
-    }
-    Ok(())
-  }
-  fn verify_manifest_integrity(
-    &self, trust_store: &TrustStore, manifest: &WasmPluginManifest, plugin_name: &str, digest: Blake3Hash, manifest_digest: Option<Blake3Hash>,
-  ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-    manifest.validate()?;
-    self.check_manifest_expected_digest(manifest, plugin_name, digest)?;
-    let signer_key_id = if let Some(ref env) = manifest.signature {
-      let md = manifest_digest.unwrap_or_else(|| manifest_canonical_digest(manifest));
-      self.verify_manifest_signature_with_store(trust_store, manifest, digest, env, md).inspect_err(|_| self.record_ledger_event("wasm.rejected", plugin_name, digest, Some(env.key_id)))?.signer_key_id
-    } else {
-      None
+    pub fn resolve_manifest_fs_root(&self, m: &WasmPluginManifest) -> Result<Option<String>, WasmHostError> => {
+      let manifest_root = m.fs_root.as_deref().map(validate_fs_root).transpose()?;
+      let_or!((Some(loader_root), Some(manifest_root)) = (self.fs_root.as_deref(), manifest_root) => return Ok(None));
+      fn norm(p: &str) -> Vec<&str> { p.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect() }
+      let (a, b) = (norm(loader_root), norm(&manifest_root));
+      let narrower = if b.starts_with(&a) { &b } else if a.starts_with(&b) { &a } else { return Ok(None) };
+      Ok((!narrower.is_empty()).then(|| narrower.join("/")))
     };
-    Ok(VerifiedWasmArtifact { digest, signer_key_id })
-  }
-  fn module_root_anchor_sync(&self) -> Result<Option<&ModuleRootAnchor>, WasmHostError> {
-    let_or!(Some(ref root) = self.module_root => return Ok(None));
-    when!(let Some(anchor) = self.module_root_anchor.get() => return Ok(Some(anchor)));
-    let canonical_root = std::fs::canonicalize(root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm module root {}: {e}", root.display())))?;
-    let dir = open_dir_nofollow(&canonical_root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm module root {}: {e}", root.display())))?;
-    Ok(Some(self.module_root_anchor.get_or_init(|| ModuleRootAnchor { canonical_root, dir })))
+    #[inline] fn lookup_cached_component(&self, digest: &Blake3Hash) -> Option<CachedCompiledPlugin> => { bail_if!(self.limits.max_cached_components == 0, None); when!(let Some((d, c)) = read(&self.last_compiled).as_ref() => when!(d == digest => return Some(c.clone()))); let found = self.lock_cache().get(digest).cloned()?; *write(&self.last_compiled) = Some((*digest, found.clone())); Some(found) };
+    fn revalidate_compiled_signer(&self, compiled: &mut CompiledWasmPlugin, trust_store: &TrustStore, plugin_name: &str) -> Result<(), WasmHostError> => {
+      let_or!(Some(key_id) = compiled.signer_key_id => return Ok(()));
+      when!(let Err(err) = revalidate_cached_signer(trust_store, key_id, compiled.verified_validity_window) => { when!(self.trust_policy == WasmTrustPolicy::Strict => { self.record_ledger_event("wasm.rejected", plugin_name, compiled.digest, Some(key_id)); return Err(err); }); (compiled.signer_key_id, compiled.verified_manifest_digest, compiled.verified_manifest_envelope, compiled.verified_validity_window) = (None, None, None, (None, None)); });
+      Ok(())
+    };
+    fn check_manifest_expected_digest(&self, manifest: &WasmPluginManifest, plugin_name: &str, digest: Blake3Hash) -> Result<(), WasmHostError> => {
+      when!(let Some(ref hex) = manifest.expected_blake3 => { let expected = parse_blake3_hex(hex)?; when!(digest != expected => { self.record_ledger_event("wasm.rejected", plugin_name, digest, None); return Err(WasmHostError::DigestMismatch { expected, actual: digest }); }); });
+      Ok(())
+    };
+    fn verify_manifest_integrity(&self, trust_store: &TrustStore, manifest: &WasmPluginManifest, plugin_name: &str, digest: Blake3Hash, manifest_digest: Option<Blake3Hash>) -> Result<VerifiedWasmArtifact, WasmHostError> => {
+      manifest.validate()?;
+      self.check_manifest_expected_digest(manifest, plugin_name, digest)?;
+      let signer_key_id = match manifest.signature {
+        Some(ref env) => self.verify_manifest_signature_with_store(trust_store, manifest, digest, env, manifest_digest.unwrap_or_else(|| manifest_canonical_digest(manifest))).inspect_err(|_| self.record_ledger_event("wasm.rejected", plugin_name, digest, Some(env.key_id)))?.signer_key_id,
+        None => None,
+      };
+      Ok(VerifiedWasmArtifact { digest, signer_key_id })
+    };
+    fn module_root_anchor_sync(&self) -> Result<Option<&ModuleRootAnchor>, WasmHostError> => {
+      let_or!(Some(ref root) = self.module_root => return Ok(None));
+      when!(let Some(anchor) = self.module_root_anchor.get() => return Ok(Some(anchor)));
+      let canonical_root = std::fs::canonicalize(root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm module root {}: {e}", root.display())))?;
+      let dir = open_dir_nofollow(&canonical_root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm module root {}: {e}", root.display())))?;
+      Ok(Some(self.module_root_anchor.get_or_init(|| ModuleRootAnchor { canonical_root, dir })))
+    };
   }
   fn resolve_confined_path_sync(&self, path: &Path, is_sig: bool) -> Result<ResolvedModuleTarget<'_>, WasmHostError> {
     if is_sig {
@@ -466,10 +396,7 @@ impl WasmPluginLoader {
     let effective_env = if let Some(env) = envelope {
       Some(env)
     } else if require_signature && manifest.as_ref().is_none_or(|m| m.signature.is_none()) {
-      let Some(p) = path.as_deref() else {
-        self.record_ledger_event("wasm.rejected", &source_name, digest, None);
-        return Err(WasmHostError::UnsignedPluginRejected { plugin_name: source_name });
-      };
+      let_or!(Some(p) = path.as_deref() => return Err(self.reject_unsigned(source_name, digest)));
       Some(self.load_sidecar_envelope_sync(p, &source_name, &bytes, Some(digest))?)
     } else {
       None
@@ -657,30 +584,23 @@ impl WasmPluginLoader {
           || (m.has_policy_overrides() && !manifest_sig_verified)
           || (!manifest_sig_verified && !trimmed_m_name.is_empty() && trimmed_m_name != trimmed_compiled_name))
       {
-        self.record_ledger_event("wasm.rejected", &plugin_name, digest, None);
-        return Err(WasmHostError::UnsignedPluginRejected { plugin_name });
+        return Err(self.reject_unsigned(plugin_name, digest));
       }
       let limits = self.resolve_manifest_limits(m)?;
       let (wasi, fs_root) = (self.resolve_manifest_wasi_policy_with_limits(m, &limits)?, self.resolve_manifest_fs_root(m)?);
       let canonical_name = Self::resolve_canonical_plugin_name(trimmed_m_name, trimmed_compiled_name, manifest_sig_verified);
       let trust_verified = compiled.signer_key_id().is_some() && (!m.has_policy_overrides() || manifest_sig_verified);
       let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, canonical_name, trust_verified);
-      let inject = if !options.inject.names().is_empty() {
-        options.inject
-      } else if caps.allowed_inject().is_empty() {
-        Inject::default()
-      } else {
-        Inject::from_names(caps.allowed_inject().iter().cloned())
-      };
+      let inject = if !options.inject.names().is_empty() { options.inject } else { Inject::from_names(caps.allowed_inject().iter().cloned()) };
       when!(canonical_name != compiled.name() => compiled.name = canonical_name.to_owned());
       (inject, limits, wasi, fs_root, caps, CapabilitySource::Manifest, m.config_schema.clone().map(Arc::new))
     } else {
       let plugin_name = compiled.name().to_owned();
       self.revalidate_compiled_signer(&mut compiled, &trust_store, &plugin_name)?;
-      if self.trust_policy == WasmTrustPolicy::Strict && (compiled.signer_key_id().is_none() || compiled.verified_manifest_digest().is_some()) {
-        self.record_ledger_event("wasm.rejected", &plugin_name, compiled.digest(), None);
-        return Err(WasmHostError::UnsignedPluginRejected { plugin_name });
-      }
+      bail_if!(
+        self.trust_policy == WasmTrustPolicy::Strict && (compiled.signer_key_id().is_none() || compiled.verified_manifest_digest().is_some()),
+        Err(self.reject_unsigned(plugin_name, compiled.digest()))
+      );
       self.validate_loader_wasi_policy()?;
       (
         options.inject,
@@ -692,10 +612,6 @@ impl WasmPluginLoader {
         None,
       )
     };
-    Ok(self.build_component(ComponentBuildParams { compiled, inject, limits, wasi_policy, fs_root, capabilities, capability_source, manifest_schema, observer: options.observer }))
-  }
-  fn build_component(&self, params: ComponentBuildParams) -> Component {
-    let ComponentBuildParams { compiled, inject, limits, wasi_policy, fs_root, capabilities, capability_source, manifest_schema, observer } = params;
     let component_name = compiled.name;
     #[cfg(feature = "wasi-http")]
     let max_open_http_streams = limits.max_open_http_streams;
@@ -717,12 +633,15 @@ impl WasmPluginLoader {
       capabilities: Arc::new(capabilities),
       capability_source,
       manifest_schema,
-      observer,
+      observer: options.observer,
       tick_epoch: Arc::clone(&self.tick_epoch),
       ledger: Arc::clone(&self.ledger),
       digest: compiled.digest,
       signer: compiled.signer_key_id,
     });
+    Ok(Self::build_component(component_name, inject, spec))
+  }
+  fn build_component(component_name: String, inject: Inject, spec: Arc<ComponentSpec>) -> Component {
     Component::from_executor(Arc::new(move |ctx, raw_config| {
       let spec = Arc::clone(&spec);
       Box::pin(async move {

@@ -27,40 +27,10 @@ pub(super) type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 pub(super) type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 pub(super) const MAX_GUEST_ERROR_BYTES: usize = 4 * 1024;
 const FALLBACK_CHECKIN_DISPOSE_TIMEOUT: Duration = Duration::from_secs(5);
-pub(super) fn truncate_guest_error(mut msg: String) -> String {
-  if msg.len() > MAX_GUEST_ERROR_BYTES {
-    let end = msg.floor_char_boundary(MAX_GUEST_ERROR_BYTES);
-    msg.truncate(end);
-  }
-  msg
-}
-trait PermitSource: Send {
-  type Permit: Send;
-  fn try_acquire(&self) -> Result<Self::Permit, tokio::sync::TryAcquireError>;
-  fn acquire(self) -> impl Future<Output = Result<Self::Permit, tokio::sync::AcquireError>> + Send;
-}
-struct BorrowedPermitSource<'b>(&'b tokio::sync::Semaphore);
-impl<'b> PermitSource for BorrowedPermitSource<'b> {
-  type Permit = tokio::sync::SemaphorePermit<'b>;
-  methods! { fn try_acquire(&self) -> Result<Self::Permit, tokio::sync::TryAcquireError> => self.0.try_acquire(); }
-  fn acquire(self) -> impl Future<Output = Result<Self::Permit, tokio::sync::AcquireError>> + Send {
-    self.0.acquire()
-  }
-}
-#[cfg(feature = "wasi-http")]
-struct OwnedPermitSource(Arc<tokio::sync::Semaphore>);
-#[cfg(feature = "wasi-http")]
-impl PermitSource for OwnedPermitSource {
-  type Permit = tokio::sync::OwnedSemaphorePermit;
-  methods! { fn try_acquire(&self) -> Result<Self::Permit, tokio::sync::TryAcquireError> => Arc::clone(&self.0).try_acquire_owned(); }
-  fn acquire(self) -> impl Future<Output = Result<Self::Permit, tokio::sync::AcquireError>> + Send {
-    self.0.acquire_owned()
-  }
-}
+methods! { pub(super) fn truncate_guest_error(msg: String) -> String => { let mut msg = msg; when!(msg.len() > MAX_GUEST_ERROR_BYTES => msg.truncate(msg.floor_char_boundary(MAX_GUEST_ERROR_BYTES))); msg }; }
 def_struct! {
-  struct CheckedOutInstance<P> {
-    live: LivePluginInstance, permit: P, next_stack: ActivePluginStack, deadline: Option<Option<tokio::time::Instant>>, dispose_rx: Option<watch::Receiver<bool>>,
-  }
+  struct CheckedOutInstance<P> { live: LivePluginInstance, permit: P, next_stack: ActivePluginStack, deadline: Option<Option<tokio::time::Instant>>, dispose_rx: Option<watch::Receiver<bool>>, }
+  #[derive(Clone)] pub(super) struct CachedCompiledPlugin { pub(super) plugin_pre: Arc<PluginPre>, }
 }
 pub(super) enum PluginPre {
   CordisPlugin(bindings::PluginPre<WasmStoreState>),
@@ -68,13 +38,7 @@ pub(super) enum PluginPre {
   WasiHttpProxy(wasi_http::WasiHttpProxyPre),
 }
 impl PluginPre {
-  pub(super) fn world(&self) -> WasmComponentWorld {
-    match self {
-      Self::CordisPlugin(_) => WasmComponentWorld::CordisPlugin,
-      #[cfg(feature = "wasi-http")]
-      Self::WasiHttpProxy(_) => WasmComponentWorld::WasiHttpProxy,
-    }
-  }
+  methods! { pub(super) fn world(&self) -> WasmComponentWorld => match self { Self::CordisPlugin(_) => WasmComponentWorld::CordisPlugin, #[cfg(feature = "wasi-http")] Self::WasiHttpProxy(_) => WasmComponentWorld::WasiHttpProxy }; }
   pub(super) async fn instantiate_async(&self, store: &mut Store<WasmStoreState>) -> wasmtime::Result<LiveBindings> {
     match self {
       Self::CordisPlugin(pre) => Ok(LiveBindings::CordisPlugin(pre.instantiate_async(store).await?)),
@@ -87,10 +51,6 @@ pub(super) enum LiveBindings {
   CordisPlugin(bindings::Plugin),
   #[cfg(feature = "wasi-http")]
   WasiHttpProxy(wasi_http::WasiHttpProxy),
-}
-#[derive(Clone)]
-pub(super) struct CachedCompiledPlugin {
-  pub(super) plugin_pre: Arc<PluginPre>,
 }
 pub(super) type InFlightCompileOutcome = Option<Result<CachedCompiledPlugin, String>>;
 pub(super) type InFlightCompileSender = watch::Sender<InFlightCompileOutcome>;
@@ -110,72 +70,34 @@ impl CompiledWasmPlugin {
     pub fn digest(&self) -> Blake3Hash => self.digest;
     pub fn signer_key_id(&self) -> Option<Blake3Hash> => self.signer_key_id;
     pub fn verified_manifest_digest(&self) -> Option<Blake3Hash> => self.verified_manifest_digest;
-  }
-  #[doc(hidden)]
-  pub fn same_pre(&self, other: &Self) -> bool {
-    Arc::ptr_eq(&self.plugin_pre, &other.plugin_pre)
+    #[doc(hidden)] pub fn same_pre(&self, other: &Self) -> bool => Arc::ptr_eq(&self.plugin_pre, &other.plugin_pre);
   }
 }
-#[derive(Clone)]
-pub(super) enum ActivePluginStack {
-  Inline { ids: [u64; 2], len: u8 },
-  Heap(Vec<u64>),
-}
+def_enum! { #[derive(Clone)] pub(super) enum ActivePluginStack { Inline { ids: [u64; 2], len: u8 }, Heap(Vec<u64>), } }
 impl ActivePluginStack {
-  #[inline]
-  pub(super) fn single(fiber_id: u64) -> Self {
-    Self::Inline { ids: [fiber_id, 0], len: 1 }
-  }
-  #[inline]
-  pub(super) fn push_cloned(&self, fiber_id: u64) -> Self {
-    let slice = match self {
-      Self::Inline { ids, len } if (*len as usize) < ids.len() => {
-        let mut next = *ids;
-        next[*len as usize] = fiber_id;
-        return Self::Inline { ids: next, len: *len + 1 };
-      }
-      Self::Inline { ids, .. } => ids.as_slice(),
-      Self::Heap(v) => v.as_slice(),
+  methods! {
+    #[inline] pub(super) fn single(fiber_id: u64) -> Self => Self::Inline { ids: [fiber_id, 0], len: 1 };
+    #[inline] pub(super) fn push_cloned(&self, fiber_id: u64) -> Self => {
+      let slice = match self { Self::Inline { ids, len } if (*len as usize) < ids.len() => { let mut next = *ids; next[*len as usize] = fiber_id; return Self::Inline { ids: next, len: *len + 1 }; } Self::Inline { ids, .. } => ids.as_slice(), Self::Heap(v) => v.as_slice() };
+      let mut next = Vec::with_capacity(slice.len() + 1);
+      next.extend_from_slice(slice);
+      next.push(fiber_id);
+      Self::Heap(next)
     };
-    let mut next = Vec::with_capacity(slice.len() + 1);
-    next.extend_from_slice(slice);
-    next.push(fiber_id);
-    Self::Heap(next)
-  }
-  #[inline]
-  pub(super) fn count(&self, fiber_id: u64) -> usize {
-    let slice = match self {
-      Self::Inline { ids, len } => &ids[..*len as usize],
-      Self::Heap(v) => v.as_slice(),
-    };
-    slice.iter().filter(|&&id| id == fiber_id).count()
+    #[inline] pub(super) fn count(&self, fiber_id: u64) -> usize => match self { Self::Inline { ids, len } => &ids[..*len as usize], Self::Heap(v) => v.as_slice() }.iter().filter(|&&id| id == fiber_id).count();
   }
 }
-tokio::task_local! {
-  static ACTIVE_PLUGIN_STACK: ActivePluginStack;
+tokio::task_local! { static ACTIVE_PLUGIN_STACK: ActivePluginStack; }
+methods! {
+  pub(super) fn active_plugin_fiber_depth(fiber_id: u64) -> usize => ACTIVE_PLUGIN_STACK.try_with(|s| s.count(fiber_id)).unwrap_or(0);
+  pub(super) fn try_push_active_plugin_fiber(fiber_id: u64) -> Result<ActivePluginStack, usize> => ACTIVE_PLUGIN_STACK.try_with(|s| { let d = s.count(fiber_id); if d >= 1 { Err(d) } else { Ok(s.push_cloned(fiber_id)) } }).unwrap_or_else(|_| Ok(ActivePluginStack::single(fiber_id)));
+  pub(super) fn current_active_plugin_stack() -> Option<ActivePluginStack> => ACTIVE_PLUGIN_STACK.try_with(Clone::clone).ok();
 }
-methods! { pub(super) fn active_plugin_fiber_depth(fiber_id: u64) -> usize => ACTIVE_PLUGIN_STACK.try_with(|s| s.count(fiber_id)).unwrap_or(0); }
-pub(super) fn try_push_active_plugin_fiber(fiber_id: u64) -> Result<ActivePluginStack, usize> {
-  match ACTIVE_PLUGIN_STACK.try_with(|s| {
-    let d = s.count(fiber_id);
-    if d >= 1 { Err(d) } else { Ok(s.push_cloned(fiber_id)) }
-  }) {
-    Ok(res) => res,
-    Err(_) => Ok(ActivePluginStack::single(fiber_id)),
-  }
-}
-pub(super) async fn with_active_plugin_fiber<F, T>(fiber_id: u64, fut: F) -> T
-where
-  F: Future<Output = T>,
-{
+pub(super) async fn with_active_plugin_fiber<F: Future<Output = T>, T>(fiber_id: u64, fut: F) -> T {
   let next = ACTIVE_PLUGIN_STACK.try_with(|s| s.push_cloned(fiber_id)).unwrap_or_else(|_| ActivePluginStack::single(fiber_id));
   ACTIVE_PLUGIN_STACK.scope(next, fut).await
 }
-methods! { pub(super) fn current_active_plugin_stack() -> Option<ActivePluginStack> => ACTIVE_PLUGIN_STACK.try_with(Clone::clone).ok(); }
-pub(super) async fn with_inherited_plugin_stack<F, T>(stack: Option<ActivePluginStack>, fut: F) -> T
-where
-  F: Future<Output = T>,
-{
+pub(super) async fn with_inherited_plugin_stack<F: Future<Output = T>, T>(stack: Option<ActivePluginStack>, fut: F) -> T {
   match stack {
     Some(stack) => ACTIVE_PLUGIN_STACK.scope(stack, fut).await,
     None => fut.await,
@@ -240,19 +162,6 @@ impl Drop for InFlightCompileGuard {
   methods! { fn drop(&mut self) => { let mut map = lock(&self.map); when!(map.get(&self.digest).is_some_and(|e| e.same_channel(&self.tx)) => map.remove(&self.digest)); }; }
 }
 def_struct! { struct CallRaceState { timeout: Option<Duration>, deadline: Option<Option<tokio::time::Instant>>, dispose_rx: Option<watch::Receiver<bool>>, } }
-#[cfg(feature = "wasi-http")]
-struct CheckinContext<'a, P> {
-  host: &'a PluginInstanceHost,
-  plugin_name: &'a str,
-  live: LivePluginInstance,
-  permit: P,
-  hops: u8,
-  started: Option<Instant>,
-  initial_fuel: u64,
-  timeout: Option<Duration>,
-  deadline: &'a mut Option<Option<tokio::time::Instant>>,
-  dispose_rx: &'a mut Option<watch::Receiver<bool>>,
-}
 #[derive(Clone)]
 pub struct WasmPluginHandle {
   pub(super) plugin_name: Arc<str>,
@@ -309,9 +218,11 @@ impl WasmPluginHandle {
     let Some(live) = lock(&self.host.idle).pop_back() else { return Ok(None) };
     Ok(Some(CheckedOutInstance { live, permit, next_stack, deadline: None, dispose_rx: None }))
   }
-  async fn checkout_instance_with_permit<'a, P, L>(&self, stage: WasmLifecycleStage, label: &L, permits: P) -> Result<CheckedOutInstance<P::Permit>, WasmHostError>
+  async fn checkout_instance_with_permit<'a, P, F, L>(
+    &self, stage: WasmLifecycleStage, label: &L, try_acq: impl FnOnce() -> Result<P, tokio::sync::TryAcquireError>, acq: impl FnOnce() -> F,
+  ) -> Result<CheckedOutInstance<P>, WasmHostError>
   where
-    P: PermitSource,
+    F: Future<Output = Result<P, tokio::sync::AcquireError>>,
     L: Fn() -> Cow<'a, str>,
   {
     let disposed = || self.state_err(stage, label().as_ref(), "disposed");
@@ -319,11 +230,11 @@ impl WasmPluginHandle {
     let fiber_id = self.host.resources.fiber_id();
     let (next_stack, timeout) = (try_push_active_plugin_fiber(fiber_id).map_err(|d| self.reentrant_err(stage, label().as_ref(), fiber_id, d))?, self.host.factory.spec.limits.max_call_duration);
     let (mut deadline, mut dispose_rx) = (None, None);
-    let permit = match permits.try_acquire() {
+    let permit = match try_acq() {
       Ok(permit) => permit,
       Err(tokio::sync::TryAcquireError::Closed) => return Err(disposed()),
       Err(tokio::sync::TryAcquireError::NoPermits) => {
-        let raced = race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), permits.acquire()).await;
+        let raced = race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), acq()).await;
         self.map_race_err(stage, label, raced)?.map_err(|_| disposed())?
       }
     };
@@ -334,14 +245,14 @@ impl WasmPluginHandle {
   where
     L: Fn() -> Cow<'a, str>,
   {
-    self.checkout_instance_with_permit(stage, label, BorrowedPermitSource(&self.host.permits)).await
+    self.checkout_instance_with_permit(stage, label, || self.host.permits.try_acquire(), || self.host.permits.acquire()).await
   }
   #[cfg(feature = "wasi-http")]
   async fn checkout_instance_owned<'a, L>(&self, stage: WasmLifecycleStage, label: &L) -> Result<CheckedOutInstance<tokio::sync::OwnedSemaphorePermit>, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
   {
-    self.checkout_instance_with_permit(stage, label, OwnedPermitSource(Arc::clone(&self.host.permits))).await
+    self.checkout_instance_with_permit(stage, label, || Arc::clone(&self.host.permits).try_acquire_owned(), || Arc::clone(&self.host.permits).acquire_owned()).await
   }
   fn drain_expired_idle(idle: &mut std::collections::VecDeque<LivePluginInstance>, now: tokio::time::Instant) -> Vec<LivePluginInstance> {
     let mut expired = Vec::new();
@@ -387,20 +298,10 @@ impl WasmPluginHandle {
     Ok(CheckedOutInstance { live, permit, next_stack, deadline, dispose_rx })
   }
   fn record_obs(host: &PluginInstanceHost, live: &LivePluginInstance, started: Option<Instant>, initial_fuel: u64, on_timeout: bool) {
-    if let (Some(obs), Some(started)) = (&host.factory.spec.observer, started) {
-      let pending = live.store.data().pending_wasi_fuel.load(Ordering::Relaxed);
-      let consumed = match live.store.get_fuel() {
-        Ok(rem) => initial_fuel.saturating_sub(rem).saturating_add(pending),
-        Err(_) => {
-          if on_timeout {
-            live.limits.initial_fuel.unwrap_or(0)
-          } else {
-            pending
-          }
-        }
-      };
-      obs.record_invocation(consumed, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
-    }
+    let_or!((Some(obs), Some(started)) = (&host.factory.spec.observer, started) => return);
+    let pending = live.store.data().pending_wasi_fuel.load(Ordering::Relaxed);
+    let consumed = live.store.get_fuel().map_or_else(|_| if on_timeout { live.limits.initial_fuel.unwrap_or(0) } else { pending }, |rem| initial_fuel.saturating_sub(rem).saturating_add(pending));
+    obs.record_invocation(consumed, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
   }
   #[inline]
   fn checkin_sync<P>(
@@ -438,12 +339,14 @@ impl WasmPluginHandle {
     drop(permit);
     (expired_on_checkin, discarded)
   }
-  #[cfg(feature = "wasi-http")]
-  async fn checkin_instance<P>(ctx: CheckinContext<'_, P>) {
-    let (expired_on_checkin, discarded) = Self::checkin_sync(ctx.host, ctx.live, ctx.permit, ctx.hops, ctx.started, ctx.initial_fuel);
-    if !expired_on_checkin.is_empty() || discarded.is_some() {
-      Self::dispose_checked_in(ctx.host, ctx.plugin_name, expired_on_checkin, discarded, ctx.timeout, ctx.deadline, ctx.dispose_rx).await;
-    }
+  #[inline]
+  async fn checkin_and_dispose<P>(
+    host: &PluginInstanceHost, plugin_name: &str, live: LivePluginInstance, permit: P, meta: (u8, Option<Instant>, u64, Option<Duration>), deadline: &mut Option<Option<tokio::time::Instant>>,
+    dispose_rx: &mut Option<watch::Receiver<bool>>,
+  ) {
+    let (hops, started, initial_fuel, timeout) = meta;
+    let (expired, discarded) = Self::checkin_sync(host, live, permit, hops, started, initial_fuel);
+    when!(!expired.is_empty() || discarded.is_some() => Self::dispose_checked_in(host, plugin_name, expired, discarded, timeout, deadline, dispose_rx).await);
   }
   pub(super) async fn run_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
   where
@@ -455,50 +358,29 @@ impl WasmPluginHandle {
       Some(checked_out) => checked_out,
       None => self.checkout_instance_slow(stage, &label).await?,
     };
-    let initial_fuel = match live.arm_invocation(live.limits.initial_fuel, hops) {
-      Ok(fuel) => fuel,
-      Err(err) => {
-        let lbl = label();
-        drop(live);
-        return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.host.factory.spec.limits, err, None));
-      }
-    };
+    let initial_fuel =
+      live.arm_invocation(live.limits.initial_fuel, hops).map_err(|err| contextualize_wasmtime_error(&self.plugin_name, stage, Some(label().as_ref()), &self.host.factory.spec.limits, err, None))?;
     let started = self.host.factory.spec.observer.as_ref().map(|_| Instant::now());
     let call_outcome =
       race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, f(&mut live))).await;
     let result = match call_outcome {
-      None => {
-        drop(live);
-        return Err(self.state_err(stage, label().as_ref(), "disposed"));
-      }
+      None => return Err(self.state_err(stage, label().as_ref(), "disposed")),
       Some(Ok(res)) => res,
       Some(Err(dur)) => {
         let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
         Self::record_obs(&self.host, &live, started, initial_fuel, true);
-        drop(live);
         return Err(self.timeout_err(stage, label().as_ref(), dur));
       }
     };
-    match result {
+    let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
+    match result.and_then(|guest_res| fuel_res.map(|()| guest_res)) {
       Ok(guest_res) => {
-        if let Err(err) = reconcile_wasi_fuel(&mut live.store.as_context_mut()) {
-          Self::record_obs(&self.host, &live, started, initial_fuel, false);
-          let mapped = Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err);
-          drop(live);
-          return Err(mapped);
-        }
-        let (expired_on_checkin, discarded) = Self::checkin_sync(&self.host, live, permit, hops, started, initial_fuel);
-        if !expired_on_checkin.is_empty() || discarded.is_some() {
-          Self::dispose_checked_in(&self.host, &self.plugin_name, expired_on_checkin, discarded, timeout, &mut deadline, &mut dispose_rx).await;
-        }
+        Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, (hops, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
         guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(stage, label().as_ref())))
       }
       Err(err) => {
-        let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
         Self::record_obs(&self.host, &live, started, initial_fuel, false);
-        let mapped = Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err);
-        drop(live);
-        Err(mapped)
+        Err(Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err))
       }
     }
   }
@@ -653,12 +535,10 @@ impl WasmPluginHandle {
         if let Err(err) = reconcile_wasi_fuel(&mut live.store.as_context_mut()) {
           let mapped = Self::map_wasmtime_call_err(&host, &plugin_name, stage, label_str, &mut live, err);
           record_err(&mut inv_guard, &live, &mapped);
-          drop(live);
           return Err(mapped);
         }
         inv_guard.recorded = true;
-        Self::checkin_instance(CheckinContext { host: &host, plugin_name: &plugin_name, live, permit, hops: 0, started, initial_fuel, timeout, deadline: &mut deadline, dispose_rx: &mut dispose_rx })
-          .await;
+        Self::checkin_and_dispose(&host, &plugin_name, live, permit, (0, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
         return Ok(());
       }
       let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
@@ -676,7 +556,6 @@ impl WasmPluginHandle {
         Some(Ok(Ok(()))) => return Ok(()),
       };
       record_err(&mut inv_guard, &live, &mapped);
-      drop(live);
       Err(mapped)
     }));
     enum PollOutcome {
@@ -742,22 +621,12 @@ impl WasmPluginHandle {
     let bytes = self.call_service_bytes(service, method, &payload).await?;
     decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))
   }
-  #[cfg(feature = "wasi-http")]
-  #[doc(hidden)]
-  pub fn wasi_http_peak_tracked_resources(&self) -> usize {
-    self.host.wasi_http_peak_tracked.load(Ordering::Relaxed)
+  methods! {
+    #[cfg(feature = "wasi-http")] #[doc(hidden)] pub fn wasi_http_peak_tracked_resources(&self) -> usize => self.host.wasi_http_peak_tracked.load(Ordering::Relaxed);
+    pub fn health(&self) -> WasmPluginHealth => if self.host.disposed.load(Ordering::Acquire) { WasmPluginHealth::Disposed } else if self.host.disposing.load(Ordering::Acquire) || self.host.factory.aborted.load(Ordering::Acquire) { WasmPluginHealth::Aborted } else { WasmPluginHealth::Healthy };
   }
   pub async fn is_alive(&self) -> bool {
     !self.host.disposing.load(Ordering::Acquire) && !self.host.disposed.load(Ordering::Acquire)
-  }
-  pub fn health(&self) -> WasmPluginHealth {
-    if self.host.disposed.load(Ordering::Acquire) {
-      WasmPluginHealth::Disposed
-    } else if self.host.disposing.load(Ordering::Acquire) || self.host.factory.aborted.load(Ordering::Acquire) {
-      WasmPluginHealth::Aborted
-    } else {
-      WasmPluginHealth::Healthy
-    }
   }
 }
 def_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum WasmPluginHealth { Healthy, Aborted, Disposed, } }
@@ -767,9 +636,17 @@ def_struct! {
     pub avg_latency_us: u64,
   }
 }
-#[derive(Clone, Default)]
-pub struct WasmPluginHandleSlot {
-  pub(super) inner: Arc<RwLock<Option<WasmPluginHandle>>>,
+def_struct! {
+  #[derive(Clone, Default)] pub struct WasmPluginHandleSlot { pub(super) inner: Arc<RwLock<Option<WasmPluginHandle>>>, }
+  #[derive(Default)] pub(super) struct ObserverInner {
+    // Type-erased `WasmPluginHandle` to break auto-trait (`Send`/`Sync`) recursion
+    // through `WasmPluginObserver -> WasmPluginHandle -> InstancePool -> Context`.
+    pub(super) latest_handle: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
+    pub(super) dropped_events: AtomicU64, pub(super) error_count: AtomicU64, pub(super) invocation_count: AtomicU64, pub(super) total_fuel_consumed: AtomicU64,
+    pub(super) last_fuel_consumed: AtomicU64, pub(super) total_latency_us: AtomicU64, pub(super) max_latency_us: AtomicU64,
+    pub(super) has_drop_hook: AtomicBool, pub(super) has_error_hook: AtomicBool, pub(super) on_event_dropped: Mutex<Option<WasmEventDropHook>>, pub(super) on_error: Mutex<Option<WasmPluginErrorHook>>,
+  }
+  #[derive(Clone, Default)] pub struct WasmPluginObserver { pub(super) inner: Arc<ObserverInner>, }
 }
 impl WasmPluginHandleSlot {
   methods! {
@@ -779,45 +656,18 @@ impl WasmPluginHandleSlot {
     pub fn clear(&self) => { *write(&self.inner) = None; };
   }
 }
-def_struct! {
-  #[derive(Default)] pub(super) struct ObserverInner {
-    // Type-erased `WasmPluginHandle` to break auto-trait (`Send`/`Sync`) recursion
-    // through `WasmPluginObserver -> WasmPluginHandle -> InstancePool -> Context`.
-    pub(super) latest_handle: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
-    pub(super) dropped_events: AtomicU64, pub(super) error_count: AtomicU64, pub(super) invocation_count: AtomicU64, pub(super) total_fuel_consumed: AtomicU64,
-    pub(super) last_fuel_consumed: AtomicU64, pub(super) total_latency_us: AtomicU64, pub(super) max_latency_us: AtomicU64,
-    pub(super) has_drop_hook: AtomicBool, pub(super) has_error_hook: AtomicBool, pub(super) on_event_dropped: Mutex<Option<WasmEventDropHook>>, pub(super) on_error: Mutex<Option<WasmPluginErrorHook>>,
-  }
-}
-#[derive(Clone, Default)]
-pub struct WasmPluginObserver {
-  pub(super) inner: Arc<ObserverInner>,
-}
-macro_rules! observer_atomic_getters {
-  ($($fn:ident => $field:ident),+ $(,)?) => {
-    impl WasmPluginObserver {
-      $(
-        pub fn $fn(&self) -> u64 {
-          self.inner.$field.load(Ordering::Acquire)
-        }
-      )+
-    }
-  };
-}
-observer_atomic_getters!(
-  dropped_event_count => dropped_events,
-  error_count => error_count,
-  invocation_count => invocation_count,
-  total_fuel_consumed => total_fuel_consumed,
-  last_fuel_consumed => last_fuel_consumed,
-  total_latency_us => total_latency_us,
-  max_latency_us => max_latency_us,
-);
+macro_rules! observer_atomic_getters { ($($fn:ident => $field:ident),+ $(,)?) => { impl WasmPluginObserver { $(pub fn $fn(&self) -> u64 { self.inner.$field.load(Ordering::Acquire) })+ } }; }
+observer_atomic_getters!(dropped_event_count => dropped_events, error_count => error_count, invocation_count => invocation_count, total_fuel_consumed => total_fuel_consumed, last_fuel_consumed => last_fuel_consumed, total_latency_us => total_latency_us, max_latency_us => max_latency_us);
 impl WasmPluginObserver {
   methods! {
     pub fn new() -> Self => Self::default();
     pub fn latest_handle(&self) -> Option<WasmPluginHandle> => lock(&self.inner.latest_handle).as_ref().and_then(|h| h.downcast_ref::<WasmPluginHandle>()).cloned();
     pub(super) fn record_handle(&self, h: WasmPluginHandle) => { *lock(&self.inner.latest_handle) = Some(Box::new(h)); };
+    pub fn snapshot(&self) -> WasmPluginMetricsSnapshot => { let (invocation_count, total_latency_us) = (self.invocation_count(), self.total_latency_us()); WasmPluginMetricsSnapshot { dropped_events: self.dropped_event_count(), error_count: self.error_count(), invocation_count, total_fuel_consumed: self.total_fuel_consumed(), last_fuel_consumed: self.last_fuel_consumed(), total_latency_us, max_latency_us: self.max_latency_us(), avg_latency_us: total_latency_us.checked_div(invocation_count).unwrap_or(0) } };
+    pub fn reset_metrics(&self) => for c in [&self.inner.dropped_events, &self.inner.error_count, &self.inner.invocation_count, &self.inner.total_fuel_consumed, &self.inner.last_fuel_consumed, &self.inner.total_latency_us, &self.inner.max_latency_us] { c.swap(0, Ordering::AcqRel); };
+    pub(super) fn record_dropped_event(&self, topic: &str) => { self.inner.dropped_events.fetch_add(1, Ordering::Release); when!(self.inner.has_drop_hook.load(Ordering::Acquire) => when!(let Some(h) = lock(&self.inner.on_event_dropped).clone() => h(topic))); };
+    pub(super) fn record_error(&self, err: &WasmHostError) => { self.inner.error_count.fetch_add(1, Ordering::Release); when!(self.inner.has_error_hook.load(Ordering::Acquire) => when!(let Some(h) = lock(&self.inner.on_error).clone() => h(err))); };
+    #[inline] pub(super) fn record_invocation(&self, fuel: u64, us: u64) => { self.inner.invocation_count.fetch_add(1, Ordering::Relaxed); when!(fuel != 0 => self.inner.total_fuel_consumed.fetch_add(fuel, Ordering::Relaxed)); self.inner.last_fuel_consumed.store(fuel, Ordering::Relaxed); when!(us != 0 => { self.inner.total_latency_us.fetch_add(us, Ordering::Relaxed); when!(us > self.inner.max_latency_us.load(Ordering::Relaxed) => self.inner.max_latency_us.fetch_max(us, Ordering::Relaxed)); }); };
   }
   pub fn with_on_event_dropped<F: Fn(&str) + Send + Sync + 'static>(self, h: F) -> Self {
     *lock(&self.inner.on_event_dropped) = Some(Arc::new(h));
@@ -828,44 +678,5 @@ impl WasmPluginObserver {
     *lock(&self.inner.on_error) = Some(Arc::new(h));
     self.inner.has_error_hook.store(true, Ordering::Release);
     self
-  }
-  pub fn snapshot(&self) -> WasmPluginMetricsSnapshot {
-    let (invocation_count, total_latency_us) = (self.invocation_count(), self.total_latency_us());
-    WasmPluginMetricsSnapshot {
-      dropped_events: self.dropped_event_count(),
-      error_count: self.error_count(),
-      invocation_count,
-      total_fuel_consumed: self.total_fuel_consumed(),
-      last_fuel_consumed: self.last_fuel_consumed(),
-      total_latency_us,
-      max_latency_us: self.max_latency_us(),
-      avg_latency_us: total_latency_us.checked_div(invocation_count).unwrap_or(0),
-    }
-  }
-  pub fn reset_metrics(&self) {
-    for counter in [
-      &self.inner.dropped_events, &self.inner.error_count, &self.inner.invocation_count, &self.inner.total_fuel_consumed, &self.inner.last_fuel_consumed, &self.inner.total_latency_us,
-      &self.inner.max_latency_us,
-    ] {
-      counter.swap(0, Ordering::AcqRel);
-    }
-  }
-  pub(super) fn record_dropped_event(&self, topic: &str) {
-    self.inner.dropped_events.fetch_add(1, Ordering::Release);
-    when!(self.inner.has_drop_hook.load(Ordering::Acquire) => if let Some(h) = lock(&self.inner.on_event_dropped).clone() { h(topic); });
-  }
-  #[inline]
-  pub(super) fn record_invocation(&self, fuel: u64, us: u64) {
-    self.inner.invocation_count.fetch_add(1, Ordering::Relaxed);
-    when!(fuel != 0 => self.inner.total_fuel_consumed.fetch_add(fuel, Ordering::Relaxed));
-    self.inner.last_fuel_consumed.store(fuel, Ordering::Relaxed);
-    if us != 0 {
-      self.inner.total_latency_us.fetch_add(us, Ordering::Relaxed);
-      when!(us > self.inner.max_latency_us.load(Ordering::Relaxed) => self.inner.max_latency_us.fetch_max(us, Ordering::Relaxed));
-    }
-  }
-  pub(super) fn record_error(&self, err: &WasmHostError) {
-    self.inner.error_count.fetch_add(1, Ordering::Release);
-    when!(self.inner.has_error_hook.load(Ordering::Acquire) => if let Some(h) = lock(&self.inner.on_error).clone() { h(err); });
   }
 }

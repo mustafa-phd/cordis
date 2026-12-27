@@ -128,20 +128,22 @@ methods! {
     Some(trimmed.to_ascii_lowercase())
   };
 }
-fn clamp_socket_addr_set(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usize) -> BTreeSet<String> {
+fn clamp_normalized_set<K: Eq + std::hash::Hash>(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usize, normalize: impl Fn(&str) -> Option<(K, String)>) -> BTreeSet<String> {
   let mut out = BTreeSet::new();
   bail_if!(max == 0 || req.is_empty() || ceiling.is_empty(), out);
-  let ceiling_addrs: HashSet<std::net::SocketAddr> = ceiling.iter().filter_map(|s| s.parse::<std::net::SocketAddr>().ok()).collect();
-  for addr in req {
+  let ceiling_keys: HashSet<K> = ceiling.iter().filter_map(|s| normalize(s).map(|(k, _)| k)).collect();
+  for item in req {
     when!(out.len() >= max => break);
-    if addr.trim() == addr
-      && let Ok(parsed) = addr.parse::<std::net::SocketAddr>()
-      && ceiling_addrs.contains(&parsed)
+    if let Some((key, val)) = normalize(item)
+      && ceiling_keys.contains(&key)
     {
-      out.insert(addr.clone());
+      out.insert(val);
     }
   }
   out
+}
+fn parse_socket_addr_norm(s: &str) -> Option<(std::net::SocketAddr, String)> {
+  (s.trim() == s).then(|| s.parse::<std::net::SocketAddr>().ok().map(|a| (a, s.to_owned()))).flatten()
 }
 impl WasmWasiPolicy {
   methods! {
@@ -259,20 +261,15 @@ impl WasmWasiPolicy {
     let allow_tcp = self.allow_tcp && ceiling.allow_tcp && limits.allow_tcp;
     let allow_udp = self.allow_udp && ceiling.allow_udp && limits.allow_udp;
     let allow_ip_name_lookup = self.allow_ip_name_lookup && ceiling.allow_ip_name_lookup && limits.allow_ip_name_lookup;
-    let allowed_socket_addrs = if allow_tcp || allow_udp { clamp_socket_addr_set(&self.allowed_socket_addrs, &ceiling.allowed_socket_addrs, limits.max_socket_addrs) } else { BTreeSet::new() };
-    let allowed_bind_addrs = if allow_tcp || allow_udp { clamp_socket_addr_set(&self.allowed_bind_addrs, &ceiling.allowed_bind_addrs, limits.max_socket_addrs) } else { BTreeSet::new() };
-    let mut allowed_dns_hosts = BTreeSet::new();
-    if allow_ip_name_lookup && limits.max_socket_addrs > 0 && !self.allowed_dns_hosts.is_empty() && !ceiling.allowed_dns_hosts.is_empty() {
-      let ceiling_hosts: HashSet<String> = ceiling.allowed_dns_hosts.iter().filter_map(|h| normalize_dns_host_entry(h)).collect();
-      for host in &self.allowed_dns_hosts {
-        when!(allowed_dns_hosts.len() >= limits.max_socket_addrs => break);
-        if let Some(norm) = normalize_dns_host_entry(host)
-          && ceiling_hosts.contains(&norm)
-        {
-          allowed_dns_hosts.insert(norm);
-        }
-      }
-    }
+    let allowed_socket_addrs =
+      if allow_tcp || allow_udp { clamp_normalized_set(&self.allowed_socket_addrs, &ceiling.allowed_socket_addrs, limits.max_socket_addrs, parse_socket_addr_norm) } else { BTreeSet::new() };
+    let allowed_bind_addrs =
+      if allow_tcp || allow_udp { clamp_normalized_set(&self.allowed_bind_addrs, &ceiling.allowed_bind_addrs, limits.max_socket_addrs, parse_socket_addr_norm) } else { BTreeSet::new() };
+    let allowed_dns_hosts = if allow_ip_name_lookup {
+      clamp_normalized_set(&self.allowed_dns_hosts, &ceiling.allowed_dns_hosts, limits.max_socket_addrs, |h| normalize_dns_host_entry(h).map(|n| (n.clone(), n)))
+    } else {
+      BTreeSet::new()
+    };
     Self {
       stdio_mode: if is_log { WasmWasiStdioMode::BoundedLogger } else { WasmWasiStdioMode::Drop },
       allow_stdout: is_log && self.allow_stdout && ceiling.allow_stdout && limits.allow_stdout,
@@ -397,9 +394,12 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::{ObjectBuilder, SchemaType};
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
     let s = || SchemaType::String { min_len: None, max_len: None, one_of: None, format: None };
-    let sa = || SchemaType::Array { items: Box::new(s()), max_items: None, min_items: None, unique_items: false };
+    let s_enum = |vals: &[&str]| SchemaType::String { min_len: None, max_len: None, one_of: Some(vals.iter().map(|v| (*v).into()).collect()), format: None };
+    let arr = |item: SchemaType| SchemaType::Array { items: Box::new(item), max_items: None, min_items: None, unique_items: false };
+    let sa = || arr(s());
     let str_or_arr = || SchemaType::Union { variants: vec![s(), sa()] };
-    let u = || SchemaType::Number { min: Some(0.0), max: None, integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
+    let num = |max: Option<f64>| SchemaType::Number { min: Some(0.0), max, integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
+    let u = || num(None);
     let opt = |t| SchemaType::Optional { inner: Box::new(t) };
     let add_opt = |mut b: ObjectBuilder, keys: &str, ty: &dyn Fn() -> SchemaType| -> ObjectBuilder {
       for k in keys.split_whitespace() {
@@ -407,11 +407,9 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       }
       b
     };
-    let u8_num = || SchemaType::Number { min: Some(0.0), max: Some(255.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
-    let u16_num = || SchemaType::Number { min: Some(0.0), max: Some(65535.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
-    let fixed_bytes = |len: usize| SchemaType::Array { items: Box::new(u8_num()), max_items: Some(len), min_items: Some(len), unique_items: false };
+    let fixed_bytes = |len: usize| SchemaType::Array { items: Box::new(num(Some(255.0))), max_items: Some(len), min_items: Some(len), unique_items: false };
     let limits = add_opt(
-      SchemaType::object().field("max_event_hops", opt(u8_num()), false),
+      SchemaType::object().field("max_event_hops", opt(num(Some(255.0))), false),
       concat!(
         "max_memory_bytes max_payload_bytes max_stdio_line_bytes max_stdio_buffer_bytes max_subscriptions ",
         "max_provided_services maxProvidedServices max_routes_per_plugin max_head_hooks_per_plugin max_active_timers ", "min_timer_interval_ms event_queue_capacity max_table_elements max_instances ",
@@ -420,21 +418,17 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       &u,
     )
     .build();
-    let preopen_dir = SchemaType::object()
-      .field("host_path", s(), true)
-      .field("guest_path", s(), true)
-      .field("mode", opt(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["read_only".into(), "read_write".into()]), format: None }), false)
-      .build();
+    let preopen_dir = SchemaType::object().field("host_path", s(), true).field("guest_path", s(), true).field("mode", opt(s_enum(&["read_only", "read_write"])), false).build();
     let wasi = add_opt(
       add_opt(
-        SchemaType::object()
-          .field("stdio_mode", opt(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["drop".into(), "bounded_logger".into()]), format: None }), false)
-          .field("env", opt(SchemaType::Map { values: Box::new(s()), min_properties: None, max_properties: None }), false)
-          .field("args", opt(sa()), false)
-          .field("preopened_dirs", opt(SchemaType::Array { items: Box::new(preopen_dir), max_items: None, min_items: None, unique_items: false }), false)
-          .field("allowed_socket_addrs", opt(sa()), false)
-          .field("allowed_bind_addrs", opt(sa()), false)
-          .field("allowed_dns_hosts", opt(sa()), false),
+        add_opt(
+          SchemaType::object()
+            .field("stdio_mode", opt(s_enum(&["drop", "bounded_logger"])), false)
+            .field("env", opt(SchemaType::Map { values: Box::new(s()), min_properties: None, max_properties: None }), false)
+            .field("preopened_dirs", opt(arr(preopen_dir)), false),
+          "args allowed_socket_addrs allowed_bind_addrs allowed_dns_hosts",
+          &sa,
+        ),
         "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock allow_tcp allow_udp allow_ip_name_lookup block_private_ips allow_loopback",
         &|| SchemaType::Boolean,
       ),
@@ -442,15 +436,18 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       &u,
     )
     .build();
-    let sig_body = SchemaType::object()
-      .field("artifact_digest", fixed_bytes(cordis_integrity::BLAKE3_HASH_LEN), true)
-      .field("plugin_name", opt(s()), false)
-      .field("manifest_digest", opt(fixed_bytes(cordis_integrity::BLAKE3_HASH_LEN)), false)
-      .field("not_before", opt(u()), false)
-      .field("expires_at", opt(u()), false)
-      .build();
+    let sig_body = add_opt(
+      SchemaType::object().field("artifact_digest", fixed_bytes(cordis_integrity::BLAKE3_HASH_LEN), true).field("plugin_name", opt(s()), false).field(
+        "manifest_digest",
+        opt(fixed_bytes(cordis_integrity::BLAKE3_HASH_LEN)),
+        false,
+      ),
+      "not_before expires_at",
+      &u,
+    )
+    .build();
     let sig = SchemaType::object()
-      .field("version", u16_num(), true)
+      .field("version", num(Some(65535.0)), true)
       .field("key_id", fixed_bytes(cordis_integrity::BLAKE3_HASH_LEN), true)
       .field("body", sig_body, true)
       .field("signature", fixed_bytes(cordis_integrity::ML_DSA_65_SIGNATURE_LEN), true)
@@ -464,9 +461,9 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
     );
     let b = add_opt(b, "max_provided_services maxProvidedServices", &u);
     let b = add_opt(b, "name fs_root fsRoot profile blake3 expected_blake3", &s);
-    let route_obj = SchemaType::object().field("method", opt(s()), false).field("path", s(), true).field("max_body_bytes", opt(u()), false).field("maxBodyBytes", opt(u()), false).build();
+    let route_obj = add_opt(SchemaType::object().field("method", opt(s()), false).field("path", s(), true), "max_body_bytes maxBodyBytes", &u).build();
     let route_item = SchemaType::Union { variants: vec![s(), route_obj] };
-    let route_field = SchemaType::Union { variants: vec![route_item.clone(), SchemaType::Array { items: Box::new(route_item), max_items: None, min_items: None, unique_items: false }] };
+    let route_field = SchemaType::Union { variants: vec![route_item.clone(), arr(route_item)] };
     let b = add_opt(b, "routes http_routes httpRoutes", &|| route_field.clone());
     add_opt(b, "config_schema configSchema", &|| SchemaType::object().lenient().build()).build()
   });
