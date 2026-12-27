@@ -1417,18 +1417,7 @@ impl CompiledSchema {
     consume_step::<M>(steps)?;
     let (vspan, all_mask, unique_by_kind, tag) = &self.unions[uid as usize];
     let child_depth = d + 1;
-    let try_match = |var: u32, steps: &mut usize| -> Option<K::Out> {
-      if !K::RESOLVE && child_depth < MAX_SCHEMA_DEPTH {
-        if let ConfigValue::Object(entries) = v {
-          if let CompiledNode::Object(obj_idx) = self.nodes[var as usize] {
-            return self.eval_object::<Silent, K>(&self.objects[obj_idx as usize], entries, child_depth, steps).ok();
-          }
-        } else if let Some(res) = self.validate_leaf::<Silent>(var, v) {
-          return res.ok().map(|()| K::Out::default());
-        }
-      }
-      self.eval_node::<Silent, K>(var, v, child_depth, steps).ok()
-    };
+    let try_match = |var: u32, steps: &mut usize| -> Option<K::Out> { self.eval_node::<Silent, K>(var, v, child_depth, steps).ok() };
     let probe = if let Some((field_sp, hash, set)) = tag {
       let matched = match v {
         ConfigValue::Object(entries) => {
