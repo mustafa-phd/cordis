@@ -28,14 +28,14 @@ runtime = [
   "dep:tokio",
   "dep:url",
 ]
-builder = ["runtime", "dep:serde_json", "dep:toml"]
+builder = ["runtime", "json", "dep:toml"]
 full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]
 server = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server", "cordis-package-wasm/wasi-http", "cordis-template?/server"]
 http = ["runtime", "dep:cordis-http", "cordis-package-wasm/bridge-http", "cordis-package-wasm/wasi-http"]
 timer = ["runtime", "dep:cordis-timer", "cordis-package-wasm/bridge-timer"]
 ssr = ["runtime", "dep:cordis-ssr", "cordis-package-wasm/bridge-ssr"]
 template = ["runtime", "dep:cordis-template", "ssr", "cordis-package-wasm/bridge-template"]
-hmr = ["runtime", "dep:cordis-server", "dep:serde_json", "cordis-package-wasm/bridge-server"]
+hmr = ["runtime", "dep:cordis-server", "json", "cordis-package-wasm/bridge-server"]
 
 [[bin]]
 name = "cordis"

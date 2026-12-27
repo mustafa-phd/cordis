@@ -21,7 +21,7 @@ use cordis_cli::{
 };
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot};
 use cordis_fs::{Fs, FsProvider, LocalFs, PathInput};
-use cordis_integrity::{IntegrityLedger, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, TrustStore};
+use cordis_integrity::{IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65Signature, TrustStore};
 use cordis_logger::{Exporter, Message};
 use cordis_package_wasm::wasm_policy::is_forbidden_native_extension;
 use cordis_spec::SchemaType;
@@ -1317,7 +1317,7 @@ fn config_diff_modes_shifted_arrays_key_origins_nested_groups_and_fallbacks() {
       && ch5["tags.1"]["to"] == "gamma"
   );
 }
-#[cfg(feature = "json")]
+#[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 #[test]
 fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   let parse_schema = |svc: Option<&str>| serde_json::from_str::<serde_json::Value>(&export_config_json_schema(svc).unwrap()).unwrap();
@@ -1626,10 +1626,13 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
   let (other_sk, other_pk) = (dir.join("other.sk"), dir.join("other.pk"));
   keygen(&other_sk, &other_pk, true).unwrap();
   assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![ps(&other_pk)] }).unwrap_err().contains("untrusted"));
-  let mut bad_sig = std::fs::read(&signed.signature_path).unwrap();
-  *bad_sig.last_mut().unwrap() ^= 0x01;
-  let bad_sig_p = dir.write_file("tampered.sig", &bad_sig);
-  assert_err_contains(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(ps(&bad_sig_p)), trust_keys: vec![ps(&pk_path)] }), "signature");
+  let mut bad_cp = LedgerCheckpoint::from_postcard(&std::fs::read(&signed.signature_path).unwrap()).unwrap();
+  let mut sig_bytes = *bad_cp.signature.as_bytes();
+  sig_bytes[0] ^= 0x01;
+  bad_cp.signature = MlDsa65Signature::from_bytes(sig_bytes);
+  let bad_sig_p = dir.write_file("tampered.sig", bad_cp.to_postcard().unwrap());
+  let bad_sig_err = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(ps(&bad_sig_p)), trust_keys: vec![ps(&pk_path)] }).unwrap_err();
+  assert!(bad_sig_err.contains("verify checkpoint failed") && bad_sig_err.contains("signature"), "unexpected checkpoint tamper error: {bad_sig_err}");
   let mut bad_ledger = raw.clone();
   let mid = bad_ledger.len() / 2;
   bad_ledger[mid] ^= 0x01;
