@@ -1,0 +1,301 @@
+#![forbid(unsafe_code)]
+
+use std::sync::{Arc, Mutex};
+
+use cordis_core::{Component, Context, CoreError, EffectOutput, ErrorEvent, FiberErrorReport, Service as _};
+use cordis_logger::{
+  DEFAULT_BUFFER_CAPACITY, Exporter, ExporterConfig, LogValue, LoggerIntercept, LoggerLevel, LoggerService, LoggerType, Message, logger_component, logger_component_with_buffer_capacity,
+};
+
+struct CaptureExporter {
+  config: ExporterConfig,
+  records: Mutex<Vec<Arc<Message>>>,
+}
+impl CaptureExporter {
+  fn new(level: LoggerLevel) -> Arc<Self> {
+    Arc::new(Self { config: ExporterConfig::new().with_default_level(level.as_u8()), records: Mutex::new(Vec::new()) })
+  }
+  fn with_fallback() -> Arc<Self> {
+    Arc::new(Self { config: ExporterConfig::new(), records: Mutex::new(Vec::new()) })
+  }
+  fn snapshot(&self) -> Vec<Arc<Message>> {
+    self.records.lock().unwrap().clone()
+  }
+}
+impl Exporter for CaptureExporter {
+  fn config(&self) -> ExporterConfig {
+    self.config.clone()
+  }
+  fn export(&self, msg: &Message) -> Result<(), String> {
+    self.records.lock().unwrap().push(Arc::new(msg.clone()));
+    Ok(())
+  }
+  fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+    self.records.lock().unwrap().push(Arc::clone(msg));
+    Ok(())
+  }
+}
+
+fn strip_console(svc: &LoggerService) {
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+}
+
+#[test]
+fn intercept_merge_inner_non_empty_overrides_outer() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  let merged = svc.merge_intercept(&[
+    LoggerIntercept { name: Some("outer".into()), level: Some(LoggerLevel::Warn.as_u8()) },
+    LoggerIntercept { name: Some(String::new()), level: None },
+    LoggerIntercept { name: None, level: Some(LoggerLevel::Debug.as_u8()) },
+  ]);
+  assert_eq!(merged, LoggerIntercept { name: Some("outer".into()), level: Some(LoggerLevel::Debug.as_u8()) });
+
+  let overridden = svc.merge_intercept(&[LoggerIntercept { name: Some("outer".into()), level: Some(LoggerLevel::Error.as_u8()) }, LoggerIntercept { name: Some("inner".into()), level: None }]);
+  assert_eq!(overridden, LoggerIntercept { name: Some("inner".into()), level: Some(LoggerLevel::Error.as_u8()) });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn callable_service_resolves_name_precedence_and_level_override() {
+  let ctx = Context::new();
+  let _svc_fiber = ctx.use_component(logger_component_with_buffer_capacity(0)).unwrap();
+  ctx.flush().await;
+
+  let svc = ctx.service::<LoggerService>().unwrap();
+  strip_console(&svc);
+  let cap = CaptureExporter::with_fallback();
+  let _exp = svc.exporter(&ctx, cap.clone()).unwrap();
+
+  // 1. Default caller fiber name ("root").
+  let root_log = svc.call(None);
+  assert_eq!(root_log.name, "root");
+  assert_eq!(root_log.level, None);
+
+  // 2. Hyphenated child fiber name (camelCase & snake_case -> kebab-case, preserving ':').
+  let captured_names = Arc::new(Mutex::new(Vec::<(String, Option<u8>)>::new()));
+  let out = Arc::clone(&captured_names);
+  let child_comp = Component::new(move |c: Context| -> Result<EffectOutput, CoreError> {
+    let scoped = c.service::<LoggerService>()?;
+    let from_fiber = scoped.call(None);
+    out.lock().unwrap().push((from_fiber.name.clone(), from_fiber.level));
+    let from_explicit = scoped.call(Some("explicit:name".into()));
+    out.lock().unwrap().push((from_explicit.name.clone(), from_explicit.level));
+    from_fiber.info(vec!["from-fiber".into()]);
+    Ok(EffectOutput::None)
+  })
+  .with_name("fooBar:baz_Qux")
+  .with_inject([LoggerService::NAME]);
+  let child_fiber = ctx.use_component(child_comp).unwrap();
+  ctx.flush().await;
+
+  // 3. Intercept name + level override, with outer/inner merging and explicit input precedence.
+  let outer = ctx.intercept::<LoggerService>(LoggerIntercept { name: Some("outer-name".into()), level: Some(LoggerLevel::Warn.as_u8()) });
+  let inner = outer.intercept::<LoggerService>(LoggerIntercept { name: Some(String::new()), level: Some(LoggerLevel::Debug.as_u8()) });
+  let inner_scoped = inner.service::<LoggerService>().unwrap();
+
+  let via_intercept = inner_scoped.call(None);
+  assert_eq!(via_intercept.name, "outer-name");
+  assert_eq!(via_intercept.level, Some(LoggerLevel::Debug.as_u8()));
+  via_intercept.debug(vec!["debug-allowed-by-intercept".into()]);
+
+  let via_explicit = inner_scoped.call(Some("manual".into()));
+  assert_eq!(via_explicit.name, "manual");
+  assert_eq!(via_explicit.level, Some(LoggerLevel::Debug.as_u8()));
+
+  // Empty explicit input falls back to intercept name.
+  let via_empty_explicit = inner_scoped.call(Some(String::new()));
+  assert_eq!(via_empty_explicit.name, "outer-name");
+
+  child_fiber.dispose().await.unwrap();
+
+  let names = captured_names.lock().unwrap().clone();
+  assert_eq!(names, vec![("foo-bar:baz-qux".to_owned(), None), ("explicit:name".to_owned(), None)]);
+
+  let msgs = cap.snapshot();
+  assert_eq!(msgs.len(), 2);
+  assert_eq!(msgs[0].name.as_ref(), "foo-bar:baz-qux");
+  assert_eq!(msgs[1].name.as_ref(), "outer-name");
+  assert_eq!(msgs[1].kind, LoggerType::Debug);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn fiber_scoped_exporter_cleans_up_on_disposable_and_fiber_dispose() {
+  let ctx = Context::new();
+  let _svc_fiber = ctx.use_component(logger_component_with_buffer_capacity(0)).unwrap();
+  ctx.flush().await;
+
+  let svc = ctx.service::<LoggerService>().unwrap();
+  strip_console(&svc);
+
+  // 1. Cleanup via explicit Disposable::dispose_sync / dispose.
+  let cap_a = CaptureExporter::new(LoggerLevel::Trace);
+  let disp_a = svc.exporter(&ctx, cap_a.clone()).unwrap();
+  svc.logger("app").info(vec!["before-dispose".into()]);
+  assert_eq!(cap_a.snapshot().len(), 1);
+
+  disp_a.dispose().await.unwrap();
+  svc.logger("app").info(vec!["after-dispose".into()]);
+  assert_eq!(cap_a.snapshot().len(), 1);
+
+  // 2. Cleanup automatically when the owning child fiber is disposed.
+  let cap_b = CaptureExporter::new(LoggerLevel::Trace);
+  let cap_b_clone = cap_b.clone();
+  let comp = Component::new(move |c: Context| -> Result<EffectOutput, CoreError> {
+    let scoped = c.service::<LoggerService>()?;
+    let disp = scoped.exporter(&c, cap_b_clone.clone())?;
+    Ok(EffectOutput::from(disp))
+  })
+  .with_name("exporterOwner")
+  .with_inject([LoggerService::NAME]);
+
+  let fiber = ctx.use_component(comp).unwrap();
+  ctx.flush().await;
+
+  svc.logger("app").info(vec!["while-fiber-alive".into()]);
+  assert_eq!(cap_b.snapshot().len(), 1);
+
+  fiber.dispose().await.unwrap();
+  svc.logger("app").info(vec!["after-fiber-disposed".into()]);
+  assert_eq!(cap_b.snapshot().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn error_event_filters_by_logger_realm_and_guards_reentrancy() {
+  let ctx = Context::new();
+  let _main_logger = ctx.use_component(logger_component()).unwrap();
+  let isolated = ctx.isolate::<LoggerService>(None);
+  let _iso_logger = isolated.use_component(logger_component()).unwrap();
+  ctx.flush().await;
+
+  let main_svc = ctx.service::<LoggerService>().unwrap();
+  let iso_svc = isolated.service::<LoggerService>().unwrap();
+  strip_console(&main_svc);
+  strip_console(&iso_svc);
+
+  let main_cap = CaptureExporter::new(LoggerLevel::Trace);
+  let iso_cap = CaptureExporter::new(LoggerLevel::Trace);
+  let _d1 = main_svc.exporter(&ctx, main_cap.clone()).unwrap();
+  let _d2 = iso_svc.exporter(&isolated, iso_cap.clone()).unwrap();
+
+  // Trigger a cleanup error in a child fiber within the main realm.
+  let failing_main = Component::new(|c: Context| -> Result<EffectOutput, CoreError> {
+    c.on_dispose(|| Err(CoreError::custom("cleanup boom")))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("fooBarWorker");
+  let f = ctx.use_component(failing_main).unwrap();
+  ctx.flush().await;
+  let _ = f.dispose().await;
+
+  let main_errs: Vec<_> = main_cap.snapshot().into_iter().filter(|m| m.kind == LoggerType::Error).collect();
+  assert_eq!(main_errs.len(), 1);
+  assert_eq!(main_errs[0].name.as_ref(), "foo-bar-worker");
+  assert!(main_errs[0].args[0].to_string().contains("cleanup boom"));
+  assert!(iso_cap.snapshot().is_empty(), "isolated realm must not receive errors from main realm");
+
+  // Re-entrancy guard: exporter synchronously emits another ErrorEvent while logging an error.
+  struct ReentrantExporter {
+    ctx: Context,
+    calls: Mutex<usize>,
+  }
+  impl Exporter for ReentrantExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      let mut count = self.calls.lock().unwrap();
+      *count += 1;
+      let n = *count;
+      drop(count);
+      if n == 1 && msg.kind == LoggerType::Error {
+        let _ = self.ctx.emit::<ErrorEvent>(&FiberErrorReport { fiber: self.ctx.fiber().clone(), error: CoreError::custom("reentrant boom") });
+      }
+      Ok(())
+    }
+  }
+
+  let reentrant = Arc::new(ReentrantExporter { ctx: ctx.clone(), calls: Mutex::new(0) });
+  let _d3 = main_svc.exporter(&ctx, reentrant.clone()).unwrap();
+
+  let _ = ctx.emit::<ErrorEvent>(&FiberErrorReport { fiber: ctx.fiber().clone(), error: CoreError::custom("outer boom") });
+
+  assert_eq!(*reentrant.calls.lock().unwrap(), 1, "re-entrant ErrorEvent must be suppressed to prevent infinite recursion");
+}
+
+#[test]
+fn ring_buffer_retains_in_order_evicts_oldest_and_clears() {
+  let svc = LoggerService::new();
+  strip_console(&svc);
+  assert_eq!(svc.buffer_capacity(), DEFAULT_BUFFER_CAPACITY);
+
+  svc.set_buffer_capacity(3);
+  assert_eq!(svc.buffer_capacity(), 3);
+
+  let log = svc.logger("ring:test");
+  for i in 1..=5u64 {
+    log.info(vec![LogValue::from(format!("m{i}"))]);
+  }
+
+  let hist = svc.history();
+  let texts: Vec<&str> = hist.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect();
+  assert_eq!(texts, vec!["m3", "m4", "m5"]);
+
+  // Shrinking capacity evicts oldest retained entries immediately.
+  svc.set_buffer_capacity(2);
+  let hist = svc.history();
+  let texts: Vec<&str> = hist.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect();
+  assert_eq!(texts, vec!["m4", "m5"]);
+
+  // Clear empties history without changing capacity.
+  svc.clear_history();
+  assert!(svc.history().is_empty());
+  assert_eq!(svc.buffer_capacity(), 2);
+
+  log.info(vec!["after-clear".into()]);
+  assert_eq!(svc.history().len(), 1);
+  assert_eq!(svc.history()[0].args[0].as_str(), Some("after-clear"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ring_buffer_capacity_zero_disables_retention_and_keeps_tls_recycling_active() {
+  struct PtrObserver(Mutex<Vec<(usize, usize)>>);
+  impl Exporter for PtrObserver {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
+    }
+    fn export(&self, _: &Message) -> Result<(), String> {
+      Ok(())
+    }
+    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+      self.0.lock().unwrap().push((Arc::as_ptr(msg) as usize, Arc::strong_count(msg)));
+      Ok(())
+    }
+  }
+
+  // Run on a fresh thread so TLS message pool state is isolated.
+  std::thread::spawn(|| {
+    let svc = LoggerService::with_buffer_capacity(0);
+    strip_console(&svc);
+    let obs = Arc::new(PtrObserver(Mutex::new(Vec::new())));
+    svc.register_exporter(obs.clone());
+
+    let log = svc.logger("zero:cap");
+    for i in 0..8u64 {
+      log.info(vec![LogValue::Uint(i)]);
+    }
+
+    assert!(svc.history().is_empty(), "capacity 0 must not retain messages");
+    let recs = obs.0.lock().unwrap();
+    assert_eq!(recs.len(), 8);
+    assert!(recs.iter().all(|&(_, count)| count == 1), "Arc::strong_count must stay 1 when ring buffer is disabled: {recs:?}");
+    assert!(recs.windows(2).all(|w| w[0].0 == w[1].0), "TLS Arc<Message> pointer must be recycled when capacity is 0: {recs:?}");
+  })
+  .join()
+  .unwrap();
+}

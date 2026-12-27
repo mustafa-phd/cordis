@@ -80,6 +80,7 @@ fn service_clean() -> LoggerService {
     svc.remove_exporter(id);
   }
   svc.refresh_env_log_filter_from(|_| None);
+  svc.set_buffer_capacity(0);
   svc
 }
 fn msg_full(sn: u64, ts: u64, name: &str, kind: LoggerType, args: Vec<LogValue>, bindings: Bindings) -> Message {
