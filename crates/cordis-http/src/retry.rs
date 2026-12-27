@@ -1,10 +1,6 @@
-use crate::body::HttpResponse;
-use crate::error::{ConfigValidationError, HttpError};
-use crate::settings::duration_to_ms;
+use crate::{body::HttpResponse, error::ConfigValidationError, error::HttpError};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::{collections::HashSet, fmt, time::Duration, time::SystemTime};
+use std::{collections::HashSet, fmt, sync::Arc, sync::LazyLock, sync::Mutex, sync::atomic::AtomicU64, sync::atomic::Ordering, time::Duration, time::SystemTime};
 const BUDGET_SCALE: u64 = 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RetryBudgetConfig {
@@ -20,9 +16,7 @@ impl Default for RetryBudgetConfig {
 impl RetryBudgetConfig {
   default_new!();
   value_setters!(ttl_ms: u64, min_retries_per_sec: u32, retry_ratio: f64);
-  pub fn ttl(self, d: Duration) -> Self {
-    self.ttl_ms(duration_to_ms(d))
-  }
+  duration_setters!(ttl => ttl_ms);
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BudgetKeyRef<'a>(crate::AsciiStr<'a>, Option<u16>);
@@ -138,29 +132,19 @@ pub struct RetryConfig {
   #[serde(skip)]
   pub classifier: Option<RetryClassifier>,
 }
-macro_rules! retry_builders {
-  () => {
-    pub fn delay_duration(self, d: Duration) -> Self {
-      self.delay(duration_to_ms(d))
-    }
-    pub fn max_delay_duration(self, d: Duration) -> Self {
-      self.max_delay(duration_to_ms(d))
-    }
-    pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self {
-      (self.methods = Some(v.into_iter().map(Into::into).collect()), self).1
-    }
-    pub fn status_codes(mut self, v: impl IntoIterator<Item = u16>) -> Self {
-      (self.status_codes = Some(v.into_iter().collect()), self).1
-    }
-    pub fn classify(mut self, f: impl Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync + 'static) -> Self {
-      (self.classifier = Some(RetryClassifier::new(f)), self).1
-    }
-  };
-}
 impl RetryConfig {
   default_new!();
   option_setters!(max_retries: u32, delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool, budget: RetryBudgetConfig);
-  retry_builders!();
+  duration_setters!(delay_duration => delay, max_delay_duration => max_delay);
+  pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    (self.methods = Some(v.into_iter().map(Into::into).collect()), self).1
+  }
+  pub fn status_codes(mut self, v: impl IntoIterator<Item = u16>) -> Self {
+    (self.status_codes = Some(v.into_iter().collect()), self).1
+  }
+  pub fn classify(mut self, f: impl Fn(&Result<HttpResponse, HttpError>) -> RetryDecision + Send + Sync + 'static) -> Self {
+    (self.classifier = Some(RetryClassifier::new(f)), self).1
+  }
   pub fn merge(&self, ov: &Self) -> Self {
     macro_rules! ov { (copy: [$($f:ident),*]; clone: [$($c:ident),*]) => { Self { $($f: ov.$f.or(self.$f),)* $($c: ov.$c.as_ref().or(self.$c.as_ref()).cloned(),)* } }; }
     ov!(copy: [max_retries, delay, max_delay, backoff_factor, jitter, budget]; clone: [methods, status_codes, classifier])
@@ -258,10 +242,7 @@ impl ResolvedRetryPolicy {
     match self.classifier.as_ref().map(|c| c.classify(res)) {
       Some(RetryDecision::Retry) => true,
       Some(RetryDecision::NoRetry) => false,
-      _ => match res {
-        Ok(resp) => self.allows_status(resp.status),
-        Err(e) => e.is_retryable(),
-      },
+      _ => res.as_ref().map_or_else(HttpError::is_retryable, |r| self.allows_status(r.status)),
     }
   }
 }

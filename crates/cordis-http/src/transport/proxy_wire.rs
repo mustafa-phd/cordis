@@ -1,8 +1,6 @@
 use crate::{headers::is_valid_http_field_value, security::SSRF_BLOCKED_PREFIX};
-use ntex::connect::{Connect, ConnectError, Connector as TcpConnector};
-use ntex::io::{Base, FilterBuf, FilterLayer, Io, Layer, Sealed};
-use ntex::service::{Ctx, Service};
-use ntex::{Error as NtexError, SharedCfg, codec::Decoder, http::StatusCode, util::BytesMut as NtexBytesMut};
+use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, connect::Connector as TcpConnector, http::StatusCode, util::BytesMut as NtexBytesMut};
+use ntex::{io::Base, io::FilterBuf, io::FilterLayer, io::Io, io::Layer, io::Sealed, service::Ctx, service::Service};
 use std::{cell::RefCell, io, net::SocketAddr};
 #[cfg(feature = "tls")]
 pub(super) type TlsArg = std::sync::Arc<rustls::ClientConfig>;
@@ -59,11 +57,7 @@ pub(super) struct ProxyOriginPrefix {
 }
 impl FilterLayer for ProxyOriginPrefix {
   fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
-    buf.with_read_buffers(|src, dst| {
-      if let Some(b) = src.take().filter(|b| !b.is_empty()) {
-        if dst.is_empty() { *dst = b } else { dst.extend_from_slice(&b) }
-      }
-    });
+    buf.with_read_buffers(|src, dst| src.take().filter(|b| !b.is_empty()).into_iter().for_each(|b| if dst.is_empty() { *dst = b } else { dst.extend_from_slice(&b) }));
     Ok(())
   }
   fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
@@ -115,9 +109,10 @@ impl FilterLayer for ProxyOriginPrefix {
               };
               let Some((head_len, cl, chunked)) = parsed else { break };
               let head = &buf[..head_len];
-              match memchr::memchr(b' ', head).filter(|&sp| head.get(sp + 1) == Some(&b'/')) {
-                Some(sp) => dst.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]),
-                None => dst.extend_from_slice(head),
+              if let Some(sp) = memchr::memchr(b' ', head).filter(|&sp| head.get(sp + 1) == Some(&b'/')) {
+                dst.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
+              } else {
+                dst.extend_from_slice(head);
               }
               buf.drain(..head_len);
               *phase = match (chunked, cl.filter(|&n| n > 0)) {
@@ -150,9 +145,7 @@ impl FilterLayer for ProxyOriginPrefix {
               ensure!(lf > 0 && buf[lf - 1] == b'\r', inv("invalid trailer line ending"));
               dst.extend_from_slice(&buf[..=lf]);
               buf.drain(..=lf);
-              if lf == 1 {
-                *phase = ProxyWritePhase::Head;
-              }
+              (lf == 1).then(|| *phase = ProxyWritePhase::Head);
             }
             ProxyWritePhase::Body { .. } => {}
           }
@@ -220,8 +213,8 @@ impl ProxyBase {
       if tls.alpn_protocols.len() == 1 && tls.alpn_protocols[0].as_slice() == b"http/1.1" {
         std::sync::Arc::clone(tls)
       } else {
-        let mut cfg = (**tls).clone();
-        (cfg.alpn_protocols = vec![b"http/1.1".to_vec()], std::sync::Arc::new(cfg)).1
+        let mut c = (**tls).clone();
+        (c.alpn_protocols = vec![b"http/1.1".to_vec()], std::sync::Arc::new(c)).1
       }
     });
     #[cfg(feature = "tls")]

@@ -1,7 +1,6 @@
 use crate::{error::HttpError, proxy::parse_port_bytes};
 use serde::{Serialize, de::DeserializeOwned};
-use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::{borrow::Cow, cell::Cell, cell::RefCell};
 use url::Url;
 macro_rules! byte_table {
   (|$b:ident| $pred:expr) => {{
@@ -180,8 +179,8 @@ pub fn sanitize_url(raw: &str) -> String {
         raw
           .find("://")
           .and_then(|s| {
-            let rest = &raw[s + 3..];
-            rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())].rfind('@').map(|at| format!("{}{}", &raw[..s + 3], &rest[at + 1..]))
+            let r = &raw[s + 3..];
+            r[..r.find(['/', '?', '#']).unwrap_or(r.len())].rfind('@').map(|at| format!("{}{}", &raw[..s + 3], &r[at + 1..]))
           })
           .unwrap_or_else(|| raw.to_owned())
       },

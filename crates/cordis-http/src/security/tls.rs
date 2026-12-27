@@ -21,13 +21,16 @@ impl fmt::Debug for ClientIdentity {
     }
   }
 }
-macro_rules! client_id_ctors { ($($f:ident($($a:ident: $t:ty),*) => $b:expr),*) => { $(pub fn $f($($a: $t),*) -> Self { $b })* }; }
 impl ClientIdentity {
-  client_id_ctors!(
-    from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) => Self::Pem { cert_chain_pem: c.into(), private_key_pem: k.into() },
-    from_pem_bundle(p: impl Into<Vec<u8>>) => Self::PemBundle(p.into()),
-    from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) => Self::Der { cert_chain_der: c, private_key_der: k.into() }
-  );
+  pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    Self::Pem { cert_chain_pem: c.into(), private_key_pem: k.into() }
+  }
+  pub fn from_pem_bundle(p: impl Into<Vec<u8>>) -> Self {
+    Self::PemBundle(p.into())
+  }
+  pub fn from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    Self::Der { cert_chain_der: c, private_key_der: k.into() }
+  }
 }
 #[derive(Debug, Default)]
 struct DigestCache(std::sync::OnceLock<[u8; 32]>);
@@ -96,8 +99,7 @@ impl HttpTlsConfig {
     Ok(())
   }
   pub fn digest(&self) -> [u8; 32] {
-    let h = |b: &[u8]| *cordis_integrity::blake3_hash(b).as_bytes();
-    *self.cached_digest.0.get_or_init(|| cordis_integrity::codec::encode_postcard(self).map_or_else(|_| h(&[]), |b| h(&b)))
+    *self.cached_digest.0.get_or_init(|| *cordis_integrity::blake3_hash(cordis_integrity::codec::encode_postcard(self).as_deref().unwrap_or(&[])).as_bytes())
   }
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
@@ -107,21 +109,24 @@ mod native {
   use super::{ClientIdentity, HttpTlsConfig, TlsVersion};
   use crate::error::HttpError;
   use cordis_core::LruCache;
-  use rustls::client::{ClientConfig as RustlsClientConfig, ClientSessionMemoryCache};
-  use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-  use rustls::{ClientConfig, NamedGroup, RootCertStore, crypto::CryptoProvider};
-  use std::sync::atomic::{AtomicU64, Ordering};
-  use std::sync::{Arc, LazyLock, Mutex};
+  use rustls::{
+    ClientConfig, NamedGroup, RootCertStore, client::ClientConfig as RustlsClientConfig, client::ClientSessionMemoryCache, crypto::CryptoProvider, pki_types::CertificateDer, pki_types::PrivateKeyDer,
+    pki_types::pem::PemObject,
+  };
+  use std::sync::{Arc, LazyLock, Mutex, atomic::AtomicU64, atomic::Ordering};
   pub const DEFAULT_VALIDATED_TLS_CACHE_CAPACITY: usize = 64;
   static BUILDS: AtomicU64 = AtomicU64::new(0);
   static HITS: AtomicU64 = AtomicU64::new(0);
   static CACHE: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
-  macro_rules! tls_cache_getters { ($($f:ident -> $t:ty : $b:expr),*) => { $(pub fn $f() -> $t { $b })* }; }
-  tls_cache_getters!(
-    validated_tls_cache_builds -> u64 : BUILDS.load(Ordering::Relaxed),
-    validated_tls_cache_hits -> u64 : HITS.load(Ordering::Relaxed),
-    validated_tls_cache_len -> usize : CACHE.lock().map_or(0, |g| g.len())
-  );
+  pub fn validated_tls_cache_builds() -> u64 {
+    BUILDS.load(Ordering::Relaxed)
+  }
+  pub fn validated_tls_cache_hits() -> u64 {
+    HITS.load(Ordering::Relaxed)
+  }
+  pub fn validated_tls_cache_len() -> usize {
+    CACHE.lock().map_or(0, |g| g.len())
+  }
   pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> {
     cached_http_rustls_client_config_with_digest(tls).map(|(c, _)| c)
   }
