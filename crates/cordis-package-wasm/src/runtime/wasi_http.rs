@@ -558,6 +558,14 @@ fn is_valid_header_value_within_limit(value: &[u8]) -> bool {
   value.len() <= MAX_WASI_HTTP_HEADER_VALUE_BYTES && is_valid_http_field_value_bytes(value)
 }
 #[inline]
+fn is_valid_method_other(s: &str) -> bool {
+  s.len() <= MAX_WASI_HTTP_METHOD_BYTES && is_valid_http_token(s)
+}
+#[inline]
+fn is_valid_scheme_str(s: &str) -> bool {
+  !s.is_empty() && s.len() <= MAX_WASI_HTTP_SCHEME_BYTES && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+#[inline]
 fn is_valid_path_with_query(p: &str) -> bool {
   p.len() <= MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES && !p.bytes().any(|b| b <= 0x20 || b == 0x7F) && (p.starts_with('/') || p == "*")
 }
@@ -819,6 +827,11 @@ impl BodyChannel {
   }
   fn notify_trailers(&mut self, outcome: TrailersOutcome) {
     when!(let Some(tx) = self.trailers_tx.take() => { let _ = tx.send(outcome); });
+  }
+  fn fail_and_close(&mut self, abort: bool, err_code: ErrorCode, msg: String) {
+    when!(abort => self.aborted = true);
+    self.notify_trailers(Err(err_code));
+    self.close_transport(Some(HttpError::config_error(msg)));
   }
   fn new_streaming(kind: BodyChannelKind, max_bytes: Option<usize>, capacity: usize, budget: &HostHeapBudget) -> Arc<Mutex<Self>> {
     Self::new(kind, max_bytes, BodyChannelTransport::Streaming { queue: VecDeque::with_capacity(capacity), capacity, receiver_dropped: false, reader_waker: None, writer_waker: None }, budget)
@@ -1142,11 +1155,8 @@ impl Drop for WasiHttpOutgoingBody {
     bail_if!(self.finished);
     let mut g = lock(&self.channel);
     if !g.finished {
-      g.aborted = true;
-      let kind = g.kind.label();
-      let err_code = g.kind.aborted_err();
-      g.notify_trailers(Err(err_code));
-      g.close_transport(Some(HttpError::config_error(format!("outgoing {kind} body dropped before finish"))));
+      let (kind, err_code) = (g.kind.label(), g.kind.aborted_err());
+      g.fail_and_close(true, err_code, format!("outgoing {kind} body dropped before finish"));
     }
   }
 }
@@ -1172,6 +1182,26 @@ impl WasiHttpOutgoingRequest {
   fn update_string_budget(&mut self, old_len: usize, new_len: usize) -> wasmtime::Result<()> {
     let next = self.tracked_string_bytes().saturating_sub(old_len).saturating_add(new_len);
     bail_if!(!self.string_reservation.try_resize(next), Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR)));
+    Ok(())
+  }
+  fn apply_method(&mut self, owned: Method) -> wasmtime::Result<()> {
+    self.update_string_budget(method_other_len(&self.method), method_other_len(&owned))?;
+    self.method = owned;
+    Ok(())
+  }
+  fn apply_path_with_query(&mut self, owned: Option<String>) -> wasmtime::Result<()> {
+    self.update_string_budget(self.path_with_query.as_ref().map_or(0, String::len), owned.as_ref().map_or(0, String::len))?;
+    self.path_with_query = owned;
+    Ok(())
+  }
+  fn apply_scheme(&mut self, owned: Option<Scheme>) -> wasmtime::Result<()> {
+    self.update_string_budget(scheme_other_len(&self.scheme), scheme_other_len(&owned))?;
+    self.scheme = owned;
+    Ok(())
+  }
+  fn apply_authority(&mut self, owned: Option<String>) -> wasmtime::Result<()> {
+    self.update_string_budget(self.authority.as_ref().map_or(0, String::len), owned.as_ref().map_or(0, String::len))?;
+    self.authority = owned;
     Ok(())
   }
 }
@@ -1621,9 +1651,6 @@ enum BorrowedScheme {
   #[component(name = "other")]
   Other(WasmStr),
 }
-fn is_valid_scheme_str(s: &str) -> bool {
-  !s.is_empty() && s.len() <= MAX_WASI_HTTP_SCHEME_BYTES && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-}
 type CollectedResponseHeaders = (Vec<(String, Vec<u8>)>, HostHeapReservation);
 fn collect_response_headers<'a>(iter: impl IntoIterator<Item = (&'a str, &'a [u8])>, budget: &HostHeapBudget) -> Result<CollectedResponseHeaders, ErrorCode> {
   let mut headers_reservation = budget.empty_reservation();
@@ -1777,36 +1804,32 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       })?;
       wasi_http_methods!(inst, "wasi:http/types", "incoming-request", HostIncomingRequest, WasiHttpIncomingRequest;
         "method" => method(), "path-with-query" => path_with_query(), "scheme" => scheme(), "authority" => authority(), "headers" => headers(), "consume" => consume());
-      inst.func_wrap("[method]outgoing-request.set-path-with-query", |mut store, (self_, p): (Resource<WasiHttpOutgoingRequest>, Option<WasmStr>)| {
-        charge_http(&mut store, "wasi:http/types.[method]outgoing-request.set-path-with-query")?;
-        let owned = match p {
-          Some(s) => {
-            let p_str = s.to_str(&store)?;
-            bail_if!(!is_valid_path_with_query(&p_str), Ok((Err(()),)));
-            Some(p_str.into_owned())
-          }
-          None => None,
-        };
-        let req = store.data_mut().wasi_table.get_mut(&self_)?;
-        req.update_string_budget(req.path_with_query.as_ref().map_or(0, String::len), owned.as_ref().map_or(0, String::len))?;
-        req.path_with_query = owned;
-        Ok((Ok(()),))
-      })?;
-      inst.func_wrap("[method]outgoing-request.set-authority", |mut store, (self_, a): (Resource<WasiHttpOutgoingRequest>, Option<WasmStr>)| {
-        charge_http(&mut store, "wasi:http/types.[method]outgoing-request.set-authority")?;
-        let owned = match a {
-          Some(s) => {
-            let a_str = s.to_str(&store)?;
-            bail_if!(!is_valid_authority(&a_str), Ok((Err(()),)));
-            Some(a_str.into_owned())
-          }
-          None => None,
-        };
-        let req = store.data_mut().wasi_table.get_mut(&self_)?;
-        req.update_string_budget(req.authority.as_ref().map_or(0, String::len), owned.as_ref().map_or(0, String::len))?;
-        req.authority = owned;
-        Ok((Ok(()),))
-      })?;
+      fn wrap_opt_str_setter(
+        inst: &mut wasmtime::component::LinkerInstance<'_, WasmStoreState>, wit_name: &'static str, metric_name: &'static str, validate: fn(&str) -> bool,
+        apply: fn(&mut WasiHttpOutgoingRequest, Option<String>) -> wasmtime::Result<()>,
+      ) -> wasmtime::Result<()> {
+        inst.func_wrap(wit_name, move |mut store, (self_, val): (Resource<WasiHttpOutgoingRequest>, Option<WasmStr>)| {
+          charge_http(&mut store, metric_name)?;
+          let owned = match val {
+            Some(s) => {
+              let s_str = s.to_str(&store)?;
+              bail_if!(!validate(&s_str), Ok((Err(()),)));
+              Some(s_str.into_owned())
+            }
+            None => None,
+          };
+          apply(store.data_mut().wasi_table.get_mut(&self_)?, owned)?;
+          Ok((Ok(()),))
+        })
+      }
+      wrap_opt_str_setter(
+        &mut inst,
+        "[method]outgoing-request.set-path-with-query",
+        "wasi:http/types.[method]outgoing-request.set-path-with-query",
+        is_valid_path_with_query,
+        WasiHttpOutgoingRequest::apply_path_with_query,
+      )?;
+      wrap_opt_str_setter(&mut inst, "[method]outgoing-request.set-authority", "wasi:http/types.[method]outgoing-request.set-authority", is_valid_authority, WasiHttpOutgoingRequest::apply_authority)?;
       inst.func_wrap("[method]outgoing-request.set-method", |mut store, (self_, method): (Resource<WasiHttpOutgoingRequest>, BorrowedMethod)| {
         charge_http(&mut store, "wasi:http/types.[method]outgoing-request.set-method")?;
         let owned = match method {
@@ -1821,13 +1844,11 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
           BorrowedMethod::Patch => Method::Patch,
           BorrowedMethod::Other(s) => {
             let s_str = s.to_str(&store)?;
-            bail_if!(s_str.len() > MAX_WASI_HTTP_METHOD_BYTES || !is_valid_http_token(&s_str), Ok((Err(()),)));
+            bail_if!(!is_valid_method_other(&s_str), Ok((Err(()),)));
             Method::Other(s_str.into_owned())
           }
         };
-        let req = store.data_mut().wasi_table.get_mut(&self_)?;
-        req.update_string_budget(method_other_len(&req.method), method_other_len(&owned))?;
-        req.method = owned;
+        store.data_mut().wasi_table.get_mut(&self_)?.apply_method(owned)?;
         Ok((Ok(()),))
       })?;
       inst.func_wrap("[method]outgoing-request.set-scheme", |mut store, (self_, scheme): (Resource<WasiHttpOutgoingRequest>, Option<BorrowedScheme>)| {
@@ -1842,9 +1863,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
             Some(Scheme::Other(s_str.into_owned()))
           }
         };
-        let req = store.data_mut().wasi_table.get_mut(&self_)?;
-        req.update_string_budget(scheme_other_len(&req.scheme), scheme_other_len(&owned))?;
-        req.scheme = owned;
+        store.data_mut().wasi_table.get_mut(&self_)?.apply_scheme(owned)?;
         Ok((Ok(()),))
       })?;
       wasi_http_methods!(inst, "wasi:http/types", "outgoing-request", HostOutgoingRequest, WasiHttpOutgoingRequest;
@@ -1908,17 +1927,33 @@ impl wasi::http::types::HostOutgoingRequest for WasmStoreState {
     Ok(Ok(self.push_http(WasiHttpOutgoingBody { channel, stream_taken: false, finished: false })?))
   }
   wasi_http_getters!(WasiHttpOutgoingRequest; clone method -> Method, clone path_with_query -> Option<String>, clone scheme -> Option<Scheme>, clone authority -> Option<String>);
-  fn set_method(&mut self, _: Resource<WasiHttpOutgoingRequest>, _: Method) -> wasmtime::Result<Result<(), ()>> {
-    unreachable!("overridden by add_to_linker")
+  fn set_method(&mut self, self_: Resource<WasiHttpOutgoingRequest>, method: Method) -> wasmtime::Result<Result<(), ()>> {
+    if let Method::Other(ref s) = method {
+      bail_if!(!is_valid_method_other(s), Ok(Err(())));
+    }
+    self.wasi_table.get_mut(&self_)?.apply_method(method)?;
+    Ok(Ok(()))
   }
-  fn set_path_with_query(&mut self, _: Resource<WasiHttpOutgoingRequest>, _: Option<String>) -> wasmtime::Result<Result<(), ()>> {
-    unreachable!("overridden by add_to_linker")
+  fn set_path_with_query(&mut self, self_: Resource<WasiHttpOutgoingRequest>, path: Option<String>) -> wasmtime::Result<Result<(), ()>> {
+    if let Some(ref p) = path {
+      bail_if!(!is_valid_path_with_query(p), Ok(Err(())));
+    }
+    self.wasi_table.get_mut(&self_)?.apply_path_with_query(path)?;
+    Ok(Ok(()))
   }
-  fn set_scheme(&mut self, _: Resource<WasiHttpOutgoingRequest>, _: Option<Scheme>) -> wasmtime::Result<Result<(), ()>> {
-    unreachable!("overridden by add_to_linker")
+  fn set_scheme(&mut self, self_: Resource<WasiHttpOutgoingRequest>, scheme: Option<Scheme>) -> wasmtime::Result<Result<(), ()>> {
+    if let Some(Scheme::Other(ref s)) = scheme {
+      bail_if!(!is_valid_scheme_str(s), Ok(Err(())));
+    }
+    self.wasi_table.get_mut(&self_)?.apply_scheme(scheme)?;
+    Ok(Ok(()))
   }
-  fn set_authority(&mut self, _: Resource<WasiHttpOutgoingRequest>, _: Option<String>) -> wasmtime::Result<Result<(), ()>> {
-    unreachable!("overridden by add_to_linker")
+  fn set_authority(&mut self, self_: Resource<WasiHttpOutgoingRequest>, authority: Option<String>) -> wasmtime::Result<Result<(), ()>> {
+    if let Some(ref a) = authority {
+      bail_if!(!is_valid_authority(a), Ok(Err(())));
+    }
+    self.wasi_table.get_mut(&self_)?.apply_authority(authority)?;
+    Ok(Ok(()))
   }
   wasi_http_headers_and_consume!(WasiHttpOutgoingRequest);
   wasi_http_drop!(WasiHttpOutgoingRequest);
@@ -2101,28 +2136,20 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
       && entries.iter().any(|(k, _)| is_forbidden_http_trailer(k))
     {
       drop(trailer_entries);
-      let mut g = lock(&body.channel);
-      g.aborted = true;
-      g.notify_trailers(Err(ErrorCode::HttpProtocolError));
-      g.close_transport(Some(HttpError::config_error("forbidden HTTP trailer")));
+      lock(&body.channel).fail_and_close(true, ErrorCode::HttpProtocolError, "forbidden HTTP trailer".to_owned());
       return Ok(Err(ErrorCode::HttpProtocolError));
     }
     let mut g = lock(&body.channel);
     g.finished = true;
     if g.overflowed {
       drop(trailer_entries);
-      let max = g.max_bytes.unwrap_or(0);
-      let label = g.kind.label();
-      let err_code = body_size_error(g.kind, g.max_bytes);
-      g.notify_trailers(Err(err_code.clone()));
-      g.close_transport(Some(HttpError::config_error(format!("HTTP {label} body exceeds maximum allowed ({max} bytes)"))));
+      let (max, label, err_code) = (g.max_bytes.unwrap_or(0), g.kind.label(), body_size_error(g.kind, g.max_bytes));
+      g.fail_and_close(false, err_code.clone(), format!("HTTP {label} body exceeds maximum allowed ({max} bytes)"));
       return Ok(Err(err_code));
     }
     if g.disallow_trailers && trailer_entries.as_ref().is_some_and(|(t, _)| !t.is_empty()) {
       drop(trailer_entries);
-      g.aborted = true;
-      g.notify_trailers(Err(ErrorCode::HttpProtocolError));
-      g.close_transport(Some(HttpError::config_error("request trailers are not supported on external HTTP requests")));
+      g.fail_and_close(true, ErrorCode::HttpProtocolError, "request trailers are not supported on external HTTP requests".to_owned());
       return Ok(Err(ErrorCode::HttpProtocolError));
     }
     g.notify_trailers(Ok(trailer_entries.as_ref().map(|(t, _)| t.clone())));
@@ -2196,6 +2223,21 @@ fn validate_passthrough_headers(headers: &[(String, Vec<u8>)]) -> Result<(), Err
   Ok(())
 }
 methods! { fn ns_to_clamped_ms(ns: Option<u64>, host_cap_ms: u64) -> Option<u64> => ns.map(|n| (n / 1_000_000).max(1).min(host_cap_ms)); }
+fn resolve_outbound_target(
+  parsed: &Url, caller_context: &super::rpc::WasmRpcCallerContext, policy: &WasmHttpPolicy, wasi_http: &WasiHttpHostState, current_chain_depth: u8, lookup_local: bool,
+) -> Result<Option<(WasmPluginHandle, u8)>, ErrorCode> {
+  let local_service_name = parsed.host_str().and_then(parse_local_service_host);
+  check_target_url_policy_with_local(parsed, caller_context, policy, "HTTP", local_service_name.is_some()).map_err(map_policy_error)?;
+  if !lookup_local {
+    return Ok(None);
+  }
+  let Some(ref svc_name) = local_service_name else {
+    return Ok(None);
+  };
+  let handle = wasi_http.lookup_local_service(svc_name).ok_or(ErrorCode::DestinationNotFound)?;
+  bail_if!(current_chain_depth >= wasi_http.max_chain_depth, Err(ErrorCode::LoopDetected));
+  Ok(Some((handle, current_chain_depth.saturating_add(1))))
+}
 impl wasi::http::outgoing_handler::Host for WasmStoreState {
   fn handle(&mut self, request: Resource<WasiHttpOutgoingRequest>, options: Option<Resource<WasiHttpRequestOptions>>) -> wasmtime::Result<Result<Resource<WasiHttpFutureIncomingResponse>, ErrorCode>> {
     let req = self.delete_http(request)?;
@@ -2213,22 +2255,12 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
     bail_if!(!path_and_query.starts_with('/'), Ok(Err(ErrorCode::HttpRequestUriInvalid)));
     let url_str = format!("{scheme_str}://{authority}{path_and_query}");
     let_or!(Ok(parsed) = Url::parse(&url_str) => return Ok(Err(ErrorCode::HttpRequestUriInvalid)));
-    let local_service_name = parsed.host_str().and_then(parse_local_service_host);
     let policy = self.wasi_http.policy();
-    when!(let Err(err) = check_target_url_policy_with_local(&parsed, &self.caller_context, &policy, "HTTP", local_service_name.is_some()) => return Ok(Err(map_policy_error(err))));
     let current_chain_depth = self.wasi_http_tasks.chain_depth;
-    let max_chain_depth = self.wasi_http.max_chain_depth;
     let outbound_hook = self.wasi_http.outbound_hook();
-    let initial_local_target = if let Some(ref svc_name) = local_service_name {
-      if outbound_hook.is_none() {
-        let_or!(Some(handle) = self.wasi_http.lookup_local_service(svc_name) => return Ok(Err(ErrorCode::DestinationNotFound)));
-        bail_if!(current_chain_depth >= max_chain_depth, Ok(Err(ErrorCode::LoopDetected)));
-        Some((handle, current_chain_depth.saturating_add(1)))
-      } else {
-        None
-      }
-    } else {
-      None
+    let initial_local_target = match resolve_outbound_target(&parsed, &self.caller_context, &policy, &self.wasi_http, current_chain_depth, outbound_hook.is_none()) {
+      Ok(target) => target,
+      Err(code) => return Ok(Err(code)),
     };
     let method = match method_to_string(&req.method) {
       Ok(m) => m,
@@ -2431,20 +2463,9 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
             let Ok(parsed_next) = Url::parse(&next_url) else {
               return fail(ErrorCode::HttpRequestUriInvalid, &mut request_reservation, &task_permit, tx);
             };
-            let next_local_svc = parsed_next.host_str().and_then(parse_local_service_host);
-            if let Err(err) = check_target_url_policy_with_local(&parsed_next, &caller_context, &policy, "HTTP", next_local_svc.is_some()) {
-              return fail(map_policy_error(err), &mut request_reservation, &task_permit, tx);
-            }
-            local_target = if let Some(ref svc_name) = next_local_svc {
-              let Some(handle) = wasi_http.lookup_local_service(svc_name) else {
-                return fail(ErrorCode::DestinationNotFound, &mut request_reservation, &task_permit, tx);
-              };
-              if current_chain_depth >= max_chain_depth {
-                return fail(ErrorCode::LoopDetected, &mut request_reservation, &task_permit, tx);
-              }
-              Some((handle, current_chain_depth.saturating_add(1)))
-            } else {
-              None
+            local_target = match resolve_outbound_target(&parsed_next, &caller_context, &policy, &wasi_http, current_chain_depth, true) {
+              Ok(target) => target,
+              Err(code) => return fail(code, &mut request_reservation, &task_permit, tx),
             };
             url_str = parsed_next.to_string();
             scheme_owned = Some(parsed_next.scheme().to_owned());

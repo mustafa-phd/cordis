@@ -52,6 +52,14 @@ fn wasi_ip_to_std(ip: sockets::network::IpAddress) -> IpAddr {
   }
 }
 
+#[inline]
+fn is_implicit_ephemeral_bind(addr: sockets::network::IpSocketAddress) -> bool {
+  match addr {
+    sockets::network::IpSocketAddress::Ipv4(a) => a.port == 0 && a.address == (0, 0, 0, 0),
+    sockets::network::IpSocketAddress::Ipv6(a) => a.port == 0 && a.address == (0, 0, 0, 0, 0, 0, 0, 0),
+  }
+}
+
 macro_rules! meter_methods {
   ($($tr:ident)::+, $view:ident; $( $item:tt )*) => {
     impl $($tr)::+ for MeteredWasi<'_> {
@@ -108,35 +116,64 @@ meter_methods!(io::error::HostError, table;
 meter_methods!(io::poll::Host, table;
   (async charge "wasi:io/poll.poll" fn poll(pollables: Vec<Resource<io::poll::Pollable>>) -> wasmtime::Result<Vec<u32>>)
 );
-meter_methods!(io::poll::HostPollable, table;
-  (async charge "wasi:io/poll.pollable.ready" fn ready(pollable: Resource<io::poll::Pollable>) -> wasmtime::Result<bool>)
-  (async charge "wasi:io/poll.pollable.block" fn block(pollable: Resource<io::poll::Pollable>) -> wasmtime::Result<()>)
-  (raw_sync fn drop(pollable: Resource<io::poll::Pollable>) -> wasmtime::Result<()>)
-);
+impl io::poll::HostPollable for MeteredWasi<'_> {
+  meter_methods!(@all [io::poll::HostPollable] table;
+    (async charge "wasi:io/poll.pollable.ready" fn ready(pollable: Resource<io::poll::Pollable>) -> wasmtime::Result<bool>)
+    (async charge "wasi:io/poll.pollable.block" fn block(pollable: Resource<io::poll::Pollable>) -> wasmtime::Result<()>)
+  );
+  fn drop(&mut self, pollable: Resource<io::poll::Pollable>) -> wasmtime::Result<()> {
+    self.0.wasi_socket_resources.untrack_pollable(pollable.rep());
+    io::poll::HostPollable::drop(&mut self.0.wasi_table, pollable)
+  }
+}
 meter_methods!(io::streams::Host, table;
   (raw_sync fn convert_stream_error(err: StreamError) -> wasmtime::Result<io::streams::StreamError>)
 );
-meter_methods!(io::streams::HostInputStream, table;
-  (raw_async fn drop(stream: Resource<io::streams::InputStream>) -> wasmtime::Result<()>)
-  (sync charge_stream "wasi:io/streams.input-stream.read" fn read(stream: Resource<io::streams::InputStream>, len: u64) -> StreamResult<Vec<u8>>)
-  (async charge_stream "wasi:io/streams.input-stream.blocking-read" fn blocking_read(stream: Resource<io::streams::InputStream>, len: u64) -> StreamResult<Vec<u8>>)
-  (sync charge_stream "wasi:io/streams.input-stream.skip" fn skip(stream: Resource<io::streams::InputStream>, len: u64) -> StreamResult<u64>)
-  (async charge_stream "wasi:io/streams.input-stream.blocking-skip" fn blocking_skip(stream: Resource<io::streams::InputStream>, len: u64) -> StreamResult<u64>)
-  (sync charge "wasi:io/streams.input-stream.subscribe" fn subscribe(stream: Resource<io::streams::InputStream>) -> wasmtime::Result<Resource<io::poll::Pollable>>)
-);
-meter_methods!(io::streams::HostOutputStream, table;
-  (raw_async fn drop(stream: Resource<io::streams::OutputStream>) -> wasmtime::Result<()>)
-  (sync charge_stream "wasi:io/streams.output-stream.check-write" fn check_write(stream: Resource<io::streams::OutputStream>) -> StreamResult<u64>)
-  (sync charge_stream "wasi:io/streams.output-stream.write" fn write(stream: Resource<io::streams::OutputStream>, bytes: Vec<u8>) -> StreamResult<()>)
-  (async charge_stream "wasi:io/streams.output-stream.blocking-write-and-flush" fn blocking_write_and_flush(stream: Resource<io::streams::OutputStream>, bytes: Vec<u8>) -> StreamResult<()>)
-  (async charge_stream "wasi:io/streams.output-stream.blocking-write-zeroes-and-flush" fn blocking_write_zeroes_and_flush(stream: Resource<io::streams::OutputStream>, len: u64) -> StreamResult<()>)
-  (sync charge "wasi:io/streams.output-stream.subscribe" fn subscribe(stream: Resource<io::streams::OutputStream>) -> wasmtime::Result<Resource<io::poll::Pollable>>)
-  (sync charge_stream "wasi:io/streams.output-stream.write-zeroes" fn write_zeroes(stream: Resource<io::streams::OutputStream>, len: u64) -> StreamResult<()>)
-  (sync charge_stream "wasi:io/streams.output-stream.flush" fn flush(stream: Resource<io::streams::OutputStream>) -> StreamResult<()>)
-  (async charge_stream "wasi:io/streams.output-stream.blocking-flush" fn blocking_flush(stream: Resource<io::streams::OutputStream>) -> StreamResult<()>)
-  (sync charge_stream "wasi:io/streams.output-stream.splice" fn splice(dst: Resource<io::streams::OutputStream>, src: Resource<io::streams::InputStream>, len: u64) -> StreamResult<u64>)
-  (async charge_stream "wasi:io/streams.output-stream.blocking-splice" fn blocking_splice(dst: Resource<io::streams::OutputStream>, src: Resource<io::streams::InputStream>, len: u64) -> StreamResult<u64>)
-);
+impl io::streams::HostInputStream for MeteredWasi<'_> {
+  async fn drop(&mut self, stream: Resource<io::streams::InputStream>) -> wasmtime::Result<()> {
+    self.0.wasi_socket_resources.untrack_tcp_in(stream.rep());
+    io::streams::HostInputStream::drop(&mut self.0.wasi_table, stream).await
+  }
+  meter_methods!(@all [io::streams::HostInputStream] table;
+    (sync charge_stream "wasi:io/streams.input-stream.read" fn read(stream: Resource<io::streams::InputStream>, len: u64) -> StreamResult<Vec<u8>>)
+    (async charge_stream "wasi:io/streams.input-stream.blocking-read" fn blocking_read(stream: Resource<io::streams::InputStream>, len: u64) -> StreamResult<Vec<u8>>)
+    (sync charge_stream "wasi:io/streams.input-stream.skip" fn skip(stream: Resource<io::streams::InputStream>, len: u64) -> StreamResult<u64>)
+    (async charge_stream "wasi:io/streams.input-stream.blocking-skip" fn blocking_skip(stream: Resource<io::streams::InputStream>, len: u64) -> StreamResult<u64>)
+  );
+  fn subscribe(&mut self, stream: Resource<io::streams::InputStream>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:io/streams.input-stream.subscribe")?;
+    let is_socket_stream = self.0.wasi_socket_resources.is_tcp_input_stream(stream.rep());
+    let res = io::streams::HostInputStream::subscribe(&mut self.0.wasi_table, stream)?;
+    when!(is_socket_stream => self.0.wasi_socket_resources.track_pollable(res.rep()));
+    Ok(res)
+  }
+}
+impl io::streams::HostOutputStream for MeteredWasi<'_> {
+  async fn drop(&mut self, stream: Resource<io::streams::OutputStream>) -> wasmtime::Result<()> {
+    self.0.wasi_socket_resources.untrack_tcp_out(stream.rep());
+    io::streams::HostOutputStream::drop(&mut self.0.wasi_table, stream).await
+  }
+  meter_methods!(@all [io::streams::HostOutputStream] table;
+    (sync charge_stream "wasi:io/streams.output-stream.check-write" fn check_write(stream: Resource<io::streams::OutputStream>) -> StreamResult<u64>)
+    (sync charge_stream "wasi:io/streams.output-stream.write" fn write(stream: Resource<io::streams::OutputStream>, bytes: Vec<u8>) -> StreamResult<()>)
+    (async charge_stream "wasi:io/streams.output-stream.blocking-write-and-flush" fn blocking_write_and_flush(stream: Resource<io::streams::OutputStream>, bytes: Vec<u8>) -> StreamResult<()>)
+    (async charge_stream "wasi:io/streams.output-stream.blocking-write-zeroes-and-flush" fn blocking_write_zeroes_and_flush(stream: Resource<io::streams::OutputStream>, len: u64) -> StreamResult<()>)
+  );
+  fn subscribe(&mut self, stream: Resource<io::streams::OutputStream>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:io/streams.output-stream.subscribe")?;
+    let is_socket_stream = self.0.wasi_socket_resources.is_tcp_output_stream(stream.rep());
+    let res = io::streams::HostOutputStream::subscribe(&mut self.0.wasi_table, stream)?;
+    when!(is_socket_stream => self.0.wasi_socket_resources.track_pollable(res.rep()));
+    Ok(res)
+  }
+  meter_methods!(@all [io::streams::HostOutputStream] table;
+    (sync charge_stream "wasi:io/streams.output-stream.write-zeroes" fn write_zeroes(stream: Resource<io::streams::OutputStream>, len: u64) -> StreamResult<()>)
+    (sync charge_stream "wasi:io/streams.output-stream.flush" fn flush(stream: Resource<io::streams::OutputStream>) -> StreamResult<()>)
+    (async charge_stream "wasi:io/streams.output-stream.blocking-flush" fn blocking_flush(stream: Resource<io::streams::OutputStream>) -> StreamResult<()>)
+    (sync charge_stream "wasi:io/streams.output-stream.splice" fn splice(dst: Resource<io::streams::OutputStream>, src: Resource<io::streams::InputStream>, len: u64) -> StreamResult<u64>)
+    (async charge_stream "wasi:io/streams.output-stream.blocking-splice" fn blocking_splice(dst: Resource<io::streams::OutputStream>, src: Resource<io::streams::InputStream>, len: u64) -> StreamResult<u64>)
+  );
+}
 
 meter_methods!(clocks::wall_clock::Host, clocks;
   (sync charge "wasi:clocks/wall-clock.now" fn now() -> wasmtime::Result<clocks::wall_clock::Datetime>)
@@ -227,9 +264,7 @@ meter_methods!(sockets::network::Host, sockets;
   (raw_sync fn convert_error_code(err: SocketError) -> wasmtime::Result<sockets::network::ErrorCode>)
   (sync charge "wasi:sockets/network.network-error-code" fn network_error_code(err: Resource<io::error::Error>) -> wasmtime::Result<Option<sockets::network::ErrorCode>>)
 );
-meter_methods!(sockets::network::HostNetwork, sockets;
-  (raw_sync fn drop(this: Resource<sockets::network::Network>) -> wasmtime::Result<()>)
-);
+meter_methods!(sockets::network::HostNetwork, sockets; (raw_sync fn drop(this: Resource<sockets::network::Network>) -> wasmtime::Result<()>));
 meter_methods!(sockets::instance_network::Host, sockets;
   (sync charge "wasi:sockets/instance-network.instance-network" fn instance_network() -> wasmtime::Result<Resource<sockets::network::Network>>)
 );
@@ -257,7 +292,9 @@ impl sockets::ip_name_lookup::HostResolveAddressStream for MeteredWasi<'_> {
   }
   fn subscribe(&mut self, this: Resource<sockets::ip_name_lookup::ResolveAddressStream>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
     self.charge("wasi:sockets/ip-name-lookup.resolve-address-stream.subscribe")?;
-    sockets::ip_name_lookup::HostResolveAddressStream::subscribe(&mut self.0.sockets(), this)
+    let res = sockets::ip_name_lookup::HostResolveAddressStream::subscribe(&mut self.0.sockets(), this)?;
+    self.0.wasi_socket_resources.track_pollable(res.rep());
+    Ok(res)
   }
   async fn drop(&mut self, this: Resource<sockets::ip_name_lookup::ResolveAddressStream>) -> wasmtime::Result<()> {
     self.0.wasi_socket_resources.untrack_dns(this.rep());
@@ -283,7 +320,14 @@ impl sockets::tcp::HostTcpSocket for MeteredWasi<'_> {
   meter_methods!(@all [sockets::tcp::HostTcpSocket] sockets;
     (sync charge_socket "wasi:sockets/tcp.tcp-socket.finish-bind" fn finish_bind(this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<()>)
     (sync charge_socket "wasi:sockets/tcp.tcp-socket.start-connect" fn start_connect(this: Resource<sockets::tcp::TcpSocket>, network: Resource<sockets::network::Network>, remote_address: sockets::network::IpSocketAddress) -> SocketResult<()>)
-    (sync charge_socket "wasi:sockets/tcp.tcp-socket.finish-connect" fn finish_connect(this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<(Resource<io::streams::InputStream>, Resource<io::streams::OutputStream>)>)
+  );
+  fn finish_connect(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<(Resource<io::streams::InputStream>, Resource<io::streams::OutputStream>)> {
+    self.charge_socket("wasi:sockets/tcp.tcp-socket.finish-connect")?;
+    let (rx, tx) = sockets::tcp::HostTcpSocket::finish_connect(&mut self.0.sockets(), this)?;
+    self.0.wasi_socket_resources.track_tcp_streams(rx.rep(), tx.rep());
+    Ok((rx, tx))
+  }
+  meter_methods!(@all [sockets::tcp::HostTcpSocket] sockets;
     (async charge_socket "wasi:sockets/tcp.tcp-socket.start-listen" fn start_listen(this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<()>)
     (sync charge_socket "wasi:sockets/tcp.tcp-socket.finish-listen" fn finish_listen(this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<()>)
   );
@@ -291,6 +335,7 @@ impl sockets::tcp::HostTcpSocket for MeteredWasi<'_> {
     self.charge_socket("wasi:sockets/tcp.tcp-socket.accept")?;
     let (sock, rx, tx) = sockets::tcp::HostTcpSocket::accept(&mut self.0.sockets(), this)?;
     self.0.wasi_socket_resources.track_tcp(sock.rep());
+    self.0.wasi_socket_resources.track_tcp_streams(rx.rep(), tx.rep());
     Ok((sock, rx, tx))
   }
   meter_methods!(@all [sockets::tcp::HostTcpSocket] sockets;
@@ -313,9 +358,14 @@ impl sockets::tcp::HostTcpSocket for MeteredWasi<'_> {
     (sync charge_socket "wasi:sockets/tcp.tcp-socket.set-receive-buffer-size" fn set_receive_buffer_size(this: Resource<sockets::tcp::TcpSocket>, value: u64) -> SocketResult<()>)
     (sync charge_socket "wasi:sockets/tcp.tcp-socket.send-buffer-size" fn send_buffer_size(this: Resource<sockets::tcp::TcpSocket>) -> SocketResult<u64>)
     (sync charge_socket "wasi:sockets/tcp.tcp-socket.set-send-buffer-size" fn set_send_buffer_size(this: Resource<sockets::tcp::TcpSocket>, value: u64) -> SocketResult<()>)
-    (sync charge "wasi:sockets/tcp.tcp-socket.subscribe" fn subscribe(this: Resource<sockets::tcp::TcpSocket>) -> wasmtime::Result<Resource<io::poll::Pollable>>)
     (sync charge_socket "wasi:sockets/tcp.tcp-socket.shutdown" fn shutdown(this: Resource<sockets::tcp::TcpSocket>, shutdown_type: sockets::tcp::ShutdownType) -> SocketResult<()>)
   );
+  fn subscribe(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:sockets/tcp.tcp-socket.subscribe")?;
+    let res = sockets::tcp::HostTcpSocket::subscribe(&mut self.0.sockets(), this)?;
+    self.0.wasi_socket_resources.track_pollable(res.rep());
+    Ok(res)
+  }
   fn drop(&mut self, this: Resource<sockets::tcp::TcpSocket>) -> wasmtime::Result<()> {
     self.0.wasi_socket_resources.untrack_tcp(this.rep());
     sockets::tcp::HostTcpSocket::drop(&mut self.0.sockets(), this)
@@ -334,7 +384,8 @@ impl sockets::udp::Host for MeteredWasi<'_> {}
 impl sockets::udp::HostUdpSocket for MeteredWasi<'_> {
   async fn start_bind(&mut self, this: Resource<sockets::udp::UdpSocket>, network: Resource<sockets::network::Network>, local_address: sockets::network::IpSocketAddress) -> SocketResult<()> {
     self.charge_socket("wasi:sockets/udp.udp-socket.start-bind")?;
-    bail_if!(!self.0.has_bind_addrs, Err(sockets::network::ErrorCode::AccessDenied.into()));
+    let implicit_outbound_bind = self.0.allow_outbound_udp && is_implicit_ephemeral_bind(local_address);
+    bail_if!(!self.0.has_bind_addrs && !implicit_outbound_bind, Err(sockets::network::ErrorCode::AccessDenied.into()));
     sockets::udp::HostUdpSocket::start_bind(&mut self.0.sockets(), this, network, local_address).await
   }
   meter_methods!(@one sockets::udp::HostUdpSocket, sockets, (sync charge_socket "wasi:sockets/udp.udp-socket.finish-bind" fn finish_bind(this: Resource<sockets::udp::UdpSocket>) -> SocketResult<()>));
@@ -356,8 +407,13 @@ impl sockets::udp::HostUdpSocket for MeteredWasi<'_> {
     (sync charge_socket "wasi:sockets/udp.udp-socket.set-receive-buffer-size" fn set_receive_buffer_size(this: Resource<sockets::udp::UdpSocket>, value: u64) -> SocketResult<()>)
     (sync charge_socket "wasi:sockets/udp.udp-socket.send-buffer-size" fn send_buffer_size(this: Resource<sockets::udp::UdpSocket>) -> SocketResult<u64>)
     (sync charge_socket "wasi:sockets/udp.udp-socket.set-send-buffer-size" fn set_send_buffer_size(this: Resource<sockets::udp::UdpSocket>, value: u64) -> SocketResult<()>)
-    (sync charge "wasi:sockets/udp.udp-socket.subscribe" fn subscribe(this: Resource<sockets::udp::UdpSocket>) -> wasmtime::Result<Resource<io::poll::Pollable>>)
   );
+  fn subscribe(&mut self, this: Resource<sockets::udp::UdpSocket>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:sockets/udp.udp-socket.subscribe")?;
+    let res = sockets::udp::HostUdpSocket::subscribe(&mut self.0.sockets(), this)?;
+    self.0.wasi_socket_resources.track_pollable(res.rep());
+    Ok(res)
+  }
   fn drop(&mut self, this: Resource<sockets::udp::UdpSocket>) -> wasmtime::Result<()> {
     self.0.wasi_socket_resources.untrack_udp(this.rep());
     sockets::udp::HostUdpSocket::drop(&mut self.0.sockets(), this)
@@ -366,8 +422,13 @@ impl sockets::udp::HostUdpSocket for MeteredWasi<'_> {
 impl sockets::udp::HostIncomingDatagramStream for MeteredWasi<'_> {
   meter_methods!(@all [sockets::udp::HostIncomingDatagramStream] sockets;
     (sync charge_socket "wasi:sockets/udp.incoming-datagram-stream.receive" fn receive(this: Resource<sockets::udp::IncomingDatagramStream>, max_results: u64) -> SocketResult<Vec<sockets::udp::IncomingDatagram>>)
-    (sync charge "wasi:sockets/udp.incoming-datagram-stream.subscribe" fn subscribe(this: Resource<sockets::udp::IncomingDatagramStream>) -> wasmtime::Result<Resource<io::poll::Pollable>>)
   );
+  fn subscribe(&mut self, this: Resource<sockets::udp::IncomingDatagramStream>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:sockets/udp.incoming-datagram-stream.subscribe")?;
+    let res = sockets::udp::HostIncomingDatagramStream::subscribe(&mut self.0.sockets(), this)?;
+    self.0.wasi_socket_resources.track_pollable(res.rep());
+    Ok(res)
+  }
   async fn drop(&mut self, this: Resource<sockets::udp::IncomingDatagramStream>) -> wasmtime::Result<()> {
     self.0.wasi_socket_resources.untrack_udp_in(this.rep());
     sockets::udp::HostIncomingDatagramStream::drop(&mut self.0.sockets(), this).await
@@ -377,8 +438,13 @@ impl sockets::udp::HostOutgoingDatagramStream for MeteredWasi<'_> {
   meter_methods!(@all [sockets::udp::HostOutgoingDatagramStream] sockets;
     (sync charge_socket "wasi:sockets/udp.outgoing-datagram-stream.check-send" fn check_send(this: Resource<sockets::udp::OutgoingDatagramStream>) -> SocketResult<u64>)
     (sync charge_socket "wasi:sockets/udp.outgoing-datagram-stream.send" fn send(this: Resource<sockets::udp::OutgoingDatagramStream>, datagrams: Vec<sockets::udp::OutgoingDatagram>) -> SocketResult<u64>)
-    (sync charge "wasi:sockets/udp.outgoing-datagram-stream.subscribe" fn subscribe(this: Resource<sockets::udp::OutgoingDatagramStream>) -> wasmtime::Result<Resource<io::poll::Pollable>>)
   );
+  fn subscribe(&mut self, this: Resource<sockets::udp::OutgoingDatagramStream>) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.charge("wasi:sockets/udp.outgoing-datagram-stream.subscribe")?;
+    let res = sockets::udp::HostOutgoingDatagramStream::subscribe(&mut self.0.sockets(), this)?;
+    self.0.wasi_socket_resources.track_pollable(res.rep());
+    Ok(res)
+  }
   async fn drop(&mut self, this: Resource<sockets::udp::OutgoingDatagramStream>) -> wasmtime::Result<()> {
     self.0.wasi_socket_resources.untrack_udp_out(this.rep());
     sockets::udp::HostOutgoingDatagramStream::drop(&mut self.0.sockets(), this).await

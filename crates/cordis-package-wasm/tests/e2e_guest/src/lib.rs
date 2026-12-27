@@ -249,6 +249,25 @@ impl CordisPlugin for E2eGuestPlugin {
         let bound = sock.local_addr().map_err(|e| format!("udp local_addr failed ({:?}): {e}", e.kind()))?.to_string();
         encode(&bound).map_err(|e| e.to_string())
       }
+      "udp_roundtrip" => {
+        let (remote_addr, msg): (String, Vec<u8>) = decode(payload).map_err(|e| e.to_string())?;
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind failed ({:?}): {e}", e.kind()))?;
+        sock.connect(&remote_addr).map_err(|e| format!("udp connect failed ({:?}): {e}", e.kind()))?;
+        sock.send(&msg).map_err(|e| format!("udp send failed ({:?}): {e}", e.kind()))?;
+        let mut buf = vec![0u8; 4096];
+        let n = sock.recv(&mut buf).map_err(|e| format!("udp recv failed ({:?}): {e}", e.kind()))?;
+        buf.truncate(n);
+        Ok(buf)
+      }
+      "tcp_leak_stream" => {
+        let (addr, should_trap): (String, bool) = decode(payload).map_err(|e| e.to_string())?;
+        let stream = std::net::TcpStream::connect(&addr).map_err(|e| format!("tcp connect failed ({:?}): {e}", e.kind()))?;
+        std::mem::forget(stream);
+        if should_trap {
+          panic!("intentional trap with leaked tcp stream");
+        }
+        Ok(b"leaked".to_vec())
+      }
       "dns_lookup" => {
         use std::net::ToSocketAddrs;
         let target: String = decode(payload).map_err(|e| e.to_string())?;

@@ -1033,20 +1033,27 @@ mod imp {
       }
     }
   }
-  fn write_outgoing_body(body: types::OutgoingBody, payload: &[u8]) -> Result<(), HttpError> {
+  fn encode_outgoing_trailers(trailers: Option<&HttpHeaders>) -> Result<Option<types::Fields>, HttpError> {
+    let Some(trailers) = trailers.filter(|t| !t.is_empty()) else {
+      return Ok(None);
+    };
+    validate_outgoing_trailers(trailers)?;
+    encode_headers(trailers).map(Some)
+  }
+  fn write_outgoing_body(body: types::OutgoingBody, payload: &[u8], trailers: Option<types::Fields>) -> Result<(), HttpError> {
     if !payload.is_empty() {
       let stream = wit_ok(body.write(), "failed to open outgoing HTTP body stream")?;
       write_stream_chunk(Some(&stream), payload)?;
       drop(stream);
     }
-    types::OutgoingBody::finish(body, None).map_err(|e| map_error_code(&e))
+    types::OutgoingBody::finish(body, trailers).map_err(|e| map_error_code(&e))
   }
   fn write_response_out(response_out: types::ResponseOutparam, resp: Response) {
-    let (fields, status, payload) = match encode_headers(&resp.headers) {
-      Ok(f) => (f, resp.status, resp.body),
-      Err(err) => {
+    let (fields, status, payload, trailers) = match (encode_headers(&resp.headers), encode_outgoing_trailers(resp.trailers.as_ref())) {
+      (Ok(f), Ok(t)) => (f, resp.status, resp.body, t),
+      (Err(err), _) | (_, Err(err)) => {
         let fb = Response::internal_error(err.to_string());
-        (encode_headers(&fb.headers).unwrap_or_else(|_| types::Fields::new()), 500, fb.body)
+        (encode_headers(&fb.headers).unwrap_or_else(|_| types::Fields::new()), 500, fb.body, None)
       }
     };
     let out_resp = types::OutgoingResponse::new(fields);
@@ -1056,7 +1063,7 @@ mod imp {
     let body = out_resp.body().ok();
     types::ResponseOutparam::set(response_out, Ok(out_resp));
     if let Some(body) = body {
-      let _ = write_outgoing_body(body, &payload);
+      let _ = write_outgoing_body(body, &payload, trailers);
     }
   }
   fn open_incoming_body(request: types::IncomingRequest) -> Result<IncomingBodyStream, &'static str> {
@@ -1165,7 +1172,7 @@ mod imp {
     let out_body = (!request.body.is_empty()).then(|| wit_ok(out_req.body(), "failed to acquire outgoing HTTP request body")).transpose()?;
     let future = outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_error_code(&e))?;
     if let Some(body) = out_body {
-      write_outgoing_body(body, &request.body)?;
+      write_outgoing_body(body, &request.body, None)?;
     }
     Ok(PendingOutgoingResponse { inner: PendingOutgoingResponseInner(Some(future)) })
   }
@@ -1176,7 +1183,7 @@ mod imp {
   pub(super) fn send_outgoing(request: &Request, options: Option<&RequestOptions>, max_response_bytes: usize) -> Result<Response, HttpError> {
     let mut s = send_outgoing_streaming(request, options)?;
     let body = s.read_body_to_end(max_response_bytes)?;
-    let trailers = s.trailers().ok().flatten();
+    let trailers = s.trailers()?;
     Ok(Response { status: s.status, headers: s.headers, body, trailers })
   }
   pub(super) fn start_outgoing_streaming(request: &Request, options: Option<&RequestOptions>) -> Result<(OutgoingBodyWriter, PendingOutgoingResponse), HttpError> {

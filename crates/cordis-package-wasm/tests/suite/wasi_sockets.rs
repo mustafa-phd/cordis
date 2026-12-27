@@ -376,3 +376,295 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_leaked_sockets() {
   }
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wasi_sockets_per_invocation_cleanup_reclaims_active_child_handles() {
+  // 1. WAT component leaks:
+  //    - 2 TCP sockets + their child pollables (from tcp-socket.subscribe)
+  //    - 1 Network + 1 UDP socket + its child pollable + bound Incoming/Outgoing datagram streams + their child pollables
+  //    - 1 DNS ResolveAddressStream + its child pollable
+  //    That's 12 handles per invocation (with multiple parent->child edges). With max_wasi_resources = 20
+  //    and max_concurrent_instances = 1, running 6 pooled invocations (72 handles total) must reclaim
+  //    every child and parent cleanly without HasChildren errors or ResourceTable exhaustion.
+  let leak_children_wat = r#"
+    (component
+      (import "wasi:io/poll@0.2.0" (instance $poll
+        (export "pollable" (type $pollable (sub resource)))
+      ))
+      (alias export $poll "pollable" (type $pollable_ty))
+      (type $af_ty (enum "ipv4" "ipv6"))
+      (type $ec_ty (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+      (type $ipv4_addr (tuple u8 u8 u8 u8))
+      (type $ipv6_addr (tuple u16 u16 u16 u16 u16 u16 u16 u16))
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type $network (sub resource)))
+        (export "ip-address-family" (type $af (eq $af_ty)))
+        (export "error-code" (type $ec (eq $ec_ty)))
+        (export "ipv4-address" (type $v4 (eq $ipv4_addr)))
+        (export "ipv6-address" (type $v6 (eq $ipv6_addr)))
+        (type $v4_sa_ty (record (field "port" u16) (field "address" $v4)))
+        (export "ipv4-socket-address" (type $v4_sa (eq $v4_sa_ty)))
+        (type $v6_sa_ty (record (field "port" u16) (field "flow-info" u32) (field "address" $v6) (field "scope-id" u32)))
+        (export "ipv6-socket-address" (type $v6_sa (eq $v6_sa_ty)))
+        (type $ip_sa_ty (variant (case "ipv4" $v4_sa) (case "ipv6" $v6_sa)))
+        (export "ip-socket-address" (type $isa (eq $ip_sa_ty)))
+      ))
+      (alias export $net "network" (type $net_ty))
+      (alias export $net "ip-address-family" (type $ip_af))
+      (alias export $net "error-code" (type $err_code))
+      (alias export $net "ip-socket-address" (type $sock_addr))
+      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+        (export "network" (type $inet_net (eq $net_ty)))
+        (export "instance-network" (func (result (own $inet_net))))
+      ))
+      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
+        (export "pollable" (type $tcp_poll (eq $pollable_ty)))
+        (export "tcp-socket" (type $sock (sub resource)))
+        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $sock)) (result (own $tcp_poll))))
+      ))
+      (alias export $tcp "tcp-socket" (type $tcp_sock))
+      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
+        (export "network" (type $tc_net (eq $net_ty)))
+        (export "ip-address-family" (type $tc_af (eq $ip_af)))
+        (export "error-code" (type $tc_ec (eq $err_code)))
+        (export "tcp-socket" (type $tc_sock (eq $tcp_sock)))
+        (export "create-tcp-socket" (func (param "address-family" $tc_af) (result (result (own $tc_sock) (error $tc_ec)))))
+      ))
+      (import "wasi:sockets/udp@0.2.0" (instance $udp
+        (export "pollable" (type $udp_poll (eq $pollable_ty)))
+        (export "network" (type $udp_net (eq $net_ty)))
+        (export "error-code" (type $udp_ec (eq $err_code)))
+        (export "ip-socket-address" (type $udp_sa (eq $sock_addr)))
+        (export "udp-socket" (type $usock (sub resource)))
+        (export "incoming-datagram-stream" (type $in_dg (sub resource)))
+        (export "outgoing-datagram-stream" (type $out_dg (sub resource)))
+        (export "[method]udp-socket.start-bind" (func (param "self" (borrow $usock)) (param "network" (borrow $udp_net)) (param "local-address" $udp_sa) (result (result (error $udp_ec)))))
+        (export "[method]udp-socket.finish-bind" (func (param "self" (borrow $usock)) (result (result (error $udp_ec)))))
+        (export "[method]udp-socket.stream" (func (param "self" (borrow $usock)) (param "remote-address" (option $udp_sa)) (result (result (tuple (own $in_dg) (own $out_dg)) (error $udp_ec)))))
+        (export "[method]udp-socket.subscribe" (func (param "self" (borrow $usock)) (result (own $udp_poll))))
+        (export "[method]incoming-datagram-stream.subscribe" (func (param "self" (borrow $in_dg)) (result (own $udp_poll))))
+        (export "[method]outgoing-datagram-stream.subscribe" (func (param "self" (borrow $out_dg)) (result (own $udp_poll))))
+      ))
+      (alias export $udp "udp-socket" (type $udp_sock))
+      (import "wasi:sockets/udp-create-socket@0.2.0" (instance $uc
+        (export "ip-address-family" (type $uc_af (eq $ip_af)))
+        (export "error-code" (type $uc_ec (eq $err_code)))
+        (export "udp-socket" (type $uc_sock (eq $udp_sock)))
+        (export "create-udp-socket" (func (param "address-family" $uc_af) (result (result (own $uc_sock) (error $uc_ec)))))
+      ))
+      (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
+        (export "pollable" (type $dns_poll (eq $pollable_ty)))
+        (export "network" (type $dns_net (eq $net_ty)))
+        (export "error-code" (type $dns_ec (eq $err_code)))
+        (export "resolve-address-stream" (type $ras (sub resource)))
+        (export "resolve-addresses" (func (param "network" (borrow $dns_net)) (param "name" string) (result (result (own $ras) (error $dns_ec)))))
+        (export "[method]resolve-address-stream.subscribe" (func (param "self" (borrow $ras)) (result (own $dns_poll))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (data (i32.const 512) "localhost")
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $inet "instance-network" (func $inet_fn))
+      (alias export $tc "create-tcp-socket" (func $tc_fn))
+      (alias export $tcp "[method]tcp-socket.subscribe" (func $tcp_sub_fn))
+      (alias export $uc "create-udp-socket" (func $uc_fn))
+      (alias export $udp "[method]udp-socket.start-bind" (func $udp_sb_fn))
+      (alias export $udp "[method]udp-socket.finish-bind" (func $udp_fb_fn))
+      (alias export $udp "[method]udp-socket.stream" (func $udp_stream_fn))
+      (alias export $udp "[method]udp-socket.subscribe" (func $udp_sub_fn))
+      (alias export $udp "[method]incoming-datagram-stream.subscribe" (func $in_dg_sub_fn))
+      (alias export $udp "[method]outgoing-datagram-stream.subscribe" (func $out_dg_sub_fn))
+      (alias export $dns "resolve-addresses" (func $dns_res_fn))
+      (alias export $dns "[method]resolve-address-stream.subscribe" (func $dns_sub_fn))
+      (core func $f_inet (canon lower (func $inet_fn)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
+      (core func $f_tcp_sub (canon lower (func $tcp_sub_fn)))
+      (core func $f_uc (canon lower (func $uc_fn) (memory $mem)))
+      (core func $f_udp_sb (canon lower (func $udp_sb_fn) (memory $mem)))
+      (core func $f_udp_fb (canon lower (func $udp_fb_fn) (memory $mem)))
+      (core func $f_udp_stream (canon lower (func $udp_stream_fn) (memory $mem)))
+      (core func $f_udp_sub (canon lower (func $udp_sub_fn)))
+      (core func $f_in_dg_sub (canon lower (func $in_dg_sub_fn)))
+      (core func $f_out_dg_sub (canon lower (func $out_dg_sub_fn)))
+      (core func $f_dns_res (canon lower (func $dns_res_fn) (memory $mem)))
+      (core func $f_dns_sub (canon lower (func $dns_sub_fn)))
+      (core module $m
+        (import "env" "memory" (memory 1))
+        (import "s" "inet" (func $inet (result i32)))
+        (import "s" "tc" (func $tc (param i32 i32)))
+        (import "s" "tcp_sub" (func $tcp_sub (param i32) (result i32)))
+        (import "s" "uc" (func $uc (param i32 i32)))
+        (import "s" "udp_sb" (func $udp_sb (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "udp_fb" (func $udp_fb (param i32 i32)))
+        (import "s" "udp_stream" (func $udp_stream (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "udp_sub" (func $udp_sub (param i32) (result i32)))
+        (import "s" "in_dg_sub" (func $in_dg_sub (param i32) (result i32)))
+        (import "s" "out_dg_sub" (func $out_dg_sub (param i32) (result i32)))
+        (import "s" "dns_res" (func $dns_res (param i32 i32 i32 i32)))
+        (import "s" "dns_sub" (func $dns_sub (param i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+          (local $net i32) (local $t1 i32) (local $t2 i32) (local $u i32) (local $in_dg i32) (local $out_dg i32) (local $dns i32)
+          (local.set $net (call $inet))
+          ;; Leak 2 TCP sockets + child pollables
+          (call $tc (i32.const 0) (i32.const 1024))
+          (local.set $t1 (i32.load (i32.const 1028)))
+          (drop (call $tcp_sub (local.get $t1)))
+          (call $tc (i32.const 0) (i32.const 1024))
+          (local.set $t2 (i32.load (i32.const 1028)))
+          (drop (call $tcp_sub (local.get $t2)))
+          ;; Leak UDP socket + bind + incoming/outgoing datagram streams + pollables
+          (call $uc (i32.const 0) (i32.const 1024))
+          (local.set $u (i32.load (i32.const 1028)))
+          (call $udp_sb (local.get $u) (local.get $net) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (call $udp_fb (local.get $u) (i32.const 1024))
+          (call $udp_stream (local.get $u) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (local.set $in_dg (i32.load (i32.const 1028)))
+          (local.set $out_dg (i32.load (i32.const 1032)))
+          (drop (call $udp_sub (local.get $u)))
+          (drop (call $in_dg_sub (local.get $in_dg)))
+          (drop (call $out_dg_sub (local.get $out_dg)))
+          ;; Leak DNS resolve stream + pollable
+          (call $dns_res (local.get $net) (i32.const 512) (i32.const 9) (i32.const 1024))
+          (local.set $dns (i32.load (i32.const 1028)))
+          (drop (call $dns_sub (local.get $dns)))
+          (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "s" (instance
+          (export "inet" (func $f_inet))
+          (export "tc" (func $f_tc))
+          (export "tcp_sub" (func $f_tcp_sub))
+          (export "uc" (func $f_uc))
+          (export "udp_sb" (func $f_udp_sb))
+          (export "udp_fb" (func $f_udp_fb))
+          (export "udp_stream" (func $f_udp_stream))
+          (export "udp_sub" (func $f_udp_sub))
+          (export "in_dg_sub" (func $f_in_dg_sub))
+          (export "out_dg_sub" (func $f_out_dg_sub))
+          (export "dns_res" (func $f_dns_res))
+          (export "dns_sub" (func $f_dns_sub))
+        ))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest
+        (export "apply" (func $apply))
+        (export "dispose" (func $dispose))
+        (export "on-event" (func $on_event))
+        (export "on-call" (func $on_call))
+      )
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#;
+  let leak_wasm = wat::parse_str(leak_children_wat).expect("parse leak_children_wat");
+  let limits = WasmResourceLimits { wasi_allow_tcp: true, wasi_allow_udp: true, wasi_allow_ip_name_lookup: true, max_wasi_resources: 20, max_concurrent_instances: Some(1), ..Default::default() };
+  let wasi_policy =
+    WasmWasiPolicy::new().with_tcp(true).with_udp(true).with_ip_name_lookup(true).with_allow_loopback(true).with_allowed_socket_addr("127.0.0.1:9999").with_allowed_dns_host("localhost");
+  let loader = permissive_loader(limits).with_wasi_policy(wasi_policy.clone());
+  let manifest = WasmPluginManifest::new("sock-child-leak").with_wasi(wasi_policy);
+  let ctx = Context::new();
+  let compiled = compile_bytes(&loader, "sock-child-leak", leak_wasm, CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), WasmPluginConfig::default(), None).await;
+
+  for i in 0..6 {
+    handle.call_event("leak", Vec::new()).await.unwrap_or_else(|e| panic!("invocation {i} failed — leaked socket child handles were not reclaimed: {e}"));
+  }
+  fiber.dispose().await.unwrap();
+
+  // 2. Real e2e_guest leaks live connected TCP streams (TcpSocket + InputStream + OutputStream)
+  //    both on normal exit and on guest trap across repeated pooled invocations with tight max_wasi_resources.
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let tcp_addr = listener.local_addr().unwrap().to_string();
+  let accept_task = tokio::spawn(async move {
+    let mut accepted = Vec::new();
+    for _ in 0..9 {
+      if let Ok((sock, _)) = listener.accept().await {
+        accepted.push(sock);
+      }
+    }
+    accepted
+  });
+
+  let tcp_limits = WasmResourceLimits { wasi_allow_tcp: true, max_wasi_resources: 12, max_concurrent_instances: Some(1), ..Default::default() };
+  let tcp_policy = WasmWasiPolicy::new().with_tcp(true).with_allow_loopback(true).with_allowed_socket_addr(&tcp_addr);
+  let tcp_loader = permissive_loader(tcp_limits).with_wasi_policy(tcp_policy.clone()).with_allowed_provides(["sock_tcp_leak"]);
+  let tcp_manifest = WasmPluginManifest::new("sock-tcp-leak").with_allowed_provides(["sock_tcp_leak"]).with_wasi(tcp_policy);
+  let tcp_compiled = compile_bytes(&tcp_loader, "sock-tcp-leak", common::e2e_guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap();
+  let (tcp_fiber, tcp_handle, _) = common::mount_compiled(&ctx, &tcp_loader, tcp_compiled, Inject::default(), Some(tcp_manifest), e2e_cfg("sock_tcp_leak"), None).await;
+
+  // 5 normal exits leaking connected TCP streams + 3 traps leaking connected TCP streams + 1 recovery call.
+  for i in 0..5 {
+    let res = tcp_handle.call_service("sock_tcp_leak", "tcp_leak_stream", encode_postcard(&(tcp_addr.clone(), false)).unwrap()).await;
+    assert_eq!(res.unwrap_or_else(|e| panic!("tcp leak exit {i} failed: {e}")), b"leaked");
+  }
+  for i in 0..3 {
+    let err = tcp_handle.call_service("sock_tcp_leak", "tcp_leak_stream", encode_postcard(&(tcp_addr.clone(), true)).unwrap()).await.expect_err("expected trap");
+    assert!(err.to_string().contains("unreachable") || err.to_string().contains("trap"), "trap {i} unexpected error: {err}");
+  }
+  // Pool remains healthy after traps and leaked streams.
+  let recovery = tcp_handle.call_service("sock_tcp_leak", "tcp_leak_stream", encode_postcard(&(tcp_addr.clone(), false)).unwrap()).await;
+  assert_eq!(recovery.expect("post-trap call must succeed"), b"leaked");
+  accept_task.abort();
+  let _ = accept_task.await;
+  tcp_fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wasi_sockets_outbound_udp_works_without_bind_allowlist_and_rejects_explicit_binds() {
+  use tokio::net::UdpSocket;
+
+  let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+  let peer_addr = peer.local_addr().unwrap().to_string();
+
+  let unlisted_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+  let unlisted_addr = unlisted_peer.local_addr().unwrap().to_string();
+
+  let echo_task = tokio::spawn(async move {
+    let mut buf = [0u8; 2048];
+    let (n, src) = peer.recv_from(&mut buf).await.unwrap();
+    let mut reply = b"udp-echo:".to_vec();
+    reply.extend_from_slice(&buf[..n]);
+    peer.send_to(&reply, src).await.unwrap();
+  });
+
+  // Outbound-only UDP policy: allow_udp=true, allowed_socket_addrs=[peer_addr], allowed_bind_addrs is EMPTY.
+  let limits = WasmResourceLimits { wasi_allow_udp: true, ..Default::default() };
+  let wasi_policy = WasmWasiPolicy::new().with_udp(true).with_allow_loopback(true).with_allowed_socket_addr(&peer_addr);
+  assert!(wasi_policy.allowed_bind_addrs.is_empty());
+  let loader = permissive_loader(limits).with_wasi_policy(wasi_policy.clone()).with_allowed_provides(["sock_udp_out"]);
+  let manifest = WasmPluginManifest::new("sock-udp-out").with_allowed_provides(["sock_udp_out"]).with_wasi(wasi_policy);
+
+  let ctx = Context::new();
+  let compiled = compile_bytes(&loader, "sock-udp-out", common::e2e_guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), e2e_cfg("sock_udp_out"), None).await;
+
+  // 1. Outbound UDP datagram roundtrip succeeds via implicit ephemeral bind (0.0.0.0:0) without allowed_bind_addrs.
+  let reply = handle.call_service("sock_udp_out", "udp_roundtrip", encode_postcard(&(peer_addr, b"hello-udp".to_vec())).unwrap()).await.expect("outbound UDP must succeed without bind allowlist");
+  assert_eq!(reply, b"udp-echo:hello-udp");
+  echo_task.await.unwrap();
+
+  // 2. Outbound UDP to an unlisted peer is still rejected.
+  let unlisted_err = handle.call_service("sock_udp_out", "udp_roundtrip", encode_postcard(&(unlisted_addr, b"nope".to_vec())).unwrap()).await.unwrap_err();
+  assert!(unlisted_err.to_string().contains("udp"), "expected unlisted UDP peer rejection, got: {unlisted_err}");
+
+  // 3. Explicit non-ephemeral / non-unspecified binds are still rejected with AccessDenied.
+  for disallowed_bind in ["127.0.0.1:0", "0.0.0.0:54321"] {
+    let bind_err = handle.call_service("sock_udp_out", "udp_bind", encode_postcard(&disallowed_bind.to_owned()).unwrap()).await.unwrap_err();
+    assert!(
+      bind_err.to_string().contains("udp bind failed") && bind_err.to_string().contains("PermissionDenied"),
+      "expected PermissionDenied/AccessDenied for explicit bind {disallowed_bind}, got: {bind_err}"
+    );
+  }
+
+  fiber.dispose().await.unwrap();
+}

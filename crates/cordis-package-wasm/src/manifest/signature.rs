@@ -199,14 +199,13 @@ pub(crate) type VerifiedSigCacheKey = (Blake3Hash, Blake3Hash, Blake3Hash);
 pub(crate) fn verified_sig_cache_key(env: &WasmSignedEnvelope) -> VerifiedSigCacheKey {
   (env.key_id, wasm_envelope_signing_payload(env.version, &env.key_id, &env.body), blake3_hash(env.signature.as_bytes()))
 }
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn verify_wasm_envelope_with_precomputed_digest(
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+fn verify_wasm_envelope_with_precomputed_digest(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
   verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, current_unix_secs()?, None)
 }
 #[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_wasm_envelope_cached_with_precomputed_digest(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
   sig_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>,
@@ -311,7 +310,6 @@ pub(crate) fn reject_unbound_policy_overrides(manifest: Option<&WasmPluginManife
 /// Any sidecar manifest declaring policy overrides (`has_policy_overrides()`) must be
 /// cryptographically bound by `envelope.body.manifest_digest`.
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-#[allow(clippy::too_many_arguments)]
 pub fn verify_confined_wasm_artifact(
   wasm_path: &Path, base_dir: Option<&Path>, trust_store: &TrustStore, expected_name: Option<&str>, max_wasm_bytes: usize, max_sig_bytes: usize, max_manifest_bytes: usize,
 ) -> Result<VerifiedWasmBundle, WasmHostError> {

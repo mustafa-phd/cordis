@@ -3221,3 +3221,127 @@ async fn wasi_http_trailers_end_to_end_forbidden_rejection_server_bridge_and_ext
   f_ext.dispose().await.expect("dispose ext-req-trailers");
   ok_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_sdk_buffered_response_trailers_and_outbound_trailer_error_propagation() {
+  let sdk_guest_wasm = build_sdk_http_component(
+    "sdk-http-trailers-guest",
+    r#"
+use cordis_package_sdk::wasi_http::{HttpHeaders, HttpHandler, Request, Response, Scheme, send};
+
+struct TrailersHandler;
+impl HttpHandler for TrailersHandler {
+  type Response = Response;
+  fn handle(req: Request) -> Response {
+    match req.path() {
+      "/buffered-trailers" => {
+        let mut t = HttpHeaders::new();
+        t.append("x-checksum", "sha256=buffered");
+        t.append("x-note", "ok");
+        Response::text("buffered-body").with_trailers(t)
+      }
+      "/empty-body-trailers" => {
+        let mut t = HttpHeaders::new();
+        t.append("x-empty-trailer", "yes");
+        Response::ok(Vec::new()).with_trailers(t)
+      }
+      "/forbidden-trailer" => {
+        let mut t = HttpHeaders::new();
+        t.append("set-cookie", "a=1");
+        Response::text("bad").with_trailers(t)
+      }
+      "/proxy-trailers" => {
+        let mode = req.header_value("x-mode").unwrap_or("ok");
+        let out = Request::get("/upstream").scheme(Scheme::Http).authority("hook.test").header("x-mode", mode);
+        match send(&out) {
+          Ok(resp) => {
+            let tr = resp.trailers().and_then(|t| t.get("x-up-trl")).unwrap_or("<none>");
+            Response::text(format!("ok:{}:{tr}", resp.body_text().unwrap_or("")))
+          }
+          Err(err) => Response::bad_gateway(format!("err:{err}")),
+        }
+      }
+      "/invalid-scheme" => {
+        let out = Request::get("/").scheme(Scheme::Other("1http".into())).authority("hook.test");
+        match send(&out) {
+          Ok(_) => Response::text("unexpected-ok"),
+          Err(err) => Response::bad_request(format!("scheme-err:{err}")),
+        }
+      }
+      _ => Response::not_found("unknown"),
+    }
+  }
+}
+cordis_package_sdk::export_http_handler!(TrailersHandler);
+"#,
+  );
+
+  use cordis_package_wasm::{WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpOutboundHookResponse};
+  let ctx = Context::new();
+  let loader = outbound_loader(WasmResourceLimits::default(), ["http://hook.test"]);
+  let hook: WasiHttpOutboundHook = Arc::new(|req: WasiHttpOutboundHookRequest| {
+    Box::pin(async move {
+      let mode = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-mode")).and_then(|(_, v)| std::str::from_utf8(v).ok()).unwrap_or("ok");
+      match mode {
+        "ok" => WasiHttpOutboundHookOutcome::Handled(Ok(WasiHttpOutboundHookResponse::buffered(200, Vec::new(), b"upstream-ok".to_vec()).with_trailers(vec![("x-up-trl".to_owned(), b"v1".to_vec())]))),
+        "incomplete" => {
+          let (tx, rx) = tokio::sync::oneshot::channel();
+          let _ = tx.send(Err(cordis_package_wasm::WasiHttpErrorCode::HttpResponseIncomplete));
+          let mut resp = WasiHttpOutboundHookResponse::buffered(200, Vec::new(), b"partial".to_vec());
+          resp.trailers = Some(rx);
+          WasiHttpOutboundHookOutcome::Handled(Ok(resp))
+        }
+        "protocol-err" => {
+          let (tx, rx) = tokio::sync::oneshot::channel();
+          let _ = tx.send(Err(cordis_package_wasm::WasiHttpErrorCode::HttpProtocolError));
+          let mut resp = WasiHttpOutboundHookResponse::buffered(200, Vec::new(), b"partial".to_vec());
+          resp.trailers = Some(rx);
+          WasiHttpOutboundHookOutcome::Handled(Ok(resp))
+        }
+        _ => WasiHttpOutboundHookOutcome::Handled(Ok(WasiHttpOutboundHookResponse::buffered(200, Vec::new(), b"none".to_vec()))),
+      }
+    })
+  });
+  loader.set_outbound_http_hook(Some(hook));
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "sdk-trailers", sdk_guest_wasm).await.expect("mount sdk-trailers");
+
+  // 1. Buffered HttpHandler response forwards trailers via write_response_out.
+  let r1 = handle.handle_wasi_http_request(wasi_get_request("localhost", "/buffered-trailers")).await.expect("buffered trailers");
+  assert_eq!((r1.status, r1.body.as_slice()), (200, b"buffered-body".as_slice()));
+  let t1 = r1.trailers.expect("buffered response trailers must be forwarded");
+  assert!(t1.iter().any(|(k, v)| k == "x-checksum" && v == b"sha256=buffered"), "missing x-checksum in {t1:?}");
+  assert!(t1.iter().any(|(k, v)| k == "x-note" && v == b"ok"), "missing x-note in {t1:?}");
+
+  // 2. Buffered HttpHandler response with empty body still forwards trailers.
+  let r2 = handle.handle_wasi_http_request(wasi_get_request("localhost", "/empty-body-trailers")).await.expect("empty body trailers");
+  assert_eq!((r2.status, r2.body.as_slice()), (200, b"".as_slice()));
+  assert_eq!(r2.trailers.as_deref(), Some(&[("x-empty-trailer".to_owned(), b"yes".to_vec())][..]));
+
+  // 3. Forbidden trailer on buffered response falls back cleanly to 500 before committing headers.
+  let r3 = handle.handle_wasi_http_request(wasi_get_request("localhost", "/forbidden-trailer")).await.expect("forbidden trailer fallback");
+  assert_eq!(r3.status, 500);
+  assert!(r3.trailers.is_none());
+
+  // 4. Outbound send() receives valid upstream trailers.
+  let mut req_ok = wasi_get_request("localhost", "/proxy-trailers");
+  req_ok.headers.push(("x-mode".to_owned(), b"ok".to_vec()));
+  let r4 = handle.handle_wasi_http_request(req_ok).await.expect("proxy ok trailers");
+  assert_eq!((r4.status, std::str::from_utf8(&r4.body).unwrap()), (200, "ok:upstream-ok:v1"));
+
+  // 5. Outbound send() propagates trailer read errors instead of swallowing them into None.
+  for (mode, expected_substr) in [("incomplete", "incomplete"), ("protocol-err", "protocol error")] {
+    let mut req_err = wasi_get_request("localhost", "/proxy-trailers");
+    req_err.headers.push(("x-mode".to_owned(), mode.as_bytes().to_vec()));
+    let resp = handle.handle_wasi_http_request(req_err).await.expect("proxy trailer error response");
+    let body = std::str::from_utf8(&resp.body).unwrap();
+    assert_eq!(resp.status, 502, "mode {mode} must propagate trailer error, got body: {body}");
+    assert!(body.contains(expected_substr), "mode {mode} expected {expected_substr:?} in {body:?}");
+  }
+
+  // 6. OutgoingRequest::set_scheme rejects non-alphabetic leading byte.
+  let r6 = handle.handle_wasi_http_request(wasi_get_request("localhost", "/invalid-scheme")).await.expect("invalid scheme response");
+  assert_eq!(r6.status, 400);
+  assert!(std::str::from_utf8(&r6.body).unwrap().contains("invalid outgoing HTTP scheme"));
+
+  fiber.dispose().await.expect("dispose sdk-trailers");
+}
