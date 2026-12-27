@@ -27,7 +27,7 @@ mod service;
 
 pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 #[cfg(feature = "cron-tz")]
-pub use cron::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_TIMEZONE_BYTES};
+pub use cron::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, IanaZone, MAX_TIMEZONE_BYTES};
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{
   DrainOutcome, FailurePolicy, JobContext, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, ScheduledHandle, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload,

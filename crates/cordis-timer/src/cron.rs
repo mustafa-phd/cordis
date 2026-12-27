@@ -114,22 +114,22 @@ mod tz {
       Self { fold, ..self }
     }
   }
-  macro_rules! impl_validated_serde {
-    ($($ty:ty),*) => {
-      $(impl Serialize for $ty {
-        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { Self::serialize(self, s) }
-      }
-      impl<'de> Deserialize<'de> for $ty {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { Self::deserialize(d)?.validate().map_err(serde::de::Error::custom) }
-      })*
-    };
-  }
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(remote = "Self")]
   pub enum DstTransition {
     MonthWeekDay { month: u8, week: u8, weekday: u8, time_secs: i32 },
     Julian1 { day: u16, time_secs: i32 },
     Julian0 { day: u16, time_secs: i32 },
+  }
+  impl Serialize for DstTransition {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      Self::serialize(self, s)
+    }
+  }
+  impl<'de> Deserialize<'de> for DstTransition {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      Self::deserialize(d)?.validate().map_err(serde::de::Error::custom)
+    }
   }
   fn check_range<T: PartialOrd + fmt::Display>(val: T, min: T, max: T, label: &str) -> Result<(), CronError> {
     (val >= min && val <= max).then_some(()).ok_or_else(|| CronError(format!("DST transition {label} {val} out of range ({min}..={max})")))
@@ -171,9 +171,18 @@ mod tz {
     start: DstTransition,
     end: DstTransition,
   }
+  impl Serialize for DstRule {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      Self::serialize(self, s)
+    }
+  }
+  impl<'de> Deserialize<'de> for DstRule {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      Self::deserialize(d)?.validate().map_err(serde::de::Error::custom)
+    }
+  }
   #[derive(Clone, Copy)]
   pub(super) struct OffsetSegment(pub(super) i64, pub(super) i64, pub(super) i32, pub(super) i32, pub(super) i32, pub(super) bool);
-  macro_rules! dst_getters { ($($f:ident : $t:ty),*) => { $(pub const fn $f(&self) -> $t { self.$f })* }; }
   impl DstRule {
     pub fn new(std_offset_secs: i32, dst_offset_secs: i32, start: DstTransition, end: DstTransition) -> Result<Self, CronError> {
       let (std_offset_secs, dst_offset_secs) = (check_utc_offset(std_offset_secs)?, check_utc_offset(dst_offset_secs)?);
@@ -182,7 +191,18 @@ mod tz {
       ensure!(start != end, CronError("DST start and end transitions cannot be identical".into()));
       Ok(Self { std_offset_secs, dst_offset_secs, start, end })
     }
-    dst_getters!(std_offset_secs: i32, dst_offset_secs: i32, start: DstTransition, end: DstTransition);
+    pub const fn std_offset_secs(&self) -> i32 {
+      self.std_offset_secs
+    }
+    pub const fn dst_offset_secs(&self) -> i32 {
+      self.dst_offset_secs
+    }
+    pub const fn start(&self) -> DstTransition {
+      self.start
+    }
+    pub const fn end(&self) -> DstTransition {
+      self.end
+    }
     pub const fn max_offset_secs(&self) -> i32 {
       if self.std_offset_secs > self.dst_offset_secs { self.std_offset_secs } else { self.dst_offset_secs }
     }
@@ -230,21 +250,336 @@ mod tz {
       Self::new(self.std_offset_secs, self.dst_offset_secs, self.start, self.end)
     }
   }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-  #[serde(remote = "Self")]
+  const MAX_TZIF_BYTES: usize = 65_536;
+  #[cfg(not(target_arch = "wasm32"))]
+  const MAX_CACHED_TZIF_ZONES: usize = 1024;
+  struct TzifZone {
+    name: Box<str>,
+    transitions: Box<[i64]>,
+    type_indices: Box<[u8]>,
+    types: Box<[i32]>,
+    initial_offset: i32,
+    footer: Option<CronTimeZone>,
+    std_offset_secs: i32,
+    max_offset_secs: i32,
+  }
+  impl TzifZone {
+    #[inline]
+    fn offset_at_index(&self, idx: usize) -> i32 {
+      self.types[usize::from(self.type_indices[idx])]
+    }
+    #[inline]
+    fn footer_fixed_offset(&self, fallback: i32) -> i32 {
+      match self.footer {
+        Some(CronTimeZone::Utc) => 0,
+        Some(CronTimeZone::FixedOffset(off)) => off,
+        _ => fallback,
+      }
+    }
+    fn offset_at_utc(&self, utc_secs: i64) -> i32 {
+      let n = self.transitions.len();
+      if n == 0 {
+        return self.footer.map_or(self.initial_offset, |f| f.offset_at_utc(utc_secs));
+      }
+      if utc_secs < self.transitions[0] {
+        return self.initial_offset;
+      }
+      if utc_secs >= self.transitions[n - 1] {
+        return match self.footer {
+          Some(f) => f.offset_at_utc(utc_secs),
+          None => self.offset_at_index(n - 1),
+        };
+      }
+      let idx = self.transitions.partition_point(|&t| t <= utc_secs) - 1;
+      self.offset_at_index(idx)
+    }
+    pub(super) fn segment_at_utc(&self, utc_secs: i64, allow_approx: bool) -> Option<OffsetSegment> {
+      const MIN_BOUND: i64 = i64::MIN / 2;
+      const MAX_BOUND: i64 = i64::MAX / 2;
+      let n = self.transitions.len();
+      if n == 0 {
+        return match self.footer {
+          Some(CronTimeZone::Dst(rule)) => rule.segment_at_utc(utc_secs, allow_approx),
+          _ => {
+            let off = self.footer_fixed_offset(self.initial_offset);
+            Some(OffsetSegment(MIN_BOUND, MAX_BOUND, off, off, off, false))
+          }
+        };
+      }
+      if utc_secs < self.transitions[0] {
+        let off = self.initial_offset;
+        return Some(OffsetSegment(MIN_BOUND, self.transitions[0], off, off, self.offset_at_index(0), false));
+      }
+      let last_t = self.transitions[n - 1];
+      if utc_secs >= last_t {
+        let last_off = self.offset_at_index(n - 1);
+        let prev_off = if n >= 2 { self.offset_at_index(n - 2) } else { self.initial_offset };
+        return match self.footer {
+          Some(CronTimeZone::Dst(rule)) => {
+            let mut seg = rule.segment_at_utc(utc_secs, allow_approx)?;
+            if seg.0 < last_t {
+              seg.0 = last_t;
+              seg.2 = last_off;
+              seg.3 = prev_off;
+            }
+            Some(seg)
+          }
+          _ => {
+            let off = self.footer_fixed_offset(last_off);
+            Some(OffsetSegment(last_t, MAX_BOUND, off, prev_off, off, false))
+          }
+        };
+      }
+      let idx = self.transitions.partition_point(|&t| t <= utc_secs) - 1;
+      let off = self.offset_at_index(idx);
+      let prev_off = if idx == 0 { self.initial_offset } else { self.offset_at_index(idx - 1) };
+      let next_off = self.offset_at_index(idx + 1);
+      Some(OffsetSegment(self.transitions[idx], self.transitions[idx + 1], off, prev_off, next_off, false))
+    }
+  }
+  #[derive(Clone, Copy)]
+  pub struct IanaZone(&'static TzifZone);
+  impl IanaZone {
+    pub fn name(&self) -> &str {
+      &self.0.name
+    }
+    pub(super) const fn max_offset_secs(&self) -> i32 {
+      self.0.max_offset_secs
+    }
+    pub(super) fn segment_at_utc(&self, utc_secs: i64, allow_approx: bool) -> Option<OffsetSegment> {
+      self.0.segment_at_utc(utc_secs, allow_approx)
+    }
+  }
+  impl fmt::Debug for IanaZone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_tuple("IanaZone").field(&self.0.name).finish()
+    }
+  }
+  impl PartialEq for IanaZone {
+    fn eq(&self, other: &Self) -> bool {
+      std::ptr::eq(self.0, other.0) || self.0.name == other.0.name
+    }
+  }
+  impl Eq for IanaZone {}
+  fn validate_iana_name(name: &str) -> bool {
+    ret_if!(name.is_empty() || name.len() > MAX_TIMEZONE_BYTES || name.starts_with('/') || name.ends_with('/'), false);
+    let mut parts = 0usize;
+    for comp in name.split('/') {
+      parts += 1;
+      ret_if!(comp.is_empty() || parts > 4, false);
+      ret_if!(!comp.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+')), false);
+    }
+    parts >= 2
+  }
+  fn read_be_u32(slice: &[u8]) -> u32 {
+    u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
+  }
+  fn read_tzif_header(slice: &[u8]) -> Result<(u8, [usize; 6]), CronError> {
+    ensure!(slice.len() >= 44 && &slice[0..4] == b"TZif", CronError("malformed TZif header".into()));
+    let ver = slice[4];
+    ensure!(matches!(ver, b'2' | b'3'), CronError("unsupported TZif version (expected v2 or v3)".into()));
+    let isut = read_be_u32(&slice[20..24]) as usize;
+    let isstd = read_be_u32(&slice[24..28]) as usize;
+    let leap = read_be_u32(&slice[28..32]) as usize;
+    let time = read_be_u32(&slice[32..36]) as usize;
+    let typ = read_be_u32(&slice[36..40]) as usize;
+    let ch = read_be_u32(&slice[40..44]) as usize;
+    ensure!((1..=256).contains(&typ), CronError("invalid TZif local time type count".into()));
+    ensure!(isstd == 0 || isstd == typ, CronError("invalid TZif isstd count".into()));
+    ensure!(isut == 0 || isut == typ, CronError("invalid TZif isut count".into()));
+    Ok((ver, [isut, isstd, leap, time, typ, ch]))
+  }
+  fn parse_tzif_bytes(name: &str, bytes: &[u8]) -> Result<TzifZone, CronError> {
+    ensure!(bytes.len() <= MAX_TZIF_BYTES, CronError(format!("TZif payload exceeds maximum of {MAX_TZIF_BYTES} bytes")));
+    let (v1, [isut1, isstd1, leap1, time1, typ1, ch1]) = read_tzif_header(bytes)?;
+    let v1_body = time1
+      .checked_mul(5)
+      .and_then(|n| n.checked_add(typ1.checked_mul(6)?))
+      .and_then(|n| n.checked_add(ch1))
+      .and_then(|n| n.checked_add(leap1.checked_mul(8)?))
+      .and_then(|n| n.checked_add(isstd1))
+      .and_then(|n| n.checked_add(isut1))
+      .ok_or_else(|| CronError("TZif v1 size overflow".into()))?;
+    let v2_off = 44usize.checked_add(v1_body).filter(|&o| o <= bytes.len()).ok_or_else(|| CronError("truncated TZif v1 block".into()))?;
+    let (v2, [isut2, isstd2, leap2, time2, typ2, ch2]) = read_tzif_header(&bytes[v2_off..])?;
+    ensure!(v2 == v1, CronError("mismatched TZif v1/v2 header versions".into()));
+    let mut pos = v2_off.checked_add(44).ok_or_else(|| CronError("TZif offset overflow".into()))?;
+    let trans_bytes = time2.checked_mul(8).ok_or_else(|| CronError("TZif transition size overflow".into()))?;
+    let trans_end = pos.checked_add(trans_bytes).filter(|&e| e <= bytes.len()).ok_or_else(|| CronError("truncated TZif transitions".into()))?;
+    let mut transitions = Vec::with_capacity(time2);
+    for &chunk in bytes[pos..trans_end].as_chunks::<8>().0 {
+      let t = i64::from_be_bytes(chunk);
+      ensure!(transitions.last().is_none_or(|&prev| prev < t), CronError("non-monotonic TZif transition timestamps".into()));
+      transitions.push(t);
+    }
+    pos = trans_end;
+    let idx_end = pos.checked_add(time2).filter(|&e| e <= bytes.len()).ok_or_else(|| CronError("truncated TZif type indices".into()))?;
+    let type_indices = bytes[pos..idx_end].to_vec();
+    ensure!(type_indices.iter().all(|&i| usize::from(i) < typ2), CronError("TZif transition type index out of bounds".into()));
+    pos = idx_end;
+    let types_end = pos.checked_add(typ2 * 6).filter(|&e| e <= bytes.len()).ok_or_else(|| CronError("truncated TZif local time types".into()))?;
+    let mut types = Vec::with_capacity(typ2);
+    let mut isdst_flags = Vec::with_capacity(typ2);
+    for &chunk in bytes[pos..types_end].as_chunks::<6>().0 {
+      let utoff = i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+      let isdst = chunk[4];
+      let desig = chunk[5];
+      ensure!((-SECS_PER_DAY as i32..=SECS_PER_DAY as i32).contains(&utoff), CronError(format!("TZif UTC offset {utoff}s out of range")));
+      ensure!(isdst <= 1, CronError("invalid TZif isdst flag".into()));
+      ensure!(usize::from(desig) < ch2, CronError("TZif designation index out of bounds".into()));
+      types.push(utoff);
+      isdst_flags.push(isdst);
+    }
+    pos = types_end;
+    let tail_skip = ch2.checked_add(leap2.checked_mul(12).ok_or_else(|| CronError("TZif leap size overflow".into()))?).ok_or_else(|| CronError("TZif tail overflow".into()))?;
+    pos = pos.checked_add(tail_skip).filter(|&e| e <= bytes.len()).ok_or_else(|| CronError("truncated TZif designations or leap records".into()))?;
+    let std_end = pos.checked_add(isstd2).filter(|&e| e <= bytes.len()).ok_or_else(|| CronError("truncated TZif isstd flags".into()))?;
+    ensure!(bytes[pos..std_end].iter().all(|&b| b <= 1), CronError("invalid TZif isstd flag".into()));
+    pos = std_end;
+    let ut_end = pos.checked_add(isut2).filter(|&e| e <= bytes.len()).ok_or_else(|| CronError("truncated TZif isut flags".into()))?;
+    ensure!(bytes[pos..ut_end].iter().all(|&b| b <= 1), CronError("invalid TZif isut flag".into()));
+    pos = ut_end;
+    let footer_slice = &bytes[pos..];
+    ensure!(footer_slice.len() >= 2 && footer_slice[0] == b'\n' && footer_slice[footer_slice.len() - 1] == b'\n', CronError("malformed TZif POSIX footer".into()));
+    let inner = &footer_slice[1..footer_slice.len() - 1];
+    ensure!(!inner.contains(&b'\n'), CronError("unexpected newline inside TZif POSIX footer".into()));
+    let footer = if inner.is_empty() {
+      None
+    } else {
+      let s = std::str::from_utf8(inner).map_err(|_| CronError("non-UTF-8 TZif POSIX footer".into()))?;
+      Some(parse_posix_tz(s)?)
+    };
+    let initial_offset = types[0];
+    let std_offset_secs = footer.map_or_else(
+      || {
+        type_indices
+          .iter()
+          .rev()
+          .find_map(|&idx| (isdst_flags[usize::from(idx)] == 0).then(|| types[usize::from(idx)]))
+          .or_else(|| isdst_flags.iter().position(|&d| d == 0).map(|i| types[i]))
+          .unwrap_or(initial_offset)
+      },
+      |f| f.std_offset_secs(),
+    );
+    let mut max_offset_secs = types.iter().copied().fold(initial_offset, i32::max);
+    if let Some(f) = footer {
+      let f_max = match f {
+        CronTimeZone::Utc => 0,
+        CronTimeZone::FixedOffset(off) => off,
+        CronTimeZone::Dst(rule) => rule.max_offset_secs(),
+        CronTimeZone::Iana(tz) => tz.max_offset_secs(),
+      };
+      max_offset_secs = max_offset_secs.max(f_max);
+    }
+    Ok(TzifZone {
+      name: Box::from(name),
+      transitions: transitions.into_boxed_slice(),
+      type_indices: type_indices.into_boxed_slice(),
+      types: types.into_boxed_slice(),
+      initial_offset,
+      footer,
+      std_offset_secs,
+      max_offset_secs,
+    })
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn load_tzif_from_disk(name: &str) -> Result<Option<TzifZone>, CronError> {
+    use std::io::Read;
+    use std::path::PathBuf;
+    let base = std::env::var_os("TZDIR").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/usr/share/zoneinfo"));
+    let Ok(canon_base) = std::fs::canonicalize(&base) else { return Ok(None) };
+    let Ok(canon_target) = std::fs::canonicalize(base.join(name)) else { return Ok(None) };
+    ensure!(canon_target.starts_with(&canon_base), CronError(format!("timezone path escapes zoneinfo directory: '{name}'")));
+    let file = std::fs::File::open(&canon_target).map_err(|e| CronError(format!("failed to read timezone '{name}': {e}")))?;
+    let meta = file.metadata().map_err(|e| CronError(format!("failed to stat timezone '{name}': {e}")))?;
+    ensure!(meta.is_file(), CronError(format!("timezone path '{name}' is not a regular file")));
+    ensure!(meta.len() <= MAX_TZIF_BYTES as u64, CronError(format!("timezone file '{name}' exceeds maximum of {MAX_TZIF_BYTES} bytes")));
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_TZIF_BYTES as u64 + 1).read_to_end(&mut buf).map_err(|e| CronError(format!("failed to read timezone '{name}': {e}")))?;
+    ensure!(buf.len() <= MAX_TZIF_BYTES, CronError(format!("timezone file '{name}' exceeds maximum of {MAX_TZIF_BYTES} bytes")));
+    parse_tzif_bytes(name, &buf).map(Some)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn load_cached_iana(name: &str) -> Result<Option<CronTimeZone>, CronError> {
+    use cordis_core::FastMap;
+    use cordis_core::lock::lock;
+    use std::sync::{LazyLock, Mutex};
+    static TZIF_CACHE: LazyLock<Mutex<FastMap<Box<str>, &'static TzifZone>>> = LazyLock::new(|| Mutex::new(FastMap::default()));
+    if let Some(&tz) = lock(&TZIF_CACHE).get(name) {
+      return Ok(Some(CronTimeZone::Iana(IanaZone(tz))));
+    }
+    let Some(parsed) = load_tzif_from_disk(name)? else { return Ok(None) };
+    let mut cache = lock(&TZIF_CACHE);
+    if let Some(&tz) = cache.get(name) {
+      return Ok(Some(CronTimeZone::Iana(IanaZone(tz))));
+    }
+    ensure!(cache.len() < MAX_CACHED_TZIF_ZONES, CronError("timezone cache capacity exceeded".into()));
+    let leaked: &'static TzifZone = Box::leak(Box::new(parsed));
+    cache.insert(Box::from(name), leaked);
+    Ok(Some(CronTimeZone::Iana(IanaZone(leaked))))
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
   pub enum CronTimeZone {
     #[default]
     Utc,
     FixedOffset(i32),
     Dst(DstRule),
+    Iana(IanaZone),
   }
-  impl_validated_serde!(DstTransition, DstRule, CronTimeZone);
+  fn de_bounded_tz_cow<'de, 'a, D: Deserializer<'de>>(d: D) -> Result<Cow<'a, str>, D::Error> {
+    de_bounded_string::<MAX_TIMEZONE_BYTES, D>(d).map(Cow::Owned)
+  }
+  #[derive(Serialize, Deserialize)]
+  enum WireTimeZone<'a> {
+    Utc,
+    FixedOffset(i32),
+    Dst(DstRule),
+    Iana(#[serde(deserialize_with = "de_bounded_tz_cow")] Cow<'a, str>),
+  }
+  impl Serialize for CronTimeZone {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      match self {
+        Self::Utc => WireTimeZone::Utc,
+        Self::FixedOffset(off) => WireTimeZone::FixedOffset(*off),
+        Self::Dst(rule) => WireTimeZone::Dst(*rule),
+        Self::Iana(tz) => WireTimeZone::Iana(Cow::Borrowed(tz.name())),
+      }
+      .serialize(s)
+    }
+  }
+  impl<'de> Deserialize<'de> for CronTimeZone {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      match WireTimeZone::deserialize(d)? {
+        WireTimeZone::Utc => Ok(Self::Utc),
+        WireTimeZone::FixedOffset(off) => Self::fixed_offset(off).map_err(serde::de::Error::custom),
+        WireTimeZone::Dst(rule) => rule.validate().map(Self::Dst).map_err(serde::de::Error::custom),
+        WireTimeZone::Iana(name) => Self::parse_iana(&name).map_err(serde::de::Error::custom),
+      }
+    }
+  }
   impl CronTimeZone {
+    fn parse_iana(name: &str) -> Result<Self, CronError> {
+      ret_if!(matches!(name, "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z"), Ok(Self::Utc));
+      ensure!(validate_iana_name(name), CronError(format!("invalid IANA timezone name '{name}'")));
+      #[cfg(not(target_arch = "wasm32"))]
+      if let Some(tz) = load_cached_iana(name)? {
+        return Ok(tz);
+      }
+      lookup_iana_zone(name).ok_or_else(|| CronError(format!("unknown timezone '{name}'")))
+    }
     pub fn parse(tz: &str) -> Result<Self, CronError> {
       ensure!(!tz.is_empty(), CronError("timezone string is empty".into()));
       ensure!(tz.len() <= MAX_TIMEZONE_BYTES, CronError(format!("timezone length {} exceeds maximum of {MAX_TIMEZONE_BYTES} bytes", tz.len())));
       ensure!(!tz.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()), CronError(format!("invalid whitespace or control character in timezone '{tz}'")));
-      lookup_iana_zone(tz).map_or_else(|| parse_posix_tz(tz), Ok)
+      ret_if!(matches!(tz, "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z"), Ok(Self::Utc));
+      if validate_iana_name(tz) {
+        return Self::parse_iana(tz);
+      }
+      parse_posix_tz(tz)
+    }
+    #[doc(hidden)]
+    pub fn __validate_tzif_bytes(bytes: &[u8]) -> Result<(), CronError> {
+      parse_tzif_bytes("test/tzif", bytes).map(|_| ())
     }
     pub fn fixed_offset(utc_offset_secs: i32) -> Result<Self, CronError> {
       check_utc_offset(utc_offset_secs).map(|off| if off == 0 { Self::Utc } else { Self::FixedOffset(off) })
@@ -254,10 +589,16 @@ mod tz {
         Self::Utc => Ok(Self::Utc),
         Self::FixedOffset(off) => Self::fixed_offset(off),
         Self::Dst(r) => r.validate().map(Self::Dst),
+        Self::Iana(tz) => Ok(Self::Iana(tz)),
       }
     }
     pub fn offset_at_utc(&self, utc_secs: i64) -> i32 {
-      if let Self::Dst(rule) = self { rule.offset_at_utc(utc_secs) } else { self.std_offset_secs() }
+      match self {
+        Self::Utc => 0,
+        Self::FixedOffset(off) => *off,
+        Self::Dst(rule) => rule.offset_at_utc(utc_secs),
+        Self::Iana(tz) => tz.0.offset_at_utc(utc_secs),
+      }
     }
     pub const fn dst(rule: DstRule) -> Self {
       Self::Dst(rule)
@@ -267,6 +608,7 @@ mod tz {
         Self::Utc => 0,
         Self::FixedOffset(off) => *off,
         Self::Dst(rule) => rule.std_offset_secs,
+        Self::Iana(tz) => tz.0.std_offset_secs,
       }
     }
   }
@@ -289,14 +631,20 @@ mod tz {
       "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z" => CronTimeZone::Utc,
       "Pacific/Honolulu" => fix(-600),
       "America/Phoenix" => fix(-420),
-      "America/Sao_Paulo" | "America/Argentina/Buenos_Aires" => fix(-180),
+      "America/Mexico_City" | "America/Guatemala" | "America/Costa_Rica" => fix(-360),
+      "America/Bogota" | "America/Lima" | "America/Panama" => fix(-300),
+      "America/Caracas" | "America/La_Paz" => fix(-240),
+      "America/Sao_Paulo" | "America/Argentina/Buenos_Aires" | "America/Montevideo" => fix(-180),
+      "Africa/Lagos" => fix(60),
       "Africa/Johannesburg" => fix(120),
-      "Europe/Moscow" | "Europe/Istanbul" => fix(180),
+      "Europe/Moscow" | "Europe/Istanbul" | "Asia/Riyadh" | "Asia/Qatar" | "Africa/Nairobi" => fix(180),
       "Asia/Dubai" => fix(240),
+      "Asia/Karachi" => fix(300),
       "Asia/Kolkata" | "Asia/Calcutta" => fix(330),
       "Asia/Kathmandu" => fix(345),
-      "Asia/Bangkok" | "Asia/Jakarta" => fix(420),
-      "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Singapore" | "Asia/Taipei" | "Australia/Perth" => fix(480),
+      "Asia/Dhaka" => fix(360),
+      "Asia/Bangkok" | "Asia/Jakarta" | "Asia/Ho_Chi_Minh" => fix(420),
+      "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Singapore" | "Asia/Taipei" | "Asia/Manila" | "Asia/Kuala_Lumpur" | "Australia/Perth" => fix(480),
       "Asia/Tokyo" | "Asia/Seoul" => fix(540),
       "Australia/Darwin" => fix(570),
       "Australia/Brisbane" => fix(600),
@@ -307,11 +655,13 @@ mod tz {
       "America/New_York" | "America/Toronto" | "America/Detroit" => dst(-300, -240, NA),
       "America/Halifax" => dst(-240, -180, NA),
       "America/St_Johns" => dst(-210, -150, NA),
+      "America/Santiago" => dst(-240, -180, (mwd(9, 1, 6, 24, 0), mwd(4, 1, 6, 24, 0))),
       "Europe/London" | "Europe/Lisbon" => eu(0),
       "Europe/Dublin" => dst(60, 0, (mwd(10, 5, 0, 2, 0), mwd(3, 5, 0, 1, 0))),
       "Europe/Berlin" | "Europe/Paris" | "Europe/Amsterdam" | "Europe/Brussels" | "Europe/Madrid" | "Europe/Rome" | "Europe/Vienna" | "Europe/Zurich" | "Europe/Stockholm" | "Europe/Warsaw"
-      | "Europe/Prague" => eu(1),
+      | "Europe/Prague" | "Europe/Oslo" | "Europe/Copenhagen" | "Europe/Budapest" => eu(1),
       "Europe/Athens" | "Europe/Helsinki" | "Europe/Bucharest" | "Europe/Sofia" | "Europe/Kyiv" => eu(2),
+      "Africa/Cairo" => dst(120, 180, (mwd(4, 5, 5, 0, 0), mwd(10, 5, 4, 24, 0))),
       "Australia/Adelaide" => dst(570, 630, AU),
       "Australia/Sydney" | "Australia/Melbourne" | "Australia/Hobart" | "Australia/Canberra" => dst(600, 660, AU),
       "Australia/Lord_Howe" => dst(630, 660, (mwd(10, 1, 0, 2, 0), mwd(4, 1, 0, 2, 0))),
@@ -388,7 +738,7 @@ mod tz {
   }
 }
 #[cfg(feature = "cron-tz")]
-pub use tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition};
+pub use tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, IanaZone};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronSchedule {
   // (second, minute, hour, dom, month, dow, dow_nth)
@@ -537,7 +887,8 @@ impl CronSchedule {
     match self.timezone {
       CronTimeZone::Utc => self.next_local_secs_at_or_after(next),
       CronTimeZone::FixedOffset(off) => self.next_local_secs_at_or_after(next.checked_add(i64::from(off))?)?.checked_sub(i64::from(off)),
-      CronTimeZone::Dst(rule) => self.next_utc_secs_dst(next, rule),
+      CronTimeZone::Dst(rule) => self.next_utc_secs_segmented(next, i64::from(rule.max_offset_secs()), |u, approx| rule.segment_at_utc(u, approx)),
+      CronTimeZone::Iana(tz) => self.next_utc_secs_segmented(next, i64::from(tz.max_offset_secs()), |u, approx| tz.segment_at_utc(u, approx)),
     }
     #[cfg(not(feature = "cron-tz"))]
     if self.utc_offset_secs == 0 {
@@ -548,10 +899,9 @@ impl CronSchedule {
     }
   }
   #[cfg(feature = "cron-tz")]
-  fn next_utc_secs_dst(&self, mut cur_utc: i64, rule: DstRule) -> Option<i64> {
-    let max_off = i64::from(rule.max_offset_secs());
+  fn next_utc_secs_segmented(&self, mut cur_utc: i64, max_off: i64, segment_at: impl Fn(i64, bool) -> Option<tz::OffsetSegment>) -> Option<i64> {
     for _ in 0..128 {
-      let mut seg = rule.segment_at_utc(cur_utc, true)?;
+      let mut seg = segment_at(cur_utc, true)?;
       let (off, prev_off, next_off) = (i64::from(seg.2), i64::from(seg.3), i64::from(seg.4));
       if cur_utc == seg.0 && off > prev_off && self.dst_policy.gap == DstGapPolicy::ShiftForward {
         ret_if!(self.next_local_secs_at_or_after(seg.0.checked_add(prev_off)?)?.lt(&seg.0.checked_add(off)?), Some(seg.0));
@@ -559,7 +909,7 @@ impl CronSchedule {
       let fold_second = self.dst_policy.fold == DstFoldPolicy::Second;
       let mut fold_start = (!seg.5 && next_off < off).then(|| seg.1.checked_sub(off - next_off)).flatten();
       if fold_second && fold_start.is_some_and(|s| cur_utc >= s) {
-        (cur_utc = seg.1);
+        cur_utc = seg.1;
         continue;
       }
       let local_start =
@@ -567,12 +917,12 @@ impl CronSchedule {
       let cand_local = self.next_local_secs_at_or_after(local_start)?;
       let cand_utc = cand_local.checked_sub(off)?;
       if cand_utc >= seg.1 && seg.5 {
-        seg = rule.segment_at_utc(cur_utc, false)?;
+        seg = segment_at(cur_utc, false)?;
         fold_start = (next_off < off).then(|| seg.1.checked_sub(off - next_off)).flatten();
       }
       ret_if!(cand_utc < seg.1, if fold_second && fold_start.is_some_and(|s| cand_utc >= s) { cand_local.checked_sub(next_off) } else { Some(cand_utc) });
       ret_if!(next_off > off && cand_local < seg.1.checked_add(next_off)? && self.dst_policy.gap == DstGapPolicy::ShiftForward, Some(seg.1));
-      cur_utc = if next_off > off && cand_local >= seg.1.checked_add(next_off)? { cand_local.checked_sub(max_off)?.max(seg.1) } else { seg.1 };
+      cur_utc = if next_off >= off && cand_local >= seg.1.checked_add(next_off)? { cand_local.checked_sub(max_off)?.max(seg.1) } else { seg.1 };
     }
     None
   }
