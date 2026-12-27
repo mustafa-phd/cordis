@@ -9,10 +9,11 @@ use cordis_fs::local::safe_open::{
   SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, is_symlink_io_error, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow,
   open_file_nofollow_in, open_file_nofollow_in_dir,
 };
-use cordis_fs::local::watcher::{classify_event_kind, map_event_kind, merge_event_kind};
+use cordis_fs::local::watcher::{classify_event_kind, map_event_kind, merge_event_kind, watch_path};
 use cordis_fs::{
-  BoxFuture, Capabilities, CopyOptions, DirEntryStream, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, FsResult, LocalFs, OpContext, OpenOptions, OpenedBody,
-  RealpathResult, RemoveOptions, StatOptions, Stats, SupportedOps, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions, collect_stream, is_temporary_file,
+  BoxFuture, Capabilities, CopyOptions, DirEntryStream, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, LocalFs, OpContext, OpenOptions,
+  OpenedBody, RealpathResult, RemoveOptions, StatOptions, Stats, SupportedOps, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions, collect_stream,
+  is_temporary_file,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
@@ -2398,4 +2399,128 @@ async fn walk_confined_local_matches_generic_fs_walk() {
     fs_generic.walk_with(&root_url, opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| (e.relative_path, e.entry_type, e.stat.map(|s| s.size))).collect();
   assert_eq!(fast_items, generic_items);
   assert_eq!(fast_items.len(), 5);
+}
+
+#[test]
+fn local_watch_and_watch_path_enforce_policy_confinement_fail_closed() {
+  let allowed = TestDir::new("watch-pol-allowed");
+  let outside = TestDir::new("watch-pol-outside");
+  allowed.write("ok.txt", "ok");
+  outside.write("secret.txt", "secret");
+
+  let allowed_dir_url = allowed.url("");
+  let allowed_file_url = allowed.url("ok.txt");
+  let outside_dir_url = outside.url("");
+  let outside_file_url = outside.url("secret.txt");
+  let outside_missing_url = outside.url("does-not-exist.txt");
+
+  let watch_pol = Arc::new(FsPolicy::compile(FsIntercept::allow(allowed_dir_url.as_str(), FsPermissionSet::WATCH)).unwrap());
+  let read_only_pol = Arc::new(FsPolicy::compile(FsIntercept::allow(allowed_dir_url.as_str(), FsPermissionSet::READ)).unwrap());
+  let unrestricted_pol = Arc::new(FsPolicy::compile(FsIntercept::unrestricted()).unwrap());
+  let scheme_pol = Arc::new(FsPolicy::compile(FsIntercept::allow("file:", FsPermissionSet::WATCH)).unwrap());
+  let mk_watcher = |url: &Url, pol: Option<Arc<FsPolicy>>| Arc::new(Watcher::new(url.clone(), WatchOptions::default()).with_policy(pol));
+
+  let local = LocalFs::new();
+  let confined = LocalFs::confined(allowed.path());
+
+  // 1. Direct LocalFs::watch rejects policy-denied URLs (existing, missing, or wrong permission)
+  //    before touching the filesystem or merging with self.confined_root.
+  for provider in [&local, &confined] {
+    for (url, pol, label) in [
+      (&outside_dir_url, &watch_pol, "outside dir"),
+      (&outside_file_url, &watch_pol, "outside file"),
+      (&outside_missing_url, &watch_pol, "outside missing oracle"),
+      (&allowed_dir_url, &read_only_pol, "allowed dir without WATCH"),
+      (&allowed_file_url, &read_only_pol, "allowed file without WATCH"),
+    ] {
+      let err = match provider.watch(mk_watcher(url, Some(Arc::clone(pol)))) {
+        Ok(dispose) => {
+          dispose();
+          panic!("expected InterceptDenied for {label} ({url})");
+        }
+        Err(e) => e,
+      };
+      assert_eq!(err.code, FsErrorCode::InterceptDenied, "{label}: {err}");
+      assert!(!err.message.contains("No such file"), "existence oracle leaked for {label}: {err}");
+
+      let res_err = provider.resolve_watch_url_with_policy(url, Some(pol.as_ref())).expect("LocalFs resolves watch URLs").unwrap_err();
+      assert_eq!(res_err.code, FsErrorCode::InterceptDenied, "resolve {label}: {res_err}");
+    }
+  }
+
+  // 2. Direct watch_path rejects policy-denied URLs (existing, missing, wrong permission) immediately.
+  for (url, path, pol, label) in [
+    (&outside_dir_url, outside.path().to_path_buf(), &watch_pol, "watch_path outside dir"),
+    (&outside_file_url, outside.join("secret.txt"), &watch_pol, "watch_path outside file"),
+    (&outside_missing_url, outside.join("does-not-exist.txt"), &watch_pol, "watch_path outside missing"),
+    (&allowed_dir_url, allowed.path().to_path_buf(), &read_only_pol, "watch_path missing WATCH"),
+  ] {
+    let err = match watch_path(mk_watcher(url, Some(Arc::clone(pol))), path) {
+      Ok(dispose) => {
+        dispose();
+        panic!("expected InterceptDenied for {label}");
+      }
+      Err(e) => e,
+    };
+    assert_eq!(err.code, FsErrorCode::InterceptDenied, "{label}: {err}");
+  }
+
+  // 3. Non-file-path rule prefixes (e.g. file://host/ on Unix) must fail closed with InterceptDenied
+  //    instead of silently falling back to unconfined watching.
+  #[cfg(unix)]
+  {
+    let host_pol = Arc::new(FsPolicy::compile(FsIntercept::allow("file://host/", FsPermissionSet::WATCH)).unwrap());
+    let host_url = Url::parse("file://host/share/secret.txt").unwrap();
+
+    for provider in [&local, &confined] {
+      let err = match provider.watch(mk_watcher(&host_url, Some(Arc::clone(&host_pol)))) {
+        Ok(dispose) => {
+          dispose();
+          panic!("expected InterceptDenied for non-file-path rule prefix");
+        }
+        Err(e) => e,
+      };
+      assert_eq!(err.code, FsErrorCode::InterceptDenied, "provider.watch non-file-path: {err}");
+
+      let res_err = provider.resolve_watch_url_with_policy(&host_url, Some(host_pol.as_ref())).unwrap().unwrap_err();
+      assert_eq!(res_err.code, FsErrorCode::InterceptDenied, "resolve non-file-path: {res_err}");
+    }
+
+    let wp_err = match watch_path(mk_watcher(&host_url, Some(Arc::clone(&host_pol))), outside.join("secret.txt")) {
+      Ok(dispose) => {
+        dispose();
+        panic!("expected InterceptDenied for watch_path with non-file-path rule prefix");
+      }
+      Err(e) => e,
+    };
+    assert_eq!(wp_err.code, FsErrorCode::InterceptDenied, "watch_path non-file-path: {wp_err}");
+  }
+
+  // 4. Permitted cases still succeed: prefix-confined, unrestricted, and scheme-level file: policies.
+  for pol in [Some(Arc::clone(&watch_pol)), Some(Arc::clone(&unrestricted_pol)), Some(Arc::clone(&scheme_pol)), None] {
+    let d1 = local.watch(mk_watcher(&allowed_dir_url, pol.clone())).unwrap();
+    d1();
+    let d2 = confined.watch(mk_watcher(&allowed_dir_url, pol.clone())).unwrap();
+    d2();
+    let d3 = watch_path(mk_watcher(&allowed_dir_url, pol.clone()), allowed.path().to_path_buf()).unwrap();
+    d3();
+    assert!(local.resolve_watch_url_with_policy(&allowed_file_url, pol.as_deref()).unwrap().is_ok());
+  }
+
+  // 5. Unrestricted and scheme-level file: policies allow watching outside dirs on unconfined LocalFs
+  //    and direct watch_path, while LocalFs::confined still enforces its fixed root.
+  for pol in [Arc::clone(&unrestricted_pol), Arc::clone(&scheme_pol)] {
+    let d1 = local.watch(mk_watcher(&outside_dir_url, Some(Arc::clone(&pol)))).unwrap();
+    d1();
+    let d2 = watch_path(mk_watcher(&outside_dir_url, Some(Arc::clone(&pol))), outside.path().to_path_buf()).unwrap();
+    d2();
+    let err = match confined.watch(mk_watcher(&outside_dir_url, Some(pol))) {
+      Ok(dispose) => {
+        dispose();
+        panic!("confined LocalFs must still block outside dir");
+      }
+      Err(e) => e,
+    };
+    assert_eq!(err.code, FsErrorCode::InterceptDenied, "confined root must block outside: {err}");
+  }
 }

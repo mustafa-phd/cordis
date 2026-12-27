@@ -59,6 +59,13 @@ impl LocalFs {
       _ => Arc::clone(fixed),
     }
   }
+  fn watch_confinement_root(&self, url: &Url, policy: Option<&FsPolicy>) -> FsResult<Option<Arc<Path>>> {
+    let pol_root = policy.map(|p| p.check_and_confinement_path(url, crate::FsPermissionSet::WATCH).map_err(|()| denied(url, format!("policy denied watch() for {url}")))).transpose()?.flatten();
+    Ok(match (&self.confined_root, pol_root) {
+      (Some(fixed), cr) => Some(Self::merge_root(cr.as_ref(), fixed)),
+      (None, cr) => cr,
+    })
+  }
   fn effective_ctx(&self, ctx: &OpContext) -> OpContext {
     let Some(ref fixed) = self.confined_root else { return ctx.clone() };
     let (primary, secondary) = ctx.roots_arc();
@@ -132,33 +139,14 @@ impl FsProvider for LocalFs {
   }
   fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
     let url = watcher.url();
+    let conf_root = self.watch_confinement_root(url, watcher.policy().map(Arc::as_ref))?;
     let path = to_entry_owned(to_path(url)?.0);
-    let pol_root = watcher
-      .policy()
-      .and_then(|p| p.confinement_root(url, crate::FsPermissionSet::WATCH))
-      .map(|ru| ru.to_file_path().map(|p| Arc::from(p.into_boxed_path())).map_err(|()| denied(url, format!("policy denied watch() for {url}"))))
-      .transpose()?;
-    let conf_root = match (&self.confined_root, pol_root) {
-      (Some(fixed), cr) => Some(Self::merge_root(cr.as_ref(), fixed)),
-      (None, cr) => cr,
-    };
     watch_path_with_root(watcher, path, conf_root.as_deref(), Some(&self.roots))
   }
   fn resolve_watch_url_with_policy(&self, url: &Url, policy: Option<&FsPolicy>) -> Option<FsResult<Url>> {
     Some((|| {
+      let root = self.watch_confinement_root(url, policy)?;
       let (p, t) = to_path(url)?;
-      let root = policy
-        .map(|pol| -> FsResult<_> {
-          let deny = || denied(url, format!("policy denied watch() for {url}"));
-          ensure(pol.permits(url, crate::FsPermissionSet::WATCH), deny)?;
-          pol.confinement_root(url, crate::FsPermissionSet::WATCH).map(|ru| ru.to_file_path().map_err(|()| deny())).transpose()
-        })
-        .transpose()?
-        .flatten();
-      let root = match (&self.confined_root, root) {
-        (Some(fixed), cr) => Some(Self::merge_root(cr.map(|p| Arc::from(p.into_boxed_path())).as_ref(), fixed)),
-        (None, cr) => cr.map(|p| Arc::from(p.into_boxed_path())),
-      };
       resolve_realpath_sync(&p, t, root.as_deref(), Some(&self.roots), url, true)
     })())
   }
