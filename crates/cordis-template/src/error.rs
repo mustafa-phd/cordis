@@ -20,12 +20,10 @@ impl SourceSpan {
     let (mut nl, mut last, mut pos) = (0usize, None, 0usize);
     while let Some(rel) = find_byte(b'\n', &bytes[pos..]) {
       let idx = pos + rel;
-      nl += 1;
-      last = Some(idx);
-      pos = idx + 1;
+      (nl, last, pos) = (nl + 1, Some(idx), idx + 1);
     }
-    let (line, col) = last.map_or((self.line, self.column + bytes.len()), |i| (self.line + nl, bytes.len() - i));
-    Self { line, column: col, offset: self.offset + bytes.len() }
+    let (line, column) = last.map_or((self.line, self.column + bytes.len()), |i| (self.line + nl, bytes.len() - i));
+    Self { line, column, offset: self.offset + bytes.len() }
   }
   pub fn from_offset(src: &str, off: usize) -> Self {
     Self::new(1, 1, 0).advance(src, off)
