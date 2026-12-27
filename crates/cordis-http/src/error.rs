@@ -1,9 +1,6 @@
-use crate::body::HttpResponse;
-use crate::url::sanitize_url;
+use crate::{body::HttpResponse, url::sanitize_url};
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::sync::Arc;
-
+use std::{fmt, sync::Arc};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigValidationError {
   pub path: String,
@@ -64,7 +61,6 @@ impl std::error::Error for HttpError {
     self.cause.as_deref().map(|e| e as &(dyn std::error::Error + 'static))
   }
 }
-
 macro_rules! err_fns {
   (simple: [$($sf:ident => $sc:ident),*]; pred: [$($pf:ident => $pc:ident),*]; get: [$($gf:ident (&$gs:ident) -> $gt:ty : $gb:expr),*]) => {
     $(pub fn $sf(msg: impl Into<String>) -> Self { Self::simple(HttpErrorCode::$sc, msg) })*
@@ -91,7 +87,7 @@ impl HttpError {
     let resolved_status = status.or_else(|| response.as_ref().map(|r| r.status));
     Self { message: message.into(), meta: Box::new(HttpErrorMeta { code, method, url: resolved_url, status: resolved_status, timeout_ms }), response: response.map(Box::new), cause: None }
   }
-  pub(crate) fn simple(code: HttpErrorCode, msg: impl Into<String>) -> Self {
+  fn simple(code: HttpErrorCode, msg: impl Into<String>) -> Self {
     Self::new(msg, Some(code), None, None, None, None, None)
   }
   pub fn timeout(method: impl Into<String>, url: &str, ms: u64) -> Self {
@@ -107,8 +103,7 @@ impl HttpError {
     Self::new(format!("HTTP redirect error for {m} {c}: {r}"), Some(HttpErrorCode::RedirectError), None, Some(m), Some(c), None, None)
   }
   pub fn with_cause<E: std::error::Error + Send + Sync + 'static>(mut self, err: E) -> Self {
-    self.cause = Some(Arc::new(err));
-    self
+    (self.cause = Some(Arc::new(err)), self).1
   }
   pub fn status_error(method: impl Into<String>, url: &str, status: u16, txt: &str, resp: Option<HttpResponse>) -> Self {
     let (m, c) = (method.into(), sanitize_url(url));

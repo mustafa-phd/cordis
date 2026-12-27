@@ -192,6 +192,7 @@ fn perf_bench_all() {
       payload.extend_from_slice(format!("{{\"id\":{i},\"name\":\"service-node-{i:02}\",\"active\":true,\"region\":\"us-west-2\"}},").as_bytes());
     }
     let gz_bytes = cordis_http::codec::compress_bytes(CompressionEncoding::Gzip, &payload).unwrap();
+    let br_bytes = cordis_http::codec::compress_bytes(CompressionEncoding::Br, &payload).unwrap();
     let zstd_bytes = cordis_http::codec::compress_bytes(CompressionEncoding::Zstd, &payload).unwrap();
     let zstd_stream_frame = {
       let mut enc = zstd::stream::write::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
@@ -208,6 +209,10 @@ fn perf_bench_all() {
       let out = cordis_http::codec::decompress_bytes(CompressionEncoding::Gzip, black_box(&gz_bytes), Some(1024 * 1024), Some(100));
       black_box(out).ok();
     });
+    bench("codec_decompress_brotli_4k", 10_000, || {
+      let out = cordis_http::codec::decompress_bytes(CompressionEncoding::Br, black_box(&br_bytes), Some(1024 * 1024), Some(100));
+      black_box(out).ok();
+    });
     bench("codec_decompress_zstd_4k", 20_000, || {
       let out = cordis_http::codec::decompress_bytes(CompressionEncoding::Zstd, black_box(&zstd_bytes), Some(1024 * 1024), Some(100));
       black_box(out).ok();
@@ -222,6 +227,10 @@ fn perf_bench_all() {
     });
     bench("codec_compress_gzip_4k", 5_000, || {
       let out = cordis_http::codec::compress_bytes_native(CompressionEncoding::Gzip, black_box(&payload));
+      black_box(out).ok();
+    });
+    bench("codec_compress_brotli_4k", 2_000, || {
+      let out = cordis_http::codec::compress_bytes_native(CompressionEncoding::Br, black_box(&payload));
       black_box(out).ok();
     });
     bench("codec_compress_zstd_4k", 10_000, || {
@@ -246,11 +255,17 @@ fn perf_bench_all() {
       }
     }
     let rt_c = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let (ctx_1, ctx_2, ctx_3, ctx_4) = (Context::new(), Context::new(), Context::new(), Context::new());
+    let (ctx_1, ctx_2, ctx_3, ctx_4, ctx_5, ctx_6) = (Context::new(), Context::new(), Context::new(), Context::new(), Context::new(), Context::new());
     let http_gz_buf = Http::register_with_transport(
       &ctx_1,
       HttpConfig::new().base_url("https://api.example.com"),
       Arc::new(CompressedTransport { encoding: "gzip", body: bytes::Bytes::from(gz_bytes.clone()), streaming: false }),
+    )
+    .unwrap();
+    let http_br_buf = Http::register_with_transport(
+      &ctx_5,
+      HttpConfig::new().base_url("https://api.example.com"),
+      Arc::new(CompressedTransport { encoding: "br", body: bytes::Bytes::from(br_bytes.clone()), streaming: false }),
     )
     .unwrap();
     let http_zstd_buf = Http::register_with_transport(
@@ -265,6 +280,12 @@ fn perf_bench_all() {
       Arc::new(CompressedTransport { encoding: "gzip", body: bytes::Bytes::from(gz_bytes), streaming: true }),
     )
     .unwrap();
+    let http_br_stream = Http::register_with_transport(
+      &ctx_6,
+      HttpConfig::new().base_url("https://api.example.com"),
+      Arc::new(CompressedTransport { encoding: "br", body: bytes::Bytes::from(br_bytes), streaming: true }),
+    )
+    .unwrap();
     let http_zstd_stream = Http::register_with_transport(
       &ctx_4,
       HttpConfig::new().base_url("https://api.example.com"),
@@ -275,12 +296,20 @@ fn perf_bench_all() {
       let body = rt_c.block_on(async { http_gz_buf.get("/v1/data").send().await.unwrap().bytes().await.unwrap() });
       black_box(body);
     });
+    bench("http_compressed_brotli_buffered_4k", 2_000, || {
+      let body = rt_c.block_on(async { http_br_buf.get("/v1/data").send().await.unwrap().bytes().await.unwrap() });
+      black_box(body);
+    });
     bench("http_compressed_zstd_buffered_4k", 5_000, || {
       let body = rt_c.block_on(async { http_zstd_buf.get("/v1/data").send().await.unwrap().bytes().await.unwrap() });
       black_box(body);
     });
     bench("http_compressed_gzip_stream_4k", 5_000, || {
       let body = rt_c.block_on(async { http_gz_stream.get("/v1/data").send().await.unwrap().bytes().await.unwrap() });
+      black_box(body);
+    });
+    bench("http_compressed_brotli_stream_4k", 2_000, || {
+      let body = rt_c.block_on(async { http_br_stream.get("/v1/data").send().await.unwrap().bytes().await.unwrap() });
       black_box(body);
     });
     bench("http_compressed_zstd_stream_4k", 5_000, || {

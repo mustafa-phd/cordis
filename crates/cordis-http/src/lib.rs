@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust HTTP and SSE client service (`std:http`) built on `ntex`.
-
 macro_rules! ensure {
   ($cond:expr, $err:expr) => {
     if !($cond) {
@@ -22,25 +21,19 @@ macro_rules! bail_if {
 }
 macro_rules! option_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })* }; }
 macro_rules! value_setters { ($($f:ident: $t:ty),* $(,)?) => { $(pub fn $f(mut self, v: $t) -> Self { self.$f = v; self })* }; }
-pub(crate) use {option_setters, value_setters};
-
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn select_either<A, B>(a: impl std::future::Future<Output = A>, b: impl std::future::Future<Output = B>) -> futures_util::future::Either<A, B> {
+pub(crate) async fn select_either<A, B>(a: impl std::future::Future<Output = A>, b: impl std::future::Future<Output = B>) -> Result<A, B> {
   futures_util::pin_mut!(a, b);
   match futures_util::future::select(a, b).await {
-    futures_util::future::Either::Left((v, _)) => futures_util::future::Either::Left(v),
-    futures_util::future::Either::Right((v, _)) => futures_util::future::Either::Right(v),
+    futures_util::future::Either::Left((v, _)) => Ok(v),
+    futures_util::future::Either::Right((v, _)) => Err(v),
   }
 }
-
 #[inline]
 pub(crate) fn trim_ascii_fast(v: &str) -> &str {
   let b = v.as_bytes();
   if !b.is_empty() && b[0].is_ascii() && b[b.len() - 1].is_ascii() { v.trim_ascii() } else { v.trim() }
 }
-
-pub(crate) use cordis_integrity::parse_ascii_u64;
-
 macro_rules! impl_key_lookup {
   ($t:ident, $m:ident, $o:ty, $r:ty) => {
     trait $t {
@@ -85,7 +78,6 @@ macro_rules! impl_key_lookup {
     }
   };
 }
-pub(crate) use impl_key_lookup;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AsciiStr<'a>(pub(crate) &'a str);
 impl PartialEq for AsciiStr<'_> {
@@ -110,7 +102,6 @@ pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
     h.write(&buf[..chunk.len()]);
   }
 }
-
 mod body;
 mod client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
@@ -123,17 +114,13 @@ pub mod security;
 mod settings;
 mod transport;
 mod url;
-
 pub use self as config;
-pub use bytes::Bytes;
-pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
-pub use security as ssrf;
-pub use security::*;
-
 pub use body::{BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody, iter_content_encoding_tokens};
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BoxNativeByteStream, NativeBytesWriter, bytes_to_native, native_to_bytes};
+pub use bytes::Bytes;
 pub use client::{Http, HttpFetchEvent, HttpFetchPayload, RequestBuilder};
+pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
 pub use error::{ConfigValidationError, HttpError, HttpErrorCode, HttpErrorMeta};
 pub use headers::{
   HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, sanitize_header_value,
@@ -144,6 +131,8 @@ pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,
   resolve_retry_policy,
 };
+pub use security as ssrf;
+pub use security::*;
 pub use settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, RedirectAction, RedirectHook, RedirectHop, RedirectMode,
   RequestConfig, validate_http_config,
@@ -152,7 +141,6 @@ pub use transport::{FetchFuture, FetchInit, HttpTransport, WasmStubTransport, de
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::{NtexHttpTransport, NtexTransportConfig};
 pub use url::{decode_percent_lenient, decode_percent_strict, from_postcard_bytes, mime_type_for_path, resolve_url, sanitize_parsed_url, sanitize_url, to_postcard_bytes};
-
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
@@ -176,13 +164,14 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("https_only", SchemaType::Boolean.optional(), Some("Require HTTPS scheme for all outbound requests")),
       ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), Some("Static hostname-to-SocketAddr DNS overrides")),
       ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
-      ("auto_decompress", SchemaType::Boolean.optional(), None),
-      ("keep_alive", SchemaType::Boolean.optional(), None),
-      ("max_decompression_ratio", u0().optional(), None),
     ] {
       b = desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d));
     }
-    ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "pool_idle_timeout", "pool_max_idle_per_host"].into_iter().fold(b, |b, k| b.field(k, u0().optional(), false)).build()
+    let b = ["auto_decompress", "keep_alive"].into_iter().fold(b, |b, k| b.field(k, SchemaType::Boolean.optional(), false));
+    ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_decompression_ratio", "pool_idle_timeout", "pool_max_idle_per_host"]
+      .into_iter()
+      .fold(b, |b, k| b.field(k, u0().optional(), false))
+      .build()
   });
   &SCHEMA
 }
