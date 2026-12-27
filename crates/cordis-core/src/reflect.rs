@@ -71,6 +71,9 @@ macro_rules! inject_builders {
       #[inline] pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self { self.insert(Cow::Owned(name.as_ref().to_owned()), $req, Some(Arc::new(metadata))) }
     )+
   };
+  (get $($vis:vis $m:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $($vis fn $m$(<$($g)*>)?(&self $(, $a: $t)*) -> $ret { let $s = self; $body })+
+  };
 }
 impl Inject {
   pub fn empty() -> Self {
@@ -107,29 +110,15 @@ impl Inject {
     require, require_meta, with_name, with_named_meta => true;
     optional, optional_meta, optional_name, optional_named_meta => false;
   }
-  pub fn contains(&self, name: &str) -> bool {
-    self.find(name).is_some()
-  }
-  pub fn names(&self) -> Vec<String> {
-    self.keys().map(str::to_owned).collect()
-  }
-  pub(super) fn is_empty(&self) -> bool {
-    self.entries.is_empty()
-  }
-  pub(super) fn has_required(&self) -> bool {
-    self.required_count > 0
-  }
-  pub(super) fn requirement(&self, name: &str) -> Option<bool> {
-    self.find(name).map(|(r, _)| r)
-  }
-  pub(super) fn keys(&self) -> impl Iterator<Item = &str> {
-    self.entries.iter().map(|(k, _, _)| k.as_ref())
-  }
-  pub(super) fn names_by(&self, required: bool) -> impl Iterator<Item = &str> {
-    self.entries.iter().filter(move |(_, r, _)| *r == required).map(|(k, _, _)| k.as_ref())
-  }
-  pub(super) fn get_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Option<M> {
-    self.find(name)?.1.as_ref()?.downcast_ref::<M>().cloned()
+  inject_builders! { get
+    pub contains(name: &str) -> bool => |s| s.find(name).is_some();
+    pub names() -> Vec<String> => |s| s.keys().map(str::to_owned).collect();
+    pub(super) is_empty() -> bool => |s| s.entries.is_empty();
+    pub(super) has_required() -> bool => |s| s.required_count > 0;
+    pub(super) requirement(name: &str) -> Option<bool> => |s| s.find(name).map(|(r, _)| r);
+    pub(super) keys() -> impl Iterator<Item = &str> => |s| s.entries.iter().map(|(k, _, _)| k.as_ref());
+    pub(super) names_by(required: bool) -> impl Iterator<Item = &str> => |s| s.entries.iter().filter(move |(_, r, _)| *r == required).map(|(k, _, _)| k.as_ref());
+    pub(super) get_metadata[M: Clone + Send + Sync + 'static](name: &str) -> Option<M> => |s| s.find(name)?.1.as_ref()?.downcast_ref::<M>().cloned();
   }
 }
 impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |n| Self::empty().with_name(n); Vec<String> => Inject: |n| Self::from_names(n); Vec<&str> => Inject: |n| Self::from_names(n); &[&str] => Inject: |n| Self::from_names(n.iter().copied()); }

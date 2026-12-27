@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use std::{
   any::{Any, TypeId, type_name},
-  cell::Cell,
+  cell::{Cell, RefCell},
   fmt,
   ops::{
     ControlFlow::{Break, Continue},
@@ -108,18 +108,19 @@ impl<T: ?Sized> fmt::Debug for Scoped<T> {
     f.debug_struct("Scoped").field("service", &type_name::<T>()).field("use_site", &self.use_site).field("caller", self.caller()).finish()
   }
 }
+macro_rules! scoped_fwd {
+  ($($(#[$a:meta])* $vis:vis $m:ident $([$($g:tt)*])? ($($p:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $($(#[$a])* $vis fn $m$(<$($g)*>)?(&self $(, $p: $t)*) -> $ret { let $s = self; $body })+
+  };
+}
 impl<T: ?Sized> Scoped<T> {
   pub fn into_inner(self) -> Arc<T> {
     self.service
   }
-  pub fn inner(&self) -> &Arc<T> {
-    &self.service
-  }
-  pub fn caller(&self) -> &Context {
-    self.caller.as_ref().unwrap_or(&self.use_site)
-  }
-  pub fn extend<U: ?Sized>(&self, derived: Arc<U>) -> Scoped<U> {
-    Scoped { service: derived, use_site: self.use_site.clone(), caller: self.caller.clone() }
+  scoped_fwd! {
+    pub inner() -> &Arc<T> => |s| &s.service;
+    pub caller() -> &Context => |s| s.caller.as_ref().unwrap_or(&s.use_site);
+    pub extend[U: ?Sized](derived: Arc<U>) -> Scoped<U> => |s| Scoped { service: derived, use_site: s.use_site.clone(), caller: s.caller.clone() };
   }
 }
 
@@ -194,24 +195,15 @@ impl BindingChain {
   fn single(terminal: Arc<ServiceBinding>) -> Self {
     Self { terminal, intermediates: [const { None }; MAX_ALIAS_HOPS], intermediate_len: 0 }
   }
-  #[inline]
-  pub(super) fn terminal(&self) -> &Arc<ServiceBinding> {
-    &self.terminal
-  }
-  #[inline]
-  pub(super) fn iter(&self) -> impl Iterator<Item = &Arc<ServiceBinding>> {
-    self.intermediates[..self.intermediate_len].iter().flatten().chain(std::iter::once(&self.terminal))
+  scoped_fwd! {
+    #[inline] pub(super) terminal() -> &Arc<ServiceBinding> => |s| &s.terminal;
+    #[inline] pub(super) iter() -> impl Iterator<Item = &Arc<ServiceBinding>> => |s| s.intermediates[..s.intermediate_len].iter().flatten().chain(std::iter::once(&s.terminal));
+    pub(super) remove_dependent(fiber_id: u64) -> () => |s| s.iter().for_each(|b| b.remove_dependent(fiber_id));
   }
   pub(super) fn ids(&self) -> BindingChainIds {
     let (mut ids, mut len) = ([0u64; MAX_ALIAS_HOPS + 1], 0usize);
-    self.iter().for_each(|b| {
-      ids[len] = b.id;
-      len += 1;
-    });
+    self.iter().for_each(|b| (ids[len] = b.id, len += 1).0);
     (ids, len)
-  }
-  pub(super) fn remove_dependent(&self, fiber_id: u64) {
-    self.iter().for_each(|b| b.remove_dependent(fiber_id));
   }
 }
 
@@ -295,6 +287,7 @@ type WeakFiberBuckets = RealmMap<FastMap<u64, Weak<FiberInner>>>;
 const SVC_SHARDS: usize = 128;
 const SVC_TLS_SIZE: usize = 16;
 
+const SVC_TLS_FAST_WEAK: u32 = 1 << 30;
 struct SvcTlsSlot {
   reg_id: Cell<u64>,
   iso_id: Cell<u64>,
@@ -303,11 +296,13 @@ struct SvcTlsSlot {
   adm_fiber_id: Cell<u64>,
   adm_ep_tag: Cell<u64>,
   shard_and_flags: Cell<u32>,
+  shard_ver: Cell<u64>,
+  weak: RefCell<Option<Weak<dyn Any + Send + Sync>>>,
 }
 impl SvcTlsSlot {
   const fn empty() -> Self {
     let (reg_id, iso_id, tid, realm) = (Cell::new(0), Cell::new(0), Cell::new(TypeId::of::<()>()), Cell::new(RealmId::SHARED));
-    Self { reg_id, iso_id, tid, realm, adm_fiber_id: Cell::new(u64::MAX), adm_ep_tag: Cell::new(0), shard_and_flags: Cell::new(0) }
+    Self { reg_id, iso_id, tid, realm, adm_fiber_id: Cell::new(u64::MAX), adm_ep_tag: Cell::new(0), shard_and_flags: Cell::new(0), shard_ver: Cell::new(0), weak: RefCell::new(None) }
   }
 }
 thread_local! { static SVC_TLS_CACHE: [SvcTlsSlot; SVC_TLS_SIZE] = const { [const { SvcTlsSlot::empty() }; SVC_TLS_SIZE] }; }
@@ -319,12 +314,16 @@ static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|| Arc::new(
 static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
 type SlotLookup<'a> = (&'a str, u64, Option<TypeId>, RealmId, u64, (u64, u64, u64, bool));
 
+struct TypedBucket {
+  map: ArcSwap<TypedShard>,
+  ver: AtomicU64,
+}
 pub(super) struct ServiceRegistryInner {
   id: u64,
   seed: u64,
   shard_locks: [CachePadded<Mutex<()>>; SVC_SHARDS],
   by_name: [CachePadded<ArcSwap<NamedShard>>; SVC_SHARDS],
-  by_type: [CachePadded<ArcSwap<TypedShard>>; SVC_SHARDS],
+  by_type: [CachePadded<TypedBucket>; SVC_SHARDS],
   watcher_count: CachePadded<AtomicUsize>,
   watchers: RwLock<WeakFiberBuckets>,
   contender_count: AtomicUsize,
@@ -337,7 +336,7 @@ impl Default for ServiceRegistryInner {
   fn default() -> Self {
     let (id, seed, shard_locks) = (NEXT_REG_ID.fetch_add(1, Ordering::Relaxed), hash_seed(), std::array::from_fn(|_| CachePadded(Mutex::new(()))));
     let by_name = std::array::from_fn(|_| CachePadded(ArcSwap::new(Arc::clone(&EMPTY_NAMED_SHARD))));
-    let by_type = std::array::from_fn(|_| CachePadded(ArcSwap::new(Arc::clone(&EMPTY_TYPED_SHARD))));
+    let by_type = std::array::from_fn(|_| CachePadded(TypedBucket { map: ArcSwap::new(Arc::clone(&EMPTY_TYPED_SHARD)), ver: AtomicU64::new(0) }));
     let (watcher_count, watchers, contender_count, contenders) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), AtomicUsize::new(0), Mutex::default());
     let (alias_count, reverse_aliases, lazy_coord) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), LazyInitCoordinator::default());
     Self { id, seed, shard_locks, by_name, by_type, watcher_count, watchers, contender_count, contenders, alias_count, reverse_aliases, lazy_coord }
@@ -358,16 +357,19 @@ impl ServiceRegistryInner {
     ((h ^ (h >> 32)) as usize) & (SVC_SHARDS - 1)
   }
   #[inline(always)]
-  fn fast_typed_slot<S: Service>(&self, ctx: &Context) -> Option<(usize, TypeId, RealmId)> {
+  fn tls_lookup<S: Service, R>(&self, ctx: &Context, on_hit: impl FnOnce(&SvcTlsSlot, usize, u32) -> Option<R>, on_root_uniso: impl FnOnce(usize) -> Option<R>) -> Option<R> {
     let (name_hash, tid, iso_id) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.inner.isolate_id);
     if ctx.inner.is_root {
       if iso_id == 0 {
-        return Some((self.shard_idx(name_hash, RealmId::SHARED), tid, RealmId::SHARED));
+        return on_root_uniso(self.shard_idx(name_hash, RealmId::SHARED));
       }
       let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
       return SVC_TLS_CACHE.with(|c| {
         let sl = &c[tls_idx];
-        (sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid).then(|| ((sl.shard_and_flags.get() as usize) & (SVC_SHARDS - 1), tid, sl.realm.get()))
+        (sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid).then(|| {
+          let sf = sl.shard_and_flags.get();
+          on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf)
+        })?
       });
     }
     let (fiber, (se, ve)) = (ctx.fiber(), ctx.inner.root.adm_epochs(name_hash));
@@ -377,11 +379,15 @@ impl ServiceRegistryInner {
       if sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid && sl.adm_fiber_id.get() == fid && sl.adm_ep_tag.get() == ep_tag {
         let sf = sl.shard_and_flags.get();
         if (sf >> 31) == 0 || fiber.is_active_or_unloading() {
-          return Some(((sf as usize) & (SVC_SHARDS - 1), tid, sl.realm.get()));
+          return on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf);
         }
       }
       None
     })
+  }
+  #[inline(always)]
+  fn fast_typed_slot<S: Service>(&self, ctx: &Context) -> Option<(usize, RealmId)> {
+    self.tls_lookup::<S, _>(ctx, |sl, si, _| Some((si, sl.realm.get())), |si| Some((si, RealmId::SHARED)))
   }
   pub(super) fn has_binding_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
     self.by_name[self.shard_idx(hash_str_const(name), realm)].load().get(name, realm).is_some_and(|e| e.binding.id == id)
@@ -390,6 +396,7 @@ impl ServiceRegistryInner {
     self.notify_service_change_with_deps(ctx, name, realm, None, Vec::new())
   }
   #[cold]
+  #[inline(never)]
   fn checked_resolve_hashed<T: Any + Send + Sync + 'static, R>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, &T) -> R) -> Result<R, CoreError> {
     self.resolve_slot_hashed(ctx, name, name_hash, typed, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
   }
@@ -398,8 +405,8 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   fn checked_resolve_typed<S: Service, R>(&self, ctx: &Context, f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> {
-    if let Some((si, tid, realm)) = self.fast_typed_slot::<S>(ctx)
-      && let Some(e) = self.by_type[si].load().get(&(tid, realm))
+    if let Some((si, realm)) = self.fast_typed_slot::<S>(ctx)
+      && let Some(e) = self.by_type[si & (SVC_SHARDS - 1)].map.load().get(&(TypeId::of::<S>(), realm))
       && provider_visible_to(e.0, &e.4, ctx)
       && let Some(svc) = e.1.downcast_ref::<S>()
       && (!S::HAS_CHECK || e.2.is_none() || svc.check(ctx))
@@ -407,6 +414,11 @@ impl ServiceRegistryInner {
       return Ok(f(&e.1, svc));
     }
     self.checked_resolve_hashed::<S, R>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), f)
+  }
+  #[cold]
+  #[inline(never)]
+  fn resolve_typed_slow<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
+    self.checked_resolve_hashed::<S, _>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), |v, _| Self::to_scoped::<S>(ctx, S::NAME, v))?
   }
   #[inline(always)]
   fn to_scoped<T: Any + Send + Sync + 'static>(ctx: &Context, name: &str, v: &AnyArc) -> Result<Scoped<T>, CoreError> {
@@ -417,21 +429,43 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
-    if let Some((si, tid, realm)) = self.fast_typed_slot::<S>(ctx)
-      && let Some(e) = self.by_type[si].load().get(&(tid, realm))
-      && provider_visible_to(e.0, &e.4, ctx)
-      && let Ok(service) = Arc::clone(&e.1).downcast::<S>()
-      && (!S::HAS_CHECK || e.2.is_none() || service.check(ctx))
-    {
-      return Ok(Scoped { service, use_site: ctx.clone(), caller: None });
+    match self.tls_lookup::<S, Result<Arc<S>, (usize, RealmId)>>(
+      ctx,
+      |sl, si, sf| {
+        if !S::HAS_CHECK
+          && (sf & SVC_TLS_FAST_WEAK) != 0
+          && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
+          && let Some(a) = sl.weak.borrow().as_ref().and_then(Weak::upgrade)
+          && let Ok(s) = a.downcast::<S>()
+        {
+          Some(Ok(s))
+        } else {
+          Some(Err((si, sl.realm.get())))
+        }
+      },
+      |si| Some(Err((si, RealmId::SHARED))),
+    ) {
+      Some(Ok(service)) => return Ok(Scoped { service, use_site: ctx.clone(), caller: None }),
+      Some(Err((si, realm))) => {
+        let guard = self.by_type[si & (SVC_SHARDS - 1)].map.load();
+        if let Some(e) = guard.get(&(TypeId::of::<S>(), realm))
+          && provider_visible_to(e.0, &e.4, ctx)
+          && let Ok(service) = Arc::clone(&e.1).downcast::<S>()
+          && (!S::HAS_CHECK || e.2.is_none() || service.check(ctx))
+        {
+          drop(guard);
+          return Ok(Scoped { service, use_site: ctx.clone(), caller: None });
+        }
+      }
+      None => {}
     }
-    self.checked_resolve_hashed::<S, _>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), |v, _| Self::to_scoped::<S>(ctx, S::NAME, v))?
+    self.resolve_typed_slow::<S>(ctx)
   }
   #[inline]
   fn try_get<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>) -> Option<Scoped<T>> {
     let (realm, si) = (ctx.realm_id(name), self.shard_idx(name_hash, ctx.realm_id(name)));
     if let Some(tid) = typed
-      && let Some(e) = self.by_type[si].load().get(&(tid, realm))
+      && let Some(e) = self.by_type[si].map.load().get(&(tid, realm))
     {
       return (provider_visible_to(e.0, &e.4, ctx) && e.2.is_none_or(|c| c(e.1.as_ref(), ctx))).then(|| Self::to_scoped::<T>(ctx, name, &e.1).ok())?;
     }
@@ -454,6 +488,16 @@ impl ServiceRegistryInner {
       self.contender_count.store(cs.len(), Ordering::Release);
     }
   }
+  fn materialize_data(&self, binding: &Arc<ServiceBinding>, data: SlotData) -> Result<Option<AnyArc>, CoreError> {
+    match data {
+      SlotData::Eager(v) => Ok(Some(v)),
+      SlotData::Lazy(lazy) => self.materialize_slot(binding, &lazy).map(Some),
+      SlotData::Alias { .. } => Ok(None),
+    }
+  }
+  fn checks_pass(checks: &HopChecks, val: &AnyArc, ctx: &Context) -> bool {
+    checks.0[..checks.1].iter().all(|c| c.is_none_or(|f| f(val.as_ref(), ctx)))
+  }
   pub(super) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
     let is_vis = |e: &SlotEntry| e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber()));
     let (binding, data, check) = {
@@ -470,13 +514,11 @@ impl ServiceRegistryInner {
       SlotData::Alias { target, target_hash, target_realm } => self.resolve_alias_chain(&binding, check, &target, target_hash, target_realm, is_vis).ok()?,
       SlotData::Eager(_) => return None,
     };
-    let val = match td {
-      SlotData::Eager(v) => v,
-      SlotData::Lazy(_) if checks.1 == 0 => return Some(chain),
-      SlotData::Lazy(lazy) => self.materialize_slot(chain.terminal(), &lazy).ok()?,
-      SlotData::Alias { .. } => return None,
-    };
-    checks.0[..checks.1].iter().all(|c| c.is_none_or(|f| f(val.as_ref(), check_ctx))).then_some(chain)
+    if matches!(td, SlotData::Lazy(_)) && checks.1 == 0 {
+      return Some(chain);
+    }
+    let val = self.materialize_data(chain.terminal(), td).ok()??;
+    Self::checks_pass(&checks, &val, check_ctx).then_some(chain)
   }
   pub(super) fn wake_contenders(&self, name: &str, realm: RealmId) {
     if self.contender_count.load(Ordering::Acquire) != 0 && self.by_name[self.shard_idx(hash_str_const(name), realm)].load().get(name, realm).is_none() {
@@ -490,19 +532,23 @@ impl ServiceRegistryInner {
     }
   }
   fn remove_type_slot(&self, shard_idx: usize, tid: TypeId, realm: RealmId, binding_id: u64) -> Option<Arc<TypedShard>> {
-    let (slot, cur) = (&self.by_type[shard_idx], self.by_type[shard_idx].load());
+    let (slot, cur) = (&self.by_type[shard_idx], self.by_type[shard_idx].map.load());
     cur.get(&(tid, realm)).is_some_and(|e| e.3 == binding_id).then(|| {
       let mut next = (**cur).clone();
       next.remove(&(tid, realm));
-      slot.swap(if next.is_empty() { Arc::clone(&EMPTY_TYPED_SHARD) } else { Arc::new(next) })
+      let old = slot.map.swap(if next.is_empty() { Arc::clone(&EMPTY_TYPED_SHARD) } else { Arc::new(next) });
+      slot.ver.fetch_add(1, Ordering::Release);
+      old
     })
   }
   fn write_slot(&self, shard_idx: usize, cur: &NamedShard, name: &Arc<str>, realm: RealmId, typed_key: Option<TypeId>, entry: Arc<SlotEntry>) -> (Arc<NamedShard>, Option<Arc<TypedShard>>) {
     let old_typed = typed_key.and_then(|tid| {
       let SlotData::Eager(val) = &entry.data else { return None };
-      let mut next = (**self.by_type[shard_idx].load()).clone();
+      let mut next = (**self.by_type[shard_idx].map.load()).clone();
       next.insert((tid, realm), (entry.provider_is_root, Arc::clone(val), entry.check, entry.binding.id, entry.provider.clone()));
-      Some(self.by_type[shard_idx].swap(Arc::new(next)))
+      let old = self.by_type[shard_idx].map.swap(Arc::new(next));
+      self.by_type[shard_idx].ver.fetch_add(1, Ordering::Release);
+      Some(old)
     });
     let mut next = cur.clone();
     next.insert(Arc::clone(name), realm, entry);
@@ -697,9 +743,11 @@ impl ServiceRegistryInner {
           })
           .unwrap_or(false)
       {
-        let mut next = (**self.by_type[si].load()).clone();
+        let mut next = (**self.by_type[si].map.load()).clone();
         next.insert((tid, b.realm), (m.2, m.0, alias.check, b.id, m.1));
-        Some(self.by_type[si].swap(Arc::new(next)))
+        let old = self.by_type[si].map.swap(Arc::new(next));
+        self.by_type[si].ver.fetch_add(1, Ordering::Release);
+        Some(old)
       } else {
         self.remove_type_slot(si, tid, b.realm, b.id)
       }
@@ -718,7 +766,7 @@ impl ServiceRegistryInner {
     deps
   }
   #[inline]
-  fn populate_tls_cache(&self, l: SlotLookup<'_>, tid: TypeId, shard_idx: usize) {
+  fn populate_tls_cache(&self, l: SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<(u64, Weak<dyn Any + Send + Sync>)>) {
     let tls_idx = svc_tls_idx(self.id, l.1, l.4);
     SVC_TLS_CACHE.with(|c| {
       let sl = &c[tls_idx];
@@ -728,7 +776,15 @@ impl ServiceRegistryInner {
       sl.realm.set(l.3);
       sl.adm_fiber_id.set(l.5.0);
       sl.adm_ep_tag.set(l.5.1 ^ l.5.2.rotate_left(32));
-      sl.shard_and_flags.set((shard_idx as u32) | ((l.5.3 as u32) << 31));
+      let mut flags = (shard_idx as u32) | ((l.5.3 as u32) << 31);
+      if let Some((ver, w)) = fast_weak {
+        flags |= SVC_TLS_FAST_WEAK;
+        sl.shard_ver.set(ver);
+        *sl.weak.borrow_mut() = Some(w);
+      } else {
+        *sl.weak.borrow_mut() = None;
+      }
+      sl.shard_and_flags.set(flags);
     });
   }
   #[inline]
@@ -756,12 +812,8 @@ impl ServiceRegistryInner {
           Err(None) => return Ok(None),
           Err(Some(cycle)) => return Err(CoreError::CircularDependency { component: Some(ctx.fiber().name()), cycle }),
         };
-        let val = match td {
-          SlotData::Eager(v) => v,
-          SlotData::Lazy(lazy) => self.materialize_slot(chain.terminal(), &lazy)?,
-          SlotData::Alias { .. } => return Ok(None),
-        };
-        if !checks.0[..checks.1].iter().all(|c| c.is_none_or(|f| f(val.as_ref(), ctx))) {
+        let Some(val) = self.materialize_data(chain.terminal(), td)? else { return Ok(None) };
+        if !Self::checks_pass(&checks, &val, ctx) {
           return Err(CoreError::NotProvided(name.to_owned()));
         }
         let target_b = Arc::clone(chain.terminal());
@@ -772,14 +824,16 @@ impl ServiceRegistryInner {
   #[inline]
   fn with_slot_and_cache<R>(&self, ctx: &Context, l: SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<Option<R>, CoreError> {
     let si = self.shard_idx(l.1, l.3);
-    if let Some(tid) = l.2
-      && let Some(e) = self.by_type[si].load().get(&(tid, l.3))
-    {
-      if !provider_visible_to(e.0, &e.4, ctx) {
-        return Ok(None);
+    if let Some(tid) = l.2 {
+      let ver = self.by_type[si].ver.load(Ordering::Acquire);
+      if let Some(e) = self.by_type[si].map.load().get(&(tid, l.3)) {
+        if !provider_visible_to(e.0, &e.4, ctx) {
+          return Ok(None);
+        }
+        let fw = (e.0 && e.2.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver).then(|| (ver, Arc::downgrade(&e.1)));
+        self.populate_tls_cache(l, tid, si, fw);
+        return f(&e.1, e.2).map(Some);
       }
-      self.populate_tls_cache(l, tid, si);
-      return f(&e.1, e.2).map(Some);
     }
     self.resolve_named_slot(
       ctx,
@@ -790,9 +844,9 @@ impl ServiceRegistryInner {
       |_, _, val, chk, typed_key, slow_alias| {
         if let Some(via_alias) = slow_alias
           && let Some(tid) = l.2.filter(|&t| typed_key == Some(t))
-          && (!via_alias || self.by_type[si].load().get(&(tid, l.3)).is_some())
+          && (!via_alias || self.by_type[si].map.load().get(&(tid, l.3)).is_some())
         {
-          self.populate_tls_cache(l, tid, si);
+          self.populate_tls_cache(l, tid, si, None);
         }
         f(val, chk)
       },
@@ -817,22 +871,23 @@ impl ServiceRegistryInner {
       return Err(CoreError::InactiveContext(name.to_owned()));
     }
     let mut f = Some(f);
-    if let Some(res) = self.with_slot_and_cache(ctx, (name, name_hash, typed, realm, iso_id, adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep)), |val, chk| {
-      f.take().ok_or_else(|| CoreError::NotProvided(name.to_owned()))?(val, chk)
-    })? {
+    let miss = || CoreError::NotProvided(name.to_owned());
+    if let Some(res) =
+      self.with_slot_and_cache(ctx, (name, name_hash, typed, realm, iso_id, adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep)), |val, chk| f.take().ok_or_else(miss)?(val, chk))?
+    {
       return Ok(res);
     }
-    let bound = af.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).map(|c| Arc::clone(c.terminal()))).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
-    let lazy_item = {
+    let bound = af.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).map(|c| Arc::clone(c.terminal()))).ok_or_else(miss)?;
+    let (lazy, chk) = {
       let val = read(&bound.val);
       match &val.0 {
-        SlotData::Eager(v) => return f.ok_or_else(|| CoreError::NotProvided(name.to_owned()))?(v, val.2),
+        SlotData::Eager(v) => return f.ok_or_else(miss)?(v, val.2),
         SlotData::Lazy(lazy) => (Arc::clone(lazy), val.2),
-        SlotData::Alias { .. } => return Err(CoreError::NotProvided(name.to_owned())),
+        SlotData::Alias { .. } => return Err(miss()),
       }
     };
-    let materialized = self.materialize_slot(&bound, &lazy_item.0)?;
-    f.ok_or_else(|| CoreError::NotProvided(name.to_owned()))?(&materialized, lazy_item.1)
+    let materialized = self.materialize_slot(&bound, &lazy)?;
+    f.ok_or_else(miss)?(&materialized, chk)
   }
   fn notify_single_service_change(&self, ctx: &Context, name: &str, realm: RealmId, mut extra_first: Option<Fiber>, extra_rest: Vec<Fiber>) {
     if self.watcher_count.load(Ordering::Acquire) != 0 {
@@ -900,6 +955,9 @@ macro_rules! ctx_svc_fwd {
   ($($(#[$m:meta])* $f:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) -> $ret:ty => $inner:ident $(::<$($tg:tt),*>)? ($($ca:expr),*);)+) => {
     $( $(#[$m])* pub fn $f$(<$($g)*>)?(&self $(, $a: $t)*) -> $ret { self.inner.root.services.$inner$(::<$($tg),*>)?(self $(, $ca)*) } )+
   };
+  (self $($f:ident $([$($g:tt)*])? ($($a:ident: $t:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $(pub fn $f$(<$($g)*>)?(&self $(, $a: $t)*) -> $ret { let $s = self; $body })+
+  };
 }
 impl Context {
   ctx_svc_fwd! {
@@ -910,42 +968,26 @@ impl Context {
     #[inline(always)] with_service[S: Service, R](f: impl FnOnce(&S) -> R) -> Result<R, CoreError> => checked_resolve_typed::<S, R>(|_, v| f(v));
     with_service_named[T: Any + Send + Sync + 'static, R](name: &str, f: impl FnOnce(&T) -> R) -> Result<R, CoreError> => checked_resolve_hashed::<T, R>(name, hash_str_const(name), None, |_, v| f(v));
   }
-  pub fn service_provider(&self, name: &str) -> Option<Fiber> {
-    let realm = self.realm_id(name);
-    self.inner.root.services.by_name[self.inner.root.services.shard_idx(hash_str_const(name), realm)].load().get(name, realm).map(|e| e.provider.clone())
+  ctx_svc_fwd! { self
+    provide[S: Service](service: Arc<S>) -> Result<Disposable, CoreError> => |s| s.provide_typed::<S>(Ok(SlotData::Eager(service)));
+    provide_named[T: Any + Send + Sync + 'static](name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> => |s| s.provide_slot(Arc::from(name.into()), None, Ok(SlotData::Eager(value)), None, true);
+    provide_lazy[S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static](factory: F) -> Result<Disposable, CoreError> => |s| s.provide_typed::<S>(Self::lazy_box(factory));
+    provide_named_lazy[T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static](name: impl Into<String>, factory: F) -> Result<Disposable, CoreError> => |s| s.provide_slot(Arc::from(name.into()), None, Self::lazy_box(factory), None, true);
+    provide_alias[S: Service](target: impl AsRef<str>) -> Result<Disposable, CoreError> => |s| s.provide_typed::<S>(Ok(s.alias_data(target.as_ref())));
+    provide_named_alias(alias: impl AsRef<str>, target: impl AsRef<str>) -> Result<Disposable, CoreError> => |s| s.provide_slot(Arc::from(alias.as_ref()), None, Ok(s.alias_data(target.as_ref())), None, true);
+    set_service[S: Service](value: Arc<S>) -> Result<(), CoreError> => |s| s.set_inner(S::NAME, Some(TypeId::of::<S>()), &(value as AnyArc), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn));
+    on_service[F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static](l: F) -> Result<Disposable, CoreError> => |s| s.on_default::<ServiceEvent, _>(l);
+    service_provider(name: &str) -> Option<Fiber> => |s| { let r = s.realm_id(name); s.inner.root.services.by_name[s.inner.root.services.shard_idx(hash_str_const(name), r)].load().get(name, r).map(|e| e.provider.clone()) };
   }
   fn provide_typed<S: Service>(&self, src: Result<SlotData, Box<LazyFactoryFn>>) -> Result<Disposable, CoreError> {
     self.provide_slot(Arc::from(S::NAME), Some(TypeId::of::<S>()), src, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), true)
   }
-  pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
-    self.provide_typed::<S>(Ok(SlotData::Eager(service)))
-  }
-  pub fn provide_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
-    self.provide_slot(Arc::from(name.into()), None, Ok(SlotData::Eager(value)), None, true)
-  }
-  pub fn provide_lazy<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
-    self.provide_typed::<S>(Err(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))))
-  }
-  pub fn provide_named_lazy<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
-    &self, name: impl Into<String>, factory: F,
-  ) -> Result<Disposable, CoreError> {
-    self.provide_slot(Arc::from(name.into()), None, Err(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))), None, true)
+  fn lazy_box<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(factory: F) -> Result<SlotData, Box<LazyFactoryFn>> {
+    Err(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc)))
   }
   fn alias_data(&self, target: &str) -> SlotData {
     let target: Arc<str> = Arc::from(target);
     SlotData::Alias { target_hash: hash_str_const(&target), target_realm: self.realm_id(&target), target }
-  }
-  pub fn provide_alias<S: Service>(&self, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
-    self.provide_typed::<S>(Ok(self.alias_data(target.as_ref())))
-  }
-  pub fn provide_named_alias(&self, alias: impl AsRef<str>, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
-    self.provide_slot(Arc::from(alias.as_ref()), None, Ok(self.alias_data(target.as_ref())), None, true)
-  }
-  pub fn set_service<S: Service>(&self, value: Arc<S>) -> Result<(), CoreError> {
-    self.set_inner(S::NAME, Some(TypeId::of::<S>()), &(value as AnyArc), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
-  }
-  pub fn on_service<F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.on_default::<ServiceEvent, _>(l)
   }
   pub fn set_named<T: Any + Send + Sync + 'static>(&self, name: impl AsRef<str>, value: Arc<T>) -> Result<(), CoreError> {
     let (nr, val): (&str, AnyArc) = (name.as_ref(), value);
@@ -1034,19 +1076,13 @@ impl Context {
       if registered {
         let disposed = {
           let mut d = write(&self.fiber().inner.data);
-          d.disposed || {
-            (!d.contender_keys.iter().any(|(n, r)| *r == realm && n.as_ref() == name.as_ref())).then(|| d.contender_keys.push((Arc::clone(&name), realm)));
-            false
-          }
+          d.disposed || ((!d.contender_keys.iter().any(|(n, r)| *r == realm && n.as_ref() == name.as_ref())).then(|| d.contender_keys.push((Arc::clone(&name), realm))), false).1
         };
         disposed.then(|| inner.remove_contender(self.fiber().id(), &[(Arc::clone(&name), realm)]));
       }
       return Err(CoreError::AlreadyRegistered { service: name.as_ref().to_owned(), owner: owner_name });
     }
-    let rollback = || {
-      _ = inner.unregister_binding(&binding, false);
-      inner.wake_contenders(&binding.name, binding.realm);
-    };
+    let rollback = || (_ = inner.unregister_binding(&binding, false), inner.wake_contenders(&binding.name, binding.realm)).0;
     if let Some((target, target_hash, target_realm)) = alias_info {
       {
         let mut rev = write(&inner.reverse_aliases);
@@ -1054,19 +1090,13 @@ impl Context {
         inner.alias_count.store(rev.len(), Ordering::Release);
       }
       if let Err(err) = inner.check_alias_cycle(&name, realm, &target, target_hash, target_realm, Some(self.fiber().name())) {
-        rollback();
-        return Err(err);
+        return Err((rollback(), err).1);
       }
     }
-    match self.fiber().attach_provider(self, Arc::clone(inner), Arc::clone(&binding), EffectLabel::Owned(name.as_ref().to_owned())) {
-      Ok(disp) => {
-        self.fiber().is_ready().then(|| inner.notify_service_change(self, &name, realm));
-        Ok(disp)
-      }
-      Err(e) => {
-        rollback();
-        Err(e)
-      }
-    }
+    self
+      .fiber()
+      .attach_provider(self, Arc::clone(inner), Arc::clone(&binding), EffectLabel::Owned(name.as_ref().to_owned()))
+      .map(|disp| (self.fiber().is_ready().then(|| inner.notify_service_change(self, &name, realm)), disp).1)
+      .inspect_err(|_| rollback())
   }
 }
