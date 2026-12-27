@@ -2,12 +2,10 @@ pub use crate::eval::SchemaError;
 use crate::value::{ConfigObject, ConfigValue, SerdeGuard, guarded};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-
 #[doc(hidden)]
 pub const MAX_SCHEMA_DEPTH: usize = 128;
 #[doc(hidden)]
 pub const MAX_SCHEMA_NODES: usize = 4_096;
-
 macro_rules! string_formats {
   ($($v:ident => $s:literal),+ $(,)?) => {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -20,20 +18,16 @@ macro_rules! string_formats {
   };
 }
 string_formats!(Email => "email", Uri => "uri", Uuid => "uuid", DateTime => "date-time", Date => "date", Ipv4 => "ipv4", Ipv6 => "ipv6", Hostname => "hostname");
-
 macro_rules! open_closed_enum {
   ($($name:ident),+) => {
     $(#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub enum $name { Closed, Open, Schema(#[serde(with = "guarded")] Box<SchemaType>) }
     impl $name {
-      pub(crate) fn as_opt(&self) -> Option<Option<&SchemaType>> {
-        if let Self::Schema(s) = self { Some(Some(s)) } else { matches!(self, Self::Closed).then_some(None) }
-      }
+      pub(crate) fn as_opt(&self) -> Option<Option<&SchemaType>> { if let Self::Schema(s) = self { Some(Some(s)) } else { matches!(self, Self::Closed).then_some(None) } }
     })+
   };
 }
 open_closed_enum!(TupleRest, ObjectAdditional);
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub enum SchemaType {
@@ -139,7 +133,6 @@ pub enum SchemaType {
     root: Box<SchemaType>,
   },
 }
-
 impl Serialize for SchemaType {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     Self::serialize(self, s)
@@ -147,17 +140,14 @@ impl Serialize for SchemaType {
 }
 impl<'de> Deserialize<'de> for SchemaType {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let _g = SerdeGuard::enter(true, serde::de::Error::custom)?;
-    Self::deserialize(d)
+    SerdeGuard::enter(true, serde::de::Error::custom).and_then(|_g| Self::deserialize(d))
   }
 }
-
 macro_rules! builder_setters {
   ($($m:ident($($arg:ident: $ty:ty),*) => $field:ident = $val:expr;)+) => {
     $(pub fn $m(mut self $(, $arg: $ty)*) -> Self { self.$field = $val; self })+
   };
 }
-
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Field {
   pub schema: SchemaType,
@@ -188,20 +178,15 @@ impl Serialize for Field {
     st.end()
   }
 }
-
 macro_rules! schema_mutators {
   ($($m:ident($ty:ty) => $($pat:ident)|+ { $field:ident };)+) => {
-    $(pub fn $m(mut self, val: $ty) -> Self {
-      match &mut self { $(Self::$pat { $field, .. })|+ => *$field = Some(val), _ => {} }
-      self
-    })+
+    $(pub fn $m(mut self, val: $ty) -> Self { match &mut self { $(Self::$pat { $field, .. })|+ => *$field = Some(val), _ => {} } self })+
   };
 }
 fn merge_dep_reqs(map: &mut BTreeMap<String, Vec<String>>, trigger: String, reqs: impl IntoIterator<Item = String>) {
   let deps = map.entry(trigger).or_default();
   reqs.into_iter().for_each(|r| _ = (!deps.contains(&r)).then(|| deps.push(r)));
 }
-
 #[derive(Debug, Clone)]
 pub struct ArrayBuilder {
   items: SchemaType,
@@ -219,7 +204,6 @@ impl ArrayBuilder {
     SchemaType::Array { items: Box::new(self.items), max_items: self.max_items, min_items: self.min_items, unique_items: self.unique_items }
   }
 }
-
 #[derive(Debug, Clone)]
 pub struct TupleBuilder {
   prefix_items: Vec<SchemaType>,
@@ -241,7 +225,6 @@ impl TupleBuilder {
     SchemaType::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items }
   }
 }
-
 #[derive(Debug, Clone)]
 pub struct ObjectBuilder {
   fields: BTreeMap<String, Field>,
@@ -291,7 +274,6 @@ impl ObjectBuilder {
     SchemaType::Object { fields: self.fields, additional: self.additional, min_properties: self.min_properties, max_properties: self.max_properties, dependent_required: self.dependent_required }
   }
 }
-
 impl SchemaType {
   pub const fn boolean() -> Self {
     Self::Boolean
@@ -360,11 +342,9 @@ impl SchemaType {
     self.with_defs([(name, schema)])
   }
   pub fn with_defs(self, defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>) -> Self {
-    if let Self::Defs { defs: mut e, root } = self {
-      e.extend(defs.into_iter().map(|(k, v)| (k.into(), v)));
-      Self::Defs { defs: e, root }
-    } else {
-      Self::defs(defs, self)
+    match self {
+      Self::Defs { defs: mut e, root } => (e.extend(defs.into_iter().map(|(k, v)| (k.into(), v))), Self::Defs { defs: e, root }).1,
+      s => Self::defs(defs, s),
     }
   }
   pub fn optional(self) -> Self {
@@ -443,23 +423,38 @@ impl SchemaType {
     }
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
-    let mut em = JsonSchemaEmitter { remaining: MAX_SCHEMA_NODES.saturating_sub(1), defs: None };
+    let mut em = JsonSchemaEmitter(MAX_SCHEMA_NODES.saturating_sub(1), None);
     let mut out = vec![("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into()))];
     push_opts(&mut out, [("title", title.map(|s| ConfigValue::String(s.into()))), ("description", description.map(|s| ConfigValue::String(s.into())))]);
     self.write_json_schema(0, &mut em, &mut out);
-    push_opts(&mut out, [("$defs", em.defs.filter(|(r, _, _)| !r.is_empty()).map(|(r, _, _)| ConfigValue::Object(ConfigObject::from_deduped(r, None))))]);
+    push_opts(&mut out, [("$defs", em.1.filter(|(r, _, _)| !r.is_empty()).map(|(r, _, _)| ConfigValue::Object(ConfigObject::from_deduped(r, None))))]);
     ConfigValue::Object(ConfigObject::from_deduped(out, None))
   }
   fn build_node<'a>(&'a self, depth: usize, em: &mut JsonSchemaEmitter<'a>, desc: Option<&String>, default: Option<&ConfigValue>) -> ConfigValue {
-    if depth >= MAX_SCHEMA_DEPTH || em.remaining == 0 {
-      return ConfigValue::Object(ConfigObject::new());
+    use ConfigValue as V;
+    if depth >= MAX_SCHEMA_DEPTH || em.0 == 0 {
+      return V::Object(ConfigObject::new());
     }
-    em.remaining -= 1;
-    let mut out = Vec::with_capacity(4);
-    self.write_json_schema(depth, em, &mut out);
-    _ = desc.map(|d| out.push(("description".into(), ConfigValue::String(d.clone()))));
+    em.0 -= 1;
+    let extra_cap = usize::from(desc.is_some()) + usize::from(default.is_some());
+    let mut out = match self {
+      Self::Integer { min: Some(a), max: Some(b), exclusive_min: None, exclusive_max: None, multiple_of: None } => {
+        let mut v = Vec::with_capacity(3 + extra_cap);
+        (v.extend([("type".into(), V::String("integer".into())), ("minimum".into(), V::Int(*a)), ("maximum".into(), V::Int(*b))]), v).1
+      }
+      Self::String { min_len: None, max_len: None, one_of: Some(vs), format: None } => {
+        let mut v = Vec::with_capacity(2 + extra_cap);
+        (v.extend([("type".into(), V::String("string".into())), ("enum".into(), V::Array(vs.iter().cloned().map(V::String).collect()))]), v).1
+      }
+      _ => {
+        let base = if matches!(self, Self::Boolean | Self::String { min_len: None, max_len: None, one_of: None, format: None } | Self::Union { .. } | Self::Ref(_)) { 1 } else { 4 };
+        let mut v = Vec::with_capacity(base + extra_cap);
+        (self.write_json_schema(depth, em, &mut v), v).1
+      }
+    };
+    _ = desc.map(|d| out.push(("description".into(), V::String(d.clone()))));
     _ = default.map(|d| out.push(("default".into(), d.clone())));
-    ConfigValue::Object(ConfigObject::from_deduped(out, None))
+    V::Object(ConfigObject::from_deduped(out, None))
   }
   fn write_json_schema<'a>(&'a self, depth: usize, em: &mut JsonSchemaEmitter<'a>, out: &mut Vec<(String, ConfigValue)>) {
     use ConfigValue as V;
@@ -472,14 +467,12 @@ impl SchemaType {
       Self::Map { .. } => Some("object"),
       _ => Some(self.name()),
     };
-    push_opts(out, [("type", ty.map(|s| V::String(s.into())))]);
+    _ = ty.map(|s| out.push(("type".into(), V::String(s.into()))));
     let mut push_nk = |vs: [Option<V>; 5]| NK.into_iter().zip(vs).for_each(|(k, v)| _ = v.map(|v| out.push((k.into(), v))));
     match self {
       Self::Number { min: a, max: b, exclusive_min: c, exclusive_max: e, multiple_of: m, .. } => push_nk([*a, *b, *c, *e, m.filter(|x| *x > 0.0)].map(|v| v.filter(|x| x.is_finite()).map(V::Float))),
-      Self::Integer { min: Some(a), max: Some(b), exclusive_min: None, exclusive_max: None, multiple_of: None } => out.extend([("minimum".into(), V::Int(*a)), ("maximum".into(), V::Int(*b))]),
       Self::Integer { min: a, max: b, exclusive_min: c, exclusive_max: e, multiple_of: m } => push_nk([*a, *b, *c, *e, m.filter(|x| *x > 0)].map(|v| v.map(V::Int))),
-      Self::String { min_len: None, max_len: None, one_of: Some(vs), format: None } => out.push(("enum".into(), V::Array(vs.iter().cloned().map(V::String).collect()))),
-      Self::String { min_len: mn, max_len: mx, one_of, format } => {
+      Self::String { min_len: mn, max_len: mx, one_of, format } if mn.is_some() || mx.is_some() || one_of.is_some() || format.is_some() => {
         let ev = one_of.as_ref().map(|vs| V::Array(vs.iter().cloned().map(V::String).collect()));
         push_opts(out, [("minLength", mn.map(il)), ("maxLength", mx.map(il)), ("format", format.map(|f| V::String(f.as_str().into()))), ("enum", ev)]);
       }
@@ -491,10 +484,10 @@ impl SchemaType {
         push_opts(out, [("minItems", min_items.map(il)), ("maxItems", max_items.map(il)), ("uniqueItems", unique_items.then_some(V::Bool(true)))]);
       }
       Self::Object { fields, additional, min_properties, max_properties, dependent_required: dr } => {
-        let cap = fields.len().min(em.remaining);
+        let cap = fields.len().min(em.0);
         let (mut req, mut es) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
         for (n, f) in fields {
-          if em.remaining == 0 {
+          if em.0 == 0 {
             break;
           }
           _ = f.required.then(|| req.push(V::String(n.clone())));
@@ -521,45 +514,37 @@ impl SchemaType {
         push_opts(out, [("if", Some(em.node(a, depth + 1))), ("then", b.as_deref().map(|s| em.node(s, depth + 1))), ("else", c.as_deref().map(|s| em.node(s, depth + 1)))])
       }
       Self::Ref(name) => {
-        let r = em.defs.as_ref().and_then(|(_, _, sc)| sc.get(name.as_str())).map_or(name.as_str(), String::as_str);
+        let r = em.1.as_ref().and_then(|(_, _, sc)| sc.get(name.as_str())).map_or(name.as_str(), String::as_str);
         out.push(("$ref".into(), V::String(if r.contains(['~', '/']) { format!("#/$defs/{}", r.replace('~', "~0").replace('/', "~1")) } else { ["#/$defs/", r].concat() })));
       }
       Self::Defs { defs, root } if depth + 1 < MAX_SCHEMA_DEPTH => {
         let mut undo = Vec::new();
-        if !defs.is_empty() && em.remaining > 0 {
-          let (mut bound, (_, used, scope)) = (Vec::new(), em.defs.get_or_insert_with(Default::default));
-          for (name, ds) in defs.iter().take(em.remaining) {
+        if !defs.is_empty() && em.0 > 0 {
+          let (mut bound, (_, used, scope)) = (Vec::new(), em.1.get_or_insert_with(Default::default));
+          for (name, ds) in defs.iter().take(em.0) {
             let key = if used.insert(name.clone()) { name.clone() } else { (1usize..).map(|n| format!("{name}__{n}")).find(|c| used.insert(c.clone())).unwrap_or_default() };
             undo.push((name.as_str(), scope.insert(name.as_str(), key.clone())));
             bound.push((key, ds));
           }
-          bound.into_iter().for_each(|(k, ds)| {
-            _ = (em.remaining > 0).then(|| {
-              let v = em.node(ds, depth + 1);
-              _ = em.defs.as_mut().map(|(e, _, _)| e.push((k, v)));
-            })
-          });
+          bound.into_iter().for_each(|(k, ds)| _ = (em.0 > 0).then(|| (em.node(ds, depth + 1), k)).map(|(v, k)| _ = em.1.as_mut().map(|(e, _, _)| e.push((k, v)))));
         }
         root.write_json_schema(depth + 1, em, out);
-        _ = em.defs.as_mut().map(|(_, _, sc)| undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { sc.insert(k, p) } else { sc.remove(k) }));
+        _ = em.1.as_mut().map(|(_, _, sc)| undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { sc.insert(k, p) } else { sc.remove(k) }));
       }
-      Self::Boolean | Self::Defs { .. } => {}
+      Self::Boolean | Self::String { .. } | Self::Defs { .. } => {}
     }
   }
 }
-
 type DefsState<'a> = (Vec<(String, ConfigValue)>, HashSet<String>, HashMap<&'a str, String>);
-struct JsonSchemaEmitter<'a> {
-  remaining: usize,
-  defs: Option<DefsState<'a>>,
-}
+struct JsonSchemaEmitter<'a>(usize, Option<DefsState<'a>>);
 impl<'a> JsonSchemaEmitter<'a> {
+  #[inline(always)]
   fn node(&mut self, s: &'a SchemaType, depth: usize) -> ConfigValue {
     s.build_node(depth, self, None, None)
   }
   fn build_seq(&mut self, items: &'a [SchemaType], depth: usize) -> ConfigValue {
-    let mut out = Vec::with_capacity(items.len().min(self.remaining));
-    _ = items.iter().try_for_each(|it| (self.remaining > 0).then(|| out.push(self.node(it, depth))));
+    let mut out = Vec::with_capacity(items.len().min(self.0));
+    _ = items.iter().try_for_each(|it| (self.0 > 0).then(|| out.push(self.node(it, depth))));
     ConfigValue::Array(out)
   }
 }

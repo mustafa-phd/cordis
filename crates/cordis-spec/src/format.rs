@@ -12,17 +12,14 @@ pub(super) fn check_format(format: StringFormat, s: &str) -> bool {
     }),
     StringFormat::Uri => b.iter().position(|&c| c == b':').is_some_and(|col| {
       let (sch, rest) = (&b[..col], &b[col + 1..]);
-      !sch.is_empty()
-        && !rest.is_empty()
-        && sch[0].is_ascii_alphabetic()
-        && sch[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-        && rest.iter().enumerate().all(|(i, &c)| {
-          if c == b'%' {
-            rest.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && rest.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
-          } else {
-            c.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&c)
-          }
-        })
+      let ok_c = |(i, &c): (usize, &u8)| {
+        if c == b'%' {
+          rest.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && rest.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        } else {
+          c.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&c)
+        }
+      };
+      !sch.is_empty() && !rest.is_empty() && sch[0].is_ascii_alphabetic() && sch[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')) && rest.iter().enumerate().all(ok_c)
     }),
     StringFormat::Uuid => b.len() == 36 && b.iter().enumerate().all(|(i, &c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }),
     StringFormat::DateTime => {
