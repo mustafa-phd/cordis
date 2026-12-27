@@ -5273,4 +5273,222 @@ mod native {
     assert_eq!(timer.active_count(), 0);
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn manual_trigger_preserves_schedule_state_without_burst_storm() {
+    let (root, timer) = (Context::new(), TimerService);
+    for overlap in [OverlapPolicy::AllowAll, OverlapPolicy::CancelOther] {
+      // Interval job under MisfirePolicy::Burst
+      {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(i64, bool)>();
+        let h = timer
+          .schedule_in_with_context(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(overlap).with_misfire(MisfirePolicy::Burst), move |jctx: JobContext| {
+            let tx = tx.clone();
+            async move {
+              let _ = tx.send((jctx.scheduled_fire_time_ms(), jctx.is_manual_trigger()));
+            }
+          })
+          .unwrap();
+        for _ in 0..3 {
+          adv(100).await;
+          let (_, manual) = recv_tick(&mut rx, "interval pre-trigger tick").await;
+          assert!(!manual);
+        }
+        yield_until(|| !h.is_running(), "interval settle before trigger").await;
+        let before_next = h.next_run().expect("interval next_run");
+        adv_y(40).await;
+        assert!(h.trigger());
+        let (_, manual) = recv_tick(&mut rx, "interval manual trigger").await;
+        assert!(manual);
+        yield_until(|| !h.is_running(), "interval manual trigger finish").await;
+        assert!(rx.try_recv().is_err(), "manual trigger must not cause burst storm");
+        let (expected_next, wait_ms) = if overlap == OverlapPolicy::AllowAll { (before_next, 60) } else { (before_next + 40, 100) };
+        assert_eq!(h.next_run(), Some(expected_next), "next_run must not revert after manual trigger");
+        adv_y(wait_ms - 1).await;
+        assert!(rx.try_recv().is_err(), "interval must not fire before next scheduled tick");
+        adv(1).await;
+        let (sched_ms, manual) = recv_tick(&mut rx, "interval post-trigger scheduled tick").await;
+        assert!(!manual);
+        assert_eq!(sched_ms, expected_next, "scheduled_fire_time_ms must not revert after manual trigger");
+        yield_until(|| !h.is_running(), "interval post-trigger settle").await;
+        assert!(rx.try_recv().is_err(), "no catch-up burst after scheduled tick");
+        h.cancel();
+      }
+      // Cron job under MisfirePolicy::Burst
+      {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(i64, bool)>();
+        let h = timer
+          .schedule_in_with_context(&root, TimerSchedule::Cron(cron("* * * * * *")), opts().with_overlap(overlap).with_misfire(MisfirePolicy::Burst), move |jctx: JobContext| {
+            let tx = tx.clone();
+            async move {
+              let _ = tx.send((jctx.scheduled_fire_time_ms(), jctx.is_manual_trigger()));
+            }
+          })
+          .unwrap();
+        let first = h.next_run().expect("cron first next_run");
+        let delta = first.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
+        adv(delta).await;
+        let (sched_ms, manual) = recv_tick(&mut rx, "cron tick 1").await;
+        assert!(!manual);
+        assert_eq!(sched_ms, first);
+        for step in 1..=2 {
+          adv(1000).await;
+          let (sched_ms, manual) = recv_tick(&mut rx, "cron pre-trigger tick").await;
+          assert!(!manual);
+          assert_eq!(sched_ms, first + step * 1000);
+        }
+        yield_until(|| !h.is_running(), "cron settle before trigger").await;
+        let expected_next = h.next_run().expect("cron expected next_run");
+        assert_eq!(expected_next, first + 3000);
+        adv_y(400).await;
+        assert!(h.trigger());
+        let (_, manual) = recv_tick(&mut rx, "cron manual trigger").await;
+        assert!(manual);
+        yield_until(|| !h.is_running(), "cron manual trigger finish").await;
+        assert!(rx.try_recv().is_err(), "cron manual trigger must not cause burst storm");
+        adv_y(599).await;
+        assert!(rx.try_recv().is_err(), "cron must not fire before next boundary");
+        adv(1).await;
+        let (sched_ms, manual) = recv_tick(&mut rx, "cron post-trigger scheduled tick").await;
+        assert!(!manual);
+        assert_eq!(sched_ms, expected_next, "cron scheduled_fire_time_ms must not revert after manual trigger");
+        yield_until(|| !h.is_running(), "cron post-trigger settle").await;
+        assert!(rx.try_recv().is_err(), "cron must not emit catch-up burst after manual trigger");
+        h.cancel();
+      }
+    }
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn reschedule_and_trigger_combined_updates_schedule_and_runs_trigger() {
+    let (root, timer) = (Context::new(), TimerService);
+    for overlap in [OverlapPolicy::AllowAll, OverlapPolicy::CancelOther] {
+      // Interval: reschedule + trigger before repeat_loop wakes
+      {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(i64, bool)>();
+        let h = timer
+          .schedule_in_with_context(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(overlap).with_misfire(MisfirePolicy::Burst), move |jctx: JobContext| {
+            let tx = tx.clone();
+            async move {
+              let _ = tx.send((jctx.scheduled_fire_time_ms(), jctx.is_manual_trigger()));
+            }
+          })
+          .unwrap();
+        for _ in 0..3 {
+          adv(100).await;
+          let (_, manual) = recv_tick(&mut rx, "interval pre-reschedule tick").await;
+          assert!(!manual);
+        }
+        yield_until(|| !h.is_running(), "interval settle before reschedule+trigger").await;
+        adv_y(30).await;
+        h.reschedule(TimerSchedule::Every(ms(250))).unwrap();
+        let expected_next = h.next_run().expect("rescheduled interval next_run");
+        assert!(h.trigger());
+        let (_, manual) = recv_tick(&mut rx, "interval combined manual trigger").await;
+        assert!(manual);
+        yield_until(|| !h.is_running(), "interval combined trigger finish").await;
+        assert!(rx.try_recv().is_err());
+        adv_y(249).await;
+        assert!(rx.try_recv().is_err(), "new 250ms period must be active");
+        adv(1).await;
+        let (sched_ms, manual) = recv_tick(&mut rx, "interval rescheduled tick").await;
+        assert!(!manual);
+        assert_eq!(sched_ms, expected_next);
+        yield_until(|| !h.is_running(), "interval rescheduled settle").await;
+        assert!(rx.try_recv().is_err());
+        h.cancel();
+      }
+      // Cron: reschedule + trigger before repeat_loop wakes
+      {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(i64, bool)>();
+        let h = timer
+          .schedule_in_with_context(&root, TimerSchedule::Cron(cron("* * * * * *")), opts().with_overlap(overlap).with_misfire(MisfirePolicy::Burst), move |jctx: JobContext| {
+            let tx = tx.clone();
+            async move {
+              let _ = tx.send((jctx.scheduled_fire_time_ms(), jctx.is_manual_trigger()));
+            }
+          })
+          .unwrap();
+        let first = h.next_run().expect("cron initial next_run");
+        let delta = first.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
+        adv(delta).await;
+        let (_, manual) = recv_tick(&mut rx, "cron pre-reschedule tick 1").await;
+        assert!(!manual);
+        adv(1000).await;
+        let (_, manual) = recv_tick(&mut rx, "cron pre-reschedule tick 2").await;
+        assert!(!manual);
+        yield_until(|| !h.is_running(), "cron settle before reschedule+trigger").await;
+        adv_y(200).await;
+        h.reschedule(TimerSchedule::Cron(cron("*/2 * * * * *"))).unwrap();
+        let expected_next = h.next_run().expect("rescheduled cron next_run");
+        assert!(h.trigger());
+        let (_, manual) = recv_tick(&mut rx, "cron combined manual trigger").await;
+        assert!(manual);
+        yield_until(|| !h.is_running(), "cron combined trigger finish").await;
+        assert!(rx.try_recv().is_err());
+        let wait_ms = expected_next.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
+        if wait_ms > 1 {
+          adv_y(wait_ms - 1).await;
+          assert!(rx.try_recv().is_err(), "rescheduled cron must not fire early");
+        }
+        adv(1).await;
+        let (sched_ms, manual) = recv_tick(&mut rx, "cron rescheduled tick").await;
+        assert!(!manual);
+        assert_eq!(sched_ms, expected_next);
+        yield_until(|| !h.is_running(), "cron rescheduled settle").await;
+        assert!(rx.try_recv().is_err());
+        h.cancel();
+      }
+    }
+    // CancelOther with active in-flight run: pure trigger preserves schedule, reschedule + trigger adopts new schedule
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<(i64, bool)>();
+      let gate = Arc::new(tokio::sync::Notify::new());
+      let gate_c = Arc::clone(&gate);
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(OverlapPolicy::CancelOther).with_misfire(MisfirePolicy::Burst), move |jctx: JobContext| {
+          let tx = tx.clone();
+          let gate = Arc::clone(&gate_c);
+          async move {
+            let _ = tx.send((jctx.scheduled_fire_time_ms(), jctx.is_manual_trigger()));
+            gate.notified().await;
+          }
+        })
+        .unwrap();
+      adv(100).await;
+      let (first_sched, manual) = recv_tick(&mut rx, "cancel_other active run 1").await;
+      assert!(!manual);
+      let expected_second = h.next_run().expect("cancel_other second next_run");
+      assert_eq!(expected_second, first_sched + 100);
+      adv_y(20).await;
+      assert!(h.trigger());
+      let (_, manual) = recv_tick(&mut rx, "cancel_other pure manual trigger").await;
+      assert!(manual);
+      assert!(rx.try_recv().is_err());
+      adv_y(79).await;
+      assert!(rx.try_recv().is_err());
+      adv(1).await;
+      let (second_sched, manual) = recv_tick(&mut rx, "cancel_other scheduled run 2").await;
+      assert!(!manual);
+      assert_eq!(second_sched, expected_second);
+      assert!(rx.try_recv().is_err());
+      adv_y(20).await;
+      h.reschedule(TimerSchedule::Every(ms(250))).unwrap();
+      assert!(h.trigger());
+      let (_, manual) = recv_tick(&mut rx, "cancel_other reschedule+trigger run").await;
+      assert!(manual);
+      assert!(rx.try_recv().is_err());
+      adv_y(249).await;
+      assert!(rx.try_recv().is_err(), "cancel_other rescheduled 250ms period must apply");
+      adv(1).await;
+      let (_, manual) = recv_tick(&mut rx, "cancel_other rescheduled tick").await;
+      assert!(!manual);
+      assert!(rx.try_recv().is_err());
+      h.cancel();
+    }
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
 }
