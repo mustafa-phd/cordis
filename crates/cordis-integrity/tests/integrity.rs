@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use cordis_integrity::PostcardError;
+#[cfg(feature = "c2sp")]
+use cordis_integrity::WitnessCosignature;
 use cordis_integrity::codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardCodec, PostcardDecodeError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_bounded,
   decode_postcard_with_limits, encode_hex_lower, encode_postcard, hex_nibble,
@@ -23,7 +25,7 @@ use cordis_integrity::{Blake3Hasher, blake3_hash};
 #[cfg(feature = "ledger")]
 use cordis_integrity::{DEFAULT_LEDGER_MAX_ENTRIES, IntegrityLedger, LedgerEntry, LedgerLimits, MerkleFrontier, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, verify_inclusion};
 #[cfg(all(feature = "ledger", feature = "pqc"))]
-use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, MerkleConsistencyProof, VerifyPolicy, WitnessCosignature, verify_consistency};
+use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, MerkleConsistencyProof, VerifyPolicy, verify_consistency};
 #[cfg(feature = "pqc")]
 use cordis_integrity::{
   KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, ML_KEM_768_SECRET_KEY_LEN,
