@@ -35,9 +35,20 @@ type InnerBytes = Bytes;
 fn payload_too_large() -> ServerError {
   ServerError::payload_too_large("Payload Too Large").with_code("PAYLOAD_TOO_LARGE")
 }
+#[inline]
 fn canonical_method(m: &str) -> Cow<'static, str> {
-  const STD: [&str; 9] = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE"];
-  STD.iter().copied().find(|&s| s == m).map_or_else(|| Cow::Owned(m.to_ascii_uppercase()), Cow::Borrowed)
+  match m {
+    "GET" => Cow::Borrowed("GET"),
+    "POST" => Cow::Borrowed("POST"),
+    "PUT" => Cow::Borrowed("PUT"),
+    "DELETE" => Cow::Borrowed("DELETE"),
+    "HEAD" => Cow::Borrowed("HEAD"),
+    "OPTIONS" => Cow::Borrowed("OPTIONS"),
+    "PATCH" => Cow::Borrowed("PATCH"),
+    "CONNECT" => Cow::Borrowed("CONNECT"),
+    "TRACE" => Cow::Borrowed("TRACE"),
+    _ => Cow::Owned(m.to_ascii_uppercase()),
+  }
 }
 fn into_bytes(b: InnerBytes) -> Bytes {
   #[cfg(not(target_arch = "wasm32"))]
@@ -47,6 +58,7 @@ fn into_bytes(b: InnerBytes) -> Bytes {
   #[cfg(target_arch = "wasm32")]
   b
 }
+#[inline]
 pub(crate) fn descriptor_full_pattern(desc: &RouteDescriptor) -> &str {
   let RoutePatternDescriptor::Pattern { full_pattern, .. } = &desc.pattern;
   full_pattern.as_str()
@@ -78,6 +90,7 @@ pub(crate) enum ParamVal {
 }
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl ParamVal {
+  #[inline]
   fn as_str<'a>(&'a self, path: &'a str) -> &'a str {
     match self {
       Self::Empty => "",
@@ -99,18 +112,21 @@ pub(crate) enum MatchedVals {
 }
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl MatchedVals {
+  #[inline]
   fn len(&self) -> usize {
     match self {
       Self::Slices { len, .. } => *len as usize,
       Self::General(g) => g.0.len(),
     }
   }
+  #[inline]
   fn get_val<'a>(&'a self, idx: usize, path: &'a str) -> Option<&'a str> {
     match self {
       Self::Slices { vals, len, .. } => (idx < *len as usize).then(|| &path[vals[idx].0 as usize..vals[idx].1 as usize]),
       Self::General(g) => g.0.get(idx).map(|v| v.as_str(path)),
     }
   }
+  #[inline]
   fn wildcard<'a>(&'a self, path: &'a str) -> Option<&'a str> {
     match self {
       Self::Slices { wildcard, .. } => (*wildcard != NO_WILDCARD).then(|| &path[wildcard.0 as usize..wildcard.1 as usize]),
@@ -126,9 +142,11 @@ pub(crate) struct MatchedParams {
 }
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl MatchedParams {
+  #[inline]
   fn named_len(&self) -> usize {
     self.vals.len().min(self.schema.names.len())
   }
+  #[inline]
   fn get<'a>(&'a self, key: &str, path: &'a str) -> Option<&'a str> {
     if self.schema.wildcard_name.as_deref() == Some(key)
       && let Some(w) = self.vals.wildcard(path)
@@ -241,13 +259,14 @@ pub struct Request {
 #[cfg(not(target_arch = "wasm32"))]
 const _: () = assert!(std::mem::size_of::<Request>() == 2 * std::mem::size_of::<usize>());
 macro_rules! verb_ctors {
-  ($($f:ident => $m:literal),* $(,)?) => { $(pub fn $f(u: impl Into<String>) -> Self { Self::build(Cow::Borrowed($m), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None) })* };
+  ($($f:ident => $m:literal),* $(,)?) => { $(#[inline] pub fn $f(u: impl Into<String>) -> Self { Self::build(Cow::Borrowed($m), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None) })* };
 }
 impl Request {
   verb_ctors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS");
   pub fn new(m: impl Into<String>, u: impl Into<String>, h: Headers, b: Option<Vec<u8>>, lim: BodyLimit) -> Self {
     Self::build(canonical_method(&m.into()), u.into(), h, b.filter(|x| !x.is_empty()).map_or(IncomingBody::Empty, |x| IncomingBody::Buffered(x.into())), lim, None)
   }
+  #[inline]
   fn new_inner(method: Cow<'static, str>, url: String, path_len: usize, headers: Headers, body: IncomingBody, limit: usize, remote_ip: Option<std::net::IpAddr>) -> RequestInner {
     RequestInner {
       method,
@@ -263,6 +282,7 @@ impl Request {
       matched_route: OnceLock::new(),
     }
   }
+  #[inline]
   fn apply_header(&mut self, k: &str, v: String, append: bool) {
     if !cordis_http::is_valid_http_token(k) {
       return;
@@ -283,6 +303,7 @@ impl Request {
       l.cookies = OnceLock::new();
     }
   }
+  #[inline]
   fn active_params(&self) -> Option<&MatchedParams> {
     #[cfg(not(target_arch = "wasm32"))]
     match self.step.as_deref()? {
@@ -346,6 +367,7 @@ impl Request {
   pub(crate) fn from_ntex(m: &str, url: String, h: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self {
     Self::build(canonical_method(m), url, h, body, lim, remote_ip)
   }
+  #[inline]
   fn build(method: Cow<'static, str>, url: String, headers: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self {
     const QMARK: u64 = u64::from_ne_bytes([b'?'; 8]);
     let path_len = http::find_byte_swar(url.as_bytes(), |w| http::has_zero_byte(w ^ QMARK), |b| b == b'?').unwrap_or(url.len());
@@ -409,6 +431,7 @@ impl Request {
       .parse::<T>()
       .map_err(|e| ServerError::bad_request(format!("invalid route parameter '{key}': {e}")).with_code("INVALID_PARAM"))
   }
+  #[inline]
   pub fn params_as<T: DeserializeOwned>(&self) -> Res<T> {
     T::deserialize(ParamsDeserializer { params: self.active_params(), path: self.path() }).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"))
   }
@@ -545,7 +568,9 @@ impl Request {
           fallback = true;
           break;
         }
-        saw_enc |= k.iter().any(|&b| b == b'%' || b == b'+');
+        if !saw_enc && k.iter().any(|&b| b == b'%' || b == b'+') {
+          saw_enc = true;
+        }
       }
       if !fallback && !saw_enc {
         return None;
@@ -681,24 +706,30 @@ impl Request {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Request {
+  #[inline]
   pub(crate) fn attach_app_state(&self, state: Arc<AppStateMap>) {
     let _ = self.lazy().app_state.set(state);
   }
+  #[inline]
   pub(crate) fn attach_named_routes(&self, routes: Arc<NamedRouteIndex>) {
     let _ = self.lazy().named_routes.set(routes);
   }
   pub fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
     self.inner.lazy.get().and_then(|l| l.named_routes.get()).map_or_else(|| Err(NamedRouteIndex::unknown_route_err(name)), |idx| idx.url_for(name, params))
   }
+  #[inline]
   pub(crate) fn set_matched_route(&self, route: &Arc<RouteDescriptor>) {
     let _ = self.inner.matched_route.get_or_init(|| Arc::clone(route));
   }
+  #[inline]
   pub(crate) fn with_params(&self, params: MatchedParams) -> Self {
     Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Params(params))) }
   }
+  #[inline]
   pub(crate) fn with_step(&self, params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>>) -> Self {
     Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Step { params, route })) }
   }
+  #[inline]
   pub(crate) fn swap_body_limit_raw(&self, lim: BodyLimit) -> Option<usize> {
     let (n, prev) = (lim.as_option().unwrap_or(0), self.inner.body_limit.load(Ordering::Acquire));
     (prev != n).then(|| {
@@ -706,15 +737,18 @@ impl Request {
       prev
     })
   }
+  #[inline]
   pub(crate) fn restore_body_limit_raw(&self, prev: usize) {
     self.inner.body_limit.store(prev, Ordering::Release)
   }
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 impl Request {
+  #[inline]
   pub(crate) fn attach_decompression(&self, cfg: &Arc<RequestDecompressionConfig>) {
     let _ = self.lazy().decompression.get_or_init(|| Arc::clone(cfg));
   }
+  #[inline]
   pub(crate) fn swap_request_decompression_raw(&self, enabled: Option<bool>) -> Option<u8> {
     let (v, prev) = (enabled.map_or(0, |b| 1 + u8::from(b)), self.inner.decompression_override.load(Ordering::Acquire));
     (prev != v).then(|| {
@@ -722,6 +756,7 @@ impl Request {
       prev
     })
   }
+  #[inline]
   pub(crate) fn restore_request_decompression_raw(&self, prev: u8) {
     self.inner.decompression_override.store(prev, Ordering::Release)
   }
@@ -775,7 +810,18 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
   type Error = de::value::Error;
   serde::forward_to_deserialize_any! { str string identifier }
   impl_param_de!(common);
-  impl_param_de!(parse: deserialize_bool => bool, visit_bool; deserialize_i8 => i8, visit_i8; deserialize_i16 => i16, visit_i16; deserialize_i32 => i32, visit_i32; deserialize_i64 => i64, visit_i64; deserialize_i128 => i128, visit_i128; deserialize_u8 => u8, visit_u8; deserialize_u16 => u16, visit_u16; deserialize_u32 => u32, visit_u32; deserialize_u64 => u64, visit_u64; deserialize_u128 => u128, visit_u128; deserialize_f32 => f32, visit_f32; deserialize_f64 => f64, visit_f64);
+  impl_param_de!(parse: deserialize_bool => bool, visit_bool; deserialize_i8 => i8, visit_i8; deserialize_i16 => i16, visit_i16; deserialize_i32 => i32, visit_i32; deserialize_i64 => i64, visit_i64; deserialize_i128 => i128, visit_i128; deserialize_u8 => u8, visit_u8; deserialize_u16 => u16, visit_u16; deserialize_u32 => u32, visit_u32; deserialize_u128 => u128, visit_u128; deserialize_f32 => f32, visit_f32; deserialize_f64 => f64, visit_f64);
+  #[inline]
+  fn deserialize_u64<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    let b = self.0.as_bytes();
+    if !b.is_empty()
+      && b.len() <= 19
+      && let Some(acc) = b.iter().try_fold(0u64, |a, &c| (c.wrapping_sub(b'0') <= 9).then(|| a * 10 + u64::from(c - b'0')))
+    {
+      return v.visit_u64(acc);
+    }
+    v.visit_u64(self.0.parse::<u64>().map_err(|e| param_err(format!("invalid route parameter '{}': {e}", self.0)))?)
+  }
   impl_param_de!(unsupported: deserialize_seq() => "unsupported sequence inside single route parameter"; deserialize_tuple(_len: usize) => "unsupported tuple inside single route parameter"; deserialize_tuple_struct(_name: &'static str, _len: usize) => "unsupported tuple struct inside single route parameter"; deserialize_map() => "unsupported map inside single route parameter"; deserialize_struct(_name: &'static str, _fields: &'static [&'static str]) => "unsupported struct inside single route parameter");
   fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
     v.visit_borrowed_str(self.0)

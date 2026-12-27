@@ -38,16 +38,20 @@ macro_rules! impl_rate_limit_lookup {
   ($($for_ty:ty => $owned:ty, $key:ty: |$s:ident| $as_ref:expr, $into_owned:expr);* $(;)?) => {
     $(impl RateLimitLookup<$owned> for $for_ty {
       type Key = $key;
+      #[inline]
       fn as_lookup(&$s) -> &Self::Key { $as_ref }
+      #[inline]
       fn into_owned_key($s) -> $owned { $into_owned }
     })*
   };
 }
 impl<K: Eq + Hash> RateLimitLookup<Option<K>> for Option<K> {
   type Key = Option<K>;
+  #[inline]
   fn as_lookup(&self) -> &Self::Key {
     self
   }
+  #[inline]
   fn into_owned_key(self) -> Option<K> {
     self
   }
@@ -100,6 +104,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
   fn new(cap: usize) -> Self {
     Self { cap: cap.min((u32::MAX - 1) as usize), len: 0, table: Vec::new(), slots: Vec::new(), free_head: NONE, lists: [(NONE, NONE); 3], head_exp: None }
   }
+  #[inline]
   fn entry_mut(&mut self, idx: u32) -> Option<&mut Entry<K>> {
     if let Slot::Occupied(e) = self.slots.get_mut(idx as usize)? { Some(e) } else { None }
   }
@@ -135,6 +140,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     }
     RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
   }
+  #[inline]
   fn table_find<Q: Eq + ?Sized>(&self, hash: u64, key: &Q) -> Option<u32>
   where
     K: Borrow<Q>,
@@ -200,6 +206,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       self.lists[list_idx].1 = prev;
     }
   }
+  #[inline]
   fn pop_expired(&mut self, now: Instant, limit: usize) -> usize {
     if self.head_exp.is_none_or(|e| now < e) {
       return 0;
@@ -220,6 +227,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     }
     popped
   }
+  #[inline]
   fn check<L: RateLimitLookup<K>>(&mut self, hash: u64, lookup: L, now: Instant, max: u64, win: Duration) -> RateLimitResult
   where
     K: Borrow<L::Key>,
@@ -227,8 +235,6 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     if self.head_exp.is_some_and(|e| now >= e) {
       self.pop_expired(now, MAX_EXPIRED_POPS_PER_CHECK);
     }
-    let (exp, cnt) = (now + win, u64::from(max > 0));
-    let throttled = cnt >= max;
     if let Some(idx) = self.table_find(hash, lookup.as_lookup())
       && let Some(Slot::Occupied(e)) = self.slots.get_mut(idx as usize)
     {
@@ -244,12 +250,16 @@ impl<K: Eq + Hash + Clone> Shard<K> {
         }
         return res;
       }
+      let (exp, cnt) = (now + win, u64::from(max > 0));
+      let throttled = cnt >= max;
       self.unlink_both(idx);
       if let Some(Slot::Occupied(e)) = self.slots.get_mut(idx as usize) {
         (e.count, e.exp, e.throttled) = (cnt, exp, throttled);
       }
       return self.finalize_window(idx, now, max, exp, throttled);
     }
+    let (exp, cnt) = (now + win, u64::from(max > 0));
+    let throttled = cnt >= max;
     let entry = Entry { hash, count: cnt, exp, throttled, links: [(NONE, NONE); 2], key: lookup.into_owned_key() };
     if self.len >= self.cap && self.pop_expired(now, 1) == 0 {
       let victim = if self.lists[LIST_ACTIVE].0 != NONE { self.lists[LIST_ACTIVE].0 } else { self.lists[LIST_THROTTLED].0 };
@@ -347,6 +357,7 @@ impl<K: Eq + Hash + Clone> RateLimitStore<K> {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
 fn u64_header_value(n: u64) -> ntex::http::header::HeaderValue {
   use ntex::http::header::HeaderValue;
   macro_rules! small_hv { ($($v:literal),* $(,)?) => { [$(HeaderValue::from_static(stringify!($v))),*] }; }

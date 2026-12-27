@@ -5,13 +5,16 @@ pub mod cookie;
 pub mod sse;
 use crate::Headers;
 
+#[inline]
 pub(crate) fn has_zero_byte(v: u64) -> u64 {
   v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
 }
+#[inline]
 pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 {
   let (chunks, rem) = bytes.as_chunks::<4>();
   chunks.iter().fold(0u8, |a, c| a | lut[c[0] as usize] | lut[c[1] as usize] | lut[c[2] as usize] | lut[c[3] as usize]) | rem.iter().fold(0u8, |a, &b| a | lut[b as usize])
 }
+#[inline]
 pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> Option<usize> {
   let (chunks, rem) = bytes.as_chunks::<8>();
   for (ci, chunk) in chunks.iter().enumerate() {
@@ -21,6 +24,7 @@ pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_h
   }
   rem.iter().position(|&c| byte_hit(c)).map(|j| chunks.len() * 8 + j)
 }
+#[inline]
 pub(crate) fn trim_http_ows(s: &str) -> &str {
   let b = s.as_bytes();
   if b.first().is_some_and(|&c| !matches!(c, b' ' | b'\t')) && b.last().is_some_and(|&c| !matches!(c, b' ' | b'\t')) {
@@ -35,6 +39,7 @@ pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
 pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::HeaderValue> {
   ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok()
 }

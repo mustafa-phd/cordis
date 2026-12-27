@@ -1,8 +1,23 @@
-use super::trim_http_ows;
+use super::{scan_lut_or, trim_http_ows};
 use std::borrow::Cow;
 
 const MAX_ACCEPT_RANGES: usize = 64;
 const MAX_MEDIA_PARAMS: usize = 16;
+const TCHAR_WC_LUT: [u8; 256] = {
+  let (mut t, mut i) = ([2u8; 256], 0usize);
+  while i < 256 {
+    let b = i as u8;
+    t[i] = if b == b'*' {
+      1
+    } else if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') {
+      0
+    } else {
+      2
+    };
+    i += 1;
+  }
+  t
+};
 type MediaParam<'a> = (Cow<'a, str>, Cow<'a, str>);
 struct MediaRange<'a> {
   ty: &'a str,
@@ -10,10 +25,15 @@ struct MediaRange<'a> {
   params: Option<Box<[MediaParam<'a>]>>,
   q: u16,
 }
+#[inline]
+fn validate_token_and_wc(s: &str) -> Option<bool> {
+  (!s.is_empty()).then(|| scan_lut_or(s.as_bytes(), &TCHAR_WC_LUT)).and_then(|acc| ((acc & 2) == 0).then_some((acc & 1) != 0))
+}
+#[inline]
 fn parse_type_subtype(s: &str, allow_wc: bool) -> Option<(&str, &str)> {
   let (ty, sub) = s.split_once('/')?;
-  let ok = |t: &str| !t.is_empty() && !t.as_bytes().contains(&b'*') && cordis_http::is_valid_http_token(t);
-  ((allow_wc && ty == "*" && sub == "*") || (ok(ty) && ((allow_wc && sub == "*") || ok(sub)))).then_some((ty, sub))
+  let (ty_wc, sub_wc) = (validate_token_and_wc(ty)?, validate_token_and_wc(sub)?);
+  (!(ty_wc || sub_wc) || (allow_wc && (!ty_wc || (ty == "*" && sub == "*")) && (!sub_wc || sub == "*"))).then_some((ty, sub))
 }
 #[inline(always)]
 fn media_specificity(r_ty: &str, r_sub: &str, c_ty: &str, c_sub: &str) -> Option<u8> {
@@ -27,6 +47,7 @@ fn media_specificity(r_ty: &str, r_sub: &str, c_ty: &str, c_sub: &str) -> Option
     r_sub.eq_ignore_ascii_case(c_sub).then_some(2)
   }
 }
+#[inline]
 fn parse_qvalue(s: &str) -> Option<u16> {
   let d = |b: u8| b.is_ascii_digit().then(|| (b - b'0') as u16);
   match s.as_bytes() {
@@ -65,6 +86,7 @@ fn split_unquoted(s: &str, delim: u8) -> impl Iterator<Item = &str> {
     Some(&s[start..])
   })
 }
+#[inline]
 fn try_parse_simple_range(item: &str) -> Option<Option<(&str, &str, u16)>> {
   let Some((head, rest)) = item.split_once(';') else { return Some(parse_type_subtype(trim_http_ows(item), true).map(|(ty, sub)| (ty, sub, 1000))) };
   let (pk, pv) = (!rest.as_bytes().contains(&b';')).then(|| trim_http_ows(rest).split_once('=')).flatten()?;
@@ -243,6 +265,7 @@ pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) ->
   negotiate_media_type_full(trimmed, first, offered)
 }
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "compression", feature = "static-files")))]
+#[inline]
 fn parse_encoding_q(r: &str) -> Option<u16> {
   if r.is_empty() {
     Some(1000)
@@ -262,6 +285,7 @@ fn encoding_token_index(k: &str) -> Option<usize> {
   }
 }
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "compression", feature = "static-files")))]
+#[inline]
 fn score_known_encodings(header: &str) -> ([Option<u16>; 4], u16) {
   let (mut scores, mut wc) = ([None::<u16>; 4], 0u16);
   for item in header.split(',') {

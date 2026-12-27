@@ -97,11 +97,13 @@ impl_extract! {
   impl[T: FromRequestParts] Result<T, ServerError> => |req| Ok(T::from_request_parts(req));
 }
 impl<T: FromRequestParts + Send> FromRequest for T {
+  #[inline]
   fn from_request(req: Request) -> impl Future<Output = Res<Self>> + Send {
     std::future::ready(T::from_request_parts(&req))
   }
 }
 impl FromRequest for Request {
+  #[inline]
   fn from_request(req: Request) -> impl Future<Output = Res<Self>> + Send {
     std::future::ready(Ok(req))
   }

@@ -19,6 +19,7 @@ const M_TRACE: u16 = 1 << 7;
 const M_CONNECT: u16 = 1 << 8;
 const M_ALL: u16 = 1 << 9;
 const M_CUSTOM: u16 = 1 << 10;
+#[inline]
 fn skip_slashes(s: &str, mut i: usize) -> usize {
   let b = s.as_bytes();
   while i < b.len() && b[i] == b'/' {
@@ -26,10 +27,12 @@ fn skip_slashes(s: &str, mut i: usize) -> usize {
   }
   i
 }
+#[inline]
 fn trim_path_slashes(path: &str) -> &str {
   let b = path.as_bytes();
   if !b.is_empty() && b[0] == b'/' && b[b.len() - 1] > b' ' && b[b.len() - 1] != b'/' { &path[skip_slashes(path, 1)..] } else { path.trim().trim_matches('/') }
 }
+#[inline]
 fn next_seg(s: &str) -> Option<(&str, &str)> {
   let start = skip_slashes(s, 0);
   (start < s.len()).then(|| {
@@ -57,6 +60,7 @@ fn decode_wildcard(remaining: &str) -> Cow<'_, str> {
     }
   }
 }
+#[inline]
 fn method_bit(m: &str) -> u16 {
   match m {
     "GET" | "get" => M_GET,
@@ -72,12 +76,14 @@ fn method_bit(m: &str) -> u16 {
     _ => M_CUSTOM,
   }
 }
+#[inline]
 fn request_match_mask(m: &str) -> u16 {
   match method_bit(m) {
     M_HEAD => M_HEAD | M_GET | M_ALL,
     b => b | M_ALL,
   }
 }
+#[inline]
 fn method_matches(em: u16, entry_m: &str, rm: u16, req_m: &str) -> bool {
   (em & rm) != 0 && (em != M_CUSTOM || entry_m.eq_ignore_ascii_case(req_m))
 }
@@ -97,6 +103,7 @@ fn format_allow_header_from_mask(mut mask: u16) -> Cow<'static, str> {
   }
   Cow::Owned(ALLOW.iter().filter(|(_, b)| (mask & *b) != 0).map(|(n, _)| *n).collect::<Vec<_>>().join(", "))
 }
+#[inline]
 fn sub_range(full_path: &str, sub: &str) -> Option<(u32, u32)> {
   let (base, ptr) = (full_path.as_ptr() as usize, sub.as_ptr() as usize);
   let end = ptr.saturating_add(sub.len());
@@ -125,6 +132,7 @@ pub(crate) fn prefix_from_path(raw: impl AsRef<str>) -> String {
   let rp = RoutePath::new(raw);
   if rp.as_str() == "/" { String::new() } else { rp.0 }
 }
+#[inline]
 fn build_route_params<'a>(full_path: &'a str, schema: Option<&Arc<ParamSchema>>, vals: &[&'a str], wc: Option<Cow<'a, str>>) -> Option<MatchedParams> {
   let schema = schema?;
   let count = schema.names.len().min(vals.len());
@@ -188,6 +196,7 @@ impl InlineMatcher {
   fn new(prefix: Box<str>, seps: Box<[Box<str>]>, suffix: Box<str>) -> Self {
     Self { min_len: prefix.len() + suffix.len() + seps.iter().map(|s| s.len()).sum::<usize>() + seps.len() + 1, prefix, seps, suffix }
   }
+  #[inline]
   fn match_seg<'a>(&self, seg: &'a str, cap: &mut ParamCap<'a>) -> bool {
     let Some(mut rest) = (seg.len() >= self.min_len).then(|| seg.strip_prefix(self.prefix.as_ref()).and_then(|r| r.strip_suffix(self.suffix.as_ref()))).flatten() else { return false };
     let saved = cap.len();
@@ -471,18 +480,23 @@ struct ParamCap<'a> {
   heap: Vec<&'a str>,
 }
 impl<'a> ParamCap<'a> {
+  #[inline]
   fn new() -> Self {
     Self { buf: [""; 8], len: 0, heap: Vec::new() }
   }
+  #[inline]
   fn len(&self) -> usize {
     if self.heap.is_empty() { self.len } else { self.heap.len() }
   }
+  #[inline]
   fn truncate(&mut self, n: usize) {
     if self.heap.is_empty() { self.len = self.len.min(n) } else { self.heap.truncate(n) }
   }
+  #[inline]
   fn as_slice(&self) -> &[&'a str] {
     if self.heap.is_empty() { &self.buf[..self.len] } else { &self.heap }
   }
+  #[inline]
   fn push(&mut self, seg: &'a str) {
     if self.heap.is_empty() && self.len < self.buf.len() {
       self.buf[self.len] = seg;
@@ -778,6 +792,7 @@ struct HitAcc<'s, E> {
   multi: Vec<MatchedEntry<'s, E>>,
 }
 impl<'s, E> HitAcc<'s, E> {
+  #[inline]
   fn push(&mut self, id: u64, e: &'s E, p: Option<MatchedParams>) {
     if !self.multi.is_empty() {
       self.multi.push((id, e, p.map(Arc::new)));
@@ -791,6 +806,7 @@ impl<'s, E> HitAcc<'s, E> {
       self.first = Some((id, e, p));
     }
   }
+  #[inline]
   fn into_lookup(mut self, sort_dedup: bool) -> Option<RouteLookup<'s, E>> {
     if self.multi.is_empty() {
       return self.first.map(|(_, e, p)| RouteLookup::Single(e, p));
@@ -834,6 +850,7 @@ impl<E> CompiledRouteTable<E> {
     }
     format_allow_header_from_mask(mask)
   }
+  #[inline]
   fn lookup_exact<'s>(&'s self, path: &str) -> Option<&'s CompiledExactEntry<E>> {
     if self.exact_len_mask == 0 {
       return None;
@@ -912,6 +929,7 @@ impl<E> CompiledRouteTable<E> {
     }
     list
   }
+  #[inline]
   pub(crate) fn lookup<'s>(&'s self, method: &str, path: &str, has_route_check: bool) -> RouteLookup<'s, E> {
     let (req_mask, exact_hit) = (request_match_mask(method), self.lookup_exact(path));
     if let Some(ex) = exact_hit

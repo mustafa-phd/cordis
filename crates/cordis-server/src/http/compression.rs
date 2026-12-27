@@ -15,13 +15,17 @@ pub fn select_compression(cfg: &CompressionConfig, status: u16, ae: Option<&str>
   }
   let ok = match cfg.mime_types.as_ref() {
     Some(r) => r.iter().any(|x| x == "*" || x == "*/*" || m.eq_ignore_ascii_case(x)),
-    None => {
-      (b.len() >= 5 && (b[..5].eq_ignore_ascii_case(b"text/") || b[b.len() - 5..].eq_ignore_ascii_case(b"+json")))
-        || (b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b"+xml"))
-        || ((b[0] | 0x20) == b'a'
-          && matches!(b.len(), 15 | 16 | 22)
-          && [b"application/json".as_slice(), b"application/wasm", b"application/xml", b"application/javascript"].iter().any(|k| b.eq_ignore_ascii_case(k)))
-    }
+    None => match b[0] | 0x20 {
+      b't' => b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"text/"),
+      b'a' => {
+        (b.len() == 16 && (b.eq_ignore_ascii_case(b"application/json") || b.eq_ignore_ascii_case(b"application/wasm")))
+          || (b.len() == 15 && b.eq_ignore_ascii_case(b"application/xml"))
+          || (b.len() == 22 && b.eq_ignore_ascii_case(b"application/javascript"))
+          || (b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b"+json"))
+          || (b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b"+xml"))
+      }
+      _ => (b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b"+json")) || (b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b"+xml")),
+    },
   };
   if !ok
     || (h.contains_ntex(&ntex::http::header::CONTENT_ENCODING) && h.get_all_iter("content-encoding").any(|s| !super::trim_http_ows(s).is_empty()))

@@ -44,23 +44,27 @@ pub fn typed_handler<H: Handler<T>, T>(h: H) -> HttpMiddleware {
 pub fn async_middleware<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(f: F) -> HttpMiddleware {
   Arc::new(move |req, res, next| Box::pin(f(req, res, next)))
 }
-pub(super) struct MwChain<C> {
-  pub(super) middlewares: Arc<[HttpMiddleware]>,
+pub(super) struct MwInner<C> {
   pub(super) req: Request,
   pub(super) res: Response,
   pub(super) extra: C,
-  finish: fn(Arc<Self>) -> RouteOut,
 }
-pub(super) fn run_mw_chain<C: Send + Sync + 'static>(middlewares: Arc<[HttpMiddleware]>, req: Request, res: Response, extra: C, finish: fn(Arc<MwChain<C>>) -> RouteOut) -> RouteOut {
-  fn step<C: Send + Sync + 'static>(ctx: Arc<MwChain<C>>, idx: usize) -> RouteOut {
-    if let Some(mw) = ctx.middlewares.get(idx) {
+#[inline]
+pub(super) fn run_mw_chain<C: Send + Sync + 'static, G: Fn(&C) -> &[HttpMiddleware] + Copy + Send + Sync + 'static, F: Fn(Arc<MwInner<C>>) -> RouteOut + Copy + Send + Sync + 'static>(
+  req: Request, res: Response, extra: C, get_mws: G, finish: F,
+) -> RouteOut {
+  #[inline]
+  fn step<C: Send + Sync + 'static, G: Fn(&C) -> &[HttpMiddleware] + Copy + Send + Sync + 'static, F: Fn(Arc<MwInner<C>>) -> RouteOut + Copy + Send + Sync + 'static>(
+    ctx: Arc<MwInner<C>>, idx: usize, get_mws: G, finish: F,
+  ) -> RouteOut {
+    if let Some(mw) = get_mws(&ctx.extra).get(idx) {
       let next_ctx = Arc::clone(&ctx);
-      mw(ctx.req.clone(), ctx.res.clone(), Arc::new(move || step(Arc::clone(&next_ctx), idx + 1)))
+      mw(ctx.req.clone(), ctx.res.clone(), Arc::new(move || step(Arc::clone(&next_ctx), idx + 1, get_mws, finish)))
     } else {
-      (ctx.finish)(ctx)
+      finish(ctx)
     }
   }
-  step(Arc::new(MwChain { middlewares, req, res, extra, finish }), 0)
+  step(Arc::new(MwInner { req, res, extra }), 0, get_mws, finish)
 }
 #[derive(Clone)]
 struct PrefixTable<T> {
@@ -663,7 +667,7 @@ fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
   if hooks.pre_handlers.is_empty() && hooks.middlewares.is_empty() && hooks.on_send.is_empty() {
     return cb;
   }
-  let chain = Arc::new((hooks.pre_handlers.into_boxed_slice(), Arc::<[HttpMiddleware]>::from(hooks.middlewares), hooks.on_send.into_boxed_slice(), cb));
+  let chain = Arc::new((hooks.pre_handlers.into_boxed_slice(), hooks.middlewares.into_boxed_slice(), hooks.on_send.into_boxed_slice(), cb));
   Arc::new(move |req, res, outer_next| {
     let chain = Arc::clone(&chain);
     Box::pin(async move {
@@ -672,7 +676,7 @@ fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
         && let Some(d) = if chain.1.is_empty() {
           (chain.3)(req.clone(), res.clone(), outer_next).await?
         } else {
-          run_mw_chain(Arc::clone(&chain.1), req.clone(), res.clone(), (Arc::clone(&chain.3), outer_next), |c| (c.extra.0)(c.req.clone(), c.res.clone(), Arc::clone(&c.extra.1))).await?
+          run_mw_chain(req.clone(), res.clone(), (Arc::clone(&chain), outer_next), |e| &e.0.1, |c| (c.extra.0.3)(c.req.clone(), c.res.clone(), Arc::clone(&c.extra.1))).await?
         }
       {
         res.apply_data(d);

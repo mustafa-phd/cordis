@@ -154,6 +154,11 @@ pub struct HttpResponseData {
   pub force_close: bool,
   pub trailers: Option<ResponseTrailers>,
 }
+macro_rules! fwd_body {
+  ($($(#[$m:meta])* $fn:ident $(<$g:ident: $b:path>)? ($($arg:ident: $aty:ty),*) -> $ret:ty => $mth:ident);* $(;)?) => {
+    $($(#[$m])* pub async fn $fn $(<$g: $b>)? (self $(, $arg: $aty)*) -> Res<$ret> { self.body.$mth($($arg),*).await })*
+  };
+}
 impl HttpResponseData {
   pub fn new(status: u16, body: impl Into<Bytes>) -> Self {
     Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false, trailers: None }
@@ -189,26 +194,14 @@ impl HttpResponseData {
     }
     self.status = status;
   }
-  pub async fn bytes(self) -> Res<Bytes> {
-    self.body.into_bytes().await
-  }
-  pub async fn bytes_with_limit(self, limit: BodyLimit) -> Res<Bytes> {
-    self.body.into_bytes_with_limit(limit).await
-  }
-  pub async fn into_text(self) -> Res<String> {
-    self.body.into_text().await
-  }
-  pub async fn into_text_with_limit(self, limit: BodyLimit) -> Res<String> {
-    self.body.into_text_with_limit(limit).await
-  }
-  #[cfg(feature = "json")]
-  pub async fn into_json<T: DeserializeOwned>(self) -> Res<T> {
-    self.body.into_json().await
-  }
-  #[cfg(feature = "json")]
-  pub async fn into_json_with_limit<T: DeserializeOwned>(self, limit: BodyLimit) -> Res<T> {
-    self.body.into_json_with_limit(limit).await
-  }
+  fwd_body!(
+    bytes() -> Bytes => into_bytes;
+    bytes_with_limit(limit: BodyLimit) -> Bytes => into_bytes_with_limit;
+    into_text() -> String => into_text;
+    into_text_with_limit(limit: BodyLimit) -> String => into_text_with_limit;
+    #[cfg(feature = "json")] into_json<T: DeserializeOwned>() -> T => into_json;
+    #[cfg(feature = "json")] into_json_with_limit<T: DeserializeOwned>(limit: BodyLimit) -> T => into_json_with_limit;
+  );
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum NativeBody {
@@ -537,16 +530,9 @@ pub struct Redirect {
   status: u16,
   location: String,
 }
+macro_rules! redirect_ctors { ($($fn:ident => $st:literal),*) => { $(pub fn $fn(location: impl Into<String>) -> Self { Self::with_status($st, location) })* }; }
 impl Redirect {
-  pub fn to(location: impl Into<String>) -> Self {
-    Self::with_status(303, location)
-  }
-  pub fn temporary(location: impl Into<String>) -> Self {
-    Self::with_status(307, location)
-  }
-  pub fn permanent(location: impl Into<String>) -> Self {
-    Self::with_status(308, location)
-  }
+  redirect_ctors!(to => 303, temporary => 307, permanent => 308);
   pub fn with_status(status: u16, location: impl Into<String>) -> Self {
     Self { status, location: location.into() }
   }

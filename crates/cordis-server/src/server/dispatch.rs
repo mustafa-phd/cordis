@@ -488,9 +488,13 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
     let out = if hooks.middlewares.is_empty() {
       dispatch_route_and_fallbacks(state, snap, req, res, &dl).await?
     } else {
-      let chain = super::run_mw_chain(Arc::clone(&hooks.middlewares), req.clone(), res.clone(), (Arc::clone(state), Arc::clone(snap), dl.clone()), |c| {
-        Box::pin(async move { dispatch_route_and_fallbacks(&c.extra.0, &c.extra.1, &c.req, &c.res, &c.extra.2).await })
-      });
+      let chain = super::run_mw_chain(
+        req.clone(),
+        res.clone(),
+        (Arc::clone(state), Arc::clone(snap), dl.clone()),
+        |e| &e.1.global_hooks.middlewares,
+        |c| Box::pin(async move { dispatch_route_and_fallbacks(&c.extra.0, &c.extra.1, &c.req, &c.res, &c.extra.2).await }),
+      );
       if dl.state.is_none() { with_dl(&mut dl, chain).await? } else { with_pausable_deadline(&dl, chain).await? }
     };
     if let Some(data) = out {

@@ -48,6 +48,7 @@ impl BodyLimit {
   pub const fn from_bytes(b: usize) -> Self {
     if b == 0 { Self::Unlimited } else { Self::Bytes(b) }
   }
+  #[inline]
   pub(crate) const fn as_option(self) -> Option<usize> {
     match self {
       Self::Bytes(n) => Some(n),
@@ -179,6 +180,7 @@ pub struct RouteOptions {
   #[serde(default)]
   pub name: Option<String>,
 }
+macro_rules! route_opt_setters { ($($fn:ident($arg:ident: $ty:ty) => $field:ident);* $(;)?) => { $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$field = Some($arg); self })* }; }
 impl RouteOptions {
   pub fn new() -> Self {
     Self::default()
@@ -187,18 +189,7 @@ impl RouteOptions {
     self.name = Some(name.into()).filter(|n| !n.is_empty()).or(self.name);
     self
   }
-  pub fn with_body_limit(mut self, l: BodyLimit) -> Self {
-    self.body_limit = Some(l);
-    self
-  }
-  pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
-    self.timeout_ms = Some(timeout_ms);
-    self
-  }
-  pub fn with_request_decompression(mut self, enabled: bool) -> Self {
-    self.request_decompression = Some(enabled);
-    self
-  }
+  route_opt_setters!(with_body_limit(l: BodyLimit) => body_limit; with_timeout_ms(timeout_ms: u64) => timeout_ms; with_request_decompression(enabled: bool) => request_decompression);
   pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self {
     self.metadata.insert(k.into(), v.into());
     self

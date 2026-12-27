@@ -27,43 +27,18 @@ impl Default for CookieOptions {
     Self { path: Some("/".into()), domain: None, max_age: None, expires: None, http_only: true, secure: false, same_site: Some(SameSite::Lax), partitioned: false }
   }
 }
+macro_rules! cookie_opt_setters {
+  (some: $($fn:ident($arg:ident: $ty:ty) => $field:ident = $val:expr);* $(;)?) => { $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$field = Some($val); self })* };
+  (val: $($fn:ident($arg:ident: $ty:ty) => $field:ident);* $(;)?) => { $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$field = $arg; self })* };
+}
 impl CookieOptions {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn with_path(mut self, p: impl Into<String>) -> Self {
-    self.path = Some(p.into());
-    self
-  }
-  pub fn with_domain(mut self, d: impl Into<String>) -> Self {
-    self.domain = Some(d.into());
-    self
-  }
-  pub fn with_max_age(mut self, secs: i64) -> Self {
-    self.max_age = Some(secs);
-    self
-  }
-  pub fn with_expires(mut self, unix_secs: u64) -> Self {
-    self.expires = Some(unix_secs);
-    self
-  }
-  pub fn with_http_only(mut self, http_only: bool) -> Self {
-    self.http_only = http_only;
-    self
-  }
-  pub fn with_secure(mut self, secure: bool) -> Self {
-    self.secure = secure;
-    self
-  }
-  pub fn with_same_site(mut self, ss: SameSite) -> Self {
-    self.same_site = Some(ss);
-    self
-  }
-  pub fn with_partitioned(mut self, partitioned: bool) -> Self {
-    self.partitioned = partitioned;
-    self
-  }
+  cookie_opt_setters!(some: with_path(p: impl Into<String>) => path = p.into(); with_domain(d: impl Into<String>) => domain = d.into(); with_max_age(secs: i64) => max_age = secs; with_expires(unix_secs: u64) => expires = unix_secs; with_same_site(ss: SameSite) => same_site = ss);
+  cookie_opt_setters!(val: with_http_only(http_only: bool) => http_only; with_secure(secure: bool) => secure; with_partitioned(partitioned: bool) => partitioned);
 }
+#[inline]
 pub(crate) fn find_cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
   header.split(';').find_map(|p| {
     let (k, v) = p.split_once('=')?;
@@ -207,14 +182,19 @@ pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<St
     out.push_str("; Expires=");
     out.push_str(s);
   }
-  for (label, attr) in [("; Domain=", &opt.domain), ("; Path=", &opt.path)] {
-    if let Some(v) = attr {
-      if v.is_empty() || (super::scan_lut_or(v.as_bytes(), &COOKIE_LUT) & 2) != 0 {
-        return Err(crate::ServerError::internal("invalid cookie attribute"));
-      }
-      out.push_str(label);
-      out.push_str(v);
+  if let Some(ref d) = opt.domain {
+    if d.is_empty() || (super::scan_lut_or(d.as_bytes(), &COOKIE_LUT) & 2) != 0 {
+      return Err(crate::ServerError::internal("invalid cookie attribute"));
     }
+    out.push_str("; Domain=");
+    out.push_str(d);
+  }
+  if let Some(ref p) = opt.path {
+    if p.is_empty() || (super::scan_lut_or(p.as_bytes(), &COOKIE_LUT) & 2) != 0 {
+      return Err(crate::ServerError::internal("invalid cookie attribute"));
+    }
+    out.push_str("; Path=");
+    out.push_str(p);
   }
   if opt.http_only {
     out.push_str("; HttpOnly");
