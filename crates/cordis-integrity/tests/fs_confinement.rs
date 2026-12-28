@@ -4,12 +4,12 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_integrity::fs_confinement::{
-  BoundedReadError, PathTarget, SafeOpenOptions, create_dir_all_nofollow, create_temp_file, open_ambient_dir, open_dir_step, open_leaf_nofollow_in_dir, open_path_nofollow, read_bounded_file_into,
-  split_anchor_comps, sync_dir, walk_dirs_nofollow,
+  BoundedReadError, PathTarget, SafeOpenOptions, create_dir_all_nofollow, create_temp_file, is_eloop, open_ambient_dir, open_dir_step, open_leaf_nofollow_in_dir, open_path_nofollow,
+  read_bounded_file_into, split_anchor_comps, sync_dir, walk_dirs_nofollow,
 };
 
 #[path = "../../../tests/common_temp_dir.rs"]
@@ -113,6 +113,16 @@ fn temp_file_guard_cleans_up_on_drop_and_commits_atomically() {
 }
 
 #[cfg(unix)]
+fn assert_symlink_err(err: std::io::Error) {
+  assert!(
+    is_eloop(&err) || (err.kind() == ErrorKind::InvalidInput && err.to_string().contains("must not be a symlink")),
+    "expected ELOOP or InvalidInput('must not be a symlink'), got kind={:?} raw={:?} msg={err}",
+    err.kind(),
+    err.raw_os_error()
+  );
+}
+
+#[cfg(unix)]
 #[test]
 fn symlinks_are_rejected_in_dir_hops_leaf_opens_and_open_path_nofollow() {
   use std::os::unix::fs::symlink;
@@ -124,16 +134,26 @@ fn symlinks_are_rejected_in_dir_hops_leaf_opens_and_open_path_nofollow() {
 
   let tmp = TempDir::new("fs-confinement-sym-root");
   fs::write(tmp.path().join("real.txt"), b"real").unwrap();
+  fs::create_dir(tmp.path().join("real_dir")).unwrap();
   symlink(outside.path().join("secret.txt"), tmp.path().join("leaf_link")).unwrap();
   symlink(&outside_sub, tmp.path().join("dir_link")).unwrap();
 
   let root_dir = open_ambient_dir(&fs::canonicalize(tmp.path()).unwrap()).unwrap();
-  assert!(open_dir_step(&root_dir, OsStr::new("dir_link"), false).is_err());
-  assert!(open_dir_step(&root_dir, OsStr::new("dir_link"), true).is_err());
-  assert!(open_leaf_nofollow_in_dir(&root_dir, OsStr::new("leaf_link"), SafeOpenOptions::read_only()).is_err());
-  assert!(create_dir_all_nofollow(&tmp.path().join("dir_link/child"), true).is_err());
-  assert!(open_path_nofollow(&tmp.path().join("leaf_link")).is_err());
-  assert!(open_path_nofollow(&tmp.path().join("dir_link")).is_err());
+  assert_symlink_err(open_dir_step(&root_dir, OsStr::new("dir_link"), false).unwrap_err());
+  assert_symlink_err(open_dir_step(&root_dir, OsStr::new("dir_link"), true).unwrap_err());
+  assert_symlink_err(open_leaf_nofollow_in_dir(&root_dir, OsStr::new("leaf_link"), SafeOpenOptions::read_only()).unwrap_err());
+  assert_symlink_err(create_dir_all_nofollow(&tmp.path().join("dir_link/child"), true).unwrap_err());
+  assert!(!outside_sub.join("child").exists(), "create_dir_all_nofollow must not create directories through symlink");
+  assert_symlink_err(open_path_nofollow(&tmp.path().join("leaf_link")).err().expect("expected symlink error"));
+  assert_symlink_err(open_path_nofollow(&tmp.path().join("dir_link")).err().expect("expected symlink error"));
+
+  // Trailing separator directory checks.
+  let dir_trailing = PathBuf::from(format!("{}/real_dir/", tmp.path().display()));
+  assert!(matches!(open_path_nofollow(&dir_trailing).expect("expected dir"), PathTarget::Dir(_)));
+  let file_trailing = PathBuf::from(format!("{}/real.txt/", tmp.path().display()));
+  assert!(open_path_nofollow(&file_trailing).is_err());
+  let link_trailing = PathBuf::from(format!("{}/dir_link/", tmp.path().display()));
+  assert_symlink_err(open_path_nofollow(&link_trailing).err().expect("expected symlink error"));
 
   match open_path_nofollow(&tmp.path().join("real.txt")).unwrap() {
     PathTarget::File(file) => {
@@ -143,4 +163,19 @@ fn symlinks_are_rejected_in_dir_hops_leaf_opens_and_open_path_nofollow() {
     }
     PathTarget::Dir(_) => panic!("expected regular file"),
   }
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_is_rejected_with_invalid_data() {
+  let tmp = TempDir::new("fs-confinement-fifo");
+  let fifo_path = tmp.path().join("pipe.fifo");
+  let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+  assert!(status.success(), "mkfifo failed");
+
+  let root_dir = open_ambient_dir(&fs::canonicalize(tmp.path()).unwrap()).unwrap();
+  let leaf_err = open_leaf_nofollow_in_dir(&root_dir, OsStr::new("pipe.fifo"), SafeOpenOptions::read_only()).unwrap_err();
+  assert_eq!(leaf_err.kind(), ErrorKind::InvalidInput);
+  let path_err = open_path_nofollow(&fifo_path).err().expect("expected InvalidData on FIFO");
+  assert_eq!(path_err.kind(), ErrorKind::InvalidData);
 }

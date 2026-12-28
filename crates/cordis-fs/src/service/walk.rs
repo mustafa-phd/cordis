@@ -157,7 +157,7 @@ impl<P> WalkDriver<P> {
         self.s.rel_buf.push_str(&name);
       }
       let rel_str = if rel_is_name { name.as_str() } else { &self.s.rel_buf };
-      if self.is_excluded(rel_str, is_dir) || !self.allows_entry(&name, rel_str, raw_type, depth) {
+      if self.is_excluded(rel_str, is_dir) || (!is_sym && !self.allows_entry(&name, rel_str, raw_type, depth)) {
         continue;
       }
       let descend = (is_dir || is_sym) && self.opts.max_depth.is_none_or(|m| depth < m) && (!is_dir || self.matcher.as_ref().is_none_or(|m| m.may_match_descendant(rel_str)));
@@ -189,7 +189,8 @@ impl<P> WalkDriver<P> {
           Ok(_) => continue,
           Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
           Err(e) if e.code == FsErrorCode::NotFound => {
-            if can_yield {
+            let rel_s = if rel_is_name { name.as_str() } else { self.s.rel_buf.as_str() };
+            if self.allows_entry(&name, rel_s, EntryType::Symlink, depth) && can_yield {
               let stat = if self.opts.stat { backend.stat_child(parent_dir, &name, &sym_url).await? } else { None };
               return Ok((self.s.yielded += 1, Some(WalkEntry { url: sym_url, relative_path: take_rel(name, &self.s.rel_buf), entry_type: EntryType::Symlink, depth, stat })).1);
             }
@@ -199,15 +200,16 @@ impl<P> WalkDriver<P> {
         };
         let dev = st_opt.as_ref().and_then(|s| s.dev);
         let stat = if self.opts.stat { if let Some(s) = st_opt { Some(s) } else { backend.stat_child(parent_dir, &name, &sym_url).await? } } else { None };
+        let rel_s = if rel_is_name { name.as_str() } else { self.s.rel_buf.as_str() };
         if et == EntryType::Directory {
-          let allowed = {
-            let rel_s = if rel_is_name { name.as_str() } else { self.s.rel_buf.as_str() };
-            !self.is_excluded(rel_s, true) && self.allows_entry(&name, rel_s, EntryType::Directory, depth)
-          };
+          let allowed = !self.is_excluded(rel_s, true) && self.allows_entry(&name, rel_s, EntryType::Directory, depth);
           let Some(c) = allowed.then(|| self.visit_canon(canon)).flatten() else { continue };
           let rel = take_rel(name, &self.s.rel_buf);
           self.finish_dir_opt((descend && !self.crosses_fs(dev)).then_some((target_dir, sym_url.clone())), can_yield_dir.then_some(sym_url), Some(c), rel, depth, stat)
         } else {
+          if !self.allows_entry(&name, rel_s, et, depth) {
+            continue;
+          }
           can_yield.then_some(WalkEntry { url: sym_url, relative_path: take_rel(name, &self.s.rel_buf), entry_type: et, depth, stat })
         }
       } else if can_yield {

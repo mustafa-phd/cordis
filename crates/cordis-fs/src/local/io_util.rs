@@ -1,4 +1,3 @@
-pub(super) use super::safe_open_prim::{has_trailing_separator, is_eloop};
 pub(super) use crate::error::{denied, inv_path as inv};
 use crate::{
   EntryType, FsError, FsErrorCode, FsResult, Stats,
@@ -8,6 +7,7 @@ use crate::{
 #[cfg(unix)]
 use cap_std::fs::MetadataExt as CapMetadataExt;
 use cap_std::fs::{Dir as CapDir, Metadata as CapMetadata};
+pub(super) use cordis_integrity::fs_confinement::{has_trailing_separator, is_eloop};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{

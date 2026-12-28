@@ -670,18 +670,24 @@ impl MemoryFileHandle {
     };
     WaiterQueue::wake(wakers);
   }
-  fn mutate_node<T>(&self, f: impl FnOnce(&mut FileNode) -> FsResult<T>) -> FsResult<T> {
+  fn mutate_node_ex<T>(&self, bump_mtime: bool, f: impl FnOnce(&mut FileNode) -> FsResult<T>) -> FsResult<T> {
     self.check_access(self.can_write, "writing")?;
     let out = {
       let mut g = write(&self.node);
       let out = f(&mut g)?;
-      (g.meta.mtime, g.version) = (now_millis(), self.fs.next_ver());
+      if bump_mtime {
+        g.meta.mtime = now_millis();
+      }
+      g.version = self.fs.next_ver();
       out
     };
     if self.fs.watchers.has_any() && read(&self.fs.state).entry(&self.root, &self.key).and_then(Entry::file_node).is_some_and(|n| Arc::ptr_eq(n, &self.node)) {
       self.fs.watchers.dispatch((self.root.clone(), vec![(self.key.clone(), false, WatchEventKind::Modify)]));
     }
     Ok(out)
+  }
+  fn mutate_node<T>(&self, f: impl FnOnce(&mut FileNode) -> FsResult<T>) -> FsResult<T> {
+    self.mutate_node_ex(true, f)
   }
   fn write_impl(&self, offset: u64, data: Vec<u8>) -> FsResult<(usize, u64)> {
     if data.is_empty() {
@@ -730,6 +736,19 @@ impl FileHandle for MemoryFileHandle {
     stat(&self) -> Stats => ready_fut(self.check_open().map(|()| {
       let g = read(&self.node);
       g.meta.stats(EntryType::File, g.data.len() as u64, Some(format_version(g.version)))
+    }));
+    set_permissions(&self, mode: u32) -> () => ready_fut(self.mutate_node_ex(false, |g| {
+      g.meta.mode = mode & 0o7777;
+      Ok(())
+    }));
+    set_times(&self, times: FileTimes) -> () => ready_fut(self.mutate_node_ex(false, |g| {
+      if let Some(mt) = times.modified_ms {
+        g.meta.mtime = mt;
+      }
+      if let Some(at) = times.accessed_ms {
+        g.meta.atime = at;
+      }
+      Ok(())
     }));
     sync_data(&self) -> () => ready_fut(self.check_open());
     sync_all(&self) -> () => ready_fut(self.check_open());

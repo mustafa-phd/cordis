@@ -175,6 +175,12 @@ pub trait FileHandle: Send + Sync {
   }
   fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>>;
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>>;
+  fn set_permissions(&self, _mode: u32) -> BoxFuture<'_, FsResult<()>> {
+    unsup_handle("set_permissions")
+  }
+  fn set_times(&self, _times: FileTimes) -> BoxFuture<'_, FsResult<()>> {
+    unsup_handle("set_times")
+  }
   fn sync_data(&self) -> BoxFuture<'_, FsResult<()>>;
   fn sync_all(&self) -> BoxFuture<'_, FsResult<()>>;
   unsup_handle_methods!(lock, lock_shared, try_lock, try_lock_shared, unlock);

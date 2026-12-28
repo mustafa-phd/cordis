@@ -2360,3 +2360,61 @@ fn posix_tile_store_wal_crash_recovery_discards_truncated_and_corrupt_tails() {
     assert_eq!(reloaded.get_verified(seq).unwrap().as_ref(), Some(&entries[seq as usize]));
   }
 }
+
+#[test]
+fn posix_tile_store_wal_hardening_legacy_preservation_max_size_and_active_cache() {
+  // 1. Corrupt/empty WAL recovery preserves committed legacy partial tile files.
+  let tmp = TempDir::new("posix-wal-hardening");
+  let hashes: Vec<Blake3Hash> = (0..10u64).map(|i| blake3_hash(&i.to_le_bytes())).collect();
+  let legacy_pdir = tmp.path().join("tile/0/007.p");
+  fs::create_dir_all(&legacy_pdir).unwrap();
+  let legacy_path = legacy_pdir.join("2");
+  let legacy_bytes: Vec<u8> = hashes[..2].iter().flat_map(|h| *h.as_bytes()).collect();
+  fs::write(&legacy_path, &legacy_bytes).unwrap();
+  let corrupt_wal = legacy_pdir.join("wal");
+  fs::write(&corrupt_wal, [0x10u8, 0x00, 0x00]).unwrap();
+
+  let store = PosixTileStore::new(tmp.path()).unwrap();
+  assert!(!corrupt_wal.exists(), "corrupt zero-valid-byte WAL must be removed");
+  assert!(legacy_path.exists(), "committed legacy partial tile must be preserved during recovery");
+  assert_eq!(store.read_tile(0, 7, 2).unwrap().as_deref(), Some(&hashes[..2]));
+
+  // 2. Rollback of a newly created WAL preserves committed legacy partial tiles.
+  let legacy8_pdir = tmp.path().join("tile/0/008.p");
+  fs::create_dir_all(&legacy8_pdir).unwrap();
+  let legacy8_path = legacy8_pdir.join("2");
+  fs::write(&legacy8_path, &legacy_bytes).unwrap();
+  // Plant a regular file at tile/0/009.p so writing tile (0, 9) fails mid-batch after (0, 8) creates its WAL.
+  let blocker = tmp.path().join("tile/0/009.p");
+  fs::write(&blocker, b"block-wal-dir").unwrap();
+  let batch = [TileWrite { level: 0, index: 8, hashes: &hashes[..4] }, TileWrite { level: 0, index: 9, hashes: &hashes[..2] }];
+  assert!(matches!(store.write_tiles(&batch), Err(IntegrityError::Io { .. })));
+  assert!(!legacy8_pdir.join("wal").exists(), "newly created WAL must be removed on rollback");
+  assert!(legacy8_path.exists(), "committed legacy partial tile must be preserved on rollback");
+  assert_eq!(store.read_tile(0, 8, 2).unwrap().as_deref(), Some(&hashes[..2]));
+  fs::remove_file(&blocker).unwrap();
+
+  // 3. Max-width (255) max-kind partial data tile is accepted in WAL and survives reopen.
+  let tmp_max = TempDir::new("posix-wal-max-data");
+  let max_store = PosixTileStore::new(tmp_max.path()).unwrap();
+  let mut ledger = IntegrityLedger::new();
+  let big_kind = "k".repeat(cordis_integrity::DEFAULT_LEDGER_MAX_KIND_BYTES);
+  let max_entries: Vec<LedgerEntry> = (0..(TILE_WIDTH - 1) as u64).map(|i| ledger.append(&big_kind, blake3_hash(&i.to_le_bytes())).unwrap().clone()).collect();
+  assert!(encode_data_tile(&max_entries).unwrap().len() <= MAX_DATA_TILE_BYTES);
+  max_store.write_data_tile(0, &max_entries).unwrap();
+  assert_eq!(max_store.read_data_tile(0, max_entries.len()).unwrap().as_deref(), Some(max_entries.as_slice()));
+  let reopened_max = PosixTileStore::new(tmp_max.path()).unwrap();
+  assert_eq!(reopened_max.read_data_tile(0, max_entries.len()).unwrap().as_deref(), Some(max_entries.as_slice()));
+
+  // 4. Active-cache partial reads + incremental appends + generation-mismatch fallback.
+  let tmp_cache = TempDir::new("posix-wal-active-cache");
+  let s1 = PosixTileStore::new(tmp_cache.path()).unwrap();
+  let s2 = PosixTileStore::new(tmp_cache.path()).unwrap();
+  for w in 1..=5 {
+    s1.write_tile(0, 0, &hashes[..w]).unwrap();
+    assert_eq!(s1.read_tile(0, 0, w).unwrap().as_deref(), Some(&hashes[..w]));
+  }
+  // s2 writes a wider prefix, bumping .write.lock generation; s1 must see the updated prefix via disk fallback.
+  s2.write_tile(0, 0, &hashes[..8]).unwrap();
+  assert_eq!(s1.read_tile(0, 0, 8).unwrap().as_deref(), Some(&hashes[..8]));
+}

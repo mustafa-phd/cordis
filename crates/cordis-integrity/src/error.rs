@@ -78,6 +78,7 @@ pub enum IntegrityError {
     limit: usize,
     actual: usize,
   },
+  PolicyViolation(String),
   Io {
     path: String,
     message: String,
@@ -107,6 +108,7 @@ impl_display_error!(IntegrityError, |s, f| match s {
   Self::EntryHashMismatch { index, expected, actual } => write!(f, "ledger entry hash mismatch at entry {index}: expected {expected}, got {actual}"),
   Self::DigestMismatch { label, expected, actual } => write!(f, "BLAKE3 digest mismatch for {label}: expected {expected}, got {actual}"),
   Self::LimitExceeded { kind, limit, actual } => write!(f, "{kind} limit exceeded: max {limit}, got {actual}"),
+  Self::PolicyViolation(m) => write!(f, "integrity policy violation: {m}"),
   Self::Io { path, message } => write!(f, "I/O error for {path}: {message}"),
 });
 pub(crate) fn to_arr<const N: usize>(slice: &[u8], kind: &'static str) -> Result<[u8; N], IntegrityError> {

@@ -34,17 +34,14 @@ mod ops;
 #[cfg(not(target_arch = "wasm32"))]
 mod provider;
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "safe_open.rs"]
-mod safe_open_prim;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod safe_open {
   pub use super::confinement::{
     create_dir_all_leaf_nofollow, create_dir_all_nofollow, is_symlink_io_error, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in,
     open_file_nofollow_in_dir,
   };
   #[cfg(unix)]
-  pub use super::safe_open_prim::CapMetadataExt;
-  pub use super::safe_open_prim::{
+  pub use cordis_integrity::fs_confinement::CapMetadataExt;
+  pub use cordis_integrity::fs_confinement::{
     BoundedReadError, CapDir, PathTarget, SafeOpenOptions, create_dir_all_nofollow as create_dir_all_nofollow_temp, has_trailing_separator, open_ambient_dir, open_dir_step, open_leaf_nofollow_in_dir,
     open_path_nofollow, open_regular_file_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow,
   };

@@ -3,15 +3,14 @@ use super::{
     CapDir, CapHandle, ConfinedDir, ConfinedRoot, RootCache, Target, clean_rel, clean_rel_cow, fast_confined_root, get_or_open_root, reopen_rel_dir, resolve_realpath_sync, resolve_rel_in_dir,
   },
   io_util::{
-    Op, cap_meta, cap_to_stats, decode_os, denied, dev_ino_of, entry_type_of, err_for, inv, io_err, is_dir_err, is_escape_err, map_open_err, mismatch, not_dir, path_to_url, std_to_stats, to_entry,
-    to_path, to_path_cow, to_version,
+    Op, cap_meta, cap_to_stats, decode_os, denied, dev_ino_of, entry_type_of, err_for, inv, io_err, is_dir_err, is_escape_err, map_open_err, mismatch, ms_to_system_time, not_dir, path_to_url,
+    std_to_stats, to_entry, to_path, to_path_cow, to_version,
   },
   safe_open::{SafeOpenOptions, open_dir_nofollow, walk_dirs_nofollow},
-  safe_open_prim::{open_ambient_dir, open_dir_step, walk_dirs_nofollow_ref},
 };
 use crate::{
-  BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpenedBody, ResolveAndOpenResult, StatFs, Stats,
-  WalkEntry, WalkOptions, WriteOptions,
+  BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpenedBody, ResolveAndOpenResult, StatFs,
+  Stats, WalkEntry, WalkOptions, WriteOptions,
   error::{ensure, fserr},
   provider::{WaiterFuture, WaiterQueue, fwd_file_handle, ready_fut},
   service::{WalkBackend, WalkDriver},
@@ -20,6 +19,7 @@ use cordis_core::{
   FastMap as FastHashMap,
   lock::{lock as lock_mutex, read as lock_read, write as lock_write},
 };
+use cordis_integrity::fs_confinement::{open_ambient_dir, open_dir_step, walk_dirs_nofollow_ref};
 use futures_util::{StreamExt, future, pin_mut, stream};
 #[cfg(unix)]
 use rustix::{fs::OFlags, io::Errno};
@@ -703,6 +703,23 @@ impl FileHandle for LocalFileHandle {
     append_write(&self, offset: u64, data: Vec<u8>) -> (usize, u64) => self.write_impl(offset, data, true);
     truncate(&self, len: u64) -> () => self.run_with(self.get_file_for(self.can_write, "writing"), move |file, url| file.set_len(len).map_err(|e| io_err(e, &url, Op::Mut)));
     stat(&self) -> Stats => self.run_with(self.get_file(), move |file, url| file.metadata().map(|m| std_to_stats(&m)).map_err(|e| io_err(e, &url, Op::Read)));
+    set_permissions(&self, mode: u32) -> () => self.run_with(self.get_file_for(self.can_write, "writing"), move |file, url| {
+      #[cfg(unix)]
+      let perms = std::fs::Permissions::from_mode(mode & 0o7777);
+      #[cfg(not(unix))]
+      let perms = {
+        let mut p = file.metadata().map_err(|e| io_err(e, &url, Op::Mut))?.permissions();
+        p.set_readonly((mode & 0o222) == 0);
+        p
+      };
+      file.set_permissions(perms).map_err(|e| io_err(e, &url, Op::Mut))
+    });
+    set_times(&self, times: FileTimes) -> () => self.run_with(self.get_file_for(self.can_write, "writing"), move |file, url| {
+      let mut st = std::fs::FileTimes::new();
+      st = times.accessed_ms.map(|a| ms_to_system_time(a, &url)).transpose()?.map_or(st, |a| st.set_accessed(a));
+      st = times.modified_ms.map(|m| ms_to_system_time(m, &url)).transpose()?.map_or(st, |m| st.set_modified(m));
+      file.set_times(st).map_err(|e| io_err(e, &url, Op::Mut))
+    });
     sync_data(&self) -> () => self.run_with(self.get_file(), move |file, url| file.sync_data().map_err(|e| io_err(e, &url, Op::Mut)));
     sync_all(&self) -> () => self.run_with(self.get_file(), move |file, url| file.sync_all().map_err(|e| io_err(e, &url, Op::Mut)));
     lock(&self) -> () => self.lock_async(true);
