@@ -2472,3 +2472,297 @@ async fn striped_admission_epochs_and_concurrent_service_cell_churn() -> Result<
   consumer.dispose().await?;
   Ok(())
 }
+
+#[tokio::test]
+async fn scoped_service_shared_across_descendants_aliases_and_meta() -> Result<(), CoreError> {
+  struct ReqLogger {
+    req_id: String,
+    seq: usize,
+  }
+  impl Service for ReqLogger {
+    const NAME: &'static str = "w34b.req_logger";
+    type Metadata = String;
+  }
+  struct ReqHandler {
+    logger: Arc<ReqLogger>,
+  }
+  impl Service for ReqHandler {
+    const NAME: &'static str = "w34b.req_handler";
+    type Metadata = ();
+  }
+  struct LoggerAlias;
+  impl Service for LoggerAlias {
+    const NAME: &'static str = "w34b.req_logger_alias";
+    type Metadata = ();
+  }
+  struct OtherSvc;
+  impl Service for OtherSvc {
+    const NAME: &'static str = "w34b.other_iso";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let logger_calls = Arc::new(AtomicUsize::new(0));
+  let lc = Arc::clone(&logger_calls);
+  let _d_logger = root.provide_scoped::<ReqLogger, _>(move |ctx| {
+    let seq = lc.fetch_add(1, Ordering::SeqCst) + 1;
+    let req_id = ctx.meta::<String>("req_id").map_or_else(|| "missing".to_owned(), |s| (*s).clone());
+    Ok(Arc::new(ReqLogger { req_id, seq }))
+  })?;
+  let _d_alias = root.provide_named_alias("w34b.logger_named_alias", ReqLogger::NAME)?;
+  let _d_typed_alias = root.provide_alias::<LoggerAlias>(ReqLogger::NAME)?;
+  let _d_handler = root.provide_scoped::<ReqHandler, _>(|ctx| {
+    let logger = ctx.service::<ReqLogger>()?.into_inner();
+    Ok(Arc::new(ReqHandler { logger }))
+  })?;
+  let named_calls = Arc::new(AtomicUsize::new(0));
+  let nc = Arc::clone(&named_calls);
+  let _d_named = root.provide_named_scoped("w34b.named_scoped", move |ctx| {
+    let n = nc.fetch_add(1, Ordering::SeqCst) + 1;
+    let tag = ctx.meta::<String>("req_id").map_or_else(|| "none".to_owned(), |s| (*s).clone());
+    Ok(Arc::new(format!("{tag}:{n}")))
+  })?;
+
+  let req = root.with_child_scope().extend_with("req_id", "req-42".to_owned());
+  let ext = req.extend();
+  let iso = req.isolate::<OtherSvc>(Some(RealmId::new()));
+  let icp = req.intercept::<ReqLogger>("trace".to_owned());
+
+  let h = req.service::<ReqHandler>()?.into_inner();
+  let l1 = req.service::<ReqLogger>()?.into_inner();
+  let l2 = ext.service::<ReqLogger>()?.into_inner();
+  let l3 = iso.service::<ReqLogger>()?.into_inner();
+  let l4 = icp.service::<ReqLogger>()?.into_inner();
+  let l_alias = ext.service_named::<ReqLogger>("w34b.logger_named_alias")?.into_inner();
+  let l_with_seq = icp.with_service::<ReqLogger, _>(|l| (l.req_id.clone(), l.seq))?;
+  let l_with_named_seq = iso.with_service_named::<ReqLogger, _>(ReqLogger::NAME, |l| l.seq)?;
+
+  assert_eq!(logger_calls.load(Ordering::SeqCst), 1);
+  assert!(Arc::ptr_eq(&h.logger, &l1));
+  assert!(Arc::ptr_eq(&l1, &l2));
+  assert!(Arc::ptr_eq(&l1, &l3));
+  assert!(Arc::ptr_eq(&l1, &l4));
+  assert!(Arc::ptr_eq(&l1, &l_alias));
+  assert_eq!(l_with_seq, ("req-42".to_owned(), 1));
+  assert_eq!(l_with_named_seq, 1);
+  assert_eq!(icp.service::<ReqLogger>()?.resolve_intercept(), "trace");
+
+  let n1 = req.service_named::<String>("w34b.named_scoped")?.into_inner();
+  let n2 = ext.service_named::<String>("w34b.named_scoped")?.into_inner();
+  let n3 = icp.with_service_named::<String, _>("w34b.named_scoped", Clone::clone)?;
+  assert_eq!(named_calls.load(Ordering::SeqCst), 1);
+  assert!(Arc::ptr_eq(&n1, &n2));
+  assert_eq!(n3, "req-42:1");
+  Ok(())
+}
+
+#[tokio::test]
+async fn scoped_service_sibling_nested_isolation_and_deterministic_drop() -> Result<(), CoreError> {
+  struct TrackedScoped {
+    id: usize,
+    drops: Arc<AtomicUsize>,
+  }
+  impl Drop for TrackedScoped {
+    fn drop(&mut self) {
+      self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  impl Service for TrackedScoped {
+    const NAME: &'static str = "w34b.tracked_scoped";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let next_id = Arc::new(AtomicUsize::new(0));
+  let drops = Arc::new(AtomicUsize::new(0));
+  let ni = Arc::clone(&next_id);
+  let dr = Arc::clone(&drops);
+  let _d = root.provide_scoped::<TrackedScoped, _>(move |_| {
+    let id = ni.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Arc::new(TrackedScoped { id, drops: Arc::clone(&dr) }))
+  })?;
+
+  let scope_a = root.with_child_scope();
+  let scope_a_clone = scope_a.extend();
+  let scope_b = root.with_child_scope();
+  let scope_nested = scope_a.with_child_scope();
+
+  let a1 = scope_a.service::<TrackedScoped>()?.into_inner();
+  let a2 = scope_a_clone.service::<TrackedScoped>()?.into_inner();
+  let b1 = scope_b.service::<TrackedScoped>()?.into_inner();
+  let n1 = scope_nested.service::<TrackedScoped>()?.into_inner();
+
+  assert!(Arc::ptr_eq(&a1, &a2));
+  assert!(!Arc::ptr_eq(&a1, &b1));
+  assert!(!Arc::ptr_eq(&a1, &n1));
+  assert!(!Arc::ptr_eq(&b1, &n1));
+  assert_eq!((a1.id, b1.id, n1.id), (1, 2, 3));
+  assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+  drop((a1, a2, scope_a));
+  assert_eq!(drops.load(Ordering::SeqCst), 0, "scope_a_clone still keeps scope_a alive");
+  drop(scope_a_clone);
+  assert_eq!(drops.load(Ordering::SeqCst), 1, "dropping last handle of scope_a drops its scoped instance");
+
+  drop((n1, scope_nested));
+  assert_eq!(drops.load(Ordering::SeqCst), 2, "dropping nested scope drops its isolated instance");
+
+  drop((b1, scope_b));
+  assert_eq!(drops.load(Ordering::SeqCst), 3, "dropping sibling scope drops its instance");
+  Ok(())
+}
+
+#[tokio::test]
+async fn scoped_service_root_error_cycles_replacement_and_component_inject() -> Result<(), CoreError> {
+  struct ScopedVal(usize);
+  impl Service for ScopedVal {
+    const NAME: &'static str = "w34b.scoped_val";
+    type Metadata = ();
+  }
+  struct CycleA;
+  impl Service for CycleA {
+    const NAME: &'static str = "w34b.cycle_a";
+    type Metadata = ();
+  }
+  struct CycleB;
+  impl Service for CycleB {
+    const NAME: &'static str = "w34b.cycle_b";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let d1 = root.provide_scoped::<ScopedVal, _>(|_| Ok(Arc::new(ScopedVal(1))))?;
+  let _da = root.provide_named_alias("w34b.scoped_val_alias", ScopedVal::NAME)?;
+
+  // Resolving on root Context without a child scope must return an explicit CoreError.
+  let root_err = root.service::<ScopedVal>().unwrap_err();
+  assert!(matches!(root_err, CoreError::Custom(ref m) if m.contains("child scope")), "unexpected root error: {root_err:?}");
+  let alias_root_err = root.service_named::<ScopedVal>("w34b.scoped_val_alias").unwrap_err();
+  assert!(matches!(alias_root_err, CoreError::Custom(ref m) if m.contains("child scope")), "unexpected alias root error: {alias_root_err:?}");
+
+  // Provider unregistration & re-registration invalidates cached binding_id in an existing child scope.
+  let req = root.with_child_scope();
+  assert_eq!(req.service::<ScopedVal>()?.0, 1);
+  d1.dispose().await?;
+  assert!(matches!(req.service::<ScopedVal>(), Err(CoreError::NotProvided(_))));
+
+  let d2 = root.provide_scoped::<ScopedVal, _>(|_| Ok(Arc::new(ScopedVal(2))))?;
+  assert_eq!(req.service::<ScopedVal>()?.0, 2);
+
+  // Component with Inject::of::<ScopedVal>() activates without materializing on root, then resolves in child scope.
+  let comp_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let ccs = Arc::clone(&comp_ctx_slot);
+  let fiber = root.use_component(
+    Component::new(move |ctx| {
+      *ccs.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .with_name("w34b-scoped-consumer")
+    .with_inject(Inject::of::<ScopedVal>()),
+  )?;
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let comp_ctx = comp_ctx_slot.lock().unwrap().clone().unwrap();
+  assert!(matches!(comp_ctx.service::<ScopedVal>(), Err(CoreError::Custom(ref m)) if m.contains("child scope")));
+  assert_eq!(comp_ctx.with_child_scope().service::<ScopedVal>()?.0, 2);
+  fiber.dispose().await?;
+  d2.dispose().await?;
+
+  // Circular dependencies (mutual A -> B -> A) return CoreError::CircularDependency.
+  let _ca = root.provide_scoped::<CycleA, _>(|ctx| {
+    let _ = ctx.service::<CycleB>()?;
+    Ok(Arc::new(CycleA))
+  })?;
+  let _cb = root.provide_scoped::<CycleB, _>(|ctx| {
+    let _ = ctx.service::<CycleA>()?;
+    Ok(Arc::new(CycleB))
+  })?;
+  let cyc_err = req.service::<CycleA>().unwrap_err();
+  assert!(matches!(cyc_err, CoreError::CircularDependency { .. }), "expected CircularDependency, got {cyc_err:?}");
+  Ok(())
+}
+
+#[test]
+fn scoped_service_concurrent_single_flight_and_cross_thread_cycle() -> Result<(), CoreError> {
+  struct SingleFlightSvc(usize);
+  impl Service for SingleFlightSvc {
+    const NAME: &'static str = "w34b.single_flight";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let calls = Arc::new(AtomicUsize::new(0));
+  let c = Arc::clone(&calls);
+  let _d = root.provide_scoped::<SingleFlightSvc, _>(move |_| {
+    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::yield_now();
+    Ok(Arc::new(SingleFlightSvc(n)))
+  })?;
+
+  let req = root.with_child_scope();
+  let barrier = Arc::new(Barrier::new(8));
+  let results: Vec<Arc<SingleFlightSvc>> = std::thread::scope(|s| {
+    let handles: Vec<_> = (0..8)
+      .map(|_| {
+        let ctx = req.extend();
+        let b = Arc::clone(&barrier);
+        s.spawn(move || {
+          b.wait();
+          ctx.service::<SingleFlightSvc>().unwrap().into_inner()
+        })
+      })
+      .collect();
+    handles.into_iter().map(|h| h.join().unwrap()).collect()
+  });
+
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+  for r in &results[1..] {
+    assert!(Arc::ptr_eq(&results[0], r));
+    assert_eq!(r.0, 1);
+  }
+
+  // Cross-thread two-node cycle within the same child scope must detect CircularDependency without deadlock.
+  struct CrossA;
+  impl Service for CrossA {
+    const NAME: &'static str = "w34b.cross_a";
+    type Metadata = ();
+  }
+  struct CrossB;
+  impl Service for CrossB {
+    const NAME: &'static str = "w34b.cross_b";
+    type Metadata = ();
+  }
+  let cyc_bar = Arc::new(Barrier::new(2));
+  let b1 = Arc::clone(&cyc_bar);
+  let a_waited = Arc::new(AtomicBool::new(false));
+  let aw = Arc::clone(&a_waited);
+  let _da = root.provide_scoped::<CrossA, _>(move |ctx| {
+    if !aw.swap(true, Ordering::AcqRel) {
+      b1.wait();
+    }
+    let _ = ctx.service::<CrossB>()?;
+    Ok(Arc::new(CrossA))
+  })?;
+  let b2 = Arc::clone(&cyc_bar);
+  let b_waited = Arc::new(AtomicBool::new(false));
+  let bw = Arc::clone(&b_waited);
+  let _db = root.provide_scoped::<CrossB, _>(move |ctx| {
+    if !bw.swap(true, Ordering::AcqRel) {
+      b2.wait();
+    }
+    let _ = ctx.service::<CrossA>()?;
+    Ok(Arc::new(CrossB))
+  })?;
+  let req2 = root.with_child_scope();
+  let (r1, r2) = std::thread::scope(|s| {
+    let c1 = req2.extend();
+    let c2 = req2.extend();
+    let t1 = s.spawn(move || c1.service::<CrossA>().map(|_| ()));
+    let t2 = s.spawn(move || c2.service::<CrossB>().map(|_| ()));
+    (t1.join().unwrap(), t2.join().unwrap())
+  });
+  assert!(
+    matches!(r1, Err(CoreError::CircularDependency { .. })) || matches!(r2, Err(CoreError::CircularDependency { .. })),
+    "expected CircularDependency in cross-thread cycle, got ({r1:?}, {r2:?})"
+  );
+  Ok(())
+}
