@@ -12,17 +12,17 @@ use cordis_cli::{
   BUILTIN_SERVICE_FEATURES, BootOptions, CheckOptions, CheckStatus, CliAction, CliError, ComponentMap, ConfigValue, DEFAULT_ENV_PREFIX, DoctorFixStatus, DoctorOptions, EnvConfig, EnvError,
   EnvLoadOptions, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, InfoOptions, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, MAX_MANIFEST_YAML_EXPANDED_BYTES,
   MAX_YAML_EXPANDED_BYTES, NativeRuntime, PatchOptions, PathSegment, SignLedgerOptions, VerifyLedgerOptions, WorkerConfig, apply_patches, build_logger, build_spec_spawner, builtin_service_feature,
-  check_yaml_content, compiled_features, format_doctor_report, format_info, interpolate_env_with, load_secret_key, load_secret_key_async, load_trust_store_from_paths, load_wasm_manifest_file,
-  overlay_layers_to_patches, parse_args, parse_cli_config_value, parse_fs_intercept, parse_logger_intercept, parse_overlay_yaml, parse_yaml, parse_yaml_with_limits, resolve_cli_env_files,
-  resolve_core_scalar, resolve_overlay_paths, run_doctor, run_sign_ledger, run_verify_ledger, try_collect_info, try_resolve_env_files, validate_builtin_service_config, validate_mode_name,
-  validate_secret_key_permissions,
+  check_yaml_content, compiled_features, dump_yaml, format_doctor_report, format_info, interpolate_env_with, load_secret_key, load_secret_key_async, load_trust_store_from_paths,
+  load_wasm_manifest_file, overlay_layers_to_patches, parse_args, parse_cli_config_value, parse_fs_intercept, parse_logger_intercept, parse_overlay_yaml, parse_yaml, parse_yaml_with_limits,
+  resolve_cli_env_files, resolve_core_scalar, resolve_overlay_paths, run_doctor, run_sign_ledger, run_verify_ledger, try_collect_info, try_resolve_env_files, validate_builtin_service_config,
+  validate_mode_name, validate_secret_key_permissions,
 };
 #[cfg(feature = "builder")]
 use cordis_cli::{BuildError, validate_rust_plugin_source};
 #[cfg(feature = "json")]
 use cordis_cli::{
-  ConfigFormat, ConfigOptions, ConfigOutput, DependencyGraphSnapshot, GraphFormat, REDACTED_VALUE, dump_json, dump_json_array, dump_yaml, format_dependency_graph, format_report_json,
-  matches_env_watch_path, run_check, run_config,
+  ConfigFormat, ConfigOptions, ConfigOutput, DependencyGraphSnapshot, GraphFormat, REDACTED_VALUE, dump_json, dump_json_array, format_dependency_graph, format_report_json, matches_env_watch_path,
+  run_check, run_config,
 };
 #[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 use cordis_cli::{builtin_config_schema, decl_wasm_manifest_schema, export_config_json_schema, export_schema_type_json_schema, run_schema, run_schema_file, run_schema_for_type};
@@ -2641,6 +2641,7 @@ fn yaml_dump_quotes_literal_merge_key_and_parser_restricts_merge_keys() {
   assert_eq!(literal.get("<<"), Some(&cfg_val!("hello")));
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn run_config_diff_key_reports_not_found_when_missing_in_both_modes() {
   let dir = TestProject::new("config-diff-missing-key");
@@ -2674,7 +2675,7 @@ fn run_config_diff_key_reports_not_found_when_missing_in_both_modes() {
   assert!(empty_json.contains("\"added\": {}") && empty_json.contains("\"removed\": {}") && empty_json.contains("\"changed\": {}"), "expected empty diff: {empty_json}");
 }
 
-#[cfg(feature = "json")]
+#[cfg(all(feature = "json", feature = "builder"))]
 #[test]
 fn cli_verbose_emits_stderr_diagnostics_and_preserves_stdout_for_config_check_doctor_info() {
   let dir = TestProject::new("cli-verbose-config-diag");

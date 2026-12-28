@@ -1542,6 +1542,10 @@ crate::common::mt_test!(run_build_watch_loop_rebuilds_non_rust_plugin_on_watched
   let count = || std::fs::read(&count_file).map(|b| b.len()).unwrap_or(0);
   assert!(poll_until(Duration::from_secs(6), 25, || count() >= 1, |_| {}).await, "initial build should run once");
   wr(&ignored_file, "docs v2\n");
+  let mut debounce_wait = tokio::time::interval(Duration::from_millis(250));
+  debounce_wait.tick().await;
+  debounce_wait.tick().await;
+  assert_eq!(count(), 1, "editing unwatched README.md must not trigger rebuild");
   assert!(
     poll_until(
       Duration::from_secs(6),
@@ -1557,3 +1561,48 @@ crate::common::mt_test!(run_build_watch_loop_rebuilds_non_rust_plugin_on_watched
   let _ = shut_tx.send(());
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().unwrap(), 0);
 });
+
+#[test]
+fn dev_server_urls_resolve_wildcard_lan_ips_tls_filtering_and_formatting() {
+  use std::net::IpAddr;
+  let mixed_ips: Vec<IpAddr> = vec![
+    "127.0.0.1".parse().unwrap(),
+    "0.0.0.0".parse().unwrap(),
+    "169.254.10.20".parse().unwrap(),
+    "192.168.1.42".parse().unwrap(),
+    "192.168.1.42".parse().unwrap(),
+    "::1".parse().unwrap(),
+    "::".parse().unwrap(),
+    "fe80::1".parse().unwrap(),
+    "2001:db8:1::5".parse().unwrap(),
+  ];
+
+  // IPv4 wildcard keeps only routable IPv4 LAN IPs and uses http/https scheme.
+  let v4_http = cordis_cli::resolve_dev_server_urls_with_lan_ips("0.0.0.0", false, 8080, &mixed_ips);
+  assert_eq!(v4_http.local, "http://127.0.0.1:8080");
+  assert_eq!(v4_http.network, vec!["http://192.168.1.42:8080"]);
+
+  let v4_tls = cordis_cli::resolve_dev_server_urls_with_lan_ips("0.0.0.0", true, 8443, &mixed_ips);
+  assert_eq!(v4_tls.local, "https://127.0.0.1:8443");
+  assert_eq!(v4_tls.network, vec!["https://192.168.1.42:8443"]);
+
+  // IPv6 wildcard formats IPv6 in brackets and filters loopback/unspecified/link-local.
+  for host in ["::", "[::]"] {
+    let v6 = cordis_cli::resolve_dev_server_urls_with_lan_ips(host, true, 9443, &mixed_ips);
+    assert_eq!(v6.local, "https://[::1]:9443");
+    assert_eq!(v6.network, vec!["https://192.168.1.42:9443", "https://[2001:db8:1::5]:9443"]);
+  }
+
+  // Loopback bind never exposes LAN URLs and formats `use --host to expose`.
+  let loopback = cordis_cli::resolve_dev_server_urls_with_lan_ips("127.0.0.1", false, 3000, &mixed_ips);
+  assert_eq!(loopback.local, "http://127.0.0.1:3000");
+  assert!(loopback.network.is_empty());
+  let fmt_loopback = cordis_cli::format_dev_server_urls(&loopback);
+  assert!(fmt_loopback.contains("Local:   http://127.0.0.1:3000"), "unexpected loopback format: {fmt_loopback}");
+  assert!(fmt_loopback.contains("Network: use --host to expose"), "expected expose hint: {fmt_loopback}");
+
+  let fmt_exposed = cordis_cli::format_dev_server_urls(&v4_http);
+  assert!(fmt_exposed.contains("Local:   http://127.0.0.1:8080"), "unexpected exposed format: {fmt_exposed}");
+  assert!(fmt_exposed.contains("Network: http://192.168.1.42:8080"), "missing network URL: {fmt_exposed}");
+  assert!(!fmt_exposed.contains("use --host to expose"), "exposed format must not print expose hint: {fmt_exposed}");
+}

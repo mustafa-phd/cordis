@@ -140,12 +140,17 @@ pub(crate) async fn load_env_async(path: &str, env_opts: &EnvLoadOptions, env_ma
 fn cmd_err(verb: &str, prog: &str, detail: impl fmt::Display) -> BuildError {
   bmsg(format!("{verb} `{prog}`: {detail}"))
 }
+fn cmd_timeout_err(prog: &str, timeout: Duration) -> BuildError {
+  bmsg(format!("command `{prog}` timed out after {}ms", timeout.as_millis()))
+}
+fn take_pipe<T>(pipe: Option<T>, prog: &str, name: &str) -> BuildResult<T> {
+  pipe.ok_or_else(|| cmd_err("spawn", prog, format!("missing {name} pipe")))
+}
 #[doc(hidden)]
 pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
   cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
   let mut child = cmd.spawn().map_err(|e| cmd_err("spawn", prog, e))?;
-  let stdout = child.stdout.take().ok_or_else(|| cmd_err("spawn", prog, "missing stdout pipe"))?;
-  let stderr = child.stderr.take().ok_or_else(|| cmd_err("spawn", prog, "missing stderr pipe"))?;
+  let (stdout, stderr) = (take_pipe(child.stdout.take(), prog, "stdout")?, take_pipe(child.stderr.take(), prog, "stderr")?);
   let out_t = std::thread::spawn(move || read_stream_bounded_sync(stdout, max_output_bytes));
   let err_t = std::thread::spawn(move || read_stream_bounded_sync(stderr, max_output_bytes));
   let cleanup = |child: &mut std::process::Child, out_t: std::thread::JoinHandle<_>, err_t: std::thread::JoinHandle<_>| {
@@ -157,7 +162,7 @@ pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, tim
       Ok(Some(st)) => break st,
       Ok(None) => {
         let now = Instant::now();
-        let false = now >= deadline else { return (cleanup(&mut child, out_t, err_t), Err(bmsg(format!("command `{prog}` timed out after {}ms", timeout.as_millis())))).1 };
+        let false = now >= deadline else { return (cleanup(&mut child, out_t, err_t), Err(cmd_timeout_err(prog, timeout))).1 };
         std::thread::sleep(Duration::from_millis(5).min(deadline - now));
       }
       Err(e) => return (cleanup(&mut child, out_t, err_t), Err(cmd_err("run", prog, e))).1,
@@ -169,8 +174,7 @@ pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, tim
 pub async fn run_command_bounded(cmd: &mut tokio::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
   cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
   let mut child = cmd.spawn().map_err(|e| cmd_err("spawn", prog, e))?;
-  let stdout = child.stdout.take().ok_or_else(|| cmd_err("spawn", prog, "missing stdout pipe"))?;
-  let stderr = child.stderr.take().ok_or_else(|| cmd_err("spawn", prog, "missing stderr pipe"))?;
+  let (stdout, stderr) = (take_pipe(child.stdout.take(), prog, "stdout")?, take_pipe(child.stderr.take(), prog, "stderr")?);
   let fut = async {
     let (out_res, err_res, wait_res) = tokio::join!(read_stream_bounded(stdout, max_output_bytes), read_stream_bounded(stderr, max_output_bytes), child.wait());
     Ok::<_, std::io::Error>((wait_res?, out_res?, err_res?))
@@ -178,7 +182,7 @@ pub async fn run_command_bounded(cmd: &mut tokio::process::Command, prog: &str, 
   match tokio::time::timeout(timeout, fut).await {
     Ok(Ok(triple)) => Ok(triple),
     Ok(Err(e)) => Err(cmd_err("run", prog, e)),
-    Err(_) => (_ = (child.kill().await, child.wait().await), Err(bmsg(format!("command `{prog}` timed out after {}ms", timeout.as_millis())))).1,
+    Err(_) => (_ = (child.kill().await, child.wait().await), Err(cmd_timeout_err(prog, timeout))).1,
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
