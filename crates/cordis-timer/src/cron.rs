@@ -114,22 +114,28 @@ mod tz {
       Self { fold, ..self }
     }
   }
+  macro_rules! impl_validated_serde {
+    ($($ty:ty),+ $(,)?) => {
+      $(
+        impl Serialize for $ty {
+          fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            Self::serialize(self, s)
+          }
+        }
+        impl<'de> Deserialize<'de> for $ty {
+          fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Self::deserialize(d)?.validate().map_err(serde::de::Error::custom)
+          }
+        }
+      )+
+    };
+  }
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(remote = "Self")]
   pub enum DstTransition {
     MonthWeekDay { month: u8, week: u8, weekday: u8, time_secs: i32 },
     Julian1 { day: u16, time_secs: i32 },
     Julian0 { day: u16, time_secs: i32 },
-  }
-  impl Serialize for DstTransition {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      Self::serialize(self, s)
-    }
-  }
-  impl<'de> Deserialize<'de> for DstTransition {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      Self::deserialize(d)?.validate().map_err(serde::de::Error::custom)
-    }
   }
   fn check_range<T: PartialOrd + fmt::Display>(val: T, min: T, max: T, label: &str) -> Result<(), CronError> {
     (val >= min && val <= max).then_some(()).ok_or_else(|| CronError(format!("DST transition {label} {val} out of range ({min}..={max})")))
@@ -171,16 +177,7 @@ mod tz {
     start: DstTransition,
     end: DstTransition,
   }
-  impl Serialize for DstRule {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      Self::serialize(self, s)
-    }
-  }
-  impl<'de> Deserialize<'de> for DstRule {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      Self::deserialize(d)?.validate().map_err(serde::de::Error::custom)
-    }
-  }
+  impl_validated_serde!(DstTransition, DstRule);
   #[derive(Clone, Copy)]
   pub(super) struct OffsetSegment(pub(super) i64, pub(super) i64, pub(super) i32, pub(super) i32, pub(super) i32, pub(super) bool);
   impl DstRule {
@@ -277,21 +274,7 @@ mod tz {
       }
     }
     fn offset_at_utc(&self, utc_secs: i64) -> i32 {
-      let n = self.transitions.len();
-      if n == 0 {
-        return self.footer.map_or(self.initial_offset, |f| f.offset_at_utc(utc_secs));
-      }
-      if utc_secs < self.transitions[0] {
-        return self.initial_offset;
-      }
-      if utc_secs >= self.transitions[n - 1] {
-        return match self.footer {
-          Some(f) => f.offset_at_utc(utc_secs),
-          None => self.offset_at_index(n - 1),
-        };
-      }
-      let idx = self.transitions.partition_point(|&t| t <= utc_secs) - 1;
-      self.offset_at_index(idx)
+      self.segment_at_utc(utc_secs, true).map_or(self.std_offset_secs, |seg| seg.2)
     }
     pub(super) fn segment_at_utc(&self, utc_secs: i64, allow_approx: bool) -> Option<OffsetSegment> {
       const MIN_BOUND: i64 = i64::MIN / 2;
