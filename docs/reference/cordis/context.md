@@ -18,10 +18,23 @@ Component, service, and event methods on `Context` are documented on their respe
 | Method                | Signature                                       | Description                                                                                                                             |
 | --------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `Context::new`        | `pub fn new() -> Self`                          | Creates a new root `Context` with its own root `Fiber`, service registry, component registry, and event bus. Also implements `Default`. |
-| `Context::root`       | `pub fn root(&self) -> Context`                 | Returns a `Context` bound to the root `Fiber` of this runtime.                                                                          |
 | `Context::fiber`      | `pub fn fiber(&self) -> &Fiber`                 | Returns the `Fiber` that owns this `Context`.                                                                                           |
 | `Context::generation` | `pub fn generation(&self) -> u64`               | Returns the fiber generation counter at which this `Context` was created (used to detect stale contexts after restarts).                |
 | `Context::ptr_eq`     | `pub fn ptr_eq(&self, other: &Context) -> bool` | Returns `true` if both `Context` handles share the exact same underlying `Arc` state.                                                   |
+
+## `RootHandle`
+
+`RootHandle` (`cordis_core::RootHandle`) is the privileged root capability handle for a Cordis runtime. Child contexts cannot escalate to the root fiber (`Context::root` is intentionally not exposed). Because `RootHandle` implements `Deref<Target = Context>`, root holders can call both `RootHandle` methods and all `Context` methods directly.
+
+| Method / Trait                 | Signature                                                     | Description                                                                                                 |
+| ------------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `RootHandle::new`              | `pub fn new() -> Self`                                        | Creates a new Cordis runtime and returns its privileged `RootHandle` (also implements `Default`).           |
+| `RootHandle::context`          | `pub fn context(&self) -> &Context`                           | Borrows the underlying root `Context`.                                                                      |
+| `RootHandle::into_context`     | `pub fn into_context(self) -> Context`                        | Consumes the `RootHandle` and returns the underlying `Context` without root-only capabilities.              |
+| `Deref<Target = Context>`      | `fn deref(&self) -> &Context`                                 | Dereferences directly to the root `Context`, allowing root holders to invoke any `Context` method directly. |
+| `RootHandle::service_provider` | `pub fn service_provider(&self, name: &str) -> Option<Fiber>` | Returns the `Fiber` currently providing the named service, if any.                                          |
+
+Unscoped event introspection and global event-bus controls on `RootHandle` are documented in [Events](./events.md).
 
 ## Derivation, Scopes & Metadata
 

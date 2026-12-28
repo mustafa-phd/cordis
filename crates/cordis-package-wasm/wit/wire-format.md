@@ -96,15 +96,15 @@ Supporting types:
 
 Outbound HTTP client with SSRF protection, redirect validation, and bounded streaming for bodies exceeding `max_payload_bytes` (default `1 MiB`). Subject to `allowed_outbound_hosts`, `max_outbound_http_timeout_ms` (default `60_000` ms), and `max_open_http_streams` (default `16`).
 
-| Method                | Request Struct                                                                                                                  | Response Struct                                                                          |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `request`             | `HttpRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> }`           | `HttpResponse { status: u16, headers: Vec<(String, String)>, body: Vec<u8> }`            |
-| `stream_open`         | `HttpStreamOpenRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> }` | `HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> }` |
+| Method                | Request Struct                                                                                                                  | Response Struct                                                                           |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `request`             | `HttpRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> }`           | `HttpResponse { status: u16, headers: Vec<(String, String)>, body: Vec<u8> }`             |
+| `stream_open`         | `HttpStreamOpenRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> }` | `HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> }`  |
 | `stream_read`         | `HttpStreamReadRequest { stream_id: u64, max_bytes: Option<u32> }`                                                              | `HttpStreamReadOutcome` (`Chunk(HttpStreamReadResponse)` \| `Closed { message: String }`) |
-| `stream_close`        | `HttpStreamCloseRequest { stream_id: u64 }`                                                                                     | `HttpStreamCloseResponse { closed: bool }`                                               |
-| `stream_request_open` | `HttpStreamRequestOpenRequest { method: String, url: String, headers: Vec<(String, String)>, timeout_ms: Option<u64> }`         | `HttpStreamRequestOpenResponse { stream_id: u64 }`                                       |
-| `stream_write`        | `HttpStreamWriteRequest { stream_id: u64, chunk: Vec<u8> }`                                                                     | `HttpStreamWriteResponse { written: u32 }`                                               |
-| `stream_finish`       | `HttpStreamFinishRequest { stream_id: u64 }`                                                                                    | `HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> }` |
+| `stream_close`        | `HttpStreamCloseRequest { stream_id: u64 }`                                                                                     | `HttpStreamCloseResponse { closed: bool }`                                                |
+| `stream_request_open` | `HttpStreamRequestOpenRequest { method: String, url: String, headers: Vec<(String, String)>, timeout_ms: Option<u64> }`         | `HttpStreamRequestOpenResponse { stream_id: u64 }`                                        |
+| `stream_write`        | `HttpStreamWriteRequest { stream_id: u64, chunk: Vec<u8> }`                                                                     | `HttpStreamWriteResponse { written: u32 }`                                                |
+| `stream_finish`       | `HttpStreamFinishRequest { stream_id: u64 }`                                                                                    | `HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> }`  |
 
 ### 3.4 `fs` (`SERVICE_FS = "fs"`)
 
