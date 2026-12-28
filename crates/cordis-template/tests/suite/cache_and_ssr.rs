@@ -1757,11 +1757,53 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
   async fn run_case_with_advance(
     cfg: TemplateConfig, resolver: Option<ResolverMode>, head: Option<RenderHead>, stream: bool, entered: Arc<tokio::sync::Notify>, advance: Duration,
   ) -> (u16, String, Vec<String>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context as TaskContext, Poll, Wake, Waker};
+    struct WakeCounter {
+      wakes: AtomicUsize,
+      notify: tokio::sync::Notify,
+    }
+    impl Wake for WakeCounter {
+      fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+      }
+      fn wake_by_ref(self: &Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_one();
+      }
+    }
+    let has_head = head.is_some();
     let mut fut = std::pin::pin!(run_case(cfg, resolver, head, stream));
-    tokio::select! {
-      biased;
-      _ = entered.notified() => {}
-      res = &mut fut => panic!("expected slow case to enter pending future before completing: {res:?}"),
+    let counter = Arc::new(WakeCounter { wakes: AtomicUsize::new(0), notify: tokio::sync::Notify::new() });
+    let waker = Waker::from(Arc::clone(&counter));
+    fn poll_once<F: std::future::Future>(f: &mut std::pin::Pin<&mut F>, waker: &Waker) -> Option<F::Output> {
+      let mut cx = TaskContext::from_waker(waker);
+      match f.as_mut().poll(&mut cx) {
+        Poll::Ready(res) => Some(res),
+        Poll::Pending => None,
+      }
+    }
+    let (mut got_entered, mut wakes_at_enter) = (false, 0usize);
+    while !got_entered {
+      wakes_at_enter = counter.wakes.load(Ordering::SeqCst);
+      if let Some(res) = poll_once(&mut fut, &waker) {
+        panic!("expected slow case to enter pending future before completing: {res:?}");
+      }
+      tokio::select! {
+        biased;
+        _ = entered.notified() => got_entered = true,
+        _ = counter.notify.notified() => {}
+      }
+    }
+    // When RenderHead runs concurrently with spawn_blocking template eval, wait for the blocking
+    // render task to complete and settle into try_join's Done state before jumping virtual time.
+    if has_head {
+      if counter.wakes.load(Ordering::SeqCst) == wakes_at_enter {
+        counter.notify.notified().await;
+      }
+      if poll_once(&mut fut, &waker).is_some() {
+        panic!("expected slow head case to stay pending after render settled");
+      }
     }
     let _resume = ResumeTimeOnDrop;
     tokio::time::pause();
@@ -2150,12 +2192,52 @@ async fn mounted_routes_share_single_unified_render_timeout_deadline_across_phas
   svc.register_template("two_phase.cordis", r#"<!doctype html><html><head></head><body><slot name="slow">fb</slot></body></html>"#).unwrap();
   mount_template_route(&ctx, "/two-phase", "two_phase.cordis", |_| HashMap::new()).unwrap();
 
-  // Phase 1 (async slot = 35ms) + Phase 2 (async head = 35ms) = 70ms > 50ms unified deadline -> must time out with 500!
-  let mut fut = Box::pin(inject_bytes(&server, "/two-phase"));
+  // Concurrent async slot (35ms) + async head (35ms) complete in ~35ms < 50ms unified deadline -> 200 OK!
+  let (st_ok, _, body_ok) = tokio::time::timeout(Duration::from_secs(1), inject_bytes(&server, "/two-phase")).await.unwrap();
+  assert_eq!(st_ok, 200, "concurrent slot + head under 50ms deadline must succeed: {body_ok}");
+  assert!(body_ok.contains("<p>done</p>") && body_ok.contains(r#"<meta name="late" content="1">"#), "expected slot and head output: {body_ok}");
+
+  // Sequential phases exceeding the single unified 50ms deadline (35ms head + 35ms streaming in-order slot = 70ms > 50ms) still fail!
+  let cfg_stream = TemplateConfig {
+    render_options: RenderOptions::default()
+      .with_render_timeout(Some(Duration::from_millis(50)))
+      .with_boundary_timeout(None)
+      .with_streaming_mode(cordis_ssr::StreamingMode::InOrder)
+      .with_error_mode(ErrorMode::Strict),
+    ..Default::default()
+  };
+  let (ctx_s, server_s, svc_s) = start_server_with_templates(Some(cfg_stream)).await;
+  let mut head_s = RenderHead::new();
+  head_s.register_async_fn(|_| async {
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    vec![h("meta").attr("name", "late").attr("content", "1")]
+  });
+  let _hp_s = ctx_s.provide_named("std:ssr", Arc::new(head_s)).unwrap();
+  svc_s.register_async_slot("slow", || async {
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    Ok("<p>done</p>".into())
+  });
+  svc_s.register_template("two_phase.cordis", r#"<!doctype html><html><head></head><body><slot name="slow">fb</slot></body></html>"#).unwrap();
+  cordis_template::mount_template_stream_route(&ctx_s, "/two-phase-stream", "two_phase.cordis", |_| HashMap::new()).unwrap();
+  let mut fut = Box::pin(async {
+    use futures_util::StreamExt as _;
+    let resp = server_s.inject(crate::get_req("/two-phase-stream")).await;
+    let mut stream_err = false;
+    if let cordis_server::FinalizedBody::Stream { stream, .. } = resp.body {
+      let mut s = stream.into_inner().unwrap();
+      while let Some(chunk) = s.next().await {
+        if chunk.is_err() {
+          stream_err = true;
+        }
+      }
+    }
+    (resp.status, stream_err)
+  });
   tokio::select! { biased; _ = &mut fut => panic!("expected pending before 50ms"), _ = tokio::time::sleep(Duration::from_millis(49)) => {} }
   tokio::time::advance(Duration::from_millis(5)).await;
-  let (st, _, _) = tokio::time::timeout(Duration::from_secs(1), fut).await.unwrap();
-  assert_eq!(st, 500, "combined phases exceeding 1x render_timeout must fail with 500");
+  let (st, stream_err) = tokio::time::timeout(Duration::from_secs(1), fut).await.unwrap();
+  assert!(st == 500 || stream_err, "combined phases exceeding 1x render_timeout must fail (status={st}, stream_err={stream_err})");
+  ctx_s.fiber().dispose().await.unwrap();
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -2712,4 +2794,191 @@ fn resolved_cache_sharded_versions_preserve_cross_shard_inserts_under_concurrent
   let after = svc.render_context_for(&cross_paths[0]).unwrap();
   assert!(!Arc::ptr_eq(&before.components, &after.components));
   assert_eq!(svc.render(&cross_paths[0], &HashMap::new()).unwrap().html, "<div><span>leaf-v2</span></div>");
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_http_routes_run_head_hooks_concurrently_with_async_slots_and_handle_aborts() {
+  use crate::{extract_csp_nonce, inject_bytes, inject_stream, start_server_with_templates};
+  use cordis_ssr::{ErrorMode, Html, RenderHead, RenderOptions, h};
+  use cordis_template::{TemplateConfig, mount_template_route, mount_template_stream_route};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct DropCounter(Arc<AtomicUsize>);
+  impl Drop for DropCounter {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  // 1. Non-streaming route: async slot and async RenderHead hook synchronize on a Barrier(2),
+  // proving true overlapping execution rather than a sequential render-then-head waterfall,
+  // while preserving shared ResponseMeta headers and single-emission bootstrap scripts/content.
+  let cfg = TemplateConfig {
+    render_options: RenderOptions::default().with_emit_link_headers(true).with_bootstrap_script_content("window.__CONCURRENT__=1;").with_bootstrap_scripts(["/boot.js"]),
+    ..Default::default()
+  };
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+  let barrier = Arc::new(tokio::sync::Barrier::new(2));
+  let (b_slot, b_head) = (Arc::clone(&barrier), Arc::clone(&barrier));
+  svc.register_async_slot("widget", move || {
+    let b = Arc::clone(&b_slot);
+    async move {
+      b.wait().await;
+      Ok("<section>widget</section>".into())
+    }
+  });
+  let mut head = RenderHead::new();
+  head.register_async_fn(move |page| {
+    let b = Arc::clone(&b_head);
+    let resp = page.response.clone();
+    async move {
+      b.wait().await;
+      resp.insert_header("x-head-concurrent", "yes");
+      vec![h("meta").attr("name", "concurrent").attr("content", "ok")]
+    }
+  });
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  svc.register_template("concurrent.cordis", "<!DOCTYPE html><html><head></head><body><slot name=\"widget\">fb</slot></body></html>").unwrap();
+  mount_template_route(&ctx, "/concurrent-buf", "concurrent.cordis", |_| HashMap::new()).unwrap();
+
+  let (st, hdrs, body) = tokio::time::timeout(Duration::from_secs(5), inject_bytes(&server, "/concurrent-buf"))
+    .await
+    .expect("non-streaming async slot and RenderHead hook must overlap concurrently (not deadlock sequentially)");
+  assert_eq!(st, 200);
+  assert_eq!(hdrs.get("x-head-concurrent"), Some("yes"));
+  assert!(body.contains(r#"<meta name="concurrent" content="ok">"#), "missing head node: {body}");
+  assert!(body.contains("<section>widget</section>"), "missing slot output: {body}");
+  let nonce = extract_csp_nonce(hdrs.get("content-security-policy").expect("CSP header"));
+  let exp_inline = format!(r#"<script nonce="{nonce}">window.__CONCURRENT__=1;</script>"#);
+  let exp_script = format!(r#"<script nonce="{nonce}" src="/boot.js" async></script>"#);
+  assert_eq!(body.matches(&exp_inline).count(), 1, "inline bootstrap script must appear once: {body}");
+  assert_eq!(body.matches(&exp_script).count(), 1, "bootstrap script must appear once: {body}");
+  let links: Vec<&str> = hdrs.get_all("link").into_iter().collect();
+  assert_eq!(links, vec!["</boot.js>; rel=preload; as=script"]);
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. Streaming route: template evaluation (spawn_blocking) and async RenderHead hook overlap concurrently.
+  let (ctx_s, server_s, svc_s) = start_server_with_templates(None).await;
+  let (tx_eval, rx_eval) = tokio::sync::oneshot::channel::<()>();
+  let (tx_head, rx_head) = std::sync::mpsc::sync_channel::<()>(1);
+  let tx_eval = Arc::new(std::sync::Mutex::new(Some(tx_eval)));
+  let rx_head = Arc::new(std::sync::Mutex::new(rx_head));
+  svc_s.register_host_fn("sync_point", move |_| {
+    if let Some(tx) = tx_eval.lock().unwrap().take() {
+      let _ = tx.send(());
+    }
+    rx_head.lock().unwrap().recv().map_err(|e| e.to_string())?;
+    Ok(TemplateValue::String("stream-ok".into()))
+  });
+  let rx_eval = Arc::new(tokio::sync::Mutex::new(Some(rx_eval)));
+  let mut head_s = RenderHead::new();
+  head_s.register_async_fn(move |page| {
+    let tx_head = tx_head.clone();
+    let rx_eval = Arc::clone(&rx_eval);
+    let resp = page.response.clone();
+    async move {
+      let _ = tx_head.send(());
+      if let Some(rx) = rx_eval.lock().await.take() {
+        let _ = rx.await;
+      }
+      resp.insert_header("x-stream-head", "ok");
+      vec![h("meta").attr("name", "stream-concurrent").attr("content", "1")]
+    }
+  });
+  let _hp_s = ctx_s.provide_named("std:ssr", Arc::new(head_s)).unwrap();
+  svc_s.register_template("stream_concurrent.cordis", "<!DOCTYPE html><html><head></head><body><p>{sync_point()}</p></body></html>").unwrap();
+  mount_template_stream_route(&ctx_s, "/concurrent-stream", "stream_concurrent.cordis", |_| HashMap::new()).unwrap();
+
+  let (st_s, hdrs_s, body_s) =
+    tokio::time::timeout(Duration::from_secs(5), inject_stream(&server_s, "/concurrent-stream")).await.expect("streaming template evaluation and RenderHead hook must overlap concurrently");
+  assert_eq!(st_s, 200);
+  assert_eq!(hdrs_s.get("x-stream-head"), Some("ok"));
+  assert!(body_s.contains(r#"<meta name="stream-concurrent" content="1">"#), "missing streaming head node: {body_s}");
+  assert!(body_s.contains("<p>stream-ok</p>"), "missing streaming body: {body_s}");
+  ctx_s.fiber().dispose().await.unwrap();
+
+  // 3. Error cancellation: strict slot failure immediately cancels/drops an in-flight async RenderHead hook.
+  let strict_cfg = TemplateConfig { render_options: RenderOptions::default().with_error_mode(ErrorMode::Strict), ..Default::default() };
+  let (ctx_e, server_e, svc_e) = start_server_with_templates(Some(strict_cfg)).await;
+  let head_entered = Arc::new(tokio::sync::Notify::new());
+  let head_drops = Arc::new(AtomicUsize::new(0));
+  let (he_head, he_slot, hd_head) = (Arc::clone(&head_entered), Arc::clone(&head_entered), Arc::clone(&head_drops));
+  let mut head_e = RenderHead::new();
+  head_e.register_async_fn(move |_| {
+    let (entered, drops) = (Arc::clone(&he_head), Arc::clone(&hd_head));
+    async move {
+      let _guard = DropCounter(drops);
+      entered.notify_one();
+      futures_util::future::pending::<Vec<Html>>().await
+    }
+  });
+  let _hp_e = ctx_e.provide_named("std:ssr", Arc::new(head_e)).unwrap();
+  svc_e.register_async_slot("boom", move || {
+    let entered = Arc::clone(&he_slot);
+    async move {
+      entered.notified().await;
+      Err(TemplateError::Render("slot boom".into()))
+    }
+  });
+  svc_e.register_template("err_cancel.cordis", "<!DOCTYPE html><html><head></head><body><slot name=\"boom\">fb</slot></body></html>").unwrap();
+  mount_template_route(&ctx_e, "/err-cancel", "err_cancel.cordis", |_| HashMap::new()).unwrap();
+
+  let (st_e, _, _) = tokio::time::timeout(Duration::from_secs(5), inject_bytes(&server_e, "/err-cancel")).await.unwrap();
+  assert_eq!(st_e, 500, "strict slot error must return 500");
+  assert_eq!(head_drops.load(Ordering::SeqCst), 1, "in-flight RenderHead future must be dropped when sibling slot fails");
+  ctx_e.fiber().dispose().await.unwrap();
+
+  // 4. Deadline abort: when render_timeout expires in ErrorMode::Strict, both pending slot and pending head hook drop.
+  struct ResumeTimeOnDrop;
+  impl Drop for ResumeTimeOnDrop {
+    fn drop(&mut self) {
+      tokio::time::resume();
+    }
+  }
+  let to_cfg =
+    TemplateConfig { render_options: RenderOptions::default().with_error_mode(ErrorMode::Strict).with_boundary_timeout(None).with_render_timeout(Some(Duration::from_secs(1))), ..Default::default() };
+  let (ctx_t, server_t, svc_t) = start_server_with_templates(Some(to_cfg)).await;
+  let (slot_entered, head_entered_t) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+  let (slot_drops, head_drops_t) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (se, sd) = (Arc::clone(&slot_entered), Arc::clone(&slot_drops));
+  svc_t.register_async_slot("hang", move || {
+    let (entered, drops) = (Arc::clone(&se), Arc::clone(&sd));
+    async move {
+      let _guard = DropCounter(drops);
+      entered.notify_one();
+      futures_util::future::pending::<Result<String, TemplateError>>().await
+    }
+  });
+  let (he, hd) = (Arc::clone(&head_entered_t), Arc::clone(&head_drops_t));
+  let mut head_t = RenderHead::new();
+  head_t.register_async_fn(move |_| {
+    let (entered, drops) = (Arc::clone(&he), Arc::clone(&hd));
+    async move {
+      let _guard = DropCounter(drops);
+      entered.notify_one();
+      futures_util::future::pending::<Vec<Html>>().await
+    }
+  });
+  let _hp_t = ctx_t.provide_named("std:ssr", Arc::new(head_t)).unwrap();
+  svc_t.register_template("hang.cordis", "<!DOCTYPE html><html><head></head><body><slot name=\"hang\">fb</slot></body></html>").unwrap();
+  mount_template_route(&ctx_t, "/hang", "hang.cordis", |_| HashMap::new()).unwrap();
+
+  let mut fut = std::pin::pin!(inject_bytes(&server_t, "/hang"));
+  let (mut got_s, mut got_h) = (false, false);
+  while !got_s || !got_h {
+    tokio::select! {
+      biased;
+      _ = slot_entered.notified(), if !got_s => got_s = true,
+      _ = head_entered_t.notified(), if !got_h => got_h = true,
+      res = &mut fut => panic!("expected pending hang route before deadline: {res:?}"),
+    }
+  }
+  let _resume = ResumeTimeOnDrop;
+  tokio::time::pause();
+  tokio::time::advance(Duration::from_secs(2)).await;
+  let (st_t, _, _) = tokio::time::timeout(Duration::from_secs(5), fut).await.expect("deadline abort must complete");
+  assert_eq!(st_t, 500, "deadline timeout in Strict mode must return 500");
+  assert_eq!((slot_drops.load(Ordering::SeqCst), head_drops_t.load(Ordering::SeqCst)), (1, 1), "both pending slot and head futures must drop on deadline abort");
+  ctx_t.fiber().dispose().await.unwrap();
 }
