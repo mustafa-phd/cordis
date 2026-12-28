@@ -341,7 +341,7 @@ pub(crate) fn collect_template_paths_in_dir(canon_root: &Path, anchor: &cordis_f
   out
 }
 #[cfg(feature = "template")]
-pub(crate) type TemplateReadError = (PathBuf, PathBuf, std::io::Error);
+type TemplateReadError = (PathBuf, PathBuf, std::io::Error);
 #[cfg(feature = "template")]
 pub(crate) fn read_templates_under_dir(root: &Path, max_artifacts: usize, max_source_bytes: usize) -> (Vec<(PathBuf, PathBuf, String)>, Vec<TemplateReadError>) {
   let canon_root = match std::fs::canonicalize(root) {
@@ -648,7 +648,7 @@ impl NativeRuntime {
     };
     let wasm_fs = Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?;
     let _wasm_fs_mount = wasm_fs.mount("file:", Arc::new(LocalFs::confined(wasm_confined_root))).map_err(StartupError::boot)?;
-    let fs_scope = crate::wasm_bridges::WasmFsScope::new(wasm_fs.with_intercept(intercept).map_err(StartupError::boot)?, base_url.clone()).map_err(StartupError::boot)?;
+    let fs_scope = crate::wasm_bridges::WasmFsScope::new(wasm_fs.with_intercept(intercept).map_err(StartupError::boot)?, base_url).map_err(StartupError::boot)?;
     ctx.provide_named(cordis_package_wasm::wire::services::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
     let (icfg_env, icfg_pfx) =
       (Some(Arc::new(env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())), config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned));
@@ -736,8 +736,7 @@ impl NativeRuntime {
     } else {
       (Vec::new(), EnvWatchGuard::new(), None)
     };
-    let include =
-      Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs.clone(), icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot)).await.map_err(StartupError::boot)?;
+    let include = Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs, icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot)).await.map_err(StartupError::boot)?;
     include.settle().await.map_err(StartupError::boot)?;
     include.clear_verified_boot_cache();
     let env_watch_task = env_watch_rx.map(|rx| spawn_env_watcher_task(rx, (cfg_str, config.env.clone(), penv, include.clone(), Arc::clone(&bridges.live_env), env_reload.clone(), logger.clone())));
@@ -1049,9 +1048,10 @@ async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) ->
   for (dir, names) in by_dir {
     let Ok(url) = Url::from_directory_path(&dir) else { continue };
     let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| matches_env_watch_path(&names, rel, is_dir)));
-    if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter), recursive: true }).await {
+    if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter), recursive: false }).await {
       let tx_c = tx.clone();
-      handles.push((w.clone(), w.on_change(move |_| _ = tx_c.try_send(()))));
+      let unsub = w.on_change(move |_| _ = tx_c.try_send(()));
+      handles.push((w, unsub));
     }
   }
   if handles.is_empty() { (Vec::new(), None) } else { (handles, Some(rx)) }

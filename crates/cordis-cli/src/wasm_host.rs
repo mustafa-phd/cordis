@@ -65,7 +65,7 @@ impl WasmManifestRegistry {
   pub(crate) fn from_map(map: HashMap<String, WasmPluginManifest>) -> Self {
     Self { by_decl_id: HashMap::new(), by_stem: map, synthetic_cli_ids: HashSet::new() }
   }
-  pub(crate) fn is_synthetic_cli_id(&self, id: &str) -> bool {
+  fn is_synthetic_cli_id(&self, id: &str) -> bool {
     self.synthetic_cli_ids.contains(id)
   }
   pub(crate) fn resolve(&self, decl_id: Option<&str>, name: &str) -> Option<&WasmPluginManifest> {
@@ -77,7 +77,7 @@ impl WasmManifestRegistry {
   pub(crate) fn all_manifests(&self) -> impl Iterator<Item = (&str, &WasmPluginManifest)> {
     self.by_decl_id.iter().chain(self.by_stem.iter()).map(|(k, v)| (k.as_str(), v))
   }
-  pub(crate) fn to_flat_map(&self) -> HashMap<String, WasmPluginManifest> {
+  fn to_flat_map(&self) -> HashMap<String, WasmPluginManifest> {
     self.all_manifests().map(|(k, v)| (k.to_owned(), v.clone())).collect()
   }
 }
@@ -1271,7 +1271,7 @@ pub(crate) async fn spawn_wasm_inner_fiber(
       }
       let (fid, tbl) = (ctx.fiber().id(), table.clone());
       let reload_context = Some(WasmDeclReloadContext {
-        decl: (*cur).clone(),
+        decl: Arc::unwrap_or_clone(cur),
         preloaded_manifest: preloaded_manifest.clone(),
         decl_inject: decl_inject.clone(),
         base_dir: base_dir.clone(),

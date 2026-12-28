@@ -360,8 +360,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
           let updated_specs = {
             let mut guard = lock(&bg_state);
             guard.2 = next_env;
-            updated.map(|(new_specs, new_ws, changed)| {
-              let for_trust = new_specs.clone();
+            updated.and_then(|(new_specs, new_ws, changed)| {
+              let for_trust = (!allow_unsigned_bg).then(|| new_specs.clone());
               _ = ((guard.0, guard.1) = (new_specs, new_ws), dirty.extend(changed));
               for_trust
             })
@@ -714,9 +714,9 @@ impl WatchReloadSpec {
     }
   }
 }
-async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, fs_debounce_ms: u64, filter: WatchFilter, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), event: DevWatchEvent) {
+async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, opts: WatchOptions, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), event: DevWatchEvent) {
   if let Ok(url) = Url::from_directory_path(dir)
-    && let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: true }).await
+    && let Ok(w) = fs.watch_async_with(url, opts).await
   {
     let (tx_i, ov_i) = (sink.0.clone(), Arc::clone(sink.1));
     let unsub = w.on_change(move |_| _ = matches!(tx_i.try_send(event.clone()), Err(mpsc::error::TrySendError::Full(_))).then(|| ov_i.store(true, Ordering::Release)));
@@ -729,12 +729,12 @@ async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, t
     (cfg.file_name().and_then(|s| s.to_str()).unwrap_or("cordis.yml").to_owned(), cfg.file_stem().and_then(|s| s.to_str()).unwrap_or("cordis").to_owned(), parent_dir_or_dot(cfg).to_path_buf());
   if let Some(canon_dir) = tokio::task::spawn_blocking(move || std::fs::canonicalize(&parent).ok()).await.ok().flatten() {
     let filter = WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| {
-      !is_dir && {
-        let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
-        base == file_name || (!stem.is_empty() && base.strip_prefix(&stem).is_some_and(|r| r.starts_with('.') && (r.ends_with(".yml") || r.ends_with(".yaml") || r.ends_with(".json"))))
-      }
+      !is_dir
+        && !rel.contains(['/', '\\'])
+        && (rel == file_name || (!stem.is_empty() && rel.strip_prefix(&stem).is_some_and(|r| r.starts_with('.') && (r.ends_with(".yml") || r.ends_with(".yaml") || r.ends_with(".json")))))
     }));
-    push_dir_watcher(&mut ws, fs, &canon_dir, fs_debounce_ms, filter, (tx, overflow), DevWatchEvent::ConfigReload).await;
+    let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: false };
+    push_dir_watcher(&mut ws, fs, &canon_dir, opts, (tx, overflow), DevWatchEvent::ConfigReload).await;
   }
   ws
 }
@@ -771,7 +771,8 @@ async fn spawn_plugin_watchers(
   for (sp, canon) in specs.iter().zip(canonicals) {
     let Some(canon) = canon else { continue };
     let filter = crate::builder::try_source_watch_filter(sp.toolchain, &sp.watch, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
-    push_dir_watcher(&mut ws, fs, &canon, fs_debounce_ms, filter, (tx, overflow), DevWatchEvent::Plugin(sp.id.clone())).await;
+    let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: true };
+    push_dir_watcher(&mut ws, fs, &canon, opts, (tx, overflow), DevWatchEvent::Plugin(sp.id.clone())).await;
   }
   Ok(ws)
 }

@@ -566,7 +566,7 @@ impl Include {
     &self, revision: u64, (effective_tree, actions): (Vec<ConfigValue>, Vec<GroupAction>), components: ComponentMap, wasm: WasmSpawnerState, digest: Option<Blake3Hash>,
   ) -> Result<bool, IncludeError> {
     let st = &self.state;
-    let prepared = prevalidate_wasm_actions_async(actions.clone(), wasm, components).await?;
+    let prepared = prevalidate_wasm_actions_async(&actions, wasm, components).await?;
     let mut inner = lock(&st.inner);
     let false = inner.disposed else { return Ok(true) };
     let true = inner.revision == revision else { return Ok(false) };
@@ -626,7 +626,7 @@ impl Include {
     let dir = st.url.join("./").unwrap_or_else(|_| st.url.clone());
     let watcher = st
       .fs
-      .watch_async_with(PathInput::from(dir), WatchOptions { filter: Some(WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)))), debounce_ms: Some(25), recursive: true })
+      .watch_async_with(PathInput::from(dir), WatchOptions { filter: Some(WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)))), debounce_ms: Some(25), recursive: false })
       .await?;
     let weak = Arc::downgrade(&self.state);
     let unsub = watcher.on_event(move |_| _ = weak.upgrade().map(|s| (s.dirty_read.store(true, Ordering::SeqCst), s.watch_notify.notify_one())));
@@ -1038,25 +1038,25 @@ fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Bla
   overlays.iter().enumerate().for_each(|(i, h)| _ = h.map(|h| (buf[32 + i * 33] = 1, buf[33 + i * 33..65 + i * 33].copy_from_slice(h.as_bytes()))));
   blake3_hash(&buf)
 }
-async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpawnerState, components: ComponentMap) -> Result<PrevalidatedWasmMap, HostError> {
+async fn prevalidate_wasm_actions_async(actions: &[GroupAction], wasm: WasmSpawnerState, components: ComponentMap) -> Result<PrevalidatedWasmMap, HostError> {
   fn has_wasm(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> bool {
     let (dis, name) = (anc_dis || is_decl_disabled(decl), crate::wasm_host::decl_name(decl));
     if name == GROUP_NAME { group_items(decl).iter().any(|item| has_wasm(item, components, dis)) } else { !dis && !components.contains(name) && is_wasm_path(name) }
   }
-  let true = actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, &components, false))) else { return Ok(HashMap::new()) };
+  let wasm_decls: Vec<ConfigValue> = actions
+    .iter()
+    .filter_map(|a| match a {
+      GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, &components, false) => Some(config.clone()),
+      _ => None,
+    })
+    .collect();
+  let false = wasm_decls.is_empty() else { return Ok(HashMap::new()) };
   let loader = wasm.ensure_loader_async().await.map_err(|e| HostError::new("WASM_LOADER_INIT_FAILED", e.to_string()))?;
   let (base_dir, manifest_registry, cli_inject, verified_manifests) = (wasm.base_dir.clone(), Arc::clone(&wasm.manifest_registry), Arc::clone(&wasm.cli_inject), wasm.verified_manifests());
   crate::blocking(
     move || {
       let (canon_base, mut group_path, mut out) = (base_dir.as_deref().and_then(|b| std::fs::canonicalize(b).ok()), Vec::new(), HashMap::new());
-      let mut stack: Vec<(usize, &ConfigValue)> = actions
-        .iter()
-        .rev()
-        .filter_map(|a| match a {
-          GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => Some((0, config)),
-          _ => None,
-        })
-        .collect();
+      let mut stack: Vec<(usize, &ConfigValue)> = wasm_decls.iter().rev().map(|config| (0, config)).collect();
       while let Some((depth, decl)) = stack.pop() {
         group_path.truncate(depth);
         let false = is_decl_disabled(decl) else { continue };
