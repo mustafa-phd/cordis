@@ -1647,6 +1647,67 @@ fn bytes_to_native_and_tls_config_digest_caching() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
+async fn bytes_to_native_zero_copy_and_outbound_bodies() {
+  use cordis_http::bytes_to_native;
+
+  // Empty buffers fast-path to empty ntex::util::Bytes.
+  assert!(bytes_to_native(Bytes::new()).is_empty());
+  assert!(bytes_to_native(Bytes::from(Vec::new())).is_empty());
+  assert!(bytes_to_native(Bytes::from(Vec::with_capacity(64))).is_empty());
+
+  // Uniquely-owned Vec-backed Bytes converts cleanly and preserves exact bytes.
+  let unique_native = bytes_to_native(Bytes::from(b"uniquely-owned-vec-payload".to_vec()));
+  assert_eq!(unique_native.as_ref(), b"uniquely-owned-vec-payload");
+
+  // Tail-sliced uniquely-owned Vec-backed Bytes preserves exact slice contents.
+  let tail_sliced = bytes_to_native(Bytes::from(b"prefix-suffix".to_vec()).slice(..6));
+  assert_eq!(tail_sliced.as_ref(), b"prefix");
+
+  // Shared/cloned Bytes falls back to copying without affecting the other clone.
+  let shared_a = Bytes::from(b"shared-payload-data".to_vec());
+  let shared_b = shared_a.clone();
+  let shared_native = bytes_to_native(shared_a);
+  assert_eq!(shared_native.as_ref(), b"shared-payload-data");
+  assert_eq!(shared_b.as_ref(), b"shared-payload-data");
+  assert_ne!(shared_native.as_ptr(), shared_b.as_ptr());
+
+  // Front-sliced Vec-backed Bytes and sliced static Bytes fall back cleanly.
+  let front_sliced = bytes_to_native(Bytes::from(b"0123456789".to_vec()).slice(4..9));
+  assert_eq!(front_sliced.as_ref(), b"45678");
+  let static_sliced = bytes_to_native(Bytes::from_static(b"hello-world").slice(6..11));
+  assert_eq!(static_sliced.as_ref(), b"world");
+
+  // End-to-end outbound RequestBody::Bytes and RequestBody::Stream exercise bytes_to_native.
+  let server = spawn_http_server(|req| async move { ok_text(req.body) }).await;
+  let (_ctx, http) = http_with_base(server.url());
+
+  let kept_clone = Bytes::from(b"shared-body".to_vec());
+  for (body, expected) in [
+    (RequestBody::bytes(Bytes::new()), b"".as_slice()),
+    (RequestBody::bytes(Bytes::from(b"owned-body".to_vec())), b"owned-body".as_slice()),
+    (RequestBody::bytes(kept_clone.clone()), b"shared-body".as_slice()),
+    (RequestBody::bytes(Bytes::from(b"xx-sliced-yy".to_vec()).slice(3..9)), b"sliced".as_slice()),
+  ] {
+    let resp = http.post("/echo").body(body).send().await.unwrap();
+    assert_eq!((resp.status, resp.bytes().await.unwrap().as_ref()), (200, expected));
+  }
+  assert_eq!(kept_clone.as_ref(), b"shared-body");
+
+  let stream_shared = Bytes::from(b"[shared]".to_vec());
+  let stream_chunks = vec![
+    Ok(Bytes::new()),
+    Ok(Bytes::from(b"[owned]".to_vec())),
+    Ok(stream_shared.clone()),
+    Ok(Bytes::from(b"__[sliced]__".to_vec()).slice(2..10)),
+    Ok(Bytes::from_static(b"!![static]!!").slice(2..10)),
+  ];
+  let stream_resp = http.post("/echo").body(RequestBody::stream(stream::iter(stream_chunks), Some("text/plain".into()))).send().await.unwrap();
+  assert_eq!((stream_resp.status, stream_resp.text().await.unwrap().as_str()), (200, "[owned][shared][sliced][static]"));
+  assert_eq!(stream_shared.as_ref(), b"[shared]");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
 async fn fluent_config_builders_timeout_drop_and_connect_codec() {
   let rf = RetryConfig::new().max_retries(3).delay(50).max_delay(500).backoff_factor(1.5).jitter(false).methods(["GET", "HEAD"]).status_codes([429, 503]);
   assert_eq!(

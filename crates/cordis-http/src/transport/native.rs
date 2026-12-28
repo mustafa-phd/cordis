@@ -194,11 +194,7 @@ fn classify_ssrf_error(err: &SsrfError, method: &str, url: &str, proxy: bool) ->
       HttpError::with_code(HttpErrorCode::DnsError, method, url, msg, None)
     }
     SsrfError::InvalidUrl | SsrfError::BlockedHostname { .. } | SsrfError::BlockedIp { .. } => {
-      if proxy {
-        HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} proxy {reason}"))
-      } else {
-        HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} {reason}"))
-      }
+      HttpError::policy_denied(if proxy { format!("{SSRF_BLOCKED_PREFIX} proxy {reason}") } else { format!("{SSRF_BLOCKED_PREFIX} {reason}") })
     }
   }
 }
@@ -261,11 +257,6 @@ struct HappyEyeballsConnector {
   block_private_ips: bool,
   allow_loopback: bool,
   preconnected: PreconnectMap,
-}
-impl HappyEyeballsConnector {
-  fn new(block_private_ips: bool, allow_loopback: bool, preconnected: PreconnectMap) -> Self {
-    Self { block_private_ips, allow_loopback, preconnected }
-  }
 }
 impl Service<SharedCfg, Connect<ntex::url::Url>> for HappyEyeballsConnector {
   type Res = Io<Base>;
@@ -721,8 +712,13 @@ fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<
         build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true)
       }
       (Some((false, ph, _, _, pa, _)), Some(p)) => build_ntex_client(HttpProxyConnector(pbase(p, ph, pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false),
-      _ if bp => build_ntex_client(HappyEyeballsConnector::new(true, lb, Rc::clone(&env.preconnected)), tls, cfg("cordis-http-direct-ssrf-noka", "cordis-http-direct-ssrf"), connect_to, true),
-      _ => build_ntex_client(HappyEyeballsConnector::new(false, lb, Rc::clone(&env.preconnected)), tls, cfg("cordis-http-direct-noka", "cordis-http-direct"), connect_to, true),
+      _ => build_ntex_client(
+        HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected) },
+        tls,
+        if bp { cfg("cordis-http-direct-ssrf-noka", "cordis-http-direct-ssrf") } else { cfg("cordis-http-direct-noka", "cordis-http-direct") },
+        connect_to,
+        true,
+      ),
     };
     (pool.insert(key.to_owned(), client.clone()), client).1
   })

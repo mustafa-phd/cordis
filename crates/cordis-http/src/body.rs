@@ -4,10 +4,12 @@ use futures_util::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, fmt, net::SocketAddr, pin::Pin, sync::Arc, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::Ordering};
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
   if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::copy_from_slice(&data) }
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
 pub fn native_to_bytes(b: ntex::util::Bytes) -> Bytes {
   if b.is_empty() { Bytes::new() } else { Bytes::from_owner(b) }
 }
