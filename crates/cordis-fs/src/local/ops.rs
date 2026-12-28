@@ -1,11 +1,13 @@
 use super::{
-  confinement::{CapDir, CapHandle, ConfinedDir, ConfinedRoot, RootCache, Target, clean_rel, clean_rel_cow, fast_confined_root, get_or_open_root, resolve_realpath_sync, resolve_rel_in_dir},
+  confinement::{
+    CapDir, CapHandle, ConfinedDir, ConfinedRoot, RootCache, Target, clean_rel, clean_rel_cow, fast_confined_root, get_or_open_root, reopen_rel_dir, resolve_realpath_sync, resolve_rel_in_dir,
+  },
   io_util::{
     Op, cap_meta, cap_to_stats, decode_os, denied, dev_ino_of, entry_type_of, err_for, inv, io_err, is_dir_err, is_escape_err, map_open_err, mismatch, not_dir, path_to_url, std_to_stats, to_entry,
     to_path, to_path_cow, to_version,
   },
   safe_open::{SafeOpenOptions, open_dir_nofollow, walk_dirs_nofollow},
-  safe_open_prim::walk_dirs_nofollow_ref,
+  safe_open_prim::{open_ambient_dir, open_dir_step, walk_dirs_nofollow_ref},
 };
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpenedBody, ResolveAndOpenResult, StatFs, Stats,
@@ -959,20 +961,13 @@ struct LocalWalkBackend {
   dir_buf: Vec<std::mem::MaybeUninit<u8>>,
 }
 fn open_walk_dir(parent: Option<&CapDir>, path: &Path) -> io::Result<CapDir> {
-  #[cfg(unix)]
-  {
-    use std::os::fd::AsFd as _;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | if parent.is_some() { OFlags::NOFOLLOW } else { OFlags::empty() };
-    let fd = parent
-      .map_or_else(|| rustix::fs::openat(rustix::fs::CWD, path, flags, rustix::fs::Mode::empty()), |p| rustix::fs::openat(p.as_fd(), path, flags, rustix::fs::Mode::empty()))
-      .map_err(io::Error::from)?;
-    Ok(CapDir::from_std_file(std::fs::File::from(fd)))
+  match parent {
+    Some(p) => open_dir_step(p, path.as_os_str(), false),
+    None => open_dir_step(&open_ambient_dir(path)?, OsStr::new("."), false),
   }
-  #[cfg(not(unix))]
-  parent.map_or_else(|| super::safe_open_prim::open_ambient_dir(path), |p| super::safe_open_prim::open_dir_step(p, path.as_os_str(), false))
 }
 fn open_rel_walk_dir(root_dir: &CapDir, rel: &Path) -> io::Result<CapDir> {
-  rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(Path::new(s)) } else { None }).try_fold(open_walk_dir(Some(root_dir), Path::new("."))?, |cur, s| open_walk_dir(Some(&cur), s))
+  reopen_rel_dir(root_dir, rel, false)
 }
 impl LocalWalkBackend {
   fn read_dir_entries(&mut self, is_conf: bool) -> FsResult<Option<Vec<DirEntry>>> {

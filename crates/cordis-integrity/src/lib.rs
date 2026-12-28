@@ -22,6 +22,31 @@ macro_rules! impl_display_error {
     impl core::error::Error for $ty {}
   };
 }
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+macro_rules! impl_seq_seed {
+  ($seed:ty => $val:ty, de: |$s:ident, $d:ident| $de:expr) => {
+    impl<'de> serde::de::DeserializeSeed<'de> for $seed {
+      type Value = $val;
+      fn deserialize<D: serde::Deserializer<'de>>(self, $d: D) -> Result<$val, D::Error> {
+        let $s = self;
+        $de
+      }
+    }
+  };
+  ($seed:ty => $val:ty, expecting: $exp:literal, de: |$s:ident, $d:ident| $de:expr, visit_seq: |$vs:ident, $seq:ident| $body:block) => {
+    impl<'de> serde::de::Visitor<'de> for $seed {
+      type Value = $val;
+      fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str($exp)
+      }
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut $seq: A) -> Result<$val, A::Error> {
+        let $vs = self;
+        $body
+      }
+    }
+    impl_seq_seed!($seed => $val, de: |$s, $d| $de);
+  };
+}
 pub mod ascii;
 #[cfg(feature = "attestation")]
 pub mod attestation;

@@ -24,8 +24,12 @@ pub fn parse_ascii_u64(b: &[u8]) -> Option<u64> {
 }
 
 /// Two-digit decimal lookup table (`00`..`99`).
-pub const DEC_DIGITS_LUT: &[u8; 200] =
-  b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+pub const DEC_DIGITS_LUT: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
 #[inline]
 fn write_pair(buf: &mut [u8], i: &mut usize, pair: usize) {
   let idx = pair * 2;
@@ -51,6 +55,18 @@ fn fmt_u64_into(mut v: u64, buf: &mut [u8]) -> usize {
 pub fn fmt_u64(v: u64, buf: &mut [u8; 20]) -> &[u8] {
   let i = fmt_u64_into(v, buf);
   &buf[i..]
+}
+#[inline]
+pub fn push_u64(out: &mut alloc::string::String, v: u64) {
+  let mut buf = [0u8; 20];
+  if let Ok(s) = core::str::from_utf8(fmt_u64(v, &mut buf)) {
+    out.push_str(s);
+  }
+}
+#[inline]
+pub fn push_u64_bytes(out: &mut alloc::vec::Vec<u8>, v: u64) {
+  let mut buf = [0u8; 20];
+  out.extend_from_slice(fmt_u64(v, &mut buf));
 }
 #[inline]
 pub fn fmt_i64(v: i64, buf: &mut [u8; 21]) -> &[u8] {

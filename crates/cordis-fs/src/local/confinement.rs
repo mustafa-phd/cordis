@@ -351,26 +351,13 @@ fn proc_fd_cstr<'a>(dir: &CapDir, buf: &'a mut [u8; 32]) -> Option<&'a CStr> {
   if fd < 0 {
     return None;
   }
-  let mut n = fd as u32;
-  let mut digits = [0u8; 10];
-  let mut d = 0usize;
-  loop {
-    digits[d] = b'0' + (n % 10) as u8;
-    d += 1;
-    n /= 10;
-    if n == 0 {
-      break;
-    }
-  }
+  let mut digits_buf = [0u8; 20];
+  let digits = cordis_integrity::ascii::fmt_u64(fd as u64, &mut digits_buf);
   buf[..PREFIX.len()].copy_from_slice(PREFIX);
-  let mut pos = PREFIX.len();
-  while d > 0 {
-    d -= 1;
-    buf[pos] = digits[d];
-    pos += 1;
-  }
-  buf[pos] = 0;
-  CStr::from_bytes_with_nul(&buf[..=pos]).ok()
+  let end = PREFIX.len() + digits.len();
+  buf[PREFIX.len()..end].copy_from_slice(digits);
+  buf[end] = 0;
+  CStr::from_bytes_with_nul(&buf[..=end]).ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -568,7 +555,7 @@ impl ConfinedRoot {
     let rd = match self {
       Self::Dir(vd) => {
         let rel = vd.rel_for(dir, url)?;
-        let entries = if rel.as_os_str().is_empty() { vd.dir.entries() } else { reopen_rel_dir(&vd.dir, &rel).and_then(|d| d.entries()) };
+        let entries = if rel.as_os_str().is_empty() { vd.dir.entries() } else { reopen_rel_dir(&vd.dir, &rel, true).and_then(|d| d.entries()) };
         Some(entries.map_err(|e| err_for(true, e, url, Op::Other))?)
       }
       Self::File { .. } => None,
@@ -718,10 +705,16 @@ fn push_target_front(queue: &mut VecDeque<OsString>, target: &Path, url: &Url) -
   comps.into_iter().rev().for_each(|c| queue.push_front(c));
   Ok(())
 }
-fn reopen_rel_dir(root_dir: &CapDir, rel: &Path) -> io::Result<CapDir> {
-  let mut comps = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None });
-  let first = comps.next().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "empty relative path"))?;
-  comps.try_fold(open_dir_step(root_dir, first, true)?, |cur, seg| open_dir_step(&cur, seg, true))
+pub(super) fn reopen_rel_dir(root_dir: &CapDir, rel: &Path, for_hop: bool) -> io::Result<CapDir> {
+  let mut comps = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None }).peekable();
+  let Some(first) = comps.next() else {
+    return open_dir_step(root_dir, OsStr::new("."), for_hop);
+  };
+  let mut cur = open_dir_step(root_dir, first, for_hop || comps.peek().is_some())?;
+  while let Some(seg) = comps.next() {
+    cur = open_dir_step(&cur, seg, for_hop || comps.peek().is_some())?;
+  }
+  Ok(cur)
 }
 pub(super) fn resolve_rel_in_dir(
   root_dir: &CapDir, root: &Path, canon_root: &Path, rel: &Path, trailing: bool, url: &Url, deep_missing: bool,
@@ -738,7 +731,7 @@ pub(super) fn resolve_rel_in_dir(
         ensure(cur_rel.pop(), || denied(url, "escapes confinement"))?;
       }
       let more = queue.as_ref().is_some_and(|q| !q.is_empty()) || comps.peek().is_some();
-      cur_dir = (!cur_rel.as_os_str().is_empty() && more).then(|| reopen_rel_dir(root_dir, &cur_rel).map_err(me)).transpose()?;
+      cur_dir = (!cur_rel.as_os_str().is_empty() && more).then(|| reopen_rel_dir(root_dir, &cur_rel, true).map_err(me)).transpose()?;
       continue;
     }
     let is_last = queue.as_ref().is_none_or(VecDeque::is_empty) && comps.peek().is_none();

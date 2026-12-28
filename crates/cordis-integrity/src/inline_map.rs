@@ -288,18 +288,65 @@ impl<K: Eq + Hash, V, const N: usize> InlineMap<K, V, N> {
   }
 }
 macro_rules! define_inline_map_iter {
-  ($(#[$ea:meta])* enum $inner:ident<$($lt:lifetime,)? K, V $(, const $n:ident: usize)?> { Inline($it:ty), Heap($ht:ty) } pub struct $name:ident<$($slt:lifetime,)? K, V $(, const $sn:ident: usize = $sdef:literal)?>; type Item = $item:ty; |$is:ident| $im:expr; |$hs:ident| $hm:expr;) => {
-    $(#[$ea])* enum $inner<$($lt,)? K, V $(, const $n: usize)?> { Inline($it), Heap($ht) }
+  (
+    $(#[$ea:meta])*
+    enum $inner:ident<$($lt:lifetime,)? K, V $(, const $n:ident: usize)?> {
+      Inline($it:ty),
+      Heap($ht:ty),
+    }
+    pub struct $name:ident<$($slt:lifetime,)? K, V $(, const $sn:ident: usize = $sdef:literal)?>;
+    type Item = $item:ty;
+    |$is:ident| $im:expr;
+    |$hs:ident| $hm:expr;
+  ) => {
+    $(#[$ea])*
+    enum $inner<$($lt,)? K, V $(, const $n: usize)?> {
+      Inline($it),
+      Heap($ht),
+    }
     pub struct $name<$($slt,)? K, V $(, const $sn: usize = $sdef)?>($inner<$($slt,)? K, V $(, $sn)?>);
     impl<$($lt,)? K, V $(, const $n: usize)?> Iterator for $name<$($lt,)? K, V $(, $n)?> {
       type Item = $item;
-      fn next(&mut self) -> Option<Self::Item> { match &mut self.0 { $inner::Inline(it) => it.find_map(|$is| $im), $inner::Heap(it) => it.find_map(|$hs| $hm) } }
+      fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+          $inner::Inline(it) => it.find_map(|$is| $im),
+          $inner::Heap(it) => it.find_map(|$hs| $hm),
+        }
+      }
     }
   };
 }
-define_inline_map_iter!(enum IterInner<'a, K, V> { Inline(core::slice::Iter<'a, Option<(K, V)>>), Heap(core::slice::Iter<'a, Option<Slot<K, V>>>) } pub struct Iter<'a, K, V>; type Item = (&'a K, &'a V); |s| s.as_ref().map(|(k, v)| (k, v)); |s| s.as_ref().map(|s| (&s.1, &s.2)););
-define_inline_map_iter!(enum IterMutInner<'a, K, V> { Inline(core::slice::IterMut<'a, Option<(K, V)>>), Heap(core::slice::IterMut<'a, Option<Slot<K, V>>>) } pub struct IterMut<'a, K, V>; type Item = (&'a K, &'a mut V); |s| s.as_mut().map(|(k, v)| (&*k, v)); |s| s.as_mut().map(|s| (&s.1, &mut s.2)););
-define_inline_map_iter!(#[allow(clippy::large_enum_variant)] enum IntoIterInner<K, V, const N: usize> { Inline(core::array::IntoIter<Option<(K, V)>, N>), Heap(alloc::vec::IntoIter<Option<Slot<K, V>>>) } pub struct IntoIter<K, V, const N: usize = 8>; type Item = (K, V); |s| s; |s| s.map(|s| (s.1, s.2)););
+define_inline_map_iter!(
+  enum IterInner<'a, K, V> {
+    Inline(core::slice::Iter<'a, Option<(K, V)>>),
+    Heap(core::slice::Iter<'a, Option<Slot<K, V>>>),
+  }
+  pub struct Iter<'a, K, V>;
+  type Item = (&'a K, &'a V);
+  |s| s.as_ref().map(|(k, v)| (k, v));
+  |s| s.as_ref().map(|s| (&s.1, &s.2));
+);
+define_inline_map_iter!(
+  enum IterMutInner<'a, K, V> {
+    Inline(core::slice::IterMut<'a, Option<(K, V)>>),
+    Heap(core::slice::IterMut<'a, Option<Slot<K, V>>>),
+  }
+  pub struct IterMut<'a, K, V>;
+  type Item = (&'a K, &'a mut V);
+  |s| s.as_mut().map(|(k, v)| (&*k, v));
+  |s| s.as_mut().map(|s| (&s.1, &mut s.2));
+);
+define_inline_map_iter!(
+  #[allow(clippy::large_enum_variant)]
+  enum IntoIterInner<K, V, const N: usize> {
+    Inline(core::array::IntoIter<Option<(K, V)>, N>),
+    Heap(alloc::vec::IntoIter<Option<Slot<K, V>>>),
+  }
+  pub struct IntoIter<K, V, const N: usize = 8>;
+  type Item = (K, V);
+  |s| s;
+  |s| s.map(|s| (s.1, s.2));
+);
 impl<K, V, const N: usize> IntoIterator for InlineMap<K, V, N> {
   type Item = (K, V);
   type IntoIter = IntoIter<K, V, N>;

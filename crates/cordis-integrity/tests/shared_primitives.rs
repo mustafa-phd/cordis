@@ -699,3 +699,37 @@ fn consolidated_hex_swar_ascii_u64_and_percent_decode_primitives() {
   assert_eq!(decode_percent_strict_into("abcd", &mut tiny), Err("destination buffer too small"));
   assert_eq!(decode_percent_strict_into("a%20bc", &mut tiny), Err("destination buffer too small"));
 }
+
+#[test]
+fn push_u64_and_push_u64_bytes_edge_values_and_append() {
+  use cordis_integrity::ascii::{push_u64, push_u64_bytes};
+
+  for v in [0u64, 1, 9, 10, 99, 100, 999, 1000, 123_456_789, u64::MAX - 1, u64::MAX] {
+    let expected = v.to_string();
+    let (mut s, mut b) = (String::new(), Vec::new());
+    push_u64(&mut s, v);
+    push_u64_bytes(&mut b, v);
+    assert_eq!(s, expected);
+    assert_eq!(b, expected.as_bytes());
+  }
+
+  let mut s = String::from("id=");
+  push_u64(&mut s, 0);
+  s.push(':');
+  push_u64(&mut s, 9);
+  s.push(':');
+  push_u64(&mut s, 10);
+  s.push(':');
+  push_u64(&mut s, u64::MAX);
+  assert_eq!(s, format!("id=0:9:10:{}", u64::MAX));
+
+  let mut b = b"len=".to_vec();
+  push_u64_bytes(&mut b, 0);
+  b.push(b',');
+  push_u64_bytes(&mut b, 9);
+  b.push(b',');
+  push_u64_bytes(&mut b, 10);
+  b.push(b',');
+  push_u64_bytes(&mut b, u64::MAX);
+  assert_eq!(b, format!("len=0,9,10,{}", u64::MAX).into_bytes());
+}
