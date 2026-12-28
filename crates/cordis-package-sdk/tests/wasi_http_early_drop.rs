@@ -1,3 +1,9 @@
+//! Native stub tests for `IncomingBodyStream` early-drop handle ordering.
+//!
+//! This test exercises the non-`wasm32` in-memory `IncomingBodyStream` stub
+//! (and its `with_drop_trace` hook) to verify child-stream-before-parent-body
+//! drop ordering on host builds. Real `wasm32-wasip2` component drop-order
+//! testing against Wasmtime lives in `crates/cordis-package-wasm/tests/`.
 #![forbid(unsafe_code)]
 #![cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 

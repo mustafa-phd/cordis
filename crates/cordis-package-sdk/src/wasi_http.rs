@@ -62,6 +62,160 @@ impl From<&str> for Method {
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsErrorPayload {
+  pub rcode: Option<String>,
+  pub info_code: Option<u16>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsAlertReceivedPayload {
+  pub alert_id: Option<u8>,
+  pub alert_message: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSizePayload {
+  pub field_name: Option<String>,
+  pub field_size: Option<u32>,
+}
+/// Structured `wasi:http/types@0.2.0` error code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorCode {
+  DnsTimeout,
+  DnsError(DnsErrorPayload),
+  DestinationNotFound,
+  DestinationUnavailable,
+  DestinationIpProhibited,
+  DestinationIpUnroutable,
+  ConnectionRefused,
+  ConnectionTerminated,
+  ConnectionTimeout,
+  ConnectionReadTimeout,
+  ConnectionWriteTimeout,
+  ConnectionLimitReached,
+  TlsProtocolError,
+  TlsCertificateError,
+  TlsAlertReceived(TlsAlertReceivedPayload),
+  HttpRequestDenied,
+  HttpRequestLengthRequired,
+  HttpRequestBodySize(Option<u64>),
+  HttpRequestMethodInvalid,
+  HttpRequestUriInvalid,
+  HttpRequestUriTooLong,
+  HttpRequestHeaderSectionSize(Option<u32>),
+  HttpRequestHeaderSize(Option<FieldSizePayload>),
+  HttpRequestTrailerSectionSize(Option<u32>),
+  HttpRequestTrailerSize(FieldSizePayload),
+  HttpResponseIncomplete,
+  HttpResponseHeaderSectionSize(Option<u32>),
+  HttpResponseHeaderSize(FieldSizePayload),
+  HttpResponseBodySize(Option<u64>),
+  HttpResponseTrailerSectionSize(Option<u32>),
+  HttpResponseTrailerSize(FieldSizePayload),
+  HttpResponseTransferCoding(Option<String>),
+  HttpResponseContentCoding(Option<String>),
+  HttpResponseTimeout,
+  HttpUpgradeFailed,
+  HttpProtocolError,
+  LoopDetected,
+  ConfigurationError,
+  InternalError(Option<String>),
+}
+impl ErrorCode {
+  pub const fn is_timeout(&self) -> bool {
+    matches!(self, Self::DnsTimeout | Self::ConnectionTimeout | Self::ConnectionReadTimeout | Self::ConnectionWriteTimeout | Self::HttpResponseTimeout)
+  }
+  pub const fn is_policy_denied(&self) -> bool {
+    matches!(self, Self::HttpRequestDenied | Self::DestinationIpProhibited)
+  }
+  pub const fn is_retryable(&self) -> bool {
+    matches!(
+      self,
+      Self::DnsTimeout
+        | Self::DestinationUnavailable
+        | Self::ConnectionRefused
+        | Self::ConnectionTerminated
+        | Self::ConnectionTimeout
+        | Self::ConnectionReadTimeout
+        | Self::ConnectionWriteTimeout
+        | Self::ConnectionLimitReached
+        | Self::HttpResponseIncomplete
+        | Self::HttpResponseTimeout
+    )
+  }
+}
+impl fmt::Display for ErrorCode {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::DnsTimeout => f.write_str("DNS timeout"),
+      Self::DnsError(p) => match (&p.rcode, p.info_code) {
+        (Some(rc), Some(code)) => write!(f, "DNS error ({rc}, code {code})"),
+        (Some(rc), None) => write!(f, "DNS error ({rc})"),
+        (None, Some(code)) => write!(f, "DNS error (code {code})"),
+        (None, None) => f.write_str("DNS error"),
+      },
+      Self::DestinationNotFound => f.write_str("destination not found"),
+      Self::DestinationUnavailable => f.write_str("destination unavailable"),
+      Self::DestinationIpProhibited => f.write_str("destination IP prohibited"),
+      Self::DestinationIpUnroutable => f.write_str("destination IP unroutable"),
+      Self::ConnectionRefused => f.write_str("connection refused"),
+      Self::ConnectionTerminated => f.write_str("connection terminated"),
+      Self::ConnectionTimeout => f.write_str("connection timeout"),
+      Self::ConnectionReadTimeout => f.write_str("connection read timeout"),
+      Self::ConnectionWriteTimeout => f.write_str("connection write timeout"),
+      Self::ConnectionLimitReached => f.write_str("connection limit reached"),
+      Self::TlsProtocolError => f.write_str("TLS protocol error"),
+      Self::TlsCertificateError => f.write_str("TLS certificate error"),
+      Self::TlsAlertReceived(p) => match (p.alert_id, &p.alert_message) {
+        (Some(id), Some(msg)) => write!(f, "TLS alert received ({id}: {msg})"),
+        (Some(id), None) => write!(f, "TLS alert received ({id})"),
+        (None, Some(msg)) => write!(f, "TLS alert received ({msg})"),
+        (None, None) => f.write_str("TLS alert received"),
+      },
+      Self::HttpRequestDenied => f.write_str("HTTP request denied"),
+      Self::HttpRequestLengthRequired => f.write_str("HTTP request length required"),
+      Self::HttpRequestBodySize(Some(n)) => write!(f, "HTTP request body size limit exceeded ({n} bytes)"),
+      Self::HttpRequestBodySize(None) => f.write_str("HTTP request body size limit exceeded"),
+      Self::HttpRequestMethodInvalid => f.write_str("HTTP request method invalid"),
+      Self::HttpRequestUriInvalid => f.write_str("HTTP request URI invalid"),
+      Self::HttpRequestUriTooLong => f.write_str("HTTP request URI too long"),
+      Self::HttpRequestHeaderSectionSize(Some(n)) => write!(f, "HTTP request header section size limit exceeded ({n} bytes)"),
+      Self::HttpRequestHeaderSectionSize(None) => f.write_str("HTTP request header section size limit exceeded"),
+      Self::HttpRequestHeaderSize(Some(p)) => write_field_size(f, "HTTP request header size limit exceeded", p),
+      Self::HttpRequestHeaderSize(None) => f.write_str("HTTP request header size limit exceeded"),
+      Self::HttpRequestTrailerSectionSize(Some(n)) => write!(f, "HTTP request trailer section size limit exceeded ({n} bytes)"),
+      Self::HttpRequestTrailerSectionSize(None) => f.write_str("HTTP request trailer section size limit exceeded"),
+      Self::HttpRequestTrailerSize(p) => write_field_size(f, "HTTP request trailer size limit exceeded", p),
+      Self::HttpResponseIncomplete => f.write_str("HTTP response incomplete"),
+      Self::HttpResponseHeaderSectionSize(Some(n)) => write!(f, "HTTP response header section size limit exceeded ({n} bytes)"),
+      Self::HttpResponseHeaderSectionSize(None) => f.write_str("HTTP response header section size limit exceeded"),
+      Self::HttpResponseHeaderSize(p) => write_field_size(f, "HTTP response header size limit exceeded", p),
+      Self::HttpResponseBodySize(Some(n)) => write!(f, "HTTP response body size limit exceeded ({n} bytes)"),
+      Self::HttpResponseBodySize(None) => f.write_str("HTTP response body size limit exceeded"),
+      Self::HttpResponseTrailerSectionSize(Some(n)) => write!(f, "HTTP response trailer section size limit exceeded ({n} bytes)"),
+      Self::HttpResponseTrailerSectionSize(None) => f.write_str("HTTP response trailer section size limit exceeded"),
+      Self::HttpResponseTrailerSize(p) => write_field_size(f, "HTTP response trailer size limit exceeded", p),
+      Self::HttpResponseTransferCoding(Some(c)) => write!(f, "HTTP response transfer coding error ({c})"),
+      Self::HttpResponseTransferCoding(None) => f.write_str("HTTP response transfer coding error"),
+      Self::HttpResponseContentCoding(Some(c)) => write!(f, "HTTP response content coding error ({c})"),
+      Self::HttpResponseContentCoding(None) => f.write_str("HTTP response content coding error"),
+      Self::HttpResponseTimeout => f.write_str("HTTP response timeout"),
+      Self::HttpUpgradeFailed => f.write_str("HTTP upgrade failed"),
+      Self::HttpProtocolError => f.write_str("HTTP protocol error"),
+      Self::LoopDetected => f.write_str("HTTP redirect loop detected"),
+      Self::ConfigurationError => f.write_str("HTTP configuration error"),
+      Self::InternalError(Some(m)) => write!(f, "HTTP internal error: {m}"),
+      Self::InternalError(None) => f.write_str("HTTP internal error"),
+    }
+  }
+}
+fn write_field_size(f: &mut fmt::Formatter<'_>, label: &str, p: &FieldSizePayload) -> fmt::Result {
+  match (&p.field_name, p.field_size) {
+    (Some(name), Some(size)) => write!(f, "{label} ({name}: {size} bytes)"),
+    (Some(name), None) => write!(f, "{label} ({name})"),
+    (None, Some(size)) => write!(f, "{label} ({size} bytes)"),
+    (None, None) => f.write_str(label),
+  }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
   InvalidHeader(String),
   InvalidStatus(u16),
@@ -78,17 +232,37 @@ pub enum HttpError {
   #[cfg(feature = "json")]
   Json(String),
   Utf8(String),
+  Wasi(ErrorCode),
   Transport(String),
   Unsupported(&'static str),
   Other(String),
 }
 impl HttpError {
+  pub const fn error_code(&self) -> Option<&ErrorCode> {
+    match self {
+      Self::Wasi(code) => Some(code),
+      _ => None,
+    }
+  }
+  pub const fn is_timeout(&self) -> bool {
+    matches!(self, Self::Wasi(code) if code.is_timeout())
+  }
+  pub const fn is_policy_denied(&self) -> bool {
+    matches!(self, Self::Wasi(code) if code.is_policy_denied())
+  }
+  pub const fn is_retryable(&self) -> bool {
+    matches!(self, Self::Wasi(code) if code.is_retryable())
+  }
   pub fn to_response(&self) -> Response {
     match self {
       Self::RequestBodyTooLarge { limit, .. } if *limit > 0 => Response::payload_too_large(format!("HTTP request body exceeds limit of {limit} bytes")),
       Self::RequestBodyTooLarge { .. } | Self::PayloadTooLarge => Response::payload_too_large("HTTP request body exceeds maximum allowed size"),
       Self::BodyTooLarge { limit, .. } if *limit > 0 => Response::bad_gateway(format!("upstream HTTP response body exceeds limit of {limit} bytes")),
       Self::BodyTooLarge { .. } => Response::bad_gateway("upstream HTTP response body exceeds maximum allowed size"),
+      Self::Wasi(code) if code.is_timeout() => Response::gateway_timeout("upstream HTTP request timed out"),
+      Self::Wasi(code) if code.is_policy_denied() => Response::forbidden("outbound HTTP request denied"),
+      Self::Wasi(ErrorCode::ConfigurationError | ErrorCode::InternalError(_)) => Response::internal_error("internal HTTP request error"),
+      Self::Wasi(_) => Response::bad_gateway("upstream HTTP request failed"),
       _ => Response::internal_error("internal HTTP request error"),
     }
   }
@@ -105,6 +279,7 @@ impl fmt::Display for HttpError {
       #[cfg(feature = "json")]
       Self::Json(m) => write!(f, "HTTP JSON error: {m}"),
       Self::Utf8(m) => write!(f, "invalid UTF-8 in HTTP body: {m}"),
+      Self::Wasi(code) => write!(f, "WASI HTTP error: {code}"),
       Self::Transport(m) => write!(f, "HTTP transport error: {m}"),
       Self::Unsupported(m) => f.write_str(m),
       Self::Other(m) => f.write_str(m),
@@ -118,7 +293,7 @@ macro_rules! impl_http_errors {
     $(impl From<$ty> for HttpError { fn from($e: $ty) -> Self { $body } } impl IntoErrorResponse for $ty { fn into_error_response(self) -> Response { HttpError::from(self).to_response() } })*
   };
 }
-impl_http_errors! { GuestError => |e| Self::Codec(e); Utf8Error => |e| Self::Utf8(e.to_string()); String => |e| Self::Other(e); &str => |e| Self::Other(String::from(e)); }
+impl_http_errors! { ErrorCode => |e| Self::Wasi(e); GuestError => |e| Self::Codec(e); Utf8Error => |e| Self::Utf8(e.to_string()); String => |e| Self::Other(e); &str => |e| Self::Other(String::from(e)); }
 #[cfg(feature = "json")]
 impl From<serde_json::Error> for HttpError {
   fn from(e: serde_json::Error) -> Self {
@@ -483,7 +658,7 @@ impl Response {
 }
 impl_response_builders!(
   raw ok => 200, created => 201;
-  status bad_request => 400, unauthorized => 401, forbidden => 403, not_found => 404, method_not_allowed => 405, payload_too_large => 413, internal_error => 500, bad_gateway => 502;
+  status bad_request => 400, unauthorized => 401, forbidden => 403, not_found => 404, method_not_allowed => 405, payload_too_large => 413, internal_error => 500, bad_gateway => 502, gateway_timeout => 504;
   str text => TEXT_CONTENT_TYPE, html => HTML_CONTENT_TYPE, json => JSON_CONTENT_TYPE;
   bytes json_bytes => JSON_CONTENT_TYPE, bytes => BYTES_CONTENT_TYPE
 );
@@ -533,14 +708,21 @@ pub trait HttpHandler {
 pub trait StreamingHttpHandler {
   fn handle(request: StreamingRequest, response: ResponseWriter) -> Result<(), HttpError>;
 }
-pub fn dispatch_handler<H: HttpHandler>(request: Request) -> Response {
-  let (is_head, limit) = (request.method == Method::Head, H::max_request_body_bytes());
-  let mut resp = if request.body.len() > limit { HttpError::RequestBodyTooLarge { size: request.body.len(), limit }.to_response() } else { H::handle(request).into_response() };
+fn finalize_response(mut resp: Response, is_head: bool) -> Response {
+  let res = resp.trailers.as_ref().filter(|t| !t.is_empty()).map(|t| validate_headers(t, true)).transpose().and_then(|_| validate_head(resp.status, &resp.headers));
+  if let Err(err) = res {
+    resp = err.to_response();
+  }
   if is_head {
     resp.body.clear();
     resp.trailers = None;
   }
   resp
+}
+pub fn dispatch_handler<H: HttpHandler>(request: Request) -> Response {
+  let (is_head, limit) = (request.method == Method::Head, H::max_request_body_bytes());
+  let resp = if request.body.len() > limit { HttpError::RequestBodyTooLarge { size: request.body.len(), limit }.to_response() } else { H::handle(request).into_response() };
+  finalize_response(resp, is_head)
 }
 fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Result<(), HttpError> {
   headers.validate().map_err(|m| HttpError::InvalidHeader(String::from(m)))?;
@@ -585,6 +767,13 @@ impl IncomingBodyStream {
     Ok(out)
   }
 }
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+enum NativeResponseSlot {
+  Unstarted,
+  Streaming(Response),
+  Finished(Response),
+  Aborted,
+}
 pub struct OutgoingBodyWriter {
   suppress_body: bool,
   #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
@@ -592,7 +781,7 @@ pub struct OutgoingBodyWriter {
   #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
   body: Option<wit::wasi::http::types::OutgoingBody>,
   #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
-  slot: Rc<RefCell<Option<Response>>>,
+  slot: Rc<RefCell<NativeResponseSlot>>,
 }
 impl OutgoingBodyWriter {
   pub fn write_str(&mut self, text: &str) -> Result<(), HttpError> {
@@ -613,7 +802,7 @@ pub struct ResponseWriter {
   #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
   outparam: Rc<RefCell<Option<wit::wasi::http::types::ResponseOutparam>>>,
   #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
-  slot: Rc<RefCell<Option<Response>>>,
+  slot: Rc<RefCell<NativeResponseSlot>>,
 }
 impl ResponseWriter {
   fn suppress_body(mut self) -> Self {
@@ -717,6 +906,9 @@ mod imp {
     let entries: Vec<(String, Vec<u8>)> = headers.iter().map(|(k, v)| (String::from(k), v.as_bytes().to_vec())).collect();
     types::Fields::from_list(&entries).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
   }
+  fn map_field_size(p: &types::FieldSizePayload) -> FieldSizePayload {
+    FieldSizePayload { field_name: p.field_name.clone(), field_size: p.field_size }
+  }
   fn map_error_code(code: &types::ErrorCode) -> HttpError {
     use types::ErrorCode as E;
     let lim = |l: u64| usize::try_from(l).unwrap_or(usize::MAX);
@@ -724,11 +916,43 @@ mod imp {
       E::HttpRequestBodySize(Some(l)) => HttpError::RequestBodyTooLarge { size: lim(*l).saturating_add(1), limit: lim(*l) },
       E::HttpRequestBodySize(None) => HttpError::PayloadTooLarge,
       E::HttpResponseBodySize(l) => HttpError::BodyTooLarge { size: l.map_or(0, |v| lim(v).saturating_add(1)), limit: l.map_or(0, lim) },
-      E::ConnectionReadTimeout | E::HttpResponseTimeout | E::ConnectionTimeout => transport_err("HTTP stream timed out"),
-      E::HttpProtocolError => transport_err("HTTP stream protocol error"),
-      E::HttpResponseIncomplete => transport_err("HTTP stream incomplete"),
-      E::ConnectionTerminated | E::ConnectionRefused => transport_err("HTTP connection error"),
-      other => HttpError::Transport(format!("{other:?}")),
+      E::DnsTimeout => HttpError::Wasi(ErrorCode::DnsTimeout),
+      E::DnsError(p) => HttpError::Wasi(ErrorCode::DnsError(DnsErrorPayload { rcode: p.rcode.clone(), info_code: p.info_code })),
+      E::DestinationNotFound => HttpError::Wasi(ErrorCode::DestinationNotFound),
+      E::DestinationUnavailable => HttpError::Wasi(ErrorCode::DestinationUnavailable),
+      E::DestinationIpProhibited => HttpError::Wasi(ErrorCode::DestinationIpProhibited),
+      E::DestinationIpUnroutable => HttpError::Wasi(ErrorCode::DestinationIpUnroutable),
+      E::ConnectionRefused => HttpError::Wasi(ErrorCode::ConnectionRefused),
+      E::ConnectionTerminated => HttpError::Wasi(ErrorCode::ConnectionTerminated),
+      E::ConnectionTimeout => HttpError::Wasi(ErrorCode::ConnectionTimeout),
+      E::ConnectionReadTimeout => HttpError::Wasi(ErrorCode::ConnectionReadTimeout),
+      E::ConnectionWriteTimeout => HttpError::Wasi(ErrorCode::ConnectionWriteTimeout),
+      E::ConnectionLimitReached => HttpError::Wasi(ErrorCode::ConnectionLimitReached),
+      E::TlsProtocolError => HttpError::Wasi(ErrorCode::TlsProtocolError),
+      E::TlsCertificateError => HttpError::Wasi(ErrorCode::TlsCertificateError),
+      E::TlsAlertReceived(p) => HttpError::Wasi(ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload { alert_id: p.alert_id, alert_message: p.alert_message.clone() })),
+      E::HttpRequestDenied => HttpError::Wasi(ErrorCode::HttpRequestDenied),
+      E::HttpRequestLengthRequired => HttpError::Wasi(ErrorCode::HttpRequestLengthRequired),
+      E::HttpRequestMethodInvalid => HttpError::Wasi(ErrorCode::HttpRequestMethodInvalid),
+      E::HttpRequestUriInvalid => HttpError::Wasi(ErrorCode::HttpRequestUriInvalid),
+      E::HttpRequestUriTooLong => HttpError::Wasi(ErrorCode::HttpRequestUriTooLong),
+      E::HttpRequestHeaderSectionSize(n) => HttpError::Wasi(ErrorCode::HttpRequestHeaderSectionSize(*n)),
+      E::HttpRequestHeaderSize(p) => HttpError::Wasi(ErrorCode::HttpRequestHeaderSize(p.as_ref().map(map_field_size))),
+      E::HttpRequestTrailerSectionSize(n) => HttpError::Wasi(ErrorCode::HttpRequestTrailerSectionSize(*n)),
+      E::HttpRequestTrailerSize(p) => HttpError::Wasi(ErrorCode::HttpRequestTrailerSize(map_field_size(p))),
+      E::HttpResponseIncomplete => HttpError::Wasi(ErrorCode::HttpResponseIncomplete),
+      E::HttpResponseHeaderSectionSize(n) => HttpError::Wasi(ErrorCode::HttpResponseHeaderSectionSize(*n)),
+      E::HttpResponseHeaderSize(p) => HttpError::Wasi(ErrorCode::HttpResponseHeaderSize(map_field_size(p))),
+      E::HttpResponseTrailerSectionSize(n) => HttpError::Wasi(ErrorCode::HttpResponseTrailerSectionSize(*n)),
+      E::HttpResponseTrailerSize(p) => HttpError::Wasi(ErrorCode::HttpResponseTrailerSize(map_field_size(p))),
+      E::HttpResponseTransferCoding(s) => HttpError::Wasi(ErrorCode::HttpResponseTransferCoding(s.clone())),
+      E::HttpResponseContentCoding(s) => HttpError::Wasi(ErrorCode::HttpResponseContentCoding(s.clone())),
+      E::HttpResponseTimeout => HttpError::Wasi(ErrorCode::HttpResponseTimeout),
+      E::HttpUpgradeFailed => HttpError::Wasi(ErrorCode::HttpUpgradeFailed),
+      E::HttpProtocolError => HttpError::Wasi(ErrorCode::HttpProtocolError),
+      E::LoopDetected => HttpError::Wasi(ErrorCode::LoopDetected),
+      E::ConfigurationError => HttpError::Wasi(ErrorCode::ConfigurationError),
+      E::InternalError(s) => HttpError::Wasi(ErrorCode::InternalError(s.clone())),
     }
   }
   impl IncomingBodyStream {
@@ -960,23 +1184,43 @@ mod imp {
       self.close_handles();
     }
   }
+  const STREAM_ABORTED_ERR: &str = "outgoing HTTP body stream dropped without finishing";
   impl OutgoingBodyWriter {
     pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
       if !chunk.is_empty() && !self.suppress_body {
-        self.slot.borrow_mut().as_mut().ok_or_else(|| transport_err(STREAM_FINISHED_ERR))?.body.extend_from_slice(chunk);
+        match &mut *self.slot.borrow_mut() {
+          NativeResponseSlot::Streaming(resp) => resp.body.extend_from_slice(chunk),
+          _ => return Err(transport_err(STREAM_FINISHED_ERR)),
+        }
       }
       Ok(())
     }
     pub(super) fn finish_validated(self, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
-      if let Some(resp) = self.slot.borrow_mut().as_mut() {
-        resp.trailers = trailers;
+      let mut slot = self.slot.borrow_mut();
+      match core::mem::replace(&mut *slot, NativeResponseSlot::Aborted) {
+        NativeResponseSlot::Streaming(mut resp) => {
+          resp.trailers = trailers;
+          *slot = NativeResponseSlot::Finished(resp);
+          Ok(())
+        }
+        other => {
+          *slot = other;
+          Err(transport_err(STREAM_FINISHED_ERR))
+        }
       }
-      Ok(())
+    }
+  }
+  impl Drop for OutgoingBodyWriter {
+    fn drop(&mut self) {
+      let mut slot = self.slot.borrow_mut();
+      if matches!(*slot, NativeResponseSlot::Streaming(_)) {
+        *slot = NativeResponseSlot::Aborted;
+      }
     }
   }
   impl ResponseWriter {
     pub(super) fn start_validated(self, status: u16, headers: HttpHeaders) -> Result<OutgoingBodyWriter, HttpError> {
-      *self.slot.borrow_mut() = Some(Response { status, headers, body: Vec::new(), trailers: None });
+      *self.slot.borrow_mut() = NativeResponseSlot::Streaming(Response { status, headers, body: Vec::new(), trailers: None });
       Ok(OutgoingBodyWriter { suppress_body: self.suppress_body, slot: self.slot })
     }
   }
@@ -997,9 +1241,13 @@ mod imp {
   }
   pub(super) fn run_in_memory_streaming(r: Request, run: impl FnOnce(StreamingRequest, ResponseWriter) -> Result<(), HttpError>) -> Result<Response, HttpError> {
     let is_head = r.method == Method::Head;
-    let slot = Rc::new(RefCell::new(None));
+    let slot = Rc::new(RefCell::new(NativeResponseSlot::Unstarted));
     run(r.map_body(IncomingBodyStream::from_request_bytes), ResponseWriter { suppress_body: is_head, slot: Rc::clone(&slot) })?;
-    slot.borrow_mut().take().ok_or_else(|| transport_err(NO_RESPONSE_ERR))
+    match core::mem::replace(&mut *slot.borrow_mut(), NativeResponseSlot::Aborted) {
+      NativeResponseSlot::Finished(resp) => Ok(resp),
+      NativeResponseSlot::Unstarted => Err(transport_err(NO_RESPONSE_ERR)),
+      NativeResponseSlot::Streaming(_) | NativeResponseSlot::Aborted => Err(transport_err(STREAM_ABORTED_ERR)),
+    }
   }
   pub fn dispatch_streaming_handler<H: StreamingHttpHandler>(request: Request) -> Result<Response, HttpError> {
     run_in_memory_streaming(request, H::handle)
@@ -1009,11 +1257,11 @@ pub fn poll_ready(pending: &[PendingOutgoingResponse]) -> Result<Vec<usize>, Htt
   if pending.is_empty() { Ok(Vec::new()) } else { imp::poll_ready_impl(pending) }
 }
 pub fn start_request_with_options(request: &Request, options: Option<&RequestOptions>) -> Result<PendingOutgoingResponse, HttpError> {
-  request.validate_headers().map_err(|m| HttpError::InvalidHeader(String::from(m)))?;
+  validate_headers(&request.headers, false)?;
   imp::start_request_impl(request, options)
 }
 pub fn start_streaming_request(request: &Request, options: Option<&RequestOptions>) -> Result<(OutgoingBodyWriter, PendingOutgoingResponse), HttpError> {
-  request.validate_headers().map_err(|m| HttpError::InvalidHeader(String::from(m)))?;
+  validate_headers(&request.headers, false)?;
   imp::start_streaming_impl(request, options)
 }
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]

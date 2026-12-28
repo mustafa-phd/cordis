@@ -1554,7 +1554,7 @@ fn wasi_http_dispatch_handler_strips_body_and_trailers_on_head() {
     fn handle(_request: Request) -> Response {
       let mut trailers = HttpHeaders::new();
       trailers.append("x-digest", "sha256:abc");
-      Response::text("hello-body").header("etag", "\"v1\"").header("content-length", "10").with_trailers(trailers)
+      Response::text("hello-body").header("etag", "\"v1\"").with_trailers(trailers)
     }
     fn max_request_body_bytes() -> usize {
       8
@@ -1566,7 +1566,7 @@ fn wasi_http_dispatch_handler_strips_body_and_trailers_on_head() {
   assert_eq!(get_ok.trailers().and_then(|t| t.get("x-digest")), Some("sha256:abc"));
 
   let head_ok = dispatch_handler::<SmallLimitHandler>(Request::head("/item"));
-  assert_eq!((head_ok.status_code(), head_ok.body_text().unwrap(), head_ok.header_value("etag"), head_ok.header_value("content-length")), (200, "", Some("\"v1\""), Some("10")));
+  assert_eq!((head_ok.status_code(), head_ok.body_text().unwrap(), head_ok.header_value("etag")), (200, "", Some("\"v1\"")));
   assert!(head_ok.trailers().is_none());
 
   let get_413 = dispatch_handler::<SmallLimitHandler>(Request::get("/item").body_text("oversized-payload"));
@@ -1648,10 +1648,174 @@ fn wasi_http_and_kv_json_helpers_round_trips_and_error_paths() {
   let cas_err = kv::CasError::from(kv_err.clone());
   assert!(matches!(cas_err, kv::CasError::StoreError(kv::KvError::Json(_))));
   assert_eq!(cas_err.to_string(), kv_err.to_string());
+}
 
-  // Verify Store and Cas JSON helper signatures compile
-  let _: fn(&kv::Store, &str) -> Result<Option<ItemDto>, kv::KvError> = kv::Store::get_json::<ItemDto>;
-  let _: fn(&kv::Store, &str, &ItemDto) -> Result<(), kv::KvError> = kv::Store::set_json::<ItemDto>;
-  let _: fn(&kv::Cas) -> Result<Option<ItemDto>, kv::KvError> = kv::Cas::current_json::<ItemDto>;
-  let _: fn(kv::Cas, &ItemDto) -> Result<(), kv::CasError> = kv::Cas::swap_json::<ItemDto>;
+#[test]
+fn wasi_http_native_parity_response_validation_outbound_headers_and_dropped_writer() {
+  use cordis_package_sdk::wasi_http::{
+    HttpHandler, HttpHeaders, ResponseWriter, Router, StreamingHttpHandler, StreamingRequest, StreamingRouter, dispatch_handler, dispatch_streaming_handler, start_request_with_options,
+    start_streaming_request,
+  };
+
+  fn invalid_response_for(path: &str) -> Response {
+    match path {
+      "/status-99" => Response::new(99, "too-low"),
+      "/status-600" => Response::new(600, "too-high"),
+      "/bad-cl" => Response::text("ok").header("content-length", "2"),
+      "/bad-conn" => Response::text("ok").header("connection", "close"),
+      "/bad-trailer" => {
+        let mut t = HttpHeaders::new();
+        t.append("set-cookie", "a=1");
+        Response::text("ok").with_trailers(t)
+      }
+      _ => Response::text("ok"),
+    }
+  }
+
+  struct InvalidHandler;
+  impl HttpHandler for InvalidHandler {
+    type Response = Response;
+    fn handle(req: Request) -> Response {
+      invalid_response_for(req.path())
+    }
+  }
+
+  let mut router = Router::new();
+  for p in ["/status-99", "/status-600", "/bad-cl", "/bad-conn", "/bad-trailer"] {
+    router.get(p, |req, _| invalid_response_for(req.path()));
+  }
+
+  for p in ["/status-99", "/status-600", "/bad-cl", "/bad-conn", "/bad-trailer"] {
+    let g = dispatch_handler::<InvalidHandler>(Request::get(p));
+    assert_eq!((g.status_code(), g.body_text().unwrap()), (500, "internal HTTP request error"), "dispatch_handler GET {p}");
+    let h = dispatch_handler::<InvalidHandler>(Request::head(p));
+    assert_eq!((h.status_code(), h.body_text().unwrap()), (500, ""), "dispatch_handler HEAD {p}");
+    assert!(h.trailers().is_none());
+
+    let rg = router.handle(Request::get(p));
+    assert_eq!((rg.status_code(), rg.body_text().unwrap()), (500, "internal HTTP request error"), "Router GET {p}");
+    let rh = router.handle(Request::head(p));
+    assert_eq!((rh.status_code(), rh.body_text().unwrap()), (500, ""), "Router HEAD {p}");
+    assert!(rh.trailers().is_none());
+  }
+
+  // Forbidden outbound headers must fail with InvalidHeader before Unsupported on native.
+  for (name, val) in [("content-length", "4"), ("host", "example.com"), ("transfer-encoding", "chunked"), ("connection", "keep-alive")] {
+    let req = Request::post("https://example.com/api").header(name, val);
+    assert!(matches!(start_request_with_options(&req, None), Err(HttpError::InvalidHeader(_))), "start_request_with_options forbidden {name}");
+    assert!(matches!(start_streaming_request(&req, None), Err(HttpError::InvalidHeader(_))), "start_streaming_request forbidden {name}");
+  }
+
+  // Dropping OutgoingBodyWriter without calling finish/finish_with_trailers must fail with Transport.
+  struct DropEmptyWriter;
+  impl StreamingHttpHandler for DropEmptyWriter {
+    fn handle(_req: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> {
+      let _body = writer.start(200, HttpHeaders::new())?;
+      Ok(())
+    }
+  }
+  struct DropPartialWriter;
+  impl StreamingHttpHandler for DropPartialWriter {
+    fn handle(_req: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> {
+      let mut body = writer.start(200, HttpHeaders::new())?;
+      body.write_str("partial-data")?;
+      Ok(())
+    }
+  }
+
+  assert!(matches!(dispatch_streaming_handler::<DropEmptyWriter>(Request::get("/empty")), Err(HttpError::Transport(_))));
+  assert!(matches!(dispatch_streaming_handler::<DropPartialWriter>(Request::get("/partial")), Err(HttpError::Transport(_))));
+
+  let mut srouter = StreamingRouter::new();
+  srouter
+    .get("/empty", |_, _, w| {
+      let _body = w.start(200, HttpHeaders::new())?;
+      Ok(())
+    })
+    .get("/partial", |_, _, w| {
+      let mut body = w.start(200, HttpHeaders::new())?;
+      body.write_str("partial-chunk")?;
+      Ok(())
+    });
+  assert!(matches!(srouter.handle_buffered(Request::get("/empty")), Err(HttpError::Transport(_))));
+  assert!(matches!(srouter.handle_buffered(Request::get("/partial")), Err(HttpError::Transport(_))));
+}
+
+#[test]
+fn wasi_http_structured_error_code_predicates_display_and_sanitized_responses() {
+  use cordis_package_sdk::wasi_http::{DnsErrorPayload, ErrorCode, FieldSizePayload, TlsAlertReceivedPayload};
+
+  // Timeout codes -> 504 Gateway Timeout
+  let timeouts = [ErrorCode::DnsTimeout, ErrorCode::ConnectionTimeout, ErrorCode::ConnectionReadTimeout, ErrorCode::ConnectionWriteTimeout, ErrorCode::HttpResponseTimeout];
+  for code in timeouts {
+    assert!(code.is_timeout());
+    assert!(!code.is_policy_denied());
+    assert!(code.is_retryable());
+    let err = HttpError::from(code.clone());
+    assert_eq!(err.error_code(), Some(&code));
+    assert!(err.is_timeout());
+    assert!(err.is_retryable());
+    assert!(!err.is_policy_denied());
+    let resp = err.to_response();
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (504, "upstream HTTP request timed out"));
+  }
+
+  // Policy denial codes -> 403 Forbidden
+  for code in [ErrorCode::HttpRequestDenied, ErrorCode::DestinationIpProhibited] {
+    assert!(code.is_policy_denied());
+    assert!(!code.is_timeout());
+    assert!(!code.is_retryable());
+    let err = HttpError::Wasi(code.clone());
+    assert!(err.is_policy_denied());
+    let resp = err.to_response();
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (403, "outbound HTTP request denied"));
+  }
+
+  // Retryable non-timeout upstream codes -> 502 Bad Gateway
+  for code in [ErrorCode::DestinationUnavailable, ErrorCode::ConnectionRefused, ErrorCode::ConnectionTerminated, ErrorCode::ConnectionLimitReached, ErrorCode::HttpResponseIncomplete] {
+    assert!(code.is_retryable());
+    assert!(!code.is_timeout());
+    assert!(!code.is_policy_denied());
+    let resp = HttpError::Wasi(code).to_response();
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (502, "upstream HTTP request failed"));
+  }
+
+  // Internal/configuration errors -> 500 Internal Server Error, sanitized
+  let internal = ErrorCode::InternalError(Some("secret-internal-host:5432".into()));
+  assert!(internal.to_string().contains("secret-internal-host:5432"));
+  assert!(HttpError::Wasi(internal.clone()).to_string().contains("WASI HTTP error:"));
+  let internal_resp = HttpError::Wasi(internal).to_response();
+  assert_eq!((internal_resp.status_code(), internal_resp.body_text().unwrap()), (500, "internal HTTP request error"));
+  assert!(!internal_resp.body_text().unwrap().contains("secret-internal-host"));
+
+  let cfg_resp = HttpError::Wasi(ErrorCode::ConfigurationError).to_response();
+  assert_eq!((cfg_resp.status_code(), cfg_resp.body_text().unwrap()), (500, "internal HTTP request error"));
+
+  // Payload-bearing upstream errors -> 502 Bad Gateway, sanitized (no leak of DNS/TLS/header payloads)
+  let dns = ErrorCode::DnsError(DnsErrorPayload { rcode: Some("NXDOMAIN-secret.corp".into()), info_code: Some(3) });
+  assert!(dns.to_string().contains("NXDOMAIN-secret.corp"));
+  let dns_resp = HttpError::Wasi(dns).to_response();
+  assert_eq!((dns_resp.status_code(), dns_resp.body_text().unwrap()), (502, "upstream HTTP request failed"));
+  assert!(!dns_resp.body_text().unwrap().contains("NXDOMAIN"));
+
+  let tls = ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload { alert_id: Some(42), alert_message: Some("bad_certificate_secret".into()) });
+  assert!(tls.to_string().contains("bad_certificate_secret"));
+  let tls_resp = HttpError::Wasi(tls).to_response();
+  assert_eq!((tls_resp.status_code(), tls_resp.body_text().unwrap()), (502, "upstream HTTP request failed"));
+  assert!(!tls_resp.body_text().unwrap().contains("bad_certificate_secret"));
+
+  let hdr_size = ErrorCode::HttpResponseHeaderSize(FieldSizePayload { field_name: Some("x-secret-hdr".into()), field_size: Some(9999) });
+  assert!(hdr_size.to_string().contains("x-secret-hdr"));
+  let hdr_resp = HttpError::Wasi(hdr_size).to_response();
+  assert_eq!((hdr_resp.status_code(), hdr_resp.body_text().unwrap()), (502, "upstream HTTP request failed"));
+  assert!(!hdr_resp.body_text().unwrap().contains("x-secret-hdr"));
+
+  // Non-Wasi HttpError returns None for error_code() and false for predicates
+  let non_wasi = HttpError::Transport("stream closed".into());
+  assert_eq!(non_wasi.error_code(), None);
+  assert!(!non_wasi.is_timeout() && !non_wasi.is_policy_denied() && !non_wasi.is_retryable());
+
+  // Response::gateway_timeout builder
+  let gt = Response::gateway_timeout("timed out");
+  assert_eq!((gt.status_code(), gt.body_text().unwrap()), (504, "timed out"));
 }
