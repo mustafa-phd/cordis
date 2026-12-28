@@ -209,17 +209,17 @@ fn posix_tile_store_persistence_immutability_pruning_and_crash_safety() {
   let (mut entry_hashes, mut roots) = (Vec::new(), vec![ledger.merkle_root()]);
 
   append_n(&mut ledger, 0..3, "p", &mut entry_hashes, &mut roots);
-  assert!(!store.tile_path(0, 0, 1).unwrap().exists() && !store.tile_path(0, 0, 2).unwrap().exists());
-  let p3 = store.tile_path(0, 0, 3).unwrap();
-  assert_eq!(fs::metadata(&p3).unwrap().len(), 3 * TILE_HASH_LEN as u64);
+  let wal0 = store.tile_wal_path(0, 0).unwrap();
+  assert!(wal0.exists() && !store.tile_path(0, 0, 1).unwrap().exists() && !store.tile_path(0, 0, 2).unwrap().exists());
+  assert_eq!(store.read_tile(0, 0, 3).unwrap().unwrap().len(), 3);
 
-  fs::write(p3.parent().unwrap().join(".tmp.999999.0"), b"truncated-partial-bytes").unwrap();
+  fs::write(wal0.parent().unwrap().join(".tmp.999999.0"), b"truncated-partial-bytes").unwrap();
   assert_eq!(store.read_tile(0, 0, 3).unwrap().unwrap().len(), 3);
 
   append_n(&mut ledger, 3..300, "p", &mut entry_hashes, &mut roots);
   let full_l0_0 = store.tile_path(0, 0, 256).unwrap();
   assert_eq!(fs::metadata(&full_l0_0).unwrap().len(), FULL_TILE_BYTES as u64);
-  assert!(!p3.parent().unwrap().exists() && store.tile_path(0, 1, 44).unwrap().exists() && store.tile_path(1, 0, 1).unwrap().exists());
+  assert!(!wal0.exists() && !wal0.parent().unwrap().exists() && store.tile_wal_path(0, 1).unwrap().exists() && store.tile_wal_path(1, 0).unwrap().exists());
 
   let full_hashes = store.read_tile(0, 0, 256).unwrap().unwrap();
   store.write_tile(0, 0, &full_hashes).unwrap();
@@ -243,7 +243,7 @@ fn posix_tile_store_persistence_immutability_pruning_and_crash_safety() {
 
   append_n(&mut reloaded, 300..520, "p", &mut entry_hashes, &mut roots);
   let final_root = reloaded.merkle_root();
-  assert!(reopened.tile_path(0, 1, 256).unwrap().exists() && reopened.tile_path(1, 0, 2).unwrap().exists());
+  assert!(reopened.tile_path(0, 1, 256).unwrap().exists() && reopened.tile_wal_path(1, 0).unwrap().exists());
   for seq in [0u64, 300] {
     verify_inclusion(&reloaded.merkle_inclusion_proof(seq).unwrap(), &entry_hashes[seq as usize], &final_root).unwrap();
   }
@@ -303,7 +303,7 @@ fn posix_tile_store_rejects_shadowing_and_recovers_pruned_prefixes() {
 
   store.write_tile(0, 0, &hashes[..5]).unwrap();
   store.write_tile(0, 0, &hashes[..10]).unwrap();
-  assert!(!store.tile_path(0, 0, 5).unwrap().exists() && store.tile_path(0, 0, 10).unwrap().exists());
+  assert!(!store.tile_path(0, 0, 5).unwrap().exists() && store.tile_wal_path(0, 0).unwrap().exists());
   assert_eq!((store.read_tile(0, 0, 3).unwrap().unwrap(), store.read_tile(0, 0, 5).unwrap().unwrap()), (hashes[..3].to_vec(), hashes[..5].to_vec()));
   store.write_tile(0, 0, &hashes[..5]).unwrap();
   assert!(!store.tile_path(0, 0, 5).unwrap().exists());
@@ -314,7 +314,7 @@ fn posix_tile_store_rejects_shadowing_and_recovers_pruned_prefixes() {
   assert_eq!(store.read_tile(0, 0, 5).unwrap().unwrap(), hashes[..5]);
 
   store.write_tile(0, 0, &hashes).unwrap();
-  assert!(store.tile_path(0, 0, TILE_WIDTH).unwrap().exists() && !store.tile_path(0, 0, 10).unwrap().exists());
+  assert!(store.tile_path(0, 0, TILE_WIDTH).unwrap().exists() && !store.tile_wal_path(0, 0).unwrap().exists());
   assert!(matches!(store.write_tile(0, 0, &bad), Err(IntegrityError::Io { .. })));
   assert!(!store.tile_path(0, 0, 5).unwrap().exists());
   assert_eq!((store.read_tile(0, 0, TILE_WIDTH).unwrap().unwrap(), store.read_tile(0, 0, 5).unwrap().unwrap()), (hashes.clone(), hashes[..5].to_vec()));
@@ -337,7 +337,7 @@ fn posix_tile_store_rejects_shadowing_and_recovers_pruned_prefixes() {
   for i in 300..305u64 {
     ledger.append("c", blake3_hash(&i.to_le_bytes())).unwrap();
   }
-  assert!(!crash_store.tile_path(0, 1, 44).unwrap().exists() && crash_store.tile_path(0, 1, 49).unwrap().exists());
+  assert!(crash_store.tile_wal_path(0, 1).unwrap().exists() && crash_store.read_tile(0, 1, 49).unwrap().unwrap().len() == 49);
   drop(ledger);
 
   let recovered = IntegrityLedger::from_postcard_verified_with_tile_store(&snap_wire, limits, crash_store as Arc<dyn MerkleTileStore>).unwrap();
@@ -371,7 +371,7 @@ fn multi_level_io_failure_leaves_no_stranded_full_tile_and_allows_retry() {
   fs::remove_file(&blocker).unwrap();
   let eh_255 = ledger.append("r", blake3_hash(b"retried-255")).unwrap().entry_hash;
   entry_hashes.push(eh_255);
-  assert!(ledger.total_count() == 256 && posix.tile_path(0, 0, TILE_WIDTH).unwrap().exists() && posix.tile_path(1, 0, 1).unwrap().exists());
+  assert!(ledger.total_count() == 256 && posix.tile_path(0, 0, TILE_WIDTH).unwrap().exists() && posix.tile_wal_path(1, 0).unwrap().exists());
   verify_inclusion(&ledger.merkle_inclusion_proof(0).unwrap(), &entry_hashes[0], &ledger.merkle_root()).unwrap();
   verify_inclusion(&ledger.merkle_inclusion_proof(255).unwrap(), &eh_255, &ledger.merkle_root()).unwrap();
 
@@ -1022,11 +1022,11 @@ fn posix_tile_store_mid_batch_sync_failure_rolls_back_and_invalidates_active_slo
   assert!(matches!(res, Err(IntegrityError::Io { .. })));
   assert_eq!(ledger.total_count(), 255);
 
-  // Both newly published targets (level 1 partial and level 0 full) must be rolled back,
-  // and the superseded level-0 partial (width 255) must remain intact (not pruned).
-  assert!(!posix.tile_path(1, 0, 1).unwrap().exists());
+  // Both newly published targets (level 1 partial WAL and level 0 full) must be rolled back,
+  // and the superseded level-0 partial WAL (width 255) must remain intact (not pruned).
+  assert!(!posix.tile_wal_path(1, 0).unwrap().exists());
   assert!(!posix.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
-  assert!(posix.tile_path(0, 0, 255).unwrap().exists());
+  assert!(posix.tile_wal_path(0, 0).unwrap().exists());
 
   // Because LedgerTileStore::append_leaf invalidated active slots on write_tiles error,
   // the next append must reload verified partial state from the store via read_tile.
@@ -1036,7 +1036,7 @@ fn posix_tile_store_mid_batch_sync_failure_rolls_back_and_invalidates_active_slo
   assert!(counting_reads.load(Ordering::Relaxed) > reads_before);
   assert_eq!(ledger.total_count(), 256);
   assert!(posix.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
-  assert!(posix.tile_path(1, 0, 1).unwrap().exists());
+  assert!(posix.tile_wal_path(1, 0).unwrap().exists());
   verify_inclusion(&ledger.merkle_inclusion_proof(0).unwrap(), &entry_hashes[0], &ledger.merkle_root()).unwrap();
   verify_inclusion(&ledger.merkle_inclusion_proof(255).unwrap(), &eh_255, &ledger.merkle_root()).unwrap();
 }
@@ -1206,10 +1206,16 @@ fn posix_tile_store_rejects_oversized_tile_files_with_limit_exceeded() {
   // Writing over the corrupted full tile also fails via bounded check_file_prefix.
   assert_eq!(store.write_tile(0, 0, &hashes), Err(IntegrityError::LimitExceeded { kind: "merkle tile bytes", limit: FULL_TILE_BYTES, actual: FULL_TILE_BYTES + 1 }));
 
-  // Corrupt partial tile (width 3 -> expected 96 bytes) on disk with 4,096 bytes.
-  let partial_path = store.tile_path(0, 1, 3).unwrap();
+  // Corrupt legacy partial tile (width 3 -> expected 96 bytes) on disk with 4,096 bytes.
+  let partial_path = store.tile_path(0, 2, 3).unwrap();
+  fs::create_dir_all(partial_path.parent().unwrap()).unwrap();
   fs::write(&partial_path, vec![0xCDu8; 4_096]).unwrap();
-  assert_eq!(store.read_tile(0, 1, 3), Err(IntegrityError::LimitExceeded { kind: "merkle tile bytes", limit: 3 * TILE_HASH_LEN, actual: 3 * TILE_HASH_LEN + 1 }));
+  assert_eq!(store.read_tile(0, 2, 3), Err(IntegrityError::LimitExceeded { kind: "merkle tile bytes", limit: 3 * TILE_HASH_LEN, actual: 3 * TILE_HASH_LEN + 1 }));
+
+  // Corrupt WAL file on disk with 64 KiB (> MAX_HASH_WAL_BYTES).
+  let wal_path = store.tile_wal_path(0, 1).unwrap();
+  fs::write(&wal_path, vec![0xEFu8; 64 * 1024]).unwrap();
+  assert!(matches!(store.read_tile(0, 1, 3), Err(IntegrityError::LimitExceeded { kind: "merkle tile bytes", .. })));
 }
 
 fn assert_no_temp_files(dir: &std::path::Path) {
@@ -1439,34 +1445,33 @@ fn posix_tile_store_data_tiles_roundtrip_upgrades_immutability_pruning_and_bound
   let entries = sample_ledger_entries(TILE_WIDTH);
 
   store.write_data_tile(0, &entries[..5]).unwrap();
-  let p5 = store.data_tile_path(0, 5).unwrap();
-  assert!(p5.exists() && p5.ends_with("audit/v1/tile/data/000.p/5"));
+  let wal = store.data_tile_wal_path(0).unwrap();
+  assert!(wal.exists() && wal.ends_with("audit/v1/tile/data/000.p/wal"));
   assert_eq!(store.read_data_tile(0, 3).unwrap().unwrap(), entries[..3]);
   assert_eq!(store.read_data_tile(0, 5).unwrap().unwrap(), entries[..5]);
   assert_eq!(store.read_data_tile(0, 6).unwrap(), None);
 
-  // Partial upgrade prunes superseded partial tile.
+  // Partial upgrade appends delta to WAL without creating legacy .p/<W> files.
   store.write_data_tile(0, &entries[..10]).unwrap();
-  let p10 = store.data_tile_path(0, 10).unwrap();
-  assert!(!p5.exists() && p10.exists());
+  assert!(!store.data_tile_path(0, 5).unwrap().exists() && wal.exists());
   assert_eq!(store.read_data_tile(0, 5).unwrap().unwrap(), entries[..5]);
   assert_eq!(store.read_data_tile(0, 10).unwrap().unwrap(), entries[..10]);
 
-  // Shorter matching prefix does not recreate pruned partial.
+  // Shorter matching prefix does not recreate legacy partial.
   store.write_data_tile(0, &entries[..5]).unwrap();
-  assert!(!p5.exists());
+  assert!(!store.data_tile_path(0, 5).unwrap().exists());
 
   // Conflicting partial rejected.
   let mut bad = entries[..5].to_vec();
   bad[1].kind = "tampered-partial".into();
   assert!(matches!(store.write_data_tile(0, &bad), Err(IntegrityError::Io { .. })));
 
-  // Stale temp file inside .p/ directory is cleaned on promotion to full tile.
-  fs::write(p10.parent().unwrap().join(".tmp.999999.0"), b"stale-temp").unwrap();
+  // Stale temp file inside .p/ directory and WAL are cleaned on promotion to full tile.
+  fs::write(wal.parent().unwrap().join(".tmp.999999.0"), b"stale-temp").unwrap();
   store.write_data_tile(0, &entries).unwrap();
   let full_path = store.data_tile_path(0, TILE_WIDTH).unwrap();
   assert!(full_path.exists() && full_path.ends_with("audit/v1/tile/data/000"));
-  assert!(!p10.exists() && !p10.parent().unwrap().exists());
+  assert!(!wal.exists() && !wal.parent().unwrap().exists());
   assert_eq!(store.read_data_tile(0, TILE_WIDTH).unwrap().unwrap(), entries);
   assert_eq!(store.read_data_tile(0, 5).unwrap().unwrap(), entries[..5]);
 
@@ -1527,15 +1532,20 @@ fn integrity_ledger_eviction_and_hash_verified_recovery_with_memory_and_posix_st
   }
   assert_eq!(posix_ledger.get_verified(total).unwrap(), None);
 
-  // 2. External auditor verification: decode raw POSIX data tiles and match every leaf hash against tile/0/<N>.
-  for (tile_idx, width) in [(0u64, TILE_WIDTH), (1u64, (total as usize) - TILE_WIDTH)] {
-    let raw = fs::read(posix.data_tile_path(tile_idx, width).unwrap()).unwrap();
-    let decoded = decode_data_tile(&raw, width).unwrap();
-    let level0 = posix.read_tile(0, tile_idx, width).unwrap().unwrap();
-    assert_eq!(decoded.len(), level0.len());
-    for (entry, &leaf_hash) in decoded.iter().zip(&level0) {
-      assert_eq!(merkle_leaf_hash(&entry.entry_hash), leaf_hash);
-    }
+  // 2. External auditor verification: decode full C2SP data tile from disk and partial tile via store, matching leaf hashes.
+  let raw_full = fs::read(posix.data_tile_path(0, TILE_WIDTH).unwrap()).unwrap();
+  let decoded_full = decode_data_tile(&raw_full, TILE_WIDTH).unwrap();
+  let level0_full = posix.read_tile(0, 0, TILE_WIDTH).unwrap().unwrap();
+  assert_eq!(decoded_full.len(), level0_full.len());
+  for (entry, &leaf_hash) in decoded_full.iter().zip(&level0_full) {
+    assert_eq!(merkle_leaf_hash(&entry.entry_hash), leaf_hash);
+  }
+  let partial_w = (total as usize) - TILE_WIDTH;
+  let decoded_partial = posix.read_data_tile(1, partial_w).unwrap().unwrap();
+  let level0_partial = posix.read_tile(0, 1, partial_w).unwrap().unwrap();
+  assert_eq!(decoded_partial.len(), level0_partial.len());
+  for (entry, &leaf_hash) in decoded_partial.iter().zip(&level0_partial) {
+    assert_eq!(merkle_leaf_hash(&entry.entry_hash), leaf_hash);
   }
 
   // 3. Reload from postcard + reattach PosixTileStore, recover evicted entries, and continue appending.
@@ -1550,7 +1560,7 @@ fn integrity_ledger_eviction_and_hash_verified_recovery_with_memory_and_posix_st
     expected_entries.push(reloaded.append(format!("audit-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().clone());
   }
   assert!(reopened.data_tile_path(1, TILE_WIDTH).unwrap().exists());
-  assert!(reopened.data_tile_path(2, 8).unwrap().exists());
+  assert!(reopened.data_tile_wal_path(2).unwrap().exists());
   for seq in [0u64, 255, 256, 300, 511, 512, 519] {
     assert_eq!(reloaded.get_verified(seq).unwrap().as_ref(), Some(&expected_entries[seq as usize]));
   }
@@ -1766,9 +1776,13 @@ fn incremental_tile_append_correctness_error_recovery_and_corrupt_prefix_rejecti
     let width = ((i & 0xFF) as usize) + 1;
     let tile_idx = i >> 8;
     if matches!(width, 1 | 127 | 128 | 255 | 256) || i == 259 {
-      let disk_bytes = fs::read(posix.data_tile_path(tile_idx, width).unwrap()).unwrap();
       let start = (tile_idx as usize) * TILE_WIDTH;
-      assert_eq!(disk_bytes, encode_data_tile(&entries[start..start + width]).unwrap());
+      if width == TILE_WIDTH {
+        let disk_bytes = fs::read(posix.data_tile_path(tile_idx, width).unwrap()).unwrap();
+        assert_eq!(disk_bytes, encode_data_tile(&entries[start..start + width]).unwrap());
+      } else {
+        assert_eq!(posix.read_data_tile(tile_idx, width).unwrap().as_deref(), Some(&entries[start..start + width]));
+      }
       assert_eq!(mem.read_data_tile(tile_idx, width).unwrap().as_deref(), Some(&entries[start..start + width]));
     }
   }
@@ -1917,8 +1931,14 @@ fn incremental_tile_append_correctness_error_recovery_and_corrupt_prefix_rejecti
   }
   assert_eq!(data_reads.load(Ordering::Relaxed), 0);
 
+  // Replace WAL with a legacy .p/5 file and advance the store generation via a second handle
+  // so corrupt_posix invalidates its in-memory active index while ledger retains clean_entries.
+  let wal5 = corrupt_posix.data_tile_wal_path(0).unwrap();
+  fs::remove_file(&wal5).unwrap();
   let p5 = corrupt_posix.data_tile_path(0, 5).unwrap();
-  let original_p5 = fs::read(&p5).unwrap();
+  let original_p5 = encode_data_tile(&clean_entries).unwrap();
+  fs::write(&p5, &original_p5).unwrap();
+  PosixTileStore::new(tmp_corrupt.path()).unwrap().write_tile(0, 999, &[blake3_hash(b"gen-bump")]).unwrap();
 
   // (a) Tampered content (same byte length, valid postcard) -> IntegrityError::Io.
   let mut tampered_entries = clean_entries.clone();
@@ -1949,8 +1969,7 @@ fn incremental_tile_append_correctness_error_recovery_and_corrupt_prefix_rejecti
   clean_entries.push(e5);
   assert!(data_reads.load(Ordering::Relaxed) > reads_before);
   assert_eq!(ledger.total_count(), 6);
-  let p6 = corrupt_posix.data_tile_path(0, 6).unwrap();
-  assert_eq!(fs::read(&p6).unwrap(), encode_data_tile(&clean_entries).unwrap());
+  assert_eq!(corrupt_posix.read_data_tile(0, 6).unwrap().as_deref(), Some(clean_entries.as_slice()));
 }
 
 #[test]
@@ -1990,10 +2009,12 @@ fn get_verified_rejects_forged_evicted_entries_via_merkle_inclusion() {
 
   let data_path = posix.data_tile_path(0, TILE_WIDTH).unwrap();
   let leaf_path = posix.tile_path(0, 0, TILE_WIDTH).unwrap();
-  let lvl1_path = posix.tile_path(1, 0, 2).unwrap();
+  let lvl1_wal_path = posix.tile_wal_path(1, 0).unwrap();
+  let lvl1_legacy_path = posix.tile_path(1, 0, 2).unwrap();
   let orig_data = fs::read(&data_path).unwrap();
   let orig_leaf = fs::read(&leaf_path).unwrap();
-  let orig_lvl1 = fs::read(&lvl1_path).unwrap();
+  let orig_lvl1_wal = fs::read(&lvl1_wal_path).unwrap();
+  let orig_lvl1_hashes = posix.read_tile(1, 0, 2).unwrap().unwrap();
 
   let mut forged_data = entries[..TILE_WIDTH].to_vec();
   forged_data[0] = forged_entry;
@@ -2021,12 +2042,15 @@ fn get_verified_rejects_forged_evicted_entries_via_merkle_inclusion() {
 
   fs::write(&data_path, &orig_data).unwrap();
   fs::write(&leaf_path, &orig_leaf).unwrap();
-  let mut tampered_lvl1 = orig_lvl1.clone();
-  tampered_lvl1[..TILE_HASH_LEN].copy_from_slice(blake3_hash(b"tampered-lvl1").as_bytes());
-  fs::write(&lvl1_path, &tampered_lvl1).unwrap();
+  fs::remove_file(&lvl1_wal_path).unwrap();
+  let mut tampered_lvl1 = Vec::with_capacity(2 * TILE_HASH_LEN);
+  tampered_lvl1.extend_from_slice(blake3_hash(b"tampered-lvl1").as_bytes());
+  tampered_lvl1.extend_from_slice(orig_lvl1_hashes[1].as_bytes());
+  fs::write(&lvl1_legacy_path, &tampered_lvl1).unwrap();
   assert!(matches!(attached.get_verified(256), Err(IntegrityError::DigestMismatch { .. })));
 
-  fs::write(&lvl1_path, &orig_lvl1).unwrap();
+  fs::remove_file(&lvl1_legacy_path).unwrap();
+  fs::write(&lvl1_wal_path, &orig_lvl1_wal).unwrap();
   assert_eq!(attached.get_verified(256).unwrap().as_ref(), Some(&entries[256]));
 }
 
@@ -2169,5 +2193,170 @@ fn incremental_tile_append_benchmark() {
       "BENCH kind_len={kind_len}: internal_mem={:.3}ms | memory_store={:.3}ms (w0={:.2}us, w255={:.2}us) | posix_store={:.3}ms (w0={:.2}us, w255={:.2}us)",
       mem_builtin_runs[2], mem_ext_runs[2], mem_w1_us, mem_w255_us, posix_runs[1], posix_w1_runs[1], posix_w255_runs[1]
     );
+  }
+}
+
+#[test]
+fn memory_levels_full_tile_internal_cache_population_and_proof_equivalence() {
+  let hashes = tile_hashes();
+  let entries = sample_ledger_entries(TILE_WIDTH);
+
+  // 1. write_tiles_with_data populates internal Merkle cache only upon reaching TILE_WIDTH.
+  let store_write = MemoryTileStore::new();
+  store_write.write_tiles_with_data(&[TileWrite { level: 0, index: 0, hashes: &hashes[..TILE_WIDTH - 1] }], Some((0, &entries[..TILE_WIDTH - 1]))).unwrap();
+  assert!(!store_write.is_tile_cached(0, 0));
+  store_write.write_tiles_with_data(&[TileWrite { level: 0, index: 0, hashes: &hashes }], Some((0, &entries))).unwrap();
+  assert!(store_write.is_tile_cached(0, 0));
+
+  // 2. append_tiles_with_data populates internal Merkle cache on the 256th single-leaf append.
+  let store_append = MemoryTileStore::new();
+  for i in 0..TILE_WIDTH {
+    store_append
+      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: i, hash: hashes[i], hashes: &hashes[..=i] }], Some(DataTileAppend::new(0, i, &entries[i], &entries[..=i], None)))
+      .unwrap();
+    assert_eq!(store_append.is_tile_cached(0, 0), i + 1 == TILE_WIDTH);
+  }
+
+  // 3. Cached subtree hashes at every height (0..=8) match across write_tiles_with_data, append_tiles_with_data, and direct RFC 9162 folding.
+  let mut folded = hashes.clone();
+  while folded.len() > 1 {
+    folded = folded.as_chunks::<2>().0.iter().map(|p| merkle_node_hash(&p[0], &p[1])).collect();
+  }
+  let expected_root = folded[0];
+  assert_eq!(store_write.complete_subtree_hash(0, 0, 0, 8, TILE_WIDTH), Some(expected_root));
+  assert_eq!(store_append.complete_subtree_hash(0, 0, 0, 8, TILE_WIDTH), Some(expected_root));
+  for rem_h in 0u32..=8 {
+    let span = 1usize << rem_h;
+    for off in (0..TILE_WIDTH).step_by(span) {
+      let a = store_write.complete_subtree_hash(0, 0, off, rem_h, TILE_WIDTH).unwrap();
+      let b = store_append.complete_subtree_hash(0, 0, off, rem_h, TILE_WIDTH).unwrap();
+      assert_eq!(a, b);
+    }
+  }
+
+  // 4. Proof equivalence with built-in MemoryLevels ledger.
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+  let mut builtin = IntegrityLedger::with_memory_tile_store(limits);
+  let ext_store = Arc::new(MemoryTileStore::new());
+  let mut ext = IntegrityLedger::with_tile_store(limits, Arc::clone(&ext_store) as Arc<dyn MerkleTileStore>);
+  for i in 0..300u64 {
+    let p = blake3_hash(&i.to_le_bytes());
+    builtin.append("cache-eq", p).unwrap();
+    ext.append("cache-eq", p).unwrap();
+  }
+  assert!(ext_store.is_tile_cached(0, 0));
+  assert!(!ext_store.is_tile_cached(0, 1));
+  assert_eq!(builtin.merkle_root(), ext.merkle_root());
+  for seq in [0u64, 1, 127, 255, 256, 299] {
+    assert_eq!(builtin.merkle_inclusion_proof(seq).unwrap(), ext.merkle_inclusion_proof(seq).unwrap());
+  }
+  for old in [1u64, 128, 255, 256, 299] {
+    assert_eq!(builtin.merkle_consistency_proof(old).unwrap(), ext.merkle_consistency_proof(old).unwrap());
+  }
+}
+
+#[test]
+fn posix_tile_store_256_single_leaf_appends_use_linear_wal_and_produce_exact_c2sp_full_tile() {
+  let tmp = TempDir::new("posix-wal-linear");
+  let store = Arc::new(PosixTileStore::with_prefix(tmp.path(), "wal/v1").unwrap());
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&store) as Arc<dyn MerkleTileStore>);
+
+  let hash_wal = store.tile_wal_path(0, 0).unwrap();
+  let data_wal = store.data_tile_wal_path(0).unwrap();
+  let mut entries = Vec::with_capacity(TILE_WIDTH);
+  let mut prev_hash_wal_len = 0u64;
+  let mut prev_data_wal_len = 0u64;
+
+  for i in 0..TILE_WIDTH as u64 {
+    let entry = ledger.append("wal-leaf", blake3_hash(&i.to_le_bytes())).unwrap().clone();
+    entries.push(entry);
+    if i + 1 < TILE_WIDTH as u64 {
+      let hw_len = fs::metadata(&hash_wal).unwrap().len();
+      let dw_len = fs::metadata(&data_wal).unwrap().len();
+      // Each single-leaf hash WAL record adds a constant ~43-byte delta (O(1) per leaf, O(N) total).
+      let h_delta = hw_len - prev_hash_wal_len;
+      assert!((40..=64).contains(&h_delta), "expected O(1) hash WAL delta at leaf {i}, got {h_delta}");
+      assert!(dw_len > prev_data_wal_len);
+      prev_hash_wal_len = hw_len;
+      prev_data_wal_len = dw_len;
+    }
+  }
+
+  // Total hash WAL size before promotion is O(N) (~11 KiB), not quadratic (~1 MiB).
+  assert!(prev_hash_wal_len < 16 * 1024, "expected linear hash WAL size, got {prev_hash_wal_len}");
+  // Promotion at leaf 256 removes WALs + .p/ directories and writes exact C2SP full tiles.
+  assert!(!hash_wal.exists() && !hash_wal.parent().unwrap().exists());
+  assert!(!data_wal.exists() && !data_wal.parent().unwrap().exists());
+
+  let full_hash_bytes = fs::read(store.tile_path(0, 0, TILE_WIDTH).unwrap()).unwrap();
+  assert_eq!(full_hash_bytes.len(), FULL_TILE_BYTES);
+  let expected_hash_bytes: Vec<u8> = entries.iter().flat_map(|e| *merkle_leaf_hash(&e.entry_hash).as_bytes()).collect();
+  assert_eq!(full_hash_bytes, expected_hash_bytes);
+
+  let full_data_bytes = fs::read(store.data_tile_path(0, TILE_WIDTH).unwrap()).unwrap();
+  assert_eq!(full_data_bytes, encode_data_tile(&entries).unwrap());
+
+  for seq in [0u64, 1, 127, 128, 255] {
+    verify_inclusion(&ledger.merkle_inclusion_proof(seq).unwrap(), &entries[seq as usize].entry_hash, &ledger.merkle_root()).unwrap();
+    assert_eq!(ledger.get_verified(seq).unwrap().as_ref(), Some(&entries[seq as usize]));
+  }
+}
+
+#[test]
+fn posix_tile_store_wal_crash_recovery_discards_truncated_and_corrupt_tails() {
+  use std::io::Write as _;
+
+  let tmp = TempDir::new("posix-wal-crash");
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+  let store = Arc::new(PosixTileStore::with_prefix(tmp.path(), "crash/v1").unwrap());
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&store) as Arc<dyn MerkleTileStore>);
+
+  let mut entries = Vec::with_capacity(TILE_WIDTH);
+  for i in 0..10u64 {
+    entries.push(ledger.append(format!("rec-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().clone());
+  }
+  let saved_wire = ledger.to_postcard().unwrap();
+  let saved_root = ledger.merkle_root();
+  let hash_wal = store.tile_wal_path(0, 0).unwrap();
+  let data_wal = store.data_tile_wal_path(0).unwrap();
+  let clean_hash_wal_len = fs::metadata(&hash_wal).unwrap().len();
+  let clean_data_wal_len = fs::metadata(&data_wal).unwrap().len();
+  drop((ledger, store));
+
+  // Simulate crash: append truncated frame to hash WAL and corrupt-checksum frame to data WAL.
+  {
+    let mut f = fs::OpenOptions::new().append(true).open(&hash_wal).unwrap();
+    f.write_all(&[0x40, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]).unwrap();
+  }
+  {
+    let mut f = fs::OpenOptions::new().append(true).open(&data_wal).unwrap();
+    f.write_all(&[0x04, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+  }
+
+  // Also plant a WAL containing ONLY a truncated first record at tile (0, 5) — must be discarded cleanly.
+  let orphan_wal = tmp.path().join("crash/v1/tile/0/005.p/wal");
+  fs::create_dir_all(orphan_wal.parent().unwrap()).unwrap();
+  fs::write(&orphan_wal, [0x20, 0x00, 0x00]).unwrap();
+
+  // Reopen store: recovery must truncate both torn tails back to exact clean offsets and drop orphan WAL.
+  let recovered_store = Arc::new(PosixTileStore::with_prefix(tmp.path(), "crash/v1").unwrap());
+  assert_eq!(fs::metadata(&hash_wal).unwrap().len(), clean_hash_wal_len);
+  assert_eq!(fs::metadata(&data_wal).unwrap().len(), clean_data_wal_len);
+  assert!(!orphan_wal.exists());
+
+  let mut reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&saved_wire, limits, Arc::clone(&recovered_store) as Arc<dyn MerkleTileStore>).unwrap();
+  assert_eq!(reloaded.merkle_root(), saved_root);
+  assert_eq!(recovered_store.read_data_tile(0, 10).unwrap().as_deref(), Some(&entries[..10]));
+
+  // Continue appending through leaf 256 to prove full-tile promotion succeeds cleanly after recovery.
+  for i in 10..TILE_WIDTH as u64 {
+    entries.push(reloaded.append(format!("rec-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().clone());
+  }
+  assert!(!hash_wal.exists() && !data_wal.exists());
+  assert_eq!(fs::read(recovered_store.data_tile_path(0, TILE_WIDTH).unwrap()).unwrap(), encode_data_tile(&entries).unwrap());
+  for seq in [0u64, 9, 10, 255] {
+    verify_inclusion(&reloaded.merkle_inclusion_proof(seq).unwrap(), &entries[seq as usize].entry_hash, &reloaded.merkle_root()).unwrap();
+    assert_eq!(reloaded.get_verified(seq).unwrap().as_ref(), Some(&entries[seq as usize]));
   }
 }

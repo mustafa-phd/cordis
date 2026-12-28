@@ -169,7 +169,7 @@ impl TrustStore {
     self
   }
   #[cfg(feature = "ledger")]
-  pub(crate) fn key_ids_by_prefix(&self, prefix: [u8; 4]) -> impl Iterator<Item = &Blake3Hash> {
+  pub fn key_ids_by_prefix(&self, prefix: [u8; 4]) -> impl Iterator<Item = &Blake3Hash> {
     let mut lo = [0u8; 32];
     let mut hi = [0xFFu8; 32];
     lo[..4].copy_from_slice(&prefix);

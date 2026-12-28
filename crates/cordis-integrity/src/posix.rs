@@ -17,6 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const WRITE_LOCK_STRIPES: usize = 64;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 static POSIX_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 fn io_err(path: &Path, err: std::io::Error) -> IntegrityError {
   IntegrityError::Io { path: path.display().to_string(), message: err.to_string() }
@@ -47,10 +51,10 @@ fn nofollow_opts(read: bool, write: bool, create: bool, create_new: bool) -> Cap
   #[cfg(unix)]
   opts.custom_flags(OFlags::NOFOLLOW.bits() as i32);
   #[cfg(windows)]
-  opts.custom_flags(0x0020_0000);
+  opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
   opts
 }
-fn open_child_dir_nofollow(parent: &CapDir, seg: &OsStr) -> std::io::Result<CapDir> {
+pub(crate) fn open_child_dir_nofollow(parent: &CapDir, seg: &OsStr) -> std::io::Result<CapDir> {
   #[cfg(unix)]
   {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -61,12 +65,24 @@ fn open_child_dir_nofollow(parent: &CapDir, seg: &OsStr) -> std::io::Result<CapD
     opts.read(true).custom_flags(flags.bits() as i32);
     Ok(CapDir::from_std_file(parent.open_with(Path::new(seg), &opts)?.into_std()))
   }
-  #[cfg(not(unix))]
+  #[cfg(windows)]
   {
-    if parent.symlink_metadata(Path::new(seg))?.file_type().is_symlink() {
+    let mut opts = CapOpenOptions::new();
+    opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let f = parent.open_with(Path::new(seg), &opts)?;
+    let m = f.metadata()?;
+    if m.file_type().is_symlink() {
       return Err(std::io::Error::new(ErrorKind::InvalidInput, "refusing to traverse symlink"));
     }
-    parent.open_dir(Path::new(seg))
+    if !m.is_dir() {
+      return Err(std::io::Error::new(ErrorKind::NotADirectory, format!("not a directory: {}", Path::new(seg).display())));
+    }
+    Ok(CapDir::from_std_file(f.into_std()))
+  }
+  #[cfg(not(any(unix, windows)))]
+  {
+    let _ = (parent, seg);
+    Err(std::io::Error::new(ErrorKind::Unsupported, "atomic symlink-safe directory open unsupported"))
   }
 }
 fn ensure_child_dir_nofollow(parent: &CapDir, seg: &OsStr) -> std::io::Result<CapDir> {
@@ -83,10 +99,8 @@ fn open_root_dir(root: &Path) -> Result<CapDir, IntegrityError> {
     .then_some(())
     .ok_or_else(|| io_err(root, std::io::Error::new(ErrorKind::InvalidInput, "invalid store root path")))?;
   let try_strip = |base: &Path| root.strip_prefix(base).ok().and_then(|rest| fs::canonicalize(base).ok().map(|c| (c, rest)));
-  #[cfg(target_os = "macos")]
-  let temp_stripped = try_strip(&std::env::temp_dir()).or_else(|| try_strip(Path::new("/tmp")));
-  #[cfg(not(target_os = "macos"))]
-  let temp_stripped = try_strip(&std::env::temp_dir());
+  let temp_dir = std::env::temp_dir();
+  let temp_stripped = try_strip(&temp_dir).or_else(|| try_strip(Path::new("/tmp")));
   let open_ambient = |p: &Path| CapDir::open_ambient_dir(p, ambient_authority()).map_err(|e| io_err(p, e));
   let (mut dir, mut walked, rest): (CapDir, PathBuf, &Path) = if let Some((canon_base, suffix)) = temp_stripped {
     (open_ambient(&canon_base)?, canon_base, suffix)
@@ -218,5 +232,21 @@ impl PosixRoot {
     let file = self.with_ensured_dir(parent, |d| d.open_with(Path::new(leaf), &nofollow_opts(true, true, true, false)).map_err(|e| self.rel_err(rel, e)))?.into_std();
     file.lock().map_err(|e| self.rel_err(rel, e))?;
     Ok(file)
+  }
+  pub(crate) fn open_wal_file(&self, rel: &Path, create: bool) -> Result<Option<fs::File>, IntegrityError> {
+    let (parent, leaf) = self.split_parent_leaf(rel)?;
+    let open_in = |d: &CapDir| match d.open_with(Path::new(leaf), &nofollow_opts(true, true, create, false)) {
+      Ok(f) => {
+        let std_f = f.into_std();
+        #[cfg(windows)]
+        if std_f.metadata().map_err(|e| self.rel_err(rel, e))?.file_type().is_symlink() {
+          return Err(self.rel_err(rel, std::io::Error::new(ErrorKind::InvalidInput, "refusing to traverse symlink")));
+        }
+        Ok(Some(std_f))
+      }
+      Err(e) if !create && e.kind() == ErrorKind::NotFound => Ok(None),
+      Err(e) => Err(self.rel_err(rel, e)),
+    };
+    if create { self.with_ensured_dir(parent, open_in) } else { Ok(self.with_dir(parent, false, open_in)?.flatten()) }
   }
 }

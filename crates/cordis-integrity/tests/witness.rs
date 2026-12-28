@@ -99,17 +99,17 @@ fn add_checkpoint_request_roundtrip_and_strict_framing_validation() {
   // Reject non-canonical integers (leading zeros, negative, trailing space, empty)
   for bad_old in ["old 00", "old 01", "old -1", "old 1 ", "old ", "old 999999999999999999999999"] {
     let bad = format!("{bad_old}\n\n{note}");
-    assert!(AddCheckpointRequest::parse(&bad).is_err(), "expected error for {bad_old:?}");
+    assert!(matches!(AddCheckpointRequest::parse(&bad), Err(IntegrityError::Serialization(_))), "expected Serialization error for {bad_old:?}");
   }
 
   // Reject missing old prefix and missing blank line
-  assert!(AddCheckpointRequest::parse(&format!("size 0\n\n{note}")).is_err());
-  assert!(AddCheckpointRequest::parse(&format!("old 0\n{note}")).is_err());
+  assert!(matches!(AddCheckpointRequest::parse(&format!("size 0\n\n{note}")), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(AddCheckpointRequest::parse(&format!("old 0\n{note}")), Err(IntegrityError::Serialization(_))));
 
   // Reject truncated base64 hash (31 bytes instead of 32) and invalid base64
   let short_b64 = BASE64_STANDARD.encode([0xAAu8; 31]);
   assert!(matches!(AddCheckpointRequest::parse(&format!("old 1\n{short_b64}\n\n{note}")), Err(IntegrityError::InvalidLength { expected: 32, actual: 31, .. })));
-  assert!(AddCheckpointRequest::parse(&format!("old 1\nnot!valid!base64\n\n{note}")).is_err());
+  assert!(matches!(AddCheckpointRequest::parse(&format!("old 1\nnot!valid!base64\n\n{note}")), Err(IntegrityError::Serialization(_))));
 }
 
 #[test]
@@ -594,4 +594,74 @@ fn posix_witness_store_rejects_symlinked_root_parent_dir_and_lock_file() {
   let next = WitnessOriginState { tree_size: 1, merkle_root: blake3_hash(b"root1") };
   assert!(matches!(store.advance_origin(ORIGIN_B, WitnessOriginState::empty(), next), Err(IntegrityError::Io { .. })));
   assert_eq!(fs::read(&outside_file).unwrap(), b"untouched-lock-target");
+}
+
+#[test]
+fn trust_store_prefix_collision_with_revoked_tombstone_and_witness_verification() {
+  let log_kp = kp(70);
+  let witness_kp = kp(71);
+  let active_id = witness_kp.public_key().key_id();
+  let prefix: [u8; 4] = active_id.as_bytes()[..4].try_into().unwrap();
+
+  // Craft a revoked tombstone sharing the exact 4-byte prefix that sorts strictly before active_id.
+  let mut tombstone_bytes = [0u8; 32];
+  tombstone_bytes[..4].copy_from_slice(&prefix);
+  let tombstone = Blake3Hash::from_bytes(tombstone_bytes);
+  assert!(tombstone < active_id, "tombstone must sort before active key ID");
+
+  let mut ledger = IntegrityLedger::new();
+  append_entries(&mut ledger, 0..4, "prefix-collision");
+  let mut cp = ledger.sign_checkpoint_for_origin_deterministic(log_kp.secret_key(), ORIGIN_A).unwrap();
+  let ts = 1_700_000_100u64;
+  cp.cosign_deterministic(witness_kp.secret_key(), WITNESS_NAME, ts).unwrap();
+
+  // 1. Revoked tombstone + active WITNESS key sharing prefix: key_ids_by_prefix returns both in order,
+  //    and LedgerCheckpoint::verify recovers past the tombstone to verify with the active key.
+  let mut mixed_store = TrustStore::new();
+  mixed_store.revoke(tombstone);
+  mixed_store.insert_with_roles(witness_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+  assert_eq!(mixed_store.key_ids_by_prefix(prefix).copied().collect::<Vec<_>>(), vec![tombstone, active_id]);
+
+  let policy_mixed = VerifyPolicy::with_public_key(log_kp.public_key()).with_origin(ORIGIN_A).at(ts).with_min_witnesses(1).with_witness_store(&mixed_store);
+  cp.verify(&policy_mixed).unwrap();
+
+  // 2. Only revoked tombstone matches the prefix: LedgerCheckpoint::verify returns Err(IntegrityError::RevokedKey(tombstone)).
+  let mut tombstone_only = TrustStore::new();
+  tombstone_only.revoke(tombstone);
+  assert_eq!(tombstone_only.key_ids_by_prefix(prefix).copied().collect::<Vec<_>>(), vec![tombstone]);
+
+  let policy_revoked = VerifyPolicy::with_public_key(log_kp.public_key()).with_origin(ORIGIN_A).at(ts).with_min_witnesses(1).with_witness_store(&tombstone_only);
+  assert_eq!(cp.verify(&policy_revoked), Err(IntegrityError::RevokedKey(tombstone)));
+}
+
+#[test]
+fn trust_store_key_ids_by_prefix_boundary_zero_and_max_do_not_overflow_or_leak() {
+  let zero_lo = Blake3Hash::from_bytes([0x00; 32]);
+  let mut zero_hi_bytes = [0xFF; 32];
+  zero_hi_bytes[..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+  let zero_hi = Blake3Hash::from_bytes(zero_hi_bytes);
+
+  let mut zero_neighbor_bytes = [0x00; 32];
+  zero_neighbor_bytes[..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+  let zero_neighbor = Blake3Hash::from_bytes(zero_neighbor_bytes);
+
+  let mut ff_neighbor_bytes = [0xFF; 32];
+  ff_neighbor_bytes[..4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFE]);
+  let ff_neighbor = Blake3Hash::from_bytes(ff_neighbor_bytes);
+
+  let mut ff_lo_bytes = [0x00; 32];
+  ff_lo_bytes[..4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+  let ff_lo = Blake3Hash::from_bytes(ff_lo_bytes);
+  let ff_hi = Blake3Hash::from_bytes([0xFF; 32]);
+
+  let mut store = TrustStore::new();
+  for id in [zero_lo, zero_hi, zero_neighbor, ff_neighbor, ff_lo, ff_hi] {
+    store.revoke(id);
+  }
+
+  assert_eq!(store.key_ids_by_prefix([0x00; 4]).copied().collect::<Vec<_>>(), vec![zero_lo, zero_hi]);
+  assert_eq!(store.key_ids_by_prefix([0x00, 0x00, 0x00, 0x01]).copied().collect::<Vec<_>>(), vec![zero_neighbor]);
+  assert_eq!(store.key_ids_by_prefix([0xFF, 0xFF, 0xFF, 0xFE]).copied().collect::<Vec<_>>(), vec![ff_neighbor]);
+  assert_eq!(store.key_ids_by_prefix([0xFF; 4]).copied().collect::<Vec<_>>(), vec![ff_lo, ff_hi]);
+  assert!(store.key_ids_by_prefix([0x7F; 4]).next().is_none());
 }

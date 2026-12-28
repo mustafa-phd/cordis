@@ -23,6 +23,8 @@ macro_rules! impl_display_error {
   };
 }
 pub mod ascii;
+#[cfg(feature = "attestation")]
+pub mod attestation;
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 mod checkpoint;
 pub mod codec;
@@ -52,6 +54,8 @@ pub mod wire;
 #[cfg(feature = "c2sp")]
 pub mod witness;
 pub use ascii::{has_byte_swar, has_byte_swar_mask, has_zero_byte, parse_ascii_u64};
+#[cfg(feature = "attestation")]
+pub use attestation::*;
 pub use codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthState, DepthWrap, HEX_LOWER, HEX_NIBBLE_LUT, PostcardCodec, PostcardDecodeError, StackOrVecBuf, StackOrVecFlavor, VarintError,
   WireCursor, WireCursorError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_borrowed_with_limits, decode_postcard_bounded, decode_postcard_prefix_with_limits,
