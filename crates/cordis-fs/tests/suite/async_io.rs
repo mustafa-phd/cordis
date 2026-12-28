@@ -981,3 +981,197 @@ async fn file_handle_default_vectored_fallback() {
   assert_eq!(&b, b"obar");
   assert_eq!(&c, &[0, 0, 0]);
 }
+
+#[tokio::test]
+async fn opened_file_poll_read_vectored_scatters_sequentially_across_pending() {
+  use cordis_fs::{BoxFuture, EntryType, FileHandle, FsProvider, FsResult, OpContext, OpenOptions, Stats, SupportedOps};
+  use futures_util::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+  use std::{
+    io::{IoSliceMut, SeekFrom},
+    pin::Pin,
+    sync::{
+      Arc,
+      atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+  };
+  use tokio::sync::Notify;
+  use url::Url;
+
+  struct ReadGateState {
+    data: Vec<u8>,
+    gate: Notify,
+    released: AtomicBool,
+  }
+  struct ReadGateHandle(Arc<ReadGateState>);
+  impl FileHandle for ReadGateHandle {
+    fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(async move {
+        let start = (offset as usize).min(st.data.len());
+        let end = start.saturating_add(len).min(st.data.len());
+        Ok(st.data[start..end].to_vec())
+      })
+    }
+    fn read_vectored_at(&self, offset: u64, lens: Vec<usize>) -> BoxFuture<'_, FsResult<Vec<Vec<u8>>>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(async move {
+        while !st.released.load(Ordering::SeqCst) {
+          st.gate.notified().await;
+        }
+        let mut pos = (offset as usize).min(st.data.len());
+        let mut chunks = Vec::with_capacity(lens.len());
+        for len in lens {
+          let end = pos.saturating_add(len).min(st.data.len());
+          chunks.push(st.data[pos..end].to_vec());
+          pos = end;
+        }
+        Ok(chunks)
+      })
+    }
+    fn write_at(&self, _o: u64, d: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+      Box::pin(std::future::ready(Ok(d.len())))
+    }
+    fn truncate(&self, _l: u64) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+      let sz = self.0.data.len() as u64;
+      Box::pin(std::future::ready(Ok(Stats { entry_type: EntryType::File, size: sz, mtime_ms: 0, atime_ms: None, birthtime_ms: None, mode: None, version: None, dev: None, ino: None })))
+    }
+    fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+  }
+  struct ReadGateProvider(Arc<ReadGateState>);
+  impl FsProvider for ReadGateProvider {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { open: true, ..SupportedOps::default() }
+    }
+    fn open(&self, _u: Url, _o: OpenOptions, _c: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+      Box::pin(std::future::ready(Ok(Box::new(ReadGateHandle(Arc::clone(&self.0))) as Box<dyn FileHandle>)))
+    }
+  }
+
+  async fn open_gated(data: &[u8]) -> (cordis_fs::OpenedFile, Arc<ReadGateState>) {
+    let st = Arc::new(ReadGateState { data: data.to_vec(), gate: Notify::new(), released: AtomicBool::new(false) });
+    let fs = cordis_fs::Fs::new();
+    let _g = fs.mount("rgate:", Arc::new(ReadGateProvider(Arc::clone(&st)))).unwrap();
+    let file = fs.open("rgate:///f", OpenOptions::new().read(true)).await.unwrap();
+    (file, st)
+  }
+
+  fn poll_once_pending<T>(f: impl FnOnce(&mut Context<'_>) -> Poll<T>) {
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(f(&mut cx), Poll::Pending), "expected Poll::Pending");
+  }
+
+  // 1. Different IoSliceMut layout across Poll::Pending (same total capacity, spills across slices).
+  {
+    let (mut f, st) = open_gated(b"0123456789ABCDEF").await;
+    let (mut init_a, mut init_b) = ([0u8; 6], [0u8; 4]);
+    poll_once_pending(|cx| Pin::new(&mut f).poll_read_vectored(cx, &mut [IoSliceMut::new(&mut init_a), IoSliceMut::new(&mut init_b)]));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+
+    let (mut a, mut b, mut c) = ([0u8; 2], [0u8; 5], [0u8; 3]);
+    let n = f.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b), IoSliceMut::new(&mut c)]).await.unwrap();
+    assert_eq!(n, 10);
+    assert_eq!(&a, b"01");
+    assert_eq!(&b, b"23456");
+    assert_eq!(&c, b"789");
+    assert_eq!(f.stream_position().await.unwrap(), 10);
+    let mut rest = Vec::new();
+    f.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, b"ABCDEF");
+  }
+
+  // 2. Shorter total capacity on re-poll advances cursor only by copied bytes without dropping middle bytes.
+  {
+    let (mut f, st) = open_gated(b"0123456789ABCDEF").await;
+    let (mut init_a, mut init_b) = ([0u8; 6], [0u8; 4]);
+    poll_once_pending(|cx| Pin::new(&mut f).poll_read_vectored(cx, &mut [IoSliceMut::new(&mut init_a), IoSliceMut::new(&mut init_b)]));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+
+    let (mut a, mut b) = ([0u8; 2], [0u8; 3]);
+    let n = f.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).await.unwrap();
+    assert_eq!(n, 5);
+    assert_eq!(&a, b"01");
+    assert_eq!(&b, b"234");
+    assert_eq!(f.stream_position().await.unwrap(), 5);
+    let mut rest = Vec::new();
+    f.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, b"56789ABCDEF");
+  }
+
+  // 3. Interspersed empty slices in both initial poll (empty chunks) and re-poll (empty bufs).
+  {
+    let (mut f, st) = open_gated(b"abcdefghijkl").await;
+    let (mut init_a, mut init_b) = ([0u8; 5], [0u8; 4]);
+    poll_once_pending(|cx| Pin::new(&mut f).poll_read_vectored(cx, &mut [IoSliceMut::new(&mut []), IoSliceMut::new(&mut init_a), IoSliceMut::new(&mut []), IoSliceMut::new(&mut init_b)]));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+
+    let (mut a, mut b, mut c) = ([0u8; 2], [0u8; 4], [0xCCu8; 5]);
+    let n = f
+      .read_vectored(&mut [
+        IoSliceMut::new(&mut []),
+        IoSliceMut::new(&mut a),
+        IoSliceMut::new(&mut []),
+        IoSliceMut::new(&mut []),
+        IoSliceMut::new(&mut b),
+        IoSliceMut::new(&mut []),
+        IoSliceMut::new(&mut c),
+      ])
+      .await
+      .unwrap();
+    assert_eq!(n, 9);
+    assert_eq!(&a, b"ab");
+    assert_eq!(&b, b"cdef");
+    assert_eq!(&c[..3], b"ghi");
+    assert_eq!(&c[3..], &[0xCC, 0xCC]);
+    assert_eq!(f.stream_position().await.unwrap(), 9);
+    let mut rest = Vec::new();
+    f.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, b"jkl");
+  }
+
+  // 4. All-empty bufs on re-poll across Poll::Pending returns 0 and leaves cursor unchanged.
+  {
+    let (mut f, st) = open_gated(b"hello world").await;
+    let (mut init_a, mut init_b) = ([0u8; 5], [0u8; 6]);
+    poll_once_pending(|cx| Pin::new(&mut f).poll_read_vectored(cx, &mut [IoSliceMut::new(&mut init_a), IoSliceMut::new(&mut init_b)]));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+
+    let n = f.read_vectored(&mut [IoSliceMut::new(&mut []), IoSliceMut::new(&mut [])]).await.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(f.stream_position().await.unwrap(), 0);
+    let mut all = Vec::new();
+    f.read_to_end(&mut all).await.unwrap();
+    assert_eq!(all, b"hello world");
+
+    // Also verify empty slice array (&mut []) at a non-zero cursor.
+    assert_eq!(f.seek(SeekFrom::Start(3)).await.unwrap(), 3);
+    st.released.store(false, Ordering::SeqCst);
+    let mut init_c = [0u8; 4];
+    poll_once_pending(|cx| Pin::new(&mut f).poll_read_vectored(cx, &mut [IoSliceMut::new(&mut init_c)]));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+
+    let n = f.read_vectored(&mut []).await.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(f.stream_position().await.unwrap(), 3);
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail).await.unwrap();
+    assert_eq!(tail, b"lo world");
+  }
+}

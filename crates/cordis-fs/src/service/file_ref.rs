@@ -76,11 +76,24 @@ fn write_slices_hash(bufs: &[IoSlice<'_>]) -> u64 {
   h.finish()
 }
 fn scatter_into(bufs: &mut [IoSliceMut<'_>], chunks: Vec<Vec<u8>>) -> usize {
-  let mut total = 0usize;
-  for (dst, src) in bufs.iter_mut().zip(chunks) {
-    let n = src.len().min(dst.len());
-    dst[..n].copy_from_slice(&src[..n]);
-    total += n;
+  let (mut total, mut dst_idx, mut dst_off) = (0usize, 0usize, 0usize);
+  for src in chunks {
+    let mut src_off = 0usize;
+    while src_off < src.len() {
+      while dst_idx < bufs.len() && dst_off == bufs[dst_idx].len() {
+        dst_idx += 1;
+        dst_off = 0;
+      }
+      if dst_idx == bufs.len() {
+        return total;
+      }
+      let dst = &mut bufs[dst_idx][dst_off..];
+      let n = (src.len() - src_off).min(dst.len());
+      dst[..n].copy_from_slice(&src[src_off..src_off + n]);
+      src_off += n;
+      dst_off += n;
+      total += n;
+    }
   }
   total
 }
