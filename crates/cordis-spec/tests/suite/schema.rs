@@ -2512,3 +2512,240 @@ fn not_schema_applicator_validation_export_serde_and_limits() {
   assert_err_contains(not_arr.resolve(&big_arr), "step budget exceeded");
   assert_err_contains(not_arr.compile().validate(&big_arr), "step budget exceeded");
 }
+
+#[test]
+fn fatal_error_propagation_across_not_conditional_union_and_oneof() {
+  let check_fatal = |schema: &SchemaType, val: &ConfigValue, needle: &str| {
+    assert_err_contains(schema.validate(val), needle);
+    assert_err_contains(schema.resolve(val), needle);
+    let c = schema.compile();
+    assert_err_contains(c.validate(val), needle);
+    assert_err_contains(c.resolve(val), needle);
+    assert_compiled_parity(schema, std::slice::from_ref(val));
+  };
+
+  // 1. UnresolvedRef propagation (validate + resolve, plus path preservation)
+  let unresolved = SchemaType::ref_def("MissingDef");
+  let not_unres = SchemaType::not(unresolved.clone());
+  check_fatal(&not_unres, &cfg_val!(1), "unresolved schema reference \"MissingDef\"");
+  let nested_not_unres = SchemaType::object().required_field("inner", not_unres).build();
+  assert_err_path_contains(nested_not_unres.validate(&cfg_val!({ "inner" => 1 })), "$.inner", "unresolved schema reference \"MissingDef\"");
+  assert_err_path_contains(nested_not_unres.resolve(&cfg_val!({ "inner" => 1 })), "$.inner", "unresolved schema reference \"MissingDef\"");
+
+  let cond_unres = SchemaType::conditional(unresolved.clone(), Some(s_int()), Some(s_str()));
+  check_fatal(&cond_unres, &cfg_val!("fallback"), "unresolved schema reference \"MissingDef\"");
+
+  let union_unres = SchemaType::union([unresolved.clone(), s_int()]);
+  check_fatal(&union_unres, &cfg_val!(42), "unresolved schema reference \"MissingDef\"");
+
+  let oneof_unres = SchemaType::from(SchemaKind::OneOf { variants: vec![unresolved.clone(), s_int()] });
+  check_fatal(&oneof_unres, &cfg_val!(42), "unresolved schema reference \"MissingDef\"");
+
+  let tagged_unres = SchemaType::union([
+    SchemaType::object().required_field("kind", SchemaType::one_of(["a"])).required_field("v", unresolved).build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["b"])).required_field("v", s_int()).build(),
+  ]);
+  check_fatal(&tagged_unres, &cfg_val!({ "kind" => "a", "v" => 1 }), "unresolved schema reference \"MissingDef\"");
+  assert!(tagged_unres.validate(&cfg_val!({ "kind" => "b", "v" => 1 })).is_ok());
+
+  // 2. MAX_SCHEMA_NODES (CompiledNode::Limit(true)) propagation
+  let huge_obj = (0..(MAX_SCHEMA_NODES + 8)).fold(SchemaType::object(), |b, i| b.optional_field(&format!("f{i}"), s_int())).build();
+  check_fatal(&SchemaType::not(huge_obj.clone()), &cfg_val!(1), "schema node limit exceeded");
+  check_fatal(&SchemaType::conditional(huge_obj.clone(), Some(s_int()), Some(s_str())), &cfg_val!("ok"), "schema node limit exceeded");
+  check_fatal(&SchemaType::union([huge_obj.clone(), s_int()]), &cfg_val!(42), "schema node limit exceeded");
+  check_fatal(&SchemaType::from(SchemaKind::OneOf { variants: vec![huge_obj, s_int()] }), &cfg_val!(42), "schema node limit exceeded");
+
+  // 3. MAX_SCHEMA_DEPTH propagation via recursive Ref cycle and deep Optional chain
+  let cycle = SchemaType::defs([("loop", SchemaType::ref_def("loop"))], SchemaType::ref_def("loop"));
+  let mut deep_int = s_int();
+  for _ in 0..(MAX_SCHEMA_DEPTH - 1) {
+    deep_int = deep_int.optional();
+  }
+  check_fatal(&SchemaType::not(cycle.clone()), &cfg_val!(1), "nesting depth exceeded");
+  check_fatal(&SchemaType::conditional(cycle, Some(s_int()), Some(s_str())), &cfg_val!("ok"), "nesting depth exceeded");
+  check_fatal(&SchemaType::union([deep_int.clone(), s_int()]), &cfg_val!(42), "nesting depth exceeded");
+  check_fatal(&SchemaType::from(SchemaKind::OneOf { variants: vec![deep_int, s_int()] }), &cfg_val!(42), "nesting depth exceeded");
+
+  // 4. MAX_EVAL_STEPS propagation
+  let big_arr = ConfigValue::Array((0..20_000_i64).map(ConfigValue::Int).collect());
+  let arr_int = SchemaType::array(s_int()).build();
+  check_fatal(&SchemaType::not(arr_int.clone()), &big_arr, "step budget exceeded");
+  check_fatal(&SchemaType::conditional(arr_int.clone(), Some(s_int()), Some(SchemaType::array(s_int()).build())), &big_arr, "step budget exceeded");
+  check_fatal(&SchemaType::union([arr_int.clone(), SchemaType::boolean()]), &big_arr, "step budget exceeded");
+  check_fatal(&SchemaType::from(SchemaKind::OneOf { variants: vec![arr_int, SchemaType::boolean()] }), &big_arr, "step budget exceeded");
+
+  // 5. Normal mismatch behavior preserved across Not, Conditional, Union, OneOf
+  let cond_ok = SchemaType::conditional(s_int(), Some(s_ir(Some(10), None)), Some(s_str()));
+  assert!(cond_ok.validate(&cfg_val!("hello")).is_ok());
+  assert!(cond_ok.validate(&cfg_val!(12)).is_ok());
+  assert!(cond_ok.validate(&cfg_val!(5)).is_err());
+  assert_compiled_parity(&cond_ok, &[cfg_val!("hello"), cfg_val!(12), cfg_val!(5), cfg_val!(true)]);
+
+  let union_ok = SchemaType::union([s_str(), s_int()]);
+  assert!(union_ok.validate(&cfg_val!(42)).is_ok());
+  assert_err_contains(union_ok.validate(&cfg_val!(true)), "no union variant matched");
+}
+
+#[test]
+fn check_unique_depth_and_step_budget_hardening() {
+  fn deep_val(depth: usize) -> ConfigValue {
+    let mut v = ConfigValue::Int(1);
+    for _ in 0..depth {
+      v = ConfigValue::Array(vec![v]);
+    }
+    v
+  }
+
+  let any_uniq = SchemaType::array(SchemaType::not(SchemaType::boolean())).unique_items(true).build();
+  let any_uniq_c = any_uniq.compile();
+
+  // 1. Deep value (>= MAX_SCHEMA_DEPTH) rejected in hashed path (> INDEX_THRESHOLD)
+  let mut deep_items: Vec<ConfigValue> = (0..9_i64).map(ConfigValue::Int).collect();
+  deep_items.push(deep_val(MAX_SCHEMA_DEPTH + 2));
+  let deep_arr_large = ConfigValue::Array(deep_items);
+  assert_err_contains(any_uniq.validate(&deep_arr_large), "nesting depth exceeded");
+  assert_err_contains(any_uniq.resolve(&deep_arr_large), "nesting depth exceeded");
+  assert_err_contains(any_uniq_c.validate(&deep_arr_large), "nesting depth exceeded");
+  assert_err_contains(any_uniq_c.resolve(&deep_arr_large), "nesting depth exceeded");
+
+  // 2. Deep identical values (>= MAX_SCHEMA_DEPTH) rejected in small-N path (<= INDEX_THRESHOLD)
+  let deep_arr_small = ConfigValue::Array(vec![deep_val(MAX_SCHEMA_DEPTH + 2), deep_val(MAX_SCHEMA_DEPTH + 2)]);
+  assert_err_contains(any_uniq.validate(&deep_arr_small), "nesting depth exceeded");
+  assert_err_contains(any_uniq.resolve(&deep_arr_small), "nesting depth exceeded");
+  assert_err_contains(any_uniq_c.validate(&deep_arr_small), "nesting depth exceeded");
+
+  // 3. Large nested arrays bounded by MAX_EVAL_STEPS in both small-N and hashed paths
+  let make_big_inner = |tail: i64| {
+    let mut v: Vec<ConfigValue> = (0..17_000_i64).map(ConfigValue::Int).collect();
+    v.push(ConfigValue::Int(tail));
+    ConfigValue::Array(v)
+  };
+  let big_pair = ConfigValue::Array(vec![make_big_inner(1), make_big_inner(2)]);
+  assert_err_contains(any_uniq.validate(&big_pair), "step budget exceeded");
+  assert_err_contains(any_uniq.resolve(&big_pair), "step budget exceeded");
+  assert_err_contains(any_uniq_c.validate(&big_pair), "step budget exceeded");
+
+  let big_hashed = ConfigValue::Array((0..10_i64).map(|i| ConfigValue::Array((0..2_500_i64).map(|j| ConfigValue::Int(i * 10_000 + j)).collect())).collect());
+  assert_err_contains(any_uniq.validate(&big_hashed), "step budget exceeded");
+  assert_err_contains(any_uniq.resolve(&big_hashed), "step budget exceeded");
+  assert_err_contains(any_uniq_c.validate(&big_hashed), "step budget exceeded");
+
+  // 4. Normal unique_items still works for nested values within limits
+  let ok_nested = ConfigValue::Array((0..12_i64).map(|i| cfg_val!({ "id" => i, "tags" => [i, i + 1] })).collect());
+  assert!(any_uniq.validate(&ok_nested).is_ok());
+  assert!(any_uniq_c.validate(&ok_nested).is_ok());
+  let mut dup_nested = ok_nested.as_array().unwrap().to_vec();
+  dup_nested.push(cfg_val!({ "id" => 3, "tags" => [3, 4] }));
+  assert_err_path_contains(any_uniq.validate(&ConfigValue::Array(dup_nested)), "$[12]", "duplicate array item");
+}
+
+#[test]
+fn draft_2020_12_contains_min_max_bounds_defaults_export_serde_and_fatal() {
+  // 1. Default contains (min = 1, max = usize::MAX) on Array
+  let has_pos = SchemaType::array(s_int()).contains(s_ir(Some(10), None)).build();
+  assert!(has_pos.validate(&cfg_val!([])).is_err());
+  assert!(has_pos.validate(&cfg_val!([1, 2, 3])).is_err());
+  assert!(has_pos.validate(&cfg_val!([1, 10, 2])).is_ok());
+  assert!(has_pos.validate(&cfg_val!([10, 20, 30])).is_ok());
+  assert_compiled_parity(&has_pos, &[cfg_val!([]), cfg_val!([1, 2]), cfg_val!([1, 10]), cfg_val!([10, 20])]);
+
+  // 2. min_contains(0) without max_contains (O(1) short-circuit)
+  let min0 = SchemaType::array(s_int()).contains(s_ir(Some(100), None)).min_contains(0).build();
+  assert!(min0.validate(&cfg_val!([])).is_ok());
+  assert!(min0.validate(&cfg_val!([1, 2, 3])).is_ok());
+  assert!(min0.validate(&cfg_val!([100, 200])).is_ok());
+  assert_compiled_parity(&min0, &[cfg_val!([]), cfg_val!([1, 2]), cfg_val!([100])]);
+
+  // 3. min_contains(0) + max_contains(0) (forbids any matching element)
+  let none_gt10 = SchemaType::array(s_int()).contains(s_ir(Some(11), None)).min_contains(0).max_contains(0).build();
+  assert!(none_gt10.validate(&cfg_val!([])).is_ok());
+  assert!(none_gt10.validate(&cfg_val!([1, 5, 10])).is_ok());
+  assert_err_contains(none_gt10.validate(&cfg_val!([1, 11, 2])), "more than 0 matching items");
+  assert_compiled_parity(&none_gt10, &[cfg_val!([]), cfg_val!([1, 10]), cfg_val!([1, 11])]);
+
+  // 4. Combined bounds min_contains(2) + max_contains(3)
+  let two_to_three = SchemaType::array(s_int()).contains(s_ir(Some(10), None)).min_contains(2).max_contains(3).build();
+  assert_err_contains(two_to_three.validate(&cfg_val!([10])), "fewer than 2 matching items");
+  assert_err_contains(two_to_three.validate(&cfg_val!([1, 2, 10])), "fewer than 2 matching items");
+  assert!(two_to_three.validate(&cfg_val!([1, 10, 2, 20])).is_ok());
+  assert!(two_to_three.validate(&cfg_val!([10, 20, 30])).is_ok());
+  assert_err_contains(two_to_three.validate(&cfg_val!([10, 20, 30, 40])), "more than 3 matching items");
+  assert_compiled_parity(&two_to_three, &[cfg_val!([10]), cfg_val!([10, 20]), cfg_val!([10, 20, 30]), cfg_val!([10, 20, 30, 40])]);
+
+  // 5. Unsatisfiable bounds (min > max) fail fast
+  let unsat = SchemaType::array(s_int()).contains(s_int()).min_contains(3).max_contains(1).build();
+  assert_err_contains(unsat.validate(&cfg_val!([])), "unsatisfiable contains bounds");
+  assert_err_contains(unsat.validate(&cfg_val!([1, 2])), "unsatisfiable contains bounds");
+  assert_compiled_parity(&unsat, &[cfg_val!([]), cfg_val!([1, 2])]);
+
+  // 6. min_contains / max_contains without contains are ignored per Draft 2020-12
+  let no_contains_arr = SchemaType::array(s_int()).min_contains(5).max_contains(1).build();
+  assert!(no_contains_arr.validate(&cfg_val!([])).is_ok());
+  assert!(no_contains_arr.validate(&cfg_val!([1, 2, 3])).is_ok());
+  let no_contains_tup = SchemaType::tuple([s_int()]).open().min_contains(5).max_contains(0).build();
+  assert!(no_contains_tup.validate(&cfg_val!([1])).is_ok());
+
+  // 7. Tuple with contains + min/max
+  let tup_contains = SchemaType::tuple([s_str()]).rest(s_int()).contains(s_ir(Some(50), None)).min_contains(1).max_contains(2).build();
+  assert!(tup_contains.validate(&cfg_val!(["hdr", 10, 20])).is_err());
+  assert!(tup_contains.validate(&cfg_val!(["hdr", 10, 55])).is_ok());
+  assert!(tup_contains.validate(&cfg_val!(["hdr", 55, 60])).is_ok());
+  assert!(tup_contains.validate(&cfg_val!(["hdr", 55, 60, 70])).is_err());
+  assert_compiled_parity(&tup_contains, &[cfg_val!(["hdr", 10]), cfg_val!(["hdr", 55]), cfg_val!(["hdr", 55, 60, 70])]);
+
+  // 8. resolve() evaluates contains AFTER item default resolution (Array and Tuple)
+  let item_with_def = SchemaType::object().required_field("name", s_str()).field_with_default("role", s_str(), cfg_val!("admin")).build();
+  let is_admin = SchemaType::object().required_field("role", SchemaType::literal("admin")).lenient().build();
+  let arr_res = SchemaType::array(item_with_def.clone()).contains(is_admin.clone()).min_contains(1).build();
+  let raw_input = cfg_val!([{ "name" => "alice" }]);
+  assert!(arr_res.validate(&raw_input).is_err());
+  let resolved = arr_res.resolve(&raw_input).unwrap();
+  assert_eq!(resolved, cfg_val!([{ "name" => "alice", "role" => "admin" }]));
+  assert_compiled_parity(&arr_res, std::slice::from_ref(&raw_input));
+
+  let tup_res = SchemaType::tuple([item_with_def]).contains(is_admin).min_contains(1).build();
+  assert!(tup_res.validate(&raw_input).is_err());
+  assert_eq!(tup_res.resolve(&raw_input).unwrap(), cfg_val!([{ "name" => "alice", "role" => "admin" }]));
+  assert_compiled_parity(&tup_res, std::slice::from_ref(&raw_input));
+
+  // 9. to_json_schema() emits contains, minContains, maxContains
+  let js_arr = two_to_three.to_json_schema(None, None);
+  assert_eq!(js_arr.get("contains").and_then(|v| v.get("minimum")), Some(&cfg_val!(10)));
+  assert_eq!(js_arr.get("minContains"), Some(&cfg_val!(2)));
+  assert_eq!(js_arr.get("maxContains"), Some(&cfg_val!(3)));
+  let js_plain = SchemaType::array(s_int()).build().to_json_schema(None, None);
+  assert_eq!(js_plain.get("contains"), None);
+  assert_eq!(js_plain.get("minContains"), None);
+  assert_eq!(js_plain.get("maxContains"), None);
+  let js_tup = tup_contains.to_json_schema(None, None);
+  assert_eq!(js_tup.get("contains").and_then(|v| v.get("minimum")), Some(&cfg_val!(50)));
+  assert_eq!(js_tup.get("minContains"), Some(&cfg_val!(1)));
+  assert_eq!(js_tup.get("maxContains"), Some(&cfg_val!(2)));
+
+  // 10. Postcard serde round-trip
+  for s in [&two_to_three, &tup_contains] {
+    let bytes = postcard::to_allocvec(s).unwrap();
+    let decoded: SchemaType = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(&decoded, s);
+  }
+
+  // 11. Fatal error propagation inside contains (UnresolvedRef, MaxNodes, MaxDepth, StepBudget)
+  let contains_unres = SchemaType::array(s_int()).contains(SchemaType::ref_def("Ghost")).build();
+  assert_err_contains(contains_unres.validate(&cfg_val!([1])), "unresolved schema reference \"Ghost\"");
+  assert_err_contains(contains_unres.resolve(&cfg_val!([1])), "unresolved schema reference \"Ghost\"");
+
+  let huge_obj = (0..(MAX_SCHEMA_NODES + 8)).fold(SchemaType::object(), |b, i| b.optional_field(&format!("f{i}"), s_int())).build();
+  let contains_limit = SchemaType::array(s_int()).contains(huge_obj).build();
+  assert_err_contains(contains_limit.validate(&cfg_val!([1])), "schema node limit exceeded");
+  assert_err_contains(contains_limit.resolve(&cfg_val!([1])), "schema node limit exceeded");
+
+  let cycle = SchemaType::defs([("c", SchemaType::ref_def("c"))], SchemaType::ref_def("c"));
+  let contains_depth = SchemaType::tuple([s_int()]).contains(cycle).build();
+  assert_err_contains(contains_depth.validate(&cfg_val!([1])), "nesting depth exceeded");
+  assert_err_contains(contains_depth.resolve(&cfg_val!([1])), "nesting depth exceeded");
+
+  let contains_steps = SchemaType::array(SchemaType::not(SchemaType::boolean())).contains(SchemaType::array(s_int()).build()).build();
+  let big_inner = ConfigValue::Array(vec![ConfigValue::Array((0..20_000_i64).map(ConfigValue::Int).collect())]);
+  assert_err_contains(contains_steps.validate(&big_inner), "step budget exceeded");
+  assert_err_contains(contains_steps.resolve(&big_inner), "step budget exceeded");
+}
