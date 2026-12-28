@@ -688,7 +688,7 @@ async fn request_target_validation_and_live_payload_fast_path() {
   // Bounded response buffering: content_length pre-check, runaway chunk streams, and custom limits.
   let mk_stream = |chunks: Vec<&'static [u8]>, content_length: Option<u64>| {
     let s = futures_util::stream::iter(chunks.into_iter().map(|c| Ok(bytes::Bytes::from_static(c))));
-    cordis_server::FinalizedBody::Stream { stream: std::sync::Mutex::new(Box::pin(s)), content_length }
+    cordis_server::FinalizedBody::Stream { stream: cordis_server::OwnedByteStream::new(Box::pin(s)), content_length }
   };
   let assert_413 = |err: ServerError| {
     assert!(matches!(err, ServerError::Http(ref h) if h.status == 413 && h.code.as_deref() == Some("PAYLOAD_TOO_LARGE")), "unexpected err: {err:?}");

@@ -4,7 +4,6 @@ use crate::request::{IncomingBody, NtexSlabBody, Request, payload_too_large};
 use crate::response::{FinalizedBody, HttpResponseData, NativeBody, ResponseTrailers};
 use crate::{Headers, NativeBytes, ServerError};
 use bytes::Bytes;
-use cordis_core::lock::into_inner;
 use cordis_http::bytes_to_native;
 use futures_util::{Stream, StreamExt, future::Either};
 use ntex::http::body::{Body, SizedStream};
@@ -591,7 +590,7 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, 
     let mut r = match (native, resp.body) {
       (Some(NativeBody::Stream(ns)), _) => trail_stream!(ns),
       (Some(NativeBody::Bytes(nb)), _) => trail_stream!(futures_util::stream::iter([Ok(nb)])),
-      (None, FinalizedBody::Stream { stream, .. }) => trail_stream!(into_inner(stream).map(|x| x.map(bytes_to_native))),
+      (None, FinalizedBody::Stream { stream, .. }) => trail_stream!(stream.into_stream().map(|x| x.map(bytes_to_native))),
       (None, FinalizedBody::Bytes(d)) => trail_stream!(futures_util::stream::iter([Ok(bytes_to_native(d))])),
       (None, FinalizedBody::Empty | FinalizedBody::Head { .. }) => trail_stream!(futures_util::stream::empty::<Res<NativeBytes>>()),
     };
@@ -608,7 +607,7 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, 
       (false, None, FinalizedBody::Empty) => b.build(),
       (false, None, FinalizedBody::Head { content_length: Some(len) }) => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NativeBytes, NtexBoxErr>>()))),
       (false, None, FinalizedBody::Bytes(d)) => b.body(bytes_to_native(d)),
-      (false, None, FinalizedBody::Stream { stream, content_length }) => encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native)), content_length),
+      (false, None, FinalizedBody::Stream { stream, content_length }) => encode_ntex_stream(b, stream.into_stream().map(|x| x.map(bytes_to_native)), content_length),
     }
   };
   if r.headers().is_empty() {

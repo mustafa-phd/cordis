@@ -43,7 +43,7 @@ pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [
   &buf[..n]
 }
 pub use events::*;
-pub use extract::{Extension, Form, FromRequest, FromRequestParts, MatchedPath, Path, Query, State};
+pub use extract::{Extension, Form, FromRef, FromRequest, FromRequestParts, MatchedPath, Path, Query, State};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
 pub use http::cookie::{self, CookieKey, CookieKeyRing, VerifiedCookie};
@@ -64,7 +64,7 @@ pub use protocol::*;
 pub use request::{Request, RouteParams, RoutePath};
 #[cfg(feature = "json")]
 pub use response::Json;
-pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Postcard, Redirect, Response, ResponseTrailers, Text};
+pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, OwnedByteStream, Postcard, Redirect, Response, ResponseBatch, ResponseTrailers, Text};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};

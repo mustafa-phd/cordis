@@ -211,9 +211,9 @@ async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, 
       FinalizedBody::Bytes(b) => cordis_http::bytes_to_native(b),
       FinalizedBody::Stream { stream, content_length } => {
         let len = content_length.or_else(|| single_content_length(&data.headers));
-        match try_comp_s(comp, ae, data, len, cordis_core::lock::into_inner(stream)) {
+        match try_comp_s(comp, ae, data, len, stream.into_stream()) {
           Ok(cs) => *native = Some(NativeBody::Stream(cs)),
-          Err(s) => data.body = FinalizedBody::Stream { stream: std::sync::Mutex::new(s), content_length: len },
+          Err(s) => data.body = FinalizedBody::Stream { stream: crate::OwnedByteStream::new(s), content_length: len },
         }
         return;
       }
@@ -324,12 +324,13 @@ async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &
   bail_if!(!state.flags.has_fallbacks.load(Ordering::Acquire), Ok(false));
   let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
   for entry in snap.fallbacks.index.match_longest_first(req.path()).into_iter().filter_map(|id| snap.fallbacks.items.get(&id)) {
-    if has_route_check && route_bailed(state, req.clone(), &entry.0) {
+    let fb_req = req.with_scoped_state(entry.2.clone());
+    if has_route_check && route_bailed(state, fb_req.clone(), &entry.0) {
       continue;
     }
     let _g = apply_route_request_overrides(req, state, &entry.0.options);
     res.status(404);
-    if let Some(data) = with_route_timeout_mut(entry.0.options.timeout_ms, dl, (entry.1)(req.clone(), res.clone(), noop_next())).await? {
+    if let Some(data) = with_route_timeout_mut(entry.0.options.timeout_ms, dl, (entry.1)(fb_req, res.clone(), noop_next())).await? {
       res.apply_data(data);
     }
     bail_if!(res.is_finalized(), Ok(true));
@@ -342,7 +343,20 @@ async fn invoke_route_entry_mut(state: &Arc<ServerState>, entry: &Arc<RouteEntry
   with_route_timeout_mut(entry.0.options.timeout_ms, dl, async {
     let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
     let p = Arc::new(ServerRouteRequestPayload { req, res: res.clone(), route: Arc::clone(&entry.0) });
-    state.ctx.cascade_async::<ServerRouteRequestEvent, _>(p, move || Box::pin(async move { Ok(h(rc, rsc, next).await) }) as BoxFuture<'static, _>).await.map_err(ServerError::from)?
+    state
+      .ctx
+      .cascade_async::<ServerRouteRequestEvent, _>(p, move || {
+        Box::pin(async move {
+          Ok(h(rc, rsc.clone(), next).await.map(|opt| {
+            if let Some(d) = opt {
+              rsc.apply_data(d);
+            }
+          }))
+        }) as BoxFuture<'static, _>
+      })
+      .await
+      .map_err(ServerError::from)??;
+    Ok(None)
   })
   .await
 }
@@ -352,14 +366,27 @@ async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, r
   with_route_timeout(entry.0.options.timeout_ms, dl, async {
     let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
     let p = Arc::new(ServerRouteRequestPayload { req, res: res.clone(), route: Arc::clone(&entry.0) });
-    state.ctx.cascade_async::<ServerRouteRequestEvent, _>(p, move || Box::pin(async move { Ok(h(rc, rsc, next).await) }) as BoxFuture<'static, _>).await.map_err(ServerError::from)?
+    state
+      .ctx
+      .cascade_async::<ServerRouteRequestEvent, _>(p, move || {
+        Box::pin(async move {
+          Ok(h(rc, rsc.clone(), next).await.map(|opt| {
+            if let Some(d) = opt {
+              rsc.apply_data(d);
+            }
+          }))
+        }) as BoxFuture<'static, _>
+      })
+      .await
+      .map_err(ServerError::from)??;
+    Ok(None)
   })
   .await
 }
 fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_options: bool, has_route_check: bool, other_methods: Vec<RouteCandidate<'_>>) -> Res<bool> {
   let mut allowed = BTreeSet::new();
   for (_, entry, params) in other_methods {
-    if has_route_check && route_bailed(state, params.map_or_else(|| req.clone(), |p| req.with_step(Some(p), None)), &entry.0) {
+    if has_route_check && route_bailed(state, if params.is_some() || entry.2.is_some() { req.with_step(params, None, entry.2.clone()) } else { req.clone() }, &entry.0) {
       continue;
     }
     let RouteKind::Http { method: ref rm } = entry.0.kind;
@@ -380,7 +407,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
   let (has_route_check, mut all_bailed) = (state.ctx.has_hooks_of::<ServerRouteCheckEvent>(), false);
   let out = match snap.routes.lookup(req.method(), req.path(), has_route_check) {
     RouteLookup::Single(entry, params) => {
-      let req_for_route = params.map_or_else(|| req.clone(), |p| req.with_params(p));
+      let req_for_route = if entry.2.is_some() { req.with_step(params.map(Arc::new), None, entry.2.clone()) } else { params.map_or_else(|| req.clone(), |p| req.with_params(p)) };
       if has_route_check && route_bailed(state, req_for_route.clone(), &entry.0) {
         all_bailed = true;
         None
@@ -462,7 +489,9 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   Box::pin(async move {
     let Some((_, entry, params)) = ctx.3.get(idx) else { return Ok(None) };
     let (state, res, dl) = (&ctx.0, &ctx.2, &ctx.4);
-    if state.ctx.has_hooks_of::<ServerRouteCheckEvent>() && route_bailed(state, params.as_ref().map_or_else(|| ctx.1.clone(), |p| ctx.1.with_step(Some(Arc::clone(p)), None)), &entry.0) {
+    if state.ctx.has_hooks_of::<ServerRouteCheckEvent>()
+      && route_bailed(state, if params.is_some() || entry.2.is_some() { ctx.1.with_step(params.clone(), None, entry.2.clone()) } else { ctx.1.clone() }, &entry.0)
+    {
       return run_chain(ctx, idx + 1).await;
     }
     let _g = apply_route_request_overrides(&ctx.1, state, &entry.0.options);
@@ -473,7 +502,7 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
       Arc::new(move || run_chain(Arc::clone(&n), idx + 1))
     };
     ctx.5.store(true, Ordering::Release);
-    let result = invoke_route_entry(state, entry, ctx.1.with_step(params.clone(), Some(Arc::clone(&entry.0))), res, next, dl).await;
+    let result = invoke_route_entry(state, entry, ctx.1.with_step(params.clone(), Some(Arc::clone(&entry.0)), entry.2.clone()), res, next, dl).await;
     (result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()).then(|| ctx.1.set_matched_route(&entry.0));
     result
   })
