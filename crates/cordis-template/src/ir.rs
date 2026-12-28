@@ -141,6 +141,24 @@ pub enum SanitizedAttrKind {
 }
 impl SanitizedAttrKind {
   #[inline]
+  pub(crate) const fn from_attr_kind(kind: cordis_ssr::AttrKind) -> Option<(Self, EscapeContext)> {
+    match kind {
+      cordis_ssr::AttrKind::Url => Some((Self::Url, EscapeContext::UrlAttr)),
+      cordis_ssr::AttrKind::Srcset => Some((Self::Srcset, EscapeContext::SrcsetAttr)),
+      cordis_ssr::AttrKind::Style => Some((Self::Style, EscapeContext::StyleAttr)),
+      _ => None,
+    }
+  }
+  #[inline]
+  pub(crate) const fn from_escape_context(ctx: EscapeContext) -> Option<Self> {
+    match ctx {
+      EscapeContext::UrlAttr => Some(Self::Url),
+      EscapeContext::SrcsetAttr => Some(Self::Srcset),
+      EscapeContext::StyleAttr => Some(Self::Style),
+      _ => None,
+    }
+  }
+  #[inline]
   pub(crate) fn visit<E>(self, val: &str, emit: &mut impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     match self {
       Self::Url => cordis_ssr::visit_sanitized_url_attr(val, emit),
@@ -816,54 +834,35 @@ impl CompiledTemplate {
     (len == 0 || max_depth > 0).then_some(()).ok_or_else(|| depth_err(0))?;
     check_max(self.fm_slots as usize <= max_fm_slots, || format!("frontmatter slot count {} exceeds binding count {max_fm_slots}", self.fm_slots))?;
     let check_id = |id: ExprId| ((id.0 as usize) < len).then_some(id.0 as usize).ok_or_else(|| TemplateError::Codec(format!("expression index {} out of bounds (len {len})", id.0)));
-    let (mut has_host_call, mut expr_lit_bytes, mut topo_ok) = (false, 0usize, true);
-    let (mut s_m, mut h_m) = ([(0u32, 0u16, 0u32); 64], Vec::new());
-    let metrics: &mut [(u32, u16, u32)] = if len <= s_m.len() { &mut s_m[..len] } else { (h_m.resize(len, (0, 0, 0)), &mut h_m).1 };
-    for (idx, node) in self.exprs.iter().enumerate() {
-      match node {
-        ExprNode::Literal(_) | ExprNode::Local(_) | ExprNode::Var(_) | ExprNode::PropsMap | ExprNode::PropField(_) => {
-          if let ExprNode::Literal(TemplateValue::String(s)) = node {
-            expr_lit_bytes = expr_lit_bytes.saturating_add(s.len())
-          };
-          metrics[idx] = (1, 1, 1);
-          continue;
-        }
-        ExprNode::Call { args, .. } | ExprNode::List(args) if args.len() > MAX_EXPR_ARITY => {
-          return Err(TemplateError::Codec(format!("expression arity {} exceeds maximum of {MAX_EXPR_ARITY}", args.len())));
-        }
-        ExprNode::Call { .. } => has_host_call = true,
-        _ => {}
+    let (mut has_host_call, mut expr_lit_bytes) = (false, 0usize);
+    let (mut metrics, mut state, mut stack) = (vec![(0u32, 0u16, 0u32); len], vec![0u8; len], Vec::new());
+    for root in 0..len {
+      if state[root] != 0 {
+        continue;
       }
-      if topo_ok {
-        if let Some(m) = eval_node_metrics(node, len, metrics, max_depth, idx)? {
-          metrics[idx] = m
-        } else {
-          topo_ok = false
-        };
-      }
-    }
-    if !topo_ok {
-      let (mut state, mut stack) = (vec![0u8; len], Vec::new());
-      metrics.fill((0, 0, 0));
-      for root in 0..len {
-        if state[root] != 0 {
-          continue;
-        }
-        stack.push((root, false));
-        while let Some((idx, expanded)) = stack.pop() {
-          if expanded {
-            (metrics[idx], state[idx]) = (eval_node_metrics(&self.exprs[idx], len, metrics, max_depth, len)?.unwrap_or((1, 1, 1)), 2);
-          } else if state[idx] == 1 {
-            return Err(depth_err(max_depth));
-          } else if state[idx] == 0 {
-            (state[idx], _) = (1, stack.push((idx, true)));
-            self.exprs[idx].try_for_each_child(|_, cid| {
-              let c = check_id(cid)?;
-              (state[c] != 1).then_some(()).ok_or_else(|| depth_err(max_depth))?;
-              (state[c] == 0).then(|| stack.push((c, false)));
-              Ok(true)
-            })?;
+      stack.push((root, false));
+      while let Some((idx, expanded)) = stack.pop() {
+        let node = &self.exprs[idx];
+        if expanded {
+          (metrics[idx], state[idx]) = (eval_node_metrics(node, &metrics, max_depth)?, 2);
+        } else if state[idx] == 1 {
+          return Err(depth_err(max_depth));
+        } else if state[idx] == 0 {
+          match node {
+            ExprNode::Literal(TemplateValue::String(s)) => expr_lit_bytes = expr_lit_bytes.saturating_add(s.len()),
+            ExprNode::Call { args, .. } | ExprNode::List(args) if args.len() > MAX_EXPR_ARITY => {
+              return Err(TemplateError::Codec(format!("expression arity {} exceeds maximum of {MAX_EXPR_ARITY}", args.len())));
+            }
+            ExprNode::Call { .. } => has_host_call = true,
+            _ => {}
           }
+          (state[idx], _) = (1, stack.push((idx, true)));
+          node.try_for_each_child(|_, cid| {
+            let c = check_id(cid)?;
+            (state[c] != 1).then_some(()).ok_or_else(|| depth_err(max_depth))?;
+            (state[c] == 0).then(|| stack.push((c, false)));
+            Ok(true)
+          })?;
         }
       }
     }
@@ -885,26 +884,19 @@ impl CompiledTemplate {
   }
 }
 #[inline(always)]
-fn eval_node_metrics(node: &ExprNode, len: usize, metrics: &[(u32, u16, u32)], max_depth: usize, topo_limit: usize) -> Result<Option<(u32, u16, u32)>, TemplateError> {
+fn eval_node_metrics(node: &ExprNode, metrics: &[(u32, u16, u32)], max_depth: usize) -> Result<(u32, u16, u32), TemplateError> {
   let stack_step = !matches!(node, ExprNode::Binary { op: BinOp::Or | BinOp::And, .. } | ExprNode::Ternary { .. });
   let (mut mc, mut peak, mut weight) = (0u32, 1usize, 1u32);
-  let ok = node.try_for_each_child(|i, cid| {
-    let c = cid.0 as usize;
-    if c >= topo_limit {
-      return if c >= len { Err(TemplateError::Codec(format!("expression index {} out of bounds (len {len})", cid.0))) } else { Ok(false) };
-    }
-    let m = metrics[c];
+  let _ = node.try_for_each_child(|i, cid| {
+    let m = metrics[cid.0 as usize];
     (mc, peak, weight) = (mc.max(m.0), peak.max(if stack_step { i } else { 0 }.saturating_add(usize::from(m.1))), weight.saturating_add(m.2));
     Ok(true)
   })?;
-  if !ok {
-    return Ok(None);
-  }
   let d = mc.saturating_add(1);
   (d as usize <= max_depth).then_some(()).ok_or_else(|| depth_err(max_depth))?;
   check_max(weight as usize <= MAX_EXPR_NODES, || format!("expanded expression size {weight} exceeds maximum of {MAX_EXPR_NODES}"))?;
   check_max(peak <= MAX_EXPR_STACK, || format!("expression stack depth {peak} exceeds maximum of {MAX_EXPR_STACK}"))?;
-  Ok(Some((d, peak as u16, weight)))
+  Ok((d, peak as u16, weight))
 }
 pub(crate) fn compute_template_hash(source: &str, props: &PropSchema) -> Blake3Hash {
   let mut h = Blake3Hasher::new();

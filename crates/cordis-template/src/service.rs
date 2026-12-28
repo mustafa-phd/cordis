@@ -9,11 +9,13 @@ use crate::{
   error::TemplateError,
   eval::{EvalCtx, check_not_cancelled, eval_to_string},
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits},
-  render::{RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, has_bootstrap, render_raw_via_ssr_sync, render_stream},
+  render::{RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, render_raw_via_ssr_sync, render_stream},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::Blake3Hash;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+use cordis_ssr::AbortSignal;
 use cordis_ssr::{ErrorMode, NoncePolicy, RenderHead, RenderOptions, StreamingMode, TemplateValue};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -77,25 +79,14 @@ struct TemplateConfigRaw {
   auto_detect_bots: Option<bool>,
   render_options: Option<RenderOptionsRaw>,
 }
-const NONCE_POLICIES: &[(&str, NoncePolicy)] =
-  &[("per_request", NoncePolicy::PerRequest), ("per-request", NoncePolicy::PerRequest), ("perrequest", NoncePolicy::PerRequest), ("disabled", NoncePolicy::Disabled), ("none", NoncePolicy::Disabled)];
-const ERROR_MODES: &[(&str, ErrorMode)] = &[("fallback", ErrorMode::Fallback), ("strict", ErrorMode::Strict)];
-const STREAMING_MODES: &[(&str, StreamingMode)] = &[
-  ("out_of_order", StreamingMode::OutOfOrder),
-  ("out-of-order", StreamingMode::OutOfOrder),
-  ("outoforder", StreamingMode::OutOfOrder),
-  ("in_order", StreamingMode::InOrder),
-  ("in-order", StreamingMode::InOrder),
-  ("inorder", StreamingMode::InOrder),
-];
 impl TryFrom<TemplateConfigRaw> for TemplateConfig {
   type Error = String;
   fn try_from(d: TemplateConfigRaw) -> Result<Self, Self::Error> {
     let pos_u = |v: Option<usize>, def: usize, name: &str| v.map_or(Ok(def), |x| if x == 0 { Err(format!("`{name}` must be >= 1")) } else { Ok(x) });
-    fn parse_enum<T: Copy>(raw: Option<String>, field: &str, expect: &str, table: &[(&str, T)], def: T) -> Result<T, String> {
+    fn parse_enum<T: serde::de::DeserializeOwned>(raw: Option<String>, field: &str, def: T) -> Result<T, String> {
       let Some(s) = raw else { return Ok(def) };
-      let t = s.trim();
-      table.iter().find_map(|&(k, v)| t.eq_ignore_ascii_case(k).then_some(v)).ok_or_else(|| format!("invalid `render_options.{field}` `{}` (expected {expect})", t.to_ascii_lowercase()))
+      let t = s.trim().to_ascii_lowercase();
+      T::deserialize(serde::de::IntoDeserializer::<serde::de::value::Error>::into_deserializer(t.as_str())).map_err(|e| format!("invalid `render_options.{field}` `{t}`: {e}"))
     }
     let mut cfg = Self::default();
     let (l, o) = (&mut cfg.limits, &mut cfg.render_options);
@@ -115,9 +106,9 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
     if let Some(ro) = d.render_options {
       let opt_ms = |raw: Option<u64>, def| raw.map_or(def, |ms| (ms > 0).then(|| Duration::from_millis(ms)));
       let opt_pos = |raw: Option<usize>, def, name| raw.map(|v| pos_u(Some(v), v, name)).transpose().map(|v| v.or(def));
-      o.nonce_policy = parse_enum(ro.nonce_policy, "nonce_policy", "`per_request` or `disabled`", NONCE_POLICIES, o.nonce_policy)?;
-      o.error_mode = parse_enum(ro.error_mode, "error_mode", "`fallback` or `strict`", ERROR_MODES, o.error_mode)?;
-      o.streaming_mode = parse_enum(ro.streaming_mode, "streaming_mode", "`out_of_order` or `in_order`", STREAMING_MODES, o.streaming_mode)?;
+      o.nonce_policy = parse_enum::<NoncePolicy>(ro.nonce_policy, "nonce_policy", o.nonce_policy)?;
+      o.error_mode = parse_enum::<ErrorMode>(ro.error_mode, "error_mode", o.error_mode)?;
+      o.streaming_mode = parse_enum::<StreamingMode>(ro.streaming_mode, "streaming_mode", o.streaming_mode)?;
       (o.boundary_timeout, o.render_timeout) = (opt_ms(ro.boundary_timeout_ms, o.boundary_timeout), opt_ms(ro.render_timeout_ms, o.render_timeout));
       o.max_output_bytes = opt_pos(ro.max_output_bytes, o.max_output_bytes, "render_options.max_output_bytes")?;
       o.max_suspense_boundaries = opt_pos(ro.max_suspense_boundaries, o.max_suspense_boundaries, "render_options.max_suspense_boundaries")?;
@@ -132,9 +123,9 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
     let (u1, u0, sa) = (|| SchemaType::integer_range(Some(1), None), || SchemaType::integer_range(Some(0), None), || SchemaType::array(SchemaType::string()).build());
     let ro = [
-      ("nonce_policy", SchemaType::one_of(NONCE_POLICIES.iter().map(|&(k, _)| k)), "CSP nonce policy for rendered responses"),
-      ("error_mode", SchemaType::one_of(ERROR_MODES.iter().map(|&(k, _)| k)), "Error handling mode for template rendering"),
-      ("streaming_mode", SchemaType::one_of(STREAMING_MODES.iter().map(|&(k, _)| k)), "Streaming suspense flush order"),
+      ("nonce_policy", SchemaType::one_of(["per_request", "per-request", "perrequest", "disabled", "none"]), "CSP nonce policy for rendered responses"),
+      ("error_mode", SchemaType::one_of(["fallback", "strict"]), "Error handling mode for template rendering"),
+      ("streaming_mode", SchemaType::one_of(["out_of_order", "out-of-order", "outoforder", "in_order", "in-order", "inorder"]), "Streaming suspense flush order"),
       ("boundary_timeout_ms", u0(), "Suspense boundary timeout in milliseconds (0 disables)"),
       ("render_timeout_ms", u0(), "Overall render timeout in milliseconds (0 disables)"),
       ("max_output_bytes", u1(), "Maximum rendered HTML output size in bytes"),
@@ -188,13 +179,9 @@ impl TemplateInterceptMeta {
 }
 fn normalize_namespace_str(raw: &str) -> Option<String> {
   let ns = raw.trim();
-  (!ns.is_empty() && !ns.contains(['\0', '\\']) && !ns.starts_with('/') && !Path::new(ns).is_absolute() && !ns.split('/').any(|seg| seg == "..")).then_some(())?;
-  let segs = Path::new(ns).components().try_fold(Vec::new(), |mut acc, c| match c {
-    PathComp::CurDir => Some(acc),
-    PathComp::Normal(s) => s.to_str().map(|s| (acc.push(s), acc).1),
-    _ => None,
-  })?;
-  (!segs.is_empty()).then(|| segs.join("/"))
+  (!ns.is_empty() && !ns.starts_with(['/', '\\']) && !ns.contains(['\0', '\\']) && !Path::new(ns).is_absolute() && !ns.split('/').any(|seg| seg == "..")).then_some(())?;
+  let norm = normalize_path(Path::new(ns));
+  norm.to_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TemplateRequest {
@@ -334,7 +321,7 @@ impl TemplateService {
     let (components, hosts, max_component_depth, max_output_bytes) =
       (&*entry.graph.components, hosts_guard.as_deref().map_or(&*EMPTY_HOSTS, |g| g), DEFAULT_MAX_COMPONENT_DEPTH, self.cfg.render_options.max_output_bytes);
     let (async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden) = (None, None, Some(&*entry.graph.scoped), entry.plan_arc().map(Arc::as_ref), false);
-    let ctx = EvalCtx { components, hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel };
+    let ctx = EvalCtx { components, hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel, abort: None };
     eval_to_string(&entry.tpl, props, &ctx, &self.cfg.render_options)
   }
   #[inline]
@@ -348,7 +335,7 @@ impl TemplateService {
     let _ = (acquire_permit, self.render_permits);
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
       let mut html = self.eval_entry_with_limits(entry, props, self.cfg.limits, cancel)?;
-      let (nonce, link_headers) = if has_bootstrap(&self.cfg.render_options) {
+      let (nonce, link_headers) = if self.cfg.render_options.has_bootstrap() {
         let opts = self.request_opts()?;
         html = render_raw_via_ssr_sync(html, &opts)?;
         (opts.nonce, opts.response.headers().into_iter().filter_map(|(k, v)| k.eq_ignore_ascii_case("link").then_some(v)).collect())
@@ -405,7 +392,7 @@ impl TemplateService {
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn try_render_inline(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, RenderOptions)>, TemplateError> {
-    let Some(entry) = (!has_bootstrap(&self.cfg.render_options)).then(|| self.resolved.get(&normalize_path_cow(path), namespace).filter(|e| e.is_inline_safe())).flatten() else { return Ok(None) };
+    let Some(entry) = (!self.cfg.render_options.has_bootstrap()).then(|| self.resolved.get(&normalize_path_cow(path), namespace).filter(|e| e.is_inline_safe())).flatten() else { return Ok(None) };
     let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
     match self.eval_entry_with_limits(&entry, props, inline_limits, None) {
       Ok(html) => Ok(Some((html, self.request_opts()?))),
@@ -415,9 +402,11 @@ impl TemplateService {
     }
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub(crate) fn resolve_with_context(&self, path: &Path, namespace: Option<&Path>, cancel: Arc<AtomicBool>) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
+  pub(crate) fn resolve_with_context(&self, path: &Path, namespace: Option<&Path>, abort: AbortSignal) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
     let entry = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)?;
-    Ok((Arc::clone(&entry.tpl), self.entry_render_context(&entry)?.with_cancel_flag(cancel)))
+    let mut rc = self.entry_render_context(&entry)?;
+    rc.options.abort_signal = Some(abort);
+    Ok((Arc::clone(&entry.tpl), rc))
   }
   fn entry_render_context(&self, entry: &ResolvedEntry) -> Result<RenderContext, TemplateError> {
     let hosts = if entry.has_host_call { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS) };
