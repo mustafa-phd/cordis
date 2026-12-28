@@ -836,8 +836,12 @@ mod backend {
     fn open_in_dir(&mut self, override_bucket: Option<u64>) -> io::Result<()> {
       let file = open_regular_file_in_dir(&self.dir, OsStr::new(&self.file_name), true)?;
       let meta = file.metadata()?;
-      let mtime_bucket = (meta.len() > 0).then(|| meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() / self.cadence_secs())).flatten();
-      (self.file, self.size, self.bucket) = (Some(file), meta.len(), override_bucket.or(self.bucket).or(mtime_bucket));
+      let bucket = (self.policy.0 > 0)
+        .then(|| {
+          override_bucket.or(self.bucket).or_else(|| (meta.len() > 0).then(|| meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() / self.cadence_secs())).flatten())
+        })
+        .flatten();
+      (self.file, self.size, self.bucket) = (Some(file), meta.len(), bucket);
       Ok(())
     }
     fn flush_buf(&mut self) -> io::Result<()> {
@@ -953,13 +957,13 @@ mod backend {
       if rotate {
         self.flush_buf()?;
         self.file = None;
-        if let Some((target, sb, seq)) = self.archive_active_file(self.bucket.unwrap_or(b))?
+        if let Some((target, sb, seq)) = self.archive_active_file(if bms == 0 { b } else { self.bucket.unwrap_or(b) })?
           && let Some(archives) = self.archives.as_mut()
         {
           let pos = if archives.back().is_none_or(|l| (l.0, l.1) <= (sb, seq)) { archives.len() } else { archives.iter().position(|c| (c.0, c.1) > (sb, seq)).unwrap_or(archives.len()) };
           archives.insert(pos, (sb, seq, target));
         }
-        self.open_in_dir(Some(b))?;
+        self.open_in_dir((bms > 0).then_some(b))?;
       }
       if self.file.is_none() {
         self.open_in_dir(None)?;
