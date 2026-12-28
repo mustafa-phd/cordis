@@ -1,7 +1,9 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
 #[path = "wasi_router.rs"]
 mod wasi_router;
-use alloc::{boxed::Box, collections::BTreeMap, format, rc::Rc, string::String, string::ToString, vec::Vec};
+#[path = "wasi_urlencoded.rs"]
+mod wasi_urlencoded;
+use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, format, rc::Rc, string::String, string::ToString, vec::Vec};
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
 use cordis_package_wasm::wire::services::http::{HttpHeaderValues, HttpHeadersIter, is_forbidden_http_header, is_forbidden_http_trailer};
@@ -21,6 +23,7 @@ pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 pub const JSON_CONTENT_TYPE: &str = "application/json";
+pub const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 pub const BYTES_CONTENT_TYPE: &str = "application/octet-stream";
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 #[doc(hidden)]
@@ -231,6 +234,7 @@ pub enum HttpError {
   Codec(GuestError),
   #[cfg(feature = "json")]
   Json(String),
+  UrlEncoded(String),
   Utf8(String),
   Wasi(ErrorCode),
   Transport(String),
@@ -259,6 +263,7 @@ impl HttpError {
       Self::RequestBodyTooLarge { .. } | Self::PayloadTooLarge => Response::payload_too_large("HTTP request body exceeds maximum allowed size"),
       Self::BodyTooLarge { limit, .. } if *limit > 0 => Response::bad_gateway(format!("upstream HTTP response body exceeds limit of {limit} bytes")),
       Self::BodyTooLarge { .. } => Response::bad_gateway("upstream HTTP response body exceeds maximum allowed size"),
+      Self::UrlEncoded(_) => Response::bad_request("invalid URL-encoded request data"),
       Self::Wasi(code) if code.is_timeout() => Response::gateway_timeout("upstream HTTP request timed out"),
       Self::Wasi(code) if code.is_policy_denied() => Response::forbidden("outbound HTTP request denied"),
       Self::Wasi(ErrorCode::ConfigurationError | ErrorCode::InternalError(_)) => Response::internal_error("internal HTTP request error"),
@@ -278,6 +283,7 @@ impl fmt::Display for HttpError {
       Self::Codec(e) => write!(f, "HTTP codec error: {e}"),
       #[cfg(feature = "json")]
       Self::Json(m) => write!(f, "HTTP JSON error: {m}"),
+      Self::UrlEncoded(m) => write!(f, "HTTP URL-encoded error: {m}"),
       Self::Utf8(m) => write!(f, "invalid UTF-8 in HTTP body: {m}"),
       Self::Wasi(code) => write!(f, "WASI HTTP error: {code}"),
       Self::Transport(m) => write!(f, "HTTP transport error: {m}"),
@@ -565,6 +571,26 @@ impl<B> Request<B> {
     }
     None
   }
+  pub fn query_pairs(&self) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    wasi_urlencoded::parse_pairs(self.query().unwrap_or("").as_bytes())
+  }
+  pub fn query_param_decoded(&self, key: &str) -> Option<Cow<'_, str>> {
+    self.query_pairs().find_map(|(k, v)| (k == key).then_some(v))
+  }
+  pub fn query_params<'a>(&'a self, key: &'a str) -> impl Iterator<Item = Cow<'a, str>> {
+    self.query_pairs().filter_map(move |(k, v)| (k == key).then_some(v))
+  }
+  pub fn query_as<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+    wasi_urlencoded::from_str(self.query().unwrap_or("")).map_err(HttpError::UrlEncoded)
+  }
+}
+impl<B: AsRef<[u8]>> Request<B> {
+  pub fn form_pairs(&self) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    wasi_urlencoded::parse_pairs(self.body.as_ref())
+  }
+  pub fn form<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+    wasi_urlencoded::from_bytes(self.body.as_ref()).map_err(HttpError::UrlEncoded)
+  }
 }
 macro_rules! impl_method_constructors {
   ($($fn:ident => $variant:ident),+ $(,)?) => { $(#[inline] pub fn $fn(path_with_query: impl Into<String>) -> Self { Self::new(Method::$variant, path_with_query) })+ };
@@ -593,6 +619,18 @@ impl Request {
   }
   pub fn body_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
     Ok(self.body_with_ct(POSTCARD_CONTENT_TYPE, encode(value)?))
+  }
+  pub fn body_form_pairs<I, K, V>(self, pairs: I) -> Self
+  where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+  {
+    self.body_with_ct(FORM_CONTENT_TYPE, wasi_urlencoded::encode_pairs(pairs).into_bytes())
+  }
+  pub fn body_form<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
+    let encoded = wasi_urlencoded::to_string(value).map_err(HttpError::UrlEncoded)?;
+    Ok(self.body_with_ct(FORM_CONTENT_TYPE, encoded.into_bytes()))
   }
   impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
   impl_http_body_methods!(text, postcard, json);

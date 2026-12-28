@@ -1819,3 +1819,212 @@ fn wasi_http_structured_error_code_predicates_display_and_sanitized_responses() 
   let gt = Response::gateway_timeout("timed out");
   assert_eq!((gt.status_code(), gt.body_text().unwrap()), (504, "timed out"));
 }
+
+#[test]
+fn wasi_http_query_decoded_repeated_keys_and_query_as() {
+  use cordis_package_sdk::wasi_http::{HttpError, Request};
+  use std::borrow::Cow;
+  use std::collections::BTreeMap;
+
+  // 1. Percent-decoding, '+' spaces, UTF-8, malformed escapes, keys without '=', repeated keys, and raw query_param preservation
+  let req = Request::get("/search?q=hello+world%21&lang=%E4%B8%AD%E6%96%87&emoji=%F0%9F%A6%80&tag=rust&tag=wasm+32&tag=a%2Fb%3Dc%26d&flag&&bad=%ZZ%2%2g%&raw_utf8=%FF&expr=x=y=z");
+  assert_eq!(req.query_param("q"), Some("hello+world%21"));
+  assert_eq!(req.query_param("tag"), Some("rust"));
+  assert_eq!(req.query_param_decoded("q"), Some(Cow::Owned(String::from("hello world!"))));
+  assert_eq!(req.query_param_decoded("lang"), Some(Cow::Owned(String::from("中文"))));
+  assert_eq!(req.query_param_decoded("emoji"), Some(Cow::Owned(String::from("🦀"))));
+  assert_eq!(req.query_param_decoded("flag"), Some(Cow::Borrowed("")));
+  assert_eq!(req.query_param_decoded("bad"), Some(Cow::Owned(String::from("%ZZ%2%2g%"))));
+  assert_eq!(req.query_param_decoded("raw_utf8"), Some(Cow::Owned(String::from("\u{FFFD}"))));
+  assert_eq!(req.query_param_decoded("expr"), Some(Cow::Borrowed("x=y=z")));
+  assert_eq!(req.query_param_decoded("missing"), None);
+  assert!(matches!(req.query_param_decoded("tag"), Some(Cow::Borrowed("rust"))));
+
+  let tags: Vec<String> = req.query_params("tag").map(Cow::into_owned).collect();
+  assert_eq!(tags, vec!["rust", "wasm 32", "a/b=c&d"]);
+  assert_eq!(req.query_params("missing").count(), 0);
+
+  let pairs: Vec<(String, String)> = req.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+  assert_eq!(
+    pairs,
+    vec![
+      ("q".into(), "hello world!".into()),
+      ("lang".into(), "中文".into()),
+      ("emoji".into(), "🦀".into()),
+      ("tag".into(), "rust".into()),
+      ("tag".into(), "wasm 32".into()),
+      ("tag".into(), "a/b=c&d".into()),
+      ("flag".into(), "".into()),
+      ("bad".into(), "%ZZ%2%2g%".into()),
+      ("raw_utf8".into(), "\u{FFFD}".into()),
+      ("expr".into(), "x=y=z".into()),
+    ]
+  );
+
+  // 2. Empty and absent query strings
+  for path in ["/items", "/items?", "/items?&&"] {
+    let r = Request::get(path);
+    assert_eq!(r.query_pairs().count(), 0);
+    assert_eq!(r.query_param_decoded("a"), None);
+    assert_eq!(r.query_params("a").count(), 0);
+  }
+
+  // 3. Typed query_as: optional/defaulted fields, numbers, bool, char, enum, newtype, repeated Vec<T>, Option<Vec<T>>
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  enum SortOrder {
+    #[serde(rename = "asc")]
+    Asc,
+    #[serde(rename = "desc")]
+    Desc,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  struct TenantId(u64);
+  #[derive(Debug, Default, PartialEq, Deserialize)]
+  struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    page: u32,
+    offset: Option<i64>,
+    ratio: Option<f64>,
+    active: Option<bool>,
+    grade: Option<char>,
+    sort: Option<SortOrder>,
+    tenant: Option<TenantId>,
+    #[serde(default)]
+    tag: Vec<String>,
+    ids: Option<Vec<u32>>,
+  }
+
+  let empty_parsed: SearchQuery = Request::get("/items").query_as().expect("absent query deserializes defaults");
+  assert_eq!(empty_parsed, SearchQuery::default());
+  let blank_parsed: SearchQuery = Request::get("/items?").query_as().expect("empty query deserializes defaults");
+  assert_eq!(blank_parsed, SearchQuery::default());
+
+  let typed_req = Request::get("/items?q=hello+rust&page=3&offset=-10&ratio=2.5&active=true&grade=A&sort=desc&tenant=99&tag=a&tag=b%20c&ids=1&ids=2&ids=3");
+  let parsed: SearchQuery = typed_req.query_as().expect("typed query_as");
+  assert_eq!(
+    parsed,
+    SearchQuery {
+      q: "hello rust".into(),
+      page: 3,
+      offset: Some(-10),
+      ratio: Some(2.5),
+      active: Some(true),
+      grade: Some('A'),
+      sort: Some(SortOrder::Desc),
+      tenant: Some(TenantId(99)),
+      tag: vec!["a".into(), "b c".into()],
+      ids: Some(vec![1, 2, 3]),
+    }
+  );
+
+  // Map (last-wins for duplicate scalar key) and Vec<(String, String)>
+  let map: BTreeMap<String, String> = Request::get("/m?k=first&k=second&x=1").query_as().expect("query map");
+  assert_eq!(map.get("k").map(String::as_str), Some("second"));
+  assert_eq!(map.get("x").map(String::as_str), Some("1"));
+  let seq_pairs: Vec<(String, String)> = Request::get("/m?k=first&k=second").query_as().expect("query pair vec");
+  assert_eq!(seq_pairs, vec![("k".into(), "first".into()), ("k".into(), "second".into())]);
+
+  // 4. Error cases for query_as
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct StrictQuery {
+    page: u32,
+  }
+  #[derive(Debug, Deserialize)]
+  #[allow(dead_code)]
+  struct NestedInner {
+    x: u32,
+  }
+  #[derive(Debug, Deserialize)]
+  #[allow(dead_code)]
+  struct NestedOuter {
+    inner: NestedInner,
+  }
+  assert_eq!(Request::get("/s?page=7").query_as::<StrictQuery>().expect("valid strict query").page, 7);
+  for bad_url in ["/s", "/s?page=not-a-number", "/s?page=1&page=2"] {
+    assert!(matches!(Request::get(bad_url).query_as::<StrictQuery>(), Err(HttpError::UrlEncoded(_))), "expected error for {bad_url}");
+  }
+  assert!(matches!(Request::get("/s?active=maybe").query_as::<SearchQuery>(), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(Request::get("/s?inner=1").query_as::<NestedOuter>(), Err(HttpError::UrlEncoded(_))));
+  assert!(Request::get("/empty").query_as::<()>().is_ok());
+  assert!(matches!(Request::get("/nonempty?a=1").query_as::<()>(), Err(HttpError::UrlEncoded(_))));
+}
+
+#[test]
+fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
+  use cordis_package_sdk::wasi_http::{FORM_CONTENT_TYPE, HttpError, IntoErrorResponse, IntoResponse, Method, Request};
+  use std::borrow::Cow;
+
+  assert_eq!(FORM_CONTENT_TYPE, "application/x-www-form-urlencoded");
+
+  // 1. body_form_pairs & form_pairs
+  let req = Request::post("/submit").body_form_pairs([("name", "Jane Doe"), ("note", "a+b=c&d/e"), ("lang", "中文"), ("tag", "r1"), ("tag", "r2")]);
+  assert_eq!(req.header_value("content-type"), Some(FORM_CONTENT_TYPE));
+  assert_eq!(req.text().expect("utf8"), "name=Jane+Doe&note=a%2Bb%3Dc%26d%2Fe&lang=%E4%B8%AD%E6%96%87&tag=r1&tag=r2");
+  let decoded_pairs: Vec<(String, String)> = req.form_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+  assert_eq!(decoded_pairs, vec![("name".into(), "Jane Doe".into()), ("note".into(), "a+b=c&d/e".into()), ("lang".into(), "中文".into()), ("tag".into(), "r1".into()), ("tag".into(), "r2".into())]);
+
+  // form_pairs on borrowed &[u8] body
+  let slice_req = Request::with_body(Method::Post, "/raw", b"k=hello+world&flag".as_slice());
+  let slice_pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = slice_req.form_pairs().collect();
+  assert_eq!(slice_pairs, vec![(Cow::Borrowed("k"), Cow::Owned(String::from("hello world"))), (Cow::Borrowed("flag"), Cow::Borrowed(""))]);
+
+  // Custom Content-Type preserved if set before body_form_pairs / body_form
+  let custom_pairs = Request::post("/submit").header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8").body_form_pairs([("a", "1")]);
+  assert_eq!(custom_pairs.header_value("content-type"), Some("application/x-www-form-urlencoded; charset=utf-8"));
+
+  // 2. body_form & form typed round-trip
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  enum Role {
+    #[serde(rename = "admin")]
+    Admin,
+    #[serde(rename = "member")]
+    Member,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  struct SignupForm {
+    username: String,
+    age: u32,
+    accepted: bool,
+    nickname: Option<String>,
+    bio: Option<String>,
+    role: Role,
+    #[serde(default)]
+    scopes: Vec<String>,
+  }
+  let payload =
+    SignupForm { username: "alice smith".into(), age: 28, accepted: true, nickname: None, bio: Some("rust & wasm".into()), role: Role::Admin, scopes: vec!["read".into(), "write:all".into()] };
+  let form_req = Request::post("/signup").body_form(&payload).expect("encode form");
+  assert_eq!(form_req.header_value("content-type"), Some(FORM_CONTENT_TYPE));
+  assert_eq!(form_req.text().expect("utf8"), "username=alice+smith&age=28&accepted=true&bio=rust+%26+wasm&role=admin&scopes=read&scopes=write%3Aall");
+  assert_eq!(form_req.form::<SignupForm>().expect("decode form"), payload);
+
+  let custom_form = Request::post("/signup").header("Content-Type", "application/vnd.custom+form").body_form(&payload).expect("encode custom ct form");
+  assert_eq!(custom_form.header_value("content-type"), Some("application/vnd.custom+form"));
+
+  // 3. body_form & form error cases
+  #[derive(Serialize)]
+  struct Inner {
+    a: u8,
+  }
+  #[derive(Serialize)]
+  struct UnsupportedNested {
+    inner: Inner,
+  }
+  assert!(matches!(Request::post("/bad").body_form(&UnsupportedNested { inner: Inner { a: 1 } }), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(Request::post("/bad").body_form(&42u32), Err(HttpError::UrlEncoded(_))));
+  let invalid_form_req = Request::post("/signup").body(b"username=alice&age=abc&accepted=true&role=admin".to_vec());
+  assert!(matches!(invalid_form_req.form::<SignupForm>(), Err(HttpError::UrlEncoded(_))));
+
+  // 4. HttpError::UrlEncoded Display and 400 Bad Request sanitized response mapping
+  let err = HttpError::UrlEncoded("secret-field parse failure".into());
+  assert_eq!(err.to_string(), "HTTP URL-encoded error: secret-field parse failure");
+  let resp = err.to_response();
+  assert_eq!((resp.status_code(), resp.body_text().unwrap()), (400, "invalid URL-encoded request data"));
+  assert!(!resp.body_text().unwrap().contains("secret-field"));
+  let via_trait = HttpError::UrlEncoded("another-secret".into()).into_error_response();
+  assert_eq!((via_trait.status_code(), via_trait.body_text().unwrap()), (400, "invalid URL-encoded request data"));
+  let via_result = Err::<&str, HttpError>(HttpError::UrlEncoded("leak-check".into())).into_response();
+  assert_eq!((via_result.status_code(), via_result.body_text().unwrap()), (400, "invalid URL-encoded request data"));
+}
