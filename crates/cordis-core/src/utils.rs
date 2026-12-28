@@ -562,7 +562,45 @@ pub(super) const fn hash_str_const(s: &str) -> u64 {
   hash_mix(h, b.len() as u64)
 }
 
-pub(super) type EffectLabel = std::borrow::Cow<'static, str>;
+#[derive(Clone)]
+pub(super) enum EffectLabel {
+  Borrowed(&'static str),
+  Shared(Arc<str>),
+  Owned(String),
+}
+impl EffectLabel {
+  #[inline(always)]
+  pub(super) fn as_str(&self) -> &str {
+    match self {
+      Self::Borrowed(s) => s,
+      Self::Shared(s) => s,
+      Self::Owned(s) => s,
+    }
+  }
+}
+impl std::ops::Deref for EffectLabel {
+  type Target = str;
+  #[inline(always)]
+  fn deref(&self) -> &str {
+    self.as_str()
+  }
+}
+impl AsRef<str> for EffectLabel {
+  #[inline(always)]
+  fn as_ref(&self) -> &str {
+    self.as_str()
+  }
+}
+impl fmt::Debug for EffectLabel {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Debug::fmt(self.as_str(), f)
+  }
+}
+impl fmt::Display for EffectLabel {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
 
 static EMPTY_IDS: LazyLock<Arc<[u64]>> = LazyLock::new(|| Arc::from([]));
 

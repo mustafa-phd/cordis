@@ -1,5 +1,5 @@
 use crate::{
-  context::Context,
+  context::{Context, RootHandle},
   fiber::{EffectOutput, Fiber, FiberInner, FiberOptions},
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg, empty_inject},
   service::Service,
@@ -278,6 +278,15 @@ impl ComponentRegistryInner {
   }
 }
 
+impl RootHandle {
+  pub fn replace(&self, old: &Component, new_comp: Component) -> Vec<Fiber> {
+    self.ctx.replace(old, new_comp)
+  }
+  pub fn try_replace(&self, old: &Component, new_comp: Component) -> Result<Vec<Fiber>, CoreError> {
+    self.ctx.try_replace(old, new_comp)
+  }
+}
+
 impl Context {
   pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> {
     self.use_component_with(component, unit_arc(), FiberOptions::default())
@@ -301,6 +310,9 @@ impl Context {
     self.use_component(Component::new(cb).with_inject(deps))
   }
   pub fn try_replace(&self, old: &Component, new_comp: Component) -> Result<Vec<Fiber>, CoreError> {
+    if !self.inner.is_root {
+      return Err(CoreError::custom("component replacement requires a root context"));
+    }
     let comps = &self.inner.root.components;
     let old_id = if comps.alias_count.load(Ordering::Acquire) == 0 { old.id } else { read(&comps.aliases).ids.get(&old.id).copied().unwrap_or(old.id) };
     let (mut overrides, mut overlay, mut replaced_ids) = (FastMap::default(), FastMap::<String, Vec<u64>>::default(), Vec::new());
