@@ -1,5 +1,5 @@
 use super::driver::driver_loop;
-use super::exec::{compute_delay_plan, compute_next_repeat_schedule};
+use super::exec::{compute_at_plan, compute_delay_plan, compute_next_repeat_schedule};
 use super::{
   DriverDropGuard, EvictedJob, FiberKey, FiberMeta, JobBody, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MAX_SLEEP_CHUNK, MIN_INTERVAL, NEXT_JOB_SEQ, NONE_SLOT, NextSchedule, RepeatPlan, RepeatSpec,
   SEQ_SHIFT, SHARD_MASK_U64, SHARD_SLOTS_SHRINK_THRESHOLD, SLOT_BITS, SLOT_MASK, Scheduler, apply_cron_options, delay_to_ms, drop_evicted, is_context_live, split_sleep_chunk,
@@ -193,15 +193,15 @@ impl Shard {
   }
   pub(in crate::service) fn pause_slot_locked(&self, inner: &mut ShardInner, slot: usize, now: Instant) -> (bool, bool) {
     let Some(Slot::Occupied(job)) = inner.0.get_mut(slot) else { return (false, false) };
-    ret_if!(!job.0.is_active() || job.0.is_paused() || job.0.has_flag(FLAG_STOPPED) || (matches!(job.2, JobBody::After(_)) && job.0.has_flag(FLAG_RUNNING)), (false, false));
+    ret_if!(!job.0.is_active() || job.0.is_paused() || job.0.has_flag(FLAG_STOPPED) || (matches!(job.2, JobBody::After(..)) && job.0.has_flag(FLAG_RUNNING)), (false, false));
     let prev = job.0.3[1].fetch_or(FLAG_PAUSED, Ordering::AcqRel);
     let is_running = prev & FLAG_RUNNING != 0;
     let defers = job.0.defers_schedule_while_running(prev);
     job.0.set_next_run_ms(None);
     let h_idx = std::mem::replace(&mut job.3, NONE_SLOT);
     match &mut job.2 {
-      JobBody::After(_) => {
-        (job.5, job.6) = (!defers)
+      JobBody::After(_, target) => {
+        (job.5, job.6) = (!defers && target.is_none())
           .then(|| (if h_idx != NONE_SLOT { inner.8.0[h_idx as usize].saturating_duration_since(now) } else { Duration::ZERO }).saturating_add(job.5))
           .map_or((Duration::ZERO, false), |r| (r, true));
       }
@@ -224,10 +224,11 @@ impl Shard {
     let saved_rem = std::mem::take(&mut job.6).then_some(std::mem::take(&mut job.5));
     Some(
       match match &job.2 {
-        JobBody::After(_) => Ok(saved_rem.unwrap_or(Duration::ZERO)),
+        JobBody::After(_, Some(ts)) => Ok(Err(*ts)),
+        JobBody::After(_, None) => Ok(Ok(saved_rem.unwrap_or(Duration::ZERO))),
         JobBody::Repeat(rb) => Err(rb.0.initial_next(now, now_ms, saved_rem)),
       } {
-        Ok(d) => inner.schedule_after_or_evict(self, slot, now, now_ms, d),
+        Ok(target) => inner.schedule_after_or_evict(self, slot, now, now_ms, target),
         Err(next) => inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true),
       },
     )
@@ -237,11 +238,19 @@ impl Shard {
     let job = inner.get_slot_mut(slot).ok_or(ScheduleError::UnsupportedReschedule)?;
     let flags = job.0.3[1].load(Ordering::Acquire);
     ensure!(flags & (FLAG_CANCELLED | FLAG_FINISHED | FLAG_STOPPED) == 0 && !job.0.7.is_aborted() && is_context_live(&job.1), ScheduleError::UnsupportedReschedule);
-    let (is_after, was_wc) = (matches!(job.2, JobBody::After(_)), job.2.is_wall_clock(job.0.opts()));
+    let (is_after, was_wc) = (matches!(job.2, JobBody::After(..)), job.2.is_wall_clock(job.0.opts()));
     let (next_sched, paused_rem) = match (&mut job.2, schedule) {
-      (JobBody::After(fut), TimerSchedule::After(d)) => {
+      (JobBody::After(fut, target), TimerSchedule::After(d)) => {
         ensure!(fut.is_some() && flags & FLAG_RUNNING == 0 && job.7 == 0, ScheduleError::UnsupportedReschedule);
+        *target = None;
+        job.0.3[0].store(TimerKind::After as u8, Ordering::Release);
         (Some(Ok((d, None))), Some(d))
+      }
+      (JobBody::After(fut, target), TimerSchedule::At(ts)) => {
+        ensure!(fut.is_some() && flags & FLAG_RUNNING == 0 && job.7 == 0, ScheduleError::UnsupportedReschedule);
+        *target = Some(ts);
+        job.0.3[0].store(TimerKind::At as u8, Ordering::Release);
+        (Some(Err(ts)), None)
       }
       (JobBody::Repeat(rb), TimerSchedule::Every(p)) => {
         let p = p.max(MIN_INTERVAL);
@@ -265,7 +274,12 @@ impl Shard {
     (was_wc != is_now_wc).then(|| inner.adjust_wall_clock_flag(self, is_now_wc));
     ret_if!(deferred, Ok((None, false, None)));
     Ok(if is_after {
-      inner.schedule_after_or_evict(self, slot, now, now_ms, if let Some(Ok((d, _))) = next_sched { d } else { Duration::ZERO })
+      let target = match next_sched {
+        Some(Ok((d, _))) => Ok(d),
+        Some(Err(ts)) => Err(ts),
+        None => Ok(Duration::ZERO),
+      };
+      inner.schedule_after_or_evict(self, slot, now, now_ms, target)
     } else {
       inner.schedule_repeat_or_evict(self, slot, now, now_ms, next_sched, true)
     })
@@ -278,7 +292,7 @@ impl Shard {
       let Some((_, job)) = inner.get_mut_by_id(job_id).filter(|(_, j)| j.0.is_active() && !j.0.has_flag(FLAG_STOPPED) && !j.0.has_reached_max_runs()) else { return false };
       let (is_running, policy) = (job.0.has_flag(FLAG_RUNNING), job.0.overlap_policy());
       let enqueue = match &job.2 {
-        JobBody::After(f) => {
+        JobBody::After(f, _) => {
           ret_if!(is_running || job.7 != 0 || f.is_none(), false);
           (job.7 = 1, true).1
         }
@@ -547,7 +561,8 @@ impl ShardInner {
     let seq = std::mem::replace(&mut self.3.0, next_seq);
     let id = (seq << SEQ_SHIFT) | (((shard.0 as u64) & SHARD_MASK_U64) << SLOT_BITS) | ((slot as u64) & SLOT_MASK);
     let kind = match &body {
-      JobBody::After(_) => TimerKind::After,
+      JobBody::After(_, Some(_)) => TimerKind::At,
+      JobBody::After(_, None) => TimerKind::After,
       JobBody::Repeat(rb) if matches!(rb.0, RepeatSpec::Cron(_)) => TimerKind::Cron,
       JobBody::Repeat(_) => TimerKind::Every,
     };
@@ -654,7 +669,11 @@ impl ShardInner {
       if j.0.is_active() && !j.0.is_paused() && j.3 != NONE_SLOT {
         let rem = j.5.saturating_add(self.8.0[j.3 as usize].saturating_duration_since(now));
         let (delay, set_logical) = match &j.2 {
-          JobBody::After(_) => (realign_window(&j.0, now_ms, || rem), false),
+          JobBody::After(_, Some(target_ms)) => {
+            let effective_target = load_ts(&j.0.4[0]).unwrap_or(*target_ms);
+            (Some(if !j.0.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(effective_target.saturating_sub(now_ms).max(0) as u64) }), false)
+          }
+          JobBody::After(_, None) => (realign_window(&j.0, now_ms, || rem), false),
           JobBody::Repeat(rb) => match &rb.0 {
             RepeatSpec::Cron(cs) if cs.1 != NONE_TS => (Some(if !j.0.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(cs.1.saturating_sub(now_ms).max(0) as u64) }), false),
             RepeatSpec::Every(_) if rb.0.is_wall_clock(j.0.opts()) => (realign_window(&j.0, now_ms, || rem), true),
@@ -704,10 +723,15 @@ impl ShardInner {
     (uncount_total > 0).then(|| shard.4.2[0].fetch_sub(uncount_total, Ordering::AcqRel));
     uncount_total
   }
-  pub(super) fn schedule_after_or_evict(&mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, delay: Duration) -> (Option<u64>, bool, Option<EvictedJob>) {
+  pub(super) fn schedule_after_or_evict(&mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, target: Result<Duration, i64>) -> (Option<u64>, bool, Option<EvictedJob>) {
     let prev_top = self.8.0.first().copied();
-    let Some((h_idx, dl)) = self.get_slot_mut(slot).and_then(|j| compute_delay_plan(&j.0, now, now_ms, delay, None, None).map(|p| ((j.5, j.6) = (p.1, false), j.0.set_next_run_ms(p.3), (j.3, p.0)).2))
-    else {
+    let Some((h_idx, dl)) = self.get_slot_mut(slot).and_then(|j| {
+      let plan = match target {
+        Ok(delay) => compute_delay_plan(&j.0, now, now_ms, delay, None, None),
+        Err(ts) => compute_at_plan(&j.0, now, now_ms, ts),
+      }?;
+      ((j.5, j.6) = (plan.1, false), j.0.set_next_run_ms(plan.3), Some((j.3, plan.0))).2
+    }) else {
       return (None, self.idle_notify(), self.terminal_evict_slot(slot, shard, FLAG_FINISHED));
     };
     self.finish_schedule_slot(shard, slot, h_idx, dl, prev_top)
