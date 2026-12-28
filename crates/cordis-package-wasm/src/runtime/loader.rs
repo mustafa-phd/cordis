@@ -128,7 +128,6 @@ pub struct WasmPluginLoader {
   verified_signatures: Arc<Mutex<LruCache<VerifiedSigCacheKey, ()>>>,
   ledger: Arc<Mutex<IntegrityLedger>>,
   component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
-  last_compiled: Arc<RwLock<Option<(Blake3Hash, CachedCompiledPlugin)>>>,
   in_flight: InFlightCompileMap,
   tick_epoch: Arc<AtomicU64>,
   epoch_tick_interval: Option<Duration>,
@@ -257,7 +256,6 @@ impl WasmPluginLoader {
       verified_signatures: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
       ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
-      last_compiled: Arc::default(),
       in_flight: Arc::default(),
       tick_epoch: built.tick_epoch,
       epoch_tick_interval: built.epoch_tick_interval,
@@ -444,16 +442,10 @@ impl WasmPluginLoader {
   }
   pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
     let digest = blake3_hash(bytes);
-    let removed = self.lock_cache().remove(&digest).is_some();
-    let mut last = write(&self.last_compiled);
-    if last.as_ref().is_some_and(|(d, _)| *d == digest) {
-      *last = None;
-    }
-    removed
+    self.lock_cache().remove(&digest).is_some()
   }
   pub fn clear_component_cache(&self) {
     self.lock_cache().clear();
-    *write(&self.last_compiled) = None;
   }
   fn lock_cache(&self) -> std::sync::MutexGuard<'_, LruCache<Blake3Hash, CachedCompiledPlugin>> {
     lock(&self.component_cache)
@@ -535,14 +527,7 @@ impl WasmPluginLoader {
     if self.limits.max_cached_components == 0 {
       return None;
     }
-    if let Some((d, c)) = read(&self.last_compiled).as_ref()
-      && d == digest
-    {
-      return Some(c.clone());
-    }
-    let found = self.lock_cache().get(digest).cloned()?;
-    *write(&self.last_compiled) = Some((*digest, found.clone()));
-    Some(found)
+    self.lock_cache().get(digest).cloned()
   }
   fn revalidate_compiled_signer(&self, compiled: &mut CompiledWasmPlugin, trust_store: &TrustStore, plugin_name: &str) -> Result<(), WasmHostError> {
     let Some(key_id) = compiled.signer_key_id else {
@@ -746,12 +731,7 @@ impl WasmPluginLoader {
         if let Some(ex) = map.get(&digest) {
           CompileRole::Waiter(ex.subscribe())
         } else if self.limits.max_cached_components > 0
-          && let Some(c) = {
-            let mut cache = self.lock_cache();
-            cache.get(&digest).cloned().inspect(|c| {
-              *write(&self.last_compiled) = Some((digest, c.clone()));
-            })
-          }
+          && let Some(c) = self.lock_cache().get(&digest).cloned()
         {
           drop(map);
           drop(bytes);
@@ -791,13 +771,11 @@ impl WasmPluginLoader {
             CachedCompiledPlugin { plugin_pre: Arc::new(pre) }
           } else {
             let mut cache = self.lock_cache();
-            let entry = cache.get(&digest).cloned().unwrap_or_else(|| {
+            cache.get(&digest).cloned().unwrap_or_else(|| {
               let e = CachedCompiledPlugin { plugin_pre: Arc::new(pre) };
               cache.insert(digest, e.clone());
               e
-            });
-            *write(&self.last_compiled) = Some((digest, entry.clone()));
-            entry
+            })
           };
           drop(guard);
           let _ = tx.send(Some(Ok(c.clone())));

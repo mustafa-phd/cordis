@@ -314,71 +314,54 @@ pub(super) fn format_borrowed_error_code(store: &wasmtime::StoreContextMut<'_, W
   use BorrowedErrorCode as E;
   let mut w = BoundedErrorWriter::new(MAX_GUEST_ERROR_BYTES);
   let _ = w.write_str("wasi:http response error: ");
-  let wf = |w: &mut BoundedErrorWriter, l: &str, p| -> wasmtime::Result<()> {
-    let _ = write!(w, "{l}(");
-    write_bounded_field_size(w, store, p)?;
-    let _ = w.write_str(")");
-    Ok(())
-  };
-  let wo = |w: &mut BoundedErrorWriter, l: &str, s| -> wasmtime::Result<()> {
-    let _ = write!(w, "{l}(");
-    write_bounded_opt_wasm_str(w, store, s)?;
-    let _ = w.write_str(")");
-    Ok(())
-  };
-  match code {
-    E::DnsTimeout => _ = w.write_str("DnsTimeout"),
-    E::DestinationNotFound => _ = w.write_str("DestinationNotFound"),
-    E::DestinationUnavailable => _ = w.write_str("DestinationUnavailable"),
-    E::DestinationIpProhibited => _ = w.write_str("DestinationIpProhibited"),
-    E::DestinationIpUnroutable => _ = w.write_str("DestinationIpUnroutable"),
-    E::ConnectionRefused => _ = w.write_str("ConnectionRefused"),
-    E::ConnectionTerminated => _ = w.write_str("ConnectionTerminated"),
-    E::ConnectionTimeout => _ = w.write_str("ConnectionTimeout"),
-    E::ConnectionReadTimeout => _ = w.write_str("ConnectionReadTimeout"),
-    E::ConnectionWriteTimeout => _ = w.write_str("ConnectionWriteTimeout"),
-    E::ConnectionLimitReached => _ = w.write_str("ConnectionLimitReached"),
-    E::TlsProtocolError => _ = w.write_str("TlsProtocolError"),
-    E::TlsCertificateError => _ = w.write_str("TlsCertificateError"),
-    E::HttpRequestDenied => _ = w.write_str("HttpRequestDenied"),
-    E::HttpRequestLengthRequired => _ = w.write_str("HttpRequestLengthRequired"),
-    E::HttpRequestMethodInvalid => _ = w.write_str("HttpRequestMethodInvalid"),
-    E::HttpRequestUriInvalid => _ = w.write_str("HttpRequestUriInvalid"),
-    E::HttpRequestUriTooLong => _ = w.write_str("HttpRequestUriTooLong"),
-    E::HttpResponseIncomplete => _ = w.write_str("HttpResponseIncomplete"),
-    E::HttpResponseTimeout => _ = w.write_str("HttpResponseTimeout"),
-    E::HttpUpgradeFailed => _ = w.write_str("HttpUpgradeFailed"),
-    E::HttpProtocolError => _ = w.write_str("HttpProtocolError"),
-    E::LoopDetected => _ = w.write_str("LoopDetected"),
-    E::ConfigurationError => _ = w.write_str("ConfigurationError"),
-    E::HttpRequestHeaderSize(None) => _ = w.write_str("HttpRequestHeaderSize(None)"),
-    E::HttpRequestHeaderSize(Some(p)) => {
-      let _ = w.write_str("HttpRequestHeaderSize(Some(");
-      write_bounded_field_size(&mut w, store, p)?;
-      let _ = w.write_str("))");
-    }
-    E::DnsError(p) => {
-      let _ = w.write_str("DnsError(DnsErrorPayload { rcode: ");
-      write_bounded_opt_wasm_str(&mut w, store, p.rcode)?;
-      let _ = write!(w, ", info_code: {:?} }})", p.info_code);
-    }
-    E::TlsAlertReceived(p) => {
-      let _ = write!(w, "TlsAlertReceived(TlsAlertReceivedPayload {{ alert_id: {:?}, alert_message: ", p.alert_id);
-      write_bounded_opt_wasm_str(&mut w, store, p.alert_message)?;
-      let _ = w.write_str(" })");
-    }
-    E::HttpRequestBodySize(v) => _ = write!(w, "HttpRequestBodySize({v:?})"),
-    E::HttpRequestHeaderSectionSize(v) => _ = write!(w, "HttpRequestHeaderSectionSize({v:?})"),
-    E::HttpRequestTrailerSectionSize(v) => _ = write!(w, "HttpRequestTrailerSectionSize({v:?})"),
-    E::HttpResponseHeaderSectionSize(v) => _ = write!(w, "HttpResponseHeaderSectionSize({v:?})"),
-    E::HttpResponseBodySize(v) => _ = write!(w, "HttpResponseBodySize({v:?})"),
-    E::HttpResponseTrailerSectionSize(v) => _ = write!(w, "HttpResponseTrailerSectionSize({v:?})"),
-    E::HttpRequestTrailerSize(p) => wf(&mut w, "HttpRequestTrailerSize", p)?,
-    E::HttpResponseHeaderSize(p) => wf(&mut w, "HttpResponseHeaderSize", p)?,
-    E::HttpResponseTrailerSize(p) => wf(&mut w, "HttpResponseTrailerSize", p)?,
-    E::HttpResponseTransferCoding(s) => wo(&mut w, "HttpResponseTransferCoding", s)?,
-    E::HttpResponseContentCoding(s) => wo(&mut w, "HttpResponseContentCoding", s)?,
-    E::InternalError(s) => wo(&mut w, "InternalError", s)?,
+  macro_rules! fmt_err_code {
+    (
+      unit: [$($u:ident),+ $(,)?],
+      debug: [$($d:ident),+ $(,)?],
+      field: [$($f:ident),+ $(,)?],
+      opt_str: [$($o:ident),+ $(,)?]
+    ) => {
+      match code {
+        $(E::$u => _ = w.write_str(stringify!($u)),)+
+        $(E::$d(v) => _ = write!(w, concat!(stringify!($d), "({:?})"), v),)+
+        $(E::$f(p) => {
+          let _ = write!(w, concat!(stringify!($f), "("));
+          write_bounded_field_size(&mut w, store, p)?;
+          let _ = w.write_str(")");
+        })+
+        $(E::$o(s) => {
+          let _ = write!(w, concat!(stringify!($o), "("));
+          write_bounded_opt_wasm_str(&mut w, store, s)?;
+          let _ = w.write_str(")");
+        })+
+        E::HttpRequestHeaderSize(None) => _ = w.write_str("HttpRequestHeaderSize(None)"),
+        E::HttpRequestHeaderSize(Some(p)) => {
+          let _ = w.write_str("HttpRequestHeaderSize(Some(");
+          write_bounded_field_size(&mut w, store, p)?;
+          let _ = w.write_str("))");
+        }
+        E::DnsError(p) => {
+          let _ = w.write_str("DnsError(DnsErrorPayload { rcode: ");
+          write_bounded_opt_wasm_str(&mut w, store, p.rcode)?;
+          let _ = write!(w, ", info_code: {:?} }})", p.info_code);
+        }
+        E::TlsAlertReceived(p) => {
+          let _ = write!(w, "TlsAlertReceived(TlsAlertReceivedPayload {{ alert_id: {:?}, alert_message: ", p.alert_id);
+          write_bounded_opt_wasm_str(&mut w, store, p.alert_message)?;
+          let _ = w.write_str(" })");
+        }
+      }
+    };
   }
+  fmt_err_code!(
+    unit: [
+      DnsTimeout, DestinationNotFound, DestinationUnavailable, DestinationIpProhibited, DestinationIpUnroutable, ConnectionRefused, ConnectionTerminated, ConnectionTimeout,
+      ConnectionReadTimeout, ConnectionWriteTimeout, ConnectionLimitReached, TlsProtocolError, TlsCertificateError, HttpRequestDenied, HttpRequestLengthRequired, HttpRequestMethodInvalid,
+      HttpRequestUriInvalid, HttpRequestUriTooLong, HttpResponseIncomplete, HttpResponseTimeout, HttpUpgradeFailed, HttpProtocolError, LoopDetected, ConfigurationError,
+    ],
+    debug: [HttpRequestBodySize, HttpRequestHeaderSectionSize, HttpRequestTrailerSectionSize, HttpResponseHeaderSectionSize, HttpResponseBodySize, HttpResponseTrailerSectionSize],
+    field: [HttpRequestTrailerSize, HttpResponseHeaderSize, HttpResponseTrailerSize],
+    opt_str: [HttpResponseTransferCoding, HttpResponseContentCoding, InternalError]
+  );
   Ok(w.into_string())
 }

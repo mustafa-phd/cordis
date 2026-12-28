@@ -1569,48 +1569,11 @@ fn build_sdk_http_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
   let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir");
   let (sdk_src_dir, target_dir) = (crates_dir.join("cordis-package-sdk"), std::env::temp_dir().join("cordis-wasm-sdk-http-guest-target"));
   let dir = crate::common::TempDir::new(crate_name);
-  // Stage a temporary copy of cordis-package-sdk with IncomingBodyStream dropping its child
-  // input-stream before calling IncomingBody::finish (cordis-package-sdk is outside this crate's
-  // scope, and strict WASI HTTP push_child enforcement rejects finishing a body with a live stream).
-  let staged_sdk = dir.path().join("sdk");
-  fn copy_dir_recursive(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).expect("mkdir staged sdk");
-    for entry in std::fs::read_dir(src).expect("read_dir sdk") {
-      let entry = entry.expect("dir entry");
-      let ty = entry.file_type().expect("file_type");
-      let dst_path = dst.join(entry.file_name());
-      if ty.is_dir() {
-        copy_dir_recursive(&entry.path(), &dst_path);
-      } else {
-        std::fs::copy(entry.path(), dst_path).expect("copy sdk file");
-      }
-    }
-  }
-  copy_dir_recursive(&sdk_src_dir.join("src"), &staged_sdk.join("src"));
-  copy_dir_recursive(&crates_dir.join("cordis-package-wasm").join("wit"), &dir.path().join("cordis-package-wasm").join("wit"));
-  let staged_wasi_http = staged_sdk.join("src").join("wasi_http.rs");
-  let wasi_http_rs = std::fs::read_to_string(&staged_wasi_http)
-    .expect("read staged sdk wasi_http.rs")
-    .replace(
-      "(self.stream, self.future_trailers) = (None, self.body.take().map(types::IncomingBody::finish));",
-      "self.stream = None; self.future_trailers = self.body.take().map(types::IncomingBody::finish);",
-    )
-    .replace(
-      "let _ = (self.stream.take(), self.future_trailers.take(), self.body.take().map(types::IncomingBody::finish));",
-      "drop(self.stream.take()); drop(self.future_trailers.take()); drop(self.body.take().map(types::IncomingBody::finish));",
-    );
-  std::fs::write(&staged_wasi_http, wasi_http_rs).expect("write patched staged sdk wasi_http.rs");
-  let staged_sdk_toml = format!(
-    "[package]\nname = \"cordis-package-sdk\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = [\"runtime\", \"std\"]\nstd = [\"cordis-package-wasm/std\"]\nruntime = [\"std\", \"dep:wit-bindgen\"]\nssr = [\"cordis-package-wasm/ssr\"]\nwasi-http = [\"dep:wit-bindgen\"]\nwasi-cloud = [\"dep:wit-bindgen\"]\n[dependencies]\ncordis-integrity = {{ path = {:?}, default-features = false }}\ncordis-package-wasm = {{ path = {:?}, default-features = false }}\nserde = {{ version = \"1.0.230\", default-features = false, features = [\"alloc\", \"derive\"] }}\n[target.'cfg(target_arch = \"wasm32\")'.dependencies]\nwit-bindgen = {{ version = \"0.61.1\", default-features = false, features = [\"macros\", \"realloc\"], optional = true }}\n",
-    crates_dir.join("cordis-integrity"),
-    crates_dir.join("cordis-package-wasm"),
-  );
-  std::fs::write(staged_sdk.join("Cargo.toml"), staged_sdk_toml).expect("write staged sdk Cargo.toml");
   let src_dir = dir.path().join("src");
   std::fs::create_dir_all(&src_dir).expect("mkdir src");
   let cargo_toml = format!(
     "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\ncordis-package-sdk = {{ path = {:?}, features = [\"wasi-http\"] }}\n",
-    staged_sdk
+    sdk_src_dir
   );
   std::fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
   std::fs::write(src_dir.join("lib.rs"), lib_rs).expect("write lib.rs");

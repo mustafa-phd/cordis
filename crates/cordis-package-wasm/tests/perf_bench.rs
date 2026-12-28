@@ -394,6 +394,28 @@ async fn run_all_benchmarks() {
       debug_assert_eq!(b.capacity(), b.len());
       black_box(b);
     });
+    // 9b. HttpHeaders small (4 headers) and large (24 headers) ops
+    let small_pairs: Vec<(String, String)> =
+      vec![("Content-Type".into(), "application/json".into()), ("X-Request-Id".into(), "req-0123456789".into()), ("Accept".into(), "*/*".into()), ("User-Agent".into(), "cordis-bench/2.0".into())];
+    let large_pairs: Vec<(String, String)> = (0..24).map(|i| (format!("X-Bench-Header-{i:02}"), format!("value-{i:02}"))).collect();
+    bench_sync("http_headers_small_4_ops", 50_000, || {
+      let mut h = cordis_package_wasm::wire::services::http::HttpHeaders::from_pairs(small_pairs.clone());
+      h.append("X-Extra", "1");
+      let a = h.get("content-type").is_some();
+      let b = h.get("X-Request-Id").is_some();
+      let c = h.get("x-missing").is_some();
+      let n = h.iter().count();
+      black_box((a, b, c, n, h));
+    });
+    bench_sync("http_headers_large_24_ops", 10_000, || {
+      let mut h = cordis_package_wasm::wire::services::http::HttpHeaders::from_pairs(large_pairs.clone());
+      h.append("X-Extra", "1");
+      let a = h.get("x-bench-header-00").is_some();
+      let b = h.get("X-Bench-Header-15").is_some();
+      let c = h.get("x-missing").is_some();
+      let n = h.iter().count();
+      black_box((a, b, c, n, h));
+    });
   }
 
   // 10. KvStore & VariablesStore hot operations

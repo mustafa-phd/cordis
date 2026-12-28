@@ -95,10 +95,7 @@ pub struct OutboundHostMatcher {
   pub(super) rule_count: usize,
 }
 #[derive(Debug, Clone, Default)]
-pub(super) struct CapStringSet {
-  set: Arc<HashSet<String>>,
-  small: Option<Arc<[Box<str>]>>,
-}
+pub(super) struct CapStringSet(Arc<HashSet<String>>);
 #[derive(Debug, Clone, Default)]
 pub struct WasmCapabilitySet {
   pub(super) allowed_inject: CapStringSet,
@@ -622,59 +619,48 @@ impl OutboundHostMatcher {
     }
   }
 }
-const SMALL_CAP_SET_MAX: usize = 8;
 impl CapStringSet {
-  fn build_small(set: &HashSet<String>) -> Option<Arc<[Box<str>]>> {
-    (!set.is_empty() && set.len() <= SMALL_CAP_SET_MAX).then(|| set.iter().map(|s| s.as_str().into()).collect())
-  }
   pub(super) fn from_hash_set(set: HashSet<String>) -> Self {
-    let small = Self::build_small(&set);
-    Self { set: Arc::new(set), small }
+    Self(Arc::new(set))
   }
   pub(super) fn from_arc(set: Arc<HashSet<String>>) -> Self {
-    let small = Self::build_small(&set);
-    Self { set, small }
+    Self(set)
   }
   #[inline]
   pub(super) fn as_hash_set(&self) -> &HashSet<String> {
-    &self.set
+    &self.0
   }
   #[inline]
   pub(super) fn is_empty(&self) -> bool {
-    self.set.is_empty()
+    self.0.is_empty()
   }
   #[inline]
   pub(super) fn contains(&self, target: &str) -> bool {
-    match &self.small {
-      Some(items) => items.iter().any(|s| s.as_ref() == target),
-      None => !self.set.is_empty() && self.set.contains(target),
-    }
+    !self.0.is_empty() && self.0.contains(target)
   }
   fn union(a: &Self, b: &Self) -> Self {
     if a.is_empty() {
       return b.clone();
     }
-    if b.is_empty() || Arc::ptr_eq(&a.set, &b.set) {
+    if b.is_empty() || Arc::ptr_eq(&a.0, &b.0) {
       return a.clone();
     }
-    let mut out = (*a.set).clone();
-    out.extend(b.set.iter().cloned());
+    let mut out = (*a.0).clone();
+    out.extend(b.0.iter().cloned());
     Self::from_hash_set(out)
   }
   fn intersect(a: &Self, b: &Self) -> Self {
     if a.is_empty() || b.is_empty() {
       return Self::default();
     }
-    if Arc::ptr_eq(&a.set, &b.set) {
+    if Arc::ptr_eq(&a.0, &b.0) {
       return a.clone();
     }
-    let (small, large) = if a.set.len() <= b.set.len() { (&a.set, &b.set) } else { (&b.set, &a.set) };
+    let (small, large) = if a.0.len() <= b.0.len() { (&a.0, &b.0) } else { (&b.0, &a.0) };
     Self::from_hash_set(small.iter().filter(|k| large.contains(*k)).cloned().collect())
   }
   fn extend<I: IntoIterator<Item = String>>(&mut self, items: I) {
-    let set = Arc::make_mut(&mut self.set);
-    set.extend(items);
-    self.small = Self::build_small(set);
+    Arc::make_mut(&mut self.0).extend(items);
   }
 }
 macro_rules! cap_set_accessors {

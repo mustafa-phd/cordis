@@ -1,5 +1,5 @@
 use super::{
-  ErrorCode, HOST_HEAP_BUDGET_ERR, HeaderError, MAX_WASI_HTTP_HEADER_NAME_BYTES, MAX_WASI_HTTP_HEADER_VALUE_BYTES, MAX_WASI_HTTP_HEADERS, MAX_WASI_HTTP_TOTAL_HEADER_BYTES,
+  ErrorCode, HOST_HEAP_BUDGET_ERR, HeaderError, MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES,
   fields::{FieldsInner, FieldsStorage, WasiHttpFields, is_valid_authority, is_valid_path_with_query, validate_header_name, validate_header_value},
   lift::{BorrowedErrorCode, BorrowedMethod, BorrowedScheme, WasiHttpStreamError, format_borrowed_error_code},
   resources::{
@@ -142,12 +142,12 @@ pub(super) fn collect_response_headers<'a>(iter: impl IntoIterator<Item = (&'a s
   let mut total_header_bytes = 0usize;
   for (k, v) in iter {
     let add = k.len().saturating_add(v.len());
-    if k.len() > MAX_WASI_HTTP_HEADER_NAME_BYTES || v.len() > MAX_WASI_HTTP_HEADER_VALUE_BYTES {
-      let field_name = if k.len() <= MAX_WASI_HTTP_HEADER_NAME_BYTES { Some(k.to_owned()) } else { Some(k.chars().take(MAX_WASI_HTTP_HEADER_NAME_BYTES).collect()) };
+    if k.len() > MAX_HTTP_HEADER_NAME_BYTES || v.len() > MAX_HTTP_HEADER_VALUE_BYTES {
+      let field_name = if k.len() <= MAX_HTTP_HEADER_NAME_BYTES { Some(k.to_owned()) } else { Some(k.chars().take(MAX_HTTP_HEADER_NAME_BYTES).collect()) };
       return Err(ErrorCode::HttpResponseHeaderSize(wasi::http::types::FieldSizePayload { field_name, field_size: Some(add.min(u32::MAX as usize) as u32) }));
     }
     let next_total = total_header_bytes.saturating_add(add);
-    if headers.len() >= MAX_WASI_HTTP_HEADERS || next_total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
+    if headers.len() >= MAX_HTTP_HEADERS || next_total > MAX_HTTP_TOTAL_HEADER_BYTES {
       return Err(ErrorCode::HttpResponseHeaderSectionSize(Some(next_total.min(u32::MAX as usize) as u32)));
     }
     if !headers_reservation.try_grow(add) {
@@ -256,9 +256,6 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
           if let Err(e) = validate_header_value(v_slice)? {
             return Ok((Err(e),));
           }
-          let inner = store.data().wasi_table.get(&self_)?.inner();
-          let next_total = inner.total_bytes.checked_add(k_lower.len().saturating_add(v_slice.len())).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
-          FieldsInner::check_header_limits(inner.entry_count + 1, next_total)?;
           v_slice.to_vec()
         };
         Ok((store.data_mut().mutate_fields(&self_, |g| g.append_validated_lower(k_lower, v_owned))?,))
@@ -269,13 +266,6 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
         let k_lower = match check_mutable_field_name(&store, &self_, &name)? {
           Ok(k) => k,
           Err(e) => return Ok((Err(e),)),
-        };
-        let (base_count, base_bytes) = {
-          let inner = store.data().wasi_table.get(&self_)?.inner();
-          let (rc, rb) = inner.buckets.get(&k_lower).map_or((0, 0), |b| (b.values.len(), b.bytes));
-          let (bc, bb) = (inner.entry_count.saturating_sub(rc), inner.total_bytes.saturating_sub(rb));
-          FieldsInner::check_header_limits(bc.saturating_add(value.len()), bb)?;
-          (bc, bb)
         };
         let (mut added_bytes, mut values_owned) = (0usize, Vec::with_capacity(value.len()));
         for i in 0..value.len() {
@@ -288,7 +278,6 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
             return Ok((Err(e),));
           }
           added_bytes = added_bytes.checked_add(k_lower.len().saturating_add(v_slice.len())).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
-          FieldsInner::check_header_limits(base_count.saturating_add(values_owned.len() + 1), base_bytes.saturating_add(added_bytes))?;
           values_owned.push(v_slice.to_vec());
         }
         Ok((store.data_mut().mutate_fields(&self_, |g| g.set_validated_lower(k_lower, values_owned, added_bytes))?,))

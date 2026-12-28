@@ -377,10 +377,7 @@ fn add_borrowed_io_streams(linker: &mut Linker<WasmStoreState>) -> wasmtime::Res
 fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   use filesystem::types::{Advice, Descriptor, DescriptorFlags, DirectoryEntryStream, Filesize, HostDescriptor, HostDirectoryEntryStream, NewTimestamp, OpenFlags, PathFlags};
   let mut inst = linker.instance("wasi:filesystem/types@0.2.12")?;
-  inst.resource("descriptor", ResourceType::host::<Descriptor>(), |mut store, rep| {
-    store.data_mut().wasi_transient_resources.untrack(TransientKind::Descriptor, rep);
-    HostDescriptor::drop(&mut store.data_mut().filesystem(), Resource::new_own(rep))
-  })?;
+  wrap_wasi!(drop_sync inst, fs, "descriptor", Descriptor, Descriptor, HostDescriptor);
   wrap_wasi!(drop_sync inst, fs, "directory-entry-stream", DirectoryEntryStream, DirStream, HostDirectoryEntryStream);
   wrap_wasi!(raw_sync inst, fs, "wasi:filesystem/types"; "filesystem-error-code", "filesystem-error-code", filesystem::types::Host::filesystem_error_code(err: Resource<io::error::Error>););
   wrap_wasi!(raw_async inst, fs, "wasi:filesystem/types"; "[method]descriptor.is-same-object", "descriptor.is-same-object", HostDescriptor::is_same_object(fd: Resource<Descriptor>, other: Resource<Descriptor>););
