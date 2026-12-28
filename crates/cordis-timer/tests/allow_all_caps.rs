@@ -3,8 +3,8 @@
 
 use cordis_core::Context;
 use cordis_timer::{
-  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerFailedEvent, TimerRemovedEvent, TimerSchedule,
-  TimerService,
+  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerFailedEvent, TimerRemovalReason,
+  TimerRemovedEvent, TimerSchedule, TimerService,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -467,4 +467,146 @@ async fn releases_slot_on_panic_error_timeout_cancel_and_drain() {
   }
 
   root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_all_overlapping_completions_never_leave_is_running_stuck() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  for round in 0..64 {
+    let release = Arc::new(Notify::new());
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<()>();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+
+    let release_cb = Arc::clone(&release);
+    let handle = timer
+      .schedule_in(
+        &root,
+        TimerSchedule::Every(Duration::from_secs(3600)),
+        JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(8).with_max_pending_triggers(16),
+        move || {
+          let release = Arc::clone(&release_cb);
+          let stx = started_tx.clone();
+          let dtx = done_tx.clone();
+          async move {
+            let _ = stx.send(());
+            release.notified().await;
+            let _ = dtx.send(());
+          }
+        },
+      )
+      .unwrap();
+
+    for _ in 0..6 {
+      assert!(handle.trigger(), "round {round}: trigger failed");
+    }
+    for _ in 0..6 {
+      recv_msg(&mut started_rx, "expected overlapping run to start").await;
+    }
+    assert!(handle.is_running(), "round {round}: handle must report running while 6 runs are active");
+
+    // Race releasing all 6 runs simultaneously with triggering one more overlapping run and polling is_running().
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let b1 = Arc::clone(&barrier);
+    let rel = Arc::clone(&release);
+    let t1 = tokio::spawn(async move {
+      b1.wait().await;
+      rel.notify_waiters();
+    });
+    let b2 = Arc::clone(&barrier);
+    let h_trigger = handle.clone();
+    let t2 = tokio::spawn(async move {
+      b2.wait().await;
+      let triggered = h_trigger.trigger();
+      for _ in 0..32 {
+        let _ = h_trigger.is_running();
+        tokio::task::yield_now().await;
+      }
+      triggered
+    });
+    barrier.wait().await;
+    t1.await.unwrap();
+    let extra = t2.await.unwrap();
+    if extra {
+      recv_msg(&mut started_rx, "expected racing extra run to start").await;
+      release.notify_waiters();
+    }
+
+    let expected_done = 6 + usize::from(extra);
+    for _ in 0..expected_done {
+      recv_msg(&mut done_rx, "expected overlapping run to finish").await;
+    }
+    assert!(timer.wait_idle(Some(Duration::from_secs(5))).await, "round {round}: scheduler failed to become idle");
+    assert!(!handle.is_running(), "round {round}: AllowAll is_running must be false once all runs finish");
+
+    handle.cancel();
+    assert_eq!(timer.active_count(), 0, "round {round}: active_count must be 0 after cancel");
+  }
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_all_concurrent_completions_race_drain_cleanly() {
+  for round in 0..32 {
+    let root = Context::new();
+    let timer = TimerService;
+    let release = Arc::new(Notify::new());
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<()>();
+    let (rem_tx, mut rem_rx) = mpsc::unbounded_channel::<(u64, TimerRemovalReason)>();
+    let _rem_sub = root.on_default::<TimerRemovedEvent, _>(move |ev| {
+      let _ = rem_tx.send((ev.job_id, ev.reason));
+      Ok(())
+    });
+
+    let release_cb = Arc::clone(&release);
+    let handle = timer
+      .schedule_in(
+        &root,
+        TimerSchedule::Every(Duration::from_secs(3600)),
+        JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(4).with_max_pending_triggers(8),
+        move || {
+          let release = Arc::clone(&release_cb);
+          let stx = started_tx.clone();
+          async move {
+            let _ = stx.send(());
+            release.notified().await;
+          }
+        },
+      )
+      .unwrap();
+
+    for _ in 0..4 {
+      assert!(handle.trigger(), "round {round}: trigger failed");
+    }
+    for _ in 0..4 {
+      recv_msg(&mut started_rx, "expected in-flight run to start before drain").await;
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let rel = Arc::clone(&release);
+    let release_task = tokio::spawn(async move {
+      b1.wait().await;
+      rel.notify_waiters();
+    });
+
+    barrier.wait().await;
+    let outcome = timer.drain(Some(Duration::from_secs(5))).await;
+    release_task.await.unwrap();
+
+    assert_eq!(outcome, DrainOutcome::Idle, "round {round}: drain must reach Idle without leaking slots");
+    assert_eq!(timer.active_count(), 0, "round {round}: active_count must be 0 after drain");
+    assert!(!handle.is_running(), "round {round}: is_running must be false after drain");
+
+    let (removed_id, reason) = recv_msg(&mut rem_rx, "expected TimerRemovedEvent after drain").await;
+    assert_eq!(removed_id, handle.id(), "round {round}: removed job id mismatch");
+    assert_eq!(reason, TimerRemovalReason::Drained, "round {round}: expected Drained removal reason");
+
+    root.fiber().dispose().await.unwrap();
+    while timer.__test_cached_scheduler_alive() {
+      tokio::task::yield_now().await;
+    }
+  }
 }
