@@ -258,7 +258,7 @@ impl ResponseBody {
   }
   fn check_declared_len(&self) -> Result<(), HttpError> {
     let bad = self.max_body_bytes.zip(self.declared_len).filter(|&(m, d)| d > m as u64);
-    bad.map_or(Ok(()), |(m, d)| (self.cancel(), Err(HttpError::decode_error(format!("response Content-Length ({d}) exceeds max_body_bytes ({m})")))).1)
+    bad.map_or(Ok(()), |(m, d)| (self.cancel(), Err(HttpError::response_body_too_large(format!("response Content-Length ({d}) exceeds max_body_bytes ({m})")))).1)
   }
   fn wrap(inner: BodyInner) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
@@ -286,7 +286,7 @@ impl ResponseBody {
     }
     let (max, state) = (self.max_body_bytes, Arc::clone(&self.state));
     let cancel_err = |st: &ResponseBodyState, e: HttpError| (st.cancelled.store(true, Ordering::Release), Err(e)).1;
-    let limit_err = || HttpError::decode_error("response body exceeded max_body_bytes");
+    let limit_err = || HttpError::response_body_too_large("response body exceeded max_body_bytes");
     match self.state.slot.lock().ok().and_then(|mut s| s.take()) {
       None | Some(BodyInner::Empty) => Box::pin(stream::empty()),
       Some(BodyInner::ReadyStream(s)) => s,
@@ -336,7 +336,7 @@ impl ResponseBody {
     if let Ok(mut slot) = self.state.slot.lock() {
       match slot.take() {
         None | Some(BodyInner::Empty) => return Ok(Bytes::new()),
-        Some(BodyInner::Buffered(c)) => return if self.max_body_bytes.is_some_and(|m| c.len() > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(c) },
+        Some(BodyInner::Buffered(c)) => return if self.max_body_bytes.is_some_and(|m| c.len() > m) { Err(HttpError::response_body_too_large("response body exceeded max_body_bytes")) } else { Ok(c) },
         other => *slot = other,
       }
     }

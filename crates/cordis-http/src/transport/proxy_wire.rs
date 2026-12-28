@@ -1,12 +1,29 @@
-use crate::{headers::is_valid_http_field_value, security::SSRF_BLOCKED_PREFIX};
+use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, security::SSRF_BLOCKED_PREFIX};
 use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, connect::Connector as TcpConnector, http::StatusCode, util::BytesMut as NtexBytesMut};
 use ntex::{io::Base, io::FilterBuf, io::FilterLayer, io::Io, io::Layer, io::Sealed, service::Ctx, service::Service};
-use std::{cell::RefCell, io, net::SocketAddr};
+use std::{borrow::Cow, cell::RefCell, fmt, io, net::SocketAddr};
 #[cfg(feature = "tls")]
 pub(super) type TlsArg = std::sync::Arc<rustls::ClientConfig>;
 #[cfg(not(feature = "tls"))]
 pub(super) type TlsArg = ();
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+#[derive(Debug)]
+pub(super) struct WireTypedError {
+  pub(super) code: HttpErrorCode,
+  pub(super) msg: Cow<'static, str>,
+}
+impl fmt::Display for WireTypedError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.msg)
+  }
+}
+impl std::error::Error for WireTypedError {}
+pub(super) fn typed_io_err(kind: io::ErrorKind, code: HttpErrorCode, msg: impl Into<Cow<'static, str>>) -> io::Error {
+  io::Error::new(kind, WireTypedError { code, msg: msg.into() })
+}
+pub(super) fn typed_conn_err(kind: io::ErrorKind, code: HttpErrorCode, msg: impl Into<Cow<'static, str>>) -> NtexError<ConnectError> {
+  io_err(typed_io_err(kind, code, msg))
+}
 pub(super) fn io_err(e: io::Error) -> NtexError<ConnectError> {
   NtexError::from(ConnectError::Io(e))
 }
@@ -14,7 +31,10 @@ pub(super) fn conn_err(kind: io::ErrorKind, msg: impl Into<Box<dyn std::error::E
   io_err(io::Error::new(kind, msg))
 }
 fn inv(m: &'static str) -> io::Error {
-  io::Error::new(io::ErrorKind::InvalidData, m)
+  typed_io_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, m)
+}
+fn hdr_too_large(m: &'static str) -> io::Error {
+  typed_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, m)
 }
 fn fmt_host(host: &str) -> String {
   if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() }
@@ -25,7 +45,7 @@ fn parse_content_length(value: &[u8]) -> Option<u64> {
 fn proxy_target(req: &Connect<ntex::url::Url>, bp: bool, msg: &str) -> Result<(String, u16), NtexError<ConnectError>> {
   match (req.addrs().next(), bp) {
     (Some(a), _) => Ok((a.ip().to_string(), a.port())),
-    (None, true) => Err(conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} {msg}"))),
+    (None, true) => Err(typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} {msg}"))),
     (None, false) => Ok((req.host().to_owned(), req.port())),
   }
 }
@@ -139,7 +159,7 @@ impl FilterLayer for ProxyOriginPrefix {
             }
             ProxyWritePhase::ChunkTrailers => {
               let Some(lf) = memchr::memchr(b'\n', buf) else {
-                ensure!(buf.len() <= MAX_HEAD_BYTES, inv("proxy trailer line too large"));
+                ensure!(buf.len() <= MAX_HEAD_BYTES, hdr_too_large("proxy trailer line too large"));
                 break;
               };
               ensure!(lf > 0 && buf[lf - 1] == b'\r', inv("invalid trailer line ending"));
@@ -165,7 +185,7 @@ impl Decoder for ConnectCodec {
     let head_end = memchr::memchr_iter(b'\n', scan).find_map(|i| (i >= 3 && &scan[i - 3..=i] == b"\r\n\r\n").then_some(i - 3));
     let prefix = head_end.map_or(scan, |end| &scan[..end]);
     ensure!(!memchr::memchr_iter(b'\n', prefix).any(|i| i == 0 || prefix[i - 1] != b'\r'), inv("bare LF in proxy CONNECT response"));
-    let Some(end) = head_end else { return if src.len() > MAX_HEAD_BYTES { Err(inv("proxy CONNECT response header too large")) } else { Ok(None) } };
+    let Some(end) = head_end else { return if src.len() > MAX_HEAD_BYTES { Err(hdr_too_large("proxy CONNECT response header too large")) } else { Ok(None) } };
     let head_bytes = &scan[..end + 4];
     let (head_len, code, reason) = match parse_headers_grow(|hdrs| {
       let mut resp = httparse::Response::new(hdrs);
@@ -262,11 +282,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
     let wire = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_hdr}\r\n");
     io.encode_slice(wire.as_bytes()).map_err(io_err)?;
     io.flush(true).await.map_err(io_err)?;
-    let (status, reason) = io
-      .recv(&ConnectCodec)
-      .await
-      .map_err(|e| conn_err(io::ErrorKind::InvalidData, e.to_string()))?
-      .ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading proxy CONNECT response"))?;
+    let (status, reason) = io.recv(&ConnectCodec).await.map_err(|e| io_err(e.into_inner()))?.ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading proxy CONNECT response"))?;
     ensure!(status == 200, io_err(io::Error::other(format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.sanitized))));
     Ok(io)
   }

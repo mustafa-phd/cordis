@@ -227,7 +227,7 @@ http_test!(pinned_direct_pooling_isolation_keep_alive_and_fail_closed, {
     assert_eq!(fetch_text(&t, url.clone(), direct_fetch_init(Some(vec![addr]), false, false, None)).await, exp);
   }
   assert_eq!((srv_a.accepted_conns(), srv_a.total_reqs.load(Ordering::SeqCst), srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (1, 3, 1, 2));
-  assert_err_code(&t.fetch(url.clone(), direct_fetch_init(Some(Vec::new()), false, false, None)).await.unwrap_err(), HttpErrorCode::NetworkError);
+  assert_err_code(&t.fetch(url.clone(), direct_fetch_init(Some(Vec::new()), false, false, None)).await.unwrap_err(), HttpErrorCode::DnsError);
   assert_ssrf_blocked(&t.fetch(url, direct_fetch_init(Some(vec![srv_a.addr()]), true, false, None)).await.unwrap_err());
   assert_eq!(srv_a.total_reqs.load(Ordering::SeqCst), 3);
   t.close();
@@ -528,7 +528,10 @@ http_test!(ssrf_dns_rotation_pin_ttl_and_single_lookup_invariants, {
   let t1 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns1)).unwrap();
   assert_eq!(fetch_text(&t1, Url::parse(&format!("http://single-dns.cordis.test:{}/c", host_srv.port())).unwrap(), direct_fetch_init(None, true, true, Some(false))).await, "single-dns-ok");
   assert_eq!(lookups.load(Ordering::SeqCst), 1);
-  assert_ssrf_blocked(&t1.fetch(Url::parse(&format!("http://empty-dns.cordis.test:{}/c", host_srv.port())).unwrap(), direct_fetch_init(None, true, true, None)).await.unwrap_err());
+  assert_err_code(
+    &t1.fetch(Url::parse(&format!("http://empty-dns.cordis.test:{}/c", host_srv.port())).unwrap(), direct_fetch_init(None, true, true, None)).await.unwrap_err(),
+    HttpErrorCode::DnsError,
+  );
   assert_ssrf_blocked(&t1.fetch(Url::parse(&format!("http://no-pin.cordis.test:{}/c", host_srv.port())).unwrap(), direct_fetch_init(Some(Vec::new()), true, true, None)).await.unwrap_err());
   assert_eq!(host_srv.accepted_conns(), 1);
   t1.close();
@@ -1152,7 +1155,7 @@ http_test!(proxy_chunked_streaming_keep_alive_stale_retry_and_pool_invariants, {
   let s_big = RouteServer::new().fallback(move |_| RouteAction::gated(pfx.clone(), None, Some(Arc::clone(&rs)), b"", false)).spawn().await;
   let (_c, h_big) = http_client(HttpConfig::new().proxy(ProxyConfig::http(s_big.url())).max_body_bytes(1024));
   let resp = h_big.get("http://example.test/big").send().await.unwrap();
-  expect_err_code(timed(resp.bytes(), "reject oversized chunk").await, HttpErrorCode::DecodeError);
+  expect_err_code(timed(resp.bytes(), "reject oversized chunk").await, HttpErrorCode::ResponseBodyTooLarge);
   rel.notify_one();
 
   let (c1, c2) = (vec![b'X'; 200 * 1024], vec![b'Y'; 10 * 1024]);
@@ -1323,7 +1326,7 @@ http_test!(proxy_and_direct_strict_framing_floods_and_header_validation, {
   let (_cd, hd) = single_worker_http(HttpConfig::default());
   let (_cp, hp) = single_worker_proxy_http(srv.port());
   for p in ["/c-dup", "/c-comma", "/c-alpha", "/c-plus", "/c-same", "/te-cl", "/te-nf", "/te-unk", "/te-dup"] {
-    expect_err_code(hp.get(format!("http://example.test{p}")).send().await, HttpErrorCode::NetworkError);
+    expect_err_code(hp.get(format!("http://example.test{p}")).send().await, HttpErrorCode::ProtocolError);
     let c = srv.accepted_conns();
     assert_eq!(get_text(&hp, "http://example.test/clean").await, "clean-ok");
     assert!(srv.accepted_conns() > c);
@@ -1331,14 +1334,14 @@ http_test!(proxy_and_direct_strict_framing_floods_and_header_validation, {
   let cr = srv.accepted_conns();
   assert_eq!((get_text(&hp, "http://example.test/ok-2").await.as_str(), srv.accepted_conns()), ("reused-ok", cr));
   for p in ["/bad-cp", "/bad-cc"] {
-    expect_err_code(hp.get(format!("http://example.test{p}")).send().await.unwrap().bytes().await, HttpErrorCode::NetworkError);
+    expect_err_code(hp.get(format!("http://example.test{p}")).send().await.unwrap().bytes().await, HttpErrorCode::ProtocolError);
     let c = srv.accepted_conns();
     assert_eq!(get_text(&hp, "http://example.test/clean").await, "clean-ok");
     assert!(srv.accepted_conns() > c);
   }
   for (h, base) in [(&hd, srv.url()), (&hp, "http://example.test".into())] {
     for p in ["/no-col", "/obs-sp", "/obs-tb", "/te-cl", "/c-dup"] {
-      expect_err_code(h.get(format!("{base}{p}")).send().await, HttpErrorCode::NetworkError);
+      expect_err_code(h.get(format!("{base}{p}")).send().await, HttpErrorCode::ProtocolError);
       let c = srv.accepted_conns();
       assert_eq!(get_text(h, &format!("{base}/clean")).await, "clean-ok");
       assert!(srv.accepted_conns() > c);
@@ -1369,7 +1372,7 @@ http_test!(proxy_and_direct_strict_framing_floods_and_header_validation, {
   assert_eq!(get_text(&hf, "http://example.test/clean").await, "clean-ok");
   assert!(s_fl.accepted_conns() > c);
   let rtr = hf.get("http://example.test/tr-flood").send().await.unwrap();
-  expect_err_code(timed(rtr.bytes(), "trailer flood").await, HttpErrorCode::NetworkError);
+  expect_err_code(timed(rtr.bytes(), "trailer flood").await, HttpErrorCode::ProtocolError);
 
   // Request-side Content-Length, Host, TE, CRLF validation before dialing
   let no_dial = spawn_ok_server(b"no").await;
@@ -1665,7 +1668,7 @@ http_test!(https_connect_tunnel_errors_lf_wire_limits_and_https_egress_proxy, {
   ] {
     let bp = spawn_stalling_server(raw.to_vec(), None).await;
     let (c, h) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::https(bp.url())));
-    assert_err_code(&timed(h.get("https://localhost:443/p").connect_timeout(2_000).send(), "bad connect").await.unwrap_err(), HttpErrorCode::NetworkError);
+    assert_err_code(&timed(h.get("https://localhost:443/p").connect_timeout(2_000).send(), "bad connect").await.unwrap_err(), HttpErrorCode::ProtocolError);
     c.fiber().dispose().await.unwrap();
   }
   let big_lf = format!("<html>\n<body>\n{}\n</body>\n</html>\n", "line\n".repeat(1_200));
@@ -1682,7 +1685,7 @@ http_test!(https_connect_tunnel_errors_lf_wire_limits_and_https_egress_proxy, {
   let cp = spawn_stalling_server(coal, None).await;
   let (c, h) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::https(cp.url())));
   let ce = timed(h.get("https://localhost:443/p").connect_timeout(2_000).send(), "coalesced").await.unwrap_err();
-  assert!(ce.code() == Some(HttpErrorCode::NetworkError) && !ce.message().contains("bare LF") && !ce.message().contains("CONNECT"));
+  assert!(ce.code() == Some(HttpErrorCode::TlsProtocolError) && !ce.message().contains("bare LF") && !ce.message().contains("CONNECT"));
   c.fiber().dispose().await.unwrap();
 
   // CONNECT with 80 response headers & oversized (>16KiB) CONNECT response head
@@ -1710,12 +1713,12 @@ http_test!(https_connect_tunnel_errors_lf_wire_limits_and_https_egress_proxy, {
   .await;
   let (ctx, h_def) = single_worker_http(HttpConfig::default());
   let turl = format!("https://localhost:{}/h", origin.port());
-  assert_err_code(&h_def.get(&turl).send().await.unwrap_err(), HttpErrorCode::NetworkError);
+  assert_err_code(&h_def.get(&turl).send().await.unwrap_err(), HttpErrorCode::TlsCertificateError);
   assert_eq!(h_def.get(&turl).tls(tls.clone()).send().await.unwrap().text().await.unwrap(), "tunnel-ok!");
   assert_eq!(timed(h_def.get(&turl).proxy(ProxyConfig::https(c80.url())).tls(tls.clone()).send(), "c80").await.unwrap().text().await.unwrap(), "tunnel-ok!");
   assert_err_code_msg(
     &timed(h_def.get(&turl).proxy(ProxyConfig::https(chuge.url())).tls(tls.clone()).send(), "chuge").await.unwrap_err(),
-    HttpErrorCode::NetworkError,
+    HttpErrorCode::HeaderSectionTooLarge,
     "proxy CONNECT response header too large",
   );
 
@@ -1733,7 +1736,7 @@ http_test!(https_connect_tunnel_errors_lf_wire_limits_and_https_egress_proxy, {
   })
   .await;
   let fwd_url = format!("https://alice:secret@localhost:{}", tls_fwd.port());
-  assert_err_code(&h_def.get(plain_o.url_for("/i")).proxy(ProxyConfig::http(&fwd_url)).send().await.unwrap_err(), HttpErrorCode::NetworkError);
+  assert_err_code(&h_def.get(plain_o.url_for("/i")).proxy(ProxyConfig::http(&fwd_url)).send().await.unwrap_err(), HttpErrorCode::TlsCertificateError);
   let (ctx_ka, h_noka) = single_worker_http(HttpConfig::new().keep_alive(false).proxy(ProxyConfig::http(&fwd_url)));
   for i in 0..4 {
     assert_eq!(h_noka.get(plain_o.url_for(&format!("/r/{i}"))).tls(tls.clone()).send().await.unwrap().text().await.unwrap(), "via-https-fwd");
@@ -1882,7 +1885,7 @@ http_test!(https_only_enforces_scheme_before_connecting_and_supports_overrides, 
 
   let calls = Arc::new(AtomicUsize::new(0));
   let (ctx, strict) = http_with_transport(HttpConfig::new().https_only(true), Arc::new(CountingTransport(Arc::clone(&calls))));
-  assert_err_code_msg(&strict.get("http://plain.example/a").send().await.unwrap_err(), HttpErrorCode::ConfigError, "https_only");
+  assert_err_code_msg(&strict.get("http://plain.example/a").send().await.unwrap_err(), HttpErrorCode::PolicyDenied, "https_only");
   assert_eq!(calls.load(Ordering::SeqCst), 0, "must reject http:// before calling transport");
   assert_eq!(get_text(&strict, "https://secure.example/a").await, "ok:https");
   assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1895,7 +1898,7 @@ http_test!(https_only_enforces_scheme_before_connecting_and_supports_overrides, 
   assert_eq!(calls.load(Ordering::SeqCst), 4);
   // Relative URL against http:// base_url is also rejected before connecting
   let with_http_base = strict.extend(HttpConfig::new().base_url("http://base.example"));
-  assert_err_code_msg(&with_http_base.get("/rel").send().await.unwrap_err(), HttpErrorCode::ConfigError, "https_only");
+  assert_err_code_msg(&with_http_base.get("/rel").send().await.unwrap_err(), HttpErrorCode::PolicyDenied, "https_only");
   assert_eq!(calls.load(Ordering::SeqCst), 4);
   ctx.fiber().dispose().await.unwrap();
 
@@ -1904,10 +1907,10 @@ http_test!(https_only_enforces_scheme_before_connecting_and_supports_overrides, 
   let (ctx2, permissive) = http_with_transport(HttpConfig::default(), Arc::new(CountingTransport(Arc::clone(&calls2))));
   assert_eq!(get_text(&permissive, "http://plain.example/default").await, "ok:http");
   assert_eq!(calls2.load(Ordering::SeqCst), 1);
-  assert_err_code_msg(&permissive.get("http://plain.example/req-strict").https_only(true).send().await.unwrap_err(), HttpErrorCode::ConfigError, "https_only");
+  assert_err_code_msg(&permissive.get("http://plain.example/req-strict").https_only(true).send().await.unwrap_err(), HttpErrorCode::PolicyDenied, "https_only");
   assert_err_code_msg(
     &permissive.request("http://plain.example/req-field", RequestConfig { https_only: Some(true), ..RequestConfig::default() }).await.unwrap_err(),
-    HttpErrorCode::ConfigError,
+    HttpErrorCode::PolicyDenied,
     "https_only",
   );
   assert_eq!(calls2.load(Ordering::SeqCst), 1);
@@ -1918,7 +1921,7 @@ http_test!(https_only_enforces_scheme_before_connecting_and_supports_overrides, 
   // Real TCP listener verifies zero connections accepted when https_only rejects http://
   let plain_srv = spawn_keep_alive_server("should-never-connect").await;
   let (ctx3, net_strict) = single_worker_http(HttpConfig::new().https_only(true));
-  assert_err_code_msg(&net_strict.get(format!("http://127.0.0.1:{}/probe", plain_srv.addr().port())).send().await.unwrap_err(), HttpErrorCode::ConfigError, "https_only");
+  assert_err_code_msg(&net_strict.get(format!("http://127.0.0.1:{}/probe", plain_srv.addr().port())).send().await.unwrap_err(), HttpErrorCode::PolicyDenied, "https_only");
   assert_eq!(plain_srv.accepted_conns(), 0);
   ctx3.fiber().dispose().await.unwrap();
 

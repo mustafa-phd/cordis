@@ -244,7 +244,7 @@ http_test!(inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_
   for (path, len) in [("/exact-64k", 64 * 1024), ("/large-96k", 96 * 1024)] {
     assert_eq!(http.request(path, req()).await.unwrap().bytes().await.unwrap().len(), len);
   }
-  expect_err_code(http.request("/exact-64k", req().max_body_bytes(1024)).await.unwrap().bytes().await, HttpErrorCode::DecodeError);
+  expect_err_code(http.request("/exact-64k", req().max_body_bytes(1024)).await.unwrap().bytes().await, HttpErrorCode::ResponseBodyTooLarge);
   let err_timeout = timed(
     async {
       let r = http.request("/stall-bounded", req().body_timeout(80)).await.unwrap();
@@ -349,7 +349,7 @@ http_test!(http_fetch_hooks_fast_path_schemes_and_init_mutations, {
       Ok(r) => r.bytes().await.unwrap_err(),
       Err(e) => e,
     };
-    assert_err_code(&tight_err, HttpErrorCode::DecodeError);
+    assert_err_code(&tight_err, HttpErrorCode::ResponseBodyTooLarge);
   });
   with_init!(|i: &mut FetchInit| i.max_body_bytes = Some(16), {
     assert_eq!(http.get("/final").max_body_bytes(4).send().await.unwrap().text().await.unwrap(), "0123456789");
@@ -1280,7 +1280,7 @@ http_test!(decompression_bombs_ratios_zstd_window_and_concatenated_frames, {
   let bomb_zstd = zstd_bytes(&vec![b'A'; 512 * 1024]);
   assert!(bomb_zstd.len() < 4096);
   let trunc_zstd = bomb_zstd[..bomb_zstd.len() / 2].to_vec();
-  expect_err_code(decompress_bytes(CompressionEncoding::Zstd, &bomb_zstd, Some(16 * 1024), None), HttpErrorCode::DecodeError);
+  expect_err_code(decompress_bytes(CompressionEncoding::Zstd, &bomb_zstd, Some(16 * 1024), None), HttpErrorCode::ResponseBodyTooLarge);
   expect_err_code(decompress_bytes(CompressionEncoding::Zstd, &bomb_zstd, None, Some(10)), HttpErrorCode::DecodeError);
   expect_err_code(decompress_bytes(CompressionEncoding::Zstd, &trunc_zstd, None, None), HttpErrorCode::DecodeError);
 
@@ -1294,12 +1294,12 @@ http_test!(decompression_bombs_ratios_zstd_window_and_concatenated_frames, {
   );
   let concat_zstd = [f1.as_slice(), f2.as_slice(), f3.as_slice()].concat();
   assert_eq!(decompress_bytes(CompressionEncoding::Zstd, &concat_zstd, Some(1024), Some(100)).unwrap(), b"alpha-frame-1;beta-frame-2;gamma-frame-3");
-  expect_err_code(decompress_bytes(CompressionEncoding::Zstd, &concat_zstd, Some(20), Some(100)), HttpErrorCode::DecodeError);
+  expect_err_code(decompress_bytes(CompressionEncoding::Zstd, &concat_zstd, Some(20), Some(100)), HttpErrorCode::ResponseBodyTooLarge);
 
   let (g1, g2) = (compress_bytes(CompressionEncoding::Gzip, b"gz-part-1:").unwrap(), compress_bytes(CompressionEncoding::Gzip, b"gz-part-2").unwrap());
   let concat_gz = [g1.as_slice(), g2.as_slice()].concat();
   assert_eq!(decompress_bytes(CompressionEncoding::Gzip, &concat_gz, Some(1024), Some(100)).unwrap(), b"gz-part-1:gz-part-2");
-  expect_err_code(decompress_bytes(CompressionEncoding::Gzip, &concat_gz, Some(12), Some(100)), HttpErrorCode::DecodeError);
+  expect_err_code(decompress_bytes(CompressionEncoding::Gzip, &concat_gz, Some(12), Some(100)), HttpErrorCode::ResponseBodyTooLarge);
   let mut corrupt_gz = g1.clone();
   *corrupt_gz.last_mut().unwrap() ^= 0xFF;
   expect_err_code(decompress_bytes(CompressionEncoding::Gzip, &corrupt_gz, Some(1024), Some(100)), HttpErrorCode::DecodeError);
@@ -1330,7 +1330,7 @@ http_test!(decompression_bombs_ratios_zstd_window_and_concatenated_frames, {
   for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
     assert_err_code_msg(
       &http.request(&server.url_for(path), req().max_body_bytes(64 * 1024).max_decompression_ratio(0)).await.unwrap().bytes().await.unwrap_err(),
-      HttpErrorCode::DecodeError,
+      HttpErrorCode::ResponseBodyTooLarge,
       "max_body_bytes",
     );
     assert_err_code_msg(
@@ -1351,7 +1351,7 @@ http_test!(decompression_bombs_ratios_zstd_window_and_concatenated_frames, {
   assert_eq!(http.request(&server.url_for("/exact-64k"), req().max_body_bytes(64 * 1024).max_decompression_ratio(2)).await.unwrap().bytes().await.unwrap().len(), 64 * 1024);
   assert_err_code_msg(
     &http.request(&server.url_for("/over-64k"), req().max_body_bytes(64 * 1024).max_decompression_ratio(0)).await.unwrap().bytes().await.unwrap_err(),
-    HttpErrorCode::DecodeError,
+    HttpErrorCode::ResponseBodyTooLarge,
     "max_body_bytes",
   );
   for path in ["/zstd-bomb", "/zstd-trunc", "/zstd-win"] {
@@ -1407,7 +1407,7 @@ http_test!(compressed_sse_and_stream_limit_drop_cleanup, {
       break;
     }
   }
-  assert_eq!((err.unwrap().code(), sig.listener_count()), (Some(HttpErrorCode::DecodeError), 0));
+  assert_eq!((err.unwrap().code(), sig.listener_count()), (Some(HttpErrorCode::ResponseBodyTooLarge), 0));
   assert!(s.next().await.is_none());
   timed(closed.notified(), "upstream close").await;
 });
@@ -1529,10 +1529,10 @@ http_test!(response_content_length_status_ref_chunk_version_and_options_end_to_e
       break;
     }
   }
-  assert_eq!(lim_err.unwrap().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(lim_err.unwrap().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
 
   let mut fs = http.request("/fixed", req().max_body_bytes(5).signal(sig.clone()).timeout(5_000)).await.unwrap().stream();
-  assert_eq!(fs.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(fs.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
   assert!(fs.next().await.is_none() && sig.listener_count() == 0);
 
   let mut cs = http.request("/chunked", req().max_body_bytes(6).signal(sig.clone()).timeout(5_000)).await.unwrap().stream();
@@ -1543,7 +1543,7 @@ http_test!(response_content_length_status_ref_chunk_version_and_options_end_to_e
       break;
     }
   }
-  assert_eq!((sl_err.unwrap().code(), sig.listener_count()), (Some(HttpErrorCode::DecodeError), 0));
+  assert_eq!((sl_err.unwrap().code(), sig.listener_count()), (Some(HttpErrorCode::ResponseBodyTooLarge), 0));
   assert!(cs.next().await.is_none());
 
   let mut to_cancel = http.request("/chunked", req().signal(sig.clone()).timeout(5_000)).await.unwrap();
@@ -1961,7 +1961,7 @@ http_test!(tls_propagation_overrides_pool_isolation_redirects_and_invalid_fail_c
   assert_eq!(root2.request(&format!("https://localhost:{}/ppq", pq_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_tls.clone()))).await.unwrap().status, 200);
   assert_err_code(
     &root2.request(&format!("https://localhost:{}/pcl", cl_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_tls)).timeout(3_000)).await.unwrap_err(),
-    HttpErrorCode::NetworkError,
+    HttpErrorCode::TlsProtocolError,
   );
   ctx2.fiber().dispose().await.unwrap();
 
@@ -1990,7 +1990,7 @@ async fn tls_config_and_shared_validated_caches_hit_across_overrides_and_validat
   let b0 = transport.tls_cache_builds();
   assert_err_code(
     &root.request(&format!("https://localhost:{port}/root-match"), req_with_config(HttpConfig::default().with_tls(HttpTlsConfig::default())).timeout(2_000)).await.unwrap_err(),
-    HttpErrorCode::NetworkError,
+    HttpErrorCode::TlsCertificateError,
   );
   assert_eq!(transport.tls_cache_builds(), b0);
 
@@ -2524,7 +2524,7 @@ http_test!(expired_authority_pin_refresh_and_hot_eviction_at_cap, {
     if batch.len() == 64 || i == 4094 {
       for res in futures_util::future::join_all(std::mem::take(&mut batch)).await {
         let err = res.unwrap_err();
-        assert_err_code(&err, HttpErrorCode::NetworkError);
+        assert_err_code(&err, HttpErrorCode::ConnectionRefused);
         assert!(!err.message().contains(cordis_http::SSRF_BLOCKED_PREFIX));
       }
     }
@@ -3073,10 +3073,10 @@ http_test!(resolve_overrides_single_multi_redirect_port0_precedence_extend_and_s
 
   // 8. SSRF protection blocks private/loopback IPs supplied via resolve_overrides when block_private_ips is enabled.
   let ssrf_err = http.get("http://service-a.cordis.test/ok").block_private_ips(true).send().await.unwrap_err();
-  assert_err_code_msg(&ssrf_err, HttpErrorCode::ConfigError, "SSRF");
+  assert_err_code_msg(&ssrf_err, HttpErrorCode::PolicyDenied, "SSRF");
   let private_http = http.extend(HttpConfig::new().block_private_ips(true).resolve("priv.cordis.test", "10.0.0.1:80".parse().unwrap()));
   let priv_err = private_http.get("http://priv.cordis.test/ok").send().await.unwrap_err();
-  assert_err_code_msg(&priv_err, HttpErrorCode::ConfigError, "SSRF");
+  assert_err_code_msg(&priv_err, HttpErrorCode::PolicyDenied, "SSRF");
 
   ctx.fiber().dispose().await.unwrap();
 });
@@ -3165,4 +3165,136 @@ http_test!(tls_version_bounds_enforce_negotiated_protocol_and_reject_mismatches,
   let err_pq_on_12 = http_pq.request(&format!("https://localhost:{}/v", srv_12.port()), req().timeout(3_000)).await.unwrap_err();
   assert_ne!(err_pq_on_12.code(), Some(HttpErrorCode::ConfigError));
   ctx_pq.fiber().dispose().await.unwrap();
+});
+
+#[cfg(not(target_arch = "wasm32"))]
+http_test!(typed_error_codes_cover_all_variants_and_wire_paths, {
+  // 1. Metadata, retryability, predicates, and serde round-trip for every HttpErrorCode variant.
+  let all = [
+    (HttpErrorCode::Timeout, "TIMEOUT", true),
+    (HttpErrorCode::NetworkError, "NETWORK_ERROR", true),
+    (HttpErrorCode::StatusError, "STATUS_ERROR", false),
+    (HttpErrorCode::Aborted, "ABORTED", false),
+    (HttpErrorCode::DecodeError, "DECODE_ERROR", false),
+    (HttpErrorCode::ConfigError, "CONFIG_ERROR", false),
+    (HttpErrorCode::RedirectError, "REDIRECT_ERROR", false),
+    (HttpErrorCode::PolicyDenied, "POLICY_DENIED", false),
+    (HttpErrorCode::DnsError, "DNS_ERROR", true),
+    (HttpErrorCode::ConnectionRefused, "CONNECTION_REFUSED", true),
+    (HttpErrorCode::TlsCertificateError, "TLS_CERTIFICATE_ERROR", false),
+    (HttpErrorCode::TlsProtocolError, "TLS_PROTOCOL_ERROR", false),
+    (HttpErrorCode::RequestBodyTooLarge, "REQUEST_BODY_TOO_LARGE", false),
+    (HttpErrorCode::ResponseBodyTooLarge, "RESPONSE_BODY_TOO_LARGE", false),
+    (HttpErrorCode::HeaderSectionTooLarge, "HEADER_SECTION_TOO_LARGE", false),
+    (HttpErrorCode::ProtocolError, "PROTOCOL_ERROR", false),
+  ];
+  for (code, expected_str, retryable) in all {
+    assert_eq!(code.as_str(), expected_str);
+    assert_eq!(code.is_retryable(), retryable, "{code:?}");
+    let err = HttpError::with_code(code, "GET", "http://example.test", "synthetic", None);
+    assert_eq!(err.code(), Some(code));
+    assert_eq!(err.is_retryable(), retryable);
+    assert_eq!(err.is_policy_denied(), code == HttpErrorCode::PolicyDenied);
+    assert_eq!(err.is_dns(), code == HttpErrorCode::DnsError);
+    assert_eq!(err.is_connection_refused(), code == HttpErrorCode::ConnectionRefused);
+    assert_eq!(err.is_tls_certificate(), code == HttpErrorCode::TlsCertificateError);
+    assert_eq!(err.is_tls_protocol(), code == HttpErrorCode::TlsProtocolError);
+    assert_eq!(err.is_request_body_too_large(), code == HttpErrorCode::RequestBodyTooLarge);
+    assert_eq!(err.is_response_body_too_large(), code == HttpErrorCode::ResponseBodyTooLarge);
+    assert_eq!(err.is_header_section_too_large(), code == HttpErrorCode::HeaderSectionTooLarge);
+    assert_eq!(err.is_protocol(), code == HttpErrorCode::ProtocolError);
+    #[cfg(feature = "json")]
+    {
+      let json = serde_json::to_string(&code).unwrap();
+      assert_eq!(serde_json::from_str::<HttpErrorCode>(&json).unwrap(), code);
+    }
+  }
+
+  // 2. Live wire/runtime paths for every new HttpErrorCode variant.
+  let raw_srv = spawn_raw_loop_server(|req_line, _, _| match request_path(&req_line) {
+    "/big-body" => Some((http_ok_response(&vec![b'x'; 256], false), false)),
+    "/big-hdr" => {
+      let mut resp = b"HTTP/1.1 200 OK\r\n".to_vec();
+      for i in 0..400 {
+        resp.extend_from_slice(format!("X-Big-{i}: {}\r\n", "a".repeat(256)).as_bytes());
+      }
+      resp.extend_from_slice(b"Content-Length: 2\r\n\r\nok");
+      Some((resp, false))
+    }
+    "/bad-proto" => Some((b"NOT_HTTP/9.9 GARBAGE\r\n\r\n".to_vec(), false)),
+    "/bad-te" => Some((b"HTTP/1.1 200 OK\r\nTransfer-Encoding: bogus\r\n\r\n".to_vec(), false)),
+    _ => Some((http_ok_response(b"ok", false), false)),
+  })
+  .await;
+
+  let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1));
+
+  // PolicyDenied (https_only + SSRF block_private_ips)
+  let err_https_only = http.get(raw_srv.url_for("/ok")).https_only(true).send().await.unwrap_err();
+  assert!(err_https_only.is_policy_denied() && !err_https_only.is_retryable());
+  let (ctx_ssrf, http_ssrf) = http_with_ntex(HttpConfig::default().block_private_ips(true), NtexTransportConfig::new().workers(1));
+  let err_ssrf = http_ssrf.get(raw_srv.url_for("/ok")).send().await.unwrap_err();
+  assert!(err_ssrf.is_policy_denied() && !err_ssrf.is_retryable());
+  ctx_ssrf.fiber().dispose().await.unwrap();
+
+  // DnsError (unresolvable .invalid domain)
+  let err_dns = http.get("http://nonexistent-cordis-typed-err.invalid/").timeout(3_000).send().await.unwrap_err();
+  assert!(err_dns.is_dns() && err_dns.is_retryable(), "expected DnsError, got: {err_dns:?}");
+
+  // ConnectionRefused (closed ephemeral localhost port)
+  let err_refused = http.get(format!("http://127.0.0.1:{}/", closed_ephemeral_port().await)).timeout(3_000).send().await.unwrap_err();
+  assert!(err_refused.is_connection_refused() && err_refused.is_retryable(), "expected ConnectionRefused, got: {err_refused:?}");
+
+  // RequestBodyTooLarge (propagated from streaming RequestBody through NtexHttpTransport)
+  let body = RequestBody::stream(Box::pin(futures_util::stream::iter(vec![Err(HttpError::request_body_too_large("request body exceeds 1024 byte limit"))])), None);
+  let err_req_large = http.post(raw_srv.url_for("/ok")).body(body).timeout(3_000).send().await.unwrap_err();
+  assert!(err_req_large.is_request_body_too_large() && !err_req_large.is_retryable(), "expected RequestBodyTooLarge, got: {err_req_large:?}");
+
+  // ResponseBodyTooLarge (max_body_bytes exceeded)
+  let err_resp_large = http.get(raw_srv.url_for("/big-body")).max_body_bytes(16).send().await.unwrap().bytes().await.unwrap_err();
+  assert!(err_resp_large.is_response_body_too_large() && !err_resp_large.is_retryable());
+
+  // HeaderSectionTooLarge (oversized HTTP/1.1 response header block)
+  let err_hdr_large = http.get(raw_srv.url_for("/big-hdr")).timeout(3_000).send().await.unwrap_err();
+  assert!(err_hdr_large.is_header_section_too_large() && !err_hdr_large.is_retryable(), "expected HeaderSectionTooLarge, got: {err_hdr_large:?}");
+
+  // ProtocolError (malformed HTTP status line and unsupported Transfer-Encoding)
+  let err_bad_proto = http.get(raw_srv.url_for("/bad-proto")).timeout(3_000).send().await.unwrap_err();
+  assert!(err_bad_proto.is_protocol() && !err_bad_proto.is_retryable(), "expected ProtocolError, got: {err_bad_proto:?}");
+  let err_bad_te = http.get(raw_srv.url_for("/bad-te")).timeout(3_000).send().await.unwrap_err();
+  assert!(err_bad_te.is_protocol() && !err_bad_te.is_retryable(), "expected ProtocolError, got: {err_bad_te:?}");
+
+  ctx.fiber().dispose().await.unwrap();
+
+  // TlsCertificateError & TlsProtocolError
+  #[cfg(feature = "tls")]
+  {
+    let (tls_srv, _) = spawn_tls_server(false, ServerKexMode::Hybrid).await;
+    // Untrusted self-signed cert -> TlsCertificateError
+    let (ctx_untrusted, http_untrusted) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1));
+    let err_cert = http_untrusted.get(format!("https://localhost:{}/", tls_srv.port())).timeout(3_000).send().await.unwrap_err();
+    assert!(err_cert.is_tls_certificate() && !err_cert.is_retryable(), "expected TlsCertificateError, got: {err_cert:?}");
+    ctx_untrusted.fiber().dispose().await.unwrap();
+
+    // TLS 1.3-only client against TLS 1.2-only server -> TlsProtocolError
+    static V12: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS12];
+    let provider = pq_crypto_provider(false);
+    let mut cfg12 = ServerConfig::builder_with_provider(provider)
+      .with_protocol_versions(&V12)
+      .unwrap()
+      .with_no_client_auth()
+      .with_single_cert(pem_certs(PROP_SERVER_CERT_PEM), pem_key(PROP_SERVER_KEY_PEM))
+      .unwrap();
+    cfg12.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let srv_12 = spawn_tls_raw_server(Arc::new(cfg12), |stream| {
+      let mut buf = Vec::new();
+      let _ = read_sync_http_head(stream, &mut buf);
+    })
+    .await;
+    let tls_13_only = test_tls_config().with_min_tls_version(cordis_http::TlsVersion::Tls13);
+    let (ctx_proto, http_proto) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).tls(tls_13_only));
+    let err_tls_proto = http_proto.get(format!("https://localhost:{}/", srv_12.port())).timeout(3_000).send().await.unwrap_err();
+    assert!(err_tls_proto.is_tls_protocol() && !err_tls_proto.is_retryable(), "expected TlsProtocolError, got: {err_tls_proto:?}");
+    ctx_proto.fiber().dispose().await.unwrap();
+  }
 });

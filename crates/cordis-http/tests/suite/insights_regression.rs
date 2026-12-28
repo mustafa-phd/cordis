@@ -127,7 +127,7 @@ async fn deflate_init_enforces_inline_cap_and_bomb_limits() {
     }
   }
   let err = saw_err.expect("deflate bomb must fail max_body_bytes");
-  assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(err.code(), Some(HttpErrorCode::ResponseBodyTooLarge));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
