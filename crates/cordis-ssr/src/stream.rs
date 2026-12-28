@@ -1,6 +1,6 @@
 use crate::{
   error::SsrError,
-  escape::{escape_attr, escape_text, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content, write_escaped_text},
+  escape::{escape_attr, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content, write_escaped_text},
   fragment::decode_postcard,
   head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector, HeadKey, HeadKeySet, LinkHeaderSet},
   html::{Attrs, ClientDirective, Html, Island, raw},
@@ -1716,13 +1716,7 @@ impl StreamEngine {
       }
     }
   }
-  fn init_ooo_core(mut html: Html, mut core: StreamCore) -> Result<Self, SsrError> {
-    if !core.opts.has_bootstrap()
-      && let Html::Raw(ref mut s) = html
-    {
-      core.account_bytes(s.len())?;
-      return Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!s.is_empty()).then(|| Ok(std::mem::take(s).into_owned())), ..OooMode::default() }) });
-    }
+  fn init_ooo_core(html: Html, mut core: StreamCore) -> Result<Self, SsrError> {
     let (mut body, mut hs, mut pend) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), core.base_id));
     let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries);
     walk_with_sink::<_, _, _, true>([html], &mut body, &mut core.island_emitted, valid_nonce(core.opts.nonce.as_deref()), &mut budget, &mut OooWalk { head: Some(&mut hs), pend: Some(&mut pend) }, ());
@@ -1948,28 +1942,12 @@ enum AsyncRender {
   Head(Box<AsyncHeadPayload>),
   Body(Box<(HeadState, Vec<Seg>, Pend, bool)>),
 }
-fn render_to_string_sync_pass(mut html: Html, opts: Option<&RenderOptions>) -> Result<Result<String, AsyncRender>, SsrError> {
+fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Result<Result<String, AsyncRender>, SsrError> {
   check_aborted(opts.and_then(|o| o.abort_signal.as_ref()))?;
   let (nonce, max_output_bytes, max_suspense_boundaries) =
     opts.map_or((None, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES)), |o| (o.nonce.as_deref(), o.max_output_bytes, o.max_suspense_boundaries));
   let has_bootstrap = opts.is_some_and(RenderOptions::has_bootstrap);
   opts.map_or(Ok(()), validate_bootstrap)?;
-  if !has_bootstrap {
-    match &mut html {
-      Html::Empty => return Ok(Ok(String::new())),
-      Html::Raw(s) => {
-        check_max_bytes(s.len(), max_output_bytes)?;
-        return Ok(Ok(std::mem::take(s).into_owned()));
-      }
-      Html::Text(s) => {
-        check_max_bytes(s.len(), max_output_bytes)?;
-        let out = if let Cow::Owned(esc) = escape_text(s) { esc } else { std::mem::take(s).into_owned() };
-        check_max_bytes(out.len(), max_output_bytes)?;
-        return Ok(Ok(out));
-      }
-      _ => {}
-    }
-  }
   let (elem_nonce, mut out, mut has_island) = (valid_nonce(nonce), String::with_capacity(initial_capacity(&html)), false);
   let mut bw = BufferedWalk { hoist_head: true, ..BufferedWalk::default() };
   let mut budget = WalkBudget::new(0, max_output_bytes, max_suspense_boundaries);
