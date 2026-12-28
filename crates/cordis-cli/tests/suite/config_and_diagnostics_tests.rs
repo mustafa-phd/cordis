@@ -1379,7 +1379,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
       && manifest["properties"]["signature"]["anyOf"][0]["required"] == serde_json::json!(["body", "key_id", "signature", "version"])
   );
   let plugin_schema = SchemaType::object()
-    .field("api_key", SchemaType::String { min_len: Some(8), max_len: Some(64), one_of: None, format: None }, true)
+    .field("api_key", SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(8), max_len: Some(64), one_of: None, format: None }), true)
     .with_description("API authentication token")
     .field_with_default("mode", SchemaType::one_of(["fast", "safe"]), cfg_val!("safe"))
     .with_description("Execution mode")
@@ -1398,7 +1398,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
       && val["properties"]["tags"]["maxItems"] == 10
       && val["properties"]["labels"]["additionalProperties"]["type"] == "string"
   );
-  let deep = (0..(MAX_SCHEMA_DEPTH + 16)).fold(SchemaType::Boolean, |acc, _| SchemaType::array(acc).build());
+  let deep = (0..(MAX_SCHEMA_DEPTH + 16)).fold(SchemaType::boolean(), |acc, _| SchemaType::array(acc).build());
   let deep_raw = export_schema_type_json_schema(&deep, Some("deep-plugin"), None).unwrap();
   assert!(
     deep_raw.contains("\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"")
@@ -1426,7 +1426,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   let mj: serde_json::Value = serde_json::from_str(&rd(&manifest_out)).unwrap();
   assert!(mj["title"] == "wasm-manifest" && mj["additionalProperties"] == false);
   let custom = SchemaType::object()
-    .field("endpoint", SchemaType::String { min_len: Some(1), max_len: None, one_of: None, format: None }, true)
+    .field("endpoint", SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(1), max_len: None, one_of: None, format: None }), true)
     .field("retries", SchemaType::integer_range(Some(0), Some(5)), false)
     .build();
   run_schema_for_type(&custom, Some("custom-direct"), Some("Direct export"), Some(direct_out.to_str().unwrap())).unwrap();

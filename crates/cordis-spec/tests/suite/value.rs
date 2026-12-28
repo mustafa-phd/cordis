@@ -201,28 +201,28 @@ fn config_value_accessors_cmp_deep_equal_and_postcard() {
   assert_rt(&vec![PathSegment::Key("a".into()), PathSegment::Index(3)]);
   assert_rt(
     &SchemaType::object()
-      .field("host", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None }, true)
+      .field("host", SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None }), true)
       .field_with_default("port", SchemaType::integer_range(Some(1), Some(65535)), cfg_val!(8080))
       .with_description("HTTP port")
       .build(),
   );
-  assert_rt(&SchemaType::Object {
-    fields: BTreeMap::from([("f".to_owned(), Field::new(SchemaType::Boolean, false).with_default(cfg_val!(false)))]),
+  assert_rt(&SchemaType::from(cordis_spec::SchemaKind::Object {
+    fields: BTreeMap::from([("f".to_owned(), Field::new(SchemaType::boolean(), false).with_default(cfg_val!(false)))]),
     additional: ObjectAdditional::Closed,
     min_properties: None,
     max_properties: None,
     dependent_required: BTreeMap::new(),
-  });
+  }));
 
   let v_ok = nested_array(128);
   let ok_bytes = postcard::to_allocvec(&v_ok).unwrap();
   assert!(decode_strict::<ConfigValue>(&ok_bytes).is_ok());
   assert_eq!(postcard::to_allocvec(&ConfigValue::Array(vec![v_ok])), Err(postcard::Error::SerdeSerCustom));
   assert_eq!(decode_strict::<ConfigValue>(&[&[5, 1][..], &ok_bytes].concat()), Err(postcard::Error::SerdeDeCustom));
-  let s_ok = (0..128).fold(SchemaType::Boolean, |acc, _| SchemaType::Optional { inner: Box::new(acc) });
+  let s_ok = (0..128).fold(SchemaType::boolean(), |acc, _| acc.optional());
   let s_ok_bytes = postcard::to_allocvec(&s_ok).unwrap();
   assert!(decode_strict::<SchemaType>(&s_ok_bytes).is_ok());
-  assert_eq!(postcard::to_allocvec(&SchemaType::Optional { inner: Box::new(s_ok) }), Err(postcard::Error::SerdeSerCustom));
+  assert_eq!(postcard::to_allocvec(&s_ok.optional()), Err(postcard::Error::SerdeSerCustom));
   assert_eq!(decode_strict::<SchemaType>(&[&[6][..], &s_ok_bytes].concat()), Err(postcard::Error::SerdeDeCustom));
 }
 
@@ -351,7 +351,7 @@ impl serde::Serializer for TestSer {
 
 #[test]
 fn human_readable_serializer_and_serde_depth_guards() {
-  let bare = Field::new(SchemaType::Boolean, true);
+  let bare = Field::new(SchemaType::boolean(), true);
   assert_eq!(bare.serialize(TestSer(false)).unwrap(), SerNode::Struct("Field", vec![("schema", SerNode::Variant("Boolean", Box::new(SerNode::Null))), ("required", SerNode::Bool(true))]));
   let rich = Field::new(SchemaType::integer_range(Some(0), None), true).with_default(ConfigValue::Int(5)).with_description("count");
   assert_eq!(
@@ -413,7 +413,7 @@ fn human_readable_serializer_and_serde_depth_guards() {
   }
   thread_local! { static TEARDOWN_SERDE: RefCell<SerdeOnTlsDrop> = const { RefCell::new(SerdeOnTlsDrop(None)) }; }
   let sample_val = cfg_val!({ "nested" => [{ "k" => [1, 2, 3] }, null] });
-  let sample_schema = SchemaType::Optional { inner: Box::new(SchemaType::array(SchemaType::Boolean).build()) };
+  let sample_schema = SchemaType::array(SchemaType::boolean()).build().optional();
   let hits = Arc::new(AtomicUsize::new(0));
   for warm in [true, false] {
     let (val, schema, hits) = (sample_val.clone(), sample_schema.clone(), Arc::clone(&hits));

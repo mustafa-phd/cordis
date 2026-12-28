@@ -86,7 +86,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("public_url", s().optional(), Some("Externally visible base URL")),
       ("body_limit", body_limit, Some("Maximum request body size")),
       ("force_close_connections", SchemaType::one_of(["Idle", "Force"]), Some("Connection close policy on shutdown")),
-      ("return_503_on_closing", SchemaType::Boolean, Some("Return HTTP 503 while shutting down")),
+      ("return_503_on_closing", SchemaType::boolean(), Some("Return HTTP 503 while shutting down")),
       ("close_timeout_ms", u0().optional(), None),
       ("workers", SchemaType::integer_range(Some(1), None).optional(), Some("HTTP worker thread count")),
       ("compression", any(), Some("Response compression settings")),
@@ -95,7 +95,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("tls", any().optional(), Some("TLS certificate and key configuration")),
       ("request_id_header", s().optional(), None),
       ("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), None),
-      ("expose_internal_errors", SchemaType::Boolean, Some("Include internal error details in HTTP 500 responses")),
+      ("expose_internal_errors", SchemaType::boolean(), Some("Include internal error details in HTTP 500 responses")),
     ] {
       b = desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d));
     }

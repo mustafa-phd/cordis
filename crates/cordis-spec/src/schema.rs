@@ -1,7 +1,10 @@
+use crate::eval::CompiledSchema;
 pub use crate::eval::SchemaError;
 use crate::value::{ConfigObject, ConfigValue, SerdeGuard, guarded};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::sync::OnceLock;
 #[doc(hidden)]
 pub const MAX_SCHEMA_DEPTH: usize = 128;
 #[doc(hidden)]
@@ -29,8 +32,8 @@ macro_rules! open_closed_enum {
 }
 open_closed_enum!(TupleRest, ObjectAdditional);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
-pub enum SchemaType {
+#[serde(rename = "SchemaType")]
+pub enum SchemaKind {
   Boolean,
   Number {
     min: Option<f64>,
@@ -139,14 +142,53 @@ pub enum SchemaType {
     names: Box<SchemaType>,
   },
 }
+pub struct SchemaType {
+  kind: SchemaKind,
+  pub(crate) compiled: OnceLock<Box<CompiledSchema>>,
+}
+impl SchemaType {
+  const fn new(kind: SchemaKind) -> Self {
+    Self { kind, compiled: OnceLock::new() }
+  }
+  pub fn kind(&self) -> &SchemaKind {
+    &self.kind
+  }
+  pub fn kind_mut(&mut self) -> &mut SchemaKind {
+    self.compiled.take();
+    &mut self.kind
+  }
+  pub fn into_kind(self) -> SchemaKind {
+    self.kind
+  }
+}
+impl From<SchemaKind> for SchemaType {
+  fn from(kind: SchemaKind) -> Self {
+    Self::new(kind)
+  }
+}
+impl Clone for SchemaType {
+  fn clone(&self) -> Self {
+    Self::new(self.kind.clone())
+  }
+}
+impl PartialEq for SchemaType {
+  fn eq(&self, other: &Self) -> bool {
+    self.kind == other.kind
+  }
+}
+impl fmt::Debug for SchemaType {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.kind.fmt(f)
+  }
+}
 impl Serialize for SchemaType {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    Self::serialize(self, s)
+    self.kind.serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for SchemaType {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    SerdeGuard::enter(true, serde::de::Error::custom).and_then(|_g| Self::deserialize(d))
+    SerdeGuard::enter(true, serde::de::Error::custom).and_then(|_g| SchemaKind::deserialize(d)).map(Self::new)
   }
 }
 macro_rules! builder_setters {
@@ -187,8 +229,8 @@ impl Serialize for Field {
 macro_rules! schema_mutators {
   ($($m:ident($ty:ty) => $($pat:ident)|+ { $field:ident };)+) => {
     $(pub fn $m(mut self, val: $ty) -> Self {
-      let target = if let Self::PropertyNames { inner, .. } = &mut self { &mut **inner } else { &mut self };
-      match target { $(Self::$pat { $field, .. })|+ => *$field = Some(val), _ => {} }
+      let target = if let SchemaKind::PropertyNames { inner, .. } = self.kind_mut() { inner.kind_mut() } else { self.kind_mut() };
+      match target { $(SchemaKind::$pat { $field, .. })|+ => *$field = Some(val), _ => {} }
       self
     })+
   };
@@ -211,7 +253,7 @@ impl ArrayBuilder {
     unique_items(unique: bool) => unique_items = unique;
   }
   pub fn build(self) -> SchemaType {
-    SchemaType::Array { items: Box::new(self.items), max_items: self.max_items, min_items: self.min_items, unique_items: self.unique_items }
+    SchemaType::new(SchemaKind::Array { items: Box::new(self.items), max_items: self.max_items, min_items: self.min_items, unique_items: self.unique_items })
   }
 }
 #[derive(Debug, Clone)]
@@ -232,7 +274,7 @@ impl TupleBuilder {
     unique_items(unique: bool) => unique_items = unique;
   }
   pub fn build(self) -> SchemaType {
-    SchemaType::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items }
+    SchemaType::new(SchemaKind::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items })
   }
 }
 #[derive(Debug, Clone)]
@@ -283,9 +325,14 @@ impl ObjectBuilder {
     self
   }
   pub fn build(self) -> SchemaType {
-    let obj =
-      SchemaType::Object { fields: self.fields, additional: self.additional, min_properties: self.min_properties, max_properties: self.max_properties, dependent_required: self.dependent_required };
-    if let Some(names) = self.property_names { SchemaType::PropertyNames { inner: Box::new(obj), names } } else { obj }
+    let obj = SchemaType::new(SchemaKind::Object {
+      fields: self.fields,
+      additional: self.additional,
+      min_properties: self.min_properties,
+      max_properties: self.max_properties,
+      dependent_required: self.dependent_required,
+    });
+    if let Some(names) = self.property_names { SchemaType::new(SchemaKind::PropertyNames { inner: Box::new(obj), names }) } else { obj }
   }
 }
 macro_rules! schema_ctors {
@@ -297,36 +344,36 @@ macro_rules! schema_ctors {
 }
 impl SchemaType {
   schema_ctors! {
-    const boolean() => Self::Boolean;
-    const string() => Self::String { min_len: None, max_len: None, one_of: None, format: None };
-    const string_format(format: StringFormat) => Self::String { min_len: None, max_len: None, one_of: None, format: Some(format) };
+    const boolean() => Self::new(SchemaKind::Boolean);
+    const string() => Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None });
+    const string_format(format: StringFormat) => Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: Some(format) });
     const number() => Self::number_range(None, None);
     const integer() => Self::integer_range(None, None);
-    const integer_range(min: Option<i64>, max: Option<i64>) => Self::Integer { min, max, exclusive_min: None, exclusive_max: None, multiple_of: None };
-    const number_range(min: Option<f64>, max: Option<f64>) => Self::Number { min, max, integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None };
-    const integer_exclusive_range(exclusive_min: Option<i64>, exclusive_max: Option<i64>) => Self::Integer { min: None, max: None, exclusive_min, exclusive_max, multiple_of: None };
-    const number_exclusive_range(exclusive_min: Option<f64>, exclusive_max: Option<f64>) => Self::Number { min: None, max: None, integer: false, exclusive_min, exclusive_max, multiple_of: None };
+    const integer_range(min: Option<i64>, max: Option<i64>) => Self::new(SchemaKind::Integer { min, max, exclusive_min: None, exclusive_max: None, multiple_of: None });
+    const number_range(min: Option<f64>, max: Option<f64>) => Self::new(SchemaKind::Number { min, max, integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None });
+    const integer_exclusive_range(exclusive_min: Option<i64>, exclusive_max: Option<i64>) => Self::new(SchemaKind::Integer { min: None, max: None, exclusive_min, exclusive_max, multiple_of: None });
+    const number_exclusive_range(exclusive_min: Option<f64>, exclusive_max: Option<f64>) => Self::new(SchemaKind::Number { min: None, max: None, integer: false, exclusive_min, exclusive_max, multiple_of: None });
     fn array(items: SchemaType) -> ArrayBuilder => ArrayBuilder { items, max_items: None, min_items: None, unique_items: false };
-    fn map(values: SchemaType) -> Self => Self::Map { values: Box::new(values), min_properties: None, max_properties: None };
+    fn map(values: SchemaType) -> Self => Self::new(SchemaKind::Map { values: Box::new(values), min_properties: None, max_properties: None });
     fn object() -> ObjectBuilder => ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new(), property_names: None, last: None };
     fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder => TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, min_items: None, max_items: None, unique_items: false };
-    fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self => Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None };
-    fn literal(value: impl Into<ConfigValue>) -> Self => Self::Const(value.into());
-    fn enum_values(values: impl IntoIterator<Item = impl Into<ConfigValue>>) -> Self => Self::Enum(values.into_iter().map(Into::into).collect());
-    fn union(variants: impl Into<Vec<SchemaType>>) -> Self => Self::Union { variants: variants.into() };
-    fn all_of(variants: impl Into<Vec<SchemaType>>) -> Self => Self::AllOf { variants: variants.into() };
-    fn conditional(if_schema: SchemaType, then_schema: Option<SchemaType>, else_schema: Option<SchemaType>) -> Self => Self::Conditional { if_schema: Box::new(if_schema), then_schema: then_schema.map(Box::new), else_schema: else_schema.map(Box::new) };
-    fn ref_def(name: impl Into<String>) -> Self => Self::Ref(name.into());
-    fn defs(defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>, root: SchemaType) -> Self => Self::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(root) };
+    fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self => Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None });
+    fn literal(value: impl Into<ConfigValue>) -> Self => Self::new(SchemaKind::Const(value.into()));
+    fn enum_values(values: impl IntoIterator<Item = impl Into<ConfigValue>>) -> Self => Self::new(SchemaKind::Enum(values.into_iter().map(Into::into).collect()));
+    fn union(variants: impl Into<Vec<SchemaType>>) -> Self => Self::new(SchemaKind::Union { variants: variants.into() });
+    fn all_of(variants: impl Into<Vec<SchemaType>>) -> Self => Self::new(SchemaKind::AllOf { variants: variants.into() });
+    fn conditional(if_schema: SchemaType, then_schema: Option<SchemaType>, else_schema: Option<SchemaType>) -> Self => Self::new(SchemaKind::Conditional { if_schema: Box::new(if_schema), then_schema: then_schema.map(Box::new), else_schema: else_schema.map(Box::new) });
+    fn ref_def(name: impl Into<String>) -> Self => Self::new(SchemaKind::Ref(name.into()));
+    fn defs(defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>, root: SchemaType) -> Self => Self::new(SchemaKind::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(root) });
     move self.with_def(name: impl Into<String>, schema: SchemaType) => self.with_defs([(name, schema)]);
-    move self.optional() => Self::Optional { inner: Box::new(self) };
+    move self.optional() => Self::new(SchemaKind::Optional { inner: Box::new(self) });
     move self.partial() => self.set_required(false);
     move self.required() => self.set_required(true);
   }
   pub fn with_defs(self, defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>) -> Self {
-    match self {
-      Self::Defs { defs: mut e, root } => (e.extend(defs.into_iter().map(|(k, v)| (k.into(), v))), Self::Defs { defs: e, root }).1,
-      s => Self::defs(defs, s),
+    match self.into_kind() {
+      SchemaKind::Defs { defs: mut e, root } => (e.extend(defs.into_iter().map(|(k, v)| (k.into(), v))), Self::new(SchemaKind::Defs { defs: e, root })).1,
+      s => Self::defs(defs, Self::new(s)),
     }
   }
   schema_mutators! {
@@ -341,37 +388,37 @@ impl SchemaType {
     max_properties(usize) => Object | Map { max_properties };
   }
   pub fn property_names(self, schema: SchemaType) -> Self {
-    match self {
-      Self::Object { .. } | Self::Map { .. } => Self::PropertyNames { inner: Box::new(self), names: Box::new(schema) },
-      Self::PropertyNames { inner, .. } => Self::PropertyNames { inner, names: Box::new(schema) },
-      other => other,
+    match self.into_kind() {
+      k @ (SchemaKind::Object { .. } | SchemaKind::Map { .. }) => Self::new(SchemaKind::PropertyNames { inner: Box::new(Self::new(k)), names: Box::new(schema) }),
+      SchemaKind::PropertyNames { inner, .. } => Self::new(SchemaKind::PropertyNames { inner, names: Box::new(schema) }),
+      other => Self::new(other),
     }
   }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
-    let target = if let Self::PropertyNames { inner, .. } = &mut self { &mut **inner } else { &mut self };
-    if let Self::Object { fields, .. } = target {
+    let target = if let SchemaKind::PropertyNames { inner, .. } = self.kind_mut() { inner.kind_mut() } else { self.kind_mut() };
+    if let SchemaKind::Object { fields, .. } = target {
       fields.extend(extra.into_iter().map(|(k, f)| (k.into(), f)));
     }
     self
   }
   pub fn merge(self, other: Self) -> Self {
-    let (lhs_pn, mut lhs) = match self {
-      Self::PropertyNames { inner, names } => (Some(names), *inner),
+    let (lhs_pn, mut lhs) = match self.into_kind() {
+      SchemaKind::PropertyNames { inner, names } => (Some(names), *inner),
+      s => (None, Self::new(s)),
+    };
+    let SchemaKind::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d } = lhs.kind_mut() else {
+      return if let Some(names) = lhs_pn { Self::new(SchemaKind::PropertyNames { inner: Box::new(lhs), names }) } else { lhs };
+    };
+    let (rhs_pn, rhs) = match other.into_kind() {
+      SchemaKind::PropertyNames { inner, names } => (Some(names), inner.into_kind()),
       s => (None, s),
     };
-    let Self::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d } = &mut lhs else {
-      return if let Some(names) = lhs_pn { Self::PropertyNames { inner: Box::new(lhs), names } } else { lhs };
-    };
-    let (rhs_pn, rhs) = match other {
-      Self::PropertyNames { inner, names } => (Some(names), *inner),
-      s => (None, s),
-    };
-    if let Self::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd } = rhs {
+    if let SchemaKind::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd } = rhs {
       f.extend(rf);
       (*a, *mn, *mx) = (ra, rmn.or(*mn), rmx.or(*mx));
       rd.into_iter().for_each(|(k, r)| merge_dep_reqs(d, k, r));
     }
-    if let Some(names) = rhs_pn.or(lhs_pn) { Self::PropertyNames { inner: Box::new(lhs), names } } else { lhs }
+    if let Some(names) = rhs_pn.or(lhs_pn) { Self::new(SchemaKind::PropertyNames { inner: Box::new(lhs), names }) } else { lhs }
   }
   pub fn pick(self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
     self.filter_fields(keys, true)
@@ -380,8 +427,8 @@ impl SchemaType {
     self.filter_fields(keys, false)
   }
   fn filter_fields(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>, keep: bool) -> Self {
-    let target = if let Self::PropertyNames { inner, .. } = &mut self { &mut **inner } else { &mut self };
-    if let Self::Object { fields, dependent_required, .. } = target {
+    let target = if let SchemaKind::PropertyNames { inner, .. } = self.kind_mut() { inner.kind_mut() } else { self.kind_mut() };
+    if let SchemaKind::Object { fields, dependent_required, .. } = target {
       let owned: Vec<_> = keys.into_iter().collect();
       let set: HashSet<&str> = owned.iter().map(AsRef::as_ref).collect();
       fields.retain(|k, _| set.contains(k.as_str()) == keep);
@@ -390,30 +437,30 @@ impl SchemaType {
     self
   }
   fn set_required(mut self, req: bool) -> Self {
-    let target = if let Self::PropertyNames { inner, .. } = &mut self { &mut **inner } else { &mut self };
-    if let Self::Object { fields, .. } = target {
+    let target = if let SchemaKind::PropertyNames { inner, .. } = self.kind_mut() { inner.kind_mut() } else { self.kind_mut() };
+    if let SchemaKind::Object { fields, .. } = target {
       fields.values_mut().for_each(|f| f.required = req);
     }
     self
   }
   pub fn name(&self) -> &'static str {
-    match self {
-      Self::Boolean => "boolean",
-      Self::Number { .. } | Self::Integer { .. } => "number",
-      Self::String { .. } => "string",
-      Self::Array { .. } | Self::Tuple { .. } => "array",
-      Self::Object { .. } => "object",
-      Self::Union { .. } => "union",
-      Self::OneOf { .. } => "oneOf",
-      Self::AllOf { .. } => "allOf",
-      Self::Optional { .. } => "optional",
-      Self::Map { .. } => "map",
-      Self::Const(_) => "const",
-      Self::Enum(_) => "enum",
-      Self::Conditional { .. } => "conditional",
-      Self::Ref(_) => "ref",
-      Self::Defs { .. } => "defs",
-      Self::PropertyNames { inner, .. } => inner.name(),
+    match self.kind() {
+      SchemaKind::Boolean => "boolean",
+      SchemaKind::Number { .. } | SchemaKind::Integer { .. } => "number",
+      SchemaKind::String { .. } => "string",
+      SchemaKind::Array { .. } | SchemaKind::Tuple { .. } => "array",
+      SchemaKind::Object { .. } => "object",
+      SchemaKind::Union { .. } => "union",
+      SchemaKind::OneOf { .. } => "oneOf",
+      SchemaKind::AllOf { .. } => "allOf",
+      SchemaKind::Optional { .. } => "optional",
+      SchemaKind::Map { .. } => "map",
+      SchemaKind::Const(_) => "const",
+      SchemaKind::Enum(_) => "enum",
+      SchemaKind::Conditional { .. } => "conditional",
+      SchemaKind::Ref(_) => "ref",
+      SchemaKind::Defs { .. } => "defs",
+      SchemaKind::PropertyNames { inner, .. } => inner.name(),
     }
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
@@ -431,7 +478,8 @@ impl SchemaType {
     }
     em.0 -= 1;
     let extra_cap = usize::from(desc.is_some()) + usize::from(default.is_some());
-    let base = if matches!(self, Self::Boolean | Self::String { min_len: None, max_len: None, one_of: None, format: None } | Self::Union { .. } | Self::Ref(_)) { 1 } else { 4 };
+    let base =
+      if matches!(self.kind(), SchemaKind::Boolean | SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None } | SchemaKind::Union { .. } | SchemaKind::Ref(_)) { 1 } else { 4 };
     let mut out = Vec::with_capacity(base + extra_cap);
     self.write_json_schema(depth, em, &mut out);
     _ = desc.map(|d| out.push(("description".into(), V::String(d.clone()))));
@@ -443,38 +491,40 @@ impl SchemaType {
     const NK: [&str; 5] = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"];
     let il = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
     let extra = |o: Option<Option<&'a SchemaType>>, em: &mut JsonSchemaEmitter<'a>| o.map(|s| s.map_or(V::Bool(false), |s| em.node(s, depth + 1)));
-    let ty = match self {
-      Self::Union { .. }
-      | Self::OneOf { .. }
-      | Self::AllOf { .. }
-      | Self::Optional { .. }
-      | Self::Const(_)
-      | Self::Enum(_)
-      | Self::Conditional { .. }
-      | Self::Ref(_)
-      | Self::Defs { .. }
-      | Self::PropertyNames { .. } => None,
-      Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
-      Self::Map { .. } => Some("object"),
+    let ty = match self.kind() {
+      SchemaKind::Union { .. }
+      | SchemaKind::OneOf { .. }
+      | SchemaKind::AllOf { .. }
+      | SchemaKind::Optional { .. }
+      | SchemaKind::Const(_)
+      | SchemaKind::Enum(_)
+      | SchemaKind::Conditional { .. }
+      | SchemaKind::Ref(_)
+      | SchemaKind::Defs { .. }
+      | SchemaKind::PropertyNames { .. } => None,
+      SchemaKind::Number { integer: true, .. } | SchemaKind::Integer { .. } => Some("integer"),
+      SchemaKind::Map { .. } => Some("object"),
       _ => Some(self.name()),
     };
     _ = ty.map(|s| out.push(("type".into(), V::String(s.into()))));
     let mut push_nk = |vs: [Option<V>; 5]| NK.into_iter().zip(vs).for_each(|(k, v)| _ = v.map(|v| out.push((k.into(), v))));
-    match self {
-      Self::Number { min: a, max: b, exclusive_min: c, exclusive_max: e, multiple_of: m, .. } => push_nk([*a, *b, *c, *e, m.filter(|x| *x > 0.0)].map(|v| v.filter(|x| x.is_finite()).map(V::Float))),
-      Self::Integer { min: a, max: b, exclusive_min: c, exclusive_max: e, multiple_of: m } => push_nk([*a, *b, *c, *e, m.filter(|x| *x > 0)].map(|v| v.map(V::Int))),
-      Self::String { min_len: mn, max_len: mx, one_of, format } if mn.is_some() || mx.is_some() || one_of.is_some() || format.is_some() => {
+    match self.kind() {
+      SchemaKind::Number { min: a, max: b, exclusive_min: c, exclusive_max: e, multiple_of: m, .. } => {
+        push_nk([*a, *b, *c, *e, m.filter(|x| *x > 0.0)].map(|v| v.filter(|x| x.is_finite()).map(V::Float)))
+      }
+      SchemaKind::Integer { min: a, max: b, exclusive_min: c, exclusive_max: e, multiple_of: m } => push_nk([*a, *b, *c, *e, m.filter(|x| *x > 0)].map(|v| v.map(V::Int))),
+      SchemaKind::String { min_len: mn, max_len: mx, one_of, format } if mn.is_some() || mx.is_some() || one_of.is_some() || format.is_some() => {
         let ev = one_of.as_ref().map(|vs| V::Array(vs.iter().cloned().map(V::String).collect()));
         push_opts(out, [("minLength", mn.map(il)), ("maxLength", mx.map(il)), ("format", format.map(|f| V::String(f.as_str().into()))), ("enum", ev)]);
       }
-      Self::Array { items: it, max_items: mx, min_items: mn, unique_items: uq } => {
+      SchemaKind::Array { items: it, max_items: mx, min_items: mn, unique_items: uq } => {
         push_opts(out, [("items", Some(em.node(it, depth + 1))), ("minItems", mn.map(il)), ("maxItems", mx.map(il)), ("uniqueItems", uq.then_some(V::Bool(true)))])
       }
-      Self::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
+      SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
         push_opts(out, [("prefixItems", Some(em.build_seq(prefix_items, depth + 1))), ("items", extra(rest.as_opt(), em))]);
         push_opts(out, [("minItems", min_items.map(il)), ("maxItems", max_items.map(il)), ("uniqueItems", unique_items.then_some(V::Bool(true)))]);
       }
-      Self::Object { fields, additional, min_properties, max_properties, dependent_required: dr } => {
+      SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required: dr } => {
         let cap = fields.len().min(em.0);
         let (mut req, mut es) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
         for (n, f) in fields {
@@ -492,23 +542,25 @@ impl SchemaType {
           push_opts(out, [("minProperties", min_properties.map(il)), ("maxProperties", max_properties.map(il)), ("dependentRequired", dep)]);
         }
       }
-      Self::Union { variants: vs } | Self::OneOf { variants: vs } | Self::AllOf { variants: vs } => {
-        out.push((if matches!(self, Self::Union { .. }) { "anyOf" } else { self.name() }.into(), em.build_seq(vs, depth + 1)))
+      SchemaKind::Union { variants: vs } | SchemaKind::OneOf { variants: vs } | SchemaKind::AllOf { variants: vs } => {
+        out.push((if matches!(self.kind(), SchemaKind::Union { .. }) { "anyOf" } else { self.name() }.into(), em.build_seq(vs, depth + 1)))
       }
-      Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![em.node(inner, depth + 1), V::Object(ConfigObject::from_deduped(vec![("type".into(), V::String("null".into()))], None))]))),
-      Self::Map { values: vs, min_properties: mn, max_properties: mx } => {
+      SchemaKind::Optional { inner } => {
+        out.push(("anyOf".into(), V::Array(vec![em.node(inner, depth + 1), V::Object(ConfigObject::from_deduped(vec![("type".into(), V::String("null".into()))], None))])))
+      }
+      SchemaKind::Map { values: vs, min_properties: mn, max_properties: mx } => {
         push_opts(out, [("additionalProperties", Some(em.node(vs, depth + 1))), ("minProperties", mn.map(il)), ("maxProperties", mx.map(il))])
       }
-      Self::Const(v) => out.push(("const".into(), v.clone())),
-      Self::Enum(vs) => out.push(("enum".into(), V::Array(vs.clone()))),
-      Self::Conditional { if_schema: a, then_schema: b, else_schema: c } => {
+      SchemaKind::Const(v) => out.push(("const".into(), v.clone())),
+      SchemaKind::Enum(vs) => out.push(("enum".into(), V::Array(vs.clone()))),
+      SchemaKind::Conditional { if_schema: a, then_schema: b, else_schema: c } => {
         push_opts(out, [("if", Some(em.node(a, depth + 1))), ("then", b.as_deref().map(|s| em.node(s, depth + 1))), ("else", c.as_deref().map(|s| em.node(s, depth + 1)))])
       }
-      Self::Ref(name) => {
+      SchemaKind::Ref(name) => {
         let r = em.1.as_ref().and_then(|(_, _, sc)| sc.get(name.as_str())).map_or(name.as_str(), String::as_str);
         out.push(("$ref".into(), V::String(if r.contains(['~', '/']) { format!("#/$defs/{}", r.replace('~', "~0").replace('/', "~1")) } else { ["#/$defs/", r].concat() })));
       }
-      Self::Defs { defs, root } if depth + 1 < MAX_SCHEMA_DEPTH => {
+      SchemaKind::Defs { defs, root } if depth + 1 < MAX_SCHEMA_DEPTH => {
         let mut undo = Vec::new();
         if !defs.is_empty() && em.0 > 0 {
           let (mut bound, (_, used, scope)) = (Vec::new(), em.1.get_or_insert_with(Default::default));
@@ -522,14 +574,14 @@ impl SchemaType {
         root.write_json_schema(depth + 1, em, out);
         _ = em.1.as_mut().map(|(_, _, sc)| undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { sc.insert(k, p) } else { sc.remove(k) }));
       }
-      Self::PropertyNames { inner, names } => {
-        let inner_d = if matches!(&**inner, Self::Object { .. } | Self::Map { .. }) { depth } else { depth + 1 };
+      SchemaKind::PropertyNames { inner, names } => {
+        let inner_d = if matches!(inner.kind(), SchemaKind::Object { .. } | SchemaKind::Map { .. }) { depth } else { depth + 1 };
         if inner_d < MAX_SCHEMA_DEPTH {
           inner.write_json_schema(inner_d, em, out);
         }
         out.push(("propertyNames".into(), em.node(names, depth + 1)));
       }
-      Self::Boolean | Self::String { .. } | Self::Defs { .. } => {}
+      SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } => {}
     }
   }
 }

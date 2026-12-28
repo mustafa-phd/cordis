@@ -6,21 +6,21 @@ mod common_bench;
 use std::hint::black_box;
 
 use common_bench::bench;
-use cordis_spec::schema::SchemaType;
+use cordis_spec::schema::{SchemaKind, SchemaType};
 use cordis_spec::value::{ConfigObject, ConfigValue, deep_equal};
 
 fn str_len(min: usize, max: usize) -> SchemaType {
-  SchemaType::String { min_len: Some(min), max_len: Some(max), one_of: None, format: None }
+  SchemaType::from(SchemaKind::String { min_len: Some(min), max_len: Some(max), one_of: None, format: None })
 }
 fn tagged_union(n: usize, field: &str, prefix: &str, max_v: i64, with_prio: bool) -> SchemaType {
-  SchemaType::Union {
-    variants: (0..n)
+  SchemaType::union(
+    (0..n)
       .map(|i| {
         let b = SchemaType::object().required_field(field, SchemaType::one_of([format!("{prefix}{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(max_v)));
         if with_prio { b.field_with_default("priority", SchemaType::integer_range(Some(0), Some(10)), ConfigValue::Int(1)).build() } else { b.build() }
       })
-      .collect(),
-  }
+      .collect::<Vec<_>>(),
+  )
 }
 fn make_rich_schema() -> SchemaType {
   let item = SchemaType::object()
@@ -33,7 +33,7 @@ fn make_rich_schema() -> SchemaType {
     .field_with_default("retries", SchemaType::integer_range(Some(0), Some(10)), ConfigValue::Int(3))
     .field_with_default("mode", SchemaType::one_of(["fast", "safe", "strict"]), ConfigValue::String("safe".into()))
     .build();
-  let variants = (0..16)
+  let variants: Vec<_> = (0..16)
     .map(|i| {
       SchemaType::object()
         .required_field("type", SchemaType::one_of([format!("variant_{i:02}")]))
@@ -45,7 +45,7 @@ fn make_rich_schema() -> SchemaType {
   SchemaType::object()
     .required_field("name", str_len(1, 128))
     .required_field("items", SchemaType::array(item).max_items(500).build())
-    .required_field("event", SchemaType::Union { variants })
+    .required_field("event", SchemaType::union(variants))
     .optional_field("labels", SchemaType::map(SchemaType::string()))
     .field_with_default("version", SchemaType::integer_range(Some(1), Some(99)), ConfigValue::Int(1))
     .build()
@@ -66,6 +66,30 @@ fn make_obj_schema(n: usize, with_defaults: bool) -> SchemaType {
       }
     })
     .build()
+}
+
+fn make_open_obj_schema(n: usize) -> SchemaType {
+  (0..n)
+    .fold(SchemaType::object(), |b, i| {
+      let k = format!("field_{i:03}");
+      if i % 3 == 0 {
+        b.required_field(&k, str_len(1, 64))
+      } else if i % 3 == 1 {
+        b.required_field(&k, SchemaType::integer_range(Some(0), Some(100_000)))
+      } else {
+        b.required_field(&k, SchemaType::boolean())
+      }
+    })
+    .lenient()
+    .build()
+}
+
+fn tagged_oneof(n: usize) -> SchemaType {
+  SchemaType::from(SchemaKind::OneOf {
+    variants: (0..n)
+      .map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("v{i:04}")])).required_field("val", SchemaType::integer_range(Some(0), Some(1000))).build())
+      .collect(),
+  })
 }
 
 fn make_obj_val(n: usize, skip_odd: bool) -> ConfigValue {
@@ -169,9 +193,9 @@ fn run_perf_benchmarks() {
   b!(ok "uncompiled_validate_tagged_union_64", 20_000, tagged_s.validate(black_box(&tagged_v)));
   b!(ok "uncompiled_resolve_tagged_union_64", 20_000, tagged_s.resolve(black_box(&tagged_v)));
 
-  let untagged_c = SchemaType::OneOf {
+  let untagged_c = SchemaType::from(SchemaKind::OneOf {
     variants: vec![SchemaType::boolean(), SchemaType::integer_range(Some(0), Some(1000)), SchemaType::string(), SchemaType::array(SchemaType::integer()).build(), make_obj_schema(4, false)],
-  }
+  })
   .compile();
   let untagged_v = ConfigValue::Int(500);
   b!(ok "compiled_validate_untagged_oneof", 200_000, untagged_c.validate(black_box(&untagged_v)));
@@ -271,4 +295,51 @@ fn run_perf_benchmarks() {
   b!(ok "uncompiled_resolve_arr_u32_256_no_defs", 500, arr_u32_s.resolve(black_box(&arr_u32_v)));
 
   b!("schema_to_json_schema_rich", 5_000, rich_schema.to_json_schema(Some("Rich"), Some("Benchmark schema")));
+
+  // Large-schema open objects (n = 16, 64, 256, 1024)
+  for (n, c_iters, u_iters) in [(16, 100_000, 10_000), (64, 20_000, 2_000), (256, 5_000, 500), (1024, 1_000, 100)] {
+    let open_s = make_open_obj_schema(n);
+    let open_c = open_s.compile();
+    let open_v = make_obj_val(n, false);
+    let (cn, un, urn) = (format!("compiled_validate_open_obj_{n}"), format!("uncompiled_validate_open_obj_{n}"), format!("uncompiled_resolve_open_obj_{n}"));
+    b!(ok cn.as_str(), c_iters, open_c.validate(black_box(&open_v)));
+    b!(ok un.as_str(), u_iters, open_s.validate(black_box(&open_v)));
+    b!(ok urn.as_str(), u_iters, open_s.resolve(black_box(&open_v)));
+  }
+
+  // 64+ field closed objects (n = 64, 96, 256)
+  for (n, c_iters, u_iters) in [(64, 20_000, 2_000), (96, 20_000, 2_000), (256, 5_000, 500)] {
+    let closed_s = make_obj_schema(n, false);
+    let closed_c = closed_s.compile();
+    let closed_v = make_obj_val(n, false);
+    let (cn, un) = (format!("compiled_validate_closed_obj_{n}"), format!("uncompiled_validate_closed_obj_{n}"));
+    b!(ok cn.as_str(), c_iters, closed_c.validate(black_box(&closed_v)));
+    b!(ok un.as_str(), u_iters, closed_s.validate(black_box(&closed_v)));
+  }
+
+  // Validation errors on closed objects (n = 64, 256)
+  for (n, c_iters, u_iters) in [(64, 20_000, 2_000), (256, 5_000, 500)] {
+    let err_s = make_obj_schema(n, false);
+    let err_c = err_s.compile();
+    let mut entries = make_obj_val(n, false).as_object().unwrap().to_vec();
+    entries[0].1 = ConfigValue::Int(-1);
+    let err_v = ConfigValue::object(entries);
+    bench(&format!("compiled_validate_err_obj_{n}"), c_iters, || {
+      assert!(black_box(err_c.validate(black_box(&err_v))).is_err());
+    });
+    bench(&format!("uncompiled_validate_err_obj_{n}"), u_iters, || {
+      assert!(black_box(err_s.validate(black_box(&err_v))).is_err());
+    });
+  }
+
+  // Tagged OneOf (n = 16, 64, 256, 1024)
+  for (n, c_iters, u_iters) in [(16, 200_000, 10_000), (64, 200_000, 2_000), (256, 200_000, 500), (1024, 200_000, 100)] {
+    let oneof_s = tagged_oneof(n);
+    let oneof_c = oneof_s.compile();
+    let oneof_v = ConfigValue::object(vec![("kind".into(), format!("v{:04}", n - 1).into()), ("val".into(), 42_i64.into())]);
+    let (cn, un, urn) = (format!("compiled_validate_tagged_oneof_{n}"), format!("uncompiled_validate_tagged_oneof_{n}"), format!("uncompiled_resolve_tagged_oneof_{n}"));
+    b!(ok cn.as_str(), c_iters, oneof_c.validate(black_box(&oneof_v)));
+    b!(ok un.as_str(), u_iters, oneof_s.validate(black_box(&oneof_v)));
+    b!(ok urn.as_str(), u_iters, oneof_s.resolve(black_box(&oneof_v)));
+  }
 }

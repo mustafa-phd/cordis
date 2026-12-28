@@ -3,7 +3,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use cordis_spec::{ConfigObject, ConfigValue, SchemaType, deep_equal};
+use cordis_spec::{ConfigObject, ConfigValue, SchemaKind, SchemaType, deep_equal};
 
 fn bench_ns(name: &str, iters: u64, mut f: impl FnMut()) -> f64 {
   let warmup = (iters / 20).clamp(1, 5_000);
@@ -20,7 +20,7 @@ fn bench_ns(name: &str, iters: u64, mut f: impl FnMut()) -> f64 {
 }
 
 fn str_len(min: usize, max: usize) -> SchemaType {
-  SchemaType::String { min_len: Some(min), max_len: Some(max), one_of: None, format: None }
+  SchemaType::from(SchemaKind::String { min_len: Some(min), max_len: Some(max), one_of: None, format: None })
 }
 
 fn make_obj_schema(n: usize, with_defaults: bool) -> SchemaType {
@@ -59,14 +59,14 @@ fn make_obj_val(n: usize, skip_odd: bool) -> ConfigValue {
 }
 
 fn tagged_union(n: usize, extra_field: bool) -> SchemaType {
-  SchemaType::Union {
-    variants: (0..n)
+  SchemaType::union(
+    (0..n)
       .map(|i| {
         let b = SchemaType::object().required_field("kind", SchemaType::one_of([format!("v{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(1_000)));
         if extra_field { b.required_field("flag", SchemaType::boolean()).build() } else { b.build() }
       })
-      .collect(),
-  }
+      .collect::<Vec<_>>(),
+  )
 }
 
 fn make_rich_schema() -> SchemaType {
@@ -80,7 +80,7 @@ fn make_rich_schema() -> SchemaType {
     .field_with_default("retries", SchemaType::integer_range(Some(0), Some(10)), ConfigValue::Int(3))
     .field_with_default("mode", SchemaType::one_of(["fast", "safe", "strict"]), ConfigValue::String("safe".into()))
     .build();
-  let variants = (0..16)
+  let variants: Vec<_> = (0..16)
     .map(|i| {
       SchemaType::object()
         .required_field("type", SchemaType::one_of([format!("variant_{i:02}")]))
@@ -92,7 +92,7 @@ fn make_rich_schema() -> SchemaType {
   SchemaType::object()
     .required_field("name", str_len(1, 128))
     .required_field("items", SchemaType::array(item).max_items(500).build())
-    .required_field("event", SchemaType::Union { variants })
+    .required_field("event", SchemaType::union(variants))
     .optional_field("labels", SchemaType::map(SchemaType::string()))
     .field_with_default("version", SchemaType::integer_range(Some(1), Some(99)), ConfigValue::Int(1))
     .build()

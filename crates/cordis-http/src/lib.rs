@@ -170,15 +170,15 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("retry", any().optional(), Some("Retry policy configuration")),
       ("tls", any().optional(), Some("Outbound TLS configuration")),
       ("proxy", proxy.optional(), Some("Outbound proxy configuration")),
-      ("block_private_ips", SchemaType::Boolean.optional(), Some("SSRF protection blocking private IP ranges")),
-      ("allow_loopback", SchemaType::Boolean.optional(), Some("Permit requests to loopback addresses")),
-      ("https_only", SchemaType::Boolean.optional(), Some("Require HTTPS scheme for all outbound requests")),
+      ("block_private_ips", SchemaType::boolean().optional(), Some("SSRF protection blocking private IP ranges")),
+      ("allow_loopback", SchemaType::boolean().optional(), Some("Permit requests to loopback addresses")),
+      ("https_only", SchemaType::boolean().optional(), Some("Require HTTPS scheme for all outbound requests")),
       ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), Some("Static hostname-to-SocketAddr DNS overrides")),
       ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
     ]
     .into_iter()
     .fold(SchemaType::object(), |b, (k, ty, desc)| desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d)));
-    let b = ["auto_decompress", "keep_alive"].into_iter().fold(b, |b, k| b.field(k, SchemaType::Boolean.optional(), false));
+    let b = ["auto_decompress", "keep_alive"].into_iter().fold(b, |b, k| b.field(k, SchemaType::boolean().optional(), false));
     ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_decompression_ratio", "pool_idle_timeout", "pool_max_idle_per_host"]
       .into_iter()
       .fold(b, |b, k| b.field(k, u0().optional(), false))

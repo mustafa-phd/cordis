@@ -578,23 +578,23 @@ pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmH
 }
 /// Static, target-independent [`cordis_spec::SchemaType`] for declarative `.wasm` manifest fields.
 pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
-  use cordis_spec::{ObjectBuilder, SchemaType};
+  use cordis_spec::{ObjectBuilder, SchemaKind, SchemaType};
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let s = || SchemaType::String { min_len: None, max_len: None, one_of: None, format: None };
-    let s_enum = |vals: &[&str]| SchemaType::String { min_len: None, max_len: None, one_of: Some(vals.iter().map(|v| (*v).into()).collect()), format: None };
-    let arr = |item: SchemaType| SchemaType::Array { items: Box::new(item), max_items: None, min_items: None, unique_items: false };
+    let s = SchemaType::string;
+    let s_enum = |vals: &[&str]| SchemaType::one_of(vals.iter().copied());
+    let arr = |item: SchemaType| SchemaType::array(item).build();
     let sa = || arr(s());
-    let str_or_arr = || SchemaType::Union { variants: vec![s(), sa()] };
-    let num = |max: Option<f64>| SchemaType::Number { min: Some(0.0), max, integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
+    let str_or_arr = || SchemaType::union([s(), sa()]);
+    let num = |max: Option<f64>| SchemaType::from(SchemaKind::Number { min: Some(0.0), max, integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None });
     let u = || num(None);
-    let opt = |t| SchemaType::Optional { inner: Box::new(t) };
+    let opt = SchemaType::optional;
     let add_opt = |mut b: ObjectBuilder, keys: &str, ty: &dyn Fn() -> SchemaType| -> ObjectBuilder {
       for k in keys.split_whitespace() {
         b = b.field(k, opt(ty()), false);
       }
       b
     };
-    let fixed_bytes = |len: usize| SchemaType::Array { items: Box::new(num(Some(255.0))), max_items: Some(len), min_items: Some(len), unique_items: false };
+    let fixed_bytes = |len: usize| SchemaType::array(num(Some(255.0))).min_items(len).max_items(len).build();
     let limits = add_opt(
       SchemaType::object().field("max_event_hops", opt(num(Some(255.0))), false),
       concat!(
@@ -609,15 +609,16 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
     let wasi = add_opt(
       add_opt(
         add_opt(
-          SchemaType::object()
-            .field("stdio_mode", opt(s_enum(&["drop", "bounded_logger"])), false)
-            .field("env", opt(SchemaType::Map { values: Box::new(s()), min_properties: None, max_properties: None }), false)
-            .field("preopened_dirs", opt(arr(preopen_dir)), false),
+          SchemaType::object().field("stdio_mode", opt(s_enum(&["drop", "bounded_logger"])), false).field("env", opt(SchemaType::map(s())), false).field(
+            "preopened_dirs",
+            opt(arr(preopen_dir)),
+            false,
+          ),
           "args allowed_socket_addrs allowed_bind_addrs allowed_dns_hosts",
           &sa,
         ),
         "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock allow_tcp allow_udp allow_ip_name_lookup block_private_ips allow_loopback",
-        &|| SchemaType::Boolean,
+        &SchemaType::boolean,
       ),
       "max_stdio_line_bytes max_stdio_buffer_bytes",
       &u,
@@ -639,7 +640,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       .field("body", sig_body, true)
       .field("signature", fixed_bytes(cordis_integrity::ML_DSA_65_SIGNATURE_LEN), true)
       .build();
-    let inject = SchemaType::Union { variants: vec![s(), sa(), SchemaType::object().lenient().build()] };
+    let inject = SchemaType::union([s(), sa(), SchemaType::object().lenient().build()]);
     let b = SchemaType::object().field("inject", opt(inject), false).field("limits", opt(limits), false).field("wasi", opt(wasi), false).field("signature", opt(sig), false);
     let b = add_opt(
       b,
@@ -649,8 +650,8 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
     let b = add_opt(b, "max_provided_services maxProvidedServices", &u);
     let b = add_opt(b, "name fs_root fsRoot profile blake3 expected_blake3", &s);
     let route_obj = add_opt(SchemaType::object().field("method", opt(s()), false).field("path", s(), true), "max_body_bytes maxBodyBytes", &u).build();
-    let route_item = SchemaType::Union { variants: vec![s(), route_obj] };
-    let route_field = SchemaType::Union { variants: vec![route_item.clone(), arr(route_item)] };
+    let route_item = SchemaType::union([s(), route_obj]);
+    let route_field = SchemaType::union([route_item.clone(), arr(route_item)]);
     let b = add_opt(b, "routes http_routes httpRoutes", &|| route_field.clone());
     add_opt(b, "config_schema configSchema", &|| SchemaType::object().lenient().build()).build()
   });
