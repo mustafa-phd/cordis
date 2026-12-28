@@ -2115,3 +2115,132 @@ fn property_names_validation_resolution_composition_and_json_schema() {
   let plain_js = SchemaType::map(s_int()).to_json_schema(None, None);
   assert_eq!(plain_js.get("propertyNames"), None);
 }
+
+#[test]
+fn bulk_step_budget_enforced_across_collections_uniqueness_and_property_names() {
+  // 1. Oversized integer array (hits all_ints_in_range fast path in validate_array_items)
+  let int_arr = SchemaType::array(s_ir(Some(0), Some(100_000))).build();
+  let big_ints = ConfigValue::Array((0..16_385_i64).map(ConfigValue::Int).collect());
+  assert_err_contains(int_arr.validate(&big_ints), "step budget exceeded");
+  assert_err_contains(int_arr.resolve(&big_ints), "step budget exceeded");
+  let int_arr_c = int_arr.compile();
+  assert_err_contains(int_arr_c.validate(&big_ints), "step budget exceeded");
+  assert_err_contains(int_arr_c.resolve(&big_ints), "step budget exceeded");
+
+  // 2. Oversized array of objects (hits validate_obj_arr + eval_object_fast)
+  let item_obj = SchemaType::object().required_field("a", s_int()).required_field("b", s_int()).required_field("c", s_int()).required_field("d", s_int()).build();
+  let obj_arr = SchemaType::array(item_obj).build();
+  let many_objs = ConfigValue::Array((0..4_000_i64).map(|i| cfg_val!({ "a" => i, "b" => i, "c" => i, "d" => i })).collect());
+  assert_err_contains(obj_arr.validate(&many_objs), "step budget exceeded");
+  assert_err_contains(obj_arr.compile().validate(&many_objs), "step budget exceeded");
+
+  // 3. Oversized map / open object (hits eval_object_slow)
+  let big_map_val = ConfigValue::object((0..16_385).map(|i| (format!("k{i}"), ConfigValue::Int(i as i64))).collect::<Vec<_>>());
+  let int_map = SchemaType::map(s_int());
+  assert_err_contains(int_map.validate(&big_map_val), "step budget exceeded");
+  assert_err_contains(int_map.resolve(&big_map_val), "step budget exceeded");
+  let open_obj = SchemaType::object().lenient().build();
+  assert_err_contains(open_obj.validate(&big_map_val), "step budget exceeded");
+
+  // 4. Uniqueness DoS inputs (array & open tuple with unique_items)
+  let uniq_arr = SchemaType::array(s_int()).unique_items(true).build();
+  let half_plus_ints = ConfigValue::Array((0..9_000_i64).map(ConfigValue::Int).collect());
+  assert_err_contains(uniq_arr.validate(&half_plus_ints), "step budget exceeded");
+  assert_err_contains(uniq_arr.compile().validate(&half_plus_ints), "step budget exceeded");
+  let uniq_open_tuple = SchemaType::tuple([s_int()]).open().unique_items(true).build();
+  assert_err_contains(uniq_open_tuple.validate(&big_ints), "step budget exceeded");
+  assert_err_contains(uniq_open_tuple.resolve(&big_ints), "step budget exceeded");
+
+  // 5. PropertyNames step exhaustion (both fused Map/Object and non-fused AllOf wrapper)
+  let pn_map = SchemaType::map(s_int()).property_names(SchemaType::String { min_len: Some(1), max_len: Some(32), one_of: None, format: None });
+  let medium_map = ConfigValue::object((0..9_000).map(|i| (format!("k{i}"), ConfigValue::Int(i as i64))).collect::<Vec<_>>());
+  assert_err_contains(pn_map.validate(&medium_map), "step budget exceeded");
+  assert_err_contains(pn_map.compile().validate(&medium_map), "step budget exceeded");
+
+  let pn_non_fused = SchemaType::PropertyNames {
+    inner: Box::new(SchemaType::all_of([SchemaType::object().lenient().build()])),
+    names: Box::new(SchemaType::String { min_len: Some(1), max_len: Some(32), one_of: None, format: None }),
+  };
+  assert_err_contains(pn_non_fused.validate(&big_map_val), "step budget exceeded");
+  assert_err_contains(pn_non_fused.compile().validate(&big_map_val), "step budget exceeded");
+
+  // 6. Step exhaustion inside a Union variant must propagate step-budget error (not "no union variant matched")
+  let union_arr = SchemaType::union([SchemaType::array(s_int()).build(), SchemaType::boolean()]);
+  assert_err_contains(union_arr.validate(&big_ints), "step budget exceeded");
+  assert_err_contains(union_arr.compile().validate(&big_ints), "step budget exceeded");
+}
+
+#[test]
+fn fast_path_enforces_max_schema_nodes_on_matching_branches_for_validate_and_resolve() {
+  let mut huge_b = SchemaType::object();
+  for i in 0..=MAX_SCHEMA_NODES {
+    huge_b = huge_b.optional_field(&format!("h{i}"), s_int());
+  }
+  let huge_obj = huge_b.build();
+
+  // 1. Tagged union where the matching first variant is tiny, but a non-matching second variant exceeds MAX_SCHEMA_NODES
+  let huge_tagged_union = SchemaType::union([
+    SchemaType::object().required_field("kind", SchemaType::one_of(["tiny"])).required_field("v", s_int()).build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["huge"])).optional_field("payload", huge_obj.clone()).build(),
+  ]);
+  let tiny_union_val = cfg_val!({ "kind" => "tiny", "v" => 42 });
+  assert_err_contains(huge_tagged_union.validate(&tiny_union_val), "schema node limit exceeded");
+  assert_err_contains(huge_tagged_union.resolve(&tiny_union_val), "schema node limit exceeded");
+  assert_compiled_parity(&huge_tagged_union, std::slice::from_ref(&tiny_union_val));
+
+  // 2. Object with tiny required field + oversized omitted optional field
+  let opt_field_obj = SchemaType::object().required_field("a", s_int()).optional_field("huge", huge_obj.clone()).build();
+  let small_a = cfg_val!({ "a" => 1 });
+  assert_err_contains(opt_field_obj.validate(&small_a), "schema node limit exceeded");
+  assert_err_contains(opt_field_obj.resolve(&small_a), "schema node limit exceeded");
+  assert_compiled_parity(&opt_field_obj, std::slice::from_ref(&small_a));
+
+  // 3. Object with Optional { inner: huge } field receiving null
+  let null_opt_obj = SchemaType::object().required_field("x", huge_obj.clone().optional()).build();
+  let null_x = cfg_val!({ "x" => null });
+  assert_err_contains(null_opt_obj.validate(&null_x), "schema node limit exceeded");
+  assert_err_contains(null_opt_obj.resolve(&null_x), "schema node limit exceeded");
+  assert_compiled_parity(&null_opt_obj, std::slice::from_ref(&null_x));
+
+  // 4. Object with empty Array or empty Map whose item/value schema is oversized
+  let empty_arr_obj = SchemaType::object().required_field("items", SchemaType::array(huge_obj.clone()).build()).build();
+  let empty_items = cfg_val!({ "items" => [] });
+  assert_err_contains(empty_arr_obj.validate(&empty_items), "schema node limit exceeded");
+  assert_err_contains(empty_arr_obj.resolve(&empty_items), "schema node limit exceeded");
+  assert_compiled_parity(&empty_arr_obj, std::slice::from_ref(&empty_items));
+
+  let empty_map_obj = SchemaType::object().required_field("entries", SchemaType::map(huge_obj)).build();
+  let empty_entries = cfg_val!({ "entries" => {} });
+  assert_err_contains(empty_map_obj.validate(&empty_entries), "schema node limit exceeded");
+  assert_err_contains(empty_map_obj.resolve(&empty_entries), "schema node limit exceeded");
+  assert_compiled_parity(&empty_map_obj, std::slice::from_ref(&empty_entries));
+}
+
+#[test]
+fn compiled_cache_exact_structural_equality_and_slot_churn() {
+  // 1. Cycle > CACHE_SLOTS (64) distinct schemas through direct-indexed COMPILED_CACHE (guaranteeing slot collisions)
+  let schemas: Vec<SchemaType> =
+    (0..128_i64).map(|i| SchemaType::array(SchemaType::object().required_field("id", s_ir(Some(i), Some(i))).field_with_default("tag", s_str(), cfg_val!(format!("t{i}"))).build()).build()).collect();
+  for round in 0..3 {
+    for (i, s) in schemas.iter().enumerate() {
+      let ok = cfg_val!([{ "id" => i as i64 }]);
+      let bad = cfg_val!([{ "id" => i as i64 + 1 }]);
+      assert!(s.validate(&ok).is_ok(), "round {round} schema {i}");
+      assert!(s.validate(&bad).is_err(), "round {round} schema {i}");
+      let res = s.resolve(&ok).unwrap();
+      assert_eq!(res.as_array().unwrap()[0].get("tag"), Some(&cfg_val!(format!("t{i}"))));
+    }
+  }
+
+  // 2. Subtle mutations on cached schemas (NaN bounds, exclusive bounds, default value, PropertyNames)
+  let nan_schema = SchemaType::array(SchemaType::number_range(Some(f64::NAN), None)).build();
+  assert_compiled_parity(&nan_schema, &[cfg_val!([1.0]), cfg_val!([])]);
+
+  let mut subtle = SchemaType::array(SchemaType::integer_range(Some(10), Some(20))).build();
+  assert!(subtle.validate(&cfg_val!([10])).is_ok());
+  if let SchemaType::Array { items, .. } = &mut subtle {
+    **items = SchemaType::integer_exclusive_range(Some(10), Some(20));
+  }
+  assert!(subtle.validate(&cfg_val!([10])).is_err());
+  assert!(subtle.validate(&cfg_val!([11])).is_ok());
+}

@@ -1,6 +1,6 @@
 use crate::format::check_format;
 use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaType, StringFormat};
-use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal, f64_as_exact_i64, hash_config_value, hash_seed, hash_str_with_seed, wymix};
+use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal, f64_as_exact_i64, hash_config_value, hash_seed, hash_str_with_seed};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, cmp::Ordering, collections::HashMap, fmt};
 const MAX_EVAL_STEPS: usize = 16_384;
@@ -68,9 +68,24 @@ fn err_idx<const SILENT: bool>(err: EvalErr, i: usize) -> EvalErr {
 fn limit_err(step: bool) -> String {
   if step { format!("schema evaluation step budget exceeded (limit: {MAX_EVAL_STEPS})") } else { format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})") }
 }
+#[cold]
+#[inline(never)]
+fn step_budget_err<const SILENT: bool>(steps: &mut usize) -> EvalErr {
+  *steps = 0;
+  err_plain::<SILENT>(|| limit_err(true))
+}
+#[inline(always)]
+fn consume_steps<const SILENT: bool>(steps: &mut usize, n: usize) -> Result<(), EvalErr> {
+  if *steps >= n {
+    *steps -= n;
+    Ok(())
+  } else {
+    Err(step_budget_err::<SILENT>(steps))
+  }
+}
 #[inline(always)]
 fn consume_step<const SILENT: bool>(steps: &mut usize) -> Result<(), EvalErr> {
-  (*steps > 0).then(|| *steps -= 1).ok_or_else(|| err_plain::<SILENT>(|| limit_err(true)))
+  consume_steps::<SILENT>(steps, 1)
 }
 fn push_idx<T>(v: &mut Vec<T>, x: T) -> u32 {
   (v.push(x), v.len() as u32 - 1).1
@@ -161,7 +176,8 @@ fn check_len<const SILENT: bool>(len: usize, min: usize, max: usize, noun: &str)
   if len < min || len > max { Err(err_plain::<SILENT>(|| if len < min { format!("fewer than {min} {noun}") } else { format!("more than {max} {noun}") })) } else { Ok(()) }
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn check_unique<const SILENT: bool>(arr: &[ConfigValue]) -> Result<(), EvalErr> {
+fn check_unique<const SILENT: bool>(arr: &[ConfigValue], steps: &mut usize) -> Result<(), EvalErr> {
+  consume_steps::<SILENT>(steps, arr.len())?;
   let dup = if arr.len() <= INDEX_THRESHOLD {
     (1..arr.len()).find(|&i| arr[..i].iter().any(|p| deep_equal(p, &arr[i])))
   } else {
@@ -543,6 +559,7 @@ impl CompiledSchema {
   }
   #[inline(never)]
   fn check_prop_name<const SILENT: bool>(&self, names_node: u32, key: &str, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
+    consume_step::<SILENT>(steps)?;
     if d >= MAX_SCHEMA_DEPTH {
       return Err(err_plain::<SILENT>(|| limit_err(false)));
     }
@@ -565,7 +582,7 @@ impl CompiledSchema {
       }
       _ => self.eval_val::<SILENT>(names_node, &ConfigValue::String(key.to_owned()), d, steps),
     };
-    res.map_err(|e| err_plain::<SILENT>(|| format!("invalid property name \"{key}\": {}", into_schema_error(e).message)))
+    res.map_err(|e| if *steps == 0 { e } else { err_plain::<SILENT>(|| format!("invalid property name \"{key}\": {}", into_schema_error(e).message)) })
   }
   #[cold]
   fn check_dep_req<const SILENT: bool>(&self, obj: &CompiledObject, fields: &[CompiledField], seen: &[u64], entries: &ConfigObject) -> Result<(), EvalErr> {
@@ -581,6 +598,7 @@ impl CompiledSchema {
   fn eval_object_fast<const SILENT: bool>(&self, obj: &CompiledObject, fields: &[CompiledField], bytes: &[u8], entries: &ConfigObject, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
     let slice = entries.as_slice();
     if slice.len() == fields.len() {
+      consume_steps::<SILENT>(steps, slice.len())?;
       for ((k, v), &cf) in slice.iter().zip(fields) {
         if !eq_span(bytes, cf.0, k.as_bytes()) {
           return self.eval_object_slow::<SILENT, ()>(obj, entries, d, steps);
@@ -599,6 +617,7 @@ impl CompiledSchema {
     let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.5 != NO_IDX).then(|| &self.obj_lookups[obj.5 as usize]));
     check_len::<SILENT>(entries.len(), if M::RESOLVE { 0 } else { obj.3 }, obj.4, "properties")?;
     (!(SILENT && obj.1 == NO_IDX && entries.len() > fields.len())).then_some(()).ok_or(None)?;
+    consume_steps::<SILENT>(steps, slice.len())?;
     let (mut s1, mut large) = ([0u64; 1], Vec::new());
     let seen = if mw == 1 { &mut s1[..] } else { (large.resize(mw, 0), &mut large[..]).1 };
     let (mut first_unknown, mut out, target_cap, mut cursor, child_depth) = (None::<&str>, None::<Vec<(String, ConfigValue)>>, entries.len().max(fields.len()), 0usize, d + 1);
@@ -626,6 +645,9 @@ impl CompiledSchema {
       let missing = (if M::RESOLVE { r & !dm } else { r }) & !s;
       (missing == 0).then_some(()).ok_or_else(|| err_plain::<SILENT>(|| format!("missing required field \"{}\"", self.str_at(fields[(wi << 6) + missing.trailing_zeros() as usize].0))))?;
       let mut rem = if M::RESOLVE { dm & !s } else { 0 };
+      if rem != 0 {
+        consume_steps::<SILENT>(steps, rem.count_ones() as usize)?;
+      }
       while rem != 0 {
         let (name_sp, node_id, def_idx) = fields[(wi << 6) + rem.trailing_zeros() as usize];
         let (cd, fname) = ((rem &= rem - 1, &self.defaults[def_idx as usize]).1, self.str_at(name_sp));
@@ -711,6 +733,7 @@ impl CompiledSchema {
   #[inline(never)]
   fn validate_array_items<const SILENT: bool>(&self, items: u32, arr: &[ConfigValue], d: usize, base: usize, steps: &mut usize) -> Result<(), EvalErr> {
     (arr.is_empty() || d + 1 < MAX_SCHEMA_DEPTH).then_some(()).ok_or_else(|| err_idx::<SILENT>(err_plain::<SILENT>(|| limit_err(false)), base))?;
+    consume_steps::<SILENT>(steps, arr.len())?;
     match self.nodes[items as usize] {
       CompiledNode::Integer32(lo, hi) if lo <= hi && all_ints_in_range(arr, i64::from(lo), i64::from(hi)) => Ok(()),
       CompiledNode::Integer(ix) if matches!(self.integers[ix as usize], (lo, hi, None) if lo <= hi && all_ints_in_range(arr, lo, hi)) => Ok(()),
@@ -826,16 +849,18 @@ impl CompiledSchema {
           if !M::RESOLVE {
             let plen = arr.len().min(ps.len());
             (plen == 0 || d + 1 < MAX_SCHEMA_DEPTH).then_some(()).ok_or_else(|| err_idx::<SILENT>(err_plain::<SILENT>(|| limit_err(false)), 0))?;
+            consume_steps::<SILENT>(steps, plen)?;
             ps[..plen].iter().zip(&arr[..plen]).enumerate().try_for_each(|(i, (&(n, _), it))| self.eval_val::<SILENT>(n, it, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i)))?;
             (rest != NO_IDX && arr.len() > ps.len()).then(|| self.validate_array_items::<SILENT>(rest, &arr[ps.len()..], d, ps.len(), steps)).transpose()?;
           } else {
+            consume_steps::<SILENT>(steps, arr.len())?;
             arr.iter().enumerate().try_for_each(|(i, item)| {
               ps.get(i).map(|&(n, _)| n).or((rest != NO_IDX).then_some(rest)).map_or(Ok(()), |n| {
                 self.eval_node::<SILENT, Option<ConfigValue>>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i)).map(|o| _ = o.map(|io| cow_vec(&mut out, arr, arr.len())[i] = io))
               })
             })?;
           }
-          unique.then(|| check_unique::<SILENT>(out.as_deref().unwrap_or(arr))).transpose()?;
+          unique.then(|| check_unique::<SILENT>(out.as_deref().unwrap_or(arr), steps)).transpose()?;
           Ok(M::from_opt(out.map(V::Array)))
         }
         (CompiledNode::Object(oid, _), V::Object(entries)) => {
@@ -875,6 +900,7 @@ impl CompiledSchema {
         }
         (CompiledNode::PropertyNames(in_n, names_n), v) => {
           if let V::Object(entries) = v {
+            consume_steps::<SILENT>(steps, entries.len())?;
             for (k, _) in entries.as_slice() {
               self.check_prop_name::<SILENT>(names_n, k, d + 1, steps)?;
             }
@@ -889,108 +915,55 @@ impl CompiledSchema {
     }
   }
 }
-fn hash_mix(h: &mut (u64, u64, usize), v: u64) {
-  h.0 = (h.0 ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
-  h.1 = h.1.wrapping_add(v).rotate_left(17) ^ h.0;
-}
-#[inline(always)]
-fn hash_bw(min: Option<usize>, max: Option<usize>) -> u64 {
-  (min.unwrap_or(0) as u64) ^ (max.unwrap_or(usize::MAX) as u64).rotate_left(31)
-}
-#[inline(always)]
-fn hash_leaf(schema: &SchemaType, seed: u64) -> Option<u64> {
-  let oi = |v: Option<i64>| v.map_or(0, |x| (x as u64) ^ 0x517c_c1b7_2722_0a95);
-  let of = |v: Option<f64>| v.map_or(0, |x| (if x.is_nan() { u64::MAX } else { x.to_bits() }) ^ 0x9e37_79b9_7f4a_7c15);
-  let m5 = |v: [u64; 5]| v[0].rotate_left(7) ^ v[1].rotate_left(19) ^ v[2].rotate_left(31) ^ v[3].rotate_left(43) ^ v[4].rotate_left(53);
-  Some(match schema {
-    SchemaType::Boolean => 1,
-    SchemaType::Number { min: a, max: b, integer: i, exclusive_min: c, exclusive_max: e, multiple_of: m } => 2 ^ (u64::from(*i) << 5) ^ m5([*a, *b, *c, *e, *m].map(of)),
-    SchemaType::Integer { min: a, max: b, exclusive_min: c, exclusive_max: e, multiple_of: m } => 3 ^ m5([*a, *b, *c, *e, *m].map(oi)),
-    SchemaType::String { min_len, max_len, one_of: None, format } => 4 ^ hash_bw(*min_len, *max_len) ^ (format.map_or(0, |f| (f as u64) + 1) << 56),
-    SchemaType::String { min_len: None, max_len: None, one_of: Some(vs), format: None } if vs.len() == 1 => 0x4004 ^ hash_str_with_seed(&vs[0], seed),
-    SchemaType::Const(v) => 13 ^ hash_config_value(v),
-    SchemaType::Ref(name) => 16 ^ hash_str_with_seed(name, seed),
-    _ => return None,
-  })
-}
-fn hash_schema(h: &mut (u64, u64, usize), schema: &SchemaType, d: usize, seed: u64) {
-  if d >= MAX_SCHEMA_DEPTH || h.2 == 0 {
-    return hash_mix(h, if d >= MAX_SCHEMA_DEPTH { 0xDEAD_0001 } else { 0xDEAD_0002 });
-  }
-  h.2 -= 1;
-  if let Some(w) = hash_leaf(schema, seed) {
-    return hash_mix(h, w);
-  }
-  let extra = |h: &mut _, t: u64, s: Option<&SchemaType>| (hash_mix(h, t), _ = s.map(|s| hash_schema(h, s, d + 1, seed))).1;
-  let opt_s = |h: &mut _, base: u64, o: Option<Option<&SchemaType>>| extra(h, base + o.map_or(2, |s| if s.is_some() { 3 } else { 1 }), o.flatten());
-  match schema {
-    SchemaType::String { min_len, max_len, one_of, format } => {
-      hash_mix(h, 4 ^ hash_bw(*min_len, *max_len) ^ (format.map_or(0, |f| (f as u64) + 1) << 56) ^ one_of.as_ref().map_or(0, |v| ((v.len() as u64) << 16) | (1u64 << 63)));
-      one_of.iter().flatten().for_each(|v| hash_mix(h, hash_str_with_seed(v, seed)));
-    }
-    SchemaType::Array { items, max_items, min_items, unique_items } => extra(h, 5 ^ (u64::from(*unique_items) << 8) ^ hash_bw(*min_items, *max_items), Some(items)),
-    SchemaType::Object { fields, additional, min_properties, max_properties, dependent_required } => {
-      hash_mix(h, 6 ^ ((fields.len() as u64) << 16) ^ hash_bw(*min_properties, *max_properties));
-      for (k, f) in fields {
-        let w = hash_str_with_seed(k, seed) ^ (u64::from(f.required) << 61) ^ f.default.as_ref().map_or(0, |def| hash_config_value(def).rotate_left(11) ^ (1u64 << 62));
-        match (d + 1 < MAX_SCHEMA_DEPTH && h.2 > 0).then(|| hash_leaf(&f.schema, seed)).flatten() {
-          Some(lw) => (h.2 -= 1, hash_mix(h, w ^ lw.rotate_left(23))).1,
-          None => (hash_mix(h, w), hash_schema(h, &f.schema, d + 1, seed)).1,
-        }
-      }
-      opt_s(h, 0xA0, additional.as_opt());
-      dependent_required.iter().for_each(|(k, r)| (hash_mix(h, 0xD1 ^ hash_str_with_seed(k, seed) ^ ((r.len() as u64) << 32)), r.iter().for_each(|x| hash_mix(h, hash_str_with_seed(x, seed)))).1);
-    }
-    SchemaType::Union { variants } | SchemaType::OneOf { variants } | SchemaType::AllOf { variants } => {
-      hash_mix(h, (if matches!(schema, SchemaType::Union { .. }) { 7 } else { 8 + u64::from(matches!(schema, SchemaType::AllOf { .. })) }) ^ ((variants.len() as u64) << 16));
-      variants.iter().for_each(|v| hash_schema(h, v, d + 1, seed));
-    }
-    SchemaType::Optional { inner } => extra(h, 10, Some(inner)),
-    SchemaType::Map { values, min_properties, max_properties } => extra(h, 11 ^ hash_bw(*min_properties, *max_properties), Some(values)),
-    SchemaType::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
-      hash_mix(h, 12 ^ (u64::from(*unique_items) << 8) ^ ((prefix_items.len() as u64) << 16) ^ hash_bw(*min_items, *max_items));
-      (prefix_items.iter().for_each(|p| hash_schema(h, p, d + 1, seed)), opt_s(h, 0xB0, rest.as_opt())).1
-    }
-    SchemaType::Enum(vals) => (hash_mix(h, 14 ^ ((vals.len() as u64) << 16)), vals.iter().for_each(|v| hash_mix(h, hash_config_value(v)))).1,
-    SchemaType::Conditional { if_schema, then_schema, else_schema } => {
-      hash_mix(h, 15 ^ (u64::from(then_schema.is_some()) << 8) ^ (u64::from(else_schema.is_some()) << 9));
-      std::iter::once(if_schema.as_ref()).chain(then_schema.as_deref()).chain(else_schema.as_deref()).for_each(|s| hash_schema(h, s, d + 1, seed));
-    }
-    SchemaType::Defs { defs, root } => {
-      hash_mix(h, 17 ^ ((defs.len() as u64) << 16));
-      (defs.iter().for_each(|(k, v)| extra(h, hash_str_with_seed(k, seed), Some(v))), hash_schema(h, root, d + 1, seed)).1
-    }
-    SchemaType::PropertyNames { inner, names } => {
-      hash_mix(h, 18);
-      hash_schema(h, inner, d + 1, seed);
-      hash_schema(h, names, d + 1, seed);
-    }
-    _ => {}
-  }
-}
-type CompiledCacheEntry = (usize, (u64, u64), CompiledSchema);
-thread_local! { static COMPILED_CACHE: RefCell<([Option<CompiledCacheEntry>; 8], usize)> = const { RefCell::new(([const { None }; 8], 0)) }; }
+const CACHE_SLOTS: usize = 64;
+type CompiledCacheEntry = (SchemaType, CompiledSchema);
+thread_local! { static COMPILED_CACHE: RefCell<[Option<CompiledCacheEntry>; CACHE_SLOTS]> = const { RefCell::new([const { None }; CACHE_SLOTS]) }; }
 fn with_compiled<T>(schema: &SchemaType, run: impl Fn(&CompiledSchema) -> T) -> T {
   let ptr = (schema as *const SchemaType) as usize;
+  let slot = ((ptr >> 3).wrapping_mul(0x9e37_79b9) >> 26) & (CACHE_SLOTS - 1);
   if let Ok(Some(res)) = COMPILED_CACHE.try_with(|cell| {
-    let ((slots, next), seed) = (&mut *cell.try_borrow_mut().ok()?, hash_seed());
-    let mut h = (seed ^ 0x9e37_79b9_7f4a_7c15, seed.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x94d0_49bb_1331_11eb, MAX_SCHEMA_NODES * 2);
-    hash_schema(&mut h, schema, 0, seed);
-    let fp = (wymix(h.0, h.1), wymix(h.1 ^ 0xa076_1d64_78bd_642f, h.0));
-    let slot =
-      slots.iter().position(|s| matches!(s, Some(e) if e.0 == ptr || e.1 == fp)).or_else(|| slots.iter().position(Option::is_none)).unwrap_or_else(|| (*next = (*next + 1) & 7, (*next + 7) & 7).1);
-    _ = (!slots[slot].as_ref().is_some_and(|e| e.1 == fp)).then(|| slots[slot] = Some((ptr, fp, CompiledSchema::compile_from(schema))));
-    (slots.swap(0, slot), Some(run(&slots[0].as_ref()?.2))).1
+    let slots = &mut *cell.try_borrow_mut().ok()?;
+    let entry = &mut slots[slot];
+    if !entry.as_ref().is_some_and(|e| e.0 == *schema) {
+      if !schema_within(schema, 0, &mut { MAX_SCHEMA_NODES }) {
+        return None;
+      }
+      *entry = Some((schema.clone(), CompiledSchema::compile_from(schema)));
+    }
+    Some(run(&entry.as_ref()?.1))
   }) {
     return res;
   }
   run(&CompiledSchema::compile_from(schema))
 }
 #[inline(always)]
+fn is_leaf_schema(s: &SchemaType) -> bool {
+  matches!(s, SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::String { .. } | SchemaType::Const(_) | SchemaType::Enum(_) | SchemaType::Ref(_))
+}
+fn schema_within(schema: &SchemaType, d: usize, budget: &mut usize) -> bool {
+  if d >= MAX_SCHEMA_DEPTH || *budget == 0 {
+    return false;
+  }
+  *budget -= 1;
+  let opt = |o: Option<Option<&SchemaType>>, b: &mut usize| o.flatten().is_none_or(|s| schema_within(s, d + 1, b));
+  match schema {
+    SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::String { .. } | SchemaType::Const(_) | SchemaType::Enum(_) | SchemaType::Ref(_) => true,
+    SchemaType::Array { items: s, .. } | SchemaType::Optional { inner: s } | SchemaType::Map { values: s, .. } => schema_within(s, d + 1, budget),
+    SchemaType::Object { fields, additional, .. } => fields.len() <= *budget && fields.values().all(|f| schema_within(&f.schema, d + 1, budget)) && opt(additional.as_opt(), budget),
+    SchemaType::Union { variants } | SchemaType::OneOf { variants } | SchemaType::AllOf { variants } => variants.len() <= *budget && variants.iter().all(|v| schema_within(v, d + 1, budget)),
+    SchemaType::Tuple { prefix_items, rest, .. } => prefix_items.len() <= *budget && prefix_items.iter().all(|p| schema_within(p, d + 1, budget)) && opt(rest.as_opt(), budget),
+    SchemaType::Conditional { if_schema, then_schema, else_schema } => {
+      schema_within(if_schema, d + 1, budget) && then_schema.as_deref().is_none_or(|s| schema_within(s, d + 1, budget)) && else_schema.as_deref().is_none_or(|s| schema_within(s, d + 1, budget))
+    }
+    SchemaType::Defs { defs, root } => defs.len() <= *budget && defs.values().all(|s| schema_within(s, d + 1, budget)) && schema_within(root, d + 1, budget),
+    SchemaType::PropertyNames { inner, names } => schema_within(inner, d + 1, budget) && schema_within(names, d + 1, budget),
+  }
+}
+#[inline(always)]
 fn fast_leaf(schema: &SchemaType, val: &ConfigValue) -> Option<bool> {
   use ConfigValue as V;
   Some(match (schema, val) {
-    (SchemaType::Boolean, V::Bool(_)) | (SchemaType::Optional { .. }, V::Null) => true,
+    (SchemaType::Boolean, V::Bool(_)) => true,
     (SchemaType::Integer { min, max, exclusive_min: None, exclusive_max: None, multiple_of: None }, V::Int(i)) => min.is_none_or(|m| *i >= m) && max.is_none_or(|m| *i <= m),
     (SchemaType::Number { min, max, integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None }, V::Float(f)) => {
       f.is_finite() && min.is_none_or(|m| *f >= m) && max.is_none_or(|m| *f <= m)
@@ -1009,21 +982,38 @@ fn fast_eval<const RESOLVE: bool>(schema: &SchemaType, val: &ConfigValue, d: usi
     return ok.then_some(None);
   }
   match (schema, val) {
+    (SchemaType::Optional { inner }, V::Null) => schema_within(inner, d + 1, budget).then_some(None),
     (SchemaType::Optional { inner }, v) => fast_eval::<RESOLVE>(inner, v, d + 1, budget),
     (SchemaType::Array { items: it, max_items: mx, min_items: mn, unique_items: false }, V::Array(arr)) if arr.len() >= mn.unwrap_or(0) && arr.len() <= mx.unwrap_or(usize::MAX) && arr.len() <= 16 => {
-      arr.iter().all(|x| matches!(fast_eval::<RESOLVE>(it, x, d + 1, budget), Some(None))).then_some(None)
+      (if arr.is_empty() { schema_within(it, d + 1, budget) } else { arr.iter().all(|x| matches!(fast_eval::<RESOLVE>(it, x, d + 1, budget), Some(None))) }).then_some(None)
     }
     (SchemaType::Map { values, min_properties: None, max_properties: None }, V::Object(entries)) if entries.len() <= 16 => {
-      entries.iter().all(|(_, v)| matches!(fast_eval::<RESOLVE>(values, v, d + 1, budget), Some(None))).then_some(None)
+      (if entries.is_empty() { schema_within(values, d + 1, budget) } else { entries.iter().all(|(_, v)| matches!(fast_eval::<RESOLVE>(values, v, d + 1, budget), Some(None))) }).then_some(None)
     }
-    (SchemaType::Union { variants }, V::Object(entries)) if (2..=64).contains(&variants.len()) && d + 2 < MAX_SCHEMA_DEPTH => {
+    (SchemaType::Union { variants }, V::Object(entries)) if (2..=64).contains(&variants.len()) && variants.len() <= *budget && d + 2 < MAX_SCHEMA_DEPTH => {
       let SchemaType::Object { fields: first, .. } = &variants[0] else { return None };
       let k = first.iter().find_map(|(k, f)| tag_of(f).is_some().then_some(k.as_str()))?;
       let tv = entries.get(k)?.as_str()?;
-      variants.iter().find_map(|var| match var {
-        SchemaType::Object { fields, .. } => fields.get(k).and_then(tag_of).map_or(Some(None), |tag| (tag == tv).then(|| fast_eval::<RESOLVE>(var, val, d + 1, budget))),
-        _ => Some(None),
-      })?
+      let mut matched = None;
+      for var in variants {
+        let SchemaType::Object { fields, additional: ObjectAdditional::Closed, .. } = var else { return None };
+        (fields.len() < *budget).then_some(())?;
+        let (mut tag, mut all_leaf) = (None, true);
+        for (fk, f) in fields {
+          if fk == k {
+            tag = tag_of(f);
+          }
+          all_leaf &= is_leaf_schema(&f.schema);
+        }
+        if matched.is_none() && tag? == tv {
+          matched = Some(fast_eval::<RESOLVE>(var, val, d + 1, budget)?);
+        } else if all_leaf {
+          *budget -= 1 + fields.len();
+        } else if !schema_within(var, d + 1, budget) {
+          return None;
+        }
+      }
+      matched
     }
     (SchemaType::Object { fields, additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: dr }, V::Object(entries))
       if dr.is_empty() && entries.len() <= fields.len() && fields.len() <= *budget && (fields.is_empty() || d + 1 < MAX_SCHEMA_DEPTH) =>
@@ -1044,15 +1034,18 @@ fn fast_eval<const RESOLVE: bool>(schema: &SchemaType, val: &ConfigValue, d: usi
           return Some(None);
         }
       }
-      let mut eval_f = |s: &SchemaType, v: &ConfigValue| fast_leaf(s, v).map_or_else(|| (*budget += 1, fast_eval::<RESOLVE>(s, v, d + 1, budget)).1, |ok| ok.then_some(None));
+      let eval_f = |s: &SchemaType, v: &ConfigValue, b: &mut usize| fast_leaf(s, v).map_or_else(|| (*b += 1, fast_eval::<RESOLVE>(s, v, d + 1, b)).1, |ok| ok.then_some(None));
       for (k, f) in fields {
         if let Some(pos) = if slice.get(cursor).is_some_and(|(ek, _)| ek == k) { (cursor += 1, Some(cursor - 1)).1 } else { entries.pos(k, None) } {
           matched += 1;
-          _ = eval_f(&f.schema, &slice[pos].1)?.map(|u| cow_vec(&mut out, slice, fields.len())[pos].1 = u);
+          _ = eval_f(&f.schema, &slice[pos].1, budget)?.map(|u| cow_vec(&mut out, slice, fields.len())[pos].1 = u);
         } else if let Some(def) = f.default.as_ref().filter(|_| RESOLVE) {
-          cow_vec(&mut out, slice, fields.len()).push((k.clone(), eval_f(&f.schema, def)?.unwrap_or_else(|| def.clone())));
+          cow_vec(&mut out, slice, fields.len()).push((k.clone(), eval_f(&f.schema, def, budget)?.unwrap_or_else(|| def.clone())));
+        } else if !f.required {
+          *budget += 1;
+          schema_within(&f.schema, d + 1, budget).then_some(())?;
         } else {
-          (!f.required).then_some(())?;
+          return None;
         }
       }
       (matched == slice.len()).then(|| out.map(|e| V::Object(ConfigObject::from_deduped(e, None))))
@@ -1063,7 +1056,8 @@ fn fast_eval<const RESOLVE: bool>(schema: &SchemaType, val: &ConfigValue, d: usi
 impl SchemaType {
   fn fast_ok<const R: bool>(&self, v: &ConfigValue) -> Option<Option<ConfigValue>> {
     match (self, v) {
-      (Self::Object { .. } | Self::Union { .. }, _) => fast_eval::<R>(self, v, 0, &mut 64),
+      (Self::Object { .. }, _) => fast_eval::<R>(self, v, 0, &mut 64),
+      (Self::Union { .. }, _) => fast_eval::<R>(self, v, 0, &mut 256),
       (Self::String { min_len: None, max_len: None, one_of: Some(vs), format: None }, ConfigValue::String(s)) if vs.len() <= 64 && vs.iter().any(|x| x == s) => Some(None),
       _ => None,
     }
