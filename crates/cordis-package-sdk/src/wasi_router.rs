@@ -99,6 +99,7 @@ impl<'p> MatchValues<'p> {
   fn spill_push(&mut self, val: Cow<'p, str>) {
     if self.heap.is_empty() {
       self.heap.extend(self.inline[..self.len].iter().map(|&s| Cow::Borrowed(s)));
+      self.len = 0;
     }
     self.heap.push(val);
   }
@@ -349,16 +350,16 @@ impl<H> TrieNode<H> {
     }
   }
   #[inline(always)]
-  fn match_leaf<'a>(&'a self, ctx: &mut MatchCtx<'a, '_, '_, H>) -> Option<(&'a RouteEntry<H>, bool)> {
-    let exact = self.exact_handlers.iter().find(|(m, _)| m == ctx.method).map(|(_, e)| (e, false));
-    let head = || (*ctx.method == Method::Head).then(|| self.exact_handlers.iter().find(|(m, _)| *m == Method::Get).map(|(_, e)| (e, true))).flatten();
-    exact.or_else(head).or_else(|| self.any_handler.as_ref().map(|e| (e, false))).or_else(|| {
+  fn match_leaf<'a>(&'a self, ctx: &mut MatchCtx<'a, '_, '_, H>) -> Option<&'a RouteEntry<H>> {
+    let exact = self.exact_handlers.iter().find(|(m, _)| m == ctx.method).map(|(_, e)| e);
+    let head = || (*ctx.method == Method::Head).then(|| self.exact_handlers.iter().find(|(m, _)| *m == Method::Get).map(|(_, e)| e)).flatten();
+    exact.or_else(head).or(self.any_handler.as_ref()).or_else(|| {
       self.exact_handlers.iter().for_each(|(m, _)| ctx.allowed.add(m));
       None
     })
   }
   #[inline(always)]
-  fn match_wildcard_leaf<'a, 'p>(&'a self, tail: Cow<'p, str>, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<(&'a RouteEntry<H>, bool)> {
+  fn match_wildcard_leaf<'a, 'p>(&'a self, tail: Cow<'p, str>, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<&'a RouteEntry<H>> {
     if let Some(hit) = self.match_leaf(ctx) {
       ctx.values.push(tail);
       return Some(hit);
@@ -372,7 +373,7 @@ impl<H> TrieNode<H> {
     None
   }
   #[inline(always)]
-  fn probe_children<'a, 'p>(&'a self, seg: &'p str, next_tail: &'p str, full_rem: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<(&'a RouteEntry<H>, bool)> {
+  fn probe_children<'a, 'p>(&'a self, seg: &'p str, next_tail: &'p str, full_rem: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<&'a RouteEntry<H>> {
     let mark = ctx.values.len();
     if let Some(hit) = self.find_static(seg).and_then(|c| c.resolve(next_tail, ctx)) {
       return Some(hit);
@@ -392,7 +393,7 @@ impl<H> TrieNode<H> {
     None
   }
   #[cold]
-  fn resolve_wildcard_nested<'a, 'p>(&'a self, rem: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<(&'a RouteEntry<H>, bool)> {
+  fn resolve_wildcard_nested<'a, 'p>(&'a self, rem: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<&'a RouteEntry<H>> {
     let (mark, mut scan) = (ctx.values.len(), rem);
     while let Some((seg, next_tail)) = split_seg(scan) {
       let consumed = rem.len() - scan.len();
@@ -406,7 +407,7 @@ impl<H> TrieNode<H> {
     self.match_wildcard_leaf(normalize_wildcard(rem), ctx)
   }
   #[inline]
-  fn resolve<'a, 'p>(&'a self, mut rem: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<(&'a RouteEntry<H>, bool)> {
+  fn resolve<'a, 'p>(&'a self, mut rem: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<&'a RouteEntry<H>> {
     let mut node = self;
     loop {
       rem = rem.trim_start_matches('/');
@@ -468,9 +469,10 @@ macro_rules! define_router {
    arc_stateful_mw($asmw:ident) => $arc_stateful_expr:expr;
    handle($self:ident, $req:ident: $req_ty:ty $(, $w:ident: $w_ty:ty)?) {
      $(init => $init:stmt;)?
-     found($e:ident, $p:ident, $strip:ident) => $found:expr,
+     found($e:ident, $p:ident) => $found:expr,
      fallback($fb:ident, $fb_p:ident) => $fb_expr:expr,
-     err($r:ident) => $err:expr
+     err($r:ident) => $err:expr,
+     finish($out:pat_param) => $finish:expr
    }) => {
     pub struct $name<S = ()> {
       root: TrieNode<$handler_ty<S>>,
@@ -601,7 +603,7 @@ macro_rules! define_router {
       pub fn handle(&$self, $req: $req_ty $(, $w: $w_ty)?) -> $h_ret {
         $($init)?
         let mut ctx = MatchCtx { method: &$req.method, values: MatchValues::default(), allowed: AllowedMethods::default(), fallback: None };
-        if let Some(($e, $strip)) = $self.root.resolve($req.path(), &mut ctx) {
+        let $out = if let Some($e) = $self.root.resolve($req.path(), &mut ctx) {
           let $p = build_route_params(&$e.param_names, ctx.values);
           $found
         } else if ctx.allowed.mask != 0 || !ctx.allowed.custom.is_empty() {
@@ -613,7 +615,8 @@ macro_rules! define_router {
         } else {
           let $r = Response::not_found("Not Found");
           $err
-        }
+        };
+        $finish
       }
     }
   };
@@ -635,9 +638,17 @@ define_router!(
   arc_mw(mw) => Arc::new(move |req, params, state: &S, next: StatefulRouteNext<'_, S>| mw(req, params, &|r, p| next(r, p, state)).into_response());
   arc_stateful_mw(mw) => Arc::new(move |req, params, state: &S, next: StatefulRouteNext<'_, S>| mw(req, params, state, next).into_response());
   handle(self, request: Request) {
-    found(e, params, strip) => self.run_mw(request, params, |req, p, s| { let mut resp = (e.handler)(req, p, s); if strip { resp.body.clear(); resp.trailers = None; } resp }),
+    init => let is_head = request.method == Method::Head;
+    found(e, params) => self.run_mw(request, params, |req, p, s| (e.handler)(req, p, s)),
     fallback(fb, params) => self.run_mw(request, params, fb),
-    err(resp) => self.run_mw(request, RouteParams::default(), |_, _, _| resp.clone())
+    err(resp) => self.run_mw(request, RouteParams::default(), |_, _, _| resp.clone()),
+    finish(mut resp) => {
+      if is_head {
+        resp.body.clear();
+        resp.trailers = None;
+      }
+      resp
+    }
   }
 );
 define_router!(
@@ -648,9 +659,10 @@ define_router!(
   arc_stateful_mw(mw) => Arc::new(mw);
   handle(self, request: StreamingRequest, writer: ResponseWriter) {
     init => let writer = if request.method == Method::Head { writer.suppress_body() } else { writer };
-    found(e, params, _strip) => self.run_mw(request, params, writer, |r, p, w, s| (e.handler)(r, p, w, s)),
+    found(e, params) => self.run_mw(request, params, writer, |r, p, w, s| (e.handler)(r, p, w, s)),
     fallback(fb, params) => self.run_mw(request, params, writer, fb),
-    err(resp) => self.run_mw(request, RouteParams::default(), writer, |_, _, w, _| w.send(resp.clone()))
+    err(resp) => self.run_mw(request, RouteParams::default(), writer, |_, _, w, _| w.send(resp.clone())),
+    finish(res) => res
   }
 );
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]

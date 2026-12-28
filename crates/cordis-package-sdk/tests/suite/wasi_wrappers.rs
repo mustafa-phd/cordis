@@ -1333,3 +1333,152 @@ fn wasi_http_router_large_static_route_table_and_precedence() {
     assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, format!("extra:{i}").as_str()));
   }
 }
+
+#[test]
+fn wasi_http_router_backtracking_after_heap_spill_and_owned_wildcard() {
+  use cordis_package_sdk::wasi_http::{Router, StreamingRouter};
+
+  // 1. 5+ parameter spill followed by truncate(0) and truncate(mark > 0) backtracking
+  let mut router = Router::new();
+  router
+    .get("/:a/:b/:c/:d/:e/only", |_, p| {
+      Response::text(format!("five:{},{},{},{},{}", p.get("a").unwrap_or(""), p.get("b").unwrap_or(""), p.get("c").unwrap_or(""), p.get("d").unwrap_or(""), p.get("e").unwrap_or("")))
+    })
+    .get("/*rest", |_, p| Response::text(format!("wild:{}", p.get("rest").unwrap_or("<none>"))))
+    .get("/scoped/:p1/:p2/:p3/:p4/:p5/only", |_, p| Response::text(format!("scoped5:{}", p.get("p5").unwrap_or(""))))
+    .get("/scoped/:p1/*tail", |_, p| Response::text(format!("scoped-wild:{}|{}", p.get("p1").unwrap_or("<none>"), p.get("tail").unwrap_or("<none>"))));
+
+  for (path, expected) in [
+    ("/1/2/3/4/5/only", "five:1,2,3,4,5"),
+    ("/1/2/3/4/5/other", "wild:1/2/3/4/5/other"),
+    ("/a/b/c/d/e/f/g", "wild:a/b/c/d/e/f/g"),
+    ("/scoped/s1/s2/s3/s4/s5/only", "scoped5:s5"),
+    ("/scoped/s1/s2/s3/s4/s5/other", "scoped-wild:s1|s2/s3/s4/s5/other"),
+  ] {
+    let resp = router.handle(Request::get(path));
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, expected), "path {path}");
+  }
+
+  // 2. Cow::Owned wildcard normalization ("//") backtracking at mark == 0 and mark > 0
+  let mut owned_sub = Router::new();
+  owned_sub.get("/only", |_, p| Response::text(format!("only:{}", p.get("w").unwrap_or("<none>")))).get("/", |_, p| Response::text(format!("leaf:{}", p.get("w").unwrap_or("<none>"))));
+
+  let mut scoped_owned_sub = Router::new();
+  scoped_owned_sub
+    .get("/only", |_, p| Response::text(format!("sonly:{}|{}", p.get("p1").unwrap_or("<none>"), p.get("w").unwrap_or("<none>"))))
+    .get("/", |_, p| Response::text(format!("sleaf:{}|{}", p.get("p1").unwrap_or("<none>"), p.get("w").unwrap_or("<none>"))));
+
+  let mut owned_router = Router::new();
+  owned_router.nest("/w/*w", owned_sub).nest("/p/:p1/*w", scoped_owned_sub);
+
+  for (path, expected) in [("/w/a//b/c/only", "only:a/b/c"), ("/w/a//b/c/other", "leaf:a/b/c/other"), ("/p/x1/a//b/c/only", "sonly:x1|a/b/c"), ("/p/x1/a//b/c/other", "sleaf:x1|a/b/c/other")] {
+    let resp = owned_router.handle(Request::get(path));
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, expected), "path {path}");
+  }
+
+  // 3. Same 5+ parameter and Cow::Owned wildcard backtracking on StreamingRouter
+  let mut s_owned_sub = StreamingRouter::new();
+  s_owned_sub
+    .get("/only", |_, p, w| w.send(Response::text(format!("sonly:{}", p.get("w").unwrap_or("<none>")))))
+    .get("/", |_, p, w| w.send(Response::text(format!("sleaf:{}", p.get("w").unwrap_or("<none>")))));
+
+  let mut srouter = StreamingRouter::new();
+  srouter
+    .get("/:a/:b/:c/:d/:e/only", |_, p, w| w.send(Response::text(format!("sfive:{}", p.get("e").unwrap_or("")))))
+    .get("/*rest", |_, p, w| w.send(Response::text(format!("swild:{}", p.get("rest").unwrap_or("<none>")))))
+    .nest("/sw/*w", s_owned_sub);
+
+  for (path, expected) in [("/1/2/3/4/5/other", "swild:1/2/3/4/5/other"), ("/sw/a//b/c/other", "sleaf:a/b/c/other")] {
+    let resp = srouter.handle_buffered(Request::get(path)).expect("streaming backtrack");
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, expected), "path {path}");
+  }
+}
+
+#[test]
+fn wasi_http_router_head_suppresses_body_and_trailers_across_all_response_kinds() {
+  use cordis_package_sdk::wasi_http::{HttpHeaders, Router};
+
+  fn mk_trailers(k: &str, v: &str) -> HttpHeaders {
+    let mut t = HttpHeaders::new();
+    t.append(k, v);
+    t
+  }
+
+  let mut router = Router::new();
+  router
+    .middleware(|req, p, next| {
+      if req.header_value("x-deny").is_some() {
+        return Response::forbidden("denied-body").header("x-mw", "blocked").with_trailers(mk_trailers("x-mw-trailer", "1"));
+      }
+      let mut resp = next(req, p).header("x-mw", "pass");
+      if resp.header_value("x-mw-append").is_some() {
+        resp.body.extend_from_slice(b"-mw-extra");
+        resp.trailers = Some(mk_trailers("x-mw-post-trailer", "2"));
+      }
+      resp
+    })
+    .head("/explicit-head", |_, _| Response::text("explicit-head-body").header("etag", "\"explicit\"").with_trailers(mk_trailers("x-digest", "drop")))
+    .get("/get-fallback", |_, _| Response::text("get-body").header("etag", "\"get\"").header("x-mw-append", "1").with_trailers(mk_trailers("x-digest", "sha256:get")))
+    .any("/any-route", |req, _| Response::text(format!("any:{}", req.method())).header("etag", "\"any\"").with_trailers(mk_trailers("x-digest", "sha256:any")))
+    .post("/post-only", |_, _| Response::created("created"))
+    .fallback(|req, _| Response::not_found(format!("fb:{}", req.path())).header("x-fallback", "1").with_trailers(mk_trailers("x-fb-trailer", "drop")));
+
+  // Non-HEAD sanity checks preserve bodies and trailers
+  let get_fb = router.handle(Request::get("/get-fallback"));
+  assert_eq!((get_fb.status_code(), get_fb.body_text().unwrap()), (200, "get-body-mw-extra"));
+  assert_eq!(get_fb.trailers().and_then(|t| t.get("x-mw-post-trailer")), Some("2"));
+  let get_any = router.handle(Request::get("/any-route"));
+  assert_eq!((get_any.status_code(), get_any.body_text().unwrap(), get_any.trailers().and_then(|t| t.get("x-digest"))), (200, "any:GET", Some("sha256:any")));
+  let get_missing = router.handle(Request::get("/missing"));
+  assert_eq!((get_missing.status_code(), get_missing.body_text().unwrap(), get_missing.trailers().and_then(|t| t.get("x-fb-trailer"))), (404, "fb:/missing", Some("drop")));
+
+  // Every HEAD response kind strips body and trailers while preserving status and headers
+  for (req, status, hdr_k, hdr_v) in [
+    (Request::head("/explicit-head"), 200u16, "etag", "\"explicit\""),
+    (Request::head("/get-fallback"), 200, "etag", "\"get\""),
+    (Request::head("/any-route"), 200, "etag", "\"any\""),
+    (Request::head("/missing"), 404, "x-fallback", "1"),
+    (Request::head("/post-only"), 405, "allow", "POST"),
+    (Request::head("/get-fallback").header("x-deny", "1"), 403, "x-mw", "blocked"),
+  ] {
+    let resp = router.handle(req);
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (status, ""), "status {status}");
+    assert!(resp.trailers().is_none(), "status {status} must strip trailers");
+    assert_eq!(resp.header_value(hdr_k), Some(hdr_v), "header {hdr_k}");
+  }
+
+  // Default 404 without custom fallback also strips body on HEAD while keeping GET body
+  let bare = Router::new();
+  assert_eq!((bare.handle(Request::get("/nope")).status_code(), bare.handle(Request::get("/nope")).body_text().unwrap()), (404, "Not Found"));
+  let bare_head = bare.handle(Request::head("/nope"));
+  assert_eq!((bare_head.status_code(), bare_head.body_text().unwrap(), bare_head.header_value("content-type")), (404, "", Some(TEXT_CONTENT_TYPE)));
+  assert!(bare_head.trailers().is_none());
+}
+
+#[test]
+fn wasi_http_error_to_response_sanitizes_internal_details() {
+  use cordis_package_sdk::GuestError;
+
+  for (err, forbidden) in [
+    (HttpError::InvalidHeader("secret-header-token".into()), "secret-header-token"),
+    (HttpError::InvalidStatus(999), "999"),
+    (HttpError::Transport("secret-backend:5432".into()), "secret-backend"),
+    (HttpError::Unsupported("secret-unsupported-detail"), "secret-unsupported"),
+    (HttpError::Utf8("secret-utf8-offset".into()), "secret-utf8"),
+    (HttpError::Codec(GuestError::TrailingBytes { remaining: 17 }), "17"),
+    (HttpError::Other("secret-internal-stack".into()), "secret-internal"),
+  ] {
+    let resp = err.to_response();
+    let body = resp.body_text().unwrap();
+    assert_eq!((resp.status_code(), body), (500, "internal HTTP request error"));
+    assert!(!body.contains(forbidden), "response leaked {forbidden:?}");
+  }
+
+  let req_limit = HttpError::RequestBodyTooLarge { size: 9999, limit: 64 }.to_response();
+  assert_eq!((req_limit.status_code(), req_limit.body_text().unwrap()), (413, "HTTP request body exceeds limit of 64 bytes"));
+  assert!(!req_limit.body_text().unwrap().contains("9999"));
+
+  let resp_limit = HttpError::BodyTooLarge { size: 8888, limit: 128 }.to_response();
+  assert_eq!((resp_limit.status_code(), resp_limit.body_text().unwrap()), (502, "upstream HTTP response body exceeds limit of 128 bytes"));
+  assert!(!resp_limit.body_text().unwrap().contains("8888"));
+}
