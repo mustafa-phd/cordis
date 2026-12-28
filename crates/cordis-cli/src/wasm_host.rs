@@ -1,6 +1,6 @@
 #[cfg(feature = "template")]
 use crate::env::validate_rel_path;
-use crate::{MAX_EVAL_DEPTH, MAX_MANIFEST_FILE_BYTES, ensure, include::merge_component_inject};
+use crate::{MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_MANIFEST_FILE_BYTES, MAX_MANIFEST_YAML_EXPANDED_BYTES, ensure, include::merge_component_inject};
 use cordis_core::{Component as CoreComponent, CoreError, Inject, lock::lock};
 use cordis_fs::{ConfineError, FsIntercept, FsPermissionSet, PathInput, canonicalize_confined, has_traversal_or_abs, parent_dir_or_dot, resolve_path};
 use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
@@ -487,7 +487,8 @@ pub fn load_wasm_manifest_file(path: &Path) -> Result<WasmPluginManifest, String
     #[cfg(feature = "json")]
     serde_json::from_slice(&b).map_err(|e| bad("JSON ", &e))?
   } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml")) {
-    let doc = crate::yaml::parse_yaml(std::str::from_utf8(&b).map_err(|e| format!("invalid UTF-8 in YAML manifest {}: {e}", path.display()))?);
+    let doc =
+      crate::yaml::parse_yaml_with_limits(std::str::from_utf8(&b).map_err(|e| format!("invalid UTF-8 in YAML manifest {}: {e}", path.display()))?, MAX_EVAL_NODES, MAX_MANIFEST_YAML_EXPANDED_BYTES);
     ensure(doc.errors.is_empty(), || bad("YAML ", &doc.errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))?;
     crate::config::deserialize_config_value(&doc.value, false, false).map_err(|e| bad("YAML ", &e))?
   } else {

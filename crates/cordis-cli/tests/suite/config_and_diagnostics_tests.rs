@@ -10,11 +10,12 @@ use cordis_cli::resolve_config_sync;
 use cordis_cli::run_dev;
 use cordis_cli::{
   BUILTIN_SERVICE_FEATURES, BootOptions, CheckOptions, CheckStatus, CliAction, CliError, ComponentMap, ConfigValue, DEFAULT_ENV_PREFIX, DoctorFixStatus, DoctorOptions, EnvConfig, EnvError,
-  EnvLoadOptions, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, InfoOptions, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, NativeRuntime, PatchOptions, PathSegment,
-  SignLedgerOptions, VerifyLedgerOptions, WorkerConfig, apply_patches, build_logger, build_spec_spawner, builtin_service_feature, check_yaml_content, compiled_features, format_doctor_report,
-  format_info, interpolate_env_with, load_secret_key, load_secret_key_async, load_trust_store_from_paths, overlay_layers_to_patches, parse_args, parse_cli_config_value, parse_fs_intercept,
-  parse_logger_intercept, parse_overlay_yaml, parse_yaml, resolve_cli_env_files, resolve_core_scalar, resolve_overlay_paths, run_doctor, run_sign_ledger, run_verify_ledger, try_collect_info,
-  try_resolve_env_files, validate_builtin_service_config, validate_mode_name, validate_secret_key_permissions,
+  EnvLoadOptions, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, InfoOptions, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, MAX_MANIFEST_YAML_EXPANDED_BYTES,
+  MAX_YAML_EXPANDED_BYTES, NativeRuntime, PatchOptions, PathSegment, SignLedgerOptions, VerifyLedgerOptions, WorkerConfig, apply_patches, build_logger, build_spec_spawner, builtin_service_feature,
+  check_yaml_content, compiled_features, format_doctor_report, format_info, interpolate_env_with, load_secret_key, load_secret_key_async, load_trust_store_from_paths, load_wasm_manifest_file,
+  overlay_layers_to_patches, parse_args, parse_cli_config_value, parse_fs_intercept, parse_logger_intercept, parse_overlay_yaml, parse_yaml, parse_yaml_with_limits, resolve_cli_env_files,
+  resolve_core_scalar, resolve_overlay_paths, run_doctor, run_sign_ledger, run_verify_ledger, try_collect_info, try_resolve_env_files, validate_builtin_service_config, validate_mode_name,
+  validate_secret_key_permissions,
 };
 #[cfg(feature = "builder")]
 use cordis_cli::{BuildError, validate_rust_plugin_source};
@@ -2299,4 +2300,105 @@ fn apply_patches_key_order_is_deterministic_and_env_separator_works_with_origins
   let resolved = cordis_cli::resolve_config_sync_with_separator(dir.cfg_path(), &cli_env, Some("CORDIS"), "___", &[]).unwrap();
   assert_eq!(resolved.value.as_array().unwrap()[0].get("config").unwrap().get("port"), Some(&cfg_val!(4321)));
   assert!(resolved.env_origins.iter().any(|(path, origin)| path.contains(&cordis_cli::PathSegment::Key("port".into())) && origin.contains("CORDIS___SRV___PORT")));
+}
+
+#[test]
+fn parse_yaml_and_manifest_reject_scalar_alias_byte_bomb() {
+  let blob = "a".repeat(990 * 1024);
+  let mut manifest_yaml = format!("name: evil-plugin\nanchor: &blob {blob}\npayload:\n");
+  for _ in 0..100 {
+    manifest_yaml.push_str("  - *blob\n");
+  }
+  assert!(manifest_yaml.len() < cordis_cli::MAX_MANIFEST_FILE_BYTES);
+
+  let max_elapsed = if cfg!(debug_assertions) { Duration::from_secs(2) } else { Duration::from_millis(100) };
+  let dir = TestProject::new("yaml-manifest-byte-bomb").with_file("plugin.yaml", &manifest_yaml);
+  let t0 = std::time::Instant::now();
+  let err = load_wasm_manifest_file(&dir.join("plugin.yaml")).unwrap_err();
+  let elapsed = t0.elapsed();
+  assert!(elapsed < max_elapsed, "manifest alias byte bomb took {elapsed:?}");
+  assert!(err.contains("YAML expanded byte limit exceeded") && err.contains(&MAX_MANIFEST_YAML_EXPANDED_BYTES.to_string()), "unexpected manifest error: {err}");
+
+  let t1 = std::time::Instant::now();
+  let doc = parse_yaml(&manifest_yaml);
+  let parse_elapsed = t1.elapsed();
+  assert!(parse_elapsed < max_elapsed, "parse_yaml alias byte bomb took {parse_elapsed:?}");
+  assert!(
+    doc.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded") && e.message.contains(&MAX_YAML_EXPANDED_BYTES.to_string())),
+    "unexpected parse_yaml errors: {:?}",
+    doc.errors
+  );
+}
+
+#[test]
+fn parse_yaml_rejects_merge_key_byte_and_node_bombs() {
+  let chunk = "m".repeat(128 * 1024);
+  let mut yaml = String::from("base: &base\n");
+  for i in 0..8 {
+    yaml.push_str(&format!("  k{i}: {chunk}\n"));
+  }
+  for i in 0..24 {
+    yaml.push_str(&format!("m{i}: &m{i}\n  <<: *base\n  extra{i}: ok\n"));
+  }
+  let max_elapsed = if cfg!(debug_assertions) { Duration::from_secs(2) } else { Duration::from_millis(100) };
+  let t0 = std::time::Instant::now();
+  let doc = parse_yaml(&yaml);
+  let elapsed = t0.elapsed();
+  assert!(elapsed < max_elapsed, "merge-key byte bomb took {elapsed:?}");
+  assert!(doc.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded")), "expected byte limit error, got: {:?}", doc.errors);
+
+  let merge_nodes_yaml = "base: &base\n  a: 1\n  b: 2\n  c: 3\n  d: 4\nmerged:\n  <<: *base\n";
+  let node_doc = parse_yaml_with_limits(merge_nodes_yaml, 14, MAX_YAML_EXPANDED_BYTES);
+  assert!(node_doc.errors.iter().any(|e| e.message.contains("YAML node limit exceeded")), "expected node limit error, got: {:?}", node_doc.errors);
+}
+
+#[test]
+fn parse_yaml_with_limits_rejects_container_overhead_bomb() {
+  let mut yaml = String::from("c0: &c0 [[], [], [], []]\n");
+  for i in 1..=8 {
+    yaml.push_str(&format!("c{i}: &c{i} [*c{p}, *c{p}, *c{p}, *c{p}]\n", p = i - 1));
+  }
+  let max_elapsed = if cfg!(debug_assertions) { Duration::from_secs(2) } else { Duration::from_millis(100) };
+  let t0 = std::time::Instant::now();
+  let doc = parse_yaml_with_limits(&yaml, MAX_EVAL_NODES, 2_048);
+  let elapsed = t0.elapsed();
+  assert!(elapsed < max_elapsed, "container overhead bomb took {elapsed:?}");
+  assert!(doc.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded")), "expected byte limit error, got: {:?}", doc.errors);
+}
+
+#[test]
+fn parse_yaml_and_manifest_preserve_valid_anchors_and_merges() {
+  let yaml = "\
+defaults: &defaults
+  host: 127.0.0.1
+  port: 8080
+  retries: 3
+secondary: &secondary
+  port: 9090
+  region: us-east-1
+service:
+  <<: [*defaults, *secondary]
+  host: 0.0.0.0
+alias_ref: *defaults
+";
+  let doc = parse_yaml(yaml);
+  assert!(doc.errors.is_empty(), "unexpected errors: {:?}", doc.errors);
+  let svc = doc.value.get("service").unwrap();
+  assert_eq!(svc.get("host"), Some(&cfg_val!("0.0.0.0")));
+  assert_eq!(svc.get("port"), Some(&cfg_val!(8080)));
+  assert_eq!(svc.get("retries"), Some(&cfg_val!(3)));
+  assert_eq!(svc.get("region"), Some(&cfg_val!("us-east-1")));
+  assert_eq!(doc.value.get("alias_ref").unwrap().get("host"), Some(&cfg_val!("127.0.0.1")));
+
+  let manifest_yaml = "\
+name: anchor-plugin
+inject: &shared_inject
+  - my-custom-svc
+allowed_provides: *shared_inject
+";
+  let dir = TestProject::new("yaml-manifest-valid-anchor").with_file("plugin.yml", manifest_yaml);
+  let manifest = load_wasm_manifest_file(&dir.join("plugin.yml")).unwrap();
+  assert_eq!(manifest.name, "anchor-plugin");
+  assert!(manifest.inject.len() == 1 && manifest.inject.contains("my-custom-svc"));
+  assert!(manifest.allowed_provides.len() == 1 && manifest.allowed_provides.contains("my-custom-svc"));
 }
