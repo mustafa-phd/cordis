@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use cordis_integrity::{
-  Blake3Hash, DEFAULT_LEDGER_MAX_ENTRIES, DEFAULT_LEDGER_MAX_KIND_BYTES, FULL_TILE_BYTES, IntegrityError, IntegrityLedger, LedgerEntry, LedgerLimits, MAX_DATA_TILE_BYTES, MAX_TILE_LEVEL,
-  MemoryTileStore, MerkleTileStore, PosixTileStore, TILE_HASH_LEN, TILE_HEIGHT, TILE_WIDTH, TileWrite, blake3_hash, decode_data_tile, encode_data_tile, format_data_tile_path, format_tile_index,
-  format_tile_path, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, tile_consistency_proof, tile_inclusion_proof, tile_merkle_root, verify_consistency, verify_inclusion,
+  Blake3Hash, DEFAULT_LEDGER_MAX_ENTRIES, DEFAULT_LEDGER_MAX_KIND_BYTES, DataTileAppend, FULL_TILE_BYTES, IntegrityError, IntegrityLedger, LedgerEntry, LedgerLimits, MAX_DATA_TILE_BYTES,
+  MAX_TILE_LEVEL, MemoryTileStore, MerkleTileStore, PosixTileStore, TILE_HASH_LEN, TILE_HEIGHT, TILE_WIDTH, TileAppend, TileWrite, blake3_hash, decode_data_tile, encode_data_tile,
+  format_data_tile_path, format_tile_index, format_tile_path, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, tile_consistency_proof, tile_inclusion_proof, tile_merkle_root,
+  verify_consistency, verify_inclusion,
 };
 
 #[path = "../../../tests/common_temp_dir.rs"]
@@ -1739,5 +1740,215 @@ fn posix_tile_store_multiprocess_conflict_and_promotion_convergence() {
     symlink(&target, tmp_sym.path().join("sym/v1/.write.lock")).unwrap();
     assert!(matches!(store_sym.write_tile(0, 0, &full_hashes[..1]), Err(IntegrityError::Io { .. })));
     assert_eq!(fs::read(&target).unwrap(), b"do-not-touch");
+  }
+}
+
+#[test]
+fn incremental_tile_append_correctness_error_recovery_and_corrupt_prefix_rejection() {
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+
+  // 1. Byte-for-byte C2SP postcard equivalence across 127->128 varint transition and 255->256 rollover.
+  let tmp = TempDir::new("inc-append-correctness");
+  let posix = Arc::new(PosixTileStore::with_prefix(tmp.path(), "inc/v1").unwrap());
+  let mem = Arc::new(MemoryTileStore::new());
+  let mut posix_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&posix) as Arc<dyn MerkleTileStore>);
+  let mut mem_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&mem) as Arc<dyn MerkleTileStore>);
+  let mut entries = Vec::with_capacity(260);
+
+  for i in 0..260u64 {
+    let kind = format!("inc-entry-{i:03}");
+    let payload = blake3_hash(&i.to_le_bytes());
+    let ep = posix_ledger.append(&kind, payload).unwrap().clone();
+    let em = mem_ledger.append(&kind, payload).unwrap().clone();
+    assert_eq!(ep, em);
+    entries.push(ep);
+
+    let width = ((i & 0xFF) as usize) + 1;
+    let tile_idx = i >> 8;
+    if matches!(width, 1 | 127 | 128 | 255 | 256) || i == 259 {
+      let disk_bytes = fs::read(posix.data_tile_path(tile_idx, width).unwrap()).unwrap();
+      let start = (tile_idx as usize) * TILE_WIDTH;
+      assert_eq!(disk_bytes, encode_data_tile(&entries[start..start + width]).unwrap());
+      assert_eq!(mem.read_data_tile(tile_idx, width).unwrap().as_deref(), Some(&entries[start..start + width]));
+    }
+  }
+  assert_eq!(posix_ledger.merkle_root(), mem_ledger.merkle_root());
+  for seq in [0u64, 126, 127, 128, 254, 255, 256, 259] {
+    assert_eq!(posix_ledger.get_verified(seq).unwrap().as_ref(), Some(&entries[seq as usize]));
+    assert_eq!(mem_ledger.get_verified(seq).unwrap().as_ref(), Some(&entries[seq as usize]));
+  }
+
+  // 2. Direct append_tiles_with_data validation, fallback on concurrent advancement, and custom store default.
+  let direct_mem = MemoryTileStore::new();
+  let leaf0 = merkle_leaf_hash(&entries[0].entry_hash);
+  let leaf1 = merkle_leaf_hash(&entries[1].entry_hash);
+  // Mismatched prior_width rejected with InvalidLength.
+  assert!(matches!(
+    direct_mem.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaf0, hashes: &[leaf0] }], None),
+    Err(IntegrityError::InvalidLength { kind: "merkle tile width", expected: 2, actual: 1 })
+  ));
+  // Mismatched trailing hash rejected with Serialization.
+  assert!(matches!(direct_mem.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaf1, hashes: &[leaf0] }], None), Err(IntegrityError::Serialization(_))));
+  // Valid incremental appends advance cleanly; idempotent repeat succeeds; diverging repeat fails with Io.
+  direct_mem.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaf0, hashes: &[leaf0] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
+  direct_mem
+    .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaf1, hashes: &[leaf0, leaf1] }], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None)))
+    .unwrap();
+  direct_mem.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaf0, hashes: &[leaf0] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
+  let mut diverging = entries[0].clone();
+  diverging.kind = "diverging-entry".into();
+  assert!(matches!(direct_mem.append_tiles_with_data(&[], Some(DataTileAppend::new(0, 0, &diverging, &[diverging.clone()], None))), Err(IntegrityError::Io { .. })));
+
+  // 3. Corrupt-prefix rejection on PosixTileStore preserves exact IntegrityError variants and resets active buffer for clean retry.
+  let tmp_corrupt = TempDir::new("inc-append-corrupt-prefix");
+  let corrupt_posix = Arc::new(PosixTileStore::new(tmp_corrupt.path()).unwrap());
+  let data_reads = Arc::new(AtomicUsize::new(0));
+  struct DataReadCountingProxy {
+    inner: Arc<PosixTileStore>,
+    data_reads: Arc<AtomicUsize>,
+  }
+  impl MerkleTileStore for DataReadCountingProxy {
+    fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
+      self.inner.read_tile(level, index, width)
+    }
+    fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
+      self.inner.write_tile(level, index, hashes)
+    }
+    fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
+      self.data_reads.fetch_add(1, Ordering::Relaxed);
+      self.inner.read_data_tile(index, width)
+    }
+    fn write_data_tile(&self, index: u64, entries: &[LedgerEntry]) -> Result<(), IntegrityError> {
+      self.inner.write_data_tile(index, entries)
+    }
+    fn write_tiles_with_data(&self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
+      self.inner.write_tiles_with_data(batch, data_tile)
+    }
+    fn append_tiles_with_data(&self, batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
+      self.inner.append_tiles_with_data(batch, data_tile)
+    }
+  }
+  let proxy = Arc::new(DataReadCountingProxy { inner: Arc::clone(&corrupt_posix), data_reads: Arc::clone(&data_reads) });
+  let mut ledger = IntegrityLedger::with_tile_store(limits, proxy as Arc<dyn MerkleTileStore>);
+  let mut clean_entries = Vec::new();
+  for i in 0..5u64 {
+    clean_entries.push(ledger.append(format!("ok-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().clone());
+  }
+  assert_eq!(data_reads.load(Ordering::Relaxed), 0);
+
+  let p5 = corrupt_posix.data_tile_path(0, 5).unwrap();
+  let original_p5 = fs::read(&p5).unwrap();
+
+  // (a) Tampered content (same byte length, valid postcard) -> IntegrityError::Io.
+  let mut tampered_entries = clean_entries.clone();
+  tampered_entries[2].kind = "xx-2".into();
+  fs::write(&p5, encode_data_tile(&tampered_entries).unwrap()).unwrap();
+  assert!(matches!(ledger.append("ok-5", blake3_hash(b"5-a")), Err(IntegrityError::Io { .. })));
+  assert_eq!(ledger.total_count(), 5);
+
+  // (b) Wrong entry count on disk -> IntegrityError::InvalidLength.
+  fs::write(&p5, encode_data_tile(&clean_entries[..3]).unwrap()).unwrap();
+  assert!(matches!(ledger.append("ok-5", blake3_hash(b"5-b")), Err(IntegrityError::InvalidLength { kind: "data tile entries", expected: 5, actual: 3 })));
+  assert_eq!(ledger.total_count(), 5);
+
+  // (c) Oversized file on disk -> IntegrityError::LimitExceeded.
+  fs::write(&p5, vec![0u8; MAX_DATA_TILE_BYTES + 1]).unwrap();
+  assert!(matches!(ledger.append("ok-5", blake3_hash(b"5-c")), Err(IntegrityError::LimitExceeded { kind: "data tile bytes", .. })));
+  assert_eq!(ledger.total_count(), 5);
+
+  // (d) Corrupt postcard bytes on disk -> IntegrityError::Serialization.
+  fs::write(&p5, [0x05u8, 0xFF]).unwrap();
+  assert!(matches!(ledger.append("ok-5", blake3_hash(b"5-d")), Err(IntegrityError::Serialization(_))));
+  assert_eq!(ledger.total_count(), 5);
+
+  // (e) Restore valid prefix; active buffer was reset on error so retry reloads via read_data_tile and succeeds.
+  fs::write(&p5, &original_p5).unwrap();
+  let reads_before = data_reads.load(Ordering::Relaxed);
+  let e5 = ledger.append("ok-5", blake3_hash(b"5-final")).unwrap().clone();
+  clean_entries.push(e5);
+  assert!(data_reads.load(Ordering::Relaxed) > reads_before);
+  assert_eq!(ledger.total_count(), 6);
+  let p6 = corrupt_posix.data_tile_path(0, 6).unwrap();
+  assert_eq!(fs::read(&p6).unwrap(), encode_data_tile(&clean_entries).unwrap());
+}
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-integrity --all-features --test tile_store incremental_tile_append_benchmark -- --ignored --nocapture"]
+fn incremental_tile_append_benchmark() {
+  let limits = LedgerLimits { max_entries: 64, ..LedgerLimits::default() };
+  for kind_len in [14usize, 512usize] {
+    let kind = "k".repeat(kind_len);
+    let payloads: Vec<_> = (0..TILE_WIDTH as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect();
+
+    // 1. Internal MemoryLevels baseline (5 runs, take median)
+    let mut mem_builtin_runs = Vec::with_capacity(5);
+    for _ in 0..5 {
+      let mut ledger = IntegrityLedger::with_memory_tile_store(limits);
+      let t0 = Instant::now();
+      for &p in &payloads {
+        black_box(ledger.append(kind.as_str(), p).unwrap().entry_hash);
+      }
+      mem_builtin_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    mem_builtin_runs.sort_by(f64::total_cmp);
+
+    // 2. External MemoryTileStore (5 runs, take median + width-1 & width-255 latencies)
+    let mut mem_ext_runs = Vec::with_capacity(5);
+    let (mut mem_w1_us, mut mem_w255_us) = (0.0f64, 0.0f64);
+    for run in 0..5 {
+      let store = Arc::new(MemoryTileStore::new());
+      let mut ledger = IntegrityLedger::with_tile_store(limits, store as Arc<dyn MerkleTileStore>);
+      let mut w1 = 0.0;
+      let mut w255 = 0.0;
+      let t0 = Instant::now();
+      for (i, &p) in payloads.iter().enumerate() {
+        let ts = Instant::now();
+        black_box(ledger.append(kind.as_str(), p).unwrap().entry_hash);
+        let dt = ts.elapsed().as_nanos() as f64 / 1000.0;
+        if i == 0 {
+          w1 = dt;
+        } else if i == TILE_WIDTH - 1 {
+          w255 = dt;
+        }
+      }
+      mem_ext_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+      if run == 2 {
+        (mem_w1_us, mem_w255_us) = (w1, w255);
+      }
+    }
+    mem_ext_runs.sort_by(f64::total_cmp);
+
+    // 3. PosixTileStore (3 runs, take median + width-1 & width-255 latencies)
+    let mut posix_runs = Vec::with_capacity(3);
+    let mut posix_w1_runs = Vec::with_capacity(3);
+    let mut posix_w255_runs = Vec::with_capacity(3);
+    for _ in 0..3 {
+      let tmp = TempDir::new("bench-posix-append");
+      let store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+      let mut ledger = IntegrityLedger::with_tile_store(limits, store as Arc<dyn MerkleTileStore>);
+      let (mut w1, mut w255) = (0.0, 0.0);
+      let t0 = Instant::now();
+      for (i, &p) in payloads.iter().enumerate() {
+        let ts = Instant::now();
+        black_box(ledger.append(kind.as_str(), p).unwrap().entry_hash);
+        let dt = ts.elapsed().as_nanos() as f64 / 1000.0;
+        if i == 0 {
+          w1 = dt;
+        } else if i == TILE_WIDTH - 1 {
+          w255 = dt;
+        }
+      }
+      posix_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+      posix_w1_runs.push(w1);
+      posix_w255_runs.push(w255);
+    }
+    posix_runs.sort_by(f64::total_cmp);
+    posix_w1_runs.sort_by(f64::total_cmp);
+    posix_w255_runs.sort_by(f64::total_cmp);
+
+    println!(
+      "BENCH kind_len={kind_len}: internal_mem={:.3}ms | memory_store={:.3}ms (w0={:.2}us, w255={:.2}us) | posix_store={:.3}ms (w0={:.2}us, w255={:.2}us)",
+      mem_builtin_runs[2], mem_ext_runs[2], mem_w1_us, mem_w255_us, posix_runs[1], posix_w1_runs[1], posix_w255_runs[1]
+    );
   }
 }
