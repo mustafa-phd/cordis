@@ -1458,17 +1458,9 @@ impl WalkBackend for MemWalkBackend<'_> {
   }
   fn init(&mut self, root_url: &Url, follow_symlinks: bool, _same_fs: bool) -> impl std::future::Future<Output = FsResult<Option<(String, Option<u64>, Option<Url>)>>> {
     std::future::ready((|| {
-      let (root, start_key, exists) = if let Some((k, _)) = fast_key(root_url)
-        && let r = fast_root(root_url)
-        && self.st.roots.get(r.as_ref()).is_none_or(|s| s.symlink_count == 0)
-      {
-        let ex = self.st.roots.get(r.as_ref()).is_some_and(|s| s.entries.contains_key(k));
-        (r.into_owned(), k.to_owned(), ex)
-      } else {
-        let loc = locate(root_url.clone())?;
-        let (sk, ex) = if loc.segs.is_empty() && !self.st.roots.contains_key(&loc.root) { (String::new(), false) } else { self.st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)? };
-        (loc.root, sk, ex)
-      };
+      let loc = locate(root_url.clone())?;
+      let (start_key, exists) = if loc.segs.is_empty() && !self.st.roots.contains_key(&loc.root) { (String::new(), false) } else { self.st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)? };
+      let root = loc.root;
       let canon = follow_symlinks.then(|| Ok(key_to_url_from_base(self.base_url.insert(parse_url(&root)?), &start_key, true))).transpose()?;
       ensure(exists || (start_key.is_empty() && !self.st.roots.contains_key(&root)), || err(FsErrorCode::NotFound, root_url))?;
       ensure(!exists || self.st.entry(&root, &start_key).is_some_and(Entry::is_dir), || err(FsErrorCode::NotADirectory, root_url))?;
