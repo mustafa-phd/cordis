@@ -177,31 +177,23 @@ impl Component {
     }
     self
   }
-  pub fn require<S: Service>(mut self) -> Self {
-    self.inject = self.inject.require::<S>();
-    self
-  }
-  pub fn optional<S: Service>(mut self) -> Self {
-    self.inject = self.inject.optional::<S>();
-    self
-  }
-  pub fn require_meta<S: Service>(mut self, metadata: S::Metadata) -> Self {
-    self.inject = self.inject.require_meta::<S>(metadata);
-    self
-  }
-  pub fn optional_meta<S: Service>(mut self, metadata: S::Metadata) -> Self {
-    self.inject = self.inject.optional_meta::<S>(metadata);
-    self
-  }
-  pub fn require_name(mut self, name: impl AsRef<str>) -> Self {
-    self.inject = self.inject.with_name(name);
-    self
-  }
-  pub fn optional_name(mut self, name: impl AsRef<str>) -> Self {
-    self.inject = self.inject.optional_name(name);
-    self
-  }
+  impl_inject_forwarders!(require => require; optional => optional;);
+  impl_inject_forwarders!(meta: require_meta => require_meta; optional_meta => optional_meta;);
+  impl_inject_forwarders!(name: require_name => with_name; optional_name => optional_name;);
 }
+
+macro_rules! impl_inject_forwarders {
+  ($($fn_name:ident => $target:ident;)+) => {
+    $(pub fn $fn_name<S: Service>(mut self) -> Self { self.inject = self.inject.$target::<S>(); self })+
+  };
+  (meta: $($fn_name:ident => $target:ident;)+) => {
+    $(pub fn $fn_name<S: Service>(mut self, metadata: S::Metadata) -> Self { self.inject = self.inject.$target::<S>(metadata); self })+
+  };
+  (name: $($fn_name:ident => $target:ident;)+) => {
+    $(pub fn $fn_name(mut self, name: impl AsRef<str>) -> Self { self.inject = self.inject.$target(name); self })+
+  };
+}
+use impl_inject_forwarders;
 
 pub(super) struct ComponentRuntime {
   pub(super) id: u64,

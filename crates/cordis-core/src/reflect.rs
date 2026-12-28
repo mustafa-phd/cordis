@@ -52,6 +52,21 @@ impl Drop for InterceptLink {
   }
 }
 
+macro_rules! impl_inject_builders {
+  ($(($req:expr, $svc:ident, $svc_meta:ident, $named:ident, $named_meta:ident)),+ $(,)?) => {
+    $(
+      #[inline]
+      pub fn $svc<S: Service>(self) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, None) }
+      #[inline]
+      pub fn $svc_meta<S: Service>(self, metadata: S::Metadata) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, Some(Arc::new(metadata))) }
+      #[inline]
+      pub fn $named(self, name: impl AsRef<str>) -> Self { self.insert(Cow::Owned(name.as_ref().to_owned()), $req, None) }
+      #[inline]
+      pub fn $named_meta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self { self.insert(Cow::Owned(name.as_ref().to_owned()), $req, Some(Arc::new(metadata))) }
+    )+
+  };
+}
+
 #[derive(Clone, Default)]
 pub struct Inject {
   entries: Vec<(Cow<'static, str>, bool, Option<AnyArc>)>,
@@ -90,38 +105,7 @@ impl Inject {
     self.required_count = self.required_count + usize::from(required) - usize::from(was_req);
     self
   }
-  #[inline]
-  pub fn require<S: Service>(self) -> Self {
-    self.insert(Cow::Borrowed(S::NAME), true, None)
-  }
-  #[inline]
-  pub fn require_meta<S: Service>(self, metadata: S::Metadata) -> Self {
-    self.insert(Cow::Borrowed(S::NAME), true, Some(Arc::new(metadata)))
-  }
-  #[inline]
-  pub fn with_name(self, name: impl AsRef<str>) -> Self {
-    self.insert(Cow::Owned(name.as_ref().to_owned()), true, None)
-  }
-  #[inline]
-  pub fn with_named_meta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self {
-    self.insert(Cow::Owned(name.as_ref().to_owned()), true, Some(Arc::new(metadata)))
-  }
-  #[inline]
-  pub fn optional<S: Service>(self) -> Self {
-    self.insert(Cow::Borrowed(S::NAME), false, None)
-  }
-  #[inline]
-  pub fn optional_meta<S: Service>(self, metadata: S::Metadata) -> Self {
-    self.insert(Cow::Borrowed(S::NAME), false, Some(Arc::new(metadata)))
-  }
-  #[inline]
-  pub fn optional_name(self, name: impl AsRef<str>) -> Self {
-    self.insert(Cow::Owned(name.as_ref().to_owned()), false, None)
-  }
-  #[inline]
-  pub fn optional_named_meta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self {
-    self.insert(Cow::Owned(name.as_ref().to_owned()), false, Some(Arc::new(metadata)))
-  }
+  impl_inject_builders!((true, require, require_meta, with_name, with_named_meta), (false, optional, optional_meta, optional_name, optional_named_meta));
   pub fn contains(&self, name: &str) -> bool {
     self.find(name).is_some()
   }

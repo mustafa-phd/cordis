@@ -968,6 +968,21 @@ impl ServiceRegistryInner {
   }
 }
 
+macro_rules! impl_provide_factory {
+  ($(($typed:ident, $named:ident, $variant:ident)),+ $(,)?) => {
+    $(
+      pub fn $typed<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
+        self.provide_typed::<S>(SlotSource::$variant(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))))
+      }
+      pub fn $named<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
+        &self, name: impl Into<String>, factory: F,
+      ) -> Result<Disposable, CoreError> {
+        self.provide_slot(Arc::from(name.into()), None, SlotSource::$variant(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))), None, true)
+      }
+    )+
+  };
+}
+
 impl Context {
   #[inline(always)]
   pub fn service<S: Service>(&self) -> Result<Scoped<S>, CoreError> {
@@ -996,22 +1011,7 @@ impl Context {
   pub fn provide_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
     self.provide_slot(Arc::from(name.into()), None, SlotSource::Data(SlotData::Eager(value)), None, true)
   }
-  pub fn provide_lazy<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
-    self.provide_typed::<S>(SlotSource::Lazy(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))))
-  }
-  pub fn provide_named_lazy<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
-    &self, name: impl Into<String>, factory: F,
-  ) -> Result<Disposable, CoreError> {
-    self.provide_slot(Arc::from(name.into()), None, SlotSource::Lazy(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))), None, true)
-  }
-  pub fn provide_transient<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
-    self.provide_typed::<S>(SlotSource::Transient(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))))
-  }
-  pub fn provide_named_transient<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
-    &self, name: impl Into<String>, factory: F,
-  ) -> Result<Disposable, CoreError> {
-    self.provide_slot(Arc::from(name.into()), None, SlotSource::Transient(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))), None, true)
-  }
+  impl_provide_factory!((provide_lazy, provide_named_lazy, Lazy), (provide_transient, provide_named_transient, Transient));
   pub fn provide_alias<S: Service>(&self, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
     self.provide_typed::<S>(SlotSource::Data(self.alias_data(target.as_ref())))
   }
