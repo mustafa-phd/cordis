@@ -374,8 +374,8 @@ macro_rules! caller_limit_getters {
   };
 }
 caller_limit_getters!(
-  max_payload_bytes: usize, max_event_hops: u8, max_routes_per_plugin: usize, max_head_hooks_per_plugin: usize, max_active_timers: usize, min_timer_interval_ms: u64,
-  max_outbound_http_timeout_ms: u64, max_open_http_streams: usize, max_inbound_stream_bytes: usize
+  max_payload_bytes: usize, max_event_hops: u8, max_routes_per_plugin: usize, max_head_hooks_per_plugin: usize, max_slot_providers_per_plugin: usize, max_template_helpers_per_plugin: usize,
+  max_active_timers: usize, min_timer_interval_ms: u64, max_outbound_http_timeout_ms: u64, max_open_http_streams: usize, max_inbound_stream_bytes: usize
 );
 pub(super) enum WasmRpcOutput {
   Ready(Result<Vec<u8>, String>),

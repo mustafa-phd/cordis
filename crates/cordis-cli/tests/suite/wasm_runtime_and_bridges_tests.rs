@@ -1302,7 +1302,7 @@ async fn ssr_bridge_quota_priority_disposal_dead_handle_fallback_and_missing_tem
     let caller_no_tpl = WasmRpcCallerContext::host().with_context(Context::new());
     assert!(rpc_err(&rpc, &caller_no_tpl, "render_template", &RenderTemplateRequest { template_id: "missing.cordis".into(), props: vec![] }).await.contains("not registered"));
   }
-  let limits = WasmResourceLimits { max_head_hooks_per_plugin: 1, ..Default::default() };
+  let limits = WasmResourceLimits { max_head_hooks_per_plugin: 1, max_slot_providers_per_plugin: 1, ..Default::default() };
   let plugin_a = pcaller(10, &limits);
   rpc_unit(&rpc, &plugin_a, "register_slot_provider", &RegisterSlotProviderRequest { slot_name: "sidebar".into(), source: SlotProviderSource::Text("first".into()), priority: 20 }).await;
   assert!(
@@ -3364,4 +3364,156 @@ async fn duplicate_path_signed_wasm_rejects_conflicting_preloaded_manifest() {
       .expect("mismatched preloaded manifest digest must fail boot")
       .to_string();
   assert!(err2.contains("manifest digest") || err2.contains("ManifestDigestMismatch") || err2.contains("digest"), "expected manifest digest mismatch, got: {err2}");
+}
+
+#[cfg(all(feature = "ssr", feature = "template"))]
+#[tokio::test]
+async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers() {
+  use cordis_package_wasm::wire::services::ssr::{RegisterTemplateHelperRequest, TemplateValue as WireTemplateValue};
+
+  // Builds a WASM slot provider that checks incoming `(slot_name, props)` payload length > expected minimum
+  // (proving non-empty postcard-encoded slot props arrived) and returns structured `FragmentBody::Nodes`.
+  fn build_props_checking_slot_wasm(reg_payload: &[u8], ok_body: &[u8], empty_body: &[u8], min_payload_len: usize) -> Vec<u8> {
+    let esc = crate::common::wasm_helpers::escape_wat_bytes;
+    let impl_body = format!(
+      concat!(
+        r#"(data (i32.const 512) "ssr") (data (i32.const 520) "register_slot_provider")"#,
+        r#" (data (i32.const 1024) "{reg}") (data (i32.const 2048) "{ok}") (data (i32.const 3072) "{empty}")"#,
+        r#" (func (export "apply") (param i32 i32) (result i32) (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const 22) (i32.const 1024) (i32.const {reg_len}) (i32.const 128)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))"#,
+        r#" (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))"#,
+        r#" (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (if (i32.ge_u (local.get 5) (i32.const {min_len})) (then (i32.store (i32.const 260) (i32.const 2048)) (i32.store (i32.const 264) (i32.const {ok_len}))) (else (i32.store (i32.const 260) (i32.const 3072)) (i32.store (i32.const 264) (i32.const {empty_len})))) (i32.const 256))"#,
+        r#" (func (export "dispose"))"#
+      ),
+      reg = esc(reg_payload),
+      ok = esc(ok_body),
+      empty = esc(empty_body),
+      reg_len = reg_payload.len(),
+      min_len = min_payload_len,
+      ok_len = ok_body.len(),
+      empty_len = empty_body.len(),
+    );
+    crate::common::wasm_helpers::build_guest_component_wasm(crate::common::wasm_helpers::HostImports::CALL_ONLY, 1, 4096, &impl_body)
+  }
+
+  // Builds a WASM slot provider that attempts a nested `render_template` call inside `on-call`.
+  fn build_reentrant_render_template_slot_wasm(reg_payload: &[u8], nested_req: &[u8], ok_rej: &[u8], ok_pass: &[u8]) -> Vec<u8> {
+    let esc = crate::common::wasm_helpers::escape_wat_bytes;
+    let impl_body = format!(
+      concat!(
+        r#"(data (i32.const 512) "ssr") (data (i32.const 520) "register_slot_provider") (data (i32.const 560) "render_template")"#,
+        r#" (data (i32.const 1024) "{reg}") (data (i32.const 1536) "{nested}") (data (i32.const 2048) "{pass}") (data (i32.const 2560) "{rej}")"#,
+        r#" (func (export "apply") (param i32 i32) (result i32) (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const 22) (i32.const 1024) (i32.const {reg_len}) (i32.const 128)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))"#,
+        r#" (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))"#,
+        r#" (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (call $call (i32.const 512) (i32.const 3) (i32.const 560) (i32.const 15) (i32.const 1536) (i32.const {nested_len}) (i32.const 128)) (i32.store (i32.const 256) (i32.const 0)) (if (i32.eq (i32.load8_u (i32.const 128)) (i32.const 0)) (then (i32.store (i32.const 260) (i32.const 2048)) (i32.store (i32.const 264) (i32.const {pass_len}))) (else (i32.store (i32.const 260) (i32.const 2560)) (i32.store (i32.const 264) (i32.const {rej_len})))) (i32.const 256))"#,
+        r#" (func (export "dispose"))"#
+      ),
+      reg = esc(reg_payload),
+      nested = esc(nested_req),
+      pass = esc(ok_pass),
+      rej = esc(ok_rej),
+      reg_len = reg_payload.len(),
+      nested_len = nested_req.len(),
+      pass_len = ok_pass.len(),
+      rej_len = ok_rej.len(),
+    );
+    crate::common::wasm_helpers::build_guest_component_wasm(crate::common::wasm_helpers::HostImports::CALL_ONLY, 1, 4096, &impl_body)
+  }
+
+  let ctx = Context::new();
+  let bridge = SsrBridge::new();
+  let rpc = ssr_rpc_service(bridge.clone());
+  let mut head = cordis_ssr::RenderHead::new();
+  head.register_fn(|page| vec![cordis_ssr::h("meta").attr("name", "x-tpl").attr("content", page.title.clone())]);
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+
+  struct CliSlotResolver(SsrBridge);
+  impl cordis_template::TemplateSlotResolver for CliSlotResolver {
+    fn has_providers(&self) -> bool {
+      self.0.slot_provider_count() > 0
+    }
+    fn has_provider_for(&self, slot_name: &str) -> bool {
+      self.0.has_slot_provider(slot_name)
+    }
+    fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> cordis_template::SlotFuture {
+      let (br, name, props) = (self.0.clone(), slot_name.to_owned(), props.to_vec());
+      Box::pin(async move { Ok(br.render_slot(&name, &props).await) })
+    }
+  }
+  let _rp = ctx.provide_named(cordis_template::SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(cordis_template::TemplateSlotResolverService::new(Arc::new(CliSlotResolver(bridge.clone()))))).unwrap();
+  let _sp = ctx.provide_named(SERVICE_SSR, Arc::new(rpc.clone())).unwrap();
+
+  let tpl_svc = Arc::new(TemplateService::with_config(TemplateConfig { max_concurrent_renders: 1, ..TemplateConfig::default() }));
+  tpl_svc.bind_context(&ctx);
+  tpl_svc
+    .register_template(
+      "full.cordis",
+      r#"<!doctype html><html><head><title>{title}</title></head><body><h1>{greet(user)}</h1><slot name="card">fb</slot><slot name="async_slot">afb</slot><slot name="reenter">rfb</slot></body></html>"#,
+    )
+    .unwrap();
+  tpl_svc.register_template("leaf.cordis", "<p>LEAF</p>").unwrap();
+  tpl_svc.register_async_slot("async_slot", || async { Ok("<em>ASYNC_SLOT</em>".to_owned()) });
+  let _tp = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+
+  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default());
+
+  // 1. Mount WASM slot provider verifying non-empty props & returning validated HtmlNode with unsafe tags/attrs stripped.
+  let reg_card = encode_postcard(&RegisterSlotProviderRequest { slot_name: "card".into(), priority: 0, source: SlotProviderSource::Event("render_card".into()) }).unwrap();
+  let ok_body = encode_postcard(&SsrFragmentBody::Nodes(vec![
+    SsrHtmlNode::element("div").attr("class", "card").attr("onclick", "xss()").child(SsrHtmlNode::element("strong").child("PROPS_OK")).child(SsrHtmlNode::element("script").child("bad()")),
+  ]))
+  .unwrap();
+  let empty_body = encode_postcard(&SsrFragmentBody::Text("EMPTY_PROPS".into())).unwrap();
+  // `("card", &[])` encodes to 6 bytes; with non-empty props it is > 10 bytes.
+  let f_card = crate::common::mount_wasm_bytes(&ctx, &loader, "slot-card", build_props_checking_slot_wasm(&reg_card, &ok_body, &empty_body, 10), &[SERVICE_SSR]).await;
+
+  // 2. Mount WASM slot provider that attempts nested `render_template` (must fail immediately with re-entrancy error even with max_concurrent_renders = 1).
+  let reg_reenter = encode_postcard(&RegisterSlotProviderRequest { slot_name: "reenter".into(), priority: 0, source: SlotProviderSource::Event("reenter".into()) }).unwrap();
+  let nested_req = encode_postcard(&RenderTemplateRequest { template_id: "leaf.cordis".into(), props: vec![] }).unwrap();
+  let f_reenter = crate::common::mount_wasm_bytes(
+    &ctx,
+    &loader,
+    "slot-reenter",
+    build_reentrant_render_template_slot_wasm(
+      &reg_reenter,
+      &nested_req,
+      &encode_postcard(&SsrFragmentBody::Text("REENTRY_BLOCKED".into())).unwrap(),
+      &encode_postcard(&SsrFragmentBody::Text("REENTRY_ALLOWED".into())).unwrap(),
+    ),
+    &[SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME],
+  )
+  .await;
+
+  // 3. Mount WASM plugin registering a postcard-framed template helper `greet`.
+  let reg_helper = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "greet".into(), event_name: "on_greet".into() }).unwrap();
+  let helper_reply = encode_postcard(&WireTemplateValue::String("HELLO_WASM".into())).unwrap();
+  let f_helper = crate::common::mount_wasm_bytes(
+    &ctx,
+    &loader,
+    "tpl-helper",
+    crate::common::build_apply_calls_wasm(&[(SERVICE_SSR, "register_template_helper", &reg_helper)], &helper_reply, false),
+    &[SERVICE_SSR],
+  )
+  .await;
+  assert!(tpl_svc.has_host_fn("greet"));
+
+  // 4. Top-level render_template resolves helper, async_slot, WASM slot provider (with props + HtmlNode), RenderHead hook, and blocks nested render_template.
+  let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let props = encode_postcard(&HashMap::from([("title".to_owned(), TemplateValue::String("Dash".into())), ("user".to_owned(), TemplateValue::String("Ada".into()))])).unwrap();
+  let resp: RenderTemplateResponse = rpc_ok(&rpc, &host_caller, "render_template", &RenderTemplateRequest { template_id: "full.cordis".into(), props }).await;
+  assert!(resp.html.contains(r#"<meta name="x-tpl" content="Dash"></head>"#), "missing head hook: {}", resp.html);
+  assert!(resp.html.contains("<h1>HELLO_WASM</h1>"), "missing helper output: {}", resp.html);
+  assert!(resp.html.contains(r#"<div class="card"><strong>PROPS_OK</strong></div>"#), "missing validated HtmlNode slot with props: {}", resp.html);
+  assert!(!resp.html.contains("onclick") && !resp.html.contains("<script"), "unsafe attr/tag leaked: {}", resp.html);
+  assert!(resp.html.contains("<em>ASYNC_SLOT</em>"), "missing async_slot: {}", resp.html);
+  assert!(resp.html.contains("REENTRY_BLOCKED"), "nested render_template was not blocked immediately: {}", resp.html);
+
+  // 5. Unloading the helper plugin removes the helper from HostRegistry.
+  f_helper.dispose().await.unwrap();
+  assert!(!tpl_svc.has_host_fn("greet"));
+  assert_eq!(bridge.template_helper_count(), 0);
+
+  for f in [f_reenter, f_card] {
+    f.dispose().await.unwrap();
+  }
+  ctx.fiber().dispose().await.unwrap();
 }

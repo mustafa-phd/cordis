@@ -310,18 +310,29 @@ pub mod ssr {
     register_slot_provider(slot_name: impl AsRef<str>, source: SlotProviderSource, priority: i32)
       => "register_slot_provider", &(slot_name.as_ref(), &source, priority) => RegisterSlotProviderResponse : slot_id -> u64;
     unregister_slot_provider(slot_id: u64) => "unregister_slot_provider", &UnregisterSlotProviderRequest { slot_id } => UnregisterSlotProviderResponse : removed -> bool;
+    register_template_helper(helper_name: impl AsRef<str>, event_name: impl AsRef<str>)
+      => "register_template_helper", &(helper_name.as_ref(), event_name.as_ref()) => RegisterTemplateHelperResponse : helper_id -> u64;
+    unregister_template_helper(helper_id: u64) => "unregister_template_helper", &UnregisterTemplateHelperRequest { helper_id } => UnregisterTemplateHelperResponse : removed -> bool;
     render_fragment(req: &RenderFragmentRequest) => "render_fragment", req => RenderFragmentResponse;
     render_template(req: &RenderTemplateRequest) => "render_template", req => RenderTemplateResponse;
   }
   callback_wrappers! { SERVICE_SSR;
     on on_head_hook(String, String) -> Vec<HeadElement>;
     on on_slot_provider(String, Vec<u8>) -> String;
+    on on_slot_provider_fragment(String, Vec<u8>) -> FragmentBody;
+    on on_template_helper(Vec<TemplateValue>) -> TemplateValue;
     off off_head_hook;
     off off_slot_provider;
+    off off_template_helper;
     bind register_head_hook_handler(; event_name: impl AsRef<str>, priority: i32): (String, String) -> Vec<HeadElement> => register_head_hook(event_name, priority), on_head_hook;
     bind register_slot_provider_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32):
       (String, Vec<u8>) -> String => register_slot_provider(slot_name, SlotProviderSource::Event(event_name.to_string()), priority), on_slot_provider;
+    bind register_slot_provider_fragment_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32):
+      (String, Vec<u8>) -> FragmentBody => register_slot_provider(slot_name, SlotProviderSource::Event(event_name.to_string()), priority), on_slot_provider_fragment;
+    bind register_template_helper_handler(helper_name: impl AsRef<str>; event_name: impl AsRef<str>):
+      (Vec<TemplateValue>) -> TemplateValue => register_template_helper(helper_name, event_name), on_template_helper;
     unbind unregister_head_hook_handler(hook_id) => unregister_head_hook;
     unbind unregister_slot_provider_handler(slot_id) => unregister_slot_provider;
+    unbind unregister_template_helper_handler(helper_id) => unregister_template_helper;
   }
 }

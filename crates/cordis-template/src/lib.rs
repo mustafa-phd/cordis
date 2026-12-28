@@ -19,8 +19,8 @@ pub use error::{SourceSpan, TemplateError, VmErrorKind};
 pub use eval::VmBudget;
 pub use expr::compile_expression;
 pub use ir::{
-  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_SOURCE_BYTES, EscapeContext, Expr, ExprId, ExprNode, Frontmatter, HostEntry, HostRegistry, IrOp, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY,
-  MAX_EXPR_NODES, MAX_EXPR_STACK, PropArg, PropSchema, SanitizedAttrKind, TEMPLATE_HASH_DOMAIN, TemplateImport, VmLimits,
+  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_SOURCE_BYTES, EscapeContext, Expr, ExprId, ExprNode, Frontmatter, HostEntry, HostPostcardFn, HostRegistry, IrOp, MAX_EXEC_BUILD_DEPTH,
+  MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, PropArg, PropSchema, SanitizedAttrKind, TEMPLATE_HASH_DOMAIN, TemplateImport, VmLimits,
 };
 pub use render::{
   RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateSlotResolver, TemplateSlotResolverService, TemplateStream, render_stream, render_to_string, render_to_string_async,

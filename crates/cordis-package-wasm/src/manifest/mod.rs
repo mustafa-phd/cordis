@@ -437,6 +437,8 @@ pub struct WasmManifestLimits {
   pub max_event_hops: Option<u8>,
   pub max_routes_per_plugin: Option<usize>,
   pub max_head_hooks_per_plugin: Option<usize>,
+  pub max_slot_providers_per_plugin: Option<usize>,
+  pub max_template_helpers_per_plugin: Option<usize>,
   pub max_active_timers: Option<usize>,
   pub min_timer_interval_ms: Option<u64>,
   pub event_queue_capacity: Option<usize>,
@@ -458,8 +460,9 @@ impl WasmManifestLimits {
       ($($f:ident),+ $(,)?) => { $(if self.$f == Some(0) { return Err(inv(concat!("limits.", stringify!($f), " must be greater than 0"))); })+ };
     }
     nz!(
-      max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_head_hooks_per_plugin, event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories,
-      init_fuel, initial_fuel, dispose_fuel, epoch_deadline, max_invocations_per_instance, max_idle_memory_bytes, idle_ttl_ms
+      max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_head_hooks_per_plugin, max_slot_providers_per_plugin, max_template_helpers_per_plugin,
+      event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories, init_fuel, initial_fuel, dispose_fuel, epoch_deadline, max_invocations_per_instance, max_idle_memory_bytes,
+      idle_ttl_ms
     );
     if let (Some(a), Some(b)) = (self.max_stdio_line_bytes, self.max_stdio_buffer_bytes)
       && a > b
@@ -587,8 +590,9 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       SchemaType::object().field("max_event_hops", opt(num(Some(255.0))), false),
       concat!(
         "max_memory_bytes max_payload_bytes max_stdio_line_bytes max_stdio_buffer_bytes max_subscriptions ",
-        "max_provided_services maxProvidedServices max_routes_per_plugin max_head_hooks_per_plugin max_active_timers ", "min_timer_interval_ms event_queue_capacity max_table_elements max_instances ",
-        "max_tables max_memories init_fuel initial_fuel dispose_fuel epoch_deadline ", "max_invocations_per_instance max_idle_memory_bytes idle_ttl_ms"
+        "max_provided_services maxProvidedServices max_routes_per_plugin max_head_hooks_per_plugin max_slot_providers_per_plugin max_template_helpers_per_plugin max_active_timers ",
+        "min_timer_interval_ms event_queue_capacity max_table_elements max_instances ", "max_tables max_memories init_fuel initial_fuel dispose_fuel epoch_deadline ",
+        "max_invocations_per_instance max_idle_memory_bytes idle_ttl_ms"
       ),
       &u,
     )

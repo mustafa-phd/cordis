@@ -1681,7 +1681,7 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
     fn has_providers(&self) -> bool {
       true
     }
-    fn resolve_slot(&self, slot_name: &str) -> SlotFuture {
+    fn resolve_slot(&self, slot_name: &str, _props: &[u8]) -> SlotFuture {
       if slot_name != "target" {
         return Box::pin(async { Ok(None) });
       }
@@ -1904,7 +1904,7 @@ async fn slot_resolver_per_slot_provider_check_300_item_loop_and_nested_fallback
     fn has_provider_for(&self, slot_name: &str) -> bool {
       matches!(slot_name, "matched" | "outer" | "inner")
     }
-    fn resolve_slot(&self, slot_name: &str) -> SlotFuture {
+    fn resolve_slot(&self, slot_name: &str, _props: &[u8]) -> SlotFuture {
       self.calls.fetch_add(1, Ordering::SeqCst);
       match slot_name {
         "matched" => Box::pin(async { Ok(Some("<b>MATCHED</b>".to_owned())) }),
@@ -1971,7 +1971,7 @@ async fn mounted_routes_resolve_late_bound_head_and_slot_resolver_dynamically() 
     fn has_provider_for(&self, slot_name: &str) -> bool {
       slot_name == "banner"
     }
-    fn resolve_slot(&self, slot_name: &str) -> SlotFuture {
+    fn resolve_slot(&self, slot_name: &str, _props: &[u8]) -> SlotFuture {
       let val = self.0;
       let hit = slot_name == "banner";
       Box::pin(async move { Ok(hit.then(|| format!("<b>{val}</b>"))) })
@@ -2028,7 +2028,7 @@ async fn native_ssr_head_hoisting_html5_markers_attrs_response_meta_link_headers
     fn has_head_hooks(&self) -> Option<bool> {
       Some(false)
     }
-    fn resolve_slot(&self, _slot_name: &str) -> SlotFuture {
+    fn resolve_slot(&self, _slot_name: &str, _props: &[u8]) -> SlotFuture {
       Box::pin(async { Ok(None) })
     }
   }
@@ -3207,4 +3207,79 @@ fn directory_hmr_invalidates_overflowed_parents() {
     assert_eq!(log.len(), 1, "RemoveDir on /app/sub must trigger invalidation for overflowed parent");
     assert!(log[0].invalidated.contains(&page_id), "overflowed parent must be invalidated by RemoveDir: {:?}", log[0].invalidated);
   }
+}
+
+#[tokio::test]
+async fn slot_props_postcard_helpers_and_scoped_render_with_slots_and_head() {
+  use cordis_core::Context;
+  use cordis_integrity::codec::{decode_postcard_bounded, encode_postcard};
+  use cordis_ssr::{RenderHead, h};
+  use cordis_template::{SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateRequest, TemplateService, TemplateSlotResolver, TemplateSlotResolverService};
+  use std::collections::BTreeMap;
+  use std::sync::atomic::AtomicBool;
+
+  struct PropsEchoResolver;
+  impl TemplateSlotResolver for PropsEchoResolver {
+    fn has_providers(&self) -> bool {
+      true
+    }
+    fn has_provider_for(&self, slot_name: &str) -> bool {
+      slot_name == "widget"
+    }
+    fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> SlotFuture {
+      let (slot, raw) = (slot_name.to_owned(), props.to_vec());
+      Box::pin(async move {
+        assert!(!raw.is_empty(), "slot props must be non-empty postcard payload");
+        let decoded: BTreeMap<String, TemplateValue> = decode_postcard_bounded(&raw).unwrap();
+        let user = match decoded.get("user") {
+          Some(TemplateValue::String(s)) => s.as_str(),
+          other => panic!("expected string `user` prop, got {other:?}"),
+        };
+        Ok(Some(format!("<section data-slot=\"{slot}\">{user}</section>")))
+      })
+    }
+  }
+
+  let ctx = Context::new();
+  let svc = Arc::new(TemplateService::new());
+  svc
+    .register_template(
+      "page.cordis", r#"<!doctype html><html><head><title>{title}</title></head><body><h1>{shout(user)}</h1><slot name="widget">fb</slot><slot name="async_box">afb</slot></body></html>"#,
+    )
+    .unwrap();
+  svc.register_async_slot("async_box", || async { Ok("<span>ASYNC_OK</span>".to_owned()) });
+  svc
+    .try_register_postcard_host_fn("shout", 4096, |req_bytes| {
+      let args: Vec<TemplateValue> = decode_postcard_bounded(req_bytes).map_err(|e| e.to_string())?;
+      let text = match args.first() {
+        Some(TemplateValue::String(s)) => s.to_ascii_uppercase(),
+        _ => String::new(),
+      };
+      encode_postcard(&TemplateValue::String(format!("{text}!"))).map_err(|e| e.to_string())
+    })
+    .unwrap();
+  assert!(svc.has_host_fn("shout"));
+  assert!(svc.try_register_postcard_host_fn("shout", 4096, |_| Ok(Vec::new())).is_err(), "duplicate helper name must be rejected");
+
+  let mut head = RenderHead::new();
+  head.register_fn(|page| vec![h("meta").attr("name", "page-title").attr("content", page.title.clone())]);
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  let _rp = ctx.provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(TemplateSlotResolverService::new(Arc::new(PropsEchoResolver)))).unwrap();
+  let _tp = ctx.provide(Arc::clone(&svc)).unwrap();
+
+  let scoped = ctx.get_service::<TemplateService>().unwrap();
+  let permit = scoped.acquire_render_permit().await.unwrap();
+  let req = TemplateRequest { path: "page.cordis".into(), props: HashMap::from([("title".into(), TemplateValue::String("Home".into())), ("user".into(), TemplateValue::String("ada".into()))]) };
+  let resp = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), req.clone(), permit, Arc::new(AtomicBool::new(false))).await.unwrap();
+  assert!(resp.html.contains(r#"<meta name="page-title" content="Home"></head>"#), "head hook missing: {}", resp.html);
+  assert!(resp.html.contains("<h1>ADA!</h1>"), "postcard helper output missing: {}", resp.html);
+  assert!(resp.html.contains(r#"<section data-slot="widget">ada</section>"#), "slot props missing: {}", resp.html);
+  assert!(resp.html.contains("<span>ASYNC_OK</span>"), "async slot missing: {}", resp.html);
+
+  assert!(svc.unregister_host_fn("shout"));
+  assert!(!svc.has_host_fn("shout") && !svc.unregister_host_fn("shout"));
+  let permit2 = scoped.acquire_render_permit().await.unwrap();
+  let err = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), req, permit2, Arc::new(AtomicBool::new(false))).await.unwrap_err();
+  assert!(err.to_string().contains("shout"), "expected unknown helper error after unregister, got: {err}");
+  ctx.fiber().dispose().await.unwrap();
 }

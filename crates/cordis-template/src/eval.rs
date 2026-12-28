@@ -279,7 +279,7 @@ impl<'a> Props<'a> {
       }
     }
   }
-  fn for_each_merged(&self, schema: Option<&'a PropSchema>, mut f: impl FnMut(&str, &TemplateValue) -> bool) {
+  fn for_each_merged(&self, schema: Option<&'a PropSchema>, mut f: impl FnMut(&'a str, &'a TemplateValue) -> bool) {
     let stop = match self {
       Self::Empty => false,
       Self::Root(m) => m.iter().any(|(k, v)| f(k, v)),
@@ -773,6 +773,10 @@ where
             let vals = (budget.charge_alloc(n, sp)?, args_slice.iter_mut().map(|item| std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)).collect::<Result<Vec<_>, _>>()?).1;
             func(&vals.iter().map(Cow::as_ref).collect::<Vec<_>>())
           }
+          HostEntry::Postcard { func, max_payload_bytes } => {
+            let owned = if n == 0 { Vec::new() } else { (budget.charge_alloc(n, sp)?, drain_owned(args_slice, budget, sp)?).1 };
+            call_postcard_host(func, &owned, *max_payload_bytes)
+          }
         }
         .map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))?;
         budget.check_cancelled(sp)?;
@@ -905,10 +909,29 @@ fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBud
   }
   Ok(true)
 }
+fn call_postcard_host(func: &crate::ir::HostPostcardFn, args: &[TemplateValue], max_payload_bytes: usize) -> Result<TemplateValue, String> {
+  use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard_bounded};
+  let encoded = encode_postcard_bounded(args, max_payload_bytes).map_err(|e| e.to_string())?;
+  let resp = func(&encoded)?;
+  decode_postcard_with_limits::<TemplateValue>(&resp, max_payload_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| e.to_string())
+}
+fn encode_slot_props(env: &EvalEnv<'_, '_>, budget: &mut VmBudget) -> Result<Arc<[u8]>, TemplateError> {
+  let mut props = BTreeMap::new();
+  env.props.for_each_merged(env.prop_schema, |k, v| {
+    props.insert(k, v);
+    false
+  });
+  if props.is_empty() {
+    return Ok(Arc::from([]));
+  }
+  let bytes = cordis_integrity::codec::encode_postcard_bounded(&props, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES).map_err(|e| TemplateError::Codec(e.to_string()))?;
+  budget.charge_alloc(bytes.len(), SourceSpan::default())?;
+  Ok(Arc::from(bytes))
+}
 #[derive(Clone)]
 pub(crate) enum PendingSource {
   AsyncSlot(AsyncSlotProducer),
-  Resolver(TemplateSlotResolverService, Arc<str>),
+  Resolver(TemplateSlotResolverService, Arc<str>, Arc<[u8]>),
 }
 #[derive(Clone)]
 pub(crate) enum Seg {
@@ -1491,12 +1514,15 @@ impl<'a> Eval<'_, 'a> {
   fn exec_slot_fallback(&mut self, idx: u32, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let (name, fallback) = frame.prog.slots[idx as usize];
     let key = name.map_or(DEFAULT_SLOT, |n| frame.prog.pool_str(n));
-    let pending = self
-      .ctx
-      .async_slots
-      .and_then(|m| m.get(key))
-      .map(|p| PendingSource::AsyncSlot(Arc::clone(p)))
-      .or_else(|| name.map(|n| frame.prog.pool_str(n)).and_then(|s| self.ctx.slot_resolver.filter(|r| r.has_provider_for(s)).map(|r| PendingSource::Resolver(r.clone(), Arc::<str>::from(s)))));
+    let pending = if let Some(p) = self.ctx.async_slots.and_then(|m| m.get(key)) {
+      Some(PendingSource::AsyncSlot(Arc::clone(p)))
+    } else if let Some(s) = name.map(|n| frame.prog.pool_str(n))
+      && let Some(r) = self.ctx.slot_resolver.filter(|r| r.has_provider_for(s))
+    {
+      Some(PendingSource::Resolver(r.clone(), Arc::<str>::from(s), encode_slot_props(frame.env, self.budget)?))
+    } else {
+      None
+    };
     if let Some(src) = pending {
       let fb = if fallback.0 >= fallback.1 || !self.allow_async || self.depth >= self.ctx.max_component_depth {
         None

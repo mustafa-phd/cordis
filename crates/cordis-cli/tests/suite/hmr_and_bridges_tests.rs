@@ -1406,7 +1406,7 @@ async fn ssr_bridge_builder_caps_slot_output_bounds_and_priority_ordering() {
   use cordis_package_wasm::decode_postcard as dec;
   let bridge = SsrBridge::new().with_max_global_head_hooks(2).with_max_global_slot_providers(3).with_max_rendered_slot_bytes(10);
   let svc = ssr_rpc_service(bridge.clone());
-  let limits = WasmResourceLimits { max_head_hooks_per_plugin: 2, ..Default::default() };
+  let limits = WasmResourceLimits { max_head_hooks_per_plugin: 2, max_slot_providers_per_plugin: 2, ..Default::default() };
   let (o1, o2) = (WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits), WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits));
   let reg_slot = |owner: &WasmRpcCallerContext, prio: i32, slot: &str, text: &str| {
     let (svc, owner, req) =

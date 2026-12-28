@@ -54,7 +54,8 @@ mod native {
     DEFAULT_MAX_STDIO_BYTES: usize = 16 * 1024; DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024; DEFAULT_MAX_WASI_ENV_ENTRIES: usize = 64; DEFAULT_MAX_WASI_ARGS: usize = 64;
     DEFAULT_MAX_WASI_SOCKET_ADDRS: usize = 64;
     DEFAULT_MAX_SUBSCRIPTIONS: usize = 256; DEFAULT_MAX_PROVIDED_SERVICES: usize = 16; DEFAULT_MAX_EVENT_HOPS: u8 = 8; DEFAULT_MAX_ROUTES_PER_PLUGIN: usize = 64;
-    DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024; DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN: usize = 64; DEFAULT_MAX_ACTIVE_TIMERS: usize = 64; DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
+    DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024; DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN: usize = 64; DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN: usize = 64; DEFAULT_MAX_TEMPLATE_HELPERS_PER_PLUGIN: usize = 64;
+    DEFAULT_MAX_ACTIVE_TIMERS: usize = 64; DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
     DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS: u64 = 60_000; DEFAULT_MAX_OPEN_HTTP_STREAMS: usize = 16; DEFAULT_MAX_INBOUND_STREAM_BYTES: usize = 64 * 1024 * 1024;
     DEFAULT_MAX_WASI_RESOURCES: usize = 1024; DEFAULT_MAX_WASI_HTTP_RESOURCES: usize = 256; DEFAULT_WASI_HTTP_MAX_CONCURRENT_INSTANCES: usize = 8; DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
     DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES: u32 = 128; DEFAULT_POOL_TOTAL_MEMORIES: u32 = 256; DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
@@ -146,6 +147,8 @@ mod native {
     pub max_event_hops: u8,
     pub max_routes_per_plugin: usize,
     pub max_head_hooks_per_plugin: usize,
+    pub max_slot_providers_per_plugin: usize,
+    pub max_template_helpers_per_plugin: usize,
     pub max_active_timers: usize,
     pub min_timer_interval_ms: u64,
     pub max_outbound_http_timeout_ms: u64,
@@ -228,6 +231,8 @@ mod native {
         max_event_hops: DEFAULT_MAX_EVENT_HOPS,
         max_routes_per_plugin: DEFAULT_MAX_ROUTES_PER_PLUGIN,
         max_head_hooks_per_plugin: DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN,
+        max_slot_providers_per_plugin: DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN,
+        max_template_helpers_per_plugin: DEFAULT_MAX_TEMPLATE_HELPERS_PER_PLUGIN,
         max_active_timers: DEFAULT_MAX_ACTIVE_TIMERS,
         min_timer_interval_ms: DEFAULT_MIN_TIMER_INTERVAL_MS,
         max_outbound_http_timeout_ms: DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS,
@@ -314,7 +319,8 @@ mod native {
       cf!(
         min
         max_memory_bytes, max_wasm_stack_bytes, max_wasm_module_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args,
-        max_wasi_socket_addrs, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms,
+        max_wasi_socket_addrs, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_slot_providers_per_plugin,
+        max_template_helpers_per_plugin, max_active_timers, max_outbound_http_timeout_ms,
         max_open_http_streams, max_inbound_stream_bytes, max_wasi_http_host_bytes, max_wasi_http_resources, max_wasi_resources, event_queue_capacity, max_table_elements, max_instances, max_tables,
         max_memories
       );
@@ -344,8 +350,8 @@ mod native {
           (opt $($f:ident),+ $(,)?) => { $(if let Some(v) = o.$f { m.$f = Some(v); })+ };
         }
         set!(
-          max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers,
-          min_timer_interval_ms, event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories
+          max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin,
+          max_slot_providers_per_plugin, max_template_helpers_per_plugin, max_active_timers, min_timer_interval_ms, event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories
         );
         if let Some(v) = o.max_stdio_buffer_bytes {
           m.max_stdio_buffer_bytes = v;

@@ -26,7 +26,7 @@ pub trait TemplateSlotResolver: Send + Sync + 'static {
   fn has_head_hooks(&self) -> Option<bool> {
     None
   }
-  fn resolve_slot(&self, slot_name: &str) -> SlotFuture;
+  fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> SlotFuture;
 }
 #[derive(Clone)]
 pub struct TemplateSlotResolverService(Arc<dyn TemplateSlotResolver>);
@@ -43,8 +43,8 @@ impl TemplateSlotResolverService {
   pub fn has_head_hooks(&self) -> Option<bool> {
     self.0.has_head_hooks()
   }
-  pub fn resolve_slot(&self, slot_name: &str) -> SlotFuture {
-    self.0.resolve_slot(slot_name)
+  pub fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> SlotFuture {
+    self.0.resolve_slot(slot_name, props)
   }
 }
 #[derive(Clone)]
@@ -230,7 +230,7 @@ async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, S
 async fn resolve_pending_cancellable(src: PendingSource, fb_str: &str, cancel: &Arc<AtomicBool>) -> Result<String, TemplateError> {
   let mut fut: BoxFuture<'_, Result<String, TemplateError>> = match src {
     PendingSource::AsyncSlot(p) => p(),
-    PendingSource::Resolver(r, n) => Box::pin(async move { r.resolve_slot(&n).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned())) }),
+    PendingSource::Resolver(r, n, p) => Box::pin(async move { r.resolve_slot(&n, &p).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned())) }),
   };
   std::future::poll_fn(|cx| poll_cancellable(Some(cancel), None, || fut.as_mut().poll(cx)).unwrap_or_else(|e| Poll::Ready(Err(e)))).await
 }
@@ -267,7 +267,7 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
       } else {
         match src {
           PendingSource::AsyncSlot(p) => p().await,
-          PendingSource::Resolver(r, n) => r.resolve_slot(&n).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned())),
+          PendingSource::Resolver(r, n, p) => r.resolve_slot(&n, &p).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned())),
         }
       };
       res.map_err(|err| {
@@ -347,7 +347,7 @@ fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Opti
       check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?;
       let resolved = match src {
         PendingSource::AsyncSlot(prod) => prod().await.map(raw),
-        PendingSource::Resolver(resolver, slot_name) => resolver.resolve_slot(&slot_name).await.map(|opt| opt.map_or_else(|| none_fb.unwrap_or(Html::Empty), raw)),
+        PendingSource::Resolver(resolver, slot_name, props) => resolver.resolve_slot(&slot_name, &props).await.map(|opt| opt.map_or_else(|| none_fb.unwrap_or(Html::Empty), raw)),
       };
       Ok::<_, SsrError>((check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?, resolved.map_err(record_err)?).1)
     }),
