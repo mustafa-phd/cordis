@@ -468,7 +468,7 @@ impl IntegrityLedger {
     seq.checked_sub(self.evicted_count).and_then(|off| usize::try_from(off).ok()).and_then(|i| self.entries.get(i))
   }
   /// Returns the entry at `seq`, reading directly from memory when retained or recovering
-  /// and BLAKE3 leaf-hash-verifying evicted entries from the attached tile store.
+  /// and Merkle-inclusion-verifying evicted entries from the attached tile store.
   pub fn get_verified(&self, seq: u64) -> Result<Option<LedgerEntry>, IntegrityError> {
     let total = self.total_count();
     let true = seq < total else { return Ok(None) };
@@ -476,7 +476,9 @@ impl IntegrityLedger {
     if let Some(entry) = self.get(seq) {
       return Ok(Some(entry.clone()));
     }
-    self.tiles.read_verified_entry(total, seq)
+    let Some(entry) = self.tiles.read_verified_entry(total, seq)? else { return Ok(None) };
+    self.merkle_inclusion_proof(seq)?.verify_inclusion(&entry.entry_hash, &self.merkle_root())?;
+    Ok(Some(entry))
   }
   pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, LedgerEntry> {
     self.entries.iter()
