@@ -157,6 +157,16 @@ pub enum SchemaKind {
     #[serde(with = "guarded")]
     inner: Box<SchemaType>,
   },
+  UnevaluatedProperties {
+    #[serde(with = "guarded")]
+    inner: Box<SchemaType>,
+    unevaluated: ObjectAdditional,
+  },
+  UnevaluatedItems {
+    #[serde(with = "guarded")]
+    inner: Box<SchemaType>,
+    unevaluated: TupleRest,
+  },
 }
 pub struct SchemaType {
   kind: SchemaKind,
@@ -512,6 +522,12 @@ impl SchemaType {
       other => Self::new(other),
     }
   }
+  pub fn unevaluated_properties(self, unevaluated: ObjectAdditional) -> Self {
+    Self::new(SchemaKind::UnevaluatedProperties { inner: Box::new(self), unevaluated })
+  }
+  pub fn unevaluated_items(self, unevaluated: TupleRest) -> Self {
+    Self::new(SchemaKind::UnevaluatedItems { inner: Box::new(self), unevaluated })
+  }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
     if let SchemaKind::Object { fields, .. } = self.inner_kind_mut() {
       fields.extend(extra.into_iter().map(|(k, f)| (k.into(), f)));
@@ -575,7 +591,7 @@ impl SchemaType {
       SchemaKind::Conditional { .. } => "conditional",
       SchemaKind::Ref(_) => "ref",
       SchemaKind::Defs { .. } => "defs",
-      SchemaKind::PropertyNames { inner, .. } => inner.name(),
+      SchemaKind::PropertyNames { inner, .. } | SchemaKind::UnevaluatedProperties { inner, .. } | SchemaKind::UnevaluatedItems { inner, .. } => inner.name(),
       SchemaKind::Not { .. } => "not",
     }
   }
@@ -624,7 +640,9 @@ impl SchemaType {
       | SchemaKind::Ref(_)
       | SchemaKind::Defs { .. }
       | SchemaKind::PropertyNames { .. }
-      | SchemaKind::Not { .. } => None,
+      | SchemaKind::Not { .. }
+      | SchemaKind::UnevaluatedProperties { .. }
+      | SchemaKind::UnevaluatedItems { .. } => None,
       SchemaKind::Number { integer: true, .. } | SchemaKind::Integer { .. } => Some("integer"),
       SchemaKind::Map { .. } => Some("object"),
       _ => Some(self.name()),
@@ -725,6 +743,36 @@ impl SchemaType {
         out.push(("propertyNames".into(), em.node(names, depth + 1)));
       }
       SchemaKind::Not { inner } => out.push(("not".into(), em.node(inner, depth + 1))),
+      SchemaKind::UnevaluatedProperties { inner, unevaluated } => {
+        if depth + 1 < MAX_SCHEMA_DEPTH {
+          if matches!(inner.kind(), SchemaKind::UnevaluatedProperties { .. }) {
+            out.push(("allOf".into(), V::Array(vec![em.node(inner, depth + 1)])));
+          } else {
+            inner.write_json_schema(depth + 1, em, out);
+          }
+        }
+        let val = match unevaluated {
+          ObjectAdditional::Closed => V::Bool(false),
+          ObjectAdditional::Open => V::Bool(true),
+          ObjectAdditional::Schema(s) => em.node(s, depth + 1),
+        };
+        out.push(("unevaluatedProperties".into(), val));
+      }
+      SchemaKind::UnevaluatedItems { inner, unevaluated } => {
+        if depth + 1 < MAX_SCHEMA_DEPTH {
+          if matches!(inner.kind(), SchemaKind::UnevaluatedItems { .. }) {
+            out.push(("allOf".into(), V::Array(vec![em.node(inner, depth + 1)])));
+          } else {
+            inner.write_json_schema(depth + 1, em, out);
+          }
+        }
+        let val = match unevaluated {
+          TupleRest::Closed => V::Bool(false),
+          TupleRest::Open => V::Bool(true),
+          TupleRest::Schema(s) => em.node(s, depth + 1),
+        };
+        out.push(("unevaluatedItems".into(), val));
+      }
       SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } => {}
     }
   }
