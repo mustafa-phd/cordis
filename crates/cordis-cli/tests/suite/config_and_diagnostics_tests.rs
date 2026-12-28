@@ -1020,6 +1020,89 @@ async fn group_mid_batch_spawner_failure_disposes_spawned_and_preserves_state() 
   assert!(spawned.lock().unwrap().clone().unwrap().snapshot() == FiberSnapshot::Disposed && disp.load(Ordering::SeqCst) == setup.load(Ordering::SeqCst));
   group.dispose().await;
 }
+#[tokio::test]
+async fn group_remove_and_fail_reconcile_and_same_id_recreate_allow_clean_rollback() {
+  let ctx = Context::new();
+  let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let fc = Arc::clone(&fail_flag);
+  let spawner: cordis_cli::SpecSpawner = Arc::new(move |child_ctx, cfg| {
+    let id = cfg.get("id").and_then(ConfigValue::as_str).unwrap_or("");
+    let name = cfg.get("name").and_then(ConfigValue::as_str).unwrap_or("");
+    if id == "fail-me" || (name == "v2" && fc.load(Ordering::SeqCst)) {
+      return Err(CoreError::custom("intentional spawn failure"));
+    }
+    child_ctx.use_component_with(Component::new(|_| Ok(EffectOutput::None)), Arc::new(()), FiberOptions::default())
+  });
+  let group = Group::new(ctx.clone(), spawner);
+  let decl = |id: &str, name: &str| cfg_val!({ "id": ConfigValue::String(id.into()), "name": ConfigValue::String(name.into()) });
+
+  // Mixed remove + failing create, then rollback to original config restores removed child.
+  let old_cfg = vec![decl("keep", "v1"), decl("drop-me", "v1")];
+  group.reconcile(old_cfg.clone()).unwrap();
+  group.settle().await.unwrap();
+  let keep_fid = group.child("keep").unwrap().id();
+  let drop_fid = group.child("drop-me").unwrap().id();
+
+  assert!(group.reconcile(vec![decl("keep", "v1"), decl("fail-me", "v1")]).unwrap_err().to_string().contains("intentional spawn failure"));
+  ctx.flush().await;
+  assert_eq!(group.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep"]);
+  assert_eq!(group.child("keep").unwrap().id(), keep_fid);
+  assert!(group.child("drop-me").is_none());
+
+  let rollback_actions = group.reconcile(old_cfg.clone()).unwrap();
+  assert!(matches!(rollback_actions.as_slice(), [GroupAction::Create { id, .. }] if id == "drop-me"));
+  group.settle().await.unwrap();
+  assert_eq!(group.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
+  assert_eq!(group.child("keep").unwrap().id(), keep_fid);
+  assert_ne!(group.child("drop-me").unwrap().id(), drop_fid);
+
+  // Same-ID recreate failure (Remove + Create of same ID) followed by rollback recreates the ID cleanly.
+  fail_flag.store(true, Ordering::SeqCst);
+  let recreate_actions = [GroupAction::Remove { id: "drop-me".into() }, GroupAction::Create { id: "drop-me".into(), config: decl("drop-me", "v2") }];
+  assert!(group.apply_actions(&recreate_actions, Some(vec![decl("keep", "v1"), decl("drop-me", "v2")])).unwrap_err().to_string().contains("intentional spawn failure"));
+  ctx.flush().await;
+  assert_eq!(group.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep"]);
+  assert!(group.child("drop-me").is_none());
+
+  let restore_actions = group.reconcile(old_cfg).unwrap();
+  assert!(matches!(restore_actions.as_slice(), [GroupAction::Create { id, .. }] if id == "drop-me"));
+  group.settle().await.unwrap();
+  assert_eq!(group.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
+  group.dispose().await;
+}
+#[tokio::test]
+async fn include_reload_remove_and_fail_rollback_restores_disposed_children() {
+  let old_yaml = "- id: keep\n  name: item\n- id: drop-me\n  name: item\n";
+  let bad_yaml = "- id: keep\n  name: item\n- id: fail-me\n  name: item\n";
+  let ws = TestProject::new("include-reload-rollback").with_config(old_yaml);
+  let comps = ComponentMap::new();
+  comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
+  let spawner: cordis_cli::SpecSpawner = Arc::new(|child_ctx, cfg| {
+    if cfg.get("id").and_then(ConfigValue::as_str) == Some("fail-me") {
+      return Err(CoreError::custom("intentional include spawn failure"));
+    }
+    child_ctx.use_component_with(Component::new(|_| Ok(EffectOutput::None)), Arc::new(()), FiberOptions::default())
+  });
+  let (ctx, (fs, _m)) = (Context::new(), ws.local_fs());
+  let inc = Include::start_with_spawner(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps, spawner).await.unwrap();
+  inc.settle().await.unwrap();
+  assert_eq!(inc.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
+
+  // Reload removes "drop-me" then fails spawning "fail-me": effective_tree must sync to ["keep"] and clear cached_digest.
+  ws.write_file("cordis.yml", bad_yaml);
+  assert!(inc.refresh().await.unwrap_err().to_string().contains("intentional include spawn failure"));
+  ctx.flush().await;
+  assert_eq!(inc.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep"]);
+  assert_eq!(inc.effective_tree().iter().filter_map(ConfigValue::spec_id).collect::<Vec<_>>(), vec!["keep"]);
+
+  // Rolling back to the exact original file (same digest as initial load) must not be skipped and must restore "drop-me".
+  ws.write_file("cordis.yml", old_yaml);
+  inc.refresh().await.unwrap();
+  inc.settle().await.unwrap();
+  assert_eq!(inc.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
+  assert_eq!(inc.effective_tree().iter().filter_map(ConfigValue::spec_id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
+  inc.dispose().await.unwrap();
+}
 crate::common::mt_test!(group_concurrent_dispose_during_unlocked_spawn_disposes_late_fibers, async {
   let (ctx, entered, release, setup, disp, late) =
     (Context::new(), Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None::<Fiber>)));
@@ -2433,6 +2516,47 @@ allowed_provides: *shared_inject
   assert_eq!(manifest.name, "anchor-plugin");
   assert!(manifest.inject.len() == 1 && manifest.inject.contains("my-custom-svc"));
   assert!(manifest.allowed_provides.len() == 1 && manifest.allowed_provides.contains("my-custom-svc"));
+}
+
+#[test]
+fn parse_yaml_registers_anchored_quoted_merge_keys_and_enforces_alias_budgets() {
+  let yaml = "\
+double_quoted:
+  &dq \"<<\": 1
+  ref_val: *dq
+single_quoted:
+  &sq '<<': 2
+  ref_val: *sq
+tagged_quoted:
+  !!str &tq \"<<\": 3
+  ref_val: *tq
+base: &base
+  merged_key: ok
+plain_merge:
+  <<: *base
+  local: true
+";
+  let doc = parse_yaml(yaml);
+  assert!(doc.errors.is_empty(), "unexpected errors: {:?}", doc.errors);
+  let dq = doc.value.get("double_quoted").unwrap();
+  assert_eq!(dq.get("<<"), Some(&cfg_val!(1)));
+  assert_eq!(dq.get("ref_val"), Some(&cfg_val!("<<")));
+  let sq = doc.value.get("single_quoted").unwrap();
+  assert_eq!(sq.get("<<"), Some(&cfg_val!(2)));
+  assert_eq!(sq.get("ref_val"), Some(&cfg_val!("<<")));
+  let tq = doc.value.get("tagged_quoted").unwrap();
+  assert_eq!(tq.get("<<"), Some(&cfg_val!(3)));
+  assert_eq!(tq.get("ref_val"), Some(&cfg_val!("<<")));
+  let pm = doc.value.get("plain_merge").unwrap();
+  assert_eq!(pm.get("merged_key"), Some(&cfg_val!("ok")));
+  assert_eq!(pm.get("local"), Some(&cfg_val!(true)));
+  assert!(pm.get("<<").is_none());
+
+  let alias_bomb = format!("&k \"<<\": 1\nrefs: [{}]\n", vec!["*k"; 20].join(", "));
+  let node_limited = parse_yaml_with_limits(&alias_bomb, 10, 1024 * 1024);
+  assert!(node_limited.errors.iter().any(|e| e.message.contains("YAML node limit exceeded (max 10)")), "expected node limit error, got: {:?}", node_limited.errors);
+  let byte_limited = parse_yaml_with_limits(&alias_bomb, MAX_EVAL_NODES, 512);
+  assert!(byte_limited.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded (max 512)")), "expected byte limit error, got: {:?}", byte_limited.errors);
 }
 
 #[test]

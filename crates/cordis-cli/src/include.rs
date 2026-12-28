@@ -274,6 +274,9 @@ impl Group {
     let st = lock(&self.state);
     st.config.iter().filter_map(ConfigValue::spec_id).filter_map(|id| st.children.get(id).map(|f| (id.to_owned(), f.clone()))).collect()
   }
+  pub(crate) fn config_snapshot(&self) -> Vec<ConfigValue> {
+    lock(&self.state).config.clone()
+  }
   fn dispose_fibers_bg(&self, fibers: Vec<Fiber>) {
     fibers.into_iter().for_each(|f| self.ctx.spawn(Box::pin(async move { _ = f.dispose().await })));
   }
@@ -322,10 +325,10 @@ impl Group {
       for action in actions {
         if let GroupAction::Remove { id } = action {
           st.children.remove(id).map(|f| (f.begin_dispose(), removed_fibers.push(f)));
-          track_config.then(|| removed_slots.extend(st.config_index.remove(id)));
+          removed_slots.extend(st.config_index.remove(id));
         }
       }
-      (track_config && !removed_slots.is_empty()).then(|| {
+      (!removed_slots.is_empty()).then(|| {
         let mut i = 0;
         _ = (st.config.retain(|_| (!removed_slots.contains(&i), i += 1).0), st.rebuild_config_index());
       });
@@ -411,10 +414,14 @@ impl Default for IncludeConfig {
 type PrevalidatedWasmMap = HashMap<(Vec<String>, Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 impl Include {
   pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, None, None, HashMap::new()).await
+    Self::start_internal(ctx, fs, config, components, (None, None), None, HashMap::new()).await
   }
   pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, HashMap::new()).await
+    Self::start_internal(ctx, fs, config, components, (Some(wasm_loader), None), None, HashMap::new()).await
+  }
+  #[doc(hidden)]
+  pub async fn start_with_spawner(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, spawner: SpecSpawner) -> Result<Self, IncludeError> {
+    Self::start_internal(ctx, fs, config, components, (None, Some(spawner)), None, HashMap::new()).await
   }
   fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, Vec<Vec<ConfigValue>>), IncludeError> {
     let base = crate::yaml::parse_top_level_array(url, content).map_err(LoadReconcileError::Yaml)?;
@@ -425,7 +432,7 @@ impl Include {
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
     verified_boot: HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>,
   ) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), verified_boot).await
+    Self::start_internal(ctx, fs, config, components, (Some(wasm_loader), None), Some(preloaded), verified_boot).await
   }
   pub(crate) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
@@ -481,8 +488,8 @@ impl Include {
     Ok((content, ov_texts, digest))
   }
   async fn start_internal(
-    ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
-    verified_boot: HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>,
+    ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, (wasm_loader, custom_spawner): (Option<cordis_package_wasm::WasmPluginLoader>, Option<SpecSpawner>),
+    preloaded: Option<PreloadedInclude>, verified_boot: HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>,
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
@@ -494,7 +501,8 @@ impl Include {
       };
       let wasm = WasmSpawnerState::new(loader, base_dir, Arc::new(config.wasm_manifests)).with_boot_state(config.wasm_inject, verified_boot);
       let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new() };
-      (wasm, Arc::new(move |parent_ctx: &Context, decl: ConfigValue| spawn_decl_fiber(parent_ctx, decl, &env)) as SpecSpawner)
+      let spawner = custom_spawner.unwrap_or_else(|| Arc::new(move |parent_ctx: &Context, decl: ConfigValue| spawn_decl_fiber(parent_ctx, decl, &env)) as SpecSpawner);
+      (wasm, spawner)
     };
     let env = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
     let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR.to_owned() } else { config.env_separator };
@@ -573,6 +581,11 @@ impl Include {
       inner.wasm.active_revision.store(prev_active_rev, Ordering::Release);
       let mut pre = lock(&inner.wasm.prevalidated);
       inserted_keys.into_iter().for_each(|k| _ = pre.get(&k).is_some_and(|(rev, _, _)| *rev == target_rev).then(|| pre.remove(&k)));
+      drop(pre);
+      let surviving = inner.group.config_snapshot();
+      if inner.effective_tree != surviving {
+        (inner.effective_tree, inner.cached_digest) = (surviving, None);
+      }
       return Err(err);
     }
     (inner.effective_tree, inner.revision) = (effective_tree, inner.revision.wrapping_add(1));
