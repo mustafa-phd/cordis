@@ -14,16 +14,16 @@ use std::task::{Context, Poll};
 
 use cordis_integrity::codec::{decode_hex_array, encode_hex_lower};
 
-use crate::message::{LogValue, MergedLayersIter, approx_entries_bytes};
+use crate::message::{LogValue, MAX_LOG_BINDINGS, MAX_LOG_KEY_BYTES, MAX_LOG_TOTAL_BYTES, MAX_LOG_VALUE_DEPTH, MergedLayersIter, approx_entries_bytes, clamp_entries_into};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::message::{MAX_TLS_POOL_BINDING_BYTES, MAX_TLS_POOL_BINDING_ENTRIES};
 
 pub const TRACE_FLAG_SAMPLED: u8 = 0x01;
 pub const MAX_SPAN_NAME_BYTES: usize = 256;
-pub const MAX_SPAN_FIELDS: usize = 64;
-pub const MAX_SPAN_KEY_BYTES: usize = 128;
+pub const MAX_SPAN_FIELDS: usize = MAX_LOG_BINDINGS;
+pub const MAX_SPAN_KEY_BYTES: usize = MAX_LOG_KEY_BYTES;
 pub const MAX_SPAN_CHAIN_DEPTH: usize = 16;
-pub const MAX_SPAN_VALUE_DEPTH: usize = 16;
+pub const MAX_SPAN_VALUE_DEPTH: usize = MAX_LOG_VALUE_DEPTH;
 
 fn next_nonzero_u64() -> u64 {
   static SEED: LazyLock<u64> = LazyLock::new(|| {
@@ -132,6 +132,10 @@ impl SpanFieldNode {
   pub(crate) fn single_entries(&self) -> Option<&[(String, LogValue)]> {
     self.parent.is_none().then_some(&self.entries)
   }
+  #[inline]
+  pub(crate) const fn approx_bytes(&self) -> usize {
+    self.approx_bytes
+  }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
   pub(crate) fn exceeds_pool_limits(&self) -> bool {
@@ -204,45 +208,20 @@ pub(crate) struct SpanMeta {
   pub(crate) name: Arc<str>,
   pub(crate) fields: Option<SpanFieldsArc>,
 }
-fn clamp_log_value_depth(val: LogValue, depth: usize) -> LogValue {
-  match val {
-    LogValue::Array(_) | LogValue::Object(_) if depth >= MAX_SPAN_VALUE_DEPTH => LogValue::Null,
-    LogValue::Array(items) => LogValue::Array(items.into_iter().map(|v| clamp_log_value_depth(v, depth + 1)).collect()),
-    LogValue::Object(map) => LogValue::Object(
-      map
-        .into_iter()
-        .map(|(mut k, v)| {
-          k.truncate(k.floor_char_boundary(MAX_SPAN_KEY_BYTES.min(k.len())));
-          (k, clamp_log_value_depth(v, depth + 1))
-        })
-        .collect(),
-    ),
-    other => other,
-  }
-}
 fn build_span_fields<K: Into<String>>(parent: Option<&SpanFieldsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) -> Option<SpanFieldsArc> {
-  let (parent_depth, parent_total) = parent.map_or((0, 0), |p| (usize::from(p.depth), p.total_entries));
-  if parent_depth >= MAX_SPAN_CHAIN_DEPTH || parent_total >= MAX_SPAN_FIELDS {
+  let (parent_depth, parent_total, parent_bytes) = parent.map_or((0, 0, 0), |p| (usize::from(p.depth), p.total_entries, p.approx_bytes));
+  let mut rem_bytes = MAX_LOG_TOTAL_BYTES.saturating_sub(parent_bytes);
+  if parent_depth >= MAX_SPAN_CHAIN_DEPTH || parent_total >= MAX_SPAN_FIELDS || rem_bytes == 0 {
     return parent.cloned();
   }
-  let (rem, mut items) = (MAX_SPAN_FIELDS - parent_total, Vec::<(String, LogValue)>::new());
-  for (k, v) in extra {
-    let (mut k, v) = (k.into(), clamp_log_value_depth(v, 0));
-    k.truncate(k.floor_char_boundary(MAX_SPAN_KEY_BYTES.min(k.len())));
-    if let Some(ex) = items.iter_mut().find(|(ek, _)| *ek == k) {
-      ex.1 = v;
-    } else if items.len() < rem {
-      items.push((k, v));
-    } else {
-      break;
-    }
-  }
+  let mut items = Vec::new();
+  clamp_entries_into(&mut items, extra, MAX_SPAN_FIELDS - parent_total, &mut rem_bytes);
   if items.is_empty() {
     return parent.cloned();
   }
   items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
   let entries = items.into_boxed_slice();
-  let approx_bytes = parent.map_or(0, |p| p.approx_bytes).saturating_add(approx_entries_bytes(&entries));
+  let approx_bytes = parent_bytes.saturating_add(approx_entries_bytes(&entries));
   Some(Arc::new(SpanFieldNode { parent: parent.cloned(), total_entries: parent_total + entries.len(), entries, depth: (parent_depth + 1) as u8, approx_bytes }))
 }
 struct SpanSlot {

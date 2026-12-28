@@ -107,6 +107,128 @@ impl<T: Into<LogValue>> From<BTreeMap<String, T>> for LogValue {
 }
 pub const MAX_TLS_POOL_BINDING_ENTRIES: usize = 16;
 pub const MAX_TLS_POOL_BINDING_BYTES: usize = 4096;
+pub const MAX_LOG_STRING_BYTES: usize = 16 * 1024;
+pub const MAX_LOG_KEY_BYTES: usize = 128;
+pub const MAX_LOG_VALUE_DEPTH: usize = 16;
+pub const MAX_LOG_ARRAY_LEN: usize = 64;
+pub const MAX_LOG_OBJECT_ENTRIES: usize = 64;
+pub const MAX_LOG_BINDINGS: usize = 64;
+pub const MAX_LOG_ARGS: usize = 32;
+pub const MAX_LOG_TOTAL_BYTES: usize = 64 * 1024;
+
+const LOG_VALUE_BASE_BYTES: usize = std::mem::size_of::<LogValue>();
+const LOG_ENTRY_BASE_BYTES: usize = std::mem::size_of::<(String, LogValue)>();
+
+#[inline]
+fn clamp_string_in_place(s: &mut String, max_bytes: usize) {
+  if s.len() > max_bytes {
+    s.truncate(s.floor_char_boundary(max_bytes));
+    s.shrink_to_fit();
+  } else if s.capacity() > max_bytes.max(MAX_LOG_STRING_BYTES) {
+    s.shrink_to_fit();
+  }
+}
+
+#[cold]
+fn clamp_log_value_nested(val: LogValue, depth: usize, budget: &mut usize) -> LogValue {
+  if depth >= MAX_LOG_VALUE_DEPTH || *budget < LOG_VALUE_BASE_BYTES {
+    *budget = budget.saturating_sub(LOG_VALUE_BASE_BYTES);
+    return LogValue::Null;
+  }
+  *budget -= LOG_VALUE_BASE_BYTES;
+  match val {
+    LogValue::Array(items) => {
+      let mut out = Vec::with_capacity(items.len().min(MAX_LOG_ARRAY_LEN));
+      for item in items.into_iter().take(MAX_LOG_ARRAY_LEN) {
+        if *budget < LOG_VALUE_BASE_BYTES {
+          break;
+        }
+        out.push(clamp_log_value(item, depth + 1, budget));
+      }
+      LogValue::Array(out)
+    }
+    LogValue::Object(map) => {
+      let mut out = BTreeMap::new();
+      for (mut k, v) in map.into_iter().take(MAX_LOG_OBJECT_ENTRIES) {
+        if *budget < LOG_ENTRY_BASE_BYTES {
+          break;
+        }
+        let max_key = MAX_LOG_KEY_BYTES.min(budget.saturating_sub(LOG_ENTRY_BASE_BYTES));
+        clamp_string_in_place(&mut k, max_key);
+        *budget = budget.saturating_sub(std::mem::size_of::<String>().saturating_add(k.len()));
+        let clamped_v = clamp_log_value(v, depth + 1, budget);
+        out.insert(k, clamped_v);
+      }
+      LogValue::Object(out)
+    }
+    other => other,
+  }
+}
+
+#[inline]
+pub(crate) fn clamp_log_value(val: LogValue, depth: usize, budget: &mut usize) -> LogValue {
+  match val {
+    LogValue::String(mut s) => {
+      let max_len = MAX_LOG_STRING_BYTES.min(budget.saturating_sub(LOG_VALUE_BASE_BYTES));
+      clamp_string_in_place(&mut s, max_len);
+      *budget = budget.saturating_sub(LOG_VALUE_BASE_BYTES.saturating_add(s.len()));
+      LogValue::String(s)
+    }
+    LogValue::Array(_) | LogValue::Object(_) => clamp_log_value_nested(val, depth, budget),
+    other => {
+      *budget = budget.saturating_sub(LOG_VALUE_BASE_BYTES);
+      other
+    }
+  }
+}
+
+pub(crate) fn clamp_entries_into<K: Into<String>>(dst: &mut Vec<(String, LogValue)>, extra: impl IntoIterator<Item = (K, LogValue)>, max_entries: usize, budget: &mut usize) {
+  for (k, v) in extra {
+    if *budget < LOG_ENTRY_BASE_BYTES {
+      break;
+    }
+    let mut key = k.into();
+    let max_key = MAX_LOG_KEY_BYTES.min(budget.saturating_sub(LOG_ENTRY_BASE_BYTES));
+    clamp_string_in_place(&mut key, max_key);
+    let key_cost = std::mem::size_of::<String>().saturating_add(key.len());
+    if let Some(ex) = dst.iter_mut().find(|(ek, _)| *ek == key) {
+      *budget = budget.saturating_sub(key_cost);
+      ex.1 = clamp_log_value(v, 0, budget);
+    } else if dst.len() < max_entries {
+      *budget = budget.saturating_sub(key_cost);
+      dst.push((key, clamp_log_value(v, 0, budget)));
+    } else {
+      break;
+    }
+  }
+}
+
+#[inline]
+pub(crate) fn clamp_args(mut args: Vec<LogValue>) -> Vec<LogValue> {
+  if args.is_empty() {
+    return args;
+  }
+  if args.len() > MAX_LOG_ARGS {
+    args.truncate(MAX_LOG_ARGS);
+    args.shrink_to_fit();
+  } else if args.capacity() > MAX_LOG_ARGS {
+    args.shrink_to_fit();
+  }
+  let (mut budget, mut keep) = (MAX_LOG_TOTAL_BYTES, 0usize);
+  for slot in &mut args {
+    if budget < LOG_VALUE_BASE_BYTES {
+      break;
+    }
+    let val = std::mem::replace(slot, LogValue::Null);
+    *slot = clamp_log_value(val, 0, &mut budget);
+    keep += 1;
+  }
+  if keep < args.len() {
+    args.truncate(keep);
+  }
+  args
+}
+
 fn approx_log_value_bytes(v: &LogValue, depth: usize) -> usize {
   const BASE: usize = std::mem::size_of::<LogValue>();
   match v {
@@ -129,6 +251,10 @@ impl FlatBindings {
   pub(crate) fn new(entries: Vec<(String, LogValue)>) -> Self {
     let approx_bytes = approx_entries_bytes(&entries);
     Self { entries, approx_bytes }
+  }
+  #[inline]
+  pub(crate) const fn approx_bytes(&self) -> usize {
+    self.approx_bytes
   }
 }
 pub(crate) fn assign_arc<T: ?Sized>(slot: &mut Option<Arc<T>>, next: Option<&Arc<T>>) {
@@ -162,12 +288,16 @@ impl Bindings {
     if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES { self.overlay = Vec::new() } else { self.overlay.clear() }
   }
   pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&Arc<FlatBindings>>, extra: impl IntoIterator<Item = (K, LogValue)>) {
-    self.overlay.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
+    self.overlay.clear();
+    let mut budget = MAX_LOG_TOTAL_BYTES;
+    clamp_entries_into(&mut self.overlay, extra, MAX_LOG_BINDINGS, &mut budget);
     if self.overlay.len() >= 2 {
-      self.overlay.sort_by(|a, b| a.0.cmp(&b.0));
-      self.overlay.dedup_by(|later, earlier| (later.0 == earlier.0).then(|| std::mem::swap(earlier, later)).is_some());
+      self.overlay.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
     self.set_or_clear_flat_parents(span, parent);
+  }
+  pub(crate) fn approx_bytes(&self) -> usize {
+    self.span.as_deref().map_or(0, |s| s.approx_bytes()).saturating_add(self.parent.as_deref().map_or(0, |p| p.approx_bytes())).saturating_add(approx_entries_bytes(&self.overlay))
   }
   #[inline]
   fn single_slice(&self) -> Option<&[(String, LogValue)]> {
@@ -331,9 +461,13 @@ impl Message {
     let ctx = SpanContext::new(self.trace_id?, self.span_id?, self.trace_flags);
     ctx.is_valid().then_some(ctx)
   }
+  pub(crate) fn approx_bytes(&self) -> usize {
+    let args_bytes = self.args.iter().fold(self.args.capacity().saturating_sub(self.args.len()).saturating_mul(LOG_VALUE_BASE_BYTES), |a, v| a.saturating_add(approx_log_value_bytes(v, 0)));
+    std::mem::size_of::<Self>().saturating_add(self.name.len()).saturating_add(self.span_name.as_deref().map_or(0, str::len)).saturating_add(args_bytes).saturating_add(self.bindings.approx_bytes())
+  }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
     let mut out = Vec::with_capacity(128);
-    crate::format::encode_message_postcard_into(&mut out, self).map(|()| out).map_err(|()| postcard::Error::SerdeSerCustom)
+    crate::format::encode_message_postcard_into(&mut out, self, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES).map(|()| out).map_err(|_| postcard::Error::SerdeSerCustom)
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
     cordis_integrity::codec::decode_postcard_bounded(bytes)
