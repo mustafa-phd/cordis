@@ -2318,7 +2318,6 @@ impl EventBus {
   }
   #[cold]
   #[inline(never)]
-  #[allow(clippy::too_many_arguments)]
   fn emit_sync_miss<E: EventKey, A>(
     &self, shard: &EventShard, arg: &mut A, run_fast: impl FnOnce(&EventShard, &HookSnap, bool, &mut A) -> Option<Result<usize, Box<AggregateError>>>,
     run_entries: impl FnOnce(&[Arc<HookEntry>], &mut A) -> Result<usize, Box<AggregateError>>, run_traced: impl FnOnce(&mut A) -> Result<usize, Box<AggregateError>>,
@@ -2613,7 +2612,7 @@ impl EventBus {
     )
   }
   #[inline(always)]
-  #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+  #[allow(clippy::too_many_arguments)]
   fn poll_fast_async_seq<'a, P: 'static>(
     cx: &mut TaskContext<'_>, name: &'static str, shard: &'a EventShard, snap: &Arc<HookSnap>, fast: &[TypedAsyncEmit<P>], scope: &Scope, start_idx: usize, payload: Arc<P>,
     mut errors: Option<Box<ErrList>>,
