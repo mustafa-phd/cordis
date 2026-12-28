@@ -14,6 +14,7 @@ hash = ["dep:blake3"]
 pqc = ["std", "hash", "dep:fips203", "dep:fips204", "dep:zeroize"]
 ledger = ["std", "hash", "dep:cap-std", "dep:rustix"]
 c2sp = ["ledger", "pqc", "dep:base64"]
+attestation = ["pqc", "dep:base64", "dep:serde_json"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
@@ -22,6 +23,7 @@ fips203 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
