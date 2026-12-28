@@ -610,7 +610,10 @@ impl Include {
     let st = &self.state;
     let names: HashSet<String> = self.watched_urls().into_iter().filter_map(|u| u.path().rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_owned)).collect();
     let dir = st.url.join("./").unwrap_or_else(|_| st.url.clone());
-    let watcher = st.fs.watch_async_with(PathInput::from(dir), WatchOptions { filter: Some(WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)))), debounce_ms: Some(25) }).await?;
+    let watcher = st
+      .fs
+      .watch_async_with(PathInput::from(dir), WatchOptions { filter: Some(WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)))), debounce_ms: Some(25), recursive: true })
+      .await?;
     let weak = Arc::downgrade(&self.state);
     let unsub = watcher.on_event(move |_| _ = weak.upgrade().map(|s| (s.dirty_read.store(true, Ordering::SeqCst), s.watch_notify.notify_one())));
     let (bg, notify) = (self.clone(), Arc::clone(&st.watch_notify));

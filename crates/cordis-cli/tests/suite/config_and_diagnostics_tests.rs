@@ -1,33 +1,42 @@
-#![allow(unused_imports)]
+#[cfg(feature = "json")]
+use crate::common::base_config_opts;
 use crate::common::{
-  TestProject, VALID_COMPONENT_WASM as VALID_COMPONENT_WASM_A, assert_err_contains, base_config_opts, boot_runtime_with_env as boot_rt, build_static_plugin_wasm, cfg_val, host_path_env, keygen,
-  no_env_opts, obj, ps, rd, sv, wr,
+  TestProject, VALID_COMPONENT_WASM as VALID_COMPONENT_WASM_A, assert_err_contains, boot_runtime_with_env as boot_rt, build_static_plugin_wasm, cfg_val, host_path_env, keygen, no_env_opts, obj, ps,
+  rd, sv, wr,
 };
+#[cfg(feature = "server")]
+use cordis_cli::resolve_config_sync;
+#[cfg(all(feature = "builder", not(feature = "hmr")))]
+use cordis_cli::run_dev;
 use cordis_cli::{
   BUILTIN_SERVICE_FEATURES, BootOptions, CheckOptions, CheckStatus, CliAction, CliError, ComponentMap, ConfigValue, DEFAULT_ENV_PREFIX, DoctorFixStatus, DoctorOptions, EnvConfig, EnvError,
-  EnvLoadOptions, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, InfoOptions, KeygenOptions, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, NativeRuntime,
-  PatchOptions, PathSegment, SignLedgerOptions, VerifyLedgerOptions, WorkerConfig, apply_patches, build_logger, build_spec_spawner, builtin_service_feature, check_yaml_content, compiled_features,
-  format_doctor_report, format_info, interpolate_env_with, load_secret_key, load_secret_key_async, load_trust_store_from_paths, overlay_layers_to_patches, parse_args, parse_cli_config_value,
-  parse_fs_intercept, parse_logger_intercept, parse_overlay_yaml, parse_yaml, resolve_cli_env_files, resolve_config_sync, resolve_core_scalar, resolve_overlay_paths, run_doctor, run_keygen,
-  run_sign_ledger, run_verify_ledger, try_collect_info, try_resolve_env_files, validate_builtin_service_config, validate_mode_name, validate_secret_key_permissions,
+  EnvLoadOptions, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, InfoOptions, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, NativeRuntime, PatchOptions, PathSegment,
+  SignLedgerOptions, VerifyLedgerOptions, WorkerConfig, apply_patches, build_logger, build_spec_spawner, builtin_service_feature, check_yaml_content, compiled_features, format_doctor_report,
+  format_info, interpolate_env_with, load_secret_key, load_secret_key_async, load_trust_store_from_paths, overlay_layers_to_patches, parse_args, parse_cli_config_value, parse_fs_intercept,
+  parse_logger_intercept, parse_overlay_yaml, parse_yaml, resolve_cli_env_files, resolve_core_scalar, resolve_overlay_paths, run_doctor, run_sign_ledger, run_verify_ledger, try_collect_info,
+  try_resolve_env_files, validate_builtin_service_config, validate_mode_name, validate_secret_key_permissions,
 };
 #[cfg(feature = "builder")]
-use cordis_cli::{BuildError, run_dev, validate_rust_plugin_source};
+use cordis_cli::{BuildError, validate_rust_plugin_source};
 #[cfg(feature = "json")]
 use cordis_cli::{
-  ConfigFormat, ConfigOptions, ConfigOutput, DependencyGraphSnapshot, GraphFormat, REDACTED_VALUE, builtin_config_schema, decl_wasm_manifest_schema, dump_json, dump_json_array, dump_yaml,
-  export_config_json_schema, export_schema_type_json_schema, format_dependency_graph, format_report_json, matches_env_watch_path, run_check, run_config, run_schema, run_schema_file,
-  run_schema_for_type,
+  ConfigFormat, ConfigOptions, ConfigOutput, DependencyGraphSnapshot, GraphFormat, REDACTED_VALUE, dump_json, dump_json_array, dump_yaml, format_dependency_graph, format_report_json,
+  matches_env_watch_path, run_check, run_config,
 };
+#[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
+use cordis_cli::{builtin_config_schema, decl_wasm_manifest_schema, export_config_json_schema, export_schema_type_json_schema, run_schema, run_schema_file, run_schema_for_type};
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot};
 use cordis_fs::{Fs, FsProvider, LocalFs, PathInput};
 use cordis_integrity::{IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65Signature, TrustStore};
 use cordis_logger::{Exporter, LoggerIntercept, LoggerLevel, LoggerService, Message};
 use cordis_package_wasm::wasm_policy::is_forbidden_native_extension;
+#[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 use cordis_spec::SchemaType;
+#[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 use cordis_spec::schema::MAX_SCHEMA_DEPTH;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+#[cfg(feature = "builder")]
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};

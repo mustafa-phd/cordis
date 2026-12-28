@@ -1,6 +1,7 @@
-#![allow(unused_imports)]
+#[cfg(all(unix, feature = "hmr"))]
+use crate::common::spawn_dev_ready;
 use crate::common::wasm_helpers::build_static_plugin_wasm;
-use crate::common::{TestProject, VALID_COMPONENT_WASM, VALID_COMPONENT_WASM_A, VALID_COMPONENT_WASM_B, assert_err_contains, keygen, no_env_opts, ps, rd, spawn_dev_ready, sv, tmo, wr};
+use crate::common::{TestProject, VALID_COMPONENT_WASM, VALID_COMPONENT_WASM_A, VALID_COMPONENT_WASM_B, assert_err_contains, no_env_opts, ps, rd, sv, tmo, wr};
 use cordis_cli::{
   BUILTIN_TEMPLATES, BuildExec, BuildOptions, BuildRunOptions, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CheckStatus, CliAction, CliOutputOptions, ComponentMap,
   DevExec, DevOptions, DevShortcut, DoctorOptions, EnvLoadOptions, Include, IncludeConfig, KeygenOptions, PluginBuildConfig, PluginBuildOutcome, PluginToolchain, SUPPORTED_WIT_WORLDS,

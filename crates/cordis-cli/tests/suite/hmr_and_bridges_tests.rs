@@ -1,36 +1,48 @@
-#![allow(unused_imports)]
-#[cfg(feature = "builder")]
-use crate::common::dev_opts;
 #[cfg(feature = "hmr")]
 use crate::common::{
   HmrTestClient, PluginVersion, SseBodyStream, allow_unsigned_wasm_loader as test_loader, build_trapping_init_plugin_wasm, extract_body_bytes, next_hmr_event, next_sse_chunk, setup_local_fs,
   strict_wasm_loader, wait_watcher_ready, write_signed_wasm,
 };
-use crate::common::{TestProject, assert_err_contains, build_static_plugin_wasm, cfg_val, doctor_opts, md as mkd, no_env_opts, ps, wr};
+use crate::common::{TestProject, assert_err_contains, build_static_plugin_wasm, cfg_val, md as mkd, no_env_opts, ps, wr};
+#[cfg(any(feature = "json", feature = "template", all(feature = "hmr", feature = "builder")))]
+use cordis_cli::WorkerConfig;
 #[cfg(all(feature = "hmr", feature = "builder"))]
 use cordis_cli::sync_hmr_wasm_plugins;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", feature = "hmr", feature = "template"))]
 use cordis_cli::wasm_bridges::ServerRouteRegistry;
 #[cfg(feature = "ssr")]
 use cordis_cli::wasm_bridges::ssr::{MAX_COLLECTED_HEAD_BYTES, MAX_COLLECTED_HEAD_ELEMENTS, MAX_GLOBAL_HEAD_HOOKS, MAX_GLOBAL_SLOT_PROVIDERS};
 #[cfg(feature = "ssr")]
 use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
 use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
-#[cfg(feature = "builder")]
-use cordis_cli::{BuildRunOptions, DevOptions, run_dev};
-use cordis_cli::{
-  CheckOptions, CheckStatus, ComponentMap, DoctorOptions, Include, IncludeConfig, WorkerConfig, build_dependency_graph_from_value, parse_fs_intercept, parse_yaml, run_check, run_doctor,
-};
+use cordis_cli::{CheckOptions, CheckStatus, DoctorOptions, build_dependency_graph_from_value, parse_fs_intercept, parse_yaml, run_check, run_doctor};
+#[cfg(any(feature = "hmr", feature = "template"))]
+use cordis_cli::{ComponentMap, Include, IncludeConfig};
+#[cfg(all(feature = "builder", any(feature = "hmr", feature = "template")))]
+use cordis_cli::{DevOptions, run_dev};
 #[cfg(feature = "hmr")]
 use cordis_cli::{
   HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrConfig, HmrError, HmrHttpControl, HmrReloadRequest, HmrReloadResponse, JS_CONTENT_TYPE, POSTCARD_CONTENT_TYPE,
   ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr, decode_postcard, is_css_path, is_forbidden_native_extension, is_wasm_path, loopback_bind_addr,
 };
-#[cfg(feature = "template")]
+#[cfg(all(feature = "hmr", feature = "template"))]
 use cordis_cli::{TemplateServiceRegistry, register_builtin_components_with_wasm_loader};
-use cordis_core::{Component, Context, EffectOutput, FiberOptions, FiberSnapshot};
-use cordis_fs::{Fs, FsPermissionSet, FsProvider, LocalFs, MemoryFs};
-use cordis_integrity::{IntegrityLedger, MlDsa65Keypair, TrustStore, blake3_hash};
+#[cfg(any(feature = "hmr", feature = "template"))]
+use cordis_core::Component;
+#[cfg(feature = "template")]
+use cordis_core::EffectOutput;
+#[cfg(any(feature = "hmr", feature = "ssr", feature = "template"))]
+use cordis_core::{Context, FiberOptions, FiberSnapshot};
+use cordis_fs::{Fs, FsPermissionSet, LocalFs};
+#[cfg(feature = "hmr")]
+use cordis_fs::{FsProvider, MemoryFs};
+#[cfg(all(feature = "hmr", feature = "template"))]
+use cordis_integrity::IntegrityLedger;
+#[cfg(any(feature = "hmr", feature = "json"))]
+use cordis_integrity::MlDsa65Keypair;
+#[cfg(feature = "hmr")]
+use cordis_integrity::{TrustStore, blake3_hash};
+#[cfg(all(feature = "hmr", feature = "template"))]
 use cordis_logger::LoggerService;
 use cordis_package_sdk::fs::{RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest};
 #[cfg(feature = "ssr")]
@@ -38,20 +50,34 @@ use cordis_package_sdk::services::ssr::{
   FragmentBody as SsrFragmentBody, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest,
   RenderFragmentResponse, SlotProviderSource, UnregisterSlotProviderRequest,
 };
-use cordis_package_wasm::{
-  WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmPluginConfig, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits,
-  WasmRpcCallerContext, WasmTrustPolicy, WasmWasiPolicy, encode_postcard, encode_wasm_envelope, sign_wasm_artifact,
-};
+#[cfg(any(feature = "ssr", feature = "template"))]
+use cordis_package_wasm::WasmPluginHandleSlot;
+#[cfg(any(feature = "hmr", feature = "ssr", feature = "template", feature = "json"))]
+use cordis_package_wasm::WasmPluginManifest;
+#[cfg(any(feature = "hmr", feature = "json"))]
+use cordis_package_wasm::sign_wasm_artifact;
+#[cfg(feature = "hmr")]
+use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmPluginLoader, WasmWasiPolicy, encode_wasm_envelope};
+#[cfg(any(feature = "hmr", feature = "ssr", feature = "template"))]
+use cordis_package_wasm::{WasmPluginConfig, WasmPluginObserver};
+use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, encode_postcard};
 use cordis_spec::ConfigValue;
+#[cfg(all(feature = "hmr", feature = "template"))]
+use cordis_template::TEMPLATE_SERVICE_NAME;
 #[cfg(feature = "template")]
-use cordis_template::{TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateService};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use cordis_template::{TemplateConfig, TemplateService};
+#[cfg(any(feature = "hmr", feature = "template"))]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
+#[cfg(feature = "hmr")]
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "hmr")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "hmr")]
 use std::time::Duration;
 use url::Url;
 fn chk_opts(path: &Path, extra: Vec<String>) -> CheckOptions {
@@ -1485,7 +1511,10 @@ crate::common::mt_test!(dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly, async 
   let (chg_tx, mut chg_rx) = tokio::sync::mpsc::channel::<()>(8);
   let out_name = out_wasm.file_name().unwrap().to_string_lossy().into_owned();
   let out_watcher = watch_fs
-    .watch_with(out_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&out_name)))) })
+    .watch_with(
+      out_url,
+      cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&out_name)))), recursive: true },
+    )
     .unwrap();
   let out_unsub = out_watcher.on_change(move |_| {
     let _ = chg_tx.try_send(());

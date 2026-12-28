@@ -1,51 +1,68 @@
-#![allow(unused_imports)]
+#[cfg(any(feature = "builder", feature = "hmr"))]
 use crate::common;
-use crate::common::{
-  TestProject, assert_err_contains, base_worker_config, boot_runtime_with_env as boot_rt, build_static_plugin_wasm, cfg_val, keygen, no_env_opts, ps, rd, subscribe_service_notify, wait_notified, wr,
-};
+use crate::common::{TestProject, cfg_val, keygen, ps, rd, wr};
 #[cfg(feature = "builder")]
-use crate::common::{dev_opts, spawn_dev_ready};
-#[cfg(feature = "json")]
+use crate::common::{
+  assert_err_contains, base_worker_config, boot_runtime_with_env as boot_rt, build_static_plugin_wasm, dev_opts, no_env_opts, spawn_dev_ready, subscribe_service_notify, wait_notified,
+};
+#[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 use cordis_cli::export_config_json_schema;
+#[cfg(feature = "builder")]
 use cordis_cli::{
-  BootOptions, BuiltinTemplate, CheckOptions, CheckStatus, CliAction, ColorChoice, ComponentMap, CreateArgs, DEFAULT_MAX_FRAME_SIZE, DaemonConfig, DevOptions, DoctorOptions, EXIT_CODE_FATAL,
-  EXIT_CODE_RELOAD, EnvLoadOptions, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload, Include, IncludeConfig, IpcError, IpcMessage, KeygenOptions, LoadedEnv, MAX_CONFIG_FILE_BYTES,
-  MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, NativeRuntime, ScaffoldOptions, SignLedgerOptions, SignWasmOptions, SignalKind,
-  SupervisorPolicy, VerifyLedgerOptions, VerifyWasmOptions, WatchBatch, WatchDebouncer, WorkerConfig, WorkerExitStatus, build_dependency_graph_from_value, build_logger, decode_frame, encode_frame,
-  find_command, load_cli_env_for_config, load_secret_key, load_secret_key_async, load_wasm_manifest_file, lookup_config_key, lookup_config_key_with_paths, parse_args, read_bounded_string_async,
-  read_frame, resolve_config_sync, resolve_worker_wasm_capabilities, run_check, run_debounced_channel_loop, run_doctor, run_keygen, run_scaffold_with_args, run_sign_ledger, run_sign_wasm,
-  run_verify_ledger, run_verify_wasm, validate_log_rotate_spec, write_frame,
+  BootOptions, CheckOptions, CheckStatus, CliAction, DevExec, DevOptions, DoctorOptions, LoadedEnv, MAX_CONFIG_FILE_BYTES, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_MANIFEST_FILE_BYTES,
+  MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, NativeRuntime, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, atomic_write_wasm, build_dependency_graph_from_value,
+  find_command, load_secret_key_async, load_wasm_manifest_file, lookup_config_key_with_paths, parse_args, read_bounded_string_async, run_check, run_command_bounded, run_dev, run_doctor,
+  run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm, validate_rust_plugin_source,
+};
+use cordis_cli::{
+  BuiltinTemplate, ColorChoice, ComponentMap, CreateArgs, DEFAULT_MAX_FRAME_SIZE, DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload,
+  Include, IncludeConfig, IpcError, IpcMessage, ScaffoldOptions, SignalKind, SupervisorPolicy, WatchBatch, WatchDebouncer, WorkerConfig, WorkerExitStatus, build_logger, decode_frame, encode_frame,
+  load_cli_env_for_config, load_secret_key, lookup_config_key, read_frame, resolve_config_sync, resolve_worker_wasm_capabilities, run_debounced_channel_loop, run_scaffold_with_args,
+  validate_log_rotate_spec, write_frame,
 };
 #[cfg(unix)]
 use cordis_cli::{ConfigBootstrap, ExitPayload, SharedState, StartPayload, Supervisor, WorkerLaunchSpec, bind_unix_listener, create_private_socket_dir, run_supervised_worker};
-#[cfg(feature = "builder")]
-use cordis_cli::{DevExec, atomic_write_wasm, run_command_bounded, run_dev, validate_rust_plugin_source};
 #[cfg(feature = "hmr")]
 use cordis_cli::{
   HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, HmrReloadRequest, HmrServerHandle, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS, WasmHmr,
 };
 use cordis_core::{Component, Context, EffectOutput};
-use cordis_fs::{Fs, LocalFs, WatchFilter, WatchOptions};
-use cordis_integrity::{IntegrityLedger, MlDsa65Keypair};
+use cordis_fs::{Fs, LocalFs};
+#[cfg(feature = "builder")]
+use cordis_fs::{WatchFilter, WatchOptions};
+#[cfg(feature = "builder")]
+use cordis_integrity::IntegrityLedger;
+use cordis_integrity::MlDsa65Keypair;
+#[cfg(feature = "builder")]
 use cordis_logger::{LogValue, OutputFormat};
-use cordis_package_wasm::{
-  CompileOptions, ComponentOptions, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile, WasmSource, WasmTrustPolicy, decode_wasm_envelope, encode_wasm_envelope, sign_wasm_artifact,
-  wasm_signature_sidecar_path,
-};
+#[cfg(all(feature = "builder", feature = "hmr"))]
+use cordis_package_wasm::{CompileOptions, ComponentOptions, WasmSource, WasmTrustPolicy};
+#[cfg(feature = "hmr")]
+use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
+use cordis_package_wasm::{WasmPluginManifest, sign_wasm_artifact};
+#[cfg(feature = "builder")]
+use cordis_package_wasm::{decode_wasm_envelope, encode_wasm_envelope, wasm_signature_sidecar_path};
 use cordis_spec::ConfigValue;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{File, Permissions};
+#[cfg(feature = "builder")]
+use std::fs::File;
+use std::fs::Permissions;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(feature = "hmr")]
+use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(feature = "hmr")]
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::sync::{Notify, mpsc, oneshot};
+#[cfg(all(feature = "builder", feature = "hmr"))]
+use tokio::sync::oneshot;
+use tokio::sync::{Notify, mpsc};
 fn tmp_leftovers(dir: &Path) -> Vec<std::fs::DirEntry> {
   std::fs::read_dir(dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().contains(".tmp.")).collect()
 }
@@ -64,7 +81,9 @@ fn watch_suffix(dir: &Path, suffix: &'static str, debounce_ms: u64) -> (Arc<Noti
   let url = url::Url::from_directory_path(dir).unwrap();
   let n = Arc::new(Notify::new());
   let nc = Arc::clone(&n);
-  let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(debounce_ms), filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(suffix)))) }).unwrap();
+  let w = fs
+    .watch_with(url, WatchOptions { debounce_ms: Some(debounce_ms), filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(suffix)))), recursive: true })
+    .unwrap();
   let unsub = w.on_change(move |_| nc.notify_one());
   (n, move || {
     unsub();
@@ -558,7 +577,9 @@ async fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) ->
   let dir_url = url::Url::from_directory_path(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())).unwrap();
   let fname = path.file_name().unwrap().to_string_lossy().into_owned();
   let (tx, mut rx) = mpsc::channel::<()>(8);
-  let w = watch_fs.watch_with(dir_url, WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&fname)))) }).unwrap();
+  let w = watch_fs
+    .watch_with(dir_url, WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&fname)))), recursive: true })
+    .unwrap();
   let unsub = w.on_change(move |_| {
     let _ = tx.try_send(());
   });

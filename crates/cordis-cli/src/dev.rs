@@ -5,9 +5,11 @@ use crate::ensure;
 use crate::env::{CliEnvResult, EnvLoadOptions, load_cli_env_for_config, resolve_base_process_env};
 #[cfg(feature = "hmr")]
 use crate::hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr};
+#[cfg(feature = "hmr")]
 use crate::include::Include;
 use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, build_logger_async, flush_logger_async, next_debounced_batch, run_debounced_channel_loop};
 use crate::signing::BuildRunOptions;
+#[cfg(feature = "hmr")]
 use crate::wasm_host::WasmPluginTable;
 use cordis_core::lock::lock;
 use cordis_fs::{Fs, LocalFs, WatchFilter, WatchOptions, non_empty_parent, parent_dir_or_dot, resolve_relative_path};
@@ -610,7 +612,7 @@ impl WatchReloadSpec {
 }
 async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, fs_debounce_ms: u64, filter: WatchFilter, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), event: DevWatchEvent) {
   if let Ok(url) = Url::from_directory_path(dir)
-    && let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter) }).await
+    && let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: true }).await
   {
     let (tx_i, ov_i) = (sink.0.clone(), Arc::clone(sink.1));
     let unsub = w.on_change(move |_| _ = matches!(tx_i.try_send(event.clone()), Err(mpsc::error::TrySendError::Full(_))).then(|| ov_i.store(true, Ordering::Release)));

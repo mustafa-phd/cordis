@@ -8,6 +8,7 @@ mod common;
 #[cfg(feature = "runtime")]
 #[path = "../../../../tests/common_cfg_val.rs"]
 pub(crate) mod common_cfg_val;
+#[cfg(feature = "runtime")]
 #[path = "../../../../tests/common_temp_dir.rs"]
 mod common_temp_dir;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
