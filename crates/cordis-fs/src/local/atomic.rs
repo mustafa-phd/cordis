@@ -44,6 +44,18 @@ pub(super) fn flush_file(f: &mut std::fs::File, data: &[u8], sync: bool) -> io::
   sync.then(|| f.sync_all()).transpose().map(|_| ())
 }
 
+pub(super) fn sync_dir(dir: &CapDir) -> io::Result<()> {
+  #[cfg(unix)]
+  {
+    dir.open_with(Path::new("."), &SafeOpenOptions::read_only().to_cap_options(true))?.sync_all()
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = dir;
+    Ok(())
+  }
+}
+
 pub(super) struct TempFileGuard {
   parent: CapHandle,
   temp_name: String,
@@ -161,11 +173,16 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
   }
   opts.if_match.as_deref().map(|exp| match_version(url, stat_leaf_opt(pdir, &target.leaf, is_conf, false, url)?.as_ref(), exp, "local")).transpose()?;
   if opts.exclusive {
-    return target.guard.commit(&target.leaf, true).map_err(|e| err_for(is_conf, e, url, Op::Mut));
+    target.guard.commit(&target.leaf, true).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
+  } else {
+    retry_sync(
+      ATOMIC_RENAME_RETRIES + 1,
+      || target.guard.commit(&target.leaf, false).map_err(|e| (classify_io(&e, Op::DirMut) == FsErrorCode::Busy, e)).map_err(|(r, e)| (err_for(is_conf, e, url, Op::DirMut), r)),
+      |r| std::thread::sleep(std::time::Duration::from_millis(busy_retry_backoff_ms(r))),
+    )?;
   }
-  retry_sync(
-    ATOMIC_RENAME_RETRIES + 1,
-    || target.guard.commit(&target.leaf, false).map_err(|e| (classify_io(&e, Op::DirMut) == FsErrorCode::Busy, e)).map_err(|(r, e)| (err_for(is_conf, e, url, Op::DirMut), r)),
-    |r| std::thread::sleep(std::time::Duration::from_millis(busy_retry_backoff_ms(r))),
-  )
+  if opts.sync {
+    sync_dir(pdir).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
+  }
+  Ok(())
 }
