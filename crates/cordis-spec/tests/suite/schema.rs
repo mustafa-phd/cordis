@@ -659,6 +659,37 @@ fn depth_limits_and_compound_default_boundaries() {
 }
 
 #[test]
+fn recursive_ref_prevalidated_defaults_respect_max_schema_depth() {
+  let make_rec = |def_schema: SchemaType, def_val: ConfigValue| {
+    SchemaType::defs([("node", SchemaType::object().optional_field("next", SchemaType::ref_def("node")).field_with_default("def", def_schema, def_val).build())], SchemaType::ref_def("node"))
+  };
+  let nest_next = |n: usize| (0..n).fold(cfg_val!({}), |v, _| cfg_val!({ "next" => v }));
+  let check_rec_boundary = |def_schema: SchemaType, def_val: ConfigValue, ok_hops: usize| {
+    let schema = make_rec(def_schema, def_val);
+    let (ok_in, over_in) = (nest_next(ok_hops), nest_next(ok_hops + 1));
+    let resolved = schema.resolve(&ok_in).expect("expected resolution within depth limit");
+    assert!(schema.validate(&resolved).is_ok(), "resolved value must pass validate()");
+    assert_compiled_parity(&schema, &[ok_in, resolved]);
+    assert!(schema.validate(&over_in).is_ok(), "input without default should still validate at boundary");
+    assert_err_contains(schema.resolve(&over_in), "nesting depth exceeded");
+    assert_compiled_parity(&schema, &[over_in]);
+  };
+
+  // 1. Leaf default in recursive Ref object (child_depth = 2 + 2*hops < 128 => hops = 62 ok, 63 fails)
+  check_rec_boundary(s_int(), cfg_val!(7), 62);
+
+  // 2. Optional default: non-null traverses Optional layers, null matches at Optional directly
+  check_rec_boundary(s_int().optional().optional(), cfg_val!(42), 61);
+  check_rec_boundary(s_int().optional().optional(), cfg_val!(null), 62);
+
+  // 3. Nested object defaults (both 1-level and deeper nested object with inner Optional default)
+  let nested_1 = SchemaType::object().field_with_default("x", s_int(), cfg_val!(1)).build();
+  check_rec_boundary(nested_1, cfg_val!({}), 62);
+  let nested_2 = SchemaType::object().field_with_default("x", s_int().optional(), cfg_val!(1)).build();
+  check_rec_boundary(nested_2, cfg_val!({}), 61);
+}
+
+#[test]
 fn tuples_catchall_const_enum_and_default_injection_bounds() {
   let closed = SchemaType::tuple([s_str(), s_ir(Some(0), None), SchemaType::boolean()]).min_items(2).build();
   assert_eq!(closed.name(), "array");
@@ -2121,6 +2152,57 @@ fn property_names_validation_resolution_composition_and_json_schema() {
 
   let plain_js = SchemaType::map(s_int()).to_json_schema(None, None);
   assert_eq!(plain_js.get("propertyNames"), None);
+}
+
+#[test]
+fn wrapped_property_names_validates_inserted_default_keys() {
+  let wrap_pn = |inner: SchemaType, names: SchemaType| SchemaType::from(SchemaKind::PropertyNames { inner: Box::new(inner), names: Box::new(names) });
+  let min3 = SchemaType::from(SchemaKind::String { min_len: Some(3), max_len: None, one_of: None, format: None });
+  let bad_obj = SchemaType::object().field_with_default("x", s_int(), cfg_val!(1)).lenient().build();
+  let good_obj = SchemaType::object().field_with_default("good_key", s_int(), cfg_val!(1)).lenient().build();
+  let ok_in_obj = SchemaType::object().optional_field("ok_in", s_int()).lenient().build();
+
+  let build_wrapped = |obj: &SchemaType| -> Vec<(&'static str, SchemaType)> {
+    vec![
+      ("defs", wrap_pn(SchemaType::defs([("inner", obj.clone())], SchemaType::ref_def("inner")), min3.clone())),
+      ("ref", SchemaType::defs([("inner", obj.clone())], wrap_pn(SchemaType::ref_def("inner"), min3.clone()))),
+      ("all_of", wrap_pn(SchemaType::all_of([ok_in_obj.clone(), obj.clone()]), min3.clone())),
+      ("conditional", wrap_pn(SchemaType::conditional(ok_in_obj.clone(), Some(obj.clone()), None), min3.clone())),
+      ("union", wrap_pn(SchemaType::union([s_str(), obj.clone()]), min3.clone())),
+      ("optional", wrap_pn(obj.clone().optional(), min3.clone())),
+      ("nested_property_names", wrap_pn(obj.clone().property_names(s_str()), min3.clone())),
+    ]
+  };
+
+  for (label, schema) in build_wrapped(&bad_obj) {
+    let cases = [cfg_val!({}), cfg_val!({ "ok_in" => 1 }), cfg_val!({ "k" => 2 })];
+    assert!(schema.validate(&cfg_val!({})).is_ok(), "{label}: empty input should validate");
+    assert_err_contains(schema.resolve(&cfg_val!({})), "invalid property name \"x\"");
+    assert_err_contains(schema.resolve(&cfg_val!({ "ok_in" => 1 })), "invalid property name \"x\"");
+    assert_err_contains(schema.validate(&cfg_val!({ "k" => 2 })), "invalid property name \"k\"");
+    assert_compiled_parity(&schema, &cases);
+  }
+
+  for (label, schema) in build_wrapped(&good_obj) {
+    let cases = [cfg_val!({}), cfg_val!({ "ok_in" => 1 }), cfg_val!({ "k" => 2 })];
+    let resolved = schema.resolve(&cfg_val!({})).unwrap_or_else(|e| panic!("{label}: unexpected resolve error {e}"));
+    assert_eq!(resolved.get("good_key"), Some(&cfg_val!(1)), "{label}: missing default key");
+    assert!(schema.validate(&resolved).is_ok(), "{label}: resolved value must pass validate()");
+    assert_err_contains(schema.validate(&cfg_val!({ "k" => 2 })), "invalid property name \"k\"");
+    assert_compiled_parity(&schema, &cases);
+  }
+
+  // Optional wrapped PropertyNames still accepts null without error
+  let opt_good = wrap_pn(good_obj.optional(), min3.clone());
+  assert_eq!(opt_good.resolve(&cfg_val!(null)).unwrap(), cfg_val!(null));
+  assert!(opt_good.validate(&cfg_val!(null)).is_ok());
+  assert_compiled_parity(&opt_good, &[cfg_val!(null), cfg_val!({})]);
+
+  // Wrapped PropertyNames with invalid default key used inside an outer default must not be cached as valid
+  let outer = SchemaType::object().field_with_default("cfg", wrap_pn(SchemaType::all_of([ok_in_obj, bad_obj]), min3), cfg_val!({})).build();
+  assert!(outer.validate(&cfg_val!({})).is_ok());
+  assert_err_path_contains(outer.resolve(&cfg_val!({})), "$.cfg", "invalid property name \"x\"");
+  assert_compiled_parity(&outer, &[cfg_val!({})]);
 }
 
 #[test]

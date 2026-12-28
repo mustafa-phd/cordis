@@ -283,7 +283,7 @@ pub struct CompiledSchema {
   obj_lookups: Vec<(u64, SlotTable)>,
   bitmasks: Vec<u64>,
   fields: Vec<CompiledField>,
-  defaults: Vec<(u32, ConfigValue, u8, bool)>,
+  defaults: Vec<(u32, ConfigValue, u8)>,
   unions: Vec<(Span, bool, u8, [u32; 6], u32)>,
   union_tags: Vec<(Span, u64, CompiledStrSet)>,
   variants: Vec<(u32, u8)>,
@@ -339,13 +339,27 @@ impl CompiledSchema {
     }
     _ = has_refs.then(|| c.propagate_has_defaults());
     c.compute_union_kind_masks();
+    let static_depths: Vec<u8> = c.defaults.iter_mut().map(|d| std::mem::replace(&mut d.2, 0)).collect();
     for di in (0..c.defaults.len()).rev() {
-      let (node, sd) = (c.defaults[di].0, usize::from(c.defaults[di].2));
+      let (node, sd) = (c.defaults[di].0, usize::from(static_depths[di]));
       if !c.has_defaults[node as usize] && sd < MAX_SCHEMA_DEPTH && c.validate_leaf(node, &c.defaults[di].1) {
-        c.defaults[di].3 = true;
+        c.defaults[di].2 = MAX_SCHEMA_DEPTH as u8;
       } else if let Ok(out) = c.eval_node::<true, Option<ConfigValue>>(node, &c.defaults[di].1, sd, &mut { MAX_EVAL_STEPS }) {
-        c.defaults[di].3 = true;
         _ = out.map(|v| c.defaults[di].1 = v);
+        let mut lim = (sd + 1).min(MAX_SCHEMA_DEPTH);
+        if has_refs && lim < MAX_SCHEMA_DEPTH {
+          let (mut lo, mut hi) = (lim, MAX_SCHEMA_DEPTH);
+          while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if c.eval_node::<true, ()>(node, &c.defaults[di].1, mid, &mut { MAX_EVAL_STEPS }).is_ok() {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          lim = lo;
+        }
+        c.defaults[di].2 = lim as u8;
       }
     }
     c
@@ -459,7 +473,7 @@ impl CompiledSchema {
           let def_idx = f.default.as_ref().map_or(NO_IDX, |d| {
             any_def = true;
             self.bitmasks[ms + words + (i >> 6)] |= bit;
-            push_idx(&mut self.defaults, (cn, d.clone(), (depth + 1) as u8, false))
+            push_idx(&mut self.defaults, (cn, d.clone(), (depth + 1) as u8))
           });
           any_def |= chd;
           self.fields[fs + i] = (sp, cn, def_idx);
@@ -655,7 +669,8 @@ impl CompiledSchema {
           self.check_prop_name::<SILENT>(obj.7, fname, child_depth, steps)?;
         }
         let resolved =
-          if cd.3 { None } else { self.eval_node::<SILENT, Option<ConfigValue>>(node_id, &cd.1, child_depth, steps).map_err(|e| err_key::<SILENT>(e, fname))? }.unwrap_or_else(|| cd.1.clone());
+          if child_depth < usize::from(cd.2) { None } else { self.eval_node::<SILENT, Option<ConfigValue>>(node_id, &cd.1, child_depth, steps).map_err(|e| err_key::<SILENT>(e, fname))? }
+            .unwrap_or_else(|| cd.1.clone());
         cow_vec(&mut out, slice, target_cap).push((fname.to_owned(), resolved));
       }
     }
@@ -899,14 +914,30 @@ impl CompiledSchema {
           continue;
         }
         (CompiledNode::PropertyNames(in_n, names_n), v) => {
-          if let V::Object(entries) = v {
+          let in_len = if let V::Object(entries) = v {
             consume_steps::<SILENT>(steps, entries.len())?;
             for (k, _) in entries.as_slice() {
               self.check_prop_name::<SILENT>(names_n, k, d + 1, steps)?;
             }
+            entries.len()
+          } else {
+            0
+          };
+          if !M::RESOLVE {
+            (node, d) = (in_n, d + 1);
+            continue;
           }
-          (node, d) = (in_n, d + 1);
-          continue;
+          let out = self.eval_node::<SILENT, Option<ConfigValue>>(in_n, v, d + 1, steps)?;
+          if let Some(V::Object(ref resolved)) = out
+            && let Some(added) = resolved.as_slice().get(in_len..)
+            && !added.is_empty()
+          {
+            consume_steps::<SILENT>(steps, added.len())?;
+            for (k, _) in added {
+              self.check_prop_name::<SILENT>(names_n, k, d + 1, steps)?;
+            }
+          }
+          Ok(M::from_opt(out))
         }
         (CompiledNode::UnresolvedRef(sp), _) => Err(err_plain::<SILENT>(|| format!("unresolved schema reference \"{}\"", self.str_at(sp)))),
         (CompiledNode::Limit(node), _) => Err(err_plain::<SILENT>(|| if node { format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})") } else { limit_err(false) })),
