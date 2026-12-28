@@ -1800,3 +1800,96 @@ async fn wasi_stream_and_file_read_clamping_and_blocking_write_zeroes_trap() {
   assert!(bwz_err.contains("blocking-write-zeroes-and-flush"), "expected blocking-write-zeroes-and-flush trap, got: {bwz_err}");
   fiber.dispose().await.expect("dispose");
 }
+
+#[cfg(all(unix, feature = "bridges"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{MkdirRequest, ReadFileRequest, ReadFileResponse, RemoveRequest, RenameRequest, WriteFileRequest};
+
+  let tmp = TempDir::new("capdir-symlink-race");
+  let sandbox = tmp.path().join("sandbox");
+  let outside = tmp.path().join("outside");
+  let sub = sandbox.join("sub");
+  std::fs::create_dir_all(&sub).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  std::fs::write(outside.join("secret.txt"), b"SECRET_OUTSIDE").unwrap();
+
+  let fs = Fs::new();
+  let _m = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let scope = WasmFsScope::new(fs, url::Url::from_directory_path(&sandbox).unwrap()).unwrap();
+  let svc = fs_rpc_service(scope);
+  let caller = WasmRpcCallerContext::host();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let stop_bg = Arc::clone(&stop);
+  let sub_bg = sub.clone();
+  let outside_bg = outside.clone();
+  let swapper = std::thread::spawn(move || {
+    let mut toggle = false;
+    while !stop_bg.load(Ordering::Acquire) {
+      let _ = std::fs::remove_dir_all(&sub_bg);
+      let _ = std::fs::remove_file(&sub_bg);
+      if toggle {
+        let _ = std::os::unix::fs::symlink(&outside_bg, &sub_bg);
+      } else {
+        let _ = std::fs::create_dir(&sub_bg);
+      }
+      toggle = !toggle;
+    }
+  });
+
+  for i in 0..200u32 {
+    if let Ok(raw) = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sub/secret.txt".into() }).unwrap()).await {
+      let resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+      assert_ne!(resp.data, b"SECRET_OUTSIDE", "symlink race escaped on read_file at iter {i}");
+    }
+    let _ = svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "sub/pwn.txt".into(), data: b"pwned".to_vec() }).unwrap()).await;
+    let _ = svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "sub/escaped_dir".into(), recursive: false }).unwrap()).await;
+    let _ = svc.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "sub/secret.txt".into(), recursive: false, force: false }).unwrap()).await;
+    let _ = svc.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "sub/secret.txt".into(), to: "escaped.txt".into() }).unwrap()).await;
+  }
+
+  stop.store(true, Ordering::Release);
+  swapper.join().unwrap();
+
+  assert_eq!(std::fs::read(outside.join("secret.txt")).unwrap(), b"SECRET_OUTSIDE", "outside secret file must remain intact");
+  assert!(!outside.join("pwn.txt").exists(), "symlink race must never write outside sandbox");
+  assert!(!outside.join("escaped_dir").exists(), "symlink race must never mkdir outside sandbox");
+  assert!(!sandbox.join("escaped.txt").exists(), "symlink race must never rename outside file into sandbox");
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn memory_fs_missing_sub_scope_root_enforces_confinement() {
+  use cordis_fs::{Fs, MemoryFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{MkdirRequest, ReadFileRequest, ReadFileResponse, WriteFileRequest};
+
+  let mem_fs = Fs::new();
+  let _m = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
+  let workspace_url = url::Url::parse("mem:///workspace/").unwrap();
+  mem_fs.mkdir(workspace_url.clone()).await.unwrap();
+
+  let base_scope = WasmFsScope::new(mem_fs, workspace_url).unwrap();
+  // Do NOT pre-create plugin-a/ before calling sub_scope_async("plugin-a").
+  let plugin_scope = base_scope.sub_scope_async("plugin-a").await.unwrap();
+  let svc = fs_rpc_service(plugin_scope);
+  let caller = WasmRpcCallerContext::host();
+
+  // Valid mkdir and write inside plugin-a/ succeed.
+  svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "nested".into(), recursive: true }).unwrap()).await.unwrap();
+  svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "nested/ok.txt".into(), data: b"inside-plugin-a".to_vec() }).unwrap()).await.unwrap();
+  let raw = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "nested/ok.txt".into() }).unwrap()).await.unwrap();
+  let resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+  assert_eq!(resp.data, b"inside-plugin-a");
+
+  // Traversal attempts outside plugin-a/ must fail closed with "access denied".
+  for escape_path in ["../sibling/escape.txt", "../../outside.txt"] {
+    let wf = svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: escape_path.into(), data: b"escape".to_vec() }).unwrap()).await;
+    assert!(wf.as_ref().is_err_and(|e| e.contains("access denied")), "{escape_path}: write_file must fail closed, got: {wf:?}");
+    let mk = svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: escape_path.into(), recursive: true }).unwrap()).await;
+    assert!(mk.as_ref().is_err_and(|e| e.contains("access denied")), "{escape_path}: mkdir must fail closed, got: {mk:?}");
+  }
+}

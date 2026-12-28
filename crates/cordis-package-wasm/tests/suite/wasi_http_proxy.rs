@@ -1566,8 +1566,9 @@ fn build_sdk_http_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
   use std::process::Command;
   assert!(crate::common::has_wasm32_wasip2_target(), "wasm32-wasip2 target is required");
   let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir");
-  let (sdk_src_dir, target_dir) = (crates_dir.join("cordis-package-sdk"), std::env::temp_dir().join("cordis-wasm-sdk-http-guest-target"));
+  let sdk_src_dir = crates_dir.join("cordis-package-sdk");
   let dir = crate::common::TempDir::new(crate_name);
+  let target_dir = dir.path().join("target");
   let src_dir = dir.path().join("src");
   std::fs::create_dir_all(&src_dir).expect("mkdir src");
   let cargo_toml = format!(
@@ -1577,6 +1578,7 @@ fn build_sdk_http_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
   std::fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
   std::fs::write(src_dir.join("lib.rs"), lib_rs).expect("write lib.rs");
   let status = Command::new("cargo")
+    .env("CARGO_INCREMENTAL", "0")
     .arg("build")
     .arg("--manifest-path")
     .arg(dir.path().join("Cargo.toml"))
@@ -3918,4 +3920,188 @@ async fn wasi_http_outbound_hook_passthrough_preserves_bodyless_framing_streams_
   for f in [f_linj, f_lpost, f_lget, f_local_svc] {
     f.dispose().await.expect("dispose local chain");
   }
+}
+
+#[tokio::test]
+async fn wasi_http_fields_pre_budget_and_http_handle_cap() {
+  // 0. Limit validation and clamping for max_wasi_http_resources.
+  let zero_http_res = WasmResourceLimits { max_wasi_http_resources: 0, ..WasmResourceLimits::default() };
+  let zero_err = zero_http_res.validate().unwrap_err().to_string();
+  assert!(zero_err.contains("max_wasi_http_resources"), "expected max_wasi_http_resources validation error, got: {zero_err}");
+  let high = WasmResourceLimits { max_wasi_http_resources: 512, ..WasmResourceLimits::default() };
+  let low = WasmResourceLimits { max_wasi_http_resources: 32, ..WasmResourceLimits::default() };
+  assert_eq!(high.clamp_to(&low).max_wasi_http_resources, 32);
+
+  let ctx = Context::new();
+
+  // 1. 256 x 8 KiB fields.set under Minimal 4 MiB profile must fail closed in Pass 1 before allocating Vec<u8>.
+  let set_256x8k_wat = format!(
+    r#"(component
+      (import "wasi:http/types@0.2.0" (instance $http-types
+        (type $hdr-err-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
+        (export "header-error" (type $hdr-err (eq $hdr-err-def)))
+        (export "fields" (type $fields (sub resource)))
+        (export "incoming-request" (type $inc-req (sub resource)))
+        (export "response-outparam" (type $resp-out (sub resource)))
+        (export "[constructor]fields" (func (result (own $fields))))
+        (export "[method]fields.set" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list (list u8))) (result (result (error $hdr-err)))))
+      ))
+      {mem}
+      (alias export $http-types "[constructor]fields" (func $fields-new))
+      (alias export $http-types "[method]fields.set" (func $fields-set))
+      (core func $c-fields-new (canon lower (func $fields-new)))
+      (core func $c-fields-set (canon lower (func $fields-set) (memory $memory)))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "fields-new" (func $fields-new (result i32)))
+        (import "env" "fields-set" (func $fields-set (param i32 i32 i32 i32 i32 i32)))
+        (func (export "handle") (param $req i32) (param $out i32)
+          (local $f i32) (local $i i32) (local $off i32)
+          (memory.fill (i32.const 16384) (i32.const 97) (i32.const 8192))
+          (local.set $f (call $fields-new))
+          (loop $fill
+            (local.set $off (i32.add (i32.const 4096) (i32.mul (local.get $i) (i32.const 8))))
+            (i32.store (local.get $off) (i32.const 16384))
+            (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 8192))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $fill (i32.lt_u (local.get $i) (i32.const 256)))
+          )
+          (call $fields-set (local.get $f) (i32.const 1024) (i32.const 6) (i32.const 4096) (i32.const 256) (i32.const 2048))
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "fields-new" (func $c-fields-new))
+        (export "fields-set" (func $c-fields-set))
+      ))))
+      (alias export $http-types "incoming-request" (type $inc-req))
+      (alias export $http-types "response-outparam" (type $resp-out))
+      (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
+      (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
+      (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+    )"#,
+    mem = common::mem_mod_wat(2, 32768, r#"(data (i32.const 1024) "x-bulk")"#),
+  );
+  let minimal_loader = permissive_loader(WasmResourceLimits::default());
+  let (f_set, h_set) = mount_loaded(&ctx, &minimal_loader, "fields-set-256x8k", wat::parse_str(&set_256x8k_wat).unwrap()).await.unwrap();
+  let set_err = h_set.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap_err().to_string();
+  assert!(set_err.contains("header section exceeds limit") || set_err.contains("host heap budget exceeded"), "unexpected fields.set error: {set_err}");
+  f_set.dispose().await.unwrap();
+
+  // 2. fields.append and fields.entries fail closed when HostHeapBudget is exhausted.
+  let append_entries_wat = format!(
+    r#"(component
+      (import "wasi:http/types@0.2.0" (instance $http-types
+        (type $hdr-err-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
+        (export "header-error" (type $hdr-err (eq $hdr-err-def)))
+        (export "fields" (type $fields (sub resource)))
+        (export "incoming-request" (type $inc-req (sub resource)))
+        (export "response-outparam" (type $resp-out (sub resource)))
+        (export "[constructor]fields" (func (result (own $fields))))
+        (export "[method]fields.append" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list u8)) (result (result (error $hdr-err)))))
+        (export "[method]fields.entries" (func (param "self" (borrow $fields)) (result (list (tuple string (list u8))))))
+      ))
+      {mem}
+      (alias export $http-types "[constructor]fields" (func $fields-new))
+      (alias export $http-types "[method]fields.append" (func $fields-append))
+      (alias export $http-types "[method]fields.entries" (func $fields-entries))
+      (core func $c-fields-new (canon lower (func $fields-new)))
+      (core func $c-fields-append (canon lower (func $fields-append) (memory $memory)))
+      (core func $c-fields-entries (canon lower (func $fields-entries) (memory $memory) (realloc $realloc)))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "fields-new" (func $fields-new (result i32)))
+        (import "env" "fields-append" (func $fields-append (param i32 i32 i32 i32 i32 i32)))
+        (import "env" "fields-entries" (func $fields-entries (param i32 i32)))
+        (func (export "handle") (param $req i32) (param $out i32)
+          (local $f i32)
+          (memory.fill (i32.const 4096) (i32.const 120) (i32.const 2048))
+          (local.set $f (call $fields-new))
+          (call $fields-append (local.get $f) (i32.const 1024) (i32.const 5) (i32.const 4096) (i32.const 2048) (i32.const 2048))
+          (call $fields-entries (local.get $f) (i32.const 2048))
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "fields-new" (func $c-fields-new))
+        (export "fields-append" (func $c-fields-append))
+        (export "fields-entries" (func $c-fields-entries))
+      ))))
+      (alias export $http-types "incoming-request" (type $inc-req))
+      (alias export $http-types "response-outparam" (type $resp-out))
+      (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
+      (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
+      (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+    )"#,
+    mem = common::mem_mod_wat(2, 16384, r#"(data (i32.const 1024) "x-val")"#),
+  );
+  let ae_wasm = wat::parse_str(&append_entries_wat).unwrap();
+  // Budget too small for fields.append (2053 bytes + handle metadata): append traps.
+  let append_tight = permissive_loader(WasmResourceLimits { max_wasi_http_host_bytes: 1500, ..Default::default() });
+  let (f_ap, h_ap) = mount_loaded(&ctx, &append_tight, "fields-append-tight", ae_wasm.clone()).await.unwrap();
+  let ap_err = h_ap.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap_err().to_string();
+  assert!(ap_err.contains("host heap budget exceeded"), "expected append budget trap, got: {ap_err}");
+  f_ap.dispose().await.unwrap();
+
+  // Budget fits one 2053-byte header + handle metadata, but NOT the snapshot clone in fields.entries: entries traps.
+  let entries_tight = permissive_loader(WasmResourceLimits { max_wasi_http_host_bytes: 3000, ..Default::default() });
+  let (f_en, h_en) = mount_loaded(&ctx, &entries_tight, "fields-entries-tight", ae_wasm).await.unwrap();
+  let en_err = h_en.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap_err().to_string();
+  assert!(en_err.contains("host heap budget exceeded"), "expected entries budget trap, got: {en_err}");
+  f_en.dispose().await.unwrap();
+
+  // 3. Empty HTTP handles (fields, request-options, shared headers) hit max_wasi_http_resources before wasi_table starvation.
+  let handle_flood_wat = format!(
+    r#"(component
+      (import "wasi:http/types@0.2.0" (instance $http-types
+        (export "fields" (type $fields (sub resource)))
+        (export "request-options" (type $req-opts (sub resource)))
+        (export "incoming-request" (type $inc-req (sub resource)))
+        (export "response-outparam" (type $resp-out (sub resource)))
+        (export "[constructor]fields" (func (result (own $fields))))
+        (export "[constructor]request-options" (func (result (own $req-opts))))
+        (export "[method]incoming-request.headers" (func (param "self" (borrow $inc-req)) (result (own $fields))))
+      ))
+      {mem}
+      (alias export $http-types "[constructor]fields" (func $fields-new))
+      (alias export $http-types "[constructor]request-options" (func $opts-new))
+      (alias export $http-types "[method]incoming-request.headers" (func $req-hdrs))
+      (core func $c-fields-new (canon lower (func $fields-new)))
+      (core func $c-opts-new (canon lower (func $opts-new)))
+      (core func $c-req-hdrs (canon lower (func $req-hdrs)))
+      (core module $impl
+        (import "env" "memory" (memory 1))
+        (import "env" "fields-new" (func $fields-new (result i32)))
+        (import "env" "opts-new" (func $opts-new (result i32)))
+        (import "env" "req-hdrs" (func $req-hdrs (param i32) (result i32)))
+        (func (export "handle") (param $req i32) (param $out i32)
+          (local $i i32)
+          (loop $flood
+            (drop (call $fields-new))
+            (drop (call $opts-new))
+            (drop (call $req-hdrs (local.get $req)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $flood (i32.lt_u (local.get $i) (i32.const 40)))
+          )
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "fields-new" (func $c-fields-new))
+        (export "opts-new" (func $c-opts-new))
+        (export "req-hdrs" (func $c-req-hdrs))
+      ))))
+      (alias export $http-types "incoming-request" (type $inc-req))
+      (alias export $http-types "response-outparam" (type $resp-out))
+      (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
+      (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
+      (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+    )"#,
+    mem = common::mem_mod_wat(1, 8192, ""),
+  );
+  let cap_loader = permissive_loader(WasmResourceLimits { max_wasi_resources: 256, max_wasi_http_resources: 16, ..Default::default() });
+  let (f_cap, h_cap) = mount_loaded(&ctx, &cap_loader, "http-handle-cap", wat::parse_str(&handle_flood_wat).unwrap()).await.unwrap();
+  let cap_err = h_cap.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap_err().to_string();
+  assert!(cap_err.contains("WASI HTTP resource limit exceeded"), "expected HTTP resource cap trap before wasi_table exhaustion, got: {cap_err}");
+  f_cap.dispose().await.unwrap();
 }

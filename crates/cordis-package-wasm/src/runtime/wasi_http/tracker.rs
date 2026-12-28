@@ -1,5 +1,8 @@
-use super::resources::{CapturedOutgoingResponse, CapturedResponseError};
-use crate::runtime::store::HostHeapBudget;
+use super::{
+  HOST_HEAP_BUDGET_ERR,
+  resources::{CapturedOutgoingResponse, CapturedResponseError},
+};
+use crate::runtime::store::{HostHeapBudget, HostHeapReservation};
 use cordis_core::lock::lock;
 use cordis_integrity::fxhash::{FxHashMap, FxHashSet};
 use std::sync::{
@@ -12,6 +15,8 @@ use wasmtime_wasi::{
   ResourceTable,
   p2::{DynInputStream, DynOutputStream, DynPollable},
 };
+
+const WASI_HTTP_HANDLE_META_BYTES: usize = 64;
 
 fn delete_typed_resource<T: Send + 'static>(table: &mut ResourceTable, rep: u32) -> bool {
   matches!(table.delete(Resource::<T>::new_own(rep)), Err(wasmtime_wasi::ResourceTableError::HasChildren))
@@ -38,17 +43,20 @@ struct TrackedChildPollable {
   pollable_rep: u32,
   parent_rep: u32,
   has_exact_child: fn(&ResourceTable, u32, u32) -> bool,
+  _meta: HostHeapReservation,
 }
 
 struct TrackedStream {
   rep: u32,
   alive: Weak<()>,
   is_output: bool,
+  _meta: HostHeapReservation,
 }
 
 struct TrackedTypedResource {
   rep: u32,
   delete: fn(&mut ResourceTable, u32) -> bool,
+  _meta: HostHeapReservation,
 }
 
 struct TaskEntry {
@@ -73,6 +81,7 @@ pub(in super::super) struct WasiHttpTaskTracker {
   streams: FxHashMap<u32, TrackedStream>,
   resources: FxHashMap<u32, TrackedTypedResource>,
   heap_budget: HostHeapBudget,
+  max_resources: usize,
   pub(super) buffered_response: Option<Result<CapturedOutgoingResponse, CapturedResponseError>>,
   peak_tracked: usize,
   pub(super) streaming_response: bool,
@@ -143,13 +152,14 @@ impl Drop for TaskSlotGuard {
 }
 
 impl WasiHttpTaskTracker {
-  pub(in super::super) fn new(heap_budget: HostHeapBudget) -> Self {
+  pub(in super::super) fn new(heap_budget: HostHeapBudget, max_resources: usize) -> Self {
     Self {
       task_slab: None,
       child_pollables: FxHashMap::default(),
       streams: FxHashMap::default(),
       resources: FxHashMap::default(),
       heap_budget,
+      max_resources: max_resources.max(1),
       buffered_response: None,
       peak_tracked: 0,
       streaming_response: false,
@@ -180,8 +190,29 @@ impl WasiHttpTaskTracker {
     self.buffered_response.take()
   }
   #[inline]
+  fn tracked_count(&self) -> usize {
+    self.resources.len() + self.streams.len() + self.child_pollables.len()
+  }
+  #[inline]
   fn record_peak(&mut self) {
-    self.peak_tracked = self.peak_tracked.max(self.resources.len() + self.streams.len() + self.child_pollables.len())
+    self.peak_tracked = self.peak_tracked.max(self.tracked_count())
+  }
+  fn prune_stale_handles(&mut self, table: &ResourceTable) {
+    if !self.streams.is_empty() {
+      self.streams.retain(|_, s| s.alive.strong_count() > 0);
+    }
+    if !self.child_pollables.is_empty() {
+      self.child_pollables.retain(|_, p| (p.has_exact_child)(table, p.parent_rep, p.pollable_rep));
+    }
+  }
+  fn reserve_handle_slot(&mut self, table: &ResourceTable) -> wasmtime::Result<HostHeapReservation> {
+    if self.tracked_count() >= self.max_resources {
+      self.prune_stale_handles(table);
+      if self.tracked_count() >= self.max_resources {
+        return Err(wasmtime::Error::msg(format!("WASI HTTP resource limit exceeded (max {})", self.max_resources)));
+      }
+    }
+    self.heap_budget.try_reserve(WASI_HTTP_HANDLE_META_BYTES).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))
   }
   pub(super) fn reserve_task_slot(&mut self, permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>) -> (usize, TaskSlotGuard) {
     let (slab, _) = self.task_slab.get_or_insert_with(|| {
@@ -218,10 +249,22 @@ impl WasiHttpTaskTracker {
       self.resources.remove(&rep);
     }
   }
-  pub(super) fn track_stream(&mut self, rep: u32, token: &Arc<()>, is_output: bool) {
+  pub(super) fn track_stream(&mut self, table: &mut ResourceTable, rep: u32, token: &Arc<()>, is_output: bool) -> wasmtime::Result<()> {
     self.remove_rep_from_maps(rep);
-    self.streams.insert(rep, TrackedStream { rep, alive: Arc::downgrade(token), is_output });
+    let meta = match self.reserve_handle_slot(table) {
+      Ok(m) => m,
+      Err(e) => {
+        if is_output {
+          let _ = delete_typed_resource::<DynOutputStream>(table, rep);
+        } else {
+          let _ = delete_typed_resource::<DynInputStream>(table, rep);
+        }
+        return Err(e);
+      }
+    };
+    self.streams.insert(rep, TrackedStream { rep, alive: Arc::downgrade(token), is_output, _meta: meta });
     self.record_peak();
+    Ok(())
   }
   /// Aborts all in-flight outbound HTTP tasks and deletes only transient per-call
   /// `wasi:http` resources from `table` in topological order (child pollables -> streams -> parents),
@@ -254,17 +297,26 @@ impl WasiHttpTaskTracker {
       let _ = (e.delete)(table, e.rep);
     });
   }
-  pub(super) fn push_resource<T: Send + 'static>(&mut self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
+  pub(super) fn push_resource<T: Send + 'static>(&mut self, table: &mut ResourceTable, val: T) -> wasmtime::Result<Resource<T>> {
+    let meta = self.reserve_handle_slot(table)?;
     let res = table.push(val)?;
     self.remove_rep_from_maps(res.rep());
-    self.resources.insert(res.rep(), TrackedTypedResource { rep: res.rep(), delete: delete_typed_resource::<T> });
+    self.resources.insert(res.rep(), TrackedTypedResource { rep: res.rep(), delete: delete_typed_resource::<T>, _meta: meta });
     self.record_peak();
     Ok(res)
   }
-  pub(super) fn track_child_pollable<P: Send + 'static>(&mut self, pollable_rep: u32, parent_rep: u32) {
+  pub(super) fn track_child_pollable<P: Send + 'static>(&mut self, table: &mut ResourceTable, pollable_rep: u32, parent_rep: u32) -> wasmtime::Result<()> {
     self.remove_rep_from_maps(pollable_rep);
-    self.child_pollables.insert(pollable_rep, TrackedChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P> });
+    let meta = match self.reserve_handle_slot(table) {
+      Ok(m) => m,
+      Err(e) => {
+        let _ = delete_typed_resource::<DynPollable>(table, pollable_rep);
+        return Err(e);
+      }
+    };
+    self.child_pollables.insert(pollable_rep, TrackedChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P>, _meta: meta });
     self.record_peak();
+    Ok(())
   }
 }
 

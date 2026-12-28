@@ -1302,10 +1302,8 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
   fc.dispose().await.unwrap();
 
   // 4. Preopened directory leaking open-at, read-directory, read-via-stream, write-via-stream across pooled invocations.
-  let tmp = std::env::temp_dir().join(format!("cordis-wasi-fs-leak-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&tmp);
-  std::fs::create_dir_all(&tmp).unwrap();
-  std::fs::write(tmp.join("f.txt"), b"hi").unwrap();
+  let tmp = crate::common::TempDir::new("wasi-fs-leak");
+  tmp.write_file("f.txt", b"hi");
   let fs_leak_wat = r#"
     (component
       (import "wasi:io/streams@0.2.0" (instance $streams
@@ -1432,7 +1430,7 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
   "#;
   let fs_wasm = wat::parse_str(fs_leak_wat).expect("parse fs_leak_wat");
   let fs_limits = WasmResourceLimits { max_wasi_resources: 16, max_payload_bytes: 2048, max_concurrent_instances: Some(1), ..Default::default() };
-  let fs_policy = WasmWasiPolicy::new().with_preopened_dir(cordis_package_wasm::WasmWasiPreopenDir::read_write(tmp.to_string_lossy().into_owned(), "/data"));
+  let fs_policy = WasmWasiPolicy::new().with_preopened_dir(cordis_package_wasm::WasmWasiPreopenDir::read_write(tmp.path().to_string_lossy().into_owned(), "/data"));
   let fs_loader = permissive_loader(fs_limits).with_wasi_policy(fs_policy.clone());
   let fs_manifest = WasmPluginManifest::new("fs-leak").with_wasi(fs_policy);
   let fs_compiled = compile_bytes(&fs_loader, "fs-leak", fs_wasm, CompileOptions::default()).await.unwrap();
@@ -1445,7 +1443,6 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
     fh.call_event("l", vec![]).await.unwrap_or_else(|e| panic!("fs leak call {i} failed: {e}"));
   }
   ff.dispose().await.unwrap();
-  let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]

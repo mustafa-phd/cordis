@@ -4,7 +4,7 @@ use cordis_core::{
   lock::{read, write},
   {Context, CoreError, Disposable, EventKey, EventOptions, SyncMode},
 };
-use cordis_integrity::fxhash::FxHashMap;
+use cordis_integrity::fxhash::{FxHashMap, FxHashSet};
 use std::{
   cell::Cell,
   collections::hash_map::Entry,
@@ -57,6 +57,7 @@ pub struct Wire {
   pub(super) topic_count: AtomicUsize,
   pub(super) services: RwLock<FxHashMap<String, OwnedService>>,
   pub(super) service_epoch: AtomicU64,
+  pub(super) anchored_on_root: AtomicBool,
 }
 thread_local! {
   static ACTIVE_WASM_EMIT_HOPS: Cell<Option<u8>> = const { Cell::new(None) };
@@ -147,21 +148,31 @@ impl Wire {
   }
   pub fn for_context(ctx: &Context) -> Result<Arc<Self>, String> {
     let runtime_id = ctx.runtime_id();
-    if let Some(existing) = read(&WIRE_REGISTRY).get(&runtime_id).and_then(Weak::upgrade) {
-      return Ok(existing);
-    }
-    let wire = {
+    let wire = if let Some(existing) = read(&WIRE_REGISTRY).get(&runtime_id).and_then(Weak::upgrade) {
+      existing
+    } else {
       let mut reg = write(&WIRE_REGISTRY);
       if let Some(existing) = reg.get(&runtime_id).and_then(Weak::upgrade) {
-        return Ok(existing);
+        existing
+      } else {
+        let wire = Arc::new(Self {
+          runtime_id,
+          topics: RwLock::new(TopicsState::default()),
+          topic_count: AtomicUsize::new(0),
+          services: RwLock::new(FxHashMap::default()),
+          service_epoch: AtomicU64::new(0),
+          anchored_on_root: AtomicBool::new(false),
+        });
+        reg.insert(runtime_id, Arc::downgrade(&wire));
+        wire
       }
-      let wire =
-        Arc::new(Self { runtime_id, topics: RwLock::new(TopicsState::default()), topic_count: AtomicUsize::new(0), services: RwLock::new(FxHashMap::default()), service_epoch: AtomicU64::new(0) });
-      reg.insert(runtime_id, Arc::downgrade(&wire));
-      wire
     };
-    if ctx.fiber().is_root() {
-      let _ = ctx.provide_named(WASM_WIRE_SERVICE, Arc::clone(&wire));
+    if !wire.anchored_on_root.load(Ordering::Acquire)
+      && ctx.fiber().is_root()
+      && wire.anchored_on_root.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+      && ctx.provide_named(WASM_WIRE_SERVICE, Arc::clone(&wire)).is_err()
+    {
+      wire.anchored_on_root.store(false, Ordering::Release);
     }
     Ok(wire)
   }
@@ -206,7 +217,7 @@ impl Wire {
     reached
   }
   pub(super) fn unsubscribe(self: &Arc<Self>, fiber_id: u64, topic: &str) {
-    let (shared, rehome) = {
+    let (shared, candidates) = {
       let mut topics = write(&self.topics);
       let empty = topics.map.get_mut(topic).is_some_and(|bucket| {
         if let Entry::Occupied(mut entry) = bucket.subscribers.entry(fiber_id) {
@@ -222,33 +233,49 @@ impl Wire {
       }
       self.topic_count.store(topics.map.len(), Ordering::Release);
       if topics.map.is_empty() {
-        (topics.shared_listener.take().map(ActiveListener::deactivate), None)
+        (topics.shared_listener.take().map(ActiveListener::deactivate), Vec::new())
       } else if topics.shared_listener.as_ref().is_some_and(|l| l.owner_fiber_id == fiber_id) {
         let old = topics.shared_listener.take().map(ActiveListener::deactivate);
-        let next = topics.map.values().flat_map(|b| b.subscribers.iter()).next().map(|(&fid, sub)| (fid, sub.ctx.clone()));
-        (old, next)
+        let (mut seen, mut candidates, mut self_ctx) = (FxHashSet::default(), Vec::new(), None);
+        for (&fid, sub) in topics.map.values().flat_map(|b| b.subscribers.iter()) {
+          if fid == fiber_id {
+            self_ctx.get_or_insert_with(|| sub.ctx.clone());
+          } else if seen.insert(fid) {
+            candidates.push((fid, sub.ctx.clone()));
+          }
+        }
+        if let Some(ctx) = self_ctx {
+          candidates.push((fiber_id, ctx));
+        }
+        (old, candidates)
       } else {
-        (None, None)
+        (None, Vec::new())
       }
     };
     if let Some(d) = shared {
       let _ = d.dispose_sync();
     }
-    if let Some((next_fid, next_ctx)) = rehome
-      && let Ok(listener) = self.register_shared_listener(&next_ctx, next_fid)
-    {
-      let extra = {
+    for (next_fid, next_ctx) in candidates {
+      let Ok(listener) = self.register_shared_listener(&next_ctx, next_fid) else {
+        continue;
+      };
+      let (extra, done) = {
         let mut topics = write(&self.topics);
-        if !topics.map.is_empty() && topics.shared_listener.is_none() {
+        if topics.map.is_empty() || topics.shared_listener.is_some() {
+          (Some(listener.deactivate()), true)
+        } else if topics.map.values().any(|b| b.subscribers.contains_key(&next_fid)) {
           listener.activate();
           topics.shared_listener = Some(listener);
-          None
+          (None, true)
         } else {
-          Some(listener.deactivate())
+          (Some(listener.deactivate()), false)
         }
       };
       if let Some(d) = extra {
         let _ = d.dispose_sync();
+      }
+      if done {
+        break;
       }
     }
   }

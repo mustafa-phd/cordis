@@ -320,7 +320,7 @@ pub(in super::super) fn push_streaming_incoming_request_and_outparam(
 }
 impl WasmStoreState {
   pub(super) fn push_http<T: Send + 'static>(&mut self, val: T) -> wasmtime::Result<Resource<T>> {
-    Ok(self.wasi_http_tasks.push_resource(&mut self.wasi_table, val)?)
+    self.wasi_http_tasks.push_resource(&mut self.wasi_table, val)
   }
   pub(super) fn delete_http<T: Send + 'static>(&mut self, rep: Resource<T>) -> wasmtime::Result<T> {
     self.wasi_http_tasks.untrack_resource(rep.rep());
@@ -329,7 +329,7 @@ impl WasmStoreState {
   pub(super) fn subscribe_http<T: Pollable + Send + 'static>(&mut self, self_: Resource<T>) -> wasmtime::Result<Resource<DynPollable>> {
     let parent_rep = self_.rep();
     let pollable = subscribe(&mut self.wasi_table, self_)?;
-    self.wasi_http_tasks.track_child_pollable::<T>(pollable.rep(), parent_rep);
+    self.wasi_http_tasks.track_child_pollable::<T>(&mut self.wasi_table, pollable.rep(), parent_rep)?;
     Ok(pollable)
   }
   pub(super) fn mutate_fields(
@@ -397,7 +397,7 @@ impl WasmStoreState {
     let (channel, token) = (Arc::clone(&body.channel), Arc::new(()));
     let stream: DynOutputStream = Box::new(BoundedWasiOutputStream { channel, _token: Arc::clone(&token) });
     let res = self.wasi_table.push_child(stream, &self_)?;
-    self.wasi_http_tasks.track_stream(res.rep(), &token, true);
+    self.wasi_http_tasks.track_stream(&mut self.wasi_table, res.rep(), &token, true)?;
     Ok(Ok(res))
   }
   pub(super) fn capture_outgoing_response(&mut self, resp_res: Resource<WasiHttpOutgoingResponse>) -> wasmtime::Result<CapturedOutgoingResponse> {
@@ -425,7 +425,7 @@ impl WasmStoreState {
       IncomingBodySource::Streaming(inner) => Box::new(StreamingWasiInputStream { inner, pending: Bytes::new(), bytes_read: 0, eof: false, error: None, _token: Arc::clone(&token) }),
     };
     let res = self.wasi_table.push_child(stream, &self_)?;
-    self.wasi_http_tasks.track_stream(res.rep(), &token, false);
+    self.wasi_http_tasks.track_stream(&mut self.wasi_table, res.rep(), &token, false)?;
     Ok(Ok(res))
   }
 }

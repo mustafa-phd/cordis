@@ -104,7 +104,7 @@ impl FieldsInner {
     if let Err(err) = validate_header_value(value)? {
       return Ok(Err(err));
     }
-    self.append_validated_lower(name.to_ascii_lowercase(), value.to_vec())
+    self.append_validated_lower(name.to_ascii_lowercase(), value)
   }
   pub(super) fn delete_validated_lower(&mut self, lower: &str) {
     if let Some(bucket) = self.buckets.remove(lower) {
@@ -155,22 +155,39 @@ impl FieldsInner {
     inner.push_lower_entries(entries, false);
     inner
   }
-  pub(super) fn append_validated_lower(&mut self, lower: String, value: Vec<u8>) -> wasmtime::Result<Result<(), HeaderError>> {
+  pub(super) fn append_validated_lower(&mut self, lower: String, value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
     let add = lower.len().saturating_add(value.len());
     let next = self.total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
     Self::check_header_limits(self.entry_count + 1, next)?;
     if !self.reservation.try_grow(add) {
       return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
     }
-    self.push_bucket(lower, value, add);
+    self.push_bucket(lower, value.to_vec(), add);
     Ok(Ok(()))
   }
-  pub(super) fn set_validated_lower(&mut self, lower: String, values: Vec<Vec<u8>>, added_bytes: usize) -> wasmtime::Result<Result<(), HeaderError>> {
+  pub(super) fn prepare_append_validated_lower(&self, lower_len: usize, value_len: usize, budget: &HostHeapBudget) -> wasmtime::Result<(usize, HostHeapReservation)> {
+    let add = lower_len.saturating_add(value_len);
+    let next = self.total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
+    Self::check_header_limits(self.entry_count + 1, next)?;
+    let res = budget.try_reserve(add).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+    Ok((add, res))
+  }
+  pub(super) fn push_reserved_lower(&mut self, lower: String, value: Vec<u8>, add: usize, delta_res: HostHeapReservation) {
+    self.reservation.absorb(delta_res);
+    self.push_bucket(lower, value, add);
+  }
+  pub(super) fn prepare_set_validated_lower(&self, lower: &str, new_count: usize, added_bytes: usize, budget: &HostHeapBudget) -> wasmtime::Result<HostHeapReservation> {
+    let (rc, rb) = self.buckets.get(lower).map_or((0, 0), |b| (b.values.len(), b.bytes));
+    let (nc, nt) = (self.entry_count.saturating_sub(rc).saturating_add(new_count), self.total_bytes.saturating_sub(rb).saturating_add(added_bytes));
+    Self::check_header_limits(nc, nt)?;
+    budget.try_reserve(nt.saturating_sub(self.total_bytes)).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))
+  }
+  pub(super) fn set_validated_lower(&mut self, lower: String, values: Vec<Vec<u8>>, added_bytes: usize, delta_res: HostHeapReservation) -> wasmtime::Result<Result<(), HeaderError>> {
     let (rc, rb) = self.buckets.get(&lower).map_or((0, 0), |b| (b.values.len(), b.bytes));
     let (nc, nt) = (self.entry_count.saturating_sub(rc).saturating_add(values.len()), self.total_bytes.saturating_sub(rb).saturating_add(added_bytes));
-    Self::check_header_limits(nc, nt)?;
-    if !self.reservation.try_resize(nt) {
-      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+    self.reservation.absorb(delta_res);
+    if self.reservation.bytes() > nt {
+      self.reservation.shrink(self.reservation.bytes() - nt);
     }
     if values.is_empty() {
       self.buckets.remove(&lower);
@@ -305,8 +322,9 @@ impl WasiHttpFields {
       _ => self.clone_mutable(budget),
     }
   }
-  pub(super) fn snapshot(&self) -> Vec<(String, Vec<u8>)> {
-    self.inner().snapshot_entries(false)
+  pub(super) fn snapshot(&self, budget: &HostHeapBudget) -> wasmtime::Result<Vec<(String, Vec<u8>)>> {
+    let _reservation = budget.try_reserve(self.inner().total_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+    Ok(self.inner().snapshot_entries(false))
   }
   pub(super) fn share_immutable(&mut self, budget: &HostHeapBudget) -> Self {
     let arc = match &mut self.storage {
@@ -332,9 +350,12 @@ impl WasiHttpFields {
         Ok((entries, reservation))
       }
       Err(arc) => {
+        let mut reservation = budget.try_reserve(arc.total_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
         let entries = arc.snapshot_entries(!self.sanitized);
-        let kept: usize = entries.iter().map(|(k, v)| k.len().saturating_add(v.len())).sum();
-        let reservation = budget.try_reserve(kept).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+        if !self.sanitized {
+          let kept: usize = entries.iter().map(|(k, v)| k.len().saturating_add(v.len())).sum();
+          reservation.shrink(reservation.bytes().saturating_sub(kept));
+        }
         Ok((entries, reservation))
       }
     }
