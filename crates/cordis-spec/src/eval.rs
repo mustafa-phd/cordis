@@ -160,15 +160,112 @@ fn check_i64<const SILENT: bool>(val: &ConfigValue, (min, max, mult): (i64, i64,
 trait EvalMode: Default {
   const RESOLVE: bool;
   fn from_opt(o: Option<ConfigValue>) -> Self;
+  fn into_opt(self) -> Option<ConfigValue>;
 }
 impl EvalMode for () {
   const RESOLVE: bool = false;
   fn from_opt(_: Option<ConfigValue>) {}
+  fn into_opt(self) -> Option<ConfigValue> {
+    None
+  }
 }
 impl EvalMode for Option<ConfigValue> {
   const RESOLVE: bool = true;
   fn from_opt(o: Option<ConfigValue>) -> Self {
     o
+  }
+  fn into_opt(self) -> Option<ConfigValue> {
+    self
+  }
+}
+struct EvalBitSet {
+  inline: u64,
+  extra: Vec<u64>,
+}
+impl EvalBitSet {
+  const fn new() -> Self {
+    Self { inline: 0, extra: Vec::new() }
+  }
+  #[inline(always)]
+  fn set(&mut self, i: usize) {
+    if i < 64 {
+      self.inline |= 1u64 << i;
+    } else {
+      let w = (i >> 6) - 1;
+      if w >= self.extra.len() {
+        self.extra.resize(w + 1, 0);
+      }
+      self.extra[w] |= 1u64 << (i & 63);
+    }
+  }
+  #[inline(always)]
+  fn get(&self, i: usize) -> bool {
+    if i < 64 { (self.inline & (1u64 << i)) != 0 } else { self.extra.get((i >> 6) - 1).is_some_and(|&w| (w & (1u64 << (i & 63))) != 0) }
+  }
+  fn set_prefix(&mut self, n: usize) {
+    if n == 0 {
+      return;
+    }
+    if n < 64 {
+      self.inline |= (1u64 << n) - 1;
+    } else {
+      self.inline = u64::MAX;
+      let rem = n - 64;
+      let (full, tail) = (rem >> 6, rem & 63);
+      let need = full + usize::from(tail != 0);
+      if self.extra.len() < need {
+        self.extra.resize(need, 0);
+      }
+      self.extra[..full].fill(u64::MAX);
+      if tail != 0 {
+        self.extra[full] |= (1u64 << tail) - 1;
+      }
+    }
+  }
+  fn union_with(&mut self, other: &Self) {
+    self.inline |= other.inline;
+    if other.extra.len() > self.extra.len() {
+      self.extra.resize(other.extra.len(), 0);
+    }
+    self.extra.iter_mut().zip(&other.extra).for_each(|(a, &b)| *a |= b);
+  }
+  fn first_unset(&self, len: usize) -> Option<usize> {
+    if len == 0 {
+      return None;
+    }
+    let low_mask = if len >= 64 { u64::MAX } else { (1u64 << len) - 1 };
+    let miss = (!self.inline) & low_mask;
+    if miss != 0 {
+      return Some(miss.trailing_zeros() as usize);
+    }
+    if len <= 64 {
+      return None;
+    }
+    let rem = len - 64;
+    for w in 0..rem.div_ceil(64) {
+      let mask = if (w + 1) * 64 <= rem { u64::MAX } else { (1u64 << (rem & 63)) - 1 };
+      let m = (!self.extra.get(w).copied().unwrap_or(0)) & mask;
+      if m != 0 {
+        return Some(64 + (w << 6) + m.trailing_zeros() as usize);
+      }
+    }
+    None
+  }
+}
+trait Annotator {
+  const ACTIVE: bool;
+  fn mark(&mut self, idx: usize);
+}
+impl Annotator for () {
+  const ACTIVE: bool = false;
+  #[inline(always)]
+  fn mark(&mut self, _: usize) {}
+}
+impl Annotator for &mut EvalBitSet {
+  const ACTIVE: bool = true;
+  #[inline(always)]
+  fn mark(&mut self, idx: usize) {
+    self.set(idx);
   }
 }
 fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags, mult): (f64, f64, u8, Option<f64>)) -> Result<(), EvalErr> {
@@ -327,6 +424,8 @@ enum CompiledNode {
   UnresolvedRef(Span),
   PropertyNames(u32, u32),
   Not(u32),
+  UnevaluatedProperties(u32, u32),
+  UnevaluatedItems(u32, u32),
   Limit(bool),
 }
 const _: () = assert!(std::mem::size_of::<CompiledNode>() <= 16);
@@ -445,7 +544,7 @@ impl CompiledSchema {
         CompiledNode::Tuple(_) => 16,
         CompiledNode::Object(..) => 32,
         CompiledNode::Optional(inner) => 1 | masks[inner as usize],
-        CompiledNode::Ref(t) | CompiledNode::PropertyNames(t, _) => masks[t as usize],
+        CompiledNode::Ref(t) | CompiledNode::PropertyNames(t, _) | CompiledNode::UnevaluatedProperties(t, _) | CompiledNode::UnevaluatedItems(t, _) => masks[t as usize],
         CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
         CompiledNode::AllOf(vspan) => self.variant_slice(vspan).iter().fold(63u8, |a, &(v, _)| a & masks[v as usize]),
         CompiledNode::Const(ci) => 1u8 << self.vals[ci as usize].kind_idx(),
@@ -472,6 +571,7 @@ impl CompiledSchema {
       let hd = !self.has_defaults[i]
         && match self.nodes[i] {
           CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::PropertyNames(t, _) => has(t),
+          CompiledNode::UnevaluatedProperties(t, p) | CompiledNode::UnevaluatedItems(t, p) => has(t) || has(p),
           CompiledNode::Object(oid, _) => self.fields[self.objects[oid as usize].0.0 as usize..self.objects[oid as usize].0.1 as usize].iter().any(|cf| has(cf.1)) || has(self.objects[oid as usize].1),
           CompiledNode::Union(uid) => any(self.unions[uid as usize].0),
           CompiledNode::AllOf(vspan) => any(vspan),
@@ -631,6 +731,16 @@ impl CompiledSchema {
         (CompiledNode::PropertyNames(in_n, names_n), hd)
       }
       SchemaKind::Not { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, _)| (CompiledNode::Not(c), false))?,
+      SchemaKind::UnevaluatedProperties { inner, unevaluated } => {
+        let (in_n, mut hd) = self.compile_node(inner, depth + 1, defs, hr)?;
+        let pol = unevaluated.as_opt().map_or(Some(ADDL_OPEN), |o| o.map_or(Some(NO_IDX), |s| self.compile_node(s, depth + 1, defs, hr).map(|(n, shd)| (hd |= shd, n).1)))?;
+        (CompiledNode::UnevaluatedProperties(in_n, pol), hd)
+      }
+      SchemaKind::UnevaluatedItems { inner, unevaluated } => {
+        let (in_n, mut hd) = self.compile_node(inner, depth + 1, defs, hr)?;
+        let pol = unevaluated.as_opt().map_or(Some(ADDL_OPEN), |o| o.map_or(Some(NO_IDX), |s| self.compile_node(s, depth + 1, defs, hr).map(|(n, shd)| (hd |= shd, n).1)))?;
+        (CompiledNode::UnevaluatedItems(in_n, pol), hd)
+      }
     };
     (self.nodes[idx], self.has_defaults[idx]) = (node, has_def);
     Some(has_def)
@@ -696,7 +806,7 @@ impl CompiledSchema {
       consume_steps(steps, slice.len())?;
       for ((k, v), &cf) in slice.iter().zip(fields) {
         if !eq_span(bytes, cf.0, k.as_bytes()) {
-          return self.eval_object_slow::<SILENT, ()>(obj, entries, d, steps);
+          return self.eval_object_slow::<SILENT, (), ()>(obj, entries, d, steps, ());
         }
         if !self.validate_leaf(cf.1, v) {
           self.eval_node::<SILENT, ()>(cf.1, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
@@ -704,10 +814,10 @@ impl CompiledSchema {
       }
       return Ok(());
     }
-    self.eval_object_slow::<SILENT, ()>(obj, entries, d, steps)
+    self.eval_object_slow::<SILENT, (), ()>(obj, entries, d, steps, ())
   }
   #[inline(never)]
-  fn eval_object_slow<const SILENT: bool, M: EvalMode>(&self, obj: &CompiledObject, entries: &ConfigObject, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
+  fn eval_object_slow<const SILENT: bool, M: EvalMode, A: Annotator>(&self, obj: &CompiledObject, entries: &ConfigObject, d: usize, steps: &mut usize, mut ann: A) -> Result<M, EvalErr> {
     let (fields, slice, bytes) = (&self.fields[obj.0.0 as usize..obj.0.1 as usize], entries.as_slice(), self.strings.as_bytes());
     let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.5 != NO_IDX).then(|| &self.obj_lookups[obj.5 as usize]));
     check_len::<SILENT>(entries.len(), if M::RESOLVE { 0 } else { obj.3 }, obj.4, "properties")?;
@@ -721,12 +831,14 @@ impl CompiledSchema {
         self.check_prop_name::<SILENT>(obj.7, k, child_depth, steps)?;
       }
       let node_id = if let Some(idx) = if cursor < fields.len() && eq_span(bytes, fields[cursor].0, k.as_bytes()) { Some(cursor) } else { find_span(lookup, bytes, fields, |cf| cf.0, k) } {
+        ann.mark(i);
         (cursor = if idx < cursor { usize::MAX } else { idx + 1 }, seen[idx >> 6] |= 1u64 << (idx & 63), fields[idx].1).2
       } else if obj.1 >= ADDL_OPEN {
         (!SILENT || obj.1 != NO_IDX).then_some(()).ok_or(EvalErr::Mismatch(None))?;
         _ = (obj.1 == NO_IDX).then(|| first_unknown.get_or_insert(k.as_str()));
         continue;
       } else {
+        ann.mark(i);
         obj.1
       };
       if !M::RESOLVE || !self.has_defaults[node_id as usize] {
@@ -752,7 +864,9 @@ impl CompiledSchema {
         let resolved =
           if child_depth < usize::from(cd.2) { None } else { self.eval_node::<SILENT, Option<ConfigValue>>(node_id, &cd.1, child_depth, steps).map_err(|e| err_key::<SILENT>(e, fname))? }
             .unwrap_or_else(|| cd.1.clone());
-        cow_vec(&mut out, slice, target_cap).push((fname.to_owned(), resolved));
+        let vec = cow_vec(&mut out, slice, target_cap);
+        ann.mark(vec.len());
+        vec.push((fname.to_owned(), resolved));
       }
     }
     first_unknown.map_or(Ok(()), |u| Err(err_plain::<SILENT>(|| format!("unknown field \"{u}\""))))?;
@@ -799,12 +913,12 @@ impl CompiledSchema {
   }
   #[cold]
   #[inline(never)]
-  fn check_contains<const SILENT: bool>(&self, cidx: u32, arr: &[ConfigValue], d: usize, steps: &mut usize) -> Result<(), EvalErr> {
+  fn check_contains<const SILENT: bool, A: Annotator>(&self, cidx: u32, arr: &[ConfigValue], d: usize, steps: &mut usize, mut ann: A) -> Result<(), EvalErr> {
     let (cnode, min, max) = self.tuple_contains[cidx as usize];
     if min > max {
       return Err(err_plain::<SILENT>(|| format!("unsatisfiable contains bounds (minContains {min} > maxContains {max})")));
     }
-    if min == 0 && max == usize::MAX {
+    if !A::ACTIVE && min == 0 && max == usize::MAX {
       return Ok(());
     }
     if arr.len() < min {
@@ -821,11 +935,12 @@ impl CompiledSchema {
       consume_step(steps)?;
       match self.eval_val::<true>(cnode, item, d + 1, steps) {
         Ok(()) => {
+          ann.mark(i);
           matches += 1;
           if matches > max {
             return Err(err_plain::<SILENT>(|| format!("more than {max} matching items for contains")));
           }
-          if max == usize::MAX && matches >= min {
+          if !A::ACTIVE && max == usize::MAX && matches >= min {
             return Ok(());
           }
         }
@@ -990,7 +1105,7 @@ impl CompiledSchema {
           let cur = out.as_deref().unwrap_or(arr);
           unique.then(|| check_unique::<SILENT>(cur, steps)).transpose()?;
           if cidx != NO_IDX {
-            self.check_contains::<SILENT>(cidx, cur, d, steps)?;
+            self.check_contains::<SILENT, ()>(cidx, cur, d, steps, ())?;
           }
           Ok(M::from_opt(out.map(V::Array)))
         }
@@ -999,7 +1114,7 @@ impl CompiledSchema {
           if !M::RESOLVE && self.obj_fast_ok(obj, d) {
             self.eval_object_fast::<SILENT>(obj, &self.fields[obj.0.0 as usize..obj.0.1 as usize], self.strings.as_bytes(), entries, d, steps).map(|()| M::default())
           } else {
-            self.eval_object_slow::<SILENT, M>(obj, entries, d, steps)
+            self.eval_object_slow::<SILENT, M, ()>(obj, entries, d, steps, ())
           }
         }
         (CompiledNode::Optional(inner) | CompiledNode::Ref(inner), _) => {
@@ -1072,9 +1187,311 @@ impl CompiledSchema {
             Err(_) => Ok(M::default()),
           }
         }
+        (CompiledNode::UnevaluatedProperties(in_n, pol), V::Object(_)) => self.eval_unevaluated_props::<SILENT, M>(in_n, pol, val, d, steps, None),
+        (CompiledNode::UnevaluatedItems(in_n, pol), V::Array(_)) => self.eval_unevaluated_items::<SILENT, M>(in_n, pol, val, d, steps, None),
+        (CompiledNode::UnevaluatedProperties(in_n, _) | CompiledNode::UnevaluatedItems(in_n, _), _) => {
+          consume_step(steps)?;
+          (node, d) = (in_n, d + 1);
+          continue;
+        }
         (CompiledNode::UnresolvedRef(sp), _) => Err(EvalErr::Fatal(FatalKind::UnresolvedRef(sp))),
         (CompiledNode::Limit(node), _) => Err(EvalErr::Fatal(if node { FatalKind::MaxNodes } else { FatalKind::MaxDepth })),
         (_, got) => Err(err_plain::<SILENT>(|| format!("expected {}, got {}", self.node_name(node), got.kind()))),
+      };
+    }
+  }
+  #[inline(never)]
+  fn eval_unevaluated_props<const SILENT: bool, M: EvalMode>(&self, in_n: u32, pol: u32, val: &ConfigValue, d: usize, steps: &mut usize, parent: Option<&mut EvalBitSet>) -> Result<M, EvalErr> {
+    consume_step(steps)?;
+    if d + 1 >= MAX_SCHEMA_DEPTH {
+      return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+    }
+    let mut local = EvalBitSet::new();
+    let mut out = self.eval_annotated::<SILENT, M, true>(in_n, val, d + 1, steps, &mut local)?.into_opt();
+    let ConfigValue::Object(orig) = val else { unreachable!() };
+    let cur_obj = match &out {
+      Some(ConfigValue::Object(o)) => o,
+      _ => orig,
+    };
+    let slice = cur_obj.as_slice();
+    if pol == NO_IDX {
+      if let Some(i) = local.first_unset(slice.len()) {
+        let k = &slice[i].0;
+        return Err(err_key::<SILENT>(err_plain::<SILENT>(|| format!("unevaluated property \"{k}\" is not allowed")), k));
+      }
+    } else if pol == ADDL_OPEN {
+      if parent.is_some() {
+        local.set_prefix(slice.len());
+      }
+    } else {
+      let mut resolved_entries: Option<Vec<(String, ConfigValue)>> = None;
+      for (i, (k, v)) in slice.iter().enumerate() {
+        if local.get(i) {
+          continue;
+        }
+        consume_step(steps)?;
+        if !M::RESOLVE || !self.has_defaults[pol as usize] {
+          self.eval_val::<SILENT>(pol, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
+        } else if let Some(u) = self.eval_node::<SILENT, Option<ConfigValue>>(pol, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))? {
+          cow_vec(&mut resolved_entries, slice, slice.len())[i].1 = u;
+        }
+        local.set(i);
+      }
+      if let Some(entries) = resolved_entries {
+        out = Some(ConfigValue::Object(ConfigObject::from_deduped(entries, None)));
+      }
+    }
+    if let Some(p) = parent {
+      p.union_with(&local);
+    }
+    Ok(M::from_opt(out))
+  }
+  #[inline(never)]
+  fn eval_unevaluated_items<const SILENT: bool, M: EvalMode>(&self, in_n: u32, pol: u32, val: &ConfigValue, d: usize, steps: &mut usize, parent: Option<&mut EvalBitSet>) -> Result<M, EvalErr> {
+    consume_step(steps)?;
+    if d + 1 >= MAX_SCHEMA_DEPTH {
+      return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+    }
+    let mut local = EvalBitSet::new();
+    let mut out = self.eval_annotated::<SILENT, M, false>(in_n, val, d + 1, steps, &mut local)?.into_opt();
+    let ConfigValue::Array(orig) = val else { unreachable!() };
+    let cur_arr: &[ConfigValue] = match &out {
+      Some(ConfigValue::Array(a)) => a,
+      _ => orig,
+    };
+    if pol == NO_IDX {
+      if let Some(i) = local.first_unset(cur_arr.len()) {
+        return Err(err_idx::<SILENT>(err_plain::<SILENT>(|| format!("unevaluated item at index {i} is not allowed")), i));
+      }
+    } else if pol == ADDL_OPEN {
+      if parent.is_some() {
+        local.set_prefix(cur_arr.len());
+      }
+    } else {
+      let mut resolved_items: Option<Vec<ConfigValue>> = None;
+      for (i, item) in cur_arr.iter().enumerate() {
+        if local.get(i) {
+          continue;
+        }
+        consume_step(steps)?;
+        if !M::RESOLVE || !self.has_defaults[pol as usize] {
+          self.eval_val::<SILENT>(pol, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?;
+        } else if let Some(u) = self.eval_node::<SILENT, Option<ConfigValue>>(pol, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))? {
+          cow_vec(&mut resolved_items, cur_arr, cur_arr.len())[i] = u;
+        }
+        local.set(i);
+      }
+      if let Some(items) = resolved_items {
+        out = Some(ConfigValue::Array(items));
+      }
+    }
+    if let Some(p) = parent {
+      p.union_with(&local);
+    }
+    Ok(M::from_opt(out))
+  }
+  fn eval_union_annotated<const SILENT: bool, M: EvalMode, const TRACK_OBJ: bool>(&self, uid: u32, v: &ConfigValue, d: usize, steps: &mut usize, bits: &mut EvalBitSet) -> Result<M, EvalErr> {
+    consume_step(steps)?;
+    let ((vspan, exclusive, all_mask, unique_by_kind, tag_idx), cd) = (&self.unions[uid as usize], d + 1);
+    if *tag_idx != NO_IDX {
+      let ConfigValue::Object(entries) = v else { return self.union_none::<SILENT, M>(*vspan, v, d, steps) };
+      let ((field_sp, hash, (sp, l)), slice, bytes) = (&self.union_tags[*tag_idx as usize], entries.as_slice(), self.strings.as_bytes());
+      if let Some(pos) = entries.pos(self.str_at(*field_sp), Some(*hash))
+        && let Some(tv) = slice[pos].1.as_str()
+        && let Some(vi) = find_span(l.as_ref(), bytes, &self.str_spans[sp.0 as usize..sp.1 as usize], |&s| s, tv)
+      {
+        let var = self.variant_slice(*vspan)[vi].0;
+        let mut vb = EvalBitSet::new();
+        return match self.eval_annotated::<true, M, TRACK_OBJ>(var, v, cd, steps, &mut vb) {
+          Ok(m) => {
+            bits.union_with(&vb);
+            Ok(m)
+          }
+          Err(e) if e.is_fatal() => Err(e),
+          Err(_) => self.union_none::<SILENT, M>(*vspan, v, d, steps),
+        };
+      }
+      return self.union_none::<SILENT, M>(*vspan, v, d, steps);
+    }
+    let (kidx, at_limit) = (v.kind_idx(), cd >= MAX_SCHEMA_DEPTH);
+    if !at_limit && unique_by_kind[kidx] != NO_IDX {
+      let mut vb = EvalBitSet::new();
+      return match self.eval_annotated::<true, M, TRACK_OBJ>(unique_by_kind[kidx], v, cd, steps, &mut vb) {
+        Ok(m) => {
+          bits.union_with(&vb);
+          Ok(m)
+        }
+        Err(e) if e.is_fatal() => Err(e),
+        Err(_) => self.union_none::<SILENT, M>(*vspan, v, d, steps),
+      };
+    }
+    let (vbit, mut matched, mut merged) = (1u8 << kidx, None::<M>, EvalBitSet::new());
+    for &(var, _) in self.variant_slice(*vspan).iter().filter(|&&(_, m)| at_limit || ((*all_mask & vbit) != 0 && (m & vbit) != 0)) {
+      let mut vb = EvalBitSet::new();
+      if matched.is_none() {
+        match self.eval_annotated::<true, M, TRACK_OBJ>(var, v, cd, steps, &mut vb) {
+          Ok(m) => {
+            matched = Some(m);
+            merged.union_with(&vb);
+          }
+          Err(e) if e.is_fatal() => return Err(e),
+          Err(_) => {}
+        }
+      } else {
+        match self.eval_annotated::<true, (), TRACK_OBJ>(var, v, cd, steps, &mut vb) {
+          Ok(()) => {
+            if *exclusive {
+              return Err(err_plain::<SILENT>(|| format!("value matched more than one oneOf variant for a {}", v.kind())));
+            }
+            merged.union_with(&vb);
+          }
+          Err(e) if e.is_fatal() => return Err(e),
+          Err(_) => {}
+        }
+      }
+    }
+    if let Some(m) = matched {
+      bits.union_with(&merged);
+      Ok(m)
+    } else {
+      self.union_none::<SILENT, M>(*vspan, v, d, steps)
+    }
+  }
+  fn eval_annotated<const SILENT: bool, M: EvalMode, const TRACK_OBJ: bool>(&self, mut node: u32, val: &ConfigValue, mut d: usize, steps: &mut usize, bits: &mut EvalBitSet) -> Result<M, EvalErr> {
+    use ConfigValue as V;
+    loop {
+      if M::RESOLVE && !self.has_defaults[node as usize] {
+        return self.eval_annotated::<SILENT, (), TRACK_OBJ>(node, val, d, steps, bits).map(|()| M::default());
+      }
+      if d >= MAX_SCHEMA_DEPTH {
+        return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+      }
+      return match (self.nodes[node as usize], val) {
+        (CompiledNode::Object(oid, _), V::Object(entries)) if TRACK_OBJ => {
+          let mut local = EvalBitSet::new();
+          let out = self.eval_object_slow::<SILENT, M, _>(&self.objects[oid as usize], entries, d, steps, &mut local)?;
+          bits.union_with(&local);
+          Ok(out)
+        }
+        (CompiledNode::Tuple(tid), V::Array(arr)) if !TRACK_OBJ => {
+          let (prefix, rest, min, max, unique, cidx) = self.tuples[tid as usize];
+          let (_, ps, mut out) = (check_len::<SILENT>(arr.len(), min, max, "items")?, self.variant_slice(prefix), None::<Vec<ConfigValue>>);
+          let head = if M::RESOLVE { arr.len() } else { arr.len().min(ps.len()) };
+          if head > 0 {
+            consume_steps(steps, head)?;
+            for (i, item) in arr[..head].iter().enumerate() {
+              let Some(n) = ps.get(i).map(|&(n, _)| n).or((rest != NO_IDX).then_some(rest)) else { continue };
+              if !M::RESOLVE {
+                self.eval_val::<SILENT>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?;
+              } else if let Some(io) = self.eval_node::<SILENT, Option<ConfigValue>>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))? {
+                cow_vec(&mut out, arr, arr.len())[i] = io;
+              }
+            }
+          }
+          if !M::RESOLVE && rest != NO_IDX && arr.len() > ps.len() {
+            self.validate_array_items::<SILENT>(rest, &arr[ps.len()..], d, ps.len(), steps)?;
+          }
+          let cur = out.as_deref().unwrap_or(arr);
+          unique.then(|| check_unique::<SILENT>(cur, steps)).transpose()?;
+          let mut local = EvalBitSet::new();
+          if rest != NO_IDX {
+            local.set_prefix(cur.len());
+            if cidx != NO_IDX {
+              self.check_contains::<SILENT, ()>(cidx, cur, d, steps, ())?;
+            }
+          } else {
+            local.set_prefix(ps.len().min(cur.len()));
+            if cidx != NO_IDX {
+              self.check_contains::<SILENT, _>(cidx, cur, d, steps, &mut local)?;
+            }
+          }
+          bits.union_with(&local);
+          Ok(M::from_opt(out.map(V::Array)))
+        }
+        (CompiledNode::Optional(inner) | CompiledNode::Ref(inner), _) => {
+          matches!(self.nodes[node as usize], CompiledNode::Ref(_)).then(|| consume_step(steps)).transpose()?;
+          ((node, d) = (inner, d + 1));
+          continue;
+        }
+        (CompiledNode::Union(uid), v) => self.eval_union_annotated::<SILENT, M, TRACK_OBJ>(uid, v, d, steps, bits),
+        (CompiledNode::AllOf(vspan), v) => {
+          consume_step(steps)?;
+          let mut local = EvalBitSet::new();
+          if !M::RESOLVE {
+            self.variant_slice(vspan).iter().try_for_each(|&(var, _)| self.eval_annotated::<SILENT, (), TRACK_OBJ>(var, v, d + 1, steps, &mut local))?;
+            bits.union_with(&local);
+            Ok(M::default())
+          } else {
+            let res = self.variant_slice(vspan).iter().try_fold(None::<ConfigValue>, |cur, &(var, _)| {
+              self.eval_annotated::<SILENT, Option<ConfigValue>, TRACK_OBJ>(var, cur.as_ref().unwrap_or(v), d + 1, steps, &mut local).map(|o| o.or(cur))
+            })?;
+            bits.union_with(&local);
+            Ok(M::from_opt(res))
+          }
+        }
+        (CompiledNode::Conditional(ci), v) => {
+          consume_step(steps)?;
+          if d + 1 >= MAX_SCHEMA_DEPTH {
+            return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+          }
+          let (if_n, then_n, else_n) = self.conditionals[ci as usize];
+          let mut if_bits = EvalBitSet::new();
+          match self.eval_annotated::<true, (), TRACK_OBJ>(if_n, v, d + 1, steps, &mut if_bits) {
+            Ok(()) => {
+              if then_n == NO_IDX {
+                bits.union_with(&if_bits);
+                return Ok(M::default());
+              }
+              let mut then_bits = EvalBitSet::new();
+              let out = self.eval_annotated::<SILENT, M, TRACK_OBJ>(then_n, v, d + 1, steps, &mut then_bits)?;
+              bits.union_with(&if_bits);
+              bits.union_with(&then_bits);
+              Ok(out)
+            }
+            Err(e) if e.is_fatal() => Err(e),
+            Err(_) => {
+              let Some(b) = (else_n != NO_IDX).then_some(else_n) else { return Ok(M::default()) };
+              (node, d) = (b, d + 1);
+              continue;
+            }
+          }
+        }
+        (CompiledNode::PropertyNames(in_n, names_n), v) => {
+          let in_len = if let V::Object(entries) = v {
+            consume_steps(steps, entries.len())?;
+            for (k, _) in entries.as_slice() {
+              self.check_prop_name::<SILENT>(names_n, k, d + 1, steps)?;
+            }
+            entries.len()
+          } else {
+            0
+          };
+          if !M::RESOLVE {
+            (node, d) = (in_n, d + 1);
+            continue;
+          }
+          let mut local = EvalBitSet::new();
+          let out = self.eval_annotated::<SILENT, Option<ConfigValue>, TRACK_OBJ>(in_n, v, d + 1, steps, &mut local)?;
+          if let Some(V::Object(ref resolved)) = out
+            && let Some(added) = resolved.as_slice().get(in_len..)
+            && !added.is_empty()
+          {
+            consume_steps(steps, added.len())?;
+            for (k, _) in added {
+              self.check_prop_name::<SILENT>(names_n, k, d + 1, steps)?;
+            }
+          }
+          bits.union_with(&local);
+          Ok(M::from_opt(out))
+        }
+        (CompiledNode::UnevaluatedProperties(in_n, pol), V::Object(_)) if TRACK_OBJ => self.eval_unevaluated_props::<SILENT, M>(in_n, pol, val, d, steps, Some(bits)),
+        (CompiledNode::UnevaluatedItems(in_n, pol), V::Array(_)) if !TRACK_OBJ => self.eval_unevaluated_items::<SILENT, M>(in_n, pol, val, d, steps, Some(bits)),
+        (CompiledNode::UnevaluatedProperties(in_n, _) | CompiledNode::UnevaluatedItems(in_n, _), _) => {
+          consume_step(steps)?;
+          (node, d) = (in_n, d + 1);
+          continue;
+        }
+        _ => self.eval_node::<SILENT, M>(node, val, d, steps),
       };
     }
   }
