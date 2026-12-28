@@ -207,6 +207,50 @@ mod tzif_tests {
       assert_eq!(postcard::from_bytes::<CronTimeZone>(&bytes), Err(postcard::Error::SerdeDeCustom), "expected deserialize rejection for {bad:?}");
     }
   }
+
+  #[test]
+  fn tzif_cache_eviction_negative_caching_and_zero_disk_io_deserialize() {
+    #[derive(serde::Serialize)]
+    enum FakeWireTz<'a> {
+      _Utc,
+      _FixedOffset(i32),
+      _Dst,
+      Iana(&'a str),
+    }
+
+    // Disk-only zone (not in built-in table): deserialize must not hit disk before parse().
+    let disk_only = "Pacific/Fiji";
+    let has_fiji = std::path::Path::new("/usr/share/zoneinfo/Pacific/Fiji").is_file();
+    let fiji_wire = postcard::to_allocvec(&FakeWireTz::Iana(disk_only)).unwrap();
+    if has_fiji {
+      assert_eq!(postcard::from_bytes::<CronTimeZone>(&fiji_wire), Err(postcard::Error::SerdeDeCustom), "deserialize must not perform disk I/O for uncached zone");
+      let parsed = CronTimeZone::parse(disk_only).unwrap();
+      let decoded: CronTimeZone = postcard::from_bytes(&fiji_wire).unwrap();
+      assert_eq!(decoded, parsed);
+    }
+
+    // Fill and overflow TZIF_CACHE (> 1024 distinct entries) with nonexistent zones:
+    // negative caching and FIFO eviction must stay bounded and never fail on capacity.
+    for i in 0..1_100 {
+      assert!(CronTimeZone::parse(&format!("Fake/Zone_{i}")).is_err());
+    }
+    // Recent nonexistent entry hits negative cache.
+    assert!(CronTimeZone::parse("Fake/Zone_1099").is_err());
+
+    // Previously cached disk-only zone was evicted by FIFO; deserialize returns Err again without disk I/O,
+    // and parse() reloads it cleanly without failing on capacity.
+    if has_fiji {
+      assert_eq!(postcard::from_bytes::<CronTimeZone>(&fiji_wire), Err(postcard::Error::SerdeDeCustom));
+      let reloaded = CronTimeZone::parse(disk_only).unwrap();
+      assert_eq!(postcard::from_bytes::<CronTimeZone>(&fiji_wire).unwrap(), reloaded);
+    }
+
+    // Built-in zone fallback still works for both parse and deserialize when cache is full.
+    let ny = CronTimeZone::parse("America/New_York").unwrap();
+    assert_eq!(ny.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), -5 * 3600);
+    let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
+    assert_eq!(postcard::from_bytes::<CronTimeZone>(&ny_wire).unwrap().offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

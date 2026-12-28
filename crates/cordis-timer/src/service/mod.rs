@@ -292,7 +292,7 @@ impl TimerService {
       Self::collect_jobs(&s, mask, 0, |shard, out| {
         if shard.4.2[1].load(Ordering::Acquire) != 0 {
           let i = lock(&shard.5);
-          if let Some(&(h, len, _)) = i.6.get(&fk) {
+          if let Some(&(h, len, _)) = i.5.get(&fk) {
             out.reserve(len);
             collect_active_list_into(out, &i.0, h, LIST_FIBER, true);
           }
@@ -305,7 +305,7 @@ impl TimerService {
       Self::collect_jobs(&s, s.3.load(Ordering::Acquire), 0, |shard, out| {
         if shard.4.2[2].load(Ordering::Acquire) != 0 {
           let i = lock(&shard.5);
-          if let Some(&(h, len)) = i.8.get(group) {
+          if let Some(&(h, len)) = i.7.get(group) {
             out.reserve(len);
             collect_active_list_into(out, &i.0, h, LIST_GROUP, false);
           }
@@ -323,7 +323,7 @@ impl TimerService {
   pub fn __test_group_map_len(&self) -> usize {
     current_scheduler().map_or(0, |s| {
       let mut names = FastSet::default();
-      s.for_each_group_shard(|_, shard| names.extend(lock(&shard.5).8.keys().cloned()));
+      s.for_each_group_shard(|_, shard| names.extend(lock(&shard.5).7.keys().cloned()));
       names.len()
     })
   }

@@ -209,6 +209,7 @@ async fn every_job_skips_range_preserves_max_runs_and_matches_next_runs() {
   let timer = TimerService;
 
   let base_ms = clock_now_ms(&ctx, &timer);
+  let t0 = tokio::time::Instant::now();
   // Align start_at to base_ms + 1_000; exclude [start + 500, start + 3_500)
   let start_ms = base_ms + 1_000;
   let excl_start = start_ms + 500;
@@ -222,7 +223,7 @@ async fn every_job_skips_range_preserves_max_runs_and_matches_next_runs() {
     .schedule_in(&ctx, TimerSchedule::Every(Duration::from_secs(1)), opts, move || {
       let fires_cb = Arc::clone(&fires_cb);
       async move {
-        fires_cb.lock().unwrap().push(cordis_core::now_epoch_ms() as i64);
+        fires_cb.lock().unwrap().push(base_ms + t0.elapsed().as_millis() as i64);
       }
     })
     .unwrap();
@@ -236,14 +237,28 @@ async fn every_job_skips_range_preserves_max_runs_and_matches_next_runs() {
   let preview = handle.next_runs(5);
   assert_eq!(preview, vec![start_ms, start_ms + 4_000, start_ms + 5_000]);
 
-  for _ in 0..80 {
-    tokio::time::advance(Duration::from_millis(100)).await;
-    yield_n(4).await;
-  }
+  // Phase 1: advance to start_ms -> run 1 fires.
+  tokio::time::advance(Duration::from_millis(1_000)).await;
+  yield_n(6).await;
+  assert_eq!(handle.runs(), 1);
+  assert_eq!(*fires.lock().unwrap(), vec![start_ms]);
+
+  // Phase 2: advance across [excl_start, excl_end) up to start_ms + 3_999 -> zero fires during blackout.
+  tokio::time::advance(Duration::from_millis(3_999)).await;
+  yield_n(6).await;
+  assert_eq!(handle.runs(), 1);
+  assert_eq!(*fires.lock().unwrap(), vec![start_ms]);
+
+  // Phase 3: advance to start_ms + 5_000 -> runs 2 and 3 fire at exact preview timestamps.
+  tokio::time::advance(Duration::from_millis(1)).await;
+  yield_n(6).await;
+  assert_eq!(handle.runs(), 2);
+  tokio::time::advance(Duration::from_millis(1_000)).await;
+  yield_n(6).await;
 
   assert_eq!(handle.runs(), 3);
   assert!(!handle.is_active());
-  assert_eq!(fires.lock().unwrap().len(), 3);
+  assert_eq!(*fires.lock().unwrap(), preview);
   handle.cancel();
 }
 
@@ -254,20 +269,21 @@ async fn cron_job_skips_range_and_matches_next_runs_parity() {
   let timer = TimerService;
 
   let base_ms = clock_now_ms(&ctx, &timer);
+  let t0 = tokio::time::Instant::now();
   // Align to next whole second + 2s
   let start_ms = ((base_ms / 1_000) + 2) * 1_000;
   // Exclude [start_ms + 1_000, start_ms + 4_000) -> skips +1s, +2s, +3s
   let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(start_ms + 1_000, start_ms + 4_000).unwrap());
 
-  let count = Arc::new(AtomicUsize::new(0));
-  let count_cb = Arc::clone(&count);
+  let fires = Arc::new(Mutex::new(Vec::<i64>::new()));
+  let fires_cb = Arc::clone(&fires);
   let sched = CronSchedule::parse("* * * * * *").unwrap();
   let opts = JobOptions::new().with_start_at_ms(start_ms).with_max_runs(3).with_exclusion_calendar(Arc::clone(&cal));
   let handle = timer
     .schedule_in(&ctx, TimerSchedule::Cron(sched), opts, move || {
-      let count_cb = Arc::clone(&count_cb);
+      let fires_cb = Arc::clone(&fires_cb);
       async move {
-        count_cb.fetch_add(1, Ordering::SeqCst);
+        fires_cb.lock().unwrap().push(base_ms + t0.elapsed().as_millis() as i64);
       }
     })
     .unwrap();
@@ -275,13 +291,28 @@ async fn cron_job_skips_range_and_matches_next_runs_parity() {
   let preview = handle.next_runs(5);
   assert_eq!(preview, vec![start_ms, start_ms + 4_000, start_ms + 5_000]);
 
-  for _ in 0..80 {
-    tokio::time::advance(Duration::from_millis(100)).await;
-    yield_n(4).await;
-  }
+  // Phase 1: advance to start_ms -> run 1 fires.
+  tokio::time::advance(Duration::from_millis((start_ms - base_ms) as u64)).await;
+  yield_n(6).await;
+  assert_eq!(handle.runs(), 1);
+  assert_eq!(*fires.lock().unwrap(), vec![start_ms]);
 
-  assert_eq!(count.load(Ordering::SeqCst), 3);
+  // Phase 2: advance across [start_ms + 1_000, start_ms + 4_000) up to start_ms + 3_999 -> zero fires.
+  tokio::time::advance(Duration::from_millis(3_999)).await;
+  yield_n(6).await;
+  assert_eq!(handle.runs(), 1);
+  assert_eq!(*fires.lock().unwrap(), vec![start_ms]);
+
+  // Phase 3: advance to start_ms + 4_000 and + 5_000 -> runs 2 and 3 fire at exact preview timestamps.
+  tokio::time::advance(Duration::from_millis(1)).await;
+  yield_n(6).await;
+  assert_eq!(handle.runs(), 2);
+  tokio::time::advance(Duration::from_millis(1_000)).await;
+  yield_n(6).await;
+
   assert_eq!(handle.runs(), 3);
+  assert!(!handle.is_active());
+  assert_eq!(*fires.lock().unwrap(), preview);
   handle.cancel();
 }
 
@@ -475,4 +506,196 @@ async fn all_excluded_calendar_stops_jobs_cleanly_without_hanging() {
   assert_eq!(h_cron.next_run(), None);
 
   assert_eq!(fired.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "cron-tz")]
+#[test]
+fn calendar_dst_spring_forward_gaps_midnight_transitions_and_fall_back() {
+  // 1. America/New_York spring-forward: 2026-03-08 02:00 EST -> 03:00 EDT (07:00:00Z).
+  // Daily blackout [01:00, 02:30) ends inside the nonexistent gap -> snaps to 03:00 EDT (07:00:00Z), not 07:30Z.
+  let ny = CronTimeZone::parse("America/New_York").unwrap();
+  let ny_gap = ExclusionCalendar::new().with_timezone(ny.clone()).unwrap().exclude_daily_window(3600, 2 * 3600 + 1800).unwrap();
+  assert_eq!(ny_gap.next_allowed_ms(utc_ms(2026, 3, 8, 6, 0, 0), None), Some(utc_ms(2026, 3, 8, 7, 0, 0)));
+
+  // 2. America/Santiago midnight spring-forward: 2026-09-06 00:00 -04 -> 01:00 -03 (04:00:00Z).
+  // Excluding 2026-09-05 (Saturday) ends at 2026-09-06 00:00 (gap) -> snaps to 2026-09-06 04:00:00Z.
+  let scl = CronTimeZone::parse("America/Santiago").unwrap();
+  let scl_hol = ExclusionCalendar::new().with_timezone(scl.clone()).unwrap().exclude_date(2026, 9, 5).unwrap();
+  assert_eq!(scl_hol.next_allowed_ms(utc_ms(2026, 9, 5, 12, 0, 0), None), Some(utc_ms(2026, 9, 6, 4, 0, 0)));
+  let scl_sat = ExclusionCalendar::new().with_timezone(scl).unwrap().exclude_weekday(6).unwrap();
+  assert_eq!(scl_sat.next_allowed_ms(utc_ms(2026, 9, 5, 12, 0, 0), None), Some(utc_ms(2026, 9, 6, 4, 0, 0)));
+
+  // 3. Africa/Cairo midnight spring-forward: 2026-04-24 00:00 EET -> 01:00 EEST (2026-04-23 22:00:00Z).
+  let cairo = CronTimeZone::parse("Africa/Cairo").unwrap();
+  let cairo_hol = ExclusionCalendar::new().with_timezone(cairo).unwrap().exclude_date(2026, 4, 23).unwrap();
+  assert_eq!(cairo_hol.next_allowed_ms(utc_ms(2026, 4, 23, 12, 0, 0), None), Some(utc_ms(2026, 4, 23, 22, 0, 0)));
+
+  // 4. America/New_York fall-back: 2026-11-01 02:00 EDT -> 01:00 EST (06:00:00Z).
+  // Daily blackout [00:30, 01:30): at first 01:00 EDT (05:00Z) ends at first 01:30 EDT (05:30Z);
+  // at second 01:00 EST (06:00Z) ends at second 01:30 EST (06:30Z).
+  let ny_fold = ExclusionCalendar::new().with_timezone(ny.clone()).unwrap().exclude_daily_window(1800, 5400).unwrap();
+  assert_eq!(ny_fold.next_allowed_ms(utc_ms(2026, 11, 1, 5, 0, 0), None), Some(utc_ms(2026, 11, 1, 5, 30, 0)));
+  assert_eq!(ny_fold.next_allowed_ms(utc_ms(2026, 11, 1, 6, 0, 0), None), Some(utc_ms(2026, 11, 1, 6, 30, 0)));
+
+  // 25-hour holiday on fall-back day: 2026-11-01 00:00 EDT (04:00Z) -> 2026-11-02 00:00 EST (05:00Z).
+  let ny_hol = ExclusionCalendar::new().with_timezone(ny).unwrap().exclude_date(2026, 11, 1).unwrap();
+  assert_eq!(ny_hol.next_allowed_ms(utc_ms(2026, 11, 1, 4, 0, 0), None), Some(utc_ms(2026, 11, 2, 5, 0, 0)));
+}
+
+#[test]
+fn calendar_next_exclusion_start_after_non_range_and_dst_branches() {
+  let limit = utc_ms(2026, 1, 15, 0, 0, 0);
+  // Daily window branch
+  let daily = ExclusionCalendar::new().exclude_daily_window(14 * 3600, 16 * 3600).unwrap();
+  assert_eq!(daily.next_exclusion_start_after(utc_ms(2026, 1, 5, 10, 0, 0), limit), Some(utc_ms(2026, 1, 5, 14, 0, 0)));
+  // Excluded weekday branch (2026-01-05 is Monday -> Saturday 2026-01-10)
+  let wknd = ExclusionCalendar::new().exclude_weekends();
+  assert_eq!(wknd.next_exclusion_start_after(utc_ms(2026, 1, 5, 10, 0, 0), limit), Some(utc_ms(2026, 1, 10, 0, 0, 0)));
+  // Holiday branch
+  let hol = ExclusionCalendar::new().exclude_date(2026, 1, 8).unwrap();
+  assert_eq!(hol.next_exclusion_start_after(utc_ms(2026, 1, 5, 10, 0, 0), limit), Some(utc_ms(2026, 1, 8, 0, 0, 0)));
+  // Cron rule branch
+  let cron_cal = ExclusionCalendar::new().exclude_cron(CronSchedule::parse("0 0 12 * * *").unwrap()).unwrap();
+  assert_eq!(cron_cal.next_exclusion_start_after(utc_ms(2026, 1, 5, 10, 0, 0), limit), Some(utc_ms(2026, 1, 5, 12, 0, 0)));
+
+  #[cfg(feature = "cron-tz")]
+  {
+    // Daily window starting inside America/New_York spring-forward gap [02:30, 04:00) -> snaps to 07:00Z (03:00 EDT).
+    let ny = CronTimeZone::parse("America/New_York").unwrap();
+    let ny_win = ExclusionCalendar::new().with_timezone(ny).unwrap().exclude_daily_window(2 * 3600 + 1800, 4 * 3600).unwrap();
+    assert_eq!(ny_win.next_exclusion_start_after(utc_ms(2026, 3, 8, 6, 0, 0), utc_ms(2026, 3, 9, 0, 0, 0)), Some(utc_ms(2026, 3, 8, 7, 0, 0)));
+
+    // Holiday starting at midnight inside America/Santiago spring-forward gap -> snaps to 04:00Z (01:00 -03).
+    let scl = CronTimeZone::parse("America/Santiago").unwrap();
+    let scl_hol = ExclusionCalendar::new().with_timezone(scl).unwrap().exclude_date(2026, 9, 6).unwrap();
+    assert_eq!(scl_hol.next_exclusion_start_after(utc_ms(2026, 9, 5, 12, 0, 0), utc_ms(2026, 9, 7, 0, 0, 0)), Some(utc_ms(2026, 9, 6, 4, 0, 0)));
+  }
+}
+
+#[test]
+fn calendar_wire_deserialization_bounds_and_bulk_normalization() {
+  #[derive(serde::Serialize)]
+  struct FakeWireCalendar {
+    excluded_weekdays: u8,
+    holidays: Vec<i64>,
+    daily_windows: Vec<(u32, u32)>,
+    ranges_ms: Vec<(i64, i64)>,
+    cron_rules: Vec<CronSchedule>,
+    #[cfg(not(feature = "cron-tz"))]
+    utc_offset_secs: i32,
+    #[cfg(feature = "cron-tz")]
+    timezone: CronTimeZone,
+  }
+
+  let empty = || FakeWireCalendar {
+    excluded_weekdays: 0,
+    holidays: Vec::new(),
+    daily_windows: Vec::new(),
+    ranges_ms: Vec::new(),
+    cron_rules: Vec::new(),
+    #[cfg(not(feature = "cron-tz"))]
+    utc_offset_secs: 0,
+    #[cfg(feature = "cron-tz")]
+    timezone: CronTimeZone::Utc,
+  };
+
+  // 1. Oversized postcard payloads (size_hint > MAX rejected before allocation).
+  let mut over_hol = empty();
+  over_hol.holidays = (0..=MAX_CALENDAR_HOLIDAYS as i64).collect();
+  assert_eq!(postcard::from_bytes::<ExclusionCalendar>(&postcard::to_allocvec(&over_hol).unwrap()), Err(postcard::Error::SerdeDeCustom));
+
+  let mut over_win = empty();
+  over_win.daily_windows = (0..=MAX_CALENDAR_DAILY_WINDOWS as u32).map(|i| (i * 10, i * 10 + 5)).collect();
+  assert_eq!(postcard::from_bytes::<ExclusionCalendar>(&postcard::to_allocvec(&over_win).unwrap()), Err(postcard::Error::SerdeDeCustom));
+
+  let mut over_rng = empty();
+  over_rng.ranges_ms = (0..=MAX_CALENDAR_RANGES as i64).map(|i| (i * 100, i * 100 + 50)).collect();
+  assert_eq!(postcard::from_bytes::<ExclusionCalendar>(&postcard::to_allocvec(&over_rng).unwrap()), Err(postcard::Error::SerdeDeCustom));
+
+  let mut over_cron = empty();
+  over_cron.cron_rules = (0..=MAX_CALENDAR_CRON_RULES).map(|_| CronSchedule::parse("0 0 * * *").unwrap()).collect();
+  assert_eq!(postcard::from_bytes::<ExclusionCalendar>(&postcard::to_allocvec(&over_cron).unwrap()), Err(postcard::Error::SerdeDeCustom));
+
+  // 2. Streaming deserialization with size_hint() == None (e.g. JSON): must reject at MAX + 1 without unbounded reads.
+  use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+  use std::fmt;
+  #[derive(Debug)]
+  struct DeErr(String);
+  impl fmt::Display for DeErr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str(&self.0)
+    }
+  }
+  impl std::error::Error for DeErr {}
+  impl de::Error for DeErr {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+  struct UnboundedI64Seq<'a> {
+    pulled: &'a mut usize,
+  }
+  impl<'de> SeqAccess<'de> for UnboundedI64Seq<'_> {
+    type Error = DeErr;
+    fn size_hint(&self) -> Option<usize> {
+      None
+    }
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, DeErr> {
+      *self.pulled += 1;
+      seed.deserialize(de::value::I64Deserializer::<DeErr>::new(20_000 + *self.pulled as i64)).map(Some)
+    }
+  }
+  struct StreamHolidaysDe<'a>(&'a mut usize);
+  impl<'de> Deserializer<'de> for StreamHolidaysDe<'_> {
+    type Error = DeErr;
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeErr> {
+      struct OneFieldMap<'a> {
+        sent: bool,
+        pulled: &'a mut usize,
+      }
+      impl<'de> MapAccess<'de> for OneFieldMap<'_> {
+        type Error = DeErr;
+        fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, DeErr> {
+          if self.sent {
+            return Ok(None);
+          }
+          self.sent = true;
+          seed.deserialize(de::value::StrDeserializer::<DeErr>::new("holidays")).map(Some)
+        }
+        fn next_value_seed<Val: DeserializeSeed<'de>>(&mut self, seed: Val) -> Result<Val::Value, DeErr> {
+          struct SeqDe<'a>(&'a mut usize);
+          impl<'de> Deserializer<'de> for SeqDe<'_> {
+            type Error = DeErr;
+            fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DeErr> {
+              v.visit_seq(UnboundedI64Seq { pulled: self.0 })
+            }
+            serde::forward_to_deserialize_any! {
+              bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+              bytes byte_buf option unit unit_struct newtype_struct seq tuple
+              tuple_struct map struct enum identifier ignored_any
+            }
+          }
+          seed.deserialize(SeqDe(self.pulled))
+        }
+      }
+      v.visit_map(OneFieldMap { sent: false, pulled: self.0 })
+    }
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+      bytes byte_buf option unit unit_struct newtype_struct seq tuple
+      tuple_struct map struct enum identifier ignored_any
+    }
+  }
+  let mut pulled = 0usize;
+  let err = ExclusionCalendar::deserialize(StreamHolidaysDe(&mut pulled)).unwrap_err();
+  assert!(err.0.contains("maximum"), "unexpected streaming cap error: {}", err.0);
+  assert_eq!(pulled, MAX_CALENDAR_HOLIDAYS + 1, "must stop immediately at MAX + 1");
+
+  // 3. Bulk O(N log N) normalization of MAX_CALENDAR_RANGES unsorted ranges on deserialize.
+  let mut bulk = empty();
+  bulk.ranges_ms = (0..MAX_CALENDAR_RANGES as i64).rev().map(|i| (i * 100, i * 100 + 50)).collect();
+  let decoded: ExclusionCalendar = postcard::from_bytes(&postcard::to_allocvec(&bulk).unwrap()).unwrap();
+  assert_eq!(decoded.ranges_ms().len(), MAX_CALENDAR_RANGES);
+  assert_eq!(decoded.ranges_ms()[0], (0, 50));
+  assert_eq!(decoded.ranges_ms()[MAX_CALENDAR_RANGES - 1], ((MAX_CALENDAR_RANGES as i64 - 1) * 100, (MAX_CALENDAR_RANGES as i64 - 1) * 100 + 50));
 }
