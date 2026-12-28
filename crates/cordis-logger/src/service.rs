@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, PrefixMap};
 use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, Message, clamp_args, clamp_entries_into};
+use crate::sampler::{Sampler, SamplingPolicy};
 use crate::sink::{CachePadded, ConsoleExporter, Exporter, ExporterConfig};
 use crate::trace::{Span, SpanContext, SpanEvents, SpanFieldsArc, SpanMeta, with_current_span};
 #[cfg(not(target_arch = "wasm32"))]
@@ -178,6 +179,7 @@ struct DispatchSnapshot {
   exporters: Vec<Entry>,
   env_filter: Option<LogLevelFilter>,
   buffer_enabled: bool,
+  sampler: Option<Arc<Sampler>>,
 }
 impl DispatchSnapshot {
   fn buffer_limit(&self, name: &str, ov: Option<u8>, fb: &mut Option<Option<u8>>) -> u8 {
@@ -229,6 +231,7 @@ struct ServiceInner {
   gate: CachePadded<(AtomicU8, AtomicU64)>,
   snapshot: CachePadded<ArcSwap<DispatchSnapshot>>,
   seq: CachePadded<AtomicU64>,
+  sampled_dropped: CachePadded<AtomicU64>,
   #[cfg(not(target_arch = "wasm32"))]
   native: (CachePadded<AtomicU64>, u64),
   reg: Mutex<RegistryMeta>,
@@ -260,13 +263,14 @@ impl LoggerService {
     let env_filter = None;
     let cfg = ExporterConfig::default();
     let rule = classify_levels(&cfg, env_filter.as_ref());
-    let snap = Arc::new(DispatchSnapshot { epoch: 1, exporters: vec![(1, Arc::new(ConsoleExporter::new()), cfg, rule, Arc::default())], env_filter, buffer_enabled: capacity > 0 });
+    let snap = Arc::new(DispatchSnapshot { epoch: 1, exporters: vec![(1, Arc::new(ConsoleExporter::new()), cfg, rule, Arc::default())], env_filter, buffer_enabled: capacity > 0, sampler: None });
     let (max_p1, gate) = compute_gate(&snap);
     Self {
       inner: Arc::new(ServiceInner {
         gate: CachePadded((AtomicU8::new(max_p1), AtomicU64::new(gate))),
         snapshot: CachePadded(ArcSwap::new(snap)),
         seq: CachePadded(AtomicU64::new(0)),
+        sampled_dropped: CachePadded(AtomicU64::new(0)),
         #[cfg(not(target_arch = "wasm32"))]
         native: (CachePadded(AtomicU64::new(0)), service_id),
         reg: Mutex::new((1, Some(1))),
@@ -502,6 +506,29 @@ impl LoggerService {
       Some(())
     });
   }
+  pub fn set_sampling_policy(&self, policy: Option<SamplingPolicy>) {
+    self.update_snapshot(|_, next| {
+      next.sampler = policy.map(|p| Arc::new(Sampler::new(p)));
+      Some(())
+    });
+  }
+  pub fn sampling_policy(&self) -> Option<SamplingPolicy> {
+    self.inner.snapshot.0.load().sampler.as_ref().map(|s| s.policy())
+  }
+  pub fn sampled_dropped_count(&self) -> u64 {
+    self.inner.sampled_dropped.0.load(Ordering::Relaxed)
+  }
+  #[doc(hidden)]
+  pub fn check_sampling_at(&self, level: u8, target: &str, first_arg: Option<&LogValue>, now_ms: u64) -> bool {
+    let snap = self.inner.snapshot.0.load();
+    if let Some(sampler) = snap.sampler.as_ref()
+      && !sampler.allow_at(level, target, first_arg, now_ms)
+    {
+      self.inner.sampled_dropped.0.fetch_add(1, Ordering::Relaxed);
+      return false;
+    }
+    true
+  }
   fn make_logger(&self, name: String, level: Option<u8>) -> Logger {
     let shared_name = Arc::from(name.as_str());
     Logger { name, level, bindings: Arc::clone(&self.inner.empty_bindings), flat_bindings: None, shared_name, service: self.clone() }
@@ -526,8 +553,18 @@ impl LoggerService {
     } else {
       return;
     };
+    let ts = if !is_report && let Some(sampler) = snap.sampler.as_ref() {
+      let now = cordis_core::now_epoch_ms();
+      if !sampler.allow_at(level, name, args.first(), now) {
+        self.inner.sampled_dropped.0.fetch_add(1, Ordering::Relaxed);
+        return;
+      }
+      now
+    } else {
+      cordis_core::now_epoch_ms()
+    };
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
-    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, cordis_core::now_epoch_ms(), kind, level), name, shared_name, args, span, pooled, fill_bindings);
+    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level), name, shared_name, args, span, pooled, fill_bindings);
     let msg = if is_report {
       make(None)
     } else if explicit_span.is_some() {
