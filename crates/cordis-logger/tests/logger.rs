@@ -5062,3 +5062,59 @@ fn worker_enqueue_rejects_oversized_records_in_lossy_and_block_modes() {
     cexp.shutdown();
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn size_rotation_stamps_current_utc_day_prunes_chronologically_and_handles_restart() {
+  let cfg = ExporterConfig::new().with_timestamps(false);
+
+  // 1. Multi-day size rotations stamp each archive with the rotating batch's UTC day and increment same-day sequence numbers.
+  let dir = TempDir::new("size-rot-days");
+  let path = dir.path().join("s.log");
+  {
+    let exp = file_exp(&path, cfg.clone(), RotationPolicy::Size(32), None);
+    exp.export(&make_msg(1, DAY_MS + 100, "s", LoggerType::Info, "day1-first-payload-0123456")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 200, "s", LoggerType::Info, "day1-second-payload-012345")).unwrap();
+    exp.export(&make_msg(3, 2 * DAY_MS + 100, "s", LoggerType::Info, "day2-first-payload-0123456")).unwrap();
+    exp.export(&make_msg(4, 2 * DAY_MS + 200, "s", LoggerType::Info, "day2-second-payload-012345")).unwrap();
+    exp.export(&make_msg(5, 4 * DAY_MS + 100, "s", LoggerType::Info, "day4-final-payload-0123456")).unwrap();
+    exp.flush();
+  }
+  assert_eq!(list_rotated(dir.path(), "s.log."), vec!["s.log.1970-01-02.000001", "s.log.1970-01-03.000001", "s.log.1970-01-03.000002", "s.log.1970-01-05.000001"]);
+  assert!(std::fs::read_to_string(dir.path().join("s.log.1970-01-02.000001")).unwrap().contains("day1-first"));
+  assert!(std::fs::read_to_string(dir.path().join("s.log.1970-01-03.000001")).unwrap().contains("day1-second"));
+  assert!(std::fs::read_to_string(dir.path().join("s.log.1970-01-03.000002")).unwrap().contains("day2-first"));
+  assert!(std::fs::read_to_string(dir.path().join("s.log.1970-01-05.000001")).unwrap().contains("day2-second"));
+  assert!(std::fs::read_to_string(&path).unwrap().contains("day4-final"));
+
+  // 2. max_files prunes oldest archives chronologically across multiple days.
+  let prune_dir = TempDir::new("size-rot-prune");
+  let prune_path = prune_dir.path().join("p.log");
+  {
+    let exp = file_exp(&prune_path, cfg.clone(), RotationPolicy::Size(32), Some(2));
+    exp.export(&make_msg(1, DAY_MS + 100, "p", LoggerType::Info, "prune-day1-payload-0123456")).unwrap();
+    exp.export(&make_msg(2, 2 * DAY_MS + 100, "p", LoggerType::Info, "prune-day2-a-payload-01234")).unwrap();
+    exp.export(&make_msg(3, 2 * DAY_MS + 200, "p", LoggerType::Info, "prune-day2-b-payload-01234")).unwrap();
+    exp.export(&make_msg(4, 3 * DAY_MS + 100, "p", LoggerType::Info, "prune-day3-payload-0123456")).unwrap();
+    exp.export(&make_msg(5, 5 * DAY_MS + 100, "p", LoggerType::Info, "prune-day5-payload-0123456")).unwrap();
+    exp.flush();
+  }
+  assert_eq!(list_rotated(prune_dir.path(), "p.log."), vec!["p.log.1970-01-04.000001", "p.log.1970-01-06.000001"]);
+  assert!(std::fs::read_to_string(&prune_path).unwrap().contains("prune-day5"));
+
+  // 3. Restart with a pre-existing non-empty file ignores its filesystem mtime and stamps with the rotating batch's UTC day.
+  let restart_dir = TempDir::new("size-rot-restart");
+  let restart_path = restart_dir.path().join("r.log");
+  std::fs::write(&restart_path, "[I] r pre-existing-active-file-content\n").unwrap();
+  std::fs::write(restart_dir.path().join("r.log.1970-01-06.000001"), "prior-archive\n").unwrap();
+  {
+    let exp = file_exp(&restart_path, cfg, RotationPolicy::Size(32), Some(2));
+    exp.export(&make_msg(1, 5 * DAY_MS + 100, "r", LoggerType::Info, "after-restart-day5-0123456")).unwrap();
+    exp.export(&make_msg(2, 6 * DAY_MS + 100, "r", LoggerType::Info, "after-restart-day6-0123456")).unwrap();
+    exp.flush();
+  }
+  assert_eq!(list_rotated(restart_dir.path(), "r.log."), vec!["r.log.1970-01-06.000002", "r.log.1970-01-07.000001"]);
+  assert!(std::fs::read_to_string(restart_dir.path().join("r.log.1970-01-06.000002")).unwrap().contains("pre-existing-active-file-content"));
+  assert!(std::fs::read_to_string(restart_dir.path().join("r.log.1970-01-07.000001")).unwrap().contains("after-restart-day5"));
+  assert!(std::fs::read_to_string(&restart_path).unwrap().contains("after-restart-day6"));
+}
