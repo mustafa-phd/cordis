@@ -31,6 +31,14 @@ async fn yield_n(n: usize) {
   }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn clock_now_ms(ctx: &Context, timer: &TimerService) -> i64 {
+  let probe = timer.after_in(ctx, Duration::ZERO, async {});
+  let now = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
+  probe.cancel();
+  now
+}
+
 #[test]
 fn calendar_validation_and_limits() {
   assert!(ExclusionCalendar::new().exclude_date(2026, 2, 29).is_err());
@@ -200,7 +208,7 @@ async fn every_job_skips_range_preserves_max_runs_and_matches_next_runs() {
   let ctx = Context::new();
   let timer = TimerService;
 
-  let base_ms = cordis_core::now_epoch_ms() as i64;
+  let base_ms = clock_now_ms(&ctx, &timer);
   // Align start_at to base_ms + 1_000; exclude [start + 500, start + 3_500)
   let start_ms = base_ms + 1_000;
   let excl_start = start_ms + 500;
@@ -245,7 +253,7 @@ async fn cron_job_skips_range_and_matches_next_runs_parity() {
   let ctx = Context::new();
   let timer = TimerService;
 
-  let base_ms = cordis_core::now_epoch_ms() as i64;
+  let base_ms = clock_now_ms(&ctx, &timer);
   // Align to next whole second + 2s
   let start_ms = ((base_ms / 1_000) + 2) * 1_000;
   // Exclude [start_ms + 1_000, start_ms + 4_000) -> skips +1s, +2s, +3s
@@ -283,7 +291,7 @@ async fn oneshot_after_skips_excluded_window() {
   let ctx = Context::new();
   let timer = TimerService;
 
-  let base_ms = cordis_core::now_epoch_ms() as i64;
+  let base_ms = clock_now_ms(&ctx, &timer);
   let excl_start = base_ms + 500;
   let excl_end = base_ms + 3_000;
   let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(excl_start, excl_end).unwrap());
@@ -321,7 +329,7 @@ async fn jitter_clamped_before_excluded_window_start() {
   let ctx = Context::new();
   let timer = TimerService;
 
-  let base_ms = cordis_core::now_epoch_ms() as i64;
+  let base_ms = clock_now_ms(&ctx, &timer);
   // Target at base_ms + 1_000, exclusion starts at base_ms + 1_200, jitter is 5_000ms!
   // Jitter MUST be clamped to < 200ms so it never enters [base_ms + 1_200, base_ms + 10_000).
   let start_ms = base_ms + 1_000;
@@ -346,6 +354,7 @@ async fn jitter_clamped_before_excluded_window_start() {
     );
   }
 
+  yield_n(4).await;
   // Advance to base_ms + 1_199ms: ALL 16 jobs must have fired before excl_start!
   tokio::time::advance(Duration::from_millis(1_199)).await;
   yield_n(8).await;
@@ -362,7 +371,7 @@ async fn misfire_policies_never_dispatch_inside_excluded_window() {
     let ctx = Context::new();
     let timer = TimerService;
 
-    let base_ms = cordis_core::now_epoch_ms() as i64;
+    let base_ms = clock_now_ms(&ctx, &timer);
     let start_ms = base_ms + 1_000;
     // Exclude [start_ms + 1_500, start_ms + 6_500).
     // First run at start_ms blocks on a Notify until we release it inside the excluded window!
