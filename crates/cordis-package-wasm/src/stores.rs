@@ -439,22 +439,26 @@ impl KvInner {
     let _wguard = lock(&slot.write_mu);
     let mut val_slot = Some(value);
     let (is_new_key, old_bytes, new_bytes, version, mutation) = self.retry_in_bucket_lazy(slot, now, |g| {
-      let v = val_slot.as_ref().map_or(&[][..], Vec::as_slice);
-      let new_bytes = key.len().checked_add(v.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
+      let v_len = val_slot.as_ref().map_or(0, Vec::len);
+      let new_bytes = key.len().checked_add(v_len).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
       let (old_bytes, is_new_key) = g.entries.get(key).map_or((0, true), |e| (key.len().saturating_add(e.value.len()), false));
       self.check_store_quota(store, g, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
       self.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes).map_err(Ok)?;
       let cur = self.now();
       let version = g.next_version.wrapping_add(1);
-      let mutation = KvMutation::Put { store: store.to_owned(), key: key.to_owned(), value: v.to_vec(), expires_at_unix_ms: self.expires_at_to_unix_ms(cur, expires_at), version };
+      let mutation =
+        KvMutation::Put { store: store.to_owned(), key: key.to_owned(), value: val_slot.take().unwrap_or_default(), expires_at_unix_ms: self.expires_at_to_unix_ms(cur, expires_at), version };
       Ok((is_new_key, old_bytes, new_bytes, version, mutation))
     })?;
     if let Err(err) = backend.apply(&mutation) {
       self.rollback_global(usize::from(is_new_key), old_bytes, new_bytes);
       return Err(err);
     }
+    let KvMutation::Put { value, .. } = mutation else {
+      unreachable!("put_with_backend always constructs KvMutation::Put");
+    };
     let mut g = write(&slot.data);
-    let (_, displaced, _) = g.insert_entry(key, Arc::from(val_slot.take().unwrap_or_default()), expires_at, true);
+    let (_, displaced, _) = g.insert_entry(key, Arc::from(value), expires_at, true);
     Ok((displaced, version))
   }
   fn retry_in_bucket_lazy<T>(&self, bucket: &BucketSlot, now: &mut Option<Instant>, mut op: impl FnMut(&mut StoreBucket) -> Result<T, Result<GlobalReserveErr, String>>) -> Result<T, String> {
@@ -809,7 +813,7 @@ impl KvStore {
       let _wguard = lock(&bucket.write_mu);
       enum IncPlan {
         ZeroTtl { next: i64, delete: bool },
-        Put { next: i64, value: Vec<u8>, exp: Option<Instant>, is_new_key: bool, old_bytes: usize, new_bytes: usize, mutation: KvMutation },
+        Put { next: i64, exp: Option<Instant>, is_new_key: bool, old_bytes: usize, new_bytes: usize, mutation: KvMutation },
       }
       let plan = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
         let mut inner_now = None;
@@ -826,8 +830,8 @@ impl KvStore {
         self.inner.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes).map_err(Ok)?;
         let cur = *inner_now.get_or_insert_with(|| self.inner.now());
         let version = g.next_version.wrapping_add(1);
-        let mutation = KvMutation::Put { store: store.clone(), key: key.clone(), value: value.clone(), expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, exp), version };
-        Ok(IncPlan::Put { next, value, exp, is_new_key, old_bytes, new_bytes, mutation })
+        let mutation = KvMutation::Put { store: store.clone(), key: key.clone(), value, expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, exp), version };
+        Ok(IncPlan::Put { next, exp, is_new_key, old_bytes, new_bytes, mutation })
       })?;
       let (next, old, removed) = match plan {
         IncPlan::ZeroTtl { next, delete } => {
@@ -837,11 +841,14 @@ impl KvStore {
           let removed = if delete { write(&bucket.data).remove_entry(&key, true) } else { None };
           (next, None, removed)
         }
-        IncPlan::Put { next, value, exp, is_new_key, old_bytes, new_bytes, mutation } => {
+        IncPlan::Put { next, exp, is_new_key, old_bytes, new_bytes, mutation } => {
           if let Err(err) = be.apply(&mutation) {
             self.inner.rollback_global(usize::from(is_new_key), old_bytes, new_bytes);
             return Err(err);
           }
+          let KvMutation::Put { value, .. } = mutation else {
+            unreachable!("increment always constructs KvMutation::Put");
+          };
           let mut g = write(&bucket.data);
           let (_, displaced, _) = g.insert_entry(&key, Arc::from(value), exp, true);
           (next, displaced, None)
@@ -968,7 +975,7 @@ impl KvStore {
     self.with_entry(store, key, |e| e.map(|e| (Arc::clone(&e.value), e.version)))
   }
   pub fn get_versioned(&self, store: &str, key: &str) -> Option<KvVersionedValue> {
-    self.get_versioned_shared(store, key).map(|(v, version)| KvVersionedValue { value: v.to_vec(), version })
+    self.with_entry(store, key, |e| e.map(|e| KvVersionedValue { value: e.value.to_vec(), version: e.version }))
   }
   pub fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
     let backend = self.inner.backend_for(&store);
@@ -999,14 +1006,15 @@ impl KvStore {
         if zero_ttl {
           return Ok(CasPlan::ZeroTtl { next_ver: g.next_version.wrapping_add(1), had_current: current_version.is_some() });
         }
-        let v = val_slot.as_ref().map_or(&[][..], Vec::as_slice);
-        let new_bytes = key.len().checked_add(v.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
+        let v_len = val_slot.as_ref().map_or(0, Vec::len);
+        let new_bytes = key.len().checked_add(v_len).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
         let (old_bytes, is_new_key) = g.entries.get(key.as_str()).map_or((0, true), |e| (key.len().saturating_add(e.value.len()), false));
         self.inner.check_store_quota(&store, g, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
         self.inner.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes).map_err(Ok)?;
         let cur = *inner_now.get_or_insert_with(|| self.inner.now());
         let version = g.next_version.wrapping_add(1);
-        let mutation = KvMutation::Put { store: store.clone(), key: key.clone(), value: v.to_vec(), expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, expires_at), version };
+        let mutation =
+          KvMutation::Put { store: store.clone(), key: key.clone(), value: val_slot.take().unwrap_or_default(), expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, expires_at), version };
         Ok(CasPlan::Put { is_new_key, old_bytes, new_bytes, version, mutation })
       })?;
       let (result, old, removed) = match plan {
@@ -1023,8 +1031,11 @@ impl KvStore {
             self.inner.rollback_global(usize::from(is_new_key), old_bytes, new_bytes);
             return Err(err);
           }
+          let KvMutation::Put { value, .. } = mutation else {
+            unreachable!("compare_and_swap always constructs KvMutation::Put");
+          };
           let mut g = write(&bucket.data);
-          let (_, displaced, _) = g.insert_entry(&key, Arc::from(val_slot.take().unwrap_or_default()), expires_at, true);
+          let (_, displaced, _) = g.insert_entry(&key, Arc::from(value), expires_at, true);
           (KvCasResult::Swapped { version }, displaced, None)
         }
       };
@@ -1188,7 +1199,7 @@ impl KvStore {
     };
     if let Some(ref be) = backend {
       let _wguard = lock(&bucket.write_mu);
-      let (added_keys, removed_keys, old_bytes, new_bytes, net_add_keys, batch_ops) = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
+      let (added_keys, removed_keys, old_bytes, new_bytes, net_add_keys, batch_ops, put_expirations) = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
         let effective = effective_slot.as_deref().unwrap_or(&[]);
         let (added_keys, removed_keys, old_bytes, new_bytes) = compute_batch_deltas(g, effective).map_err(Err)?;
         let net_add_keys = added_keys.saturating_sub(removed_keys);
@@ -1196,29 +1207,63 @@ impl KvStore {
         self.inner.try_reserve_global(net_add_keys, old_bytes, new_bytes).map_err(Ok)?;
         let cur = self.inner.now();
         let mut next_ver = g.next_version;
-        let mut ops = Vec::with_capacity(effective.len());
-        for (entry, expires_at) in effective {
+        let taken = effective_slot.take().unwrap_or_default();
+        let mut ops = Vec::with_capacity(taken.len());
+        let mut put_exps = Vec::with_capacity(taken.len());
+        for (entry, expires_at) in taken {
           if entry.ttl_ms == Some(0) {
             if g.entries.contains_key(entry.key.as_str()) {
-              ops.push(KvBatchMutation::Delete { key: entry.key.clone() });
+              ops.push(KvBatchMutation::Delete { key: entry.key });
             }
           } else {
             next_ver = next_ver.wrapping_add(1);
-            ops.push(KvBatchMutation::Put { key: entry.key.clone(), value: entry.value.clone(), expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, *expires_at), version: next_ver });
+            ops.push(KvBatchMutation::Put { key: entry.key, value: entry.value, expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, expires_at), version: next_ver });
+            put_exps.push(expires_at);
           }
         }
-        Ok((added_keys, removed_keys, old_bytes, new_bytes, net_add_keys, ops))
+        Ok((added_keys, removed_keys, old_bytes, new_bytes, net_add_keys, ops, put_exps))
       })?;
-      if !batch_ops.is_empty()
-        && let Err(err) = be.apply(&KvMutation::Batch { store: store.clone(), ops: batch_ops })
-      {
-        self.inner.rollback_global(net_add_keys, old_bytes, new_bytes);
-        return Err(err);
-      }
+      let batch_ops = if batch_ops.is_empty() {
+        batch_ops
+      } else {
+        let mutation = KvMutation::Batch { store: store.clone(), ops: batch_ops };
+        if let Err(err) = be.apply(&mutation) {
+          self.inner.rollback_global(net_add_keys, old_bytes, new_bytes);
+          return Err(err);
+        }
+        let KvMutation::Batch { ops, .. } = mutation else {
+          unreachable!("set_many always constructs KvMutation::Batch");
+        };
+        ops
+      };
       if removed_keys > added_keys {
         self.inner.total_keys.fetch_sub(removed_keys - added_keys, Ordering::AcqRel);
       }
-      let displaced = apply_batch(&mut write(&bucket.data), effective_slot.take().unwrap_or_default());
+      let displaced = {
+        let mut g = write(&bucket.data);
+        let (mut displaced, mut touched_ttl, mut exps) = (Vec::new(), false, put_expirations.into_iter());
+        for op in batch_ops {
+          match op {
+            KvBatchMutation::Delete { key } => {
+              if let Some((_, old)) = g.remove_entry(&key, false) {
+                touched_ttl |= old.expires_at.is_some();
+                displaced.push(old);
+              }
+            }
+            KvBatchMutation::Put { key, value, .. } => {
+              let (_, old, t) = g.insert_entry(&key, Arc::from(value), exps.next().flatten(), false);
+              touched_ttl |= t;
+              if let Some(old) = old {
+                displaced.push(old);
+              }
+            }
+          }
+        }
+        if touched_ttl {
+          g.maybe_compact_expiry_heap();
+        }
+        displaced
+      };
       drop(_wguard);
       drop(displaced);
       self.maybe_auto_compact(backend.as_ref(), &store);
@@ -1497,29 +1542,50 @@ impl KvStore {
     let mut remaining_stores = staged.into_iter().zip(target_buckets.iter()).zip(locked_existing).zip(per_store_mutations);
     while let Some(((((store_name, entries), bucket), existing_guard), pending)) = remaining_stores.next() {
       let PendingStoreImport { backend, ops, added_keys: s_add, old_bytes: s_old, new_bytes: s_new } = pending;
-      if let Some(ref be) = backend
+      let applied_ops = if let Some(ref be) = backend
         && !ops.is_empty()
-        && let Err(err) = be.apply(&KvMutation::Batch { store: store_name.to_owned(), ops })
       {
-        self.inner.rollback_global(s_add, s_old, s_new);
-        for (_, rem) in remaining_stores {
-          self.inner.rollback_global(rem.added_keys, rem.old_bytes, rem.new_bytes);
+        let mutation = KvMutation::Batch { store: store_name.to_owned(), ops };
+        if let Err(err) = be.apply(&mutation) {
+          self.inner.rollback_global(s_add, s_old, s_new);
+          for (_, rem) in remaining_stores {
+            self.inner.rollback_global(rem.added_keys, rem.old_bytes, rem.new_bytes);
+          }
+          return Err(err);
         }
-        return Err(err);
-      }
+        let KvMutation::Batch { ops, .. } = mutation else {
+          unreachable!("import_snapshot always constructs KvMutation::Batch");
+        };
+        ops
+      } else {
+        ops
+      };
       {
         let mut g = existing_guard.unwrap_or_else(|| write(&bucket.data));
         if s_add > 0 {
           g.entries.reserve(s_add);
         }
         let mut touched_ttl = false;
-        for (key, val, expires_at) in entries {
-          let (_, old, t) = g.insert_entry(key, Arc::from(val), expires_at, false);
-          touched_ttl |= t;
-          if let Some(old) = old {
-            displaced.push(old);
+        if !applied_ops.is_empty() {
+          for (op, (_, _, expires_at)) in applied_ops.into_iter().zip(entries) {
+            if let KvBatchMutation::Put { key, value, .. } = op {
+              let (_, old, t) = g.insert_entry(&key, Arc::from(value), expires_at, false);
+              touched_ttl |= t;
+              if let Some(old) = old {
+                displaced.push(old);
+              }
+              imported = imported.saturating_add(1);
+            }
           }
-          imported = imported.saturating_add(1);
+        } else {
+          for (key, val, expires_at) in entries {
+            let (_, old, t) = g.insert_entry(key, Arc::from(val), expires_at, false);
+            touched_ttl |= t;
+            if let Some(old) = old {
+              displaced.push(old);
+            }
+            imported = imported.saturating_add(1);
+          }
         }
         if touched_ttl {
           g.maybe_compact_expiry_heap();
@@ -1651,24 +1717,28 @@ impl PostcardWalBackend {
     Ok(out)
   }
   fn encode_snapshot_frames(loaded_state: &KvLoadedState) -> Result<Vec<Vec<u8>>, String> {
+    #[derive(serde::Serialize)]
+    struct KvLoadedStateRef<'a> {
+      entries: &'a [KvLoadedEntry],
+      store_versions: &'a [(String, u64)],
+    }
     let mut frames = Vec::new();
     let mut first = true;
     let mut idx = 0usize;
     let total = loaded_state.entries.len();
     loop {
-      let mut chunk_entries = Vec::new();
+      let start = idx;
       let mut est_bytes = if first { loaded_state.store_versions.iter().map(|(s, _)| s.len().saturating_add(16)).sum::<usize>() } else { 0 };
       while idx < total {
         let entry = &loaded_state.entries[idx];
         let entry_est = entry.store.len().saturating_add(entry.key.len()).saturating_add(entry.value.len()).saturating_add(32);
-        if !chunk_entries.is_empty() && est_bytes.saturating_add(entry_est) > WAL_SNAPSHOT_CHUNK_TARGET_BYTES {
+        if idx > start && est_bytes.saturating_add(entry_est) > WAL_SNAPSHOT_CHUNK_TARGET_BYTES {
           break;
         }
-        chunk_entries.push(entry.clone());
         est_bytes = est_bytes.saturating_add(entry_est);
         idx += 1;
       }
-      let chunk_state = KvLoadedState { entries: chunk_entries, store_versions: if first { loaded_state.store_versions.clone() } else { Vec::new() } };
+      let chunk_state = KvLoadedStateRef { entries: &loaded_state.entries[start..idx], store_versions: if first { &loaded_state.store_versions } else { &[] } };
       let payload = crate::wire::codec::encode_bounded(&chunk_state, MAX_WAL_FRAME_BYTES).map_err(|e| format!("failed to encode KV WAL snapshot: {e}"))?;
       let frame_type = if first { KV_WAL_FRAME_SNAPSHOT } else { KV_WAL_FRAME_SNAPSHOT_CHUNK };
       frames.push(Self::encode_frame(frame_type, &payload)?);

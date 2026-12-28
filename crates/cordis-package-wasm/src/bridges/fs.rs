@@ -69,22 +69,35 @@ async fn collect_bounded_stream(mut stream: ByteStream, max_bytes: usize, map_er
     if buf.len().saturating_add(chunk.len()) > max_bytes {
       return Err(format!("file exceeds maximum allowed payload size ({max_bytes} bytes)"));
     }
-    buf.extend_from_slice(&chunk);
+    if buf.is_empty() {
+      buf = chunk;
+    } else {
+      buf.extend_from_slice(&chunk);
+    }
   }
   Ok(buf)
 }
 
 async fn collect_range_stream(mut stream: ByteStream, effective_len: usize, map_err: impl Fn(FsError) -> String) -> Result<FsReadFileRangeResponse, String> {
-  let (mut buf, mut saw_extra) = (Vec::with_capacity(effective_len.min(64 * 1024)), false);
+  let (mut buf, mut saw_extra) = (Vec::new(), false);
   while let Some(chunk) = stream.next().await {
-    let chunk = chunk.map_err(&map_err)?;
-    if buf.len().saturating_add(chunk.len()) > effective_len {
+    let mut chunk = chunk.map_err(&map_err)?;
+    if buf.is_empty() {
+      if chunk.len() > effective_len {
+        chunk.truncate(effective_len);
+        buf = chunk;
+        saw_extra = true;
+        break;
+      }
+      buf = chunk;
+    } else if buf.len().saturating_add(chunk.len()) > effective_len {
       let take = effective_len.saturating_sub(buf.len());
       buf.extend_from_slice(&chunk[..take]);
       saw_extra = true;
       break;
+    } else {
+      buf.extend_from_slice(&chunk);
     }
-    buf.extend_from_slice(&chunk);
   }
   Ok(FsReadFileRangeResponse { data: buf, eof: !saw_extra })
 }
@@ -388,7 +401,7 @@ impl WasmFsScope {
         (canon_boundary, boundary.as_ref().clone(), true)
       }
     };
-    let (mut cur, mut tail) = (lexical.clone(), Vec::new());
+    let (mut cur, mut tail) = (lexical, Vec::new());
     loop {
       match self.fs.realpath(cur.clone()).await {
         Ok(canon_ancestor) => {
@@ -620,21 +633,18 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let timeout_ms = DEFAULT_FS_WRITE_STREAM_TIMEOUT_MS;
           let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
           let (finished_rx, finished_task, err_url) = (Arc::clone(&finished), Arc::clone(&finished), url.clone());
-          let byte_stream: ByteStream = Box::pin(futures_util::stream::unfold((rx, false), move |(mut rx, done)| {
-            let (finished_rx, err_url) = (Arc::clone(&finished_rx), err_url.clone());
-            async move {
-              if done {
-                return None;
-              }
-              match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(item)) => Some((item, (rx, false))),
-                Ok(None) if finished_rx.load(Ordering::Acquire) => None,
-                Ok(None) => Some((Err(FsError::new(FsErrorCode::Unknown, Some(err_url), "fs write stream aborted before finish")), (rx, true))),
-                Err(_) => Some((Err(FsError::new(FsErrorCode::Unknown, Some(err_url), format!("fs write stream {stream_id} timed out after {timeout_ms}ms"))), (rx, true))),
-              }
+          let byte_stream: ByteStream = Box::pin(futures_util::stream::unfold((rx, false, finished_rx, Some(err_url)), move |(mut rx, done, finished_rx, mut err_url)| async move {
+            if done {
+              return None;
+            }
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+              Ok(Some(item)) => Some((item, (rx, false, finished_rx, err_url))),
+              Ok(None) if finished_rx.load(Ordering::Acquire) => None,
+              Ok(None) => Some((Err(FsError::new(FsErrorCode::Unknown, err_url.take(), "fs write stream aborted before finish")), (rx, true, finished_rx, None))),
+              Err(_) => Some((Err(FsError::new(FsErrorCode::Unknown, err_url.take(), format!("fs write stream {stream_id} timed out after {timeout_ms}ms"))), (rx, true, finished_rx, None))),
             }
           }));
-          let (write_streams_bg, local_fs_opt, fs_clone, vp_owned) = (Arc::clone(&write_streams), scope.local_fs.clone(), scope.fs().clone(), req.path.clone());
+          let (write_streams_bg, local_fs_opt, fs_clone, vp_owned) = (Arc::clone(&write_streams), scope.local_fs.clone(), scope.fs().clone(), req.path);
           let task = tokio::spawn(async move {
             let write_opts = WriteOptions { atomic: true, ..Default::default() };
             let res = if let Some(local) = local_fs_opt {

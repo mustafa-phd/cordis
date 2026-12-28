@@ -33,16 +33,16 @@ impl ByteCapTracker {
   }
   #[cfg(feature = "wasi-http")]
   #[inline]
-  pub(crate) const fn max_bytes(&self) -> Option<usize> {
+  pub(super) const fn max_bytes(&self) -> Option<usize> {
     self.max_bytes
   }
   #[cfg(feature = "wasi-http")]
   #[inline]
-  pub(crate) const fn is_overflowed(&self) -> bool {
+  pub(super) const fn is_overflowed(&self) -> bool {
     self.overflowed
   }
   #[inline]
-  pub(crate) fn check_advance(&self, add: usize) -> Result<usize, usize> {
+  pub(super) fn check_advance(&self, add: usize) -> Result<usize, usize> {
     match self.max_bytes {
       Some(max) => match self.bytes.checked_add(add) {
         Some(next) if next <= max => Ok(next),
@@ -53,12 +53,12 @@ impl ByteCapTracker {
   }
   #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
   #[inline]
-  pub(crate) fn commit(&mut self, next: usize) {
+  pub(super) fn commit(&mut self, next: usize) {
     self.bytes = next;
   }
   #[cfg(feature = "wasi-http")]
   #[inline]
-  pub(crate) fn mark_overflowed(&mut self) {
+  pub(super) fn mark_overflowed(&mut self) {
     self.overflowed = true;
   }
   #[cfg(any(feature = "bridge-http", feature = "bridge-server"))]
@@ -82,13 +82,13 @@ impl ByteCapTracker {
 
 #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QueuePushError {
+pub(super) enum QueuePushError {
   ReceiverDropped,
   Full,
 }
 
 #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
-pub(crate) struct BoundedAsyncQueue<T, E> {
+pub(super) struct BoundedAsyncQueue<T, E> {
   queue: VecDeque<Result<T, E>>,
   capacity: usize,
   closed: bool,
@@ -99,7 +99,7 @@ pub(crate) struct BoundedAsyncQueue<T, E> {
 
 #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 #[inline]
-pub(crate) fn wake_all(wakers: [Option<Waker>; 2]) {
+pub(super) fn wake_all(wakers: [Option<Waker>; 2]) {
   for w in wakers.into_iter().flatten() {
     w.wake();
   }
@@ -107,16 +107,16 @@ pub(crate) fn wake_all(wakers: [Option<Waker>; 2]) {
 
 #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 impl<T, E> BoundedAsyncQueue<T, E> {
-  pub(crate) fn with_capacity(capacity: usize) -> Self {
+  pub(super) fn with_capacity(capacity: usize) -> Self {
     let cap = capacity.max(1);
     Self { queue: VecDeque::with_capacity(cap), capacity: cap, closed: false, receiver_dropped: false, reader_waker: None, writer_waker: None }
   }
   #[inline]
-  pub(crate) fn has_space(&self) -> bool {
+  pub(super) fn has_space(&self) -> bool {
     self.queue.len() < self.capacity
   }
   #[inline]
-  pub(crate) fn is_receiver_dropped(&self) -> bool {
+  pub(super) fn is_receiver_dropped(&self) -> bool {
     self.receiver_dropped
   }
   #[cfg(feature = "bridge-http")]
@@ -124,7 +124,7 @@ impl<T, E> BoundedAsyncQueue<T, E> {
   fn is_closed(&self) -> bool {
     self.closed
   }
-  pub(crate) fn poll_ready_write(&mut self, cx: &TaskContext<'_>) -> Poll<()> {
+  pub(super) fn poll_ready_write(&mut self, cx: &TaskContext<'_>) -> Poll<()> {
     if self.closed || self.receiver_dropped || self.has_space() {
       Poll::Ready(())
     } else {
@@ -132,7 +132,7 @@ impl<T, E> BoundedAsyncQueue<T, E> {
       Poll::Pending
     }
   }
-  pub(crate) fn try_push(&mut self, item: T) -> Result<Option<Waker>, QueuePushError> {
+  pub(super) fn try_push(&mut self, item: T) -> Result<Option<Waker>, QueuePushError> {
     if self.receiver_dropped {
       return Err(QueuePushError::ReceiverDropped);
     }
@@ -142,20 +142,20 @@ impl<T, E> BoundedAsyncQueue<T, E> {
     self.queue.push_back(Ok(item));
     Ok(self.reader_waker.take())
   }
-  pub(crate) fn close_with_error(&mut self, err: Option<E>) -> [Option<Waker>; 2] {
+  pub(super) fn close_with_error(&mut self, err: Option<E>) -> [Option<Waker>; 2] {
     self.closed = true;
     if let Some(err) = err {
       self.queue.push_back(Err(err));
     }
     [self.reader_waker.take(), self.writer_waker.take()]
   }
-  pub(crate) fn pop_front(&mut self) -> Option<(Result<T, E>, Option<Waker>)> {
+  pub(super) fn pop_front(&mut self) -> Option<(Result<T, E>, Option<Waker>)> {
     self.queue.pop_front().map(|item| (item, self.writer_waker.take()))
   }
-  pub(crate) fn register_reader(&mut self, cx: &TaskContext<'_>) {
+  pub(super) fn register_reader(&mut self, cx: &TaskContext<'_>) {
     self.reader_waker = Some(cx.waker().clone());
   }
-  pub(crate) fn mark_receiver_dropped(&mut self) -> Option<Waker> {
+  pub(super) fn mark_receiver_dropped(&mut self) -> Option<Waker> {
     self.receiver_dropped = true;
     self.reader_waker = None;
     self.writer_waker.take()

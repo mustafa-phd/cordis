@@ -16,32 +16,30 @@ use std::{
 };
 use tokio::sync::mpsc;
 use url::Url;
-pub(super) struct FiberSubEntry {
-  pub(super) topic: String,
-  pub(super) wire: Arc<Wire>,
-  pub(super) seen_slots: HashSet<u64>,
+struct FiberSubEntry {
+  wire: Arc<Wire>,
+  seen_slots: HashSet<u64>,
 }
-pub(super) struct FiberServiceEntry {
-  pub(super) name: String,
-  pub(super) wire: Arc<Wire>,
-  pub(super) ctx_disposable: Disposable,
+struct FiberServiceEntry {
+  wire: Arc<Wire>,
+  ctx_disposable: Disposable,
 }
 #[derive(Default)]
-pub(super) struct RegistryInner {
-  pub(super) closed: bool,
-  pub(super) subs_by_topic: HashMap<String, FiberSubEntry>,
-  pub(super) provided_services: HashMap<String, FiberServiceEntry>,
-  pub(super) service_listener: Option<Disposable>,
+struct RegistryInner {
+  closed: bool,
+  subs_by_topic: HashMap<String, FiberSubEntry>,
+  provided_services: HashMap<String, FiberServiceEntry>,
+  service_listener: Option<Disposable>,
 }
 pub(super) struct PluginResourceRegistry {
-  pub(super) fiber_id: u64,
-  pub(super) max_subscriptions: usize,
-  pub(super) max_provided_services: usize,
-  pub(super) next_slot_id: AtomicU64,
-  pub(super) service_epoch: Arc<AtomicU64>,
-  pub(super) service_listener_init: AtomicBool,
-  pub(super) provide_lock: Mutex<()>,
-  pub(super) inner: Mutex<RegistryInner>,
+  fiber_id: u64,
+  max_subscriptions: usize,
+  max_provided_services: usize,
+  next_slot_id: AtomicU64,
+  service_epoch: Arc<AtomicU64>,
+  service_listener_init: AtomicBool,
+  provide_lock: Mutex<()>,
+  inner: Mutex<RegistryInner>,
 }
 pub(super) const UNCACHED_SERVICE_EPOCH: u64 = u64::MAX;
 impl PluginResourceRegistry {
@@ -73,7 +71,7 @@ impl PluginResourceRegistry {
   pub(super) fn alloc_slot_id(&self) -> u64 {
     self.next_slot_id.fetch_add(1, Ordering::Relaxed)
   }
-  pub(super) fn check_capacity(closed: bool, len: usize, max: usize, kind: &str) -> Result<(), String> {
+  fn check_capacity(closed: bool, len: usize, max: usize, kind: &str) -> Result<(), String> {
     if closed {
       Err("plugin resource registry is closed".into())
     } else if len >= max {
@@ -133,7 +131,7 @@ impl PluginResourceRegistry {
       wire.unsubscribe(self.fiber_id, &topic);
       return Err(err);
     }
-    g.subs_by_topic.insert(topic.clone(), FiberSubEntry { topic, wire, seen_slots: HashSet::from([slot_id]) });
+    g.subs_by_topic.insert(topic, FiberSubEntry { wire, seen_slots: HashSet::from([slot_id]) });
     Ok(())
   }
   pub(super) fn provide(&self, ctx: &Context, service: String, rpc: Arc<WasmRpcService>) -> Result<(), String> {
@@ -171,7 +169,7 @@ impl PluginResourceRegistry {
       let _ = ctx_disposable.dispose_sync();
       return Err(err);
     }
-    g.provided_services.insert(service.clone(), FiberServiceEntry { name: service, wire, ctx_disposable });
+    g.provided_services.insert(service, FiberServiceEntry { wire, ctx_disposable });
     Ok(())
   }
   pub(super) fn drain_all(&self) {
@@ -179,16 +177,16 @@ impl PluginResourceRegistry {
     let (subs, svcs, listener) = {
       let mut g = lock(&self.inner);
       g.closed = true;
-      (g.subs_by_topic.drain().map(|(_, v)| v).collect::<Vec<_>>(), g.provided_services.drain().map(|(_, v)| v).collect::<Vec<_>>(), g.service_listener.take())
+      (g.subs_by_topic.drain().collect::<Vec<_>>(), g.provided_services.drain().collect::<Vec<_>>(), g.service_listener.take())
     };
     if let Some(l) = listener {
       drop(l.dispose_sync());
     }
-    for sub in subs {
-      sub.wire.unsubscribe(self.fiber_id, &sub.topic);
+    for (topic, sub) in subs {
+      sub.wire.unsubscribe(self.fiber_id, &topic);
     }
-    for svc in svcs {
-      svc.wire.unserve_owned(self.fiber_id, &svc.name);
+    for (name, svc) in svcs {
+      svc.wire.unserve_owned(self.fiber_id, &name);
       let _ = svc.ctx_disposable.dispose_sync();
     }
   }
@@ -237,10 +235,15 @@ impl WasmRpcCallerContext {
   pub fn for_plugin(owner_id: u64, allowed_events: Arc<HashSet<String>>, limits: &WasmResourceLimits) -> Self {
     Self {
       owner_id: Some(owner_id),
+      plugin_name: None,
+      ctx: None,
+      plugin_handle: None,
+      capability_source: CapabilitySource::Loader,
+      fs_root: None,
       capabilities: Some(Arc::new(WasmCapabilitySet { allowed_events: CapStringSet::from_arc(allowed_events), ..WasmCapabilitySet::deny_all() })),
       limits: Arc::new(limits.clone()),
       trusted: false,
-      ..Self::host()
+      call_flags: Arc::new(AtomicU16::new(0)),
     }
   }
   #[inline]
