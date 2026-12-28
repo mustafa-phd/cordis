@@ -573,7 +573,7 @@ impl RenderOptions {
     if user_agent.is_some_and(is_html_limited_bot) { StreamingMode::InOrder } else { self.streaming_mode }
   }
   pub fn try_for_request(&self) -> Result<Self, SsrError> {
-    if let Some(g) = &self.nonce_generator { self.try_for_request_with(|| g()) } else { self.try_for_request_with(try_generate_csp_nonce) }
+    if let Some(g) = &self.nonce_generator { self.try_for_request_with(&***g) } else { self.try_for_request_with(try_generate_csp_nonce) }
   }
   pub fn for_request(&self) -> Self {
     self.try_for_request().unwrap_or_else(|_| Self { response: ResponseMeta::new(), nonce: None, ..self.clone() })
