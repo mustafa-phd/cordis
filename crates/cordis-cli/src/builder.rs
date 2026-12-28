@@ -833,7 +833,8 @@ pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &
     .collect();
   ensure(unsigned.is_empty(), || {
     bmsg(format!(
-      "unselected plugin(s) [{}] are excluded by `--plugin` and lack a valid ML-DSA-65 signature under configured `--trust-key`s; remove `--plugin`, sign them with `cordis sign-wasm` and pass `--trust-key`, or pass `--allow-unsigned-wasm`",
+      "unselected plugin(s) [{}] are excluded by `--plugin` and lack a valid ML-DSA-65 signature under configured `--trust-key`s; \
+       remove `--plugin`, sign them with `cordis sign-wasm` and pass `--trust-key`, or pass `--allow-unsigned-wasm`",
       unsigned.join(", ")
     ))
   })

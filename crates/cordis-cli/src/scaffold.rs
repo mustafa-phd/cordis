@@ -317,7 +317,8 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
       };
       let (wit_line, world_arg) = if w.is_empty() { (String::new(), String::new()) } else { (format!("  cordis wit export --world {w} --out ./wit\n"), format!(" --world {w}")) };
       print!(
-        "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n{wit_line}  cordis keygen\n  cordis build --release{world_arg} --sign-key {sk}\n  cordis run --trust-key {pk}\n{extra}\n"
+        "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n\
+         {wit_line}  cordis keygen\n  cordis build --release{world_arg} --sign-key {sk}\n  cordis run --trust-key {pk}\n{extra}\n"
       );
     }
   }
