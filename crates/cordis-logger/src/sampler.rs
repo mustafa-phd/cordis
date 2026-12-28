@@ -35,8 +35,17 @@ impl SamplingPolicy {
 
 #[derive(Default)]
 struct SamplerBucket {
-  reset_at: AtomicU64,
-  count: AtomicU64,
+  state: AtomicU64,
+}
+
+const _: () = assert!(std::mem::size_of::<SamplerBucket>() == std::mem::size_of::<u64>());
+
+#[inline(always)]
+fn should_emit(policy: SamplingPolicy, n: u32) -> bool {
+  if n <= policy.initial {
+    return true;
+  }
+  policy.thereafter > 0 && (n - policy.initial).is_multiple_of(policy.thereafter)
 }
 
 pub(crate) struct Sampler {
@@ -57,30 +66,27 @@ impl Sampler {
 
   #[inline]
   pub(crate) fn allow_at(&self, level: u8, target: &str, first_arg: Option<&LogValue>, now_ms: u64) -> bool {
+    if self.policy.tick_ms == 0 {
+      return should_emit(self.policy, 1);
+    }
     let idx = bucket_index(level, target, first_arg);
     let bucket = &self.buckets[idx];
-    let reset_at = bucket.reset_at.load(Ordering::Relaxed);
-    let n = if now_ms >= reset_at {
-      let next_reset = now_ms.saturating_add(self.policy.tick_ms);
-      if bucket.reset_at.compare_exchange(reset_at, next_reset, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-        if reset_at == 0 && next_reset > 0 {
-          bucket.count.fetch_add(1, Ordering::Relaxed).saturating_add(1)
-        } else {
-          bucket.count.store(1, Ordering::Relaxed);
-          1
-        }
-      } else {
-        bucket.count.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    let window = (now_ms / self.policy.tick_ms) as u32;
+    let mut cur = bucket.state.load(Ordering::Relaxed);
+    let n = loop {
+      let cur_window = (cur >> 32) as u32;
+      let cur_count = cur as u32;
+      let (next_window, next_count) = if cur_count == 0 || (window.wrapping_sub(cur_window) as i32) > 0 { (window, 1) } else { (cur_window, cur_count.saturating_add(1)) };
+      let next = (u64::from(next_window) << 32) | u64::from(next_count);
+      if next == cur {
+        break next_count;
       }
-    } else {
-      bucket.count.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+      match bucket.state.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => break next_count,
+        Err(observed) => cur = observed,
+      }
     };
-    let initial = u64::from(self.policy.initial);
-    if n <= initial {
-      return true;
-    }
-    let thereafter = u64::from(self.policy.thereafter);
-    thereafter > 0 && (n - initial).is_multiple_of(thereafter)
+    should_emit(self.policy, n)
   }
 }
 
