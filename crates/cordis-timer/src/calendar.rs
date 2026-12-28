@@ -2,8 +2,9 @@
 use crate::cron::{CronSchedule, SECS_PER_DAY, check_utc_offset, days_in_month_leap, de_bounded_string, div_euclid_pos, dow_from_days, is_leap_year};
 #[cfg(feature = "cron-tz")]
 use crate::tz::CronTimeZone;
+use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::fmt;
+use std::{fmt, marker::PhantomData};
 
 const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
 const SECS_PER_DAY_U32: u32 = SECS_PER_DAY as u32;
@@ -49,17 +50,42 @@ pub struct ExclusionCalendar {
   timezone: CronTimeZone,
 }
 
-#[derive(Serialize, Deserialize)]
+fn de_bounded_vec<'de, T: Deserialize<'de>, const MAX: usize, D: Deserializer<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+  struct BoundedVecVisitor<T, const MAX: usize>(PhantomData<T>);
+  impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for BoundedVecVisitor<T, MAX> {
+    type Value = Vec<T>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      write!(f, "a sequence of at most {MAX} elements")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let hint = seq.size_hint().unwrap_or(0);
+      if hint > MAX {
+        return Err(serde::de::Error::custom(format!("sequence length {hint} exceeds maximum of {MAX}")));
+      }
+      let mut out = Vec::with_capacity(hint.min(MAX).min(64));
+      while let Some(item) = seq.next_element()? {
+        if out.len() >= MAX {
+          return Err(serde::de::Error::custom(format!("sequence length exceeds maximum of {MAX}")));
+        }
+        out.push(item);
+      }
+      Ok(out)
+    }
+  }
+  d.deserialize_seq(BoundedVecVisitor::<T, MAX>(PhantomData))
+}
+
+#[derive(Deserialize)]
 struct WireCalendar {
   #[serde(default)]
   excluded_weekdays: u8,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_HOLIDAYS, _>")]
   holidays: Vec<i64>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_DAILY_WINDOWS, _>")]
   daily_windows: Vec<(u32, u32)>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_RANGES, _>")]
   ranges_ms: Vec<(i64, i64)>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_CRON_RULES, _>")]
   cron_rules: Vec<CronSchedule>,
   #[cfg(not(feature = "cron-tz"))]
   #[serde(default)]
@@ -69,18 +95,31 @@ struct WireCalendar {
   timezone: CronTimeZone,
 }
 
+#[derive(Serialize)]
+struct WireCalendarRef<'a> {
+  excluded_weekdays: u8,
+  holidays: &'a [i64],
+  daily_windows: &'a [(u32, u32)],
+  ranges_ms: &'a [(i64, i64)],
+  cron_rules: &'a [CronSchedule],
+  #[cfg(not(feature = "cron-tz"))]
+  utc_offset_secs: i32,
+  #[cfg(feature = "cron-tz")]
+  timezone: &'a CronTimeZone,
+}
+
 impl Serialize for ExclusionCalendar {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    WireCalendar {
+    WireCalendarRef {
       excluded_weekdays: self.excluded_weekdays,
-      holidays: self.holidays.clone(),
-      daily_windows: self.daily_windows.clone(),
-      ranges_ms: self.ranges_ms.clone(),
-      cron_rules: self.cron_rules.clone(),
+      holidays: &self.holidays,
+      daily_windows: &self.daily_windows,
+      ranges_ms: &self.ranges_ms,
+      cron_rules: &self.cron_rules,
       #[cfg(not(feature = "cron-tz"))]
       utc_offset_secs: self.utc_offset_secs,
       #[cfg(feature = "cron-tz")]
-      timezone: self.timezone,
+      timezone: &self.timezone,
     }
     .serialize(s)
   }
@@ -88,7 +127,7 @@ impl Serialize for ExclusionCalendar {
 
 impl<'de> Deserialize<'de> for ExclusionCalendar {
   fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let w = WireCalendar::deserialize(d)?;
+    let mut w = WireCalendar::deserialize(d)?;
     let mut cal = Self::new().with_excluded_weekdays_mask(w.excluded_weekdays).map_err(serde::de::Error::custom)?;
     #[cfg(not(feature = "cron-tz"))]
     {
@@ -98,31 +137,40 @@ impl<'de> Deserialize<'de> for ExclusionCalendar {
     {
       cal = cal.with_timezone(w.timezone).map_err(serde::de::Error::custom)?;
     }
-    if w.holidays.len() > MAX_CALENDAR_HOLIDAYS {
-      return Err(serde::de::Error::custom(format!("holiday count {} exceeds maximum of {MAX_CALENDAR_HOLIDAYS}", w.holidays.len())));
+    w.holidays.sort_unstable();
+    w.holidays.dedup();
+    cal.holidays = w.holidays;
+    let mut daily_windows = Vec::with_capacity(w.daily_windows.len());
+    for (s, e) in w.daily_windows {
+      push_daily_window(&mut daily_windows, s, e).map_err(serde::de::Error::custom)?;
     }
-    cal = cal.with_holidays(w.holidays).map_err(serde::de::Error::custom)?;
-    if w.daily_windows.len() > MAX_CALENDAR_DAILY_WINDOWS {
-      return Err(serde::de::Error::custom(format!("daily window count {} exceeds maximum of {MAX_CALENDAR_DAILY_WINDOWS}", w.daily_windows.len())));
+    normalize_ranges(&mut daily_windows);
+    cal.daily_windows = daily_windows;
+    for &(s, e) in &w.ranges_ms {
+      if s >= e {
+        return Err(serde::de::Error::custom(format!("maintenance range [{s}, {e}) must have start_ms < end_ms")));
+      }
     }
-    for (start, end) in w.daily_windows {
-      cal = cal.exclude_daily_window(start, end).map_err(serde::de::Error::custom)?;
-    }
-    if w.ranges_ms.len() > MAX_CALENDAR_RANGES {
-      return Err(serde::de::Error::custom(format!("maintenance range count {} exceeds maximum of {MAX_CALENDAR_RANGES}", w.ranges_ms.len())));
-    }
-    for (start, end) in w.ranges_ms {
-      cal = cal.exclude_range_ms(start, end).map_err(serde::de::Error::custom)?;
-    }
-    if w.cron_rules.len() > MAX_CALENDAR_CRON_RULES {
-      return Err(serde::de::Error::custom(format!("cron exclusion rule count {} exceeds maximum of {MAX_CALENDAR_CRON_RULES}", w.cron_rules.len())));
-    }
-    for rule in w.cron_rules {
-      cal = cal.exclude_cron(rule).map_err(serde::de::Error::custom)?;
-    }
+    normalize_ranges(&mut w.ranges_ms);
+    cal.ranges_ms = w.ranges_ms;
+    cal.cron_rules = w.cron_rules;
     cal.validate().map_err(serde::de::Error::custom)?;
     Ok(cal)
   }
+}
+
+fn push_daily_window(dst: &mut Vec<(u32, u32)>, start_sec: u32, end_sec: u32) -> Result<(), CalendarError> {
+  ensure!(start_sec < SECS_PER_DAY_U32 && end_sec <= SECS_PER_DAY_U32, CalendarError(format!("daily blackout window [{start_sec}, {end_sec}) out of range (0..={SECS_PER_DAY_U32})")));
+  ensure!(start_sec != end_sec, CalendarError(format!("daily blackout window [{start_sec}, {end_sec}) cannot be empty")));
+  if start_sec < end_sec {
+    dst.push((start_sec, end_sec));
+  } else {
+    dst.push((start_sec, SECS_PER_DAY_U32));
+    if end_sec > 0 {
+      dst.push((0, end_sec));
+    }
+  }
+  Ok(())
 }
 
 fn days_from_civil(year: i64, month: u8, day: u8) -> Option<i64> {
@@ -221,16 +269,7 @@ impl ExclusionCalendar {
   /// Midnight-wrapping windows where `start_sec > end_sec` (e.g. `22:00..06:00`) are normalized
   /// into `[start_sec, 86_400)` and `[0, end_sec)` and merged with overlapping windows.
   pub fn exclude_daily_window(mut self, start_sec: u32, end_sec: u32) -> Result<Self, CalendarError> {
-    ensure!(start_sec < SECS_PER_DAY_U32 && end_sec <= SECS_PER_DAY_U32, CalendarError(format!("daily blackout window [{start_sec}, {end_sec}) out of range (0..={SECS_PER_DAY_U32})")));
-    ensure!(start_sec != end_sec, CalendarError(format!("daily blackout window [{start_sec}, {end_sec}) cannot be empty")));
-    if start_sec < end_sec {
-      self.daily_windows.push((start_sec, end_sec));
-    } else {
-      self.daily_windows.push((start_sec, SECS_PER_DAY_U32));
-      if end_sec > 0 {
-        self.daily_windows.push((0, end_sec));
-      }
-    }
+    push_daily_window(&mut self.daily_windows, start_sec, end_sec)?;
     normalize_ranges(&mut self.daily_windows);
     ensure!(self.daily_windows.len() <= MAX_CALENDAR_DAILY_WINDOWS, CalendarError(format!("daily window count {} exceeds maximum of {MAX_CALENDAR_DAILY_WINDOWS}", self.daily_windows.len())));
     Ok(self)
@@ -299,7 +338,7 @@ impl ExclusionCalendar {
   }
 
   #[cfg(feature = "cron-tz")]
-  pub const fn utc_offset_secs(&self) -> i32 {
+  pub fn utc_offset_secs(&self) -> i32 {
     self.timezone.std_offset_secs()
   }
 
@@ -326,7 +365,7 @@ impl ExclusionCalendar {
     }
     #[cfg(feature = "cron-tz")]
     {
-      let _ = self.timezone.validate().map_err(|e| CalendarError(e.to_string()))?;
+      let _ = self.timezone.clone().validate().map_err(|e| CalendarError(e.to_string()))?;
     }
     Ok(())
   }
@@ -354,8 +393,36 @@ impl ExclusionCalendar {
     }
     #[cfg(feature = "cron-tz")]
     {
-      let off2 = self.offset_at_utc(div_euclid_pos(approx, 1_000));
-      let utc = if off2 == hint_off_secs { approx } else { target_local_ms.checked_sub(i64::from(off2) * 1_000)? };
+      let Some(seg) = self.timezone.segment_at_utc(div_euclid_pos(approx, 1_000)) else {
+        return Some(approx);
+      };
+      let (s0_ms, s1_ms) = (seg.0.saturating_mul(1_000), seg.1.saturating_mul(1_000));
+      let (off, prev_off, next_off) = (seg.2, seg.3, seg.4);
+      let mut utc = target_local_ms.checked_sub(i64::from(off) * 1_000)?;
+      if utc < s0_ms {
+        utc = if off > prev_off && target_local_ms >= seg.0.checked_add(i64::from(prev_off))?.checked_mul(1_000)? {
+          seg.0.checked_mul(1_000)?
+        } else {
+          target_local_ms.checked_sub(i64::from(prev_off) * 1_000)?
+        };
+      } else if utc >= s1_ms {
+        utc = if next_off > off && target_local_ms < seg.1.checked_add(i64::from(next_off))?.checked_mul(1_000)? {
+          seg.1.checked_mul(1_000)?
+        } else {
+          target_local_ms.checked_sub(i64::from(next_off) * 1_000)?
+        };
+      } else if off < prev_off {
+        let early = target_local_ms.checked_sub(i64::from(prev_off) * 1_000)?;
+        if early < s0_ms && early > min_utc_ms {
+          utc = early;
+        }
+      }
+      if utc <= min_utc_ms && next_off < off {
+        let late = target_local_ms.checked_sub(i64::from(next_off) * 1_000)?;
+        if late >= s1_ms {
+          utc = late;
+        }
+      }
       Some(if utc > min_utc_ms { utc } else { min_utc_ms.saturating_add(1_000) })
     }
   }
@@ -436,59 +503,43 @@ impl ExclusionCalendar {
     None
   }
 
-  /// Advances `start_ms` past any blocking rules in bounded iterations, returning the earliest
-  /// non-excluded timestamp `>= start_ms` (and `<= end_at_ms` if provided).
-  pub fn next_allowed_ms(&self, mut cur_ms: i64, end_at_ms: Option<i64>) -> Option<i64> {
+  fn skip_excluded_loop(&self, end_at_ms: Option<i64>, mut cand: i64, mut advance: impl FnMut(i64, i64) -> Option<i64>) -> Option<i64> {
     for _ in 0..=MAX_CALENDAR_SKIP_ITERATIONS {
-      ret_if!(end_at_ms.is_some_and(|e| cur_ms > e), None);
-      match self.exclusion_end_ms(cur_ms) {
-        None => return Some(cur_ms),
-        Some(i64::MAX) => return None,
-        Some(next) if next > cur_ms => cur_ms = next,
-        Some(_) => return None,
-      }
-    }
-    None
-  }
-
-  /// Advances a periodic candidate `cand_ms` by whole multiples of `period_ms` past any blocking
-  /// rules in bounded iterations, returning the earliest non-excluded tick `<= end_at_ms`.
-  pub fn next_allowed_every_ms(&self, mut cand_ms: i64, period_ms: i64, end_at_ms: Option<i64>) -> Option<i64> {
-    ret_if!(period_ms <= 0, None);
-    for _ in 0..=MAX_CALENDAR_SKIP_ITERATIONS {
-      ret_if!(end_at_ms.is_some_and(|e| cand_ms > e), None);
-      match self.exclusion_end_ms(cand_ms) {
-        None => return Some(cand_ms),
-        Some(i64::MAX) => return None,
-        Some(excl_end) if excl_end > cand_ms => {
-          ret_if!(end_at_ms.is_some_and(|e| excl_end > e), None);
-          let delta = excl_end.checked_sub(cand_ms)?;
-          let steps = (delta - 1) / period_ms + 1;
-          cand_ms = cand_ms.checked_add(steps.checked_mul(period_ms)?)?;
-        }
-        Some(_) => return None,
-      }
-    }
-    None
-  }
-
-  /// Computes the next non-excluded cron fire timestamp strictly after `cursor_ms` (and `<= end_at_ms`)
-  /// using bounded skip-jumping past blocking ranges, windows, and excluded days.
-  pub fn next_allowed_cron_ms(&self, schedule: &CronSchedule, mut cursor_ms: i64, end_at_ms: Option<i64>) -> Option<i64> {
-    for _ in 0..=MAX_CALENDAR_SKIP_ITERATIONS {
-      let cand = schedule.next_utc_millis_after(cursor_ms)?;
       ret_if!(end_at_ms.is_some_and(|e| cand > e), None);
       match self.exclusion_end_ms(cand) {
         None => return Some(cand),
         Some(i64::MAX) => return None,
         Some(excl_end) if excl_end > cand => {
           ret_if!(end_at_ms.is_some_and(|e| excl_end > e), None);
-          cursor_ms = excl_end.saturating_sub(1);
+          cand = advance(cand, excl_end)?;
         }
         Some(_) => return None,
       }
     }
     None
+  }
+
+  /// Advances `start_ms` past any blocking rules in bounded iterations, returning the earliest
+  /// non-excluded timestamp `>= start_ms` (and `<= end_at_ms` if provided).
+  pub fn next_allowed_ms(&self, cur_ms: i64, end_at_ms: Option<i64>) -> Option<i64> {
+    self.skip_excluded_loop(end_at_ms, cur_ms, |_, next| Some(next))
+  }
+
+  /// Advances a periodic candidate `cand_ms` by whole multiples of `period_ms` past any blocking
+  /// rules in bounded iterations, returning the earliest non-excluded tick `<= end_at_ms`.
+  pub fn next_allowed_every_ms(&self, cand_ms: i64, period_ms: i64, end_at_ms: Option<i64>) -> Option<i64> {
+    ret_if!(period_ms <= 0, None);
+    self.skip_excluded_loop(end_at_ms, cand_ms, |cur, excl_end| {
+      let steps = (excl_end.checked_sub(cur)? - 1) / period_ms + 1;
+      cur.checked_add(steps.checked_mul(period_ms)?)
+    })
+  }
+
+  /// Computes the next non-excluded cron fire timestamp strictly after `cursor_ms` (and `<= end_at_ms`)
+  /// using bounded skip-jumping past blocking ranges, windows, and excluded days.
+  pub fn next_allowed_cron_ms(&self, schedule: &CronSchedule, cursor_ms: i64, end_at_ms: Option<i64>) -> Option<i64> {
+    let first = schedule.next_utc_millis_after(cursor_ms)?;
+    self.skip_excluded_loop(end_at_ms, first, |_, excl_end| schedule.next_utc_millis_after(excl_end.saturating_sub(1)))
   }
 
   /// Returns the earliest timestamp in `(ts_ms, limit_ms]` at which an exclusion begins,

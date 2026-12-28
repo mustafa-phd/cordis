@@ -250,10 +250,12 @@ impl TimerHandle {
     max_concurrent_runs => max_concurrent_runs: usize,
     max_pending_triggers => max_pending_triggers: u32,
     #[cfg(feature = "cron-tz")]
-    timezone => timezone: CronTimeZone,
-    #[cfg(feature = "cron-tz")]
     dst_policy => dst_policy: DstPolicy,
   );
+  #[cfg(feature = "cron-tz")]
+  pub fn timezone(&self) -> Option<CronTimeZone> {
+    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.timezone.clone())
+  }
   field_getters!(
     pub id -> u64: |h| h.0.as_deref().map_or(0, |s| s.0),
     pub exclusion_calendar -> Option<Arc<ExclusionCalendar>>: |h| h.0.as_deref().and_then(JobState::opts).and_then(|o| o.exclusion_calendar.clone()),

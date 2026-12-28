@@ -81,7 +81,7 @@ fn cron_offsets_validation_and_postcard_wire_bounds() {
   assert!(CronSchedule::parse_with_offset("* * * * *", MIN_UTC_OFFSET_SECS - 1).unwrap_err().to_string().contains("out of range"));
   assert!(CronSchedule::parse_with_offset("* * * * *", MAX_UTC_OFFSET_SECS + 1).unwrap_err().to_string().contains("out of range"));
   for bad in [
-    "", "@nope", "* * * *", "* * * * * * *", "60 * * * *", "* 24 * * *", "*/0 * * * *", "5- * * * *", "-2 * * * *", "1-2-3 * * * *", "0 0 L-0 * *", "0 0 L-31 * *", "0 0 32W * *", "0 0 * * 1#0",
+    "", "@nope", "* * * *", "* * * * * * * *", "60 * * * *", "* 24 * * *", "*/0 * * * *", "5- * * * *", "-2 * * * *", "1-2-3 * * * *", "0 0 L-0 * *", "0 0 L-31 * *", "0 0 32W * *", "0 0 * * 1#0",
     "0 0 * * 1#6", "0 0 * * 1#2#3", "0 0 * * 8L", "1,,2 * * * *", "0 0 30-31 2 *",
   ] {
     let err = CronSchedule::parse(bad).unwrap_err();
@@ -100,6 +100,55 @@ fn cron_offsets_validation_and_postcard_wire_bounds() {
   assert_eq!(postcard::from_bytes::<CronError>(&err_wire).unwrap(), err);
   let huge_err_wire = postcard::to_allocvec(&"x".repeat(4097)).unwrap();
   assert_eq!(postcard::from_bytes::<CronError>(&huge_err_wire), Err(postcard::Error::SerdeDeCustom));
+}
+
+#[test]
+fn cron_quartz_7th_year_field_parsing_evaluation_and_wire_roundtrip() {
+  // Single year, list, range, step, wildcard.
+  assert_eq!(cron("0 0 12 1 1 ? 2028").next_utc_secs_after(utc(2026, 1, 1, 0, 0, 0)), Some(utc(2028, 1, 1, 12, 0, 0)));
+  assert_eq!(cron("0 0 12 1 1 ? 2028").next_utc_secs_after(utc(2028, 1, 1, 12, 0, 0)), None);
+  assert_eq!(upcoming(&cron("0 0 0 1 1 * 2026,2028"), utc(2025, 12, 31, 0, 0, 0), 2), vec![utc(2026, 1, 1, 0, 0, 0), utc(2028, 1, 1, 0, 0, 0)]);
+  assert_eq!(cron("0 0 0 1 1 * 2026,2028").next_utc_secs_after(utc(2028, 1, 1, 0, 0, 0)), None);
+  assert_eq!(upcoming(&cron("0 0 0 1 1 * 2026-2028"), utc(2025, 12, 31, 0, 0, 0), 3), vec![utc(2026, 1, 1, 0, 0, 0), utc(2027, 1, 1, 0, 0, 0), utc(2028, 1, 1, 0, 0, 0)]);
+  assert_eq!(cron("0 0 0 1 1 * 2026-2028").next_utc_secs_after(utc(2028, 1, 1, 0, 0, 0)), None);
+  assert_eq!(upcoming(&cron("0 0 0 1 1 * 2026/2"), utc(2025, 12, 31, 0, 0, 0), 3), vec![utc(2026, 1, 1, 0, 0, 0), utc(2028, 1, 1, 0, 0, 0), utc(2030, 1, 1, 0, 0, 0)]);
+  assert_eq!(upcoming(&cron("0 0 0 1 1 * 2026-2030/2"), utc(2025, 12, 31, 0, 0, 0), 3), vec![utc(2026, 1, 1, 0, 0, 0), utc(2028, 1, 1, 0, 0, 0), utc(2030, 1, 1, 0, 0, 0)]);
+  assert_eq!(cron("0 0 0 1 1 * 2026-2030/2").next_utc_secs_after(utc(2030, 1, 1, 0, 0, 0)), None);
+  assert_eq!(upcoming(&cron("0 0 0 1 1 * */4"), utc(2025, 1, 1, 0, 0, 0), 2), vec![utc(2026, 1, 1, 0, 0, 0), utc(2030, 1, 1, 0, 0, 0)]);
+  // Wildcard 7th field is unconstrained (works pre-1970 and post-2099 like 6-field).
+  assert_eq!(cron("0 0 0 1 1 * *").next_utc_secs_after(utc(1968, 1, 1, 0, 0, 0)), Some(utc(1969, 1, 1, 0, 0, 0)));
+  assert_eq!(cron("0 0 0 1 1 * *").next_utc_secs_after(utc(2099, 12, 31, 0, 0, 0)), Some(utc(2100, 1, 1, 0, 0, 0)));
+
+  // Feb 29 with only non-leap years returns None.
+  assert_eq!(cron("0 0 0 29 2 * 2025-2027").next_utc_secs_after(utc(2024, 1, 1, 0, 0, 0)), None);
+  assert_eq!(cron("0 0 0 29 2 * 2025-2028").next_utc_secs_after(utc(2024, 1, 1, 0, 0, 0)), Some(utc(2028, 2, 29, 0, 0, 0)));
+
+  // Pre-1970 & post-2099 queries on year-constrained schedules.
+  assert_eq!(cron("0 0 0 1 1 * 1970").next_utc_secs_after(utc(1965, 6, 1, 0, 0, 0)), Some(utc(1970, 1, 1, 0, 0, 0)));
+  assert_eq!(cron("0 0 0 1 1 * 2099").next_utc_secs_after(utc(2099, 1, 1, 0, 0, 0)), None);
+  assert_eq!(cron("0 0 0 1 1 * 2099").next_utc_secs_after(utc(2100, 1, 1, 0, 0, 0)), None);
+
+  // Invalid year inputs.
+  for bad in ["0 0 0 1 1 * 2028-2026", "0 0 0 1 1 * ?", "0 0 0 1 1 * */0", "0 0 0 1 1 * 2026/0", "0 0 0 1 1 * 1969", "0 0 0 1 1 * 2100", "0 0 0 1 1 * 2026 *"] {
+    assert!(CronSchedule::parse(bad).is_err(), "expected error for {bad:?}");
+  }
+  assert!(CronSchedule::parse("0 0 0 1 1 * 2026 *").unwrap_err().to_string().contains("expected 5, 6, or 7 cron fields"));
+
+  // Postcard round-trip.
+  let sched = cron("0 0 12 1 1 ? 2026-2030/2");
+  let wire = postcard::to_allocvec(&sched).unwrap();
+  let rt: CronSchedule = postcard::from_bytes(&wire).unwrap();
+  assert_eq!(rt, sched);
+  assert_eq!(rt.next_utc_secs_after(utc(2025, 1, 1, 0, 0, 0)), Some(utc(2026, 1, 1, 12, 0, 0)));
+
+  #[cfg(feature = "cron-tz")]
+  {
+    let tz_sched = CronSchedule::parse_in_timezone("0 30 9 1 1 ? 2027", "America/New_York").unwrap();
+    assert_eq!(tz_sched.next_utc_secs_after(utc(2026, 1, 1, 0, 0, 0)), Some(utc(2027, 1, 1, 14, 30, 0)));
+    assert_eq!(tz_sched.next_utc_secs_after(utc(2027, 1, 1, 14, 30, 0)), None);
+    let tz_wire = postcard::to_allocvec(&tz_sched).unwrap();
+    assert_eq!(postcard::from_bytes::<CronSchedule>(&tz_wire).unwrap(), tz_sched);
+  }
 }
 
 #[test]
@@ -2668,12 +2717,13 @@ mod native {
     let bad_res = timer.schedule_in(&root, TimerSchedule::Cron(base_cron.clone()), opts().with_timezone(CronTimeZone::FixedOffset(MAX_UTC_OFFSET_SECS + 1)), || async {});
     assert_eq!(bad_res.unwrap_err(), ScheduleError::InvalidTimezone);
     let start_spring_ms = utc(2027, 3, 13, 0, 0, 0) * 1000;
-    let h_shift = timer.schedule_in(&root, TimerSchedule::Cron(base_cron.clone()), opts().with_name("ny-spring-shift").with_timezone(ny).with_start_at_ms(start_spring_ms), || async {}).unwrap();
-    assert_eq!((h_shift.timezone(), h_shift.dst_policy()), (Some(ny), None));
+    let h_shift =
+      timer.schedule_in(&root, TimerSchedule::Cron(base_cron.clone()), opts().with_name("ny-spring-shift").with_timezone(ny.clone()).with_start_at_ms(start_spring_ms), || async {}).unwrap();
+    assert_eq!((h_shift.timezone(), h_shift.dst_policy()), (Some(ny.clone()), None));
     assert_eq!(h_shift.next_runs(3), vec![utc(2027, 3, 13, 7, 30, 0) * 1000, utc(2027, 3, 14, 7, 0, 0) * 1000, utc(2027, 3, 15, 6, 30, 0) * 1000]);
     let skip_policy = DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::First);
     let h_skip = timer
-      .schedule_in(&root, TimerSchedule::Cron(base_cron), opts().with_name("ny-spring-skip").with_timezone(ny).with_dst_policy(skip_policy).with_start_at_ms(start_spring_ms), || async {})
+      .schedule_in(&root, TimerSchedule::Cron(base_cron), opts().with_name("ny-spring-skip").with_timezone(ny.clone()).with_dst_policy(skip_policy).with_start_at_ms(start_spring_ms), || async {})
       .unwrap();
     assert_eq!(h_skip.dst_policy(), Some(skip_policy));
     assert_eq!(h_skip.next_runs(2), vec![utc(2027, 3, 13, 7, 30, 0) * 1000, utc(2027, 3, 15, 6, 30, 0) * 1000]);
@@ -2707,21 +2757,36 @@ mod native {
     let both_policy = DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Both);
     let start_spring_ms = utc(2027, 3, 13, 0, 0, 0) * 1000;
     let h_skip = timer
-      .schedule_in(&root, TimerSchedule::Cron(cron("30 2 * * *")), opts().with_name("resched-ny-skip").with_timezone(ny).with_dst_policy(skip_policy).with_start_at_ms(start_spring_ms), || async {})
+      .schedule_in(
+        &root,
+        TimerSchedule::Cron(cron("30 2 * * *")),
+        opts().with_name("resched-ny-skip").with_timezone(ny.clone()).with_dst_policy(skip_policy).with_start_at_ms(start_spring_ms),
+        || async {},
+      )
       .unwrap();
     assert_eq!(h_skip.next_runs(2), vec![utc(2027, 3, 13, 7, 30, 0) * 1000, utc(2027, 3, 15, 6, 30, 0) * 1000]);
     h_skip.reschedule(TimerSchedule::Cron(cron("45 2 * * *"))).unwrap();
-    assert_eq!((h_skip.timezone(), h_skip.dst_policy()), (Some(ny), Some(skip_policy)));
+    assert_eq!((h_skip.timezone(), h_skip.dst_policy()), (Some(ny.clone()), Some(skip_policy)));
     assert_eq!(h_skip.next_runs(2), vec![utc(2027, 3, 13, 7, 45, 0) * 1000, utc(2027, 3, 15, 6, 45, 0) * 1000]);
     let start_fall_ms = utc(2027, 11, 7, 4, 0, 0) * 1000;
     let h_fold = timer
-      .schedule_in(&root, TimerSchedule::Cron(cron("30 1 * * *")), opts().with_name("resched-ny-fold").with_timezone(ny).with_dst_policy(both_policy).with_start_at_ms(start_fall_ms), || async {})
+      .schedule_in(
+        &root,
+        TimerSchedule::Cron(cron("30 1 * * *")),
+        opts().with_name("resched-ny-fold").with_timezone(ny.clone()).with_dst_policy(both_policy).with_start_at_ms(start_fall_ms),
+        || async {},
+      )
       .unwrap();
     assert_eq!(timer.reschedule_by_name("resched-ny-fold", TimerSchedule::Cron(cron("15 1 * * *"))), Ok(true));
-    assert_eq!((h_fold.timezone(), h_fold.dst_policy()), (Some(ny), Some(both_policy)));
+    assert_eq!((h_fold.timezone(), h_fold.dst_policy()), (Some(ny.clone()), Some(both_policy)));
     assert_eq!(h_fold.next_runs(3), vec![utc(2027, 11, 7, 5, 15, 0) * 1000, utc(2027, 11, 7, 6, 15, 0) * 1000, utc(2027, 11, 8, 6, 15, 0) * 1000]);
     let h_every = timer
-      .schedule_in(&root, TimerSchedule::Every(secs(3600)), opts().with_name("resched-every-to-cron").with_timezone(ny).with_dst_policy(skip_policy).with_start_at_ms(start_spring_ms), || async {})
+      .schedule_in(
+        &root,
+        TimerSchedule::Every(secs(3600)),
+        opts().with_name("resched-every-to-cron").with_timezone(ny.clone()).with_dst_policy(skip_policy).with_start_at_ms(start_spring_ms),
+        || async {},
+      )
       .unwrap();
     h_every.reschedule(TimerSchedule::Cron(cron("20 2 * * *"))).unwrap();
     assert_eq!((h_every.timezone(), h_every.dst_policy()), (Some(ny), Some(skip_policy)));
