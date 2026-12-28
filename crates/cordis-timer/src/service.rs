@@ -29,6 +29,10 @@ const LIST_FIBER: usize = 1;
 const LIST_GROUP: usize = 2;
 const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
 const MIN_INTERVAL: Duration = Duration::from_millis(1);
+/// Default fail-closed maximum concurrent in-flight runs for [`OverlapPolicy::AllowAll`] jobs.
+pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 64;
+/// Default fail-closed maximum queued manual triggers for [`OverlapPolicy::AllowAll`] jobs.
+pub const DEFAULT_MAX_PENDING_TRIGGERS: u32 = 64;
 const FLAG_CANCELLED: u8 = 1;
 const FLAG_FINISHED: u8 = 2;
 const FLAG_PAUSED: u8 = 4;
@@ -129,6 +133,10 @@ pub struct JobOptions {
   pub overlap: Option<OverlapPolicy>,
   /// Optional cooperative cancellation grace period before an in-flight context-aware run is dropped.
   pub cancel_grace_period: Option<Duration>,
+  /// Maximum concurrent in-flight runs permitted for [`OverlapPolicy::AllowAll`] jobs (defaults to [`DEFAULT_MAX_CONCURRENT_RUNS`]).
+  pub max_concurrent_runs: Option<usize>,
+  /// Maximum queued manual triggers permitted for [`OverlapPolicy::AllowAll`] jobs (defaults to [`DEFAULT_MAX_PENDING_TRIGGERS`]).
+  pub max_pending_triggers: Option<u32>,
 }
 macro_rules! job_option_setters {
   ($( $(#[$meta:meta])* $fn_name:ident => $field:ident : into $ty:ty ),* $(,)?) => {
@@ -154,6 +162,8 @@ impl JobOptions {
     with_max_consecutive_failures => max_consecutive_failures: u64,
     with_overlap => overlap: OverlapPolicy,
     with_cancel_grace_period => cancel_grace_period: Duration,
+    with_max_concurrent_runs => max_concurrent_runs: usize,
+    with_max_pending_triggers => max_pending_triggers: u32,
     #[cfg(feature = "cron-tz")]
     with_timezone => timezone: CronTimeZone,
     #[cfg(feature = "cron-tz")]
@@ -179,6 +189,7 @@ pub enum ScheduleError {
   #[cfg(feature = "cron-tz")]
   InvalidTimezone,
   InvalidFailurePolicy,
+  InvalidConcurrencyLimit,
   Draining,
 }
 impl fmt::Display for ScheduleError {
@@ -193,6 +204,7 @@ impl fmt::Display for ScheduleError {
       #[cfg(feature = "cron-tz")]
       Self::InvalidTimezone => "invalid timer timezone configuration",
       Self::InvalidFailurePolicy => "invalid timer failure policy configuration",
+      Self::InvalidConcurrencyLimit => "invalid timer concurrency or pending trigger limit: value must be greater than zero",
       Self::Draining => "timer scheduler is draining and not accepting new jobs",
     })
   }
@@ -387,6 +399,25 @@ impl RepeatControl {
     let enc = self.2.load(Ordering::Acquire);
     (enc != NONE_DEADLINE_NS).then(|| clock.0.checked_add(Duration::from_nanos(enc))).flatten()
   }
+  #[inline]
+  fn try_acquire_slot(&self, max: usize) -> bool {
+    self.3.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < max).then_some(cur + 1)).is_ok()
+  }
+  fn release_slot(&self, state: &JobState) {
+    let prev = self.3.fetch_sub(1, Ordering::SeqCst);
+    let mut wake = prev >= state.max_concurrent_runs();
+    if prev == 1 {
+      state.3[1].fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
+      if self.3.load(Ordering::SeqCst) > 0 {
+        state.3[1].fetch_or(FLAG_RUNNING, Ordering::Release);
+      } else if state.3[1].load(Ordering::SeqCst) & FLAG_STOPPED != 0 {
+        wake = true;
+      }
+    }
+    if wake {
+      self.signal_change();
+    }
+  }
 }
 #[derive(Debug)]
 struct JobState(u64, FiberKey, Option<Box<JobExtra>>, [AtomicU8; 3], [AtomicI64; 4], [AtomicU64; 3], OnceLock<Box<Notify>>, AbortSignal, Weak<Shard>);
@@ -459,6 +490,14 @@ impl JobState {
   #[inline]
   fn cancel_grace_period(&self) -> Option<Duration> {
     self.opts().and_then(|o| o.cancel_grace_period)
+  }
+  #[inline]
+  fn max_concurrent_runs(&self) -> usize {
+    self.opts().and_then(|o| o.max_concurrent_runs).unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS)
+  }
+  #[inline]
+  fn max_pending_triggers(&self) -> u32 {
+    self.opts().and_then(|o| o.max_pending_triggers).unwrap_or(DEFAULT_MAX_PENDING_TRIGGERS)
   }
   #[inline]
   fn defers_schedule_while_running(&self, flags: u8) -> bool {
@@ -535,6 +574,8 @@ impl TimerHandle {
     max_consecutive_failures => max_consecutive_failures: u64,
     overlap => overlap: OverlapPolicy,
     cancel_grace_period => cancel_grace_period: Duration,
+    max_concurrent_runs => max_concurrent_runs: usize,
+    max_pending_triggers => max_pending_triggers: u32,
     #[cfg(feature = "cron-tz")]
     timezone => timezone: CronTimeZone,
     #[cfg(feature = "cron-tz")]
@@ -985,7 +1026,7 @@ impl Shard {
           let ok = match job.0.overlap_policy() {
             OverlapPolicy::Skip => !is_running && job.7 == 0,
             OverlapPolicy::BufferOne | OverlapPolicy::CancelOther => job.7 == 0,
-            OverlapPolicy::AllowAll => !job.0.opts().and_then(|o| o.max_runs).is_some_and(|max| job.0.runs().saturating_add(u64::from(job.7)) >= max),
+            OverlapPolicy::AllowAll => job.7 < job.0.max_pending_triggers() && !job.0.opts().and_then(|o| o.max_runs).is_some_and(|max| job.0.runs().saturating_add(u64::from(job.7)) >= max),
           };
           ret_if!(!ok, false);
           job.7 = job.7.saturating_add(1);
@@ -1691,6 +1732,7 @@ fn validate_options(mut options: JobOptions) -> Result<Option<Box<JobExtra>>, Sc
   ensure!(options.start_at_ms.zip(options.end_at_ms).is_none_or(|(s, e)| s <= e), ScheduleError::InvalidWindow);
   ensure!(!options.run_timeout.is_some_and(|d| d.is_zero()), ScheduleError::InvalidTimeout);
   ensure!(options.max_consecutive_failures != Some(0), ScheduleError::InvalidFailurePolicy);
+  ensure!(options.max_concurrent_runs != Some(0) && options.max_pending_triggers != Some(0), ScheduleError::InvalidConcurrencyLimit);
   ensure!(
     !matches!(options.failure_policy, Some(FailurePolicy::Backoff { initial_delay, max_delay, multiplier }) if initial_delay.is_zero() || max_delay < initial_delay || multiplier == 0),
     ScheduleError::InvalidFailurePolicy
@@ -2149,14 +2191,7 @@ async fn wait_repeat<'a, Fut: Future<Output = Out> + Send + 'static, Out: IntoRu
 struct AllowAllRunGuard(Arc<Scheduler>, Arc<JobState>, Arc<RepeatControl>);
 impl Drop for AllowAllRunGuard {
   fn drop(&mut self) {
-    if self.2.3.fetch_sub(1, Ordering::SeqCst) == 1 {
-      self.1.3[1].fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
-      if self.2.3.load(Ordering::SeqCst) > 0 {
-        self.1.3[1].fetch_or(FLAG_RUNNING, Ordering::Release);
-      } else if self.1.3[1].load(Ordering::SeqCst) & FLAG_STOPPED != 0 {
-        self.2.0.notify_one();
-      }
-    }
+    self.2.release_slot(&self.1);
     (self.0.4.2[0].fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.0.4.0.notify_waiters());
     self.0.4.2[1].fetch_sub(1, Ordering::AcqRel);
     self.0.prune_if_idle();
@@ -2198,7 +2233,6 @@ fn spawn_allow_all_run<Fut: Future<Output = Out> + Send + 'static, Out: IntoRunO
 ) -> bool {
   sched.4.2[1].fetch_add(1, Ordering::AcqRel);
   sched.4.2[0].fetch_add(1, Ordering::AcqRel);
-  ctrl.3.fetch_add(1, Ordering::AcqRel);
   state.3[1].fetch_or(FLAG_RUNNING, Ordering::Release);
   let (guard, task_ctx) = (AllowAllRunGuard(Arc::clone(sched), Arc::clone(state), Arc::clone(ctrl)), ctx.clone());
   ctx
@@ -2274,13 +2308,18 @@ impl<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRu
             (self.4.2, self.4.1) = (rb.2, job.5);
           }
         }
+        let mut saturated = false;
         if job.7 > 0 && !job.0.has_reached_max_runs() {
-          job.7 -= 1;
-          (self.8 != OverlapPolicy::AllowAll && !has_active).then(|| (self.2.0.mark_running(&job.0), self.2.2 = false));
-          let now_ms = self.2.0.2.now_ms_at(Instant::now());
-          res.4 = Some((job.0.record_run(now_ms), now_ms));
+          if self.8 == OverlapPolicy::AllowAll && !self.1.try_acquire_slot(job.0.max_concurrent_runs()) {
+            saturated = true;
+          } else {
+            job.7 -= 1;
+            (self.8 != OverlapPolicy::AllowAll && !has_active).then(|| (self.2.0.mark_running(&job.0), self.2.2 = false));
+            let now_ms = self.2.0.2.now_ms_at(Instant::now());
+            res.4 = Some((job.0.record_run(now_ms), now_ms));
+          }
         }
-        self.5 = epoch_now.wrapping_sub(u64::from(job.7 > 0));
+        self.5 = epoch_now.wrapping_sub(u64::from(job.7 > 0 && !saturated));
       }
     }
     drop_one_evicted(&self.2.0, ev_opt);
@@ -2335,17 +2374,36 @@ impl<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRu
     drop_one_evicted(&self.2.0, ev_opt);
     should_exit
   }
+  fn advance_allow_all_schedule(&mut self, (now, now_ms): (Instant, i64), (due_deadline, cron_target_ms): (Option<Instant>, Option<i64>)) -> Option<bool> {
+    ret_if!(self.2.1.is_paused() || self.2.1.is_cancelled() || self.2.1.has_flag(FLAG_STOPPED) || self.1.1.load(Ordering::Acquire) != self.5, Some(false));
+    if matches!(&self.3, RepeatSpec::Cron(cs) if cs.1 == NONE_TS) {
+      let shard = self.2.0.shard_for_id(self.2.1.0);
+      let mut inner = lock(&shard.5);
+      let (_, job) = inner.get_mut_by_id(self.2.1.0)?;
+      if !job.0.is_paused() && !job.0.is_cancelled() && !job.0.has_flag(FLAG_STOPPED) && self.1.1.load(Ordering::Acquire) == self.5 {
+        let next_sched = compute_next_repeat_schedule(&mut self.3, &job.0, now, now_ms, false, due_deadline, cron_target_ms);
+        self.4 = Self::plan_and_sync_job(job, &self.2.0.2, now, now_ms, next_sched, &mut self.3)?;
+      }
+    } else if !self.4.advance_and_publish(&mut self.3, (&self.2.1, &self.2.0.2, &self.1), (now, now_ms), (due_deadline, cron_target_ms)) {
+      return Some(true);
+    }
+    Some(false)
+  }
   fn handle_allow_all(
     &mut self, (run_number, is_manual, started_at, timeout_at): (u64, bool, Instant, Option<(Duration, Instant)>), (due_deadline, cron_target_ms): (Option<Instant>, Option<i64>),
     job_ctx: Option<JobContext>, invoked: StartInvoke<Fut>,
   ) -> Option<bool> {
     let (stop_after, sync_backoff) = match invoked {
-      None => return None,
+      None => {
+        self.1.release_slot(&self.2.1);
+        return None;
+      }
       Some(Ok(fut)) => {
         ret_if!(!spawn_allow_all_run((&self.2.0, &self.2.1, &self.0, &self.1), self.3.label(), run_number, (started_at, timeout_at), job_ctx, fut), None);
         (false, None)
       }
       Some(Err(p)) => {
+        self.1.release_slot(&self.2.1);
         let end = Instant::now();
         match eval_repeat_disposition(&self.0, &self.2.1, self.3.label(), run_number, (started_at, end), || self.2.0.2.now_ms_at(end), RunOutcome::Panicked(p))? {
           None => (true, None),
@@ -2360,18 +2418,8 @@ impl<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRu
     if let Some((delay, streak)) = sync_backoff {
       return (apply_allow_all_backoff(&self.2.0, &self.2.1, delay, streak), Some(false)).1;
     }
-    ret_if!(is_manual || self.2.1.is_paused() || self.2.1.is_cancelled() || self.2.1.has_flag(FLAG_STOPPED) || self.1.1.load(Ordering::Acquire) != self.5, Some(false));
-    if matches!(&self.3, RepeatSpec::Cron(cs) if cs.1 == NONE_TS) {
-      let mut inner = lock(&shard.5);
-      let (_, job) = inner.get_mut_by_id(self.2.1.0)?;
-      if !job.0.is_paused() && !job.0.is_cancelled() && !job.0.has_flag(FLAG_STOPPED) && self.1.1.load(Ordering::Acquire) == self.5 {
-        let next_sched = compute_next_repeat_schedule(&mut self.3, &job.0, now, now_ms, false, due_deadline, cron_target_ms);
-        self.4 = Self::plan_and_sync_job(job, &self.2.0.2, now, now_ms, next_sched, &mut self.3)?;
-      }
-    } else if !self.4.advance_and_publish(&mut self.3, (&self.2.1, &self.2.0.2, &self.1), (now, now_ms), (due_deadline, cron_target_ms)) {
-      return Some(true);
-    }
-    Some(false)
+    ret_if!(is_manual, Some(false));
+    self.advance_allow_all_schedule((now, now_ms), (due_deadline, cron_target_ms))
   }
   fn finish_terminal(&mut self, cancelled: bool) {
     self.2.3 |= cancelled;
@@ -2475,6 +2523,13 @@ impl<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRu
             cron_target_ms = Some(cs.1);
           }
           (due_deadline, scheduled_ms, fire_time_ms) = (self.4.2.take().or(self.4.0), cron_target_ms.or(self.4.3).unwrap_or(now_ms), now_ms);
+          if self.8 == OverlapPolicy::AllowAll && !self.1.try_acquire_slot(self.2.1.max_concurrent_runs()) {
+            match self.advance_allow_all_schedule((now, now_ms), (due_deadline, cron_target_ms)) {
+              Some(false) => continue,
+              Some(true) => break,
+              None => return self.2.3 = true,
+            }
+          }
           let had_active = self.9.is_some() && self.cancel_active().await;
           (!had_active && self.8 != OverlapPolicy::AllowAll).then(|| (self.2.0.mark_running(&self.2.1), self.2.2 = false));
           (run_number, started_at_opt) = (self.2.1.record_run(now_ms), Some(now));
