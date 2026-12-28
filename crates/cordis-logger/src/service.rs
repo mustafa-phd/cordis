@@ -13,7 +13,7 @@ use cordis_core::{CallableService, Component, Context, CoreError, Disposable, Ef
 use serde::{Deserialize, Serialize};
 
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, PrefixMap};
-use crate::message::{Bindings, FlatBindings, LogValue, Message};
+use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, Message, clamp_args, clamp_entries_into};
 use crate::sink::{CachePadded, ConsoleExporter, Exporter, ExporterConfig};
 use crate::trace::{SpanContext, SpanFieldsArc, SpanMeta, with_current_span};
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,6 +42,7 @@ fn env_filter(get: impl Fn(&str) -> Option<String>) -> Option<LogLevelFilter> {
 fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   (sn, ts, kind, level): (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>, pooled: Option<Arc<Message>>, fill: F,
 ) -> Arc<Message> {
+  let args = clamp_args(args);
   let (trace_id, span_id, trace_flags, span_meta) = match span {
     Some((ctx, sm)) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags(), sm),
     _ => (None, None, 0, None),
@@ -121,6 +122,7 @@ const CACHE_EPOCH_MASK: u64 = (1u64 << 47) - 1;
 const GATE_HAS_TARGETS: u64 = 1 << 8;
 const GATE_SINGLE_STATIC: u64 = 1 << 9;
 pub const DEFAULT_BUFFER_CAPACITY: usize = 1000;
+pub const DEFAULT_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024;
 const fn max_non_off(a: u8, b: u8) -> u8 {
   if a == u8::MAX {
     b
@@ -210,6 +212,12 @@ fn compute_gate(snap: &DispatchSnapshot) -> (u8, u64) {
   let single = !snap.buffer_enabled && matches!(snap.exporters.as_slice(), [(_, _, _, LevelRule::Static(_), _)]);
   (max_p1, ((snap.epoch & CACHE_EPOCH_MASK) << 16) | if has_targets { GATE_HAS_TARGETS } else { 0 } | if single { GATE_SINGLE_STATIC } else { 0 } | u64::from(max_p1))
 }
+struct RingBuffer {
+  max_records: usize,
+  max_bytes: usize,
+  used_bytes: usize,
+  entries: VecDeque<(Arc<Message>, usize)>,
+}
 #[repr(C)]
 struct ServiceInner {
   gate: CachePadded<(AtomicU8, AtomicU64)>,
@@ -218,7 +226,7 @@ struct ServiceInner {
   #[cfg(not(target_arch = "wasm32"))]
   native: (CachePadded<AtomicU64>, u64),
   reg: Mutex<RegistryMeta>,
-  ring: Mutex<(usize, VecDeque<Arc<Message>>)>,
+  ring: Mutex<RingBuffer>,
   empty_bindings: Arc<BTreeMap<String, LogValue>>,
 }
 #[derive(Clone)]
@@ -254,7 +262,7 @@ impl LoggerService {
         #[cfg(not(target_arch = "wasm32"))]
         native: (CachePadded(AtomicU64::new(0)), service_id),
         reg: Mutex::new((1, Some(1))),
-        ring: Mutex::new((capacity, VecDeque::with_capacity(capacity.min(DEFAULT_BUFFER_CAPACITY)))),
+        ring: Mutex::new(RingBuffer { max_records: capacity, max_bytes: DEFAULT_BUFFER_MAX_BYTES, used_bytes: 0, entries: VecDeque::with_capacity(capacity.min(DEFAULT_BUFFER_CAPACITY)) }),
         empty_bindings: Arc::default(),
       }),
     }
@@ -315,15 +323,25 @@ impl LoggerService {
   }
 
   pub fn buffer_capacity(&self) -> usize {
-    lock(&self.inner.ring).0
+    lock(&self.inner.ring).max_records
+  }
+
+  pub fn buffer_max_bytes(&self) -> usize {
+    lock(&self.inner.ring).max_bytes
+  }
+
+  pub fn buffer_bytes(&self) -> usize {
+    lock(&self.inner.ring).used_bytes
   }
 
   pub fn history(&self) -> Vec<Arc<Message>> {
-    lock(&self.inner.ring).1.iter().cloned().collect()
+    lock(&self.inner.ring).entries.iter().map(|(m, _)| Arc::clone(m)).collect()
   }
 
   pub fn clear_history(&self) {
-    lock(&self.inner.ring).1.clear();
+    let mut ring = lock(&self.inner.ring);
+    ring.entries.clear();
+    ring.used_bytes = 0;
   }
 
   pub fn level_filter(&self) -> Option<LogLevelFilter> {
@@ -404,28 +422,64 @@ impl LoggerService {
   pub fn set_buffer_capacity(&self, capacity: usize) {
     self.update_snapshot(|_, next| {
       let mut ring = lock(&self.inner.ring);
-      ring.0 = capacity;
+      ring.max_records = capacity;
       if capacity == 0 {
-        ring.1 = VecDeque::new();
-      } else if let Some(excess) = ring.1.len().checked_sub(capacity).filter(|&n| n > 0) {
-        ring.1.drain(..excess);
+        ring.entries = VecDeque::new();
+        ring.used_bytes = 0;
+      } else {
+        while ring.entries.len() > capacity {
+          if let Some((_, old_bytes)) = ring.entries.pop_front() {
+            ring.used_bytes = ring.used_bytes.saturating_sub(old_bytes);
+          }
+        }
       }
-      next.buffer_enabled = capacity > 0;
+      next.buffer_enabled = ring.max_records > 0 && ring.max_bytes > 0;
+      Some(())
+    });
+  }
+  pub fn set_buffer_max_bytes(&self, max_bytes: usize) {
+    self.update_snapshot(|_, next| {
+      let mut ring = lock(&self.inner.ring);
+      ring.max_bytes = max_bytes;
+      if max_bytes == 0 {
+        ring.entries = VecDeque::new();
+        ring.used_bytes = 0;
+      } else {
+        while ring.used_bytes > max_bytes {
+          if let Some((_, old_bytes)) = ring.entries.pop_front() {
+            ring.used_bytes = ring.used_bytes.saturating_sub(old_bytes);
+          } else {
+            break;
+          }
+        }
+      }
+      next.buffer_enabled = ring.max_records > 0 && ring.max_bytes > 0;
       Some(())
     });
   }
   fn push_ring_buffer(&self, msg: Arc<Message>) {
-    let evicted = {
+    let cost = msg.approx_bytes();
+    let (mut first_evicted, mut extra_evicted) = (None, Vec::new());
+    {
       let mut ring = lock(&self.inner.ring);
-      if ring.0 == 0 {
+      if ring.max_records == 0 || ring.max_bytes == 0 || cost > ring.max_bytes {
         drop(ring);
         return recycle_message(msg);
       }
-      let evicted = (ring.1.len() == ring.0).then(|| ring.1.pop_front()).flatten();
-      ring.1.push_back(msg);
-      evicted
-    };
-    evicted.into_iter().for_each(recycle_message);
+      while !ring.entries.is_empty() && (ring.entries.len() >= ring.max_records || ring.used_bytes.saturating_add(cost) > ring.max_bytes) {
+        if let Some((old, old_bytes)) = ring.entries.pop_front() {
+          ring.used_bytes = ring.used_bytes.saturating_sub(old_bytes);
+          if first_evicted.is_none() {
+            first_evicted = Some(old);
+          } else {
+            extra_evicted.push(old);
+          }
+        }
+      }
+      ring.used_bytes = ring.used_bytes.saturating_add(cost);
+      ring.entries.push_back((msg, cost));
+    }
+    first_evicted.into_iter().chain(extra_evicted).for_each(recycle_message);
   }
   pub fn set_level_filter(&self, filter: Option<LogLevelFilter>) {
     self.update_snapshot(|_, next| {
@@ -568,9 +622,19 @@ impl Logger {
   }
   pub fn child<K: Into<String>>(&self, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let mut iter = extra.into_iter().peekable();
-    let bindings =
-      if iter.peek().is_none() { Arc::clone(&self.bindings) } else { Arc::new(self.bindings.iter().map(|(k, v)| (k.clone(), v.clone())).chain(iter.map(|(k, v)| (k.into(), v))).collect()) };
-    let flat_bindings = (!bindings.is_empty()).then(|| Arc::new(FlatBindings::new(bindings.iter().map(|(k, v)| (k.clone(), v.clone())).collect())));
+    let (bindings, flat_bindings) = if iter.peek().is_none() {
+      (Arc::clone(&self.bindings), self.flat_bindings.clone())
+    } else {
+      let mut entries: Vec<(String, LogValue)> = self.bindings.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+      let mut budget = MAX_LOG_TOTAL_BYTES.saturating_sub(self.flat_bindings.as_deref().map_or(0, FlatBindings::approx_bytes));
+      clamp_entries_into(&mut entries, iter, MAX_LOG_BINDINGS, &mut budget);
+      if entries.len() >= 2 {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+      }
+      let bindings = Arc::new(entries.iter().cloned().collect::<BTreeMap<_, _>>());
+      let flat_bindings = (!entries.is_empty()).then(|| Arc::new(FlatBindings::new(entries)));
+      (bindings, flat_bindings)
+    };
     Self { name: self.name.clone(), level: self.level, bindings, flat_bindings, target: Arc::clone(&self.target), service: self.service.clone() }
   }
   fn check_enabled_with_gate(&self, gate: u64, level: u8) -> Option<u64> {

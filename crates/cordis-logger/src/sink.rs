@@ -349,8 +349,8 @@ mod backend {
     not_full: Condvar,
   }
   impl SharedQueue {
-    fn can_fit(&self, cur: u64, charged: u64, allow_oversized: bool) -> bool {
-      if charged > self.max_bytes { allow_oversized && cur == 0 } else { (cur >> ITEMS_SHIFT) < self.cap && (cur & BYTES_MASK) + charged <= self.max_bytes }
+    fn can_fit(&self, cur: u64, charged: u64) -> bool {
+      charged <= self.max_bytes && (cur >> ITEMS_SHIFT) < self.cap && (cur & BYTES_MASK) + charged <= self.max_bytes
     }
     fn release_budget(&self, items: u64, bytes: u64) {
       self.used.0.fetch_sub((items << ITEMS_SHIFT) | bytes, Ordering::SeqCst);
@@ -581,7 +581,10 @@ mod backend {
       with_encoded_record(opts, msg, |bytes| {
         let (err_gen, len, ts) = ((ctx.2.state.0.load(Ordering::Relaxed) >> 32) as u32, bytes.len(), msg.ts);
         let (charged, block) = ((len as u64).min(BYTES_MASK), ctx.0 == BackpressureMode::Block);
-        while self.q.used.0.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| self.q.can_fit(cur, charged, block).then_some(cur + ((1u64 << ITEMS_SHIFT) | charged))).is_err() {
+        if charged > self.q.max_bytes {
+          return ctx.drop_lossy();
+        }
+        while self.q.used.0.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| self.q.can_fit(cur, charged).then_some(cur + ((1u64 << ITEMS_SHIFT) | charged))).is_err() {
           if ctx.is_closed(&self.q) {
             return ctx.fail(true);
           }
@@ -590,7 +593,7 @@ mod backend {
           }
           let mut p = lock(&self.q.park);
           self.q.waiters_full.0.fetch_add(1, Ordering::SeqCst);
-          while !ctx.is_closed(&self.q) && !self.q.can_fit(self.q.used.0.load(Ordering::SeqCst), charged, true) {
+          while !ctx.is_closed(&self.q) && !self.q.can_fit(self.q.used.0.load(Ordering::SeqCst), charged) {
             self.q.urgent.store(true, Ordering::Release);
             self.q.not_empty.notify_one();
             p = self.q.not_full.wait(p).unwrap_or_else(|e| e.into_inner());

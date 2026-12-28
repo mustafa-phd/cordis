@@ -24,9 +24,10 @@ use cordis_core::Service as _;
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_logger::{BackpressureMode, ConsoleExporter, ConsoleStream, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, FileExporter, FileExporterConfig};
 use cordis_logger::{
-  Bindings, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, Instrument, LogLevelFilter, LogValue, LoggerLevel, LoggerService,
-  LoggerType, MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS, MAX_SPAN_KEY_BYTES, MAX_SPAN_NAME_BYTES, MAX_SPAN_VALUE_DEPTH, MAX_TLS_POOL_BINDING_BYTES, MAX_TLS_POOL_BINDING_ENTRIES, Message, OutputFormat,
-  PostcardDecodeError, RotationPolicy, Span, SpanContext, TRACE_FLAG_SAMPLED, TimestampFormat, encode_record, encode_record_into,
+  Bindings, DEFAULT_BUFFER_MAX_BYTES, DEFAULT_MAX_ENCODED_BYTES, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, Instrument,
+  LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, MAX_LOG_ARGS, MAX_LOG_ARRAY_LEN, MAX_LOG_BINDINGS, MAX_LOG_KEY_BYTES, MAX_LOG_OBJECT_ENTRIES, MAX_LOG_STRING_BYTES,
+  MAX_LOG_TOTAL_BYTES, MAX_LOG_VALUE_DEPTH, MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS, MAX_SPAN_KEY_BYTES, MAX_SPAN_NAME_BYTES, MAX_SPAN_VALUE_DEPTH, MAX_TLS_POOL_BINDING_BYTES,
+  MAX_TLS_POOL_BINDING_ENTRIES, Message, OutputFormat, PostcardDecodeError, RotationPolicy, Span, SpanContext, TRACE_FLAG_SAMPLED, TimestampFormat, encode_record, encode_record_into,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1933,7 +1934,12 @@ fn queue_max_bytes_lossy_and_block_enforcement_and_oversized_records() {
           1 => format!("t{t}-i{i:02}-{med}"),
           _ => format!("t{t}-i{i:02}-small"),
         };
-        bexp_run.export(&make_msg((t * 40 + i + 1) as u64, 1_700_000_000_000 + i as u64, "blk", LoggerType::Info, &text)).unwrap();
+        let res = bexp_run.export(&make_msg((t * 40 + i + 1) as u64, 1_700_000_000_000 + i as u64, "blk", LoggerType::Info, &text));
+        if i % 4 == 0 {
+          assert_eq!(res, Err("file exporter queue full; record dropped".into()));
+        } else {
+          res.unwrap();
+        }
       }
     });
     bexp_run.flush();
@@ -1942,7 +1948,7 @@ fn queue_max_bytes_lossy_and_block_enforcement_and_oversized_records() {
   });
   done_rx.recv_timeout(Duration::from_secs(10)).expect("Block mode with oversized records must not deadlock");
   runner.join().unwrap();
-  assert_eq!((bexp.dropped_count(), bexp.last_error(), read_lines(&block_path).len()), (0, None, 160));
+  assert_eq!((bexp.dropped_count(), read_lines(&block_path).len()), (40, 120));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2030,7 +2036,7 @@ fn mixed_small_and_large_records_preserve_file_rotation_and_console_ordering() {
       (LoggerType::Warn, true),
       (LoggerType::Error, false),
     ];
-    for (tag, cfg) in [("shared", block_cfg()), ("dedicated", block_cfg().with_queue_max_bytes(1_024))] {
+    for (tag, cfg) in [("shared", block_cfg()), ("dedicated", block_cfg().with_queue_max_bytes(8 * 1024))] {
       let exp = ConsoleExporter::with_config(cfg);
       for (idx, &(kind, is_large)) in seq.iter().enumerate() {
         let body = if is_large { format!("{tag}-rec-{idx:02}-L-{big_pad}") } else { format!("{tag}-rec-{idx:02}-S") };
@@ -2045,7 +2051,7 @@ fn mixed_small_and_large_records_preserve_file_rotation_and_console_ordering() {
   let dir = TempDir::new("mixed-rot");
   let size_path = dir.path().join("size.log");
   {
-    let exp = file_exp(&size_path, block_cfg().with_queue_max_bytes(2_048), RotationPolicy::Size(1_024), None);
+    let exp = file_exp(&size_path, block_cfg().with_queue_max_bytes(8 * 1024), RotationPolicy::Size(1_024), None);
     for i in 0..12u64 {
       let body = if i % 3 == 1 { format!("sz-{i:02}-L-{big_pad}") } else { format!("sz-{i:02}-S") };
       exp.export(&make_msg(i + 1, DAY_MS + i, "rot", LoggerType::Info, &body)).unwrap();
@@ -2065,7 +2071,7 @@ fn mixed_small_and_large_records_preserve_file_rotation_and_console_ordering() {
   let daily_dir = TempDir::new("mixed-daily");
   let daily_path = daily_dir.path().join("daily.log");
   {
-    let exp = file_exp(&daily_path, block_cfg().with_queue_max_bytes(2_048), RotationPolicy::Daily, None);
+    let exp = file_exp(&daily_path, block_cfg().with_queue_max_bytes(8 * 1024), RotationPolicy::Daily, None);
     for (sn, ts, body) in [
       (1, DAY_MS + 1, "d1-small-1".to_owned()),
       (2, DAY_MS + 2, format!("d1-large-{big_pad}")),
@@ -2967,11 +2973,13 @@ fn block_mode_exact_byte_bounds_and_zero_byte_flush_never_hang() {
   let tiny_path = dir.path().join("tiny.log");
   let tiny_exp = file_exp(&tiny_path, block_cfg().with_queue_capacity(4).with_queue_max_bytes(1), RotationPolicy::None, None);
   for i in 1..=32u64 {
-    tiny_exp.export(&make_msg(i, i, "t", LoggerType::Info, &format!("tiny-{i:02}"))).unwrap();
+    assert_eq!(tiny_exp.export(&make_msg(i, i, "t", LoggerType::Info, &format!("tiny-{i:02}"))), Err("file exporter queue full; record dropped".into()));
   }
   tiny_exp.flush();
   tiny_exp.shutdown();
-  assert_eq!((tiny_exp.dropped_count(), read_lines(&tiny_path).len()), (0, 32));
+  assert_eq!(tiny_exp.dropped_count(), 32);
+  assert!(tiny_exp.last_error().is_some());
+  assert!(!tiny_path.exists() || read_lines(&tiny_path).is_empty());
 
   let sample = make_msg(1, 1, "b", LoggerType::Info, "0123456789");
   let sample_len = encode_record(FormatOptions::from_config(&ExporterConfig::new().with_timestamps(false)), &sample).unwrap().len();
@@ -4805,5 +4813,252 @@ fn float_formatting_edge_cases_without_serde_json() {
       let m = msg_full(4, 0, "flt", LoggerType::Info, vec![LogValue::Float(bad)], Bindings::default());
       assert!(encode_record(json_opts, &m).unwrap_err().contains("non-finite"));
     }
+  }
+}
+
+#[test]
+fn ingress_clamping_bounds_spans_child_bindings_overlays_and_args() {
+  fn value_depth(v: &LogValue) -> usize {
+    match v {
+      LogValue::Array(items) => 1 + items.iter().map(value_depth).max().unwrap_or(0),
+      LogValue::Object(map) => 1 + map.values().map(value_depth).max().unwrap_or(0),
+      _ => 0,
+    }
+  }
+  fn sum_str_bytes(v: &LogValue) -> usize {
+    match v {
+      LogValue::String(s) => s.len(),
+      LogValue::Array(items) => items.iter().map(sum_str_bytes).sum(),
+      LogValue::Object(map) => map.iter().map(|(k, val)| k.len() + sum_str_bytes(val)).sum(),
+      _ => 0,
+    }
+  }
+
+  let (svc, r) = (service_clean(), rec(LoggerLevel::Trace));
+  svc.register_exporter(r.clone());
+  let base = svc.logger("clamp:test");
+
+  // UTF-8 multi-byte string straddling MAX_LOG_STRING_BYTES (3-byte '日' at boundary) and key straddling MAX_LOG_KEY_BYTES.
+  let utf8_str = format!("{}日", "s".repeat(MAX_LOG_STRING_BYTES - 1));
+  let utf8_key = format!("{}é", "k".repeat(MAX_LOG_KEY_BYTES - 1));
+  let expected_key = "k".repeat(MAX_LOG_KEY_BYTES - 1);
+
+  let mut deep_arr = LogValue::Int(1);
+  for _ in 0..(MAX_LOG_VALUE_DEPTH + 8) {
+    deep_arr = LogValue::Array(vec![deep_arr]);
+  }
+  let mut deep_obj = LogValue::Int(2);
+  for _ in 0..(MAX_LOG_VALUE_DEPTH + 8) {
+    deep_obj = LogValue::Object(BTreeMap::from([(utf8_key.clone(), deep_obj)]));
+  }
+  let huge_arr = LogValue::Array((0..(MAX_LOG_ARRAY_LEN + 100)).map(|i| LogValue::Uint(i as u64)).collect());
+  let huge_obj = LogValue::Object((0..(MAX_LOG_OBJECT_ENTRIES + 100)).map(|i| (format!("o{i:03}"), LogValue::Uint(i as u64))).collect());
+
+  // 1. Span fields clamping: strings, arrays, objects, and total byte budget.
+  let sp = Span::named_with_fields(
+    "clamp-span",
+    [
+      (utf8_key.clone(), LogValue::from(utf8_str.as_str())),
+      ("arr".to_owned(), huge_arr.clone()),
+      ("obj".to_owned(), huge_obj.clone()),
+      ("deep_a".to_owned(), deep_arr.clone()),
+      ("deep_o".to_owned(), deep_obj.clone()),
+    ],
+  );
+  let sp_str = sp.field(&expected_key).and_then(LogValue::as_str).expect("truncated UTF-8 key must exist");
+  assert_eq!(sp_str.len(), MAX_LOG_STRING_BYTES - 1);
+  assert!(sp_str.is_char_boundary(sp_str.len()));
+  assert_eq!(sp.field("arr").and_then(LogValue::as_array).unwrap().len(), MAX_LOG_ARRAY_LEN);
+  assert_eq!(sp.field("obj").and_then(LogValue::as_object).unwrap().len(), MAX_LOG_OBJECT_ENTRIES);
+  assert!(value_depth(sp.field("deep_a").unwrap()) <= MAX_LOG_VALUE_DEPTH);
+  assert!(value_depth(sp.field("deep_o").unwrap()) <= MAX_LOG_VALUE_DEPTH);
+
+  let big_span = Span::named_with_fields("budget-span", (0..10).map(|i| (format!("b{i}"), LogValue::from("X".repeat(MAX_LOG_STRING_BYTES)))));
+  let big_span_bytes: usize = big_span.fields().iter().map(|(k, v)| k.len() + sum_str_bytes(v)).sum();
+  assert!(big_span_bytes <= MAX_LOG_TOTAL_BYTES, "span byte budget exceeded: {big_span_bytes} > {MAX_LOG_TOTAL_BYTES}");
+
+  // 2. Logger::child clamping: key bytes, string bytes, depth, array/object length, entry count, total byte budget.
+  let child = base.child([
+    (utf8_key.clone(), LogValue::from(utf8_str.as_str())),
+    ("arr".to_owned(), huge_arr.clone()),
+    ("obj".to_owned(), huge_obj.clone()),
+    ("deep_a".to_owned(), deep_arr.clone()),
+    ("deep_o".to_owned(), deep_obj.clone()),
+  ]);
+  let child_str = child.bindings().get(&expected_key).and_then(LogValue::as_str).expect("child truncated key must exist");
+  assert_eq!(child_str.len(), MAX_LOG_STRING_BYTES - 1);
+  assert_eq!(child.bindings().get("arr").and_then(LogValue::as_array).unwrap().len(), MAX_LOG_ARRAY_LEN);
+  assert_eq!(child.bindings().get("obj").and_then(LogValue::as_object).unwrap().len(), MAX_LOG_OBJECT_ENTRIES);
+  assert!(value_depth(child.bindings().get("deep_a").unwrap()) <= MAX_LOG_VALUE_DEPTH);
+  assert!(value_depth(child.bindings().get("deep_o").unwrap()) <= MAX_LOG_VALUE_DEPTH);
+
+  let many_child = base.child((0..(MAX_LOG_BINDINGS + 50)).map(|i| (format!("c{i:03}"), LogValue::Uint(i as u64))));
+  assert_eq!(many_child.bindings().len(), MAX_LOG_BINDINGS);
+
+  let budget_child = base.child((0..10).map(|i| (format!("b{i}"), LogValue::from("Y".repeat(MAX_LOG_STRING_BYTES)))));
+  let child_bytes: usize = budget_child.bindings().iter().map(|(k, v)| k.len() + sum_str_bytes(v)).sum();
+  assert!(child_bytes <= MAX_LOG_TOTAL_BYTES, "child byte budget exceeded: {child_bytes} > {MAX_LOG_TOTAL_BYTES}");
+
+  // 3. Bindings::fill_flat_overlay (log_with_fields) clamping.
+  base.info_fields(
+    vec!["overlay".into()],
+    [(utf8_key.clone(), LogValue::from(utf8_str.as_str())), ("arr".to_owned(), huge_arr.clone()), ("obj".to_owned(), huge_obj.clone()), ("deep_a".to_owned(), deep_arr.clone())],
+  );
+  base.info_fields(vec!["overlay-many".into()], (0..(MAX_LOG_BINDINGS + 50)).map(|i| (format!("m{i:03}"), LogValue::Uint(i as u64))));
+  base.info_fields(vec!["overlay-budget".into()], (0..10).map(|i| (format!("b{i}"), LogValue::from("Z".repeat(MAX_LOG_STRING_BYTES)))));
+
+  // 4. Message.args clamping: count, string bytes, depth, array/object length, total byte budget.
+  base.info(vec![LogValue::from(utf8_str.as_str()), huge_arr, huge_obj, deep_arr, deep_obj]);
+  base.info((0..(MAX_LOG_ARGS + 40)).map(|i| LogValue::Uint(i as u64)).collect());
+  base.info((0..10).map(|_| LogValue::from("A".repeat(MAX_LOG_STRING_BYTES))).collect());
+
+  let msgs = r.snapshot();
+  assert_eq!(msgs.len(), 6);
+
+  // Check overlay clamping (msgs[0..3]).
+  assert_eq!(msgs[0].bindings.get(&expected_key).and_then(LogValue::as_str).unwrap().len(), MAX_LOG_STRING_BYTES - 1);
+  assert_eq!(msgs[0].bindings.get("arr").and_then(LogValue::as_array).unwrap().len(), MAX_LOG_ARRAY_LEN);
+  assert_eq!(msgs[0].bindings.get("obj").and_then(LogValue::as_object).unwrap().len(), MAX_LOG_OBJECT_ENTRIES);
+  assert!(value_depth(msgs[0].bindings.get("deep_a").unwrap()) <= MAX_LOG_VALUE_DEPTH);
+  assert_eq!(msgs[1].bindings.len(), MAX_LOG_BINDINGS);
+  let overlay_bytes: usize = msgs[2].bindings.iter().map(|(k, v)| k.len() + sum_str_bytes(v)).sum();
+  assert!(overlay_bytes <= MAX_LOG_TOTAL_BYTES, "overlay byte budget exceeded: {overlay_bytes} > {MAX_LOG_TOTAL_BYTES}");
+
+  // Check args clamping (msgs[3..6]).
+  assert_eq!(msgs[3].args[0].as_str().unwrap().len(), MAX_LOG_STRING_BYTES - 1);
+  assert_eq!(msgs[3].args[1].as_array().unwrap().len(), MAX_LOG_ARRAY_LEN);
+  assert_eq!(msgs[3].args[2].as_object().unwrap().len(), MAX_LOG_OBJECT_ENTRIES);
+  assert!(value_depth(&msgs[3].args[3]) <= MAX_LOG_VALUE_DEPTH);
+  assert!(value_depth(&msgs[3].args[4]) <= MAX_LOG_VALUE_DEPTH);
+  assert_eq!(msgs[4].args.len(), MAX_LOG_ARGS);
+  let args_bytes: usize = msgs[5].args.iter().map(sum_str_bytes).sum();
+  assert!(args_bytes <= MAX_LOG_TOTAL_BYTES, "args byte budget exceeded: {args_bytes} > {MAX_LOG_TOTAL_BYTES}");
+}
+
+#[test]
+fn history_ring_buffer_enforces_byte_budget_eviction_and_oversized_skip() {
+  let svc = LoggerService::new();
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+  assert_eq!(svc.buffer_max_bytes(), DEFAULT_BUFFER_MAX_BYTES);
+  assert_eq!(svc.buffer_bytes(), 0);
+
+  // Set high record count cap but tight byte cap (2 KiB).
+  svc.set_buffer_capacity(100);
+  svc.set_buffer_max_bytes(2048);
+  assert_eq!(svc.buffer_max_bytes(), 2048);
+
+  let log = svc.logger("hist:budget");
+  for i in 0..10u64 {
+    log.info(vec![LogValue::from(format!("rec-{i:02}-{}", "P".repeat(400)))]);
+    assert!(svc.buffer_bytes() <= 2048, "running history bytes {} exceeded ceiling 2048", svc.buffer_bytes());
+  }
+  let hist = svc.history();
+  assert!(!hist.is_empty() && hist.len() < 10, "byte cap must evict oldest records before record count cap (got {})", hist.len());
+  let last_text = hist.last().unwrap().args[0].as_str().unwrap();
+  assert!(last_text.starts_with("rec-09-"), "newest record must be retained, got {last_text}");
+
+  // Single record exceeding buffer_max_bytes must be skipped without evicting existing history.
+  let before_hist = svc.history();
+  let before_bytes = svc.buffer_bytes();
+  log.info(vec![LogValue::from("O".repeat(4096))]);
+  assert_eq!(svc.history().len(), before_hist.len(), "oversized record must be skipped without evicting existing history");
+  assert_eq!(svc.buffer_bytes(), before_bytes);
+
+  // Shrinking byte budget evicts oldest entries immediately.
+  svc.set_buffer_max_bytes(600);
+  assert!(svc.buffer_bytes() <= 600);
+
+  // Clearing resets running byte total to 0.
+  svc.clear_history();
+  assert_eq!(svc.buffer_bytes(), 0);
+  assert!(svc.history().is_empty());
+
+  // Setting max_bytes to 0 clears and disables buffering.
+  log.info(vec!["before-disable".into()]);
+  assert!(!svc.history().is_empty());
+  svc.set_buffer_max_bytes(0);
+  assert_eq!(svc.buffer_bytes(), 0);
+  log.info(vec!["after-disable".into()]);
+  assert!(svc.history().is_empty());
+}
+
+#[test]
+fn encode_scratch_enforces_max_encoded_bytes_without_unbounded_growth() {
+  let formats = [
+    fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false),
+    fo(OutputFormat::Postcard, false, TimestampFormat::Iso8601, false),
+    #[cfg(feature = "json")]
+    fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false),
+  ];
+
+  let ok_msg = make_msg(1, 1_700_000_000_000, "enc", LoggerType::Info, "hello");
+  let huge_plain = make_msg(2, 1_700_000_000_001, "enc", LoggerType::Info, &"X".repeat(1024 * 1024));
+  let huge_escaped = make_msg(3, 1_700_000_000_002, "enc", LoggerType::Info, &"\x00".repeat(100_000));
+  let huge_arr = msg_full(4, 1_700_000_000_003, "enc", LoggerType::Info, vec![LogValue::Array((0..10_000).map(LogValue::Int).collect())], Bindings::default());
+
+  for opts in formats {
+    let mut scratch = EncodeScratch::with_max_bytes(256, 512);
+    assert_eq!(scratch.max_bytes(), 512);
+    encode_record_into(opts, &ok_msg, &mut scratch).unwrap();
+    assert!(!scratch.as_bytes().is_empty() && scratch.as_bytes().len() <= 512);
+
+    for bad in [&huge_plain, &huge_escaped, &huge_arr] {
+      let err = encode_record_into(opts, bad, &mut scratch).unwrap_err();
+      assert!(err.contains("exceeds maximum of 512 bytes"), "unexpected error for {:?}: {err}", opts.format);
+      assert!(scratch.as_bytes().is_empty(), "failed encode must clear scratch buffer");
+      assert!(scratch.capacity() <= 2048, "EncodeScratch grew unbounded ({} bytes) for {:?}", scratch.capacity(), opts.format);
+    }
+  }
+
+  // Default DEFAULT_MAX_ENCODED_BYTES enforcement in encode_record and FileExporter (with_encoded_record).
+  let over_default = make_msg(5, 1_700_000_000_005, "enc", LoggerType::Info, &"M".repeat(DEFAULT_MAX_ENCODED_BYTES + 1024));
+  for opts in formats {
+    let err = encode_record(opts, &over_default).unwrap_err();
+    assert!(err.contains(&format!("exceeds maximum of {DEFAULT_MAX_ENCODED_BYTES} bytes")), "unexpected error for {:?}: {err}", opts.format);
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let dir = TempDir::new("encode-cap");
+    let path = dir.path().join("cap.log");
+    let exp = file_exp(&path, block_cfg(), RotationPolicy::None, None);
+    let err = exp.export(&over_default).unwrap_err();
+    assert!(err.contains(&format!("exceeds maximum of {DEFAULT_MAX_ENCODED_BYTES} bytes")), "unexpected file export error: {err}");
+    exp.export(&ok_msg).unwrap();
+    exp.flush();
+    exp.shutdown();
+    assert_eq!(read_lines(&path), vec!["[I] enc hello"]);
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn worker_enqueue_rejects_oversized_records_in_lossy_and_block_modes() {
+  let dir = TempDir::new("enqueue-oversized");
+  let oversized = make_msg(1, 1_700_000_000_001, "q", LoggerType::Info, &"Q".repeat(2048));
+  let small = make_msg(2, 1_700_000_000_002, "q", LoggerType::Info, "fits");
+
+  for mode in [BackpressureMode::Lossy, BackpressureMode::Block] {
+    let path = dir.path().join(format!("file-{mode:?}.log"));
+    let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(64).with_queue_max_bytes(512).with_backpressure(mode);
+    let fexp = file_exp(&path, cfg.clone(), RotationPolicy::None, None);
+    assert_eq!(fexp.export(&oversized), Err("file exporter queue full; record dropped".into()));
+    assert_eq!(fexp.dropped_count(), 1);
+    assert!(fexp.last_error().is_some());
+    fexp.export(&small).unwrap();
+    fexp.flush();
+    fexp.shutdown();
+    assert_eq!(read_lines(&path), vec!["[I] q fits"]);
+
+    let cexp = ConsoleExporter::with_config(cfg);
+    assert_eq!(cexp.export(&oversized), Err("console exporter queue full; record dropped".into()));
+    assert_eq!(cexp.dropped_count(), 1);
+    assert!(cexp.last_error().is_some());
+    cexp.export(&small).unwrap();
+    cexp.flush();
+    cexp.shutdown();
   }
 }
