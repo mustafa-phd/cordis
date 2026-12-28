@@ -1592,3 +1592,53 @@ async fn multi_slot_render_to_string_async_aborts_immediately_on_mid_render_sign
     assert_eq!(seen.lock().unwrap().len(), 1, "on_error must be notified once ({mode:?})");
   }
 }
+
+#[test]
+fn multi_use_slot_buffering_enforces_allocation_budget() {
+  // 1. Single multi-use slot buffering clone must fail closed before cloning when budget is exceeded.
+  let mut ctx = ctx_with_components([("Dup", "<section><slot /><slot /></section>")]);
+  ctx.limits = VmLimits { max_allocations: 700, ..VmLimits::default() };
+  let payload = "x".repeat(512);
+  let tpl = compile("<Dup>{payload}</Dup>");
+  let err = render_to_string(&tpl, &props([("payload", TemplateValue::String(payload.clone()))]), &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 700 }, .. }), "expected AllocationLimitExceeded on buffered slot clone, got {err:?}");
+
+  // 2. Nested repeated multi-use slots amplifying memory must fail closed with AllocationLimitExceeded.
+  let mut nested_ctx = ctx_with_components([("Outer", "<div><slot /><slot /><slot /><slot /></div>"), ("Inner", "<span><slot /><slot /><slot /><slot /></span>")]);
+  nested_ctx.limits = VmLimits { max_allocations: 1024, ..VmLimits::default() };
+  let nested_tpl = compile("<Outer><Inner>{payload}</Inner></Outer>");
+  let err = render_to_string(&nested_tpl, &props([("payload", TemplateValue::String("a".repeat(200)))]), &nested_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 1024 }, .. }), "expected AllocationLimitExceeded on nested multi-use slots, got {err:?}");
+}
+
+#[tokio::test]
+async fn multi_use_slot_buffering_async_segments_enforce_allocation_budget() {
+  let mut ctx = ctx_with_components([("Dup", "<div><slot /><slot /></div>")]).with_async_slot("feed", || async { Ok("<p>ok</p>".to_owned()) });
+  ctx.limits = VmLimits { max_allocations: 600, ..VmLimits::default() };
+  let tpl = compile(r#"<Dup>{prefix}<slot name="feed">loading</slot>{suffix}</Dup>"#);
+  let p = props([("prefix", TemplateValue::String("p".repeat(220))), ("suffix", TemplateValue::String("s".repeat(220)))]);
+  let err = render_to_string_async(&tpl, &p, &ctx).await.unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 600 }, .. }), "expected AllocationLimitExceeded on async buffered slot clone, got {err:?}");
+}
+
+#[test]
+fn large_duplicate_and_unique_props_indexed_lookup_and_dedup() {
+  // 1. > 8 unique props exercises sorted prop_order binary search in Props::Mapped::get.
+  let ctx = ctx_with_components([("Many", "{props.p00}|{props.p09}|{props.p19}|{props.missing}")]);
+  let mut attrs = String::new();
+  for i in 0..20 {
+    attrs.push_str(&format!(" p{i:02}=\"v{i}\""));
+  }
+  let tpl = compile(&format!("<Many{attrs} />"));
+  assert_eq!(render_to_string(&tpl, &HashMap::new(), &ctx).unwrap(), "v0|v9|v19|");
+
+  // 2. > 8 props with duplicates exercises linear HashMap dedup and O(1) Props::Slice::get.
+  let mut dup_attrs = String::new();
+  for i in 0..16 {
+    dup_attrs.push_str(&format!(" p{i:02}=\"old{i}\""));
+  }
+  dup_attrs.push_str(" p00=\"new0\" p09=\"new9\" p15=\"new15\"");
+  let dup_ctx = ctx_with_components([("Many", "{props.p00}|{props.p05}|{props.p09}|{props.p15}|{props.missing}")]);
+  let dup_tpl = compile(&format!("<Many{dup_attrs} />"));
+  assert_eq!(render_to_string(&dup_tpl, &HashMap::new(), &dup_ctx).unwrap(), "new0|old5|new9|new15|");
+}
