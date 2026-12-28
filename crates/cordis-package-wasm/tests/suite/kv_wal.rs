@@ -584,3 +584,173 @@ fn wal_fault_hardening_corrupt_header_max_bytes_torn_rollback_delete_errors_and_
   assert!(collide_err.contains("failed to create KV WAL temp file"), "unexpected collide err: {collide_err}");
   assert_eq!(std::fs::read(&pre_existing).expect("read sentinel"), b"DO_NOT_CLOBBER", "pre-existing temp file must remain untouched");
 }
+
+#[test]
+fn concurrent_ttl_purge_during_backend_apply_never_underflows_counters() {
+  let entered = Arc::new(std::sync::Barrier::new(2));
+  let release = Arc::new(std::sync::Barrier::new(2));
+  let backend = Arc::new(BlockingApplyBackend { block_next: AtomicBool::new(false), entered: Arc::clone(&entered), release: Arc::clone(&release) });
+  // Capacity allows initial s1/k (101B) + s3/stale (85B) = 186B, leaving only 4B headroom.
+  let kv = KvStore::new().with_max_total_bytes(190).with_backend(backend.clone()).expect("attach");
+  kv.set("s1".to_owned(), "k".to_owned(), vec![b'a'; 100], Some(50)).expect("seed s1/k");
+  kv.set("s3".to_owned(), "stale".to_owned(), vec![b'b'; 80], Some(50)).expect("seed s3/stale");
+  assert_eq!(kv.total_keys(), 2);
+  assert_eq!(kv.total_bytes(), 186);
+  assert_eq!(kv.store_bytes("s1"), 101);
+  assert_eq!(kv.store_bytes("s3"), 85);
+
+  // Pause the overwrite of s1/k with a much smaller value ("tiny": 1 + 4 = 5B) inside backend.apply().
+  // Global total_bytes is already decremented to 186 - 101 + 5 = 90B while s1's bucket still holds the 101B expiring entry.
+  backend.block_next.store(true, Ordering::Release);
+  let kv_writer = kv.clone();
+  let writer = std::thread::spawn(move || kv_writer.set("s1".to_owned(), "k".to_owned(), b"tiny".to_vec(), None));
+
+  // Wait until writer is actively paused inside backend.apply().
+  entered.wait();
+
+  // Advance the KV clock past both keys' TTLs while s1/k's backend.apply() is still in flight.
+  kv.advance_clock(Duration::from_secs(1));
+
+  // 1. Second store write hits max_total_bytes (90 + 123 = 213 > 190), triggering retry_in_bucket_lazy -> purge_all_expired.
+  //    purge_all_expired must skip contended s1 via try_lock (avoiding underflow/deadlock) and reclaim idle s3/stale (85B).
+  kv.set("s2".to_owned(), "new".to_owned(), vec![b'c'; 120], None).expect("s2 quota-retry write must reclaim s3 without blocking on s1");
+
+  // 2. Metrics and key scans must complete immediately without blocking on backend.apply() or underflowing counters.
+  let keys_during = kv.total_keys();
+  let bytes_during = kv.total_bytes();
+  assert!(keys_during <= 2, "total_keys must not underflow during paused apply: {keys_during}");
+  assert!(bytes_during <= 190, "total_bytes must not underflow during paused apply: {bytes_during}");
+  assert_eq!(kv.store_bytes("s1"), 101, "store_bytes on contended bucket must fall back to read lock without mutating");
+  assert_eq!(kv.store_bytes("s2"), 123);
+  assert_eq!(kv.store_bytes("s3"), 0);
+  assert_eq!(kv.list_keys("s1", None), Vec::<String>::new(), "list_keys must skip contended purge and lazily filter expired keys");
+
+  // 3. Snapshot import near global capacity triggers its fallback purge loop across non-target buckets (including contended s1).
+  kv.set("s4".to_owned(), "exp4".to_owned(), vec![b'd'; 50], Some(50)).expect("seed s4/exp4");
+  kv.advance_clock(Duration::from_secs(1));
+  let snap_src = KvStore::new();
+  snap_src.set("s5".to_owned(), "imp".to_owned(), vec![b'e'; 40], None).expect("seed snap");
+  let snap = snap_src.export_snapshot().expect("export");
+  assert_eq!(kv.import_snapshot(&snap).expect("import_snapshot must reclaim s4 and skip contended s1"), 1);
+
+  // Resume backend.apply() and verify exact final counters and subsequent writes.
+  release.wait();
+  writer.join().expect("writer join").expect("s1/k overwrite");
+
+  assert_eq!(kv.get("s1", "k").as_deref(), Some(&b"tiny"[..]));
+  assert_eq!(kv.get("s2", "new").as_deref(), Some(&vec![b'c'; 120][..]));
+  assert_eq!(kv.get("s3", "stale"), None);
+  assert_eq!(kv.get("s4", "exp4"), None);
+  assert_eq!(kv.get("s5", "imp").as_deref(), Some(&vec![b'e'; 40][..]));
+  assert_eq!(kv.store_bytes("s1"), 5);
+  assert_eq!(kv.store_bytes("s2"), 123);
+  assert_eq!(kv.store_bytes("s3"), 0);
+  assert_eq!(kv.store_bytes("s4"), 0);
+  assert_eq!(kv.store_bytes("s5"), 43);
+  assert_eq!(kv.total_keys(), 3);
+  assert_eq!(kv.total_bytes(), 171);
+
+  // Subsequent writes must succeed cleanly with exact delta accounting.
+  kv.set("s1".to_owned(), "after".to_owned(), b"ok".to_vec(), None).expect("post-resume write");
+  assert_eq!(kv.store_bytes("s1"), 12);
+  assert_eq!(kv.total_keys(), 4);
+  assert_eq!(kv.total_bytes(), 178);
+}
+
+struct YieldingBackend;
+
+impl KvBackend for YieldingBackend {
+  fn apply(&self, _mutation: &KvMutation) -> Result<(), String> {
+    std::thread::yield_now();
+    Ok(())
+  }
+}
+
+#[test]
+fn two_store_quota_retry_stress_with_active_ttl_never_deadlocks_or_underflows() {
+  const MAX_TOTAL_BYTES: usize = 256;
+  let kv = KvStore::new().with_max_total_bytes(MAX_TOTAL_BYTES).with_backend(Arc::new(YieldingBackend)).expect("attach");
+  let start = Arc::new(std::sync::Barrier::new(4));
+  let done = Arc::new(AtomicBool::new(false));
+
+  let mut writers = Vec::new();
+  for (tid, store_name) in [(0usize, "store_a"), (1usize, "store_b")] {
+    let (kv_w, bar) = (kv.clone(), Arc::clone(&start));
+    writers.push(std::thread::spawn(move || {
+      bar.wait();
+      for i in 0..200usize {
+        let key = format!("k{}", i % 6);
+        let val_len = 8 + ((i * 19 + tid * 7) % 64);
+        let ttl = Some(15 + ((i as u64) % 25));
+        let _ = kv_w.set(store_name.to_owned(), key.clone(), vec![b'x'; val_len], ttl);
+        if i % 4 == 0 {
+          let _ = kv_w.set_many(
+            store_name.to_owned(),
+            vec![KvSetEntry { key: format!("m{}:0", i % 3), value: vec![b'm'; 24], ttl_ms: Some(20) }, KvSetEntry { key: format!("m{}:1", i % 3), value: vec![b'n'; 12], ttl_ms: Some(20) }],
+            None,
+          );
+        }
+        if i % 5 == 0 {
+          let _ = kv_w.increment(store_name.to_owned(), "ctr".to_owned(), 1, Some(20));
+        }
+        if i % 7 == 0 {
+          let cur_ver = kv_w.get_versioned(store_name, &key).map(|v| v.version);
+          let _ = kv_w.compare_and_swap(store_name.to_owned(), key, cur_ver, vec![b'c'; 10], Some(20));
+        }
+      }
+    }));
+  }
+
+  let (kv_clk, bar_clk, done_clk) = (kv.clone(), Arc::clone(&start), Arc::clone(&done));
+  let clock_and_purge = std::thread::spawn(move || {
+    let snap_src = KvStore::new();
+    snap_src.set("store_c".to_owned(), "snap".to_owned(), vec![b's'; 32], Some(20)).expect("seed snap");
+    let snap = snap_src.export_snapshot().expect("export");
+    bar_clk.wait();
+    while !done_clk.load(Ordering::Acquire) {
+      kv_clk.advance_clock(Duration::from_millis(10));
+      let _ = kv_clk.total_keys();
+      let _ = kv_clk.total_bytes();
+      let _ = kv_clk.store_bytes("store_a");
+      let _ = kv_clk.store_bytes("store_b");
+      let _ = kv_clk.list_keys("store_a", None);
+      let _ = kv_clk.list_keys("store_b", None);
+      let _ = kv_clk.import_snapshot(&snap);
+      std::thread::yield_now();
+    }
+  });
+
+  let (kv_chk, bar_chk, done_chk) = (kv.clone(), Arc::clone(&start), Arc::clone(&done));
+  let invariant_checker = std::thread::spawn(move || {
+    bar_chk.wait();
+    while !done_chk.load(Ordering::Acquire) {
+      let tb = kv_chk.total_bytes();
+      assert!(tb <= MAX_TOTAL_BYTES, "total_bytes underflowed or exceeded quota: {tb} > {MAX_TOTAL_BYTES}");
+      let sa = kv_chk.store_bytes("store_a");
+      let sb = kv_chk.store_bytes("store_b");
+      assert!(sa <= MAX_TOTAL_BYTES, "store_a bytes underflowed: {sa}");
+      assert!(sb <= MAX_TOTAL_BYTES, "store_b bytes underflowed: {sb}");
+      std::thread::yield_now();
+    }
+  });
+
+  for w in writers {
+    w.join().expect("writer thread");
+  }
+  done.store(true, Ordering::Release);
+  clock_and_purge.join().expect("clock_and_purge thread");
+  invariant_checker.join().expect("invariant_checker thread");
+
+  // Advance clock past all TTLs and verify zero leaked keys or bytes.
+  kv.advance_clock(Duration::from_secs(10));
+  assert_eq!(kv.total_keys(), 0, "all expired keys must be reclaimed");
+  assert_eq!(kv.total_bytes(), 0, "total_bytes must return to 0 with no underflow or leak");
+  assert_eq!(kv.store_bytes("store_a"), 0);
+  assert_eq!(kv.store_bytes("store_b"), 0);
+  assert_eq!(kv.store_bytes("store_c"), 0);
+
+  kv.set("store_a".to_owned(), "final".to_owned(), b"clean".to_vec(), None).expect("post-stress write");
+  assert_eq!(kv.total_keys(), 1);
+  assert_eq!(kv.total_bytes(), 10);
+  assert_eq!(kv.store_bytes("store_a"), 10);
+}
