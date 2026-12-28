@@ -53,13 +53,67 @@ pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossori
 ///
 /// Performs a single-pass, zero-allocation, zero-regex ASCII case-insensitive scan.
 pub fn is_html_limited_bot(user_agent: &str) -> bool {
-  const BOTS: &[&[u8]] = &[
-    b"applebot", b"adsbot-google", b"adidxbot", b"amazonbot", b"anthropic-ai", b"bingbot", b"bingpreview", b"baiduspider", b"bytespider", b"bitlybot", b"bitrix link preview", b"claudebot",
-    b"chatgpt-user", b"chrome-lighthouse", b"discordbot", b"duckduckbot", b"embedly", b"exabot", b"facebookexternalhit", b"facebookcatalog", b"facebot", b"flipboard", b"googlebot",
-    b"google-inspectiontool", b"googleother", b"googleweblight", b"gptbot", b"ia_archiver", b"linkedinbot", b"mediapartners-google", b"meta-externalagent", b"msnbot", b"nuzzel", b"oai-searchbot",
-    b"outbrain", b"perplexitybot", b"petalbot", b"pinterest", b"quora link preview", b"qwantify", b"redditbot", b"rogerbot", b"slackbot", b"skypeuripreview", b"slurp", b"sogou", b"seznambot",
-    b"showyoubot", b"storebot-google", b"twitterbot", b"telegrambot", b"tumblr", b"vkshare", b"whatsapp", b"w3c_validator", b"xing-contenttabreceiver", b"yandex", b"yeti",
-  ];
   let b = user_agent.as_bytes();
-  b.len() >= 4 && BOTS.iter().any(|&p| b.windows(p.len()).any(|w| w.eq_ignore_ascii_case(p)))
+  if b.len() < 4 {
+    return false;
+  }
+  #[inline(always)]
+  fn has(s: &[u8], rest: &[u8]) -> bool {
+    s.get(..rest.len()).is_some_and(|w| w.eq_ignore_ascii_case(rest))
+  }
+  for i in 0..=b.len() - 4 {
+    let t = &b[i + 2..];
+    let hit = match (b[i].to_ascii_lowercase(), b[i + 1].to_ascii_lowercase()) {
+      (b'a', b'd') => has(t, b"sbot-google") || has(t, b"idxbot"),
+      (b'a', b'm') => has(t, b"azonbot"),
+      (b'a', b'n') => has(t, b"thropic-ai"),
+      (b'a', b'p') => has(t, b"plebot"),
+      (b'b', b'a') => has(t, b"iduspider"),
+      (b'b', b'i') => has(t, b"ngbot") || has(t, b"ngpreview") || has(t, b"tlybot") || has(t, b"trix link preview"),
+      (b'b', b'y') => has(t, b"tespider"),
+      (b'c', b'h') => has(t, b"atgpt-user") || has(t, b"rome-lighthouse"),
+      (b'c', b'l') => has(t, b"audebot"),
+      (b'd', b'i') => has(t, b"scordbot"),
+      (b'd', b'u') => has(t, b"ckduckbot"),
+      (b'e', b'm') => has(t, b"bedly"),
+      (b'e', b'x') => has(t, b"abot"),
+      (b'f', b'a') => has(t, b"ce") && (has(&t[2..], b"bot") || (has(&t[2..], b"book") && (has(&t[6..], b"externalhit") || has(&t[6..], b"catalog")))),
+      (b'f', b'l') => has(t, b"ipboard"),
+      (b'g', b'o') => has(t, b"ogle") && (has(&t[4..], b"bot") || has(&t[4..], b"-inspectiontool") || has(&t[4..], b"other") || has(&t[4..], b"weblight")),
+      (b'g', b'p') => has(t, b"tbot"),
+      (b'i', b'a') => has(t, b"_archiver"),
+      (b'l', b'i') => has(t, b"nkedinbot"),
+      (b'm', b'e') => has(t, b"diapartners-google") || has(t, b"ta-externalagent"),
+      (b'm', b's') => has(t, b"nbot"),
+      (b'n', b'u') => has(t, b"zzel"),
+      (b'o', b'a') => has(t, b"i-searchbot"),
+      (b'o', b'u') => has(t, b"tbrain"),
+      (b'p', b'e') => has(t, b"rplexitybot") || has(t, b"talbot"),
+      (b'p', b'i') => has(t, b"nterest"),
+      (b'q', b'u') => has(t, b"ora link preview"),
+      (b'q', b'w') => has(t, b"antify"),
+      (b'r', b'e') => has(t, b"dditbot"),
+      (b'r', b'o') => has(t, b"gerbot"),
+      (b's', b'e') => has(t, b"znambot"),
+      (b's', b'h') => has(t, b"owyoubot"),
+      (b's', b'k') => has(t, b"ypeuripreview"),
+      (b's', b'l') => has(t, b"ackbot") || has(t, b"urp"),
+      (b's', b'o') => has(t, b"gou"),
+      (b's', b't') => has(t, b"orebot-google"),
+      (b't', b'e') => has(t, b"legrambot"),
+      (b't', b'u') => has(t, b"mblr"),
+      (b't', b'w') => has(t, b"itterbot"),
+      (b'v', b'k') => has(t, b"share"),
+      (b'w', b'3') => has(t, b"c_validator"),
+      (b'w', b'h') => has(t, b"atsapp"),
+      (b'x', b'i') => has(t, b"ng-contenttabreceiver"),
+      (b'y', b'a') => has(t, b"ndex"),
+      (b'y', b'e') => has(t, b"ti"),
+      _ => false,
+    };
+    if hit {
+      return true;
+    }
+  }
+  false
 }

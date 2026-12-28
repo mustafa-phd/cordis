@@ -103,6 +103,34 @@ fn nostd_data_types_byte_len_iterative_drop_and_postcard_round_trip() {
 }
 
 #[test]
+fn is_html_limited_bot_matches_all_signatures_case_insensitively_and_rejects_non_bots() {
+  const ALL_BOTS: &[&str] = &[
+    "applebot", "adsbot-google", "adidxbot", "amazonbot", "anthropic-ai", "bingbot", "bingpreview", "baiduspider", "bytespider", "bitlybot", "bitrix link preview", "claudebot", "chatgpt-user",
+    "chrome-lighthouse", "discordbot", "duckduckbot", "embedly", "exabot", "facebookexternalhit", "facebookcatalog", "facebot", "flipboard", "googlebot", "google-inspectiontool", "googleother",
+    "googleweblight", "gptbot", "ia_archiver", "linkedinbot", "mediapartners-google", "meta-externalagent", "msnbot", "nuzzel", "oai-searchbot", "outbrain", "perplexitybot", "petalbot", "pinterest",
+    "quora link preview", "qwantify", "redditbot", "rogerbot", "slackbot", "skypeuripreview", "slurp", "sogou", "seznambot", "showyoubot", "storebot-google", "twitterbot", "telegrambot", "tumblr",
+    "vkshare", "whatsapp", "w3c_validator", "xing-contenttabreceiver", "yandex", "yeti",
+  ];
+  for &sig in ALL_BOTS {
+    let upper = sig.to_ascii_uppercase();
+    let mixed: String = sig.bytes().enumerate().map(|(i, b)| if i % 2 == 0 { b.to_ascii_uppercase() } else { b } as char).collect();
+    for variant in [sig.to_owned(), upper, mixed.clone(), format!("Mozilla/5.0 (compatible; {mixed}/1.0)"), format!("prefix-{sig}"), format!("{sig}-suffix")] {
+      assert!(is_html_limited_bot(&variant), "expected bot match for {sig:?} via {variant:?}");
+    }
+    let truncated = &sig[..sig.len() - 1];
+    assert!(!is_html_limited_bot(truncated), "truncated signature must not match: {truncated:?}");
+  }
+  for non_bot in [
+    "", "a", "ab", "abc", "yet", "googl", "facebook", "chrome-lighthous", "w\x13c_validator", "Safari/605.1.15", "AppleWebKit/537.36", "Chrome/131.0.0.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1", "curl/8.7.1", "PostmanRuntime/7.42.0",
+    "python-requests/2.32.3",
+  ] {
+    assert!(!is_html_limited_bot(non_bot), "unexpected bot match for non-bot UA: {non_bot:?}");
+  }
+}
+
+#[test]
 fn http_validators_json_depth_and_template_value_bounds() {
   use std::collections::BTreeMap;
 

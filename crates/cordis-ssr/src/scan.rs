@@ -471,9 +471,22 @@ pub fn decode_named_entity(ent: &[u8]) -> Option<u8> {
   }
   let mut lo = [0u8; 7];
   lo.iter_mut().zip(ent).for_each(|(d, &s)| *d = s | 0x20);
-  const KEYS: &[&[u8]] = &[b"lt", b"gt", b"amp", b"tab", b"sol", b"quot", b"apos", b"bsol", b"dash", b"hyphen", b"colon", b"dollar", b"lowbar", b"newline"];
-  const VALS: &[u8] = b"<>&\t/\"'\\--:$_\n";
-  KEYS.iter().position(|&k| k == &lo[..ent.len()]).map(|i| VALS[i])
+  Some(match &lo[..ent.len()] {
+    b"lt" => b'<',
+    b"gt" => b'>',
+    b"amp" => b'&',
+    b"tab" => b'\t',
+    b"sol" => b'/',
+    b"quot" => b'"',
+    b"apos" => b'\'',
+    b"bsol" => b'\\',
+    b"dash" | b"hyphen" => b'-',
+    b"colon" => b':',
+    b"dollar" => b'$',
+    b"lowbar" => b'_',
+    b"newline" => b'\n',
+    _ => return None,
+  })
 }
 #[inline(always)]
 fn parse_num_entity<const HEX: bool>(rb: &[u8]) -> (usize, u32, bool) {
