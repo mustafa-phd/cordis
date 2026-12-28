@@ -1,7 +1,7 @@
-use super::dispatch::{check_early_reject_native, early_response_native, execute_http_pipeline_native, single_content_length};
+use super::dispatch::{check_early_reject, early_response, execute_http_pipeline_with_snap, single_content_length};
 use super::{DispatchSnapshot, Res, ServerState};
-use crate::request::{IncomingBody, NtexSlabBody, Request, payload_too_large};
-use crate::response::{FinalizedBody, HttpResponseData, NativeBody, ResponseTrailers};
+use crate::request::{IncomingBody, Request, payload_too_large};
+use crate::response::{FinalizedBody, HttpResponseData, ResponseTrailers};
 use crate::{Headers, NativeBytes, ServerError};
 use bytes::Bytes;
 use cordis_http::bytes_to_native;
@@ -58,20 +58,6 @@ enum BridgeCmd {
   Promote { idx: u32, generation: u64, tx: mpsc::Sender<Res<NativeBytes>> },
   Drop { idx: u32, generation: u64 },
 }
-type BridgeRegistry = std::sync::RwLock<Vec<(ThreadId, mpsc::UnboundedSender<BridgeCmd>)>>;
-static WORKER_BRIDGES: LazyLock<BridgeRegistry> = LazyLock::new(|| std::sync::RwLock::new(Vec::new()));
-fn register_worker_bridge(owner: ThreadId, tx: mpsc::UnboundedSender<BridgeCmd>) {
-  let mut guard = cordis_core::lock::write(&WORKER_BRIDGES);
-  guard.retain(|(tid, sender)| *tid != owner && !sender.is_closed());
-  guard.push((owner, tx));
-}
-fn send_worker_bridge(owner: ThreadId, cmd: BridgeCmd) -> Result<(), BridgeCmd> {
-  let guard = cordis_core::lock::read(&WORKER_BRIDGES);
-  match guard.iter().find(|(tid, _)| *tid == owner) {
-    Some((_, tx)) => tx.send(cmd).map_err(|e| e.0),
-    None => Err(cmd),
-  }
-}
 struct PayloadEntry {
   pre: [Option<NativeBytes>; 2],
   payload: ntex::http::Payload,
@@ -97,9 +83,9 @@ impl PayloadSlab {
     Self { slots: Vec::new(), free: Vec::new(), next_gen: 1, bridge_tx: None }
   }
   #[inline]
-  fn ensure_bridge(&mut self, owner: ThreadId) {
-    if self.bridge_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
-      return;
+  fn ensure_bridge(&mut self) -> mpsc::UnboundedSender<BridgeCmd> {
+    if let Some(tx) = self.bridge_tx.as_ref().filter(|tx| !tx.is_closed()) {
+      return tx.clone();
     }
     let (tx, mut rx) = mpsc::unbounded_channel::<BridgeCmd>();
     ntex::rt::spawn(async move {
@@ -117,11 +103,11 @@ impl PayloadSlab {
         }
       }
     });
-    register_worker_bridge(owner, tx.clone());
-    self.bridge_tx = Some(tx);
+    self.bridge_tx = Some(tx.clone());
+    tx
   }
-  fn insert(&mut self, owner: ThreadId, pre: [Option<NativeBytes>; 2], payload: ntex::http::Payload) -> (u32, u64) {
-    self.ensure_bridge(owner);
+  fn insert(&mut self, pre: [Option<NativeBytes>; 2], payload: ntex::http::Payload) -> (u32, u64, mpsc::UnboundedSender<BridgeCmd>) {
+    let bridge_tx = self.ensure_bridge();
     let generation = self.next_gen;
     self.next_gen = self.next_gen.wrapping_add(1).max(1);
     let entry = Some(PayloadEntry { pre, payload });
@@ -133,7 +119,7 @@ impl PayloadSlab {
       self.slots.push(SlabSlot { generation, entry });
       idx
     };
-    (idx, generation)
+    (idx, generation, bridge_tx)
   }
   #[inline]
   fn release(&mut self, idx: u32) -> Option<PayloadEntry> {
@@ -185,6 +171,7 @@ pub(crate) struct NtexPayloadHandle {
   owner: ThreadId,
   idx: u32,
   generation: u64,
+  bridge_tx: mpsc::UnboundedSender<BridgeCmd>,
 }
 impl Drop for NtexPayloadHandle {
   fn drop(&mut self) {
@@ -195,7 +182,7 @@ impl Drop for NtexPayloadHandle {
     if current_thread_id() == self.owner {
       slab_remove(self.idx, generation);
     } else {
-      let _ = send_worker_bridge(self.owner, BridgeCmd::Drop { idx: self.idx, generation });
+      let _ = self.bridge_tx.send(BridgeCmd::Drop { idx: self.idx, generation });
     }
   }
 }
@@ -204,7 +191,7 @@ impl NtexPayloadHandle {
     let generation = std::mem::replace(&mut self.generation, 0);
     let (tx, rx) = mpsc::channel::<Res<NativeBytes>>(4);
     if generation != 0
-      && let Err(BridgeCmd::Promote { tx, .. }) = send_worker_bridge(self.owner, BridgeCmd::Promote { idx: self.idx, generation, tx })
+      && let Err(mpsc::error::SendError(BridgeCmd::Promote { tx, .. })) = self.bridge_tx.send(BridgeCmd::Promote { idx: self.idx, generation, tx })
     {
       let _ = tx.try_send(Err(ServerError::internal("payload worker unavailable")));
     }
@@ -213,10 +200,10 @@ impl NtexPayloadHandle {
   fn into_state(mut self) -> SlabStreamState {
     if current_thread_id() == self.owner { SlabStreamState::Local(self) } else { SlabStreamState::Promoted(self.promote()) }
   }
-  pub(crate) fn into_stream(self, limit: Option<usize>) -> SlabPayloadStream {
+  pub(crate) fn into_stream(self, limit: Option<usize>) -> impl Stream<Item = Res<Bytes>> + Send + Unpin + 'static {
     SlabPayloadStream { state: self.into_state(), limit, seen: 0 }
   }
-  pub(crate) fn read_all(self, limit: Option<usize>) -> SlabReadAll {
+  pub(crate) fn read_all(self, limit: Option<usize>) -> impl Future<Output = Res<Bytes>> + Send + 'static {
     SlabReadAll { state: self.into_state(), limit, acc: cordis_http::ChunkBatch::default() }
   }
 }
@@ -270,7 +257,7 @@ impl SlabStreamState {
     }
   }
 }
-pub(crate) struct SlabPayloadStream {
+struct SlabPayloadStream {
   state: SlabStreamState,
   limit: Option<usize>,
   seen: usize,
@@ -294,7 +281,7 @@ impl Stream for SlabPayloadStream {
     }
   }
 }
-pub(crate) struct SlabReadAll {
+struct SlabReadAll {
   state: SlabStreamState,
   limit: Option<usize>,
   acc: cordis_http::ChunkBatch<NativeBytes>,
@@ -321,8 +308,8 @@ impl Future for SlabReadAll {
 }
 fn insert_slab_body(pre: [Option<NativeBytes>; 2], payload: ntex::http::Payload) -> IncomingBody {
   let owner = current_thread_id();
-  let (idx, generation) = PAYLOAD_SLAB.with(|cell| cell.borrow_mut().insert(owner, pre, payload));
-  IncomingBody::NtexSlab(NtexSlabBody::Unique(NtexPayloadHandle { owner, idx, generation }))
+  let (idx, generation, bridge_tx) = PAYLOAD_SLAB.with(|cell| cell.borrow_mut().insert(pre, payload));
+  IncomingBody::NtexSlabUnique(NtexPayloadHandle { owner, idx, generation, bridge_tx })
 }
 fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> IncomingBody {
   bail_if!(matches!(payload, ntex::http::Payload::None), IncomingBody::Empty);
@@ -349,13 +336,10 @@ fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> IncomingBody {
 async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot>, mut nreq: ntex::http::Request) -> HttpResponse {
   let version = nreq.version();
   let hbytes = if state.config.max_header_bytes > 0 { nreq.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.as_str().len() + v.as_bytes().len() + 4)) } else { 0 };
-  if let Some((early, native)) = check_early_reject_native(&state, hbytes) {
-    return encode_ntex_response(early, native, version);
+  if let Some(early) = check_early_reject(&state, hbytes) {
+    return encode_ntex_response(early, version);
   }
-  let bad_req = || {
-    let (e, n) = early_response_native(400, b"Bad Request", version != Version::HTTP_2);
-    encode_ntex_response(e, n, version)
-  };
+  let bad_req = || encode_ntex_response(early_response(400, b"Bad Request", version != Version::HTTP_2), version);
   let authority = match (nreq.head().authority(), nreq.uri().authority().map(|a| a.as_str())) {
     (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => return bad_req(),
     (a, b) => a.or(b),
@@ -372,71 +356,51 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     raw_headers.insert(header::HOST, hv);
   }
   let req = Request::from_ntex(nreq.method().as_str(), uri, Headers::from_ntex_owned(raw_headers), inc, state.config.body_limit, peer_ip);
-  let (resp, native) = execute_http_pipeline_native(&state, &snap, req, hbytes).await;
-  encode_ntex_response(resp, native, version)
+  let resp = execute_http_pipeline_with_snap(&state, &snap, req, hbytes).await;
+  encode_ntex_response(resp, version)
 }
 fn encode_final_chunk_with_trailers(trailers: &ResponseTrailers) -> NativeBytes {
   trailers.with_headers(|hdrs| {
     let Some(hdrs) = hdrs.filter(|h| !h.is_empty()) else { return NativeBytes::from_static(b"0\r\n\r\n") };
-    let mut buf = ntex::util::BytesMut::with_capacity(hdrs.iter().fold(5usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4)));
+    let cap = hdrs.iter().fold(5usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4));
+    let mut buf = ntex::util::BytesMut::with_capacity(cap);
     buf.extend_from_slice(b"0\r\n");
     hdrs.iter().for_each(|(k, v)| [k.as_bytes(), b": ", v.as_bytes(), b"\r\n"].into_iter().for_each(|p| buf.extend_from_slice(p)));
     buf.extend_from_slice(b"\r\n");
     buf.freeze()
   })
 }
-enum ChunkTrailerEmit {
-  Poll,
-  Data(NativeBytes),
-  Crlf,
-  Done,
-}
-struct ChunkedTrailerStream<S> {
-  stream: S,
-  trailers: ResponseTrailers,
-  state: ChunkTrailerEmit,
-}
-impl<S: Stream<Item = Res<NativeBytes>> + Unpin> Stream for ChunkedTrailerStream<S> {
-  type Item = Result<NativeBytes, std::io::Error>;
-  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    let this = self.get_mut();
-    match std::mem::replace(&mut this.state, ChunkTrailerEmit::Poll) {
-      ChunkTrailerEmit::Done => {
-        this.state = ChunkTrailerEmit::Done;
-        Poll::Ready(None)
-      }
-      ChunkTrailerEmit::Data(chunk) => {
-        this.state = ChunkTrailerEmit::Crlf;
-        Poll::Ready(Some(Ok(chunk)))
-      }
-      ChunkTrailerEmit::Crlf => Poll::Ready(Some(Ok(NativeBytes::from_static(b"\r\n")))),
-      ChunkTrailerEmit::Poll => loop {
-        match Pin::new(&mut this.stream).poll_next(cx) {
-          Poll::Pending => return Poll::Pending,
-          Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
-          Poll::Ready(Some(Ok(chunk))) => {
+fn frame_chunked_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(stream: S, trailers: ResponseTrailers) -> impl Stream<Item = Result<NativeBytes, std::io::Error>> + Unpin {
+  enum State {
+    Poll,
+    Data(NativeBytes),
+    Crlf,
+    Done,
+  }
+  Box::pin(futures_util::stream::unfold((stream, trailers, State::Poll), |(mut stream, trailers, state)| async move {
+    match state {
+      State::Done => None,
+      State::Data(chunk) => Some((Ok(chunk), (stream, trailers, State::Crlf))),
+      State::Crlf => Some((Ok(NativeBytes::from_static(b"\r\n")), (stream, trailers, State::Poll))),
+      State::Poll => loop {
+        match stream.next().await {
+          Some(Ok(chunk)) if chunk.is_empty() => continue,
+          Some(Ok(chunk)) => {
             let mut hdr_buf = [0u8; 18];
             let hdr = crate::fmt_stack(format_args!("{:x}\r\n", chunk.len()), &mut hdr_buf);
             if chunk.len() <= 4096 {
               let mut framed = ntex::util::BytesMut::with_capacity(hdr.len() + chunk.len() + 2);
               [hdr, &chunk, b"\r\n"].into_iter().for_each(|p| framed.extend_from_slice(p));
-              return Poll::Ready(Some(Ok(framed.freeze())));
+              return Some((Ok(framed.freeze()), (stream, trailers, State::Poll)));
             }
-            this.state = ChunkTrailerEmit::Data(chunk);
-            return Poll::Ready(Some(Ok(NativeBytes::copy_from_slice(hdr))));
+            return Some((Ok(NativeBytes::copy_from_slice(hdr)), (stream, trailers, State::Data(chunk))));
           }
-          Poll::Ready(Some(Err(e))) => {
-            this.state = ChunkTrailerEmit::Done;
-            return Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))));
-          }
-          Poll::Ready(None) => {
-            this.state = ChunkTrailerEmit::Done;
-            return Poll::Ready(Some(Ok(encode_final_chunk_with_trailers(&this.trailers))));
-          }
+          Some(Err(e)) => return Some((Err(std::io::Error::other(e.to_string())), (stream, trailers, State::Done))),
+          None => return Some((Ok(encode_final_chunk_with_trailers(&trailers)), (stream, trailers, State::Done))),
         }
       },
     }
-  }
+  }))
 }
 fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut b: ntex::http::ResponseBuilder, stream: S, content_length: Option<u64>) -> HttpResponse {
   match content_length {
@@ -462,7 +426,7 @@ fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut 
     None => b.streaming(stream.map(|x| x.map_err(|e| std::io::Error::other(e.to_string())))),
   }
 }
-fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, version: Version) -> HttpResponse {
+fn encode_ntex_response(mut resp: HttpResponseData, version: Version) -> HttpResponse {
   static REASONS: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| (100..=599).filter_map(|c| StatusCode::from_u16(c).ok().and_then(|s| s.canonical_reason())).collect());
   let status_code = resp.status_code();
   let bodyless = status_code == StatusCode::NO_CONTENT || status_code == StatusCode::NOT_MODIFIED || (status_code.is_informational() && status_code != StatusCode::SWITCHING_PROTOCOLS);
@@ -478,32 +442,22 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, 
   let mut r = if let Some(trailers) = trailers {
     resp.headers.remove_ntex(&header::CONTENT_LENGTH);
     resp.headers.set_ntex_header(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-    macro_rules! trail_stream {
-      ($s:expr) => {
-        b.streaming(ChunkedTrailerStream { stream: $s, trailers, state: ChunkTrailerEmit::Poll })
-      };
-    }
-    let mut r = match (native, resp.body) {
-      (Some(NativeBody::Stream(ns)), _) => trail_stream!(ns),
-      (Some(NativeBody::Bytes(nb)), _) => trail_stream!(futures_util::stream::iter([Ok(nb)])),
-      (None, FinalizedBody::Stream { stream, .. }) => trail_stream!(stream.map(|x| x.map(bytes_to_native))),
-      (None, FinalizedBody::Bytes(d)) => trail_stream!(futures_util::stream::iter([Ok(bytes_to_native(d))])),
-      (None, FinalizedBody::Empty | FinalizedBody::Head { .. }) => trail_stream!(futures_util::stream::empty::<Res<NativeBytes>>()),
+    let mut r = match resp.body {
+      FinalizedBody::Stream { stream, .. } => b.streaming(frame_chunked_stream(stream.map(|x| x.map(bytes_to_native)), trailers)),
+      FinalizedBody::Bytes(d) => b.streaming(frame_chunked_stream(futures_util::stream::iter([Ok(bytes_to_native(d))]), trailers)),
+      FinalizedBody::Empty | FinalizedBody::Head { .. } => b.streaming(frame_chunked_stream(futures_util::stream::empty::<Res<NativeBytes>>(), trailers)),
     };
     r.head_mut().no_chunking(true);
     r
   } else {
     let single = resp.headers.contains_ntex(&header::CONTENT_LENGTH).then(|| single_content_length(&resp.headers)).flatten();
-    let native_stream_cl = matches!(native, Some(NativeBody::Stream(_))).then_some(single).flatten();
-    (!(native.is_none() && matches!(resp.body, FinalizedBody::Empty) && single == Some(0))).then(|| resp.headers.remove_ntex(&header::CONTENT_LENGTH));
-    match (bodyless, native, resp.body) {
-      (true, _, _) | (false, None, FinalizedBody::Head { content_length: None }) => b.body(Body::None),
-      (false, Some(NativeBody::Bytes(nb)), _) => b.body(nb),
-      (false, Some(NativeBody::Stream(ns)), _) => encode_ntex_stream(b, ns, native_stream_cl),
-      (false, None, FinalizedBody::Empty) => b.build(),
-      (false, None, FinalizedBody::Head { content_length: Some(len) }) => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NativeBytes, NtexBoxErr>>()))),
-      (false, None, FinalizedBody::Bytes(d)) => b.body(bytes_to_native(d)),
-      (false, None, FinalizedBody::Stream { stream, content_length }) => encode_ntex_stream(b, stream.map(|x| x.map(bytes_to_native)), content_length),
+    (!(matches!(resp.body, FinalizedBody::Empty) && single == Some(0))).then(|| resp.headers.remove_ntex(&header::CONTENT_LENGTH));
+    match (bodyless, resp.body) {
+      (true, _) | (false, FinalizedBody::Head { content_length: None }) => b.body(Body::None),
+      (false, FinalizedBody::Empty) => b.build(),
+      (false, FinalizedBody::Head { content_length: Some(len) }) => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NativeBytes, NtexBoxErr>>()))),
+      (false, FinalizedBody::Bytes(d)) => b.body(bytes_to_native(d)),
+      (false, FinalizedBody::Stream { stream, content_length }) => encode_ntex_stream(b, stream.map(|x| x.map(bytes_to_native)), content_length),
     }
   };
   if r.headers().is_empty() {

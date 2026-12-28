@@ -720,7 +720,7 @@ enum StreamEncoder {
   Br(Box<StdBrEnc>),
   Zstd(PooledCodec<zstd::stream::raw::Encoder<'static>>),
 }
-pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Result<ntex::util::Bytes> {
+pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> io::Result<Vec<u8>> {
   match enc {
     CompressionEncoding::Gzip | CompressionEncoding::Deflate => {
       let is_gz = enc == CompressionEncoding::Gzip;
@@ -738,19 +738,22 @@ pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Resu
         crc.update(input);
         write_gzip_trailer(&mut out, &crc);
       }
-      Ok(ntex::util::Bytes::from(out))
+      Ok(out)
     }
     CompressionEncoding::Zstd => with_tls_slot!(
       TLS_ZSTD_COMP: zstd::bulk::Compressor<'static>,
       init: zstd::bulk::Compressor::new(zstd::DEFAULT_COMPRESSION_LEVEL)?,
       reset: |_c| {},
-      |comp, _s| { let mut out = Vec::with_capacity(zstd::zstd_safe::compress_bound(input.len())); comp.compress_to_buffer(input, &mut out)?; Ok(ntex::util::Bytes::from(out)) }
+      |comp, _s| { let mut out = Vec::with_capacity(zstd::zstd_safe::compress_bound(input.len())); comp.compress_to_buffer(input, &mut out)?; Ok(out) }
     ),
     CompressionEncoding::Br => {
-      let mut w = new_brotli_enc(input.len().saturating_add(16).next_power_of_two().trailing_zeros().clamp(10, 18));
-      (w.write_all(input)?, Ok(w.into_inner().0.freeze())).1
+      let mut w = brotli::CompressorWriter::new(Vec::new(), 4096, 4, input.len().saturating_add(16).next_power_of_two().trailing_zeros().clamp(10, 18));
+      (w.write_all(input)?, Ok(w.into_inner())).1
     }
   }
+}
+pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Result<ntex::util::Bytes> {
+  compress_bytes(enc, input).map(ntex::util::Bytes::from)
 }
 async fn maybe_offload<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
   if offload && let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn_blocking(f).await.map_err(io::Error::other) } else { Ok(f()) }
@@ -758,14 +761,11 @@ async fn maybe_offload<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T +
 async fn offload_dec<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T + Send + 'static) -> Result<T, HttpError> {
   maybe_offload(offload, f).await.map_err(task_err)
 }
-pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> io::Result<Vec<u8>> {
-  compress_bytes_native(enc, input).map(|b| b.to_vec())
-}
 pub async fn compress_bytes_offload_native<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B, offload_threshold: usize) -> io::Result<ntex::util::Bytes> {
   maybe_offload(input.as_ref().len() >= offload_threshold, move || compress_bytes_native(enc, input.as_ref())).await?
 }
 pub async fn compress_bytes_offload(enc: CompressionEncoding, input: Bytes, offload_threshold: usize) -> io::Result<Bytes> {
-  compress_bytes_offload_native(enc, input, offload_threshold).await.map(native_to_bytes)
+  maybe_offload(input.len() >= offload_threshold, move || compress_bytes(enc, &input).map(Bytes::from)).await?
 }
 pub fn compress_stream<E: Send + 'static, S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static>(
   enc: CompressionEncoding, inp: S, offload_threshold: usize, map_err: fn(io::Error) -> E,

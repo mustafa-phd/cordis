@@ -73,9 +73,9 @@ pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64
 mod native {
   use super::{DotfilesPolicy, StaticConfig, mime_type_for_path, parse_single_byte_range};
   use crate::http::{format_http_date_buf, if_range_matches, is_fresh, sanitized_header_value};
-  use crate::response::NativeBody;
-  use crate::router::prefix_from_path;
-  use crate::{BoxNativeByteStream, HttpResponseData, HttpRoute, NativeBytes, Request, Response, RouteNext, RouteOptions, Server, ServerError};
+  use crate::response::FinalizedBody;
+  use crate::server::router::prefix_from_path;
+  use crate::{BoxByteStream, HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
   use bytes::Bytes;
   use cordis_core::Context;
   use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, ResolveAndOpenResult, StatOptions, Stats, glob::GlobMatcher};
@@ -160,8 +160,8 @@ mod native {
   }
   enum OpenedStatic {
     Empty,
-    Inline(NativeBytes),
-    Stream(NativeBytes, cordis_fs::ByteStream),
+    Inline(Bytes),
+    Stream(Bytes, cordis_fs::ByteStream),
   }
   pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<Arc<HttpRoute>, ServerError> {
     let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
@@ -225,16 +225,16 @@ mod native {
     let mut rem = expected_len.checked_sub(first.len() as u64).ok_or_else(|| ver_err("static file grew during read"))?;
     if rem == 0 {
       drain_empty(&mut strm).await?;
-      return Ok(OpenedStatic::Inline(NativeBytes::from(first)));
+      return Ok(OpenedStatic::Inline(Bytes::from(first)));
     }
-    bail_if!(expected_len > INLINE_STATIC_LIMIT, Ok(OpenedStatic::Stream(NativeBytes::from(first), strm)));
-    let mut buf = ntex::util::BytesMut::with_capacity(expected_len as usize);
+    bail_if!(expected_len > INLINE_STATIC_LIMIT, Ok(OpenedStatic::Stream(Bytes::from(first), strm)));
+    let mut buf = Vec::with_capacity(expected_len as usize);
     buf.extend_from_slice(&first);
     while let Some(chunk) = strm.next().await.transpose()? {
       rem = rem.checked_sub(chunk.len() as u64).ok_or_else(|| ver_err("static file grew during read"))?;
       buf.extend_from_slice(&chunk);
     }
-    (rem == 0).then(|| OpenedStatic::Inline(buf.freeze())).ok_or_else(|| ver_err("static file shrank during read"))
+    (rem == 0).then(|| OpenedStatic::Inline(Bytes::from(buf))).ok_or_else(|| ver_err("static file shrank during read"))
   }
   async fn finalize_opened_body(fs: &Fs, url: Url, body: OpenedBody, s: &mut Stats, range: Option<(u64, u64)>, is_head: bool) -> Result<OpenedStatic, FsError> {
     let expected_len = if is_head { return Ok(OpenedStatic::Empty) } else { range.map_or(s.size, |(a, b)| b - a + 1) };
@@ -245,11 +245,14 @@ mod native {
           FsError::new(FsErrorCode::VersionMismatch, None, if buf.len() as u64 > s.size { "static file grew during read" } else { "static file shrank during read" })
         );
         bail_if!(expected_len == 0, Ok(OpenedStatic::Empty));
-        let nb = NativeBytes::from(buf);
-        range.map_or(Ok(OpenedStatic::Inline(nb.clone())), |(a, b)| {
-          let (start, end) = (a as usize, (b as usize).saturating_add(1));
-          (start <= end && end <= nb.len()).then(|| OpenedStatic::Inline(nb.slice(start..end))).ok_or_else(|| FsError::new(FsErrorCode::VersionMismatch, None, "static file shrank during read"))
-        })
+        let nb = Bytes::from(buf);
+        match range {
+          None => Ok(OpenedStatic::Inline(nb)),
+          Some((a, b)) => {
+            let (start, end) = (a as usize, (b as usize).saturating_add(1));
+            (start <= end && end <= nb.len()).then(|| OpenedStatic::Inline(nb.slice(start..end))).ok_or_else(|| FsError::new(FsErrorCode::VersionMismatch, None, "static file shrank during read"))
+          }
+        }
       }
       OpenedBody::Stream(strm) if range.is_none() => consume_or_stream_body(strm, expected_len).await,
       OpenedBody::Stream(_) | OpenedBody::None if expected_len == 0 => Ok(OpenedStatic::Empty),
@@ -259,7 +262,7 @@ mod native {
       }
     }
   }
-  fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream {
+  fn exact_length_stream(first: Bytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxByteStream {
     let rem = expected_len.saturating_sub(first.len() as u64);
     Box::pin(futures_util::stream::unfold((Some(first), Some(rest), rem), |(first, rest, rem)| async move {
       if let Some(chunk) = first {
@@ -271,7 +274,7 @@ mod native {
           Some(Ok(chunk)) if chunk.is_empty() => continue,
           Some(Ok(chunk)) => {
             return Some(match rem.checked_sub(chunk.len() as u64) {
-              Some(next_rem) => (Ok(NativeBytes::from(chunk)), (None, (next_rem > 0).then_some(strm), next_rem)),
+              Some(next_rem) => (Ok(Bytes::from(chunk)), (None, (next_rem > 0).then_some(strm), next_rem)),
               None => (Err(ServerError::internal("static file grew during read")), (None, None, 0)),
             });
           }
@@ -313,7 +316,13 @@ mod native {
           ResolveOutcome::RedirectDir => {
             let base = raw_path.trim_start_matches('/');
             let loc = req.url().split_once('?').map_or_else(|| format!("/{base}/"), |(_, q)| format!("/{base}/?{q}"));
-            res.finish_empty(301, |h| h.set_sanitized("location", &loc));
+            res.finish_with(
+              |d| {
+                d.set_status(301);
+                d.headers.set_sanitized("location", &loc);
+              },
+              FinalizedBody::Empty,
+            );
             return Ok(None);
           }
           ResolveOutcome::File(f) => f,
@@ -327,14 +336,26 @@ mod native {
         let etag_str = etag_bytes.and_then(|b| std::str::from_utf8(b).ok());
         let last_mod = (st.cfg.last_modified && s.mtime_ms >= 0).then(|| format_http_date_buf((s.mtime_ms / 1000) as u64)).flatten();
         if has_hdrs && is_fresh(req_hdrs, etag_str, st.cfg.last_modified.then_some(s.mtime_ms)) {
-          res.finish_empty(304, |h| apply_common_headers(h, st, etag_bytes, last_mod.as_ref(), pre));
+          res.finish_with(
+            |d| {
+              d.set_status(304);
+              apply_common_headers(&mut d.headers, st, etag_bytes, last_mod.as_ref(), pre);
+            },
+            FinalizedBody::Empty,
+          );
           return Ok(None);
         }
         let range = match (st.cfg.accept_ranges && has_hdrs).then(|| req_hdrs.get_ntex_joined(&header::RANGE)).flatten() {
           Some(rh) if if_range_matches(req_hdrs, etag_str, last_mod.is_some().then_some(s.mtime_ms)) => match parse_single_byte_range(&rh, s.size) {
             Ok(r) => r,
             Err(_) => {
-              res.finish_empty(416, |h| h.set_str("content-range", std::str::from_utf8(crate::fmt_stack(format_args!("bytes */{}", s.size), &mut [0u8; 32])).unwrap_or("bytes */0")));
+              res.finish_with(
+                |d| {
+                  d.set_status(416);
+                  d.headers.set_str("content-range", std::str::from_utf8(crate::fmt_stack(format_args!("bytes */{}", s.size), &mut [0u8; 32])).unwrap_or("bytes */0"));
+                },
+                FinalizedBody::Empty,
+              );
               return Ok(None);
             }
           },
@@ -354,11 +375,11 @@ mod native {
     let (etag_bytes, expected_len, mut cl_buf, mut cr_buf) = (etag_len.map(|n| &etag_buf[..n]), range.map_or(s.size, |(a, b)| b - a + 1), [0u8; 20], [0u8; 72]);
     let cl_hv = HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(expected_len, &mut cl_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
     let body = match opened {
-      OpenedStatic::Empty => None,
-      OpenedStatic::Inline(b) => (!b.is_empty()).then_some(NativeBody::Bytes(b)),
-      OpenedStatic::Stream(first, rest) => Some(NativeBody::Stream(exact_length_stream(first, rest, expected_len))),
+      OpenedStatic::Empty => FinalizedBody::Empty,
+      OpenedStatic::Inline(b) => FinalizedBody::from_bytes(b),
+      OpenedStatic::Stream(first, rest) => FinalizedBody::Stream { stream: exact_length_stream(first, rest, expected_len), content_length: Some(expected_len) },
     };
-    res.finish_native_with(
+    res.finish_with(
       |d| {
         apply_common_headers(&mut d.headers, st, etag_bytes, last_mod.as_ref(), pre);
         d.headers.set_ntex_header(header::CONTENT_TYPE, HeaderValue::from_static(mime_type_for_path(logical.path())));

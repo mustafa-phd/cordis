@@ -139,7 +139,17 @@ mod native {
             }
           }
         };
-        let _ = if short_circuit { p.res.finish_empty(cfg.options_success_status, apply) } else { p.res.with_headers(apply) };
+        let _ = if short_circuit {
+          p.res.finish_with(
+            |d| {
+              d.set_status(cfg.options_success_status);
+              apply(&mut d.headers);
+            },
+            crate::FinalizedBody::Empty,
+          )
+        } else {
+          p.res.with_headers(apply)
+        };
       }
       if short_circuit { Box::pin(std::future::ready(Ok(Ok(())))) } else { next() }
     })
