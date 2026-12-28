@@ -242,51 +242,37 @@ struct LedgerCheckpointWire {
   cosignatures: Vec<WitnessCosignature>,
 }
 struct CheckpointBodySeed<'a>(&'a ErrorSlot);
-impl<'de> de::Visitor<'de> for CheckpointBodySeed<'_> {
-  type Value = CheckpointBody;
-  fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    f.write_str("checkpoint body")
-  }
-  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<CheckpointBody, A::Error> {
+impl_seq_seed!(
+  CheckpointBodySeed<'_> => CheckpointBody,
+  expecting: "checkpoint body",
+  de: |s, d| d.deserialize_struct("CheckpointBody", &["origin", "entry_count", "head_hash", "merkle_root"], s),
+  visit_seq: |s, seq| {
     let origin = seq
-      .next_element_seed(BoundedStrSeed { max: MAX_LEDGER_ORIGIN_BYTES, kind: "ledger checkpoint origin bytes", empty_err: Some("ledger checkpoint origin cannot be empty"), err: Some(self.0) })?
-      .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-    let entry_count: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-    let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
-    let merkle_root: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
+      .next_element_seed(BoundedStrSeed { max: MAX_LEDGER_ORIGIN_BYTES, kind: "ledger checkpoint origin bytes", empty_err: Some("ledger checkpoint origin cannot be empty"), err: Some(s.0) })?
+      .ok_or_else(|| de::Error::invalid_length(0, &s))?;
+    let entry_count: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
+    let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let merkle_root: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
     Ok(CheckpointBody { origin, entry_count, head_hash, merkle_root })
   }
-}
-impl<'de> de::DeserializeSeed<'de> for CheckpointBodySeed<'_> {
-  type Value = CheckpointBody;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<CheckpointBody, D::Error> {
-    d.deserialize_struct("CheckpointBody", &["origin", "entry_count", "head_hash", "merkle_root"], self)
-  }
-}
+);
 #[derive(Clone, Copy)]
 struct WitnessCosignatureSeed<'a>(&'a ErrorSlot);
-impl<'de> de::Visitor<'de> for WitnessCosignatureSeed<'_> {
-  type Value = WitnessCosignature;
-  fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    f.write_str("witness cosignature")
-  }
-  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<WitnessCosignature, A::Error> {
+impl_seq_seed!(
+  WitnessCosignatureSeed<'_> => WitnessCosignature,
+  expecting: "witness cosignature",
+  de: |s, d| d.deserialize_struct("WitnessCosignature", &["signer_name", "key_hash", "timestamp", "signature"], s),
+  visit_seq: |s, seq| {
     let signer_name = seq
-      .next_element_seed(BoundedStrSeed { max: MAX_C2SP_SIGNER_NAME_BYTES, kind: "C2SP signer name bytes", empty_err: Some("C2SP signer name cannot be empty"), err: Some(self.0) })?
-      .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-    self.0.check(validate_c2sp_signer_name(&signer_name))?;
-    let key_hash: [u8; C2SP_KEY_HASH_LEN] = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-    let timestamp: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
-    let signature = seq.next_element_seed(MlDsa65SignatureSeed(Some(self.0)))?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
+      .next_element_seed(BoundedStrSeed { max: MAX_C2SP_SIGNER_NAME_BYTES, kind: "C2SP signer name bytes", empty_err: Some("C2SP signer name cannot be empty"), err: Some(s.0) })?
+      .ok_or_else(|| de::Error::invalid_length(0, &s))?;
+    s.0.check(validate_c2sp_signer_name(&signer_name))?;
+    let key_hash: [u8; C2SP_KEY_HASH_LEN] = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
+    let timestamp: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let signature = seq.next_element_seed(MlDsa65SignatureSeed(Some(s.0)))?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
     Ok(WitnessCosignature { signer_name, key_hash, timestamp, signature })
   }
-}
-impl<'de> de::DeserializeSeed<'de> for WitnessCosignatureSeed<'_> {
-  type Value = WitnessCosignature;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<WitnessCosignature, D::Error> {
-    d.deserialize_struct("WitnessCosignature", &["signer_name", "key_hash", "timestamp", "signature"], self)
-  }
-}
+);
 #[derive(Debug, Clone)]
 pub struct LedgerCheckpoint {
   pub version: u16,

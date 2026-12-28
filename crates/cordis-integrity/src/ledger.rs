@@ -69,27 +69,20 @@ struct LedgerEntrySeed<'a> {
   max_kind_bytes: usize,
   err: &'a ErrorSlot,
 }
-impl<'de> de::Visitor<'de> for LedgerEntrySeed<'_> {
-  type Value = LedgerEntry;
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("ledger entry")
-  }
-  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<LedgerEntry, A::Error> {
-    let entry_seq: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
-    let prev_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-    let payload_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+impl_seq_seed!(
+  LedgerEntrySeed<'_> => LedgerEntry,
+  expecting: "ledger entry",
+  de: |s, d| d.deserialize_struct("LedgerEntry", &["seq", "prev_hash", "payload_hash", "kind", "entry_hash"], s),
+  visit_seq: |s, seq| {
+    let entry_seq: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
+    let prev_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
+    let payload_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
     let kind =
-      seq.next_element_seed(BoundedStrSeed { max: self.max_kind_bytes, kind: "ledger entry kind bytes", empty_err: None, err: Some(self.err) })?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
-    let entry_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &self))?;
+      seq.next_element_seed(BoundedStrSeed { max: s.max_kind_bytes, kind: "ledger entry kind bytes", empty_err: None, err: Some(s.err) })?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    let entry_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &s))?;
     Ok(LedgerEntry { seq: entry_seq, prev_hash, payload_hash, kind, entry_hash })
   }
-}
-impl<'de> de::DeserializeSeed<'de> for LedgerEntrySeed<'_> {
-  type Value = LedgerEntry;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<LedgerEntry, D::Error> {
-    d.deserialize_struct("LedgerEntry", &["seq", "prev_hash", "payload_hash", "kind", "entry_hash"], self)
-  }
-}
+);
 struct LedgerEntriesSeed<'a> {
   limits: LedgerLimits,
   evicted_count: u64,
@@ -152,35 +145,28 @@ struct LedgerSeed<'a> {
   verify: bool,
   err: Option<&'a ErrorSlot>,
 }
-impl<'de> de::Visitor<'de> for LedgerSeed<'_> {
-  type Value = IntegrityLedger;
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("integrity ledger")
-  }
-  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<IntegrityLedger, A::Error> {
-    let evicted_count: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
-    let anchor_prev_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-    if self.verify {
+impl_seq_seed!(
+  LedgerSeed<'_> => IntegrityLedger,
+  expecting: "integrity ledger",
+  de: |s, d| d.deserialize_tuple(4, s),
+  visit_seq: |s, seq| {
+    let evicted_count: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
+    let anchor_prev_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
+    if s.verify {
       slot_check(
-        self.err,
+        s.err,
         (evicted_count != 0 || anchor_prev_hash == Blake3Hash::ZERO).then_some(()).ok_or(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor_prev_hash }),
       )?;
     }
-    let peaks_seed = BoundedSeqSeed { max: MAX_MERKLE_PROOF_LEN, kind: "ledger evicted frontier peaks", err: self.err, elem: core::marker::PhantomData::<Blake3Hash> };
-    let evicted_peaks = seq.next_element_seed(peaks_seed)?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
-    let evicted_frontier = slot_check(self.err, MerkleFrontier::from_parts(evicted_count, evicted_peaks))?;
-    let limits = LedgerLimits { max_entries: self.limits.max_entries.max(1), ..self.limits };
-    let entries_seed = LedgerEntriesSeed { limits, evicted_count, anchor_prev_hash, frontier: evicted_frontier.clone(), verify: self.verify, err: self.err };
-    let (entries, frontier) = seq.next_element_seed(entries_seed)?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
-    Ok(IntegrityLedger { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::None, verified: AtomicBool::new(self.verify) })
+    let peaks_seed = BoundedSeqSeed { max: MAX_MERKLE_PROOF_LEN, kind: "ledger evicted frontier peaks", err: s.err, elem: core::marker::PhantomData::<Blake3Hash> };
+    let evicted_peaks = seq.next_element_seed(peaks_seed)?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let evicted_frontier = slot_check(s.err, MerkleFrontier::from_parts(evicted_count, evicted_peaks))?;
+    let limits = LedgerLimits { max_entries: s.limits.max_entries.max(1), ..s.limits };
+    let entries_seed = LedgerEntriesSeed { limits, evicted_count, anchor_prev_hash, frontier: evicted_frontier.clone(), verify: s.verify, err: s.err };
+    let (entries, frontier) = seq.next_element_seed(entries_seed)?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    Ok(IntegrityLedger { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::None, verified: AtomicBool::new(s.verify) })
   }
-}
-impl<'de> de::DeserializeSeed<'de> for LedgerSeed<'_> {
-  type Value = IntegrityLedger;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<IntegrityLedger, D::Error> {
-    d.deserialize_tuple(4, self)
-  }
-}
+);
 #[derive(Clone)]
 struct ActiveDataTile {
   index: u64,

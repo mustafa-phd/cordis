@@ -1243,9 +1243,8 @@ mod posix {
       self.write_tiles_with_data(&[], Some((index, entries)))
     }
     fn write_tiles_with_data(&self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
-      let mut coalesced = coalesce_tile_batch(batch)?;
-      let false = (coalesced.is_empty() && data_tile.is_none()) else { return Ok(()) };
-      coalesced.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| (a.hashes.len() == TILE_WIDTH).cmp(&(b.hashes.len() == TILE_WIDTH))));
+      let incoming_hashes = self.prepare_hash_tiles(batch)?;
+      let false = (incoming_hashes.is_empty() && data_tile.is_none()) else { return Ok(()) };
       let incoming_data = if let Some((index, entries)) = data_tile {
         check_data_tile_limits(entries)?;
         let full_rel = self.data_tile_rel_path(index, TILE_WIDTH)?;
@@ -1256,13 +1255,6 @@ mod posix {
       } else {
         None
       };
-      let mut incoming_hashes = Vec::with_capacity(coalesced.len());
-      for tile in coalesced {
-        let full_rel = self.tile_rel_path(tile.level, tile.index, TILE_WIDTH)?;
-        let pdir = partial_rel_dir_for(full_rel.clone());
-        let wal_rel = wal_rel_for_pdir(&pdir);
-        incoming_hashes.push(IncomingHashTile { level: tile.level, index: tile.index, hashes: tile.hashes, full_rel, pdir, wal_rel });
-      }
       self.commit_tiles(incoming_data, incoming_hashes)
     }
     fn append_tiles_with_data(&self, batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
@@ -1285,16 +1277,23 @@ mod posix {
         None
       };
       let writes: Vec<_> = batch.iter().map(|t| TileWrite { level: t.level, index: t.index, hashes: t.hashes }).collect();
-      let mut coalesced = coalesce_tile_batch(&writes)?;
-      coalesced.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| (a.hashes.len() == TILE_WIDTH).cmp(&(b.hashes.len() == TILE_WIDTH))));
-      let mut incoming_hashes = Vec::with_capacity(coalesced.len());
-      for tile in coalesced {
-        let full_rel = self.tile_rel_path(tile.level, tile.index, TILE_WIDTH)?;
-        let pdir = partial_rel_dir_for(full_rel.clone());
-        let wal_rel = wal_rel_for_pdir(&pdir);
-        incoming_hashes.push(IncomingHashTile { level: tile.level, index: tile.index, hashes: tile.hashes, full_rel, pdir, wal_rel });
-      }
+      let incoming_hashes = self.prepare_hash_tiles(&writes)?;
       self.commit_tiles(incoming_data, incoming_hashes)
+    }
+  }
+  impl PosixTileStore {
+    fn prepare_hash_tiles<'a>(&self, batch: &[TileWrite<'a>]) -> Result<Vec<IncomingHashTile<'a>>, IntegrityError> {
+      let mut coalesced = coalesce_tile_batch(batch)?;
+      coalesced.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| (a.hashes.len() == TILE_WIDTH).cmp(&(b.hashes.len() == TILE_WIDTH))));
+      coalesced
+        .into_iter()
+        .map(|tile| {
+          let full_rel = self.tile_rel_path(tile.level, tile.index, TILE_WIDTH)?;
+          let pdir = partial_rel_dir_for(full_rel.clone());
+          let wal_rel = wal_rel_for_pdir(&pdir);
+          Ok(IncomingHashTile { level: tile.level, index: tile.index, hashes: tile.hashes, full_rel, pdir, wal_rel })
+        })
+        .collect()
     }
   }
 }

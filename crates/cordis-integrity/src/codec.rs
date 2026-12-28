@@ -202,60 +202,177 @@ impl<'a, T> DepthWrap<'a, T> {
     self.0
   }
 }
-macro_rules! impl_depth_wrap {
-  (dl: $($m:ident($($a:ident: $t:ty),*)),*; dn: $($nm:ident($($na:ident: $nt:ty),*)),*; vv: $($vm:ident($($va:ident: $vt:ty)?)),*; vw: $($wm:ident<$wb:ident>),*) => {
-    impl<'a, 'de, D: Deserializer<'de>> Deserializer<'de> for DepthWrap<'a, D> {
+macro_rules! impl_serde_wrap {
+  (
+    impl<$($ilt:lifetime),+> $wrap:ident < $($lt:lifetime),+ >;
+    depth($sd:ident) => $depth:expr;
+    dl: $($m:ident($($a:ident: $t:ty),*)),*;
+    $(dlv: $($vm:ident($($va:ident: $vt:ty),*)),*;)?
+    $(dls: $($sm:ident()),*;)?
+    dn: $($nm:ident($($na:ident: $nt:ty),*)),*;
+    $(dnv: $($nvm:ident($($nva:ident: $nvt:ty),*)),*;)?
+    $(extra: { $($extra:item)* })?
+  ) => {
+    impl<$($ilt,)+ D: Deserializer<'de>> Deserializer<'de> for $wrap<$($lt,)+ D> {
       type Error = D::Error;
-      fn is_human_readable(&self) -> bool { self.0.is_human_readable() }
-      $(fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* v) })*
-      $(fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> { let _g = self.1.enter::<Self::Error>()?; self.0.$nm($($na,)* DepthWrap(v, self.1)) })*
+      #[inline(always)]
+      fn is_human_readable(&self) -> bool {
+        self.0.is_human_readable()
+      }
+      $(
+        #[inline(always)]
+        fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> {
+          self.0.$m($($a,)* v)
+        }
+      )*
+      $($(
+        #[inline(always)]
+        fn $vm<V: Visitor<'de>>(self, $($va: $vt,)* v: V) -> Result<V::Value, Self::Error> {
+          self.1.check_varint::<Self::Error>()?;
+          self.0.$vm($($va,)* v)
+        }
+      )*)?
+      $($(
+        #[inline(always)]
+        fn $sm<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+          self.1.check_str_varint::<Self::Error>()?;
+          self.0.$sm(v)
+        }
+      )*)?
+      $(
+        #[inline(always)]
+        fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> {
+          let $sd = &self;
+          let _g = ($depth).enter::<Self::Error>()?;
+          self.0.$nm($($na,)* $wrap(v, self.1))
+        }
+      )*
+      $($(
+        #[inline(always)]
+        fn $nvm<V: Visitor<'de>>(self, $($nva: $nvt,)* v: V) -> Result<V::Value, Self::Error> {
+          self.1.check_varint::<Self::Error>()?;
+          let $sd = &self;
+          let _g = ($depth).enter::<Self::Error>()?;
+          self.0.$nvm($($nva,)* $wrap(v, self.1))
+        }
+      )*)?
+      $($($extra)*)?
     }
-    impl<'a, 'de, V: Visitor<'de>> Visitor<'de> for DepthWrap<'a, V> {
+    impl_serde_wrap!(
+      @rest impl<$($ilt),+> $wrap < $($lt),+ >;
+      vv: visit_bool(v: bool), visit_i8(v: i8), visit_i16(v: i16), visit_i32(v: i32), visit_i64(v: i64),
+        visit_i128(v: i128), visit_u8(v: u8), visit_u16(v: u16), visit_u32(v: u32), visit_u64(v: u64),
+        visit_u128(v: u128), visit_f32(v: f32), visit_f64(v: f64), visit_char(v: char), visit_str(v: &str),
+        visit_borrowed_str(v: &'de str), visit_string(v: String), visit_bytes(v: &[u8]),
+        visit_borrowed_bytes(v: &'de [u8]), visit_byte_buf(v: Vec<u8>), visit_none(), visit_unit();
+      vw: visit_some<Deserializer>, visit_newtype_struct<Deserializer>,
+        visit_seq<SeqAccess>, visit_map<MapAccess>, visit_enum<EnumAccess>
+    );
+  };
+  (
+    @rest impl<$($ilt:lifetime),+> $wrap:ident < $($lt:lifetime),+ >;
+    vv: $($vvm:ident($($vva:ident: $vvt:ty)?)),*;
+    vw: $($wm:ident<$wb:ident>),*
+  ) => {
+    impl<$($ilt,)+ V: Visitor<'de>> Visitor<'de> for $wrap<$($lt,)+ V> {
       type Value = V::Value;
-      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.expecting(f) }
-      $(fn $vm<E: de::Error>(self $(, $va: $vt)?) -> Result<Self::Value, E> { self.0.$vm($($va)?) })*
-      $(fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { self.0.$wm(DepthWrap(x, self.1)) })*
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.expecting(f)
+      }
+      $(
+        #[inline(always)]
+        fn $vvm<E: de::Error>(self $(, $vva: $vvt)?) -> Result<Self::Value, E> {
+          self.0.$vvm($($vva)?)
+        }
+      )*
+      $(
+        #[inline(always)]
+        fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> {
+          self.0.$wm($wrap(x, self.1))
+        }
+      )*
     }
-    impl<'a, 'de, A: SeqAccess<'de>> SeqAccess<'de> for DepthWrap<'a, A> {
+    impl<$($ilt,)+ A: SeqAccess<'de>> SeqAccess<'de> for $wrap<$($lt,)+ A> {
       type Error = A::Error;
-      fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, s: T) -> Result<Option<T::Value>, Self::Error> { self.0.next_element_seed(DepthWrap(s, self.1)) }
-      fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
+      #[inline(always)]
+      fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, s: T) -> Result<Option<T::Value>, Self::Error> {
+        self.0.next_element_seed($wrap(s, self.1))
+      }
+      #[inline(always)]
+      fn size_hint(&self) -> Option<usize> {
+        self.0.size_hint()
+      }
     }
-    impl<'a, 'de, A: MapAccess<'de>> MapAccess<'de> for DepthWrap<'a, A> {
+    impl<$($ilt,)+ A: MapAccess<'de>> MapAccess<'de> for $wrap<$($lt,)+ A> {
       type Error = A::Error;
-      fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, s: K) -> Result<Option<K::Value>, Self::Error> { self.0.next_key_seed(DepthWrap(s, self.1)) }
-      fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, Self::Error> { self.0.next_value_seed(DepthWrap(s, self.1)) }
-      fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, k: K, v: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> { self.0.next_entry_seed(DepthWrap(k, self.1), DepthWrap(v, self.1)) }
-      fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
+      #[inline(always)]
+      fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, s: K) -> Result<Option<K::Value>, Self::Error> {
+        self.0.next_key_seed($wrap(s, self.1))
+      }
+      #[inline(always)]
+      fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, Self::Error> {
+        self.0.next_value_seed($wrap(s, self.1))
+      }
+      #[inline(always)]
+      fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(
+        &mut self, k: K, v: V,
+      ) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
+        self.0.next_entry_seed($wrap(k, self.1), $wrap(v, self.1))
+      }
+      #[inline(always)]
+      fn size_hint(&self) -> Option<usize> {
+        self.0.size_hint()
+      }
     }
-    impl<'a, 'de, A: EnumAccess<'de>> EnumAccess<'de> for DepthWrap<'a, A> {
+    impl<$($ilt,)+ A: EnumAccess<'de>> EnumAccess<'de> for $wrap<$($lt,)+ A> {
       type Error = A::Error;
-      type Variant = DepthWrap<'a, A::Variant>;
-      fn variant_seed<V: DeserializeSeed<'de>>(self, s: V) -> Result<(V::Value, Self::Variant), Self::Error> { let (v, r) = self.0.variant_seed(DepthWrap(s, self.1))?; Ok((v, DepthWrap(r, self.1))) }
+      type Variant = $wrap<$($lt,)+ A::Variant>;
+      #[inline(always)]
+      fn variant_seed<V: DeserializeSeed<'de>>(self, s: V) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let (v, r) = self.0.variant_seed($wrap(s, self.1))?;
+        Ok((v, $wrap(r, self.1)))
+      }
     }
-    impl<'a, 'de, A: VariantAccess<'de>> VariantAccess<'de> for DepthWrap<'a, A> {
+    impl<$($ilt,)+ A: VariantAccess<'de>> VariantAccess<'de> for $wrap<$($lt,)+ A> {
       type Error = A::Error;
-      fn unit_variant(self) -> Result<(), Self::Error> { self.0.unit_variant() }
-      fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, s: T) -> Result<T::Value, Self::Error> { self.0.newtype_variant_seed(DepthWrap(s, self.1)) }
-      fn tuple_variant<V: Visitor<'de>>(self, l: usize, v: V) -> Result<V::Value, Self::Error> { self.0.tuple_variant(l, DepthWrap(v, self.1)) }
-      fn struct_variant<V: Visitor<'de>>(self, f: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> { self.0.struct_variant(f, DepthWrap(v, self.1)) }
+      #[inline(always)]
+      fn unit_variant(self) -> Result<(), Self::Error> {
+        self.0.unit_variant()
+      }
+      #[inline(always)]
+      fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, s: T) -> Result<T::Value, Self::Error> {
+        self.0.newtype_variant_seed($wrap(s, self.1))
+      }
+      #[inline(always)]
+      fn tuple_variant<V: Visitor<'de>>(self, l: usize, v: V) -> Result<V::Value, Self::Error> {
+        self.0.tuple_variant(l, $wrap(v, self.1))
+      }
+      #[inline(always)]
+      fn struct_variant<V: Visitor<'de>>(self, f: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> {
+        self.0.struct_variant(f, $wrap(v, self.1))
+      }
     }
-    impl<'a, 'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for DepthWrap<'a, T> {
+    impl<$($ilt,)+ T: DeserializeSeed<'de>> DeserializeSeed<'de> for $wrap<$($lt,)+ T> {
       type Value = T::Value;
-      fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { self.0.deserialize(DepthWrap(d, self.1)) }
+      #[inline(always)]
+      fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        self.0.deserialize($wrap(d, self.1))
+      }
     }
   };
 }
-impl_depth_wrap!(
-  dl: deserialize_bool(), deserialize_i8(), deserialize_i16(), deserialize_i32(), deserialize_i64(), deserialize_i128(), deserialize_u8(), deserialize_u16(), deserialize_u32(), deserialize_u64(),
-    deserialize_u128(), deserialize_f32(), deserialize_f64(), deserialize_char(), deserialize_str(), deserialize_string(), deserialize_bytes(), deserialize_byte_buf(), deserialize_unit(),
+impl_serde_wrap!(
+  impl<'de, 'a> DepthWrap<'a>;
+  depth(s) => s.1;
+  dl: deserialize_bool(), deserialize_i8(), deserialize_i16(), deserialize_i32(), deserialize_i64(),
+    deserialize_i128(), deserialize_u8(), deserialize_u16(), deserialize_u32(), deserialize_u64(),
+    deserialize_u128(), deserialize_f32(), deserialize_f64(), deserialize_char(), deserialize_str(),
+    deserialize_string(), deserialize_bytes(), deserialize_byte_buf(), deserialize_unit(),
     deserialize_unit_struct(n: &'static str), deserialize_identifier();
-  dn: deserialize_any(), deserialize_option(), deserialize_newtype_struct(n: &'static str), deserialize_seq(), deserialize_tuple(l: usize), deserialize_tuple_struct(n: &'static str, l: usize),
-    deserialize_map(), deserialize_struct(n: &'static str, f: &'static [&'static str]), deserialize_enum(n: &'static str, v: &'static [&'static str]), deserialize_ignored_any();
-  vv: visit_bool(v: bool), visit_i8(v: i8), visit_i16(v: i16), visit_i32(v: i32), visit_i64(v: i64), visit_i128(v: i128), visit_u8(v: u8), visit_u16(v: u16), visit_u32(v: u32),
-    visit_u64(v: u64), visit_u128(v: u128), visit_f32(v: f32), visit_f64(v: f64), visit_char(v: char), visit_str(v: &str), visit_borrowed_str(v: &'de str), visit_string(v: String),
-    visit_bytes(v: &[u8]), visit_borrowed_bytes(v: &'de [u8]), visit_byte_buf(v: Vec<u8>), visit_none(), visit_unit();
-  vw: visit_some<Deserializer>, visit_newtype_struct<Deserializer>, visit_seq<SeqAccess>, visit_map<MapAccess>, visit_enum<EnumAccess>
+  dn: deserialize_any(), deserialize_option(), deserialize_newtype_struct(n: &'static str),
+    deserialize_seq(), deserialize_tuple(l: usize), deserialize_tuple_struct(n: &'static str, l: usize),
+    deserialize_map(), deserialize_struct(n: &'static str, f: &'static [&'static str]),
+    deserialize_enum(n: &'static str, v: &'static [&'static str]), deserialize_ignored_any();
 );
 fn write_hex_lower(bytes: &[u8], out: &mut [u8]) {
   out.as_chunks_mut::<2>().0.iter_mut().zip(bytes).for_each(|(dst, &b)| *dst = [HEX_LOWER[(b >> 4) as usize], HEX_LOWER[(b & 0x0f) as usize]]);
@@ -463,80 +580,30 @@ mod canonical_seed {
     }
   }
   struct CanonicalWrap<'de, 'a, T>(T, &'a CanonicalState<'de, 'a>);
-  macro_rules! impl_canonical_wrap {
-    (
-      dl: $($m:ident($($a:ident: $t:ty),*)),*;
-      dlv: $($vm:ident($($va:ident: $vt:ty),*)),*;
-      dls: $($sm:ident()),*;
-      dn: $($nm:ident($($na:ident: $nt:ty),*)),*;
-      dnv: $($nvm:ident($($nva:ident: $nvt:ty),*)),*;
-      vv: $($vvm:ident($($vva:ident: $vvt:ty)?)),*;
-      vw: $($wm:ident<$wb:ident>),*
-    ) => {
-      impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for CanonicalWrap<'de, 'a, D> {
-        type Error = D::Error;
-        #[inline(always)] fn is_human_readable(&self) -> bool { self.0.is_human_readable() }
-        $(#[inline(always)] fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* v) })*
-        $(#[inline(always)] fn $vm<V: Visitor<'de>>(self, $($va: $vt,)* v: V) -> Result<V::Value, Self::Error> { self.1.check_varint::<Self::Error>()?; self.0.$vm($($va,)* v) })*
-        $(#[inline(always)] fn $sm<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { self.1.check_str_varint::<Self::Error>()?; self.0.$sm(v) })*
-        #[inline(always)]
-        fn deserialize_newtype_struct<V: Visitor<'de>>(self, n: &'static str, v: V) -> Result<V::Value, Self::Error> {
-          let _g = self.1.depth.enter::<Self::Error>()?;
-          if n == "Blake3Hash" {
-            let head = self.1.take_n::<Self::Error>(32)?;
-            return v.visit_borrowed_bytes(head);
-          }
-          self.0.deserialize_newtype_struct(n, CanonicalWrap(v, self.1))
-        }
-        $(#[inline(always)] fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> { let _g = self.1.depth.enter::<Self::Error>()?; self.0.$nm($($na,)* CanonicalWrap(v, self.1)) })*
-        $(#[inline(always)] fn $nvm<V: Visitor<'de>>(self, $($nva: $nvt,)* v: V) -> Result<V::Value, Self::Error> { self.1.check_varint::<Self::Error>()?; let _g = self.1.depth.enter::<Self::Error>()?; self.0.$nvm($($nva,)* CanonicalWrap(v, self.1)) })*
-      }
-      impl<'de, 'a, V: Visitor<'de>> Visitor<'de> for CanonicalWrap<'de, 'a, V> {
-        type Value = V::Value;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.expecting(f) }
-        $(#[inline(always)] fn $vvm<E: de::Error>(self $(, $vva: $vvt)?) -> Result<Self::Value, E> { self.0.$vvm($($vva)?) })*
-        $(#[inline(always)] fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { self.0.$wm(CanonicalWrap(x, self.1)) })*
-      }
-      impl<'de, 'a, A: SeqAccess<'de>> SeqAccess<'de> for CanonicalWrap<'de, 'a, A> {
-        type Error = A::Error;
-        #[inline(always)] fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, s: T) -> Result<Option<T::Value>, Self::Error> { self.0.next_element_seed(CanonicalWrap(s, self.1)) }
-        #[inline(always)] fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
-      }
-      impl<'de, 'a, A: MapAccess<'de>> MapAccess<'de> for CanonicalWrap<'de, 'a, A> {
-        type Error = A::Error;
-        #[inline(always)] fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, s: K) -> Result<Option<K::Value>, Self::Error> { self.0.next_key_seed(CanonicalWrap(s, self.1)) }
-        #[inline(always)] fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, Self::Error> { self.0.next_value_seed(CanonicalWrap(s, self.1)) }
-        #[inline(always)] fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, k: K, v: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> { self.0.next_entry_seed(CanonicalWrap(k, self.1), CanonicalWrap(v, self.1)) }
-        #[inline(always)] fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
-      }
-      impl<'de, 'a, A: EnumAccess<'de>> EnumAccess<'de> for CanonicalWrap<'de, 'a, A> {
-        type Error = A::Error;
-        type Variant = CanonicalWrap<'de, 'a, A::Variant>;
-        #[inline(always)] fn variant_seed<V: DeserializeSeed<'de>>(self, s: V) -> Result<(V::Value, Self::Variant), Self::Error> { let (v, r) = self.0.variant_seed(CanonicalWrap(s, self.1))?; Ok((v, CanonicalWrap(r, self.1))) }
-      }
-      impl<'de, 'a, A: VariantAccess<'de>> VariantAccess<'de> for CanonicalWrap<'de, 'a, A> {
-        type Error = A::Error;
-        #[inline(always)] fn unit_variant(self) -> Result<(), Self::Error> { self.0.unit_variant() }
-        #[inline(always)] fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, s: T) -> Result<T::Value, Self::Error> { self.0.newtype_variant_seed(CanonicalWrap(s, self.1)) }
-        #[inline(always)] fn tuple_variant<V: Visitor<'de>>(self, l: usize, v: V) -> Result<V::Value, Self::Error> { self.0.tuple_variant(l, CanonicalWrap(v, self.1)) }
-        #[inline(always)] fn struct_variant<V: Visitor<'de>>(self, f: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> { self.0.struct_variant(f, CanonicalWrap(v, self.1)) }
-      }
-      impl<'de, 'a, T: DeserializeSeed<'de>> DeserializeSeed<'de> for CanonicalWrap<'de, 'a, T> {
-        type Value = T::Value;
-        #[inline(always)] fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { self.0.deserialize(CanonicalWrap(d, self.1)) }
-      }
-    };
-  }
-  impl_canonical_wrap!(
-    dl: deserialize_bool(), deserialize_i8(), deserialize_u8(), deserialize_i128(), deserialize_u128(), deserialize_f32(), deserialize_f64(), deserialize_unit(), deserialize_unit_struct(n: &'static str), deserialize_identifier();
-    dlv: deserialize_i16(), deserialize_i32(), deserialize_i64(), deserialize_u16(), deserialize_u32(), deserialize_u64(), deserialize_char(), deserialize_bytes(), deserialize_byte_buf();
+  impl_serde_wrap!(
+    impl<'de, 'a> CanonicalWrap<'de, 'a>;
+    depth(s) => s.1.depth;
+    dl: deserialize_bool(), deserialize_i8(), deserialize_u8(), deserialize_i128(), deserialize_u128(),
+      deserialize_f32(), deserialize_f64(), deserialize_unit(), deserialize_unit_struct(n: &'static str),
+      deserialize_identifier();
+    dlv: deserialize_i16(), deserialize_i32(), deserialize_i64(), deserialize_u16(), deserialize_u32(),
+      deserialize_u64(), deserialize_char(), deserialize_bytes(), deserialize_byte_buf();
     dls: deserialize_str(), deserialize_string();
-    dn: deserialize_any(), deserialize_option(), deserialize_tuple(l: usize), deserialize_tuple_struct(n: &'static str, l: usize), deserialize_struct(n: &'static str, f: &'static [&'static str]), deserialize_ignored_any();
+    dn: deserialize_any(), deserialize_option(), deserialize_tuple(l: usize),
+      deserialize_tuple_struct(n: &'static str, l: usize),
+      deserialize_struct(n: &'static str, f: &'static [&'static str]), deserialize_ignored_any();
     dnv: deserialize_seq(), deserialize_map(), deserialize_enum(n: &'static str, v: &'static [&'static str]);
-    vv: visit_bool(v: bool), visit_i8(v: i8), visit_i16(v: i16), visit_i32(v: i32), visit_i64(v: i64), visit_i128(v: i128), visit_u8(v: u8), visit_u16(v: u16), visit_u32(v: u32),
-      visit_u64(v: u64), visit_u128(v: u128), visit_f32(v: f32), visit_f64(v: f64), visit_char(v: char), visit_str(v: &str), visit_borrowed_str(v: &'de str), visit_string(v: String),
-      visit_bytes(v: &[u8]), visit_borrowed_bytes(v: &'de [u8]), visit_byte_buf(v: Vec<u8>), visit_none(), visit_unit();
-    vw: visit_some<Deserializer>, visit_newtype_struct<Deserializer>, visit_seq<SeqAccess>, visit_map<MapAccess>, visit_enum<EnumAccess>
+    extra: {
+      #[inline(always)]
+      fn deserialize_newtype_struct<V: Visitor<'de>>(self, n: &'static str, v: V) -> Result<V::Value, Self::Error> {
+        let _g = self.1.depth.enter::<Self::Error>()?;
+        if n == "Blake3Hash" {
+          let head = self.1.take_n::<Self::Error>(32)?;
+          return v.visit_borrowed_bytes(head);
+        }
+        self.0.deserialize_newtype_struct(n, CanonicalWrap(v, self.1))
+      }
+    }
   );
   pub(crate) fn decode_postcard_canonical_seed_prefix<'a, T, S>(
     seed: S, bytes: &'a [u8], max_depth: usize, bytes_kind: &'static str, label: &str, err: &ErrorSlot,

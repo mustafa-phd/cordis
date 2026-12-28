@@ -68,20 +68,16 @@ fn de_fixed_bytes<'de, const N: usize, T, D: serde::Deserializer<'de>>(d: D, lab
 }
 #[derive(Clone, Copy)]
 pub(crate) struct MlDsa65PublicKeySeed<'a>(pub(crate) Option<&'a ErrorSlot>);
-impl<'de> de::DeserializeSeed<'de> for MlDsa65PublicKeySeed<'_> {
-  type Value = MlDsa65PublicKey;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<MlDsa65PublicKey, D::Error> {
-    de_fixed_bytes::<ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, D>(d, "ML-DSA-65 public key", MlDsa65PublicKey::try_from_slice, self.0)
-  }
-}
+impl_seq_seed!(
+  MlDsa65PublicKeySeed<'_> => MlDsa65PublicKey,
+  de: |s, d| de_fixed_bytes::<ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, D>(d, "ML-DSA-65 public key", MlDsa65PublicKey::try_from_slice, s.0)
+);
 #[derive(Clone, Copy)]
 pub(crate) struct MlDsa65SignatureSeed<'a>(pub(crate) Option<&'a ErrorSlot>);
-impl<'de> de::DeserializeSeed<'de> for MlDsa65SignatureSeed<'_> {
-  type Value = MlDsa65Signature;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<MlDsa65Signature, D::Error> {
-    de_fixed_bytes::<ML_DSA_65_SIGNATURE_LEN, MlDsa65Signature, D>(d, "ML-DSA-65 signature", MlDsa65Signature::try_from_slice, self.0)
-  }
-}
+impl_seq_seed!(
+  MlDsa65SignatureSeed<'_> => MlDsa65Signature,
+  de: |s, d| de_fixed_bytes::<ML_DSA_65_SIGNATURE_LEN, MlDsa65Signature, D>(d, "ML-DSA-65 signature", MlDsa65Signature::try_from_slice, s.0)
+);
 macro_rules! impl_pqc_serde {
   ($ty:ty, $len:expr, $label:literal, $slice:ident) => {
     impl Serialize for $ty {
@@ -256,7 +252,15 @@ macro_rules! impl_pqc_keypair {
   };
 }
 impl_pqc_arc_bytes!(MlDsa65Signature, ML_DSA_65_SIGNATURE_LEN, "ML-DSA-65 signature");
-impl_pqc_public_key!(MlDsa65PublicKey, MlDsa65PublicKeyInner, ml_dsa_65::PublicKey, ML_DSA_65_PUBLIC_KEY_LEN, "ML-DSA-65 public key", verify_cache: OnceLock<Box<ExpandedVerifyKey>>, |_k| OnceLock::new());
+impl_pqc_public_key!(
+  MlDsa65PublicKey,
+  MlDsa65PublicKeyInner,
+  ml_dsa_65::PublicKey,
+  ML_DSA_65_PUBLIC_KEY_LEN,
+  "ML-DSA-65 public key",
+  verify_cache: OnceLock<Box<ExpandedVerifyKey>>,
+  |_k| OnceLock::new()
+);
 impl MlDsa65PublicKey {
   #[must_use]
   pub fn verify(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> bool {

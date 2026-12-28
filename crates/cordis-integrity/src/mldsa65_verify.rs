@@ -38,7 +38,15 @@ const KECCAKF_RC: [u64; 24] = [
   0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800A, 0x8000_0000_8000_000A, 0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
 ];
 macro_rules! keccak_lc_row {
-  ($src:ident, $dst:ident, $d:ident, $base:expr, ($i0:expr, $r0:expr, $d0:expr), ($i1:expr, $r1:expr, $d1:expr), ($i2:expr, $r2:expr, $d2:expr), ($i3:expr, $r3:expr, $d3:expr), ($i4:expr, $r4:expr, $d4:expr) => |$b0:ident, $b1:ident, $b2:ident, $b3:ident, $b4:ident| [$e0:expr, $e1:expr, $e2:expr, $e3:expr, $e4:expr]) => {{
+  (
+    $src:ident, $dst:ident, $d:ident, $base:expr,
+    ($i0:expr, $r0:expr, $d0:expr),
+    ($i1:expr, $r1:expr, $d1:expr),
+    ($i2:expr, $r2:expr, $d2:expr),
+    ($i3:expr, $r3:expr, $d3:expr),
+    ($i4:expr, $r4:expr, $d4:expr)
+    => |$b0:ident, $b1:ident, $b2:ident, $b3:ident, $b4:ident| [$e0:expr, $e1:expr, $e2:expr, $e3:expr, $e4:expr]
+  ) => {{
     let ($b0, $b1, $b2, $b3, $b4) = (
       ($src[$i0] ^ $d[$d0]).rotate_left($r0),
       ($src[$i1] ^ $d[$d1]).rotate_left($r1),
@@ -53,11 +61,26 @@ macro_rules! keccak_lc_row {
 fn keccak_round_lc(src: &[u64; 25], dst: &mut [u64; 25], rc: u64) {
   let c = core::array::from_fn::<u64, 5, _>(|x| src[x] ^ src[x + 5] ^ src[x + 10] ^ src[x + 15] ^ src[x + 20]);
   let d = [c[4] ^ c[1].rotate_left(1), c[0] ^ c[2].rotate_left(1), c[1] ^ c[3].rotate_left(1), c[2] ^ c[4].rotate_left(1), c[3] ^ c[0].rotate_left(1)];
-  keccak_lc_row!(src, dst, d, 0, (0, 0, 0), (6, 44, 1), (12, 43, 2), (18, 21, 3), (24, 14, 4) => |b0, b1, b2, b3, b4| [b0 ^ (b1 | b2) ^ rc, b1 ^ ((!b2) | b3), b2 ^ (b3 & b4), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]);
-  keccak_lc_row!(src, dst, d, 5, (3, 28, 3), (9, 20, 4), (10, 3, 0), (16, 45, 1), (22, 61, 2) => |b0, b1, b2, b3, b4| [b0 ^ (b1 | b2), b1 ^ (b2 & b3), b2 ^ (b3 | (!b4)), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]);
-  keccak_lc_row!(src, dst, d, 10, (1, 1, 1), (7, 6, 2), (13, 25, 3), (19, 8, 4), (20, 18, 0) => |b0, b1, b2, b3, b4| [b0 ^ (b1 | b2), b1 ^ (b2 & b3), b2 ^ ((!b3) & b4), b3 ^ (!(b4 | b0)), b4 ^ (b0 & b1)]);
-  keccak_lc_row!(src, dst, d, 15, (4, 27, 4), (5, 36, 0), (11, 10, 1), (17, 15, 2), (23, 56, 3) => |b0, b1, b2, b3, b4| [b0 ^ (b1 & b2), b1 ^ (b2 | b3), b2 ^ ((!b3) | b4), !(b3 ^ (b4 & b0)), b4 ^ (b0 | b1)]);
-  keccak_lc_row!(src, dst, d, 20, (2, 62, 2), (8, 55, 3), (14, 39, 4), (15, 41, 0), (21, 2, 1) => |b0, b1, b2, b3, b4| [b0 ^ ((!b1) & b2), b1 ^ (!(b2 | b3)), b2 ^ (b3 & b4), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]);
+  keccak_lc_row!(
+    src, dst, d, 0, (0, 0, 0), (6, 44, 1), (12, 43, 2), (18, 21, 3), (24, 14, 4)
+    => |b0, b1, b2, b3, b4| [b0 ^ (b1 | b2) ^ rc, b1 ^ ((!b2) | b3), b2 ^ (b3 & b4), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]
+  );
+  keccak_lc_row!(
+    src, dst, d, 5, (3, 28, 3), (9, 20, 4), (10, 3, 0), (16, 45, 1), (22, 61, 2)
+    => |b0, b1, b2, b3, b4| [b0 ^ (b1 | b2), b1 ^ (b2 & b3), b2 ^ (b3 | (!b4)), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]
+  );
+  keccak_lc_row!(
+    src, dst, d, 10, (1, 1, 1), (7, 6, 2), (13, 25, 3), (19, 8, 4), (20, 18, 0)
+    => |b0, b1, b2, b3, b4| [b0 ^ (b1 | b2), b1 ^ (b2 & b3), b2 ^ ((!b3) & b4), b3 ^ (!(b4 | b0)), b4 ^ (b0 & b1)]
+  );
+  keccak_lc_row!(
+    src, dst, d, 15, (4, 27, 4), (5, 36, 0), (11, 10, 1), (17, 15, 2), (23, 56, 3)
+    => |b0, b1, b2, b3, b4| [b0 ^ (b1 & b2), b1 ^ (b2 | b3), b2 ^ ((!b3) | b4), !(b3 ^ (b4 & b0)), b4 ^ (b0 | b1)]
+  );
+  keccak_lc_row!(
+    src, dst, d, 20, (2, 62, 2), (8, 55, 3), (14, 39, 4), (15, 41, 0), (21, 2, 1)
+    => |b0, b1, b2, b3, b4| [b0 ^ ((!b1) & b2), b1 ^ (!(b2 | b3)), b2 ^ (b3 & b4), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]
+  );
 }
 #[inline(never)]
 fn keccak_f1600(st: &mut [u64; 25]) {

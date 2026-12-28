@@ -522,106 +522,68 @@ impl TrustStore {
 }
 #[derive(Clone, Copy)]
 struct SignerNameEntrySeed<'a>(Option<&'a ErrorSlot>);
-impl<'de> de::Visitor<'de> for SignerNameEntrySeed<'_> {
-  type Value = (Blake3Hash, String);
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("trust store signer name entry")
-  }
-  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-    let id: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+impl_seq_seed!(
+  SignerNameEntrySeed<'_> => (Blake3Hash, String),
+  expecting: "trust store signer name entry",
+  de: |s, d| d.deserialize_tuple(2, s),
+  visit_seq: |s, seq| {
+    let id: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
     let name = seq
-      .next_element_seed(BoundedStrSeed { max: MAX_C2SP_SIGNER_NAME_BYTES, kind: "C2SP signer name bytes", empty_err: Some("C2SP signer name cannot be empty"), err: self.0 })?
-      .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-    slot_check(self.0, validate_c2sp_signer_name(&name))?;
+      .next_element_seed(BoundedStrSeed { max: MAX_C2SP_SIGNER_NAME_BYTES, kind: "C2SP signer name bytes", empty_err: Some("C2SP signer name cannot be empty"), err: s.0 })?
+      .ok_or_else(|| de::Error::invalid_length(1, &s))?;
+    slot_check(s.0, validate_c2sp_signer_name(&name))?;
     Ok((id, name))
   }
-}
-impl<'de> de::DeserializeSeed<'de> for SignerNameEntrySeed<'_> {
-  type Value = (Blake3Hash, String);
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-    d.deserialize_tuple(2, self)
-  }
-}
+);
 #[derive(Clone, Copy)]
 struct TrustStoreSeed<'a>(Option<&'a ErrorSlot>);
-impl<'de> de::Visitor<'de> for TrustStoreSeed<'_> {
-  type Value = TrustStore;
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("trust store")
-  }
-  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<TrustStore, A::Error> {
+impl_seq_seed!(
+  TrustStoreSeed<'_> => TrustStore,
+  expecting: "trust store",
+  de: |s, d| d.deserialize_tuple(6, s),
+  visit_seq: |s, seq| {
     let keys = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.0, elem: MlDsa65PublicKeySeed(self.0) })?
-      .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: s.0, elem: MlDsa65PublicKeySeed(s.0) })?
+      .ok_or_else(|| de::Error::invalid_length(0, &s))?;
     let revoked = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: self.0, elem: core::marker::PhantomData::<Blake3Hash> })?
-      .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: s.0, elem: core::marker::PhantomData::<Blake3Hash> })?
+      .ok_or_else(|| de::Error::invalid_length(1, &s))?;
     let windows = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.0, elem: core::marker::PhantomData::<ValidityWindow> })?
-      .ok_or_else(|| de::Error::invalid_length(2, &self))?;
-    let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: s.0, elem: core::marker::PhantomData::<ValidityWindow> })?
+      .ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
     let roles = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store key roles", err: self.0, elem: core::marker::PhantomData::<u8> })?
-      .ok_or_else(|| de::Error::invalid_length(4, &self))?;
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store key roles", err: s.0, elem: core::marker::PhantomData::<u8> })?
+      .ok_or_else(|| de::Error::invalid_length(4, &s))?;
     let signer_names = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store signer names", err: self.0, elem: SignerNameEntrySeed(self.0) })?
-      .ok_or_else(|| de::Error::invalid_length(5, &self))?;
-    slot_check(self.0, TrustStore::from_wire(keys, revoked, windows, version, roles, signer_names))
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store signer names", err: s.0, elem: SignerNameEntrySeed(s.0) })?
+      .ok_or_else(|| de::Error::invalid_length(5, &s))?;
+    slot_check(s.0, TrustStore::from_wire(keys, revoked, windows, version, roles, signer_names))
   }
-}
-impl<'de> de::DeserializeSeed<'de> for TrustStoreSeed<'_> {
-  type Value = TrustStore;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<TrustStore, D::Error> {
-    d.deserialize_tuple(6, self)
-  }
-}
+);
 struct TrustStoreUpdateSeed<'a>(&'a ErrorSlot);
-impl<'de> de::Visitor<'de> for TrustStoreUpdateSeed<'_> {
-  type Value = TrustStoreUpdate;
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("trust store update")
-  }
-  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<TrustStoreUpdate, A::Error> {
-    let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
-    let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-    let store = seq.next_element_seed(TrustStoreSeed(Some(self.0)))?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+impl_seq_seed!(
+  TrustStoreUpdateSeed<'_> => TrustStoreUpdate,
+  expecting: "trust store update",
+  de: |s, d| d.deserialize_struct("TrustStoreUpdate", &["version", "expires_at", "store"], s),
+  visit_seq: |s, seq| {
+    let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
+    let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
+    let store = seq.next_element_seed(TrustStoreSeed(Some(s.0)))?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
     Ok(TrustStoreUpdate { version, expires_at, store })
   }
-}
-impl<'de> de::DeserializeSeed<'de> for TrustStoreUpdateSeed<'_> {
-  type Value = TrustStoreUpdate;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<TrustStoreUpdate, D::Error> {
-    d.deserialize_struct("TrustStoreUpdate", &["version", "expires_at", "store"], self)
-  }
-}
-struct ActiveEntriesSeq<'a, T>(&'a Blake3Map<Option<TrustStoreEntry>>, usize, fn(&'a TrustStoreEntry) -> T);
-impl<'a, T: Serialize> Serialize for ActiveEntriesSeq<'a, T> {
+);
+struct IterSeq<F>(usize, F);
+impl<F, I> Serialize for IterSeq<F>
+where
+  F: Fn() -> I,
+  I: Iterator,
+  I::Item: Serialize,
+{
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    let mut seq = s.serialize_seq(Some(self.1))?;
-    for entry in self.0.values().flatten() {
-      seq.serialize_element(&(self.2)(entry))?;
-    }
-    seq.end()
-  }
-}
-struct RevokedSeq<'a>(&'a Blake3Map<Option<TrustStoreEntry>>, usize);
-impl Serialize for RevokedSeq<'_> {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    let mut seq = s.serialize_seq(Some(self.1))?;
-    for (id, slot) in self.0 {
-      if slot.is_none() {
-        seq.serialize_element(id)?;
-      }
-    }
-    seq.end()
-  }
-}
-struct SignerNamesSeq<'a>(&'a Blake3Map<String>);
-impl Serialize for SignerNamesSeq<'_> {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    let mut seq = s.serialize_seq(Some(self.0.len()))?;
-    for (id, name) in self.0 {
-      seq.serialize_element(&(id, name.as_str()))?;
+    let mut seq = s.serialize_seq(Some(self.0))?;
+    for item in (self.1)() {
+      seq.serialize_element(&item)?;
     }
     seq.end()
   }
@@ -630,12 +592,12 @@ impl Serialize for TrustStore {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     self.check_limits().map_err(serde::ser::Error::custom)?;
     (
-      ActiveEntriesSeq(&self.entries, self.active_len, |e| &e.key),
-      RevokedSeq(&self.entries, self.revoked_len),
-      ActiveEntriesSeq(&self.entries, self.active_len, TrustStoreEntry::window),
+      IterSeq(self.active_len, || self.entries.values().flatten().map(|e| &e.key)),
+      IterSeq(self.revoked_len, || self.entries.iter().filter_map(|(id, slot)| slot.is_none().then_some(id))),
+      IterSeq(self.active_len, || self.entries.values().flatten().map(TrustStoreEntry::window)),
       self.version,
-      ActiveEntriesSeq(&self.entries, self.active_len, |e| e.roles().bits()),
-      SignerNamesSeq(&self.signer_names),
+      IterSeq(self.active_len, || self.entries.values().flatten().map(|e| e.roles().bits())),
+      IterSeq(self.signer_names.len(), || self.signer_names.iter().map(|(id, name)| (id, name.as_str()))),
     )
       .serialize(s)
   }
