@@ -43,10 +43,22 @@ pub const fn first_mask_offset(mask: u64) -> usize {
 const fn swar_html_mask<const ATTR: bool>(w: u64) -> u64 {
   if ATTR { swar_attr_mask(w) } else { swar_text_mask(w) }
 }
+const TEXT_ESC_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  t[b'&' as usize] = 1;
+  t[b'<' as usize] = 1;
+  t[b'>' as usize] = 1;
+  t
+};
+const ATTR_ESC_LUT: [u8; 256] = {
+  let mut t = TEXT_ESC_LUT;
+  t[b'"' as usize] = 1;
+  t[b'\'' as usize] = 1;
+  t
+};
 #[inline(always)]
 const fn is_esc_byte<const ATTR: bool>(c: u8) -> bool {
-  let v = ESC_LUT[c as usize];
-  v != 0 && (ATTR || v <= 3)
+  (if ATTR { ATTR_ESC_LUT } else { TEXT_ESC_LUT })[c as usize] != 0
 }
 #[inline(always)]
 fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
@@ -66,13 +78,6 @@ fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
     }
   }
 }
-const ESC_LUT: [u8; 256] = {
-  let (mut t, b, mut i) = ([0u8; 256], *b"&<>\"'", 0);
-  while i < 5 {
-    (t[b[i] as usize], i) = (i as u8 + 1, i + 1);
-  }
-  t
-};
 #[inline(always)]
 fn find_html_swar<const ATTR: bool>(b: &[u8]) -> Option<usize> {
   let (chunks, rem) = b.as_chunks::<8>();
@@ -106,7 +111,9 @@ fn write_escaped_html_tail<const ATTR: bool>(s: &str, mut last: usize, base: usi
       last = base + j + 1;
     }
   }
-  o.push_str(&s[last..]);
+  if last < b.len() {
+    o.push_str(&s[last..]);
+  }
 }
 #[inline(never)]
 fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) {
@@ -132,7 +139,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
     }
     base += 8;
   }
-  if rem.iter().any(|&c| is_esc_byte::<ATTR>(c)) {
+  if !rem.is_empty() {
     write_escaped_html_tail::<ATTR>(s, last, base, o);
   } else if last < b.len() {
     o.push_str(&s[last..]);
@@ -176,9 +183,9 @@ pub(crate) fn write_escaped_attr_preserving_entities(s: &str, o: &mut String) {
   o.push_str(&s[last..]);
 }
 #[inline(always)]
-fn simd_acc_16<const ATTR: bool>(slice: &[u8], acc: &mut [u8; 16]) {
+fn simd_acc_16<const ATTR: bool>(chunk: &[u8; 16], acc: &mut [u8; 16]) {
   for i in 0..16 {
-    let c = slice[i];
+    let c = chunk[i];
     acc[i] |= if ATTR { u8::from(((c & 0xFE) == 0x26) | ((c & 0xFD) == 0x3C) | (c == b'"')) } else { u8::from(((c & 0xFD) == 0x3C) | (c == b'&')) };
   }
 }
@@ -189,8 +196,10 @@ fn find_html_escape_simd<const ATTR: bool>(b: &[u8]) -> Option<usize> {
   for chunk in chunks {
     simd_acc_16::<ATTR>(chunk, &mut acc);
   }
-  if !rem.is_empty() {
-    simd_acc_16::<ATTR>(&b[b.len() - 16..], &mut acc);
+  if !rem.is_empty()
+    && let Ok(tail) = <&[u8; 16]>::try_from(&b[b.len() - 16..])
+  {
+    simd_acc_16::<ATTR>(tail, &mut acc);
   }
   (acc != [0u8; 16]).then(|| find_html_swar::<ATTR>(b)).flatten()
 }

@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, future::Future, hash::Hash, prelude::v1::*, sync::Arc};
 pub const MAX_HEAD_COLLECT_DEPTH: usize = 64;
 pub const DEFAULT_MAX_HEAD_ELEMENTS: usize = 256;
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum HeadKey {
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum HeadKey {
   Title,
   Charset,
   Canonical,
@@ -24,9 +24,6 @@ enum HeadKey {
 }
 fn cow_lower(c: Cow<'static, str>) -> Cow<'static, str> {
   if c.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(c.to_ascii_lowercase()) } else { c }
-}
-fn find_attr<'a>(attrs: &'a Attrs, target: &str) -> Option<&'a Cow<'static, str>> {
-  attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(target)).map(|(_, v)| v)
 }
 fn head_key(node: &Html) -> Option<HeadKey> {
   let Html::Element(tag, attrs, _) = node else { return None };
@@ -46,13 +43,21 @@ fn head_key(node: &Html) -> Option<HeadKey> {
       name.map(|n| HeadKey::MetaName(cow_lower(n.clone()))).or_else(|| prop.map(|p| HeadKey::MetaProp(cow_lower(p.clone())))).or_else(|| he.map(|h| HeadKey::MetaHttpEquiv(cow_lower(h.clone()))))
     }
     4 if tag.eq_ignore_ascii_case("link") => {
-      let rel = find_attr(attrs, "rel")?;
-      let href = || find_attr(attrs, "href").cloned();
+      let (mut rel, mut href, mut as_val) = (None, None, None);
+      for (k, v) in attrs {
+        match k.len() {
+          2 if as_val.is_none() && k.eq_ignore_ascii_case("as") => as_val = Some(v),
+          3 if rel.is_none() && k.eq_ignore_ascii_case("rel") => rel = Some(v),
+          4 if href.is_none() && k.eq_ignore_ascii_case("href") => href = Some(v),
+          _ => {}
+        }
+      }
+      let rel = rel?;
       match rel.len() {
-        7 if rel.eq_ignore_ascii_case("preload") => Some(HeadKey::Preload(Box::new((find_attr(attrs, "as").map(|a| cow_lower(a.clone())), href()?)))),
+        7 if rel.eq_ignore_ascii_case("preload") => Some(HeadKey::Preload(Box::new((as_val.map(|a| cow_lower(a.clone())), href?.clone())))),
         9 if rel.eq_ignore_ascii_case("canonical") => Some(HeadKey::Canonical),
-        10 if rel.eq_ignore_ascii_case("stylesheet") => Some(HeadKey::Stylesheet(href()?)),
-        13 if rel.eq_ignore_ascii_case("modulepreload") => Some(HeadKey::ModulePreload(href()?)),
+        10 if rel.eq_ignore_ascii_case("stylesheet") => Some(HeadKey::Stylesheet(href?.clone())),
+        13 if rel.eq_ignore_ascii_case("modulepreload") => Some(HeadKey::ModulePreload(href?.clone())),
         _ => None,
       }
     }
@@ -66,13 +71,31 @@ fn set_insert<K: Eq + Hash>(s: &mut InlineSet<K>, k: K) -> bool {
 }
 #[derive(Default)]
 pub(crate) struct HeadKeySet(InlineSet<HeadKey>);
+impl HeadKeySet {
+  pub(crate) fn to_vec(&self) -> Vec<HeadKey> {
+    let mut out = Vec::new();
+    if let Some(map) = self.0.as_deref() {
+      map.keys().for_each(|k| out.push(k.clone()));
+    }
+    out
+  }
+  pub(crate) fn from_vec(keys: Vec<HeadKey>) -> Self {
+    let mut set = Self::default();
+    for k in keys {
+      set_insert(&mut set.0, k);
+    }
+    set
+  }
+}
 #[derive(Default)]
 pub(crate) struct LinkHeaderSet(InlineSet<String>);
 impl LinkHeaderSet {
   pub(crate) fn collect(&mut self, nodes: Option<&[Html]>, scripts: &[String], modules: &[String], mut on_header: impl FnMut(String)) {
     let mut push = |hdr: String| {
-      if set_insert(&mut self.0, hdr.clone()) {
-        on_header(hdr)
+      let map = self.0.get_or_insert_with(Default::default);
+      if map.get(hdr.as_str()).is_none() {
+        map.insert_if_absent(hdr.clone(), ());
+        on_header(hdr);
       }
     };
     if let Some(nodes) = nodes {
@@ -81,8 +104,18 @@ impl LinkHeaderSet {
         match node {
           Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.iter().rev().map(|c| (depth + 1, c))),
           Html::Element(tag, attrs, _) if tag.eq_ignore_ascii_case("link") => {
-            if let (Some(href), Some(rel)) = (find_attr(attrs, "href"), find_attr(attrs, "rel"))
-              && let Some(hdr) = format_link_header(href, rel, find_attr(attrs, "as").map(Cow::as_ref), find_attr(attrs, "crossorigin").map(Cow::as_ref))
+            let (mut href, mut rel, mut as_val, mut co) = (None, None, None, None);
+            for (k, v) in attrs {
+              match k.len() {
+                2 if as_val.is_none() && k.eq_ignore_ascii_case("as") => as_val = Some(v.as_ref()),
+                3 if rel.is_none() && k.eq_ignore_ascii_case("rel") => rel = Some(v.as_ref()),
+                4 if href.is_none() && k.eq_ignore_ascii_case("href") => href = Some(v.as_ref()),
+                11 if co.is_none() && k.eq_ignore_ascii_case("crossorigin") => co = Some(v.as_ref()),
+                _ => {}
+              }
+            }
+            if let (Some(href), Some(rel)) = (href, rel)
+              && let Some(hdr) = format_link_header(href, rel, as_val, co)
             {
               push(hdr);
             }

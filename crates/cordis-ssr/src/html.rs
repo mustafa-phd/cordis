@@ -38,6 +38,7 @@ pub enum Html {
   Head(Vec<Html>),
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Blocking(Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
+  Postponed(Cow<'static, str>, Box<Html>, Option<Box<Html>>),
   Island(Box<Island>),
   HtmlAttrs(Attrs),
   BodyAttrs(Attrs),
@@ -52,7 +53,7 @@ impl Html {
       match &mut node {
         Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) => stack.extend(std::mem::take(v)),
         Html::Island(i) => stack.extend([std::mem::replace(&mut i.child, Html::Empty)].into_iter().chain(i.fallback.take())),
-        Html::Suspense(fb, efb, _) => stack.extend([std::mem::replace(fb.as_mut(), Html::Empty)].into_iter().chain(efb.take().map(|b| *b))),
+        Html::Suspense(fb, efb, _) | Html::Postponed(_, fb, efb) => stack.extend([std::mem::replace(fb.as_mut(), Html::Empty)].into_iter().chain(efb.take().map(|b| *b))),
         Html::Blocking(efb, _) => stack.extend(efb.take().map(|b| *b)),
         _ => {}
       }
@@ -65,7 +66,7 @@ impl Drop for Html {
     match self {
       Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if !v.is_empty() => self.drop_iterative(),
       Html::Island(i) if !matches!(i.child, Html::Empty) || i.fallback.is_some() => self.drop_iterative(),
-      Html::Suspense(fb, efb, _) if !matches!(**fb, Html::Empty) || efb.is_some() => self.drop_iterative(),
+      Html::Suspense(fb, efb, _) | Html::Postponed(_, fb, efb) if !matches!(**fb, Html::Empty) || efb.is_some() => self.drop_iterative(),
       Html::Blocking(Some(_), _) => self.drop_iterative(),
       _ => {}
     }
@@ -156,6 +157,12 @@ pub fn try_blocking<E: Into<SsrError>>(c: impl Future<Output = Result<Html, E>> 
 }
 pub fn try_blocking_with_fallback<E: Into<SsrError>>(error_fallback: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
   Html::Blocking(error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
+}
+pub fn postpone(key: impl Into<Cow<'static, str>>, loading: impl Into<Html>) -> Html {
+  postpone_with_fallback(key, loading, None)
+}
+pub fn postpone_with_fallback(key: impl Into<Cow<'static, str>>, loading: impl Into<Html>, error_fallback: Option<Html>) -> Html {
+  Html::Postponed(key.into(), Box::new(loading.into()), error_fallback.map(Box::new))
 }
 impl Html {
   #[inline]

@@ -90,7 +90,8 @@ struct CssTokenMatcher {
   wait: u8,
 }
 impl CssTokenMatcher {
-  const KWS: [&'static [u8]; 11] = [b"url", b"image-set", b"expression", b"-webkit-image-set", b"data", b"vbscript", b"behavior", b"javascript", b"-moz-binding", b"import", b"charset"];
+  const KWS: [&'static [u8]; 14] =
+    [b"url", b"image-set", b"expression", b"-webkit-image-set", b"src", b"cross-fade", b"-webkit-cross-fade", b"data", b"vbscript", b"behavior", b"javascript", b"-moz-binding", b"import", b"charset"];
   fn feed(&mut self, c: u8) -> bool {
     if c == b'@' {
       (self.at, self.kw, self.pos, self.wait) = (true, 0, 0, 0);
@@ -102,41 +103,49 @@ impl CssTokenMatcher {
         (0, _) => {
           self.kw = match c {
             b'u' => 1,
-            b'i' if self.at => 13,
+            b'i' if self.at => 16,
             b'i' => 2,
             b'e' => 3,
-            b'd' => 5,
-            b'v' => 6,
-            b'b' => 7,
-            b'j' => 8,
-            b'c' if self.at => 11,
-            b'-' => 12,
+            b's' => 5,
+            b'c' if self.at => 17,
+            b'c' => 6,
+            b'd' => 8,
+            b'v' => 9,
+            b'b' => 10,
+            b'j' => 11,
+            b'-' => 15,
             _ => u8::MAX,
           };
           self.pos = u8::from(self.kw != u8::MAX);
         }
-        (12, _) => match c {
-          b'm' => (self.kw, self.pos) = (9, 2),
+        (15, _) => match c {
+          b'm' => (self.kw, self.pos) = (12, 2),
           b'w' => (self.kw, self.pos) = (4, 2),
           _ => (self.kw, self.pos) = (u8::MAX, 0),
         },
-        (13, 1) => {
+        (16, 1) => {
           if c == b'm' {
             self.pos = 2;
           } else {
             (self.kw, self.pos) = (u8::MAX, 0);
           }
         }
-        (13, 2) => match c {
+        (16, 2) => match c {
           b'a' => (self.kw, self.pos) = (2, 3),
-          b'p' => (self.kw, self.pos) = (10, 3),
+          b'p' => (self.kw, self.pos) = (13, 3),
           _ => (self.kw, self.pos) = (u8::MAX, 0),
         },
-        (k @ 1..=11, p) => {
+        (17, 1) => match c {
+          b'h' => (self.kw, self.pos) = (14, 2),
+          b'r' => (self.kw, self.pos) = (6, 2),
+          _ => (self.kw, self.pos) = (u8::MAX, 0),
+        },
+        (4, 8) if c == b'c' => (self.kw, self.pos) = (7, 9),
+        (k @ 1..=14, p) => {
           let w = Self::KWS[(k - 1) as usize];
           if w.get(p as usize) == Some(&c) {
             self.pos = p + 1;
-            return k >= 9 && (self.pos as usize) == w.len();
+            return k >= 12 && (self.pos as usize) == w.len();
           }
           (self.kw, self.pos) = (u8::MAX, 0);
         }
@@ -153,7 +162,8 @@ impl CssTokenMatcher {
       }
       return hit;
     }
-    let exp = if (1..=8).contains(&kw) && (pos as usize) == Self::KWS[(kw - 1) as usize].len() { if kw <= 4 { b'(' } else { b':' } } else { 0 };
+    let matched = (1..=11).contains(&kw) && ((pos as usize) == Self::KWS[(kw - 1) as usize].len() || (kw == 2 && pos == 5));
+    let exp = if matched { if kw <= 7 { b'(' } else { b':' } } else { 0 };
     if exp != 0 && c.is_ascii_whitespace() {
       self.wait = exp;
     }
@@ -161,9 +171,10 @@ impl CssTokenMatcher {
   }
 }
 /// Returns `true` if `css` passes strict CSS validation, rejecting exfiltration/script-execution
-/// primitives (`url(`, `image-set(`, `-webkit-image-set(`, `expression(`, `@import`, `@charset`,
-/// `-moz-binding`, `behavior:`, `javascript:`, `vbscript:`, `data:`), NUL bytes, unclosed comments,
-/// and unclosed or multiline strings (including via CSS backslash escapes or comment splitting).
+/// primitives (`url(`, `src(`, `image(`, `image-set(`, `-webkit-image-set(`, `cross-fade(`,
+/// `expression(`, `@import`, `@charset`, `-moz-binding`, `behavior:`, `javascript:`, `vbscript:`,
+/// `data:`), NUL bytes, unclosed comments, and unclosed or multiline strings (including via CSS
+/// backslash escapes or comment splitting).
 pub fn is_safe_css(css: &str) -> bool {
   let b = css.as_bytes();
   let (mut spaced, mut stripped, mut stripped_len, mut quote, mut i) = (CssTokenMatcher::default(), [CssTokenMatcher::default(); 8], 0usize, 0u8, 0usize);

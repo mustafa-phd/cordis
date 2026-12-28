@@ -1,7 +1,8 @@
 use crate::{
   error::SsrError,
   escape::{escape_attr, escape_text, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content, write_escaped_text},
-  head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector, HeadKeySet, LinkHeaderSet},
+  fragment::decode_postcard,
+  head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector, HeadKey, HeadKeySet, LinkHeaderSet},
   html::{Attrs, ClientDirective, Html, Island, raw},
   http::{is_same_origin_path, is_valid_http_field_value},
   response::{
@@ -12,17 +13,23 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use cordis_integrity::InlineMap;
 use futures_util::{
   future::BoxFuture,
   stream::{FuturesUnordered, Stream, StreamExt},
 };
+use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
   collections::VecDeque,
   future::Future,
   pin::Pin,
   prelude::v1::*,
-  task::{Context, Poll},
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+  },
+  task::{Context, Poll, Wake, Waker},
   time::Duration,
 };
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
@@ -30,6 +37,7 @@ const SWAP_RUNTIME_BODY: &str = include_str!("swap_runtime.js");
 const ISLAND_RUNTIME_BODY: &str = include_str!("island_runtime.js");
 const REC_WALK_DEPTH: usize = 64;
 const MAX_BLOCKING_DEPTH: usize = 128;
+const IN_FLIGHT_SMALL_CAP: usize = 64;
 #[cfg(not(target_arch = "wasm32"))]
 type Deadline = Option<tokio::time::Instant>;
 #[cfg(target_arch = "wasm32")]
@@ -211,39 +219,99 @@ impl Future for PendingBoundary {
     Pin::new(&mut self.1).poll(cx).map(|res| (self.0, res))
   }
 }
-#[derive(Default)]
+struct ProbeWake {
+  woken: AtomicBool,
+  parent: Mutex<Option<Waker>>,
+}
+impl Wake for ProbeWake {
+  fn wake(self: Arc<Self>) {
+    self.wake_by_ref();
+  }
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.woken.store(true, Ordering::Release);
+    if let Some(w) = self.parent.lock().unwrap_or_else(|e| e.into_inner()).take() {
+      w.wake();
+    }
+  }
+}
 enum InFlight {
-  #[default]
-  Empty,
-  Single(PendingBoundary),
-  Many(FuturesUnordered<PendingBoundary>),
+  Small(Vec<PendingBoundary>, Option<Arc<ProbeWake>>),
+  Hybrid(PendingBoundary, Arc<ProbeWake>, FuturesUnordered<PendingBoundary>),
+  Large(FuturesUnordered<PendingBoundary>),
+}
+impl Default for InFlight {
+  fn default() -> Self {
+    Self::Small(Vec::new(), None)
+  }
 }
 impl InFlight {
   fn push(&mut self, item: PendingBoundary) {
     match self {
-      Self::Empty => *self = Self::Single(item),
-      Self::Many(f) => f.push(item),
-      Self::Single(_) => {
-        if let Self::Single(first) = std::mem::replace(self, Self::Empty) {
-          let f = FuturesUnordered::new();
-          f.push(first);
-          f.push(item);
-          *self = Self::Many(f);
-        }
-      }
+      Self::Small(items, _) if items.len() < IN_FLIGHT_SMALL_CAP => items.push(item),
+      Self::Small(items, _) => *self = Self::Large(items.drain(..).chain(std::iter::once(item)).collect()),
+      Self::Hybrid(_, _, f) | Self::Large(f) => f.push(item),
     }
   }
   fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<Html, SsrError>)>> {
-    match self {
-      Self::Empty => Poll::Ready(None),
-      Self::Single(item) => match Pin::new(item).poll(cx) {
-        Poll::Ready(res) => {
-          *self = Self::Empty;
-          Poll::Ready(Some(res))
+    loop {
+      match self {
+        Self::Small(items, probe_slot) => {
+          let len = items.len();
+          if len == 0 {
+            return Poll::Ready(None);
+          }
+          if len == 1 {
+            return match Pin::new(&mut items[0]).poll(cx) {
+              Poll::Ready(res) => {
+                items.pop();
+                Poll::Ready(Some(res))
+              }
+              Poll::Pending => Poll::Pending,
+            };
+          }
+          let probe = probe_slot.get_or_insert_with(|| Arc::new(ProbeWake { woken: AtomicBool::new(false), parent: Mutex::new(None) }));
+          probe.woken.store(false, Ordering::Release);
+          *probe.parent.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+          let waker = Waker::from(Arc::clone(probe));
+          let mut probe_cx = Context::from_waker(&waker);
+          if let Poll::Ready(res) = Pin::new(&mut items[0]).poll(&mut probe_cx) {
+            items.remove(0);
+            return Poll::Ready(Some(res));
+          }
+          let probe = Arc::clone(probe);
+          let mut drained = std::mem::take(items).into_iter();
+          let Some(first) = drained.next() else { return Poll::Ready(None) };
+          let rest: FuturesUnordered<PendingBoundary> = drained.collect();
+          *self = Self::Hybrid(first, probe, rest);
         }
-        Poll::Pending => Poll::Pending,
-      },
-      Self::Many(f) => Pin::new(f).poll_next(cx),
+        Self::Hybrid(first, probe, rest) => {
+          if probe.woken.swap(false, Ordering::AcqRel) {
+            *probe.parent.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+            let waker = Waker::from(Arc::clone(probe));
+            let mut probe_cx = Context::from_waker(&waker);
+            if let Poll::Ready(res) = Pin::new(first).poll(&mut probe_cx) {
+              let rest = std::mem::take(rest);
+              *self = Self::Large(rest);
+              return Poll::Ready(Some(res));
+            }
+          }
+          match Pin::new(&mut *rest).poll_next(cx) {
+            Poll::Ready(Some(res)) => return Poll::Ready(Some(res)),
+            Poll::Ready(None) | Poll::Pending => {
+              let mut guard = probe.parent.lock().unwrap_or_else(|e| e.into_inner());
+              if guard.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
+                *guard = Some(cx.waker().clone());
+              }
+              drop(guard);
+              if probe.woken.load(Ordering::Acquire) {
+                continue;
+              }
+              return Poll::Pending;
+            }
+          }
+        }
+        Self::Large(f) => return Pin::new(f).poll_next(cx),
+      }
     }
   }
 }
@@ -376,8 +444,16 @@ fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> usize {
     .saturating_add(d_extra)
     .saturating_add(mod_url.map_or(0, |u| 19usize.saturating_add(u.len())))
 }
+#[inline(always)]
+fn write_attr_unreserved(o: &mut String, name: &str, val: &str) {
+  o.push(' ');
+  o.push_str(name);
+  o.push_str("=\"");
+  write_escaped_attr(val, o);
+  o.push('"');
+}
 #[inline]
-fn write_one_elem_attr(n: &str, v: &str, out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
+fn write_one_elem_attr<const RESERVED: bool>(n: &str, v: &str, out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
   let val = match classify_attr(n) {
     AttrKind::Blocked => return true,
     AttrKind::DomId if is_blocked_fragment_id(v) => return true,
@@ -391,8 +467,12 @@ fn write_one_elem_attr(n: &str, v: &str, out: &mut String, prefix_len: usize, bu
       if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(4)) {
         return false;
       }
-      out.reserve(n.len() + v.len() + 4);
-      out.extend([" ", n, "=\""]);
+      if !RESERVED {
+        out.reserve(n.len() + v.len() + 4);
+      }
+      out.push(' ');
+      out.push_str(n);
+      out.push_str("=\"");
       let ok = visit_sanitized_srcset_attr::<()>(v, |seg| {
         if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(seg.len()).saturating_add(1)) {
           return Err(());
@@ -409,7 +489,11 @@ fn write_one_elem_attr(n: &str, v: &str, out: &mut String, prefix_len: usize, bu
   if !budget.check_bytes(prefix_len.saturating_add(before).saturating_add(n.len()).saturating_add(val.len()).saturating_add(4)) {
     return false;
   }
-  write_attr(out, n, val);
+  if RESERVED {
+    write_attr_unreserved(out, n, val);
+  } else {
+    write_attr(out, n, val);
+  }
   !(out.len() > before + n.len() + val.len() + 4 && !budget.check_bytes(prefix_len.saturating_add(out.len())))
 }
 trait TmplSink {
@@ -454,6 +538,24 @@ impl TmplSink for WithTmpl<'_> {
     self.0.emit_direct(out, self.1, elem, plain_text, write_fn)
   }
 }
+trait WalkMode {
+  const TRACK_NONCES: bool = false;
+  fn track_rawtext(&self) -> bool {
+    false
+  }
+  fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>>;
+  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget);
+  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool;
+  fn on_async<T: TmplSink>(
+    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)>;
+  fn on_postponed<T: TmplSink>(
+    &mut self, _key: Cow<'static, str>, fb: Html, _err_fb: Option<Box<Html>>, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    Some((Some(fb), None))
+  }
+  fn record_nonce_offset(&mut self, _off: usize) {}
+}
 #[derive(Default)]
 struct BufferedWalk {
   hs: HeadState,
@@ -462,88 +564,197 @@ struct BufferedWalk {
   in_order: bool,
   hoist_head: bool,
 }
-enum WalkPolicy<'a, 'b> {
-  Ooo { head: Option<&'a mut HeadState>, pend: Option<&'b mut Pend> },
-  Buffered(&'a mut BufferedWalk),
-}
-impl WalkPolicy<'_, '_> {
-  fn direct_head_mut(&mut self) -> Option<&mut HeadState> {
-    match self {
-      Self::Ooo { head, .. } => head.as_deref_mut(),
-      Self::Buffered(b) if !b.in_order && b.hoist_head => Some(&mut b.hs),
-      _ => None,
-    }
-  }
+impl WalkMode for BufferedWalk {
   fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>> {
-    if let Some(hs) = self.direct_head_mut() {
-      hs.hoisted.extend(v);
+    if !self.in_order && self.hoist_head {
+      self.hs.hoisted.extend(v);
       return None;
     }
-    if let Self::Buffered(b) = self
-      && b.in_order
-    {
-      push_seg(&mut b.segs, out, Seg::Head(v), budget);
+    if self.in_order {
+      push_seg(&mut self.segs, out, Seg::Head(v), budget);
       return None;
-    }
-    if matches!(self, Self::Ooo { .. }) && v.len() <= 1 && v.first().is_none_or(|n| !matches!(n, Html::Fragment(_) | Html::Head(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_))) {
-      return Some(v);
     }
     let mut hc = HeadCollector::default();
     hc.extend(v);
     Some(hc.finish(None).0)
   }
   fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget) {
-    if let Some(hs) = self.direct_head_mut() {
+    if !self.in_order && self.hoist_head {
+      self.hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
+    } else if self.in_order {
+      push_seg(&mut self.segs, out, Seg::RootAttrs(is_body, attrs), budget);
+    }
+  }
+  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    if !self.in_order && self.hoist_head {
+      self.hs.capture_head_tag(tag, ch, out, Some(budget), true);
+      true
+    } else if self.in_order {
+      push_seg(&mut self.segs, out, Seg::HeadTag(tag, ch), budget);
+      true
+    } else {
+      false
+    }
+  }
+  fn on_async<T: TmplSink>(
+    &mut self, _fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, _tmpl: &mut T, budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    self.in_order = true;
+    let id = push_pend(&mut self.pend.0, &mut self.pend.1, err_fb, content, budget)?;
+    push_seg(&mut self.segs, out, Seg::Slot(id), budget);
+    None
+  }
+}
+struct OooWalk<'a, 'b> {
+  head: Option<&'a mut HeadState>,
+  pend: Option<&'b mut Pend>,
+}
+impl WalkMode for OooWalk<'_, '_> {
+  #[inline(always)]
+  fn track_rawtext(&self) -> bool {
+    self.pend.is_some()
+  }
+  fn on_head(&mut self, v: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> Option<Vec<Html>> {
+    if let Some(hs) = self.head.as_deref_mut() {
+      hs.hoisted.extend(v);
+      return None;
+    }
+    if v.len() <= 1 && v.first().is_none_or(|n| !matches!(n, Html::Fragment(_) | Html::Head(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_))) {
+      return Some(v);
+    }
+    let mut hc = HeadCollector::default();
+    hc.extend(v);
+    Some(hc.finish(None).0)
+  }
+  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {
+    if let Some(hs) = self.head.as_deref_mut() {
       hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
-    } else if let Self::Buffered(b) = self
-      && b.in_order
-    {
-      push_seg(&mut b.segs, out, Seg::RootAttrs(is_body, attrs), budget);
+    }
+  }
+  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    if let Some(hs) = self.head.as_deref_mut() {
+      hs.capture_head_tag(tag, ch, out, Some(budget), false);
+      true
+    } else {
+      false
     }
   }
   fn on_async<T: TmplSink>(
     &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)> {
-    match self {
-      Self::Buffered(b) => {
-        b.in_order = true;
-        let id = push_pend(&mut b.pend.0, &mut b.pend.1, err_fb, content, budget)?;
-        push_seg(&mut b.segs, out, Seg::Slot(id), budget);
-        None
+    let slot_id = match self.pend.as_deref_mut().filter(|_| budget.rawtext_depth == 0) {
+      Some((v, nid)) => {
+        let id = push_pend(v, nid, err_fb, content, budget)?;
+        let suffix = if tmpl.state().is_some_and(TemplateScanState::in_foreign) { "\"/>" } else { "\"></template>" };
+        tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", id, Some("data-cordis-s"), suffix));
+        Some(id)
       }
-      Self::Ooo { pend, .. } => {
-        let slot_id = match pend.as_deref_mut().filter(|_| budget.rawtext_depth == 0) {
-          Some((v, nid)) => {
-            let id = push_pend(v, nid, err_fb, content, budget)?;
-            let suffix = if tmpl.state().is_some_and(TemplateScanState::in_foreign) { "\"/>" } else { "\"></template>" };
-            tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", id, Some("data-cordis-s"), suffix));
-            Some(id)
-          }
-          None => None,
-        };
-        Some((fb_node, slot_id))
-      }
-    }
+      None => None,
+    };
+    Some((fb_node, slot_id))
   }
 }
-struct WalkCtx<'a, 'b, 'c, T> {
+struct PrerenderWalk<'a> {
+  head: Option<&'a mut HeadState>,
+  slots: &'a mut Vec<PostponedSlot>,
+  nid: &'a mut u64,
+  is_head: bool,
+  pre_nonce_offsets: Vec<usize>,
+  nonce_offsets: Vec<usize>,
+}
+impl WalkMode for PrerenderWalk<'_> {
+  const TRACK_NONCES: bool = true;
+  #[inline(always)]
+  fn track_rawtext(&self) -> bool {
+    true
+  }
+  fn on_head(&mut self, v: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> Option<Vec<Html>> {
+    if let Some(hs) = self.head.as_deref_mut() {
+      hs.hoisted.extend(v);
+      return None;
+    }
+    let mut hc = HeadCollector::default();
+    hc.extend(v);
+    Some(hc.finish(None).0)
+  }
+  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {
+    if let Some(hs) = self.head.as_deref_mut() {
+      hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
+    }
+  }
+  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    if let Some(hs) = self.head.as_deref_mut() {
+      let capture_first = hs.shell.0.is_none();
+      hs.capture_head_tag(tag, ch, out, Some(budget), false);
+      if capture_first {
+        self.pre_nonce_offsets = std::mem::take(&mut self.nonce_offsets);
+      }
+      true
+    } else {
+      false
+    }
+  }
+  fn on_async<T: TmplSink>(
+    &mut self, fb_node: Option<Html>, _err_fb: Option<Box<Html>>, _content: SuspFut, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    Some((fb_node, None))
+  }
+  fn on_postponed<T: TmplSink>(&mut self, key: Cow<'static, str>, fb: Html, err_fb: Option<Box<Html>>, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget) -> Option<(Option<Html>, Option<u64>)> {
+    if budget.rawtext_depth != 0 {
+      return Some((Some(fb), None));
+    }
+    if !budget.check_suspense(*self.nid) {
+      return None;
+    }
+    let id = *self.nid;
+    *self.nid += 1;
+    let error_fallback_html = if let Some(efb) = err_fb {
+      let mut fb_html = String::new();
+      let mut fb_island = false;
+      let mut fb_bw = BufferedWalk::default();
+      let mut fb_budget = WalkBudget::new(budget.base_bytes.saturating_add(out.len()), budget.max_bytes, budget.max_suspense);
+      walk_with_sink::<_, _, _, false>([*efb], &mut fb_html, &mut fb_island, None, &mut fb_budget, &mut fb_bw, ());
+      if let Some(e) = fb_budget.err {
+        budget.err = Some(e);
+        return None;
+      }
+      Some(fb_html)
+    } else {
+      None
+    };
+    let suffix = if tmpl.state().is_some_and(TemplateScanState::in_foreign) { "\"/>" } else { "\"></template>" };
+    tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", id, Some("data-cordis-s"), suffix));
+    self.slots.push(PostponedSlot { id, key: key.into_owned(), is_head: self.is_head, error_fallback_html });
+    Some((Some(fb), Some(id)))
+  }
+  #[inline(always)]
+  fn record_nonce_offset(&mut self, off: usize) {
+    self.nonce_offsets.push(off);
+  }
+}
+struct WalkCtx<'a, M, T, const WITH_OPTS: bool> {
   out: &'a mut String,
-  mode: &'a mut WalkPolicy<'b, 'c>,
+  mode: &'a mut M,
   tmpl: T,
   has_island: &'a mut bool,
   nonce: Option<&'a str>,
   budget: &'a mut WalkBudget,
   stack: Vec<Frame>,
 }
-impl<T: TmplSink> WalkCtx<'_, '_, '_, T> {
+impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPTS> {
   #[inline(always)]
   fn emit_frame(&mut self, frame: Frame) {
     match frame {
       Frame::Close(t, flags) => {
-        if matches!(self.mode, WalkPolicy::Ooo { pend: Some(_), .. }) && flags.has(TagFlags::RAWTEXT_OR_RCDATA) {
+        if self.mode.track_rawtext() && flags.has(TagFlags::RAWTEXT_OR_RCDATA) {
           self.budget.rawtext_depth = self.budget.rawtext_depth.saturating_sub(1);
         }
-        self.tmpl.emit_ok(self.out, Some((t, flags, false)), false, |o| o.extend(["</", t, ">"]));
+        self.tmpl.emit_ok(self.out, Some((t, flags, false)), false, |o| {
+          o.reserve(t.len() + 3);
+          o.push_str("</");
+          o.push_str(t);
+          o.push('>');
+        });
       }
       Frame::EndSlot(id) => {
         self.tmpl.emit_ok(self.out, None, false, |o| {
@@ -624,32 +835,35 @@ impl<T: TmplSink> WalkCtx<'_, '_, '_, T> {
           return;
         }
         let skip_close = T::HAS_TMPL && flags.has(TagFlags::PLAINTEXT) && self.tmpl.state().is_some_and(TemplateScanState::is_html_data);
-        let auto_nonce = flags.has(TagFlags::SCRIPT_OR_STYLE).then(|| self.nonce.filter(|_| !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")))).flatten();
+        let needs_nonce = (WITH_OPTS || M::TRACK_NONCES) && flags.has(TagFlags::SCRIPT_OR_STYLE) && !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce"));
+        let auto_nonce = if WITH_OPTS && needs_nonce { self.nonce } else { None };
+        let record_nonce = M::TRACK_NONCES && needs_nonce;
+        let attr_cap: usize = attrs.iter().map(|(n, v)| n.len() + v.len() + 4).sum();
+        let mut nonce_pos = None;
         let ok = self.tmpl.emit(self.out, Some((tag, flags, true)), false, |o, prefix_len| {
-          o.reserve(tag.len() + 2);
+          o.reserve(tag.len() + 2 + attr_cap + auto_nonce.map_or(0, |n| n.len() + 9));
           o.push('<');
           o.push_str(tag);
-          attrs.iter().all(|(n, v)| write_one_elem_attr(n, v, o, prefix_len, self.budget)) && auto_nonce.is_none_or(|n| write_one_elem_attr("nonce", n, o, prefix_len, self.budget)) && {
-            o.push('>');
-            true
-          }
+          attrs.iter().all(|(n, v)| write_one_elem_attr::<true>(n, v, o, prefix_len, self.budget))
+            && auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget))
+            && {
+              if record_nonce {
+                nonce_pos = Some(o.len());
+              }
+              o.push('>');
+              true
+            }
         });
+        if let Some(pos) = nonce_pos {
+          self.mode.record_nonce_offset(pos);
+        }
         if !ok || self.budget.err.is_some() || flags.has(TagFlags::VOID) {
           return;
         }
-        if !T::HAS_TMPL && flags.has(TagFlags::HEAD) {
-          let defer_close = matches!(self.mode, WalkPolicy::Buffered(_));
-          if let Some(hs) = self.mode.direct_head_mut() {
-            hs.capture_head_tag(tag, std::mem::take(ch), self.out, Some(self.budget), defer_close);
-            return;
-          } else if let WalkPolicy::Buffered(b) = self.mode
-            && b.in_order
-          {
-            push_seg(&mut b.segs, self.out, Seg::HeadTag(tag, std::mem::take(ch)), self.budget);
-            return;
-          }
+        if !T::HAS_TMPL && flags.has(TagFlags::HEAD) && self.mode.on_head_tag(tag, std::mem::take(ch), self.out, self.budget) {
+          return;
         }
-        let entered_raw = !skip_close && matches!(self.mode, WalkPolicy::Ooo { pend: Some(_), .. }) && flags.has(TagFlags::RAWTEXT_OR_RCDATA);
+        let entered_raw = !skip_close && self.mode.track_rawtext() && flags.has(TagFlags::RAWTEXT_OR_RCDATA);
         self.budget.rawtext_depth += usize::from(entered_raw);
         if depth == 0 && !skip_close {
           self.stack.push(Frame::Close(tag, flags));
@@ -691,11 +905,19 @@ impl<T: TmplSink> WalkCtx<'_, '_, '_, T> {
           self.walk_single_scoped(fb_node, depth, slot_id.map(Frame::EndSlot));
         }
       }
+      Html::Postponed(key, fb, e) => {
+        let (key, fb, e) = (std::mem::take(key), std::mem::replace(fb.as_mut(), Html::Empty), e.take());
+        if let Some((fb_node, slot_id)) = self.mode.on_postponed(key, fb, e, self.out, &mut self.tmpl, self.budget) {
+          self.walk_single_scoped(fb_node, depth, slot_id.map(Frame::EndSlot));
+        }
+      }
     }
   }
 }
-fn walk_with_sink<I: IntoIterator<Item = Html>, T: TmplSink>(nodes: I, out: &mut String, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget, mode: &mut WalkPolicy<'_, '_>, tmpl: T) {
-  let mut ctx = WalkCtx { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new() };
+fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink, const WITH_OPTS: bool>(
+  nodes: I, out: &mut String, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget, mode: &mut M, tmpl: T,
+) {
+  let mut ctx = WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new() };
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);
     if ctx.budget.err.is_some() {
@@ -738,18 +960,18 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
       if rn.as_ref() == "class" {
         write_pres(&mut out, &mut budget, "class", rv, Some(hv))
       } else {
-        write_one_elem_attr(hk, hv, &mut out, 0, &mut budget);
+        write_one_elem_attr::<false>(hk, hv, &mut out, 0, &mut budget);
       }
     } else if kind == AttrKind::Normal {
       write_pres(&mut out, &mut budget, rn, rv, None);
     } else {
-      write_one_elem_attr(rn, &decode_entities(rv), &mut out, 0, &mut budget);
+      write_one_elem_attr::<false>(rn, &decode_entities(rv), &mut out, 0, &mut budget);
     }
     budget.check_err()?;
   }
   for (i, (hk, hv)) in hs.iter().enumerate() {
     if !used[i] {
-      write_one_elem_attr(hk, hv, &mut out, 0, &mut budget);
+      write_one_elem_attr::<false>(hk, hv, &mut out, 0, &mut budget);
       budget.check_err()?;
     }
   }
@@ -801,7 +1023,7 @@ fn write_root_attr_tpls(id: u64, attrs: &[AttrCollector; 2], out: &mut String, s
       continue;
     }
     scratch.clear();
-    if !a.entries.iter().all(|(n, v)| write_one_elem_attr(n, v, scratch, out.len(), budget)) || scratch.is_empty() {
+    if !a.entries.iter().all(|(n, v)| write_one_elem_attr::<false>(n, v, scratch, out.len(), budget)) || scratch.is_empty() {
       continue;
     }
     write_tpl_open(out, prefix, id, None, "\"><i");
@@ -973,7 +1195,7 @@ impl OooMode {
     let state = self.tmpl_state.get_or_insert_with(Box::default);
     write_open(out);
     self.tmpl_scratch.clear();
-    walk_with_sink(nodes, out, has_island, nonce, budget, &mut WalkPolicy::Ooo { head, pend: p }, WithTmpl(state, &mut self.tmpl_scratch));
+    walk_with_sink::<_, _, _, true>(nodes, out, has_island, nonce, budget, &mut OooWalk { head, pend: p }, WithTmpl(state, &mut self.tmpl_scratch));
     if self.tmpl_scratch.capacity() > 8192 {
       self.tmpl_scratch = String::new();
     }
@@ -1136,7 +1358,7 @@ impl InOrderMode {
   fn walk_into(&mut self, core: &mut StreamCore, html: Html, out: &mut String, extra_base: usize, is_head: bool) -> Result<Vec<Seg>, SsrError> {
     let mut budget = core.budget(self.pending_bytes().saturating_add(extra_base));
     let mut bw = BufferedWalk { pend: (Vec::new(), core.nid), in_order: true, ..BufferedWalk::default() };
-    walk_with_sink([html], out, &mut self.has_island, valid_nonce(core.opts.nonce.as_deref()), &mut budget, &mut WalkPolicy::Buffered(&mut bw), ());
+    walk_with_sink::<_, _, _, true>([html], out, &mut self.has_island, valid_nonce(core.opts.nonce.as_deref()), &mut budget, &mut bw, ());
     budget.check_err()?;
     if is_head {
       core.mark_head_slots(&bw.pend.0);
@@ -1490,7 +1712,7 @@ impl StreamEngine {
     }
     let (mut body, mut hs, mut pend) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), core.base_id));
     let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries);
-    walk_with_sink([html], &mut body, &mut core.island_emitted, valid_nonce(core.opts.nonce.as_deref()), &mut budget, &mut WalkPolicy::Ooo { head: Some(&mut hs), pend: Some(&mut pend) }, ());
+    walk_with_sink::<_, _, _, true>([html], &mut body, &mut core.island_emitted, valid_nonce(core.opts.nonce.as_deref()), &mut budget, &mut OooWalk { head: Some(&mut hs), pend: Some(&mut pend) }, ());
     budget.check_err()?;
     validate_bootstrap(&core.opts)?;
     let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&hs.shell), hs.hoisted.finish(Some(&mut core.head_keys)));
@@ -1499,7 +1721,15 @@ impl StreamEngine {
     let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
     budget.set_base_bytes(pre_len.saturating_add(body.len()));
     let head_pend_start = pend.0.len();
-    walk_with_sink(hoisted_nodes, &mut head_html, &mut core.island_emitted, valid_nonce(core.opts.nonce.as_deref()), &mut budget, &mut WalkPolicy::Ooo { head: None, pend: Some(&mut pend) }, ());
+    walk_with_sink::<_, _, _, true>(
+      hoisted_nodes,
+      &mut head_html,
+      &mut core.island_emitted,
+      valid_nonce(core.opts.nonce.as_deref()),
+      &mut budget,
+      &mut OooWalk { head: None, pend: Some(&mut pend) },
+      (),
+    );
     budget.check_err()?;
     core.mark_head_slots(&pend.0[head_pend_start..]);
     let ((pending, nid), has_island) = (pend, core.island_emitted);
@@ -1601,7 +1831,7 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs = Vec::with_capacity(wave_len);
   let mut abort_reg = opts.abort_signal.clone().map(AbortRegistration::from);
-  let mut inf = InFlight::Empty;
+  let mut inf = if wave_len <= IN_FLIGHT_SMALL_CAP { InFlight::Small(Vec::with_capacity(wave_len), None) } else { InFlight::Large(FuturesUnordered::new()) };
   for (idx, (id, efb, fut)) in pending.into_iter().enumerate() {
     err_fbs.push(efb);
     inf.push(PendingBoundary(idx as u64, TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2, None)));
@@ -1636,7 +1866,7 @@ fn visit_html_children_mut<'a>(node: &'a mut Html, mut f: impl FnMut(&'a mut Htm
   match node {
     Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => ch.iter_mut().all(|c| f(c, false)),
     Html::Island(i) => if matches!(i.directive, Some(ClientDirective::Only(_))) { i.fallback.as_mut() } else { Some(&mut i.child) }.is_none_or(|c| f(c, false)),
-    Html::Suspense(fb, err_fb, _) => f(fb, true) && err_fb.as_mut().is_none_or(|e| f(e, true)),
+    Html::Suspense(fb, err_fb, _) | Html::Postponed(_, fb, err_fb) => f(fb, true) && err_fb.as_mut().is_none_or(|e| f(e, true)),
     _ => true,
   }
 }
@@ -1646,6 +1876,7 @@ struct BlockScan<'a> {
   max_bytes: usize,
   total: u64,
   max_susp: u64,
+  resolve_suspense: bool,
   targets: Vec<(&'a mut Html, bool)>,
   pending: Vec<PendItem>,
   err: Option<SsrError>,
@@ -1672,6 +1903,16 @@ impl<'a> BlockScan<'a> {
         self.targets.push((node, in_fb));
         true
       }
+      Html::Suspense(_, err_fb, fut) if self.resolve_suspense => {
+        if self.total >= self.max_susp {
+          return self.fail("suspense boundaries", self.max_susp as usize);
+        }
+        let id = self.total;
+        self.total += 1;
+        self.pending.push((id, err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty)), std::mem::replace(fut, Box::pin(std::future::pending()))));
+        self.targets.push((node, in_fb));
+        true
+      }
       Html::Text(s) | Html::Raw(s) if !in_fb => {
         self.bytes = self.bytes.saturating_add(s.len());
         self.bytes <= self.max_bytes || self.fail("output bytes", self.max_bytes)
@@ -1680,8 +1921,8 @@ impl<'a> BlockScan<'a> {
     }
   }
 }
-async fn resolve_blocking_slice(root: &mut Html, opts: &RenderOptions, to: To) -> Result<u64, SsrError> {
-  let mut scan = BlockScan { max_bytes: opts.max_output_bytes.unwrap_or(usize::MAX), max_susp: opts.max_suspense_boundaries.map_or(u64::MAX, |m| m as u64), ..BlockScan::default() };
+async fn resolve_blocking_slice_inner(root: &mut Html, opts: &RenderOptions, to: To, resolve_suspense: bool) -> Result<u64, SsrError> {
+  let mut scan = BlockScan { max_bytes: opts.max_output_bytes.unwrap_or(usize::MAX), max_susp: opts.max_suspense_boundaries.map_or(u64::MAX, |m| m as u64), resolve_suspense, ..BlockScan::default() };
   let (mut wave_depth, mut roots) = (0usize, vec![(root, false)]);
   loop {
     if !roots.into_iter().all(|(node, in_fb)| scan.visit(node, 0, in_fb)) {
@@ -1704,6 +1945,9 @@ async fn resolve_blocking_slice(root: &mut Html, opts: &RenderOptions, to: To) -
       })
       .collect();
   }
+}
+async fn resolve_blocking_slice(root: &mut Html, opts: &RenderOptions, to: To) -> Result<u64, SsrError> {
+  resolve_blocking_slice_inner(root, opts, to, false).await
 }
 type AsyncHeadPayload = (String, bool, Vec<Seg>, Pend, HeadState, [AttrCollector; 2]);
 enum AsyncRender {
@@ -1735,7 +1979,11 @@ fn render_to_string_sync_pass(mut html: Html, opts: Option<&RenderOptions>) -> R
   let (elem_nonce, mut out, mut has_island) = (valid_nonce(nonce), String::with_capacity(initial_capacity(&html)), false);
   let mut bw = BufferedWalk { hoist_head: true, ..BufferedWalk::default() };
   let mut budget = WalkBudget::new(0, max_output_bytes, max_suspense_boundaries);
-  walk_with_sink([html], &mut out, &mut has_island, elem_nonce, &mut budget, &mut WalkPolicy::Buffered(&mut bw), ());
+  if opts.is_some() {
+    walk_with_sink::<_, _, _, true>([html], &mut out, &mut has_island, elem_nonce, &mut budget, &mut bw, ());
+  } else {
+    walk_with_sink::<_, _, _, false>([html], &mut out, &mut has_island, None, &mut budget, &mut bw, ());
+  }
   budget.check_err()?;
   if !bw.in_order {
     let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&bw.hs.shell), bw.hs.hoisted.finish(None));
@@ -1748,7 +1996,11 @@ fn render_to_string_sync_pass(mut html: Html, opts: Option<&RenderOptions>) -> R
     if !hoisted_nodes.is_empty() {
       let mut hbw = BufferedWalk::default();
       budget.set_base_bytes(pre_len.saturating_add(out.len()));
-      walk_with_sink(hoisted_nodes, &mut head_html, &mut has_island, elem_nonce, &mut budget, &mut WalkPolicy::Buffered(&mut hbw), ());
+      if opts.is_some() {
+        walk_with_sink::<_, _, _, true>(hoisted_nodes, &mut head_html, &mut has_island, elem_nonce, &mut budget, &mut hbw, ());
+      } else {
+        walk_with_sink::<_, _, _, false>(hoisted_nodes, &mut head_html, &mut has_island, None, &mut budget, &mut hbw, ());
+      }
       budget.check_err()?;
       if hbw.in_order {
         hbw.segs.extend((!head_html.is_empty()).then_some(Seg::Html(head_html)));
@@ -1845,4 +2097,336 @@ pub async fn prepare_stream_with_options(mut html: Html, opts: RenderOptions) ->
   let link_headers = std::mem::take(&mut eng.core.link_headers);
   opts.notify_shell_ready();
   Ok(PreparedStream { options: opts, stream: Box::pin(eng), link_headers })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostponedSlot {
+  pub id: u64,
+  pub key: String,
+  pub is_head: bool,
+  pub error_fallback_html: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostponedState {
+  pub prelude: String,
+  pub tail: Option<String>,
+  pub slots: Vec<PostponedSlot>,
+  pub nonce_offsets: Vec<usize>,
+  pub(crate) head_keys: Vec<HeadKey>,
+  pub has_island: bool,
+  pub link_headers: Vec<String>,
+  pub emitted_bytes: usize,
+  pub next_id: u64,
+}
+
+impl PostponedState {
+  pub fn to_bytes(&self) -> Result<Vec<u8>, SsrError> {
+    postcard::to_allocvec(self).map_err(|e| SsrError::Codec(e.to_string()))
+  }
+  pub fn from_bytes(bytes: &[u8]) -> Result<Self, SsrError> {
+    Self::from_bytes_with_limit(bytes, DEFAULT_MAX_OUTPUT_BYTES)
+  }
+  pub fn from_bytes_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Self, SsrError> {
+    let state: Self = decode_postcard(bytes, max_bytes)?;
+    let mut prev_off = 0usize;
+    for (idx, &off) in state.nonce_offsets.iter().enumerate() {
+      if off > state.prelude.len() || !state.prelude.is_char_boundary(off) || (idx > 0 && off < prev_off) {
+        return Err(SsrError::Codec("invalid nonce offset in postponed state".into()));
+      }
+      prev_off = off;
+    }
+    for (idx, slot) in state.slots.iter().enumerate() {
+      if slot.id != idx as u64 || slot.id >= state.next_id {
+        return Err(SsrError::Codec("invalid slot index in postponed state".into()));
+      }
+    }
+    Ok(state)
+  }
+  #[inline]
+  pub fn slot(&self, id: u64) -> Option<&PostponedSlot> {
+    usize::try_from(id).ok().and_then(|i| self.slots.get(i))
+  }
+  pub fn build_slot_index(&self) -> InlineMap<&str, usize> {
+    let mut map = InlineMap::new();
+    for (idx, slot) in self.slots.iter().enumerate() {
+      map.insert_if_absent(slot.key.as_str(), idx);
+    }
+    map
+  }
+}
+
+#[derive(Default)]
+pub struct PostponedSlots {
+  slots: InlineMap<Cow<'static, str>, SuspFut>,
+}
+
+impl PostponedSlots {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn insert(mut self, key: impl Into<Cow<'static, str>>, content: impl Future<Output = Html> + Send + 'static) -> Self {
+    self.slots.insert(key.into(), Box::pin(async move { Ok(content.await) }));
+    self
+  }
+  pub fn try_insert<E: Into<SsrError>>(mut self, key: impl Into<Cow<'static, str>>, content: impl Future<Output = Result<Html, E>> + Send + 'static) -> Self {
+    self.slots.insert(key.into(), Box::pin(async move { content.await.map_err(Into::into) }));
+    self
+  }
+  pub fn len(&self) -> usize {
+    self.slots.len()
+  }
+  pub fn is_empty(&self) -> bool {
+    self.slots.is_empty()
+  }
+  fn take(&mut self, key: &str) -> Option<SuspFut> {
+    self.slots.remove(key)
+  }
+}
+
+fn shift_offsets(offsets: &mut [usize], start: usize, old_len: usize, new_len: usize) {
+  let end = start + old_len;
+  for off in offsets {
+    if *off >= end {
+      *off = *off - old_len + new_len;
+    }
+  }
+}
+
+fn assemble_prerender_prelude(
+  (pre, close_tag): HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], (mut pre_offsets, head_offsets, mut body_offsets): (Vec<usize>, Vec<usize>, Vec<usize>),
+  max_output_bytes: Option<usize>,
+) -> Result<(String, Vec<usize>), SsrError> {
+  if let Some(mut p) = pre {
+    let close_len = close_tag.map_or(0, |t| t.len() + 3);
+    let mut base = p.len().saturating_add(head_html.len()).saturating_add(close_len).saturating_add(body.len());
+    let html_splice = (!attrs[0].entries.is_empty()).then(|| find_doc_markers(&p, false, true, false).1).flatten();
+    let mut hs = false;
+    if let Some((s, e, rep)) = splice_one(&p, html_splice, &attrs[0], &mut base, max_output_bytes)? {
+      p.replace_range(s..e, &rep);
+      shift_offsets(&mut pre_offsets, s, e - s, rep.len());
+      hs = true;
+    }
+    let body_splice = splice_one(&body, (!attrs[1].entries.is_empty()).then(|| find_doc_markers(&body, false, false, true).2).flatten(), &attrs[1], &mut base, max_output_bytes)?;
+    if let Some((s, e, ref rep)) = body_splice {
+      shift_offsets(&mut body_offsets, s, e - s, rep.len());
+    }
+    let head_base = p.len();
+    let body_base = head_base + head_html.len() + close_len;
+    let body_cut = body_splice.as_ref().map_or(0, |(_, e, _)| *e);
+    let body_rep_len = body_splice.as_ref().map_or(0, |(s, _, r)| s + r.len());
+    p.reserve_exact(head_html.len() + close_len + body_rep_len + (body.len() - body_cut));
+    p.push_str(&head_html);
+    if let Some(tag) = close_tag {
+      p.push_str("</");
+      p.push_str(tag);
+      p.push('>');
+    }
+    if let Some((s, _, ref rep)) = body_splice {
+      p.push_str(&body[..s]);
+      p.push_str(rep);
+    }
+    p.push_str(&body[body_cut..]);
+    let mut offsets = Vec::with_capacity(pre_offsets.len() + head_offsets.len() + body_offsets.len());
+    offsets.extend(pre_offsets);
+    offsets.extend(head_offsets.into_iter().map(|o| head_base + o));
+    offsets.extend(body_offsets.into_iter().map(|o| body_base + o));
+    if !hs && !attrs[0].entries.is_empty() {
+      let mut res_len = p.len();
+      let span = find_doc_markers(&p, false, true, false).1;
+      if let Some((s, e, rep)) = splice_one(&p, span, &attrs[0], &mut res_len, max_output_bytes)? {
+        p.replace_range(s..e, &rep);
+        shift_offsets(&mut offsets, s, e - s, rep.len());
+      }
+    }
+    return Ok((p, offsets));
+  }
+  let (head_pos, html_span, body_span) = find_doc_markers(&body, !head_html.is_empty(), !attrs[0].entries.is_empty(), !attrs[1].entries.is_empty());
+  let mut base = body.len().saturating_add(head_html.len());
+  let (html_rep, body_rep) = (splice_one(&body, html_span, &attrs[0], &mut base, max_output_bytes)?, splice_one(&body, body_span, &attrs[1], &mut base, max_output_bytes)?);
+  let mut splices: Vec<(usize, usize, &str, bool)> = Vec::with_capacity(3);
+  if let Some(hp) = head_pos {
+    splices.push((hp, hp, head_html.as_str(), true));
+  }
+  if let Some((s, e, ref r)) = html_rep {
+    splices.push((s, e, r.as_str(), false));
+  }
+  if let Some((s, e, ref r)) = body_rep {
+    splices.push((s, e, r.as_str(), false));
+  }
+  if splices.is_empty() {
+    return Ok((body, body_offsets));
+  }
+  splices.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
+  let new_len = splices.iter().fold(body.len(), |nl, &(s, e, rep, _)| nl.saturating_sub(e - s).saturating_add(rep.len()));
+  let plain_splices: Vec<(usize, usize, &str)> = splices.iter().map(|&(s, e, r, _)| (s, e, r)).collect();
+  let res = apply_splices_sorted(&body, &plain_splices, new_len);
+  let mut out_offsets = Vec::with_capacity(body_offsets.len() + head_offsets.len());
+  let (mut bi, mut delta) = (0usize, 0isize);
+  for &(s, e, rep, is_head) in &splices {
+    while bi < body_offsets.len() && body_offsets[bi] < s {
+      out_offsets.push((body_offsets[bi] as isize + delta) as usize);
+      bi += 1;
+    }
+    if is_head {
+      let hbase = (s as isize + delta) as usize;
+      out_offsets.extend(head_offsets.iter().map(|&o| hbase + o));
+    }
+    while bi < body_offsets.len() && body_offsets[bi] < e {
+      bi += 1;
+    }
+    delta += rep.len() as isize - (e - s) as isize;
+  }
+  while bi < body_offsets.len() {
+    out_offsets.push((body_offsets[bi] as isize + delta) as usize);
+    bi += 1;
+  }
+  Ok((res, out_offsets))
+}
+
+pub async fn prerender(html: Html) -> Result<PostponedState, SsrError> {
+  prerender_with_options(html, &RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled)).await
+}
+
+pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Result<PostponedState, SsrError> {
+  check_aborted(opts.abort_signal.as_ref())?;
+  let to = make_to(opts);
+  #[cfg(not(target_arch = "wasm32"))]
+  let shell_to = (to.0, to.1.into_iter().chain(to.2.then(|| opts.shell_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d))).flatten()).min(), to.2);
+  #[cfg(target_arch = "wasm32")]
+  let shell_to = to;
+  resolve_blocking_slice_inner(&mut html, opts, shell_to, true).await?;
+  let (mut body, mut hs, mut slots, mut nid, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), Vec::new(), 0u64, false);
+  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
+  let mut pw = PrerenderWalk { head: Some(&mut hs), slots: &mut slots, nid: &mut nid, is_head: false, pre_nonce_offsets: Vec::new(), nonce_offsets: Vec::new() };
+  walk_with_sink::<_, _, _, false>([html], &mut body, &mut has_island, None, &mut budget, &mut pw, ());
+  budget.check_err()?;
+  let (pre_offsets, body_offsets) = (pw.pre_nonce_offsets, pw.nonce_offsets);
+  let mut head_keys = HeadKeySet::default();
+  let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&hs.shell), hs.hoisted.finish(Some(&mut head_keys)));
+  let mut link_headers = Vec::new();
+  if opts.emit_link_headers {
+    let mut link_set = LinkHeaderSet::default();
+    link_set.collect(Some(&hoisted_nodes), &[], &[], |hdr| link_headers.push(hdr));
+  }
+  let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
+  budget.set_base_bytes(pre_len.saturating_add(body.len()));
+  let mut hpw = PrerenderWalk { head: None, slots: &mut slots, nid: &mut nid, is_head: true, pre_nonce_offsets: Vec::new(), nonce_offsets: Vec::new() };
+  walk_with_sink::<_, _, _, false>(hoisted_nodes, &mut head_html, &mut has_island, None, &mut budget, &mut hpw, ());
+  budget.check_err()?;
+  let head_offsets = hpw.nonce_offsets;
+  let tail = find_closing_tail_start(&body).map(|idx| body.split_off(idx));
+  let (prelude, nonce_offsets) = assemble_prerender_prelude(hs.shell, head_html, body, &root_attrs, (pre_offsets, head_offsets, body_offsets), opts.max_output_bytes)?;
+  check_max_bytes(prelude.len().saturating_add(tail.as_deref().map_or(0, str::len)), opts.max_output_bytes)?;
+  let emitted_bytes = prelude.len();
+  Ok(PostponedState { prelude, tail, slots, nonce_offsets, head_keys: head_keys.to_vec(), has_island, link_headers, emitted_bytes, next_id: nid })
+}
+
+fn splice_prelude_nonces(prelude: &str, offsets: &[usize], nonce: Option<&str>, extra_cap: usize) -> String {
+  let Some(n) = nonce.filter(|_| !offsets.is_empty()) else {
+    let mut out = String::with_capacity(prelude.len().saturating_add(extra_cap));
+    out.push_str(prelude);
+    return out;
+  };
+  let attr_len = n.len() + 9;
+  let mut out = String::with_capacity(prelude.len().saturating_add(offsets.len().saturating_mul(attr_len)).saturating_add(extra_cap));
+  let mut prev = 0usize;
+  for &off in offsets {
+    out.push_str(&prelude[prev..off]);
+    out.push_str(" nonce=\"");
+    out.push_str(n);
+    out.push('"');
+    prev = off;
+  }
+  out.push_str(&prelude[prev..]);
+  out
+}
+
+impl StreamEngine {
+  fn try_from_postponed(state: &PostponedState, mut slots: PostponedSlots, opts: RenderOptions, to: To) -> Result<Self, SsrError> {
+    check_aborted(opts.abort_signal.as_ref())?;
+    validate_bootstrap(&opts)?;
+    require_script_nonce(opts.nonce.as_deref(), opts.nonce_policy)?;
+    if let Some(max) = opts.max_suspense_boundaries
+      && state.slots.len() > max
+    {
+      return Err(limit_err("suspense boundaries", max));
+    }
+    let mut core = StreamCore::from_owned(opts, 0, to);
+    core.nid = state.next_id;
+    core.head_keys = HeadKeySet::from_vec(state.head_keys.clone());
+    if core.opts.emit_link_headers {
+      for hdr in &state.link_headers {
+        if core.opts.response.append_validated_link_header(hdr.clone()) {
+          core.link_headers.push(hdr.clone());
+        }
+      }
+      core.synthesize_links_with(None);
+    }
+    let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
+    let has_slots = !state.slots.is_empty();
+    let has_island = state.has_island;
+    let boot = core.opts.has_bootstrap().then_some(&core.opts);
+    let mut open = String::with_capacity(nonce.map_or(8, |n| n.len() + 18));
+    write_script(&mut open, nonce, &[">"]);
+    let tail_len = if has_slots { 0 } else { state.tail.as_deref().map_or(0, str::len) };
+    let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 }) + tail_scripts_extra(has_island, boot, nonce) + tail_len;
+    let mut init = splice_prelude_nonces(&state.prelude, &state.nonce_offsets, nonce, extra);
+    if has_slots {
+      init.push_str(&open);
+      init.push_str(SWAP_RUNTIME_BODY);
+      init.push_str("</script>");
+      core.swap_emitted = true;
+    }
+    if has_island {
+      init.push_str(&open);
+      init.push_str(ISLAND_RUNTIME_BODY);
+      init.push_str("</script>");
+      core.island_emitted = true;
+    }
+    core.bootstrap_emitted = boot.is_some();
+    if let Some(o) = boot {
+      write_bootstrap_scripts(&mut init, nonce, o);
+    }
+    if !has_slots {
+      if let Some(ref tail) = state.tail {
+        init.push_str(tail);
+      }
+      core.account_bytes(init.len())?;
+      return Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) });
+    }
+    core.account_bytes(init.len())?;
+    let mut pending = Vec::with_capacity(state.slots.len());
+    for slot in &state.slots {
+      if slot.is_head {
+        slot_set(&mut core.head_slots, slot.id as usize, ());
+      }
+      let fut = slots.take(&slot.key).unwrap_or_else(|| {
+        let key = slot.key.clone();
+        Box::pin(async move { Err(SsrError::Deferred(format!("missing postponed slot: {key}"))) })
+      });
+      let err_fb = slot.error_fallback_html.as_ref().map(|h| raw(h.clone()));
+      pending.push((slot.id, err_fb, fut));
+    }
+    let mut act = Vec::new();
+    core.spawn(pending, Some(&mut act));
+    Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: state.tail.clone(), open, act, ..OooMode::default() }) })
+  }
+}
+
+pub fn resume(state: &PostponedState, slots: PostponedSlots, opts: RenderOptions) -> HtmlStream {
+  let (to, on_shell_ready, on_shell_error, on_error) = (make_to(&opts), opts.on_shell_ready.clone(), opts.on_shell_error.clone(), opts.on_error.clone());
+  Box::pin(match StreamEngine::try_from_postponed(state, slots, opts, to) {
+    Ok(eng) => {
+      on_shell_ready.inspect(|cb| cb());
+      eng
+    }
+    Err(e) => {
+      on_shell_error.inspect(|cb| cb(&e));
+      StreamEngine {
+        core: StreamCore { opts: RenderOptions { on_error, ..RenderOptions::default() }, ..StreamCore::default() },
+        mode: EngineMode::Ooo(OooMode { queued: Some(Err(e)), ..OooMode::default() }),
+      }
+    }
+  })
 }

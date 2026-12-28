@@ -646,3 +646,69 @@ fn perf_bench_cordis_ssr_concurrent_boundaries() {
     }
   }
 }
+
+#[test]
+#[ignore]
+fn perf_bench_cordis_ssr_ppr_vs_live() {
+  use cordis_ssr::{PostponedSlots, postpone, prerender, resume};
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
+  let opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg").with_streaming_mode(StreamingMode::OutOfOrder);
+
+  // Realistic static shell (~50KB of product catalog markup + head + inline script/style) with 4 dynamic slots.
+  let make_shell = |live: bool| {
+    let mut children = make_sized_body_nodes(50);
+    for i in 0..4 {
+      let key = format!("slot-{i}");
+      let fb = h("div").attr("class", "skel").text(format!("loading-{i}"));
+      if live {
+        children.push(suspense(fb, async move { h("section").attr("data-slot", format!("{i}")).text(format!("dynamic-payload-{i}")) }));
+      } else {
+        children.push(postpone(key, fb));
+      }
+    }
+    document(
+      "en",
+      h("head")
+        .child(charset("utf-8"))
+        .child(title("PPR Bench"))
+        .child(h("style").text("body{margin:0;font-family:sans-serif}"))
+        .child(h("script").text("window.__APP__=1;"))
+        .child(h("link").attr("rel", "stylesheet").attr("href", "/app.css")),
+      h("body").child(h("main").children(children)),
+    )
+  };
+
+  let postponed = rt.block_on(prerender(make_shell(false))).expect("prerender");
+
+  bench("ppr_resume_50kb_4_slots", 500, || {
+    let mut slots = PostponedSlots::new();
+    for i in 0..4 {
+      slots = slots.insert(format!("slot-{i}"), async move { h("section").attr("data-slot", format!("{i}")).text(format!("dynamic-payload-{i}")) });
+    }
+    let opts = opts.clone();
+    let total = rt.block_on(async {
+      let mut s = resume(&postponed, slots, opts);
+      let mut bytes = 0usize;
+      while let Some(c) = s.next().await {
+        bytes += c.expect("chunk").len();
+      }
+      bytes
+    });
+    black_box(total);
+  });
+
+  bench("live_render_stream_50kb_4_slots", 500, || {
+    let page = make_shell(true);
+    let opts = opts.clone();
+    let total = rt.block_on(async {
+      let mut s = render_stream_with_options(page, opts);
+      let mut bytes = 0usize;
+      while let Some(c) = s.next().await {
+        bytes += c.expect("chunk").len();
+      }
+      bytes
+    });
+    black_box(total);
+  });
+}

@@ -1,6 +1,6 @@
 use crate::{
   error::SsrError,
-  http::{is_html_limited_bot, is_valid_http_field_value, is_valid_http_token},
+  http::{is_html_limited_bot, is_protocol_relative, is_valid_http_field_value, is_valid_http_token},
 };
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -368,10 +368,13 @@ impl ResponseMeta {
     value.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && self.try_mutate(|g| g.try_set_header("link".into(), value, false))
   }
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
-    let loc = location.into();
+    let raw = location.into();
+    let trimmed = raw.trim_start_matches(|c: char| c.is_ascii_control() || c == ' ');
+    let loc = if trimmed.len() == raw.len() { raw } else { trimmed.to_owned() };
     (300..=399).contains(&status)
       && loc.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES
       && is_valid_http_field_value(&loc)
+      && is_safe_redirect_location(&loc)
       && self.try_mutate(|g| {
         g.try_set_header("location".into(), loc, true) && {
           g.status = Some(status);
@@ -405,6 +408,17 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
   Err(SsrError::Deferred(
     "non-WASI wasm32 has no OS CSPRNG; supply a nonce generator via RenderOptions::with_nonce_generator or RenderOptions::try_for_request_with, or set NoncePolicy::Disabled".into(),
   ))
+}
+fn is_safe_redirect_location(loc: &str) -> bool {
+  let trimmed = loc.trim_start_matches(|c: char| (c as u32) <= 0x20);
+  if trimmed.is_empty() || is_protocol_relative(trimmed) || trimmed.starts_with('\\') {
+    return false;
+  }
+  if let Some(colon) = trimmed.as_bytes().iter().position(|&c| matches!(c, b':' | b'/' | b'?' | b'#')).filter(|&i| trimmed.as_bytes()[i] == b':') {
+    let scheme = &trimmed[..colon];
+    return (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) && trimmed[colon..].starts_with("://");
+  }
+  true
 }
 fn is_valid_csp_nonce(nonce: &str) -> bool {
   let b = nonce.as_bytes();
@@ -587,9 +601,9 @@ impl RenderOptions {
     self.response.seal();
     if !has_header("content-security-policy") {
       if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n)) {
-        set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'"));
+        set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
       } else if self.nonce_policy == NoncePolicy::PerRequest {
-        set_header("content-security-policy", "script-src 'none'");
+        set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
       }
     }
     [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")]
