@@ -872,12 +872,12 @@ async fn start_inner(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
   for key in collect_decl_provides(decl, env) {
     while !iso.fiber().is_disposed() {
       let (mut cur, mut owner) = (iso.service_provider(&key), None);
-      while let Some(fiber) = cur {
-        if fiber.is_disposed() && fiber.state() != FiberState::Disposed {
-          owner = Some(fiber);
+      while let Some(provider) = cur {
+        if provider.is_disposed() && provider.state() != FiberState::Disposed {
+          owner = Some(provider);
           break;
         }
-        cur = fiber.parent().map(|p| p.fiber().clone());
+        cur = provider.parent();
       }
       let Some(owner) = owner else { break };
       if owner.settle().await != FiberSnapshot::Disposed {

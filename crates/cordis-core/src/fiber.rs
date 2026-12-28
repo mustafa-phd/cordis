@@ -566,8 +566,8 @@ impl Fiber {
   pub(super) fn name_arc(&self) -> Arc<str> {
     if self.inner.is_root { Arc::clone(&ROOT_NAME) } else { read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.clone()).unwrap_or_else(|| Arc::from(format!("fiber#{}", self.inner.id))) }
   }
-  pub fn parent(&self) -> Option<Context> {
-    self.inner.parent.clone()
+  pub(super) fn parent_fiber(&self) -> Option<Fiber> {
+    self.inner.parent.as_ref().map(|p| p.fiber().clone())
   }
   pub fn config(&self) -> AnyArc {
     read(&self.inner.data).config.clone().unwrap_or_else(unit_arc)

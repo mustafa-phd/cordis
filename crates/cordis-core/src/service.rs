@@ -1,6 +1,6 @@
 use crate::{
-  context::Context,
-  fiber::{Disposable, Fiber, FiberInner},
+  context::{Context, RootHandle},
+  fiber::{Disposable, Fiber, FiberInner, FiberSnapshot, FiberState},
   reflect::{Inject, RealmId, check_admission_hashed, declared_provisions, resolve_admission_hashed},
   utils::{
     AnyArc, CachePadded, CoreError, DropGuard, EffectLabel, FastMap, RealmMap, SingleOrMap, hash_seed, hash_str_const,
@@ -405,26 +405,32 @@ impl ServiceRegistryInner {
         return on_root_uniso(self.shard_idx(name_hash, RealmId::SHARED));
       }
       let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
-      return SVC_TLS_CACHE.with(|c| {
-        let sl = &c[tls_idx];
-        (sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid).then(|| {
-          let sf = sl.shard_and_flags.get();
-          on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf)
-        })?
-      });
+      return SVC_TLS_CACHE
+        .try_with(|c| {
+          let sl = &c[tls_idx];
+          (sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid).then(|| {
+            let sf = sl.shard_and_flags.get();
+            on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf)
+          })?
+        })
+        .ok()
+        .flatten();
     }
     let (fiber, (se, ve)) = (ctx.fiber(), ctx.inner.root.adm_epochs(name_hash));
     let (fid, ep_tag, tls_idx) = (fiber.id(), se ^ ve.rotate_left(32), svc_tls_idx(self.id, name_hash, iso_id));
-    SVC_TLS_CACHE.with(|c| {
-      let sl = &c[tls_idx];
-      if sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid && sl.adm_fiber_id.get() == fid && sl.adm_ep_tag.get() == ep_tag {
-        let sf = sl.shard_and_flags.get();
-        if (sf >> 31) == 0 || fiber.is_active_or_unloading() {
-          return on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf);
+    SVC_TLS_CACHE
+      .try_with(|c| {
+        let sl = &c[tls_idx];
+        if sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid && sl.adm_fiber_id.get() == fid && sl.adm_ep_tag.get() == ep_tag {
+          let sf = sl.shard_and_flags.get();
+          if (sf >> 31) == 0 || fiber.is_active_or_unloading() {
+            return on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf);
+          }
         }
-      }
-      None
-    })
+        None
+      })
+      .ok()
+      .flatten()
   }
   #[inline(always)]
   fn fast_typed_slot<S: Service>(&self, ctx: &Context) -> Option<(usize, RealmId)> {
@@ -549,28 +555,6 @@ impl ServiceRegistryInner {
       None => {}
     }
     self.resolve_typed_slow::<S>(ctx)
-  }
-  #[inline]
-  fn try_get<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>) -> Option<Scoped<T>> {
-    let realm = ctx.realm_id(name);
-    let si = self.shard_idx(name_hash, realm);
-    if let Some(tid) = typed
-      && let Some(e) = self.by_type[si].map.load().get(&(tid, realm))
-    {
-      return (provider_visible_to(e.0, &e.4, ctx) && e.2.is_none_or(|c| c(e.1.as_ref(), ctx))).then(|| Self::to_scoped::<T>(ctx, name, &e.1).ok())?;
-    }
-    self
-      .resolve_named_slot(
-        ctx,
-        si,
-        name,
-        realm,
-        false,
-        |e| provider_visible_to(e.provider_is_root, &e.provider, ctx),
-        |_, _, val, chk, _, _| Self::check_and_apply::<T, _>(ctx, name, val.ok_or_else(|| CoreError::NotProvided(name.to_owned()))?, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?,
-      )
-      .ok()
-      .flatten()
   }
   fn checks_pass(checks: &HopChecks, val: &AnyArc, ctx: &Context) -> bool {
     checks.0[..checks.1].iter().all(|c| c.is_none_or(|f| f(val.as_ref(), ctx)))
@@ -721,7 +705,7 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn populate_tls_cache(&self, l: SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<(u64, Weak<dyn Any + Send + Sync>)>) {
-    SVC_TLS_CACHE.with(|c| {
+    _ = SVC_TLS_CACHE.try_with(|c| {
       let sl = &c[svc_tls_idx(self.id, l.1, l.4)];
       sl.reg_id.set(self.id);
       sl.iso_id.set(l.4);
@@ -909,6 +893,38 @@ macro_rules! impl_provide_factory {
   };
 }
 
+#[derive(Clone)]
+pub struct ServiceProvider {
+  fiber: Fiber,
+}
+impl_debug! { ServiceProvider: |s, f| f.debug_struct("ServiceProvider").field("fiber_id", &s.fiber.id()).field("state", &s.fiber.state()).finish(); }
+impl ServiceProvider {
+  pub fn id(&self) -> u64 {
+    self.fiber.id()
+  }
+  pub fn state(&self) -> FiberState {
+    self.fiber.state()
+  }
+  pub fn is_disposed(&self) -> bool {
+    self.fiber.is_disposed()
+  }
+  pub fn is_root(&self) -> bool {
+    self.fiber.is_root()
+  }
+  pub fn parent(&self) -> Option<ServiceProvider> {
+    self.fiber.parent_fiber().map(|fiber| ServiceProvider { fiber })
+  }
+  pub async fn settle(&self) -> FiberSnapshot {
+    self.fiber.settle().await
+  }
+}
+
+impl RootHandle {
+  pub fn service_provider(&self, name: &str) -> Option<Fiber> {
+    self.ctx.service_provider_fiber(name)
+  }
+}
+
 impl Context {
   #[inline(always)]
   pub fn service<S: Service>(&self) -> Result<Scoped<S>, CoreError> {
@@ -919,10 +935,10 @@ impl Context {
   }
   #[inline(always)]
   pub fn get_service<S: Service>(&self) -> Option<Scoped<S>> {
-    self.inner.root.services.try_get::<S>(self, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()))
+    self.service::<S>().ok()
   }
   pub fn get_named<S: Any + Send + Sync + 'static>(&self, name: &str) -> Option<Scoped<S>> {
-    self.inner.root.services.try_get::<S>(self, name, hash_str_const(name), None)
+    self.service_named::<S>(name).ok()
   }
   #[inline(always)]
   pub fn with_service<S: Service, R>(&self, f: impl FnOnce(&S) -> R) -> Result<R, CoreError> {
@@ -950,7 +966,10 @@ impl Context {
   pub fn on_service<F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
     self.on_default::<ServiceEvent, _>(l)
   }
-  pub fn service_provider(&self, name: &str) -> Option<Fiber> {
+  pub fn service_provider(&self, name: &str) -> Option<ServiceProvider> {
+    self.service_provider_fiber(name).map(|fiber| ServiceProvider { fiber })
+  }
+  fn service_provider_fiber(&self, name: &str) -> Option<Fiber> {
     let r = self.realm_id(name);
     self.inner.root.services.by_name[self.inner.root.services.shard_idx(hash_str_const(name), r)].load().get(name, r).map(|e| e.provider.clone())
   }

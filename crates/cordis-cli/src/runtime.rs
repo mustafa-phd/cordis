@@ -302,7 +302,7 @@ impl cordis_template::TemplateSlotResolver for SsrBridgeSlotResolver {
 }
 #[cfg(feature = "ssr")]
 fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
-  let None = ctx.get_named::<cordis_package_wasm::WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_SSR) else { return Ok(()) };
+  let None = ctx.service_provider(cordis_package_wasm::wire::services::SERVICE_SSR) else { return Ok(()) };
   let (br, mut head) = (wasm_bridges::SsrBridge::new(), cordis_ssr::RenderHead::new());
   let (bridge_for_pred, hook_br) = (br.clone(), br.clone());
   head.register_async_fn_when(

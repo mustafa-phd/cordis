@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use cordis_core::prelude::{
   AsyncWildcardEvent, DispatchReport, EventControl, EventListenerKind, EventSubscriber, EventSubscriptions, ListenerInfo, ListenerTrace, MutAsyncMode, MutSyncMode, SkipReason, SkippedListener,
 };
-use cordis_core::{AbortController, AsyncCascadeMode, AsyncMode, Context, CoreError, Disposable, EventKey, EventOptions, SyncMode};
+use cordis_core::{AbortController, AsyncCascadeMode, AsyncMode, Context, CoreError, Disposable, EventKey, EventOptions, RootHandle, SyncMode};
 
 fn assert_invalid_pattern(res: Result<Disposable, CoreError>, pattern: &str) {
   let err = res.expect_err(&format!("expected invalid pattern to be rejected: {pattern}"));
@@ -292,7 +292,7 @@ impl LatchedGate {
 
 #[test]
 fn sync_events_ordering_once_scopes_disposal_and_error_isolation() {
-  let (root, log) = (Context::new(), log_new::<String>());
+  let (root, log) = (RootHandle::new(), log_new::<String>());
   let child = root.with_child_scope();
   let d_child = on_push!(child, Ping, log, |v| format!("child:{v}"), EventOptions::default());
   let _d_global = on_push!(child, Ping, log, |v| format!("global:{v}"), EventOptions::global());
@@ -564,7 +564,7 @@ async fn priority_ordering_lower_number_first_across_all_modes_and_cleanup() {
 
 #[tokio::test]
 async fn mutable_sync_and_async_payloads_stop_propagation_isolation_and_mismatches() {
-  let root = Context::new();
+  let root = RootHandle::new();
   let child = root.with_child_scope();
   let should_stop = Arc::new(AtomicBool::new(true));
   let s1 = Arc::clone(&should_stop);
@@ -661,7 +661,7 @@ async fn listener_introspection_metadata_scopes_cleanup_and_serde_roundtrip() {
   let _ = (std::any::type_name::<MutSyncMode>(), std::any::type_name::<MutAsyncMode>(), EventControl::default());
   fn _assert_prelude_exports<S: EventSubscriber>(_: &EventSubscriptions<'_>, _: S) {}
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let (child, sibling) = (root.with_child_scope(), root.with_child_scope());
   assert!(root.event_names().is_empty() && root.listeners_of::<Ping>().is_empty());
 
@@ -1422,7 +1422,7 @@ fn fast_sync_slice_hot_path_mid_emit_disposal_panic_isolation_and_bail_compat() 
 
 #[test]
 fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
-  let root = Context::new();
+  let root = RootHandle::new();
   let child = root.with_child_scope();
   assert!(root.event_names().is_empty() && !root.has_hooks("*") && !root.has_hooks("user.*") && root.listener_count("*") == 0 && root.listeners("*").is_empty());
 
@@ -1849,7 +1849,7 @@ async fn async_wildcard_priority_ordering_once_error_panic_and_subscriptions() {
   assert!(format!("{sample:?}").contains("order.created") && sample.downcast_payload::<(u64, String)>() == Some(&(7_u64, "ok".to_owned())) && sample.downcast_payload::<i32>().is_none());
   assert!(sample.clone().into_payload::<i32>().is_none() && sample.into_payload::<(u64, String)>().as_deref() == Some(&(7_u64, "ok".to_owned())));
 
-  let (root, order) = (Context::new(), log_new::<String>());
+  let (root, order) = (RootHandle::new(), log_new::<String>());
   let child = root.with_child_scope();
   assert_invalid_pattern(root.on_pattern_async("order", |_| async { Ok(()) }, EventOptions::default()), "order");
   assert_invalid_pattern(root.once_pattern_async("order..*", |_| async { Ok(()) }, EventOptions::default()), "order..*");
@@ -4116,7 +4116,7 @@ async fn work_item_8_ambient_event_bus_tracing_session_and_manual_toggle() {
   cordis_core::event_key!(TraceAsyncBailEv => "trace/async-bail", AsyncMode, i32, Option<i32>);
   cordis_core::event_key!(TraceCascadeEv => "trace/cascade", AsyncCascadeMode, i32, i32);
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let child = root.with_child_scope();
   assert!(!root.is_event_tracing_enabled());
 
@@ -4458,7 +4458,7 @@ fn wave7_concurrent_last_listener_removal_and_dirty_bit_stranding() {
 
 #[test]
 fn wave7_ambient_tracing_ring_buffer_session_isolation_and_leak_race() {
-  let root = Context::new();
+  let root = RootHandle::new();
   assert_eq!(root.event_trace_limit(), 4096);
   root.set_event_trace_limit(3);
   assert_eq!(root.event_trace_limit(), 3);
@@ -4632,7 +4632,7 @@ async fn wave7_traced_forwarding_lazy_emit_with_skips_and_symfony_parity() {
   cordis_core::event_key!(MutAsyncEv => "w7/mut-async", MutAsyncMode, i32);
   cordis_core::event_key!(ChildOnlyEv => "w7/child-only", i32);
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let (child, session) = (root.with_child_scope(), root.trace_events());
   let _d_root = root.on::<Ping, _>(|_| Ok(()), opt_l("root-ping")).unwrap();
   let _d_child = child.on::<Ping, _>(|_| Ok(()), opt_l("child-ping")).unwrap();
@@ -4817,7 +4817,7 @@ async fn emit_async_delivers_to_async_wildcards_and_streams_alongside_exact_list
 
 #[test]
 fn max_listeners_guard_hook_wildcards_and_priority_preservation() {
-  let (root, warnings, order) = (Context::new(), log_new::<cordis_core::MaxListenersWarning>(), log_new::<i32>());
+  let (root, warnings, order) = (RootHandle::new(), log_new::<cordis_core::MaxListenersWarning>(), log_new::<i32>());
   assert_eq!(root.max_listeners(), 0);
   let w = Arc::clone(&warnings);
   root.set_max_listeners_hook(move |warn| w.lock().unwrap().push(warn.clone()));
@@ -5047,7 +5047,7 @@ async fn emit_async_parallel_with_and_traced_parity() {
 #[test]
 fn max_listeners_warns_once_per_crossing_and_resets_when_below_limit() {
   cordis_core::event_key!(FloodEv => "flood.ev", u32);
-  let (root, warnings) = (Context::new(), log_new::<cordis_core::MaxListenersWarning>());
+  let (root, warnings) = (RootHandle::new(), log_new::<cordis_core::MaxListenersWarning>());
   let w = Arc::clone(&warnings);
   root.set_max_listeners_hook(move |warn| w.lock().unwrap().push(warn.clone()));
   root.set_max_listeners(3);
@@ -5349,7 +5349,7 @@ fn p2_scoped_trace_session_isolation_truncation_and_max_listeners_lowering() {
   cordis_core::event_key!(TrEvB => "p2.trace.b", u32);
   cordis_core::event_key!(CapEv => "p2.cap.ev", u32);
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let (ca, cb) = (root.with_child_scope(), root.with_child_scope());
   let (_da, _db) = (ca.on_default::<TrEvA, _>(|_| Ok(())).unwrap(), cb.on_default::<TrEvB, _>(|_| Ok(())).unwrap());
   let (sa, sr) = (ca.trace_events(), root.trace_events());
@@ -5421,7 +5421,7 @@ async fn p2_bail_cascade_traced_all_listeners_order_o1_priority_and_readonly_emi
   assert_eq!(sess.finish().dispatches.len(), 3);
 
   let (r2, child) = {
-    let r = Context::new();
+    let r = RootHandle::new();
     let c = r.with_child_scope();
     (r, c)
   };
@@ -5475,7 +5475,7 @@ async fn remove_all_listeners_modes_scopes_reentrant_drops_streams_and_reregistr
   cordis_core::event_key!(BulkA => "bulk.a", u32);
   cordis_core::event_key!(BulkB => "bulk.b", u32);
 
-  let (root, ha, hb, hw) = (Context::new(), cnt_new(), cnt_new(), cnt_new());
+  let (root, ha, hb, hw) = (RootHandle::new(), cnt_new(), cnt_new(), cnt_new());
   let (child, sibling) = (root.with_child_scope(), root.with_child_scope());
   let d_a1 = on_cnt!(root, BulkA, ha, EventOptions::default());
   let d_ac = on_cnt!(child, BulkA, ha, EventOptions::default());
@@ -5537,7 +5537,7 @@ async fn remove_all_listeners_modes_scopes_reentrant_drops_streams_and_reregistr
   dispose_all([d_once, d_sec]);
 
   // Idempotent on empty bus + all modes + DropCounter + streams + re-registration
-  let r2 = Context::new();
+  let r2 = RootHandle::new();
   assert_eq!(
     (
       r2.remove_all_listeners(None),
@@ -5663,7 +5663,7 @@ async fn emitter_diagnostic_getters_remaining_calls_scoped_fast_paths_and_reentr
   cordis_core::event_key!(ReentWildEv => "reentrant-tls-wild/a", u32);
 
   // 1. EventEmitter diagnostic getters & remaining_calls countdown
-  let root = Context::new();
+  let root = RootHandle::new();
   let (child, rem, cem) = (root.with_child_scope(), root.emitter(), root.with_child_scope());
   let cem = cem.emitter();
   assert!(!rem.is_event_tracing_enabled() && rem.event_trace_limit() == root.event_trace_limit() && rem.max_listeners() == 0 && rem.event_trace_report().is_empty());
@@ -5890,7 +5890,7 @@ async fn emitter_trace_events_and_listener_observer_parity_ordering_panic_safety
     }
   }
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let child = root.with_child_scope();
   let emitter = child.emitter();
   let _d_root = root.on::<ObsSyncEv, _>(|_| Ok(()), opt_l("root-sync")).unwrap();
@@ -6033,7 +6033,7 @@ async fn observer_raii_exit_guard_async_cancellation_all_dispatchers_lifo_and_pa
   }
   let take_log = |log: &Arc<Mutex<Vec<String>>>| std::mem::take(&mut *log.lock().unwrap());
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let log = Arc::new(Mutex::new(Vec::new()));
   root.set_event_listener_observer(LogObserver(Arc::clone(&log)));
 
@@ -6376,7 +6376,7 @@ async fn introspection_parity_wildcard_postcard_mismatch_observer_and_ergonomics
   cordis_core::event_key!(ParMutEv => "scoped/mut", MutSyncMode, u32);
   cordis_core::event_key!(ParAsyncEv => "scoped/async", AsyncMode, u32);
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let child = root.with_child_scope();
   let sibling = root.with_child_scope();
 
@@ -6636,7 +6636,7 @@ fn slow_path_sync_event_dispatch_catches_panics() {
       }
     }
 
-    let root = Context::new();
+    let root = RootHandle::new();
     let obs_errs = log_new::<Option<String>>();
     root.set_event_listener_observer(PanicObs(Arc::clone(&obs_errs)));
     let session = root.trace_events();
@@ -6739,7 +6739,7 @@ async fn event_subscriptions_explicit_false_and_zero_override_defaults() {
   assert_eq!(EventOptions::default(), EventOptions::priority(0));
   assert_eq!(EventOptions::default(), EventOptions::default().with_prepend(false).with_global(false).with_priority(0));
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let child = root.with_child_scope();
   let order = log_new::<&'static str>();
 

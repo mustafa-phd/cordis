@@ -441,7 +441,7 @@ fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
   let parent = root
     .use_component(
       Component::new(move |ctx| {
-        let (cc, gc, hh, gs) = (Arc::clone(&cc), Arc::clone(&gc), Arc::clone(&hh), Arc::clone(&gs));
+        let (cc, gc, hh, gs, gs_chk) = (Arc::clone(&cc), Arc::clone(&gc), Arc::clone(&hh), Arc::clone(&gs), Arc::clone(&gs));
         let child = ctx.use_component(
           Component::new(move |cctx| {
             let _pa = cctx.provide::<SvcA>(Arc::new(SvcA))?;
@@ -480,7 +480,7 @@ fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
           })
           .with_name("sync-child"),
         )?;
-        assert!(child.state() == FiberState::Active && ctx.get_service::<SvcA>().is_some() && ctx.get_service::<SvcB>().is_some());
+        assert!(child.state() == FiberState::Active && child.ctx().get_service::<SvcA>().is_some() && gs_chk.lock().unwrap().as_ref().unwrap().ctx().get_service::<SvcB>().is_some());
         *cs.lock().unwrap() = Some(child);
         Err(CoreError::custom("parent failed outside tokio"))
       })
