@@ -46,7 +46,7 @@ impl PosixRoot {
     self.stripes[(hash as usize) & (WRITE_LOCK_STRIPES - 1)].lock().unwrap_or_else(PoisonError::into_inner)
   }
 
-  pub(crate) fn split_parent_leaf<'a>(&self, rel: &'a Path) -> Result<(&'a Path, &'a OsStr), IntegrityError> {
+  fn split_parent_leaf<'a>(&self, rel: &'a Path) -> Result<(&'a Path, &'a OsStr), IntegrityError> {
     let leaf = rel
       .file_name()
       .filter(|_| rel.components().all(|c| matches!(c, Component::Normal(_))))
@@ -70,7 +70,7 @@ impl PosixRoot {
     f(owned.as_ref().unwrap_or(&self.dir)).map(Some)
   }
 
-  pub(crate) fn with_ensured_dir<R>(&self, rel_dir: &Path, f: impl FnOnce(&CapDir) -> Result<R, IntegrityError>) -> Result<R, IntegrityError> {
+  fn with_ensured_dir<R>(&self, rel_dir: &Path, f: impl FnOnce(&CapDir) -> Result<R, IntegrityError>) -> Result<R, IntegrityError> {
     self.with_dir(rel_dir, true, f)?.ok_or_else(|| self.rel_err(rel_dir, std::io::Error::new(ErrorKind::NotFound, "directory not found")))
   }
 
@@ -126,16 +126,24 @@ impl PosixRoot {
     Err(IntegrityError::Io { path: self.root.join(target_rel).display().to_string(), message: format!("failed to allocate unique temporary {} file", self.kind) })
   }
 
-  pub(crate) fn publish_temp(&self, staged: TempFileGuard, target_parent: &CapDir, target_rel: &Path, target_leaf: &OsStr) -> Result<(), IntegrityError> {
-    (!target_parent.symlink_metadata(Path::new(target_leaf)).is_ok_and(|m| m.file_type().is_symlink()))
-      .then_some(())
-      .ok_or_else(|| IntegrityError::Io { path: self.root.join(target_rel).display().to_string(), message: format!("refusing to traverse symlink inside {} store", self.kind) })?;
-    staged.commit_to(target_parent, target_leaf).map_err(|e| self.rel_err(target_rel, e))
+  pub(crate) fn publish_temp<'a>(&self, staged: TempFileGuard, target_rel: &'a Path) -> Result<&'a Path, IntegrityError> {
+    let (parent, target_leaf) = self.split_parent_leaf(target_rel)?;
+    self.with_ensured_dir(parent, |target_parent| {
+      (!target_parent.symlink_metadata(Path::new(target_leaf)).is_ok_and(|m| m.file_type().is_symlink()))
+        .then_some(())
+        .ok_or_else(|| IntegrityError::Io { path: self.root.join(target_rel).display().to_string(), message: format!("refusing to traverse symlink inside {} store", self.kind) })?;
+      staged.commit_to(target_parent, target_leaf).map_err(|e| self.rel_err(target_rel, e))
+    })?;
+    Ok(parent)
   }
 
   pub(crate) fn remove_file(&self, rel: &Path) -> Result<(), IntegrityError> {
     let (parent, leaf) = self.split_parent_leaf(rel)?;
     self.with_dir(parent, false, |d| d.remove_file(Path::new(leaf)).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(self.rel_err(rel, e)) })).map(|_| ())
+  }
+
+  pub(crate) fn remove_empty_dir(&self, rel: &Path) {
+    let _ = self.split_parent_leaf(rel).and_then(|(gp, leaf)| self.with_dir(gp, false, |c| c.remove_dir(Path::new(leaf)).map_err(|e| self.rel_err(gp, e))));
   }
 
   pub(crate) fn sync_dir(&self, rel_dir: &Path) -> Result<(), IntegrityError> {
@@ -149,9 +157,8 @@ impl PosixRoot {
 
   #[cfg(feature = "c2sp")]
   pub(crate) fn write_atomic_synced(&self, rel: &Path, bytes: &[u8]) -> Result<(), IntegrityError> {
-    let (parent, leaf) = self.split_parent_leaf(rel)?;
     let staged = self.stage_temp(rel, bytes)?;
-    self.with_ensured_dir(parent, |d| self.publish_temp(staged, d, rel, leaf))?;
+    let parent = self.publish_temp(staged, rel)?;
     self.sync_dir(parent)
   }
 

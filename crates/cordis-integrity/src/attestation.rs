@@ -96,17 +96,19 @@ impl DsseEnvelope {
     Self::sign_with(sk, payload_type.into(), payload, true)
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn sign_statement<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>) -> Result<Self, IntegrityError> {
+  fn sign_statement_with<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>, deterministic: bool) -> Result<Self, IntegrityError> {
     statement.validate()?;
     let payload = serde_json::to_vec(statement).map_err(ser_err)?;
-    Self::sign(sk, IN_TOTO_PAYLOAD_TYPE, &payload)
+    Self::sign_with(sk, IN_TOTO_PAYLOAD_TYPE.to_owned(), &payload, deterministic)
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sign_statement<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>) -> Result<Self, IntegrityError> {
+    Self::sign_statement_with(sk, statement, false)
   }
 
   pub fn sign_statement_deterministic<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>) -> Result<Self, IntegrityError> {
-    statement.validate()?;
-    let payload = serde_json::to_vec(statement).map_err(ser_err)?;
-    Self::sign_deterministic(sk, IN_TOTO_PAYLOAD_TYPE, &payload)
+    Self::sign_statement_with(sk, statement, true)
   }
 
   fn validate_bounds(&self) -> Result<(), IntegrityError> {
@@ -197,31 +199,19 @@ impl DsseEnvelope {
     let pae = dsse_pae(&self.payload_type, &payload);
     let mut first_err: Option<IntegrityError> = None;
     for s in &self.signatures {
-      let kid = match Blake3Hash::from_hex(&s.keyid) {
-        Ok(id) => id,
+      let mut step = || -> Result<Blake3Hash, IntegrityError> {
+        let kid = Blake3Hash::from_hex(&s.keyid)?;
+        let pk = resolve(&kid)?;
+        let sig = Self::decode_signature(&s.sig)?;
+        pk.verify_strict(&pae, &sig, DSSE_ML_DSA_65_CONTEXT)?;
+        Ok(kid)
+      };
+      match step() {
+        Ok(kid) => return Ok((kid, payload)),
         Err(e) => {
           let _ = first_err.get_or_insert(e);
-          continue;
         }
-      };
-      let pk = match resolve(&kid) {
-        Ok(pk) => pk,
-        Err(e) => {
-          let _ = first_err.get_or_insert(e);
-          continue;
-        }
-      };
-      let sig = match Self::decode_signature(&s.sig) {
-        Ok(sig) => sig,
-        Err(e) => {
-          let _ = first_err.get_or_insert(e);
-          continue;
-        }
-      };
-      if pk.verify_strict(&pae, &sig, DSSE_ML_DSA_65_CONTEXT).is_ok() {
-        return Ok((kid, payload));
       }
-      let _ = first_err.get_or_insert(IntegrityError::VerificationFailed);
     }
     Err(if collapse_err { IntegrityError::VerificationFailed } else { first_err.unwrap_or(IntegrityError::VerificationFailed) })
   }

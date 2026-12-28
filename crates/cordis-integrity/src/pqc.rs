@@ -67,13 +67,13 @@ fn de_fixed_bytes<'de, const N: usize, T, D: serde::Deserializer<'de>>(d: D, lab
   d.deserialize_bytes(FixedVisitor::<N, T>(label, parse, err))
 }
 #[derive(Clone, Copy)]
-pub(crate) struct MlDsa65PublicKeySeed<'a>(pub(crate) Option<&'a ErrorSlot>);
+struct MlDsa65PublicKeySeed<'a>(Option<&'a ErrorSlot>);
 impl_seq_seed!(
   MlDsa65PublicKeySeed<'_> => MlDsa65PublicKey,
   de: |s, d| de_fixed_bytes::<ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, D>(d, "ML-DSA-65 public key", MlDsa65PublicKey::try_from_slice, s.0)
 );
 #[derive(Clone, Copy)]
-pub(crate) struct MlDsa65SignatureSeed<'a>(pub(crate) Option<&'a ErrorSlot>);
+struct MlDsa65SignatureSeed<'a>(Option<&'a ErrorSlot>);
 impl_seq_seed!(
   MlDsa65SignatureSeed<'_> => MlDsa65Signature,
   de: |s, d| de_fixed_bytes::<ML_DSA_65_SIGNATURE_LEN, MlDsa65Signature, D>(d, "ML-DSA-65 signature", MlDsa65Signature::try_from_slice, s.0)
@@ -252,6 +252,11 @@ macro_rules! impl_pqc_keypair {
   };
 }
 impl_pqc_arc_bytes!(MlDsa65Signature, ML_DSA_65_SIGNATURE_LEN, "ML-DSA-65 signature");
+impl MlDsa65Signature {
+  pub(crate) fn de_seed<'a>(err: Option<&'a ErrorSlot>) -> impl for<'de> de::DeserializeSeed<'de, Value = Self> + Copy + use<'a> {
+    MlDsa65SignatureSeed(err)
+  }
+}
 impl_pqc_public_key!(
   MlDsa65PublicKey,
   MlDsa65PublicKeyInner,
@@ -262,6 +267,9 @@ impl_pqc_public_key!(
   |_k| OnceLock::new()
 );
 impl MlDsa65PublicKey {
+  pub(crate) fn de_seed<'a>(err: Option<&'a ErrorSlot>) -> impl for<'de> de::DeserializeSeed<'de, Value = Self> + Copy + use<'a> {
+    MlDsa65PublicKeySeed(err)
+  }
   #[must_use]
   pub fn verify(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> bool {
     ctx.len() <= ML_DSA_65_MAX_CONTEXT_LEN && self.inner.verify_cache.get_or_init(|| Box::new(ExpandedVerifyKey::from_pk_bytes(&self.inner.bytes))).verify(msg, sig.as_bytes(), ctx)
@@ -445,11 +453,11 @@ impl<B: Serialize> SignedEnvelope<B> {
     encode_postcard_bounded(self, max_bytes).map_err(|e| map_decode_err(e, "postcard bytes", "signed envelope"))
   }
 }
-pub(crate) struct SignedEnvelopeSeed<'a, S> {
-  pub(crate) expected_version: u16,
-  pub(crate) label: &'a str,
-  pub(crate) err: &'a ErrorSlot,
-  pub(crate) body_seed: S,
+struct SignedEnvelopeSeed<'a, S> {
+  expected_version: u16,
+  label: &'a str,
+  err: &'a ErrorSlot,
+  body_seed: S,
 }
 impl<'de, S: de::DeserializeSeed<'de>> Visitor<'de> for SignedEnvelopeSeed<'_, S> {
   type Value = SignedEnvelope<S::Value>;
@@ -459,10 +467,10 @@ impl<'de, S: de::DeserializeSeed<'de>> Visitor<'de> for SignedEnvelopeSeed<'_, S
   fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
     let Self { expected_version, label, err, body_seed } = self;
     let version: u16 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &label))?;
-    err.check(check_version(version, expected_version, label))?;
+    slot_check(Some(err), check_version(version, expected_version, label))?;
     let key_id: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &label))?;
     let body = seq.next_element_seed(body_seed)?.ok_or_else(|| de::Error::invalid_length(2, &label))?;
-    let signature = seq.next_element_seed(MlDsa65SignatureSeed(Some(err)))?.ok_or_else(|| de::Error::invalid_length(3, &label))?;
+    let signature = seq.next_element_seed(MlDsa65Signature::de_seed(Some(err)))?.ok_or_else(|| de::Error::invalid_length(3, &label))?;
     Ok(SignedEnvelope { version, key_id, body, signature })
   }
 }
@@ -472,12 +480,20 @@ impl<'de, S: de::DeserializeSeed<'de>> de::DeserializeSeed<'de> for SignedEnvelo
     d.deserialize_struct("SignedEnvelope", &["version", "key_id", "body", "signature"], self)
   }
 }
+impl<B> SignedEnvelope<B> {
+  pub(crate) fn de_seed<'a, S>(expected_version: u16, label: &'a str, err: &'a ErrorSlot, body_seed: S) -> impl for<'de> de::DeserializeSeed<'de, Value = Self> + use<'a, B, S>
+  where
+    S: for<'de> de::DeserializeSeed<'de, Value = B>,
+  {
+    SignedEnvelopeSeed { expected_version, label, err, body_seed }
+  }
+}
 impl<B: DeserializeOwned> SignedEnvelope<B> {
   pub fn from_postcard(bytes: &[u8], expected_version: u16, label: &str) -> Result<Self, IntegrityError> {
     Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES, expected_version, label)
   }
   pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize, expected_version: u16, label: &str) -> Result<Self, IntegrityError> {
-    let err = ErrorSlot::new();
+    let err = ErrorSlot::default();
     let seed = SignedEnvelopeSeed { expected_version, label, err: &err, body_seed: core::marker::PhantomData::<B> };
     decode_postcard_canonical_seed_with_limits(seed, bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH, "postcard bytes", label, &err)
   }
