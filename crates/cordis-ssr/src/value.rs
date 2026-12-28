@@ -1,8 +1,10 @@
 use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec, vec::Vec};
 use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_bounded, encode_postcard};
 use core::fmt;
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "json")]
 use serde::{
-  Deserialize, Serialize, Serializer,
+  Serializer,
   ser::{SerializeMap, SerializeSeq},
 };
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
@@ -48,6 +50,7 @@ impl TemplateValue {
   pub fn from_postcard_map(bytes: &[u8]) -> Result<std::collections::HashMap<String, Self>, PostcardDecodeError> {
     decode_postcard_bounded(bytes)
   }
+  #[cfg(feature = "json")]
   pub fn to_json_string(&self) -> String {
     serde_json::to_string(&JsonVal(self, 0)).unwrap_or_default()
   }
@@ -136,7 +139,10 @@ impl fmt::Display for TemplateValue {
       Self::Int(n) => write!(f, "{n}"),
       Self::Float(fl) => write!(f, "{fl}"),
       Self::String(s) => f.write_str(s),
+      #[cfg(feature = "json")]
       Self::List(_) | Self::Map(_) => f.write_str(&self.to_json_string()),
+      #[cfg(not(feature = "json"))]
+      Self::List(_) | Self::Map(_) => fmt::Debug::fmt(self, f),
     }
   }
 }
@@ -163,7 +169,9 @@ impl_from_tv!(
   Vec<TemplateValue> => List,
   BTreeMap<String, TemplateValue> => Map,
 );
+#[cfg(feature = "json")]
 struct JsonVal<'a>(&'a TemplateValue, usize);
+#[cfg(feature = "json")]
 impl Serialize for JsonVal<'_> {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     match self.0 {
