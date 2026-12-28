@@ -361,7 +361,7 @@ impl ResponseMeta {
       && self.try_mutate(|g| g.try_set_header(name, value, replace))
   }
   pub(crate) fn append_validated_link_header(&self, value: String) -> bool {
-    value.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && self.try_mutate(|g| g.try_set_header("link".into(), value, false))
+    value.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && is_valid_http_field_value(&value) && self.try_mutate(|g| g.try_set_header("link".into(), value, false))
   }
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
     let raw = location.into();

@@ -6436,26 +6436,26 @@ async fn ppr_prerender_serialize_and_resume_end_to_end() {
 
   // Prerender shell.
   let state = prerender(shell).await.expect("prerender must succeed");
-  assert_eq!(state.slots.len(), 2);
-  assert_eq!(state.slots[0].key, "cart");
-  assert_eq!(state.slots[1].key, "recs");
-  assert!(state.prelude.contains("Static Catalog Header"));
-  assert!(state.prelude.contains("Prerendered Static Section"));
-  assert!(state.prelude.contains(r#"<template id="cordis-s-0" data-cordis-s="0"></template><div class="skel">Loading cart...</div><!--/cordis-s-0-->"#));
-  assert!(state.prelude.contains(r#"<template id="cordis-s-1" data-cordis-s="1"></template><div>Loading recs...</div><!--/cordis-s-1-->"#));
+  assert_eq!(state.slots().len(), 2);
+  assert_eq!(state.slots()[0].key(), "cart");
+  assert_eq!(state.slots()[1].key(), "recs");
+  assert!(state.prelude().contains("Static Catalog Header"));
+  assert!(state.prelude().contains("Prerendered Static Section"));
+  assert!(state.prelude().contains(r#"<template id="cordis-s-0" data-cordis-s="0"></template><div class="skel">Loading cart...</div><!--/cordis-s-0-->"#));
+  assert!(state.prelude().contains(r#"<template id="cordis-s-1" data-cordis-s="1"></template><div>Loading recs...</div><!--/cordis-s-1-->"#));
   // Prelude must NOT contain swap runtime, island runtime, or stale nonces.
-  assert!(!state.prelude.contains("window.$cordisRC"));
-  assert!(!state.prelude.contains("nonce=\""));
-  assert!(state.has_island);
-  assert!(state.link_headers.iter().any(|h| h.contains("/static.css")));
-  assert!(state.link_headers.iter().any(|h| h.contains("/hero.webp")));
+  assert!(!state.prelude().contains("window.$cordisRC"));
+  assert!(!state.prelude().contains("nonce=\""));
+  assert!(state.has_island());
+  assert!(state.link_headers().iter().any(|h| h.contains("/static.css")));
+  assert!(state.link_headers().iter().any(|h| h.contains("/hero.webp")));
 
   // Binary postcard round-trip + O(1) lookup + corrupted/limit rejection.
   let bytes = state.to_bytes().expect("to_bytes");
   let restored = PostponedState::from_bytes(&bytes).expect("from_bytes");
-  assert_eq!(restored.slots.len(), 2);
-  assert_eq!(restored.slot(0).map(|s| s.key.as_str()), Some("cart"));
-  assert_eq!(restored.slot(1).map(|s| s.key.as_str()), Some("recs"));
+  assert_eq!(restored.slots().len(), 2);
+  assert_eq!(restored.slot(0).map(|s| s.key()), Some("cart"));
+  assert_eq!(restored.slot(1).map(|s| s.key()), Some("recs"));
   assert!(restored.slot(2).is_none());
   let idx = restored.build_slot_index();
   assert_eq!(idx.get("cart").copied(), Some(0));
@@ -6589,5 +6589,200 @@ async fn inflight_small_to_spilled_over_64_boundaries_and_link_header_dedup() {
   let html = drain_html_stream(prep.into_stream()).await.expect("stream");
   for i in 0..70 {
     assert!(html.contains(&format!("resolved-{i}")), "missing resolved boundary {i}");
+  }
+}
+
+#[derive(serde::Serialize)]
+struct WirePostponedSlot {
+  id: u64,
+  key: String,
+  is_head: bool,
+  error_fallback_html: Option<String>,
+  error_fallback_nonce_offsets: Vec<usize>,
+  error_fallback_has_island: bool,
+}
+
+#[derive(serde::Serialize)]
+struct WirePostponedState {
+  prelude: String,
+  tail: Option<String>,
+  slots: Vec<WirePostponedSlot>,
+  nonce_offsets: Vec<usize>,
+  head_keys: Vec<u8>,
+  has_island: bool,
+  link_headers: Vec<String>,
+  emitted_bytes: usize,
+  next_id: u64,
+}
+
+#[test]
+fn ppr_from_bytes_rejects_injected_link_headers_and_corrupt_offsets() {
+  use cordis_ssr::PostponedState;
+
+  let base = || WirePostponedState {
+    prelude: "<script>ok()</script>€".into(),
+    tail: None,
+    slots: vec![WirePostponedSlot {
+      id: 0,
+      key: "s".into(),
+      is_head: false,
+      error_fallback_html: Some("<script>fb()</script>€".into()),
+      error_fallback_nonce_offsets: vec![7],
+      error_fallback_has_island: false,
+    }],
+    nonce_offsets: vec![7],
+    head_keys: Vec::new(),
+    has_island: false,
+    link_headers: vec!["</app.css>; rel=preload; as=style".into(), "</mod.js>; rel=modulepreload; crossorigin=anonymous".into()],
+    emitted_bytes: 24,
+    next_id: 1,
+  };
+
+  // Sanity check: canonical wire state decodes and validates.
+  let ok_bytes = postcard::to_allocvec(&base()).expect("encode");
+  let parsed = PostponedState::from_bytes(&ok_bytes).expect("valid wire state must decode");
+  assert_eq!(parsed.link_headers().len(), 2);
+  assert_eq!(parsed.slots()[0].error_fallback_nonce_offsets(), &[7]);
+  assert!(!parsed.slots()[0].error_fallback_has_island());
+
+  // Malicious / invalid Link headers must be rejected with SsrError::Codec.
+  let bad_links = [
+    "</a.css>; rel=preload; as=style\r\nX-Injected: 1",
+    "</a.css>; rel=preload; as=style\nSet-Cookie: a=b",
+    "</a.css>; rel=preload; as=style\rX-Bad: 1",
+    "</a.css>; rel=preload; as=style\0",
+    "</a.css>; rel=preload; as=style\x7f",
+    "<https://evil.example/a.css>; rel=preload; as=style",
+    "<//evil.example/a.css>; rel=preload; as=style",
+    "</a.css>; rel=preload",
+    "</a.css>; rel=preload; as=evil",
+    "</a.css>; rel=modulepreload; as=script",
+    "</a.css>; rel=stylesheet",
+    "</a.css>; rel=preload; as=style; crossorigin=evil",
+    "</a.css>; rel=preload; as=style; foo=bar",
+    "not-a-link-header",
+    &format!("</{}>; rel=preload; as=style", "a".repeat(9000)),
+  ];
+  for bad in bad_links {
+    let mut w = base();
+    w.link_headers = vec![bad.to_owned()];
+    let bytes = postcard::to_allocvec(&w).expect("encode");
+    let err = PostponedState::from_bytes(&bytes);
+    assert!(matches!(err, Err(SsrError::Codec(_))), "expected Codec error for link header {bad:?}, got {err:?}");
+  }
+
+  // Corrupt prelude nonce_offsets: out-of-bounds, non-char-boundary (inside 3-byte '€'), decreasing.
+  for bad_offsets in [vec![999], vec![22], vec![7, 3]] {
+    let mut w = base();
+    w.nonce_offsets = bad_offsets.clone();
+    let bytes = postcard::to_allocvec(&w).expect("encode");
+    let err = PostponedState::from_bytes(&bytes);
+    assert!(matches!(err, Err(SsrError::Codec(_))), "expected Codec error for prelude offsets {bad_offsets:?}, got {err:?}");
+  }
+
+  // Corrupt error_fallback_nonce_offsets: out-of-bounds, non-char-boundary, decreasing.
+  for bad_offsets in [vec![999], vec![22], vec![7, 3]] {
+    let mut w = base();
+    w.slots[0].error_fallback_nonce_offsets = bad_offsets.clone();
+    let bytes = postcard::to_allocvec(&w).expect("encode");
+    let err = PostponedState::from_bytes(&bytes);
+    assert!(matches!(err, Err(SsrError::Codec(_))), "expected Codec error for fallback offsets {bad_offsets:?}, got {err:?}");
+  }
+
+  // Fallback metadata without error_fallback_html must fail validation.
+  let mut w_meta = base();
+  w_meta.slots[0].error_fallback_html = None;
+  w_meta.slots[0].error_fallback_nonce_offsets = vec![0];
+  let err = PostponedState::from_bytes(&postcard::to_allocvec(&w_meta).expect("encode"));
+  assert!(matches!(err, Err(SsrError::Codec(_))), "expected Codec error for orphan fallback offsets, got {err:?}");
+
+  let mut w_isl = base();
+  w_isl.slots[0].error_fallback_html = None;
+  w_isl.slots[0].error_fallback_nonce_offsets = Vec::new();
+  w_isl.slots[0].error_fallback_has_island = true;
+  let err = PostponedState::from_bytes(&postcard::to_allocvec(&w_isl).expect("encode"));
+  assert!(matches!(err, Err(SsrError::Codec(_))), "expected Codec error for orphan fallback island flag, got {err:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ppr_error_fallback_splices_nonces_and_emits_island_runtime() {
+  use cordis_ssr::{PostponedSlots, PostponedState, island, postpone_with_fallback, prerender, resume};
+
+  let fb = fragment([h("style").text(".fb{color:red}"), h("script").text("window.__FB__=1;"), island("FallbackWidget", br#"{"ok":true}"#.to_vec(), None, h("div").text("fb-island-body"))]);
+  let shell = document("en", h("head").child(title("FB Nonce Test")), h("body").child(postpone_with_fallback("dyn", h("span").text("loading"), Some(fb))));
+  let state = prerender(shell).await.expect("prerender");
+  assert!(!state.has_island(), "static shell has no island");
+  assert!(state.slots()[0].error_fallback_has_island(), "fallback island must be recorded");
+  assert_eq!(state.slots()[0].error_fallback_nonce_offsets().len(), 2, "both <style> and <script> offsets must be recorded");
+
+  let restored = PostponedState::from_bytes(&state.to_bytes().expect("to_bytes")).expect("from_bytes");
+  let nonce = "nonceFALLBACK123456789";
+
+  // Trigger error fallback in OutOfOrder mode: must splice nonce into fallback tags AND emit ISLAND_RUNTIME_BODY.
+  let slots_fail = PostponedSlots::new().try_insert("dyn", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) });
+  let html_ooo = drain_html_stream(resume(&restored, slots_fail, RenderOptions::new().with_nonce(nonce).with_error_mode(ErrorMode::Fallback))).await.expect("ooo fallback");
+  assert!(html_ooo.contains(&format!(r#"<style nonce="{nonce}">.fb{{color:red}}</style>"#)), "missing style nonce in OOO fallback: {html_ooo}");
+  assert!(html_ooo.contains(&format!(r#"<script nonce="{nonce}">window.__FB__=1;</script>"#)), "missing script nonce in OOO fallback: {html_ooo}");
+  assert!(html_ooo.contains("FallbackWidget"), "missing fallback island markup");
+  assert!(html_ooo.contains("cordis-island"), "missing island custom element");
+  assert!(html_ooo.contains("customElements.define"), "ISLAND_RUNTIME_BODY must be emitted when fallback island triggers");
+
+  // Trigger error fallback in InOrder mode (bot): must also splice nonces AND emit ISLAND_RUNTIME_BODY without SWAP_RUNTIME_BODY.
+  let slots_fail_io = PostponedSlots::new().try_insert("dyn", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) });
+  let html_io = drain_html_stream(resume(&restored, slots_fail_io, RenderOptions::new().with_nonce(nonce).with_error_mode(ErrorMode::Fallback).with_user_agent(Some("Googlebot"))))
+    .await
+    .expect("in-order fallback");
+  assert!(html_io.contains(&format!(r#"<style nonce="{nonce}">.fb{{color:red}}</style>"#)), "missing style nonce in InOrder fallback: {html_io}");
+  assert!(html_io.contains(&format!(r#"<script nonce="{nonce}">window.__FB__=1;</script>"#)), "missing script nonce in InOrder fallback: {html_io}");
+  assert!(html_io.contains("customElements.define"), "ISLAND_RUNTIME_BODY must be emitted in InOrder fallback");
+  assert!(!html_io.contains("window.$cordisRC"), "InOrder bot resume must not emit SWAP_RUNTIME_BODY");
+
+  // When slot succeeds (no fallback), ISLAND_RUNTIME_BODY must NOT be emitted unnecessarily.
+  let slots_ok = PostponedSlots::new().insert("dyn", async { h("p").text("healthy") });
+  let html_ok = drain_html_stream(resume(&restored, slots_ok, RenderOptions::new().with_nonce(nonce))).await.expect("ok");
+  assert!(html_ok.contains("healthy"));
+  assert!(!html_ok.contains("customElements.define"), "island runtime must not be emitted when fallback did not trigger");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ppr_resume_honors_in_order_streaming_for_bots() {
+  use cordis_ssr::{PostponedSlots, postpone, prerender, resume};
+
+  let shell = document(
+    "en",
+    h("head").child(title("Bot PPR")).child(h("script").text("window.__HEAD__=1;")),
+    h("body")
+      .child(h("header").text("Top"))
+      .child(postpone("first", h("span").text("loading-1")))
+      .child(h("main").text("Middle"))
+      .child(postpone("second", h("span").text("loading-2")))
+      .child(h("footer").text("Bottom")),
+  );
+  let state = prerender(shell).await.expect("prerender");
+  let nonce = "nonceGOOGLEBOT12345678";
+
+  for opts in [
+    RenderOptions::new().with_nonce(nonce).with_user_agent(Some("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)")),
+    RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder),
+  ] {
+    let slots = PostponedSlots::new()
+      .insert("first", async {
+        tokio::task::yield_now().await;
+        h("section").text("Slot-One-Content")
+      })
+      .insert("second", async { h("section").text("Slot-Two-Content") });
+    let html = drain_html_stream(resume(&state, slots, opts)).await.expect("in-order resume");
+    assert!(!html.contains("window.$cordisRC"), "InOrder resume must NOT emit SWAP_RUNTIME_BODY: {html}");
+    assert!(!html.contains("loading-1") && !html.contains("loading-2"), "InOrder resume must replace loading fallbacks: {html}");
+    assert!(!html.contains("data-cordis-s"), "InOrder resume must not leave placeholder templates: {html}");
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}">window.__HEAD__=1;</script>"#)), "prelude nonce must be spliced");
+    let p_top = html.find("<header>Top</header>").expect("top");
+    let p_s1 = html.find("<section>Slot-One-Content</section>").expect("slot 1");
+    let p_mid = html.find("<main>Middle</main>").expect("middle");
+    let p_s2 = html.find("<section>Slot-Two-Content</section>").expect("slot 2");
+    let p_bot = html.find("<footer>Bottom</footer>").expect("bottom");
+    assert!(p_top < p_s1 && p_s1 < p_mid && p_mid < p_s2 && p_s2 < p_bot, "slots must appear in exact document order: {html}");
   }
 }

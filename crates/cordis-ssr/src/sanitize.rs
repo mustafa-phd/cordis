@@ -3,7 +3,7 @@ use crate::{
   html::Attrs,
   http::{allowlisted_preload_params, is_protocol_relative, is_same_origin_path, lookup_sorted},
 };
-use memchr::{memchr, memchr2};
+use memchr::memchr;
 use std::{borrow::Cow, prelude::v1::*};
 #[inline]
 pub(crate) fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
@@ -440,19 +440,30 @@ fn scan_srcset_url_end(b: &[u8], mut i: usize) -> usize {
     }
     i += 8;
   }
-  rem.iter().position(u8::is_ascii_whitespace).map_or(b.len(), |j| i + j)
+  for &c in rem {
+    if c.is_ascii_whitespace() {
+      return i;
+    }
+    i += 1;
+  }
+  b.len()
 }
 #[inline]
 pub fn visit_sanitized_srcset_attr<E>(src: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
   let (b, mut i, mut clean_start) = (src.as_bytes(), 0usize, 0usize);
   while i < b.len() {
-    i += b[i..].iter().take_while(|&&c| c.is_ascii_whitespace() || c == b',').count();
+    while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+      i += 1;
+    }
     if i >= b.len() {
       break;
     }
     let url_start = i;
     i = scan_srcset_url_end(b, i);
-    let trimmed_end = i - b[url_start..i].iter().rev().take_while(|&&c| c == b',').count();
+    let mut trimmed_end = i;
+    while trimmed_end > url_start && b[trimmed_end - 1] == b',' {
+      trimmed_end -= 1;
+    }
     let trimmed = &src[url_start..trimmed_end];
     let sanitized = if b[url_start] <= 0x20 { sanitize_url_slice(trimmed) } else { sanitize_trimmed_url(trimmed) };
     if sanitized.as_ptr() != trimmed.as_ptr() || sanitized.len() != trimmed.len() {
@@ -465,15 +476,20 @@ pub fn visit_sanitized_srcset_attr<E>(src: &str, mut emit: impl FnMut(&str) -> R
       clean_start = trimmed_end;
     }
     if trimmed_end == i {
-      i = loop {
-        let Some(rel) = memchr2(b',', b'(', &b[i..]) else { break b.len() };
-        i += rel;
-        if b[i] == b',' {
-          break i + 1;
+      while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if c == b',' {
+          break;
         }
-        let Some(close) = memchr(b')', &b[i + 1..]) else { break b.len() };
-        i += close + 2;
-      };
+        if c == b'(' {
+          let Some(close) = memchr(b')', &b[i..]) else {
+            i = b.len();
+            break;
+          };
+          i += close + 1;
+        }
+      }
     }
   }
   if clean_start < b.len() {

@@ -139,7 +139,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
     }
     base += 8;
   }
-  if !rem.is_empty() {
+  if !rem.is_empty() && rem.iter().any(|&c| is_esc_byte::<ATTR>(c)) {
     write_escaped_html_tail::<ATTR>(s, last, base, o);
   } else if last < b.len() {
     o.push_str(&s[last..]);
@@ -189,7 +189,7 @@ fn simd_acc_16<const ATTR: bool>(chunk: &[u8; 16], acc: &mut [u8; 16]) {
     acc[i] |= if ATTR { u8::from(((c & 0xFE) == 0x26) | ((c & 0xFD) == 0x3C) | (c == b'"')) } else { u8::from(((c & 0xFD) == 0x3C) | (c == b'&')) };
   }
 }
-#[inline]
+#[inline(always)]
 fn find_html_escape_simd<const ATTR: bool>(b: &[u8]) -> Option<usize> {
   let (chunks, rem) = b.as_chunks::<16>();
   let mut acc = [0u8; 16];
@@ -197,7 +197,7 @@ fn find_html_escape_simd<const ATTR: bool>(b: &[u8]) -> Option<usize> {
     simd_acc_16::<ATTR>(chunk, &mut acc);
   }
   if !rem.is_empty()
-    && let Ok(tail) = <&[u8; 16]>::try_from(&b[b.len() - 16..])
+    && let Some(tail) = b.last_chunk::<16>()
   {
     simd_acc_16::<ATTR>(tail, &mut acc);
   }
