@@ -679,13 +679,7 @@ define_router!(
     found(e, params) => self.run_mw(request, params, |req, p, s| (e.handler)(req, p, s)),
     fallback(fb, params) => self.run_mw(request, params, fb),
     err(resp) => self.run_mw(request, RouteParams::default(), |_, _, _| resp.clone()),
-    finish(mut resp) => {
-      if is_head {
-        resp.body.clear();
-        resp.trailers = None;
-      }
-      resp
-    }
+    finish(resp) => super::finalize_response(resp, is_head)
   }
 );
 define_router!(
