@@ -138,8 +138,22 @@ fn typed_server_and_ssr_callbacks_streaming_and_cleanup() {
     let props_bytes = encode(&("alice", 3u32)).unwrap();
     let rendered: String = dispatch_typed(SERVICE_SSR, "slot:banner", &("header", props_bytes.as_slice())).unwrap();
     assert_eq!(rendered, "[header] alice (3)");
+    rpc::ssr::on_slot_provider_fragment("slot:card", |slot, props| {
+      let (user, _): (String, u32) = decode(&props).map_err(|e| e.to_string())?;
+      Ok(ssr::FragmentBody::Nodes(vec![ssr::HtmlNode::element("section").attr("data-slot", slot).child(user)]))
+    });
+    let body: ssr::FragmentBody = dispatch_typed(SERVICE_SSR, "slot:card", &("hero", props_bytes.as_slice())).unwrap();
+    assert_eq!(body, ssr::FragmentBody::Nodes(vec![ssr::HtmlNode::element("section").attr("data-slot", "hero").child("alice")]));
+    rpc::ssr::on_template_helper("helper:upper", |args| match args.first() {
+      Some(ssr::TemplateValue::String(s)) => Ok(ssr::TemplateValue::String(s.to_ascii_uppercase())),
+      _ => Ok(ssr::TemplateValue::Null),
+    });
+    let helper_out: ssr::TemplateValue = dispatch_typed(SERVICE_SSR, "helper:upper", &vec![ssr::TemplateValue::String("cordis".into())]).unwrap();
+    assert_eq!(helper_out, ssr::TemplateValue::String("CORDIS".into()));
     assert!(rpc::ssr::off_head_hook("head:seo") && !rpc::ssr::off_head_hook("head:seo"));
     assert!(rpc::ssr::off_slot_provider("slot:banner") && !rpc::ssr::off_slot_provider("slot:banner"));
+    assert!(rpc::ssr::off_slot_provider("slot:card") && !rpc::ssr::off_slot_provider("slot:card"));
+    assert!(rpc::ssr::off_template_helper("helper:upper") && !rpc::ssr::off_template_helper("helper:upper"));
   }
 }
 #[test]
@@ -185,7 +199,10 @@ fn borrowed_rpc_request_tuples_match_owned_wire_structs() {
   assert_parity(&("API_URL",), &variables::VariableGetRequest { key: "API_URL".into() });
   assert_parity(&("GET", "/items", "ev.items"), &server::RegisterRouteRequest { method: "GET".into(), path: "/items".into(), event_name: "ev.items".into() });
   #[cfg(feature = "ssr")]
-  assert_parity(&("head.seo", 10i32), &ssr::RegisterHeadHookRequest { event_name: "head.seo".into(), priority: 10 });
+  {
+    assert_parity(&("head.seo", 10i32), &ssr::RegisterHeadHookRequest { event_name: "head.seo".into(), priority: 10 });
+    assert_parity(&("shout", "ev.shout"), &ssr::RegisterTemplateHelperRequest { helper_name: "shout".into(), event_name: "ev.shout".into() });
+  }
 }
 #[test]
 fn native_stubs_rpc_clients_logger_kv_and_stream_guards() {
@@ -231,8 +248,10 @@ fn native_stubs_rpc_clients_logger_kv_and_stream_guards() {
     check_unsup! {
       rpc::ssr::register_head_hook_handler("ev:head", 0, |_, _| Ok(Vec::new()));
       rpc::ssr::register_slot_provider_handler("main", "ev:slot", 0, |_, _| Ok(String::new()));
+      rpc::ssr::register_slot_provider_fragment_handler("main", "ev:slot_frag", 0, |_, _| Ok(ssr::FragmentBody::Text(String::new())));
+      rpc::ssr::register_template_helper_handler("fmt", "ev:helper", |_| Ok(ssr::TemplateValue::Null));
     }
-    assert!(!rpc::ssr::off_head_hook("ev:head") && !rpc::ssr::off_slot_provider("ev:slot"));
+    assert!(!rpc::ssr::off_head_hook("ev:head") && !rpc::ssr::off_slot_provider("ev:slot") && !rpc::ssr::off_slot_provider("ev:slot_frag") && !rpc::ssr::off_template_helper("ev:helper"));
   }
   let (owned, bytes) = (String::from("/tmp/file"), b"hello".to_vec());
   check_unsup! {
@@ -255,6 +274,7 @@ fn native_stubs_rpc_clients_logger_kv_and_stream_guards() {
   check_unsup! {
     rpc::ssr::register_head_hook("h", 0); rpc::ssr::unregister_head_hook(1);
     rpc::ssr::register_slot_provider("s", ssr::SlotProviderSource::Text("hi".into()), 0); rpc::ssr::unregister_slot_provider(1);
+    rpc::ssr::register_template_helper("h", "ev:h"); rpc::ssr::unregister_template_helper(1);
     rpc::ssr::render_fragment(&ssr::RenderFragmentRequest { fragment: "f".into(), path: "/".into(), props: Vec::new() });
     rpc::ssr::render_template(&ssr::RenderTemplateRequest { template_id: "t".into(), props: Vec::new() });
   }

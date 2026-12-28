@@ -2810,3 +2810,118 @@ fn kv_store_btreeset_index_ordering_prefix_cursor_ttl_batch_and_snapshot() {
   assert_eq!(restored.list_keys("s", None), vec!["app:02", "user:00", "user:03"]);
   assert_eq!(restored.get("s", "user:00").as_deref(), Some(b"u0".as_slice()));
 }
+
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test]
+async fn ssr_independent_slot_quota_structured_html_validation_and_wasm_helper_lifecycle() {
+  use cordis_package_wasm::bridges::ssr::{MAX_SLOT_HTML_DEPTH, SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::manifest::WasmManifestLimits;
+  use cordis_package_wasm::wire::services::SERVICE_SSR;
+  use cordis_package_wasm::wire::services::ssr::{
+    FragmentBody, HtmlNode, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RegisterTemplateHelperRequest,
+    RegisterTemplateHelperResponse, RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, TemplateValue,
+  };
+  use cordis_template::TemplateService;
+
+  // 1. Manifest validation rejects zero for max_slot_providers_per_plugin and max_template_helpers_per_plugin.
+  assert!(WasmManifestLimits { max_slot_providers_per_plugin: Some(0), ..Default::default() }.validate().is_err());
+  assert!(WasmManifestLimits { max_template_helpers_per_plugin: Some(0), ..Default::default() }.validate().is_err());
+
+  // 2. Independent max_slot_providers_per_plugin vs max_head_hooks_per_plugin enforcement.
+  let bridge = SsrBridge::new();
+  let svc = ssr_rpc_service(bridge.clone());
+  let limits = WasmResourceLimits { max_head_hooks_per_plugin: 1, max_slot_providers_per_plugin: 3, ..Default::default() };
+  let caller = WasmRpcCallerContext::for_plugin(10, Arc::new(HashSet::new()), &limits);
+  let _: RegisterHeadHookResponse = rpc_call(&svc, &caller, "register_head_hook", &RegisterHeadHookRequest { event_name: "h1".into(), priority: 0 }).await.unwrap();
+  let head_err = rpc_call::<_, RegisterHeadHookResponse>(&svc, &caller, "register_head_hook", &RegisterHeadHookRequest { event_name: "h2".into(), priority: 1 }).await.unwrap_err();
+  assert!(head_err.contains("head hook limit exceeded (max 1)"), "unexpected head err: {head_err}");
+  for i in 0..3 {
+    let _: RegisterSlotProviderResponse =
+      rpc_call(&svc, &caller, "register_slot_provider", &RegisterSlotProviderRequest { slot_name: format!("s{i}"), source: SlotProviderSource::Text(format!("v{i}")), priority: i }).await.unwrap();
+  }
+  let slot_err = rpc_call::<_, RegisterSlotProviderResponse>(
+    &svc,
+    &caller,
+    "register_slot_provider",
+    &RegisterSlotProviderRequest { slot_name: "s3".into(), source: SlotProviderSource::Text("v3".into()), priority: 3 },
+  )
+  .await
+  .unwrap_err();
+  assert!(slot_err.contains("slot provider limit exceeded (max 3)"), "unexpected slot err: {slot_err}");
+
+  // 3. Real WASM slot provider returning validated structured HtmlNode (sanitizing <script>, onclick, javascript:) and rejecting over-deep trees.
+  let ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::new());
+  tpl_svc.register_template("helper.cordis", "<p>{badge(name)}</p>").unwrap();
+  let _tp = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+  let bridge2 = SsrBridge::new();
+  let rpc2 = ssr_rpc_service(bridge2.clone());
+  let _sp = ctx.provide_named(SERVICE_SSR, Arc::new(rpc2.clone())).unwrap();
+  let loader = WasmPluginLoader::new(WasmResourceLimits { max_template_helpers_per_plugin: 1, ..WasmResourceLimits::from_profile(WasmResourceProfile::Standard) })
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_inject([SERVICE_SSR]);
+
+  let safe_and_unsafe = FragmentBody::Nodes(vec![
+    HtmlNode::element("section")
+      .attr("class", "card")
+      .attr("onclick", "alert(1)")
+      .child(HtmlNode::element("a").attr("href", "https://example.test").child("ok"))
+      .child(HtmlNode::element("a").attr("href", "javascript:alert(1)").child("bad"))
+      .child(HtmlNode::element("script").child("alert(2)")),
+  ]);
+  let reg_slot = encode_postcard(&RegisterSlotProviderRequest { slot_name: "card".into(), source: SlotProviderSource::Event("render_card".into()), priority: 0 }).unwrap();
+  let slot_wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_slot_provider", &reg_slot, Some(&encode_postcard(&safe_and_unsafe).unwrap()));
+  let compiled_slot = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "slot-html.wasm".into(), bytes: slot_wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp_slot = loader.into_component(compiled_slot, ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), ..Default::default() }).unwrap();
+  let fiber_slot = ctx.use_component_with(comp_slot, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_slot.settle().await, FiberSnapshot::Active);
+  let rendered_slot = bridge2.render_slot("card", &[]).await.unwrap();
+  assert!(rendered_slot.contains(r#"<section class="card">"#), "missing safe section: {rendered_slot}");
+  assert!(rendered_slot.contains(r#"<a href="https://example.test">ok</a>"#), "missing safe link: {rendered_slot}");
+  assert!(rendered_slot.contains(r#"<a href="about:blank">bad</a>"#), "javascript: URL not neutralized: {rendered_slot}");
+  assert!(!rendered_slot.contains("onclick") && !rendered_slot.contains("<script"), "unsafe attr/tag leaked: {rendered_slot}");
+  fiber_slot.dispose().await.unwrap();
+
+  let mut deep = HtmlNode::text("leaf");
+  for _ in 0..(MAX_SLOT_HTML_DEPTH + 2) {
+    deep = HtmlNode::element("div").child(deep);
+  }
+  let reg_deep = encode_postcard(&RegisterSlotProviderRequest { slot_name: "deep".into(), source: SlotProviderSource::Event("render_deep".into()), priority: 0 }).unwrap();
+  let deep_wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_slot_provider", &reg_deep, Some(&encode_postcard(&FragmentBody::Nodes(vec![deep])).unwrap()));
+  let compiled_deep = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "slot-deep.wasm".into(), bytes: deep_wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp_deep = loader.into_component(compiled_deep, ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), ..Default::default() }).unwrap();
+  let fiber_deep = ctx.use_component_with(comp_deep, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_deep.settle().await, FiberSnapshot::Active);
+  assert_eq!(bridge2.render_slot("deep", &[]).await, None, "over-deep HtmlNode tree must be rejected");
+  fiber_deep.dispose().await.unwrap();
+
+  // 4. Real WASM plugin registers a postcard-framed helper, template invokes it, and plugin unload removes it from HostRegistry.
+  let reg_helper = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "badge".into(), event_name: "on_badge".into() }).unwrap();
+  let helper_reply = encode_postcard(&TemplateValue::String("[WASM_BADGE]".into())).unwrap();
+  let helper_wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_template_helper", &reg_helper, Some(&helper_reply));
+  let compiled_helper = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "tpl-helper.wasm".into(), bytes: helper_wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp_helper = loader.into_component(compiled_helper, ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), ..Default::default() }).unwrap();
+  let fiber_helper = ctx.use_component_with(comp_helper, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_helper.settle().await, FiberSnapshot::Active);
+  assert_eq!(bridge2.template_helper_count(), 1);
+  assert!(tpl_svc.has_host_fn("badge"));
+
+  let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let props = encode_postcard(&std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("ada".into()))])).unwrap();
+  let resp: RenderTemplateResponse = rpc_call(&rpc2, &host_caller, "render_template", &RenderTemplateRequest { template_id: "helper.cordis".into(), props }).await.unwrap();
+  assert_eq!(resp.html, "<p>[WASM_BADGE]</p>");
+
+  let helper_limits = WasmResourceLimits { max_template_helpers_per_plugin: 1, ..Default::default() };
+  let plugin_caller = WasmRpcCallerContext::for_plugin(99, Arc::new(HashSet::new()), &helper_limits).with_context(ctx.clone());
+  let dup_err =
+    rpc_call::<_, RegisterTemplateHelperResponse>(&rpc2, &plugin_caller, "register_template_helper", &RegisterTemplateHelperRequest { helper_name: "badge".into(), event_name: "ev2".into() })
+      .await
+      .unwrap_err();
+  assert!(dup_err.contains("requires a WASM plugin handle") || dup_err.contains("already registered"), "unexpected dup err: {dup_err}");
+
+  fiber_helper.dispose().await.unwrap();
+  assert_eq!(bridge2.template_helper_count(), 0);
+  assert!(!tpl_svc.has_host_fn("badge"));
+  ctx.fiber().dispose().await.unwrap();
+}

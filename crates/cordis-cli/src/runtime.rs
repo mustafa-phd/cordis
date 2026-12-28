@@ -295,9 +295,9 @@ impl cordis_template::TemplateSlotResolver for SsrBridgeSlotResolver {
   fn has_head_hooks(&self) -> Option<bool> {
     Some(self.0.head_hook_count() > 0)
   }
-  fn resolve_slot(&self, slot_name: &str) -> cordis_template::SlotFuture {
-    let (br, name) = (self.0.clone(), slot_name.to_owned());
-    Box::pin(async move { Ok(br.render_slot(&name, &[]).await) })
+  fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> cordis_template::SlotFuture {
+    let (br, name, props) = (self.0.clone(), slot_name.to_owned(), props.to_vec());
+    Box::pin(async move { Ok(br.render_slot(&name, &props).await) })
   }
 }
 #[cfg(feature = "ssr")]

@@ -25,6 +25,7 @@ pub mod ssr {
   wire_dto! {
     copy RegisterHeadHookResponse { hook_id: u64 };
     copy RegisterSlotProviderResponse { slot_id: u64 };
+    copy RegisterTemplateHelperResponse { helper_id: u64 };
   }
   pub type UnregisterHeadHookRequest = RegisterHeadHookResponse;
   pub type UnregisterHeadHookResponse = super::server::UnregisterRouteResponse;
@@ -36,9 +37,12 @@ pub mod ssr {
   wire_dto! {
     RenderTemplateRequest { template_id: String, props: Vec<u8> };
     RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 };
+    RegisterTemplateHelperRequest { helper_name: String, event_name: String };
   }
   pub type UnregisterSlotProviderRequest = RegisterSlotProviderResponse;
   pub type UnregisterSlotProviderResponse = super::server::UnregisterRouteResponse;
+  pub type UnregisterTemplateHelperRequest = RegisterTemplateHelperResponse;
+  pub type UnregisterTemplateHelperResponse = super::server::UnregisterRouteResponse;
 }
 pub mod timer {
   use alloc::string::String;
