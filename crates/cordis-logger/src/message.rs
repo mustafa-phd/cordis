@@ -170,7 +170,7 @@ impl Bindings {
     self.set_or_clear_flat_parents(span, parent);
   }
   #[inline]
-  pub(crate) fn single_slice(&self) -> Option<&[(String, LogValue)]> {
+  fn single_slice(&self) -> Option<&[(String, LogValue)]> {
     match (self.span.as_deref(), self.parent.as_deref(), self.overlay.is_empty()) {
       (None, None, _) => Some(&self.overlay),
       (Some(s), None, true) => s.single_entries(),
