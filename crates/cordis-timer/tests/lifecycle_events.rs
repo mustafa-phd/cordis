@@ -687,3 +687,140 @@ fn job_options_preserves_clone_debug_eq() {
   assert_eq!(a, b);
   assert!(!format!("{a:?}").is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn defer_eviction_while_allow_all_and_cancel_other_runs_active() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let removals: Arc<Mutex<HashMap<u64, Vec<TimerRemovalReason>>>> = Arc::new(Mutex::new(HashMap::new()));
+  let (rem_tx, mut rem_rx) = mpsc::unbounded_channel::<u64>();
+  let rc = Arc::clone(&removals);
+  let _dr = root.on_default::<TimerRemovedEvent, _>(move |p| {
+    rc.lock().unwrap().entry(p.job_id).or_default().push(p.reason);
+    let _ = rem_tx.send(p.job_id);
+    Ok(())
+  });
+
+  let clock_now_ms = || {
+    let probe = timer.after_in(&root, ms(1_000), async {});
+    let ts = probe.next_run().expect("probe next_run") - 1_000;
+    probe.cancel();
+    ts
+  };
+
+  for (label, policy) in [("allow-all", OverlapPolicy::AllowAll), ("cancel-other", OverlapPolicy::CancelOther)] {
+    // 1. Resume running job past end_at_ms: must stay active and keep unique name until run finishes
+    {
+      let name = format!("defer-resume-end-{label}");
+      let started = Arc::new(Notify::new());
+      let gate = Arc::new(Notify::new());
+      let (st, gt) = (Arc::clone(&started), Arc::clone(&gate));
+      let end_at = clock_now_ms() + 120;
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), JobOptions::new().with_name(&name).with_overlap(policy).with_end_at_ms(end_at), move || {
+          let (st, gt) = (Arc::clone(&st), Arc::clone(&gt));
+          async move {
+            st.notify_one();
+            gt.notified().await;
+          }
+        })
+        .unwrap();
+      tokio::time::advance(ms(50)).await;
+      wait_notified(&started, "resume-end run start").await;
+      assert!(h.pause());
+      tokio::time::advance(ms(80)).await;
+      assert!(h.resume());
+      assert!(h.is_active(), "{label} resume past end_at must stay active while running");
+      assert!(h.is_running());
+      assert_eq!(h.next_run(), None);
+      assert_eq!(timer.schedule_in(&root, TimerSchedule::After(ms(10)), JobOptions::new().with_name(&name), || async {}).unwrap_err(), ScheduleError::DuplicateName);
+      while let Ok(id) = rem_rx.try_recv() {
+        assert_ne!(id, h.id(), "{label} must not emit TimerRemovedEvent while run is active");
+      }
+      gate.notify_waiters();
+      recv_id(&mut rem_rx, h.id(), "resume-end deferred removal").await;
+      assert!(!h.is_active());
+      assert!(!h.is_running());
+      assert_eq!(removals.lock().unwrap().get(&h.id()).map(Vec::as_slice), Some(&[TimerRemovalReason::Completed][..]));
+      let reuse = timer.schedule_in(&root, TimerSchedule::After(ms(100)), JobOptions::new().with_name(&name), || async {}).expect("name released after deferred eviction");
+      reuse.cancel();
+      recv_id(&mut rem_rx, reuse.id(), "reuse cancel").await;
+    }
+
+    // 2. Reschedule running job past end_at_ms: must stay active and keep unique name until run finishes
+    {
+      let name = format!("defer-resched-end-{label}");
+      let started = Arc::new(Notify::new());
+      let gate = Arc::new(Notify::new());
+      let (st, gt) = (Arc::clone(&started), Arc::clone(&gate));
+      let end_at = clock_now_ms() + 120;
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), JobOptions::new().with_name(&name).with_overlap(policy).with_end_at_ms(end_at), move || {
+          let (st, gt) = (Arc::clone(&st), Arc::clone(&gt));
+          async move {
+            st.notify_one();
+            gt.notified().await;
+          }
+        })
+        .unwrap();
+      tokio::time::advance(ms(50)).await;
+      wait_notified(&started, "resched-end run start").await;
+      h.reschedule(TimerSchedule::Every(ms(200))).unwrap();
+      assert!(h.is_active(), "{label} reschedule past end_at must stay active while running");
+      assert!(h.is_running());
+      assert_eq!(h.next_run(), None);
+      assert_eq!(timer.schedule_in(&root, TimerSchedule::After(ms(10)), JobOptions::new().with_name(&name), || async {}).unwrap_err(), ScheduleError::DuplicateName);
+      while let Ok(id) = rem_rx.try_recv() {
+        assert_ne!(id, h.id(), "{label} must not emit TimerRemovedEvent while run is active");
+      }
+      gate.notify_waiters();
+      recv_id(&mut rem_rx, h.id(), "resched-end deferred removal").await;
+      assert!(!h.is_active());
+      assert!(!h.is_running());
+      assert_eq!(removals.lock().unwrap().get(&h.id()).map(Vec::as_slice), Some(&[TimerRemovalReason::Completed][..]));
+    }
+
+    // 3. Running job at max_runs resumed/rescheduled: must stay active until run finishes and emit MaxRuns
+    {
+      let name = format!("defer-max-runs-{label}");
+      let started = Arc::new(Notify::new());
+      let gate = Arc::new(Notify::new());
+      let (st, gt) = (Arc::clone(&started), Arc::clone(&gate));
+      let max_runs = if policy == OverlapPolicy::CancelOther { 1 } else { 2 };
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), JobOptions::new().with_name(&name).with_overlap(policy).with_max_runs(max_runs), move || {
+          let (st, gt) = (Arc::clone(&st), Arc::clone(&gt));
+          async move {
+            st.notify_one();
+            gt.notified().await;
+          }
+        })
+        .unwrap();
+      tokio::time::advance(ms(50)).await;
+      wait_notified(&started, "max-runs run 1 start").await;
+      if policy == OverlapPolicy::CancelOther {
+        h.reschedule(TimerSchedule::Every(ms(100))).unwrap();
+      } else {
+        assert!(h.pause());
+        assert!(h.trigger());
+        wait_notified(&started, "max-runs run 2 start").await;
+        assert!(h.resume());
+      }
+      assert!(h.is_active(), "{label} at max_runs must stay active while running");
+      assert!(h.is_running());
+      assert_eq!(timer.schedule_in(&root, TimerSchedule::After(ms(10)), JobOptions::new().with_name(&name), || async {}).unwrap_err(), ScheduleError::DuplicateName);
+      while let Ok(id) = rem_rx.try_recv() {
+        assert_ne!(id, h.id(), "{label} must not emit TimerRemovedEvent while run is active");
+      }
+      gate.notify_waiters();
+      recv_id(&mut rem_rx, h.id(), "max-runs deferred removal").await;
+      assert!(!h.is_active());
+      assert!(!h.is_running());
+      assert_eq!(removals.lock().unwrap().get(&h.id()).map(Vec::as_slice), Some(&[TimerRemovalReason::MaxRuns][..]));
+    }
+  }
+
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}

@@ -5315,7 +5315,7 @@ mod native {
         assert!(manual);
         yield_until(|| !h.is_running(), "interval manual trigger finish").await;
         assert!(rx.try_recv().is_err(), "manual trigger must not cause burst storm");
-        let (expected_next, wait_ms) = if overlap == OverlapPolicy::AllowAll { (before_next, 60) } else { (before_next + 40, 100) };
+        let (expected_next, wait_ms) = (before_next, 60);
         assert_eq!(h.next_run(), Some(expected_next), "next_run must not revert after manual trigger");
         adv_y(wait_ms - 1).await;
         assert!(rx.try_recv().is_err(), "interval must not fire before next scheduled tick");
@@ -5499,6 +5499,126 @@ mod native {
       let (_, manual) = recv_tick(&mut rx, "cancel_other rescheduled tick").await;
       assert!(!manual);
       assert!(rx.try_recv().is_err());
+      h.cancel();
+    }
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancel_other_manual_trigger_preserves_heap_tick_and_cron_backoff_recovers() {
+    let (root, timer) = (Context::new(), TimerService);
+    // 1. Early manual trigger completion preserves the upcoming periodic heap tick
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<(i64, bool)>();
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(OverlapPolicy::CancelOther), move |jctx: JobContext| {
+          let tx = tx.clone();
+          async move {
+            let _ = tx.send((jctx.scheduled_fire_time_ms(), jctx.is_manual_trigger()));
+          }
+        })
+        .unwrap();
+      adv(100).await;
+      let (first_sched, manual) = recv_tick(&mut rx, "cancel_other periodic run 1").await;
+      assert!(!manual);
+      yield_until(|| !h.is_running(), "cancel_other periodic run 1 settle").await;
+      let expected_second = h.next_run().expect("expected second periodic tick");
+      assert_eq!(expected_second, first_sched + 100);
+      adv_y(30).await;
+      assert!(h.trigger());
+      let (_, manual) = recv_tick(&mut rx, "cancel_other early manual run").await;
+      assert!(manual);
+      yield_until(|| !h.is_running(), "cancel_other early manual finish").await;
+      assert_eq!(h.next_run(), Some(expected_second), "early manual completion must preserve scheduled heap tick");
+      adv_y(69).await;
+      assert!(rx.try_recv().is_err(), "scheduled tick must not fire early");
+      adv(1).await;
+      let (second_sched, manual) = recv_tick(&mut rx, "cancel_other periodic run 2").await;
+      assert!(!manual);
+      assert_eq!(second_sched, expected_second);
+      yield_until(|| !h.is_running(), "cancel_other periodic run 2 settle").await;
+      h.cancel();
+    }
+    // 2. Bounded end_at_ms job keeps its final scheduled tick after early manual completion
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<(i64, bool)>();
+      let end_at = clock_now_ms(&root, &timer) + 220;
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(OverlapPolicy::CancelOther).with_end_at_ms(end_at), move |jctx: JobContext| {
+          let tx = tx.clone();
+          async move {
+            let _ = tx.send((jctx.scheduled_fire_time_ms(), jctx.is_manual_trigger()));
+          }
+        })
+        .unwrap();
+      adv(100).await;
+      let (_, manual) = recv_tick(&mut rx, "bounded cancel_other run 1").await;
+      assert!(!manual);
+      yield_until(|| !h.is_running(), "bounded cancel_other run 1 settle").await;
+      let final_tick = h.next_run().expect("bounded final tick before end_at");
+      assert!(final_tick <= end_at);
+      adv_y(40).await;
+      assert!(h.trigger());
+      let (_, manual) = recv_tick(&mut rx, "bounded cancel_other manual run").await;
+      assert!(manual);
+      yield_until(|| !h.is_running(), "bounded cancel_other manual finish").await;
+      assert!(h.is_active(), "early manual completion must not evict bounded job before final tick");
+      assert_eq!(h.next_run(), Some(final_tick));
+      adv_y(59).await;
+      assert!(rx.try_recv().is_err());
+      adv(1).await;
+      let (sched_ms, manual) = recv_tick(&mut rx, "bounded cancel_other final scheduled tick").await;
+      assert!(!manual);
+      assert_eq!(sched_ms, final_tick);
+      yield_until(|| !h.is_active(), "bounded cancel_other terminal eviction").await;
+      assert!(!h.is_running());
+    }
+    // 3. CancelOther cron job recovers from retry backoff back to normal cron cadence
+    {
+      let (tx, mut rx) = mpsc::unbounded_channel::<(i64, bool)>();
+      let attempts = Arc::new(AtomicUsize::new(0));
+      let attempts_c = Arc::clone(&attempts);
+      let h = timer
+        .try_schedule_in_with_context(
+          &root,
+          TimerSchedule::Cron(cron("* * * * * *")),
+          opts().with_overlap(OverlapPolicy::CancelOther).with_failure_policy(FailurePolicy::Backoff { initial_delay: ms(150), max_delay: ms(150), multiplier: 1 }),
+          move |jctx: JobContext| {
+            let tx = tx.clone();
+            let attempts = Arc::clone(&attempts_c);
+            async move {
+              let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+              let _ = tx.send((jctx.scheduled_fire_time_ms(), jctx.is_manual_trigger()));
+              if n == 1 { Err(CoreError::custom("transient cron error")) } else { Ok(()) }
+            }
+          },
+        )
+        .unwrap();
+      let first = h.next_run().expect("cron initial next_run");
+      let delta = first.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
+      adv(delta).await;
+      let (_, manual) = recv_tick(&mut rx, "cancel_other cron failing run").await;
+      assert!(!manual);
+      yield_until(|| !h.is_running(), "cancel_other cron failing run settle").await;
+      adv_y(149).await;
+      assert!(rx.try_recv().is_err(), "cron backoff must wait full 150ms");
+      adv(1).await;
+      let (_, manual) = recv_tick(&mut rx, "cancel_other cron backoff recovery run").await;
+      assert!(!manual);
+      yield_until(|| !h.is_running(), "cancel_other cron recovery settle").await;
+      assert!(h.is_active());
+      let recovered_next = h.next_run().expect("cron recovered next_run");
+      assert_eq!(recovered_next % 1000, 0, "recovered cron tick must align to 1s boundary");
+      let wait_ms = recovered_next.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
+      if wait_ms > 1 {
+        adv_y(wait_ms - 1).await;
+        assert!(rx.try_recv().is_err());
+      }
+      adv(1).await;
+      let (sched_ms, manual) = recv_tick(&mut rx, "cancel_other cron post-recovery tick").await;
+      assert!(!manual);
+      assert_eq!(sched_ms, recovered_next);
       h.cancel();
     }
     assert_eq!(timer.active_count(), 0);
