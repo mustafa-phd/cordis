@@ -1,12 +1,12 @@
 //! Real compiled WASI 0.2.0 `wasi:http/proxy@0.2.0` component conformance tests.
-#[cfg(feature = "bridge-server")]
+#[cfg(any(feature = "bridge-http", feature = "bridge-server"))]
 use crate::common::spawn_static_http_server;
 use crate::common::{
   self, OK_UNIT_WAT, TempDir, WasiHttpWatSpec, collect_stream_body, compile_bytes, compile_wasi_http_component, default_loader, mount_loaded, opts_envelope, outbound_loader, permissive_loader,
   read_http_headers, sign_bytes, spawn_holding_tcp_server, spawn_tcp_server, spawn_tcp_server_concurrent, trusted_loader, wasi_empty_streaming_get, wasi_get_request, wasi_streaming_request,
 };
 use cordis_core::Context;
-#[cfg(feature = "bridge-server")]
+#[cfg(any(feature = "bridge-http", feature = "bridge-server"))]
 use cordis_http::{Http, HttpConfig};
 use cordis_integrity::MlDsa65Keypair;
 #[cfg(feature = "bridge-server")]
@@ -3139,8 +3139,13 @@ async fn wasi_http_trailers_end_to_end_forbidden_rejection_server_bridge_and_ext
           (then (call $fields-append (local.get $tr) (i32.const 1056) (i32.const 10) (i32.const 1072) (i32.const 3) (i32.const 2048)))
           (else (call $fields-append (local.get $tr) (i32.const 1024) (i32.const 10) (i32.const 1040) (i32.const 9) (i32.const 2048))))
         (call $body-finish (local.get $obody) (i32.const 1) (local.get $tr) (i32.const 2048))
-        (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0))
-          (then (unreachable)))"#,
+        (if (local.get $forbid)
+          (then
+            (if (i32.eq (i32.load8_u (i32.const 2048)) (i32.const 0))
+              (then (unreachable))))
+          (else
+            (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0))
+              (then (unreachable)))))"#,
       ..Default::default()
     },
   );
@@ -3163,7 +3168,26 @@ async fn wasi_http_trailers_end_to_end_forbidden_rejection_server_bridge_and_ext
   // Forbidden RFC 9110 §6.5.1 trailer (`set-cookie`) is rejected by OutgoingBody::finish.
   let mut forbid_req = wasi_get_request("localhost", "/forbidden");
   forbid_req.headers.push(("x-forbid".into(), b"1".to_vec()));
-  assert!(h.handle_wasi_http_request(forbid_req).await.is_err(), "forbidden trailer set-cookie must fail finish");
+  let forbid_err = h.handle_wasi_http_request(forbid_req).await.expect_err("forbidden trailer set-cookie must fail finish");
+  assert!(
+    matches!(forbid_err, WasmHostError::Plugin { ref source, .. } if matches!(source.as_ref(), WasmHostError::GuestError(msg) if msg.contains("http-response-incomplete") || msg.contains("forbidden HTTP trailer"))),
+    "expected concrete WasmHostError::GuestError on forbidden trailer finish, got: {forbid_err:?}"
+  );
+  let mut forbid_stream_req = wasi_empty_streaming_get("/forbidden", 64 * 1024);
+  forbid_stream_req.headers.push(("x-forbid".into(), b"1".to_vec()));
+  let forbid_stream_resp = h.handle_wasi_http_request_streaming(forbid_stream_req).await.expect("streaming headers flush before forbidden trailer finish");
+  let forbid_trailers_rx = forbid_stream_resp.take_trailers_receiver();
+  let mut forbid_body = forbid_stream_resp.body;
+  let mut saw_trailer_err = None;
+  while let Some(item) = futures_util::StreamExt::next(&mut forbid_body).await {
+    if let Err(err) = item {
+      saw_trailer_err = Some(err.to_string());
+      break;
+    }
+  }
+  assert!(saw_trailer_err.as_deref().is_some_and(|m| m.contains("forbidden HTTP trailer")), "expected streaming body error citing forbidden HTTP trailer, got: {saw_trailer_err:?}");
+  let trailers_res = forbid_trailers_rx.await.expect("oneshot");
+  assert!(trailers_res.is_err(), "expected trailers receiver error on forbidden set-cookie trailer, got: {trailers_res:?}");
 
   // Server bridge forwards sanitized trailers into cordis_server::HttpResponseData::trailers().
   #[cfg(feature = "bridge-server")]
@@ -3459,7 +3483,9 @@ async fn wasi_http_streaming_reconciles_pending_wasi_fuel_and_reports_exact_usag
     },
   );
   // 8 host calls * 10_000 = 80_000 + ~40_000 WASM loop > 100_000 budget -> must trap with OutOfFuel.
-  let observer = WasmPluginObserver::new();
+  let err_notify = Arc::new(Notify::new());
+  let err_notify_cb = Arc::clone(&err_notify);
+  let observer = WasmPluginObserver::new().with_on_error(move |_| err_notify_cb.notify_one());
   let loader = permissive_loader(WasmResourceLimits { initial_fuel: Some(100_000), host_call_fuel_cost: Some(10_000), epoch_deadline: None, epoch_tick_interval: None, ..Default::default() });
   let compiled = compile_bytes(&loader, "stream-wasi-fuel", fuel_stream_wasm, CompileOptions::default()).await.unwrap();
   let comp = loader.into_component(compiled, ComponentOptions::new().with_observer(observer.clone())).unwrap();
@@ -3480,13 +3506,7 @@ async fn wasi_http_streaming_reconciles_pending_wasi_fuel_and_reports_exact_usag
           break;
         }
       }
-      // Wait briefly for the spawned task's drop guard to record metrics.
-      for _ in 0..50 {
-        if observer.last_fuel_consumed() == 100_000 {
-          break;
-        }
-        tokio::task::yield_now().await;
-      }
+      tokio::time::timeout(Duration::from_secs(5), err_notify.notified()).await.expect("observer on_error must fire after streaming OutOfFuel");
       assert!(saw_err || observer.last_fuel_consumed() == 100_000, "expected OutOfFuel on streaming completion, fuel={}", observer.last_fuel_consumed());
     }
   }

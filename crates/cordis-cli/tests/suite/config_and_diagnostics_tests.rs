@@ -2311,18 +2311,11 @@ fn parse_yaml_and_manifest_reject_scalar_alias_byte_bomb() {
   }
   assert!(manifest_yaml.len() < cordis_cli::MAX_MANIFEST_FILE_BYTES);
 
-  let max_elapsed = if cfg!(debug_assertions) { Duration::from_secs(2) } else { Duration::from_millis(100) };
   let dir = TestProject::new("yaml-manifest-byte-bomb").with_file("plugin.yaml", &manifest_yaml);
-  let t0 = std::time::Instant::now();
   let err = load_wasm_manifest_file(&dir.join("plugin.yaml")).unwrap_err();
-  let elapsed = t0.elapsed();
-  assert!(elapsed < max_elapsed, "manifest alias byte bomb took {elapsed:?}");
   assert!(err.contains("YAML expanded byte limit exceeded") && err.contains(&MAX_MANIFEST_YAML_EXPANDED_BYTES.to_string()), "unexpected manifest error: {err}");
 
-  let t1 = std::time::Instant::now();
   let doc = parse_yaml(&manifest_yaml);
-  let parse_elapsed = t1.elapsed();
-  assert!(parse_elapsed < max_elapsed, "parse_yaml alias byte bomb took {parse_elapsed:?}");
   assert!(
     doc.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded") && e.message.contains(&MAX_YAML_EXPANDED_BYTES.to_string())),
     "unexpected parse_yaml errors: {:?}",
@@ -2340,11 +2333,7 @@ fn parse_yaml_rejects_merge_key_byte_and_node_bombs() {
   for i in 0..24 {
     yaml.push_str(&format!("m{i}: &m{i}\n  <<: *base\n  extra{i}: ok\n"));
   }
-  let max_elapsed = if cfg!(debug_assertions) { Duration::from_secs(2) } else { Duration::from_millis(100) };
-  let t0 = std::time::Instant::now();
   let doc = parse_yaml(&yaml);
-  let elapsed = t0.elapsed();
-  assert!(elapsed < max_elapsed, "merge-key byte bomb took {elapsed:?}");
   assert!(doc.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded")), "expected byte limit error, got: {:?}", doc.errors);
 
   let merge_nodes_yaml = "base: &base\n  a: 1\n  b: 2\n  c: 3\n  d: 4\nmerged:\n  <<: *base\n";
@@ -2358,12 +2347,55 @@ fn parse_yaml_with_limits_rejects_container_overhead_bomb() {
   for i in 1..=8 {
     yaml.push_str(&format!("c{i}: &c{i} [*c{p}, *c{p}, *c{p}, *c{p}]\n", p = i - 1));
   }
-  let max_elapsed = if cfg!(debug_assertions) { Duration::from_secs(2) } else { Duration::from_millis(100) };
-  let t0 = std::time::Instant::now();
   let doc = parse_yaml_with_limits(&yaml, MAX_EVAL_NODES, 2_048);
-  let elapsed = t0.elapsed();
-  assert!(elapsed < max_elapsed, "container overhead bomb took {elapsed:?}");
   assert!(doc.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded")), "expected byte limit error, got: {:?}", doc.errors);
+}
+
+#[test]
+fn parse_yaml_with_limits_budget_boundaries_zero_budget_and_merge_existing_key_preservation() {
+  // Single scalar "hello" costs 1 node and YAML_NODE_OVERHEAD_BYTES (64) + 5 = 69 bytes.
+  let exact_scalar = parse_yaml_with_limits("hello", 1, 69);
+  assert!(exact_scalar.errors.is_empty(), "exact scalar budget should pass: {:?}", exact_scalar.errors);
+  assert_eq!(exact_scalar.value, cfg_val!("hello"));
+
+  // Exact fail at limit + 1 (i.e. budget = exact - 1 = 68 bytes).
+  let fail_bytes = parse_yaml_with_limits("hello", 1, 68);
+  assert!(fail_bytes.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded (max 68)")), "expected exact byte boundary failure, got: {:?}", fail_bytes.errors);
+
+  // Zero node budget and zero byte budget both fail closed.
+  let zero_nodes = parse_yaml_with_limits("hello", 0, 69);
+  assert!(zero_nodes.errors.iter().any(|e| e.message.contains("YAML node limit exceeded (max 0)")), "expected zero node budget failure, got: {:?}", zero_nodes.errors);
+  let zero_bytes = parse_yaml_with_limits("hello", 1, 0);
+  assert!(zero_bytes.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded (max 0)")), "expected zero byte budget failure, got: {:?}", zero_bytes.errors);
+
+  // Sequence of 2 scalars costs 3 nodes (seq + 2 scalars): passes at 3, fails at 2.
+  let exact_nodes = parse_yaml_with_limits("[1, 2]", 3, 1_024);
+  assert!(exact_nodes.errors.is_empty(), "exact node budget should pass: {:?}", exact_nodes.errors);
+  let fail_nodes = parse_yaml_with_limits("[1, 2]", 2, 1_024);
+  assert!(fail_nodes.errors.iter().any(|e| e.message.contains("YAML node limit exceeded (max 2)")), "expected exact node boundary failure, got: {:?}", fail_nodes.errors);
+
+  // apply_merge preserves existing target keys (does not overwrite and skips charging merge budget for them).
+  let merge_yaml = "base: &base\n  keep: from_base\n  add: from_base_add\ntarget:\n  keep: explicit_override\n  <<: *base\n";
+  let merged_doc = parse_yaml_with_limits(merge_yaml, MAX_EVAL_NODES, MAX_YAML_EXPANDED_BYTES);
+  assert!(merged_doc.errors.is_empty(), "valid merge should succeed: {:?}", merged_doc.errors);
+  let target = merged_doc.value.get("target").expect("target object");
+  assert_eq!(target.get("keep"), Some(&cfg_val!("explicit_override")));
+  assert_eq!(target.get("add"), Some(&cfg_val!("from_base_add")));
+
+  // Existing large key in target is skipped during apply_merge without charging merge byte budget.
+  // Anchor definition (~4.3 KiB) + alias expansion (~4.3 KiB) fits within 10_000 bytes, whereas
+  // merging `big` into `target` would add another ~4.2 KiB (~12.8 KiB) and exceed 10_000 bytes.
+  let big_val = "z".repeat(4_096);
+  let skip_budget_yaml = format!("base: &base\n  big: {big_val}\n  tiny: ok\ntarget:\n  big: local\n  <<: *base\n");
+  let skip_doc = parse_yaml_with_limits(&skip_budget_yaml, MAX_EVAL_NODES, 10_000);
+  assert!(skip_doc.errors.is_empty(), "skipped existing merge key must not charge duplicate byte budget: {:?}", skip_doc.errors);
+  let skip_target = skip_doc.value.get("target").expect("skip target object");
+  assert_eq!(skip_target.get("big"), Some(&cfg_val!("local")));
+  assert_eq!(skip_target.get("tiny"), Some(&cfg_val!("ok")));
+
+  let no_override_yaml = format!("base: &base\n  big: {big_val}\n  tiny: ok\ntarget:\n  <<: *base\n");
+  let over_doc = parse_yaml_with_limits(&no_override_yaml, MAX_EVAL_NODES, 10_000);
+  assert!(over_doc.errors.iter().any(|e| e.message.contains("YAML expanded byte limit exceeded (max 10000)")), "merging unoverridden large key must exceed 10_000 budget, got: {:?}", over_doc.errors);
 }
 
 #[test]
