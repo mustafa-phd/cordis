@@ -47,7 +47,7 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
       } else {
         while let Some(job_id) = inner.9.pop_front() {
           match inner.get_by_id(job_id).map(|(s, j)| match &j.2 {
-            JobBody::After(_) => (s, true, true),
+            JobBody::After(..) => (s, true, true),
             JobBody::Repeat(rb) => (s, false, rb.can_dispatch(j.0.overlap_policy())),
           }) {
             Some((slot, true, _)) if inner.get_slot_mut(slot).is_some_and(|j| std::mem::take(&mut j.7) != 0) => {
@@ -82,7 +82,7 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
             next = Some(top_deadline);
             break;
           } else {
-            let is_after = matches!(job.2, JobBody::After(_));
+            let is_after = matches!(job.2, JobBody::After(..));
             inner.heap_remove_at(0);
             if is_after && flags & FLAG_RUNNING == 0 {
               let (d, nr, ev) = prepare_after_dispatch_slot(&mut inner, shard, slot, now, now_ms, false);

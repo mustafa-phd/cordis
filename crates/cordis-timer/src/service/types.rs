@@ -20,6 +20,7 @@ pub enum TimerKind {
   After = 0,
   Every = 1,
   Cron = 2,
+  At = 3,
 }
 /// Policy controlling how repeating timers handle overdue ticks after a slow run or runtime pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,7 @@ pub enum TimerSchedule {
   After(Duration),
   Every(Duration),
   Cron(CronSchedule),
+  At(i64),
 }
 /// Error returned when scheduling or rescheduling a timer job fails.
 #[derive(Debug, Clone, PartialEq, Eq)]

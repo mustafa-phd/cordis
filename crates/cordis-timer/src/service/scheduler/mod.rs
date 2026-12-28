@@ -195,13 +195,13 @@ impl RepeatBody {
   }
 }
 pub(super) enum JobBody {
-  After(Option<AfterTask>),
+  After(Option<AfterTask>, Option<i64>),
   Repeat(Box<RepeatBody>),
 }
 impl JobBody {
   fn is_wall_clock(&self, opts: Option<&JobOptions>) -> bool {
     match self {
-      Self::After(_) => opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some() || o.exclusion_calendar.is_some()),
+      Self::After(_, target) => target.is_some() || opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some() || o.exclusion_calendar.is_some()),
       Self::Repeat(rb) => rb.0.is_wall_clock(opts),
     }
   }

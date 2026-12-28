@@ -178,11 +178,19 @@ impl TimerService {
     ScheduledHandle(ScheduledInner::new(ctx, delay, Some(trailing), Arc::new(callback)))
   }
   pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
-    schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), delay, None).unwrap_or(TimerHandle(None))
+    schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), Ok(delay), None).unwrap_or(TimerHandle(None))
   }
   /// Schedules a one-shot timer job that receives a [`JobContext`] for metadata and cooperative cancellation.
   pub fn after_in_with_context<F: FnOnce(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: F) -> TimerHandle {
-    schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), delay, None).unwrap_or(TimerHandle(None))
+    schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), Ok(delay), None).unwrap_or(TimerHandle(None))
+  }
+  /// Schedules a one-shot timer job to run at the given UTC epoch millisecond timestamp.
+  pub fn at_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, timestamp_ms: i64, task: Fut) -> TimerHandle {
+    schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), Err(timestamp_ms), None).unwrap_or(TimerHandle(None))
+  }
+  /// Schedules a one-shot timer job at the given UTC epoch millisecond timestamp that receives a [`JobContext`] for metadata and cooperative cancellation.
+  pub fn at_in_with_context<F: FnOnce(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, timestamp_ms: i64, task: F) -> TimerHandle {
+    schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), Err(timestamp_ms), None).unwrap_or(TimerHandle(None))
   }
   repeat_in_pair!(
     every_in, every_in_with_context, "Schedules a repeating interval timer job that receives a [`JobContext`] on each execution.",
@@ -197,7 +205,8 @@ impl TimerService {
   ) -> Result<TimerHandle, ScheduleError> {
     let extra = validate_options(options)?;
     match schedule {
-      TimerSchedule::After(delay) => schedule_after_job(ctx, wrap_after(task), delay, extra),
+      TimerSchedule::After(delay) => schedule_after_job(ctx, wrap_after(task), Ok(delay), extra),
+      TimerSchedule::At(timestamp_ms) => schedule_after_job(ctx, wrap_after(task), Err(timestamp_ms), extra),
       TimerSchedule::Every(period) => schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), extra, task),
       TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Box::new((apply_cron_options(cron, extra.as_deref())?, NONE_TS))), extra, task),
     }

@@ -33,6 +33,7 @@ fn try_commit_timeout_phase(timeout_phase: Option<&Arc<AtomicU8>>) -> bool {
 const fn map_timer_kind(kind: TimerKind) -> WireTimerKind {
   match kind {
     TimerKind::After => WireTimerKind::After,
+    TimerKind::At => WireTimerKind::After,
     TimerKind::Every => WireTimerKind::Every,
     TimerKind::Cron => WireTimerKind::Cron,
   }

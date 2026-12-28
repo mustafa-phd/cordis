@@ -155,7 +155,7 @@ impl JobState {
     pub(super) opts -> Option<&JobOptions>: |s| s.2.as_deref().map(|e| &e.2),
     pub(super) exclusion_calendar -> Option<&ExclusionCalendar>: |s| s.opts().and_then(|o| o.exclusion_calendar.as_deref()),
     pub(super) overlap_policy -> OverlapPolicy: |s| s.opts().and_then(|o| o.overlap).unwrap_or_default(),
-    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron][s.3[0].load(Ordering::Acquire).min(2) as usize],
+    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At][s.3[0].load(Ordering::Acquire).min(3) as usize],
     pub(super) has_reached_max_runs -> bool: |s| s.opts().and_then(|o| o.max_runs).is_some_and(|max| s.runs() >= max),
     pub(super) is_active -> bool: |s| !s.has_flag(FLAG_CANCELLED | FLAG_FINISHED) && !s.7.is_aborted(),
     pub(super) is_paused -> bool: |s| s.has_flag(FLAG_PAUSED) && s.is_active(),
@@ -174,7 +174,7 @@ impl JobState {
   }
   #[inline]
   pub(super) fn defers_schedule_while_running(&self, flags: u8) -> bool {
-    flags & FLAG_RUNNING != 0 && (self.kind() == TimerKind::After || matches!(self.overlap_policy(), OverlapPolicy::Skip | OverlapPolicy::BufferOne))
+    flags & FLAG_RUNNING != 0 && (matches!(self.kind(), TimerKind::After | TimerKind::At) || matches!(self.overlap_policy(), OverlapPolicy::Skip | OverlapPolicy::BufferOne))
   }
   #[inline]
   pub(super) fn set_removal_reason(&self, reason: TimerRemovalReason) {
@@ -305,11 +305,11 @@ impl TimerHandle {
     let Some(s) = self.0.as_deref().filter(|_| count > 0) else { return Vec::new() };
     let limit = s.opts().and_then(|o| o.max_runs).map_or(count, |max| usize::try_from(max.saturating_sub(s.runs())).map_or(count, |r| count.min(r)));
     let Some(mut cur) = (limit > 0).then(|| s.next_run_ms()).flatten() else { return Vec::new() };
-    ret_if!(s.kind() == TimerKind::After || limit == 1, vec![cur]);
+    ret_if!(matches!(s.kind(), TimerKind::After | TimerKind::At) || limit == 1, vec![cur]);
     let Some(shard) = s.8.upgrade() else { return Vec::new() };
     let spec = match lock(&shard.5).get_by_id(s.0).map(|(_, j)| &j.2) {
       Some(JobBody::Repeat(rb)) => rb.0.clone(),
-      Some(JobBody::After(_)) => return vec![cur],
+      Some(JobBody::After(..)) => return vec![cur],
       None => return Vec::new(),
     };
     let cal = s.exclusion_calendar();
