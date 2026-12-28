@@ -318,11 +318,7 @@ async fn with_pausable_deadline<T>(dl: &RequestDeadline, fut: impl Future<Output
   }
 }
 async fn with_route_timeout_mut<T>(override_ms: Option<u64>, dl: &mut RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
-  if override_ms.is_none() && dl.state.is_none() {
-    with_dl(dl, fut).await
-  } else {
-    with_route_timeout(override_ms, dl, fut).await
-  }
+  if override_ms.is_none() && dl.state.is_none() { with_dl(dl, fut).await } else { with_route_timeout(override_ms, dl, fut).await }
 }
 async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &mut RequestDeadline) -> Res<bool> {
   bail_if!(!state.flags.has_fallbacks.load(Ordering::Acquire), Ok(false));

@@ -644,7 +644,7 @@ impl<E: Clone> RouteTable<E> {
     for (k, slot) in &self.exact {
       let full_key: Box<str> = if k.is_empty() { Box::from("/") } else { format!("/{k}").into_boxed_str() };
       exact_len_mask |= 1u64 << full_key.len().min(63);
-      cap.truncate(0);
+      cap.clear();
       let has_dynamic_overlap = self.dyn_count > 0 && self.dyn_root.visit_exact_path(k, &mut cap);
       exact.insert(full_key, CompiledExactEntry { mask: slot.bits.mask, has_dynamic_overlap, routes: slot.routes.clone().into_boxed_slice() });
     }
@@ -739,7 +739,7 @@ impl<E> CompiledRouteTable<E> {
       ex.routes.iter().filter(|r| pred(r)).for_each(|r| on_hit(r.id, &r.entry, None));
     }
     if self.dyn_count > 0 && (self.dyn_root.meta.mask & mask) != 0 {
-      cap.truncate(0);
+      cap.clear();
       self.dyn_root.visit(paths.1, mask, cap, &mut |r, cap, wc| {
         pred(r).then(|| on_hit(r.id, &r.entry, r.schema.as_ref().map(|s| MatchedParams::build(paths.0, s, cap, wc.map(decode_wildcard)))));
       });
@@ -787,7 +787,7 @@ impl<E> CompiledRouteTable<E> {
     }
     let mut other_mask = exact_hit.map_or(0, |ex| ex.mask & !M_ALL);
     if self.dyn_count > 0 && (self.dyn_root.meta.mask & !M_ALL) != 0 {
-      cap.truncate(0);
+      cap.clear();
       self.dyn_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
     }
     Self::lookup_other_methods(other_mask, has_route_check, || self.collect_other_methods(exact_hit, path, trimmed, req_mask, method, &mut cap))

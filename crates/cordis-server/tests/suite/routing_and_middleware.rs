@@ -2824,10 +2824,7 @@ async fn tls_config_validation_and_live_mtls_matrix() {
   assert!(build_ntex_tls_server_config(&cfg).is_ok());
   let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
   assert_internal_err(build_ntex_tls_server_config(&ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), other.signing_key.serialize_pem().into_bytes())), "");
-  assert_internal_err(
-    build_ntex_tls_server_config(&ServerTlsConfig::from_der(vec![cert.cert.der().to_vec()], other.signing_key.serialize_der())),
-    "",
-  );
+  assert_internal_err(build_ntex_tls_server_config(&ServerTlsConfig::from_der(vec![cert.cert.der().to_vec()], other.signing_key.serialize_der())), "");
   let mut bad_mtls = cfg.clone();
   bad_mtls.require_client_cert = true;
   assert_internal_err(build_ntex_tls_server_config(&bad_mtls), "client CA");
