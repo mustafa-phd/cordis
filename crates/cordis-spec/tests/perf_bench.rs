@@ -147,6 +147,13 @@ fn run_perf_benchmarks() {
   });
   b!("value_object_from_entries_64", 10_000, ConfigObject::from_entries(black_box(large_entries.clone())));
 
+  let mut mut_obj = large_obj.clone();
+  bench("obj_insert_remove_64", 200_000, || {
+    mut_obj.insert("transient_key", ConfigValue::Int(99));
+    mut_obj.insert("transient_key", ConfigValue::Int(100));
+    black_box(mut_obj.remove(black_box("transient_key")));
+  });
+
   let eq_a = ConfigValue::object((0..32).map(|i| (format!("k_{i:02}"), make_obj_val(8, false))).collect::<Vec<_>>());
   let eq_b = eq_a.clone();
   let mut rev_entries = eq_a.as_object().unwrap().to_vec();
@@ -167,6 +174,12 @@ fn run_perf_benchmarks() {
   for (name, n, iters) in [("compiled_validate_obj_16", 16, 100_000), ("compiled_validate_obj_96", 96, 20_000)] {
     let (c, v) = (make_obj_schema(n, false).compile(), make_obj_val(n, false));
     b!(ok name, iters, c.validate(black_box(&v)));
+    if n == 16 {
+      let mut rev = v.as_object().unwrap().to_vec();
+      rev.reverse();
+      let shuffled = ConfigValue::object(rev);
+      b!(ok "compiled_validate_obj_16_shuffled", iters, c.validate(black_box(&shuffled)));
+    }
   }
 
   let arr_int_c = SchemaType::array(SchemaType::integer_range(Some(0), Some(10_000))).max_items(2000).build().compile();
@@ -192,6 +205,21 @@ fn run_perf_benchmarks() {
   b!(ok "compiled_validate_tagged_union_64", 200_000, tagged_c.validate(black_box(&tagged_v)));
   b!(ok "uncompiled_validate_tagged_union_64", 20_000, tagged_s.validate(black_box(&tagged_v)));
   b!(ok "uncompiled_resolve_tagged_union_64", 20_000, tagged_s.resolve(black_box(&tagged_v)));
+
+  let tagged_3f_c = SchemaType::union(
+    (0..64)
+      .map(|i| {
+        SchemaType::object()
+          .required_field("kind", SchemaType::one_of([format!("v{i:02}")]))
+          .required_field("val", SchemaType::integer_range(Some(0), Some(1_000)))
+          .required_field("flag", SchemaType::boolean())
+          .build()
+      })
+      .collect::<Vec<_>>(),
+  )
+  .compile();
+  let tagged_3f_v = ConfigValue::object(vec![("kind".into(), "v57".into()), ("val".into(), 42_i64.into()), ("flag".into(), true.into())]);
+  b!(ok "compiled_validate_tagged_union_3f", 300_000, tagged_3f_c.validate(black_box(&tagged_3f_v)));
 
   let untagged_c = SchemaType::from(SchemaKind::OneOf {
     variants: vec![SchemaType::boolean(), SchemaType::integer_range(Some(0), Some(1000)), SchemaType::string(), SchemaType::array(SchemaType::integer()).build(), make_obj_schema(4, false)],
