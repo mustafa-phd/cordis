@@ -4,7 +4,7 @@ use crate::config::{WorkerConfig, extract_plugin_builds, resolve_config_sync};
 use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config, resolve_base_process_env};
 use crate::signing::{BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, validate_wit_world, write_file_atomic};
 use crate::wasm_host::load_confined_sidecar_manifest;
-use crate::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, MAX_CMD_OUTPUT_BYTES, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure};
+use crate::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, MAX_CMD_OUTPUT_BYTES, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, MAX_YAML_EXPANDED_BYTES, ensure};
 use cordis_fs::{ConfineError, GlobMatcher, WatchFilter, canonicalize_under_canon_root, non_empty_parent, parent_dir_or_dot, resolve_relative_path, resolve_relative_path as resolve_rel};
 use cordis_integrity::{Blake3Hash, MlDsa65PublicKey, MlDsa65SecretKey};
 use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, wasm_signature_sidecar_path};
@@ -76,7 +76,7 @@ fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<ConfigValue, 
   let (status, out_bytes, err_bytes) = run_command_bounded_sync(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CMD_OUTPUT_BYTES * 4).map_err(|e| e.to_string())?;
   ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
   let text = std::str::from_utf8(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))?;
-  let doc = crate::yaml::parse_yaml_with_node_limit(text, MAX_CARGO_METADATA_NODES);
+  let doc = crate::yaml::parse_yaml_with_limits(text, MAX_CARGO_METADATA_NODES, MAX_YAML_EXPANDED_BYTES);
   ensure(doc.errors.is_empty(), || format!("parse cargo metadata JSON: {}", crate::yaml::format_yaml_errors("cargo metadata", &doc.errors)))?;
   Ok(doc.value)
 }
