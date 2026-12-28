@@ -57,17 +57,26 @@ pub struct VmBudget {
   alloc_remaining: usize,
   depth: usize,
   cancel: Option<Arc<AtomicBool>>,
+  abort: Option<AbortSignal>,
 }
 impl VmBudget {
   pub const fn new(limits: VmLimits) -> Self {
-    Self { limits, fuel_remaining: limits.max_fuel, cancel_floor: 0, loop_iterations: 0, alloc_remaining: limits.max_allocations, depth: 0, cancel: None }
+    Self { limits, fuel_remaining: limits.max_fuel, cancel_floor: 0, loop_iterations: 0, alloc_remaining: limits.max_allocations, depth: 0, cancel: None, abort: None }
   }
   pub fn with_cancel_flag(mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Self {
     (self.set_cancel_flag(cancel), self).1
   }
   pub fn set_cancel_flag(&mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) {
     self.cancel = cancel.into();
-    self.cancel_floor = if self.cancel.is_some() { if self.fuel_remaining == self.limits.max_fuel { u64::MAX } else { self.fuel_remaining & !(FUEL_CANCEL_STRIDE - 1) } } else { 0 };
+    self.refresh_cancel_floor();
+  }
+  fn set_abort_signal(&mut self, abort: Option<AbortSignal>) {
+    self.abort = abort;
+    self.refresh_cancel_floor();
+  }
+  fn refresh_cancel_floor(&mut self) {
+    self.cancel_floor =
+      if self.cancel.is_some() || self.abort.is_some() { if self.fuel_remaining == self.limits.max_fuel { u64::MAX } else { self.fuel_remaining & !(FUEL_CANCEL_STRIDE - 1) } } else { 0 };
   }
   #[cold]
   #[inline(never)]
@@ -94,13 +103,14 @@ impl VmBudget {
   }
   #[inline]
   pub fn charge_loop_iteration(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
-    (self.cancel.is_some() && self.loop_iterations & 15 == 0).then(|| self.check_cancelled(sp)).transpose()?;
+    ((self.cancel.is_some() || self.abort.is_some()) && self.loop_iterations & 15 == 0).then(|| self.check_cancelled(sp)).transpose()?;
     self.loop_iterations = self.loop_iterations.saturating_add(1);
     (self.loop_iterations <= self.limits.max_loop_iterations).then_some(()).ok_or_else(|| vm_err(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp))
   }
   #[inline]
   fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
-    (!self.cancel.as_deref().is_some_and(|f| f.load(AtomicOrdering::Relaxed))).then_some(()).ok_or_else(|| vm_err(VmErrorKind::Cancelled, sp))
+    let cancelled = self.cancel.as_deref().is_some_and(|f| f.load(AtomicOrdering::Relaxed)) || self.abort.as_ref().is_some_and(AbortSignal::is_aborted);
+    (!cancelled).then_some(()).ok_or_else(|| vm_err(VmErrorKind::Cancelled, sp))
   }
   #[inline]
   fn check_depth(&self, extra: usize, sp: SourceSpan) -> Result<(), TemplateError> {
@@ -133,7 +143,7 @@ impl VmBudget {
       return Ok(0);
     }
     let mut k = max_count.min(avail);
-    if self.cancel.is_some() {
+    if self.cancel.is_some() || self.abort.is_some() {
       self.check_cancelled(sp)?;
       k = k.min(16);
     }
@@ -513,19 +523,37 @@ impl<'a, 'e> FastVal<'a, 'e> {
     }
   }
   fn push_to_string_budgeted(&self, out: &mut String, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
+    match self.fmt_kind() {
+      FmtVal::Null => Ok(()),
+      FmtVal::Scalar(s) | FmtVal::Str(s) => push_budgeted_str(out, s, budget, sp),
+      FmtVal::Int(n) => push_budgeted_fmt(out, budget, sp, |o| push_i64_str(o, n)),
+      FmtVal::Float(f) => push_budgeted_fmt(out, budget, sp, |o| _ = write!(o, "{}", TemplateValue::Float(f))),
+      FmtVal::Compound(v) => format_compound_value(v, budget, sp).map(|s| out.push_str(&s)),
+    }
+  }
+  #[inline(always)]
+  fn fmt_kind(&self) -> FmtVal<'_> {
     match self {
-      Self::Null => Ok(()),
-      Self::Bool(b) => push_budgeted_str(out, if *b { "true" } else { "false" }, budget, sp),
-      Self::Str(s) => push_budgeted_str(out, s, budget, sp),
-      Self::Int(n) => push_budgeted_fmt(out, budget, sp, |o| push_i64_str(o, *n)),
-      Self::Float(f) => push_budgeted_fmt(out, budget, sp, |o| _ = write!(o, "{}", TemplateValue::Float(*f))),
+      Self::Null => FmtVal::Null,
+      Self::Bool(b) => FmtVal::Scalar(if *b { "true" } else { "false" }),
+      Self::Int(n) => FmtVal::Int(*n),
+      Self::Float(f) => FmtVal::Float(*f),
+      Self::Str(s) => FmtVal::Str(s),
       _ => match self.as_tv() {
-        Some(TemplateValue::String(s)) => push_budgeted_str(out, s, budget, sp),
-        Some(v @ (TemplateValue::List(_) | TemplateValue::Map(_))) => format_compound_value(v, budget, sp).map(|s| out.push_str(&s)),
-        _ => Ok(()),
+        Some(TemplateValue::String(s)) => FmtVal::Str(s),
+        Some(v @ (TemplateValue::List(_) | TemplateValue::Map(_))) => FmtVal::Compound(v),
+        _ => FmtVal::Null,
       },
     }
   }
+}
+enum FmtVal<'a> {
+  Null,
+  Scalar(&'static str),
+  Int(i64),
+  Float(f64),
+  Str(&'a str),
+  Compound(&'a TemplateValue),
 }
 fn fast_field<'a, 'e>(val: FastVal<'a, 'e>, field: &str, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
   match val {
@@ -1023,14 +1051,7 @@ fn write_str_ctx(s: &str, budget: &mut VmBudget, prog: &ExecProgram, span: u32, 
     Some(EscapeContext::Text) => write_escaped_fast::<false, false>(s, precharged, budget, prog, span, buf),
     Some(EscapeContext::AttrQuoted) => write_escaped_fast::<true, false>(s, precharged, budget, prog, span, buf),
     Some(EscapeContext::AttrUnquoted) => write_escaped_fast::<true, true>(s, precharged, budget, prog, span, buf),
-    Some(EscapeContext::UrlAttr | EscapeContext::SrcsetAttr | EscapeContext::StyleAttr) => {
-      let k = match ctx {
-        Some(EscapeContext::UrlAttr) => SanitizedAttrKind::Url,
-        Some(EscapeContext::SrcsetAttr) => SanitizedAttrKind::Srcset,
-        _ => SanitizedAttrKind::Style,
-      };
-      write_sanitized_charged(s, k, precharged, budget, prog, span, buf)
-    }
+    Some(c) => SanitizedAttrKind::from_escape_context(c).map_or(Ok(()), |k| write_sanitized_charged(s, k, precharged, budget, prog, span, buf)),
     None if !s.is_empty() => {
       if s.len() > precharged {
         budget.charge_alloc(s.len() - precharged, prog.span(span))?;
@@ -1096,47 +1117,36 @@ fn write_val_slow(w: Option<EscapeContext>, v: &TemplateValue, budget: &mut VmBu
   };
   write_str_ctx(&s, budget, prog, span, buf, w, pre)
 }
-#[inline]
+#[inline(always)]
 fn write_val(w: Option<EscapeContext>, v: &TemplateValue, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String) -> Result<(), TemplateError> {
-  match v {
-    TemplateValue::Null => write_null(budget, prog, span, buf, w),
-    TemplateValue::Bool(b) => write_raw_charged(if *b { "true" } else { "false" }, w == Some(EscapeContext::AttrUnquoted), budget, prog, span, buf),
-    TemplateValue::Int(n) => write_i64(*n, budget, prog, span, buf, w),
-    TemplateValue::String(s) => write_str_ctx(s, budget, prog, span, buf, w, 0),
-    other => write_val_slow(w, other, budget, prog, span, buf),
-  }
+  write_fast_val(w, &FastVal::from_local(v), budget, prog, span, buf)
 }
 #[inline]
 fn write_fast_val(w: Option<EscapeContext>, v: &FastVal<'_, '_>, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String) -> Result<(), TemplateError> {
-  match v {
-    FastVal::Null => write_null(budget, prog, span, buf, w),
-    FastVal::Bool(b) => write_raw_charged(if *b { "true" } else { "false" }, w == Some(EscapeContext::AttrUnquoted), budget, prog, span, buf),
-    FastVal::Int(n) => write_i64(*n, budget, prog, span, buf, w),
-    FastVal::Float(f) => write_val_slow(w, &TemplateValue::Float(*f), budget, prog, span, buf),
-    FastVal::Str(s) => write_str_ctx(s, budget, prog, span, buf, w, 0),
-    _ => match v.as_tv() {
-      Some(TemplateValue::String(s)) => write_str_ctx(s, budget, prog, span, buf, w, 0),
-      Some(other) => write_val_slow(w, other, budget, prog, span, buf),
-      None => Ok(()),
-    },
+  match v.fmt_kind() {
+    FmtVal::Null => write_null(budget, prog, span, buf, w),
+    FmtVal::Scalar(s) => write_raw_charged(s, w == Some(EscapeContext::AttrUnquoted), budget, prog, span, buf),
+    FmtVal::Int(n) => write_i64(n, budget, prog, span, buf, w),
+    FmtVal::Float(f) => write_val_slow(w, &TemplateValue::Float(f), budget, prog, span, buf),
+    FmtVal::Str(s) => write_str_ctx(s, budget, prog, span, buf, w, 0),
+    FmtVal::Compound(other) => write_val_slow(w, other, budget, prog, span, buf),
   }
 }
 #[inline]
 fn write_guarded_simple(pq: &str, quote: char, v: SimpleVal<'_>, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String) -> Result<(), TemplateError> {
+  let fv = match v {
+    SimpleVal::Val(tv) => FastVal::from_local(tv),
+    SimpleVal::Int(n) => FastVal::Int(n),
+    SimpleVal::Null => FastVal::Null,
+  };
   let (sp, mut num) = (prog.span(span), [0u8; 21]);
-  let scalar = match v {
-    SimpleVal::Null | SimpleVal::Val(TemplateValue::Null) => return Ok(()),
-    SimpleVal::Val(TemplateValue::String(s)) => return write_guarded_str(pq, quote, s, 0, budget, prog, span, buf),
-    SimpleVal::Val(TemplateValue::Bool(b)) => {
-      if *b {
-        "true"
-      } else {
-        "false"
-      }
-    }
-    SimpleVal::Int(n) | SimpleVal::Val(&TemplateValue::Int(n)) => fmt_i64_buf(&mut num, n),
-    SimpleVal::Val(TemplateValue::Float(f)) => return write_guarded_str(pq, quote, &format!("{f}"), 0, budget, prog, span, buf),
-    SimpleVal::Val(tv) => {
+  let scalar = match fv.fmt_kind() {
+    FmtVal::Null => return Ok(()),
+    FmtVal::Str(s) => return write_guarded_str(pq, quote, s, 0, budget, prog, span, buf),
+    FmtVal::Scalar(s) => s,
+    FmtVal::Int(n) => fmt_i64_buf(&mut num, n),
+    FmtVal::Float(f) => return write_guarded_str(pq, quote, &format!("{f}"), 0, budget, prog, span, buf),
+    FmtVal::Compound(tv) => {
       let s = format_compound_value(tv, budget, sp)?;
       return write_guarded_str(pq, quote, &s, s.len(), budget, prog, span, buf);
     }
@@ -1193,6 +1203,7 @@ pub(crate) struct EvalCtx<'a> {
   pub resolved_plan: Option<&'a ResolvedPlan>,
   pub components_overridden: bool,
   pub cancel: Option<&'a Arc<AtomicBool>>,
+  pub abort: Option<&'a AbortSignal>,
 }
 #[derive(Clone, Copy)]
 struct CachedCall<'a>(*const ExecProgram, *const ScopeMap, bool, u32, &'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, [u8; 8], u8, [u8; 8], u8);
@@ -1247,27 +1258,12 @@ impl<'a> Eval<'_, 'a> {
   }
   #[inline(always)]
   fn eval_child(&mut self, t: ChildTarget<'_>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut SegBuf) -> Result<(), TemplateError> {
-    if t.1.max_slots == 0 && t.1.fm_bindings.is_empty() && t.0.prop_schema.is_empty() && self.depth < self.ctx.max_component_depth {
-      self.budget.check_cancelled(SourceSpan::default())?;
-      if t.1.root_batch.straight_line
-        && !self.raw_attr_mode
-        && self.budget.try_commit_batch(1 + u64::from(t.1.root_batch.static_fuel), t.1.root_batch.static_bytes as usize, usize::from(t.1.root_batch.max_depth))
-      {
-        return exec_straight_line(t.1.ops_slice(t.1.root_range), t.1, &EvalEnv { props, prop_schema: None, slots: &[] }, self.ctx.hosts, self.budget, &mut out.buf);
-      }
-      self.budget.charge_fuel(1, SourceSpan::default())?;
-      let scope = FrameScope(t.2, (t.3.is_none() && !t.0.imports.is_empty()).then(|| self.ctx.scoped_components.zip(t.2).and_then(|(sc, p)| sc.scope_map(p))).flatten());
-      self.depth += 1;
-      let env = EvalEnv { props, prop_schema: None, slots: &[] };
-      let res = self.exec_ops(t.1.ops_slice(t.1.root_range), EvalFrame { prog: t.1, scope, plan_node: t.3, env: &env, slots }, out);
-      self.depth -= 1;
-      return res;
-    }
     self.depth += 1;
     let res = self.eval_tpl(t.0, t.1, t.2, t.3, props, slots, out);
     self.depth -= 1;
     res
   }
+  #[inline]
   #[allow(clippy::too_many_arguments)]
   fn eval_tpl(
     &mut self, tpl: &CompiledTemplate, prog: &ExecProgram, cur_path: Option<&Path>, plan_node: Option<u32>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut SegBuf,
@@ -1733,6 +1729,7 @@ pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
   let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), segs: Vec::new() }, VmBudget::new(ctx.limits));
   ctx.cancel.into_iter().for_each(|c| budget.set_cancel_flag(Some(Arc::clone(c))));
+  ctx.abort.into_iter().for_each(|a| budget.set_abort_signal(Some(a.clone())));
   let (root_plan, root_prog, root_path) = match ctx.resolved_plan.and_then(|p| p.root_prog(tpl)) {
     Some((prog, path)) => (Some(0u32), prog, path),
     None => (None, tpl.exec_program()?, ctx.scoped_components.and_then(|sc| sc.root_path_for(tpl))),
@@ -1742,6 +1739,11 @@ pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
 }
 #[inline]
 pub(crate) fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, opts: &RenderOptions) -> Result<String, TemplateError> {
-  let html = (check_ready(None, opts)?, eval_root(tpl, props, ctx, false)?.buf).1;
+  check_ready(None, opts)?;
+  let html = eval_root(tpl, props, ctx, false)
+    .map_err(|e| {
+      if matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) && opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { notify_ssr_err(opts, SsrError::Aborted) } else { e }
+    })?
+    .buf;
   (check_ready(None, opts)?, check_max_output_with_opts(html.len(), opts)?, Ok(html)).2
 }

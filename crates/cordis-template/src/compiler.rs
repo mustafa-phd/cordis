@@ -497,25 +497,6 @@ impl<'a> Scanner<'a, '_> {
         ops.push(IrOp::GuardedAttr { prefix, quote: q, parts, span: self.sp(rs) });
         Ok(true)
       }
-      AttrKind::Url | AttrKind::Srcset | AttrKind::Style => {
-        let (skind, ctx) = match kind {
-          AttrKind::Url => (SanitizedAttrKind::Url, EscapeContext::UrlAttr),
-          AttrKind::Srcset => (SanitizedAttrKind::Srcset, EscapeContext::SrcsetAttr),
-          _ => (SanitizedAttrKind::Style, EscapeContext::StyleAttr),
-        };
-        push_raw(lit, val_start);
-        lit.push(q);
-        if !has_braces {
-          skind.write_escaped(&decode_entities(&src[rs..re]), lit);
-        } else {
-          match self.scan_attr_dynamic(rs, re, ctx)? {
-            AttrDyn::Static(combined) => skind.write_escaped(&combined, lit),
-            AttrDyn::Single(expr, span) => (Self::flush_lit(ops, lit), ops.push(IrOp::TextExpr { expr, span, context: ctx })).1,
-            AttrDyn::Parts(mut parts) => (Self::flush_lit(ops, lit), decode_static_ops(&mut parts), ops.push(IrOp::SanitizedAttr { kind: skind, parts, span: self.sp(rs) })).2,
-          }
-        }
-        (lit.push(q), Ok(false)).1
-      }
       AttrKind::Normal | AttrKind::Blocked => {
         if !has_braces {
           return Ok((push_raw(lit, self.i), false).1);
@@ -535,6 +516,21 @@ impl<'a> Scanner<'a, '_> {
         push_raw(lit, if quoted.is_some() { rs } else { val_start });
         quoted.is_none().then(|| (lit.push(q), visit_static_ops(&mut parts, |s| _ = s.contains('"').then(|| *s = s.replace('"', "&quot;")))));
         (Self::flush_lit(ops, lit), Self::push_ops(ops, parts), lit.push(q), Ok(false)).3
+      }
+      kind => {
+        let Some((skind, ctx)) = SanitizedAttrKind::from_attr_kind(kind) else { return Ok(false) };
+        push_raw(lit, val_start);
+        lit.push(q);
+        if !has_braces {
+          skind.write_escaped(&decode_entities(&src[rs..re]), lit);
+        } else {
+          match self.scan_attr_dynamic(rs, re, ctx)? {
+            AttrDyn::Static(combined) => skind.write_escaped(&combined, lit),
+            AttrDyn::Single(expr, span) => (Self::flush_lit(ops, lit), ops.push(IrOp::TextExpr { expr, span, context: ctx })).1,
+            AttrDyn::Parts(mut parts) => (Self::flush_lit(ops, lit), decode_static_ops(&mut parts), ops.push(IrOp::SanitizedAttr { kind: skind, parts, span: self.sp(rs) })).2,
+          }
+        }
+        (lit.push(q), Ok(false)).1
       }
     }
   }

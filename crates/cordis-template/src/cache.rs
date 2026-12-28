@@ -22,7 +22,6 @@ pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
 pub const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
 const MAX_CLOCK_SECOND_CHANCES: usize = 8;
 const RESOLVED_SHARDS: usize = 64;
-const HASH_PATH_DELTA_LIMIT: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct TemplateId(pub u64);
@@ -47,7 +46,6 @@ pub(crate) type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>
 type ScopedByPath = HashMap<Arc<Path>, ScopeMap>;
 type FlatPaths = HashMap<Arc<str>, (Blake3Hash, Arc<Path>)>;
 type HashPathTable = HashMap<Blake3Hash, Option<Arc<Path>>>;
-type HashPathDelta = HashMap<Blake3Hash, Option<Option<Arc<Path>>>>;
 type PlanCallEntry = (u32, Option<Box<[u8]>>, Option<Box<[u8]>>);
 type PlanNode = (Arc<CompiledTemplate>, Arc<ExecProgram>, Option<Arc<Path>>, Vec<Option<PlanCallEntry>>);
 #[derive(Default)]
@@ -93,32 +91,12 @@ impl ResolvedPlan {
   }
 }
 #[derive(Clone, Default)]
-struct HashPathMap {
-  base: Arc<HashPathTable>,
-  delta: Option<Arc<HashPathDelta>>,
-}
-impl HashPathMap {
-  fn get_entry(&self, hash: &Blake3Hash) -> Option<&Arc<Path>> {
-    self.delta.as_ref().and_then(|d| d.get(hash)).map_or_else(|| self.base.get(hash).and_then(Option::as_ref), |e| e.as_ref().and_then(Option::as_ref))
-  }
-  fn with_patched(&self, updates: impl IntoIterator<Item = (Blake3Hash, Option<Option<Arc<Path>>>)>) -> Self {
-    let mut delta = self.delta.as_deref().cloned().unwrap_or_default();
-    updates.into_iter().for_each(|(h, v)| _ = if v.is_none() && !self.base.contains_key(&h) { delta.remove(&h) } else { delta.insert(h, v) });
-    if delta.len() > HASH_PATH_DELTA_LIMIT {
-      let mut base = (*self.base).clone();
-      delta.into_iter().for_each(|(h, v)| _ = if let Some(p) = v { base.insert(h, p) } else { base.remove(&h) });
-      Self { base: Arc::new(base), delta: None }
-    } else {
-      Self { base: Arc::clone(&self.base), delta: (!delta.is_empty()).then(|| Arc::new(delta)) }
-    }
-  }
-}
-#[derive(Clone, Default)]
 pub(crate) struct ScopedComponents {
   root: Option<Arc<Path>>,
   root_hash: Option<Blake3Hash>,
   by_path: Arc<ScopedByPath>,
-  hash_to_path: HashPathMap,
+  hash_to_path: Arc<HashPathTable>,
+  hash_delta: Vec<(Blake3Hash, Option<Option<Arc<Path>>>)>,
   flat_paths: Arc<FlatPaths>,
 }
 fn arc_or_empty<K, V>(map: HashMap<K, V>, empty: &LazyLock<Arc<HashMap<K, V>>>) -> Arc<HashMap<K, V>> {
@@ -129,11 +107,14 @@ impl ScopedComponents {
     Self::from_parts(root, root_hash, HashMap::new(), HashMap::new(), HashMap::new())
   }
   fn from_parts(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
-    let (by_path, base, flat_paths) = (arc_or_empty(by_path, &EMPTY_BY_PATH), arc_or_empty(hash_to_path, &EMPTY_HASH_PATH), arc_or_empty(flat_paths, &EMPTY_FLAT_PATHS));
-    Self { root, root_hash, by_path, hash_to_path: HashPathMap { base, delta: None }, flat_paths }
+    let (by_path, hash_to_path, flat_paths) = (arc_or_empty(by_path, &EMPTY_BY_PATH), arc_or_empty(hash_to_path, &EMPTY_HASH_PATH), arc_or_empty(flat_paths, &EMPTY_FLAT_PATHS));
+    Self { root, root_hash, by_path, hash_to_path, hash_delta: Vec::new(), flat_paths }
+  }
+  fn hash_path(&self, hash: &Blake3Hash) -> Option<&Arc<Path>> {
+    self.hash_delta.iter().rev().find(|(h, _)| h == hash).map_or_else(|| self.hash_to_path.get(hash).and_then(Option::as_ref), |(_, v)| v.as_ref().and_then(Option::as_ref))
   }
   pub fn root_path_for(&self, tpl: &CompiledTemplate) -> Option<&Path> {
-    self.root.as_deref().filter(|_| self.root_hash.is_none_or(|h| h == tpl.hash)).or_else(|| self.hash_to_path.get_entry(&tpl.hash).map(Arc::as_ref))
+    self.root.as_deref().filter(|_| self.root_hash.is_none_or(|h| h == tpl.hash)).or_else(|| self.hash_path(&tpl.hash).map(Arc::as_ref))
   }
   pub fn scope_map(&self, path: &Path) -> Option<&ScopeMap> {
     (!self.by_path.is_empty()).then(|| self.by_path.get(path)).flatten()
@@ -145,7 +126,7 @@ impl ScopedComponents {
       .filter(|(h, _)| h == hash)
       .map(|(_, p)| p)
       .or_else(|| self.root.as_ref().and_then(|r| self.by_path.get(r)).and_then(|m| m.get(name)).filter(|(_, t)| t.hash == *hash).map(|(p, _)| p))
-      .or_else(|| self.hash_to_path.get_entry(hash))
+      .or_else(|| self.hash_path(hash))
   }
   pub fn resolve_in_scope<'a>(&'a self, components: &'a ComponentLibrary, scope_map: Option<&'a ScopeMap>, allow_flat: bool, name: &str) -> Option<(Option<&'a Arc<Path>>, &'a Arc<CompiledTemplate>)> {
     scope_map.and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp), dt)).or_else(|| allow_flat.then(|| components.get(name).map(|dt| (self.resolve_fallback(name, &dt.hash), dt))).flatten())
@@ -382,27 +363,9 @@ impl WaitingDeps {
     self.by_parent.remove_k1(&parent).into_iter().flat_map(HashMap::into_keys).for_each(|p| map_remove_if_empty(&mut self.by_path, &p, |s| s.remove(&parent) && s.is_empty()));
   }
 }
-#[derive(Default)]
-struct IdSet(Option<TemplateId>, Vec<TemplateId>);
-impl IdSet {
-  fn insert(&mut self, id: TemplateId) {
-    (self.0.get_or_insert(id) != &id && !self.1.contains(&id)).then(|| self.1.push(id));
-  }
-  fn remove_and_empty(&mut self, id: TemplateId) -> bool {
-    if self.0 == Some(id) {
-      self.0 = self.1.pop()
-    } else {
-      self.1.retain(|&x| x != id)
-    }
-    self.0.is_none()
-  }
-  fn only(&self) -> Option<TemplateId> {
-    self.1.is_empty().then_some(self.0).flatten()
-  }
-}
 struct Artifact {
   tpl: Arc<CompiledTemplate>,
-  ids: IdSet,
+  ids: Vec<TemplateId>,
 }
 struct Entry {
   path: Arc<Path>,
@@ -535,7 +498,10 @@ impl TemplateCache {
     let h = self.entries.get_mut(&id).and_then(|e| (e.hash != skip_if_hash).then(|| e.hash.take()).flatten())?;
     self.bound_paths -= 1;
     clear_waiters.then(|| self.waiting_deps.remove_parent(id));
-    map_remove_if_empty(&mut self.artifacts, &h, |a| a.ids.remove_and_empty(id));
+    map_remove_if_empty(&mut self.artifacts, &h, |a| {
+      a.ids.retain(|&x| x != id);
+      a.ids.is_empty()
+    });
     Some(h)
   }
   fn evict_paths_to(&mut self, target: usize) {
@@ -615,17 +581,24 @@ impl TemplateCache {
       (prev, has_deps) = (e.hash.replace(hash).filter(|&h| h != hash), !e.deps.is_empty());
       self.evict_order.push_back(id);
     }
-    prev.into_iter().for_each(|p| map_remove_if_empty(&mut self.artifacts, &p, |a| a.ids.remove_and_empty(id)));
-    self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: IdSet::default() }).ids.insert(id);
+    prev.into_iter().for_each(|p| {
+      map_remove_if_empty(&mut self.artifacts, &p, |a| {
+        a.ids.retain(|&x| x != id);
+        a.ids.is_empty()
+      })
+    });
+    let ids = &mut self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: Vec::new() }).ids;
+    if !ids.contains(&id) {
+      ids.push(id);
+    }
     (self.waiting_deps.by_parent.len > 0).then(|| self.waiting_deps.remove_parent(id));
     if !tpl.imports.is_empty() {
-      let (mut deps, mut dep_paths, mut rbuf) = (HashSet::with_capacity(tpl.imports.len()), Vec::new(), [0u8; 256]);
+      let (mut deps, mut dep_paths) = (HashSet::with_capacity(tpl.imports.len()), Vec::new());
       for imp in &tpl.imports {
-        let Some(dep_path) = resolve_rel_fast_str(path, &imp.path, &mut rbuf).map(|s| Cow::Borrowed(Path::new(s))).or_else(|| resolve_rel_path(path, &imp.path).map(Cow::Owned)) else { continue };
-        let did = self.path_to_id.get(dep_path.as_ref()).copied().unwrap_or_else(|| {
-          let pb = dep_path.into_owned();
-          let did = self.intern_path_inner(pb.clone(), true);
-          dep_paths.extend((did != id).then_some((did, pb)));
+        let Some(dep_path) = resolve_rel_path(path, &imp.path) else { continue };
+        let did = self.path_to_id.get(dep_path.as_path()).copied().unwrap_or_else(|| {
+          let did = self.intern_path_inner(dep_path.clone(), true);
+          dep_paths.extend((did != id).then_some((did, dep_path)));
           did
         });
         (did != id).then(|| deps.insert(did));
@@ -657,16 +630,31 @@ impl TemplateCache {
           .iter()
           .all(|id| self.entries.get(id).is_some_and(|e| !prev.scoped.by_path.contains_key(&e.path) && e.hash.and_then(|h| self.artifacts.get(&h)).is_none_or(|a| a.tpl.imports.is_empty())));
       ok.then(|| {
-        let updates = old_hashes.iter().copied().flatten().chain(ids.iter().filter_map(|id| self.entries.get(id)?.hash)).map(|h| {
+        let mut hash_delta = prev.scoped.hash_delta.clone();
+        for h in old_hashes.iter().copied().flatten().chain(ids.iter().filter_map(|id| self.entries.get(id)?.hash)) {
           let v = match self.artifacts.get(&h) {
-            Some(a) if let Some(only) = a.ids.only() => self.entries.get(&only).map(|e| Some(Arc::clone(&e.path))),
-            Some(a) if a.ids.0.is_some() => Some(None),
+            Some(a) if a.ids.len() == 1 => self.entries.get(&a.ids[0]).map(|e| Some(Arc::clone(&e.path))),
+            Some(a) if !a.ids.is_empty() => Some(None),
             _ => None,
           };
-          (h, v)
-        });
-        let (by_path, hash_to_path, flat_paths) = (Arc::clone(&prev.scoped.by_path), prev.scoped.hash_to_path.with_patched(updates), Arc::clone(&prev.scoped.flat_paths));
-        let scoped = Arc::new(ScopedComponents { root: None, root_hash: None, by_path, hash_to_path, flat_paths });
+          if let Some(pos) = hash_delta.iter().position(|(k, _)| *k == h) {
+            if v.is_none() && !prev.scoped.hash_to_path.contains_key(&h) {
+              hash_delta.swap_remove(pos);
+            } else {
+              hash_delta[pos].1 = v;
+            }
+          } else if v.is_some() || prev.scoped.hash_to_path.contains_key(&h) {
+            hash_delta.push((h, v));
+          }
+        }
+        let hash_to_path = if hash_delta.len() > 32 {
+          let mut base = (*prev.scoped.hash_to_path).clone();
+          hash_delta.drain(..).for_each(|(h, v)| _ = if let Some(p) = v { base.insert(h, p) } else { base.remove(&h) });
+          Arc::new(base)
+        } else {
+          Arc::clone(&prev.scoped.hash_to_path)
+        };
+        let scoped = Arc::new(ScopedComponents { root: None, root_hash: None, by_path: Arc::clone(&prev.scoped.by_path), hash_to_path, hash_delta, flat_paths: Arc::clone(&prev.scoped.flat_paths) });
         Arc::new(ResolvedGraph { components: Arc::clone(&prev.components), scoped, ctx_components: OnceLock::new() })
       })
     });
@@ -758,15 +746,10 @@ impl TemplateCache {
       }
       (None, None, None, None)
     };
-    let mut rbuf = [0u8; 256];
     while let Some((cur_path, cur_tpl)) = next_item.take().or_else(|| queue.pop_front()) {
       let mut local = HashMap::with_capacity(cur_tpl.imports.len());
       for imp in &cur_tpl.imports {
-        let Some((dep_id, dep_path, dep_tpl)) = (if let Some(fast) = namespace.is_none().then(|| resolve_rel_fast_str(&cur_path, &imp.path, &mut rbuf)).flatten() {
-          self.lookup_node(Path::new(fast))
-        } else {
-          resolve_import_path(&cur_path, &imp.path, namespace)?.and_then(|p| self.lookup_node(&p))
-        }) else {
+        let Some((dep_id, dep_path, dep_tpl)) = resolve_import_path(&cur_path, &imp.path, namespace)?.and_then(|p| self.lookup_node(&p)) else {
           continue;
         };
         has_host |= skip_id.is_some() && dep_tpl.summary_flags().0;
@@ -881,32 +864,6 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
 }
 pub(crate) fn check_confined_rel<'a>(raw: &'a str, ns: &Path, label: &str) -> Result<&'a str, TemplateError> {
   (!raw.starts_with(['/', '\\']) && !raw.contains(['\\', '\0'])).then_some(raw).ok_or_else(|| TemplateError::Cache(format!("{label} `{raw}` is not allowed within namespace `{}`", ns.display())))
-}
-fn resolve_rel_fast_str<'a>(cur_path: &Path, spec: &str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
-  if cfg!(windows) || !(spec.starts_with("./") || spec.starts_with("../")) || spec.contains('\\') {
-    return None;
-  }
-  let parent = cur_path.parent().unwrap_or(Path::new("")).to_str().filter(|p| !p.contains('\\'))?;
-  let (mut segs, mut count, is_abs) = ([""; 32], 0usize, parent.starts_with('/'));
-  for part in parent.split('/').chain(spec.split('/')) {
-    match part {
-      "" | "." => {}
-      ".." if count > 0 && segs[count - 1] != ".." => count -= 1,
-      ".." if is_abs => {}
-      other if count < segs.len() => (segs[count], count) = (other, count + 1),
-      _ => return None,
-    }
-  }
-  let mut len = usize::from(is_abs);
-  buf[0] = b'/';
-  for (i, seg) in segs[..count].iter().enumerate() {
-    let sep = usize::from(i > 0);
-    (len + sep + seg.len() <= buf.len()).then_some(())?;
-    buf[len] = b'/';
-    buf[len + sep..len + sep + seg.len()].copy_from_slice(seg.as_bytes());
-    len += sep + seg.len();
-  }
-  (len > 0).then(|| std::str::from_utf8(&buf[..len]).ok()).flatten()
 }
 fn resolve_rel_path(cur_path: &Path, spec: &str) -> Option<PathBuf> {
   (spec.starts_with("./") || spec.starts_with("../")).then(|| normalize_path(&cur_path.parent().unwrap_or(Path::new("")).join(spec))).filter(|p| !p.as_os_str().is_empty())

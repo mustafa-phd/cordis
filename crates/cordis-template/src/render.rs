@@ -6,17 +6,14 @@ use crate::{
 };
 use cordis_core::lock;
 use cordis_ssr::{
-  AbortSignal, ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, raw, render_stream_with_options, render_to_string_with_options,
-  try_suspense_with_fallback,
+  AbortController, AbortSignal, ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, raw, render_stream_with_options,
+  render_to_string_with_options, try_suspense_with_fallback,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 use std::{
   collections::HashMap,
   pin::Pin,
-  sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering as AtomicOrdering},
-  },
+  sync::{Arc, Mutex, atomic::AtomicBool},
   task::{Context, Poll},
 };
 pub const SERVICE_TEMPLATE_SLOT_RESOLVER: &str = "std:template:slot-resolver";
@@ -107,19 +104,19 @@ impl RenderContext {
     let over = self.base_components.as_ref().is_some_and(|b| !Arc::ptr_eq(b, &self.components));
     let (components, hosts, limits, max_component_depth, max_output_bytes) = (&*self.components, &*self.hosts, self.limits, self.max_component_depth, self.options.max_output_bytes);
     let (async_slots, slot_resolver, scoped_components) = (Some(&self.async_slots), self.slot_resolver.as_ref().filter(|r| r.has_providers()), self.scoped_components.as_deref());
-    let (resolved_plan, components_overridden, cancel) = ((!over).then_some(self.resolved_plan.as_deref()).flatten(), over, self.cancel.as_ref());
-    EvalCtx { components, hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel }
+    let (resolved_plan, components_overridden, cancel, abort) = ((!over).then_some(self.resolved_plan.as_deref()).flatten(), over, self.cancel.as_ref(), self.options.abort_signal.as_ref());
+    EvalCtx { components, hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel, abort }
   }
 }
 #[derive(Clone, Default)]
 pub(crate) struct SlotErrorStore {
   errors: Arc<Mutex<Vec<TemplateError>>>,
-  cancelled: Arc<AtomicBool>,
+  cancelled: AbortController,
 }
 impl SlotErrorStore {
   fn record(&self, err: TemplateError) {
     let is_cancel = matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. });
-    is_cancel.then(|| self.cancelled.store(true, AtomicOrdering::Release));
+    is_cancel.then(|| self.cancelled.abort());
     let mut g = lock::lock(&self.errors);
     (is_cancel || g.len() < 64).then(|| g.push(err));
   }
@@ -130,7 +127,7 @@ impl SlotErrorStore {
   fn take_cancelled(&self) -> Option<TemplateError> {
     self
       .cancelled
-      .load(AtomicOrdering::Acquire)
+      .is_aborted()
       .then(|| self.take_first(|e| matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })).unwrap_or_else(|| TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())))
   }
 }
@@ -196,10 +193,6 @@ pub(crate) fn map_ssr_err_with_slot(e: SsrError, slot_errors: Option<&SlotErrorS
     o => TemplateError::Render(o.to_string()),
   }
 }
-#[inline]
-pub(crate) fn has_bootstrap(opts: &RenderOptions) -> bool {
-  !opts.bootstrap_scripts.is_empty() || !opts.bootstrap_modules.is_empty()
-}
 pub(crate) fn render_raw_via_ssr_sync(html: String, opts: &RenderOptions) -> Result<String, TemplateError> {
   let node = if html.is_empty() { Html::Empty } else { raw(html) };
   futures_util::FutureExt::now_or_never(render_to_string_with_options(node, opts))
@@ -208,7 +201,7 @@ pub(crate) fn render_raw_via_ssr_sync(html: String, opts: &RenderOptions) -> Res
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   let html = eval_to_string(tpl, props, &ctx.eval_ctx(), &ctx.options)?;
-  if !has_bootstrap(&ctx.options) { Ok(html) } else { render_raw_via_ssr_sync(html, &ctx.options) }
+  if !ctx.options.has_bootstrap() { Ok(html) } else { render_raw_via_ssr_sync(html, &ctx.options) }
 }
 pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
   if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
@@ -216,7 +209,7 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
     return Ok(TemplateStream::new(render_stream_with_options(Html::Empty, ctx.options.clone()), ctx.cancel.clone(), SlotErrorStore::default()));
   }
   let (seg_buf, o) = (eval_root(tpl, props, &ctx.eval_ctx(), true)?, &ctx.options);
-  if seg_buf.segs.is_empty() && !has_bootstrap(o) && o.abort_signal.is_none() && o.on_shell_ready.is_none() && o.on_all_ready.is_none() && o.max_output_bytes.is_none_or(|m| seg_buf.buf.len() <= m) {
+  if seg_buf.segs.is_empty() && !o.has_bootstrap() && o.abort_signal.is_none() && o.on_shell_ready.is_none() && o.on_all_ready.is_none() && o.max_output_bytes.is_none_or(|m| seg_buf.buf.len() <= m) {
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::from_inner((!seg_buf.buf.is_empty()).then_some(StreamInner::Ready(Some(seg_buf.buf))), ctx.cancel.clone(), None));
   }
@@ -234,7 +227,7 @@ pub(crate) async fn await_cancellable<T>(fut: impl std::future::Future<Output = 
   .await
 }
 pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderContext) -> Result<String, TemplateError> {
-  let (opts, bootstrap) = (&ctx.options, has_bootstrap(&ctx.options));
+  let (opts, bootstrap) = (&ctx.options, ctx.options.has_bootstrap());
   if !bootstrap && seg_buf.segs.is_empty() && opts.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
     check_ready(ctx.cancel.as_ref(), opts)?;
     return Ok(seg_buf.buf);

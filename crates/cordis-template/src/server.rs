@@ -3,23 +3,20 @@ use crate::{
   eval::eval_root,
   ir::CompiledTemplate,
   render::{
-    RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, SlotErrorStore, TemplateSlotResolverService, TemplateStream, await_cancellable, map_ssr_err_with_slot, render_to_ssr_html_inner, render_to_string,
+    RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, SlotErrorStore, TemplateSlotResolverService, TemplateStream, map_ssr_err_with_slot, render_to_ssr_html_inner, render_to_string,
     resolve_async_segments,
   },
   service::{TemplateService, resolve_scoped_entry},
 };
 use cordis_core::{Context as CordisContext, Scoped};
 use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, Response, RouteOptions, RoutePath, Server, ServerError, ServerErrorEvent, ServerErrorPayload};
-use cordis_ssr::{ErrorMode, Html, PageInfo, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options, raw, render_to_string_with_options};
+use cordis_ssr::{AbortController, ErrorMode, Html, PageInfo, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options, raw, render_to_string_with_options};
 use futures_util::stream::Stream;
 use std::{
   collections::HashMap,
   path::PathBuf,
   pin::Pin,
-  sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering as AtomicOrdering},
-  },
+  sync::Arc,
   task::{Context, Poll},
   time::Duration,
 };
@@ -31,27 +28,27 @@ fn map_tpl_err(e: TemplateError) -> ServerError {
     other => ServerError::internal(other.redacted_message()),
   }
 }
-async fn run_until_deadline<T>(deadline: Instant, cancel: &Arc<AtomicBool>, fut: impl std::future::Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
-  tokio::time::timeout_at(deadline, fut).await.map_err(|_| (cancel.store(true, AtomicOrdering::Release), ServerError::internal(VmErrorKind::Cancelled.redacted_label())).1)?.map_err(map_tpl_err)
+async fn run_until_deadline<T>(deadline: Instant, abort: &AbortController, fut: impl std::future::Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
+  tokio::time::timeout_at(deadline, fut).await.map_err(|_| (abort.abort(), ServerError::internal(VmErrorKind::Cancelled.redacted_label())).1)?.map_err(map_tpl_err)
 }
-async fn run_ssr_until<T>(deadline: Instant, error_mode: ErrorMode, cancel: &Arc<AtomicBool>, fut: impl std::future::Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
-  if error_mode == ErrorMode::Fallback { fut.await.map_err(map_tpl_err) } else { run_until_deadline(deadline, cancel, fut).await }
+async fn run_ssr_until<T>(deadline: Instant, error_mode: ErrorMode, abort: &AbortController, fut: impl std::future::Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
+  if error_mode == ErrorMode::Fallback { fut.await.map_err(map_tpl_err) } else { run_until_deadline(deadline, abort, fut).await }
 }
 async fn maybe_collect_head(
-  req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &mut RenderOptions, deadline: Instant, cancel: &Arc<AtomicBool>, slot_errors: &SlotErrorStore,
+  req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &mut RenderOptions, deadline: Instant, abort: &AbortController, slot_errors: &SlotErrorStore,
 ) -> Result<Vec<Html>, ServerError> {
   let Some((h_svc, title)) = head.zip(page_title) else { return Ok(Vec::new()) };
   let page = PageInfo::new(req.path().to_owned(), title).with_response_meta(opts.response.clone());
   opts.render_timeout = Some(deadline.saturating_duration_since(Instant::now()));
-  run_ssr_until(deadline, opts.error_mode, cancel, await_cancellable(h_svc.collect_async_with_options(&page, opts), Some(cancel), slot_errors)).await
+  run_ssr_until(deadline, opts.error_mode, abort, async { h_svc.collect_async_with_options(&page, opts).await.map_err(|e| map_ssr_err_with_slot(e, Some(slot_errors))) }).await
 }
-struct CancelOnDrop(Arc<AtomicBool>, bool);
-impl Drop for CancelOnDrop {
+struct AbortOnDrop(AbortController, bool);
+impl Drop for AbortOnDrop {
   fn drop(&mut self) {
-    self.1.then(|| self.0.store(true, AtomicOrdering::Release));
+    self.1.then(|| self.0.abort());
   }
 }
-struct GuardedTemplateStream(TemplateStream, CancelOnDrop);
+struct GuardedTemplateStream(TemplateStream, AbortOnDrop);
 impl Stream for GuardedTemplateStream {
   type Item = Result<NativeBytes, ServerError>;
   fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -64,13 +61,13 @@ impl Stream for GuardedTemplateStream {
   }
 }
 async fn render_mounted<T: Send + 'static>(
-  t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, deadline: Instant, cancel: &Arc<AtomicBool>, slot_resolver: Option<TemplateSlotResolverService>,
+  t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, deadline: Instant, abort: &AbortController, slot_resolver: Option<TemplateSlotResolverService>,
   render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderContext, OwnedSemaphorePermit), ServerError> {
-  let cancel_bg = Arc::clone(cancel);
-  run_until_deadline(deadline, cancel, async {
+  let sig = abort.signal();
+  run_until_deadline(deadline, abort, async {
     tokio::task::spawn_blocking(move || {
-      let (tpl, mut rc) = t.resolve_with_context(&resolved.0, resolved.1.as_deref(), cancel_bg)?;
+      let (tpl, mut rc) = t.resolve_with_context(&resolved.0, resolved.1.as_deref(), sig)?;
       rc.set_slot_resolver(slot_resolver);
       Ok((render(&tpl, &rc)?, rc, permit))
     })
@@ -118,37 +115,39 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           res.set_html_with_options(html, &opts);
           return Ok(());
         }
-        let (deadline, cancel) = (Instant::now() + t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT), Arc::new(AtomicBool::new(false)));
+        let (deadline, abort) = (Instant::now() + t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT), AbortController::new());
         let rem = || Some(deadline.saturating_duration_since(Instant::now()));
-        let (mut guard, active_resolver, slot_errors) = (CancelOnDrop(Arc::clone(&cancel), true), slots_active.then_some(resolver).flatten(), SlotErrorStore::default());
+        let (mut guard, active_resolver, slot_errors) = (AbortOnDrop(abort.clone(), true), slots_active.then_some(resolver).flatten(), SlotErrorStore::default());
         let page_title = head_active.then(|| props.get("title").and_then(|v| if let TemplateValue::String(s) = v { Some(s.clone()) } else { None }).unwrap_or_default());
         if stream {
           let (auto_detect_bots, slot_errors_bg) = (t.auto_detect_bots(), slot_errors.clone());
           let (html, rc, permit) =
-            render_mounted(t, resolved, permit, deadline, &cancel, active_resolver, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
+            render_mounted(t, resolved, permit, deadline, &abort, active_resolver, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
           let mut opts = if auto_detect_bots { rc.options.with_user_agent(req.header_first("user-agent")) } else { rc.options };
-          let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &cancel, &slot_errors).await?;
+          let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &abort, &slot_errors).await?;
           let html = if nodes.is_empty() { html } else { fragment([Html::Head(nodes), html]) };
           opts.render_timeout = rem();
           let error_mode = opts.error_mode;
-          let prepared = run_ssr_until(deadline, error_mode, &cancel, async { prepare_stream_with_options(html, opts).await.map_err(|err| map_ssr_err_with_slot(err, Some(&slot_errors))) }).await?;
+          let prepared = run_ssr_until(deadline, error_mode, &abort, async { prepare_stream_with_options(html, opts).await.map_err(|err| map_ssr_err_with_slot(err, Some(&slot_errors))) }).await?;
           prepared.apply_response_headers(|s| _ = res.status(s), |k| res.has_header(k), |k, v| _ = res.set_header(k, v), |k, v| _ = res.append_header(k, v));
-          res.native_stream(Box::pin(GuardedTemplateStream(TemplateStream::new(prepared.into_stream(), Some(cancel), slot_errors).with_permit(permit), guard)));
+          res.native_stream(Box::pin(GuardedTemplateStream(TemplateStream::new(prepared.into_stream(), None, slot_errors).with_permit(permit), guard)));
         } else {
           let (mut html, mut opts, _permit) = if slots_active {
-            let (seg_buf, mut rc, permit) = render_mounted(t, resolved, permit, deadline, &cancel, active_resolver, move |tpl, rc| eval_root(tpl, &props, &rc.eval_ctx(), true)).await?;
+            let (seg_buf, mut rc, permit) = render_mounted(t, resolved, permit, deadline, &abort, active_resolver, move |tpl, rc| eval_root(tpl, &props, &rc.eval_ctx(), true)).await?;
             rc.options.render_timeout = rem();
-            (run_ssr_until(deadline, rc.options.error_mode, &cancel, resolve_async_segments(seg_buf, &rc)).await?, rc.options, permit)
+            (run_ssr_until(deadline, rc.options.error_mode, &abort, resolve_async_segments(seg_buf, &rc)).await?, rc.options, permit)
           } else {
-            let (rendered, rc, permit) = render_mounted(t, resolved, permit, deadline, &cancel, None, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
+            let (rendered, rc, permit) = render_mounted(t, resolved, permit, deadline, &abort, None, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
             (rendered, rc.options, permit)
           };
-          let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &cancel, &slot_errors).await?;
+          let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &abort, &slot_errors).await?;
           if !nodes.is_empty() {
             opts.render_timeout = rem();
             let (scripts, modules) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules));
-            let res =
-              run_ssr_until(deadline, opts.error_mode, &cancel, await_cancellable(render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &opts), Some(&cancel), &slot_errors)).await;
+            let res = run_ssr_until(deadline, opts.error_mode, &abort, async {
+              render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &opts).await.map_err(|e| map_ssr_err_with_slot(e, Some(&slot_errors)))
+            })
+            .await;
             (opts.bootstrap_scripts, opts.bootstrap_modules) = (scripts, modules);
             html = res?;
           }
