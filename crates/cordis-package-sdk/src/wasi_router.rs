@@ -1,6 +1,6 @@
 //! Compact `#![no_std]` + `alloc` segment-trie HTTP router for WASI HTTP (`wasi:http@0.2.0`).
 use super::{HttpError, IntoResponse, Method, Request, Response, ResponseWriter, StreamingRequest};
-use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, collections::BTreeSet, format, string::String, sync::Arc, vec::Vec};
 use core::{fmt, str::FromStr};
 const INLINE_PARAM_SLOTS: usize = 4;
 const INLINE_PARAM_BYTES: usize = 48;
@@ -82,13 +82,23 @@ fn split_seg(rem: &str) -> Option<(&str, &str)> {
 }
 fn normalize_wildcard(rem: &str) -> Cow<'_, str> {
   let t = rem.trim_matches('/');
-  if !t.contains("//") { Cow::Borrowed(t) } else { Cow::Owned(t.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")) }
+  if !t.contains("//") {
+    return Cow::Borrowed(t);
+  }
+  let mut out = String::with_capacity(t.len());
+  for seg in t.split('/').filter(|s| !s.is_empty()) {
+    if !out.is_empty() {
+      out.push('/');
+    }
+    out.push_str(seg);
+  }
+  Cow::Owned(out)
 }
 #[derive(Clone, Default)]
 struct MatchValues<'p> {
   inline: [&'p str; INLINE_PARAM_SLOTS],
   len: usize,
-  heap: Vec<Cow<'p, str>>,
+  heap: Vec<&'p str>,
 }
 impl<'p> MatchValues<'p> {
   #[inline(always)]
@@ -96,20 +106,17 @@ impl<'p> MatchValues<'p> {
     if self.heap.is_empty() { self.len } else { self.heap.len() }
   }
   #[cold]
-  fn spill_push(&mut self, val: Cow<'p, str>) {
+  fn spill_push(&mut self, val: &'p str) {
     if self.heap.is_empty() {
-      self.heap.extend(self.inline[..self.len].iter().map(|&s| Cow::Borrowed(s)));
+      self.heap.extend_from_slice(&self.inline[..self.len]);
       self.len = 0;
     }
     self.heap.push(val);
   }
   #[inline(always)]
-  fn push(&mut self, val: Cow<'p, str>) {
-    if let Cow::Borrowed(s) = val
-      && self.heap.is_empty()
-      && self.len < INLINE_PARAM_SLOTS
-    {
-      self.inline[self.len] = s;
+  fn push(&mut self, val: &'p str) {
+    if self.heap.is_empty() && self.len < INLINE_PARAM_SLOTS {
+      self.inline[self.len] = val;
       self.len += 1;
     } else {
       self.spill_push(val);
@@ -121,23 +128,28 @@ impl<'p> MatchValues<'p> {
   }
   #[inline]
   fn into_param_values(self, count: usize) -> ParamValues {
-    let n = count.min(self.len());
+    let vals: &[&str] = if self.heap.is_empty() { &self.inline[..self.len] } else { &self.heap };
+    let n = count.min(vals.len());
     if n == 0 {
       return ParamValues::Empty;
     }
-    if !self.heap.is_empty() {
-      return ParamValues::Heap(self.heap.into_iter().take(n).map(Cow::into_owned).collect());
+    if n <= INLINE_PARAM_SLOTS {
+      let (mut buf, mut ends, mut pos, mut fits) = ([0u8; INLINE_PARAM_BYTES], [0u8; INLINE_PARAM_SLOTS], 0usize, true);
+      for (i, &raw) in vals[..n].iter().enumerate() {
+        let norm = normalize_wildcard(raw);
+        if pos.saturating_add(norm.len()) > INLINE_PARAM_BYTES {
+          fits = false;
+          break;
+        }
+        buf[pos..pos + norm.len()].copy_from_slice(norm.as_bytes());
+        pos += norm.len();
+        ends[i] = pos as u8;
+      }
+      if fits {
+        return ParamValues::Inline(buf, ends, n as u8);
+      }
     }
-    if self.inline[..n].iter().fold(0usize, |a, s| a.saturating_add(s.len())) > INLINE_PARAM_BYTES {
-      return ParamValues::Heap(self.inline[..n].iter().map(|&s| String::from(s)).collect());
-    }
-    let (mut buf, mut ends, mut pos) = ([0u8; INLINE_PARAM_BYTES], [0u8; INLINE_PARAM_SLOTS], 0usize);
-    for (i, s) in self.inline[..n].iter().enumerate() {
-      buf[pos..pos + s.len()].copy_from_slice(s.as_bytes());
-      pos += s.len();
-      ends[i] = pos as u8;
-    }
-    ParamValues::Inline(buf, ends, n as u8)
+    ParamValues::Heap(vals[..n].iter().map(|&s| normalize_wildcard(s).into_owned()).collect())
   }
 }
 const STANDARD_METHOD_NAMES: [&str; 9] = ["CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE"];
@@ -166,6 +178,7 @@ struct MatchCtx<'a, 'p, 'm, H> {
   values: MatchValues<'p>,
   allowed: AllowedMethods<'a>,
   fallback: Option<Box<FallbackMatch<'a, 'p, H>>>,
+  failed_probes: Option<BTreeSet<(usize, usize)>>,
 }
 impl<'a, 'p, H> MatchCtx<'a, 'p, '_, H> {
   #[cold]
@@ -310,7 +323,7 @@ impl<H> TrieNode<H> {
       let brace = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')).filter(|s| !s.is_empty());
       if let Some(r) = brace.and_then(|s| s.strip_prefix('*')).or_else(|| seg.strip_prefix('*')) {
         params.push(Box::from(if r.is_empty() { "*" } else { r }));
-        return cur.wildcard_child.get_or_insert_with(Default::default);
+        cur = cur.wildcard_child.get_or_insert_with(Default::default);
       } else if let Some(name) = seg.strip_prefix(':').filter(|s| !s.is_empty()).or(brace) {
         params.push(Box::from(name));
         cur = cur.param_child.get_or_insert_with(Default::default);
@@ -359,7 +372,7 @@ impl<H> TrieNode<H> {
     })
   }
   #[inline(always)]
-  fn match_wildcard_leaf<'a, 'p>(&'a self, tail: Cow<'p, str>, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<&'a RouteEntry<H>> {
+  fn match_wildcard_leaf<'a, 'p>(&'a self, tail: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<&'a RouteEntry<H>> {
     if let Some(hit) = self.match_leaf(ctx) {
       ctx.values.push(tail);
       return Some(hit);
@@ -374,13 +387,17 @@ impl<H> TrieNode<H> {
   }
   #[inline(always)]
   fn probe_children<'a, 'p>(&'a self, seg: &'p str, next_tail: &'p str, full_rem: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<&'a RouteEntry<H>> {
+    let probe_key = (core::ptr::from_ref(self) as usize, full_rem.len() << 1);
+    if ctx.failed_probes.as_ref().is_some_and(|f| f.contains(&probe_key)) {
+      return None;
+    }
     let mark = ctx.values.len();
     if let Some(hit) = self.find_static(seg).and_then(|c| c.resolve(next_tail, ctx)) {
       return Some(hit);
     }
     ctx.values.truncate(mark);
     if let Some(child) = &self.param_child {
-      ctx.values.push(Cow::Borrowed(seg));
+      ctx.values.push(seg);
       if let Some(hit) = child.resolve(next_tail, ctx) {
         return Some(hit);
       }
@@ -388,23 +405,39 @@ impl<H> TrieNode<H> {
     }
     if let Some(child) = &self.wildcard_child {
       let has_kids = !child.static_children.is_empty() || child.param_child.is_some() || child.wildcard_child.is_some();
-      return if has_kids { child.resolve_wildcard_nested(full_rem, ctx) } else { child.match_wildcard_leaf(normalize_wildcard(full_rem), ctx) };
+      let hit = if has_kids { child.resolve_wildcard_nested(full_rem, ctx) } else { child.match_wildcard_leaf(full_rem, ctx) };
+      if hit.is_some() {
+        return hit;
+      }
+    }
+    if let Some(failed) = &mut ctx.failed_probes {
+      failed.insert(probe_key);
     }
     None
   }
   #[cold]
   fn resolve_wildcard_nested<'a, 'p>(&'a self, rem: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<&'a RouteEntry<H>> {
+    let nested_key = (core::ptr::from_ref(self) as usize, (rem.len() << 1) | 1);
+    if ctx.failed_probes.get_or_insert_with(BTreeSet::new).contains(&nested_key) {
+      return None;
+    }
     let (mark, mut scan) = (ctx.values.len(), rem);
     while let Some((seg, next_tail)) = split_seg(scan) {
       let consumed = rem.len() - scan.len();
-      ctx.values.push(if consumed == 0 { Cow::Borrowed("") } else { normalize_wildcard(&rem[..consumed]) });
+      ctx.values.push(&rem[..consumed]);
       if let Some(hit) = self.probe_children(seg, next_tail, scan, ctx) {
         return Some(hit);
       }
       ctx.values.truncate(mark);
       scan = next_tail.trim_start_matches('/');
     }
-    self.match_wildcard_leaf(normalize_wildcard(rem), ctx)
+    if let Some(hit) = self.match_wildcard_leaf(rem, ctx) {
+      return Some(hit);
+    }
+    if let Some(failed) = &mut ctx.failed_probes {
+      failed.insert(nested_key);
+    }
+    None
   }
   #[inline]
   fn resolve<'a, 'p>(&'a self, mut rem: &'p str, ctx: &mut MatchCtx<'a, 'p, '_, H>) -> Option<&'a RouteEntry<H>> {
@@ -418,7 +451,7 @@ impl<H> TrieNode<H> {
             continue;
           }
           if let Some(c) = node.static_children.is_empty().then_some(node.param_child.as_deref()).flatten() {
-            ctx.values.push(Cow::Borrowed(head));
+            ctx.values.push(head);
             (node, rem) = (c, tail);
             continue;
           }
@@ -426,7 +459,7 @@ impl<H> TrieNode<H> {
         if let Some(hit) = node.probe_children(head, tail, rem, ctx) {
           return Some(hit);
         }
-      } else if let Some(hit) = node.match_leaf(ctx).or_else(|| node.wildcard_child.as_ref()?.match_wildcard_leaf(Cow::Borrowed(""), ctx)) {
+      } else if let Some(hit) = node.match_leaf(ctx).or_else(|| node.wildcard_child.as_ref()?.match_wildcard_leaf("", ctx)) {
         return Some(hit);
       }
       if let Some(fb) = ctx.fallback.is_none().then_some(node.fallback.as_ref()).flatten() {
@@ -602,7 +635,7 @@ macro_rules! define_router {
       #[inline]
       pub fn handle(&$self, $req: $req_ty $(, $w: $w_ty)?) -> $h_ret {
         $($init)?
-        let mut ctx = MatchCtx { method: &$req.method, values: MatchValues::default(), allowed: AllowedMethods::default(), fallback: None };
+        let mut ctx = MatchCtx { method: &$req.method, values: MatchValues::default(), allowed: AllowedMethods::default(), fallback: None, failed_probes: None };
         let $out = if let Some($e) = $self.root.resolve($req.path(), &mut ctx) {
           let $p = build_route_params(&$e.param_names, ctx.values);
           $found

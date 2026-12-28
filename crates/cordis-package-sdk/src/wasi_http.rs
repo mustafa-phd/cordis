@@ -479,8 +479,13 @@ pub trait StreamingHttpHandler {
   fn handle(request: StreamingRequest, response: ResponseWriter) -> Result<(), HttpError>;
 }
 pub fn dispatch_handler<H: HttpHandler>(request: Request) -> Response {
-  let limit = H::max_request_body_bytes();
-  if request.body.len() > limit { HttpError::RequestBodyTooLarge { size: request.body.len(), limit }.to_response() } else { H::handle(request).into_response() }
+  let (is_head, limit) = (request.method == Method::Head, H::max_request_body_bytes());
+  let mut resp = if request.body.len() > limit { HttpError::RequestBodyTooLarge { size: request.body.len(), limit }.to_response() } else { H::handle(request).into_response() };
+  if is_head {
+    resp.body.clear();
+    resp.trailers = None;
+  }
+  resp
 }
 fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Result<(), HttpError> {
   headers.validate().map_err(|m| HttpError::InvalidHeader(String::from(m)))?;
@@ -507,6 +512,9 @@ pub struct IncomingBodyStream {
   data: Vec<u8>,
   offset: usize,
   eof: bool,
+  stream_open: bool,
+  body_open: bool,
+  drop_trace: Option<Rc<RefCell<Vec<&'static str>>>>,
   trailers: Option<HttpHeaders>,
 }
 impl IncomingBodyStream {
@@ -842,18 +850,39 @@ mod imp {
   use super::*;
   impl IncomingBodyStream {
     pub fn from_request_bytes(data: impl Into<Vec<u8>>) -> Self {
-      Self { is_request: true, data: data.into(), offset: 0, eof: false, trailers: None }
+      Self { is_request: true, data: data.into(), offset: 0, eof: false, stream_open: true, body_open: true, drop_trace: None, trailers: None }
     }
     pub fn from_response_bytes(data: impl Into<Vec<u8>>) -> Self {
-      Self { is_request: false, data: data.into(), offset: 0, eof: false, trailers: None }
+      Self { is_request: false, data: data.into(), offset: 0, eof: false, stream_open: true, body_open: true, drop_trace: None, trailers: None }
     }
     pub fn with_trailers(mut self, trailers: impl Into<HttpHeaders>) -> Self {
       self.trailers = Some(trailers.into()).filter(|t| !t.is_empty());
       self
     }
+    #[doc(hidden)]
+    pub fn with_drop_trace(mut self, trace: Rc<RefCell<Vec<&'static str>>>) -> Self {
+      self.drop_trace = Some(trace);
+      self
+    }
+    fn close_handles(&mut self) {
+      if self.stream_open {
+        self.stream_open = false;
+        if let Some(trace) = &self.drop_trace {
+          trace.borrow_mut().push("stream");
+        }
+      }
+      if self.body_open {
+        debug_assert!(!self.stream_open, "child stream must be dropped before parent body");
+        self.body_open = false;
+        if let Some(trace) = &self.drop_trace {
+          trace.borrow_mut().push("body");
+        }
+      }
+    }
     pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
       if self.offset >= self.data.len() {
         self.eof = true;
+        self.close_handles();
         return Ok(None);
       }
       let n = (self.data.len() - self.offset).min(max_bytes.max(1));
@@ -865,6 +894,11 @@ mod imp {
     }
     pub fn trailers(&mut self) -> Result<Option<HttpHeaders>, HttpError> {
       if !self.eof { Err(transport_err(TRAILERS_BEFORE_EOF_ERR)) } else { Ok(self.trailers.clone()) }
+    }
+  }
+  impl Drop for IncomingBodyStream {
+    fn drop(&mut self) {
+      self.close_handles();
     }
   }
   impl OutgoingBodyWriter {

@@ -471,6 +471,37 @@ fn apply_trait_plugin_decodes_postcard_entries_wire_falsy_and_defaults() {
     "metadata" => { "env" => "staging" },
   });
   assert_eq!(apply_and_capture::<ComplexConfig>(&encode(&wire).unwrap()).unwrap(), expected);
+
+  // Short WireConfigValue::Object payloads (starting with 0x06) must decode as wire configs, not raw positional structs.
+  fn default_greeting() -> String {
+    "Hello".into()
+  }
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct PluginConfig {
+    #[serde(default = "default_greeting")]
+    greeting: String,
+  }
+  let id_one_bytes = encode(&cfg_val!({ "id" => 1 })).unwrap();
+  assert_eq!(id_one_bytes[0], 0x06);
+  assert_eq!(apply_and_capture::<PluginConfig>(&id_one_bytes).unwrap(), PluginConfig { greeting: "Hello".into() });
+
+  #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+  struct DefaultedPair {
+    #[serde(default)]
+    count: u32,
+    #[serde(default)]
+    enabled: bool,
+  }
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct RequiredPair {
+    count: u32,
+    enabled: bool,
+  }
+  let empty_obj_bytes = encode(&cfg_val!({})).unwrap();
+  assert_eq!(empty_obj_bytes, [0x06, 0x00]);
+  assert_eq!(apply_and_capture::<DefaultedPair>(&empty_obj_bytes).unwrap(), DefaultedPair::default());
+  let req_err = apply_and_capture::<RequiredPair>(&empty_obj_bytes).unwrap_err();
+  assert!(req_err.contains("config decode error"), "unexpected error: {req_err}");
 }
 #[cfg(all(feature = "runtime", feature = "std"))]
 #[test]
